@@ -394,7 +394,39 @@ class Parser {
     if (AtKw("copy")) return ParseCopy();
     if (AtKw("show")) return ParseShow();
     if (AtKw("describe") || AtKw("desc")) return ParseDescribe();
+    if (AtKw("insert")) return ParseInsert();
     return ParseQuery();
+  }
+
+  InsertAst ParseInsert() {
+    InsertAst ins;
+    ins.pos = Peek().pos;
+    ExpectKw("insert");
+    ExpectKw("into");
+    ParseQualifiedName(ins.catalog, ins.schema, ins.name);
+    // A parenthesized column list, not a parenthesized query.
+    if (AtSym("(") && !AtKw("select", 1) && !AtKw("values", 1) && !AtKw("with", 1))
+      ins.columns = ParseColumnAliasList();
+    ins.query = std::make_shared<QueryAst>(ParseQuery());
+    return ins;
+  }
+
+  ColumnDefAst ParseColumnDef() {
+    ColumnDefAst c;
+    c.pos = Peek().pos;
+    c.name = ParseIdent();
+    ExprAst placeholder;
+    placeholder.pos = c.pos;
+    c.type = ParseTypeRef(Peek().pos, std::move(placeholder));
+    if (MatchKw("not")) {
+      ExpectKw("null");
+      c.not_null = true;
+    } else {
+      (void)MatchKw("null");
+    }
+    if (!AtSym(",") && !AtSym(")"))
+      Fail(Peek().pos, "unsupported column constraint: " + Describe(Peek()), ErrorCode::NotImplemented);
+    return c;
   }
 
   ExplainAst ParseExplain() {
@@ -434,6 +466,11 @@ class Parser {
       t.temporary = temp;
       if (MatchKw("if")) { ExpectKw("not"); ExpectKw("exists"); t.if_not_exists = true; }
       ParseQualifiedName(t.catalog, t.schema, t.name);
+      if (MatchSym("(")) {
+        do { t.columns.push_back(ParseColumnDef()); } while (MatchSym(","));
+        ExpectSym(")");
+        return t;
+      }
       ExpectKw("as");
       t.query = std::make_shared<QueryAst>(ParseQuery());
       return t;

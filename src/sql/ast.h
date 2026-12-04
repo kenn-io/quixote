@@ -177,12 +177,29 @@ struct DropViewAst {
   std::string catalog, schema, name;
 };
 
+// One column of CREATE TABLE name (column type [NULL | NOT NULL], ...).
+struct ColumnDefAst {
+  Position pos{};
+  std::string name;
+  ExprAst type;  // a Cast node whose text and arguments spell the SQL type
+  bool not_null = false;
+};
+
+// CREATE TABLE ... AS query, or CREATE TABLE ... (columns) when query is null.
 struct CreateTableAsAst {
   Position pos{};
   bool or_replace = false;
   bool temporary = false;
   bool if_not_exists = false;
   std::string catalog, schema, name;
+  std::shared_ptr<QueryAst> query;
+  std::vector<ColumnDefAst> columns;
+};
+
+struct InsertAst {
+  Position pos{};
+  std::string catalog, schema, name;
+  std::vector<std::string> columns;  // empty: every column of the table, in order
   std::shared_ptr<QueryAst> query;
 };
 
@@ -220,7 +237,8 @@ using StatementBody = std::variant<
     DropTableAst,
     CopyAst,
     ShowTablesAst,
-    DescribeAst>;
+    DescribeAst,
+    InsertAst>;
 
 struct StatementAst {
   StatementBody body;
