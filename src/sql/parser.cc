@@ -428,8 +428,7 @@ class Parser {
     ExpectKw("into");
     ParseQualifiedName(ins.catalog, ins.schema, ins.name);
     // A parenthesized column list, not a parenthesized query.
-    if (AtSym("(") && !AtKw("select", 1) && !AtKw("values", 1) && !AtKw("with", 1))
-      ins.columns = ParseColumnAliasList();
+    if (AtSym("(") && !LookaheadIsQuery()) ins.columns = ParseColumnAliasList();
     ins.query = std::make_shared<QueryAst>(ParseQuery());
     return ins;
   }

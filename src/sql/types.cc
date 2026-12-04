@@ -58,6 +58,9 @@ std::chrono::sys_days ParseIsoDate(std::string_view text, Position pos) {
   while (!text.empty() && text.back() == ' ') text.remove_suffix(1);
   if (text.size() != 10 || text[4] != '-' || text[7] != '-')
     Fail(pos, "expected ISO date YYYY-MM-DD, got: " + std::string(text));
+  for (size_t i = 0; i < text.size(); ++i)
+    if (i != 4 && i != 7 && (text[i] < '0' || text[i] > '9'))
+      Fail(pos, "expected ISO date YYYY-MM-DD, got: " + std::string(text));
   auto parse_num = [&](std::string_view s) {
     int v = 0;
     auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
@@ -79,6 +82,8 @@ void ParseClock(std::string_view clock, std::string_view text, Position pos, int
                 int& digits) {
   if (clock.size() < 8 || clock[2] != ':' || clock[5] != ':')
     Fail(pos, "invalid time component: " + std::string(text));
+  for (size_t i : {0, 1, 3, 4, 6, 7})
+    if (clock[i] < '0' || clock[i] > '9') Fail(pos, "invalid time component: " + std::string(text));
   const int64_t hour = ParseSqlInt64(clock.substr(0, 2), pos);
   const int64_t minute = ParseSqlInt64(clock.substr(3, 2), pos);
   const int64_t second = ParseSqlInt64(clock.substr(6, 2), pos);

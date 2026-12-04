@@ -847,6 +847,51 @@ void ImportsAndRejects() {
   try { (void)ImportArray(&ext_dict, &ext_array); }
   catch (const EngineError& e) { rejected = e.code() == ErrorCode::NotImplemented; }
   CHECK(rejected && ext_array.release);
+
+  // Malformed foreign input fails with Invalid and leaves the caller its array.
+  const auto rejects = [&](ArrowSchema* schema, ArrowArray* array) {
+    bool invalid = false;
+    try { (void)ImportArray(schema, array); }
+    catch (const EngineError& e) { invalid = e.code() == ErrorCode::Invalid; }
+    return invalid && array->release;
+  };
+  // A struct with a converted float16 column beside a released, unconverted column.
+  static const uint16_t halves[1] = {0x3c00};  // 1.0
+  static const int32_t ints[1] = {5};
+  const void* half_buffers[2] = {nullptr, halves};
+  const void* int_buffers[2] = {nullptr, ints};
+  ArrowSchema half_schema{"e", "h", nullptr, 0, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema int_schema{"i", "i", nullptr, 0, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema* fields[2] = {&half_schema, &int_schema};
+  ArrowSchema root{"+s", "", nullptr, 0, 2, fields, nullptr, NoSchemaRelease, nullptr};
+  ArrowArray half_array{1, 0, 0, 2, 0, half_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+  ArrowArray released_ints{1, 0, 0, 2, 0, int_buffers, nullptr, nullptr, nullptr, nullptr};
+  ArrowArray* columns[2] = {&half_array, &released_ints};
+  static const void* struct_buffers[1] = {nullptr};
+  ArrowArray row{1, 0, 0, 1, 2, struct_buffers, columns, nullptr, NoArrayRelease, nullptr};
+  CHECK(rejects(&root, &row));
+
+  // A struct schema with a null child beside a convertible column.
+  ArrowSchema* holey[2] = {&half_schema, nullptr};
+  ArrowSchema holey_root{"+s", "", nullptr, 0, 2, holey, nullptr, NoSchemaRelease, nullptr};
+  ArrowArray holey_row{1, 0, 0, 1, 2, struct_buffers, columns, nullptr, NoArrayRelease, nullptr};
+  CHECK(rejects(&holey_root, &holey_row));
+
+  // A null count with no validity buffer.
+  ArrowSchema lone_half{"e", "h", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+  ArrowArray counted{1, 1, 0, 2, 0, half_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+  CHECK(rejects(&lone_half, &counted));
+
+  // Empty strings whose offsets start past zero need no data buffer.
+  static const int32_t empty_offsets[2] = {5, 5};
+  const void* empty_buffers[3] = {nullptr, empty_offsets, nullptr};
+  ArrowArray empty_values{1, 0, 0, 3, 0, empty_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+  static const int32_t zero_index[1] = {0};
+  const void* zero_buffers[2] = {nullptr, zero_index};
+  ArrowSchema empty_value_schema{"u", "", nullptr, 0, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema empty_dict{"i", "d", nullptr, 0, 0, nullptr, &empty_value_schema, NoSchemaRelease, nullptr};
+  ArrowArray empty_dict_array{1, 0, 0, 2, 0, zero_buffers, nullptr, &empty_values, NoArrayRelease, nullptr};
+  CHECK(Strings(ImportArray(&empty_dict, &empty_dict_array)) == (std::vector<std::string>{""}));
 }
 }  // namespace converted
 

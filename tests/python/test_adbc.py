@@ -291,3 +291,17 @@ def test_execute_schema_matches_execution(conn):
         assert result["v"].to_pylist() == [1, None]
         with pytest.raises(adbc_dbapi.ProgrammingError, match="does not exist"):
             cur.adbc_execute_schema("UPDATE never_created SET x = 1")
+
+
+def test_update_reports_rows_changed_with_subquery_predicates(conn):
+    with conn.cursor() as cur:
+        cur.execute("CREATE TABLE u (id INT, v INT)")
+        cur.execute("INSERT INTO u VALUES (1, 10), (2, 20), (3, 30)")
+        cur.execute("CREATE TABLE ref (id INT)")
+        cur.execute("INSERT INTO ref VALUES (1), (3)")
+        cur.execute("UPDATE u SET v = (SELECT max(id) FROM ref) WHERE id IN (SELECT id FROM ref)")
+        assert cur.rowcount == 2
+        cur.execute("DELETE FROM u WHERE id = (SELECT min(id) FROM ref)")
+        assert cur.rowcount == 1
+        cur.execute("SELECT id, v FROM u ORDER BY id")
+        assert cur.fetchall() == [(2, 20), (3, 3)]

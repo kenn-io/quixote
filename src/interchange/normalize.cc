@@ -24,6 +24,15 @@ namespace {
   throw EngineError(ErrorCode::Invalid, "invalid Arrow array: " + what);
 }
 
+// Live schema, format and children all the way down, before anything traverses them.
+void CheckSchemaTree(const ArrowSchema* schema, int depth) {
+  if (!schema || !schema->release || !schema->format) Malformed("released or missing schema");
+  if (depth > 64) Malformed("schema nesting exceeds 64 levels");
+  if (schema->n_children < 0 || (schema->n_children > 0 && !schema->children)) Malformed("invalid schema children");
+  for (int64_t i = 0; i < schema->n_children; ++i) CheckSchemaTree(schema->children[i], depth + 1);
+  if (schema->dictionary) CheckSchemaTree(schema->dictionary, depth + 1);
+}
+
 bool IsStructSchema(const ArrowSchema* schema) {
   return schema && schema->format && std::string_view(schema->format) == "+s";
 }
@@ -63,14 +72,17 @@ void CheckCode(ArrowErrorCode code, const char* what) {
 void ConvertField(const ArrowSchema* field, const std::string& format, ArrowSchema* out) {
   if (HasExtension(field) || (field->dictionary && HasExtension(field->dictionary)))
     throw EngineError(ErrorCode::NotImplemented, "extension types are unsupported");
-  if (field->dictionary && field->dictionary->n_children != 0)
-    throw EngineError(ErrorCode::NotImplemented, "nested dictionary values are unsupported");
+  if (const auto* values = field->dictionary) {
+    if (values->n_children != 0 || values->dictionary || std::string_view(values->format) == "n")
+      throw EngineError(ErrorCode::NotImplemented, "nested, null or dictionary-encoded dictionary values are unsupported");
+  }
   ArrowSchemaInit(out);
   try {
     CheckCode(ArrowSchemaSetFormat(out, format.c_str()), "schema");
     CheckCode(ArrowSchemaSetName(out, field->name ? field->name : ""), "schema");
     CheckCode(ArrowSchemaSetMetadata(out, field->metadata), "schema metadata");
-    out->flags = field->flags & ARROW_FLAG_NULLABLE;
+    // A dictionary column is null where its index or the value it selects is null.
+    out->flags = (field->flags | (field->dictionary ? field->dictionary->flags : 0)) & ARROW_FLAG_NULLABLE;
   } catch (...) {
     out->release(out);
     throw;
@@ -108,10 +120,14 @@ class Source {
     if (!array || !array->release) Malformed("released or missing array");
     if (array->length < 0 || array->offset < 0 || array->length > std::numeric_limits<int64_t>::max() - array->offset)
       Malformed("negative or overflowing length or offset");
+    if (array->null_count < -1 || array->null_count > array->length) Malformed("invalid null count");
     if (schema->n_children != 0)
       throw EngineError(ErrorCode::NotImplemented, "nested dictionary values are unsupported");
     if (array->n_children != 0) Malformed("unexpected children");
     end_ = array->offset + array->length;
+    // Every element address (and the closing offset) must fit in the address space.
+    const int64_t bits = schema_.layout.element_size_bits[1];
+    if (bits > 0 && end_ >= std::numeric_limits<int64_t>::max() / bits) Malformed("array extent overflows");
     const bool view = Type() == NANOARROW_TYPE_STRING_VIEW || Type() == NANOARROW_TYPE_BINARY_VIEW;
     const bool offsets = Type() == NANOARROW_TYPE_STRING || Type() == NANOARROW_TYPE_BINARY ||
                          Type() == NANOARROW_TYPE_LARGE_STRING || Type() == NANOARROW_TYPE_LARGE_BINARY;
@@ -126,10 +142,12 @@ class Source {
     } else if (array->n_buffers != fixed) {
       Malformed("unexpected buffer count");
     }
+    if (array->null_count > 0 && !array->buffers[0]) Malformed("null count without a validity buffer");
     if (array->length > 0 && !array->buffers[1]) Malformed("missing value buffer");
     if (offsets && array->length > 0) {
-      if (!array->buffers[2] && LastOffset() > FirstOffset()) Malformed("missing data buffer");
       if (FirstOffset() < 0 || LastOffset() < FirstOffset()) Malformed("invalid offsets");
+      // Data is needed only when the offsets reference bytes; empty values use a static buffer.
+      if (!array->buffers[2] && LastOffset() > FirstOffset()) Malformed("missing data buffer");
     }
   }
 
@@ -195,7 +213,8 @@ class Source {
       case NANOARROW_TYPE_LARGE_STRING: case NANOARROW_TYPE_LARGE_BINARY: {
         const int64_t start = Offset(at), stop = Offset(at + 1);
         if (start < FirstOffset() || stop < start || stop > LastOffset()) Malformed("offsets out of range");
-        out.data.data = static_cast<const uint8_t*>(array_->buffers[2]) + start;
+        static constexpr uint8_t kEmpty[1] = {0};
+        out.data.data = start == stop ? kEmpty : static_cast<const uint8_t*>(array_->buffers[2]) + start;
         out.size_bytes = stop - start;
         return out;
       }
@@ -275,22 +294,33 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
       throw EngineError(ErrorCode::Cancelled, "conversion was cancelled");
   };
 
-  // Size the output before allocating it.
+  // Size the output before allocating it, with checked arithmetic.
   const bool bytes = IsByteString(values.Type());
-  uint64_t output = static_cast<uint64_t>(rows) / 8 + 1;
+  uint64_t output = 0;
+  const auto charge = [&](uint64_t amount) {
+    if (__builtin_add_overflow(output, amount, &output) || output > limits.max_bytes)
+      throw EngineError(ErrorCode::ResourceLimit, "converted Arrow column exceeds the memory limit");
+  };
+  const auto product = [&](uint64_t count, uint64_t width) {
+    uint64_t total;
+    if (__builtin_mul_overflow(count, width, &total))
+      throw EngineError(ErrorCode::ResourceLimit, "converted Arrow column exceeds the memory limit");
+    return total;
+  };
+  charge(static_cast<uint64_t>(rows) / 8 + 1);
   if (bytes) {
-    output += (static_cast<uint64_t>(rows) + 1) * 4;
+    const std::string_view target_format = target->format;
+    const uint64_t offset_width = target_format == "U" || target_format == "Z" ? 8 : 4;
+    charge(product(static_cast<uint64_t>(rows) + 1, offset_width));
     for (int64_t row = 0; row < rows; ++row) {
       check_cancelled(row);
       bool null;
       const int64_t j = value_index(row, null);
-      if (!null) output += static_cast<uint64_t>(values.Bytes(j).size_bytes);
+      if (!null) charge(static_cast<uint64_t>(values.Bytes(j).size_bytes));
     }
   } else {
-    output += static_cast<uint64_t>(rows) * 16;  // at most a Decimal128 per row
+    charge(product(static_cast<uint64_t>(rows), 16));  // at most a Decimal128 per row
   }
-  if (output > limits.max_bytes)
-    throw EngineError(ErrorCode::ResourceLimit, "converted Arrow column exceeds the memory limit");
 
   ArrowError error{};
   Owned<ArrowArray> built;
@@ -367,6 +397,7 @@ void NoRelease(ArrowArray* array) noexcept { array->release = nullptr; }
 
 bool NeedsNormalize(const ArrowSchema* schema) {
   if (!schema) return false;
+  CheckSchemaTree(schema, 0);
   for (const auto* field : Columns(schema))
     if (!TargetFormat(field).empty()) return true;
   return false;
@@ -411,7 +442,7 @@ uint64_t NormalizeArray(const ArrowSchema* schema, const ArrowSchema* normalized
     wrapper->converted.resize(n);
     wrapper->shallow.resize(n);
     for (size_t i = 0; i < n; ++i) {
-      if (!array->children[i]) Malformed("missing child array");
+      if (!array->children[i] || !array->children[i]->release) Malformed("missing or released child array");
       if (TargetFormat(schema->children[i]).empty()) {
         wrapper->shallow[i] = *array->children[i];
         wrapper->shallow[i].release = NoRelease;

@@ -132,6 +132,7 @@ struct ConstTimestamp {
   TimestampValue value;      // microseconds, floored
   int64_t extra_nanos = 0;   // below the microsecond, for nanosecond literals
   bool nanos = false;
+  std::optional<Type> cast_to;  // CAST(... AS TIMESTAMP(p)): the unit the result takes
 };
 
 // A constant timestamp expression (literal, cast string or +/- INTERVAL) folded at plan
@@ -151,12 +152,21 @@ bool TryExtractConstTimestamp(const ExprAst& ast, ConstTimestamp& out) {
     literal(ast.text, ast.pos, ast.flag, ast.flag2);
     return true;
   }
-  if (ast.kind == ExprKind::Cast && ast.args.size() == 1) {
+  if (ast.kind == ExprKind::Cast && (ast.args.size() == 1 || ast.args.size() == 2) && !ast.resolved_type) {
     const auto tn = detail::FoldAscii(ast.text);
     if ((tn == "timestamp" || tn == "timestamptz" || tn == "datetime") && ast.args[0].kind == ExprKind::String) {
       literal(ast.args[0].text, ast.args[0].pos, tn == "timestamptz", false);
-      out.nanos = false;  // CAST(... AS TIMESTAMP) is microseconds
+      out.nanos = false;  // folded in microseconds, then cast to the requested unit
       out.extra_nanos = 0;
+      if (ast.args.size() == 2) {
+        out.cast_to = ParseSqlType(ast);
+        if (out.cast_to->unit() == TimeUnit::Nano) {
+          // Keep the literal's nanoseconds rather than flooring them away first.
+          const auto parts = ParseIsoTimestampParts(ast.args[0].text, ast.args[0].pos);
+          out.extra_nanos = parts.nanos % 1000;
+          out.nanos = true;
+        }
+      }
       return true;
     }
   }
@@ -182,12 +192,16 @@ bool TryExtractConstTimestamp(const ExprAst& ast, ConstTimestamp& out) {
 // The folded constant as a literal: microseconds, or nanoseconds for a nanosecond literal.
 BoundVal ConstTimestampValue(const ConstTimestamp& c, Position pos) {
   const Type type = Type::Timestamp(c.nanos ? TimeUnit::Nano : TimeUnit::Micro, c.value.utc ? "UTC" : "");
-  if (!c.nanos) return {LitTimestamp(c.value), type, false, nullptr};
-  int64_t ticks;
-  if (__builtin_mul_overflow(c.value.micros, int64_t{1000}, &ticks) ||
-      __builtin_add_overflow(ticks, c.extra_nanos, &ticks))
-    Fail(pos, "timestamp is out of range for timestamp(ns)");
-  return {LitTicks(ticks, type), type, false, nullptr};
+  Expr value = LitTimestamp(c.value);
+  if (c.nanos) {
+    int64_t ticks;
+    if (__builtin_mul_overflow(c.value.micros, int64_t{1000}, &ticks) ||
+        __builtin_add_overflow(ticks, c.extra_nanos, &ticks))
+      Fail(pos, "timestamp is out of range for timestamp(ns)");
+    value = LitTicks(ticks, type);
+  }
+  if (c.cast_to && *c.cast_to != type) return {value.Cast(*c.cast_to), *c.cast_to, false, nullptr};
+  return {std::move(value), type, false, nullptr};
 }
 
 bool IsIsInSupportedType(Type t) {

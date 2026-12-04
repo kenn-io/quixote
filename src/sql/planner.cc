@@ -1674,6 +1674,44 @@ bool IsLiteral(const ExprAst& e) {
 // their source value cast to the column type, others a typed NULL. Literal values
 // (in VALUES rows or select items) are cast where they appear, so an untyped NULL
 // or a string literal converts to the column type directly.
+// Casts an INSERT source's values to their columns' types where they appear: literals
+// in VALUES rows and select lists (so an untyped NULL or a string converts directly),
+// and in set operations every item of every arm (so the arms agree before they are
+// combined). Returns, per column, whether the source already produces the column type.
+std::vector<bool> CastSourceValues(QueryAst& query, const std::vector<const Field*>& target_of, bool all) {
+  const size_t n = target_of.size();
+  std::vector<bool> cast(n, false);
+  const auto bump = [&] { ++query.ast_depth; };
+  if (auto* values = std::get_if<ValuesAst>(&query.body)) {
+    for (const auto& row : values->rows)
+      if (row.size() != n) return cast;  // reported when the source is planned
+    for (auto& row : values->rows)
+      for (size_t j = 0; j < n; ++j) row[j] = CastTo(std::move(row[j]), target_of[j]->type, row[j].pos);
+    bump();
+    return std::vector<bool>(n, true);
+  }
+  if (auto* select = std::get_if<SelectAst>(&query.body)) {
+    if (select->items.size() != n) return cast;
+    for (const auto& item : select->items)
+      if (item.expr.kind == ExprKind::Star) return cast;
+    for (size_t j = 0; j < n; ++j) {
+      auto& item = select->items[j];
+      if (!all && !IsLiteral(item.expr)) continue;
+      item.expr = CastTo(std::move(item.expr), target_of[j]->type, item.expr.pos);
+      cast[j] = true;
+    }
+    bump();
+    return cast;
+  }
+  if (auto* set = std::get_if<SetOpAst>(&query.body)) {
+    const auto left = CastSourceValues(*set->left, target_of, true);
+    const auto right = CastSourceValues(*set->right, target_of, true);
+    for (size_t j = 0; j < n; ++j) cast[j] = left[j] && right[j];
+    query.ast_depth = std::max(query.ast_depth, std::max(set->left->ast_depth, set->right->ast_depth) + 1);
+  }
+  return cast;
+}
+
 QueryAst InsertQuery(const QueryAst& source, const Schema& table, const std::vector<std::optional<size_t>>& source_of,
                      size_t source_count, Position pos) {
   std::vector<const Field*> target_of(source_count, nullptr);
@@ -1681,26 +1719,8 @@ QueryAst InsertQuery(const QueryAst& source, const Schema& table, const std::vec
     if (source_of[i]) target_of[*source_of[i]] = &table.fields[i];
   }
   auto inner = std::make_shared<QueryAst>(source);
-  std::vector<bool> cast_inside(source_count, false);
-  const bool plain = inner->ctes.empty() && inner->order_by.empty() && !inner->limit && inner->offset == 0;
-  if (auto* values = std::get_if<ValuesAst>(&inner->body); values && plain) {
-    for (auto& row : values->rows) {
-      if (row.size() != source_count) continue;  // reported when the source is planned
-      for (size_t j = 0; j < source_count; ++j) row[j] = CastTo(std::move(row[j]), target_of[j]->type, row[j].pos);
-    }
-    std::fill(cast_inside.begin(), cast_inside.end(), true);
-  } else if (auto* select = std::get_if<SelectAst>(&inner->body); select && select->items.size() == source_count) {
-    for (size_t j = 0; j < source_count; ++j) {
-      auto& item = select->items[j];
-      if (!IsLiteral(item.expr)) continue;
-      item.expr = CastTo(std::move(item.expr), target_of[j]->type, item.expr.pos);
-      cast_inside[j] = true;
-    }
-  }
-  uint32_t depth = inner->ast_depth;
-  for (const auto& row : std::get_if<ValuesAst>(&inner->body) ? std::get<ValuesAst>(inner->body).rows
-                                                                : std::vector<std::vector<ExprAst>>{})
-    for (const auto& e : row) depth = std::max(depth, e.ast_depth + 1);
+  const std::vector<bool> cast_inside = CastSourceValues(*inner, target_of, false);
+  const uint32_t depth = inner->ast_depth;
 
   auto from = std::make_shared<TableRefAst>();
   from->kind = TableRefKind::Subquery;
@@ -1736,32 +1756,36 @@ QueryAst InsertQuery(const QueryAst& source, const Schema& table, const std::vec
   return outer;
 }
 
-// The first value of a one-row, one-column Int64 table (a count).
-int64_t ScalarInt64(const Table& table) {
+// How many rows hold true in a non-null Boolean column.
+int64_t CountTrue(const Table& table, size_t column) {
+  int64_t count = 0;
   for (const auto& batch : table.batches()) {
-    if (!batch.num_rows()) continue;
-    const auto& column = detail::Columns(batch).front();
-    int64_t value;
-    std::memcpy(&value, column.values.data() + column.offset * sizeof(int64_t), sizeof(value));
-    return value;
+    const auto& values = detail::Columns(batch)[column];
+    const auto* bits = reinterpret_cast<const uint8_t*>(values.values.data());
+    for (uint64_t i = 0; i < batch.num_rows(); ++i) {
+      const uint64_t at = values.offset + i;
+      count += (bits[at / 8] >> (at % 8)) & 1;
+    }
   }
-  return 0;
+  return count;
 }
 
-// The table's columns under `schema`, which may rename them or require non-null
-// values; a null in a required column fails. No column data is copied.
+// The table's leading columns under `schema`, which may rename them or require
+// non-null values; a null in a required column fails. No column data is copied.
 Table WithSchema(const Table& table, const Schema& schema) {
   auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), UINT64_MAX);
   std::vector<Batch> batches;
   batches.reserve(table.batches().size());
   for (const auto& batch : table.batches())
-    batches.push_back(detail::MakeBatch(budget, schema, batch.num_rows(), detail::Columns(batch)));
+    batches.push_back(
+        detail::MakeBatch(budget, schema, batch.num_rows(), detail::Columns(batch).first(schema.fields.size())));
   return Table::FromBatches(schema, std::move(batches));
 }
 
 struct StoredTable {
   DdlTarget target;
-  Table table;  // the version this statement reads
+  Table table;           // the version this statement reads
+  uint64_t version = 0;  // its catalog version, checked when a rewrite publishes
 };
 
 // The stored table an INSERT, UPDATE or DELETE names. Unqualified names resolve as
@@ -1774,7 +1798,7 @@ StoredTable ResolveStoredTable(const detail::SessionCatalog& cat, const std::str
   if (!object) Fail(pos, "table does not exist: " + name);
   const auto* stored = std::get_if<detail::TableCatalogEntry>(&object->payload);
   if (!stored) Fail(pos, "cannot " + std::string(verb) + " " + name + ": it is not a stored table");
-  return {std::move(target), stored->table};
+  return {std::move(target), stored->table, object->version};
 }
 
 ExprAst ColumnRef(const std::string& name, Position pos) {
@@ -1795,7 +1819,7 @@ struct PreparedRewrite {
   StoredTable stored;
   QueryAst numbered;                // SELECT *, row_number() OVER () AS __qx_row FROM <version read>
   QueryAst rows;                    // every row of the rewritten table, over `numbered`
-  std::optional<QueryAst> matched;  // UPDATE with WHERE: SELECT count(*) of the rows it changes
+  bool hit_column = false;          // UPDATE with WHERE: rows end with a Boolean "this row matched"
 };
 
 ExprAst Qualified(const std::string& qualifier, const std::string& name, Position pos) {
@@ -1850,7 +1874,7 @@ PreparedRewrite PrepareRewrite(const detail::SessionCatalog& cat, const Statemen
   const Position pos = del ? del->pos : up->pos;
   PreparedRewrite out{del ? ResolveStoredTable(cat, del->catalog, del->schema, name, "DELETE from", pos)
                           : ResolveStoredTable(cat, up->catalog, up->schema, name, "UPDATE", pos),
-                      {}, {}, std::nullopt};
+                      {}, {}, false};
   const Schema& schema = out.stored.table.schema();
   for (const auto& field : schema.fields)
     if (detail::FoldAscii(field.name) == kRowNumber)
@@ -1960,16 +1984,15 @@ PreparedRewrite PrepareRewrite(const detail::SessionCatalog& cat, const Statemen
     join->ast_depth = std::max(join->left->ast_depth, join->right->ast_depth) + 1;
     from = std::move(join);
 
-    ExprAst count;
-    count.kind = ExprKind::Call;
-    count.pos = pos;
-    count.text = "count";
-    ExprAst star;
-    star.kind = ExprKind::Star;
-    star.pos = pos;
-    count.args.push_back(std::move(star));
-    count.ast_depth = 2;
-    out.matched = SelectFrom(RewriteSourceRef(name, pos), {{std::move(count), "n"}}, *where, pos);
+    // One scan finds, changes and counts the matching rows.
+    ExprAst hit;
+    hit.kind = ExprKind::IsNull;
+    hit.pos = pos;
+    hit.flag = true;
+    hit.args.push_back(Qualified(kMatched, kRowNumber, pos));
+    hit.ast_depth = 2;
+    items.push_back({std::move(hit), "__qx_hit"});
+    out.hit_column = true;
   }
   out.rows = SelectFrom(std::move(from), std::move(items), std::nullopt, pos);
   OrderByRowNumber(out.rows, name, pos);
@@ -1985,7 +2008,8 @@ struct PreparedInsert {
 // Resolves an INSERT's table and plans its rows in `st`. Unqualified names resolve
 // as queries do: a temporary table shadows a main one.
 PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st, const InsertAst& ins) {
-  auto [target, table] = ResolveStoredTable(cat, ins.catalog, ins.schema, ins.name, "INSERT into", ins.pos);
+  auto [target, table, version] = ResolveStoredTable(cat, ins.catalog, ins.schema, ins.name, "INSERT into", ins.pos);
+  (void)version;  // INSERT appends; the catalog checks the schema when it publishes
   Schema schema = table.schema();
 
   std::vector<std::optional<size_t>> source_of(schema.fields.size());
@@ -2176,18 +2200,15 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
     const Query numbered = session.FromTable(PlanQuery(number_state, prepared.numbered).query.Collect(options));
     check_cancelled();
     int64_t affected = static_cast<int64_t>(read.num_rows());  // UPDATE without WHERE changes every row
-    if (prepared.matched) {
-      PlannerState count_state{session, tables, params};
-      count_state.rewrite_source = numbered;
-      affected = ScalarInt64(PlanQuery(count_state, *prepared.matched).query.Collect(options));
-    }
     PlannerState st{session, tables, params};
     st.rewrite_source = numbered;
     Query planned = PlanQuery(st, prepared.rows).query;
     check_cancelled();
     std::optional<Table> rows;
     try {
-      rows = WithSchema(planned.Collect(options), read.schema());
+      const Table collected = planned.Collect(options);
+      if (prepared.hit_column) affected = CountTrue(collected, read.schema().fields.size());
+      rows = WithSchema(collected, read.schema());
     } catch (const EngineError& e) {
       if (e.code() == ErrorCode::Cancelled) throw;
       throw EngineError(e.code(), std::string(deleting ? "DELETE from " : "UPDATE ") + table_name + ": " + e.what());
@@ -2198,8 +2219,8 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
       throw EngineError(ErrorCode::Internal, "UPDATE changed the number of rows in " + table_name);
     }
     using Status = detail::DatabaseCatalog::RewriteStatus;
-    switch (prepared.stored.target.db->RewriteTable(prepared.stored.target.schema, table_name, read, std::move(*rows),
-                                                    cancelled)) {
+    switch (cat->Rewrite(*prepared.stored.target.db, prepared.stored.target.schema, table_name, prepared.stored.version,
+                         std::move(*rows), cancelled)) {
       case Status::Ok: break;
       case Status::Cancelled: throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
       case Status::Changed:
@@ -2221,8 +2242,8 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
     }
     const auto inserted = static_cast<int64_t>(rows->num_rows());
     using Status = detail::DatabaseCatalog::IngestStatus;
-    switch (prepared.target.db->IngestTable(prepared.target.schema, ins->name, std::move(*rows),
-                                            detail::DatabaseCatalog::IngestMode::Append, cancelled)) {
+    switch (cat->Ingest(*prepared.target.db, prepared.target.schema, ins->name, std::move(*rows),
+                        detail::DatabaseCatalog::IngestMode::Append, cancelled)) {
       case Status::Ok: break;
       case Status::Cancelled: throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
       case Status::NotFound: Fail(ins->pos, "table does not exist: " + ins->name);

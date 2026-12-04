@@ -174,7 +174,7 @@ def test_float16_subnormals_convert_exactly(session):
 
 def test_nested_dictionary_values_are_not_implemented(session):
     column = pa.DictionaryArray.from_arrays(pa.array([0, 1], pa.int32()), pa.array([[1], [2]]))
-    with pytest.raises(NotImplementedError, match="nested dictionary values"):
+    with pytest.raises(NotImplementedError, match="nested, null or dictionary-encoded dictionary values"):
         session.register("t", pa.table({"v": column}))
 
 
@@ -203,3 +203,43 @@ def test_timestamp_qualifiers_offsets_and_precision(session):
     assert table(session, "SELECT t FROM tm")["t"].cast(pa.int64()).to_pylist() == [1]
     with pytest.raises(ValueError, match="at most one length"):
         session.execute("CREATE TABLE b (x BLOB(1, 2))")
+
+
+def test_dictionary_layout_edge_cases(session):
+    inner = pa.DictionaryArray.from_arrays(pa.array([1, 0], pa.int32()), pa.array(["zero", "one"]))
+    nested = pa.DictionaryArray.from_arrays(pa.array([0, 1, 0], pa.int32()), inner)
+    null_values = pa.DictionaryArray.from_arrays(pa.array([0, None], pa.int32()), pa.array([None], pa.null()))
+    struct_values = pa.DictionaryArray.from_arrays(pa.array([0], pa.int32()),
+                                                   pa.StructArray.from_arrays([pa.array([1])], names=["a"]))
+    for column in [nested, null_values, struct_values]:
+        with pytest.raises(NotImplementedError):
+            session.register("bad", pa.table({"v": column}))
+    # A non-null dictionary field whose values include null yields nulls.
+    values = pa.DictionaryArray.from_arrays(pa.array([0, 1], pa.int32()), pa.array(["a", None]))
+    batch = pa.RecordBatch.from_arrays([values], schema=pa.schema([pa.field("v", values.type, nullable=False)]))
+    session.register("t", pa.table(batch))
+    assert table(session, "SELECT v FROM t")["v"].to_pylist() == ["a", None]
+
+
+def test_malformed_clock_and_offset_fields_fail(session):
+    for literal in ["TIME '-0:-0:-0'", "TIMESTAMP WITH TIME ZONE '2024-01-01 00:00:00+01:-5'", "DATE '-001-01-01'"]:
+        with pytest.raises(ValueError):
+            table(session, f"SELECT {literal} AS v")
+    naive = table(session, "SELECT TIMESTAMP WITHOUT TIME ZONE '2024-01-01 00:00:00Z' AS v")
+    assert naive.schema.field("v").type == pa.timestamp("us")
+
+
+def test_insert_sources_with_limits_unions_and_parentheses(session):
+    session.execute("CREATE TABLE d (d DATE)")
+    session.execute("INSERT INTO d VALUES ('2024-01-01') LIMIT 1")
+    session.execute("INSERT INTO d VALUES (NULL) LIMIT 1")
+    session.execute("INSERT INTO d SELECT '2024-01-02' UNION ALL SELECT '2024-01-03'")
+    session.execute("INSERT INTO d ((SELECT DATE '2024-01-04'))")
+    days = table(session, "SELECT d FROM d ORDER BY d")["d"].to_pylist()
+    assert [x.isoformat() if x else None for x in days] == ["2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04", None]
+
+
+def test_casts_with_precision_fold_with_intervals(session):
+    out = table(session, "SELECT CAST('2024-01-01 00:00:00' AS TIMESTAMP(0)) + INTERVAL '1' DAY AS v")
+    assert out.schema.field("v").type == pa.timestamp("s")
+    assert out["v"].to_pylist()[0].isoformat() == "2024-01-02T00:00:00"

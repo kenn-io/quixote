@@ -866,7 +866,7 @@ static void InvalidUnalignedAndExtensionParams(struct AdbcConnection* conn) {
     OK(driver.StatementRelease(&stmt, &ok_error));
   }
   {
-    /* 3. Struct schema with n_children=1, children=NULL (reached BoundParamRows before ParamRows). */
+    /* 3. Struct schema with n_children=1, children=NULL: rejected at bind; the caller keeps both. */
     const void* struct_bufs[1] = {NULL};
     struct ArrowArray batch = {1, 0, 0, 1, 1, struct_bufs, NULL, NULL, ReleaseChildArray, NULL};
     struct ArrowSchema schema = {"+s", "", NULL, 0, 1, NULL, NULL, ReleaseChildSchema, NULL};
@@ -874,9 +874,8 @@ static void InvalidUnalignedAndExtensionParams(struct AdbcConnection* conn) {
     struct AdbcError error = ADBC_ERROR_INIT;
     OK(driver.StatementNew(conn, &stmt, &ok_error));
     OK(driver.StatementSetSqlQuery(&stmt, "SELECT ? AS x", &ok_error));
-    OK(driver.StatementBind(&stmt, &batch, &schema, &ok_error));
-    struct ArrowArrayStream out;
-    CHECK(driver.StatementExecuteQuery(&stmt, &out, NULL, &error) == ADBC_STATUS_INVALID_ARGUMENT);
+    CHECK(driver.StatementBind(&stmt, &batch, &schema, &error) == ADBC_STATUS_INVALID_ARGUMENT);
+    CHECK(batch.release && schema.release);
     error.release(&error);
     OK(driver.StatementRelease(&stmt, &ok_error));
   }

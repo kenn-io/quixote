@@ -908,8 +908,8 @@ int64_t Ingest(StatementState& st, const Operation& operation) {
                   : st.mode == IngestMode::CreateAppend ? Mode::CreateAppend : Mode::Create;
   Table data = ToTable(*st.bound);  // a copy: the binding stays usable if ingest fails
   const auto rows = static_cast<int64_t>(data.num_rows());
-  switch (target->IngestTable(target->default_schema(), *st.target_table, std::move(data), mode,
-                              [&] { return operation.Cancelled(); })) {
+  switch (catalog->Ingest(*target, target->default_schema(), *st.target_table, std::move(data), mode,
+                          [&] { return operation.Cancelled(); })) {
     case detail::DatabaseCatalog::IngestStatus::Ok: break;
     case detail::DatabaseCatalog::IngestStatus::Cancelled:
       Fail(ADBC_STATUS_CANCELLED, "ingest was cancelled");

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "sql/catalog.h"
+
+#include <atomic>
 #include "quixote/error.h"
 #include "runtime.h"
 #include <algorithm>
@@ -159,23 +161,26 @@ DatabaseCatalog::IngestStatus DatabaseCatalog::IngestTable(std::string schema, s
   return publish(Table::FromBatches(std::move(merged), std::move(combined)));
 }
 
+uint64_t NextCatalogVersion() noexcept {
+  static std::atomic<uint64_t> next{0};
+  return next.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
 DatabaseCatalog::RewriteStatus DatabaseCatalog::RewriteTable(std::string_view schema, std::string_view name,
-                                                             const Table& expected, Table replacement,
+                                                             uint64_t expected_version, Table replacement,
                                                              const std::function<bool()>& cancelled) {
   const auto key = MakeKey(schema.empty() ? std::string_view(default_schema_) : schema, name);
   Version previous;  // released after the lock
   std::lock_guard lock(mutex_);
   if (cancelled && cancelled()) return RewriteStatus::Cancelled;
   auto it = entries_->find(key);
-  if (it == entries_->end()) return RewriteStatus::Changed;
-  const auto* existing = std::get_if<TableCatalogEntry>(&it->second.payload);
-  // Tables are immutable and share their batches, so the same storage is the same version.
-  if (!existing || existing->table.batches().data() != expected.batches().data() ||
-      existing->table.num_rows() != expected.num_rows() || existing->table.schema() != expected.schema())
+  if (it == entries_->end() || it->second.version != expected_version ||
+      !std::holds_alternative<TableCatalogEntry>(it->second.payload))
     return RewriteStatus::Changed;
   auto next = std::make_shared<Entries>(*entries_);
   auto stored = it->second;
   stored.payload = TableCatalogEntry{std::move(replacement)};
+  stored.version = NextCatalogVersion();
   next->insert_or_assign(key, std::move(stored));
   previous = std::exchange(entries_, std::move(next));
   return RewriteStatus::Ok;
@@ -250,6 +255,22 @@ bool SessionCatalog::PutObject(bool temporary, std::string name, SharedCatalogPa
   auto next = target.With(target.entries_, target.default_schema(), std::move(name), payload);
   previous = std::exchange(target.entries_, std::move(next));
   return true;
+}
+
+DatabaseCatalog::IngestStatus SessionCatalog::Ingest(DatabaseCatalog& target, std::string schema, std::string name,
+                                                    Table data, DatabaseCatalog::IngestMode mode,
+                                                    const std::function<bool()>& cancelled) {
+  std::lock_guard admission(admission_);
+  if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
+  return target.IngestTable(std::move(schema), std::move(name), std::move(data), mode, cancelled);
+}
+
+DatabaseCatalog::RewriteStatus SessionCatalog::Rewrite(DatabaseCatalog& target, std::string_view schema,
+                                                      std::string_view name, uint64_t expected_version,
+                                                      Table replacement, const std::function<bool()>& cancelled) {
+  std::lock_guard admission(admission_);
+  if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
+  return target.RewriteTable(schema, name, expected_version, std::move(replacement), cancelled);
 }
 
 void SessionCatalog::Register(bool temporary, std::string name, SharedCatalogPayload payload) {
