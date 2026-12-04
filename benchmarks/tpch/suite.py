@@ -9,9 +9,10 @@ Each engine runs in a fresh process for each thread count and writes JSON
 results to `<engine>-<threads>t.json`. On Linux with
 `numactl`, `--pin physical` (the default there) binds each run to the first N
 physical cores of `--numa-node` and to that node's memory, so N threads means N
-cores. `suite.json` records the commands, source revision, host and the load
-average around every run. Rerunning with the same output directory skips
-completed runs.
+cores. `suite.json` records the commands and source revision and, for each
+run, the host settings, the SHA-256 of its result file and how much CPU time
+other processes used on the benchmark's cores. Rerunning with the same output
+directory skips completed runs.
 
 Quixote runs through `eval.py` in the project environment, so build and install
 the package first ("Run it yourself" in docs/user/benchmarks.md lists the
@@ -24,7 +25,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import resource
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -34,7 +37,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.tpch import harness
-from benchmarks.tpch.cpus import physical_cores
+from benchmarks.tpch.cpus import allowed_cpus, physical_cores, with_siblings
 
 ENGINES = ("quixote", "duckdb", "acero", "datafusion")
 
@@ -177,6 +180,111 @@ def validate_resume_manifest(existing: dict, expected: dict) -> None:
         )
 
 
+def host_environment() -> dict:
+    """Kernel settings that change benchmark results, where the host exposes them."""
+    files = {
+        "cpu_governor": "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor",
+        "cpu_boost": "/sys/devices/system/cpu/cpufreq/boost",
+        "smt": "/sys/devices/system/cpu/smt/control",
+        "transparent_hugepages": "/sys/kernel/mm/transparent_hugepage/enabled",
+    }
+    found = {}
+    for name, path in files.items():
+        try:
+            found[name] = Path(path).read_text().strip()
+        except OSError:
+            continue
+    return found
+
+
+def busy_cpu_seconds(cpus: list[int], stat_path: Path = Path("/proc/stat")) -> float | None:
+    """CPU seconds spent running anything on `cpus` since boot, or on every CPU when the list is empty."""
+    try:
+        lines = stat_path.read_text().splitlines()
+    except OSError:
+        return None
+    wanted = {f"cpu{c}" for c in cpus}
+    ticks = 0
+    for line in lines:
+        fields = line.split()
+        if not fields or not fields[0].startswith("cpu") or fields[0] == "cpu":
+            continue
+        if wanted and fields[0] not in wanted:
+            continue
+        user, nice, system, _idle, _iowait, irq, softirq, steal = (int(x) for x in fields[1:9])
+        ticks += user + nice + system + irq + softirq + steal
+    return ticks / os.sysconf("SC_CLK_TCK")
+
+
+def background_cpus(cpus: list[int], interval: float = 1.0) -> float | None:
+    """Average number of busy CPUs among `cpus` over `interval` seconds, measured while idle."""
+    before = busy_cpu_seconds(cpus)
+    if before is None:
+        return None
+    time.sleep(interval)
+    return round((busy_cpu_seconds(cpus) - before) / interval, 2)
+
+
+def wait_until_quiet(cpus: list[int], limit: float | None, timeout: float) -> float | None:
+    """Return the background load before a run, waiting for it to fall to `limit` when one is set."""
+    deadline = time.monotonic() + timeout
+    while True:
+        busy = background_cpus(cpus)
+        if busy is None or limit is None or busy <= limit:
+            return busy
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"other processes keep {busy} of the benchmark's CPUs busy (limit {limit}); "
+                "wait for the machine to go quiet or raise --max-background-cpus"
+            )
+        time.sleep(4.0)
+
+
+def run_engine(cmd: list[str], env: dict, timeout: float | None) -> bool:
+    """Run one engine process tree to completion. False means it was stopped at `timeout`."""
+    process = subprocess.Popen(cmd, cwd=REPO_ROOT, env=env, start_new_session=True)
+    try:
+        code = process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+        return False
+    except BaseException:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+        raise
+    if code:
+        raise subprocess.CalledProcessError(code, cmd)
+    return True
+
+
+def is_recorded_report(path: Path, engine: str, threads: int, manifest: dict) -> bool:
+    """True when `path` is a complete report that the manifest records exactly once, unchanged."""
+    if not is_complete_report(path, engine, threads):
+        return False
+    records = [r for r in manifest.get("runs", []) if r.get("result") == path.name]
+    return (
+        len(records) == 1
+        and (records[0]["engine"], records[0]["threads"]) == (engine, threads)
+        and records[0].get("sha256") == hashlib.sha256(path.read_bytes()).hexdigest()
+    )
+
+
+def monitored_cpus(pinned: list[int]) -> list[int]:
+    """The logical CPUs whose load can slow a run.
+
+    A run shares its physical cores with their other hardware threads, whether or
+    not the process may run on them. An unpinned run may use any CPU the process
+    is allowed.
+    """
+    return with_siblings(pinned or allowed_cpus())
+
+
+def children_cpu_seconds() -> float:
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return usage.ru_utime + usage.ru_stime
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data-dir", type=Path, required=True)
@@ -193,6 +301,13 @@ def main() -> None:
     has_numactl = sys.platform == "linux" and shutil.which("numactl") is not None
     parser.add_argument("--pin", choices=("physical", "none"), default="physical" if has_numactl else "none")
     parser.add_argument("--numa-node", type=int, default=0)
+    parser.add_argument("--max-background-cpus", type=float, default=None,
+                        help="Before each run, wait until other processes keep no more than this many of the "
+                             "benchmark's CPUs busy, and stop if they still do after --settle-timeout")
+    parser.add_argument("--settle-timeout", type=float, default=600.0, help="Seconds to wait for a quiet machine")
+    parser.add_argument("--run-timeout", type=float, default=None,
+                        help="Stop an engine run after this many seconds, record it as timed out and skip that "
+                             "engine's lower thread counts")
     args = parser.parse_args()
 
     args.data_dir = args.data_dir.resolve()
@@ -228,16 +343,31 @@ def main() -> None:
         parser.error(str(exc))
     manifest.update(expected)
 
+    def save_manifest() -> None:
+        tmp = manifest_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(manifest, indent=2) + "\n")
+        tmp.replace(manifest_path)
+
+    # An engine that timed out is not tried again at that thread count or below.
+    timed_out = {r["engine"]: r["threads"] for r in manifest["runs"] if r.get("status") == "timed_out"}
     for threads in thread_counts:
         for engine in engines:
+            if engine in timed_out and threads <= timed_out[engine]:
+                at = "" if threads == timed_out[engine] else f" at {timed_out[engine]} threads"
+                print(f"skip {engine} {threads}t (timed out{at})", flush=True)
+                continue
             out = args.out_dir / f"{engine}-{threads}t.json"
             if out.exists():
-                if is_complete_report(out, engine, threads):
+                if is_recorded_report(out, engine, threads, manifest):
                     print(f"skip {out.name} (verified)", flush=True)
                     continue
+                # An incomplete report, or one written just before an interruption
+                # that suite.json never recorded, cannot be published. Run it again.
                 failed_copy = out.with_name(f"{out.stem}.failed{out.suffix}")
                 out.replace(failed_copy)
-                print(f"retry {out.name} (incomplete report saved to {failed_copy.name})", flush=True)
+                print(f"retry {out.name} (incomplete or unrecorded report saved to {failed_copy.name})", flush=True)
+            # The new run replaces any earlier record of this result.
+            manifest["runs"] = [r for r in manifest["runs"] if r.get("result") != out.name]
             tmp_out = out.with_name(f"{out.stem}.tmp{out.suffix}")
             tmp_out.unlink(missing_ok=True)
             cmd, extra_env = engine_command(engine, args, threads, tmp_out)
@@ -245,11 +375,37 @@ def main() -> None:
             if pinned:
                 cpus = ",".join(str(c) for c in pinned)
                 cmd = ["numactl", f"--physcpubind={cpus}", f"--membind={args.numa_node}", *cmd]
+            watched = monitored_cpus(pinned)
+            try:
+                background = wait_until_quiet(watched, args.max_background_cpus, args.settle_timeout)
+            except RuntimeError as exc:
+                parser.exit(1, f"{engine} {threads}t: {exc}\n")
             print(f"== {engine} {threads}t: {' '.join(cmd)}", flush=True)
             load_before = os.getloadavg()
             started = time.time()
+            busy_before, own_before = busy_cpu_seconds(watched), children_cpu_seconds()
+            record = {
+                "engine": engine,
+                "threads": threads,
+                "command": cmd,
+                "env": extra_env,
+                "cpus": pinned,
+                # Other processes are measured on these CPUs, against this many CPUs of capacity.
+                "monitored_cpus": watched,
+                "capacity_cpus": len(pinned) or len(allowed_cpus()) or len(watched),
+                # Settings can change between the runs of a resumed suite.
+                "environment": host_environment(),
+                "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started)),
+                "background_cpus_before": background,
+            }
             try:
-                subprocess.run(cmd, cwd=REPO_ROOT, env={**os.environ, **extra_env}, check=True)
+                if not run_engine(cmd, {**os.environ, **extra_env}, args.run_timeout):
+                    tmp_out.unlink(missing_ok=True)
+                    print(f"{engine} {threads}t timed out after {args.run_timeout:g} s", flush=True)
+                    timed_out[engine] = threads
+                    manifest["runs"].append({**record, "status": "timed_out", "limit_s": args.run_timeout})
+                    save_manifest()
+                    continue
                 if engine == "quixote":
                     normalize_quixote(tmp_out, args, len(pinned) or None)
                 if not is_complete_report(tmp_out, engine, threads):
@@ -259,22 +415,21 @@ def main() -> None:
                 if tmp_out.exists():
                     tmp_out.replace(out.with_name(f"{out.stem}.failed{out.suffix}"))
                 raise
-            manifest["runs"].append(
-                {
-                    "engine": engine,
-                    "threads": threads,
-                    "command": cmd,
-                    "env": extra_env,
-                    "cpus": pinned,
-                    "result": out.name,
-                    "wall_s": round(time.time() - started, 1),
-                    "loadavg_before": [round(x, 2) for x in load_before],
-                    "loadavg_after": [round(x, 2) for x in os.getloadavg()],
-                }
+            wall = time.time() - started
+            record.update(
+                result=out.name,
+                sha256=hashlib.sha256(out.read_bytes()).hexdigest(),
+                wall_s=round(wall, 1),
+                loadavg_before=[round(x, 2) for x in load_before],
+                loadavg_after=[round(x, 2) for x in os.getloadavg()],
             )
-            tmp = manifest_path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(manifest, indent=2) + "\n")
-            tmp.replace(manifest_path)
+            if busy_before is not None:
+                # CPU time on the monitored CPUs that the benchmark's own processes did not use.
+                own = children_cpu_seconds() - own_before
+                busy = busy_cpu_seconds(watched) - busy_before
+                record.update(benchmark_cpu_s=round(own, 1), other_cpu_s=round(max(0.0, busy - own), 1))
+            manifest["runs"].append(record)
+            save_manifest()
 
 
 if __name__ == "__main__":

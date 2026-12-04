@@ -156,7 +156,9 @@ def main() -> None:
         sys.path.insert(0, str(REPO_ROOT / "scripts"))
         import render_benchmark_charts as charts
 
-        data = charts.load_scaling(out_dir)
+        # A local chart states how busy the machine was and whether the checkout had
+        # uncommitted changes. Only a published chart refuses such runs.
+        data = charts.load_scaling(out_dir, publication=False)
         for mode in ("light", "dark"):
             (out_dir / f"scaling-{mode}.svg").write_text(charts.render_scaling_svg(data, mode))
     print(f"Results, summary.md and charts are in {out_dir}")

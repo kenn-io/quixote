@@ -177,6 +177,15 @@ open; research checkpoints do not replace delivery.
   workers. Arena capacity is an upper bound; measure actual enqueued-task
   concurrency. Do not change process-wide TBB controls to force a library's
   requested worker count.
+- Draw benchmark charts only from complete `benchmarks/tpch/suite.py` output.
+  Never render one from placeholder or invented numbers, even to check a
+  layout: a picture of made-up results was once passed on as a measurement. Use
+  a real results directory, or assert on the SVG text in a test. Published
+  TPC-H sweeps run from a clean checkout with `--max-background-cpus`, so
+  `suite.json` shows the machine was quiet.
+- Keep benchmark result files off `main` and off code branches. Commit a
+  sweep's whole output directory to the orphan `benchmark-data` branch, and
+  draw charts from a checkout of it at `build/benchmark-data`.
 - Prioritize measured throughput, CPU use, memory and latency. Code size is a
   diagnostic, not an independent acceptance gate.
 - Use fresh regular-file copies at a fixed launch path for timing. Preserve

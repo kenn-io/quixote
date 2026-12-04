@@ -1,18 +1,23 @@
 """Generate light and dark SVG TPC-H benchmark charts from measured JSON results.
 
-Usage:
+Result files are kept on the `benchmark-data` branch, not with the code. Check
+it out once, then draw the charts:
+
+  git fetch origin benchmark-data
+  git worktree add build/benchmark-data benchmark-data
   uv run --no-sync python scripts/render_benchmark_charts.py
 """
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
 import math
 import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-RESULTS_DIR = ROOT / "benchmarks" / "tpch" / "results"
-SCALING_DIR = RESULTS_DIR / "sf100-scaling"
+DATA_DIR = ROOT / "build" / "benchmark-data"
 ASSETS_DIR = ROOT / "docs" / "user" / "assets"
 
 PALETTES = {
@@ -54,9 +59,9 @@ FONT_SANS = "-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Hel
 FONT_MONO = "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
 
 
-def _load_suite(quixote_file: str, datafusion_file: str) -> dict:
-    qj = json.loads((RESULTS_DIR / quixote_file).read_text())
-    dj = json.loads((RESULTS_DIR / datafusion_file).read_text())
+def _load_suite(quixote_file: Path, datafusion_file: Path) -> dict:
+    qj = json.loads(quixote_file.read_text())
+    dj = json.loads(datafusion_file.read_text())
     qq = {r["query"]: r for r in qj["queries"]}
     dq = {r["query"]: r for r in dj["queries"]}
     queries = []
@@ -247,18 +252,97 @@ SCALING_ENGINES = (
 )
 
 
-def load_scaling(directory: Path) -> dict:
-    """Total median seconds per engine and thread count from a suite output directory."""
+# Other processes may use at most this share of the benchmark's cores during a published run.
+MAX_OTHER_CPU_SHARE = 0.02
+QUERY_NAMES = {f"Q{n:02d}" for n in range(1, 23)}
+
+
+def other_cpu_share(record: dict) -> float:
+    """Share of a run's CPU capacity that other processes used while it ran."""
+    capacity = record.get("capacity_cpus") or len(record.get("cpus") or ()) or record["threads"]
+    return record["other_cpu_s"] / (record["wall_s"] * capacity)
+
+
+def _verified_total(path: Path, suite: dict, publication: bool) -> tuple[dict, dict, float]:
+    """Check one engine report against its suite record and return (report, record, total seconds).
+
+    A chart may only show what the suite measured: the report must be the file the
+    suite recorded, with all 22 answers verified and a total that its own per-query
+    medians add up to.
+    """
+    report = json.loads(path.read_text())
+    records = [r for r in suite.get("runs", []) if r.get("result") == path.name]
+    if len(records) != 1 or (records[0]["engine"], records[0]["threads"]) != (report.get("engine"), report.get("threads")):
+        raise ValueError(f"{path}: suite.json does not record this run")
+    record = records[0]
+    # Sweeps from before the suite hashed its reports can still be drawn for
+    # local viewing. A published report must match its recorded hash.
+    if "sha256" not in record:
+        if publication:
+            raise ValueError(f"{path}: the suite recorded no hash for this report")
+    elif hashlib.sha256(path.read_bytes()).hexdigest() != record["sha256"]:
+        raise ValueError(f"{path}: contents differ from what the suite recorded")
+    queries = report.get("queries") or []
+    if {q.get("query") for q in queries} != QUERY_NAMES or len(queries) != 22:
+        raise ValueError(f"{path}: does not hold exactly the 22 TPC-H queries")
+    if any(q.get("status") != "pass" or not q.get("median_ms", 0) > 0 for q in queries):
+        raise ValueError(f"{path}: not all 22 queries passed")
+    if report.get("runs") != suite.get("timed_runs") or any(
+        len(q["samples_ms"]) != report["runs"] for q in queries if "samples_ms" in q
+    ):
+        raise ValueError(f"{path}: timed runs differ from the suite's setting")
+    total_ms = sum(q["median_ms"] for q in queries)
+    if abs(total_ms - report.get("total_median_ms", -1.0)) > 0.5:
+        raise ValueError(f"{path}: total does not equal the sum of its query medians")
+    if not report.get("version"):
+        raise ValueError(f"{path}: engine version missing")
+    if publication:
+        if "other_cpu_s" not in record:
+            raise ValueError(f"{path}: the suite did not measure what other processes used during this run")
+        if other_cpu_share(record) > MAX_OTHER_CPU_SHARE:
+            raise ValueError(
+                f"{path}: other processes used {other_cpu_share(record):.1%} of the benchmark's cores during this run"
+            )
+    return report, record, report["total_median_ms"] / 1000.0
+
+
+def load_scaling(directory: Path, publication: bool = True) -> dict:
+    """Total median seconds per engine and thread count from one suite output directory.
+
+    One directory is one sweep. `suite.py` refuses to add runs to a directory from
+    another commit, host, dataset or configuration, so everything read here was
+    measured alike. Reports that the suite did not record, or that are incomplete,
+    raise ValueError.
+
+    A chart for publication also needs a clean, committed source tree and runs
+    during which other processes used at most MAX_OTHER_CPU_SHARE of the cores.
+    With `publication` false the chart is drawn anyway and says so.
+    """
     suite = json.loads((directory / "suite.json").read_text())
+    commit = suite.get("source", {}).get("commit", "")
+    dirty = suite.get("source", {}).get("dirty") is not False
+    if not re.fullmatch(r"[0-9a-f]{40}", commit) or (dirty and publication):
+        raise ValueError(f"{directory}: not measured from a clean, committed source tree")
+    built = commit + ("+uncommitted" if dirty else "")
     totals: dict[str, dict[int, float]] = {}
     versions: dict[str, str] = {}
+    records: list[dict] = []
+    placements: dict[int, list[int]] = {}
     for path in sorted(directory.glob("*-*t.json")):
-        report = json.loads(path.read_text())
-        if report["summary"]["passed"] != 22:
-            raise ValueError(f"{path.name}: not all 22 queries passed")
-        totals.setdefault(report["engine"], {})[report["threads"]] = report["total_median_ms"] / 1000.0
-        versions[report["engine"]] = report["version"]
-    return {"suite": suite, "totals": totals, "versions": versions}
+        if path.stem.endswith((".tmp", ".failed")):
+            continue
+        report, record, seconds = _verified_total(path, suite, publication)
+        engine, threads = report["engine"], report["threads"]
+        if versions.setdefault(engine, report["version"]) != report["version"]:
+            raise ValueError(f"{path}: {engine} {report['version']} differs from {versions[engine]} at other thread counts")
+        if placements.setdefault(threads, record.get("cpus") or []) != (record.get("cpus") or []):
+            raise ValueError(f"{path}: bound to different CPUs than another engine at {threads} threads")
+        totals.setdefault(engine, {})[threads] = seconds
+        records.append(record)
+    if not totals:
+        raise ValueError(f"{directory}: no engine reports")
+    return {"suite": suite, "totals": totals, "versions": versions, "commits": dict.fromkeys(totals, built),
+            "records": records}
 
 
 def _marker(shape: str, x: float, y: float, color: str, ring: str) -> str:
@@ -277,7 +361,7 @@ def _marker(shape: str, x: float, y: float, color: str, ring: str) -> str:
 def render_scaling_svg(data: dict, mode: str) -> str:
     p = PALETTES[mode]
     totals = data["totals"]
-    w, h = 760, 400
+    w, h = 760, 416
     left, right, top, bottom = 64, 616, 78, 336
     threads = sorted({n for series in totals.values() for n in series})
     lo_t, hi_t = math.log2(threads[0]), math.log2(threads[-1])
@@ -298,12 +382,17 @@ def render_scaling_svg(data: dict, mode: str) -> str:
         return bottom - (math.log10(sec) - math.log10(y_lo)) / (math.log10(y_hi) - math.log10(y_lo)) * (bottom - top)
 
     cpu = re.sub(r"\s+\d+-Core Processor$", "", data["suite"]["host"]["cpu_model"])
+    # Name the scale factor and engines that were measured, not the published ones.
+    scale = data["suite"].get("data_scale")
+    workload = f"TPC-H SF {scale}" if scale else "TPC-H"
+    shown = [name for key, name, *_ in SCALING_ENGINES if key in totals]
+    engines = shown[0] if len(shown) == 1 else ", ".join(shown[:-1]) + " and " + shown[-1]
     placement = " · one socket" if data["suite"].get("pin") == "physical" else ""
     out = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" '
-        f'aria-label="TPC-H SF 100 total time from 1 to {threads[-1]} cores for Quixote, DuckDB, Acero and DataFusion">',
+        f'aria-label="{workload} total time from {threads[0]} to {threads[-1]} cores for {engines}">',
         f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12" fill="{p["card_bg"]}" stroke="{p["border"]}"/>',
-        f'  <text x="24" y="34" font-family="{FONT_SANS}" font-size="15" font-weight="650" fill="{p["text"]}">TPC-H SF 100 total time by core count (22 queries)</text>',
+        f'  <text x="24" y="34" font-family="{FONT_SANS}" font-size="15" font-weight="650" fill="{p["text"]}">{workload} total time by core count (22 queries)</text>',
         f'  <text x="24" y="54" font-family="{FONT_SANS}" font-size="12" fill="{p["subtle"]}">{cpu}{placement} · log scales · lower is better</text>',
     ]
     for sec in y_ticks:
@@ -324,7 +413,9 @@ def render_scaling_svg(data: dict, mode: str) -> str:
         base = q[threads[0]]
         x1, y1 = px(threads[0]), py(base)
         x2, y2 = px(threads[-1]), py(base * threads[0] / threads[-1])
-        out.append(f'  <line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="{p["quixote"]}" stroke-opacity="0.35" stroke-width="1.5" stroke-dasharray="1,4" stroke-linecap="round"/>')
+        # The reference usually ends below the lowest tick; keep it inside the plot.
+        out.append(f'  <clipPath id="plot"><rect x="{left}" y="{top}" width="{right - left}" height="{bottom - top}"/></clipPath>')
+        out.append(f'  <line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" clip-path="url(#plot)" stroke="{p["quixote"]}" stroke-opacity="0.35" stroke-width="1.5" stroke-dasharray="1,4" stroke-linecap="round"/>')
         out.append(f'  <line x1="{w - 214}" y1="30" x2="{w - 190}" y2="30" stroke="{p["quixote"]}" stroke-opacity="0.5" stroke-width="1.5" stroke-dasharray="1,4" stroke-linecap="round"/>')
         out.append(f'  <text x="{w - 184}" y="34" font-family="{FONT_SANS}" font-size="11" fill="{p["subtle"]}">Quixote with perfect scaling</text>')
 
@@ -355,7 +446,21 @@ def render_scaling_svg(data: dict, mode: str) -> str:
         out.append(f'  <text x="{right + 86}" y="{y + 4:.1f}" font-family="{FONT_MONO}" font-size="11" fill="{color}">{sec:.1f}s</text>')
 
     versions = data["versions"]
-    rev = data["suite"]["source"]["commit"][:7]
+    rev = data.get("commits", {}).get("quixote", data["suite"]["source"]["commit"])
+    rev = rev[:7] + (" with uncommitted changes" if rev.endswith("+uncommitted") else "")
+    suite = data["suite"]
+    measured = [f'Measured by benchmarks/tpch/suite.py · median of {suite.get("timed_runs", "?")} timed runs per query']
+    if suite.get("pin") == "physical":
+        measured.append("one thread per pinned physical core")
+    records = data.get("records", [])
+    if records and all("other_cpu_s" in r for r in records):
+        measured.append(f"other processes used at most {max(map(other_cpu_share, records)):.1%} of those cores")
+    days = sorted({r["started_utc"][:10] for r in records if r.get("started_utc")})
+    if days:
+        measured.append(days[0] if len(days) == 1 else f"{days[0]} to {days[-1]}")
+    out.append(
+        f'  <text x="24" y="{h - 28}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">{" · ".join(measured)}</text>'
+    )
     out.append(
         f'  <text x="24" y="{h - 12}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">'
         f'Quixote {rev} · DuckDB {versions.get("duckdb", "?")} · Arrow Acero {versions.get("acero", "?")} · '
@@ -378,15 +483,18 @@ def render_logo_svg() -> str:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--data-dir", type=Path, default=DATA_DIR,
+                        help="Checkout of the benchmark-data branch (default: build/benchmark-data)")
+    args = parser.parse_args()
+    runs = args.data_dir / "tpch" / "sf100-8t"
+    if not runs.is_dir():
+        parser.exit(1, f"{runs} not found. Check out the benchmark-data branch first:\n"
+                       "  git fetch origin benchmark-data\n"
+                       "  git worktree add build/benchmark-data benchmark-data\n")
     ASSETS_DIR.mkdir(parents=True, exist_ok=True)
-    linux = _load_suite(
-        "sf100-8t/linux-quixote-duckdb.json",
-        "sf100-8t/linux-datafusion.json",
-    )
-    m4 = _load_suite(
-        "sf100-8t/m4-quixote-duckdb.json",
-        "sf100-8t/m4-datafusion.json",
-    )
+    linux = _load_suite(runs / "linux-quixote-duckdb.json", runs / "linux-datafusion.json")
+    m4 = _load_suite(runs / "m4-quixote-duckdb.json", runs / "m4-datafusion.json")
 
     for mode in ("light", "dark"):
         (ASSETS_DIR / f"tpch-sf100-summary-{mode}.svg").write_text(
@@ -395,11 +503,6 @@ def main() -> None:
         (ASSETS_DIR / f"tpch-sf100-queries-{mode}.svg").write_text(
             render_queries_svg(linux, m4, mode)
         )
-
-    if (SCALING_DIR / "suite.json").exists():
-        scaling = load_scaling(SCALING_DIR)
-        for mode in ("light", "dark"):
-            (ASSETS_DIR / f"tpch-sf100-scaling-{mode}.svg").write_text(render_scaling_svg(scaling, mode))
 
     (ASSETS_DIR / "logo.svg").write_text(render_logo_svg())
     print(f"Wrote SVG assets to {ASSETS_DIR}")

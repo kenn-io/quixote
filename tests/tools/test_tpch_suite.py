@@ -1,8 +1,12 @@
 """Behavior of the shared TPC-H runner harness and suite core selection."""
 from decimal import Decimal
+import hashlib
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
+import time
 
 import pytest
 
@@ -270,3 +274,230 @@ def test_run_passes_explicit_build_dir_to_pip_and_suite(tmp_path: Path, monkeypa
     suite_cmd = next(c for c in commands if any("suite.py" in arg for arg in c))
     assert f"build-dir={expected_build}" in pip_cmd
     assert suite_cmd[suite_cmd.index("--build-dir") + 1] == str(expected_build)
+
+
+def _scaling_dir(root: Path, name: str, commit: str, cpu: str, reports: list[tuple[str, int, float]]) -> Path:
+    """A results directory shaped like suite.py output: one recorded, hashed report per run."""
+    directory = root / name
+    directory.mkdir()
+    suite_info = {"source": {"commit": commit, "dirty": False}, "host": {"cpu_model": cpu},
+                  "pin": "physical", "dataset_sha256": "d" * 64, "timed_runs": 3, "runs": []}
+    for engine, threads, seconds in reports:
+        each = seconds * 1000 / 22
+        report = {"engine": engine, "threads": threads, "version": "1", "runs": 3,
+                  "total_median_ms": seconds * 1000, "summary": {"passed": 22, "failed": 0, "total": 22},
+                  "queries": [{"query": f"Q{n:02d}", "status": "pass", "median_ms": each, "samples_ms": [each] * 3}
+                              for n in range(1, 23)]}
+        path = directory / f"{engine}-{threads}t.json"
+        path.write_text(json.dumps(report))
+        suite_info["runs"].append({"engine": engine, "threads": threads, "result": path.name,
+                                   "cpus": list(range(threads)), "wall_s": seconds * 4,
+                                   "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                                   "started_utc": "2026-12-04T10:00:00Z", "other_cpu_s": 0.0})
+    (directory / "suite.json").write_text(json.dumps(suite_info))
+    return directory
+
+
+def _rewrite(path: Path, change) -> None:
+    value = json.loads(path.read_text())
+    change(value)
+    path.write_text(json.dumps(value))
+
+
+def _edit_report(directory: Path, name: str, change) -> None:
+    """Change a report and record the new file, as if the suite had measured it that way."""
+    _rewrite(directory / name, change)
+    digest = hashlib.sha256((directory / name).read_bytes()).hexdigest()
+    _rewrite(directory / "suite.json",
+             lambda m: next(r for r in m["runs"] if r["result"] == name).update(sha256=digest))
+
+
+def test_load_scaling_reads_one_sweep_and_names_its_commit(tmp_path: Path):
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import render_benchmark_charts as charts
+
+    sweep = _scaling_dir(tmp_path, "sweep", "b" * 40, "CPU",
+                         [("quixote", 8, 20.0), ("quixote", 4, 36.0), ("duckdb", 8, 30.0)])
+    data = charts.load_scaling(sweep)
+    assert data["totals"] == {"duckdb": {8: 30.0}, "quixote": {8: 20.0, 4: 36.0}}
+    svg = charts.render_scaling_svg(data, "light")
+    assert "Quixote bbbbbbb" in svg
+    assert "median of 3 timed runs" in svg and "2026-12-04" in svg
+
+
+def test_load_scaling_draws_only_what_the_suite_recorded(tmp_path: Path):
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import render_benchmark_charts as charts
+
+    def fresh(name: str) -> Path:
+        return _scaling_dir(tmp_path, name, "a" * 40, "CPU", [("quixote", 8, 50.0)])
+
+    # A report holding only a total, as a hand-written placeholder would.
+    bare = fresh("bare")
+    (bare / "duckdb-8t.json").write_text(json.dumps(
+        {"engine": "duckdb", "threads": 8, "version": "x", "total_median_ms": 1.0, "summary": {"passed": 22}}))
+    with pytest.raises(ValueError, match="does not record this run"):
+        charts.load_scaling(bare)
+
+    edited = fresh("edited")
+    _rewrite(edited / "quixote-8t.json", lambda r: r.update(total_median_ms=1000.0))
+    with pytest.raises(ValueError, match="differ from what the suite recorded"):
+        charts.load_scaling(edited)
+
+    unhashed = fresh("unhashed")
+    _rewrite(unhashed / "suite.json", lambda m: m["runs"][0].pop("sha256"))
+    with pytest.raises(ValueError, match="recorded no hash"):
+        charts.load_scaling(unhashed)
+    # An early sweep that recorded no hashes can still be looked at, but not published.
+    assert charts.load_scaling(unhashed, publication=False)["totals"] == {"quixote": {8: 50.0}}
+
+    inconsistent = fresh("inconsistent")
+    _edit_report(inconsistent, "quixote-8t.json", lambda r: r.update(total_median_ms=1000.0))
+    with pytest.raises(ValueError, match="sum of its query medians"):
+        charts.load_scaling(inconsistent)
+
+    failed = fresh("failed")
+    _edit_report(failed, "quixote-8t.json", lambda r: r["queries"][3].update(status="fail"))
+    with pytest.raises(ValueError, match="not all 22 queries passed"):
+        charts.load_scaling(failed)
+
+    dirty = fresh("dirty")
+    _rewrite(dirty / "suite.json", lambda m: m["source"].update(dirty=True))
+    with pytest.raises(ValueError, match="clean, committed source tree"):
+        charts.load_scaling(dirty)
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    (empty / "suite.json").write_text((dirty / "suite.json").read_text().replace('"dirty": true', '"dirty": false'))
+    with pytest.raises(ValueError, match="no engine reports"):
+        charts.load_scaling(empty)
+
+
+def test_busy_cpu_seconds_sums_the_named_cpus(tmp_path: Path):
+    from benchmarks.tpch import suite
+
+    stat = tmp_path / "stat"
+    stat.write_text(
+        "cpu  900 0 900 5000 0 0 0 0 0 0\n"
+        "cpu0 100 10 50 9000 5 3 2 1 0 0\n"
+        "cpu1 400 0 200 8000 0 0 0 0 0 0\n"
+        "cpu10 7 0 0 100 0 0 0 0 0 0\n"
+        "intr 12345\n"
+    )
+    tick = os.sysconf("SC_CLK_TCK")
+    assert suite.busy_cpu_seconds([0], stat) == pytest.approx(166 / tick)
+    assert suite.busy_cpu_seconds([1, 10], stat) == pytest.approx(607 / tick)
+    assert suite.busy_cpu_seconds([], stat) == pytest.approx(773 / tick)
+    assert suite.busy_cpu_seconds([0], tmp_path / "missing") is None
+
+
+def test_run_engine_stops_a_run_at_its_time_limit(tmp_path: Path):
+    from benchmarks.tpch import suite
+
+    pid_file = tmp_path / "pid"
+    slow = [sys.executable, "-c",
+            f"import os, time, pathlib; pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(60)"]
+    started = time.monotonic()
+    assert suite.run_engine(slow, dict(os.environ), timeout=1.0) is False
+    assert time.monotonic() - started < 30
+    # The child was killed and reaped before run_engine returned, so its PID is gone.
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), 0)
+    assert suite.run_engine([sys.executable, "-c", "pass"], dict(os.environ), timeout=30) is True
+    with pytest.raises(subprocess.CalledProcessError):
+        suite.run_engine([sys.executable, "-c", "raise SystemExit(3)"], dict(os.environ), timeout=30)
+
+
+def test_monitored_cpus_include_the_other_threads_of_pinned_cores(tmp_path: Path, monkeypatch):
+    from benchmarks.tpch import suite
+
+    for cpu in range(8):
+        topo = tmp_path / "cpu" / f"cpu{cpu}" / "topology"
+        topo.mkdir(parents=True)
+        (topo / "thread_siblings_list").write_text(f"{cpu % 4},{cpu % 4 + 4}\n")
+    monkeypatch.setattr(cpus, "SYSFS", tmp_path)
+    monkeypatch.setattr(cpus, "_allowed_cpus", lambda: {0, 1, 2, 5})
+    assert suite.monitored_cpus([0, 1]) == [0, 1, 4, 5]
+    # An unpinned run can land on any allowed CPU. Load on the other thread of
+    # such a core slows it too, even where the process may not run there.
+    assert suite.monitored_cpus([]) == [0, 1, 2, 4, 5, 6]
+
+
+def test_resume_reruns_reports_the_manifest_does_not_record_once(tmp_path: Path):
+    from benchmarks.tpch import suite
+
+    directory = _scaling_dir(tmp_path, "sweep", "a" * 40, "CPU", [("duckdb", 8, 30.0)])
+    report = directory / "duckdb-8t.json"
+    manifest = json.loads((directory / "suite.json").read_text())
+    assert suite.is_recorded_report(report, "duckdb", 8, manifest)
+    # Written just before an interruption: complete, but suite.json never recorded it.
+    assert not suite.is_recorded_report(report, "duckdb", 8, {"runs": []})
+    assert not suite.is_recorded_report(report, "duckdb", 8, {"runs": manifest["runs"] * 2})
+    _rewrite(report, lambda r: r.update(version="2"))
+    assert not suite.is_recorded_report(report, "duckdb", 8, manifest)
+
+
+def test_engines_at_one_core_count_must_share_the_same_cpus(tmp_path: Path):
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import render_benchmark_charts as charts
+
+    sweep = _scaling_dir(tmp_path, "sweep", "a" * 40, "CPU", [("quixote", 8, 50.0), ("duckdb", 8, 30.0)])
+    assert set(charts.load_scaling(sweep)["totals"]) == {"quixote", "duckdb"}
+    _rewrite(sweep / "suite.json", lambda m: m["runs"][0].update(cpus=list(range(8, 16))))
+    with pytest.raises(ValueError, match="different CPUs"):
+        charts.load_scaling(sweep)
+
+
+def test_a_noisy_run_is_refused_for_publication_but_drawn_for_its_owner(tmp_path: Path):
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import render_benchmark_charts as charts
+
+    noisy = _scaling_dir(tmp_path, "noisy", "a" * 40, "CPU", [("quixote", 8, 50.0)])
+    # 16 logical CPUs were monitored for a run on 8 physical cores.
+    _rewrite(noisy / "suite.json", lambda m: m["runs"][0].update(
+        other_cpu_s=200.0 * 8 * 0.05, capacity_cpus=8, monitored_cpus=list(range(16))))
+    with pytest.raises(ValueError, match="other processes used 5.0%"):
+        charts.load_scaling(noisy)
+    data = charts.load_scaling(noisy, publication=False)
+    assert "other processes used at most 5.0% of those cores" in charts.render_scaling_svg(data, "light")
+
+    # A run from before the suite measured other processes cannot show that the machine was quiet.
+    unmeasured = _scaling_dir(tmp_path, "unmeasured", "a" * 40, "CPU", [("quixote", 8, 50.0)])
+    _rewrite(unmeasured / "suite.json", lambda m: m["runs"][0].pop("other_cpu_s"))
+    with pytest.raises(ValueError, match="did not measure what other processes used"):
+        charts.load_scaling(unmeasured)
+    assert charts.load_scaling(unmeasured, publication=False)["totals"] == {"quixote": {8: 50.0}}
+
+
+def test_a_local_chart_draws_uncommitted_source_and_says_so(tmp_path: Path):
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import render_benchmark_charts as charts
+
+    dirty = _scaling_dir(tmp_path, "dirty", "a" * 40, "CPU", [("quixote", 8, 50.0), ("quixote", 4, 90.0)])
+    _rewrite(dirty / "suite.json", lambda m: m["source"].update(dirty=True))
+    with pytest.raises(ValueError, match="clean, committed source tree"):
+        charts.load_scaling(dirty)
+    svg = charts.render_scaling_svg(charts.load_scaling(dirty, publication=False), "light")
+    assert "Quixote aaaaaaa with uncommitted changes" in svg
+
+
+def test_the_chart_names_the_scale_and_engines_that_were_measured(tmp_path: Path):
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import render_benchmark_charts as charts
+
+    small = _scaling_dir(tmp_path, "sf10", "a" * 40, "CPU", [("quixote", 8, 5.0), ("quixote", 4, 9.0), ("duckdb", 8, 7.0)])
+    _rewrite(small / "suite.json", lambda m: m.update(data_scale="10"))
+    svg = charts.render_scaling_svg(charts.load_scaling(small), "light")
+    assert "TPC-H SF 10 total time by core count" in svg and "SF 100" not in svg
+    assert 'aria-label="TPC-H SF 10 total time from 4 to 8 cores for Quixote and DuckDB"' in svg
+
+
+def test_one_line_cannot_mix_engine_versions(tmp_path: Path):
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import render_benchmark_charts as charts
+
+    sweep = _scaling_dir(tmp_path, "sweep", "a" * 40, "CPU", [("duckdb", 8, 50.0), ("duckdb", 4, 90.0)])
+    assert charts.load_scaling(sweep)["totals"] == {"duckdb": {8: 50.0, 4: 90.0}}
+    _edit_report(sweep, "duckdb-8t.json", lambda r: r.update(version="2"))
+    with pytest.raises(ValueError, match="duckdb 2 differs from 1"):
+        charts.load_scaling(sweep)

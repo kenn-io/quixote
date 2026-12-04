@@ -40,6 +40,22 @@ def physical_cores(node: int) -> list[int]:
     return cores
 
 
+def with_siblings(cpus: list[int]) -> list[int]:
+    """`cpus` plus every hardware thread that shares a physical core with one of them."""
+    found = set(cpus)
+    for cpu in cpus:
+        try:
+            found.update(_cpu_list((SYSFS / "cpu" / f"cpu{cpu}" / "topology" / "thread_siblings_list").read_text()))
+        except OSError:
+            continue
+    return sorted(found)
+
+
+def allowed_cpus() -> list[int]:
+    """The logical CPUs this process may run on, or none where the platform does not say."""
+    return sorted(_allowed_cpus() or ())
+
+
 def core_count(node: int = 0) -> int:
     """Physical cores available to one run: one NUMA node on Linux, performance cores on macOS."""
     if sys.platform == "linux" and (SYSFS / "node" / f"node{node}").exists():

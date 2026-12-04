@@ -125,9 +125,10 @@ count is only a request to each engine.
 
 Each result file holds the per-query times, and `suite.json` records the exact
 command for every run, the source revision and the machine's load average
-before and after. The results behind this page are in
-[`benchmarks/tpch/results/`](https://github.com/kenn-io/quixote/tree/main/benchmarks/tpch/results),
-and `scripts/render_benchmark_charts.py` redraws the charts from them.
+before and after. The results behind this page are on the
+[`benchmark-data` branch](https://github.com/kenn-io/quixote/tree/benchmark-data),
+and `scripts/render_benchmark_charts.py` redraws the charts from a checkout of
+it.
 
 ## Per-query results at SF 100, 8 threads
 

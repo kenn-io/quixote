@@ -27,6 +27,28 @@ Parquet files with Python (`quixote-engine`) and C++20 APIs.
   Q01–Q22 verified against DuckDB 2.0.1 at SF 1.0, SF 10, and SF 100 on both
   Linux x86-64 and Apple Silicon.
 
+## High-thread contention (`c9a3c4e`)
+
+At 64 threads, Q22 and Q13 ran slower than at 8. Each aggregate scan morsel
+woke every waiting context, and each woken context took the runtime lock about
+four times before waiting again: Q22 at SF 100 woke 3.5 million contexts and
+took the lock 16 million times. `c9a3c4e` removes that per-morsel wake, makes
+CPU task entry lock-free, hands a finished context's successor to the same
+worker, replaces the pool's park lock with atomic accounting, and lets internal
+channels buffer several batches when memory allows.
+
+Measured on the Linux workstation at SF 100, two runs each, in-process:
+
+| Query | 8 threads | 64 threads before | 64 threads after |
+| --- | ---: | ---: | ---: |
+| Q22 | 0.67 s | 6.6 s | 0.38 s |
+| Q13 | 2.8 s | 8.8 s | 2.1 s |
+| Q02 | 0.46 s | 1.15 s | 0.61 s |
+
+Q02 is still slower at 64 threads than at 8. It makes about 1.3 million
+voluntary context switches, from many join and publication wakes that each
+wake about one context. That is the next contention case to study.
+
 ## Scaling past 32 cores (`ecad311`)
 
 At SF 100 the 22 TPC-H queries took as long on 64 cores as on 32, and kept
