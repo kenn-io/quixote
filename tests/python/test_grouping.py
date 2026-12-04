@@ -1122,3 +1122,23 @@ def test_compact_integer_groups_across_batches_with_sparse_tail():
     expected.update({None: 6, -(2**63): 3, 2**63 - 1: 3, -1: 6})
     assert result.num_rows == len(expected)
     assert dict(zip(result["k"].to_pylist(), result["total"].to_pylist())) == expected
+
+
+@pytest.mark.parametrize("contexts", [1, 8])
+def test_dense_counts_merge_across_many_contexts(contexts):
+    import random
+
+    # Wide enough that the merge splits the key range between contexts. Key 7
+    # stays under 65,536 in each batch and passes it only once the contexts'
+    # counts are added. Key 9 passes it inside a single batch.
+    keys = list(range(200_000)) + [7] * 30_000 + [9] * 70_000
+    random.Random(4).shuffle(keys)
+    batch = pa.record_batch({"k": pa.array(keys, pa.int64()), "v": pa.array([1] * len(keys), pa.int32())})
+    table = pa.Table.from_batches([batch] * 6)
+    with make_runtime(cpu_threads=contexts) as rt, qe.Session(rt) as session:
+        counts = session.from_arrow(table).group_by("k").agg(qe.col("v").count().alias("n"))
+        got = pa.table(counts.collect(max_contexts=contexts))
+    assert got.num_rows == 200_000
+    found = dict(zip(got["k"].to_pylist(), got["n"].to_pylist()))
+    assert found[7] == 6 + 180_000 and found[9] == 6 + 420_000
+    assert all(n == 6 for k, n in found.items() if k not in (7, 9))

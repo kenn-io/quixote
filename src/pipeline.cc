@@ -158,6 +158,8 @@ struct GroupContext {
   std::optional<size_t> range_begin;
   size_t readers = 0;
   bool last_slice_claimed = false;
+  // Dense counts that were merged into another context's and can be freed.
+  bool release = false;
 
   void Init(std::pmr::memory_resource* resource, const BoundPlan& plan) {
     state.emplace(resource, plan, &key_storage.emplace(resource));
@@ -661,7 +663,13 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           query.Wake();
           return InvokeResult::Ready;
         }
-        if (parallel_output_) query.Wake();
+        if (parallel_output_ || dense_merge_) query.Wake();
+      }
+      if (index < groups_.size() && groups_[index].release) {
+        groups_[index].release = false;
+        lock.unlock();
+        groups_[index].Reset();
+        lock.lock();
       }
       if (parallel_output_ && !finished_) {
         remaining = 0;
@@ -669,9 +677,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       if (!finished_ && eof_ && active_ == 0 && ordered_.empty()) {
         if (!groups_.empty()) {
-          if (!parallel_merge_ && index != 0) return InvokeResult::Waiting;
+          if (!parallel_merge_ && !dense_merge_ && index != 0) return InvokeResult::Waiting;
           ProfileScope merge(output_->op, "GroupBy.Merge", ProfilePhase::Probe);
-          const auto result = parallel_merge_ ? MergePartition(query, index, lock) : FinishGroups();
+          InvokeResult result;
+          if (parallel_merge_) result = MergePartition(query, index, lock);
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+          else if (dense_merge_) result = MergeDenseRange(query, lock);
+#endif
+          else result = FinishGroups();
           // Only progress consumes the invocation and wakes the scan contexts.
           if (result == InvokeResult::Ready) remaining = 0;
           if (finished_) query.Wake();
@@ -1194,6 +1207,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   struct GroupSlice {
     size_t source, begin, end;
     bool last;
+    // The range counts bitmap words of dense counts, not group IDs.
+    bool dense_words = false;
   };
 
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
@@ -1334,8 +1349,13 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (i != largest) to_merge += groups_[i].state->size();
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     const auto& destination = *groups_[largest].state;
-    if (!prefix_ && std::ranges::all_of(groups_, [&](const auto& g) { return destination.CoversDistinct(*g.state); }))
+    if (!prefix_ && std::ranges::all_of(groups_, [&](const auto& g) { return destination.CoversDistinct(*g.state); })) {
+      // Every context counted into its own array over the same key range.
+      // Adding them is independent per key, so split a wide range between
+      // the contexts instead of leaving one of them to add every array.
+      dense_merge_ = locals_.size() > 1 && groups_.size() > 1 && destination.DistinctWords() > kDenseMergeWords;
       return;
+    }
     if (spillable && (prefix_ || std::ranges::any_of(groups_, [](const auto& g) {
           return g.state->DistinctWords() != 0;
         })) && MergeWouldExceedShare(to_merge + destination.size())) {
@@ -1402,6 +1422,46 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return InvokeResult::Ready;
   }
 
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  // Adds one range of every context's dense counts to the merge target.
+  InvokeResult MergeDenseRange(QueryState& query, std::unique_lock<std::mutex>& lock) {
+    auto& target = *groups_[*merge_target_].state;
+    // merge_offset_ is the next bitmap word to claim.
+    const auto words = target.DistinctWords();
+    if (merge_offset_ == words) return InvokeResult::Waiting;
+    const auto begin = merge_offset_;
+    const auto count = std::min(kDenseMergeWords, words - begin);
+    merge_offset_ += count;
+    ++dense_merging_;
+    GroupState::DenseCarries carries(resource_.get());
+    size_t added = 0;
+    lock.unlock();
+    for (size_t i = 0; i < groups_.size(); ++i) {
+      const auto& source = *groups_[i].state;
+      if (i == *merge_target_ || begin >= source.DistinctWords()) continue;
+      added += target.MergeDistinctRange(source, begin, std::min(count, source.DistinctWords() - begin), carries);
+    }
+    lock.lock();
+    target.FinishDistinctRange(added, carries);
+    if (--dense_merging_ == 0 && merge_offset_ == words) {
+      // Each context frees its own counts before it emits. Freeing all of
+      // them here, on one context under the lock, held every other context
+      // back for longer than the merge took.
+      for (size_t i = 0; i < groups_.size(); ++i) groups_[i].release = i != *merge_target_;
+      merge_source_ = groups_.size();
+      merge_offset_ = 0;
+      dense_merge_ = false;
+      merged_ = true;
+      // Emitting is independent per key as well. Let every context emit a
+      // different part of the range; the ordered buffer keeps key order.
+      group_slices_.push_back({*merge_target_, 0, target.DistinctWords(), true, true});
+      parallel_output_ = true;
+      query.Wake();
+    }
+    return InvokeResult::Ready;
+  }
+#endif
+
   size_t GroupBatchRows(const GroupState& groups, size_t begin, size_t end, size_t max_rows = 32768) const {
     const auto count = std::min(max_rows, end - begin);
     if (!output_->set_counts) return count;
@@ -1430,7 +1490,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     auto& slice = group_slices_.back();
     auto& source = slice.source == groups_.size() ? *boundary_groups_ : groups_[slice.source];
     const auto begin = slice.begin;
-    const auto count = GroupBatchRows(*source.state, begin, slice.end);
+    const bool dense_words = slice.dense_words;
+    // 512 words hold at most one batch of 32,768 keys.
+    const auto count = dense_words ? std::min<size_t>(512, slice.end - begin) :
+        GroupBatchRows(*source.state, begin, slice.end);
     slice.begin += count;
     if (slice.begin == slice.end) {
       source.last_slice_claimed = slice.last;
@@ -1441,6 +1504,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     lock.unlock();
     auto& target = *source.state;
     std::optional<Batch> batch;
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    if (dense_words) {
+      auto keys = target.EmitDistinct(budget_, begin, count);
+      if (keys.num_rows()) batch = std::move(keys);
+    } else
+#endif
     if (count) batch = sum_filter_ ? sum_filter_->Reduce(budget_, resource_.get(), target, begin, count) :
         std::optional(ReduceGroups(budget_, resource_.get(), target.plan, target, begin, count));
     lock.lock();
@@ -1901,7 +1970,13 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::optional<std::size_t> merge_target_;
   std::size_t merge_source_ = 0, merge_offset_ = 0, group_output_ = 0;
   std::optional<ParallelGroupMerge> parallel_merge_;
-  bool merged_ = false, parallel_output_ = false;
+  // Bitmap words that one context adds per claim in a merge of dense counts.
+  static constexpr size_t kDenseMergeWords = 1024;
+  // dense_merge_: contexts are adding ranges of dense counts to the merge
+  // target. dense_merging_ counts those still adding a claimed range. They sit
+  // here, in existing padding, because a sink must still fit an 8 KiB grant.
+  bool merged_ = false, parallel_output_ = false, dense_merge_ = false;
+  uint32_t dense_merging_ = 0;
   std::unique_ptr<ScanState> scan_;
   std::pmr::vector<ScanKeyFilter> runtime_filters_;
   std::pmr::vector<PayloadFilter> payload_filters_;

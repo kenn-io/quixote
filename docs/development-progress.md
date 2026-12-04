@@ -84,10 +84,34 @@ measured with the same script. No query is more than 2% slower at 64 or 32
 cores. These are not the published benchmark numbers: they come from a
 diagnostic script, not `benchmarks/tpch/suite.py`.
 
-Still open at 64 cores: Q13 is unchanged at 2.1 s. After its scan ends it
-spends about 1.2 s finishing a 10-million-group aggregation, and raising the
-8-partition cap on the group merge did not help. Q09 (1.7 s) and Q21 (1.8 s)
-are next: their scans still run at about half the cores.
+### Q13's count merge
+
+Q13 counts orders per customer. Each context counts into its own array over
+the customer key range, 30 MB each, and the arrays are added together when
+the scan ends. One context added all of them, 32,768 keys per invocation, and
+then freed them: 1.2 s on one thread with 64 contexts, while the scan itself
+took 0.7 s. That is why Q13 was slower on 64 cores than on 32. The earlier
+note here blamed the 8-partition group merge, which Q13 does not use.
+
+The contexts now split the key range between them to add the arrays, each
+frees its own, and all of them emit the merged counts. Best of three runs,
+same host and script as above:
+
+| Cores | Q13 before | Q13 after | All 22 queries before | After |
+| ---: | ---: | ---: | ---: | ---: |
+| 64 | 2,087 ms | 1,014 ms | 16.47 s | 15.44 s |
+| 8 | 3,238 ms | 3,146 ms | 52.52 s | 52.38 s |
+
+Q22 also got faster, from 428 ms to 336 ms at 64 cores. Four
+queries measured 3% to 12% slower in that sweep (Q16, Q18, Q17, Q05). Seven
+more runs of each build, alternated twice, put them within 3% of each other.
+
+Still open at 64 cores:
+
+- Q13 spends about 0.4 s after the merge building its join table on one
+  thread: 0.25 s appending the 10 million keys batch by batch, then 0.1 s
+  preparing and filling the lookup.
+- Q09 (1.7 s) and Q21 (1.8 s) scans still run at about half the cores.
 
 ## SQL frontend (in progress on `feature/sql-and-adbc`)
 

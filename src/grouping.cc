@@ -854,6 +854,12 @@ bool GroupState::AccumulateNarrowSum(std::span<const Column> input, uint64_t beg
 }
 
 void GroupState::MergeDistinctWords(const GroupState& other, size_t begin, size_t count) {
+  DenseCarries carries(count_carries_.get_allocator().resource());
+  const auto added = MergeDistinctRange(other, begin, count, carries);
+  FinishDistinctRange(added, carries);
+}
+
+size_t GroupState::MergeDistinctRange(const GroupState& other, size_t begin, size_t count, DenseCarries& carries) {
   if (!dense_counts_.empty()) {
     const auto end = (begin + count) * 64;
     bool carried = false;
@@ -862,19 +868,26 @@ void GroupState::MergeDistinctWords(const GroupState& other, size_t begin, size_
       dense_counts_[i] += addend;
       carried |= dense_counts_[i] < addend;
     }
-    // Most ranges fit entirely in the low lanes. Update the sparse high
+    // Most ranges fit entirely in the low lanes. Collect the sparse high
     // parts in a second pass so that the common merge can vectorize.
     if (carried)
       for (size_t i = begin * 64; i < end; ++i)
-        if (dense_counts_[i] < other.dense_counts_[i]) count_carries_[i] += uint64_t{1} << 16;
+        if (dense_counts_[i] < other.dense_counts_[i]) carries.emplace_back(i, uint64_t{1} << 16);
     for (auto it = other.count_carries_.lower_bound(begin * 64);
          it != other.count_carries_.end() && it->first < end; ++it)
-      count_carries_[it->first] += it->second;
+      carries.emplace_back(it->first, it->second);
   }
+  size_t added = 0;
   for (size_t w = begin; w < begin + count; ++w) {
-    distinct_count_ += std::popcount(other.distinct_bits_[w] & ~distinct_bits_[w]);
+    added += std::popcount(other.distinct_bits_[w] & ~distinct_bits_[w]);
     distinct_bits_[w] |= other.distinct_bits_[w];
   }
+  return added;
+}
+
+void GroupState::FinishDistinctRange(size_t added, const DenseCarries& carries) {
+  distinct_count_ += added;
+  for (const auto& [offset, amount] : carries) count_carries_[offset] += amount;
 }
 
 namespace {

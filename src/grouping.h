@@ -127,6 +127,14 @@ class GroupState {
   Batch EmitDistinct(const std::shared_ptr<QueryBudget>&, size_t begin, size_t words) const;
   size_t DistinctWords() const { return distinct_bits_.size(); }
   void MergeDistinctWords(const GroupState&, size_t begin, size_t count);
+  // Counter overflow found while merging a range: key offset and amount.
+  using DenseCarries = std::pmr::vector<std::pair<size_t, uint64_t>>;
+  // Merges `count` bitmap words of `other` from `begin`. It writes only that
+  // range, so threads may merge disjoint ranges at once. Returns how many keys
+  // became present and appends the overflow; pass both to FinishDistinctRange
+  // while no other thread uses this state.
+  size_t MergeDistinctRange(const GroupState& other, size_t begin, size_t count, DenseCarries& carries);
+  void FinishDistinctRange(size_t added, const DenseCarries& carries);
   int64_t InternKey(std::string_view text);
   struct KeyRange { int64_t low, high; size_t begin, end; };
   std::span<const KeyRange> KeyRanges() const { return ranges_; }
