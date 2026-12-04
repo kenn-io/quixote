@@ -842,8 +842,13 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
 
 Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
   switch (ref.kind) {
-    case TableRefKind::Table:
-      return ResolveNamedTable(st, ref);
+    case TableRefKind::Table: {
+      if (!ref.rewrite_source) return ResolveNamedTable(st, ref);
+      if (!st.rewrite_source) throw EngineError(ErrorCode::Internal, "rewrite source is not set");
+      std::vector<ColumnRef> cols;
+      Query q = RenameToFresh(st, *st.rewrite_source, ref.alias, cols, nullptr);
+      return {std::move(q), std::move(cols)};
+    }
     case TableRefKind::Subquery: {
       Relation sub = PlanQuery(st, *ref.subquery);
       std::vector<ColumnRef> cols;
@@ -1798,8 +1803,9 @@ QueryAst RewriteQuery(const std::string& table, std::vector<SelectItemAst> items
   auto from = std::make_shared<TableRefAst>();
   from->kind = TableRefKind::Table;
   from->pos = pos;
-  from->name = "__rewrite_target";
+  from->name = table;
   from->alias = table;
+  from->rewrite_source = true;  // the version read by this statement, not a name lookup
   SelectAst select;
   select.pos = pos;
   select.from = from;
@@ -1813,6 +1819,83 @@ QueryAst RewriteQuery(const std::string& table, std::vector<SelectItemAst> items
   query.body = std::move(select);
   query.ast_depth = depth + 2;
   return query;
+}
+
+// UPDATE and DELETE as queries over the table version they read.
+struct PreparedRewrite {
+  StoredTable stored;
+  QueryAst rows;                    // every row of the rewritten table
+  std::optional<QueryAst> matched;  // UPDATE: SELECT count(*) of the rows it changes
+};
+
+PreparedRewrite PrepareRewrite(const detail::SessionCatalog& cat, const StatementAst& stmt) {
+  const auto* del = std::get_if<DeleteAst>(&stmt.body);
+  const auto* up = std::get_if<UpdateAst>(&stmt.body);
+  const auto& name = del ? del->name : up->name;
+  const Position pos = del ? del->pos : up->pos;
+  PreparedRewrite out{del ? ResolveStoredTable(cat, del->catalog, del->schema, name, "DELETE from", pos)
+                          : ResolveStoredTable(cat, up->catalog, up->schema, name, "UPDATE", pos),
+                      {}, std::nullopt};
+  const Schema& schema = out.stored.table.schema();
+  const auto& where = del ? del->where : up->where;
+  std::vector<SelectItemAst> items;
+  if (del) {
+    for (const auto& field : schema.fields) items.push_back({ColumnRef(field.name, pos), field.name});
+    ExprAst keep;
+    if (where) {
+      keep = IsTrue(*where, true, pos);
+    } else {
+      keep.kind = ExprKind::Boolean;  // DELETE without WHERE keeps no rows
+      keep.pos = pos;
+      keep.flag = false;
+    }
+    out.rows = RewriteQuery(name, std::move(items), std::move(keep), pos);
+    return out;
+  }
+  std::vector<const ExprAst*> value_of(schema.fields.size(), nullptr);
+  for (const auto& [column, value] : up->assignments) {
+    const auto folded = detail::FoldAscii(column);
+    size_t i = 0;
+    while (i < schema.fields.size() && detail::FoldAscii(schema.fields[i].name) != folded) ++i;
+    if (i == schema.fields.size()) Fail(pos, "unknown column in UPDATE: " + column);
+    if (value_of[i]) Fail(pos, "column assigned twice in UPDATE: " + column);
+    value_of[i] = &value;
+  }
+  for (size_t i = 0; i < schema.fields.size(); ++i) {
+    const auto& field = schema.fields[i];
+    ExprAst expr = ColumnRef(field.name, pos);
+    if (value_of[i]) {
+      ExprAst value = CastTo(*value_of[i], field.type, pos);
+      if (where) {
+        ExprAst branch;
+        branch.kind = ExprKind::Case;
+        branch.pos = pos;
+        branch.args.push_back(IsTrue(*where, false, pos));
+        branch.args.push_back(std::move(value));
+        branch.args.push_back(std::move(expr));
+        uint32_t depth = 0;
+        for (const auto& a : branch.args) depth = std::max(depth, a.ast_depth);
+        branch.ast_depth = depth + 2;
+        expr = std::move(branch);
+      } else {
+        expr = std::move(value);
+      }
+    }
+    items.push_back({std::move(expr), field.name});
+  }
+  ExprAst count;
+  count.kind = ExprKind::Call;
+  count.pos = pos;
+  count.text = "count";
+  ExprAst star;
+  star.kind = ExprKind::Star;
+  star.pos = pos;
+  count.args.push_back(std::move(star));
+  count.ast_depth = 2;
+  out.matched = RewriteQuery(name, {{std::move(count), "n"}},
+                             where ? std::optional(IsTrue(*where, false, pos)) : std::nullopt, pos);
+  out.rows = RewriteQuery(name, std::move(items), std::nullopt, pos);
+  return out;
 }
 
 struct PreparedInsert {
@@ -1842,18 +1925,30 @@ PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st
       source_of[i] = j;
     }
   }
-  {
-    // Checked first so a count mismatch is reported as such, not as an alias error.
+  // Checked first so a count mismatch is reported as such, not as an alias error. VALUES
+  // rows and star-free select lists give their width without planning, so their values
+  // need not share a type before each is cast to its column.
+  size_t produced = 0;
+  const auto* values = std::get_if<ValuesAst>(&ins.query->body);
+  const auto* select = std::get_if<SelectAst>(&ins.query->body);
+  if (values && !values->rows.empty()) {
+    produced = values->rows.front().size();
+    for (const auto& row : values->rows)
+      if (row.size() != produced) Fail(ins.pos, "VALUES rows have different numbers of columns");
+  } else if (select && std::none_of(select->items.begin(), select->items.end(),
+                                    [](const SelectItemAst& item) { return item.expr.kind == ExprKind::Star; })) {
+    produced = select->items.size();
+  } else {
     std::vector<std::optional<Type>>* inferred = std::exchange(st.inferred_params, nullptr);
     PlannerState probe{st.session, st.per_call_tables, st.params};
     std::vector<std::optional<Type>> discard;
     if (inferred) probe.inferred_params = &discard;
-    const size_t produced = PlanQuery(probe, *ins.query).query.schema().fields.size();
+    produced = PlanQuery(probe, *ins.query).query.schema().fields.size();
     st.inferred_params = inferred;
-    if (produced != source_count)
-      Fail(ins.pos, "INSERT has " + std::to_string(source_count) + " target columns but its query returns " +
-                        std::to_string(produced));
   }
+  if (produced != source_count)
+    Fail(ins.pos, "INSERT has " + std::to_string(source_count) + " target columns but its query returns " +
+                      std::to_string(produced));
   Query query = PlanQuery(st, InsertQuery(*ins.query, schema, source_of, source_count, ins.pos)).query;
   return {std::move(target), std::move(schema), std::move(query)};
 }
@@ -1992,95 +2087,37 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
 
 
   if (std::holds_alternative<DeleteAst>(stmt.body) || std::holds_alternative<UpdateAst>(stmt.body)) {
-    const auto* del = std::get_if<DeleteAst>(&stmt.body);
-    const auto* up = std::get_if<UpdateAst>(&stmt.body);
-    const auto& name = del ? del->name : up->name;
-    const Position pos = del ? del->pos : up->pos;
-    auto [target, read] = del ? ResolveStoredTable(*cat, del->catalog, del->schema, name, "DELETE from", pos)
-                              : ResolveStoredTable(*cat, up->catalog, up->schema, name, "UPDATE", pos);
-    const Schema& schema = read.schema();
-    // Plan over exactly the version read, so the rewrite can check it is still current.
-    std::map<std::string, Query> rewrite_tables = tables;
-    rewrite_tables.insert_or_assign("__rewrite_target", session.FromTable(read));
-    const auto& where = del ? del->where : up->where;
-    std::vector<SelectItemAst> items;
+    const bool deleting = std::holds_alternative<DeleteAst>(stmt.body);
+    PreparedRewrite prepared = PrepareRewrite(*cat, stmt);
+    const Table& read = prepared.stored.table;
+    const Query source = session.FromTable(read);
     int64_t affected = 0;
-    std::optional<ExprAst> keep;
-    if (del) {
-      for (const auto& field : schema.fields) items.push_back({ColumnRef(field.name, pos), field.name});
-      if (where) {
-        keep = IsTrue(*where, true, pos);
-      } else {
-        ExprAst none;  // DELETE without WHERE keeps no rows
-        none.kind = ExprKind::Boolean;
-        none.pos = pos;
-        none.flag = false;
-        keep = std::move(none);
-      }
-    } else {
-      std::vector<const ExprAst*> value_of(schema.fields.size(), nullptr);
-      for (const auto& [column, value] : up->assignments) {
-        const auto folded = detail::FoldAscii(column);
-        size_t i = 0;
-        while (i < schema.fields.size() && detail::FoldAscii(schema.fields[i].name) != folded) ++i;
-        if (i == schema.fields.size()) Fail(pos, "unknown column in UPDATE: " + column);
-        if (value_of[i]) Fail(pos, "column assigned twice in UPDATE: " + column);
-        value_of[i] = &value;
-      }
-      for (size_t i = 0; i < schema.fields.size(); ++i) {
-        const auto& field = schema.fields[i];
-        ExprAst expr = ColumnRef(field.name, pos);
-        if (value_of[i]) {
-          ExprAst value = CastTo(*value_of[i], field.type, pos);
-          if (where) {
-            ExprAst branch;
-            branch.kind = ExprKind::Case;
-            branch.pos = pos;
-            branch.args.push_back(IsTrue(*where, false, pos));
-            branch.args.push_back(std::move(value));
-            branch.args.push_back(std::move(expr));
-            uint32_t depth = 0;
-            for (const auto& a : branch.args) depth = std::max(depth, a.ast_depth);
-            branch.ast_depth = depth + 2;
-            expr = std::move(branch);
-          } else {
-            expr = std::move(value);
-          }
-        }
-        items.push_back({std::move(expr), field.name});
-      }
-      // Rows changed: those where the condition holds.
-      PlannerState count_state{session, rewrite_tables, params};
-      ExprAst count;
-      count.kind = ExprKind::Call;
-      count.pos = pos;
-      count.text = "count";
-      ExprAst star;
-      star.kind = ExprKind::Star;
-      star.pos = pos;
-      count.args.push_back(std::move(star));
-      count.ast_depth = 2;
-      const Table counted = PlanQuery(count_state, RewriteQuery(name, {{count, "n"}},
-                                                                where ? std::optional(IsTrue(*where, false, pos))
-                                                                      : std::nullopt, pos)).query.Collect(options);
-      affected = counted.num_rows() ? ScalarInt64(counted) : 0;
+    if (prepared.matched) {
+      PlannerState count_state{session, tables, params};
+      count_state.rewrite_source = source;
+      affected = ScalarInt64(PlanQuery(count_state, *prepared.matched).query.Collect(options));
     }
-    PlannerState st{session, rewrite_tables, params};
-    Query planned = PlanQuery(st, RewriteQuery(name, std::move(items), std::move(keep), pos)).query;
+    PlannerState st{session, tables, params};
+    st.rewrite_source = source;
+    Query planned = PlanQuery(st, prepared.rows).query;
     check_cancelled();
+    const std::string table_name = deleting ? std::get<DeleteAst>(stmt.body).name : std::get<UpdateAst>(stmt.body).name;
+    const Position pos = deleting ? std::get<DeleteAst>(stmt.body).pos : std::get<UpdateAst>(stmt.body).pos;
     std::optional<Table> rows;
     try {
-      rows = WithSchema(planned.Collect(options), schema);
+      rows = WithSchema(planned.Collect(options), read.schema());
     } catch (const EngineError& e) {
       if (e.code() == ErrorCode::Cancelled) throw;
-      throw EngineError(e.code(), std::string(del ? "DELETE from " : "UPDATE ") + name + ": " + e.what());
+      throw EngineError(e.code(), std::string(deleting ? "DELETE from " : "UPDATE ") + table_name + ": " + e.what());
     }
-    if (del) affected = static_cast<int64_t>(read.num_rows() - rows->num_rows());
+    if (deleting) affected = static_cast<int64_t>(read.num_rows() - rows->num_rows());
     using Status = detail::DatabaseCatalog::RewriteStatus;
-    switch (target.db->RewriteTable(target.schema, name, read, std::move(*rows), cancelled)) {
+    switch (prepared.stored.target.db->RewriteTable(prepared.stored.target.schema, table_name, read, std::move(*rows),
+                                                    cancelled)) {
       case Status::Ok: break;
       case Status::Cancelled: throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
-      case Status::Changed: Fail(pos, "table " + name + " changed while it was being rewritten; run the statement again");
+      case Status::Changed:
+        Fail(pos, "table " + table_name + " changed while it was being rewritten; run the statement again");
     }
     return {std::nullopt, affected};
   }
@@ -2148,6 +2185,10 @@ std::vector<std::optional<Type>> InferParameterTypes(const Session& session, con
     if (ct->query) (void)PlanQuery(st, *ct->query);
   } else if (const auto* ins = std::get_if<InsertAst>(&stmt.body)) {
     (void)PrepareInsert(*detail::CatalogAccess::Get(session), st, *ins);
+  } else if (std::holds_alternative<DeleteAst>(stmt.body) || std::holds_alternative<UpdateAst>(stmt.body)) {
+    const auto prepared = PrepareRewrite(*detail::CatalogAccess::Get(session), stmt);
+    st.rewrite_source = session.FromTable(prepared.stored.table);
+    (void)PlanQuery(st, prepared.rows);
   } else if (const auto* cp = std::get_if<CopyAst>(&stmt.body)) {
     (void)PlanQuery(st, *cp->query);
   }

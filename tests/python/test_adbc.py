@@ -240,3 +240,29 @@ def test_adbc_materialized_streams_invalidate_on_prepare(conn):
         cur._stmt.prepare()
         with pytest.raises(adbc_dbapi.OperationalError):
             cur.fetch_arrow_table()
+
+
+def test_dml_accepts_untyped_null_parameters(conn):
+    with conn.cursor() as cur:
+        cur.execute("CREATE TABLE dml (d DATE, s VARCHAR)")
+        cur.execute("INSERT INTO dml VALUES (DATE '2024-01-01', 'a')")
+        # Python None binds as an Arrow null column; it takes the compared column's type.
+        cur.execute("DELETE FROM dml WHERE d = ?", (None,))
+        assert cur.rowcount == 0
+        cur.execute("UPDATE dml SET s = 'b' WHERE s = ?", (None,))
+        assert cur.rowcount == 0
+        cur.execute("SELECT s FROM dml")
+        assert cur.fetchall() == [("a",)]
+
+
+def test_dictionary_expansion_counts_against_the_memory_limit():
+    import adbc_driver_manager
+
+    big = pa.DictionaryArray.from_arrays(pa.array([0] * 1000, pa.int32()), pa.array(["x" * 1_000_000]))
+    reader = pa.RecordBatchReader.from_batches(pa.schema([("v", big.type)]), [pa.record_batch([big], names=["v"])])
+    with adbc_driver_manager.AdbcDatabase(driver=str(qadbc.driver_path()), entrypoint="AdbcDriverInit",
+                                          **{"quixote.query_memory_limit": str(64 << 20)}) as db, \
+            adbc_driver_manager.AdbcConnection(db) as conn, adbc_driver_manager.AdbcStatement(conn) as stmt:
+        stmt.set_options(**{"adbc.ingest.target_table": "big"})
+        with pytest.raises(adbc_driver_manager.Error, match="memory limit"):
+            stmt.bind_stream(reader)

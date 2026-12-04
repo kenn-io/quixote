@@ -3,7 +3,12 @@
 // binary, float16 and dictionary-encoded columns. Import converts their values to the
 // engine's layout (utf8, binary, float32 or the dictionary's value type); other
 // columns pass through without copying.
+//
+// Converted columns come from foreign producers, so their buffers are read through
+// byte copies (no alignment is assumed) and every offset, view reference and
+// dictionary index is range-checked before any bytes are copied.
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -13,20 +18,33 @@
 namespace quixote::detail::interop {
 namespace {
 
+[[noreturn]] void Malformed(const std::string& what) {
+  throw EngineError(ErrorCode::Invalid, "invalid Arrow array: " + what);
+}
+
+bool IsStructSchema(const ArrowSchema* schema) {
+  return schema && schema->format && std::string_view(schema->format) == "+s";
+}
+
+bool HasExtension(const ArrowSchema* schema) {
+  return schema->metadata && ArrowMetadataHasKey(schema->metadata, ArrowCharView("ARROW:extension:name"));
+}
+
 // The format a converted column takes, or empty when the column imports as it is.
 std::string TargetFormat(const ArrowSchema* field) {
+  if (!field || !field->format) return {};
   const ArrowSchema* values = field->dictionary ? field->dictionary : field;
-  const std::string_view format = values->format ? values->format : "";
-  std::string target;
-  if (format == "vu") target = "u";
-  else if (format == "vz" || format.substr(0, 2) == "w:") target = "z";
-  else if (format == "e") target = "f";
-  else if (field->dictionary) target = std::string(format);
-  return target;
+  if (!values->format) return {};
+  const std::string_view format = values->format;
+  if (format == "vu") return "u";
+  if (format == "vz" || format.substr(0, 2) == "w:") return "z";
+  if (format == "e") return "f";
+  if (field->dictionary) return std::string(format);
+  return {};
 }
 
 std::vector<const ArrowSchema*> Columns(const ArrowSchema* schema) {
-  if (schema->format && std::string_view(schema->format) == "+s") {
+  if (IsStructSchema(schema)) {
     std::vector<const ArrowSchema*> fields;
     for (int64_t i = 0; schema->children && i < schema->n_children; ++i)
       if (schema->children[i]) fields.push_back(schema->children[i]);
@@ -41,6 +59,8 @@ void CheckCode(ArrowErrorCode code, const char* what) {
 
 // Writes `field` with the converted format into `out`, keeping its name, nullability and metadata.
 void ConvertField(const ArrowSchema* field, const std::string& format, ArrowSchema* out) {
+  if (HasExtension(field) || (field->dictionary && HasExtension(field->dictionary)))
+    throw EngineError(ErrorCode::NotImplemented, "extension types are unsupported");
   ArrowSchemaInit(out);
   try {
     CheckCode(ArrowSchemaSetFormat(out, format.c_str()), "schema");
@@ -53,52 +73,246 @@ void ConvertField(const ArrowSchema* field, const std::string& format, ArrowSche
   }
 }
 
+template <class T>
+T Load(const void* base, int64_t index) {
+  T value;
+  std::memcpy(&value, static_cast<const uint8_t*>(base) + static_cast<size_t>(index) * sizeof(T), sizeof(T));
+  return value;
+}
+
+// One foreign column of a converted layout, read without trusting alignment or references.
+class Source {
+ public:
+  Source(const ArrowSchema* schema, const ArrowArray* array) : array_(array) {
+    ArrowError error{};
+    if (ArrowSchemaViewInit(&schema_, schema, &error) != NANOARROW_OK) Malformed(error.message);
+    if (!array || !array->release) Malformed("released or missing array");
+    if (array->length < 0 || array->offset < 0 || array->length > std::numeric_limits<int64_t>::max() - array->offset)
+      Malformed("negative or overflowing length or offset");
+    if (array->n_children != 0) Malformed("unexpected children");
+    end_ = array->offset + array->length;
+    const bool view = Type() == NANOARROW_TYPE_STRING_VIEW || Type() == NANOARROW_TYPE_BINARY_VIEW;
+    const bool offsets = Type() == NANOARROW_TYPE_STRING || Type() == NANOARROW_TYPE_BINARY ||
+                         Type() == NANOARROW_TYPE_LARGE_STRING || Type() == NANOARROW_TYPE_LARGE_BINARY;
+    const int64_t fixed = view ? 2 : offsets ? 3 : 2;
+    if (array->n_buffers < fixed || (view && array->n_buffers < 3)) Malformed("too few buffers");
+    if (!array->buffers) Malformed("missing buffers");
+    if (view) {
+      // Data buffers sit between the views and the trailing buffer of their sizes.
+      variadic_ = array->n_buffers - 3;
+      sizes_ = array->buffers[array->n_buffers - 1];
+      if (variadic_ > 0 && !sizes_) Malformed("missing view buffer sizes");
+    } else if (array->n_buffers != fixed) {
+      Malformed("unexpected buffer count");
+    }
+    if (array->length > 0 && !array->buffers[1]) Malformed("missing value buffer");
+    if (offsets && array->length > 0) {
+      if (!array->buffers[2] && LastOffset() > FirstOffset()) Malformed("missing data buffer");
+      if (FirstOffset() < 0 || LastOffset() < FirstOffset()) Malformed("invalid offsets");
+    }
+  }
+
+  // Storage type: a dictionary column's indexes, otherwise its values.
+  ArrowType Type() const { return schema_.storage_type; }
+  int64_t length() const { return array_->length; }
+
+  bool IsNull(int64_t i) const {
+    const auto* validity = static_cast<const uint8_t*>(array_->buffers[0]);
+    const int64_t at = array_->offset + i;
+    return validity && !(validity[at / 8] & (1u << (at % 8)));
+  }
+
+  // A signed or unsigned integer (dictionary indexes, Boolean and integer values).
+  int64_t Integer(int64_t i) const {
+    const void* data = array_->buffers[1];
+    const int64_t at = array_->offset + i;
+    switch (Type()) {
+      case NANOARROW_TYPE_BOOL: return (static_cast<const uint8_t*>(data)[at / 8] >> (at % 8)) & 1;
+      case NANOARROW_TYPE_INT8: return Load<int8_t>(data, at);
+      case NANOARROW_TYPE_UINT8: return Load<uint8_t>(data, at);
+      case NANOARROW_TYPE_INT16: return Load<int16_t>(data, at);
+      case NANOARROW_TYPE_UINT16: return Load<uint16_t>(data, at);
+      case NANOARROW_TYPE_INT32: return Load<int32_t>(data, at);
+      case NANOARROW_TYPE_UINT32: return Load<uint32_t>(data, at);
+      case NANOARROW_TYPE_INT64: return Load<int64_t>(data, at);
+      case NANOARROW_TYPE_UINT64: {
+        const auto value = Load<uint64_t>(data, at);
+        if (value > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) Malformed("dictionary index out of range");
+        return static_cast<int64_t>(value);
+      }
+      default: Malformed("expected an integer column");
+    }
+  }
+
+  uint64_t Unsigned64(int64_t i) const { return Load<uint64_t>(array_->buffers[1], array_->offset + i); }
+
+  double Floating(int64_t i) const {
+    const int64_t at = array_->offset + i;
+    if (Type() == NANOARROW_TYPE_HALF_FLOAT) return ArrowHalfFloatToFloat(Load<uint16_t>(array_->buffers[1], at));
+    if (Type() == NANOARROW_TYPE_FLOAT) return Load<float>(array_->buffers[1], at);
+    return Load<double>(array_->buffers[1], at);
+  }
+
+  // The 16-byte little-endian stored integer of a Decimal128 value.
+  void Decimal(int64_t i, uint64_t words[2]) const {
+    std::memcpy(words, static_cast<const uint8_t*>(array_->buffers[1]) + static_cast<size_t>(array_->offset + i) * 16,
+                16);
+  }
+
+  // Bytes of a string, binary, view or fixed-size binary value, range-checked.
+  ArrowBufferView Bytes(int64_t i) const {
+    const int64_t at = array_->offset + i;
+    ArrowBufferView out{};
+    switch (Type()) {
+      case NANOARROW_TYPE_FIXED_SIZE_BINARY: {
+        const int64_t width = schema_.fixed_size;
+        out.data.data = static_cast<const uint8_t*>(array_->buffers[1]) + static_cast<size_t>(at) * width;
+        out.size_bytes = width;
+        return out;
+      }
+      case NANOARROW_TYPE_STRING: case NANOARROW_TYPE_BINARY:
+      case NANOARROW_TYPE_LARGE_STRING: case NANOARROW_TYPE_LARGE_BINARY: {
+        const int64_t start = Offset(at), stop = Offset(at + 1);
+        if (start < FirstOffset() || stop < start || stop > LastOffset()) Malformed("offsets out of range");
+        out.data.data = static_cast<const uint8_t*>(array_->buffers[2]) + start;
+        out.size_bytes = stop - start;
+        return out;
+      }
+      case NANOARROW_TYPE_STRING_VIEW: case NANOARROW_TYPE_BINARY_VIEW: {
+        const auto* entry = static_cast<const uint8_t*>(array_->buffers[1]) + static_cast<size_t>(at) * 16;
+        const int32_t size = Load<int32_t>(entry, 0);
+        if (size < 0) Malformed("negative view length");
+        if (size <= 12) {
+          out.data.data = entry + 4;
+        } else {
+          const int32_t buffer = Load<int32_t>(entry, 2), offset = Load<int32_t>(entry, 3);
+          if (buffer < 0 || buffer >= variadic_ || offset < 0 || !array_->buffers[2 + buffer] ||
+              static_cast<int64_t>(offset) + size > Load<int64_t>(sizes_, buffer))
+            Malformed("view reference out of range");
+          out.data.data = static_cast<const uint8_t*>(array_->buffers[2 + buffer]) + offset;
+        }
+        out.size_bytes = size;
+        return out;
+      }
+      default: Malformed("expected a byte-string column");
+    }
+  }
+
+ private:
+  bool LargeOffsets() const {
+    return Type() == NANOARROW_TYPE_LARGE_STRING || Type() == NANOARROW_TYPE_LARGE_BINARY;
+  }
+  int64_t Offset(int64_t at) const {
+    return LargeOffsets() ? Load<int64_t>(array_->buffers[1], at) : Load<int32_t>(array_->buffers[1], at);
+  }
+  int64_t FirstOffset() const { return Offset(array_->offset); }
+  int64_t LastOffset() const { return Offset(end_); }
+
+  ArrowSchemaView schema_{};
+  const ArrowArray* array_;
+  int64_t end_ = 0;
+  int64_t variadic_ = 0;
+  const void* sizes_ = nullptr;
+};
+
+bool IsByteString(ArrowType type) {
+  switch (type) {
+    case NANOARROW_TYPE_STRING: case NANOARROW_TYPE_LARGE_STRING: case NANOARROW_TYPE_STRING_VIEW:
+    case NANOARROW_TYPE_BINARY: case NANOARROW_TYPE_LARGE_BINARY: case NANOARROW_TYPE_BINARY_VIEW:
+    case NANOARROW_TYPE_FIXED_SIZE_BINARY:
+      return true;
+    default:
+      return false;
+  }
+}
+
 // Appends every value of `array` (described by `field`) to a new array of `target`.
-void ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const ArrowSchema* target, ArrowArray* out) {
-  struct ViewOwner {
-    ArrowArrayView value{};
-    ~ViewOwner() { ArrowArrayViewReset(&value); }
-  } view;
+uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const ArrowSchema* target, ArrowArray* out,
+                       const NormalizeLimits& limits) {
+  if (!array || !array->release) Malformed("released or missing column");
+  if (static_cast<bool>(field->dictionary) != static_cast<bool>(array->dictionary))
+    Malformed("dictionary present in only one of schema and array");
+  // Without a dictionary, the column's own values are converted.
+  std::unique_ptr<Source> indexes;
+  if (field->dictionary) indexes = std::make_unique<Source>(field, array);
+  const Source values(field->dictionary ? field->dictionary : field, field->dictionary ? array->dictionary : array);
+  const int64_t rows = array->length;
+  const auto value_index = [&](int64_t row, bool& null) -> int64_t {
+    if (!indexes) {
+      null = values.IsNull(row);
+      return row;
+    }
+    null = indexes->IsNull(row);
+    if (null) return 0;
+    const int64_t j = indexes->Integer(row);
+    if (j < 0 || j >= values.length()) Malformed("dictionary index out of range");
+    null = values.IsNull(j);
+    return j;
+  };
+  const auto check_cancelled = [&](int64_t row) {
+    if (limits.cancelled && row % 65536 == 0 && limits.cancelled())
+      throw EngineError(ErrorCode::Cancelled, "conversion was cancelled");
+  };
+
+  // Size the output before allocating it.
+  const bool bytes = IsByteString(values.Type());
+  uint64_t output = static_cast<uint64_t>(rows) / 8 + 1;
+  if (bytes) {
+    output += (static_cast<uint64_t>(rows) + 1) * 4;
+    for (int64_t row = 0; row < rows; ++row) {
+      check_cancelled(row);
+      bool null;
+      const int64_t j = value_index(row, null);
+      if (!null) output += static_cast<uint64_t>(values.Bytes(j).size_bytes);
+    }
+  } else {
+    output += static_cast<uint64_t>(rows) * 16;  // at most a Decimal128 per row
+  }
+  if (output > limits.max_bytes)
+    throw EngineError(ErrorCode::ResourceLimit, "converted Arrow column exceeds the memory limit");
+
   ArrowError error{};
-  Check(ArrowArrayViewInitFromSchema(&view.value, field, &error), error);
-  Check(ArrowArrayViewSetArray(&view.value, array, &error), error);
   Owned<ArrowArray> built;
   Check(ArrowArrayInitFromSchema(&built.value, target, &error), error);
   CheckCode(ArrowArrayStartAppending(&built.value), "array");
-  const ArrowArrayView* values = view.value.dictionary ? view.value.dictionary : &view.value;
-  for (int64_t i = 0; i < array->length; ++i) {
-    int64_t j = i;
-    if (!ArrowArrayViewIsNull(&view.value, i) && view.value.dictionary) {
-      j = ArrowArrayViewGetIntUnsafe(&view.value, i);
-      if (j < 0 || j >= values->length) throw EngineError(ErrorCode::Invalid, "dictionary index out of range");
-    }
-    if (ArrowArrayViewIsNull(&view.value, i) || (view.value.dictionary && ArrowArrayViewIsNull(values, j))) {
+  ArrowSchemaView target_view{};
+  Check(ArrowSchemaViewInit(&target_view, target, &error), error);
+  for (int64_t row = 0; row < rows; ++row) {
+    check_cancelled(row);
+    bool null;
+    const int64_t j = value_index(row, null);
+    if (null) {
       CheckCode(ArrowArrayAppendNull(&built.value, 1), "value");
       continue;
     }
-    switch (values->storage_type) {
-      case NANOARROW_TYPE_STRING: case NANOARROW_TYPE_LARGE_STRING: case NANOARROW_TYPE_STRING_VIEW:
-      case NANOARROW_TYPE_BINARY: case NANOARROW_TYPE_LARGE_BINARY: case NANOARROW_TYPE_BINARY_VIEW:
-      case NANOARROW_TYPE_FIXED_SIZE_BINARY:
-        CheckCode(ArrowArrayAppendBytes(&built.value, ArrowArrayViewGetBytesUnsafe(values, j)), "value");
-        break;
+    switch (values.Type()) {
       case NANOARROW_TYPE_HALF_FLOAT: case NANOARROW_TYPE_FLOAT: case NANOARROW_TYPE_DOUBLE:
-        CheckCode(ArrowArrayAppendDouble(&built.value, ArrowArrayViewGetDoubleUnsafe(values, j)), "value");
+        CheckCode(ArrowArrayAppendDouble(&built.value, values.Floating(j)), "value");
         break;
       case NANOARROW_TYPE_UINT64:
-        CheckCode(ArrowArrayAppendUInt(&built.value, ArrowArrayViewGetUIntUnsafe(values, j)), "value");
+        CheckCode(ArrowArrayAppendUInt(&built.value, values.Unsigned64(j)), "value");
         break;
       case NANOARROW_TYPE_BOOL: case NANOARROW_TYPE_INT8: case NANOARROW_TYPE_UINT8: case NANOARROW_TYPE_INT16:
       case NANOARROW_TYPE_UINT16: case NANOARROW_TYPE_INT32: case NANOARROW_TYPE_UINT32: case NANOARROW_TYPE_INT64:
-        CheckCode(ArrowArrayAppendInt(&built.value, ArrowArrayViewGetIntUnsafe(values, j)), "value");
+        CheckCode(ArrowArrayAppendInt(&built.value, values.Integer(j)), "value");
         break;
+      case NANOARROW_TYPE_DECIMAL128: {
+        ArrowDecimal decimal;
+        ArrowDecimalInit(&decimal, 128, target_view.decimal_precision, target_view.decimal_scale);
+        values.Decimal(j, decimal.words);
+        CheckCode(ArrowArrayAppendDecimal(&built.value, &decimal), "value");
+        break;
+      }
       default:
-        throw EngineError(ErrorCode::NotImplemented,
-                          std::string("unsupported dictionary value type: ") + ArrowTypeString(values->storage_type));
+        if (!bytes)
+          throw EngineError(ErrorCode::NotImplemented,
+                            std::string("unsupported dictionary value type: ") + ArrowTypeString(values.Type()));
+        CheckCode(ArrowArrayAppendBytes(&built.value, values.Bytes(j)), "value (a column over 2 GiB of bytes?)");
     }
   }
   Check(ArrowArrayFinishBuildingDefault(&built.value, &error), error);
   built.MoveTo(out);
+  return output;
 }
 
 // Owns the caller's array and the converted columns; unconverted columns are shallow
@@ -131,6 +345,7 @@ void NoRelease(ArrowArray* array) noexcept { array->release = nullptr; }
 }  // namespace
 
 bool NeedsNormalize(const ArrowSchema* schema) {
+  if (!schema) return false;
   for (const auto* field : Columns(schema))
     if (!TargetFormat(field).empty()) return true;
   return false;
@@ -138,8 +353,9 @@ bool NeedsNormalize(const ArrowSchema* schema) {
 
 void NormalizeSchema(const ArrowSchema* schema, ArrowSchema* out) {
   Owned<ArrowSchema> copy;
-  Check(ArrowSchemaDeepCopy(schema, &copy.value), ArrowError{});
-  const bool root = schema->format && std::string_view(schema->format) == "+s";
+  ArrowError error{};
+  Check(ArrowSchemaDeepCopy(schema, &copy.value), error);
+  const bool root = IsStructSchema(schema);
   for (int64_t i = 0; i < (root ? schema->n_children : 1); ++i) {
     const ArrowSchema* field = root ? schema->children[i] : schema;
     const auto format = TargetFormat(field);
@@ -158,22 +374,32 @@ void NormalizeSchema(const ArrowSchema* schema, ArrowSchema* out) {
   copy.MoveTo(out);
 }
 
-void NormalizeArray(const ArrowSchema* schema, const ArrowSchema* normalized, ArrowArray* array, ArrowArray* out) {
+uint64_t NormalizeArray(const ArrowSchema* schema, const ArrowSchema* normalized, ArrowArray* array, ArrowArray* out,
+                        const NormalizeLimits& limits) {
+  if (!array || !array->release) Malformed("released or missing array");
   auto wrapper = std::make_unique<Wrapper>();
-  const bool root = schema->format && std::string_view(schema->format) == "+s";
-  if (!root) {
-    ConvertColumn(schema, array, normalized, &wrapper->single);
+  uint64_t converted = 0;
+  NormalizeLimits remaining = limits;
+  if (!IsStructSchema(schema)) {
+    converted = ConvertColumn(schema, array, normalized, &wrapper->single, remaining);
     *out = wrapper->single;
   } else {
-    wrapper->converted.resize(static_cast<size_t>(array->n_children));
-    wrapper->shallow.resize(static_cast<size_t>(array->n_children));
-    for (int64_t i = 0; i < array->n_children; ++i) {
+    if (array->n_children != schema->n_children || (array->n_children && !array->children))
+      Malformed("child count differs from schema");
+    const auto n = static_cast<size_t>(array->n_children);
+    wrapper->converted.resize(n);
+    wrapper->shallow.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+      if (!array->children[i]) Malformed("missing child array");
       if (TargetFormat(schema->children[i]).empty()) {
         wrapper->shallow[i] = *array->children[i];
         wrapper->shallow[i].release = NoRelease;
         wrapper->children.push_back(&wrapper->shallow[i]);
       } else {
-        ConvertColumn(schema->children[i], array->children[i], normalized->children[i], &wrapper->converted[i]);
+        const uint64_t bytes =
+            ConvertColumn(schema->children[i], array->children[i], normalized->children[i], &wrapper->converted[i], remaining);
+        converted += bytes;
+        remaining.max_bytes -= bytes;
         wrapper->children.push_back(&wrapper->converted[i]);
       }
     }
@@ -185,6 +411,7 @@ void NormalizeArray(const ArrowSchema* schema, const ArrowSchema* normalized, Ar
   array->release = nullptr;
   out->release = ReleaseWrapper;
   out->private_data = wrapper.release();
+  return converted;
 }
 
 void RestoreNormalized(ArrowArray* normalized, ArrowArray* original) noexcept {

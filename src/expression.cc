@@ -652,7 +652,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
                           high.field.type.id() == TypeId::Decimal128;
     const bool same = left.field.type == low.field.type && left.field.type == high.field.type;
     if (!decimals && (!same || (!Numeric(left.field.type) && !left.field.type.has_byte_offsets() &&
-        left.field.type.id() != TypeId::Timestamp && !left.field.type.is_date() && left.field.type != Type::Boolean)))
+        left.field.type.id() != TypeId::Timestamp && !left.field.type.is_date() && !left.field.type.is_time() &&
+        left.field.type != Type::Boolean)))
       throw EngineError(ErrorCode::Type, "between requires compatible comparable operand types");
     result->left = left.expr;
     result->right = low.expr;
@@ -1040,7 +1041,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   if (!decimals && (!compatible ||
       (arithmetic && !Numeric(left.field.type)) ||
       (!arithmetic && node.op != Op::Equal && node.op != Op::NotEqual &&
-       !Numeric(left.field.type) && !left.field.type.has_byte_offsets() && left.field.type.id() != TypeId::Timestamp && !left.field.type.is_date()))) {
+       !Numeric(left.field.type) && !left.field.type.has_byte_offsets() && left.field.type.id() != TypeId::Timestamp &&
+       !left.field.type.is_date() && !left.field.type.is_time()))) {
     throw EngineError(ErrorCode::Type, "expression operand types do not match");
   }
   result->left = left.expr;

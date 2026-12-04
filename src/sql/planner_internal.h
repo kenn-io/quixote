@@ -96,6 +96,9 @@ struct PlannerState {
   size_t expansion_depth = 0;
   bool in_persistent_view = false;
   bool allow_temp_in_view = true;
+  // The table an UPDATE or DELETE rewrites, at the version it read; a TableRefAst with
+  // rewrite_source set reads it.
+  std::optional<Query> rewrite_source;
   // Optional parameter type inference sink (non-null only during InferParameterTypes).
   std::vector<std::optional<Type>>* inferred_params = nullptr;
 

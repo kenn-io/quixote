@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT
+// Quixote's decimal arithmetic needs a scale of at least zero, so import rejects
+// Arrow decimals with a negative scale.
+
+// part: metadata
+
+skip = "decimals with a negative scale are not supported"
+
+[tags]
+sql-type-name = "NUMERIC"

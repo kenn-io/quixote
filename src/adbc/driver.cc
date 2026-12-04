@@ -1480,7 +1480,9 @@ AdbcStatusCode QxStatementBind(AdbcStatement* statement, ArrowArray* values, Arr
       detail::interop::Owned<ArrowSchema> normalized;
       detail::interop::NormalizeSchema(schema, &normalized.value);
       ArrowArray converted{};
-      detail::interop::NormalizeArray(schema, &normalized.value, values, &converted);
+      detail::interop::NormalizeLimits limits;
+      limits.max_bytes = st->connection->query_memory_limit;
+      detail::interop::NormalizeArray(schema, &normalized.value, values, &converted, limits);
       schema->release(schema);
       normalized.MoveTo(&data->schema);
       data->batches.push_back(converted);
@@ -1547,15 +1549,28 @@ AdbcStatusCode QxStatementBindStream(AdbcStatement* statement, ArrowArrayStream*
     }
     if (operation.Cancelled()) Fail(ADBC_STATUS_CANCELLED, "binding was cancelled");
     if (detail::interop::NeedsNormalize(&data->schema)) {
+      // Converted storage counts against the same limit as the buffered input it expands.
       detail::interop::Owned<ArrowSchema> normalized;
       detail::interop::NormalizeSchema(&data->schema, &normalized.value);
+      detail::interop::NormalizeLimits limits;
+      limits.cancelled = [&] { return operation.Cancelled(); };
       for (auto& batch : data->batches) {
+        limits.max_bytes = st->connection->query_memory_limit - bytes;
         ArrowArray converted{};
-        detail::interop::NormalizeArray(&data->schema, &normalized.value, &batch, &converted);
+        try {
+          bytes += detail::interop::NormalizeArray(&data->schema, &normalized.value, &batch, &converted, limits);
+        } catch (const EngineError& e) {
+          if (e.code() == ErrorCode::Cancelled) Fail(ADBC_STATUS_CANCELLED, "binding was cancelled");
+          if (e.code() == ErrorCode::ResourceLimit)
+            Fail(ADBC_STATUS_INTERNAL, "bound stream exceeds the query memory limit of " +
+                                           std::to_string(st->connection->query_memory_limit) + " bytes");
+          throw;
+        }
         batch = converted;  // the converted array owns the original
       }
       data->schema.release(&data->schema);
       normalized.MoveTo(&data->schema);
+      if (operation.Cancelled()) Fail(ADBC_STATUS_CANCELLED, "binding was cancelled");
     }
     st->bound = std::move(data);
   });

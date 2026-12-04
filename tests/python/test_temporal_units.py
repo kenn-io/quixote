@@ -1,6 +1,4 @@
-"""Timestamps at every Arrow unit and zone, times of day and negative decimal scales."""
-import decimal
-
+"""Timestamps at every Arrow unit and zone, times of day, and other Arrow layouts."""
 import pyarrow as pa
 import pytest
 import quixote as qe
@@ -19,19 +17,14 @@ def table(session, sql):
 
 @pytest.mark.parametrize("typ", [
     pa.timestamp("s"), pa.timestamp("ms", "UTC"), pa.timestamp("us", "Asia/Tokyo"), pa.timestamp("ns"),
-    pa.time32("s"), pa.time32("ms"), pa.time64("us"), pa.time64("ns"), pa.decimal128(2, -2),
+    pa.time32("s"), pa.time32("ms"), pa.time64("us"), pa.time64("ns"),
 ])
 def test_values_round_trip_and_sort(session, typ):
     # Compare ticks through each type's integer storage; pyarrow cannot make Python
     # datetimes from every unit.
     storage = pa.int32() if typ in (pa.time32("s"), pa.time32("ms")) else pa.int64()
-    raw = [30, None, 10, 20]
-    if pa.types.is_decimal(typ):
-        values = pa.array([None if v is None else decimal.Decimal(v).scaleb(2) for v in raw], typ)
-        ticks = lambda column: [None if v is None else int(v.scaleb(-2)) for v in column.to_pylist()]
-    else:
-        values = pa.array(raw, storage).cast(typ)
-        ticks = lambda column: column.cast(storage).to_pylist()
+    values = pa.array([30, None, 10, 20], storage).cast(typ)
+    ticks = lambda column: column.cast(storage).to_pylist()
     session.register("t", pa.table({"k": [1, 2, 3, 4], "v": values}))
     out = table(session, "SELECT v FROM t ORDER BY v")
     assert out.schema.field("v").type == typ
@@ -121,3 +114,53 @@ def test_hex_byte_literals(session):
     assert out.to_pylist() == [{"a": b"\xde\xad\xbe\xef", "b": b"\x00\xff", "c": b"", "d": b"A"}]
     with pytest.raises(ValueError, match="even number"):
         table(session, "SELECT X'abc' AS a")
+
+
+def test_negative_decimal_scales_are_rejected(session):
+    # Decimal arithmetic assumes a scale of at least zero.
+    with pytest.raises(NotImplementedError, match="decimal scale"):
+        session.register("t", pa.table({"v": pa.array([None], pa.decimal128(2, -2))}))
+
+
+def test_decimal_dictionaries_decode_their_values(session):
+    import decimal
+    values = pa.array([decimal.Decimal("1.25"), decimal.Decimal("-3.50")], pa.decimal128(5, 2))
+    column = pa.DictionaryArray.from_arrays(pa.array([1, None, 0], pa.int32()), values)
+    session.register("t", pa.table({"k": [1, 2, 3], "v": column}))
+    out = table(session, "SELECT v FROM t ORDER BY k")
+    assert out.schema.field("v").type == pa.decimal128(5, 2)
+    assert out["v"].to_pylist() == [decimal.Decimal("-3.50"), None, decimal.Decimal("1.25")]
+
+
+def test_timestamp_to_date_overflow_fails(session):
+    session.register("t", pa.table({"v": pa.array([2**62], pa.timestamp("s"))}))
+    with pytest.raises(ValueError, match="overflow|out of range"):
+        table(session, "SELECT CAST(v AS DATE64) AS d FROM t")
+
+
+def test_time_values_compare(session):
+    session.register("t", pa.table({"k": [1, 2, 3], "v": pa.array([1, 2, 3], pa.int64()).cast(pa.time64("us"))}))
+    row = table(session, "SELECT TIME '01:00:00' < TIME '02:00:00' AS lt,"
+                         " TIME '01:00:00' BETWEEN '00:00:00' AND '02:00:00' AS between_quoted").to_pylist()[0]
+    assert row == {"lt": True, "between_quoted": True}
+    assert table(session, "SELECT k FROM t WHERE v > TIME '00:00:00.000001' ORDER BY k")["k"].to_pylist() == [2, 3]
+
+
+def test_insert_values_convert_each_row_to_the_column(session):
+    session.execute("CREATE TABLE ints (v INTEGER)")
+    session.execute("INSERT INTO ints VALUES (1), ('2')")
+    session.execute("CREATE TABLE days (d DATE)")
+    session.execute("INSERT INTO days VALUES ('2024-01-01'), (DATE '2024-01-02')")
+    assert table(session, "SELECT v FROM ints ORDER BY v")["v"].to_pylist() == [1, 2]
+    assert [d.isoformat() for d in table(session, "SELECT d FROM days ORDER BY d")["d"].to_pylist()] == \
+        ["2024-01-01", "2024-01-02"]
+
+
+def test_update_reads_user_tables_by_name(session):
+    # The table being rewritten is read by reference, so no user table name can stand in for it.
+    session.execute("CREATE TABLE __rewrite_target (v BIGINT)")
+    session.execute("INSERT INTO __rewrite_target VALUES (100)")
+    session.execute("CREATE TABLE t (v BIGINT)")
+    session.execute("INSERT INTO t VALUES (1)")
+    session.execute("UPDATE t SET v = (SELECT max(v) FROM __rewrite_target)")
+    assert table(session, "SELECT v FROM t")["v"].to_pylist() == [100]

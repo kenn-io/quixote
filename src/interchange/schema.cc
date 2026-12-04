@@ -118,7 +118,7 @@ Field ReadField(const ArrowSchema* schema, bool primitive, unsigned depth = 0) {
     case NANOARROW_TYPE_BOOL: type = Type::Boolean; break;
     case NANOARROW_TYPE_DATE32: type = Type::Date32; break;
     case NANOARROW_TYPE_DECIMAL128:
-      if (view.decimal_scale > view.decimal_precision)
+      if (view.decimal_scale < 0 || view.decimal_scale > view.decimal_precision)
         throw EngineError(ErrorCode::NotImplemented, "unsupported decimal scale");
       type = Type::Decimal128(view.decimal_precision, view.decimal_scale); break;
     default: throw EngineError(ErrorCode::NotImplemented, "unsupported Arrow scalar type");

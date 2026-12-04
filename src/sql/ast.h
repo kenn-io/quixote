@@ -113,6 +113,8 @@ struct TableRefAst {
   std::optional<ExprAst> on;
   std::vector<std::string> using_cols;
   uint32_t ast_depth = 1;
+  // Set only by the planner: reads PlannerState::rewrite_source, never a catalog name.
+  bool rewrite_source = false;
 };
 
 struct CteAst {

@@ -29,7 +29,7 @@ there is none. The chosen value can vary with execution order.
 | Time32, Time64 | Time of day as seconds or milliseconds (Time32), microseconds or nanoseconds (Time64). Comparisons, sorting, grouping and casts between units. |
 | Boolean | Equality, null tests and three-valued logic. |
 | Date32, Date64 | Signed days or milliseconds since 1970-01-01. Date64 comparisons use the stored milliseconds. Both support calendar parts and day arithmetic. |
-| Decimal128 | Precision 1 to 38 and scale -38 to precision. Supports exact addition, subtraction and multiplication. A negative scale multiplies the stored integer by a power of ten; Parquet output needs a scale of at least 0. |
+| Decimal128 | Precision 1 to 38 and scale 0 to precision. Supports exact addition, subtraction and multiplication. Arrow decimals with a negative scale are rejected. |
 | Struct | Ordered named fields. Extracting a field from a null struct returns null regardless of the child's stored value. |
 | Map | Ordered key-value pairs with required keys. Values can be nullable. |
 | List, LargeList | Ordered elements of one type, including nested values. List uses signed 32-bit offsets and LargeList uses signed 64-bit offsets. |

@@ -507,6 +507,11 @@ BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos) {
   return {SqlCast(std::move(val.expr), val.type, target, pos, val.literal_ast), target, false, nullptr};
 }
 
+bool QuotedStringCoercesTo(const Type& t) {
+  return t.is_date() || t.id() == TypeId::Timestamp || t.is_time() || t.id() == TypeId::Decimal128 ||
+         t == Type::Boolean;
+}
+
 std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b, Position pos) {
   if (a.is_untyped_null && b.is_untyped_null) {
     return {{LitNull(Type::Int32), Type::Int32, false, a.literal_ast},
@@ -516,12 +521,10 @@ std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b
   if (b.is_untyped_null) return {std::move(a), CoerceTo(st, std::move(b), a.type, pos)};
   if (a.type == b.type) return {std::move(a), std::move(b)};
   // SQL string literal compared/unified with Date, Timestamp, Decimal, or Boolean
-  if (a.literal_ast && a.literal_ast->kind == ExprKind::String &&
-      (b.type.is_date() || b.type.id() == TypeId::Timestamp || b.type.id() == TypeId::Decimal128 || b.type == Type::Boolean)) {
+  if (a.literal_ast && a.literal_ast->kind == ExprKind::String && QuotedStringCoercesTo(b.type)) {
     return {CoerceTo(st, std::move(a), b.type, pos), std::move(b)};
   }
-  if (b.literal_ast && b.literal_ast->kind == ExprKind::String &&
-      (a.type.is_date() || a.type.id() == TypeId::Timestamp || a.type.id() == TypeId::Decimal128 || a.type == Type::Boolean)) {
+  if (b.literal_ast && b.literal_ast->kind == ExprKind::String && QuotedStringCoercesTo(a.type)) {
     return {std::move(a), CoerceTo(st, std::move(b), a.type, pos)};
   }
   const Type common = CommonSqlType(a.type, b.type, pos);
@@ -648,9 +651,6 @@ bool IsQuotedStringLiteral(const BoundVal& v) {
   return v.literal_ast && v.literal_ast->kind == ExprKind::String && v.type.is_text();
 }
 
-bool QuotedStringCoercesTo(const Type& t) {
-  return t.is_date() || t.id() == TypeId::Timestamp || t.id() == TypeId::Decimal128 || t == Type::Boolean;
-}
 
 // Infers a comparison type across a probe and candidate list independently of candidate order,
 // so preceding NULLs or quoted literals do not block a later typed DATE/TIMESTAMP/DECIMAL/BOOL.

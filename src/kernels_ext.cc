@@ -106,7 +106,8 @@ bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result) {
     }
     int64_t ticks;
     if (from.id() == TypeId::Timestamp) {
-      (void)ConvertTicks(static_cast<int64_t>(input), from.unit(), TimeUnit::Milli, ticks);
+      // Seconds to milliseconds can overflow; finer units floor.
+      if (!ConvertTicks(static_cast<int64_t>(input), from.unit(), TimeUnit::Milli, ticks)) return false;
       result = ticks;
     }
     if (to.id() == TypeId::Timestamp) {

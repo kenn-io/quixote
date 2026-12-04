@@ -126,7 +126,7 @@ class QUIXOTE_EXPORT Type {
   static Type Decimal128(int precision, int scale);
   constexpr TypeId id() const noexcept { return id_; }
   constexpr int precision() const noexcept { return precision_; }
-  constexpr int scale() const noexcept { return scale_; }  // decimal scale; may be negative
+  constexpr int scale() const noexcept { return scale_; }
   constexpr bool operator==(const Type& other) const;
   bool is_list() const { return id_ == TypeId::kList || id_ == TypeId::kLargeList; }
   bool has_list_offsets() const { return is_list() || id_ == TypeId::kMap; }

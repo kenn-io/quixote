@@ -141,9 +141,9 @@ std::string Type::ToString() const {
 }
 
 Type Type::Decimal128(int precision, int scale) {
-  // Arrow allows a negative scale: the unscaled value is multiplied by 10^-scale.
-  if (precision < 1 || precision > 38 || scale < -38 || scale > precision)
-    throw EngineError(ErrorCode::Invalid, "decimal requires 1 <= precision <= 38 and -38 <= scale <= precision");
+  // Decimal arithmetic assumes 0 <= scale; Arrow's negative scales are rejected at import.
+  if (precision < 1 || precision > 38 || scale < 0 || scale > precision)
+    throw EngineError(ErrorCode::Invalid, "decimal requires 1 <= precision <= 38 and 0 <= scale <= precision");
   return Type(TypeId::Decimal128, static_cast<uint8_t>(precision), static_cast<int8_t>(scale));
 }
 }

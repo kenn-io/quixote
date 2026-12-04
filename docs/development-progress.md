@@ -50,9 +50,10 @@ Parquet files with Python (`quixote-engine`) and C++20 APIs.
   `scripts/qualify_install.py` or verified on macOS.
 - ADBC Driver Foundry validation suite (`validation/`, framework pinned to
   `e4c18a5`; `uv run --project validation pytest validation/tests`): on Linux
-  x86-64 against `build/dev`, all 326 tests pass and 12 skip (first run: 140
+  x86-64 against `build/dev`, 325 tests pass and 13 skip (first run: 140
   passed). Skipped features are declared unsupported: statistics, transactions,
-  a second catalog and changing the current catalog or schema. Overrides in
+  a second catalog, changing the current catalog or schema, and decimals with a
+  negative scale (decimal arithmetic assumes a scale of at least zero). Overrides in
   `validation/queries` record where Quixote keeps a time zone or large offsets
   that the suite normalizes. Not yet run on macOS or Windows, or in CI. Parquet
   does not yet read or write non-microsecond timestamps, zones other than UTC or
