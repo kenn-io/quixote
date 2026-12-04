@@ -1643,39 +1643,15 @@ DdlTarget ResolveDdlTarget(const detail::SessionCatalog& cat, const std::string&
 
 // --- INSERT ---------------------------------------------------------------
 
-// The SQL spelling of a stored column type, so INSERT converts values with SQL CAST.
+// A SQL CAST of `value` to a column's type, so INSERT converts values exactly as CAST does.
 ExprAst CastTo(ExprAst value, const Type& type, Position pos) {
   ExprAst cast;
   cast.kind = ExprKind::Cast;
   cast.pos = pos;
-  const auto number = [&](int n) {
-    ExprAst a;
-    a.kind = ExprKind::Number;
-    a.pos = pos;
-    a.text = std::to_string(n);
-    return a;
-  };
-  static const std::pair<Type, const char*> kNames[] = {
-      {Type::Int8, "tinyint"}, {Type::Int16, "smallint"}, {Type::Int32, "integer"}, {Type::Int64, "bigint"},
-      {Type::UInt8, "utinyint"}, {Type::UInt16, "usmallint"}, {Type::UInt32, "uinteger"}, {Type::UInt64, "ubigint"},
-      {Type::Float32, "real"}, {Type::Float64, "double"}, {Type::Boolean, "boolean"}, {Type::Date32, "date"},
-      {Type::Date64(), "date64"}, {Type::TimestampUs(), "timestamp"}, {Type::TimestampUtc(), "timestamptz"},
-      {Type::Utf8, "varchar"}, {Type::LargeUtf8(), "large_varchar"}, {Type::Binary(), "blob"},
-      {Type::LargeBinary(), "large_binary"}};
+  cast.text = type.ToString();
+  cast.resolved_type = std::make_shared<const Type>(type);
+  cast.ast_depth = value.ast_depth + 1;
   cast.args.push_back(std::move(value));
-  if (type.id() == TypeId::Decimal128) {
-    cast.text = "decimal";
-    cast.args.push_back(number(type.precision()));
-    cast.args.push_back(number(type.scale()));
-  } else {
-    for (const auto& [candidate, name] : kNames) {
-      if (candidate == type) cast.text = name;
-    }
-    if (cast.text.empty()) Fail(pos, "INSERT does not support columns of type " + type.ToString(), ErrorCode::NotImplemented);
-  }
-  uint32_t depth = 0;
-  for (const auto& a : cast.args) depth = std::max(depth, a.ast_depth);
-  cast.ast_depth = depth + 1;
   return cast;
 }
 

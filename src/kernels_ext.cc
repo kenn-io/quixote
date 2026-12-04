@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "temporal.h"
 #include "kernels_ext.h"
 #include "nested.h"
 #include "string_ops.h"
@@ -89,6 +90,12 @@ Column GatherStrings(const std::shared_ptr<QueryBudget>& budget, const Column& c
 }
 
 bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result) {
+  if ((from.id() == TypeId::Timestamp && to.id() == TypeId::Timestamp) || (from.is_time() && to.is_time())) {
+    int64_t ticks;
+    if (!ConvertTicks(static_cast<int64_t>(input), from.unit(), to.unit(), ticks)) return false;
+    result = ticks;
+    return to.id() != TypeId::kTime32 || (ticks >= INT32_MIN && ticks <= INT32_MAX);
+  }
   if (from == Type::Date64() || to == Type::Date64()) {
     constexpr int64_t day_ms = 86400000;
     result = input;
@@ -97,8 +104,17 @@ bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result) {
       result = input / day_ms - (input % day_ms < 0);
       return result >= INT32_MIN && result <= INT32_MAX;
     }
-    if (from.id() == TypeId::Timestamp) result = input / 1000 - (input % 1000 < 0);
-    if (to.id() == TypeId::Timestamp) result *= 1000;
+    int64_t ticks;
+    if (from.id() == TypeId::Timestamp) {
+      (void)ConvertTicks(static_cast<int64_t>(input), from.unit(), TimeUnit::Milli, ticks);
+      result = ticks;
+    }
+    if (to.id() == TypeId::Timestamp) {
+      if (result < INT64_MIN || result > INT64_MAX ||
+          !ConvertTicks(static_cast<int64_t>(result), TimeUnit::Milli, to.unit(), ticks))
+        return false;
+      result = ticks;
+    }
     return result >= INT64_MIN && result <= INT64_MAX;
   }
   if (to == Type::Float32) {

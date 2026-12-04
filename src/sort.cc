@@ -38,6 +38,7 @@ Int128 Value(Type type, const Column& column, uint64_t row) {
     case TypeId::UInt32: return Load<uint32_t>(column, row);
     case TypeId::UInt64: return Load<uint64_t>(column, row);
     case TypeId::Int32:
+    case TypeId::kTime32:
     case TypeId::Date32: return Load<int32_t>(column, row);
     case TypeId::Decimal128:
       if (column.value_width == 4) return Load<int32_t>(column, row);
@@ -45,6 +46,7 @@ Int128 Value(Type type, const Column& column, uint64_t row) {
       return Load<Int128>(column, row);
     case TypeId::kDate64:
     case TypeId::Timestamp:
+    case TypeId::kTime64:
     case TypeId::Int64: return Load<int64_t>(column, row);
   }
   throw EngineError(ErrorCode::Internal, "unsupported sort type");
@@ -63,7 +65,7 @@ class SortRanks {
     return plan.order.size() >= 2 && plan.order.size() <= 8 &&
         std::ranges::all_of(plan.order, [&](const auto& key) {
           const auto type = plan.schema.fields[key.column].type;
-          return type == Type::Int64 || type == Type::Date64() || type.id() == TypeId::Timestamp || type == Type::Int32 || type == Type::Date32 || type.has_byte_offsets();
+          return type == Type::Int64 || type == Type::Date64() || type.id() == TypeId::Timestamp || type.is_time() || type == Type::Int32 || type == Type::Date32 || type.has_byte_offsets();
         });
   }
 
@@ -123,7 +125,7 @@ class SortRanks {
           }
           return true;
         };
-        const bool wide = type == Type::Int64 || type == Type::Date64() || type.id() == TypeId::Timestamp;
+        const bool wide = type == Type::Int64 || type == Type::Date64() || type.id() == TypeId::Timestamp || type.id() == TypeId::kTime64;
         const bool encoded = wide ? integers.template operator()<int64_t>() : integers.template operator()<int32_t>();
         if (!encoded) return false;
       }
@@ -689,9 +691,9 @@ class SortState {
         else if (type == Type::UInt16) screen.template operator()<uint16_t>();
         else if (type == Type::UInt32) screen.template operator()<uint32_t>();
         else if (type == Type::UInt64) screen.template operator()<uint64_t>();
-        else if (type == Type::Int32 || type == Type::Date32 || incoming.value_width == 4)
+        else if (type == Type::Int32 || type == Type::Date32 || type.id() == TypeId::kTime32 || incoming.value_width == 4)
           screen.template operator()<int32_t>();
-        else if (type == Type::Int64 || type == Type::Date64() || type.id() == TypeId::Timestamp || incoming.value_width == 8)
+        else if (type == Type::Int64 || type == Type::Date64() || type.id() == TypeId::Timestamp || type.id() == TypeId::kTime64 || incoming.value_width == 8)
           screen.template operator()<int64_t>();
         else screen.template operator()<Int128>();
       } else {

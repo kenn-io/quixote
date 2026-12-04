@@ -160,7 +160,8 @@ bool TryExtractConstTimestamp(const ExprAst& ast, TimestampValue& out) {
 }
 
 bool IsIsInSupportedType(Type t) {
-  return t.integer_bits() || t.is_text() || t.is_binary() || t.is_date() || t.id() == TypeId::Timestamp;
+  return t.integer_bits() || t.is_text() || t.is_binary() || t.is_date() || t == Type::TimestampUs() ||
+         t == Type::TimestampUtc();
 }
 
 std::optional<InValue> TryExprToInValue(const BoundVal& bv, Type target) {
@@ -179,7 +180,8 @@ std::optional<InValue> TryExprToInValue(const BoundVal& bv, Type target) {
   if (target.is_binary()) return InValue{BinaryValue{node.name}};
   if (target == Type::Date32) return InValue{DateValue{node.value * 86400000LL}};
   if (target == Type::Date64()) return InValue{DateValue{node.value}};
-  if (target.id() == TypeId::Timestamp) return InValue{TimestampValue{node.value, target == Type::TimestampUtc()}};
+  if (target == Type::TimestampUs() || target == Type::TimestampUtc())
+    return InValue{TimestampValue{node.value, target == Type::TimestampUtc()}};
   return std::nullopt;
 }
 
@@ -880,9 +882,11 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
       return {Lit(ParseIsoDate(ast.text, ast.pos)), Type::Date32, false, &ast};
 
     case ExprKind::Timestamp: {
-      auto ts = ParseIsoTimestamp(ast.text, ast.pos);
-      if (ast.flag) ts.utc = true;
-      return {LitTimestamp(ts), ts.utc ? Type::TimestampUtc() : Type::TimestampUs(), false, &ast};
+      // Microseconds, or nanoseconds when the literal writes more than six fraction digits.
+      const auto parts = ParseIsoTimestampParts(ast.text, ast.pos);
+      const Type type = Type::Timestamp(parts.digits > 6 ? TimeUnit::Nano : TimeUnit::Micro,
+                                        ast.flag || parts.zoned ? "UTC" : "");
+      return {LitTicks(ParseTimestampTicks(ast.text, type.unit(), ast.pos), type), type, false, &ast};
     }
 
     case ExprKind::Decimal: {

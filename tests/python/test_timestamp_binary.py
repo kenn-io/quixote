@@ -105,12 +105,9 @@ def test_type_errors():
         for target in [qe.col("t") == qe.col("b"), qe.if_else(True, qe.col("b"), "")]:
             with pytest.raises(TypeError):
                 q.select(target)
-        for unit, zone in [("ns", None), ("ms", "UTC"), ("us", "Europe/Paris")]:
+        for unit in ["m", "", "minutes"]:
             with pytest.raises(ValueError):
-                qe.Type.timestamp(unit, tz=zone)
-        for typ in [pa.timestamp("ms"), pa.timestamp("us", "Europe/Paris")]:
-            with pytest.raises((ValueError, NotImplementedError)):
-                s.from_arrow(pa.table({"x": pa.array([0], typ)}))
+                qe.Type.timestamp(unit)
         with pytest.raises((TypeError, ValueError)):
             qe.lit(datetime(2020, 1, 1, tzinfo=ZoneInfo("Europe/Paris")))
 

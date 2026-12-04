@@ -4,6 +4,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <string>
 #include <utility>
 #include <vector>
@@ -14,7 +15,10 @@
 namespace quixote {
 using Metadata = std::vector<std::pair<std::string, std::string>>;
 enum class TypeId : uint8_t { Int64, Boolean, Date32, Decimal128, Int32, Float64, Utf8, Timestamp, Binary, Float32,
-                              Int8, Int16, UInt8, UInt16, UInt32, UInt64, kDate64, kLargeUtf8, kLargeBinary, kStruct, kList, kLargeList, kMap };
+                              Int8, Int16, UInt8, UInt16, UInt32, UInt64, kDate64, kLargeUtf8, kLargeBinary, kStruct, kList, kLargeList, kMap,
+                              kTime32, kTime64 };
+// Resolution of Timestamp and time-of-day values. Microseconds is the default.
+enum class TimeUnit : uint8_t { Micro = 0, Milli = 1, Second = 2, Nano = 3 };
 struct Field;
 namespace detail {
 struct TypeFields;
@@ -87,6 +91,20 @@ class QUIXOTE_EXPORT Type {
   static constexpr Type Binary() { return Type(TypeId::Binary); }
   static constexpr Type TimestampUs() { return Type(TypeId::Timestamp); }
   static constexpr Type TimestampUtc() { return Type(TypeId::Timestamp, 0, 0, true); }
+  // Signed counts of `unit` since 1970-01-01 UTC. An empty timezone is naive; any
+  // other names the zone values are displayed in (values stay UTC instants).
+  static Type Timestamp(TimeUnit unit, std::string_view timezone = {});
+  // Time of day as a count of `unit` since midnight: Time32 for seconds and
+  // milliseconds, Time64 for microseconds and nanoseconds.
+  static constexpr Type Time(TimeUnit unit) {
+    return Type(unit == TimeUnit::Second || unit == TimeUnit::Milli ? TypeId::kTime32 : TypeId::kTime64,
+                static_cast<uint8_t>(unit));
+  }
+  constexpr bool is_time() const { return id_ == TypeId::kTime32 || id_ == TypeId::kTime64; }
+  // Unit of a Timestamp or time-of-day type.
+  constexpr TimeUnit unit() const { return static_cast<TimeUnit>(precision_); }
+  // Timestamp zone: empty when naive.
+  std::string_view timezone() const;
   constexpr bool is_unsigned_integer() const { return id_ >= TypeId::UInt8 && id_ <= TypeId::UInt64; }
   constexpr int integer_bits() const {
     switch (id_) {
@@ -108,7 +126,7 @@ class QUIXOTE_EXPORT Type {
   static Type Decimal128(int precision, int scale);
   constexpr TypeId id() const noexcept { return id_; }
   constexpr int precision() const noexcept { return precision_; }
-  constexpr int scale() const noexcept { return scale_; }
+  constexpr int scale() const noexcept { return scale_; }  // decimal scale; may be negative
   constexpr bool operator==(const Type& other) const;
   bool is_list() const { return id_ == TypeId::kList || id_ == TypeId::kLargeList; }
   bool has_list_offsets() const { return is_list() || id_ == TypeId::kMap; }
@@ -127,17 +145,20 @@ class QUIXOTE_EXPORT Type {
   const Field& value_field() const;
   std::string ToString() const;
  private:
-  constexpr Type(TypeId id, uint8_t precision = 0, uint8_t scale = 0, bool utc = false)
+  constexpr Type(TypeId id, uint8_t precision = 0, int8_t scale = 0, bool utc = false)
       : id_(id), precision_(precision), scale_(scale), utc_(utc) {}
   TypeId id_ = TypeId::Int64;
-  uint8_t precision_ = 0, scale_ = 0;
+  uint8_t precision_ = 0;  // decimal precision, or the TimeUnit of temporal types
+  int8_t scale_ = 0;
+  // A zoned Timestamp. Zones other than UTC keep their name in fields_.
   bool utc_ = false;
   bool keys_sorted_ = false;
   uint8_t depth_ = 0;
   static void RetainFields(const detail::TypeFields* fields) noexcept;
   static void ReleaseFields(const detail::TypeFields* fields) noexcept;
   static bool FieldsEqual(const detail::TypeFields* a, const detail::TypeFields* b);
-  // Scalar descriptors stay literal types in C++20. Only nested types allocate ref-counted fields.
+  // Scalar descriptors stay literal types in C++20. Nested types, and timestamps in a
+  // zone other than UTC, allocate ref-counted fields.
   const detail::TypeFields* fields_ = nullptr;
   Type(TypeId id, std::vector<Field> fields);
 };

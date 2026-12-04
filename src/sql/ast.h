@@ -70,6 +70,8 @@ struct ExprAst {
   std::shared_ptr<QueryAst> subquery;
   // Internal physical column binding set during star expansion or decorrelation.
   std::string physical;
+  // A Cast node built by the planner with its target type already resolved.
+  std::shared_ptr<const Type> resolved_type;
   // Subtree height tracked during parsing to bound recursive traversals and destruction.
   uint32_t ast_depth = 1;
 };

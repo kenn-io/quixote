@@ -47,7 +47,8 @@ void Write(OutputColumn& output, Type type, uint64_t rows,
       const uint16_t value = get(index(row));
       std::memcpy(values + row * 2, &value, 2);
     }
-  } else if (type == Type::UInt32 || type == Type::Date32 || type == Type::Int32 || type == Type::Float32) {
+  } else if (type == Type::UInt32 || type == Type::Date32 || type == Type::Int32 || type == Type::Float32 ||
+             type.id() == TypeId::kTime32) {
     for (uint64_t row = 0; row < rows; ++row) {
       const int32_t value = get(index(row));
       std::memcpy(values + row * 4, &value, 4);

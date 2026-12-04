@@ -119,6 +119,8 @@ QUIXOTE_EXPORT Expr LitUInt64(uint64_t value);
 QUIXOTE_EXPORT Expr LitFloat32(float value);
 QUIXOTE_EXPORT Expr LitBinary(std::string_view bytes);
 QUIXOTE_EXPORT Expr LitTimestamp(TimestampValue value);
+// A Timestamp (any unit or zone) or time-of-day literal holding `ticks` of the type's unit.
+QUIXOTE_EXPORT Expr LitTicks(int64_t ticks, Type type);
 QUIXOTE_EXPORT Expr LitUtf8(std::string_view value);
 QUIXOTE_EXPORT Expr Lit(bool value);
 QUIXOTE_EXPORT Expr Lit(std::chrono::sys_days value);

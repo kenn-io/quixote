@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "sql/types.h"
+#include "temporal.h"
 #include "sql/catalog.h"
 #include "expression.h"
 #include "kernels.h"
@@ -72,53 +73,94 @@ std::chrono::sys_days ParseIsoDate(std::string_view text, Position pos) {
   return sys_days{ymd};
 }
 
-TimestampValue ParseIsoTimestamp(std::string_view text, Position pos) {
+namespace {
+// Seconds and nanoseconds since midnight of 'HH:MM:SS[.fffffffff]'.
+void ParseClock(std::string_view clock, std::string_view text, Position pos, int64_t& seconds, int64_t& nanos,
+                int& digits) {
+  if (clock.size() < 8 || clock[2] != ':' || clock[5] != ':')
+    Fail(pos, "invalid time component: " + std::string(text));
+  const int64_t hour = ParseSqlInt64(clock.substr(0, 2), pos);
+  const int64_t minute = ParseSqlInt64(clock.substr(3, 2), pos);
+  const int64_t second = ParseSqlInt64(clock.substr(6, 2), pos);
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59)
+    Fail(pos, "time component out of range: " + std::string(text));
+  seconds = hour * 3600 + minute * 60 + second;
+  nanos = 0;
+  digits = 0;
+  if (clock.size() > 8) {
+    if (clock[8] != '.') Fail(pos, "invalid fractional seconds: " + std::string(text));
+    const auto frac = clock.substr(9);
+    if (frac.empty() || frac.size() > 9) Fail(pos, "fractional seconds allow 1 to 9 digits: " + std::string(text));
+    for (char c : frac) {
+      if (c < '0' || c > '9') Fail(pos, "invalid fractional seconds: " + std::string(text));
+      nanos = nanos * 10 + (c - '0');
+    }
+    digits = static_cast<int>(frac.size());
+    for (int i = digits; i < 9; ++i) nanos *= 10;
+  }
+}
+
+int64_t ScaleTicks(int64_t seconds, int64_t nanos, TimeUnit unit, std::string_view what, std::string_view text,
+                   Position pos) {
+  // In 128 bits: floored seconds near the int64 limit come back in range once the fraction is added.
+  const int64_t per_second = detail::TicksPerSecond(unit);
+  const __int128 ticks = static_cast<__int128>(seconds) * per_second + nanos / (1000000000 / per_second);
+  if (ticks < std::numeric_limits<int64_t>::min() || ticks > std::numeric_limits<int64_t>::max())
+    Fail(pos, std::string(what) + " is out of range for " + Type::Timestamp(unit).ToString() + ": " + std::string(text));
+  return static_cast<int64_t>(ticks);
+}
+}  // namespace
+
+ParsedTimestamp ParseIsoTimestampParts(std::string_view text, Position pos) {
   while (!text.empty() && text.front() == ' ') text.remove_prefix(1);
   while (!text.empty() && text.back() == ' ') text.remove_suffix(1);
   if (text.size() < 10) Fail(pos, "invalid timestamp literal: " + std::string(text));
-  const auto days = ParseIsoDate(text.substr(0, 10), pos).time_since_epoch().count();
-  int64_t hour = 0, minute = 0, second = 0, micros = 0, offset_micros = 0;
-  bool utc = false;
+  ParsedTimestamp out;
+  const int64_t days = ParseIsoDate(text.substr(0, 10), pos).time_since_epoch().count();
+  int64_t clock_seconds = 0, offset_seconds = 0;
   if (text.size() > 10) {
     if (text[10] != ' ' && text[10] != 'T' && text[10] != 't')
       Fail(pos, "invalid timestamp separator: " + std::string(text));
     auto rest = text.substr(11);
     if (!rest.empty() && (rest.back() == 'Z' || rest.back() == 'z')) {
-      utc = true;
+      out.zoned = true;
       rest.remove_suffix(1);
     } else if (const auto sign = rest.find_first_of("+-", 8); sign != std::string_view::npos) {
       // A UTC offset: +HH, +HHMM or +HH:MM. The value is converted to UTC.
       auto offset = rest.substr(sign + 1);
-      int64_t offset_minutes = 0;
-      if (offset.size() == 2 || offset.size() == 4 || (offset.size() == 5 && offset[2] == ':')) {
-        const int64_t hours = ParseSqlInt64(offset.substr(0, 2), pos);
-        const int64_t minutes = offset.size() == 2 ? 0 : ParseSqlInt64(offset.substr(offset.size() - 2), pos);
-        if (hours > 23 || minutes > 59) Fail(pos, "timestamp UTC offset out of range: " + std::string(text));
-        offset_minutes = hours * 60 + minutes;
-      } else {
+      if (!(offset.size() == 2 || offset.size() == 4 || (offset.size() == 5 && offset[2] == ':')))
         Fail(pos, "invalid timestamp UTC offset: " + std::string(text));
-      }
-      utc = true;
-      offset_micros = (rest[sign] == '+' ? 1 : -1) * offset_minutes * 60LL * 1000000LL;
+      const int64_t hours = ParseSqlInt64(offset.substr(0, 2), pos);
+      const int64_t minutes = offset.size() == 2 ? 0 : ParseSqlInt64(offset.substr(offset.size() - 2), pos);
+      if (hours > 23 || minutes > 59) Fail(pos, "timestamp UTC offset out of range: " + std::string(text));
+      out.zoned = true;
+      offset_seconds = (rest[sign] == '+' ? 1 : -1) * (hours * 3600 + minutes * 60);
       rest = rest.substr(0, sign);
     }
-    if (rest.size() < 8 || rest[2] != ':' || rest[5] != ':')
-      Fail(pos, "invalid timestamp time component: " + std::string(text));
-    hour = ParseSqlInt64(rest.substr(0, 2), pos);
-    minute = ParseSqlInt64(rest.substr(3, 2), pos);
-    second = ParseSqlInt64(rest.substr(6, 2), pos);
-    if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59)
-      Fail(pos, "timestamp time component out of range: " + std::string(text));
-    if (rest.size() > 8) {
-      if (rest[8] != '.') Fail(pos, "invalid timestamp fractional seconds: " + std::string(text));
-      auto frac = rest.substr(9);
-      if (frac.empty() || frac.size() > 6) Fail(pos, "timestamp supports up to microsecond precision: " + std::string(text));
-      micros = ParseSqlInt64(frac, pos);
-      for (size_t i = frac.size(); i < 6; ++i) micros *= 10;
-    }
+    ParseClock(rest, text, pos, clock_seconds, out.nanos, out.digits);
   }
-  const int64_t total_sec = days * 86400LL + hour * 3600LL + minute * 60LL + second;
-  return TimestampValue{total_sec * 1000000LL + micros - offset_micros, utc};
+  out.seconds = days * 86400 + clock_seconds - offset_seconds;
+  return out;
+}
+
+TimestampValue ParseIsoTimestamp(std::string_view text, Position pos) {
+  const auto parts = ParseIsoTimestampParts(text, pos);
+  if (parts.digits > 6) Fail(pos, "timestamp supports up to microsecond precision here: " + std::string(text));
+  return TimestampValue{ScaleTicks(parts.seconds, parts.nanos, TimeUnit::Micro, "timestamp", text, pos), parts.zoned};
+}
+
+int64_t ParseTimestampTicks(std::string_view text, TimeUnit unit, Position pos) {
+  const auto parts = ParseIsoTimestampParts(text, pos);
+  return ScaleTicks(parts.seconds, parts.nanos, unit, "timestamp", text, pos);
+}
+
+int64_t ParseTimeTicks(std::string_view text, TimeUnit unit, Position pos) {
+  while (!text.empty() && text.front() == ' ') text.remove_prefix(1);
+  while (!text.empty() && text.back() == ' ') text.remove_suffix(1);
+  int64_t seconds, nanos;
+  int digits;
+  ParseClock(text, text, pos, seconds, nanos, digits);
+  return ScaleTicks(seconds, nanos, unit, "time", text, pos);
 }
 
 namespace {
@@ -211,14 +253,18 @@ Type ParseSqlType(const ExprAst& cast_node) {
       name == "text" || name == "string" || name == "utf8") {
     return Type::Utf8;
   }
-  if ((name == "timestamp" || name == "timestamptz" || name == "datetime") && cast_node.args.size() == 2) {
-    // Fractional-second precision: values are stored in microseconds.
-    const int64_t precision = int_arg(1);
-    if (precision < 0 || precision > 9) Fail(cast_node.pos, "invalid TIMESTAMP precision");
-    if (precision > 6)
-      Fail(cast_node.pos, "TIMESTAMP precision above 6 (microseconds) is not supported", ErrorCode::NotImplemented);
-    return name == "timestamptz" ? Type::TimestampUtc() : Type::TimestampUs();
-  }
+  if (cast_node.resolved_type) return *cast_node.resolved_type;
+  // TIMESTAMP(p) and TIME(p): fractional-second digits choose the unit.
+  const auto unit_arg = [&]() {
+    if (cast_node.args.size() == 1) return TimeUnit::Micro;
+    if (cast_node.args.size() != 2) Fail(cast_node.pos, "unexpected type parameters for " + cast_node.text);
+    const int64_t digits = int_arg(1);
+    if (digits < 0 || digits > 9) Fail(cast_node.pos, "fractional-second precision must be 0 to 9");
+    return digits == 0 ? TimeUnit::Second : digits <= 3 ? TimeUnit::Milli : digits <= 6 ? TimeUnit::Micro : TimeUnit::Nano;
+  };
+  if (name == "timestamp" || name == "datetime") return Type::Timestamp(unit_arg());
+  if (name == "timestamptz" || name == "timestamp with time zone") return Type::Timestamp(unit_arg(), "UTC");
+  if (name == "time") return Type::Time(unit_arg());
   if (cast_node.args.size() != 1) Fail(cast_node.pos, "unexpected type parameters for " + cast_node.text);
   if (name == "tinyint" || name == "int1" || name == "int8") return Type::Int8;
   if (name == "smallint" || name == "int2" || name == "int16") return Type::Int16;
@@ -233,8 +279,6 @@ Type ParseSqlType(const ExprAst& cast_node) {
   if (name == "bool" || name == "boolean") return Type::Boolean;
   if (name == "date" || name == "date32") return Type::Date32;
   if (name == "date64") return Type::Date64();
-  if (name == "timestamp" || name == "datetime") return Type::TimestampUs();
-  if (name == "timestamptz" || name == "timestamp with time zone") return Type::TimestampUtc();
   if (name == "large_varchar" || name == "large_utf8") return Type::LargeUtf8();
   if (name == "blob" || name == "bytea" || name == "varbinary" || name == "binary") return Type::Binary();
   if (name == "large_binary") return Type::LargeBinary();
@@ -278,7 +322,17 @@ Type CommonSqlType(Type a, Type b, Position pos) {
   if (a.is_text() && b.is_text()) return (a.offset_width() == 8 || b.offset_width() == 8) ? Type::LargeUtf8() : Type::Utf8;
   if (a.is_binary() && b.is_binary()) return (a.offset_width() == 8 || b.offset_width() == 8) ? Type::LargeBinary() : Type::Binary();
   if (a.is_date() && b.is_date()) return Type::Date64();
-  if (a.id() == TypeId::Timestamp && b.id() == TypeId::Timestamp) return Type::TimestampUtc();
+  if (a.id() == TypeId::Timestamp && b.id() == TypeId::Timestamp) {
+    // The finer unit; a zone wins over naive, and two different zones meet in UTC.
+    const auto unit = detail::TicksPerSecond(a.unit()) >= detail::TicksPerSecond(b.unit()) ? a.unit() : b.unit();
+    const auto zone = a.timezone() == b.timezone() ? a.timezone()
+                      : a.timezone().empty()       ? b.timezone()
+                      : b.timezone().empty()       ? a.timezone()
+                                                   : std::string_view("UTC");
+    return Type::Timestamp(unit, zone);
+  }
+  if (a.is_time() && b.is_time())
+    return Type::Time(detail::TicksPerSecond(a.unit()) >= detail::TicksPerSecond(b.unit()) ? a.unit() : b.unit());
   if (!IsNumeric(a) || !IsNumeric(b))
     Fail(pos, "incompatible SQL types: " + a.ToString() + " and " + b.ToString(), ErrorCode::Type);
   if (a.is_floating() || b.is_floating()) {
@@ -318,11 +372,10 @@ Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const 
       const auto days = ParseIsoDate(literal_ast->text, literal_ast->pos).time_since_epoch().count();
       return Lit(std::chrono::sys_days{std::chrono::days{days}}).Cast(Type::Date64());
     }
-    if (target_type.id() == TypeId::Timestamp) {
-      auto ts = ParseIsoTimestamp(literal_ast->text, literal_ast->pos);
-      ts.utc = (target_type == Type::TimestampUtc());
-      return LitTimestamp(ts);
-    }
+    if (target_type.id() == TypeId::Timestamp)
+      return LitTicks(ParseTimestampTicks(literal_ast->text, target_type.unit(), literal_ast->pos), target_type);
+    if (target_type.is_time())
+      return LitTicks(ParseTimeTicks(literal_ast->text, target_type.unit(), literal_ast->pos), target_type);
     if (target_type.id() == TypeId::Decimal128) {
       // As in DuckDB, a quoted number rounds half away from zero to the target scale
       // ('0.9' as DECIMAL(4,0) is 1); a plain Cast would truncate.
@@ -385,7 +438,7 @@ Expr ParamToExpr(const BoundParam& p) {
     case TypeId::kLargeBinary: return LitBinary(p.text_val).Cast(Type::LargeBinary());
     case TypeId::Date32: return Lit(std::chrono::sys_days{std::chrono::days{p.int_val}});
     case TypeId::kDate64: return detail::ExprAccess::Make({detail::Op::Literal, {}, p.int_val, Type::Date64()});
-    case TypeId::Timestamp: return LitTimestamp({p.int_val, p.type == Type::TimestampUtc()});
+    case TypeId::Timestamp: case TypeId::kTime32: case TypeId::kTime64: return LitTicks(p.int_val, p.type);
     case TypeId::Decimal128: return LitDecimal(p.decimal_str).Cast(p.type);
     default: throw EngineError(ErrorCode::NotImplemented, "unsupported parameter type: " + p.type.ToString());
   }

@@ -1406,6 +1406,21 @@ class Parser {
       e.text = Advance().text;
       return e;
     }
+    // TIME '...' is CAST('...' AS TIME).
+    if (AtKw("time") && Peek(1).kind == TokKind::String) {
+      Advance();
+      ExprAst text;
+      text.kind = ExprKind::String;
+      text.pos = p;
+      text.text = Advance().text;
+      ExprAst cast;
+      cast.kind = ExprKind::Cast;
+      cast.pos = p;
+      cast.text = "time";
+      cast.args.push_back(std::move(text));
+      FinalizeExpr(cast);
+      return cast;
+    }
     // TIMESTAMP WITH TIME ZONE '...' and TIMESTAMP WITHOUT TIME ZONE '...'.
     if (AtKw("timestamp") && (AtKw("with", 1) || AtKw("without", 1)) && AtKw("time", 2) && AtKw("zone", 3) &&
         Peek(4).kind == TokKind::String) {

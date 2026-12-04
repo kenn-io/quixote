@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "temporal.h"
 #include "kernels_ext.h"
 #include "regex_engine.h"
 #include "string_ops.h"
@@ -124,20 +125,25 @@ void ExtractYears(const Vector& dates, std::span<int64_t> years) {
   for (; row < years.size(); ++row) years[row] = ExtractYear(LoadLane<int32_t>(dates, row));
 }
 
-constexpr int64_t second_us = 1000000, minute_us = 60 * second_us,
-                  hour_us = 60 * minute_us, day_us = 24 * hour_us;
+constexpr int64_t day_us = 86400LL * 1000000;
 
 int64_t FloorQuotient(int64_t value, int64_t divisor) {
   return value / divisor - (value % divisor < 0);
 }
 
+// Ticks per day of a Timestamp, Date64 or Date32 value.
+int64_t TicksPerDay(const Type& type) {
+  if (type.id() == TypeId::Timestamp) return 86400 * TicksPerSecond(type.unit());
+  return type == Type::Date64() ? day_us / 1000 : 1;
+}
+
 bool TruncateDate(int64_t value, Type type, DateUnit unit, int64_t& output) {
-  const bool timestamp = type.id() == TypeId::Timestamp;
   if (unit >= DateUnit::Hour) {
-    const auto width = unit == DateUnit::Hour ? hour_us : unit == DateUnit::Minute ? minute_us : second_us;
+    const int64_t second = TicksPerSecond(type.unit());
+    const auto width = unit == DateUnit::Hour ? 3600 * second : unit == DateUnit::Minute ? 60 * second : second;
     return !__builtin_mul_overflow(FloorQuotient(value, width), width, &output);
   }
-  const int64_t ticks_per_day = timestamp ? day_us : type == Type::Date64() ? day_us / 1000 : 1;
+  const int64_t ticks_per_day = TicksPerDay(type);
   auto days = FloorQuotient(value, ticks_per_day);
   if (unit != DateUnit::Day) {
     const auto [year, month, day] = GregorianDate(days);
@@ -429,8 +435,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         }
         case Op::Year: case Op::Month: case Op::Day: {
           int64_t days = ReadLane(left, row);
-          if (expr.left->type.id() == TypeId::Timestamp) days = FloorQuotient(days, day_us);
-          if (expr.left->type == Type::Date64()) days = FloorQuotient(days, day_us / 1000);
+          days = FloorQuotient(days, TicksPerDay(expr.left->type));
           if (expr.op == Op::Year) out.values[row] = ExtractYear(days);
           else {
             const auto date = GregorianDate(days);
@@ -439,10 +444,11 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           break;
         }
         case Op::Hour: case Op::Minute: case Op::Second: {
-          auto time = static_cast<int64_t>(ReadLane(left, row)) % day_us;
-          if (time < 0) time += day_us;
-          out.values[row] = expr.op == Op::Hour ? time / hour_us :
-                            expr.op == Op::Minute ? time / minute_us % 60 : time / second_us % 60;
+          const int64_t second = TicksPerSecond(expr.left->type.unit()), day = 86400 * second;
+          auto time = static_cast<int64_t>(ReadLane(left, row)) % day;
+          if (time < 0) time += day;
+          out.values[row] = expr.op == Op::Hour ? time / (3600 * second) :
+                            expr.op == Op::Minute ? time / (60 * second) % 60 : time / second % 60;
           break;
         }
         case Op::DateTrunc:

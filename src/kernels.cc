@@ -14,7 +14,7 @@ Vector ColumnVector(const Type& type, const Column& column, uint64_t begin) {
     case TypeId::kLargeBinary: case TypeId::kLargeUtf8:
     case TypeId::Binary: case TypeId::Utf8: kind = Vector::Scalar; break;
     case TypeId::Boolean: kind = Vector::Bitmap; break;
-    case TypeId::Date32: case TypeId::Int32: case TypeId::Float32: kind = Vector::Integers32; break;
+    case TypeId::Date32: case TypeId::Int32: case TypeId::Float32: case TypeId::kTime32: kind = Vector::Integers32; break;
     case TypeId::Int8: kind = Vector::Int8; break;
     case TypeId::Int16: kind = Vector::Int16; break;
     case TypeId::UInt8: kind = Vector::UInt8; break;

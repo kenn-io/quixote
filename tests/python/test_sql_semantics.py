@@ -395,7 +395,7 @@ def test_insert_converts_values_like_cast(session):
     ("INSERT INTO missing VALUES (1)", "does not exist"),
     ("CREATE TABLE bad (a INT, A INT)", "duplicate column"),
     ("CREATE TABLE bad (a INT PRIMARY KEY)", "unsupported column constraint"),
-    ("CREATE TABLE bad (t TIMESTAMP(9))", "precision above 6"),
+    ("CREATE TABLE bad (t TIMESTAMP(10))", "precision must be 0 to 9"),
 ])
 def test_insert_and_create_table_errors(session, statement, message):
     session.execute("CREATE TABLE ins (idx INTEGER, n BIGINT NOT NULL)")

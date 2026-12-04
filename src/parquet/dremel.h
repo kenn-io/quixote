@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "quixote/batch.h"
+#include "quixote/error.h"
 
 namespace quixote::detail {
 // Child indexes follow the Arrow layout, including the entries struct of a map.
@@ -35,6 +36,14 @@ struct ParquetSchema {
     leaf.path.push_back(field.name);
     nodes.push_back({field, repeated, static_cast<int>(type.fields().size())});
     if (!type.is_nested()) {
+      // The writer encodes timestamps as microseconds (naive or UTC) and decimals with
+      // a non-negative scale; refuse other temporal and decimal layouts rather than
+      // write values with the wrong meaning.
+      if ((type.id() == TypeId::Timestamp &&
+           (type.unit() != TimeUnit::Micro || !(type.timezone().empty() || type.timezone() == "UTC"))) ||
+          type.is_time() || (type.id() == TypeId::Decimal128 && type.scale() < 0))
+        throw EngineError(ErrorCode::NotImplemented, "Parquet output does not support " + type.ToString() +
+                                                         " (column " + field.name + ")");
       leaf.type = type;
       leaves.push_back(std::move(leaf));
     } else if (type.has_list_offsets()) {

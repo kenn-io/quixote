@@ -490,6 +490,16 @@ struct ArrayViewOwner {
   ~ArrayViewOwner() { ArrowArrayViewReset(&value); }
 };
 
+TimeUnit UnitOf(ArrowTimeUnit unit) {
+  switch (unit) {
+    case NANOARROW_TIME_UNIT_SECOND: return TimeUnit::Second;
+    case NANOARROW_TIME_UNIT_MILLI: return TimeUnit::Milli;
+    case NANOARROW_TIME_UNIT_MICRO: return TimeUnit::Micro;
+    case NANOARROW_TIME_UNIT_NANO: return TimeUnit::Nano;
+  }
+  Fail(ADBC_STATUS_INVALID_ARGUMENT, "invalid Arrow time unit");
+}
+
 // SQL type of a bound Arrow column; an Arrow null column takes the type the statement expects.
 Type ParamType(const ArrowSchemaView& view, const std::optional<Type>& inferred) {
   switch (view.type) {
@@ -511,27 +521,13 @@ Type ParamType(const ArrowSchemaView& view, const std::optional<Type>& inferred)
     case NANOARROW_TYPE_LARGE_BINARY: return Type::LargeBinary();
     case NANOARROW_TYPE_DATE32: return Type::Date32;
     case NANOARROW_TYPE_DATE64: return Type::Date64();
-    case NANOARROW_TYPE_TIMESTAMP: return view.timezone && *view.timezone ? Type::TimestampUtc() : Type::TimestampUs();
+    case NANOARROW_TYPE_TIMESTAMP: return Type::Timestamp(UnitOf(view.time_unit), view.timezone ? view.timezone : "");
+    case NANOARROW_TYPE_TIME32: case NANOARROW_TYPE_TIME64: return Type::Time(UnitOf(view.time_unit));
     case NANOARROW_TYPE_DECIMAL128: return Type::Decimal128(view.decimal_precision, view.decimal_scale);
     default: Fail(ADBC_STATUS_NOT_IMPLEMENTED, "unsupported parameter type: " + std::string(ArrowTypeString(view.type)));
   }
 }
 
-int64_t ToMicros(int64_t value, ArrowTimeUnit unit) {
-  auto scale = [&](int64_t factor) {
-    int64_t micros;
-    if (__builtin_mul_overflow(value, factor, &micros))
-      Fail(ADBC_STATUS_INVALID_ARGUMENT, "timestamp parameter is out of range for microseconds");
-    return micros;
-  };
-  switch (unit) {
-    case NANOARROW_TIME_UNIT_SECOND: return scale(1000000);
-    case NANOARROW_TIME_UNIT_MILLI: return scale(1000);
-    case NANOARROW_TIME_UNIT_MICRO: return value;
-    case NANOARROW_TIME_UNIT_NANO: return value / 1000 - (value % 1000 < 0);  // floor
-  }
-  return value;
-}
 
 template <class T>
 T LoadUnaligned(const void* base, int64_t index) noexcept {
@@ -756,9 +752,10 @@ std::vector<std::vector<sql::BoundParam>> ParamRows(const BoundData& bound,
           case NANOARROW_TYPE_INT64: case NANOARROW_TYPE_DATE64:
             p.int_val = LoadUnaligned<int64_t>(buf1, phys);
             break;
-          case NANOARROW_TYPE_TIMESTAMP:
-            p.int_val = ToMicros(LoadUnaligned<int64_t>(buf1, phys), views[c].time_unit);
+          case NANOARROW_TYPE_TIMESTAMP: case NANOARROW_TYPE_TIME64:
+            p.int_val = LoadUnaligned<int64_t>(buf1, phys);  // ticks of the column's own unit
             break;
+          case NANOARROW_TYPE_TIME32: p.int_val = LoadUnaligned<int32_t>(buf1, phys); break;
           case NANOARROW_TYPE_UINT8: p.uint_val = LoadUnaligned<uint8_t>(buf1, phys); break;
           case NANOARROW_TYPE_UINT16: p.uint_val = LoadUnaligned<uint16_t>(buf1, phys); break;
           case NANOARROW_TYPE_UINT32: p.uint_val = LoadUnaligned<uint32_t>(buf1, phys); break;

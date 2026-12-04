@@ -176,9 +176,12 @@ def test_typed_parameters_need_no_inference(conn):
         # The placeholder's type comes from the bound date, not from the expression.
         cur.execute("SELECT ? + INTERVAL '1' DAY AS d", (datetime.date(2024, 1, 31),))
         assert cur.fetchall() == [(datetime.date(2024, 2, 1),)]
-        huge = pa.record_batch([pa.array([2**62], pa.timestamp("s"))], names=["t"])
-        with pytest.raises(adbc_dbapi.ProgrammingError, match="out of range"):
-            cur.execute("SELECT ? AS t", huge)
+        # Timestamp and time parameters keep their unit and zone.
+        for typ in [pa.timestamp("s"), pa.timestamp("ns", "Asia/Tokyo"), pa.time32("ms"), pa.time64("ns")]:
+            cur.execute("SELECT ? AS t", pa.record_batch([pa.array([7], typ)], names=["t"]))
+            out = cur.fetch_arrow_table()
+            storage = pa.int32() if typ == pa.time32("ms") else pa.int64()
+            assert out.schema.field("t").type == typ and out["t"].cast(storage).to_pylist() == [7]
 
 
 def test_manifest_keeps_non_bmp_paths(tmp_path, monkeypatch):

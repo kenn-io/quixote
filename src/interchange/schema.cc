@@ -12,6 +12,25 @@ void Check(int code, const ArrowError& error) {
   throw EngineError(ErrorCode::Invalid, error.message[0] ? error.message : "invalid Arrow C data");
 }
 namespace {
+TimeUnit UnitFromArrow(ArrowTimeUnit unit) {
+  switch (unit) {
+    case NANOARROW_TIME_UNIT_SECOND: return TimeUnit::Second;
+    case NANOARROW_TIME_UNIT_MILLI: return TimeUnit::Milli;
+    case NANOARROW_TIME_UNIT_MICRO: return TimeUnit::Micro;
+    case NANOARROW_TIME_UNIT_NANO: return TimeUnit::Nano;
+  }
+  throw EngineError(ErrorCode::NotImplemented, "unsupported Arrow time unit");
+}
+ArrowTimeUnit UnitToArrow(TimeUnit unit) {
+  switch (unit) {
+    case TimeUnit::Second: return NANOARROW_TIME_UNIT_SECOND;
+    case TimeUnit::Milli: return NANOARROW_TIME_UNIT_MILLI;
+    case TimeUnit::Micro: return NANOARROW_TIME_UNIT_MICRO;
+    case TimeUnit::Nano: return NANOARROW_TIME_UNIT_NANO;
+  }
+  throw EngineError(ErrorCode::Internal, "invalid time unit");
+}
+
 ArrowSchemaView View(const ArrowSchema* schema) {
   if (!schema || !schema->release || !schema->format || schema->n_children < 0 ||
       (schema->n_children && !schema->children)) {
@@ -88,19 +107,18 @@ Field ReadField(const ArrowSchema* schema, bool primitive, unsigned depth = 0) {
     case NANOARROW_TYPE_FLOAT: type = Type::Float32; break;
     case NANOARROW_TYPE_DOUBLE: type = Type::Float64; break;
     case NANOARROW_TYPE_BINARY: type = Type::Binary(); break;
-    case NANOARROW_TYPE_TIMESTAMP: {
-      const std::string_view zone(view.timezone ? view.timezone : "");
-      if (view.time_unit != NANOARROW_TIME_UNIT_MICRO || (!zone.empty() && zone != "UTC"))
-        throw EngineError(ErrorCode::NotImplemented, "expected microsecond timestamp with naive or UTC timezone");
-      type = zone.empty() ? Type::TimestampUs() : Type::TimestampUtc();
+    case NANOARROW_TYPE_TIMESTAMP:
+      type = Type::Timestamp(UnitFromArrow(view.time_unit), view.timezone ? view.timezone : "");
       break;
-    }
+    case NANOARROW_TYPE_TIME32: case NANOARROW_TYPE_TIME64:
+      type = Type::Time(UnitFromArrow(view.time_unit));
+      break;
     case NANOARROW_TYPE_STRING: type = Type::Utf8; break;
     case NANOARROW_TYPE_INT64: type = Type::Int64; break;
     case NANOARROW_TYPE_BOOL: type = Type::Boolean; break;
     case NANOARROW_TYPE_DATE32: type = Type::Date32; break;
     case NANOARROW_TYPE_DECIMAL128:
-      if (view.decimal_scale < 0 || view.decimal_scale > view.decimal_precision)
+      if (view.decimal_scale > view.decimal_precision)
         throw EngineError(ErrorCode::NotImplemented, "unsupported decimal scale");
       type = Type::Decimal128(view.decimal_precision, view.decimal_scale); break;
     default: throw EngineError(ErrorCode::NotImplemented, "unsupported Arrow scalar type");
@@ -162,9 +180,16 @@ void WriteField(const Field& field, ArrowSchema* child) {
     case TypeId::Float32: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_FLOAT), error); break;
     case TypeId::Float64: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_DOUBLE), error); break;
     case TypeId::Binary: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_BINARY), error); break;
-    case TypeId::Timestamp:
-      Check(ArrowSchemaSetTypeDateTime(child, NANOARROW_TYPE_TIMESTAMP, NANOARROW_TIME_UNIT_MICRO,
-                                       field.type == Type::TimestampUtc() ? "UTC" : ""), error);
+    case TypeId::Timestamp: {
+      const std::string zone(field.type.timezone());
+      Check(ArrowSchemaSetTypeDateTime(child, NANOARROW_TYPE_TIMESTAMP, UnitToArrow(field.type.unit()),
+                                       zone.empty() ? nullptr : zone.c_str()), error);
+      break;
+    }
+    case TypeId::kTime32: case TypeId::kTime64:
+      Check(ArrowSchemaSetTypeDateTime(child,
+                                       field.type.id() == TypeId::kTime32 ? NANOARROW_TYPE_TIME32 : NANOARROW_TYPE_TIME64,
+                                       UnitToArrow(field.type.unit()), nullptr), error);
       break;
     case TypeId::Utf8: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_STRING), error); break;
     case TypeId::Int64: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_INT64), error); break;

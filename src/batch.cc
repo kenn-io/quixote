@@ -17,8 +17,10 @@ namespace quixote {
 namespace detail {
 struct TypeFields {
   explicit TypeFields(std::vector<Field> fields) : fields(std::move(fields)) {}
+  explicit TypeFields(std::string timezone) : timezone(std::move(timezone)) {}
   mutable std::atomic<size_t> refs{1};
   std::vector<Field> fields;
+  std::string timezone;  // a Timestamp's zone other than UTC
 };
 }  // namespace detail
 
@@ -29,7 +31,7 @@ void Type::ReleaseFields(const detail::TypeFields* fields) noexcept {
   if (fields->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete fields;
 }
 bool Type::FieldsEqual(const detail::TypeFields* a, const detail::TypeFields* b) {
-  return a->fields == b->fields;
+  return a->fields == b->fields && a->timezone == b->timezone;
 }
 
 Type::Type(TypeId id, std::vector<Field> fields) : id_(id), depth_(1) {
@@ -44,6 +46,18 @@ Type::Type(TypeId id, std::vector<Field> fields) : id_(id), depth_(1) {
   fields_ = new detail::TypeFields(std::move(fields));
 }
 Type Type::Struct(std::vector<Field> fields) { return Type(TypeId::kStruct, std::move(fields)); }
+Type Type::Timestamp(TimeUnit unit, std::string_view timezone) {
+  if (static_cast<uint8_t>(unit) > static_cast<uint8_t>(TimeUnit::Nano))
+    throw EngineError(ErrorCode::Invalid, "invalid time unit");
+  if (timezone.find(char(0)) != std::string_view::npos) throw EngineError(ErrorCode::Invalid, "invalid timezone");
+  Type type(TypeId::Timestamp, static_cast<uint8_t>(unit), 0, !timezone.empty());
+  if (!timezone.empty() && timezone != "UTC") type.fields_ = new detail::TypeFields(std::string(timezone));
+  return type;
+}
+std::string_view Type::timezone() const {
+  if (id_ != TypeId::Timestamp || !utc_) return {};
+  return fields_ ? std::string_view(fields_->timezone) : std::string_view("UTC");
+}
 Type Type::List(Field item) { return Type(TypeId::kList, {std::move(item)}); }
 Type Type::List(Type item) { return List(Field{"item", std::move(item)}); }
 Type Type::LargeList(Field item) { return Type(TypeId::kLargeList, {std::move(item)}); }
@@ -72,6 +86,18 @@ const Field& Type::value_field() const {
   if (!is_list()) throw EngineError(ErrorCode::Type, "value_field requires a list");
   return fields_->fields.front();
 }
+namespace {
+const char* UnitName(TimeUnit unit) {
+  switch (unit) {
+    case TimeUnit::Second: return "s";
+    case TimeUnit::Milli: return "ms";
+    case TimeUnit::Micro: return "us";
+    case TimeUnit::Nano: return "ns";
+  }
+  return "?";
+}
+}  // namespace
+
 std::string Type::ToString() const {
   switch (id()) {
     case TypeId::kStruct: case TypeId::kList: case TypeId::kLargeList: {
@@ -83,7 +109,13 @@ std::string Type::ToString() const {
       return name + ">";
     }
     case TypeId::kMap: return "map<" + key_field().type.ToString() + ", " + item_field().type.ToString() + (keys_sorted() ? ", keys_sorted>" : ">");
-    case TypeId::Timestamp: return *this == Type::TimestampUtc() ? "timestamp(us, UTC)" : "timestamp(us)";
+    case TypeId::Timestamp: {
+      std::string name = std::string("timestamp(") + UnitName(unit());
+      if (!timezone().empty()) name += ", " + std::string(timezone());
+      return name + ")";
+    }
+    case TypeId::kTime32: case TypeId::kTime64:
+      return std::string(id() == TypeId::kTime32 ? "time32(" : "time64(") + UnitName(unit()) + ")";
     case TypeId::kDate64: return "date64";
     case TypeId::kLargeUtf8: return "large_utf8";
     case TypeId::kLargeBinary: return "large_binary";
@@ -109,9 +141,10 @@ std::string Type::ToString() const {
 }
 
 Type Type::Decimal128(int precision, int scale) {
-  if (precision < 1 || precision > 38 || scale < 0 || scale > precision)
-    throw EngineError(ErrorCode::Invalid, "decimal requires 1 <= precision <= 38 and 0 <= scale <= precision");
-  return Type(TypeId::Decimal128, precision, scale);
+  // Arrow allows a negative scale: the unscaled value is multiplied by 10^-scale.
+  if (precision < 1 || precision > 38 || scale < -38 || scale > precision)
+    throw EngineError(ErrorCode::Invalid, "decimal requires 1 <= precision <= 38 and -38 <= scale <= precision");
+  return Type(TypeId::Decimal128, static_cast<uint8_t>(precision), static_cast<int8_t>(scale));
 }
 }
 
@@ -122,7 +155,9 @@ std::size_t ValueBitWidth(Type type) {
     case TypeId::Float64:
     case TypeId::kDate64:
     case TypeId::Timestamp:
+    case TypeId::kTime64:
     case TypeId::Int64: return 64;
+    case TypeId::kTime32: return 32;
     case TypeId::Int8: case TypeId::UInt8: return 8;
     case TypeId::Int16: case TypeId::UInt16: return 16;
     case TypeId::Boolean: return 1;
@@ -231,10 +266,12 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
     case TypeId::Float64:
     case TypeId::kDate64:
     case TypeId::Timestamp:
+    case TypeId::kTime64:
     case TypeId::Int64: bytes = CheckedSize(static_cast<std::size_t>(end), 8); break;
     case TypeId::UInt32:
     case TypeId::Float32:
     case TypeId::Int32:
+    case TypeId::kTime32:
     case TypeId::Date32: bytes = CheckedSize(static_cast<std::size_t>(end), 4); break;
     case TypeId::Decimal128: bytes = CheckedSize(static_cast<std::size_t>(end), column.value_width ? column.value_width : 16); break;
     case TypeId::kLargeUtf8:

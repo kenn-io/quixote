@@ -40,6 +40,14 @@ std::string FieldName(const Field& field) {
 }
 }  // namespace
 
+TimeUnit ParseTimeUnit(const std::string& unit) {
+  if (unit == "s") return TimeUnit::Second;
+  if (unit == "ms") return TimeUnit::Milli;
+  if (unit == "us") return TimeUnit::Micro;
+  if (unit == "ns") return TimeUnit::Nano;
+  throw nb::value_error("time unit must be 's', 'ms', 'us' or 'ns'");
+}
+
 void BindTypes(nb::module_& module) {
   nb::enum_<TypeId>(module, "TypeId", "Supported scalar type kinds; decimal parameters belong to Type.")
     .value("Int8", TypeId::Int8)
@@ -64,8 +72,10 @@ void BindTypes(nb::module_& module) {
     .value("Int64", TypeId::Int64)
     .value("Boolean", TypeId::Boolean)
     .value("Date32", TypeId::Date32)
-    .value("Decimal128", TypeId::Decimal128);
-  nb::class_<Type>(module, "Type", "Read-only type descriptor. Compare by value; descriptors are unhashable.\nUse fixed-width integers, float32, float64, utf8, boolean, date32 or decimal128(precision, scale). Use binary() for bytes and timestamp('us', tz=None) for microseconds.")
+    .value("Decimal128", TypeId::Decimal128)
+    .value("TIME32", TypeId::kTime32)
+    .value("TIME64", TypeId::kTime64);
+  nb::class_<Type>(module, "Type", "Read-only type descriptor. Compare by value; descriptors are unhashable.\nUse fixed-width integers, float32, float64, utf8, boolean, date32 or decimal128(precision, scale). Use binary() for bytes, timestamp(unit, tz=None) and time(unit) with unit 's', 'ms', 'us' or 'ns'.")
     .def_static("map_", nb::overload_cast<Type, Type, bool>(&Type::Map),
                 "key_type"_a, "value_type"_a, nb::kw_only(), "keys_sorted"_a = false)
     .def_prop_ro("key_field", [](const Type& t) { return t.key_field(); })
@@ -86,13 +96,18 @@ void BindTypes(nb::module_& module) {
     .def_static("large_binary", &Type::LargeBinary)
     .def_static("binary", &Type::Binary)
     .def_static("timestamp", [](const std::string& unit, nb::object tz) {
-      if (unit != "us") throw nb::value_error("timestamp requires microseconds (us)");
-      if (tz.is_none()) return Type::TimestampUs();
-      auto zone = nb::cast<std::string>(tz);
-      if (zone.empty()) return Type::TimestampUs();
-      if (zone != "UTC") throw nb::value_error("timestamp timezone must be UTC or naive");
-      return Type::TimestampUtc();
+      return Type::Timestamp(ParseTimeUnit(unit), tz.is_none() ? std::string() : nb::cast<std::string>(tz));
     }, "unit"_a, "tz"_a = nb::none())
+    .def_static("time", [](const std::string& unit) { return Type::Time(ParseTimeUnit(unit)); }, "unit"_a)
+    .def_prop_ro("unit", [](const Type& t) -> nb::object {
+      if (t.id() != TypeId::Timestamp && !t.is_time()) return nb::none();
+      constexpr const char* names[] = {"us", "ms", "s", "ns"};
+      return nb::str(names[static_cast<int>(t.unit())]);
+    })
+    .def_prop_ro("tz", [](const Type& t) -> nb::object {
+      if (t.id() != TypeId::Timestamp || t.timezone().empty()) return nb::none();
+      return nb::str(std::string(t.timezone()).c_str());
+    })
     .def_prop_ro_static("int8", [](nb::handle) { return Type::Int8; })
     .def_prop_ro_static("int16", [](nb::handle) { return Type::Int16; })
     .def_prop_ro_static("uint8", [](nb::handle) { return Type::UInt8; })

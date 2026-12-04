@@ -50,12 +50,14 @@ Parquet files with Python (`quixote-engine`) and C++20 APIs.
   `scripts/qualify_install.py` or verified on macOS.
 - ADBC Driver Foundry validation suite (`validation/`, framework pinned to
   `e4c18a5`; `uv run --project validation pytest validation/tests`): on Linux
-  x86-64 against `build/dev`, 236 passed, 57 failed, 34 errors, 11 skipped (first
-  run: 140 passed). Remaining failures are mostly Arrow types Quixote does not
-  store: time, millisecond/second/nanosecond timestamps (returned as
-  microseconds), string/binary views, dictionaries, fixed-size binary, float16
-  and negative decimal scales; also hex binary literals, `VARBINARY(n)`,
-  secondary catalogs/schemas and `UPDATE`/`DELETE`.
+  x86-64 against `build/dev`, 300 passed, 20 failed, 7 errors, 11 skipped (first
+  run: 140 passed). Timestamps now keep every Arrow unit and zone, and Time32,
+  Time64 and negative decimal scales are engine types. Remaining: string/binary
+  views, dictionaries, fixed-size binary and float16 at the import boundary; hex
+  binary literals, `VARBINARY(n)`, secondary catalogs/schemas and
+  `UPDATE`/`DELETE`; expected-type overrides where Quixote keeps a zone or large
+  offsets that the suite normalizes. Parquet does not yet read or write the new
+  temporal units and time types.
 
 See [docs/user/benchmarks.md](user/benchmarks.md) for current TPC-H reference
 numbers and reproduction steps, [docs/design/engine.md](design/engine.md) for

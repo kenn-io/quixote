@@ -41,7 +41,8 @@ each statement takes effect when it finishes; a later failure does not undo it.
 
 `INSERT` converts each value to its column's type as `CAST` would, fills
 unlisted columns with NULL and reports how many rows it added. Tables have no
-`UPDATE` or `DELETE`; timestamps keep at most microsecond precision.
+`UPDATE` or `DELETE`. `TIMESTAMP(p)` and `TIME(p)` store seconds, milliseconds,
+microseconds or nanoseconds for precision 0, 1–3, 4–6 or 7–9.
 
 A view stores its SQL and reads the current tables each time you query it.
 A view that uses a `Query` registered from Python must be a `TEMP` view.
