@@ -177,7 +177,8 @@ std::vector<std::string> ExtractParquetPaths(const TableRefAst& ref) {
 
 Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& rows,
                     Position pos, std::string qualifier,
-                    const std::vector<std::string>* col_aliases = nullptr) {
+                    const std::vector<std::string>* col_aliases = nullptr,
+                    const std::vector<Type>* column_types = nullptr) {
   if (rows.empty()) Fail(pos, "VALUES requires at least one row");
   const size_t ncols = rows[0].size();
   if (ncols == 0) Fail(pos, "VALUES row cannot be empty");
@@ -195,6 +196,14 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
     std::vector<BoundVal> br;
     br.reserve(ncols);
     for (size_t c = 0; c < ncols; ++c) {
+      if (column_types && column_types->size() == ncols) {
+        const Type& target = (*column_types)[c];
+        auto bv = BindExpr(st, r[c], empty_cols, nullptr, nullptr, target);
+        Expr cast = bv.is_untyped_null ? LitNull(target) : SqlCast(std::move(bv.expr), bv.type, target, r[c].pos, bv.literal_ast);
+        unified[c] = target;
+        br.push_back({std::move(cast), target, false, nullptr});
+        continue;
+      }
       auto bv = BindExpr(st, r[c], empty_cols);
       if (!bv.is_untyped_null) {
         unified[c] = unified[c] ? CommonSqlType(*unified[c], bv.type, r[c].pos) : bv.type;
@@ -1519,7 +1528,8 @@ Relation PlanQuery(PlannerState& st, const QueryAst& ast, const std::vector<Colu
     return PlanSetOp(st, *setop, ast.order_by, ast.limit, ast.offset);
   }
   const auto& vals = std::get<ValuesAst>(ast.body);
-  Relation rel = PlanValues(st, vals.rows, vals.pos, "");
+  Relation rel = PlanValues(st, vals.rows, vals.pos, "", nullptr,
+                            &vals == st.insert_values ? &st.insert_value_types : nullptr);
   // Rename physicals to col1..colN for standalone VALUES output.
   std::vector<Expr> proj;
   for (auto& c : rel.columns) {
@@ -1660,67 +1670,25 @@ ExprAst CastTo(ExprAst value, const Type& type, Position pos) {
   return cast;
 }
 
-bool IsLiteral(const ExprAst& e) {
-  switch (e.kind) {
-    case ExprKind::Null: case ExprKind::Number: case ExprKind::String: case ExprKind::Boolean:
-    case ExprKind::Date: case ExprKind::Timestamp: case ExprKind::Decimal: case ExprKind::Param:
-      return true;
-    default:
-      return false;
-  }
-}
-
-// SELECT <each table column> FROM (source) AS src(c0, ..., cN): listed columns take
-// their source value cast to the column type, others a typed NULL. Literal values
-// (in VALUES rows or select items) are cast where they appear, so an untyped NULL
-// or a string literal converts to the column type directly.
-// Casts an INSERT source's values to their columns' types where they appear: literals
-// in VALUES rows and select lists (so an untyped NULL or a string converts directly),
-// and in set operations every item of every arm (so the arms agree before they are
-// combined). Returns, per column, whether the source already produces the column type.
-std::vector<bool> CastSourceValues(QueryAst& query, const std::vector<const Field*>& target_of, bool all) {
-  const size_t n = target_of.size();
-  std::vector<bool> cast(n, false);
-  const auto bump = [&] { ++query.ast_depth; };
-  if (auto* values = std::get_if<ValuesAst>(&query.body)) {
-    for (const auto& row : values->rows)
-      if (row.size() != n) return cast;  // reported when the source is planned
-    for (auto& row : values->rows)
-      for (size_t j = 0; j < n; ++j) row[j] = CastTo(std::move(row[j]), target_of[j]->type, row[j].pos);
-    bump();
-    return std::vector<bool>(n, true);
-  }
-  if (auto* select = std::get_if<SelectAst>(&query.body)) {
-    if (select->items.size() != n) return cast;
-    for (const auto& item : select->items)
-      if (item.expr.kind == ExprKind::Star) return cast;
-    for (size_t j = 0; j < n; ++j) {
-      auto& item = select->items[j];
-      if (!all && !IsLiteral(item.expr)) continue;
-      item.expr = CastTo(std::move(item.expr), target_of[j]->type, item.expr.pos);
-      cast[j] = true;
-    }
-    bump();
-    return cast;
-  }
-  if (auto* set = std::get_if<SetOpAst>(&query.body)) {
-    const auto left = CastSourceValues(*set->left, target_of, true);
-    const auto right = CastSourceValues(*set->right, target_of, true);
-    for (size_t j = 0; j < n; ++j) cast[j] = left[j] && right[j];
-    query.ast_depth = std::max(query.ast_depth, std::max(set->left->ast_depth, set->right->ast_depth) + 1);
-  }
-  return cast;
-}
-
+// SELECT <each table column> FROM (source) AS src(c0, ..., cN): listed columns take their
+// source value cast to the column type (SQL CAST), others a typed NULL. The source is
+// copied, never modified, so a prepared statement can run again. Two cases convert
+// before the cast would see a generic type:
+// - VALUES rows bind each value with its column's type (PlannerState::insert_values);
+// - in a plain SELECT, a NULL, string or parameter item is cast where the outer query
+//   reads it. Such an item is the same in every row, so DISTINCT and GROUP BY in the
+//   source are unaffected.
+// Set operations combine their arms first and convert after, as in PostgreSQL.
 QueryAst InsertQuery(const QueryAst& source, const Schema& table, const std::vector<std::optional<size_t>>& source_of,
                      size_t source_count, Position pos) {
-  std::vector<const Field*> target_of(source_count, nullptr);
-  for (size_t i = 0; i < source_of.size(); ++i) {
-    if (source_of[i]) target_of[*source_of[i]] = &table.fields[i];
-  }
   auto inner = std::make_shared<QueryAst>(source);
-  const std::vector<bool> cast_inside = CastSourceValues(*inner, target_of, false);
-  const uint32_t depth = inner->ast_depth;
+  const auto* select = std::get_if<SelectAst>(&inner->body);
+  const auto constant_item = [&](size_t j) -> const ExprAst* {
+    if (!select || select->items.size() != source_count) return nullptr;
+    const auto& expr = select->items[j].expr;
+    const bool constant = expr.kind == ExprKind::Null || expr.kind == ExprKind::String || expr.kind == ExprKind::Param;
+    return constant ? &expr : nullptr;
+  };
 
   auto from = std::make_shared<TableRefAst>();
   from->kind = TableRefKind::Subquery;
@@ -1728,30 +1696,30 @@ QueryAst InsertQuery(const QueryAst& source, const Schema& table, const std::vec
   from->alias = "__insert_source";
   from->subquery = inner;
   for (size_t j = 0; j < source_count; ++j) from->column_aliases.push_back("__insert_c" + std::to_string(j));
-  from->ast_depth = depth + 1;
+  from->ast_depth = inner->ast_depth + 1;
 
-  SelectAst select;
-  select.pos = pos;
-  select.from = from;
+  SelectAst outer_select;
+  outer_select.pos = pos;
+  outer_select.from = from;
   for (size_t i = 0; i < table.fields.size(); ++i) {
     SelectItemAst item;
     item.alias = table.fields[i].name;
-    if (source_of[i]) {
-      ExprAst column;
-      column.kind = ExprKind::Column;
-      column.pos = pos;
-      column.text = "__insert_c" + std::to_string(*source_of[i]);
-      item.expr = cast_inside[*source_of[i]] ? std::move(column) : CastTo(std::move(column), table.fields[i].type, pos);
+    ExprAst value;
+    if (!source_of[i]) {
+      value.pos = pos;  // an unlisted column: NULL
+    } else if (const auto* constant = constant_item(*source_of[i])) {
+      value = *constant;
     } else {
-      ExprAst null;
-      null.pos = pos;
-      item.expr = CastTo(std::move(null), table.fields[i].type, pos);
+      value.kind = ExprKind::Column;
+      value.pos = pos;
+      value.text = "__insert_c" + std::to_string(*source_of[i]);
     }
-    select.items.push_back(std::move(item));
+    item.expr = CastTo(std::move(value), table.fields[i].type, pos);
+    outer_select.items.push_back(std::move(item));
   }
   QueryAst outer;
   outer.pos = pos;
-  outer.body = std::move(select);
+  outer.body = std::move(outer_select);
   outer.ast_depth = from->ast_depth + 2;
   return outer;
 }
@@ -1929,7 +1897,8 @@ PreparedRewrite PrepareRewrite(const detail::SessionCatalog& cat, const Statemen
   // With WHERE, the new values are computed for the matching rows only, in the
   // selection's own select list (where scalar subqueries are allowed); the outer query
   // then picks, per row, the new value or the old one.
-  constexpr const char* kMatched = "__qx_matched";
+  // The selection's alias must differ from the table's own qualifier.
+  const std::string kMatched = detail::FoldAscii(name) == "__qx_matched" ? "__qx_matched2" : "__qx_matched";
   std::vector<SelectItemAst> matched_items{{ColumnRef(kRowNumber, pos), kRowNumber}};
   for (size_t i = 0; i < schema.fields.size(); ++i) {
     const auto& field = schema.fields[i];
@@ -2051,7 +2020,16 @@ PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st
   if (produced != source_count)
     Fail(ins.pos, "INSERT has " + std::to_string(source_count) + " target columns but its query returns " +
                       std::to_string(produced));
-  Query query = PlanQuery(st, InsertQuery(*ins.query, schema, source_of, source_count, ins.pos)).query;
+  QueryAst rows = InsertQuery(*ins.query, schema, source_of, source_count, ins.pos);
+  const auto& copied = *std::get<SelectAst>(rows.body).from->subquery;
+  if (const auto* values = std::get_if<ValuesAst>(&copied.body)) {
+    st.insert_values = values;
+    st.insert_value_types.assign(source_count, Type::Int32);
+    for (size_t i = 0; i < source_of.size(); ++i)
+      if (source_of[i]) st.insert_value_types[*source_of[i]] = schema.fields[i].type;
+  }
+  Query query = PlanQuery(st, rows).query;
+  st.insert_values = nullptr;
   return {std::move(target), std::move(schema), std::move(query)};
 }
 

@@ -644,6 +644,41 @@ static void SmallMemoryLimit(void) {
   OK(driver.DatabaseRelease(&db, &ok_error));
 }
 
+/* Replacing a table releases the old data after the driver's locks: a producer's release
+   callback may call back into the same connection. */
+static struct AdbcConnection* reentry_conn;
+static int reentered;
+static void ReenteringRelease(struct ArrowArray* array) {
+  struct ArrowArrayStream objects;
+  struct AdbcError error = ADBC_ERROR_INIT;
+  if (driver.ConnectionGetObjects(reentry_conn, ADBC_OBJECT_DEPTH_TABLES, NULL, NULL, NULL, NULL, NULL, &objects,
+                                  &error) == ADBC_STATUS_OK) {
+    objects.release(&objects);
+    reentered = 1;
+  }
+  if (error.release) error.release(&error);
+  ReleaseArray(array);
+}
+
+static void ReplacedDataReleasesOutsideLocks(struct AdbcConnection* conn) {
+  const int64_t first[2] = {1, 2};
+  struct AdbcStatement stmt = {0};
+  struct ArrowSchema schema;
+  struct ArrowArray array;
+  int64_t affected = 0;
+  OK(driver.StatementNew(conn, &stmt, &ok_error));
+  OK(driver.StatementSetOption(&stmt, ADBC_INGEST_OPTION_TARGET_TABLE, "reentry", &ok_error));
+  MakeInt64Batch("v", first, 2, &schema, &array);
+  array.release = ReenteringRelease;
+  reentry_conn = conn;
+  OK(driver.StatementBind(&stmt, &array, &schema, &ok_error));
+  OK(driver.StatementExecuteQuery(&stmt, NULL, &affected, &ok_error));
+  OK(driver.StatementRelease(&stmt, &ok_error));
+  CHECK(!reentered);
+  CHECK(IngestRows(conn, "reentry", ADBC_INGEST_OPTION_MODE_REPLACE, first, 1, &affected) == ADBC_STATUS_OK);
+  CHECK(reentered);
+}
+
 static void ReleaseOrder(struct AdbcDatabase* db, struct AdbcConnection* conn) {
   struct AdbcStatement stmt = {0};
   OK(driver.StatementNew(conn, &stmt, &ok_error));
@@ -1026,6 +1061,7 @@ int main(void) {
   FinishedWorkIsNotCancellable(&conn);
   ExplainAnalyzeIsOwnedByItsStatement(&conn);
   SmallMemoryLimit();
+  ReplacedDataReleasesOutsideLocks(&conn);
   InvalidUnalignedAndExtensionParams(&conn);
   SharedDatabaseCatalog(&db);
   ReleaseOrder(&db, &conn);

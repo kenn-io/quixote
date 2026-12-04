@@ -194,11 +194,11 @@ BoundVal ConstTimestampValue(const ConstTimestamp& c, Position pos) {
   const Type type = Type::Timestamp(c.nanos ? TimeUnit::Nano : TimeUnit::Micro, c.value.utc ? "UTC" : "");
   Expr value = LitTimestamp(c.value);
   if (c.nanos) {
-    int64_t ticks;
-    if (__builtin_mul_overflow(c.value.micros, int64_t{1000}, &ticks) ||
-        __builtin_add_overflow(ticks, c.extra_nanos, &ticks))
+    // Floored microseconds can sit just below the range that the remainder restores.
+    const __int128 ticks = static_cast<__int128>(c.value.micros) * 1000 + c.extra_nanos;
+    if (ticks < std::numeric_limits<int64_t>::min() || ticks > std::numeric_limits<int64_t>::max())
       Fail(pos, "timestamp is out of range for timestamp(ns)");
-    value = LitTicks(ticks, type);
+    value = LitTicks(static_cast<int64_t>(ticks), type);
   }
   if (c.cast_to && *c.cast_to != type) return {value.Cast(*c.cast_to), *c.cast_to, false, nullptr};
   return {std::move(value), type, false, nullptr};
@@ -1505,6 +1505,8 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
         if (ast.args.size() != 1) Fail(ast.pos, "from_hex takes one argument");
         const auto arg = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8);
         const auto& arg_node = detail::ExprAccess::Get(arg.expr);
+        if (arg.is_untyped_null || arg_node.op == detail::Op::TypedNull)
+          return {LitNull(Type::Binary()), Type::Binary(), false, nullptr};  // from_hex(NULL) is NULL
         if (arg_node.op != detail::Op::Literal || !arg.type.is_text())
           Fail(ast.pos, "from_hex requires a constant string", ErrorCode::NotImplemented);
         const auto& hex = arg_node.name;

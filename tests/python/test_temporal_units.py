@@ -184,10 +184,14 @@ def test_update_rejects_aggregates_and_handles_subquery_predicates(session):
     for statement in ["UPDATE t SET v = sum(v)", "UPDATE t SET v = row_number() OVER ()"]:
         with pytest.raises(ValueError, match="aggregate or window"):
             session.execute(statement)
-    session.execute("UPDATE t SET v = (SELECT max(v) FROM t) WHERE v = 2")
-    session.execute("DELETE FROM t WHERE v IN (SELECT v FROM t WHERE v = 3)")
-    session.execute("UPDATE t SET v = v + 10 WHERE v IN (SELECT max(v) FROM t)")
-    assert table(session, "SELECT v FROM t")["v"].to_pylist() == [14, 14]  # row order kept
+    session.execute("CREATE TABLE o (id BIGINT, v BIGINT)")
+    session.execute("INSERT INTO o VALUES (1, 2), (2, 3), (3, 4), (4, 5)")
+    session.execute("UPDATE o SET v = (SELECT max(v) FROM o) WHERE id = 1")
+    session.execute("DELETE FROM o WHERE id IN (SELECT id FROM o WHERE v = 3)")
+    session.execute("UPDATE o SET v = v + 10 WHERE id IN (SELECT max(id) FROM o)")
+    # Rows keep their original order through UPDATE and DELETE.
+    assert table(session, "SELECT id, v FROM o").to_pylist() == [
+        {"id": 1, "v": 5}, {"id": 3, "v": 4}, {"id": 4, "v": 15}]
 
 
 def test_timestamp_qualifiers_offsets_and_precision(session):
@@ -233,10 +237,17 @@ def test_insert_sources_with_limits_unions_and_parentheses(session):
     session.execute("CREATE TABLE d (d DATE)")
     session.execute("INSERT INTO d VALUES ('2024-01-01') LIMIT 1")
     session.execute("INSERT INTO d VALUES (NULL) LIMIT 1")
-    session.execute("INSERT INTO d SELECT '2024-01-02' UNION ALL SELECT '2024-01-03'")
-    session.execute("INSERT INTO d ((SELECT DATE '2024-01-04'))")
-    days = table(session, "SELECT d FROM d ORDER BY d")["d"].to_pylist()
-    assert [x.isoformat() if x else None for x in days] == ["2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04", None]
+    session.execute("INSERT INTO d SELECT DATE '2024-01-02' UNION ALL SELECT DATE '2024-01-03'")
+    session.execute("INSERT INTO d ((SELECT '2024-01-04'))")
+    days = table(session, "SELECT d FROM d")["d"].to_pylist()  # append order
+    assert [x.isoformat() if x else None for x in days] == ["2024-01-01", None, "2024-01-02", "2024-01-03", "2024-01-04"]
+    # As in PostgreSQL, set operations combine their arms before the column conversion:
+    # UNION removes duplicates first, and text arms stay text.
+    session.execute("CREATE TABLE ints2 (v INTEGER)")
+    session.execute("INSERT INTO ints2 SELECT 1.1 UNION SELECT 1.2")
+    assert table(session, "SELECT count(*) AS c FROM ints2").to_pylist() == [{"c": 2}]
+    with pytest.raises((TypeError, ValueError)):
+        session.execute("INSERT INTO d SELECT '2024-01-05' UNION ALL SELECT '2024-01-06'")
 
 
 def test_casts_with_precision_fold_with_intervals(session):

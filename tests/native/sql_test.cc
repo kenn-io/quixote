@@ -647,9 +647,11 @@ void ReviewRegressionTests() {
   // was replaced by another empty table with the same schema.
   {
     auto db = std::make_shared<detail::DatabaseCatalog>();
-    db->Put("main", "t", detail::TableCatalogEntry{IntTable("x", {})});
+    const Schema empty_schema = IntTable("x", {}).schema();
+    // No batches, as CREATE TABLE makes them: both versions share (no) storage.
+    db->Put("main", "t", detail::TableCatalogEntry{Table::FromBatches(empty_schema, {})});
     const auto read = db->Lookup("main", "t")->version;
-    db->Put("main", "t", detail::TableCatalogEntry{IntTable("x", {})});
+    db->Put("main", "t", detail::TableCatalogEntry{Table::FromBatches(empty_schema, {})});
     CHECK(db->RewriteTable("main", "t", read, IntTable("x", {7})) == detail::DatabaseCatalog::RewriteStatus::Changed);
     const auto current = db->Lookup("main", "t")->version;
     CHECK(db->RewriteTable("main", "t", current, IntTable("x", {7})) == detail::DatabaseCatalog::RewriteStatus::Ok);

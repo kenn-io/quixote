@@ -305,3 +305,21 @@ def test_update_reports_rows_changed_with_subquery_predicates(conn):
         assert cur.rowcount == 1
         cur.execute("SELECT id, v FROM u ORDER BY id")
         assert cur.fetchall() == [(2, 20), (3, 3)]
+
+
+def test_prepared_insert_follows_the_current_table():
+    with qadbc.connect() as conn, conn.cursor() as cur, conn.cursor() as ddl:
+        stmt = cur.adbc_statement
+        ddl.execute("CREATE TABLE r (v INTEGER)")
+        stmt.set_sql_query("INSERT INTO r SELECT 1.9 UNION ALL SELECT 2.9")
+        stmt.prepare()
+        assert stmt.execute_update() == 2
+        ddl.execute("CREATE OR REPLACE TABLE r (v DOUBLE)")
+        assert stmt.execute_update() == 2  # the prepared statement was not rewritten in place
+        ddl.execute("SELECT v FROM r")
+        assert ddl.fetchall() == [(1.9,), (2.9,)]
+        ddl.execute("CREATE TABLE b (x BLOB)")
+        stmt.set_sql_query("INSERT INTO b VALUES (from_hex(?))")
+        stmt.bind(pa.record_batch([pa.array(["4142"])], names=["p"]))
+        schema_handle = stmt.execute_schema()
+        assert pa.Schema._import_from_c(schema_handle.address).names == ["Count"]

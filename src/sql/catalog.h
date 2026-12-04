@@ -98,14 +98,17 @@ class DatabaseCatalog {
   // Atomic ingest modes for ADBC bulk ingestion.
   enum class IngestMode : uint8_t { Create, Append, Replace, CreateAppend };
   enum class IngestStatus : uint8_t { Ok, NotFound, AlreadyExists, SchemaMismatch, Cancelled };
+  // `retired`, when given, receives the replaced version so the caller can release it
+  // (and any foreign data it holds) after its own locks.
   IngestStatus IngestTable(std::string schema, std::string name, Table data, IngestMode mode,
-                           const std::function<bool()>& cancelled = {});
+                           const std::function<bool()>& cancelled = {}, Version* retired = nullptr);
 
   // Replaces a table only while it is still `expected_version`, the version an UPDATE
   // or DELETE read; a concurrent change makes the rewrite fail instead of being lost.
   enum class RewriteStatus : uint8_t { Ok, Changed, Cancelled };
   RewriteStatus RewriteTable(std::string_view schema, std::string_view name, uint64_t expected_version,
-                             Table replacement, const std::function<bool()>& cancelled = {});
+                             Table replacement, const std::function<bool()>& cancelled = {},
+                             Version* retired = nullptr);
 
   // Convenience forms for callers that hold no other lock.
   void Put(std::string schema, std::string name, SharedCatalogPayload payload, bool replace = true);

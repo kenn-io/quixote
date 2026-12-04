@@ -113,11 +113,13 @@ DatabaseCatalog::Version DatabaseCatalog::TakeAll() noexcept {
 
 DatabaseCatalog::IngestStatus DatabaseCatalog::IngestTable(std::string schema, std::string name,
                                                            Table data, IngestMode mode,
-                                                           const std::function<bool()>& cancelled) {
+                                                           const std::function<bool()>& cancelled,
+                                                           Version* retired) {
   if (name.empty()) throw EngineError(ErrorCode::Invalid, "target table name must be nonempty");
   if (schema.empty()) schema = default_schema_;
   auto key = MakeKey(schema, name);
-  Version previous;  // released after the lock
+  Version local;  // released after the lock, or by the caller through `retired`
+  Version& previous = retired ? *retired : local;
   std::lock_guard lock(mutex_);
   if (cancelled && cancelled()) return IngestStatus::Cancelled;
   auto it = entries_->find(key);
@@ -168,9 +170,11 @@ uint64_t NextCatalogVersion() noexcept {
 
 DatabaseCatalog::RewriteStatus DatabaseCatalog::RewriteTable(std::string_view schema, std::string_view name,
                                                              uint64_t expected_version, Table replacement,
-                                                             const std::function<bool()>& cancelled) {
+                                                             const std::function<bool()>& cancelled,
+                                                             Version* retired) {
   const auto key = MakeKey(schema.empty() ? std::string_view(default_schema_) : schema, name);
-  Version previous;  // released after the lock
+  Version local;  // released after the lock, or by the caller through `retired`
+  Version& previous = retired ? *retired : local;
   std::lock_guard lock(mutex_);
   if (cancelled && cancelled()) return RewriteStatus::Cancelled;
   auto it = entries_->find(key);
@@ -260,17 +264,19 @@ bool SessionCatalog::PutObject(bool temporary, std::string name, SharedCatalogPa
 DatabaseCatalog::IngestStatus SessionCatalog::Ingest(DatabaseCatalog& target, std::string schema, std::string name,
                                                     Table data, DatabaseCatalog::IngestMode mode,
                                                     const std::function<bool()>& cancelled) {
+  DatabaseCatalog::Version retired;  // released after the session lock: its foreign data may re-enter
   std::lock_guard admission(admission_);
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
-  return target.IngestTable(std::move(schema), std::move(name), std::move(data), mode, cancelled);
+  return target.IngestTable(std::move(schema), std::move(name), std::move(data), mode, cancelled, &retired);
 }
 
 DatabaseCatalog::RewriteStatus SessionCatalog::Rewrite(DatabaseCatalog& target, std::string_view schema,
                                                       std::string_view name, uint64_t expected_version,
                                                       Table replacement, const std::function<bool()>& cancelled) {
+  DatabaseCatalog::Version retired;  // released after the session lock: its foreign data may re-enter
   std::lock_guard admission(admission_);
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
-  return target.RewriteTable(schema, name, expected_version, std::move(replacement), cancelled);
+  return target.RewriteTable(schema, name, expected_version, std::move(replacement), cancelled, &retired);
 }
 
 void SessionCatalog::Register(bool temporary, std::string name, SharedCatalogPayload payload) {

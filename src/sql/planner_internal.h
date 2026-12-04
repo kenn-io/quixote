@@ -99,6 +99,10 @@ struct PlannerState {
   // The table an UPDATE or DELETE rewrites, at the version it read; a TableRefAst with
   // rewrite_source set reads it.
   std::optional<Query> rewrite_source;
+  // INSERT ... VALUES: this VALUES list binds each value with its column's type, as CAST
+  // would, so an untyped NULL or a string converts directly.
+  const ValuesAst* insert_values = nullptr;
+  std::vector<Type> insert_value_types;
   // Optional parameter type inference sink (non-null only during InferParameterTypes).
   std::vector<std::optional<Type>>* inferred_params = nullptr;
 

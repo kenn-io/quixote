@@ -376,7 +376,7 @@ def test_insert_converts_values_like_cast(session):
     session.execute("INSERT INTO ins (n, idx) VALUES (11, 2)")
     session.execute("INSERT INTO ins VALUES (3, NULL, 3, NULL, 12), (4, DATE '2020-02-02', NULL, 'd', 13)")
     session.execute("INSERT INTO ins SELECT idx + 10, day, amount, label, n FROM ins WHERE idx = 1")
-    assert rows(session, "SELECT idx, day, amount, label, n FROM ins ORDER BY idx") == [
+    assert rows(session, "SELECT idx, day, amount, label, n FROM ins") == [  # append order
         {"idx": 1, "day": date(2024, 1, 31), "amount": Decimal("1.25"), "label": "a", "n": 10},
         {"idx": 2, "day": None, "amount": None, "label": None, "n": 11},
         {"idx": 3, "day": None, "amount": Decimal("3.00"), "label": None, "n": 12},

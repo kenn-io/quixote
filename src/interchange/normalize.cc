@@ -297,6 +297,7 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
   // Size the output before allocating it, with checked arithmetic.
   const bool bytes = IsByteString(values.Type());
   uint64_t output = 0;
+  uint64_t data_bytes = 0;
   const auto charge = [&](uint64_t amount) {
     if (__builtin_add_overflow(output, amount, &output) || output > limits.max_bytes)
       throw EngineError(ErrorCode::ResourceLimit, "converted Arrow column exceeds the memory limit");
@@ -316,7 +317,10 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
       check_cancelled(row);
       bool null;
       const int64_t j = value_index(row, null);
-      if (!null) charge(static_cast<uint64_t>(values.Bytes(j).size_bytes));
+      if (null) continue;
+      const auto size = static_cast<uint64_t>(values.Bytes(j).size_bytes);
+      charge(size);
+      data_bytes += size;
     }
   } else {
     charge(product(static_cast<uint64_t>(rows), 16));  // at most a Decimal128 per row
@@ -326,6 +330,10 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
   Owned<ArrowArray> built;
   Check(ArrowArrayInitFromSchema(&built.value, target, &error), error);
   CheckCode(ArrowArrayStartAppending(&built.value), "array");
+  // Reserve exactly what was charged, so appending never grows a buffer past it.
+  CheckCode(ArrowArrayReserve(&built.value, rows), "array");
+  if (bytes && data_bytes > 0)
+    CheckCode(ArrowBufferReserve(ArrowArrayBuffer(&built.value, 2), static_cast<int64_t>(data_bytes)), "array");
   ArrowSchemaView target_view{};
   Check(ArrowSchemaViewInit(&target_view, target, &error), error);
   for (int64_t row = 0; row < rows; ++row) {

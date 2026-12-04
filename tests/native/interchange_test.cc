@@ -806,7 +806,7 @@ void ImportsAndRejects() {
   static const char value_data[] = "abc";
   const void* value_buffers[3] = {nullptr, value_offsets, value_data};
   ArrowArray values{2, 0, 0, 3, 0, value_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
-  uint8_t raw[1 + 3 * 4];
+  alignas(4) uint8_t raw[1 + 3 * 4];  // indexes start one byte past an int32 boundary
   const int32_t indexes[3] = {1, 0, 1};
   std::memcpy(raw + 1, indexes, sizeof(indexes));
   const void* index_buffers[2] = {nullptr, raw + 1};

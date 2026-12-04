@@ -42,7 +42,8 @@ each statement takes effect when it finishes; a later failure does not undo it.
 - `SHOW TABLES`, `DESCRIBE name`, `EXPLAIN query` and `EXPLAIN ANALYZE query`
 
 `INSERT` and `UPDATE` convert each value to its column's type as `CAST` would;
-`INSERT` fills unlisted columns with NULL. Each reports how many rows it added,
+`INSERT` fills unlisted columns with NULL. As in PostgreSQL, the arms of a
+`UNION`, `INTERSECT` or `EXCEPT` combine before that conversion. Each reports how many rows it added,
 changed or removed. `UPDATE` values cannot use aggregate or window functions
 directly; use a scalar subquery. `UPDATE` and `DELETE` rewrite the table and fail
 if another statement changed it meanwhile.
