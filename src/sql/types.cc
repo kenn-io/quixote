@@ -130,6 +130,9 @@ ParsedTimestamp ParseIsoTimestampParts(std::string_view text, Position pos) {
       auto offset = rest.substr(sign + 1);
       if (!(offset.size() == 2 || offset.size() == 4 || (offset.size() == 5 && offset[2] == ':')))
         Fail(pos, "invalid timestamp UTC offset: " + std::string(text));
+      for (size_t i = 0; i < offset.size(); ++i)
+        if (!(i == 2 && offset.size() == 5) && (offset[i] < '0' || offset[i] > '9'))
+          Fail(pos, "invalid timestamp UTC offset: " + std::string(text));
       const int64_t hours = ParseSqlInt64(offset.substr(0, 2), pos);
       const int64_t minutes = offset.size() == 2 ? 0 : ParseSqlInt64(offset.substr(offset.size() - 2), pos);
       if (hours > 23 || minutes > 59) Fail(pos, "timestamp UTC offset out of range: " + std::string(text));
@@ -140,6 +143,7 @@ ParsedTimestamp ParseIsoTimestampParts(std::string_view text, Position pos) {
     ParseClock(rest, text, pos, clock_seconds, out.nanos, out.digits);
   }
   out.seconds = days * 86400 + clock_seconds - offset_seconds;
+  out.offset_seconds = offset_seconds;
   return out;
 }
 
@@ -149,9 +153,10 @@ TimestampValue ParseIsoTimestamp(std::string_view text, Position pos) {
   return TimestampValue{ScaleTicks(parts.seconds, parts.nanos, TimeUnit::Micro, "timestamp", text, pos), parts.zoned};
 }
 
-int64_t ParseTimestampTicks(std::string_view text, TimeUnit unit, Position pos) {
+int64_t ParseTimestampTicks(std::string_view text, TimeUnit unit, Position pos, bool apply_offset) {
   const auto parts = ParseIsoTimestampParts(text, pos);
-  return ScaleTicks(parts.seconds, parts.nanos, unit, "timestamp", text, pos);
+  const int64_t seconds = apply_offset ? parts.seconds : parts.seconds + parts.offset_seconds;
+  return ScaleTicks(seconds, parts.nanos, unit, "timestamp", text, pos);
 }
 
 int64_t ParseTimeTicks(std::string_view text, TimeUnit unit, Position pos) {
@@ -254,7 +259,11 @@ Type ParseSqlType(const ExprAst& cast_node) {
     return Type::Utf8;
   }
   // Byte strings; a VARBINARY(n) length is accepted and not enforced, as for VARCHAR(n).
-  if (name == "blob" || name == "bytea" || name == "varbinary" || name == "binary") return Type::Binary();
+  if (name == "blob" || name == "bytea" || name == "varbinary" || name == "binary") {
+    if (cast_node.args.size() > 2) Fail(cast_node.pos, "a binary type takes at most one length");
+    if (cast_node.args.size() == 2) (void)int_arg(1);
+    return Type::Binary();
+  }
   if (cast_node.resolved_type) return *cast_node.resolved_type;
   // TIMESTAMP(p) and TIME(p): fractional-second digits choose the unit.
   const auto unit_arg = [&]() {
@@ -368,6 +377,16 @@ Type CommonSqlType(Type a, Type b, Position pos) {
 Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const ExprAst* literal_ast) {
   if (source_type == target_type) return expr;
   if (detail::ExprAccess::Get(expr).op == detail::Op::TypedNull) return LitNull(target_type);
+  // A constant string that is not a SQL literal (a bound parameter) converts like one.
+  ExprAst constant;
+  const auto& node = detail::ExprAccess::Get(expr);
+  if (!(literal_ast && literal_ast->kind == ExprKind::String) && node.op == detail::Op::Literal && source_type.is_text() &&
+      (target_type.is_date() || target_type.id() == TypeId::Timestamp || target_type.is_time())) {
+    constant.kind = ExprKind::String;
+    constant.pos = pos;
+    constant.text = node.name;
+    literal_ast = &constant;
+  }
   if (literal_ast && literal_ast->kind == ExprKind::String) {
     if (target_type == Type::Date32) return Lit(ParseIsoDate(literal_ast->text, literal_ast->pos));
     if (target_type == Type::Date64()) {

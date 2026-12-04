@@ -1,6 +1,8 @@
 """Quixote's answers to the validation suite's per-driver questions."""
 import functools
 import re
+
+import adbc_driver_manager
 from pathlib import Path
 
 from adbc_drivers_validation import model, quirks
@@ -27,6 +29,8 @@ class QuixoteQuirks(model.DriverQuirks):
         statement_prepare=True,
         statement_rows_affected=True,
         statement_rows_affected_ddl=True,
+        # GetObjects fills these column fields from the table schema.
+        supported_xdbc_fields=["xdbc_nullable", "xdbc_is_nullable", "xdbc_type_name"],
         current_catalog="quixote",
         current_schema="main",
         # A connection's temporary schema is the second schema it can name.
@@ -40,16 +44,20 @@ class QuixoteQuirks(model.DriverQuirks):
 
     def query_override(self, context: str, default: str) -> str:
         # temp is the secondary schema, and SQL resolves an unqualified name to a temporary
-        # table first; name main explicitly where a test means the default schema.
-        if context.endswith(".select_default"):
+        # table first. This test reads the default schema's table after replacing the
+        # secondary one, so it names main explicitly.
+        if context == "TestIngest.test_replace_schema.select_default":
             return re.sub(r'FROM ("(?:[^"]|"")+")(?!\.)', r'FROM "main".\1', default, count=1)
         return default
 
     def is_table_not_found(self, table_name: str | None, error: Exception) -> bool:
         message = str(error)
-        if table_name and table_name not in message:
-            return False
-        return "not found" in message or "unknown table" in message or "does not exist" in message
+        if getattr(error, "status_code", None) == adbc_driver_manager.AdbcStatusCode.NOT_FOUND:
+            return table_name is None or table_name in message
+        prefixes = ("table does not exist: ", "unknown table or view: ", "table not found: ")
+        if table_name is None:
+            return any(prefix in message for prefix in prefixes)
+        return any(prefix + table_name in message for prefix in prefixes)
 
     def qualify_temp_table(self, cursor, name: str) -> list[str]:
         return ["temp", name]

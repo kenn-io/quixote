@@ -21,11 +21,13 @@ struct ParsedTimestamp {
   int64_t nanos = 0;
   int digits = 0;
   bool zoned = false;  // written with Z or a UTC offset
+  int64_t offset_seconds = 0;  // the written offset, already subtracted from seconds
 };
 ParsedTimestamp ParseIsoTimestampParts(std::string_view text, Position pos);
 TimestampValue ParseIsoTimestamp(std::string_view text, Position pos);  // microseconds
 // Ticks of `unit`; finer digits than the unit holds are truncated.
-int64_t ParseTimestampTicks(std::string_view text, TimeUnit unit, Position pos);
+// apply_offset false keeps the written wall-clock time (an explicitly naive literal).
+int64_t ParseTimestampTicks(std::string_view text, TimeUnit unit, Position pos, bool apply_offset = true);
 int64_t ParseTimeTicks(std::string_view text, TimeUnit unit, Position pos);  // 'HH:MM:SS[.f]'
 double ParseSqlDouble(const std::string& text, Position pos);
 int64_t ParseSqlInt64(std::string_view text, Position pos);

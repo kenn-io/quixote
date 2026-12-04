@@ -7,6 +7,8 @@
 // Converted columns come from foreign producers, so their buffers are read through
 // byte copies (no alignment is assumed) and every offset, view reference and
 // dictionary index is range-checked before any bytes are copied.
+#include <bit>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -61,6 +63,8 @@ void CheckCode(ArrowErrorCode code, const char* what) {
 void ConvertField(const ArrowSchema* field, const std::string& format, ArrowSchema* out) {
   if (HasExtension(field) || (field->dictionary && HasExtension(field->dictionary)))
     throw EngineError(ErrorCode::NotImplemented, "extension types are unsupported");
+  if (field->dictionary && field->dictionary->n_children != 0)
+    throw EngineError(ErrorCode::NotImplemented, "nested dictionary values are unsupported");
   ArrowSchemaInit(out);
   try {
     CheckCode(ArrowSchemaSetFormat(out, format.c_str()), "schema");
@@ -71,6 +75,21 @@ void ConvertField(const ArrowSchema* field, const std::string& format, ArrowSche
     out->release(out);
     throw;
   }
+}
+
+// IEEE 754 binary16 to binary32, exact for every value including subnormals.
+float HalfToFloat(uint16_t half) {
+  const uint32_t sign = static_cast<uint32_t>(half & 0x8000u) << 16;
+  const uint32_t exponent = (half >> 10) & 0x1fu, mantissa = half & 0x3ffu;
+  uint32_t bits;
+  if (exponent == 0) {
+    if (mantissa == 0) return std::bit_cast<float>(sign);
+    const float value = std::ldexp(static_cast<float>(mantissa), -24);  // subnormal: mantissa * 2^-24
+    return sign ? -value : value;
+  }
+  if (exponent == 31) bits = sign | 0x7f800000u | (mantissa << 13);  // infinity or NaN
+  else bits = sign | ((exponent + 112) << 23) | (mantissa << 13);
+  return std::bit_cast<float>(bits);
 }
 
 template <class T>
@@ -89,6 +108,8 @@ class Source {
     if (!array || !array->release) Malformed("released or missing array");
     if (array->length < 0 || array->offset < 0 || array->length > std::numeric_limits<int64_t>::max() - array->offset)
       Malformed("negative or overflowing length or offset");
+    if (schema->n_children != 0)
+      throw EngineError(ErrorCode::NotImplemented, "nested dictionary values are unsupported");
     if (array->n_children != 0) Malformed("unexpected children");
     end_ = array->offset + array->length;
     const bool view = Type() == NANOARROW_TYPE_STRING_VIEW || Type() == NANOARROW_TYPE_BINARY_VIEW;
@@ -148,7 +169,7 @@ class Source {
 
   double Floating(int64_t i) const {
     const int64_t at = array_->offset + i;
-    if (Type() == NANOARROW_TYPE_HALF_FLOAT) return ArrowHalfFloatToFloat(Load<uint16_t>(array_->buffers[1], at));
+    if (Type() == NANOARROW_TYPE_HALF_FLOAT) return HalfToFloat(Load<uint16_t>(array_->buffers[1], at));
     if (Type() == NANOARROW_TYPE_FLOAT) return Load<float>(array_->buffers[1], at);
     return Load<double>(array_->buffers[1], at);
   }

@@ -1080,11 +1080,22 @@ Schema ExecuteSchema(StatementState& st) {
   const auto& statements = Parsed(st);
   const auto& stmt = statements.back();
   if (std::holds_alternative<sql::ExplainAst>(stmt.body)) return Schema{{{"plan", Type::Utf8, false, {}}}, {}};
-  if (!ProducesRows(stmt)) return Schema{{{"Count", Type::Int64, false, {}}}, {}};
-  // Plan with the bound values, or with typed NULLs of the inferred parameter types.
+  if (!ProducesRows(stmt)) {
+    // Plan DDL and DML without running them, so an unknown table or column fails here.
+    sql::ValidateStatement(*st.connection->session, stmt);
+    return Schema{{{"Count", Type::Int64, false, {}}}, {}};
+  }
+  // Plan with the bound values, as execution would: several rows combine in order, so
+  // a field is nullable if any row makes it so.
   std::vector<sql::BoundParam> row;
   if (st.bound) {
     auto rows = BoundParamRows(st, stmt);
+    if (rows.size() > 1) {
+      std::vector<Query> parts;
+      parts.reserve(rows.size());
+      for (const auto& params : rows) parts.push_back(sql::PlanStatement(*st.connection->session, stmt, {}, params));
+      return UnionAllInOrder(parts, 0, parts.size()).schema();
+    }
     if (!rows.empty()) row = std::move(rows.front());
   }
   if (row.size() < stmt.param_count) {

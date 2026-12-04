@@ -43,9 +43,16 @@ each statement takes effect when it finishes; a later failure does not undo it.
 
 `INSERT` and `UPDATE` convert each value to its column's type as `CAST` would;
 `INSERT` fills unlisted columns with NULL. Each reports how many rows it added,
-changed or removed. `UPDATE` and `DELETE` rewrite the table and fail if another
-statement changed it meanwhile. `X'00ff'` is a byte string. `TIMESTAMP(p)` and `TIME(p)` store seconds, milliseconds,
-microseconds or nanoseconds for precision 0, 1–3, 4–6 or 7–9.
+changed or removed. `UPDATE` values cannot use aggregate or window functions
+directly; use a scalar subquery. `UPDATE` and `DELETE` rewrite the table and fail
+if another statement changed it meanwhile.
+
+`TIMESTAMP(p)` and `TIME(p)` store seconds, milliseconds, microseconds or
+nanoseconds for precision 0, 1–3, 4–6 or 7–9, and keep that unit's full
+precision: `TIMESTAMP(1)` stores milliseconds and does not round to one digit.
+`TIMESTAMP WITHOUT TIME ZONE '...'` ignores a written UTC offset; an unqualified
+`TIMESTAMP '...+01:00'` converts to UTC. `X'00ff'` is a byte string;
+`from_hex(...)` takes a constant string such as a literal or bound parameter.
 
 A view stores its SQL and reads the current tables each time you query it.
 A view that uses a `Query` registered from Python must be a `TEMP` view.

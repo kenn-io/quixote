@@ -266,3 +266,28 @@ def test_dictionary_expansion_counts_against_the_memory_limit():
         stmt.set_options(**{"adbc.ingest.target_table": "big"})
         with pytest.raises(adbc_driver_manager.Error, match="memory limit"):
             stmt.bind_stream(reader)
+
+
+def test_constant_strings_convert_like_literals(conn):
+    with conn.cursor() as cur:
+        cur.execute("CREATE TABLE times (t TIME)")
+        cur.execute("INSERT INTO times VALUES (?)", ("00:00:01",))
+        cur.execute("SELECT from_hex(?) AS b", ("4142",))
+        assert cur.fetchall() == [(b"AB",)]
+        cur.execute("SELECT CAST(t AS TIME) AS t FROM times")
+        assert cur.fetch_arrow_table()["t"].cast(pa.int64()).to_pylist() == [1_000_000]
+
+
+def test_execute_schema_matches_execution(conn):
+    with conn.cursor() as cur:
+        stmt = cur.adbc_statement
+        stmt.set_sql_query("SELECT ? AS v")
+        stmt.bind(pa.record_batch([pa.array([1, None], pa.int32())], names=["p"]))
+        schema_handle = stmt.execute_schema()
+        planned = pa.Schema._import_from_c(schema_handle.address)
+        handle, _ = stmt.execute_query()
+        result = pa.RecordBatchReader._import_from_c(handle.address).read_all()
+        assert planned.field("v").nullable and result.schema.field("v").nullable
+        assert result["v"].to_pylist() == [1, None]
+        with pytest.raises(adbc_dbapi.ProgrammingError, match="does not exist"):
+            cur.adbc_execute_schema("UPDATE never_created SET x = 1")

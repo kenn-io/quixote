@@ -1455,7 +1455,17 @@ class Parser {
       cast.kind = ExprKind::Cast;
       cast.pos = p;
       cast.text = "time";
+      // More than six fraction digits keep nanoseconds: TIME(9).
+      const auto dot = text.text.find('.');
+      const bool nanos = dot != std::string::npos && text.text.size() - dot - 1 > 6;
       cast.args.push_back(std::move(text));
+      if (nanos) {
+        ExprAst digits;
+        digits.kind = ExprKind::Number;
+        digits.pos = p;
+        digits.text = "9";
+        cast.args.push_back(std::move(digits));
+      }
       FinalizeExpr(cast);
       return cast;
     }
@@ -1471,6 +1481,7 @@ class Parser {
       e.pos = p;
       e.text = Advance().text;
       e.flag = utc;
+      e.flag2 = !utc;  // explicitly naive: a written UTC offset is ignored, as in PostgreSQL
       return e;
     }
     if ((AtKw("timestamp") || AtKw("timestamptz")) && Peek(1).kind == TokKind::String) {

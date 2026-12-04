@@ -164,3 +164,42 @@ def test_update_reads_user_tables_by_name(session):
     session.execute("INSERT INTO t VALUES (1)")
     session.execute("UPDATE t SET v = (SELECT max(v) FROM __rewrite_target)")
     assert table(session, "SELECT v FROM t")["v"].to_pylist() == [100]
+
+
+def test_float16_subnormals_convert_exactly(session):
+    values = pa.array([2**-24, -(2**-24), 2**-14, None, 65504.0], pa.float16())
+    session.register("t", pa.table({"k": [1, 2, 3, 4, 5], "v": values}))
+    assert table(session, "SELECT v FROM t ORDER BY k")["v"].to_pylist() == values.cast(pa.float32()).to_pylist()
+
+
+def test_nested_dictionary_values_are_not_implemented(session):
+    column = pa.DictionaryArray.from_arrays(pa.array([0, 1], pa.int32()), pa.array([[1], [2]]))
+    with pytest.raises(NotImplementedError, match="nested dictionary values"):
+        session.register("t", pa.table({"v": column}))
+
+
+def test_update_rejects_aggregates_and_handles_subquery_predicates(session):
+    session.execute("CREATE TABLE t (v BIGINT)")
+    session.execute("INSERT INTO t VALUES (2), (3), (4)")
+    for statement in ["UPDATE t SET v = sum(v)", "UPDATE t SET v = row_number() OVER ()"]:
+        with pytest.raises(ValueError, match="aggregate or window"):
+            session.execute(statement)
+    session.execute("UPDATE t SET v = (SELECT max(v) FROM t) WHERE v = 2")
+    session.execute("DELETE FROM t WHERE v IN (SELECT v FROM t WHERE v = 3)")
+    session.execute("UPDATE t SET v = v + 10 WHERE v IN (SELECT max(v) FROM t)")
+    assert table(session, "SELECT v FROM t")["v"].to_pylist() == [14, 14]  # row order kept
+
+
+def test_timestamp_qualifiers_offsets_and_precision(session):
+    row = table(session, "SELECT TIMESTAMP WITHOUT TIME ZONE '2000-01-01 00:00:00+01:00' AS naive,"
+                         " CAST(TIMESTAMP '1970-01-01 00:00:00.000000001' + INTERVAL '1' SECOND AS BIGINT) AS ns")
+    assert row.schema.field("naive").type == pa.timestamp("us")
+    assert row.to_pylist()[0]["naive"].isoformat() == "2000-01-01T00:00:00"
+    assert row.to_pylist()[0]["ns"] == 1_000_000_001
+    with pytest.raises(ValueError, match="UTC offset"):
+        table(session, "SELECT CAST('1970-01-01 00:00:00+-1' AS TIMESTAMPTZ) AS t")
+    session.execute("CREATE TABLE tm (t TIME(9))")
+    session.execute("INSERT INTO tm VALUES (TIME '00:00:00.000000001')")
+    assert table(session, "SELECT t FROM tm")["t"].cast(pa.int64()).to_pylist() == [1]
+    with pytest.raises(ValueError, match="at most one length"):
+        session.execute("CREATE TABLE b (x BLOB(1, 2))")

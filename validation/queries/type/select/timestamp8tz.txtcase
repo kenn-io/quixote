@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: MIT
+// Quixote stores TIMESTAMP(p) at an Arrow unit and does not round to p digits.
+
+// part: metadata
+
+[setup]
+drop = "test_timestamptz"
+
+[tags]
+partial-support = true
+caveats = ["TIMESTAMP(p) stores the Arrow unit that holds p digits (seconds, milliseconds, microseconds or nanoseconds) and keeps that unit's full precision; it does not round to p digits."]
+sql-type-name = "TIMESTAMP(p) (7 <= p <= 9) WITH TIME ZONE"
+field-type-name = "TIMESTAMP(8) WITH TIME ZONE"

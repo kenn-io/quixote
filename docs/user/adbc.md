@@ -55,17 +55,18 @@ that returns no rows reports a `Count` column with its affected row count.
   `create_append` modes. Data bound as a stream is held in memory and counts
   against `quixote.query_memory_limit`.
 - Parameters use `?` or `$1` and are positional: bind exactly one value per
-  placeholder (`None` is a typed null). A query that returns rows accepts one
-  row of parameters; statements without results accept many, and zero rows run
-  nothing. Scripts of several statements and view definitions cannot use
-  parameters.
+  placeholder (`None` is a typed null). Several bound rows run the statement once
+  per row: a query returns their results in row order, and other statements
+  report the total row count. Zero rows run nothing. Scripts of several
+  statements and view definitions cannot use parameters.
 - Running a statement again, or cancelling or closing it, ends the stream from
   its previous run. Batches you already received stay valid. Cancelling a
   statement stops only its own query, except during DDL such as
   `CREATE TABLE AS`, which cancels the connection's running queries.
 - String and binary views, fixed-size binary, float16 and dictionary columns
   (ingested or bound) are stored as strings, binary, float32 and the dictionary's
-  value type.
+  value type. This applies to top-level columns; the same layouts nested inside a
+  struct or list, and dictionaries of nested values, are not supported.
 - Partitioned results, Substrait plans and statistics are not supported.
 
 ## C and C++
