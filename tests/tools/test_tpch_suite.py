@@ -323,6 +323,11 @@ def test_load_scaling_reads_one_sweep_and_names_its_commit(tmp_path: Path):
     svg = charts.render_scaling_svg(data, "light")
     assert "Quixote bbbbbbb" in svg
     assert "median of 3 timed runs" in svg and "2026-12-04" in svg
+    # How it was measured, how quiet the machine was and what was built each get a line:
+    # on one line they ran past the edge of the image.
+    notes = [line for line in svg.splitlines()
+             if "Measured by" in line or "other processes" in line or "Quixote bbbbbbb" in line]
+    assert len(notes) == 3
 
 
 def test_load_scaling_draws_only_what_the_suite_recorded(tmp_path: Path):

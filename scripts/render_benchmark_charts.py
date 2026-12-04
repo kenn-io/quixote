@@ -366,7 +366,7 @@ def _marker(shape: str, x: float, y: float, color: str, ring: str) -> str:
 def render_scaling_svg(data: dict, mode: str) -> str:
     p = PALETTES[mode]
     totals = data["totals"]
-    w, h = 760, 416
+    w, h = 760, 432
     left, right, top, bottom = 64, 616, 78, 336
     threads = sorted({n for series in totals.values() for n in series})
     lo_t, hi_t = math.log2(threads[0]), math.log2(threads[-1])
@@ -459,20 +459,20 @@ def render_scaling_svg(data: dict, mode: str) -> str:
         measured.append("one thread per pinned physical core")
     records = data.get("records", [])
     if records and all("other_cpu_s" in r for r in records):
-        measured.append(f"other processes used at most {max(map(other_cpu_share, records)):.1%} of those cores")
+        checked = [f"other processes used at most {max(map(other_cpu_share, records)):.1%} of those cores"]
     else:
-        measured.append("other processes not measured")
+        checked = ["other processes not measured"]
     days = sorted({r["started_utc"][:10] for r in records if r.get("started_utc")})
     if days:
-        measured.append(days[0] if len(days) == 1 else f"{days[0]} to {days[-1]}")
-    out.append(
-        f'  <text x="24" y="{h - 28}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">{" · ".join(measured)}</text>'
-    )
-    out.append(
-        f'  <text x="24" y="{h - 12}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">'
-        f'Quixote {rev} · DuckDB {versions.get("duckdb", "?")} · Arrow Acero {versions.get("acero", "?")} · '
-        f'DataFusion {versions.get("datafusion", "?")} · labels show {threads[-1]}-core totals · 22/22 verified</text>'
-    )
+        checked.append(days[0] if len(days) == 1 else f"{days[0]} to {days[-1]}")
+    checked.append(f"labels show {threads[-1]}-core totals · 22/22 verified")
+    built = (f'Quixote {rev} · DuckDB {versions.get("duckdb", "?")} · Arrow Acero {versions.get("acero", "?")} · '
+             f'DataFusion {versions.get("datafusion", "?")}')
+    # Three short lines: one long line ran past the right edge of the image.
+    for offset, text in ((44, " · ".join(measured)), (28, " · ".join(checked)), (12, built)):
+        out.append(
+            f'  <text x="24" y="{h - offset}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">{text}</text>'
+        )
     out.append("</svg>")
     return "\n".join(out) + "\n"
 
