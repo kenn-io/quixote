@@ -426,10 +426,31 @@ static void BindingAndIngestRules(struct AdbcConnection* conn) {
   OK(driver.StatementRelease(&stmt, &ok_error));
   CHECK(QueryInt64Sum(conn, "SELECT v FROM temp.hidden", &sum) == 1 && sum == 7);
 
-  /* A result set takes at most one row of bound values, and new SQL drops old bindings. */
+  /* A query runs once per bound row, results in row order; new SQL drops old bindings. */
   OK(driver.StatementNew(conn, &stmt, &ok_error));
   OK(driver.StatementSetSqlQuery(&stmt, "SELECT ? AS v", &ok_error));
   const int64_t pair[2] = {45, 70};
+  MakeInt64Batch("p", pair, 2, &schema, &array);
+  OK(driver.StatementBind(&stmt, &array, &schema, &ok_error));
+  OK(driver.StatementExecuteQuery(&stmt, &stream, NULL, &ok_error));
+  {
+    struct ArrowArray batch;
+    int64_t seen[2], n = 0;
+    for (;;) {
+      CHECK(stream.get_next(&stream, &batch) == 0);
+      if (!batch.release) break;
+      const int64_t* values = (const int64_t*)batch.children[0]->buffers[1];
+      for (int64_t i = 0; i < batch.length; ++i) {
+        CHECK(n < 2);
+        seen[n++] = values[batch.children[0]->offset + i];
+      }
+      batch.release(&batch);
+    }
+    stream.release(&stream);
+    CHECK(n == 2 && seen[0] == 45 && seen[1] == 70);
+  }
+  /* A script or DDL still cannot return a result set for several rows. */
+  OK(driver.StatementSetSqlQuery(&stmt, "CREATE TABLE many_rows AS SELECT CAST(? AS BIGINT) AS v", &ok_error));
   MakeInt64Batch("p", pair, 2, &schema, &array);
   OK(driver.StatementBind(&stmt, &array, &schema, &ok_error));
   CHECK(driver.StatementExecuteQuery(&stmt, &stream, NULL, &error) == ADBC_STATUS_NOT_IMPLEMENTED);

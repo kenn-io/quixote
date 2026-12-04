@@ -1,0 +1,13 @@
+# The ADBC Driver Foundry validation suite run against Quixote's ADBC driver.
+# A separate uv project so the suite's dependencies stay out of the main lock.
+[project]
+name = "quixote-adbc-validation"
+version = "0.1.0"
+requires-python = ">=3.14"
+dependencies = ["adbc-drivers-validation"]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+adbc-drivers-validation = { git = "https://github.com/adbc-drivers/validation", rev = "e4c18a5ccf74dec1efd5b1b11fc6fedd35dc349d" }

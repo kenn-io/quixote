@@ -974,6 +974,13 @@ std::vector<std::vector<sql::BoundParam>> BoundParamRows(StatementState& st, con
   return ParamRows(*st.bound, inferred);
 }
 
+// The parts in order, as a balanced tree so that many rows do not nest deeply.
+Query UnionAllInOrder(const std::vector<Query>& parts, size_t begin, size_t end) {
+  if (end - begin == 1) return parts[begin];
+  const size_t middle = begin + (end - begin) / 2;
+  return UnionAllInOrder(parts, begin, middle).UnionAll(UnionAllInOrder(parts, middle, end));
+}
+
 void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affected) {
   st.InvalidateActive();
   if (rows_affected) *rows_affected = -1;
@@ -992,8 +999,18 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
     if (rows_affected) *rows_affected = 0;
     return;
   }
-  if (out && param_rows.size() > 1)
-    Fail(ADBC_STATUS_NOT_IMPLEMENTED, "a result set can be returned for at most one row of bound parameters");
+  if (out && param_rows.size() > 1) {
+    // A query runs once per bound row; its results arrive in row order as one stream.
+    if (statements.size() != 1 || !ProducesRows(statements.front()))
+      Fail(ADBC_STATUS_NOT_IMPLEMENTED, "only a query can return a result set for several rows of bound parameters");
+    std::vector<Query> parts;
+    parts.reserve(param_rows.size());
+    for (const auto& params : param_rows) parts.push_back(sql::PlanStatement(session, statements.front(), {}, params));
+    auto execution = StartStream(UnionAllInOrder(parts, 0, parts.size()), st.connection->busy);
+    st.SetActive(execution);
+    ExportExecution(st.LoadActive(), out);
+    return;
+  }
 
   int64_t affected = 0;
   bool any_count = false;
@@ -1112,6 +1129,8 @@ AdbcStatusCode QxDatabaseSetOption(AdbcDatabase* database, const char* key, cons
   return Guard(error, [&] {
     auto* db = Get<DatabaseState>(database ? database->private_data : nullptr, "database");
     const auto k = Required(key, "option key");
+    if (k != "uri" && k != kCpuThreads && k != kIoThreads && k != kMemoryLimit && k != kQueryMemoryLimit)
+      Fail(ADBC_STATUS_NOT_IMPLEMENTED, "unknown database option: " + std::string(k));
     std::lock_guard lock(db->mutex);
     if (db->runtime) Fail(ADBC_STATUS_INVALID_STATE, "database options must be set before AdbcDatabaseInit");
     const std::string_view v = value ? value : "";
@@ -1131,10 +1150,8 @@ AdbcStatusCode QxDatabaseSetOption(AdbcDatabase* database, const char* key, cons
       db->runtime_options.io_threads = *ParseCount(k, v);
     } else if (k == kMemoryLimit) {
       db->runtime_options.memory_limit = *ParseCount(k, v);
-    } else if (k == kQueryMemoryLimit) {
-      db->query_memory_limit = *ParseCount(k, v);
     } else {
-      Fail(ADBC_STATUS_NOT_IMPLEMENTED, "unknown database option: " + std::string(k));
+      db->query_memory_limit = *ParseCount(k, v);
     }
   });
 }
@@ -1167,6 +1184,19 @@ AdbcStatusCode QxConnectionNew(AdbcConnection* connection, AdbcError* error) {
   });
 }
 
+ConnectionState* Live(AdbcConnection* connection) {
+  auto* conn = Get<ConnectionState>(connection ? connection->private_data : nullptr, "connection");
+  if (!conn->session) Fail(ADBC_STATUS_INVALID_STATE, "connection is not initialized");
+  return conn;
+}
+
+// The database's default catalog or schema, where unqualified names resolve.
+std::string CurrentNamespace(ConnectionState& conn, std::string_view key) {
+  auto catalog = detail::CatalogAccess::Get(*conn.session);
+  return key == ADBC_CONNECTION_OPTION_CURRENT_CATALOG ? catalog->database->default_catalog()
+                                                      : catalog->database->default_schema();
+}
+
 AdbcStatusCode QxConnectionSetOption(AdbcConnection* connection, const char* key, const char* value,
                                      AdbcError* error) {
   return Guard(error, [&] {
@@ -1180,6 +1210,11 @@ AdbcStatusCode QxConnectionSetOption(AdbcConnection* connection, const char* key
       Fail(ADBC_STATUS_INVALID_ARGUMENT, "invalid autocommit value: " + std::string(v));
     }
     if (k == ADBC_CONNECTION_OPTION_READ_ONLY && v == ADBC_OPTION_VALUE_DISABLED) return;
+    if (k == ADBC_CONNECTION_OPTION_CURRENT_CATALOG || k == ADBC_CONNECTION_OPTION_CURRENT_DB_SCHEMA) {
+      // One catalog and one schema of persistent objects: naming the current one is a no-op.
+      if (detail::FoldAscii(v) == detail::FoldAscii(CurrentNamespace(*Live(connection), k))) return;
+      Fail(ADBC_STATUS_NOT_IMPLEMENTED, "Quixote cannot change the current catalog or schema");
+    }
     Fail(ADBC_STATUS_NOT_IMPLEMENTED, "unknown connection option: " + std::string(k));
   });
 }
@@ -1209,11 +1244,6 @@ AdbcStatusCode QxConnectionInit(AdbcConnection* connection, AdbcDatabase* databa
   });
 }
 
-ConnectionState* Live(AdbcConnection* connection) {
-  auto* conn = Get<ConnectionState>(connection ? connection->private_data : nullptr, "connection");
-  if (!conn->session) Fail(ADBC_STATUS_INVALID_STATE, "connection is not initialized");
-  return conn;
-}
 
 AdbcStatusCode QxConnectionRelease(AdbcConnection* connection, AdbcError* error) {
   return Guard(error, [&] {
@@ -1622,14 +1652,17 @@ AdbcStatusCode QxConnectionGetOption(AdbcConnection* c, const char* key, char* v
   return Guard(error, [&] {
     (void)Get<ConnectionState>(c ? c->private_data : nullptr, "connection");
     if (!key || !length) Fail(ADBC_STATUS_INVALID_ARGUMENT, "option key and length must not be null");
-    if (std::string_view(key) != ADBC_CONNECTION_OPTION_AUTOCOMMIT)
+    const std::string_view k = key;
+    std::string text;
+    if (k == ADBC_CONNECTION_OPTION_AUTOCOMMIT) {
+      text = ADBC_OPTION_VALUE_ENABLED;
+    } else if (k == ADBC_CONNECTION_OPTION_CURRENT_CATALOG || k == ADBC_CONNECTION_OPTION_CURRENT_DB_SCHEMA) {
+      text = CurrentNamespace(*Live(c), k);
+    } else {
       Fail(ADBC_STATUS_NOT_FOUND, "unknown option: " + std::string(key));
-    const std::string_view enabled = ADBC_OPTION_VALUE_ENABLED;
-    const size_t needed = enabled.size() + 1;
-    if (value && *length >= needed) {
-      std::memcpy(value, enabled.data(), enabled.size());
-      value[enabled.size()] = '\0';
     }
+    const size_t needed = text.size() + 1;
+    if (value && *length >= needed) std::memcpy(value, text.c_str(), needed);
     *length = needed;
   });
 }

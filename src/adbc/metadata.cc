@@ -115,6 +115,8 @@ std::vector<InfoValue> SupportedInfo() {
       {ADBC_INFO_VENDOR_SUBSTRAIT, kBool, {}, 0, false},
       {ADBC_INFO_DRIVER_NAME, kString, "ADBC Quixote Driver"},
       {ADBC_INFO_DRIVER_VERSION, kString, QUIXOTE_ADBC_VERSION},
+      // The Arrow implementation the driver builds its results with.
+      {ADBC_INFO_DRIVER_ARROW_VERSION, kString, "v" NANOARROW_VERSION},
       {ADBC_INFO_DRIVER_ADBC_VERSION, kInt64, {}, ADBC_VERSION_1_1_0},
   };
 }

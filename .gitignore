@@ -7,3 +7,6 @@ __pycache__/
 .pytest_cache/
 # Review snapshots
 /.roborev/
+.kata.local.toml
+/validation/.venv/
+/validation/validation-report.xml
