@@ -55,7 +55,8 @@ Parquet files with Python (`quixote-engine`) and C++20 APIs.
   a second catalog, changing the current catalog or schema, and decimals with a
   negative scale (decimal arithmetic assumes a scale of at least zero). Overrides in
   `validation/queries` record where Quixote keeps a time zone or large offsets
-  that the suite normalizes. Not yet run on macOS or Windows, or in CI. Parquet
+  that the suite normalizes. The wheel workflow runs the suite against a
+  candidate wheel's driver on Linux and macOS; Windows does not build yet. Parquet
   does not yet read or write non-microsecond timestamps, zones other than UTC or
   time-of-day types.
 

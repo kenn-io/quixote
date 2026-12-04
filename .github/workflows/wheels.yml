@@ -164,6 +164,28 @@ jobs:
             --sdist build/release/source/*.tar.gz \
             --output-dir build/release/candidates/macos "${args[@]}" \
             2>&1 | tee build/release/candidates/macos/build.log
+      - name: Run the ADBC validation suite against a candidate wheel's driver
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          wheel=$(find "build/release/candidates/$PLATFORM" -name '*.whl' | sort | head -1)
+          test -n "$wheel"
+          mkdir -p build/release/validation/driver
+          uv run --no-sync python -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
+            "$wheel" build/release/validation/driver
+          driver=$(find "$PWD/build/release/validation/driver" -name 'libquixote_adbc.*' | head -1)
+          test -n "$driver"
+          uv sync --project validation --locked --python 3.14.4
+          cd validation
+          QUIXOTE_ADBC_DRIVER="$driver" uv run --no-sync pytest -q -rfEsxX \
+            --junit-xml=../build/release/validation/validation-report.xml tests/
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: quixote-adbc-validation-${{ matrix.platform }}
+          path: build/release/validation/validation-report.xml
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Compiler cache statistics
         if: always()
         run: prefix/ccache/ccache --show-stats
