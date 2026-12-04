@@ -159,6 +159,28 @@ DatabaseCatalog::IngestStatus DatabaseCatalog::IngestTable(std::string schema, s
   return publish(Table::FromBatches(std::move(merged), std::move(combined)));
 }
 
+DatabaseCatalog::RewriteStatus DatabaseCatalog::RewriteTable(std::string_view schema, std::string_view name,
+                                                             const Table& expected, Table replacement,
+                                                             const std::function<bool()>& cancelled) {
+  const auto key = MakeKey(schema.empty() ? std::string_view(default_schema_) : schema, name);
+  Version previous;  // released after the lock
+  std::lock_guard lock(mutex_);
+  if (cancelled && cancelled()) return RewriteStatus::Cancelled;
+  auto it = entries_->find(key);
+  if (it == entries_->end()) return RewriteStatus::Changed;
+  const auto* existing = std::get_if<TableCatalogEntry>(&it->second.payload);
+  // Tables are immutable and share their batches, so the same storage is the same version.
+  if (!existing || existing->table.batches().data() != expected.batches().data() ||
+      existing->table.num_rows() != expected.num_rows() || existing->table.schema() != expected.schema())
+    return RewriteStatus::Changed;
+  auto next = std::make_shared<Entries>(*entries_);
+  auto stored = it->second;
+  stored.payload = TableCatalogEntry{std::move(replacement)};
+  next->insert_or_assign(key, std::move(stored));
+  previous = std::exchange(entries_, std::move(next));
+  return RewriteStatus::Ok;
+}
+
 void DatabaseCatalog::Put(std::string schema, std::string name, SharedCatalogPayload payload, bool replace) {
   (void)Replace(std::move(schema), std::move(name), std::move(payload), replace);
 }

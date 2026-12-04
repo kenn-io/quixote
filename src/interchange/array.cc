@@ -48,6 +48,21 @@ void ReleaseExport(ArrowArray* out) noexcept {
 }  // namespace
 
 Batch ReadArray(const ArrowSchema* schema, ArrowArray* array) {
+  if (NeedsNormalize(schema)) {
+    // Convert columns the engine stores in another layout; the caller keeps its
+    // array if import fails.
+    Owned<ArrowSchema> normalized_schema;
+    NormalizeSchema(schema, &normalized_schema.value);
+    ArrowArray normalized{};
+    NormalizeArray(schema, &normalized_schema.value, array, &normalized);
+    try {
+      auto batch = ReadArray(&normalized_schema.value, &normalized);
+      return batch;
+    } catch (...) {
+      RestoreNormalized(&normalized, array);
+      throw;
+    }
+  }
   auto native_schema = ReadSchema(schema);
   const bool root = std::strcmp(schema->format, "+s") == 0;
   auto check_column = [](auto& self, const ArrowArray* values, const Type& type) -> void {

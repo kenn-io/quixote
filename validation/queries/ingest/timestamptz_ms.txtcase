@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: MIT
+// Quixote keeps each column's time zone (Asia/Tokyo) instead of converting it to UTC.
+
+// part: expected_schema
+
+{
+    "format": "+s",
+    "children": [
+        {
+            "name": "idx",
+            "format": "l",
+            "flags": ["nullable"]
+        },
+        {
+            "name": "value",
+            "format": "tsm:UTC",
+            "flags": ["nullable"]
+        },
+        {
+            "name": "value2",
+            "format": "tsm:Asia/Tokyo",
+            "flags": ["nullable"]
+        }
+    ]
+}

@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: MIT
+// Quixote keeps large_string (64-bit offsets) rather than narrowing it to string.
+
+// part: expected_schema
+
+{
+    "format": "+s",
+    "children": [
+        {
+            "name": "idx",
+            "format": "l",
+            "flags": ["nullable"]
+        },
+        {
+            "name": "value",
+            "format": "U",
+            "flags": ["nullable"]
+        }
+    ]
+}

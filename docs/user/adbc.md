@@ -63,6 +63,9 @@ that returns no rows reports a `Count` column with its affected row count.
   its previous run. Batches you already received stay valid. Cancelling a
   statement stops only its own query, except during DDL such as
   `CREATE TABLE AS`, which cancels the connection's running queries.
+- String and binary views, fixed-size binary, float16 and dictionary columns
+  (ingested or bound) are stored as strings, binary, float32 and the dictionary's
+  value type.
 - Partitioned results, Substrait plans and statistics are not supported.
 
 ## C and C++

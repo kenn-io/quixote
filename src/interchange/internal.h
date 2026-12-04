@@ -24,4 +24,12 @@ Schema ReadSchema(const ArrowSchema* schema);
 void WriteSchema(const Schema& schema, ArrowSchema* out);
 Batch ReadArray(const ArrowSchema* schema, ArrowArray* array);
 void WriteArray(const Batch& batch, ArrowArray* out);
+// String/binary views, fixed-size binary, float16 and dictionary columns import as
+// utf8, binary, float32 and the dictionary's value type (normalize.cc).
+bool NeedsNormalize(const ArrowSchema* schema);
+void NormalizeSchema(const ArrowSchema* schema, ArrowSchema* out);
+// Converts `array` for `normalized` (from NormalizeSchema); takes ownership of `array`
+// only on success. RestoreNormalized hands it back while `normalized` is unreleased.
+void NormalizeArray(const ArrowSchema* schema, const ArrowSchema* normalized, ArrowArray* array, ArrowArray* out);
+void RestoreNormalized(ArrowArray* normalized, ArrowArray* original) noexcept;
 }  // namespace quixote::detail::interop

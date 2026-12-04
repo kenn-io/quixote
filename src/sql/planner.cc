@@ -1731,6 +1731,18 @@ QueryAst InsertQuery(const QueryAst& source, const Schema& table, const std::vec
   return outer;
 }
 
+// The first value of a one-row, one-column Int64 table (a count).
+int64_t ScalarInt64(const Table& table) {
+  for (const auto& batch : table.batches()) {
+    if (!batch.num_rows()) continue;
+    const auto& column = detail::Columns(batch).front();
+    int64_t value;
+    std::memcpy(&value, column.values.data() + column.offset * sizeof(int64_t), sizeof(value));
+    return value;
+  }
+  return 0;
+}
+
 // The table's columns under `schema`, which may rename them or require non-null
 // values; a null in a required column fails. No column data is copied.
 Table WithSchema(const Table& table, const Schema& schema) {
@@ -1742,6 +1754,67 @@ Table WithSchema(const Table& table, const Schema& schema) {
   return Table::FromBatches(schema, std::move(batches));
 }
 
+struct StoredTable {
+  DdlTarget target;
+  Table table;  // the version this statement reads
+};
+
+// The stored table an INSERT, UPDATE or DELETE names. Unqualified names resolve as
+// queries do: a temporary table shadows a main one.
+StoredTable ResolveStoredTable(const detail::SessionCatalog& cat, const std::string& catalog, const std::string& schema,
+                               const std::string& name, std::string_view verb, Position pos) {
+  DdlTarget target = ResolveDdlTarget(cat, catalog, schema, false, pos);
+  if (catalog.empty() && schema.empty() && cat.temp->Lookup("temp", name)) target = {cat.temp, "temp", true};
+  const auto object = target.db->Lookup(target.schema, name);
+  if (!object) Fail(pos, "table does not exist: " + name);
+  const auto* stored = std::get_if<detail::TableCatalogEntry>(&object->payload);
+  if (!stored) Fail(pos, "cannot " + std::string(verb) + " " + name + ": it is not a stored table");
+  return {std::move(target), stored->table};
+}
+
+ExprAst ColumnRef(const std::string& name, Position pos) {
+  ExprAst column;
+  column.kind = ExprKind::Column;
+  column.pos = pos;
+  column.text = name;
+  return column;
+}
+
+// condition IS [NOT] TRUE: NULL conditions select no row, as in WHERE.
+ExprAst IsTrue(ExprAst condition, bool negated, Position pos) {
+  ExprAst e;
+  e.kind = ExprKind::IsBool;
+  e.pos = pos;
+  e.flag = negated;
+  e.flag2 = true;
+  e.ast_depth = condition.ast_depth + 1;
+  e.args.push_back(std::move(condition));
+  return e;
+}
+
+// SELECT <items> FROM <the table read by this statement> [WHERE where].
+QueryAst RewriteQuery(const std::string& table, std::vector<SelectItemAst> items, std::optional<ExprAst> where,
+                      Position pos) {
+  auto from = std::make_shared<TableRefAst>();
+  from->kind = TableRefKind::Table;
+  from->pos = pos;
+  from->name = "__rewrite_target";
+  from->alias = table;
+  SelectAst select;
+  select.pos = pos;
+  select.from = from;
+  select.items = std::move(items);
+  uint32_t depth = 1;
+  for (const auto& item : select.items) depth = std::max(depth, item.expr.ast_depth);
+  if (where) depth = std::max(depth, where->ast_depth);
+  select.where = std::move(where);
+  QueryAst query;
+  query.pos = pos;
+  query.body = std::move(select);
+  query.ast_depth = depth + 2;
+  return query;
+}
+
 struct PreparedInsert {
   DdlTarget target;
   Schema schema;  // the table's, which inserted rows take
@@ -1751,13 +1824,8 @@ struct PreparedInsert {
 // Resolves an INSERT's table and plans its rows in `st`. Unqualified names resolve
 // as queries do: a temporary table shadows a main one.
 PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st, const InsertAst& ins) {
-  DdlTarget target = ResolveDdlTarget(cat, ins.catalog, ins.schema, false, ins.pos);
-  if (ins.catalog.empty() && ins.schema.empty() && cat.temp->Lookup("temp", ins.name)) target = {cat.temp, "temp", true};
-  const auto object = target.db->Lookup(target.schema, ins.name);
-  if (!object) Fail(ins.pos, "table does not exist: " + ins.name);
-  const auto* stored = std::get_if<detail::TableCatalogEntry>(&object->payload);
-  if (!stored) Fail(ins.pos, "cannot INSERT into " + ins.name + ": it is not a stored table");
-  Schema schema = stored->table.schema();
+  auto [target, table] = ResolveStoredTable(cat, ins.catalog, ins.schema, ins.name, "INSERT into", ins.pos);
+  Schema schema = table.schema();
 
   std::vector<std::optional<size_t>> source_of(schema.fields.size());
   size_t source_count = schema.fields.size();
@@ -1922,6 +1990,100 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
     return {std::nullopt, created ? nrows : 0};
   }
 
+
+  if (std::holds_alternative<DeleteAst>(stmt.body) || std::holds_alternative<UpdateAst>(stmt.body)) {
+    const auto* del = std::get_if<DeleteAst>(&stmt.body);
+    const auto* up = std::get_if<UpdateAst>(&stmt.body);
+    const auto& name = del ? del->name : up->name;
+    const Position pos = del ? del->pos : up->pos;
+    auto [target, read] = del ? ResolveStoredTable(*cat, del->catalog, del->schema, name, "DELETE from", pos)
+                              : ResolveStoredTable(*cat, up->catalog, up->schema, name, "UPDATE", pos);
+    const Schema& schema = read.schema();
+    // Plan over exactly the version read, so the rewrite can check it is still current.
+    std::map<std::string, Query> rewrite_tables = tables;
+    rewrite_tables.insert_or_assign("__rewrite_target", session.FromTable(read));
+    const auto& where = del ? del->where : up->where;
+    std::vector<SelectItemAst> items;
+    int64_t affected = 0;
+    std::optional<ExprAst> keep;
+    if (del) {
+      for (const auto& field : schema.fields) items.push_back({ColumnRef(field.name, pos), field.name});
+      if (where) {
+        keep = IsTrue(*where, true, pos);
+      } else {
+        ExprAst none;  // DELETE without WHERE keeps no rows
+        none.kind = ExprKind::Boolean;
+        none.pos = pos;
+        none.flag = false;
+        keep = std::move(none);
+      }
+    } else {
+      std::vector<const ExprAst*> value_of(schema.fields.size(), nullptr);
+      for (const auto& [column, value] : up->assignments) {
+        const auto folded = detail::FoldAscii(column);
+        size_t i = 0;
+        while (i < schema.fields.size() && detail::FoldAscii(schema.fields[i].name) != folded) ++i;
+        if (i == schema.fields.size()) Fail(pos, "unknown column in UPDATE: " + column);
+        if (value_of[i]) Fail(pos, "column assigned twice in UPDATE: " + column);
+        value_of[i] = &value;
+      }
+      for (size_t i = 0; i < schema.fields.size(); ++i) {
+        const auto& field = schema.fields[i];
+        ExprAst expr = ColumnRef(field.name, pos);
+        if (value_of[i]) {
+          ExprAst value = CastTo(*value_of[i], field.type, pos);
+          if (where) {
+            ExprAst branch;
+            branch.kind = ExprKind::Case;
+            branch.pos = pos;
+            branch.args.push_back(IsTrue(*where, false, pos));
+            branch.args.push_back(std::move(value));
+            branch.args.push_back(std::move(expr));
+            uint32_t depth = 0;
+            for (const auto& a : branch.args) depth = std::max(depth, a.ast_depth);
+            branch.ast_depth = depth + 2;
+            expr = std::move(branch);
+          } else {
+            expr = std::move(value);
+          }
+        }
+        items.push_back({std::move(expr), field.name});
+      }
+      // Rows changed: those where the condition holds.
+      PlannerState count_state{session, rewrite_tables, params};
+      ExprAst count;
+      count.kind = ExprKind::Call;
+      count.pos = pos;
+      count.text = "count";
+      ExprAst star;
+      star.kind = ExprKind::Star;
+      star.pos = pos;
+      count.args.push_back(std::move(star));
+      count.ast_depth = 2;
+      const Table counted = PlanQuery(count_state, RewriteQuery(name, {{count, "n"}},
+                                                                where ? std::optional(IsTrue(*where, false, pos))
+                                                                      : std::nullopt, pos)).query.Collect(options);
+      affected = counted.num_rows() ? ScalarInt64(counted) : 0;
+    }
+    PlannerState st{session, rewrite_tables, params};
+    Query planned = PlanQuery(st, RewriteQuery(name, std::move(items), std::move(keep), pos)).query;
+    check_cancelled();
+    std::optional<Table> rows;
+    try {
+      rows = WithSchema(planned.Collect(options), schema);
+    } catch (const EngineError& e) {
+      if (e.code() == ErrorCode::Cancelled) throw;
+      throw EngineError(e.code(), std::string(del ? "DELETE from " : "UPDATE ") + name + ": " + e.what());
+    }
+    if (del) affected = static_cast<int64_t>(read.num_rows() - rows->num_rows());
+    using Status = detail::DatabaseCatalog::RewriteStatus;
+    switch (target.db->RewriteTable(target.schema, name, read, std::move(*rows), cancelled)) {
+      case Status::Ok: break;
+      case Status::Cancelled: throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
+      case Status::Changed: Fail(pos, "table " + name + " changed while it was being rewritten; run the statement again");
+    }
+    return {std::nullopt, affected};
+  }
 
   if (const auto* ins = std::get_if<InsertAst>(&stmt.body)) {
     PlannerState st{session, tables, params};

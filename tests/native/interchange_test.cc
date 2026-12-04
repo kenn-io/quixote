@@ -327,7 +327,7 @@ void FailedStreamImportAndClose() {
   ArrowArrayStream stream{}; ProduceStream(&stream, counts);
   const auto original = stream.get_schema;
   stream.get_schema = [](ArrowArrayStream*, ArrowSchema* out) {
-    static const char* unsupported = "w:6";
+    static const char* unsupported = "tiM";  // a month interval
     *out = {unsupported, "s", nullptr, 0, 0, nullptr, nullptr,
             [](ArrowSchema* p) { p->release = nullptr; }, nullptr};
     return 0;

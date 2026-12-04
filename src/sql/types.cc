@@ -253,6 +253,8 @@ Type ParseSqlType(const ExprAst& cast_node) {
       name == "text" || name == "string" || name == "utf8") {
     return Type::Utf8;
   }
+  // Byte strings; a VARBINARY(n) length is accepted and not enforced, as for VARCHAR(n).
+  if (name == "blob" || name == "bytea" || name == "varbinary" || name == "binary") return Type::Binary();
   if (cast_node.resolved_type) return *cast_node.resolved_type;
   // TIMESTAMP(p) and TIME(p): fractional-second digits choose the unit.
   const auto unit_arg = [&]() {
@@ -280,7 +282,7 @@ Type ParseSqlType(const ExprAst& cast_node) {
   if (name == "date" || name == "date32") return Type::Date32;
   if (name == "date64") return Type::Date64();
   if (name == "large_varchar" || name == "large_utf8") return Type::LargeUtf8();
-  if (name == "blob" || name == "bytea" || name == "varbinary" || name == "binary") return Type::Binary();
+
   if (name == "large_binary") return Type::LargeBinary();
   Fail(cast_node.pos, "unsupported SQL type: " + cast_node.text);
 }

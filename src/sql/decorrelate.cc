@@ -1457,6 +1457,23 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
         if (fn == "rtrim") return {v.expr.RTrim(), v.type, false, nullptr};
         return {v.expr.Trim(), v.type, false, nullptr};
       }
+      if (fn == "from_hex") {
+        // Hex text to bytes, folded at plan time (X'...' literals parse as from_hex).
+        if (ast.args.size() != 1 || ast.args[0].kind != ExprKind::String)
+          Fail(ast.pos, "from_hex requires one string literal", ErrorCode::NotImplemented);
+        const auto& hex = ast.args[0].text;
+        if (hex.size() % 2) Fail(ast.pos, "hex literal needs an even number of digits");
+        std::string bytes;
+        bytes.reserve(hex.size() / 2);
+        const auto digit = [&](char c) -> int {
+          if (c >= '0' && c <= '9') return c - '0';
+          if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+          if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+          Fail(ast.pos, "invalid hex digit in literal");
+        };
+        for (size_t i = 0; i < hex.size(); i += 2) bytes.push_back(static_cast<char>(digit(hex[i]) * 16 + digit(hex[i + 1])));
+        return {LitBinary(bytes), Type::Binary(), false, nullptr};
+      }
       if (fn == "concat") {
         // SQL CONCAT ignores NULL arguments (unlike || which propagates NULL).
         if (ast.args.empty()) return {LitUtf8(""), Type::Utf8, false, nullptr};

@@ -208,6 +208,11 @@ void WriteField(const Field& field, ArrowSchema* child) {
 }  // namespace
 
 Schema ReadSchema(const ArrowSchema* schema) {
+  if (NeedsNormalize(schema)) {
+    Owned<ArrowSchema> normalized;
+    NormalizeSchema(schema, &normalized.value);
+    return ReadSchema(&normalized.value);
+  }
   auto view = View(schema);
   Schema result;
   if (view.type == NANOARROW_TYPE_STRUCT) {

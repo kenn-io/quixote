@@ -395,6 +395,29 @@ class Parser {
     if (AtKw("show")) return ParseShow();
     if (AtKw("describe") || AtKw("desc")) return ParseDescribe();
     if (AtKw("insert")) return ParseInsert();
+    if (AtKw("delete")) {
+      DeleteAst del;
+      del.pos = Peek().pos;
+      ExpectKw("delete");
+      ExpectKw("from");
+      ParseQualifiedName(del.catalog, del.schema, del.name);
+      if (MatchKw("where")) del.where = ParseExpr();
+      return del;
+    }
+    if (AtKw("update")) {
+      UpdateAst up;
+      up.pos = Peek().pos;
+      ExpectKw("update");
+      ParseQualifiedName(up.catalog, up.schema, up.name);
+      ExpectKw("set");
+      do {
+        std::string column = ParseIdent();
+        ExpectSym("=");
+        up.assignments.emplace_back(std::move(column), ParseExpr());
+      } while (MatchSym(","));
+      if (MatchKw("where")) up.where = ParseExpr();
+      return up;
+    }
     return ParseQuery();
   }
 
@@ -1405,6 +1428,21 @@ class Parser {
       e.pos = p;
       e.text = Advance().text;
       return e;
+    }
+    // X'0A1B' (no space before the quote) is a byte string: from_hex('0A1B').
+    if ((AtKw("x") || AtKw("X")) && Peek(1).kind == TokKind::String && Peek(0).end == Peek(1).begin) {
+      Advance();
+      ExprAst text;
+      text.kind = ExprKind::String;
+      text.pos = p;
+      text.text = Advance().text;
+      ExprAst call;
+      call.kind = ExprKind::Call;
+      call.pos = p;
+      call.text = "from_hex";
+      call.args.push_back(std::move(text));
+      FinalizeExpr(call);
+      return call;
     }
     // TIME '...' is CAST('...' AS TIME).
     if (AtKw("time") && Peek(1).kind == TokKind::String) {

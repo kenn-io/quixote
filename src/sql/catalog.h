@@ -95,6 +95,12 @@ class DatabaseCatalog {
   IngestStatus IngestTable(std::string schema, std::string name, Table data, IngestMode mode,
                            const std::function<bool()>& cancelled = {});
 
+  // Replaces a table only while it still holds `expected`, the version an UPDATE or
+  // DELETE read; a concurrent change makes the rewrite fail instead of being lost.
+  enum class RewriteStatus : uint8_t { Ok, Changed, Cancelled };
+  RewriteStatus RewriteTable(std::string_view schema, std::string_view name, const Table& expected, Table replacement,
+                             const std::function<bool()>& cancelled = {});
+
   // Convenience forms for callers that hold no other lock.
   void Put(std::string schema, std::string name, SharedCatalogPayload payload, bool replace = true);
   bool Drop(std::string_view schema, std::string_view name, std::optional<CatalogObjectKind> expected_kind = {});

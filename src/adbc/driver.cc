@@ -1474,6 +1474,19 @@ AdbcStatusCode QxStatementBind(AdbcStatement* statement, ArrowArray* values, Arr
     if (!IsStruct(*schema)) Fail(ADBC_STATUS_INVALID_ARGUMENT, "bound values must be a struct (record batch) array");
     auto data = std::make_unique<BoundData>();
     data->batches.reserve(1);
+    if (detail::interop::NeedsNormalize(schema)) {
+      // Views, fixed-size binary, float16 and dictionaries bind as the engine stores them.
+      // NormalizeArray takes the caller's array only once it has converted every column.
+      detail::interop::Owned<ArrowSchema> normalized;
+      detail::interop::NormalizeSchema(schema, &normalized.value);
+      ArrowArray converted{};
+      detail::interop::NormalizeArray(schema, &normalized.value, values, &converted);
+      schema->release(schema);
+      normalized.MoveTo(&data->schema);
+      data->batches.push_back(converted);
+      st->bound = std::move(data);
+      return;
+    }
     // Take ownership only after every allocation above has succeeded.
     data->schema = *schema;
     schema->release = nullptr;
@@ -1533,6 +1546,17 @@ AdbcStatusCode QxStatementBindStream(AdbcStatement* statement, ArrowArrayStream*
       bytes += batch_bytes;
     }
     if (operation.Cancelled()) Fail(ADBC_STATUS_CANCELLED, "binding was cancelled");
+    if (detail::interop::NeedsNormalize(&data->schema)) {
+      detail::interop::Owned<ArrowSchema> normalized;
+      detail::interop::NormalizeSchema(&data->schema, &normalized.value);
+      for (auto& batch : data->batches) {
+        ArrowArray converted{};
+        detail::interop::NormalizeArray(&data->schema, &normalized.value, &batch, &converted);
+        batch = converted;  // the converted array owns the original
+      }
+      data->schema.release(&data->schema);
+      normalized.MoveTo(&data->schema);
+    }
     st->bound = std::move(data);
   });
 }

@@ -21,11 +21,11 @@ def test_capsules_once_and_rejection_preserves_owner():
         with pytest.raises(ValueError):
             session.from_arrow(capsules)
         assert pa.table(q.collect()).to_pydict() == {"value": [2, None, 7]}
-        unsupported = Capsules(pa.array([b"binary"], type=pa.binary(6)).__arrow_c_array__())
+        unsupported = Capsules(pa.array([pa.MonthDayNano([1, 2, 3])], type=pa.month_day_nano_interval()).__arrow_c_array__())
         with pytest.raises(NotImplementedError):
             session.from_arrow(unsupported)
         # Rejected import did not consume either capsule.
-        assert pa.Array._import_from_c_capsule(*unsupported.pair).to_pylist() == [b"binary"]
+        assert pa.Array._import_from_c_capsule(*unsupported.pair).to_pylist() == [pa.MonthDayNano([1, 2, 3])]
 
 
 def test_result_readers_and_stream_cursor_transfer():

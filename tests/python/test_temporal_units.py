@@ -84,3 +84,40 @@ def test_out_of_range_and_unsupported_outputs(session, tmp_path):
     session.register("t", pa.table({"v": pa.array([1], pa.timestamp("ms"))}))
     with pytest.raises(NotImplementedError, match="Parquet output does not support timestamp\\(ms\\)"):
         session.execute(f"COPY (SELECT v FROM t) TO '{tmp_path / 'x.parquet'}' (FORMAT PARQUET)")
+
+
+@pytest.mark.parametrize("values, expected_type", [
+    (pa.array(["a", None, "a much longer string than twelve bytes"], pa.string_view()), pa.string()),
+    (pa.array([b"\x00", None, b"bytes beyond the inline twelve"], pa.binary_view()), pa.binary()),
+    (pa.array([b"abc", None, b"xyz"], pa.binary(3)), pa.binary()),
+    (pa.array([1.5, None, -2.0], pa.float16()), pa.float32()),
+    (pa.array(["x", None, "y"]).dictionary_encode(), pa.string()),
+    (pa.DictionaryArray.from_arrays(pa.array([1, None, 0], pa.int8()), pa.array([7, None], pa.int64())), pa.int64()),
+])
+def test_other_layouts_import_as_engine_types(session, values, expected_type):
+    session.register("t", pa.table({"k": [1, 2, 3], "v": values}))
+    out = table(session, "SELECT v FROM t ORDER BY k")
+    assert out.schema.field("v").type == expected_type
+    assert out["v"].to_pylist() == values.cast(expected_type).to_pylist()
+
+
+def test_update_and_delete_rewrite_matching_rows(session):
+    session.execute("CREATE TABLE t (id INT, v VARCHAR, n BIGINT NOT NULL)")
+    session.execute("INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20), (3, NULL, 30), (NULL, 'd', 40)")
+    session.execute("UPDATE t SET id = id + 10, v = 'u' WHERE id = 1")  # a NULL id never matches
+    session.execute("DELETE FROM t WHERE v IS NULL")
+    assert table(session, "SELECT id, v, n FROM t ORDER BY n").to_pylist() == [
+        {"id": 11, "v": "u", "n": 10}, {"id": 2, "v": "b", "n": 20}, {"id": None, "v": "d", "n": 40}]
+    with pytest.raises(ValueError, match="non-nullable"):
+        session.execute("UPDATE t SET n = NULL WHERE id = 2")
+    with pytest.raises(ValueError, match="unknown column in UPDATE"):
+        session.execute("UPDATE t SET nope = 1")
+    session.execute("DELETE FROM t")
+    assert table(session, "SELECT count(*) AS c FROM t").to_pylist() == [{"c": 0}]
+
+
+def test_hex_byte_literals(session):
+    out = table(session, "SELECT X'deadbeef' AS a, from_hex('00ff') AS b, X'' AS c, CAST(X'41' AS VARBINARY(4)) AS d")
+    assert out.to_pylist() == [{"a": b"\xde\xad\xbe\xef", "b": b"\x00\xff", "c": b"", "d": b"A"}]
+    with pytest.raises(ValueError, match="even number"):
+        table(session, "SELECT X'abc' AS a")

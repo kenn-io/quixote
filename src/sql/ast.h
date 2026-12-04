@@ -198,6 +198,21 @@ struct CreateTableAsAst {
   std::vector<ColumnDefAst> columns;
 };
 
+// DELETE FROM name [WHERE condition]
+struct DeleteAst {
+  Position pos{};
+  std::string catalog, schema, name;
+  std::optional<ExprAst> where;
+};
+
+// UPDATE name SET column = value, ... [WHERE condition]
+struct UpdateAst {
+  Position pos{};
+  std::string catalog, schema, name;
+  std::vector<std::pair<std::string, ExprAst>> assignments;
+  std::optional<ExprAst> where;
+};
+
 struct InsertAst {
   Position pos{};
   std::string catalog, schema, name;
@@ -240,7 +255,9 @@ using StatementBody = std::variant<
     CopyAst,
     ShowTablesAst,
     DescribeAst,
-    InsertAst>;
+    InsertAst,
+    DeleteAst,
+    UpdateAst>;
 
 struct StatementAst {
   StatementBody body;

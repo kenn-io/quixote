@@ -127,7 +127,7 @@ set_target_properties(quixote_nanoarrow PROPERTIES C_VISIBILITY_PRESET hidden)
 target_include_directories(quixote_nanoarrow PRIVATE third_party/nanoarrow/include)
 target_compile_definitions(quixote_nanoarrow PRIVATE NANOARROW_DLL=)
 add_library(quixote_interchange STATIC src/interchange/schema.cc
-  src/interchange/array.cc src/interchange/stream.cc $<TARGET_OBJECTS:quixote_nanoarrow>)
+  src/interchange/array.cc src/interchange/normalize.cc src/interchange/stream.cc $<TARGET_OBJECTS:quixote_nanoarrow>)
 add_library(Quixote::interchange ALIAS quixote_interchange)
 set_target_properties(quixote_interchange PROPERTIES EXPORT_NAME interchange)
 target_include_directories(quixote_interchange PRIVATE src third_party/nanoarrow/include)
