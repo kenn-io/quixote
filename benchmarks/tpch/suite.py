@@ -309,6 +309,9 @@ def main() -> None:
                         help="Stop an engine run after this many seconds, record it as timed out and skip that "
                              "engine's lower thread counts")
     args = parser.parse_args()
+    if args.max_background_cpus is not None and busy_cpu_seconds([]) is None:
+        parser.error("--max-background-cpus needs /proc/stat to measure other processes, "
+                     "and this system has none; run without the limit")
 
     args.data_dir = args.data_dir.resolve()
     if args.build_dir is None:

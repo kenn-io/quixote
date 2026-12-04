@@ -366,6 +366,12 @@ def test_load_scaling_draws_only_what_the_suite_recorded(tmp_path: Path):
     with pytest.raises(ValueError, match="clean, committed source tree"):
         charts.load_scaling(dirty)
 
+    # A recorded run whose report is gone would leave a gap for the line to cross.
+    gap = _scaling_dir(tmp_path, "gap", "a" * 40, "CPU", [("quixote", 8, 50.0), ("quixote", 4, 90.0), ("quixote", 2, 170.0)])
+    (gap / "quixote-4t.json").unlink()
+    with pytest.raises(ValueError, match="records quixote-4t.json, which is missing"):
+        charts.load_scaling(gap)
+
     empty = tmp_path / "empty"
     empty.mkdir()
     (empty / "suite.json").write_text((dirty / "suite.json").read_text().replace('"dirty": true', '"dirty": false'))
@@ -466,7 +472,9 @@ def test_a_noisy_run_is_refused_for_publication_but_drawn_for_its_owner(tmp_path
     _rewrite(unmeasured / "suite.json", lambda m: m["runs"][0].pop("other_cpu_s"))
     with pytest.raises(ValueError, match="did not measure what other processes used"):
         charts.load_scaling(unmeasured)
-    assert charts.load_scaling(unmeasured, publication=False)["totals"] == {"quixote": {8: 50.0}}
+    local = charts.load_scaling(unmeasured, publication=False)
+    assert local["totals"] == {"quixote": {8: 50.0}}
+    assert "other processes not measured" in charts.render_scaling_svg(local, "light")
 
 
 def test_a_local_chart_draws_uncommitted_source_and_says_so(tmp_path: Path):
@@ -501,3 +509,16 @@ def test_one_line_cannot_mix_engine_versions(tmp_path: Path):
     _edit_report(sweep, "duckdb-8t.json", lambda r: r.update(version="2"))
     with pytest.raises(ValueError, match="duckdb 2 differs from 1"):
         charts.load_scaling(sweep)
+
+
+def test_a_background_limit_is_refused_where_it_cannot_be_measured(tmp_path: Path, monkeypatch, capsys):
+    from benchmarks.tpch import suite
+
+    # As on macOS, which has no /proc/stat.
+    monkeypatch.setattr(suite, "busy_cpu_seconds", lambda cpus: None)
+    monkeypatch.setattr(sys, "argv", ["suite.py", "--data-dir", str(tmp_path / "data"),
+                                      "--out-dir", str(tmp_path / "out"), "--max-background-cpus", "0.5"])
+    with pytest.raises(SystemExit):
+        suite.main()
+    assert "--max-background-cpus needs /proc/stat" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()

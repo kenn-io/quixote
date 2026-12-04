@@ -341,6 +341,11 @@ def load_scaling(directory: Path, publication: bool = True) -> dict:
         records.append(record)
     if not totals:
         raise ValueError(f"{directory}: no engine reports")
+    # A missing report would leave a gap that the line draws straight across.
+    present = {r["result"] for r in records}
+    missing = sorted(r["result"] for r in suite.get("runs", []) if r.get("result") and r["result"] not in present)
+    if missing:
+        raise ValueError(f"{directory}: suite.json records {', '.join(missing)}, which is missing")
     return {"suite": suite, "totals": totals, "versions": versions, "commits": dict.fromkeys(totals, built),
             "records": records}
 
@@ -455,6 +460,8 @@ def render_scaling_svg(data: dict, mode: str) -> str:
     records = data.get("records", [])
     if records and all("other_cpu_s" in r for r in records):
         measured.append(f"other processes used at most {max(map(other_cpu_share, records)):.1%} of those cores")
+    else:
+        measured.append("other processes not measured")
     days = sorted({r["started_utc"][:10] for r in records if r.get("started_utc")})
     if days:
         measured.append(days[0] if len(days) == 1 else f"{days[0]} to {days[-1]}")
