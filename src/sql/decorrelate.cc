@@ -166,6 +166,9 @@ bool TryExtractConstTimestamp(const ExprAst& ast, ConstTimestamp& out) {
           out.extra_nanos = parts.nanos % 1000;
           out.nanos = true;
         }
+        // The cast itself must fit its unit; a later interval cannot bring it back in range.
+        if (out.cast_to->unit() != TimeUnit::Micro)
+          (void)ParseTimestampTicks(ast.args[0].text, out.cast_to->unit(), ast.args[0].pos);
       }
       return true;
     }

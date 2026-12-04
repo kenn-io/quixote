@@ -323,3 +323,17 @@ def test_prepared_insert_follows_the_current_table():
         stmt.bind(pa.record_batch([pa.array(["4142"])], names=["p"]))
         schema_handle = stmt.execute_schema()
         assert pa.Schema._import_from_c(schema_handle.address).names == ["Count"]
+
+
+def test_insert_parameters_take_destination_types(conn):
+    import datetime
+
+    with conn.cursor() as cur:
+        cur.execute("CREATE TABLE days (d DATE)")
+        assert cur.adbc_prepare("INSERT INTO days SELECT ?").field(0).type == pa.date32()
+        stmt = cur.adbc_statement
+        stmt.set_sql_query("INSERT INTO days VALUES (? + INTERVAL '1' DAY)")
+        stmt.bind(pa.record_batch([pa.array([datetime.date(2024, 1, 1)])], names=["p"]))
+        schema_handle = stmt.execute_schema()
+        assert pa.Schema._import_from_c(schema_handle.address).names == ["Count"]
+        assert stmt.execute_update() == 1

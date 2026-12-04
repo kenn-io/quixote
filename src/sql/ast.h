@@ -306,10 +306,12 @@ Table ExplainAnalyzeResult(const Query& planned, const std::optional<QueryProfil
 // Unknown/unconstrained placeholders return std::nullopt (mapped to Arrow NullType in ADBC).
 std::vector<std::optional<Type>> InferParameterTypes(const Session& session, const StatementAst& stmt,
                                                      const std::map<std::string, Query>& tables = {});
-// Plans a statement without running it (parameters typed as their uses imply), so
-// errors such as a missing table or column surface; DDL and DML do not take effect.
-void ValidateStatement(const Session& session, const StatementAst& stmt);
+// Plans a statement without running it, so errors such as a missing table or column
+// surface; DDL and DML do not take effect.
+// With bound values, plans with them; otherwise infers parameter types from their uses.
+void ValidateStatement(const Session& session, const StatementAst& stmt, const std::vector<BoundParam>& params = {});
 std::vector<std::optional<Type>> PlanForTypes(const Session& session, const StatementAst& stmt,
-                                              const std::map<std::string, Query>& tables);
+                                              const std::map<std::string, Query>& tables,
+                                              const std::vector<BoundParam>& params);
 
 }  // namespace quixote::sql

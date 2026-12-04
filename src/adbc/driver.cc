@@ -1081,8 +1081,14 @@ Schema ExecuteSchema(StatementState& st) {
   const auto& stmt = statements.back();
   if (std::holds_alternative<sql::ExplainAst>(stmt.body)) return Schema{{{"plan", Type::Utf8, false, {}}}, {}};
   if (!ProducesRows(stmt)) {
-    // Plan DDL and DML without running them, so an unknown table or column fails here.
-    sql::ValidateStatement(*st.connection->session, stmt);
+    // Plan DDL and DML without running them, so an unknown table or column fails here,
+    // with the bound values when there are any.
+    std::vector<sql::BoundParam> params;
+    if (st.bound) {
+      auto rows = BoundParamRows(st, stmt);
+      if (!rows.empty()) params = std::move(rows.front());
+    }
+    sql::ValidateStatement(*st.connection->session, stmt, params);
     return Schema{{{"Count", Type::Int64, false, {}}}, {}};
   }
   // Plan with the bound values, as execution would: several rows combine in order, so

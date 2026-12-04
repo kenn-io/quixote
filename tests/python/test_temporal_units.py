@@ -254,3 +254,16 @@ def test_casts_with_precision_fold_with_intervals(session):
     out = table(session, "SELECT CAST('2024-01-01 00:00:00' AS TIMESTAMP(0)) + INTERVAL '1' DAY AS v")
     assert out.schema.field("v").type == pa.timestamp("s")
     assert out["v"].to_pylist()[0].isoformat() == "2024-01-02T00:00:00"
+
+
+def test_insert_values_order_before_converting(session):
+    # VALUES take their column type unless the source orders them.
+    session.execute("CREATE TABLE v (s VARCHAR)")
+    session.execute("INSERT INTO v VALUES (2), (10) ORDER BY 1 LIMIT 1")
+    session.execute("INSERT INTO v (VALUES (2), (10) ORDER BY 1 LIMIT 1)")
+    assert table(session, "SELECT s FROM v")["s"].to_pylist() == ["2", "2"]
+
+
+def test_casts_to_a_unit_must_fit_before_intervals(session):
+    with pytest.raises(ValueError, match="out of range"):
+        table(session, "SELECT CAST('1600-01-01' AS TIMESTAMP(9)) + INTERVAL '100' YEAR AS t")

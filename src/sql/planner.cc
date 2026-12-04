@@ -2022,11 +2022,28 @@ PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st
                       std::to_string(produced));
   QueryAst rows = InsertQuery(*ins.query, schema, source_of, source_count, ins.pos);
   const auto& copied = *std::get<SelectAst>(rows.body).from->subquery;
-  if (const auto* values = std::get_if<ValuesAst>(&copied.body)) {
+  // VALUES take their column types unless the source orders them: converting first
+  // would change ORDER BY (numbers sorted as text). LIMIT and OFFSET alone select by
+  // position, which conversion does not change.
+  const bool reorders = !copied.order_by.empty();
+  if (const auto* values = std::get_if<ValuesAst>(&copied.body); values && !reorders) {
     st.insert_values = values;
     st.insert_value_types.assign(source_count, Type::Int32);
     for (size_t i = 0; i < source_of.size(); ++i)
       if (source_of[i]) st.insert_value_types[*source_of[i]] = schema.fields[i].type;
+  }
+  // A parameter selected directly takes its column's type, before the source's own
+  // binding records a generic one.
+  if (const auto* select = std::get_if<SelectAst>(&copied.body); select && st.inferred_params &&
+      select->items.size() == source_count) {
+    for (size_t i = 0; i < source_of.size(); ++i) {
+      if (!source_of[i]) continue;
+      const auto& expr = select->items[*source_of[i]].expr;
+      if (expr.kind != ExprKind::Param) continue;
+      const auto index = static_cast<size_t>(expr.param_index - 1);
+      if (index < st.inferred_params->size() && !(*st.inferred_params)[index])
+        (*st.inferred_params)[index] = schema.fields[i].type;
+    }
   }
   Query query = PlanQuery(st, rows).query;
   st.insert_values = nullptr;
@@ -2255,22 +2272,24 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
   throw EngineError(ErrorCode::Internal, "unhandled SQL statement kind");
 }
 
-void ValidateStatement(const Session& session, const StatementAst& stmt) {
-  (void)PlanForTypes(session, stmt, {});
+void ValidateStatement(const Session& session, const StatementAst& stmt, const std::vector<BoundParam>& params) {
+  (void)PlanForTypes(session, stmt, {}, params);
 }
 
 std::vector<std::optional<Type>> InferParameterTypes(const Session& session, const StatementAst& stmt,
                                                      const std::map<std::string, Query>& tables) {
   if (stmt.param_count == 0) return {};
-  return PlanForTypes(session, stmt, tables);
+  return PlanForTypes(session, stmt, tables, {});
 }
 
 std::vector<std::optional<Type>> PlanForTypes(const Session& session, const StatementAst& stmt,
-                                              const std::map<std::string, Query>& tables) {
+                                              const std::map<std::string, Query>& tables,
+                                              const std::vector<BoundParam>& params) {
+  // With bound values, plan with them; otherwise infer parameter types from their uses.
   std::vector<std::optional<Type>> inferred(stmt.param_count);
-  std::vector<BoundParam> empty_params;
-  PlannerState st{session, tables, empty_params};
-  st.inferred_params = &inferred;
+  const std::vector<BoundParam> empty_params;
+  PlannerState st{session, tables, params};
+  if (params.empty()) st.inferred_params = &inferred;
   if (const auto* q = std::get_if<QueryAst>(&stmt.body)) {
     (void)PlanQuery(st, *q);
   } else if (const auto* ex = std::get_if<ExplainAst>(&stmt.body)) {
@@ -2282,8 +2301,8 @@ std::vector<std::optional<Type>> PlanForTypes(const Session& session, const Stat
   } else if (std::holds_alternative<DeleteAst>(stmt.body) || std::holds_alternative<UpdateAst>(stmt.body)) {
     const auto prepared = PrepareRewrite(*detail::CatalogAccess::Get(session), stmt);
     std::vector<std::optional<Type>> discard;
-    PlannerState number_state{session, tables, empty_params};
-    number_state.inferred_params = &discard;
+    PlannerState number_state{session, tables, params};
+    if (params.empty()) number_state.inferred_params = &discard;
     number_state.rewrite_source = session.FromTable(prepared.stored.table);
     st.rewrite_source = PlanQuery(number_state, prepared.numbered).query;  // planned, not run
     (void)PlanQuery(st, prepared.rows);
