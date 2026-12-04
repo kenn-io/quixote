@@ -34,8 +34,14 @@ each statement takes effect when it finishes; a later failure does not undo it.
 
 - `CREATE [OR REPLACE] [TEMP] VIEW name AS query` and `DROP VIEW [IF EXISTS] name`
 - `CREATE [OR REPLACE] [TEMP] TABLE name AS query` and `DROP TABLE [IF EXISTS] name`
+- `CREATE [TEMP] TABLE name (column type [NOT NULL], ...)` and
+  `INSERT INTO name [(columns)] VALUES (...), ... | query`
 - `COPY (query) TO 'file.parquet' (FORMAT PARQUET)`
 - `SHOW TABLES`, `DESCRIBE name`, `EXPLAIN query` and `EXPLAIN ANALYZE query`
+
+`INSERT` converts each value to its column's type as `CAST` would, fills
+unlisted columns with NULL and reports how many rows it added. Tables have no
+`UPDATE` or `DELETE`; timestamps keep at most microsecond precision.
 
 A view stores its SQL and reads the current tables each time you query it.
 A view that uses a `Query` registered from Python must be a `TEMP` view.

@@ -77,7 +77,7 @@ TimestampValue ParseIsoTimestamp(std::string_view text, Position pos) {
   while (!text.empty() && text.back() == ' ') text.remove_suffix(1);
   if (text.size() < 10) Fail(pos, "invalid timestamp literal: " + std::string(text));
   const auto days = ParseIsoDate(text.substr(0, 10), pos).time_since_epoch().count();
-  int64_t hour = 0, minute = 0, second = 0, micros = 0;
+  int64_t hour = 0, minute = 0, second = 0, micros = 0, offset_micros = 0;
   bool utc = false;
   if (text.size() > 10) {
     if (text[10] != ' ' && text[10] != 'T' && text[10] != 't')
@@ -86,9 +86,21 @@ TimestampValue ParseIsoTimestamp(std::string_view text, Position pos) {
     if (!rest.empty() && (rest.back() == 'Z' || rest.back() == 'z')) {
       utc = true;
       rest.remove_suffix(1);
-    } else if (rest.size() >= 6 && (rest.substr(rest.size() - 6) == "+00:00" || rest.substr(rest.size() - 6) == "-00:00")) {
+    } else if (const auto sign = rest.find_first_of("+-", 8); sign != std::string_view::npos) {
+      // A UTC offset: +HH, +HHMM or +HH:MM. The value is converted to UTC.
+      auto offset = rest.substr(sign + 1);
+      int64_t offset_minutes = 0;
+      if (offset.size() == 2 || offset.size() == 4 || (offset.size() == 5 && offset[2] == ':')) {
+        const int64_t hours = ParseSqlInt64(offset.substr(0, 2), pos);
+        const int64_t minutes = offset.size() == 2 ? 0 : ParseSqlInt64(offset.substr(offset.size() - 2), pos);
+        if (hours > 23 || minutes > 59) Fail(pos, "timestamp UTC offset out of range: " + std::string(text));
+        offset_minutes = hours * 60 + minutes;
+      } else {
+        Fail(pos, "invalid timestamp UTC offset: " + std::string(text));
+      }
       utc = true;
-      rest.remove_suffix(6);
+      offset_micros = (rest[sign] == '+' ? 1 : -1) * offset_minutes * 60LL * 1000000LL;
+      rest = rest.substr(0, sign);
     }
     if (rest.size() < 8 || rest[2] != ':' || rest[5] != ':')
       Fail(pos, "invalid timestamp time component: " + std::string(text));
@@ -106,7 +118,7 @@ TimestampValue ParseIsoTimestamp(std::string_view text, Position pos) {
     }
   }
   const int64_t total_sec = days * 86400LL + hour * 3600LL + minute * 60LL + second;
-  return TimestampValue{total_sec * 1000000LL + micros, utc};
+  return TimestampValue{total_sec * 1000000LL + micros - offset_micros, utc};
 }
 
 namespace {
@@ -198,6 +210,14 @@ Type ParseSqlType(const ExprAst& cast_node) {
   if (name == "varchar" || name == "char" || name == "character" || name == "character varying" ||
       name == "text" || name == "string" || name == "utf8") {
     return Type::Utf8;
+  }
+  if ((name == "timestamp" || name == "timestamptz" || name == "datetime") && cast_node.args.size() == 2) {
+    // Fractional-second precision: values are stored in microseconds.
+    const int64_t precision = int_arg(1);
+    if (precision < 0 || precision > 9) Fail(cast_node.pos, "invalid TIMESTAMP precision");
+    if (precision > 6)
+      Fail(cast_node.pos, "TIMESTAMP precision above 6 (microseconds) is not supported", ErrorCode::NotImplemented);
+    return name == "timestamptz" ? Type::TimestampUtc() : Type::TimestampUs();
   }
   if (cast_node.args.size() != 1) Fail(cast_node.pos, "unexpected type parameters for " + cast_node.text);
   if (name == "tinyint" || name == "int1" || name == "int8") return Type::Int8;

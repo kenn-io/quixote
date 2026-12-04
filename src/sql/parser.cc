@@ -1184,11 +1184,19 @@ class Parser {
       ExpectKw("zone");
       type_name = "timestamp";
     }
-    cast.text = std::move(type_name);
     if (MatchSym("(")) {
       do { cast.args.push_back(ParseExpr()); } while (MatchSym(","));
       ExpectSym(")");
+      // TIMESTAMP(p) [WITH | WITHOUT TIME ZONE]: the precision comes first.
+      if (type_name == "timestamp" && (AtKw("with") || AtKw("without"))) {
+        const bool with = MatchKw("with");
+        if (!with) ExpectKw("without");
+        ExpectKw("time");
+        ExpectKw("zone");
+        if (with) type_name = "timestamptz";
+      }
     }
+    cast.text = std::move(type_name);
     FinalizeExpr(cast);
     return cast;
   }
@@ -1396,6 +1404,20 @@ class Parser {
       e.kind = ExprKind::Date;
       e.pos = p;
       e.text = Advance().text;
+      return e;
+    }
+    // TIMESTAMP WITH TIME ZONE '...' and TIMESTAMP WITHOUT TIME ZONE '...'.
+    if (AtKw("timestamp") && (AtKw("with", 1) || AtKw("without", 1)) && AtKw("time", 2) && AtKw("zone", 3) &&
+        Peek(4).kind == TokKind::String) {
+      Advance();
+      const bool utc = Advance().folded == "with";
+      Advance();
+      Advance();
+      ExprAst e;
+      e.kind = ExprKind::Timestamp;
+      e.pos = p;
+      e.text = Advance().text;
+      e.flag = utc;
       return e;
     }
     if ((AtKw("timestamp") || AtKw("timestamptz")) && Peek(1).kind == TokKind::String) {

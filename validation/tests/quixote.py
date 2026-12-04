@@ -17,8 +17,6 @@ class QuixoteQuirks(model.DriverQuirks):
         get_objects=True,
         get_objects_tabletypes_filter=True,
         statement_bind=True,
-        # Quixote has no INSERT; bound values are checked with SELECT.
-        statement_bind_test_mode="select",
         statement_bulk_ingest=True,
         statement_bulk_ingest_catalog=True,
         statement_bulk_ingest_schema=True,

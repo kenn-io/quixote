@@ -48,6 +48,14 @@ Parquet files with Python (`quixote-engine`) and C++20 APIs.
   tests (static and `dlopen`), `adbc_driver_manager` tests, and a manual build of a
   C consumer against a relocated installed SDK on Linux x86-64. Not yet part of
   `scripts/qualify_install.py` or verified on macOS.
+- ADBC Driver Foundry validation suite (`validation/`, framework pinned to
+  `e4c18a5`; `uv run --project validation pytest validation/tests`): on Linux
+  x86-64 against `build/dev`, 236 passed, 57 failed, 34 errors, 11 skipped (first
+  run: 140 passed). Remaining failures are mostly Arrow types Quixote does not
+  store: time, millisecond/second/nanosecond timestamps (returned as
+  microseconds), string/binary views, dictionaries, fixed-size binary, float16
+  and negative decimal scales; also hex binary literals, `VARBINARY(n)`,
+  secondary catalogs/schemas and `UPDATE`/`DELETE`.
 
 See [docs/user/benchmarks.md](user/benchmarks.md) for current TPC-H reference
 numbers and reproduction steps, [docs/design/engine.md](design/engine.md) for

@@ -999,10 +999,12 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
     if (rows_affected) *rows_affected = 0;
     return;
   }
-  if (out && param_rows.size() > 1) {
+  if (out && param_rows.size() > 1 && std::holds_alternative<sql::ExplainAst>(statements.back().body))
+    Fail(ADBC_STATUS_NOT_IMPLEMENTED, "EXPLAIN cannot run for several rows of bound parameters");
+  if (out && param_rows.size() > 1 && ProducesRows(statements.back())) {
     // A query runs once per bound row; its results arrive in row order as one stream.
-    if (statements.size() != 1 || !ProducesRows(statements.front()))
-      Fail(ADBC_STATUS_NOT_IMPLEMENTED, "only a query can return a result set for several rows of bound parameters");
+    if (statements.size() != 1)
+      Fail(ADBC_STATUS_NOT_IMPLEMENTED, "a script cannot return a result set for several rows of bound parameters");
     std::vector<Query> parts;
     parts.reserve(param_rows.size());
     for (const auto& params : param_rows) parts.push_back(sql::PlanStatement(session, statements.front(), {}, params));
@@ -1059,6 +1061,8 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
       if (last && out) count = result.rows_affected >= 0 ? std::optional<int64_t>(result.rows_affected) : std::nullopt;
     }
   }
+  // Several bound rows (INSERT ... VALUES (?, ?)) report one Count: their total.
+  if (count && param_rows.size() > 1) count = any_count ? std::optional<int64_t>(affected) : std::nullopt;
   if (out) {
     if (plan) {
       ArrowArrayStream inner{};

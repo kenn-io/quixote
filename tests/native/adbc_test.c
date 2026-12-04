@@ -449,12 +449,14 @@ static void BindingAndIngestRules(struct AdbcConnection* conn) {
     stream.release(&stream);
     CHECK(n == 2 && seen[0] == 45 && seen[1] == 70);
   }
-  /* A script or DDL still cannot return a result set for several rows. */
-  OK(driver.StatementSetSqlQuery(&stmt, "CREATE TABLE many_rows AS SELECT CAST(? AS BIGINT) AS v", &ok_error));
+  /* INSERT runs once per bound row and reports their total Count. */
+  CHECK(Update(conn, "CREATE TABLE many_rows (v BIGINT)", NULL) == ADBC_STATUS_OK);
+  OK(driver.StatementSetSqlQuery(&stmt, "INSERT INTO many_rows VALUES (?)", &ok_error));
   MakeInt64Batch("p", pair, 2, &schema, &array);
   OK(driver.StatementBind(&stmt, &array, &schema, &ok_error));
-  CHECK(driver.StatementExecuteQuery(&stmt, &stream, NULL, &error) == ADBC_STATUS_NOT_IMPLEMENTED);
-  error.release(&error);
+  OK(driver.StatementExecuteQuery(&stmt, &stream, NULL, &ok_error));
+  CHECK(ReadInt64Sum(&stream, &sum) == 1 && sum == 2);
+  CHECK(QueryInt64Sum(conn, "SELECT v FROM many_rows", &sum) == 2 && sum == 115);
   OK(driver.StatementSetSqlQuery(&stmt, "SELECT x FROM base", &ok_error));
   OK(driver.StatementExecuteQuery(&stmt, &stream, NULL, &ok_error));
   CHECK(ReadInt64Sum(&stream, &sum) == 3);

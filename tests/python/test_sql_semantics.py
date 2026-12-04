@@ -1,4 +1,5 @@
 """SQL results on small inputs where a planner shortcut would change the answer."""
+from datetime import date
 from decimal import Decimal
 import gc
 import weakref
@@ -366,3 +367,64 @@ def test_review_sql_semantics_regressions():
             deep = "(" + deep + (" OR TRUE" * 300) + ")"
         with pytest.raises(ValueError, match="depth limit"):
             s.sql(f"SELECT {deep}")
+
+
+def test_insert_converts_values_like_cast(session):
+    session.execute("CREATE TABLE ins (idx INTEGER, day DATE, amount DECIMAL(10, 2), label VARCHAR, n BIGINT NOT NULL)")
+    session.execute("INSERT INTO ins (idx, day, amount, label, n) VALUES (1, '2024-01-31', 1.25, 'a', 10)")
+    # Unlisted columns are NULL; several rows and a SELECT source append in order.
+    session.execute("INSERT INTO ins (n, idx) VALUES (11, 2)")
+    session.execute("INSERT INTO ins VALUES (3, NULL, 3, NULL, 12), (4, DATE '2020-02-02', NULL, 'd', 13)")
+    session.execute("INSERT INTO ins SELECT idx + 10, day, amount, label, n FROM ins WHERE idx = 1")
+    assert rows(session, "SELECT idx, day, amount, label, n FROM ins ORDER BY idx") == [
+        {"idx": 1, "day": date(2024, 1, 31), "amount": Decimal("1.25"), "label": "a", "n": 10},
+        {"idx": 2, "day": None, "amount": None, "label": None, "n": 11},
+        {"idx": 3, "day": None, "amount": Decimal("3.00"), "label": None, "n": 12},
+        {"idx": 4, "day": date(2020, 2, 2), "amount": None, "label": "d", "n": 13},
+        {"idx": 11, "day": date(2024, 1, 31), "amount": Decimal("1.25"), "label": "a", "n": 10},
+    ]
+    schema = pa.table(session.sql("SELECT * FROM ins").collect()).schema
+    assert schema.field("amount").type == pa.decimal128(10, 2) and not schema.field("n").nullable
+
+
+@pytest.mark.parametrize("statement, message", [
+    ("INSERT INTO ins (idx, n) VALUES (1, NULL)", "non-nullable"),
+    ("INSERT INTO ins (idx) VALUES (1, 2)", "1 target columns but its query returns 2"),
+    ("INSERT INTO ins (idx, idx, n) VALUES (1, 1, 1)", "listed twice"),
+    ("INSERT INTO ins (nope, n) VALUES (1, 1)", "unknown column"),
+    ("INSERT INTO missing VALUES (1)", "does not exist"),
+    ("CREATE TABLE bad (a INT, A INT)", "duplicate column"),
+    ("CREATE TABLE bad (a INT PRIMARY KEY)", "unsupported column constraint"),
+    ("CREATE TABLE bad (t TIMESTAMP(9))", "precision above 6"),
+])
+def test_insert_and_create_table_errors(session, statement, message):
+    session.execute("CREATE TABLE ins (idx INTEGER, n BIGINT NOT NULL)")
+    with pytest.raises((ValueError, NotImplementedError), match=message):
+        session.execute(statement)
+    assert rows(session, "SELECT count(*) AS c FROM ins") == [{"c": 0}]
+
+
+def test_insert_into_derived_and_temporary_tables(session):
+    # CREATE TABLE AS columns from literals are non-null; INSERT still appends to them.
+    session.execute("CREATE TABLE derived AS SELECT 1 AS x")
+    session.execute("INSERT INTO derived VALUES (2)")
+    # A temporary table shadows a main one of the same name, as in queries.
+    session.execute("CREATE TEMP TABLE derived (x BIGINT)")
+    session.execute("INSERT INTO derived VALUES (7)")
+    assert rows(session, "SELECT x FROM derived") == [{"x": 7}]
+    assert rows(session, "SELECT x FROM main.derived ORDER BY x") == [{"x": 1}, {"x": 2}]
+    session.execute("CREATE TABLE tz (t TIMESTAMP(3) WITH TIME ZONE)")
+    session.execute("INSERT INTO tz VALUES (TIMESTAMP WITH TIME ZONE '2023-05-15 13:45:30+00')")
+    assert rows(session, "SELECT t FROM tz")[0]["t"].year == 2023
+
+
+@pytest.mark.parametrize("literal, expected", [
+    ("2023-05-15 13:45:30+00", "2023-05-15 13:45:30"),
+    ("2023-05-15 13:45:30.12345+00", "2023-05-15 13:45:30.123450"),
+    ("2023-05-15 13:45:30+05:30", "2023-05-15 08:15:30"),
+    ("2023-05-15 13:45:30-0700", "2023-05-15 20:45:30"),
+    ("2023-05-15 13:45:30Z", "2023-05-15 13:45:30"),
+])
+def test_timestamp_literals_with_utc_offsets(session, literal, expected):
+    value = rows(session, f"SELECT TIMESTAMP WITH TIME ZONE '{literal}' AS t")[0]["t"]
+    assert value.tzinfo is not None and value.strftime("%Y-%m-%d %H:%M:%S.%f").startswith(expected)
