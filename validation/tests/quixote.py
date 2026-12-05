@@ -3,6 +3,7 @@ import dataclasses
 import functools
 import os
 import re
+import tomllib
 
 import adbc_driver_manager
 from pathlib import Path
@@ -10,13 +11,21 @@ from pathlib import Path
 from adbc_drivers_validation import model, quirks
 
 
+# The driver reports the package version in the semantic form ADBC tools expect,
+# as CMakeLists.txt derives it: 0.1.0a1 becomes 0.1.0-a1.
+_PACKAGE_VERSION = tomllib.loads(
+    (Path(__file__).resolve().parents[2] / "pyproject.toml").read_text(encoding="utf-8")
+)["project"]["version"]
+_VENDOR_VERSION = re.sub(r"^(\d+\.\d+\.\d+)([a-z].*)$", r"\1-\2", _PACKAGE_VERSION)
+
+
 class QuixoteQuirks(model.DriverQuirks):
     name = "quixote"
     driver = "quixote"
     driver_name = "ADBC Quixote Driver"
     vendor_name = "Quixote"
-    vendor_version = "0.1.0-a1"
-    short_version = "0.1"
+    vendor_version = _VENDOR_VERSION
+    short_version = ".".join(_PACKAGE_VERSION.split(".")[:2])
     features = model.DriverFeatures(
         connection_get_table_schema=True,
         get_objects=True,
