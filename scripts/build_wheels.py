@@ -30,7 +30,7 @@ def main():
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--only", help="One cibuildwheel identifier; omit for the host matrix")
     parser.add_argument("--python", type=Path, action="append", default=[],
-                        help="Native macOS runtime interpreter; repeat for the full matrix")
+                        help="Native macOS or Windows runtime interpreter; repeat for the full matrix")
     args = parser.parse_args()
     if not args.sdist.is_file():
         parser.error(f"source distribution does not exist: {args.sdist}")
@@ -40,7 +40,7 @@ def main():
         "sha256": hashlib.sha256(args.sdist.read_bytes()).hexdigest(),
     }), flush=True)
     env = os.environ.copy()
-    ccache = tool("ccache", "prefix/ccache/ccache")
+    ccache = tool("ccache", "prefix/ccache/ccache.exe" if sys.platform == "win32" else "prefix/ccache/ccache")
     if sys.platform == "linux":
         mold = tool("ld.mold", "prefix/mold/bin/ld.mold")
         cache = Path(subprocess.check_output(
@@ -83,8 +83,17 @@ def main():
             parser.error(str(error))
         retire_images(args.output_dir.absolute())
         return
+    elif sys.platform == "win32":
+        from windows_wheels import build
+        try:
+            build(ROOT, args.sdist.resolve(), args.output_dir.absolute(),
+                  args.python, args.only, ccache)
+        except ValueError as error:
+            parser.error(str(error))
+        retire_images(args.output_dir.absolute())
+        return
     else:
-        parser.error("this runner currently builds Linux candidates; native macOS qualification is separate")
+        parser.error(f"unsupported wheel build platform: {sys.platform}")
     command = [sys.executable, "-m", "cibuildwheel", str(args.sdist.resolve()),
                "--config-file", str(ROOT / "pyproject.toml"),
                "--output-dir", str(args.output_dir.absolute())]

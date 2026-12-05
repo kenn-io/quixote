@@ -24,7 +24,7 @@ jobs:
         run: |
           uv python install --no-bin 3.14.4
           uv sync --frozen --no-install-project --group release --group docs
-          uv run --no-sync pytest tests/tools/test_workspace.py tests/tools/test_wheel_manifest.py tests/tools/test_build_wheels.py tests/tools/test_macos_wheels.py tests/tools/test_release_bundle.py tests/tools/test_stage_pypi_dist.py -q
+          uv run --no-sync pytest tests/tools/test_workspace.py tests/tools/test_wheel_manifest.py tests/tools/test_build_wheels.py tests/tools/test_macos_wheels.py tests/tools/test_windows_wheels.py tests/tools/test_release_bundle.py tests/tools/test_stage_pypi_dist.py -q
           uv run --no-sync python scripts/workspace.py check
           uv build --sdist --out-dir build/release/source
       - name: Build release guide from the common source
@@ -61,6 +61,10 @@ jobs:
             platform: macos
             ccache-archive: ccache-4.14.2-darwin.tar.gz
             ccache-sha: cf240009630b605b775c7c5c7b7105a3b196c79f31af322c1557969aa28003fc
+          - runner: windows-2025
+            platform: windows
+            ccache-archive: ccache-4.14.2-windows-x86_64.zip
+            ccache-sha: 6993ce645e53192cec592ee23186200b574ac4c59097ecde8d9cfd681b47ae84
     runs-on: ${{ matrix.runner }}
     env:
       CCACHE_MAXSIZE: 2GiB
@@ -69,6 +73,9 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Keep LF line endings in the checkout
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v7.0.1
       - uses: astral-sh/setup-uv@v10.3.3
         with:
@@ -87,6 +94,7 @@ jobs:
           xcodebuild -version
           xcrun clang++ --version
       - name: Prepare workspace-local tools
+        if: runner.os != 'Windows'
         env:
           CCACHE_ARCHIVE: ${{ matrix.ccache-archive }}
           CCACHE_SHA: ${{ matrix.ccache-sha }}
@@ -99,6 +107,27 @@ jobs:
           tar -xf prefix/ccache/archive -C prefix/ccache --strip-components=1
           rm prefix/ccache/archive
           echo "$PWD/prefix/ccache" >> "$GITHUB_PATH"
+      - name: Prepare Windows workspace-local tools
+        if: runner.os == 'Windows'
+        env:
+          CCACHE_ARCHIVE: ${{ matrix.ccache-archive }}
+          CCACHE_SHA: ${{ matrix.ccache-sha }}
+        run: |
+          bsdtar=/c/Windows/System32/tar.exe
+          mkdir -p prefix/llvm prefix/ccache
+          curl -fL https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.6/clang+llvm-23.1.6-x86_64-pc-windows-msvc.tar.xz -o prefix/llvm.tar.xz
+          printf '%s  %s\n' 16af05919cf36958dfb4ddaa4fc4d9d4ff577f5daeb76bc112ea49cd8ced82b2 prefix/llvm.tar.xz | sha256sum --check
+          "$bsdtar" -xf prefix/llvm.tar.xz -C prefix/llvm --strip-components=1
+          rm prefix/llvm.tar.xz
+          curl -fL "https://github.com/ccache/ccache/releases/download/v4.14.2/$CCACHE_ARCHIVE" -o prefix/ccache/ccache.zip
+          printf '%s  %s\n' "$CCACHE_SHA" prefix/ccache/ccache.zip | sha256sum --check
+          "$bsdtar" -xf prefix/ccache/ccache.zip -C prefix/ccache --strip-components=1
+          rm prefix/ccache/ccache.zip
+          uv python install --no-bin 3.14.4
+          uv venv prefix/tools --python 3.14.4
+          uv pip install --python prefix/tools cmake==4.4.5 ninja==1.13.2
+          uv sync --frozen --no-install-project --group release
+          for dir in prefix/llvm/bin prefix/ccache prefix/tools/Scripts; do cygpath -w "$PWD/$dir" >> "$GITHUB_PATH"; done
       - name: Prepare Linux linker
         if: runner.os == 'Linux'
         run: |
@@ -109,10 +138,12 @@ jobs:
           rm prefix/mold/archive
           echo "$PWD/prefix/mold/bin" >> "$GITHUB_PATH"
       - name: Test SDK inventory producer
+        if: runner.os != 'Windows'
         run: |
           uv run --no-sync python scripts/workspace.py check
           uv run --no-sync pytest tests/tools/test_qualify_install.py::test_sdk_inventory_records_installed_library_and_header_before_relocation -q
       - name: Qualify standalone C++ SDK from the common source
+        if: runner.os != 'Windows'
         run: |
           mkdir -p build/release/sdk-source
           tar -xf build/release/source/*.tar.gz -C build/release/sdk-source
@@ -123,12 +154,13 @@ jobs:
             --native-build-dir build/release/sdk-build \
             --workspace-build-directory build
       - name: Audit native SIMD instruction emission
+        if: runner.os != 'Windows'
         run: |
           uv run --no-sync python -m benchmarks.tpch.simd_audit \
             --repo-root . \
             --build-dir build/release/sdk-build
       - uses: actions/upload-artifact@v7.0.2
-        if: always()
+        if: always() && runner.os != 'Windows'
         with:
           name: quixote-sdk-${{ matrix.platform }}
           path: |
@@ -164,17 +196,36 @@ jobs:
             --sdist build/release/source/*.tar.gz \
             --output-dir build/release/candidates/macos "${args[@]}" \
             2>&1 | tee build/release/candidates/macos/build.log
+      - name: Build and test Windows candidates
+        if: runner.os == 'Windows'
+        run: |
+          clang-cl --version
+          uv run --no-sync pytest tests/tools/test_windows_wheels.py tests/tools/test_loaded_libraries.py -q
+          uv python install --no-bin 3.11.17 3.12.15 3.13.16 3.14.8
+          args=()
+          for version in 3.11.17 3.12.15 3.13.16 3.14.8; do
+            args+=(--python "$(uv python find --managed-python "$version")")
+          done
+          mkdir -p build/release/candidates/windows
+          uv run --no-sync python scripts/build_wheels.py \
+            --sdist build/release/source/*.tar.gz \
+            --output-dir build/release/candidates/windows "${args[@]}" \
+            2>&1 | tee build/release/candidates/windows/build.log
       - name: Run the ADBC validation suite against a candidate wheel's driver
         env:
           PLATFORM: ${{ matrix.platform }}
+          PYTHONUTF8: "1"
         run: |
           wheel=$(find "build/release/candidates/$PLATFORM" -name '*.whl' | sort | head -1)
           test -n "$wheel"
           mkdir -p build/release/validation/driver
           uv run --no-sync python -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
             "$wheel" build/release/validation/driver
-          driver=$(find "$PWD/build/release/validation/driver" -name 'libquixote_adbc.*' | head -1)
+          driver=$(find "$PWD/build/release/validation/driver" \( -name 'libquixote_adbc.*' -o -name 'quixote_adbc.dll' \) | head -1)
           test -n "$driver"
+          if [ "$PLATFORM" = "windows" ]; then
+            driver=$(cygpath -w "$driver")
+          fi
           uv sync --project validation --locked --python 3.14.4
           cd validation
           QUIXOTE_ADBC_DRIVER="$driver" uv run --no-sync pytest -q -rfEsxX \
@@ -188,7 +239,7 @@ jobs:
           retention-days: 7
       - name: Compiler cache statistics
         if: always()
-        run: prefix/ccache/ccache --show-stats
+        run: prefix/ccache/ccache --show-stats || true
       - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:

@@ -41,7 +41,10 @@ endif()
 if(WIN32)
   # windows.h otherwise defines min/max macros and much of the API surface. The
   # runtime would also flag standard C functions such as strerror as unsafe.
-  add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+  # Disabling constexpr std::mutex keeps wheels built with newer MSVC headers
+  # compatible with older msvcp140.dll runtimes on user machines.
+  add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS
+    _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)
   # Keep __int128 members of standard-library types 16-byte aligned (see the header).
   add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/FI${CMAKE_CURRENT_SOURCE_DIR}/cmake/msvc_int128_packing.h>")
   # /EHsc lets the compiler assume extern "C" functions never throw; GCC and Clang

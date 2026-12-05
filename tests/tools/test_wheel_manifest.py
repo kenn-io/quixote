@@ -102,9 +102,10 @@ def test_retirement_replaces_a_read_only_container_receipt(capture_case, manifes
     assert wheel.is_file()
 
 
-def wheel_junit(macos):
+def wheel_junit(platform):
     cases = '<testcase classname="test_query" name="test_collect"/>'
-    if macos:
+    skipped = 0
+    if platform in {"darwin", "windows"}:
         cases += (
             '<testcase classname="test_paths" name="test_pathlike_surrogateescaped_filename">'
             '<skipped message="Linux filesystem byte-name support"/></testcase>'
@@ -114,21 +115,69 @@ def wheel_junit(macos):
                 f'<testcase classname="test_parquet" name="test_grouped_semi_join_reads_shared_columns_once[{workers}]">'
                 '<skipped message="Linux read accounting"/></testcase>'
             )
-    skipped = 3 if macos else 0
+        skipped += 3
+    if platform == "windows":
+        cases += (
+            '<testcase classname="test_parquet" name="test_grouped_semi_join_reads_each_file_projection[True]">'
+            '<skipped message="os.replace cannot replace a file another handle has open on Windows"/></testcase>'
+            '<testcase classname="test_parquet" name="test_multi_file_descriptor_lifetime">'
+            '<skipped message="requires a file descriptor directory"/></testcase>'
+        )
+        skipped += 2
+        for contexts in (1, 4):
+            for cancel_first in (False, True):
+                for operation in ("collect", "next", "sink"):
+                    cases += (
+                        f'<testcase classname="test_cancellation" '
+                        f'name="test_sigint_while_python_producer_needs_gil[{contexts}-{cancel_first}-{operation}]">'
+                        '<skipped message="sends SIGINT and polls pipes with select(), which are POSIX-only"/></testcase>'
+                    )
+                    skipped += 1
     return (f'<testsuites><testsuite tests="{1 + skipped}" errors="0" failures="0" skipped="{skipped}">'
             f'{cases}</testsuite></testsuites>').encode()
 
 
-@pytest.mark.parametrize(("macos", "original", "substitution"), [
-    (True, b"_once[4]", b"_once[1]"),
-    (True, b"Linux read accounting", b"failed to load fixture"),
-    (False, b'test_collect"/>', b'test_collect"><skipped/></testcase>'),
+@pytest.mark.parametrize(("platform", "original", "substitution"), [
+    ("darwin", b"_once[4]", b"_once[1]"),
+    ("darwin", b"Linux read accounting", b"failed to load fixture"),
+    ("windows", b"requires a file descriptor directory", b"unexpected failure"),
+    ("linux", b'test_collect"/>', b'test_collect"><skipped/></testcase>'),
 ])
-def test_wheel_checks_reject_unexpected_skips(manifest_tool, tmp_path, macos, original, substitution):
+def test_wheel_checks_reject_unexpected_skips(manifest_tool, tmp_path, platform, original, substitution):
     path = tmp_path / "checks.xml"
-    path.write_bytes(wheel_junit(macos).replace(original, substitution))
+    path.write_bytes(wheel_junit(platform).replace(original, substitution))
     with pytest.raises(ValueError, match="unexpected JUnit skips"):
-        manifest_tool.validate_checks(path, macos=macos)
+        manifest_tool.validate_checks(path, platform=platform)
+
+
+def test_windows_pyd_images_retire_against_canonical_wheel(candidates, manifest_tool, tmp_path):
+    _, wheels = candidates
+    source = next(wheels.glob("*cp311*win_amd64.whl"))
+    host = tmp_path / "host"
+    host.mkdir()
+    wheel = host / source.name
+    shutil.copy2(source, wheel)
+    with zipfile.ZipFile(wheel) as archive:
+        payload = archive.read("quixote/_native.cp311-win_amd64.pyd")
+    module = tmp_path / "_native.cp311-win_amd64.pyd"
+    module.write_bytes(payload)
+    build = tmp_path / "build"
+    (build / "CMakeFiles").mkdir(parents=True)
+    (build / "CMakeCache.txt").write_bytes(b"CMAKE_CXX_COMPILER:FILEPATH=clang-cl\n")
+    (build / "build.ninja").write_bytes(b"build _native.pyd: LINK native.obj\n")
+    (build / "CMakeFiles/rules.ninja").write_bytes(b"rule LINK\n")
+    checks = tmp_path / "checks.xml"
+    checks.write_bytes(wheel_junit("windows"))
+    built = manifest_tool.capture_artifacts(host / "evidence", wheel, build, outcome="built")
+    directory = manifest_tool.capture_artifacts(host / "evidence", wheel, build, outcome="running")
+    manifest_tool.capture_artifacts(host / "evidence", wheel, build, outcome="passed",
+                                    module_path=module, checks_path=checks)
+    manifest_tool.retire_images(host)
+    assert wheel.is_file()
+    assert not (directory / wheel.name).exists()
+    assert not (directory / module.name).exists()
+    assert not (built / wheel.name).exists()
+    assert json.loads((built / "artifact.json").read_text())["canonical_module"]["member"] == "quixote/_native.cp311-win_amd64.pyd"
 
 
 @pytest.fixture
@@ -151,16 +200,27 @@ def candidates(tmp_path, request):
     wheels = tmp_path / "wheels"
     wheels.mkdir()
     records = []
-    for platform in ["manylinux_2_28_x86_64", "macosx_15_0_arm64"]:
+    for platform in ["manylinux_2_28_x86_64", "macosx_15_0_arm64", "win_amd64"]:
+        platform_os = (
+            "darwin" if platform.startswith("macosx")
+            else "windows" if platform.startswith("win_")
+            else "linux"
+        )
+        skipped_count = {"linux": 0, "darwin": 3, "windows": 17}[platform_os]
         for minor in range(11, 15):
             abi = f"cp3{minor}"
             payload = f"native fixture {platform} {abi}".encode()
             wheel = wheels / f"quixote_engine-0.1.0a1-{abi}-{abi}-{platform}.whl"
+            module_name = f"_native.{abi}-win_amd64.pyd" if platform_os == "windows" else "_native.so"
+            driver = (
+                "libquixote_adbc.dylib" if platform_os == "darwin"
+                else "quixote_adbc.dll" if platform_os == "windows"
+                else "libquixote_adbc.so"
+            )
             with zipfile.ZipFile(wheel, "w") as archive:
-                archive.writestr("quixote/_native.so", payload)
+                archive.writestr(f"quixote/{module_name}", payload)
                 archive.writestr("quixote/__init__.pyi", "class Query: ...")
                 archive.writestr("quixote/py.typed", "")
-                driver = "libquixote_adbc.dylib" if platform.startswith("macosx") else "libquixote_adbc.so"
                 archive.writestr("quixote/" + driver, "fixture driver")
                 for name in ["adbc-LICENSE.txt", "adbc-NOTICE.txt", "arrow-LICENSE.txt", "arrow-NOTICE.txt",
                              "nanoarrow-LICENSE.txt", "nanoarrow-NOTICE.txt",
@@ -174,28 +234,28 @@ def candidates(tmp_path, request):
                 archive.writestr(prefix + "WHEEL", f"Wheel-Version: 1.0\nTag: {abi}-{abi}-{platform}\n")
                 for name in ["LICENSE", "NOTICE"]:
                     archive.writestr(prefix + "licenses/" + name, "fixture notice")
-            directory = wheels / "evidence" / f"{abi}-{'darwin' if platform.startswith('macosx') else 'linux'}"
+            directory = wheels / "evidence" / f"{abi}-{platform_os}"
             directory.mkdir(parents=True)
             reports = {
                 "CMakeCache.txt": b"CMAKE_CXX_FLAGS:STRING=-O3\n",
                 "build.ninja": b"build _native.so: LINK native.o\n",
                 "rules.ninja": b"rule LINK\n",
-                "checks.xml": wheel_junit(platform.startswith("macosx")),
+                "checks.xml": wheel_junit(platform_os),
             }
             for name, data in reports.items():
                 (directory / name).write_bytes(data)
             (directory / "artifact.json").write_text(json.dumps(dict(
                 outcome="passed", wheel=dict(name=wheel.name, sha256=hashlib.sha256(wheel.read_bytes()).hexdigest()),
-                module=dict(name="_native.so", sha256=hashlib.sha256(payload).hexdigest()),
+                module=dict(name=module_name, sha256=hashlib.sha256(payload).hexdigest()),
                 reports={name: hashlib.sha256(data).hexdigest() for name, data in reports.items()})))
             records.append(dict(version="0.1.0a1", python=f"3.{minor}.0 fixture",
                                 module_sha256=hashlib.sha256(payload).hexdigest(),
-                                checks=dict(tests=4 if platform.startswith("macosx") else 1, errors=0, failures=0,
-                                            skipped=3 if platform.startswith("macosx") else 0)))
+                                checks=dict(tests=1 + skipped_count, errors=0, failures=0,
+                                            skipped=skipped_count)))
     source_record = "QUIXOTE_WHEEL_SOURCE " + json.dumps(dict(
         name=source.name, sha256=hashlib.sha256(source.read_bytes()).hexdigest()))
     (wheels / "build.log").write_text("\n".join([
-        source_record, source_record,
+        source_record, source_record, source_record,
         *["QUIXOTE_WHEEL_INTEROP_OK " + json.dumps(row) for row in records], "",
     ]))
     return source, wheels
@@ -210,7 +270,10 @@ def test_manifest_connects_all_cells_to_source_and_tested_bytes(candidates, tmp_
     output = tmp_path / "manifest.json"
     module.write_manifest(source, wheels, output)
     result = json.loads(output.read_text())
-    assert len(result["cells"]) == 8
+    assert len(result["cells"]) == 12
+    assert {cell["platform"] for cell in result["cells"]} == {
+        "manylinux_2_28_x86_64", "macosx_15_0_arm64", "win_amd64",
+    }
     assert result["source"]["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
 
 

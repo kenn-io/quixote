@@ -48,18 +48,27 @@ def main():
         assert all(util.find_spec(name) is None for name in ["pyarrow", "polars"])
         python = ["uv", "run", "--no-project", "--python", sys.executable, "python", "-I"]
         run(*python, ROOT / "tests/python/standalone_parquet.py", ROOT / "tests/consumer/numeric.parquet")
-        forbidden = ("libarrow", "libparquet", "libthrift", "libzstd", "libsnappy", "liblz4", "libtbb", "libboost")
         dependencies = set(loaded()) - baseline_libraries
-        assert not any(Path(path).name.startswith(forbidden) for path in dependencies), dependencies
+        if sys.platform == "win32":
+            forbidden = ("arrow", "parquet", "thrift", "zstd", "snappy", "lz4", "tbb", "boost",
+                         "libarrow", "libparquet", "libthrift", "libzstd", "libsnappy", "liblz4",
+                         "libtbb", "libboost")
+            assert not any(Path(path).name.lower().startswith(forbidden) for path in dependencies), dependencies
+        else:
+            forbidden = ("libarrow", "libparquet", "libthrift", "libzstd", "libsnappy", "liblz4", "libtbb", "libboost")
+            assert not any(Path(path).name.startswith(forbidden) for path in dependencies), dependencies
         print("QUIXOTE_WHEEL_BARE_OK", flush=True)
 
         run("uv", "export", "--project", ROOT, "--frozen", "--only-group", "wheel-test",
             "--no-emit-project", "--output-file", "requirements.txt")
         run("uv", "pip", "install", "--python", sys.executable, "--require-hashes", "-r", "requirements.txt")
         run(*python, ROOT / "scripts/workspace.py", "check", "--root", ROOT)
+        ninja = shutil.which("ninja") or str(
+            Path(sys.executable).parent / ("ninja.exe" if sys.platform == "win32" else "ninja")
+        )
         run("cmake", "-S", ROOT, "-B", build, "-DBUILD_TESTING=ON",
-            f"-DPython_EXECUTABLE={sys.executable}",
-            f"-DCMAKE_MAKE_PROGRAM={shutil.which('ninja')}")
+            f"-DPython_EXECUTABLE={Path(sys.executable).as_posix()}",
+            f"-DCMAKE_MAKE_PROGRAM={Path(ninja).as_posix()}")
         run("cmake", "--build", build, "--target", "_quixote_test", "-j4")
         shutil.copytree(ROOT / "tests/python", "tests/python")
         shutil.copytree(ROOT / "tests/fixtures", "tests/fixtures")
@@ -69,13 +78,22 @@ def main():
         run(*python, ROOT / "examples/getting_started.py")
         run(*python, ROOT / "examples/parquet_roundtrip.py")
         run(*python, ROOT / "examples/sql.py")
-        counts = manifest["validate_checks"]("checks.xml", macos=sys.platform == "darwin")
+        platform_name = {"linux": "linux", "darwin": "darwin", "win32": "windows"}[sys.platform]
+        counts = manifest["validate_checks"]("checks.xml", platform=platform_name)
         import pyarrow
         import pyarrow.parquet
-        paths = {str(Path(path).resolve()) for path in loaded()
-                 if Path(path).name.startswith(("libarrow.", "libparquet."))}
-        expected = Path(pyarrow.__file__).resolve().parent
-        assert len(paths) == 2 and all(Path(path).parent == expected for path in paths), paths
+        if sys.platform == "win32":
+            paths = {str(Path(path).resolve()) for path in loaded()
+                     if Path(path).name.lower() in {"arrow.dll", "parquet.dll"}}
+            expected = os.path.normcase(str(Path(pyarrow.__file__).resolve().parent))
+            assert len(paths) == 2 and all(
+                os.path.normcase(str(Path(path).parent)) == expected for path in paths
+            ), paths
+        else:
+            paths = {str(Path(path).resolve()) for path in loaded()
+                     if Path(path).name.startswith(("libarrow.", "libparquet."))}
+            expected = Path(pyarrow.__file__).resolve().parent
+            assert len(paths) == 2 and all(Path(path).parent == expected for path in paths), paths
         result = dict(python=sys.version, version=qe.__version__, origins=[str(p) for p in origins],
                       module_sha256=hashlib.sha256(origins[1].read_bytes()).hexdigest(),
                       checks=counts, arrow_libraries=sorted(paths),

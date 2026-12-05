@@ -1,4 +1,4 @@
-"""Validate the eight repaired candidates and their source/execution identities."""
+"""Validate the twelve repaired candidates and their source/execution identities."""
 import argparse
 from email.parser import BytesParser
 import hashlib
@@ -11,6 +11,10 @@ import tomllib
 import xml.etree.ElementTree as ET
 import zipfile
 
+EXPECTED_ABIS = tuple(f"cp3{minor}" for minor in range(11, 15))
+EXPECTED_PLATFORMS = ("manylinux_2_28_x86_64", "macosx_15_0_arm64", "win_amd64")
+EXPECTED_CELLS = tuple((abi, platform) for platform in EXPECTED_PLATFORMS for abi in EXPECTED_ABIS)
+
 
 def require(condition, message):
     if not condition:
@@ -21,10 +25,21 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def wheel_platform_os(wheel_name):
+    if "macosx" in wheel_name:
+        return "darwin"
+    if "win_" in wheel_name:
+        return "windows"
+    return "linux"
+
+
+def native_module_suffix(wheel_name):
+    return ".pyd" if wheel_platform_os(wheel_name) == "windows" else ".so"
+
+
 def artifact_directory(root, wheel):
     abi = wheel.name.split("-")[-3]
-    platform = "darwin" if "macosx" in wheel.name else "linux"
-    return root / f"{abi}-{platform}"
+    return root / f"{abi}-{wheel_platform_os(wheel.name)}"
 
 
 def capture_artifacts(root, wheel, build, *, outcome, module_path=None,
@@ -69,15 +84,39 @@ MACOS_SKIPS = {
     ("test_parquet", "test_grouped_semi_join_reads_shared_columns_once[4]", "Linux read accounting"),
 }
 
+WINDOWS_SKIPS = MACOS_SKIPS | {
+    ("test_parquet", "test_grouped_semi_join_reads_each_file_projection[True]",
+     "os.replace cannot replace a file another handle has open on Windows"),
+    ("test_parquet", "test_multi_file_descriptor_lifetime",
+     "requires a file descriptor directory"),
+    *(
+        ("test_cancellation",
+         f"test_sigint_while_python_producer_needs_gil[{contexts}-{cancel_first}-{operation}]",
+         "sends SIGINT and polls pipes with select(), which are POSIX-only")
+        for contexts in (1, 4)
+        for cancel_first in (False, True)
+        for operation in ("collect", "next", "sink")
+    ),
+}
 
-def validate_checks(path, *, macos):
+EXPECTED_SKIPS = {
+    "linux": set(),
+    "darwin": MACOS_SKIPS,
+    "windows": WINDOWS_SKIPS,
+}
+
+
+def validate_checks(path, *, platform=None, macos=None):
+    if platform is None:
+        platform = "darwin" if macos else "linux"
+    require(platform in EXPECTED_SKIPS, f"unsupported platform: {platform}")
     suites = ET.parse(path).getroot().findall("testsuite")
     require(len(suites) == 1, "expected one JUnit suite")
     suite, = suites
     counts = {key: int(suite.attrib[key]) for key in ["tests", "errors", "failures", "skipped"]}
     skips = [(case.get("classname", "").rsplit(".", 1)[-1], case.get("name"), skip.get("message"))
              for case in suite.findall("testcase") for skip in case.findall("skipped")]
-    expected = MACOS_SKIPS if macos else set()
+    expected = EXPECTED_SKIPS[platform]
     require(counts["failures"] == counts["errors"] == 0 and counts["tests"] > counts["skipped"],
             "JUnit contains failed checks or no passing tests")
     require(counts["skipped"] == len(skips) == len(expected) and set(skips) == expected,
@@ -98,7 +137,7 @@ def validate_artifacts(wheel, module_name, module_hash):
     for name, expected in record["reports"].items():
         require((directory / name).is_file() and digest(directory / name) == expected,
                 f"wheel report differs: {name}")
-    counts = validate_checks(directory / "checks.xml", macos="macosx" in wheel.name)
+    counts = validate_checks(directory / "checks.xml", platform=wheel_platform_os(wheel.name))
     return directory, record, counts
 
 
@@ -116,8 +155,9 @@ def retire_images(output):
         wheel = output / name
         require(wheel.is_file() and digest(wheel) == record["wheel"]["sha256"],
                 "canonical wheel differs")
+        suffix = native_module_suffix(wheel.name)
         with zipfile.ZipFile(wheel) as archive:
-            native, = [n for n in archive.namelist() if n.startswith("quixote/_native.") and n.endswith(".so")]
+            native, = [n for n in archive.namelist() if n.startswith("quixote/_native.") and n.endswith(suffix)]
             module_hash = hashlib.sha256(archive.read(native)).hexdigest()
         directory, record, _ = validate_artifacts(wheel, Path(native).name, module_hash)
         tested[directory.name] = (wheel, module_hash)
@@ -136,8 +176,9 @@ def retire_images(output):
         image = path.parent / record["wheel"]["name"]
         require(image.parent == path.parent and image.is_file()
                 and digest(image) == record["wheel"]["sha256"], "built wheel differs")
+        suffix = native_module_suffix(image.name)
         with zipfile.ZipFile(image) as archive:
-            native, = [n for n in archive.namelist() if n.startswith("quixote/_native.") and n.endswith(".so")]
+            native, = [n for n in archive.namelist() if n.startswith("quixote/_native.") and n.endswith(suffix)]
             raw_hash = hashlib.sha256(archive.read(native)).hexdigest()
         if raw_hash == expected_hash:
             record["canonical_module"] = dict(wheel=canonical.name, member=native, sha256=raw_hash)
@@ -158,10 +199,9 @@ def write_manifest(source, artifacts, output):
         metadata, = [m for m in archive.getmembers() if Path(m.name).parts[1:] == ("pyproject.toml",)]
         project = tomllib.loads(archive.extractfile(metadata).read().decode())["project"]
     version = Version(project["version"])
-    expected = {(f"cp3{minor}", platform) for minor in range(11, 15)
-                for platform in ("manylinux_2_28_x86_64", "macosx_15_0_arm64")}
+    expected = set(EXPECTED_CELLS)
     wheels = sorted(p for p in artifacts.rglob("*.whl") if "evidence" not in p.relative_to(artifacts).parts)
-    require(len(wheels) == len(expected), "expected exactly eight wheels")
+    require(len(wheels) == len(expected), f"expected exactly {len(expected)} wheels")
     sources, receipts = [], []
     for log in sorted(artifacts.rglob("*.log")):
         for line in log.read_text().splitlines():
@@ -169,10 +209,11 @@ def write_manifest(source, artifacts, output):
                 sources.append(json.loads(line.split(" ", 1)[1]))
             elif line.startswith("QUIXOTE_WHEEL_INTEROP_OK "):
                 receipts.append(json.loads(line.split(" ", 1)[1]))
-    require(len(sources) == 2 and all(row == dict(name=source.name, sha256=source_hash)
-                                     for row in sources), "source identities do not match")
+    require(len(sources) == len(EXPECTED_PLATFORMS) and all(row == dict(name=source.name, sha256=source_hash)
+                                                            for row in sources), "source identities do not match")
     by_hash = {row["module_sha256"]: row for row in receipts}
-    require(len(receipts) == len(by_hash) == 8, "expected eight distinct execution receipts")
+    require(len(receipts) == len(by_hash) == len(EXPECTED_CELLS),
+            f"expected {len(EXPECTED_CELLS)} distinct execution receipts")
     cells = []
     for wheel in wheels:
         name, wheel_version, _, tags = parse_wheel_filename(wheel.name)
@@ -186,9 +227,10 @@ def write_manifest(source, artifacts, output):
         require(all(tag.interpreter == tag.abi == abi for tag in tags), "unexpected interpreter ABI")
         allowed = {platform} | ({"manylinux_2_27_x86_64"} if platform.startswith("manylinux") else set())
         require(all(tag.platform in allowed for tag in tags), "unexpected platform tag")
+        suffix = ".pyd" if platform.startswith("win_") else ".so"
         with zipfile.ZipFile(wheel) as archive:
             names = archive.namelist()
-            native = [name for name in names if name.startswith("quixote/_native.") and name.endswith(".so")]
+            native = [name for name in names if name.startswith("quixote/_native.") and name.endswith(suffix)]
             require(len(native) == 1, "expected exactly one native engine module")
             module_hash = hashlib.sha256(archive.read(native[0])).hexdigest()
             require(module_hash in by_hash, "wheel payload does not match an execution receipt")
@@ -204,16 +246,21 @@ def write_manifest(source, artifacts, output):
                     and Version(metadata["Version"]) == version
                     and metadata["Requires-Python"] == project["requires-python"]
                     and not metadata.get_all("Requires-Dist"), "wheel metadata mismatch")
-            wheel_info = BytesParser().parsebytes(archive.read(str(Path(info).parent / "WHEEL")))
+            wheel_info = BytesParser().parsebytes(archive.read((Path(info).parent / "WHEEL").as_posix()))
             require(set(wheel_info.get_all("Tag", [])) == {str(tag) for tag in tags},
                     "filename and WHEEL tags disagree")
-            driver = "libquixote_adbc.dylib" if platform.startswith("macosx") else "libquixote_adbc.so"
+            if platform.startswith("macosx"):
+                driver = "libquixote_adbc.dylib"
+            elif platform.startswith("win_"):
+                driver = "quixote_adbc.dll"
+            else:
+                driver = "libquixote_adbc.so"
             required = {"quixote/__init__.pyi", "quixote/py.typed", "quixote/" + driver}
             required.update("quixote/licenses/" + name for name in [
                 "adbc-LICENSE.txt", "adbc-NOTICE.txt", "arrow-LICENSE.txt",
                 "arrow-NOTICE.txt", "nanoarrow-LICENSE.txt", "nanoarrow-NOTICE.txt", "nanobind.txt",
                 "thrift-LICENSE.txt", "thrift-NOTICE.txt", "unicode-LICENSE.txt", "zstd-LICENSE.txt"])
-            required.update(str(Path(info).parent / "licenses" / name) for name in ["LICENSE", "NOTICE"])
+            required.update((Path(info).parent / "licenses" / name).as_posix() for name in ["LICENSE", "NOTICE"])
             require(required <= set(names), "wheel is missing stubs/notices")
         cells.append(dict(abi=abi, platform=platform, wheel=wheel.name,
                           sha256=hashlib.sha256(wheel.read_bytes()).hexdigest(),

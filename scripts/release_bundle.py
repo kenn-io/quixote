@@ -40,9 +40,10 @@ def build_bundle(artifacts, output, *, revision, run_url):
     with tempfile.TemporaryDirectory(prefix=".quixote-candidate-", dir=output.parent) as temporary:
         staged = Path(temporary) / "candidate"
         staged.mkdir()
-        for platform in ("linux", "macos"):
+        for platform in ("linux", "macos", "windows"):
             shutil.copytree(artifacts / f"quixote-wheels-{platform}" / platform,
                             staged / "wheels" / platform)
+        for platform in ("linux", "macos"):
             sdk = artifacts / f"quixote-sdk-{platform}"
             qualified = sdk / "sdk-qualified"
             for name in ("dev", "parquet", "consumer-core", "consumer-parquet",

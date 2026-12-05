@@ -4,7 +4,7 @@ Install `quixote-engine` in its own virtual environment and import it as `quixot
 
 ## Python wheel
 
-Prebuilt wheels cover CPython 3.11 through 3.14 on Linux x86-64 (`manylinux_2_28`) and Apple Silicon with macOS 15 or later. The wheel has no Python dependencies. Add `pyarrow` to run the examples, which pass PyArrow batches and tables.
+Prebuilt wheels cover CPython 3.11 through 3.14 on Linux x86-64 (`manylinux_2_28`), Apple Silicon with macOS 15 or later, and Windows x86-64. The wheel has no Python dependencies. Add `pyarrow` to run the examples, which pass PyArrow batches and tables.
 
 === "uv"
 

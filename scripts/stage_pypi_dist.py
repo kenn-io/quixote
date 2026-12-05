@@ -4,10 +4,21 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import shutil
 import sys
+
+
+def _expected_cells() -> set[tuple[str, str]]:
+    manifest_path = Path(__file__).resolve().with_name("wheel_manifest.py")
+    spec = importlib.util.spec_from_file_location("_quixote_wheel_manifest", manifest_path)
+    if spec is None or spec.loader is None:
+        raise ValueError(f"unable to load wheel manifest module: {manifest_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return set(module.EXPECTED_CELLS)
 
 
 def sha256_file(path: Path) -> str:
@@ -78,12 +89,20 @@ def stage_pypi_dist(
         raise ValueError(f"source archive missing or hash mismatch: {source_info['name']}")
 
     cells = manifest.get("cells") or []
-    if len(cells) != 8:
-        raise ValueError(f"expected 8 wheels in wheel-manifest.json, found {len(cells)}")
+    expected_cells = _expected_cells()
+    if len(cells) != len(expected_cells):
+        raise ValueError(
+            f"expected {len(expected_cells)} wheels in wheel-manifest.json, found {len(cells)}"
+        )
 
     wheel_paths: list[Path] = []
     seen_wheels: set[str] = set()
+    seen_cells: set[tuple[str, str]] = set()
     for cell in cells:
+        pair = (cell["abi"], cell["platform"])
+        if pair not in expected_cells or pair in seen_cells:
+            raise ValueError(f"unexpected or duplicate cell in manifest: {pair}")
+        seen_cells.add(pair)
         wheel_name = cell["wheel"]
         if wheel_name in seen_wheels:
             raise ValueError(f"duplicate wheel in manifest: {wheel_name}")
@@ -99,6 +118,8 @@ def stage_pypi_dist(
         if sha256_file(wheel_path) != cell["sha256"]:
             raise ValueError(f"wheel hash mismatch: {wheel_name}")
         wheel_paths.append(wheel_path)
+    if seen_cells != expected_cells:
+        raise ValueError(f"missing wheel cells in manifest: {sorted(expected_cells - seen_cells)}")
 
     output.mkdir(parents=True, exist_ok=False)
     staged: list[Path] = []

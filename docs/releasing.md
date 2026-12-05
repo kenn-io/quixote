@@ -1,7 +1,7 @@
 # Alpha release preparation
 
-The release deliverable is one source distribution, eight tested wheels, relocated
-C++ SDKs and a user guide built from that source. The current development version
+The release deliverable is one source distribution, twelve tested wheels, relocated
+Linux and macOS C++ SDKs, and a user guide built from that source. The current development version
 is not the final alpha. Candidate generation does not authorize publication.
 The current local candidate is described in [0.1.0a1 notes](releases/0.1.0a1.md).
 See [the roadmap](roadmap.md) for the remaining work and
@@ -19,7 +19,7 @@ Before freezing an alpha, record these decisions in its release receipt:
 | CMake version | Numeric release base agrees with Python (`0.1.0` for that alpha) |
 | Source identity | Source archive filename and SHA256; Git revision and any patch identity |
 | Toolchain | Compiler, standard library, SDK, CMake/Ninja, uv, lockfile and build flags |
-| Platforms | CPython 3.11–3.14; Linux x86-64 manylinux 2.28; macOS arm64 target 15 |
+| Platforms | CPython 3.11–3.14; Linux x86-64 manylinux 2.28; macOS arm64 target 15; Windows x86-64 |
 | Actual execution | Name the OS/runtime used; a deployment target is not an OS execution result |
 
 Do not change identity after qualification and keep using the old receipts.
@@ -79,7 +79,7 @@ artifact metadata; do not hand-edit wheel filenames or deployment tags.
    ```
 
    Replace the placeholders with the producer's actual run and revision. Reuse
-   the same command locally and in CI. It validates all eight wheels against the
+   the same command locally and in CI. It validates all twelve wheels against the
    source and execution receipts, verifies native capsules and installed SDK
    inventories, and preserves SDKs, guide, runnable examples, notices and checksums.
    Existing output is never replaced; failed assembly leaves no candidate directory. Preserve failed
@@ -144,21 +144,29 @@ release note describing supported numeric operations and the experimental API.
 Do not claim SQL, joins, sorting, spilling, arbitrary Parquet schemas or all
 TPC-H plans. Identify any missing gate explicitly.
 
-## Eventual PyPI publication
+## PyPI Trusted Publishing
 
-No publishing job or account configuration is enabled. After the candidate is
-reviewed and publication authorized, use PyPI Trusted Publishing instead of a
-long-lived upload token. For a new distribution, the maintainer can register a
-pending publisher with the chosen project name, repository owner/name and exact
-publishing workflow filename. An optional GitHub environment can require a
-maintainer's approval. A pending publisher does **not** reserve the project name.
-See PyPI's [new-project instructions](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
+`.github/workflows/publish.yml` publishes the verified sdist and twelve wheels
+from the `quixote-alpha-candidate` bundle via PyPI OIDC Trusted Publishing
+(`id-token: write`) in the `pypi` GitHub environment. Before cutting the first
+release, a maintainer registers a pending publisher on PyPI with:
+
+- PyPI project name: `quixote-engine`
+- Owner: `kenn-io`
+- Repository name: `quixote`
+- Workflow name: `publish.yml`
+- Environment name: `pypi`
+
+A pending publisher does **not** reserve the project name. See PyPI's
+[new-project instructions](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
 and [publisher fields](https://docs.pypi.org/trusted-publishers/adding-a-publisher/).
 
-Keep publication separate from candidate generation: the eventual upload job
-consumes the reviewed, checksum-verified artifacts rather than rebuilding them.
-Confirm project ownership, destination, release version and artifact inventory
-before enabling that job. Creating publishers/environments, changing repository
-visibility, tags, pushes and uploads require explicit authorization. After an
-actual publication, install from the destination in a clean uv environment and
-run the quickstart before announcing it as available.
+Keep publication separate from candidate generation: the upload job consumes the
+checksum-verified artifacts produced by `.github/workflows/wheels.yml` rather
+than rebuilding them, and `scripts/stage_pypi_dist.py` rejects tag, revision,
+manifest, or checksum mismatches before upload. Confirm project ownership,
+destination, release version and artifact inventory before tagging `v<version>`.
+Creating publishers/environments, changing repository visibility, tags, pushes
+and uploads require explicit authorization. After an actual publication, install
+from PyPI in a clean uv environment and run the quickstart before announcing it
+as available.

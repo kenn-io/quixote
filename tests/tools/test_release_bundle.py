@@ -21,14 +21,16 @@ def artifacts(candidates, tmp_path):
     (root / "quixote-source").mkdir(parents=True)
     shutil.move(source, root / "quixote-source" / source.name)
     lines = (wheels / "build.log").read_text().splitlines()
-    for platform in ("linux", "macos"):
+    platform_tags = {"linux": "manylinux", "macos": "macosx", "windows": "win_"}
+    platform_evidence = {"linux": "linux", "macos": "darwin", "windows": "windows"}
+    for platform in ("linux", "macos", "windows"):
         target = root / f"quixote-wheels-{platform}" / platform
         (target / "evidence").mkdir(parents=True)
-        for wheel in wheels.glob("*.whl"):
-            if ("macosx" in wheel.name) == (platform == "macos"):
+        for wheel in list(wheels.glob("*.whl")):
+            if platform_tags[platform] in wheel.name:
                 shutil.move(wheel, target / wheel.name)
-        suffix = "darwin" if platform == "macos" else "linux"
-        for record in (wheels / "evidence").glob(f"*-{suffix}"):
+        suffix = platform_evidence[platform]
+        for record in list((wheels / "evidence").glob(f"*-{suffix}")):
             shutil.move(record, target / "evidence" / record.name)
         modules = {json.loads(record.read_text())["module"]["sha256"]
                    for record in (target / "evidence").glob("*/artifact.json")}
@@ -85,6 +87,7 @@ def test_bundle_preserves_installed_payloads_and_records_all_bytes(artifacts, bu
                              run_url="https://github.com/example/quixote/actions/runs/123")
     assert len(list((output / "wheels/linux").glob("*.whl"))) == 4
     assert len(list((output / "wheels/macos").glob("*.whl"))) == 4
+    assert len(list((output / "wheels/windows").glob("*.whl"))) == 4
     assert (output / "sdk/linux/lib/libquixote_core.a").read_bytes() == b"linux"
     assert (output / "sdk/macos/lib/libquixote_core.a").read_bytes() == b"macos"
     assert (output / "docs/index.html").read_bytes() == b"<h1>Quixote</h1>"
@@ -107,10 +110,12 @@ def test_bundle_preserves_installed_payloads_and_records_all_bytes(artifacts, bu
     assert json.loads((output / "qualification.json").read_text()) == receipt
 
 
-@pytest.mark.parametrize("fault", ["wheel", "sdk", "capsule", "native-member", "empty-native", "guide"])
+@pytest.mark.parametrize("fault", ["wheel", "windows-wheel", "sdk", "capsule", "native-member", "empty-native", "guide"])
 def test_failed_input_leaves_no_candidate(artifacts, bundle_tool, tmp_path, fault):
     if fault == "wheel":
         next((artifacts / "quixote-wheels-linux/linux").glob("*.whl")).write_bytes(b"changed wheel")
+    elif fault == "windows-wheel":
+        next((artifacts / "quixote-wheels-windows/windows").glob("*.whl")).unlink()
     elif fault == "sdk":
         shutil.rmtree(artifacts / "quixote-sdk-macos/sdk-qualified/relocated-parquet")
     elif fault == "capsule":

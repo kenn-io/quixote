@@ -7,8 +7,8 @@ supplied files. The source archive includes the build configuration and lockfile
 Verify the files with `sha256sum --check SHA256SUMS` on Linux, or
 `shasum -a 256 --check SHA256SUMS` on macOS.
 
-Python wheels support regular CPython 3.11–3.14 on Linux x86-64 (manylinux 2.28)
-and Apple Silicon (macOS 15 Sequoia or newer). No compiler, Arrow C++ installation
+Python wheels support regular CPython 3.11–3.14 on Linux x86-64 (manylinux 2.28),
+Apple Silicon (macOS 15 Sequoia or newer), and Windows x86-64. No compiler, Arrow C++ installation
 or TBB library is needed for Python. C++ applications need a compatible compiler
 and standard library for the chosen SDK.
 
@@ -20,7 +20,7 @@ and platform; `--no-index` installs only the supplied package.
 ```sh
 uv venv .venv --python 3.14
 uv pip install --python .venv/bin/python --no-index \
-  --find-links wheels/linux --find-links wheels/macos quixote-engine
+  --find-links wheels/linux --find-links wheels/macos --find-links wheels/windows quixote-engine
 uv run --no-project --python .venv/bin/python python -I -c 'import quixote; print(quixote.__version__)'
 ```
 
