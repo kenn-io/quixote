@@ -56,6 +56,7 @@ def test_cancel_background_python_producer(settlement):
             assert pa.table(other.from_arrow(pa.record_batch({"x": [7]})).collect()).to_pydict() == {"x": [7]}
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="sends SIGINT and polls pipes with select(), which are POSIX-only")
 @pytest.mark.parametrize("operation", ["collect", "next", pytest.param("sink", marks=pytest.mark.skipif(
     not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires the optional Parquet component"))])
 @pytest.mark.parametrize("cancel_first", [False, True])

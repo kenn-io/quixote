@@ -5,8 +5,7 @@
 #include "quixote/query.h"
 #include <array>
 #include <bit>
-#include <sys/mman.h>
-#include <unistd.h>
+#include "test_platform.h"
 
 using namespace quixote;
 using namespace quixote::detail;

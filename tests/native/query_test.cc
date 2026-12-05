@@ -11,7 +11,7 @@
 #include <future>
 #include <thread>
 #include <unordered_set>
-#include <unistd.h>
+#include "test_platform.h"
 
 #include "array_fixture.h"
 #include "controlled_source.h"
@@ -240,8 +240,8 @@ void DecimalFloat32Limits() {
   // Nearest binary32 values for coefficient / 10 and coefficient / 10^38.
   struct Case { Int128 coefficient; uint32_t tenths, scale38; };
   const Case cases[] = {
-      {std::numeric_limits<Int128>::min(), 0xfd4ccccd, 0xbfd9c7dd},
-      {std::numeric_limits<Int128>::max(), 0x7d4ccccd, 0x3fd9c7dd},
+      {kInt128Min, 0xfd4ccccd, 0xbfd9c7dd},
+      {kInt128Max, 0x7d4ccccd, 0x3fd9c7dd},
       {-DecimalPower(38), 0xfcf0bdc2, 0xbf800000},
   };
   for (const auto& test : cases) {
@@ -1140,9 +1140,7 @@ void BooleanLogicAndCheckedErrors() {
 
 void StringFlushWriters() {
   using namespace quixote::detail;
-  char directory[] = "/tmp/quixote-string-flush-XXXXXX";
-  CHECK(mkdtemp(directory));
-  const auto path = std::filesystem::canonical(directory);
+  const auto path = MakeTestDirectory("quixote-string-flush");
   constexpr size_t limit = 256 << 20;
   const Schema schema{{{"k", Type::Utf8, false}}};
   auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), limit);

@@ -2,6 +2,7 @@
 // Allocation failures inside ADBC calls become status codes; nothing escapes the C ABI.
 #include <cstring>
 #include <iostream>
+#include <string>
 
 #include "failing_new.h"
 #include "quixote/adbc.h"

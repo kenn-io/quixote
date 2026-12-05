@@ -2,7 +2,7 @@
 /* ADBC 1.0/1.1 behavior of the statically linked driver, exercised from C11. */
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
-#include <pthread.h>
+#include "c_platform.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -580,17 +580,16 @@ static void ExplainAnalyzeIsOwnedByItsStatement(struct AdbcConnection* conn) {
   /* The statements share a connection, whose lock the running EXPLAIN holds;
      cancel takes no lock. Retry until the profiled query is running. */
   struct ExplainRun run = {&explain, ADBC_STATUS_OK, 0};
-  pthread_t thread;
-  CHECK(pthread_create(&thread, NULL, RunExplain, &run) == 0);
+  TestThread thread;
+  CHECK(TestThreadCreate(&thread, RunExplain, &run) == 0);
   int cancelled = 0;
   for (int i = 0; i < 60000 && !cancelled && !__atomic_load_n(&run.finished, __ATOMIC_ACQUIRE); ++i) {
     struct AdbcError error = ADBC_ERROR_INIT;
     cancelled = driver.StatementCancel(&explain, &error) == ADBC_STATUS_OK;
     if (error.release) error.release(&error);
-    const struct timespec pause = {0, 1000000};
-    nanosleep(&pause, NULL);
+    TestSleepMilliseconds(1);
   }
-  CHECK(pthread_join(thread, NULL) == 0);
+  CHECK(TestThreadJoin(&thread) == 0);
   CHECK(cancelled && run.status == ADBC_STATUS_CANCELLED);
   int64_t sum = 0;
   CHECK(ReadInt64Sum(&kept, &sum) == 3 && sum == 6);
@@ -986,20 +985,18 @@ static void InvalidUnalignedAndExtensionParams(struct AdbcConnection* conn) {
         "CREATE TABLE cancelled_ddl AS SELECT count(*) AS n FROM wide a, wide b, wide c",
         &ok_error));
     struct ExplainRun run = {&stmt, ADBC_STATUS_OK, 0};
-    pthread_t thread;
-    CHECK(pthread_create(&thread, NULL, RunExplain, &run) == 0);
+    TestThread thread;
+    CHECK(TestThreadCreate(&thread, RunExplain, &run) == 0);
     /* Let the fast first statement commit before cancelling the slow second statement. */
-    const struct timespec settle = {0, 50000000};
-    nanosleep(&settle, NULL);
+    TestSleepMilliseconds(50);
     int cancelled = 0;
     for (int i = 0; i < 60000 && !cancelled && !__atomic_load_n(&run.finished, __ATOMIC_ACQUIRE); ++i) {
       struct AdbcError error = ADBC_ERROR_INIT;
       cancelled = driver.StatementCancel(&stmt, &error) == ADBC_STATUS_OK;
       if (error.release) error.release(&error);
-      const struct timespec pause = {0, 1000000};
-      nanosleep(&pause, NULL);
+      TestSleepMilliseconds(1);
     }
-    CHECK(pthread_join(thread, NULL) == 0);
+    CHECK(TestThreadJoin(&thread) == 0);
     CHECK(cancelled && run.status == ADBC_STATUS_CANCELLED);
     int64_t sum = 0;
     CHECK(QueryInt64Sum(conn, "SELECT x FROM kept_ddl", &sum) == 1 && sum == 1);

@@ -31,7 +31,10 @@ def driver_path() -> str:
     """QUIXOTE_ADBC_DRIVER, or the driver from the dev build."""
     if path := os.environ.get("QUIXOTE_ADBC_DRIVER"):
         return path
-    name = "libquixote_adbc.dylib" if sys.platform == "darwin" else "libquixote_adbc.so"
+    if sys.platform == "win32":
+        name = "quixote_adbc.dll"
+    else:
+        name = "libquixote_adbc.dylib" if sys.platform == "darwin" else "libquixote_adbc.so"
     return str(Path(__file__).parents[2] / "build" / "dev" / name)
 
 

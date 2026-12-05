@@ -6,7 +6,7 @@
 #include <array>
 #include <cstdlib>
 #include <iostream>
-#include <unistd.h>
+#include "test_platform.h"
 
 using namespace quixote;
 using namespace quixote::detail;

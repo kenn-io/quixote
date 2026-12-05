@@ -1,5 +1,7 @@
 """Quixote's answers to the validation suite's per-driver questions."""
+import dataclasses
 import functools
+import os
 import re
 
 import adbc_driver_manager
@@ -41,6 +43,18 @@ class QuixoteQuirks(model.DriverQuirks):
     @property
     def queries_paths(self) -> tuple[Path]:
         return (Path(__file__).parent.parent / "queries",)
+
+    @property
+    def query_set(self) -> model.QuerySet:
+        # Upstream names queries with str(Path), which uses backslashes on Windows, but
+        # its test generators select queries by "/"-separated names.
+        queries = super().query_set
+        if os.sep == "/":
+            return queries
+        return model.QuerySet({
+            name.replace(os.sep, "/"): dataclasses.replace(query, name=query.name.replace(os.sep, "/"))
+            for name, query in queries.queries.items()
+        })
 
     def query_override(self, context: str, default: str) -> str:
         # temp is the secondary schema, and SQL resolves an unqualified name to a temporary

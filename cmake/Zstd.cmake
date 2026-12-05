@@ -4,8 +4,9 @@ file(GLOB quixote_zstd_sources CONFIGURE_DEPENDS
   "${quixote_zstd_root}/common/*.c"
   "${quixote_zstd_root}/compress/*.c"
   "${quixote_zstd_root}/decompress/*.c")
+# zstd's x86-64 assembly is ELF/Mach-O only; zstd also disables it on Windows.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
-   CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+   CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND NOT WIN32)
   # Use the selected C compiler driver for preprocessed assembly.
   set(CMAKE_ASM_COMPILER "${CMAKE_C_COMPILER}")
   enable_language(ASM)

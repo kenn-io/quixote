@@ -5,8 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
-#include <sys/mman.h>
-#include <unistd.h>
+#include "test_platform.h"
 
 using quixote::detail::FilterSumInt64;
 

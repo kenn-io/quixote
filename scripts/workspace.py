@@ -26,7 +26,8 @@ def allocated_bytes(directory):
             identity = (info.st_dev, info.st_ino)
             if stat.S_ISREG(info.st_mode) and identity not in seen:
                 seen.add(identity)
-                total += info.st_blocks * 512
+                # Windows reports no allocated blocks; the file size bounds them there.
+                total += info.st_blocks * 512 if hasattr(info, 'st_blocks') else info.st_size
     return total
 
 

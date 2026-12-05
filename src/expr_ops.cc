@@ -8,10 +8,7 @@
 #include <charconv>
 #include <cerrno>
 #include <cstdlib>
-#include <locale.h>
-#ifdef __APPLE__
-#include <xlocale.h>
-#endif
+#include "c_locale.h"
 
 namespace quixote::detail {
 namespace {
@@ -25,19 +22,14 @@ bool Failed(const Vector& v, size_t row) {
 // Arrow strings need not have a terminating NUL. Reuse budgeted storage for
 // the C parser and keep decimal punctuation independent of the process locale.
 bool ParseFloat32(std::string_view text, std::pmr::string& scratch, float& value) {
-  struct NumericLocale {
-    locale_t locale = newlocale(LC_NUMERIC_MASK, "C", nullptr);
-    ~NumericLocale() { if (locale) freelocale(locale); }
-  };
-  static const NumericLocale numeric;
-  if (!numeric.locale) throw std::bad_alloc();
+  const auto& numeric = CNumericLocale::Get();
   constexpr std::string_view spaces = " \t\n\r\v\f";
   const auto last = text.find_last_not_of(spaces);
   if (last == text.npos) return false;
   scratch.assign(text.substr(0, last + 1));
   char* end;
   errno = 0;
-  value = strtof_l(scratch.c_str(), &end, numeric.locale);
+  value = numeric.ToFloat(scratch.c_str(), &end);
   return end == scratch.data() + scratch.size() && !(errno == ERANGE && std::isinf(value));
 }
 

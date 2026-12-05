@@ -2,6 +2,7 @@
 #pragma once
 
 #include <exception>
+#include <memory>
 #include <string>
 
 #include "quixote/export.h"
@@ -18,11 +19,13 @@ class QUIXOTE_EXPORT EngineError : public std::exception {
   EngineError(ErrorCode code, std::string message);
   ~EngineError() noexcept override = default;
   ErrorCode code() const noexcept;
-  const char* what() const noexcept override { return message_.c_str(); }
+  const char* what() const noexcept override { return message_->c_str(); }
 
  private:
   ErrorCode code_;
-  std::string message_;
+  // Shared, so copying the error never allocates. MSVC's std::rethrow_exception
+  // throws a copy, which must not turn into std::bad_alloc under memory pressure.
+  std::shared_ptr<const std::string> message_;
 };
 
 }  // namespace quixote

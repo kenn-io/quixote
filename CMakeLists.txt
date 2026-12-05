@@ -33,6 +33,24 @@ option(QUIXOTE_TASK_TRACE "Build benchmark-only scheduler instrumentation" OFF)
 option(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING "Use Acero's batched SwissTable for grouped queries" OFF)
 mark_as_advanced(QUIXOTE_TASK_TRACE)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+# Portable-kernel tests turn off auto-vectorization; clang-cl takes Clang flags via /clang:.
+set(quixote_clang_no_vectorize -fno-vectorize -fno-slp-vectorize)
+if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+  set(quixote_clang_no_vectorize /clang:-fno-vectorize /clang:-fno-slp-vectorize)
+endif()
+if(WIN32)
+  # windows.h otherwise defines min/max macros and much of the API surface. The
+  # runtime would also flag standard C functions such as strerror as unsafe.
+  add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+  # Keep __int128 members of standard-library types 16-byte aligned (see the header).
+  add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/FI${CMAKE_CURRENT_SOURCE_DIR}/cmake/msvc_int128_packing.h>")
+  # /EHsc lets the compiler assume extern "C" functions never throw; GCC and Clang
+  # elsewhere make no such assumption.
+  string(REPLACE "/EHsc" "/EHs" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+  # Executables here are tests and tools. Give them Linux's 8 MiB main-thread stack:
+  # the SQL front end recurses about 1.5 MiB deep at its nesting limits.
+  string(APPEND CMAKE_EXE_LINKER_FLAGS " /STACK:8388608")
+endif()
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -60,6 +78,28 @@ add_library(Quixote::core ALIAS quixote_core)
 set_target_properties(quixote_core PROPERTIES EXPORT_NAME core)
 target_compile_features(quixote_core PUBLIC cxx_std_20)
 target_link_libraries(quixote_core PUBLIC Quixote::thread_pool Threads::Threads)
+if(WIN32)
+  # 128-bit integer division and conversions come from compiler-rt, which MSVC-style
+  # links do not add. The SDK installs a copy so MSVC-built programs can link core.
+  if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    message(FATAL_ERROR "Windows builds use clang-cl; MSVC has no 128-bit integer type")
+  endif()
+  set(quixote_builtins_target)
+  if(CMAKE_CXX_COMPILER_TARGET)
+    set(quixote_builtins_target "--target=${CMAKE_CXX_COMPILER_TARGET}")
+  endif()
+  execute_process(
+    COMMAND "${CMAKE_CXX_COMPILER}" ${quixote_builtins_target} /clang:--rtlib=compiler-rt
+      /clang:-print-libgcc-file-name
+    OUTPUT_VARIABLE quixote_builtins OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+  if(NOT EXISTS "${quixote_builtins}")
+    message(FATAL_ERROR "compiler-rt builtins not found at ${quixote_builtins}")
+  endif()
+  target_link_libraries(quixote_core PUBLIC "$<BUILD_INTERFACE:${quixote_builtins}>"
+    "$<INSTALL_INTERFACE:$<INSTALL_PREFIX>/${CMAKE_INSTALL_LIBDIR}/quixote_builtins.lib>")
+  install(FILES "${quixote_builtins}" DESTINATION ${CMAKE_INSTALL_LIBDIR} RENAME quixote_builtins.lib
+    COMPONENT Development)
+endif()
 target_include_directories(quixote_core
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
   PUBLIC
@@ -292,6 +332,8 @@ if(QUIXOTE_BUILD_ADBC)
   string(REGEX REPLACE "^([0-9]+\\.[0-9]+\\.[0-9]+)([a-z].*)$" "\\1-\\2" quixote_adbc_version
          "${quixote_python_version}")
   target_compile_definitions(quixote_adbc PRIVATE NANOARROW_DLL= QUIXOTE_ADBC_VERSION="${quixote_adbc_version}")
+  # adbc.h marks its functions dllimport on Windows; this archive defines them.
+  target_compile_definitions(quixote_adbc PUBLIC $<$<PLATFORM_ID:Windows>:ADBC_EXPORT=>)
   target_link_libraries(quixote_adbc PUBLIC Quixote::interchange)
   if(QUIXOTE_BUILD_PARQUET)
     target_link_libraries(quixote_adbc PUBLIC Quixote::parquet)
@@ -301,7 +343,11 @@ if(QUIXOTE_BUILD_ADBC)
   add_library(quixote_adbc_shared SHARED src/adbc/shared.cc)
   set_target_properties(quixote_adbc_shared PROPERTIES OUTPUT_NAME quixote_adbc)
   target_link_libraries(quixote_adbc_shared PRIVATE Quixote::adbc)
-  if(APPLE)
+  if(WIN32)
+    target_sources(quixote_adbc_shared PRIVATE src/adbc/exports.def)
+    # The driver's import library would otherwise take the static archive's name.
+    set_target_properties(quixote_adbc_shared PROPERTIES ARCHIVE_OUTPUT_NAME quixote_adbc_driver)
+  elseif(APPLE)
     target_link_options(quixote_adbc_shared PRIVATE
       "LINKER:-exported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/src/adbc/exports.txt")
   else()
@@ -309,12 +355,13 @@ if(QUIXOTE_BUILD_ADBC)
       "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/adbc/exports.map" "LINKER:--no-undefined")
   endif()
   set_target_properties(quixote_adbc_shared PROPERTIES LINK_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/adbc/exports.map;${CMAKE_CURRENT_SOURCE_DIR}/src/adbc/exports.txt")
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/adbc/exports.map;${CMAKE_CURRENT_SOURCE_DIR}/src/adbc/exports.txt;${CMAKE_CURRENT_SOURCE_DIR}/src/adbc/exports.def")
   install(TARGETS quixote_adbc EXPORT QuixoteAdbcTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT Development)
   install(EXPORT QuixoteAdbcTargets NAMESPACE Quixote::
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Quixote COMPONENT Development)
-  install(TARGETS quixote_adbc_shared LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT Development)
+  install(TARGETS quixote_adbc_shared LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT Development
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT Development)
   install(DIRECTORY third_party/adbc/include/arrow-adbc DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
     COMPONENT Development)
   install(FILES third_party/adbc/LICENSE.txt DESTINATION ${CMAKE_INSTALL_DATADIR}/quixote/licenses
@@ -323,13 +370,15 @@ if(QUIXOTE_BUILD_ADBC)
     RENAME adbc-NOTICE.txt COMPONENT Development)
   if(QUIXOTE_BUILD_PYTHON)
     # quixote.adbc.driver_path() loads this copy; it links no Python or Arrow library.
-    install(TARGETS quixote_adbc_shared LIBRARY DESTINATION quixote COMPONENT Python)
+    install(TARGETS quixote_adbc_shared LIBRARY DESTINATION quixote COMPONENT Python
+      RUNTIME DESTINATION quixote COMPONENT Python)
     install(FILES third_party/adbc/LICENSE.txt DESTINATION quixote/licenses RENAME adbc-LICENSE.txt COMPONENT Python)
     install(FILES third_party/adbc/NOTICE.txt DESTINATION quixote/licenses RENAME adbc-NOTICE.txt COMPONENT Python)
   endif()
   if(BUILD_TESTING)
     add_executable(adbc_test tests/native/adbc_test.c)
     set_target_properties(adbc_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON LINKER_LANGUAGE CXX)
+    target_include_directories(adbc_test PRIVATE tests/support)
     target_link_libraries(adbc_test PRIVATE Quixote::adbc)
     if(QUIXOTE_BUILD_PARQUET)
       target_compile_definitions(adbc_test PRIVATE QUIXOTE_TEST_PARQUET=1)
@@ -343,7 +392,7 @@ if(QUIXOTE_BUILD_ADBC)
     set_tests_properties(adbc_alloc PROPERTIES LABELS adbc TIMEOUT 30)
     add_executable(adbc_dlopen_test tests/native/adbc_dlopen_test.c)
     set_target_properties(adbc_dlopen_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
-    target_include_directories(adbc_dlopen_test PRIVATE third_party/adbc/include)
+    target_include_directories(adbc_dlopen_test PRIVATE third_party/adbc/include tests/support)
     target_link_libraries(adbc_dlopen_test PRIVATE ${CMAKE_DL_LIBS})
     add_dependencies(adbc_dlopen_test quixote_adbc_shared)
     add_test(NAME adbc_dlopen COMMAND adbc_dlopen_test $<TARGET_FILE:quixote_adbc_shared>)
@@ -447,7 +496,7 @@ if(BUILD_TESTING)
   target_link_libraries(masked_projection_portable_test PRIVATE Quixote::core)
   target_compile_definitions(masked_projection_portable_test PRIVATE QUIXOTE_MASKS_PORTABLE=1)
   if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    target_compile_options(masked_projection_portable_test PRIVATE -fno-vectorize -fno-slp-vectorize)
+    target_compile_options(masked_projection_portable_test PRIVATE ${quixote_clang_no_vectorize})
   elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     target_compile_options(masked_projection_portable_test PRIVATE -fno-tree-vectorize -fno-tree-slp-vectorize)
   endif()
@@ -462,7 +511,7 @@ if(BUILD_TESTING)
     if(variant STREQUAL "portable")
       target_sources(${target} PRIVATE src/simd_filter.cc src/selection.cc src/group_hash.cc)
       if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        target_compile_options(${target} PRIVATE -fno-vectorize -fno-slp-vectorize)
+        target_compile_options(${target} PRIVATE ${quixote_clang_no_vectorize})
       elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
         target_compile_options(${target} PRIVATE -fno-tree-vectorize)
       endif()
@@ -489,7 +538,7 @@ if(BUILD_TESTING)
       target_sources(${target} PRIVATE src/masked_reduce.cc)
       target_compile_definitions(${target} PRIVATE QUIXOTE_MASKS_PORTABLE=1)
       if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        target_compile_options(${target} PRIVATE -fno-vectorize -fno-slp-vectorize)
+        target_compile_options(${target} PRIVATE ${quixote_clang_no_vectorize})
       else()
         target_compile_options(${target} PRIVATE -fno-tree-vectorize -fno-tree-slp-vectorize)
       endif()
@@ -519,7 +568,7 @@ if(BUILD_TESTING)
           target_sources(${target} PRIVATE src/masked_reduce.cc)
           target_compile_definitions(${target} PRIVATE QUIXOTE_MASKS_PORTABLE=1)
           if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-            target_compile_options(${target} PRIVATE -fno-vectorize -fno-slp-vectorize)
+            target_compile_options(${target} PRIVATE ${quixote_clang_no_vectorize})
           else()
             target_compile_options(${target} PRIVATE -fno-tree-vectorize -fno-tree-slp-vectorize)
           endif()

@@ -7,6 +7,7 @@
 #include "expression.h"
 #include "batch.h"
 #include "memory.h"
+#include "text_hash.h"
 
 namespace quixote::detail {
 // Invocation-local views never escape this context-owned, budgeted scratch.
@@ -15,7 +16,7 @@ namespace quixote::detail {
 class StringPool {
   struct Hash {
     using is_transparent = void;
-    size_t operator()(std::string_view text) const noexcept { return std::hash<std::string_view>{}(text); }
+    size_t operator()(std::string_view text) const noexcept { return HashText(text); }
   };
  public:
   StringPool(std::pmr::memory_resource* key_storage, std::pmr::memory_resource* resource)

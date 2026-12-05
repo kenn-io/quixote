@@ -21,7 +21,7 @@
 #include <iostream>
 #include <sstream>
 #include <stdlib.h>
-#include <unistd.h>
+#include "test_platform.h"
 
 namespace {
 // Cancellation arrives after the first blocking read or available cached prefix.

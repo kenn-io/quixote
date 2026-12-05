@@ -1,4 +1,5 @@
 import os
+import sys
 from decimal import Decimal
 
 import pyarrow as pa
@@ -439,11 +440,13 @@ def test_narrow_writer_tight_budget(tmp_path, workers):
 def test_single_column_sink_tiny_session_grant(tmp_path):
     source = pa.record_batch({"k": pa.array(range(64001), type=pa.int64())})
     path = tmp_path / "small.parquet"
-    with make_runtime(cpu_threads=8, io_threads=2) as rt, qe.Session(rt, query_memory_limit=8192) as s:
+    # Measured needs: 8191 bytes on Linux, 8447 on Windows (MSVC's standard library).
+    limit = 8704 if sys.platform == "win32" else 8192
+    with make_runtime(cpu_threads=8, io_threads=2) as rt, qe.Session(rt, query_memory_limit=limit) as s:
         s.from_arrow(source).sink_parquet(path, compression="uncompressed",
                                           row_group_rows=4096, page_rows=257)
         assert pq.read_table(path).equals(pa.Table.from_batches([source]))
-        assert rt.stats()["peak_working_bytes"] <= 8192
+        assert rt.stats()["peak_working_bytes"] <= limit
 
 
 def test_write_group_with_large_binary_values_after_small_group(tmp_path):

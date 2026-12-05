@@ -18,7 +18,7 @@
 #include <iostream>
 #include <optional>
 #include <random>
-#include <unistd.h>
+#include "test_platform.h"
 
 namespace {
 using namespace quixote;
@@ -316,9 +316,8 @@ std::vector<std::byte> ManyGroups(const std::string& dir) {
 
 int main(int argc, char** argv) {
   CHECK(argc == 2);
-  char scratch[] = "/tmp/quixote-footer-XXXXXX";
-  CHECK(mkdtemp(scratch));
-  const auto groups = ManyGroups(scratch);
+  const auto scratch = MakeTestDirectory("quixote-footer");
+  const auto groups = ManyGroups(scratch.string());
   std::filesystem::remove_all(scratch);
   const auto reference = Reference(groups);
   CHECK(reference && reference->row_groups.size() == 16);

@@ -10,6 +10,12 @@
 namespace quixote::detail {
 using Int128 = __int128_t;
 using UInt128 = __uint128_t;
+// MSVC's standard library does not specialize std::numeric_limits for these types;
+// its primary template compiles and reports zero for every limit.
+inline constexpr UInt128 kUInt128Max = ~UInt128{0};
+inline constexpr Int128 kInt128Max = static_cast<Int128>(kUInt128Max >> 1);
+inline constexpr Int128 kInt128Min = -kInt128Max - 1;
+inline constexpr int kUInt128Digits10 = 38;
 inline constexpr auto decimal_powers = [] {
   std::array<Int128, 39> powers{};
   powers[0] = 1;

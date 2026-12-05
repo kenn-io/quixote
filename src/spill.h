@@ -6,15 +6,26 @@
 
 namespace quixote::detail {
 
+// A file descriptor, or on Windows a HANDLE. Both use -1 for no file.
+#if defined(_WIN32)
+using SpillHandle = intptr_t;
+#else
+using SpillHandle = int;
+#endif
+
 // Keep the directory open so all runs use the same directory object.
 class SpillDirectory {
  public:
   explicit SpillDirectory(const std::filesystem::path& path);
   ~SpillDirectory();
   SpillDirectory(const SpillDirectory&) = delete;
-  int Create() const;
+  SpillHandle Create() const;
  private:
+#if defined(_WIN32)
+  std::filesystem::path path_;
+#else
   int fd_ = -1;
+#endif
 };
 
 // Anonymous regular file. A run owns its descriptor and live disk charge.
@@ -31,7 +42,7 @@ class SpillFile {
   friend class SpillWriter;
   void Discard() noexcept;
   std::shared_ptr<MemoryLedger> ledger_;
-  int fd_;
+  SpillHandle fd_;
   struct ProfileSlot* profile_;
   uint64_t size_ = 0;
 };

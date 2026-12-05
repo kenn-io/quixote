@@ -1,4 +1,6 @@
 """Hash join contracts through the Arrow and query APIs."""
+import sys
+
 import pyarrow as pa
 import pytest
 
@@ -1082,7 +1084,9 @@ def test_unique_composite_runs_fit_under_budget():
     left = pa.table({"a": [0, size // 4 - 1, 3, None], "b": [3, 2, 7, 2]})
     with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
         query = session.from_arrow(left).join(session.from_arrow(right), on=["a", "b"], how="left")
-        assert pa.table(query.select("v").collect(memory_limit="5376 KiB")).to_pydict() == {
+        # Measured needs: 5.10 MiB on Linux, 6.86 MiB on Windows (MSVC's standard library).
+        limit = "7 MiB" if sys.platform == "win32" else "5376 KiB"
+        assert pa.table(query.select("v").collect(memory_limit=limit)).to_pydict() == {
             "v": [3, size - 2, None, None],
         }
 

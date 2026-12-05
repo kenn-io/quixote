@@ -7,7 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <unistd.h>
+#include "test_platform.h"
 
 using namespace quixote;
 using namespace quixote::detail::parquet_write;

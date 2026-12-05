@@ -5,8 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <iostream>
-#include <sys/mman.h>
-#include <unistd.h>
+#include "test_platform.h"
 
 using namespace quixote;
 using namespace quixote::detail;

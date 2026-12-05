@@ -56,6 +56,22 @@ struct Busy {
   PyStream& stream;
 };
 std::unique_ptr<PyQuery> FromArrow(PySession& session, nb::handle input);
+// A Python producer's exception on its way through the engine, which may keep the
+// error and rethrow it on later calls. Copies share one holder, so restoring the Python
+// exception once releases its traceback even where std::rethrow_exception throws a
+// copy (MSVC). A copy that kept the traceback would keep the producer's frames alive.
+class PythonProducerError : public std::exception {
+ public:
+  explicit PythonProducerError(std::exception_ptr error)
+      : holder_(std::make_shared<std::exception_ptr>(std::move(error))) {}
+  const char* what() const noexcept override { return "Python Arrow producer failed"; }
+  // Sets the Python error indicator. Requires the GIL.
+  void Restore() const;
+
+ private:
+  std::shared_ptr<std::exception_ptr> holder_;
+};
+
 void BindTypes(nb::module_& module);
 nb::object ExportBatch(const Batch&, nb::handle requested_schema);
 nb::object ExportResult(const Table&, nb::handle requested_schema);

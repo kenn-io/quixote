@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "grouping.h"
+#include "text_hash.h"
 #include "group_probe.h"
 #include "string_ops_view.h"
 #include "kernels_ext.h"
@@ -381,7 +382,7 @@ bool GroupState::AccumulateDense(std::span<const Column> input, uint64_t begin, 
 // Keep a bounded cache of dictionary IDs. Verify the bytes on every hit:
 // different values can select the same slot and the caller owns the input.
 int64_t GroupState::InternKey(std::string_view text) {
-  const auto hash = std::hash<std::string_view>{}(text);
+  const auto hash = HashText(text);
   if (!intern_cache_.empty()) {
     const auto& entry = intern_cache_[hash & (intern_cache_.size() - 1)];
     if (entry.id && entry.length == text.size()) {
@@ -1121,7 +1122,7 @@ void GroupState::Partition(std::size_t begin, std::size_t count, Buckets& bucket
       if (!InternedGroupKey(plan.keys[c]->type) || !valid) part = HashNumericGroupKey(key, valid);
       else if (uint64_t(key) < known.size() && known[key]) part = text_hashes[key];
       else {
-        part = static_cast<uint32_t>(std::hash<std::string_view>{}(strings.Get(key)));
+        part = static_cast<uint32_t>(HashText(strings.Get(key)));
         if (uint64_t(key) < known.size()) {
           text_hashes[key] = part;
           known.set(key);
@@ -1514,7 +1515,7 @@ void GroupState::PartitionPartials(const Batch& batch, unsigned level, Buckets& 
       seeded.append(key);
       key = seeded;
     }
-    const auto hash = std::hash<std::string_view>{}(key);
+    const auto hash = HashText(key);
     buckets[hash % buckets.size()].push_back(row);
   }
 }

@@ -289,6 +289,7 @@ void RegisterErrors(nb::module_& module) {
   if (!state || PyDict_SetItemString(state, "quixote.exception_types", types.ptr()) < 0) throw nb::python_error();
   nb::register_exception_translator([](const std::exception_ptr& error, void* payload) {
     try { std::rethrow_exception(error); }
+    catch (const PythonProducerError& e) { e.Restore(); }
     catch (const EngineError& e) {
       auto* types = static_cast<PyObject*>(payload);
       PyObject* type = PyExc_RuntimeError;

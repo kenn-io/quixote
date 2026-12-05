@@ -13,11 +13,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
-#include <locale.h>
 #include <new>
-#ifdef __APPLE__
-#include <xlocale.h>
-#endif
+#include "c_locale.h"
 
 namespace quixote::sql {
 
@@ -35,15 +32,10 @@ int64_t ParseSqlInt64(std::string_view text, Position pos) {
 }
 
 double ParseSqlDouble(const std::string& text, Position pos) {
-  struct CLocale {
-    locale_t loc = newlocale(LC_NUMERIC_MASK, "C", nullptr);
-    ~CLocale() { if (loc) freelocale(loc); }
-  };
-  static const CLocale c_loc;
-  if (!c_loc.loc) throw std::bad_alloc();
+  const auto& c_locale = detail::CNumericLocale::Get();
   char* end = nullptr;
   errno = 0;
-  const double value = strtod_l(text.c_str(), &end, c_loc.loc);
+  const double value = c_locale.ToDouble(text.c_str(), &end);
   const bool range_error = errno == ERANGE;
   if (end == text.c_str() || end != text.c_str() + text.size() || !std::isfinite(value) ||
       (range_error && (value == 0.0 || std::abs(value) == std::numeric_limits<double>::max()))) {

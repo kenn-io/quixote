@@ -18,7 +18,7 @@
 #include <latch>
 #include <limits>
 #include <thread>
-#include <unistd.h>
+#include "test_platform.h"
 
 using namespace quixote;
 using Rows = std::vector<std::vector<Cell>>;
@@ -615,9 +615,7 @@ void SpillWideNestedWinners(const std::filesystem::path& path) {
 }
 
 void SpilledCountsAndCancellation() {
-  char name[] = "/tmp/quixote-grouping-XXXXXX";
-  CHECK(mkdtemp(name));
-  const auto path = std::filesystem::canonical(name);
+  const auto path = MakeTestDirectory("quixote-grouping");
   SpillWideNestedWinners(path);
   SharedInputReleasedBeforeGroupedOutput(path);
   const Schema schema{{{"k", Type::Int64, true, {}}}, {}};
@@ -829,9 +827,7 @@ int main(int argc, char** argv) {
   try {
     // Registered separately so the sanitizer run keeps each test within its timeout.
     if (argc > 1 && std::string_view(argv[1]) == "decimal") {
-      char name[] = "/tmp/quixote-grouping-XXXXXX";
-      CHECK(mkdtemp(name));
-      const auto path = std::filesystem::canonical(name);
+      const auto path = MakeTestDirectory("quixote-grouping");
       Decimal128GroupingKeysAndAggregates(path);
       std::filesystem::remove_all(path);
       return 0;

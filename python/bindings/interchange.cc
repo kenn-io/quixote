@@ -72,8 +72,34 @@ struct CallbackError {
   // Stream callbacks are serialized by the imported native source.
   std::exception_ptr first;
   void Capture() noexcept { if (!first) first = std::current_exception(); }
-  void Rethrow() { if (first) std::rethrow_exception(std::exchange(first, {})); }
+  // A Python exception continues as PythonProducerError; other errors keep their type.
+  void Rethrow() {
+    if (!first) return;
+    auto error = std::exchange(first, {});
+    bool python = false;
+    try { std::rethrow_exception(error); }
+    catch (const nb::python_error&) { python = true; }
+    catch (...) {}
+    if (python) throw PythonProducerError(std::move(error));
+    std::rethrow_exception(error);
+  }
 };
+}  // namespace
+
+void PythonProducerError::Restore() const {
+  // Dropping the holder's reference here releases the traceback for every copy.
+  auto error = std::exchange(*holder_, {});
+  try {
+    if (error) std::rethrow_exception(error);
+  } catch (nb::python_error& python) {
+    python.restore();
+    return;
+  } catch (...) {
+  }
+  PyErr_SetString(PyExc_RuntimeError, what());
+}
+
+namespace {
 struct PythonStream {
   ArrowArrayStream original{};
   bool owns = false;

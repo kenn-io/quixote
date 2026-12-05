@@ -1,5 +1,6 @@
 import os
 import gc
+import sys
 import datetime as dt
 from decimal import Decimal
 
@@ -884,7 +885,8 @@ def test_grouped_semi_join_keeps_outer_payload_unopened(tmp_path):
             outer.collect()
 
 
-@pytest.mark.parametrize("replace_path", [False, True])
+@pytest.mark.parametrize("replace_path", [False, pytest.param(True, marks=pytest.mark.skipif(
+    sys.platform == "win32", reason="os.replace cannot replace a file another handle has open on Windows"))])
 def test_grouped_semi_join_reads_each_file_projection(tmp_path, replace_path):
     path = tmp_path / "fact.parquet"
     rows = pa.table({"k": [1, 1, 2, 2, None], "qty": [0, 4, 6, 8, 10],

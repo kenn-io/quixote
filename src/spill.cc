@@ -2,17 +2,22 @@
 #include "spill.h"
 #include "profile.h"
 #include "utf8.h"
+#include "path_text.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
-#include <fcntl.h>
 #include <functional>
 #include <string_view>
+#if defined(_WIN32)
+#include "win32.h"
+#else
+#include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#endif
 
 namespace quixote::detail {
 namespace {
@@ -20,6 +25,12 @@ namespace {
   const auto error = std::error_code(errno, std::generic_category());
   throw EngineError(ErrorCode::IO, std::string("spill ") + action + ": " + error.message());
 }
+#if defined(_WIN32)
+[[noreturn]] void WinError(const char* action, DWORD error = GetLastError()) {
+  throw EngineError(ErrorCode::IO, std::string("spill ") + action + ": " + win32::ErrorText(error));
+}
+HANDLE Native(SpillHandle file) { return reinterpret_cast<HANDLE>(file); }
+#endif
 
 constexpr uint64_t magic = 0x32505345544f5851ULL;
 struct FrameHash {
@@ -34,6 +45,57 @@ struct FrameHash {
 };
 }  // namespace
 
+#if defined(_WIN32)
+// Each run's name is removed as soon as it is created, as unlinkat() does elsewhere;
+// volumes without POSIX-style deletion remove it when the handle closes instead.
+// As with O_NOFOLLOW elsewhere, no component of the directory may be a link
+// (a reparse point); this check is by name rather than through open handles.
+SpillDirectory::SpillDirectory(const std::filesystem::path& path) {
+  if (path.native().find(wchar_t(0)) != std::wstring::npos)
+    throw EngineError(ErrorCode::Invalid, "spill directory contains a null character");
+  std::error_code error;
+  path_ = std::filesystem::absolute(path, error);
+  if (error) throw EngineError(ErrorCode::IO, "spill create directory: " + error.message());
+  std::filesystem::path prefix = path_.root_path();
+  for (const auto& part : path_.relative_path()) {
+    prefix /= part;
+    const DWORD attributes = GetFileAttributesW(prefix.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) break;  // created below
+    if (attributes & FILE_ATTRIBUTE_REPARSE_POINT)
+      throw EngineError(ErrorCode::IO, "spill open directory: " + PathText(prefix) + " is a link");
+  }
+  std::filesystem::create_directories(path_, error);
+  if (error) throw EngineError(ErrorCode::IO, "spill create directory: " + error.message());
+  CloseHandle(Native(Create()));  // Check the same create operation used by queries.
+}
+SpillDirectory::~SpillDirectory() = default;
+
+SpillHandle SpillDirectory::Create() const {
+  static std::atomic<uint64_t> counter{};
+  for (;;) {
+    const auto name = path_ / (L"quixote-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                               std::to_wstring(counter.fetch_add(1, std::memory_order_relaxed)));
+    const HANDLE file = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_DELETE, nullptr,
+                                    CREATE_NEW,
+                                    FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OVERLAPPED,
+                                    nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+      if (GetLastError() != ERROR_FILE_EXISTS) WinError("create");
+      continue;
+    }
+    // A POSIX-style delete removes the name when the handle that requests it closes,
+    // while the run's own handle stays usable.
+    const HANDLE remover = CreateFileW(name.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                       nullptr, OPEN_EXISTING, 0, nullptr);
+    if (remover != INVALID_HANDLE_VALUE) {
+      FILE_DISPOSITION_INFO_EX remove{FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS};
+      SetFileInformationByHandle(remover, FileDispositionInfoEx, &remove, sizeof(remove));
+      CloseHandle(remover);
+    }
+    return reinterpret_cast<SpillHandle>(file);
+  }
+}
+#else
 SpillDirectory::SpillDirectory(const std::filesystem::path& path) {
   if (path.native().find(char(0)) != std::string::npos)
     throw EngineError(ErrorCode::Invalid, "spill directory contains a null character");
@@ -81,6 +143,7 @@ int SpillDirectory::Create() const {
     return fd;
   }
 }
+#endif
 
 SpillFile::SpillFile(std::shared_ptr<MemoryLedger> ledger)
     : ledger_(std::move(ledger)), fd_(ledger_->spill->Create()), profile_(ProfileScope::Current()) {}
@@ -89,7 +152,11 @@ SpillFile::SpillFile(SpillFile&& other) noexcept
 SpillFile::~SpillFile() { Discard(); }
 void SpillFile::Discard() noexcept {
   if (fd_ >= 0) {
+#if defined(_WIN32)
+    CloseHandle(Native(std::exchange(fd_, -1)));
+#else
     close(std::exchange(fd_, -1));
+#endif
     ledger_->ReleaseSpill(std::exchange(size_, 0), profile_);
   }
 }
@@ -100,12 +167,22 @@ void SpillFile::Append(std::span<const std::byte> bytes) {
   const auto reserved = bytes.size();
   ledger_->ReserveSpill(reserved);
   while (!bytes.empty()) {
+#if defined(_WIN32)
+    DWORD n = 0;
+    if (!win32::TransferAt(true, Native(fd_), size_, const_cast<std::byte*>(bytes.data()),
+                           win32::Chunk(bytes.size()), &n) || !n) {
+      const auto error = GetLastError();
+      ledger_->FinishWrite(reserved, reserved - bytes.size(), profile_);
+      WinError("write", error);
+    }
+#else
     const auto n = write(fd_, bytes.data(), bytes.size());
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) {
       ledger_->FinishWrite(reserved, reserved - bytes.size(), profile_);
       IoError("write");
     }
+#endif
     size_ += n;
     bytes = bytes.subspan(n);
   }
@@ -118,6 +195,16 @@ void SpillFile::Read(uint64_t offset, std::span<std::byte> bytes) const {
   if (offset > size_ || bytes.size() > size_ - offset)
     throw EngineError(ErrorCode::IO, "truncated spill frame");
   while (!bytes.empty()) {
+#if defined(_WIN32)
+    DWORD n = 0;
+    const bool ok = win32::TransferAt(false, Native(fd_), offset, bytes.data(), win32::Chunk(bytes.size()), &n);
+    if (!ok || !n) {
+      const auto error = GetLastError();
+      if (profile_) ProfileSlot::Add(profile_->op.spill_bytes_read, requested - bytes.size());
+      if (!ok) WinError("read", error);
+      throw EngineError(ErrorCode::IO, "truncated spill file");
+    }
+#else
     const auto n = pread(fd_, bytes.data(), bytes.size(), offset);
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) {
@@ -125,6 +212,7 @@ void SpillFile::Read(uint64_t offset, std::span<std::byte> bytes) const {
       if (n < 0) IoError("read");
       throw EngineError(ErrorCode::IO, "truncated spill file");
     }
+#endif
     offset += n;
     bytes = bytes.subspan(n);
   }

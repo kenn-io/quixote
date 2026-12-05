@@ -4,6 +4,7 @@
 #include "sql/catalog.h"
 #include "batch.h"
 #include "file.h"
+#include "path_text.h"
 #include "column.h"
 #include "nested_reader.h"
 #include "utf8.h"
@@ -19,9 +20,6 @@
 #include "quixote/error.h"
 #define ZSTD_STATIC_LINKING_ONLY
 #include <zstd.h>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <array>
 #include <cerrno>
 #include <cstring>
@@ -29,10 +27,90 @@
 #if defined(__APPLE__)
 #include <numeric>
 #endif
+#if defined(_WIN32)
+#include "win32.h"
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
+#include <unistd.h>
+#endif
 
 namespace quixote::detail::parquet_scan {
 namespace {
+#if defined(_WIN32)
+[[noreturn]] void IOError(DWORD error = GetLastError()) {
+  throw EngineError(ErrorCode::IO, win32::ErrorText(error));
+}
+
+class LocalFile final : public VectoredFile {
+ public:
+  struct Version {
+    uint64_t volume;
+    uint64_t index;
+    int64_t changed;
+    bool operator==(const Version&) const = default;
+  };
+  const Version& version() const { return version_; }
+
+  explicit LocalFile(const std::string& path) {
+    // Overlapped reads take explicit offsets, so concurrent readers share no file position.
+    file_ = CreateFileW(win32::Widen(path).c_str(), GENERIC_READ,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
+    if (file_ == INVALID_HANDLE_VALUE) IOError();
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(file_, &info)) {
+      const auto error = GetLastError(); CloseHandle(file_); IOError(error);
+    }
+    size_ = static_cast<int64_t>((uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow);
+    version_ = {info.dwVolumeSerialNumber, (uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow, 0};
+    if (!ChangeTime(version_.changed)) {
+      const auto error = GetLastError(); CloseHandle(file_); IOError(error);
+    }
+    regular_ = !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+  }
+  bool SameFile(const LocalFile& other) const {
+    return regular_ && other.regular_ && version_.volume == other.version_.volume &&
+        version_.index == other.version_.index;
+  }
+  bool Unchanged() const {
+    int64_t changed;
+    return ChangeTime(changed) && changed == version_.changed;
+  }
+  ~LocalFile() override { CloseHandle(file_); }
+  int64_t size() const override { return size_; }
+  bool CanReadAvailable() const noexcept override { return false; }
+  std::size_t ReadAvailable(int64_t, std::span<std::byte>) const override { return 0; }
+  void Read(int64_t offset, std::span<std::byte> bytes) const override {
+    while (!bytes.empty()) {
+      ProfileScope io(ProfileScope::Current(), "ParquetScan.IO", ProfilePhase::Read);
+      DWORD got;
+      if (!win32::TransferAt(false, file_, offset, bytes.data(), win32::Chunk(bytes.size()), &got)) IOError();
+      if (got == 0) throw EngineError(ErrorCode::IO, "Parquet file truncated during read");
+      io.bytes = got;
+      offset += got;
+      bytes = bytes.subspan(got);
+    }
+  }
+  void ReadPair(int64_t offset, std::span<std::byte> first, size_t gap,
+                std::span<std::byte> second) const override {
+    Read(offset, first);
+    Read(offset + first.size() + gap, second);
+  }
+ private:
+  bool ChangeTime(int64_t& changed) const {
+    FILE_BASIC_INFO basic;
+    if (!GetFileInformationByHandleEx(file_, FileBasicInfo, &basic, sizeof(basic))) return false;
+    changed = basic.ChangeTime.QuadPart;
+    return true;
+  }
+  Version version_;
+  bool regular_;
+  HANDLE file_;
+  int64_t size_;
+};
+#else
 [[noreturn]] void IOError() { throw EngineError(ErrorCode::IO, std::strerror(errno)); }
 
 class LocalFile final : public VectoredFile {
@@ -132,6 +210,7 @@ class LocalFile final : public VectoredFile {
   int fd_;
   int64_t size_;
 };
+#endif
 
 class Plan;
 
@@ -264,7 +343,7 @@ struct BoundMetadata {
     const bool select_all = !columns;
     uint64_t ordinal = 0;
     for (const auto& path : paths) {
-      auto absolute = std::filesystem::absolute(path).native();
+      auto absolute = PathText(std::filesystem::absolute(PathFromText(path)));
       LocalFile input(absolute);
       auto part = ReadMetadata(input, columns, select_all);
       if (parts.empty()) {

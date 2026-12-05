@@ -3,8 +3,9 @@
 #include <new>
 #include <string>
 #ifdef QUIXOTE_DYNAMIC_ERROR
-#include <dlfcn.h>
 #include <memory>
+#include <type_traits>
+#include "c_platform.h"
 #endif
 
 #include "check.h"
@@ -15,15 +16,15 @@ extern "C" void ThrowAllocationError();
 
 int main(int argc, char** argv) {
 #ifdef QUIXOTE_DYNAMIC_ERROR
-  std::unique_ptr<void, decltype(&dlclose)> library(nullptr, dlclose);
+  std::unique_ptr<std::remove_pointer_t<TestLibrary>, int (*)(TestLibrary)> library(nullptr, TestLibraryClose);
 #endif
   try {
 #ifdef QUIXOTE_DYNAMIC_ERROR
     CHECK(argc == 2);
-    library.reset(dlopen(argv[1], RTLD_NOW | RTLD_LOCAL));
+    library.reset(TestLibraryOpen(argv[1]));
     CHECK(library);
-    auto ThrowBudgetError = reinterpret_cast<void (*)()>(dlsym(library.get(), "ThrowBudgetError"));
-    auto ThrowAllocationError = reinterpret_cast<void (*)()>(dlsym(library.get(), "ThrowAllocationError"));
+    auto ThrowBudgetError = reinterpret_cast<void (*)()>(TestLibrarySymbol(library.get(), "ThrowBudgetError"));
+    auto ThrowAllocationError = reinterpret_cast<void (*)()>(TestLibrarySymbol(library.get(), "ThrowAllocationError"));
     CHECK(ThrowBudgetError && ThrowAllocationError);
 #endif
     // Pull our own error implementation from the static archive as an embedding

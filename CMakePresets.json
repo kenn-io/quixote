@@ -59,6 +59,23 @@
       }
     },
     {
+      "name": "windows",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/windows",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_COMPILER": "clang-cl",
+        "CMAKE_CXX_COMPILER": "clang-cl",
+        "CMAKE_LINKER_TYPE": "LLD",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": true,
+        "QUIXOTE_DEVELOPER_MODE": true,
+        "BUILD_TESTING": true,
+        "QUIXOTE_BUILD_PYTHON": true,
+        "QUIXOTE_BUILD_PARQUET": true,
+        "Python_EXECUTABLE": "${sourceDir}/.venv/Scripts/python.exe"
+      }
+    },
+    {
       "name": "tbb",
       "inherits": "dev",
       "binaryDir": "${sourceDir}/build/tbb",
@@ -86,7 +103,8 @@
     {
       "name": "tbb",
       "configurePreset": "tbb"
-    }
+    },
+    {"name": "windows", "configurePreset": "windows"}
   ],
   "testPresets": [
     {"name": "parquet", "configurePreset": "parquet", "output": {"outputOnFailure": true}},
@@ -117,6 +135,7 @@
       "output": {
         "outputOnFailure": true
       }
-    }
+    },
+    {"name": "windows", "configurePreset": "windows", "output": {"outputOnFailure": true}}
   ]
 }

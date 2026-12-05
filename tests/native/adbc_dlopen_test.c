@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: MIT */
 /* Loads libquixote_adbc like a driver manager: only the ADBC entry points are visible. */
-#include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <arrow-adbc/adbc.h>
+
+#include "c_platform.h"
 
 #define CHECK(cond)                                                       \
   do {                                                                    \
@@ -18,13 +19,13 @@
 
 int main(int argc, char** argv) {
   CHECK(argc == 2);
-  void* library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
-  if (!library) fprintf(stderr, "%s\n", dlerror());
+  TestLibrary library = TestLibraryOpen(argv[1]);
+  if (!library) fprintf(stderr, "%s\n", TestLibraryError());
   CHECK(library);
-  AdbcDriverInitFunc init = (AdbcDriverInitFunc)dlsym(library, "AdbcDriverInit");
-  CHECK(init && dlsym(library, "QuixoteAdbcDriverInit"));
+  AdbcDriverInitFunc init = (AdbcDriverInitFunc)TestLibrarySymbol(library, "AdbcDriverInit");
+  CHECK(init && TestLibrarySymbol(library, "QuixoteAdbcDriverInit"));
   /* Driver-manager and internal names must not be exported: they could interpose. */
-  CHECK(!dlsym(library, "AdbcDatabaseNew") && !dlsym(library, "AdbcStatementExecuteQuery"));
+  CHECK(!TestLibrarySymbol(library, "AdbcDatabaseNew") && !TestLibrarySymbol(library, "AdbcStatementExecuteQuery"));
 
   struct AdbcDriver driver;
   memset(&driver, 0, sizeof(driver));
@@ -50,7 +51,7 @@ int main(int argc, char** argv) {
   CHECK(driver.ConnectionRelease(&conn, &error) == ADBC_STATUS_OK);
   CHECK(driver.DatabaseRelease(&db, &error) == ADBC_STATUS_OK);
   CHECK(driver.release(&driver, &error) == ADBC_STATUS_OK);
-  CHECK(dlclose(library) == 0);
+  CHECK(TestLibraryClose(library) == 0);
   puts("adbc_dlopen_test passed");
   return 0;
 }

@@ -175,6 +175,57 @@ Interpreter leak detection is disabled for this mixed third-party process;
 ASan/UBSan checks remain enabled on the engine, bindings and test extension.
 Native CTest continues to use the ordinary sanitizer preset.
 
+## Windows
+
+Windows builds use clang-cl with the MSVC runtime, because MSVC has no 128-bit
+integer type. Install the Visual Studio 2022 Build Tools (C++ workload and
+Windows SDK), then keep LLVM 23.1.6, ccache 4.14.2, CMake and Ninja in
+`prefix/`. From PowerShell in the checkout, on x86-64:
+
+```powershell
+New-Item -ItemType Directory -Force prefix\llvm, prefix\ccache | Out-Null
+curl.exe -fL -o prefix\llvm.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.6/clang+llvm-23.1.6-x86_64-pc-windows-msvc.tar.xz
+(Get-FileHash -Algorithm SHA256 prefix\llvm.tar.xz).Hash  # 16AF05919CF36958DFB4DDAA4FC4D9D4FF577F5DAEB76BC112EA49CD8CED82B2
+tar -xf prefix\llvm.tar.xz -C prefix\llvm --strip-components=1
+curl.exe -fL -o prefix\ccache\ccache.zip https://github.com/ccache/ccache/releases/download/v4.14.2/ccache-4.14.2-windows-x86_64.zip
+(Get-FileHash -Algorithm SHA256 prefix\ccache\ccache.zip).Hash  # 6993CE645E53192CEC592EE23186200B574AC4C59097ECDE8D9CFD681B47AE84
+tar -xf prefix\ccache\ccache.zip -C prefix\ccache --strip-components=1
+uv venv prefix\tools
+uv pip install --python prefix\tools cmake==4.4.5 ninja==1.13.2
+$env:PATH = "$PWD\prefix\llvm\bin;$PWD\prefix\ccache;$PWD\prefix\tools\Scripts;$env:PATH"
+$env:UV_PYTHON_INSTALL_DIR = "$PWD\prefix\python"
+uv python install --no-bin 3.14.4
+uv sync --managed-python --locked --no-install-project --group dev --group interop
+cmake --preset windows
+cmake --build --preset windows
+ctest --preset windows
+uv pip install --no-build-isolation --no-deps -e .
+$env:QUIXOTE_TEST_PARQUET = "1"; $env:QUIXOTE_TEST_EXTENSION_DIR = "$PWD\build\windows"
+uv run --no-sync pytest tests/python
+```
+
+On ARM64 hosts use the `aarch64-pc-windows-msvc` LLVM archive (SHA-256
+`fa5a25df6a1405fdfb9942f4d5cc73bfc3b8b31cfd43ee2fbd43bd2e3168be01`), the
+`windows-aarch64` ccache archive
+(`47ea5a0ed661bea53962d8fb8ee9a1769092d979a6f7c73d3081499b3305b2ab`) and
+`cpython-3.14.4-windows-aarch64-none`; uv otherwise installs the emulated x64
+interpreter, which cannot load an ARM64 extension. pyarrow publishes no Windows
+ARM64 wheels, so sync without `--group interop` there; the Python tests that use
+pyarrow run on x86-64. The `Windows` workflow builds and runs the native, Python
+and ADBC validation tests on x86-64.
+
+Platform differences the build handles:
+
+- `cmake/msvc_int128_packing.h` is included first in every C++ source. MSVC's
+  headers pack standard-library types to 8 bytes, which would place `__int128`
+  members of `std::optional` and similar types where clang's aligned loads fault.
+- Core links compiler-rt's builtins library for 128-bit division and
+  conversions; the SDK installs a copy as `quixote_builtins.lib`.
+- Test executables reserve an 8 MiB stack, as Linux gives its main thread. At
+  its nesting limits the SQL front end needs about 1.5 MiB.
+- Run the ADBC validation suite with `PYTHONUTF8=1`: it reads its query files
+  with the locale encoding otherwise.
+
 ## Sample native query CPU
 
 Use the `profile` preset to build the Parquet-enabled Python module with

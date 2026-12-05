@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import sys
 
 import pyarrow as pa
 import pytest
@@ -187,7 +188,8 @@ if os.environ.get("QUIXOTE_TEST_PARQUET"):
 
     def test_parquet_read_write_profile(tmp_path):
         import pyarrow.parquet as pq
-        path = tmp_path / 'profile"\\file.parquet'
+        # Quotes and backslashes must survive the profile; Windows allows neither in a name.
+        path = tmp_path / ("profile file.parquet" if sys.platform == "win32" else 'profile"\\file.parquet')
         with qe.Runtime() as rt, qe.Session(rt) as session:
             q = session.from_arrow(pa.record_batch({"x": range(24)}))
             assert q.sink_parquet(path, row_group_rows=8, page_rows=2) is None

@@ -8,8 +8,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
+#include <vector>
+#if defined(_WIN32)
+#include "win32.h"
+#else
 #include <fcntl.h>
 #include <unistd.h>
+#endif
 
 namespace quixote::detail::parquet_write {
 namespace {
@@ -17,6 +23,97 @@ namespace {
   const int error = errno;
   throw EngineError(ErrorCode::IO, std::string(action) + ": " + std::strerror(error));
 }
+#if defined(_WIN32)
+[[noreturn]] void WinError(const char* action, DWORD error = GetLastError()) {
+  throw EngineError(ErrorCode::IO, std::string(action) + ": " + win32::ErrorText(error));
+}
+
+class LocalWriteFile final : public WriteFile {
+ public:
+  LocalWriteFile(std::string path, bool overwrite) : path_(std::move(path)), overwrite_(overwrite) {
+    if (path_.empty() || path_.find('\0') != std::string::npos)
+      throw EngineError(ErrorCode::Invalid, "invalid Parquet output path");
+  }
+  ~LocalWriteFile() override {
+    if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
+    if (!temporary_.empty()) DeleteFileW(temporary_.c_str());
+  }
+  void Write(std::span<const std::byte> bytes) override {
+    ProfileScope io(ProfileScope::Current(), "ParquetWrite.IO", ProfilePhase::Write);
+    Open();
+    while (!bytes.empty()) {
+      CheckCancelled();
+      DWORD written = 0;
+      if (!::WriteFile(file_, bytes.data(), win32::Chunk(bytes.size()), &written, nullptr))
+        WinError("write Parquet file");
+      if (!written) throw EngineError(ErrorCode::IO, "Parquet write made no progress");
+      io.bytes += written;
+      bytes = bytes.subspan(written);
+    }
+    CheckCancelled();
+  }
+  void Finish() override {
+    Open();
+    finished_ = true;
+    CheckCancelled();
+    const auto target = win32::Widen(path_);
+    const DWORD renamed = Rename(target);
+    const auto file = std::exchange(file_, INVALID_HANDLE_VALUE);
+    if (!CloseHandle(file)) WinError("close Parquet file");
+    if (renamed == ERROR_SUCCESS) {
+      temporary_.clear();
+      return;
+    }
+    if (renamed != ERROR_INVALID_PARAMETER && renamed != ERROR_NOT_SUPPORTED && renamed != ERROR_INVALID_FUNCTION)
+      WinError("publish Parquet file", renamed);
+    // Volumes without POSIX renames. Without MOVEFILE_REPLACE_EXISTING the move fails if
+    // the path exists, as link() does.
+    if (!MoveFileExW(temporary_.c_str(), target.c_str(), overwrite_ ? MOVEFILE_REPLACE_EXISTING : 0))
+      WinError("publish Parquet file");
+    temporary_.clear();
+  }
+  void RequestCancel() noexcept override { cancelled_ = true; }
+ private:
+  void CheckCancelled() {
+    if (cancelled_) throw EngineError(ErrorCode::Cancelled, "Parquet write cancelled");
+  }
+  // Renames the open temporary file with POSIX semantics: a reader that still has the
+  // replaced file open does not block publication, as with rename() elsewhere.
+  DWORD Rename(const std::wstring& target) {
+    const auto name_bytes = target.size() * sizeof(wchar_t);
+    std::vector<std::byte> buffer(sizeof(FILE_RENAME_INFO) + name_bytes);
+    auto* info = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
+    info->Flags = FILE_RENAME_FLAG_POSIX_SEMANTICS | (overwrite_ ? FILE_RENAME_FLAG_REPLACE_IF_EXISTS : 0);
+    info->RootDirectory = nullptr;
+    info->FileNameLength = static_cast<DWORD>(name_bytes);
+    std::memcpy(info->FileName, target.data(), name_bytes);
+    return SetFileInformationByHandle(file_, FileRenameInfoEx, info, static_cast<DWORD>(buffer.size()))
+        ? ERROR_SUCCESS : GetLastError();
+  }
+  void Open() {
+    CheckCancelled();
+    if (finished_) throw EngineError(ErrorCode::Internal, "Parquet output is already finished");
+    if (file_ != INVALID_HANDLE_VALUE) return;
+    static std::atomic<uint64_t> counter{};
+    const auto base = win32::Widen(path_) + L".quixote-" + std::to_wstring(GetCurrentProcessId()) + L"-";
+    for (;;) {
+      auto name = base + std::to_wstring(counter.fetch_add(1, std::memory_order_relaxed));
+      file_ = CreateFileW(name.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL,
+                          nullptr);
+      if (file_ != INVALID_HANDLE_VALUE) {
+        temporary_ = std::move(name);
+        return;
+      }
+      if (GetLastError() != ERROR_FILE_EXISTS) WinError("create Parquet temporary file");
+    }
+  }
+  std::string path_;
+  std::wstring temporary_;
+  bool overwrite_, finished_ = false;
+  HANDLE file_ = INVALID_HANDLE_VALUE;
+  std::atomic<bool> cancelled_{false};
+};
+#else
 class LocalWriteFile final : public WriteFile {
  public:
   LocalWriteFile(std::string path, bool overwrite) : path_(std::move(path)), overwrite_(overwrite) {
@@ -73,6 +170,7 @@ class LocalWriteFile final : public WriteFile {
   int fd_ = -1;
   std::atomic<bool> cancelled_{false};
 };
+#endif
 }
 void IndexSpool::Append(std::span<const std::byte> bytes) {
   if (!file_) {

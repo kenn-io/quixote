@@ -5,7 +5,7 @@
 #include <latch>
 #include <limits>
 #include <semaphore>
-#include <unistd.h>
+#include "test_platform.h"
 #include <utility>
 #include "array_fixture.h"
 #include "join.h"
@@ -59,7 +59,9 @@ class BlockingBuild final : public BatchSource {
 void ConsecutiveBuildWithinBudget() {
   const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
   auto runtime = MakeTestRuntime({1, 1, 16 << 20});
-  Session session(runtime, 2 << 20);
+  // Consecutive keys need 1.8 MiB with libstdc++ and 2.2 MiB with MSVC's 1.5x vector
+  // growth; a general hash build needs over 6 MiB.
+  Session session(runtime, 5 << 19);
   std::vector<Cell> keys;
   for (int i = 0; i < 100000; ++i) keys.emplace_back(i - 50000);
   auto build = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {keys})}));

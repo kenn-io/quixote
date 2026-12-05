@@ -29,10 +29,13 @@ __all__ = ["driver_path", "connect", "manifest", "user_manifest_dir", "install_m
 
 
 def driver_path() -> pathlib.Path:
-    """Return the path of the bundled libquixote_adbc shared library."""
+    """Return the path of the bundled Quixote ADBC driver library."""
     from . import _native
 
-    name = "libquixote_adbc.dylib" if sys.platform == "darwin" else "libquixote_adbc.so"
+    if sys.platform == "win32":
+        name = "quixote_adbc.dll"
+    else:
+        name = "libquixote_adbc.dylib" if sys.platform == "darwin" else "libquixote_adbc.so"
     # The driver is installed beside the compiled extension (also for editable installs).
     path = pathlib.Path(_native.__file__).with_name(name)
     if not path.is_file():

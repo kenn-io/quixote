@@ -6,6 +6,9 @@
 #include <ctime>
 #include <cstring>
 #include <random>
+#if defined(_WIN32)
+#include "win32.h"
+#endif
 
 namespace quixote::detail {
 namespace {
@@ -21,9 +24,15 @@ size_t StringBytes(const std::string& value) {
 }
 }  // namespace
 uint64_t QueryProfiler::ThreadCpu() {
+#if defined(_WIN32)
+  uint64_t nanos = 0;
+  win32::ThreadCpuNanos(nanos);
+  return nanos;
+#else
   timespec value{};
   clock_gettime(CLOCK_THREAD_CPUTIME_ID, &value);
   return uint64_t(value.tv_sec) * 1000000000 + value.tv_nsec;
+#endif
 }
 void ProfileMaximum(uint64_t& value, uint64_t sample) {
   std::atomic_ref ref(value);

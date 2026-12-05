@@ -13,7 +13,7 @@ namespace quixote::detail {
 #if defined(QUIXOTE_HAS_MASKED_AVX2) && !defined(QUIXOTE_MASKS_PORTABLE)
 uint64_t SelectInt64MasksAvx2(const std::byte*, uint64_t, int64_t, bool, uint64_t*) noexcept;
 void AddMaskedInt64Avx2(const std::byte*, const std::byte*, uint64_t,
-                        const uint64_t*, uint64_t, std::byte*) noexcept;
+                        const uint64_t*, uint64_t, std::byte* __restrict) noexcept;
 #endif
 namespace {
 template <bool Less>

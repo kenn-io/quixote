@@ -1,0 +1,72 @@
+name: Windows
+
+on:
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  UV_PYTHON_INSTALL_DIR: ${{ github.workspace }}/prefix/python
+
+jobs:
+  tests:
+    runs-on: windows-2025
+    env:
+      CCACHE_MAXSIZE: 2GiB
+      CMAKE_BUILD_PARALLEL_LEVEL: "4"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep LF line endings in the checkout
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: "0.13.0"
+          enable-cache: true
+      - name: Prepare workspace-local tools
+        run: |
+          # Windows' bsdtar reads the xz and zip archives directly.
+          bsdtar=/c/Windows/System32/tar.exe
+          mkdir -p prefix/llvm prefix/ccache
+          curl -fL https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.6/clang+llvm-23.1.6-x86_64-pc-windows-msvc.tar.xz -o prefix/llvm.tar.xz
+          printf '%s  %s\n' 16af05919cf36958dfb4ddaa4fc4d9d4ff577f5daeb76bc112ea49cd8ced82b2 prefix/llvm.tar.xz | sha256sum --check
+          "$bsdtar" -xf prefix/llvm.tar.xz -C prefix/llvm --strip-components=1
+          rm prefix/llvm.tar.xz
+          curl -fL https://github.com/ccache/ccache/releases/download/v4.14.2/ccache-4.14.2-windows-x86_64.zip -o prefix/ccache/ccache.zip
+          printf '%s  %s\n' 6993ce645e53192cec592ee23186200b574ac4c59097ecde8d9cfd681b47ae84 prefix/ccache/ccache.zip | sha256sum --check
+          "$bsdtar" -xf prefix/ccache/ccache.zip -C prefix/ccache --strip-components=1
+          rm prefix/ccache/ccache.zip
+          uv python install --no-bin 3.14.4
+          uv venv prefix/tools --python 3.14.4
+          uv pip install --python prefix/tools cmake==4.4.5 ninja==1.13.2
+          uv sync --locked --no-install-project --group dev --group interop
+          for dir in prefix/llvm/bin prefix/ccache prefix/tools/Scripts; do cygpath -w "$PWD/$dir" >> "$GITHUB_PATH"; done
+      - name: Build and run native tests
+        run: |
+          clang-cl --version
+          uv run --no-sync python scripts/workspace.py check
+          cmake --preset windows
+          cmake --build --preset windows
+          ctest --preset windows --no-tests=error -j 4
+      - name: Run Python tests
+        env:
+          QUIXOTE_TEST_PARQUET: "1"
+        run: |
+          uv pip install --no-build-isolation --no-deps -e .
+          QUIXOTE_TEST_EXTENSION_DIR="$(cygpath -w "$PWD/build/windows")" uv run --no-sync pytest tests/python -q -rfEs
+      - name: Run the ADBC validation suite
+        env:
+          # The suite reads its query files with the locale encoding otherwise.
+          PYTHONUTF8: "1"
+        run: |
+          driver=$(cygpath -w "$PWD/build/windows/quixote_adbc.dll")
+          uv sync --project validation --locked --python 3.14.4
+          cd validation
+          QUIXOTE_ADBC_DRIVER="$driver" uv run --no-sync pytest -q -rfEsxX tests/
+      - name: Compiler cache statistics
+        if: always()
+        run: prefix/ccache/ccache --show-stats || true

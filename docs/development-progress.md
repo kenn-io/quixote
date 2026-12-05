@@ -145,8 +145,26 @@ Still open at 64 cores:
   zone or large offsets that the suite normalizes, and marks `TIMESTAMP(p)`
   precision as partial (stored at an Arrow unit, not rounded to p digits). The
   wheel workflow runs the suite against a candidate wheel's driver on Linux and
-  macOS; Windows does not build yet. Parquet does not yet read or write
-  non-microsecond timestamps, zones other than UTC or time-of-day types.
+  macOS. Parquet does not yet read or write non-microsecond timestamps, zones
+  other than UTC or time-of-day types.
+
+## Windows
+
+- clang-cl (LLVM 23.1.6) with the MSVC runtime builds core, Parquet, the ADBC
+  driver and the Python extension; setup is in
+  [docs/development.md](development.md#windows). The `Windows` workflow runs the
+  native, Python and ADBC validation tests on windows-2025 (x86-64).
+- Checked on a Windows 11 ARM64 host: all 52 native tests pass natively and as an
+  x86-64 build under emulation. The x86-64 build also passes 1,783 Python tests
+  (17 skipped: a POSIX signal test, `os.replace` over an open file, and two
+  Linux-only accounting checks) and the validation suite (326 pass, 12 skip).
+  Python tests need pyarrow, which has no Windows ARM64 wheels.
+- Container growth differs from libstdc++: three Python memory-limit tests and one
+  native join test need 3–35% more working memory on Windows and use measured
+  Windows limits.
+- Not yet: Windows wheels, installed-SDK qualification and the release bundle.
+  The SQL front end needs about 1.5 MiB of stack at its nesting limits, more than
+  a default Windows thread (1 MiB) or macOS secondary thread (512 KiB) provides.
 
 See [docs/user/benchmarks.md](user/benchmarks.md) for current TPC-H reference
 numbers and reproduction steps, [docs/design/engine.md](design/engine.md) for

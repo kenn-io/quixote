@@ -18,6 +18,7 @@
 #include "swiss_table.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdint>
 #if defined(__aarch64__) && defined(__ARM_NEON)

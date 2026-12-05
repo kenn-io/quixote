@@ -16,8 +16,7 @@
 #include <bit>
 #include <cstring>
 #include <limits>
-#include <sys/mman.h>
-#include <unistd.h>
+#include "test_platform.h"
 
 using namespace quixote::detail;
 

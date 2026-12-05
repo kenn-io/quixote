@@ -1,6 +1,7 @@
 """Streaming concatenation through the public query API."""
 from decimal import Decimal
 import os
+import sys
 from threading import Event
 
 import pyarrow as pa
@@ -198,7 +199,9 @@ def test_limited_replay_releases_budget_for_next_sort():
         stream = session.from_arrow(pa.RecordBatchReader.from_batches(batch.schema, [batch] * 16))
         tail = session.from_arrow(pa.record_batch({"v": range(30000)})).sort("v")
         combined = qe.union_all([stream, stream.limit(1), tail])
-        result = combined.select(qe.count_rows()).collect(memory_limit="1 MiB")
+        # Measured needs: 985 KiB on Linux, 1113 KiB on Windows (MSVC's standard library).
+        limit = "1152 KiB" if sys.platform == "win32" else "1 MiB"
+        result = combined.select(qe.count_rows()).collect(memory_limit=limit)
         assert pa.table(result)[0][0].as_py() == 4096 * 16 + 1 + 30000
 
 

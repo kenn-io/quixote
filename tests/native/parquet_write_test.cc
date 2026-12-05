@@ -27,7 +27,7 @@
 #include <fstream>
 #include <latch>
 #include <thread>
-#include <unistd.h>
+#include "test_platform.h"
 
 using namespace quixote;
 using namespace quixote::detail;

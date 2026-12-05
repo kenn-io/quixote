@@ -55,7 +55,7 @@ std::string DecimalString(Int128 value, int scale) {
 float DecimalToFloat32(Int128 coefficient, uint8_t scale) {
   // Keep every digit through strtof so a binary64 intermediate cannot round
   // away the deciding digit at a binary32 midpoint. No decimal point is needed.
-  constexpr auto max_digits = std::numeric_limits<UInt128>::digits10 + 1;
+  constexpr auto max_digits = kUInt128Digits10 + 1;
   std::array<char, 1 + max_digits + sizeof("e-255")> text;
   size_t first = text.size() - 1;
   text.back() = '\0';
