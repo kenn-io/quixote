@@ -1013,7 +1013,7 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
 
     for (const auto& pe : wb.spec->partition_by) {
       auto bv = BindExpr(st, pe, rel.columns);
-      if (bv.is_untyped_null) bv = CoerceTo(st, std::move(bv), Type::Int32, pe.pos);
+      if (bv.is_untyped_null) bv = DefaultUntypedNull(st, std::move(bv), Type::Int32);
       if (detail::ExprAccess::Get(bv.expr).op == detail::Op::Column) {
         part_names.push_back(detail::ExprAccess::Get(bv.expr).name);
       } else {
@@ -1025,7 +1025,7 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
     }
     for (const auto& oe : wb.spec->order_by) {
       auto bv = BindExpr(st, oe.expr, rel.columns);
-      if (bv.is_untyped_null) bv = CoerceTo(st, std::move(bv), Type::Int32, oe.expr.pos);
+      if (bv.is_untyped_null) bv = DefaultUntypedNull(st, std::move(bv), Type::Int32);
       std::string col_name;
       if (detail::ExprAccess::Get(bv.expr).op == detail::Op::Column) {
         col_name = detail::ExprAccess::Get(bv.expr).name;
@@ -1142,7 +1142,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     std::vector<ColumnRef> post_cols;
     for (size_t i = 0; i < resolved_group_by.size(); ++i) {
       auto kb = BindExpr(st, resolved_group_by[i], rel.columns);
-      if (kb.is_untyped_null) kb = CoerceTo(st, std::move(kb), Type::Int32, resolved_group_by[i].pos);
+      if (kb.is_untyped_null) kb = DefaultUntypedNull(st, std::move(kb), Type::Int32);
       std::string kphys = st.FreshCol("__gk");
       gb_keys.push_back(std::move(kb.expr).Alias(kphys));
       genv.keys.push_back({&resolved_group_by[i], kphys, kb.type});
@@ -1336,15 +1336,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       }
     }
     untyped_items.push_back(untyped);
-    if (bv.is_untyped_null) {
-      const auto* param = bv.literal_ast && bv.literal_ast->kind == ExprKind::Param ? bv.literal_ast : nullptr;
-      const auto index = param ? static_cast<size_t>(param->param_index - 1) : SIZE_MAX;
-      if (index < st.insert_param_items.size() && st.insert_param_items[index]) {
-        bv = {LitNull(Type::Int32), Type::Int32, false, param};
-      } else {
-        bv = CoerceTo(st, std::move(bv), Type::Int32, it.expr.pos);
-      }
-    }
+    if (bv.is_untyped_null) bv = DefaultUntypedNull(st, std::move(bv), Type::Int32);
     bound_items.push_back(std::move(bv));
   }
   ApplyWindowStages(st, rel, windows);
@@ -1411,7 +1403,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     // Evaluate extra sort expression before projection, sort, then drop it.
     std::vector<WindowBinding> ord_wins;
     auto ob = BindExpr(st, o.expr, rel.columns, nullptr, &ord_wins);
-    if (ob.is_untyped_null) ob = CoerceTo(st, std::move(ob), Type::Int32, o.expr.pos);
+    if (ob.is_untyped_null) ob = DefaultUntypedNull(st, std::move(ob), Type::Int32);
     ApplyWindowStages(st, rel, ord_wins);
     std::string sp;
     do { sp = st.FreshCol("__ord"); } while (!proj_names.insert(sp).second);
@@ -2045,20 +2037,17 @@ PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st
   std::vector<std::pair<size_t, Type>> param_items;
   if (const auto* select = std::get_if<SelectAst>(&copied.body); select && st.inferred_params &&
       select->items.size() == source_count) {
-    st.insert_param_items.assign(st.inferred_params->size(), false);
     for (size_t i = 0; i < source_of.size(); ++i) {
       if (!source_of[i]) continue;
       const auto& expr = select->items[*source_of[i]].expr;
       if (expr.kind != ExprKind::Param) continue;
       const auto index = static_cast<size_t>(expr.param_index - 1);
       if (index >= st.inferred_params->size()) continue;
-      st.insert_param_items[index] = true;
       param_items.emplace_back(index, schema.fields[i].type);
     }
   }
   Query query = PlanQuery(st, rows).query;
   st.insert_values = nullptr;
-  st.insert_param_items.clear();
   for (const auto& [index, type] : param_items)
     if (!(*st.inferred_params)[index]) (*st.inferred_params)[index] = type;
   return {std::move(target), std::move(schema), std::move(query)};
@@ -2323,6 +2312,8 @@ std::vector<std::optional<Type>> PlanForTypes(const Session& session, const Stat
   } else if (const auto* cp = std::get_if<CopyAst>(&stmt.body)) {
     (void)PlanQuery(st, *cp->query);
   }
+  for (size_t i = 0; i < inferred.size() && i < st.inferred_param_defaults.size(); ++i)
+    if (!inferred[i] && st.inferred_param_defaults[i]) inferred[i] = st.inferred_param_defaults[i];
   return inferred;
 }
 

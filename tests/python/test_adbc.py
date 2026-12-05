@@ -336,6 +336,30 @@ def test_insert_parameters_take_destination_types(conn):
         assert cur.adbc_prepare("INSERT INTO s SELECT $1 WHERE $1 > 0").field(0).type == pa.int64()
         cur.execute("INSERT INTO s SELECT $1 WHERE $1 > 0", pa.record_batch([pa.nulls(1)], names=["p"]))
         assert cur.rowcount == 0
+        # Null checks do not claim generic integer defaults over destination types
+        # or typed comparisons.
+        assert cur.adbc_prepare("INSERT INTO days SELECT $1 WHERE $1 IS NULL").field(0).type == pa.date32()
+        cur.execute("INSERT INTO days SELECT $1 WHERE $1 IS NULL", pa.record_batch([pa.nulls(1)], names=["p"]))
+        assert cur.rowcount == 1
+        assert cur.adbc_prepare("INSERT INTO days SELECT $1 WHERE $1 IS NOT NULL").field(0).type == pa.date32()
+        cur.execute("INSERT INTO days SELECT $1 WHERE $1 IS NOT NULL", pa.record_batch([pa.nulls(1)], names=["p"]))
+        assert cur.rowcount == 0
+        or_sql = "INSERT INTO days SELECT $1 WHERE $1 IS NULL OR $1 > DATE '2024-01-01'"
+        assert cur.adbc_prepare(or_sql).field(0).type == pa.date32()
+        cur.execute(or_sql, pa.record_batch([pa.nulls(1)], names=["p"]))
+        assert cur.rowcount == 1
+        and_sql = "INSERT INTO days SELECT $1 WHERE $1 IS NULL AND $1 = DATE '2024-01-01'"
+        assert cur.adbc_prepare(and_sql).field(0).type == pa.date32()
+        cur.execute(and_sql, pa.record_batch([pa.nulls(1)], names=["p"]))
+        assert cur.rowcount == 0
+        # Ordinary query parameter inference still falls back to generic defaults,
+        # while typed comparisons override preceding null checks.
+        assert cur.adbc_prepare("SELECT ?").field(0).type == pa.int32()
+        assert cur.adbc_prepare("SELECT ? IS NULL").field(0).type == pa.int32()
+        sel_sql = "SELECT $1 WHERE $1 IS NULL OR $1 > DATE '2024-01-01'"
+        assert cur.adbc_prepare(sel_sql).field(0).type == pa.date32()
+        cur.execute(sel_sql, pa.record_batch([pa.nulls(1)], names=["p"]))
+        assert cur.fetchall() == [(None,)]
         stmt = cur.adbc_statement
         stmt.set_sql_query("INSERT INTO days VALUES (? + INTERVAL '1' DAY)")
         stmt.bind(pa.record_batch([pa.array([datetime.date(2024, 1, 1)])], names=["p"]))

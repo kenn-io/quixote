@@ -105,10 +105,9 @@ struct PlannerState {
   std::vector<Type> insert_value_types;
   // Optional parameter type inference sink (non-null only during InferParameterTypes).
   std::vector<std::optional<Type>>* inferred_params = nullptr;
-  // Parameters an INSERT selects directly: a bare select item does not record its
-  // generic Int32 for them, so a use elsewhere in the source or, failing that, the
-  // destination column gives their type.
-  std::vector<bool> insert_param_items;
+  // Generic fallback types (e.g. from IS NULL or bare SELECT items) applied only when
+  // neither a type constraint nor an INSERT destination column determines the parameter.
+  std::vector<std::optional<Type>> inferred_param_defaults;
 
   std::string FreshCol(std::string_view prefix = "__c") {
     return std::string(prefix) + std::to_string(next_col_id++);
@@ -144,6 +143,7 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
                   GroupEnv* group_env = nullptr,
                   std::vector<WindowBinding>* windows = nullptr,
                   std::optional<Type> expected_type = std::nullopt);
+BoundVal DefaultUntypedNull(PlannerState& st, BoundVal val, Type fallback);
 
 // Decorrelates subqueries in top-level WHERE/HAVING predicates and scalar subqueries in expressions.
 // Returns rewritten ExprAst with subqueries replaced by physical columns added to `rel`.
