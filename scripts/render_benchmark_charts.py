@@ -306,18 +306,10 @@ def _verified_total(path: Path, suite: dict, publication: bool) -> tuple[dict, d
     return report, record, report["total_median_ms"] / 1000.0
 
 
-def load_scaling(directory: Path, publication: bool = True) -> dict:
-    """Total median seconds per engine and thread count from one suite output directory.
-
-    One directory is one sweep. `suite.py` refuses to add runs to a directory from
-    another commit, host, dataset or configuration, so everything read here was
-    measured alike. Reports that the suite did not record, or that are incomplete,
-    raise ValueError.
-
-    A chart for publication also needs a clean, committed source tree and runs
-    during which other processes used at most MAX_OTHER_CPU_SHARE of the cores.
-    With `publication` false the chart is drawn anyway and says so.
-    """
+def _load_single_scaling(directory: Path, publication: bool = True,
+                         exclude_engines: set[str] | None = None) -> dict:
+    """Validate and load one suite.py output directory."""
+    excluded = exclude_engines or set()
     suite = json.loads((directory / "suite.json").read_text())
     commit = suite.get("source", {}).get("commit", "")
     dirty = suite.get("source", {}).get("dirty") is not False
@@ -331,8 +323,13 @@ def load_scaling(directory: Path, publication: bool = True) -> dict:
     for path in sorted(directory.glob("*-*t.json")):
         if path.stem.endswith((".tmp", ".failed")):
             continue
+        engine_hint = path.stem.rsplit("-", 1)[0]
+        if engine_hint in excluded:
+            continue
         report, record, seconds = _verified_total(path, suite, publication)
         engine, threads = report["engine"], report["threads"]
+        if engine in excluded:
+            continue
         if versions.setdefault(engine, report["version"]) != report["version"]:
             raise ValueError(f"{path}: {engine} {report['version']} differs from {versions[engine]} at other thread counts")
         if placements.setdefault(threads, record.get("cpus") or []) != (record.get("cpus") or []):
@@ -343,10 +340,87 @@ def load_scaling(directory: Path, publication: bool = True) -> dict:
         raise ValueError(f"{directory}: no engine reports")
     # A missing report would leave a gap that the line draws straight across.
     present = {r["result"] for r in records}
-    missing = sorted(r["result"] for r in suite.get("runs", []) if r.get("result") and r["result"] not in present)
+    missing = sorted(
+        r["result"]
+        for r in suite.get("runs", [])
+        if r.get("result") and r.get("engine") not in excluded and r["result"] not in present
+    )
     if missing:
         raise ValueError(f"{directory}: suite.json records {', '.join(missing)}, which is missing")
     return {"suite": suite, "totals": totals, "versions": versions, "commits": dict.fromkeys(totals, built),
+            "records": records, "placements": placements}
+
+
+def _check_compatible_baseline(primary_suite: dict, baseline_suite: dict,
+                               primary_dir: Path, baseline_dir: Path) -> None:
+    """Ensure a competitor baseline sweep matches the primary sweep's host, dataset, and settings."""
+    p_host = primary_suite.get("host") or {}
+    b_host = baseline_suite.get("host") or {}
+    checks = [
+        ("data_scale", primary_suite.get("data_scale"), baseline_suite.get("data_scale")),
+        ("dataset_sha256", primary_suite.get("dataset_sha256"), baseline_suite.get("dataset_sha256")),
+        ("host.cpu_model", p_host.get("cpu_model"), b_host.get("cpu_model")),
+        ("host.machine", p_host.get("machine"), b_host.get("machine")),
+        ("host.visible_cpus", p_host.get("visible_cpus"), b_host.get("visible_cpus")),
+        ("pin", primary_suite.get("pin"), baseline_suite.get("pin")),
+        ("numa_node", primary_suite.get("numa_node"), baseline_suite.get("numa_node")),
+        ("timed_runs", primary_suite.get("timed_runs"), baseline_suite.get("timed_runs")),
+    ]
+    mismatches = [
+        f"{label}: primary={p_val!r} vs baseline={b_val!r}"
+        for label, p_val, b_val in checks
+        if p_val != b_val
+    ]
+    if not primary_suite.get("dataset_sha256"):
+        mismatches.append("dataset_sha256: missing from suite.json")
+    if mismatches:
+        raise ValueError(
+            f"{primary_dir} and baseline {baseline_dir} are not comparable ("
+            + "; ".join(mismatches) + ")"
+        )
+
+
+def load_scaling(directory: Path, publication: bool = True,
+                 baseline_dir: Path | None = None) -> dict:
+    """Total median seconds per engine and thread count from one suite output directory,
+    optionally overlaid onto competitor engines from a verified same-host baseline sweep.
+
+    When `baseline_dir` is given, every engine measured in `directory` is taken solely from
+    `directory` (never mixing thread counts of one engine across directories), and any other
+    engines (typically static DuckDB, Acero, and DataFusion runs) are taken from `baseline_dir`
+    after verifying matching host, dataset hash, pinning, NUMA node, timed run count, and per-
+    thread CPU placement.
+
+    A chart for publication also needs clean, committed source trees and runs during which
+    other processes used at most MAX_OTHER_CPU_SHARE of the cores. With `publication` false
+    the chart is drawn anyway and says so.
+    """
+    primary = _load_single_scaling(directory, publication=publication)
+    if baseline_dir is None:
+        return {k: v for k, v in primary.items() if k != "placements"}
+
+    baseline = _load_single_scaling(
+        baseline_dir, publication=publication, exclude_engines=set(primary["totals"])
+    )
+    _check_compatible_baseline(primary["suite"], baseline["suite"], directory, baseline_dir)
+
+    placements = dict(primary["placements"])
+    totals = {engine: dict(series) for engine, series in primary["totals"].items()}
+    versions = dict(primary["versions"])
+    commits = dict(primary["commits"])
+    records = list(primary["records"])
+    for engine, series in baseline["totals"].items():
+        for threads in series:
+            b_cpus = baseline["placements"][threads]
+            if placements.setdefault(threads, b_cpus) != b_cpus:
+                raise ValueError(
+                    f"{baseline_dir}: {engine} at {threads} threads bound to different CPUs than {directory}"
+                )
+        totals[engine] = dict(series)
+        versions[engine] = baseline["versions"][engine]
+        commits[engine] = baseline["commits"][engine]
+        records.extend(r for r in baseline["records"] if r["engine"] == engine)
+    return {"suite": primary["suite"], "totals": totals, "versions": versions, "commits": commits,
             "records": records}
 
 
@@ -493,26 +567,46 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR,
                         help="Checkout of the benchmark-data branch (default: build/benchmark-data)")
+    parser.add_argument("--scaling-dir", type=Path, default=None,
+                        help="Suite output directory to render scaling SVGs from")
+    parser.add_argument("--baseline-dir", type=Path, default=None,
+                        help="Verified same-host suite directory providing static competitor engine baselines "
+                             "(used with --scaling-dir)")
+    parser.add_argument("--out-dir", type=Path, default=ASSETS_DIR,
+                        help="Output directory for generated SVGs (default: docs/user/assets)")
+    parser.add_argument("--allow-local", action="store_true",
+                        help="Allow uncommitted or noisy runs when rendering scaling charts locally")
     args = parser.parse_args()
+    if args.baseline_dir is not None and args.scaling_dir is None:
+        parser.error("--baseline-dir requires --scaling-dir")
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    if args.scaling_dir is not None:
+        data = load_scaling(args.scaling_dir, publication=not args.allow_local, baseline_dir=args.baseline_dir)
+        scale = data["suite"].get("data_scale")
+        stem = f"tpch-sf{scale}-scaling" if scale else "tpch-scaling"
+        for mode in ("light", "dark"):
+            (args.out_dir / f"{stem}-{mode}.svg").write_text(render_scaling_svg(data, mode))
+        print(f"Wrote scaling SVG assets to {args.out_dir}")
+        return
+
     runs = args.data_dir / "tpch" / "sf100-8t"
     if not runs.is_dir():
         parser.exit(1, f"{runs} not found. Check out the benchmark-data branch first:\n"
                        "  git fetch origin benchmark-data\n"
                        "  git worktree add build/benchmark-data benchmark-data\n")
-    ASSETS_DIR.mkdir(parents=True, exist_ok=True)
     linux = _load_suite(runs / "linux-quixote-duckdb.json", runs / "linux-datafusion.json")
     m4 = _load_suite(runs / "m4-quixote-duckdb.json", runs / "m4-datafusion.json")
 
     for mode in ("light", "dark"):
-        (ASSETS_DIR / f"tpch-sf100-summary-{mode}.svg").write_text(
+        (args.out_dir / f"tpch-sf100-summary-{mode}.svg").write_text(
             render_summary_svg(linux, m4, mode)
         )
-        (ASSETS_DIR / f"tpch-sf100-queries-{mode}.svg").write_text(
+        (args.out_dir / f"tpch-sf100-queries-{mode}.svg").write_text(
             render_queries_svg(linux, m4, mode)
         )
 
-    (ASSETS_DIR / "logo.svg").write_text(render_logo_svg())
-    print(f"Wrote SVG assets to {ASSETS_DIR}")
+    (args.out_dir / "logo.svg").write_text(render_logo_svg())
+    print(f"Wrote SVG assets to {args.out_dir}")
 
 
 if __name__ == "__main__":

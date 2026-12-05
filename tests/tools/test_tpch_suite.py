@@ -527,3 +527,72 @@ def test_a_background_limit_is_refused_where_it_cannot_be_measured(tmp_path: Pat
         suite.main()
     assert "--max-background-cpus needs /proc/stat" in capsys.readouterr().err
     assert not (tmp_path / "out").exists()
+
+
+def test_load_scaling_overlays_quixote_onto_verified_competitor_baseline(tmp_path: Path, monkeypatch):
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import render_benchmark_charts as charts
+
+    baseline = _scaling_dir(
+        tmp_path, "baseline", "a" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("quixote", 8, 50.0), ("quixote", 1, 300.0), ("duckdb", 8, 30.0), ("acero", 8, 60.0)],
+    )
+    # Mark baseline's old quixote run noisy; it must not block overlaying a fresh clean quixote sweep.
+    _rewrite(baseline / "suite.json", lambda m: next(
+        r for r in m["runs"] if r["engine"] == "quixote" and r["threads"] == 8
+    ).update(other_cpu_s=999.0))
+    primary = _scaling_dir(
+        tmp_path, "primary", "b" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("quixote", 8, 22.0), ("quixote", 4, 40.0)],
+    )
+    _rewrite(primary / "suite.json", lambda m: [r.update(started_utc="2026-12-05T10:00:00Z") for r in m["runs"]])
+
+    data = charts.load_scaling(primary, baseline_dir=baseline)
+    # Never mixes old baseline quixote (1t) with new primary quixote (4t, 8t).
+    assert data["totals"] == {"quixote": {8: 22.0, 4: 40.0}, "duckdb": {8: 30.0}, "acero": {8: 60.0}}
+    assert data["commits"] == {"quixote": "b" * 40, "duckdb": "a" * 40, "acero": "a" * 40}
+    svg = charts.render_scaling_svg(data, "light")
+    assert "Quixote bbbbbbb" in svg and "2026-12-04 to 2026-12-05" in svg and "22.0s" in svg
+
+    # CLI renders light and dark scaling SVGs cleanly from --scaling-dir + --baseline-dir.
+    out_dir = tmp_path / "assets"
+    monkeypatch.setattr(sys, "argv", [
+        "render_benchmark_charts.py", "--scaling-dir", str(primary),
+        "--baseline-dir", str(baseline), "--out-dir", str(out_dir),
+    ])
+    charts.main()
+    assert (out_dir / "tpch-scaling-light.svg").exists() and (out_dir / "tpch-scaling-dark.svg").exists()
+
+
+def test_load_scaling_rejects_incompatible_or_noisy_baseline(tmp_path: Path, monkeypatch):
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import render_benchmark_charts as charts
+
+    primary = _scaling_dir(tmp_path, "primary", "b" * 40, "Threadripper 5995WX", [("quixote", 8, 20.0)])
+
+    wrong_cpu = _scaling_dir(tmp_path, "wrong_cpu", "a" * 40, "EPYC 7763", [("duckdb", 8, 30.0)])
+    with pytest.raises(ValueError, match="host.cpu_model"):
+        charts.load_scaling(primary, baseline_dir=wrong_cpu)
+
+    wrong_data = _scaling_dir(tmp_path, "wrong_data", "a" * 40, "Threadripper 5995WX", [("duckdb", 8, 30.0)])
+    _rewrite(wrong_data / "suite.json", lambda m: m.update(dataset_sha256="e" * 64))
+    with pytest.raises(ValueError, match="dataset_sha256"):
+        charts.load_scaling(primary, baseline_dir=wrong_data)
+
+    wrong_cpus = _scaling_dir(tmp_path, "wrong_cpus", "a" * 40, "Threadripper 5995WX", [("duckdb", 8, 30.0)])
+    _rewrite(wrong_cpus / "suite.json", lambda m: m["runs"][0].update(cpus=list(range(8, 16))))
+    with pytest.raises(ValueError, match="different CPUs"):
+        charts.load_scaling(primary, baseline_dir=wrong_cpus)
+
+    noisy_competitor = _scaling_dir(tmp_path, "noisy_comp", "a" * 40, "Threadripper 5995WX", [("duckdb", 8, 30.0)])
+    _rewrite(noisy_competitor / "suite.json", lambda m: m["runs"][0].update(other_cpu_s=50.0))
+    with pytest.raises(ValueError, match="other processes used"):
+        charts.load_scaling(primary, baseline_dir=noisy_competitor)
+
+    no_extra_engines = _scaling_dir(tmp_path, "quixote_only", "a" * 40, "Threadripper 5995WX", [("quixote", 8, 30.0)])
+    with pytest.raises(ValueError, match="no engine reports"):
+        charts.load_scaling(primary, baseline_dir=no_extra_engines)
+
+    monkeypatch.setattr(sys, "argv", ["render_benchmark_charts.py", "--baseline-dir", str(wrong_cpu)])
+    with pytest.raises(SystemExit):
+        charts.main()
