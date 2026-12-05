@@ -725,7 +725,16 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       } else {
         ProfileScope acquire(output_->scan_op);
         work = Acquire<spillable>(query, index, remaining, wake_after_lock);
-        if (!work) return eof_ && active_ == 0 ? InvokeResult::Ready : InvokeResult::Waiting;
+        if (!work) {
+          if (eof_ && active_ == 0) {
+            if (ordered_.empty()) return InvokeResult::Ready;
+            std::lock_guard output_lock(output_->mutex);
+            if (!output_->Full()) return InvokeResult::Ready;
+            ordered_waiting_ = true;
+            return output_->BlockProducer();
+          }
+          return InvokeResult::Waiting;
+        }
         if (!plan_->aggregate) ordered_.Reserve(slot, next_ordinal_++, 1);
       }
       ++active_;

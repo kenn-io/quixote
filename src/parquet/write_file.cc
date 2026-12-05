@@ -98,8 +98,8 @@ class LocalWriteFile final : public WriteFile {
     const auto base = win32::Widen(path_) + L".quixote-" + std::to_wstring(GetCurrentProcessId()) + L"-";
     for (;;) {
       auto name = base + std::to_wstring(counter.fetch_add(1, std::memory_order_relaxed));
-      file_ = CreateFileW(name.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL,
-                          nullptr);
+      file_ = CreateFileW(name.c_str(), GENERIC_WRITE | DELETE, FILE_SHARE_READ, nullptr, CREATE_NEW,
+                          FILE_ATTRIBUTE_NORMAL, nullptr);
       if (file_ != INVALID_HANDLE_VALUE) {
         temporary_ = std::move(name);
         return;

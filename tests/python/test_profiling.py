@@ -150,6 +150,21 @@ def test_exported_stream_publishes_profile(consume):
         assert profile.total_wall_ms > 0
 
 
+def test_stream_parks_workers_after_eof_with_buffered_output():
+    import time
+
+    # Three 32,768-row slices leave one batch in the channel and two in the
+    # 4-slot ordered buffer after EOF; workers must park instead of spinning.
+    table = pa.table({"x": list(range(65_537))})
+    with qe.Runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
+        stream = session.from_arrow(table).select((qe.col("x") + 1).alias("y")).stream(profile=True)
+        time.sleep(0.08)
+        assert sum(b.num_rows for b in stream) == 65_537
+        profile = stream.profile
+    assert profile is not None
+    assert profile.total_cpu_ms < profile.total_wall_ms
+
+
 if os.environ.get("QUIXOTE_TEST_PARQUET"):
     @pytest.mark.parametrize("duplicate", [False, True])
     def test_sparse_inner_join_projects_probe_columns(tmp_path, duplicate):
