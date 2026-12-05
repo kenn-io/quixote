@@ -125,6 +125,8 @@ jobs:
           tar -xf prefix/ccache/archive -C prefix/ccache --strip-components=1
           rm prefix/ccache/archive
           echo "$PWD/prefix/ccache" >> "$GITHUB_PATH"
+          # The restored cache carries earlier runs' counts; report this run's.
+          prefix/ccache/ccache --zero-stats
       - name: Prepare Windows workspace-local tools
         if: runner.os == 'Windows'
         env:
@@ -146,6 +148,8 @@ jobs:
           uv pip install --python prefix/tools cmake==4.4.5 ninja==1.13.2
           uv sync --frozen --no-install-project --group release
           for dir in prefix/llvm/bin prefix/ccache prefix/tools/Scripts; do cygpath -w "$PWD/$dir" >> "$GITHUB_PATH"; done
+          # The restored cache carries earlier runs' counts; report this run's.
+          prefix/ccache/ccache --zero-stats
       - name: Prepare Linux linker
         if: runner.os == 'Linux'
         run: |
