@@ -352,6 +352,16 @@ def test_insert_parameters_take_destination_types(conn):
         assert cur.adbc_prepare(and_sql).field(0).type == pa.date32()
         cur.execute(and_sql, pa.record_batch([pa.nulls(1)], names=["p"]))
         assert cur.rowcount == 0
+        for sql, expected_rows in [
+            ("INSERT INTO days SELECT $1 WHERE COALESCE($1, NULL) IS NULL OR $1 > DATE '2024-01-01'", 1),
+            ("INSERT INTO days SELECT $1 WHERE CASE WHEN TRUE THEN $1 ELSE NULL END IS NULL OR $1 > DATE '2024-01-01'", 1),
+            ("INSERT INTO days SELECT $1 WHERE $1 IN (NULL) OR $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 WHERE $1 BETWEEN NULL AND NULL OR $1 > DATE '2024-01-01'", 0),
+        ]:
+            assert cur.adbc_prepare(sql).field(0).type == pa.date32()
+            cur.execute(sql, pa.record_batch([pa.nulls(1)], names=["p"]))
+            assert cur.rowcount == expected_rows
+        assert cur.adbc_prepare("SELECT COALESCE(?, NULL)").field(0).type == pa.int32()
         # Ordinary query parameter inference still falls back to generic defaults,
         # while typed comparisons override preceding null checks.
         assert cur.adbc_prepare("SELECT ?").field(0).type == pa.int32()

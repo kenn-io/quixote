@@ -740,6 +740,8 @@ std::optional<Type> UnifyComparisonList(PlannerState& st, BoundVal& probe, std::
     exact_decimals = false;
     typed = Type::Float64;
   }
+  const bool has_type = typed.has_value() || !probe.is_untyped_null ||
+      std::any_of(items.begin(), items.end(), [](const BoundVal& it) { return !it.is_untyped_null; });
   if (!typed) {
     // Only quoted string literals and/or bare NULLs appeared.
     if (!probe.is_untyped_null) typed = probe.type;
@@ -780,8 +782,13 @@ std::optional<Type> UnifyComparisonList(PlannerState& st, BoundVal& probe, std::
     }
     return std::nullopt;
   }
-  probe = CoerceTo(st, std::move(probe), *typed, pos);
-  for (auto& it : items) it = CoerceTo(st, std::move(it), *typed, pos);
+  if (has_type) {
+    probe = CoerceTo(st, std::move(probe), *typed, pos);
+    for (auto& it : items) it = CoerceTo(st, std::move(it), *typed, pos);
+  } else {
+    probe = DefaultUntypedNull(st, std::move(probe), *typed);
+    for (auto& it : items) it = DefaultUntypedNull(st, std::move(it), *typed);
+  }
   return *typed;
 }
 
@@ -1195,8 +1202,11 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
       // and untyped NULLs take the anchor's type.
       const Type common = anchor ? anchor->type : Type::Int32;
       for (auto& op : ops) {
-        if (op.is_untyped_null || op.type.id() != TypeId::Decimal128 || common.id() != TypeId::Decimal128)
+        if (!anchor) {
+          op = DefaultUntypedNull(st, std::move(op), common);
+        } else if (op.is_untyped_null || op.type.id() != TypeId::Decimal128 || common.id() != TypeId::Decimal128) {
           op = CoerceTo(st, std::move(op), common, ast.pos);
+        }
       }
       Expr res = detail::ExprAccess::Between(std::move(ops[0].expr), std::move(ops[1].expr), std::move(ops[2].expr),
                                              ast.flag2);
@@ -1302,15 +1312,19 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
         if (!else_val.is_untyped_null) {
           result_type = result_type ? CommonSqlType(*result_type, else_val.type, ast.args.back().pos) : else_val.type;
         }
+        const bool has_type = result_type.has_value() || expected_type.has_value();
         const Type target = result_type.value_or(expected_type.value_or(Type::Int32));
         std::vector<Expr> when_then;
         when_then.reserve(when_vals.size() * 2);
         for (size_t i = 0; i < when_vals.size(); ++i) {
-          auto tv = CoerceTo(st, std::move(then_vals[i]), target, then_pos[i]);
+          auto tv = has_type ? CoerceTo(st, std::move(then_vals[i]), target, then_pos[i])
+                             : DefaultUntypedNull(st, std::move(then_vals[i]), target);
           when_then.push_back(std::move(when_vals[i].expr));
           when_then.push_back(std::move(tv.expr));
         }
-        Expr else_expr = CoerceTo(st, std::move(else_val), target, ast.pos).expr;
+        Expr else_expr = (has_type ? CoerceTo(st, std::move(else_val), target, ast.pos)
+                                   : DefaultUntypedNull(st, std::move(else_val), target))
+                             .expr;
         return {detail::ExprAccess::SimpleCase(std::move(operand.expr), std::move(when_then), std::move(else_expr)),
                 target, false, nullptr};
       }
@@ -1334,10 +1348,14 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
       if (!else_val.is_untyped_null) {
         result_type = result_type ? CommonSqlType(*result_type, else_val.type, ast.args.back().pos) : else_val.type;
       }
+      const bool has_type = result_type.has_value() || expected_type.has_value();
       const Type target = result_type.value_or(expected_type.value_or(Type::Int32));
-      Expr cur = CoerceTo(st, std::move(else_val), target, ast.pos).expr;
+      Expr cur = (has_type ? CoerceTo(st, std::move(else_val), target, ast.pos)
+                           : DefaultUntypedNull(st, std::move(else_val), target))
+                     .expr;
       for (size_t i = arms.size(); i > 0; --i) {
-        auto tv = CoerceTo(st, std::move(arms[i - 1].then_val), target, arms[i - 1].pos);
+        auto tv = has_type ? CoerceTo(st, std::move(arms[i - 1].then_val), target, arms[i - 1].pos)
+                           : DefaultUntypedNull(st, std::move(arms[i - 1].then_val), target);
         cur = IfElse(std::move(arms[i - 1].cond), std::move(tv.expr), std::move(cur));
       }
       return {std::move(cur), target, false, nullptr};
@@ -1392,10 +1410,15 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
           if (!bv.is_untyped_null) unified = unified ? CommonSqlType(*unified, bv.type, a.pos) : bv.type;
           vals.push_back(std::move(bv));
         }
+        const bool has_type = unified.has_value() || expected_type.has_value();
         const Type target = unified.value_or(expected_type.value_or(Type::Int32));
         std::vector<Expr> exprs;
         exprs.reserve(vals.size());
-        for (auto& bv : vals) exprs.push_back(CoerceTo(st, std::move(bv), target, ast.pos).expr);
+        for (auto& bv : vals) {
+          auto cv = has_type ? CoerceTo(st, std::move(bv), target, ast.pos)
+                             : DefaultUntypedNull(st, std::move(bv), target);
+          exprs.push_back(std::move(cv.expr));
+        }
         if (exprs.size() == 1) return {std::move(exprs[0]), target, false, nullptr};
         return {Coalesce(std::move(exprs)), target, false, nullptr};
       }

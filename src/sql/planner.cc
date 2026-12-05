@@ -236,7 +236,8 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
     std::vector<Expr> proj;
     proj.reserve(ncols);
     for (size_t c = 0; c < ncols; ++c) {
-      auto cv = CoerceTo(st, std::move(bound_rows[r][c]), out_cols[c].type, rows[r][c].pos);
+      auto cv = unified[c] ? CoerceTo(st, std::move(bound_rows[r][c]), out_cols[c].type, rows[r][c].pos)
+                           : DefaultUntypedNull(st, std::move(bound_rows[r][c]), out_cols[c].type);
       proj.push_back(std::move(cv.expr).Alias(phys_names[c]));
     }
     Query rq = one_row.Select(std::move(proj));
