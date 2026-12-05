@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include "quixote/error.h"
+#include "path_text.h"
 #include "runtime.h"
 #include <algorithm>
 #include <filesystem>
@@ -339,13 +340,13 @@ void SessionCatalog::SetParquetHooks(ParquetSqlHooks hooks) {
 
 std::vector<std::string> CatalogAccess::ExpandParquetPath(const std::string& path) {
   std::error_code ec;
-  const std::filesystem::path p(path);
+  const auto p = PathFromText(path);
   if (std::filesystem::is_directory(p, ec)) {
     std::vector<std::string> files;
     for (const auto& entry : std::filesystem::directory_iterator(p, ec)) {
       if (ec) throw EngineError(ErrorCode::IO, "failed to read Parquet directory: " + path);
       if (entry.is_regular_file(ec) && entry.path().extension() == ".parquet")
-        files.push_back(entry.path().string());
+        files.push_back(PathText(entry.path()));
     }
     if (files.empty())
       throw EngineError(ErrorCode::Invalid, "Parquet directory contains no .parquet files: " + path);

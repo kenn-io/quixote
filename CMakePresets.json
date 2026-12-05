@@ -67,6 +67,7 @@
         "CMAKE_C_COMPILER": "clang-cl",
         "CMAKE_CXX_COMPILER": "clang-cl",
         "CMAKE_LINKER_TYPE": "LLD",
+        "CMAKE_MSVC_DEBUG_INFORMATION_FORMAT": "Embedded",
         "CMAKE_EXPORT_COMPILE_COMMANDS": true,
         "QUIXOTE_DEVELOPER_MODE": true,
         "BUILD_TESTING": true,

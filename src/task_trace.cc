@@ -12,13 +12,7 @@
 #include <filesystem>
 #include <stdexcept>
 #include <thread>
-#if defined(_WIN32)
-#include <process.h>
-#include "win32.h"
-#define getpid _getpid
-#else
 #include <unistd.h>
-#endif
 
 namespace quixote::detail::task_trace {
 namespace {
@@ -61,18 +55,12 @@ struct Recorder::Impl {
     recording.store(false, std::memory_order_relaxed);
   }
   uint64_t CPU() noexcept {
-#if defined(_WIN32)
-    uint64_t nanos = 0;
-    if (!win32::ThreadCpuNanos(nanos)) clock_error.store(true, std::memory_order_relaxed);
-    return nanos;
-#else
     timespec time{};
     if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time) != 0) {
       clock_error.store(true, std::memory_order_relaxed);
       return 0;
     }
     return uint64_t(time.tv_sec) * 1000000000 + time.tv_nsec;
-#endif
   }
   uint64_t CPUElapsed(uint64_t begin) noexcept {
     const auto end = CPU();

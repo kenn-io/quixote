@@ -1839,6 +1839,13 @@ class GraceJoin {
   std::optional<SpillFile> previous_hits_, next_hits_;
 };
 
+struct JoinSequence {
+  KeyRange range;
+  size_t active = 0, cursor = 0;
+  uint32_t base = 0;
+  bool matches = true;
+};
+
 class JoinState {
  public:
   JoinState(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
@@ -2321,13 +2328,7 @@ class JoinState {
   std::shared_ptr<BudgetResource> resource_;
   std::shared_ptr<QueryBudget> budget_;
   const JoinPlan& plan_;
-  struct Sequence {
-    KeyRange range;
-    size_t active = 0, cursor = 0;
-    uint32_t base = 0;
-    bool matches = true;
-  };
-  std::optional<Sequence> sequence_;
+  std::optional<JoinSequence> sequence_;
   std::optional<BuildStore> store_;
   std::pmr::vector<bool> matched_build_;
   size_t tail_position_ = 0;

@@ -137,3 +137,16 @@ def test_lit_null_is_typed():
         result = s.from_arrow(pa.table({"x": [1]})).select(qe.lit_null(qe.Type.utf8).alias("n")).collect()
     assert pa.table(result).schema.field("n").type == pa.string()
     assert rows(result) == [{"n": None}]
+
+
+def test_parquet_directory_non_ascii_paths(session, tmp_path):
+    if not os.environ.get("QUIXOTE_TEST_PARQUET"):
+        pytest.skip("requires the optional Parquet component")
+    directory = tmp_path / "café_dir"
+    directory.mkdir()
+    pq.write_table(pa.table({"x": [1, 2]}), directory / "données.parquet")
+    pq.write_table(pa.table({"x": [3]}), directory / "résumé.parquet")
+    session.register("dir_tbl", directory)
+    assert rows(session.sql("SELECT x FROM dir_tbl ORDER BY x").collect()) == [{"x": 1}, {"x": 2}, {"x": 3}]
+    escaped = str(directory).replace("'", "''")
+    assert rows(session.sql(f"SELECT sum(x) AS total FROM read_parquet('{escaped}')").collect()) == [{"total": 6}]

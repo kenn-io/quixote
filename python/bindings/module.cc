@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "bindings.h"
+#include "path_text.h"
 #include "quixote/error.h"
 #include "quixote/sql.h"
 #ifdef QUIXOTE_WITH_PARQUET
@@ -315,7 +316,7 @@ void Bind(nb::module_& module) {
     .def("__init__", [](PyRuntime* self, nb::handle cpu, nb::handle io, nb::handle memory,
                         const std::string& executor, nb::handle directory, nb::handle max_spill) {
       auto options = RuntimeOptions{Threads(cpu), Threads(io), Bytes(memory)};
-      if (!directory.is_none()) options.spill_directory = FilePath(directory);
+      if (!directory.is_none()) options.spill_directory = detail::PathFromText(FilePath(directory));
       options.max_spill_bytes = Bytes(max_spill, "max_spill_bytes", true);
       WithoutGil unlock;
       if (executor == "thread_pool") new (self) PyRuntime{Runtime::Make(options)};

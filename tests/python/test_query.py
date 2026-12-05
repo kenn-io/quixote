@@ -333,3 +333,15 @@ def test_runtime_spill_directory_access(tmp_path):
         assert pa.table(session.from_arrow(inputs()).sort("x").limit(1).collect())["x"][0].as_py() == 1
         assert runtime.stats()["total_spilled_bytes"] == 0
         assert list(directory.iterdir()) == []
+
+
+def test_runtime_non_ascii_spill_directory(tmp_path):
+    directory = tmp_path / "café_runs"
+    with qe.Runtime(cpu_threads=1, spill_directory=directory) as runtime, qe.Session(runtime) as session:
+        assert directory.is_dir()
+        assert list(tmp_path.iterdir()) == [directory]
+        data = pa.table({"x": list(range(50_000, 0, -1)), "pad": ["a" * 64] * 50_000})
+        out = pa.table(session.from_arrow(data).sort("x").stream(memory_limit="2 MiB"))
+        assert out["x"][:3].to_pylist() == [1, 2, 3]
+        assert runtime.stats()["total_spilled_bytes"] > 0
+        assert list(directory.iterdir()) == []

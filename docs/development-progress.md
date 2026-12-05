@@ -162,7 +162,8 @@ Still open at 64 cores:
 - Container growth differs from libstdc++: three Python memory-limit tests and one
   native join test need 3–35% more working memory on Windows and use measured
   Windows limits.
-- Not yet: Windows wheels, installed-SDK qualification and the release bundle.
+- Not yet: Windows wheels, installed-SDK qualification, `QUIXOTE_TASK_TRACE` and
+  the release bundle.
   The SQL front end needs about 1.5 MiB of stack at its nesting limits, more than
   a default Windows thread (1 MiB) or macOS secondary thread (512 KiB) provides.
 

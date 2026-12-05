@@ -65,19 +65,27 @@ inline bool TransferAt(bool write, HANDLE file, uint64_t offset, void* data, DWO
 // CPU time of the calling thread, in nanoseconds. GetThreadTimes advances only at
 // scheduler ticks (about 15.6 ms), so short tasks would read as zero. The thread's
 // cycle count is continuous; its rate is measured once against the performance
-// counter, so the result is approximate when the clock speed changes.
+// counter, taking the smallest ratio across several short spins so scheduling
+// pauses during calibration do not inflate the cached scale.
 inline double NanosPerCycle() {
   static const double scale = [] {
-    LARGE_INTEGER frequency, start, now;
-    ULONG64 first = 0, last = 0;
+    LARGE_INTEGER frequency{};
+    if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0) return 0.0;
+    const LONGLONG span = frequency.QuadPart >= 1000 ? frequency.QuadPart / 1000 : 1;
     const HANDLE thread = GetCurrentThread();
-    QueryPerformanceFrequency(&frequency);
-    QueryPerformanceCounter(&start);
-    QueryThreadCycleTime(thread, &first);
-    do QueryPerformanceCounter(&now); while (now.QuadPart - start.QuadPart < frequency.QuadPart / 500);
-    QueryThreadCycleTime(thread, &last);
-    const double nanos = double(now.QuadPart - start.QuadPart) * 1e9 / double(frequency.QuadPart);
-    return last > first ? nanos / double(last - first) : 0.0;
+    double best = 0.0;
+    for (int sample = 0; sample < 7; ++sample) {
+      LARGE_INTEGER start{}, now{};
+      ULONG64 first = 0, last = 0;
+      QueryPerformanceCounter(&start);
+      if (!QueryThreadCycleTime(thread, &first)) continue;
+      do QueryPerformanceCounter(&now); while (now.QuadPart - start.QuadPart < span);
+      if (!QueryThreadCycleTime(thread, &last) || last <= first || now.QuadPart <= start.QuadPart) continue;
+      const double nanos = double(now.QuadPart - start.QuadPart) * 1e9 / double(frequency.QuadPart);
+      const double ratio = nanos / double(last - first);
+      if (best == 0.0 || ratio < best) best = ratio;
+    }
+    return best;
   }();
   return scale;
 }
