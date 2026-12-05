@@ -18,6 +18,7 @@ nav = [
   { "Parquet" = "parquet.md" },
   { "Profiling" = "profiling.md" },
   { "Benchmarks" = "benchmarks.md" },
+  { "Contribute" = "contribute.md" },
   { "Reference" = "semantics.md" },
   { "Changelog" = "changelog.md" },
 ]

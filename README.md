@@ -13,6 +13,21 @@ runs it on as many threads as you give it. It also ships an ADBC driver.
 Quixote is an alpha release (`0.2.0`), and its APIs will change.
 Documentation is at [quixote.sh](https://quixote.sh/).
 
+## Built by coding agents, and open to yours
+
+Quixote is also a research project. AI coding agents wrote most of its code,
+working from the rules in [AGENTS.md](AGENTS.md): write a failing test first,
+check every benchmark answer against a reference, measure on a quiet machine,
+keep the results that went badly. A maintainer reviews and merges the work.
+
+The open question is how far that can go. You can help answer it by pointing
+your own coding agent at one of the
+[open problems](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready)
+and spending your tokens on it. The biggest right now is the SQL frontend:
+it gets every TPC-H answer right, but it is many times slower than the
+hand-written plans the benchmarks use. [CONTRIBUTING.md](CONTRIBUTING.md)
+explains how to start.
+
 ## TPC-H benchmarks
 
 <picture>

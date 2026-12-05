@@ -12,6 +12,7 @@ and Quixote runs it on as many threads as you give it.
 <div class="qx-actions" markdown>
 [Install](installation.md){ .md-button .md-button--primary }
 [Benchmarks](benchmarks.md){ .md-button }
+[Contribute with your agent](contribute.md){ .md-button }
 [GitHub](https://github.com/kenn-io/quixote){ .md-button }
 </div>
 
@@ -71,6 +72,14 @@ inner loops use AVX2 on x86-64 processors that have it and NEON on Arm.
 grouped aggregates, joins and set operations that outgrow it can write
 temporary files to disk. A query profile shows time, rows and memory for each
 operator, and exports a timeline you can open in Perfetto.
+
+## Built by coding agents
+
+Quixote is also a research project. AI coding agents wrote most of its code,
+working from rules that require a failing test before each fix, a reference
+answer for every benchmark query and a measurement for every speed claim. A
+maintainer reviews and merges the work. You can join in by pointing your own
+agent at an open problem: see [Contribute with your agent](contribute.md).
 
 ## Status
 
