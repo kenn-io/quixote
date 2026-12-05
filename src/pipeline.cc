@@ -1014,6 +1014,15 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       ordered_.DirectSlot(index).reset();
       return InvokeResult::Cancelled;
     }
+    if (!scan_) {
+      std::lock_guard output_lock(output_->mutex);
+      if (output_->failed) return InvokeResult::Cancelled;
+      if (!output_->finished) {
+        output_->finished = true;
+        output_->Notify();
+      }
+      return InvokeResult::Finished;
+    }
     auto& local = locals_[index];
     auto& pending = ordered_.DirectSlot(index);
     if (pending) {

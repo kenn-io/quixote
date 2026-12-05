@@ -1330,3 +1330,43 @@ def test_parallel_join_build_and_unordered_scan_with_runtime_filters(tmp_path, i
     assert res["p"].to_pylist() == list(range(5))
     assert res["sv"].to_pylist() == [exp_sum[p] for p in range(5)]
     assert res["cnt"].to_pylist() == [exp_cnt[p] for p in range(5)]
+
+
+@pytest.mark.parametrize("how", ["inner", "semi"])
+@pytest.mark.parametrize("build_keys", [[], [None, None, None]])
+def test_unordered_parquet_join_aggregate_empty_or_all_null_build(tmp_path, how, build_keys):
+    import os
+    if not os.environ.get("QUIXOTE_TEST_PARQUET"):
+        pytest.skip("requires Parquet")
+    import pyarrow.parquet as pq
+
+    probe_path = tmp_path / f"probe_{how}_{len(build_keys)}.parquet"
+    pq.write_table(
+        pa.table({"k": pa.array(range(1024), pa.int64()),
+                  "g": pa.array([i % 4 for i in range(1024)], pa.int64())}),
+        probe_path,
+        row_group_size=256,
+    )
+    build = pa.table({"k": pa.array(build_keys, pa.int64()),
+                      "v": pa.array([1] * len(build_keys), pa.int64())})
+    with make_runtime(cpu_threads=4, memory_limit="256 MiB") as rt, qe.Session(rt, query_memory_limit="128 MiB") as s:
+        res = (
+            s.scan_parquet(probe_path)
+            .join(s.from_arrow(build), "k", how=how)
+            .group_by("g")
+            .agg(qe.count_rows().alias("cnt"))
+            .collect(profile=True)
+        )
+        tbl = pa.table(res)
+        scan_ops = [op for op in res.profile.operators if op["name"] == "ParquetScan"]
+        scalar = pa.table(
+            s.scan_parquet(probe_path)
+            .join(s.from_arrow(build), "k", how=how)
+            .select(qe.count_rows().alias("cnt"))
+            .collect()
+        )
+        del res
+        assert rt.stats()["working_live_bytes"] == 0
+    assert tbl.num_rows == 0
+    assert scalar["cnt"].to_pylist() == [0]
+    assert scan_ops and all(op["rows_in"] == 0 and op["io_reads"] == 0 for op in scan_ops)
