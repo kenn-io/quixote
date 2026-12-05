@@ -564,7 +564,7 @@ def test_load_scaling_overlays_quixote_onto_verified_competitor_baseline(tmp_pat
     assert (out_dir / "tpch-scaling-light.svg").exists() and (out_dir / "tpch-scaling-dark.svg").exists()
 
 
-def test_load_scaling_rejects_incompatible_or_noisy_baseline(tmp_path: Path, monkeypatch):
+def test_load_scaling_rejects_incompatible_or_noisy_baseline(tmp_path: Path, monkeypatch, capsys):
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
     import render_benchmark_charts as charts
 
@@ -594,5 +594,7 @@ def test_load_scaling_rejects_incompatible_or_noisy_baseline(tmp_path: Path, mon
         charts.load_scaling(primary, baseline_dir=no_extra_engines)
 
     monkeypatch.setattr(sys, "argv", ["render_benchmark_charts.py", "--baseline-dir", str(wrong_cpu)])
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as exc:
         charts.main()
+    assert exc.value.code == 2
+    assert "--baseline-dir requires --scaling-dir" in capsys.readouterr().err
