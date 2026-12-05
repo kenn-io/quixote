@@ -66,7 +66,7 @@ def build_bundle(artifacts, output, *, revision, run_url):
         shutil.copy2(source, staged / source.name)
         documents = {
             Path("docs/release-bundle.md"): "README.md",
-            Path("docs/releases") / f"{manifest['version']}.md": "RELEASE-NOTES.md",
+            Path("docs/user/changelog.md"): "CHANGELOG.md",
         }
         with tarfile.open(source) as tar:
             for member in tar:
@@ -89,6 +89,9 @@ def build_bundle(artifacts, output, *, revision, run_url):
                 (staged / "examples/getting_started.py").is_file(), "missing runnable examples")
         require(all((staged / name).is_file() for name in documents.values()),
                 "missing release documents in source archive")
+        changelog = (staged / "CHANGELOG.md").read_text(encoding="utf-8").splitlines()
+        require(f"## {manifest['version']}" in changelog,
+                f"changelog has no {manifest['version']} section")
         receipt = dict(version=manifest["version"], source=manifest["source"],
                        revision=revision, run_url=run_url,
                        packager_sha256=digest(__file__))

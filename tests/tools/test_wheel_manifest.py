@@ -188,7 +188,7 @@ def candidates(tmp_path, request):
         files = {"pyproject.toml": project, "LICENSE": b"fixture license",
                  "NOTICE": b"fixture notice",
                  "docs/release-bundle.md": b"Install instructions from this source archive",
-                 "docs/releases/0.1.0a1.md": b"Release notes from this source archive",
+                 "docs/user/changelog.md": b"## Unreleased\n\n## 0.1.0a1\n\n- Changes from this source archive\n",
                  "examples/getting_started.py": b"print('quickstart')\n",
                  "examples/parquet_roundtrip.py": b"print('roundtrip')\n",
                  "examples/cpp/main.cc": b"int main() {}\n",

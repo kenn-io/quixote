@@ -203,5 +203,5 @@ Still open at 64 cores:
 
 See [docs/user/benchmarks.md](user/benchmarks.md) for current TPC-H reference
 numbers and reproduction steps, [docs/design/engine.md](design/engine.md) for
-architecture contracts, and [docs/releases/0.2.0.md](releases/0.2.0.md) for
-the release checklist.
+architecture contracts, and [docs/user/changelog.md](user/changelog.md) for
+the release history.

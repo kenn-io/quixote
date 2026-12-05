@@ -44,6 +44,9 @@ open; research checkpoints do not replace delivery.
   Zensical generates the agent index and expanded Markdown from those same pages;
   do not add a separate agent guide or documentation generator. Check the strict
   build, installed examples and served human/agent entry points when they change.
+- Add each user-visible change to `## Unreleased` in `docs/user/changelog.md`
+  in the same PR. A release renames that section to its version and date; the
+  release bundle refuses a version without a section.
 - Commit completed, verified work on its feature branch under the Git policy
   above. Preserve source hashes for earlier qualification and performance
   evidence; commits identify subsequent source changes.

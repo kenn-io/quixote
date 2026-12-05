@@ -19,6 +19,7 @@ nav = [
   { "Profiling" = "profiling.md" },
   { "Benchmarks" = "benchmarks.md" },
   { "Reference" = "semantics.md" },
+  { "Changelog" = "changelog.md" },
 ]
 
 [project.theme]

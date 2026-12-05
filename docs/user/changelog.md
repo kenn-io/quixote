@@ -1,0 +1,43 @@
+---
+title: Changelog
+description: Release history for Quixote
+---
+
+# Changelog
+
+All notable changes to Quixote, grouped by release. 0.2.0 is the first release
+published to PyPI.
+
+## Unreleased
+
+## 0.2.0
+
+<small>2026-12-05</small>
+
+The first release on PyPI. Install it with `pip install quixote-engine` and
+import it as `quixote`. The Python, C++ and SQL interfaces are experimental and
+will change.
+
+- Wheels for CPython 3.11 through 3.14 on Linux x86-64 (`manylinux_2_28`),
+  macOS 15 on Apple Silicon, and Windows x86-64. See [Install](installation.md).
+- Run SQL with `session.sql()` and `session.execute()`: PostgreSQL-style
+  queries, views, in-memory tables, `INSERT`, `UPDATE`, `DELETE` and
+  `COPY ... TO` Parquet. DuckDB's TPC-H queries Q01–Q22 run unchanged. See
+  [SQL](sql.md).
+- Query Quixote from ADBC tools with the ADBC 1.1 driver in the Python package.
+  The driver passes the ADBC driver validation suite and does not load Python,
+  Arrow C++ or Parquet libraries. See [ADBC](adbc.md).
+- Build queries from Python or C++: filters, projections, all join types,
+  grouped aggregates, window functions, set operations, sorting, top-K and
+  linear-time UTF-8 regular expressions.
+- Pass Arrow data in and out without copying through the Arrow C Data and C
+  Stream interfaces: 19 scalar types plus struct, list, large list and map
+  columns.
+- Read and write Parquet without Arrow C++, with Zstd, Snappy, LZ4 and Gzip
+  pages and row-group and page-index pruning. See [Parquet](parquet.md).
+- Set a memory budget per query. Sorts, joins, grouped aggregates and set
+  operations spill to disk when they outgrow it.
+- Inspect per-operator time, rows and memory with `QueryProfile`, and export
+  OTLP JSON or Perfetto traces. See [Profiling](profiling.md).
+- Embed the engine in C++ with standalone SDKs for Linux and macOS. The Windows
+  SDK is not yet qualified. See [C++](cpp.md).

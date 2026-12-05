@@ -3,7 +3,7 @@
 The release deliverable is one source distribution, twelve tested wheels, relocated
 Linux and macOS C++ SDKs, and a user guide built from that source. The current development version
 is not the final alpha. Candidate generation does not authorize publication.
-The current release is described in [0.2.0 notes](releases/0.2.0.md).
+Record user-visible changes in [the changelog](user/changelog.md).
 See [the roadmap](roadmap.md) for the remaining work and
 [development](development.md) for the build toolchain and qualification commands.
 
@@ -140,9 +140,8 @@ the final branch review or the retained performance gates.
 The candidate handoff contains the source/wheel/SDK checksums, verified manifest,
 workflow run identities, platform execution matrix, user-guide artifact, both
 quickstart results, exact Q6 result, notices and known limits. Include a short
-release note describing supported numeric operations and the experimental API.
-Do not claim SQL, joins, sorting, spilling, arbitrary Parquet schemas or all
-TPC-H plans. Identify any missing gate explicitly.
+release section in the changelog describing the supported scope and the
+experimental API. Identify any missing gate explicitly.
 
 ## PyPI Trusted Publishing
 
