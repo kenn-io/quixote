@@ -105,6 +105,10 @@ struct PlannerState {
   std::vector<Type> insert_value_types;
   // Optional parameter type inference sink (non-null only during InferParameterTypes).
   std::vector<std::optional<Type>>* inferred_params = nullptr;
+  // Parameters an INSERT selects directly: a bare select item does not record its
+  // generic Int32 for them, so a use elsewhere in the source or, failing that, the
+  // destination column gives their type.
+  std::vector<bool> insert_param_items;
 
   std::string FreshCol(std::string_view prefix = "__c") {
     return std::string(prefix) + std::to_string(next_col_id++);

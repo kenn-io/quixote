@@ -331,6 +331,11 @@ def test_insert_parameters_take_destination_types(conn):
     with conn.cursor() as cur:
         cur.execute("CREATE TABLE days (d DATE)")
         assert cur.adbc_prepare("INSERT INTO days SELECT ?").field(0).type == pa.date32()
+        # A use inside the source constrains the parameter before the column does.
+        cur.execute("CREATE TABLE s (v VARCHAR)")
+        assert cur.adbc_prepare("INSERT INTO s SELECT $1 WHERE $1 > 0").field(0).type == pa.int64()
+        cur.execute("INSERT INTO s SELECT $1 WHERE $1 > 0", pa.record_batch([pa.nulls(1)], names=["p"]))
+        assert cur.rowcount == 0
         stmt = cur.adbc_statement
         stmt.set_sql_query("INSERT INTO days VALUES (? + INTERVAL '1' DAY)")
         stmt.bind(pa.record_batch([pa.array([datetime.date(2024, 1, 1)])], names=["p"]))

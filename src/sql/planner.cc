@@ -1336,7 +1336,15 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       }
     }
     untyped_items.push_back(untyped);
-    if (bv.is_untyped_null) bv = CoerceTo(st, std::move(bv), Type::Int32, it.expr.pos);
+    if (bv.is_untyped_null) {
+      const auto* param = bv.literal_ast && bv.literal_ast->kind == ExprKind::Param ? bv.literal_ast : nullptr;
+      const auto index = param ? static_cast<size_t>(param->param_index - 1) : SIZE_MAX;
+      if (index < st.insert_param_items.size() && st.insert_param_items[index]) {
+        bv = {LitNull(Type::Int32), Type::Int32, false, param};
+      } else {
+        bv = CoerceTo(st, std::move(bv), Type::Int32, it.expr.pos);
+      }
+    }
     bound_items.push_back(std::move(bv));
   }
   ApplyWindowStages(st, rel, windows);
@@ -2032,21 +2040,27 @@ PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st
     for (size_t i = 0; i < source_of.size(); ++i)
       if (source_of[i]) st.insert_value_types[*source_of[i]] = schema.fields[i].type;
   }
-  // A parameter selected directly takes its column's type, before the source's own
-  // binding records a generic one.
+  // A parameter selected directly takes its column's type unless a use elsewhere in
+  // the source (a predicate, say) requires another.
+  std::vector<std::pair<size_t, Type>> param_items;
   if (const auto* select = std::get_if<SelectAst>(&copied.body); select && st.inferred_params &&
       select->items.size() == source_count) {
+    st.insert_param_items.assign(st.inferred_params->size(), false);
     for (size_t i = 0; i < source_of.size(); ++i) {
       if (!source_of[i]) continue;
       const auto& expr = select->items[*source_of[i]].expr;
       if (expr.kind != ExprKind::Param) continue;
       const auto index = static_cast<size_t>(expr.param_index - 1);
-      if (index < st.inferred_params->size() && !(*st.inferred_params)[index])
-        (*st.inferred_params)[index] = schema.fields[i].type;
+      if (index >= st.inferred_params->size()) continue;
+      st.insert_param_items[index] = true;
+      param_items.emplace_back(index, schema.fields[i].type);
     }
   }
   Query query = PlanQuery(st, rows).query;
   st.insert_values = nullptr;
+  st.insert_param_items.clear();
+  for (const auto& [index, type] : param_items)
+    if (!(*st.inferred_params)[index]) (*st.inferred_params)[index] = type;
   return {std::move(target), std::move(schema), std::move(query)};
 }
 
