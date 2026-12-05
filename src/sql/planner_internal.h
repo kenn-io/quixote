@@ -17,6 +17,13 @@ namespace quixote::sql {
 
 constexpr size_t kMaxExpansionDepth = 32;
 
+struct UntypedStructField {
+  std::string folded_name;
+  bool is_untyped_null = false;
+  std::vector<size_t> untyped_params;
+  std::vector<UntypedStructField> nested_fields;
+};
+
 struct ColumnRef {
   std::string qualifier;         // display table/alias name
   std::string folded_qualifier;  // ASCII lowercase qualifier
@@ -29,6 +36,8 @@ struct ColumnRef {
   bool untyped_null = false;     // bare NULL select item; set operations give it the other arm's type
   // Parameter indices flowing through an unconstrained untyped-null column during inference.
   std::vector<size_t> untyped_params;
+  // Per-field untyped-null provenance for struct columns during inference.
+  std::vector<UntypedStructField> untyped_struct_fields;
 };
 
 struct Relation {
@@ -44,6 +53,8 @@ struct BoundVal {
   // Parameter indices whose types remain unconstrained through a compound
   // untyped-null expression (e.g. COALESCE($1, NULL)) during type inference.
   std::vector<size_t> untyped_params;
+  // Per-field untyped-null provenance for struct_pack(...) during type inference.
+  std::vector<UntypedStructField> untyped_struct_fields;
 };
 
 struct CteEntry {
@@ -52,6 +63,7 @@ struct CteEntry {
   std::vector<std::string> output_names;  // display column names
   std::vector<bool> untyped_nulls;        // bare NULL columns (see ColumnRef::untyped_null)
   std::vector<std::vector<size_t>> untyped_param_lists;
+  std::vector<std::vector<UntypedStructField>> untyped_struct_field_lists;
 };
 
 struct AggBinding {

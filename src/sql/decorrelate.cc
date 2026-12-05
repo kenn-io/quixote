@@ -935,14 +935,40 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
 }
 
 BoundVal BindColumnRef(PlannerState& st, const ColumnRef& c, std::optional<Type> expected_type) {
-  if (c.untyped_null && st.inferred_params && st.params.empty()) {
-    if (expected_type) {
-      RecordParamTypeIndices(st, c.untyped_params, *expected_type);
-      return {LitNull(*expected_type), *expected_type, false, nullptr};
+  if (st.inferred_params && st.params.empty()) {
+    if (c.untyped_null) {
+      if (expected_type) {
+        RecordParamTypeIndices(st, c.untyped_params, *expected_type);
+        return {LitNull(*expected_type), *expected_type, false, nullptr};
+      }
+      return {Col(c.physical), c.type, true, nullptr, c.untyped_params};
     }
-    return {Col(c.physical), c.type, true, nullptr, c.untyped_params};
+    if (!c.untyped_struct_fields.empty()) {
+      return {Col(c.physical), c.type, false, nullptr, {}, c.untyped_struct_fields};
+    }
   }
   return {Col(c.physical), c.type, false, nullptr};
+}
+
+BoundVal BindStructField(PlannerState& st, Expr expr, Type field_type,
+                         const std::vector<UntypedStructField>& parent_fields,
+                         std::string_view folded_field, std::optional<Type> expected_type) {
+  if (st.inferred_params && st.params.empty()) {
+    for (const auto& uf : parent_fields) {
+      if (uf.folded_name != folded_field) continue;
+      if (uf.is_untyped_null) {
+        if (expected_type) {
+          RecordParamTypeIndices(st, uf.untyped_params, *expected_type);
+          return {LitNull(*expected_type), *expected_type, false, nullptr};
+        }
+        return {std::move(expr), field_type, true, nullptr, uf.untyped_params};
+      }
+      if (!uf.nested_fields.empty()) {
+        return {std::move(expr), field_type, false, nullptr, {}, uf.nested_fields};
+      }
+    }
+  }
+  return {std::move(expr), field_type, false, nullptr};
 }
 
 BoundVal BindGroupKeyRef(PlannerState& st, const GroupEnv::GroupKeyEntry& gk, std::optional<Type> expected_type) {
@@ -1001,7 +1027,8 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
             const auto target_f = detail::FoldAscii(ast.text);
             for (const auto& f : sc->type.fields()) {
               if (detail::FoldAscii(f.name) == target_f) {
-                return {Col(sc->physical).StructField(f.name), f.type, false, nullptr};
+                return BindStructField(st, Col(sc->physical).StructField(f.name), f.type,
+                                       sc->untyped_struct_fields, target_f, expected_type);
               }
             }
             Fail(ast.pos, "struct column '" + sc->name + "' has no field '" + ast.text + "'");
@@ -1777,14 +1804,27 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
         if (ast.args.empty()) Fail(ast.pos, "STRUCT_PACK requires at least 1 field");
         std::vector<std::pair<std::string, Expr>> fields;
         std::vector<Field> type_fields;
+        std::vector<UntypedStructField> untyped_struct_fields;
+        const bool track_untyped = st.inferred_params && st.params.empty();
         for (size_t i = 0; i < ast.args.size(); ++i) {
           std::string fname = !ast.args[i].extra.empty() ? ast.args[i].extra : ("f" + std::to_string(i));
           auto v = BindExpr(st, ast.args[i], cols, group_env, windows);
-          if (v.is_untyped_null) v = DefaultUntypedNull(st, std::move(v), Type::Int32);
+          if (v.is_untyped_null) {
+            if (track_untyped) {
+              UntypedStructField uf{detail::FoldAscii(fname), true, {}, {}};
+              CollectUntypedParams(v, uf.untyped_params);
+              untyped_struct_fields.push_back(std::move(uf));
+            }
+            v = DefaultUntypedNull(st, std::move(v), Type::Int32);
+          } else if (track_untyped && !v.untyped_struct_fields.empty()) {
+            untyped_struct_fields.push_back(
+                {detail::FoldAscii(fname), false, {}, std::move(v.untyped_struct_fields)});
+          }
           type_fields.push_back({fname, v.type, true, {}});
           fields.emplace_back(std::move(fname), std::move(v.expr));
         }
-        return {StructPack(std::move(fields)), Type::Struct(std::move(type_fields)), false, nullptr};
+        return {StructPack(std::move(fields)), Type::Struct(std::move(type_fields)), false, nullptr, {},
+                std::move(untyped_struct_fields)};
       }
       if (fn == "struct_field" || fn == "struct_extract") {
         if (ast.args.size() != 2) Fail(ast.pos, fn + " requires (struct, field_name)");
@@ -1794,7 +1834,8 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
         const auto folded = detail::FoldAscii(fname);
         for (const auto& f : s.type.fields()) {
           if (detail::FoldAscii(f.name) == folded) {
-            return {s.expr.StructField(f.name), f.type, false, nullptr};
+            return BindStructField(st, s.expr.StructField(f.name), f.type,
+                                   s.untyped_struct_fields, folded, expected_type);
           }
         }
         Fail(ast.args[1].pos, "struct has no field '" + fname + "'");
@@ -1999,7 +2040,8 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     sq_q = sq_q.Select({Col(inner.columns[0].physical).Alias(phys)});
     rel.query = rel.query.Join(sq_q, {}, {}, JoinType::Cross);
     rel.columns.push_back({"", "", phys, detail::FoldAscii(phys), phys, inner.columns[0].type, true, true,
-                           inner.columns[0].untyped_null, inner.columns[0].untyped_params});
+                           inner.columns[0].untyped_null, inner.columns[0].untyped_params,
+                           inner.columns[0].untyped_struct_fields});
     ExprAst col_ast;
     col_ast.kind = ExprKind::Column;
     col_ast.pos = sq_ast.pos;
@@ -2130,6 +2172,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     auto val_bv = BindExpr(st, post_expr_ast, post_cols, &genv);
     const bool val_untyped = val_bv.is_untyped_null && st.inferred_params && st.params.empty();
     std::vector<size_t> val_untyped_params;
+    std::vector<UntypedStructField> val_struct_fields = std::move(val_bv.untyped_struct_fields);
     if (val_untyped) CollectUntypedParams(val_bv, val_untyped_params);
     if (val_bv.is_untyped_null) val_bv = DefaultUntypedNull(st, std::move(val_bv), Type::Int32);
     Expr final_expr = std::move(val_bv.expr);
@@ -2146,7 +2189,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     out_proj.push_back(std::move(final_expr).Alias(phys));
     rel.query = rel.query.Select(std::move(out_proj));
     rel.columns.push_back({"", "", phys, detail::FoldAscii(phys), phys, val_bv.type, true, true,
-                           val_untyped, std::move(val_untyped_params)});
+                           val_untyped, std::move(val_untyped_params), std::move(val_struct_fields)});
 
     ExprAst col_ast;
     col_ast.kind = ExprKind::Column;
@@ -2185,6 +2228,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
   auto val_bv = BindExpr(st, sel.items[0].expr, inner.columns);
   const bool val_untyped = val_bv.is_untyped_null && st.inferred_params && st.params.empty();
   std::vector<size_t> val_untyped_params;
+  std::vector<UntypedStructField> val_struct_fields = std::move(val_bv.untyped_struct_fields);
   if (val_untyped) CollectUntypedParams(val_bv, val_untyped_params);
   if (val_bv.is_untyped_null) val_bv = DefaultUntypedNull(st, std::move(val_bv), Type::Int32);
   const std::string val_phys = st.FreshCol("__sv");
@@ -2216,7 +2260,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
 
   rel.query = rel.query.Join(checked, outer_key_names, inner_key_names, JoinType::Left);
   rel.columns.push_back({"", "", sq_phys, detail::FoldAscii(sq_phys), sq_phys, val_bv.type, true, true,
-                         val_untyped, std::move(val_untyped_params)});
+                         val_untyped, std::move(val_untyped_params), std::move(val_struct_fields)});
   RestoreRelationCols(rel);
 
   ExprAst col_ast;
@@ -2327,7 +2371,7 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
       Fail(in_ast.pos, "IN subquery must return exactly 1 column");
     }
     auto pb = BindExpr(st, probe_ast, rel.columns);
-    BoundVal yb{Col(inner.columns[0].physical), inner.columns[0].type, false, nullptr};
+    BoundVal yb = BindColumnRef(st, inner.columns[0], std::nullopt);
     auto [pu, yu] = UnifyPair(st, std::move(pb), std::move(yb), in_ast.pos);
 
     auto outer_k = AppendProjectedCols(st, rel, {{std::move(pu.expr), pu.type}});

@@ -370,10 +370,16 @@ def test_insert_parameters_take_destination_types(conn):
             ("INSERT INTO days SELECT MIN($1)", 1),
             ("INSERT INTO days SELECT $1 GROUP BY $1 HAVING $1 IS NULL OR $1 > DATE '2024-01-01'", 1),
             ("INSERT INTO days SELECT $1 UNION ALL SELECT NULL", 2),
+            ("INSERT INTO days SELECT $1 WHERE $1 IN (SELECT $1) AND $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 WHERE struct_extract(struct_pack(a := $1), 'a') = $1 AND $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 FROM (SELECT struct_pack(a := $1) AS s) WHERE s.a = $1 AND $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT struct_extract(struct_pack(a := $1), 'a')", 1),
         ]:
             assert cur.adbc_prepare(sql).field(0).type == pa.date32()
             cur.execute(sql, pa.record_batch([pa.nulls(1)], names=["p"]))
             assert cur.rowcount == expected_rows
+        assert cur.adbc_prepare("SELECT struct_extract(struct_pack(a := ?), 'a')").field(0).type == pa.int32()
+        assert cur.adbc_prepare("SELECT 1 WHERE $1 IN (SELECT $1)").field(0).type == pa.int32()
         assert cur.adbc_prepare("SELECT COALESCE(?, NULL)").field(0).type == pa.int32()
         assert cur.adbc_prepare("SELECT COALESCE(COALESCE($1, NULL), $1)").field(0).type == pa.int32()
         assert cur.adbc_prepare("SELECT COALESCE(COALESCE($1, NULL), DATE '2024-01-01')").field(0).type == pa.date32()
