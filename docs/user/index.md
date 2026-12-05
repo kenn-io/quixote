@@ -74,8 +74,8 @@ operator, and exports a timeline you can open in Perfetto.
 
 ## Status
 
-Quixote is an alpha release, `0.1.0a1`. The Python and C++ APIs will change.
-It has no SQL parser and runs on a single machine.
+Quixote is an alpha release, `0.2.0`. The Python, C++ and SQL interfaces will
+change. It runs on a single machine.
 
 For coding agents, the whole site is available as [llms.txt](llms.txt) and
 [llms-full.txt](llms-full.txt).

@@ -3,7 +3,7 @@
 The release deliverable is one source distribution, twelve tested wheels, relocated
 Linux and macOS C++ SDKs, and a user guide built from that source. The current development version
 is not the final alpha. Candidate generation does not authorize publication.
-The current local candidate is described in [0.1.0a1 notes](releases/0.1.0a1.md).
+The current release is described in [0.2.0 notes](releases/0.2.0.md).
 See [the roadmap](roadmap.md) for the remaining work and
 [development](development.md) for the build toolchain and qualification commands.
 
@@ -15,8 +15,8 @@ Before freezing an alpha, record these decisions in its release receipt:
 | --- | --- |
 | Distribution | `quixote-engine` for the local candidate |
 | Python import | `quixote`; incompatible with the unrelated Quixote web framework |
-| Python release version | `0.1.0a1`; package metadata and native `__version__` agree |
-| CMake version | Numeric release base agrees with Python (`0.1.0` for that alpha) |
+| Python release version | `0.2.0`; package metadata and native `__version__` agree |
+| CMake version | Numeric release base agrees with Python (`0.2.0` here; `0.1.0` for `0.1.0a1`) |
 | Source identity | Source archive filename and SHA256; Git revision and any patch identity |
 | Toolchain | Compiler, standard library, SDK, CMake/Ninja, uv, lockfile and build flags |
 | Platforms | CPython 3.11–3.14; Linux x86-64 manylinux 2.28; macOS arm64 target 15; Windows x86-64 |

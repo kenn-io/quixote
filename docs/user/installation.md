@@ -17,10 +17,8 @@ Prebuilt wheels cover CPython 3.11 through 3.14 on Linux x86-64 (`manylinux_2_28
 === "pip"
 
     ```sh
-    pip install --pre quixote-engine pyarrow
+    pip install quixote-engine pyarrow
     ```
-
-    pip needs `--pre` to install an alpha release such as `0.1.0a1`.
 
 ## Python from source
 

@@ -7,10 +7,10 @@
 
 Quixote is a query engine for Arrow data and Parquet files. It is written in
 C++20, and you can call it from Python or C++. You build a query by chaining
-methods such as `filter`, `join` and `group_by`, and Quixote runs it on as many
-threads as you give it. It has no SQL parser.
+methods such as `filter`, `join` and `group_by`, or by writing SQL, and Quixote
+runs it on as many threads as you give it. It also ships an ADBC driver.
 
-Quixote is an alpha release (`0.1.0a1`), and its APIs will change.
+Quixote is an alpha release (`0.2.0`), and its APIs will change.
 Documentation is at [quixote.sh](https://quixote.sh/).
 
 ## TPC-H benchmarks
