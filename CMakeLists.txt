@@ -37,6 +37,12 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(quixote_clang_no_vectorize -fno-vectorize -fno-slp-vectorize)
 if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
   set(quixote_clang_no_vectorize /clang:-fno-vectorize /clang:-fno-slp-vectorize)
+  # CMake 4.4 asks clang-cl for a GCC-style depfile through /clang: options,
+  # which ccache cannot cache. List headers the way cl does instead.
+  foreach(lang C CXX)
+    set(CMAKE_DEPFILE_FLAGS_${lang} "/showIncludes")
+    set(CMAKE_${lang}_DEPFILE_FORMAT msvc)
+  endforeach()
 endif()
 if(WIN32)
   # windows.h otherwise defines min/max macros and much of the API surface. The

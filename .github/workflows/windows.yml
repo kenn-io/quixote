@@ -23,7 +23,6 @@ jobs:
     runs-on: windows-2025
     env:
       CCACHE_DIR: ${{ github.workspace }}/prefix/ccache-store
-      CCACHE_LOGFILE: ${{ github.workspace }}/prefix/ccache-log.txt
       CCACHE_MAXSIZE: 2GiB
       CMAKE_BUILD_PARALLEL_LEVEL: "4"
     defaults:
@@ -88,7 +87,4 @@ jobs:
           QUIXOTE_ADBC_DRIVER="$driver" uv run --no-sync pytest -q -rfEsxX tests/
       - name: Compiler cache statistics
         if: always()
-        run: |
-          prefix/ccache/ccache --show-stats --verbose || true
-          # DIAGNOSTIC, remove before merge: why every Windows compile is uncacheable.
-          grep -h -i -E "unsupported|too hard|failed|uncacheable|disabl" prefix/ccache-log.txt 2>/dev/null | sed -E 's/^\[[^]]*\] //' | sort | uniq -c | sort -rn | head -20 || true
+        run: prefix/ccache/ccache --show-stats --verbose || true
