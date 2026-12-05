@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdint>
 #include <cstddef>
+#include <cstring>
 #include <memory_resource>
 #include <span>
 #include <vector>
@@ -12,12 +13,18 @@ namespace quixote::detail {
 class RuntimeFilter {
  public:
   RuntimeFilter(int64_t low, int64_t high, size_t rows, size_t max_bytes,
-                std::pmr::memory_resource*, bool prefer_exact = false);
+                std::pmr::memory_resource*, bool prefer_exact = false, bool defer_zero = false);
   // Ordered probe samples size a streaming build's approximate map.
   // Keys outside the sample can still be inserted and found.
   RuntimeFilter(std::span<const int64_t> probe_sample, size_t rows, size_t max_bytes,
                 std::pmr::memory_resource*);
+  RuntimeFilter(const RuntimeFilter&) = delete;
+  RuntimeFilter& operator=(const RuntimeFilter&) = delete;
+  ~RuntimeFilter() { ReleaseWords(); }
+  void ClearRange(size_t begin, size_t end);
   void Insert(int64_t key);
+  uint64_t InsertRangeAtomic(std::span<const int64_t> keys);
+  void AddDistinct(uint64_t count) { distinct_ += count; }
   void SetPruningKeys(std::span<const int64_t> complete_keys);
   bool MayMatchRange(int64_t first, int64_t last) const;
   bool Contains(int64_t key) const;
@@ -28,11 +35,13 @@ class RuntimeFilter {
     if (!dense_) return;
     const auto span = uint64_t(high) - uint64_t(low) + 1;
     if (span - distinct_ > span / 8) return;
-    std::pmr::vector<uint64_t>(words_.get_allocator()).swap(words_);
+    ReleaseWords();
     dense_ = false;
   }
   bool same_members(const RuntimeFilter& other) const {
-    return dense_ && other.dense_ && low == other.low && high == other.high && words_ == other.words_;
+    return dense_ && other.dense_ && low == other.low && high == other.high &&
+        word_count_ == other.word_count_ &&
+        (!word_count_ || std::memcmp(words_, other.words_, word_count_ * sizeof(uint64_t)) == 0);
   }
   bool dense() const { return dense_; }
   uint64_t distinct_keys() const { return distinct_; }  // Exact bitmap builds only.
@@ -43,11 +52,19 @@ class RuntimeFilter {
   static constexpr uint32_t kFoldStride = 21;
   bool covers(int64_t first, int64_t last) const;
   const int64_t low, high;
-  std::span<const uint64_t> words() const { return words_; }
+  std::span<const uint64_t> words() const { return {words_, word_count_}; }
  private:
   RuntimeFilter(int64_t, int64_t, size_t rows, size_t max_bytes, std::pmr::memory_resource*,
-                bool prefer_exact, std::span<const int64_t> probe_sample);
-  std::pmr::vector<uint64_t> words_;
+                bool prefer_exact, bool defer_zero, std::span<const int64_t> probe_sample);
+  void AllocateWords(size_t count, bool defer_zero);
+  void ReleaseWords() noexcept {
+    if (words_) resource_->deallocate(words_, word_count_ * sizeof(uint64_t), alignof(uint64_t));
+    words_ = nullptr;
+    word_count_ = 0;
+  }
+  std::pmr::memory_resource* resource_;
+  uint64_t* words_ = nullptr;
+  size_t word_count_ = 0;
   std::pmr::vector<int64_t> pruning_keys_;
   uint64_t distinct_ = 0;
   uint8_t fold_shift_ = 0;

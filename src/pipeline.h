@@ -177,6 +177,7 @@ class OrderedBatches {
   bool front_ready() const { return Front() != SIZE_MAX; }
   bool empty() const { return count_ == 0; }
   bool full(std::size_t additional = 0) const { return count_ + additional >= slots_.size(); }
+  std::optional<Batch>& DirectSlot(std::size_t context) { return slots_[context].batch; }
   std::optional<Batch> Take() {
     const auto front = Front();
     if (front == SIZE_MAX) return {};

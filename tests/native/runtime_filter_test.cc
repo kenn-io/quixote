@@ -5,6 +5,8 @@
 #include <bit>
 #include <cstring>
 #include <limits>
+#include <thread>
+#include <vector>
 
 using namespace quixote::detail;
 
@@ -120,4 +122,51 @@ int main() {
   }
   RuntimeFilter empty(INT64_MAX, INT64_MIN, 0, 0, resource);
   CHECK(empty.empty() && !empty.Contains(0));
+
+  // Deferred zeroing and atomic multi-threaded insertion match serial builds.
+  {
+    constexpr int64_t lo = -100000, hi = 200000;
+    std::vector<int64_t> keys;
+    keys.reserve(120000);
+    for (int64_t k = lo; k <= hi; k += 5) {
+      keys.push_back(k);
+      if ((k & 15) == 0) keys.push_back(k);  // intentional duplicates across slices
+    }
+    RuntimeFilter serial(lo, hi, keys.size(), 1 << 20, resource, true, false);
+    for (int64_t k : keys) serial.Insert(k);
+
+    RuntimeFilter parallel(lo, hi, keys.size(), 1 << 20, resource, true, true);
+    CHECK(parallel.dense());
+    const size_t words = parallel.words().size();
+    CHECK(words > 0);
+    constexpr size_t kThreads = 4;
+    {
+      std::vector<std::thread> workers;
+      for (size_t t = 0; t < kThreads; ++t) {
+        const size_t begin = words * t / kThreads;
+        const size_t end = words * (t + 1) / kThreads;
+        workers.emplace_back([&, begin, end] { parallel.ClearRange(begin, end); });
+      }
+      for (auto& w : workers) w.join();
+    }
+    std::array<uint64_t, kThreads> counts{};
+    {
+      std::vector<std::thread> workers;
+      for (size_t t = 0; t < kThreads; ++t) {
+        const size_t begin = keys.size() * t / kThreads;
+        const size_t end = keys.size() * (t + 1) / kThreads;
+        workers.emplace_back([&, t, begin, end] {
+          counts[t] = parallel.InsertRangeAtomic(std::span(keys).subspan(begin, end - begin));
+        });
+      }
+      for (auto& w : workers) w.join();
+    }
+    uint64_t total_distinct = 0;
+    for (auto c : counts) total_distinct += c;
+    parallel.AddDistinct(total_distinct);
+    CHECK(parallel.same_members(serial));
+    CHECK(parallel.distinct_keys() == serial.distinct_keys());
+    for (int64_t k = lo - 5; k <= lo + 200; ++k) CHECK(parallel.Contains(k) == serial.Contains(k));
+    for (int64_t k = hi - 200; k <= hi + 5; ++k) CHECK(parallel.Contains(k) == serial.Contains(k));
+  }
 }

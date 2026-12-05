@@ -1160,3 +1160,173 @@ def test_dense_integer_build_keeps_payload_under_budget():
         probe = session.from_arrow(pa.table({"k": pa.array([rows - 1, 0, rows], pa.int32())}))
         result = pa.table(probe.join(session.from_arrow(build), "k").collect(memory_limit="8 MiB"))
     assert result["v"].to_pylist() == [rows - 1, 0]
+
+
+@pytest.mark.parametrize("ordered_build", [True, False])
+def test_parallel_dense_slots_join_preserves_duplicate_build_order(ordered_build):
+    # Span >= 65536 triggers multi-partition dense slots_ fill; multiple batches
+    # exercise parallel deferred key extraction and duplicate chain ordering.
+    span = 80_000
+    keys = []
+    vals = []
+    if ordered_build:
+        for k in range(span):
+            if k % 17 == 0:
+                continue  # holes ensure non-consecutive path
+            keys.append(k)
+            vals.append(k * 10 + 1)
+            if k % 500 == 1:
+                keys.append(k)
+                vals.append(k * 10 + 2)
+                keys.append(k)
+                vals.append(k * 10 + 3)
+    else:
+        for k in range(span - 1, -1, -1):
+            if k % 17 == 0:
+                continue
+            keys.append(k)
+            vals.append(k * 10 + 1)
+        for k in range(1, span, 500):
+            if k % 17 == 0:
+                continue
+            keys.append(k)
+            vals.append(k * 10 + 2)
+            keys.append(k)
+            vals.append(k * 10 + 3)
+    build = pa.Table.from_batches(
+        pa.table({"k": pa.array(keys, pa.int64()), "v": pa.array(vals, pa.int64())})
+        .to_batches(max_chunksize=4096)
+    )
+    probe_keys = [1, 17, 501, 40_001, 79_501, span + 5]
+    probe = pa.table({"k": pa.array(probe_keys, pa.int64()), "p": range(len(probe_keys))})
+    with make_runtime(cpu_threads=8, memory_limit="512 MiB") as rt, qe.Session(rt, query_memory_limit="256 MiB") as s:
+        res = pa.table(s.from_arrow(probe).join(s.from_arrow(build), "k", how="left").collect())
+        assert rt.stats()["working_live_bytes"] == 0
+    expected_p = []
+    expected_v = []
+    by_key: dict[int, list[int]] = {}
+    for k, v in zip(keys, vals):
+        by_key.setdefault(k, []).append(v)
+    for idx, pk in enumerate(probe_keys):
+        matches = by_key.get(pk)
+        if not matches:
+            expected_p.append(idx)
+            expected_v.append(None)
+        else:
+            for v in matches:
+                expected_p.append(idx)
+                expected_v.append(v)
+    assert res["p"].to_pylist() == expected_p
+    assert res["v"].to_pylist() == expected_v
+
+
+def test_parallel_paired_slots_join_with_boundary_duplicates():
+    # Composite 2-key build with short runs (<= 8) spanning task boundaries
+    # and duplicate (a, b) pairs both inside and across batch boundaries.
+    n_keys = 70_000
+    a_vals = []
+    b_vals = []
+    tags = []
+    for k in range(n_keys):
+        if k % 19 == 0:
+            continue
+        # Insert 2 rows per key; duplicate (k, 1) around batch/task boundaries
+        a_vals.extend([k, k])
+        b_vals.extend([1, 2])
+        tags.extend([k * 10 + 1, k * 10 + 2])
+        if k % 1024 in (0, 1, 1023) or k in (17_500, 35_000, 52_500):
+            a_vals.append(k)
+            b_vals.append(1)
+            tags.append(k * 10 + 9)
+    build = pa.Table.from_batches(
+        pa.table({"a": pa.array(a_vals, pa.int64()),
+                  "b": pa.array(b_vals, pa.int64()),
+                  "tag": pa.array(tags, pa.int64())})
+        .to_batches(max_chunksize=4096)
+    )
+    probe_pairs = [(1, 1), (1, 2), (19, 1), (1024, 1), (17_500, 1), (35_000, 1), (52_500, 1), (69_999, 2)]
+    probe = pa.table({
+        "a": pa.array([p[0] for p in probe_pairs], pa.int64()),
+        "b": pa.array([p[1] for p in probe_pairs], pa.int64()),
+        "idx": range(len(probe_pairs)),
+    })
+    with make_runtime(cpu_threads=8, memory_limit="512 MiB") as rt, qe.Session(rt, query_memory_limit="256 MiB") as s:
+        res = pa.table(s.from_arrow(probe).join(s.from_arrow(build), on=["a", "b"], how="left").collect())
+        assert rt.stats()["working_live_bytes"] == 0
+    lookup: dict[tuple[int, int], list[int]] = {}
+    for a, b, t in zip(a_vals, b_vals, tags):
+        lookup.setdefault((a, b), []).append(t)
+    exp_idx, exp_tag = [], []
+    for i, pair in enumerate(probe_pairs):
+        hits = lookup.get(pair)
+        if not hits:
+            exp_idx.append(i)
+            exp_tag.append(None)
+        else:
+            for t in hits:
+                exp_idx.append(i)
+                exp_tag.append(t)
+    assert res["idx"].to_pylist() == exp_idx
+    assert res["tag"].to_pylist() == exp_tag
+
+
+@pytest.mark.parametrize("include_nulls", [False, True])
+def test_parallel_join_build_and_unordered_scan_with_runtime_filters(tmp_path, include_nulls):
+    import os
+    if not os.environ.get("QUIXOTE_TEST_PARQUET"):
+        pytest.skip("requires Parquet")
+    import pyarrow.parquet as pq
+
+    n_probe = 120_000
+    probe_path = tmp_path / f"probe_{include_nulls}.parquet"
+    pq.write_table(
+        pa.table({"k": pa.array(range(n_probe), pa.int64()),
+                  "p": pa.array([i % 7 for i in range(n_probe)], pa.int64())}),
+        probe_path,
+        row_group_size=8192,
+    )
+    # Build >= 65536 rows so parallel extract + parallel RuntimeFilter fire
+    build_keys = [i * 2 for i in range(70_000)]
+    build_vals = list(range(70_000))
+    if include_nulls:
+        build_keys[1000] = None
+        build_keys[40_000] = None
+    build = pa.Table.from_batches(
+        pa.table({"k": pa.array(build_keys, pa.int64()),
+                  "v": pa.array(build_vals, pa.int64())})
+        .to_batches(max_chunksize=4096)
+    )
+    with make_runtime(cpu_threads=8, memory_limit="512 MiB") as rt, qe.Session(rt, query_memory_limit="256 MiB") as s:
+        # Unordered aggregation over Parquet scan -> Join -> GroupBy exercises
+        # direct_unordered_ scan push, parallel extract, and parallel RuntimeFilter.
+        q = (
+            s.scan_parquet(probe_path)
+            .filter(qe.col("p") < 5)
+            .join(s.from_arrow(build), "k")
+            .group_by("p")
+            .agg(qe.col("v").sum().alias("sv"), qe.count_rows().alias("cnt"))
+            .sort("p")
+        )
+        res = pa.table(q.collect())
+        # Empty-survivor direct-unordered scan must still cleanly signal EOF.
+        empty = pa.table(
+            s.scan_parquet(probe_path)
+            .filter(qe.col("p") > 99)
+            .join(s.from_arrow(build), "k")
+            .group_by("p")
+            .agg(qe.count_rows().alias("cnt"))
+            .collect()
+        )
+        assert rt.stats()["working_live_bytes"] == 0
+    assert empty.num_rows == 0
+    valid_build = {k: v for k, v in zip(build_keys, build_vals) if k is not None}
+    exp_sum = {p: 0 for p in range(5)}
+    exp_cnt = {p: 0 for p in range(5)}
+    for k in range(n_probe):
+        p = k % 7
+        if p < 5 and k in valid_build:
+            exp_sum[p] += valid_build[k]
+            exp_cnt[p] += 1
+    assert res["p"].to_pylist() == list(range(5))
+    assert res["sv"].to_pylist() == [exp_sum[p] for p in range(5)]
+    assert res["cnt"].to_pylist() == [exp_cnt[p] for p in range(5)]

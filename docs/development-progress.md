@@ -106,12 +106,46 @@ Q22 also got faster, from 428 ms to 336 ms at 64 cores. Four
 queries measured 3% to 12% slower in that sweep (Q16, Q18, Q17, Q05). Seven
 more runs of each build, alternated twice, put them within 3% of each other.
 
+### Parallel join builds and unordered scans
+
+At 64 cores, single-threaded hash-join build work stalled upstream scans and left
+large pauses between stages: `JoinState::Invoke` decoded build keys on one
+thread, `IntegerIndex` initialized and filled dense and paired slot tables on
+one thread, and `MakeFilters` allocated, zeroed, and populated large runtime
+filter bitmaps (up to 134 MiB) on one thread. Unordered scan pipelines also
+contended on `Pipeline::mutex_` and `OrderedBatches` when feeding downstream
+joins or aggregates.
+
+Integer join builds with multiple contexts now stage batches without decoding
+keys under the build lock, extract keys and order/run metadata in parallel at
+EOF into uninitialized storage, fill dense and paired slot tables across
+disjoint key partitions, and zero and populate large runtime filter bitmaps in
+parallel. Unordered internal-sink scans now push directly to their output
+channel without taking `Pipeline::mutex_`, and filter-only semi-joins forward
+bursts with `try_to_lock`.
+
+Paired SF 100 medians (3 runs per query, pinned to 64 physical cores on a
+64-core Threadripper PRO 5995WX, `io_threads=8`; diagnostic script, not the
+published `benchmarks/tpch/suite.py` sweep):
+
+| Scope | Before | After | Speedup |
+| --- | ---: | ---: | ---: |
+| All 22 TPC-H queries @ 64 cores | 15.59 s | 12.60 s | 1.24x |
+| Q03 @ 64 cores | 1,054 ms | 604 ms | 1.75x |
+| Q09 @ 64 cores | 1,770 ms | 1,222 ms | 1.45x |
+| Q21 @ 64 cores | 1,778 ms | 1,330 ms | 1.34x |
+| Q13 @ 64 cores | 938 ms | 803 ms | 1.17x |
+
+Representative 8-core checks on the same host also improved or stayed flat
+(Q03 1.08x, Q05 1.03x, Q09 1.10x, Q13 1.05x, Q15 1.00x, Q21 1.26x).
+
 Still open at 64 cores:
 
-- Q13 spends about 0.4 s after the merge building its join table on one
-  thread: 0.25 s appending the 10 million keys batch by batch, then 0.1 s
-  preparing and filling the lookup.
-- Q09 (1.7 s) and Q21 (1.8 s) scans still run at about half the cores.
+- Q13 still allocates 64 × 30 MiB per-context dense count arrays (1.92 GiB,
+  ~693k minor page faults, ~187 ms merge), saturating L3/DRAM during the
+  `orders` scan.
+- Q21's late `SharedResult` replay into the final semi-join runs near 1 core
+  for ~150 ms across 6,645 small batches.
 
 ## SQL frontend (in progress on `feature/sql-and-adbc`)
 

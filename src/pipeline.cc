@@ -481,7 +481,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         locals_(resource_.get()), groups_(plan_->keys.empty() ? 0 : contexts, resource_.get()),
         runtime_filters_(resource_.get()), payload_filters_(resource_.get()),
         scan_ahead_(contexts > 1 && input_->scan && (projection.filtering || filters) && output_->internal_sink &&
-                    !plan_->aggregate && !plan_->row_limit),
+                    !plan_->aggregate && !plan_->row_limit && output_->ordered_output),
+        direct_unordered_(contexts > 1 && input_->scan && !plan_->aggregate && !collect_ &&
+                          !plan_->row_limit && !output_->ordered_output && output_->internal_sink),
         ordered_(contexts, scan_ahead_ ? kScanAhead : 1, resource_.get(), output_->ordered_output || plan_->row_limit.has_value()),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
         collected_(collected_resource_.get()), replay_(std::move(replay)) {
@@ -610,6 +612,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   template<bool spillable>
   InvokeResult InvokeBatch(QueryState& query, std::size_t index, uint64_t& remaining,
                            ScanWork& scan_work) {
+    if (direct_unordered_) return InvokeDirectUnordered(query, index, remaining, scan_work);
     std::optional<Work> work;
     std::optional<Table> replay;
     size_t slot = index;
@@ -974,7 +977,13 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         spill_->spilled = true;
         spill_->phase = GroupSpill::Phase::Flush;
       }
-      if (!plan_->aggregate) ordered_.Publish(slot, std::move(result));
+      if (!plan_->aggregate) {
+        ordered_.Publish(slot, std::move(result));
+        if (scan_ && !plan_->row_limit && DrainOrdered() && ordered_waiting_) {
+          ordered_waiting_ = false;
+          wake_all = true;
+        }
+      }
       --active_;
       // The last active reader wakes context zero if it is waiting to start a flush.
       if (spillable && !active_ && spill_->phase == GroupSpill::Phase::Flush) wake_all = true;
@@ -992,6 +1001,139 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
     }
     if (wake_all) query.Wake();
+    return InvokeResult::Ready;
+  }
+
+  InvokeResult InvokeDirectUnordered(QueryState& query, std::size_t index,
+                                     uint64_t& remaining, ScanWork& scan_work) {
+    if (output_->stopped.load(std::memory_order_acquire)) {
+      ordered_.DirectSlot(index).reset();
+      return InvokeResult::Finished;
+    }
+    if (output_->failed.load(std::memory_order_acquire)) {
+      ordered_.DirectSlot(index).reset();
+      return InvokeResult::Cancelled;
+    }
+    auto& local = locals_[index];
+    auto& pending = ordered_.DirectSlot(index);
+    if (pending) {
+      std::lock_guard output_lock(output_->mutex);
+      if (output_->failed) {
+        pending.reset();
+        return InvokeResult::Cancelled;
+      }
+      if (output_->Full()) return output_->BlockProducer();
+      ProfileScope publish(output_->op);
+      output_->CountOutput(pending->num_rows());
+      output_->PushBatch(std::move(*pending));
+      pending.reset();
+      output_->Notify();
+      return InvokeResult::Ready;
+    }
+    if (local.finished) {
+      if (finished_inputs_.load(std::memory_order_acquire) < locals_.size()) return InvokeResult::Waiting;
+      std::lock_guard output_lock(output_->mutex);
+      if (output_->failed) return InvokeResult::Cancelled;
+      if (output_->finished) return InvokeResult::Finished;
+      if (output_->batch) {
+        output_->producer_blocked = true;
+        return InvokeResult::OutputBlocked;
+      }
+      output_->finished = true;
+      output_->Notify();
+      return InvokeResult::Finished;
+    }
+    std::optional<ProfileScope> work_phase;
+    if (!plan_->predicates.empty() || !runtime_filters_.empty()) {
+      scan_work.runtime_filters = runtime_filters_;
+      scan_work.fused_reduction = false;
+      scan_work.filter_plan = plan_.get();
+      scan_work.scratch = &local.scratch;
+      scan_work.selection = &local.selection;
+    }
+    if (output_->scan_op) work_phase.emplace(output_->scan_op);
+    auto next = scan_->Next(query, index, remaining, scan_work);
+    if (work_phase) {
+      if (next.status == ScanStatus::Ready) work_phase->SwitchWork(*output_->op);
+      else work_phase.reset();
+    }
+    if (auto* scan = output_->scan_op; scan && (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped)) {
+      scan->Input(next.rows);
+      if (output_->filter_op) scan->Output(next.rows);
+    }
+    if (next.status == ScanStatus::Skipped) {
+      if (output_->filter_op) output_->filter_op->Input(next.rows);
+      remaining -= std::min(remaining, next.rows);
+      return InvokeResult::Ready;
+    }
+    if (next.status != ScanStatus::Ready) {
+      if (next.status == ScanStatus::Finished) {
+        local.finished = true;
+        if (finished_inputs_.fetch_add(1, std::memory_order_acq_rel) + 1 == locals_.size()) {
+          std::lock_guard output_lock(output_->mutex);
+          if (output_->failed) return InvokeResult::Cancelled;
+          if (output_->batch) {
+            output_->producer_blocked = true;
+            return InvokeResult::OutputBlocked;
+          }
+          output_->finished = true;
+          output_->Notify();
+          return InvokeResult::Finished;
+        }
+        return InvokeResult::Waiting;
+      }
+      if (next.status == ScanStatus::Yield) {
+        scan_work.read_bytes = 0;
+        return InvokeResult::Ready;
+      }
+      return InvokeResult::Waiting;
+    }
+    if (!next.rows || next.rows > remaining)
+      throw EngineError(ErrorCode::Internal, "scan batch exceeds invocation row budget or is empty");
+    uint64_t count = next.rows;
+    const uint64_t filter_input = next.rows;
+    std::span<const Column> columns = next.columns;
+    Selection selection;
+    remaining -= count;
+    if (next.selection || !plan_->predicates.empty()) {
+      const auto selected = next.selection ? *next.selection :
+          SelectRows(local.scratch, *plan_, columns, 0, count, local.selection, output_->filter_op);
+      const auto hydrated = [&] {
+        ProfileScope scan(output_->scan_op);
+        return scan_->Hydrate(index, count, selected);
+      }();
+      columns = hydrated.columns;
+      if (hydrated.compacted) count = selected.size();
+      else selection = selected;
+      if (!payload_filters_.empty()) {
+        const auto tested = selection ? selection->size() : count;
+        selection = SelectPayload(columns, count, selection, local.payload_rows);
+        if (auto* scan = output_->scan_op) {
+          ProfileSlot::Add(scan->op.runtime_filter_rows_in, tested);
+          ProfileSlot::Add(scan->op.runtime_filter_rows_pruned, tested - selection->size());
+        }
+      }
+    }
+    const auto survivors = selection ? selection->size() : count;
+    if (filter_input && output_->scan_op) {
+      if (output_->filter_op) {
+        output_->filter_op->Input(filter_input);
+        if (survivors) output_->filter_op->Output(survivors);
+      } else if (survivors) output_->scan_op->Output(survivors);
+    }
+    if (output_->op && survivors) output_->op->Input(survivors);
+    if (!survivors) return InvokeResult::Ready;
+    auto result = Project(budget_, resource_.get(), local.scratch, *plan_, columns,
+                          0, count, selection, output_->internal_sink);
+    std::lock_guard output_lock(output_->mutex);
+    if (output_->failed) return InvokeResult::Cancelled;
+    if (output_->Full()) {
+      pending = std::move(result);
+      return output_->BlockProducer();
+    }
+    output_->CountOutput(result.num_rows());
+    output_->PushBatch(std::move(result));
+    output_->Notify();
     return InvokeResult::Ready;
   }
 
@@ -1982,7 +2124,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::pmr::vector<PayloadFilter> payload_filters_;
   // Slots per context for a filtered scan that feeds another stage.
   static constexpr std::size_t kScanAhead = 16;
-  const bool scan_ahead_;
+  const bool scan_ahead_, direct_unordered_;
   OrderedBatches ordered_;
   std::shared_ptr<BudgetResource> collected_resource_;
   std::pmr::vector<Batch> collected_;
@@ -1991,7 +2133,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::atomic<size_t> replay_index_{0};
   std::optional<Batch> current_, received_;
   std::size_t table_index_ = 0, active_ = 0;
-  std::size_t finished_inputs_ = 0;
+  std::atomic<std::size_t> finished_inputs_{0};
   uint64_t next_ordinal_ = 0;
   uint64_t position_ = 0;
   uint64_t emitted_rows_ = 0, skipped_rows_ = 0;
@@ -2516,7 +2658,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       left->max_buffered = std::min<size_t>(contexts, 32);
       left->max_buffered_rows = std::min<size_t>(contexts, 8) * 32768;
       right->max_buffered = std::min<size_t>(contexts, 64);
-      right->max_buffered_rows = 65536;
+      right->max_buffered_rows = std::min<size_t>(contexts, 8) * 32768;
     }
     auto built = std::make_shared<std::atomic<bool>>(false);
     auto probe_filters = BindRuntimeFilters(*join);

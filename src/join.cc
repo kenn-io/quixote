@@ -226,8 +226,94 @@ bool ConsecutiveKeys(const Batch& batch, size_t key, int64_t low, QueryState& qu
   return true;
 }
 
+template <class T>
+class RawArray {
+  static_assert(std::is_trivially_copyable_v<T>);
+ public:
+  explicit RawArray(std::pmr::memory_resource* r) noexcept : resource_(r) {}
+  RawArray(const RawArray&) = delete;
+  RawArray& operator=(const RawArray&) = delete;
+  RawArray(RawArray&& other) noexcept
+      : resource_(other.resource_), data_(std::exchange(other.data_, nullptr)),
+        size_(std::exchange(other.size_, 0)), capacity_(std::exchange(other.capacity_, 0)) {}
+  RawArray& operator=(RawArray&& other) noexcept {
+    if (this == &other) return *this;
+    Release();
+    resource_ = other.resource_;
+    data_ = std::exchange(other.data_, nullptr);
+    size_ = std::exchange(other.size_, 0);
+    capacity_ = std::exchange(other.capacity_, 0);
+    return *this;
+  }
+  ~RawArray() { Release(); }
+
+  std::pmr::memory_resource* resource() const noexcept { return resource_; }
+  T* data() noexcept { return data_; }
+  const T* data() const noexcept { return data_; }
+  size_t size() const noexcept { return size_; }
+  bool empty() const noexcept { return size_ == 0; }
+  T* begin() noexcept { return data_; }
+  T* end() noexcept { return data_ + size_; }
+  const T* begin() const noexcept { return data_; }
+  const T* end() const noexcept { return data_ + size_; }
+  T& operator[](size_t i) noexcept { return data_[i]; }
+  const T& operator[](size_t i) const noexcept { return data_[i]; }
+  T& back() noexcept { return data_[size_ - 1]; }
+  const T& back() const noexcept { return data_[size_ - 1]; }
+
+  void reserve(size_t n) {
+    if (n <= capacity_) return;
+    auto* next = static_cast<T*>(resource_->allocate(n * sizeof(T), alignof(T)));
+    if (size_) std::memcpy(next, data_, size_ * sizeof(T));
+    if (data_) resource_->deallocate(data_, capacity_ * sizeof(T), alignof(T));
+    data_ = next;
+    capacity_ = n;
+  }
+  void resize_uninitialized(size_t n) {
+    if (n > capacity_) reserve(n);
+    size_ = n;
+  }
+  void resize(size_t n) {
+    const auto old = size_;
+    if (n > capacity_) reserve(capacity_ ? std::max(n, capacity_ * 2) : n);
+    size_ = n;
+    if (n > old) std::memset(data_ + old, 0, (n - old) * sizeof(T));
+  }
+  void resize(size_t n, T value) {
+    const auto old = size_;
+    if (n > capacity_) reserve(capacity_ ? std::max(n, capacity_ * 2) : n);
+    size_ = n;
+    if (n > old) std::fill_n(data_ + old, n - old, value);
+  }
+  void push_back(T value) {
+    if (size_ == capacity_) reserve(capacity_ ? capacity_ * 2 : 64);
+    data_[size_++] = value;
+  }
+
+ private:
+  void Release() noexcept {
+    if (data_) resource_->deallocate(data_, capacity_ * sizeof(T), alignof(T));
+    data_ = nullptr;
+    size_ = capacity_ = 0;
+  }
+  std::pmr::memory_resource* resource_;
+  T* data_ = nullptr;
+  size_t size_ = 0, capacity_ = 0;
+};
+
 class IntegerIndex {
   struct Chunk { uint32_t start, count; KeyRange range; };
+  struct ExtractTask {
+    size_t batch_begin = 0, batch_end = 0, chunk_begin = 0;
+    uint32_t row_begin = 0, row_end = 0;
+    KeyRange range, second_range;
+    bool ordered = true, consecutive = true, has_duplicates = false;
+    bool short_runs = true, has_dup_pair = false;
+    size_t head_run = 0, tail_run = 0;
+  };
+  struct PairedRange {
+    size_t idx_begin = 0, idx_end = 0, slot_begin = 0;
+  };
   struct Partition {
     Partition(std::pmr::memory_resource* r, KeyRange range)
         : range(range), table(r), chains(r) {}
@@ -247,7 +333,7 @@ class IntegerIndex {
  public:
   IntegerIndex(const JoinPlan& plan, std::pmr::memory_resource* r)
       : membership_(LeftOnly(plan.type) && !plan.filter), first_(r), second_(r),
-        payload_(r), chunks_(r), parts_(r), slots_(r) {
+        payload_(r), chunks_(r), extract_tasks_(r), paired_ranges_(r), parts_(r), slots_(r) {
     const auto& schema = plan.right.plan->schema;
     enabled = !plan.right_keys.empty() && plan.right_keys.size() <= 2 &&
         std::ranges::all_of(plan.right_keys, [&](auto k) { return IntegerKey(schema.fields[k].type); });
@@ -256,6 +342,8 @@ class IntegerIndex {
 
   std::span<const int64_t> Values(size_t key) const { return key == 0 ? first_ : second_; }
   KeyRange range() const { return range_; }
+  bool has_second_range() const { return has_second_range_; }
+  KeyRange second_range() const { return second_range_; }
   // Staging has reached EOF. Verify the complete sequence before dropping
   // the key copy: a duplicate or gap in the last batch still needs an index.
   bool UseStagedSequence(const std::pmr::deque<Batch>& batches, size_t key, size_t rows,
@@ -287,7 +375,7 @@ class IntegerIndex {
     if (consecutive_) return true;
     if (first_.empty()) return false;
     if (ordered_) return false;  // Selected only for sparse ranges.
-    if (!slots_.empty()) return populated_ == slots_.size();
+    if (!slots_.empty()) return populated_.load(std::memory_order_relaxed) == slots_.size();
     uint64_t distinct = 0;
     for (const auto& part : parts_) distinct += part.table.num_inserted();
     return distinct - 1 == uint64_t(range_.high) - uint64_t(range_.low);
@@ -385,62 +473,317 @@ class IntegerIndex {
     }
   }
 
-  size_t Prepare(size_t contexts, const JoinFilters* filters, QueryState& query) {
+  size_t PrepareExtract(const std::pmr::vector<Batch>& batches, const std::vector<std::size_t>& keys,
+                        const BuildRows& rows, size_t contexts, QueryState& query) {
+    if (consecutive_ || batches.empty() || !rows.size()) return 0;
+    if (rows.size() > missing)
+      throw EngineError(ErrorCode::ResourceLimit, "right join input has too many keys");
+    bool any_null_bitmap = false;
+    for (const auto& batch : batches) {
+      const auto cols = Columns(batch);
+      for (auto k : keys) {
+        if (cols[k].validity.size()) {
+          any_null_bitmap = true;
+          break;
+        }
+      }
+      if (any_null_bitmap) break;
+    }
+    if (any_null_bitmap) {
+      serial_extract_ = true;
+      return 1;
+    }
+    serial_extract_ = false;
+    first_.resize_uninitialized(rows.size());
+    if (paired_) second_.resize_uninitialized(rows.size());
+    size_t total_chunks = 0;
+    for (const auto& batch : batches)
+      total_chunks += (batch.num_rows() + kLookup - 1) / kLookup;
+    chunks_.resize(total_chunks);
+    extract_tasks_.clear();
+    const size_t target = std::max<size_t>(32768, (rows.size() + contexts - 1) / contexts);
+    size_t b = 0, chunk_pos = 0;
+    while (b < batches.size()) {
+      if (query.IsTerminal()) return 0;
+      ExtractTask task;
+      task.batch_begin = b;
+      task.chunk_begin = chunk_pos;
+      task.row_begin = rows.start(static_cast<uint32_t>(b));
+      size_t acc = 0;
+      while (b < batches.size() && (acc == 0 || acc < target)) {
+        const auto n = batches[b].num_rows();
+        acc += n;
+        chunk_pos += (n + kLookup - 1) / kLookup;
+        ++b;
+      }
+      task.batch_end = b;
+      task.row_end = static_cast<uint32_t>(task.row_begin + acc);
+      extract_tasks_.push_back(task);
+    }
+    return extract_tasks_.size();
+  }
+
+  void Extract(size_t task_id, const std::pmr::vector<Batch>& batches,
+               const std::vector<std::size_t>& keys, const BuildRows& rows,
+               Lookup& s, QueryState& query) {
+    if (serial_extract_) {
+      uint32_t base = 0;
+      for (const auto& batch : batches) {
+        if (query.IsTerminal()) return;
+        Append(batch, keys, base, s, query);
+        base += static_cast<uint32_t>(batch.num_rows());
+      }
+      return;
+    }
+    auto& task = extract_tasks_[task_id];
+    size_t chunk_idx = task.chunk_begin;
+    bool have_prev = false;
+    int64_t prev_key = 0;
+    size_t run_start = task.row_begin;
+    size_t current_run = 0;
+    for (size_t b = task.batch_begin; b < task.batch_end; ++b) {
+      const auto& batch = batches[b];
+      const auto cols = Columns(batch);
+      const auto batch_base = rows.start(static_cast<uint32_t>(b));
+      const auto batch_rows = static_cast<uint32_t>(batch.num_rows());
+      for (uint32_t start = 0; start < batch_rows; start += kLookup) {
+        if (query.IsTerminal()) return;
+        const auto n = std::min<uint32_t>(kLookup, batch_rows - start);
+        const auto dest_pos = batch_base + start;
+        LoadKey(cols[keys[0]], batch.schema().fields[keys[0]].type, start, n,
+                first_.data() + dest_pos);
+        if (paired_) {
+          LoadKey(cols[keys[1]], batch.schema().fields[keys[1]].type, start, n,
+                  second_.data() + dest_pos);
+          const auto* sec = second_.data() + dest_pos;
+          for (uint32_t i = 0; i < n; ++i) task.second_range.Include(sec[i]);
+        }
+        Chunk chunk{dest_pos, n, {}};
+        const auto* f = first_.data() + dest_pos;
+        for (uint32_t i = 0; i < n; ++i) {
+          const auto key = f[i];
+          chunk.range.Include(key);
+          if (have_prev) {
+            if (key < prev_key) {
+              task.ordered = false;
+              task.consecutive = false;
+              task.short_runs = false;
+            } else if (key == prev_key) {
+              task.has_duplicates = true;
+              task.consecutive = false;
+              ++current_run;
+              if (paired_ && task.short_runs) {
+                if (current_run > 8) task.short_runs = false;
+                else if (!membership_ && !task.has_dup_pair) {
+                  const auto sec = second_[dest_pos + i];
+                  for (size_t j = run_start; j < dest_pos + i; ++j) {
+                    if (second_[j] == sec) {
+                      task.has_dup_pair = true;
+                      break;
+                    }
+                  }
+                }
+              }
+            } else {
+              if (task.consecutive && uint64_t(key) - uint64_t(prev_key) != 1)
+                task.consecutive = false;
+              if (task.head_run == 0) task.head_run = current_run;
+              current_run = 1;
+              run_start = dest_pos + i;
+            }
+          } else {
+            have_prev = true;
+            current_run = 1;
+            run_start = dest_pos + i;
+          }
+          prev_key = key;
+        }
+        task.range.Include(chunk.range.low);
+        task.range.Include(chunk.range.high);
+        chunks_[chunk_idx++] = chunk;
+      }
+    }
+    if (task.head_run == 0) task.head_run = current_run;
+    task.tail_run = current_run;
+  }
+
+  void FinishExtract() {
+    if (serial_extract_ || extract_tasks_.empty()) return;
+    bool ordered = true, consecutive = true, has_duplicates = false;
+    bool short_runs = true, has_dup_pair = false;
+    size_t boundary_run = 0;
+    for (size_t i = 0; i < extract_tasks_.size(); ++i) {
+      const auto& t = extract_tasks_[i];
+      range_.Include(t.range.low);
+      range_.Include(t.range.high);
+      if (paired_) {
+        second_range_.Include(t.second_range.low);
+        second_range_.Include(t.second_range.high);
+      }
+      ordered &= t.ordered;
+      consecutive &= t.consecutive;
+      has_duplicates |= t.has_duplicates;
+      short_runs &= t.short_runs;
+      has_dup_pair |= t.has_dup_pair;
+      if (i == 0) {
+        boundary_run = t.tail_run;
+        continue;
+      }
+      const auto prev = first_[t.row_begin - 1];
+      const auto cur = first_[t.row_begin];
+      if (cur < prev) {
+        ordered = consecutive = short_runs = false;
+        boundary_run = t.tail_run;
+      } else if (cur == prev) {
+        has_duplicates = true;
+        consecutive = false;
+        const size_t merged = boundary_run + t.head_run;
+        if (merged > 8) short_runs = false;
+        if (paired_ && short_runs && !membership_ && !has_dup_pair) {
+          const size_t lo = t.row_begin - boundary_run;
+          const size_t hi = t.row_begin + t.head_run;
+          for (size_t a = lo; a < t.row_begin && !has_dup_pair; ++a) {
+            for (size_t b = t.row_begin; b < hi; ++b) {
+              if (second_[a] == second_[b]) {
+                has_dup_pair = true;
+                break;
+              }
+            }
+          }
+        }
+        boundary_run = (t.head_run == size_t(t.row_end - t.row_begin)) ? merged : t.tail_run;
+      } else {
+        if (consecutive && uint64_t(cur) - uint64_t(prev) != 1) consecutive = false;
+        boundary_run = t.tail_run;
+      }
+    }
+    extract_tasks_.clear();
+    extract_meta_valid_ = true;
+    has_second_range_ = paired_ && !second_.empty();
+    extracted_ordered_ = ordered;
+    extracted_consecutive_ = consecutive && !first_.empty() && first_[0] == range_.low &&
+        Int128(range_.high) - range_.low + 1 == first_.size();
+    extracted_duplicates_ = has_duplicates;
+    extracted_short_runs_ = short_runs;
+    extracted_dup_pair_ = has_dup_pair;
+  }
+
+  size_t Prepare(size_t contexts, const JoinFilters* filters, QueryState& query,
+                 RawArray<uint32_t>& next) {
     if (first_.empty()) return 0;
     const auto span = Int128(range_.high) - range_.low + 1;
     if (span == first_.size()) {
-      consecutive_ = true;
-      for (const auto& chunk : chunks_) {
-        if (query.IsTerminal()) return 0;
-        for (size_t i = chunk.start; i < size_t(chunk.start) + chunk.count; ++i) {
-          if (uint64_t(first_[i]) - uint64_t(range_.low) != i) {
-            consecutive_ = false;
-            break;
+      if (extract_meta_valid_) {
+        consecutive_ = extracted_consecutive_;
+      } else {
+        consecutive_ = true;
+        for (const auto& chunk : chunks_) {
+          if (query.IsTerminal()) return 0;
+          for (size_t i = chunk.start; i < size_t(chunk.start) + chunk.count; ++i) {
+            if (uint64_t(first_[i]) - uint64_t(range_.low) != i) {
+              consecutive_ = false;
+              break;
+            }
           }
+          if (!consecutive_) break;
         }
-        if (!consecutive_) break;
       }
       if (consecutive_) return 0;
     }
+    auto setup_dense_slots = [&]() -> size_t {
+      size_t count = (contexts > 1 && span >= 65536)
+          ? std::min<size_t>({contexts, static_cast<size_t>(span / 16384)}) : 1;
+      slots_need_next_ = false;
+      if (count > 1 && !membership_ && !(extract_meta_valid_ && extracted_ordered_ && !extracted_duplicates_)) {
+        const size_t next_size = size_t(Payload(first_.size() - 1)) + 1;
+        try {
+          if (payload_.empty()) next.resize_uninitialized(next_size);
+          else next.resize(next_size, missing);
+          slots_need_next_ = true;
+        } catch (const EngineError& error) {
+          if (error.code() != ErrorCode::ResourceLimit) throw;
+          count = 1;
+        }
+      }
+      slot_partitions_ = count;
+      return count;
+    };
     // A dense range needs at most eight bytes of slots per staged key.
     if (!paired_ && span <= Int128(first_.size()) * 2) {
-      slots_.resize(static_cast<size_t>(span), missing);
-      return 1;
+      slots_.resize_uninitialized(static_cast<size_t>(span));
+      return setup_dense_slots();
     }
     if (!paired_ && !membership_ && filters && first_.size() >= 65536 &&
-        span <= Int128(first_.size()) * 16 && TryWideSlots(span, query)) return 1;
+        span <= Int128(first_.size()) * 16 && TryWideSlots(span, query))
+      return setup_dense_slots();
     // When a composite build has short runs of the leading key, a slot can
     // point directly into the two staged key arrays. Bound both the slot
     // space and the work needed to check the trailing key.
     if (paired_ && span <= Int128(first_.size()) * 8 &&
         (span + 1) * sizeof(uint32_t) <= query.budget()->state()->limit / 16) {
-      size_t run = 1;
       bool short_runs = true;
-      for (size_t i = 1; i < first_.size(); ++i) {
-        if ((i % 32768) == 0 && query.IsTerminal()) return 0;
-        run = first_[i] == first_[i - 1] ? run + 1 : 1;
-        if (first_[i] < first_[i - 1] || run > 8) {
-          short_runs = false;
-          break;
+      if (extract_meta_valid_) {
+        short_runs = extracted_short_runs_;
+      } else {
+        size_t run = 1;
+        for (size_t i = 1; i < first_.size(); ++i) {
+          if ((i % 32768) == 0 && query.IsTerminal()) return 0;
+          run = first_[i] == first_[i - 1] ? run + 1 : 1;
+          if (first_[i] < first_[i - 1] || run > 8) {
+            short_runs = false;
+            break;
+          }
         }
       }
       if (short_runs) {
-        slots_.resize(static_cast<size_t>(span) + 1);
-        return 1;
+        slots_.resize_uninitialized(static_cast<size_t>(span) + 1);
+        paired_ranges_.clear();
+        slots_need_next_ = false;
+        if (contexts > 1 && span >= 65536 && first_.size() >= 32768) {
+          const size_t parts = std::min<size_t>({contexts, 32, first_.size() / 16384});
+          size_t begin = 0;
+          for (size_t p = 0; p < parts && begin < first_.size(); ++p) {
+            size_t end = (p + 1 == parts) ? first_.size() : first_.size() * (p + 1) / parts;
+            if (end < begin) end = begin;
+            while (end < first_.size() && end > 0 && first_[end] == first_[end - 1]) ++end;
+            if (end > begin) {
+              const size_t slot_begin = begin == 0 ? 0
+                  : static_cast<size_t>(uint64_t(first_[begin - 1]) - uint64_t(range_.low) + 1);
+              paired_ranges_.push_back({begin, end, slot_begin});
+              begin = end;
+            }
+          }
+          if (paired_ranges_.size() > 1 && !membership_ && (!extract_meta_valid_ || extracted_dup_pair_)) {
+            const size_t next_size = size_t(Payload(first_.size() - 1)) + 1;
+            try {
+              if (payload_.empty()) next.resize_uninitialized(next_size);
+              else next.resize(next_size, missing);
+              slots_need_next_ = true;
+            } catch (const EngineError& error) {
+              if (error.code() != ErrorCode::ResourceLimit) throw;
+              paired_ranges_.clear();
+            }
+          }
+        }
+        return paired_ranges_.size() > 1 ? paired_ranges_.size() : 1;
       }
     }
     const auto n = std::min<size_t>({contexts, 8, (first_.size() + 32767) / 32768});
     if (!paired_ && filters && first_.size() >= kLookup) {
       std::array<int64_t, 32> sample;
       if (filters->scan->SampleKeyBounds(filters->keys.front().source_column, sample)) {
-        ordered_ = true;
-        // Include each preceding endpoint when checking chunk boundaries.
-        for (const auto& chunk : chunks_) {
-          if (query.IsTerminal()) return 0;
-          const auto begin = chunk.start ? chunk.start - 1 : 0;
-          if (!std::is_sorted(first_.begin() + begin, first_.begin() + chunk.start + chunk.count)) {
-            ordered_ = false;
-            break;
+        if (extract_meta_valid_) {
+          ordered_ = extracted_ordered_;
+        } else {
+          ordered_ = true;
+          // Include each preceding endpoint when checking chunk boundaries.
+          for (const auto& chunk : chunks_) {
+            if (query.IsTerminal()) return 0;
+            const auto begin = chunk.start ? chunk.start - 1 : 0;
+            if (!std::is_sorted(first_.begin() + begin, first_.begin() + chunk.start + chunk.count)) {
+              ordered_ = false;
+              break;
+            }
           }
         }
         if (ordered_) return membership_ || AdjacentDuplicates() ? 0 : (first_.size() + 32767) / 32768;
@@ -450,22 +793,44 @@ class IntegerIndex {
     for (size_t i = 0; i < count; ++i) {
       const auto lo = range_.low + span * i / count;
       const auto hi = range_.low + span * (i + 1) / count - 1;
-      parts_.emplace_back(first_.get_allocator().resource(),
+      parts_.emplace_back(first_.resource(),
                           KeyRange{static_cast<int64_t>(lo), static_cast<int64_t>(hi)});
     }
     return count;
   }
 
-  void Build(size_t partition, Lookup& s, std::pmr::vector<uint32_t>& next, QueryState& query) {
+  void Build(size_t partition, Lookup& s, RawArray<uint32_t>& next, QueryState& query) {
     swiss_util::TempVectorHolder<IntegerLanes> storage(&s.workspace, 1);
     auto& lanes = *storage.mutable_data();
-    // Slot builds have one writer. A unique build needs no duplicate links.
+    // Single-partition slot builds have one writer and allocate links lazily.
     // Payload positions increase even when null keys leave gaps in the input.
     auto link = [&](uint32_t row, uint32_t following) {
       if (next.empty()) next.resize(size_t(Payload(first_.size() - 1)) + 1, missing);
       next[row] = following;
     };
     if (paired_ && !slots_.empty()) {
+      if (paired_ranges_.size() > 1) {
+        const auto& seg = paired_ranges_[partition];
+        size_t filled = seg.slot_begin;
+        for (size_t start = seg.idx_begin; start < seg.idx_end;) {
+          if (query.IsTerminal()) return;
+          size_t end = start + 1;
+          while (end < seg.idx_end && first_[end] == first_[start]) ++end;
+          const auto slot = static_cast<size_t>(uint64_t(first_[start]) - uint64_t(range_.low));
+          std::fill(slots_.begin() + filled, slots_.begin() + slot + 1, static_cast<uint32_t>(start));
+          filled = slot + 1;
+          if (!membership_ && slots_need_next_) {
+            for (size_t i = start; i < end; ++i) {
+              const auto match = FindPair(i + 1, end, second_[i]);
+              next[Payload(i)] = match != missing ? Payload(match) : missing;
+            }
+          }
+          start = end;
+        }
+        if (partition + 1 == paired_ranges_.size())
+          slots_.back() = static_cast<uint32_t>(first_.size());
+        return;
+      }
       // Adjacent slots delimit the trailing keys for a leading key. A hole
       // has equal offsets. Duplicate links keep their original input order.
       size_t filled = 0;
@@ -488,11 +853,43 @@ class IntegerIndex {
       return;
     }
     if (!slots_.empty()) {
+      if (slot_partitions_ > 1) {
+        const auto total = slots_.size();
+        const auto s_begin = total * partition / slot_partitions_;
+        const auto s_end = total * (partition + 1) / slot_partitions_;
+        std::fill(slots_.data() + s_begin, slots_.data() + s_end, missing);
+        const auto lo = static_cast<int64_t>(Int128(range_.low) + s_begin);
+        const auto hi = static_cast<int64_t>(Int128(range_.low) + s_end - 1);
+        size_t local_populated = 0;
+        const auto* keys = first_.data();
+        for (size_t c = chunks_.size(); c-- > 0;) {
+          if (query.IsTerminal()) return;
+          const auto& chunk = chunks_[c];
+          if (chunk.range.high < lo || chunk.range.low > hi) continue;
+          for (size_t i = size_t(chunk.start) + chunk.count; i-- > chunk.start;) {
+            const auto key = keys[i];
+            if (key < lo || key > hi) continue;
+            auto& slot = slots_[uint64_t(key) - uint64_t(range_.low)];
+            local_populated += slot == missing;
+            if (membership_) {
+              slot = 0;
+            } else {
+              const auto row = Payload(i);
+              if (slots_need_next_) next[row] = slot;
+              slot = row;
+            }
+          }
+        }
+        populated_.fetch_add(local_populated, std::memory_order_relaxed);
+        return;
+      }
+      std::fill(slots_.begin(), slots_.end(), missing);
+      size_t local_populated = 0;
       // Prepend in reverse input order so duplicates retain their build order.
       for (size_t i = first_.size(); i-- > 0;) {
         if ((i % 32768) == 0 && query.IsTerminal()) return;
         auto& slot = slots_[uint64_t(first_[i]) - uint64_t(range_.low)];
-        populated_ += slot == missing;
+        local_populated += slot == missing;
         if (membership_) slot = 0;
         else {
           const auto row = Payload(i);
@@ -500,6 +897,7 @@ class IntegerIndex {
           slot = row;
         }
       }
+      populated_.store(local_populated, std::memory_order_relaxed);
       return;
     }
     if (ordered_) {
@@ -630,7 +1028,7 @@ class IntegerIndex {
     }
     // Another stage can use the reservation between the check and allocation.
     try {
-      slots_.resize(static_cast<size_t>(span), missing);
+      slots_.resize_uninitialized(static_cast<size_t>(span));
       return true;
     } catch (const EngineError& error) {
       if (error.code() != ErrorCode::ResourceLimit) throw;
@@ -705,13 +1103,21 @@ class IntegerIndex {
   }
 
   bool membership_, paired_, ordered_ = false, consecutive_ = false;
-  KeyRange range_;
-  std::pmr::vector<int64_t> first_, second_;
+  bool serial_extract_ = false, extract_meta_valid_ = false;
+  bool extracted_ordered_ = false, extracted_consecutive_ = false, extracted_duplicates_ = false;
+  bool extracted_short_runs_ = false, extracted_dup_pair_ = false;
+  bool has_second_range_ = false;
+  bool slots_need_next_ = false;
+  size_t slot_partitions_ = 1;
+  KeyRange range_, second_range_;
+  RawArray<int64_t> first_, second_;
   std::pmr::vector<uint32_t> payload_;
   std::pmr::vector<Chunk> chunks_;
+  std::pmr::vector<ExtractTask> extract_tasks_;
+  std::pmr::vector<PairedRange> paired_ranges_;
   std::pmr::vector<Partition> parts_;
-  std::pmr::vector<uint32_t> slots_;
-  size_t populated_ = 0;
+  RawArray<uint32_t> slots_;
+  std::atomic<size_t> populated_{0};
 };
 
 // Raw views borrow the buffers owned by batches_. Resolve a row's buffers
@@ -731,7 +1137,8 @@ class BuildStore {
  public:
   BuildStore(const JoinPlan& plan, std::pmr::memory_resource* r)
       : integer_(plan, r), plan_(plan), batches_(r), views_(r), widths_(r), key_columns_(r),
-        rows_(r), next_(r), chains_(r), index_(r) {}
+        rows_(r), next_(r), chains_(r), index_(r),
+        parallel_filters_(r), filter_zero_tasks_(r), filter_insert_tasks_(r), filter_insert_distinct_(r) {}
 
   void ReserveStaged(const std::pmr::deque<Batch>& staged, QueryState& query) {
     size_t rows = 0, valid_rows = 0;
@@ -940,8 +1347,109 @@ class BuildStore {
     }
   }
 
+  bool CanParallelMakeFilters(size_t contexts) const {
+    return integer_.enabled && contexts > 1 && integer_.Values(0).size() >= 65536;
+  }
+
+  std::pair<size_t, size_t> PrepareParallelFilters(JoinFilters& filters,
+      const std::shared_ptr<BudgetResource>& resource, size_t contexts,
+      QueryState& query, Lookup& scratch) {
+    parallel_filters_.clear();
+    filter_zero_tasks_.clear();
+    filter_insert_tasks_.clear();
+    filter_insert_distinct_.clear();
+    parallel_filters_.reserve(filters.keys.size());
+    for (size_t b = 0; b < filters.keys.size(); ++b) {
+      const auto& binding = filters.keys[b];
+      const auto key = binding.key;
+      const auto values = integer_.Values(key);
+      KeyRange range;
+      if (key == 0) range = integer_.range();
+      else if (integer_.has_second_range()) range = integer_.second_range();
+      else {
+        for (size_t i = 0; i < values.size(); ++i) {
+          if ((i % 32768) == 0 && query.IsTerminal()) return {0, 0};
+          range.Include(values[i]);
+        }
+      }
+      if (query.IsTerminal()) return {0, 0};
+      const auto count = integer_.KeyCount();
+      const auto cap = FilterCapacity(count, query) / filters.keys.size();
+      const bool range_only = integer_.FullRange() ||
+          integer_.SampleMatches(*filters.scan, binding.source_column, scratch);
+      auto filter = std::allocate_shared<RuntimeFilter>(ResourceAllocator<RuntimeFilter>(resource),
+          range.low, range.high, count, range_only ? 0 : cap, resource.get(), integer_.ordered(), true);
+      const size_t pf_idx = parallel_filters_.size();
+      parallel_filters_.push_back(ParallelFilter{b, key, filter, range_only});
+      const size_t words = filter->words().size();
+      if (words) {
+        if (words < 8192) {
+          filter->ClearRange(0, words);
+        } else {
+          const size_t zero_parts = std::min<size_t>({contexts, words / 4096});
+          for (size_t p = 0; p < zero_parts; ++p) {
+            const size_t lo = words * p / zero_parts;
+            const size_t hi = words * (p + 1) / zero_parts;
+            if (lo < hi) filter_zero_tasks_.push_back({filter.get(), lo, hi});
+          }
+        }
+        const size_t ins_parts = std::max<size_t>(1, std::min<size_t>({contexts, values.size() / 32768}));
+        for (size_t p = 0; p < ins_parts; ++p) {
+          const size_t lo = values.size() * p / ins_parts;
+          const size_t hi = values.size() * (p + 1) / ins_parts;
+          if (lo < hi) filter_insert_tasks_.push_back({pf_idx, lo, hi});
+        }
+      }
+    }
+    filter_insert_distinct_.assign(filter_insert_tasks_.size(), 0);
+    return {filter_zero_tasks_.size(), filter_insert_tasks_.size()};
+  }
+
+  void RunFilterZero(size_t task) {
+    const auto& t = filter_zero_tasks_[task];
+    t.filter->ClearRange(t.begin, t.end);
+  }
+
+  void RunFilterInsert(size_t task, QueryState& query) {
+    const auto& t = filter_insert_tasks_[task];
+    auto& pf = parallel_filters_[t.pf_index];
+    const auto values = integer_.Values(pf.key);
+    uint64_t added = 0;
+    for (size_t pos = t.key_begin; pos < t.key_end; pos += 32768) {
+      if (query.IsTerminal()) return;
+      const size_t n = std::min<size_t>(32768, t.key_end - pos);
+      added += pf.filter->InsertRangeAtomic(values.subspan(pos, n));
+    }
+    filter_insert_distinct_[task] = added;
+  }
+
+  void FinishParallelFilters(JoinFilters& filters) {
+    for (size_t i = 0; i < filter_insert_tasks_.size(); ++i)
+      parallel_filters_[filter_insert_tasks_[i].pf_index].distinct += filter_insert_distinct_[i];
+    for (auto& pf : parallel_filters_) {
+      pf.filter->AddDistinct(pf.distinct);
+      if (!pf.range_only) pf.filter->SetPruningKeys(integer_.Values(pf.key));
+      if (pf.binding_index > 0 && filters.keys.front().filter->sparse_exact())
+        pf.filter->KeepBoundsIfNearlyFull();
+      filters.keys[pf.binding_index].filter = std::move(pf.filter);
+    }
+    parallel_filters_.clear();
+    filter_zero_tasks_.clear();
+    filter_insert_tasks_.clear();
+    filter_insert_distinct_.clear();
+  }
+
+  bool CanDeferIntegerKeys() const { return integer_.enabled && !integer_.membership(); }
+  size_t PrepareExtract(size_t contexts, QueryState& query) {
+    return integer_.PrepareExtract(batches_, plan_.right_keys, rows_, contexts, query);
+  }
+  void Extract(size_t task, Lookup& s, QueryState& query) {
+    integer_.Extract(task, batches_, plan_.right_keys, rows_, s, query);
+  }
+  void FinishExtract() { integer_.FinishExtract(); }
+
   size_t Prepare(size_t contexts, const JoinFilters* filters, QueryState& query) {
-    const auto partitions = integer_.Prepare(contexts, filters, query);
+    const auto partitions = integer_.Prepare(contexts, filters, query, next_);
     if (partitions && integer_.needs_partition_links()) next_.resize(rows_.size(), missing);
     return partitions;
   }
@@ -1177,10 +1685,29 @@ class BuildStore {
   std::pmr::vector<PayloadView> views_;
   std::pmr::vector<uint8_t> widths_;
   std::pmr::vector<Column> key_columns_;
+  struct ParallelFilter {
+    size_t binding_index;
+    size_t key;
+    std::shared_ptr<RuntimeFilter> filter;
+    bool range_only;
+    uint64_t distinct = 0;
+  };
+  struct FilterZeroTask {
+    RuntimeFilter* filter;
+    size_t begin, end;
+  };
+  struct FilterInsertTask {
+    size_t pf_index;
+    size_t key_begin, key_end;
+  };
   BuildRows rows_;
-  std::pmr::vector<uint32_t> next_;
+  RawArray<uint32_t> next_;
   std::pmr::vector<Chain> chains_;
   SwissTable index_;
+  std::pmr::vector<ParallelFilter> parallel_filters_;
+  std::pmr::vector<FilterZeroTask> filter_zero_tasks_;
+  std::pmr::vector<FilterInsertTask> filter_insert_tasks_;
+  std::pmr::vector<uint64_t> filter_insert_distinct_;
 };
 
 struct ProbeContext {
@@ -1854,25 +2381,69 @@ class JoinState {
     if (!built) {
       // Probe batches may queue behind a covering filter. Only a finished
       // index may consume them.
-      auto publish = [&] {
-        if (filters && (!filters->probe_gate || !*filters->probe_gate))
-          store_->MakeFilters(*filters, resource_, query, Local(index).lookup);
+      auto complete_publish = [&] {
         if (!query.IsTerminal()) {
           built = true;
           if (filters && filters->probe_gate) *filters->probe_gate = true;
         }
       };
-      const auto partitions = partitions_.load();
+      auto publish = [&] {
+        if (filters && (!filters->probe_gate || !*filters->probe_gate)) {
+          if (store_->CanParallelMakeFilters(locals_.size())) {
+            const auto [zero_n, ins_n] = store_->PrepareParallelFilters(
+                *filters, resource_, locals_.size(), query, Local(index).lookup);
+            if (query.IsTerminal()) return;
+            if (zero_n) {
+              filter_zero_tasks_.store(zero_n, std::memory_order_release);
+              filter_insert_tasks_.store(ins_n, std::memory_order_release);
+              build_phase_.store(BuildPhase::FilterZero, std::memory_order_release);
+              return;
+            }
+            if (ins_n) {
+              filter_insert_tasks_.store(ins_n, std::memory_order_release);
+              build_phase_.store(BuildPhase::FilterInsert, std::memory_order_release);
+              return;
+            }
+            store_->FinishParallelFilters(*filters);
+            complete_publish();
+            return;
+          }
+          store_->MakeFilters(*filters, resource_, query, Local(index).lookup);
+        }
+        complete_publish();
+      };
+      auto finalize_index = [&]() -> InvokeResult {
+        if (KeepUnmatchedRight(plan_.type)) matched_build_.resize(store_->row_count());
+        filter_only_ = store_->TryScanMembership(filters, resource_, query);
+        if (query.IsTerminal()) return InvokeResult::Cancelled;
+        if (filter_only_) {
+          store_.reset();
+          locals_.clear();
+          built = true;
+        } else {
+          const auto count = store_->Prepare(locals_.size(), filters, query);
+          if (count) {
+            partitions_.store(count, std::memory_order_release);
+            build_phase_.store(BuildPhase::Build, std::memory_order_release);
+          } else {
+            publish();
+          }
+        }
+        return InvokeResult::Ready;
+      };
+      const auto phase_state = build_phase_.load(std::memory_order_acquire);
       bool wake = false;
-      if (!partitions) {
+      if (phase_state == BuildPhase::Ingest) {
         // A blocking producer can spend most of the query computing one batch.
         // Leave that empty channel to context zero until it starts streaming.
         if (index && !received_build_batch_.load(std::memory_order_relaxed)) return InvokeResult::Waiting;
         // Serialize channel removal and append so the index retains build order.
         // A context decoding the next scan batch need not drain this one first.
         std::unique_lock append(mutex_, std::try_to_lock);
-        if (!append || built || partitions_.load()) return InvokeResult::Waiting;
-        if (sequence_ && !sequence_->matches) {
+        if (!append || built || build_phase_.load(std::memory_order_acquire) != BuildPhase::Ingest)
+          return InvokeResult::Waiting;
+        const bool defer_keys = !resource_->ledger()->spill && store_->CanDeferIntegerKeys() && locals_.size() > 1;
+        if (!defer_keys && sequence_ && !sequence_->matches) {
           if (sequence_->active) return InvokeResult::Waiting;
           ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
           if (store_->ReplayKeys(sequence_->cursor, sequence_->base, Local(index).lookup, query))
@@ -1881,6 +2452,7 @@ class JoinState {
         }
         uint64_t appended_rows = 0;
         bool wake_producer = false;
+        const uint64_t burst = defer_keys ? 524288 : 65536;
         for (;;) {
           std::optional<Batch> batch;
           {
@@ -1899,7 +2471,7 @@ class JoinState {
               output.op->BuildInput(rows);
             }
             received_build_batch_.store(true, std::memory_order_relaxed);
-            if (sequence_ && rows) {
+            if (sequence_ && sequence_->matches && rows) {
               const auto key = plan_.right_keys.front();
               const auto& col = Columns(*batch)[key];
               const auto type = batch->schema().fields[key].type;
@@ -1926,9 +2498,10 @@ class JoinState {
               if (!base) sequence_.reset();
               else sequence_->matches = false;
             }
-            store_->Append(std::move(*batch), Local(0).lookup, query, sequence_.has_value());
+            store_->Append(std::move(*batch), Local(0).lookup, query, defer_keys || sequence_.has_value());
+            if (defer_keys && rows) deferred_keys_ = true;
             appended_rows += rows;
-            if (appended_rows >= 65536 || query.IsTerminal() || !right.has_batch.load(std::memory_order_acquire))
+            if (appended_rows >= burst || query.IsTerminal() || !right.has_batch.load(std::memory_order_acquire))
               break;
           } else {
             if (sequence_) {
@@ -1937,21 +2510,26 @@ class JoinState {
                 if (wake_producer) query.Wake();
                 return appended_rows ? InvokeResult::Ready : InvokeResult::Waiting;
               }
-              if (store_->row_count()) store_->SetSequence(sequence_->range);
+              if (sequence_->matches && store_->row_count()) {
+                store_->SetSequence(sequence_->range);
+                deferred_keys_ = false;
+              } else if (defer_keys && store_->row_count()) {
+                deferred_keys_ = true;
+              }
               sequence_.reset();
             }
-            if (KeepUnmatchedRight(plan_.type)) matched_build_.resize(store_->row_count());
-            filter_only_ = store_->TryScanMembership(filters, resource_, query);
-            if (query.IsTerminal()) return InvokeResult::Cancelled;
-            if (filter_only_) {
-              store_.reset();
-              locals_.clear();
-              built = true;
-            } else {
-              const auto count = store_->Prepare(locals_.size(), filters, query);
-              if (count) partitions_ = count;
-              else publish();
+            if (deferred_keys_ && store_->row_count()) {
+              const auto tasks = store_->PrepareExtract(locals_.size(), query);
+              if (query.IsTerminal()) return InvokeResult::Cancelled;
+              if (tasks) {
+                extract_tasks_.store(tasks, std::memory_order_release);
+                build_phase_.store(BuildPhase::Extract, std::memory_order_release);
+                wake = true;
+                break;
+              }
             }
+            const auto result = finalize_index();
+            if (result == InvokeResult::Cancelled) return result;
             wake = true;
             break;
           }
@@ -1959,14 +2537,56 @@ class JoinState {
         append.unlock();
         if (wake || wake_producer) query.Wake();
         return InvokeResult::Ready;
-      } else {
-        auto task = next_partition_.load();
-        while (task < partitions && !next_partition_.compare_exchange_weak(task, task + 1)) {}
+      } else if (phase_state == BuildPhase::Extract) {
+        const auto total = extract_tasks_.load(std::memory_order_acquire);
+        const auto task = next_extract_.fetch_add(1, std::memory_order_relaxed);
+        if (task >= total) return InvokeResult::Waiting;
+        ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
+        store_->Extract(task, Local(index).lookup, query);
+        if (completed_extract_.fetch_add(1, std::memory_order_acq_rel) + 1 == total) {
+          if (query.IsTerminal()) return InvokeResult::Cancelled;
+          store_->FinishExtract();
+          const auto result = finalize_index();
+          if (result == InvokeResult::Cancelled) return result;
+          wake = true;
+        }
+      } else if (phase_state == BuildPhase::Build) {
+        const auto partitions = partitions_.load(std::memory_order_acquire);
+        const auto task = next_partition_.fetch_add(1, std::memory_order_relaxed);
         if (task >= partitions) return InvokeResult::Waiting;
         ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
         store_->Build(task, Local(index).lookup, query);
-        if (++completed_ == partitions) {
+        if (completed_.fetch_add(1, std::memory_order_acq_rel) + 1 == partitions) {
           publish();
+          wake = true;
+        }
+      } else if (phase_state == BuildPhase::FilterZero) {
+        const auto total = filter_zero_tasks_.load(std::memory_order_acquire);
+        const auto task = next_filter_zero_.fetch_add(1, std::memory_order_relaxed);
+        if (task >= total) return InvokeResult::Waiting;
+        ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
+        store_->RunFilterZero(task);
+        if (completed_filter_zero_.fetch_add(1, std::memory_order_acq_rel) + 1 == total) {
+          if (query.IsTerminal()) return InvokeResult::Cancelled;
+          const auto ins_n = filter_insert_tasks_.load(std::memory_order_acquire);
+          if (ins_n) {
+            build_phase_.store(BuildPhase::FilterInsert, std::memory_order_release);
+          } else {
+            store_->FinishParallelFilters(*filters);
+            complete_publish();
+          }
+          wake = true;
+        }
+      } else {
+        const auto total = filter_insert_tasks_.load(std::memory_order_acquire);
+        const auto task = next_filter_insert_.fetch_add(1, std::memory_order_relaxed);
+        if (task >= total) return InvokeResult::Waiting;
+        ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
+        store_->RunFilterInsert(task, query);
+        if (completed_filter_insert_.fetch_add(1, std::memory_order_acq_rel) + 1 == total) {
+          if (query.IsTerminal()) return InvokeResult::Cancelled;
+          store_->FinishParallelFilters(*filters);
+          complete_publish();
           wake = true;
         }
       }
@@ -1974,11 +2594,15 @@ class JoinState {
       return InvokeResult::Ready;
     }
     if (filter_only_) {
+      if (!left.has_batch.load(std::memory_order_acquire) && !left.finished.load(std::memory_order_acquire))
+        return InvokeResult::Waiting;
       bool wake_producer = false;
       {
-        std::scoped_lock lock(left.mutex, output.mutex);
-        if (output.Full()) return output.BlockProducer();
-        if (left.batch) {
+        std::unique_lock left_lock(left.mutex, std::try_to_lock);
+        if (!left_lock) return InvokeResult::Waiting;
+        std::unique_lock out_lock(output.mutex);
+        size_t forwarded_count = 0;
+        while (left.batch && !output.Full() && forwarded_count < 8) {
           ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
           std::optional<Batch> forwarded;
           if (plan_.output_columns.empty()) {
@@ -1998,12 +2622,18 @@ class JoinState {
             phase.rows = rows;
             output.op->ProbeInput(rows);
           }
+          ++forwarded_count;
+        }
+        if (forwarded_count) {
           output.Notify();
-        } else {
-          if (!left.finished) return InvokeResult::Waiting;
+        } else if (output.Full()) {
+          return output.BlockProducer();
+        } else if (left.finished) {
           output.finished = true;
           output.Notify();
           return InvokeResult::Finished;
+        } else {
+          return InvokeResult::Waiting;
         }
       }
       if (wake_producer) query.Wake();
@@ -2330,9 +2960,15 @@ class JoinState {
   std::pmr::vector<bool> matched_build_;
   size_t tail_position_ = 0;
   std::pmr::vector<std::shared_ptr<ProbeContext>> locals_;
+  enum class BuildPhase : uint8_t { Ingest, Extract, Build, FilterZero, FilterInsert };
   std::atomic<bool> received_build_batch_{false};
+  std::atomic<BuildPhase> build_phase_{BuildPhase::Ingest};
+  std::atomic<size_t> extract_tasks_{0}, next_extract_{0}, completed_extract_{0};
   std::atomic<size_t> partitions_{0}, next_partition_{0}, completed_{0};
+  std::atomic<size_t> filter_zero_tasks_{0}, next_filter_zero_{0}, completed_filter_zero_{0};
+  std::atomic<size_t> filter_insert_tasks_{0}, next_filter_insert_{0}, completed_filter_insert_{0};
   std::mutex mutex_;
+  bool deferred_keys_ = false;
   bool filter_only_ = false;
   std::optional<Batch> current_;
   uint32_t position_ = 0;

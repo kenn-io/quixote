@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "runtime_filter.h"
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstring>
 #if defined(__aarch64__)
@@ -9,16 +10,23 @@
 
 namespace quixote::detail {
 RuntimeFilter::RuntimeFilter(int64_t lo, int64_t hi, size_t rows, size_t max_bytes,
-    std::pmr::memory_resource* resource, bool prefer_exact)
-    : RuntimeFilter(lo, hi, rows, max_bytes, resource, prefer_exact, {}) {}
+    std::pmr::memory_resource* resource, bool prefer_exact, bool defer_zero)
+    : RuntimeFilter(lo, hi, rows, max_bytes, resource, prefer_exact, defer_zero, {}) {}
 
 RuntimeFilter::RuntimeFilter(std::span<const int64_t> sample, size_t rows, size_t max_bytes,
     std::pmr::memory_resource* resource)
-    : RuntimeFilter(INT64_MIN, INT64_MAX, rows, max_bytes, resource, false, sample) {}
+    : RuntimeFilter(INT64_MIN, INT64_MAX, rows, max_bytes, resource, false, false, sample) {}
+
+void RuntimeFilter::AllocateWords(size_t count, bool defer_zero) {
+  if (!count) return;
+  words_ = static_cast<uint64_t*>(resource_->allocate(count * sizeof(uint64_t), alignof(uint64_t)));
+  word_count_ = count;
+  if (!defer_zero) std::memset(words_, 0, count * sizeof(uint64_t));
+}
 
 RuntimeFilter::RuntimeFilter(int64_t lo, int64_t hi, size_t rows, size_t max_bytes,
-    std::pmr::memory_resource* resource, bool prefer_exact, std::span<const int64_t> sample)
-    : low(lo), high(hi), words_(resource), pruning_keys_(resource) {
+    std::pmr::memory_resource* resource, bool prefer_exact, bool defer_zero, std::span<const int64_t> sample)
+    : low(lo), high(hi), resource_(resource), pruning_keys_(resource) {
   const auto cap = std::bit_floor(max_bytes / sizeof(uint64_t));
   if (empty() || !cap) return;
   const uint64_t distance = uint64_t(high) - uint64_t(low);
@@ -32,12 +40,12 @@ RuntimeFilter::RuntimeFilter(int64_t lo, int64_t hi, size_t rows, size_t max_byt
   const auto folded_cap = sample.empty() ? std::min<size_t>(cap, 1 << 17) : cap;
   folded_ = !dense_ && folded_words <= std::min(folded_cap, rows);
   if (folded_) {
-    words_.resize(size_t(folded_words));
+    AllocateWords(size_t(folded_words), defer_zero);
     if (!sample.empty()) fold_shift_ = std::countr_zero(folded_words) + 6;
     return;
   }
   // Aim for sixteen bits per input row in the hashed representation.
-  words_.resize(std::bit_ceil(dense_ ? size_t(required) : std::min(cap, rows / 4 + 1)));
+  AllocateWords(std::bit_ceil(dense_ ? size_t(required) : std::min(cap, rows / 4 + 1)), defer_zero);
 }
 
 namespace {
@@ -56,16 +64,34 @@ Location Locate(const RuntimeFilter& f, int64_t key) {
 }
 }
 
+void RuntimeFilter::ClearRange(size_t begin, size_t end) {
+  if (begin < end && end <= word_count_)
+    std::memset(words_ + begin, 0, (end - begin) * sizeof(uint64_t));
+}
+
 void RuntimeFilter::Insert(int64_t key) {
-  if (words_.empty()) return;
+  if (!word_count_) return;
   const auto [word, bits] = Locate(*this, key);
   distinct_ += dense_ && !(words_[word] & bits);
   words_[word] |= bits;
 }
 
+uint64_t RuntimeFilter::InsertRangeAtomic(std::span<const int64_t> keys) {
+  if (!word_count_) return 0;
+  uint64_t added = 0;
+  for (int64_t key : keys) {
+    const auto [word, bits] = Locate(*this, key);
+    std::atomic_ref<uint64_t> slot(words_[word]);
+    if ((slot.load(std::memory_order_relaxed) & bits) == bits) continue;
+    const auto prev = slot.fetch_or(bits, std::memory_order_relaxed);
+    added += dense_ && !(prev & bits);
+  }
+  return added;
+}
+
 bool RuntimeFilter::Contains(int64_t key) const {
   if (key < low || key > high) return false;
-  if (words_.empty()) return true;
+  if (!word_count_) return true;
   const auto [word, bits] = Locate(*this, key);
   return (words_[word] & bits) == bits;
 }
@@ -89,7 +115,7 @@ bool RuntimeFilter::MayMatchRange(int64_t first, int64_t last) const {
 
 bool RuntimeFilter::covers(int64_t first, int64_t last) const {
   return first >= low && last <= high && !empty() &&
-      (words_.empty() || (dense_ && distinct_ - 1 == uint64_t(high) - uint64_t(low)));
+      (!word_count_ || (dense_ && distinct_ - 1 == uint64_t(high) - uint64_t(low)));
 }
 
 uint64_t RuntimeMaskScalar(const RuntimeFilter& f, const std::byte* p, unsigned width, unsigned count) {
@@ -108,7 +134,7 @@ uint64_t RuntimeFilter::Mask(const std::byte* p, unsigned width, unsigned count)
 #if defined(QUIXOTE_HAS_RUNTIME_FILTER_AVX2)
   if (__builtin_cpu_supports("avx2")) return RuntimeMaskAvx2(*this, p, width, count);
 #elif defined(__aarch64__)
-  const auto extent = vdupq_n_u64(words_.size() * 64 - 1);
+  const auto extent = vdupq_n_u64(word_count_ * 64 - 1);
   unsigned i = 0;
   uint64_t result = 0;
   for (; i + 2 <= count; i += 2, p += 2 * width) {
@@ -128,10 +154,10 @@ uint64_t RuntimeFilter::Mask(const std::byte* p, unsigned width, unsigned count)
       match = vandq_u64(within, vshlq_u64(words, vreinterpretq_s64_u64(shift)));
     } else {
       match = vandq_u64(vcgeq_s64(key, vdupq_n_s64(low)), vcleq_s64(key, vdupq_n_s64(high)));
-      if (!words_.empty()) {
+      if (word_count_) {
         x = vmull_n_u32(vmovn_u64(veorq_u64(x, vshrq_n_u64(x, 32))), 0x9e3779b1u);
         x = veorq_u64(x, vshrq_n_u64(x, 31));
-        const auto idx = vandq_u64(vshrq_n_u64(x, 12), vdupq_n_u64(words_.size() - 1));
+        const auto idx = vandq_u64(vshrq_n_u64(x, 12), vdupq_n_u64(word_count_ - 1));
         const uint64x2_t words{words_[vgetq_lane_u64(idx, 0)], words_[vgetq_lane_u64(idx, 1)]};
         auto bit = [](uint64x2_t v) {
           return vshlq_u64(vdupq_n_u64(1), vreinterpretq_s64_u64(vandq_u64(v, vdupq_n_u64(63))));
