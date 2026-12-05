@@ -27,6 +27,8 @@ struct ColumnRef {
   bool nullable = true;
   bool hidden = false;           // hidden from SELECT * (e.g. synthetic dummy col or USING duplicate)
   bool untyped_null = false;     // bare NULL select item; set operations give it the other arm's type
+  // Parameter indices flowing through an unconstrained untyped-null column during inference.
+  std::vector<size_t> untyped_params;
 };
 
 struct Relation {
@@ -49,6 +51,7 @@ struct CteEntry {
   Query query;
   std::vector<std::string> output_names;  // display column names
   std::vector<bool> untyped_nulls;        // bare NULL columns (see ColumnRef::untyped_null)
+  std::vector<std::vector<size_t>> untyped_param_lists;
 };
 
 struct AggBinding {
@@ -57,6 +60,8 @@ struct AggBinding {
   Expr agg_expr;           // pure Quixote aggregate expression (already aliased to physical)
   Type result_type = Type::Int64;
   bool is_count = false;   // true for COUNT(*) / COUNT(x) / COUNT(DISTINCT x) -> 0 on empty group
+  bool untyped_null = false;
+  std::vector<size_t> untyped_params;
 };
 
 struct WindowBinding {
@@ -72,6 +77,8 @@ struct GroupEnv {
     const ExprAst* ast = nullptr;
     std::string physical;
     Type type = Type::Int64;
+    bool untyped_null = false;
+    std::vector<size_t> untyped_params;
   };
   std::vector<GroupKeyEntry> keys;
   std::vector<AggBinding> aggs;
@@ -147,6 +154,8 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
                   std::vector<WindowBinding>* windows = nullptr,
                   std::optional<Type> expected_type = std::nullopt);
 BoundVal DefaultUntypedNull(PlannerState& st, BoundVal val, Type fallback);
+void CollectUntypedParams(const BoundVal& val, std::vector<size_t>& out);
+void RecordParamTypeIndices(PlannerState& st, const std::vector<size_t>& indices, Type target);
 
 // Decorrelates subqueries in top-level WHERE/HAVING predicates and scalar subqueries in expressions.
 // Returns rewritten ExprAst with subqueries replaced by physical columns added to `rel`.

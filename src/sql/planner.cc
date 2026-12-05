@@ -227,8 +227,15 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
                            : ("col" + std::to_string(c + 1));
     std::string phys = st.FreshCol("__c");
     phys_names.push_back(phys);
+    std::vector<size_t> col_untyped_params;
+    if (!unified[c] && st.inferred_params && st.params.empty()) {
+      for (size_t r = 0; r < bound_rows.size(); ++r) {
+        CollectUntypedParams(bound_rows[r][c], col_untyped_params);
+      }
+    }
     // A column of only bare NULLs takes its type from the other arm of a set operation.
-    out_cols.push_back({qualifier, fq, disp, detail::FoldAscii(disp), phys, t, true, false, !unified[c]});
+    out_cols.push_back({qualifier, fq, disp, detail::FoldAscii(disp), phys, t, true, false, !unified[c],
+                        std::move(col_untyped_params)});
   }
 
   std::optional<Query> acc;
@@ -327,7 +334,10 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
           std::vector<ColumnRef> cols;
           const auto* eff = aliases ? aliases : (cte.output_names.empty() ? nullptr : &cte.output_names);
           Query q = RenameToFresh(st, cte.query, disp_qual, cols, eff);
-          for (size_t i = 0; i < cols.size() && i < cte.untyped_nulls.size(); ++i) cols[i].untyped_null = cte.untyped_nulls[i];
+          for (size_t i = 0; i < cols.size() && i < cte.untyped_nulls.size(); ++i) {
+            cols[i].untyped_null = cte.untyped_nulls[i];
+            if (i < cte.untyped_param_lists.size()) cols[i].untyped_params = cte.untyped_param_lists[i];
+          }
           return {std::move(q), std::move(cols)};
         }
       }
@@ -864,7 +874,10 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
       std::vector<ColumnRef> cols;
       const auto* aliases = ref.column_aliases.empty() ? nullptr : &ref.column_aliases;
       Query q = RenameToFresh(st, sub.query, ref.alias, cols, aliases);
-      for (size_t i = 0; i < cols.size() && i < sub.columns.size(); ++i) cols[i].untyped_null = sub.columns[i].untyped_null;
+      for (size_t i = 0; i < cols.size() && i < sub.columns.size(); ++i) {
+        cols[i].untyped_null = sub.columns[i].untyped_null;
+        cols[i].untyped_params = sub.columns[i].untyped_params;
+      }
       return {std::move(q), std::move(cols)};
     }
     case TableRefKind::Values: {
@@ -1143,10 +1156,13 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     std::vector<ColumnRef> post_cols;
     for (size_t i = 0; i < resolved_group_by.size(); ++i) {
       auto kb = BindExpr(st, resolved_group_by[i], rel.columns);
+      const bool key_untyped = kb.is_untyped_null && st.inferred_params && st.params.empty();
+      std::vector<size_t> key_untyped_params;
+      if (key_untyped) CollectUntypedParams(kb, key_untyped_params);
       if (kb.is_untyped_null) kb = DefaultUntypedNull(st, std::move(kb), Type::Int32);
       std::string kphys = st.FreshCol("__gk");
       gb_keys.push_back(std::move(kb.expr).Alias(kphys));
-      genv.keys.push_back({&resolved_group_by[i], kphys, kb.type});
+      genv.keys.push_back({&resolved_group_by[i], kphys, kb.type, key_untyped, key_untyped_params});
       // Preserve qualifier/name if the group key was a bare column so post-agg refs still work.
       std::string q, n = kphys;
       if (resolved_group_by[i].kind == ExprKind::Column) {
@@ -1156,7 +1172,8 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
           n = orig->name;
         }
       }
-      post_cols.push_back({q, detail::FoldAscii(q), n, detail::FoldAscii(n), kphys, kb.type, true, false});
+      post_cols.push_back({q, detail::FoldAscii(q), n, detail::FoldAscii(n), kphys, kb.type, true, false,
+                           key_untyped, std::move(key_untyped_params)});
     }
 
     // Collect pure aggregates from SELECT, HAVING, and ORDER BY (without binding scalar subqueries yet).
@@ -1188,7 +1205,8 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     gb_aggs.reserve(genv.aggs.size());
     for (const auto& a : genv.aggs) {
       gb_aggs.push_back(a.agg_expr);
-      post_cols.push_back({"", "", a.physical, detail::FoldAscii(a.physical), a.physical, a.result_type, !a.is_count, true});
+      post_cols.push_back({"", "", a.physical, detail::FoldAscii(a.physical), a.physical, a.result_type, !a.is_count,
+                           true, a.untyped_null, a.untyped_params});
     }
     const bool has_distinct_agg = std::any_of(gb_aggs.begin(), gb_aggs.end(), [](const Expr& e) {
       const auto& n = detail::ExprAccess::Get(e);
@@ -1323,20 +1341,25 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   std::vector<BoundVal> bound_items;
   bound_items.reserve(items.size());
   std::vector<bool> untyped_items;
+  std::vector<std::vector<size_t>> untyped_param_lists;
   for (const auto& it : items) {
     auto bv = BindExpr(st, it.expr, rel.columns, nullptr, &windows);
     // A column that passes through a bare NULL from a derived table or VALUES stays untyped.
     bool untyped = bv.is_untyped_null;
+    std::vector<size_t> item_untyped_params;
+    if (bv.is_untyped_null) CollectUntypedParams(bv, item_untyped_params);
     if (it.expr.kind == ExprKind::Column) {
       for (const auto& c : rel.columns) {
         if (c.untyped_null && ((!it.expr.physical.empty() && c.physical == it.expr.physical) ||
                                (it.expr.physical.empty() &&
                                 &c == ResolveColumn(rel.columns, it.expr.qualifier, it.expr.text, it.expr.pos, true)))) {
           untyped = true;
+          if (item_untyped_params.empty()) item_untyped_params = c.untyped_params;
         }
       }
     }
     untyped_items.push_back(untyped);
+    untyped_param_lists.push_back(std::move(item_untyped_params));
     if (bv.is_untyped_null) bv = DefaultUntypedNull(st, std::move(bv), Type::Int32);
     bound_items.push_back(std::move(bv));
   }
@@ -1357,7 +1380,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     proj_names.insert(phys);
     proj_exprs.push_back(std::move(bound_items[i].expr).Alias(phys));
     out_cols.push_back({"", "", phys, detail::FoldAscii(phys), phys, bound_items[i].type, true, false,
-                        untyped_items[i]});
+                        untyped_items[i], std::move(untyped_param_lists[i])});
   }
 
   std::vector<SortKey> sort_keys;
@@ -1444,13 +1467,20 @@ Relation PlanSetOp(PlannerState& st, const SetOpAst& op,
     const auto& lc = left.columns[i];
     const auto& rc = right.columns[i];
     const Type target = lc.untyped_null ? rc.type : rc.untyped_null ? lc.type : CommonSqlType(lc.type, rc.type, op.pos);
+    if (lc.untyped_null && !rc.untyped_null) RecordParamTypeIndices(st, lc.untyped_params, target);
+    if (rc.untyped_null && !lc.untyped_null) RecordParamTypeIndices(st, rc.untyped_params, target);
+    std::vector<size_t> out_untyped_params;
+    if (lc.untyped_null && rc.untyped_null) {
+      out_untyped_params = lc.untyped_params;
+      out_untyped_params.insert(out_untyped_params.end(), rc.untyped_params.begin(), rc.untyped_params.end());
+    }
     const std::string name = left.columns[i].name;
     // A bare NULL arm becomes a NULL of the target type; casting its placeholder Int32
     // would fail for types such as DATE.
     lproj.push_back((lc.untyped_null ? LitNull(target) : SqlCast(Col(lc.physical), lc.type, target, op.pos)).Alias(name));
     rproj.push_back((rc.untyped_null ? LitNull(target) : SqlCast(Col(rc.physical), rc.type, target, op.pos)).Alias(name));
     out_cols.push_back({"", "", name, detail::FoldAscii(name), name, target, true, false,
-                        lc.untyped_null && rc.untyped_null});
+                        lc.untyped_null && rc.untyped_null, std::move(out_untyped_params)});
   }
   Query lq = left.query.Select(std::move(lproj));
   Query rq = right.query.Select(std::move(rproj));
@@ -1512,8 +1542,13 @@ Relation PlanQuery(PlannerState& st, const QueryAst& ast, const std::vector<Colu
         for (const auto& c : r.columns) names.push_back(c.name);
       }
       std::vector<bool> untyped;
-      for (const auto& c : r.columns) untyped.push_back(c.untyped_null);
-      st.cte_stack.back().push_back({folded, std::move(r.query), std::move(names), std::move(untyped)});
+      std::vector<std::vector<size_t>> untyped_param_lists;
+      for (const auto& c : r.columns) {
+        untyped.push_back(c.untyped_null);
+        untyped_param_lists.push_back(c.untyped_params);
+      }
+      st.cte_stack.back().push_back(
+          {folded, std::move(r.query), std::move(names), std::move(untyped), std::move(untyped_param_lists)});
     }
   }
   struct CteGuard {

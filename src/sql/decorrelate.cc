@@ -79,12 +79,6 @@ void RecordParamDefault(PlannerState& st, const BoundVal& val, Type target) {
   for (size_t idx : val.untyped_params) RecordParamIndex(st, idx, target, true);
 }
 
-void CollectUntypedParams(const BoundVal& val, std::vector<size_t>& out) {
-  if (val.literal_ast && val.literal_ast->kind == ExprKind::Param)
-    out.push_back(static_cast<size_t>(val.literal_ast->param_index - 1));
-  out.insert(out.end(), val.untyped_params.begin(), val.untyped_params.end());
-}
-
 std::string AstSignature(const ExprAst& a) {
   std::ostringstream out;
   out << static_cast<int>(a.kind) << ":" << detail::FoldAscii(a.qualifier) << ":"
@@ -587,6 +581,16 @@ BoundVal DefaultUntypedNull(PlannerState& st, BoundVal val, Type fallback) {
   return {LitNull(fallback), fallback, false, val.literal_ast};
 }
 
+void CollectUntypedParams(const BoundVal& val, std::vector<size_t>& out) {
+  if (val.literal_ast && val.literal_ast->kind == ExprKind::Param)
+    out.push_back(static_cast<size_t>(val.literal_ast->param_index - 1));
+  out.insert(out.end(), val.untyped_params.begin(), val.untyped_params.end());
+}
+
+void RecordParamTypeIndices(PlannerState& st, const std::vector<size_t>& indices, Type target) {
+  for (size_t idx : indices) RecordParamIndex(st, idx, target, false);
+}
+
 bool QuotedStringCoercesTo(const Type& t) {
   return t.is_date() || t.id() == TypeId::Timestamp || t.is_time() || t.id() == TypeId::Decimal128 ||
          t == Type::Boolean;
@@ -630,12 +634,16 @@ std::pair<BoundVal, BoundVal> UnifyForCompare(PlannerState& st, BoundVal a, Boun
 namespace {
 
 BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
-                           GroupEnv& group_env) {
+                           GroupEnv& group_env, std::optional<Type> expected_type = std::nullopt) {
   const std::string fn = detail::FoldAscii(ast.text);
   const std::string sig = AstSignature(ast);
   for (const auto& existing : group_env.aggs) {
     if (existing.key_sig == sig) {
-      return {Col(existing.physical), existing.result_type, false, nullptr};
+      if (existing.untyped_null && st.inferred_params && st.params.empty() && expected_type) {
+        RecordParamTypeIndices(st, existing.untyped_params, *expected_type);
+        return {LitNull(*expected_type), *expected_type, false, nullptr};
+      }
+      return {Col(existing.physical), existing.result_type, existing.untyped_null, nullptr, existing.untyped_params};
     }
   }
   // Suspend GroupEnv while binding aggregate arguments (disallow nested aggregates).
@@ -657,6 +665,8 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
   Expr raw_agg = CountRows();
   Type result_type = Type::Int64;
   bool is_count = false;
+  bool defer_type = false;
+  std::vector<size_t> untyped_params;
 
   if (fn == "count") {
     is_count = true;
@@ -683,8 +693,13 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     if (v.is_untyped_null) {
       const bool numeric_agg = fn == "sum" || fn == "avg" || fn == "stddev" || fn == "stddev_samp" ||
                                fn == "stddev_pop" || fn == "var_samp" || fn == "variance" || fn == "var_pop";
-      v = numeric_agg ? CoerceTo(st, std::move(v), Type::Float64, ast.args[0].pos)
-                      : DefaultUntypedNull(st, std::move(v), Type::Int32);
+      if (numeric_agg) {
+        v = CoerceTo(st, std::move(v), Type::Float64, ast.args[0].pos);
+      } else {
+        defer_type = st.inferred_params && st.params.empty();
+        if (defer_type) CollectUntypedParams(v, untyped_params);
+        v = DefaultUntypedNull(st, std::move(v), Type::Int32);
+      }
     }
     Expr inner = filter_cond ? IfElse(*filter_cond, std::move(v.expr), LitNull(v.type)) : std::move(v.expr);
     if (fn == "sum") raw_agg = inner.Sum();
@@ -711,8 +726,12 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
   }
 
   std::string phys = st.FreshCol("__agg");
-  group_env.aggs.push_back({sig, phys, raw_agg.Alias(phys), result_type, is_count});
-  return {Col(phys), result_type, false, nullptr};
+  group_env.aggs.push_back({sig, phys, raw_agg.Alias(phys), result_type, is_count, defer_type, untyped_params});
+  if (defer_type && expected_type) {
+    RecordParamTypeIndices(st, untyped_params, *expected_type);
+    return {LitNull(*expected_type), *expected_type, false, nullptr};
+  }
+  return {Col(phys), result_type, defer_type, nullptr, std::move(untyped_params)};
 }
 
 bool ContainsColumnRef(const detail::ExprNode& node) {
@@ -810,13 +829,16 @@ std::optional<Type> UnifyComparisonList(PlannerState& st, BoundVal& probe, std::
 }
 
 BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
-                        GroupEnv* group_env, std::vector<WindowBinding>& windows) {
+                        GroupEnv* group_env, std::vector<WindowBinding>& windows,
+                        std::optional<Type> expected_type = std::nullopt) {
   const std::string fn = detail::FoldAscii(ast.text);
   if (ast.flag) Fail(ast.pos, "DISTINCT inside window function is not supported", ErrorCode::NotImplemented);
   if (ast.filter) Fail(ast.pos, "FILTER inside window function is not supported", ErrorCode::NotImplemented);
 
   Expr raw_win = RowNumber();
   Type result_type = Type::Int64;
+  bool defer_type = false;
+  std::vector<size_t> untyped_params;
 
   if (fn == "row_number" || fn == "rank" || fn == "dense_rank") {
     if (!ast.args.empty()) Fail(ast.pos, fn + " takes no arguments");
@@ -826,14 +848,29 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     result_type = Type::Int64;
   } else if (fn == "lag" || fn == "lead") {
     if (ast.args.empty() || ast.args.size() > 3) Fail(ast.pos, fn + " requires 1 to 3 arguments");
-    auto val = BindExpr(st, ast.args[0], cols, group_env, nullptr);
-    if (val.is_untyped_null) val = DefaultUntypedNull(st, std::move(val), Type::Int32);
+    auto val = BindExpr(st, ast.args[0], cols, group_env, nullptr, expected_type);
     int64_t offset = 1;
     if (ast.args.size() >= 2) offset = RequireConstInt(ast.args[1], fn + " offset");
     std::optional<Expr> fallback;
     if (ast.args.size() == 3) {
-      auto fb = BindExpr(st, ast.args[2], cols, group_env, nullptr, val.type);
-      fb = CoerceTo(st, std::move(fb), val.type, ast.args[2].pos);
+      auto fb = BindExpr(st, ast.args[2], cols, group_env, nullptr,
+                         val.is_untyped_null ? expected_type : std::optional<Type>(val.type));
+      if (!val.is_untyped_null) {
+        fb = CoerceTo(st, std::move(fb), val.type, ast.args[2].pos);
+      } else if (!fb.is_untyped_null) {
+        val = CoerceTo(st, std::move(val), fb.type, ast.args[0].pos);
+      } else if (expected_type) {
+        val = CoerceTo(st, std::move(val), *expected_type, ast.args[0].pos);
+        fb = CoerceTo(st, std::move(fb), *expected_type, ast.args[2].pos);
+      } else {
+        defer_type = st.inferred_params && st.params.empty();
+        if (defer_type) {
+          CollectUntypedParams(val, untyped_params);
+          CollectUntypedParams(fb, untyped_params);
+        }
+        val = DefaultUntypedNull(st, std::move(val), Type::Int32);
+        fb = DefaultUntypedNull(st, std::move(fb), Type::Int32);
+      }
       const auto& fb_node = detail::ExprAccess::Get(fb.expr);
       if (fb_node.op == detail::Op::TypedNull) {
         fallback = std::nullopt;
@@ -841,6 +878,14 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
         fallback = FoldConstant(st.session, std::move(fb.expr), val.type);
       } else {
         fallback = std::move(fb.expr);
+      }
+    } else if (val.is_untyped_null) {
+      if (expected_type) {
+        val = CoerceTo(st, std::move(val), *expected_type, ast.args[0].pos);
+      } else {
+        defer_type = st.inferred_params && st.params.empty();
+        if (defer_type) CollectUntypedParams(val, untyped_params);
+        val = DefaultUntypedNull(st, std::move(val), Type::Int32);
       }
     }
     raw_win = (fn == "lag") ? val.expr.Lag(offset, fallback) : val.expr.Lead(offset, fallback);
@@ -858,10 +903,18 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     result_type = Type::Int64;
   } else if (fn == "sum" || fn == "avg" || fn == "min" || fn == "max") {
     if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
-    auto val = BindExpr(st, ast.args[0], cols, group_env, nullptr);
+    const bool numeric_win = fn == "sum" || fn == "avg";
+    auto val = BindExpr(st, ast.args[0], cols, group_env, nullptr, numeric_win ? std::nullopt : expected_type);
     if (val.is_untyped_null) {
-      val = (fn == "sum" || fn == "avg") ? CoerceTo(st, std::move(val), Type::Float64, ast.args[0].pos)
-                                         : DefaultUntypedNull(st, std::move(val), Type::Float64);
+      if (numeric_win) {
+        val = CoerceTo(st, std::move(val), Type::Float64, ast.args[0].pos);
+      } else if (expected_type) {
+        val = CoerceTo(st, std::move(val), *expected_type, ast.args[0].pos);
+      } else {
+        defer_type = st.inferred_params && st.params.empty();
+        if (defer_type) CollectUntypedParams(val, untyped_params);
+        val = DefaultUntypedNull(st, std::move(val), Type::Float64);
+      }
     }
     if (fn == "sum") raw_win = val.expr.Sum();
     else if (fn == "avg") raw_win = val.expr.Avg();
@@ -878,7 +931,29 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
   for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
   result_type = detail::BindWindow(detail::BindInput(sc), {}, {}, {aliased}).schema.fields.back().type;
   windows.push_back({phys, std::move(aliased), result_type, ast.window});
-  return {Col(phys), result_type, false, nullptr};
+  return {Col(phys), result_type, defer_type, nullptr, std::move(untyped_params)};
+}
+
+BoundVal BindColumnRef(PlannerState& st, const ColumnRef& c, std::optional<Type> expected_type) {
+  if (c.untyped_null && st.inferred_params && st.params.empty()) {
+    if (expected_type) {
+      RecordParamTypeIndices(st, c.untyped_params, *expected_type);
+      return {LitNull(*expected_type), *expected_type, false, nullptr};
+    }
+    return {Col(c.physical), c.type, true, nullptr, c.untyped_params};
+  }
+  return {Col(c.physical), c.type, false, nullptr};
+}
+
+BoundVal BindGroupKeyRef(PlannerState& st, const GroupEnv::GroupKeyEntry& gk, std::optional<Type> expected_type) {
+  if (gk.untyped_null && st.inferred_params && st.params.empty()) {
+    if (expected_type) {
+      RecordParamTypeIndices(st, gk.untyped_params, *expected_type);
+      return {LitNull(*expected_type), *expected_type, false, nullptr};
+    }
+    return {Col(gk.physical), gk.type, true, nullptr, gk.untyped_params};
+  }
+  return {Col(gk.physical), gk.type, false, nullptr};
 }
 
 }  // namespace
@@ -890,7 +965,7 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
   if (group_env && group_env->active && ast.physical.empty()) {
     for (const auto& gk : group_env->keys) {
       if (gk.ast && AstStructurallyEqual(ast, *gk.ast)) {
-        return {Col(gk.physical), gk.type, false, nullptr};
+        return BindGroupKeyRef(st, gk, expected_type);
       }
     }
   }
@@ -899,7 +974,7 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
     case ExprKind::Column: {
       if (!ast.physical.empty()) {
         for (const auto& c : cols) {
-          if (c.physical == ast.physical) return {Col(c.physical), c.type, false, nullptr};
+          if (c.physical == ast.physical) return BindColumnRef(st, c, expected_type);
         }
         Fail(ast.pos, "internal error: missing physical column " + ast.physical, ErrorCode::Internal);
       }
@@ -910,7 +985,7 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
             if (gk.ast && gk.ast->kind == ExprKind::Column) {
               const auto* kc = ResolveColumn(cols, gk.ast->qualifier, gk.ast->text, gk.ast->pos, true);
               if (kc && kc->physical == c->physical) {
-                return {Col(gk.physical), gk.type, false, nullptr};
+                return BindGroupKeyRef(st, gk, expected_type);
               }
             }
           }
@@ -937,7 +1012,7 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
         // Trigger exact diagnostic (ambiguous vs unknown).
         (void)ResolveColumn(cols, ast.qualifier, ast.text, ast.pos, false);
       }
-      return {Col(c->physical), c->type, false, nullptr};
+      return BindColumnRef(st, *c, expected_type);
     }
 
     case ExprKind::Star:
@@ -1416,12 +1491,12 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
       const std::string fn = detail::FoldAscii(ast.text);
       if (ast.window) {
         if (!windows) Fail(ast.pos, "window function is not allowed in this clause");
-        return BindWindowCall(st, ast, cols, group_env, *windows);
+        return BindWindowCall(st, ast, cols, group_env, *windows, expected_type);
       }
       if (IsWindowOnlyName(fn)) Fail(ast.pos, "window function '" + fn + "' requires an OVER clause");
       if (IsAggregateName(fn)) {
         if (!group_env || !group_env->active) Fail(ast.pos, "aggregate function '" + fn + "' is not allowed here");
-        return BindAggregateCall(st, ast, cols, *group_env);
+        return BindAggregateCall(st, ast, cols, *group_env, expected_type);
       }
       if (ast.filter) Fail(ast.pos, "FILTER is only valid on aggregate functions");
 
@@ -1923,7 +1998,8 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     const std::string phys = st.FreshCol("__sq");
     sq_q = sq_q.Select({Col(inner.columns[0].physical).Alias(phys)});
     rel.query = rel.query.Join(sq_q, {}, {}, JoinType::Cross);
-    rel.columns.push_back({"", "", phys, detail::FoldAscii(phys), phys, inner.columns[0].type, true, true});
+    rel.columns.push_back({"", "", phys, detail::FoldAscii(phys), phys, inner.columns[0].type, true, true,
+                           inner.columns[0].untyped_null, inner.columns[0].untyped_params});
     ExprAst col_ast;
     col_ast.kind = ExprKind::Column;
     col_ast.pos = sq_ast.pos;
@@ -2044,13 +2120,17 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
       } else {
         count_fixups.push_back(Col(a.physical));
       }
-      post_cols.push_back({"", "", a.physical, detail::FoldAscii(a.physical), a.physical, a.result_type, !a.is_count, true});
+      post_cols.push_back({"", "", a.physical, detail::FoldAscii(a.physical), a.physical, a.result_type, !a.is_count,
+                           true, a.untyped_null, a.untyped_params});
     }
     rel.query = rel.query.Select(std::move(count_fixups));
 
     // Bind post-agg expression where each aggregate resolves to its physical column in post_cols!
     // Reuse genv (its aggs vector already has matching key_sig -> physical!).
     auto val_bv = BindExpr(st, post_expr_ast, post_cols, &genv);
+    const bool val_untyped = val_bv.is_untyped_null && st.inferred_params && st.params.empty();
+    std::vector<size_t> val_untyped_params;
+    if (val_untyped) CollectUntypedParams(val_bv, val_untyped_params);
     if (val_bv.is_untyped_null) val_bv = DefaultUntypedNull(st, std::move(val_bv), Type::Int32);
     Expr final_expr = std::move(val_bv.expr);
     if (post_having_ast) {
@@ -2065,7 +2145,8 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     for (const auto& c : rel.columns) out_proj.push_back(Col(c.physical));
     out_proj.push_back(std::move(final_expr).Alias(phys));
     rel.query = rel.query.Select(std::move(out_proj));
-    rel.columns.push_back({"", "", phys, detail::FoldAscii(phys), phys, val_bv.type, true, true});
+    rel.columns.push_back({"", "", phys, detail::FoldAscii(phys), phys, val_bv.type, true, true,
+                           val_untyped, std::move(val_untyped_params)});
 
     ExprAst col_ast;
     col_ast.kind = ExprKind::Column;
@@ -2102,6 +2183,9 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
          ErrorCode::NotImplemented);
   }
   auto val_bv = BindExpr(st, sel.items[0].expr, inner.columns);
+  const bool val_untyped = val_bv.is_untyped_null && st.inferred_params && st.params.empty();
+  std::vector<size_t> val_untyped_params;
+  if (val_untyped) CollectUntypedParams(val_bv, val_untyped_params);
   if (val_bv.is_untyped_null) val_bv = DefaultUntypedNull(st, std::move(val_bv), Type::Int32);
   const std::string val_phys = st.FreshCol("__sv");
   {
@@ -2131,7 +2215,8 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
   }
 
   rel.query = rel.query.Join(checked, outer_key_names, inner_key_names, JoinType::Left);
-  rel.columns.push_back({"", "", sq_phys, detail::FoldAscii(sq_phys), sq_phys, val_bv.type, true, true});
+  rel.columns.push_back({"", "", sq_phys, detail::FoldAscii(sq_phys), sq_phys, val_bv.type, true, true,
+                         val_untyped, std::move(val_untyped_params)});
   RestoreRelationCols(rel);
 
   ExprAst col_ast;
