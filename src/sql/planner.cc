@@ -219,7 +219,8 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
   out_cols.reserve(ncols);
   const std::string fq = detail::FoldAscii(qualifier);
   for (size_t c = 0; c < ncols; ++c) {
-    const Type t = unified[c].value_or(Type::Int32);
+    const Type fallback = (st.inferred_params && st.params.empty()) ? st.placeholder_type : Type::Int32;
+    const Type t = unified[c].value_or(fallback);
     std::string disp = (col_aliases && !col_aliases->empty())
                            ? (col_aliases->size() == ncols
                                   ? (*col_aliases)[c]
@@ -228,19 +229,14 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
     std::string phys = st.FreshCol("__c");
     phys_names.push_back(phys);
     std::vector<size_t> col_untyped_params;
-    std::vector<UntypedStructField> col_struct_fields;
-    if (st.inferred_params && st.params.empty()) {
-      if (!unified[c]) {
-        for (size_t r = 0; r < bound_rows.size(); ++r) {
-          CollectUntypedParams(bound_rows[r][c], col_untyped_params);
-        }
-      } else if (bound_rows.size() == 1 && !bound_rows[0][c].untyped_struct_fields.empty()) {
-        col_struct_fields = bound_rows[0][c].untyped_struct_fields;
+    if (!unified[c] && st.inferred_params && st.params.empty()) {
+      for (size_t r = 0; r < bound_rows.size(); ++r) {
+        CollectUntypedParams(bound_rows[r][c], col_untyped_params);
       }
     }
     // A column of only bare NULLs takes its type from the other arm of a set operation.
     out_cols.push_back({qualifier, fq, disp, detail::FoldAscii(disp), phys, t, true, false, !unified[c],
-                        std::move(col_untyped_params), std::move(col_struct_fields)});
+                        std::move(col_untyped_params)});
   }
 
   std::optional<Query> acc;
@@ -249,7 +245,7 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
     proj.reserve(ncols);
     for (size_t c = 0; c < ncols; ++c) {
       auto cv = unified[c] ? CoerceTo(st, std::move(bound_rows[r][c]), out_cols[c].type, rows[r][c].pos)
-                           : DefaultUntypedNull(st, std::move(bound_rows[r][c]), out_cols[c].type);
+                           : DefaultUntypedNull(st, std::move(bound_rows[r][c]), Type::Int32);
       proj.push_back(std::move(cv.expr).Alias(phys_names[c]));
     }
     Query rq = one_row.Select(std::move(proj));
@@ -342,9 +338,6 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
           for (size_t i = 0; i < cols.size() && i < cte.untyped_nulls.size(); ++i) {
             cols[i].untyped_null = cte.untyped_nulls[i];
             if (i < cte.untyped_param_lists.size()) cols[i].untyped_params = cte.untyped_param_lists[i];
-            if (i < cte.untyped_struct_field_lists.size()) {
-              cols[i].untyped_struct_fields = cte.untyped_struct_field_lists[i];
-            }
           }
           return {std::move(q), std::move(cols)};
         }
@@ -737,11 +730,15 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
       const auto* rc = ResolveColumn(right.columns, "", uname, ref.pos);
       const size_t li = static_cast<size_t>(lc - left.columns.data());
       const size_t ri = static_cast<size_t>(rc - right.columns.data());
-      const Type common = CommonSqlType(lc->type, rc->type, ref.pos);
+      const Type common = lc->untyped_null ? rc->type
+                        : rc->untyped_null ? lc->type
+                                           : CommonSqlType(lc->type, rc->type, ref.pos);
+      if (lc->untyped_null && !rc->untyped_null) RecordParamTypeIndices(st, lc->untyped_params, common);
+      if (rc->untyped_null && !lc->untyped_null) RecordParamTypeIndices(st, rc->untyped_params, common);
       std::string lk = st.FreshCol("__uk");
       std::string rk = st.FreshCol("__uk");
-      lproj.push_back(SqlCast(Col(lc->physical), lc->type, common, ref.pos).Alias(lk));
-      rproj.push_back(SqlCast(Col(rc->physical), rc->type, common, ref.pos).Alias(rk));
+      lproj.push_back((lc->untyped_null ? LitNull(common) : SqlCast(Col(lc->physical), lc->type, common, ref.pos)).Alias(lk));
+      rproj.push_back((rc->untyped_null ? LitNull(common) : SqlCast(Col(rc->physical), rc->type, common, ref.pos)).Alias(rk));
       lkeys.push_back(std::move(lk));
       rkeys.push_back(std::move(rk));
       pairs.push_back({li, ri, common, lc->name});
@@ -766,10 +763,17 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
       const auto& lc = left.columns[up.l_idx];
       const auto& rc = right.columns[up.r_idx];
       std::string merged_p = st.FreshCol("__c");
-      Expr l_cast = SqlCast(Col(lc.physical), lc.type, up.common, ref.pos);
-      Expr r_cast = SqlCast(Col(rc.physical), rc.type, up.common, ref.pos);
+      Expr l_cast = lc.untyped_null ? LitNull(up.common) : SqlCast(Col(lc.physical), lc.type, up.common, ref.pos);
+      Expr r_cast = rc.untyped_null ? LitNull(up.common) : SqlCast(Col(rc.physical), rc.type, up.common, ref.pos);
+      const bool merged_untyped = lc.untyped_null && rc.untyped_null;
+      std::vector<size_t> merged_params;
+      if (merged_untyped) {
+        merged_params = lc.untyped_params;
+        merged_params.insert(merged_params.end(), rc.untyped_params.begin(), rc.untyped_params.end());
+      }
       out_proj.push_back(Coalesce({std::move(l_cast), std::move(r_cast)}).Alias(merged_p));
-      out_cols.push_back({"", "", up.display_name, detail::FoldAscii(up.display_name), merged_p, up.common, true, false});
+      out_cols.push_back({"", "", up.display_name, detail::FoldAscii(up.display_name), merged_p, up.common, true, false,
+                          merged_untyped, std::move(merged_params)});
     }
     const bool left_nulls = (ref.join_type == JoinType::Right || ref.join_type == JoinType::Full);
     const bool right_nulls = (ref.join_type == JoinType::Left || ref.join_type == JoinType::Full);
@@ -885,7 +889,6 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
       for (size_t i = 0; i < cols.size() && i < sub.columns.size(); ++i) {
         cols[i].untyped_null = sub.columns[i].untyped_null;
         cols[i].untyped_params = sub.columns[i].untyped_params;
-        cols[i].untyped_struct_fields = sub.columns[i].untyped_struct_fields;
       }
       return {std::move(q), std::move(cols)};
     }
@@ -1351,13 +1354,11 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   bound_items.reserve(items.size());
   std::vector<bool> untyped_items;
   std::vector<std::vector<size_t>> untyped_param_lists;
-  std::vector<std::vector<UntypedStructField>> untyped_struct_field_lists;
   for (const auto& it : items) {
     auto bv = BindExpr(st, it.expr, rel.columns, nullptr, &windows);
     // A column that passes through a bare NULL from a derived table or VALUES stays untyped.
     bool untyped = bv.is_untyped_null;
     std::vector<size_t> item_untyped_params;
-    std::vector<UntypedStructField> item_struct_fields = std::move(bv.untyped_struct_fields);
     if (bv.is_untyped_null) CollectUntypedParams(bv, item_untyped_params);
     if (it.expr.kind == ExprKind::Column) {
       for (const auto& c : rel.columns) {
@@ -1371,7 +1372,6 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     }
     untyped_items.push_back(untyped);
     untyped_param_lists.push_back(std::move(item_untyped_params));
-    untyped_struct_field_lists.push_back(std::move(item_struct_fields));
     if (bv.is_untyped_null) bv = DefaultUntypedNull(st, std::move(bv), Type::Int32);
     bound_items.push_back(std::move(bv));
   }
@@ -1392,8 +1392,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     proj_names.insert(phys);
     proj_exprs.push_back(std::move(bound_items[i].expr).Alias(phys));
     out_cols.push_back({"", "", phys, detail::FoldAscii(phys), phys, bound_items[i].type, true, false,
-                        untyped_items[i], std::move(untyped_param_lists[i]),
-                        std::move(untyped_struct_field_lists[i])});
+                        untyped_items[i], std::move(untyped_param_lists[i])});
   }
 
   std::vector<SortKey> sort_keys;
@@ -1556,14 +1555,12 @@ Relation PlanQuery(PlannerState& st, const QueryAst& ast, const std::vector<Colu
       }
       std::vector<bool> untyped;
       std::vector<std::vector<size_t>> untyped_param_lists;
-      std::vector<std::vector<UntypedStructField>> untyped_struct_field_lists;
       for (const auto& c : r.columns) {
         untyped.push_back(c.untyped_null);
         untyped_param_lists.push_back(c.untyped_params);
-        untyped_struct_field_lists.push_back(c.untyped_struct_fields);
       }
-      st.cte_stack.back().push_back({folded, std::move(r.query), std::move(names), std::move(untyped),
-                                     std::move(untyped_param_lists), std::move(untyped_struct_field_lists)});
+      st.cte_stack.back().push_back(
+          {folded, std::move(r.query), std::move(names), std::move(untyped), std::move(untyped_param_lists)});
     }
   }
   struct CteGuard {
@@ -2061,10 +2058,13 @@ PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st
                                     [](const SelectItemAst& item) { return item.expr.kind == ExprKind::Star; })) {
     produced = select->items.size();
   } else {
-    std::vector<std::optional<Type>>* inferred = std::exchange(st.inferred_params, nullptr);
+    std::vector<std::vector<Type>>* inferred = std::exchange(st.inferred_params, nullptr);
     PlannerState probe{st.session, st.per_call_tables, st.params};
-    std::vector<std::optional<Type>> discard;
-    if (inferred) probe.inferred_params = &discard;
+    std::vector<std::vector<Type>> discard;
+    if (inferred) {
+      probe.inferred_params = &discard;
+      probe.placeholder_type = st.placeholder_type;
+    }
     produced = PlanQuery(probe, *ins.query).query.schema().fields.size();
     st.inferred_params = inferred;
   }
@@ -2097,10 +2097,31 @@ PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st
       param_items.emplace_back(index, schema.fields[i].type);
     }
   }
+  if (st.inferred_params && st.params.empty() && !st.inferred_params->empty()) {
+    // Plan the source query directly so Tier 1 source constraints stay separate from
+    // Tier 2 INSERT destination column types.
+    Relation src = PlanQuery(st, copied);
+    st.insert_values = nullptr;
+    if (st.inferred_insert_types.size() < st.inferred_params->size()) {
+      st.inferred_insert_types.resize(st.inferred_params->size());
+    }
+    auto record_insert_type = [&](size_t index, const Type& t) {
+      if (index < st.inferred_insert_types.size() && !st.inferred_insert_types[index]) {
+        st.inferred_insert_types[index] = t;
+      }
+    };
+    for (const auto& [index, type] : param_items) record_insert_type(index, type);
+    for (size_t i = 0; i < source_of.size(); ++i) {
+      if (!source_of[i] || *source_of[i] >= src.columns.size()) continue;
+      const auto& col = src.columns[*source_of[i]];
+      if (col.untyped_null) {
+        for (size_t idx : col.untyped_params) record_insert_type(idx, schema.fields[i].type);
+      }
+    }
+    return {std::move(target), std::move(schema), std::move(src.query)};
+  }
   Query query = PlanQuery(st, rows).query;
   st.insert_values = nullptr;
-  for (const auto& [index, type] : param_items)
-    if (!(*st.inferred_params)[index]) (*st.inferred_params)[index] = type;
   return {std::move(target), std::move(schema), std::move(query)};
 }
 
@@ -2336,14 +2357,25 @@ std::vector<std::optional<Type>> InferParameterTypes(const Session& session, con
   return PlanForTypes(session, stmt, tables, {});
 }
 
-std::vector<std::optional<Type>> PlanForTypes(const Session& session, const StatementAst& stmt,
-                                              const std::map<std::string, Query>& tables,
-                                              const std::vector<BoundParam>& params) {
-  // With bound values, plan with them; otherwise infer parameter types from their uses.
-  std::vector<std::optional<Type>> inferred(stmt.param_count);
-  const std::vector<BoundParam> empty_params;
+namespace {
+
+struct InferencePassResult {
+  std::vector<std::vector<Type>> candidates;
+  std::vector<std::optional<Type>> insert_types;
+  std::vector<std::optional<Type>> defaults;
+};
+
+InferencePassResult RunInferencePass(const Session& session, const StatementAst& stmt,
+                                     const std::map<std::string, Query>& tables,
+                                     const std::vector<BoundParam>& params,
+                                     Type placeholder_type) {
+  InferencePassResult out;
+  out.candidates.resize(stmt.param_count);
   PlannerState st{session, tables, params};
-  if (params.empty()) st.inferred_params = &inferred;
+  if (params.empty()) {
+    st.inferred_params = &out.candidates;
+    st.placeholder_type = placeholder_type;
+  }
   if (const auto* q = std::get_if<QueryAst>(&stmt.body)) {
     (void)PlanQuery(st, *q);
   } else if (const auto* ex = std::get_if<ExplainAst>(&stmt.body)) {
@@ -2354,17 +2386,81 @@ std::vector<std::optional<Type>> PlanForTypes(const Session& session, const Stat
     (void)PrepareInsert(*detail::CatalogAccess::Get(session), st, *ins);
   } else if (std::holds_alternative<DeleteAst>(stmt.body) || std::holds_alternative<UpdateAst>(stmt.body)) {
     const auto prepared = PrepareRewrite(*detail::CatalogAccess::Get(session), stmt);
-    std::vector<std::optional<Type>> discard;
+    std::vector<std::vector<Type>> discard(stmt.param_count);
     PlannerState number_state{session, tables, params};
-    if (params.empty()) number_state.inferred_params = &discard;
+    if (params.empty()) {
+      number_state.inferred_params = &discard;
+      number_state.placeholder_type = placeholder_type;
+    }
     number_state.rewrite_source = session.FromTable(prepared.stored.table);
     st.rewrite_source = PlanQuery(number_state, prepared.numbered).query;  // planned, not run
     (void)PlanQuery(st, prepared.rows);
   } else if (const auto* cp = std::get_if<CopyAst>(&stmt.body)) {
     (void)PlanQuery(st, *cp->query);
   }
-  for (size_t i = 0; i < inferred.size() && i < st.inferred_param_defaults.size(); ++i)
-    if (!inferred[i] && st.inferred_param_defaults[i]) inferred[i] = st.inferred_param_defaults[i];
+  out.insert_types = std::move(st.inferred_insert_types);
+  out.defaults = std::move(st.inferred_param_defaults);
+  return out;
+}
+
+}  // namespace
+
+std::vector<std::optional<Type>> PlanForTypes(const Session& session, const StatementAst& stmt,
+                                              const std::map<std::string, Query>& tables,
+                                              const std::vector<BoundParam>& params) {
+  // With bound values, validate with them; otherwise infer parameter types from their uses.
+  if (!params.empty()) {
+    (void)RunInferencePass(session, stmt, tables, params, Type::Int32);
+    return std::vector<std::optional<Type>>(stmt.param_count);
+  }
+
+  auto pass1 = RunInferencePass(session, stmt, tables, params, Type::Int32);
+
+  // If any parameter received Int32 (pass 1's placeholder type) as its leading candidate,
+  // re-plan with a different placeholder type. Candidates that vary with the placeholder
+  // are placeholder artifacts rather than real constraints from the query.
+  bool needs_probe = false;
+  for (const auto& cands : pass1.candidates) {
+    if (!cands.empty() && cands.front() == Type::Int32) {
+      needs_probe = true;
+      break;
+    }
+  }
+
+  std::optional<InferencePassResult> pass2;
+  if (needs_probe) {
+    for (Type probe : {Type::Utf8, Type::Date32, Type::Int64}) {
+      try {
+        pass2 = RunInferencePass(session, stmt, tables, params, probe);
+        break;
+      } catch (const EngineError&) {
+      }
+    }
+  }
+
+  std::vector<std::optional<Type>> inferred(stmt.param_count);
+  for (size_t i = 0; i < stmt.param_count; ++i) {
+    // Tier 1: real type constraints (invariant under changing the placeholder type).
+    if (pass2) {
+      const auto& p2 = pass2->candidates[i];
+      for (const Type& t : pass1.candidates[i]) {
+        if (std::find(p2.begin(), p2.end(), t) != p2.end()) {
+          inferred[i] = t;
+          break;
+        }
+      }
+    } else if (!pass1.candidates[i].empty()) {
+      inferred[i] = pass1.candidates[i].front();
+    }
+    // Tier 2: INSERT destination column type.
+    if (!inferred[i] && i < pass1.insert_types.size() && pass1.insert_types[i]) {
+      inferred[i] = pass1.insert_types[i];
+    }
+    // Tier 3: generic fallback default (e.g. IS NULL, bare SELECT item).
+    if (!inferred[i] && i < pass1.defaults.size() && pass1.defaults[i]) {
+      inferred[i] = pass1.defaults[i];
+    }
+  }
   return inferred;
 }
 

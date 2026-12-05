@@ -373,11 +373,23 @@ def test_insert_parameters_take_destination_types(conn):
             ("INSERT INTO days SELECT $1 WHERE $1 IN (SELECT $1) AND $1 > DATE '2024-01-01'", 0),
             ("INSERT INTO days SELECT $1 WHERE struct_extract(struct_pack(a := $1), 'a') = $1 AND $1 > DATE '2024-01-01'", 0),
             ("INSERT INTO days SELECT $1 FROM (SELECT struct_pack(a := $1) AS s) WHERE s.a = $1 AND $1 > DATE '2024-01-01'", 0),
-            ("INSERT INTO days SELECT struct_extract(struct_pack(a := $1), 'a')", 1),
+            ("INSERT INTO days SELECT $1 WHERE struct_extract(COALESCE(struct_pack(a := $1), struct_pack(a := $1)), 'a') = $1 AND $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 FROM (VALUES (struct_pack(a := $1)), (struct_pack(a := $1))) t(s) WHERE s.a = $1 AND $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 FROM (SELECT struct_pack(a := $1) AS s UNION ALL SELECT struct_pack(a := $1)) t WHERE s.a = $1 AND $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 HAVING struct_extract(ANY_VALUE(struct_pack(a := $1)), 'a') = $1 AND $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 FROM (SELECT LAG(struct_pack(a := $1)) OVER () AS s) t WHERE s.a = $1 AND $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 FROM (SELECT LAG(struct_pack(a := $1), 1, NULL) OVER () AS s) t WHERE s.a = $1 AND $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 FROM (SELECT $1 AS k) a FULL JOIN (SELECT $1 AS k) b USING (k) WHERE k IS NULL OR $1 > DATE '2024-01-01'", 2),
+            ("INSERT INTO days SELECT k FROM (SELECT $1 AS k) a FULL JOIN (SELECT $1 AS k) b USING (k) WHERE k IS NULL OR $1 > DATE '2024-01-01'", 2),
+            ("INSERT INTO days SELECT k FROM (SELECT $1 AS k) a FULL JOIN (SELECT $1 AS k) b USING (k)", 2),
+            ("INSERT INTO days SELECT $1 FROM (SELECT $1 AS k) a FULL JOIN (SELECT $1 AS k) b USING (k) WHERE k = $1 OR $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 FROM (SELECT $1 AS k) a FULL JOIN (SELECT $1 AS k) b USING (k)", 2),
         ]:
             assert cur.adbc_prepare(sql).field(0).type == pa.date32()
             cur.execute(sql, pa.record_batch([pa.nulls(1)], names=["p"]))
             assert cur.rowcount == expected_rows
+        # Real Int32 constraints are preserved and still beat destination defaults.
+        assert cur.adbc_prepare("INSERT INTO s SELECT $1 WHERE $1 = CAST(1 AS INTEGER)").field(0).type == pa.int32()
         assert cur.adbc_prepare("SELECT struct_extract(struct_pack(a := ?), 'a')").field(0).type == pa.int32()
         assert cur.adbc_prepare("SELECT 1 WHERE $1 IN (SELECT $1)").field(0).type == pa.int32()
         assert cur.adbc_prepare("SELECT COALESCE(?, NULL)").field(0).type == pa.int32()

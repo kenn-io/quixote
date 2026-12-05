@@ -17,13 +17,6 @@ namespace quixote::sql {
 
 constexpr size_t kMaxExpansionDepth = 32;
 
-struct UntypedStructField {
-  std::string folded_name;
-  bool is_untyped_null = false;
-  std::vector<size_t> untyped_params;
-  std::vector<UntypedStructField> nested_fields;
-};
-
 struct ColumnRef {
   std::string qualifier;         // display table/alias name
   std::string folded_qualifier;  // ASCII lowercase qualifier
@@ -36,8 +29,6 @@ struct ColumnRef {
   bool untyped_null = false;     // bare NULL select item; set operations give it the other arm's type
   // Parameter indices flowing through an unconstrained untyped-null column during inference.
   std::vector<size_t> untyped_params;
-  // Per-field untyped-null provenance for struct columns during inference.
-  std::vector<UntypedStructField> untyped_struct_fields;
 };
 
 struct Relation {
@@ -53,8 +44,6 @@ struct BoundVal {
   // Parameter indices whose types remain unconstrained through a compound
   // untyped-null expression (e.g. COALESCE($1, NULL)) during type inference.
   std::vector<size_t> untyped_params;
-  // Per-field untyped-null provenance for struct_pack(...) during type inference.
-  std::vector<UntypedStructField> untyped_struct_fields;
 };
 
 struct CteEntry {
@@ -63,7 +52,6 @@ struct CteEntry {
   std::vector<std::string> output_names;  // display column names
   std::vector<bool> untyped_nulls;        // bare NULL columns (see ColumnRef::untyped_null)
   std::vector<std::vector<size_t>> untyped_param_lists;
-  std::vector<std::vector<UntypedStructField>> untyped_struct_field_lists;
 };
 
 struct AggBinding {
@@ -126,9 +114,16 @@ struct PlannerState {
   const ValuesAst* insert_values = nullptr;
   std::vector<Type> insert_value_types;
   // Optional parameter type inference sink (non-null only during InferParameterTypes).
-  std::vector<std::optional<Type>>* inferred_params = nullptr;
-  // Generic fallback types (e.g. from IS NULL or bare SELECT items) applied only when
-  // neither a type constraint nor an INSERT destination column determines the parameter.
+  // Records every distinct candidate constraint type seen for each parameter in encounter order.
+  std::vector<std::vector<Type>>* inferred_params = nullptr;
+  // Placeholder type substituted for unconstrained untyped NULLs during inference.
+  // PlanForTypes probes a second placeholder type to distinguish real Int32 constraints
+  // from placeholder artifacts across arbitrary expressions and composite types.
+  Type placeholder_type = Type::Int32;
+  // INSERT destination column types (Tier 2, applied after Tier 1 constraints and before
+  // Tier 3 generic defaults).
+  std::vector<std::optional<Type>> inferred_insert_types;
+  // Generic fallback types (Tier 3, e.g. from IS NULL or bare SELECT items).
   std::vector<std::optional<Type>> inferred_param_defaults;
 
   std::string FreshCol(std::string_view prefix = "__c") {
