@@ -39,6 +39,9 @@ struct BoundVal {
   Type type = Type::Int64;
   bool is_untyped_null = false;
   const ExprAst* literal_ast = nullptr;
+  // Parameter indices whose types remain unconstrained through a compound
+  // untyped-null expression (e.g. COALESCE($1, NULL)) during type inference.
+  std::vector<size_t> untyped_params;
 };
 
 struct CteEntry {
