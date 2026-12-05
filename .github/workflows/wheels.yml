@@ -4,6 +4,14 @@ on:
   workflow_call:
   workflow_dispatch:
   pull_request:
+  # Builds on main leave a compiler cache that new pull requests start from.
+  push:
+    branches: [main]
+
+concurrency:
+  # A new push to a pull request replaces its unfinished run.
+  group: wheels-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -67,6 +75,7 @@ jobs:
             ccache-sha: 6993ce645e53192cec592ee23186200b574ac4c59097ecde8d9cfd681b47ae84
     runs-on: ${{ matrix.runner }}
     env:
+      CCACHE_DIR: ${{ github.workspace }}/prefix/ccache-store
       CCACHE_MAXSIZE: 2GiB
       CMAKE_BUILD_PARALLEL_LEVEL: "4"
     defaults:
@@ -85,6 +94,15 @@ jobs:
         with:
           name: quixote-source
           path: build/release/source
+      - name: Reuse compiler cache
+        # Pull requests and main reuse earlier objects. A release tag or a
+        # manual run compiles everything from source.
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        uses: actions/cache@v6.1.0
+        with:
+          path: prefix/ccache-store
+          key: ccache-wheels-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-wheels-${{ matrix.platform }}-
       - name: Select Apple C++20 toolchain
         if: runner.os == 'macOS'
         env:
@@ -239,7 +257,7 @@ jobs:
           retention-days: 7
       - name: Compiler cache statistics
         if: always()
-        run: prefix/ccache/ccache --show-stats || true
+        run: prefix/ccache/ccache --show-stats --verbose || true
       - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
