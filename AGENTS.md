@@ -20,8 +20,10 @@ open; research checkpoints do not replace delivery.
   Continue an existing task on its branch; do not mix unrelated work into its PR.
 - Unless the user limits a task to local work, authorized implementation includes
   committing verified changes, pushing that branch to `origin`, and opening or
-  updating a draft PR against `main`. Do not ask again for these routine steps.
-  Keep the PR focused on the user-visible outcome, evidence and remaining risks.
+  updating a PR against `main` (ready for review by default; use a draft PR only
+  when there is a strong reason to hold the PR back). Do not ask again for these
+  routine steps. Keep the PR focused on the user-visible outcome, evidence and
+  remaining risks.
 - Do not push directly to `main` or merge a PR without an explicit user request.
   Publication, tags, deployment and visibility changes also need authorization.
 - Do not amend commits, rewrite history or force-push unless explicitly asked.
