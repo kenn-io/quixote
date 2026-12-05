@@ -211,7 +211,8 @@ def main():
     shutil.copytree(ROOT / "tests/consumer", fixtures / "consumer")
     shutil.copytree(ROOT / "tests/fixtures", fixtures / "fixtures")
     (fixtures / "support").mkdir()
-    shutil.copy2(ROOT / "tests/support/check.h", fixtures / "support/check.h")
+    for header in ("check.h", "c_platform.h"):
+        shutil.copy2(ROOT / "tests/support" / header, fixtures / "support" / header)
     relocated = {}
     sdk_build = args.native_build_dir.resolve() if args.native_build_dir else work / "sdk-build"
     presets = ["dev"] + (["arrow"] if sdk else []) + (["tbb"] if tbb else [])
