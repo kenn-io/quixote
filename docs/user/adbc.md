@@ -36,10 +36,11 @@ databow --uri quixote://
 
 `install` writes `quixote.toml` to your user ADBC driver directory
 (`~/.config/adbc/drivers` on Linux, `~/Library/Application Support/ADBC/Drivers`
-on macOS); pass `--dir` to choose another directory listed in `ADBC_DRIVER_PATH`.
-The manifest points at this Python environment, so run it again after moving or
-recreating the environment. `python -m quixote.adbc path` prints the driver
-library, which any tool can also load directly.
+on macOS, and `%LOCALAPPDATA%\ADBC\Drivers` on Windows). Pass `--dir` to choose
+another directory listed in `ADBC_DRIVER_PATH`. The manifest points at this
+Python environment, so run it again after moving or recreating the environment.
+`python -m quixote.adbc path` prints the driver library, which any tool can
+also load directly.
 
 Each connection starts with an empty in-memory database. Query files with
 `read_parquet(...)`, or create tables with `CREATE TABLE ... AS`. A statement
@@ -54,19 +55,19 @@ that returns no rows reports a `Count` column with its affected row count.
 - Bulk ingest (`adbc_ingest`) supports the `create`, `append`, `replace` and
   `create_append` modes. Data bound as a stream is held in memory and counts
   against `quixote.query_memory_limit`.
-- Parameters use `?` or `$1` and are positional: bind exactly one value per
-  placeholder (`None` is a typed null). Several bound rows run the statement once
-  per row: a query returns their results in row order, and other statements
-  report the total row count. Zero rows run nothing. Scripts of several
-  statements and view definitions cannot use parameters.
+- Parameters use `?` or `$1` and are positional. Bind one value per placeholder
+  (`None` is a typed null). Passing multiple bound rows runs the statement once
+  per row: queries return their results in row order, and other statements
+  report the total affected row count. Zero rows run nothing. Multi-statement
+  scripts and view definitions cannot use parameters.
 - Running a statement again, or cancelling or closing it, ends the stream from
   its previous run. Batches you already received stay valid. Cancelling a
   statement stops only its own query, except during DDL such as
   `CREATE TABLE AS`, which cancels the connection's running queries.
-- String and binary views, fixed-size binary, float16 and dictionary columns
-  (ingested or bound) are stored as strings, binary, float32 and the dictionary's
-  value type. This applies to top-level columns; the same layouts nested inside a
-  struct or list, and dictionaries of nested values, are not supported.
+- Top-level string views, binary views, fixed-size binary, float16 and
+  dictionary columns (ingested or bound) are stored as strings, binary, float32
+  and the dictionary's value type. Those layouts are not supported inside a
+  struct or list, and dictionaries of nested values are not supported.
 - Partitioned results, Substrait plans and statistics are not supported.
 
 ## C and C++

@@ -13,19 +13,19 @@ and the benchmark harness.
 
 ## Open problems
 
-Problems ready for an agent are GitHub issues labelled
+Problems ready for an agent are GitHub issues labeled
 [`agent-ready`](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready).
-Each one says what is wrong, how it was measured and what would count as done.
+Each one says what is wrong, how it was measured and what counts as done.
 
 The largest is the [SQL frontend](sql.md). It runs DuckDB's unmodified TPC-H
 queries and gets every answer right, but at scale factor 100 several queries
 run out of memory and the rest are many times slower than the hand-written
-plans that the [benchmarks](benchmarks.md) use. Closing that gap is query
-planner work: join order, column pruning and memory use.
+plans that the [benchmarks](benchmarks.md) use. Closing that gap means
+improving the query planner's join order, column pruning and memory use.
 
 ## How to start
 
-1. Pick an issue and say on it that you are working on it.
+1. Pick an issue and leave a comment so nobody else starts the same work.
 2. Clone the repository and start your agent in the checkout. Ask it to follow
    the setup in `docs/development.md`.
 3. Give it the issue. Ask it to reproduce the problem with a failing test,

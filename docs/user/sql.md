@@ -19,7 +19,9 @@ again replaces it. `session.unregister(name)` removes it and `session.tables()`
 lists the names.
 
 To use a source for one statement only, pass `tables={"name": source}` to
-`sql()` or `execute()`.
+`sql()` or `execute()`. You can also query Parquet files directly without
+registering them first using `read_parquet('file.parquet')`,
+`read_parquet('dir/')` or `read_parquet(['a.parquet', 'b.parquet'])`.
 
 Names match without regard to ASCII case and keep the spelling you gave them.
 
@@ -41,19 +43,22 @@ each statement takes effect when it finishes; a later failure does not undo it.
 - `COPY (query) TO 'file.parquet' (FORMAT PARQUET)`
 - `SHOW TABLES`, `DESCRIBE name`, `EXPLAIN query` and `EXPLAIN ANALYZE query`
 
-`INSERT` and `UPDATE` convert each value to its column's type as `CAST` would;
-`INSERT` fills unlisted columns with NULL. As in PostgreSQL, the arms of a
-`UNION`, `INTERSECT` or `EXCEPT` combine before that conversion. Each reports how many rows it added,
-changed or removed. `UPDATE` values cannot use aggregate or window functions
-directly; use a scalar subquery. `UPDATE` and `DELETE` rewrite the table and fail
-if another statement changed it meanwhile.
+`INSERT` and `UPDATE` convert each value to its column's type as `CAST` would,
+and `INSERT` fills unlisted columns with NULL. As in PostgreSQL, the arms of a
+`UNION`, `INTERSECT` or `EXCEPT` combine before that conversion. Each statement
+reports how many rows it added, changed or removed.
+
+`UPDATE` expressions cannot use aggregate or window functions directly; use a
+scalar subquery instead. `UPDATE` and `DELETE` rewrite the table and fail if
+another statement modified it meanwhile.
 
 `TIMESTAMP(p)` and `TIME(p)` store seconds, milliseconds, microseconds or
-nanoseconds for precision 0, 1–3, 4–6 or 7–9, and keep that unit's full
-precision: `TIMESTAMP(1)` stores milliseconds and does not round to one digit.
-`TIMESTAMP WITHOUT TIME ZONE '...'` ignores a written UTC offset; an unqualified
-`TIMESTAMP '...+01:00'` converts to UTC. `X'00ff'` is a byte string;
-`from_hex(...)` takes a constant string such as a literal or bound parameter.
+nanoseconds for precision 0, 1 to 3, 4 to 6 or 7 to 9. They keep that unit's
+full precision, so `TIMESTAMP(1)` stores milliseconds rather than rounding to
+one digit. `TIMESTAMP WITHOUT TIME ZONE '...'` ignores a written UTC offset,
+while an unqualified `TIMESTAMP '...+01:00'` converts to UTC. `X'00ff'` writes
+a byte string, and `from_hex(...)` takes a constant string such as a literal or
+bound parameter.
 
 A view stores its SQL and reads the current tables each time you query it.
 A view that uses a `Query` registered from Python must be a `TEMP` view.
@@ -62,7 +67,8 @@ A view that uses a `Query` registered from Python must be a `TEMP` view.
 ## Dialect
 
 Quixote follows PostgreSQL syntax with DuckDB's analytical conventions. It runs
-DuckDB's TPC-H queries Q01–Q22 unchanged. Where the two differ, Quixote uses:
+DuckDB's TPC-H queries Q01 through Q22 unchanged. Where the two differ, Quixote
+uses:
 
 - `ORDER BY` puts nulls last for both `ASC` and `DESC` unless you write
   `NULLS FIRST`.

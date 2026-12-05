@@ -22,7 +22,7 @@ will change.
   macOS 15 on Apple Silicon, and Windows x86-64. See [Install](installation.md).
 - Run SQL with `session.sql()` and `session.execute()`: PostgreSQL-style
   queries, views, in-memory tables, `INSERT`, `UPDATE`, `DELETE` and
-  `COPY ... TO` Parquet. DuckDB's TPC-H queries Q01–Q22 run unchanged. See
+  `COPY ... TO` Parquet. DuckDB's TPC-H queries Q01 through Q22 run unchanged. See
   [SQL](sql.md).
 - Query Quixote from ADBC tools with the ADBC 1.1 driver in the Python package.
   The driver passes the ADBC driver validation suite and does not load Python,

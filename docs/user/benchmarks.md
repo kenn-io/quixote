@@ -51,10 +51,13 @@ and ends when the full result is an Arrow table in Python. For DuckDB and
 DataFusion this includes parsing and optimizing the SQL. We report the median
 of the timed runs: 3 runs at SF 100, 5 at SF 1 and SF 10.
 
-**Who chooses the plan.** Quixote and Acero have no SQL frontend, so we wrote
-each query as a physical plan:
+**Who chooses the plan.** Acero has no SQL frontend, and Quixote's published
+benchmarks use physical plans we wrote by hand:
 [Quixote's plans](https://github.com/kenn-io/quixote/tree/main/benchmarks/tpch) and
 [Acero's plans](https://github.com/kenn-io/quixote/blob/main/benchmarks/tpch/bench_acero.py).
+Quixote also has a [SQL frontend](sql.md) that gets the right answers on all 22
+TPC-H queries, though its optimizer is still slower than the hand-written plans
+([help close that gap](contribute.md)).
 A hand-written plan fixes the join order and which side of each join is
 hashed. DuckDB and DataFusion have to find those choices with their optimizers,
 so this is not a like-for-like test of SQL engines. Acero's plans follow
@@ -74,9 +77,9 @@ thread count without binding to cores.
 | Arrow Acero (PyArrow 26.0.0) | CPU pool of N threads; I/O pool left at 8 threads |
 | DataFusion 55.0.0 | `target_partitions=N`, `TOKIO_WORKER_THREADS=N` |
 
-**What we don't measure.** Cold-cache reads, concurrent queries and workloads
-that spill to disk. Quixote ran with a 16 GiB memory limit and an 8 GiB
-per-query budget at SF 100, and no query spilled.
+**What we don't measure.** We do not measure cold-cache reads, concurrent
+queries or workloads that spill to disk. Quixote ran with a 16 GiB memory limit
+and an 8 GiB per-query budget at SF 100, and no query spilled.
 
 ### Hardware
 
@@ -114,8 +117,8 @@ of physical cores. At the end it prints a table like this one and saves it as
 ```
 
 Run it again to pick up where it stopped. Finished data and runs are kept.
-Start with `--scale 1`, which takes a few minutes. SF 10 needs about 3 GB of
-disk. SF 100 needs about 60 GB while the data is generated, and a full sweep
+Start with `--scale 1`, which takes a few minutes. SF 10 needs about 3 GiB of
+disk. SF 100 needs about 60 GiB while the data is generated, and a full sweep
 of four engines down to one core takes several hours. Use `--threads 8` to run
 a single thread count and `--engines quixote,duckdb` to run fewer engines.
 

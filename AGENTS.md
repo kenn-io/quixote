@@ -7,11 +7,12 @@ The active goal is [docs/development-goal.md](docs/development-goal.md).
 and remaining acceptance gates.
 Read the relevant experiment's notes before repeating it.
 
-The numeric alpha has a retained hosted wheel/SDK/guide candidate. The next
-functional priority is Q1 in `docs/roadmap.md`: ordered results, UTF-8 grouping,
-required arithmetic and averages. Keep both APIs, installed-artifact checks and
-the short user guide current. Publication and existing performance gates remain
-open; research checkpoints do not replace delivery.
+`0.2.0` ships wheels for Linux, macOS and Windows, standalone C++20 SDKs for
+Linux and macOS, a SQL frontend and an ADBC 1.1 driver. Open priorities are
+tracked as `agent-ready` GitHub issues and in `docs/development-progress.md`,
+led by SQL query planning and scaling past 32 cores. Keep the Python, C++, SQL
+and ADBC APIs, installed-artifact checks and the short user guide in
+`docs/user/` current. Research checkpoints do not replace delivery.
 
 ## Git and review
 

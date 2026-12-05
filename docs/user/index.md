@@ -4,9 +4,9 @@
 
 <p class="qx-lead">
 Quixote is a query engine for Arrow data and Parquet files. It is written in
-C++20, and you can call it from Python or C++. You build a query by chaining
-methods such as <code>filter</code>, <code>join</code> and <code>group_by</code>,
-and Quixote runs it on as many threads as you give it.
+C++20, and you can call it from Python, SQL, C++ or ADBC. Build queries with
+SQL or by chaining methods such as <code>filter</code>, <code>join</code> and
+<code>group_by</code>, and Quixote runs them on as many threads as you give it.
 </p>
 
 <div class="qx-actions" markdown>
@@ -42,6 +42,17 @@ we wrote by hand. DuckDB and DataFusion plan the SQL themselves.
     --8<-- "examples/getting_started.py"
     ```
 
+=== "SQL"
+
+    ```sh
+    uv venv .venv --python 3.14
+    uv pip install --python .venv/bin/python quixote-engine pyarrow
+    ```
+
+    ```python
+    --8<-- "examples/sql.py"
+    ```
+
 === "C++20"
 
     ```sh
@@ -64,6 +75,10 @@ It handles 19 scalar types plus struct, list and map columns.
 of Quixote and don't need Arrow C++. A scan skips row groups and pages that a
 filter rules out. The writer supports Zstd, Snappy, LZ4 and Gzip.
 
+**Runs SQL and speaks ADBC.** Write PostgreSQL-style queries, views, in-memory
+tables and `COPY ... TO` Parquet with the [SQL frontend](sql.md), or connect
+from external tools through the bundled [ADBC 1.1 driver](adbc.md).
+
 **Runs the usual query operations.** Filters, computed columns, every join type,
 grouped aggregates, window functions, set operations, sorting and top-K. The
 inner loops use AVX2 on x86-64 processors that have it and NEON on Arm.
@@ -79,7 +94,7 @@ Quixote is also a research project. AI coding agents wrote most of its code,
 working from rules that require a failing test before each fix, a reference
 answer for every benchmark query and a measurement for every speed claim. A
 maintainer reviews and merges the work. You can join in by pointing your own
-agent at an open problem: see [Contribute with your agent](contribute.md).
+agent at an open problem. See [Contribute with your agent](contribute.md).
 
 ## Status
 
