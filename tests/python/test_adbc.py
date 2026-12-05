@@ -384,10 +384,20 @@ def test_insert_parameters_take_destination_types(conn):
             ("INSERT INTO days SELECT k FROM (SELECT $1 AS k) a FULL JOIN (SELECT $1 AS k) b USING (k)", 2),
             ("INSERT INTO days SELECT $1 FROM (SELECT $1 AS k) a FULL JOIN (SELECT $1 AS k) b USING (k) WHERE k = $1 OR $1 > DATE '2024-01-01'", 0),
             ("INSERT INTO days SELECT $1 FROM (SELECT $1 AS k) a FULL JOIN (SELECT $1 AS k) b USING (k)", 2),
+            ("INSERT INTO days SELECT $1 WHERE struct_extract(struct_pack(a := $1), 'a') = $1 AND $1 > DATE '2024-01-01' AND COALESCE(struct_pack(a := NULL), struct_pack(a := CAST(NULL AS INTEGER))) IS NULL", 0),
         ]:
             assert cur.adbc_prepare(sql).field(0).type == pa.date32()
             cur.execute(sql, pa.record_batch([pa.nulls(1)], names=["p"]))
             assert cur.rowcount == expected_rows
+        # Deeply nested COALESCE(x, x) chains deduplicate tracked parameter indices (no O(2^n) blowup).
+        ctes = ["c0 AS (SELECT $1 AS x)"] + [f"c{i} AS (SELECT COALESCE(x, x) AS x FROM c{i - 1})" for i in range(1, 31)]
+        deep_sql = f"INSERT INTO days WITH {', '.join(ctes)} SELECT x FROM c30"
+        assert cur.adbc_prepare(deep_sql).field(0).type == pa.date32()
+        # Unbound execute_schema still validates destination casts after parameter inference.
+        bad_stmt = cur.adbc_statement
+        bad_stmt.set_sql_query("INSERT INTO days SELECT 1 WHERE $1 IS NULL")
+        with pytest.raises(adbc_dbapi.ProgrammingError):
+            bad_stmt.execute_schema()
         # Real Int32 constraints are preserved and still beat destination defaults.
         assert cur.adbc_prepare("INSERT INTO s SELECT $1 WHERE $1 = CAST(1 AS INTEGER)").field(0).type == pa.int32()
         assert cur.adbc_prepare("SELECT struct_extract(struct_pack(a := ?), 'a')").field(0).type == pa.int32()

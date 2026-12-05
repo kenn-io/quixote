@@ -219,8 +219,6 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
   out_cols.reserve(ncols);
   const std::string fq = detail::FoldAscii(qualifier);
   for (size_t c = 0; c < ncols; ++c) {
-    const Type fallback = (st.inferred_params && st.params.empty()) ? st.placeholder_type : Type::Int32;
-    const Type t = unified[c].value_or(fallback);
     std::string disp = (col_aliases && !col_aliases->empty())
                            ? (col_aliases->size() == ncols
                                   ? (*col_aliases)[c]
@@ -234,6 +232,9 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
         CollectUntypedParams(bound_rows[r][c], col_untyped_params);
       }
     }
+    const Type fallback =
+        (!col_untyped_params.empty() && st.inferred_params && st.params.empty()) ? st.placeholder_type : Type::Int32;
+    const Type t = unified[c].value_or(fallback);
     // A column of only bare NULLs takes its type from the other arm of a set operation.
     out_cols.push_back({qualifier, fq, disp, detail::FoldAscii(disp), phys, t, true, false, !unified[c],
                         std::move(col_untyped_params)});
@@ -244,9 +245,13 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
     std::vector<Expr> proj;
     proj.reserve(ncols);
     for (size_t c = 0; c < ncols; ++c) {
-      auto cv = unified[c] ? CoerceTo(st, std::move(bound_rows[r][c]), out_cols[c].type, rows[r][c].pos)
-                           : DefaultUntypedNull(st, std::move(bound_rows[r][c]), Type::Int32);
-      proj.push_back(std::move(cv.expr).Alias(phys_names[c]));
+      if (unified[c]) {
+        auto cv = CoerceTo(st, std::move(bound_rows[r][c]), out_cols[c].type, rows[r][c].pos);
+        proj.push_back(std::move(cv.expr).Alias(phys_names[c]));
+      } else {
+        (void)DefaultUntypedNull(st, std::move(bound_rows[r][c]), Type::Int32);
+        proj.push_back(LitNull(out_cols[c].type).Alias(phys_names[c]));
+      }
     }
     Query rq = one_row.Select(std::move(proj));
     acc = acc ? acc->UnionAll(std::move(rq)) : std::move(rq);
@@ -768,8 +773,8 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
       const bool merged_untyped = lc.untyped_null && rc.untyped_null;
       std::vector<size_t> merged_params;
       if (merged_untyped) {
-        merged_params = lc.untyped_params;
-        merged_params.insert(merged_params.end(), rc.untyped_params.begin(), rc.untyped_params.end());
+        for (size_t idx : lc.untyped_params) AppendUniqueParam(merged_params, idx);
+        for (size_t idx : rc.untyped_params) AppendUniqueParam(merged_params, idx);
       }
       out_proj.push_back(Coalesce({std::move(l_cast), std::move(r_cast)}).Alias(merged_p));
       out_cols.push_back({"", "", up.display_name, detail::FoldAscii(up.display_name), merged_p, up.common, true, false,
@@ -1483,8 +1488,8 @@ Relation PlanSetOp(PlannerState& st, const SetOpAst& op,
     if (rc.untyped_null && !lc.untyped_null) RecordParamTypeIndices(st, rc.untyped_params, target);
     std::vector<size_t> out_untyped_params;
     if (lc.untyped_null && rc.untyped_null) {
-      out_untyped_params = lc.untyped_params;
-      out_untyped_params.insert(out_untyped_params.end(), rc.untyped_params.begin(), rc.untyped_params.end());
+      for (size_t idx : lc.untyped_params) AppendUniqueParam(out_untyped_params, idx);
+      for (size_t idx : rc.untyped_params) AppendUniqueParam(out_untyped_params, idx);
     }
     const std::string name = left.columns[i].name;
     // A bare NULL arm becomes a NULL of the target type; casting its placeholder Int32
@@ -2348,7 +2353,17 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
 }
 
 void ValidateStatement(const Session& session, const StatementAst& stmt, const std::vector<BoundParam>& params) {
-  (void)PlanForTypes(session, stmt, {}, params);
+  if (!params.empty() || stmt.param_count == 0) {
+    (void)PlanForTypes(session, stmt, {}, params);
+    return;
+  }
+  auto inferred = PlanForTypes(session, stmt, {}, {});
+  std::vector<BoundParam> typed_nulls(stmt.param_count);
+  for (size_t i = 0; i < inferred.size(); ++i) {
+    typed_nulls[i].type = inferred[i].value_or(Type::Int32);
+    typed_nulls[i].is_null = true;
+  }
+  (void)PlanForTypes(session, stmt, {}, typed_nulls);
 }
 
 std::vector<std::optional<Type>> InferParameterTypes(const Session& session, const StatementAst& stmt,

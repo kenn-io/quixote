@@ -582,16 +582,25 @@ BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos) {
   return {SqlCast(std::move(val.expr), val.type, target, pos, val.literal_ast), target, false, nullptr};
 }
 
+bool HasUntypedParam(const BoundVal& val) {
+  return (val.literal_ast && val.literal_ast->kind == ExprKind::Param) || !val.untyped_params.empty();
+}
+
 BoundVal DefaultUntypedNull(PlannerState& st, BoundVal val, Type fallback) {
   RecordParamDefault(st, val, fallback);
-  const Type t = (st.inferred_params && st.params.empty()) ? st.placeholder_type : fallback;
+  const Type t = (st.inferred_params && st.params.empty() && HasUntypedParam(val)) ? st.placeholder_type : fallback;
   return {LitNull(t), t, false, val.literal_ast};
 }
 
+void AppendUniqueParam(std::vector<size_t>& out, size_t idx) {
+  if (std::find(out.begin(), out.end(), idx) == out.end()) out.push_back(idx);
+}
+
 void CollectUntypedParams(const BoundVal& val, std::vector<size_t>& out) {
-  if (val.literal_ast && val.literal_ast->kind == ExprKind::Param)
-    out.push_back(static_cast<size_t>(val.literal_ast->param_index - 1));
-  out.insert(out.end(), val.untyped_params.begin(), val.untyped_params.end());
+  if (val.literal_ast && val.literal_ast->kind == ExprKind::Param) {
+    AppendUniqueParam(out, static_cast<size_t>(val.literal_ast->param_index - 1));
+  }
+  for (size_t idx : val.untyped_params) AppendUniqueParam(out, idx);
 }
 
 void RecordParamTypeIndices(PlannerState& st, const std::vector<size_t>& indices, Type target) {
@@ -605,7 +614,7 @@ bool QuotedStringCoercesTo(const Type& t) {
 
 std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b, Position pos) {
   if (a.is_untyped_null && b.is_untyped_null) {
-    const Type t = PlaceholderType(st);
+    const Type t = (HasUntypedParam(a) || HasUntypedParam(b)) ? PlaceholderType(st) : Type::Int32;
     return {{LitNull(t), t, false, a.literal_ast},
             {LitNull(t), t, false, b.literal_ast}};
   }
@@ -1028,8 +1037,7 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
 
     case ExprKind::Null: {
       if (expected_type) return {LitNull(*expected_type), *expected_type, false, &ast};
-      const Type t = PlaceholderType(st);
-      return {LitNull(t), t, true, &ast};
+      return {LitNull(Type::Int32), Type::Int32, true, &ast};
     }
 
     case ExprKind::Boolean:
@@ -1415,21 +1423,26 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
           result_type = result_type ? CommonSqlType(*result_type, else_val.type, ast.args.back().pos) : else_val.type;
         }
         const bool has_type = result_type.has_value() || expected_type.has_value();
-        const Type target = result_type.value_or(expected_type.value_or(PlaceholderType(st)));
         std::vector<size_t> untyped_params;
         const bool defer_type = !has_type && st.inferred_params && st.params.empty();
+        if (defer_type) {
+          for (const auto& tv : then_vals) CollectUntypedParams(tv, untyped_params);
+          CollectUntypedParams(else_val, untyped_params);
+        }
+        const Type target = result_type.value_or(
+            expected_type.value_or(!untyped_params.empty() ? PlaceholderType(st) : Type::Int32));
         std::vector<Expr> when_then;
         when_then.reserve(when_vals.size() * 2);
         for (size_t i = 0; i < when_vals.size(); ++i) {
-          if (defer_type) CollectUntypedParams(then_vals[i], untyped_params);
+          if (!has_type) RecordParamDefault(st, then_vals[i], Type::Int32);
           auto tv = has_type ? CoerceTo(st, std::move(then_vals[i]), target, then_pos[i])
-                             : DefaultUntypedNull(st, std::move(then_vals[i]), Type::Int32);
+                             : BoundVal{LitNull(target), target, false, then_vals[i].literal_ast};
           when_then.push_back(std::move(when_vals[i].expr));
           when_then.push_back(std::move(tv.expr));
         }
-        if (defer_type) CollectUntypedParams(else_val, untyped_params);
+        if (!has_type) RecordParamDefault(st, else_val, Type::Int32);
         Expr else_expr = (has_type ? CoerceTo(st, std::move(else_val), target, ast.pos)
-                                   : DefaultUntypedNull(st, std::move(else_val), Type::Int32))
+                                   : BoundVal{LitNull(target), target, false, else_val.literal_ast})
                              .expr;
         return {detail::ExprAccess::SimpleCase(std::move(operand.expr), std::move(when_then), std::move(else_expr)),
                 target, defer_type, nullptr, std::move(untyped_params)};
@@ -1455,17 +1468,22 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
         result_type = result_type ? CommonSqlType(*result_type, else_val.type, ast.args.back().pos) : else_val.type;
       }
       const bool has_type = result_type.has_value() || expected_type.has_value();
-      const Type target = result_type.value_or(expected_type.value_or(PlaceholderType(st)));
       std::vector<size_t> untyped_params;
       const bool defer_type = !has_type && st.inferred_params && st.params.empty();
-      if (defer_type) CollectUntypedParams(else_val, untyped_params);
+      if (defer_type) {
+        CollectUntypedParams(else_val, untyped_params);
+        for (size_t i = arms.size(); i > 0; --i) CollectUntypedParams(arms[i - 1].then_val, untyped_params);
+      }
+      const Type target = result_type.value_or(
+          expected_type.value_or(!untyped_params.empty() ? PlaceholderType(st) : Type::Int32));
+      if (!has_type) RecordParamDefault(st, else_val, Type::Int32);
       Expr cur = (has_type ? CoerceTo(st, std::move(else_val), target, ast.pos)
-                           : DefaultUntypedNull(st, std::move(else_val), Type::Int32))
+                           : BoundVal{LitNull(target), target, false, else_val.literal_ast})
                      .expr;
       for (size_t i = arms.size(); i > 0; --i) {
-        if (defer_type) CollectUntypedParams(arms[i - 1].then_val, untyped_params);
+        if (!has_type) RecordParamDefault(st, arms[i - 1].then_val, Type::Int32);
         auto tv = has_type ? CoerceTo(st, std::move(arms[i - 1].then_val), target, arms[i - 1].pos)
-                           : DefaultUntypedNull(st, std::move(arms[i - 1].then_val), Type::Int32);
+                           : BoundVal{LitNull(target), target, false, arms[i - 1].then_val.literal_ast};
         cur = IfElse(std::move(arms[i - 1].cond), std::move(tv.expr), std::move(cur));
       }
       return {std::move(cur), target, defer_type, nullptr, std::move(untyped_params)};
@@ -1521,15 +1539,19 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
           vals.push_back(std::move(bv));
         }
         const bool has_type = unified.has_value() || expected_type.has_value();
-        const Type target = unified.value_or(expected_type.value_or(PlaceholderType(st)));
         std::vector<size_t> untyped_params;
         const bool defer_type = !has_type && st.inferred_params && st.params.empty();
+        if (defer_type) {
+          for (const auto& bv : vals) CollectUntypedParams(bv, untyped_params);
+        }
+        const Type target = unified.value_or(
+            expected_type.value_or(!untyped_params.empty() ? PlaceholderType(st) : Type::Int32));
         std::vector<Expr> exprs;
         exprs.reserve(vals.size());
         for (auto& bv : vals) {
-          if (defer_type) CollectUntypedParams(bv, untyped_params);
+          if (!has_type) RecordParamDefault(st, bv, Type::Int32);
           auto cv = has_type ? CoerceTo(st, std::move(bv), target, ast.pos)
-                             : DefaultUntypedNull(st, std::move(bv), Type::Int32);
+                             : BoundVal{LitNull(target), target, false, bv.literal_ast};
           exprs.push_back(std::move(cv.expr));
         }
         if (exprs.size() == 1) return {std::move(exprs[0]), target, defer_type, nullptr, std::move(untyped_params)};

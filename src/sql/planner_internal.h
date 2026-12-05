@@ -161,6 +161,7 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
                   std::vector<WindowBinding>* windows = nullptr,
                   std::optional<Type> expected_type = std::nullopt);
 BoundVal DefaultUntypedNull(PlannerState& st, BoundVal val, Type fallback);
+void AppendUniqueParam(std::vector<size_t>& out, size_t idx);
 void CollectUntypedParams(const BoundVal& val, std::vector<size_t>& out);
 void RecordParamTypeIndices(PlannerState& st, const std::vector<size_t>& indices, Type target);
 
