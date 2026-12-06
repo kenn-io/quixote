@@ -16,6 +16,10 @@ bool IsNonThrowingBound(const std::vector<ColumnRef>& cols, const Expr& expr);
 // Checks whether a bound scalar Expr (of any type) is guaranteed non-throwing on `cols`.
 bool IsNonThrowingScalarBound(const std::vector<ColumnRef>& cols, const Expr& expr);
 
+// True if appending a filter onto `query` cannot discard rows ahead of any potentially
+// throwing computation in `query`'s top stage (BindFilter merges predicates before values).
+bool CanSafelyPushFilterOntoLeaf(const Query& query);
+
 // Swap left/right join orientation while preserving query semantics.
 JoinType FlipJoinType(JoinType type);
 

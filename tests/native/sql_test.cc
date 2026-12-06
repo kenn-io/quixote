@@ -2125,6 +2125,71 @@ void JoinOrderingAndBuildFlipTests() {
     auto [he_tbl, he_prof] = run_profiled(q_he);
     CHECK(IntValues(he_tbl, 0) == (std::vector<std::optional<int64_t>>{300}));
     CHECK(max_join_build_rows(he_prof) <= 100);
+
+    // (g) Generated equivalence-class intra-leaf filters and per-leaf OR filters must NOT
+    //     run ahead of potentially throwing computed columns in a leaf subquery (e.g. `10 % z`).
+    s.RegisterTable("sub_err", make_multi({"x", "y", "z"}, {{1}, {2}, {0}}));
+    s.RegisterTable("sub_ok", make_multi({"x", "y", "z"}, {{1, 1}, {1, 2}, {3, 3}}));
+    s.RegisterTable("sub_b", TwoIntTable("k", "v", {1}, {1}));
+    s.RegisterTable("sub_c", IntTable("k", {1}));
+    // Direct intra-leaf equivalence (`a.x = b.k AND b.k = a.y`) on throwing subquery:
+    ExpectThrows([&] {
+      (void)s.Sql(
+          "SELECT a.m FROM (SELECT x, y, 10 % z AS m FROM sub_err) a "
+          "JOIN sub_b b ON a.x = b.k AND b.k = a.y").Collect();
+    }, ErrorCode::Invalid);
+    CHECK(IntValues(
+        s.Sql("SELECT a.m FROM (SELECT x, y, 10 % z AS m FROM sub_ok) a "
+              "JOIN sub_b b ON a.x = b.k AND b.k = a.y").Collect(), 0) ==
+          (std::vector<std::optional<int64_t>>{1}));
+    // Transitive multi-table equivalence chain merging two unsafe-leaf columns via safe tables:
+    ExpectThrows([&] {
+      (void)s.Sql(
+          "SELECT a.m FROM (SELECT x, y, 10 % z AS m FROM sub_err) a "
+          "JOIN sub_b b ON a.x = b.k JOIN sub_c c ON a.y = c.k AND b.k = c.k").Collect();
+    }, ErrorCode::Invalid);
+    CHECK(IntValues(
+        s.Sql("SELECT a.m FROM (SELECT x, y, 10 % z AS m FROM sub_ok) a "
+              "JOIN sub_b b ON a.x = b.k JOIN sub_c c ON a.y = c.k AND b.k = c.k").Collect(), 0) ==
+          (std::vector<std::optional<int64_t>>{1}));
+    // Per-leaf OR factor extraction on throwing subquery:
+    s.RegisterTable("sub_or_err", TwoIntTable("k", "z", {99}, {0}));
+    ExpectThrows([&] {
+      (void)s.Sql(
+          "SELECT a.m FROM (SELECT k, 10 % z AS m FROM sub_or_err) a "
+          "JOIN sub_b b ON a.k = b.k "
+          "WHERE (a.k = 1 AND b.v = 1) OR (a.k = 2 AND b.v = 2)").Collect();
+    }, ErrorCode::Invalid);
+
+    // (h) Parameter type inference must preserve original FROM-clause join order so changing
+    //     table sizes does not flip the inferred type of a parameter used with Int32 and Int64,
+    //     even though bound execution uses DPccp to keep the large table on the probe side.
+    auto make_inf_table = [&](std::vector<std::optional<int64_t>> ks,
+                              std::vector<std::optional<int64_t>> vs) {
+      s.RegisterTable("_inf_tmp", TwoIntTable("k", "v", std::move(ks), std::move(vs)));
+      return s.Sql("SELECT k, CAST(v AS INT) AS v32, v AS v64 FROM _inf_tmp").Collect();
+    };
+    auto stmt_inf = sql::ParseStatement(
+        "SELECT a.k FROM inf_a a "
+        "JOIN inf_b b ON a.k = b.k AND COALESCE(a.v32, b.v32) = $1 "
+        "JOIN inf_c c ON b.k = c.k AND COALESCE(b.v64, c.v64) = $1");
+    std::vector<std::optional<int64_t>> big_k(500), big_v(500, 1);
+    for (int64_t i = 0; i < 500; ++i) big_k[i] = i;
+    s.RegisterTable("inf_a", make_inf_table({0, 1}, {1, 2}));
+    s.RegisterTable("inf_b", make_inf_table({0, 1}, {1, 2}));
+    s.RegisterTable("inf_c", make_inf_table(big_k, big_v));
+    auto inf_small_a = sql::InferParameterTypes(s, stmt_inf);
+    CHECK(inf_small_a.size() == 1 && inf_small_a[0] == Type::Int32);
+    // Flip table sizes (huge `inf_a`, tiny `inf_b` and `inf_c`): inferred type must stay Int32
+    // even though bound execution reorders joins to keep `inf_a` on the probe side.
+    s.RegisterTable("inf_a", make_inf_table(big_k, big_v));
+    s.RegisterTable("inf_c", make_inf_table({0, 1}, {1, 2}));
+    auto inf_large_a = sql::InferParameterTypes(s, stmt_inf);
+    CHECK(inf_large_a.size() == 1 && inf_large_a[0] == Type::Int32);
+    sql::BoundParam p_inf{.type = Type::Int32, .is_null = false, .int_val = 1};
+    auto [inf_tbl, inf_prof] = run_profiled(sql::PlanStatement(s, stmt_inf, {}, {p_inf}));
+    CHECK(IntValues(inf_tbl, 0) == (std::vector<std::optional<int64_t>>{0}));
+    CHECK(max_join_build_rows(inf_prof) <= 2);
   }
 }
 

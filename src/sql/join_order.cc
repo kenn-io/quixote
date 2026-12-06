@@ -17,6 +17,7 @@
 #include "expression.h"
 #include "query.h"
 #include "scan_predicate.h"
+#include "shared_subplan.h"
 #include "sql/cardinality.h"
 
 namespace quixote::sql {
@@ -70,6 +71,19 @@ bool IsNonThrowingScalarBound(const std::vector<ColumnRef>& cols, const Expr& ex
   for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
   auto plan = detail::BindSelect(detail::BindInput(sc), {expr});
   return plan.values.size() == 1 && plan.values[0] && detail::IsNonThrowingScanExpr(*plan.values[0]);
+}
+
+bool CanSafelyPushFilterOntoLeaf(const Query& query) {
+  const auto& data = detail::QueryAccess::Data(query);
+  if (!data.plan) return false;
+  const auto& plan = *data.plan;
+  // BindFilter stages a new downstream stage above aggregate/limit/sort/single_row plans,
+  // so existing computations always finish before the new filter executes.
+  if (plan.aggregate || plan.row_limit || !plan.order.empty() || plan.single_row) {
+    return true;
+  }
+  const auto safe = [](const auto& e) { return e && detail::IsNonThrowingScanExpr(*e); };
+  return std::ranges::all_of(plan.predicates, safe) && std::ranges::all_of(plan.values, safe);
 }
 
 bool HasThrowingMultiLeafPred(PlannerState& st,
@@ -462,11 +476,19 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
   }
 
   // 2. Build equality equivalence classes over same-type unique column equalities.
+  //    Never merge two distinct columns of a leaf whose top stage contains potentially
+  //    throwing computations, because pushing c0 = cj onto that leaf would run ahead of
+  //    its computed values/predicates and could hide runtime errors.
+  std::vector<bool> leaf_filter_safe(n, false);
+  for (size_t i = 0; i < n; ++i) {
+    leaf_filter_safe[i] = CanSafelyPushFilterOntoLeaf(leaves[i].query);
+  }
   struct DsuNode {
     size_t leaf;
     size_t col_idx;
     size_t parent;
     Position pos;
+    std::set<size_t> unsafe_leaves;
   };
   std::vector<DsuNode> dsu;
   std::unordered_map<std::string, size_t> phys_to_dsu;
@@ -475,7 +497,9 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
     auto it = phys_to_dsu.find(phys);
     if (it != phys_to_dsu.end()) return it->second;
     const size_t id = dsu.size();
-    dsu.push_back({leaf, col_idx, id, pos});
+    DsuNode node{leaf, col_idx, id, pos, {}};
+    if (!leaf_filter_safe[leaf]) node.unsafe_leaves.insert(leaf);
+    dsu.push_back(std::move(node));
     phys_to_dsu.emplace(phys, id);
     return id;
   };
@@ -501,7 +525,11 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
     if (ref0.type != ref1.type || ref0.untyped_null || ref1.untyped_null) continue;
     const size_t r0 = find_root(get_dsu(c0->leaf, c0->col_idx, pi.ast.pos));
     const size_t r1 = find_root(get_dsu(c1->leaf, c1->col_idx, pi.ast.pos));
-    if (r0 != r1) dsu[r1].parent = r0;
+    if (r0 != r1) {
+      if (HasOverlapSet(dsu[r0].unsafe_leaves, dsu[r1].unsafe_leaves)) continue;
+      dsu[r1].parent = r0;
+      dsu[r0].unsafe_leaves.insert(dsu[r1].unsafe_leaves.begin(), dsu[r1].unsafe_leaves.end());
+    }
     in_equiv_class[i] = true;
   }
 

@@ -687,12 +687,14 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
       !st.inferred_params && HasThrowingMultiLeafPred(st, multi, leaves);
 
   // Apply sound per-leaf OR factors only when every multi-leaf predicate (both the OR
-  // disjunction and all other join conditions) is guaranteed non-throwing.
+  // disjunction and all other join conditions) is guaranteed non-throwing and the target
+  // leaf has no potentially throwing computations that the new filter would run ahead of.
   if (!st.inferred_params && !has_throwing_multi) {
     for (const auto& pi : multi) {
       if (pi.synthetic_key_only || pi.ast.kind != ExprKind::Binary || pi.ast.text != "or") continue;
       auto leaf_filters = ExtractOrLeafFilters(pi.ast, leaves);
       for (size_t i = 0; i < leaves.size(); ++i) {
+        if (!CanSafelyPushFilterOntoLeaf(leaves[i].query)) continue;
         for (const auto& f : leaf_filters[i].filters) {
           auto pb = CoerceTo(st, BindExpr(st, f, leaves[i].columns, nullptr, nullptr, Type::Boolean),
                              Type::Boolean, f.pos);
@@ -720,7 +722,8 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
           !ContainsSubquery(p.args[0]) && IsNonThrowingExprAst(p.args[0])) {
         std::set<size_t> deps;
         CollectLeafDeps(p.args[0], leaves, deps);
-        if (deps.size() == 1 && !IsSubqueryCorrelated(st, *p.subquery, all_leaf_cols)) {
+        if (deps.size() == 1 && CanSafelyPushFilterOntoLeaf(leaves[*deps.begin()].query) &&
+            !IsSubqueryCorrelated(st, *p.subquery, all_leaf_cols)) {
           const size_t idx = *deps.begin();
           Relation inner = PlanQuery(st, *p.subquery);
           if (inner.columns.size() == 1 &&
@@ -737,9 +740,10 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
     }
   }
 
-  // Pass 3: cost-based DPccp join ordering and tree materialization.
+  // Pass 3: cost-based DPccp join ordering and tree materialization (keep original
+  // connected FROM order during parameter inference or when a multi-leaf predicate can throw).
   return OrderAndExecuteInnerJoins(st, std::move(leaves), std::move(multi), leftover_preds,
-                                   has_throwing_multi);
+                                   has_throwing_multi || st.inferred_params != nullptr);
 }
 
 // Plan an explicit outer join (LEFT / RIGHT / FULL) or USING join.
