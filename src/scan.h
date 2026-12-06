@@ -113,6 +113,16 @@ class ScanPlan {
   // Complete charged scan storage, including Open. cap means no certificate.
   virtual uint64_t ReductionWorkingBytes(const ScanProjection&, std::size_t contexts,
                                          uint64_t cap) const { return cap; }
+  // Whether this scan can fetch an arbitrary sorted set of rows by global source position.
+  virtual bool CanFetchPositions() const { return false; }
+  // True for a scan plan produced by FetchPositions (or a deferred proxy for one).
+  virtual bool IsPositionFetch() const { return false; }
+  // Total row count from metadata when known without reading data.
+  virtual std::optional<uint64_t> EstimatedRows() const { return {}; }
+  // Build a scan over the same schema that delivers exactly the rows at the
+  // strictly increasing global source positions, in position order.
+  virtual std::shared_ptr<ScanPlan> FetchPositions(
+      std::shared_ptr<const std::pmr::vector<uint64_t>>) const { return {}; }
   virtual std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget>,
       const ScanProjection&, std::size_t contexts, std::span<const ScanKeyFilter>) const = 0;
 };

@@ -1,6 +1,6 @@
 [project]
 site_name = "Quixote"
-site_description = "Experimental C++20 query engine for Apache Arrow data and local Parquet files, with Python and C++ APIs."
+site_description = "Experimental C++20 query engine for Apache Arrow data and local Parquet files, with Python, SQL, ADBC and C++ APIs."
 site_url = "https://quixote.sh/"
 repo_url = "https://github.com/kenn-io/quixote"
 repo_name = "kenn-io/quixote"
@@ -18,7 +18,9 @@ nav = [
   { "Parquet" = "parquet.md" },
   { "Profiling" = "profiling.md" },
   { "Benchmarks" = "benchmarks.md" },
+  { "Contribute" = "contribute.md" },
   { "Reference" = "semantics.md" },
+  { "Changelog" = "changelog.md" },
 ]
 
 [project.theme]
@@ -83,6 +85,6 @@ base_url = "."
 full_output = "llms-full.txt"
 
 [project.plugins.llmstxt.sections]
-Start = ["index.md", "installation.md"]
+Start = ["index.md", "installation.md", "contribute.md"]
 Queries = ["python.md", "sql.md", "adbc.md", "cpp.md", "parquet.md", "profiling.md"]
-Reference = ["benchmarks.md", "semantics.md"]
+Reference = ["benchmarks.md", "semantics.md", "changelog.md"]

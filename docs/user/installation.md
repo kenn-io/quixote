@@ -17,10 +17,8 @@ Prebuilt wheels cover CPython 3.11 through 3.14 on Linux x86-64 (`manylinux_2_28
 === "pip"
 
     ```sh
-    pip install --pre quixote-engine pyarrow
+    pip install quixote-engine pyarrow
     ```
-
-    pip needs `--pre` to install an alpha release such as `0.1.0a1`.
 
 ## Python from source
 
@@ -34,7 +32,7 @@ uv run --no-project --python .venv/bin/python python -I examples/getting_started
 
 ## C++20 SDK
 
-Requires CMake 3.28 or later and a C++20 toolchain. The SDK installs static libraries and its C++ ABI may change between revisions.
+Requires CMake 3.28 or later and a C++20 toolchain. Standalone SDKs are qualified for Linux and macOS (the Windows SDK is not yet qualified). The SDK installs static libraries and its C++ ABI may change between revisions.
 
 ```sh
 cmake -S . -B build/sdk -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -43,7 +41,7 @@ cmake --build build/sdk --parallel 4
 cmake --install build/sdk --prefix "$PWD/prefix" --component Development
 ```
 
-Pass the installed prefix via `CMAKE_PREFIX_PATH` when building `examples/cpp`. Core and Arrow C interchange need no `libarrow` or Python; the Parquet target bundles its codecs.
+Pass the installed prefix with `-DCMAKE_PREFIX_PATH=...` when building `examples/cpp`. Core and Arrow C interchange need no `libarrow` or Python; the Parquet target bundles its codecs.
 
 ### Optional CMake components
 

@@ -7,11 +7,12 @@ The active goal is [docs/development-goal.md](docs/development-goal.md).
 and remaining acceptance gates.
 Read the relevant experiment's notes before repeating it.
 
-The numeric alpha has a retained hosted wheel/SDK/guide candidate. The next
-functional priority is Q1 in `docs/roadmap.md`: ordered results, UTF-8 grouping,
-required arithmetic and averages. Keep both APIs, installed-artifact checks and
-the short user guide current. Publication and existing performance gates remain
-open; research checkpoints do not replace delivery.
+`0.2.0` ships wheels for Linux, macOS and Windows, standalone C++20 SDKs for
+Linux and macOS, a SQL frontend and an ADBC 1.1 driver. Open priorities are
+tracked as `agent-ready` GitHub issues and in `docs/development-progress.md`,
+led by SQL query planning and scaling past 32 cores. Keep the Python, C++, SQL
+and ADBC APIs, installed-artifact checks and the short user guide in
+`docs/user/` current. Research checkpoints do not replace delivery.
 
 ## Git and review
 
@@ -44,6 +45,9 @@ open; research checkpoints do not replace delivery.
   Zensical generates the agent index and expanded Markdown from those same pages;
   do not add a separate agent guide or documentation generator. Check the strict
   build, installed examples and served human/agent entry points when they change.
+- Add each user-visible change to `## Unreleased` in `docs/user/changelog.md`
+  in the same PR. A release renames that section to its version and date; the
+  release bundle refuses a version without a section.
 - Commit completed, verified work on its feature branch under the Git policy
   above. Preserve source hashes for earlier qualification and performance
   evidence; commits identify subsequent source changes.
@@ -190,6 +194,13 @@ open; research checkpoints do not replace delivery.
   draw charts from a checkout of it at `build/benchmark-data`.
 - Prioritize measured throughput, CPU use, memory and latency. Code size is a
   diagnostic, not an independent acceptance gate.
+
+## Maintainer research and release qualification notes
+
+These rules apply to maintainer release qualification and long-running research
+studies on dedicated hosts. Outside contributors opening feature or fix PRs
+only need the sections above.
+
 - Use fresh regular-file copies at a fixed launch path for timing. Preserve
   exact binaries and hashes. Preserve executable permissions when copying a
   control; a matching byte hash alone does not make it runnable.

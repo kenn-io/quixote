@@ -3,6 +3,14 @@ name: Windows
 on:
   workflow_dispatch:
   pull_request:
+  # Builds on main leave a compiler cache that new pull requests start from.
+  push:
+    branches: [main]
+
+concurrency:
+  # A new push to a pull request replaces its unfinished run.
+  group: windows-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -14,6 +22,7 @@ jobs:
   tests:
     runs-on: windows-2025
     env:
+      CCACHE_DIR: ${{ github.workspace }}/prefix/ccache-store
       CCACHE_MAXSIZE: 2GiB
       CMAKE_BUILD_PARALLEL_LEVEL: "4"
     defaults:
@@ -27,6 +36,15 @@ jobs:
         with:
           version: "0.13.0"
           enable-cache: true
+      - name: Reuse compiler cache
+        # Pull requests and main reuse earlier objects. A release tag or a
+        # manual run compiles everything from source.
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        uses: actions/cache@v6.1.0
+        with:
+          path: prefix/ccache-store
+          key: ccache-windows-tests-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-windows-tests-
       - name: Prepare workspace-local tools
         run: |
           # Windows' bsdtar reads the xz and zip archives directly.
@@ -45,6 +63,8 @@ jobs:
           uv pip install --python prefix/tools cmake==4.4.5 ninja==1.13.2
           uv sync --locked --no-install-project --group dev --group interop
           for dir in prefix/llvm/bin prefix/ccache prefix/tools/Scripts; do cygpath -w "$PWD/$dir" >> "$GITHUB_PATH"; done
+          # The restored cache carries earlier runs' counts; report this run's.
+          prefix/ccache/ccache --zero-stats
       - name: Build and run native tests
         run: |
           clang-cl --version
@@ -69,4 +89,4 @@ jobs:
           QUIXOTE_ADBC_DRIVER="$driver" uv run --no-sync pytest -q -rfEsxX tests/
       - name: Compiler cache statistics
         if: always()
-        run: prefix/ccache/ccache --show-stats || true
+        run: prefix/ccache/ccache --show-stats --verbose || true

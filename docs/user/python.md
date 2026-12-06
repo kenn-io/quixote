@@ -10,6 +10,10 @@ to filter a nullable Arrow column, compute a total and stream the selected value
 The filter keeps 1, 2 and 3. Adding 10 gives 11, 12 and 13, for a total of 36.
 The example reads the result after the session and runtime close.
 
+To write queries in SQL instead of chaining Python methods, use `session.sql()`
+and `session.execute()` (see [SQL](sql.md)), or connect through
+[ADBC](adbc.md).
+
 ## Group and sort
 
 To find the two regions with the highest average sale, group by region and sort
@@ -44,17 +48,17 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   PyArrow RecordBatch can run repeatedly. Import a PyArrow Table again for a
   separate execution because it supplies a single-use stream.
 - Pass names or expressions to `select()`. Use `qe.col("amount")` to refer to a
-  column and `.alias("name")` to name an output. Use `datetime.date` and
-  `decimal.Decimal` for date and exact decimal literals. Pass `bytes` to
-  `qe.lit()` for Binary. A naive or UTC `datetime.datetime` creates a microsecond
-  timestamp. Use `qe.float32` in casts and `qe.lit_float32(1.5)` for a
-  single-precision literal. A Python float passed to `qe.lit` uses Float64.
-  A Python integer passed to `qe.lit` uses Int64. Use typed literals such as
-  `qe.lit_int8(-128)` and `qe.lit_uint64(2**64 - 1)`. Cast with descriptors
-  such as `qe.uint16`. Integer membership lists accept the full UInt64 range.
-  Use `qe.Type.date64()`, `qe.Type.large_utf8()`, `qe.Type.large_binary()`,
-  `qe.Type.binary()`, `qe.Type.timestamp("us")` or
-  `qe.Type.timestamp("us", tz="UTC")` to compare schema descriptors.
+  column and `.alias("name")` to name an output.
+- Build typed literals with `qe.lit()` or typed helpers. `qe.lit()` maps Python
+  `int` to Int64, `float` to Float64, `datetime.date` to Date32,
+  `decimal.Decimal` to Decimal128, `bytes` to Binary, and a naive or UTC
+  `datetime.datetime` to a microsecond timestamp. Use helpers such as
+  `qe.lit_int8(-128)`, `qe.lit_uint64(2**64 - 1)` and `qe.lit_float32(1.5)` for
+  other numeric widths. Cast with type descriptors such as `qe.float32` and
+  `qe.uint16`. Integer membership lists accept the full UInt64 range.
+- Compare schema descriptors with `qe.Type.date64()`, `qe.Type.large_utf8()`,
+  `qe.Type.large_binary()`, `qe.Type.binary()`, `qe.Type.timestamp("us")` and
+  `qe.Type.timestamp("us", tz="UTC")`.
 - Use `qe.col("ordered").date_add_days(7)` to add a week and
   `qe.col("shipped").date_diff_days(qe.col("ordered"))` to count elapsed days.
   Extract calendar parts with `.month()` and `.day()`.
@@ -75,9 +79,9 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   batch to `pa.record_batch(batch)`. The context manager closes the stream
   even if you stop early.
 
-Set `memory_limit` on an execution to override the session's query budget.
-Byte limits accept integers or strings such as `"64 MiB"`. Set `max_contexts=1`
-to run with one execution context.
+Pass `memory_limit` to `collect()` or `stream()` to override the session's query
+budget. Byte limits accept integers or strings such as `"64 MiB"`. Set
+`max_contexts=1` to run with one execution context.
 
 Read `runtime.stats()` after collection to see how much memory the query used.
 `peak_working_bytes`, `peak_reserved_bytes` and `peak_held_bytes` give the

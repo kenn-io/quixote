@@ -344,7 +344,7 @@ archive. Both quickstarts and the actual Q6 CLI pass on Linux/Apple; 617 develop
 tests pass. C64 standalone sanitizer execution inputs are unchanged apart from
 CMake version metadata; that scope is carried explicitly, with no fresh sanitizer
 run claimed. Hosted CI, optional native coexistence renewal and final review
-remain open. [Release notes](releases/0.1.0a1.md) describe the supported scope.
+remain open.
 
 **Exit:** a reviewable alpha release candidate; full project gates stay open.
 
@@ -364,7 +364,7 @@ delivery issues and performance findings rather than creating another alpha back
 
 ### A. Review the prepared candidate
 
-**Owners:** `docs/releasing.md`, `docs/releases/0.1.0a1.md`, public headers,
+**Owners:** `docs/releasing.md`, `docs/user/changelog.md`, public headers,
 Python exports/stubs, `docs/user/` and the current kit's qualification receipt.
 
 - [x] Prepare the corrected cohort: C72 source SHA256

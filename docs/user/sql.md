@@ -13,7 +13,7 @@ Run `examples/sql.py` to register an Arrow table, create a view and group it.
 
 `session.register(name, source)` accepts a `Query`, a `Result`, a `Batch`, an
 Arrow table or stream (anything with `__arrow_c_stream__` or `__arrow_c_array__`),
-or a Parquet file, directory or list of files. Arrow streams are read once when
+or a Parquet file, directory, glob pattern or list of them. Arrow streams are read once when
 you register them, so the name can be queried many times. Registering a name
 again replaces it. `session.unregister(name)` removes it and `session.tables()`
 lists the names.
@@ -22,6 +22,27 @@ To use a source for one statement only, pass `tables={"name": source}` to
 `sql()` or `execute()`.
 
 Names match without regard to ASCII case and keep the spelling you gave them.
+
+## Query Parquet files
+
+You can query Parquet files directly in `FROM` without registering them first.
+Run `examples/sql_parquet.py` to query two files with a glob pattern:
+
+```python
+--8<-- "examples/sql_parquet.py"
+```
+
+Both `FROM 'path'` and `read_parquet(...)` accept:
+
+- a single file: `FROM 'sales.parquet'`
+- a directory of `.parquet` files: `FROM 'sales/'`
+- a glob pattern with `*`, `?`, `[...]` or recursive `**`: `FROM 'sales/**/*.parquet'`
+- a list of files, directories or globs: `FROM read_parquet(['a.parquet', 'more/*.parquet'])`
+- bound string parameters in ADBC prepared statements: `FROM read_parquet(?)`
+
+`DESCRIBE 'sales/*.parquet'` inspects the schema of a Parquet file, directory or
+glob. Glob matches are read in sorted path order, and all matched files must
+have the same schema.
 
 ## Scripts, views and tables
 
@@ -41,19 +62,22 @@ each statement takes effect when it finishes; a later failure does not undo it.
 - `COPY (query) TO 'file.parquet' (FORMAT PARQUET)`
 - `SHOW TABLES`, `DESCRIBE name`, `EXPLAIN query` and `EXPLAIN ANALYZE query`
 
-`INSERT` and `UPDATE` convert each value to its column's type as `CAST` would;
-`INSERT` fills unlisted columns with NULL. As in PostgreSQL, the arms of a
-`UNION`, `INTERSECT` or `EXCEPT` combine before that conversion. Each reports how many rows it added,
-changed or removed. `UPDATE` values cannot use aggregate or window functions
-directly; use a scalar subquery. `UPDATE` and `DELETE` rewrite the table and fail
-if another statement changed it meanwhile.
+`INSERT` and `UPDATE` convert each value to its column's type as `CAST` would,
+and `INSERT` fills unlisted columns with NULL. As in PostgreSQL, the arms of a
+`UNION`, `INTERSECT` or `EXCEPT` combine before that conversion. Each statement
+reports how many rows it added, changed or removed.
+
+`UPDATE` expressions cannot use aggregate or window functions directly; use a
+scalar subquery instead. `UPDATE` and `DELETE` rewrite the table and fail if
+another statement modified it meanwhile.
 
 `TIMESTAMP(p)` and `TIME(p)` store seconds, milliseconds, microseconds or
-nanoseconds for precision 0, 1–3, 4–6 or 7–9, and keep that unit's full
-precision: `TIMESTAMP(1)` stores milliseconds and does not round to one digit.
-`TIMESTAMP WITHOUT TIME ZONE '...'` ignores a written UTC offset; an unqualified
-`TIMESTAMP '...+01:00'` converts to UTC. `X'00ff'` is a byte string;
-`from_hex(...)` takes a constant string such as a literal or bound parameter.
+nanoseconds for precision 0, 1 to 3, 4 to 6 or 7 to 9. They keep that unit's
+full precision, so `TIMESTAMP(1)` stores milliseconds rather than rounding to
+one digit. `TIMESTAMP WITHOUT TIME ZONE '...'` ignores a written UTC offset,
+while an unqualified `TIMESTAMP '...+01:00'` converts to UTC. `X'00ff'` writes
+a byte string, and `from_hex(...)` takes a constant string such as a literal or
+bound parameter.
 
 A view stores its SQL and reads the current tables each time you query it.
 A view that uses a `Query` registered from Python must be a `TEMP` view.
@@ -62,7 +86,8 @@ A view that uses a `Query` registered from Python must be a `TEMP` view.
 ## Dialect
 
 Quixote follows PostgreSQL syntax with DuckDB's analytical conventions. It runs
-DuckDB's TPC-H queries Q01–Q22 unchanged. Where the two differ, Quixote uses:
+DuckDB's TPC-H queries Q01 through Q22 unchanged. Where the two differ, Quixote
+uses:
 
 - `ORDER BY` puts nulls last for both `ASC` and `DESC` unless you write
   `NULLS FIRST`.
@@ -76,6 +101,38 @@ aggregates such as `rank() OVER (ORDER BY sum(x))`, `first()` (use `any_value()`
 non-literal `LIKE` patterns, subqueries inside `OR`, `NOT` or `CASE`, and a
 correlated `IN` over an aggregate that uses `HAVING` or a non-equality correlation.
 They raise `NotImplementedError` or `ValueError`.
+
+## Current planner limits
+
+The SQL frontend focuses on correctness first, and its optimizer is still early.
+It passes DuckDB's unmodified TPC-H Q01 through Q22 for correctness, folds
+constant scalar expressions during binding (with bare integer literals sized by
+their significant digits in decimal arithmetic), pushes `BETWEEN` predicates
+into Parquet row-group pruning and SIMD range selection, and fuses
+`ORDER BY ... LIMIT` into top-K even when sort keys are not selected. Several
+core planner passes are not built yet:
+
+- **No cost-based join reordering.** Multi-table joins run in the order tables
+  appear in `FROM`, rather than choosing a cheaper join order or build side
+  from table sizes and filter selectivity.
+- **No column pruning through joins.** Unused columns are still carried through
+  multi-join plans instead of being dropped at the scans.
+- **Limited cross-table predicate and subquery pushdown.** Complex `OR`
+  predicates across tables do not split per scan yet, and correlated subqueries
+  can materialize more intermediate rows than the hand-written plans.
+- **Large-scale SQL performance and memory.** On TPC-H SF 100 (64 cores), five
+  queries (**Q05, Q08, Q09, Q18 and Q21**) still exceed a 64 GiB query budget,
+  and the other 17 take 148.5 s in total compared with about 15 s for all 22
+  hand-written plans on the same machine. Tracked in issues
+  [#118](https://github.com/kenn-io/quixote/issues/118) and
+  [#119](https://github.com/kenn-io/quixote/issues/119) (see
+  [Contribute with your agent](contribute.md)).
+- **Thread stack depth.** Deeply nested SQL queries need about 1.5 MiB of
+  stack, which exceeds the default stack size of secondary threads on macOS
+  (512 KiB) and default threads on Windows (1 MiB).
+
+If you need predictable speed or tight memory bounds on large joins today,
+build the plan with the [Python](python.md) or [C++](cpp.md) API directly.
 
 ## C++
 

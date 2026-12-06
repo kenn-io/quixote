@@ -1,0 +1,528 @@
+// SPDX-License-Identifier: MIT
+#include "column_pruning.h"
+#include "scan_predicate.h"
+#include "window.h"
+#include <algorithm>
+#include <cstdint>
+#include <unordered_map>
+
+namespace quixote::detail {
+namespace {
+using ColMask = std::vector<uint8_t>;
+
+bool LeftOnly(JoinType type) {
+  return type == JoinType::LeftSemi || type == JoinType::LeftAnti;
+}
+bool RightOnly(JoinType type) {
+  return type == JoinType::RightSemi || type == JoinType::RightAnti;
+}
+
+bool IsNonThrowingAggregate(const BoundExpr& expr) {
+  if (expr.op == Op::CountRows) return true;
+  if (expr.op == Op::Count || expr.op == Op::Min || expr.op == Op::Max || expr.op == Op::AnyValue)
+    return expr.left && IsNonThrowingScanExpr(*expr.left);
+  return false;
+}
+
+bool WindowFunctionHasInput(Op op) {
+  return op != Op::RowNumber && op != Op::Rank && op != Op::DenseRank && op != Op::CountRows;
+}
+
+enum class StageKind { Mark, SingleRow, Window, Sort, Limit, Aggregate, Project };
+
+StageKind Classify(const BoundPlan& stage) {
+  if (stage.distinct == BoundPlan::Distinct::Mark) return StageKind::Mark;
+  if (stage.single_row) return StageKind::SingleRow;
+  if (stage.window) return StageKind::Window;
+  if (!stage.order.empty()) return StageKind::Sort;
+  if (stage.row_limit) return StageKind::Limit;
+  if (stage.aggregate) return StageKind::Aggregate;
+  return StageKind::Project;
+}
+
+bool IsPositionalPassThrough(StageKind kind) {
+  return kind == StageKind::Mark || kind == StageKind::SingleRow ||
+         kind == StageKind::Sort || kind == StageKind::Limit;
+}
+
+void UnionMask(ColMask& dst, const ColMask& src) {
+  if (dst.empty()) dst.assign(src.size(), 0);
+  for (size_t i = 0; i < src.size(); ++i) dst[i] |= src[i];
+}
+
+bool AllSet(const ColMask& mask) {
+  return std::ranges::all_of(mask, [](uint8_t v) { return v != 0; });
+}
+
+struct SlotMap {
+  std::vector<size_t> cols;
+  std::vector<size_t> slots;
+};
+
+SlotMap BuildSlots(const ColMask& mask) {
+  SlotMap map;
+  map.slots.assign(mask.size(), SIZE_MAX);
+  for (size_t i = 0; i < mask.size(); ++i) {
+    if (!mask[i]) continue;
+    map.slots[i] = map.cols.size();
+    map.cols.push_back(i);
+  }
+  return map;
+}
+
+Schema SelectSchema(const Schema& schema, const std::vector<size_t>& cols) {
+  Schema out{{}, schema.metadata};
+  out.fields.reserve(cols.size());
+  for (auto c : cols) out.fields.push_back(schema.fields[c]);
+  return out;
+}
+
+void CollectRefs(const std::vector<std::shared_ptr<const BoundExpr>>& exprs, ColMask& need) {
+  for (const auto& e : exprs) VisitColumnRefs(*e, [&](size_t c) { need[c] = 1; });
+}
+
+struct StageRequirement {
+  ColMask kept_out;
+  ColMask in_needed;
+};
+
+StageRequirement RequireForStage(const BoundPlan& stage, size_t in_width, const ColMask& out_needed) {
+  const auto kind = Classify(stage);
+  ColMask kept = out_needed;
+  ColMask in(in_width, 0);
+  switch (kind) {
+    case StageKind::Mark:
+    case StageKind::Sort:
+      for (const auto& k : stage.order) kept[k.column] = 1;
+      in = kept;
+      break;
+    case StageKind::SingleRow:
+    case StageKind::Limit:
+      in = kept;
+      break;
+    case StageKind::Window: {
+      const auto& spec = *stage.window;
+      const size_t nfns = spec.functions.size();
+      const size_t orig = stage.schema.fields.size() - nfns;
+      bool any_fn = false;
+      for (size_t f = 0; f < nfns; ++f) {
+        if (spec.functions[f].op == Op::Sum || spec.functions[f].op == Op::Avg) kept[orig + f] = 1;
+        any_fn |= kept[orig + f] != 0;
+      }
+      if (!any_fn && nfns) kept[orig] = 1;
+      for (size_t c = 0; c < orig; ++c)
+        if (kept[c]) in[c] = 1;
+      for (const auto& k : spec.keys) in[k.column] = 1;
+      for (size_t f = 0; f < nfns; ++f)
+        if (kept[orig + f] && WindowFunctionHasInput(spec.functions[f].op))
+          in[spec.functions[f].column] = 1;
+      break;
+    }
+    case StageKind::Aggregate: {
+      const size_t nkeys = stage.keys.size();
+      for (size_t k = 0; k < nkeys; ++k) kept[k] = 1;
+      CollectRefs(stage.predicates, in);
+      CollectRefs(stage.keys, in);
+      for (size_t j = 0; j < stage.values.size(); ++j) {
+        if (!kept[nkeys + j] && !IsNonThrowingAggregate(*stage.values[j])) kept[nkeys + j] = 1;
+        if (kept[nkeys + j]) VisitColumnRefs(*stage.values[j], [&](size_t c) { in[c] = 1; });
+      }
+      break;
+    }
+    case StageKind::Project: {
+      CollectRefs(stage.predicates, in);
+      for (size_t i = 0; i < stage.values.size(); ++i) {
+        if (!kept[i] && !IsNonThrowingScanExpr(*stage.values[i])) kept[i] = 1;
+        if (kept[i]) VisitColumnRefs(*stage.values[i], [&](size_t c) { in[c] = 1; });
+      }
+      break;
+    }
+  }
+  return {std::move(kept), std::move(in)};
+}
+
+std::vector<const BoundPlan*> FlattenStages(const BoundPlan& top) {
+  std::vector<const BoundPlan*> stages;
+  for (const BoundPlan* s = &top; s; s = s->upstream.get()) stages.push_back(s);
+  std::reverse(stages.begin(), stages.end());
+  return stages;
+}
+
+void JoinInputNeeds(const JoinPlan& join, const ColMask& out_needed, ColMask& need_left, ColMask& need_right) {
+  const size_t nleft = join.left.plan->schema.fields.size();
+  const size_t nright = join.right.plan->schema.fields.size();
+  need_left.assign(nleft, 0);
+  need_right.assign(nright, 0);
+  for (auto k : join.left_keys) need_left[k] = 1;
+  for (auto k : join.right_keys) need_right[k] = 1;
+  if (join.filter) {
+    for (const auto& pred : join.filter->predicates) {
+      VisitColumnRefs(*pred, [&](size_t c) {
+        if (c < nleft) need_left[c] = 1;
+        else need_right[c - nleft] = 1;
+      });
+    }
+  }
+  if (LeftOnly(join.type)) {
+    for (size_t i = 0; i < out_needed.size(); ++i)
+      if (out_needed[i]) need_left[i] = 1;
+  } else if (RightOnly(join.type)) {
+    for (size_t i = 0; i < out_needed.size(); ++i)
+      if (out_needed[i]) need_right[i] = 1;
+  } else {
+    for (size_t i = 0; i < out_needed.size(); ++i) {
+      if (!out_needed[i]) continue;
+      if (i < nleft) need_left[i] = 1;
+      else need_right[i - nleft] = 1;
+    }
+  }
+}
+
+struct SharedRemap {
+  Schema schema;
+  SlotMap map;
+};
+
+// Pass 1: propagate column demands top-down, accumulating the union of needed
+// columns for every SharedResult and returning the actual output mask a child
+// must keep (including any forced sort/group/throwing columns).
+ColMask AnalyzeChild(const JoinChild& child, const ColMask& out_needed,
+                     std::unordered_map<const SharedResult*, ColMask>& shared_needed) {
+  const auto stages = FlattenStages(*child.plan);
+  std::vector<ColMask> stage_kept(stages.size());
+  ColMask cur = out_needed;
+  for (size_t i = stages.size(); i-- > 0;) {
+    const size_t in_w = i ? stages[i - 1]->schema.fields.size() : child.input->schema.fields.size();
+    auto req = RequireForStage(*stages[i], in_w, cur);
+    stage_kept[i] = std::move(req.kept_out);
+    cur = std::move(req.in_needed);
+  }
+
+  ColMask input_kept;
+  if (child.input->shared) {
+    UnionMask(shared_needed[child.input->shared.get()], cur);
+    input_kept = cur;
+  } else if (child.input->join) {
+    ColMask need_left, need_right;
+    JoinInputNeeds(*child.input->join, cur, need_left, need_right);
+    (void)AnalyzeChild(child.input->join->left, need_left, shared_needed);
+    (void)AnalyzeChild(child.input->join->right, need_right, shared_needed);
+    input_kept = cur;
+  } else if (child.input->set_op) {
+    const auto& set_op = *child.input->set_op;
+    if (set_op.kind == SetKind::UnionAll) {
+      ColMask u = cur;
+      for (;;) {
+        auto kl = AnalyzeChild(set_op.left, u, shared_needed);
+        auto kr = AnalyzeChild(set_op.right, u, shared_needed);
+        ColMask next = u;
+        UnionMask(next, kl);
+        UnionMask(next, kr);
+        if (next == u) break;
+        u = std::move(next);
+      }
+      input_kept = std::move(u);
+    } else {
+      ColMask all(child.input->schema.fields.size(), 1);
+      (void)AnalyzeChild(set_op.left, all, shared_needed);
+      (void)AnalyzeChild(set_op.right, all, shared_needed);
+      input_kept = std::move(all);
+    }
+  } else {
+    input_kept = ColMask(child.input->schema.fields.size(), 1);
+  }
+
+  // Bottom-up reconciliation for positional pass-through stages (Sort/Limit/SingleRow/Mark):
+  // their output columns must match their upstream stage's actual kept columns.
+  ColMask actual = input_kept;
+  for (size_t i = 0; i < stages.size(); ++i) {
+    if (IsPositionalPassThrough(Classify(*stages[i]))) {
+      UnionMask(actual, stage_kept[i]);
+    } else {
+      actual = stage_kept[i];
+    }
+  }
+  return actual;
+}
+
+struct PrunedChild {
+  JoinChild child;
+  ColMask kept;
+};
+
+std::shared_ptr<const BoundPlan> RewriteStage(const BoundPlan& stage,
+                                              std::shared_ptr<const BoundPlan> pruned_upstream,
+                                              const ColMask& up_kept, const SlotMap& up_map,
+                                              const ColMask& wanted_out, ColMask& actual_out) {
+  const auto kind = Classify(stage);
+  auto remap = [&](const std::shared_ptr<const BoundExpr>& expr) {
+    return RemapColumns(expr, [&](size_t c) { return up_map.slots[c]; });
+  };
+
+  if (IsPositionalPassThrough(kind)) {
+    actual_out = up_kept;
+    const auto& cols = up_map.cols;
+    auto out = std::make_shared<BoundPlan>();
+    out->schema = SelectSchema(stage.schema, cols);
+    out->upstream = std::move(pruned_upstream);
+    out->distinct = stage.distinct;
+    out->row_limit = stage.row_limit;
+    out->row_offset = stage.row_offset;
+    out->single_row = stage.single_row;
+    out->values.reserve(cols.size());
+    for (size_t new_i = 0; new_i < cols.size(); ++new_i) {
+      auto copy = std::make_shared<BoundExpr>(*stage.values[cols[new_i]]);
+      copy->column = new_i;
+      out->values.push_back(std::move(copy));
+    }
+    out->order.reserve(stage.order.size());
+    for (const auto& k : stage.order)
+      out->order.push_back({up_map.slots[k.column], k.descending, k.nulls_first});
+    return out;
+  }
+
+  if (kind == StageKind::Window) {
+    actual_out = wanted_out;
+    const auto& spec = *stage.window;
+    const size_t nfns = spec.functions.size();
+    const size_t orig = stage.schema.fields.size() - nfns;
+    auto out = std::make_shared<BoundPlan>();
+    out->schema.metadata = stage.schema.metadata;
+    out->upstream = std::move(pruned_upstream);
+    auto win = std::make_shared<WindowPlan>();
+    win->partition_keys = spec.partition_keys;
+    win->keys.reserve(spec.keys.size());
+    for (const auto& k : spec.keys)
+      win->keys.push_back({up_map.slots[k.column], k.descending, k.nulls_first});
+
+    std::vector<size_t> pass_slots;
+    bool prefix_identity = true;
+    for (size_t c = 0; c < orig; ++c) {
+      if (!actual_out[c]) continue;
+      const size_t slot = up_map.slots[c];
+      if (slot != pass_slots.size()) prefix_identity = false;
+      pass_slots.push_back(slot);
+      const auto& field = stage.schema.fields[c];
+      out->schema.fields.push_back(field);
+      out->values.push_back(std::make_shared<BoundExpr>(
+          BoundExpr{Op::Column, field.type, field.nullable, out->values.size()}));
+    }
+    if (!prefix_identity) win->pass_through = std::move(pass_slots);
+
+    for (size_t f = 0; f < nfns; ++f) {
+      if (!actual_out[orig + f]) continue;
+      auto fn = spec.functions[f];
+      if (WindowFunctionHasInput(fn.op)) fn.column = up_map.slots[fn.column];
+      win->functions.push_back(std::move(fn));
+      out->schema.fields.push_back(stage.schema.fields[orig + f]);
+    }
+    out->window = std::move(win);
+    return out;
+  }
+
+  if (kind == StageKind::Aggregate) {
+    actual_out = wanted_out;
+    auto out = std::make_shared<BoundPlan>();
+    out->schema.metadata = stage.schema.metadata;
+    out->upstream = std::move(pruned_upstream);
+    out->aggregate = true;
+    out->distinct = stage.distinct;
+    out->predicates.reserve(stage.predicates.size());
+    for (const auto& p : stage.predicates) out->predicates.push_back(remap(p));
+    const size_t nkeys = stage.keys.size();
+    out->keys.reserve(nkeys);
+    for (size_t k = 0; k < nkeys; ++k) {
+      out->keys.push_back(remap(stage.keys[k]));
+      out->schema.fields.push_back(stage.schema.fields[k]);
+    }
+    for (size_t j = 0; j < stage.values.size(); ++j) {
+      if (!actual_out[nkeys + j]) continue;
+      out->values.push_back(remap(stage.values[j]));
+      out->schema.fields.push_back(stage.schema.fields[nkeys + j]);
+    }
+    return out;
+  }
+
+  // StageKind::Project
+  actual_out = wanted_out;
+  auto out = std::make_shared<BoundPlan>();
+  out->schema.metadata = stage.schema.metadata;
+  out->upstream = std::move(pruned_upstream);
+  out->predicates.reserve(stage.predicates.size());
+  for (const auto& p : stage.predicates) out->predicates.push_back(remap(p));
+  for (size_t i = 0; i < stage.values.size(); ++i) {
+    if (!actual_out[i]) continue;
+    out->values.push_back(remap(stage.values[i]));
+    out->schema.fields.push_back(stage.schema.fields[i]);
+  }
+  return out;
+}
+
+PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed,
+                       const std::unordered_map<const SharedResult*, SharedRemap>& shared_remap) {
+  const auto stages = FlattenStages(*child.plan);
+  std::vector<ColMask> stage_kept(stages.size());
+  ColMask cur = out_needed;
+  for (size_t i = stages.size(); i-- > 0;) {
+    const size_t in_w = i ? stages[i - 1]->schema.fields.size() : child.input->schema.fields.size();
+    auto req = RequireForStage(*stages[i], in_w, cur);
+    stage_kept[i] = std::move(req.kept_out);
+    cur = std::move(req.in_needed);
+  }
+
+  std::shared_ptr<Input> pruned_input = child.input;
+  ColMask input_kept;
+  SlotMap input_map;
+  bool input_changed = false;
+
+  if (child.input->shared) {
+    const auto& remapped = shared_remap.at(child.input->shared.get());
+    pruned_input = std::make_shared<Input>(remapped.schema, child.input->shared);
+    input_map = remapped.map;
+    input_kept.assign(child.input->schema.fields.size(), 0);
+    for (auto c : input_map.cols) input_kept[c] = 1;
+    input_changed = input_map.cols.size() != child.input->schema.fields.size();
+  } else if (child.input->join) {
+    const auto& join = *child.input->join;
+    const size_t old_nleft = join.left.plan->schema.fields.size();
+    ColMask need_left, need_right;
+    JoinInputNeeds(join, cur, need_left, need_right);
+    auto pl = PruneChild(join.left, need_left, shared_remap);
+    auto pr = PruneChild(join.right, need_right, shared_remap);
+    const auto lmap = BuildSlots(pl.kept);
+    const auto rmap = BuildSlots(pr.kept);
+    const size_t new_nleft = lmap.cols.size();
+    const size_t new_nright = rmap.cols.size();
+
+    auto new_join = std::make_shared<JoinPlan>(std::move(pl.child), std::move(pr.child), join.type);
+    new_join->left_keys.reserve(join.left_keys.size());
+    for (auto k : join.left_keys) new_join->left_keys.push_back(lmap.slots[k]);
+    new_join->right_keys.reserve(join.right_keys.size());
+    for (auto k : join.right_keys) new_join->right_keys.push_back(rmap.slots[k]);
+
+    if (!join.combined.fields.empty()) {
+      new_join->combined.metadata = join.combined.metadata;
+      new_join->combined.fields.reserve(new_nleft + new_nright);
+      for (auto l : lmap.cols) new_join->combined.fields.push_back(join.combined.fields[l]);
+      for (auto r : rmap.cols) new_join->combined.fields.push_back(join.combined.fields[old_nleft + r]);
+    }
+    if (join.filter) {
+      BoundPlan filter = BindInput(new_join->combined);
+      filter.predicates.reserve(join.filter->predicates.size());
+      for (const auto& pred : join.filter->predicates) {
+        filter.predicates.push_back(RemapColumns(pred, [&](size_t c) {
+          return c < old_nleft ? lmap.slots[c] : new_nleft + rmap.slots[c - old_nleft];
+        }));
+      }
+      new_join->filter = std::move(filter);
+    }
+
+    input_kept = cur;
+    input_map = BuildSlots(input_kept);
+    new_join->schema = SelectSchema(join.schema, input_map.cols);
+    const size_t unproj = LeftOnly(join.type) ? new_nleft
+                        : RightOnly(join.type) ? new_nright
+                                               : new_nleft + new_nright;
+    if (!input_map.cols.empty() && input_map.cols.size() < unproj) {
+      new_join->output_columns.reserve(input_map.cols.size());
+      for (auto c : input_map.cols) {
+        if (LeftOnly(join.type)) new_join->output_columns.push_back(lmap.slots[c]);
+        else if (RightOnly(join.type)) new_join->output_columns.push_back(rmap.slots[c]);
+        else new_join->output_columns.push_back(c < old_nleft ? lmap.slots[c] : new_nleft + rmap.slots[c - old_nleft]);
+      }
+    }
+    pruned_input = std::make_shared<Input>(new_join->schema, std::move(new_join));
+    input_changed = true;
+  } else if (child.input->set_op) {
+    const auto& set_op = *child.input->set_op;
+    if (set_op.kind == SetKind::UnionAll) {
+      // Find the common kept column mask required by both branches so positional schemas align.
+      std::unordered_map<const SharedResult*, ColMask> scratch;
+      ColMask u = cur;
+      for (;;) {
+        auto kl = AnalyzeChild(set_op.left, u, scratch);
+        auto kr = AnalyzeChild(set_op.right, u, scratch);
+        ColMask next = u;
+        UnionMask(next, kl);
+        UnionMask(next, kr);
+        if (next == u) break;
+        u = std::move(next);
+      }
+      auto pl = PruneChild(set_op.left, u, shared_remap);
+      auto pr = PruneChild(set_op.right, u, shared_remap);
+      input_kept = std::move(u);
+      input_map = BuildSlots(input_kept);
+      auto new_schema = SelectSchema(child.input->schema, input_map.cols);
+      auto new_set = std::make_shared<SetPlan>(std::move(pl.child), std::move(pr.child), set_op.kind);
+      pruned_input = std::make_shared<Input>(std::move(new_schema), std::move(new_set));
+      input_changed = true;
+    } else {
+      ColMask all(child.input->schema.fields.size(), 1);
+      auto pl = PruneChild(set_op.left, all, shared_remap);
+      auto pr = PruneChild(set_op.right, all, shared_remap);
+      auto new_set = std::make_shared<SetPlan>(std::move(pl.child), std::move(pr.child), set_op.kind);
+      pruned_input = std::make_shared<Input>(child.input->schema, std::move(new_set));
+      input_kept = std::move(all);
+      input_map = BuildSlots(input_kept);
+      input_changed = true;
+    }
+  } else {
+    input_kept.assign(child.input->schema.fields.size(), 1);
+    input_map = BuildSlots(input_kept);
+  }
+
+  std::shared_ptr<const BoundPlan> prev_plan;
+  ColMask prev_kept = input_kept;
+  SlotMap prev_map = input_map;
+  bool changed = input_changed;
+  for (size_t i = 0; i < stages.size(); ++i) {
+    const bool stage_prunes = !AllSet(stage_kept[i]);
+    if (!changed && !stage_prunes) {
+      prev_plan = nullptr;  // Re-anchor below only if a later stage changes.
+      prev_kept.assign(stages[i]->schema.fields.size(), 1);
+      prev_map = BuildSlots(prev_kept);
+      continue;
+    }
+    // Materialize original upstream pointer when transitioning from unchanged to changed.
+    if (!changed && i > 0) prev_plan = stages[i]->upstream;
+    ColMask actual_out;
+    prev_plan = RewriteStage(*stages[i], std::move(prev_plan), prev_kept, prev_map, stage_kept[i], actual_out);
+    prev_kept = std::move(actual_out);
+    prev_map = BuildSlots(prev_kept);
+    changed = true;
+  }
+
+  if (!changed) return {child, std::move(prev_kept)};
+  return {{std::move(pruned_input), std::move(prev_plan)}, std::move(prev_kept)};
+}
+}  // namespace
+
+void PruneColumns(JoinChild& root, std::vector<SharedProducer>& producers) {
+  if (producers.empty() && !root.plan->upstream && !root.input->join && !root.input->set_op) return;
+
+  const ColMask root_need(root.plan->schema.fields.size(), 1);
+  std::unordered_map<const SharedResult*, ColMask> shared_needed;
+  for (const auto& p : producers)
+    shared_needed[p.result.get()] = ColMask(p.plan->schema.fields.size(), 0);
+
+  if (!producers.empty()) {
+    (void)AnalyzeChild(root, root_need, shared_needed);
+    for (size_t i = producers.size(); i-- > 0;) {
+      JoinChild child{producers[i].input, producers[i].plan};
+      (void)AnalyzeChild(child, shared_needed.at(producers[i].result.get()), shared_needed);
+    }
+  }
+
+  std::unordered_map<const SharedResult*, SharedRemap> shared_remap;
+  for (auto& p : producers) {
+    JoinChild child{p.input, p.plan};
+    auto pruned = PruneChild(child, shared_needed.at(p.result.get()), shared_remap);
+    p.input = std::move(pruned.child.input);
+    p.plan = std::move(pruned.child.plan);
+    shared_remap[p.result.get()] = {p.plan->schema, BuildSlots(pruned.kept)};
+  }
+
+  auto pruned_root = PruneChild(root, root_need, shared_remap);
+  root = std::move(pruned_root.child);
+}
+}  // namespace quixote::detail

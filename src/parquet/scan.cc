@@ -235,7 +235,7 @@ struct ColumnCursor {
 };
 struct Context {
   Context(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource)
-      : decoder(budget), columns(resource), levels(resource), indices(resource), mask(resource), filters(resource), output(resource) {}
+      : decoder(budget), columns(resource), levels(resource), indices(resource), position_matches(resource), mask(resource), filters(resource), output(resource) {}
   const Partition* partition = nullptr;
   std::unique_ptr<LocalFile> opened;
   const File* file = nullptr;
@@ -252,7 +252,7 @@ struct Context {
   ZstdDecoder decoder;
   std::pmr::vector<ColumnCursor> columns;
   std::pmr::vector<int16_t> levels;
-  std::pmr::vector<uint32_t> indices;
+  std::pmr::vector<uint32_t> indices, position_matches;
   std::pmr::vector<uint64_t> mask;
   std::pmr::vector<Column> filters, output;
   std::size_t group = 0;
@@ -260,10 +260,11 @@ struct Context {
   uint32_t filter_rows = 0, filter_offset = 0, advance = 0;
   std::span<uint32_t> matches;
   size_t slice = 0, saved_offset = 0;
+  size_t pos_index = 0, pos_end = 0;
   std::optional<PageSelection> selection;
   size_t interval = 0;
   uint64_t profile_start = 0;
-  bool observe_keys = false, checked_payload_index = false;
+  bool observe_keys = false, checked_payload_index = false, dense_positions = false;
   bool EarlyPayloadMatch(uint64_t skip) const { return row == payload_row && skip <= filter_rows / 8; }
   bool dictionary_filter = false, fused = false;
   bool pair_filters = false, allow_chunk_read = false;
@@ -410,7 +411,7 @@ class Plan final : public ScanPlan {
   std::pair<std::shared_ptr<ScanPlan>, std::shared_ptr<ScanPlan>>
   ReusePagesWith(const ScanPlan& next, bool complete_semi_probe) const override {
     const auto* peer = dynamic_cast<const Plan*>(&next);
-    if (!peer || std::ranges::any_of(schema().fields, [](const auto& f) { return f.type.is_nested(); }) ||
+    if (!peer || positions || peer->positions || std::ranges::any_of(schema().fields, [](const auto& f) { return f.type.is_nested(); }) ||
         std::ranges::any_of(peer->schema().fields, [](const auto& f) { return f.type.is_nested(); })) return {};
     const auto* first = dynamic_cast<const LocalFile*>(file.get());
     const auto* second = dynamic_cast<const LocalFile*>(peer->file.get());
@@ -429,7 +430,7 @@ class Plan final : public ScanPlan {
   }
   std::shared_ptr<ScanPlan> ObserveCoveringRange(size_t key, size_t contexts, const ScanPlan& probe,
                                                 size_t probe_key, PublishRange publish) const override {
-    if (metadata.groups.empty() || metadata.groups.size() > contexts || schema().fields.size() < 2) return {};
+    if (positions || metadata.groups.empty() || metadata.groups.size() > contexts || schema().fields.size() < 2) return {};
     int64_t low = 0, high = 0;
     for (size_t i = 0; i < metadata.groups.size(); ++i) {
       const auto& group = metadata.groups[i];
@@ -452,7 +453,7 @@ class Plan final : public ScanPlan {
   const Schema& schema() const override { return metadata.schema; }
   std::optional<SinkProducerBound> SinkBound(const ScanProjection& projection, size_t contexts,
                                             uint64_t retained_rows, uint64_t cap) const override {
-    if (projection.filtering || coverage || reuse || std::ranges::any_of(projection.outputs,
+    if (positions || projection.filtering || coverage || reuse || std::ranges::any_of(projection.outputs,
         [&](auto c) { return schema().fields[c].type.is_nested(); })) return {};
     uint64_t largest = 0, rows = 0, largest_pages = 0, smallest_group = UINT64_MAX;
     WorkingBound variable(cap);
@@ -503,6 +504,7 @@ class Plan final : public ScanPlan {
   }
   uint64_t ReductionWorkingBytes(const ScanProjection& projection, std::size_t contexts,
                                  uint64_t cap) const override {
+    if (positions) return cap;
     const auto& eager = projection.filtering ? projection.filters : projection.outputs;
     auto selected = eager;
     for (auto c : projection.outputs)
@@ -516,6 +518,7 @@ class Plan final : public ScanPlan {
     return total.bytes();
   }
   bool HasDisjointKeyInteriors(size_t column) const override {
+    if (positions) return false;
     const auto type = schema().fields[column].type;
     if (type != Type::Int32 && type != Type::Int64) return false;
     std::optional<int64_t> previous;
@@ -543,11 +546,37 @@ class Plan final : public ScanPlan {
     return n;
   }
   bool NeedsRuntimeFilter(size_t column, const RuntimeFilter& filter) const override {
+    if (positions) return false;
     for (const auto& group : metadata.groups) {
       const auto bounds = IntegerBounds(group.columns[column], Layout(group).encodings[column]);
       if (!bounds || !filter.covers(bounds->first, bounds->second)) return true;
     }
     return false;
+  }
+  bool CanFetchPositions() const override { return !positions && !coverage && !reuse; }
+  bool IsPositionFetch() const override { return positions != nullptr; }
+  std::optional<uint64_t> EstimatedRows() const override {
+    uint64_t total = 0;
+    for (const auto& group : metadata.groups) total += static_cast<uint64_t>(group.rows);
+    return total;
+  }
+  std::shared_ptr<ScanPlan> FetchPositions(
+      std::shared_ptr<const std::pmr::vector<uint64_t>> requested) const override {
+    if (!requested) throw EngineError(ErrorCode::Invalid, "position fetch requires positions");
+    const uint64_t total = *EstimatedRows();
+    for (size_t i = 0; i < requested->size(); ++i) {
+      if (i && (*requested)[i] <= (*requested)[i - 1])
+        throw EngineError(ErrorCode::Invalid, "position fetch requires strictly increasing positions");
+      if ((*requested)[i] >= total)
+        throw EngineError(ErrorCode::Invalid, "position fetch index exceeds scan row count");
+    }
+    auto copy = std::make_shared<Plan>(*this);
+    copy->reuse.reset();
+    copy->coverage.reset();
+    copy->cached_columns.clear();
+    copy->save_pages = false;
+    copy->positions = std::move(requested);
+    return copy;
   }
   std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget> budget,
       const ScanProjection& projection, std::size_t contexts, std::span<const ScanKeyFilter> keys) const override {
@@ -558,6 +587,7 @@ class Plan final : public ScanPlan {
   const FileMetadata& metadata;
   std::shared_ptr<PageReuse> reuse;
   std::shared_ptr<CoveringRange> coverage;
+  std::shared_ptr<const std::pmr::vector<uint64_t>> positions;
   std::vector<bool> cached_columns;
   bool save_pages = false;
 };
@@ -598,18 +628,24 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     }
     if (reuse.pages) pages_ = &*reuse.pages;
   }
-  const auto& eager = projection.filtering ? projection.filters : projection.outputs;
-  selected_.assign(eager.begin(), eager.end());
-  eager_columns_ = eager.size();
-  if (replay_) {
-    for (auto c : projection.outputs) {
-      const auto field = replay_->Index(plan.schema().fields[c]);
-      saved_columns_.push_back(field);
-      if (field != SelectedRows::absent && std::ranges::find(selected_, c) == selected_.end())
-        selected_.push_back(c);
+  if (plan.positions && (!predicates_.empty() || !keys.empty()))
+    throw EngineError(ErrorCode::Internal, "position fetch does not accept predicates or runtime filters");
+  if (plan.positions) {
+    eager_columns_ = 0;
+  } else {
+    const auto& eager = projection.filtering ? projection.filters : projection.outputs;
+    selected_.assign(eager.begin(), eager.end());
+    eager_columns_ = eager.size();
+    if (replay_) {
+      for (auto c : projection.outputs) {
+        const auto field = replay_->Index(plan.schema().fields[c]);
+        saved_columns_.push_back(field);
+        if (field != SelectedRows::absent && std::ranges::find(selected_, c) == selected_.end())
+          selected_.push_back(c);
+      }
+      // The key must be among the captured output columns to bypass its reader.
+      eager_columns_ = selected_.size();
     }
-    // The key must be among the captured output columns to bypass its reader.
-    eager_columns_ = selected_.size();
   }
   for (auto c : projection.outputs) {
     const auto found = std::find(selected_.begin(), selected_.end(), c);
@@ -663,7 +699,8 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     return true;
   };
   search_page_bounds_ = std::ranges::any_of(predicates_, [&](const auto& e) { return uses_bounds(uses_bounds, *e); });
-  if (ContradictoryRanges(projection)) next_group_ = plan.metadata.groups.size();
+  if ((plan.positions && plan.positions->empty()) || ContradictoryRanges(projection))
+    next_group_ = plan.metadata.groups.size();
   if (auto* op = ProfileScope::Current()) {
     ProfileSlot::Add(op->op.row_groups_total, plan.metadata.groups.size());
     ProfileSlot::Add(op->op.row_groups_pruned, next_group_.load());
@@ -887,6 +924,25 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     const auto& group = plan_.metadata.groups[context.group];
     const auto& layout = plan_.Layout(group);
     if (auto* op = ProfileScope::Current()) context.profile_start = op->owner.Now();
+    if (plan_.positions) {
+      const auto& pos = *plan_.positions;
+      const auto begin = std::lower_bound(pos.begin(), pos.end(), group.ordinal);
+      const auto end = std::lower_bound(begin, pos.end(), group.ordinal + static_cast<uint64_t>(group.rows));
+      if (begin == end) {
+        if (auto* op = ProfileScope::Current()) ProfileSlot::Add(op->op.row_groups_pruned, 1);
+        return {ScanStatus::Skipped, {}, static_cast<uint64_t>(group.rows), group.ordinal};
+      }
+      context.pos_index = static_cast<size_t>(begin - pos.begin());
+      context.pos_end = static_cast<size_t>(end - pos.begin());
+      const size_t group_hits = context.pos_end - context.pos_index;
+      const uint64_t first_local = pos[context.pos_index] - group.ordinal;
+      const uint64_t last_local = pos[context.pos_end - 1] - group.ordinal;
+      context.dense_positions = group_hits >= 16 &&
+          group_hits * uint64_t{4096} > static_cast<uint64_t>(group.rows) &&
+          first_local < 4096 && static_cast<uint64_t>(group.rows) - 1 - last_local < 4096;
+    } else {
+      context.dense_positions = false;
+    }
     if (!MayMatch(layout, group, selected_, predicates_)) {
       if (auto* op = ProfileScope::Current()) ProfileSlot::Add(op->op.row_groups_pruned, 1);
       return {ScanStatus::Skipped, {}, static_cast<uint64_t>(group.rows), group.ordinal};
@@ -914,7 +970,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     }
     context.layout = &layout;
     context.observe_keys = plan_.coverage != nullptr;
-    context.checked_payload_index = nested_selected_ || group.indexes.empty();
+    context.checked_payload_index = nested_selected_ || group.indexes.empty() || context.dense_positions;
     context.slice = 0;
     context.row = context.payload_row = 0;
 #if defined(__APPLE__)
@@ -954,6 +1010,42 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
               group.rows, column.codec, layout.encodings[c], cache, cache && plan_.save_pages)});
     }
     context.active = true;
+    if (plan_.positions && !context.dense_positions && !nested_selected_ && !group.indexes.empty() &&
+        std::ranges::any_of(selected_, [&](size_t c) {
+          return group.indexes[c].offsets.valid(layout.footer_start);
+        })) {
+      context.interval = 0;
+      context.checked_payload_index = true;
+      query.StartIO(index, [this, &context, &layout, &group] {
+        context.OpenForRead();
+        auto& selection = context.selection.emplace(&resource_);
+        bool indexed = false;
+        try {
+          selection.ranges.emplace_back(0, group.rows);
+          selection.locations.resize(selected_.size());
+          for (size_t i = 0; i < selected_.size(); ++i) {
+            const auto c = selected_[i];
+            if (ReadLocations(*context.file, group.columns[c], group.indexes[c],
+                              layout.footer_start, group.rows, selection.locations[i])) {
+              indexed = true;
+            }
+          }
+        } catch (const EngineError& e) {
+          if (e.code() != ErrorCode::ResourceLimit) throw;
+          context.selection.reset();
+          return;
+        }
+        if (!indexed) {
+          context.selection.reset();
+          return;
+        }
+        for (size_t i = 0; i < selected_.size(); ++i) {
+          if (!selection.locations[i].empty())
+            context.columns[i].input.UseLocations(selection.locations[i]);
+        }
+      });
+      return {ScanStatus::Waiting, {}, 0};
+    }
     if (!nested_selected_ && !group.indexes.empty() && (search_page_bounds_ || !work.runtime_filters.empty()) && !replay_ && !context.observe_keys &&
         std::ranges::any_of(std::span(selected_).first(eager_columns_), [&](size_t c) {
           const auto& indexes = group.indexes[c];
@@ -980,7 +1072,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     }
 #if defined(__APPLE__)
     context.group_bytes = 0;
-    if (!work.filter_plan) PlanReadGroup(context);
+    if (!work.filter_plan && !plan_.positions) PlanReadGroup(context);
     if (context.group_bytes && prefer_range_.load(std::memory_order_relaxed)) {
       StartRead(query, index);
       return {ScanStatus::Waiting, {}, 0};
@@ -1017,9 +1109,10 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
   auto cursors = std::span(context.columns);
   if (context.observe_keys) {
     const auto& range = *plan_.coverage;
-    // The build is an identity projection. Its key cursor owns this same
+    // The build is a plain column projection. Its key cursor owns this same
     // page until the ordinary build scan consumes it, including after a yield.
-    const auto slot = output_columns_[range.column];
+    const auto slot = static_cast<size_t>(
+        std::find(selected_.begin(), selected_.end(), range.column) - selected_.begin());
     auto status = Prepare(query, context, index, cursors.subspan(slot, 1), work);
     if (status != ScanStatus::Ready) return {status, {}, 0};
     context.observe_keys = false;
@@ -1028,7 +1121,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
         --plan_.coverage->remaining == 0) range.publish(query, range.low, range.high);
   }
   auto filters = cursors.first(eager_columns_);
-  const bool deferred = work.filter_plan != nullptr;
+  const bool deferred = work.filter_plan != nullptr || plan_.positions != nullptr;
   auto page_rows = [](auto columns, uint64_t count) {
     for (const auto& c : columns) count = std::min<uint64_t>(count, c.reader.BatchSize());
     return static_cast<uint32_t>(count);
@@ -1055,6 +1148,34 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     max_rows = std::min<uint64_t>(max_rows, end - context.row);
   }
   std::optional<uint32_t> first_match;
+  if (!context.filter_rows && plan_.positions) {
+    if (context.pos_index == context.pos_end) {
+      const auto skip = static_cast<uint64_t>(group.rows - context.row);
+      const auto ordinal = group.ordinal + context.row;
+      context.row = group.rows;
+      return {ScanStatus::Skipped, {}, skip, ordinal};
+    }
+    const auto next_pos = static_cast<int64_t>((*plan_.positions)[context.pos_index] - group.ordinal);
+    if (context.row < next_pos) {
+      const auto skip = static_cast<uint64_t>(next_pos - context.row);
+      const auto ordinal = group.ordinal + context.row;
+      context.row = next_pos;
+      return {ScanStatus::Skipped, {}, skip, ordinal};
+    }
+    const auto end = context.row + static_cast<int64_t>(std::min<uint64_t>(max_rows, group.rows - context.row));
+    auto& selected = context.position_matches;
+    selected.clear();
+    while (context.pos_index < context.pos_end) {
+      const auto local = static_cast<int64_t>((*plan_.positions)[context.pos_index] - group.ordinal);
+      if (local >= end) break;
+      selected.push_back(static_cast<uint32_t>(local - context.row));
+      ++context.pos_index;
+    }
+    context.matches = selected;
+    context.filter_rows = static_cast<uint32_t>(end - context.row);
+    context.filter_offset = 0;
+    context.fused = false;
+  }
   if (!context.filter_rows && replay_) {
     const auto& slices = replay_->groups[context.group];
     while (context.slice < slices.size() && slices[context.slice].end <= context.row) ++context.slice;
@@ -1383,8 +1504,10 @@ ScanStatus State::Prepare(QueryState& query, Context& context, std::size_t index
       context.pair_filters = work.filter_plan && eager_columns_ >= 2 && eager_columns_ <= 16 &&
           cursors.data() == context.columns.data() && cursors.size() == eager_columns_;
       // An early survivor in this batch will hydrate the payload. Preserve
-      // page-level skipping when whole filter batches or a long prefix failed.
-      context.allow_chunk_read = !skip_rows || context.EarlyPayloadMatch(skip_rows);
+      // page-level skipping when whole filter batches or a long prefix failed,
+      // and for position fetches so sparse lookups never widen into chunk reads.
+      context.allow_chunk_read =
+          (!plan_.positions && (!skip_rows || context.EarlyPayloadMatch(skip_rows))) || context.dense_positions;
       context.reading = true;
       context.io_query = &query;
       query.StartIO(index, [this, &context] { ReadPending(context); });
@@ -1520,29 +1643,55 @@ std::shared_ptr<ScanPlan> MakeScan(std::shared_ptr<File> file, std::shared_ptr<M
 }  // namespace quixote::detail::parquet_scan
 
 namespace quixote {
+namespace {
+
+Query ScanExpandedParquet(const Session& session, const std::vector<std::string>& expanded,
+                          std::optional<std::vector<std::string>> columns) {
+  if (expanded.empty()) throw EngineError(ErrorCode::Invalid, "ScanParquet requires at least one path");
+  auto ledger = detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(session));
+  if (expanded.size() == 1) {
+    auto scan = detail::parquet_scan::MakeScan(
+        detail::parquet_scan::OpenFile(expanded.front()), std::move(ledger), std::move(columns));
+    return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(std::move(scan)));
+  }
+  auto scan = std::make_shared<detail::parquet_scan::Plan>(expanded, std::move(ledger), std::move(columns));
+  return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(std::move(scan)));
+}
+
+void RegisterExpandedParquet(Session& session, std::string name, std::vector<std::string> expanded) {
+  if (expanded.empty()) throw EngineError(ErrorCode::Invalid, "RegisterParquet requires at least one path");
+  EnableParquetSql(session);
+  auto schema = ScanExpandedParquet(session, expanded, std::nullopt).schema();
+  detail::CatalogAccess::RegisterFileEntry(session, "parquet", std::move(name), std::move(expanded), std::move(schema), false);
+}
+
+}  // namespace
+
 Query ScanParquet(const Session& session, const std::string& path,
     std::optional<std::vector<std::string>> columns) {
-  auto ledger = detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(session));
-  auto scan = detail::parquet_scan::MakeScan(
-      detail::parquet_scan::OpenFile(path), std::move(ledger), std::move(columns));
-  return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(std::move(scan)));
+  return ScanExpandedParquet(session, detail::CatalogAccess::ExpandFilePath(path, "parquet"), std::move(columns));
 }
 Query ScanParquet(const Session& session, const std::vector<std::string>& paths,
     std::optional<std::vector<std::string>> columns) {
   if (paths.empty()) throw EngineError(ErrorCode::Invalid, "ScanParquet requires at least one path");
-  if (paths.size() == 1) return ScanParquet(session, paths.front(), std::move(columns));
-  auto ledger = detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(session));
-  auto scan = std::make_shared<detail::parquet_scan::Plan>(paths, std::move(ledger), std::move(columns));
-  return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(std::move(scan)));
+  std::vector<std::string> expanded;
+  expanded.reserve(paths.size());
+  for (const auto& p : paths) {
+    auto ex = detail::CatalogAccess::ExpandFilePath(p, "parquet");
+    expanded.insert(expanded.end(), ex.begin(), ex.end());
+  }
+  return ScanExpandedParquet(session, expanded, std::move(columns));
 }
 
 void EnableParquetSql(Session& session) {
   detail::FileFormatSqlHooks hooks;
+  // Catalog entries and read_parquet(...) pass already-expanded file paths; do not
+  // re-run glob expansion on them or a deleted literal like file[1].parquet could match file1.parquet.
   hooks.scan = [](const Session& s, const std::vector<std::string>& paths) {
-    return ScanParquet(s, paths);
+    return ScanExpandedParquet(s, paths, std::nullopt);
   };
   hooks.inspect = [](const Session& s, const std::vector<std::string>& paths) {
-    return ScanParquet(s, paths).schema();
+    return ScanExpandedParquet(s, paths, std::nullopt).schema();
   };
   hooks.write = [](const Query& query, const std::string& path, std::string_view compression,
                    bool overwrite, ExecutionOptions options) {
@@ -1560,13 +1709,17 @@ void EnableParquetSql(Session& session) {
 }
 
 void RegisterParquet(Session& session, std::string name, const std::string& path) {
-  RegisterParquet(session, std::move(name), detail::CatalogAccess::ExpandFilePath(path, "parquet"));
+  RegisterExpandedParquet(session, std::move(name), detail::CatalogAccess::ExpandFilePath(path, "parquet"));
 }
 
 void RegisterParquet(Session& session, std::string name, const std::vector<std::string>& paths) {
   if (paths.empty()) throw EngineError(ErrorCode::Invalid, "RegisterParquet requires at least one path");
-  EnableParquetSql(session);
-  auto schema = ScanParquet(session, paths).schema();
-  detail::CatalogAccess::RegisterFileEntry(session, "parquet", std::move(name), paths, std::move(schema), false);
+  std::vector<std::string> expanded;
+  expanded.reserve(paths.size());
+  for (const auto& p : paths) {
+    auto ex = detail::CatalogAccess::ExpandFilePath(p, "parquet");
+    expanded.insert(expanded.end(), ex.begin(), ex.end());
+  }
+  RegisterExpandedParquet(session, std::move(name), std::move(expanded));
 }
 }  // namespace quixote

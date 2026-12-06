@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
+#include <mutex>
 #include <tuple>
 #include <variant>
 #include "vendor/arrow/bit_util.h"
@@ -57,7 +59,8 @@ Int128 Value(Type type, const Column& column, uint64_t row) {
 class SortRanks {
  public:
   SortRanks(std::pmr::memory_resource* resource, const BoundPlan& plan)
-      : fields_(resource), codes_(resource), bases_(resource), positions_(resource), scratch_(resource) {
+      : fields_(resource), codes_(resource), bases_(resource), positions_(resource),
+        scratch_(resource), batch_order_(resource) {
     fields_.resize(plan.order.size());
   }
 
@@ -157,10 +160,38 @@ class SortRanks {
     }
   }
 
+  void OrderBatches(std::span<const Batch> batches, std::span<const uint64_t> ordinals) {
+    batch_order_.clear();
+    batch_order_.reserve(batches.size());
+    for (size_t b = 0; b < batches.size(); ++b) batch_order_.push_back({b, batches[b].num_rows()});
+    std::sort(batch_order_.begin(), batch_order_.end(), [&](const auto& a, const auto& b) {
+      return ordinals[a.first] < ordinals[b.first];
+    });
+    rebuild_batch_ = 0;
+    rebuild_row_ = 0;
+  }
+
   // Stable counting passes from the last column to the first preserve the
-  // input ordinal for ties. Each invocation initializes or scatters one tile.
+  // input ordinal for ties. Each invocation rebuilds, initializes, or scatters one tile.
   bool Step(std::pmr::vector<SortRow>& rows) {
     constexpr size_t tile = 32768;
+    if (rebuild_batch_ < batch_order_.size()) {
+      if (rebuild_batch_ == 0 && rebuild_row_ == 0) rows.clear();
+      size_t remaining = tile;
+      while (remaining && rebuild_batch_ < batch_order_.size()) {
+        const auto [batch, count] = batch_order_[rebuild_batch_];
+        const auto take = std::min<uint64_t>(remaining, count - rebuild_row_);
+        for (uint64_t i = 0; i < take; ++i) rows.push_back({batch, rebuild_row_ + i});
+        rebuild_row_ += take;
+        remaining -= take;
+        if (rebuild_row_ == count) {
+          ++rebuild_batch_;
+          rebuild_row_ = 0;
+        }
+      }
+      if (rebuild_batch_ == batch_order_.size()) batch_order_.clear();
+      return false;
+    }
     if (scratch_.size() < rows.size()) {
       scratch_.reserve(rows.size());
       scratch_.resize(scratch_.size() + std::min(tile, rows.size() - scratch_.size()));
@@ -187,7 +218,9 @@ class SortRanks {
   std::pmr::vector<size_t> bases_;
   std::pmr::vector<std::array<size_t, 256>> positions_;
   std::pmr::vector<SortRow> scratch_;
-  size_t offset_ = 0, pass_ = 0;
+  std::pmr::vector<std::pair<size_t, uint64_t>> batch_order_;
+  size_t offset_ = 0, pass_ = 0, rebuild_batch_ = 0;
+  uint64_t rebuild_row_ = 0;
 };
 
 // Runs remain in arrival order. Compact adjacent equal-level runs as
@@ -204,14 +237,64 @@ struct ExternalSort {
     std::optional<Batch> head;
   };
   explicit ExternalSort(std::pmr::memory_resource* resource) : runs(resource), text_keys(resource) {}
+  Schema spill_schema;
   std::pmr::vector<Run> runs;
   std::pmr::vector<StringColumnView> text_keys;
   std::optional<SpillFile> destination;
   std::optional<Batch> remainder;
+  uint64_t remainder_ordinal = 0;
   size_t merge_count = 0, run_position = 0, output_chunk_rows = 32768;
   uint64_t emitted = 0, input_offset = 0, largest_frame = 0;
   bool flush = false, final_merge = false;
 };
+
+bool BeforeRows(const BoundPlan& plan, std::span<const Column> a, uint64_t left,
+                std::span<const Column> b, uint64_t right, bool earlier_ordinal) {
+  for (const auto& key : plan.order) {
+    const auto& ca = a[key.column];
+    const auto& cb = b[key.column];
+    const auto va = Valid(ca, left), vb = Valid(cb, right);
+    if (va != vb) return key.nulls_first ? !va : va;
+    if (!va) continue;
+    const auto type = plan.schema.fields[key.column].type;
+    if (type.has_byte_offsets() || type.is_floating()) {
+      auto cmp = type.has_byte_offsets() ? StringAt(ca, left)->compare(*StringAt(cb, right)) :
+                type == Type::Float32 ? FloatCompare(Load<float>(ca, left), Load<float>(cb, right)) :
+                FloatCompare(Load<double>(ca, left), Load<double>(cb, right));
+      if (cmp) return key.descending ? cmp > 0 : cmp < 0;
+      continue;
+    }
+    const auto av = Value(type, ca, left), bv = Value(type, cb, right);
+    if (av != bv) return key.descending ? av > bv : av < bv;
+  }
+  return earlier_ordinal;
+}
+
+uint64_t SortRowBytes(const Schema& schema, const Batch& batch, uint64_t row) {
+  uint64_t bytes = sizeof(SortRow);
+  const auto columns = Columns(batch);
+  for (size_t i = 0; i < schema.fields.size(); ++i) {
+    const auto type = schema.fields[i].type;
+    if (type.has_byte_offsets()) {
+      const auto& column = columns[i];
+      const auto index = column.offset + row;
+      bytes += 1u + column.offset_width + (StringOffset(column, index + 1) - StringOffset(column, index));
+    } else if (type.is_nested()) {
+      bytes += ColumnRangeBytes(type, columns[i], row, 1);
+    } else {
+      bytes += 1 + (ValueBitWidth(type) + 7) / 8;
+    }
+  }
+  if (columns.size() > schema.fields.size()) bytes += sizeof(uint64_t);
+  return bytes;
+}
+
+bool BatchHasBorrowedBuffers(const Batch& batch, const QueryBudget& budget) {
+  for (const auto& column : Columns(batch)) {
+    if (!column.ChargedTo(budget)) return true;
+  }
+  return false;
+}
 
 class SortState {
  public:
@@ -220,15 +303,20 @@ class SortState {
       std::shared_ptr<OutputState> output, bool collect)
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(std::move(input)),
         plan_(std::move(plan)), output_(std::move(output)), collect_(collect),
-        batches_(resource_.get()), order_(resource_.get()), batch_numbers_(resource_.get()), buffered_(resource_.get()),
+        unordered_input_(input_->channel && !input_->channel->ordered_output),
+        batches_(resource_.get()), order_(resource_.get()), batch_numbers_(resource_.get()),
+        buffered_(resource_.get()), buffered_ordinals_(resource_.get()),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
         collected_(collected_resource_.get()) {
+    if (!input_->channel) throw EngineError(ErrorCode::Internal, "sort requires a stage channel");
     heap_ = plan_->row_limit && *plan_->row_limit <= RowOrder::run_rows;
     if (heap_) position_ = plan_->row_offset;
-    if (resource_->ledger()->spill)
+    if (resource_->ledger()->spill) {
       external_ = std::allocate_shared<ExternalSort>(ResourceAllocator<ExternalSort>(resource_), resource_.get());
+      external_->spill_schema = plan_->schema;
+      if (unordered_input_) external_->spill_schema.fields.push_back({"__sort_ordinal", Type::UInt64, false});
+    }
     if (!heap_ && SortRanks::Supports(*plan_)) ranks_.emplace(resource_.get(), *plan_);
-    if (!input_->channel) throw EngineError(ErrorCode::Internal, "sort requires a stage channel");
   }
 
   InvokeResult Invoke(QueryState& query) {
@@ -237,9 +325,13 @@ class SortState {
     if (external_ && external_->merge_count) return MergeStep(query);
     if (external_ && external_->flush && sorted_) return WriteRun(query);
     if ((!external_ || !external_->flush) && !pending_ && !buffered_.empty()) {
+      batch_number_ = buffered_ordinals_[buffered_index_];
       pending_.emplace(buffered_[buffered_index_++]);
-      if (buffered_index_ == buffered_.size())
+      if (buffered_index_ == buffered_.size()) {
         std::pmr::vector<Batch>(resource_.get()).swap(buffered_);
+        std::pmr::vector<uint64_t>(resource_.get()).swap(buffered_ordinals_);
+        buffered_index_ = 0;
+      }
     }
     if (pending_ && (!external_ || !external_->flush)) {
       ProfileScope phase(output_->op);
@@ -249,14 +341,21 @@ class SortState {
     }
     if (!input_finished_ && (!external_ || !external_->flush)) {
       std::optional<Batch> batch;
+      uint64_t batch_ordinal = 0;
       bool eof = false;
-      if (external_ && external_->remainder) batch.swap(external_->remainder);
-      else {
-        auto& source = *input_->channel;
-        std::lock_guard lock(source.mutex);
-        batch.swap(source.batch);
-        if (batch && output_->op) output_->op->Input(batch->num_rows());
-        eof = source.finished;
+      if (external_ && external_->remainder) {
+        batch.swap(external_->remainder);
+        batch_ordinal = external_->remainder_ordinal;
+      } else {
+        bool wake_producer = false;
+        {
+          auto& source = *input_->channel;
+          std::lock_guard lock(source.mutex);
+          batch = source.TakeBatch(&wake_producer, &batch_ordinal);
+          if (batch && output_->op) output_->op->Input(batch->num_rows());
+          eof = !batch && source.finished;
+        }
+        if (wake_producer) query.Wake();
       }
       if (batch) {
         ProfileScope phase(output_->op);
@@ -272,11 +371,14 @@ class SortState {
             auto prefix = MakeSinkBatch(budget_, plan_->schema, count, columns);
             if (count < remaining) {
               external_->remainder.emplace(*batch);
+              external_->remainder_ordinal = batch_ordinal;
               external_->input_offset = start + count;
             } else external_->input_offset = 0;
+            if (unordered_input_) batch_ordinal += start;
             batch.emplace(prefix);
           }
         }
+        if (!unordered_input_) batch_ordinal = next_batch_number_++;
         if (plan_->row_limit && !heap_ && (!external_ || !external_->remainder)) {
           // A large limit may cover most of the input. Keep the ordinary row
           // index while it fits in two runs of k, then replay that prefix into
@@ -289,13 +391,16 @@ class SortState {
             std::pmr::vector<SortRow>(resource_.get()).swap(order_.rows);
             if (!batches_.empty()) {
               buffered_.swap(batches_);
+              buffered_ordinals_.swap(batch_numbers_);
               buffered_.push_back(*batch);
+              buffered_ordinals_.push_back(batch_ordinal);
               query.Wake();
               return InvokeResult::Ready;
             }
           }
         }
         if (heap_) {
+          batch_number_ = batch_ordinal;
           pending_.swap(batch);
           KeepBest();
           MaybeFlush();
@@ -304,6 +409,7 @@ class SortState {
         }
         const auto index = batches_.size();
         batches_.push_back(*batch);
+        batch_numbers_.push_back(batch_ordinal);
         if (ranks_ && !ranks_->Append(*plan_, *batch)) ranks_.reset();
         for (uint64_t row = 0; row < batch->num_rows(); ++row) order_.rows.push_back({index, row});
         MaybeFlush();
@@ -344,7 +450,7 @@ class SortState {
             const auto cmp = a->compare(*b);
             if (cmp) return key.descending ? cmp > 0 : cmp < 0;
           }
-          return std::tie(left.batch, left.row) < std::tie(right.batch, right.row);
+          return std::tie(batch_numbers_[left.batch], left.row) < std::tie(batch_numbers_[right.batch], right.row);
         });
       } else if (ranks_) {
         sorted_ = ranks_->Step(order_.rows);
@@ -355,7 +461,7 @@ class SortState {
           if (++comparisons % 4096 == 0 && query.IsTerminal())
             throw EngineError(ErrorCode::Cancelled, "sort cancelled");
           return Before(Columns(batches_[left.batch]), left.row, Columns(batches_[right.batch]), right.row,
-                        std::tie(left.batch, left.row) < std::tie(right.batch, right.row));
+                        std::tie(batch_numbers_[left.batch], left.row) < std::tie(batch_numbers_[right.batch], right.row));
         });
       }
       return InvokeResult::Ready;
@@ -425,7 +531,10 @@ class SortState {
   void FinishIndex() {
     heap_size_ = order_.rows.size();
     if (order_.rows.size() < RowOrder::run_rows) ranks_.reset();
-    if (ranks_) ranks_->Finish(*plan_);
+    if (ranks_) {
+      if (unordered_input_ && batches_.size() > 1) ranks_->OrderBatches(batches_, batch_numbers_);
+      ranks_->Finish(*plan_);
+    }
   }
 
   void BeginRun() {
@@ -453,18 +562,7 @@ class SortState {
   }
 
   uint64_t RowBytes(const Batch& batch, uint64_t row) const {
-    uint64_t bytes = sizeof(SortRow);
-    auto columns = Columns(batch);
-    for (size_t i = 0; i < columns.size(); ++i) {
-      const auto type = plan_->schema.fields[i].type;
-      if (type.has_byte_offsets()) {
-        const auto& column = columns[i];
-        const auto index = column.offset + row;
-        bytes += 1u + column.offset_width + (StringOffset(column, index+1) - StringOffset(column, index));
-      } else if (type.is_nested()) bytes += ColumnRangeBytes(type, columns[i], row, 1);
-      else bytes += 1 + (ValueBitWidth(type)+7)/8;
-    }
-    return bytes;
+    return SortRowBytes(plan_->schema, batch, row);
   }
 
   uint64_t FrameBudget() const {
@@ -496,7 +594,8 @@ class SortState {
         bytes += size;
         ++count;
       }
-      auto batch = Materialize(std::span(order_.rows).subspan(ext.run_position, count));
+      auto batch = Materialize(std::span(order_.rows).subspan(ext.run_position, count),
+                               unordered_input_ ? MaterializeMode::SpillFromInput : MaterializeMode::Public);
       ext.run_position += count;
       return WriteFrame(query, std::move(batch));
     }
@@ -540,7 +639,7 @@ class SortState {
         if (run.head && run.row == run.head->num_rows()) run.head.reset();
         if (!run.head && !run.eof) {
           query.StartIO(0, [this, &run] {
-            run.head = run.reader.Next(run.file, plan_->schema, budget_);
+            run.head = run.reader.Next(run.file, external_->spill_schema, budget_);
             run.eof = !run.head;
             run.row = 0;
           });
@@ -555,13 +654,17 @@ class SortState {
         if (runs[i].head) batches_.push_back(*runs[i].head);
       }
       // Only the winner's cursor changes. Keep the other heads ordered
-      // across rows, breaking ties by run arrival order.
+      // across rows, breaking ties by source ordinal (or run arrival order).
       std::array<size_t, ExternalSort::max_fan_in> heap;
       size_t active = 0;
       for (size_t i = 0; i < runs.size(); ++i)
         if (runs[i].head) heap[active++] = i;
       auto later = [&](size_t a, size_t b) {
-        return Before(Columns(*runs[b].head), runs[b].row, Columns(*runs[a].head), runs[a].row, b < a);
+        const bool earlier = unordered_input_
+            ? Load<uint64_t>(Columns(*runs[b].head).back(), runs[b].row) <
+              Load<uint64_t>(Columns(*runs[a].head).back(), runs[a].row)
+            : b < a;
+        return Before(Columns(*runs[b].head), runs[b].row, Columns(*runs[a].head), runs[a].row, earlier);
       };
       auto end = heap.begin() + active;
       std::make_heap(heap.begin(), end, later);
@@ -584,7 +687,8 @@ class SortState {
         if (ext.final_merge && ext.emitted < plan_->row_offset)
           rows = rows.subspan(std::min<uint64_t>(rows.size(), plan_->row_offset - ext.emitted));
         std::optional<Batch> batch;
-        if (!rows.empty()) batch.emplace(Materialize(rows));
+        const auto mode = (ext.final_merge || !unordered_input_) ? MaterializeMode::Public : MaterializeMode::SpillFromRuns;
+        if (!rows.empty()) batch.emplace(Materialize(rows, mode));
         ext.emitted += order_.rows.size();
         order_.rows.clear();
         batches_.clear();
@@ -607,24 +711,7 @@ class SortState {
 
   bool Before(std::span<const Column> a, uint64_t left, std::span<const Column> b, uint64_t right,
               bool earlier_ordinal) const {
-    for (const auto& key : plan_->order) {
-      const auto& ca = a[key.column];
-      const auto& cb = b[key.column];
-      const auto va = Valid(ca, left), vb = Valid(cb, right);
-      if (va != vb) return key.nulls_first ? !va : va;
-      if (!va) continue;
-      const auto type = plan_->schema.fields[key.column].type;
-      if (type.has_byte_offsets() || type.is_floating()) {
-        auto cmp = type.has_byte_offsets() ? StringAt(ca,left)->compare(*StringAt(cb,right)) :
-                  type == Type::Float32 ? FloatCompare(Load<float>(ca,left), Load<float>(cb,right)) :
-                  FloatCompare(Load<double>(ca,left), Load<double>(cb,right));
-        if (cmp) return key.descending ? cmp > 0 : cmp < 0;
-        continue;
-      }
-      const auto av = Value(type, ca, left), bv = Value(type, cb, right);
-      if (av != bv) return key.descending ? av > bv : av < bv;
-    }
-    return earlier_ordinal;
+    return BeforeRows(*plan_, a, left, b, right, earlier_ordinal);
   }
 
   bool BeforeWinner(SortRow a, SortRow b) const {
@@ -659,27 +746,51 @@ class SortState {
     if (row < end) {
       const auto& key = plan_->order.front();
       const auto type = plan_->schema.fields[key.column].type;
-      if (plan_->order.size() == 1 && type != Type::Boolean && !type.is_floating() && !type.has_byte_offsets()) {
-        // Compare against one cached cutoff until a candidate displaces it.
-        // An equal value arrives later than every row in the heap.
+      if (type != Type::Boolean && !type.is_floating() && !type.has_byte_offsets()) {
+        // Compare against one cached key-0 cutoff until a candidate displaces it.
+        // For multi-key sorts, rows strictly worse on key 0 are skipped in one
+        // register compare and remaining keys are checked only on key-0 ties.
         const auto& incoming = columns[key.column];
+        const bool single_key = plan_->order.size() == 1;
         auto screen = [&]<class Lane>() {
           const auto* data = incoming.values.data();
           const auto* valid = incoming.validity.size() ?
               reinterpret_cast<const uint8_t*>(incoming.validity.data()) : nullptr;
           while (row < end) {
             const auto worst = heap.front();
-            const auto& cutoff = Columns(batches_[worst.batch])[key.column];
+            const auto cutoff_cols = Columns(batches_[worst.batch]);
+            const auto& cutoff = cutoff_cols[key.column];
             const bool has_cutoff = Valid(cutoff, worst.row);
             const auto threshold = has_cutoff ? Value(type, cutoff, worst.row) : 0;
-            for (; row < end; ++row) {
-              const bool present = !valid || bits::GetBit(valid, incoming.offset + row);
-              if (present != has_cutoff) {
-                if (key.nulls_first != present) break;
-              } else if (present) {
-                Lane value;
-                std::memcpy(&value, data + (incoming.offset + row) * sizeof(Lane), sizeof(value));
-                if (key.descending ? value > threshold : value < threshold) break;
+            const bool earlier_batch = unordered_input_ && batch_number_ < batch_numbers_[worst.batch];
+            if (single_key) {
+              for (; row < end; ++row) {
+                const bool present = !valid || bits::GetBit(valid, incoming.offset + row);
+                if (present != has_cutoff) {
+                  if (key.nulls_first != present) break;
+                } else if (present) {
+                  Lane value;
+                  std::memcpy(&value, data + (incoming.offset + row) * sizeof(Lane), sizeof(value));
+                  if (key.descending ? (value > threshold || (earlier_batch && value == threshold))
+                                     : (value < threshold || (earlier_batch && value == threshold))) break;
+                } else if (earlier_batch) {
+                  break;
+                }
+              }
+            } else {
+              for (; row < end; ++row) {
+                const bool present = !valid || bits::GetBit(valid, incoming.offset + row);
+                if (present != has_cutoff) {
+                  if (key.nulls_first != present) break;
+                } else if (present) {
+                  Lane value;
+                  std::memcpy(&value, data + (incoming.offset + row) * sizeof(Lane), sizeof(value));
+                  if (key.descending ? (value >= threshold) : (value <= threshold)) {
+                    if (value != threshold || Before(columns, row, cutoff_cols, worst.row, earlier_batch)) break;
+                  }
+                } else if (Before(columns, row, cutoff_cols, worst.row, earlier_batch)) {
+                  break;
+                }
               }
             }
             if (row < end) replace();
@@ -700,7 +811,8 @@ class SortState {
         while (row < end) {
           const auto worst = heap.front();
           const auto cutoff = Columns(batches_[worst.batch]);
-          while (row < end && !Before(columns, row, cutoff, worst.row, false)) ++row;
+          const bool earlier_batch = unordered_input_ && batch_number_ < batch_numbers_[worst.batch];
+          while (row < end && !Before(columns, row, cutoff, worst.row, earlier_batch)) ++row;
           if (row < end) replace();
         }
       }
@@ -709,63 +821,28 @@ class SortState {
     if (end == rows) {
       pending_.reset();
       next_row_ = 0;
-      ++batch_number_;
     }
   }
 
-  Batch Materialize(std::span<const SortRow> rows) {
+  enum class MaterializeMode { Public, SpillFromInput, SpillFromRuns };
+
+  Batch Materialize(std::span<const SortRow> rows, MaterializeMode mode = MaterializeMode::Public) {
+    if (mode == MaterializeMode::Public)
+      return MaterializeRows(budget_, resource_.get(), plan_->schema, batches_, rows);
     const auto count = rows.size();
-    std::pmr::vector<Column> columns(resource_.get());
-    for (std::size_t c = 0; c < plan_->schema.fields.size(); ++c) {
-      const auto& field = plan_->schema.fields[c];
-      if (field.type.is_nested()) {
-        columns.push_back(PackCells(budget_, field.type, count, [&](size_t i) {
-          const auto& row = rows[i];
-          return CellAt(field.type, Columns(batches_[row.batch])[c], row.row);
-        }));
-        continue;
-      }
-      if (field.type.has_byte_offsets()) {
-        std::pmr::vector<StringColumnView> views(resource_.get());
-        if (batches_.size() <= count) {
-          views.reserve(batches_.size());
-          for (const auto& batch : batches_) views.emplace_back(Columns(batch)[c]);
-        }
-        columns.push_back(MakeStrings(budget_, count, field.type.offset_width(), [&](size_t i) {
-          const auto& row = rows[i];
-          return views.empty() ? StringAt(Columns(batches_[row.batch])[c], row.row)
-                               : views[row.batch].Get(row.row);
-        }));
-        continue;
-      }
-      const auto width = ValueBitWidth(field.type) / 8;
-      auto values = MutableBuffer::Allocate(budget_, field.type == Type::Boolean ?
-          (count + 7) / 8 : CheckedSize(count, width));
-      auto* out = values.data();
-      std::memset(out, 0, values.size());
-      MutableBuffer validity;
-      if (field.nullable) {
-        validity = MutableBuffer::Allocate(budget_, (count + 7) / 8);
-        std::memset(validity.data(), 0, validity.size());
-      }
-      auto* valid = validity.data();
-      for (std::size_t i = 0; i < count; ++i) {
-        const auto& row = rows[i];
-        const auto& source = Columns(batches_[row.batch])[c];
-        if (!Valid(source, row.row)) continue;
-        if (valid) valid[i / 8] |= std::byte(1 << (i % 8));
-        if (field.type == Type::Boolean) {
-          if (Value(field.type, source, row.row)) out[i / 8] |= std::byte(1 << (i % 8));
-        } else if (field.type.id() == TypeId::Decimal128 && source.value_width) {
-          const auto value = Value(field.type, source, row.row);
-          std::memcpy(out + i * 16, &value, 16);
-        } else {
-          std::memcpy(out + i * width, source.values.data() + (source.offset + row.row) * width, width);
-        }
-      }
-      columns.push_back({std::move(values).Freeze(), std::move(validity).Freeze()});
+    auto base = MaterializeRows(budget_, resource_.get(), plan_->schema, batches_, rows);
+    const auto base_cols = Columns(base);
+    std::pmr::vector<Column> columns(base_cols.begin(), base_cols.end(), resource_.get());
+    auto ordinals = MutableBuffer::Allocate(budget_, CheckedSize(count, sizeof(uint64_t)));
+    auto* out = reinterpret_cast<uint64_t*>(ordinals.data());
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto& row = rows[i];
+      out[i] = mode == MaterializeMode::SpillFromInput
+          ? batch_numbers_[row.batch] + row.row
+          : Load<uint64_t>(Columns(batches_[row.batch]).back(), row.row);
     }
-    return MakeBatch(budget_, plan_->schema, count, columns);
+    columns.push_back({std::move(ordinals).Freeze(), {}});
+    return MakeBatch(budget_, external_->spill_schema, count, columns);
   }
 
   std::shared_ptr<BudgetResource> resource_;
@@ -773,36 +850,829 @@ class SortState {
   std::shared_ptr<Input> input_;
   std::shared_ptr<const BoundPlan> plan_;
   std::shared_ptr<OutputState> output_;
-  bool collect_, input_finished_ = false, sorted_ = false, published_ = false;
+  bool collect_, unordered_input_, input_finished_ = false, sorted_ = false, published_ = false;
   std::pmr::vector<Batch> batches_;
   RowOrder order_;
   std::shared_ptr<ExternalSort> external_;
   std::optional<SortRanks> ranks_;
   std::pmr::vector<uint64_t> batch_numbers_;
   std::pmr::vector<Batch> buffered_;
+  std::pmr::vector<uint64_t> buffered_ordinals_;
   size_t buffered_index_ = 0;
   bool heap_ = false;
   std::optional<Batch> pending_;
-  uint64_t batch_number_ = 0, next_row_ = 0;
+  uint64_t next_batch_number_ = 0, batch_number_ = 0, next_row_ = 0;
   std::shared_ptr<BudgetResource> collected_resource_;
   std::pmr::vector<Batch> collected_;
   std::size_t position_ = 0, heap_size_ = 0;
 };
+
+constexpr uint64_t kParallelTopKMaxRows = 16384;
+
+struct HeapEntry {
+  uint32_t batch;
+  uint32_t row;
+  uint64_t ordinal;
+};
+
+struct LocalTopKHeap {
+  std::shared_ptr<BudgetResource> resource;
+  std::pmr::vector<Batch> batches;
+  std::pmr::vector<HeapEntry> heap;
+  std::optional<Batch> pending;
+  uint64_t pending_ordinal = 0, next_row = 0;
+  uint32_t pending_batch_id = UINT32_MAX;
+  uint32_t batches_since_compact = 0;
+
+  explicit LocalTopKHeap(std::shared_ptr<BudgetResource> res)
+      : resource(std::move(res)), batches(resource.get()), heap(resource.get()) {}
+
+  void Reset() {
+    pending.reset();
+    next_row = 0;
+    pending_batch_id = UINT32_MAX;
+    batches_since_compact = 0;
+    std::pmr::vector<HeapEntry>(resource.get()).swap(heap);
+    batches.clear();
+    std::pmr::vector<Batch>(resource.get()).swap(batches);
+  }
+
+  void Compact(const BoundPlan& plan, const std::shared_ptr<QueryBudget>& budget) {
+    batches_since_compact = 0;
+    if (heap.empty()) {
+      batches.clear();
+      return;
+    }
+
+    // 1. Drop unreferenced batches immediately with zero payload copies.
+    std::pmr::vector<uint32_t> live_counts(batches.size(), 0, resource.get());
+    for (const auto& entry : heap) ++live_counts[entry.batch];
+    std::pmr::vector<uint32_t> remap(batches.size(), UINT32_MAX, resource.get());
+    uint32_t kept = 0;
+    for (uint32_t b = 0; b < batches.size(); ++b) {
+      if (live_counts[b] == 0) continue;
+      remap[b] = kept;
+      if (kept != b) {
+        batches[kept] = std::move(batches[b]);
+        live_counts[kept] = live_counts[b];
+      }
+      ++kept;
+    }
+    batches.erase(batches.begin() + kept, batches.end());
+    live_counts.resize(kept);
+    for (auto& entry : heap) entry.batch = remap[entry.batch];
+    if (batches.empty()) return;
+
+    // 2. Retain externally owned (borrowed) batches by reference so compaction
+    //    never converts 0-byte borrowed rows into budget-charged copies.
+    //    Compact only sparse charged batches (and coalesce many tiny dense
+    //    charged batches only when their combined copy fits in headroom).
+    auto headroom = [&]() -> uint64_t {
+      const auto& st = *budget->state();
+      const auto used = st.used.load(std::memory_order_relaxed);
+      return st.limit > used ? st.limit - used : 0;
+    };
+    const auto& st = *budget->state();
+    const bool pressure = st.used.load(std::memory_order_relaxed) >= st.limit / 3;
+
+    std::pmr::vector<uint8_t> mode(kept, 0, resource.get());  // 0=keep, 1=sparse, 2=dense-charged
+    std::pmr::vector<uint64_t> live_bytes(kept, 0, resource.get());
+    uint32_t sparse_count = 0, dense_charged_count = 0;
+    for (uint32_t b = 0; b < kept; ++b) {
+      if (BatchHasBorrowedBuffers(batches[b], *budget)) continue;
+      if (live_counts[b] < batches[b].num_rows()) {
+        if (pressure || live_counts[b] * 2 <= batches[b].num_rows()) {
+          mode[b] = 1;
+          ++sparse_count;
+        }
+      } else {
+        mode[b] = 2;
+        ++dense_charged_count;
+      }
+    }
+    if (sparse_count == 0 && dense_charged_count < 16) return;
+
+    uint64_t sparse_live_bytes = 0, dense_live_bytes = 0;
+    for (const auto& entry : heap) {
+      if (mode[entry.batch] == 0) continue;
+      const auto rb = SortRowBytes(plan.schema, batches[entry.batch], entry.row);
+      live_bytes[entry.batch] += rb;
+      if (mode[entry.batch] == 1) sparse_live_bytes += rb;
+      else dense_live_bytes += rb;
+    }
+
+    const uint64_t avail = headroom();
+    const bool coalesce_dense = dense_charged_count >= 16 &&
+        dense_live_bytes <= std::min<uint64_t>(256 << 10, avail / 4);
+    if (!coalesce_dense) {
+      for (uint32_t b = 0; b < kept; ++b) {
+        if (mode[b] == 2) mode[b] = 0;
+      }
+      dense_charged_count = 0;
+      dense_live_bytes = 0;
+    }
+    const uint32_t target_count = sparse_count + dense_charged_count;
+    const uint64_t target_bytes = sparse_live_bytes + dense_live_bytes;
+    if (target_count == 0) return;
+
+    // 3a. Fast path when the combined copy fits comfortably in headroom.
+    if (target_count >= 2 && target_bytes <= avail / 4) {
+      std::pmr::vector<SortRow> rows(resource.get());
+      std::pmr::vector<uint32_t> heap_indices(resource.get());
+      rows.reserve(heap.size());
+      heap_indices.reserve(heap.size());
+      for (uint32_t hi = 0; hi < heap.size(); ++hi) {
+        if (mode[heap[hi].batch] != 0) {
+          rows.push_back({heap[hi].batch, heap[hi].row});
+          heap_indices.push_back(hi);
+        }
+      }
+      try {
+        auto compacted = MaterializeRows(budget, resource.get(), plan.schema, batches, rows);
+        std::pmr::vector<uint32_t> new_id(kept, UINT32_MAX, resource.get());
+        uint32_t next_id = 0;
+        for (uint32_t b = 0; b < kept; ++b) {
+          if (mode[b] != 0) continue;
+          new_id[b] = next_id;
+          if (next_id != b) batches[next_id] = std::move(batches[b]);
+          ++next_id;
+        }
+        batches.erase(batches.begin() + next_id, batches.end());
+        const uint32_t comp_id = static_cast<uint32_t>(batches.size());
+        batches.push_back(std::move(compacted));
+        for (auto& entry : heap) {
+          if (mode[entry.batch] == 0) entry.batch = new_id[entry.batch];
+        }
+        for (uint32_t i = 0; i < heap_indices.size(); ++i) {
+          auto& entry = heap[heap_indices[i]];
+          entry.batch = comp_id;
+          entry.row = i;
+        }
+        return;
+      } catch (const EngineError& error) {
+        if (error.code() != ErrorCode::ResourceLimit) throw;
+      }
+    }
+
+    // 3b. Tight-headroom / wide-row path: compact sparse charged batches one
+    //     at a time (smallest live footprint first) so each old batch is
+    //     released before the next temporary copy is allocated.
+    if (sparse_count == 0) return;
+    std::pmr::vector<uint32_t> order(resource.get());
+    order.reserve(sparse_count);
+    for (uint32_t b = 0; b < kept; ++b) {
+      if (mode[b] == 1) order.push_back(b);
+    }
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+      return live_bytes[a] < live_bytes[b];
+    });
+    std::pmr::vector<SortRow> rows(resource.get());
+    std::pmr::vector<uint32_t> heap_indices(resource.get());
+    for (const uint32_t b : order) {
+      const uint64_t cur_avail = headroom();
+      if (live_bytes[b] >= cur_avail || cur_avail - live_bytes[b] < 4096) continue;
+      rows.clear();
+      heap_indices.clear();
+      rows.reserve(live_counts[b]);
+      heap_indices.reserve(live_counts[b]);
+      for (uint32_t hi = 0; hi < heap.size(); ++hi) {
+        if (heap[hi].batch == b) {
+          rows.push_back({b, heap[hi].row});
+          heap_indices.push_back(hi);
+        }
+      }
+      try {
+        auto compacted = MaterializeRows(budget, resource.get(), plan.schema, batches, rows);
+        batches[b] = std::move(compacted);
+        for (uint32_t i = 0; i < heap_indices.size(); ++i) {
+          heap[heap_indices[i]].row = i;
+        }
+      } catch (const EngineError& error) {
+        if (error.code() != ErrorCode::ResourceLimit) throw;
+      }
+    }
+  }
+
+  // Returns true when pending batch is completely consumed.
+  bool Step(const BoundPlan& plan, const std::shared_ptr<QueryBudget>& budget, uint64_t limit) {
+    const auto& batch = *pending;
+    const auto rows = batch.num_rows();
+    const auto end = next_row + std::min<uint64_t>(rows - next_row, RowOrder::run_rows);
+    const auto columns = Columns(batch);
+    const auto before = [&](const HeapEntry& a, const HeapEntry& b) {
+      return BeforeRows(plan, Columns(batches[a.batch]), a.row,
+                        Columns(batches[b.batch]), b.row, a.ordinal < b.ordinal);
+    };
+    auto ensure_batch = [&]() -> uint32_t {
+      if (pending_batch_id == UINT32_MAX) {
+        pending_batch_id = static_cast<uint32_t>(batches.size());
+        batches.push_back(batch);
+        ++batches_since_compact;
+      }
+      return pending_batch_id;
+    };
+    uint64_t row = next_row;
+    while (row < end && heap.size() < limit) {
+      const uint32_t bid = ensure_batch();
+      heap.push_back({bid, static_cast<uint32_t>(row), pending_ordinal + row});
+      ++row;
+      std::push_heap(heap.begin(), heap.end(), before);
+    }
+    auto replace = [&] {
+      const uint32_t bid = ensure_batch();
+      std::pop_heap(heap.begin(), heap.end(), before);
+      heap.back() = {bid, static_cast<uint32_t>(row), pending_ordinal + row};
+      ++row;
+      std::push_heap(heap.begin(), heap.end(), before);
+    };
+    if (row < end) {
+      const auto& key = plan.order.front();
+      const auto type = plan.schema.fields[key.column].type;
+      if (type != Type::Boolean && !type.is_floating() && !type.has_byte_offsets()) {
+        const auto& incoming = columns[key.column];
+        const bool single_key = plan.order.size() == 1;
+        auto screen = [&]<class Lane>() {
+          const auto* data = incoming.values.data();
+          const auto* valid = incoming.validity.size() ?
+              reinterpret_cast<const uint8_t*>(incoming.validity.data()) : nullptr;
+          while (row < end) {
+            const auto worst = heap.front();
+            const auto cutoff_cols = Columns(batches[worst.batch]);
+            const auto& cutoff = cutoff_cols[key.column];
+            const bool has_cutoff = Valid(cutoff, worst.row);
+            const auto threshold = has_cutoff ? Value(type, cutoff, worst.row) : 0;
+            const bool earlier = pending_ordinal + row < worst.ordinal;
+            if (single_key) {
+              for (; row < end; ++row) {
+                const bool present = !valid || bits::GetBit(valid, incoming.offset + row);
+                if (present != has_cutoff) {
+                  if (key.nulls_first != present) break;
+                } else if (present) {
+                  Lane value;
+                  std::memcpy(&value, data + (incoming.offset + row) * sizeof(Lane), sizeof(value));
+                  if (key.descending ? (value > threshold || (earlier && value == threshold))
+                                     : (value < threshold || (earlier && value == threshold))) break;
+                } else if (earlier) {
+                  break;
+                }
+              }
+            } else {
+              for (; row < end; ++row) {
+                const bool present = !valid || bits::GetBit(valid, incoming.offset + row);
+                if (present != has_cutoff) {
+                  if (key.nulls_first != present) break;
+                } else if (present) {
+                  Lane value;
+                  std::memcpy(&value, data + (incoming.offset + row) * sizeof(Lane), sizeof(value));
+                  if (key.descending ? (value >= threshold) : (value <= threshold)) {
+                    if (value != threshold || BeforeRows(plan, columns, row, cutoff_cols, worst.row, earlier)) break;
+                  }
+                } else if (BeforeRows(plan, columns, row, cutoff_cols, worst.row, earlier)) {
+                  break;
+                }
+              }
+            }
+            if (row < end) replace();
+          }
+        };
+        if (type == Type::Int8) screen.template operator()<int8_t>();
+        else if (type == Type::Int16) screen.template operator()<int16_t>();
+        else if (type == Type::UInt8) screen.template operator()<uint8_t>();
+        else if (type == Type::UInt16) screen.template operator()<uint16_t>();
+        else if (type == Type::UInt32) screen.template operator()<uint32_t>();
+        else if (type == Type::UInt64) screen.template operator()<uint64_t>();
+        else if (type == Type::Int32 || type == Type::Date32 || type.id() == TypeId::kTime32 || incoming.value_width == 4)
+          screen.template operator()<int32_t>();
+        else if (type == Type::Int64 || type == Type::Date64() || type.id() == TypeId::Timestamp || type.id() == TypeId::kTime64 || incoming.value_width == 8)
+          screen.template operator()<int64_t>();
+        else screen.template operator()<Int128>();
+      } else {
+        while (row < end) {
+          const auto worst = heap.front();
+          const auto cutoff = Columns(batches[worst.batch]);
+          const bool earlier = pending_ordinal + row < worst.ordinal;
+          while (row < end && !BeforeRows(plan, columns, row, cutoff, worst.row, earlier)) ++row;
+          if (row < end) replace();
+        }
+      }
+    }
+    next_row = end;
+    if (end < rows) return false;
+    pending.reset();
+    next_row = 0;
+    pending_batch_id = UINT32_MAX;
+    const auto& state = *budget->state();
+    const bool pressure = batches_since_compact >= 1 &&
+        state.used.load(std::memory_order_relaxed) >= state.limit / 3;
+    if (batches_since_compact >= 16 || pressure) Compact(plan, budget);
+    return true;
+  }
+};
+
+class ParallelTopKState {
+ public:
+  ParallelTopKState(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
+      std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
+      std::shared_ptr<OutputState> output, bool collect, std::size_t workers)
+      : resource_(std::move(resource)), budget_(std::move(budget)), input_(std::move(input)),
+        plan_(std::move(plan)), output_(std::move(output)), collect_(collect),
+        unordered_input_(input_->channel && !input_->channel->ordered_output),
+        limit_(*plan_->row_limit), position_(plan_->row_offset),
+        active_workers_(workers),
+        locals_(resource_.get()),
+        merge_src_bids_(resource_.get()),
+        collected_resource_(std::make_shared<BudgetResource>(budget_)),
+        collected_(collected_resource_.get()) {
+    if (!input_->channel) throw EngineError(ErrorCode::Internal, "sort requires a stage channel");
+    locals_.reserve(workers);
+    for (size_t i = 0; i < workers; ++i)
+      locals_.emplace_back(std::make_shared<BudgetResource>(budget_));
+  }
+
+  InvokeResult Invoke(QueryState& query, std::size_t index) {
+    if (query.IsTerminal()) return InvokeResult::Cancelled;
+    if (output_->stopped) return InvokeResult::Finished;
+    if (index >= locals_.size()) {
+      return output_->finished.load(std::memory_order_acquire) ? InvokeResult::Finished : InvokeResult::Waiting;
+    }
+
+    auto phase = phase_.load(std::memory_order_acquire);
+    if (phase == Phase::Accumulate) {
+      auto& local = locals_[index];
+      if (!local.pending) {
+        if (index >= active_workers_.load(std::memory_order_acquire)) {
+          return InvokeResult::Waiting;
+        }
+        // Lock-free fast path when channel has no batch and is not finished yet.
+        auto& source = *input_->channel;
+        if (!source.has_batch.load(std::memory_order_acquire) &&
+            !source.finished.load(std::memory_order_acquire)) {
+          return InvokeResult::Waiting;
+        }
+        std::optional<Batch> batch;
+        uint64_t batch_ordinal = 0;
+        bool wake_producer = false, wake_merge = false, eof = false, paused = false;
+        {
+          std::lock_guard state_lock(state_mutex_);
+          phase = phase_.load(std::memory_order_relaxed);
+          if (phase == Phase::Accumulate) {
+            const auto& st = *budget_->state();
+            if (!folding_ && active_workers_.load(std::memory_order_relaxed) > 1 &&
+                st.used.load(std::memory_order_relaxed) >= st.limit / 3) {
+              folding_ = true;
+              if (in_flight_ == 0) {
+                phase_.store(Phase::Fold, std::memory_order_release);
+                phase = Phase::Fold;
+                wake_merge = true;
+              }
+            }
+            if (phase == Phase::Accumulate &&
+                (folding_ || index >= active_workers_.load(std::memory_order_relaxed))) {
+              paused = true;
+            } else if (phase == Phase::Accumulate) {
+              {
+                std::lock_guard source_lock(source.mutex);
+                batch = source.TakeBatch(&wake_producer, &batch_ordinal);
+                if (batch) {
+                  if (output_->op) output_->op->Input(batch->num_rows());
+                  if (!unordered_input_) {
+                    batch_ordinal = next_row_ordinal_;
+                    next_row_ordinal_ += batch->num_rows();
+                  }
+                } else {
+                  eof = source.finished;
+                }
+              }
+              if (batch && batch->num_rows()) {
+                ++in_flight_;
+              } else if (eof) {
+                input_eof_ = true;
+                if (in_flight_ == 0) {
+                  phase_.store(Phase::Merge, std::memory_order_release);
+                  phase = Phase::Merge;
+                  wake_merge = true;
+                }
+              }
+            }
+          }
+        }
+        if (wake_producer || wake_merge) query.Wake();
+        if (paused) return InvokeResult::Waiting;
+        if (phase != Phase::Accumulate) {
+          if (index != 0) return InvokeResult::Waiting;
+        } else if (batch) {
+          if (batch->num_rows() == 0) return InvokeResult::Ready;
+          local.pending.emplace(std::move(*batch));
+          local.pending_ordinal = batch_ordinal;
+          local.next_row = 0;
+          local.pending_batch_id = UINT32_MAX;
+        } else {
+          return InvokeResult::Waiting;
+        }
+      }
+      if (phase == Phase::Accumulate) {
+        bool completed = false;
+        struct InFlightGuard {
+          ParallelTopKState& self;
+          bool active = true;
+          ~InFlightGuard() {
+            if (!active) return;
+            std::lock_guard lock(self.state_mutex_);
+            if (self.in_flight_) --self.in_flight_;
+          }
+        } guard{*this};
+        {
+          ProfileScope scope(output_->op);
+          completed = local.Step(*plan_, budget_, limit_);
+        }
+        if (!completed) {
+          guard.active = false;
+          return InvokeResult::Ready;
+        }
+        bool wake_merge = false, paused = false;
+        const auto& st = *budget_->state();
+        const bool pressure = st.used.load(std::memory_order_relaxed) >= st.limit / 3;
+        {
+          std::lock_guard state_lock(state_mutex_);
+          guard.active = false;
+          --in_flight_;
+          if (pressure && !folding_ && active_workers_.load(std::memory_order_relaxed) > 1) {
+            folding_ = true;
+          }
+          if (in_flight_ == 0) {
+            if (input_eof_) {
+              phase_.store(Phase::Merge, std::memory_order_release);
+              phase = Phase::Merge;
+              wake_merge = true;
+            } else if (folding_) {
+              phase_.store(Phase::Fold, std::memory_order_release);
+              phase = Phase::Fold;
+              wake_merge = true;
+            }
+          } else if (folding_) {
+            paused = true;
+          }
+        }
+        if (wake_merge) query.Wake();
+        if (phase != Phase::Accumulate) return index == 0 ? InvokeResult::Ready : InvokeResult::Waiting;
+        return paused ? InvokeResult::Waiting : InvokeResult::Ready;
+      }
+    }
+
+    if (index != 0) {
+      return output_->finished.load(std::memory_order_acquire) ? InvokeResult::Finished : InvokeResult::Waiting;
+    }
+
+    if (phase == Phase::Fold) {
+      ProfileScope scope(output_->op, "TopK.Merge");
+      if (!merge_started_) {
+        merge_started_ = true;
+        merge_target_ = 0;
+        merge_idx_ = 1;
+        merge_pos_ = 0;
+        merge_src_bids_.clear();
+      }
+      if (StepMerge(active_workers_.load(std::memory_order_relaxed))) {
+        auto& dst = locals_[0];
+        if (dst.batches_since_compact >= 1) dst.Compact(*plan_, budget_);
+        merge_started_ = false;
+        merge_idx_ = 0;
+        merge_pos_ = 0;
+        merge_src_bids_.clear();
+        {
+          std::lock_guard state_lock(state_mutex_);
+          active_workers_.store(1, std::memory_order_release);
+          folding_ = false;
+          phase_.store(input_eof_ ? Phase::Merge : Phase::Accumulate, std::memory_order_release);
+        }
+      }
+      return InvokeResult::Ready;
+    }
+
+    if (phase == Phase::Merge) {
+      ProfileScope scope(output_->op, "TopK.Merge");
+      if (!merge_started_) {
+        merge_started_ = true;
+        merge_pos_ = 0;
+        merge_src_bids_.clear();
+        // Adopt the first non-empty local heap in place (same BudgetResource, zero copy).
+        while (merge_idx_ < locals_.size() && locals_[merge_idx_].heap.empty()) {
+          locals_[merge_idx_].Reset();
+          ++merge_idx_;
+        }
+        merge_target_ = merge_idx_;
+        if (merge_idx_ < locals_.size()) ++merge_idx_;
+      }
+      if (StepMerge(locals_.size())) {
+        merge_src_bids_.clear();
+        std::pmr::vector<uint32_t>(resource_.get()).swap(merge_src_bids_);
+        heap_size_ = merge_target_ < locals_.size() ? locals_[merge_target_].heap.size() : 0;
+        phase_.store(Phase::Order, std::memory_order_release);
+      }
+      return InvokeResult::Ready;
+    }
+
+    if (phase == Phase::Order) {
+      ProfileScope scope(output_->op, "TopK.Order");
+      if (merge_target_ < locals_.size()) {
+        auto& dst = locals_[merge_target_];
+        const auto before = [&](const HeapEntry& a, const HeapEntry& b) {
+          return BeforeRows(*plan_, Columns(dst.batches[a.batch]), a.row,
+                            Columns(dst.batches[b.batch]), b.row, a.ordinal < b.ordinal);
+        };
+        const size_t stop = heap_size_ - std::min(heap_size_, RowOrder::run_rows);
+        while (heap_size_ > stop) {
+          std::pop_heap(dst.heap.begin(), dst.heap.begin() + heap_size_, before);
+          --heap_size_;
+        }
+      }
+      if (heap_size_ == 0) phase_.store(Phase::Emit, std::memory_order_release);
+      return InvokeResult::Ready;
+    }
+
+    {
+      std::lock_guard lock(output_->mutex);
+      if (output_->failed) return InvokeResult::Cancelled;
+      if (output_->batch) return output_->BlockProducer();
+    }
+    ProfileScope publish(output_->op);
+    const size_t output_rows = merge_target_ < locals_.size()
+        ? std::min<uint64_t>(limit_, locals_[merge_target_].heap.size()) : 0;
+    if (position_ < output_rows) {
+      auto& dst = locals_[merge_target_];
+      const auto count = std::min<size_t>(emit_chunk_rows_, output_rows - position_);
+      std::pmr::vector<SortRow> rows(resource_.get());
+      rows.reserve(count);
+      for (size_t i = 0; i < count; ++i) {
+        const auto& e = dst.heap[position_ + i];
+        rows.push_back({e.batch, e.row});
+      }
+      std::optional<Batch> batch;
+      try {
+        batch.emplace(MaterializeRows(budget_, resource_.get(), plan_->schema, dst.batches, rows));
+      } catch (const EngineError& error) {
+        if (collect_ || count == 1 || error.code() != ErrorCode::ResourceLimit) throw;
+        emit_chunk_rows_ = count / 2;
+        return InvokeResult::Ready;
+      }
+      position_ += count;
+      std::lock_guard lock(output_->mutex);
+      if (output_->failed) return InvokeResult::Cancelled;
+      output_->CountOutput(batch->num_rows());
+      if (collect_) collected_.push_back(std::move(*batch));
+      else output_->batch.emplace(std::move(*batch));
+      output_->Notify();
+      return InvokeResult::Ready;
+    }
+    for (auto& local : locals_) local.Reset();
+    if (query.IsTerminal()) return InvokeResult::Cancelled;
+    if (collect_) {
+      if (published_) return InvokeResult::Waiting;
+      auto table = MakeTable(plan_->schema, collected_resource_, std::move(collected_));
+      std::lock_guard lock(output_->mutex);
+      if (output_->failed) return InvokeResult::Cancelled;
+      output_->table.emplace(std::move(table));
+      published_ = true;
+      output_->Notify();
+      return InvokeResult::Waiting;
+    }
+    {
+      std::lock_guard lock(output_->mutex);
+      if (output_->failed) return InvokeResult::Cancelled;
+      output_->finished = true;
+      output_->Notify();
+    }
+    query.Wake();
+    return InvokeResult::Finished;
+  }
+
+ private:
+  bool StepMerge(size_t merge_end) {
+    while (merge_idx_ < merge_end && locals_[merge_idx_].heap.empty()) {
+      locals_[merge_idx_].Reset();
+      ++merge_idx_;
+    }
+    if (merge_idx_ >= merge_end) return true;
+    auto& dst = locals_[merge_target_];
+    auto& src = locals_[merge_idx_];
+    if (merge_pos_ == 0) {
+      merge_src_bids_.assign(src.batches.size(), UINT32_MAX);
+    }
+    const auto before = [&](const HeapEntry& a, const HeapEntry& b) {
+      return BeforeRows(*plan_, Columns(dst.batches[a.batch]), a.row,
+                        Columns(dst.batches[b.batch]), b.row, a.ordinal < b.ordinal);
+    };
+    auto ensure_src_batch = [&](uint32_t src_batch_id) -> uint32_t {
+      auto& mapped = merge_src_bids_[src_batch_id];
+      if (mapped == UINT32_MAX) {
+        mapped = static_cast<uint32_t>(dst.batches.size());
+        dst.batches.push_back(src.batches[src_batch_id]);
+        ++dst.batches_since_compact;
+      }
+      return mapped;
+    };
+    const auto end = std::min<size_t>(src.heap.size(), merge_pos_ + RowOrder::run_rows);
+    const auto& key0 = plan_->order.front();
+    const auto type0 = plan_->schema.fields[key0.column].type;
+    const bool fast_key0 = type0 != Type::Boolean && !type0.is_floating() && !type0.has_byte_offsets();
+    for (; merge_pos_ < end; ++merge_pos_) {
+      const auto& cand = src.heap[merge_pos_];
+      const auto src_cols = Columns(src.batches[cand.batch]);
+      if (dst.heap.size() < limit_) {
+        const uint32_t bid = ensure_src_batch(cand.batch);
+        dst.heap.push_back({bid, cand.row, cand.ordinal});
+        std::push_heap(dst.heap.begin(), dst.heap.end(), before);
+      } else {
+        const auto& worst = dst.heap.front();
+        const auto worst_cols = Columns(dst.batches[worst.batch]);
+        if (fast_key0) {
+          const auto& src_k0 = src_cols[key0.column];
+          const bool c_valid = Valid(src_k0, cand.row);
+          const bool w_valid = Valid(worst_cols[key0.column], worst.row);
+          if (c_valid != w_valid) {
+            if (key0.nulls_first == c_valid) continue;
+          } else if (c_valid) {
+            const auto cv = Value(type0, src_k0, cand.row);
+            const auto wv = Value(type0, worst_cols[key0.column], worst.row);
+            if (key0.descending ? (cv < wv) : (cv > wv)) continue;
+            if (cv == wv && !BeforeRows(*plan_, src_cols, cand.row, worst_cols, worst.row,
+                                        cand.ordinal < worst.ordinal)) continue;
+          } else if (!BeforeRows(*plan_, src_cols, cand.row, worst_cols, worst.row,
+                                 cand.ordinal < worst.ordinal)) {
+            continue;
+          }
+        } else if (!BeforeRows(*plan_, src_cols, cand.row, worst_cols, worst.row,
+                               cand.ordinal < worst.ordinal)) {
+          continue;
+        }
+        const uint32_t bid = ensure_src_batch(cand.batch);
+        std::pop_heap(dst.heap.begin(), dst.heap.end(), before);
+        dst.heap.back() = {bid, cand.row, cand.ordinal};
+        std::push_heap(dst.heap.begin(), dst.heap.end(), before);
+      }
+    }
+    if (merge_pos_ == src.heap.size()) {
+      src.Reset();
+      ++merge_idx_;
+      merge_pos_ = 0;
+      merge_src_bids_.clear();
+      const auto& st = *budget_->state();
+      const bool pressure = st.used.load(std::memory_order_relaxed) >= st.limit / 3;
+      if (dst.batches_since_compact >= 16 || (dst.batches_since_compact >= 1 && pressure)) {
+        dst.Compact(*plan_, budget_);
+      }
+    }
+    return false;
+  }
+
+  enum class Phase : uint8_t { Accumulate, Fold, Merge, Order, Emit };
+  std::shared_ptr<BudgetResource> resource_;
+  std::shared_ptr<QueryBudget> budget_;
+  std::shared_ptr<Input> input_;
+  std::shared_ptr<const BoundPlan> plan_;
+  std::shared_ptr<OutputState> output_;
+  bool collect_, unordered_input_, published_ = false;
+  uint64_t limit_;
+  size_t position_ = 0, heap_size_ = 0, emit_chunk_rows_ = 32768;
+  std::mutex state_mutex_;
+  std::atomic<Phase> phase_{Phase::Accumulate};
+  std::atomic<size_t> active_workers_{1};
+  size_t in_flight_ = 0;
+  bool input_eof_ = false, folding_ = false;
+  uint64_t next_row_ordinal_ = 0;
+  std::pmr::vector<LocalTopKHeap> locals_;
+  bool merge_started_ = false;
+  size_t merge_target_ = 0, merge_idx_ = 0, merge_pos_ = 0;
+  std::pmr::vector<uint32_t> merge_src_bids_;
+  std::shared_ptr<BudgetResource> collected_resource_;
+  std::pmr::vector<Batch> collected_;
+};
 }  // namespace
 
+Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
+                      const Schema& schema, std::span<const Batch> batches,
+                      std::span<const SortRow> rows) {
+  const auto count = rows.size();
+  std::pmr::vector<Column> columns(resource);
+  columns.reserve(schema.fields.size());
+  for (std::size_t c = 0; c < schema.fields.size(); ++c) {
+    const auto& field = schema.fields[c];
+    if (field.type.is_nested()) {
+      columns.push_back(PackCells(budget, field.type, count, [&](size_t i) {
+        const auto& row = rows[i];
+        return CellAt(field.type, Columns(batches[row.batch])[c], row.row);
+      }));
+      continue;
+    }
+    if (field.type.has_byte_offsets()) {
+      std::pmr::vector<StringColumnView> views(resource);
+      if (batches.size() <= count) {
+        views.reserve(batches.size());
+        for (const auto& batch : batches) views.emplace_back(Columns(batch)[c]);
+      }
+      columns.push_back(MakeStrings(budget, count, field.type.offset_width(), [&](size_t i) {
+        const auto& row = rows[i];
+        return views.empty() ? StringAt(Columns(batches[row.batch])[c], row.row)
+                             : views[row.batch].Get(row.row);
+      }));
+      continue;
+    }
+    const auto width = ValueBitWidth(field.type) / 8;
+    auto values = MutableBuffer::Allocate(budget, field.type == Type::Boolean ?
+        (count + 7) / 8 : CheckedSize(count, width));
+    auto* out = values.data();
+    std::memset(out, 0, values.size());
+    MutableBuffer validity;
+    if (field.nullable) {
+      validity = MutableBuffer::Allocate(budget, (count + 7) / 8);
+      std::memset(validity.data(), 0, validity.size());
+    }
+    auto* valid = validity.data();
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto& row = rows[i];
+      const auto& source = Columns(batches[row.batch])[c];
+      if (!Valid(source, row.row)) continue;
+      if (valid) valid[i / 8] |= std::byte(1 << (i % 8));
+      if (field.type == Type::Boolean) {
+        if (Value(field.type, source, row.row)) out[i / 8] |= std::byte(1 << (i % 8));
+      } else if (field.type.id() == TypeId::Decimal128 && source.value_width) {
+        const auto value = Value(field.type, source, row.row);
+        std::memcpy(out + i * 16, &value, 16);
+      } else {
+        std::memcpy(out + i * width, source.values.data() + (source.offset + row.row) * width, width);
+      }
+    }
+    columns.push_back({std::move(values).Freeze(), std::move(validity).Freeze()});
+  }
+  return MakeBatch(budget, schema, count, columns);
+}
+
 Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
-    std::shared_ptr<OutputState> output, bool collect) {
+    std::shared_ptr<OutputState> output, bool collect, std::size_t contexts) {
+  struct Lazy {
+    std::once_flag init;
+    std::shared_ptr<ParallelTopKState> parallel;
+    std::shared_ptr<SortState> serial;
+  };
   return [input = std::move(input), plan = std::move(plan), output = std::move(output), collect,
-          state = std::shared_ptr<SortState>{}](QueryState& query, std::size_t index) mutable {
-    // Only context zero accesses sort state; other contexts still run upstream work.
-    if (index) return InvokeResult::Waiting;
-    if (!state) {
+          contexts, lazy = std::make_shared<Lazy>()](QueryState& query, std::size_t index) {
+    std::call_once(lazy->init, [&] {
       ProfileScope init(output->op);
       auto resource = std::make_shared<BudgetResource>(query.budget());
-      state = std::allocate_shared<SortState>(ResourceAllocator<SortState>(resource),
-          resource, query.budget(), input, plan, output, collect);
-    }
-    return state->Invoke(query);
+      const auto limit_bytes = query.budget()->state()->limit;
+      const bool spill_enabled = resource->ledger()->spill != nullptr;
+      size_t workers = 0;
+      if (contexts > 1 && plan->row_limit && *plan->row_limit > 0 &&
+          *plan->row_limit <= kParallelTopKMaxRows &&
+          (!plan->row_offset || *plan->row_limit <= RowOrder::run_rows) && input->channel) {
+        const uint64_t k = *plan->row_limit;
+        bool fixed_only = true;
+        WorkingBound fixed_row_bound(limit_bytes);
+        for (const auto& field : plan->schema.fields) {
+          if (field.type.has_byte_offsets() || field.type.is_nested()) {
+            fixed_only = false;
+            break;
+          }
+          const uint64_t width = (ValueBitWidth(field.type) + 7) / 8 + (field.nullable ? 1 : 0);
+          fixed_row_bound.Add(k, width);
+        }
+        // When spilling is enabled, variable-width or nested rows have unknown
+        // payload sizes at plan time; preserve spill-capable serial SortState
+        // for both collect and stream.
+        if (fixed_only || !spill_enabled) {
+          WorkingBound per_worker_bound(limit_bytes);
+          if (fixed_only) {
+            // Bound each worker's compacted K-row heap, one temporary
+            // compaction copy, and heap/batch metadata.
+            per_worker_bound.Add(fixed_row_bound.bytes(), 2);
+            per_worker_bound.Add(k, 64);
+          } else {
+            per_worker_bound.Add(k, 256);
+          }
+          const uint64_t min_budget = spill_enabled ? (16U << 20) : (1U << 20);
+          if (limit_bytes >= min_budget && fixed_row_bound.bytes() < limit_bytes &&
+              per_worker_bound.bytes() > 0 && per_worker_bound.bytes() < limit_bytes) {
+            const uint64_t usable = limit_bytes / (spill_enabled ? 8 : 4);
+            const uint64_t output_reserve = fixed_only ? fixed_row_bound.bytes() : 0;
+            if (usable > output_reserve) {
+              workers = std::min<size_t>(contexts,
+                  static_cast<size_t>((usable - output_reserve) / per_worker_bound.bytes()));
+            }
+          }
+        }
+      }
+      if (workers >= 2) {
+        lazy->parallel = std::allocate_shared<ParallelTopKState>(
+            ResourceAllocator<ParallelTopKState>(resource),
+            resource, query.budget(), input, plan, output, collect, workers);
+      } else {
+        lazy->serial = std::allocate_shared<SortState>(ResourceAllocator<SortState>(resource),
+            resource, query.budget(), input, plan, output, collect);
+      }
+    });
+    if (lazy->parallel) return lazy->parallel->Invoke(query, index);
+    if (index) return InvokeResult::Waiting;
+    return lazy->serial->Invoke(query);
   };
 }
 }  // namespace quixote::detail

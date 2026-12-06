@@ -6,31 +6,62 @@ check each engine's answer against a reference result. All of the numbers below
 come from one script that you can run on your own machine. See
 [Run it yourself](#run-it-yourself).
 
-These numbers are not an official, audited TPC-H result. Read
-[How we measure](#how-we-measure) before drawing conclusions. In particular,
-Quixote and Acero run plans we wrote by hand, while DuckDB and DataFusion plan
-the SQL themselves.
+These numbers are not an official, audited TPC-H result, and they are **not a
+fair head-to-head comparison of SQL engines**. Read the caveats below before
+drawing conclusions.
+
+## Why hand-written plans are not a fair SQL benchmark
+
+Quixote and Acero run physical plans we wrote by hand
+([Quixote's plans](https://github.com/kenn-io/quixote/tree/main/benchmarks/tpch),
+[Acero's plans](https://github.com/kenn-io/quixote/blob/main/benchmarks/tpch/bench_acero.py)).
+DuckDB and DataFusion take unmodified SQL and plan every query themselves.
+
+That gives Quixote and Acero a large advantage that does not show up in the
+elapsed times:
+
+- **No planning work or planning mistakes.** A hand-written plan fixes the join
+  order, which side of each hash join is built, which columns are read, where
+  filters run, and how correlated subqueries are decorrelated. Choosing those
+  automatically from statistics is one of the hardest parts of building a query
+  engine, and one poor join-order or build-side choice can slow a query down by
+  an order of magnitude.
+- **No SQL parsing or optimization time.** DuckDB and DataFusion pay parsing
+  and optimization time inside every timed run. Quixote's hand-written plans
+  already express the physical pipeline.
+- **Quixote's own SQL frontend is much slower today.** Quixote has a
+  [SQL frontend](sql.md) that gets the right answer on all 22 TPC-H queries,
+  but at SF 100 it is still many times slower than the hand-written plans and
+  runs out of memory on several queries. That gap shows how much work remains
+  in Quixote's query planner ([help close it](contribute.md)).
+
+Treat these numbers as an **execution-engine check**, not an end-to-end SQL
+benchmark. They tell us whether Quixote's Parquet reader, filters, hash joins,
+aggregates, sorts and thread scheduler are competitive once a good plan is
+known. Including DuckDB and DataFusion alongside Acero keeps the execution
+engine honest against strong real-world systems on the same files, and gives us
+a target as we build out Quixote's SQL optimizer.
 
 <!-- SCALING -->
 
 ## 8 threads on a workstation and a laptop
 
 <div class="qx-chart" markdown>
-![TPC-H SF 100 total time at 8 threads: Quixote, DuckDB 2.0.1 and DataFusion 55.0 on Linux x86-64 and Apple M4](assets/tpch-sf100-summary-light.svg#only-light)
-![TPC-H SF 100 total time at 8 threads: Quixote, DuckDB 2.0.1 and DataFusion 55.0 on Linux x86-64 and Apple M4](assets/tpch-sf100-summary-dark.svg#only-dark)
+![TPC-H SF 100 total time at 8 threads: Quixote (hand-written plans), DuckDB 2.0.1 and DataFusion 55.0 on Linux x86-64 and Apple M4](assets/tpch-sf100-summary-light.svg#only-light)
+![TPC-H SF 100 total time at 8 threads: Quixote (hand-written plans), DuckDB 2.0.1 and DataFusion 55.0 on Linux x86-64 and Apple M4](assets/tpch-sf100-summary-dark.svg#only-dark)
 </div>
 
 Total time for all 22 queries at three data sizes, using 8 threads. These runs
 predate the Acero runner and the core-pinning suite.
 
-| Scale | Machine | Quixote | DuckDB 2.0.1 | DataFusion 55.0 | Quixote peak memory |
+| Scale | Machine | Quixote (hand-written) | DuckDB 2.0.1 (SQL) | DataFusion 55.0 (SQL) | Quixote peak memory |
 | --- | --- | ---: | ---: | ---: | ---: |
-| SF 1 | Linux workstation | **0.58 s** | 0.95 s | 1.23 s | 57 MiB |
-| SF 1 | Apple M4 laptop | **0.40 s** | 0.61 s | 0.82 s | 55 MiB |
-| SF 10 | Linux workstation | **4.63 s** | 7.74 s | 12.51 s | 178 MiB |
-| SF 10 | Apple M4 laptop | **3.97 s** | 6.02 s | 9.58 s | 170 MiB |
-| SF 100 | Linux workstation | **46.19 s** | 77.80 s | 155.68 s | 1,294 MiB |
-| SF 100 | Apple M4 laptop | **42.70 s** | 63.56 s | 133.22 s | 1,294 MiB |
+| SF 1 | Linux workstation | 0.58 s | 0.95 s | 1.23 s | 57 MiB |
+| SF 1 | Apple M4 laptop | 0.40 s | 0.61 s | 0.82 s | 55 MiB |
+| SF 10 | Linux workstation | 4.63 s | 7.74 s | 12.51 s | 178 MiB |
+| SF 10 | Apple M4 laptop | 3.97 s | 6.02 s | 9.58 s | 170 MiB |
+| SF 100 | Linux workstation | 46.19 s | 77.80 s | 155.68 s | 1,294 MiB |
+| SF 100 | Apple M4 laptop | 42.70 s | 63.56 s | 133.22 s | 1,294 MiB |
 
 Peak memory is the most working memory that any one query used.
 
@@ -51,16 +82,10 @@ and ends when the full result is an Arrow table in Python. For DuckDB and
 DataFusion this includes parsing and optimizing the SQL. We report the median
 of the timed runs: 3 runs at SF 100, 5 at SF 1 and SF 10.
 
-**Who chooses the plan.** Quixote and Acero have no SQL frontend, so we wrote
-each query as a physical plan:
-[Quixote's plans](https://github.com/kenn-io/quixote/tree/main/benchmarks/tpch) and
-[Acero's plans](https://github.com/kenn-io/quixote/blob/main/benchmarks/tpch/bench_acero.py).
-A hand-written plan fixes the join order and which side of each join is
-hashed. DuckDB and DataFusion have to find those choices with their optimizers,
-so this is not a like-for-like test of SQL engines. Acero's plans follow
-Quixote's join order where Acero supports it. Acero has no cross join, so for
-Q11, Q15 and Q22 its runner executes one plan to get a single value and passes
-that value into the next plan. Both steps are timed.
+**Plan details for Acero.** Acero's hand-written plans follow Quixote's join
+order where Acero supports it. Acero has no cross join, so for Q11, Q15 and Q22
+its runner executes one plan to get a single value and passes that value into
+the next plan. Both steps are timed.
 
 **Threads and cores.** In the scaling runs, "N cores" means each engine was
 told to use N threads and the whole process was bound to N physical cores on
@@ -74,9 +99,9 @@ thread count without binding to cores.
 | Arrow Acero (PyArrow 26.0.0) | CPU pool of N threads; I/O pool left at 8 threads |
 | DataFusion 55.0.0 | `target_partitions=N`, `TOKIO_WORKER_THREADS=N` |
 
-**What we don't measure.** Cold-cache reads, concurrent queries and workloads
-that spill to disk. Quixote ran with a 16 GiB memory limit and an 8 GiB
-per-query budget at SF 100, and no query spilled.
+**What we don't measure.** We do not measure cold-cache reads, concurrent
+queries or workloads that spill to disk. Quixote ran with a 16 GiB memory limit
+and an 8 GiB per-query budget at SF 100, and no query spilled.
 
 ### Hardware
 
@@ -114,8 +139,8 @@ of physical cores. At the end it prints a table like this one and saves it as
 ```
 
 Run it again to pick up where it stopped. Finished data and runs are kept.
-Start with `--scale 1`, which takes a few minutes. SF 10 needs about 3 GB of
-disk. SF 100 needs about 60 GB while the data is generated, and a full sweep
+Start with `--scale 1`, which takes a few minutes. SF 10 needs about 3 GiB of
+disk. SF 100 needs about 60 GiB while the data is generated, and a full sweep
 of four engines down to one core takes several hours. Use `--threads 8` to run
 a single thread count and `--engines quixote,duckdb` to run fewer engines.
 

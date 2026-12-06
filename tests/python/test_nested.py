@@ -417,17 +417,19 @@ def test_window_on_empty_nested_stream():
 
 
 def test_nested_schema_metadata_is_accounted_until_release():
-    def retained_bytes(name):
+    def retained_bytes(name, *, profile=False):
         data = pa.record_batch({"x": pa.array([{name: 1}], pa.struct([(name, pa.int64())]))})
         with qe.Runtime() as rt, qe.Session(rt) as s:
             baseline = rt.stats()["metadata_logical_bytes"]
-            result = s.from_arrow(data).collect()
+            result = s.from_arrow(data).collect(profile=profile)
             retained = rt.stats()["metadata_logical_bytes"]
-        del result
+            del result
+            assert rt.stats()["metadata_logical_bytes"] == baseline
         assert rt.stats()["metadata_logical_bytes"] == baseline
         return retained - baseline
 
     assert retained_bytes("v" * 257) >= retained_bytes("v") + 256
+    assert retained_bytes("v" * 257, profile=True) >= retained_bytes("v", profile=True) + 256
 
 
 @pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
@@ -492,7 +494,7 @@ def test_grouped_count_distinct_inside_struct():
 
 
 def test_stream_nested_batch_validation_scales_with_visible_rows():
-    from time import process_time
+    from time import perf_counter
 
     # Both sources emit the same rows. One has shared child buffers spanning 64 output slices.
     def record(n):
@@ -506,15 +508,15 @@ def test_stream_nested_batch_validation_scales_with_visible_rows():
     with qe.Runtime(cpu_threads=1, io_threads=1) as rt, qe.Session(rt) as s:
         def read(batches):
             reader = pa.RecordBatchReader.from_batches(large.schema, batches)
-            start = process_time()
+            start = perf_counter()
             with s.from_arrow(reader).stream() as stream:
                 counts = [batch.num_rows for batch in stream]
-            elapsed = process_time() - start
+            elapsed = perf_counter() - start
             assert sum(counts) == block * slices and len(counts) >= slices
             return elapsed
 
-        split_time = min(read([small] * slices) for _ in range(2))
-        shared_time = min(read([large]) for _ in range(2))
+        split_time = min(read([small] * slices) for _ in range(3))
+        shared_time = min(read([large]) for _ in range(3))
         assert shared_time < split_time * 5, (shared_time, split_time)
 
 

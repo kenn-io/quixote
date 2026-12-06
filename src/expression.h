@@ -72,6 +72,17 @@ void VisitColumnRefs(const BoundExpr& expr, const Visit& visit) {
   if (expr.otherwise) VisitColumnRefs(*expr.otherwise, visit);
   for (const auto& field : expr.fields) VisitColumnRefs(*field, visit);
 }
+template <typename Map>
+std::shared_ptr<const BoundExpr> RemapColumns(const std::shared_ptr<const BoundExpr>& expr, const Map& map) {
+  if (!expr) return {};
+  auto copy = std::make_shared<BoundExpr>(*expr);
+  if (expr->op == Op::Column) copy->column = map(expr->column);
+  copy->left = RemapColumns(expr->left, map);
+  copy->right = RemapColumns(expr->right, map);
+  copy->otherwise = RemapColumns(expr->otherwise, map);
+  for (auto& field : copy->fields) field = RemapColumns(field, map);
+  return copy;
+}
 inline Int128 LiteralNumber(const BoundExpr& literal) {
   if (literal.type.id() == TypeId::Decimal128) return literal.decimal;
   if (literal.type == Type::UInt64) return static_cast<uint64_t>(literal.value);
@@ -92,6 +103,8 @@ struct BoundPlan {
   struct OrderKey { std::size_t column; bool descending, nulls_first; };
   std::vector<OrderKey> order;
   std::shared_ptr<const WindowPlan> window;
+  // Append a trailing UInt64 source-position column to each projected scan batch.
+  bool emit_row_position = false;
 };
 BoundPlan BindInput(const Schema& schema);
 BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate);
@@ -108,6 +121,8 @@ struct ScanProjection {
   bool filtering;
   std::vector<std::size_t> filters, outputs;
   bool preserve_storage = false;
+  // Require exact source row positions in ScanResult::ordinal + selection.
+  bool require_positions = false;
   std::span<const std::shared_ptr<const BoundExpr>> predicates{};
 };
 // Predicates and values are remapped to their respective input column lists.

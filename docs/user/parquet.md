@@ -17,8 +17,12 @@ those fields in that order. Include fields used by filters as well as outputs.
 Omit `columns` to select every field. Use `columns=[]` to count rows without
 reading value columns.
 
-Pass a nonempty iterable of paths to scan several files in the order given.
-Each path can be a string or a path object such as `pathlib.Path`.
+Pass a single file, a directory of `.parquet` files, a glob pattern (`*`, `?`,
+`[...]`, `**`), or a nonempty iterable of them to scan several files in order.
+Glob matches and directory entries are sorted by path. Each path can be a string
+or a path object such as `pathlib.Path`. You can also query files and globs
+directly from [SQL](sql.md#query-parquet-files) with `FROM 'data/*.parquet'` or
+`read_parquet(...)`.
 Quixote reads each footer when you build the query and schedules row groups
 across files when you run it. Selected fields must have the same names and
 types. If any file allows nulls in a field, the result allows nulls there.

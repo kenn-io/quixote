@@ -12,6 +12,7 @@
 #include "runtime_factory.h"
 #include "controlled_source.h"
 #include "runtime.h"
+#include "profile.h"
 #include "quixote/error.h"
 #ifdef QUIXOTE_TEST_TBB
 #include <oneapi/tbb/global_control.h>
@@ -1107,6 +1108,79 @@ void ConcurrentWakeAndDirectHandoffStress() {
   CHECK(runtime->stats().working_live_bytes == 0);
 }
 
+void CompletedQueryReleasesMetadataBeforeWaitReturns() {
+  auto runtime = MakeTestRuntime({1, 1, 2 * MiB});
+  const auto runtime_baseline = runtime->stats().metadata_logical_bytes;
+  {
+    Session session(runtime, MiB);
+    const auto session_baseline = runtime->stats().metadata_logical_bytes;
+    CHECK(session_baseline > runtime_baseline);
+
+    // Active query accounts for its QueryState metadata, and releases it before Wait returns.
+    std::latch entered(1), release(1);
+    auto active = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+      entered.count_down();
+      release.wait();
+      return InvokeResult::Finished;
+    });
+    entered.wait();
+    CHECK(runtime->stats().metadata_logical_bytes > session_baseline);
+    release.count_down();
+    active->Wait();
+    CHECK(runtime->stats().metadata_logical_bytes == session_baseline);
+    active.reset();
+    CHECK(runtime->stats().metadata_logical_bytes == session_baseline);
+
+    // Queries spanning extra_io_words_ (> 64 contexts) also release resized metadata before Wait returns
+    // while keeping HasOutstandingIO safe across concurrent cleanup.
+    for (int i = 0; i < 16; ++i) {
+      std::atomic<bool> done{false};
+      auto wide = RuntimeAccess::Start(session, [](QueryState&, std::size_t) {
+        return InvokeResult::Finished;
+      }, {}, {}, 65);
+      std::jthread reader([&] {
+        while (!done.load(std::memory_order_acquire)) (void)wide->HasOutstandingIO(64);
+      });
+      wide->Wait();
+      done.store(true, std::memory_order_release);
+      reader.join();
+      CHECK(!wide->HasOutstandingIO(64));
+      CHECK(runtime->stats().metadata_logical_bytes == session_baseline);
+    }
+
+    // Admission failures finalize and release query metadata before Wait throws.
+    auto rejected = RuntimeAccess::Start(session, [](QueryState&, std::size_t) {
+      return InvokeResult::Finished;
+    }, 4 * MiB);
+    CHECK(Failed(rejected, ErrorCode::ResourceLimit));
+    CHECK(runtime->stats().metadata_logical_bytes == session_baseline);
+
+    // Profiled queries release the runtime's profiler reference before Wait returns.
+    auto binding = RuntimeAccess::Bind(session);
+    {
+      auto profiler = std::make_shared<QueryProfiler>(RuntimeAccess::Ledger(binding), 1, 1);
+      auto profiled = RuntimeAccess::Start(binding, [](QueryState&, std::size_t) {
+        return InvokeResult::Finished;
+      }, {}, {}, 1, {}, false, profiler);
+      profiled->Wait();
+      auto snapshot = profiler->TakeSnapshot();
+      profiler.reset();
+      snapshot.reset();
+      CHECK(runtime->stats().metadata_logical_bytes == session_baseline);
+    }
+
+    // Repeat tight completions to exercise immediate post-Wait stats checks against worker unwind.
+    for (int i = 0; i < 64; ++i) {
+      auto quick = RuntimeAccess::Start(session, [](QueryState&, std::size_t) {
+        return InvokeResult::Finished;
+      });
+      quick->Wait();
+      CHECK(runtime->stats().metadata_logical_bytes == session_baseline);
+    }
+  }
+  CHECK(runtime->stats().metadata_logical_bytes == runtime_baseline);
+}
+
 int main() {
   try {
     InitialGrantSafety();
@@ -1148,6 +1222,7 @@ int main() {
     IOFailureAndRuntimeClose();
     ParallelQueriesNeverOverlapTheirOwnContext();
     CompletedOutputDrainsAndPreservesFailure();
+    CompletedQueryReleasesMetadataBeforeWaitReturns();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

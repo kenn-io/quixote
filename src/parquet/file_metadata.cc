@@ -4,6 +4,7 @@
 #include "arrow_schema.h"
 #include "compact_reader.h"
 #include "integer.h"
+#include "kernels_ext.h"
 #include "file.h"
 #include "scan_predicate.h"
 #include "runtime_filter.h"
@@ -21,6 +22,7 @@
 #include <optional>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 
 namespace quixote::detail::parquet_scan {
 namespace {
@@ -161,6 +163,25 @@ const BoundExpr* LiteralBound(const BoundExpr* e) {
   return nullptr;
 }
 
+const BoundExpr* PhysicalColumn(const BoundExpr* e) {
+  if (!e || e->op != Op::Cast) return e;
+  const auto from = e->left->type, to = e->type;
+  auto int_digits = [](Type t) {
+    return t.integer_bits() == 64 ? (t.is_unsigned_integer() ? 20 : 19)
+         : t.integer_bits() == 32 ? 10
+         : t.integer_bits() == 16 ? 5 : 3;
+  };
+  // Lossless widening preserves every value and its ordering.
+  if ((from == Type::Float32 && to == Type::Float64) ||
+      (from.integer_bits() && to.integer_bits() &&
+       ((from.is_unsigned_integer() == to.is_unsigned_integer() && to.integer_bits() >= from.integer_bits()) ||
+        (!to.is_unsigned_integer() && to.integer_bits() > from.integer_bits()))) ||
+      (from.integer_bits() && to.id() == TypeId::Decimal128 && !to.scale() && to.precision() >= int_digits(from))) {
+    return e->left.get();
+  }
+  return e;
+}
+
 // nullopt also fences expressions which might raise an evaluation error.
 // Conjuncts after that fence cannot be used to suppress evaluation.
 template<class StatsAt>
@@ -188,19 +209,90 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
     return expr.op == Op::And ? *a && *b : *a || *b;
   }
   if (!expr.left) return {};
-  // Widening binary32 to binary64 preserves every value and its ordering.
-  auto physical = [](const BoundExpr* e) {
-    if (!e || e->op != Op::Cast) return e;
-    const auto from = e->left->type, to = e->type;
-    if ((from == Type::Float32 && to == Type::Float64) ||
-        (from.integer_bits() && to.integer_bits() &&
-         ((from.is_unsigned_integer() == to.is_unsigned_integer() && to.integer_bits() >= from.integer_bits()) ||
-          (!to.is_unsigned_integer() && to.integer_bits() > from.integer_bits()))) ||
-        (from.integer_bits() && to.id() == TypeId::Decimal128 && to.precision() == 20 && !to.scale())) return e->left.get();
-    return e;
-  };
-  bool reversed = physical(expr.left.get())->op != Op::Column;
-  const auto* column = physical(reversed ? expr.right.get() : expr.left.get());
+  if (expr.op == Op::Between) {
+    if (!expr.right || !expr.otherwise) return {};
+    const auto* column = PhysicalColumn(expr.left.get());
+    if (!column || column->op != Op::Column) return {};
+    const auto* lo_lit = LiteralBound(expr.right.get());
+    const auto* hi_lit = LiteralBound(expr.otherwise.get());
+    const bool lo_null = expr.right->op == Op::TypedNull;
+    const bool hi_null = expr.otherwise->op == Op::TypedNull;
+    if ((lo_lit || lo_null) && (hi_lit || hi_null) && (lo_null || hi_null)) return false;
+    const auto& stats = stats_at(column->column);
+    if (!lo_lit || !hi_lit) {
+      const auto* lo_col = lo_lit ? nullptr : PhysicalColumn(expr.right.get());
+      const auto* hi_col = hi_lit ? nullptr : PhysicalColumn(expr.otherwise.get());
+      if ((lo_lit || (lo_col && lo_col->op == Op::Column)) &&
+          (hi_lit || (hi_col && hi_col->op == Op::Column))) {
+        return stats.null_count != rows &&
+               (lo_lit || stats_at(lo_col->column).null_count != rows) &&
+               (hi_lit || stats_at(hi_col->column).null_count != rows);
+      }
+      return {};
+    }
+    const bool symmetric = expr.value != 0;
+    const auto type = column->type;
+    if (type.is_floating()) {
+      auto as_double = [](const BoundExpr& lit) {
+        return lit.type == Type::Float32
+            ? static_cast<double>(std::bit_cast<float>(static_cast<int32_t>(lit.value)))
+            : std::bit_cast<double>(lit.value);
+      };
+      double a = as_double(*lo_lit), b = as_double(*hi_lit);
+      if (FloatCompare(a, b) > 0) {
+        if (!symmetric) return false;
+        std::swap(a, b);
+      }
+      if (stats.null_count == rows) return false;
+      const bool nan_matches = std::isnan(b);
+      if (nan_matches && stats.nan_count != 0) return true;
+      if (stats.null_count >= 0 && stats.nan_count == rows - stats.null_count) return false;
+      if (std::isnan(a)) return false;
+      auto bound = [type](const auto& bytes, double fallback) {
+        if (!bytes || bytes->size() != (type == Type::Float32 ? 4 : 8)) return fallback;
+        const auto bits = DecodeBound(*bytes, false);
+        const double x = type == Type::Float32 ? std::bit_cast<float>(static_cast<uint32_t>(bits))
+                                               : std::bit_cast<double>(static_cast<uint64_t>(bits));
+        return std::isnan(x) ? fallback : x;
+      };
+      const double lo = bound(stats.lower, -std::numeric_limits<double>::infinity());
+      const double hi = bound(stats.upper, std::numeric_limits<double>::infinity());
+      if (lo > hi) return true;
+      return a <= hi && (std::isnan(b) || lo <= b);
+    }
+    const int bound_ord = type.has_byte_offsets()
+        ? lo_lit->text.compare(hi_lit->text)
+        : CompareDecimal(LiteralNumber(*lo_lit), lo_lit->type.scale(),
+                         LiteralNumber(*hi_lit), hi_lit->type.scale());
+    if (bound_ord > 0) {
+      if (!symmetric) return false;
+      std::swap(lo_lit, hi_lit);
+    }
+    if (stats.null_count == rows) return false;
+    const auto encoding = file.encodings[columns[column->column]];
+    auto numeric_bound = [&](std::string_view bytes) -> Int128 {
+      const auto value = DecodeBound(bytes, encoding.big_endian);
+      if (type == Type::UInt64) return static_cast<uint64_t>(value);
+      if (type == Type::UInt32) return static_cast<uint32_t>(value);
+      return value;
+    };
+    auto compare = [&](std::string_view bytes, const BoundExpr& lit) {
+      if (type.has_byte_offsets()) return std::string_view(bytes).compare(lit.text);
+      return CompareDecimal(numeric_bound(bytes),
+          type.id() == TypeId::Decimal128 ? type.scale() : 0,
+          LiteralNumber(lit), lit.type.scale());
+    };
+    if (!type.has_byte_offsets() &&
+        ((stats.lower && stats.lower->size() != encoding.bytes) ||
+         (stats.upper && stats.upper->size() != encoding.bytes))) return true;
+    if (stats.lower && stats.upper && (type.has_byte_offsets() ? *stats.lower > *stats.upper :
+        numeric_bound(*stats.lower) > numeric_bound(*stats.upper)))
+      return true;
+    return (!stats.upper || compare(*stats.upper, *lo_lit) >= 0) &&
+           (!stats.lower || compare(*stats.lower, *hi_lit) <= 0);
+  }
+  bool reversed = PhysicalColumn(expr.left.get())->op != Op::Column;
+  const auto* column = PhysicalColumn(reversed ? expr.right.get() : expr.left.get());
   if (!column || column->op != Op::Column) return {};
   const auto& stats = stats_at(column->column);
   if (expr.op == Op::IsNull) return stats.null_count != 0;
@@ -560,26 +652,41 @@ bool ContradictoryRanges(const ScanProjection& projection) {
   struct Endpoint { const BoundExpr* value = nullptr; bool open = false; };
   auto compare = [](const BoundExpr& a, const BoundExpr& b) {
     if (a.type.has_byte_offsets()) return a.text.compare(b.text);
-    if (a.type.id() == TypeId::Decimal128) return CompareDecimal(a.decimal, a.type.scale(), b.decimal, b.type.scale());
+    if (a.type.id() == TypeId::Decimal128 || b.type.id() == TypeId::Decimal128)
+      return CompareDecimal(LiteralNumber(a), a.type.scale(), LiteralNumber(b), b.type.scale());
     return (LiteralNumber(a) > LiteralNumber(b)) - (LiteralNumber(a) < LiteralNumber(b));
   };
   for (size_t i = 0; i < projection.filters.size(); ++i) {
     Endpoint lower, upper;
+    auto tighten = [&](Endpoint& end, bool is_lower, const BoundExpr* value, bool open) {
+      int cmp = end.value ? compare(*value, *end.value) : 0;
+      if (!end.value || (is_lower ? cmp > 0 : cmp < 0) || (cmp == 0 && open)) end = {value, open};
+    };
     auto intersect = [&](auto&& self, const BoundExpr& expr) -> bool {
       if (expr.op == Op::And) return self(self, *expr.left) && self(self, *expr.right);
+      if (expr.op == Op::Between) {
+        if (!expr.left || !expr.right || !expr.otherwise) return false;
+        const auto* column = PhysicalColumn(expr.left.get());
+        const auto* lo = LiteralBound(expr.right.get());
+        const auto* hi = LiteralBound(expr.otherwise.get());
+        if (!column || column->op != Op::Column || !lo || !hi) return false;
+        if (column->column != i || column->type.is_floating()) return true;
+        if (expr.value && compare(*lo, *hi) > 0) std::swap(lo, hi);
+        tighten(lower, true, lo, false);
+        tighten(upper, false, hi, false);
+        return true;
+      }
       if (expr.op != Op::Less && expr.op != Op::LessEqual && expr.op != Op::Equal) return false;
-      bool reversed = expr.right->op == Op::Column;
-      const auto& column = reversed ? *expr.right : *expr.left;
+      const auto* lhs_col = PhysicalColumn(expr.left.get());
+      const auto* rhs_col = PhysicalColumn(expr.right.get());
+      bool reversed = rhs_col && rhs_col->op == Op::Column;
+      const auto* column = reversed ? rhs_col : lhs_col;
       const auto* value = LiteralBound(reversed ? expr.left.get() : expr.right.get());
-      if (column.op != Op::Column || !value) return false;
-      if (column.column != i || column.type.is_floating()) return true;
+      if (!column || column->op != Op::Column || !value) return false;
+      if (column->column != i || column->type.is_floating()) return true;
       bool open = expr.op == Op::Less;
-      auto tighten = [&](Endpoint& end, bool is_lower) {
-        int cmp = end.value ? compare(*value, *end.value) : 0;
-        if (!end.value || (is_lower ? cmp > 0 : cmp < 0) || (cmp == 0 && open)) end = {value, open};
-      };
-      if (reversed || expr.op == Op::Equal) tighten(lower, true);
-      if (!reversed || expr.op == Op::Equal) tighten(upper, false);
+      if (reversed || expr.op == Op::Equal) tighten(lower, true, value, open);
+      if (!reversed || expr.op == Op::Equal) tighten(upper, false, value, open);
       return true;
     };
     for (const auto& expr : projection.predicates) {

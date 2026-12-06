@@ -27,6 +27,8 @@ struct ColumnRef {
   bool nullable = true;
   bool hidden = false;           // hidden from SELECT * (e.g. synthetic dummy col or USING duplicate)
   bool untyped_null = false;     // bare NULL select item; set operations give it the other arm's type
+  // Parameter indices flowing through an unconstrained untyped-null column during inference.
+  std::vector<size_t> untyped_params;
 };
 
 struct Relation {
@@ -39,6 +41,12 @@ struct BoundVal {
   Type type = Type::Int64;
   bool is_untyped_null = false;
   const ExprAst* literal_ast = nullptr;
+  // Parameter indices whose types remain unconstrained through a compound
+  // untyped-null expression (e.g. COALESCE($1, NULL)) during type inference.
+  std::vector<size_t> untyped_params;
+  // True when this value depends on an unbound parameter placeholder during inference
+  // (so constant folding must not substitute placeholder NULLs).
+  bool has_param = false;
 };
 
 struct CteEntry {
@@ -46,6 +54,7 @@ struct CteEntry {
   Query query;
   std::vector<std::string> output_names;  // display column names
   std::vector<bool> untyped_nulls;        // bare NULL columns (see ColumnRef::untyped_null)
+  std::vector<std::vector<size_t>> untyped_param_lists;
 };
 
 struct AggBinding {
@@ -54,6 +63,8 @@ struct AggBinding {
   Expr agg_expr;           // pure Quixote aggregate expression (already aliased to physical)
   Type result_type = Type::Int64;
   bool is_count = false;   // true for COUNT(*) / COUNT(x) / COUNT(DISTINCT x) -> 0 on empty group
+  bool untyped_null = false;
+  std::vector<size_t> untyped_params;
 };
 
 struct WindowBinding {
@@ -69,6 +80,8 @@ struct GroupEnv {
     const ExprAst* ast = nullptr;
     std::string physical;
     Type type = Type::Int64;
+    bool untyped_null = false;
+    std::vector<size_t> untyped_params;
   };
   std::vector<GroupKeyEntry> keys;
   std::vector<AggBinding> aggs;
@@ -104,7 +117,23 @@ struct PlannerState {
   const ValuesAst* insert_values = nullptr;
   std::vector<Type> insert_value_types;
   // Optional parameter type inference sink (non-null only during InferParameterTypes).
-  std::vector<std::optional<Type>>* inferred_params = nullptr;
+  // Records every distinct candidate constraint type seen for each parameter in encounter order.
+  std::vector<std::vector<Type>>* inferred_params = nullptr;
+  // Already-bound parameters supplied during partial inference (e.g. non-null columns
+  // alongside Arrow NULL columns in ADBC, so bound read_parquet(?) paths can resolve schemas).
+  const std::vector<std::optional<BoundParam>>* known_params = nullptr;
+  // Placeholder type substituted for unconstrained untyped NULLs during inference.
+  // PlanForTypes probes a second placeholder type to distinguish real Int32 constraints
+  // from placeholder artifacts across arbitrary expressions and composite types.
+  Type placeholder_type = Type::Int32;
+  // INSERT destination column types (Tier 2, applied after Tier 1 constraints and before
+  // Tier 3 generic defaults).
+  std::vector<std::optional<Type>> inferred_insert_types;
+  // Generic fallback types (Tier 3, e.g. from IS NULL or bare SELECT items).
+  std::vector<std::optional<Type>> inferred_param_defaults;
+  // Monotonic counter incremented whenever an unbound parameter (or an untyped-null
+  // column/key/aggregate flowing from one) is bound during inference.
+  uint64_t param_refs_seen = 0;
 
   std::string FreshCol(std::string_view prefix = "__c") {
     return std::string(prefix) + std::to_string(next_col_id++);
@@ -140,6 +169,11 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
                   GroupEnv* group_env = nullptr,
                   std::vector<WindowBinding>* windows = nullptr,
                   std::optional<Type> expected_type = std::nullopt);
+BoundVal DefaultUntypedNull(PlannerState& st, BoundVal val, Type fallback);
+bool IsPureUntypedNullExpr(const Expr& expr);
+void AppendUniqueParam(std::vector<size_t>& out, size_t idx);
+void CollectUntypedParams(const BoundVal& val, std::vector<size_t>& out);
+void RecordParamTypeIndices(PlannerState& st, const std::vector<size_t>& indices, Type target);
 
 // Decorrelates subqueries in top-level WHERE/HAVING predicates and scalar subqueries in expressions.
 // Returns rewritten ExprAst with subqueries replaced by physical columns added to `rel`.

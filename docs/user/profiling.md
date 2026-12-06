@@ -2,10 +2,12 @@
 
 Use `profile = query.collect(profile=True).profile`, then print
 `profile.summary()` to see each operator's input and output rows, worker time,
-I/O and spilling. Operator wall times add time across workers and may exceed
-elapsed query time. An operator's memory peak records query working bytes
-while that operator allocates. `profile.to_dict()` returns the counters and phase spans.
-Save `profile.to_chrome_trace_json()` to open the timeline in Perfetto, or send
+I/O and spilling. Operator wall times sum across worker threads and can exceed
+elapsed query time. An operator's memory peak records query working bytes while
+that operator allocates.
+
+For structured output, call `profile.to_dict()` for counters and phase spans,
+save `profile.to_chrome_trace_json()` to open a timeline in Perfetto, or send
 `profile.to_otel_json()` to an OTLP/HTTP trace endpoint as `application/json`.
 
 For streamed results, read `stream.profile` after EOF or `close()`.
@@ -29,7 +31,7 @@ uv run --no-sync python benchmarks/tpch/profile.py --scale 10 --query Q09 \
 ```
 
 Use `--query Q09,Q21` or `--query all` to write one subdirectory per query.
-Each TPC-H result must match its DuckDB golden. For your own query, pass
+Each TPC-H result must match its DuckDB reference answer. For your own query, pass
 `--script query.py` and define a function named `query(session)` that returns
 a Quixote query. Set `--threads`, `--io-threads`, `--memory-limit-gib` and
 `--spill-dir` to reproduce the runtime settings.
@@ -46,6 +48,6 @@ uv run --no-sync python benchmarks/tpch/profile.py \
   --compare build/q09-before build/q09-after --format markdown
 ```
 
-The table shows head minus base. It matches physical operators by ID, name,
+The table shows after minus before. It matches physical operators by ID, name,
 detail and parent. Added and removed operators appear on separate rows.
 Omit `--format markdown` for plain text.

@@ -147,40 +147,53 @@ Still open at 64 cores:
 - Q21's late `SharedResult` replay into the final semi-join runs near 1 core
   for ~150 ms across 6,645 small batches.
 
-## SQL frontend (in progress on `feature/sql-and-adbc`)
+## SQL frontend and ADBC (shipped in `0.2.0`, planner work in progress)
 
 - `Session::Sql`/`Execute` and Python `session.sql`/`execute`/`register` lower
   PostgreSQL-style SQL with DuckDB analytical conventions into `Query` plans.
   Design: [docs/design/sql-and-adbc.md](design/sql-and-adbc.md).
-- DuckDB's unmodified TPC-H Q01–Q22 SQL matches DuckDB 2.0.1 names, Arrow types,
-  decimal scales, rows and order at SF 0.01 (`tests/tools/test_tpch_sql.py`)
-  and was checked once at SF 1 on Linux x86-64. The only type difference is
-  `SUM(int)`: `int64` instead of `decimal(38, 0)` (Q12).
-- Limitation: SQL plans are correct but slower than the hand-written TPC-H plans.
-  Warm SF 1 medians on Linux x86-64 with 8 CPU threads: Q01 84 ms (hand-written
+- DuckDB's unmodified TPC-H Q01 through Q22 SQL matches DuckDB 2.0.1 names,
+  Arrow types, decimal scales, rows and order at SF 0.01
+  (`tests/tools/test_tpch_sql.py`) and was checked once at SF 1 on Linux x86-64.
+  The only type difference is `SUM(int)`: `int64` instead of `decimal(38, 0)`
+  (Q12).
+- **SF 100 SQL diagnostic baseline (`755d70a`, 64 pinned cores on dual EPYC
+  7763, 64 GiB query budget):** five queries (**Q05, Q08, Q09, Q18, Q21**)
+  exceeded the 64 GiB working-memory limit (#118; Q02 also exceeds 8 GiB), and
+  the remaining 17 completed in **148.5 s** total versus about 15 s for all 22
+  hand-written plans on the same host (#119). Earlier warm SF 1 medians on Linux
+  x86-64 (8 CPU threads) showed the same pattern: Q01 84 ms (hand-written
   29 ms), Q03 183 ms (37 ms), Q07 860 ms (39 ms), Q18 869 ms (21 ms), Q19 860 ms
-  (32 ms). Likely causes: wider decimal arithmetic, no column pruning through
-  joins and first-table join order. Published benchmarks still use the
-  hand-written plans.
+  (32 ms). Published benchmarks still use the hand-written plans.
+- **Recent planner and SQL improvements (`d4ea564`..`09f0c11`, #125, #127, #128, #112):**
+  - Constant folding (`TryFoldConstant`) evaluates pure constant scalar
+    expressions during binding while preserving deferred runtime errors, and
+    bare integer literals in decimal arithmetic, comparisons, `CASE` and
+    `COALESCE` size by their significant digit count (for example,
+    `1 - l_discount` stays `DECIMAL(16, 2)` instead of widening past 18 digits)
+    (#125).
+  - `BETWEEN` and `BETWEEN SYMMETRIC` predicates push into Parquet row-group
+    pruning and SIMD range selection (#127).
+  - Parquet scans feeding `ORDER BY` and `ORDER BY ... LIMIT` scale across
+    worker threads using source row ordinals, and SQL `ORDER BY ... LIMIT` with
+    unselected sort keys fuses into top-K (#128).
+  - Parquet scans (`scan_parquet`, `register`, `read_parquet(...)`, and bare
+    `FROM '...'` / `DESCRIBE '...'` literals) expand `*`, `?`, `[...]`, and `**`
+    globs, and `read_parquet(?)` supports bound string parameters in ADBC
+    prepared statements (#112).
+  - Remaining planner gaps: joins execute in SQL `FROM` order without cost-based
+    reordering, unused columns are not pruned through joins, and correlated
+    subqueries and cross-table `OR` predicates need tighter rewrites.
 - ADBC 1.1 driver: `Quixote::adbc` (static) and `libquixote_adbc` (exports only
   `AdbcDriverInit` and `QuixoteAdbcDriverInit`; links no Arrow, Python or Parquet
-  shared library), bundled in the Python package as `quixote.adbc`. Checked by C11
-  tests (static and `dlopen`), `adbc_driver_manager` tests, and a manual build of a
-  C consumer against a relocated installed SDK on Linux x86-64. Not yet part of
-  `scripts/qualify_install.py` or verified on macOS.
-- ADBC Driver Foundry validation suite (`validation/`, framework pinned to
-  `e4c18a5`; `uv run --project validation pytest validation/tests`): on Linux
-  x86-64 against `build/dev`, 326 tests pass and 12 skip (first run: 140
-  passed). The skips are features declared unsupported: CHECK, foreign-key,
-  primary-key and unique constraint metadata (4), statistics, a second catalog's
-  table schema, changing the current catalog, changing the current schema,
-  ingest into and replacement in a second catalog, transactions, and decimals
-  with a negative scale. `validation/queries` records where Quixote keeps a time
-  zone or large offsets that the suite normalizes, and marks `TIMESTAMP(p)`
-  precision as partial (stored at an Arrow unit, not rounded to p digits). The
-  wheel workflow runs the suite against a candidate wheel's driver on Linux and
-  macOS. Parquet does not yet read or write non-microsecond timestamps, zones
-  other than UTC or time-of-day types.
+  shared library), bundled in the Python package as `quixote.adbc`. Checked by
+  C11 tests (static and `dlopen`), `adbc_driver_manager` tests, and the ADBC
+  Driver Foundry validation suite (`validation/`, framework pinned to `e4c18a5`:
+  326 passed, 12 expected skips for unsupported metadata/catalog/transaction
+  features and negative-scale decimals). The wheel workflow runs the validation
+  suite against candidate wheels on Linux, macOS and Windows. Parquet does not
+  yet read or write non-microsecond timestamps, zones other than UTC or
+  time-of-day types.
 
 ## Vortex scan and writer (on `feature/vortex-scan`)
 
@@ -216,22 +229,23 @@ Still open at 64 cores:
 
 - clang-cl (LLVM 23.1.6) with the MSVC runtime builds core, Parquet, the ADBC
   driver and the Python extension; setup is in
-  [docs/development.md](development.md#windows). The `Windows` workflow runs the
-  native, Python and ADBC validation tests on windows-2025 (x86-64).
-- Checked on a Windows 11 ARM64 host: all 52 native tests pass natively and as an
-  x86-64 build under emulation. The x86-64 build also passes 1,783 Python tests
-  (17 skipped: a POSIX signal test, `os.replace` over an open file, and two
-  Linux-only accounting checks) and the validation suite (326 pass, 12 skip).
-  Python tests need pyarrow, which has no Windows ARM64 wheels.
-- Container growth differs from libstdc++: three Python memory-limit tests and one
-  native join test need 3–35% more working memory on Windows and use measured
-  Windows limits.
-- Not yet: Windows wheels, installed-SDK qualification, `QUIXOTE_TASK_TRACE` and
-  the release bundle.
-  The SQL front end needs about 1.5 MiB of stack at its nesting limits, more than
-  a default Windows thread (1 MiB) or macOS secondary thread (512 KiB) provides.
+  [docs/development.md](development.md#windows). Windows x86-64 wheels shipped
+  in `0.2.0` (#113), and the `Windows` and `Wheel candidates` workflows build
+  and test native, Python and ADBC validation suites on `windows-2025` (x86-64).
+- Checked on a Windows 11 ARM64 host: all 52 native tests pass natively and as
+  an x86-64 build under emulation. Python tests need pyarrow, which has no
+  Windows ARM64 wheels.
+- Container growth differs from libstdc++: three Python memory-limit tests and
+  one native join test need 3 to 35% more working memory on Windows and use
+  measured Windows limits.
+- Still open on Windows: standalone C++ SDK qualification and
+  `QUIXOTE_TASK_TRACE` (the nested-schema accounting race in #122 was fixed by
+  releasing query metadata before waking `Wait()` callers in #129).
+  The SQL front end needs about 1.5 MiB of stack at its nesting limits, more
+  than a default Windows thread (1 MiB) or macOS secondary thread (512 KiB)
+  provides.
 
 See [docs/user/benchmarks.md](user/benchmarks.md) for current TPC-H reference
 numbers and reproduction steps, [docs/design/engine.md](design/engine.md) for
-architecture contracts, and [docs/releases/0.1.0a1.md](releases/0.1.0a1.md) for
-the alpha release checklist.
+architecture contracts, and [docs/user/changelog.md](user/changelog.md) for
+the release history.

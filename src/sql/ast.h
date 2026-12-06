@@ -304,14 +304,18 @@ Table ExplainAnalyzeResult(const Query& planned, const std::optional<QueryProfil
 
 // Inspect expected parameter types from a parsed statement where inferable.
 // Unknown/unconstrained placeholders return std::nullopt (mapped to Arrow NullType in ADBC).
-std::vector<std::optional<Type>> InferParameterTypes(const Session& session, const StatementAst& stmt,
-                                                     const std::map<std::string, Query>& tables = {});
+std::vector<std::optional<Type>> InferParameterTypes(
+    const Session& session, const StatementAst& stmt,
+    const std::map<std::string, Query>& tables = {},
+    const std::vector<std::optional<BoundParam>>* known_params = nullptr);
 // Plans a statement without running it, so errors such as a missing table or column
 // surface; DDL and DML do not take effect.
 // With bound values, plans with them; otherwise infers parameter types from their uses.
 void ValidateStatement(const Session& session, const StatementAst& stmt, const std::vector<BoundParam>& params = {});
-std::vector<std::optional<Type>> PlanForTypes(const Session& session, const StatementAst& stmt,
-                                              const std::map<std::string, Query>& tables,
-                                              const std::vector<BoundParam>& params);
+std::vector<std::optional<Type>> PlanForTypes(
+    const Session& session, const StatementAst& stmt,
+    const std::map<std::string, Query>& tables,
+    const std::vector<BoundParam>& params,
+    const std::vector<std::optional<BoundParam>>* known_params = nullptr);
 
 }  // namespace quixote::sql

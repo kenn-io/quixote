@@ -110,8 +110,12 @@ MetadataCharge::MetadataCharge(std::shared_ptr<MemoryLedger> ledger, uint64_t by
   Add(ledger_->metadata_logical, bytes_);
 }
 
-MetadataCharge::~MetadataCharge() {
-  ledger_->metadata_logical.fetch_sub(bytes_, std::memory_order_relaxed);
+MetadataCharge::~MetadataCharge() { Release(); }
+
+void MetadataCharge::Release() noexcept {
+  if (const auto bytes = std::exchange(bytes_, 0)) {
+    ledger_->metadata_logical.fetch_sub(bytes, std::memory_order_relaxed);
+  }
 }
 
 void MetadataCharge::Resize(uint64_t bytes) {

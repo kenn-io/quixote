@@ -2,11 +2,18 @@
 #pragma once
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <memory_resource>
+#include <span>
 #include <vector>
+#include "batch.h"
 
 namespace quixote::detail {
 struct SortRow { std::size_t batch; uint64_t row; };
+
+Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
+                      const Schema& schema, std::span<const Batch> batches,
+                      std::span<const SortRow> rows);
 
 // One context owns both indexes. Every step sorts one small run or emits at
 // most one merge quantum; neither a full sort nor a full merge holds a worker.

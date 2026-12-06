@@ -1,0 +1,84 @@
+---
+title: Changelog
+description: Release history for Quixote
+---
+
+# Changelog
+
+All notable changes to Quixote, grouped by release. 0.2.0 is the first release
+published to PyPI.
+
+## Unreleased
+
+- `ORDER BY ... LIMIT` (`TopK`) now runs per-context local heaps in parallel
+  across worker threads (merging local winners at EOF while preserving exact
+  source-order tie breaking) and uses first-key scalar screening for multi-key
+  sorts, lifting the 512-row parallel multi-key cap on late-materialized top-K.
+- Eligible `ORDER BY ... LIMIT` queries over Parquet now use automatic
+  late-materialized top-K (scanning sort keys and filter columns first, then
+  fetching payload columns only for winning row positions while skipping
+  untouched row groups and pages with or without Parquet page indexes).
+- Parquet scans (`scan_parquet`, `register`, `read_parquet(...)`, and SQL
+  `FROM 'path'` / `DESCRIBE 'path'` literals) expand `*`, `?`, `[...]`, and
+  recursive `**` glob patterns, and `read_parquet(?)` accepts bound string
+  parameters in ADBC prepared statements.
+- Finished queries release their logical metadata charge, profiler reference,
+  and session ownership before waking `Wait()` / `collect()` callers so
+  `Runtime.stats()["metadata_logical_bytes"]` does not race with worker task
+  teardown.
+- Multi-threaded Parquet scans feeding `ORDER BY` and `ORDER BY ... LIMIT` now
+  deliver batches out of order with source row ordinals instead of blocking
+  behind the earliest row group, preserving exact tie order while scaling
+  across worker threads.
+- SQL queries with `ORDER BY ... LIMIT` where the sort key is not in the
+  `SELECT` list now apply `LIMIT` before dropping the extra sort columns so
+  sort-and-limit fuses into a top-K stage instead of sorting every row.
+- SQL constant folding evaluates pure constant scalar expressions during
+  binding so Parquet pruning and scan filters see literals directly, while
+  deferring runtime errors until a row reaches the expression.
+- Bare SQL integer literals in decimal arithmetic, comparisons, `CASE`, and
+  `COALESCE` use their significant digit count (for example, `1 - l_discount`
+  stays `DECIMAL(16, 2)` instead of widening to `DECIMAL(22, 2)`).
+- `BETWEEN` and `BETWEEN SYMMETRIC` predicates participate in Parquet row-group
+  and page-index pruning, contradictory-range short-circuiting, SIMD range
+  selection, and fused decimal product reductions.
+- Added physical `RightSemi` and `RightAnti` hash joins across the C++ API
+  (`JoinType::RightSemi`, `JoinType::RightAnti`), Python API
+  (`how="right_semi"`, `how="right_anti"`), and SQL (`RIGHT SEMI JOIN`,
+  `RIGHT ANTI JOIN`), with runtime filter pushdown and Grace hash-join spill.
+- Added whole-plan top-down column pruning across joins (all 9 join types,
+  including residual filters and 0-column outputs), sorts, limits, windows,
+  aggregates, `UNION ALL`, and shared subplans so unused columns are dropped
+  before hash builds, sorts, and Parquet scans.
+
+## 0.2.0
+
+<small>2026-12-05</small>
+
+The first release on PyPI. Install it with `pip install quixote-engine` and
+import it as `quixote`. The Python, C++ and SQL interfaces are experimental and
+will change.
+
+- Wheels for CPython 3.11 through 3.14 on Linux x86-64 (`manylinux_2_28`),
+  macOS 15 on Apple Silicon, and Windows x86-64. See [Install](installation.md).
+- Run SQL with `session.sql()` and `session.execute()`: PostgreSQL-style
+  queries, views, in-memory tables, `INSERT`, `UPDATE`, `DELETE` and
+  `COPY ... TO` Parquet. DuckDB's TPC-H queries Q01 through Q22 run unchanged. See
+  [SQL](sql.md).
+- Query Quixote from ADBC tools with the ADBC 1.1 driver in the Python package.
+  The driver passes the ADBC driver validation suite and does not load Python,
+  Arrow C++ or Parquet libraries. See [ADBC](adbc.md).
+- Build queries from Python or C++: filters, projections, all join types,
+  grouped aggregates, window functions, set operations, sorting, top-K and
+  linear-time UTF-8 regular expressions.
+- Pass Arrow data in and out without copying through the Arrow C Data and C
+  Stream interfaces: 19 scalar types plus struct, list, large list and map
+  columns.
+- Read and write Parquet without Arrow C++, with Zstd, Snappy, LZ4 and Gzip
+  pages and row-group and page-index pruning. See [Parquet](parquet.md).
+- Set a memory budget per query. Sorts, joins, grouped aggregates and set
+  operations spill to disk when they outgrow it.
+- Inspect per-operator time, rows and memory with `QueryProfile`, and export
+  OTLP JSON or Perfetto traces. See [Profiling](profiling.md).
+- Embed the engine in C++ with standalone SDKs for Linux and macOS. The Windows
+  SDK is not yet qualified. See [C++](cpp.md).

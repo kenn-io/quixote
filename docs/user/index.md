@@ -4,27 +4,30 @@
 
 <p class="qx-lead">
 Quixote is a query engine for Arrow data and Parquet files. It is written in
-C++20, and you can call it from Python or C++. You build a query by chaining
-methods such as <code>filter</code>, <code>join</code> and <code>group_by</code>,
-and Quixote runs it on as many threads as you give it.
+C++20, and you can call it from Python, SQL, C++ or ADBC. Build queries with
+SQL or by chaining methods such as <code>filter</code>, <code>join</code> and
+<code>group_by</code>, and Quixote runs them on as many threads as you give it.
 </p>
 
 <div class="qx-actions" markdown>
 [Install](installation.md){ .md-button .md-button--primary }
 [Benchmarks](benchmarks.md){ .md-button }
+[Contribute with your agent](contribute.md){ .md-button }
 [GitHub](https://github.com/kenn-io/quixote){ .md-button }
 </div>
 
 </div>
 
 <div class="qx-chart" markdown>
-![TPC-H SF 100 total time at 8 threads: Quixote, DuckDB 2.0.1 and DataFusion 55.0 on Linux x86-64 and Apple M4](assets/tpch-sf100-summary-light.svg#only-light)
-![TPC-H SF 100 total time at 8 threads: Quixote, DuckDB 2.0.1 and DataFusion 55.0 on Linux x86-64 and Apple M4](assets/tpch-sf100-summary-dark.svg#only-dark)
+![TPC-H SF 100 total time at 8 threads: Quixote (hand-written plans), DuckDB 2.0.1 and DataFusion 55.0 on Linux x86-64 and Apple M4](assets/tpch-sf100-summary-light.svg#only-light)
+![TPC-H SF 100 total time at 8 threads: Quixote (hand-written plans), DuckDB 2.0.1 and DataFusion 55.0 on Linux x86-64 and Apple M4](assets/tpch-sf100-summary-dark.svg#only-dark)
 
 <p class="qx-chart-note">
-All 22 TPC-H queries on 23 GiB of Parquet, using 8 threads. Quixote runs plans
-we wrote by hand. DuckDB and DataFusion plan the SQL themselves.
-<a href="benchmarks/#how-we-measure">How we measure</a>.
+<strong>Not an apples-to-apples SQL benchmark.</strong> All 22 TPC-H queries on
+23 GiB of Parquet at 8 threads. Quixote runs hand-written physical plans (fixing
+join order, build sides and projections), while DuckDB and DataFusion plan
+unmodified SQL themselves. Quixote's own SQL frontend is currently much slower.
+<a href="benchmarks/#why-hand-written-plans-are-not-a-fair-sql-benchmark">Read the caveats</a>.
 </p>
 </div>
 
@@ -39,6 +42,17 @@ we wrote by hand. DuckDB and DataFusion plan the SQL themselves.
 
     ```python
     --8<-- "examples/getting_started.py"
+    ```
+
+=== "SQL"
+
+    ```sh
+    uv venv .venv --python 3.14
+    uv pip install --python .venv/bin/python quixote-engine pyarrow
+    ```
+
+    ```python
+    --8<-- "examples/sql.py"
     ```
 
 === "C++20"
@@ -63,6 +77,12 @@ It handles 19 scalar types plus struct, list and map columns.
 of Quixote and don't need Arrow C++. A scan skips row groups and pages that a
 filter rules out. The writer supports Zstd, Snappy, LZ4 and Gzip.
 
+**Runs SQL and speaks ADBC.** Write PostgreSQL-style queries, views, in-memory
+tables and `COPY ... TO` Parquet with the [SQL frontend](sql.md), or connect
+from external tools through the bundled [ADBC 1.1 driver](adbc.md). The SQL
+optimizer is still early (correctness-first, without join reordering or column
+pruning through joins yet; see [current planner limits](sql.md#current-planner-limits)).
+
 **Runs the usual query operations.** Filters, computed columns, every join type,
 grouped aggregates, window functions, set operations, sorting and top-K. The
 inner loops use AVX2 on x86-64 processors that have it and NEON on Arm.
@@ -72,10 +92,21 @@ grouped aggregates, joins and set operations that outgrow it can write
 temporary files to disk. A query profile shows time, rows and memory for each
 operator, and exports a timeline you can open in Perfetto.
 
+## Built by coding agents
+
+Quixote is also a research project. AI coding agents wrote most of its code,
+working from rules that require a failing test before each fix, a reference
+answer for every benchmark query and a measurement for every speed claim. A
+maintainer reviews and merges the work. You can join in by pointing your own
+agent at an open problem. See [Contribute with your agent](contribute.md).
+
 ## Status
 
-Quixote is an alpha release, `0.1.0a1`. The Python and C++ APIs will change.
-It has no SQL parser and runs on a single machine.
+Quixote is an alpha release, `0.2.0`. The Python, C++ and SQL interfaces will
+change, and the SQL query planner still lacks core optimizations such as join
+reordering and column pruning through joins (see
+[SQL planner limits](sql.md#current-planner-limits)). It runs on a single
+machine.
 
 For coding agents, the whole site is available as [llms.txt](llms.txt) and
 [llms-full.txt](llms-full.txt).

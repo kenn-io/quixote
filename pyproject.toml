@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "quixote-engine"
-version = "0.1.0a1"
+version = "0.2.0"
 description = "Query Arrow data and Parquet files from Python or C++"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -68,7 +68,7 @@ sdist.include = [
   "/scripts/macos_wheels.py",
   "/scripts/windows_wheels.py",
   "/scripts/wheel_manifest.py",
-  "/scripts/release_bundle.py", "/docs/release-bundle.md", "/docs/releases/0.1.0a1.md",
+  "/scripts/release_bundle.py", "/docs/release-bundle.md",
   "/zensical.toml", "/docs/user/**",
 ]
 sdist.exclude = ["/tests/tools/**", "**/__pycache__/**", "**/*.pyc"]

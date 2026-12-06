@@ -9,8 +9,14 @@
 #include "sql/catalog.h"
 #ifdef QUIXOTE_TEST_PARQUET
 #include "quixote/parquet.h"
+#include "parquet/file.h"
+#include "pipeline.h"
+#include "query.h"
+#include "scan.h"
 #endif
+#include "test_platform.h"
 
+#include <array>
 #include <cmath>
 #include <filesystem>
 #include <iostream>
@@ -927,32 +933,643 @@ void ReviewRegressionTests() {
   }
 }
 
+void ConstantFoldingAndDecimalLiteralTests() {
+  auto rt = MakeTestRuntime({2, 1, 16 << 20});
+  Session s(rt, 4 << 20);
+  s.RegisterTable("t", TwoIntTable("id", "x", {1, 2}, {-5, 0}));
+  s.RegisterTable("empty_t", TwoIntTable("id", "x", {}, {}));
+
+  // Integer literals meeting Decimal128 keep their significant digit count so narrow
+  // decimal arithmetic stays within 18 digits; explicit casts and bound parameters
+  // keep their full integer width.
+  {
+    auto q1 = s.Sql("SELECT 1 - CAST(0.05 AS DECIMAL(15, 2)) AS a,"
+                    " -1 - CAST(0.05 AS DECIMAL(15, 2)) AS b,"
+                    " 00001 - CAST(0.05 AS DECIMAL(15, 2)) AS c,"
+                    " 1000 * CAST(0.05 AS DECIMAL(10, 2)) AS d,"
+                    " CAST(1 AS BIGINT) - CAST(0.05 AS DECIMAL(15, 2)) AS e,"
+                    " COALESCE(CAST(0.05 AS DECIMAL(38, 25)), 0) AS f");
+    const auto& fields = q1.schema().fields;
+    CHECK(fields[0].type == Type::Decimal128(16, 2));
+    CHECK(fields[1].type == Type::Decimal128(16, 2));
+    CHECK(fields[2].type == Type::Decimal128(16, 2));
+    CHECK(fields[3].type == Type::Decimal128(15, 2));
+    CHECK(fields[4].type == Type::Decimal128(22, 2));
+    CHECK(fields[5].type == Type::Decimal128(38, 25));
+    auto res = q1.Collect();
+    CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{95}));
+    CHECK(IntValues(res, 1) == (std::vector<std::optional<int64_t>>{-105}));
+    CHECK(IntValues(res, 2) == (std::vector<std::optional<int64_t>>{95}));
+    CHECK(IntValues(res, 3) == (std::vector<std::optional<int64_t>>{5000}));
+    CHECK(IntValues(res, 4) == (std::vector<std::optional<int64_t>>{95}));
+  }
+
+  // Bound integer parameters must not change the output decimal schema based on value.
+  {
+    auto stmt = sql::ParseStatement("SELECT $1 - CAST(0.05 AS DECIMAL(15, 2)) AS r");
+    sql::BoundParam p_small{.type = Type::Int64, .is_null = false, .int_val = 1};
+    sql::BoundParam p_large{.type = Type::Int64, .is_null = false, .int_val = 1000000};
+    auto q_small = sql::PlanStatement(s, stmt, {}, {p_small});
+    auto q_large = sql::PlanStatement(s, stmt, {}, {p_large});
+    CHECK(q_small.schema().fields[0].type == Type::Decimal128(22, 2));
+    CHECK(q_large.schema().fields[0].type == Type::Decimal128(22, 2));
+    CHECK(IntValues(q_small.Collect(), 0) == (std::vector<std::optional<int64_t>>{95}));
+    CHECK(IntValues(q_large.Collect(), 0) == (std::vector<std::optional<int64_t>>{99999995}));
+  }
+
+  // COALESCE and CASE must keep uncast NULL and unconstrained parameters untyped until
+  // the common type across all arguments is resolved, independent of argument order,
+  // while preserving declared column types, explicit casts, and bound parameter widths.
+  {
+    const std::string dec_hi = "CAST(0.05 AS DECIMAL(38, 25))";
+    const std::vector<std::array<std::string, 3>> perms = {
+        {"0", "NULL", dec_hi}, {"0", dec_hi, "NULL"}, {"NULL", "0", dec_hi},
+        {"NULL", dec_hi, "0"}, {dec_hi, "0", "NULL"}, {dec_hi, "NULL", "0"},
+    };
+    for (const auto& [a, b, c] : perms) {
+      auto q = s.Sql("SELECT COALESCE(" + a + ", " + b + ", " + c + ") AS r");
+      CHECK(q.schema().fields[0].type == Type::Decimal128(38, 25));
+      (void)q.Collect();
+      auto q_cast = s.Sql("SELECT CAST(COALESCE(" + a + ", " + b + ", " + c + ") AS BIGINT) AS r");
+      CHECK(q_cast.schema().fields[0].type == Type::Int64);
+      (void)q_cast.Collect();
+      auto q_case = s.Sql("SELECT CASE WHEN id = 1 THEN " + a + " WHEN id = 2 THEN " + b + " ELSE " + c + " END AS r FROM t");
+      CHECK(q_case.schema().fields[0].type == Type::Decimal128(38, 25));
+      (void)q_case.Collect();
+      auto q_case_cast = s.Sql("SELECT CAST(CASE WHEN id = 1 THEN " + a + " WHEN id = 2 THEN " + b + " ELSE " + c + " END AS BIGINT) AS r FROM t");
+      CHECK(q_case_cast.schema().fields[0].type == Type::Int64);
+      (void)q_case_cast.Collect();
+    }
+
+    // Parameter type inference across all orderings of (0, $1, DECIMAL(38, 25)).
+    const std::vector<std::array<std::string, 3>> param_perms = {
+        {"0", "$1", dec_hi}, {"0", dec_hi, "$1"}, {"$1", "0", dec_hi},
+        {"$1", dec_hi, "0"}, {dec_hi, "0", "$1"}, {dec_hi, "$1", "0"},
+    };
+    for (const auto& [a, b, c] : param_perms) {
+      auto stmt = sql::ParseStatement("SELECT COALESCE(" + a + ", " + b + ", " + c + ") AS r");
+      auto inferred = sql::InferParameterTypes(s, stmt);
+      CHECK(inferred.size() == 1);
+      CHECK(inferred[0].has_value() && *inferred[0] == Type::Decimal128(38, 25));
+      // Bound Int64 parameter keeps its 19-digit width (19 + 25 > 38 -> error).
+      sql::BoundParam p_i64{.type = Type::Int64, .is_null = false, .int_val = 0};
+      ExpectThrows([&] { (void)sql::PlanStatement(s, stmt, {}, {p_i64}); }, ErrorCode::Type, "38 decimal digits");
+      // Bound Int16 parameter keeps its 5-digit width (max(5, 13) + 25 == 38 -> fits).
+      sql::BoundParam p_i16{.type = Type::Int16, .is_null = false, .int_val = 0};
+      auto q_i16 = sql::PlanStatement(s, stmt, {}, {p_i16});
+      CHECK(q_i16.schema().fields[0].type == Type::Decimal128(38, 25));
+    }
+
+    // Outer expected_type still types all-untyped COALESCE / CASE parameters.
+    {
+      auto stmt1 = sql::ParseStatement("SELECT CAST(COALESCE(NULL, $1) AS VARCHAR) AS r");
+      auto inf1 = sql::InferParameterTypes(s, stmt1);
+      CHECK(inf1.size() == 1 && inf1[0] == Type::Utf8);
+      auto stmt2 = sql::ParseStatement("SELECT CAST(CASE WHEN true THEN NULL ELSE $1 END AS VARCHAR) AS r");
+      auto inf2 = sql::InferParameterTypes(s, stmt2);
+      CHECK(inf2.size() == 1 && inf2[0] == Type::Utf8);
+    }
+
+    // Explicit casts and declared columns preserve their integer widths.
+    ExpectThrows([&] {
+      (void)s.Sql("SELECT COALESCE(0, CAST(0 AS BIGINT), " + dec_hi + ") AS r");
+    }, ErrorCode::Type, "38 decimal digits");
+    ExpectThrows([&] {
+      (void)s.Sql("SELECT COALESCE(0, x, " + dec_hi + ") AS r FROM t");
+    }, ErrorCode::Type, "38 decimal digits");
+    auto q_small_cast = s.Sql("SELECT COALESCE(NULL, CAST(0 AS SMALLINT), " + dec_hi + ") AS r");
+    CHECK(q_small_cast.schema().fields[0].type == Type::Decimal128(38, 25));
+
+    // Nested all-untyped-NULL compound expressions stay unresolved until an outer expression
+    // supplies a type, in any argument order, while explicit NULL casts keep their type and
+    // side-effecting/throwing conditions are not discarded.
+    for (const std::string& inner_null : {
+             std::string("COALESCE(NULL, NULL)"),
+             std::string("CASE WHEN true THEN NULL ELSE NULL END"),
+             std::string("CASE 1 WHEN 1 THEN NULL ELSE NULL END"),
+             std::string("IF(true, NULL, NULL)"),
+             std::string("NULLIF(NULL, NULL)"),
+         }) {
+      auto r_a = s.Sql("SELECT COALESCE('ok', " + inner_null + ") AS r").Collect();
+      CHECK(StringValues(r_a, 0) == (std::vector<std::optional<std::string>>{"ok"}));
+      auto r_b = s.Sql("SELECT COALESCE(" + inner_null + ", 'ok') AS r").Collect();
+      CHECK(StringValues(r_b, 0) == (std::vector<std::optional<std::string>>{"ok"}));
+      auto r_c = s.Sql("SELECT CASE WHEN false THEN " + inner_null + " ELSE 'ok' END AS r").Collect();
+      CHECK(StringValues(r_c, 0) == (std::vector<std::optional<std::string>>{"ok"}));
+    }
+    for (const auto& [a, b, c] : std::vector<std::array<std::string, 3>>{
+             {"0", "COALESCE(NULL, NULL)", dec_hi}, {"0", dec_hi, "COALESCE(NULL, NULL)"},
+             {"COALESCE(NULL, NULL)", "0", dec_hi}, {"COALESCE(NULL, NULL)", dec_hi, "0"},
+             {dec_hi, "0", "COALESCE(NULL, NULL)"}, {dec_hi, "COALESCE(NULL, NULL)", "0"},
+         }) {
+      auto q = s.Sql("SELECT COALESCE(" + a + ", " + b + ", " + c + ") AS r");
+      CHECK(q.schema().fields[0].type == Type::Decimal128(38, 25));
+      (void)q.Collect();
+    }
+    auto r_union = s.Sql("SELECT COALESCE(NULL, NULL) AS a UNION ALL SELECT 'ok' AS a").Collect();
+    CHECK(StringValues(r_union, 0) == (std::vector<std::optional<std::string>>{std::nullopt, "ok"}));
+    ExpectThrows([&] {
+      (void)s.Sql("SELECT COALESCE('ok', COALESCE(CAST(NULL AS INT), NULL)) AS r");
+    }, ErrorCode::Type);
+    ExpectThrows([&] {
+      (void)s.Sql("SELECT COALESCE('ok', CASE WHEN true THEN CAST(NULL AS INT) ELSE NULL END) AS r");
+    }, ErrorCode::Type);
+    ExpectThrows([&] {
+      (void)s.Sql("SELECT CASE WHEN 1 % 0 = 0 THEN NULL ELSE NULL END AS r").Collect();
+    }, ErrorCode::Invalid);
+    ExpectThrows([&] {
+      (void)s.Sql("SELECT COALESCE(CASE WHEN 1 % 0 = 0 THEN NULL ELSE NULL END, 'ok') AS r").Collect();
+    }, ErrorCode::Invalid);
+    auto r_empty_cond = s.Sql("SELECT COALESCE(CASE WHEN 1 % 0 = 0 THEN NULL ELSE NULL END, 'ok') AS r FROM empty_t").Collect();
+    CHECK(r_empty_cond.num_rows() == 0 && r_empty_cond.schema().fields[0].type == Type::Utf8);
+
+    // Same-type VARCHAR casts still allow subsequent explicit casts to Boolean, Decimal128
+    // (preserving half-away-from-zero rounding), Float64, Float32, and Date32.
+    auto r_vcast = s.Sql(
+        "SELECT CAST(CAST('true' AS VARCHAR) AS BOOLEAN) AS b,"
+        " CAST(CAST('0.9' AS VARCHAR) AS DECIMAL(4, 0)) AS d,"
+        " CAST(CAST('1.25' AS VARCHAR) AS DOUBLE) AS f64,"
+        " CAST(CAST('1.25' AS VARCHAR) AS REAL) AS f32,"
+        " CAST(CAST('2024-05-01' AS VARCHAR) AS DATE) AS dt").Collect();
+    CHECK(BoolValues(r_vcast, 0) == (std::vector<std::optional<bool>>{true}));
+    CHECK(IntValues(r_vcast, 1) == (std::vector<std::optional<int64_t>>{1}));
+    CHECK(r_vcast.schema().fields[2].type == Type::Float64);
+    CHECK(std::abs(Load<double>(detail::Columns(r_vcast.batches()[0])[2], 0) - 1.25) < 1e-12);
+    CHECK(r_vcast.schema().fields[3].type == Type::Float32);
+    CHECK(std::abs(Load<float>(detail::Columns(r_vcast.batches()[0])[3], 0) - 1.25f) < 1e-6f);
+    CHECK(r_vcast.schema().fields[4].type == Type::Date32);
+  }
+
+  // Folding must leave failing constant expressions deferred until a row evaluates them.
+  {
+    auto empty_mod = s.Sql("SELECT 1 % 0 AS r FROM empty_t").Collect();
+    CHECK(empty_mod.num_rows() == 0);
+    auto empty_ovf = s.Sql("SELECT CAST(1000 AS DECIMAL(2, 0)) AS r FROM empty_t").Collect();
+    CHECK(empty_ovf.num_rows() == 0);
+    auto empty_cast = s.Sql("SELECT CAST('abc' AS INT) AS r FROM empty_t").Collect();
+    CHECK(empty_cast.num_rows() == 0);
+    auto safe_branch = s.Sql("SELECT CASE WHEN x > 0 THEN 1 % 0 ELSE x END AS r FROM t ORDER BY id").Collect();
+    CHECK(IntValues(safe_branch, 0) == (std::vector<std::optional<int64_t>>{-5, 0}));
+    auto short_circuit = s.Sql("SELECT CASE WHEN false THEN 1 % 0 ELSE 42 END AS r").Collect();
+    CHECK(IntValues(short_circuit, 0) == (std::vector<std::optional<int64_t>>{42}));
+    ExpectThrows([&] { (void)s.Sql("SELECT 1 % 0 AS r FROM t").Collect(); }, ErrorCode::Invalid);
+    ExpectThrows([&] { (void)s.Sql("SELECT CAST(1000 AS DECIMAL(2, 0)) AS r FROM t").Collect(); }, ErrorCode::Invalid);
+    ExpectThrows([&] { (void)s.Sql("SELECT CAST('abc' AS INT) AS r FROM t").Collect(); }, ErrorCode::Invalid);
+  }
+
+  // Constant folding handles NULL results and all scalar types, including large text/binary.
+  {
+    auto null_res = s.Sql("SELECT 1 + CAST(NULL AS INT) AS a, NULLIF(5, 5) AS b, NULLIF(5, 6) AS c").Collect();
+    CHECK(IntValues(null_res, 0) == (std::vector<std::optional<int64_t>>{std::nullopt}));
+    CHECK(IntValues(null_res, 1) == (std::vector<std::optional<int64_t>>{std::nullopt}));
+    CHECK(IntValues(null_res, 2) == (std::vector<std::optional<int64_t>>{5}));
+
+    auto text_res = s.Sql("SELECT LOWER(CAST('HELLO' AS VARCHAR)) AS a, UPPER('ab' || 'cd') AS b").Collect();
+    CHECK(StringValues(text_res, 0) == (std::vector<std::optional<std::string>>{"hello"}));
+    CHECK(StringValues(text_res, 1) == (std::vector<std::optional<std::string>>{"ABCD"}));
+  }
+}
+
 #ifdef QUIXOTE_TEST_PARQUET
 void ParquetSqlTests() {
   auto rt = MakeTestRuntime({2, 1, 16 << 20});
   Session s(rt, 4 << 20);
   const auto tmp = std::filesystem::temp_directory_path() / "quixote_sql_parquet_test.parquet";
+  const auto tmp_rg = std::filesystem::temp_directory_path() / "quixote_sql_parquet_fold_test.parquet";
   std::filesystem::remove(tmp);
+  std::filesystem::remove(tmp_rg);
 
-  // Without EnableParquetSql, read_parquet and COPY fail cleanly with NotImplemented
+  // Without EnableParquetSql, read_parquet, bare file literals, and COPY fail cleanly with NotImplemented
   ExpectThrows([&] { (void)s.Sql("SELECT * FROM read_parquet('" + tmp.string() + "')"); }, ErrorCode::NotImplemented);
+  ExpectThrows([&] { (void)s.Sql("SELECT * FROM '" + tmp.string() + "'"); }, ErrorCode::NotImplemented);
 
   EnableParquetSql(s);
   s.RegisterTable("src", TwoIntTable("id", "v", {1, 2, 3}, {10, 20, 30}));
   s.Execute("COPY (SELECT id, v FROM src ORDER BY id) TO '" + tmp.string() + "' (FORMAT PARQUET)");
 
-  // read_parquet table function
+  // read_parquet table function and bare file literal
   auto r1 = s.Sql("SELECT SUM(v) AS total FROM read_parquet('" + tmp.string() + "')").Collect();
   CHECK(IntValues(r1, 0) == (std::vector<std::optional<int64_t>>{60}));
+  auto r1b = s.Sql("SELECT SUM(p.v) AS total FROM '" + tmp.string() + "' AS p").Collect();
+  CHECK(IntValues(r1b, 0) == (std::vector<std::optional<int64_t>>{60}));
+
+  // DESCRIBE on bare Parquet literal
+  auto desc = s.Sql("DESCRIBE '" + tmp.string() + "'").Collect();
+  CHECK(desc.num_rows() == 2);
 
   // RegisterParquet catalog entry
   RegisterParquet(s, "pq_tbl", tmp.string());
   auto r2 = s.Sql("SELECT id FROM pq_tbl WHERE v >= 20 ORDER BY id").Collect();
   CHECK(IntValues(r2, 0) == (std::vector<std::optional<int64_t>>{2, 3}));
 
+  // Constant-folded filter expressions must prune Parquet row groups.
+  s.RegisterTable("rg_src", TwoIntTable("id", "v", {1, 2, 3, 4}, {10, 20, 100, 110}));
+  WriteParquet(s.Sql("SELECT id, CAST(v AS SMALLINT) AS s FROM rg_src ORDER BY id"), tmp_rg.string(),
+               {.row_group_rows = 2, .page_rows = 2, .overwrite = true});
+  RegisterParquet(s, "pq_rg", tmp_rg.string());
+  auto stream = s.Sql("SELECT id FROM pq_rg WHERE s >= 50 + 50 ORDER BY id").Stream({.profile = true});
+  std::vector<int64_t> ids;
+  while (auto batch = stream.Next()) {
+    const auto& data = detail::Columns(*batch)[0];
+    for (uint64_t r = 0; r < batch->num_rows(); ++r) ids.push_back(Load<int64_t>(data, data.offset + r));
+  }
+  CHECK(ids == (std::vector<int64_t>{3, 4}));
+  auto prof = stream.profile();
+  CHECK(prof.has_value());
+  bool found_scan = false;
+  for (const auto& op : prof->operators) {
+    if (op.name == "ParquetScan") {
+      found_scan = true;
+      CHECK(op.row_groups_total == 2);
+      CHECK(op.row_groups_pruned == 1);
+    }
+  }
+  CHECK(found_scan);
+
+  // Multi-row-group Parquet TopK and Sort must preserve exact source tie order
+  // across multiple worker contexts (including nulls, offsets, and filters).
+  auto rt4 = MakeTestRuntime({4, 2, 32 << 20});
+  Session s4(rt4, 16 << 20);
+  EnableParquetSql(s4);
+  const auto tmp_ties = std::filesystem::temp_directory_path() / "quixote_sql_parquet_ties_test.parquet";
+  std::filesystem::remove(tmp_ties);
+  {
+    std::vector<std::optional<int64_t>> row_ids, keys;
+    for (int64_t i = 0; i < 160; ++i) {
+      row_ids.push_back(i);
+      if (i % 7 == 0) keys.push_back(std::nullopt);
+      else keys.push_back((i * 13) % 5);  // heavy ties across all row groups
+    }
+    Table ref = TwoIntTable("id", "k", row_ids, keys);
+    s4.RegisterTable("ref_ties", ref);
+    WriteParquet(s4.Sql("SELECT id, k FROM ref_ties"), tmp_ties.string(),
+                 {.row_group_rows = 20, .page_rows = 10, .overwrite = true});
+    RegisterParquet(s4, "pq_ties", tmp_ties.string());
+
+    auto check_same = [&](const std::string& ref_sql, const std::string& pq_sql, bool expect_topk) {
+      auto expected = s4.Sql(ref_sql).Collect({.max_contexts = 1});
+      auto pq_stream = s4.Sql(pq_sql).Stream({.max_contexts = 4, .profile = true});
+      std::vector<Batch> batches;
+      while (auto b = pq_stream.Next()) batches.push_back(std::move(*b));
+      auto actual = Table::FromBatches(expected.schema(), std::move(batches));
+      CHECK(IntValues(actual, 0) == IntValues(expected, 0));
+      if (expected.schema().fields.size() > 1) CHECK(IntValues(actual, 1) == IntValues(expected, 1));
+      if (expect_topk) {
+        auto p = pq_stream.profile();
+        CHECK(p.has_value());
+        bool has_topk = false, has_sort = false;
+        for (const auto& op : p->operators) {
+          if (op.name == "TopK") has_topk = true;
+          if (op.name == "Sort") has_sort = true;
+        }
+        CHECK(has_topk);
+        CHECK(!has_sort);
+      }
+    };
+
+    check_same("SELECT id FROM ref_ties ORDER BY k DESC NULLS LAST LIMIT 15",
+               "SELECT id FROM pq_ties ORDER BY k DESC NULLS LAST LIMIT 15", true);
+    check_same("SELECT id FROM ref_ties ORDER BY k DESC NULLS FIRST LIMIT 15 OFFSET 5",
+               "SELECT id FROM pq_ties ORDER BY k DESC NULLS FIRST LIMIT 15 OFFSET 5", true);
+    check_same("SELECT id, k FROM ref_ties ORDER BY k ASC NULLS FIRST LIMIT 25",
+               "SELECT id, k FROM pq_ties ORDER BY k ASC NULLS FIRST LIMIT 25", true);
+    check_same("SELECT id, k FROM ref_ties WHERE id % 2 = 0 ORDER BY k DESC NULLS LAST LIMIT 12",
+               "SELECT id, k FROM pq_ties WHERE id % 2 = 0 ORDER BY k DESC NULLS LAST LIMIT 12", true);
+    check_same("SELECT id, k FROM ref_ties ORDER BY k DESC NULLS LAST",
+               "SELECT id, k FROM pq_ties ORDER BY k DESC NULLS LAST", false);
+  }
+  std::filesystem::remove(tmp_ties);
+
+  // Glob expansion (*, ?, [...], **), list of globs, literal bracket filename, and symlink cycle guard
+  const auto root = std::filesystem::temp_directory_path() / "quixote_sql_parquet_globs";
+  std::filesystem::remove_all(root);
+  std::filesystem::create_directories(root / "sub" / "deep");
+  s.RegisterTable("p0", TwoIntTable("id", "v", {1}, {10}));
+  s.RegisterTable("p1", TwoIntTable("id", "v", {2}, {20}));
+  s.RegisterTable("p2", TwoIntTable("id", "v", {3}, {30}));
+  s.RegisterTable("p3", TwoIntTable("id", "v", {4}, {40}));
+  s.Execute("COPY (SELECT id, v FROM p0) TO '" + (root / "part-0.parquet").string() + "' (FORMAT PARQUET)");
+  s.Execute("COPY (SELECT id, v FROM p1) TO '" + (root / "part-1.parquet").string() + "' (FORMAT PARQUET)");
+  s.Execute("COPY (SELECT id, v FROM p2) TO '" + (root / "sub" / "part-2.parquet").string() + "' (FORMAT PARQUET)");
+  s.Execute("COPY (SELECT id, v FROM p3) TO '" + (root / "sub" / "deep" / "part-3.parquet").string() + "' (FORMAT PARQUET)");
+  s.Execute("COPY (SELECT id, v FROM p0) TO '" + (root / "file[1].parquet").string() + "' (FORMAT PARQUET)");
+  std::error_code sym_ec;
+  std::filesystem::create_directory_symlink(root, root / "sub" / "loop", sym_ec);
+
+  auto g_star = s.Sql("SELECT SUM(v) FROM '" + (root / "part-*.parquet").string() + "'").Collect();
+  CHECK(IntValues(g_star, 0) == (std::vector<std::optional<int64_t>>{30}));
+  auto g_qmark = s.Sql("SELECT SUM(v) FROM read_parquet('" + (root / "part-?.parquet").string() + "')").Collect();
+  CHECK(IntValues(g_qmark, 0) == (std::vector<std::optional<int64_t>>{30}));
+  auto g_class = s.Sql("SELECT SUM(v) FROM '" + (root / "part-[0-0].parquet").string() + "'").Collect();
+  CHECK(IntValues(g_class, 0) == (std::vector<std::optional<int64_t>>{10}));
+  auto g_neg = s.Sql("SELECT SUM(v) FROM '" + (root / "part-[!0].parquet").string() + "'").Collect();
+  CHECK(IntValues(g_neg, 0) == (std::vector<std::optional<int64_t>>{20}));
+  auto g_rec = s.Sql("SELECT SUM(v) FROM '" + (root / "**" / "part-*.parquet").string() + "'").Collect();
+  CHECK(IntValues(g_rec, 0) == (std::vector<std::optional<int64_t>>{100}));
+  auto g_list = s.Sql("SELECT SUM(v) FROM read_parquet(['" + (root / "part-0.parquet").string() + "', '" +
+                      (root / "sub" / "**" / "*.parquet").string() + "'])").Collect();
+  CHECK(IntValues(g_list, 0) == (std::vector<std::optional<int64_t>>{80}));
+  auto g_lit_bracket = s.Sql("SELECT SUM(v) FROM '" + (root / "file[1].parquet").string() + "'").Collect();
+  CHECK(IntValues(g_lit_bracket, 0) == (std::vector<std::optional<int64_t>>{10}));
+
+  // ScanParquet and RegisterParquet expand globs too
+  auto scan_glob = ScanParquet(s, (root / "**" / "part-*.parquet").string()).Collect();
+  CHECK(scan_glob.num_rows() == 4);
+  RegisterParquet(s, "pq_glob", std::vector<std::string>{(root / "part-*.parquet").string(),
+                                                         (root / "sub" / "part-*.parquet").string()});
+  auto r_glob = s.Sql("SELECT SUM(v) FROM pq_glob").Collect();
+  CHECK(IntValues(r_glob, 0) == (std::vector<std::optional<int64_t>>{60}));
+
+  // Registered literal path with glob characters must not re-expand as a glob if deleted later.
+  s.Execute("COPY (SELECT id, v FROM p1) TO '" + (root / "file1.parquet").string() + "' (FORMAT PARQUET)");
+  RegisterParquet(s, "pq_lit_bracket", (root / "file[1].parquet").string());
+  auto r_lit = s.Sql("SELECT SUM(v) FROM pq_lit_bracket").Collect();
+  CHECK(IntValues(r_lit, 0) == (std::vector<std::optional<int64_t>>{10}));
+  std::filesystem::remove(root / "file[1].parquet");
+  ExpectThrows([&] { (void)s.Sql("SELECT SUM(v) FROM pq_lit_bracket"); }, ErrorCode::IO);
+
+  // Unmatched glob reports ErrorCode::IO
+  ExpectThrows([&] { (void)s.Sql("SELECT * FROM '" + (root / "nope-*.parquet").string() + "'"); }, ErrorCode::IO);
+
+  std::filesystem::remove_all(root);
+
+  // Direct Parquet FetchPositions scan tests + native SQL late-topk tests.
+  {
+    const auto dir = MakeTestDirectory("quixote-sql-late-topk");
+    const auto pq_single = (dir / "wide.parquet").string();
+    const auto pq_part1 = (dir / "part1.parquet").string();
+    const auto pq_part2 = (dir / "part2.parquet").string();
+
+    // 2000 rows: 10 row groups of 200 rows, 4 pages of 50 rows each.
+    std::vector<std::optional<int64_t>> ids, keys;
+    std::vector<std::optional<std::string>> labels;
+    ids.reserve(2000);
+    keys.reserve(2000);
+    labels.reserve(2000);
+    for (int64_t i = 0; i < 2000; ++i) {
+      ids.push_back(i);
+      if (i % 125 == 42) keys.push_back(100);  // 8 tied winners in part1 (0..999) and 8 in part2 (1000..1999)
+      else if (i % 19 == 0) keys.push_back(std::nullopt);
+      else keys.push_back((i * 37) % 23);  // heavy ties across every RG & page
+      if (i % 11 == 0) labels.push_back(std::nullopt);
+      else labels.push_back("row_" + std::to_string(i));
+    }
+    auto make_wide = [&](int64_t start, int64_t count) {
+      std::vector<std::optional<int64_t>> sub_id(ids.begin() + start, ids.begin() + start + count);
+      std::vector<std::optional<int64_t>> sub_k(keys.begin() + start, keys.begin() + start + count);
+      std::vector<std::optional<std::string>> sub_l(labels.begin() + start, labels.begin() + start + count);
+      Table t_id_l = IntUtf8Table("id", "label", std::move(sub_id), std::move(sub_l));
+      Table t_k = IntTable("k", std::move(sub_k));
+      Schema combined{{{"id", Type::Int64, true}, {"k", Type::Int64, true}, {"label", Type::Utf8, true}}};
+      auto c0 = detail::Columns(t_id_l.batches()[0])[0];
+      auto c1 = detail::Columns(t_k.batches()[0])[0];
+      auto c2 = detail::Columns(t_id_l.batches()[0])[1];
+      auto ledger = std::make_shared<detail::MemoryLedger>();
+      auto budget = std::make_shared<detail::QueryBudget>(ledger, 16 << 20);
+      std::array<detail::Column, 3> cols{c0, c1, c2};
+      return Table::FromBatches(combined, {detail::MakeBatch(budget, combined, static_cast<uint64_t>(count), cols)});
+    };
+
+    Table full_ref = make_wide(0, 2000);
+    s4.RegisterTable("wide_ref", full_ref);
+    WriteParquet(s4.Sql("SELECT id, k, label FROM wide_ref"), pq_single,
+                 {.row_group_rows = 200, .page_rows = 50, .overwrite = true});
+    s4.RegisterTable("part1_ref", make_wide(0, 1000));
+    s4.RegisterTable("part2_ref", make_wide(1000, 1000));
+    WriteParquet(s4.Sql("SELECT id, k, label FROM part1_ref"), pq_part1,
+                 {.row_group_rows = 200, .page_rows = 50, .overwrite = true});
+    WriteParquet(s4.Sql("SELECT id, k, label FROM part2_ref"), pq_part2,
+                 {.row_group_rows = 200, .page_rows = 50, .overwrite = true});
+    RegisterParquet(s4, "wide_pq", pq_single);
+    RegisterParquet(s4, "wide_multi", std::vector<std::string>{pq_part1, pq_part2});
+
+    // Direct ScanPlan::FetchPositions checks.
+    {
+      auto ledger = detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(s4));
+      auto scan = detail::parquet_scan::MakeScan(detail::parquet_scan::OpenFile(pq_single), ledger, std::nullopt);
+      CHECK(scan->CanFetchPositions());
+      CHECK(scan->EstimatedRows() == std::optional<uint64_t>{2000});
+
+      auto make_pos = [](std::initializer_list<uint64_t> items) {
+        return std::make_shared<std::pmr::vector<uint64_t>>(items);
+      };
+      // Invalid position requests rejected.
+      ExpectThrows([&] { (void)scan->FetchPositions(nullptr); }, ErrorCode::Invalid);
+      ExpectThrows([&] { (void)scan->FetchPositions(make_pos({5, 5})); }, ErrorCode::Invalid);
+      ExpectThrows([&] { (void)scan->FetchPositions(make_pos({10, 3})); }, ErrorCode::Invalid);
+      ExpectThrows([&] { (void)scan->FetchPositions(make_pos({2000})); }, ErrorCode::Invalid);
+
+      auto run_fetch = [&](std::pmr::vector<uint64_t> pos, bool check_pruning = false) {
+        auto fetched_plan = scan->FetchPositions(std::make_shared<std::pmr::vector<uint64_t>>(pos));
+        CHECK(fetched_plan && fetched_plan->IsPositionFetch());
+        auto q = detail::QueryAccess::Make(s4, std::make_shared<detail::Input>(fetched_plan));
+        auto res = q.Collect({.max_contexts = 4, .profile = true});
+        auto got_ids = IntValues(res, 0);
+        CHECK(got_ids.size() == pos.size());
+        for (size_t i = 0; i < pos.size(); ++i) CHECK(got_ids[i] == static_cast<int64_t>(pos[i]));
+        if (check_pruning) {
+          auto p = res.profile();
+          CHECK(p.has_value());
+          bool found_fetch = false;
+          for (const auto& op : p->operators) {
+            if (op.name == "Fetch") {
+              found_fetch = true;
+              CHECK(op.row_groups_total == 10);
+              CHECK(op.row_groups_pruned == 9);
+              CHECK(op.pages_pruned > 0);
+            }
+          }
+          CHECK(found_fetch);
+        }
+      };
+
+      // Empty, single row in middle (prunes 9/10 RGs + pages), boundaries, and every row.
+      run_fetch({});
+      run_fetch({1125}, true);
+      run_fetch({0, 49, 50, 199, 200, 1999});
+      std::pmr::vector<uint64_t> all_pos(2000);
+      for (uint64_t i = 0; i < 2000; ++i) all_pos[i] = i;
+      run_fetch(std::move(all_pos));
+    }
+
+    // Later-column offset-index ResourceLimit fallback: column 0's offset index fits,
+    // a later column's ReadLocations exceeds the query budget, and sequential fallback
+    // must complete cleanly without reusing freed page locations (exercised under ASan).
+    {
+      constexpr int64_t n_rows = 10000;
+      std::vector<std::optional<int64_t>> c0(n_rows), c1(n_rows);
+      for (int64_t i = 0; i < n_rows; ++i) {
+        c0[i] = i;
+        c1[i] = i * 3 + 7;
+      }
+      const auto pq_idx = (dir / "many_pages.parquet").string();
+      s4.RegisterTable("many_pages_ref", TwoIntTable("id", "val", std::move(c0), std::move(c1)));
+      // 1 row group of 10,000 rows with 5 rows/page -> 2,000 pages per column (~48 KiB
+      // locations + ~30 KiB wire bytes per column).
+      WriteParquet(s4.Sql("SELECT id, val FROM many_pages_ref"), pq_idx,
+                   {.row_group_rows = n_rows, .page_rows = 5, .overwrite = true});
+
+      auto tight_rt = MakeTestRuntime({1, 1, 2 << 20});
+      auto ledger = detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(Session(tight_rt, 1 << 20)));
+      auto scan = detail::parquet_scan::MakeScan(detail::parquet_scan::OpenFile(pq_idx), ledger, std::nullopt);
+      auto fetched = scan->FetchPositions(std::make_shared<std::pmr::vector<uint64_t>>(
+          std::initializer_list<uint64_t>{7777}));
+      // Baseline with ample memory uses offset indexes for both columns (minimal io_reads).
+      uint64_t indexed_reads = 0;
+      {
+        Session wide_s(tight_rt, 1 << 20);
+        auto res = detail::QueryAccess::Make(wide_s, std::make_shared<detail::Input>(fetched))
+            .Collect({.max_contexts = 1, .profile = true});
+        CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{7777}));
+        CHECK(IntValues(res, 1) == (std::vector<std::optional<int64_t>>{7777 * 3 + 7}));
+        auto prof = res.profile();
+        CHECK(prof.has_value());
+        for (const auto& op : prof->operators)
+          if (op.name == "Fetch") indexed_reads = op.io_reads;
+        CHECK(indexed_reads > 0);
+      }
+      // Sweep tight budgets spanning the window where column 0's offset index fits
+      // while column 1's offset index exceeds the budget, forcing sequential fallback
+      // (more io_reads than indexed access) without reusing freed page locations.
+      bool saw_fallback_success = false;
+      for (uint64_t lim = 64ULL << 10; lim <= (256ULL << 10); lim += (8ULL << 10)) {
+        Session tight_s(tight_rt, lim);
+        try {
+          auto res = detail::QueryAccess::Make(tight_s, std::make_shared<detail::Input>(fetched))
+              .Collect({.max_contexts = 1, .profile = true});
+          CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{7777}));
+          CHECK(IntValues(res, 1) == (std::vector<std::optional<int64_t>>{7777 * 3 + 7}));
+          uint64_t reads = 0;
+          auto prof = res.profile();
+          CHECK(prof.has_value());
+          for (const auto& op : prof->operators)
+            if (op.name == "Fetch") reads = op.io_reads;
+          if (reads > indexed_reads) saw_fallback_success = true;
+        } catch (const EngineError& e) {
+          CHECK(e.code() == ErrorCode::ResourceLimit);
+        }
+        CHECK(tight_rt->stats().working_live_bytes == 0);
+      }
+      CHECK(saw_fallback_success);
+    }
+
+    // End-to-end SQL late-topk checks on single-file and multi-file Parquet.
+    auto check_late = [&](const std::string& ref_sql, const std::string& pq_sql, bool expect_late) {
+      auto expected = s4.Sql(ref_sql).Collect({.max_contexts = 1});
+      auto actual = s4.Sql(pq_sql).Collect({.max_contexts = 4, .profile = true});
+      CHECK(actual.num_rows() == expected.num_rows());
+      CHECK(actual.schema() == expected.schema());
+      CHECK(IntValues(actual, 0) == IntValues(expected, 0));
+      for (size_t c = 0; c < actual.schema().fields.size(); ++c) {
+        if (actual.schema().fields[c].type == Type::Utf8)
+          CHECK(StringValues(actual, c) == StringValues(expected, c));
+      }
+      auto p = actual.profile();
+      CHECK(p.has_value());
+      bool has_topk = false, has_fetch = false, has_gather = false;
+      for (const auto& op : p->operators) {
+        if (op.name == "TopK") has_topk = true;
+        if (op.name == "Fetch") has_fetch = true;
+        if (op.name == "RankGather") has_gather = true;
+      }
+      CHECK(has_fetch == expect_late);
+      CHECK(has_gather == expect_late);
+      if (expect_late) CHECK(has_topk);
+      return actual;
+    };
+
+    // Eligible: K=10 <= 2000/64=31, defers id & label.
+    check_late("SELECT id, k, label FROM wide_ref ORDER BY k DESC NULLS LAST LIMIT 10",
+               "SELECT id, k, label FROM wide_pq ORDER BY k DESC NULLS LAST LIMIT 10", true);
+    check_late("SELECT id, k, label FROM wide_ref ORDER BY k DESC NULLS FIRST LIMIT 10 OFFSET 5",
+               "SELECT id, k, label FROM wide_pq ORDER BY k DESC NULLS FIRST LIMIT 10 OFFSET 5", true);
+    // Multi-file Parquet with tied winners spanning BOTH part1 (0..999) and part2 (1000..1999).
+    {
+      auto multi_res = check_late("SELECT id, k, label FROM wide_ref ORDER BY k DESC NULLS LAST LIMIT 15",
+                                  "SELECT id, k, label FROM wide_multi ORDER BY k DESC NULLS LAST LIMIT 15", true);
+      auto multi_ids = IntValues(multi_res, 0);
+      bool has_part1 = false, has_part2 = false;
+      for (const auto& id : multi_ids) {
+        CHECK(id.has_value());
+        if (*id < 1000) has_part1 = true;
+        if (*id >= 1000) has_part2 = true;
+      }
+      CHECK(has_part1 && has_part2);
+    }
+    // Unselected sort key (SQL limit before drop-extra + late materialization).
+    check_late("SELECT id, label FROM wide_ref ORDER BY k ASC NULLS FIRST LIMIT 12",
+               "SELECT id, label FROM wide_pq ORDER BY k ASC NULLS FIRST LIMIT 12", true);
+    // Filter leaving 0 rows.
+    check_late("SELECT id, k, label FROM wide_ref WHERE k > 1000 ORDER BY k DESC LIMIT 10",
+               "SELECT id, k, label FROM wide_pq WHERE k > 1000 ORDER BY k DESC LIMIT 10", true);
+    // Decline: no physical column saved.
+    check_late("SELECT k FROM wide_ref ORDER BY k DESC LIMIT 10",
+               "SELECT k FROM wide_pq ORDER BY k DESC LIMIT 10", false);
+    // Decline: K > total_rows / 64 (100 > 31).
+    check_late("SELECT id, k, label FROM wide_ref ORDER BY k DESC LIMIT 100",
+               "SELECT id, k, label FROM wide_pq ORDER BY k DESC LIMIT 100", false);
+    // Decline: LIMIT 0.
+    check_late("SELECT id, k, label FROM wide_ref ORDER BY k DESC LIMIT 0",
+               "SELECT id, k, label FROM wide_pq ORDER BY k DESC LIMIT 0", false);
+    // Decline: throwing deferred expression (modulo by zero on a losing row must still throw!).
+    {
+      std::vector<std::optional<int64_t>> big_k(2000), big_p(2000);
+      for (int64_t i = 0; i < 2000; ++i) {
+        big_k[i] = i;
+        big_p[i] = (i == 0) ? 0 : i;
+      }
+      const auto pq_ovf = (dir / "overflow.parquet").string();
+      s4.RegisterTable("ovf_ref", TwoIntTable("k", "p", big_k, big_p));
+      WriteParquet(s4.Sql("SELECT k, p FROM ovf_ref"), pq_ovf,
+                   {.row_group_rows = 200, .page_rows = 50, .overwrite = true});
+      RegisterParquet(s4, "ovf_pq", pq_ovf);
+      // Row 0 has k=0 (losing row for ORDER BY k DESC LIMIT 5) and p=0; 100 % p MUST still fail!
+      ExpectThrows([&] {
+        (void)s4.Sql("SELECT k, 100 % p AS q FROM ovf_ref ORDER BY k DESC LIMIT 5").Collect();
+      }, ErrorCode::Invalid);
+      ExpectThrows([&] {
+        (void)s4.Sql("SELECT k, 100 % p AS q FROM ovf_pq ORDER BY k DESC LIMIT 5").Collect();
+      }, ErrorCode::Invalid);
+    }
+    std::filesystem::remove_all(dir);
+  }
   std::filesystem::remove(tmp);
+  std::filesystem::remove(tmp_rg);
 }
 #endif
+
+void TopKUnselectedSortKeyTests() {
+  auto rt = MakeTestRuntime({2, 1, 16 << 20});
+  Session s(rt, 4 << 20);
+  s.RegisterTable("items", TwoIntTable("id", "score", {1, 2, 3, 4, 5}, {30, 50, 50, 10, 40}));
+
+  auto check_topk = [&](const std::string& sql, const std::vector<std::optional<int64_t>>& expected) {
+    auto stream = s.Sql(sql).Stream({.profile = true});
+    std::vector<Batch> batches;
+    while (auto b = stream.Next()) batches.push_back(std::move(*b));
+    auto table = Table::FromBatches(Schema{{{"id", Type::Int64}}}, std::move(batches));
+    CHECK(IntValues(table, 0) == expected);
+    auto prof = stream.profile();
+    CHECK(prof.has_value());
+    bool has_topk = false, has_sort = false;
+    for (const auto& op : prof->operators) {
+      if (op.name == "TopK") has_topk = true;
+      if (op.name == "Sort") has_sort = true;
+    }
+    CHECK(has_topk);
+    CHECK(!has_sort);
+  };
+
+  check_topk("SELECT id FROM items ORDER BY score DESC LIMIT 3", {2, 3, 5});
+  check_topk("SELECT id FROM items ORDER BY score DESC LIMIT 2 OFFSET 1", {3, 5});
+  check_topk("SELECT id FROM items ORDER BY score * -1 LIMIT 2", {2, 3});
+
+  // LIMIT 0 with unselected sort key still returns empty table with right schema.
+  auto empty = s.Sql("SELECT id FROM items ORDER BY score DESC LIMIT 0").Collect();
+  CHECK(empty.num_rows() == 0);
+  CHECK(empty.schema().fields.size() == 1);
+  CHECK(empty.schema().fields[0].name == "id");
+}
 
 }  // namespace
 
@@ -965,6 +1582,8 @@ int main() {
   CatalogConsistencyTests();
   FailedRegistrationTests();
   ReviewRegressionTests();
+  ConstantFoldingAndDecimalLiteralTests();
+  TopKUnselectedSortKeyTests();
 #ifdef QUIXOTE_TEST_PARQUET
   ParquetSqlTests();
 #endif

@@ -47,6 +47,9 @@ Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const 
 
 // Evaluates a constant expression to a literal (or nullopt if NULL) using Quixote kernels.
 std::optional<Expr> FoldConstant(const Session& session, Expr expr, Type target_type);
+// Evaluates a constant scalar expression to a literal or TypedNull; returns nullopt if
+// folding is skipped (nested type, oversized string, or a deferred runtime error).
+std::optional<Expr> TryFoldConstant(const Session& session, Expr expr, Type target_type);
 
 // Converts a BoundParam to a Quixote Expr literal.
 Expr ParamToExpr(const BoundParam& param);

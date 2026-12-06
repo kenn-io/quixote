@@ -1,7 +1,9 @@
 """SQL results on small inputs where a planner shortcut would change the answer."""
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 import gc
+import math
+import os
 import weakref
 
 import pyarrow as pa
@@ -428,3 +430,254 @@ def test_insert_into_derived_and_temporary_tables(session):
 def test_timestamp_literals_with_utc_offsets(session, literal, expected):
     value = rows(session, f"SELECT TIMESTAMP WITH TIME ZONE '{literal}' AS t")[0]["t"]
     assert value.tzinfo is not None and value.strftime("%Y-%m-%d %H:%M:%S.%f").startswith(expected)
+
+
+def test_integer_literal_decimal_sizing(session):
+    session.register("prices", pa.table({
+        "disc": pa.array([Decimal("0.05")], pa.decimal128(15, 2)),
+        "hi": pa.array([Decimal("0.05")], pa.decimal128(38, 25)),
+    }))
+    tbl = pa.table(session.sql("""
+        SELECT
+            1 - disc AS a,
+            -1 - disc AS b,
+            00001 - disc AS c,
+            1000 * disc AS d,
+            CAST(1 AS BIGINT) - disc AS explicit_cast,
+            CASE WHEN TRUE THEN disc ELSE 0 END AS case_zero,
+            COALESCE(hi, 0) AS coal_zero
+        FROM prices
+    """).collect())
+    assert tbl.schema.field("a").type == pa.decimal128(16, 2)
+    assert tbl.schema.field("b").type == pa.decimal128(16, 2)
+    assert tbl.schema.field("c").type == pa.decimal128(16, 2)
+    assert tbl.schema.field("d").type == pa.decimal128(20, 2)
+    assert tbl.schema.field("explicit_cast").type == pa.decimal128(22, 2)
+    assert tbl.schema.field("case_zero").type == pa.decimal128(15, 2)
+    assert tbl.schema.field("coal_zero").type == pa.decimal128(38, 25)
+    assert tbl.to_pylist() == [{
+        "a": Decimal("0.95"),
+        "b": Decimal("-1.05"),
+        "c": Decimal("0.95"),
+        "d": Decimal("50.00"),
+        "explicit_cast": Decimal("0.95"),
+        "case_zero": Decimal("0.05"),
+        "coal_zero": Decimal("0.0500000000000000000000000"),
+    }]
+
+
+def test_constant_folding_semantics_and_deferred_errors(session):
+    session.register("empty", pa.table({"x": pa.array([], type=pa.int64())}))
+    session.register("neg", pa.table({"x": pa.array([-3, 0], type=pa.int64())}))
+
+    # Runtime failures inside constant expressions must stay deferred until a row evaluates them.
+    assert rows(session, "SELECT 1 % 0 AS r FROM empty") == []
+    assert rows(session, "SELECT CAST(1000 AS DECIMAL(2, 0)) AS r FROM empty") == []
+    assert rows(session, "SELECT CAST('abc' AS INTEGER) AS r FROM empty") == []
+    assert rows(session, "SELECT CASE WHEN x > 0 THEN 1 % 0 ELSE x END AS r FROM neg ORDER BY x") == [
+        {"r": -3},
+        {"r": 0},
+    ]
+    assert rows(session, "SELECT CASE WHEN FALSE THEN 1 % 0 ELSE 42 END AS r") == [{"r": 42}]
+    with pytest.raises(ValueError):
+        rows(session, "SELECT 1 % 0 AS r FROM neg")
+    with pytest.raises(ValueError):
+        rows(session, "SELECT CAST(1000 AS DECIMAL(2, 0)) AS r FROM neg")
+    with pytest.raises(ValueError):
+        rows(session, "SELECT CAST('abc' AS INTEGER) AS r FROM neg")
+
+    # Constant folding covers NULL results, floats, decimals, dates, uint64, and large text.
+    session.register("large_src", pa.table({
+        "s": pa.array(["x"], type=pa.large_string()),
+    }))
+    folded = rows(session, """
+        SELECT
+            1 + CAST(NULL AS INTEGER) AS null_add,
+            NULLIF(5, 5) AS null_eq,
+            NULLIF(5, 6) AS keep_neq,
+            0.06 - 0.01 AS dec_sub,
+            LOWER('Quixote') || '!' AS txt,
+            CAST(1.5 AS REAL) + CAST(2.25 AS REAL) AS f32,
+            CAST('18446744073709551615' AS UBIGINT) + CAST(0 AS UBIGINT) AS u64_max,
+            -0.0::DOUBLE AS neg_zero,
+            (0.0::DOUBLE / 0.0::DOUBLE) AS nan_val
+    """)[0]
+    assert folded["null_add"] is None
+    assert folded["null_eq"] is None
+    assert folded["keep_neq"] == 5
+    assert folded["dec_sub"] == Decimal("0.05")
+    assert folded["txt"] == "quixote!"
+    assert folded["f32"] == pytest.approx(3.75)
+    assert folded["u64_max"] == (1 << 64) - 1
+    assert math.copysign(1.0, folded["neg_zero"]) == -1.0
+    assert math.isnan(folded["nan_val"])
+    assert rows(session, "SELECT s FROM large_src WHERE s = LOWER('X')")[0]["s"] == "x"
+
+
+@pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+def test_constant_folding_enables_parquet_row_group_pruning(tmp_path):
+    import pyarrow.parquet as pq
+
+    path = tmp_path / "folded_prune.parquet"
+    pq.write_table(
+        pa.table({
+            "x": pa.array([1, 2, 100, 110], type=pa.int64()),
+            "d": pa.array(
+                [Decimal("0.01"), Decimal("0.02"), Decimal("0.06"), Decimal("0.07")],
+                pa.decimal128(15, 2),
+            ),
+            "s": pa.array(["alpha", "beta", "zebra", "zz"], type=pa.string()),
+            "dt": pa.array(
+                [date(2024, 1, 1), date(2024, 1, 2), date(2024, 7, 1), date(2024, 7, 2)],
+                type=pa.date32(),
+            ),
+        }),
+        path,
+        row_group_size=2,
+        write_statistics=True,
+    )
+    with make_runtime(cpu_threads=2, io_threads=1) as rt, qe.Session(rt) as s:
+        s.register("pq_tbl", s.scan_parquet(path))
+        for sql, want_x in [
+            ("SELECT x FROM pq_tbl WHERE x >= 50 + 50 ORDER BY x", [100, 110]),
+            ("SELECT x FROM pq_tbl WHERE d >= 0.06 - 0.01 AND d <= 0.06 + 0.01 ORDER BY x", [100, 110]),
+            ("SELECT x FROM pq_tbl WHERE d < 1 - 0.96 ORDER BY x", [1, 2]),
+            ("SELECT x FROM pq_tbl WHERE s = LOWER('ZEBRA')", [100]),
+            ("SELECT x FROM pq_tbl WHERE dt >= DATE '2024-01-01' + INTERVAL '150' DAY ORDER BY x", [100, 110]),
+        ]:
+            result = s.sql(sql).collect(profile=True)
+            assert pa.table(result)["x"].to_pylist() == want_x
+            scan = next(op for op in result.profile.operators if op["name"] == "ParquetScan")
+            assert scan["row_groups_total"] == 2 and scan["row_groups_pruned"] == 1, sql
+
+
+@pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+def test_between_enables_parquet_pruning_page_index_and_fused_q6(tmp_path):
+    import pyarrow.parquet as pq
+
+    # Multi-row-group, multi-page Parquet file with statistics and page indexes.
+    path = tmp_path / "between_prune.parquet"
+    n = 1024
+    pq.write_table(
+        pa.table({
+            "i32": pa.array(list(range(n)), type=pa.int32()),
+            "i64": pa.array(list(range(n)), type=pa.int64()),
+            "d": pa.array([Decimal(i) / Decimal(100) for i in range(n)], pa.decimal128(15, 2)),
+            "dt": pa.array([date(2024, 1, 1) + timedelta(days=i) for i in range(n)], type=pa.date32()),
+            "s": pa.array([f"k{i:04d}" for i in range(n)], type=pa.string()),
+            "ls": pa.array([f"k{i:04d}" for i in range(n)], type=pa.large_string()),
+        }),
+        path,
+        row_group_size=512,
+        max_rows_per_page=128,
+        write_batch_size=128,
+        use_dictionary=False,
+        write_statistics=True,
+        write_page_index=True,
+        store_decimal_as_integer=True,
+        compression="NONE",
+    )
+    with make_runtime(cpu_threads=2, io_threads=1) as rt, qe.Session(rt) as s:
+        s.register("bt", s.scan_parquet(path))
+        for sql, want in [
+            ("SELECT i32 FROM bt WHERE i32 BETWEEN 700 AND 702 ORDER BY i32", [700, 701, 702]),
+            ("SELECT i32 FROM bt WHERE i32 BETWEEN SYMMETRIC 702 AND 700 ORDER BY i32", [700, 701, 702]),
+            ("SELECT i32 FROM bt WHERE i64 BETWEEN 700 AND 702 ORDER BY i32", [700, 701, 702]),
+            ("SELECT i32 FROM bt WHERE d BETWEEN 7.01 - 0.01 AND 7.01 + 0.01 ORDER BY i32", [700, 701, 702]),
+            ("SELECT i32 FROM bt WHERE d BETWEEN 7.005 AND 7.025 ORDER BY i32", [701, 702]),
+            ("SELECT i32 FROM bt WHERE dt BETWEEN DATE '2024-01-01' + INTERVAL '700' DAY AND DATE '2024-01-01' + INTERVAL '702' DAY ORDER BY i32", [700, 701, 702]),
+            ("SELECT i32 FROM bt WHERE s BETWEEN 'k0700' AND 'k0702' ORDER BY i32", [700, 701, 702]),
+            ("SELECT i32 FROM bt WHERE ls BETWEEN 'k0700' AND 'k0702' ORDER BY i32", [700, 701, 702]),
+            ("SELECT i32 FROM bt WHERE i32 BETWEEN 700.5 AND 702.5 ORDER BY i32", [701, 702]),
+        ]:
+            res = s.sql(sql).collect(profile=True)
+            assert pa.table(res)["i32"].to_pylist() == want, sql
+            scan = next(op for op in res.profile.operators if op["name"] == "ParquetScan")
+            assert scan["row_groups_total"] == 2 and scan["row_groups_pruned"] == 1, sql
+            assert scan["pages_pruned"] > 0, sql
+
+        # Checked errors before or inside BETWEEN (or in an unsplit AND) must not be pruned away.
+        for bad_sql in [
+            "SELECT i32 FROM bt WHERE 1 % 0 = 0 AND i32 BETWEEN 702 AND 700",
+            "SELECT i32 FROM bt WHERE i32 BETWEEN 702 AND (1 % 0)",
+            "SELECT i32 FROM bt WHERE (i32 BETWEEN 702 AND 700 AND 1 % 0 = 0) OR FALSE",
+        ]:
+            with pytest.raises(ValueError):
+                s.sql(bad_sql).collect()
+
+    # SQL TPC-H Q06 shape with BETWEEN hits the fused FilterAggregate.PartialSum fast path
+    # and prunes disjoint row groups.
+    q6_path = tmp_path / "q6_between.parquet"
+    pq.write_table(
+        pa.table({
+            "l_shipdate": pa.array(
+                [date(1993, 6, 1)] * 64 + [date(1994, 6, 1)] * 64,
+                type=pa.date32(),
+            ),
+            "l_discount": pa.array(
+                [Decimal("0.06")] * 64 + [Decimal("0.04")] * 32 + [Decimal("0.06")] * 32,
+                pa.decimal128(15, 2),
+            ),
+            "l_quantity": pa.array(
+                [Decimal("10.00")] * 128,
+                pa.decimal128(15, 2),
+            ),
+            "l_extendedprice": pa.array(
+                [Decimal("100.00")] * 128,
+                pa.decimal128(15, 2),
+            ),
+        }),
+        q6_path,
+        row_group_size=64,
+        write_statistics=True,
+        store_decimal_as_integer=True,
+        use_dictionary=False,
+        compression="NONE",
+    )
+    with make_runtime(cpu_threads=1, io_threads=1) as rt, qe.Session(rt) as s:
+        s.register("lineitem", s.scan_parquet(q6_path))
+        res = s.sql("""
+            SELECT sum(l_extendedprice * l_discount) AS revenue
+            FROM lineitem
+            WHERE l_shipdate >= DATE '1994-01-01'
+              AND l_shipdate < DATE '1994-01-01' + INTERVAL '1' YEAR
+              AND l_discount BETWEEN 0.06 - 0.01 AND 0.06 + 0.01
+              AND l_quantity < 24
+        """).collect(profile=True)
+        assert pa.table(res).to_pydict() == {"revenue": [Decimal("192.0000")]}
+        scan = next(op for op in res.profile.operators if op["name"] == "ParquetScan")
+        assert scan["row_groups_total"] == 2 and scan["row_groups_pruned"] == 1
+        assert any(span["name"] == "FilterAggregate.PartialSum" for span in res.profile.spans)
+
+
+def test_sql_right_semi_and_right_anti_joins():
+    with make_runtime(cpu_threads=2, io_threads=1) as rt, qe.Session(rt) as s:
+        s.register("l", pa.table({"k": [1, 2, None, 1], "lv": [10, 20, 30, 40]}))
+        s.register("r", pa.table({"k": [1, None, 3, 1, 2], "rv": [5, 15, 25, 35, 45]}))
+
+        # ON equality
+        res = pa.table(s.sql("SELECT * FROM l RIGHT SEMI JOIN r ON l.k = r.k ORDER BY rv").collect())
+        assert res.to_pydict() == {"k": [1, 1, 2], "rv": [5, 35, 45]}
+
+        res = pa.table(s.sql("SELECT * FROM l RIGHT ANTI JOIN r ON l.k = r.k ORDER BY rv").collect())
+        assert res.to_pydict() == {"k": [None, 3], "rv": [15, 25]}
+
+        # ON with residual predicate referencing both sides
+        res = pa.table(s.sql("SELECT * FROM l RIGHT SEMI JOIN r ON l.k = r.k AND l.lv > r.rv ORDER BY rv").collect())
+        assert res.to_pydict() == {"k": [1, 1], "rv": [5, 35]}
+
+        res = pa.table(s.sql("SELECT * FROM l RIGHT ANTI JOIN r ON l.k = r.k AND l.lv > r.rv ORDER BY rv").collect())
+        assert res.to_pydict() == {"k": [None, 3, 2], "rv": [15, 25, 45]}
+
+        # USING
+        res = pa.table(s.sql("SELECT * FROM l RIGHT SEMI JOIN r USING (k) ORDER BY rv").collect())
+        assert res.to_pydict() == {"k": [1, 1, 2], "rv": [5, 35, 45]}
+
+        res = pa.table(s.sql("SELECT * FROM l RIGHT ANTI JOIN r USING (k) ORDER BY rv").collect())
+        assert res.to_pydict() == {"k": [None, 3], "rv": [15, 25]}
+
+        # Left-side columns are not visible in the output of RIGHT SEMI/ANTI JOIN.
+        with pytest.raises(ValueError, match="unknown"):
+            s.sql("SELECT l.lv FROM l RIGHT SEMI JOIN r ON l.k = r.k").collect()
+        with pytest.raises(ValueError, match="unknown"):
+            s.sql("SELECT l.lv FROM l RIGHT ANTI JOIN r ON l.k = r.k").collect()

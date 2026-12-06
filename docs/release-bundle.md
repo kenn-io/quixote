@@ -67,8 +67,8 @@ uv run --no-project --python .venv/bin/python python -m http.server --bind 127.0
 Open `http://127.0.0.1:8000/`. Agents can
 read `docs/llms.txt` and `docs/llms-full.txt` directly. The guide covers
 scalar and nested types, joins, sorting, windows, disk spilling and supported
-Parquet encodings. Build queries with the Python or C++ API. Quixote has no SQL
-parser.
+Parquet encodings. Build queries with the Python or C++ API, SQL, or the ADBC
+driver.
 
 The `evidence/` directory and wheel evidence contain qualification receipts,
-native test images and build flags. See `RELEASE-NOTES.md` for the release scope.
+native test images and build flags. See `CHANGELOG.md` for the release scope.

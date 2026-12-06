@@ -8,7 +8,7 @@ import quixote as qe
 from runtime_factory import make_runtime
 import _quixote_test as support
 
-settle, released = threading.Event(), threading.Event()
+settle, released, ready_sent = threading.Event(), threading.Event(), threading.Event()
 
 
 def interrupted(signum, frame):
@@ -17,6 +17,9 @@ def interrupted(signum, frame):
 
 
 def pull():
+    if ready_sent.is_set():
+        return None
+    ready_sent.set()
     print("READY", flush=True)
     assert settle.wait(30)
     return pa.record_batch({"x": [5]})

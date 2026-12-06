@@ -104,11 +104,12 @@ Column GatherColumn(const std::shared_ptr<QueryBudget>& budget, const Field& fie
 
 Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
     KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
-    uint64_t begin, uint64_t count, Selection selection, bool preserve_storage) {
+    uint64_t begin, uint64_t count, Selection selection, bool preserve_storage,
+    std::optional<Column> row_positions) {
   const bool filtered = selection.has_value();
   const auto rows = filtered ? selection->size() : count;
   std::pmr::vector<Column> columns(resource);
-  columns.reserve(plan.values.size());
+  columns.reserve(plan.values.size() + (row_positions.has_value() ? 1 : 0));
   for (std::size_t c = 0; c < plan.values.size(); ++c) {
     const auto& expr = *plan.values[c];
     if (expr.type.is_nested() && expr.op != Op::Column) {
@@ -156,6 +157,7 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
       columns.push_back(output.Finish());
     }
   }
+  if (row_positions) columns.push_back(std::move(*row_positions));
   return preserve_storage ? MakeSinkBatch(budget, plan.schema, rows, columns) :
                             MakeBatch(budget, plan.schema, rows, columns);
 }

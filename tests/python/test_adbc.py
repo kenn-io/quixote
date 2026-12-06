@@ -1,4 +1,6 @@
 """The bundled ADBC driver through adbc_driver_manager's DB-API layer."""
+import os
+
 import pyarrow as pa
 import pytest
 
@@ -331,9 +333,234 @@ def test_insert_parameters_take_destination_types(conn):
     with conn.cursor() as cur:
         cur.execute("CREATE TABLE days (d DATE)")
         assert cur.adbc_prepare("INSERT INTO days SELECT ?").field(0).type == pa.date32()
+        # A use inside the source constrains the parameter before the column does.
+        cur.execute("CREATE TABLE s (v VARCHAR)")
+        assert cur.adbc_prepare("INSERT INTO s SELECT $1 WHERE $1 > 0").field(0).type == pa.int64()
+        cur.execute("INSERT INTO s SELECT $1 WHERE $1 > 0", pa.record_batch([pa.nulls(1)], names=["p"]))
+        assert cur.rowcount == 0
+        # Null checks do not claim generic integer defaults over destination types
+        # or typed comparisons.
+        assert cur.adbc_prepare("INSERT INTO days SELECT $1 WHERE $1 IS NULL").field(0).type == pa.date32()
+        cur.execute("INSERT INTO days SELECT $1 WHERE $1 IS NULL", pa.record_batch([pa.nulls(1)], names=["p"]))
+        assert cur.rowcount == 1
+        assert cur.adbc_prepare("INSERT INTO days SELECT $1 WHERE $1 IS NOT NULL").field(0).type == pa.date32()
+        cur.execute("INSERT INTO days SELECT $1 WHERE $1 IS NOT NULL", pa.record_batch([pa.nulls(1)], names=["p"]))
+        assert cur.rowcount == 0
+        or_sql = "INSERT INTO days SELECT $1 WHERE $1 IS NULL OR $1 > DATE '2024-01-01'"
+        assert cur.adbc_prepare(or_sql).field(0).type == pa.date32()
+        cur.execute(or_sql, pa.record_batch([pa.nulls(1)], names=["p"]))
+        assert cur.rowcount == 1
+        and_sql = "INSERT INTO days SELECT $1 WHERE $1 IS NULL AND $1 = DATE '2024-01-01'"
+        assert cur.adbc_prepare(and_sql).field(0).type == pa.date32()
+        cur.execute(and_sql, pa.record_batch([pa.nulls(1)], names=["p"]))
+        assert cur.rowcount == 0
+        for sql, expected_rows in [
+            ("INSERT INTO days SELECT $1 WHERE COALESCE($1, NULL) IS NULL OR $1 > DATE '2024-01-01'", 1),
+            ("INSERT INTO days SELECT $1 WHERE COALESCE(COALESCE($1, NULL), $1) IS NULL OR $1 > DATE '2024-01-01'", 1),
+            ("INSERT INTO days SELECT $1 WHERE COALESCE($1, COALESCE($1, NULL)) IS NULL OR $1 > DATE '2024-01-01'", 1),
+            ("INSERT INTO days SELECT $1 WHERE CASE WHEN TRUE THEN $1 ELSE NULL END IS NULL OR $1 > DATE '2024-01-01'", 1),
+            ("INSERT INTO days SELECT $1 WHERE CASE WHEN TRUE THEN COALESCE($1, NULL) ELSE $1 END IS NULL OR $1 > DATE '2024-01-01'", 1),
+            ("INSERT INTO days SELECT $1 WHERE $1 IN ($1) OR $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 WHERE $1 BETWEEN NULL AND NULL OR $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 FROM (SELECT LAG($1, 1, $1) OVER () AS w) WHERE $1 IS NULL OR $1 > DATE '2024-01-01'", 1),
+            ("INSERT INTO days SELECT $1 FROM (SELECT LEAD($1, 1, $1) OVER () AS w) WHERE $1 IS NULL AND $1 = DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT LAG($1, 1, $1) OVER ()", 1),
+            ("INSERT INTO days SELECT CASE WHEN TRUE THEN $1 ELSE $1 END", 1),
+            ("INSERT INTO days SELECT CASE $1 WHEN NULL THEN $1 ELSE $1 END", 1),
+            ("INSERT INTO days SELECT IF(TRUE, $1, $1)", 1),
+            ("INSERT INTO days SELECT x FROM (VALUES (CASE WHEN TRUE THEN $1 ELSE $1 END)) AS t(x)", 1),
+            ("INSERT INTO days SELECT x FROM (SELECT $1 AS x) WHERE COALESCE(x, $1) IS NULL OR $1 > DATE '2024-01-01'", 1),
+            ("INSERT INTO days SELECT x FROM (SELECT $1 AS x) WHERE x > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT x FROM (VALUES ($1)) AS t(x) WHERE COALESCE(x, $1) IS NULL OR $1 > DATE '2024-01-01'", 1),
+            ("INSERT INTO days SELECT $1 HAVING MIN($1) = $1 OR $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT MIN($1)", 1),
+            ("INSERT INTO days SELECT $1 GROUP BY $1 HAVING $1 IS NULL OR $1 > DATE '2024-01-01'", 1),
+            ("INSERT INTO days SELECT $1 UNION ALL SELECT NULL", 2),
+            ("INSERT INTO days SELECT $1 WHERE $1 IN (SELECT $1) AND $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 WHERE struct_extract(struct_pack(a := $1), 'a') = $1 AND $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 FROM (SELECT struct_pack(a := $1) AS s) WHERE s.a = $1 AND $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 WHERE struct_extract(COALESCE(struct_pack(a := $1), struct_pack(a := $1)), 'a') = $1 AND $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 FROM (VALUES (struct_pack(a := $1)), (struct_pack(a := $1))) t(s) WHERE s.a = $1 AND $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 FROM (SELECT struct_pack(a := $1) AS s UNION ALL SELECT struct_pack(a := $1)) t WHERE s.a = $1 AND $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 HAVING struct_extract(ANY_VALUE(struct_pack(a := $1)), 'a') = $1 AND $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 FROM (SELECT LAG(struct_pack(a := $1)) OVER () AS s) t WHERE s.a = $1 AND $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 FROM (SELECT LAG(struct_pack(a := $1), 1, NULL) OVER () AS s) t WHERE s.a = $1 AND $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 FROM (SELECT $1 AS k) a FULL JOIN (SELECT $1 AS k) b USING (k) WHERE k IS NULL OR $1 > DATE '2024-01-01'", 2),
+            ("INSERT INTO days SELECT k FROM (SELECT $1 AS k) a FULL JOIN (SELECT $1 AS k) b USING (k) WHERE k IS NULL OR $1 > DATE '2024-01-01'", 2),
+            ("INSERT INTO days SELECT k FROM (SELECT $1 AS k) a FULL JOIN (SELECT $1 AS k) b USING (k)", 2),
+            ("INSERT INTO days SELECT $1 FROM (SELECT $1 AS k) a FULL JOIN (SELECT $1 AS k) b USING (k) WHERE k = $1 OR $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 FROM (SELECT $1 AS k) a FULL JOIN (SELECT $1 AS k) b USING (k)", 2),
+            ("INSERT INTO days SELECT $1 WHERE struct_extract(struct_pack(a := $1), 'a') = $1 AND $1 > DATE '2024-01-01' AND COALESCE(struct_pack(a := NULL), struct_pack(a := CAST(NULL AS INTEGER))) IS NULL", 0),
+        ]:
+            assert cur.adbc_prepare(sql).field(0).type == pa.date32()
+            cur.execute(sql, pa.record_batch([pa.nulls(1)], names=["p"]))
+            assert cur.rowcount == expected_rows
+        # Deeply nested COALESCE(x, x) chains deduplicate tracked parameter indices (no O(2^n) blowup).
+        ctes = ["c0 AS (SELECT $1 AS x)"] + [f"c{i} AS (SELECT COALESCE(x, x) AS x FROM c{i - 1})" for i in range(1, 31)]
+        deep_sql = f"INSERT INTO days WITH {', '.join(ctes)} SELECT x FROM c30"
+        assert cur.adbc_prepare(deep_sql).field(0).type == pa.date32()
+        # Unbound execute_schema still validates destination casts after parameter inference.
+        bad_stmt = cur.adbc_statement
+        bad_stmt.set_sql_query("INSERT INTO days SELECT 1 WHERE $1 IS NULL")
+        with pytest.raises(adbc_dbapi.ProgrammingError):
+            bad_stmt.execute_schema()
+        # Real Int32 constraints are preserved and still beat destination defaults.
+        assert cur.adbc_prepare("INSERT INTO s SELECT $1 WHERE $1 = CAST(1 AS INTEGER)").field(0).type == pa.int32()
+        assert cur.adbc_prepare("SELECT struct_extract(struct_pack(a := ?), 'a')").field(0).type == pa.int32()
+        assert cur.adbc_prepare("SELECT 1 WHERE $1 IN (SELECT $1)").field(0).type == pa.int32()
+        assert cur.adbc_prepare("SELECT COALESCE(?, NULL)").field(0).type == pa.int32()
+        assert cur.adbc_prepare("SELECT COALESCE(COALESCE($1, NULL), $1)").field(0).type == pa.int32()
+        assert cur.adbc_prepare("SELECT COALESCE(COALESCE($1, NULL), DATE '2024-01-01')").field(0).type == pa.date32()
+        assert cur.adbc_prepare("SELECT LAG(?, 1, ?) OVER ()").field(0).type == pa.int32()
+        assert cur.adbc_prepare("SELECT LAG(DATE '2024-01-01', 1, ?) OVER ()").field(0).type == pa.date32()
+        assert cur.adbc_prepare("SELECT LAG(?, 1, DATE '2024-01-01') OVER ()").field(0).type == pa.date32()
+        assert cur.adbc_prepare("SELECT x FROM (SELECT ? AS x)").field(0).type == pa.int32()
+        assert cur.adbc_prepare("SELECT MIN(?)").field(0).type == pa.int32()
+        # Ordinary query parameter inference still falls back to generic defaults,
+        # while typed comparisons override preceding null checks.
+        assert cur.adbc_prepare("SELECT ?").field(0).type == pa.int32()
+        assert cur.adbc_prepare("SELECT ? IS NULL").field(0).type == pa.int32()
+        sel_sql = "SELECT $1 WHERE $1 IS NULL OR $1 > DATE '2024-01-01'"
+        assert cur.adbc_prepare(sel_sql).field(0).type == pa.date32()
+        cur.execute(sel_sql, pa.record_batch([pa.nulls(1)], names=["p"]))
+        assert cur.fetchall() == [(None,)]
         stmt = cur.adbc_statement
         stmt.set_sql_query("INSERT INTO days VALUES (? + INTERVAL '1' DAY)")
         stmt.bind(pa.record_batch([pa.array([datetime.date(2024, 1, 1)])], names=["p"]))
         schema_handle = stmt.execute_schema()
         assert pa.Schema._import_from_c(schema_handle.address).names == ["Count"]
         assert stmt.execute_update() == 1
+def test_parameter_inference_with_folded_constants_and_case_unions(conn):
+    with conn.cursor() as cur:
+        # Unresolved CASE/VALUES parameter branches keep their untyped status during
+        # inference so UNION ALL adopts the sibling arm's type.
+        for sql in [
+            "SELECT CASE WHEN TRUE THEN $1 ELSE NULL END AS a UNION ALL SELECT 'ok' AS a",
+            "SELECT x AS a FROM (VALUES (CASE WHEN TRUE THEN $1 ELSE NULL END)) AS t(x) UNION ALL SELECT 'ok' AS a",
+        ]:
+            assert cur.adbc_prepare(sql).field(0).type == pa.string()
+            stmt = cur.adbc_statement
+            stmt.set_sql_query(sql)
+            schema_handle = stmt.execute_schema()
+            unbound_schema = pa.Schema._import_from_c(schema_handle.address)
+            assert unbound_schema == pa.schema([("a", pa.string())])
+            cur.execute(sql, pa.record_batch([pa.array(["hi"])], names=["p"]))
+            assert cur.fetchall() == [("hi",), ("ok",)]
+
+        # Parameter-free constants still fold during inference so unbound schemas
+        # match bound execution, while parameter-dependent expressions stay unfolded.
+        folded_sql = "SELECT CAST(LOWER('TRUE') AS BOOLEAN) AS flag, CAST($1 AS INT) AS n"
+        assert cur.adbc_prepare(folded_sql).field(0).type == pa.int32()
+        stmt = cur.adbc_statement
+        stmt.set_sql_query(folded_sql)
+        schema_handle = stmt.execute_schema()
+        unbound_schema = pa.Schema._import_from_c(schema_handle.address)
+        assert [(f.name, f.type) for f in unbound_schema] == [("flag", pa.bool_()), ("n", pa.int32())]
+        cur.execute(folded_sql, pa.record_batch([pa.array([7], type=pa.int32())], names=["p"]))
+        table = cur.fetch_arrow_table()
+        assert [(f.name, f.type) for f in table.schema] == [("flag", pa.bool_()), ("n", pa.int32())]
+        assert table.to_pydict() == {"flag": [True], "n": [7]}
+
+        # Parameter-dependent LOWER($1) must not fold to a typed NULL during inference.
+        bad_stmt = cur.adbc_statement
+        bad_stmt.set_sql_query("SELECT CAST(LOWER($1) AS BOOLEAN)")
+        with pytest.raises(adbc_dbapi.ProgrammingError):
+            bad_stmt.execute_schema()
+
+        # Non-inference execution still preserves potentially throwing CASE conditions.
+        for throwing_sql in [
+            "SELECT CASE WHEN 1 % 0 = 0 THEN NULL ELSE NULL END",
+            "SELECT x FROM (VALUES (CASE WHEN 1 % 0 = 0 THEN NULL ELSE NULL END)) AS t(x)",
+            "SELECT CASE WHEN 1 % 0 = 0 THEN NULL ELSE NULL END AS a UNION ALL SELECT 1 AS a",
+        ]:
+            with pytest.raises(adbc_dbapi.ProgrammingError):
+                cur.execute(throwing_sql)
+                cur.fetchall()
+
+
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="Parquet component not selected")
+def test_read_parquet_parameters_and_globs(conn, tmp_path):
+    import pyarrow.parquet as pq
+
+    (tmp_path / "sub").mkdir()
+    p1 = tmp_path / "a.parquet"
+    p2 = tmp_path / "sub" / "b.parquet"
+    pq.write_table(pa.table({"id": [1, 2], "v": [10, 20], "name": ["alice", "bob"]}), p1)
+    pq.write_table(pa.table({"id": [3], "v": [30], "name": ["carol"]}), p2)
+
+    with conn.cursor() as cur:
+        # Parameter schema inference reports Utf8 for read_parquet(?) and list params
+        assert cur.adbc_prepare("SELECT * FROM read_parquet(?)").field(0).type == pa.string()
+        list_schema = cur.adbc_prepare("SELECT * FROM read_parquet([?, ?])")
+        assert [list_schema.field(i).type for i in range(2)] == [pa.string(), pa.string()]
+        multi_join = cur.adbc_prepare("SELECT * FROM read_parquet(?) a JOIN read_parquet(?) b ON a.id = b.id")
+        assert [multi_join.field(i).type for i in range(2)] == [pa.string(), pa.string()]
+        multi_union = cur.adbc_prepare("SELECT * FROM read_parquet(?) UNION ALL SELECT * FROM read_parquet(?)")
+        assert [multi_union.field(i).type for i in range(2)] == [pa.string(), pa.string()]
+        indep = cur.adbc_prepare("SELECT COALESCE(?, 'fallback') FROM read_parquet(?) WHERE ? = DATE '2024-01-01'")
+        assert [indep.field(i).type for i in range(3)] == [pa.string(), pa.string(), pa.date32()]
+
+        # Bound single file, recursive glob, and list of parameters
+        cur.execute("SELECT sum(v) FROM read_parquet(?)", (str(p1),))
+        assert cur.fetchall() == [(30,)]
+        cur.execute("SELECT sum(v) FROM read_parquet(?)", (str(tmp_path / "**" / "*.parquet"),))
+        assert cur.fetchall() == [(60,)]
+        cur.execute("SELECT sum(v) FROM read_parquet([?, ?])", (str(p1), str(p2)))
+        assert cur.fetchall() == [(60,)]
+        cur.execute("SELECT id FROM read_parquet(?) WHERE v > ? ORDER BY id", (str(tmp_path / "**" / "*.parquet"), 15))
+        assert cur.fetchall() == [(2,), (3,)]
+
+        # Bound paths infer untyped Arrow NULL filter and fallback parameters from the file schema
+        cur.execute(
+            "SELECT name FROM read_parquet(?) WHERE name = ?",
+            pa.record_batch([pa.array([str(p1)]), pa.nulls(1)], names=["p", "name"]),
+        )
+        assert cur.fetchall() == []
+        cur.execute(
+            "SELECT COALESCE(?, name) FROM read_parquet(?) ORDER BY id",
+            pa.record_batch([pa.nulls(1), pa.array([str(p1)])], names=["fb", "p"]),
+        )
+        assert cur.fetchall() == [("alice",), ("bob",)]
+        cur.execute(
+            "SELECT COALESCE(?, 'fallback') FROM read_parquet(?) LIMIT 1",
+            pa.record_batch([pa.nulls(1), pa.array([str(p1)])], names=["fb", "p"]),
+        )
+        assert cur.fetchall() == [("fallback",)]
+
+        # DESCRIBE queries also infer read_parquet(?) paths and resolve bound schemas
+        assert cur.adbc_prepare("DESCRIBE SELECT * FROM read_parquet(?)").field(0).type == pa.string()
+        cur.execute(
+            "DESCRIBE SELECT COALESCE(?, name) AS label FROM read_parquet(?)",
+            pa.record_batch([pa.nulls(1), pa.array([str(p1)])], names=["fb", "p"]),
+        )
+        assert [(r[0], r[1]) for r in cur.fetchall()] == [("label", "utf8")]
+
+        # Bare string literal FROM with glob over ADBC
+        cur.execute(f"SELECT sum(v) FROM '{tmp_path / '**' / '*.parquet'}'")
+        assert cur.fetchall() == [(60,)]
+
+        # Prepared INSERT FROM read_parquet(?) infers Utf8 and preserves destination types
+        cur.execute("CREATE TABLE dst (id BIGINT, v BIGINT, name VARCHAR)")
+        assert cur.adbc_prepare("INSERT INTO dst SELECT * FROM read_parquet(?)").field(0).type == pa.string()
+        cur.execute("INSERT INTO dst SELECT * FROM read_parquet(?)", (str(tmp_path / "**" / "*.parquet"),))
+        assert cur.rowcount == 3
+
+        cur.execute("CREATE TABLE dst_dates (d DATE)")
+        date_ins = cur.adbc_prepare("INSERT INTO dst_dates SELECT ? FROM read_parquet(?)")
+        assert [date_ins.field(i).type for i in range(2)] == [pa.date32(), pa.string()]
+        # Stronger source-expression constraints still take precedence over the destination column type.
+        override_ins = cur.adbc_prepare("INSERT INTO dst_dates SELECT $1 FROM read_parquet($2) WHERE $1 = '2024-01-01'")
+        assert [override_ins.field(i).type for i in range(2)] == [pa.string(), pa.string()]
+
+        # Error cases: NULL parameter, non-string parameter, unmatched glob
+        with pytest.raises(Exception, match="NULL"):
+            cur.execute("SELECT * FROM read_parquet(?)", pa.record_batch([pa.nulls(1)], names=["p"]))
+        with pytest.raises(Exception, match="NULL"):
+            cur.execute(
+                "SELECT * FROM read_parquet(?) WHERE name = ?",
+                pa.record_batch([pa.nulls(1), pa.nulls(1)], names=["p", "name"]),
+            )
+        with pytest.raises(Exception, match="string"):
+            cur.execute("SELECT * FROM read_parquet(?)", (123,))
+        with pytest.raises(Exception, match="no files matched"):
+            cur.execute("SELECT * FROM read_parquet(?)", (str(tmp_path / "nope-*.parquet"),))

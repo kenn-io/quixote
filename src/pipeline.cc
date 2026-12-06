@@ -480,8 +480,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         plan_(std::move(plan)), output_(std::move(output)), collect_(collect), sum_filter_(sum_filter), prefix_(std::move(prefix)),
         locals_(resource_.get()), groups_(plan_->keys.empty() ? 0 : contexts, resource_.get()),
         runtime_filters_(resource_.get()), payload_filters_(resource_.get()),
-        scan_ahead_(contexts > 1 && input_->scan && (projection.filtering || filters) && output_->internal_sink &&
-                    !plan_->aggregate && !plan_->row_limit && output_->ordered_output),
+        scan_ahead_(contexts > 1 && input_->scan && (projection.filtering || filters || input_->scan->IsPositionFetch()) &&
+                    output_->internal_sink && !plan_->aggregate && !plan_->row_limit && output_->ordered_output),
         direct_unordered_(contexts > 1 && input_->scan && !plan_->aggregate && !collect_ &&
                           !plan_->row_limit && !output_->ordered_output && output_->internal_sink),
         ordered_(contexts, scan_ahead_ ? kScanAhead : 1, resource_.get(), output_->ordered_output || plan_->row_limit.has_value()),
@@ -618,7 +618,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     size_t slot = index;
     std::span<const Column> columns;
     Selection selection;
-    uint64_t begin = 0, count = 0;
+    std::optional<std::span<const uint32_t>> source_rows;
+    bool hydrated_compacted = false;
+    uint64_t begin = 0, count = 0, slice_ordinal = 0;
     bool end_of_range = false;
     bool wake_after_lock = false;
     struct WakeGuard {
@@ -847,6 +849,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         end_of_range = next.last_in_group;
       }
       count = filter_input = next.rows;
+      slice_ordinal = next.ordinal;
       columns = next.columns;
       if (!plan_->aggregate) {
         std::lock_guard lock(mutex_);
@@ -869,11 +872,13 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (!reduced && !borrowed_output && (next.selection || !plan_->predicates.empty())) {
         const auto selected = next.selection ? *next.selection :
             SelectRows(local.scratch, *plan_, columns, 0, count, local.selection, output_->filter_op);
+        source_rows = selected;
         const auto hydrated = [&] {
           ProfileScope scan(output_->scan_op);
           return scan_->Hydrate(index, count, selected);
         }();
         columns = hydrated.columns;
+        hydrated_compacted = hydrated.compacted;
         if (hydrated.compacted) count = selected.size();
         else selection = selected;
         if (!payload_filters_.empty()) {
@@ -972,8 +977,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         Accumulate(local.scratch, *plan_, columns, begin, count,
                    selection, local.accumulators, local.decimals);
       } else if (count && (!selection || !selection->empty())) {
+        std::optional<Column> row_positions;
+        if (plan_->emit_row_position)
+          row_positions.emplace(MakePositionColumn(slice_ordinal, count, source_rows, hydrated_compacted, selection));
         result = Project(budget_, resource_.get(), local.scratch, *plan_, columns,
-                         begin, count, selection, output_->internal_sink);
+                         begin, count, selection, output_->internal_sink, std::move(row_positions));
         if (collect_ && output_->internal_sink)
           result = OwnSharedBuffers(budget_, resource_.get(), std::move(*result));
       }
@@ -1043,7 +1051,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (output_->Full()) return output_->BlockProducer();
       ProfileScope publish(output_->op);
       output_->CountOutput(pending->num_rows());
-      output_->PushBatch(std::move(*pending));
+      output_->PushBatch(std::move(*pending), ordered_.DirectOrdinal(index));
       pending.reset();
       output_->Notify();
       return InvokeResult::Ready;
@@ -1112,15 +1120,19 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     const uint64_t filter_input = next.rows;
     std::span<const Column> columns = next.columns;
     Selection selection;
+    std::optional<std::span<const uint32_t>> source_rows;
+    bool hydrated_compacted = false;
     remaining -= count;
     if (next.selection || !plan_->predicates.empty()) {
       const auto selected = next.selection ? *next.selection :
           SelectRows(local.scratch, *plan_, columns, 0, count, local.selection, output_->filter_op);
+      source_rows = selected;
       const auto hydrated = [&] {
         ProfileScope scan(output_->scan_op);
         return scan_->Hydrate(index, count, selected);
       }();
       columns = hydrated.columns;
+      hydrated_compacted = hydrated.compacted;
       if (hydrated.compacted) count = selected.size();
       else selection = selected;
       if (!payload_filters_.empty()) {
@@ -1141,16 +1153,20 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     }
     if (output_->op && survivors) output_->op->Input(survivors);
     if (!survivors) return InvokeResult::Ready;
+    std::optional<Column> row_positions;
+    if (plan_->emit_row_position)
+      row_positions.emplace(MakePositionColumn(next.ordinal, count, source_rows, hydrated_compacted, selection));
     auto result = Project(budget_, resource_.get(), local.scratch, *plan_, columns,
-                          0, count, selection, output_->internal_sink);
+                          0, count, selection, output_->internal_sink, std::move(row_positions));
     std::lock_guard output_lock(output_->mutex);
     if (output_->failed) return InvokeResult::Cancelled;
     if (output_->Full()) {
       pending = std::move(result);
+      ordered_.DirectOrdinal(index) = next.ordinal;
       return output_->BlockProducer();
     }
     output_->CountOutput(result.num_rows());
-    output_->PushBatch(std::move(result));
+    output_->PushBatch(std::move(result), next.ordinal);
     output_->Notify();
     return InvokeResult::Ready;
   }
@@ -1164,6 +1180,25 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     std::pmr::vector<DecimalSum> decimals;
     bool finished = false;
   };
+  Column MakePositionColumn(uint64_t slice_ordinal, uint64_t count,
+                            std::optional<std::span<const uint32_t>> source_rows,
+                            bool hydrated_compacted, Selection selection) const {
+    const auto out_rows = selection ? selection->size() : count;
+    auto buffer = MutableBuffer::Allocate(budget_, CheckedSize(out_rows, sizeof(uint64_t)));
+    auto* out = reinterpret_cast<uint64_t*>(buffer.data());
+    if (source_rows) {
+      if (hydrated_compacted && selection) {
+        for (size_t i = 0; i < out_rows; ++i) out[i] = slice_ordinal + (*source_rows)[(*selection)[i]];
+      } else if (hydrated_compacted) {
+        for (size_t i = 0; i < out_rows; ++i) out[i] = slice_ordinal + (*source_rows)[i];
+      } else {
+        for (size_t i = 0; i < out_rows; ++i) out[i] = slice_ordinal + (*selection)[i];
+      }
+    } else {
+      for (size_t i = 0; i < out_rows; ++i) out[i] = slice_ordinal + i;
+    }
+    return {std::move(buffer).Freeze(), {}};
+  }
   struct PayloadFilter {
     size_t column, width;
     const RuntimeFilter* filter;
@@ -1327,7 +1362,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       const bool quota_met = plan_->row_limit && emitted_rows_ == *plan_->row_limit;
       if (output_->failed || (output_->Full() && !quota_met)) return drained;
       ProfileScope publish(output_->op);
-      auto batch = ordered_.Take();
+      uint64_t ordinal = 0;
+      auto batch = ordered_.Take(&ordinal);
       drained = true;
       if (!batch || quota_met) continue;
       if (plan_->row_limit) {
@@ -1357,7 +1393,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       output_->CountOutput(batch->num_rows());
       if (collect_) collected_.push_back(std::move(*batch));
       else {
-        output_->PushBatch(std::move(*batch));
+        output_->PushBatch(std::move(*batch), ordinal);
         output_->Notify();
       }
     }
@@ -2298,7 +2334,7 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
   if (plan->single_row) return {Timed(op, MakeSingleRowPipeline(std::move(input), std::move(plan), std::move(output), collect)), limit};
   if (plan->window) return {MakeWindowPipeline(input, plan, output), limit};
   if (!plan->order.empty())
-    return {MakeSortPipeline(std::move(input), std::move(plan), std::move(output), collect), limit};
+    return {MakeSortPipeline(std::move(input), std::move(plan), std::move(output), collect, contexts), limit};
   if (collect && !output->internal_sink && input->table && !plan->predicates.empty() &&
       !plan->aggregate && plan->keys.empty())
     return {Timed(op, MakeFilteredCollect(std::move(input), std::move(plan), std::move(output), contexts)), limit, true};
@@ -2309,13 +2345,14 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
     lazy->projection = PruneInput(*bound);
     lazy->projection.predicates = bound->predicates;
     lazy->projection.preserve_storage = output->internal_sink;
+    lazy->projection.require_positions = bound->emit_row_position;
     plan = std::move(bound);
   }
   // Only this single-stage path owns the entire producer budget. A channel,
   // filter or computed expression can allocate data invisible in its output.
   if (restrict_memory && output->retained_rows && !collect && (input->table || input->scan) &&
       !plan->aggregate && plan->keys.empty() && plan->distinct == BoundPlan::Distinct::None &&
-      !plan->row_limit && plan->predicates.empty() && std::ranges::all_of(plan->values, [](const auto& value) { return value->op == Op::Column; })) {
+      !plan->row_limit && !plan->emit_row_position && plan->predicates.empty() && std::ranges::all_of(plan->values, [](const auto& value) { return value->op == Op::Column; })) {
     WorkingBound per_context(limit);
     // Project borrows canonical column buffers. Allow both its temporary column
     // array and its published array, plus the queued batch of another context.
@@ -2422,8 +2459,10 @@ PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr
     if (input->channel) previous = input->channel->op;
     else if (input->shared) previous = input->shared->output->op;
     else {
-      previous = output->scan_op = profiler->Operator(input->scan ? "ParquetScan" :
-                                                     input->table ? "TableScan" : "StreamScan");
+      previous = output->scan_op = profiler->Operator(
+          input->scan && input->scan->IsPositionFetch() ? "Fetch" :
+          input->scan ? "ParquetScan" :
+          input->table ? "TableScan" : "StreamScan");
     }
     if (!plan->predicates.empty()) {
       output->filter_op = profiler->Operator("Filter");
@@ -2474,7 +2513,8 @@ std::shared_ptr<OutputState> Channel(QueryProfiler* profiler) {
   return channel;
 }
 bool CanFilterProbe(JoinType type) {
-  return type == JoinType::Inner || type == JoinType::LeftSemi;
+  return type == JoinType::Inner || type == JoinType::LeftSemi ||
+         type == JoinType::RightSemi || type == JoinType::RightAnti;
 }
 
 // Follow a probe key through projections and left-side join outputs. Removing
@@ -2503,8 +2543,10 @@ std::shared_ptr<JoinFilters> BindRuntimeFilters(const JoinPlan& join) {
         break;
       }
       const auto& nested = probe->input->join;
-      if (!nested || !CanFilterProbe(nested->type) || nested->filter ||
-          column >= nested->left.plan->schema.fields.size()) break;
+      if (!nested || (nested->type != JoinType::Inner && nested->type != JoinType::LeftSemi) || nested->filter)
+        break;
+      if (!nested->output_columns.empty()) column = nested->output_columns[column];
+      if (column >= nested->left.plan->schema.fields.size()) break;
       probe = &nested->left;
     }
   }
@@ -2517,6 +2559,12 @@ bool IsIdentityProjection(const BoundPlan& plan, const Schema& schema) {
   for (size_t i = 0; i < plan.values.size(); ++i)
     if (plan.values[i]->op != Op::Column || plan.values[i]->column != i) return false;
   return true;
+}
+
+bool IsColumnProjection(const BoundPlan& plan) {
+  if (plan.upstream || plan.aggregate || !plan.predicates.empty() || !plan.order.empty() ||
+      plan.row_limit || plan.single_row || plan.window) return false;
+  return std::ranges::all_of(plan.values, [](const auto& expr) { return expr->op == Op::Column; });
 }
 
 // Flatten adjacent unions before creating channels. Unary plans between two
@@ -2587,9 +2635,440 @@ Invocation Concatenate(std::vector<UnionBranch> branches,
   };
 }
 
+struct BudgetedPositions {
+  // Declare resource before positions so the vector deallocates before releasing it.
+  std::shared_ptr<BudgetResource> resource;
+  std::pmr::vector<uint64_t> positions;
+  explicit BudgetedPositions(std::shared_ptr<BudgetResource> res)
+      : resource(std::move(res)), positions(resource.get()) {}
+};
+
+struct SharedFetchPositions {
+  std::mutex mutex;
+  std::shared_ptr<const std::pmr::vector<uint64_t>> positions;
+  std::shared_ptr<ScanPlan> opened;
+};
+
+class DeferredFetchPlan final : public ScanPlan {
+ public:
+  DeferredFetchPlan(std::shared_ptr<ScanPlan> base, std::shared_ptr<SharedFetchPositions> shared)
+      : base_(std::move(base)), shared_(std::move(shared)) {}
+  const Schema& schema() const override { return base_->schema(); }
+  bool IsPositionFetch() const override { return true; }
+  std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget> budget,
+      const ScanProjection& projection, std::size_t contexts,
+      std::span<const ScanKeyFilter> keys) const override {
+    std::shared_ptr<const std::pmr::vector<uint64_t>> positions;
+    {
+      std::lock_guard lock(shared_->mutex);
+      positions = shared_->positions;
+    }
+    if (!positions) throw EngineError(ErrorCode::Internal, "late top-K fetch opened before positions were published");
+    auto fetch = base_->FetchPositions(std::move(positions));
+    if (!fetch) throw EngineError(ErrorCode::Internal, "scan declined position fetch");
+    {
+      // Keep the concrete fetch ScanPlan alive as long as its ScanState (which may hold a reference to it).
+      std::lock_guard lock(shared_->mutex);
+      shared_->opened = fetch;
+    }
+    return fetch->Open(std::move(budget), projection, contexts, keys);
+  }
+ private:
+  std::shared_ptr<ScanPlan> base_;
+  std::shared_ptr<SharedFetchPositions> shared_;
+};
+
+class RankGatherState {
+ public:
+  RankGatherState(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
+      std::shared_ptr<OutputState> key_channel, std::shared_ptr<OutputState> fetch_channel,
+      std::shared_ptr<OutputState> output, Schema schema, bool collect,
+      std::shared_ptr<SharedFetchPositions> shared_positions,
+      std::shared_ptr<std::atomic<bool>> fetch_gate)
+      : resource_(std::move(resource)), budget_(std::move(budget)),
+        key_channel_(std::move(key_channel)), fetch_channel_(std::move(fetch_channel)),
+        output_(std::move(output)), schema_(std::move(schema)), collect_(collect),
+        fetched_unordered_(!fetch_channel_->ordered_output),
+        shared_positions_(std::move(shared_positions)), fetch_gate_(std::move(fetch_gate)),
+        rank_positions_(resource_.get()),
+        fetched_batches_(resource_.get()), fetched_ordinals_(resource_.get()),
+        batch_offsets_(resource_.get()),
+        rank_rows_(resource_.get()),
+        collected_resource_(std::make_shared<BudgetResource>(budget_)),
+        collected_(collected_resource_.get()) {}
+
+  InvokeResult Invoke(QueryState& query) {
+    if (query.IsTerminal()) return InvokeResult::Cancelled;
+    if (output_->stopped) return InvokeResult::Finished;
+    if (phase_ == Phase::CollectKeys) {
+      std::optional<Batch> batch;
+      bool eof = false, wake_producer = false;
+      {
+        std::lock_guard lock(key_channel_->mutex);
+        batch = key_channel_->TakeBatch(&wake_producer);
+        eof = !batch && key_channel_->finished;
+      }
+      if (wake_producer) query.Wake();
+      if (batch) {
+        ProfileScope phase(output_->op);
+        const auto rows = batch->num_rows();
+        if (rows) {
+          const auto& pos_col = Columns(*batch).back();
+          const auto* data = reinterpret_cast<const uint64_t*>(pos_col.values.data()) + pos_col.offset;
+          const auto prev = rank_positions_.size();
+          rank_positions_.resize(prev + rows);
+          std::memcpy(rank_positions_.data() + prev, data, rows * sizeof(uint64_t));
+        }
+        return InvokeResult::Ready;
+      }
+      if (!eof) return InvokeResult::Waiting;
+      ProfileScope phase(output_->op);
+      if (rank_positions_.empty()) {
+        fetch_channel_->stopped = true;
+        phase_ = Phase::Emit;
+        return InvokeResult::Ready;
+      }
+      auto pos_resource = std::make_shared<BudgetResource>(budget_);
+      auto holder = std::allocate_shared<BudgetedPositions>(
+          ResourceAllocator<BudgetedPositions>(pos_resource), pos_resource);
+      holder->positions.reserve(rank_positions_.size());
+      holder->positions.assign(rank_positions_.begin(), rank_positions_.end());
+      std::sort(holder->positions.begin(), holder->positions.end());
+      if (std::adjacent_find(holder->positions.begin(), holder->positions.end()) != holder->positions.end())
+        throw EngineError(ErrorCode::Internal, "duplicate source position in late top-K");
+      std::shared_ptr<const std::pmr::vector<uint64_t>> published(holder, &holder->positions);
+      sorted_positions_ = published;
+      {
+        std::lock_guard lock(shared_positions_->mutex);
+        shared_positions_->positions = std::move(published);
+      }
+      phase_ = Phase::CollectPayload;
+      fetch_gate_->store(true, std::memory_order_release);
+      query.Wake();
+      return InvokeResult::Waiting;
+    }
+    if (phase_ == Phase::CollectPayload) {
+      std::optional<Batch> batch;
+      uint64_t batch_ordinal = 0;
+      bool eof = false, wake_producer = false;
+      {
+        std::lock_guard lock(fetch_channel_->mutex);
+        batch = fetch_channel_->TakeBatch(&wake_producer, &batch_ordinal);
+        eof = !batch && fetch_channel_->finished;
+      }
+      if (wake_producer) query.Wake();
+      if (batch) {
+        ProfileScope phase(output_->op);
+        const auto rows = batch->num_rows();
+        if (rows) {
+          if (output_->op) output_->op->Input(rows);
+          total_fetched_ += rows;
+          fetched_ordinals_.push_back(batch_ordinal);
+          // Compact fetched slices so retained rows do not pin whole upstream Parquet pages.
+          fetched_batches_.push_back(OwnSharedBuffers(budget_, resource_.get(), std::move(*batch), true));
+        }
+        return InvokeResult::Ready;
+      }
+      if (!eof) return InvokeResult::Waiting;
+      ProfileScope phase(output_->op);
+      if (total_fetched_ != sorted_positions_->size())
+        throw EngineError(ErrorCode::Internal, "late top-K fetch row count mismatch");
+      if (fetched_unordered_ && fetched_batches_.size() > 1) {
+        std::pmr::vector<size_t> order(fetched_batches_.size(), resource_.get());
+        std::iota(order.begin(), order.end(), size_t{0});
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+          return fetched_ordinals_[a] < fetched_ordinals_[b];
+        });
+        std::pmr::vector<Batch> sorted_batches(resource_.get());
+        sorted_batches.reserve(fetched_batches_.size());
+        for (size_t idx : order) sorted_batches.push_back(std::move(fetched_batches_[idx]));
+        fetched_batches_.swap(sorted_batches);
+      }
+      std::pmr::vector<uint64_t>(resource_.get()).swap(fetched_ordinals_);
+      batch_offsets_.reserve(fetched_batches_.size());
+      uint64_t offset = 0;
+      for (const auto& b : fetched_batches_) {
+        batch_offsets_.push_back(offset);
+        offset += b.num_rows();
+      }
+      rank_rows_.reserve(rank_positions_.size());
+      phase_ = Phase::ResolveRanks;
+      return InvokeResult::Ready;
+    }
+    if (phase_ == Phase::ResolveRanks) {
+      ProfileScope phase(output_->op);
+      constexpr size_t tile = 4096;
+      const auto end = std::min(rank_positions_.size(), resolve_pos_ + tile);
+      for (; resolve_pos_ < end; ++resolve_pos_) {
+        const auto pos = rank_positions_[resolve_pos_];
+        const auto it = std::lower_bound(sorted_positions_->begin(), sorted_positions_->end(), pos);
+        if (it == sorted_positions_->end() || *it != pos)
+          throw EngineError(ErrorCode::Internal, "late top-K position lookup failed");
+        const auto fetched_idx = static_cast<uint64_t>(it - sorted_positions_->begin());
+        const auto bit = std::upper_bound(batch_offsets_.begin(), batch_offsets_.end(), fetched_idx);
+        const auto batch_idx = static_cast<size_t>((bit - batch_offsets_.begin()) - 1);
+        rank_rows_.push_back({batch_idx, fetched_idx - batch_offsets_[batch_idx]});
+      }
+      if (resolve_pos_ == rank_positions_.size()) {
+        std::pmr::vector<uint64_t>(resource_.get()).swap(rank_positions_);
+        sorted_positions_.reset();
+        std::pmr::vector<uint64_t>(resource_.get()).swap(batch_offsets_);
+        phase_ = Phase::Emit;
+      }
+      return InvokeResult::Ready;
+    }
+    if (!collect_) {
+      std::lock_guard lock(output_->mutex);
+      if (output_->failed) return InvokeResult::Cancelled;
+      if (output_->Full()) return output_->BlockProducer();
+    }
+    ProfileScope publish(output_->op);
+    if (emit_pos_ < rank_rows_.size()) {
+      constexpr size_t chunk = 4096;
+      const auto count = std::min(chunk, rank_rows_.size() - emit_pos_);
+      auto batch = MaterializeRows(budget_, resource_.get(), schema_, fetched_batches_,
+                                   std::span(rank_rows_).subspan(emit_pos_, count));
+      emit_pos_ += count;
+      std::lock_guard lock(output_->mutex);
+      if (output_->failed) return InvokeResult::Cancelled;
+      output_->CountOutput(count);
+      if (collect_) collected_.push_back(std::move(batch));
+      else output_->PushBatch(std::move(batch));
+      output_->Notify();
+      return InvokeResult::Ready;
+    }
+    std::pmr::vector<Batch>(resource_.get()).swap(fetched_batches_);
+    std::pmr::vector<SortRow>(resource_.get()).swap(rank_rows_);
+    if (query.IsTerminal()) return InvokeResult::Cancelled;
+    if (collect_) {
+      if (published_) return InvokeResult::Waiting;
+      auto table = MakeTable(schema_, collected_resource_, std::move(collected_));
+      std::lock_guard lock(output_->mutex);
+      if (output_->failed) return InvokeResult::Cancelled;
+      output_->table.emplace(std::move(table));
+      published_ = true;
+      output_->Notify();
+      return InvokeResult::Waiting;
+    }
+    {
+      std::lock_guard lock(output_->mutex);
+      if (output_->failed) return InvokeResult::Cancelled;
+      output_->finished = true;
+      output_->Notify();
+    }
+    query.Wake();
+    return InvokeResult::Finished;
+  }
+
+ private:
+  enum class Phase { CollectKeys, CollectPayload, ResolveRanks, Emit };
+  std::shared_ptr<BudgetResource> resource_;
+  std::shared_ptr<QueryBudget> budget_;
+  std::shared_ptr<OutputState> key_channel_, fetch_channel_, output_;
+  Schema schema_;
+  bool collect_, fetched_unordered_, published_ = false;
+  std::shared_ptr<SharedFetchPositions> shared_positions_;
+  std::shared_ptr<std::atomic<bool>> fetch_gate_;
+  Phase phase_ = Phase::CollectKeys;
+  std::pmr::vector<uint64_t> rank_positions_;
+  std::shared_ptr<const std::pmr::vector<uint64_t>> sorted_positions_;
+  std::pmr::vector<Batch> fetched_batches_;
+  std::pmr::vector<uint64_t> fetched_ordinals_, batch_offsets_;
+  std::pmr::vector<SortRow> rank_rows_;
+  uint64_t total_fetched_ = 0;
+  size_t resolve_pos_ = 0, emit_pos_ = 0;
+  std::shared_ptr<BudgetResource> collected_resource_;
+  std::pmr::vector<Batch> collected_;
+};
+
+Invocation MakeRankGatherPipeline(std::shared_ptr<OutputState> key_channel,
+    std::shared_ptr<OutputState> fetch_channel, std::shared_ptr<OutputState> output,
+    Schema schema, bool collect, std::shared_ptr<SharedFetchPositions> shared_positions,
+    std::shared_ptr<std::atomic<bool>> fetch_gate) {
+  return [key_channel = std::move(key_channel), fetch_channel = std::move(fetch_channel),
+          output = std::move(output), schema = std::move(schema), collect,
+          shared_positions = std::move(shared_positions), fetch_gate = std::move(fetch_gate),
+          state = std::shared_ptr<RankGatherState>{}](QueryState& query, std::size_t index) mutable {
+    if (index) return InvokeResult::Waiting;
+    if (!state) {
+      ProfileScope init(output->op);
+      auto resource = std::make_shared<BudgetResource>(query.budget());
+      state = std::allocate_shared<RankGatherState>(ResourceAllocator<RankGatherState>(resource),
+          resource, query.budget(), key_channel, fetch_channel, output, schema, collect,
+          shared_positions, fetch_gate);
+    }
+    return state->Invoke(query);
+  };
+}
+
+constexpr uint64_t kLateTopKMaxRows = 16384;
+constexpr uint64_t kLateTopKMaxRatio = 64;
+
+bool IsPassThroughValues(const BoundPlan& plan, const Schema& input_schema) {
+  if (plan.schema != input_schema || plan.values.size() != input_schema.fields.size()) return false;
+  for (size_t i = 0; i < plan.values.size(); ++i)
+    if (plan.values[i]->op != Op::Column || plan.values[i]->column != i) return false;
+  return true;
+}
+
+bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
+    const std::shared_ptr<Input>& input, const std::shared_ptr<const BoundPlan>& scan_stage,
+    const std::shared_ptr<const BoundPlan>& sort_stage,
+    const std::shared_ptr<const BoundPlan>& limit_stage,
+    const std::shared_ptr<OutputState>& destination, bool last_collect,
+    std::size_t contexts, uint64_t limit, const std::shared_ptr<JoinFilters>& filters,
+    bool spill_enabled) {
+  if (!input->scan || filters || !input->scan->CanFetchPositions()) return false;
+  if (scan_stage->aggregate || scan_stage->window || scan_stage->distinct != BoundPlan::Distinct::None ||
+      scan_stage->single_row || !scan_stage->order.empty() || scan_stage->row_limit ||
+      scan_stage->emit_row_position) return false;
+  if (sort_stage->order.empty() || sort_stage->distinct == BoundPlan::Distinct::Mark ||
+      sort_stage->aggregate || sort_stage->window || sort_stage->single_row ||
+      !sort_stage->predicates.empty() || sort_stage->row_limit ||
+      !IsPassThroughValues(*sort_stage, scan_stage->schema)) return false;
+  if (!limit_stage->row_limit || *limit_stage->row_limit == 0 || limit_stage->aggregate ||
+      limit_stage->window || limit_stage->distinct != BoundPlan::Distinct::None ||
+      limit_stage->single_row || !limit_stage->order.empty() || !limit_stage->predicates.empty() ||
+      !IsPassThroughValues(*limit_stage, sort_stage->schema)) return false;
+  const uint64_t k = *limit_stage->row_limit;
+  const uint64_t offset = limit_stage->row_offset;
+  if (offset && (k > RowOrder::run_rows || offset > RowOrder::run_rows - k)) return false;
+  if (offset > UINT64_MAX - k) return false;
+  const uint64_t total_k = k + offset;
+  if (total_k > kLateTopKMaxRows) return false;
+  if (const auto est = input->scan->EstimatedRows(); est && total_k > *est / kLateTopKMaxRatio)
+    return false;
+  // RankGather retains fetched rows in memory until emission. When streaming (or
+  // feeding a downstream stage) with disk spilling enabled, keep the spill-capable
+  // Sort/TopK plan unless the fetched fixed-width payload and gather state fit
+  // comfortably inside the query working budget.
+  if (!last_collect && spill_enabled) {
+    WorkingBound gather_bound(limit);
+    bool fixed_only = true;
+    for (const auto& field : scan_stage->schema.fields) {
+      if (field.type.has_byte_offsets() || field.type.is_nested()) {
+        fixed_only = false;
+        break;
+      }
+      const uint64_t width = (ValueBitWidth(field.type) + 7) / 8 + (field.nullable ? 1 : 0);
+      gather_bound.Add(k, width * 2);
+    }
+    gather_bound.Add(k, 32);
+    if (!fixed_only || gather_bound.bytes() > limit / 4) return false;
+  }
+
+  const size_t num_outputs = scan_stage->values.size();
+  std::vector<bool> needed_output(num_outputs, false);
+  for (const auto& key : sort_stage->order) needed_output[key.column] = true;
+  for (size_t c = 0; c < num_outputs; ++c) {
+    if (!needed_output[c] && !IsNonThrowingScanExpr(*scan_stage->values[c])) return false;
+  }
+  const size_t num_physical = input->scan->schema().fields.size();
+  std::vector<bool> phase1_physical(num_physical, false), all_physical(num_physical, false);
+  for (const auto& pred : scan_stage->predicates)
+    VisitColumnRefs(*pred, [&](size_t col) { phase1_physical[col] = true; });
+  for (size_t c = 0; c < num_outputs; ++c) {
+    VisitColumnRefs(*scan_stage->values[c], [&](size_t col) {
+      all_physical[col] = true;
+      if (needed_output[c]) phase1_physical[col] = true;
+    });
+  }
+  bool saves_column = false;
+  for (size_t p = 0; p < num_physical; ++p)
+    if (all_physical[p] && !phase1_physical[p]) { saves_column = true; break; }
+  if (!saves_column) return false;
+
+  // Build Phase 1 key scan plan (sort key expressions + trailing UInt64 source position).
+  auto key_scan_plan = std::make_shared<BoundPlan>();
+  key_scan_plan->predicates = scan_stage->predicates;
+  key_scan_plan->emit_row_position = true;
+  std::vector<size_t> output_remap(num_outputs, SIZE_MAX);
+  for (const auto& key : sort_stage->order) {
+    if (output_remap[key.column] != SIZE_MAX) continue;
+    output_remap[key.column] = key_scan_plan->values.size();
+    key_scan_plan->values.push_back(scan_stage->values[key.column]);
+    key_scan_plan->schema.fields.push_back(scan_stage->schema.fields[key.column]);
+  }
+  std::string pos_name = "__row_pos";
+  while (std::ranges::any_of(key_scan_plan->schema.fields, [&](const Field& f) { return f.name == pos_name; }))
+    pos_name += "_";
+  key_scan_plan->schema.fields.push_back({std::move(pos_name), Type::UInt64, false});
+
+  // Build Phase 1 key top-K plan.
+  auto key_topk_plan = std::make_shared<BoundPlan>();
+  key_topk_plan->schema = key_scan_plan->schema;
+  for (size_t i = 0; i < key_topk_plan->schema.fields.size(); ++i) {
+    auto col = std::make_shared<BoundExpr>();
+    col->op = Op::Column;
+    col->type = key_topk_plan->schema.fields[i].type;
+    col->nullable = key_topk_plan->schema.fields[i].nullable;
+    col->column = i;
+    key_topk_plan->values.push_back(std::move(col));
+  }
+  for (const auto& key : sort_stage->order)
+    key_topk_plan->order.push_back({output_remap[key.column], key.descending, key.nulls_first});
+  key_topk_plan->row_limit = total_k;
+  key_topk_plan->row_offset = offset;
+
+  // Build Phase 2 payload fetch plan (original scan values, no predicates).
+  auto fetch_plan = std::make_shared<BoundPlan>();
+  fetch_plan->schema = scan_stage->schema;
+  fetch_plan->values = scan_stage->values;
+
+  auto shared_positions = std::make_shared<SharedFetchPositions>();
+  auto fetch_gate = std::make_shared<std::atomic<bool>>(false);
+  auto proxy_scan = std::make_shared<DeferredFetchPlan>(input->scan, shared_positions);
+  auto fetch_input = std::make_shared<Input>(std::move(proxy_scan));
+
+  auto key_scan_ch = Channel(destination->profiler);
+  key_scan_ch->ordered_output = (contexts == 1);
+  auto key_topk_ch = Channel(destination->profiler);
+  key_topk_ch->ordered_output = true;
+  auto fetch_ch = Channel(destination->profiler);
+  fetch_ch->ordered_output = (contexts == 1);
+
+  const size_t idx_key_scan = stages.size();
+  const size_t idx_key_topk = idx_key_scan + 1;
+  const size_t idx_fetch = idx_key_scan + 2;
+  const size_t idx_gather = idx_key_scan + 3;
+
+  key_scan_ch->consumer = idx_key_topk;
+  key_topk_ch->consumer = idx_gather;
+  fetch_ch->consumer = idx_gather;
+  if (contexts > 1 && limit / contexts >= (64U << 20)) {
+    key_scan_ch->max_buffered = std::min<size_t>(contexts, 32);
+    key_scan_ch->max_buffered_rows = std::min<size_t>(contexts, 8) * 32768;
+    fetch_ch->max_buffered = std::min<size_t>(contexts, 32);
+    fetch_ch->max_buffered_rows = std::min<size_t>(contexts, 8) * 32768;
+  }
+
+  auto key_scan_prepared = MakeStagePipeline(input, key_scan_plan, key_scan_ch, false, contexts, limit, false);
+  stages.push_back({std::move(key_scan_prepared.invoke), key_scan_ch, begin});
+
+  auto key_topk_input = std::make_shared<Input>(key_scan_plan->schema, key_scan_ch);
+  auto key_topk_prepared = MakeStagePipeline(key_topk_input, key_topk_plan, key_topk_ch, false, contexts, limit, false);
+  stages.push_back({std::move(key_topk_prepared.invoke), key_topk_ch, begin});
+
+  auto fetch_prepared = MakeStagePipeline(fetch_input, fetch_plan, fetch_ch, false, contexts, limit, false);
+  Stage fetch_stage{std::move(fetch_prepared.invoke), fetch_ch, idx_fetch};
+  fetch_stage.build_gates.push_back(fetch_gate);
+  stages.push_back(std::move(fetch_stage));
+
+  if (destination->profiler) {
+    destination->op = destination->profiler->Operator("RankGather");
+    Connect(key_topk_ch->op, destination->op);
+    Connect(fetch_ch->op, destination->op);
+  }
+  stages.push_back({MakeRankGatherPipeline(key_topk_ch, fetch_ch, destination, scan_stage->schema,
+                                           last_collect, std::move(shared_positions), std::move(fetch_gate)),
+                    destination, begin});
+  return true;
+}
+
 void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     std::shared_ptr<const BoundPlan> plan, std::shared_ptr<OutputState> output,
-    bool collect, std::size_t contexts, uint64_t limit, std::shared_ptr<JoinFilters> filters = {}) {
+    bool collect, std::size_t contexts, uint64_t limit, std::shared_ptr<JoinFilters> filters = {},
+    bool spill_enabled = false) {
   std::vector<std::shared_ptr<const BoundPlan>> plans;
   for (auto stage = plan; stage; stage = stage->upstream) plans.push_back(stage);
   // Work from the consumer toward its source. Sort is stable for tied keys,
@@ -2606,7 +3085,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto counts = CountSetInputs(*input->set_op, input->schema);
     auto groups = Channel(output->profiler), rows = Channel(output->profiler);
     groups->set_counts = true;
-    AppendStages(stages, counts.input, counts.plan, groups, false, contexts, limit);
+    AppendStages(stages, counts.input, counts.plan, groups, false, contexts, limit, {}, spill_enabled);
     if (output->profiler) {
       rows->op = output->profiler->Operator(input->set_op->kind == SetKind::Except || input->set_op->kind == SetKind::ExceptAll ? "Except" : "Intersect");
       Connect(groups->op, rows->op);
@@ -2637,7 +3116,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       auto& branch = branches.emplace_back(output->profiler);
       const auto first = stages.size();
       auto child = projection ? Channel(output->profiler) : branch.channel;
-      AppendStages(stages, leaf.input, leaf.plan, child, false, contexts, limit);
+      AppendStages(stages, leaf.input, leaf.plan, child, false, contexts, limit, {}, spill_enabled);
       if (projection) {
         auto rows = std::make_shared<Input>(leaf.plan->schema, child);
         auto prepared = MakeStagePipeline(rows, projection, branch.channel, false, contexts, limit, false);
@@ -2682,14 +3161,14 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto probe_filters = BindRuntimeFilters(*join);
     if (probe_filters) probe_filters->downstream = filters;
     AppendStages(stages, join->left.input, join->left.plan, left, false, contexts, limit,
-                 probe_filters ? probe_filters : filters);
+                 probe_filters ? probe_filters : filters, spill_enabled);
     filters.reset();
     // The leftmost input needs all probe-side filters before it opens. Each
     // nested right branch can read and build its index independently.
     auto build_input = join->right.input;
     if (contexts > 1 && probe_filters && probe_filters->keys.size() == 1 && join->type == JoinType::Inner &&
         join->left.input->scan && !join->left.plan->predicates.empty() && join->right_keys.size() == 1 &&
-        build_input->scan && IsIdentityProjection(*join->right.plan, build_input->schema)) {
+        build_input->scan && IsColumnProjection(*join->right.plan)) {
       auto gate = std::make_shared<std::atomic<bool>>(false);
       auto publish = [probe_filters, gate](QueryState& query, int64_t low, int64_t high) {
         auto resource = std::make_shared<BudgetResource>(query.budget());
@@ -2698,7 +3177,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
         *gate = true;
         query.Wake();
       };
-      auto observed = build_input->scan->ObserveCoveringRange(join->right_keys.front(), contexts,
+      const auto build_key = join->right.plan->values[join->right_keys.front()]->column;
+      auto observed = build_input->scan->ObserveCoveringRange(build_key, contexts,
           *probe_filters->scan, probe_filters->keys.front().source_column, std::move(publish));
       if (observed) {
         probe_filters->probe_gate = std::move(gate);
@@ -2707,25 +3187,10 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     }
     if (!join->left.input->shared)
       stages[begin].build_gates.push_back(probe_filters && probe_filters->probe_gate ? probe_filters->probe_gate : built);
-    AppendStages(stages, std::move(build_input), join->right.plan, right, false, contexts, limit);
-    // Keep all inputs to residual evaluation. A filter-only semi join can
-    // forward its probe batch directly, so keep its full schema as well.
-    if (!forward && !join->filter && join->type != JoinType::LeftSemi &&
-        join->type != JoinType::LeftAnti && plans.back()->order.empty() && !plans.back()->single_row) {
-      auto consumer = std::make_shared<BoundPlan>(*plans.back());
-      auto columns = PruneJoinInput(*consumer, join->schema.fields.size());
-      if (!columns.empty()) {
-        auto projected = std::make_shared<JoinPlan>(*join);
-        projected->schema.fields.clear();
-        for (auto c : columns) projected->schema.fields.push_back(join->schema.fields[c]);
-        projected->output_columns = std::move(columns);
-        join = std::move(projected);
-        if (plans.back() == plan) plan = consumer;
-        plans.back() = std::move(consumer);
-      }
-    }
+    AppendStages(stages, std::move(build_input), join->right.plan, right, false, contexts, limit, {}, spill_enabled);
     if (output->profiler) {
-      constexpr const char* kinds[] = {"inner", "left", "semi", "anti", "cross", "right", "full"};
+      constexpr const char* kinds[] = {
+          "inner", "left", "semi", "anti", "cross", "right", "full", "right_semi", "right_anti"};
       joined->op = output->profiler->Operator("HashJoin", kinds[static_cast<unsigned>(join->type)]);
       Connect(left->op, joined->op);
       Connect(right->op, joined->op);
@@ -2738,6 +3203,18 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   for (auto it = plans.rbegin(); it != plans.rend(); ++it) {
     auto stage = *it;
     const auto next = std::next(it);
+    if (it == plans.rbegin() && next != plans.rend() && std::next(next) != plans.rend()) {
+      const auto limit_it = std::next(next);
+      const bool last = *limit_it == plan;
+      auto destination = last ? output : Channel(output->profiler);
+      if (!last) destination->ordered_output = stage_order[std::distance(limit_it, plans.rend()) - 1];
+      if (TryAppendLateTopK(stages, begin, input, stage, *next, *limit_it,
+                            destination, last && collect, contexts, limit, filters, spill_enabled)) {
+        it = limit_it;
+        input = std::make_shared<Input>((*it)->schema, destination);
+        continue;
+      }
+    }
     const auto k = next == plans.rend() ? 0 : (*next)->row_limit.value_or(0);
     const auto offset = next == plans.rend() ? 0 : (*next)->row_offset;
     // Larger offset pages use a full sort followed by the streaming limit.
@@ -2756,10 +3233,20 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     }
     const bool last = *it == plan;
     auto destination = last ? output : Channel(output->profiler);
-    if (!last) destination->ordered_output = stage_order[std::distance(it, plans.rend()) - 1];
+    if (!last) {
+      destination->ordered_output = stage_order[std::distance(it, plans.rend()) - 1];
+      // A multi-context scan feeding a sort or top-K directly can deliver
+      // batches out of order; each batch carries its source row ordinal so
+      // tie-breaking still matches source order without head-of-line blocking.
+      if (contexts > 1 && input->scan && !stage->aggregate && !stage->window && !stage->single_row &&
+          stage->order.empty() && !stage->row_limit && stage->distinct == BoundPlan::Distinct::None &&
+          next != plans.rend() && !(*next)->order.empty() && (*next)->distinct != BoundPlan::Distinct::Mark) {
+        destination->ordered_output = false;
+      }
+    }
     if (input->channel) {
       input->channel->consumer = stages.size();
-      if (!stage->window && !stage->single_row && stage->order.empty() && stage->distinct != BoundPlan::Distinct::Mark &&
+      if (!stage->window && !stage->single_row && stage->distinct != BoundPlan::Distinct::Mark &&
           contexts > 1 && limit / contexts >= (64U << 20)) {
         input->channel->max_buffered = std::min<size_t>(contexts, 32);
         input->channel->max_buffered_rows = std::min<size_t>(contexts, 8) * 32768;
@@ -2781,7 +3268,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
 
 PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
-    std::span<const SharedProducer> producers) {
+    std::span<const SharedProducer> producers, bool spill_enabled) {
   if (producers.empty() && !plan->upstream && !input->join && !input->set_op) {
     auto pipeline = MakeStagePipeline(input, std::move(plan), output, collect, contexts, limit, true);
     if (input->source) pipeline.cancel_sources = [source = input->source, output] {
@@ -2792,10 +3279,11 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
   auto stages = std::make_shared<std::vector<Stage>>();
   for (const auto& producer : producers) {
     producer.result->output->profiler = output->profiler;
-    AppendStages(*stages, producer.input, producer.plan, producer.result->output, true, contexts, limit);
+    AppendStages(*stages, producer.input, producer.plan, producer.result->output, true, contexts, limit, {},
+                 spill_enabled);
     stages->back().producer = producer.result;
   }
-  AppendStages(*stages, input, plan, output, collect, contexts, limit);
+  AppendStages(*stages, input, plan, output, collect, contexts, limit, {}, spill_enabled);
   if (std::ranges::any_of(*stages, [](const Stage& stage) { return !stage.branches.empty(); })) {
     std::unordered_map<BatchSource*, std::vector<Stage*>> uses;
     for (auto& stage : *stages)

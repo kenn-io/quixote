@@ -437,7 +437,7 @@ void Bind(nb::module_& module) {
       throw EngineError(ErrorCode::NotImplemented, "Quixote was built without Parquet support");
 #endif
     }, "path"_a, nb::kw_only(), "columns"_a = nb::none(),
-       "Scan a local path or an iterable of paths in order. columns limits input fields.\nMetadata is read during planning; data reads and decode run on execution.")
+       "Scan a local path, directory, glob pattern, or iterable of them in order. columns limits input fields.\nMetadata is read during planning; data reads and decode run on execution.")
     .def("scan_vortex", [](PySession& self, nb::handle path,
                           std::optional<std::vector<std::string>> columns) -> std::unique_ptr<PyQuery> {
 #ifdef QUIXOTE_WITH_VORTEX
@@ -458,7 +458,7 @@ void Bind(nb::module_& module) {
        "Scan a local Vortex file or an iterable of files in order. columns limits input fields.\nMetadata is read during planning; data reads run on execution.")
     .def("register", RegisterSource, "name"_a, "source"_a,
          "Register a SQL table name. source is a Query, Result, Batch, Arrow PyCapsule producer,\n"
-         "or a Parquet or Vortex file, directory or list of files. Arrow streams are materialized once.\n"
+         "or a Parquet or Vortex file, directory, glob pattern, or list of them. Arrow streams are materialized once.\n"
          "Registering an existing name replaces it.")
     .def("unregister", [](PySession& self, std::string_view name) {
       WithoutGil unlock; return self.value->Unregister(name);
@@ -713,6 +713,8 @@ void Bind(nb::module_& module) {
       else if (how == "full") type = JoinType::Full;
       else if (how == "semi") type = JoinType::LeftSemi;
       else if (how == "anti") type = JoinType::LeftAnti;
+      else if (how == "right_semi") type = JoinType::RightSemi;
+      else if (how == "right_anti") type = JoinType::RightAnti;
       else if (how == "cross") type = JoinType::Cross;
       else throw nb::value_error("unknown join type");
       auto left = ColumnNames(on.is_none() ? left_on : on);

@@ -65,6 +65,7 @@ class QueryState {
   enum class Phase { Admission, Active, Stopping, Finalizing, Done };
   std::shared_ptr<RuntimeState> runtime_;
   std::shared_ptr<SessionState> session_;
+  uint64_t session_id_;
   uint64_t limit_, reservation_;
   MetadataCharge metadata_;
   Invocation prepared_;

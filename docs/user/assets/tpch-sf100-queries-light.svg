@@ -1,12 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 694" width="760" height="694" role="img" aria-label="Per-query TPC-H SF 100 latency for Q01 through Q22 across Linux x86-64 and Apple Silicon M4">
   <rect x="0.5" y="0.5" width="759" height="693" rx="12" fill="#f8fafc" stroke="#e2e8f0"/>
-  <text x="22" y="32" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="650" fill="#0f172a">TPC-H SF 100 per-query median latency (Q01–Q22)</text>
-  <rect x="474" y="21" width="10" height="10" rx="2.5" fill="#0f766e"/>
-  <text x="488" y="30" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="500" fill="#475569">Quixote</text>
-  <rect x="546" y="21" width="10" height="10" rx="2.5" fill="#475569"/>
-  <text x="560" y="30" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="500" fill="#475569">DuckDB 2.0.1</text>
-  <rect x="644" y="21" width="10" height="10" rx="2.5" fill="#94a3b8"/>
-  <text x="658" y="30" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="500" fill="#475569">DataFusion 55</text>
+  <text x="22" y="32" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="650" fill="#0f172a">TPC-H SF 100 per-query latency (Q01-Q22)</text>
+  <rect x="430" y="21" width="10" height="10" rx="2.5" fill="#0f766e"/>
+  <text x="444" y="30" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="500" fill="#475569">Quixote (plans)</text>
+  <rect x="538" y="21" width="10" height="10" rx="2.5" fill="#475569"/>
+  <text x="552" y="30" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="500" fill="#475569">DuckDB (SQL)</text>
+  <rect x="638" y="21" width="10" height="10" rx="2.5" fill="#94a3b8"/>
+  <text x="652" y="30" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="500" fill="#475569">DataFusion (SQL)</text>
   <text x="58" y="62" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="650" fill="#0f172a">Linux x86-64 (AVX2)</text>
   <line x1="58.0" y1="74" x2="58.0" y2="650" stroke="#e2e8f0" stroke-width="1" stroke-dasharray=""/>
   <text x="58.0" y="665" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748b">0s</text>
@@ -223,5 +223,5 @@
   <rect x="426" y="627" width="3.8" height="6" rx="1.5" fill="#0f766e"/>
   <rect x="426" y="634.5" width="6.5" height="5" rx="1.5" fill="#475569"/>
   <rect x="426" y="641.0" width="6.1" height="5" rx="1.5" fill="#94a3b8"/>
-  <text x="22" y="684" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#64748b">Median of 3 runs after warmup · 8 threads · lower is better · full numeric table below</text>
+  <text x="22" y="684" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#64748b">Median of 3 runs · 8 threads · Quixote hand-written plans vs DuckDB 2.0.1 &amp; DataFusion 55 SQL · lower is better</text>
 </svg>

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "shared_subplan.h"
+#include "column_pruning.h"
 #include "scan_predicate.h"
 #include <algorithm>
 #include <numeric>
@@ -227,7 +228,8 @@ class SharedPlanner {
     if (node.right) Visit(*node.right);
     if (node.input->join && node.right && node.left->input->scan && !node.left->plan->upstream &&
         !node.left->plan->aggregate && (node.input->join->type == JoinType::Inner ||
-        node.input->join->type == JoinType::LeftSemi)) {
+        node.input->join->type == JoinType::LeftSemi || node.input->join->type == JoinType::RightSemi ||
+        node.input->join->type == JoinType::RightAnti)) {
       // A keyed probe may use a different filter in each branch. Preserve
       // access to Parquet even if the common prefix contains a projection.
       for (auto probe = node.left.get(); probe; probe = probe->left.get())
@@ -307,18 +309,24 @@ class SharedPlanner {
 
 PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState> output,
                               bool collect, size_t contexts, uint64_t limit) {
+  const bool spill_enabled = RuntimeAccess::Ledger(data.binding)->spill != nullptr;
   // A union drives one branch at a time. Its repeated one-shot inputs replay
   // on demand, including when the first branch is an unbounded stream.
+  JoinChild root{data.input, data.plan};
+  std::vector<SharedProducer> producers;
   if (data.input->join) {
     SharedPlanner planner;
     planner.Visit(data);
     if (planner.has_repeated_node && !planner.streaming_limit) {
-      auto root = planner.Build();
-      if (!planner.producers.empty())
-        return MakePipeline(ReuseGroupedProbePages(root.input), root.plan, std::move(output), collect, contexts, limit,
-                            planner.producers);
+      auto built = planner.Build();
+      if (!planner.producers.empty()) {
+        root = std::move(built);
+        producers = std::move(planner.producers);
+      }
     }
   }
-  return MakePipeline(ReuseGroupedProbePages(data.input), data.plan, std::move(output), collect, contexts, limit);
+  PruneColumns(root, producers);
+  return MakePipeline(ReuseGroupedProbePages(root.input), root.plan, std::move(output), collect, contexts, limit,
+                      producers, spill_enabled);
 }
 }  // namespace quixote::detail

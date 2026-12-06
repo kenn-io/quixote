@@ -92,7 +92,7 @@ def test_bundle_preserves_installed_payloads_and_records_all_bytes(artifacts, bu
     assert (output / "sdk/macos/lib/libquixote_core.a").read_bytes() == b"macos"
     assert (output / "docs/index.html").read_bytes() == b"<h1>Quixote</h1>"
     assert (output / "README.md").read_bytes() == b"Install instructions from this source archive"
-    assert (output / "RELEASE-NOTES.md").read_bytes() == b"Release notes from this source archive"
+    assert b"- Changes from this source archive" in (output / "CHANGELOG.md").read_bytes()
     assert (output / "examples/getting_started.py").read_bytes() == b"print('quickstart')\n"
     assert (output / "data/tpch_q6.parquet").read_bytes() == b"fixture parquet"
     receipt = json.loads((output / "qualification.json").read_text())
@@ -179,3 +179,23 @@ def test_source_examples_cannot_write_outside_candidate(artifacts, bundle_tool, 
     with pytest.raises(ValueError, match="source archive path"):
         bundle_tool.build_bundle(artifacts, tmp_path / "bundle", revision="a" * 40, run_url="fixture")
     assert not (tmp_path / "escaped").exists()
+
+
+def test_changelog_without_release_section_is_rejected(artifacts, bundle_tool, tmp_path):
+    source, = (artifacts / "quixote-source").glob("*.tar.gz")
+    before = hashlib.sha256(source.read_bytes()).hexdigest()
+    with tarfile.open(source) as archive:
+        files = [(member, archive.extractfile(member).read()) for member in archive]
+    with tarfile.open(source, "w:gz") as archive:
+        for member, data in files:
+            if member.name.endswith("docs/user/changelog.md"):
+                data = b"## Unreleased\n\n- Not released yet\n"
+                member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+    after = hashlib.sha256(source.read_bytes()).hexdigest()
+    for log in artifacts.glob("quixote-wheels-*/*/build.log"):
+        log.write_text(log.read_text().replace(before, after))
+    output = tmp_path / "bundle"
+    with pytest.raises(ValueError, match="changelog has no 0.1.0a1 section"):
+        bundle_tool.build_bundle(artifacts, output, revision="a" * 40, run_url="fixture")
+    assert not output.exists()

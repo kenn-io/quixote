@@ -4,6 +4,7 @@
 #include <atomic>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <latch>
 #include <limits>
@@ -23,6 +24,7 @@
 #include "runtime.h"
 #include "kernels.h"
 #include "pipeline.h"
+#include "range_selection.h"
 #include "set_ops.h"
 #include "string_ops.h"
 #include "utf8.h"
@@ -2034,6 +2036,178 @@ void TypedNullBetweenInExprsSingleRowAndAssert() {
   CHECK(QueryAccess::SingleRow(q).Explain().find("single row") != std::string::npos);
 }
 
+void BetweenRangeSelectionTests() {
+  using namespace quixote::detail;
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 4 << 20);
+  auto runtime = MakeTestRuntime({2, 1, 8 << 20});
+  Session session(runtime, 4 << 20);
+
+  // Build a batch with non-zero offset, nulls, and >64 rows to exercise SIMD vectors + tails.
+  constexpr size_t n = 137;
+  constexpr size_t offset = 5;
+  Schema schema{{
+      {"i32", Type::Int32, true, {}},
+      {"i64", Type::Int64, true, {}},
+      {"d32", Type::Date32, true, {}},
+      {"dec", Type::Decimal128(15, 2), true, {}},
+      {"s", Type::Utf8, true, {}},
+  }, {}};
+
+  auto make_int32 = [&](auto fn) {
+    auto data = std::make_shared<std::vector<std::byte>>((offset + n) * 4);
+    auto valid = std::make_shared<std::vector<std::byte>>((offset + n + 7) / 8);
+    for (size_t i = 0; i < n; ++i) {
+      if (auto v = fn(i)) {
+        const int32_t x = *v;
+        std::memcpy(data->data() + (offset + i) * 4, &x, 4);
+        (*valid)[(offset + i) / 8] |= std::byte(1u << ((offset + i) % 8));
+      }
+    }
+    return Column{Buffer::Import(ledger, data, *data), Buffer::Import(ledger, valid, *valid), offset};
+  };
+  auto make_int64 = [&](auto fn, uint8_t value_width = 0) {
+    auto data = std::make_shared<std::vector<std::byte>>((offset + n) * 8);
+    auto valid = std::make_shared<std::vector<std::byte>>((offset + n + 7) / 8);
+    for (size_t i = 0; i < n; ++i) {
+      if (auto v = fn(i)) {
+        const int64_t x = *v;
+        std::memcpy(data->data() + (offset + i) * 8, &x, 8);
+        (*valid)[(offset + i) / 8] |= std::byte(1u << ((offset + i) % 8));
+      }
+    }
+    return Column{Buffer::Import(ledger, data, *data), Buffer::Import(ledger, valid, *valid), offset, value_width};
+  };
+  auto make_dec16 = [&](auto fn) {
+    auto data = std::make_shared<std::vector<std::byte>>((offset + n) * 16);
+    auto valid = std::make_shared<std::vector<std::byte>>((offset + n + 7) / 8);
+    for (size_t i = 0; i < n; ++i) {
+      if (auto v = fn(i)) {
+        const Int128 x = *v;
+        std::memcpy(data->data() + (offset + i) * 16, &x, 16);
+        (*valid)[(offset + i) / 8] |= std::byte(1u << ((offset + i) % 8));
+      }
+    }
+    return Column{Buffer::Import(ledger, data, *data), Buffer::Import(ledger, valid, *valid), offset};
+  };
+  std::vector<Column> cols;
+  cols.push_back(make_int32([](size_t i) -> std::optional<int32_t> {
+    if (i % 11 == 0) return std::nullopt;
+    if (i == 1) return INT32_MIN;
+    if (i == 2) return INT32_MAX;
+    return static_cast<int32_t>(i) - 50;
+  }));
+  cols.push_back(make_int64([](size_t i) -> std::optional<int64_t> {
+    if (i % 13 == 0) return std::nullopt;
+    if (i == 1) return INT64_MIN;
+    if (i == 2) return INT64_MAX;
+    return static_cast<int64_t>(i) * 10 - 500;
+  }));
+  cols.push_back(make_int32([](size_t i) -> std::optional<int32_t> {
+    if (i % 9 == 0) return std::nullopt;
+    return 19000 + static_cast<int32_t>(i);
+  }));
+  // Narrow 8-byte decimal column (as produced by Parquet scans) for BindRanges direct check.
+  Column narrow_dec = make_int64([](size_t i) -> std::optional<int64_t> {
+    if (i % 7 == 0) return std::nullopt;
+    return static_cast<int64_t>(i % 20);
+  }, 8);
+  // Wide 16-byte decimal column for Table input (public Arrow layout).
+  cols.push_back(make_dec16([](size_t i) -> std::optional<int64_t> {
+    if (i % 7 == 0) return std::nullopt;
+    return static_cast<int64_t>(i % 20);
+  }));
+  {
+    auto offsets = std::make_shared<std::vector<std::byte>>((offset + n + 1) * 4);
+    std::memset(offsets->data(), 0, offsets->size());
+    cols.push_back(Column{{}, {}, offset, 0, Buffer::Import(ledger, offsets, *offsets), 4});
+  }
+
+  // Verify BindRanges accepts SIMD-eligible Between shapes and rejects unsupported ones.
+  std::vector<Column> scan_cols = cols;
+  scan_cols[3] = narrow_dec;
+  auto bind_pred = [&](Expr pred) {
+    return BindFilter(BindInput(schema), pred);
+  };
+  {
+    // Widened Int32 -> Int64 BETWEEN (SQL pattern, e.g. p_size BETWEEN 1 AND 5).
+    auto p = bind_pred(ExprAccess::Between(Col("i32").Cast(Type::Int64), Lit(int64_t{-10}), Lit(int64_t{25})));
+    auto r = BindRanges(p, scan_cols, 3);
+    CHECK(r.predicates == 1 && r.size == 1);
+    CHECK(r.columns[0].width == 4 && r.columns[0].lower == -10 && r.columns[0].upper == 25);
+  }
+  {
+    // Int64 BETWEEN and BETWEEN SYMMETRIC.
+    auto p = bind_pred(ExprAccess::Between(Col("i64"), Lit(int64_t{200}), Lit(int64_t{-100}), true));
+    auto r = BindRanges(p, scan_cols, 0);
+    CHECK(r.predicates == 1 && r.size == 1);
+    CHECK(r.columns[0].width == 8 && r.columns[0].lower == -100 && r.columns[0].upper == 200);
+
+    auto p_empty = bind_pred(ExprAccess::Between(Col("i64"), Lit(int64_t{200}), Lit(int64_t{-100}), false));
+    auto r_empty = BindRanges(p_empty, scan_cols, 0);
+    CHECK(r_empty.predicates == 1 && r_empty.size == 1 && r_empty.columns[0].lower > r_empty.columns[0].upper);
+  }
+  {
+    // Narrow Decimal128 BETWEEN with lower-scale integer decimal literals.
+    auto p = bind_pred(ExprAccess::Between(Col("dec"), LitDecimal("0.05"), LitDecimal("0.07")));
+    auto r = BindRanges(p, scan_cols, 0);
+    CHECK(r.predicates == 1 && r.size == 1);
+    CHECK(r.columns[0].width == 8 && r.columns[0].lower == 5 && r.columns[0].upper == 7);
+  }
+  {
+    // Out-of-range Int32 literal bound and finer-scale decimal bound stay on the general evaluator.
+    auto p_oor = bind_pred(ExprAccess::Between(Col("i32").Cast(Type::Int64), Lit(int64_t{0}), Lit(int64_t{5000000000LL})));
+    CHECK(BindRanges(p_oor, scan_cols, 0).predicates == 0);
+    auto p_fine = bind_pred(ExprAccess::Between(Col("dec"), LitDecimal("0.055"), LitDecimal("0.075")));
+    CHECK(BindRanges(p_fine, scan_cols, 0).predicates == 0);
+    auto p_wide = bind_pred(ExprAccess::Between(Col("dec"), LitDecimal("0.05"), LitDecimal("0.07")));
+    CHECK(BindRanges(p_wide, cols, 0).predicates == 0);  // 16-byte wide decimal falls back
+    auto p_str = bind_pred(ExprAccess::Between(Col("s"), LitUtf8("a"), LitUtf8("z")));
+    CHECK(BindRanges(p_str, scan_cols, 0).predicates == 0);
+    auto p_throw = bind_pred(ExprAccess::Between(Col("i64"), Lit(int64_t{10}), Lit(int64_t{5}))
+                                 .And(Col("i64").Modulo(Lit(int64_t{0})).Equal(Lit(int64_t{0}))));
+    CHECK(BindRanges(p_throw, scan_cols, 0).predicates == 0);
+  }
+
+  // End-to-end execution check: SIMD range selection must match explicit >= / <= semantics.
+  Table tbl = Table::FromBatches(schema, {MakeBatch(budget, schema, n, cols)});
+  auto q = session.FromTable(tbl);
+  auto check_eq = [&](Expr between_pred, Expr ref_pred) {
+    auto got = q.Filter(std::move(between_pred)).Select({Col("i64")}).Collect();
+    auto want = q.Filter(std::move(ref_pred)).Select({Col("i64")}).Collect();
+    CHECK(Values(got, 0) == Values(want, 0));
+  };
+  check_eq(ExprAccess::Between(Col("i32").Cast(Type::Int64), Lit(int64_t{-10}), Lit(int64_t{25})),
+           Col("i32").Cast(Type::Int64).GreaterEqual(Lit(int64_t{-10})).And(
+               Col("i32").Cast(Type::Int64).LessEqual(Lit(int64_t{25}))));
+  check_eq(ExprAccess::Between(Col("i32").Cast(Type::Int64), Lit(int64_t{25}), Lit(int64_t{-10}), true),
+           Col("i32").Cast(Type::Int64).GreaterEqual(Lit(int64_t{-10})).And(
+               Col("i32").Cast(Type::Int64).LessEqual(Lit(int64_t{25}))));
+  check_eq(ExprAccess::Between(Col("i32").Cast(Type::Int64), Lit(int64_t{25}), Lit(int64_t{-10}), false),
+           Lit(false));
+  check_eq(ExprAccess::Between(Col("i64"), Lit(INT64_MIN), Lit(INT64_MAX)),
+           Col("i64").IsNotNull());
+  check_eq(ExprAccess::Between(Col("i64"), Lit(int64_t{-200}), Lit(int64_t{300})),
+           Col("i64").GreaterEqual(Lit(int64_t{-200})).And(Col("i64").LessEqual(Lit(int64_t{300}))));
+  check_eq(ExprAccess::Between(Col("d32"), Lit(std::chrono::sys_days{std::chrono::days{19010}}),
+                               Lit(std::chrono::sys_days{std::chrono::days{19080}})),
+           Col("d32").GreaterEqual(Lit(std::chrono::sys_days{std::chrono::days{19010}})).And(
+               Col("d32").LessEqual(Lit(std::chrono::sys_days{std::chrono::days{19080}}))));
+  check_eq(ExprAccess::Between(Col("dec"), LitDecimal("0.05"), LitDecimal("0.12")),
+           Col("dec").GreaterEqual(LitDecimal("0.05")).And(Col("dec").LessEqual(LitDecimal("0.12"))));
+
+  // Checked AND sibling must still throw even when BETWEEN is asymmetrically empty.
+  bool threw = false;
+  try {
+    (void)q.Filter(ExprAccess::Between(Col("i64"), Lit(int64_t{10}), Lit(int64_t{5}))
+                       .And(Col("i64").Modulo(Lit(int64_t{0})).Equal(Lit(int64_t{0}))))
+              .Select({Col("i64")}).Collect();
+  } catch (const EngineError&) {
+    threw = true;
+  }
+  CHECK(threw);
+}
+
 int main() {
   try {
     TraceIdIgnoresHostLocale();
@@ -2138,6 +2312,7 @@ int main() {
     BindingErrors();
     SourceAdmissionRetryAndCompetingExecution();
     TypedNullBetweenInExprsSingleRowAndAssert();
+    BetweenRangeSelectionTests();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

@@ -154,19 +154,19 @@ exports public headers and static archives; its exceptions carry visible type in
 work across shared libraries built with the same toolchain.
 
 ```sh
-cmake --install build/dev --prefix prefix/task6 --component Development
-cmake -S tests/consumer -B build/consumer -G Ninja -DCMAKE_PREFIX_PATH="$PWD/prefix/task6"
+cmake --install build/dev --prefix prefix/sdk --component Development
+cmake -S tests/consumer -B build/consumer -G Ninja -DCMAKE_PREFIX_PATH="$PWD/prefix/sdk"
 cmake --build build/consumer
 ctest --test-dir build/consumer --output-on-failure
 ```
 
 Changing a pinned dependency requires regenerating `uv.lock`, then rerunning
 the relevant native/package checks. Preserve raw qualification logs under
-`build/task6/logs/` for C interoperability qualification.
+`build/logs/` for C interoperability qualification.
 
 The Python binding sanitizer check uses a separate `build/asan-python` configured
 like the native sanitizer build with Python enabled. Install its Python component
-into `prefix/task6-asan`, and copy the package `__init__.py` beside the extension.
+into `prefix/sdk-asan`, and copy the package `__init__.py` beside the extension.
 Run Python with `-S` and explicit package paths to avoid the editable import hook
 selecting the unsanitized installed extension. Preload both GCC's `libasan.so`
 and `libstdc++.so`; preloading ASan alone fails its `__cxa_throw` interceptor in
@@ -491,7 +491,7 @@ The release group pins cibuildwheel 4.3.5. Build candidates from an sdist:
 uv sync --inexact --group release --no-install-project
 uv build --sdist --out-dir build/release/sdist
 uv run --no-sync python scripts/build_wheels.py \
-  --sdist build/release/sdist/quixote_engine-0.1.0a1.tar.gz \
+  --sdist build/release/sdist/quixote_engine-0.2.0.tar.gz \
   --only cp311-manylinux_x86_64 --output-dir build/release/wheels
 ```
 
@@ -516,7 +516,7 @@ Python installation is needed. For one runtime:
 ```sh
 UV_PYTHON_INSTALL_DIR="$PWD/prefix/python" uv python install --no-bin 3.11
 uv run --no-sync python scripts/build_wheels.py \
-  --sdist build/release/sdist/quixote_engine-0.1.0a1.tar.gz \
+  --sdist build/release/sdist/quixote_engine-0.2.0.tar.gz \
   --only cp311-macosx_arm64 --output-dir build/release/wheels \
   --python "$(UV_PYTHON_INSTALL_DIR="$PWD/prefix/python" uv python find --managed-python 3.11)"
 ```
