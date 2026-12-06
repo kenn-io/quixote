@@ -27,8 +27,9 @@ SQL or by chaining methods such as <code>filter</code>, <code>join</code> and
 23 GiB of Parquet across 1 to 64 pinned physical cores on one AMD EPYC 7763
 socket. Quixote and Acero run hand-written physical plans (fixing join order,
 build sides and projections), while DuckDB and DataFusion plan unmodified SQL
-themselves. Quixote's own SQL frontend is currently much slower.
-<a href="benchmarks/#why-hand-written-plans-are-not-a-fair-sql-benchmark">Read the caveats and full tables</a>.
+themselves. Quixote's own SQL frontend currently finishes 12 of 22 SF 100
+queries inside an 8 GiB per-query budget (36.38 s vs. 5.08 s hand-written).
+<a href="benchmarks/#hand-written-plans-vs-sql-sf-100-64-cores">Compare hand-written plans vs. SQL per query</a>.
 </p>
 </div>
 
@@ -81,8 +82,8 @@ filter rules out. The writer supports Zstd, Snappy, LZ4 and Gzip.
 **Runs SQL and speaks ADBC.** Write PostgreSQL-style queries, views, in-memory
 tables and `COPY ... TO` Parquet with the [SQL frontend](sql.md), or connect
 from external tools through the bundled [ADBC 1.1 driver](adbc.md). The SQL
-optimizer is still early (correctness-first, without join reordering or column
-pruning through joins yet; see [current planner limits](sql.md#current-planner-limits)).
+optimizer is still early (correctness-first, without cost-based join reordering
+yet; see [current planner limits](sql.md#current-planner-limits)).
 
 **Runs the usual query operations.** Filters, computed columns, every join type,
 grouped aggregates, window functions, set operations, sorting and top-K. The
@@ -104,8 +105,8 @@ agent at an open problem. See [Contribute with your agent](contribute.md).
 ## Status
 
 Quixote is an alpha release, `0.2.0`. The Python, C++ and SQL interfaces will
-change, and the SQL query planner still lacks core optimizations such as join
-reordering and column pruning through joins (see
+change, and the SQL query planner still lacks core optimizations such as
+cost-based join reordering (see
 [SQL planner limits](sql.md#current-planner-limits)). It runs on a single
 machine.
 

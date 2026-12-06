@@ -25,11 +25,11 @@ The open question is how far that process can go. You can help answer it by
 pointing your own coding agent at one of the
 [open problems](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready)
 and spending your tokens on it. The largest gap right now is the SQL planner.
-The SQL frontend gets every TPC-H answer right and now folds constants during
-binding, but it still lacks join reordering, column pruning through joins and
-full predicate pushdown, so it is many times slower than the hand-written plans
-the benchmarks use. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to get
-started.
+The SQL frontend gets every TPC-H answer right and prunes unused columns across
+joins, but it still lacks cost-based join reordering and cross-table predicate
+pushdown, so it currently finishes 12 of 22 SF 100 queries inside an 8 GiB
+per-query budget (36.38 s vs. 5.08 s for those same 12 hand-written plans).
+[CONTRIBUTING.md](CONTRIBUTING.md) explains how to get started.
 
 ## Execution benchmarks (hand-written plans)
 
@@ -63,9 +63,10 @@ answer checked against reference results (`other_cpu <= 0.24%`).
 | 2 | 192.31 s | 343.63 s | 535.96 s | timed out (90 min) |
 | 1 | 382.69 s | 648.16 s | 1,015.55 s | not run |
 
-The [benchmarks page](https://quixote.sh/benchmarks/) covers the full caveats,
-64-core per-query times, 8-thread Linux workstation and Apple M4 laptop numbers
-(SF 1 through SF 100), and how to run the same comparison on your own machine.
+The [benchmarks page](https://quixote.sh/benchmarks/) includes the per-query
+[hand-written plans vs. SQL comparison](https://quixote.sh/benchmarks/#hand-written-plans-vs-sql-sf-100-64-cores),
+8-thread Linux workstation and Apple M4 laptop numbers (SF 1 through SF 100),
+and how to run the same comparison on your own machine.
 
 ## Quickstart
 
@@ -105,8 +106,8 @@ and the C++20 SDK.
 - **Runs SQL and speaks ADBC.** Call `session.sql()` or `session.execute()` for
   PostgreSQL-style queries, views, in-memory tables and `COPY ... TO` Parquet,
   or connect from external tools through the bundled ADBC 1.1 driver. The SQL
-  frontend is correctness-first and its optimizer is still early (no join
-  reordering or column pruning through joins yet); see
+  frontend is correctness-first and its optimizer is still early (no cost-based
+  join reordering yet); see
   [SQL planner limits](https://quixote.sh/sql/#current-planner-limits).
 - **Runs the usual query operations.** Filters, computed columns, every join
   type, grouped aggregates, window functions, set operations, sorting and
