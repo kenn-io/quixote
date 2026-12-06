@@ -285,6 +285,7 @@ def run_eval(
     max_spill_bytes: str | int = 0,
     profile: bool = False,
     build_dir: Path | None = None,
+    source_root: Path | None = None,
     skip_hash_check: bool = False,
 ) -> dict:
     data_dir = data_dir.resolve()
@@ -434,7 +435,7 @@ def run_eval(
                 )
             )
 
-    simd_report = asdict(audit_build_simd(REPO_ROOT, build_dir))
+    simd_report = asdict(audit_build_simd(source_root or REPO_ROOT, build_dir))
     passed = sum(1 for r in records if r.status == "pass")
     failed = sum(1 for r in records if r.status == "fail")
     unimpl = sum(1 for r in records if r.status == "unimplemented")
@@ -515,6 +516,7 @@ def main() -> None:
     parser.add_argument("--max-spill-bytes", help="Maximum live spill size, e.g. 16 GiB")
     parser.add_argument("--profile", action="store_true", help="Collect an operator profile during each query")
     parser.add_argument("--build-dir", type=Path, default=None)
+    parser.add_argument("--source-root", type=Path, default=None, help="Source tree matching --build-dir for SIMD audit")
     parser.add_argument("--skip-hash-check", action="store_true")
     parser.add_argument("--json-out", type=Path, default=None)
     parser.add_argument("--require-all", action="store_true", help="Exit nonzero unless all selected queries pass")
@@ -532,6 +534,7 @@ def main() -> None:
         memory_limit=args.memory_limit,
         query_memory_limit=args.query_memory_limit,
         build_dir=args.build_dir,
+        source_root=args.source_root,
         profile=args.profile,
         spill_dir=args.spill_dir,
         max_spill_bytes=int(spill_limit) if spill_limit.isdecimal() else spill_limit,

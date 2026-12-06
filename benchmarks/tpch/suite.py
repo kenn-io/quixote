@@ -37,7 +37,16 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.tpch import harness
-from benchmarks.tpch.cpus import allowed_cpus, physical_cores, with_siblings
+from benchmarks.tpch.cpus import (
+    allowed_cpus,
+    background_cpus,
+    busy_cpu_seconds,
+    children_cpu_seconds,
+    monitored_cpus,
+    physical_cores,
+    wait_until_quiet,
+    with_siblings,
+)
 
 ENGINES = ("quixote", "duckdb", "acero", "datafusion")
 
@@ -197,49 +206,6 @@ def host_environment() -> dict:
     return found
 
 
-def busy_cpu_seconds(cpus: list[int], stat_path: Path = Path("/proc/stat")) -> float | None:
-    """CPU seconds spent running anything on `cpus` since boot, or on every CPU when the list is empty."""
-    try:
-        lines = stat_path.read_text().splitlines()
-    except OSError:
-        return None
-    wanted = {f"cpu{c}" for c in cpus}
-    ticks = 0
-    for line in lines:
-        fields = line.split()
-        if not fields or not fields[0].startswith("cpu") or fields[0] == "cpu":
-            continue
-        if wanted and fields[0] not in wanted:
-            continue
-        user, nice, system, _idle, _iowait, irq, softirq, steal = (int(x) for x in fields[1:9])
-        ticks += user + nice + system + irq + softirq + steal
-    return ticks / os.sysconf("SC_CLK_TCK")
-
-
-def background_cpus(cpus: list[int], interval: float = 1.0) -> float | None:
-    """Average number of busy CPUs among `cpus` over `interval` seconds, measured while idle."""
-    before = busy_cpu_seconds(cpus)
-    if before is None:
-        return None
-    time.sleep(interval)
-    return round((busy_cpu_seconds(cpus) - before) / interval, 2)
-
-
-def wait_until_quiet(cpus: list[int], limit: float | None, timeout: float) -> float | None:
-    """Return the background load before a run, waiting for it to fall to `limit` when one is set."""
-    deadline = time.monotonic() + timeout
-    while True:
-        busy = background_cpus(cpus)
-        if busy is None or limit is None or busy <= limit:
-            return busy
-        if time.monotonic() >= deadline:
-            raise RuntimeError(
-                f"other processes keep {busy} of the benchmark's CPUs busy (limit {limit}); "
-                "wait for the machine to go quiet or raise --max-background-cpus"
-            )
-        time.sleep(4.0)
-
-
 def run_engine(cmd: list[str], env: dict, timeout: float | None) -> bool:
     """Run one engine process tree to completion. False means it was stopped at `timeout`."""
     process = subprocess.Popen(cmd, cwd=REPO_ROOT, env=env, start_new_session=True)
@@ -268,21 +234,6 @@ def is_recorded_report(path: Path, engine: str, threads: int, manifest: dict) ->
         and (records[0]["engine"], records[0]["threads"]) == (engine, threads)
         and records[0].get("sha256") == hashlib.sha256(path.read_bytes()).hexdigest()
     )
-
-
-def monitored_cpus(pinned: list[int]) -> list[int]:
-    """The logical CPUs whose load can slow a run.
-
-    A run shares its physical cores with their other hardware threads, whether or
-    not the process may run on them. An unpinned run may use any CPU the process
-    is allowed.
-    """
-    return with_siblings(pinned or allowed_cpus())
-
-
-def children_cpu_seconds() -> float:
-    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
-    return usage.ru_utime + usage.ru_stime
 
 
 def main() -> None:

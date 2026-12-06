@@ -1,3 +1,7 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
 """Poll open PRs and post paired TPC-H smoke-test comments.
 
 Two subcommands:
@@ -5,54 +9,54 @@ Two subcommands:
   poll     Poll GitHub for settled same-repo PRs, run compare, and upsert a
            sticky PR comment.
 
-Authentication uses a GitHub App (JWT signed via `openssl`, exchanged for a
-repository-scoped installation token) or a direct bearer token via GITHUB_TOKEN.
-Standard library only.
+Run via `uv run benchmarks/tpch/pr_smoke.py ...`. Inline script metadata keeps
+the poller isolated from the project environment while child worktrees use `uv`
+for dependency sync, wheel builds, and eval execution. Standard library only.
 """
 from __future__ import annotations
 
 import argparse
 import base64
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import fcntl
 import json
 import os
 from pathlib import Path
+import platform
 import re
-import resource
 import shutil
 import signal
-import socket
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from typing import Any, Protocol
+import urllib.error
+import urllib.request
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.tpch import cpus as tpch_cpus
-from benchmarks.tpch import suite as tpch_suite
 
 COMMENT_MARKER = "<!-- quixote-tpch-smoke -->"
 OPT_FLAGS = "-O2 -g0 -DNDEBUG"
 
 DEFAULT_THREADS = 16
 DEFAULT_IO_THREADS = 8
-DEFAULT_ROUNDS = 3
-DEFAULT_RUNS_PER_ROUND = 1
+DEFAULT_ROUNDS = 2
+DEFAULT_RUNS_PER_ROUND = 2
 DEFAULT_MEMORY_LIMIT = "16 GiB"
 DEFAULT_QUERY_MEMORY_LIMIT = "8 GiB"
 
 DEFAULT_SETTLE_SECONDS = 300
 DEFAULT_COOLDOWN_SECONDS = 1800
+DEFAULT_PRUNE_CLOSED_SECONDS = 7 * 86400
+DEFAULT_MAX_INCONCLUSIVE_ATTEMPTS = 3
+DEFAULT_MAX_INFRA_FAILURES = 3
 
 DEFAULT_TOTAL_REGRESSION_PCT = 3.0
 DEFAULT_QUERY_REGRESSION_PCT = 5.0
@@ -61,10 +65,13 @@ DEFAULT_FASTER_PCT = -3.0
 DEFAULT_MOVER_PCT = 3.0
 DEFAULT_MOVER_MS = 20.0
 DEFAULT_MAX_OTHER_CPUS = 0.5
+EXPECTED_TPCH_QUERIES = 22
 
 _DOCS_ONLY_FILES = frozenset({"LICENSE", "NOTICE", ".gitignore", ".gitattributes"})
 _DOCS_ONLY_PREFIXES = ("docs/", ".github/")
 _NEXT_LINK_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
+_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.-])@([A-Za-z0-9-]+)")
+_ALLOWED_ENV_EXACT = frozenset({"HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR"})
 
 
 def _b64url(data: bytes) -> str:
@@ -114,17 +121,53 @@ class HeadMovedError(RuntimeError):
     """Raised when a PR's fetched head commit no longer matches the polled SHA."""
 
 
+class BuildPhaseError(RuntimeError):
+    """Raised when environment setup, timeout, or compilation fails."""
+
+    def __init__(self, phase: str, message: str) -> None:
+        super().__init__(message)
+        self.phase = phase  # "env" | "timeout" | "build"
+
+
 @dataclass(frozen=True)
 class PullRequest:
     number: int
-    title: str
     head_sha: str
     base_ref: str
-    base_sha: str
     draft: bool
     is_fork: bool
-    updated_at: str
-    url: str
+
+
+class GitHubAPI(Protocol):
+    def get_token(self, repo: str) -> str: ...
+    def list_open_prs(self, repo: str) -> list[PullRequest]: ...
+    def list_pr_files(self, repo: str, number: int) -> list[str]: ...
+    def upsert_sticky_comment(
+        self, repo: str, number: int, body: str, *, comment_id: int | None = None, marker: str = COMMENT_MARKER
+    ) -> int: ...
+
+
+def _extract_rate_limit_reset(status: int, headers: dict[str, str], now: float) -> float | None:
+    if status not in (403, 429):
+        return None
+    if headers.get("retry-after"):
+        try:
+            return now + max(1.0, float(headers["retry-after"]))
+        except ValueError:
+            pass
+    if headers.get("x-ratelimit-remaining") == "0" and headers.get("x-ratelimit-reset"):
+        try:
+            return float(headers["x-ratelimit-reset"])
+        except ValueError:
+            pass
+    return None
+
+
+def _is_bot_comment(comment: dict[str, Any]) -> bool:
+    if comment.get("performed_via_github_app"):
+        return True
+    user = comment.get("user") or {}
+    return user.get("type") == "Bot" or str(user.get("login") or "").endswith("[bot]")
 
 
 class GitHubClient:
@@ -178,12 +221,7 @@ class GitHubClient:
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace").strip()
             resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
-            reset = None
-            if resp_headers.get("x-ratelimit-remaining") == "0" and resp_headers.get("x-ratelimit-reset"):
-                try:
-                    reset = float(resp_headers["x-ratelimit-reset"])
-                except ValueError:
-                    reset = None
+            reset = _extract_rate_limit_reset(exc.code, resp_headers, time.time())
             raise GitHubAPIError(exc.code, err_body or str(exc), rate_limit_reset=reset) from exc
 
     def get_token(self, repo: str, *, now: float | None = None) -> str:
@@ -212,7 +250,10 @@ class GitHubClient:
             "POST",
             f"{self.api_base}/app/installations/{installation_id}/access_tokens",
             bearer=jwt,
-            body={"repositories": [repo_name]},
+            body={
+                "repositories": [repo_name],
+                "permissions": {"contents": "read", "pull_requests": "write"},
+            },
         )
         token = str(token_data["token"])
         expires_at = _parse_iso8601_utc(token_data["expires_at"]) if token_data.get("expires_at") else current + 3000
@@ -246,14 +287,10 @@ class GitHubClient:
             result.append(
                 PullRequest(
                     number=int(raw["number"]),
-                    title=str(raw.get("title") or ""),
                     head_sha=str(head["sha"]),
                     base_ref=str(base.get("ref") or "main"),
-                    base_sha=str(base.get("sha") or ""),
                     draft=bool(raw.get("draft")),
                     is_fork=is_fork,
-                    updated_at=str(raw.get("updated_at") or ""),
-                    url=str(raw.get("html_url") or ""),
                 )
             )
         return result
@@ -266,10 +303,16 @@ class GitHubClient:
     def find_sticky_comment(self, repo: str, number: int, marker: str = COMMENT_MARKER) -> int | None:
         owner, repo_name = _split_repo(repo)
         comments = self._paginated_get(repo, f"/repos/{owner}/{repo_name}/issues/{number}/comments?per_page=100")
+        require_bot = self._app_id is not None
+        fallback: int | None = None
         for comment in comments:
-            if marker in str(comment.get("body") or ""):
+            if marker not in str(comment.get("body") or ""):
+                continue
+            if _is_bot_comment(comment):
                 return int(comment["id"])
-        return None
+            if not require_bot and fallback is None:
+                fallback = int(comment["id"])
+        return fallback
 
     def upsert_sticky_comment(
         self,
@@ -335,14 +378,22 @@ def is_docs_only(filenames: list[str]) -> bool:
     return True
 
 
+def touches_tpch_harness(filenames: list[str]) -> bool:
+    return any(name.removeprefix("./").startswith("benchmarks/tpch/") for name in filenames)
+
+
 @dataclass
 class PRRecord:
     last_seen_sha: str
     sha_first_seen_at: float
+    last_seen_at: float = 0.0
+    last_attempt_at: float | None = None
     last_run_at: float | None = None
     last_benchmarked_sha: str | None = None
     last_skipped_sha: str | None = None
     comment_id: int | None = None
+    inconclusive_attempts: int = 0
+    infra_failures: int = 0
 
 
 @dataclass
@@ -359,15 +410,28 @@ class PollerState:
             str(k): PRRecord(
                 last_seen_sha=str(v["last_seen_sha"]),
                 sha_first_seen_at=float(v["sha_first_seen_at"]),
+                last_seen_at=float(v.get("last_seen_at") or v["sha_first_seen_at"]),
+                last_attempt_at=None if v.get("last_attempt_at") is None else float(v["last_attempt_at"]),
                 last_run_at=None if v.get("last_run_at") is None else float(v["last_run_at"]),
                 last_benchmarked_sha=v.get("last_benchmarked_sha"),
                 last_skipped_sha=v.get("last_skipped_sha"),
                 comment_id=None if v.get("comment_id") is None else int(v["comment_id"]),
+                inconclusive_attempts=int(v.get("inconclusive_attempts") or 0),
+                infra_failures=int(v.get("infra_failures") or 0),
             )
             for k, v in (raw.get("prs") or {}).items()
         }
         rate_limit_until = raw.get("rate_limit_until")
         return cls(prs=prs, rate_limit_until=None if rate_limit_until is None else float(rate_limit_until))
+
+    def prune_closed(self, open_pr_numbers: set[str], *, now: float, max_age_seconds: float = DEFAULT_PRUNE_CLOSED_SECONDS) -> None:
+        stale = [
+            key
+            for key, rec in self.prs.items()
+            if key not in open_pr_numbers and now - rec.last_seen_at > max_age_seconds
+        ]
+        for key in stale:
+            del self.prs[key]
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -389,6 +453,7 @@ def evaluate_pr_eligibility(
     settle_seconds: float = DEFAULT_SETTLE_SECONDS,
     cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS,
     include_drafts: bool = False,
+    max_infra_failures: int = DEFAULT_MAX_INFRA_FAILURES,
 ) -> tuple[bool, str, PRRecord | None]:
     """Decide whether a PR should be benchmarked on this tick.
 
@@ -401,26 +466,35 @@ def evaluate_pr_eligibility(
         return False, "draft", record
 
     if record is None:
-        rec = PRRecord(last_seen_sha=pr.head_sha, sha_first_seen_at=now)
+        rec = PRRecord(last_seen_sha=pr.head_sha, sha_first_seen_at=now, last_seen_at=now)
     elif record.last_seen_sha != pr.head_sha:
         rec = PRRecord(
             last_seen_sha=pr.head_sha,
             sha_first_seen_at=now,
+            last_seen_at=now,
+            last_attempt_at=record.last_attempt_at,
             last_run_at=record.last_run_at,
             last_benchmarked_sha=record.last_benchmarked_sha,
             last_skipped_sha=record.last_skipped_sha,
             comment_id=record.comment_id,
+            inconclusive_attempts=0,
+            infra_failures=0,
         )
     else:
         rec = PRRecord(**asdict(record))
+        rec.last_seen_at = now
 
     if rec.last_benchmarked_sha == pr.head_sha:
         return False, "already_benchmarked", rec
     if rec.last_skipped_sha == pr.head_sha:
         return False, "docs_only", rec
+    if rec.infra_failures >= max_infra_failures:
+        return False, "retry_limit_reached", rec
     if now - rec.sha_first_seen_at < settle_seconds:
         return False, "settling", rec
-    if rec.last_run_at is not None and now - rec.last_run_at < cooldown_seconds:
+
+    last_activity = max((t for t in (rec.last_run_at, rec.last_attempt_at) if t is not None), default=None)
+    if last_activity is not None and now - last_activity < cooldown_seconds:
         return False, "cooldown", rec
     return True, "eligible", rec
 
@@ -434,11 +508,13 @@ class QueryComparison:
     delta_pct: float
     base_peak_bytes: int
     head_peak_bytes: int
+    slower_rounds: int = 0
+    total_rounds: int = 1
 
 
 @dataclass(frozen=True)
 class SmokeResult:
-    status: str  # "no_regression" | "slower" | "faster" | "inconclusive" | "failed"
+    status: str  # "no_regression" | "slower" | "faster" | "inconclusive" | "busy" | "failed"
     base_sha: str
     head_sha: str
     scale: str
@@ -456,20 +532,60 @@ class SmokeResult:
     queries: list[QueryComparison] = field(default_factory=list)
     regressed_queries: list[str] = field(default_factory=list)
     failure_side: str | None = None
-    failure_phase: str | None = None
+    failure_phase: str | None = None  # "build" | "eval" | "env" | "timeout" | "infra"
     failure_detail: str | None = None
     passed_count: int = 0
-    total_count: int = 22
+    total_count: int = 0
     simd_ok: bool = True
     max_spilled_bytes: int = 0
+    harness_modified_note: bool = False
 
 
-def _validate_eval_report(report: dict[str, Any], side: str) -> str | None:
+def _failed_result(
+    *,
+    base_sha: str,
+    head_sha: str,
+    scale: str,
+    host: str,
+    threads: int,
+    rounds: int,
+    pinned: bool,
+    side: str,
+    phase: str,
+    detail: str,
+    max_other_cpus: float | None = None,
+    simd_ok: bool = True,
+) -> SmokeResult:
+    return SmokeResult(
+        status="failed",
+        base_sha=base_sha,
+        head_sha=head_sha,
+        scale=scale,
+        host=host,
+        threads=threads,
+        rounds=rounds,
+        pinned=pinned,
+        max_other_cpus=max_other_cpus,
+        failure_side=side,
+        failure_phase=phase,
+        failure_detail=detail,
+        simd_ok=simd_ok,
+    )
+
+
+def _validate_eval_report(
+    report: dict[str, Any],
+    side: str,
+    *,
+    expected_queries: int | None = EXPECTED_TPCH_QUERIES,
+) -> str | None:
     summary = report.get("summary") or {}
     total = int(summary.get("total") or 0)
     passed = int(summary.get("passed") or 0)
     failed = int(summary.get("failed") or 0)
     simd_ok = bool(summary.get("simd_ok"))
+    if expected_queries is not None and total != expected_queries:
+        return f"{side} ran {total} queries, expected {expected_queries}"
     if failed > 0 or passed != total or total == 0:
         bad = [
             f"{q['query']}: {q.get('error') or q.get('status')}"
@@ -502,39 +618,43 @@ def compare_round_reports(
     threads: int,
     pinned: bool,
     other_cpus_samples: list[float] | None = None,
+    expected_queries: int | None = EXPECTED_TPCH_QUERIES,
     total_regression_pct: float = DEFAULT_TOTAL_REGRESSION_PCT,
     query_regression_pct: float = DEFAULT_QUERY_REGRESSION_PCT,
     query_regression_ms: float = DEFAULT_QUERY_REGRESSION_MS,
     faster_pct: float = DEFAULT_FASTER_PCT,
     max_other_cpus: float = DEFAULT_MAX_OTHER_CPUS,
+    already_validated: bool = False,
 ) -> SmokeResult:
     """Aggregate interleaved `eval.py` reports for base and head into a verdict."""
     if not base_rounds or not head_rounds:
         raise ValueError("base_rounds and head_rounds must both be non-empty")
+    if len(base_rounds) != len(head_rounds):
+        raise ValueError("base_rounds and head_rounds must have equal length")
 
     scale = str(head_rounds[0].get("scale") or base_rounds[0].get("scale") or "?")
-    rounds = min(len(base_rounds), len(head_rounds))
+    rounds = len(base_rounds)
     max_other = max(other_cpus_samples) if other_cpus_samples else None
 
-    for side_name, side_rounds in (("base", base_rounds), ("head", head_rounds)):
-        for report in side_rounds:
-            err = _validate_eval_report(report, side_name)
-            if err is not None:
-                return SmokeResult(
-                    status="failed",
-                    base_sha=base_sha,
-                    head_sha=head_sha,
-                    scale=scale,
-                    host=host,
-                    threads=threads,
-                    rounds=rounds,
-                    pinned=pinned,
-                    max_other_cpus=max_other,
-                    failure_side=side_name,
-                    failure_phase="eval",
-                    failure_detail=err,
-                    simd_ok=bool((report.get("summary") or {}).get("simd_ok")),
-                )
+    if not already_validated:
+        for side_name, side_rounds in (("base", base_rounds), ("head", head_rounds)):
+            for report in side_rounds:
+                err = _validate_eval_report(report, side_name, expected_queries=expected_queries)
+                if err is not None:
+                    return _failed_result(
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        scale=scale,
+                        host=host,
+                        threads=threads,
+                        rounds=rounds,
+                        pinned=pinned,
+                        side=side_name,
+                        phase="eval",
+                        detail=err,
+                        max_other_cpus=None if max_other is None else round(max_other, 2),
+                        simd_ok=bool((report.get("summary") or {}).get("simd_ok")),
+                    )
 
     base_by_q: dict[str, list[dict[str, Any]]] = {}
     head_by_q: dict[str, list[dict[str, Any]]] = {}
@@ -549,34 +669,48 @@ def compare_round_reports(
         for q in r["queries"]:
             head_by_q.setdefault(str(q["query"]), []).append(q)
 
+    base_keys, head_keys = set(base_by_q), set(head_by_q)
+    if base_keys != head_keys:
+        missing = sorted(base_keys - head_keys)
+        extra = sorted(head_keys - base_keys)
+        parts = []
+        if missing:
+            parts.append(f"missing in head: {', '.join(missing)}")
+        if extra:
+            parts.append(f"extra in head: {', '.join(extra)}")
+        return _failed_result(
+            base_sha=base_sha,
+            head_sha=head_sha,
+            scale=scale,
+            host=host,
+            threads=threads,
+            rounds=rounds,
+            pinned=pinned,
+            side="head",
+            phase="eval",
+            detail="query set mismatch (" + "; ".join(parts) + ")",
+            max_other_cpus=None if max_other is None else round(max_other, 2),
+        )
+
+    min_slower_rounds = rounds if rounds <= 2 else (rounds // 2) + 1
     comparisons: list[QueryComparison] = []
     regressed: list[str] = []
     base_peak = 0
     head_peak = 0
+    max_spilled = 0
     for qname in order:
-        if qname not in head_by_q:
-            return SmokeResult(
-                status="failed",
-                base_sha=base_sha,
-                head_sha=head_sha,
-                scale=scale,
-                host=host,
-                threads=threads,
-                rounds=rounds,
-                pinned=pinned,
-                max_other_cpus=max_other,
-                failure_side="head",
-                failure_phase="eval",
-                failure_detail=f"missing query {qname} in head report",
-            )
-        b_med = statistics.median(float(x["median_ms"]) for x in base_by_q[qname])
-        h_med = statistics.median(float(x["median_ms"]) for x in head_by_q[qname])
+        b_list = base_by_q[qname]
+        h_list = head_by_q[qname]
+        b_med = statistics.median(float(x["median_ms"]) for x in b_list)
+        h_med = statistics.median(float(x["median_ms"]) for x in h_list)
         d_ms = h_med - b_med
         d_pct = (d_ms / b_med * 100.0) if b_med > 0 else 0.0
-        b_mem = max(int(x.get("peak_working_bytes") or 0) for x in base_by_q[qname])
-        h_mem = max(int(x.get("peak_working_bytes") or 0) for x in head_by_q[qname])
+        b_mem = max(int(x.get("peak_working_bytes") or 0) for x in b_list)
+        h_mem = max(int(x.get("peak_working_bytes") or 0) for x in h_list)
+        max_spilled = max(max_spilled, *(int(x.get("total_spilled_bytes") or 0) for x in h_list))
         base_peak = max(base_peak, b_mem)
         head_peak = max(head_peak, h_mem)
+        slower_rounds = sum(1 for b, h in zip(b_list, h_list) if float(h["median_ms"]) > float(b["median_ms"]))
         comparisons.append(
             QueryComparison(
                 query=qname,
@@ -586,25 +720,33 @@ def compare_round_reports(
                 delta_pct=round(d_pct, 2),
                 base_peak_bytes=b_mem,
                 head_peak_bytes=h_mem,
+                slower_rounds=slower_rounds,
+                total_rounds=rounds,
             )
         )
-        if d_pct > query_regression_pct and d_ms > query_regression_ms:
+        if d_pct > query_regression_pct and d_ms > query_regression_ms and slower_rounds >= min_slower_rounds:
             regressed.append(qname)
 
     base_total = sum(c.base_ms for c in comparisons)
     head_total = sum(c.head_ms for c in comparisons)
     total_delta_ms = head_total - base_total
     total_delta_pct = (total_delta_ms / base_total * 100.0) if base_total > 0 else 0.0
+    total_slower_rounds = sum(
+        1
+        for b_rep, h_rep in zip(base_rounds, head_rounds)
+        if sum(float(q["median_ms"]) for q in h_rep["queries"]) > sum(float(q["median_ms"]) for q in b_rep["queries"])
+    )
 
     if max_other is not None and max_other > max_other_cpus:
         status = "inconclusive"
-    elif total_delta_pct > total_regression_pct or regressed:
+    elif (total_delta_pct > total_regression_pct and total_slower_rounds >= min_slower_rounds) or regressed:
         status = "slower"
     elif total_delta_pct < faster_pct:
         status = "faster"
     else:
         status = "no_regression"
 
+    head_summary = head_rounds[-1].get("summary") or {}
     return SmokeResult(
         status=status,
         base_sha=base_sha,
@@ -623,11 +765,24 @@ def compare_round_reports(
         head_peak_bytes=head_peak,
         queries=comparisons,
         regressed_queries=regressed,
-        passed_count=len(comparisons),
-        total_count=len(comparisons),
-        simd_ok=True,
-        max_spilled_bytes=0,
+        passed_count=int(head_summary.get("passed") or len(comparisons)),
+        total_count=int(head_summary.get("total") or len(comparisons)),
+        simd_ok=bool(head_summary.get("simd_ok", True)),
+        max_spilled_bytes=max_spilled,
     )
+
+
+def scrub_text(text: str, *, redact_paths: list[Path] | None = None) -> str:
+    """Redact local filesystem paths and neutralize GitHub @mentions before posting."""
+    cleaned = text
+    candidates = [*(redact_paths or []), Path.home()]
+    seen: set[str] = set()
+    # Redact longer paths first so prefixes do not partially match nested paths.
+    for path in sorted((str(p.resolve()) for p in candidates), key=len, reverse=True):
+        if path and path != "/" and path not in seen:
+            seen.add(path)
+            cleaned = cleaned.replace(path, "<path>")
+    return _MENTION_RE.sub("@\u200b\\1", cleaned)
 
 
 def _fmt_sec(ms: float) -> str:
@@ -657,6 +812,7 @@ def render_comment(
     *,
     mover_pct: float = DEFAULT_MOVER_PCT,
     mover_ms: float = DEFAULT_MOVER_MS,
+    redact_paths: list[Path] | None = None,
 ) -> str:
     """Render the sticky PR comment Markdown."""
     verdict_labels = {
@@ -664,11 +820,12 @@ def render_comment(
         "slower": "slower",
         "faster": "faster",
         "inconclusive": "inconclusive (noisy host)",
+        "busy": "deferred (busy host)",
         "failed": "failed",
     }
     label = verdict_labels.get(result.status, result.status)
     headline_suffix = ""
-    if result.total_delta_pct is not None and result.status != "failed":
+    if result.total_delta_pct is not None and result.status not in ("failed", "busy"):
         headline_suffix = f" ({_fmt_pct(result.total_delta_pct)})"
 
     pin_text = f"{result.threads} pinned physical cores" if result.pinned else f"{result.threads} threads (unpinned)"
@@ -682,30 +839,41 @@ def render_comment(
         "",
     ]
 
+    if result.harness_modified_note:
+        lines.append("- **Note:** this PR modifies `benchmarks/tpch/`; both revisions ran with the baseline runner's queries.")
+
     if result.status == "failed":
         side = result.failure_side or "head"
         phase = result.failure_phase or "run"
         lines.append(f"- **Failure:** `{side}` failed during `{phase}`")
         if result.failure_detail:
-            detail_lines = result.failure_detail.strip().splitlines()
+            safe_detail = scrub_text(result.failure_detail.strip(), redact_paths=redact_paths)
+            detail_lines = safe_detail.splitlines()
             if len(detail_lines) == 1:
-                lines.append(f"- **Detail:** {detail_lines[0]}")
+                lines.append(f"- **Detail:** `{detail_lines[0].replace('`', chr(39))}`")
             else:
+                fence = "~~~~"
+                while any(fence in line for line in detail_lines[-40:]):
+                    fence += "~"
                 lines.append("")
                 lines.append("<details><summary>Error output</summary>")
                 lines.append("")
-                lines.append("```text")
+                lines.append(f"{fence}text")
                 lines.extend(detail_lines[-40:])
-                lines.append("```")
+                lines.append(fence)
                 lines.append("</details>")
         return "\n".join(lines) + "\n"
 
-    assert result.base_total_ms is not None and result.head_total_ms is not None
-    assert result.total_delta_ms is not None and result.total_delta_pct is not None
-    lines.append(
-        f"- **Total median:** {_fmt_sec(result.base_total_ms)} -> {_fmt_sec(result.head_total_ms)} "
-        f"(**{_fmt_delta_ms(result.total_delta_ms)} / {_fmt_pct(result.total_delta_pct)}**)"
-    )
+    if result.status == "inconclusive" and result.base_total_ms is None:
+        lines.append("- **Detail:** aborted early after background CPU load on the pinned cores exceeded the noise threshold.")
+        return "\n".join(lines) + "\n"
+
+    if result.base_total_ms is not None and result.head_total_ms is not None:
+        assert result.total_delta_ms is not None and result.total_delta_pct is not None
+        lines.append(
+            f"- **Total median:** {_fmt_sec(result.base_total_ms)} -> {_fmt_sec(result.head_total_ms)} "
+            f"(**{_fmt_delta_ms(result.total_delta_ms)} / {_fmt_pct(result.total_delta_pct)}**)"
+        )
     if result.base_peak_bytes is not None and result.head_peak_bytes is not None:
         mem_pct = (
             ((result.head_peak_bytes - result.base_peak_bytes) / result.base_peak_bytes * 100.0)
@@ -760,17 +928,40 @@ def render_comment(
     return "\n".join(lines) + "\n"
 
 
-def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
+def _sandboxed_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Minimal allowlisted environment for child build, git, and eval processes.
+
+    Strips GitHub credentials, outer virtual environments, UV_PROJECT_ENVIRONMENT,
+    PYTHONPATH, and PYTHONHOME so worktrees stay isolated from the poller.
+    """
+    env: dict[str, str] = {}
+    for key, value in os.environ.items():
+        if key in _ALLOWED_ENV_EXACT or key.startswith("CCACHE_"):
+            env[key] = value
+    raw_path = os.environ.get("PATH", "")
+    if raw_path:
+        script_bin = str((Path(sys.prefix) / "bin").resolve())
+        parts = [p for p in raw_path.split(os.pathsep) if p and str(Path(p).resolve()) != script_bin]
+        env["PATH"] = os.pathsep.join(parts)
     if extra:
         env.update(extra)
     return env
 
 
+def _isolated_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    base_extra = {
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    if extra:
+        base_extra.update(extra)
+    return _sandboxed_env(base_extra)
+
+
 def _git_env_with_token(token: str | None, tmpdir: Path) -> dict[str, str]:
-    env = _clean_env({"GIT_TERMINAL_PROMPT": "0"})
     if not token:
-        return env
+        return _isolated_git_env()
     askpass = tmpdir / "git-askpass.sh"
     askpass.write_text(
         "#!/bin/sh\n"
@@ -781,13 +972,17 @@ def _git_env_with_token(token: str | None, tmpdir: Path) -> dict[str, str]:
         encoding="utf-8",
     )
     os.chmod(askpass, 0o700)
-    env["GIT_ASKPASS"] = str(askpass)
-    env["QUIXOTE_GIT_TOKEN"] = token
-    # Clear any host credential.helper so git authenticates with the scoped App token.
-    env["GIT_CONFIG_COUNT"] = "1"
-    env["GIT_CONFIG_KEY_0"] = "credential.helper"
-    env["GIT_CONFIG_VALUE_0"] = ""
-    return env
+    return _isolated_git_env({
+        "GIT_ASKPASS": str(askpass),
+        "QUIXOTE_GIT_TOKEN": token,
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "credential.helper",
+        "GIT_CONFIG_VALUE_0": "",
+    })
+
+
+def _git_cmd(*args: str) -> list[str]:
+    return ["git", "-c", "core.hooksPath=/dev/null", *args]
 
 
 def _run_checked(
@@ -811,7 +1006,11 @@ def _run_checked(
     except subprocess.TimeoutExpired as exc:
         os.killpg(proc.pid, signal.SIGKILL)
         proc.communicate()
-        raise RuntimeError(f"command timed out after {timeout:g}s: {' '.join(cmd)}") from exc
+        raise TimeoutError(f"command timed out after {timeout:g}s: {' '.join(cmd)}") from exc
+    except BaseException:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate()
+        raise
     if proc.returncode != 0:
         tail = "\n".join((out or "").splitlines()[-40:])
         raise RuntimeError(f"command exited {proc.returncode}: {' '.join(cmd)}\n{tail}")
@@ -825,7 +1024,7 @@ def ensure_repo_clone(repo_dir: Path, repo_slug: str, token: str | None) -> None
     url = f"https://github.com/{repo_slug}.git"
     with tempfile.TemporaryDirectory() as tmp:
         env = _git_env_with_token(token, Path(tmp))
-        _run_checked(["git", "clone", "--no-checkout", url, str(repo_dir)], cwd=repo_dir.parent, env=env, timeout=600)
+        _run_checked(_git_cmd("clone", "--no-checkout", url, str(repo_dir)), cwd=repo_dir.parent, env=env, timeout=600)
 
 
 def fetch_pr_commits(
@@ -840,28 +1039,50 @@ def fetch_pr_commits(
     with tempfile.TemporaryDirectory() as tmp:
         env = _git_env_with_token(token, Path(tmp))
         _run_checked(
-            [
-                "git",
+            _git_cmd(
                 "fetch",
                 "--no-tags",
                 "origin",
                 f"+refs/heads/{base_ref}:refs/remotes/origin/{base_ref}",
                 f"+refs/pull/{pr_number}/head:refs/remotes/origin/pr/{pr_number}",
-            ],
+            ),
             cwd=repo_dir,
             env=env,
             timeout=300,
         )
+    git_env = _isolated_git_env()
     fetched = _run_checked(
-        ["git", "rev-parse", f"refs/remotes/origin/pr/{pr_number}"],
+        _git_cmd("rev-parse", "--verify", "--end-of-options", f"refs/remotes/origin/pr/{pr_number}^{{commit}}"),
         cwd=repo_dir,
+        env=git_env,
     ).stdout.strip()
     if fetched != expected_head_sha:
         raise HeadMovedError(f"PR #{pr_number} head moved during fetch: expected {expected_head_sha}, got {fetched}")
     return _run_checked(
-        ["git", "merge-base", f"refs/remotes/origin/{base_ref}", expected_head_sha],
+        _git_cmd("merge-base", f"refs/remotes/origin/{base_ref}", expected_head_sha),
         cwd=repo_dir,
+        env=git_env,
     ).stdout.strip()
+
+
+def _tool_version_line(executable: str) -> str:
+    path = shutil.which(executable)
+    if not path:
+        return "missing"
+    proc = subprocess.run([path, "--version"], capture_output=True, text=True, check=False)
+    first = (proc.stdout or proc.stderr).splitlines()
+    return first[0].strip() if first else "unknown"
+
+
+def _build_stamp(sha: str) -> str:
+    payload = {
+        "sha": sha,
+        "opt_flags": OPT_FLAGS,
+        "compiler": _tool_version_line("c++"),
+        "cmake": _tool_version_line("cmake"),
+        "ccache": bool(shutil.which("ccache")),
+    }
+    return json.dumps(payload, sort_keys=True)
 
 
 def prepare_worktree_and_build(
@@ -872,38 +1093,57 @@ def prepare_worktree_and_build(
     *,
     build_jobs: int | None = None,
     build_timeout: float = 1800.0,
+    prune_worktrees: bool = False,
 ) -> None:
-    """Checkout `sha` in a persistent worktree and build Quixote with -O2 -g0 -DNDEBUG."""
-    stamp_file = build_dir / ".built-sha"
+    """Checkout `sha` in a worktree and build Quixote with -O2 -g0 -DNDEBUG using uv."""
+    stamp_file = build_dir / ".built-stamp.json"
+    expected_stamp = _build_stamp(sha)
     worktree_dir.parent.mkdir(parents=True, exist_ok=True)
     build_dir.parent.mkdir(parents=True, exist_ok=True)
+    git_env = _isolated_git_env()
 
     if not (worktree_dir / ".git").exists():
-        _run_checked(["git", "worktree", "prune"], cwd=repo_dir)
-        _run_checked(["git", "worktree", "add", "--detach", str(worktree_dir), sha], cwd=repo_dir)
+        if prune_worktrees:
+            _run_checked(_git_cmd("worktree", "prune"), cwd=repo_dir, env=git_env)
+        _run_checked(_git_cmd("worktree", "add", "--detach", str(worktree_dir), sha), cwd=repo_dir, env=git_env)
     else:
-        current = _run_checked(["git", "rev-parse", "HEAD"], cwd=worktree_dir).stdout.strip()
+        current = _run_checked(
+            _git_cmd("rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"),
+            cwd=worktree_dir,
+            env=git_env,
+        ).stdout.strip()
         venv_python = worktree_dir / ".venv" / "bin" / "python"
         if (
             current == sha
             and venv_python.exists()
             and stamp_file.exists()
-            and stamp_file.read_text(encoding="utf-8").strip() == sha
+            and stamp_file.read_text(encoding="utf-8").strip() == expected_stamp
         ):
             return
-        _run_checked(["git", "checkout", "--force", "--detach", sha], cwd=worktree_dir)
-        _run_checked(["git", "clean", "-fdx", "-e", ".venv", "-e", "build"], cwd=worktree_dir)
+        _run_checked(_git_cmd("checkout", "--force", "--detach", sha), cwd=worktree_dir, env=git_env)
+        _run_checked(_git_cmd("clean", "-fdx", "-e", ".venv", "-e", "build"), cwd=worktree_dir, env=git_env)
 
-    env = _clean_env()
-    if build_jobs is not None:
-        env["CMAKE_BUILD_PARALLEL_LEVEL"] = str(build_jobs)
+    # Clear previous build directory so stale CMake cache entries and orphaned
+    # object files cannot affect builds or simd_audit.py.
+    if build_dir.exists():
+        shutil.rmtree(build_dir)
+    build_dir.mkdir(parents=True, exist_ok=True)
 
-    _run_checked(
-        ["uv", "sync", "--managed-python", "--locked", "--no-install-project", "--group", "dev", "--group", "interop"],
-        cwd=worktree_dir,
-        env=env,
-        timeout=600,
-    )
+    jobs = build_jobs if build_jobs is not None else min(DEFAULT_THREADS, os.cpu_count() or 4)
+    env = _sandboxed_env({"CMAKE_BUILD_PARALLEL_LEVEL": str(max(1, jobs))})
+
+    try:
+        _run_checked(
+            ["uv", "sync", "--managed-python", "--locked", "--no-install-project", "--group", "dev", "--group", "interop"],
+            cwd=worktree_dir,
+            env=env,
+            timeout=600,
+        )
+    except TimeoutError as exc:
+        raise BuildPhaseError("timeout", str(exc)) from exc
+    except Exception as exc:
+        raise BuildPhaseError("env", str(exc)) from exc
+
     install_cmd = [
         "uv",
         "pip",
@@ -931,9 +1171,17 @@ def prepare_worktree_and_build(
             "-C",
             "cmake.define.CMAKE_CXX_COMPILER_LAUNCHER=ccache",
         ])
-    _run_checked(install_cmd, cwd=worktree_dir, env=env, timeout=build_timeout)
-    stamp_file.parent.mkdir(parents=True, exist_ok=True)
-    stamp_file.write_text(sha + "\n", encoding="utf-8")
+    if os.name == "posix" and shutil.which("nice"):
+        install_cmd = ["nice", "-n", "10", *install_cmd]
+
+    try:
+        _run_checked(install_cmd, cwd=worktree_dir, env=env, timeout=build_timeout)
+    except TimeoutError as exc:
+        raise BuildPhaseError("timeout", str(exc)) from exc
+    except Exception as exc:
+        raise BuildPhaseError("build", str(exc)) from exc
+
+    stamp_file.write_text(expected_stamp + "\n", encoding="utf-8")
 
 
 def _run_eval_once(
@@ -942,6 +1190,7 @@ def _run_eval_once(
     data_dir: Path,
     out_path: Path,
     *,
+    trusted_eval_script: Path,
     threads: int,
     io_threads: int,
     runs_per_round: int,
@@ -949,24 +1198,17 @@ def _run_eval_once(
     query_memory_limit: str,
     pinned_cpus: list[int],
     numa_node: int,
-    max_background_cpus: float | None,
-    quiet_timeout: float,
     eval_timeout: float,
 ) -> tuple[dict[str, Any], float | None]:
-    watched = tpch_suite.monitored_cpus(pinned_cpus)
-    if max_background_cpus is not None and tpch_suite.busy_cpu_seconds(watched) is not None:
-        try:
-            tpch_suite.wait_until_quiet(watched, max_background_cpus, quiet_timeout)
-        except RuntimeError:
-            # Proceed so we still measure and let `other_cpus_avg` classify noise honestly.
-            pass
-
+    watched = tpch_cpus.monitored_cpus(pinned_cpus)
+    venv_python = (worktree_dir / ".venv" / "bin" / "python").resolve()
     cmd = [
         "uv",
         "run",
-        "--no-sync",
-        "python",
-        "benchmarks/tpch/eval.py",
+        "--no-project",
+        "--python",
+        str(venv_python),
+        str(trusted_eval_script.resolve()),
         "--data-dir",
         str(data_dir.resolve()),
         "--mode",
@@ -985,6 +1227,8 @@ def _run_eval_once(
         query_memory_limit,
         "--build-dir",
         str(build_dir.resolve()),
+        "--source-root",
+        str(worktree_dir.resolve()),
         "--json-out",
         str(out_path.resolve()),
     ]
@@ -993,12 +1237,12 @@ def _run_eval_once(
         cmd = ["numactl", f"--physcpubind={cpu_str}", f"--membind={numa_node}", *cmd]
 
     started = time.monotonic()
-    busy_before = tpch_suite.busy_cpu_seconds(watched)
-    own_before = _children_cpu_seconds()
+    busy_before = tpch_cpus.busy_cpu_seconds(watched)
+    own_before = tpch_cpus.children_cpu_seconds()
     proc = subprocess.Popen(
         cmd,
         cwd=worktree_dir,
-        env=_clean_env(),
+        env=_sandboxed_env(),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -1009,32 +1253,43 @@ def _run_eval_once(
     except subprocess.TimeoutExpired as exc:
         os.killpg(proc.pid, signal.SIGKILL)
         proc.communicate()
-        raise RuntimeError(f"eval.py timed out after {eval_timeout:g}s") from exc
+        raise BuildPhaseError("timeout", f"eval.py timed out after {eval_timeout:g}s") from exc
+    except BaseException:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate()
+        raise
 
     wall = max(time.monotonic() - started, 1e-6)
     other_cpus_avg: float | None = None
     if busy_before is not None:
-        busy_after = tpch_suite.busy_cpu_seconds(watched)
+        busy_after = tpch_cpus.busy_cpu_seconds(watched)
         if busy_after is not None:
-            own = _children_cpu_seconds() - own_before
+            own = tpch_cpus.children_cpu_seconds() - own_before
             other_s = max(0.0, (busy_after - busy_before) - own)
             other_cpus_avg = other_s / wall
 
+    report: dict[str, Any] | None = None
     if out_path.exists():
-        report = json.loads(out_path.read_text(encoding="utf-8"))
-        if proc.returncode != 0:
-            # Prefer structured failure info from eval.py JSON if available.
-            return report, other_cpus_avg
-        return report, other_cpus_avg
+        try:
+            report = json.loads(out_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            report = None
+
     if proc.returncode != 0:
+        if report is not None:
+            detail = _validate_eval_report(report, "eval", expected_queries=None)
+            if detail:
+                raise RuntimeError(f"{detail} (exit {proc.returncode})")
         tail = "\n".join((out or "").splitlines()[-40:])
-        raise RuntimeError(f"eval.py exited {proc.returncode}\n{tail}")
-    raise RuntimeError(f"eval.py exited 0 without writing {out_path}")
+        raise RuntimeError(f"eval.py exited with status {proc.returncode}\n{tail}".strip())
+
+    if report is None:
+        raise RuntimeError(f"eval.py exited 0 without writing valid JSON to {out_path}")
+    return report, other_cpus_avg
 
 
-def _children_cpu_seconds() -> float:
-    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
-    return usage.ru_utime + usage.ru_stime
+def default_host_label() -> str:
+    return f"{sys.platform}-{platform.machine()}"
 
 
 def run_paired_comparison(
@@ -1053,36 +1308,38 @@ def run_paired_comparison(
     pin: str = "physical",
     numa_node: int = 0,
     max_other_cpus: float = DEFAULT_MAX_OTHER_CPUS,
-    noisy_retries: int = 1,
-    quiet_timeout: float = 120.0,
+    quiet_timeout: float = 30.0,
     build_jobs: int | None = None,
     host_label: str | None = None,
+    prune_worktrees: bool = False,
+    expected_queries: int | None = EXPECTED_TPCH_QUERIES,
 ) -> SmokeResult:
-    """Build base and head in persistent worktrees and run interleaved TPC-H rounds."""
-    host = host_label or socket.gethostname()
+    """Build base and head in worktrees and run interleaved TPC-H rounds."""
+    host = host_label or default_host_label()
     manifest_path = data_dir / "manifest.json"
     if not manifest_path.exists():
         raise FileNotFoundError(f"TPC-H dataset manifest not found: {manifest_path}")
     scale = str(json.loads(manifest_path.read_text(encoding="utf-8")).get("scale", "?"))
 
     pinned_cpus: list[int] = []
-    if pin == "physical" and sys.platform == "linux" and shutil.which("numactl"):
+    if pin == "physical":
+        if sys.platform != "linux":
+            raise RuntimeError("--pin physical is supported only on Linux; pass --pin none on this platform")
+        if not shutil.which("numactl"):
+            raise RuntimeError("--pin physical requires numactl; install numactl or pass --pin none")
         cores = tpch_cpus.physical_cores(numa_node)
         if len(cores) < threads:
             raise RuntimeError(f"NUMA node {numa_node} has only {len(cores)} physical cores, need {threads}")
-        pinned_cpus = cores[:threads]
+        # Prefer the highest-numbered cores to stay off CPU 0 (interrupts/timers).
+        pinned_cpus = cores[-threads:]
 
-    wt_base = work_dir / "worktrees" / "base"
-    wt_head = work_dir / "worktrees" / "head"
-    bld_base = work_dir / "builds" / "base"
-    bld_head = work_dir / "builds" / "head"
-
-    for side_name, wt, bld, sha in (("base", wt_base, bld_base, base_sha), ("head", wt_head, bld_head, head_sha)):
+    watched = tpch_cpus.monitored_cpus(pinned_cpus)
+    if tpch_cpus.busy_cpu_seconds(watched) is not None:
         try:
-            prepare_worktree_and_build(repo_dir, wt, bld, sha, build_jobs=build_jobs)
-        except Exception as exc:
+            tpch_cpus.wait_until_quiet(watched, max_other_cpus, quiet_timeout)
+        except RuntimeError:
             return SmokeResult(
-                status="failed",
+                status="busy",
                 base_sha=base_sha,
                 head_sha=head_sha,
                 scale=scale,
@@ -1090,106 +1347,153 @@ def run_paired_comparison(
                 threads=threads,
                 rounds=rounds,
                 pinned=bool(pinned_cpus),
-                failure_side=side_name,
-                failure_phase="build",
-                failure_detail=str(exc),
             )
 
-    last_result: SmokeResult | None = None
-    for attempt in range(noisy_retries + 1):
-        base_reports: list[dict[str, Any]] = []
-        head_reports: list[dict[str, Any]] = []
-        other_samples: list[float] = []
-        with tempfile.TemporaryDirectory(prefix="quixote-smoke-") as tmp:
-            tmp_path = Path(tmp)
-            for idx in range(rounds):
-                # Interleave AB, BA, AB... to cancel linear host/thermal drift.
-                pair = (("base", wt_base, bld_base), ("head", wt_head, bld_head))
-                if idx % 2 == 1:
-                    pair = (pair[1], pair[0])
-                for side_name, wt, bld in pair:
-                    out_json = tmp_path / f"r{idx}-{side_name}.json"
-                    try:
-                        report, other_avg = _run_eval_once(
-                            wt,
-                            bld,
-                            data_dir,
-                            out_json,
-                            threads=threads,
-                            io_threads=io_threads,
-                            runs_per_round=runs_per_round,
-                            memory_limit=memory_limit,
-                            query_memory_limit=query_memory_limit,
-                            pinned_cpus=pinned_cpus,
-                            numa_node=numa_node,
-                            max_background_cpus=max_other_cpus,
-                            quiet_timeout=quiet_timeout,
-                            eval_timeout=1800.0,
-                        )
-                    except Exception as exc:
+    wt_base = work_dir / "worktrees" / "base"
+    wt_head = work_dir / "worktrees" / "head"
+    bld_base = work_dir / "builds" / "base"
+    bld_head = work_dir / "builds" / "head"
+    trusted_eval = REPO_ROOT / "benchmarks" / "tpch" / "eval.py"
+
+    for side_name, wt, bld, sha in (("base", wt_base, bld_base, base_sha), ("head", wt_head, bld_head, head_sha)):
+        try:
+            prepare_worktree_and_build(
+                repo_dir, wt, bld, sha, build_jobs=build_jobs, prune_worktrees=prune_worktrees
+            )
+        except BuildPhaseError as exc:
+            return _failed_result(
+                base_sha=base_sha,
+                head_sha=head_sha,
+                scale=scale,
+                host=host,
+                threads=threads,
+                rounds=rounds,
+                pinned=bool(pinned_cpus),
+                side=side_name,
+                phase=exc.phase,
+                detail=str(exc),
+            )
+        except Exception as exc:
+            return _failed_result(
+                base_sha=base_sha,
+                head_sha=head_sha,
+                scale=scale,
+                host=host,
+                threads=threads,
+                rounds=rounds,
+                pinned=bool(pinned_cpus),
+                side=side_name,
+                phase="infra",
+                detail=str(exc),
+            )
+
+    base_reports: list[dict[str, Any]] = []
+    head_reports: list[dict[str, Any]] = []
+    other_samples: list[float] = []
+    with tempfile.TemporaryDirectory(prefix="quixote-smoke-") as tmp:
+        tmp_path = Path(tmp)
+        for idx in range(rounds):
+            # Interleave AB, BA, ... to balance ordering and cancel linear drift.
+            pair = (("base", wt_base, bld_base), ("head", wt_head, bld_head))
+            if idx % 2 == 1:
+                pair = (pair[1], pair[0])
+            for side_name, wt, bld in pair:
+                out_json = tmp_path / f"r{idx}-{side_name}.json"
+                try:
+                    report, other_avg = _run_eval_once(
+                        wt,
+                        bld,
+                        data_dir,
+                        out_json,
+                        trusted_eval_script=trusted_eval,
+                        threads=threads,
+                        io_threads=io_threads,
+                        runs_per_round=runs_per_round,
+                        memory_limit=memory_limit,
+                        query_memory_limit=query_memory_limit,
+                        pinned_cpus=pinned_cpus,
+                        numa_node=numa_node,
+                        eval_timeout=1800.0,
+                    )
+                except BuildPhaseError as exc:
+                    return _failed_result(
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        scale=scale,
+                        host=host,
+                        threads=threads,
+                        rounds=rounds,
+                        pinned=bool(pinned_cpus),
+                        side=side_name,
+                        phase=exc.phase,
+                        detail=str(exc),
+                    )
+                except Exception as exc:
+                    return _failed_result(
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        scale=scale,
+                        host=host,
+                        threads=threads,
+                        rounds=rounds,
+                        pinned=bool(pinned_cpus),
+                        side=side_name,
+                        phase="eval",
+                        detail=str(exc),
+                    )
+                if other_avg is not None:
+                    other_samples.append(other_avg)
+                    if other_avg > max_other_cpus:
+                        # Stop immediately rather than burning 16 cores on a noisy box.
                         return SmokeResult(
-                            status="failed",
+                            status="inconclusive",
                             base_sha=base_sha,
                             head_sha=head_sha,
                             scale=scale,
                             host=host,
                             threads=threads,
-                            rounds=rounds,
+                            rounds=idx + 1,
                             pinned=bool(pinned_cpus),
-                            failure_side=side_name,
-                            failure_phase="eval",
-                            failure_detail=str(exc),
+                            max_other_cpus=round(max(other_samples), 2),
                         )
-                    if other_avg is not None:
-                        other_samples.append(other_avg)
-                    if side_name == "base":
-                        base_reports.append(report)
-                    else:
-                        head_reports.append(report)
-                    err = _validate_eval_report(report, side_name)
-                    if err is not None:
-                        return SmokeResult(
-                            status="failed",
-                            base_sha=base_sha,
-                            head_sha=head_sha,
-                            scale=scale,
-                            host=host,
-                            threads=threads,
-                            rounds=rounds,
-                            pinned=bool(pinned_cpus),
-                            max_other_cpus=round(max(other_samples), 2) if other_samples else None,
-                            failure_side=side_name,
-                            failure_phase="eval",
-                            failure_detail=err,
-                            simd_ok=bool((report.get("summary") or {}).get("simd_ok")),
-                        )
+                err = _validate_eval_report(report, side_name, expected_queries=expected_queries)
+                if err is not None:
+                    return _failed_result(
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        scale=scale,
+                        host=host,
+                        threads=threads,
+                        rounds=rounds,
+                        pinned=bool(pinned_cpus),
+                        side=side_name,
+                        phase="eval",
+                        detail=err,
+                        max_other_cpus=round(max(other_samples), 2) if other_samples else None,
+                        simd_ok=bool((report.get("summary") or {}).get("simd_ok")),
+                    )
+                if side_name == "base":
+                    base_reports.append(report)
+                else:
+                    head_reports.append(report)
 
-        last_result = compare_round_reports(
-            base_reports,
-            head_reports,
-            base_sha=base_sha,
-            head_sha=head_sha,
-            host=host,
-            threads=threads,
-            pinned=bool(pinned_cpus),
-            other_cpus_samples=other_samples,
-            max_other_cpus=max_other_cpus,
-        )
-        if last_result.status != "inconclusive" or attempt == noisy_retries:
-            return last_result
-        time.sleep(30.0)
-
-    assert last_result is not None
-    return last_result
+    return compare_round_reports(
+        base_reports,
+        head_reports,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        host=host,
+        threads=threads,
+        pinned=bool(pinned_cpus),
+        other_cpus_samples=other_samples,
+        expected_queries=expected_queries,
+        max_other_cpus=max_other_cpus,
+        already_validated=True,
+    )
 
 
-class GitHubAPI(Protocol):
-    def get_token(self, repo: str) -> str: ...
-    def list_open_prs(self, repo: str) -> list[PullRequest]: ...
-    def list_pr_files(self, repo: str, number: int) -> list[str]: ...
-    def upsert_sticky_comment(
-        self, repo: str, number: int, body: str, *, comment_id: int | None = None, marker: str = COMMENT_MARKER
-    ) -> int: ...
+def _is_pr_attributable_failure(result: SmokeResult) -> bool:
+    return result.status == "failed" and result.failure_side == "head" and result.failure_phase in ("build", "eval")
 
 
 def poll_once(
@@ -1212,6 +1516,8 @@ def poll_once(
     include_drafts: bool = False,
     max_runs: int = 1,
     max_other_cpus: float = DEFAULT_MAX_OTHER_CPUS,
+    max_inconclusive_attempts: int = DEFAULT_MAX_INCONCLUSIVE_ATTEMPTS,
+    max_infra_failures: int = DEFAULT_MAX_INFRA_FAILURES,
     dry_run: bool = False,
     build_jobs: int | None = None,
     host_label: str | None = None,
@@ -1236,6 +1542,9 @@ def poll_once(
         raise
 
     state.rate_limit_until = None
+    open_keys = {str(pr.number) for pr in open_prs}
+    state.prune_closed(open_keys, now=now)
+
     eligible: list[tuple[PullRequest, PRRecord]] = []
     for pr in open_prs:
         key = str(pr.number)
@@ -1246,6 +1555,7 @@ def poll_once(
             settle_seconds=settle_seconds,
             cooldown_seconds=cooldown_seconds,
             include_drafts=include_drafts,
+            max_infra_failures=max_infra_failures,
         )
         if updated is not None:
             state.prs[key] = updated
@@ -1259,28 +1569,35 @@ def poll_once(
     outcomes: list[dict[str, Any]] = []
     repo_dir = work_dir / "repo"
     runs_completed = 0
+    redact_paths = [work_dir, data_dir, repo_dir, REPO_ROOT]
 
     for pr, rec in eligible:
         if runs_completed >= max_runs:
             break
-        files = client.list_pr_files(repo, pr.number)
-        if is_docs_only(files):
-            rec.last_skipped_sha = pr.head_sha
-            state.prs[str(pr.number)] = rec
-            state.save(state_path)
-            print(f"PR #{pr.number} ({pr.head_sha[:8]}): skipped (docs only)", flush=True)
-            outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "skipped_docs_only"})
-            continue
-
-        if dry_run:
-            print(f"PR #{pr.number} ({pr.head_sha[:8]}): dry-run would benchmark", flush=True)
-            outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "dry_run"})
-            runs_completed += 1
-            continue
-
-        token = client.get_token(repo)
-        ensure_clone_fn(repo_dir, repo, token)
+        key = str(pr.number)
         try:
+            files = client.list_pr_files(repo, pr.number)
+            if is_docs_only(files):
+                rec.last_skipped_sha = pr.head_sha
+                state.prs[key] = rec
+                state.save(state_path)
+                print(f"PR #{pr.number} ({pr.head_sha[:8]}): skipped (docs only)", flush=True)
+                outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "skipped_docs_only"})
+                continue
+
+            if dry_run:
+                print(f"PR #{pr.number} ({pr.head_sha[:8]}): dry-run would benchmark", flush=True)
+                outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "dry_run"})
+                runs_completed += 1
+                continue
+
+            # Persist attempt timestamp before building so crashes do not spin immediately.
+            rec.last_attempt_at = float(now_fn())
+            state.prs[key] = rec
+            state.save(state_path)
+
+            token = client.get_token(repo)
+            ensure_clone_fn(repo_dir, repo, token)
             base_sha = fetch_fn(
                 repo_dir,
                 base_ref=pr.base_ref,
@@ -1288,60 +1605,140 @@ def poll_once(
                 expected_head_sha=pr.head_sha,
                 token=token,
             )
-        except HeadMovedError as exc:
-            print(f"PR #{pr.number}: {exc}; deferring to next tick", flush=True)
-            outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "head_moved"})
-            continue
-        result = compare_fn(
-            repo_dir,
-            work_dir,
-            data_dir,
-            base_sha=base_sha,
-            head_sha=pr.head_sha,
-            threads=threads,
-            io_threads=io_threads,
-            rounds=rounds,
-            runs_per_round=runs_per_round,
-            memory_limit=memory_limit,
-            query_memory_limit=query_memory_limit,
-            pin=pin,
-            numa_node=numa_node,
-            max_other_cpus=max_other_cpus,
-            build_jobs=build_jobs,
-            host_label=host_label,
-        )
-        comment_body = render_comment(result)
-        comment_id = client.upsert_sticky_comment(
-            repo,
-            pr.number,
-            comment_body,
-            comment_id=rec.comment_id,
-        )
-        finished_at = float(now_fn())
-        rec.last_run_at = finished_at
-        if result.status != "inconclusive":
-            rec.last_benchmarked_sha = pr.head_sha
-        rec.comment_id = comment_id
-        state.prs[str(pr.number)] = rec
-        state.save(state_path)
+            result = compare_fn(
+                repo_dir,
+                work_dir,
+                data_dir,
+                base_sha=base_sha,
+                head_sha=pr.head_sha,
+                threads=threads,
+                io_threads=io_threads,
+                rounds=rounds,
+                runs_per_round=runs_per_round,
+                memory_limit=memory_limit,
+                query_memory_limit=query_memory_limit,
+                pin=pin,
+                numa_node=numa_node,
+                max_other_cpus=max_other_cpus,
+                build_jobs=build_jobs,
+                host_label=host_label,
+                prune_worktrees=True,
+            )
+            if touches_tpch_harness(files) and not result.harness_modified_note:
+                result = replace(result, harness_modified_note=True)
 
-        runs_dir = work_dir / "runs"
-        runs_dir.mkdir(parents=True, exist_ok=True)
-        (runs_dir / f"pr-{pr.number}-{pr.head_sha[:8]}.json").write_text(
-            json.dumps(asdict(result), indent=2) + "\n",
-            encoding="utf-8",
-        )
-        outcomes.append(
-            {
+            runs_dir = work_dir / "runs"
+            runs_dir.mkdir(parents=True, exist_ok=True)
+            (runs_dir / f"pr-{pr.number}-{pr.head_sha[:8]}.json").write_text(
+                json.dumps(asdict(result), indent=2) + "\n",
+                encoding="utf-8",
+            )
+
+            finished_at = float(now_fn())
+            if result.status == "busy":
+                rec.last_attempt_at = finished_at
+                state.prs[key] = rec
+                state.save(state_path)
+                print(f"PR #{pr.number} ({pr.head_sha[:8]}): deferred (host busy)", flush=True)
+                outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "deferred_busy"})
+                continue
+
+            if result.status == "failed" and not _is_pr_attributable_failure(result):
+                rec.infra_failures += 1
+                rec.last_attempt_at = finished_at
+                state.prs[key] = rec
+                state.save(state_path)
+                print(
+                    f"PR #{pr.number} ({pr.head_sha[:8]}): infra/base failure "
+                    f"({result.failure_side}/{result.failure_phase}), attempt {rec.infra_failures}/{max_infra_failures}",
+                    flush=True,
+                )
+                outcomes.append({
+                    "pr": pr.number,
+                    "head_sha": pr.head_sha,
+                    "action": "infra_failure",
+                    "detail": result.failure_detail,
+                })
+                continue
+
+            if result.status == "inconclusive":
+                rec.inconclusive_attempts += 1
+                rec.last_run_at = finished_at
+                if rec.inconclusive_attempts < max_inconclusive_attempts:
+                    state.prs[key] = rec
+                    state.save(state_path)
+                    print(
+                        f"PR #{pr.number} ({pr.head_sha[:8]}): noisy host "
+                        f"({rec.inconclusive_attempts}/{max_inconclusive_attempts}), retrying after cooldown",
+                        flush=True,
+                    )
+                    outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "deferred_noisy"})
+                    runs_completed += 1
+                    continue
+                # Cap reached: post inconclusive once and stop retrying this SHA.
+                comment_body = render_comment(result, redact_paths=redact_paths)
+                comment_id = client.upsert_sticky_comment(
+                    repo, pr.number, comment_body, comment_id=rec.comment_id
+                )
+                rec.last_benchmarked_sha = pr.head_sha
+                rec.comment_id = comment_id
+                state.prs[key] = rec
+                state.save(state_path)
+                outcomes.append({
+                    "pr": pr.number,
+                    "head_sha": pr.head_sha,
+                    "base_sha": base_sha,
+                    "status": result.status,
+                    "comment_id": comment_id,
+                    "action": "commented",
+                })
+                runs_completed += 1
+                continue
+
+            comment_body = render_comment(result, redact_paths=redact_paths)
+            comment_id = client.upsert_sticky_comment(
+                repo, pr.number, comment_body, comment_id=rec.comment_id
+            )
+            rec.last_run_at = finished_at
+            rec.last_benchmarked_sha = pr.head_sha
+            rec.comment_id = comment_id
+            rec.inconclusive_attempts = 0
+            rec.infra_failures = 0
+            state.prs[key] = rec
+            state.save(state_path)
+
+            outcomes.append({
                 "pr": pr.number,
                 "head_sha": pr.head_sha,
                 "base_sha": base_sha,
                 "status": result.status,
                 "comment_id": comment_id,
                 "action": "commented",
-            }
-        )
-        runs_completed += 1
+            })
+            runs_completed += 1
+        except HeadMovedError as exc:
+            print(f"PR #{pr.number}: {exc}; deferring to next tick", flush=True)
+            outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "head_moved"})
+        except GitHubAPIError as exc:
+            if exc.rate_limit_reset is not None:
+                state.rate_limit_until = exc.rate_limit_reset
+                state.save(state_path)
+                print(f"PR #{pr.number}: rate limited until {int(exc.rate_limit_reset)}", flush=True)
+                outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "rate_limited"})
+                break
+            rec.infra_failures += 1
+            rec.last_attempt_at = float(now_fn())
+            state.prs[key] = rec
+            state.save(state_path)
+            print(f"PR #{pr.number}: GitHub error ({exc}); continuing", flush=True)
+            outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "error", "error": str(exc)})
+        except Exception as exc:
+            rec.infra_failures += 1
+            rec.last_attempt_at = float(now_fn())
+            state.prs[key] = rec
+            state.save(state_path)
+            print(f"PR #{pr.number}: error ({exc}); continuing", flush=True)
+            outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "error", "error": str(exc)})
 
     return outcomes
 
@@ -1365,7 +1762,7 @@ def _add_bench_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--work-dir", type=Path, required=True, help="Persistent workspace for clone/worktrees/builds")
     parser.add_argument("--threads", type=int, default=DEFAULT_THREADS)
     parser.add_argument("--io-threads", type=int, default=DEFAULT_IO_THREADS)
-    parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS, help="Interleaved base/head rounds")
+    parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS, help="Interleaved base/head rounds (prefer even)")
     parser.add_argument("--runs-per-round", type=int, default=DEFAULT_RUNS_PER_ROUND)
     parser.add_argument("--memory-limit", default=DEFAULT_MEMORY_LIMIT)
     parser.add_argument("--query-memory-limit", default=DEFAULT_QUERY_MEMORY_LIMIT)
@@ -1373,7 +1770,7 @@ def _add_bench_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--numa-node", type=int, default=0)
     parser.add_argument("--max-other-cpus", type=float, default=DEFAULT_MAX_OTHER_CPUS)
     parser.add_argument("--build-jobs", type=int, default=None, help="Override CMAKE_BUILD_PARALLEL_LEVEL")
-    parser.add_argument("--host-label", default=None, help="Host name shown in comment")
+    parser.add_argument("--host-label", default=None, help="Host label shown in comment (default: generic platform)")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1408,12 +1805,23 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "compare":
         repo_dir = args.repo_dir.resolve()
-        base_sha = _run_checked(["git", "rev-parse", args.base], cwd=repo_dir).stdout.strip()
-        head_sha = _run_checked(["git", "rev-parse", args.head], cwd=repo_dir).stdout.strip()
+        git_env = _isolated_git_env()
+        base_sha = _run_checked(
+            _git_cmd("rev-parse", "--verify", "--end-of-options", f"{args.base}^{{commit}}"),
+            cwd=repo_dir,
+            env=git_env,
+        ).stdout.strip()
+        head_sha = _run_checked(
+            _git_cmd("rev-parse", "--verify", "--end-of-options", f"{args.head}^{{commit}}"),
+            cwd=repo_dir,
+            env=git_env,
+        ).stdout.strip()
+        work_dir = args.work_dir.resolve()
+        data_dir = args.data_dir.resolve()
         result = run_paired_comparison(
             repo_dir,
-            args.work_dir.resolve(),
-            args.data_dir.resolve(),
+            work_dir,
+            data_dir,
             base_sha=base_sha,
             head_sha=head_sha,
             threads=args.threads,
@@ -1428,7 +1836,7 @@ def main(argv: list[str] | None = None) -> int:
             build_jobs=args.build_jobs,
             host_label=args.host_label,
         )
-        markdown = render_comment(result)
+        markdown = render_comment(result, redact_paths=[work_dir, data_dir, repo_dir, REPO_ROOT])
         print(markdown, flush=True)
         if args.json_out:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
