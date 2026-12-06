@@ -377,10 +377,10 @@ void Bind(nb::module_& module) {
       throw EngineError(ErrorCode::NotImplemented, "Quixote was built without Parquet support");
 #endif
     }, "path"_a, nb::kw_only(), "columns"_a = nb::none(),
-       "Scan a local path or an iterable of paths in order. columns limits input fields.\nMetadata is read during planning; data reads and decode run on execution.")
+       "Scan a local path, directory, glob pattern, or iterable of them in order. columns limits input fields.\nMetadata is read during planning; data reads and decode run on execution.")
     .def("register", RegisterSource, "name"_a, "source"_a,
          "Register a SQL table name. source is a Query, Result, Batch, Arrow PyCapsule producer,\n"
-         "or a Parquet file, directory or list of files. Arrow streams are materialized once.\n"
+         "or a Parquet file, directory, glob pattern, or list of them. Arrow streams are materialized once.\n"
          "Registering an existing name replaces it.")
     .def("unregister", [](PySession& self, std::string_view name) {
       WithoutGil unlock; return self.value->Unregister(name);

@@ -10,6 +10,10 @@ published to PyPI.
 
 ## Unreleased
 
+- Parquet scans (`scan_parquet`, `register`, `read_parquet(...)`, and SQL
+  `FROM 'path'` / `DESCRIBE 'path'` literals) expand `*`, `?`, `[...]`, and
+  recursive `**` glob patterns, and `read_parquet(?)` accepts bound string
+  parameters in ADBC prepared statements.
 - Finished queries release their logical metadata charge, profiler reference,
   and session ownership before waking `Wait()` / `collect()` callers so
   `Runtime.stats()["metadata_logical_bytes"]` does not race with worker task

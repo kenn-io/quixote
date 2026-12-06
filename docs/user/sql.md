@@ -13,17 +13,36 @@ Run `examples/sql.py` to register an Arrow table, create a view and group it.
 
 `session.register(name, source)` accepts a `Query`, a `Result`, a `Batch`, an
 Arrow table or stream (anything with `__arrow_c_stream__` or `__arrow_c_array__`),
-or a Parquet file, directory or list of files. Arrow streams are read once when
+or a Parquet file, directory, glob pattern or list of them. Arrow streams are read once when
 you register them, so the name can be queried many times. Registering a name
 again replaces it. `session.unregister(name)` removes it and `session.tables()`
 lists the names.
 
 To use a source for one statement only, pass `tables={"name": source}` to
-`sql()` or `execute()`. You can also query Parquet files directly without
-registering them first using `read_parquet('file.parquet')`,
-`read_parquet('dir/')` or `read_parquet(['a.parquet', 'b.parquet'])`.
+`sql()` or `execute()`.
 
 Names match without regard to ASCII case and keep the spelling you gave them.
+
+## Query Parquet files
+
+You can query Parquet files directly in `FROM` without registering them first.
+Run `examples/sql_parquet.py` to query two files with a glob pattern:
+
+```python
+--8<-- "examples/sql_parquet.py"
+```
+
+Both `FROM 'path'` and `read_parquet(...)` accept:
+
+- a single file: `FROM 'sales.parquet'`
+- a directory of `.parquet` files: `FROM 'sales/'`
+- a glob pattern with `*`, `?`, `[...]` or recursive `**`: `FROM 'sales/**/*.parquet'`
+- a list of files, directories or globs: `FROM read_parquet(['a.parquet', 'more/*.parquet'])`
+- bound string parameters in ADBC prepared statements: `FROM read_parquet(?)`
+
+`DESCRIBE 'sales/*.parquet'` inspects the schema of a Parquet file, directory or
+glob. Glob matches are read in sorted path order, and all matched files must
+have the same schema.
 
 ## Scripts, views and tables
 

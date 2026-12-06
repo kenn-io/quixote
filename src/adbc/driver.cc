@@ -955,20 +955,35 @@ std::vector<std::vector<sql::BoundParam>> BoundParamRows(StatementState& st, con
   if (columns != stmt.param_count)
     Fail(ADBC_STATUS_INVALID_ARGUMENT, "statement has " + std::to_string(stmt.param_count) + " parameters but " +
                                            std::to_string(columns) + " values are bound");
-  // Only Arrow null columns need the statement's expected types. Inference fails on
-  // placeholders whose type depends on others (? + INTERVAL ...); bound types decide those.
-  std::vector<std::optional<Type>> inferred;
-  for (int64_t c = 0; c < st.bound->schema.n_children; ++c) {
+  // Only Arrow null columns need the statement's expected types. Supply already-bound
+  // non-null columns so table functions such as read_parquet(?) can resolve schemas and
+  // infer types for remaining null columns (e.g. filters or COALESCE fallbacks).
+  std::vector<bool> is_na(columns, false);
+  bool any_na = false;
+  for (size_t c = 0; c < columns; ++c) {
     const char* format = st.bound->schema.children[c]->format;
     if (format && std::string_view(format) == "n") {
-      try {
-        inferred = sql::InferParameterTypes(*st.connection->session, stmt);
-      } catch (const EngineError&) {
-      }
-      break;
+      is_na[c] = true;
+      any_na = true;
     }
   }
-  return ParamRows(*st.bound, inferred);
+  auto rows = ParamRows(*st.bound, {});
+  if (!any_na) return rows;
+  for (auto& row : rows) {
+    std::vector<std::optional<sql::BoundParam>> known(columns);
+    for (size_t c = 0; c < columns; ++c) {
+      if (!is_na[c]) known[c] = row[c];
+    }
+    std::vector<std::optional<Type>> inferred;
+    try {
+      inferred = sql::InferParameterTypes(*st.connection->session, stmt, {}, &known);
+    } catch (const EngineError&) {
+    }
+    for (size_t c = 0; c < columns; ++c) {
+      if (is_na[c] && c < inferred.size() && inferred[c]) row[c].type = *inferred[c];
+    }
+  }
+  return rows;
 }
 
 // The parts in order, as a balanced tree so that many rows do not nest deeply.

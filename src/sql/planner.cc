@@ -152,20 +152,57 @@ std::string ExprDefaultName(const ExprAst& ast, const std::vector<ColumnRef>& co
 
 namespace {
 
-std::vector<std::string> ExtractParquetPaths(const TableRefAst& ref) {
+// Thrown only during InferParameterTypes when a table function path parameter has no bound
+// value yet, after recording its expected Utf8 type.
+struct UnboundTableParam {};
+
+std::vector<std::string> ExtractParquetPaths(PlannerState& st, const TableRefAst& ref) {
   std::vector<std::string> raw;
   if (ref.func_args.size() != 1) Fail(ref.pos, "read_parquet requires 1 path or list of paths argument");
-  const auto& arg = ref.func_args[0];
-  if (arg.kind == ExprKind::String) {
-    raw.push_back(arg.text);
-  } else if (arg.kind == ExprKind::Call && arg.text == "__list_literal") {
-    for (const auto& elem : arg.args) {
-      if (elem.kind != ExprKind::String) Fail(elem.pos, "read_parquet path list entries must be string literals");
+  bool unbound = false;
+  auto extract_one = [&](const ExprAst& elem, const char* err_msg) {
+    if (elem.kind == ExprKind::String) {
       raw.push_back(elem.text);
+      return;
+    }
+    if (elem.kind == ExprKind::Param) {
+      const size_t idx = static_cast<size_t>(elem.param_index - 1);
+      if (st.inferred_params && st.params.empty()) {
+        RecordParamTypeIndices(st, {idx}, Type::Utf8);
+        if (st.known_params && idx < st.known_params->size() && (*st.known_params)[idx]) {
+          const auto& p = *(*st.known_params)[idx];
+          if (p.is_null) {
+            unbound = true;
+            return;
+          }
+          if (!p.type.is_text()) Fail(elem.pos, "read_parquet path parameter must be a string", ErrorCode::Type);
+          raw.push_back(p.text_val);
+          return;
+        }
+        unbound = true;
+        return;
+      }
+      if (idx >= st.params.size()) {
+        Fail(elem.pos, "unbound SQL parameter $" + std::to_string(elem.param_index));
+      }
+      const auto& p = st.params[idx];
+      if (p.is_null) Fail(elem.pos, "read_parquet path parameter cannot be NULL");
+      if (!p.type.is_text()) Fail(elem.pos, "read_parquet path parameter must be a string", ErrorCode::Type);
+      raw.push_back(p.text_val);
+      return;
+    }
+    Fail(elem.pos, err_msg);
+  };
+
+  const auto& arg = ref.func_args[0];
+  if (arg.kind == ExprKind::Call && arg.text == "__list_literal") {
+    for (const auto& elem : arg.args) {
+      extract_one(elem, "read_parquet path list entries must be string literals or parameters");
     }
   } else {
-    Fail(arg.pos, "read_parquet requires a string literal or list of string literals");
+    extract_one(arg, "read_parquet requires a string literal, parameter, or list of them");
   }
+  if (unbound) throw UnboundTableParam{};
   std::vector<std::string> expanded;
   for (const auto& p : raw) {
     auto ex = detail::CatalogAccess::ExpandParquetPath(p);
@@ -916,7 +953,7 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
       if (!hooks.scan) {
         Fail(ref.pos, "Parquet SQL support is not enabled; call EnableParquetSql(session)", ErrorCode::NotImplemented);
       }
-      auto paths = ExtractParquetPaths(ref);
+      auto paths = ExtractParquetPaths(st, ref);
       Query q = hooks.scan(st.session, paths);
       std::vector<ColumnRef> cols;
       const auto* aliases = ref.column_aliases.empty() ? nullptr : &ref.column_aliases;
@@ -2074,12 +2111,23 @@ PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st
   } else {
     std::vector<std::vector<Type>>* inferred = std::exchange(st.inferred_params, nullptr);
     PlannerState probe{st.session, st.per_call_tables, st.params};
-    std::vector<std::vector<Type>> discard;
+    std::vector<std::vector<Type>> discard(inferred ? inferred->size() : 0);
     if (inferred) {
       probe.inferred_params = &discard;
       probe.placeholder_type = st.placeholder_type;
+      probe.known_params = st.known_params;
     }
-    produced = PlanQuery(probe, *ins.query).query.schema().fields.size();
+    try {
+      produced = PlanQuery(probe, *ins.query).query.schema().fields.size();
+    } catch (const UnboundTableParam&) {
+      st.inferred_params = inferred;
+      if (inferred) {
+        for (size_t i = 0; i < inferred->size(); ++i) {
+          for (const Type& t : discard[i]) RecordParamTypeIndices(st, {i}, t);
+        }
+      }
+      throw;
+    }
     st.inferred_params = inferred;
   }
   if (produced != source_count)
@@ -2375,13 +2423,141 @@ void ValidateStatement(const Session& session, const StatementAst& stmt, const s
   (void)PlanForTypes(session, stmt, {}, typed_nulls);
 }
 
-std::vector<std::optional<Type>> InferParameterTypes(const Session& session, const StatementAst& stmt,
-                                                     const std::map<std::string, Query>& tables) {
+std::vector<std::optional<Type>> InferParameterTypes(
+    const Session& session, const StatementAst& stmt,
+    const std::map<std::string, Query>& tables,
+    const std::vector<std::optional<BoundParam>>* known_params) {
   if (stmt.param_count == 0) return {};
-  return PlanForTypes(session, stmt, tables, {});
+  return PlanForTypes(session, stmt, tables, {}, known_params);
 }
 
 namespace {
+
+bool IsStandaloneExpr(const ExprAst& ast) {
+  if (ast.kind == ExprKind::Column || ast.kind == ExprKind::Star ||
+      ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists ||
+      ast.kind == ExprKind::InSubquery) {
+    return false;
+  }
+  if (ast.kind == ExprKind::Call && (ast.window || ContainsAggregate(ast))) return false;
+  for (const auto& a : ast.args) {
+    if (!IsStandaloneExpr(a)) return false;
+  }
+  if (ast.filter && !IsStandaloneExpr(*ast.filter)) return false;
+  return true;
+}
+
+bool ContainsParam(const ExprAst& ast) {
+  if (ast.kind == ExprKind::Param) return true;
+  for (const auto& a : ast.args) {
+    if (ContainsParam(a)) return true;
+  }
+  if (ast.filter && ContainsParam(*ast.filter)) return true;
+  return false;
+}
+
+void RecordParquetParamExpr(PlannerState& st, const ExprAst& expr) {
+  if (!st.inferred_params) return;
+  if (expr.kind == ExprKind::Param) {
+    const size_t idx = static_cast<size_t>(expr.param_index - 1);
+    RecordParamTypeIndices(st, {idx}, Type::Utf8);
+    return;
+  }
+  if (expr.kind == ExprKind::Call && expr.text == "__list_literal") {
+    for (const auto& elem : expr.args) RecordParquetParamExpr(st, elem);
+  }
+}
+
+void CollectUnboundQueryConstraints(PlannerState& st, const QueryAst& q);
+
+void CollectUnboundExprConstraints(PlannerState& st, const ExprAst& ast,
+                                   std::optional<Type> expected = std::nullopt) {
+  if (ast.subquery) {
+    CollectUnboundQueryConstraints(st, *ast.subquery);
+    for (const auto& a : ast.args) CollectUnboundExprConstraints(st, a);
+    return;
+  }
+  if (ContainsParam(ast) && IsStandaloneExpr(ast)) {
+    try {
+      (void)BindExpr(st, ast, {}, nullptr, nullptr, expected);
+    } catch (const EngineError&) {
+    }
+    return;
+  }
+  for (const auto& a : ast.args) CollectUnboundExprConstraints(st, a);
+  if (ast.filter) CollectUnboundExprConstraints(st, *ast.filter, Type::Boolean);
+  if (ast.window) {
+    for (const auto& p : ast.window->partition_by) CollectUnboundExprConstraints(st, p);
+    for (const auto& o : ast.window->order_by) CollectUnboundExprConstraints(st, o.expr);
+  }
+}
+
+void CollectUnboundTableConstraints(PlannerState& st, const TableRefAst& ref) {
+  switch (ref.kind) {
+    case TableRefKind::TableFunc:
+      if (detail::FoldAscii(ref.name) == "read_parquet") {
+        for (const auto& arg : ref.func_args) RecordParquetParamExpr(st, arg);
+      }
+      break;
+    case TableRefKind::Subquery:
+      if (ref.subquery) CollectUnboundQueryConstraints(st, *ref.subquery);
+      break;
+    case TableRefKind::Join:
+      if (ref.left) CollectUnboundTableConstraints(st, *ref.left);
+      if (ref.right) CollectUnboundTableConstraints(st, *ref.right);
+      if (ref.on) CollectUnboundExprConstraints(st, *ref.on, Type::Boolean);
+      break;
+    case TableRefKind::Values:
+      for (const auto& row : ref.values_rows) {
+        for (const auto& cell : row) CollectUnboundExprConstraints(st, cell);
+      }
+      break;
+    case TableRefKind::Table:
+      break;
+  }
+}
+
+void CollectUnboundQueryConstraints(PlannerState& st, const QueryAst& q) {
+  for (const auto& cte : q.ctes) {
+    if (cte.query) CollectUnboundQueryConstraints(st, *cte.query);
+  }
+  if (const auto* sel = std::get_if<SelectAst>(&q.body)) {
+    if (sel->from) CollectUnboundTableConstraints(st, *sel->from);
+    for (const auto& it : sel->items) CollectUnboundExprConstraints(st, it.expr);
+    if (sel->where) CollectUnboundExprConstraints(st, *sel->where, Type::Boolean);
+    for (const auto& g : sel->group_by) CollectUnboundExprConstraints(st, g);
+    if (sel->having) CollectUnboundExprConstraints(st, *sel->having, Type::Boolean);
+  } else if (const auto* setop = std::get_if<SetOpAst>(&q.body)) {
+    if (setop->left) CollectUnboundQueryConstraints(st, *setop->left);
+    if (setop->right) CollectUnboundQueryConstraints(st, *setop->right);
+  } else if (const auto* vals = std::get_if<ValuesAst>(&q.body)) {
+    for (const auto& row : vals->rows) {
+      for (const auto& cell : row) CollectUnboundExprConstraints(st, cell);
+    }
+  }
+  for (const auto& o : q.order_by) CollectUnboundExprConstraints(st, o.expr);
+}
+
+void CollectUnboundStatementConstraints(PlannerState& st, const StatementAst& stmt) {
+  if (const auto* q = std::get_if<QueryAst>(&stmt.body)) {
+    CollectUnboundQueryConstraints(st, *q);
+  } else if (const auto* ex = std::get_if<ExplainAst>(&stmt.body)) {
+    if (ex->query) CollectUnboundQueryConstraints(st, *ex->query);
+  } else if (const auto* ct = std::get_if<CreateTableAsAst>(&stmt.body)) {
+    if (ct->query) CollectUnboundQueryConstraints(st, *ct->query);
+  } else if (const auto* ins = std::get_if<InsertAst>(&stmt.body)) {
+    if (ins->query) CollectUnboundQueryConstraints(st, *ins->query);
+  } else if (const auto* del = std::get_if<DeleteAst>(&stmt.body)) {
+    if (del->where) CollectUnboundExprConstraints(st, *del->where, Type::Boolean);
+  } else if (const auto* up = std::get_if<UpdateAst>(&stmt.body)) {
+    for (const auto& a : up->assignments) CollectUnboundExprConstraints(st, a.second);
+    if (up->where) CollectUnboundExprConstraints(st, *up->where, Type::Boolean);
+  } else if (const auto* cp = std::get_if<CopyAst>(&stmt.body)) {
+    if (cp->query) CollectUnboundQueryConstraints(st, *cp->query);
+  } else if (const auto* desc = std::get_if<DescribeAst>(&stmt.body)) {
+    if (desc->query) CollectUnboundQueryConstraints(st, *desc->query);
+  }
+}
 
 struct InferencePassResult {
   std::vector<std::vector<Type>> candidates;
@@ -2392,35 +2568,44 @@ struct InferencePassResult {
 InferencePassResult RunInferencePass(const Session& session, const StatementAst& stmt,
                                      const std::map<std::string, Query>& tables,
                                      const std::vector<BoundParam>& params,
-                                     Type placeholder_type) {
+                                     Type placeholder_type,
+                                     const std::vector<std::optional<BoundParam>>* known_params = nullptr) {
   InferencePassResult out;
   out.candidates.resize(stmt.param_count);
   PlannerState st{session, tables, params};
   if (params.empty()) {
     st.inferred_params = &out.candidates;
     st.placeholder_type = placeholder_type;
+    st.known_params = known_params;
   }
-  if (const auto* q = std::get_if<QueryAst>(&stmt.body)) {
-    (void)PlanQuery(st, *q);
-  } else if (const auto* ex = std::get_if<ExplainAst>(&stmt.body)) {
-    (void)PlanQuery(st, *ex->query);
-  } else if (const auto* ct = std::get_if<CreateTableAsAst>(&stmt.body)) {
-    if (ct->query) (void)PlanQuery(st, *ct->query);
-  } else if (const auto* ins = std::get_if<InsertAst>(&stmt.body)) {
-    (void)PrepareInsert(*detail::CatalogAccess::Get(session), st, *ins);
-  } else if (std::holds_alternative<DeleteAst>(stmt.body) || std::holds_alternative<UpdateAst>(stmt.body)) {
-    const auto prepared = PrepareRewrite(*detail::CatalogAccess::Get(session), stmt);
-    std::vector<std::vector<Type>> discard(stmt.param_count);
-    PlannerState number_state{session, tables, params};
-    if (params.empty()) {
-      number_state.inferred_params = &discard;
-      number_state.placeholder_type = placeholder_type;
+  try {
+    if (const auto* q = std::get_if<QueryAst>(&stmt.body)) {
+      (void)PlanQuery(st, *q);
+    } else if (const auto* ex = std::get_if<ExplainAst>(&stmt.body)) {
+      (void)PlanQuery(st, *ex->query);
+    } else if (const auto* ct = std::get_if<CreateTableAsAst>(&stmt.body)) {
+      if (ct->query) (void)PlanQuery(st, *ct->query);
+    } else if (const auto* ins = std::get_if<InsertAst>(&stmt.body)) {
+      (void)PrepareInsert(*detail::CatalogAccess::Get(session), st, *ins);
+    } else if (std::holds_alternative<DeleteAst>(stmt.body) || std::holds_alternative<UpdateAst>(stmt.body)) {
+      const auto prepared = PrepareRewrite(*detail::CatalogAccess::Get(session), stmt);
+      std::vector<std::vector<Type>> discard(stmt.param_count);
+      PlannerState number_state{session, tables, params};
+      if (params.empty()) {
+        number_state.inferred_params = &discard;
+        number_state.placeholder_type = placeholder_type;
+        number_state.known_params = known_params;
+      }
+      number_state.rewrite_source = session.FromTable(prepared.stored.table);
+      st.rewrite_source = PlanQuery(number_state, prepared.numbered).query;  // planned, not run
+      (void)PlanQuery(st, prepared.rows);
+    } else if (const auto* cp = std::get_if<CopyAst>(&stmt.body)) {
+      (void)PlanQuery(st, *cp->query);
+    } else if (const auto* desc = std::get_if<DescribeAst>(&stmt.body)) {
+      if (desc->query) (void)PlanQuery(st, *desc->query);
     }
-    number_state.rewrite_source = session.FromTable(prepared.stored.table);
-    st.rewrite_source = PlanQuery(number_state, prepared.numbered).query;  // planned, not run
-    (void)PlanQuery(st, prepared.rows);
-  } else if (const auto* cp = std::get_if<CopyAst>(&stmt.body)) {
-    (void)PlanQuery(st, *cp->query);
+  } catch (const UnboundTableParam&) {
+    CollectUnboundStatementConstraints(st, stmt);
   }
   out.insert_types = std::move(st.inferred_insert_types);
   out.defaults = std::move(st.inferred_param_defaults);
@@ -2429,16 +2614,18 @@ InferencePassResult RunInferencePass(const Session& session, const StatementAst&
 
 }  // namespace
 
-std::vector<std::optional<Type>> PlanForTypes(const Session& session, const StatementAst& stmt,
-                                              const std::map<std::string, Query>& tables,
-                                              const std::vector<BoundParam>& params) {
+std::vector<std::optional<Type>> PlanForTypes(
+    const Session& session, const StatementAst& stmt,
+    const std::map<std::string, Query>& tables,
+    const std::vector<BoundParam>& params,
+    const std::vector<std::optional<BoundParam>>* known_params) {
   // With bound values, validate with them; otherwise infer parameter types from their uses.
   if (!params.empty()) {
-    (void)RunInferencePass(session, stmt, tables, params, Type::Int32);
+    (void)RunInferencePass(session, stmt, tables, params, Type::Int32, known_params);
     return std::vector<std::optional<Type>>(stmt.param_count);
   }
 
-  auto pass1 = RunInferencePass(session, stmt, tables, params, Type::Int32);
+  auto pass1 = RunInferencePass(session, stmt, tables, params, Type::Int32, known_params);
 
   // If any parameter received Int32 (pass 1's placeholder type) as its leading candidate,
   // re-plan with a different placeholder type. Candidates that vary with the placeholder
@@ -2455,7 +2642,7 @@ std::vector<std::optional<Type>> PlanForTypes(const Session& session, const Stat
   if (needs_probe) {
     for (Type probe : {Type::Utf8, Type::Date32, Type::Int64}) {
       try {
-        pass2 = RunInferencePass(session, stmt, tables, params, probe);
+        pass2 = RunInferencePass(session, stmt, tables, params, probe, known_params);
         break;
       } catch (const EngineError&) {
       }

@@ -42,9 +42,11 @@ Python environment, so run it again after moving or recreating the environment.
 `python -m quixote.adbc path` prints the driver library, which any tool can
 also load directly.
 
-Each connection starts with an empty in-memory database. Query files with
-`read_parquet(...)`, or create tables with `CREATE TABLE ... AS`. A statement
-that returns no rows reports a `Count` column with its affected row count.
+Each connection starts with an empty in-memory database. Query files,
+directories or globs directly with `FROM 'data/*.parquet'` or
+`read_parquet(...)` (including bound `read_parquet(?)` parameters), or create
+tables with `CREATE TABLE ... AS`. A statement that returns no rows reports a
+`Count` column with its affected row count.
 
 ## Behavior
 

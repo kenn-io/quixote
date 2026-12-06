@@ -1,4 +1,6 @@
 """The bundled ADBC driver through adbc_driver_manager's DB-API layer."""
+import os
+
 import pyarrow as pa
 import pytest
 
@@ -428,8 +430,6 @@ def test_insert_parameters_take_destination_types(conn):
         schema_handle = stmt.execute_schema()
         assert pa.Schema._import_from_c(schema_handle.address).names == ["Count"]
         assert stmt.execute_update() == 1
-
-
 def test_parameter_inference_with_folded_constants_and_case_unions(conn):
     with conn.cursor() as cur:
         # Unresolved CASE/VALUES parameter branches keep their untyped status during
@@ -476,3 +476,84 @@ def test_parameter_inference_with_folded_constants_and_case_unions(conn):
             with pytest.raises(adbc_dbapi.ProgrammingError):
                 cur.execute(throwing_sql)
                 cur.fetchall()
+
+
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="Parquet component not selected")
+def test_read_parquet_parameters_and_globs(conn, tmp_path):
+    import pyarrow.parquet as pq
+
+    (tmp_path / "sub").mkdir()
+    p1 = tmp_path / "a.parquet"
+    p2 = tmp_path / "sub" / "b.parquet"
+    pq.write_table(pa.table({"id": [1, 2], "v": [10, 20], "name": ["alice", "bob"]}), p1)
+    pq.write_table(pa.table({"id": [3], "v": [30], "name": ["carol"]}), p2)
+
+    with conn.cursor() as cur:
+        # Parameter schema inference reports Utf8 for read_parquet(?) and list params
+        assert cur.adbc_prepare("SELECT * FROM read_parquet(?)").field(0).type == pa.string()
+        list_schema = cur.adbc_prepare("SELECT * FROM read_parquet([?, ?])")
+        assert [list_schema.field(i).type for i in range(2)] == [pa.string(), pa.string()]
+        multi_join = cur.adbc_prepare("SELECT * FROM read_parquet(?) a JOIN read_parquet(?) b ON a.id = b.id")
+        assert [multi_join.field(i).type for i in range(2)] == [pa.string(), pa.string()]
+        multi_union = cur.adbc_prepare("SELECT * FROM read_parquet(?) UNION ALL SELECT * FROM read_parquet(?)")
+        assert [multi_union.field(i).type for i in range(2)] == [pa.string(), pa.string()]
+        indep = cur.adbc_prepare("SELECT COALESCE(?, 'fallback') FROM read_parquet(?) WHERE ? = DATE '2024-01-01'")
+        assert [indep.field(i).type for i in range(3)] == [pa.string(), pa.string(), pa.date32()]
+
+        # Bound single file, recursive glob, and list of parameters
+        cur.execute("SELECT sum(v) FROM read_parquet(?)", (str(p1),))
+        assert cur.fetchall() == [(30,)]
+        cur.execute("SELECT sum(v) FROM read_parquet(?)", (str(tmp_path / "**" / "*.parquet"),))
+        assert cur.fetchall() == [(60,)]
+        cur.execute("SELECT sum(v) FROM read_parquet([?, ?])", (str(p1), str(p2)))
+        assert cur.fetchall() == [(60,)]
+        cur.execute("SELECT id FROM read_parquet(?) WHERE v > ? ORDER BY id", (str(tmp_path / "**" / "*.parquet"), 15))
+        assert cur.fetchall() == [(2,), (3,)]
+
+        # Bound paths infer untyped Arrow NULL filter and fallback parameters from the file schema
+        cur.execute(
+            "SELECT name FROM read_parquet(?) WHERE name = ?",
+            pa.record_batch([pa.array([str(p1)]), pa.nulls(1)], names=["p", "name"]),
+        )
+        assert cur.fetchall() == []
+        cur.execute(
+            "SELECT COALESCE(?, name) FROM read_parquet(?) ORDER BY id",
+            pa.record_batch([pa.nulls(1), pa.array([str(p1)])], names=["fb", "p"]),
+        )
+        assert cur.fetchall() == [("alice",), ("bob",)]
+        cur.execute(
+            "SELECT COALESCE(?, 'fallback') FROM read_parquet(?) LIMIT 1",
+            pa.record_batch([pa.nulls(1), pa.array([str(p1)])], names=["fb", "p"]),
+        )
+        assert cur.fetchall() == [("fallback",)]
+
+        # DESCRIBE queries also infer read_parquet(?) paths and resolve bound schemas
+        assert cur.adbc_prepare("DESCRIBE SELECT * FROM read_parquet(?)").field(0).type == pa.string()
+        cur.execute(
+            "DESCRIBE SELECT COALESCE(?, name) AS label FROM read_parquet(?)",
+            pa.record_batch([pa.nulls(1), pa.array([str(p1)])], names=["fb", "p"]),
+        )
+        assert [(r[0], r[1]) for r in cur.fetchall()] == [("label", "utf8")]
+
+        # Bare string literal FROM with glob over ADBC
+        cur.execute(f"SELECT sum(v) FROM '{tmp_path / '**' / '*.parquet'}'")
+        assert cur.fetchall() == [(60,)]
+
+        # Prepared INSERT FROM read_parquet(?) infers Utf8 and runs
+        cur.execute("CREATE TABLE dst (id BIGINT, v BIGINT, name VARCHAR)")
+        assert cur.adbc_prepare("INSERT INTO dst SELECT * FROM read_parquet(?)").field(0).type == pa.string()
+        cur.execute("INSERT INTO dst SELECT * FROM read_parquet(?)", (str(tmp_path / "**" / "*.parquet"),))
+        assert cur.rowcount == 3
+
+        # Error cases: NULL parameter, non-string parameter, unmatched glob
+        with pytest.raises(Exception, match="NULL"):
+            cur.execute("SELECT * FROM read_parquet(?)", pa.record_batch([pa.nulls(1)], names=["p"]))
+        with pytest.raises(Exception, match="NULL"):
+            cur.execute(
+                "SELECT * FROM read_parquet(?) WHERE name = ?",
+                pa.record_batch([pa.nulls(1), pa.nulls(1)], names=["p", "name"]),
+            )
+        with pytest.raises(Exception, match="string"):
+            cur.execute("SELECT * FROM read_parquet(?)", (123,))
+        with pytest.raises(Exception, match="no files matched"):
+            cur.execute("SELECT * FROM read_parquet(?)", (str(tmp_path / "nope-*.parquet"),))

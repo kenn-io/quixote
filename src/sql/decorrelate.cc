@@ -1324,6 +1324,10 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
     case ExprKind::Param: {
       const size_t idx = static_cast<size_t>(ast.param_index - 1);
       if (st.inferred_params && st.params.empty()) {
+        if (st.known_params && idx < st.known_params->size() && (*st.known_params)[idx]) {
+          const auto& p = *(*st.known_params)[idx];
+          return {ParamToExpr(p), p.type, false, &ast, {}, true};
+        }
         ++st.param_refs_seen;
         if (expected_type) {
           RecordParamType(st, &ast, *expected_type);

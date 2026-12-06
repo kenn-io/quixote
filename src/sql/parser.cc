@@ -581,6 +581,28 @@ class Parser {
     Advance();  // DESCRIBE or DESC
     if (AtKw("select") || AtKw("with") || AtKw("values") || AtSym("(")) {
       d.query = std::make_shared<QueryAst>(ParseQuery());
+    } else if (Peek().kind == TokKind::String) {
+      const Position p = Peek().pos;
+      auto from = std::make_shared<TableRefAst>();
+      from->kind = TableRefKind::TableFunc;
+      from->pos = p;
+      from->name = "read_parquet";
+      ExprAst arg;
+      arg.kind = ExprKind::String;
+      arg.pos = p;
+      arg.text = Advance().text;
+      from->func_args.push_back(std::move(arg));
+      SelectAst sel;
+      sel.pos = p;
+      SelectItemAst star;
+      star.expr.kind = ExprKind::Star;
+      star.expr.pos = p;
+      sel.items.push_back(std::move(star));
+      sel.from = std::move(from);
+      QueryAst q;
+      q.pos = p;
+      q.body = std::move(sel);
+      d.query = std::make_shared<QueryAst>(std::move(q));
     } else {
       ParseQualifiedName(d.catalog, d.schema, d.name);
     }
@@ -898,6 +920,21 @@ class Parser {
       auto inner = ParseFromClause();
       ExpectSym(")");
       return inner;
+    }
+    // DuckDB-style Parquet file, directory, or glob literal: FROM 'data/*.parquet' [AS alias]
+    if (Peek().kind == TokKind::String) {
+      auto ref = std::make_shared<TableRefAst>();
+      ref->kind = TableRefKind::TableFunc;
+      ref->pos = p;
+      ref->name = "read_parquet";
+      ExprAst arg;
+      arg.kind = ExprKind::String;
+      arg.pos = p;
+      arg.text = Advance().text;
+      ref->func_args.push_back(std::move(arg));
+      ref->alias = ParseOptionalAlias();
+      if (AtSym("(")) ref->column_aliases = ParseColumnAliasList();
+      return ref;
     }
     // Table function or table name
     std::string c, s, n;

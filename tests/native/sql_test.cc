@@ -1134,16 +1134,23 @@ void ParquetSqlTests() {
   std::filesystem::remove(tmp);
   std::filesystem::remove(tmp_rg);
 
-  // Without EnableParquetSql, read_parquet and COPY fail cleanly with NotImplemented
+  // Without EnableParquetSql, read_parquet, bare file literals, and COPY fail cleanly with NotImplemented
   ExpectThrows([&] { (void)s.Sql("SELECT * FROM read_parquet('" + tmp.string() + "')"); }, ErrorCode::NotImplemented);
+  ExpectThrows([&] { (void)s.Sql("SELECT * FROM '" + tmp.string() + "'"); }, ErrorCode::NotImplemented);
 
   EnableParquetSql(s);
   s.RegisterTable("src", TwoIntTable("id", "v", {1, 2, 3}, {10, 20, 30}));
   s.Execute("COPY (SELECT id, v FROM src ORDER BY id) TO '" + tmp.string() + "' (FORMAT PARQUET)");
 
-  // read_parquet table function
+  // read_parquet table function and bare file literal
   auto r1 = s.Sql("SELECT SUM(v) AS total FROM read_parquet('" + tmp.string() + "')").Collect();
   CHECK(IntValues(r1, 0) == (std::vector<std::optional<int64_t>>{60}));
+  auto r1b = s.Sql("SELECT SUM(p.v) AS total FROM '" + tmp.string() + "' AS p").Collect();
+  CHECK(IntValues(r1b, 0) == (std::vector<std::optional<int64_t>>{60}));
+
+  // DESCRIBE on bare Parquet literal
+  auto desc = s.Sql("DESCRIBE '" + tmp.string() + "'").Collect();
+  CHECK(desc.num_rows() == 2);
 
   // RegisterParquet catalog entry
   RegisterParquet(s, "pq_tbl", tmp.string());
@@ -1227,6 +1234,51 @@ void ParquetSqlTests() {
                "SELECT id, k FROM pq_ties ORDER BY k DESC NULLS LAST", false);
   }
   std::filesystem::remove(tmp_ties);
+
+  // Glob expansion (*, ?, [...], **), list of globs, literal bracket filename, and symlink cycle guard
+  const auto root = std::filesystem::temp_directory_path() / "quixote_sql_parquet_globs";
+  std::filesystem::remove_all(root);
+  std::filesystem::create_directories(root / "sub" / "deep");
+  s.RegisterTable("p0", TwoIntTable("id", "v", {1}, {10}));
+  s.RegisterTable("p1", TwoIntTable("id", "v", {2}, {20}));
+  s.RegisterTable("p2", TwoIntTable("id", "v", {3}, {30}));
+  s.RegisterTable("p3", TwoIntTable("id", "v", {4}, {40}));
+  s.Execute("COPY (SELECT id, v FROM p0) TO '" + (root / "part-0.parquet").string() + "' (FORMAT PARQUET)");
+  s.Execute("COPY (SELECT id, v FROM p1) TO '" + (root / "part-1.parquet").string() + "' (FORMAT PARQUET)");
+  s.Execute("COPY (SELECT id, v FROM p2) TO '" + (root / "sub" / "part-2.parquet").string() + "' (FORMAT PARQUET)");
+  s.Execute("COPY (SELECT id, v FROM p3) TO '" + (root / "sub" / "deep" / "part-3.parquet").string() + "' (FORMAT PARQUET)");
+  s.Execute("COPY (SELECT id, v FROM p0) TO '" + (root / "file[1].parquet").string() + "' (FORMAT PARQUET)");
+  std::error_code sym_ec;
+  std::filesystem::create_directory_symlink(root, root / "sub" / "loop", sym_ec);
+
+  auto g_star = s.Sql("SELECT SUM(v) FROM '" + (root / "part-*.parquet").string() + "'").Collect();
+  CHECK(IntValues(g_star, 0) == (std::vector<std::optional<int64_t>>{30}));
+  auto g_qmark = s.Sql("SELECT SUM(v) FROM read_parquet('" + (root / "part-?.parquet").string() + "')").Collect();
+  CHECK(IntValues(g_qmark, 0) == (std::vector<std::optional<int64_t>>{30}));
+  auto g_class = s.Sql("SELECT SUM(v) FROM '" + (root / "part-[0-0].parquet").string() + "'").Collect();
+  CHECK(IntValues(g_class, 0) == (std::vector<std::optional<int64_t>>{10}));
+  auto g_neg = s.Sql("SELECT SUM(v) FROM '" + (root / "part-[!0].parquet").string() + "'").Collect();
+  CHECK(IntValues(g_neg, 0) == (std::vector<std::optional<int64_t>>{20}));
+  auto g_rec = s.Sql("SELECT SUM(v) FROM '" + (root / "**" / "part-*.parquet").string() + "'").Collect();
+  CHECK(IntValues(g_rec, 0) == (std::vector<std::optional<int64_t>>{100}));
+  auto g_list = s.Sql("SELECT SUM(v) FROM read_parquet(['" + (root / "part-0.parquet").string() + "', '" +
+                      (root / "sub" / "**" / "*.parquet").string() + "'])").Collect();
+  CHECK(IntValues(g_list, 0) == (std::vector<std::optional<int64_t>>{80}));
+  auto g_lit_bracket = s.Sql("SELECT SUM(v) FROM '" + (root / "file[1].parquet").string() + "'").Collect();
+  CHECK(IntValues(g_lit_bracket, 0) == (std::vector<std::optional<int64_t>>{10}));
+
+  // ScanParquet and RegisterParquet expand globs too
+  auto scan_glob = ScanParquet(s, (root / "**" / "part-*.parquet").string()).Collect();
+  CHECK(scan_glob.num_rows() == 4);
+  RegisterParquet(s, "pq_glob", std::vector<std::string>{(root / "part-*.parquet").string(),
+                                                         (root / "sub" / "part-*.parquet").string()});
+  auto r_glob = s.Sql("SELECT SUM(v) FROM pq_glob").Collect();
+  CHECK(IntValues(r_glob, 0) == (std::vector<std::optional<int64_t>>{60}));
+
+  // Unmatched glob reports ErrorCode::IO
+  ExpectThrows([&] { (void)s.Sql("SELECT * FROM '" + (root / "nope-*.parquet").string() + "'"); }, ErrorCode::IO);
+
+  std::filesystem::remove_all(root);
   std::filesystem::remove(tmp);
   std::filesystem::remove(tmp_rg);
 }

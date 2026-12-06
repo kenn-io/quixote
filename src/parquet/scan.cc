@@ -1520,20 +1520,36 @@ std::shared_ptr<ScanPlan> MakeScan(std::shared_ptr<File> file, std::shared_ptr<M
 }  // namespace quixote::detail::parquet_scan
 
 namespace quixote {
+namespace {
+
+Query ScanExpandedParquet(const Session& session, const std::vector<std::string>& expanded,
+                          std::optional<std::vector<std::string>> columns) {
+  auto ledger = detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(session));
+  if (expanded.size() == 1) {
+    auto scan = detail::parquet_scan::MakeScan(
+        detail::parquet_scan::OpenFile(expanded.front()), std::move(ledger), std::move(columns));
+    return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(std::move(scan)));
+  }
+  auto scan = std::make_shared<detail::parquet_scan::Plan>(expanded, std::move(ledger), std::move(columns));
+  return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(std::move(scan)));
+}
+
+}  // namespace
+
 Query ScanParquet(const Session& session, const std::string& path,
     std::optional<std::vector<std::string>> columns) {
-  auto ledger = detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(session));
-  auto scan = detail::parquet_scan::MakeScan(
-      detail::parquet_scan::OpenFile(path), std::move(ledger), std::move(columns));
-  return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(std::move(scan)));
+  return ScanExpandedParquet(session, detail::CatalogAccess::ExpandParquetPath(path), std::move(columns));
 }
 Query ScanParquet(const Session& session, const std::vector<std::string>& paths,
     std::optional<std::vector<std::string>> columns) {
   if (paths.empty()) throw EngineError(ErrorCode::Invalid, "ScanParquet requires at least one path");
-  if (paths.size() == 1) return ScanParquet(session, paths.front(), std::move(columns));
-  auto ledger = detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(session));
-  auto scan = std::make_shared<detail::parquet_scan::Plan>(paths, std::move(ledger), std::move(columns));
-  return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(std::move(scan)));
+  std::vector<std::string> expanded;
+  expanded.reserve(paths.size());
+  for (const auto& p : paths) {
+    auto ex = detail::CatalogAccess::ExpandParquetPath(p);
+    expanded.insert(expanded.end(), ex.begin(), ex.end());
+  }
+  return ScanExpandedParquet(session, expanded, std::move(columns));
 }
 
 void EnableParquetSql(Session& session) {
@@ -1565,8 +1581,14 @@ void RegisterParquet(Session& session, std::string name, const std::string& path
 
 void RegisterParquet(Session& session, std::string name, const std::vector<std::string>& paths) {
   if (paths.empty()) throw EngineError(ErrorCode::Invalid, "RegisterParquet requires at least one path");
+  std::vector<std::string> expanded;
+  expanded.reserve(paths.size());
+  for (const auto& p : paths) {
+    auto ex = detail::CatalogAccess::ExpandParquetPath(p);
+    expanded.insert(expanded.end(), ex.begin(), ex.end());
+  }
   EnableParquetSql(session);
-  auto schema = ScanParquet(session, paths).schema();
-  detail::CatalogAccess::RegisterParquetEntry(session, std::move(name), paths, std::move(schema), false);
+  auto schema = ScanExpandedParquet(session, expanded, std::nullopt).schema();
+  detail::CatalogAccess::RegisterParquetEntry(session, std::move(name), std::move(expanded), std::move(schema), false);
 }
 }  // namespace quixote
