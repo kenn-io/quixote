@@ -613,19 +613,41 @@ void RightSemiAndRightAntiTests() {
     CHECK(left.Join(right.Limit(0), {"k"}, {"k"}, JoinType::RightSemi).Collect().num_rows() == 0);
     CHECK(left.Join(right.Limit(0), {"k"}, {"k"}, JoinType::RightAnti).Collect().num_rows() == 0);
 
-    // Consecutive integer build keys (sequence_ fast path) with projected output.
-    std::vector<Cell> seq_k, seq_v;
-    for (int64_t i = 0; i < 6000; ++i) {
-      seq_k.push_back(i - 1000);
-      seq_v.push_back(i * 3);
-    }
-    auto seq_right = session.FromTable(Table::FromBatches(right_schema, {FixtureBatch(right_schema, {seq_k, seq_v})}));
+    // Consecutive integer build keys without a validity bitmap so JoinState::sequence_
+    // stays active across batches and omits key arrays, with projected output (PruneJoinInput).
+    auto seq_ledger = std::make_shared<MemoryLedger>();
+    auto seq_budget = std::make_shared<QueryBudget>(seq_ledger, 1024 * 1024);
+    auto make_seq_batch = [&](int64_t begin, int64_t end) {
+      std::vector<Cell> k, v;
+      k.reserve(static_cast<size_t>(end - begin));
+      v.reserve(static_cast<size_t>(end - begin));
+      for (int64_t i = begin; i < end; ++i) {
+        k.push_back(i - 1000);
+        v.push_back(i * 3);
+      }
+      auto raw = FixtureBatch(right_schema, {k, v});
+      std::vector<Column> cols(Columns(raw).begin(), Columns(raw).end());
+      for (auto& col : cols) col.validity = {};
+      auto batch = MakeBatch(seq_budget, right_schema, raw.num_rows(), cols);
+      CHECK(Columns(batch)[0].validity.size() == 0);
+      return batch;
+    };
+    auto seq_right = session.FromTable(Table::FromBatches(right_schema, {
+        make_seq_batch(0, 3000),
+        make_seq_batch(3000, 6000),
+    }));
     auto seq_left = session.FromTable(Table::FromBatches(left_schema, {
-        FixtureBatch(left_schema, {{-1000, 0, 4999, 5000, -1001, 0}, {1, 2, 3, 4, 5, 6}, {0, 0, 0, 0, 0, 0}}),
+        FixtureBatch(left_schema, {{-1000, 0, 2000, 4999, 5000, -1001, 0},
+                                   {1, 2, 3, 4, 5, 6, 7}, {0, 0, 0, 0, 0, 0, 0}}),
     }));
     CHECK(Values(seq_left.Join(seq_right, {"k"}, {"k"}, JoinType::RightSemi).Select({Col("v")}).Collect(), 0) ==
-          (std::vector<Cell>{0, 3000, 17997}));
-    CHECK(seq_left.Join(seq_right, {"k"}, {"k"}, JoinType::RightAnti).Select({Col("v")}).Collect().num_rows() == 5997);
+          (std::vector<Cell>{0, 3000, 9000, 17997}));
+    std::vector<Cell> expected_seq_anti;
+    expected_seq_anti.reserve(5996);
+    for (int64_t i = 0; i < 6000; ++i)
+      if (i != 0 && i != 1000 && i != 3000 && i != 5999) expected_seq_anti.push_back(i * 3);
+    CHECK(Values(seq_left.Join(seq_right, {"k"}, {"k"}, JoinType::RightAnti).Select({Col("v")}).Collect(), 0) ==
+          expected_seq_anti);
 
     // Long duplicate build chain (> kPairs * 4 = 16384) probed across multiple batches,
     // both unfiltered and with a residual filter that exercises skip-matched quantum yields.
