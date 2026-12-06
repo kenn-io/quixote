@@ -479,24 +479,39 @@ def test_terminate_process_group_sends_sigterm_before_sigkill_and_sigterm_cleans
         pr_smoke._run_checked([sys.executable, str(script)], cwd=tmp_path, timeout=0.3)
     assert graceful_marker.read_text(encoding="utf-8") == "ok"
 
-    # 2. Sending SIGTERM to pr_smoke terminates and reaps active child session before exit.
+    # 2. Sending SIGTERM to the production `pr_smoke.main` entry point (with NO test-installed
+    # signal handler) terminates and reaps the active child session before exit.
     child_pid_file = tmp_path / "child.pid"
     wrapper = tmp_path / "sigterm_runner.py"
     wrapper.write_text(
-        f"import pathlib, signal, sys\n"
+        f"import pathlib, subprocess, sys\n"
         f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
         "from benchmarks.tpch import pr_smoke\n"
-        "signal.signal(signal.SIGTERM, lambda s, _: (_ for _ in ()).throw(SystemExit(128 + s)))\n"
-        "pr_smoke._run_checked([sys.executable, '-c', "
+        "real_run_checked = pr_smoke._run_checked\n"
+        "def fake_run_checked(cmd, **kwargs):\n"
+        "    if cmd and cmd[0] == 'git':\n"
+        "        return subprocess.CompletedProcess(cmd, 0, 'a' * 40 + '\\n', '')\n"
+        "    return real_run_checked(cmd, **kwargs)\n"
+        "pr_smoke._run_checked = fake_run_checked\n"
+        "def slow_compare(*args, **kwargs):\n"
+        "    real_run_checked([sys.executable, '-c', "
         f"\"import os, pathlib, time; pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid())); time.sleep(60)\""
-        f"], cwd=pathlib.Path({str(tmp_path)!r}), timeout=60)\n",
+        f"], cwd=pathlib.Path({str(tmp_path)!r}), timeout=60)\n"
+        "pr_smoke.run_paired_comparison = slow_compare\n"
+        "raise SystemExit(pr_smoke.main([\n"
+        "    'compare',\n"
+        f"    '--repo-dir', {str(tmp_path)!r},\n"
+        f"    '--data-dir', {str(tmp_path / 'data')!r},\n"
+        f"    '--work-dir', {str(tmp_path / 'work')!r},\n"
+        "    '--base', 'HEAD', '--head', 'HEAD', '--pin', 'none', '--no-noise-limit',\n"
+        "]))\n",
         encoding="utf-8",
     )
     proc = subprocess.Popen([sys.executable, str(wrapper)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     deadline = time.monotonic() + 5.0
     while not child_pid_file.exists() and time.monotonic() < deadline:
         time.sleep(0.05)
-    assert child_pid_file.exists()
+    assert child_pid_file.exists(), proc.stderr.read().decode() if proc.stderr else "child did not start"
     child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
     proc.terminate()
     proc.wait(timeout=10.0)
@@ -758,6 +773,75 @@ def test_poll_once_counts_infra_failures_toward_max_runs(tmp_path: Path) -> None
     st = pr_smoke.PollerState.load(state_path)
     assert st.prs["30"].last_attempt_at == 1000.0
     assert st.prs["31"].last_attempt_at is None
+
+
+def test_poll_once_caps_runs_on_publish_error_and_retries_pending_comment_without_rebenchmarking(
+    tmp_path: Path,
+) -> None:
+    open_prs = [_make_pr(40, "sha_40"), _make_pr(41, "sha_41")]
+    compared: list[str] = []
+    posted: list[tuple[int, str]] = []
+    fail_publish = [True]
+
+    class FlakyPublishClient:
+        def get_token(self, repo: str) -> str:
+            return "ghs_stub"
+
+        def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
+            return list(open_prs)
+
+        def list_pr_files(self, repo: str, number: int) -> list[str]:
+            return ["src/a.cc"]
+
+        def upsert_sticky_comment(
+            self, repo: str, number: int, body: str, *, comment_id: int | None = None, marker: str = pr_smoke.COMMENT_MARKER
+        ) -> int:
+            if fail_publish[0]:
+                raise pr_smoke.GitHubAPIError(500, "transient publish error")
+            posted.append((number, body))
+            return 800 + number
+
+    def fake_compare(repo_dir: Path, wdir: Path, ddir: Path, *, base_sha: str, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
+        compared.append(head_sha)
+        return pr_smoke.SmokeResult(
+            status="no_regression", base_sha=base_sha, head_sha=head_sha, scale="100",
+            host="linux-x86_64", threads=16, rounds=2, pinned=True, max_other_cpus=0.05,
+            base_total_ms=32000.0, head_total_ms=32100.0, total_delta_ms=100.0, total_delta_pct=0.31,
+            base_peak_bytes=1024**3, head_peak_bytes=1024**3, passed_count=22, total_count=22,
+        )
+
+    state_path = tmp_path / "state.json"
+    work_dir = tmp_path / "work"
+
+    # Tick 1: PR #40 runs, publish fails with 500. max_runs=1 must stop PR #41 from running in this tick.
+    out1 = pr_smoke.poll_once(
+        FlakyPublishClient(), repo="acme/quixote", work_dir=work_dir, data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=0, cooldown_seconds=1800, max_runs=1,
+        now_fn=lambda: 1000.0, compare_fn=fake_compare,
+        fetch_fn=lambda *a, **kw: "base_sha", ensure_clone_fn=lambda *a, **kw: None,
+    )
+    assert compared == ["sha_40"]
+    assert [o["action"] for o in out1] == ["error"]
+    st1 = pr_smoke.PollerState.load(state_path)
+    assert st1.prs["40"].last_run_at == 1000.0
+    assert st1.prs["40"].pending_comment_file is not None
+    assert Path(st1.prs["40"].pending_comment_file).is_file()
+
+    # Tick 2 (120s later, inside 30m cooldown): publish succeeds using saved comment without re-running compare_fn!
+    fail_publish[0] = False
+    out2 = pr_smoke.poll_once(
+        FlakyPublishClient(), repo="acme/quixote", work_dir=work_dir, data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=0, cooldown_seconds=1800, max_runs=1,
+        now_fn=lambda: 1120.0, compare_fn=fake_compare,
+        fetch_fn=lambda *a, **kw: "base_sha", ensure_clone_fn=lambda *a, **kw: None,
+    )
+    # PR #40 published its saved comment (still only 1 compare for sha_40!), and PR #41 ran its 1 comparison.
+    assert compared == ["sha_40", "sha_41"]
+    assert {o["pr"]: o["action"] for o in out2} == {40: "commented_pending", 41: "commented"}
+    assert [p[0] for p in posted] == [40, 41]
+    st2 = pr_smoke.PollerState.load(state_path)
+    assert st2.prs["40"].last_benchmarked_sha == "sha_40"
+    assert st2.prs["40"].pending_comment_file is None
 
 
 def test_prepare_worktree_and_build_clears_stale_build_dir_on_sha_change(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -423,6 +423,9 @@ class PRRecord:
     comment_id: int | None = None
     inconclusive_attempts: int = 0
     infra_failures: int = 0
+    pending_comment_sha: str | None = None
+    pending_comment_base_ref: str | None = None
+    pending_comment_file: str | None = None
 
 
 @dataclass
@@ -450,6 +453,9 @@ class PollerState:
                 comment_id=None if v.get("comment_id") is None else int(v["comment_id"]),
                 inconclusive_attempts=int(v.get("inconclusive_attempts") or 0),
                 infra_failures=int(v.get("infra_failures") or 0),
+                pending_comment_sha=v.get("pending_comment_sha"),
+                pending_comment_base_ref=v.get("pending_comment_base_ref"),
+                pending_comment_file=v.get("pending_comment_file"),
             )
             for k, v in (raw.get("prs") or {}).items()
         }
@@ -530,6 +536,13 @@ def evaluate_pr_eligibility(
         return False, "docs_only", rec
     if rec.infra_failures >= max_infra_failures:
         return False, "retry_limit_reached", rec
+    if (
+        rec.pending_comment_file
+        and rec.pending_comment_sha == pr.head_sha
+        and rec.pending_comment_base_ref == pr.base_ref
+        and Path(rec.pending_comment_file).is_file()
+    ):
+        return True, "pending_comment", rec
     if now - rec.sha_first_seen_at < settle_seconds:
         return False, "settling", rec
 
@@ -1642,6 +1655,37 @@ def poll_once(
             break
         key = str(pr.number)
         try:
+            if (
+                rec.pending_comment_file
+                and rec.pending_comment_sha == pr.head_sha
+                and rec.pending_comment_base_ref == pr.base_ref
+                and Path(rec.pending_comment_file).is_file()
+            ):
+                if dry_run:
+                    outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "dry_run_pending_comment"})
+                    continue
+                comment_body = Path(rec.pending_comment_file).read_text(encoding="utf-8")
+                comment_id = client.upsert_sticky_comment(
+                    repo, pr.number, comment_body, comment_id=rec.comment_id
+                )
+                rec.last_benchmarked_sha = pr.head_sha
+                rec.last_benchmarked_base_ref = pr.base_ref
+                rec.comment_id = comment_id
+                rec.pending_comment_sha = None
+                rec.pending_comment_base_ref = None
+                rec.pending_comment_file = None
+                rec.inconclusive_attempts = 0
+                rec.infra_failures = 0
+                state.prs[key] = rec
+                state.save(state_path)
+                outcomes.append({
+                    "pr": pr.number,
+                    "head_sha": pr.head_sha,
+                    "comment_id": comment_id,
+                    "action": "commented_pending",
+                })
+                continue
+
             files = client.list_pr_files(repo, pr.number)
             if is_docs_only(files):
                 rec.last_skipped_sha = pr.head_sha
@@ -1710,6 +1754,10 @@ def poll_once(
                 outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "deferred_busy"})
                 break
 
+            # Count every completed comparison toward max_runs before publication so
+            # comment-posting errors cannot trigger extra builds in the same tick.
+            runs_completed += 1
+
             if result.status == "failed" and not _is_pr_attributable_failure(result):
                 rec.infra_failures += 1
                 rec.last_attempt_at = finished_at
@@ -1726,7 +1774,6 @@ def poll_once(
                     "action": "infra_failure",
                     "detail": result.failure_detail,
                 })
-                runs_completed += 1
                 continue
 
             if result.status == "inconclusive":
@@ -1741,37 +1788,29 @@ def poll_once(
                         flush=True,
                     )
                     outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "deferred_noisy"})
-                    runs_completed += 1
                     continue
-                # Cap reached: post inconclusive once and stop retrying this SHA.
-                comment_body = render_comment(result, redact_paths=redact_paths)
-                comment_id = client.upsert_sticky_comment(
-                    repo, pr.number, comment_body, comment_id=rec.comment_id
-                )
-                rec.last_benchmarked_sha = pr.head_sha
-                rec.last_benchmarked_base_ref = pr.base_ref
-                rec.comment_id = comment_id
-                state.prs[key] = rec
-                state.save(state_path)
-                outcomes.append({
-                    "pr": pr.number,
-                    "head_sha": pr.head_sha,
-                    "base_sha": base_sha,
-                    "status": result.status,
-                    "comment_id": comment_id,
-                    "action": "commented",
-                })
-                runs_completed += 1
-                continue
 
+            # Persist completion time and rendered comment before publishing so a
+            # transient posting failure retries publication instead of re-benchmarking.
             comment_body = render_comment(result, redact_paths=redact_paths)
+            pending_md = runs_dir / f"pr-{pr.number}-{pr.head_sha[:8]}.md"
+            pending_md.write_text(comment_body, encoding="utf-8")
+            rec.last_run_at = finished_at
+            rec.pending_comment_sha = pr.head_sha
+            rec.pending_comment_base_ref = pr.base_ref
+            rec.pending_comment_file = str(pending_md)
+            state.prs[key] = rec
+            state.save(state_path)
+
             comment_id = client.upsert_sticky_comment(
                 repo, pr.number, comment_body, comment_id=rec.comment_id
             )
-            rec.last_run_at = finished_at
             rec.last_benchmarked_sha = pr.head_sha
             rec.last_benchmarked_base_ref = pr.base_ref
             rec.comment_id = comment_id
+            rec.pending_comment_sha = None
+            rec.pending_comment_base_ref = None
+            rec.pending_comment_file = None
             rec.inconclusive_attempts = 0
             rec.infra_failures = 0
             state.prs[key] = rec
@@ -1785,7 +1824,6 @@ def poll_once(
                 "comment_id": comment_id,
                 "action": "commented",
             })
-            runs_completed += 1
         except HeadMovedError as exc:
             print(f"PR #{pr.number}: {exc}; deferring to next tick", flush=True)
             outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "head_moved"})
