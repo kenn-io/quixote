@@ -1485,12 +1485,40 @@ def test_right_semi_anti_parquet_runtime_filter_and_nested_probe(tmp_path, how):
             assert sc["rows_in"] == 0 and sc["io_reads"] == 0
             del r
 
-        # Shared Parquet scan probed by both right_semi and right_anti keeps scan runtime filters.
-        scan = s.scan_parquet(probe_path)
-        a = scan.join(s.from_arrow(right_tbl), on="k", how="right_semi").select(qe.col("rv").alias("v"))
-        b = scan.join(s.from_arrow(right_tbl), on="k", how="right_anti").select(qe.col("rv").alias("v"))
-        both = pa.table(a.union_all(b).sort("v").collect())
-        assert both["v"].to_pylist() == [1, 2, 3, 4, 5]
+        # Shared filtered Parquet scan prefix probed by two branches under a join root:
+        # SharedPlanner must keep both probe scans unshared so each gets its own runtime
+        # filter instead of materializing one unpruned shared scan.
+        shared_probe = s.scan_parquet(probe_path).filter(qe.col("lv") >= 0)
+        build_a = pa.table({
+            "k": pa.array([10, 2000, 20, 2001], pa.int64()),
+            "rv": pa.array([1, 2, 3, 5], pa.int64()),
+        })
+        build_b = pa.table({
+            "k": pa.array([900, 3000, 910, 3001], pa.int64()),
+            "rv": pa.array([1, 2, 4, 6], pa.int64()),
+        })
+        branch_a = shared_probe.join(s.from_arrow(build_a), on="k", how=how)
+        branch_b = shared_probe.join(s.from_arrow(build_b), on="k", how=how)
+        joined = branch_a.join(branch_b, on="rv", how="full").collect(profile=True)
+        got_shared = pa.table(joined).sort_by([("rv", "ascending"), ("rv_right", "ascending")])
+        if how == "right_semi":
+            assert got_shared.to_pydict() == {
+                "k": [10, 20, None],
+                "rv": [1, 3, None],
+                "k_right": [900, None, 910],
+                "rv_right": [1, None, 4],
+            }
+        else:
+            assert got_shared.to_pydict() == {
+                "k": [2000, 2001, None],
+                "rv": [2, 5, None],
+                "k_right": [3000, None, 3001],
+                "rv_right": [2, None, 6],
+            }
+        scans = [op for op in joined.profile.operators if op["name"] == "ParquetScan"]
+        assert len(scans) == 2
+        assert all(op["row_groups_total"] == 4 and op["row_groups_pruned"] == 3 for op in scans)
+        del joined
         assert rt.stats()["working_live_bytes"] == 0
 
 

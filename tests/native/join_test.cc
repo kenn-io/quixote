@@ -647,21 +647,26 @@ void RightSemiAndRightAntiTests() {
     CHECK(Values(dup_left.Join(dup_right, {"k"}, {"k"}, JoinType::RightAnti, Col("v_right").Less(Col("v"))).Collect(), 1) ==
           (std::vector<Cell>{0, static_cast<int64_t>(chain_len - 1)}));
 
-    // Throwing residual filter must stay deterministic (still throws even if build row already matched).
+    // Throwing residual filter must stay deterministic even after an earlier batch
+    // already marked the build row matched. Separate one-row batches force batch 0
+    // to mark the row before batch 1 runs when workers == 1.
     auto throw_left = session.FromTable(Table::FromBatches(left_schema, {
-        FixtureBatch(left_schema, {{1, 1}, {1, 0}, {1, 1}}),
+        FixtureBatch(left_schema, {{1}, {1}, {1}}),
+        FixtureBatch(left_schema, {{1}, {0}, {1}}),
     }));
     auto throw_right = session.FromTable(Table::FromBatches(right_schema, {
         FixtureBatch(right_schema, {{1}, {10}}),
     }));
-    bool threw = false;
-    try {
-      (void)throw_left.Join(throw_right, {"k"}, {"k"}, JoinType::RightSemi,
-                            Col("v_right").Modulo(Col("v")).Equal(Lit(int64_t{0}))).Collect();
-    } catch (const EngineError&) {
-      threw = true;
+    for (auto type : {JoinType::RightSemi, JoinType::RightAnti}) {
+      bool threw = false;
+      try {
+        (void)throw_left.Join(throw_right, {"k"}, {"k"}, type,
+                              Col("v_right").Modulo(Col("v")).Equal(Lit(int64_t{0}))).Collect();
+      } catch (const EngineError&) {
+        threw = true;
+      }
+      CHECK(threw);
     }
-    CHECK(threw);
     CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
   }
 
