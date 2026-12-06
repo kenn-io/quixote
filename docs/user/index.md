@@ -27,8 +27,8 @@ SQL or by chaining methods such as <code>filter</code>, <code>join</code> and
 23 GiB of Parquet across 1 to 64 pinned physical cores on one AMD EPYC 7763
 socket. Quixote and Acero run hand-written physical plans (fixing join order,
 build sides and projections), while DuckDB and DataFusion plan unmodified SQL
-themselves. Quixote's own SQL frontend currently finishes 12 of 22 SF 100
-queries inside an 8 GiB per-query budget (36.38 s vs. 5.08 s hand-written).
+themselves. Quixote's own SQL frontend passes all 22 SF 100 queries on 64 cores
+in 201.41 s (52.4 GiB peak) vs. 12.52 s (2.5 GiB peak) hand-written.
 <a href="benchmarks/#hand-written-plans-vs-sql-sf-100-64-cores">Compare hand-written plans vs. SQL per query</a>.
 </p>
 </div>

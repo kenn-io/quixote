@@ -27,8 +27,8 @@ pointing your own coding agent at one of the
 and spending your tokens on it. The largest gap right now is the SQL planner.
 The SQL frontend gets every TPC-H answer right and prunes unused columns across
 joins, but it still lacks cost-based join reordering and cross-table predicate
-pushdown, so it currently finishes 12 of 22 SF 100 queries inside an 8 GiB
-per-query budget (36.38 s vs. 5.08 s for those same 12 hand-written plans).
+pushdown, so on 64 cores at SF 100 it takes 201.41 s (52.4 GiB peak) vs.
+12.52 s (2.5 GiB peak) for the 22 hand-written plans.
 [CONTRIBUTING.md](CONTRIBUTING.md) explains how to get started.
 
 ## Execution benchmarks (hand-written plans)
@@ -38,10 +38,11 @@ physical plans we wrote by hand, not end-to-end SQL performance. DuckDB and
 DataFusion take unmodified SQL and must parse it, estimate cardinalities, choose
 join orders and build sides, and place filters themselves. Hand-coding the plan
 bypasses one of the hardest parts of a query engine and gives Quixote a large
-advantage. Quixote's own SQL frontend is currently much slower than these
-hand-written plans and runs out of memory on several SF 100 queries. Treat this
-as a test of the execution operators and Parquet reader once a good plan is
-known, not a head-to-head comparison of SQL engines.
+advantage. Quixote's own SQL frontend passes all 22 SF 100 queries on 64 cores,
+but without cost-based join reordering yet it takes 201.41 s (52.4 GiB peak) vs.
+12.52 s (2.5 GiB peak) for these hand-written plans. Treat this as a test of
+the execution operators and Parquet reader once a good plan is known, not a
+head-to-head comparison of SQL engines.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://quixote.sh/assets/tpch-sf100-scaling-dark.svg">

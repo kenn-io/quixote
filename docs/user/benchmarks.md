@@ -5,26 +5,29 @@ Quixote, DuckDB, Apache Arrow's Acero, and Apache DataFusion. Before timing any
 query, the harness checks each engine's answer against a DuckDB reference result.
 
 Quixote has two rows in these results because it has two entry points. Its
-execution engine runs fast when you build the physical plan directly, while its
-SQL optimizer is still early and hits the 8 GiB per-query memory budget on 10 of
-the 22 SF 100 queries.
+execution engine finishes all 22 SF 100 queries in 12.52 s (2.5 GiB peak
+memory) when you build the physical plan directly. Its SQL frontend passes all
+22 queries with verified answers too, but without cost-based join reordering yet
+it takes 201.41 s total and peaks at 52.4 GiB on the same machine.
 
 ## At a glance (SF 100, 64 cores)
 
 23 GiB of Zstd Parquet (`lineitem` has 600 million rows), pinned to 64 physical
-cores on one AMD EPYC 7763 socket, warm page cache, median of 3 runs.
+cores on one AMD EPYC 7763 socket (512 GiB server), warm page cache, median of
+3 runs. Every row passes all 22 queries verified against DuckDB reference
+answers.
 
-| Engine | Input | Passed | All 22 | 12 SQL-pass | Peak mem |
-| --- | --- | ---: | ---: | ---: | ---: |
-| **Quixote** | Plans | 22 / 22 | **12.52 s** | 5.08 s | 2,587 MiB |
-| **Acero 26.0** | Plans | 22 / 22 | 100.32 s | 30.31 s | — |
-| **Quixote** | SQL | 12 / 22 | — | 36.38 s | 7,869 MiB |
-| **DuckDB 2.0.1** | SQL | 22 / 22 | 30.15 s | 10.10 s | — |
-| **DataFusion 55.0** | SQL | 22 / 22 | 52.11 s | 12.46 s | — |
+| Engine | Input | Total (22 queries) | Peak working mem |
+| --- | --- | ---: | ---: |
+| **Quixote** | Plans | **12.52 s** | 2.5 GiB |
+| **Acero 26.0** | Plans | 100.32 s | — |
+| **Quixote** | SQL | 201.41 s | 52.4 GiB |
+| **DuckDB 2.0.1** | SQL | 30.15 s | — |
+| **DataFusion 55.0** | SQL | 52.11 s | — |
 
-The 8 GiB per-query working memory budget applies only to Quixote (both plans
-and SQL). DuckDB, DataFusion, and Acero ran with their default memory settings
-on the 512 GiB server.
+Quixote plans ran with an 8 GiB per-query budget; Quixote SQL ran with a
+128 GiB budget; DuckDB, DataFusion, and Acero ran with their default memory
+settings on the 512 GiB server.
 
 **Why hand-written plans and SQL are separate rows.** Hand-written plans
 ([Quixote](https://github.com/kenn-io/quixote/tree/main/benchmarks/tpch),
@@ -42,48 +45,47 @@ result.
 
 ## Hand-written plans vs. SQL (SF 100, 64 cores)
 
-Running Quixote's SQL frontend on the exact same 64 cores, Parquet files, and
-8 GiB per-query memory budget shows where the SQL planner stands today:
+Running Quixote's SQL frontend on the same 64 cores and Parquet files (with a
+128 GiB budget) passes all 22 queries and pinpoints exactly where the planner
+still needs work:
 
 - **6 queries already match the execution engine (Q01, Q06, Q12, Q14, Q15, Q16).**
-  Quixote SQL runs within 1.1x to 1.5x of the hand-written plans and beats
-  DuckDB on all six.
-- **6 queries finish inside 8 GiB, 5x to 23x slower (Q02, Q04, Q11, Q13, Q19, Q22).**
-  Missing subquery rewrites and cross-table `OR` filter pushdown inflate
-  intermediate work (Q19 takes 11.55 s in SQL against 0.49 s hand-written).
-- **10 queries exceed the 8 GiB query budget (Q03, Q05, Q07, Q08, Q09, Q10, Q17, Q18, Q20, Q21).**
-  Multi-table joins still run in `FROM` order without cost-based join
-  reordering, so large tables end up on the hash-table build side.
+  Quixote SQL runs within 1.1x to 1.6x of the hand-written plans, uses 84 MiB
+  to 2.4 GiB of memory, and beats DuckDB on all six.
+- **16 multi-join, subquery, and complex-`OR` queries are 5x to 45x slower.**
+  Because joins still execute in `FROM` order without cost-based join
+  reordering, large tables end up on the hash-table build side: Q08, Q09, Q17,
+  and Q21 take 20 s to 35 s and 30 GiB to 52.4 GiB peak working memory, while
+  the hand-written plans finish each in 0.6 s to 1.2 s under 1.5 GiB.
 
-Median seconds per query (lower is better). `> 8 GiB` means the query stopped
-when it hit the 8 GiB per-query working memory limit.
+Median seconds per query (lower is better), with Quixote SQL's peak working
+memory per query.
 
-| Query | Quixote plans | Quixote SQL | SQL / plans | DuckDB SQL | DataFusion SQL | Acero plans |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Q01 | 0.57 s | 0.64 s | 1.1x | 1.21 s | 1.53 s | 3.43 s |
-| Q02 | 0.19 s | 1.13 s | 6.0x | 0.31 s | 0.60 s | 0.20 s |
-| Q03 | 0.62 s | > 8 GiB | — | 1.49 s | 1.83 s | 2.36 s |
-| Q04 | 0.53 s | 8.73 s | 16.4x | 1.10 s | 0.96 s | 1.39 s |
-| Q05 | 0.68 s | > 8 GiB | — | 1.55 s | 3.01 s | 1.90 s |
-| Q06 | 0.25 s | 0.33 s | 1.3x | 0.89 s | 0.81 s | 2.55 s |
-| Q07 | 0.70 s | > 8 GiB | — | 1.51 s | 4.00 s | 2.02 s |
-| Q08 | 0.80 s | > 8 GiB | — | 1.81 s | 3.32 s | 1.95 s |
-| Q09 | 1.14 s | > 8 GiB | — | 2.79 s | 5.24 s | 3.71 s |
-| Q10 | 0.85 s | > 8 GiB | — | 1.65 s | 2.83 s | 5.45 s |
-| Q11 | 0.12 s | 0.60 s | 4.9x | 0.23 s | 0.55 s | 0.53 s |
-| Q12 | 0.38 s | 0.45 s | 1.2x | 1.07 s | 1.23 s | 2.95 s |
-| Q13 | 0.79 s | 6.90 s | 8.7x | 1.27 s | 1.37 s | 8.78 s |
-| Q14 | 0.68 s | 0.78 s | 1.2x | 1.16 s | 1.24 s | 2.52 s |
-| Q15 | 0.69 s | 0.99 s | 1.4x | 1.08 s | 1.81 s | 2.92 s |
-| Q16 | 0.15 s | 0.22 s | 1.5x | 0.27 s | 0.36 s | 1.87 s |
-| Q17 | 0.62 s | > 8 GiB | — | 1.87 s | 4.71 s | 1.20 s |
-| Q18 | 0.33 s | > 8 GiB | — | 2.55 s | 6.42 s | 21.05 s |
-| Q19 | 0.49 s | 11.55 s | 23.4x | 1.18 s | 1.27 s | 2.90 s |
-| Q20 | 0.54 s | > 8 GiB | — | 1.29 s | 1.91 s | 1.85 s |
-| Q21 | 1.16 s | > 8 GiB | — | 3.53 s | 6.38 s | 28.51 s |
-| Q22 | 0.23 s | 4.05 s | 17.8x | 0.34 s | 0.72 s | 0.28 s |
-| **12 SQL-passing** | **5.08 s** | **36.38 s** | **7.2x** | **10.10 s** | **12.46 s** | **30.31 s** |
-| **All 22 queries** | **12.52 s** | **12 / 22** | — | **30.15 s** | **52.11 s** | **100.32 s** |
+| Query | Quixote plans | Quixote SQL | SQL / plans | SQL peak | DuckDB SQL | DataFusion SQL | Acero plans |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q01 | 0.57 s | 0.67 s | 1.2x | 133 MiB | 1.21 s | 1.53 s | 3.43 s |
+| Q02 | 0.19 s | 1.13 s | 6.0x | 3.6 GiB | 0.31 s | 0.60 s | 0.20 s |
+| Q03 | 0.62 s | 4.97 s | 8.0x | 14.7 GiB | 1.49 s | 1.83 s | 2.36 s |
+| Q04 | 0.53 s | 8.85 s | 16.6x | 7.7 GiB | 1.10 s | 0.96 s | 1.39 s |
+| Q05 | 0.68 s | 4.12 s | 6.0x | 25.6 GiB | 1.55 s | 3.01 s | 1.90 s |
+| Q06 | 0.25 s | 0.33 s | 1.3x | 84 MiB | 0.89 s | 0.81 s | 2.55 s |
+| Q07 | 0.70 s | 15.39 s | 22.1x | 16.7 GiB | 1.51 s | 4.00 s | 2.02 s |
+| Q08 | 0.80 s | 29.69 s | 37.1x | 29.8 GiB | 1.81 s | 3.32 s | 1.95 s |
+| Q09 | 1.14 s | 35.03 s | 30.8x | 43.2 GiB | 2.79 s | 5.24 s | 3.71 s |
+| Q10 | 0.85 s | 7.26 s | 8.5x | 9.8 GiB | 1.65 s | 2.83 s | 5.45 s |
+| Q11 | 0.12 s | 0.60 s | 4.8x | 684 MiB | 0.23 s | 0.55 s | 0.53 s |
+| Q12 | 0.38 s | 0.46 s | 1.2x | 164 MiB | 1.07 s | 1.23 s | 2.95 s |
+| Q13 | 0.79 s | 8.17 s | 10.3x | 4.9 GiB | 1.27 s | 1.37 s | 8.78 s |
+| Q14 | 0.68 s | 0.80 s | 1.2x | 755 MiB | 1.16 s | 1.24 s | 2.52 s |
+| Q15 | 0.69 s | 0.79 s | 1.1x | 2.4 GiB | 1.08 s | 1.81 s | 2.92 s |
+| Q16 | 0.15 s | 0.23 s | 1.6x | 564 MiB | 0.27 s | 0.36 s | 1.87 s |
+| Q17 | 0.62 s | 19.77 s | 31.9x | 52.4 GiB | 1.87 s | 4.71 s | 1.20 s |
+| Q18 | 0.33 s | 15.04 s | 45.1x | 21.7 GiB | 2.55 s | 6.42 s | 21.05 s |
+| Q19 | 0.49 s | 11.69 s | 23.6x | 1,005 MiB | 1.18 s | 1.27 s | 2.90 s |
+| Q20 | 0.54 s | 8.88 s | 16.6x | 16.6 GiB | 1.29 s | 1.91 s | 1.85 s |
+| Q21 | 1.16 s | 23.50 s | 20.2x | 46.7 GiB | 3.53 s | 6.38 s | 28.51 s |
+| Q22 | 0.23 s | 4.04 s | 17.7x | 3.1 GiB | 0.34 s | 0.72 s | 0.28 s |
+| **Total** | **12.52 s** | **201.41 s** | **16.1x** | **52.4 GiB** | **30.15 s** | **52.11 s** | **100.32 s** |
 
 ## Core scaling from 1 to 64 cores (SF 100)
 
@@ -209,9 +211,11 @@ core pinning.
 | DataFusion 55.0.0 | `target_partitions=N`, `TOKIO_WORKER_THREADS=N` |
 
 **Memory limits and scope.** We do not measure cold-cache reads, concurrent
-queries, or disk spilling. Quixote runs with a 16 GiB runtime limit and an 8 GiB
-per-query budget at SF 100, with spilling disabled. None of the 22 hand-written
-plans spilled; 10 SQL queries hit the 8 GiB budget.
+queries, or disk spilling. At SF 100, Quixote hand-written plans ran with a
+16 GiB runtime limit and 8 GiB per-query budget (peaking at 2.5 GiB), Quixote
+SQL ran with a 128 GiB budget (peaking at 52.4 GiB), and DuckDB, DataFusion,
+and Acero ran with their default memory settings on the 512 GiB server. No
+query spilled.
 
 **Hardware and provenance.** Quixote was built with `-O2 -g0 -DNDEBUG` and picks
 AVX2 (x86-64) or NEON (Apple Silicon) kernels at run time.
@@ -226,7 +230,7 @@ Every raw JSON result file and `suite.json` manifest is archived on the
 [`benchmark-data` branch](https://github.com/kenn-io/quixote/tree/benchmark-data):
 
 - SF 100 Quixote plans (1–64 cores): `tpch/sf100-scaling/2026-12-06-6337f6b` (commit `6337f6b`)
-- SF 100 Quixote SQL (64 cores): `tpch/sf100-scaling/2026-12-06-6337f6b-sql` (commit `6337f6b`)
+- SF 100 Quixote SQL (64 cores, 128 GiB budget): `tpch/sf100-scaling/2026-12-06-6337f6b-sql-128g` (commit `6337f6b`)
 - SF 100 DuckDB, Acero, and DataFusion baseline (1–64 cores, same host and dataset hash): `tpch/sf100-scaling/2026-12-05-755d70a`
 - 8-thread workstation and M4 runs: `tpch/sf100-8t` (commit `8c70ca9`)
 
