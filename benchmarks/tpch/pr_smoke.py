@@ -864,6 +864,10 @@ def render_comment(
                 lines.append("</details>")
         return "\n".join(lines) + "\n"
 
+    if result.status == "busy":
+        lines.append("- **Detail:** deferred because other processes kept the pinned cores busy.")
+        return "\n".join(lines) + "\n"
+
     if result.status == "inconclusive" and result.base_total_ms is None:
         lines.append("- **Detail:** aborted early after background CPU load on the pinned cores exceeded the noise threshold.")
         return "\n".join(lines) + "\n"

@@ -456,6 +456,8 @@ def test_run_paired_comparison_interleaving_early_abort_and_busy(tmp_path: Path,
         pin="none", rounds=2, expected_queries=None,
     )
     assert res_busy.status == "busy"
+    busy_md = pr_smoke.render_comment(res_busy)
+    assert "deferred (busy host)" in busy_md and "0/0 golden answers" not in busy_md
 
     # 2. Quiet host: verify AB, BA interleave order.
     monkeypatch.setattr(pr_smoke.tpch_cpus, "wait_until_quiet", lambda *a, **kw: 0.01)
