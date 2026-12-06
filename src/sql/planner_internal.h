@@ -134,6 +134,9 @@ struct PlannerState {
   // Monotonic counter incremented whenever an unbound parameter (or an untyped-null
   // column/key/aggregate flowing from one) is bound during inference.
   uint64_t param_refs_seen = 0;
+  // Uncorrelated IN subqueries planned during join-region pushdown checks that were
+  // deferred (not selective or throwing probe cast) so DecorrelateInSubquery reuses them.
+  std::vector<std::pair<const QueryAst*, Relation>> cached_uncorr_in;
 
   std::string FreshCol(std::string_view prefix = "__c") {
     return std::string(prefix) + std::to_string(next_col_id++);
@@ -157,12 +160,20 @@ bool ContainsSubquery(const ExprAst& ast);
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b);
 std::string ExprDefaultName(const ExprAst& ast, const std::vector<ColumnRef>& cols);
 
-// Split top-level AND conjuncts into a flat list.
+// Split top-level AND conjuncts / OR disjuncts into flat lists.
 void SplitConjuncts(const ExprAst& ast, std::vector<const ExprAst*>& out);
+void SplitDisjuncts(const ExprAst& ast, std::vector<const ExprAst*>& out);
 // Check which physical columns / outer references an AST touches.
 bool ReferencesOuter(const ExprAst& ast, const std::vector<ColumnRef>& inner_cols,
                      const std::vector<ColumnRef>& outer_cols);
 bool ReferencesInner(const ExprAst& ast, const std::vector<ColumnRef>& inner_cols);
+void CollectLeafDeps(const ExprAst& ast, const std::vector<Relation>& leaves, std::set<size_t>& deps);
+Relation ExecuteInnerJoinPair(PlannerState& st, Relation left, Relation right,
+                              const std::vector<std::pair<ExprAst, ExprAst>>& eqs,
+                              const std::vector<ExprAst>& residuals);
+bool IsSubqueryCorrelated(PlannerState& st, const QueryAst& sub, const std::vector<ColumnRef>& outer_cols);
+bool TryApplyUncorrelatedPositiveIn(PlannerState& st, Relation& rel, const ExprAst& probe_ast,
+                                    Relation& inner, Position pos);
 
 // Decorrelator & Expression Binder (implemented in decorrelate.cc):
 BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,

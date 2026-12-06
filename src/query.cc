@@ -321,6 +321,7 @@ Collection QueryAccess::StartCollect(const Query& query, ExecutionOptions option
   return Collection(StartExecution(*query.data_, options, true));
 }
 const Schema& QueryAccess::OutputSchema(const Query& query) { return query.data_->plan->schema; }
+const QueryData& QueryAccess::Data(const Query& query) { return *query.data_; }
 
 SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, std::size_t preparations, ExecutionOptions options,
                                      SinkOverlap overlap) {

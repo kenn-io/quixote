@@ -560,6 +560,132 @@ class Plan final : public ScanPlan {
     for (const auto& group : metadata.groups) total += static_cast<uint64_t>(group.rows);
     return total;
   }
+  std::optional<ScanFilterEstimate> EstimateScan(
+      std::span<const std::shared_ptr<const BoundExpr>> predicates) const override {
+    ScanFilterEstimate out;
+    const size_t ncols = metadata.schema.fields.size();
+    out.total_groups = metadata.groups.size();
+    out.columns.resize(ncols);
+
+    auto supports_int_bounds = [](Type t, ValueEncoding enc) {
+      if (enc.bytes == 0 || enc.bytes > 8) return false;
+      switch (t.id()) {
+        case TypeId::Int8:
+        case TypeId::Int16:
+        case TypeId::Int32:
+        case TypeId::Int64:
+        case TypeId::Date32:
+        case TypeId::kDate64:
+        case TypeId::Timestamp:
+        case TypeId::kTime32:
+        case TypeId::kTime64:
+        case TypeId::Decimal128:
+          return true;
+        default:
+          return false;
+      }
+    };
+
+    // Full-table row count and column bounds (used for full-domain NDV estimation).
+    std::vector<bool> total_bounds_valid(ncols, true);
+    for (const auto& group : metadata.groups) {
+      out.total_rows += static_cast<uint64_t>(group.rows);
+      if (group.rows <= 0) continue;
+      const auto& layout = Layout(group);
+      for (size_t c = 0; c < ncols; ++c) {
+        if (!total_bounds_valid[c]) continue;
+        if (!supports_int_bounds(layout.schema.fields[c].type, layout.encodings[c])) {
+          total_bounds_valid[c] = false;
+          continue;
+        }
+        const auto& col = group.columns[c];
+        if (col.null_count == group.rows) continue;
+        const auto bounds = IntegerBounds(col, layout.encodings[c]);
+        if (!bounds) {
+          total_bounds_valid[c] = false;
+          continue;
+        }
+        auto& dst = out.columns[c];
+        if (!dst.has_total_bounds) {
+          dst.has_total_bounds = true;
+          dst.total_min_int = bounds->first;
+          dst.total_max_int = bounds->second;
+        } else {
+          dst.total_min_int = std::min(dst.total_min_int, bounds->first);
+          dst.total_max_int = std::max(dst.total_max_int, bounds->second);
+        }
+      }
+    }
+    for (size_t c = 0; c < ncols; ++c) {
+      if (!total_bounds_valid[c]) out.columns[c].has_total_bounds = false;
+    }
+
+    if (positions) {
+      out.surviving_rows = positions->size();
+      out.surviving_groups = out.surviving_rows ? out.total_groups : 0;
+      return out;
+    }
+
+    std::vector<size_t> identity(ncols);
+    for (size_t c = 0; c < ncols; ++c) identity[c] = c;
+    if (!predicates.empty()) {
+      ScanProjection proj;
+      proj.filtering = true;
+      proj.filters = identity;
+      proj.predicates = predicates;
+      if (ContradictoryRanges(proj)) {
+        return out;
+      }
+    }
+
+    std::vector<bool> surv_bounds_valid(ncols, true);
+    std::vector<bool> surv_nulls_valid(ncols, true);
+    for (size_t c = 0; c < ncols; ++c) out.columns[c].null_count = 0;
+
+    for (const auto& group : metadata.groups) {
+      const auto& layout = Layout(group);
+      if (!predicates.empty() && !MayMatch(layout, group, identity, predicates)) continue;
+      ++out.surviving_groups;
+      out.surviving_rows += static_cast<uint64_t>(group.rows);
+      if (group.rows <= 0) continue;
+      for (size_t c = 0; c < ncols; ++c) {
+        const auto& col = group.columns[c];
+        auto& dst = out.columns[c];
+        if (surv_nulls_valid[c]) {
+          if (col.null_count < 0) {
+            surv_nulls_valid[c] = false;
+            dst.null_count = -1;
+          } else {
+            dst.null_count += col.null_count;
+          }
+        }
+        if (!surv_bounds_valid[c]) continue;
+        if (!supports_int_bounds(layout.schema.fields[c].type, layout.encodings[c])) {
+          surv_bounds_valid[c] = false;
+          continue;
+        }
+        if (col.null_count == group.rows) continue;
+        const auto bounds = IntegerBounds(col, layout.encodings[c]);
+        if (!bounds) {
+          surv_bounds_valid[c] = false;
+          continue;
+        }
+        if (!dst.has_int_bounds) {
+          dst.has_int_bounds = true;
+          dst.min_int = bounds->first;
+          dst.max_int = bounds->second;
+        } else {
+          dst.min_int = std::min(dst.min_int, bounds->first);
+          dst.max_int = std::max(dst.max_int, bounds->second);
+        }
+      }
+    }
+    for (size_t c = 0; c < ncols; ++c) {
+      if (!surv_bounds_valid[c]) out.columns[c].has_int_bounds = false;
+      if (!surv_nulls_valid[c] || out.surviving_rows == 0) out.columns[c].null_count = -1;
+    }
+    return out;
+  }
   std::shared_ptr<ScanPlan> FetchPositions(
       std::shared_ptr<const std::pmr::vector<uint64_t>> requested) const override {
     if (!requested) throw EngineError(ErrorCode::Invalid, "position fetch requires positions");

@@ -1571,6 +1571,563 @@ void TopKUnselectedSortKeyTests() {
   CHECK(empty.schema().fields[0].name == "id");
 }
 
+void JoinOrderingAndBuildFlipTests() {
+  auto rt = MakeTestRuntime({2, 1, 32 << 20});
+  Session s(rt, 16 << 20);
+
+  auto make_multi = [](std::vector<std::string> names,
+                       std::vector<std::vector<std::optional<int64_t>>> cols) {
+    Schema sc;
+    for (auto& n : names) sc.fields.push_back({std::move(n), Type::Int64, true, {}});
+    return Table::FromBatches(sc, {FixtureBatch(sc, std::move(cols))});
+  };
+  auto run_profiled = [](const Query& q) -> std::pair<Table, QueryProfile> {
+    auto stream = q.Stream({.profile = true});
+    std::vector<Batch> batches;
+    while (auto b = stream.Next()) batches.push_back(std::move(*b));
+    auto tbl = Table::FromBatches(q.schema(), std::move(batches));
+    auto prof = stream.profile();
+    CHECK(prof.has_value());
+    return {std::move(tbl), std::move(*prof)};
+  };
+  auto max_join_build_rows = [](const QueryProfile& prof) {
+    uint64_t mx = 0;
+    for (const auto& op : prof.operators) {
+      if (op.name == "HashJoin") mx = std::max(mx, op.build_rows);
+    }
+    return mx;
+  };
+
+  // 1. Star join written with small dimension first and huge fact middle:
+  //    cost-based DPccp must keep fact (600 rows) on probe side and build dimensions.
+  {
+    std::vector<std::optional<int64_t>> da_k, da_v, db_k, db_v, f_ak, f_bk, f_amt;
+    for (int64_t i = 1; i <= 5; ++i) { da_k.push_back(i); da_v.push_back(i * 10); }
+    for (int64_t i = 1; i <= 8; ++i) { db_k.push_back(i); db_v.push_back(i * 100); }
+    int64_t expected_sum = 0;
+    for (int64_t i = 0; i < 600; ++i) {
+      int64_t ak = (i % 5) + 1;
+      int64_t bk = (i % 8) + 1;
+      int64_t amt = i + 1;
+      f_ak.push_back(ak);
+      f_bk.push_back(bk);
+      f_amt.push_back(amt);
+      if (ak == 2 && bk <= 3) expected_sum += amt + ak * 10 + bk * 100;
+    }
+    s.RegisterTable("dim_a", TwoIntTable("k", "v", da_k, da_v));
+    s.RegisterTable("dim_b", TwoIntTable("k", "v", db_k, db_v));
+    s.RegisterTable("fact", make_multi({"ak", "bk", "amt"}, {f_ak, f_bk, f_amt}));
+
+    auto q = s.Sql(
+        "SELECT SUM(fact.amt + dim_a.v + dim_b.v) AS total "
+        "FROM dim_a, fact, dim_b "
+        "WHERE dim_a.k = fact.ak AND dim_b.k = fact.bk AND dim_a.k = 2 AND dim_b.k <= 3");
+    const std::string plan = q.Explain();
+    CHECK(plan.find("cross join") == std::string::npos);
+    auto [tbl, prof] = run_profiled(q);
+    CHECK(IntValues(tbl, 0) == (std::vector<std::optional<int64_t>>{expected_sum}));
+    // Fact (600 rows) must never be built into a hash table.
+    CHECK(max_join_build_rows(prof) <= 10);
+  }
+
+  // 2. Transitive equality equivalence class: a.k = big.k AND big.k = c.k.
+  //    a (4 rows) and c (4 rows) can join directly via derived a.k = c.k without cross join
+  //    and without building big (500 rows).
+  {
+    std::vector<std::optional<int64_t>> ak{1, 2, 3, 4}, av{10, 20, 30, 40};
+    std::vector<std::optional<int64_t>> ck{2, 3, 5, 6}, cv{200, 300, 500, 600};
+    std::vector<std::optional<int64_t>> bk, bv;
+    int64_t expected = 0;
+    for (int64_t i = 0; i < 500; ++i) {
+      int64_t k = (i % 10) + 1;
+      bk.push_back(k);
+      bv.push_back(i);
+      if (k == 2) expected += 20 + 200 + i;
+      if (k == 3) expected += 30 + 300 + i;
+    }
+    s.RegisterTable("eq_a", TwoIntTable("k", "v", ak, av));
+    s.RegisterTable("eq_b", TwoIntTable("k", "v", bk, bv));
+    s.RegisterTable("eq_c", TwoIntTable("k", "v", ck, cv));
+
+    auto q = s.Sql(
+        "SELECT SUM(eq_a.v + eq_c.v + eq_b.v) "
+        "FROM eq_a, eq_b, eq_c WHERE eq_a.k = eq_b.k AND eq_b.k = eq_c.k");
+    CHECK(q.Explain().find("cross join") == std::string::npos);
+    auto [tbl, prof] = run_profiled(q);
+    CHECK(IntValues(tbl, 0) == (std::vector<std::optional<int64_t>>{expected}));
+    CHECK(max_join_build_rows(prof) <= 10);
+
+    // Intra-leaf multi-column equivalence class: a.x = b.k AND b.k = a.y MUST NOT drop a.x = a.y!
+    s.RegisterTable("same_leaf_a", TwoIntTable("x", "y", {1, 2, 3}, {1, 99, 3}));
+    s.RegisterTable("same_leaf_b", IntTable("k", {1, 2, 3}));
+    auto same_res = s.Sql(
+        "SELECT same_leaf_a.x FROM same_leaf_a, same_leaf_b "
+        "WHERE same_leaf_a.x = same_leaf_b.k AND same_leaf_b.k = same_leaf_a.y "
+        "ORDER BY same_leaf_a.x").Collect();
+    CHECK(IntValues(same_res, 0) == (std::vector<std::optional<int64_t>>{1, 3}));
+  }
+
+  // 3. Six-table snowflake in worst-case FROM order (TPC-H Q05 shape):
+  //    DPccp must keep lineitem (1200 rows) on probe side and build small dimension subtrees.
+  {
+    std::vector<std::optional<int64_t>> rk{1, 2}, nk, nrk, sk, snk, ck, cnk, ok, ock, oyr, lk, lok, lsk, lamt;
+    for (int64_t n = 1; n <= 10; ++n) { nk.push_back(n); nrk.push_back((n <= 5) ? 1 : 2); }
+    for (int64_t i = 1; i <= 40; ++i) { sk.push_back(i); snk.push_back(((i - 1) % 10) + 1); }
+    for (int64_t i = 1; i <= 100; ++i) { ck.push_back(i); cnk.push_back(((i - 1) % 10) + 1); }
+    for (int64_t i = 1; i <= 300; ++i) {
+      ok.push_back(i);
+      ock.push_back(((i - 1) % 100) + 1);
+      oyr.push_back(1992 + (i % 5));
+    }
+    int64_t expected = 0;
+    for (int64_t i = 1; i <= 1200; ++i) {
+      int64_t o = ((i - 1) % 300) + 1;
+      int64_t sup = ((i / 10) % 40) + 1;
+      int64_t amt = i;
+      lk.push_back(i); lok.push_back(o); lsk.push_back(sup); lamt.push_back(amt);
+      int64_t cust = ((o - 1) % 100) + 1;
+      int64_t cn = ((cust - 1) % 10) + 1;
+      int64_t sn = ((sup - 1) % 10) + 1;
+      int64_t yr = 1992 + (o % 5);
+      if (cn == sn && cn <= 5 && yr == 1994) expected += amt;
+    }
+    CHECK(expected > 0);
+    s.RegisterTable("sf_r", IntTable("rk", rk));
+    s.RegisterTable("sf_n", TwoIntTable("nk", "rk", nk, nrk));
+    s.RegisterTable("sf_s", TwoIntTable("sk", "nk", sk, snk));
+    s.RegisterTable("sf_c", TwoIntTable("ck", "nk", ck, cnk));
+    s.RegisterTable("sf_o", make_multi({"ok", "ck", "yr"}, {ok, ock, oyr}));
+    s.RegisterTable("sf_l", make_multi({"lk", "ok", "sk", "amt"}, {lk, lok, lsk, lamt}));
+
+    auto q = s.Sql(
+        "SELECT SUM(l.amt) FROM sf_c c, sf_o o, sf_l l, sf_s s, sf_n n, sf_r r "
+        "WHERE c.ck = o.ck AND l.ok = o.ok AND l.sk = s.sk "
+        "AND c.nk = s.nk AND s.nk = n.nk AND n.rk = r.rk "
+        "AND r.rk = 1 AND o.yr = 1994");
+    CHECK(q.Explain().find("cross join") == std::string::npos);
+    auto [tbl, prof] = run_profiled(q);
+    CHECK(IntValues(tbl, 0) == (std::vector<std::optional<int64_t>>{expected}));
+    // Never build sf_l (1200 rows) or unfiltered sf_o (300 rows).
+    CHECK(max_join_build_rows(prof) <= 100);
+  }
+
+  // 4. Semi / Anti build-side flipping (EXISTS, NOT EXISTS, IN, NOT IN, throwing residual guard).
+  {
+    std::vector<std::optional<int64_t>> big_k, big_v;
+    for (int64_t i = 0; i < 600; ++i) { big_k.push_back((i % 30) + 1); big_v.push_back(i); }
+    s.RegisterTable("sm", TwoIntTable("k", "v", {1, 2, 31, 32, 3}, {10, 20, 310, 320, 30}));
+    s.RegisterTable("bg", TwoIntTable("k", "v", big_k, big_v));
+
+    auto q_ex = s.Sql("SELECT sm.k FROM sm WHERE EXISTS (SELECT 1 FROM bg WHERE bg.k = sm.k) ORDER BY sm.k");
+    CHECK(q_ex.Explain().find("right semi join") != std::string::npos);
+    CHECK(IntValues(q_ex.Collect(), 0) == (std::vector<std::optional<int64_t>>{1, 2, 3}));
+
+    auto q_nex = s.Sql("SELECT sm.k FROM sm WHERE NOT EXISTS (SELECT 1 FROM bg WHERE bg.k = sm.k) ORDER BY sm.k");
+    CHECK(q_nex.Explain().find("right anti join") != std::string::npos);
+    CHECK(IntValues(q_nex.Collect(), 0) == (std::vector<std::optional<int64_t>>{31, 32}));
+
+    // Reversed sizes: big outer, small inner -> stays LeftSemi (does NOT flip).
+    auto q_rev = s.Sql("SELECT COUNT(*) FROM bg WHERE EXISTS (SELECT 1 FROM sm WHERE sm.k = bg.k)");
+    CHECK(q_rev.Explain().find("right semi join") == std::string::npos);
+    CHECK(q_rev.Explain().find("semi join") != std::string::npos);
+    CHECK(IntValues(q_rev.Collect(), 0) == (std::vector<std::optional<int64_t>>{60}));
+
+    // Uncorrelated IN / NOT IN (including NULL 3VL check) flip to RightSemi / RightAnti.
+    auto q_in = s.Sql("SELECT sm.k FROM sm WHERE sm.k IN (SELECT bg.k FROM bg) ORDER BY sm.k");
+    CHECK(q_in.Explain().find("right semi join") != std::string::npos);
+    CHECK(IntValues(q_in.Collect(), 0) == (std::vector<std::optional<int64_t>>{1, 2, 3}));
+
+    auto q_nin = s.Sql("SELECT sm.k FROM sm WHERE sm.k NOT IN (SELECT bg.k FROM bg) ORDER BY sm.k");
+    CHECK(q_nin.Explain().find("right anti join") != std::string::npos);
+    CHECK(IntValues(q_nin.Collect(), 0) == (std::vector<std::optional<int64_t>>{31, 32}));
+
+    // NOT IN with NULL in right side must return empty under 3VL even after flipping.
+    big_k.push_back(std::nullopt);
+    big_v.push_back(999);
+    s.RegisterTable("bg_null", TwoIntTable("k", "v", big_k, big_v));
+    auto q_nin_null = s.Sql("SELECT sm.k FROM sm WHERE sm.k NOT IN (SELECT bg_null.k FROM bg_null)");
+    CHECK(q_nin_null.Explain().find("right anti join") != std::string::npos);
+    CHECK(q_nin_null.Collect().num_rows() == 0);
+
+    // Throwing residual in EXISTS must NOT flip to RightSemi (use integer % which throws on 0).
+    s.RegisterTable("sm_zero", TwoIntTable("k", "v", {1, 2, 99}, {10, 20, 0}));
+    auto q_throw_ex = s.Sql(
+        "SELECT sm_zero.k FROM sm_zero WHERE EXISTS (SELECT 1 FROM bg WHERE bg.k = sm_zero.k AND 100 % sm_zero.v = 0) "
+        "ORDER BY sm_zero.k");
+    CHECK(q_throw_ex.Explain().find("right semi join") == std::string::npos);
+    CHECK(IntValues(q_throw_ex.Collect(), 0) == (std::vector<std::optional<int64_t>>{1, 2}));
+
+    // Flipped RightSemi / RightAnti with NULL keys and duplicate build keys.
+    s.RegisterTable("sm_dup", TwoIntTable("k", "v", {1, 1, std::nullopt, 31, 31}, {10, 11, 12, 310, 311}));
+    auto q_ex_dup = s.Sql("SELECT sm_dup.v FROM sm_dup WHERE EXISTS (SELECT 1 FROM bg WHERE bg.k = sm_dup.k) ORDER BY sm_dup.v");
+    CHECK(q_ex_dup.Explain().find("right semi join") != std::string::npos);
+    CHECK(IntValues(q_ex_dup.Collect(), 0) == (std::vector<std::optional<int64_t>>{10, 11}));
+    auto q_nex_dup = s.Sql("SELECT sm_dup.v FROM sm_dup WHERE NOT EXISTS (SELECT 1 FROM bg WHERE bg.k = sm_dup.k) ORDER BY sm_dup.v");
+    CHECK(q_nex_dup.Explain().find("right anti join") != std::string::npos);
+    CHECK(IntValues(q_nex_dup.Collect(), 0) == (std::vector<std::optional<int64_t>>{12, 310, 311}));
+  }
+
+  // 5. Outer join build-side flipping (LEFT <-> RIGHT, USING, FULL, NULL/dup build keys, throwing ON guard).
+  {
+    std::vector<std::optional<int64_t>> big_k, big_v;
+    for (int64_t i = 0; i < 500; ++i) { big_k.push_back((i % 20) + 1); big_v.push_back(i + 1); }
+    s.RegisterTable("osmall", TwoIntTable("k", "sv", {1, 2, 99}, {10, 20, 990}));
+    s.RegisterTable("obig", TwoIntTable("k", "bv", big_k, big_v));
+
+    auto q_lj = s.Sql(
+        "SELECT osmall.k, osmall.sv, COUNT(obig.bv) AS cnt "
+        "FROM osmall LEFT JOIN obig ON osmall.k = obig.k "
+        "GROUP BY osmall.k, osmall.sv ORDER BY osmall.k");
+    CHECK(q_lj.Explain().find("right join") != std::string::npos);
+    auto lj_res = q_lj.Collect();
+    CHECK(IntValues(lj_res, 0) == (std::vector<std::optional<int64_t>>{1, 2, 99}));
+    CHECK(IntValues(lj_res, 1) == (std::vector<std::optional<int64_t>>{10, 20, 990}));
+    CHECK(IntValues(lj_res, 2) == (std::vector<std::optional<int64_t>>{25, 25, 0}));
+
+    // Flipped LEFT JOIN with NULL keys and duplicate build keys preserves every unmatched/NULL row.
+    s.RegisterTable("osmall_nd", TwoIntTable("k", "sv", {1, 1, std::nullopt, 99}, {10, 11, 12, 990}));
+    auto q_lj_nd = s.Sql(
+        "SELECT osmall_nd.sv, COUNT(obig.bv) AS cnt "
+        "FROM osmall_nd LEFT JOIN obig ON osmall_nd.k = obig.k "
+        "GROUP BY osmall_nd.sv ORDER BY osmall_nd.sv");
+    CHECK(q_lj_nd.Explain().find("right join") != std::string::npos);
+    auto lj_nd = q_lj_nd.Collect();
+    CHECK(IntValues(lj_nd, 0) == (std::vector<std::optional<int64_t>>{10, 11, 12, 990}));
+    CHECK(IntValues(lj_nd, 1) == (std::vector<std::optional<int64_t>>{25, 25, 0, 0}));
+
+    // Large LEFT JOIN small stays left join.
+    auto q_lj_big = s.Sql("SELECT COUNT(*) FROM obig LEFT JOIN osmall ON obig.k = osmall.k");
+    CHECK(q_lj_big.Explain().find("left join") != std::string::npos);
+    CHECK(IntValues(q_lj_big.Collect(), 0) == (std::vector<std::optional<int64_t>>{500}));
+
+    // Small RIGHT JOIN big flips to left join.
+    auto q_rj = s.Sql("SELECT COUNT(*), COUNT(osmall.sv) FROM osmall RIGHT JOIN obig ON osmall.k = obig.k");
+    CHECK(q_rj.Explain().find("left join") != std::string::npos);
+    auto rj_res = q_rj.Collect();
+    CHECK(IntValues(rj_res, 0) == (std::vector<std::optional<int64_t>>{500}));
+    CHECK(IntValues(rj_res, 1) == (std::vector<std::optional<int64_t>>{50}));
+
+    // Small LEFT JOIN big USING (k) flips to right join and preserves coalesced schema order.
+    auto q_using = s.Sql("SELECT k, sv FROM osmall LEFT JOIN obig USING (k) WHERE k = 99");
+    CHECK(q_using.Explain().find("right join") != std::string::npos);
+    auto u_res = q_using.Collect();
+    CHECK(IntValues(u_res, 0) == (std::vector<std::optional<int64_t>>{99}));
+    CHECK(IntValues(u_res, 1) == (std::vector<std::optional<int64_t>>{990}));
+
+    // Small FULL JOIN big builds small side (3 rows), not big (500 rows).
+    auto q_fj = s.Sql("SELECT COUNT(*), COUNT(osmall.sv), COUNT(obig.bv) FROM osmall FULL JOIN obig ON osmall.k = obig.k");
+    auto [fj_tbl, fj_prof] = run_profiled(q_fj);
+    CHECK(IntValues(fj_tbl, 0) == (std::vector<std::optional<int64_t>>{501}));
+    CHECK(IntValues(fj_tbl, 1) == (std::vector<std::optional<int64_t>>{51}));
+    CHECK(IntValues(fj_tbl, 2) == (std::vector<std::optional<int64_t>>{500}));
+    CHECK(max_join_build_rows(fj_prof) == 3);
+
+    // Throwing ON residual (integer % on unmatched row with sv = 0) prevents flipping and does not crash.
+    s.RegisterTable("osmall_zero", TwoIntTable("k", "sv", {1, 2, 99}, {10, 20, 0}));
+    auto q_lj_throw = s.Sql(
+        "SELECT osmall_zero.k FROM osmall_zero LEFT JOIN obig "
+        "ON osmall_zero.k = obig.k AND 100 % osmall_zero.sv = 0 "
+        "WHERE osmall_zero.k = 99");
+    CHECK(q_lj_throw.Explain().find("left join") != std::string::npos);
+    CHECK(IntValues(q_lj_throw.Collect(), 0) == (std::vector<std::optional<int64_t>>{99}));
+  }
+
+  // 6. Correlated scalar aggregate subquery (Q02/Q17 shape) flips build side to smaller outer.
+  {
+    std::vector<std::optional<int64_t>> big_k, big_v;
+    for (int64_t i = 1; i <= 500; ++i) { big_k.push_back(i); big_v.push_back(i * 10); }
+    s.RegisterTable("sc_sm", TwoIntTable("k", "v", {2, 5, 10}, {20, 99, 100}));
+    s.RegisterTable("sc_bg", TwoIntTable("k", "v", big_k, big_v));
+
+    auto q = s.Sql(
+        "SELECT sc_sm.k FROM sc_sm "
+        "WHERE sc_sm.v = (SELECT MIN(sc_bg.v) FROM sc_bg WHERE sc_bg.k = sc_sm.k) ORDER BY sc_sm.k");
+    auto [tbl, prof] = run_profiled(q);
+    CHECK(IntValues(tbl, 0) == (std::vector<std::optional<int64_t>>{2, 10}));
+    CHECK(max_join_build_rows(prof) == 3);
+  }
+
+  // 7. Uncorrelated single-leaf IN pushdown before join ordering (Q18 pattern).
+  {
+    std::vector<std::optional<int64_t>> ck, ok, ock, lok, lv;
+    for (int64_t i = 1; i <= 20; ++i) ck.push_back(i);
+    for (int64_t i = 1; i <= 400; ++i) { ok.push_back(i); ock.push_back(((i - 1) % 20) + 1); }
+    int64_t expected = 0;
+    for (int64_t i = 1; i <= 1200; ++i) {
+      int64_t o = ((i - 1) % 400) + 1;
+      lok.push_back(o);
+      lv.push_back(i);
+      if (o == 7 || o == 42 || o == 399) expected += i;
+    }
+    s.RegisterTable("q18_c", IntTable("ck", ck));
+    s.RegisterTable("q18_o", TwoIntTable("ok", "ck", ok, ock));
+    s.RegisterTable("q18_l", TwoIntTable("ok", "v", lok, lv));
+    s.RegisterTable("q18_tiny", IntTable("ok", {7, 42, 399}));
+
+    auto q = s.Sql(
+        "SELECT SUM(l.v) FROM q18_c c, q18_o o, q18_l l "
+        "WHERE o.ok IN (SELECT ok FROM q18_tiny) AND c.ck = o.ck AND o.ok = l.ok");
+    auto [tbl, prof] = run_profiled(q);
+    CHECK(IntValues(tbl, 0) == (std::vector<std::optional<int64_t>>{expected}));
+    // q18_o is filtered to 3 rows BEFORE joining with q18_c (20) and q18_l (1200).
+    CHECK(max_join_build_rows(prof) <= 20);
+
+    // Correlated IN referencing ANOTHER leaf in the same FROM clause must NOT be mis-pushed.
+    s.RegisterTable("corr_a", TwoIntTable("k", "x", {1, 2, 3}, {10, 20, 30}));
+    s.RegisterTable("corr_b", TwoIntTable("k", "y", {1, 2, 3}, {100, 200, 300}));
+    s.RegisterTable("corr_t", TwoIntTable("x", "y", {10, 20, 30}, {100, 999, 300}));
+    auto corr_res = s.Sql(
+        "SELECT corr_a.k FROM corr_a, corr_b "
+        "WHERE corr_a.k = corr_b.k AND corr_a.x IN (SELECT corr_t.x FROM corr_t WHERE corr_t.y = corr_b.y) "
+        "ORDER BY corr_a.k").Collect();
+    CHECK(IntValues(corr_res, 0) == (std::vector<std::optional<int64_t>>{1, 3}));
+  }
+
+  // 8. Per-leaf OR factor extraction (Q19/Q07 pattern) + throwing OR arm safety.
+  {
+    std::vector<std::optional<int64_t>> ak, ax, ay, bk, bz;
+    for (int64_t i = 1; i <= 50; ++i) {
+      ak.push_back(i);
+      ax.push_back(i % 2);
+      ay.push_back(i);
+    }
+    for (int64_t i = 1; i <= 400; ++i) {
+      bk.push_back(((i - 1) % 50) + 1);
+      bz.push_back(i % 40);
+    }
+    s.RegisterTable("or_a", make_multi({"k", "x", "y"}, {ak, ax, ay}));
+    s.RegisterTable("or_b", TwoIntTable("k", "z", bk, bz));
+
+    // Common single-leaf conjunct `or_a.x = 1` + per-arm predicates on both leaves.
+    auto q_or = s.Sql(
+        "SELECT or_a.k, or_b.z FROM or_a, or_b WHERE "
+        "(or_a.k = or_b.k AND or_a.x = 1 AND or_a.y = 3 AND or_b.z = 3) OR "
+        "(or_a.k = or_b.k AND or_a.x = 1 AND or_a.y = 5 AND or_b.z = 5) "
+        "ORDER BY or_a.k, or_b.z");
+    const std::string plan = q_or.Explain();
+    CHECK(plan.find("cross join") == std::string::npos);
+    // Both leaf scans must receive pushed filters before the inner join.
+    size_t first_filter = plan.find("-> filter");
+    size_t second_filter = first_filter == std::string::npos ? std::string::npos : plan.find("-> filter", first_filter + 1);
+    CHECK(first_filter != std::string::npos && second_filter != std::string::npos);
+    auto [or_tbl, or_prof] = run_profiled(q_or);
+    // k=3 appears at i=3,53,103,153,203,253,303,353 -> i%40 = 3,13,23,33,3,13,23,33 (two z=3 matches).
+    // k=5 appears at i=5,55,105,155,205,255,305,355 -> i%40 = 5,15,25,35,5,15,25,35 (two z=5 matches).
+    CHECK(IntValues(or_tbl, 0) == (std::vector<std::optional<int64_t>>{3, 3, 5, 5}));
+    CHECK(IntValues(or_tbl, 1) == (std::vector<std::optional<int64_t>>{3, 3, 5, 5}));
+    // Pushed leaf filter on or_a drops 50 rows down to 2 rows before join build.
+    CHECK(max_join_build_rows(or_prof) == 2);
+
+    // Throwing OR arm (integer % throws on zero):
+    // 1. Must NOT extract onto leaf th_a and fail prematurely on unmatched key k=1.
+    s.RegisterTable("th_a", TwoIntTable("k", "z", {1, 2}, {0, 1}));
+    s.RegisterTable("th_b", TwoIntTable("k", "flag", {2}, {1}));
+    auto th_res = s.Sql(
+        "SELECT th_a.k FROM th_a, th_b WHERE "
+        "(th_a.k = th_b.k AND th_b.flag = 99 AND 10 % th_a.z = 1) OR "
+        "(th_a.k = th_b.k AND th_b.flag = 1 AND th_a.z = 1)").Collect();
+    CHECK(IntValues(th_res, 0) == (std::vector<std::optional<int64_t>>{2}));
+
+    // 2. Must NOT suppress a modulo-by-zero error on a matching join pair (k=1) by
+    //    discarding it via an extracted leaf filter on th_b2.flag.
+    s.RegisterTable("th_a2", TwoIntTable("k", "z", {1}, {0}));
+    s.RegisterTable("th_b2", TwoIntTable("k", "flag", {1}, {0}));
+    ExpectThrows([&] {
+      (void)s.Sql(
+          "SELECT th_a2.k FROM th_a2, th_b2 WHERE "
+          "(th_a2.k = th_b2.k AND 10 % th_a2.z = 1 AND th_b2.flag = 99) OR "
+          "(th_a2.k = th_b2.k AND th_b2.flag = 1 AND th_a2.z = 1)").Collect();
+    }, ErrorCode::Invalid);
+
+    // Checked join key must preserve FROM-clause join order so row k=2 (z=0) is
+    // discarded by a.k = b.k before 10 % a.z = c.k executes.
+    s.RegisterTable("chk_a", TwoIntTable("k", "z", {1, 2}, {1, 0}));
+    s.RegisterTable("chk_b", IntTable("k", {1, 1, 1}));
+    s.RegisterTable("chk_c", IntTable("k", {0}));
+    auto chk_res = s.Sql(
+        "SELECT COUNT(*) FROM chk_a a, chk_b b, chk_c c "
+        "WHERE a.k = b.k AND 10 % a.z = c.k").Collect();
+    CHECK(IntValues(chk_res, 0) == (std::vector<std::optional<int64_t>>{3}));
+
+    // Duplicate join-key deduplication: real a.k = b.k in EC plus same key in OR must
+    // emit only one join key pair (two __jk columns total, one per side).
+    auto dup_q = s.Sql(
+        "SELECT or_a.k FROM or_a, or_b WHERE or_a.k = or_b.k AND "
+        "((or_a.k = or_b.k AND or_a.y = 3) OR (or_a.k = or_b.k AND or_b.z = 5))");
+    const std::string dup_plan = dup_q.Explain();
+    size_t jk_count = 0;
+    for (size_t pos = 0; (pos = dup_plan.find("__jk", pos)) != std::string::npos; pos += 4) ++jk_count;
+    CHECK(jk_count == 2);
+  }
+
+  // 9. Graph shapes: 4-cycle, disconnected components, and 14-table greedy fallback (N > 12).
+  {
+    s.RegisterTable("c0", IntTable("k", {1, 2, 3}));
+    s.RegisterTable("c1", IntTable("k", {2, 3, 4}));
+    s.RegisterTable("c2", IntTable("k", {2, 3, 5}));
+    s.RegisterTable("c3", IntTable("k", {3, 4, 5}));
+    auto cyc = s.Sql(
+        "SELECT c0.k FROM c0, c1, c2, c3 "
+        "WHERE c0.k = c1.k AND c1.k = c2.k AND c2.k = c3.k AND c3.k = c0.k").Collect();
+    CHECK(IntValues(cyc, 0) == (std::vector<std::optional<int64_t>>{3}));
+
+    // Disconnected components: (c0 = c1) CROSS (c2 = c3).
+    auto disc = s.Sql(
+        "SELECT c0.k, c2.k FROM c0, c1, c2, c3 "
+        "WHERE c0.k = c1.k AND c2.k = c3.k ORDER BY c0.k, c2.k").Collect();
+    CHECK(IntValues(disc, 0) == (std::vector<std::optional<int64_t>>{2, 2, 3, 3}));
+    CHECK(IntValues(disc, 1) == (std::vector<std::optional<int64_t>>{3, 5, 3, 5}));
+
+    // 14-table chain exercises greedy fallback (N > 12).
+    for (int i = 0; i < 14; ++i) {
+      std::vector<std::optional<int64_t>> vals;
+      for (int64_t v = 1; v <= (i == 7 ? 50 : 5); ++v) vals.push_back(v);
+      s.RegisterTable("g" + std::to_string(i), IntTable("k", vals));
+    }
+    std::string sql14 = "SELECT g0.k FROM g0";
+    for (int i = 1; i < 14; ++i) sql14 += ", g" + std::to_string(i);
+    sql14 += " WHERE g0.k = g1.k";
+    for (int i = 1; i < 13; ++i) sql14 += " AND g" + std::to_string(i) + ".k = g" + std::to_string(i + 1) + ".k";
+    sql14 += " ORDER BY g0.k";
+    auto q14 = s.Sql(sql14);
+    CHECK(q14.Explain().find("cross join") == std::string::npos);
+    auto [res14, prof14] = run_profiled(q14);
+    CHECK(IntValues(res14, 0) == (std::vector<std::optional<int64_t>>{1, 2, 3, 4, 5}));
+    // Greedy fallback keeps the 50-row table g7 on probe and builds only 5-row tables.
+    CHECK(max_join_build_rows(prof14) <= 5);
+
+    // 14 disconnected tables exercise the unconnected greedy fallback path without crashing.
+    for (int i = 0; i < 14; ++i) {
+      s.RegisterTable("u" + std::to_string(i), IntTable("k", {1}));
+    }
+    std::string sql_u14 = "SELECT u0.k FROM u0";
+    for (int i = 1; i < 14; ++i) sql_u14 += ", u" + std::to_string(i);
+    CHECK(IntValues(s.Sql(sql_u14).Collect(), 0) == (std::vector<std::optional<int64_t>>{1}));
+  }
+
+  // 10. Parameterized queries (ADBC InferParameterTypes + bound PlanStatement) with
+  //     OR factor extraction and outer/semi join flipping.
+  {
+    auto stmt_or = sql::ParseStatement(
+        "SELECT or_a.k FROM or_a, or_b WHERE "
+        "(or_a.k = or_b.k AND or_a.x = $1 AND or_a.y = 3 AND or_b.z = 3) OR "
+        "(or_a.k = or_b.k AND or_a.x = $1 AND or_a.y = 5 AND or_b.z = 5) "
+        "ORDER BY or_a.k");
+    auto inf_or = sql::InferParameterTypes(s, stmt_or);
+    CHECK(inf_or.size() == 1 && inf_or[0] == Type::Int64);
+    sql::BoundParam p1{.type = Type::Int64, .is_null = false, .int_val = 1};
+    auto res_or = sql::PlanStatement(s, stmt_or, {}, {p1}).Collect();
+    CHECK(IntValues(res_or, 0) == (std::vector<std::optional<int64_t>>{3, 3, 5, 5}));
+
+    auto stmt_lj = sql::ParseStatement(
+        "SELECT COUNT(*) FROM osmall LEFT JOIN obig ON osmall.k = obig.k AND obig.bv > $1");
+    auto inf_lj = sql::InferParameterTypes(s, stmt_lj);
+    CHECK(inf_lj.size() == 1 && inf_lj[0] == Type::Int64);
+    sql::BoundParam p0{.type = Type::Int64, .is_null = false, .int_val = 0};
+    auto q_lj = sql::PlanStatement(s, stmt_lj, {}, {p0});
+    CHECK(q_lj.Explain().find("right join") != std::string::npos);
+    CHECK(IntValues(q_lj.Collect(), 0) == (std::vector<std::optional<int64_t>>{51}));
+  }
+
+  // 11. Adversarial regression guards:
+  //     (a) Extracted OR filter must NOT suppress an error in a separate join condition.
+  //     (b) Selective IN after EXISTS must NOT jump ahead and hide an EXISTS error.
+  //     (c) Disconnected 3-way cross join (500 x 30 x 30) must stream 500 and build 30, not 900.
+  //     (d) 28-level diamond CTE chain must plan in linear time via cardinality memoization.
+  {
+    s.RegisterTable("sep_a", make_multi({"k", "x", "flag"}, {{1}, {0}, {99}}));
+    s.RegisterTable("sep_b", TwoIntTable("k", "y", {1}, {0}));
+    ExpectThrows([&] {
+      (void)s.Sql(
+          "SELECT sep_a.k FROM sep_a, sep_b "
+          "WHERE sep_a.k = sep_b.k AND 10 % sep_a.x = sep_b.y "
+          "AND ((sep_a.k = sep_b.k AND sep_a.flag = 1) OR (sep_a.k = sep_b.k AND sep_a.flag = 2))")
+          .Collect();
+    }, ErrorCode::Invalid);
+
+    s.RegisterTable("seq_a", TwoIntTable("k", "x", {1, 2}, {0, 1}));
+    s.RegisterTable("seq_b", IntTable("k", {1, 2}));
+    s.RegisterTable("seq_c", IntTable("k", {1, 2}));
+    s.RegisterTable("seq_tiny", IntTable("k", {2}));
+    ExpectThrows([&] {
+      (void)s.Sql(
+          "SELECT seq_a.k FROM seq_a, seq_b WHERE seq_a.k = seq_b.k "
+          "AND EXISTS (SELECT 1 FROM seq_c WHERE seq_c.k = seq_a.k AND 10 % seq_a.x = 1) "
+          "AND seq_a.k IN (SELECT k FROM seq_tiny)")
+          .Collect();
+    }, ErrorCode::Invalid);
+
+    std::vector<std::optional<int64_t>> x_big, x_m1, x_m2;
+    for (int64_t i = 0; i < 500; ++i) x_big.push_back(i);
+    for (int64_t i = 0; i < 30; ++i) { x_m1.push_back(i); x_m2.push_back(i); }
+    s.RegisterTable("x_big", IntTable("k", x_big));
+    s.RegisterTable("x_m1", IntTable("k", x_m1));
+    s.RegisterTable("x_m2", IntTable("k", x_m2));
+    auto xq = s.Sql("SELECT x_big.k, x_m1.k, x_m2.k FROM x_m1, x_big, x_m2 LIMIT 1");
+    auto [xtbl, xprof] = run_profiled(xq);
+    CHECK(xtbl.num_rows() == 1);
+    CHECK(max_join_build_rows(xprof) <= 30);
+
+    std::string dag_sql = "WITH c0 AS (SELECT 1 AS k)";
+    for (int i = 1; i <= 28; ++i) {
+      dag_sql += ", c" + std::to_string(i) + " AS (SELECT a.k FROM c" + std::to_string(i - 1) +
+                 " a JOIN c" + std::to_string(i - 1) + " b ON a.k = b.k GROUP BY a.k)";
+    }
+    dag_sql += " SELECT k FROM c28";
+    CHECK(IntValues(s.Sql(dag_sql).Collect(), 0) == (std::vector<std::optional<int64_t>>{1}));
+
+    // (e) Ordinary NOT BETWEEN with a single NULL bound simplifies under 3VL (`k > hi` or `k < lo`),
+    //     yielding a nonzero estimate that flips LEFT JOIN to Right join building the small outer,
+    //     while NOT BETWEEN SYMMETRIC NULL AND hi stays always UNKNOWN (0 rows).
+    std::vector<std::optional<int64_t>> bn_big_k;
+    for (int64_t i = 11; i <= 510; ++i) bn_big_k.push_back(i);
+    s.RegisterTable("bn_sm", IntTable("k", {11, 12, 999}));
+    s.RegisterTable("bn_big", IntTable("k", bn_big_k));
+    auto q_not_bet_lo = s.Sql(
+        "SELECT COUNT(*), COUNT(bn_big.k) FROM bn_sm LEFT JOIN bn_big "
+        "ON bn_sm.k = bn_big.k AND bn_big.k NOT BETWEEN NULL AND 10");
+    CHECK(q_not_bet_lo.Explain().find("right join") != std::string::npos);
+    auto [nb_tbl, nb_prof] = run_profiled(q_not_bet_lo);
+    CHECK(IntValues(nb_tbl, 0) == (std::vector<std::optional<int64_t>>{3}));
+    CHECK(IntValues(nb_tbl, 1) == (std::vector<std::optional<int64_t>>{2}));
+    CHECK(max_join_build_rows(nb_prof) == 3);
+
+    auto q_not_bet_hi = s.Sql(
+        "SELECT COUNT(*), COUNT(bn_big.k) FROM bn_sm LEFT JOIN bn_big "
+        "ON bn_sm.k = bn_big.k AND bn_big.k NOT BETWEEN 1000 AND NULL");
+    CHECK(q_not_bet_hi.Explain().find("right join") != std::string::npos);
+    auto [nbh_tbl, nbh_prof] = run_profiled(q_not_bet_hi);
+    CHECK(IntValues(nbh_tbl, 0) == (std::vector<std::optional<int64_t>>{3}));
+    CHECK(IntValues(nbh_tbl, 1) == (std::vector<std::optional<int64_t>>{2}));
+    CHECK(max_join_build_rows(nbh_prof) == 3);
+
+    auto q_sym_bet = s.Sql(
+        "SELECT COUNT(*), COUNT(bn_big.k) FROM bn_sm LEFT JOIN bn_big "
+        "ON bn_sm.k = bn_big.k AND bn_big.k NOT BETWEEN SYMMETRIC NULL AND 10");
+    CHECK(q_sym_bet.Explain().find("left join") != std::string::npos);
+    auto [sb_tbl, sb_prof] = run_profiled(q_sym_bet);
+    CHECK(IntValues(sb_tbl, 0) == (std::vector<std::optional<int64_t>>{3}));
+    CHECK(IntValues(sb_tbl, 1) == (std::vector<std::optional<int64_t>>{0}));
+    CHECK(max_join_build_rows(sb_prof) == 0);
+
+    // (f) Split multi-table hyperedge equality `(a.k = b.k) = c.flag` must cross-join (a, b) first
+    //     and hash-join against huge `c` instead of starting a cross join from `c`.
+    std::vector<std::optional<int64_t>> ha_k(10, 1), hb_k(10, 1), hc_k(2000, 0);
+    hc_k[0] = 1;
+    hc_k[1] = 1;
+    hc_k[2] = 1;
+    s.RegisterTable("he_a", IntTable("k", ha_k));
+    s.RegisterTable("he_b", IntTable("k", hb_k));
+    s.RegisterTable("he_c", IntTable("k", hc_k));
+    auto q_he = s.Sql(
+        "SELECT COUNT(*) FROM he_a a, he_b b, he_c c WHERE (a.k = b.k) = (c.k = 1)");
+    CHECK(q_he.Explain().find("inner join") != std::string::npos);
+    auto [he_tbl, he_prof] = run_profiled(q_he);
+    CHECK(IntValues(he_tbl, 0) == (std::vector<std::optional<int64_t>>{300}));
+    CHECK(max_join_build_rows(he_prof) <= 100);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1584,6 +2141,7 @@ int main() {
   ReviewRegressionTests();
   ConstantFoldingAndDecimalLiteralTests();
   TopKUnselectedSortKeyTests();
+  JoinOrderingAndBuildFlipTests();
 #ifdef QUIXOTE_TEST_PARQUET
   ParquetSqlTests();
 #endif

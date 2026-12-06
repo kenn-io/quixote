@@ -10,6 +10,11 @@ published to PyPI.
 
 ## Unreleased
 
+- Added metadata-only cardinality estimation (using Parquet row-group bounds
+  and filter selectivity), DPccp cost-based join ordering with equality
+  equivalence classes, per-leaf `OR` filter extraction, selective single-leaf
+  `IN` subquery pushdown, and automatic build-side flipping for outer,
+  semi/anti, and correlated scalar joins in the SQL planner.
 - Added optional Vortex file read and write support (`QUIXOTE_BUILD_VORTEX=ON`),
   exposing C++ `ScanVortex`, `WriteVortex`, `EnableVortexSql`, and
   `RegisterVortex`, Python `Session.scan_vortex` and `Query.sink_vortex` /

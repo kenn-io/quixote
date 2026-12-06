@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include <set>
+#include <vector>
+
+#include "sql/planner_internal.h"
+
+namespace quixote::sql {
+
+// Conservative pure-AST check: true only when the expression cannot throw at runtime.
+bool IsNonThrowingExprAst(const ExprAst& ast);
+
+// Checks whether a bound boolean Expr is guaranteed non-throwing on `cols`.
+bool IsNonThrowingBound(const std::vector<ColumnRef>& cols, const Expr& expr);
+
+// Checks whether a bound scalar Expr (of any type) is guaranteed non-throwing on `cols`.
+bool IsNonThrowingScalarBound(const std::vector<ColumnRef>& cols, const Expr& expr);
+
+// Swap left/right join orientation while preserving query semantics.
+JoinType FlipJoinType(JoinType type);
+
+struct MultiLeafPred {
+  ExprAst ast;
+  std::set<size_t> deps;
+  bool synthetic_key_only = false;  // extracted from OR disjunction (must keep original OR too)
+  bool consumed = false;
+  std::set<size_t> lhs_deps;
+  std::set<size_t> rhs_deps;
+};
+
+// True if any non-synthetic multi-leaf predicate can throw (either syntactically
+// or via an implicit cast added during binding/unification).
+bool HasThrowingMultiLeafPred(PlannerState& st,
+                              const std::vector<MultiLeafPred>& multi,
+                              const std::vector<Relation>& leaves);
+
+struct OrLeafFilters {
+  std::vector<ExprAst> filters;
+};
+
+// Given a multi-leaf top-level OR disjunction, extract sound non-throwing single-leaf
+// filters (common conjuncts factored out + per-arm leaf disjunction) for each leaf.
+// The caller must keep the original OR predicate as a residual filter.
+std::vector<OrLeafFilters> ExtractOrLeafFilters(const ExprAst& or_pred,
+                                                const std::vector<Relation>& leaves);
+
+// Cost-based DPccp join ordering (N <= 12) with equivalence-class transitive closure
+// and greedy fallback (N > 12). When `preserve_from_order` is true (e.g. a multi-leaf
+// predicate can throw), keeps original FROM-clause connected left-deep order.
+Relation OrderAndExecuteInnerJoins(PlannerState& st,
+                                   std::vector<Relation> leaves,
+                                   std::vector<MultiLeafPred> multi,
+                                   std::vector<ExprAst>& leftover_preds,
+                                   bool preserve_from_order = false);
+
+}  // namespace quixote::sql

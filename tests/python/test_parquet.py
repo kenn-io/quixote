@@ -2087,3 +2087,261 @@ def test_top_down_column_pruning_through_joins_and_stages(tmp_path):
         with pytest.raises(ValueError):
             zero_tbl.select("k", (qe.lit(1) % qe.col("z")).alias("bad")).sort("k").select("k").collect()
         assert rt.stats()["working_live_bytes"] == 0
+
+
+def test_sql_cost_based_join_ordering_and_pruning(tmp_path):
+    """Metadata-driven SQL join ordering, semi/anti/outer flipping, and OR leaf pushdown over Parquet."""
+    n_fact = 16000
+    n_orders = 4000
+    n_part = 100
+    modes = ["AIR", "MAIL", "RAIL", "SHIP"]
+
+    fact_path = tmp_path / "fact.parquet"
+    orders_path = tmp_path / "orders.parquet"
+    part_path = tmp_path / "part.parquet"
+
+    # Sorted by ok (fact: 16 row groups of 1000; orders: 8 row groups of 500) so row-group pruning
+    # and runtime filters are directly observable in the query profile.
+    pq.write_table(
+        pa.table({
+            "ok": pa.array([i // 4 for i in range(n_fact)], pa.int64()),
+            "pk": pa.array([i % n_part for i in range(n_fact)], pa.int64()),
+            "qty": pa.array([(i % 50) + 1 for i in range(n_fact)], pa.int64()),
+            "mode": pa.array([modes[i % 4] for i in range(n_fact)], pa.string()),
+            "amt": pa.array([i + 1 for i in range(n_fact)], pa.int64()),
+        }),
+        fact_path,
+        row_group_size=1000,
+        compression="zstd",
+        write_statistics=True,
+    )
+    pq.write_table(
+        pa.table({
+            "ok": pa.array(range(n_orders), pa.int64()),
+            "odate": pa.array([10000 + i for i in range(n_orders)], pa.int64()),
+            "ck": pa.array([i % 200 for i in range(n_orders)], pa.int64()),
+        }),
+        orders_path,
+        row_group_size=500,
+        compression="zstd",
+        write_statistics=True,
+    )
+    # Include pk = n_part (absent from fact) so flipped LEFT JOIN tests real unmatched NULL rows.
+    n_part_rows = n_part + 1
+    pq.write_table(
+        pa.table({
+            "pk": pa.array(range(n_part_rows), pa.int64()),
+            "brand": pa.array([f"Brand#{i % 10}" for i in range(n_part_rows)], pa.string()),
+            "psize": pa.array([(i % 50) + 1 for i in range(n_part_rows)], pa.int64()),
+        }),
+        part_path,
+        row_group_size=50,
+        compression="zstd",
+        write_statistics=True,
+    )
+
+    with qe.Runtime(cpu_threads=2, io_threads=1, memory_limit=32 << 20) as rt, qe.Session(rt, query_memory_limit=16 << 20) as s:
+        s.register("fact", s.scan_parquet(fact_path))
+        s.register("orders", s.scan_parquet(orders_path))
+        s.register("part", s.scan_parquet(part_path))
+
+        # 1. Reverse-order 3-way Parquet join: fact (16k) must stay on probe side so runtime filters
+        #    prune fact's row groups (orders filtered to odate < 10200 -> ok in 0..199 -> only 1 of 16 fact groups!).
+        q1 = s.sql(
+            "SELECT SUM(f.amt) AS total "
+            "FROM part p, orders o, fact f "
+            "WHERE p.pk = f.pk AND o.ok = f.ok AND o.odate < 10200 AND p.psize = 5"
+        )
+        res1 = q1.collect(profile=True)
+        expected1 = sum(
+            i + 1
+            for i in range(n_fact)
+            if (i // 4) < 200 and ((i % n_part) % 50) + 1 == 5
+        )
+        assert pa.table(res1).to_pydict() == {"total": [expected1]}
+        prof1 = res1.profile.to_dict()
+        joins1 = [op for op in prof1["operators"] if op["name"] == "HashJoin"]
+        scans1 = [op for op in prof1["operators"] if op["name"] == "ParquetScan"]
+        assert max(op["build_rows"] for op in joins1) <= 200
+        assert any(op["row_groups_total"] == 16 and op["row_groups_pruned"] >= 10 for op in scans1), scans1
+
+        # 2. Correlated EXISTS and NOT EXISTS flip to RightSemi / RightAnti and prune fact row groups.
+        q_ex = s.sql(
+            "SELECT COUNT(*) AS cnt FROM orders o "
+            "WHERE o.odate < 10100 AND EXISTS (SELECT 1 FROM fact f WHERE f.ok = o.ok AND f.qty = 1)"
+        )
+        assert "right semi join" in q_ex.explain()
+        res_ex = q_ex.collect(profile=True)
+        expected_ex = sum(
+            1
+            for ok in range(100)
+            if any(((4 * ok + j) % 50) + 1 == 1 for j in range(4))
+        )
+        assert pa.table(res_ex).to_pydict() == {"cnt": [expected_ex]}
+        scans_ex = [op for op in res_ex.profile.to_dict()["operators"] if op["name"] == "ParquetScan"]
+        assert any(op["row_groups_total"] == 16 and op["row_groups_pruned"] >= 10 for op in scans_ex), scans_ex
+
+        q_nex = s.sql(
+            "SELECT COUNT(*) AS cnt FROM orders o "
+            "WHERE o.odate < 10100 AND NOT EXISTS (SELECT 1 FROM fact f WHERE f.ok = o.ok AND f.qty = 1)"
+        )
+        assert "right anti join" in q_nex.explain()
+        assert pa.table(q_nex.collect()).to_pydict() == {"cnt": [100 - expected_ex]}
+
+        # 3. Small LEFT JOIN large flips to Right join (builds 101-row part, probes fact),
+        #    and preserves genuine unmatched build row pk=100 with NULL f.amt.
+        q_lj = s.sql(
+            "SELECT COUNT(*) AS rows_out, COUNT(f.amt) AS matched "
+            "FROM part p LEFT JOIN fact f ON p.pk = f.pk AND f.ok < 50"
+        )
+        assert "right join" in q_lj.explain()
+        res_lj = q_lj.collect(profile=True)
+        matched_rows = sum(1 for i in range(n_fact) if (i // 4) < 50)
+        unmatched_parts = n_part_rows - len({i % n_part for i in range(n_fact) if (i // 4) < 50})
+        assert unmatched_parts == 1
+        assert pa.table(res_lj).to_pydict() == {
+            "rows_out": [matched_rows + unmatched_parts],
+            "matched": [matched_rows],
+        }
+        joins_lj = [op for op in res_lj.profile.to_dict()["operators"] if op["name"] == "HashJoin"]
+        assert max(op["build_rows"] for op in joins_lj) == n_part_rows
+        unmatched_row = pa.table(
+            s.sql("SELECT p.pk, f.amt FROM part p LEFT JOIN fact f ON p.pk = f.pk AND f.ok < 50 WHERE p.pk = 100").collect()
+        ).to_pydict()
+        assert unmatched_row == {"pk": [100], "amt": [None]}
+
+        # 4. Multi-table OR (Q19 pattern): extracts common & per-arm filters onto both Parquet scans.
+        #    Use Brand#0 and Brand#2 so both arms match even `i` values (where mode == 'AIR').
+        q_or = s.sql(
+            "SELECT SUM(f.amt) AS total FROM part p, fact f WHERE "
+            "(p.pk = f.pk AND p.brand = 'Brand#0' AND p.psize <= 5 AND f.mode = 'AIR' AND f.ok < 200) OR "
+            "(p.pk = f.pk AND p.brand = 'Brand#2' AND p.psize <= 5 AND f.mode = 'AIR' AND f.ok >= 3800)"
+        )
+        assert "cross join" not in q_or.explain()
+        res_or = q_or.collect(profile=True)
+        arm0 = sum(
+            i + 1
+            for i in range(n_fact)
+            if modes[i % 4] == "AIR" and (i % n_part) % 10 == 0 and ((i % n_part) % 50) + 1 <= 5 and (i // 4) < 200
+        )
+        arm1 = sum(
+            i + 1
+            for i in range(n_fact)
+            if modes[i % 4] == "AIR" and (i % n_part) % 10 == 2 and ((i % n_part) % 50) + 1 <= 5 and (i // 4) >= 3800
+        )
+        assert arm0 > 0 and arm1 > 0
+        assert pa.table(res_or).to_pydict() == {"total": [arm0 + arm1]}
+        scans_or = [op for op in res_or.profile.to_dict()["operators"] if op["name"] == "ParquetScan"]
+        # Pushed `f.ok < 200 OR f.ok >= 3800` must prune interior row groups of fact!
+        assert any(op["row_groups_total"] == 16 and op["row_groups_pruned"] >= 10 for op in scans_or), scans_or
+
+        # 5. Selective IN pushdown must NOT introduce a throwing cast (timestamp[s] -> timestamp[ns])
+        #    on rows that the join discards. Register as Tables so exact row counts (1 < 2) reach Pass 2.
+        s.register("ts_a", pa.table({
+            "k": pa.array([1, 2], pa.int64()),
+            "ts": pa.array([0, 10_000_000_000], pa.timestamp("s")),
+        }))
+        s.register("ts_b", pa.table({"k": pa.array([1], pa.int64())}))
+        s.register("ts_t", pa.table({"ts": pa.array([0], pa.timestamp("ns"))}))
+        ts_res = pa.table(
+            s.sql("SELECT a.k FROM ts_a a, ts_b b WHERE a.k = b.k AND a.ts IN (SELECT ts FROM ts_t)").collect()
+        ).to_pydict()
+        assert ts_res == {"k": [1]}
+
+        # 6. Scaled decimal bounds and higher-scale fractional literals on Parquet must not
+        #    estimate populated inputs as 0 rows and wrongly build the large side.
+        from decimal import Decimal
+        dec_path = tmp_path / "dec.parquet"
+        pq.write_table(
+            pa.table({
+                "k": pa.array([i % 10 for i in range(2000)], pa.int64()),
+                "d": pa.array([Decimal(f"{(i % 20) / 100:.2f}") for i in range(2000)], pa.decimal128(10, 2)),
+            }),
+            dec_path,
+            row_group_size=500,
+            write_statistics=True,
+        )
+        s.register("dec_big", s.scan_parquet(dec_path))
+        s.register("dec_sm", pa.table({"k": pa.array([0, 1, 2, 3], pa.int64())}))
+        q_dec_int = s.sql(
+            "SELECT COUNT(*) AS cnt FROM dec_sm LEFT JOIN dec_big "
+            "ON dec_sm.k = dec_big.k AND CAST(dec_big.k AS DECIMAL(18, 2)) > 2.50"
+        )
+        res_dec_int = q_dec_int.collect(profile=True)
+        assert pa.table(res_dec_int).to_pydict() == {"cnt": [203]}
+        assert max(op["build_rows"] for op in res_dec_int.profile.to_dict()["operators"] if op["name"] == "HashJoin") == 4
+
+        q_dec_frac = s.sql(
+            "SELECT COUNT(*) AS cnt FROM dec_sm, dec_big "
+            "WHERE dec_sm.k = dec_big.k AND dec_big.k >= 1.5 AND dec_big.k <= 2.5"
+        )
+        res_dec_frac = q_dec_frac.collect(profile=True)
+        assert pa.table(res_dec_frac).to_pydict() == {"cnt": [200]}
+        assert max(op["build_rows"] for op in res_dec_frac.profile.to_dict()["operators"] if op["name"] == "HashJoin") == 4
+
+        q_dec_scale = s.sql(
+            "SELECT COUNT(*) AS cnt FROM dec_sm, dec_big "
+            "WHERE dec_sm.k = dec_big.k AND dec_big.d >= 0.01 AND dec_big.d < 0.015"
+        )
+        res_dec_scale = q_dec_scale.collect(profile=True)
+        assert pa.table(res_dec_scale).to_pydict() == {"cnt": [100]}
+        assert max(op["build_rows"] for op in res_dec_scale.profile.to_dict()["operators"] if op["name"] == "HashJoin") == 4
+
+        # 7. NOT IN (..., NULL) and NOT BETWEEN SYMMETRIC with NULL yield 0 rows under 3VL,
+        #    while ordinary NOT BETWEEN with a single NULL bound simplifies (`k > hi` / `k < lo`)
+        #    and uses Parquet min/max stats so LEFT JOIN still flips to build the small outer.
+        q_nin = s.sql(
+            "SELECT COUNT(*) AS cnt FROM dec_sm LEFT JOIN dec_big "
+            "ON dec_sm.k = dec_big.k AND dec_big.k NOT IN (2, NULL)"
+        )
+        res_nin = q_nin.collect(profile=True)
+        assert pa.table(res_nin).to_pydict() == {"cnt": [4]}
+        assert max(op["build_rows"] for op in res_nin.profile.to_dict()["operators"] if op["name"] == "HashJoin") == 0
+
+        q_nb_lo = s.sql(
+            "SELECT COUNT(*) AS cnt, COUNT(dec_big.k) AS matched FROM dec_sm LEFT JOIN dec_big "
+            "ON dec_sm.k = dec_big.k AND dec_big.k NOT BETWEEN NULL AND 2"
+        )
+        assert "right join" in q_nb_lo.explain()
+        res_nb_lo = q_nb_lo.collect(profile=True)
+        assert pa.table(res_nb_lo).to_pydict() == {"cnt": [203], "matched": [200]}
+        assert max(op["build_rows"] for op in res_nb_lo.profile.to_dict()["operators"] if op["name"] == "HashJoin") == 4
+
+        q_nb_hi = s.sql(
+            "SELECT COUNT(*) AS cnt, COUNT(dec_big.k) AS matched FROM dec_sm LEFT JOIN dec_big "
+            "ON dec_sm.k = dec_big.k AND dec_big.k NOT BETWEEN 1 AND NULL"
+        )
+        assert "right join" in q_nb_hi.explain()
+        res_nb_hi = q_nb_hi.collect(profile=True)
+        assert pa.table(res_nb_hi).to_pydict() == {"cnt": [203], "matched": [200]}
+        assert max(op["build_rows"] for op in res_nb_hi.profile.to_dict()["operators"] if op["name"] == "HashJoin") == 4
+
+        q_nb_sym = s.sql(
+            "SELECT COUNT(*) AS cnt, COUNT(dec_big.k) AS matched FROM dec_sm LEFT JOIN dec_big "
+            "ON dec_sm.k = dec_big.k AND dec_big.k NOT BETWEEN SYMMETRIC NULL AND 2"
+        )
+        assert "left join" in q_nb_sym.explain()
+        res_nb_sym = q_nb_sym.collect(profile=True)
+        assert pa.table(res_nb_sym).to_pydict() == {"cnt": [4], "matched": [0]}
+        assert max(op["build_rows"] for op in res_nb_sym.profile.to_dict()["operators"] if op["name"] == "HashJoin") == 0
+
+        # 8. Sparse vs dense Parquet join ({0, 99} vs {0..99}), empty & all-NULL Parquet scans.
+        sparse_path = tmp_path / "sparse.parquet"
+        dense_path = tmp_path / "dense.parquet"
+        empty_path = tmp_path / "empty.parquet"
+        null_path = tmp_path / "allnull.parquet"
+        pq.write_table(pa.table({"k": pa.array([0, 99], pa.int64())}), sparse_path, write_statistics=True)
+        pq.write_table(pa.table({"k": pa.array(range(100), pa.int64())}), dense_path, write_statistics=True)
+        pq.write_table(pa.table({"k": pa.array([], pa.int64())}), empty_path, write_statistics=True)
+        pq.write_table(pa.table({"k": pa.array([None, None, None], pa.int64())}), null_path, write_statistics=True)
+        s.register("pq_sparse", s.scan_parquet(sparse_path))
+        s.register("pq_dense", s.scan_parquet(dense_path))
+        s.register("pq_empty", s.scan_parquet(empty_path))
+        s.register("pq_null", s.scan_parquet(null_path))
+
+        res_sd = s.sql("SELECT COUNT(*) AS cnt FROM pq_sparse a, pq_dense b WHERE a.k = b.k").collect(profile=True)
+        assert pa.table(res_sd).to_pydict() == {"cnt": [2]}
+        assert max(op["build_rows"] for op in res_sd.profile.to_dict()["operators"] if op["name"] == "HashJoin") == 2
+        assert pa.table(s.sql("SELECT COUNT(*) AS cnt FROM pq_empty a, pq_dense b WHERE a.k = b.k").collect()).to_pydict() == {"cnt": [0]}
+        assert pa.table(s.sql("SELECT COUNT(*) AS cnt FROM pq_null a, pq_dense b WHERE a.k = b.k").collect()).to_pydict() == {"cnt": [0]}
+        assert rt.stats()["working_live_bytes"] == 0
