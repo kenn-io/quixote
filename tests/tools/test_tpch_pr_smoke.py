@@ -410,14 +410,16 @@ def test_compare_round_reports_paired_consistency_and_validation() -> None:
 def test_run_eval_once_fails_on_nonzero_exit_even_with_valid_json(tmp_path: Path) -> None:
     """Native crashes at interpreter shutdown after writing JSON must never pass."""
     wt = tmp_path / "wt"
-    venv_bin = wt / ".venv" / "bin"
-    venv_bin.mkdir(parents=True)
-    # Symlink the current python as a stand-in .venv/bin/python.
-    (venv_bin / "python").symlink_to(sys.executable)
+    wt.mkdir()
+    subprocess.run(["uv", "venv", "--quiet", str(wt / ".venv")], check=True)
+    # Plant a sentinel package inside the worktree's .venv to prove --no-project --active sees .venv site-packages.
+    site_pkgs = next((wt / ".venv" / "lib").glob("python*/site-packages"))
+    (site_pkgs / "_smoke_sentinel_pkg.py").write_text("VALUE = 42\n", encoding="utf-8")
 
     fake_eval = tmp_path / "fake_eval.py"
     fake_eval.write_text(
-        "import json, sys\n"
+        "import json, sys, _smoke_sentinel_pkg\n"
+        "assert _smoke_sentinel_pkg.VALUE == 42\n"
         "out = sys.argv[sys.argv.index('--json-out') + 1]\n"
         "open(out, 'w').write(json.dumps({'scale': '100', 'summary': {'passed': 1, 'failed': 0, 'total': 1, 'simd_ok': True}, 'queries': [{'query': 'Q01', 'status': 'pass', 'median_ms': 10.0}]}))\n"
         "sys.exit(139)\n",

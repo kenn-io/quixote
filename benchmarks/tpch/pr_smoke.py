@@ -1205,13 +1205,13 @@ def _run_eval_once(
     eval_timeout: float,
 ) -> tuple[dict[str, Any], float | None]:
     watched = tpch_cpus.monitored_cpus(pinned_cpus)
-    venv_python = (worktree_dir / ".venv" / "bin" / "python").resolve()
+    venv_dir = (worktree_dir / ".venv").resolve()
     cmd = [
         "uv",
         "run",
         "--no-project",
-        "--python",
-        str(venv_python),
+        "--active",
+        "python",
         str(trusted_eval_script.resolve()),
         "--data-dir",
         str(data_dir.resolve()),
@@ -1246,7 +1246,7 @@ def _run_eval_once(
     proc = subprocess.Popen(
         cmd,
         cwd=worktree_dir,
-        env=_sandboxed_env(),
+        env=_sandboxed_env({"VIRTUAL_ENV": str(venv_dir)}),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
