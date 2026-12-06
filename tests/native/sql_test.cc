@@ -2190,6 +2190,39 @@ void JoinOrderingAndBuildFlipTests() {
     auto [inf_tbl, inf_prof] = run_profiled(sql::PlanStatement(s, stmt_inf, {}, {p_inf}));
     CHECK(IntValues(inf_tbl, 0) == (std::vector<std::optional<int64_t>>{0}));
     CHECK(max_join_build_rows(inf_prof) <= 2);
+
+    // (i) GROUP BY with a known low-NDV key plus an unknown-NDV string key must not
+    //     cap group cardinality to the known key's NDV and put the huge grouped output on build.
+    std::vector<std::optional<int64_t>> gs_id(500);
+    std::vector<std::optional<std::string>> gs_str(500);
+    for (int64_t i = 0; i < 500; ++i) {
+      gs_id[i] = i;
+      gs_str[i] = "k" + std::to_string(i);
+    }
+    s.RegisterTable("grp_one", IntTable("c", {1}));
+    s.RegisterTable("grp_str", IntUtf8Table("id", "s", gs_id, gs_str));
+    s.RegisterTable("grp_sm", IntUtf8Table("id", "s", {0, 1, 2, 3, 4}, {"k0", "k1", "k2", "k3", "k4"}));
+    auto q_mixed_grp = s.Sql(
+        "SELECT COUNT(*) FROM "
+        "(SELECT u.c, b.s, COUNT(*) AS cnt FROM (SELECT c FROM grp_one GROUP BY c) u, grp_str b "
+        " GROUP BY u.c, b.s) g "
+        "JOIN grp_sm sm ON g.s = sm.s");
+    auto [mg_tbl, mg_prof] = run_profiled(q_mixed_grp);
+    CHECK(IntValues(mg_tbl, 0) == (std::vector<std::optional<int64_t>>{5}));
+    CHECK(max_join_build_rows(mg_prof) <= 5);
+
+    // Control: when all GROUP BY keys have known NDV (known col + constant literal), the 1-row
+    // grouped result IS built when joined to a larger table.
+    std::vector<std::optional<int64_t>> sm2_c(20, 1);
+    s.RegisterTable("grp_sm2", IntTable("c", sm2_c));
+    auto q_known_grp = s.Sql(
+        "SELECT COUNT(*) FROM "
+        "(SELECT u.c, COUNT(*) AS cnt FROM (SELECT c FROM grp_one GROUP BY c) u, grp_str b "
+        " GROUP BY u.c, 'const') g "
+        "JOIN grp_sm2 sm ON g.c = sm.c");
+    auto [kg_tbl, kg_prof] = run_profiled(q_known_grp);
+    CHECK(IntValues(kg_tbl, 0) == (std::vector<std::optional<int64_t>>{20}));
+    CHECK(max_join_build_rows(kg_prof) == 1);
   }
 }
 

@@ -2344,4 +2344,26 @@ def test_sql_cost_based_join_ordering_and_pruning(tmp_path):
         assert max(op["build_rows"] for op in res_sd.profile.to_dict()["operators"] if op["name"] == "HashJoin") == 2
         assert pa.table(s.sql("SELECT COUNT(*) AS cnt FROM pq_empty a, pq_dense b WHERE a.k = b.k").collect()).to_pydict() == {"cnt": [0]}
         assert pa.table(s.sql("SELECT COUNT(*) AS cnt FROM pq_null a, pq_dense b WHERE a.k = b.k").collect()).to_pydict() == {"cnt": [0]}
+
+        # 9. Grouping Parquet by a constant integer column plus many distinct strings must not
+        #    estimate 1 group and put the 2,000-row aggregate on the hash-join build side.
+        grp_path = tmp_path / "grp_mixed.parquet"
+        pq.write_table(
+            pa.table({
+                "const_k": pa.array([1] * 2000, pa.int64()),
+                "s": pa.array([f"val-{i}" for i in range(2000)], pa.string()),
+            }),
+            grp_path,
+            row_group_size=500,
+            write_statistics=True,
+        )
+        s.register("pq_grp", s.scan_parquet(grp_path))
+        s.register("pq_grp_sm", pa.table({"s": pa.array([f"val-{i}" for i in range(5)], pa.string())}))
+        res_grp = s.sql(
+            "SELECT COUNT(*) AS cnt FROM "
+            "(SELECT const_k, s, COUNT(*) AS c FROM pq_grp GROUP BY const_k, s) g "
+            "JOIN pq_grp_sm sm ON g.s = sm.s"
+        ).collect(profile=True)
+        assert pa.table(res_grp).to_pydict() == {"cnt": [5]}
+        assert max(op["build_rows"] for op in res_grp.profile.to_dict()["operators"] if op["name"] == "HashJoin") == 5
         assert rt.stats()["working_live_bytes"] == 0

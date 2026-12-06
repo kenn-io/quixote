@@ -754,20 +754,22 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, EstimateMemo&
         continue;
       }
       double key_prod = 1.0;
-      bool any_known = false;
+      bool all_known = true;
       for (const auto& k : stage.keys) {
         if (!k) continue;
+        if (k->op == Op::Literal || k->op == Op::TypedNull) continue;
         const auto* col = UnwrapLosslessCol(k.get());
         if (col && col->column < stats.col_ndv.size() && stats.col_ndv[col->column]) {
           key_prod = SafeProduct(key_prod, std::max(1.0, *stats.col_ndv[col->column]));
-          any_known = true;
+        } else {
+          all_known = false;
         }
       }
       const double cap = 0.5;
       double group_rows = 0.0;
       if (stats.rows > 0.0) {
         const double default_groups = ClampPositive(stats.rows * cap, stats.rows);
-        group_rows = any_known ? std::min(default_groups, key_prod) : default_groups;
+        group_rows = all_known ? std::min(default_groups, key_prod) : default_groups;
         group_rows = ClampPositive(group_rows, stats.rows);
       }
       std::vector<std::optional<double>> next_ndv(stage.schema.fields.size(), std::nullopt);
