@@ -238,8 +238,10 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
         (!col_untyped_params.empty() && st.inferred_params && st.params.empty()) ? st.placeholder_type : Type::Int32;
     const Type t = unified[c].value_or(fallback);
     bool pure_null_col = !unified[c];
-    for (size_t r = 0; pure_null_col && r < bound_rows.size(); ++r) {
-      if (!IsPureUntypedNullExpr(bound_rows[r][c].expr)) pure_null_col = false;
+    if (!(st.inferred_params && st.params.empty())) {
+      for (size_t r = 0; pure_null_col && r < bound_rows.size(); ++r) {
+        if (!IsPureUntypedNullExpr(bound_rows[r][c].expr)) pure_null_col = false;
+      }
     }
     // A column of only bare NULLs takes its type from the other arm of a set operation.
     out_cols.push_back({qualifier, fq, disp, detail::FoldAscii(disp), phys, t, true, false, pure_null_col,
@@ -1367,8 +1369,9 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   std::vector<std::vector<size_t>> untyped_param_lists;
   for (const auto& it : items) {
     auto bv = BindExpr(st, it.expr, rel.columns, nullptr, &windows);
+    const bool inferring_params = st.inferred_params && st.params.empty();
     // A column that passes through a bare NULL from a derived table or VALUES stays untyped.
-    bool untyped = bv.is_untyped_null && IsPureUntypedNullExpr(bv.expr);
+    bool untyped = bv.is_untyped_null && (inferring_params || IsPureUntypedNullExpr(bv.expr));
     std::vector<size_t> item_untyped_params;
     if (bv.is_untyped_null) CollectUntypedParams(bv, item_untyped_params);
     if (it.expr.kind == ExprKind::Column) {

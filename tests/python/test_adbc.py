@@ -363,6 +363,10 @@ def test_insert_parameters_take_destination_types(conn):
             ("INSERT INTO days SELECT $1 FROM (SELECT LAG($1, 1, $1) OVER () AS w) WHERE $1 IS NULL OR $1 > DATE '2024-01-01'", 1),
             ("INSERT INTO days SELECT $1 FROM (SELECT LEAD($1, 1, $1) OVER () AS w) WHERE $1 IS NULL AND $1 = DATE '2024-01-01'", 0),
             ("INSERT INTO days SELECT LAG($1, 1, $1) OVER ()", 1),
+            ("INSERT INTO days SELECT CASE WHEN TRUE THEN $1 ELSE $1 END", 1),
+            ("INSERT INTO days SELECT CASE $1 WHEN NULL THEN $1 ELSE $1 END", 1),
+            ("INSERT INTO days SELECT IF(TRUE, $1, $1)", 1),
+            ("INSERT INTO days SELECT x FROM (VALUES (CASE WHEN TRUE THEN $1 ELSE $1 END)) AS t(x)", 1),
             ("INSERT INTO days SELECT x FROM (SELECT $1 AS x) WHERE COALESCE(x, $1) IS NULL OR $1 > DATE '2024-01-01'", 1),
             ("INSERT INTO days SELECT x FROM (SELECT $1 AS x) WHERE x > DATE '2024-01-01'", 0),
             ("INSERT INTO days SELECT x FROM (VALUES ($1)) AS t(x) WHERE COALESCE(x, $1) IS NULL OR $1 > DATE '2024-01-01'", 1),
@@ -424,3 +428,51 @@ def test_insert_parameters_take_destination_types(conn):
         schema_handle = stmt.execute_schema()
         assert pa.Schema._import_from_c(schema_handle.address).names == ["Count"]
         assert stmt.execute_update() == 1
+
+
+def test_parameter_inference_with_folded_constants_and_case_unions(conn):
+    with conn.cursor() as cur:
+        # Unresolved CASE/VALUES parameter branches keep their untyped status during
+        # inference so UNION ALL adopts the sibling arm's type.
+        for sql in [
+            "SELECT CASE WHEN TRUE THEN $1 ELSE NULL END AS a UNION ALL SELECT 'ok' AS a",
+            "SELECT x AS a FROM (VALUES (CASE WHEN TRUE THEN $1 ELSE NULL END)) AS t(x) UNION ALL SELECT 'ok' AS a",
+        ]:
+            assert cur.adbc_prepare(sql).field(0).type == pa.string()
+            stmt = cur.adbc_statement
+            stmt.set_sql_query(sql)
+            schema_handle = stmt.execute_schema()
+            unbound_schema = pa.Schema._import_from_c(schema_handle.address)
+            assert unbound_schema == pa.schema([("a", pa.string())])
+            cur.execute(sql, pa.record_batch([pa.array(["hi"])], names=["p"]))
+            assert cur.fetchall() == [("hi",), ("ok",)]
+
+        # Parameter-free constants still fold during inference so unbound schemas
+        # match bound execution, while parameter-dependent expressions stay unfolded.
+        folded_sql = "SELECT CAST(LOWER('TRUE') AS BOOLEAN) AS flag, CAST($1 AS INT) AS n"
+        assert cur.adbc_prepare(folded_sql).field(0).type == pa.int32()
+        stmt = cur.adbc_statement
+        stmt.set_sql_query(folded_sql)
+        schema_handle = stmt.execute_schema()
+        unbound_schema = pa.Schema._import_from_c(schema_handle.address)
+        assert [(f.name, f.type) for f in unbound_schema] == [("flag", pa.bool_()), ("n", pa.int32())]
+        cur.execute(folded_sql, pa.record_batch([pa.array([7], type=pa.int32())], names=["p"]))
+        table = cur.fetch_arrow_table()
+        assert [(f.name, f.type) for f in table.schema] == [("flag", pa.bool_()), ("n", pa.int32())]
+        assert table.to_pydict() == {"flag": [True], "n": [7]}
+
+        # Parameter-dependent LOWER($1) must not fold to a typed NULL during inference.
+        bad_stmt = cur.adbc_statement
+        bad_stmt.set_sql_query("SELECT CAST(LOWER($1) AS BOOLEAN)")
+        with pytest.raises(adbc_dbapi.ProgrammingError):
+            bad_stmt.execute_schema()
+
+        # Non-inference execution still preserves potentially throwing CASE conditions.
+        for throwing_sql in [
+            "SELECT CASE WHEN 1 % 0 = 0 THEN NULL ELSE NULL END",
+            "SELECT x FROM (VALUES (CASE WHEN 1 % 0 = 0 THEN NULL ELSE NULL END)) AS t(x)",
+            "SELECT CASE WHEN 1 % 0 = 0 THEN NULL ELSE NULL END AS a UNION ALL SELECT 1 AS a",
+        ]:
+            with pytest.raises(adbc_dbapi.ProgrammingError):
+                cur.execute(throwing_sql)
+                cur.fetchall()

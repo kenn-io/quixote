@@ -655,7 +655,9 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
 }
 
 BoundVal FoldConstantVal(PlannerState& st, BoundVal val) {
-  if (st.inferred_params || val.is_untyped_null || val.type.is_nested()) return val;
+  if ((st.inferred_params && st.params.empty() && val.has_param) || val.is_untyped_null || val.type.is_nested()) {
+    return val;
+  }
   const auto& node = detail::ExprAccess::Get(val.expr);
   if (node.op == detail::Op::Literal || node.op == detail::Op::TypedNull || !IsFoldableScalar(node)) return val;
   if (auto folded = TryFoldConstant(st.session, val.expr, val.type)) val.expr = std::move(*folded);
@@ -779,12 +781,15 @@ bool IsPureUntypedNullExpr(const Expr& expr) {
 BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos) {
   RecordParamType(st, val, target);
   if (val.is_untyped_null) {
-    return FoldConstantVal(st, {RewriteUntypedNullExpr(std::move(val.expr), target), target, false, val.literal_ast});
+    return FoldConstantVal(
+        st, {RewriteUntypedNullExpr(std::move(val.expr), target), target, false, val.literal_ast, {}, val.has_param});
   }
   if (val.type == target) return val;
   // The converted value no longer equals the source literal (e.g. '1.25' -> DECIMAL(3,0)),
   // so later casts must start from the converted expression.
-  return FoldConstantVal(st, {SqlCast(std::move(val.expr), val.type, target, pos, val.literal_ast), target, false, nullptr});
+  return FoldConstantVal(
+      st, {SqlCast(std::move(val.expr), val.type, target, pos, val.literal_ast), target, false, nullptr, {},
+           val.has_param});
 }
 
 bool HasUntypedParam(const BoundVal& val) {
@@ -794,7 +799,8 @@ bool HasUntypedParam(const BoundVal& val) {
 BoundVal DefaultUntypedNull(PlannerState& st, BoundVal val, Type fallback) {
   RecordParamDefault(st, val, fallback);
   const Type t = (st.inferred_params && st.params.empty() && HasUntypedParam(val)) ? st.placeholder_type : fallback;
-  return FoldConstantVal(st, {RewriteUntypedNullExpr(std::move(val.expr), t), t, false, val.literal_ast});
+  return FoldConstantVal(
+      st, {RewriteUntypedNullExpr(std::move(val.expr), t), t, false, val.literal_ast, {}, val.has_param});
 }
 
 void AppendUniqueParam(std::vector<size_t>& out, size_t idx) {
@@ -820,8 +826,8 @@ bool QuotedStringCoercesTo(const Type& t) {
 std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b, Position pos) {
   if (a.is_untyped_null && b.is_untyped_null) {
     const Type t = (HasUntypedParam(a) || HasUntypedParam(b)) ? PlaceholderType(st) : Type::Int32;
-    return {{RewriteUntypedNullExpr(std::move(a.expr), t), t, false, a.literal_ast},
-            {RewriteUntypedNullExpr(std::move(b.expr), t), t, false, b.literal_ast}};
+    return {{RewriteUntypedNullExpr(std::move(a.expr), t), t, false, a.literal_ast, {}, a.has_param},
+            {RewriteUntypedNullExpr(std::move(b.expr), t), t, false, b.literal_ast, {}, b.has_param}};
   }
   if (a.is_untyped_null) return {CoerceTo(st, std::move(a), b.type, pos), std::move(b)};
   if (b.is_untyped_null) return {std::move(a), CoerceTo(st, std::move(b), a.type, pos)};
@@ -868,9 +874,13 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
   const std::string sig = AstSignature(ast);
   for (const auto& existing : group_env.aggs) {
     if (existing.key_sig == sig) {
-      if (existing.untyped_null && st.inferred_params && st.params.empty() && expected_type) {
-        RecordParamTypeIndices(st, existing.untyped_params, *expected_type);
-        return {LitNull(*expected_type), *expected_type, false, nullptr};
+      if (existing.untyped_null && st.inferred_params && st.params.empty()) {
+        ++st.param_refs_seen;
+        if (expected_type) {
+          RecordParamTypeIndices(st, existing.untyped_params, *expected_type);
+          return {LitNull(*expected_type), *expected_type, false, nullptr, {}, true};
+        }
+        return {Col(existing.physical), existing.result_type, true, nullptr, existing.untyped_params, true};
       }
       return {Col(existing.physical), existing.result_type, existing.untyped_null, nullptr, existing.untyped_params};
     }
@@ -1165,22 +1175,24 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
 
 BoundVal BindColumnRef(PlannerState& st, const ColumnRef& c, std::optional<Type> expected_type) {
   if (c.untyped_null && st.inferred_params && st.params.empty()) {
+    ++st.param_refs_seen;
     if (expected_type) {
       RecordParamTypeIndices(st, c.untyped_params, *expected_type);
-      return {LitNull(*expected_type), *expected_type, false, nullptr};
+      return {LitNull(*expected_type), *expected_type, false, nullptr, {}, true};
     }
-    return {Col(c.physical), c.type, true, nullptr, c.untyped_params};
+    return {Col(c.physical), c.type, true, nullptr, c.untyped_params, true};
   }
   return {Col(c.physical), c.type, false, nullptr};
 }
 
 BoundVal BindGroupKeyRef(PlannerState& st, const GroupEnv::GroupKeyEntry& gk, std::optional<Type> expected_type) {
   if (gk.untyped_null && st.inferred_params && st.params.empty()) {
+    ++st.param_refs_seen;
     if (expected_type) {
       RecordParamTypeIndices(st, gk.untyped_params, *expected_type);
-      return {LitNull(*expected_type), *expected_type, false, nullptr};
+      return {LitNull(*expected_type), *expected_type, false, nullptr, {}, true};
     }
-    return {Col(gk.physical), gk.type, true, nullptr, gk.untyped_params};
+    return {Col(gk.physical), gk.type, true, nullptr, gk.untyped_params, true};
   }
   return {Col(gk.physical), gk.type, false, nullptr};
 }
@@ -1194,7 +1206,12 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
 BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
                   GroupEnv* group_env, std::vector<WindowBinding>* windows,
                   std::optional<Type> expected_type) {
-  return FoldConstantVal(st, BindExprNode(st, ast, cols, group_env, windows, expected_type));
+  const uint64_t refs_before = st.param_refs_seen;
+  auto val = BindExprNode(st, ast, cols, group_env, windows, expected_type);
+  if (st.inferred_params && st.params.empty() && st.param_refs_seen != refs_before) {
+    val.has_param = true;
+  }
+  return FoldConstantVal(st, std::move(val));
 }
 
 namespace {
@@ -1307,12 +1324,13 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
     case ExprKind::Param: {
       const size_t idx = static_cast<size_t>(ast.param_index - 1);
       if (st.inferred_params && st.params.empty()) {
+        ++st.param_refs_seen;
         if (expected_type) {
           RecordParamType(st, &ast, *expected_type);
-          return {LitNull(*expected_type), *expected_type, false, &ast};
+          return {LitNull(*expected_type), *expected_type, false, &ast, {}, true};
         }
         const Type t = PlaceholderType(st);
-        return {LitNull(t), t, true, &ast};
+        return {LitNull(t), t, true, &ast, {}, true};
       }
       if (idx >= st.params.size()) {
         Fail(ast.pos, "unbound SQL parameter $" + std::to_string(ast.param_index));

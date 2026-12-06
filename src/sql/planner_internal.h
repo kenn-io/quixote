@@ -44,6 +44,9 @@ struct BoundVal {
   // Parameter indices whose types remain unconstrained through a compound
   // untyped-null expression (e.g. COALESCE($1, NULL)) during type inference.
   std::vector<size_t> untyped_params;
+  // True when this value depends on an unbound parameter placeholder during inference
+  // (so constant folding must not substitute placeholder NULLs).
+  bool has_param = false;
 };
 
 struct CteEntry {
@@ -125,6 +128,9 @@ struct PlannerState {
   std::vector<std::optional<Type>> inferred_insert_types;
   // Generic fallback types (Tier 3, e.g. from IS NULL or bare SELECT items).
   std::vector<std::optional<Type>> inferred_param_defaults;
+  // Monotonic counter incremented whenever an unbound parameter (or an untyped-null
+  // column/key/aggregate flowing from one) is bound during inference.
+  uint64_t param_refs_seen = 0;
 
   std::string FreshCol(std::string_view prefix = "__c") {
     return std::string(prefix) + std::to_string(next_col_id++);
