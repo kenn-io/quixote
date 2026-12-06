@@ -42,7 +42,38 @@ known. Including DuckDB and DataFusion alongside Acero keeps the execution
 engine honest against strong real-world systems on the same files, and gives us
 a target as we build out Quixote's SQL optimizer.
 
-<!-- SCALING -->
+## Core scaling at SF 100 (1 to 64 cores)
+
+<div class="qx-chart" markdown>
+![TPC-H SF 100 total time from 1 to 64 cores for Quixote (hand-written plans), DuckDB 2.0.1 (SQL), Arrow Acero 26.0.0 (hand-written plans) and DataFusion 55.0.0 (SQL)](assets/tpch-sf100-scaling-light.svg#only-light)
+![TPC-H SF 100 total time from 1 to 64 cores for Quixote (hand-written plans), DuckDB 2.0.1 (SQL), Arrow Acero 26.0.0 (hand-written plans) and DataFusion 55.0.0 (SQL)](assets/tpch-sf100-scaling-dark.svg#only-dark)
+</div>
+
+Total median time for all 22 TPC-H queries at SF 100 (23 GiB of Zstd Parquet),
+pinned to 1 through 64 physical cores on one socket of a dual AMD EPYC 7763
+server (`2026-12-05-755d70a`, other-process CPU at most 0.24% of benchmarked
+cores).
+
+| Cores | Quixote (plans) | DuckDB 2.0.1 (SQL) | Acero 26.0.0 (plans) | DataFusion 55.0.0 (SQL) | Quixote peak memory |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 12.88 s | 30.15 s | 100.32 s | 52.11 s | 2,599 MiB |
+| 32 | 17.41 s | 37.69 s | 106.18 s | 57.26 s | 1,969 MiB |
+| 16 | 28.33 s | 58.30 s | 131.85 s | 91.49 s | 1,333 MiB |
+| 8 | 50.61 s | 98.98 s | 189.47 s | 160.86 s | 1,294 MiB |
+| 4 | 97.82 s | 179.84 s | 300.14 s | 283.60 s | 1,283 MiB |
+| 2 | 192.80 s | 343.63 s | 535.96 s | timed out (90 min) | 1,277 MiB |
+| 1 | 383.29 s | 648.16 s | 1,015.55 s | not run | 1,774 MiB |
+
+Quixote scales nearly linearly from 1 to 16 cores (13.5x on 16 cores) and
+reaches 29.8x on 64 cores (383.29 s down to 12.88 s). Scaling tapers past 32
+cores, with open bottlenecks tracked in
+[#120](https://github.com/kenn-io/quixote/issues/120) (Q13) and
+[#121](https://github.com/kenn-io/quixote/issues/121) (Q21). DataFusion timed
+out at 2 cores after 90 minutes (its Q18 stalls at low thread counts), so its
+1-core run was skipped.
+
+Peak memory is the highest working memory that any single query used at that
+core count (Q13's per-context count arrays dominate at 32 and 64 cores).
 
 ## 8 threads on a workstation and a laptop
 
@@ -142,7 +173,8 @@ Run it again to pick up where it stopped. Finished data and runs are kept.
 Start with `--scale 1`, which takes a few minutes. SF 10 needs about 3 GiB of
 disk. SF 100 needs about 60 GiB while the data is generated, and a full sweep
 of four engines down to one core takes several hours. Use `--threads 8` to run
-a single thread count and `--engines quixote,duckdb` to run fewer engines.
+a single thread count and `--engines quixote,quixote-sql,duckdb` to select
+specific engines (including Quixote's SQL frontend).
 
 On Linux the runs are bound to physical cores with `numactl` when it is
 installed. macOS has no way to bind threads to cores, so there the thread
@@ -155,7 +187,38 @@ before and after. The results behind this page are on the
 and `scripts/render_benchmark_charts.py` redraws the charts from a checkout of
 it.
 
-## Per-query results at SF 100, 8 threads
+## Per-query results at SF 100, 64 cores
+
+Median milliseconds per query on one socket of the dual AMD EPYC 7763 server
+(64 pinned physical cores, `2026-12-05-755d70a`). Quixote and Acero run
+hand-written plans; DuckDB and DataFusion plan unmodified SQL.
+
+| Query | Quixote (plans) | DuckDB 2.0.1 (SQL) | Acero 26.0.0 (plans) | DataFusion 55.0.0 (SQL) | Quixote peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q01 | 584.8 | 1,208.8 | 3,434.3 | 1,533.6 | 141.1 |
+| Q02 | 200.8 | 308.4 | 200.1 | 598.4 | 204.9 |
+| Q03 | 668.2 | 1,486.3 | 2,361.5 | 1,833.9 | 894.3 |
+| Q04 | 529.9 | 1,096.4 | 1,387.9 | 963.1 | 627.7 |
+| Q05 | 716.1 | 1,551.9 | 1,903.0 | 3,005.0 | 402.5 |
+| Q06 | 264.2 | 885.3 | 2,549.9 | 806.6 | 85.3 |
+| Q07 | 752.1 | 1,514.7 | 2,024.9 | 3,997.8 | 506.8 |
+| Q08 | 803.7 | 1,814.1 | 1,952.3 | 3,322.9 | 358.1 |
+| Q09 | 1,153.3 | 2,785.8 | 3,709.0 | 5,241.1 | 1,438.6 |
+| Q10 | 885.4 | 1,652.8 | 5,449.1 | 2,830.5 | 1,092.1 |
+| Q11 | 116.7 | 225.5 | 526.4 | 550.8 | 423.6 |
+| Q12 | 359.2 | 1,068.9 | 2,949.6 | 1,229.8 | 163.4 |
+| Q13 | 785.1 | 1,272.0 | 8,777.2 | 1,371.0 | 2,599.5 |
+| Q14 | 710.3 | 1,157.1 | 2,524.0 | 1,241.0 | 752.9 |
+| Q15 | 706.8 | 1,077.3 | 2,916.3 | 1,814.7 | 2,496.6 |
+| Q16 | 162.4 | 270.9 | 1,866.6 | 363.9 | 428.5 |
+| Q17 | 588.9 | 1,873.9 | 1,203.0 | 4,707.2 | 230.5 |
+| Q18 | 335.7 | 2,552.0 | 21,054.0 | 6,418.1 | 174.5 |
+| Q19 | 522.0 | 1,181.8 | 2,902.6 | 1,267.7 | 266.2 |
+| Q20 | 549.2 | 1,287.3 | 1,850.7 | 1,910.4 | 314.4 |
+| Q21 | 1,253.9 | 3,533.0 | 28,506.1 | 6,375.5 | 1,148.0 |
+| Q22 | 235.2 | 344.7 | 276.3 | 724.1 | 457.1 |
+
+## Per-query results at SF 100, 8 threads (workstation and M4 laptop)
 
 <div class="qx-chart" markdown>
 ![Per-query TPC-H SF 100 time at 8 threads for Q01 through Q22 on Linux x86-64 and Apple M4](assets/tpch-sf100-queries-light.svg#only-light)

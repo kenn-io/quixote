@@ -44,25 +44,28 @@ as a test of the execution operators and Parquet reader once a good plan is
 known, not a head-to-head comparison of SQL engines.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://quixote.sh/assets/tpch-sf100-summary-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="https://quixote.sh/assets/tpch-sf100-summary-light.svg">
-  <img alt="TPC-H SF 100 total time at 8 threads: Quixote (hand-written plans), DuckDB 2.0.1 and DataFusion 55.0 on Linux x86-64 and Apple M4" src="https://quixote.sh/assets/tpch-sf100-summary-light.svg" width="760">
+  <source media="(prefers-color-scheme: dark)" srcset="https://quixote.sh/assets/tpch-sf100-scaling-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="https://quixote.sh/assets/tpch-sf100-scaling-light.svg">
+  <img alt="TPC-H SF 100 total time from 1 to 64 cores: Quixote and Arrow Acero (hand-written plans) vs DuckDB 2.0.1 and DataFusion 55.0.0 (SQL) on AMD EPYC 7763" src="https://quixote.sh/assets/tpch-sf100-scaling-light.svg" width="760">
 </picture>
 
-Total time for the 22 TPC-H queries at 8 threads, with every engine reading the
-same Zstd Parquet files and every answer checked against reference results.
+Total median time for all 22 TPC-H queries at SF 100 (23 GiB of Zstd Parquet),
+pinned to 1 through 64 physical cores on one AMD EPYC 7763 socket, with every
+answer checked against reference results (`other_cpu <= 0.24%`).
 
-| Scale | Machine | Quixote (hand-written) | DuckDB 2.0.1 (SQL) | DataFusion 55.0 (SQL) |
-| --- | --- | ---: | ---: | ---: |
-| SF 1 | Linux workstation | 0.58 s | 0.95 s | 1.23 s |
-| SF 1 | Apple M4 laptop | 0.40 s | 0.61 s | 0.82 s |
-| SF 10 | Linux workstation | 4.63 s | 7.74 s | 12.51 s |
-| SF 10 | Apple M4 laptop | 3.97 s | 6.02 s | 9.58 s |
-| SF 100 | Linux workstation | 46.19 s | 77.80 s | 155.68 s |
-| SF 100 | Apple M4 laptop | 42.70 s | 63.56 s | 133.22 s |
+| Cores | Quixote (plans) | DuckDB 2.0.1 (SQL) | Acero 26.0.0 (plans) | DataFusion 55.0.0 (SQL) |
+| ---: | ---: | ---: | ---: | ---: |
+| 64 | 12.88 s | 30.15 s | 100.32 s | 52.11 s |
+| 32 | 17.41 s | 37.69 s | 106.18 s | 57.26 s |
+| 16 | 28.33 s | 58.30 s | 131.85 s | 91.49 s |
+| 8 | 50.61 s | 98.98 s | 189.47 s | 160.86 s |
+| 4 | 97.82 s | 179.84 s | 300.14 s | 283.60 s |
+| 2 | 192.80 s | 343.63 s | 535.96 s | timed out (90 min) |
+| 1 | 383.29 s | 648.16 s | 1,015.55 s | not run |
 
 The [benchmarks page](https://quixote.sh/benchmarks/) covers the full caveats,
-measurement setup, and how to run the same comparison on your own machine.
+64-core per-query times, 8-thread Linux workstation and Apple M4 laptop numbers
+(SF 1 through SF 100), and how to run the same comparison on your own machine.
 
 ## Quickstart
 

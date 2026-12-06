@@ -19,15 +19,16 @@ SQL or by chaining methods such as <code>filter</code>, <code>join</code> and
 </div>
 
 <div class="qx-chart" markdown>
-![TPC-H SF 100 total time at 8 threads: Quixote (hand-written plans), DuckDB 2.0.1 and DataFusion 55.0 on Linux x86-64 and Apple M4](assets/tpch-sf100-summary-light.svg#only-light)
-![TPC-H SF 100 total time at 8 threads: Quixote (hand-written plans), DuckDB 2.0.1 and DataFusion 55.0 on Linux x86-64 and Apple M4](assets/tpch-sf100-summary-dark.svg#only-dark)
+![TPC-H SF 100 total time from 1 to 64 cores: Quixote and Acero (hand-written plans) vs DuckDB 2.0.1 and DataFusion 55.0.0 (SQL)](assets/tpch-sf100-scaling-light.svg#only-light)
+![TPC-H SF 100 total time from 1 to 64 cores: Quixote and Acero (hand-written plans) vs DuckDB 2.0.1 and DataFusion 55.0.0 (SQL)](assets/tpch-sf100-scaling-dark.svg#only-dark)
 
 <p class="qx-chart-note">
 <strong>Not an apples-to-apples SQL benchmark.</strong> All 22 TPC-H queries on
-23 GiB of Parquet at 8 threads. Quixote runs hand-written physical plans (fixing
-join order, build sides and projections), while DuckDB and DataFusion plan
-unmodified SQL themselves. Quixote's own SQL frontend is currently much slower.
-<a href="benchmarks/#why-hand-written-plans-are-not-a-fair-sql-benchmark">Read the caveats</a>.
+23 GiB of Parquet across 1 to 64 pinned physical cores on one AMD EPYC 7763
+socket. Quixote and Acero run hand-written physical plans (fixing join order,
+build sides and projections), while DuckDB and DataFusion plan unmodified SQL
+themselves. Quixote's own SQL frontend is currently much slower.
+<a href="benchmarks/#why-hand-written-plans-are-not-a-fair-sql-benchmark">Read the caveats and full tables</a>.
 </p>
 </div>
 
