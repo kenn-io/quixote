@@ -165,6 +165,20 @@ Still open at 64 cores:
   x86-64 (8 CPU threads) showed the same pattern: Q01 84 ms (hand-written
   29 ms), Q03 183 ms (37 ms), Q07 860 ms (39 ms), Q18 869 ms (21 ms), Q19 860 ms
   (32 ms). Published benchmarks still use the hand-written plans.
+- **Correlated aggregates read only demanded keys:** a correlated scalar
+  aggregate is decorrelated into a `GROUP BY` over the subquery's correlation
+  keys. When the outer relation is estimated to have fewer rows than that
+  grouping has groups, the subquery is first semi-joined to the outer
+  relation's distinct keys, so only those groups are aggregated. At SF 10
+  (`16d4621` plus this change; shared 128-CPU Linux host under load averages of
+  50 to 70, 32 threads, 6.4 GiB query budget, median of four best-of-3 warm
+  rounds in alternating order) Q17 fell from 1,445 ms and 4.9 GiB peak working
+  memory to 154 ms and 0.06 GiB (hand-written 95 ms), Q20 from 596 ms and
+  2.0 GiB to 120 ms and 0.13 GiB (108 ms), and Q02 from 101 ms and 0.32 GiB to
+  56 ms and 0.08 GiB (50 ms). The other 19 plans are unchanged. Limitations:
+  the rule depends on row estimates, so a wrong estimate keeps the old plan or
+  adds one semi join; the outer relation is evaluated once and shared, which
+  holds its rows in memory; SF 100 is not remeasured.
 - **Recent planner and SQL improvements (`d4ea564`..`09f0c11`, #125, #127, #128, #112):**
   - Constant folding (`TryFoldConstant`) evaluates pure constant scalar
     expressions during binding while preserving deferred runtime errors, and

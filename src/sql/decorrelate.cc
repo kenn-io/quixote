@@ -2257,6 +2257,17 @@ bool IsInnerCorrelated(PlannerState& st, const QueryAst& sub, const std::vector<
   return SelectReferencesOuter(sel, outer_cols, cached_from->columns);
 }
 
+// The distinct correlation keys the outer relation has, under fresh names.
+Query DemandedOuterKeys(PlannerState& st, const Relation& rel, const std::vector<std::string>& outer_key_names,
+                        std::vector<std::string>& demand_names) {
+  std::vector<Expr> demand_proj;
+  for (const auto& key : outer_key_names) {
+    demand_names.push_back(st.FreshCol("__dk"));
+    demand_proj.push_back(Col(key).Alias(demand_names.back()));
+  }
+  return rel.query.Select(std::move(demand_proj)).Distinct();
+}
+
 // Build an AND expression from a list of ASTs.
 std::optional<ExprAst> CombineConjuncts(const std::vector<ExprAst>& list) {
   if (list.empty()) return std::nullopt;
@@ -2391,7 +2402,17 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     std::vector<Expr> gb_aggs;
     for (const auto& a : genv.aggs) gb_aggs.push_back(a.agg_expr);
     if (gb_aggs.empty()) gb_aggs.push_back(CountRows().Alias(st.FreshCol("__cnt")));
-    Query grouped_inner = inner.query.GroupBy(std::move(gb_keys), std::move(gb_aggs));
+    Query grouped_inner = inner.query.GroupBy(gb_keys, gb_aggs);
+    // The subquery is evaluated once per outer row, so a group whose key no outer row
+    // has is never read. When the outer relation has fewer rows than the subquery has
+    // groups, aggregate only the rows with a demanded key (TPC-H Q17 would otherwise
+    // average the quantity of every part to answer for the few parts of one brand).
+    if (!st.inferred_params && EstimateCardinality(rel.query) < EstimateCardinality(grouped_inner)) {
+      std::vector<std::string> demand_names;
+      Query demanded = DemandedOuterKeys(st, rel, outer_key_names, demand_names);
+      grouped_inner = inner.query.Join(demanded, inner_key_names, demand_names, JoinType::LeftSemi)
+                          .GroupBy(std::move(gb_keys), std::move(gb_aggs));
+    }
 
     // 4. Decide Left vs Inner join optimization (only when mathematically identical),
     //    and flip build side to whichever input is smaller.
@@ -2463,15 +2484,8 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
   auto outer_key_names = AppendProjectedCols(st, rel, outer_key_exprs);
   auto inner_key_names = AppendProjectedCols(st, inner, inner_key_exprs);
 
-  // Build demanded distinct outer keys.
-  std::vector<Expr> demand_proj;
   std::vector<std::string> demand_names;
-  for (size_t i = 0; i < outer_key_names.size(); ++i) {
-    std::string dn = st.FreshCol("__dk");
-    demand_proj.push_back(Col(outer_key_names[i]).Alias(dn));
-    demand_names.push_back(std::move(dn));
-  }
-  Query demanded = rel.query.Select(std::move(demand_proj)).Distinct();
+  Query demanded = DemandedOuterKeys(st, rel, outer_key_names, demand_names);
 
   // Filter inner to demanded keys only.
   inner.query = inner.query.Join(demanded, inner_key_names, demand_names, JoinType::LeftSemi);

@@ -15,6 +15,11 @@ published to PyPI.
   equivalence classes, per-leaf `OR` filter extraction, selective single-leaf
   `IN` subquery pushdown, and automatic build-side flipping for outer,
   semi/anti, and correlated scalar joins in the SQL planner.
+- SQL correlated aggregate subqueries, such as
+  `WHERE x < (SELECT avg(y) FROM t WHERE t.k = outer.k)`, aggregate only the
+  keys the outer query has when the outer query is the smaller side. TPC-H Q17
+  runs about 9 times faster at SF 10 and uses about 1% of the working memory;
+  Q20 runs about 5 times faster.
 - Added optional Vortex file read and write support (`QUIXOTE_BUILD_VORTEX=ON`),
   exposing C++ `ScanVortex`, `WriteVortex`, `EnableVortexSql`, and
   `RegisterVortex`, Python `Session.scan_vortex` and `Query.sink_vortex` /

@@ -2226,6 +2226,96 @@ void JoinOrderingAndBuildFlipTests() {
   }
 }
 
+// A correlated aggregate reads only the groups an outer row asks for. When the outer
+// relation is the smaller side, the subquery must not aggregate every key.
+void CorrelatedAggregateDemandTests() {
+  auto rt = MakeTestRuntime({2, 1, 32 << 20});
+  Session s(rt, 16 << 20);
+  auto profiled = [](const Query& q) {
+    auto stream = q.Stream({.profile = true});
+    std::vector<Batch> batches;
+    while (auto b = stream.Next()) batches.push_back(std::move(*b));
+    auto prof = stream.profile();
+    CHECK(prof.has_value());
+    uint64_t groups = 0;
+    for (const auto& op : prof->operators) {
+      if (op.name == "GroupBy") groups = std::max(groups, op.rows_out);
+    }
+    return std::pair{Table::FromBatches(q.schema(), std::move(batches)), groups};
+  };
+  auto three_ints = [](std::vector<std::string> names, std::vector<std::vector<std::optional<int64_t>>> cols) {
+    Schema sc;
+    for (auto& n : names) sc.fields.push_back({std::move(n), Type::Int64, true, {}});
+    return Table::FromBatches(sc, {FixtureBatch(sc, std::move(cols))});
+  };
+
+  // 500 keys with 4 rows each: v = 1..4 for every key, and g alternates 0/1.
+  std::vector<std::optional<int64_t>> bk, bg, bv;
+  for (int64_t k = 1; k <= 500; ++k) {
+    for (int64_t v = 1; v <= 4; ++v) {
+      bk.push_back(k);
+      bg.push_back(v % 2);
+      bv.push_back(v);
+    }
+  }
+  bk.push_back(std::nullopt);  // A NULL key matches no outer row.
+  bg.push_back(0);
+  bv.push_back(100);
+  s.RegisterTable("agg_big", three_ints({"k", "g", "v"}, {bk, bg, bv}));
+  // Keys 7 (twice) and 9 exist in agg_big; 1000 and NULL do not match.
+  s.RegisterTable("agg_out", three_ints({"k", "g", "v"},
+                                        {{7, 7, 9, 1000, std::nullopt}, {0, 1, 1, 0, 0}, {2, 3, 1, 5, 6}}));
+
+  // SUM is NULL and COUNT is 0 for a key without rows; only keys 7 and 9 are grouped.
+  auto [sum_tbl, sum_groups] = profiled(s.Sql(
+      "SELECT o.v, (SELECT sum(b.v) FROM agg_big b WHERE b.k = o.k) AS total, "
+      "(SELECT count(*) FROM agg_big b WHERE b.k = o.k) AS n FROM agg_out o ORDER BY o.v"));
+  CHECK(IntValues(sum_tbl, 0) == (std::vector<std::optional<int64_t>>{1, 2, 3, 5, 6}));
+  CHECK(IntValues(sum_tbl, 1) == (std::vector<std::optional<int64_t>>{10, 10, 10, std::nullopt, std::nullopt}));
+  CHECK(IntValues(sum_tbl, 2) == (std::vector<std::optional<int64_t>>{4, 4, 4, 0, 0}));
+  CHECK(sum_groups <= 3);
+
+  // TPC-H Q17 shape: compare with the subquery's average (2.5 for every key).
+  auto [cmp_tbl, cmp_groups] = profiled(s.Sql(
+      "SELECT o.v FROM agg_out o WHERE o.v < (SELECT avg(b.v) FROM agg_big b WHERE b.k = o.k) ORDER BY o.v"));
+  CHECK(IntValues(cmp_tbl, 0) == (std::vector<std::optional<int64_t>>{1, 2}));
+  CHECK(cmp_groups <= 3);
+
+  // Two correlation keys, an inner filter and HAVING.
+  auto [two_tbl, two_groups] = profiled(s.Sql(
+      "SELECT o.v, (SELECT sum(b.v) FROM agg_big b WHERE b.k = o.k AND b.g = o.g AND b.v > 1 "
+      "HAVING count(*) > 1) AS total FROM agg_out o ORDER BY o.v"));
+  // g = 0 keeps v in {2, 4}; g = 1 keeps v = 3 only, which HAVING rejects.
+  CHECK(IntValues(two_tbl, 1) ==
+        (std::vector<std::optional<int64_t>>{std::nullopt, 6, std::nullopt, std::nullopt, std::nullopt}));
+  CHECK(two_groups <= 4);
+
+  // A row whose key no outer row has is not part of any subquery evaluation, so its
+  // aggregate argument is not computed: key 3 would divide by zero.
+  std::vector<std::optional<int64_t>> zk, zz;
+  for (int64_t k = 1; k <= 500; ++k) {
+    zk.push_back(k);
+    zz.push_back(k == 3 ? 0 : 1);
+  }
+  s.RegisterTable("agg_zero", TwoIntTable("k", "z", zk, zz));
+  auto zero = s.Sql("SELECT (SELECT sum(10 % b.z) FROM agg_zero b WHERE b.k = o.k) FROM agg_out o "
+                    "WHERE o.k = 9").Collect();
+  CHECK(IntValues(zero, 0) == (std::vector<std::optional<int64_t>>{0}));
+  s.RegisterTable("agg_three", IntTable("k", {3}));
+  ExpectThrows([&] {
+    (void)s.Sql("SELECT (SELECT sum(10 % b.z) FROM agg_zero b WHERE b.k = o.k) FROM agg_three o").Collect();
+  }, ErrorCode::Invalid);
+
+  // The larger side as the outer relation: every group is needed, with the same answers.
+  auto [rev_tbl, rev_groups] = profiled(s.Sql(
+      "SELECT count(*), sum(t) FROM (SELECT (SELECT sum(o.v) FROM agg_out o WHERE o.k = b.k) AS t "
+      "FROM agg_big b) x"));
+  CHECK(IntValues(rev_tbl, 0) == (std::vector<std::optional<int64_t>>{2001}));
+  // Key 7 sums to 5 on four rows, key 9 to 1 on four rows.
+  CHECK(IntValues(rev_tbl, 1) == (std::vector<std::optional<int64_t>>{24}));
+  CHECK(rev_groups <= 5);
+}
+
 }  // namespace
 
 int main() {
@@ -2240,6 +2330,7 @@ int main() {
   ConstantFoldingAndDecimalLiteralTests();
   TopKUnselectedSortKeyTests();
   JoinOrderingAndBuildFlipTests();
+  CorrelatedAggregateDemandTests();
 #ifdef QUIXOTE_TEST_PARQUET
   ParquetSqlTests();
 #endif

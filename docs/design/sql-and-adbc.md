@@ -304,6 +304,11 @@ a top-level conjunct) fail cleanly with `ErrorCode::NotImplemented`.
      top-level `WHERE` predicate is proven strictly null-rejecting on the
      absent-group value (no `COALESCE`/`IS NULL`/`CASE` recovery, no `COUNT`,
      no `HAVING`, as in Q02, Q17, Q20).
+   - Optimization: when the outer relation is estimated to have fewer rows than
+     the grouped RHS has groups, `LeftSemi` join the inner rows to the outer
+     relation's distinct correlation keys before grouping. A group no outer
+     row asks for is never read, so the result is unchanged; an error in the
+     aggregate argument of such a row is no longer raised.
 9. **Correlated non-aggregate scalar `(SELECT expr ... WHERE corr_eqs)`**:
    - Require exactly 1 output column.
    - Restrict inner to **demanded** outer correlation keys first via `LeftSemi`
