@@ -165,16 +165,25 @@ Still open at 64 cores:
   x86-64 (8 CPU threads) showed the same pattern: Q01 84 ms (hand-written
   29 ms), Q03 183 ms (37 ms), Q07 860 ms (39 ms), Q18 869 ms (21 ms), Q19 860 ms
   (32 ms). Published benchmarks still use the hand-written plans.
-- **Constant folding and decimal literal sizing (`d4ea564`, #125):** pure
-  constant scalar expressions now fold during SQL binding (`TryFoldConstant`) so
-  Parquet pruning and scan filters see literals directly while preserving
-  deferred runtime errors, and bare integer literals in decimal arithmetic,
-  comparisons, `CASE` and `COALESCE` size by their significant digit count (for
-  example, `1 - l_discount` stays `DECIMAL(16, 2)` instead of widening past 18
-  digits). Remaining planner gaps: `Op::Between` is not yet handled by Parquet
-  `MayMatch` or SIMD range selection, joins execute in SQL `FROM` order without
-  cost-based reordering, unused columns are not pruned through joins, and
-  correlated subqueries and cross-table `OR` predicates need tighter rewrites.
+- **Recent planner and SQL improvements (`d4ea564`..`09f0c11`, #125, #127, #128, #112):**
+  - Constant folding (`TryFoldConstant`) evaluates pure constant scalar
+    expressions during binding while preserving deferred runtime errors, and
+    bare integer literals in decimal arithmetic, comparisons, `CASE` and
+    `COALESCE` size by their significant digit count (for example,
+    `1 - l_discount` stays `DECIMAL(16, 2)` instead of widening past 18 digits)
+    (#125).
+  - `BETWEEN` and `BETWEEN SYMMETRIC` predicates push into Parquet row-group
+    pruning and SIMD range selection (#127).
+  - Parquet scans feeding `ORDER BY` and `ORDER BY ... LIMIT` scale across
+    worker threads using source row ordinals, and SQL `ORDER BY ... LIMIT` with
+    unselected sort keys fuses into top-K (#128).
+  - Parquet scans (`scan_parquet`, `register`, `read_parquet(...)`, and bare
+    `FROM '...'` / `DESCRIBE '...'` literals) expand `*`, `?`, `[...]`, and `**`
+    globs, and `read_parquet(?)` supports bound string parameters in ADBC
+    prepared statements (#112).
+  - Remaining planner gaps: joins execute in SQL `FROM` order without cost-based
+    reordering, unused columns are not pruned through joins, and correlated
+    subqueries and cross-table `OR` predicates need tighter rewrites.
 - ADBC 1.1 driver: `Quixote::adbc` (static) and `libquixote_adbc` (exports only
   `AdbcDriverInit` and `QuixoteAdbcDriverInit`; links no Arrow, Python or Parquet
   shared library), bundled in the Python package as `quixote.adbc`. Checked by
@@ -199,8 +208,9 @@ Still open at 64 cores:
 - Container growth differs from libstdc++: three Python memory-limit tests and
   one native join test need 3 to 35% more working memory on Windows and use
   measured Windows limits.
-- Still open on Windows: standalone C++ SDK qualification, `QUIXOTE_TASK_TRACE`,
-  and intermittent nested-schema accounting test failure (#122).
+- Still open on Windows: standalone C++ SDK qualification and
+  `QUIXOTE_TASK_TRACE` (the nested-schema accounting race in #122 was fixed by
+  releasing query metadata before waking `Wait()` callers in #129).
   The SQL front end needs about 1.5 MiB of stack at its nesting limits, more
   than a default Windows thread (1 MiB) or macOS secondary thread (512 KiB)
   provides.

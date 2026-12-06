@@ -105,20 +105,21 @@ They raise `NotImplementedError` or `ValueError`.
 ## Current planner limits
 
 The SQL frontend focuses on correctness first, and its optimizer is still early.
-It passes DuckDB's unmodified TPC-H Q01 through Q22 for correctness, and
-constant scalar expressions now fold during binding (with bare integer literals
-sized by their significant digits in decimal arithmetic). Several core planner
-passes are not built yet:
+It passes DuckDB's unmodified TPC-H Q01 through Q22 for correctness, folds
+constant scalar expressions during binding (with bare integer literals sized by
+their significant digits in decimal arithmetic), pushes `BETWEEN` predicates
+into Parquet row-group pruning and SIMD range selection, and fuses
+`ORDER BY ... LIMIT` into top-K even when sort keys are not selected. Several
+core planner passes are not built yet:
 
 - **No cost-based join reordering.** Multi-table joins run in the order tables
   appear in `FROM`, rather than choosing a cheaper join order or build side
   from table sizes and filter selectivity.
 - **No column pruning through joins.** Unused columns are still carried through
   multi-join plans instead of being dropped at the scans.
-- **Limited predicate and subquery pushdown.** `BETWEEN` predicates do not yet
-  push into Parquet row-group pruning or SIMD range selection, complex `OR`
-  predicates across tables do not split per scan, and correlated subqueries can
-  materialize more intermediate rows than the hand-written plans.
+- **Limited cross-table predicate and subquery pushdown.** Complex `OR`
+  predicates across tables do not split per scan yet, and correlated subqueries
+  can materialize more intermediate rows than the hand-written plans.
 - **Large-scale SQL performance and memory.** On TPC-H SF 100 (64 cores), five
   queries (**Q05, Q08, Q09, Q18 and Q21**) still exceed a 64 GiB query budget,
   and the other 17 take 148.5 s in total compared with about 15 s for all 22

@@ -194,6 +194,13 @@ and ADBC APIs, installed-artifact checks and the short user guide in
   draw charts from a checkout of it at `build/benchmark-data`.
 - Prioritize measured throughput, CPU use, memory and latency. Code size is a
   diagnostic, not an independent acceptance gate.
+
+## Maintainer research and release qualification notes
+
+These rules apply to maintainer release qualification and long-running research
+studies on dedicated hosts. Outside contributors opening feature or fix PRs
+only need the sections above.
+
 - Use fresh regular-file copies at a fixed launch path for timing. Preserve
   exact binaries and hashes. Preserve executable permissions when copying a
   control; a matching byte hash alone does not make it runnable.
