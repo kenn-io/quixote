@@ -520,6 +520,39 @@ def test_terminate_process_group_sends_sigterm_before_sigkill_and_sigterm_cleans
         os.kill(child_pid, 0)
 
 
+def test_timeout_kills_silent_child_after_wrapper_exits(tmp_path: Path) -> None:
+    """Force-killing the process group catches silent SIGTERM-ignoring descendants after the wrapper exits."""
+    grandchild_pid_file = tmp_path / "grandchild.pid"
+    wrapper = tmp_path / "wrapper.py"
+    wrapper.write_text(
+        "import os, pathlib, signal, subprocess, sys, time\n"
+        "gc = subprocess.Popen(\n"
+        "    [sys.executable, '-c', "
+        f"\"import os, pathlib, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        f"pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(os.getpid())); time.sleep(60)\"],\n"
+        "    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+        ")\n"
+        "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(TimeoutError):
+        pr_smoke._run_checked([sys.executable, str(wrapper)], cwd=tmp_path, timeout=0.4)
+    assert grandchild_pid_file.exists()
+    gc_pid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
+    # Give the kernel a moment to finish tearing down the SIGKILLed grandchild.
+    deadline = time.monotonic() + 2.0
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(gc_pid, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            alive = False
+            break
+    assert not alive, f"silent grandchild {gc_pid} survived wrapper exit"
+
+
 def test_eligibility_settle_cooldown_attempt_backoff_fork_and_draft() -> None:
     assert pr_smoke.evaluate_pr_eligibility(_make_pr(is_fork=True), None, now=1000.0) == (False, "fork_pr", None)
     assert pr_smoke.evaluate_pr_eligibility(_make_pr(draft=True), None, now=1000.0) == (False, "draft", None)

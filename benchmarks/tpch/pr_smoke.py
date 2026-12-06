@@ -1056,12 +1056,14 @@ def _terminate_process_group(proc: subprocess.Popen[str], grace_seconds: float =
         pass
     try:
         proc.communicate(timeout=grace_seconds)
-        return
     except (subprocess.TimeoutExpired, BaseException):
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        pass
+    # Always force-kill the process group in case the wrapper exited while a silent descendant survived.
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    if proc.poll() is None:
         proc.communicate()
 
 
