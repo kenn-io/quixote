@@ -1918,6 +1918,32 @@ void JoinOrderingAndBuildFlipTests() {
     // Pushed leaf filter on or_a drops 50 rows down to 2 rows before join build.
     CHECK(max_join_build_rows(or_prof) == 2);
 
+    // Arithmetic and casts over literals fold to one literal, so arms written as in
+    // TPC-H Q19 (`l_quantity <= 1 + 10`) still filter both leaves before the join.
+    auto q_fold = s.Sql(
+        "SELECT or_a.k, or_b.z FROM or_a, or_b WHERE "
+        "(or_a.k = or_b.k AND or_a.y = 1 + 2 AND or_b.z BETWEEN 2 + 1 AND CAST(3 AS BIGINT)) OR "
+        "(or_a.k = or_b.k AND or_a.y = 10 - 5 AND or_b.z = CAST('5' AS BIGINT)) "
+        "ORDER BY or_a.k, or_b.z");
+    auto [fold_tbl, fold_prof] = run_profiled(q_fold);
+    CHECK(IntValues(fold_tbl, 0) == (std::vector<std::optional<int64_t>>{3, 3, 5, 5}));
+    CHECK(IntValues(fold_tbl, 1) == (std::vector<std::optional<int64_t>>{3, 3, 5, 5}));
+    CHECK(max_join_build_rows(fold_prof) == 2);
+
+    // A constant that cannot be evaluated stays in the join's filter, so it fails only
+    // when some pair of rows joins. Filtering th_c by `z = CAST(300 AS TINYINT) OR z = 1`
+    // would fail although no keys match.
+    s.RegisterTable("th_c", TwoIntTable("k", "z", {1}, {0}));
+    s.RegisterTable("th_d", TwoIntTable("k", "flag", {2}, {1}));
+    const std::string unfoldable =
+        " WHERE (th_c.k = d.k AND d.flag = 99 AND th_c.z = CAST(300 AS TINYINT)) OR "
+        "(th_c.k = d.k AND d.flag = 1 AND th_c.z = 1)";
+    CHECK(s.Sql("SELECT th_c.k FROM th_c, th_d d" + unfoldable).Collect().num_rows() == 0);
+    s.RegisterTable("th_d_match", TwoIntTable("k", "flag", {1}, {1}));
+    ExpectThrows([&] {
+      (void)s.Sql("SELECT th_c.k FROM th_c, th_d_match d" + unfoldable).Collect();
+    }, ErrorCode::Invalid);
+
     // Throwing OR arm (integer % throws on zero):
     // 1. Must NOT extract onto leaf th_a and fail prematurely on unmatched key k=1.
     s.RegisterTable("th_a", TwoIntTable("k", "z", {1, 2}, {0, 1}));

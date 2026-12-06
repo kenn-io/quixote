@@ -692,7 +692,7 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
   if (!st.inferred_params && !has_throwing_multi) {
     for (const auto& pi : multi) {
       if (pi.synthetic_key_only || pi.ast.kind != ExprKind::Binary || pi.ast.text != "or") continue;
-      auto leaf_filters = ExtractOrLeafFilters(pi.ast, leaves);
+      auto leaf_filters = ExtractOrLeafFilters(st, pi.ast, leaves);
       for (size_t i = 0; i < leaves.size(); ++i) {
         if (!CanSafelyPushFilterOntoLeaf(leaves[i].query)) continue;
         for (const auto& f : leaf_filters[i].filters) {
@@ -719,7 +719,7 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
     for (const auto& p : subquery_preds) {
       if (!st.inferred_params && !has_throwing_multi && !deferred_prior_subquery &&
           p.kind == ExprKind::InSubquery && !p.flag && p.args.size() == 1 &&
-          !ContainsSubquery(p.args[0]) && IsNonThrowingExprAst(p.args[0])) {
+          !ContainsSubquery(p.args[0])) {
         std::set<size_t> deps;
         CollectLeafDeps(p.args[0], leaves, deps);
         if (deps.size() == 1 && CanSafelyPushFilterOntoLeaf(leaves[*deps.begin()].query) &&

@@ -22,39 +22,6 @@
 
 namespace quixote::sql {
 
-bool IsNonThrowingExprAst(const ExprAst& ast) {
-  switch (ast.kind) {
-    case ExprKind::Column:
-    case ExprKind::Number:
-    case ExprKind::String:
-    case ExprKind::Boolean:
-    case ExprKind::Null:
-    case ExprKind::Date:
-    case ExprKind::Timestamp:
-    case ExprKind::Interval:
-    case ExprKind::Decimal:
-    case ExprKind::Param:
-      return true;
-    case ExprKind::IsNull:
-    case ExprKind::IsBool:
-    case ExprKind::Between:
-    case ExprKind::Like:
-    case ExprKind::InList:
-      return std::ranges::all_of(ast.args, IsNonThrowingExprAst);
-    case ExprKind::Unary:
-      return ast.text == "not" && std::ranges::all_of(ast.args, IsNonThrowingExprAst);
-    case ExprKind::Binary: {
-      const bool safe_op = ast.text == "and" || ast.text == "or" ||
-                           ast.text == "=" || ast.text == "!=" || ast.text == "<>" ||
-                           ast.text == "<" || ast.text == "<=" || ast.text == ">" || ast.text == ">=" ||
-                           ast.text == "is_distinct_from" || ast.text == "is_not_distinct_from";
-      return safe_op && std::ranges::all_of(ast.args, IsNonThrowingExprAst);
-    }
-    default:
-      return false;
-  }
-}
-
 bool IsNonThrowingBound(const std::vector<ColumnRef>& cols, const Expr& expr) {
   Schema sc;
   sc.fields.reserve(cols.size());
@@ -95,7 +62,6 @@ bool HasThrowingMultiLeafPred(PlannerState& st,
   }
   for (const auto& pi : multi) {
     if (pi.synthetic_key_only) continue;
-    if (!IsNonThrowingExprAst(pi.ast)) return true;
     auto pb = CoerceTo(st, BindExpr(st, pi.ast, combined, nullptr, nullptr, Type::Boolean),
                        Type::Boolean, pi.ast.pos);
     if (!IsNonThrowingBound(combined, pb.expr)) return true;
@@ -367,9 +333,11 @@ Relation ExecuteFromOrderInnerJoins(PlannerState& st,
 
 }  // namespace
 
-std::vector<OrLeafFilters> ExtractOrLeafFilters(const ExprAst& or_pred,
+std::vector<OrLeafFilters> ExtractOrLeafFilters(PlannerState& st,
+                                                const ExprAst& or_pred,
                                                 const std::vector<Relation>& leaves) {
   std::vector<OrLeafFilters> out(leaves.size());
+  if (st.inferred_params) return out;
   std::vector<const ExprAst*> arms;
   SplitDisjuncts(or_pred, arms);
   if (arms.size() < 2) return out;
@@ -381,17 +349,20 @@ std::vector<OrLeafFilters> ExtractOrLeafFilters(const ExprAst& or_pred,
   }
 
   for (size_t leaf = 0; leaf < leaves.size(); ++leaf) {
-    // Collect non-throwing single-leaf conjuncts for `leaf` in every arm.
+    // Collect non-throwing single-leaf conjuncts for `leaf` in every arm (verified after
+    // binding so constant-folded expressions such as `1 + 10` or `CAST('1994-01-01' AS DATE)`
+    // are recognized as safe literals).
     std::vector<std::vector<const ExprAst*>> per_arm(arms.size());
     bool every_arm_constrained = true;
     for (size_t a = 0; a < arms.size(); ++a) {
       for (const ExprAst* c : arm_conjs[a]) {
-        if (!IsNonThrowingExprAst(*c)) continue;
         std::set<size_t> deps;
         CollectLeafDeps(*c, leaves, deps);
-        if (deps.size() == 1 && *deps.begin() == leaf) {
-          per_arm[a].push_back(c);
-        }
+        if (deps.size() != 1 || *deps.begin() != leaf) continue;
+        auto cb = CoerceTo(st, BindExpr(st, *c, leaves[leaf].columns, nullptr, nullptr, Type::Boolean),
+                           Type::Boolean, c->pos);
+        if (!IsNonThrowingBound(leaves[leaf].columns, cb.expr)) continue;
+        per_arm[a].push_back(c);
       }
       if (per_arm[a].empty()) {
         every_arm_constrained = false;

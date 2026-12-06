@@ -181,9 +181,23 @@ Still open at 64 cores:
     `FROM '...'` / `DESCRIBE '...'` literals) expand `*`, `?`, `[...]`, and `**`
     globs, and `read_parquet(?)` supports bound string parameters in ADBC
     prepared statements (#112).
-  - Remaining planner gaps: joins execute in SQL `FROM` order without cost-based
-    reordering, unused columns are not pruned through joins, and correlated
-    subqueries and cross-table `OR` predicates need tighter rewrites.
+- **Cost-based planning (#136, #139):** joins are ordered from metadata-only
+  cardinality estimates, unused columns are pruned through the whole plan, and
+  a cross-table `OR` also filters each table that every arm restricts.
+- **SF 10 after the Q19 fix (`16d4621` plus this change; shared 128-CPU Linux
+  host under load averages of 30 to 100, 32 threads, 6.4 GiB query budget,
+  median of three best-of-3 warm rounds):** all 22 SQL queries pass. Q19 fell
+  from 1,744 ms to 92 ms (hand-written 74 ms). Its `OR` arms compare with
+  `1 + 10`-style constants, and a syntactic check treated any arithmetic as
+  able to fail, which disabled `OR` filter extraction; the check now runs on
+  the bound, constant-folded expression. The other 21 plans are unchanged.
+- **Remaining SQL gaps at SF 10 (same runs, SQL against hand-written):** Q17
+  1,517 ms against 83 ms and 4.9 GiB peak working memory against 0.07 GiB
+  (the correlated `avg` groups all of `lineitem`), Q20 610 ms against 95 ms
+  and 2.0 GiB (same cause), Q10 440 ms against 143 ms, Q13 190 ms against
+  94 ms, Q21 334 ms against 162 ms and Q02 114 ms against 48 ms. The rest are
+  within 1.3 times. These are diagnostic timings on a busy host, not suite
+  results; SF 100 is not remeasured.
 - ADBC 1.1 driver: `Quixote::adbc` (static) and `libquixote_adbc` (exports only
   `AdbcDriverInit` and `QuixoteAdbcDriverInit`; links no Arrow, Python or Parquet
   shared library), bundled in the Python package as `quixote.adbc`. Checked by

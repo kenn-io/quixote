@@ -7,9 +7,6 @@
 
 namespace quixote::sql {
 
-// Conservative pure-AST check: true only when the expression cannot throw at runtime.
-bool IsNonThrowingExprAst(const ExprAst& ast);
-
 // Checks whether a bound boolean Expr is guaranteed non-throwing on `cols`.
 bool IsNonThrowingBound(const std::vector<ColumnRef>& cols, const Expr& expr);
 
@@ -45,7 +42,8 @@ struct OrLeafFilters {
 // Given a multi-leaf top-level OR disjunction, extract sound non-throwing single-leaf
 // filters (common conjuncts factored out + per-arm leaf disjunction) for each leaf.
 // The caller must keep the original OR predicate as a residual filter.
-std::vector<OrLeafFilters> ExtractOrLeafFilters(const ExprAst& or_pred,
+std::vector<OrLeafFilters> ExtractOrLeafFilters(PlannerState& st,
+                                                const ExprAst& or_pred,
                                                 const std::vector<Relation>& leaves);
 
 // Cost-based DPccp join ordering (N <= 12) with equivalence-class transitive closure

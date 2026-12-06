@@ -10,6 +10,9 @@ published to PyPI.
 
 ## Unreleased
 
+- SQL `OR` conditions across joined tables now filter each table before the
+  join when their arms use constant arithmetic or casts, such as
+  `l_quantity <= 1 + 10`. TPC-H Q19 runs about 19 times faster at SF 10.
 - Added metadata-only cardinality estimation (using Parquet row-group bounds
   and filter selectivity), DPccp cost-based join ordering with equality
   equivalence classes, per-leaf `OR` filter extraction, selective single-leaf
