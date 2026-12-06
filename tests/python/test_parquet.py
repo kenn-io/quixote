@@ -1716,3 +1716,99 @@ def test_filtered_chunk_reads_leave_rejected_payload_unread(tmp_path):
         assert result.num_rows == 0
         op, = (op for op in result.profile.operators if op["name"] == "ParquetScan")
         assert op["io_bytes"] == expected_bytes
+
+
+def test_between_contradictory_ranges_skip_corrupt_pages(tmp_path):
+    path = tmp_path / "between-contradictory.parquet"
+    pq.write_table(
+        pa.table({
+            "x": pa.array([-10, 10], type=pa.int64()),
+            "i32": pa.array([-10, 10], type=pa.int32()),
+        }),
+        path,
+        use_dictionary=False,
+        write_statistics=False,
+        compression="NONE",
+    )
+    corrupt_data_page(path, 0, 0)
+    corrupt_data_page(path, 0, 1)
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        session.register("t", session.scan_parquet(str(path)))
+        for sql in [
+            "SELECT x FROM t WHERE x BETWEEN 10 AND 5",
+            "SELECT x FROM t WHERE x BETWEEN 5 AND 10 AND x > 12",
+            "SELECT x FROM t WHERE x BETWEEN 5 AND 10 AND x < 5",
+            "SELECT x FROM t WHERE x BETWEEN SYMMETRIC 10 AND 5 AND x > 12",
+            "SELECT i32 FROM t WHERE i32 BETWEEN 10 AND 5",
+            "SELECT i32 FROM t WHERE i32 BETWEEN 1 AND 5 AND i32 > 6",
+            "SELECT x FROM t WHERE x BETWEEN NULL AND 5",
+            "SELECT x FROM t WHERE x BETWEEN 5 AND NULL",
+            "SELECT x FROM t WHERE x BETWEEN SYMMETRIC NULL AND 5",
+        ]:
+            assert pa.table(session.sql(sql).collect()).num_rows == 0, sql
+
+
+def test_between_nan_and_unsigned_pruning(tmp_path):
+    # Float64 with NaN in group 0 only and finite values in group 1.
+    fpath = tmp_path / "between-floats.parquet"
+    pq.write_table(
+        pa.table({
+            "id": pa.array([0, 1, 2, 3], type=pa.int64()),
+            "f": pa.array([float("nan"), 1.0, 10.0, 20.0], type=pa.float64()),
+        }),
+        fpath,
+        row_group_size=2,
+        write_statistics=True,
+        compression="NONE",
+    )
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        session.register("ft", session.scan_parquet(str(fpath)))
+        res = session.sql("SELECT id FROM ft WHERE f BETWEEN 1.0 AND 2.0").collect(profile=True)
+        assert pa.table(res)["id"].to_pylist() == [1]
+        scan, = (op for op in res.profile.operators if op["name"] == "ParquetScan")
+        assert (scan["row_groups_total"], scan["row_groups_pruned"]) == (2, 1)
+
+        # NaN is ordered above +inf: BETWEEN 15.0 AND NaN matches both 20.0 (group 1) and NaN (group 0).
+        res_nan = session.sql(
+            "SELECT id FROM ft WHERE f BETWEEN 15.0 AND (0.0e0 / 0.0e0) ORDER BY id"
+        ).collect(profile=True)
+        assert pa.table(res_nan)["id"].to_pylist() == [0, 3]
+
+        # Asymmetric BETWEEN NaN AND 15.0 is empty and prunes both groups.
+        res_empty = session.sql(
+            "SELECT id FROM ft WHERE f BETWEEN (0.0e0 / 0.0e0) AND 15.0"
+        ).collect(profile=True)
+        assert pa.table(res_empty).num_rows == 0
+        scan, = (op for op in res_empty.profile.operators if op["name"] == "ParquetScan")
+        assert (scan["row_groups_total"], scan["row_groups_pruned"]) == (2, 2)
+
+        # Symmetric BETWEEN SYMMETRIC NaN AND 15.0 matches NaN (group 0) and 20.0 (group 1).
+        res_sym = session.sql(
+            "SELECT id FROM ft WHERE f BETWEEN SYMMETRIC (0.0e0 / 0.0e0) AND 15.0 ORDER BY id"
+        ).collect()
+        assert pa.table(res_sym)["id"].to_pylist() == [0, 3]
+
+    # UInt64 crossing the signed 64-bit boundary.
+    upath = tmp_path / "between-u64.parquet"
+    lo = (1 << 63) - 10
+    hi = (1 << 63) + 10
+    pq.write_table(
+        pa.table({
+            "id": pa.array([0, 1, 2, 3], type=pa.int64()),
+            "u": pa.array([1, lo, hi, hi + 100], type=pa.uint64()),
+        }),
+        upath,
+        row_group_size=2,
+        write_statistics=True,
+        compression="NONE",
+    )
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        session.register("ut", session.scan_parquet(str(upath)))
+        res = session.sql(
+            "SELECT id FROM ut WHERE u BETWEEN "
+            "(CAST(9223372036854775807 AS UBIGINT) + CAST(11 AS UBIGINT)) AND "
+            "(CAST(9223372036854775807 AS UBIGINT) + CAST(61 AS UBIGINT))"
+        ).collect(profile=True)
+        assert pa.table(res)["id"].to_pylist() == [2]
+        scan, = (op for op in res.profile.operators if op["name"] == "ParquetScan")
+        assert (scan["row_groups_total"], scan["row_groups_pruned"]) == (2, 1)

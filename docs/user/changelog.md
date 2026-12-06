@@ -16,6 +16,9 @@ published to PyPI.
 - Bare SQL integer literals in decimal arithmetic, comparisons, `CASE`, and
   `COALESCE` use their significant digit count (for example, `1 - l_discount`
   stays `DECIMAL(16, 2)` instead of widening to `DECIMAL(22, 2)`).
+- `BETWEEN` and `BETWEEN SYMMETRIC` predicates participate in Parquet row-group
+  and page-index pruning, contradictory-range short-circuiting, SIMD range
+  selection, and fused decimal product reductions.
 
 ## 0.2.0
 

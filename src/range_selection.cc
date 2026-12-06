@@ -2,6 +2,7 @@
 #include "scan_predicate.h"
 #include <algorithm>
 #include <bit>
+#include <utility>
 #include "string_ops.h"
 #include "quixote/error.h"
 
@@ -13,28 +14,86 @@ bool AddComparison(const BoundExpr& expr, std::span<const Column> input, uint64_
     return AddComparison(*expr.left, input, begin, ranges, indices) &&
            AddComparison(*expr.right, input, begin, ranges, indices);
   }
+  auto unwrap_col = [](const BoundExpr* e) -> const BoundExpr* {
+    if (e && e->op == Op::Cast && e->type == Type::Int64 &&
+        e->left->type == Type::Int32 && e->left->op == Op::Column) return e->left.get();
+    return e;
+  };
+  auto unwrap_lit = [](const BoundExpr& e) -> const BoundExpr& {
+    // Integer literals enter both public APIs as Int64. An explicit Int32 cast
+    // is exact when its literal fits the physical lane, checked below.
+    if (e.op == Op::Cast && e.type == Type::Int32 && e.left->type == Type::Int64) return *e.left;
+    return e;
+  };
+  auto extract_bound = [](const BoundExpr& column, const Column& data, const BoundExpr& literal,
+                          bool allow_int64, unsigned& width, Int128& bound) -> bool {
+    if (literal.op != Op::Literal) return false;
+    if (column.type == Type::Int32 || column.type == Type::Date32 || column.type.id() == TypeId::kTime32) {
+      width = 4;
+      bound = literal.value;
+      return true;
+    }
+    if (allow_int64 && (column.type == Type::Int64 || column.type == Type::Date64() ||
+                        column.type.id() == TypeId::Timestamp || column.type.id() == TypeId::kTime64)) {
+      width = 8;
+      bound = literal.value;
+      return true;
+    }
+    if (column.type.id() == TypeId::Decimal128 && data.value_width) {
+      width = data.value_width;
+      bound = literal.decimal;
+      int delta = column.type.scale() - literal.type.scale();
+      return delta >= 0 && !__builtin_mul_overflow(bound, DecimalPower(delta), &bound);
+    }
+    return false;
+  };
+  auto apply_range = [&](size_t col_index, const Column& data, unsigned width, Int128 min, Int128 max,
+                         Int128 lo, Int128 hi) -> bool {
+    if (lo > hi) { lo = 1; hi = 0; }
+    size_t i = 0;
+    while (i < ranges.size && indices[i] != col_index) ++i;
+    if (i == ranges.size) {
+      if (i == indices.size()) return false;
+      indices[i] = col_index;
+      auto offset = begin + data.offset;
+      ranges.columns[i] = {data.values.data() + offset * width,
+          data.validity.size() ? reinterpret_cast<const uint8_t*>(data.validity.data()) : nullptr,
+          offset, width, static_cast<int64_t>(min), static_cast<int64_t>(max)};
+      ++ranges.size;
+    }
+    auto& range = ranges.columns[i];
+    range.lower = std::max(range.lower, static_cast<int64_t>(lo));
+    range.upper = std::min(range.upper, static_cast<int64_t>(hi));
+    return true;
+  };
+  if (expr.op == Op::Between) {
+    if (!expr.left || !expr.right || !expr.otherwise) return false;
+    const auto* col = unwrap_col(expr.left.get());
+    if (!col || col->op != Op::Column) return false;
+    const auto& data = input[col->column];
+    unsigned width = 0, hi_width = 0;
+    Int128 lo_bound = 0, hi_bound = 0;
+    if (!extract_bound(*col, data, unwrap_lit(*expr.right), true, width, lo_bound) ||
+        !extract_bound(*col, data, unwrap_lit(*expr.otherwise), true, hi_width, hi_bound))
+      return false;
+    const Int128 min = width == 4 ? INT32_MIN : INT64_MIN;
+    const Int128 max = width == 4 ? INT32_MAX : INT64_MAX;
+    // Leave out-of-range literals to the expression evaluator, including cast errors.
+    if (lo_bound < min || lo_bound > max || hi_bound < min || hi_bound > max) return false;
+    if (expr.value && lo_bound > hi_bound) std::swap(lo_bound, hi_bound);
+    return apply_range(col->column, data, width, min, max, lo_bound, hi_bound);
+  }
   if (expr.op != Op::Less && expr.op != Op::LessEqual && expr.op != Op::Equal) return false;
-  const bool reversed = expr.right->op == Op::Column;
-  const auto& column = reversed ? *expr.right : *expr.left;
+  const auto* lhs_col = unwrap_col(expr.left.get());
+  const auto* rhs_col = unwrap_col(expr.right.get());
+  const bool reversed = rhs_col && rhs_col->op == Op::Column;
+  const auto* col = reversed ? rhs_col : lhs_col;
   const auto& operand = reversed ? *expr.left : *expr.right;
-  // Integer literals enter both public APIs as Int64. An explicit Int32 cast
-  // is exact when its literal fits the physical lane, checked below.
-  const bool int32_cast = operand.op == Op::Cast && operand.type == Type::Int32 &&
-                          operand.left->type == Type::Int64;
-  const auto& literal = int32_cast ? *operand.left : operand;
-  if (column.op != Op::Column || literal.op != Op::Literal) return false;
-  const auto& data = input[column.column];
-  unsigned width;
-  Int128 bound;
-  if (column.type == Type::Int32 || column.type == Type::Date32) {
-    width = 4;
-    bound = literal.value;
-  } else if (column.type.id() == TypeId::Decimal128 && data.value_width) {
-    width = data.value_width;
-    bound = literal.decimal;
-    int delta = column.type.scale() - literal.type.scale();
-    if (delta < 0 || __builtin_mul_overflow(bound, DecimalPower(delta), &bound)) return false;
-  } else return false;
+  if (!col || col->op != Op::Column) return false;
+  const auto& data = input[col->column];
+  unsigned width = 0;
+  Int128 bound = 0;
+  if (!extract_bound(*col, data, unwrap_lit(operand), false, width, bound)) return false;
   const Int128 min = width == 4 ? INT32_MIN : INT64_MIN;
   const Int128 max = width == 4 ? INT32_MAX : INT64_MAX;
   // Leave out-of-range literals to the expression evaluator, including cast errors.
@@ -43,22 +102,7 @@ bool AddComparison(const BoundExpr& expr, std::span<const Column> input, uint64_
   if (expr.op == Op::Equal) lo = hi = bound;
   else if (reversed) lo = bound + (expr.op == Op::Less);
   else hi = bound - (expr.op == Op::Less);
-  if (lo > hi) { lo = 1; hi = 0; }
-  size_t i = 0;
-  while (i < ranges.size && indices[i] != column.column) ++i;
-  if (i == ranges.size) {
-    if (i == indices.size()) return false;
-    indices[i] = column.column;
-    auto offset = begin + data.offset;
-    ranges.columns[i] = {data.values.data() + offset * width,
-        data.validity.size() ? reinterpret_cast<const uint8_t*>(data.validity.data()) : nullptr,
-        offset, width, static_cast<int64_t>(min), static_cast<int64_t>(max)};
-    ++ranges.size;
-  }
-  auto& range = ranges.columns[i];
-  range.lower = std::max(range.lower, static_cast<int64_t>(lo));
-  range.upper = std::min(range.upper, static_cast<int64_t>(hi));
-  return true;
+  return apply_range(col->column, data, width, min, max, lo, hi);
 }
 }
 
@@ -110,10 +154,25 @@ bool StringPredicate::Matches(std::string_view text) const {
 bool IsNonThrowingScanExpr(const BoundExpr& e) {
   switch (e.op) {
     case Op::Column: case Op::Literal: case Op::TypedNull: return true;
-    case Op::Cast:
-      if (e.type == Type::Int64 && e.left->type == Type::Int32 && e.left->op == Op::Column) return true;
-      return e.type == Type::Int32 && e.left->op == Op::Literal && e.left->type == Type::Int64 &&
+    case Op::Cast: {
+      const auto from = e.left->type, to = e.type;
+      auto int_digits = [](Type t) {
+        return t.integer_bits() == 64 ? (t.is_unsigned_integer() ? 20 : 19)
+             : t.integer_bits() == 32 ? 10
+             : t.integer_bits() == 16 ? 5 : 3;
+      };
+      if (e.left->op == Op::Column &&
+          ((from == Type::Float32 && to == Type::Float64) ||
+           (from.integer_bits() && to.integer_bits() &&
+            ((from.is_unsigned_integer() == to.is_unsigned_integer() && to.integer_bits() >= from.integer_bits()) ||
+             (!to.is_unsigned_integer() && to.integer_bits() > from.integer_bits()))) ||
+           (from.integer_bits() && to.id() == TypeId::Decimal128 && !to.scale() &&
+            to.precision() >= int_digits(from)))) {
+        return true;
+      }
+      return to == Type::Int32 && e.left->op == Op::Literal && from == Type::Int64 &&
              e.left->value >= INT32_MIN && e.left->value <= INT32_MAX;
+    }
     case Op::Equal: case Op::NotEqual: case Op::Less: case Op::LessEqual: case Op::IsDistinctFrom:
     case Op::And: case Op::Or: case Op::Not: case Op::IsNull: case Op::IsNotNull:
     case Op::StartsWith: case Op::EndsWith: case Op::Contains: case Op::Like: case Op::IsIn:

@@ -1,5 +1,5 @@
 """SQL results on small inputs where a planner shortcut would change the answer."""
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 import gc
 import math
@@ -549,3 +549,102 @@ def test_constant_folding_enables_parquet_row_group_pruning(tmp_path):
             assert pa.table(result)["x"].to_pylist() == want_x
             scan = next(op for op in result.profile.operators if op["name"] == "ParquetScan")
             assert scan["row_groups_total"] == 2 and scan["row_groups_pruned"] == 1, sql
+
+
+@pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+def test_between_enables_parquet_pruning_page_index_and_fused_q6(tmp_path):
+    import pyarrow.parquet as pq
+
+    # Multi-row-group, multi-page Parquet file with statistics and page indexes.
+    path = tmp_path / "between_prune.parquet"
+    n = 1024
+    pq.write_table(
+        pa.table({
+            "i32": pa.array(list(range(n)), type=pa.int32()),
+            "i64": pa.array(list(range(n)), type=pa.int64()),
+            "d": pa.array([Decimal(i) / Decimal(100) for i in range(n)], pa.decimal128(15, 2)),
+            "dt": pa.array([date(2024, 1, 1) + timedelta(days=i) for i in range(n)], type=pa.date32()),
+            "s": pa.array([f"k{i:04d}" for i in range(n)], type=pa.string()),
+            "ls": pa.array([f"k{i:04d}" for i in range(n)], type=pa.large_string()),
+        }),
+        path,
+        row_group_size=512,
+        max_rows_per_page=128,
+        write_batch_size=128,
+        use_dictionary=False,
+        write_statistics=True,
+        write_page_index=True,
+        store_decimal_as_integer=True,
+        compression="NONE",
+    )
+    with make_runtime(cpu_threads=2, io_threads=1) as rt, qe.Session(rt) as s:
+        s.register("bt", s.scan_parquet(path))
+        for sql, want in [
+            ("SELECT i32 FROM bt WHERE i32 BETWEEN 700 AND 702 ORDER BY i32", [700, 701, 702]),
+            ("SELECT i32 FROM bt WHERE i32 BETWEEN SYMMETRIC 702 AND 700 ORDER BY i32", [700, 701, 702]),
+            ("SELECT i32 FROM bt WHERE i64 BETWEEN 700 AND 702 ORDER BY i32", [700, 701, 702]),
+            ("SELECT i32 FROM bt WHERE d BETWEEN 7.01 - 0.01 AND 7.01 + 0.01 ORDER BY i32", [700, 701, 702]),
+            ("SELECT i32 FROM bt WHERE d BETWEEN 7.005 AND 7.025 ORDER BY i32", [701, 702]),
+            ("SELECT i32 FROM bt WHERE dt BETWEEN DATE '2024-01-01' + INTERVAL '700' DAY AND DATE '2024-01-01' + INTERVAL '702' DAY ORDER BY i32", [700, 701, 702]),
+            ("SELECT i32 FROM bt WHERE s BETWEEN 'k0700' AND 'k0702' ORDER BY i32", [700, 701, 702]),
+            ("SELECT i32 FROM bt WHERE ls BETWEEN 'k0700' AND 'k0702' ORDER BY i32", [700, 701, 702]),
+            ("SELECT i32 FROM bt WHERE i32 BETWEEN 700.5 AND 702.5 ORDER BY i32", [701, 702]),
+        ]:
+            res = s.sql(sql).collect(profile=True)
+            assert pa.table(res)["i32"].to_pylist() == want, sql
+            scan = next(op for op in res.profile.operators if op["name"] == "ParquetScan")
+            assert scan["row_groups_total"] == 2 and scan["row_groups_pruned"] == 1, sql
+            assert scan["pages_pruned"] > 0, sql
+
+        # Checked errors before or inside BETWEEN (or in an unsplit AND) must not be pruned away.
+        for bad_sql in [
+            "SELECT i32 FROM bt WHERE 1 % 0 = 0 AND i32 BETWEEN 702 AND 700",
+            "SELECT i32 FROM bt WHERE i32 BETWEEN 702 AND (1 % 0)",
+            "SELECT i32 FROM bt WHERE (i32 BETWEEN 702 AND 700 AND 1 % 0 = 0) OR FALSE",
+        ]:
+            with pytest.raises(ValueError):
+                s.sql(bad_sql).collect()
+
+    # SQL TPC-H Q06 shape with BETWEEN hits the fused FilterAggregate.PartialSum fast path
+    # and prunes disjoint row groups.
+    q6_path = tmp_path / "q6_between.parquet"
+    pq.write_table(
+        pa.table({
+            "l_shipdate": pa.array(
+                [date(1993, 6, 1)] * 64 + [date(1994, 6, 1)] * 64,
+                type=pa.date32(),
+            ),
+            "l_discount": pa.array(
+                [Decimal("0.06")] * 64 + [Decimal("0.04")] * 32 + [Decimal("0.06")] * 32,
+                pa.decimal128(15, 2),
+            ),
+            "l_quantity": pa.array(
+                [Decimal("10.00")] * 128,
+                pa.decimal128(15, 2),
+            ),
+            "l_extendedprice": pa.array(
+                [Decimal("100.00")] * 128,
+                pa.decimal128(15, 2),
+            ),
+        }),
+        q6_path,
+        row_group_size=64,
+        write_statistics=True,
+        store_decimal_as_integer=True,
+        use_dictionary=False,
+        compression="NONE",
+    )
+    with make_runtime(cpu_threads=1, io_threads=1) as rt, qe.Session(rt) as s:
+        s.register("lineitem", s.scan_parquet(q6_path))
+        res = s.sql("""
+            SELECT sum(l_extendedprice * l_discount) AS revenue
+            FROM lineitem
+            WHERE l_shipdate >= DATE '1994-01-01'
+              AND l_shipdate < DATE '1994-01-01' + INTERVAL '1' YEAR
+              AND l_discount BETWEEN 0.06 - 0.01 AND 0.06 + 0.01
+              AND l_quantity < 24
+        """).collect(profile=True)
+        assert pa.table(res).to_pydict() == {"revenue": [Decimal("192.0000")]}
+        scan = next(op for op in res.profile.operators if op["name"] == "ParquetScan")
+        assert scan["row_groups_total"] == 2 and scan["row_groups_pruned"] == 1
+        assert any(span["name"] == "FilterAggregate.PartialSum" for span in res.profile.spans)
