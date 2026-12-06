@@ -539,11 +539,18 @@ def test_read_parquet_parameters_and_globs(conn, tmp_path):
         cur.execute(f"SELECT sum(v) FROM '{tmp_path / '**' / '*.parquet'}'")
         assert cur.fetchall() == [(60,)]
 
-        # Prepared INSERT FROM read_parquet(?) infers Utf8 and runs
+        # Prepared INSERT FROM read_parquet(?) infers Utf8 and preserves destination types
         cur.execute("CREATE TABLE dst (id BIGINT, v BIGINT, name VARCHAR)")
         assert cur.adbc_prepare("INSERT INTO dst SELECT * FROM read_parquet(?)").field(0).type == pa.string()
         cur.execute("INSERT INTO dst SELECT * FROM read_parquet(?)", (str(tmp_path / "**" / "*.parquet"),))
         assert cur.rowcount == 3
+
+        cur.execute("CREATE TABLE dst_dates (d DATE)")
+        date_ins = cur.adbc_prepare("INSERT INTO dst_dates SELECT ? FROM read_parquet(?)")
+        assert [date_ins.field(i).type for i in range(2)] == [pa.date32(), pa.string()]
+        # Stronger source-expression constraints still take precedence over the destination column type.
+        override_ins = cur.adbc_prepare("INSERT INTO dst_dates SELECT $1 FROM read_parquet($2) WHERE $1 = '2024-01-01'")
+        assert [override_ins.field(i).type for i in range(2)] == [pa.string(), pa.string()]
 
         # Error cases: NULL parameter, non-string parameter, unmatched glob
         with pytest.raises(Exception, match="NULL"):

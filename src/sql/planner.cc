@@ -2160,10 +2160,9 @@ PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st
     }
   }
   if (st.inferred_params && st.params.empty() && !st.inferred_params->empty()) {
-    // Plan the source query directly so Tier 1 source constraints stay separate from
-    // Tier 2 INSERT destination column types.
-    Relation src = PlanQuery(st, copied);
-    st.insert_values = nullptr;
+    // Record direct SELECT ? -> destination column types (Tier 2) before planning the
+    // source query so an UnboundTableParam (e.g. read_parquet(?)) preserves them while
+    // still letting Tier 1 source-expression constraints take precedence.
     if (st.inferred_insert_types.size() < st.inferred_params->size()) {
       st.inferred_insert_types.resize(st.inferred_params->size());
     }
@@ -2173,6 +2172,10 @@ PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st
       }
     };
     for (const auto& [index, type] : param_items) record_insert_type(index, type);
+    // Plan the source query directly so Tier 1 source constraints stay separate from
+    // Tier 2 INSERT destination column types.
+    Relation src = PlanQuery(st, copied);
+    st.insert_values = nullptr;
     for (size_t i = 0; i < source_of.size(); ++i) {
       if (!source_of[i] || *source_of[i] >= src.columns.size()) continue;
       const auto& col = src.columns[*source_of[i]];
