@@ -927,12 +927,88 @@ void ReviewRegressionTests() {
   }
 }
 
+void ConstantFoldingAndDecimalLiteralTests() {
+  auto rt = MakeTestRuntime({2, 1, 16 << 20});
+  Session s(rt, 4 << 20);
+  s.RegisterTable("t", TwoIntTable("id", "x", {1, 2}, {-5, 0}));
+  s.RegisterTable("empty_t", TwoIntTable("id", "x", {}, {}));
+
+  // Integer literals meeting Decimal128 keep their significant digit count so narrow
+  // decimal arithmetic stays within 18 digits; explicit casts and bound parameters
+  // keep their full integer width.
+  {
+    auto q1 = s.Sql("SELECT 1 - CAST(0.05 AS DECIMAL(15, 2)) AS a,"
+                    " -1 - CAST(0.05 AS DECIMAL(15, 2)) AS b,"
+                    " 00001 - CAST(0.05 AS DECIMAL(15, 2)) AS c,"
+                    " 1000 * CAST(0.05 AS DECIMAL(10, 2)) AS d,"
+                    " CAST(1 AS BIGINT) - CAST(0.05 AS DECIMAL(15, 2)) AS e,"
+                    " COALESCE(CAST(0.05 AS DECIMAL(38, 25)), 0) AS f");
+    const auto& fields = q1.schema().fields;
+    CHECK(fields[0].type == Type::Decimal128(16, 2));
+    CHECK(fields[1].type == Type::Decimal128(16, 2));
+    CHECK(fields[2].type == Type::Decimal128(16, 2));
+    CHECK(fields[3].type == Type::Decimal128(15, 2));
+    CHECK(fields[4].type == Type::Decimal128(22, 2));
+    CHECK(fields[5].type == Type::Decimal128(38, 25));
+    auto res = q1.Collect();
+    CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{95}));
+    CHECK(IntValues(res, 1) == (std::vector<std::optional<int64_t>>{-105}));
+    CHECK(IntValues(res, 2) == (std::vector<std::optional<int64_t>>{95}));
+    CHECK(IntValues(res, 3) == (std::vector<std::optional<int64_t>>{5000}));
+    CHECK(IntValues(res, 4) == (std::vector<std::optional<int64_t>>{95}));
+  }
+
+  // Bound integer parameters must not change the output decimal schema based on value.
+  {
+    auto stmt = sql::ParseStatement("SELECT $1 - CAST(0.05 AS DECIMAL(15, 2)) AS r");
+    sql::BoundParam p_small{.type = Type::Int64, .is_null = false, .int_val = 1};
+    sql::BoundParam p_large{.type = Type::Int64, .is_null = false, .int_val = 1000000};
+    auto q_small = sql::PlanStatement(s, stmt, {}, {p_small});
+    auto q_large = sql::PlanStatement(s, stmt, {}, {p_large});
+    CHECK(q_small.schema().fields[0].type == Type::Decimal128(22, 2));
+    CHECK(q_large.schema().fields[0].type == Type::Decimal128(22, 2));
+    CHECK(IntValues(q_small.Collect(), 0) == (std::vector<std::optional<int64_t>>{95}));
+    CHECK(IntValues(q_large.Collect(), 0) == (std::vector<std::optional<int64_t>>{99999995}));
+  }
+
+  // Folding must leave failing constant expressions deferred until a row evaluates them.
+  {
+    auto empty_mod = s.Sql("SELECT 1 % 0 AS r FROM empty_t").Collect();
+    CHECK(empty_mod.num_rows() == 0);
+    auto empty_ovf = s.Sql("SELECT CAST(1000 AS DECIMAL(2, 0)) AS r FROM empty_t").Collect();
+    CHECK(empty_ovf.num_rows() == 0);
+    auto empty_cast = s.Sql("SELECT CAST('abc' AS INT) AS r FROM empty_t").Collect();
+    CHECK(empty_cast.num_rows() == 0);
+    auto safe_branch = s.Sql("SELECT CASE WHEN x > 0 THEN 1 % 0 ELSE x END AS r FROM t ORDER BY id").Collect();
+    CHECK(IntValues(safe_branch, 0) == (std::vector<std::optional<int64_t>>{-5, 0}));
+    auto short_circuit = s.Sql("SELECT CASE WHEN false THEN 1 % 0 ELSE 42 END AS r").Collect();
+    CHECK(IntValues(short_circuit, 0) == (std::vector<std::optional<int64_t>>{42}));
+    ExpectThrows([&] { (void)s.Sql("SELECT 1 % 0 AS r FROM t").Collect(); }, ErrorCode::Invalid);
+    ExpectThrows([&] { (void)s.Sql("SELECT CAST(1000 AS DECIMAL(2, 0)) AS r FROM t").Collect(); }, ErrorCode::Invalid);
+    ExpectThrows([&] { (void)s.Sql("SELECT CAST('abc' AS INT) AS r FROM t").Collect(); }, ErrorCode::Invalid);
+  }
+
+  // Constant folding handles NULL results and all scalar types, including large text/binary.
+  {
+    auto null_res = s.Sql("SELECT 1 + CAST(NULL AS INT) AS a, NULLIF(5, 5) AS b, NULLIF(5, 6) AS c").Collect();
+    CHECK(IntValues(null_res, 0) == (std::vector<std::optional<int64_t>>{std::nullopt}));
+    CHECK(IntValues(null_res, 1) == (std::vector<std::optional<int64_t>>{std::nullopt}));
+    CHECK(IntValues(null_res, 2) == (std::vector<std::optional<int64_t>>{5}));
+
+    auto text_res = s.Sql("SELECT LOWER(CAST('HELLO' AS VARCHAR)) AS a, UPPER('ab' || 'cd') AS b").Collect();
+    CHECK(StringValues(text_res, 0) == (std::vector<std::optional<std::string>>{"hello"}));
+    CHECK(StringValues(text_res, 1) == (std::vector<std::optional<std::string>>{"ABCD"}));
+  }
+}
+
 #ifdef QUIXOTE_TEST_PARQUET
 void ParquetSqlTests() {
   auto rt = MakeTestRuntime({2, 1, 16 << 20});
   Session s(rt, 4 << 20);
   const auto tmp = std::filesystem::temp_directory_path() / "quixote_sql_parquet_test.parquet";
+  const auto tmp_rg = std::filesystem::temp_directory_path() / "quixote_sql_parquet_fold_test.parquet";
   std::filesystem::remove(tmp);
+  std::filesystem::remove(tmp_rg);
 
   // Without EnableParquetSql, read_parquet and COPY fail cleanly with NotImplemented
   ExpectThrows([&] { (void)s.Sql("SELECT * FROM read_parquet('" + tmp.string() + "')"); }, ErrorCode::NotImplemented);
@@ -950,7 +1026,32 @@ void ParquetSqlTests() {
   auto r2 = s.Sql("SELECT id FROM pq_tbl WHERE v >= 20 ORDER BY id").Collect();
   CHECK(IntValues(r2, 0) == (std::vector<std::optional<int64_t>>{2, 3}));
 
+  // Constant-folded filter expressions must prune Parquet row groups.
+  s.RegisterTable("rg_src", TwoIntTable("id", "v", {1, 2, 3, 4}, {10, 20, 100, 110}));
+  WriteParquet(s.Sql("SELECT id, CAST(v AS SMALLINT) AS s FROM rg_src ORDER BY id"), tmp_rg.string(),
+               {.row_group_rows = 2, .page_rows = 2, .overwrite = true});
+  RegisterParquet(s, "pq_rg", tmp_rg.string());
+  auto stream = s.Sql("SELECT id FROM pq_rg WHERE s >= 50 + 50 ORDER BY id").Stream({.profile = true});
+  std::vector<int64_t> ids;
+  while (auto batch = stream.Next()) {
+    const auto& data = detail::Columns(*batch)[0];
+    for (uint64_t r = 0; r < batch->num_rows(); ++r) ids.push_back(Load<int64_t>(data, data.offset + r));
+  }
+  CHECK(ids == (std::vector<int64_t>{3, 4}));
+  auto prof = stream.profile();
+  CHECK(prof.has_value());
+  bool found_scan = false;
+  for (const auto& op : prof->operators) {
+    if (op.name == "ParquetScan") {
+      found_scan = true;
+      CHECK(op.row_groups_total == 2);
+      CHECK(op.row_groups_pruned == 1);
+    }
+  }
+  CHECK(found_scan);
+
   std::filesystem::remove(tmp);
+  std::filesystem::remove(tmp_rg);
 }
 #endif
 
@@ -965,6 +1066,7 @@ int main() {
   CatalogConsistencyTests();
   FailedRegistrationTests();
   ReviewRegressionTests();
+  ConstantFoldingAndDecimalLiteralTests();
 #ifdef QUIXOTE_TEST_PARQUET
   ParquetSqlTests();
 #endif

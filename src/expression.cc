@@ -473,11 +473,11 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     binding.field.type = node.type;
     binding.field.name = node.type == Type::Boolean ? (node.value ? "true" : "false") : std::to_string(node.value);
     if (node.type == Type::UInt64) binding.field.name = std::to_string(static_cast<uint64_t>(node.value));
-    if (node.type == Type::Utf8) {
+    if (node.type.is_text()) {
       result->text = node.name;
       binding.field.name = LiteralName(node.name);
     }
-    if (node.type == Type::Binary()) {
+    if (node.type.is_binary()) {
       result->text = node.name;
       binding.field.name = "binary";
     }

@@ -10,6 +10,13 @@ published to PyPI.
 
 ## Unreleased
 
+- SQL constant folding evaluates pure constant scalar expressions during
+  binding so Parquet pruning and scan filters see literals directly, while
+  deferring runtime errors until a row reaches the expression.
+- Bare SQL integer literals in decimal arithmetic, comparisons, `CASE`, and
+  `COALESCE` use their significant digit count (for example, `1 - l_discount`
+  stays `DECIMAL(16, 2)` instead of widening to `DECIMAL(22, 2)`).
+
 ## 0.2.0
 
 <small>2026-12-05</small>

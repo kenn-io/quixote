@@ -416,24 +416,54 @@ Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const 
   return expr.Cast(target_type);
 }
 
-std::optional<Expr> FoldConstant(const Session& session, Expr expr, Type target_type) {
+namespace {
+constexpr size_t kMaxFoldedStringBytes = 64 * 1024;
+constexpr uint64_t kMaxFoldBudgetBytes = 16ULL << 20;
+
+std::optional<Expr> EvaluateConstant(const Session& session, Expr expr, Type target_type,
+                                     bool return_null_expr, std::optional<size_t> max_string_bytes) {
+  if (target_type.is_nested()) return std::nullopt;
   const auto& node = detail::ExprAccess::Get(expr);
-  if (node.op == detail::Op::TypedNull) return std::nullopt;
+  if (node.op == detail::Op::TypedNull) {
+    return return_null_expr ? std::optional<Expr>(LitNull(target_type)) : std::nullopt;
+  }
   if (node.op == detail::Op::Literal && node.type == target_type) return expr;
   auto plan = detail::BindSelect(detail::BindInput({}), {expr.Cast(target_type)});
-  const auto limit = detail::RuntimeAccess::MemoryLimit(detail::RuntimeAccess::Bind(session), {});
+  const auto session_limit = detail::RuntimeAccess::MemoryLimit(detail::RuntimeAccess::Bind(session), {});
+  const auto limit = max_string_bytes ? std::min<uint64_t>(session_limit, kMaxFoldBudgetBytes) : session_limit;
   auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), limit);
   detail::BudgetResource resource(budget);
   detail::KernelScratch scratch(&resource);
   auto batch = detail::Project(budget, &resource, scratch, plan, {}, 0, 1, {});
   const auto col = detail::Columns(batch).front();
   const auto vec = detail::ColumnVector(target_type, col);
-  if (vec.validity && !(vec.validity[0] & 1)) return std::nullopt;
+  if (vec.validity && !(vec.validity[0] & 1)) {
+    return return_null_expr ? std::optional<Expr>(LitNull(target_type)) : std::nullopt;
+  }
   detail::ExprNode lit{detail::Op::Literal, {}, 0, target_type};
-  if (target_type.has_byte_offsets()) lit.name = std::string(*detail::ReadString(vec, 0));
-  else if (target_type.id() == TypeId::Decimal128) lit.decimal = detail::ReadLane(vec, 0);
-  else lit.value = static_cast<int64_t>(detail::ReadLane(vec, 0));
+  if (target_type.has_byte_offsets()) {
+    const auto str = *detail::ReadString(vec, 0);
+    if (max_string_bytes && str.size() > *max_string_bytes) return std::nullopt;
+    lit.name = std::string(str);
+  } else if (target_type.id() == TypeId::Decimal128) {
+    lit.decimal = detail::ReadLane(vec, 0);
+  } else {
+    lit.value = static_cast<int64_t>(detail::ReadLane(vec, 0));
+  }
   return detail::ExprAccess::Make(std::move(lit));
+}
+}  // namespace
+
+std::optional<Expr> FoldConstant(const Session& session, Expr expr, Type target_type) {
+  return EvaluateConstant(session, std::move(expr), std::move(target_type), false, std::nullopt);
+}
+
+std::optional<Expr> TryFoldConstant(const Session& session, Expr expr, Type target_type) {
+  try {
+    return EvaluateConstant(session, std::move(expr), std::move(target_type), true, kMaxFoldedStringBytes);
+  } catch (const EngineError&) {
+    return std::nullopt;
+  }
 }
 
 Expr ParamToExpr(const BoundParam& p) {

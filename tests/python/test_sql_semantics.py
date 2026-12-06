@@ -2,6 +2,8 @@
 from datetime import date
 from decimal import Decimal
 import gc
+import math
+import os
 import weakref
 
 import pyarrow as pa
@@ -428,3 +430,122 @@ def test_insert_into_derived_and_temporary_tables(session):
 def test_timestamp_literals_with_utc_offsets(session, literal, expected):
     value = rows(session, f"SELECT TIMESTAMP WITH TIME ZONE '{literal}' AS t")[0]["t"]
     assert value.tzinfo is not None and value.strftime("%Y-%m-%d %H:%M:%S.%f").startswith(expected)
+
+
+def test_integer_literal_decimal_sizing(session):
+    session.register("prices", pa.table({
+        "disc": pa.array([Decimal("0.05")], pa.decimal128(15, 2)),
+        "hi": pa.array([Decimal("0.05")], pa.decimal128(38, 25)),
+    }))
+    tbl = pa.table(session.sql("""
+        SELECT
+            1 - disc AS a,
+            -1 - disc AS b,
+            00001 - disc AS c,
+            1000 * disc AS d,
+            CAST(1 AS BIGINT) - disc AS explicit_cast,
+            CASE WHEN TRUE THEN disc ELSE 0 END AS case_zero,
+            COALESCE(hi, 0) AS coal_zero
+        FROM prices
+    """).collect())
+    assert tbl.schema.field("a").type == pa.decimal128(16, 2)
+    assert tbl.schema.field("b").type == pa.decimal128(16, 2)
+    assert tbl.schema.field("c").type == pa.decimal128(16, 2)
+    assert tbl.schema.field("d").type == pa.decimal128(20, 2)
+    assert tbl.schema.field("explicit_cast").type == pa.decimal128(22, 2)
+    assert tbl.schema.field("case_zero").type == pa.decimal128(15, 2)
+    assert tbl.schema.field("coal_zero").type == pa.decimal128(38, 25)
+    assert tbl.to_pylist() == [{
+        "a": Decimal("0.95"),
+        "b": Decimal("-1.05"),
+        "c": Decimal("0.95"),
+        "d": Decimal("50.00"),
+        "explicit_cast": Decimal("0.95"),
+        "case_zero": Decimal("0.05"),
+        "coal_zero": Decimal("0.0500000000000000000000000"),
+    }]
+
+
+def test_constant_folding_semantics_and_deferred_errors(session):
+    session.register("empty", pa.table({"x": pa.array([], type=pa.int64())}))
+    session.register("neg", pa.table({"x": pa.array([-3, 0], type=pa.int64())}))
+
+    # Runtime failures inside constant expressions must stay deferred until a row evaluates them.
+    assert rows(session, "SELECT 1 % 0 AS r FROM empty") == []
+    assert rows(session, "SELECT CAST(1000 AS DECIMAL(2, 0)) AS r FROM empty") == []
+    assert rows(session, "SELECT CAST('abc' AS INTEGER) AS r FROM empty") == []
+    assert rows(session, "SELECT CASE WHEN x > 0 THEN 1 % 0 ELSE x END AS r FROM neg ORDER BY x") == [
+        {"r": -3},
+        {"r": 0},
+    ]
+    assert rows(session, "SELECT CASE WHEN FALSE THEN 1 % 0 ELSE 42 END AS r") == [{"r": 42}]
+    with pytest.raises(ValueError):
+        rows(session, "SELECT 1 % 0 AS r FROM neg")
+    with pytest.raises(ValueError):
+        rows(session, "SELECT CAST(1000 AS DECIMAL(2, 0)) AS r FROM neg")
+    with pytest.raises(ValueError):
+        rows(session, "SELECT CAST('abc' AS INTEGER) AS r FROM neg")
+
+    # Constant folding covers NULL results, floats, decimals, dates, uint64, and large text.
+    session.register("large_src", pa.table({
+        "s": pa.array(["x"], type=pa.large_string()),
+    }))
+    folded = rows(session, """
+        SELECT
+            1 + CAST(NULL AS INTEGER) AS null_add,
+            NULLIF(5, 5) AS null_eq,
+            NULLIF(5, 6) AS keep_neq,
+            0.06 - 0.01 AS dec_sub,
+            LOWER('Quixote') || '!' AS txt,
+            CAST(1.5 AS REAL) + CAST(2.25 AS REAL) AS f32,
+            CAST('18446744073709551615' AS UBIGINT) + CAST(0 AS UBIGINT) AS u64_max,
+            -0.0::DOUBLE AS neg_zero,
+            (0.0::DOUBLE / 0.0::DOUBLE) AS nan_val
+    """)[0]
+    assert folded["null_add"] is None
+    assert folded["null_eq"] is None
+    assert folded["keep_neq"] == 5
+    assert folded["dec_sub"] == Decimal("0.05")
+    assert folded["txt"] == "quixote!"
+    assert folded["f32"] == pytest.approx(3.75)
+    assert folded["u64_max"] == (1 << 64) - 1
+    assert math.copysign(1.0, folded["neg_zero"]) == -1.0
+    assert math.isnan(folded["nan_val"])
+    assert rows(session, "SELECT s FROM large_src WHERE s = LOWER('X')")[0]["s"] == "x"
+
+
+@pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+def test_constant_folding_enables_parquet_row_group_pruning(tmp_path):
+    import pyarrow.parquet as pq
+
+    path = tmp_path / "folded_prune.parquet"
+    pq.write_table(
+        pa.table({
+            "x": pa.array([1, 2, 100, 110], type=pa.int64()),
+            "d": pa.array(
+                [Decimal("0.01"), Decimal("0.02"), Decimal("0.06"), Decimal("0.07")],
+                pa.decimal128(15, 2),
+            ),
+            "s": pa.array(["alpha", "beta", "zebra", "zz"], type=pa.string()),
+            "dt": pa.array(
+                [date(2024, 1, 1), date(2024, 1, 2), date(2024, 7, 1), date(2024, 7, 2)],
+                type=pa.date32(),
+            ),
+        }),
+        path,
+        row_group_size=2,
+        write_statistics=True,
+    )
+    with make_runtime(cpu_threads=2, io_threads=1) as rt, qe.Session(rt) as s:
+        s.register("pq_tbl", s.scan_parquet(path))
+        for sql, want_x in [
+            ("SELECT x FROM pq_tbl WHERE x >= 50 + 50 ORDER BY x", [100, 110]),
+            ("SELECT x FROM pq_tbl WHERE d >= 0.06 - 0.01 AND d <= 0.06 + 0.01 ORDER BY x", [100, 110]),
+            ("SELECT x FROM pq_tbl WHERE d < 1 - 0.96 ORDER BY x", [1, 2]),
+            ("SELECT x FROM pq_tbl WHERE s = LOWER('ZEBRA')", [100]),
+            ("SELECT x FROM pq_tbl WHERE dt >= DATE '2024-01-01' + INTERVAL '150' DAY ORDER BY x", [100, 110]),
+        ]:
+            result = s.sql(sql).collect(profile=True)
+            assert pa.table(result)["x"].to_pylist() == want_x
+            scan = next(op for op in result.profile.operators if op["name"] == "ParquetScan")
+            assert scan["row_groups_total"] == 2 and scan["row_groups_pruned"] == 1, sql
