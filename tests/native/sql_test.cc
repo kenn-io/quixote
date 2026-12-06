@@ -971,6 +971,70 @@ void ConstantFoldingAndDecimalLiteralTests() {
     CHECK(IntValues(q_large.Collect(), 0) == (std::vector<std::optional<int64_t>>{99999995}));
   }
 
+  // COALESCE and CASE must keep uncast NULL and unconstrained parameters untyped until
+  // the common type across all arguments is resolved, independent of argument order,
+  // while preserving declared column types, explicit casts, and bound parameter widths.
+  {
+    const std::string dec_hi = "CAST(0.05 AS DECIMAL(38, 25))";
+    const std::vector<std::array<std::string, 3>> perms = {
+        {"0", "NULL", dec_hi}, {"0", dec_hi, "NULL"}, {"NULL", "0", dec_hi},
+        {"NULL", dec_hi, "0"}, {dec_hi, "0", "NULL"}, {dec_hi, "NULL", "0"},
+    };
+    for (const auto& [a, b, c] : perms) {
+      auto q = s.Sql("SELECT COALESCE(" + a + ", " + b + ", " + c + ") AS r");
+      CHECK(q.schema().fields[0].type == Type::Decimal128(38, 25));
+      (void)q.Collect();
+      auto q_cast = s.Sql("SELECT CAST(COALESCE(" + a + ", " + b + ", " + c + ") AS BIGINT) AS r");
+      CHECK(q_cast.schema().fields[0].type == Type::Int64);
+      (void)q_cast.Collect();
+      auto q_case = s.Sql("SELECT CASE WHEN id = 1 THEN " + a + " WHEN id = 2 THEN " + b + " ELSE " + c + " END AS r FROM t");
+      CHECK(q_case.schema().fields[0].type == Type::Decimal128(38, 25));
+      (void)q_case.Collect();
+      auto q_case_cast = s.Sql("SELECT CAST(CASE WHEN id = 1 THEN " + a + " WHEN id = 2 THEN " + b + " ELSE " + c + " END AS BIGINT) AS r FROM t");
+      CHECK(q_case_cast.schema().fields[0].type == Type::Int64);
+      (void)q_case_cast.Collect();
+    }
+
+    // Parameter type inference across all orderings of (0, $1, DECIMAL(38, 25)).
+    const std::vector<std::array<std::string, 3>> param_perms = {
+        {"0", "$1", dec_hi}, {"0", dec_hi, "$1"}, {"$1", "0", dec_hi},
+        {"$1", dec_hi, "0"}, {dec_hi, "0", "$1"}, {dec_hi, "$1", "0"},
+    };
+    for (const auto& [a, b, c] : param_perms) {
+      auto stmt = sql::ParseStatement("SELECT COALESCE(" + a + ", " + b + ", " + c + ") AS r");
+      auto inferred = sql::InferParameterTypes(s, stmt);
+      CHECK(inferred.size() == 1);
+      CHECK(inferred[0].has_value() && *inferred[0] == Type::Decimal128(38, 25));
+      // Bound Int64 parameter keeps its 19-digit width (19 + 25 > 38 -> error).
+      sql::BoundParam p_i64{.type = Type::Int64, .is_null = false, .int_val = 0};
+      ExpectThrows([&] { (void)sql::PlanStatement(s, stmt, {}, {p_i64}); }, ErrorCode::Type, "38 decimal digits");
+      // Bound Int16 parameter keeps its 5-digit width (max(5, 13) + 25 == 38 -> fits).
+      sql::BoundParam p_i16{.type = Type::Int16, .is_null = false, .int_val = 0};
+      auto q_i16 = sql::PlanStatement(s, stmt, {}, {p_i16});
+      CHECK(q_i16.schema().fields[0].type == Type::Decimal128(38, 25));
+    }
+
+    // Outer expected_type still types all-untyped COALESCE / CASE parameters.
+    {
+      auto stmt1 = sql::ParseStatement("SELECT CAST(COALESCE(NULL, $1) AS VARCHAR) AS r");
+      auto inf1 = sql::InferParameterTypes(s, stmt1);
+      CHECK(inf1.size() == 1 && inf1[0] == Type::Utf8);
+      auto stmt2 = sql::ParseStatement("SELECT CAST(CASE WHEN true THEN NULL ELSE $1 END AS VARCHAR) AS r");
+      auto inf2 = sql::InferParameterTypes(s, stmt2);
+      CHECK(inf2.size() == 1 && inf2[0] == Type::Utf8);
+    }
+
+    // Explicit casts and declared columns preserve their integer widths.
+    ExpectThrows([&] {
+      (void)s.Sql("SELECT COALESCE(0, CAST(0 AS BIGINT), " + dec_hi + ") AS r");
+    }, ErrorCode::Type, "38 decimal digits");
+    ExpectThrows([&] {
+      (void)s.Sql("SELECT COALESCE(0, x, " + dec_hi + ") AS r FROM t");
+    }, ErrorCode::Type, "38 decimal digits");
+    auto q_small_cast = s.Sql("SELECT COALESCE(NULL, CAST(0 AS SMALLINT), " + dec_hi + ") AS r");
+    CHECK(q_small_cast.schema().fields[0].type == Type::Decimal128(38, 25));
+  }
+
   // Folding must leave failing constant expressions deferred until a row evaluates them.
   {
     auto empty_mod = s.Sql("SELECT 1 % 0 AS r FROM empty_t").Collect();

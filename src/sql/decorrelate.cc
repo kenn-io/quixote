@@ -1569,10 +1569,10 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           const auto& w_ast = ast.args[idx++];
           const auto& t_ast = ast.args[idx++];
           when_vals.push_back(BindExpr(st, w_ast, cols, group_env, windows, when_hint));
-          then_vals.push_back(BindExpr(st, t_ast, cols, group_env, windows, expected_type));
+          then_vals.push_back(BindExpr(st, t_ast, cols, group_env, windows));
           then_pos.push_back(t_ast.pos);
         }
-        auto else_val = BindExpr(st, ast.args.back(), cols, group_env, windows, expected_type);
+        auto else_val = BindExpr(st, ast.args.back(), cols, group_env, windows);
         (void)UnifyComparisonList(st, operand, when_vals, ast.pos);
 
         std::vector<std::pair<const BoundVal*, Position>> result_vals;
@@ -1612,9 +1612,9 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         const auto& w_ast = ast.args[idx++];
         const auto& t_ast = ast.args[idx++];
         auto cv = CoerceTo(st, BindExpr(st, w_ast, cols, group_env, windows, Type::Boolean), Type::Boolean, w_ast.pos);
-        arms.push_back({std::move(cv.expr), BindExpr(st, t_ast, cols, group_env, windows, expected_type), t_ast.pos});
+        arms.push_back({std::move(cv.expr), BindExpr(st, t_ast, cols, group_env, windows), t_ast.pos});
       }
-      auto else_val = BindExpr(st, ast.args.back(), cols, group_env, windows, expected_type);
+      auto else_val = BindExpr(st, ast.args.back(), cols, group_env, windows);
 
       std::vector<std::pair<const BoundVal*, Position>> result_vals;
       result_vals.reserve(arms.size() + 1);
@@ -1691,15 +1691,13 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (ast.args.empty()) Fail(ast.pos, "COALESCE requires at least 1 argument");
         std::vector<BoundVal> vals;
         vals.reserve(ast.args.size());
-        std::optional<Type> unified;
         for (const auto& a : ast.args) {
-          auto bv = BindExpr(st, a, cols, group_env, windows, unified ? unified : expected_type);
-          vals.push_back(std::move(bv));
-          std::vector<std::pair<const BoundVal*, Position>> seen;
-          seen.reserve(vals.size());
-          for (size_t i = 0; i < vals.size(); ++i) seen.emplace_back(&vals[i], ast.args[i].pos);
-          unified = CommonResultType(seen);
+          vals.push_back(BindExpr(st, a, cols, group_env, windows));
         }
+        std::vector<std::pair<const BoundVal*, Position>> val_refs;
+        val_refs.reserve(vals.size());
+        for (size_t i = 0; i < vals.size(); ++i) val_refs.emplace_back(&vals[i], ast.args[i].pos);
+        std::optional<Type> unified = CommonResultType(val_refs);
         const bool has_type = unified.has_value() || expected_type.has_value();
         std::vector<size_t> untyped_params;
         const bool defer_type = !has_type && st.inferred_params && st.params.empty();
