@@ -581,7 +581,152 @@ void UnorderedOrdinalSpillSortPreservesTies() {
   std::filesystem::remove_all(spill_dir);
 }
 
+void ParallelTopKTests() {
+  using namespace quixote::detail;
+  auto runtime = MakeTestRuntime({4, 1, 64 << 20});
+  Session session(runtime, 32 << 20);
+
+  // Build 40 batches x 250 rows = 10,000 rows so every context processes enough
+  // batches to trigger LocalTopKHeap::Compact() during both accumulation and merge.
+  const Schema schema{
+      {{"k1", Type::Int64, true, {}},
+       {"k2", Type::Int64, true, {}},
+       {"b", Type::Boolean, true, {}},
+       {"id", Type::Int64, false, {}}},
+      {}};
+  std::vector<std::pair<uint64_t, Batch>> ordered_batches;
+  std::vector<std::pair<uint64_t, Batch>> unordered_batches;
+  constexpr size_t num_batches = 40;
+  constexpr size_t batch_rows = 250;
+  ordered_batches.reserve(num_batches);
+  for (size_t b = 0; b < num_batches; ++b) {
+    std::vector<Cell> k1s, k2s, bs, ids;
+    k1s.reserve(batch_rows);
+    k2s.reserve(batch_rows);
+    bs.reserve(batch_rows);
+    ids.reserve(batch_rows);
+    for (size_t r = 0; r < batch_rows; ++r) {
+      const int64_t id = static_cast<int64_t>(b * batch_rows + r);
+      if (id % 13 == 0) k1s.push_back(std::nullopt);
+      else k1s.push_back((id * 7) % 19 - 9);  // heavy value ties across every batch
+      if (id % 17 == 0) k2s.push_back(std::nullopt);
+      else k2s.push_back((id * 11) % 7 - 3);
+      if (id % 23 == 0) bs.push_back(std::nullopt);
+      else bs.push_back(id % 2);
+      ids.push_back(id);
+    }
+    ordered_batches.emplace_back(static_cast<uint64_t>(b * batch_rows),
+                                 FixtureBatch(schema, {k1s, k2s, bs, ids}));
+  }
+  // Reverse batch delivery order for unordered_input tests.
+  unordered_batches.assign(ordered_batches.rbegin(), ordered_batches.rend());
+
+  auto run_topk = [&](const std::vector<std::pair<uint64_t, Batch>>& input_batches,
+                      bool unordered, std::vector<SortKey> keys, uint64_t limit,
+                      uint64_t offset, size_t contexts, bool collect) {
+    auto channel = std::make_shared<OutputState>();
+    channel->ordered_output = !unordered;
+    channel->internal_sink = true;
+    channel->max_buffered = input_batches.size() + 1;
+    for (const auto& [ord, batch] : input_batches) channel->PushBatch(batch, ord);
+    channel->finished = true;
+    channel->Notify();
+    auto output = std::make_shared<OutputState>();
+    auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(schema), std::move(keys)));
+    plan->row_limit = limit + offset;
+    plan->row_offset = offset;
+    auto invoke = MakeSortPipeline(std::make_shared<Input>(schema, channel), plan, output, collect, contexts);
+    std::vector<Batch> streamed;
+    std::mutex out_mutex;
+    auto query = RuntimeAccess::Start(session, [invoke = std::move(invoke), output, collect, &streamed, &out_mutex](
+                                                   QueryState& state, size_t index) {
+      const auto res = invoke(state, index);
+      if (collect) {
+        bool ready = false;
+        {
+          std::lock_guard lock(output->mutex);
+          ready = output->table.has_value();
+        }
+        if (ready) {
+          if (index == 0) state.Wake();
+          return InvokeResult::Finished;
+        }
+        return res;
+      }
+      if (index == 0) {
+        std::optional<Batch> taken;
+        {
+          std::lock_guard lock(output->mutex);
+          taken.swap(output->batch);
+        }
+        if (taken) {
+          std::lock_guard slock(out_mutex);
+          streamed.push_back(std::move(*taken));
+          state.Wake();
+        }
+      }
+      {
+        std::lock_guard lock(output->mutex);
+        if (!output->batch && output->finished) {
+          if (index == 0) state.Wake();
+          return InvokeResult::Finished;
+        }
+      }
+      return res;
+    }, std::nullopt, {}, contexts);
+    query->Wait();
+    if (collect) {
+      CHECK(output->table.has_value());
+      return *output->table;
+    }
+    return Table::FromBatches(schema, std::move(streamed));
+  };
+
+  auto assert_equiv = [&](std::vector<SortKey> keys, uint64_t limit, uint64_t offset) {
+    for (bool unordered : {true, false}) {
+      const auto& batches = unordered ? unordered_batches : ordered_batches;
+      auto ref = run_topk(batches, unordered, keys, limit, offset, 1, true);
+      for (bool collect : {true, false}) {
+        auto actual = run_topk(batches, unordered, keys, limit, offset, 4, collect);
+        CHECK(actual.num_rows() == ref.num_rows());
+        for (size_t c = 0; c < schema.fields.size(); ++c)
+          CHECK(Values(actual, c) == Values(ref, c));
+      }
+    }
+  };
+
+  // Single-key scalar (ties + nulls, DESC/ASC, NULLS FIRST/LAST, OFFSET)
+  assert_equiv({{"k1", true, false}}, 25, 0);
+  assert_equiv({{"k1", false, true}}, 30, 7);
+  // Multi-key scalar-leading (exercises multi-key first-key screening + key-0 & null ties)
+  assert_equiv({{"k1", true, false}, {"k2", false, true}}, 40, 5);
+  assert_equiv({{"k1", false, true}, {"k2", true, false}, {"b", false, false}}, 50, 0);
+  // Non-scalar primary key (exercises general BeforeRows comparator in parallel TopK)
+  assert_equiv({{"b", true, false}, {"k1", false, true}}, 35, 3);
+  // Offset past the end of a 500-row input (10 + 600 <= RowOrder::run_rows) -> 0 rows
+  {
+    std::vector<std::pair<uint64_t, Batch>> two_batches(ordered_batches.begin(), ordered_batches.begin() + 2);
+    auto ref0 = run_topk(two_batches, false, {{"k1", true, false}}, 10, 600, 1, true);
+    auto act0 = run_topk(two_batches, false, {{"k1", true, false}}, 10, 600, 4, true);
+    auto act0_st = run_topk(two_batches, false, {{"k1", true, false}}, 10, 600, 4, false);
+    CHECK(ref0.num_rows() == 0 && act0.num_rows() == 0 && act0_st.num_rows() == 0);
+  }
+  // Empty input (0 batches) and empty 0-row batches
+  {
+    std::vector<std::pair<uint64_t, Batch>> empty_batches;
+    auto res0 = run_topk(empty_batches, true, {{"k1", true, false}}, 10, 0, 4, true);
+    CHECK(res0.num_rows() == 0 && res0.schema() == schema);
+    std::vector<std::pair<uint64_t, Batch>> zero_row_batches;
+    zero_row_batches.emplace_back(0, FixtureBatch(schema, {{}, {}, {}, {}}));
+    zero_row_batches.emplace_back(0, FixtureBatch(schema, {{}, {}, {}, {}}));
+    auto res_z = run_topk(zero_row_batches, true, {{"k1", true, false}}, 10, 0, 4, false);
+    CHECK(res_z.num_rows() == 0 && res_z.schema() == schema);
+  }
+  CHECK(runtime->stats().working_live_bytes == 0);
+}
+
 int main() {
+  ParallelTopKTests();
   UnorderedOrdinalSortPreservesTies();
   UnorderedOrdinalSpillSortPreservesTies();
   ShortQueryRunsDuringWindowReduction(false);

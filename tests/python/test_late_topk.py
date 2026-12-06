@@ -396,3 +396,34 @@ def test_streaming_sparse_winners_at_rg_ends_compacts_pages(tmp_path):
         assert "TopK" in ops and "Fetch" in ops and "RankGather" in ops
         del actual
         assert rt.stats()["working_live_bytes"] == 0
+
+
+def test_parallel_multikey_large_k_late_topk(tmp_path):
+    # With parallel per-context TopK + multi-key first-key screening, multi-key
+    # queries with K = 1,000 on multiple workers stay eligible and match eager exactly.
+    n = 70_000
+    k1 = [None if i % 29 == 0 else ((i * 7) % 53) - 25 for i in range(n)]
+    k2 = [None if i % 31 == 0 else ((i * 13) % 41) - 20 for i in range(n)]
+    payload = [f"row_{i}" for i in range(n)]
+    table = pa.table({
+        "id": pa.array(list(range(n)), pa.int64()),
+        "k1": pa.array(k1, pa.int64()),
+        "k2": pa.array(k2, pa.int64()),
+        "payload": pa.array(payload, pa.string()),
+    })
+    path = tmp_path / "multikey_large_k.parquet"
+    pq.write_table(table, path, row_group_size=5000, write_page_index=False)
+
+    with make_runtime(cpu_threads=8, io_threads=4, memory_limit="256 MiB") as rt, qe.Session(
+        rt, query_memory_limit="128 MiB"
+    ) as s:
+        s.register("ref", table)
+        s.register("pq", str(path))
+        sql = "SELECT * FROM {t} ORDER BY k1 DESC NULLS LAST, k2 ASC NULLS FIRST LIMIT 1000"
+        expected = pa.table(s.sql(sql.format(t="ref")).collect(max_contexts=1))
+        for workers in (1, 4, 8):
+            res = s.sql(sql.format(t="pq")).collect(max_contexts=workers, profile=True)
+            actual = pa.table(res)
+            ops = _op_names(res.profile)
+            assert actual.equals(expected)
+            assert "TopK" in ops and "Fetch" in ops and "RankGather" in ops

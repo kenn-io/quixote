@@ -2334,7 +2334,7 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
   if (plan->single_row) return {Timed(op, MakeSingleRowPipeline(std::move(input), std::move(plan), std::move(output), collect)), limit};
   if (plan->window) return {MakeWindowPipeline(input, plan, output), limit};
   if (!plan->order.empty())
-    return {MakeSortPipeline(std::move(input), std::move(plan), std::move(output), collect), limit};
+    return {MakeSortPipeline(std::move(input), std::move(plan), std::move(output), collect, contexts), limit};
   if (collect && !output->internal_sink && input->table && !plan->predicates.empty() &&
       !plan->aggregate && plan->keys.empty())
     return {Timed(op, MakeFilteredCollect(std::move(input), std::move(plan), std::move(output), contexts)), limit, true};
@@ -2894,7 +2894,6 @@ Invocation MakeRankGatherPipeline(std::shared_ptr<OutputState> key_channel,
 }
 
 constexpr uint64_t kLateTopKMaxRows = 16384;
-constexpr uint64_t kLateTopKMultiKeyParallelMaxRows = 512;
 constexpr uint64_t kLateTopKMaxRatio = 64;
 
 bool IsPassThroughValues(const BoundPlan& plan, const Schema& input_schema) {
@@ -2928,12 +2927,7 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
   if (offset && (k > RowOrder::run_rows || offset > RowOrder::run_rows - k)) return false;
   if (offset > UINT64_MAX - k) return false;
   const uint64_t total_k = k + offset;
-  // Multi-key TopK runs on one thread with higher per-row cost than the single-key
-  // fast path, so on multiple workers eager scans overlap it; cap parallel multi-key
-  // rewrites to small K where Phase 2 still skips most pages.
-  const uint64_t max_rows = (sort_stage->order.size() > 1 && contexts > 1)
-      ? kLateTopKMultiKeyParallelMaxRows : kLateTopKMaxRows;
-  if (total_k > max_rows) return false;
+  if (total_k > kLateTopKMaxRows) return false;
   if (const auto est = input->scan->EstimatedRows(); est && total_k > *est / kLateTopKMaxRatio)
     return false;
   // RankGather retains fetched rows in memory until emission. When streaming (or

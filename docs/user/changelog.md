@@ -10,6 +10,10 @@ published to PyPI.
 
 ## Unreleased
 
+- `ORDER BY ... LIMIT` (`TopK`) now runs per-context local heaps in parallel
+  across worker threads (merging local winners at EOF while preserving exact
+  source-order tie breaking) and uses first-key scalar screening for multi-key
+  sorts, lifting the 512-row parallel multi-key cap on late-materialized top-K.
 - Eligible `ORDER BY ... LIMIT` queries over Parquet now use automatic
   late-materialized top-K (scanning sort keys and filter columns first, then
   fetching payload columns only for winning row positions while skipping

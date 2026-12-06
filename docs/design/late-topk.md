@@ -124,9 +124,8 @@ hold:
   the query. Late evaluation would hide that error. Use the planner's existing
   check for expressions that cannot fail; plain columns always qualify.
   *(Builder-check call.)*
-- `K + OFFSET` is no greater than the measured threshold: at most 16,384 rows
-  (or 512 rows for multi-key sorts on more than one context), and at most 1/64
-  of the scan's row count when metadata provides it.
+- `K + OFFSET` is no greater than the measured threshold: at most 16,384 rows,
+  and at most 1/64 of the scan's row count when metadata provides it.
 - The query plan contains the fused top-K stage. Fusion does not happen for
   `LIMIT 0`, which stops its inputs instead, or for a positive offset with
   `K + OFFSET` above 2,048 rows. Those queries stay eager.
@@ -282,9 +281,8 @@ Implemented decisions for the items originally left to the builder:
 - **Hidden position column:** Stage-filled via `BoundPlan::emit_row_position`
   and `Project(..., row_positions)`, with `ScanProjection::require_positions`
   set on the Phase 1 key scan.
-- **Eligibility threshold:** `kLateTopKMaxRows = 16384` (and
-  `kLateTopKMultiKeyParallelMaxRows = 512` for multi-key sorts on `contexts > 1`)
-  and `kLateTopKMaxRatio = 64` (1/64 of `ScanPlan::EstimatedRows()`). When
+- **Eligibility threshold:** `kLateTopKMaxRows = 16384` and
+  `kLateTopKMaxRatio = 64` (1/64 of `ScanPlan::EstimatedRows()`). When
   streaming with disk spilling enabled, only fixed-width projections whose
   fetched payload and gather state fit within `limit / 4` rewrite; otherwise
   the spill-capable `Sort`/`TopK` plan is retained.
@@ -329,11 +327,11 @@ control using `l_orderkey % 100000000` to decline the rewrite):
   - 1 thread: K=10 6.37x (88.6 vs 563.9 ms), K=100 2.10x, K=1,000 1.53x,
     K=10,000 1.40x, K=16,384 1.49x.
 
-Adverse case observed on Linux x86-64: on 8 threads with two sort keys
-(`ORDER BY l_extendedprice DESC, l_orderkey ASC`), the single-threaded generic
-multi-key `TopK` (~100 ms CPU) overlaps eager's 8-thread scan, so at K >= 1,000
-where Phase 2 touches nearly every page, wall time is 0.74x-0.88x of eager on
-Quixote-written Parquet and 0.68x-0.91x on the 92-RG file (while staying
-1.11x-5.90x faster on 1 thread and 1.49x-2.07x faster at K <= 100 on
-Quixote- and PyArrow-written Parquet). Formal two-seven-block frozen series and
-Apple Silicon qualification remain pending.
+With parallel per-context `TopK` and multi-key first-key scalar screening, the
+previous 8-thread two-key regression (`ORDER BY l_extendedprice DESC,
+l_orderkey ASC`) is resolved across every layout and `K = 10..16,384` (8T
+speedups vs eager control: 1.19x–6.21x on Quixote-written Parquet, 1.07x–3.62x
+on PyArrow-written Parquet, 1.83x–5.79x on the 92-RG file; 16T: 1.26x–5.77x,
+1.16x–3.66x, 1.54x–4.09x), lifting the temporary 512-row parallel multi-key
+cap. Formal two-seven-block frozen series and Apple Silicon qualification
+remain pending.

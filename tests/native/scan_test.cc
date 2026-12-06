@@ -581,18 +581,20 @@ void LateTopKLifecycleTests() {
     std::filesystem::remove_all(spill_dir);
   }
 
-  // 8. Multi-key parallel threshold: decline multi-key K > 512 on multiple contexts
-  //    while keeping single-thread, small-K multi-key, and single-key parallel rewrites.
+  // 8. Parallel multi-key TopK lifts the old 512-row parallel multi-key cap:
+  //    multi-key K = 1,000 now rewrites cleanly on multiple contexts with exact results.
   {
     auto check_rule = [&](std::vector<SortKey> keys, size_t threads, uint64_t k, bool expect_late) {
       auto scan = MakeFakePositionScan({.total_rows = 100000, .batch_rows = 4096, .extra_payload_cols = 1});
       auto res = QueryAccess::Make(session, std::make_shared<Input>(scan))
-          .Sort(std::move(keys)).Limit(k).Collect({.max_contexts = threads});
+          .Sort(keys).Limit(k).Collect({.max_contexts = threads});
       CHECK(res.num_rows() == k);
       CHECK((scan->phase2_opens == 1) == expect_late);
+      return res;
     };
-    check_rule({{"k", true}, {"p", false}}, 4, 1000, false);
-    check_rule({{"k", true}, {"p", false}}, 1, 1000, true);
+    auto r1 = check_rule({{"k", true}, {"p", false}}, 1, 1000, true);
+    auto r4 = check_rule({{"k", true}, {"p", false}}, 4, 1000, true);
+    CHECK(Values(r1, 0) == Values(r4, 0) && Values(r1, 1) == Values(r4, 1));
     check_rule({{"k", true}, {"p", false}}, 4, 512, true);
     check_rule({{"k", true}}, 4, 1000, true);
     CHECK(runtime->stats().working_live_bytes == 0);
