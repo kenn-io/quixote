@@ -551,6 +551,173 @@ void NestedSpilledJoinFeedsCrossJoinBuild() {
   CHECK(std::filesystem::is_empty(directory));
   std::filesystem::remove(directory);
 }
+void RightSemiAndRightAntiTests() {
+  const Schema left_schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}, {"extra", Type::Int64, false, {}}}, {}};
+  const Schema right_schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};
+
+  for (std::size_t workers : {1, 8}) {
+    auto runtime = MakeTestRuntime({workers, 1, 32 << 20});
+    Session session(runtime, 16 << 20);
+    auto left = session.FromTable(Table::FromBatches(left_schema, {
+        FixtureBatch(left_schema, {{1, 2, {}, 1}, {10, 20, 30, 40}, {100, 200, 300, 400}}, 3, true),
+        FixtureBatch(left_schema, {{1, 4}, {5, 6}, {50, 60}}),
+    }));
+    auto right = session.FromTable(Table::FromBatches(right_schema, {
+        FixtureBatch(right_schema, {{1, {}, 3, 1}, {10, 12, 13, 11}}),
+        FixtureBatch(right_schema, {{2, 5, 1}, {20, 50, 15}}, 2, true),
+    }));
+
+    // Exact output schema equals right schema (no left columns, no suffix, non-nullability preserved).
+    auto rsemi = left.Join(right, {"k"}, {"k"}, JoinType::RightSemi);
+    auto ranti = left.Join(right, {"k"}, {"k"}, JoinType::RightAnti);
+    CHECK(rsemi.schema() == right_schema);
+    CHECK(ranti.schema() == right_schema);
+    CHECK(rsemi.Explain().starts_with("right semi join"));
+    CHECK(ranti.Explain().starts_with("right anti join"));
+
+    // RightSemi preserves build order and emits each matching right row once; NULL keys never match.
+    auto semi_res = rsemi.Collect({.profile = true});
+    CHECK(Values(semi_res, 0) == (std::vector<Cell>{1, 1, 2, 1}));
+    CHECK(Values(semi_res, 1) == (std::vector<Cell>{10, 11, 20, 15}));
+    CHECK(semi_res.profile());
+    const auto semi_op = std::ranges::find(semi_res.profile()->operators, "HashJoin", &OperatorProfile::name);
+    CHECK(semi_op != semi_res.profile()->operators.end() && semi_op->detail == "right_semi");
+
+    // RightAnti preserves build order and keeps unmatched right rows including NULL keys.
+    auto anti_res = ranti.Collect({.profile = true});
+    CHECK(Values(anti_res, 0) == (std::vector<Cell>{{}, 3, 5}));
+    CHECK(Values(anti_res, 1) == (std::vector<Cell>{12, 13, 50}));
+    CHECK(anti_res.profile());
+    const auto anti_op = std::ranges::find(anti_res.profile()->operators, "HashJoin", &OperatorProfile::name);
+    CHECK(anti_op != anti_res.profile()->operators.end() && anti_op->detail == "right_anti");
+
+    // PruneJoinInput on RightSemi/RightAnti (output column index 1 < left_schema width 3).
+    CHECK(Values(rsemi.Select({Col("v")}).Collect(), 0) == (std::vector<Cell>{10, 11, 20, 15}));
+    CHECK(Values(ranti.Select({Col("v")}).Collect(), 0) == (std::vector<Cell>{12, 13, 50}));
+
+    // Residual filter sees combined (left + suffixed right) and outputs unsuffixed right schema.
+    // Right rows with k=1 have v_right in {10, 11, 15}; left rows with k=1 have v in {10, 40, 5}.
+    // v > v_right holds for all three (40 > 10, 11, 15).
+    // v == v_right holds only for (k=1, v=10) and (k=2, v=20).
+    auto res_semi = left.Join(right, {"k"}, {"k"}, JoinType::RightSemi, Col("v").Equal(Col("v_right")));
+    auto res_anti = left.Join(right, {"k"}, {"k"}, JoinType::RightAnti, Col("v").Equal(Col("v_right")));
+    CHECK(res_semi.schema() == right_schema);
+    CHECK(res_anti.schema() == right_schema);
+    CHECK(Values(res_semi.Collect(), 1) == (std::vector<Cell>{10, 20}));
+    CHECK(Values(res_anti.Collect(), 1) == (std::vector<Cell>{12, 13, 11, 50, 15}));
+
+    // Empty probe / empty build / Limit(0).
+    CHECK(left.Limit(0).Join(right, {"k"}, {"k"}, JoinType::RightSemi).Collect().num_rows() == 0);
+    CHECK(Values(left.Limit(0).Join(right, {"k"}, {"k"}, JoinType::RightAnti).Collect(), 1) ==
+          (std::vector<Cell>{10, 12, 13, 11, 20, 50, 15}));
+    CHECK(left.Join(right.Limit(0), {"k"}, {"k"}, JoinType::RightSemi).Collect().num_rows() == 0);
+    CHECK(left.Join(right.Limit(0), {"k"}, {"k"}, JoinType::RightAnti).Collect().num_rows() == 0);
+
+    // Consecutive integer build keys (sequence_ fast path) with projected output.
+    std::vector<Cell> seq_k, seq_v;
+    for (int64_t i = 0; i < 6000; ++i) {
+      seq_k.push_back(i - 1000);
+      seq_v.push_back(i * 3);
+    }
+    auto seq_right = session.FromTable(Table::FromBatches(right_schema, {FixtureBatch(right_schema, {seq_k, seq_v})}));
+    auto seq_left = session.FromTable(Table::FromBatches(left_schema, {
+        FixtureBatch(left_schema, {{-1000, 0, 4999, 5000, -1001, 0}, {1, 2, 3, 4, 5, 6}, {0, 0, 0, 0, 0, 0}}),
+    }));
+    CHECK(Values(seq_left.Join(seq_right, {"k"}, {"k"}, JoinType::RightSemi).Select({Col("v")}).Collect(), 0) ==
+          (std::vector<Cell>{0, 3000, 17997}));
+    CHECK(seq_left.Join(seq_right, {"k"}, {"k"}, JoinType::RightAnti).Select({Col("v")}).Collect().num_rows() == 5997);
+
+    // Long duplicate build chain (> kPairs * 4 = 16384) probed across multiple batches,
+    // both unfiltered and with a residual filter that exercises skip-matched quantum yields.
+    constexpr size_t chain_len = 20000;
+    std::vector<Cell> dup_k(chain_len, 7), dup_v(chain_len);
+    for (size_t i = 0; i < chain_len; ++i) dup_v[i] = static_cast<int64_t>(i);
+    dup_k[0] = 99;
+    dup_k[chain_len - 1] = {};
+    auto dup_right = session.FromTable(Table::FromBatches(right_schema, {FixtureBatch(right_schema, {dup_k, dup_v})}));
+    auto dup_left = session.FromTable(Table::FromBatches(left_schema, {
+        FixtureBatch(left_schema, {{7, 7, 7, 7}, {19995, 19995, 19995, 19995}, {0, 0, 0, 0}}),
+        FixtureBatch(left_schema, {{7, 7}, {19999, 19999}, {0, 0}}),
+    }));
+    CHECK(dup_left.Join(dup_right, {"k"}, {"k"}, JoinType::RightSemi).Collect().num_rows() == chain_len - 2);
+    CHECK(Values(dup_left.Join(dup_right, {"k"}, {"k"}, JoinType::RightAnti).Collect(), 1) ==
+          (std::vector<Cell>{0, static_cast<int64_t>(chain_len - 1)}));
+    CHECK(dup_left.Join(dup_right, {"k"}, {"k"}, JoinType::RightSemi, Col("v_right").Less(Col("v")))
+              .Collect().num_rows() == chain_len - 2);
+    CHECK(Values(dup_left.Join(dup_right, {"k"}, {"k"}, JoinType::RightAnti, Col("v_right").Less(Col("v"))).Collect(), 1) ==
+          (std::vector<Cell>{0, static_cast<int64_t>(chain_len - 1)}));
+
+    // Throwing residual filter must stay deterministic (still throws even if build row already matched).
+    auto throw_left = session.FromTable(Table::FromBatches(left_schema, {
+        FixtureBatch(left_schema, {{1, 1}, {1, 0}, {1, 1}}),
+    }));
+    auto throw_right = session.FromTable(Table::FromBatches(right_schema, {
+        FixtureBatch(right_schema, {{1}, {10}}),
+    }));
+    bool threw = false;
+    try {
+      (void)throw_left.Join(throw_right, {"k"}, {"k"}, JoinType::RightSemi,
+                            Col("v_right").Modulo(Col("v")).Equal(Lit(int64_t{0}))).Collect();
+    } catch (const EngineError&) {
+      threw = true;
+    }
+    CHECK(threw);
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  }
+
+  // Spilled GraceJoin RightSemi and RightAnti with skewed multi-chunk partition, NULL keys, and residual.
+  auto directory = (std::filesystem::temp_directory_path() / "quixote-join-right-semi-anti-XXXXXX").string();
+  CHECK(mkdtemp(directory.data()));
+  {
+    auto runtime = MakeTestRuntime({4, 2, 64 << 20, std::filesystem::canonical(directory), 64 << 20});
+    Session session(runtime, 4 << 20);
+    constexpr size_t n = 40000;
+    std::vector<Cell> rk(n), rv(n);
+    for (size_t i = 0; i < n; ++i) {
+      rk[i] = (i % 17 == 0) ? Cell{} : Cell{static_cast<int64_t>(i % 50)};
+      rv[i] = static_cast<int64_t>(i);
+    }
+    auto right = session.FromTable(Table::FromBatches(right_schema, {FixtureBatch(right_schema, {rk, rv})}));
+    std::vector<Cell> lk, lv, le;
+    for (int64_t k = 0; k < 25; ++k) {
+      lk.push_back(k);
+      lv.push_back(k * 100);
+      le.push_back(0);
+    }
+    lk.push_back({});
+    lv.push_back(0);
+    le.push_back(0);
+    auto left = session.FromTable(Table::FromBatches(left_schema, {FixtureBatch(left_schema, {lk, lv, le})}));
+
+    auto rsemi_spilled = left.Join(right, {"k"}, {"k"}, JoinType::RightSemi).Select({Col("v")}).Sort({{"v"}}).Collect();
+    auto ranti_spilled = left.Join(right, {"k"}, {"k"}, JoinType::RightAnti).Select({Col("v")}).Sort({{"v"}}).Collect();
+    std::vector<Cell> exp_semi, exp_anti;
+    for (size_t i = 0; i < n; ++i) {
+      const bool hit = rk[i].has_value() && *rk[i] < 25;
+      (hit ? exp_semi : exp_anti).push_back(static_cast<int64_t>(i));
+    }
+    CHECK(Values(rsemi_spilled, 0) == exp_semi);
+    CHECK(Values(ranti_spilled, 0) == exp_anti);
+    CHECK(runtime->stats().total_spilled_bytes > 0 && runtime->stats().spilled_bytes == 0);
+
+    // Spilled residual filter: keep only rows where v_right < lv (k * 100).
+    auto rsemi_res = left.Join(right, {"k"}, {"k"}, JoinType::RightSemi, Col("v_right").Less(Col("v")))
+                         .Select({Col("v")}).Sort({{"v"}}).Collect();
+    auto ranti_res = left.Join(right, {"k"}, {"k"}, JoinType::RightAnti, Col("v_right").Less(Col("v")))
+                         .Select({Col("v")}).Sort({{"v"}}).Collect();
+    std::vector<Cell> exp_rsemi, exp_ranti;
+    for (size_t i = 0; i < n; ++i) {
+      const bool hit = rk[i].has_value() && *rk[i] < 25 && static_cast<int64_t>(i) < *rk[i] * 100;
+      (hit ? exp_rsemi : exp_ranti).push_back(static_cast<int64_t>(i));
+    }
+    CHECK(Values(rsemi_res, 0) == exp_rsemi);
+    CHECK(Values(ranti_res, 0) == exp_ranti);
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+    CHECK(runtime->stats().spilled_bytes == 0);
+  }
+  CHECK(std::filesystem::is_empty(directory));
+  std::filesystem::remove(directory);
+}
 }  // namespace
 
 int main() {
@@ -575,6 +742,7 @@ int main() {
   SpillSmallBatchesWithinQuota(false);
   SpillSmallBatchesWithinQuota(true);
   SpillSkewedFullJoin();
+  RightSemiAndRightAntiTests();
   const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};
   for (std::size_t workers : {1, 8}) {
     auto runtime = MakeTestRuntime({workers, 1, 32 << 20});

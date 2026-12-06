@@ -840,9 +840,9 @@ class Parser {
         else if (MatchKw("anti")) { ExpectKw("join"); jt = JoinType::LeftAnti; }
         else { MatchKw("outer"); ExpectKw("join"); jt = JoinType::Left; }
       } else if (MatchKw("right")) {
-        MatchKw("outer");
-        ExpectKw("join");
-        jt = JoinType::Right;
+        if (MatchKw("semi")) { ExpectKw("join"); jt = JoinType::RightSemi; }
+        else if (MatchKw("anti")) { ExpectKw("join"); jt = JoinType::RightAnti; }
+        else { MatchKw("outer"); ExpectKw("join"); jt = JoinType::Right; }
       } else if (MatchKw("full")) {
         MatchKw("outer");
         ExpectKw("join");

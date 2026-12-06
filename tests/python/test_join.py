@@ -1374,3 +1374,150 @@ def test_unordered_parquet_join_aggregate_empty_or_all_null_build(tmp_path, how,
     assert tbl.num_rows == 0
     assert scalar["cnt"].to_pylist() == [0]
     assert scan_ops and all(op["rows_in"] == 0 and op["io_reads"] == 0 for op in scan_ops)
+
+
+@pytest.mark.parametrize("how", ["right_semi", "right_anti"])
+@pytest.mark.parametrize("workers", [1, 4])
+def test_right_semi_anti_types_and_residual(how, workers):
+    import math
+    # Strings, composite keys, floats with -0.0 and NaN, decimals, and nested payloads.
+    left = pa.table({
+        "k": pa.array(["a", "b", None, "a", "d"]),
+        "f": pa.array([-0.0, float("nan"), 1.0, 2.0, 3.0]),
+        "lv": pa.array([10, 20, 30, 40, 50]),
+    })
+    right = pa.table({
+        "k": pa.array(["a", "c", None, "a", "b"]),
+        "f": pa.array([0.0, 1.0, 1.0, 2.0, float("nan")]),
+        "rv": pa.array([5, 15, 25, 35, 45]),
+        "meta": pa.array([{"n": i} for i in range(5)]),
+    })
+    def _assert_same_rows(got: pa.Table, want: pa.Table) -> None:
+        assert got.schema == want.schema
+        assert got.drop(["f"]).equals(want.drop(["f"]))
+        gf, wf = got["f"].to_pylist(), want["f"].to_pylist()
+        assert len(gf) == len(wf)
+        assert all((math.isnan(a) and math.isnan(b)) or a == b for a, b in zip(gf, wf))
+
+    with make_runtime(cpu_threads=workers) as rt, qe.Session(rt) as s:
+        rq = s.from_arrow(right)
+        q = s.from_arrow(left).join(rq, on=["k", "f"], how=how)
+        assert q.schema == rq.schema
+        got = pa.table(q.collect())
+        # Matching right rows on (k, f): index 0 ("a", 0.0 == -0.0), index 3 ("a", 2.0), index 4 ("b", NaN == NaN).
+        want_idx = [0, 3, 4] if how == "right_semi" else [1, 2]
+        _assert_same_rows(got, right.take(want_idx))
+
+        # With residual filter lv > rv: index 0 (10 > 5), index 3 (40 > 35), index 4 (20 > 45 is False).
+        rqf = s.from_arrow(right)
+        qf = s.from_arrow(left).join(
+            rqf, on=["k", "f"], how=how, filter=qe.col("lv") > qe.col("rv")
+        )
+        assert qf.schema == rqf.schema
+        got_f = pa.table(qf.collect())
+        want_f = [0, 3] if how == "right_semi" else [1, 2, 4]
+        _assert_same_rows(got_f, right.take(want_f))
+        assert rt.stats()["working_live_bytes"] == 0
+
+
+@pytest.mark.parametrize("how", ["right_semi", "right_anti"])
+def test_right_semi_anti_parquet_runtime_filter_and_nested_probe(tmp_path, how):
+    import os
+    if not os.environ.get("QUIXOTE_TEST_PARQUET"):
+        pytest.skip("requires Parquet")
+    import pyarrow.parquet as pq
+
+    probe_path = tmp_path / f"probe_{how}.parquet"
+    # 4 row groups: [0..255], [256..511], [512..767], [768..1023]
+    pq.write_table(
+        pa.table({
+            "k": pa.array(range(1024), pa.int64()),
+            "lv": pa.array([i * 2 for i in range(1024)], pa.int64()),
+        }),
+        probe_path,
+        row_group_size=256,
+        write_statistics=True,
+    )
+    # Build side only touches keys in group 2 ([512..767]), plus an unmatched key and NULL.
+    right_tbl = pa.table({
+        "k": pa.array([600, None, 2000, 610, 600], pa.int64()),
+        "rv": pa.array([1, 2, 3, 4, 5], pa.int64()),
+    })
+    with make_runtime(cpu_threads=4) as rt, qe.Session(rt) as s:
+        res = (
+            s.scan_parquet(probe_path)
+            .join(s.from_arrow(right_tbl), on="k", how=how)
+            .collect(profile=True)
+        )
+        got = pa.table(res)
+        if how == "right_semi":
+            assert got.to_pydict() == {"k": [600, 610, 600], "rv": [1, 4, 5]}
+        else:
+            assert got.to_pydict() == {"k": [None, 2000], "rv": [2, 3]}
+        scan_op = next(op for op in res.profile.operators if op["name"] == "ParquetScan")
+        # Only row group 2 overlaps [600, 610, 2000] (or pruning keys skip groups 0, 1, 3).
+        assert scan_op["row_groups_total"] == 4 and scan_op["row_groups_pruned"] == 3
+        del res
+
+        # Outer inner join above right_semi/right_anti must NOT misroute its runtime filter
+        # onto the inner join's probe (left) side.
+        outer_build = pa.table({"rv": pa.array([1, 2, 3, 5], pa.int64()), "tag": [10, 20, 30, 50]})
+        chained = (
+            s.scan_parquet(probe_path)
+            .join(s.from_arrow(right_tbl), on="k", how=how)
+            .join(s.from_arrow(outer_build), on="rv", how="inner")
+            .select("k", "rv", "tag")
+            .sort("rv")
+            .collect()
+        )
+        got_chain = pa.table(chained)
+        if how == "right_semi":
+            assert got_chain.to_pydict() == {"k": [600, 600], "rv": [1, 5], "tag": [10, 50]}
+        else:
+            assert got_chain.to_pydict() == {"k": [None, 2000], "rv": [2, 3], "tag": [20, 30]}
+
+        # Empty and all-null build side with Parquet probe scan.
+        for empty_keys, exp_anti_rows in [([], 0), ([None, None], 2)]:
+            b = pa.table({"k": pa.array(empty_keys, pa.int64()), "rv": pa.array(range(len(empty_keys)), pa.int64())})
+            r = s.scan_parquet(probe_path).join(s.from_arrow(b), on="k", how=how).collect(profile=True)
+            assert pa.table(r).num_rows == (0 if how == "right_semi" else exp_anti_rows)
+            sc = next(op for op in r.profile.operators if op["name"] == "ParquetScan")
+            assert sc["rows_in"] == 0 and sc["io_reads"] == 0
+            del r
+
+        # Shared Parquet scan probed by both right_semi and right_anti keeps scan runtime filters.
+        scan = s.scan_parquet(probe_path)
+        a = scan.join(s.from_arrow(right_tbl), on="k", how="right_semi").select(qe.col("rv").alias("v"))
+        b = scan.join(s.from_arrow(right_tbl), on="k", how="right_anti").select(qe.col("rv").alias("v"))
+        both = pa.table(a.union_all(b).sort("v").collect())
+        assert both["v"].to_pylist() == [1, 2, 3, 4, 5]
+        assert rt.stats()["working_live_bytes"] == 0
+
+
+@pytest.mark.parametrize("how", ["right_semi", "right_anti"])
+def test_spilled_right_semi_anti_against_duckdb(tmp_path, how):
+    duckdb = pytest.importorskip("duckdb")
+    n = 60_000
+    build = pa.record_batch({
+        "k": pa.array([i % 37 if i % 11 else None for i in range(n)], pa.int64()),
+        "v": pa.array(range(n), pa.int64()),
+    })
+    probe = pa.record_batch({
+        "k": pa.array([i for i in range(20)] + [None], pa.int64()),
+        "u": pa.array([i * 1000 for i in range(20)] + [0], pa.int64()),
+    })
+    with duckdb.connect(config={"threads": 1}) as db:
+        db.register("p", probe)
+        db.register("r", build)
+        op = "EXISTS" if how == "right_semi" else "NOT EXISTS"
+        expected = db.sql(
+            f"SELECT r.k, r.v FROM r WHERE {op} (SELECT 1 FROM p WHERE p.k = r.k AND p.u > r.v) ORDER BY r.v"
+        ).to_arrow_table()
+    with make_runtime(cpu_threads=2, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
+        joined = s.from_arrow(probe).join(
+            s.from_arrow(build), "k", how=how, filter=qe.col("u") > qe.col("v")
+        )
+        got = pa.table(joined.stream(memory_limit="4 MiB")).sort_by("v")
+        assert got.equals(expected)
+        assert rt.stats()["peak_spilled_bytes"] > 0 and not rt.stats()["spilled_bytes"]
+        assert not list(tmp_path.iterdir())

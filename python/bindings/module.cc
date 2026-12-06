@@ -635,6 +635,8 @@ void Bind(nb::module_& module) {
       else if (how == "full") type = JoinType::Full;
       else if (how == "semi") type = JoinType::LeftSemi;
       else if (how == "anti") type = JoinType::LeftAnti;
+      else if (how == "right_semi") type = JoinType::RightSemi;
+      else if (how == "right_anti") type = JoinType::RightAnti;
       else if (how == "cross") type = JoinType::Cross;
       else throw nb::value_error("unknown join type");
       auto left = ColumnNames(on.is_none() ? left_on : on);

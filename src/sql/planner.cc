@@ -767,6 +767,11 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
       for (const auto& c : left.columns) left_only.push_back(Col(c.physical));
       return {joined.Select(std::move(left_only)), std::move(left.columns)};
     }
+    if (ref.join_type == JoinType::RightSemi || ref.join_type == JoinType::RightAnti) {
+      std::vector<Expr> right_only;
+      for (const auto& c : right.columns) right_only.push_back(Col(c.physical));
+      return {joined.Select(std::move(right_only)), std::move(right.columns)};
+    }
 
     // Output columns: coalesced USING columns first (unqualified, visible to SELECT *),
     // then non-USING left columns, then non-USING right columns, plus hidden qualified originals.
@@ -877,8 +882,12 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
   }
 
   Query joined = left.query.Join(right.query, lkeys, rkeys, ref.join_type, res_expr);
-  // Semi and anti joins output only the left input.
-  if (ref.join_type == JoinType::LeftSemi || ref.join_type == JoinType::LeftAnti) combined.resize(left.columns.size());
+  // Semi and anti joins output only the matching side's input.
+  if (ref.join_type == JoinType::LeftSemi || ref.join_type == JoinType::LeftAnti) {
+    combined.resize(left.columns.size());
+  } else if (ref.join_type == JoinType::RightSemi || ref.join_type == JoinType::RightAnti) {
+    combined.erase(combined.begin(), combined.begin() + static_cast<std::ptrdiff_t>(left.columns.size()));
+  }
   std::vector<Expr> clean;
   clean.reserve(combined.size());
   for (const auto& c : combined) clean.push_back(Col(c.physical));

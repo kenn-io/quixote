@@ -3,6 +3,7 @@
 #include "nested.h"
 #include "join_lookup.h"
 #include "runtime_filter.h"
+#include "scan_predicate.h"
 #include "group_hash.h"
 #include "simd_filter.h"
 #include "kernels_ext.h"
@@ -12,6 +13,7 @@
 #include "vendor/arrow/bit_util.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <deque>
 #include <numeric>
@@ -21,6 +23,9 @@ namespace {
 bool LeftOnly(JoinType type) {
   return type == JoinType::LeftSemi || type == JoinType::LeftAnti;
 }
+bool RightOnly(JoinType type) {
+  return type == JoinType::RightSemi || type == JoinType::RightAnti;
+}
 
 bool KeepUnmatchedLeft(JoinType type) {
   return type == JoinType::Left || type == JoinType::Full;
@@ -28,6 +33,38 @@ bool KeepUnmatchedLeft(JoinType type) {
 bool KeepUnmatchedRight(JoinType type) {
   return type == JoinType::Right || type == JoinType::Full;
 }
+bool TrackMatchedRight(JoinType type) {
+  return KeepUnmatchedRight(type) || RightOnly(type);
+}
+
+// PMR-charged bitset for tracking matched build rows across concurrent probe contexts.
+class MatchedBits {
+ public:
+  explicit MatchedBits(std::pmr::memory_resource* r) : words_(r) {}
+  void Resize(size_t bits) {
+    size_ = bits;
+    words_.assign((bits + 63) / 64, 0);
+  }
+  void Clear() {
+    size_ = 0;
+    words_.clear();
+    words_.shrink_to_fit();
+  }
+  size_t size() const noexcept { return size_; }
+  bool empty() const noexcept { return size_ == 0; }
+  bool Test(size_t i, std::memory_order order = std::memory_order_relaxed) const noexcept {
+    const uint64_t word = std::atomic_ref<uint64_t>(words_[i / 64]).load(order);
+    return (word & (uint64_t{1} << (i % 64))) != 0;
+  }
+  void Set(size_t i, std::memory_order order = std::memory_order_relaxed) noexcept {
+    const uint64_t bit = uint64_t{1} << (i % 64);
+    std::atomic_ref<uint64_t> word(words_[i / 64]);
+    if (!(word.load(std::memory_order_relaxed) & bit)) word.fetch_or(bit, order);
+  }
+ private:
+  size_t size_ = 0;
+  mutable std::pmr::vector<uint64_t> words_;
+};
 
 Column NullColumn(const std::shared_ptr<QueryBudget>& budget, Type type, size_t count) {
   const auto bitmap = (count + 7) / 8;
@@ -1462,24 +1499,31 @@ class BuildStore {
   size_t row_count() const { return rows_.size(); }
 
   // Read at most one quantum from one retained build batch per invocation.
-  std::optional<Batch> GatherUnmatched(const std::shared_ptr<QueryBudget>& budget,
-      const std::pmr::vector<bool>& matched, size_t& position, std::pmr::vector<uint32_t>& offsets) const {
+  template <class MatchedFn>
+  std::optional<Batch> GatherBuildRows(const std::shared_ptr<QueryBudget>& budget,
+      MatchedFn&& matched, bool keep_matched, size_t& position,
+      std::pmr::vector<uint32_t>& offsets) const {
     const auto ref = rows_[position];
     const auto& batch = batches_[ref.batch];
     const auto count = std::min<uint64_t>(kPairs, batch.num_rows() - ref.offset);
     offsets.clear();
     for (uint32_t i = 0; i < count; ++i)
-      if (!matched[position + i]) offsets.push_back(ref.offset + i);
+      if (matched(position + i) == keep_matched) offsets.push_back(ref.offset + i);
     position += count;
     if (offsets.empty()) return {};
 
     std::pmr::vector<Column> columns(offsets.get_allocator().resource());
+    const bool right_only = RightOnly(plan_.type);
     const auto nleft = plan_.left.plan->schema.fields.size();
     for (size_t i = 0; i < plan_.schema.fields.size(); ++i) {
       const auto source = plan_.output_columns.empty() ? i : plan_.output_columns[i];
       const auto& field = plan_.schema.fields[i];
-      columns.push_back(source < nleft ? NullColumn(budget, field.type, offsets.size())
-          : GatherColumn(budget, field, Columns(batch)[source - nleft], offsets, true));
+      if (right_only) {
+        columns.push_back(GatherColumn(budget, field, Columns(batch)[source], offsets, true));
+      } else {
+        columns.push_back(source < nleft ? NullColumn(budget, field.type, offsets.size())
+            : GatherColumn(budget, field, Columns(batch)[source - nleft], offsets, true));
+      }
     }
     return MakeSinkBatch(budget, plan_.schema, offsets.size(), columns);
   }
@@ -1918,7 +1962,8 @@ class GraceJoin {
     }
     if (!probe_done_ && part.probe) return ReadProbe(q, index, part);
     if (tail_ < right_hits_.size()) {
-      p.pending = chunk_->GatherUnmatched(budget_, right_hits_, tail_, p.selection);
+      p.pending = chunk_->GatherBuildRows(
+          budget_, [&](size_t i) { return right_hits_[i]; }, plan_.type == JoinType::RightSemi, tail_, p.selection);
       return InvokeResult::Ready;
     }
     chunk_.reset();
@@ -1962,11 +2007,13 @@ class GraceJoin {
         reader = {};
         return;
       }
+      const bool right_only = RightOnly(plan_.type);
       const size_t nleft = plan_.left.plan->schema.fields.size();
       std::pmr::vector<Column> columns(r_);
       for (size_t out = 0; out < plan_.schema.fields.size(); ++out) {
         const auto source = plan_.output_columns.empty() ? out : plan_.output_columns[out];
-        if ((source >= nleft) == build) columns.push_back(Columns(*batch)[build ? source - nleft : source]);
+        if (right_only) columns.push_back(Columns(*batch)[source]);
+        else if ((source >= nleft) == build) columns.push_back(Columns(*batch)[build ? source - nleft : source]);
         else columns.push_back(NullColumn(budget_, plan_.schema.fields[out].type, batch->num_rows()));
       }
       p.pending = MakeSinkBatch(budget_, plan_.schema, batch->num_rows(), columns);
@@ -2065,8 +2112,8 @@ class GraceJoin {
           if (!part.first_hash) part.first_hash = hash;
           else if (*part.first_hash != hash) part.different_hashes = true;
         }
-      } else if (build ? KeepUnmatchedRight(plan_.type) :
-                 KeepUnmatchedLeft(plan_.type) || plan_.type == JoinType::LeftAnti) {
+      } else if (build ? (KeepUnmatchedRight(plan_.type) || plan_.type == JoinType::RightAnti) :
+                 (KeepUnmatchedLeft(plan_.type) || plan_.type == JoinType::LeftAnti)) {
         buffer_.buckets.back().push_back({frame, i});
       }
     };
@@ -2244,7 +2291,7 @@ class GraceJoin {
     if (count == 1) chunk_->Build(0, p.lookup, q);
     else building_ = count;
     if (building_) q.Wake();
-    if (KeepUnmatchedRight(plan_.type)) right_hits_.assign(chunk_->row_count(), false);
+    if (TrackMatchedRight(plan_.type)) right_hits_.assign(chunk_->row_count(), false);
     if (part.build_rows && (KeepUnmatchedLeft(plan_.type) || LeftOnly(plan_.type)))
       next_hits_.emplace(r_->ledger());
     chunk_rows_ = 0;
@@ -2322,7 +2369,7 @@ class GraceJoin {
       pairs = p.result;
     }
     for (auto pair : pairs) left_hits_[pair.left] = std::byte{1};
-    if (!pairs.empty() && !LeftOnly(plan_.type))
+    if (!pairs.empty() && !LeftOnly(plan_.type) && !RightOnly(plan_.type))
       p.pending = chunk_->Gather(budget_, *r_, plan_.schema, *p.left, pairs);
     if (!right_hits_.empty()) {
       if (!lock.owns_lock()) lock.lock();
@@ -2378,10 +2425,13 @@ class JoinState {
   JoinState(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
             const JoinPlan& plan, std::size_t contexts)
       : resource_(std::move(resource)), budget_(std::move(budget)), plan_(plan),
-        store_(std::in_place, plan, resource_.get()), matched_build_(resource_.get()), locals_(contexts, resource_.get()) {
+        store_(std::in_place, plan, resource_.get()), matched_build_(resource_.get()), locals_(contexts, resource_.get()),
+        filter_non_throwing_(plan.filter && std::ranges::all_of(
+            plan.filter->predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e); })) {
     if (!resource_->ledger()->spill && !LeftOnly(plan.type) && plan.right_keys.size() == 1 &&
         IntegerKey(plan.right.plan->schema.fields[plan.right_keys.front()].type) &&
-        (plan.output_columns.empty() || plan.output_columns.back() >= plan.left.plan->schema.fields.size()))
+        (RightOnly(plan.type) || plan.output_columns.empty() ||
+         plan.output_columns.back() >= plan.left.plan->schema.fields.size()))
       sequence_.emplace();
   }
 
@@ -2422,7 +2472,7 @@ class JoinState {
         complete_publish();
       };
       auto finalize_index = [&]() -> InvokeResult {
-        if (KeepUnmatchedRight(plan_.type)) matched_build_.resize(store_->row_count());
+        if (TrackMatchedRight(plan_.type)) matched_build_.Resize(store_->row_count());
         filter_only_ = store_->TryScanMembership(filters, resource_, query);
         if (query.IsTerminal()) return InvokeResult::Cancelled;
         if (filter_only_) {
@@ -2651,7 +2701,7 @@ class JoinState {
     std::unique_lock lock(mutex_);
     if (!store_) return InvokeResult::Finished;
     auto& local = Local(index);
-    const bool ordered = output.ordered_output;
+    const bool ordered = output.ordered_output && !RightOnly(plan_.type);
     bool consumed = false;
     // Wake the contexts that wait for room in the window once there is some.
     bool wake = ordered && PublishParked(output);
@@ -2668,7 +2718,7 @@ class JoinState {
           auto mark = [&] {
             if (matched_build_.empty()) return;
             for (const auto pair : local.result)
-              if (pair.right != missing) matched_build_[pair.right] = true;
+              if (pair.right != missing) matched_build_.Set(pair.right);
           };
           if (!ordered || (local.ordinal == publish_ && parked->next == parked->batches.size())) {
             bool full;
@@ -2780,15 +2830,18 @@ class JoinState {
       // All assigned probe ranges and the unmatched tail have published
       // their own buffers. Downstream joins can reuse the index and scratch.
       store_.reset();
+      matched_build_.Clear();
       locals_.clear();
       output.finished = true;
       output.Notify();
       return InvokeResult::Finished;
     }
     if (output.Full()) return output.BlockProducer();
-    if (auto unmatched = store_->GatherUnmatched(budget_, matched_build_, tail_position_, local.selection)) {
-      output.CountOutput(unmatched->num_rows());
-      output.PushBatch(std::move(*unmatched));
+    if (auto rows = store_->GatherBuildRows(
+            budget_, [&](size_t i) { return matched_build_.Test(i); },
+            plan_.type == JoinType::RightSemi, tail_position_, local.selection)) {
+      output.CountOutput(rows->num_rows());
+      output.PushBatch(std::move(*rows));
       output.Notify();
     }
     query.Wake();
@@ -2882,8 +2935,46 @@ class JoinState {
     p.pending = MakeSinkBatch(budget_, plan_.schema, rows, columns);
   }
 
+  // Mark matched build rows lock-free without emitting during probe.
+  void ProbeRightMembership(ProbeContext& p) {
+    size_t visited = 0;
+    while (p.lane < p.count && visited < kPairs) {
+      if (p.lane == p.probed) {
+        const auto n = std::min(kLookup, p.count - p.lane);
+        store_->Probe(*p.left, p.begin + p.lane, n, p.lookup);
+        p.probed += n;
+        p.next = p.lookup.groups[0];
+      }
+      if (p.next != missing) {
+        const uint32_t head = p.lookup.groups[p.lane % kLookup];
+        if (p.next == head && matched_build_.Test(head, std::memory_order_acquire)) {
+          p.next = missing;
+        } else {
+          // Mark tail links before the chain head so another context only skips
+          // the chain once every duplicate build row in it has been marked.
+          uint32_t cur = p.next == head ? store_->Next(head) : p.next;
+          while (cur != missing && visited < kPairs) {
+            matched_build_.Set(cur, std::memory_order_relaxed);
+            cur = store_->Next(cur);
+            ++visited;
+          }
+          if (cur != missing) {
+            p.next = cur;
+            return;
+          }
+          matched_build_.Set(head, std::memory_order_release);
+          ++visited;
+          p.next = missing;
+        }
+      }
+      ++p.lane;
+      if (p.lane < p.probed) p.next = p.lookup.groups[p.lane % kLookup];
+    }
+  }
+
   void ExpandUnfiltered(ProbeContext& p) {
     if (LeftOnly(plan_.type)) return ProbeMembership(p);
+    if (RightOnly(plan_.type)) return ProbeRightMembership(p);
     p.result.clear();
     const bool keep_left = KeepUnmatchedLeft(plan_.type);
     while (p.lane < p.count && p.result.size() < kPairs) {
@@ -2912,12 +3003,17 @@ class JoinState {
     candidates.clear();
     p.result.clear();
     const bool keep_left = KeepUnmatchedLeft(plan_.type);
+    const bool right_only = RightOnly(plan_.type);
+    const bool skip_matched = right_only && filter_non_throwing_;
     const auto first = p.lane;
     // The cursor advances over at most one minibatch of left rows and kPairs
     // matching build rows. Resume a long duplicate chain at its saved link.
-    while (p.lane < p.count && candidates.size() < kPairs) {
+    size_t visited = 0;
+    while (p.lane < p.count && candidates.size() < kPairs && visited < kPairs * 4) {
       if (p.next != missing) {
-        candidates.push_back({p.begin + p.lane, p.next});
+        ++visited;
+        if (!skip_matched || !matched_build_.Test(p.next, std::memory_order_relaxed))
+          candidates.push_back({p.begin + p.lane, p.next});
         p.next = store_->Next(p.next);
       }
       if (p.next == missing) {
@@ -2929,6 +3025,10 @@ class JoinState {
     if (!candidates.empty()) {
       auto batch = store_->Gather(budget_, *resource_, plan_.combined, *p.left, candidates);
       selected = SelectRows(p.scratch, *plan_.filter, Columns(batch), 0, candidates.size(), p.selection, nullptr);
+    }
+    if (right_only) {
+      for (auto idx : selected) matched_build_.Set(candidates[idx].right, std::memory_order_relaxed);
+      return;
     }
     std::size_t i = 0, selected_at = 0;
     for (auto lane = first; lane < p.count && lane <= p.lane; ++lane) {
@@ -2960,9 +3060,10 @@ class JoinState {
   const JoinPlan& plan_;
   std::optional<JoinSequence> sequence_;
   std::optional<BuildStore> store_;
-  std::pmr::vector<bool> matched_build_;
+  MatchedBits matched_build_;
   size_t tail_position_ = 0;
   std::pmr::vector<std::shared_ptr<ProbeContext>> locals_;
+  bool filter_non_throwing_ = false;
   enum class BuildPhase : uint8_t { Ingest, Extract, Build, FilterZero, FilterInsert };
   std::atomic<bool> received_build_batch_{false};
   std::atomic<BuildPhase> build_phase_{BuildPhase::Ingest};
@@ -3034,7 +3135,7 @@ class SpillableJoinState final : public JoinState {
 std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
     const std::vector<std::string>& left_keys, const std::vector<std::string>& right_keys,
     JoinType type, const std::optional<Expr>& filter, const std::string& suffix) {
-  if (type > JoinType::Full || left_keys.size() != right_keys.size() ||
+  if (type > JoinType::RightAnti || left_keys.size() != right_keys.size() ||
       left_keys.empty() != (type == JoinType::Cross))
     throw EngineError(ErrorCode::Invalid, "join type and key counts are incompatible");
   auto plan = std::make_shared<JoinPlan>(std::move(left), std::move(right), type);
@@ -3052,6 +3153,10 @@ std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
     plan->schema = a;
     return plan;
   }
+  if (RightOnly(type) && !filter) {
+    plan->schema = b;
+    return plan;
+  }
   plan->combined = a;
   if (KeepUnmatchedRight(type))
     for (auto& field : plan->combined.fields) field.nullable = true;
@@ -3062,7 +3167,7 @@ std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
   }
   auto combined = BindInput(plan->combined);
   if (filter) plan->filter = BindFilter(combined, *filter);
-  plan->schema = LeftOnly(type) ? a : plan->combined;
+  plan->schema = LeftOnly(type) ? a : RightOnly(type) ? b : plan->combined;
   return plan;
 }
 

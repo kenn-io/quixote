@@ -251,9 +251,10 @@ every pair. Hash joins can spill to disk when the runtime has a spill
 directory; cross joins keep their build input in memory.
 
 Use `how="semi"` to keep left rows with a match or `how="anti"` to keep
-those without one. The optional `filter` expression sees fields from both
+those without one, and `how="right_semi"` or `how="right_anti"` to filter right
+rows the same way. The optional `filter` expression sees fields from both
 inputs, including suffixed names. Only pairs where it evaluates to true count
-as matches. Semi and anti joins return the original left columns.
+as matches. Semi and anti joins return the original columns of the kept side.
 
 ## Execution and lifetimes
 

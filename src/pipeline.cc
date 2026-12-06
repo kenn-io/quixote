@@ -2476,7 +2476,8 @@ std::shared_ptr<OutputState> Channel(QueryProfiler* profiler) {
   return channel;
 }
 bool CanFilterProbe(JoinType type) {
-  return type == JoinType::Inner || type == JoinType::LeftSemi;
+  return type == JoinType::Inner || type == JoinType::LeftSemi ||
+         type == JoinType::RightSemi || type == JoinType::RightAnti;
 }
 
 // Follow a probe key through projections and left-side join outputs. Removing
@@ -2505,7 +2506,7 @@ std::shared_ptr<JoinFilters> BindRuntimeFilters(const JoinPlan& join) {
         break;
       }
       const auto& nested = probe->input->join;
-      if (!nested || !CanFilterProbe(nested->type) || nested->filter ||
+      if (!nested || (nested->type != JoinType::Inner && nested->type != JoinType::LeftSemi) || nested->filter ||
           column >= nested->left.plan->schema.fields.size()) break;
       probe = &nested->left;
     }
@@ -2727,7 +2728,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       }
     }
     if (output->profiler) {
-      constexpr const char* kinds[] = {"inner", "left", "semi", "anti", "cross", "right", "full"};
+      constexpr const char* kinds[] = {
+          "inner", "left", "semi", "anti", "cross", "right", "full", "right_semi", "right_anti"};
       joined->op = output->profiler->Operator("HashJoin", kinds[static_cast<unsigned>(join->type)]);
       Connect(left->op, joined->op);
       Connect(right->op, joined->op);

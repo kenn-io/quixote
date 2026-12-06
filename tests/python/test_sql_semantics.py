@@ -648,3 +648,36 @@ def test_between_enables_parquet_pruning_page_index_and_fused_q6(tmp_path):
         scan = next(op for op in res.profile.operators if op["name"] == "ParquetScan")
         assert scan["row_groups_total"] == 2 and scan["row_groups_pruned"] == 1
         assert any(span["name"] == "FilterAggregate.PartialSum" for span in res.profile.spans)
+
+
+def test_sql_right_semi_and_right_anti_joins():
+    with make_runtime(cpu_threads=2, io_threads=1) as rt, qe.Session(rt) as s:
+        s.register("l", pa.table({"k": [1, 2, None, 1], "lv": [10, 20, 30, 40]}))
+        s.register("r", pa.table({"k": [1, None, 3, 1, 2], "rv": [5, 15, 25, 35, 45]}))
+
+        # ON equality
+        res = pa.table(s.sql("SELECT * FROM l RIGHT SEMI JOIN r ON l.k = r.k ORDER BY rv").collect())
+        assert res.to_pydict() == {"k": [1, 1, 2], "rv": [5, 35, 45]}
+
+        res = pa.table(s.sql("SELECT * FROM l RIGHT ANTI JOIN r ON l.k = r.k ORDER BY rv").collect())
+        assert res.to_pydict() == {"k": [None, 3], "rv": [15, 25]}
+
+        # ON with residual predicate referencing both sides
+        res = pa.table(s.sql("SELECT * FROM l RIGHT SEMI JOIN r ON l.k = r.k AND l.lv > r.rv ORDER BY rv").collect())
+        assert res.to_pydict() == {"k": [1, 1], "rv": [5, 35]}
+
+        res = pa.table(s.sql("SELECT * FROM l RIGHT ANTI JOIN r ON l.k = r.k AND l.lv > r.rv ORDER BY rv").collect())
+        assert res.to_pydict() == {"k": [None, 3, 2], "rv": [15, 25, 45]}
+
+        # USING
+        res = pa.table(s.sql("SELECT * FROM l RIGHT SEMI JOIN r USING (k) ORDER BY rv").collect())
+        assert res.to_pydict() == {"k": [1, 1, 2], "rv": [5, 35, 45]}
+
+        res = pa.table(s.sql("SELECT * FROM l RIGHT ANTI JOIN r USING (k) ORDER BY rv").collect())
+        assert res.to_pydict() == {"k": [None, 3], "rv": [15, 25]}
+
+        # Left-side columns are not visible in the output of RIGHT SEMI/ANTI JOIN.
+        with pytest.raises(ValueError, match="unknown"):
+            s.sql("SELECT l.lv FROM l RIGHT SEMI JOIN r ON l.k = r.k").collect()
+        with pytest.raises(ValueError, match="unknown"):
+            s.sql("SELECT l.lv FROM l RIGHT ANTI JOIN r ON l.k = r.k").collect()

@@ -227,7 +227,8 @@ class SharedPlanner {
     if (node.right) Visit(*node.right);
     if (node.input->join && node.right && node.left->input->scan && !node.left->plan->upstream &&
         !node.left->plan->aggregate && (node.input->join->type == JoinType::Inner ||
-        node.input->join->type == JoinType::LeftSemi)) {
+        node.input->join->type == JoinType::LeftSemi || node.input->join->type == JoinType::RightSemi ||
+        node.input->join->type == JoinType::RightAnti)) {
       // A keyed probe may use a different filter in each branch. Preserve
       // access to Parquet even if the common prefix contains a projection.
       for (auto probe = node.left.get(); probe; probe = probe->left.get())

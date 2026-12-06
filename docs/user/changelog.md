@@ -30,6 +30,10 @@ published to PyPI.
 - `BETWEEN` and `BETWEEN SYMMETRIC` predicates participate in Parquet row-group
   and page-index pruning, contradictory-range short-circuiting, SIMD range
   selection, and fused decimal product reductions.
+- Added physical `RightSemi` and `RightAnti` hash joins across the C++ API
+  (`JoinType::RightSemi`, `JoinType::RightAnti`), Python API
+  (`how="right_semi"`, `how="right_anti"`), and SQL (`RIGHT SEMI JOIN`,
+  `RIGHT ANTI JOIN`), with runtime filter pushdown and Grace hash-join spill.
 
 ## 0.2.0
 
