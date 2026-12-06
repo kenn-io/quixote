@@ -92,6 +92,8 @@ struct BoundPlan {
   struct OrderKey { std::size_t column; bool descending, nulls_first; };
   std::vector<OrderKey> order;
   std::shared_ptr<const WindowPlan> window;
+  // Append a trailing UInt64 source-position column to each projected scan batch.
+  bool emit_row_position = false;
 };
 BoundPlan BindInput(const Schema& schema);
 BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate);
@@ -108,6 +110,8 @@ struct ScanProjection {
   bool filtering;
   std::vector<std::size_t> filters, outputs;
   bool preserve_storage = false;
+  // Require exact source row positions in ScanResult::ordinal + selection.
+  bool require_positions = false;
   std::span<const std::shared_ptr<const BoundExpr>> predicates{};
 };
 // Predicates and values are remapped to their respective input column lists.

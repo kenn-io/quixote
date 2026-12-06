@@ -9,7 +9,12 @@
 #include "sql/catalog.h"
 #ifdef QUIXOTE_TEST_PARQUET
 #include "quixote/parquet.h"
+#include "parquet/file.h"
+#include "pipeline.h"
+#include "query.h"
+#include "scan.h"
 #endif
+#include "test_platform.h"
 
 #include <array>
 #include <cmath>
@@ -1287,6 +1292,247 @@ void ParquetSqlTests() {
   ExpectThrows([&] { (void)s.Sql("SELECT * FROM '" + (root / "nope-*.parquet").string() + "'"); }, ErrorCode::IO);
 
   std::filesystem::remove_all(root);
+
+  // Direct Parquet FetchPositions scan tests + native SQL late-topk tests.
+  {
+    const auto dir = MakeTestDirectory("quixote-sql-late-topk");
+    const auto pq_single = (dir / "wide.parquet").string();
+    const auto pq_part1 = (dir / "part1.parquet").string();
+    const auto pq_part2 = (dir / "part2.parquet").string();
+
+    // 2000 rows: 10 row groups of 200 rows, 4 pages of 50 rows each.
+    std::vector<std::optional<int64_t>> ids, keys;
+    std::vector<std::optional<std::string>> labels;
+    ids.reserve(2000);
+    keys.reserve(2000);
+    labels.reserve(2000);
+    for (int64_t i = 0; i < 2000; ++i) {
+      ids.push_back(i);
+      if (i % 125 == 42) keys.push_back(100);  // 8 tied winners in part1 (0..999) and 8 in part2 (1000..1999)
+      else if (i % 19 == 0) keys.push_back(std::nullopt);
+      else keys.push_back((i * 37) % 23);  // heavy ties across every RG & page
+      if (i % 11 == 0) labels.push_back(std::nullopt);
+      else labels.push_back("row_" + std::to_string(i));
+    }
+    auto make_wide = [&](int64_t start, int64_t count) {
+      std::vector<std::optional<int64_t>> sub_id(ids.begin() + start, ids.begin() + start + count);
+      std::vector<std::optional<int64_t>> sub_k(keys.begin() + start, keys.begin() + start + count);
+      std::vector<std::optional<std::string>> sub_l(labels.begin() + start, labels.begin() + start + count);
+      Table t_id_l = IntUtf8Table("id", "label", std::move(sub_id), std::move(sub_l));
+      Table t_k = IntTable("k", std::move(sub_k));
+      Schema combined{{{"id", Type::Int64, true}, {"k", Type::Int64, true}, {"label", Type::Utf8, true}}};
+      auto c0 = detail::Columns(t_id_l.batches()[0])[0];
+      auto c1 = detail::Columns(t_k.batches()[0])[0];
+      auto c2 = detail::Columns(t_id_l.batches()[0])[1];
+      auto ledger = std::make_shared<detail::MemoryLedger>();
+      auto budget = std::make_shared<detail::QueryBudget>(ledger, 16 << 20);
+      std::array<detail::Column, 3> cols{c0, c1, c2};
+      return Table::FromBatches(combined, {detail::MakeBatch(budget, combined, static_cast<uint64_t>(count), cols)});
+    };
+
+    Table full_ref = make_wide(0, 2000);
+    s4.RegisterTable("wide_ref", full_ref);
+    WriteParquet(s4.Sql("SELECT id, k, label FROM wide_ref"), pq_single,
+                 {.row_group_rows = 200, .page_rows = 50, .overwrite = true});
+    s4.RegisterTable("part1_ref", make_wide(0, 1000));
+    s4.RegisterTable("part2_ref", make_wide(1000, 1000));
+    WriteParquet(s4.Sql("SELECT id, k, label FROM part1_ref"), pq_part1,
+                 {.row_group_rows = 200, .page_rows = 50, .overwrite = true});
+    WriteParquet(s4.Sql("SELECT id, k, label FROM part2_ref"), pq_part2,
+                 {.row_group_rows = 200, .page_rows = 50, .overwrite = true});
+    RegisterParquet(s4, "wide_pq", pq_single);
+    RegisterParquet(s4, "wide_multi", std::vector<std::string>{pq_part1, pq_part2});
+
+    // Direct ScanPlan::FetchPositions checks.
+    {
+      auto ledger = detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(s4));
+      auto scan = detail::parquet_scan::MakeScan(detail::parquet_scan::OpenFile(pq_single), ledger, std::nullopt);
+      CHECK(scan->CanFetchPositions());
+      CHECK(scan->EstimatedRows() == std::optional<uint64_t>{2000});
+
+      auto make_pos = [](std::initializer_list<uint64_t> items) {
+        return std::make_shared<std::pmr::vector<uint64_t>>(items);
+      };
+      // Invalid position requests rejected.
+      ExpectThrows([&] { (void)scan->FetchPositions(nullptr); }, ErrorCode::Invalid);
+      ExpectThrows([&] { (void)scan->FetchPositions(make_pos({5, 5})); }, ErrorCode::Invalid);
+      ExpectThrows([&] { (void)scan->FetchPositions(make_pos({10, 3})); }, ErrorCode::Invalid);
+      ExpectThrows([&] { (void)scan->FetchPositions(make_pos({2000})); }, ErrorCode::Invalid);
+
+      auto run_fetch = [&](std::pmr::vector<uint64_t> pos, bool check_pruning = false) {
+        auto fetched_plan = scan->FetchPositions(std::make_shared<std::pmr::vector<uint64_t>>(pos));
+        CHECK(fetched_plan && fetched_plan->IsPositionFetch());
+        auto q = detail::QueryAccess::Make(s4, std::make_shared<detail::Input>(fetched_plan));
+        auto res = q.Collect({.max_contexts = 4, .profile = true});
+        auto got_ids = IntValues(res, 0);
+        CHECK(got_ids.size() == pos.size());
+        for (size_t i = 0; i < pos.size(); ++i) CHECK(got_ids[i] == static_cast<int64_t>(pos[i]));
+        if (check_pruning) {
+          auto p = res.profile();
+          CHECK(p.has_value());
+          bool found_fetch = false;
+          for (const auto& op : p->operators) {
+            if (op.name == "Fetch") {
+              found_fetch = true;
+              CHECK(op.row_groups_total == 10);
+              CHECK(op.row_groups_pruned == 9);
+              CHECK(op.pages_pruned > 0);
+            }
+          }
+          CHECK(found_fetch);
+        }
+      };
+
+      // Empty, single row in middle (prunes 9/10 RGs + pages), boundaries, and every row.
+      run_fetch({});
+      run_fetch({1125}, true);
+      run_fetch({0, 49, 50, 199, 200, 1999});
+      std::pmr::vector<uint64_t> all_pos(2000);
+      for (uint64_t i = 0; i < 2000; ++i) all_pos[i] = i;
+      run_fetch(std::move(all_pos));
+    }
+
+    // Later-column offset-index ResourceLimit fallback: column 0's offset index fits,
+    // a later column's ReadLocations exceeds the query budget, and sequential fallback
+    // must complete cleanly without reusing freed page locations (exercised under ASan).
+    {
+      constexpr int64_t n_rows = 10000;
+      std::vector<std::optional<int64_t>> c0(n_rows), c1(n_rows);
+      for (int64_t i = 0; i < n_rows; ++i) {
+        c0[i] = i;
+        c1[i] = i * 3 + 7;
+      }
+      const auto pq_idx = (dir / "many_pages.parquet").string();
+      s4.RegisterTable("many_pages_ref", TwoIntTable("id", "val", std::move(c0), std::move(c1)));
+      // 1 row group of 10,000 rows with 5 rows/page -> 2,000 pages per column (~48 KiB
+      // locations + ~30 KiB wire bytes per column).
+      WriteParquet(s4.Sql("SELECT id, val FROM many_pages_ref"), pq_idx,
+                   {.row_group_rows = n_rows, .page_rows = 5, .overwrite = true});
+
+      auto tight_rt = MakeTestRuntime({1, 1, 2 << 20});
+      auto ledger = detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(Session(tight_rt, 1 << 20)));
+      auto scan = detail::parquet_scan::MakeScan(detail::parquet_scan::OpenFile(pq_idx), ledger, std::nullopt);
+      auto fetched = scan->FetchPositions(std::make_shared<std::pmr::vector<uint64_t>>(
+          std::initializer_list<uint64_t>{7777}));
+      // Baseline with ample memory uses offset indexes for both columns (minimal io_reads).
+      uint64_t indexed_reads = 0;
+      {
+        Session wide_s(tight_rt, 1 << 20);
+        auto res = detail::QueryAccess::Make(wide_s, std::make_shared<detail::Input>(fetched))
+            .Collect({.max_contexts = 1, .profile = true});
+        CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{7777}));
+        CHECK(IntValues(res, 1) == (std::vector<std::optional<int64_t>>{7777 * 3 + 7}));
+        auto prof = res.profile();
+        CHECK(prof.has_value());
+        for (const auto& op : prof->operators)
+          if (op.name == "Fetch") indexed_reads = op.io_reads;
+        CHECK(indexed_reads > 0);
+      }
+      // Sweep tight budgets spanning the window where column 0's offset index fits
+      // while column 1's offset index exceeds the budget, forcing sequential fallback
+      // (more io_reads than indexed access) without reusing freed page locations.
+      bool saw_fallback_success = false;
+      for (uint64_t lim = 64ULL << 10; lim <= (256ULL << 10); lim += (8ULL << 10)) {
+        Session tight_s(tight_rt, lim);
+        try {
+          auto res = detail::QueryAccess::Make(tight_s, std::make_shared<detail::Input>(fetched))
+              .Collect({.max_contexts = 1, .profile = true});
+          CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{7777}));
+          CHECK(IntValues(res, 1) == (std::vector<std::optional<int64_t>>{7777 * 3 + 7}));
+          uint64_t reads = 0;
+          auto prof = res.profile();
+          CHECK(prof.has_value());
+          for (const auto& op : prof->operators)
+            if (op.name == "Fetch") reads = op.io_reads;
+          if (reads > indexed_reads) saw_fallback_success = true;
+        } catch (const EngineError& e) {
+          CHECK(e.code() == ErrorCode::ResourceLimit);
+        }
+        CHECK(tight_rt->stats().working_live_bytes == 0);
+      }
+      CHECK(saw_fallback_success);
+    }
+
+    // End-to-end SQL late-topk checks on single-file and multi-file Parquet.
+    auto check_late = [&](const std::string& ref_sql, const std::string& pq_sql, bool expect_late) {
+      auto expected = s4.Sql(ref_sql).Collect({.max_contexts = 1});
+      auto actual = s4.Sql(pq_sql).Collect({.max_contexts = 4, .profile = true});
+      CHECK(actual.num_rows() == expected.num_rows());
+      CHECK(actual.schema() == expected.schema());
+      CHECK(IntValues(actual, 0) == IntValues(expected, 0));
+      for (size_t c = 0; c < actual.schema().fields.size(); ++c) {
+        if (actual.schema().fields[c].type == Type::Utf8)
+          CHECK(StringValues(actual, c) == StringValues(expected, c));
+      }
+      auto p = actual.profile();
+      CHECK(p.has_value());
+      bool has_topk = false, has_fetch = false, has_gather = false;
+      for (const auto& op : p->operators) {
+        if (op.name == "TopK") has_topk = true;
+        if (op.name == "Fetch") has_fetch = true;
+        if (op.name == "RankGather") has_gather = true;
+      }
+      CHECK(has_fetch == expect_late);
+      CHECK(has_gather == expect_late);
+      if (expect_late) CHECK(has_topk);
+      return actual;
+    };
+
+    // Eligible: K=10 <= 2000/64=31, defers id & label.
+    check_late("SELECT id, k, label FROM wide_ref ORDER BY k DESC NULLS LAST LIMIT 10",
+               "SELECT id, k, label FROM wide_pq ORDER BY k DESC NULLS LAST LIMIT 10", true);
+    check_late("SELECT id, k, label FROM wide_ref ORDER BY k DESC NULLS FIRST LIMIT 10 OFFSET 5",
+               "SELECT id, k, label FROM wide_pq ORDER BY k DESC NULLS FIRST LIMIT 10 OFFSET 5", true);
+    // Multi-file Parquet with tied winners spanning BOTH part1 (0..999) and part2 (1000..1999).
+    {
+      auto multi_res = check_late("SELECT id, k, label FROM wide_ref ORDER BY k DESC NULLS LAST LIMIT 15",
+                                  "SELECT id, k, label FROM wide_multi ORDER BY k DESC NULLS LAST LIMIT 15", true);
+      auto multi_ids = IntValues(multi_res, 0);
+      bool has_part1 = false, has_part2 = false;
+      for (const auto& id : multi_ids) {
+        CHECK(id.has_value());
+        if (*id < 1000) has_part1 = true;
+        if (*id >= 1000) has_part2 = true;
+      }
+      CHECK(has_part1 && has_part2);
+    }
+    // Unselected sort key (SQL limit before drop-extra + late materialization).
+    check_late("SELECT id, label FROM wide_ref ORDER BY k ASC NULLS FIRST LIMIT 12",
+               "SELECT id, label FROM wide_pq ORDER BY k ASC NULLS FIRST LIMIT 12", true);
+    // Filter leaving 0 rows.
+    check_late("SELECT id, k, label FROM wide_ref WHERE k > 1000 ORDER BY k DESC LIMIT 10",
+               "SELECT id, k, label FROM wide_pq WHERE k > 1000 ORDER BY k DESC LIMIT 10", true);
+    // Decline: no physical column saved.
+    check_late("SELECT k FROM wide_ref ORDER BY k DESC LIMIT 10",
+               "SELECT k FROM wide_pq ORDER BY k DESC LIMIT 10", false);
+    // Decline: K > total_rows / 64 (100 > 31).
+    check_late("SELECT id, k, label FROM wide_ref ORDER BY k DESC LIMIT 100",
+               "SELECT id, k, label FROM wide_pq ORDER BY k DESC LIMIT 100", false);
+    // Decline: LIMIT 0.
+    check_late("SELECT id, k, label FROM wide_ref ORDER BY k DESC LIMIT 0",
+               "SELECT id, k, label FROM wide_pq ORDER BY k DESC LIMIT 0", false);
+    // Decline: throwing deferred expression (modulo by zero on a losing row must still throw!).
+    {
+      std::vector<std::optional<int64_t>> big_k(2000), big_p(2000);
+      for (int64_t i = 0; i < 2000; ++i) {
+        big_k[i] = i;
+        big_p[i] = (i == 0) ? 0 : i;
+      }
+      const auto pq_ovf = (dir / "overflow.parquet").string();
+      s4.RegisterTable("ovf_ref", TwoIntTable("k", "p", big_k, big_p));
+      WriteParquet(s4.Sql("SELECT k, p FROM ovf_ref"), pq_ovf,
+                   {.row_group_rows = 200, .page_rows = 50, .overwrite = true});
+      RegisterParquet(s4, "ovf_pq", pq_ovf);
+      // Row 0 has k=0 (losing row for ORDER BY k DESC LIMIT 5) and p=0; 100 % p MUST still fail!
+      ExpectThrows([&] {
+        (void)s4.Sql("SELECT k, 100 % p AS q FROM ovf_ref ORDER BY k DESC LIMIT 5").Collect();
+      }, ErrorCode::Invalid);
+      ExpectThrows([&] {
+        (void)s4.Sql("SELECT k, 100 % p AS q FROM ovf_pq ORDER BY k DESC LIMIT 5").Collect();
+      }, ErrorCode::Invalid);
+    }
+    std::filesystem::remove_all(dir);
+  }
   std::filesystem::remove(tmp);
   std::filesystem::remove(tmp_rg);
 }

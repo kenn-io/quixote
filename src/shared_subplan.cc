@@ -307,6 +307,7 @@ class SharedPlanner {
 
 PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState> output,
                               bool collect, size_t contexts, uint64_t limit) {
+  const bool spill_enabled = RuntimeAccess::Ledger(data.binding)->spill != nullptr;
   // A union drives one branch at a time. Its repeated one-shot inputs replay
   // on demand, including when the first branch is an unbounded stream.
   if (data.input->join) {
@@ -316,9 +317,10 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
       auto root = planner.Build();
       if (!planner.producers.empty())
         return MakePipeline(ReuseGroupedProbePages(root.input), root.plan, std::move(output), collect, contexts, limit,
-                            planner.producers);
+                            planner.producers, spill_enabled);
     }
   }
-  return MakePipeline(ReuseGroupedProbePages(data.input), data.plan, std::move(output), collect, contexts, limit);
+  return MakePipeline(ReuseGroupedProbePages(data.input), data.plan, std::move(output), collect, contexts, limit,
+                      {}, spill_enabled);
 }
 }  // namespace quixote::detail

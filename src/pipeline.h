@@ -250,7 +250,7 @@ struct PreparedPipeline {
 };
 PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
-    std::span<const SharedProducer> producers = {});
+    std::span<const SharedProducer> producers = {}, bool spill_enabled = false);
 Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect);
 }  // namespace quixote::detail

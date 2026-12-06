@@ -10,6 +10,10 @@ published to PyPI.
 
 ## Unreleased
 
+- Eligible `ORDER BY ... LIMIT` queries over Parquet now use automatic
+  late-materialized top-K (scanning sort keys and filter columns first, then
+  fetching payload columns only for winning row positions while skipping
+  untouched row groups and pages with or without Parquet page indexes).
 - Parquet scans (`scan_parquet`, `register`, `read_parquet(...)`, and SQL
   `FROM 'path'` / `DESCRIBE 'path'` literals) expand `*`, `?`, `[...]`, and
   recursive `**` glob patterns, and `read_parquet(?)` accepts bound string

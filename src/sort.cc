@@ -786,70 +786,22 @@ class SortState {
   enum class MaterializeMode { Public, SpillFromInput, SpillFromRuns };
 
   Batch Materialize(std::span<const SortRow> rows, MaterializeMode mode = MaterializeMode::Public) {
+    if (mode == MaterializeMode::Public)
+      return MaterializeRows(budget_, resource_.get(), plan_->schema, batches_, rows);
     const auto count = rows.size();
-    std::pmr::vector<Column> columns(resource_.get());
-    for (std::size_t c = 0; c < plan_->schema.fields.size(); ++c) {
-      const auto& field = plan_->schema.fields[c];
-      if (field.type.is_nested()) {
-        columns.push_back(PackCells(budget_, field.type, count, [&](size_t i) {
-          const auto& row = rows[i];
-          return CellAt(field.type, Columns(batches_[row.batch])[c], row.row);
-        }));
-        continue;
-      }
-      if (field.type.has_byte_offsets()) {
-        std::pmr::vector<StringColumnView> views(resource_.get());
-        if (batches_.size() <= count) {
-          views.reserve(batches_.size());
-          for (const auto& batch : batches_) views.emplace_back(Columns(batch)[c]);
-        }
-        columns.push_back(MakeStrings(budget_, count, field.type.offset_width(), [&](size_t i) {
-          const auto& row = rows[i];
-          return views.empty() ? StringAt(Columns(batches_[row.batch])[c], row.row)
-                               : views[row.batch].Get(row.row);
-        }));
-        continue;
-      }
-      const auto width = ValueBitWidth(field.type) / 8;
-      auto values = MutableBuffer::Allocate(budget_, field.type == Type::Boolean ?
-          (count + 7) / 8 : CheckedSize(count, width));
-      auto* out = values.data();
-      std::memset(out, 0, values.size());
-      MutableBuffer validity;
-      if (field.nullable) {
-        validity = MutableBuffer::Allocate(budget_, (count + 7) / 8);
-        std::memset(validity.data(), 0, validity.size());
-      }
-      auto* valid = validity.data();
-      for (std::size_t i = 0; i < count; ++i) {
-        const auto& row = rows[i];
-        const auto& source = Columns(batches_[row.batch])[c];
-        if (!Valid(source, row.row)) continue;
-        if (valid) valid[i / 8] |= std::byte(1 << (i % 8));
-        if (field.type == Type::Boolean) {
-          if (Value(field.type, source, row.row)) out[i / 8] |= std::byte(1 << (i % 8));
-        } else if (field.type.id() == TypeId::Decimal128 && source.value_width) {
-          const auto value = Value(field.type, source, row.row);
-          std::memcpy(out + i * 16, &value, 16);
-        } else {
-          std::memcpy(out + i * width, source.values.data() + (source.offset + row.row) * width, width);
-        }
-      }
-      columns.push_back({std::move(values).Freeze(), std::move(validity).Freeze()});
+    auto base = MaterializeRows(budget_, resource_.get(), plan_->schema, batches_, rows);
+    const auto base_cols = Columns(base);
+    std::pmr::vector<Column> columns(base_cols.begin(), base_cols.end(), resource_.get());
+    auto ordinals = MutableBuffer::Allocate(budget_, CheckedSize(count, sizeof(uint64_t)));
+    auto* out = reinterpret_cast<uint64_t*>(ordinals.data());
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto& row = rows[i];
+      out[i] = mode == MaterializeMode::SpillFromInput
+          ? batch_numbers_[row.batch] + row.row
+          : Load<uint64_t>(Columns(batches_[row.batch]).back(), row.row);
     }
-    if (mode != MaterializeMode::Public) {
-      auto ordinals = MutableBuffer::Allocate(budget_, CheckedSize(count, sizeof(uint64_t)));
-      auto* out = reinterpret_cast<uint64_t*>(ordinals.data());
-      for (std::size_t i = 0; i < count; ++i) {
-        const auto& row = rows[i];
-        out[i] = mode == MaterializeMode::SpillFromInput
-            ? batch_numbers_[row.batch] + row.row
-            : Load<uint64_t>(Columns(batches_[row.batch]).back(), row.row);
-      }
-      columns.push_back({std::move(ordinals).Freeze(), {}});
-      return MakeBatch(budget_, external_->spill_schema, count, columns);
-    }
-    return MakeBatch(budget_, plan_->schema, count, columns);
+    columns.push_back({std::move(ordinals).Freeze(), {}});
+    return MakeBatch(budget_, external_->spill_schema, count, columns);
   }
 
   std::shared_ptr<BudgetResource> resource_;
@@ -874,6 +826,64 @@ class SortState {
   std::size_t position_ = 0, heap_size_ = 0;
 };
 }  // namespace
+
+Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
+                      const Schema& schema, std::span<const Batch> batches,
+                      std::span<const SortRow> rows) {
+  const auto count = rows.size();
+  std::pmr::vector<Column> columns(resource);
+  columns.reserve(schema.fields.size());
+  for (std::size_t c = 0; c < schema.fields.size(); ++c) {
+    const auto& field = schema.fields[c];
+    if (field.type.is_nested()) {
+      columns.push_back(PackCells(budget, field.type, count, [&](size_t i) {
+        const auto& row = rows[i];
+        return CellAt(field.type, Columns(batches[row.batch])[c], row.row);
+      }));
+      continue;
+    }
+    if (field.type.has_byte_offsets()) {
+      std::pmr::vector<StringColumnView> views(resource);
+      if (batches.size() <= count) {
+        views.reserve(batches.size());
+        for (const auto& batch : batches) views.emplace_back(Columns(batch)[c]);
+      }
+      columns.push_back(MakeStrings(budget, count, field.type.offset_width(), [&](size_t i) {
+        const auto& row = rows[i];
+        return views.empty() ? StringAt(Columns(batches[row.batch])[c], row.row)
+                             : views[row.batch].Get(row.row);
+      }));
+      continue;
+    }
+    const auto width = ValueBitWidth(field.type) / 8;
+    auto values = MutableBuffer::Allocate(budget, field.type == Type::Boolean ?
+        (count + 7) / 8 : CheckedSize(count, width));
+    auto* out = values.data();
+    std::memset(out, 0, values.size());
+    MutableBuffer validity;
+    if (field.nullable) {
+      validity = MutableBuffer::Allocate(budget, (count + 7) / 8);
+      std::memset(validity.data(), 0, validity.size());
+    }
+    auto* valid = validity.data();
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto& row = rows[i];
+      const auto& source = Columns(batches[row.batch])[c];
+      if (!Valid(source, row.row)) continue;
+      if (valid) valid[i / 8] |= std::byte(1 << (i % 8));
+      if (field.type == Type::Boolean) {
+        if (Value(field.type, source, row.row)) out[i / 8] |= std::byte(1 << (i % 8));
+      } else if (field.type.id() == TypeId::Decimal128 && source.value_width) {
+        const auto value = Value(field.type, source, row.row);
+        std::memcpy(out + i * 16, &value, 16);
+      } else {
+        std::memcpy(out + i * width, source.values.data() + (source.offset + row.row) * width, width);
+      }
+    }
+    columns.push_back({std::move(values).Freeze(), std::move(validity).Freeze()});
+  }
+  return MakeBatch(budget, schema, count, columns);
+}
 
 Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect) {
