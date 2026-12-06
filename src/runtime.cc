@@ -19,10 +19,11 @@
 namespace quixote::detail {
 
 struct SessionState {
-  SessionState(const std::shared_ptr<MemoryLedger>& ledger, uint64_t limit,
+  SessionState(uint64_t id, const std::shared_ptr<MemoryLedger>& ledger, uint64_t limit,
                std::shared_ptr<DatabaseCatalog> shared_db = {})
-      : limit(limit), metadata(ledger, sizeof(SessionState)),
+      : id(id), limit(limit), metadata(ledger, sizeof(SessionState)),
         catalog(std::make_shared<SessionCatalog>(std::move(shared_db))) {}
+  uint64_t id;
   uint64_t limit;
   bool closed = false;
   MetadataCharge metadata;
@@ -597,6 +598,16 @@ struct RuntimeState : MemoryObserver {
         std::lock_guard lock(mutex);
         if (cleanup->budget_) cleanup->budget_->Close();
         cleanup->budget_.reset();
+      }
+      // Drop query-owned metadata and references before waking waiters so
+      // Runtime::stats() after Wait() does not race with worker task unwind.
+      cleanup->profiler.reset();
+      cleanup->extra_io_ready_.store(false, std::memory_order_release);
+      cleanup->extra_io_words_.reset();
+      cleanup->session_.reset();
+      cleanup->metadata_.Release();
+      {
+        std::lock_guard lock(mutex);
         cleanup->phase_ = QueryState::Phase::Done;
         queries.erase(cleanup->registry_position_);
         changed.notify_all();
@@ -623,7 +634,7 @@ struct RuntimeState : MemoryObserver {
       std::lock_guard lock(mutex);
       if (close) session->closed = true;
       for (const auto& query : queries) {
-        if (query->session_ == session) CancelLocked(*query);
+        if (query->session_id_ == session->id) CancelLocked(*query);
       }
     }
     Pump();
@@ -634,7 +645,7 @@ struct RuntimeState : MemoryObserver {
     CancelSession(session, true);
     std::unique_lock lock(mutex);
     changed.wait(lock, [&] {
-      for (const auto& query : queries) if (query->session_ == session) return false;
+      for (const auto& query : queries) if (query->session_id_ == session->id) return false;
       return true;
     });
   }
@@ -669,13 +680,15 @@ struct RuntimeState : MemoryObserver {
   ReadyQueue cpu_unassigned, cpu_assigned, io_ready;
   std::size_t cpu_inflight = 0, io_inflight = 0;
   std::size_t stopping_queries = 0;
+  std::atomic<uint64_t> next_session_id{1};
   bool closed = false, external_cpu_submitting = false;
 };
 
 QueryState::QueryState(std::shared_ptr<RuntimeState> runtime, std::shared_ptr<SessionState> session,
     uint64_t limit, uint64_t reservation, Invocation invoke,
     std::function<void()> cancel_hook, std::size_t contexts, bool serial_start)
-    : runtime_(std::move(runtime)), session_(std::move(session)), limit_(limit), reservation_(reservation),
+    : runtime_(std::move(runtime)), session_(std::move(session)), session_id_(session_->id),
+      limit_(limit), reservation_(reservation),
       metadata_(runtime_->ledger, sizeof(QueryState)), prepared_(std::move(invoke)),
       cancel_hook_(std::move(cancel_hook)), context_count_(contexts), serial_start_(serial_start) {
   QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::query_create, this, task_trace::CallerID());)
@@ -932,7 +945,8 @@ Session::Session(std::shared_ptr<Runtime> runtime, uint64_t query_memory_limit)
   if (!runtime_ || query_memory_limit == 0) {
     throw EngineError(ErrorCode::Invalid, "session needs a runtime and positive query budget");
   }
-  auto state = std::make_shared<detail::SessionState>(runtime_->state_->ledger, query_memory_limit);
+  const auto id = runtime_->state_->next_session_id.fetch_add(1, std::memory_order_relaxed);
+  auto state = std::make_shared<detail::SessionState>(id, runtime_->state_->ledger, query_memory_limit);
   std::lock_guard lock(runtime_->state_->mutex);
   if (runtime_->state_->closed) throw EngineError(ErrorCode::Invalid, "runtime is closed");
   state_ = std::move(state);
@@ -1011,7 +1025,8 @@ std::shared_ptr<SessionState> CatalogAccess::NewSessionState(const std::shared_p
                                                             std::shared_ptr<DatabaseCatalog> shared_database) {
   if (!runtime || query_memory_limit == 0)
     throw EngineError(ErrorCode::Invalid, "session needs a runtime and positive query budget");
-  auto state = std::make_shared<SessionState>(runtime->state_->ledger, query_memory_limit, std::move(shared_database));
+  const auto id = runtime->state_->next_session_id.fetch_add(1, std::memory_order_relaxed);
+  auto state = std::make_shared<SessionState>(id, runtime->state_->ledger, query_memory_limit, std::move(shared_database));
   std::lock_guard lock(runtime->state_->mutex);
   if (runtime->state_->closed) throw EngineError(ErrorCode::Invalid, "runtime is closed");
   return state;

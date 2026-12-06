@@ -417,17 +417,19 @@ def test_window_on_empty_nested_stream():
 
 
 def test_nested_schema_metadata_is_accounted_until_release():
-    def retained_bytes(name):
+    def retained_bytes(name, *, profile=False):
         data = pa.record_batch({"x": pa.array([{name: 1}], pa.struct([(name, pa.int64())]))})
         with qe.Runtime() as rt, qe.Session(rt) as s:
             baseline = rt.stats()["metadata_logical_bytes"]
-            result = s.from_arrow(data).collect()
+            result = s.from_arrow(data).collect(profile=profile)
             retained = rt.stats()["metadata_logical_bytes"]
-        del result
+            del result
+            assert rt.stats()["metadata_logical_bytes"] == baseline
         assert rt.stats()["metadata_logical_bytes"] == baseline
         return retained - baseline
 
     assert retained_bytes("v" * 257) >= retained_bytes("v") + 256
+    assert retained_bytes("v" * 257, profile=True) >= retained_bytes("v", profile=True) + 256
 
 
 @pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")

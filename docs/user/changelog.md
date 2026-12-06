@@ -10,6 +10,10 @@ published to PyPI.
 
 ## Unreleased
 
+- Finished queries release their logical metadata charge, profiler reference,
+  and session ownership before waking `Wait()` / `collect()` callers so
+  `Runtime.stats()["metadata_logical_bytes"]` does not race with worker task
+  teardown.
 - Multi-threaded Parquet scans feeding `ORDER BY` and `ORDER BY ... LIMIT` now
   deliver batches out of order with source row ordinals instead of blocking
   behind the earliest row group, preserving exact tie order while scaling
