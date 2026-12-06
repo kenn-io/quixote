@@ -190,6 +190,18 @@ def test_sql_parquet_literals_and_globs(session, tmp_path, monkeypatch):
     assert rows(session.sql("SELECT sum(v) AS s FROM parts").collect()) == [{"s": 100}]
     assert rows(session.sql("SELECT sum(v) AS s FROM t", tables={"t": "part-*.parquet"}).collect()) == [{"s": 30}]
 
+    # Registered literal file containing glob characters must fail if deleted,
+    # rather than re-expanding its stored path against sibling files.
+    lit_file = tmp_path / "file[1].parquet"
+    sibling_file = tmp_path / "file1.parquet"
+    pq.write_table(pa.table({"v": [11]}), lit_file)
+    pq.write_table(pa.table({"v": [99]}), sibling_file)
+    session.register("lit_bracket", lit_file)
+    assert rows(session.sql("SELECT sum(v) AS s FROM lit_bracket").collect()) == [{"s": 11}]
+    lit_file.unlink()
+    with pytest.raises(OSError):
+        session.sql("SELECT sum(v) AS s FROM lit_bracket")
+
     # Unmatched glob raises OSError
     with pytest.raises(OSError, match="no files matched"):
         session.sql("SELECT * FROM 'missing-*.parquet'")

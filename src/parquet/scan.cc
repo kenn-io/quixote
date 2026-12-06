@@ -1524,6 +1524,7 @@ namespace {
 
 Query ScanExpandedParquet(const Session& session, const std::vector<std::string>& expanded,
                           std::optional<std::vector<std::string>> columns) {
+  if (expanded.empty()) throw EngineError(ErrorCode::Invalid, "ScanParquet requires at least one path");
   auto ledger = detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(session));
   if (expanded.size() == 1) {
     auto scan = detail::parquet_scan::MakeScan(
@@ -1532,6 +1533,13 @@ Query ScanExpandedParquet(const Session& session, const std::vector<std::string>
   }
   auto scan = std::make_shared<detail::parquet_scan::Plan>(expanded, std::move(ledger), std::move(columns));
   return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(std::move(scan)));
+}
+
+void RegisterExpandedParquet(Session& session, std::string name, std::vector<std::string> expanded) {
+  if (expanded.empty()) throw EngineError(ErrorCode::Invalid, "RegisterParquet requires at least one path");
+  EnableParquetSql(session);
+  auto schema = ScanExpandedParquet(session, expanded, std::nullopt).schema();
+  detail::CatalogAccess::RegisterParquetEntry(session, std::move(name), std::move(expanded), std::move(schema), false);
 }
 
 }  // namespace
@@ -1554,11 +1562,13 @@ Query ScanParquet(const Session& session, const std::vector<std::string>& paths,
 
 void EnableParquetSql(Session& session) {
   detail::ParquetSqlHooks hooks;
+  // Catalog entries and read_parquet(...) pass already-expanded file paths; do not
+  // re-run glob expansion on them or a deleted literal like file[1].parquet could match file1.parquet.
   hooks.scan = [](const Session& s, const std::vector<std::string>& paths) {
-    return ScanParquet(s, paths);
+    return ScanExpandedParquet(s, paths, std::nullopt);
   };
   hooks.inspect = [](const Session& s, const std::vector<std::string>& paths) {
-    return ScanParquet(s, paths).schema();
+    return ScanExpandedParquet(s, paths, std::nullopt).schema();
   };
   hooks.write = [](const Query& query, const std::string& path, std::string_view compression,
                    bool overwrite, ExecutionOptions options) {
@@ -1576,7 +1586,7 @@ void EnableParquetSql(Session& session) {
 }
 
 void RegisterParquet(Session& session, std::string name, const std::string& path) {
-  RegisterParquet(session, std::move(name), detail::CatalogAccess::ExpandParquetPath(path));
+  RegisterExpandedParquet(session, std::move(name), detail::CatalogAccess::ExpandParquetPath(path));
 }
 
 void RegisterParquet(Session& session, std::string name, const std::vector<std::string>& paths) {
@@ -1587,8 +1597,6 @@ void RegisterParquet(Session& session, std::string name, const std::vector<std::
     auto ex = detail::CatalogAccess::ExpandParquetPath(p);
     expanded.insert(expanded.end(), ex.begin(), ex.end());
   }
-  EnableParquetSql(session);
-  auto schema = ScanExpandedParquet(session, expanded, std::nullopt).schema();
-  detail::CatalogAccess::RegisterParquetEntry(session, std::move(name), std::move(expanded), std::move(schema), false);
+  RegisterExpandedParquet(session, std::move(name), std::move(expanded));
 }
 }  // namespace quixote

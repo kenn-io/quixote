@@ -1275,6 +1275,14 @@ void ParquetSqlTests() {
   auto r_glob = s.Sql("SELECT SUM(v) FROM pq_glob").Collect();
   CHECK(IntValues(r_glob, 0) == (std::vector<std::optional<int64_t>>{60}));
 
+  // Registered literal path with glob characters must not re-expand as a glob if deleted later.
+  s.Execute("COPY (SELECT id, v FROM p1) TO '" + (root / "file1.parquet").string() + "' (FORMAT PARQUET)");
+  RegisterParquet(s, "pq_lit_bracket", (root / "file[1].parquet").string());
+  auto r_lit = s.Sql("SELECT SUM(v) FROM pq_lit_bracket").Collect();
+  CHECK(IntValues(r_lit, 0) == (std::vector<std::optional<int64_t>>{10}));
+  std::filesystem::remove(root / "file[1].parquet");
+  ExpectThrows([&] { (void)s.Sql("SELECT SUM(v) FROM pq_lit_bracket"); }, ErrorCode::IO);
+
   // Unmatched glob reports ErrorCode::IO
   ExpectThrows([&] { (void)s.Sql("SELECT * FROM '" + (root / "nope-*.parquet").string() + "'"); }, ErrorCode::IO);
 
