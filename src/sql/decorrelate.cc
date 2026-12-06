@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <array>
+#include <span>
 #include "sql/planner_internal.h"
 #include "expression.h"
 #include "query.h"
@@ -712,12 +713,73 @@ std::optional<Type> CommonResultType(std::span<const std::pair<const BoundVal*, 
   }
   return result;
 }
+// True when an untyped-null expression contains no conditions or operands that
+// could throw if discarded (e.g. bare NULL or COALESCE(NULL, NULL)).
+bool IsPureUntypedNullNode(const detail::ExprNode& node) {
+  switch (node.op) {
+    case detail::Op::TypedNull:
+      return true;
+    case detail::Op::Coalesce:
+    case detail::Op::NullIf:
+      return node.left && node.right && IsPureUntypedNullNode(*node.left) && IsPureUntypedNullNode(*node.right);
+    default:
+      return false;
+  }
+}
+
+// Retypes untyped-null result leaves inside compound conditionals while preserving
+// any conditions/operands (e.g. CASE WHEN 1 % 0 = 0 THEN NULL ELSE NULL END).
+Expr RewriteUntypedNullExpr(Expr expr, Type target) {
+  const auto& node = detail::ExprAccess::Get(expr);
+  switch (node.op) {
+    case detail::Op::TypedNull:
+      return LitNull(target);
+    case detail::Op::Coalesce:
+      if (node.left && node.right) {
+        return Coalesce({RewriteUntypedNullExpr(detail::ExprAccess::Make(*node.left), target),
+                         RewriteUntypedNullExpr(detail::ExprAccess::Make(*node.right), target)});
+      }
+      return LitNull(target);
+    case detail::Op::IfElse:
+      if (node.left && node.right && node.otherwise) {
+        return IfElse(detail::ExprAccess::Make(*node.left),
+                      RewriteUntypedNullExpr(detail::ExprAccess::Make(*node.right), target),
+                      RewriteUntypedNullExpr(detail::ExprAccess::Make(*node.otherwise), target));
+      }
+      return LitNull(target);
+    case detail::Op::SimpleCase:
+      if (node.left && node.otherwise) {
+        std::vector<Expr> wt;
+        wt.reserve(node.fields.size());
+        for (size_t i = 0; i + 1 < node.fields.size(); i += 2) {
+          wt.push_back(node.fields[i].second);
+          wt.push_back(RewriteUntypedNullExpr(node.fields[i + 1].second, target));
+        }
+        return detail::ExprAccess::SimpleCase(
+            detail::ExprAccess::Make(*node.left), std::move(wt),
+            RewriteUntypedNullExpr(detail::ExprAccess::Make(*node.otherwise), target));
+      }
+      return LitNull(target);
+    case detail::Op::NullIf:
+      if (node.left && node.right) {
+        return NullIf(RewriteUntypedNullExpr(detail::ExprAccess::Make(*node.left), target),
+                      RewriteUntypedNullExpr(detail::ExprAccess::Make(*node.right), target));
+      }
+      return LitNull(target);
+    default:
+      return LitNull(target);
+  }
+}
 }  // namespace
+
+bool IsPureUntypedNullExpr(const Expr& expr) {
+  return IsPureUntypedNullNode(detail::ExprAccess::Get(expr));
+}
 
 BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos) {
   RecordParamType(st, val, target);
   if (val.is_untyped_null) {
-    return {LitNull(target), target, false, val.literal_ast};
+    return FoldConstantVal(st, {RewriteUntypedNullExpr(std::move(val.expr), target), target, false, val.literal_ast});
   }
   if (val.type == target) return val;
   // The converted value no longer equals the source literal (e.g. '1.25' -> DECIMAL(3,0)),
@@ -732,7 +794,7 @@ bool HasUntypedParam(const BoundVal& val) {
 BoundVal DefaultUntypedNull(PlannerState& st, BoundVal val, Type fallback) {
   RecordParamDefault(st, val, fallback);
   const Type t = (st.inferred_params && st.params.empty() && HasUntypedParam(val)) ? st.placeholder_type : fallback;
-  return {LitNull(t), t, false, val.literal_ast};
+  return FoldConstantVal(st, {RewriteUntypedNullExpr(std::move(val.expr), t), t, false, val.literal_ast});
 }
 
 void AppendUniqueParam(std::vector<size_t>& out, size_t idx) {
@@ -758,8 +820,8 @@ bool QuotedStringCoercesTo(const Type& t) {
 std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b, Position pos) {
   if (a.is_untyped_null && b.is_untyped_null) {
     const Type t = (HasUntypedParam(a) || HasUntypedParam(b)) ? PlaceholderType(st) : Type::Int32;
-    return {{LitNull(t), t, false, a.literal_ast},
-            {LitNull(t), t, false, b.literal_ast}};
+    return {{RewriteUntypedNullExpr(std::move(a.expr), t), t, false, a.literal_ast},
+            {RewriteUntypedNullExpr(std::move(b.expr), t), t, false, b.literal_ast}};
   }
   if (a.is_untyped_null) return {CoerceTo(st, std::move(a), b.type, pos), std::move(b)};
   if (b.is_untyped_null) return {std::move(a), CoerceTo(st, std::move(b), a.type, pos)};
@@ -1277,8 +1339,11 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         }
         auto v = BindExpr(st, ast.args[0], cols, group_env, windows, expected_type);
         if (v.is_untyped_null) {
-          const Type t = expected_type.value_or(Type::Int64);
-          return {LitNull(t), t, false, nullptr};
+          if (IsPureUntypedNullExpr(v.expr)) {
+            const Type t = expected_type.value_or(Type::Int64);
+            return {LitNull(t), t, false, nullptr};
+          }
+          v = CoerceTo(st, std::move(v), Type::Int64, ast.pos);
         }
         if (v.type.is_unsigned_integer()) {
           v = CoerceTo(st, std::move(v), Type::Int64, ast.pos);
@@ -1343,8 +1408,12 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       // and keep exact decimal precision/scale rules from Quixote's Bind().
       if (op == "+" || op == "-" || op == "*" || op == "/" || op == "%") {
         if (l.is_untyped_null && r.is_untyped_null) {
-          const Type t = expected_type.value_or(Type::Int64);
-          return {LitNull(t), t, false, nullptr};
+          if (IsPureUntypedNullExpr(l.expr) && IsPureUntypedNullExpr(r.expr)) {
+            const Type t = expected_type.value_or(Type::Int64);
+            return {LitNull(t), t, false, nullptr};
+          }
+          l = CoerceTo(st, std::move(l), Type::Int64, ast.pos);
+          r = CoerceTo(st, std::move(r), Type::Int64, ast.pos);
         }
         if (l.is_untyped_null) l = CoerceTo(st, std::move(l), r.type, ast.pos);
         if (r.is_untyped_null) r = CoerceTo(st, std::move(r), l.type, ast.pos);
@@ -1582,8 +1651,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         std::optional<Type> result_type = CommonResultType(result_vals);
         const bool has_type = result_type.has_value() || expected_type.has_value();
         std::vector<size_t> untyped_params;
-        const bool defer_type = !has_type && st.inferred_params && st.params.empty();
-        if (defer_type) {
+        if (!has_type && st.inferred_params && st.params.empty()) {
           for (const auto& tv : then_vals) CollectUntypedParams(tv, untyped_params);
           CollectUntypedParams(else_val, untyped_params);
         }
@@ -1594,16 +1662,18 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         for (size_t i = 0; i < when_vals.size(); ++i) {
           if (!has_type) RecordParamDefault(st, then_vals[i], Type::Int32);
           auto tv = has_type ? CoerceTo(st, std::move(then_vals[i]), target, then_pos[i])
-                             : BoundVal{LitNull(target), target, false, then_vals[i].literal_ast};
+                             : BoundVal{RewriteUntypedNullExpr(std::move(then_vals[i].expr), target), target, false,
+                                        then_vals[i].literal_ast};
           when_then.push_back(std::move(when_vals[i].expr));
           when_then.push_back(std::move(tv.expr));
         }
         if (!has_type) RecordParamDefault(st, else_val, Type::Int32);
         Expr else_expr = (has_type ? CoerceTo(st, std::move(else_val), target, ast.pos)
-                                   : BoundVal{LitNull(target), target, false, else_val.literal_ast})
+                                   : BoundVal{RewriteUntypedNullExpr(std::move(else_val.expr), target), target, false,
+                                              else_val.literal_ast})
                              .expr;
         return {detail::ExprAccess::SimpleCase(std::move(operand.expr), std::move(when_then), std::move(else_expr)),
-                target, defer_type, nullptr, std::move(untyped_params)};
+                target, !has_type, nullptr, std::move(untyped_params)};
       }
 
       struct Arm { Expr cond; BoundVal then_val; Position pos; };
@@ -1623,8 +1693,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       std::optional<Type> result_type = CommonResultType(result_vals);
       const bool has_type = result_type.has_value() || expected_type.has_value();
       std::vector<size_t> untyped_params;
-      const bool defer_type = !has_type && st.inferred_params && st.params.empty();
-      if (defer_type) {
+      if (!has_type && st.inferred_params && st.params.empty()) {
         CollectUntypedParams(else_val, untyped_params);
         for (size_t i = arms.size(); i > 0; --i) CollectUntypedParams(arms[i - 1].then_val, untyped_params);
       }
@@ -1632,15 +1701,17 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           expected_type.value_or(!untyped_params.empty() ? PlaceholderType(st) : Type::Int32));
       if (!has_type) RecordParamDefault(st, else_val, Type::Int32);
       Expr cur = (has_type ? CoerceTo(st, std::move(else_val), target, ast.pos)
-                           : BoundVal{LitNull(target), target, false, else_val.literal_ast})
+                           : BoundVal{RewriteUntypedNullExpr(std::move(else_val.expr), target), target, false,
+                                      else_val.literal_ast})
                      .expr;
       for (size_t i = arms.size(); i > 0; --i) {
         if (!has_type) RecordParamDefault(st, arms[i - 1].then_val, Type::Int32);
         auto tv = has_type ? CoerceTo(st, std::move(arms[i - 1].then_val), target, arms[i - 1].pos)
-                           : BoundVal{LitNull(target), target, false, arms[i - 1].then_val.literal_ast};
+                           : BoundVal{RewriteUntypedNullExpr(std::move(arms[i - 1].then_val.expr), target), target,
+                                      false, arms[i - 1].then_val.literal_ast};
         cur = IfElse(std::move(arms[i - 1].cond), std::move(tv.expr), std::move(cur));
       }
-      return {std::move(cur), target, defer_type, nullptr, std::move(untyped_params)};
+      return {std::move(cur), target, !has_type, nullptr, std::move(untyped_params)};
     }
 
     case ExprKind::Cast: {
@@ -1700,8 +1771,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         std::optional<Type> unified = CommonResultType(val_refs);
         const bool has_type = unified.has_value() || expected_type.has_value();
         std::vector<size_t> untyped_params;
-        const bool defer_type = !has_type && st.inferred_params && st.params.empty();
-        if (defer_type) {
+        if (!has_type && st.inferred_params && st.params.empty()) {
           for (const auto& bv : vals) CollectUntypedParams(bv, untyped_params);
         }
         const Type target = unified.value_or(
@@ -1711,44 +1781,53 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         for (auto& bv : vals) {
           if (!has_type) RecordParamDefault(st, bv, Type::Int32);
           auto cv = has_type ? CoerceTo(st, std::move(bv), target, ast.pos)
-                             : BoundVal{LitNull(target), target, false, bv.literal_ast};
+                             : BoundVal{RewriteUntypedNullExpr(std::move(bv.expr), target), target, false,
+                                        bv.literal_ast};
           exprs.push_back(std::move(cv.expr));
         }
-        if (exprs.size() == 1) return {std::move(exprs[0]), target, defer_type, nullptr, std::move(untyped_params)};
-        return {Coalesce(std::move(exprs)), target, defer_type, nullptr, std::move(untyped_params)};
+        if (exprs.size() == 1) return {std::move(exprs[0]), target, !has_type, nullptr, std::move(untyped_params)};
+        return {Coalesce(std::move(exprs)), target, !has_type, nullptr, std::move(untyped_params)};
       }
       if (fn == "nullif") {
         if (ast.args.size() != 2) Fail(ast.pos, "NULLIF requires 2 arguments");
-        auto a = BindExpr(st, ast.args[0], cols, group_env, windows, expected_type);
-        auto b = BindExpr(st, ast.args[1], cols, group_env, windows, a.is_untyped_null ? expected_type : std::optional<Type>(a.type));
-        const bool defer_type = a.is_untyped_null && b.is_untyped_null && !expected_type &&
-            st.inferred_params && st.params.empty();
+        auto a = BindExpr(st, ast.args[0], cols, group_env, windows);
+        auto b = BindExpr(st, ast.args[1], cols, group_env, windows);
+        const bool all_untyped = a.is_untyped_null && b.is_untyped_null;
+        const bool untyped = all_untyped && !expected_type;
         std::vector<size_t> untyped_params;
-        if (defer_type) {
+        if (untyped && st.inferred_params && st.params.empty()) {
           CollectUntypedParams(a, untyped_params);
           CollectUntypedParams(b, untyped_params);
           RecordParamDefault(st, a, Type::Int32);
           RecordParamDefault(st, b, Type::Int32);
         }
+        if (all_untyped && expected_type) {
+          a = CoerceTo(st, std::move(a), *expected_type, ast.args[0].pos);
+          b = CoerceTo(st, std::move(b), *expected_type, ast.args[1].pos);
+        }
         auto [au, bu] = UnifyPair(st, std::move(a), std::move(b), ast.pos);
-        return {NullIf(std::move(au.expr), std::move(bu.expr)), au.type, defer_type, nullptr, std::move(untyped_params)};
+        return {NullIf(std::move(au.expr), std::move(bu.expr)), au.type, untyped, nullptr, std::move(untyped_params)};
       }
       if (fn == "if") {
         if (ast.args.size() != 3) Fail(ast.pos, "IF requires 3 arguments");
         auto c = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Boolean), Type::Boolean, ast.pos);
-        auto t = BindExpr(st, ast.args[1], cols, group_env, windows, expected_type);
-        auto e = BindExpr(st, ast.args[2], cols, group_env, windows, expected_type);
-        const bool defer_type = t.is_untyped_null && e.is_untyped_null && !expected_type &&
-            st.inferred_params && st.params.empty();
+        auto t = BindExpr(st, ast.args[1], cols, group_env, windows);
+        auto e = BindExpr(st, ast.args[2], cols, group_env, windows);
+        const bool all_untyped = t.is_untyped_null && e.is_untyped_null;
+        const bool untyped = all_untyped && !expected_type;
         std::vector<size_t> untyped_params;
-        if (defer_type) {
+        if (untyped && st.inferred_params && st.params.empty()) {
           CollectUntypedParams(t, untyped_params);
           CollectUntypedParams(e, untyped_params);
           RecordParamDefault(st, t, Type::Int32);
           RecordParamDefault(st, e, Type::Int32);
         }
+        if (all_untyped && expected_type) {
+          t = CoerceTo(st, std::move(t), *expected_type, ast.args[1].pos);
+          e = CoerceTo(st, std::move(e), *expected_type, ast.args[2].pos);
+        }
         auto [tu, eu] = UnifyPair(st, std::move(t), std::move(e), ast.pos);
-        return {IfElse(std::move(c.expr), std::move(tu.expr), std::move(eu.expr)), tu.type, defer_type, nullptr, std::move(untyped_params)};
+        return {IfElse(std::move(c.expr), std::move(tu.expr), std::move(eu.expr)), tu.type, untyped, nullptr, std::move(untyped_params)};
       }
 
       // Math functions

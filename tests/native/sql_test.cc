@@ -11,6 +11,7 @@
 #include "quixote/parquet.h"
 #endif
 
+#include <array>
 #include <cmath>
 #include <filesystem>
 #include <iostream>
@@ -1033,6 +1034,65 @@ void ConstantFoldingAndDecimalLiteralTests() {
     }, ErrorCode::Type, "38 decimal digits");
     auto q_small_cast = s.Sql("SELECT COALESCE(NULL, CAST(0 AS SMALLINT), " + dec_hi + ") AS r");
     CHECK(q_small_cast.schema().fields[0].type == Type::Decimal128(38, 25));
+
+    // Nested all-untyped-NULL compound expressions stay unresolved until an outer expression
+    // supplies a type, in any argument order, while explicit NULL casts keep their type and
+    // side-effecting/throwing conditions are not discarded.
+    for (const std::string& inner_null : {
+             std::string("COALESCE(NULL, NULL)"),
+             std::string("CASE WHEN true THEN NULL ELSE NULL END"),
+             std::string("CASE 1 WHEN 1 THEN NULL ELSE NULL END"),
+             std::string("IF(true, NULL, NULL)"),
+             std::string("NULLIF(NULL, NULL)"),
+         }) {
+      auto r_a = s.Sql("SELECT COALESCE('ok', " + inner_null + ") AS r").Collect();
+      CHECK(StringValues(r_a, 0) == (std::vector<std::optional<std::string>>{"ok"}));
+      auto r_b = s.Sql("SELECT COALESCE(" + inner_null + ", 'ok') AS r").Collect();
+      CHECK(StringValues(r_b, 0) == (std::vector<std::optional<std::string>>{"ok"}));
+      auto r_c = s.Sql("SELECT CASE WHEN false THEN " + inner_null + " ELSE 'ok' END AS r").Collect();
+      CHECK(StringValues(r_c, 0) == (std::vector<std::optional<std::string>>{"ok"}));
+    }
+    for (const auto& [a, b, c] : std::vector<std::array<std::string, 3>>{
+             {"0", "COALESCE(NULL, NULL)", dec_hi}, {"0", dec_hi, "COALESCE(NULL, NULL)"},
+             {"COALESCE(NULL, NULL)", "0", dec_hi}, {"COALESCE(NULL, NULL)", dec_hi, "0"},
+             {dec_hi, "0", "COALESCE(NULL, NULL)"}, {dec_hi, "COALESCE(NULL, NULL)", "0"},
+         }) {
+      auto q = s.Sql("SELECT COALESCE(" + a + ", " + b + ", " + c + ") AS r");
+      CHECK(q.schema().fields[0].type == Type::Decimal128(38, 25));
+      (void)q.Collect();
+    }
+    auto r_union = s.Sql("SELECT COALESCE(NULL, NULL) AS a UNION ALL SELECT 'ok' AS a").Collect();
+    CHECK(StringValues(r_union, 0) == (std::vector<std::optional<std::string>>{std::nullopt, "ok"}));
+    ExpectThrows([&] {
+      (void)s.Sql("SELECT COALESCE('ok', COALESCE(CAST(NULL AS INT), NULL)) AS r");
+    }, ErrorCode::Type);
+    ExpectThrows([&] {
+      (void)s.Sql("SELECT COALESCE('ok', CASE WHEN true THEN CAST(NULL AS INT) ELSE NULL END) AS r");
+    }, ErrorCode::Type);
+    ExpectThrows([&] {
+      (void)s.Sql("SELECT CASE WHEN 1 % 0 = 0 THEN NULL ELSE NULL END AS r").Collect();
+    }, ErrorCode::Invalid);
+    ExpectThrows([&] {
+      (void)s.Sql("SELECT COALESCE(CASE WHEN 1 % 0 = 0 THEN NULL ELSE NULL END, 'ok') AS r").Collect();
+    }, ErrorCode::Invalid);
+    auto r_empty_cond = s.Sql("SELECT COALESCE(CASE WHEN 1 % 0 = 0 THEN NULL ELSE NULL END, 'ok') AS r FROM empty_t").Collect();
+    CHECK(r_empty_cond.num_rows() == 0 && r_empty_cond.schema().fields[0].type == Type::Utf8);
+
+    // Same-type VARCHAR casts still allow subsequent explicit casts to Boolean, Decimal128
+    // (preserving half-away-from-zero rounding), Float64, Float32, and Date32.
+    auto r_vcast = s.Sql(
+        "SELECT CAST(CAST('true' AS VARCHAR) AS BOOLEAN) AS b,"
+        " CAST(CAST('0.9' AS VARCHAR) AS DECIMAL(4, 0)) AS d,"
+        " CAST(CAST('1.25' AS VARCHAR) AS DOUBLE) AS f64,"
+        " CAST(CAST('1.25' AS VARCHAR) AS REAL) AS f32,"
+        " CAST(CAST('2024-05-01' AS VARCHAR) AS DATE) AS dt").Collect();
+    CHECK(BoolValues(r_vcast, 0) == (std::vector<std::optional<bool>>{true}));
+    CHECK(IntValues(r_vcast, 1) == (std::vector<std::optional<int64_t>>{1}));
+    CHECK(r_vcast.schema().fields[2].type == Type::Float64);
+    CHECK(std::abs(Load<double>(detail::Columns(r_vcast.batches()[0])[2], 0) - 1.25) < 1e-12);
+    CHECK(r_vcast.schema().fields[3].type == Type::Float32);
+    CHECK(std::abs(Load<float>(detail::Columns(r_vcast.batches()[0])[3], 0) - 1.25f) < 1e-6f);
+    CHECK(r_vcast.schema().fields[4].type == Type::Date32);
   }
 
   // Folding must leave failing constant expressions deferred until a row evaluates them.

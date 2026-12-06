@@ -374,11 +374,14 @@ Type CommonSqlType(Type a, Type b, Position pos) {
 Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const ExprAst* literal_ast) {
   if (source_type == target_type) return expr;
   if (detail::ExprAccess::Get(expr).op == detail::Op::TypedNull) return LitNull(target_type);
-  // A constant string that is not a SQL literal (a bound parameter) converts like one.
+  // A constant string that is not a SQL literal (e.g. a bound parameter or a
+  // same-type VARCHAR cast) converts like a quoted literal for types that lack
+  // a runtime string-parse kernel (dates/times, decimals, doubles, booleans).
   ExprAst constant;
   const auto& node = detail::ExprAccess::Get(expr);
   if (!(literal_ast && literal_ast->kind == ExprKind::String) && node.op == detail::Op::Literal && source_type.is_text() &&
-      (target_type.is_date() || target_type.id() == TypeId::Timestamp || target_type.is_time())) {
+      (target_type.is_date() || target_type.id() == TypeId::Timestamp || target_type.is_time() ||
+       target_type.id() == TypeId::Decimal128 || target_type == Type::Float64 || target_type == Type::Boolean)) {
     constant.kind = ExprKind::String;
     constant.pos = pos;
     constant.text = node.name;
