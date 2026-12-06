@@ -1131,12 +1131,22 @@ void CompletedQueryReleasesMetadataBeforeWaitReturns() {
     active.reset();
     CHECK(runtime->stats().metadata_logical_bytes == session_baseline);
 
-    // Queries spanning extra_io_words_ (> 64 contexts) also release resized metadata before Wait returns.
-    auto wide = RuntimeAccess::Start(session, [](QueryState&, std::size_t) {
-      return InvokeResult::Finished;
-    }, {}, {}, 65);
-    wide->Wait();
-    CHECK(runtime->stats().metadata_logical_bytes == session_baseline);
+    // Queries spanning extra_io_words_ (> 64 contexts) also release resized metadata before Wait returns
+    // while keeping HasOutstandingIO safe across concurrent cleanup.
+    for (int i = 0; i < 16; ++i) {
+      std::atomic<bool> done{false};
+      auto wide = RuntimeAccess::Start(session, [](QueryState&, std::size_t) {
+        return InvokeResult::Finished;
+      }, {}, {}, 65);
+      std::jthread reader([&] {
+        while (!done.load(std::memory_order_acquire)) (void)wide->HasOutstandingIO(64);
+      });
+      wide->Wait();
+      done.store(true, std::memory_order_release);
+      reader.join();
+      CHECK(!wide->HasOutstandingIO(64));
+      CHECK(runtime->stats().metadata_logical_bytes == session_baseline);
+    }
 
     // Admission failures finalize and release query metadata before Wait throws.
     auto rejected = RuntimeAccess::Start(session, [](QueryState&, std::size_t) {

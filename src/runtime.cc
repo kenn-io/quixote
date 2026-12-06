@@ -601,9 +601,9 @@ struct RuntimeState : MemoryObserver {
       }
       // Drop query-owned metadata and references before waking waiters so
       // Runtime::stats() after Wait() does not race with worker task unwind.
+      // Keep extra_io_words_ alive until ~QueryState() because HasOutstandingIO
+      // reads it lock-free after checking extra_io_ready_.
       cleanup->profiler.reset();
-      cleanup->extra_io_ready_.store(false, std::memory_order_release);
-      cleanup->extra_io_words_.reset();
       cleanup->session_.reset();
       cleanup->metadata_.Release();
       {
