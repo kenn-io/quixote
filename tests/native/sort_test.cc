@@ -4,6 +4,7 @@
 #include "runtime_factory.h"
 #include "pipeline.h"
 #include "sort.h"
+#include "test_platform.h"
 #include "window.h"
 #include <atomic>
 #include <filesystem>
@@ -475,24 +476,28 @@ void UnorderedOrdinalSortPreservesTies() {
     for (size_t i = 0; i < ids.size(); ++i) CHECK(ids[i] == Cell{static_cast<int64_t>(i)});
   }
 
-  // 4. Full in-memory Sort: SortRanks (low-cardinality 2-key, >= 2048 rows) with reversed batches.
+  // 4. Full in-memory Sort: SortRanks (low-cardinality 2-key, > 32768 rows to span
+  // multiple chunked rebuild tiles) with reversed batches.
   {
     const Schema schema{{{"k1", Type::Int64, false, {}}, {"k2", Type::Int64, false, {}}, {"id", Type::Int64, false, {}}}, {}};
     std::vector<std::pair<uint64_t, Batch>> batches;
-    for (int b = 2; b >= 0; --b) {
+    for (int b = 3; b >= 0; --b) {
       std::vector<Cell> k1s, k2s, ids;
-      for (int i = 0; i < 1000; ++i) {
-        const int64_t id = b * 1000 + i;
+      k1s.reserve(10000);
+      k2s.reserve(10000);
+      ids.reserve(10000);
+      for (int i = 0; i < 10000; ++i) {
+        const int64_t id = b * 10000 + i;
         k1s.push_back(id % 3);
         k2s.push_back(id % 2);
         ids.push_back(id);
       }
-      batches.emplace_back(static_cast<uint64_t>(b * 1000), FixtureBatch(schema, {k1s, k2s, ids}));
+      batches.emplace_back(static_cast<uint64_t>(b * 10000), FixtureBatch(schema, {k1s, k2s, ids}));
     }
     auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"k1"}, {"k2"}}));
     auto table = run(schema, plan, batches);
     auto k1 = Values(table, 0), k2 = Values(table, 1), id = Values(table, 2);
-    CHECK(id.size() == 3000);
+    CHECK(id.size() == 40000);
     for (size_t i = 1; i < id.size(); ++i) {
       if (k1[i] == k1[i - 1] && k2[i] == k2[i - 1]) {
         CHECK(*id[i - 1] < *id[i]);
@@ -503,9 +508,7 @@ void UnorderedOrdinalSortPreservesTies() {
 
 void UnorderedOrdinalSpillSortPreservesTies() {
   using namespace quixote::detail;
-  const auto spill_dir = std::filesystem::temp_directory_path() / "quixote_sort_ordinal_spill_test";
-  std::filesystem::remove_all(spill_dir);
-  std::filesystem::create_directories(spill_dir);
+  const auto spill_dir = MakeTestDirectory("quixote-sort-ordinal-spill");
   {
     auto runtime = MakeTestRuntime({2, 1, 4 << 20, spill_dir});
     // Small budget forces multiple runs to spill to disk.

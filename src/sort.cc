@@ -9,7 +9,6 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
-#include <numeric>
 #include <tuple>
 #include <variant>
 #include "vendor/arrow/bit_util.h"
@@ -58,7 +57,8 @@ Int128 Value(Type type, const Column& column, uint64_t row) {
 class SortRanks {
  public:
   SortRanks(std::pmr::memory_resource* resource, const BoundPlan& plan)
-      : fields_(resource), codes_(resource), bases_(resource), positions_(resource), scratch_(resource) {
+      : fields_(resource), codes_(resource), bases_(resource), positions_(resource),
+        scratch_(resource), batch_order_(resource) {
     fields_.resize(plan.order.size());
   }
 
@@ -158,10 +158,38 @@ class SortRanks {
     }
   }
 
+  void OrderBatches(std::span<const Batch> batches, std::span<const uint64_t> ordinals) {
+    batch_order_.clear();
+    batch_order_.reserve(batches.size());
+    for (size_t b = 0; b < batches.size(); ++b) batch_order_.push_back({b, batches[b].num_rows()});
+    std::sort(batch_order_.begin(), batch_order_.end(), [&](const auto& a, const auto& b) {
+      return ordinals[a.first] < ordinals[b.first];
+    });
+    rebuild_batch_ = 0;
+    rebuild_row_ = 0;
+  }
+
   // Stable counting passes from the last column to the first preserve the
-  // input ordinal for ties. Each invocation initializes or scatters one tile.
+  // input ordinal for ties. Each invocation rebuilds, initializes, or scatters one tile.
   bool Step(std::pmr::vector<SortRow>& rows) {
     constexpr size_t tile = 32768;
+    if (rebuild_batch_ < batch_order_.size()) {
+      if (rebuild_batch_ == 0 && rebuild_row_ == 0) rows.clear();
+      size_t remaining = tile;
+      while (remaining && rebuild_batch_ < batch_order_.size()) {
+        const auto [batch, count] = batch_order_[rebuild_batch_];
+        const auto take = std::min<uint64_t>(remaining, count - rebuild_row_);
+        for (uint64_t i = 0; i < take; ++i) rows.push_back({batch, rebuild_row_ + i});
+        rebuild_row_ += take;
+        remaining -= take;
+        if (rebuild_row_ == count) {
+          ++rebuild_batch_;
+          rebuild_row_ = 0;
+        }
+      }
+      if (rebuild_batch_ == batch_order_.size()) batch_order_.clear();
+      return false;
+    }
     if (scratch_.size() < rows.size()) {
       scratch_.reserve(rows.size());
       scratch_.resize(scratch_.size() + std::min(tile, rows.size() - scratch_.size()));
@@ -188,7 +216,9 @@ class SortRanks {
   std::pmr::vector<size_t> bases_;
   std::pmr::vector<std::array<size_t, 256>> positions_;
   std::pmr::vector<SortRow> scratch_;
-  size_t offset_ = 0, pass_ = 0;
+  std::pmr::vector<std::pair<size_t, uint64_t>> batch_order_;
+  size_t offset_ = 0, pass_ = 0, rebuild_batch_ = 0;
+  uint64_t rebuild_row_ = 0;
 };
 
 // Runs remain in arrival order. Compact adjacent equal-level runs as
@@ -452,18 +482,7 @@ class SortState {
     heap_size_ = order_.rows.size();
     if (order_.rows.size() < RowOrder::run_rows) ranks_.reset();
     if (ranks_) {
-      if (unordered_input_ && batches_.size() > 1) {
-        std::pmr::vector<size_t> batch_order(batches_.size(), resource_.get());
-        std::iota(batch_order.begin(), batch_order.end(), size_t{0});
-        std::sort(batch_order.begin(), batch_order.end(), [&](size_t a, size_t b) {
-          return batch_numbers_[a] < batch_numbers_[b];
-        });
-        order_.rows.clear();
-        for (size_t b : batch_order) {
-          const auto rows = batches_[b].num_rows();
-          for (uint64_t row = 0; row < rows; ++row) order_.rows.push_back({b, row});
-        }
-      }
+      if (unordered_input_ && batches_.size() > 1) ranks_->OrderBatches(batches_, batch_numbers_);
       ranks_->Finish(*plan_);
     }
   }
