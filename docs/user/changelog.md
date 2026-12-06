@@ -23,10 +23,11 @@ published to PyPI.
   across worker threads (merging local winners at EOF while preserving exact
   source-order tie breaking) and uses first-key scalar screening for multi-key
   sorts, lifting the 512-row parallel multi-key cap on late-materialized top-K.
-- Eligible `ORDER BY ... LIMIT` queries over Parquet now use automatic
-  late-materialized top-K (scanning sort keys and filter columns first, then
-  fetching payload columns only for winning row positions while skipping
-  untouched row groups and pages with or without Parquet page indexes).
+- Eligible `ORDER BY ... LIMIT` queries over Parquet and Vortex files now use
+  automatic late-materialized top-K (scanning sort keys and filter columns
+  first, then fetching payload columns only for winning row positions while
+  skipping untouched row groups and pages with or without Parquet page
+  indexes).
 - Parquet scans (`scan_parquet`, `register`, `read_parquet(...)`, and SQL
   `FROM 'path'` / `DESCRIBE 'path'` literals) expand `*`, `?`, `[...]`, and
   recursive `**` glob patterns, and `read_parquet(?)` accepts bound string

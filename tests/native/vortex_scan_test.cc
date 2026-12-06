@@ -254,6 +254,138 @@ void FilteredEmptyBatchesReleasePreviousViews(const TempDir& dir) {
   CHECK(result.num_rows() == 0);
   CHECK(tight_rt->stats().working_live_bytes == 0);
 }
+
+void FetchPositionsDirectAndMultiFile(const Session& session, const TempDir& dir) {
+  const auto f0 = dir.File("fetch_0.vortex");
+  const auto f_empty = dir.File("fetch_empty.vortex");
+  const auto f2 = dir.File("fetch_2.vortex");
+  Write(Ids(session, 500, 0).Select({Col("id"), Col("id").Cast(Type::Utf8).Alias("txt")}), f0);
+  Write(Ids(session, 0, 0).Select({Col("id"), Col("id").Cast(Type::Utf8).Alias("txt")}), f_empty);
+  Write(Ids(session, 500, 500).Select({Col("id"), Col("id").Cast(Type::Utf8).Alias("txt")}), f2);
+
+  auto plan = detail::vortex::MakeVortexScan({f0, f_empty, f2}, std::nullopt, 200);
+  CHECK(plan->CanFetchPositions());
+  CHECK(!plan->IsPositionFetch());
+  CHECK(plan->EstimatedRows() == std::optional<uint64_t>{1000});
+
+  auto make_pos = [](std::initializer_list<uint64_t> vals) {
+    auto v = std::make_shared<std::pmr::vector<uint64_t>>(vals.begin(), vals.end());
+    return std::shared_ptr<const std::pmr::vector<uint64_t>>(std::move(v));
+  };
+
+  // Validation errors: null, duplicate, decreasing, out of range.
+  ExpectThrows([&] { (void)plan->FetchPositions({}); }, ErrorCode::Invalid);
+  ExpectThrows([&] { (void)plan->FetchPositions(make_pos({5, 5})); }, ErrorCode::Invalid);
+  ExpectThrows([&] { (void)plan->FetchPositions(make_pos({10, 9})); }, ErrorCode::Invalid);
+  ExpectThrows([&] { (void)plan->FetchPositions(make_pos({1000})); }, ErrorCode::Invalid);
+
+  // Empty position list delivers 0 rows cleanly.
+  {
+    auto empty_fetch = plan->FetchPositions(make_pos({}));
+    CHECK(empty_fetch && empty_fetch->IsPositionFetch() && !empty_fetch->CanFetchPositions());
+    CHECK(empty_fetch->EstimatedRows() == std::optional<uint64_t>{0});
+    auto tbl = detail::QueryAccess::Make(session, std::make_shared<detail::Input>(empty_fetch)).Collect();
+    CHECK(tbl.num_rows() == 0);
+  }
+
+  // Span file 0, skip empty middle file, span file 2; test 1 and 4 contexts.
+  {
+    auto requested = make_pos({0, 1, 499, 500, 750, 999});
+    auto fetch = plan->FetchPositions(requested);
+    CHECK(fetch && fetch->IsPositionFetch() && !fetch->CanFetchPositions());
+    CHECK(fetch->EstimatedRows() == std::optional<uint64_t>{6});
+    for (std::size_t ctx : {std::size_t{1}, std::size_t{4}}) {
+      auto tbl = detail::QueryAccess::Make(session, std::make_shared<detail::Input>(fetch))
+                     .Collect({.max_contexts = ctx});
+      CHECK(Int64s(tbl, 0) == (std::vector<Cell>{0, 1, 499, 500, 750, 999}));
+    }
+  }
+
+  // Positions hitting only file 2 (file 0 skipped completely) and count-only projection.
+  {
+    auto requested = make_pos({500, 600, 999});
+    auto fetch = plan->FetchPositions(requested);
+    auto tbl = detail::QueryAccess::Make(session, std::make_shared<detail::Input>(fetch)).Collect();
+    CHECK(Int64s(tbl, 0) == (std::vector<Cell>{500, 600, 999}));
+    auto cnt = detail::QueryAccess::Make(session, std::make_shared<detail::Input>(fetch))
+                   .Select({CountRows().Alias("n")})
+                   .Collect();
+    CHECK(Int64s(cnt, 0) == (std::vector<Cell>{3}));
+  }
+}
+
+void LateMaterializedTopK(const Session& session, const TempDir& dir) {
+  // 3 files totaling 12,000 rows so K = 10..50 satisfies K <= total / 64 (187).
+  // Key `k` has heavy ties spanning all 3 files and periodic NULLs.
+  const auto f0 = dir.File("late_0.vortex");
+  const auto f1 = dir.File("late_1.vortex");
+  const auto f2 = dir.File("late_2.vortex");
+  auto make_part = [&](uint64_t rows, int64_t offset) {
+    return Ids(session, rows, offset).Select({
+        NullEveryTenth(Col("id").Modulo(Lit(int64_t{17})), Type::Int64).Alias("k"),
+        NullEveryTenth(Col("id").Modulo(Lit(int64_t{5})), Type::Int64).Alias("k2"),
+        Col("id"),
+        Col("id").Cast(Type::Utf8).Alias("payload"),
+        Col("id").Cast(Type::Decimal128(12, 2)).Alias("amt"),
+    });
+  };
+  Write(make_part(4000, 0), f0);
+  Write(make_part(4000, 4000), f1);
+  Write(make_part(4000, 8000), f2);
+
+  const std::vector<std::string> files{f0, f1, f2};
+  const Table eager_table = ScanVortex(session, files).Collect();
+
+  auto has_ops = [](const std::optional<QueryProfile>& prof, bool want_late) {
+    CHECK(prof.has_value());
+    bool has_fetch = false, has_gather = false;
+    for (const auto& op : prof->operators) {
+      if (op.name == "Fetch") has_fetch = true;
+      if (op.name == "RankGather") has_gather = true;
+    }
+    CHECK(has_fetch == want_late);
+    CHECK(has_gather == want_late);
+  };
+
+  auto check_case = [&](std::vector<SortKey> order, uint64_t limit, uint64_t offset,
+                        std::optional<Expr> filter, bool expect_late) {
+    auto eager_q = session.FromTable(eager_table);
+    auto vx_q = ScanVortex(session, files);
+    if (filter) {
+      eager_q = eager_q.Filter(*filter);
+      vx_q = vx_q.Filter(*filter);
+    }
+    const Table expected = eager_q.Sort(order).Limit(limit, offset).Collect();
+    for (std::size_t ctx : {std::size_t{1}, std::size_t{4}}) {
+      auto collected = vx_q.Sort(order).Limit(limit, offset).Collect({.max_contexts = ctx, .profile = true});
+      has_ops(collected.profile(), expect_late);
+      CHECK(SameRows(session.FromTable(collected), session.FromTable(expected)));
+
+      auto stream = vx_q.Sort(order).Limit(limit, offset).Stream({.max_contexts = ctx, .profile = true});
+      std::vector<Batch> batches;
+      while (auto b = stream.Next()) batches.push_back(std::move(*b));
+      has_ops(stream.profile(), expect_late);
+      auto streamed = Table::FromBatches(expected.schema(), std::move(batches));
+      CHECK(SameRows(session.FromTable(streamed), session.FromTable(expected)));
+    }
+  };
+
+  // Single-key DESC/ASC, nulls last/first, multi-key ties across files, OFFSET, filter.
+  check_case({{"k", true, false}}, 20, 0, std::nullopt, true);
+  check_case({{"k", false, true}}, 25, 7, std::nullopt, true);
+  check_case({{"k", true, false}, {"k2", false, true}}, 30, 5, std::nullopt, true);
+  check_case({{"k", true, false}}, 15, 0, Col("id").Greater(Lit(int64_t{3500})), true);
+  // Filter removing all rows: still rewrites and returns 0 rows cleanly.
+  check_case({{"k", true, false}}, 10, 0, Col("id").Less(Lit(int64_t{0})), true);
+  // Declined: K > total / 64 (12000 / 64 = 187).
+  check_case({{"k", true, false}}, 250, 0, std::nullopt, false);
+  // Declined: no saved column when all physical columns are sort keys.
+  {
+    auto q = ScanVortex(session, files, std::vector<std::string>{"k", "id"}).Sort({{"k", true}, {"id"}}).Limit(10);
+    auto tbl = q.Collect({.profile = true});
+    has_ops(tbl.profile(), false);
+  }
+}
 }  // namespace
 
 int main() {
@@ -275,5 +407,7 @@ int main() {
   SmallBudgetFailsCleanly(dir);
   RetainedBatchDoesNotBlock(dir);
   FilteredEmptyBatchesReleasePreviousViews(dir);
+  FetchPositionsDirectAndMultiFile(session, dir);
+  LateMaterializedTopK(session, dir);
   std::cout << "vortex scan tests passed\n";
 }

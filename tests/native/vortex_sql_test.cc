@@ -82,6 +82,34 @@ void PathWithSpacesAndUnicode(Session& s, const TempDir& dir) {
   const auto rows = s.Sql("SELECT id FROM read_vortex(" + Quote(path) + ")").Collect();
   CHECK(Int64s(rows, 0) == (std::vector<Cell>{7, 8}));
 }
+
+void SqlLateTopK(Session& s, const TempDir& dir) {
+  const auto path = dir.File("sql_late_topk.vortex");
+  WriteVortex(Ids(s, 4000).Select({
+      Col("id").Modulo(Lit(int64_t{31})).Alias("k"),
+      Col("id"),
+      Col("id").Cast(Type::Utf8).Alias("payload"),
+  }), path);
+  s.RegisterTable("eager_v", ScanVortex(s, path).Collect());
+  for (const std::string& sql : {
+           "SELECT id, payload FROM read_vortex(" + Quote(path) + ") ORDER BY k DESC, id ASC LIMIT 12",
+           "SELECT k, id, payload FROM read_vortex(" + Quote(path) + ") ORDER BY k DESC LIMIT 12 OFFSET 3",
+       }) {
+    const auto got = s.Sql(sql).Collect({.profile = true});
+    const auto ref_sql = std::string(sql).replace(
+        sql.find("read_vortex("), sql.find(")") - sql.find("read_vortex(") + 1, "eager_v");
+    const auto ref = s.Sql(ref_sql).Collect();
+    const auto prof = got.profile();
+    CHECK(prof.has_value());
+    bool has_fetch = false, has_gather = false;
+    for (const auto& op : prof->operators) {
+      if (op.name == "Fetch") has_fetch = true;
+      if (op.name == "RankGather") has_gather = true;
+    }
+    CHECK(has_fetch && has_gather);
+    CHECK(SameRows(s.FromTable(got), s.FromTable(ref)));
+  }
+}
 }  // namespace
 
 int main() {
@@ -95,5 +123,6 @@ int main() {
   RegisterVortexTable(session, dir);
   NotEnabledMessage(runtime, dir);
   PathWithSpacesAndUnicode(session, dir);
+  SqlLateTopK(session, dir);
   std::cout << "vortex sql tests passed\n";
 }

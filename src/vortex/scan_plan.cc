@@ -25,8 +25,11 @@ struct Files {
 };
 
 struct Granule {
-  std::size_t file;
-  uint64_t begin, end;
+  std::size_t file = 0;
+  uint64_t begin = 0, end = 0;
+  uint64_t ordinal_base = 0;
+  std::shared_ptr<const std::pmr::vector<uint64_t>> positions;
+  std::size_t pos_offset = 0, pos_count = 0;
 };
 
 std::string Quoted(const std::string& path) { return "'" + path + "'"; }
@@ -109,7 +112,8 @@ class State final : public ScanState {
         c.granule = granules_[next];
         c.delivered = 0;
       }
-      const uint64_t granule_rows = c.granule->end - c.granule->begin;
+      const uint64_t granule_rows = c.granule->positions ? c.granule->pos_count
+                                                         : (c.granule->end - c.granule->begin);
       if (read_names_.empty()) {
         // Row counts come from metadata; no column data is read.
         if (c.delivered == granule_rows) {
@@ -178,7 +182,7 @@ class State final : public ScanState {
   };
 
   uint64_t Ordinal(const Context& c) const {
-    return files_->base[c.granule->file] + c.granule->begin + c.delivered;
+    return c.granule->ordinal_base + c.delivered;
   }
 
   ScanResult Slice(Context& c, uint64_t max_rows) {
@@ -212,7 +216,24 @@ class State final : public ScanState {
       Fetch result;
       if (!c.reader) {
         const auto& granule = *c.granule;
-        c.reader.emplace(*files_->session, files_->sources[granule.file], read_names_, granule.begin, granule.end);
+        if (granule.positions) {
+          const uint64_t base = files_->base[granule.file];
+          const auto global =
+              std::span<const uint64_t>(*granule.positions).subspan(granule.pos_offset, granule.pos_count);
+          if (base == 0) {
+            c.reader.emplace(*files_->session, files_->sources[granule.file], read_names_,
+                             granule.begin, granule.end, global);
+          } else {
+            std::pmr::vector<uint64_t> local(resource_.get());
+            local.reserve(global.size());
+            for (const uint64_t pos : global) local.push_back(pos - base);
+            c.reader.emplace(*files_->session, files_->sources[granule.file], read_names_,
+                             granule.begin, granule.end, std::span<const uint64_t>(local));
+          }
+        } else {
+          c.reader.emplace(*files_->session, files_->sources[granule.file], read_names_,
+                           granule.begin, granule.end);
+        }
       }
       // Conversion storage is not charged to the budget; read the settled
       // remaining balance under the ledger mutex so concurrent overdraw claims
@@ -250,11 +271,48 @@ class Plan final : public ScanPlan {
     if (granule_rows == 0) throw EngineError(ErrorCode::Internal, "Vortex granule size must be positive");
     for (std::size_t f = 0; f < files_->sources.size(); ++f) {
       const uint64_t rows = files_->sources[f].rows();
-      for (uint64_t begin = 0; begin < rows; begin += std::min(granule_rows, rows - begin))
-        granules_.push_back({f, begin, begin + std::min(granule_rows, rows - begin)});
+      total_rows_ += rows;
+      for (uint64_t begin = 0; begin < rows; begin += std::min(granule_rows, rows - begin)) {
+        const uint64_t end = begin + std::min(granule_rows, rows - begin);
+        granules_.push_back({f, begin, end, files_->base[f] + begin, {}, 0, 0});
+      }
     }
   }
+  Plan(std::shared_ptr<const Files> files, std::vector<Granule> granules, uint64_t total_rows)
+      : files_(std::move(files)), granules_(std::move(granules)),
+        total_rows_(total_rows), is_position_fetch_(true) {}
   const Schema& schema() const override { return files_->schema; }
+  bool CanFetchPositions() const override { return !is_position_fetch_; }
+  bool IsPositionFetch() const override { return is_position_fetch_; }
+  std::optional<uint64_t> EstimatedRows() const override { return total_rows_; }
+  std::shared_ptr<ScanPlan> FetchPositions(
+      std::shared_ptr<const std::pmr::vector<uint64_t>> requested) const override {
+    if (is_position_fetch_) return {};
+    if (!requested) throw EngineError(ErrorCode::Invalid, "position fetch requires positions");
+    for (std::size_t i = 0; i < requested->size(); ++i) {
+      if (i && (*requested)[i] <= (*requested)[i - 1])
+        throw EngineError(ErrorCode::Invalid, "position fetch requires strictly increasing positions");
+      if ((*requested)[i] >= total_rows_)
+        throw EngineError(ErrorCode::Invalid, "position fetch index exceeds scan row count");
+    }
+    constexpr std::size_t kFetchGranulePositions = 2048;
+    std::vector<Granule> granules;
+    std::size_t pos_idx = 0;
+    for (std::size_t f = 0; f < files_->sources.size() && pos_idx < requested->size(); ++f) {
+      const uint64_t rows = files_->sources[f].rows();
+      if (rows == 0) continue;
+      const uint64_t file_end = files_->base[f] + rows;
+      std::size_t end_idx = pos_idx;
+      while (end_idx < requested->size() && (*requested)[end_idx] < file_end) ++end_idx;
+      if (end_idx == pos_idx) continue;
+      for (std::size_t first = pos_idx; first < end_idx; first += kFetchGranulePositions) {
+        const std::size_t count = std::min<std::size_t>(kFetchGranulePositions, end_idx - first);
+        granules.push_back({f, 0, rows, first, requested, first, count});
+      }
+      pos_idx = end_idx;
+    }
+    return std::make_shared<Plan>(files_, std::move(granules), requested->size());
+  }
   std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget> budget, const ScanProjection& projection,
                                   std::size_t contexts, std::span<const ScanKeyFilter>) const override {
     return std::make_unique<State>(files_, granules_, std::move(budget), projection, contexts);
@@ -263,6 +321,8 @@ class Plan final : public ScanPlan {
  private:
   std::shared_ptr<const Files> files_;
   std::vector<Granule> granules_;
+  uint64_t total_rows_ = 0;
+  bool is_position_fetch_ = false;
 };
 }  // namespace
 

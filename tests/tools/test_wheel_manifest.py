@@ -112,6 +112,7 @@ def wheel_junit(platform):
         "test_overwrite_rule",
         "test_pathlike_and_list",
         "test_sql_tables_accept_vortex_directories",
+        "test_late_topk_vortex",
     ):
         cases += (
             f'<testcase classname="test_vortex" name="{name}">'
@@ -219,7 +220,7 @@ def candidates(tmp_path, request):
             else "windows" if platform.startswith("win_")
             else "linux"
         )
-        skipped_count = {"linux": 6, "darwin": 9, "windows": 23}[platform_os]
+        skipped_count = {"linux": 7, "darwin": 10, "windows": 24}[platform_os]
         for minor in range(11, 15):
             abi = f"cp3{minor}"
             payload = f"native fixture {platform} {abi}".encode()
@@ -335,7 +336,7 @@ def test_manifest_rejects_incomplete_or_unqualified_collection(candidates, tmp_p
         elif fault == "flags":
             (directory / "CMakeCache.txt").write_bytes(b"different flags")
         else:
-            data = (directory / "checks.xml").read_bytes().replace(b'tests="7"', b'tests="10"')
+            data = (directory / "checks.xml").read_bytes().replace(b'tests="8"', b'tests="11"')
             (directory / "checks.xml").write_bytes(data)
             record["reports"]["checks.xml"] = hashlib.sha256(data).hexdigest()
             path.write_text(json.dumps(record))

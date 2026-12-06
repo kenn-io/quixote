@@ -70,6 +70,6 @@ all filters; nothing but the column selection is pushed into Vortex yet.
 - Profiles label Vortex scans and writes as `ParquetScan` and `ParquetWrite`.
 - Vortex performs its own file reads, so they bypass Quixote's I/O scheduling.
   Decoding runs on the I/O worker that made the call.
-- No filter pushdown, statistics pruning or row-position fetch yet. These are the
-  subject of the research program in the design.
+- No filter pushdown or statistics pruning yet. These are the subject of the
+  research program in the design.
 - The Vortex code is not covered by the sanitizer builds; only the C++ wrapper is.

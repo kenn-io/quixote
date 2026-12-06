@@ -41,13 +41,11 @@ only to save extra I/O when they exist.
 - Parquet supports fetching rows by position without page indexes. It skips
   row groups with no winners, and skips decompressing and decoding pages that
   hold no winners. With an offset index it also skips reading those pages.
-- The scan capability is general, so the Vortex scan can implement it in a
-  follow-on change after the Vortex component merges (#117).
+- The scan capability is general. The Vortex scan implements it too (see
+  Vortex fetch below).
 
 ## Non-goals
 
-- Vortex support in this change. `MakeVortexTake` exists on the Vortex branch;
-  wiring it to the new capability, including multi-file fetch, is a follow-on.
 - Late materialization below joins, aggregates, windows, distinct or set
   operations. Only top-K reading directly from a scan is eligible.
 - Late materialization for plain `LIMIT` without `ORDER BY`. That already
@@ -180,13 +178,12 @@ A row's source position is the scan's `ordinal` for its slice plus the row's
 index within that slice. For Parquet, ordinals are global across the files of a
 multi-file scan.
 
-On `main`, a filtered scan reports the positions of survivors in its
-`selection`, and the Parquet scan does so. The Vortex branch relaxes this:
-there, a scan that filters its own data may report survivor counts without true
-positions. The key scan therefore asks for exact positions through a new
-`ScanProjection` flag, so the rule is explicit before Vortex merges. A scan
-that cannot honor the flag must not filter on its own for this scan; the
-Vortex implementation will turn off its filter pushdown.
+A filtered scan reports the positions of survivors in its `selection`, and
+both the Parquet and Vortex scans do so. A future scan that filters its own
+data might report survivor counts without true positions, so the key scan asks
+for exact positions through `ScanProjection::require_positions`. A scan that
+cannot honor the flag must not filter on its own for this scan. The Vortex scan
+has no filter pushdown today; when it gains one, it must turn it off here.
 
 Where the hidden column is produced, as a new bound expression evaluated by the
 stage or as an extra column filled in by the stage itself, is the builder's
@@ -233,6 +230,16 @@ filter:
   correct, only slower. Today one nested column in the projection also turns
   off the page-index paths for its flat siblings. Per-column handling is out of
   scope; such projections take the slower path. *(Builder-check call.)*
+
+### Vortex fetch
+
+The Vortex scan implements the same capability through the C interface's row
+selection (`vx_scan_options.selection`, which includes only the listed row
+indices). Global positions are split by file, translated to file-local
+positions, and grouped into granules of at most 2,048 positions, so several
+contexts can fetch at once. Files without positions are skipped. Vortex reads
+data itself, so unlike Parquet the I/O it skips is up to its own reader; E1
+found that a scattered fetch can read most of the file.
 
 ### Profiles
 
@@ -335,3 +342,23 @@ on PyArrow-written Parquet, 1.83x–5.79x on the 92-RG file; 16T: 1.26x–5.77x,
 1.16x–3.66x, 1.54x–4.09x), lifting the temporary 512-row parallel multi-key
 cap. Formal two-seven-block frozen series and Apple Silicon qualification
 remain pending.
+
+Vortex screen (Linux x86-64, the E1 SF1 `lineitem` files plus `row_id`, which
+hold identical data in Quixote-written Parquet and Vortex; 5-run medians, 4 I/O
+threads, host load about 25 on 128 CPUs). The eager control makes
+`l_linenumber` a modulo, which can fail, so the rewrite declines. Every late
+result matched eager exactly.
+
+| Order | Threads | Vortex late vs eager, K = 10 / 100 / 1,000 / 10,000 | Parquet late vs eager, same K |
+| --- | ---: | --- | --- |
+| `l_extendedprice DESC` | 1 | 21.7× / 14.6× / 13.5× / 7.4× | 14.7× / 6.2× / 1.6× / 1.2× |
+| | 8 | 15.4× / 5.2× / 2.8× / 3.5× | 11.0× / 5.1× / 1.3× / 1.3× |
+| | 16 | 12.1× / 3.7× / 2.6× / 3.0× | 9.3× / 4.4× / 1.3× / 1.2× |
+| `l_extendedprice DESC, row_id` | 8 | 13.7× / 4.9× / 3.0× / 3.3× | 10.8× / 5.2× / 1.4× / 1.2× |
+| `l_comment DESC` | 8 | 3.6× / 2.4× / 1.8× / 2.0× | 2.6× / 2.3× / 1.2× / 1.1× |
+
+Vortex keeps more of the gain at large K, as in E3: at 8 threads and K=10,000,
+late Vortex took 151 ms against 271 ms for late Parquet. Eager Vortex itself
+does not speed up past 8 threads here (about 430 ms at both 8 and 16), because
+Vortex decodes on the four I/O workers. Formal seven-block series and Apple
+Silicon measurements are pending for Vortex as well.

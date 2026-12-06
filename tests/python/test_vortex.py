@@ -108,3 +108,27 @@ def test_sql_tables_accept_vortex_directories(session, tmp_path):
     session.register("listed", [folder, folder / "a.vortex"])
     listed = pa.table(session.sql("SELECT id FROM listed").collect())
     assert listed.column("id").to_pylist() == [0, 1, 2, 3, 0, 1]
+
+
+@requires_vortex
+def test_late_topk_vortex(tmp_path):
+    rows = 4000
+    tbl = pa.table({
+        "k": pa.array([None if i % 19 == 0 else (i * 7) % 23 for i in range(rows)], pa.int64()),
+        "id": pa.array(range(rows), pa.int64()),
+        "payload": pa.array([f"val-{i}" for i in range(rows)], pa.utf8()),
+    })
+    p0 = tmp_path / "part0.vortex"
+    p1 = tmp_path / "part1.vortex"
+    with make_runtime(cpu_threads=4, io_threads=2, memory_limit="256 MiB") as rt, qe.Session(rt, query_memory_limit="64 MiB") as s:
+        s.from_arrow(tbl.slice(0, 2000)).sink_vortex(p0)
+        s.from_arrow(tbl.slice(2000, 2000)).sink_vortex(p1)
+        s.register("eager_t", tbl)
+        ref = pa.table(s.sql("SELECT id, payload FROM eager_t ORDER BY k DESC NULLS LAST, id ASC LIMIT 15").collect())
+        for threads in (1, 4):
+            res = s.sql(
+                f"SELECT id, payload FROM read_vortex(['{p0}', '{p1}']) ORDER BY k DESC NULLS LAST, id ASC LIMIT 15"
+            ).collect(max_contexts=threads, profile=True)
+            names = {op["name"] for op in res.profile.operators}
+            assert {"TopK", "Fetch", "RankGather"} <= names
+            assert pa.table(res).equals(ref)

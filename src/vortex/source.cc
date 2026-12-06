@@ -90,10 +90,21 @@ FileSource FileSource::Open(const SessionHandle& session, const std::string& pat
 }
 
 RangeReader::RangeReader(const SessionHandle& session, const FileSource& source,
-                         std::span<const std::string> columns, uint64_t begin, uint64_t end)
+                         std::span<const std::string> columns, uint64_t begin, uint64_t end,
+                         std::optional<std::span<const uint64_t>> rows)
     : path_(source.path()) {
   if (begin > end || end > source.rows())
     throw EngineError(ErrorCode::Internal, "invalid Vortex row range for " + Quoted(path_));
+  if (rows) {
+    for (std::size_t i = 0; i < rows->size(); ++i) {
+      if (i && (*rows)[i] <= (*rows)[i - 1])
+        throw EngineError(ErrorCode::Invalid, "Vortex row positions must be strictly increasing");
+      if ((*rows)[i] < begin || (*rows)[i] >= end)
+        throw EngineError(ErrorCode::Invalid, "Vortex row position " + std::to_string((*rows)[i]) +
+                                                  " is outside the file's rows");
+    }
+    if (rows->empty()) return;
+  }
   std::vector<vx_view> names;
   names.reserve(columns.size());
   for (const auto& column : columns) names.push_back(View(column));
@@ -101,9 +112,15 @@ RangeReader::RangeReader(const SessionHandle& session, const FileSource& source,
   ExpressionHandle projection(vx_expression_select(names.data(), names.size(), root.get()));
   vx_scan_options options{};
   options.projection = projection.get();
-  options.row_range_begin = begin;
-  options.row_range_end = end;
   options.ordered = true;
+  if (rows) {
+    // Absolute file-local positions over the whole file so selection does not
+    // depend on how Vortex offsets indices within a row range.
+    options.selection = {rows->data(), rows->size(), VX_SELECTION_INCLUDE_RANGE};
+  } else {
+    options.row_range_begin = begin;
+    options.row_range_end = end;
+  }
   ErrorSlot error;
   // Row range [0, 0) means "no limit" to Vortex; an empty range reads nothing.
   if (begin == end) return;

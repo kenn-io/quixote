@@ -88,6 +88,7 @@ VORTEX_SKIPS = {
         "test_overwrite_rule",
         "test_pathlike_and_list",
         "test_sql_tables_accept_vortex_directories",
+        "test_late_topk_vortex",
     )
 }
 
