@@ -353,6 +353,34 @@ void StagingUsesOwnerOnlyDirectoryAndFile() {
   CHECK(CountRows(ScanVortex(session, sub_target)) == 32);
   std::filesystem::remove_all(moved_aside);
   std::filesystem::remove_all(decoy_dir);
+
+  // Deterministic pre-open substitution checks: if staging setup fails because
+  // a substituted directory has wrong permissions or already contains a private
+  // data.vortex, cleanup must never unlink or modify existing files.
+  {
+    const auto bad_perm_dir = dir.path() / "substituted-0755";
+    std::filesystem::create_directory(bad_perm_dir);
+    ::chmod(bad_perm_dir.c_str(), 0755);
+    const auto existing = bad_perm_dir / "data.vortex";
+    { std::ofstream out(existing); out << "private-content-0755"; }
+    ExpectThrows([&] {
+      (void)detail::vortex::TemporaryPath::OpenStaged(dir.File("bad-perm.vortex"), false, bad_perm_dir.string());
+    }, ErrorCode::IO);
+    CHECK(FileBytes(existing.string()) == "private-content-0755");
+    std::filesystem::remove_all(bad_perm_dir);
+  }
+  {
+    const auto pre_populated_dir = dir.path() / "substituted-0700";
+    std::filesystem::create_directory(pre_populated_dir);
+    ::chmod(pre_populated_dir.c_str(), 0700);
+    const auto existing = pre_populated_dir / "data.vortex";
+    { std::ofstream out(existing); out << "private-content-0700"; }
+    ExpectThrows([&] {
+      (void)detail::vortex::TemporaryPath::OpenStaged(dir.File("pre-pop.vortex"), false, pre_populated_dir.string());
+    }, ErrorCode::IO);
+    CHECK(FileBytes(existing.string()) == "private-content-0700");
+    std::filesystem::remove_all(pre_populated_dir);
+  }
 }
 }  // namespace
 
