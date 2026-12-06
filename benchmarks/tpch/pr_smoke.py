@@ -869,7 +869,7 @@ def render_comment(
         headline_suffix = f" ({_fmt_pct(result.total_delta_pct)})"
 
     pin_text = f"{result.threads} pinned physical cores" if result.pinned else f"{result.threads} threads (unpinned)"
-    bg_text = f", bg CPU {result.max_other_cpus:.2f}" if result.max_other_cpus is not None else ""
+    bg_text = f", bg CPU {result.max_other_cpus:.2f}" if result.max_other_cpus is not None else ", bg CPU unmonitored"
     lines = [
         COMMENT_MARKER,
         f"### TPC-H smoke (SF {result.scale}, {result.threads}t): {label}{headline_suffix}",
@@ -1364,7 +1364,7 @@ def run_paired_comparison(
     query_memory_limit: str = DEFAULT_QUERY_MEMORY_LIMIT,
     pin: str = "physical",
     numa_node: int = 0,
-    max_other_cpus: float = DEFAULT_MAX_OTHER_CPUS,
+    max_other_cpus: float | None = DEFAULT_MAX_OTHER_CPUS,
     quiet_timeout: float = 30.0,
     build_jobs: int | None = None,
     host_label: str | None = None,
@@ -1391,7 +1391,12 @@ def run_paired_comparison(
         pinned_cpus = cores[-threads:]
 
     watched = tpch_cpus.monitored_cpus(pinned_cpus)
-    if tpch_cpus.busy_cpu_seconds(watched) is not None:
+    if max_other_cpus is not None:
+        if tpch_cpus.busy_cpu_seconds(watched) is None:
+            raise RuntimeError(
+                "--max-other-cpus needs /proc/stat to measure other processes, "
+                "and this system has none; pass --no-noise-limit to run unmonitored"
+            )
         try:
             tpch_cpus.wait_until_quiet(watched, max_other_cpus, quiet_timeout)
         except RuntimeError:
@@ -1500,7 +1505,7 @@ def run_paired_comparison(
                     )
                 if other_avg is not None:
                     other_samples.append(other_avg)
-                    if other_avg > max_other_cpus:
+                    if max_other_cpus is not None and other_avg > max_other_cpus:
                         # Stop immediately rather than burning 16 cores on a noisy box.
                         return SmokeResult(
                             status="inconclusive",
@@ -1542,9 +1547,9 @@ def run_paired_comparison(
         host=host,
         threads=threads,
         pinned=bool(pinned_cpus),
-        other_cpus_samples=other_samples,
+        other_cpus_samples=other_samples if max_other_cpus is not None else None,
         expected_queries=expected_queries,
-        max_other_cpus=max_other_cpus,
+        max_other_cpus=DEFAULT_MAX_OTHER_CPUS if max_other_cpus is None else max_other_cpus,
         already_validated=True,
     )
 
@@ -1576,7 +1581,7 @@ def poll_once(
     cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS,
     include_drafts: bool = False,
     max_runs: int = 1,
-    max_other_cpus: float = DEFAULT_MAX_OTHER_CPUS,
+    max_other_cpus: float | None = DEFAULT_MAX_OTHER_CPUS,
     max_inconclusive_attempts: int = DEFAULT_MAX_INCONCLUSIVE_ATTEMPTS,
     max_infra_failures: int = DEFAULT_MAX_INFRA_FAILURES,
     dry_run: bool = False,
@@ -1703,7 +1708,7 @@ def poll_once(
                 state.save(state_path)
                 print(f"PR #{pr.number} ({pr.head_sha[:8]}): deferred (host busy)", flush=True)
                 outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "deferred_busy"})
-                continue
+                break
 
             if result.status == "failed" and not _is_pr_attributable_failure(result):
                 rec.infra_failures += 1
@@ -1721,6 +1726,7 @@ def poll_once(
                     "action": "infra_failure",
                     "detail": result.failure_detail,
                 })
+                runs_completed += 1
                 continue
 
             if result.status == "inconclusive":
@@ -1833,6 +1839,11 @@ def _add_bench_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--pin", choices=("physical", "none"), default="physical")
     parser.add_argument("--numa-node", type=int, default=0)
     parser.add_argument("--max-other-cpus", type=float, default=DEFAULT_MAX_OTHER_CPUS)
+    parser.add_argument(
+        "--no-noise-limit",
+        action="store_true",
+        help="Run without /proc/stat background CPU checks (marks comments as unmonitored)",
+    )
     parser.add_argument("--build-jobs", type=int, default=None, help="Override CMAKE_BUILD_PARALLEL_LEVEL")
     parser.add_argument("--host-label", default=None, help="Host label shown in comment (default: generic platform)")
 
@@ -1918,7 +1929,7 @@ def main(argv: list[str] | None = None) -> int:
                     query_memory_limit=args.query_memory_limit,
                     pin=args.pin,
                     numa_node=args.numa_node,
-                    max_other_cpus=args.max_other_cpus,
+                    max_other_cpus=None if args.no_noise_limit else args.max_other_cpus,
                     build_jobs=args.build_jobs,
                     host_label=args.host_label,
                 )
@@ -1952,7 +1963,7 @@ def main(argv: list[str] | None = None) -> int:
                 cooldown_seconds=args.cooldown_seconds,
                 include_drafts=args.include_drafts,
                 max_runs=args.max_runs,
-                max_other_cpus=args.max_other_cpus,
+                max_other_cpus=None if args.no_noise_limit else args.max_other_cpus,
                 dry_run=args.dry_run,
                 build_jobs=args.build_jobs,
                 host_label=args.host_label,

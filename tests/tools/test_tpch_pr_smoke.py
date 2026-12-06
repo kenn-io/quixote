@@ -696,6 +696,70 @@ def test_run_paired_comparison_pin_physical_fails_without_numactl(tmp_path: Path
         )
 
 
+def test_run_paired_comparison_rejects_noise_limit_without_proc_stat_unless_unmonitored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "manifest.json").write_text(json.dumps({"scale": "100"}), encoding="utf-8")
+    monkeypatch.setattr(pr_smoke.tpch_cpus, "busy_cpu_seconds", lambda cpus: None)
+    with pytest.raises(RuntimeError, match="--no-noise-limit"):
+        pr_smoke.run_paired_comparison(
+            tmp_path, tmp_path / "work", data_dir, base_sha="b" * 40, head_sha="a" * 40,
+            pin="none", max_other_cpus=0.5,
+        )
+
+    # Explicitly opting into unmonitored mode succeeds and labels the comment accordingly.
+    monkeypatch.setattr(pr_smoke, "prepare_worktree_and_build", lambda *a, **kw: None)
+    monkeypatch.setattr(pr_smoke, "_run_eval_once", lambda *a, **kw: (_eval_report({"Q01": 100.0}), None))
+    res = pr_smoke.run_paired_comparison(
+        tmp_path, tmp_path / "work", data_dir, base_sha="b" * 40, head_sha="a" * 40,
+        pin="none", rounds=2, max_other_cpus=None, expected_queries=None,
+    )
+    assert res.status == "no_regression" and res.max_other_cpus is None
+    assert "bg CPU unmonitored" in pr_smoke.render_comment(res)
+
+
+def test_poll_once_counts_infra_failures_toward_max_runs(tmp_path: Path) -> None:
+    open_prs = [_make_pr(30, "sha_30"), _make_pr(31, "sha_31")]
+    compared: list[str] = []
+
+    class StubClient:
+        def get_token(self, repo: str) -> str:
+            return "ghs_stub"
+
+        def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
+            return list(open_prs)
+
+        def list_pr_files(self, repo: str, number: int) -> list[str]:
+            return ["src/a.cc"]
+
+        def upsert_sticky_comment(
+            self, repo: str, number: int, body: str, *, comment_id: int | None = None, marker: str = pr_smoke.COMMENT_MARKER
+        ) -> int:
+            raise AssertionError("infra failure should not comment")
+
+    def fake_compare(repo_dir: Path, wdir: Path, ddir: Path, *, base_sha: str, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
+        compared.append(head_sha)
+        return pr_smoke._failed_result(
+            base_sha=base_sha, head_sha=head_sha, scale="100", host="linux-x86_64",
+            threads=16, rounds=2, pinned=True, side="base", phase="build", detail="base broke",
+        )
+
+    state_path = tmp_path / "state.json"
+    out = pr_smoke.poll_once(
+        StubClient(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=0, cooldown_seconds=1800, max_runs=1,
+        now_fn=lambda: 1000.0, compare_fn=fake_compare,
+        fetch_fn=lambda *a, **kw: "base_sha", ensure_clone_fn=lambda *a, **kw: None,
+    )
+    assert compared == ["sha_30"]
+    assert out == [{"pr": 30, "head_sha": "sha_30", "action": "infra_failure", "detail": "base broke"}]
+    st = pr_smoke.PollerState.load(state_path)
+    assert st.prs["30"].last_attempt_at == 1000.0
+    assert st.prs["31"].last_attempt_at is None
+
+
 def test_prepare_worktree_and_build_clears_stale_build_dir_on_sha_change(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     git_env = {
         **os.environ,
