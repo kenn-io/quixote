@@ -14,13 +14,17 @@ the 22 SF 100 queries.
 23 GiB of Zstd Parquet (`lineitem` has 600 million rows), pinned to 64 physical
 cores on one AMD EPYC 7763 socket, warm page cache, median of 3 runs.
 
-| Engine | Input | Passed (8 GiB) | All 22 | 12 SQL-pass | Peak mem |
+| Engine | Input | Passed | All 22 | 12 SQL-pass | Peak mem |
 | --- | --- | ---: | ---: | ---: | ---: |
 | **Quixote** | Plans | 22 / 22 | **12.52 s** | 5.08 s | 2,587 MiB |
 | **Acero 26.0** | Plans | 22 / 22 | 100.32 s | 30.31 s | — |
 | **Quixote** | SQL | 12 / 22 | — | 36.38 s | 7,869 MiB |
 | **DuckDB 2.0.1** | SQL | 22 / 22 | 30.15 s | 10.10 s | — |
 | **DataFusion 55.0** | SQL | 22 / 22 | 52.11 s | 12.46 s | — |
+
+The 8 GiB per-query working memory budget applies only to Quixote (both plans
+and SQL). DuckDB, DataFusion, and Acero ran with their default memory settings
+on the 512 GiB server.
 
 **Why hand-written plans and SQL are separate rows.** Hand-written plans
 ([Quixote](https://github.com/kenn-io/quixote/tree/main/benchmarks/tpch),
