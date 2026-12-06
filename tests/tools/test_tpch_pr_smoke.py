@@ -700,3 +700,17 @@ def test_fetch_pr_commits_verifies_exact_head_sha(tmp_path: Path) -> None:
         pr_smoke.fetch_pr_commits(
             clone, base_ref="main", pr_number=7, expected_head_sha="0" * 40, token=None
         )
+
+
+def test_git_env_with_token_overrides_host_credential_helper(tmp_path: Path) -> None:
+    env = pr_smoke._git_env_with_token("ghs_secret_token", tmp_path)
+    assert env["QUIXOTE_GIT_TOKEN"] == "ghs_secret_token"
+    assert env["GIT_CONFIG_COUNT"] == "1"
+    assert env["GIT_CONFIG_KEY_0"] == "credential.helper"
+    assert env["GIT_CONFIG_VALUE_0"] == ""
+    askpass = Path(env["GIT_ASKPASS"])
+    assert askpass.exists()
+    out_user = subprocess.run([str(askpass), "Username for 'https://github.com':"], env=env, capture_output=True, text=True, check=True)
+    out_pass = subprocess.run([str(askpass), "Password for 'https://x-access-token@github.com':"], env=env, capture_output=True, text=True, check=True)
+    assert out_user.stdout.strip() == "x-access-token"
+    assert out_pass.stdout.strip() == "ghs_secret_token"

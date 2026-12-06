@@ -783,6 +783,10 @@ def _git_env_with_token(token: str | None, tmpdir: Path) -> dict[str, str]:
     os.chmod(askpass, 0o700)
     env["GIT_ASKPASS"] = str(askpass)
     env["QUIXOTE_GIT_TOKEN"] = token
+    # Clear any host credential.helper so git authenticates with the scoped App token.
+    env["GIT_CONFIG_COUNT"] = "1"
+    env["GIT_CONFIG_KEY_0"] = "credential.helper"
+    env["GIT_CONFIG_VALUE_0"] = ""
     return env
 
 
