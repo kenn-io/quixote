@@ -12,11 +12,12 @@ class TemporaryPath {
   TemporaryPath(const TemporaryPath&) = delete;
   TemporaryPath& operator=(const TemporaryPath&) = delete;
   ~TemporaryPath();
-  const std::string& path() const noexcept { return temporary_; }
+  const std::string& path() const noexcept { return write_path_; }
   void Publish();
 
  private:
-  std::string target_, temporary_;
+  std::string target_, stage_dir_, write_path_;
+  int dir_fd_ = -1, file_fd_ = -1;
   bool overwrite_;
 };
 }  // namespace quixote::detail::vortex

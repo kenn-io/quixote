@@ -10,6 +10,10 @@ published to PyPI.
 
 ## Unreleased
 
+- Added optional Vortex file read and write support (`QUIXOTE_BUILD_VORTEX=ON`),
+  exposing C++ `ScanVortex`, `WriteVortex`, `EnableVortexSql`, and
+  `RegisterVortex`, Python `Session.scan_vortex` and `Query.sink_vortex` /
+  `write_vortex`, and SQL `read_vortex(...)` and `COPY ... (FORMAT VORTEX)`.
 - `ORDER BY ... LIMIT` (`TopK`) now runs per-context local heaps in parallel
   across worker threads (merging local winners at EOF while preserving exact
   source-order tie breaking) and uses first-key scalar screening for multi-key

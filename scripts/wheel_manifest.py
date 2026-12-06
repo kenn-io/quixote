@@ -77,7 +77,20 @@ def capture_artifacts(root, wheel, build, *, outcome, module_path=None,
     return directory
 
 
-# Match pytest's skip markers, including both worker counts for Linux I/O accounting.
+# Match pytest's skip markers, including optional Vortex tests (default wheels
+# build without Vortex) and platform-specific tests.
+VORTEX_SKIPS = {
+    ("test_vortex", name, "requires the optional Vortex component")
+    for name in (
+        "test_round_trip_pyarrow_table",
+        "test_columns_and_filter",
+        "test_sql_read_vortex_and_copy",
+        "test_overwrite_rule",
+        "test_pathlike_and_list",
+        "test_sql_tables_accept_vortex_directories",
+    )
+}
+
 MACOS_SKIPS = {
     ("test_paths", "test_pathlike_surrogateescaped_filename", "Linux filesystem byte-name support"),
     ("test_parquet", "test_grouped_semi_join_reads_shared_columns_once[1]", "Linux read accounting"),
@@ -100,9 +113,9 @@ WINDOWS_SKIPS = MACOS_SKIPS | {
 }
 
 EXPECTED_SKIPS = {
-    "linux": set(),
-    "darwin": MACOS_SKIPS,
-    "windows": WINDOWS_SKIPS,
+    "linux": VORTEX_SKIPS,
+    "darwin": VORTEX_SKIPS | MACOS_SKIPS,
+    "windows": VORTEX_SKIPS | WINDOWS_SKIPS,
 }
 
 

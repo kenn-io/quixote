@@ -100,6 +100,8 @@ class State final : public ScanState {
     auto& c = *contexts_[index];
     for (;;) {
       if (c.held && c.held_position < c.held->num_rows()) return Slice(c, max_rows);
+      c.filter.clear();
+      c.output.clear();
       c.held.reset();
       if (!c.granule) {
         const auto next = next_granule_.fetch_add(1, std::memory_order_relaxed);

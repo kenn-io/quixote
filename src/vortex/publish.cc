@@ -4,15 +4,19 @@
 #include "vortex/publish.h"
 
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 
 #include "quixote/error.h"
 
 namespace quixote::detail::vortex {
 namespace {
+constexpr const char* kStagedFileName = "data.vortex";
+
 [[noreturn]] void Fail(const std::string& what, const std::string& path) {
   throw EngineError(ErrorCode::IO, what + " '" + path + "': " + std::strerror(errno));
 }
@@ -25,25 +29,57 @@ TemporaryPath::TemporaryPath(const std::string& target, bool overwrite)
   struct stat info;
   if (!overwrite_ && ::stat(target_.c_str(), &info) == 0)
     throw EngineError(ErrorCode::IO, "Vortex output already exists: '" + target_ + "'");
-  std::string name = target_ + ".quixote-XXXXXX";
-  const int fd = ::mkstemp(name.data());
-  if (fd < 0) Fail("create Vortex temporary file for", target_);
-  ::close(fd);
-  temporary_ = std::move(name);
+  // Stage inside an owner-only (0700) sibling directory and hold open fds to
+  // both the directory and the 0600 file so another OS user cannot substitute
+  // the path between creation, Vortex's open, and atomic publication.
+  std::string dir = target_ + ".quixote-XXXXXX";
+  if (!::mkdtemp(dir.data())) Fail("create Vortex staging directory for", target_);
+  stage_dir_ = std::move(dir);
+  dir_fd_ = ::open(stage_dir_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  if (dir_fd_ < 0) {
+    const int err = errno;
+    ::rmdir(stage_dir_.c_str());
+    stage_dir_.clear();
+    errno = err;
+    Fail("open Vortex staging directory for", target_);
+  }
+  file_fd_ = ::openat(dir_fd_, kStagedFileName, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (file_fd_ < 0) {
+    const int err = errno;
+    ::close(std::exchange(dir_fd_, -1));
+    ::rmdir(stage_dir_.c_str());
+    stage_dir_.clear();
+    errno = err;
+    Fail("create Vortex temporary file for", target_);
+  }
+#if defined(__linux__)
+  write_path_ = "/proc/self/fd/" + std::to_string(file_fd_);
+#else
+  write_path_ = stage_dir_ + "/" + kStagedFileName;
+#endif
 }
 
 TemporaryPath::~TemporaryPath() {
-  if (!temporary_.empty()) ::unlink(temporary_.c_str());
+  if (file_fd_ >= 0) ::close(file_fd_);
+  if (dir_fd_ >= 0) {
+    ::unlinkat(dir_fd_, kStagedFileName, 0);
+    ::close(dir_fd_);
+  }
+  if (!stage_dir_.empty()) ::rmdir(stage_dir_.c_str());
 }
 
 void TemporaryPath::Publish() {
-  if (temporary_.empty()) throw EngineError(ErrorCode::Internal, "Vortex output is already published");
+  if (dir_fd_ < 0) throw EngineError(ErrorCode::Internal, "Vortex output is already published");
+  if (file_fd_ >= 0) ::close(std::exchange(file_fd_, -1));
   if (overwrite_) {
-    if (::rename(temporary_.c_str(), target_.c_str())) Fail("publish Vortex file", target_);
+    if (::renameat(dir_fd_, kStagedFileName, AT_FDCWD, target_.c_str())) Fail("publish Vortex file", target_);
   } else {
-    if (::link(temporary_.c_str(), target_.c_str())) Fail("publish Vortex file", target_);
-    if (::unlink(temporary_.c_str())) Fail("remove Vortex temporary file for", target_);
+    if (::linkat(dir_fd_, kStagedFileName, AT_FDCWD, target_.c_str(), 0)) Fail("publish Vortex file", target_);
+    if (::unlinkat(dir_fd_, kStagedFileName, 0)) Fail("remove Vortex temporary file for", target_);
   }
-  temporary_.clear();
+  ::close(std::exchange(dir_fd_, -1));
+  ::rmdir(stage_dir_.c_str());
+  stage_dir_.clear();
+  write_path_.clear();
 }
 }  // namespace quixote::detail::vortex

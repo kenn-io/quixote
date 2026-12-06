@@ -4,8 +4,11 @@
 #include "vortex/ffi.h"
 #include "quixote/error.h"
 #include "check.h"
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
+#include <vector>
 
 namespace {
 using namespace quixote;
@@ -54,11 +57,34 @@ void MovedHandleFreesOnce() {
   CHECK(vx_array_len(third.get()) == 3);
   // Destruction of all three frees the array once; the ASan sidecar checks it.
 }
+
+void RepeatedUnchangedPathsReuseSharedSession() {
+  // 2,049 unchanged paths exceed half of the 4,096 distinct-path cap: a second
+  // call with the same paths must reuse the session instead of counting them
+  // twice and retiring a fresh session on every scan.
+  const auto dir = std::filesystem::temp_directory_path() / "quixote-vortex-session-reuse";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  std::vector<std::string> paths;
+  paths.reserve(2049);
+  for (std::size_t i = 0; i < 2049; ++i) {
+    const auto p = (dir / ("f" + std::to_string(i) + ".vortex")).string();
+    std::ofstream(p).put('x');
+    paths.push_back(p);
+  }
+  auto first = SharedSession(paths);
+  auto second = SharedSession(paths);
+  auto third = SharedSession(paths);
+  CHECK(first.get() == second.get());
+  CHECK(first.get() == third.get());
+  std::filesystem::remove_all(dir);
+}
 }  // namespace
 
 int main() {
   MissingPathReportsIo();
   SuccessfulCallDoesNotThrow();
   MovedHandleFreesOnce();
+  RepeatedUnchangedPathsReuseSharedSession();
   std::cout << "vortex ffi tests passed\n";
 }

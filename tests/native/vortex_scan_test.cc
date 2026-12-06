@@ -237,6 +237,23 @@ void RetainedBatchDoesNotBlock(const TempDir& dir) {
   while (auto batch = stream.Next()) rows += batch->num_rows();
   CHECK(rows == 60000);
 }
+
+// When a filter discards every row of batch 1, State::Next must release the
+// previous filter and output column views before copying batch 2 so a budget
+// that fits one batch (plus temporary work) but not two still succeeds.
+void FilteredEmptyBatchesReleasePreviousViews(const TempDir& dir) {
+  auto setup_rt = MakeTestRuntime({2, 1, 64 << 20});
+  Session setup(setup_rt, 32 << 20);
+  const auto path = dir.File("empty_filter.vortex");
+  // 2 granules of 65,536 rows of Int64 = ~512 KiB per granule; 2 simultaneous
+  // granules (~1 MiB) + overhead would exceed a 900 KiB budget.
+  Write(Ids(setup, 131072), path);
+  auto tight_rt = MakeTestRuntime({1, 1, 64 << 20});
+  Session tight(tight_rt, 900 << 10);
+  auto result = Scan(tight, {path}, 65536).Filter(Col("id").Less(Lit(int64_t{-1}))).Collect({.max_contexts = 1});
+  CHECK(result.num_rows() == 0);
+  CHECK(tight_rt->stats().working_live_bytes == 0);
+}
 }  // namespace
 
 int main() {
@@ -257,5 +274,6 @@ int main() {
   CancelDuringPull(dir);
   SmallBudgetFailsCleanly(dir);
   RetainedBatchDoesNotBlock(dir);
+  FilteredEmptyBatchesReleasePreviousViews(dir);
   std::cout << "vortex scan tests passed\n";
 }

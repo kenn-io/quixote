@@ -7,6 +7,7 @@
 #include <vector>
 #include <sys/stat.h>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace quixote::detail::vortex {
 ErrorSlot::~ErrorSlot() {
@@ -73,14 +74,20 @@ std::shared_ptr<const SessionHandle> SharedSession(std::span<const std::string> 
     if (auto identity = Identify(path)) identities.emplace_back(path, *identity);
   std::lock_guard lock(mutex);
   bool replaced = false;
+  std::size_t unseen = 0;
+  std::unordered_set<std::string_view> batch_unseen;
   for (const auto& [path, identity] : identities) {
     const auto it = seen.find(path);
-    replaced |= it != seen.end() && !(it->second == identity);
+    if (it != seen.end()) {
+      replaced |= !(it->second == identity);
+    } else if (batch_unseen.insert(path).second) {
+      ++unseen;
+    }
   }
   // A fresh session also bounds the paths remembered here and the footers
   // Vortex caches for them; each retired session keeps about 90 KB.
   constexpr std::size_t max_paths = 4096;
-  if (!current || replaced || seen.size() + identities.size() > max_paths) {
+  if (!current || replaced || seen.size() + unseen > max_paths) {
     if (current) retired.push_back(std::move(current));
     current = std::make_shared<const SessionHandle>(NewSession());
     seen.clear();

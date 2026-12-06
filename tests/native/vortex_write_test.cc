@@ -2,6 +2,7 @@
 // WriteVortex publishes a complete file or nothing, charges the batch in flight
 // to the writing query, and never lets a later scan see a replaced file's footer.
 #include "quixote/vortex.h"
+#include "vortex/publish.h"
 #include "vortex/write.h"
 #ifdef QUIXOTE_TEST_PARQUET
 #include "quixote/parquet.h"
@@ -11,6 +12,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <sys/stat.h>
 #include <thread>
 #include <atomic>
 #include <condition_variable>
@@ -280,6 +282,38 @@ void ParquetDecimalsToVortex(const Session& s) {
   CHECK(SameRows(read, source));
 }
 #endif
+void StagingUsesOwnerOnlyDirectoryAndFile() {
+  TempDir dir;
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 32 << 20);
+  const auto target = dir.File("private.vortex");
+  {
+    detail::vortex::TemporaryPath staged(target, false);
+    std::filesystem::path stage_dir;
+    for (const auto& entry : std::filesystem::directory_iterator(dir.path())) {
+      if (entry.path().filename().string().starts_with("private.vortex.quixote-")) {
+        stage_dir = entry.path();
+      }
+    }
+    CHECK(!stage_dir.empty());
+    struct stat dir_st{};
+    CHECK(::lstat(stage_dir.c_str(), &dir_st) == 0);
+    CHECK(S_ISDIR(dir_st.st_mode));
+    CHECK((dir_st.st_mode & 0777) == 0700);
+    const auto staged_file = stage_dir / "data.vortex";
+    struct stat file_st{};
+    CHECK(::lstat(staged_file.c_str(), &file_st) == 0);
+    CHECK(S_ISREG(file_st.st_mode));
+    CHECK((file_st.st_mode & 0777) == 0600);
+  }
+  CHECK(OnlyFile(dir, ""));
+  WriteVortex(Ids(session, 16), target);
+  struct stat published_st{};
+  CHECK(::lstat(target.c_str(), &published_st) == 0);
+  CHECK(S_ISREG(published_st.st_mode));
+  CHECK((published_st.st_mode & 0777) == 0600);
+  CHECK(OnlyFile(dir, "private.vortex"));
+}
 }  // namespace
 
 int main() {
@@ -294,6 +328,7 @@ int main() {
   CancelLeavesNoFile();
   SmallBudget();
   CancelledOverwriteKeepsOriginal();
+  StagingUsesOwnerOnlyDirectoryAndFile();
 #ifdef QUIXOTE_TEST_PARQUET
   ParquetDecimalsToVortex(session);
 #endif
