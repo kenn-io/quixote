@@ -28,6 +28,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import quixote as qe
+from benchmarks.tpch import harness
 from benchmarks.tpch.compare import compare_tables
 from benchmarks.tpch.queries import TPCH_QUERIES
 from benchmarks.tpch.simd_audit import audit_build_simd
@@ -271,10 +272,81 @@ def _execute_query(
                               stats["peak_spilled_bytes"], stats["total_spilled_bytes"])
 
 
+def _load_tpch_sql_queries() -> dict[int, str]:
+    import duckdb
+
+    with duckdb.connect(":memory:", config={"threads": "1"}) as con:
+        try:
+            con.load_extension("tpch")
+        except duckdb.Error:
+            con.install_extension("tpch")
+            con.load_extension("tpch")
+        queries = dict(con.execute("SELECT query_nr, query FROM tpch_queries() ORDER BY query_nr").fetchall())
+    if set(queries) != set(range(1, 23)):
+        raise RuntimeError(f"expected 22 TPC-H SQL queries from DuckDB, got {sorted(queries)}")
+    return queries
+
+
+def _execute_sql_query(
+    sql_text: str,
+    table_names: tuple[str, ...],
+    tables_dir: Path,
+    allowed_paths: set[Path],
+    *,
+    cpu_threads: int,
+    io_threads: int,
+    memory_limit: str,
+    query_memory_limit: str,
+    spill_dir: Path | None = None,
+    max_spill_bytes: str | int = 0,
+    profile: bool = False,
+) -> tuple[pa.Table, QuerySample]:
+    with (
+        qe.Runtime(
+            cpu_threads=cpu_threads,
+            io_threads=io_threads,
+            memory_limit=memory_limit,
+            spill_directory=spill_dir,
+            max_spill_bytes=max_spill_bytes,
+        ) as runtime,
+        qe.Session(runtime, query_memory_limit=query_memory_limit) as session,
+    ):
+        for name in table_names:
+            resolved = (tables_dir / f"{name}.parquet").resolve()
+            if resolved not in allowed_paths:
+                raise PermissionError(
+                    f"disallowed table path {resolved}; expected one of "
+                    f"{sorted(p.name for p in allowed_paths)} in the verified tables directory"
+                )
+            session.register(name, resolved)
+        t0 = time.perf_counter()
+        c0 = time.process_time()
+        query = session.sql(sql_text)
+        result = query.collect(profile=True) if profile else query.collect()
+        table = pa.table(result)
+        cpu_ms = (time.process_time() - c0) * 1000.0
+        wall_ms = (time.perf_counter() - t0) * 1000.0
+        del result
+        plan_text = query.explain()
+        if "stream ->" in plan_text or "table ->" in plan_text:
+            raise PermissionError(f"query plan contains non-Parquet source: {plan_text!r}")
+        stats = runtime.stats()
+        if stats["spilled_bytes"]:
+            raise RuntimeError(f"live spill files after collect: {stats['spilled_bytes']} bytes")
+        if stats["active_reserved_bytes"] != 0 or stats["working_live_bytes"] != 0:
+            raise RuntimeError(
+                f"memory accounting leak after collect: active_reserved={stats['active_reserved_bytes']} "
+                f"working_live={stats['working_live_bytes']}"
+            )
+    return table, QuerySample(wall_ms, cpu_ms, stats["peak_working_bytes"], stats["peak_reserved_bytes"],
+                              stats["peak_spilled_bytes"], stats["total_spilled_bytes"])
+
+
 def run_eval(
     data_dir: Path,
     *,
     mode: str = "correctness",
+    frontend: str = "plans",
     query_ids: list[int] | None = None,
     threads: int = 4,
     io_threads: int = 2,
@@ -287,6 +359,8 @@ def run_eval(
     build_dir: Path | None = None,
     skip_hash_check: bool = False,
 ) -> dict:
+    if frontend not in ("plans", "sql"):
+        raise ValueError(f"unknown frontend {frontend!r}; expected 'plans' or 'sql'")
     data_dir = data_dir.resolve()
     selected = query_ids if query_ids is not None else sorted(TPCH_SPECS)
     required_tables = tuple(sorted({t for qid in selected for t in TPCH_SPECS[qid].tables}))
@@ -297,6 +371,7 @@ def run_eval(
     )
     tables_dir = data_dir / "tables"
     duckdb_threads = manifest.get("threads")
+    sql_queries = _load_tpch_sql_queries() if frontend == "sql" else {}
 
     records: list[QueryEvalRecord] = []
     for qid in selected:
@@ -308,20 +383,42 @@ def run_eval(
         duckdb_ms = golden_info.get("duckdb_median_ms")
         allowed_paths = _verified_table_paths(data_dir, manifest, spec.tables)
 
-        try:
-            table, sample = _execute_query(
+        def _run_once(run_threads: int, run_io_threads: int) -> tuple[pa.Table, QuerySample]:
+            if frontend == "sql":
+                return _execute_sql_query(
+                    sql_queries[qid],
+                    spec.tables,
+                    tables_dir,
+                    allowed_paths,
+                    cpu_threads=run_threads,
+                    io_threads=run_io_threads,
+                    memory_limit=memory_limit,
+                    query_memory_limit=query_memory_limit,
+                    spill_dir=spill_dir,
+                    max_spill_bytes=max_spill_bytes,
+                    profile=profile,
+                )
+            return _execute_query(
                 builder,
                 tables_dir,
                 allowed_paths,
-                cpu_threads=threads,
-                io_threads=io_threads,
+                cpu_threads=run_threads,
+                io_threads=run_io_threads,
                 memory_limit=memory_limit,
                 query_memory_limit=query_memory_limit,
                 spill_dir=spill_dir,
                 max_spill_bytes=max_spill_bytes,
                 profile=profile,
             )
-            cmp_res = compare_tables(table, golden_table, spec)
+
+        def _compare(actual: pa.Table):
+            if frontend == "sql":
+                actual = harness.normalize_sql_result(actual, golden_table)
+            return compare_tables(actual, golden_table, spec)
+
+        try:
+            table, sample = _run_once(threads, io_threads)
+            cmp_res = _compare(table)
             del table
             if not cmp_res.ok:
                 records.append(
@@ -337,19 +434,8 @@ def run_eval(
                 continue
 
             if mode == "correctness" and threads > 1:
-                table_1t, _ = _execute_query(
-                    builder,
-                    tables_dir,
-                    allowed_paths,
-                    cpu_threads=1,
-                    io_threads=1,
-                    memory_limit=memory_limit,
-                    query_memory_limit=query_memory_limit,
-                    spill_dir=spill_dir,
-                    max_spill_bytes=max_spill_bytes,
-                    profile=profile,
-                )
-                cmp_1t = compare_tables(table_1t, golden_table, spec)
+                table_1t, _ = _run_once(1, 1)
+                cmp_1t = _compare(table_1t)
                 del table_1t
                 if not cmp_1t.ok:
                     records.append(
@@ -368,19 +454,8 @@ def run_eval(
             if mode == "benchmark":
                 samples = []
                 for _ in range(runs):
-                    t_res, sample = _execute_query(
-                        builder,
-                        tables_dir,
-                        allowed_paths,
-                        cpu_threads=threads,
-                        io_threads=io_threads,
-                        memory_limit=memory_limit,
-                        query_memory_limit=query_memory_limit,
-                        spill_dir=spill_dir,
-                        max_spill_bytes=max_spill_bytes,
-                        profile=profile,
-                    )
-                    c_chk = compare_tables(t_res, golden_table, spec)
+                    t_res, sample = _run_once(threads, io_threads)
+                    c_chk = _compare(t_res)
                     del t_res
                     if not c_chk.ok:
                         raise RuntimeError(f"non-deterministic failure on timed run: {c_chk.error}")
@@ -441,6 +516,7 @@ def run_eval(
     return {
         "scale": manifest["scale"],
         "mode": mode,
+        "frontend": frontend,
         "profile": profile,
         "memory_limit": memory_limit,
         "query_memory_limit": query_memory_limit,
@@ -474,8 +550,10 @@ def _print_report(report: dict) -> None:
     if ddb_t is not None:
         ddb_parts.append(f"duckdb_threads={ddb_t}")
     thread_note = (", " + ", ".join(ddb_parts)) if ddb_parts else ""
+    frontend = report.get("frontend", "plans")
+    frontend_note = f", frontend={frontend}" if frontend != "plans" else ""
     print(
-        f"TPC-H Eval (SF={report['scale']}, mode={report['mode']}, "
+        f"TPC-H Eval (SF={report['scale']}, mode={report['mode']}{frontend_note}, "
         f"threads={report['threads']}{thread_note}): "
         f"{s['passed']}/{s['total']} passed, {s['failed']} failed, {s['unimplemented']} unimplemented | "
         f"SIMD audit: {simd_label}"
@@ -505,6 +583,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--mode", choices=("correctness", "benchmark"), default="correctness")
+    parser.add_argument("--frontend", choices=("plans", "sql"), default="plans",
+                        help="Run hand-written physical plans or DuckDB's unmodified TPC-H SQL")
     parser.add_argument("--queries", type=str, default="", help="Comma-separated query numbers, e.g. 1,6")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--io-threads", type=int, default=2)
@@ -525,6 +605,7 @@ def main() -> None:
     report = run_eval(
         args.data_dir,
         mode=args.mode,
+        frontend=args.frontend,
         query_ids=qids,
         threads=args.threads,
         io_threads=args.io_threads,

@@ -40,6 +40,8 @@ from benchmarks.tpch import harness
 from benchmarks.tpch.cpus import allowed_cpus, physical_cores, with_siblings
 
 ENGINES = ("quixote", "duckdb", "acero", "datafusion")
+ALL_ENGINES = ("quixote", "quixote-sql", "duckdb", "acero", "datafusion")
+QUIXOTE_ENGINES = ("quixote", "quixote-sql")
 
 
 def _shown(path: Path) -> str:
@@ -52,7 +54,7 @@ def engine_command(engine: str, args: argparse.Namespace, threads: int, out: Pat
     data = _shown(args.data_dir)
     common = ["--data-dir", data, "--threads", str(threads), "--runs", str(args.runs), "--out", _shown(out)]
     env: dict[str, str] = {}
-    if engine == "quixote":
+    if engine in QUIXOTE_ENGINES:
         cmd = [
             "uv", "run", "--no-sync", "python", "benchmarks/tpch/eval.py",
             "--data-dir", data, "--mode", "benchmark", "--require-all",
@@ -60,6 +62,8 @@ def engine_command(engine: str, args: argparse.Namespace, threads: int, out: Pat
             "--memory-limit", args.memory_limit, "--query-memory-limit", args.query_memory_limit,
             "--build-dir", _shown(args.build_dir), "--json-out", _shown(out),
         ]
+        if engine == "quixote-sql":
+            cmd.extend(["--frontend", "sql"])
     elif engine == "duckdb":
         cmd = ["uv", "run", "--no-project", "benchmarks/tpch/bench_duckdb.py", *common]
     elif engine == "acero":
@@ -72,13 +76,13 @@ def engine_command(engine: str, args: argparse.Namespace, threads: int, out: Pat
     return cmd, env
 
 
-def normalize_quixote(out: Path, args: argparse.Namespace, cpus: int | None) -> None:
+def normalize_quixote(out: Path, args: argparse.Namespace, cpus: int | None, *, engine: str = "quixote") -> None:
     """Add the harness report fields to eval.py's output, keeping its own fields."""
     report = json.loads(out.read_text())
     import quixote
 
     report.update(
-        engine="quixote",
+        engine=engine,
         version=quixote.__version__,
         runs=args.runs,
         host={**harness.host_info(), **({"visible_cpus": cpus} if cpus else {})},
@@ -135,7 +139,7 @@ def is_complete_report(path: Path, engine: str, threads: int) -> bool:
         or not report.get("version")
     ):
         return False
-    if engine == "quixote" and summary.get("simd_ok") is not True:
+    if engine in QUIXOTE_ENGINES and summary.get("simd_ok") is not True:
         return False
     return True
 
@@ -409,8 +413,8 @@ def main() -> None:
                     manifest["runs"].append({**record, "status": "timed_out", "limit_s": args.run_timeout})
                     save_manifest()
                     continue
-                if engine == "quixote":
-                    normalize_quixote(tmp_out, args, len(pinned) or None)
+                if engine in QUIXOTE_ENGINES:
+                    normalize_quixote(tmp_out, args, len(pinned) or None, engine=engine)
                 if not is_complete_report(tmp_out, engine, threads):
                     raise RuntimeError(f"{engine} {threads}t produced an incomplete report")
                 tmp_out.replace(out)

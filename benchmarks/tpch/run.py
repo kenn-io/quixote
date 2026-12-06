@@ -33,7 +33,14 @@ sys.path.insert(0, str(REPO_ROOT))
 from benchmarks.tpch.cpus import core_count, default_thread_counts  # noqa: E402
 
 ENGINES = ("quixote", "duckdb", "acero", "datafusion")
-NAMES = {"quixote": "Quixote", "duckdb": "DuckDB", "acero": "Acero", "datafusion": "DataFusion"}
+SUMMARY_ENGINES = ("quixote", "quixote-sql", "duckdb", "acero", "datafusion")
+NAMES = {
+    "quixote": "Quixote",
+    "quixote-sql": "Quixote (SQL)",
+    "duckdb": "DuckDB",
+    "acero": "Acero",
+    "datafusion": "DataFusion",
+}
 OPT_FLAGS = "-O2 -g0 -DNDEBUG"
 
 
@@ -74,7 +81,7 @@ def summarize(out_dir: Path) -> str:
     totals: dict[str, dict[int, float]] = {}
     for r in reports:
         totals.setdefault(r["engine"], {})[r["threads"]] = r["total_median_ms"] / 1000.0
-    engines = [e for e in ENGINES if e in totals]
+    engines = [e for e in SUMMARY_ENGINES if e in totals]
     threads = sorted({n for series in totals.values() for n in series}, reverse=True)
     suite = json.loads((out_dir / "suite.json").read_text())
     lines = [

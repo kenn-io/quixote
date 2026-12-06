@@ -31,6 +31,8 @@ PALETTES = {
         "subtle": "#64748b",
         "quixote": "#0f766e",
         "quixote_text": "#0f766e",
+        "quixote-sql": "#0284c7",
+        "quixote_sql_text": "#0369a1",
         "duckdb": "#475569",
         "acero": "#64748b",
         "datafusion": "#94a3b8",
@@ -47,6 +49,8 @@ PALETTES = {
         "subtle": "#94a3b8",
         "quixote": "#2dd4bf",
         "quixote_text": "#5eead4",
+        "quixote-sql": "#38bdf8",
+        "quixote_sql_text": "#7dd3fc",
         "duckdb": "#94a3b8",
         "acero": "#7b8aa0",
         "datafusion": "#5b6b82",
@@ -241,6 +245,7 @@ def render_queries_svg(linux: dict, m4: dict, mode: str) -> str:
 SCALING_ENGINES = (
     # key, label, dash pattern, marker
     ("quixote", "Quixote", "", "circle"),
+    ("quixote-sql", "Quixote SQL", "5,3", "ring"),
     ("duckdb", "DuckDB", "", "square"),
     ("acero", "Acero", "6,4", "diamond"),
     ("datafusion", "DataFusion", "2,3", "triangle"),
@@ -423,6 +428,8 @@ def _marker(shape: str, x: float, y: float, color: str, ring: str) -> str:
     r = 4.0
     if shape == "circle":
         return f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{r}" fill="{color}" stroke="{ring}" stroke-width="2"/>'
+    if shape == "ring":
+        return f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{r}" fill="{ring}" stroke="{color}" stroke-width="2.2"/>'
     if shape == "square":
         return f'<rect x="{x - r:.1f}" y="{y - r:.1f}" width="{2 * r}" height="{2 * r}" rx="1" fill="{color}" stroke="{ring}" stroke-width="2"/>'
     if shape == "diamond":
@@ -436,7 +443,7 @@ def render_scaling_svg(data: dict, mode: str) -> str:
     p = PALETTES[mode]
     totals = data["totals"]
     w, h = 760, 432
-    left, right, top, bottom = 64, 616, 78, 336
+    left, right, top, bottom = 64, 602, 78, 336
     threads = sorted({n for series in totals.values() for n in series})
     lo_t, hi_t = math.log2(threads[0]), math.log2(threads[-1])
     values = [v for series in totals.values() for v in series.values()]
@@ -462,12 +469,24 @@ def render_scaling_svg(data: dict, mode: str) -> str:
     shown = [name for key, name, *_ in SCALING_ENGINES if key in totals]
     engines = shown[0] if len(shown) == 1 else ", ".join(shown[:-1]) + " and " + shown[-1]
     placement = " · one socket" if data["suite"].get("pin") == "physical" else ""
+    plan_engines = [label for key, label in (("quixote", "Quixote"), ("acero", "Acero")) if key in totals]
+    sql_engines = [label for key, label in (("quixote-sql", "Quixote SQL"), ("duckdb", "DuckDB"), ("datafusion", "DataFusion")) if key in totals]
+    def _join_names(names: list[str]) -> str:
+        if len(names) <= 1:
+            return "".join(names)
+        return ", ".join(names[:-1]) + " &amp; " + names[-1]
+    method_parts = []
+    if plan_engines:
+        method_parts.append(f"{_join_names(plan_engines)}: hand-written plans")
+    if sql_engines:
+        method_parts.append(f"{_join_names(sql_engines)}: SQL")
+    method_note = (" · " + " · ".join(method_parts)) if method_parts else ""
     out = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" '
         f'aria-label="{workload} total time from {threads[0]} to {threads[-1]} cores for {engines}">',
         f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12" fill="{p["card_bg"]}" stroke="{p["border"]}"/>',
         f'  <text x="24" y="34" font-family="{FONT_SANS}" font-size="15" font-weight="650" fill="{p["text"]}">{workload} total time by core count (22 queries)</text>',
-        f'  <text x="24" y="54" font-family="{FONT_SANS}" font-size="11.5" fill="{p["subtle"]}">{cpu}{placement} · log scales · lower is better · Quixote &amp; Acero: hand-written plans · DuckDB &amp; DataFusion: SQL</text>',
+        f'  <text x="24" y="54" font-family="{FONT_SANS}" font-size="11.5" fill="{p["subtle"]}">{cpu}{placement} · log scales · lower is better{method_note}</text>',
     ]
     for sec in y_ticks:
         y = py(sec)
@@ -507,20 +526,26 @@ def render_scaling_svg(data: dict, mode: str) -> str:
         for x, y in pts:
             out.append("  " + _marker(shape, x, y, color, p["card_bg"]))
         last = sorted(series)[-1]
-        labels.append([pts[-1][1], name, series[last], primary])
+        labels.append([pts[-1][1], key, name, series[last], primary])
 
     # Direct labels at the right end, nudged apart so they never overlap.
     labels.sort(key=lambda item: item[0])
     for i in range(1, len(labels)):
         labels[i][0] = max(labels[i][0], labels[i - 1][0] + 15)
-    for y, name, sec, primary in labels:
-        weight = "700" if primary else "500"
-        color = p["quixote_text"] if primary else p["muted"]
+    for y, key, name, sec, primary in labels:
+        weight = "700" if primary or key == "quixote-sql" else "500"
+        if primary:
+            color = p["quixote_text"]
+        elif key == "quixote-sql":
+            color = p["quixote_sql_text"]
+        else:
+            color = p["muted"]
         out.append(f'  <text x="{right + 14}" y="{y + 4:.1f}" font-family="{FONT_SANS}" font-size="12" font-weight="{weight}" fill="{color}">{name}</text>')
-        out.append(f'  <text x="{right + 86}" y="{y + 4:.1f}" font-family="{FONT_MONO}" font-size="11" fill="{color}">{sec:.1f}s</text>')
+        out.append(f'  <text x="{right + 98}" y="{y + 4:.1f}" font-family="{FONT_MONO}" font-size="11" fill="{color}">{sec:.1f}s</text>')
 
     versions = data["versions"]
-    rev = data.get("commits", {}).get("quixote", data["suite"]["source"]["commit"])
+    commits = data.get("commits", {})
+    rev = commits.get("quixote") or commits.get("quixote-sql") or data["suite"]["source"]["commit"]
     rev = rev[:7] + (" with uncommitted changes" if rev.endswith("+uncommitted") else "")
     suite = data["suite"]
     measured = [f'Measured by benchmarks/tpch/suite.py · median of {suite.get("timed_runs", "?")} timed runs per query']

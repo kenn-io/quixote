@@ -598,3 +598,56 @@ def test_load_scaling_rejects_incompatible_or_noisy_baseline(tmp_path: Path, mon
         charts.main()
     assert exc.value.code == 2
     assert "--baseline-dir requires --scaling-dir" in capsys.readouterr().err
+
+
+def test_quixote_sql_suite_command_normalization_and_scaling_overlay(tmp_path: Path):
+    import argparse
+    from benchmarks.tpch import run as bench_run
+    from benchmarks.tpch import suite
+
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import render_benchmark_charts as charts
+
+    args = argparse.Namespace(
+        data_dir=tmp_path / "data",
+        runs=3,
+        io_threads=8,
+        memory_limit="16 GiB",
+        query_memory_limit="8 GiB",
+        build_dir=tmp_path / "build",
+    )
+    out = tmp_path / "quixote-sql-8t.json"
+    cmd, env = suite.engine_command("quixote-sql", args, 8, out)
+    assert "--frontend" in cmd and cmd[cmd.index("--frontend") + 1] == "sql"
+    assert env == {}
+
+    # is_complete_report enforces simd_ok on quixote-sql just like quixote.
+    good = _scaling_dir(tmp_path, "sql_check", "b" * 40, "AMD EPYC 7763 64-Core Processor", [("quixote-sql", 8, 42.0)])
+    sql_report = good / "quixote-sql-8t.json"
+    _rewrite(sql_report, lambda r: r["summary"].update(simd_ok=True))
+    assert suite.is_complete_report(sql_report, "quixote-sql", 8)
+    _rewrite(sql_report, lambda r: r["summary"].update(simd_ok=False))
+    assert not suite.is_complete_report(sql_report, "quixote-sql", 8)
+
+    # Overlay both quixote (plans) and quixote-sql onto a verified static competitor baseline.
+    baseline = _scaling_dir(
+        tmp_path, "baseline", "a" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("quixote", 8, 50.0), ("duckdb", 8, 30.0), ("acero", 8, 60.0), ("datafusion", 8, 55.0)],
+    )
+    primary = _scaling_dir(
+        tmp_path, "primary", "c" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("quixote", 8, 22.0), ("quixote-sql", 8, 35.0)],
+    )
+    data = charts.load_scaling(primary, baseline_dir=baseline)
+    assert set(data["totals"]) == {"quixote", "quixote-sql", "duckdb", "acero", "datafusion"}
+    for mode in ("light", "dark"):
+        svg = charts.render_scaling_svg(data, mode)
+        assert "Quixote SQL" in svg and "35.0s" in svg and "22.0s" in svg
+        assert "Quixote ccccccc" in svg
+        assert "Quixote &amp; Acero: hand-written plans · Quixote SQL, DuckDB &amp; DataFusion: SQL" in svg
+
+    # run.summarize renders the Quixote (SQL) column when present.
+    _rewrite(primary / "suite.json", lambda m: m.update(data_scale="100"))
+    summary = bench_run.summarize(primary)
+    assert "| Threads | Quixote | Quixote (SQL) |" in summary
+    assert "| 8 | 22.00 | 35.00 |" in summary
