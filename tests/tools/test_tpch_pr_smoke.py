@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import base64
+import fcntl
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import signal
 import stat
 import subprocess
 import sys
 import threading
+import time
 from typing import Any
 
 import pytest
@@ -314,6 +317,192 @@ def test_is_docs_only_and_harness_touch_classification() -> None:
     assert pr_smoke.is_docs_only(["benchmarks/tpch/queries.py"]) is False
     assert pr_smoke.touches_tpch_harness(["benchmarks/tpch/queries.py"]) is True
     assert pr_smoke.touches_tpch_harness(["src/engine/scan.cc"]) is False
+
+
+def test_list_pr_files_preserves_rename_origin_and_bearer_sticky_comment_identity() -> None:
+    comments = [
+        {"id": 10, "body": f"{pr_smoke.COMMENT_MARKER}\nspoofed", "user": {"login": "bob", "type": "User"}},
+        {"id": 11, "body": f"discussion quoting {pr_smoke.COMMENT_MARKER}", "user": {"login": "alice", "type": "User"}},
+        {"id": 12, "body": f"{pr_smoke.COMMENT_MARKER}\n### TPC-H smoke", "user": {"login": "alice", "type": "User"}},
+    ]
+
+    class FakeServer(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            pass
+
+        def _send(self, code: int, payload: Any) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/user":
+                self._send(200, {"login": "alice"})
+            elif self.path == "/repos/acme/quixote/issues/5/comments?per_page=100":
+                self._send(200, comments)
+            elif self.path == "/repos/acme/quixote/pulls/5/files?per_page=100":
+                self._send(200, [{"filename": "docs/moved.md", "previous_filename": "src/engine/scan.cc"}])
+            elif self.path == "/repos/acme/quixote/pulls/6/files?per_page=100":
+                self._send(200, [{"filename": "docs/new.md", "previous_filename": "docs/old.md"}])
+            else:
+                self._send(404, {"message": self.path})
+
+    server = HTTPServer(("127.0.0.1", 0), FakeServer)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = pr_smoke.GitHubClient(api_base=f"http://127.0.0.1:{server.server_port}", token="ghp_alice")
+        # Rename from src/ -> docs/ must NOT be treated as docs-only; docs/ -> docs/ IS docs-only.
+        files_moved_src = client.list_pr_files("acme/quixote", 5)
+        assert pr_smoke.is_docs_only(files_moved_src) is False
+        files_moved_docs = client.list_pr_files("acme/quixote", 6)
+        assert pr_smoke.is_docs_only(files_moved_docs) is True
+
+        # Bearer token lookup ignores bob's leading-marker comment (10) and alice's mid-body quote (11), matching only 12.
+        assert client.find_sticky_comment("acme/quixote", 5) == 12
+        # If alice's genuine comment 12 is removed, no discussion comment is overwritten.
+        comments.pop()
+        assert client.find_sticky_comment("acme/quixote", 5) is None
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_eligibility_invalidates_cached_decision_when_base_ref_changes() -> None:
+    pr_main = _make_pr(head_sha="sha1", base_ref="main")
+    rec = pr_smoke.PRRecord(
+        last_seen_sha="sha1",
+        sha_first_seen_at=1000.0,
+        last_seen_base_ref="main",
+        last_seen_at=1000.0,
+        last_run_at=1500.0,
+        last_benchmarked_sha="sha1",
+        last_benchmarked_base_ref="main",
+    )
+    ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr_main, rec, now=2000.0, settle_seconds=300, cooldown_seconds=1800)
+    assert (ok, reason) == (False, "already_benchmarked")
+
+    # Retargeting PR to release-0.2 invalidates cached decision, starts settling, and still honors cooldown.
+    pr_rel = _make_pr(head_sha="sha1", base_ref="release-0.2")
+    ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr_rel, rec, now=2000.0, settle_seconds=300, cooldown_seconds=1800)
+    assert (ok, reason) == (False, "settling")
+    ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr_rel, rec, now=2400.0, settle_seconds=300, cooldown_seconds=1800)
+    assert (ok, reason) == (False, "cooldown")
+    ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr_rel, rec, now=3400.0, settle_seconds=300, cooldown_seconds=1800)
+    assert (ok, reason) == (True, "eligible")
+
+    # Docs-only skip is also invalidated when base_ref changes.
+    skip_rec = pr_smoke.PRRecord(
+        last_seen_sha="sha1",
+        sha_first_seen_at=1000.0,
+        last_seen_base_ref="main",
+        last_seen_at=1000.0,
+        last_skipped_sha="sha1",
+        last_skipped_base_ref="main",
+    )
+    ok, reason, _ = pr_smoke.evaluate_pr_eligibility(pr_main, skip_rec, now=2000.0, settle_seconds=0)
+    assert (ok, reason) == (False, "docs_only")
+    ok, reason, _ = pr_smoke.evaluate_pr_eligibility(pr_rel, skip_rec, now=2000.0, settle_seconds=0)
+    assert (ok, reason) == (True, "eligible")
+
+
+def test_head_eval_timeout_comments_as_pr_failure_while_base_eval_timeout_is_infra(tmp_path: Path) -> None:
+    posted: list[tuple[int, str]] = []
+    open_prs = [_make_pr(20, "sha_hang"), _make_pr(21, "sha_base_hang")]
+
+    class StubClient:
+        def get_token(self, repo: str) -> str:
+            return "ghs_stub"
+
+        def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
+            return list(open_prs)
+
+        def list_pr_files(self, repo: str, number: int) -> list[str]:
+            return ["src/exec.cc"]
+
+        def upsert_sticky_comment(
+            self, repo: str, number: int, body: str, *, comment_id: int | None = None, marker: str = pr_smoke.COMMENT_MARKER
+        ) -> int:
+            posted.append((number, body))
+            return 900 + number
+
+    def fake_compare(repo_dir: Path, wdir: Path, ddir: Path, *, base_sha: str, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
+        side = "head" if head_sha == "sha_hang" else "base"
+        return pr_smoke._failed_result(
+            base_sha=base_sha, head_sha=head_sha, scale="100", host="linux-x86_64",
+            threads=16, rounds=2, pinned=True, side=side, phase="eval_timeout", detail="eval.py timed out",
+        )
+
+    state_path = tmp_path / "state.json"
+    out = pr_smoke.poll_once(
+        StubClient(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=0, max_runs=5,
+        compare_fn=fake_compare, fetch_fn=lambda *a, **kw: "base_sha", ensure_clone_fn=lambda *a, **kw: None,
+    )
+    assert {o["pr"]: o["action"] for o in out} == {20: "commented", 21: "infra_failure"}
+    assert [p[0] for p in posted] == [20] and "eval_timeout" in posted[0][1]
+    st = pr_smoke.PollerState.load(state_path)
+    assert st.prs["20"].last_benchmarked_sha == "sha_hang"
+    assert st.prs["21"].last_benchmarked_sha is None
+
+
+def test_compare_rejects_when_workspace_lock_is_held(tmp_path: Path) -> None:
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    lock_path = work_dir / "poller.lock"
+    with lock_path.open("a+") as fd:
+        fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        rc = pr_smoke.main([
+            "compare",
+            "--data-dir", str(tmp_path / "data"),
+            "--work-dir", str(work_dir),
+            "--base", "HEAD",
+            "--head", "HEAD",
+        ])
+    assert rc == 2
+
+
+def test_terminate_process_group_sends_sigterm_before_sigkill_and_sigterm_cleans_children(tmp_path: Path) -> None:
+    # 1. Child that handles SIGTERM cleanly gets a chance to exit before SIGKILL.
+    graceful_marker = tmp_path / "graceful"
+    script = tmp_path / "trap_term.py"
+    script.write_text(
+        "import pathlib, signal, sys, time\n"
+        f"signal.signal(signal.SIGTERM, lambda *_: (pathlib.Path({str(graceful_marker)!r}).write_text('ok'), sys.exit(0)))\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(TimeoutError):
+        pr_smoke._run_checked([sys.executable, str(script)], cwd=tmp_path, timeout=0.3)
+    assert graceful_marker.read_text(encoding="utf-8") == "ok"
+
+    # 2. Sending SIGTERM to pr_smoke terminates and reaps active child session before exit.
+    child_pid_file = tmp_path / "child.pid"
+    wrapper = tmp_path / "sigterm_runner.py"
+    wrapper.write_text(
+        f"import pathlib, signal, sys\n"
+        f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+        "from benchmarks.tpch import pr_smoke\n"
+        "signal.signal(signal.SIGTERM, lambda s, _: (_ for _ in ()).throw(SystemExit(128 + s)))\n"
+        "pr_smoke._run_checked([sys.executable, '-c', "
+        f"\"import os, pathlib, time; pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid())); time.sleep(60)\""
+        f"], cwd=pathlib.Path({str(tmp_path)!r}), timeout=60)\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.Popen([sys.executable, str(wrapper)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    deadline = time.monotonic() + 5.0
+    while not child_pid_file.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert child_pid_file.exists()
+    child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+    proc.terminate()
+    proc.wait(timeout=10.0)
+    assert proc.returncode == 143
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
 
 
 def test_eligibility_settle_cooldown_attempt_backoff_fork_and_draft() -> None:

@@ -190,6 +190,7 @@ class GitHubClient:
         self._installation_id = installation_id.strip() if installation_id else None
         self._timeout = timeout
         self._cached_tokens: dict[str, tuple[str, float]] = {}
+        self._authenticated_login: str | None = None
 
         if not self._static_token and not (self._app_id and self._private_key_path):
             raise ValueError("configure either a GitHub App (app_id + private_key_path) or a bearer token")
@@ -298,21 +299,46 @@ class GitHubClient:
     def list_pr_files(self, repo: str, number: int) -> list[str]:
         owner, repo_name = _split_repo(repo)
         raw_files = self._paginated_get(repo, f"/repos/{owner}/{repo_name}/pulls/{number}/files?per_page=100")
-        return [str(f["filename"]) for f in raw_files if f.get("filename")]
+        paths: list[str] = []
+        for entry in raw_files:
+            if entry.get("filename"):
+                paths.append(str(entry["filename"]))
+            if entry.get("previous_filename"):
+                paths.append(str(entry["previous_filename"]))
+        return paths
+
+    def _get_authenticated_login(self, repo: str) -> str | None:
+        if self._authenticated_login is not None:
+            return self._authenticated_login
+        token = self.get_token(repo)
+        try:
+            user, _ = self._raw_request("GET", f"{self.api_base}/user", bearer=token)
+        except GitHubAPIError:
+            return None
+        login = (user or {}).get("login") if isinstance(user, dict) else None
+        if login:
+            self._authenticated_login = str(login).lower()
+        return self._authenticated_login
 
     def find_sticky_comment(self, repo: str, number: int, marker: str = COMMENT_MARKER) -> int | None:
         owner, repo_name = _split_repo(repo)
         comments = self._paginated_get(repo, f"/repos/{owner}/{repo_name}/issues/{number}/comments?per_page=100")
-        require_bot = self._app_id is not None
-        fallback: int | None = None
+        auth_login = None if self._app_id is not None else self._get_authenticated_login(repo)
         for comment in comments:
-            if marker not in str(comment.get("body") or ""):
+            body = str(comment.get("body") or "")
+            if not body.lstrip().startswith(marker):
                 continue
-            if _is_bot_comment(comment):
-                return int(comment["id"])
-            if not require_bot and fallback is None:
-                fallback = int(comment["id"])
-        return fallback
+            if self._app_id is not None:
+                app_info = comment.get("performed_via_github_app") or {}
+                if app_info.get("id") is not None and str(app_info["id"]) != self._app_id:
+                    continue
+                if _is_bot_comment(comment):
+                    return int(comment["id"])
+            else:
+                login = str((comment.get("user") or {}).get("login") or "").lower()
+                if _is_bot_comment(comment) or (auth_login is not None and login == auth_login):
+                    return int(comment["id"])
+        return None
 
     def upsert_sticky_comment(
         self,
@@ -386,11 +412,14 @@ def touches_tpch_harness(filenames: list[str]) -> bool:
 class PRRecord:
     last_seen_sha: str
     sha_first_seen_at: float
+    last_seen_base_ref: str = ""
     last_seen_at: float = 0.0
     last_attempt_at: float | None = None
     last_run_at: float | None = None
     last_benchmarked_sha: str | None = None
+    last_benchmarked_base_ref: str | None = None
     last_skipped_sha: str | None = None
+    last_skipped_base_ref: str | None = None
     comment_id: int | None = None
     inconclusive_attempts: int = 0
     infra_failures: int = 0
@@ -410,11 +439,14 @@ class PollerState:
             str(k): PRRecord(
                 last_seen_sha=str(v["last_seen_sha"]),
                 sha_first_seen_at=float(v["sha_first_seen_at"]),
+                last_seen_base_ref=str(v.get("last_seen_base_ref") or ""),
                 last_seen_at=float(v.get("last_seen_at") or v["sha_first_seen_at"]),
                 last_attempt_at=None if v.get("last_attempt_at") is None else float(v["last_attempt_at"]),
                 last_run_at=None if v.get("last_run_at") is None else float(v["last_run_at"]),
                 last_benchmarked_sha=v.get("last_benchmarked_sha"),
+                last_benchmarked_base_ref=v.get("last_benchmarked_base_ref"),
                 last_skipped_sha=v.get("last_skipped_sha"),
+                last_skipped_base_ref=v.get("last_skipped_base_ref"),
                 comment_id=None if v.get("comment_id") is None else int(v["comment_id"]),
                 inconclusive_attempts=int(v.get("inconclusive_attempts") or 0),
                 infra_failures=int(v.get("infra_failures") or 0),
@@ -466,16 +498,24 @@ def evaluate_pr_eligibility(
         return False, "draft", record
 
     if record is None:
-        rec = PRRecord(last_seen_sha=pr.head_sha, sha_first_seen_at=now, last_seen_at=now)
-    elif record.last_seen_sha != pr.head_sha:
         rec = PRRecord(
             last_seen_sha=pr.head_sha,
             sha_first_seen_at=now,
+            last_seen_base_ref=pr.base_ref,
+            last_seen_at=now,
+        )
+    elif record.last_seen_sha != pr.head_sha or record.last_seen_base_ref != pr.base_ref:
+        rec = PRRecord(
+            last_seen_sha=pr.head_sha,
+            sha_first_seen_at=now,
+            last_seen_base_ref=pr.base_ref,
             last_seen_at=now,
             last_attempt_at=record.last_attempt_at,
             last_run_at=record.last_run_at,
             last_benchmarked_sha=record.last_benchmarked_sha,
+            last_benchmarked_base_ref=record.last_benchmarked_base_ref,
             last_skipped_sha=record.last_skipped_sha,
+            last_skipped_base_ref=record.last_skipped_base_ref,
             comment_id=record.comment_id,
             inconclusive_attempts=0,
             infra_failures=0,
@@ -484,9 +524,9 @@ def evaluate_pr_eligibility(
         rec = PRRecord(**asdict(record))
         rec.last_seen_at = now
 
-    if rec.last_benchmarked_sha == pr.head_sha:
+    if rec.last_benchmarked_sha == pr.head_sha and rec.last_benchmarked_base_ref == pr.base_ref:
         return False, "already_benchmarked", rec
-    if rec.last_skipped_sha == pr.head_sha:
+    if rec.last_skipped_sha == pr.head_sha and rec.last_skipped_base_ref == pr.base_ref:
         return False, "docs_only", rec
     if rec.infra_failures >= max_infra_failures:
         return False, "retry_limit_reached", rec
@@ -989,6 +1029,23 @@ def _git_cmd(*args: str) -> list[str]:
     return ["git", "-c", "core.hooksPath=/dev/null", *args]
 
 
+def _terminate_process_group(proc: subprocess.Popen[str], grace_seconds: float = 5.0) -> None:
+    """Gracefully terminate a session leader's process group so Ninja stops child jobs, then force kill."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.communicate(timeout=grace_seconds)
+        return
+    except (subprocess.TimeoutExpired, BaseException):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+
+
 def _run_checked(
     cmd: list[str],
     *,
@@ -1008,12 +1065,10 @@ def _run_checked(
     try:
         out, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired as exc:
-        os.killpg(proc.pid, signal.SIGKILL)
-        proc.communicate()
+        _terminate_process_group(proc)
         raise TimeoutError(f"command timed out after {timeout:g}s: {' '.join(cmd)}") from exc
     except BaseException:
-        os.killpg(proc.pid, signal.SIGKILL)
-        proc.communicate()
+        _terminate_process_group(proc)
         raise
     if proc.returncode != 0:
         tail = "\n".join((out or "").splitlines()[-40:])
@@ -1255,12 +1310,10 @@ def _run_eval_once(
     try:
         out, _ = proc.communicate(timeout=eval_timeout)
     except subprocess.TimeoutExpired as exc:
-        os.killpg(proc.pid, signal.SIGKILL)
-        proc.communicate()
-        raise BuildPhaseError("timeout", f"eval.py timed out after {eval_timeout:g}s") from exc
+        _terminate_process_group(proc)
+        raise BuildPhaseError("eval_timeout", f"eval.py timed out after {eval_timeout:g}s") from exc
     except BaseException:
-        os.killpg(proc.pid, signal.SIGKILL)
-        proc.communicate()
+        _terminate_process_group(proc)
         raise
 
     wall = max(time.monotonic() - started, 1e-6)
@@ -1497,7 +1550,11 @@ def run_paired_comparison(
 
 
 def _is_pr_attributable_failure(result: SmokeResult) -> bool:
-    return result.status == "failed" and result.failure_side == "head" and result.failure_phase in ("build", "eval")
+    return (
+        result.status == "failed"
+        and result.failure_side == "head"
+        and result.failure_phase in ("build", "eval", "eval_timeout")
+    )
 
 
 def poll_once(
@@ -1583,6 +1640,7 @@ def poll_once(
             files = client.list_pr_files(repo, pr.number)
             if is_docs_only(files):
                 rec.last_skipped_sha = pr.head_sha
+                rec.last_skipped_base_ref = pr.base_ref
                 state.prs[key] = rec
                 state.save(state_path)
                 print(f"PR #{pr.number} ({pr.head_sha[:8]}): skipped (docs only)", flush=True)
@@ -1685,6 +1743,7 @@ def poll_once(
                     repo, pr.number, comment_body, comment_id=rec.comment_id
                 )
                 rec.last_benchmarked_sha = pr.head_sha
+                rec.last_benchmarked_base_ref = pr.base_ref
                 rec.comment_id = comment_id
                 state.prs[key] = rec
                 state.save(state_path)
@@ -1705,6 +1764,7 @@ def poll_once(
             )
             rec.last_run_at = finished_at
             rec.last_benchmarked_sha = pr.head_sha
+            rec.last_benchmarked_base_ref = pr.base_ref
             rec.comment_id = comment_id
             rec.inconclusive_attempts = 0
             rec.infra_failures = 0
@@ -1786,6 +1846,7 @@ def main(argv: list[str] | None = None) -> int:
     p_cmp.add_argument("--repo-dir", type=Path, default=REPO_ROOT, help="Git repository containing base and head")
     p_cmp.add_argument("--base", required=True, help="Base revision (SHA, ref, or merge-base)")
     p_cmp.add_argument("--head", required=True, help="Head revision (SHA or ref)")
+    p_cmp.add_argument("--lock-file", type=Path, default=None, help="Default: <work-dir>/poller.lock")
     p_cmp.add_argument("--json-out", type=Path, default=None)
     p_cmp.add_argument("--markdown-out", type=Path, default=None)
 
@@ -1807,85 +1868,97 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
-    if args.command == "compare":
-        repo_dir = args.repo_dir.resolve()
-        git_env = _isolated_git_env()
-        base_sha = _run_checked(
-            _git_cmd("rev-parse", "--verify", "--end-of-options", f"{args.base}^{{commit}}"),
-            cwd=repo_dir,
-            env=git_env,
-        ).stdout.strip()
-        head_sha = _run_checked(
-            _git_cmd("rev-parse", "--verify", "--end-of-options", f"{args.head}^{{commit}}"),
-            cwd=repo_dir,
-            env=git_env,
-        ).stdout.strip()
-        work_dir = args.work_dir.resolve()
-        data_dir = args.data_dir.resolve()
-        result = run_paired_comparison(
-            repo_dir,
-            work_dir,
-            data_dir,
-            base_sha=base_sha,
-            head_sha=head_sha,
-            threads=args.threads,
-            io_threads=args.io_threads,
-            rounds=args.rounds,
-            runs_per_round=args.runs_per_round,
-            memory_limit=args.memory_limit,
-            query_memory_limit=args.query_memory_limit,
-            pin=args.pin,
-            numa_node=args.numa_node,
-            max_other_cpus=args.max_other_cpus,
-            build_jobs=args.build_jobs,
-            host_label=args.host_label,
-        )
-        markdown = render_comment(result, redact_paths=[work_dir, data_dir, repo_dir, REPO_ROOT])
-        print(markdown, flush=True)
-        if args.json_out:
-            args.json_out.parent.mkdir(parents=True, exist_ok=True)
-            args.json_out.write_text(json.dumps(asdict(result), indent=2) + "\n", encoding="utf-8")
-        if args.markdown_out:
-            args.markdown_out.parent.mkdir(parents=True, exist_ok=True)
-            args.markdown_out.write_text(markdown, encoding="utf-8")
-        return 1 if result.status == "failed" else 0
-
     work_dir = args.work_dir.resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
-    state_path = (args.state_file or (work_dir / "state.json")).resolve()
     lock_path = (args.lock_file or (work_dir / "poller.lock")).resolve()
     lock_path.parent.mkdir(parents=True, exist_ok=True)
 
-    with lock_path.open("a+") as lock_fd:
-        try:
-            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print("another poller run holds the lock; exiting cleanly", flush=True)
-            return 0
-        client = _build_github_client(args)
-        poll_once(
-            client,
-            repo=args.repo,
-            work_dir=work_dir,
-            data_dir=args.data_dir.resolve(),
-            state_path=state_path,
-            threads=args.threads,
-            io_threads=args.io_threads,
-            rounds=args.rounds,
-            runs_per_round=args.runs_per_round,
-            memory_limit=args.memory_limit,
-            query_memory_limit=args.query_memory_limit,
-            pin=args.pin,
-            numa_node=args.numa_node,
-            settle_seconds=args.settle_seconds,
-            cooldown_seconds=args.cooldown_seconds,
-            include_drafts=args.include_drafts,
-            max_runs=args.max_runs,
-            max_other_cpus=args.max_other_cpus,
-            dry_run=args.dry_run,
-            build_jobs=args.build_jobs,
-            host_label=args.host_label,
-        )
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def _handle_sigterm(signum: int, _frame: Any) -> None:
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    try:
+        with lock_path.open("a+") as lock_fd:
+            try:
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if args.command == "poll":
+                    print("another poller or compare run holds the workspace lock; exiting cleanly", flush=True)
+                    return 0
+                print(f"another compare or poll run holds the workspace lock: {lock_path}", file=sys.stderr, flush=True)
+                return 2
+
+            if args.command == "compare":
+                repo_dir = args.repo_dir.resolve()
+                git_env = _isolated_git_env()
+                base_sha = _run_checked(
+                    _git_cmd("rev-parse", "--verify", "--end-of-options", f"{args.base}^{{commit}}"),
+                    cwd=repo_dir,
+                    env=git_env,
+                ).stdout.strip()
+                head_sha = _run_checked(
+                    _git_cmd("rev-parse", "--verify", "--end-of-options", f"{args.head}^{{commit}}"),
+                    cwd=repo_dir,
+                    env=git_env,
+                ).stdout.strip()
+                data_dir = args.data_dir.resolve()
+                result = run_paired_comparison(
+                    repo_dir,
+                    work_dir,
+                    data_dir,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    threads=args.threads,
+                    io_threads=args.io_threads,
+                    rounds=args.rounds,
+                    runs_per_round=args.runs_per_round,
+                    memory_limit=args.memory_limit,
+                    query_memory_limit=args.query_memory_limit,
+                    pin=args.pin,
+                    numa_node=args.numa_node,
+                    max_other_cpus=args.max_other_cpus,
+                    build_jobs=args.build_jobs,
+                    host_label=args.host_label,
+                )
+                markdown = render_comment(result, redact_paths=[work_dir, data_dir, repo_dir, REPO_ROOT])
+                print(markdown, flush=True)
+                if args.json_out:
+                    args.json_out.parent.mkdir(parents=True, exist_ok=True)
+                    args.json_out.write_text(json.dumps(asdict(result), indent=2) + "\n", encoding="utf-8")
+                if args.markdown_out:
+                    args.markdown_out.parent.mkdir(parents=True, exist_ok=True)
+                    args.markdown_out.write_text(markdown, encoding="utf-8")
+                return 1 if result.status == "failed" else 0
+
+            state_path = (args.state_file or (work_dir / "state.json")).resolve()
+            client = _build_github_client(args)
+            poll_once(
+                client,
+                repo=args.repo,
+                work_dir=work_dir,
+                data_dir=args.data_dir.resolve(),
+                state_path=state_path,
+                threads=args.threads,
+                io_threads=args.io_threads,
+                rounds=args.rounds,
+                runs_per_round=args.runs_per_round,
+                memory_limit=args.memory_limit,
+                query_memory_limit=args.query_memory_limit,
+                pin=args.pin,
+                numa_node=args.numa_node,
+                settle_seconds=args.settle_seconds,
+                cooldown_seconds=args.cooldown_seconds,
+                include_drafts=args.include_drafts,
+                max_runs=args.max_runs,
+                max_other_cpus=args.max_other_cpus,
+                dry_run=args.dry_run,
+                build_jobs=args.build_jobs,
+                host_label=args.host_label,
+            )
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
     return 0
 
 
