@@ -1,13 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 316" width="760" height="316" role="img" aria-label="TPC-H SF 100 total execution time: Quixote vs DuckDB 2.0.1 vs DataFusion 55.0">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 316" width="760" height="316" role="img" aria-label="TPC-H SF 100 total execution time: Quixote (hand-written plans) vs DuckDB 2.0.1 (SQL) vs DataFusion 55.0 (SQL)">
   <rect x="0.5" y="0.5" width="759" height="315" rx="12" fill="#161d27" stroke="#263241"/>
-  <text x="24" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="650" fill="#f1f5f9">TPC-H SF 100 total time (22 queries, 8 threads)</text>
-  <text x="24" y="54" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#94a3b8">23 GiB Zstd Parquet · warm cache · lower is better · Quixote uses hand-written physical plans</text>
-  <rect x="474" y="22" width="10" height="10" rx="2.5" fill="#2dd4bf"/>
-  <text x="489" y="31" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#cbd5e1">Quixote</text>
-  <rect x="546" y="22" width="10" height="10" rx="2.5" fill="#94a3b8"/>
-  <text x="561" y="31" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#cbd5e1">DuckDB 2.0.1</text>
-  <rect x="644" y="22" width="10" height="10" rx="2.5" fill="#5b6b82"/>
-  <text x="659" y="31" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#cbd5e1">DataFusion 55</text>
+  <text x="24" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="650" fill="#f1f5f9">TPC-H SF 100 total (22 queries, 8 threads)</text>
+  <text x="24" y="54" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#94a3b8">23 GiB Zstd Parquet · warm cache · lower is better · not an apples-to-apples SQL benchmark</text>
+  <rect x="430" y="22" width="10" height="10" rx="2.5" fill="#2dd4bf"/>
+  <text x="445" y="31" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#cbd5e1">Quixote (plans)</text>
+  <rect x="538" y="22" width="10" height="10" rx="2.5" fill="#94a3b8"/>
+  <text x="553" y="31" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#cbd5e1">DuckDB (SQL)</text>
+  <rect x="638" y="22" width="10" height="10" rx="2.5" fill="#5b6b82"/>
+  <text x="653" y="31" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#cbd5e1">DataFusion (SQL)</text>
   <line x1="156.0" y1="74" x2="156.0" y2="270" stroke="#243040" stroke-width="1" stroke-dasharray=""/>
   <text x="156.0" y="287" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#94a3b8">0s</text>
   <line x1="270.0" y1="74" x2="270.0" y2="270" stroke="#243040" stroke-width="1" stroke-dasharray="3,3"/>
@@ -24,19 +24,15 @@
   <text x="295.6" y="100" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#5eead4">46.2s</text>
   <rect x="156" y="113" width="221.7" height="14" rx="4" fill="#94a3b8"/>
   <text x="385.7" y="124" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="500" fill="#cbd5e1">77.8s</text>
-  <text x="427.7" y="124" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#94a3b8">(1.68x)</text>
   <rect x="156" y="137" width="443.7" height="14" rx="4" fill="#5b6b82"/>
   <text x="607.7" y="148" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="500" fill="#cbd5e1">155.7s</text>
-  <text x="655.7" y="148" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#94a3b8">(3.37x)</text>
   <text x="24" y="206" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="650" fill="#f1f5f9">Apple Silicon M4</text>
   <text x="24" y="223" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#94a3b8">NEON · 8 CPU / 8 I/O</text>
   <rect x="156" y="184" width="121.7" height="16" rx="4" fill="#2dd4bf"/>
   <text x="285.7" y="196" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#5eead4">42.7s</text>
   <rect x="156" y="209" width="181.1" height="14" rx="4" fill="#94a3b8"/>
   <text x="345.1" y="220" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="500" fill="#cbd5e1">63.6s</text>
-  <text x="387.1" y="220" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#94a3b8">(1.49x)</text>
   <rect x="156" y="233" width="379.7" height="14" rx="4" fill="#5b6b82"/>
   <text x="543.7" y="244" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="500" fill="#cbd5e1">133.2s</text>
-  <text x="591.7" y="244" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#94a3b8">(3.12x)</text>
-  <text x="24" y="305" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#94a3b8">Quixote commit 8c70ca9 (-O2 -g0 -DNDEBUG) · DuckDB 2.0.1 · Apache DataFusion 55.0.0 · 22/22 verified results</text>
+  <text x="24" y="305" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#94a3b8">Quixote 8c70ca9 hand-written plans (-O2 -g0 -DNDEBUG) · DuckDB 2.0.1 SQL · DataFusion 55.0.0 SQL · 22/22 verified</text>
 </svg>

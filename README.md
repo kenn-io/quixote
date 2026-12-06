@@ -24,10 +24,12 @@ maintainer reviews and merges the work.
 The open question is how far that process can go. You can help answer it by
 pointing your own coding agent at one of the
 [open problems](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready)
-and spending your tokens on it. The largest gap right now is the SQL frontend.
-It gets every TPC-H answer right, but it is many times slower than the
-hand-written plans the benchmarks use. [CONTRIBUTING.md](CONTRIBUTING.md)
-explains how to get started.
+and spending your tokens on it. The largest gap right now is the SQL planner.
+The SQL frontend gets every TPC-H answer right and now folds constants during
+binding, but it still lacks join reordering, column pruning through joins and
+full predicate pushdown, so it is many times slower than the hand-written plans
+the benchmarks use. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to get
+started.
 
 ## Execution benchmarks (hand-written plans)
 
@@ -99,7 +101,10 @@ and the C++20 SDK.
   Arrow C++. Scans skip row groups and pages that a filter rules out.
 - **Runs SQL and speaks ADBC.** Call `session.sql()` or `session.execute()` for
   PostgreSQL-style queries, views, in-memory tables and `COPY ... TO` Parquet,
-  or connect from external tools through the bundled ADBC 1.1 driver.
+  or connect from external tools through the bundled ADBC 1.1 driver. The SQL
+  frontend is correctness-first and its optimizer is still early (no join
+  reordering or column pruning through joins yet); see
+  [SQL planner limits](https://quixote.sh/sql/#current-planner-limits).
 - **Runs the usual query operations.** Filters, computed columns, every join
   type, grouped aggregates, window functions, set operations, sorting and
   top-K, with AVX2 and NEON versions of the inner loops.
@@ -111,6 +116,8 @@ and the C++20 SDK.
 
 - Documentation: [quixote.sh](https://quixote.sh/)
 - Benchmarks: [quixote.sh/benchmarks/](https://quixote.sh/benchmarks/)
+- Contributing: [CONTRIBUTING.md](CONTRIBUTING.md) · [open `agent-ready` issues](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready)
+- Status notes: [docs/development-progress.md](docs/development-progress.md)
 - Agent exports: [llms.txt](https://quixote.sh/llms.txt) · [llms-full.txt](https://quixote.sh/llms-full.txt)
 - Examples: `examples/` and `benchmarks/tpch/`
 

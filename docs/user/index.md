@@ -79,7 +79,9 @@ filter rules out. The writer supports Zstd, Snappy, LZ4 and Gzip.
 
 **Runs SQL and speaks ADBC.** Write PostgreSQL-style queries, views, in-memory
 tables and `COPY ... TO` Parquet with the [SQL frontend](sql.md), or connect
-from external tools through the bundled [ADBC 1.1 driver](adbc.md).
+from external tools through the bundled [ADBC 1.1 driver](adbc.md). The SQL
+optimizer is still early (correctness-first, without join reordering or column
+pruning through joins yet; see [current planner limits](sql.md#current-planner-limits)).
 
 **Runs the usual query operations.** Filters, computed columns, every join type,
 grouped aggregates, window functions, set operations, sorting and top-K. The
@@ -101,7 +103,10 @@ agent at an open problem. See [Contribute with your agent](contribute.md).
 ## Status
 
 Quixote is an alpha release, `0.2.0`. The Python, C++ and SQL interfaces will
-change. It runs on a single machine.
+change, and the SQL query planner still lacks core optimizations such as join
+reordering and column pruning through joins (see
+[SQL planner limits](sql.md#current-planner-limits)). It runs on a single
+machine.
 
 For coding agents, the whole site is available as [llms.txt](llms.txt) and
 [llms-full.txt](llms-full.txt).

@@ -108,7 +108,7 @@ milliseconds as microseconds. Casting back floors to the preceding millisecond.
 Both casts check the destination range.
 
 For a Date32, Date64 or Timestamp column `d`, `d.year()` returns the Gregorian year as Int64.
-`d.month()` (1–12) and `d.day()` (1–31) return Int32.
+`d.month()` (1 to 12) and `d.day()` (1 to 31) return Int32.
 Timestamp columns also support `hour()`, `minute()` and `second()`, all returning
 Int32. Use `date_trunc("year")`, `"month"` or `"day"` on either type. Timestamps
 also accept `"hour"`, `"minute"` and `"second"`. Truncation returns the start of
@@ -247,7 +247,8 @@ All four joins retain both sets of columns. On an unmatched row, every
 column from the missing side is null, including its join keys.
 Right fields that share a left name get `suffix` (default `"_right"`).
 The resulting names must be unique. A cross join takes no keys and considers
-every pair. The join build state must fit in the query budget.
+every pair. Hash joins can spill to disk when the runtime has a spill
+directory; cross joins keep their build input in memory.
 
 Use `how="semi"` to keep left rows with a match or `how="anti"` to keep
 those without one. The optional `filter` expression sees fields from both
@@ -331,6 +332,6 @@ release all exported objects.
 
 ## Disk spilling
 
-Sorts, grouped aggregates, intersections and differences can use temporary files when the runtime has a spill directory. An empty directory setting disables spilling. A zero spill byte limit allows unlimited disk use. The working memory limit still applies to input, each merge, and collected output. Stream results to consume an output larger than the query budget.
+Sorts, hash joins, grouped aggregates, intersections and differences can use temporary files when the runtime has a spill directory. An empty directory setting disables spilling. A zero spill byte limit allows unlimited disk use. The working memory limit still applies to input, each merge, and collected output. Stream results to consume an output larger than the query budget.
 
 Runtime statistics report live disk use (`spilled_bytes`), its lifetime peak (`peak_spilled_bytes`), and all bytes written including intermediate merges (`total_spilled_bytes`). Closing or cancelling the query releases its files.

@@ -95,17 +95,17 @@ def render_summary_svg(linux: dict, m4: dict, mode: str) -> str:
         return (sec / max_val) * bar_max_w
 
     lines = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="TPC-H SF 100 total execution time: Quixote vs DuckDB 2.0.1 vs DataFusion 55.0">',
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="TPC-H SF 100 total execution time: Quixote (hand-written plans) vs DuckDB 2.0.1 (SQL) vs DataFusion 55.0 (SQL)">',
         f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12" fill="{p["card_bg"]}" stroke="{p["border"]}"/>',
-        f'  <text x="24" y="34" font-family="{FONT_SANS}" font-size="15" font-weight="650" fill="{p["text"]}">TPC-H SF 100 total time (22 queries, 8 threads)</text>',
-        f'  <text x="24" y="54" font-family="{FONT_SANS}" font-size="12" fill="{p["subtle"]}">23 GiB Zstd Parquet · warm cache · lower is better · Quixote uses hand-written physical plans</text>',
+        f'  <text x="24" y="34" font-family="{FONT_SANS}" font-size="15" font-weight="650" fill="{p["text"]}">TPC-H SF 100 total (22 queries, 8 threads)</text>',
+        f'  <text x="24" y="54" font-family="{FONT_SANS}" font-size="11.5" fill="{p["subtle"]}">23 GiB Zstd Parquet · warm cache · lower is better · not an apples-to-apples SQL benchmark</text>',
     ]
 
     # Legend top-right
     legend = [
-        ("Quixote", p["quixote"], 474),
-        ("DuckDB 2.0.1", p["duckdb"], 546),
-        ("DataFusion 55", p["datafusion"], 644),
+        ("Quixote (plans)", p["quixote"], 430),
+        ("DuckDB (SQL)", p["duckdb"], 538),
+        ("DataFusion (SQL)", p["datafusion"], 638),
     ]
     for label, color, lx in legend:
         lines.append(f'  <rect x="{lx}" y="22" width="10" height="10" rx="2.5" fill="{color}"/>')
@@ -139,11 +139,11 @@ def render_summary_svg(linux: dict, m4: dict, mode: str) -> str:
         )
 
         rows = [
-            ("Quixote", data["quixote_s"], p["quixote"], True, ""),
-            ("DuckDB", data["duckdb_s"], p["duckdb"], False, f'{data["duckdb_s"] / data["quixote_s"]:.2f}x'),
-            ("DataFusion", data["datafusion_s"], p["datafusion"], False, f'{data["datafusion_s"] / data["quixote_s"]:.2f}x'),
+            ("Quixote", data["quixote_s"], p["quixote"], True),
+            ("DuckDB", data["duckdb_s"], p["duckdb"], False),
+            ("DataFusion", data["datafusion_s"], p["datafusion"], False),
         ]
-        for idx, (_name, val, color, is_primary, ratio) in enumerate(rows):
+        for idx, (_name, val, color, is_primary) in enumerate(rows):
             ry = gy + idx * 24
             bw = max(4.0, bx(val))
             bh = 16 if is_primary else 14
@@ -158,14 +158,9 @@ def render_summary_svg(linux: dict, m4: dict, mode: str) -> str:
             lines.append(
                 f'  <text x="{label_x:.1f}" y="{ry + 12}" font-family="{FONT_MONO}" font-size="11.5" font-weight="{weight}" fill="{tcolor}">{val_text}</text>'
             )
-            if ratio:
-                rx = label_x + (48 if val >= 100 else 42)
-                lines.append(
-                    f'  <text x="{rx:.1f}" y="{ry + 12}" font-family="{FONT_MONO}" font-size="10.5" fill="{p["subtle"]}">({ratio})</text>'
-                )
 
     lines.append(
-        f'  <text x="24" y="{h - 11}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">Quixote commit 8c70ca9 (-O2 -g0 -DNDEBUG) · DuckDB 2.0.1 · Apache DataFusion 55.0.0 · 22/22 verified results</text>'
+        f'  <text x="24" y="{h - 11}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">Quixote 8c70ca9 hand-written plans (-O2 -g0 -DNDEBUG) · DuckDB 2.0.1 SQL · DataFusion 55.0.0 SQL · 22/22 verified</text>'
     )
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
@@ -187,14 +182,14 @@ def render_queries_svg(linux: dict, m4: dict, mode: str) -> str:
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="Per-query TPC-H SF 100 latency for Q01 through Q22 across Linux x86-64 and Apple Silicon M4">',
         f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12" fill="{p["card_bg"]}" stroke="{p["border"]}"/>',
-        f'  <text x="22" y="32" font-family="{FONT_SANS}" font-size="14.5" font-weight="650" fill="{p["text"]}">TPC-H SF 100 per-query median latency (Q01–Q22)</text>',
+        f'  <text x="22" y="32" font-family="{FONT_SANS}" font-size="14.5" font-weight="650" fill="{p["text"]}">TPC-H SF 100 per-query latency (Q01-Q22)</text>',
     ]
 
     # Legend top-right
     legend = [
-        ("Quixote", p["quixote"], 474),
-        ("DuckDB 2.0.1", p["duckdb"], 546),
-        ("DataFusion 55", p["datafusion"], 644),
+        ("Quixote (plans)", p["quixote"], 430),
+        ("DuckDB (SQL)", p["duckdb"], 538),
+        ("DataFusion (SQL)", p["datafusion"], 638),
     ]
     for label, color, lx in legend:
         lines.append(f'  <rect x="{lx}" y="21" width="10" height="10" rx="2.5" fill="{color}"/>')
@@ -237,7 +232,7 @@ def render_queries_svg(linux: dict, m4: dict, mode: str) -> str:
                 by += bh + 1.5
 
     lines.append(
-        f'  <text x="22" y="{h - 10}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">Median of 3 runs after warmup · 8 threads · lower is better · full numeric table below</text>'
+        f'  <text x="22" y="{h - 10}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">Median of 3 runs · 8 threads · Quixote hand-written plans vs DuckDB 2.0.1 &amp; DataFusion 55 SQL · lower is better</text>'
     )
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
@@ -472,7 +467,7 @@ def render_scaling_svg(data: dict, mode: str) -> str:
         f'aria-label="{workload} total time from {threads[0]} to {threads[-1]} cores for {engines}">',
         f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12" fill="{p["card_bg"]}" stroke="{p["border"]}"/>',
         f'  <text x="24" y="34" font-family="{FONT_SANS}" font-size="15" font-weight="650" fill="{p["text"]}">{workload} total time by core count (22 queries)</text>',
-        f'  <text x="24" y="54" font-family="{FONT_SANS}" font-size="12" fill="{p["subtle"]}">{cpu}{placement} · log scales · lower is better</text>',
+        f'  <text x="24" y="54" font-family="{FONT_SANS}" font-size="11.5" fill="{p["subtle"]}">{cpu}{placement} · log scales · lower is better · Quixote &amp; Acero: hand-written plans · DuckDB &amp; DataFusion: SQL</text>',
     ]
     for sec in y_ticks:
         y = py(sec)

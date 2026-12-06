@@ -83,6 +83,37 @@ non-literal `LIKE` patterns, subqueries inside `OR`, `NOT` or `CASE`, and a
 correlated `IN` over an aggregate that uses `HAVING` or a non-equality correlation.
 They raise `NotImplementedError` or `ValueError`.
 
+## Current planner limits
+
+The SQL frontend focuses on correctness first, and its optimizer is still early.
+It passes DuckDB's unmodified TPC-H Q01 through Q22 for correctness, and
+constant scalar expressions now fold during binding (with bare integer literals
+sized by their significant digits in decimal arithmetic). Several core planner
+passes are not built yet:
+
+- **No cost-based join reordering.** Multi-table joins run in the order tables
+  appear in `FROM`, rather than choosing a cheaper join order or build side
+  from table sizes and filter selectivity.
+- **No column pruning through joins.** Unused columns are still carried through
+  multi-join plans instead of being dropped at the scans.
+- **Limited predicate and subquery pushdown.** `BETWEEN` predicates do not yet
+  push into Parquet row-group pruning or SIMD range selection, complex `OR`
+  predicates across tables do not split per scan, and correlated subqueries can
+  materialize more intermediate rows than the hand-written plans.
+- **Large-scale SQL performance and memory.** On TPC-H SF 100 (64 cores), five
+  queries (**Q05, Q08, Q09, Q18 and Q21**) still exceed a 64 GiB query budget,
+  and the other 17 take 148.5 s in total compared with about 15 s for all 22
+  hand-written plans on the same machine. Tracked in issues
+  [#118](https://github.com/kenn-io/quixote/issues/118) and
+  [#119](https://github.com/kenn-io/quixote/issues/119) (see
+  [Contribute with your agent](contribute.md)).
+- **Thread stack depth.** Deeply nested SQL queries need about 1.5 MiB of
+  stack, which exceeds the default stack size of secondary threads on macOS
+  (512 KiB) and default threads on Windows (1 MiB).
+
+If you need predictable speed or tight memory bounds on large joins today,
+build the plan with the [Python](python.md) or [C++](cpp.md) API directly.
+
 ## C++
 
 Include `<quixote/sql.h>` and call `session.Sql(statement)` or
