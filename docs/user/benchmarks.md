@@ -14,13 +14,13 @@ the 22 SF 100 queries.
 23 GiB of Zstd Parquet (`lineitem` has 600 million rows), pinned to 64 physical
 cores on one AMD EPYC 7763 socket, warm page cache, median of 3 runs.
 
-| Engine | Query input | Passed (8 GiB budget) | All 22 queries | 12 SQL-passing queries | Peak memory |
+| Engine | Input | Passed (8 GiB) | All 22 | 12 SQL-pass | Peak mem |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **Quixote** | Hand-written plans | 22 / 22 | **12.52 s** | 5.08 s | 2,587 MiB |
-| **Arrow Acero 26.0.0** | Hand-written plans | 22 / 22 | 100.32 s | 30.31 s | — |
-| **Quixote** | Unmodified SQL | 12 / 22 | — | 36.38 s | 7,869 MiB |
-| **DuckDB 2.0.1** | Unmodified SQL | 22 / 22 | 30.15 s | 10.10 s | — |
-| **DataFusion 55.0.0** | Unmodified SQL | 22 / 22 | 52.11 s | 12.46 s | — |
+| **Quixote** | Plans | 22 / 22 | **12.52 s** | 5.08 s | 2,587 MiB |
+| **Acero 26.0** | Plans | 22 / 22 | 100.32 s | 30.31 s | — |
+| **Quixote** | SQL | 12 / 22 | — | 36.38 s | 7,869 MiB |
+| **DuckDB 2.0.1** | SQL | 22 / 22 | 30.15 s | 10.10 s | — |
+| **DataFusion 55.0** | SQL | 22 / 22 | 52.11 s | 12.46 s | — |
 
 **Why hand-written plans and SQL are separate rows.** Hand-written plans
 ([Quixote](https://github.com/kenn-io/quixote/tree/main/benchmarks/tpch),
@@ -91,7 +91,7 @@ when it hit the 8 GiB per-query working memory limit.
 Total median time for all 22 TPC-H queries at SF 100, pinned to 1 through 64
 physical cores on one AMD EPYC 7763 socket.
 
-| Cores | Quixote plans | Quixote speedup | DuckDB SQL | DataFusion SQL | Acero plans | Quixote peak memory |
+| Cores | Quixote plans | Speedup | DuckDB SQL | DataFusion SQL | Acero plans | Peak mem |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 64 | **12.52 s** | 30.6x | 30.15 s | 52.11 s | 100.32 s | 2,587 MiB |
 | 32 | **16.78 s** | 22.8x | 37.69 s | 57.26 s | 106.18 s | 1,944 MiB |
@@ -122,7 +122,7 @@ predate core pinning, the Acero runner, and the SQL benchmark mode.
 ![TPC-H SF 100 total time at 8 threads: Quixote (hand-written plans), DuckDB 2.0.1 and DataFusion 55.0 on Linux x86-64 and Apple M4](assets/tpch-sf100-summary-dark.svg#only-dark)
 </div>
 
-| Scale | Machine | Quixote plans | DuckDB 2.0.1 SQL | DataFusion 55.0 SQL | Quixote peak memory |
+| Scale | Machine | Quixote plans | DuckDB SQL | DataFusion SQL | Peak mem |
 | --- | --- | ---: | ---: | ---: | ---: |
 | SF 1 | Linux workstation | 0.58 s | 0.95 s | 1.23 s | 57 MiB |
 | SF 1 | Apple M4 laptop | 0.40 s | 0.61 s | 0.82 s | 55 MiB |
@@ -141,7 +141,7 @@ predate core pinning, the Acero runner, and the SQL benchmark mode.
 
 Median seconds per query.
 
-| Query | Linux Quixote | Linux DuckDB | Linux DataFusion | M4 Quixote | M4 DuckDB | M4 DataFusion | Peak MiB |
+| Query | Linux Qx | Linux DuckDB | Linux DF | M4 Qx | M4 DuckDB | M4 DF | Peak MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Q01 | 2.21 s | 3.29 s | 5.72 s | 2.59 s | 2.83 s | 4.92 s | 20.0 |
 | Q02 | 0.46 s | 0.74 s | 1.61 s | 0.38 s | 0.55 s | 1.22 s | 110.6 |

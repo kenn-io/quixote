@@ -27,6 +27,15 @@
   --qx-accent-soft: #134e4a;
 }
 
+/* Keep typography at a steady desktop scale instead of zooming to 137.5%/150% on wide displays */
+html {
+  font-size: 118.75% !important;
+}
+
+.md-grid {
+  max-width: 68rem;
+}
+
 /* Crisp typography and numeric alignment */
 .md-typeset h1 {
   letter-spacing: -0.025em;
@@ -38,14 +47,31 @@
   font-weight: 650;
 }
 
+.md-typeset__table {
+  min-width: 100%;
+}
+
 .md-typeset table:not([class]) {
   font-variant-numeric: tabular-nums;
-  font-size: 0.78rem;
+  font-size: 0.68rem;
+  line-height: 1.4;
   border-radius: 8px;
+  width: 100%;
+}
+
+.md-typeset table:not([class]) th,
+.md-typeset table:not([class]) td {
+  min-width: 0;
+  padding: 0.45rem 0.65rem;
 }
 
 .md-typeset table:not([class]) th {
   font-weight: 600;
+  white-space: normal;
+  vertical-align: bottom;
+}
+
+.md-typeset table:not([class]) td[style*="right"] {
   white-space: nowrap;
 }
 
