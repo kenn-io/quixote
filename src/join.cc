@@ -1305,8 +1305,9 @@ class BuildStore {
         !integer_.enabled || plan_.right_keys.size() != 1) return false;
     const bool inner = plan_.type == JoinType::Inner;
     if (inner) {
-      if (plan_.output_columns.empty() ||
-          plan_.output_columns.back() >= plan_.left.plan->schema.fields.size()) return false;
+      if (!plan_.schema.fields.empty() &&
+          (plan_.output_columns.empty() || plan_.output_columns.back() >= plan_.left.plan->schema.fields.size()))
+        return false;
     } else if (plan_.type != JoinType::LeftSemi) return false;
     const auto range = integer_.range();
     const auto values = integer_.Values(0);
@@ -1535,7 +1536,8 @@ class BuildStore {
   }
 
   Batch Gather(const std::shared_ptr<QueryBudget>& budget, BudgetResource& resource,
-               const Schema& schema, const Batch& left, std::span<const Pair> pairs) const {
+               const Schema& schema, const Batch& left, std::span<const Pair> pairs,
+               bool use_projected = true) const {
     std::pmr::vector<Column> columns(&resource);
     const auto nleft = left.schema().fields.size();
     columns.reserve(schema.fields.size());
@@ -1554,8 +1556,8 @@ class BuildStore {
       }
       return GatherColumn(budget, field, col, offsets, true);
     };
-    const auto& projected = plan_.output_columns;
-    auto source = [&](size_t out) { return projected.empty() ? out : projected[out]; };
+    const bool use_map = use_projected && !plan_.output_columns.empty();
+    auto source = [&](size_t out) { return use_map ? plan_.output_columns[out] : out; };
     size_t out = 0;
     for (; out < schema.fields.size() && source(out) < nleft; ++out)
       columns.push_back(gather(schema.fields[out], Columns(left)[source(out)], consecutive));
@@ -2362,7 +2364,7 @@ class GraceJoin {
     if (p.candidates.empty()) return InvokeResult::Ready;
     std::span<const Pair> pairs = p.candidates;
     if (plan_.filter) {
-      auto batch = chunk_->Gather(budget_, *r_, plan_.combined, *p.left, pairs);
+      auto batch = chunk_->Gather(budget_, *r_, plan_.combined, *p.left, pairs, false);
       auto selected = SelectRows(p.scratch, *plan_.filter, Columns(batch), 0, pairs.size(), p.selection, nullptr);
       p.result.clear();
       for (auto i : selected) p.result.push_back(pairs[i]);
@@ -2430,7 +2432,7 @@ class JoinState {
             plan.filter->predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e); })) {
     if (!resource_->ledger()->spill && !LeftOnly(plan.type) && plan.right_keys.size() == 1 &&
         IntegerKey(plan.right.plan->schema.fields[plan.right_keys.front()].type) &&
-        (RightOnly(plan.type) || plan.output_columns.empty() ||
+        (RightOnly(plan.type) || plan.schema.fields.empty() || plan.output_columns.empty() ||
          plan.output_columns.back() >= plan.left.plan->schema.fields.size()))
       sequence_.emplace();
   }
@@ -2664,12 +2666,12 @@ class JoinState {
         while (left.batch && !output.Full() && forwarded_count < 8) {
           ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
           std::optional<Batch> forwarded;
-          if (plan_.output_columns.empty()) {
+          if (plan_.output_columns.empty() && plan_.schema.fields.size() == left.batch->schema().fields.size()) {
             forwarded = left.TakeBatch(&wake_producer);
           } else {
             const auto probe = Columns(*left.batch);
             std::pmr::vector<Column> projected(resource_.get());
-            projected.reserve(plan_.output_columns.size());
+            projected.reserve(plan_.schema.fields.size());
             for (auto col : plan_.output_columns) projected.push_back(probe[col]);
             forwarded = MakeSinkBatch(budget_, plan_.schema, left.batch->num_rows(), projected);
             left.TakeBatch(&wake_producer);
@@ -3023,7 +3025,7 @@ class JoinState {
     }
     std::span<const uint32_t> selected;
     if (!candidates.empty()) {
-      auto batch = store_->Gather(budget_, *resource_, plan_.combined, *p.left, candidates);
+      auto batch = store_->Gather(budget_, *resource_, plan_.combined, *p.left, candidates, false);
       selected = SelectRows(p.scratch, *plan_.filter, Columns(batch), 0, candidates.size(), p.selection, nullptr);
     }
     if (right_only) {

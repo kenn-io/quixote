@@ -42,6 +42,10 @@ published to PyPI.
   (`JoinType::RightSemi`, `JoinType::RightAnti`), Python API
   (`how="right_semi"`, `how="right_anti"`), and SQL (`RIGHT SEMI JOIN`,
   `RIGHT ANTI JOIN`), with runtime filter pushdown and Grace hash-join spill.
+- Added whole-plan top-down column pruning across joins (all 9 join types,
+  including residual filters and 0-column outputs), sorts, limits, windows,
+  aggregates, `UNION ALL`, and shared subplans so unused columns are dropped
+  before hash builds, sorts, and Parquet scans.
 
 ## 0.2.0
 

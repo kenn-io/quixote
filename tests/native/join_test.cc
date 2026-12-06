@@ -745,6 +745,132 @@ void RightSemiAndRightAntiTests() {
   CHECK(std::filesystem::is_empty(directory));
   std::filesystem::remove(directory);
 }
+
+void ColumnPruningTests() {
+  const Schema schema_a{{{"k1", Type::Int64, false, {}}, {"k2", Type::Int64, false, {}},
+                         {"a", Type::Int64, false, {}}, {"dead_a", Type::Int64, false, {}}}, {}};
+  const Schema schema_b{{{"k1", Type::Int64, false, {}}, {"b", Type::Int64, false, {}},
+                         {"dead_b", Type::Int64, false, {}}}, {}};
+  const Schema schema_c{{{"k2", Type::Int64, false, {}}, {"c", Type::Int64, false, {}},
+                         {"dead_c", Type::Int64, false, {}}}, {}};
+
+  for (std::size_t workers : {1, 8}) {
+    auto runtime = MakeTestRuntime({workers, 1, 32 << 20});
+    Session session(runtime, 16 << 20);
+    auto qa = session.FromTable(Table::FromBatches(schema_a, {
+        FixtureBatch(schema_a, {{1, 2, 3, 2}, {10, 20, 30, 10}, {100, 200, 300, 400}, {9, 9, 9, 9}}),
+    }));
+    auto qb = session.FromTable(Table::FromBatches(schema_b, {
+        FixtureBatch(schema_b, {{1, 2}, {5, 6}, {8, 8}}),
+    }));
+    auto qc = session.FromTable(Table::FromBatches(schema_c, {
+        FixtureBatch(schema_c, {{10, 20}, {70, 80}, {7, 7}}),
+    }));
+
+    // 3-way join projecting only a + c (drops k1, k2, b, dead_a, dead_b, dead_c).
+    auto joined = qa.Join(qb, {"k1"}, {"k1"}, JoinType::Inner)
+                    .Join(qc, {"k2"}, {"k2"}, JoinType::Inner)
+                    .Select({Col("a").Add(Col("c")).Alias("s")})
+                    .Sort({{"s"}})
+                    .Collect();
+    CHECK(Values(joined, 0) == (std::vector<Cell>{170, 280, 470}));
+
+    // Zero-column join output feeding CountRows across every join type with residual filter.
+    for (auto type : {JoinType::Inner, JoinType::Left, JoinType::Right, JoinType::Full,
+                      JoinType::LeftSemi, JoinType::LeftAnti, JoinType::RightSemi, JoinType::RightAnti}) {
+      auto cnt = qa.Join(qb, {"k1"}, {"k1"}, type, Col("a").Less(Lit(int64_t{350})))
+                   .Select({CountRows().Alias("n")})
+                   .Collect();
+      const int64_t expected = type == JoinType::Inner ? 2
+                             : type == JoinType::Left ? 4
+                             : type == JoinType::Right ? 2
+                             : type == JoinType::Full ? 4
+                             : type == JoinType::LeftSemi ? 2
+                             : type == JoinType::LeftAnti ? 2
+                             : type == JoinType::RightSemi ? 2
+                             : 0;
+      CHECK(Values(cnt, 0) == (std::vector<Cell>{expected}));
+    }
+
+    // UnionAll with asymmetric throwing column in one branch must keep alignment and still throw.
+    auto u_bad = qa.Select({Col("k1"), Col("a").Modulo(Lit(int64_t{0})).Alias("m")});
+    auto u_ok = qb.Select({Col("k1"), Col("b").Alias("m")});
+    bool threw = false;
+    try {
+      (void)u_ok.UnionAll(u_bad).Select({Col("k1")}).Collect();
+    } catch (const EngineError&) {
+      threw = true;
+    }
+    CHECK(threw);
+
+    // SingleRow with 0 needed columns still enforces <= 1 row.
+    threw = false;
+    try {
+      (void)QueryAccess::SingleRow(qa).Select({CountRows().Alias("n")}).Collect();
+    } catch (const EngineError&) {
+      threw = true;
+    }
+    CHECK(threw);
+    CHECK(Values(QueryAccess::SingleRow(qa.Filter(Lit(false))).Select({CountRows().Alias("n")}).Collect(), 0) ==
+          (std::vector<Cell>{1}));
+
+    // COUNT(DISTINCT) with an extra unused non-throwing aggregate column dropped.
+    auto cd = qa.GroupBy({Col("k1")}, {Col("k2").CountDistinct().Alias("cd"), Col("dead_a").Count().Alias("dc")})
+                .Select({Col("k1"), Col("cd")})
+                .Sort({{"k1"}})
+                .Collect();
+    CHECK(Values(cd, 0) == (std::vector<Cell>{1, 2, 3}));
+    CHECK(Values(cd, 1) == (std::vector<Cell>{1, 2, 1}));
+
+    // Sort -> Limit -> Select with unselected sort key preserves TopK order.
+    auto topk = qa.Sort({{"a", true}}).Limit(2).Select({Col("k1")}).Collect();
+    CHECK(Values(topk, 0) == (std::vector<Cell>{2, 3}));
+
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  }
+
+  // Spilled GraceJoin with 0 output columns (CountRows) and with filtered partial output.
+  auto directory = (std::filesystem::temp_directory_path() / "quixote-join-prune-spill-XXXXXX").string();
+  CHECK(mkdtemp(directory.data()));
+  {
+    auto runtime = MakeTestRuntime({2, 2, 64 << 20, std::filesystem::canonical(directory), 64 << 20});
+    Session session(runtime, 4 << 20);
+    // 60k rows * 56 index bytes/row > 2 MiB (limit / 2), forcing GraceJoin spill even
+    // after column pruning drops `b` and `dead_b` from the build side.
+    constexpr size_t n = 60000;
+    std::vector<Cell> rk(n), rv(n), rdead(n);
+    for (size_t i = 0; i < n; ++i) {
+      rk[i] = static_cast<int64_t>(i % 40);
+      rv[i] = static_cast<int64_t>(i);
+      rdead[i] = static_cast<int64_t>(i * 7);
+    }
+    auto right = session.FromTable(Table::FromBatches(schema_b, {FixtureBatch(schema_b, {rk, rv, rdead})}));
+    std::vector<Cell> lk(20), lk2(20), la(20), ldead(20);
+    for (size_t i = 0; i < 20; ++i) {
+      lk[i] = static_cast<int64_t>(i);
+      lk2[i] = 0;
+      la[i] = 1000;
+      ldead[i] = 999;
+    }
+    auto left = session.FromTable(Table::FromBatches(schema_a, {FixtureBatch(schema_a, {lk, lk2, la, ldead})}));
+
+    // 0-column output from spilled Inner join -> CountRows.
+    auto cnt = left.Join(right, {"k1"}, {"k1"}, JoinType::Inner).Select({CountRows().Alias("n")}).Collect();
+    int64_t exp_cnt = 0;
+    for (size_t i = 0; i < n; ++i) exp_cnt += (i % 40 < 20);
+    CHECK(Values(cnt, 0) == (std::vector<Cell>{exp_cnt}));
+    CHECK(runtime->stats().total_spilled_bytes > 0 && runtime->stats().spilled_bytes == 0);
+
+    // Filtered spilled LeftSemi projecting only non-key column `a`.
+    auto lsemi = left.Join(right, {"k1"}, {"k1"}, JoinType::LeftSemi, Col("b").Less(Col("a")))
+                     .Select({Col("a")}).Collect();
+    CHECK(lsemi.num_rows() == 20);
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+    CHECK(runtime->stats().spilled_bytes == 0);
+  }
+  CHECK(std::filesystem::is_empty(directory));
+  std::filesystem::remove(directory);
+}
 }  // namespace
 
 int main() {
@@ -770,6 +896,7 @@ int main() {
   SpillSmallBatchesWithinQuota(true);
   SpillSkewedFullJoin();
   RightSemiAndRightAntiTests();
+  ColumnPruningTests();
   const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};
   for (std::size_t workers : {1, 8}) {
     auto runtime = MakeTestRuntime({workers, 1, 32 << 20});

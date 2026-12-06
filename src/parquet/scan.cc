@@ -1109,9 +1109,10 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
   auto cursors = std::span(context.columns);
   if (context.observe_keys) {
     const auto& range = *plan_.coverage;
-    // The build is an identity projection. Its key cursor owns this same
+    // The build is a plain column projection. Its key cursor owns this same
     // page until the ordinary build scan consumes it, including after a yield.
-    const auto slot = output_columns_[range.column];
+    const auto slot = static_cast<size_t>(
+        std::find(selected_.begin(), selected_.end(), range.column) - selected_.begin());
     auto status = Prepare(query, context, index, cursors.subspan(slot, 1), work);
     if (status != ScanStatus::Ready) return {status, {}, 0};
     context.observe_keys = false;

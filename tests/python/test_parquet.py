@@ -1812,3 +1812,278 @@ def test_between_nan_and_unsigned_pruning(tmp_path):
         assert pa.table(res)["id"].to_pylist() == [2]
         scan, = (op for op in res.profile.operators if op["name"] == "ParquetScan")
         assert (scan["row_groups_total"], scan["row_groups_pruned"]) == (2, 1)
+
+
+def test_top_down_column_pruning_through_joins_and_stages(tmp_path):
+    # Every table has an unused column whose data page is corrupted; any missing
+    # column prune forces ParquetScan to decode that page and fail with ValueError.
+    fact_path = tmp_path / "prune_fact.parquet"
+    orders_path = tmp_path / "prune_orders.parquet"
+    cust_path = tmp_path / "prune_cust.parquet"
+
+    # fact has 4 row groups: ok in [0..63], [64..127], [128..191], [192..255]
+    pq.write_table(
+        pa.table({
+            "fk_bad": pa.array([i * 7 for i in range(256)], pa.int64()),
+            "ok": pa.array(range(256), pa.int64()),
+            "ck": pa.array([i % 16 for i in range(256)], pa.int64()),
+            "amt": pa.array([i + 1 for i in range(256)], pa.int64()),
+            "f_extra": pa.array([f"unused-{i}" for i in range(256)], pa.string()),
+        }),
+        fact_path,
+        row_group_size=64,
+        compression="zstd",
+        use_dictionary=False,
+        write_statistics=True,
+    )
+    for rg in range(4):
+        corrupt_data_page(fact_path, rg, 0)
+        corrupt_data_page(fact_path, rg, 4)
+
+    pq.write_table(
+        pa.table({
+            "o_bad": pa.array([100, 200, 300], pa.int64()),
+            "ok": pa.array([130, 140, 150], pa.int64()),
+            "o_flag": pa.array([1, 2, 1], pa.int64()),
+        }),
+        orders_path,
+        compression="zstd",
+        use_dictionary=False,
+        write_statistics=True,
+    )
+    corrupt_data_page(orders_path, 0, 0)
+
+    pq.write_table(
+        pa.table({
+            "c_bad": pa.array(["bad0", "bad1"], pa.string()),
+            "ck": pa.array([2, 12], pa.int64()),
+            "cname": pa.array(["north", "south"], pa.string()),
+        }),
+        cust_path,
+        compression="zstd",
+        use_dictionary=False,
+        write_statistics=True,
+    )
+    corrupt_data_page(cust_path, 0, 0)
+
+    with make_runtime(cpu_threads=4) as rt, qe.Session(rt) as s:
+        fact = s.scan_parquet(fact_path)
+        orders = s.scan_parquet(orders_path)
+        cust = s.scan_parquet(cust_path)
+
+        # 1. 3-way multi-join: drops fk_bad, f_extra, o_bad, o_flag, c_bad across all scans,
+        #    and runtime filters from BOTH orders (ok) and cust (ck) still reach fact.
+        #    ok in {130, 140, 150} -> ck in {2, 12, 6}; cust has ck in {2, 12} -> ok in {130, 140}.
+        res3 = (
+            fact.join(orders, "ok")
+            .join(cust, "ck")
+            .group_by("cname")
+            .agg(qe.col("amt").sum().alias("total"))
+            .sort("cname")
+            .collect(profile=True)
+        )
+        assert pa.table(res3).to_pydict() == {"cname": ["north", "south"], "total": [131, 141]}
+        fact_scans = [op for op in res3.profile.operators if op["name"] == "ParquetScan" and op["row_groups_total"] == 4]
+        assert len(fact_scans) == 1 and fact_scans[0]["row_groups_pruned"] == 3
+        del res3
+
+        # 1b. Verify outer join runtime filter traverses nested->output_columns to prune fact
+        #     even when the inner join (orders) matches rows in every row group of fact.
+        all_rg_orders = pa.table({"ok": pa.array([10, 70, 130, 200], pa.int64())})
+        ck_fact_path = tmp_path / "prune_fact_ck.parquet"
+        pq.write_table(
+            pa.table({
+                "fk_bad": pa.array([i * 7 for i in range(256)], pa.int64()),
+                "ok": pa.array(range(256), pa.int64()),
+                "ck": pa.array([i // 64 for i in range(256)], pa.int64()),
+                "amt": pa.array([i + 1 for i in range(256)], pa.int64()),
+            }),
+            ck_fact_path,
+            row_group_size=64,
+            compression="zstd",
+            use_dictionary=False,
+            write_statistics=True,
+        )
+        for rg in range(4):
+            corrupt_data_page(ck_fact_path, rg, 0)
+        one_cust = pa.table({"ck": pa.array([2], pa.int64()), "cname": pa.array(["g2"], pa.string())})
+        res_outer_rf = (
+            s.scan_parquet(ck_fact_path)
+            .join(s.from_arrow(all_rg_orders), "ok")
+            .join(s.from_arrow(one_cust), "ck")
+            .select("cname", "amt")
+            .collect(profile=True)
+        )
+        assert pa.table(res_outer_rf).to_pydict() == {"cname": ["g2"], "amt": [131]}
+        outer_rf_scan, = (op for op in res_outer_rf.profile.operators if op["name"] == "ParquetScan")
+        assert (outer_rf_scan["row_groups_total"], outer_rf_scan["row_groups_pruned"]) == (4, 3)
+        del res_outer_rf
+
+        # 2. All 9 join types (unfiltered, filtered, and 0-column CountRows) prune unused corrupt columns.
+        for how in ["inner", "left", "right", "full", "semi", "anti", "right_semi", "right_anti"]:
+            j = fact.join(orders, "ok", how=how)
+            cnt = pa.table(j.select(qe.count_rows().alias("n")).collect())["n"].to_pylist()
+            expected_n = {
+                "inner": 3, "left": 256, "right": 3, "full": 256,
+                "semi": 3, "anti": 253, "right_semi": 3, "right_anti": 0,
+            }[how]
+            assert cnt == [expected_n], how
+
+            jf = fact.join(orders, "ok", how=how, filter=qe.col("amt") + qe.col("o_flag") > 140)
+            col_name = "o_flag" if how in ("right", "right_semi", "right_anti") else "amt"
+            res_f = pa.table(jf.select(col_name).collect())
+            expected_f = {
+                "inner": [141, 151],
+                "semi": [141, 151],
+                "right_semi": [2, 1],
+                "right_anti": [1],
+                "right": [1, 2, 1],
+            }
+            if how in expected_f:
+                assert sorted(res_f[col_name].to_pylist()) == sorted(expected_f[how]), how
+            elif how == "anti":
+                assert res_f.num_rows == 254
+            elif how == "left":
+                assert res_f.num_rows == 256
+            else:
+                # full outer join emits all 256 left rows plus the 1 unmatched right row (ok=130).
+                assert res_f.num_rows == 257
+
+        # Cross join where right side needs 0 columns (never reads o_bad or ok).
+        cross_res = pa.table(
+            fact.filter(qe.col("ok") == 130).join(orders, how="cross").select("amt").collect()
+        )
+        assert cross_res.to_pydict() == {"amt": [131, 131, 131]}
+
+        # 3. Sort -> Limit -> Select (TopK fusion with unselected sort key; drops corrupt columns).
+        topk = pa.table(
+            fact.sort("ok", descending=True).limit(3).select("amt").collect()
+        )
+        assert topk.to_pydict() == {"amt": [256, 255, 254]}
+
+        # 4. Window -> Select (both with non-key pass-through and with 0 pass-through columns).
+        win_pass = pa.table(
+            fact.filter(qe.col("ok") < 4)
+            .window(qe.row_number().alias("rn"), partition_by=["ck"], order_by=["ok"])
+            .select("amt", "rn")
+            .sort("amt")
+            .collect()
+        )
+        assert win_pass.to_pydict() == {"amt": [1, 2, 3, 4], "rn": [1, 1, 1, 1]}
+
+        win_zero_orig = pa.table(
+            fact.filter(qe.col("ok") < 3)
+            .window(qe.row_number().alias("rn"), order_by=["ok"])
+            .select("rn")
+            .collect()
+        )
+        assert win_zero_orig.to_pydict() == {"rn": [1, 2, 3]}
+
+        win_expr = pa.table(
+            fact.filter(qe.col("ok") < 3)
+            .window((qe.col("amt") + 1).sum().alias("s"), partition_by=["ck"], order_by=["ok"])
+            .select("s")
+            .sort("s")
+            .collect()
+        )
+        assert win_expr.to_pydict() == {"s": [2, 3, 4]}
+
+        win_unpart = pa.table(
+            fact.filter(qe.col("ok") < 3)
+            .window(qe.col("amt").sum().alias("tot"))
+            .select("tot")
+            .collect()
+        )
+        assert win_unpart.to_pydict() == {"tot": [6, 6, 6]}
+
+        # 5. UnionAll -> Select drops unused corrupt columns from both branches.
+        u = pa.table(
+            fact.filter(qe.col("ok") == 1)
+            .union_all(fact.filter(qe.col("ok") == 2))
+            .select("amt")
+            .sort("amt")
+            .collect()
+        )
+        assert u.to_pydict() == {"amt": [2, 3]}
+
+        # 6. SharedProducer over filtered Parquet scan used by two left joins with disjoint
+        #    needed columns: SharedPlanner materializes one shared scan (len == 1) keeping
+        #    union {ok, ck, amt} while dropping corrupt fk_bad and f_extra.
+        shared = fact.filter(qe.col("ok") >= 130).filter(qe.col("ok") <= 150)
+        left_b = shared.join(orders, "ok", how="left").select("ok", "ck")
+        right_b = shared.join(orders, "ok", how="left").select("ok", "amt")
+        shared_res = left_b.join(right_b, "ok").filter(qe.col("ok") == 140).select("ck", "amt").collect(profile=True)
+        assert pa.table(shared_res).to_pydict() == {"ck": [12], "amt": [141]}
+        shared_fact_scans = [
+            op for op in shared_res.profile.operators if op["name"] == "ParquetScan" and op["row_groups_total"] == 4
+        ]
+        assert len(shared_fact_scans) == 1
+        del shared_res
+
+        # 7. Intersect keeps all comparison columns (including unselected `ok`), while pruning
+        #    unused columns inside its child join.
+        inter_a = fact.join(orders, "ok").select("ok", "amt")
+        inter_match = fact.filter(qe.col("ok") == 140).select("ok", "amt")
+        assert pa.table(inter_a.intersect(inter_match).select("amt").collect()).to_pydict() == {"amt": [141]}
+        # Same selected `amt` (141) but different unselected `ok` (999): intersection must be empty.
+        inter_mismatch = s.from_arrow(
+            pa.table({"ok": pa.array([999], pa.int64()), "amt": pa.array([141], pa.int64())})
+        )
+        assert pa.table(inter_a.intersect(inter_mismatch).select("amt").collect()).to_pydict() == {"amt": []}
+
+        # 8. ObserveCoveringRange on a pruned consecutive-key Parquet build scan where
+        #    physical key index (2) exceeds the pruned output width (2).
+        cov_build_path = tmp_path / "cov_build.parquet"
+        pq.write_table(
+            pa.table({
+                "unused_bad0": pa.array([f"pad0-{i}" for i in range(256)], pa.string()),
+                "unused_bad1": pa.array([f"pad1-{i}" for i in range(256)], pa.string()),
+                "ok": pa.array(range(256), pa.int64()),
+                "bv": pa.array([i * 10 for i in range(256)], pa.int64()),
+            }),
+            cov_build_path,
+            row_group_size=128,
+            compression="zstd",
+            use_dictionary=False,
+            write_statistics=True,
+        )
+        for rg in range(2):
+            corrupt_data_page(cov_build_path, rg, 0)
+            corrupt_data_page(cov_build_path, rg, 1)
+        cov_res = pa.table(
+            fact.filter(qe.col("ok") == 130)
+            .join(s.scan_parquet(cov_build_path), "ok")
+            .select("amt", "bv")
+            .collect()
+        )
+        assert cov_res.to_pydict() == {"amt": [131], "bv": [1300]}
+
+        # 9. SQL multi-table join over Parquet skips corrupted unused columns across all tables.
+        s.register("fact", fact)
+        s.register("orders", orders)
+        s.register("cust", cust)
+        sql_res = pa.table(
+            s.sql(
+                "SELECT c.cname, SUM(f.amt) AS total "
+                "FROM fact f JOIN orders o ON f.ok = o.ok JOIN cust c ON f.ck = c.ck "
+                "GROUP BY c.cname ORDER BY c.cname"
+            ).collect()
+        )
+        assert sql_res.to_pydict() == {"cname": ["north", "south"], "total": [131, 141]}
+
+        # 10. Correlated scalar subquery cardinality guard (Op::Assert) must NOT be pruned away
+        #     even when the subquery result is not projected.
+        s.register("tl", s.from_arrow(pa.table({"k": [1]})))
+        s.register("tr", s.from_arrow(pa.table({"k": [1, 1], "v": [10, 20]})))
+        with pytest.raises(ValueError, match="scalar subquery returned more than one row"):
+            s.sql("SELECT 1 FROM (SELECT (SELECT v FROM tr WHERE tr.k = tl.k) AS s FROM tl) sub").collect()
+
+        # 11. Potentially throwing expression before a join/sort boundary must still throw
+        #     even when that column is not selected after the boundary.
+        zero_tbl = s.from_arrow(pa.table({"k": [1], "z": [0]}))
+        one_tbl = s.from_arrow(pa.table({"k": [1]}))
+        with pytest.raises(ValueError):
+            zero_tbl.select("k", (qe.lit(1) % qe.col("z")).alias("bad")).join(one_tbl, "k").select("k").collect()
+        with pytest.raises(ValueError):
+            zero_tbl.select("k", (qe.lit(1) % qe.col("z")).alias("bad")).sort("k").select("k").collect()
+        assert rt.stats()["working_live_bytes"] == 0

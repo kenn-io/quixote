@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "shared_subplan.h"
+#include "column_pruning.h"
 #include "scan_predicate.h"
 #include <algorithm>
 #include <numeric>
@@ -311,17 +312,21 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
   const bool spill_enabled = RuntimeAccess::Ledger(data.binding)->spill != nullptr;
   // A union drives one branch at a time. Its repeated one-shot inputs replay
   // on demand, including when the first branch is an unbounded stream.
+  JoinChild root{data.input, data.plan};
+  std::vector<SharedProducer> producers;
   if (data.input->join) {
     SharedPlanner planner;
     planner.Visit(data);
     if (planner.has_repeated_node && !planner.streaming_limit) {
-      auto root = planner.Build();
-      if (!planner.producers.empty())
-        return MakePipeline(ReuseGroupedProbePages(root.input), root.plan, std::move(output), collect, contexts, limit,
-                            planner.producers, spill_enabled);
+      auto built = planner.Build();
+      if (!planner.producers.empty()) {
+        root = std::move(built);
+        producers = std::move(planner.producers);
+      }
     }
   }
-  return MakePipeline(ReuseGroupedProbePages(data.input), data.plan, std::move(output), collect, contexts, limit,
-                      {}, spill_enabled);
+  PruneColumns(root, producers);
+  return MakePipeline(ReuseGroupedProbePages(root.input), root.plan, std::move(output), collect, contexts, limit,
+                      producers, spill_enabled);
 }
 }  // namespace quixote::detail

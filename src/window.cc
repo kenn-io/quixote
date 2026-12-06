@@ -245,8 +245,14 @@ class WindowState {
     const auto count = std::min(quantum, size_t(batch.num_rows() - offset));
     const size_t original = plan_.schema.fields.size() - spec_.functions.size();
     if (columns_.empty()) {
-      auto source = Columns(batch).first(original);
-      columns_.assign(source.begin(), source.end());
+      if (spec_.pass_through.empty()) {
+        auto source = Columns(batch).first(original);
+        columns_.assign(source.begin(), source.end());
+      } else {
+        const auto source = Columns(batch);
+        columns_.reserve(original);
+        for (auto c : spec_.pass_through) columns_.push_back(source[c]);
+      }
       for (auto& col : columns_) col.offset += offset;
     }
     cells_.resize(count);

@@ -2543,8 +2543,10 @@ std::shared_ptr<JoinFilters> BindRuntimeFilters(const JoinPlan& join) {
         break;
       }
       const auto& nested = probe->input->join;
-      if (!nested || (nested->type != JoinType::Inner && nested->type != JoinType::LeftSemi) || nested->filter ||
-          column >= nested->left.plan->schema.fields.size()) break;
+      if (!nested || (nested->type != JoinType::Inner && nested->type != JoinType::LeftSemi) || nested->filter)
+        break;
+      if (!nested->output_columns.empty()) column = nested->output_columns[column];
+      if (column >= nested->left.plan->schema.fields.size()) break;
       probe = &nested->left;
     }
   }
@@ -2557,6 +2559,12 @@ bool IsIdentityProjection(const BoundPlan& plan, const Schema& schema) {
   for (size_t i = 0; i < plan.values.size(); ++i)
     if (plan.values[i]->op != Op::Column || plan.values[i]->column != i) return false;
   return true;
+}
+
+bool IsColumnProjection(const BoundPlan& plan) {
+  if (plan.upstream || plan.aggregate || !plan.predicates.empty() || !plan.order.empty() ||
+      plan.row_limit || plan.single_row || plan.window) return false;
+  return std::ranges::all_of(plan.values, [](const auto& expr) { return expr->op == Op::Column; });
 }
 
 // Flatten adjacent unions before creating channels. Unary plans between two
@@ -3166,7 +3174,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto build_input = join->right.input;
     if (contexts > 1 && probe_filters && probe_filters->keys.size() == 1 && join->type == JoinType::Inner &&
         join->left.input->scan && !join->left.plan->predicates.empty() && join->right_keys.size() == 1 &&
-        build_input->scan && IsIdentityProjection(*join->right.plan, build_input->schema)) {
+        build_input->scan && IsColumnProjection(*join->right.plan)) {
       auto gate = std::make_shared<std::atomic<bool>>(false);
       auto publish = [probe_filters, gate](QueryState& query, int64_t low, int64_t high) {
         auto resource = std::make_shared<BudgetResource>(query.budget());
@@ -3175,7 +3183,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
         *gate = true;
         query.Wake();
       };
-      auto observed = build_input->scan->ObserveCoveringRange(join->right_keys.front(), contexts,
+      const auto build_key = join->right.plan->values[join->right_keys.front()]->column;
+      auto observed = build_input->scan->ObserveCoveringRange(build_key, contexts,
           *probe_filters->scan, probe_filters->keys.front().source_column, std::move(publish));
       if (observed) {
         probe_filters->probe_gate = std::move(gate);
@@ -3185,22 +3194,6 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     if (!join->left.input->shared)
       stages[begin].build_gates.push_back(probe_filters && probe_filters->probe_gate ? probe_filters->probe_gate : built);
     AppendStages(stages, std::move(build_input), join->right.plan, right, false, contexts, limit, {}, spill_enabled);
-    // Keep all inputs to residual evaluation. A filter-only semi join can
-    // forward its probe batch directly, so keep its full schema as well.
-    if (!forward && !join->filter && join->type != JoinType::LeftSemi &&
-        join->type != JoinType::LeftAnti && plans.back()->order.empty() && !plans.back()->single_row) {
-      auto consumer = std::make_shared<BoundPlan>(*plans.back());
-      auto columns = PruneJoinInput(*consumer, join->schema.fields.size());
-      if (!columns.empty()) {
-        auto projected = std::make_shared<JoinPlan>(*join);
-        projected->schema.fields.clear();
-        for (auto c : columns) projected->schema.fields.push_back(join->schema.fields[c]);
-        projected->output_columns = std::move(columns);
-        join = std::move(projected);
-        if (plans.back() == plan) plan = consumer;
-        plans.back() = std::move(consumer);
-      }
-    }
     if (output->profiler) {
       constexpr const char* kinds[] = {
           "inner", "left", "semi", "anti", "cross", "right", "full", "right_semi", "right_anti"};

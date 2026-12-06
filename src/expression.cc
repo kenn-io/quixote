@@ -1456,20 +1456,6 @@ BoundPlan BindSort(const BoundPlan& input, const std::vector<SortKey>& keys) {
   return plan;
 }
 
-namespace {
-template <typename Map>
-std::shared_ptr<const BoundExpr> RemapColumns(const std::shared_ptr<const BoundExpr>& expr, Map map) {
-  if (!expr) return {};
-  auto copy = std::make_shared<BoundExpr>(*expr);
-  if (expr->op == Op::Column) copy->column = map(expr->column);
-  copy->left = RemapColumns(expr->left, map);
-  copy->right = RemapColumns(expr->right, map);
-  copy->otherwise = RemapColumns(expr->otherwise, map);
-  for (auto& field : copy->fields) field = RemapColumns(field, map);
-  return copy;
-}
-}  // namespace
-
 ScanProjection PruneInput(BoundPlan& plan) {
   ScanProjection projection{!plan.predicates.empty()};
   auto remap = [](const auto& expr, std::vector<std::size_t>& columns) {
@@ -1484,23 +1470,5 @@ ScanProjection PruneInput(BoundPlan& plan) {
   for (auto& expr : plan.values) expr = remap(expr, projection.outputs);
   for (auto& expr : plan.keys) expr = remap(expr, projection.outputs);
   return projection;
-}
-
-std::vector<size_t> PruneJoinInput(BoundPlan& plan, size_t width) {
-  std::vector<bool> used(width);
-  for (auto* terms : {&plan.predicates, &plan.keys, &plan.values})
-    for (const auto& expr : *terms) VisitColumnRefs(*expr, [&](size_t c) { used[c] = true; });
-  std::vector<size_t> columns;
-  if (std::ranges::all_of(used, [](bool needed) { return needed; })) return columns;
-  std::vector<size_t> slots(width);
-  for (size_t i = 0; i < width; ++i) {
-    if (!used[i]) continue;
-    slots[i] = columns.size();
-    columns.push_back(i);
-  }
-  for (auto* terms : {&plan.predicates, &plan.keys, &plan.values})
-    for (auto& expr : *terms)
-      expr = RemapColumns(expr, [&](size_t i) { return slots[i]; });
-  return columns;
 }
 }  // namespace quixote::detail
