@@ -35,8 +35,9 @@ You need [uv](https://docs.astral.sh/uv/), CMake 3.28 or later, Ninja and a
 C++20 compiler. The development build also uses `ccache` and, on Linux, the
 `mold` linker. Put them on `PATH` or install them into `prefix/` inside the
 checkout using the commands in [docs/development.md](docs/development.md).
-Once those tools are in place, build and test on Linux or macOS (use
-`cmake --preset windows` on Windows):
+On Windows, follow the full PowerShell and `clang-cl` setup in
+[docs/development.md#windows](docs/development.md#windows). On Linux and macOS,
+once those tools are in place:
 
 ```sh
 uv sync --managed-python --locked --no-install-project --group dev --group interop

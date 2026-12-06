@@ -29,30 +29,38 @@ It gets every TPC-H answer right, but it is many times slower than the
 hand-written plans the benchmarks use. [CONTRIBUTING.md](CONTRIBUTING.md)
 explains how to get started.
 
-## TPC-H benchmarks
+## Execution benchmarks (hand-written plans)
+
+**Read this caveat first.** These numbers measure Quixote's execution engine on
+physical plans we wrote by hand, not end-to-end SQL performance. DuckDB and
+DataFusion take unmodified SQL and must parse it, estimate cardinalities, choose
+join orders and build sides, and place filters themselves. Hand-coding the plan
+bypasses one of the hardest parts of a query engine and gives Quixote a large
+advantage. Quixote's own SQL frontend is currently much slower than these
+hand-written plans and runs out of memory on several SF 100 queries. Treat this
+as a test of the execution operators and Parquet reader once a good plan is
+known, not a head-to-head comparison of SQL engines.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://quixote.sh/assets/tpch-sf100-summary-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="https://quixote.sh/assets/tpch-sf100-summary-light.svg">
-  <img alt="TPC-H SF 100 total time at 8 threads: Quixote, DuckDB 2.0.1 and DataFusion 55.0 on Linux x86-64 and Apple M4" src="https://quixote.sh/assets/tpch-sf100-summary-light.svg" width="760">
+  <img alt="TPC-H SF 100 total time at 8 threads: Quixote (hand-written plans), DuckDB 2.0.1 and DataFusion 55.0 on Linux x86-64 and Apple M4" src="https://quixote.sh/assets/tpch-sf100-summary-light.svg" width="760">
 </picture>
 
 Total time for the 22 TPC-H queries at 8 threads, with every engine reading the
 same Zstd Parquet files and every answer checked against reference results.
 
-| Scale | Machine | Quixote | DuckDB 2.0.1 | DataFusion 55.0 |
+| Scale | Machine | Quixote (hand-written) | DuckDB 2.0.1 (SQL) | DataFusion 55.0 (SQL) |
 | --- | --- | ---: | ---: | ---: |
-| SF 1 | Linux workstation | **0.58 s** | 0.95 s | 1.23 s |
-| SF 1 | Apple M4 laptop | **0.40 s** | 0.61 s | 0.82 s |
-| SF 10 | Linux workstation | **4.63 s** | 7.74 s | 12.51 s |
-| SF 10 | Apple M4 laptop | **3.97 s** | 6.02 s | 9.58 s |
-| SF 100 | Linux workstation | **46.19 s** | 77.80 s | 155.68 s |
-| SF 100 | Apple M4 laptop | **42.70 s** | 63.56 s | 133.22 s |
+| SF 1 | Linux workstation | 0.58 s | 0.95 s | 1.23 s |
+| SF 1 | Apple M4 laptop | 0.40 s | 0.61 s | 0.82 s |
+| SF 10 | Linux workstation | 4.63 s | 7.74 s | 12.51 s |
+| SF 10 | Apple M4 laptop | 3.97 s | 6.02 s | 9.58 s |
+| SF 100 | Linux workstation | 46.19 s | 77.80 s | 155.68 s |
+| SF 100 | Apple M4 laptop | 42.70 s | 63.56 s | 133.22 s |
 
-Quixote runs plans we wrote by hand. DuckDB and DataFusion plan the SQL
-themselves, so this is not a like-for-like test of SQL engines. The
-[benchmarks page](https://quixote.sh/benchmarks/) explains how we measure and
-how to run the same comparison on your own machine.
+The [benchmarks page](https://quixote.sh/benchmarks/) covers the full caveats,
+measurement setup, and how to run the same comparison on your own machine.
 
 ## Quickstart
 
