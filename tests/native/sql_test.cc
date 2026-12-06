@@ -1174,10 +1174,96 @@ void ParquetSqlTests() {
   }
   CHECK(found_scan);
 
+  // Multi-row-group Parquet TopK and Sort must preserve exact source tie order
+  // across multiple worker contexts (including nulls, offsets, and filters).
+  auto rt4 = MakeTestRuntime({4, 2, 32 << 20});
+  Session s4(rt4, 16 << 20);
+  EnableParquetSql(s4);
+  const auto tmp_ties = std::filesystem::temp_directory_path() / "quixote_sql_parquet_ties_test.parquet";
+  std::filesystem::remove(tmp_ties);
+  {
+    std::vector<std::optional<int64_t>> row_ids, keys;
+    for (int64_t i = 0; i < 160; ++i) {
+      row_ids.push_back(i);
+      if (i % 7 == 0) keys.push_back(std::nullopt);
+      else keys.push_back((i * 13) % 5);  // heavy ties across all row groups
+    }
+    Table ref = TwoIntTable("id", "k", row_ids, keys);
+    s4.RegisterTable("ref_ties", ref);
+    WriteParquet(s4.Sql("SELECT id, k FROM ref_ties"), tmp_ties.string(),
+                 {.row_group_rows = 20, .page_rows = 10, .overwrite = true});
+    RegisterParquet(s4, "pq_ties", tmp_ties.string());
+
+    auto check_same = [&](const std::string& ref_sql, const std::string& pq_sql, bool expect_topk) {
+      auto expected = s4.Sql(ref_sql).Collect({.max_contexts = 1});
+      auto pq_stream = s4.Sql(pq_sql).Stream({.max_contexts = 4, .profile = true});
+      std::vector<Batch> batches;
+      while (auto b = pq_stream.Next()) batches.push_back(std::move(*b));
+      auto actual = Table::FromBatches(expected.schema(), std::move(batches));
+      CHECK(IntValues(actual, 0) == IntValues(expected, 0));
+      if (expected.schema().fields.size() > 1) CHECK(IntValues(actual, 1) == IntValues(expected, 1));
+      if (expect_topk) {
+        auto p = pq_stream.profile();
+        CHECK(p.has_value());
+        bool has_topk = false, has_sort = false;
+        for (const auto& op : p->operators) {
+          if (op.name == "TopK") has_topk = true;
+          if (op.name == "Sort") has_sort = true;
+        }
+        CHECK(has_topk);
+        CHECK(!has_sort);
+      }
+    };
+
+    check_same("SELECT id FROM ref_ties ORDER BY k DESC NULLS LAST LIMIT 15",
+               "SELECT id FROM pq_ties ORDER BY k DESC NULLS LAST LIMIT 15", true);
+    check_same("SELECT id FROM ref_ties ORDER BY k DESC NULLS FIRST LIMIT 15 OFFSET 5",
+               "SELECT id FROM pq_ties ORDER BY k DESC NULLS FIRST LIMIT 15 OFFSET 5", true);
+    check_same("SELECT id, k FROM ref_ties ORDER BY k ASC NULLS FIRST LIMIT 25",
+               "SELECT id, k FROM pq_ties ORDER BY k ASC NULLS FIRST LIMIT 25", true);
+    check_same("SELECT id, k FROM ref_ties WHERE id % 2 = 0 ORDER BY k DESC NULLS LAST LIMIT 12",
+               "SELECT id, k FROM pq_ties WHERE id % 2 = 0 ORDER BY k DESC NULLS LAST LIMIT 12", true);
+    check_same("SELECT id, k FROM ref_ties ORDER BY k DESC NULLS LAST",
+               "SELECT id, k FROM pq_ties ORDER BY k DESC NULLS LAST", false);
+  }
+  std::filesystem::remove(tmp_ties);
   std::filesystem::remove(tmp);
   std::filesystem::remove(tmp_rg);
 }
 #endif
+
+void TopKUnselectedSortKeyTests() {
+  auto rt = MakeTestRuntime({2, 1, 16 << 20});
+  Session s(rt, 4 << 20);
+  s.RegisterTable("items", TwoIntTable("id", "score", {1, 2, 3, 4, 5}, {30, 50, 50, 10, 40}));
+
+  auto check_topk = [&](const std::string& sql, const std::vector<std::optional<int64_t>>& expected) {
+    auto stream = s.Sql(sql).Stream({.profile = true});
+    std::vector<Batch> batches;
+    while (auto b = stream.Next()) batches.push_back(std::move(*b));
+    auto table = Table::FromBatches(Schema{{{"id", Type::Int64}}}, std::move(batches));
+    CHECK(IntValues(table, 0) == expected);
+    auto prof = stream.profile();
+    CHECK(prof.has_value());
+    bool has_topk = false, has_sort = false;
+    for (const auto& op : prof->operators) {
+      if (op.name == "TopK") has_topk = true;
+      if (op.name == "Sort") has_sort = true;
+    }
+    CHECK(has_topk);
+    CHECK(!has_sort);
+  };
+
+  check_topk("SELECT id FROM items ORDER BY score DESC LIMIT 3", {2, 3, 5});
+  check_topk("SELECT id FROM items ORDER BY score DESC LIMIT 2 OFFSET 1", {3, 5});
+  check_topk("SELECT id FROM items ORDER BY score * -1 LIMIT 2", {2, 3});
+
+  // LIMIT 0 with unselected sort key still returns empty table with right schema.
+  auto empty = s.Sql("SELECT id FROM items ORDER BY score DESC LIMIT 0").Collect();
+  CHECK(empty.num_rows() == 0);
+  CHECK(empty.schema().fields.size() == 1);
+  CHECK(empty.schema().fields[0].name == "id");
+}
 
 }  // namespace
 
@@ -1191,6 +1277,7 @@ int main() {
   FailedRegistrationTests();
   ReviewRegressionTests();
   ConstantFoldingAndDecimalLiteralTests();
+  TopKUnselectedSortKeyTests();
 #ifdef QUIXOTE_TEST_PARQUET
   ParquetSqlTests();
 #endif

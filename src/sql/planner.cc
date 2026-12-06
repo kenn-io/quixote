@@ -1465,15 +1465,15 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   Query q = rel.query.Select(std::move(proj_exprs));
   if (sel.distinct) q = q.Distinct();
   if (!sort_keys.empty()) q = q.Sort(std::move(sort_keys));
+  if (limit || offset > 0) {
+    const uint64_t lim = limit ? *limit : (std::numeric_limits<uint64_t>::max() - offset);
+    q = q.Limit(lim, offset);
+  }
   if (extra_sort_cols > 0) {
     std::vector<Expr> drop_extra;
     drop_extra.reserve(out_cols.size());
     for (const auto& c : out_cols) drop_extra.push_back(Col(c.physical));
     q = q.Select(std::move(drop_extra));
-  }
-  if (limit || offset > 0) {
-    const uint64_t lim = limit ? *limit : (std::numeric_limits<uint64_t>::max() - offset);
-    q = q.Limit(lim, offset);
   }
   return {std::move(q), std::move(out_cols)};
 }

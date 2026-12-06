@@ -67,23 +67,31 @@ struct OutputState {
     producer_blocked = true;
     return InvokeResult::OutputBlocked;
   }
-  void PushBatch(Batch value) {
+  void PushBatch(Batch value, uint64_t ordinal = 0) {
     buffered_rows += value.num_rows();
     if (!batch) {
       batch.emplace(std::move(value));
+      batch_ordinal = ordinal;
       return;
     }
-    if (extra.empty()) extra.resize(max_buffered > 1 ? max_buffered - 1 : 1);
+    if (extra.empty()) {
+      const auto cap = max_buffered > 1 ? max_buffered - 1 : 1;
+      extra.resize(cap);
+      extra_ordinals.resize(cap);
+    }
     const auto slot = (extra_head + extra_count) % extra.size();
     extra[slot].emplace(std::move(value));
+    extra_ordinals[slot] = ordinal;
     ++extra_count;
   }
-  std::optional<Batch> TakeBatch(bool* wake_producer = nullptr) {
+  std::optional<Batch> TakeBatch(bool* wake_producer = nullptr, uint64_t* ordinal = nullptr) {
     std::optional<Batch> first;
     first.swap(batch);
+    if (ordinal) *ordinal = batch_ordinal;
     if (first) buffered_rows = buffered_rows > first->num_rows() ? buffered_rows - first->num_rows() : 0;
     if (extra_count) {
       batch.swap(extra[extra_head]);
+      batch_ordinal = extra_ordinals[extra_head];
       extra_head = (extra_head + 1) % extra.size();
       --extra_count;
     }
@@ -94,7 +102,9 @@ struct OutputState {
   std::mutex mutex;
   std::condition_variable changed;
   std::optional<Batch> batch;
+  uint64_t batch_ordinal = 0;
   std::vector<std::optional<Batch>> extra;
+  std::vector<uint64_t> extra_ordinals;
   size_t extra_head = 0, extra_count = 0;
   std::atomic<bool> has_batch{false};
   size_t max_buffered = 1;
@@ -178,10 +188,12 @@ class OrderedBatches {
   bool empty() const { return count_ == 0; }
   bool full(std::size_t additional = 0) const { return count_ + additional >= slots_.size(); }
   std::optional<Batch>& DirectSlot(std::size_t context) { return slots_[context].batch; }
-  std::optional<Batch> Take() {
+  uint64_t& DirectOrdinal(std::size_t context) { return slots_[context].ordinal; }
+  std::optional<Batch> Take(uint64_t* ordinal = nullptr) {
     const auto front = Front();
     if (front == SIZE_MAX) return {};
     auto& slot = slots_[front];
+    if (ordinal) *ordinal = slot.ordinal;
     auto batch = std::move(slot.batch);
     if (ahead_) {
       if (ordered_) std::pop_heap(ahead_->order.begin(), ahead_->order.end(), Later);

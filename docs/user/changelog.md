@@ -10,6 +10,13 @@ published to PyPI.
 
 ## Unreleased
 
+- Multi-threaded Parquet scans feeding `ORDER BY` and `ORDER BY ... LIMIT` now
+  deliver batches out of order with source row ordinals instead of blocking
+  behind the earliest row group, preserving exact tie order while scaling
+  across worker threads.
+- SQL queries with `ORDER BY ... LIMIT` where the sort key is not in the
+  `SELECT` list now apply `LIMIT` before dropping the extra sort columns so
+  sort-and-limit fuses into a top-K stage instead of sorting every row.
 - SQL constant folding evaluates pure constant scalar expressions during
   binding so Parquet pruning and scan filters see literals directly, while
   deferring runtime errors until a row reaches the expression.

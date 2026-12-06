@@ -6,6 +6,7 @@
 #include "sort.h"
 #include "window.h"
 #include <atomic>
+#include <filesystem>
 #include <future>
 #include <latch>
 #include <thread>
@@ -397,7 +398,189 @@ void ShortQueryRunsDuringWindowReduction(bool ordered) {
   CHECK(delivered == rows);
 }
 
+void UnorderedOrdinalSortPreservesTies() {
+  using namespace quixote::detail;
+  auto runtime = MakeTestRuntime({2, 1, 32 << 20});
+  Session session(runtime, 16 << 20);
+  auto run = [&](const Schema& schema, std::shared_ptr<BoundPlan> plan,
+                 const std::vector<std::pair<uint64_t, Batch>>& batches) {
+    auto channel = std::make_shared<OutputState>();
+    channel->ordered_output = false;
+    channel->internal_sink = true;
+    channel->max_buffered = batches.size() + 1;
+    for (const auto& [ordinal, batch] : batches) channel->PushBatch(batch, ordinal);
+    channel->finished = true;
+    auto output = std::make_shared<OutputState>();
+    auto invoke = MakeSortPipeline(std::make_shared<Input>(schema, channel), plan, output, true);
+    auto query = RuntimeAccess::Start(session, [invoke = std::move(invoke), output](QueryState& state, size_t index) {
+      const auto result = invoke(state, index);
+      return output->table ? InvokeResult::Finished : result;
+    });
+    query->Wait();
+    CHECK(output->table.has_value());
+    return *output->table;
+  };
+
+  // 1. Heap-mode TopK: single key (fast scalar path) with value ties and NULL ties.
+  // Push higher-ordinal batch BEFORE lower-ordinal batch; lower-ordinal rows must win ties.
+  {
+    const Schema schema{{{"k", Type::Int64, true, {}}, {"id", Type::Int64, false, {}}}, {}};
+    std::vector<std::pair<uint64_t, Batch>> batches{
+        {100, FixtureBatch(schema, {{10, {}, 10, 5}, {100, 101, 102, 103}})},
+        {0,   FixtureBatch(schema, {{10, {}, 10, 5}, {0, 1, 2, 3}})},
+        {50,  FixtureBatch(schema, {{10, {}, 10, 5}, {50, 51, 52, 53}})},
+    };
+    auto top_desc = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"k", true, false}}));
+    top_desc->row_limit = 4;
+    CHECK(Values(run(schema, top_desc, batches), 1) == (std::vector<Cell>{0, 2, 50, 52}));
+
+    auto top_nulls_first = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"k", true, true}}));
+    top_nulls_first->row_limit = 4;
+    CHECK(Values(run(schema, top_nulls_first, batches), 1) == (std::vector<Cell>{1, 51, 101, 0}));
+
+    auto top_offset = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"k", true, true}}));
+    top_offset->row_limit = 5;
+    top_offset->row_offset = 2;
+    CHECK(Values(run(schema, top_offset, batches), 1) == (std::vector<Cell>{101, 0, 2}));
+  }
+
+  // 2. Heap-mode TopK: multi-key (general Before path) with ties across out-of-order batches.
+  {
+    const Schema schema{{{"k1", Type::Int64, true, {}}, {"k2", Type::Int64, true, {}}, {"id", Type::Int64, false, {}}}, {}};
+    std::vector<std::pair<uint64_t, Batch>> batches{
+        {20, FixtureBatch(schema, {{1, 1}, {2, 2}, {20, 21}})},
+        {0,  FixtureBatch(schema, {{1, 1}, {2, 2}, {0, 1}})},
+        {10, FixtureBatch(schema, {{1, 1}, {2, 2}, {10, 11}})},
+    };
+    auto top = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"k1"}, {"k2"}}));
+    top->row_limit = 4;
+    CHECK(Values(run(schema, top, batches), 2) == (std::vector<Cell>{0, 1, 10, 11}));
+  }
+
+  // 3. Dynamic heap promotion (limit > RowOrder::run_rows = 2048): exercises buffered_ordinals_.
+  {
+    const Schema schema{{{"k", Type::Int64, false, {}}, {"id", Type::Int64, false, {}}}, {}};
+    std::vector<std::pair<uint64_t, Batch>> batches;
+    for (int b = 4; b >= 0; --b) {
+      std::vector<Cell> ks(1000, Cell{7}), ids;
+      ids.reserve(1000);
+      for (int i = 0; i < 1000; ++i) ids.push_back(b * 1000 + i);
+      batches.emplace_back(static_cast<uint64_t>(b * 1000), FixtureBatch(schema, {ks, ids}));
+    }
+    auto top = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"k"}}));
+    top->row_limit = 2050;
+    auto table = run(schema, top, batches);
+    auto ids = Values(table, 1);
+    CHECK(ids.size() == 2050);
+    for (size_t i = 0; i < ids.size(); ++i) CHECK(ids[i] == Cell{static_cast<int64_t>(i)});
+  }
+
+  // 4. Full in-memory Sort: SortRanks (low-cardinality 2-key, >= 2048 rows) with reversed batches.
+  {
+    const Schema schema{{{"k1", Type::Int64, false, {}}, {"k2", Type::Int64, false, {}}, {"id", Type::Int64, false, {}}}, {}};
+    std::vector<std::pair<uint64_t, Batch>> batches;
+    for (int b = 2; b >= 0; --b) {
+      std::vector<Cell> k1s, k2s, ids;
+      for (int i = 0; i < 1000; ++i) {
+        const int64_t id = b * 1000 + i;
+        k1s.push_back(id % 3);
+        k2s.push_back(id % 2);
+        ids.push_back(id);
+      }
+      batches.emplace_back(static_cast<uint64_t>(b * 1000), FixtureBatch(schema, {k1s, k2s, ids}));
+    }
+    auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"k1"}, {"k2"}}));
+    auto table = run(schema, plan, batches);
+    auto k1 = Values(table, 0), k2 = Values(table, 1), id = Values(table, 2);
+    CHECK(id.size() == 3000);
+    for (size_t i = 1; i < id.size(); ++i) {
+      if (k1[i] == k1[i - 1] && k2[i] == k2[i - 1]) {
+        CHECK(*id[i - 1] < *id[i]);
+      }
+    }
+  }
+}
+
+void UnorderedOrdinalSpillSortPreservesTies() {
+  using namespace quixote::detail;
+  const auto spill_dir = std::filesystem::temp_directory_path() / "quixote_sort_ordinal_spill_test";
+  std::filesystem::remove_all(spill_dir);
+  std::filesystem::create_directories(spill_dir);
+  {
+    auto runtime = MakeTestRuntime({2, 1, 4 << 20, spill_dir});
+    // Small budget forces multiple runs to spill to disk.
+    Session session(runtime, 256 << 10);
+    const Schema schema{{{"k", Type::Int64, false, {}}, {"id", Type::Int64, false, {}}}, {}};
+
+    auto make_batches = [&] {
+      std::vector<std::pair<uint64_t, Batch>> batches;
+      // Push 6 batches of 2000 rows in reverse ordinal order.
+      for (int b = 5; b >= 0; --b) {
+        std::vector<Cell> ks, ids;
+        ks.reserve(2000);
+        ids.reserve(2000);
+        for (int i = 0; i < 2000; ++i) {
+          const int64_t id = b * 2000 + i;
+          ks.push_back(id % 4);
+          ids.push_back(id);
+        }
+        batches.emplace_back(static_cast<uint64_t>(b * 2000), FixtureBatch(schema, {ks, ids}));
+      }
+      return batches;
+    };
+
+    auto run_spill = [&](Session& run_session, std::optional<uint64_t> limit) {
+      auto batches = make_batches();
+      auto channel = std::make_shared<OutputState>();
+      channel->ordered_output = false;
+      channel->internal_sink = true;
+      channel->max_buffered = batches.size() + 1;
+      for (const auto& [ordinal, batch] : batches) channel->PushBatch(batch, ordinal);
+      channel->finished = true;
+      auto output = std::make_shared<OutputState>();
+      auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"k"}}));
+      plan->row_limit = limit;
+      auto invoke = MakeSortPipeline(std::make_shared<Input>(schema, channel), plan, output, true);
+      auto query = RuntimeAccess::Start(run_session, [invoke = std::move(invoke), output](QueryState& state, size_t index) {
+        const auto result = invoke(state, index);
+        return output->table ? InvokeResult::Finished : result;
+      });
+      query->Wait();
+      CHECK(output->table.has_value());
+      return *output->table;
+    };
+
+    // Full spilled sort: ties within each key bucket must appear in strictly ascending id order.
+    auto full = run_spill(session, std::nullopt);
+    CHECK(runtime->stats().total_spilled_bytes > 0);
+    auto fk = Values(full, 0), fid = Values(full, 1);
+    CHECK(fid.size() == 12000);
+    for (size_t i = 0; i < fid.size(); ++i) {
+      const int64_t bucket = static_cast<int64_t>(i / 3000);
+      const int64_t within = static_cast<int64_t>(i % 3000);
+      CHECK(fk[i] == Cell{bucket});
+      CHECK(fid[i] == Cell{within * 4 + bucket});
+    }
+
+    // Spilled TopK (heap mode, limit = 1000 under tight budget): ties must still
+    // come from the earliest source ordinals across spilled runs.
+    Session tight_session(runtime, 96 << 10);
+    const auto spilled_before_top = runtime->stats().total_spilled_bytes;
+    auto top = run_spill(tight_session, 1000);
+    CHECK(runtime->stats().total_spilled_bytes > spilled_before_top);
+    auto tk = Values(top, 0), tid = Values(top, 1);
+    CHECK(tid.size() == 1000);
+    for (size_t i = 0; i < tid.size(); ++i) {
+      CHECK(tk[i] == Cell{0});
+      CHECK(tid[i] == Cell{static_cast<int64_t>(i * 4)});
+    }
+  }
+  std::filesystem::remove_all(spill_dir);
+}
+
 int main() {
+  UnorderedOrdinalSortPreservesTies();
+  UnorderedOrdinalSpillSortPreservesTies();
   ShortQueryRunsDuringWindowReduction(false);
   ShortQueryRunsDuringWindowReduction(true);
   WindowPeersAcrossBatches();

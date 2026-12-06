@@ -1043,7 +1043,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (output_->Full()) return output_->BlockProducer();
       ProfileScope publish(output_->op);
       output_->CountOutput(pending->num_rows());
-      output_->PushBatch(std::move(*pending));
+      output_->PushBatch(std::move(*pending), ordered_.DirectOrdinal(index));
       pending.reset();
       output_->Notify();
       return InvokeResult::Ready;
@@ -1147,10 +1147,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (output_->failed) return InvokeResult::Cancelled;
     if (output_->Full()) {
       pending = std::move(result);
+      ordered_.DirectOrdinal(index) = next.ordinal;
       return output_->BlockProducer();
     }
     output_->CountOutput(result.num_rows());
-    output_->PushBatch(std::move(result));
+    output_->PushBatch(std::move(result), next.ordinal);
     output_->Notify();
     return InvokeResult::Ready;
   }
@@ -1327,7 +1328,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       const bool quota_met = plan_->row_limit && emitted_rows_ == *plan_->row_limit;
       if (output_->failed || (output_->Full() && !quota_met)) return drained;
       ProfileScope publish(output_->op);
-      auto batch = ordered_.Take();
+      uint64_t ordinal = 0;
+      auto batch = ordered_.Take(&ordinal);
       drained = true;
       if (!batch || quota_met) continue;
       if (plan_->row_limit) {
@@ -1357,7 +1359,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       output_->CountOutput(batch->num_rows());
       if (collect_) collected_.push_back(std::move(*batch));
       else {
-        output_->PushBatch(std::move(*batch));
+        output_->PushBatch(std::move(*batch), ordinal);
         output_->Notify();
       }
     }
@@ -2756,10 +2758,20 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     }
     const bool last = *it == plan;
     auto destination = last ? output : Channel(output->profiler);
-    if (!last) destination->ordered_output = stage_order[std::distance(it, plans.rend()) - 1];
+    if (!last) {
+      destination->ordered_output = stage_order[std::distance(it, plans.rend()) - 1];
+      // A multi-context scan feeding a sort or top-K directly can deliver
+      // batches out of order; each batch carries its source row ordinal so
+      // tie-breaking still matches source order without head-of-line blocking.
+      if (contexts > 1 && input->scan && !stage->aggregate && !stage->window && !stage->single_row &&
+          stage->order.empty() && !stage->row_limit && stage->distinct == BoundPlan::Distinct::None &&
+          next != plans.rend() && !(*next)->order.empty() && (*next)->distinct != BoundPlan::Distinct::Mark) {
+        destination->ordered_output = false;
+      }
+    }
     if (input->channel) {
       input->channel->consumer = stages.size();
-      if (!stage->window && !stage->single_row && stage->order.empty() && stage->distinct != BoundPlan::Distinct::Mark &&
+      if (!stage->window && !stage->single_row && stage->distinct != BoundPlan::Distinct::Mark &&
           contexts > 1 && limit / contexts >= (64U << 20)) {
         input->channel->max_buffered = std::min<size_t>(contexts, 32);
         input->channel->max_buffered_rows = std::min<size_t>(contexts, 8) * 32768;
