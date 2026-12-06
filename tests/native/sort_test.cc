@@ -725,8 +725,382 @@ void ParallelTopKTests() {
   CHECK(runtime->stats().working_live_bytes == 0);
 }
 
+void ParallelTopKWideRowBudgetTests() {
+  using namespace quixote::detail;
+
+  const Schema str_schema{
+      {{"k", Type::Int64, false, {}}, {"payload", Type::Utf8, false, {}}}, {}};
+
+  auto make_borrowed_string_batch = [&](int64_t base_key, size_t rows, size_t str_bytes) {
+    auto ledger = std::make_shared<MemoryLedger>();
+    auto budget = std::make_shared<QueryBudget>(ledger, 1 << 20);
+    auto keys = std::make_shared<std::vector<std::byte>>(rows * sizeof(int64_t));
+    auto offsets = std::make_shared<std::vector<std::byte>>((rows + 1) * sizeof(int32_t));
+    auto chars = std::make_shared<std::vector<std::byte>>(rows * str_bytes);
+    int32_t off = 0;
+    std::memcpy(offsets->data(), &off, sizeof(off));
+    for (size_t r = 0; r < rows; ++r) {
+      const int64_t key = base_key + static_cast<int64_t>(r);
+      std::memcpy(keys->data() + r * sizeof(int64_t), &key, sizeof(key));
+      const auto fill = static_cast<std::byte>('A' + static_cast<unsigned>(key % 26));
+      std::memset(chars->data() + r * str_bytes, std::to_integer<int>(fill), str_bytes);
+      // Stamp the exact key in the first 8 bytes so payload fidelity is verifiable.
+      if (str_bytes >= sizeof(key)) std::memcpy(chars->data() + r * str_bytes, &key, sizeof(key));
+      off += static_cast<int32_t>(str_bytes);
+      std::memcpy(offsets->data() + (r + 1) * sizeof(int32_t), &off, sizeof(off));
+    }
+    std::vector<Column> cols{
+        Column(Buffer::Import(ledger, keys, *keys)),
+        Column(Buffer::Import(ledger, chars, *chars), {}, 0, 0,
+               Buffer::Import(ledger, offsets, *offsets), 4),
+    };
+    return MakeBatch(budget, str_schema, rows, cols);
+  };
+
+  auto make_charged_string_batch = [&](const std::shared_ptr<QueryBudget>& budget,
+                                       const std::vector<int64_t>& keys_in, size_t str_bytes) {
+    const size_t rows = keys_in.size();
+    auto keys = MutableBuffer::Allocate(budget, rows * sizeof(int64_t));
+    auto offsets = MutableBuffer::Allocate(budget, (rows + 1) * sizeof(int32_t));
+    auto chars = MutableBuffer::Allocate(budget, rows * str_bytes);
+    int32_t off = 0;
+    std::memcpy(offsets.data(), &off, sizeof(off));
+    for (size_t r = 0; r < rows; ++r) {
+      const int64_t key = keys_in[r];
+      std::memcpy(keys.data() + r * sizeof(int64_t), &key, sizeof(key));
+      const auto fill = static_cast<std::byte>('a' + static_cast<unsigned>(key % 26));
+      std::memset(chars.data() + r * str_bytes, std::to_integer<int>(fill), str_bytes);
+      if (str_bytes >= sizeof(key)) std::memcpy(chars.data() + r * str_bytes, &key, sizeof(key));
+      off += static_cast<int32_t>(str_bytes);
+      std::memcpy(offsets.data() + (r + 1) * sizeof(int32_t), &off, sizeof(off));
+    }
+    std::vector<Column> cols{
+        Column(std::move(keys).Freeze()),
+        Column(std::move(chars).Freeze(), {}, 0, 0, std::move(offsets).Freeze(), 4),
+    };
+    return MakeBatch(budget, str_schema, rows, cols);
+  };
+
+  auto check_string_results = [&](const Table& table, const std::vector<int64_t>& expected_keys,
+                                  size_t expected_len) {
+    CHECK(table.num_rows() == expected_keys.size());
+    auto got_keys = Values(table, 0);
+    CHECK(got_keys.size() == expected_keys.size());
+    size_t idx = 0;
+    for (const auto& batch : table.batches()) {
+      const auto& col = Columns(batch)[1];
+      const auto* offs = reinterpret_cast<const int32_t*>(col.offsets.data());
+      for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+        CHECK(got_keys[idx] == Cell{expected_keys[idx]});
+        const auto start = offs[col.offset + r];
+        const auto end = offs[col.offset + r + 1];
+        CHECK(static_cast<size_t>(end - start) == expected_len);
+        int64_t stamped = 0;
+        std::memcpy(&stamped, col.values.data() + start, sizeof(stamped));
+        CHECK(stamped == expected_keys[idx]);
+        ++idx;
+      }
+    }
+  };
+
+  // 1. Large externally owned (borrowed) strings: 40 batches x 2 rows x 1 MiB
+  //    (80 MiB borrowed input, top-10 result = 10 MiB) under an 18 MiB budget.
+  //    Must succeed for both spill_disabled (retaining borrowed refs in
+  //    ParallelTopKState) and spill_enabled (preserving serial spillable path).
+  {
+    constexpr size_t kStrBytes = 1U << 20;
+    constexpr size_t kBatches = 40;
+    constexpr size_t kLimit = 10;
+    std::vector<Batch> borrowed_batches;
+    borrowed_batches.reserve(kBatches);
+    for (size_t b = 0; b < kBatches; ++b) {
+      borrowed_batches.push_back(make_borrowed_string_batch(static_cast<int64_t>(b * 2), 2, kStrBytes));
+    }
+    std::vector<int64_t> expected_desc;
+    for (size_t i = 0; i < kLimit; ++i) expected_desc.push_back(static_cast<int64_t>(kBatches * 2 - 1 - i));
+
+    const auto spill_dir = MakeTestDirectory("quixote-parallel-topk-borrowed-spill");
+    for (bool with_spill : {false, true}) {
+      auto runtime = with_spill
+          ? MakeTestRuntime({4, 1, 32 << 20, spill_dir})
+          : MakeTestRuntime({4, 1, 32 << 20});
+      Session session(runtime, 18 << 20);
+      for (bool collect : {true, false}) {
+        auto channel = std::make_shared<OutputState>();
+        channel->ordered_output = true;
+        channel->internal_sink = true;
+        channel->max_buffered = kBatches + 1;
+        for (size_t b = 0; b < kBatches; ++b) channel->PushBatch(borrowed_batches[b], b * 2);
+        channel->finished = true;
+        channel->Notify();
+        auto output = std::make_shared<OutputState>();
+        auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(str_schema), {{"k", true, false}}));
+        plan->row_limit = kLimit;
+        auto invoke = MakeSortPipeline(std::make_shared<Input>(str_schema, channel), plan, output, collect, 4);
+        std::vector<Batch> streamed;
+        std::mutex out_mutex;
+        auto query = RuntimeAccess::Start(session,
+            [invoke = std::move(invoke), output, collect, &streamed, &out_mutex](QueryState& state, size_t index) {
+              const auto res = invoke(state, index);
+              if (collect) {
+                bool ready = false;
+                {
+                  std::lock_guard lock(output->mutex);
+                  ready = output->table.has_value();
+                }
+                if (ready) {
+                  if (index == 0) state.Wake();
+                  return InvokeResult::Finished;
+                }
+                return res;
+              }
+              if (index == 0) {
+                std::optional<Batch> taken;
+                {
+                  std::lock_guard lock(output->mutex);
+                  taken.swap(output->batch);
+                }
+                if (taken) {
+                  std::lock_guard slock(out_mutex);
+                  streamed.push_back(std::move(*taken));
+                  state.Wake();
+                }
+              }
+              {
+                std::lock_guard lock(output->mutex);
+                if (!output->batch && output->finished) {
+                  if (index == 0) state.Wake();
+                  return InvokeResult::Finished;
+                }
+              }
+              return res;
+            }, std::nullopt, {}, 4);
+        query->Wait();
+        auto table = collect ? *output->table : Table::FromBatches(str_schema, std::move(streamed));
+        check_string_results(table, expected_desc, kStrBytes);
+      }
+      CHECK(runtime->stats().working_live_bytes == 0);
+    }
+    std::filesystem::remove_all(spill_dir);
+  }
+
+  // 2. Repeated compaction of wide budget-charged rows whose final K rows fit
+  //    the budget: 40 batches x 4 rows x 256 KiB (40 MiB total input, top-8
+  //    result = 2 MiB) under a 6 MiB budget with 4 contexts. Every batch
+  //    contributes a new winner so local heaps repeatedly compact and fold.
+  {
+    constexpr size_t kStrBytes = 256U << 10;
+    constexpr size_t kBatches = 40;
+    constexpr size_t kLimit = 8;
+    auto runtime = MakeTestRuntime({4, 1, 16 << 20});
+    Session session(runtime, 6 << 20);
+    auto channel = std::make_shared<OutputState>();
+    channel->ordered_output = true;
+    channel->internal_sink = true;
+    channel->max_buffered = 1;
+    auto output = std::make_shared<OutputState>();
+    auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(str_schema), {{"k", true, false}}));
+    plan->row_limit = kLimit;
+    auto invoke = MakeSortPipeline(std::make_shared<Input>(str_schema, channel), plan, output, true, 4);
+    std::atomic<size_t> produced{0};
+    auto query = RuntimeAccess::Start(session,
+        [invoke = std::move(invoke), channel, output, &produced, &make_charged_string_batch](
+            QueryState& state, size_t index) {
+          if (index == 0) {
+            bool can_push = false;
+            {
+              std::lock_guard lock(channel->mutex);
+              can_push = !channel->finished && !channel->Full();
+            }
+            if (can_push) {
+              const size_t b = produced.load(std::memory_order_relaxed);
+              if (b < kBatches) {
+                const int64_t win = static_cast<int64_t>(1000 + b);
+                auto batch = make_charged_string_batch(
+                    state.budget(), {win, 1, 2, 3}, kStrBytes);
+                produced.store(b + 1, std::memory_order_relaxed);
+                {
+                  std::lock_guard lock(channel->mutex);
+                  channel->PushBatch(std::move(batch), b * 4);
+                  if (b + 1 == kBatches) channel->finished = true;
+                }
+                channel->Notify();
+                state.Wake();
+              }
+            }
+          }
+          const auto res = invoke(state, index);
+          bool ready = false;
+          {
+            std::lock_guard lock(output->mutex);
+            ready = output->table.has_value();
+          }
+          if (ready) {
+            if (index == 0) state.Wake();
+            return InvokeResult::Finished;
+          }
+          return res;
+        }, std::nullopt, {}, 4);
+    query->Wait();
+    CHECK(output->table.has_value());
+    std::vector<int64_t> expected;
+    for (size_t i = 0; i < kLimit; ++i) expected.push_back(static_cast<int64_t>(1000 + kBatches - 1 - i));
+    check_string_results(*output->table, expected, kStrBytes);
+    output->table.reset();
+    CHECK(runtime->stats().working_live_bytes == 0);
+  }
+
+  // 2b. Wide budget-charged rows with spilling enabled and collect=true under
+  //     an 18 MiB budget (>= 16 MiB) with 4 contexts: MakeSortPipeline must
+  //     preserve spill-capable serial SortState so wide inputs spill instead
+  //     of failing with ResourceLimit.
+  {
+    const auto spill_dir = MakeTestDirectory("quixote-parallel-topk-wide-charged-spill");
+    {
+      constexpr size_t kStrBytes = 1U << 20;
+      constexpr size_t kBatches = 20;
+      constexpr size_t kLimit = 8;
+      auto runtime = MakeTestRuntime({4, 1, 32 << 20, spill_dir});
+      Session session(runtime, 18 << 20);
+      auto channel = std::make_shared<OutputState>();
+      channel->ordered_output = true;
+      channel->internal_sink = true;
+      channel->max_buffered = 1;
+      auto output = std::make_shared<OutputState>();
+      auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(str_schema), {{"k", true, false}}));
+      plan->row_limit = kLimit;
+      auto invoke = MakeSortPipeline(std::make_shared<Input>(str_schema, channel), plan, output, true, 4);
+      std::atomic<size_t> produced{0};
+      auto query = RuntimeAccess::Start(session,
+          [invoke = std::move(invoke), channel, output, &produced, &make_charged_string_batch](
+              QueryState& state, size_t index) {
+            if (index == 0) {
+              bool can_push = false;
+              {
+                std::lock_guard lock(channel->mutex);
+                can_push = !channel->finished && !channel->Full();
+              }
+              if (can_push) {
+                const size_t b = produced.load(std::memory_order_relaxed);
+                if (b < kBatches) {
+                  const int64_t win = static_cast<int64_t>(2000 + b);
+                  auto batch = make_charged_string_batch(
+                      state.budget(), {win, 1, 2, 3}, kStrBytes);
+                  produced.store(b + 1, std::memory_order_relaxed);
+                  {
+                    std::lock_guard lock(channel->mutex);
+                    channel->PushBatch(std::move(batch), b * 4);
+                    if (b + 1 == kBatches) channel->finished = true;
+                  }
+                  channel->Notify();
+                  state.Wake();
+                }
+              }
+            }
+            const auto res = invoke(state, index);
+            bool ready = false;
+            {
+              std::lock_guard lock(output->mutex);
+              ready = output->table.has_value();
+            }
+            if (ready) {
+              if (index == 0) state.Wake();
+              return InvokeResult::Finished;
+            }
+            return res;
+          }, std::nullopt, {}, 4);
+      query->Wait();
+      CHECK(output->table.has_value());
+      CHECK(runtime->stats().total_spilled_bytes > 0);
+      std::vector<int64_t> expected;
+      for (size_t i = 0; i < kLimit; ++i) expected.push_back(static_cast<int64_t>(2000 + kBatches - 1 - i));
+      check_string_results(*output->table, expected, kStrBytes);
+      output->table.reset();
+      CHECK(runtime->stats().working_live_bytes == 0);
+    }
+    std::filesystem::remove_all(spill_dir);
+  }
+
+  // 3. Wide fixed-width schema (64 Int64 columns, ~576 B/row) with K = 1000
+  //    (~576 KiB final result) under a 4 MiB budget with 8 contexts: MakeSortPipeline
+  //    must account for actual schema row width instead of a fixed 128 B/row guess.
+  {
+    Schema wide_schema;
+    for (int c = 0; c < 64; ++c) wide_schema.fields.push_back({"c" + std::to_string(c), Type::Int64, true, {}});
+    auto runtime = MakeTestRuntime({8, 1, 16 << 20});
+    Session session(runtime, 4 << 20);
+    auto channel = std::make_shared<OutputState>();
+    channel->ordered_output = true;
+    channel->internal_sink = true;
+    channel->max_buffered = 2;
+    auto output = std::make_shared<OutputState>();
+    auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(wide_schema), {{"c0", true, false}}));
+    plan->row_limit = 1000;
+    auto invoke = MakeSortPipeline(std::make_shared<Input>(wide_schema, channel), plan, output, true, 8);
+    constexpr size_t kBatches = 16;
+    constexpr size_t kRows = 250;
+    std::atomic<size_t> produced{0};
+    auto query = RuntimeAccess::Start(session,
+        [invoke = std::move(invoke), channel, output, &wide_schema, &produced](QueryState& state, size_t index) {
+          if (index == 0) {
+            bool can_push = false;
+            {
+              std::lock_guard lock(channel->mutex);
+              can_push = !channel->finished && !channel->Full();
+            }
+            if (can_push) {
+              const size_t b = produced.load(std::memory_order_relaxed);
+              if (b < kBatches) {
+                std::vector<Column> cols;
+                cols.reserve(64);
+                for (int c = 0; c < 64; ++c) {
+                  auto buf = MutableBuffer::Allocate(state.budget(), kRows * sizeof(int64_t));
+                  for (size_t r = 0; r < kRows; ++r) {
+                    const int64_t v = static_cast<int64_t>(b * kRows + r) + c;
+                    std::memcpy(buf.data() + r * sizeof(int64_t), &v, sizeof(v));
+                  }
+                  cols.emplace_back(std::move(buf).Freeze());
+                }
+                auto batch = MakeBatch(state.budget(), wide_schema, kRows, cols);
+                produced.store(b + 1, std::memory_order_relaxed);
+                {
+                  std::lock_guard lock(channel->mutex);
+                  channel->PushBatch(std::move(batch), b * kRows);
+                  if (b + 1 == kBatches) channel->finished = true;
+                }
+                channel->Notify();
+                state.Wake();
+              }
+            }
+          }
+          const auto res = invoke(state, index);
+          bool ready = false;
+          {
+            std::lock_guard lock(output->mutex);
+            ready = output->table.has_value();
+          }
+          if (ready) {
+            if (index == 0) state.Wake();
+            return InvokeResult::Finished;
+          }
+          return res;
+        }, std::nullopt, {}, 8);
+    query->Wait();
+    CHECK(output->table.has_value());
+    auto c0 = Values(*output->table, 0);
+    auto c63 = Values(*output->table, 63);
+    CHECK(c0.size() == 1000);
+    CHECK(c0.front() == Cell{static_cast<int64_t>(kBatches * kRows - 1)});
+    CHECK(c0.back() == Cell{static_cast<int64_t>(kBatches * kRows - 1000)});
+    CHECK(c63.front() == Cell{static_cast<int64_t>(kBatches * kRows - 1 + 63)});
+    output->table.reset();
+    CHECK(runtime->stats().working_live_bytes == 0);
+  }
+}
+
 int main() {
   ParallelTopKTests();
+  ParallelTopKWideRowBudgetTests();
   UnorderedOrdinalSortPreservesTies();
   UnorderedOrdinalSpillSortPreservesTies();
   ShortQueryRunsDuringWindowReduction(false);
