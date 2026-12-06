@@ -55,13 +55,13 @@ answer checked against reference results (`other_cpu <= 0.24%`).
 
 | Cores | Quixote (plans) | DuckDB 2.0.1 (SQL) | Acero 26.0.0 (plans) | DataFusion 55.0.0 (SQL) |
 | ---: | ---: | ---: | ---: | ---: |
-| 64 | 12.88 s | 30.15 s | 100.32 s | 52.11 s |
-| 32 | 17.41 s | 37.69 s | 106.18 s | 57.26 s |
-| 16 | 28.33 s | 58.30 s | 131.85 s | 91.49 s |
-| 8 | 50.61 s | 98.98 s | 189.47 s | 160.86 s |
-| 4 | 97.82 s | 179.84 s | 300.14 s | 283.60 s |
-| 2 | 192.80 s | 343.63 s | 535.96 s | timed out (90 min) |
-| 1 | 383.29 s | 648.16 s | 1,015.55 s | not run |
+| 64 | 12.52 s | 30.15 s | 100.32 s | 52.11 s |
+| 32 | 16.78 s | 37.69 s | 106.18 s | 57.26 s |
+| 16 | 28.57 s | 58.30 s | 131.85 s | 91.49 s |
+| 8 | 50.35 s | 98.98 s | 189.47 s | 160.86 s |
+| 4 | 97.80 s | 179.84 s | 300.14 s | 283.60 s |
+| 2 | 192.31 s | 343.63 s | 535.96 s | timed out (90 min) |
+| 1 | 382.69 s | 648.16 s | 1,015.55 s | not run |
 
 The [benchmarks page](https://quixote.sh/benchmarks/) covers the full caveats,
 64-core per-query times, 8-thread Linux workstation and Apple M4 laptop numbers

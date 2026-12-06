@@ -51,21 +51,22 @@ a target as we build out Quixote's SQL optimizer.
 
 Total median time for all 22 TPC-H queries at SF 100 (23 GiB of Zstd Parquet),
 pinned to 1 through 64 physical cores on one socket of a dual AMD EPYC 7763
-server (`2026-12-05-755d70a`, other-process CPU at most 0.24% of benchmarked
-cores).
+server (Quixote `2026-12-06-6337f6b` on the same host and dataset hash as the
+`2026-12-05-755d70a` baseline for the other engines; other-process CPU at most
+0.24% of benchmarked cores).
 
 | Cores | Quixote (plans) | DuckDB 2.0.1 (SQL) | Acero 26.0.0 (plans) | DataFusion 55.0.0 (SQL) | Quixote peak memory |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 64 | 12.88 s | 30.15 s | 100.32 s | 52.11 s | 2,599 MiB |
-| 32 | 17.41 s | 37.69 s | 106.18 s | 57.26 s | 1,969 MiB |
-| 16 | 28.33 s | 58.30 s | 131.85 s | 91.49 s | 1,333 MiB |
-| 8 | 50.61 s | 98.98 s | 189.47 s | 160.86 s | 1,294 MiB |
-| 4 | 97.82 s | 179.84 s | 300.14 s | 283.60 s | 1,283 MiB |
-| 2 | 192.80 s | 343.63 s | 535.96 s | timed out (90 min) | 1,277 MiB |
-| 1 | 383.29 s | 648.16 s | 1,015.55 s | not run | 1,774 MiB |
+| 64 | 12.52 s | 30.15 s | 100.32 s | 52.11 s | 2,587 MiB |
+| 32 | 16.78 s | 37.69 s | 106.18 s | 57.26 s | 1,944 MiB |
+| 16 | 28.57 s | 58.30 s | 131.85 s | 91.49 s | 1,321 MiB |
+| 8 | 50.35 s | 98.98 s | 189.47 s | 160.86 s | 1,293 MiB |
+| 4 | 97.80 s | 179.84 s | 300.14 s | 283.60 s | 1,283 MiB |
+| 2 | 192.31 s | 343.63 s | 535.96 s | timed out (90 min) | 1,277 MiB |
+| 1 | 382.69 s | 648.16 s | 1,015.55 s | not run | 1,774 MiB |
 
-Quixote scales nearly linearly from 1 to 16 cores (13.5x on 16 cores) and
-reaches 29.8x on 64 cores (383.29 s down to 12.88 s). Scaling tapers past 32
+Quixote scales nearly linearly from 1 to 16 cores (13.4x on 16 cores) and
+reaches 30.6x on 64 cores (382.69 s down to 12.52 s). Scaling tapers past 32
 cores, with open bottlenecks tracked in
 [#120](https://github.com/kenn-io/quixote/issues/120) (Q13) and
 [#121](https://github.com/kenn-io/quixote/issues/121) (Q21). DataFusion timed
@@ -190,33 +191,34 @@ it.
 ## Per-query results at SF 100, 64 cores
 
 Median milliseconds per query on one socket of the dual AMD EPYC 7763 server
-(64 pinned physical cores, `2026-12-05-755d70a`). Quixote and Acero run
-hand-written plans; DuckDB and DataFusion plan unmodified SQL.
+(64 pinned physical cores; Quixote `2026-12-06-6337f6b`, baseline engines
+`2026-12-05-755d70a`). Quixote and Acero run hand-written plans; DuckDB and
+DataFusion plan unmodified SQL.
 
 | Query | Quixote (plans) | DuckDB 2.0.1 (SQL) | Acero 26.0.0 (plans) | DataFusion 55.0.0 (SQL) | Quixote peak MiB |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Q01 | 584.8 | 1,208.8 | 3,434.3 | 1,533.6 | 141.1 |
-| Q02 | 200.8 | 308.4 | 200.1 | 598.4 | 204.9 |
-| Q03 | 668.2 | 1,486.3 | 2,361.5 | 1,833.9 | 894.3 |
-| Q04 | 529.9 | 1,096.4 | 1,387.9 | 963.1 | 627.7 |
-| Q05 | 716.1 | 1,551.9 | 1,903.0 | 3,005.0 | 402.5 |
-| Q06 | 264.2 | 885.3 | 2,549.9 | 806.6 | 85.3 |
-| Q07 | 752.1 | 1,514.7 | 2,024.9 | 3,997.8 | 506.8 |
-| Q08 | 803.7 | 1,814.1 | 1,952.3 | 3,322.9 | 358.1 |
-| Q09 | 1,153.3 | 2,785.8 | 3,709.0 | 5,241.1 | 1,438.6 |
-| Q10 | 885.4 | 1,652.8 | 5,449.1 | 2,830.5 | 1,092.1 |
-| Q11 | 116.7 | 225.5 | 526.4 | 550.8 | 423.6 |
-| Q12 | 359.2 | 1,068.9 | 2,949.6 | 1,229.8 | 163.4 |
-| Q13 | 785.1 | 1,272.0 | 8,777.2 | 1,371.0 | 2,599.5 |
-| Q14 | 710.3 | 1,157.1 | 2,524.0 | 1,241.0 | 752.9 |
-| Q15 | 706.8 | 1,077.3 | 2,916.3 | 1,814.7 | 2,496.6 |
-| Q16 | 162.4 | 270.9 | 1,866.6 | 363.9 | 428.5 |
-| Q17 | 588.9 | 1,873.9 | 1,203.0 | 4,707.2 | 230.5 |
-| Q18 | 335.7 | 2,552.0 | 21,054.0 | 6,418.1 | 174.5 |
-| Q19 | 522.0 | 1,181.8 | 2,902.6 | 1,267.7 | 266.2 |
-| Q20 | 549.2 | 1,287.3 | 1,850.7 | 1,910.4 | 314.4 |
-| Q21 | 1,253.9 | 3,533.0 | 28,506.1 | 6,375.5 | 1,148.0 |
-| Q22 | 235.2 | 344.7 | 276.3 | 724.1 | 457.1 |
+| Q01 | 569.2 | 1,208.8 | 3,434.3 | 1,533.6 | 137.9 |
+| Q02 | 188.0 | 308.4 | 200.1 | 598.4 | 207.3 |
+| Q03 | 622.4 | 1,486.3 | 2,361.5 | 1,833.9 | 779.3 |
+| Q04 | 533.4 | 1,096.4 | 1,387.9 | 963.1 | 560.6 |
+| Q05 | 681.8 | 1,551.9 | 1,903.0 | 3,005.0 | 403.5 |
+| Q06 | 251.5 | 885.3 | 2,549.9 | 806.6 | 84.7 |
+| Q07 | 695.6 | 1,514.7 | 2,024.9 | 3,997.8 | 506.8 |
+| Q08 | 800.5 | 1,814.1 | 1,952.3 | 3,322.9 | 384.5 |
+| Q09 | 1,138.7 | 2,785.8 | 3,709.0 | 5,241.1 | 1,438.8 |
+| Q10 | 851.7 | 1,652.8 | 5,449.1 | 2,830.5 | 1,092.7 |
+| Q11 | 124.3 | 225.5 | 526.4 | 550.8 | 417.6 |
+| Q12 | 383.2 | 1,068.9 | 2,949.6 | 1,229.8 | 163.0 |
+| Q13 | 793.9 | 1,272.0 | 8,777.2 | 1,371.0 | 2,586.6 |
+| Q14 | 676.5 | 1,157.1 | 2,524.0 | 1,241.0 | 751.5 |
+| Q15 | 690.9 | 1,077.3 | 2,916.3 | 1,814.7 | 2,410.2 |
+| Q16 | 147.4 | 270.9 | 1,866.6 | 363.9 | 421.0 |
+| Q17 | 618.9 | 1,873.9 | 1,203.0 | 4,707.2 | 231.3 |
+| Q18 | 333.5 | 2,552.0 | 21,054.0 | 6,418.1 | 174.2 |
+| Q19 | 494.5 | 1,181.8 | 2,902.6 | 1,267.7 | 260.8 |
+| Q20 | 536.1 | 1,287.3 | 1,850.7 | 1,910.4 | 317.8 |
+| Q21 | 1,163.4 | 3,533.0 | 28,506.1 | 6,375.5 | 1,143.9 |
+| Q22 | 227.9 | 344.7 | 276.3 | 724.1 | 463.2 |
 
 ## Per-query results at SF 100, 8 threads (workstation and M4 laptop)
 
