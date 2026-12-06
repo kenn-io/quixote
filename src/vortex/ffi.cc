@@ -87,7 +87,7 @@ std::shared_ptr<const SessionHandle> SharedSession(std::span<const std::string> 
   // A fresh session also bounds the paths remembered here and the footers
   // Vortex caches for them; each retired session keeps about 90 KB.
   constexpr std::size_t max_paths = 4096;
-  if (!current || replaced || seen.size() + unseen > max_paths) {
+  if (!current || replaced || (unseen > 0 && seen.size() + unseen > max_paths)) {
     if (current) retired.push_back(std::move(current));
     current = std::make_shared<const SessionHandle>(NewSession());
     seen.clear();

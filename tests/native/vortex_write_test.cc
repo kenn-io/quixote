@@ -2,6 +2,7 @@
 // WriteVortex publishes a complete file or nothing, charges the batch in flight
 // to the writing query, and never lets a later scan see a replaced file's footer.
 #include "quixote/vortex.h"
+#include "vortex/file_sink.h"
 #include "vortex/publish.h"
 #include "vortex/write.h"
 #ifdef QUIXOTE_TEST_PARQUET
@@ -313,6 +314,45 @@ void StagingUsesOwnerOnlyDirectoryAndFile() {
   CHECK(S_ISREG(published_st.st_mode));
   CHECK((published_st.st_mode & 0777) == 0600);
   CHECK(OnlyFile(dir, "private.vortex"));
+
+  // Simulate another user renaming the staging directory aside in a shared
+  // parent and substituting a decoy directory before Vortex opens the sink:
+  // writing through the retained fd must leak nothing to the decoy and must
+  // still publish the real 0600 Vortex file.
+  const auto sub_target = dir.File("substituted.vortex");
+  std::filesystem::path moved_aside;
+  std::filesystem::path decoy_dir;
+  {
+    detail::vortex::TemporaryPath staged(sub_target, false);
+    for (const auto& entry : std::filesystem::directory_iterator(dir.path())) {
+      if (entry.path().filename().string().starts_with("substituted.vortex.quixote-")) {
+        decoy_dir = entry.path();
+      }
+    }
+    CHECK(!decoy_dir.empty());
+    moved_aside = dir.path() / "moved-aside";
+    std::filesystem::rename(decoy_dir, moved_aside);
+    std::filesystem::create_directory(decoy_dir);
+    const auto decoy_file = decoy_dir / "data.vortex";
+    { std::ofstream out(decoy_file); }
+    ::chmod(decoy_file.c_str(), 0644);
+
+    auto v_session = detail::vortex::SharedSession({});
+    auto table = Ids(session, 32).Collect();
+    detail::vortex::FileSink sink(*v_session, staged.path(), table.schema());
+    for (const auto& batch : table.batches()) sink.Push(batch);
+    sink.Close();
+    staged.Publish();
+
+    CHECK(std::filesystem::file_size(decoy_file) == 0);
+  }
+  struct stat sub_st{};
+  CHECK(::lstat(sub_target.c_str(), &sub_st) == 0);
+  CHECK(S_ISREG(sub_st.st_mode));
+  CHECK((sub_st.st_mode & 0777) == 0600);
+  CHECK(CountRows(ScanVortex(session, sub_target)) == 32);
+  std::filesystem::remove_all(moved_aside);
+  std::filesystem::remove_all(decoy_dir);
 }
 }  // namespace
 

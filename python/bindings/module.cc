@@ -195,6 +195,9 @@ bool VortexPaths(const std::vector<std::string>& paths) {
     if (std::filesystem::is_directory(path, ec)) {
       bool vortex = false;
       for (const auto& entry : std::filesystem::directory_iterator(path, ec)) {
+        std::error_code entry_ec;
+        const auto entry_st = std::filesystem::status(entry.path(), entry_ec);
+        if (entry_ec || !std::filesystem::is_regular_file(entry_st)) continue;
         if (entry.path().extension() == ".parquet") return false;
         vortex |= entry.path().extension() == ".vortex";
       }

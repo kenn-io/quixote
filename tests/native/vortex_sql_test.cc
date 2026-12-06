@@ -55,6 +55,12 @@ void RegisterVortexTable(Session& s, const TempDir& dir) {
   RegisterVortex(s, "t", folder.string());
   const auto rows = s.Sql("SELECT id FROM t WHERE id > 5 ORDER BY id").Collect();
   CHECK(Int64s(rows, 0) == (std::vector<Cell>{6, 20, 21, 22}));
+  // List overload must also expand directories of .vortex files.
+  const auto extra = dir.File("extra.vortex");
+  WriteVortex(Ids(s, 1, 99), extra);
+  RegisterVortex(s, "t_list", std::vector<std::string>{folder.string(), extra});
+  const auto list_rows = s.Sql("SELECT id FROM t_list ORDER BY id").Collect();
+  CHECK(Int64s(list_rows, 0) == (std::vector<Cell>{5, 6, 20, 21, 22, 99}));
 }
 
 void NotEnabledMessage(const std::shared_ptr<Runtime>& runtime, const TempDir& dir) {

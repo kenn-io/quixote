@@ -59,15 +59,15 @@ void MovedHandleFreesOnce() {
 }
 
 void RepeatedUnchangedPathsReuseSharedSession() {
-  // 2,049 unchanged paths exceed half of the 4,096 distinct-path cap: a second
-  // call with the same paths must reuse the session instead of counting them
-  // twice and retiring a fresh session on every scan.
+  // 4,097 unchanged paths exceed the 4,096 distinct-path cap: repeated calls
+  // with the same unchanged paths must still reuse the session instead of
+  // retiring a fresh session on every scan, while replacing a file invalidates it.
   const auto dir = std::filesystem::temp_directory_path() / "quixote-vortex-session-reuse";
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
   std::vector<std::string> paths;
-  paths.reserve(2049);
-  for (std::size_t i = 0; i < 2049; ++i) {
+  paths.reserve(4097);
+  for (std::size_t i = 0; i < 4097; ++i) {
     const auto p = (dir / ("f" + std::to_string(i) + ".vortex")).string();
     std::ofstream(p).put('x');
     paths.push_back(p);
@@ -77,6 +77,12 @@ void RepeatedUnchangedPathsReuseSharedSession() {
   auto third = SharedSession(paths);
   CHECK(first.get() == second.get());
   CHECK(first.get() == third.get());
+  // Replace one file: identity changes, so SharedSession must issue a fresh session.
+  std::ofstream(paths.front()) << "replaced";
+  auto after_replace = SharedSession(paths);
+  CHECK(after_replace.get() != first.get());
+  auto after_replace_repeat = SharedSession(paths);
+  CHECK(after_replace_repeat.get() == after_replace.get());
   std::filesystem::remove_all(dir);
 }
 }  // namespace

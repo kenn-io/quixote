@@ -35,27 +35,60 @@ TemporaryPath::TemporaryPath(const std::string& target, bool overwrite)
   std::string dir = target_ + ".quixote-XXXXXX";
   if (!::mkdtemp(dir.data())) Fail("create Vortex staging directory for", target_);
   stage_dir_ = std::move(dir);
+  auto cleanup_ctor = [&]() noexcept {
+    if (file_fd_ >= 0) ::close(std::exchange(file_fd_, -1));
+    if (dir_fd_ >= 0) {
+      ::unlinkat(dir_fd_, kStagedFileName, 0);
+      ::close(std::exchange(dir_fd_, -1));
+    }
+    if (!stage_dir_.empty()) {
+      ::rmdir(stage_dir_.c_str());
+      stage_dir_.clear();
+    }
+  };
   dir_fd_ = ::open(stage_dir_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
   if (dir_fd_ < 0) {
     const int err = errno;
-    ::rmdir(stage_dir_.c_str());
-    stage_dir_.clear();
+    cleanup_ctor();
     errno = err;
     Fail("open Vortex staging directory for", target_);
+  }
+  const uid_t euid = ::geteuid();
+  struct stat dir_st{};
+  if (::fstat(dir_fd_, &dir_st) != 0) {
+    const int err = errno;
+    cleanup_ctor();
+    errno = err;
+    Fail("inspect Vortex staging directory for", target_);
+  }
+  if (!S_ISDIR(dir_st.st_mode) || dir_st.st_uid != euid || (dir_st.st_mode & 0777) != 0700) {
+    cleanup_ctor();
+    throw EngineError(ErrorCode::IO, "Vortex staging directory permissions changed for '" + target_ + "'");
   }
   file_fd_ = ::openat(dir_fd_, kStagedFileName, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
   if (file_fd_ < 0) {
     const int err = errno;
-    ::close(std::exchange(dir_fd_, -1));
-    ::rmdir(stage_dir_.c_str());
-    stage_dir_.clear();
+    cleanup_ctor();
     errno = err;
     Fail("create Vortex temporary file for", target_);
   }
-#if defined(__linux__)
-  write_path_ = "/proc/self/fd/" + std::to_string(file_fd_);
+  struct stat file_st{};
+  if (::fstat(file_fd_, &file_st) != 0) {
+    const int err = errno;
+    cleanup_ctor();
+    errno = err;
+    Fail("inspect Vortex temporary file for", target_);
+  }
+  if (!S_ISREG(file_st.st_mode) || file_st.st_uid != euid || (file_st.st_mode & 0777) != 0600) {
+    cleanup_ctor();
+    throw EngineError(ErrorCode::IO, "Vortex temporary file permissions changed for '" + target_ + "'");
+  }
+  stage_dev_ = file_st.st_dev;
+  stage_ino_ = file_st.st_ino;
+#if defined(__APPLE__)
+  write_path_ = "/dev/fd/" + std::to_string(file_fd_);
 #else
-  write_path_ = stage_dir_ + "/" + kStagedFileName;
+  write_path_ = "/proc/self/fd/" + std::to_string(file_fd_);
 #endif
 }
 
@@ -71,6 +104,18 @@ TemporaryPath::~TemporaryPath() {
 void TemporaryPath::Publish() {
   if (dir_fd_ < 0) throw EngineError(ErrorCode::Internal, "Vortex output is already published");
   if (file_fd_ >= 0) ::close(std::exchange(file_fd_, -1));
+  const uid_t euid = ::geteuid();
+  struct stat dir_st{};
+  if (::fstat(dir_fd_, &dir_st) != 0) Fail("inspect Vortex staging directory for", target_);
+  if (!S_ISDIR(dir_st.st_mode) || dir_st.st_uid != euid || (dir_st.st_mode & 0777) != 0700)
+    throw EngineError(ErrorCode::IO, "Vortex staging directory permissions changed for '" + target_ + "'");
+  struct stat file_st{};
+  if (::fstatat(dir_fd_, kStagedFileName, &file_st, AT_SYMLINK_NOFOLLOW) != 0)
+    Fail("inspect Vortex temporary file for", target_);
+  if (!S_ISREG(file_st.st_mode) || file_st.st_uid != euid || (file_st.st_mode & 0777) != 0600 ||
+      file_st.st_dev != stage_dev_ || file_st.st_ino != stage_ino_) {
+    throw EngineError(ErrorCode::IO, "Vortex temporary file changed before publication for '" + target_ + "'");
+  }
   if (overwrite_) {
     if (::renameat(dir_fd_, kStagedFileName, AT_FDCWD, target_.c_str())) Fail("publish Vortex file", target_);
   } else {

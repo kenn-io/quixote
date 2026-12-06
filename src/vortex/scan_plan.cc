@@ -214,8 +214,17 @@ class State final : public ScanState {
         const auto& granule = *c.granule;
         c.reader.emplace(*files_->session, files_->sources[granule.file], read_names_, granule.begin, granule.end);
       }
-      // Conversion storage is not charged to the budget; keep it within what remains.
-      result.batch = c.reader->Next(budget_->state()->remaining.load(std::memory_order_relaxed));
+      // Conversion storage is not charged to the budget; read the settled
+      // remaining balance under the ledger mutex so concurrent overdraw claims
+      // cannot expose a wrapped uint64_t.
+      uint64_t available = 0;
+      {
+        auto& state = *budget_->state();
+        std::lock_guard lock(state.ledger->mutex);
+        BudgetState::Exact exact(state);
+        available = state.remaining.load(std::memory_order_relaxed);
+      }
+      result.batch = c.reader->Next(available);
       result.eof = !result.batch;
       std::lock_guard lock(c.mutex);
       c.fetched = std::move(result);
@@ -291,14 +300,28 @@ void EnableVortexSql(Session& session) {
   detail::CatalogAccess::SetFormatHooks(session, "vortex", std::move(hooks));
 }
 
+namespace {
+void RegisterExpandedVortex(Session& session, std::string name, std::vector<std::string> expanded) {
+  if (expanded.empty()) throw EngineError(ErrorCode::Invalid, "RegisterVortex requires at least one path");
+  EnableVortexSql(session);
+  auto schema = ScanVortex(session, expanded).schema();
+  detail::CatalogAccess::RegisterFileEntry(session, "vortex", std::move(name), std::move(expanded), std::move(schema),
+                                           false);
+}
+}  // namespace
+
 void RegisterVortex(Session& session, std::string name, const std::string& path) {
-  RegisterVortex(session, std::move(name), detail::CatalogAccess::ExpandFilePath(path, "vortex"));
+  RegisterExpandedVortex(session, std::move(name), detail::CatalogAccess::ExpandFilePath(path, "vortex"));
 }
 
 void RegisterVortex(Session& session, std::string name, const std::vector<std::string>& paths) {
   if (paths.empty()) throw EngineError(ErrorCode::Invalid, "RegisterVortex requires at least one path");
-  EnableVortexSql(session);
-  auto schema = ScanVortex(session, paths).schema();
-  detail::CatalogAccess::RegisterFileEntry(session, "vortex", std::move(name), paths, std::move(schema), false);
+  std::vector<std::string> expanded;
+  expanded.reserve(paths.size());
+  for (const auto& p : paths) {
+    auto ex = detail::CatalogAccess::ExpandFilePath(p, "vortex");
+    expanded.insert(expanded.end(), ex.begin(), ex.end());
+  }
+  RegisterExpandedVortex(session, std::move(name), std::move(expanded));
 }
 }  // namespace quixote

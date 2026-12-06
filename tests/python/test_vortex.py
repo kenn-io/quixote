@@ -99,6 +99,8 @@ def test_not_built_message(session, tmp_path):
 def test_sql_tables_accept_vortex_directories(session, tmp_path):
     folder = tmp_path / "parts"
     folder.mkdir()
+    # A subdirectory ending in .parquet must not be mistaken for a Parquet file.
+    (folder / "archive.parquet").mkdir()
     session.from_arrow(pa.table({"id": pa.array([2, 3], pa.int64())})).sink_vortex(folder / "b.vortex")
     session.from_arrow(pa.table({"id": pa.array([0, 1], pa.int64())})).sink_vortex(folder / "a.vortex")
     rows = pa.table(session.sql("SELECT id FROM t", tables={"t": folder}).collect())
