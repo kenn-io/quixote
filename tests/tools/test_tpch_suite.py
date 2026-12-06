@@ -646,6 +646,17 @@ def test_quixote_sql_suite_command_normalization_and_scaling_overlay(tmp_path: P
         assert "Quixote ccccccc" in svg
         assert "Quixote &amp; Acero: hand-written plans · Quixote SQL, DuckDB &amp; DataFusion: SQL" in svg
 
+    # Overlay a quixote-sql-only sweep (with uncommitted changes) onto a baseline that
+    # has quixote (plans) from another commit: footer must show both revisions and warning.
+    sql_only = _scaling_dir(
+        tmp_path, "sql_only", "d" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("quixote-sql", 8, 34.0)],
+    )
+    _rewrite(sql_only / "suite.json", lambda m: m["source"].update(dirty=True))
+    mixed = charts.load_scaling(sql_only, publication=False, baseline_dir=baseline)
+    mixed_svg = charts.render_scaling_svg(mixed, "light")
+    assert "Quixote aaaaaaa · Quixote SQL ddddddd with uncommitted changes" in mixed_svg
+
     # run.summarize renders the Quixote (SQL) column when present.
     _rewrite(primary / "suite.json", lambda m: m.update(data_scale="100"))
     summary = bench_run.summarize(primary)

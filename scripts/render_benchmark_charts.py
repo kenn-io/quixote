@@ -545,8 +545,21 @@ def render_scaling_svg(data: dict, mode: str) -> str:
 
     versions = data["versions"]
     commits = data.get("commits", {})
-    rev = commits.get("quixote") or commits.get("quixote-sql") or data["suite"]["source"]["commit"]
-    rev = rev[:7] + (" with uncommitted changes" if rev.endswith("+uncommitted") else "")
+
+    def _fmt_rev(raw: str) -> str:
+        return raw[:7] + (" with uncommitted changes" if raw.endswith("+uncommitted") else "")
+
+    q_rev = commits.get("quixote") if "quixote" in totals else None
+    sql_rev = commits.get("quixote-sql") if "quixote-sql" in totals else None
+    if q_rev and sql_rev and q_rev != sql_rev:
+        quixote_built = f"Quixote {_fmt_rev(q_rev)} · Quixote SQL {_fmt_rev(sql_rev)}"
+    elif q_rev:
+        quixote_built = f"Quixote {_fmt_rev(q_rev)}"
+    elif sql_rev:
+        quixote_built = f"Quixote SQL {_fmt_rev(sql_rev)}"
+    else:
+        quixote_built = f"Quixote {_fmt_rev(data['suite']['source']['commit'])}"
+
     suite = data["suite"]
     measured = [f'Measured by benchmarks/tpch/suite.py · median of {suite.get("timed_runs", "?")} timed runs per query']
     if suite.get("pin") == "physical":
@@ -560,7 +573,7 @@ def render_scaling_svg(data: dict, mode: str) -> str:
     if days:
         checked.append(days[0] if len(days) == 1 else f"{days[0]} to {days[-1]}")
     checked.append(f"labels show {threads[-1]}-core totals · 22/22 verified")
-    built = (f'Quixote {rev} · DuckDB {versions.get("duckdb", "?")} · Arrow Acero {versions.get("acero", "?")} · '
+    built = (f'{quixote_built} · DuckDB {versions.get("duckdb", "?")} · Arrow Acero {versions.get("acero", "?")} · '
              f'DataFusion {versions.get("datafusion", "?")}')
     # Three short lines: one long line ran past the right edge of the image.
     for offset, text in ((44, " · ".join(measured)), (28, " · ".join(checked)), (12, built)):
