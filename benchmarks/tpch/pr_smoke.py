@@ -426,6 +426,7 @@ class PRRecord:
     pending_comment_sha: str | None = None
     pending_comment_base_ref: str | None = None
     pending_comment_file: str | None = None
+    last_publish_attempt_at: float | None = None
 
 
 @dataclass
@@ -456,6 +457,9 @@ class PollerState:
                 pending_comment_sha=v.get("pending_comment_sha"),
                 pending_comment_base_ref=v.get("pending_comment_base_ref"),
                 pending_comment_file=v.get("pending_comment_file"),
+                last_publish_attempt_at=(
+                    None if v.get("last_publish_attempt_at") is None else float(v["last_publish_attempt_at"])
+                ),
             )
             for k, v in (raw.get("prs") or {}).items()
         }
@@ -534,15 +538,17 @@ def evaluate_pr_eligibility(
         return False, "already_benchmarked", rec
     if rec.last_skipped_sha == pr.head_sha and rec.last_skipped_base_ref == pr.base_ref:
         return False, "docs_only", rec
-    if rec.infra_failures >= max_infra_failures:
-        return False, "retry_limit_reached", rec
     if (
         rec.pending_comment_file
         and rec.pending_comment_sha == pr.head_sha
         and rec.pending_comment_base_ref == pr.base_ref
         and Path(rec.pending_comment_file).is_file()
     ):
+        if rec.last_publish_attempt_at is not None and now - rec.last_publish_attempt_at < settle_seconds:
+            return False, "publish_backoff", rec
         return True, "pending_comment", rec
+    if rec.infra_failures >= max_infra_failures:
+        return False, "retry_limit_reached", rec
     if now - rec.sha_first_seen_at < settle_seconds:
         return False, "settling", rec
 
@@ -1674,6 +1680,7 @@ def poll_once(
                 rec.pending_comment_sha = None
                 rec.pending_comment_base_ref = None
                 rec.pending_comment_file = None
+                rec.last_publish_attempt_at = None
                 rec.inconclusive_attempts = 0
                 rec.infra_failures = 0
                 state.prs[key] = rec
@@ -1811,6 +1818,7 @@ def poll_once(
             rec.pending_comment_sha = None
             rec.pending_comment_base_ref = None
             rec.pending_comment_file = None
+            rec.last_publish_attempt_at = None
             rec.inconclusive_attempts = 0
             rec.infra_failures = 0
             state.prs[key] = rec
@@ -1834,15 +1842,23 @@ def poll_once(
                 print(f"PR #{pr.number}: rate limited until {int(exc.rate_limit_reset)}", flush=True)
                 outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "rate_limited"})
                 break
-            rec.infra_failures += 1
-            rec.last_attempt_at = float(now_fn())
+            now_err = float(now_fn())
+            if rec.pending_comment_file and rec.pending_comment_sha == pr.head_sha and rec.pending_comment_base_ref == pr.base_ref:
+                rec.last_publish_attempt_at = now_err
+            else:
+                rec.infra_failures += 1
+                rec.last_attempt_at = now_err
             state.prs[key] = rec
             state.save(state_path)
             print(f"PR #{pr.number}: GitHub error ({exc}); continuing", flush=True)
             outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "error", "error": str(exc)})
         except Exception as exc:
-            rec.infra_failures += 1
-            rec.last_attempt_at = float(now_fn())
+            now_err = float(now_fn())
+            if rec.pending_comment_file and rec.pending_comment_sha == pr.head_sha and rec.pending_comment_base_ref == pr.base_ref:
+                rec.last_publish_attempt_at = now_err
+            else:
+                rec.infra_failures += 1
+                rec.last_attempt_at = now_err
             state.prs[key] = rec
             state.save(state_path)
             print(f"PR #{pr.number}: error ({exc}); continuing", flush=True)

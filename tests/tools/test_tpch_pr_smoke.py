@@ -813,10 +813,22 @@ def test_poll_once_caps_runs_on_publish_error_and_retries_pending_comment_withou
     state_path = tmp_path / "state.json"
     work_dir = tmp_path / "work"
 
-    # Tick 1: PR #40 runs, publish fails with 500. max_runs=1 must stop PR #41 from running in this tick.
+    # Tick 1: PR #40 runs (even with 2 prior infra failures!), publish fails with 500.
+    # max_runs=1 must stop PR #41 from running in this tick, and publish failure must not exhaust infra_failures.
+    pr_smoke.PollerState(
+        prs={
+            "40": pr_smoke.PRRecord(
+                last_seen_sha="sha_40",
+                sha_first_seen_at=0.0,
+                last_seen_base_ref="main",
+                last_seen_at=0.0,
+                infra_failures=2,
+            )
+        }
+    ).save(state_path)
     out1 = pr_smoke.poll_once(
         FlakyPublishClient(), repo="acme/quixote", work_dir=work_dir, data_dir=tmp_path / "data",
-        state_path=state_path, settle_seconds=0, cooldown_seconds=1800, max_runs=1,
+        state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=1,
         now_fn=lambda: 1000.0, compare_fn=fake_compare,
         fetch_fn=lambda *a, **kw: "base_sha", ensure_clone_fn=lambda *a, **kw: None,
     )
@@ -824,24 +836,36 @@ def test_poll_once_caps_runs_on_publish_error_and_retries_pending_comment_withou
     assert [o["action"] for o in out1] == ["error"]
     st1 = pr_smoke.PollerState.load(state_path)
     assert st1.prs["40"].last_run_at == 1000.0
+    assert st1.prs["40"].infra_failures == 2
+    assert st1.prs["40"].last_publish_attempt_at == 1000.0
     assert st1.prs["40"].pending_comment_file is not None
     assert Path(st1.prs["40"].pending_comment_file).is_file()
 
-    # Tick 2 (120s later, inside 30m cooldown): publish succeeds using saved comment without re-running compare_fn!
+    # Tick 1b (120s later, inside 300s publish backoff): PR #40 waits before retrying publish.
     fail_publish[0] = False
-    out2 = pr_smoke.poll_once(
+    out1b = pr_smoke.poll_once(
         FlakyPublishClient(), repo="acme/quixote", work_dir=work_dir, data_dir=tmp_path / "data",
-        state_path=state_path, settle_seconds=0, cooldown_seconds=1800, max_runs=1,
+        state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=1,
         now_fn=lambda: 1120.0, compare_fn=fake_compare,
         fetch_fn=lambda *a, **kw: "base_sha", ensure_clone_fn=lambda *a, **kw: None,
     )
-    # PR #40 published its saved comment (still only 1 compare for sha_40!), and PR #41 ran its 1 comparison.
+    assert out1b == [] and posted == []
+
+    # Tick 2 (310s later, past publish backoff but still inside 30m cooldown): PR #40 publishes saved comment without re-running compare_fn!
+    out2 = pr_smoke.poll_once(
+        FlakyPublishClient(), repo="acme/quixote", work_dir=work_dir, data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=1,
+        now_fn=lambda: 1310.0, compare_fn=fake_compare,
+        fetch_fn=lambda *a, **kw: "base_sha", ensure_clone_fn=lambda *a, **kw: None,
+    )
+    # PR #40 published its saved comment (still only 1 compare for sha_40!), and PR #41 settled (1000 -> 1310) and ran its 1 comparison.
     assert compared == ["sha_40", "sha_41"]
     assert {o["pr"]: o["action"] for o in out2} == {40: "commented_pending", 41: "commented"}
     assert [p[0] for p in posted] == [40, 41]
     st2 = pr_smoke.PollerState.load(state_path)
     assert st2.prs["40"].last_benchmarked_sha == "sha_40"
     assert st2.prs["40"].pending_comment_file is None
+    assert st2.prs["40"].last_publish_attempt_at is None
 
 
 def test_prepare_worktree_and_build_clears_stale_build_dir_on_sha_change(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
