@@ -813,8 +813,7 @@ def test_poll_once_caps_runs_on_publish_error_and_retries_pending_comment_withou
     state_path = tmp_path / "state.json"
     work_dir = tmp_path / "work"
 
-    # Tick 1: PR #40 runs (even with 2 prior infra failures!), publish fails with 500.
-    # max_runs=1 must stop PR #41 from running in this tick, and publish failure must not exhaust infra_failures.
+    # Seed both PR #40 (with 2 prior infra failures) and PR #41 as already settled so both are eligible on Tick 1.
     pr_smoke.PollerState(
         prs={
             "40": pr_smoke.PRRecord(
@@ -823,7 +822,13 @@ def test_poll_once_caps_runs_on_publish_error_and_retries_pending_comment_withou
                 last_seen_base_ref="main",
                 last_seen_at=0.0,
                 infra_failures=2,
-            )
+            ),
+            "41": pr_smoke.PRRecord(
+                last_seen_sha="sha_41",
+                sha_first_seen_at=0.0,
+                last_seen_base_ref="main",
+                last_seen_at=0.0,
+            ),
         }
     ).save(state_path)
     out1 = pr_smoke.poll_once(
@@ -841,7 +846,7 @@ def test_poll_once_caps_runs_on_publish_error_and_retries_pending_comment_withou
     assert st1.prs["40"].pending_comment_file is not None
     assert Path(st1.prs["40"].pending_comment_file).is_file()
 
-    # Tick 1b (120s later, inside 300s publish backoff): PR #40 waits before retrying publish.
+    # Tick 1b (120s later, inside 300s publish backoff): PR #40 waits before retrying publish; PR #41 runs its comparison.
     fail_publish[0] = False
     out1b = pr_smoke.poll_once(
         FlakyPublishClient(), repo="acme/quixote", work_dir=work_dir, data_dir=tmp_path / "data",
@@ -849,7 +854,9 @@ def test_poll_once_caps_runs_on_publish_error_and_retries_pending_comment_withou
         now_fn=lambda: 1120.0, compare_fn=fake_compare,
         fetch_fn=lambda *a, **kw: "base_sha", ensure_clone_fn=lambda *a, **kw: None,
     )
-    assert out1b == [] and posted == []
+    assert compared == ["sha_40", "sha_41"]
+    assert {o["pr"]: o["action"] for o in out1b} == {41: "commented"}
+    assert [p[0] for p in posted] == [41]
 
     # Tick 2 (310s later, past publish backoff but still inside 30m cooldown): PR #40 publishes saved comment without re-running compare_fn!
     out2 = pr_smoke.poll_once(
@@ -858,10 +865,9 @@ def test_poll_once_caps_runs_on_publish_error_and_retries_pending_comment_withou
         now_fn=lambda: 1310.0, compare_fn=fake_compare,
         fetch_fn=lambda *a, **kw: "base_sha", ensure_clone_fn=lambda *a, **kw: None,
     )
-    # PR #40 published its saved comment (still only 1 compare for sha_40!), and PR #41 settled (1000 -> 1310) and ran its 1 comparison.
     assert compared == ["sha_40", "sha_41"]
-    assert {o["pr"]: o["action"] for o in out2} == {40: "commented_pending", 41: "commented"}
-    assert [p[0] for p in posted] == [40, 41]
+    assert {o["pr"]: o["action"] for o in out2} == {40: "commented_pending"}
+    assert [p[0] for p in posted] == [41, 40]
     st2 = pr_smoke.PollerState.load(state_path)
     assert st2.prs["40"].last_benchmarked_sha == "sha_40"
     assert st2.prs["40"].pending_comment_file is None
