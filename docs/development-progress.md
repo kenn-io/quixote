@@ -182,9 +182,11 @@ Still open at 64 cores:
   50%, 10% and 2%. Limitations: the rule depends on row estimates, so a wrong
   estimate keeps the old plan or adds one semi join; the outer relation is
   evaluated once and shared, which holds its rows in memory, or evaluated
-  twice when a `LIMIT` without `ORDER BY` turns sharing off; an outer relation
-  that reads a one-shot Arrow stream keeps the old plan, because a stream
-  cannot be read twice; SF 100 is not remeasured.
+  twice when a `LIMIT` without `ORDER BY` elsewhere in the query turns sharing
+  off; the rewrite therefore applies only when a second read of the outer
+  relation must give the same rows, so an outer relation with a one-shot Arrow
+  stream, a `LIMIT`, a window function, `any_value` or a floating-point
+  aggregate keeps the old plan; SF 100 is not remeasured.
 - **Recent planner and SQL improvements (`d4ea564`..`09f0c11`, #125, #127, #128, #112):**
   - Constant folding (`TryFoldConstant`) evaluates pure constant scalar
     expressions during binding while preserving deferred runtime errors, and

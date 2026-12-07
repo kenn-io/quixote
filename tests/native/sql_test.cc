@@ -2325,8 +2325,34 @@ void CorrelatedAggregateDemandTests() {
   CHECK(IntValues(rev_tbl, 1) == (std::vector<std::optional<int64_t>>{24}));
   CHECK(rev_groups <= 5);
 
-  // A stream source can be read once, so an outer relation that reads one is not read
-  // again to find its keys. The LIMIT bounds its size below the subquery's group count.
+  // The rewrite reads the outer relation twice, so it applies only when both reads are
+  // guaranteed to give the same rows. Every key of agg_keys has four rows in agg_big, so
+  // any other count means the two reads disagreed. All 500 groups show the old plan.
+  s.RegisterTable("agg_keys", three_ints({"k", "g", "v"}, {{7, 7, 9, 9, 11, 11}, {0, 1, 2, 3, 4, 5}, {1, 2, 3, 4, 5, 6}}));
+  const std::string counted = "SELECT (SELECT count(*) FROM agg_big b WHERE b.k = o.k) AS n FROM ";
+  for (const char* outer : {
+           // LIMIT keeps whichever groups arrive first.
+           "(SELECT k FROM agg_keys GROUP BY k LIMIT 2) o",
+           // ORDER BY g % 2 leaves ties for LIMIT to break.
+           "(SELECT k FROM agg_keys ORDER BY g % 2 LIMIT 2) o",
+           // row_number() numbers tied rows in arrival order.
+           "(SELECT k, row_number() OVER (ORDER BY g % 2) AS rn FROM agg_keys) o WHERE o.rn <= 2",
+           // A floating-point sum depends on the order of its additions.
+           "(SELECT k FROM agg_keys GROUP BY k HAVING sum(CAST(v AS DOUBLE)) > 4) o",
+           // any_value keeps an arbitrary row of each group.
+           "(SELECT any_value(k) AS k FROM agg_keys GROUP BY g % 2) o"}) {
+    auto [tbl, groups] = profiled(s.Sql(counted + outer));
+    CHECK(tbl.num_rows() == 2);
+    CHECK(IntValues(tbl, 0) == (std::vector<std::optional<int64_t>>{4, 4}));
+    CHECK(groups >= 500);
+  }
+  // An exact aggregate gives the same rows on every read, so its keys still limit the groups.
+  auto [exact_tbl, exact_groups] = profiled(s.Sql(
+      counted + "(SELECT k, sum(v) AS total FROM agg_keys GROUP BY k HAVING sum(v) > 4) o"));
+  CHECK(IntValues(exact_tbl, 0) == (std::vector<std::optional<int64_t>>{4, 4}));
+  CHECK(exact_groups <= 3);
+
+  // A stream source can be read only once. The LIMIT bounds its size below the group count.
   Schema once_schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, true, {}}}, {}};
   s.RegisterQuery("agg_once", s.FromSource(std::make_shared<OneBatchSource>(
                                   FixtureBatch(once_schema, {{7, 9, 1000}, {2, 3, 1}}))));
