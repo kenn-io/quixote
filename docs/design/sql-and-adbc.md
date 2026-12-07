@@ -309,10 +309,10 @@ a top-level conjunct) fail cleanly with `ErrorCode::NotImplemented`.
      relation's distinct correlation keys before grouping. A group no outer
      row asks for is never read, so the result is unchanged; an error in the
      aggregate argument of such a row is no longer raised. The rewrite reads
-     the outer relation twice, and the engine shares the two reads only when
-     it can. So it applies only to a repeatable outer relation, one whose
-     second read must give the same rows: no stream source, `LIMIT`, window
-     function, `any_value` or floating-point aggregate.
+     the outer relation twice. The engine evaluates a relation that one query
+     reads twice only once whenever a second read could give other rows (a
+     stream source, `LIMIT`, window function, `any_value` or floating-point
+     aggregate), so both reads agree.
 9. **Correlated non-aggregate scalar `(SELECT expr ... WHERE corr_eqs)`**:
    - Require exactly 1 output column.
    - Restrict inner to **demanded** outer correlation keys first via `LeftSemi`

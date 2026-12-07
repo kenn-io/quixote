@@ -183,10 +183,25 @@ Still open at 64 cores:
   estimate keeps the old plan or adds one semi join; the outer relation is
   evaluated once and shared, which holds its rows in memory, or evaluated
   twice when a `LIMIT` without `ORDER BY` elsewhere in the query turns sharing
-  off; the rewrite therefore applies only when a second read of the outer
-  relation must give the same rows, so an outer relation with a one-shot Arrow
-  stream, a `LIMIT`, a window function, `any_value` or a floating-point
-  aggregate keeps the old plan; SF 100 is not remeasured.
+  off and a second read must give the same rows; SF 100 is not remeasured.
+- **A relation read twice is evaluated once when a second read could differ
+  (#146):** one query can read the same relation twice: a CTE named twice, a
+  self-join of a `Query` object, or a planner rewrite that reads the outer
+  relation again for its keys. The engine shared such a relation only as an
+  optimization, and not at all in a query with a `LIMIT` without `ORDER BY`.
+  A relation with its own `LIMIT` then kept different rows on each read:
+  `WITH x AS (SELECT k FROM t GROUP BY k LIMIT 50) SELECT count(*) FROM x a
+  JOIN x b ON a.k = b.k` returned 0 instead of 50 in 7 of 12 runs on a 2M-row
+  Parquet file with 8 threads, and a stream table read twice failed with
+  `stream input has already been executed`. Sharing is now required for the
+  subplan where the difference starts: a stream source, a `LIMIT`, a window
+  function, `any_value`, or a floating-point `SUM`, `AVG`, `MIN` or `MAX`.
+  Subplans above it keep the optional rules. The reproducers return the right
+  answer in 30 of 30 runs. Limitations: a required shared result is held in
+  memory in full; a bare stream that feeds a `UNION ALL` keeps its
+  batch-by-batch replay, so that an unbounded stream still works under a
+  `LIMIT`; two `Query` objects built separately over one stream are still two
+  reads.
 - **Recent planner and SQL improvements (`d4ea564`..`09f0c11`, #125, #127, #128, #112):**
   - Constant folding (`TryFoldConstant`) evaluates pure constant scalar
     expressions during binding while preserving deferred runtime errors, and

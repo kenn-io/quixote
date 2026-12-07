@@ -214,6 +214,80 @@ void SharedInput(size_t threads) {
         runtime->stats().working_live_bytes == 0);
 }
 
+// A relation that one query reads twice is evaluated once whenever a second read could
+// give different rows. The profile lists an operator once for each time it runs.
+void RepeatedSubplanEvaluatedOnce(size_t threads) {
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"f", Type::Float64, false, {}}}, {}};
+  auto runtime = MakeTestRuntime({threads, 1, 64 << 20});
+  Session session(runtime, 32 << 20);
+  std::vector<Cell> keys, values;
+  for (int64_t i = 0; i < 700; ++i) {
+    keys.push_back(i % 7);
+    values.push_back(i);
+  }
+  const Schema ints{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  const auto batch = FixtureBatch(ints, {keys, values});
+  auto table = session.FromTable(Table::FromBatches(ints, {batch}));
+  // Whether the query returns `expected` rows and ran the named operator once on `rows_in` rows.
+  auto once = [](const Query& query, std::string_view name, uint64_t rows_in, uint64_t expected) {
+    auto stream = query.Stream({.profile = true});
+    uint64_t rows = 0;
+    while (auto next = stream.Next()) rows += next->num_rows();
+    size_t count = 0;
+    for (const auto& op : stream.profile()->operators) count += op.name == name && op.rows_in == rows_in;
+    return rows == expected && count == 1;
+  };
+  const auto grouped = table.GroupBy({Col("k")}, {CountRows().Alias("n")});
+
+  // LIMIT keeps whichever groups arrive first, so two reads can keep different groups.
+  const auto limited = grouped.Limit(3);
+  CHECK(once(limited.Join(limited, {"k"}, {"k"}), "Limit", 7, 3));
+  // Readers that add their own work still share the limited rows.
+  const auto low = limited.Filter(Col("n").Greater(Lit(int64_t{0})));
+  const auto high = limited.Select({Col("k").Alias("k2")});
+  CHECK(once(low.Join(high, {"k"}, {"k2"}), "Limit", 7, 3));
+  // A set operation reads both branches too.
+  CHECK(once(limited.Intersect(limited), "Limit", 7, 3));
+  CHECK(once(limited.UnionAll(limited), "Limit", 7, 6));
+
+  // A second LIMIT over the first is its own choice of rows, so each runs once.
+  const auto wide = grouped.Limit(5);
+  const auto narrow = wide.Limit(3);
+  CHECK(once(narrow.Join(narrow, {"k"}, {"k"}), "Limit", 7, 3));
+  CHECK(once(narrow.Join(narrow, {"k"}, {"k"}), "Limit", 5, 3));
+
+  // A LIMIT above the join turns optional sharing off. These relations still run once:
+  // row_number() numbers tied rows in arrival order,
+  const auto numbered = table.Window({}, {{"k"}}, {RowNumber().Alias("rn")});
+  CHECK(once(numbered.Join(numbered, {"rn"}, {"rn"}).Limit(1000), "Window", 700, 700));
+  // any_value keeps an arbitrary row of each group,
+  const auto any = table.GroupBy({Col("k")}, {Col("v").AnyValue().Alias("a")});
+  CHECK(once(any.Join(any, {"a"}, {"a"}).Limit(1000), "GroupBy", 700, 7));
+  // and a floating-point sum depends on the order of its additions.
+  const auto summed = table.GroupBy({Col("k")}, {Col("v").Cast(Type::Float64).Sum().Alias("s")});
+  CHECK(once(summed.Join(summed, {"s"}, {"s"}).Limit(1000), "GroupBy", 700, 7));
+
+  // A stream source can be read once, with or without work above it.
+  struct Once final : BatchSource {
+    explicit Once(Batch data) : batch(std::move(data)), fields(batch->schema()) {}
+    const Schema& schema() const override { return fields; }
+    std::optional<Batch> Next() override { ++reads; return std::exchange(batch, std::nullopt); }
+    void RequestCancel() noexcept override {}
+    std::optional<Batch> batch;
+    Schema fields;
+    size_t reads = 0;
+  };
+  auto bare = std::make_shared<Once>(batch);
+  auto stream = session.FromSource(bare);
+  CHECK(stream.Join(stream, {"v"}, {"v"}).Collect().num_rows() == 700);
+  CHECK(bare->reads == 2);
+  auto capped = session.FromSource(std::make_shared<Once>(batch)).Limit(5);
+  CHECK(capped.Join(capped, {"v"}, {"v"}).Limit(1000).Collect().num_rows() == 5);
+  auto both = session.FromSource(std::make_shared<Once>(batch)).Limit(5);
+  CHECK(both.UnionAll(both).Distinct().Collect().num_rows() == 5);
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
 // As in Q21, two probe branches refer to the same raw scan. Each empty
 // build must suppress its own file reads, even with a filter on one probe.
 void SharedLeafKeepsProbeFilters() {
@@ -883,6 +957,8 @@ int main() {
   SharedLeafKeepsProbeFilters();
   SharedInput(1);
   SharedInput(8);
+  RepeatedSubplanEvaluatedOnce(1);
+  RepeatedSubplanEvaluatedOnce(8);
   LimitedBuildWithOutstandingIO();
   DuplicateChainBeforeLeftEOF(1, 1, 2, 12000);
   // Two contexts take turns on the worker. The later range must wait while

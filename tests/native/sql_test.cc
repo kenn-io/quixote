@@ -2368,40 +2368,54 @@ void CorrelatedAggregateDemandTests() {
   CHECK(IntValues(rev_tbl, 1) == (std::vector<std::optional<int64_t>>{24}));
   CHECK(rev_groups <= 5);
 
-  // The rewrite reads the outer relation twice, so it applies only when both reads are
-  // guaranteed to give the same rows. Every key of agg_keys has four rows in agg_big, so
-  // any other count means the two reads disagreed. All 500 groups show the old plan.
+  // The rewrite reads the outer relation twice. The engine runs it once when a second read
+  // could give other rows, so these outer relations are reduced too. Every key of agg_keys
+  // has four rows in agg_big; any other count means the two reads disagreed.
   s.RegisterTable("agg_keys", three_ints({"k", "g", "v"}, {{7, 7, 9, 9, 11, 11}, {0, 1, 2, 3, 4, 5}, {1, 2, 3, 4, 5, 6}}));
   const std::string counted = "SELECT (SELECT count(*) FROM agg_big b WHERE b.k = o.k) AS n FROM ";
   for (const char* outer : {
-           // LIMIT keeps whichever groups arrive first.
            "(SELECT k FROM agg_keys GROUP BY k LIMIT 2) o",
-           // ORDER BY g % 2 leaves ties for LIMIT to break.
            "(SELECT k FROM agg_keys ORDER BY g % 2 LIMIT 2) o",
-           // row_number() numbers tied rows in arrival order.
            "(SELECT k, row_number() OVER (ORDER BY g % 2) AS rn FROM agg_keys) o WHERE o.rn <= 2",
-           // A floating-point sum depends on the order of its additions.
            "(SELECT k FROM agg_keys GROUP BY k HAVING sum(CAST(v AS DOUBLE)) > 4) o",
-           // any_value keeps an arbitrary row of each group.
            "(SELECT any_value(k) AS k FROM agg_keys GROUP BY g % 2) o"}) {
     auto [tbl, groups] = profiled(s.Sql(counted + outer));
-    CHECK(tbl.num_rows() == 2);
     CHECK(IntValues(tbl, 0) == (std::vector<std::optional<int64_t>>{4, 4}));
-    CHECK(groups >= 500);
+    CHECK(groups <= 3);
   }
-  // An exact aggregate gives the same rows on every read, so its keys still limit the groups.
-  auto [exact_tbl, exact_groups] = profiled(s.Sql(
-      counted + "(SELECT k, sum(v) AS total FROM agg_keys GROUP BY k HAVING sum(v) > 4) o"));
-  CHECK(IntValues(exact_tbl, 0) == (std::vector<std::optional<int64_t>>{4, 4}));
-  CHECK(exact_groups <= 3);
 
-  // A stream source can be read only once. The LIMIT bounds its size below the group count.
+  // A CTE named twice is one relation: its LIMIT runs once, so both sides hold the same keys.
+  auto cte = s.Sql("WITH x AS (SELECT k FROM agg_big WHERE k IS NOT NULL GROUP BY k LIMIT 50) "
+                   "SELECT count(*) FROM x a JOIN x b ON a.k = b.k").Stream({.profile = true});
+  std::vector<Batch> cte_batches;
+  while (auto b = cte.Next()) cte_batches.push_back(std::move(*b));
+  CHECK(IntValues(Table::FromBatches(cte.schema(), std::move(cte_batches)), 0) ==
+        (std::vector<std::optional<int64_t>>{50}));
+  CHECK(std::ranges::count_if(cte.profile()->operators, [](const auto& op) { return op.name == "Limit"; }) == 1);
+
+  // A subquery without an aggregate also reads the outer relation twice.
+  auto scalar = s.Sql("SELECT (SELECT b.v FROM agg_out b WHERE b.v = o.k) FROM "
+                      "(SELECT k FROM agg_keys GROUP BY k HAVING k < 9 LIMIT 5) o").Collect();
+  CHECK(IntValues(scalar, 0) == (std::vector<std::optional<int64_t>>{std::nullopt}));
+
+  // A stream source can be read once. It serves both reads of the outer relation, and a
+  // statement that names the stream table twice.
   Schema once_schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, true, {}}}, {}};
-  s.RegisterQuery("agg_once", s.FromSource(std::make_shared<OneBatchSource>(
-                                  FixtureBatch(once_schema, {{7, 9, 1000}, {2, 3, 1}}))));
-  auto once = s.Sql("SELECT o.v FROM (SELECT * FROM agg_once LIMIT 5) o "
-                    "WHERE o.v < (SELECT avg(b.v) FROM agg_big b WHERE b.k = o.k) ORDER BY o.v").Collect();
+  auto once_table = [&] {
+    return s.FromSource(std::make_shared<OneBatchSource>(FixtureBatch(once_schema, {{7, 9, 1000}, {2, 3, 1}})));
+  };
+  s.RegisterQuery("agg_once", once_table());
+  auto [once, once_groups] = profiled(s.Sql(
+      "SELECT o.v FROM (SELECT * FROM agg_once LIMIT 5) o "
+      "WHERE o.v < (SELECT avg(b.v) FROM agg_big b WHERE b.k = o.k) ORDER BY o.v"));
   CHECK(IntValues(once, 0) == (std::vector<std::optional<int64_t>>{2}));
+  CHECK(once_groups <= 3);
+  s.RegisterQuery("agg_once", once_table());
+  CHECK(IntValues(s.Sql("SELECT (SELECT b.v FROM agg_out b WHERE b.v = o.v) FROM agg_once o ORDER BY 1").Collect(), 0) ==
+        (std::vector<std::optional<int64_t>>{1, 2, 3}));
+  s.RegisterQuery("agg_once", once_table());
+  CHECK(IntValues(s.Sql("SELECT count(*) FROM agg_once a JOIN agg_once b ON a.k = b.k").Collect(), 0) ==
+        (std::vector<std::optional<int64_t>>{3}));
 }
 
 }  // namespace

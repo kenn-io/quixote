@@ -212,6 +212,34 @@ bool NeedsValues(const QueryData& parent, const QueryData& child) {
   });
 }
 
+// How many of these stages could give different rows when run a second time. A LIMIT
+// keeps whichever rows arrive first, also among rows tied under its ORDER BY. A window
+// function numbers tied rows in arrival order. ANY_VALUE keeps an arbitrary row, and a
+// floating-point reduction depends on the order of its inputs. Unknown reductions count.
+size_t OrderDependentStages(const BoundPlan& plan) {
+  const auto order_free = [](const auto& value) {
+    switch (value->op) {
+      case Op::Count: case Op::CountRows: case Op::CountDistinct: return true;
+      case Op::Sum: case Op::Avg: case Op::Min: case Op::Max: return !value->left->type.is_floating();
+      default: return false;
+    }
+  };
+  size_t count = 0;
+  for (auto stage = &plan; stage; stage = stage->upstream.get()) {
+    count += stage->row_limit.has_value() + (stage->window != nullptr) +
+             (stage->aggregate && !std::ranges::all_of(stage->values, order_free));
+  }
+  return count;
+}
+
+// Whether the node itself is where a second evaluation could differ: it reads a stream
+// source, which can be read once, or it adds an order-dependent stage to its input.
+// Every other node repeats its rows when its inputs do.
+bool EvaluatesOnce(const QueryData& node) {
+  if (!node.left) return node.input->source != nullptr;
+  return !node.right && OrderDependentStages(*node.plan) > OrderDependentStages(*node.left->plan);
+}
+
 class SharedPlanner {
  public:
   void Visit(const QueryData& node) {
@@ -219,6 +247,7 @@ class SharedPlanner {
       has_repeated_node = true;
       return;
     }
+    uses_.at(&node).once = EvaluatesOnce(node);
     // A streaming limit may stop its inputs before their first read, or
     // after a prefix of an unbounded stream. Keep those pipelines pull-based.
     if (node.plan->row_limit &&
@@ -238,14 +267,20 @@ class SharedPlanner {
     order_.push_back(&node);
   }
 
-  JoinChild Build() {
+  // Sharing a repeated node saves work, where `optional` allows it. A node whose second
+  // evaluation could differ must be shared: its readers then see the same rows, and so
+  // does every unshared node above it. A stream that feeds a union is the exception. Its
+  // readers replay it batch by batch, which also serves an unbounded stream under a LIMIT.
+  JoinChild Build(bool optional) {
     // Visit consumers first. A materialized producer reads each input once,
     // while a fused node passes all of its readers through to its inputs.
     uses_.at(order_.back()).readers = 1;
     for (auto it = order_.rbegin(); it != order_.rend(); ++it) {
       const auto& node = **it;
       auto& use = uses_.at(&node);
-      use.share = use.readers > 1 && !use.probe && !use.streams_to_union && use.needs_values && HasSharedWork(node);
+      const bool required = use.once && !(!node.left && use.streams_to_union);
+      use.share = use.readers > 1 &&
+          (required || (optional && !use.probe && !use.streams_to_union && use.needs_values && HasSharedWork(node)));
       for (const auto* input : {node.left.get(), node.right.get()}) {
         if (!input) continue;
         auto& upstream = uses_.at(input);
@@ -255,7 +290,7 @@ class SharedPlanner {
         // inputs pull-based through unary stages and the probe side of joins.
         // A join build still consumes its full input and can reuse a producer.
         const bool union_branch = node.right && node.input->set_op && node.input->set_op->kind == SetKind::UnionAll;
-        if (union_branch || (use.streams_to_union && input == node.left.get()))
+        if (union_branch || (use.streams_to_union && !use.share && input == node.left.get()))
           upstream.streams_to_union = true;
       }
     }
@@ -300,6 +335,7 @@ class SharedPlanner {
   struct Use {
     int readers = 0;
     bool needs_values = false, share = false, probe = false, streams_to_union = false;
+    bool once = false;
     JoinChild result;
   };
   std::unordered_map<const QueryData*, Use> uses_;
@@ -314,11 +350,11 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
   // on demand, including when the first branch is an unbounded stream.
   JoinChild root{data.input, data.plan};
   std::vector<SharedProducer> producers;
-  if (data.input->join) {
+  if (data.input->join || data.input->set_op) {
     SharedPlanner planner;
     planner.Visit(data);
-    if (planner.has_repeated_node && !planner.streaming_limit) {
-      auto built = planner.Build();
+    if (planner.has_repeated_node) {
+      auto built = planner.Build(data.input->join && !planner.streaming_limit);
       if (!planner.producers.empty()) {
         root = std::move(built);
         producers = std::move(planner.producers);

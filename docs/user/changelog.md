@@ -10,6 +10,12 @@ published to PyPI.
 
 ## Unreleased
 
+- Fixed wrong results when one query reads the same relation twice and that
+  relation has a `LIMIT`, a window function, `any_value` or a floating-point
+  aggregate. A CTE with `LIMIT` that was joined to itself could return rows
+  from two different samples. Such a relation is now evaluated once. A table
+  registered from a one-shot Arrow stream can also be named twice in one
+  statement; it failed before with `stream input has already been executed`.
 - SQL `OR` conditions across joined tables now filter each table before the
   join when their arms use constant arithmetic or casts, such as
   `l_quantity <= 1 + 10`. TPC-H Q19 runs about 19 times faster at SF 10.
