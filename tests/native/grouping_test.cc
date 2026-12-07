@@ -127,6 +127,35 @@ void LargeIntegerGroupsWithNulls() {
   CHECK(SortedRows(input.GroupBy({Col("k")}, {Col("v").Sum()}).Collect()) == expected);
 }
 
+// More than eight contexts hold every key, so the merge has one destination
+// for each of them and each context frees its own merged input.
+void MergeAcrossManyContexts() {
+  const Schema schema{{{"a", Type::Int64, false, {}}, {"b", Type::Int64, false, {}},
+                       {"v", Type::Int64, false, {}}}, {}};
+  constexpr int groups = 8192, batches = 48, contexts = 12;
+  std::vector<Batch> input;
+  for (int batch = 0; batch < batches; ++batch) {
+    std::vector<Cell> a, b, v;
+    for (int i = 0; i < groups; ++i) {
+      // Each batch visits the keys in a different order.
+      const int key = (i * 1031 + batch * 4099) % groups;
+      a.push_back(key);
+      b.push_back(int64_t{key} * 7 - 3);
+      v.push_back(batch + 1);
+    }
+    input.push_back(FixtureBatch(schema, {a, b, v}));
+  }
+  Rows expected;
+  for (int key = 0; key < groups; ++key)
+    expected.push_back({key, int64_t{key} * 7 - 3, batches * (batches + 1) / 2, batches});
+  auto runtime = MakeTestRuntime({contexts, 1, 256 << 20});
+  Session session(runtime, 192 << 20);
+  auto query = session.FromTable(Table::FromBatches(schema, std::move(input)))
+      .GroupBy({Col("a"), Col("b")}, {Col("v").Sum(), CountRows()});
+  CHECK(SortedRows(query.Collect({.max_contexts = contexts})) == expected);
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
 void GroupJoinedLabelsAndDecimalPartials() {
   const Schema facts{{{"key", Type::Int64, false, {}}, {"origin", Type::Boolean, true, {}},
                       {"amount", Type::Decimal128(12, 2), false, {}}}, {}};
@@ -830,6 +859,10 @@ int main(int argc, char** argv) {
       const auto path = MakeTestDirectory("quixote-grouping");
       Decimal128GroupingKeysAndAggregates(path);
       std::filesystem::remove_all(path);
+      return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "merge") {
+      MergeAcrossManyContexts();
       return 0;
     }
     SpilledCountsAndCancellation();

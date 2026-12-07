@@ -369,6 +369,22 @@ def test_distinct_prefix_repeated_tail_fits_working_budget():
             {"a": 1, "b": 2, "n": 66}]
 
 
+def test_parallel_merge_with_more_contexts_than_eight():
+    # Sixteen contexts each hold every key, so the merge splits into sixteen
+    # destinations and each context frees its own merged input.
+    n = 40_000
+    names = [f"group-{i}" for i in range(n)]
+    batches = [pa.record_batch({"k": names if b % 2 else names[::-1],
+                                "i": list(range(n)) if b % 2 else list(range(n))[::-1],
+                                "v": [b] * n}) for b in range(16)]
+    with make_runtime(cpu_threads=16) as runtime, qe.Session(runtime) as session:
+        query = session.from_arrow(pa.Table.from_batches(batches)).group_by("k", "i").agg(
+            qe.col("v").sum().alias("total"), qe.count_rows().alias("n"))
+        result = pa.table(query.collect(max_contexts=16))
+        assert rows(result) == Counter((name, i, sum(range(16)), 16) for i, name in enumerate(names))
+        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+
+
 def test_parallel_numeric_merge_combines_partial_sums():
     from decimal import Decimal
 

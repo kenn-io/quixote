@@ -158,7 +158,8 @@ struct GroupContext {
   std::optional<size_t> range_begin;
   size_t readers = 0;
   bool last_slice_claimed = false;
-  // Dense counts that were merged into another context's and can be freed.
+  // Set when this context's groups were merged into another's and its own
+  // context should free them: dense counts, or the input of a parallel merge.
   bool release = false;
 
   void Init(std::pmr::memory_resource* resource, const BoundPlan& plan) {
@@ -676,16 +677,27 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         groups_[index].Reset();
         lock.lock();
       }
+      // After a parallel merge its targets hold the merged inputs.
+      if (merged_ && parallel_merge_ && index < parallel_merge_->targets.size() &&
+          parallel_merge_->targets[index].release) {
+        auto& input = parallel_merge_->targets[index];
+        input.release = false;
+        lock.unlock();
+        input.Reset();
+        lock.lock();
+      }
       if (parallel_output_ && !finished_) {
         remaining = 0;
         return PublishGroupSlice(query, index, lock);
       }
       if (!finished_ && eof_ && active_ == 0 && ordered_.empty()) {
         if (!groups_.empty()) {
-          if (!parallel_merge_ && !dense_merge_ && index != 0) return InvokeResult::Waiting;
+          // A finished parallel merge stays only to hold its inputs.
+          const bool merging = parallel_merge_ && !merged_;
+          if (!merging && !dense_merge_ && index != 0) return InvokeResult::Waiting;
           ProfileScope merge(output_->op, "GroupBy.Merge", ProfilePhase::Probe);
           InvokeResult result;
-          if (parallel_merge_) result = MergePartition(query, index, lock);
+          if (merging) result = MergePartition(query, index, lock);
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
           else if (dense_merge_) result = MergeDenseRange(query, lock);
 #endif
@@ -1576,7 +1588,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     } else if (to_merge >= 32768) {
       // Size destinations independently of the 32K scheduling quantum. A
       // moderate merge can already keep several destination workers busy.
-      const auto partitions = std::min<size_t>({8, groups_.size(), 1 + to_merge / 8192});
+      const auto partitions = std::min<size_t>(groups_.size(), 1 + to_merge / 8192);
       parallel_merge_.emplace(resource_.get(), *plan_, groups_.size(), partitions, nullptr);
     }
   }
@@ -1607,7 +1619,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     merge.next_partition[index] += groups_.size();
     if (++merge.targets_done == merge.targets.size()) {
       groups_.swap(merge.targets);
-      parallel_merge_.reset();
+      // The merged inputs hold every context's keys and sums. Freeing them
+      // here, on one context under the lock, took longer than the merge.
+      // Each context frees its own before it emits; the rest of the merge
+      // state is small and goes with the operator.
+      for (auto& input : merge.targets) input.release = true;
+      merge.sources.clear();
       merge_target_ = 0;
       for (size_t i = groups_.size(); i-- > 0;)
         group_slices_.push_back({i, 0, groups_[i].state->size(), true});

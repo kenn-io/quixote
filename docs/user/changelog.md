@@ -15,6 +15,10 @@ published to PyPI.
   Before, each thread recorded its matched rows while holding the join's lock.
   At SF 10 with 32 threads such joins run 1.4 to 3 times faster, and TPC-H Q13
   through SQL about 1.4 times faster.
+- `GROUP BY` with many groups now uses every worker thread to merge the
+  threads' partial results, where it used at most eight, and to free them,
+  where it used one. With 32 threads, queries with 50,000 to 15 million groups
+  run 1.3 to 3 times faster, and TPC-H Q10 through SQL about 2 times faster.
 - Fixed wrong results when one query reads the same relation twice and that
   relation has a `LIMIT`, a window function, `any_value` or a floating-point
   aggregate. A CTE with `LIMIT` that was joined to itself could return rows
