@@ -1299,42 +1299,89 @@ class BuildStore {
 
   // A single exact membership test settles a semi join, or a projected inner
   // join with unique build keys. A covering filter may omit null rejection.
-  bool TryScanMembership(JoinFilters* filters, const std::shared_ptr<BudgetResource>& resource,
-                         QueryState& query) {
+  // Returns the empty bitmap for that test, or null when the join needs its
+  // index. With defer_zero the caller clears the words before inserting.
+  std::shared_ptr<RuntimeFilter> MakeMembershipBitmap(const JoinFilters* filters,
+      const std::shared_ptr<BudgetResource>& resource, QueryState& query, bool defer_zero) const {
     if (!filters || filters->probe_gate || !plan_.left.input->scan || plan_.filter ||
-        !integer_.enabled || plan_.right_keys.size() != 1) return false;
+        !integer_.enabled || plan_.right_keys.size() != 1) return {};
     const bool inner = plan_.type == JoinType::Inner;
     if (inner) {
       if (!plan_.schema.fields.empty() &&
           (plan_.output_columns.empty() || plan_.output_columns.back() >= plan_.left.plan->schema.fields.size()))
-        return false;
-    } else if (plan_.type != JoinType::LeftSemi) return false;
+        return {};
+    } else if (plan_.type != JoinType::LeftSemi) return {};
     const auto range = integer_.range();
     const auto values = integer_.Values(0);
-    if (values.empty()) return false;
+    if (values.empty()) return {};
     const auto cap = FilterCapacity(values.size(), query);
     const auto words = (uint64_t(range.high) - uint64_t(range.low)) / 64 + 1;
-    if (words > std::bit_floor(cap / 8)) return false;
+    if (words > std::bit_floor(cap / 8)) return {};
     std::shared_ptr<RuntimeFilter> bitmap;
     try {
       // The exact bitmap can replace both the lookup index and the gather.
       bitmap = std::allocate_shared<RuntimeFilter>(ResourceAllocator<RuntimeFilter>(resource),
-          range.low, range.high, values.size(), cap, resource.get(), inner && words <= (1 << 19));
+          range.low, range.high, values.size(), cap, resource.get(), inner && words <= (1 << 19), defer_zero);
     } catch (const EngineError& error) {
-      if (error.code() == ErrorCode::ResourceLimit) return false;
+      if (error.code() == ErrorCode::ResourceLimit) return {};
       throw;
     }
-    if (!bitmap->dense()) return false;
+    if (!bitmap->dense()) return {};
+    return bitmap;
+  }
+
+  // Binds a filled membership bitmap to the probe scan. Returns false when the
+  // join needs its index after all: an inner join with a repeated build key,
+  // or a scan that the filter would not reduce.
+  bool PublishMembership(JoinFilters& filters, std::shared_ptr<RuntimeFilter> bitmap) const {
+    const auto values = integer_.Values(0);
+    if (plan_.type == JoinType::Inner && bitmap->distinct_keys() != values.size()) return false;
+    auto& binding = filters.keys.front();
+    bitmap->SetPruningKeys(values);
+    if (!filters.scan->NeedsRuntimeFilter(binding.source_column, *bitmap)) return false;
+    binding.filter = std::move(bitmap);
+    return true;
+  }
+
+  bool TryScanMembership(JoinFilters* filters, const std::shared_ptr<BudgetResource>& resource,
+                         QueryState& query) {
+    auto bitmap = MakeMembershipBitmap(filters, resource, query, false);
+    if (!bitmap) return false;
+    const auto values = integer_.Values(0);
     for (size_t start = 0; start < values.size(); start += 32768) {
       if (query.IsTerminal()) return false;
       for (auto key : values.subspan(start, std::min<size_t>(32768, values.size() - start))) bitmap->Insert(key);
     }
-    if (inner && bitmap->distinct_keys() != values.size()) return false;
-    auto& binding = filters->keys.front();
-    bitmap->SetPruningKeys(values);
-    if (!filters->scan->NeedsRuntimeFilter(binding.source_column, *bitmap)) return false;
-    binding.filter = std::move(bitmap);
-    return true;
+    return PublishMembership(*filters, std::move(bitmap));
+  }
+
+  // The same test for a large build: the contexts clear and fill the bitmap
+  // as RunFilterZero and RunFilterInsert tasks, and FinishScanMembership
+  // settles it. Returns the task counts, or nothing when the join needs its
+  // index.
+  std::optional<std::pair<size_t, size_t>> PrepareScanMembership(JoinFilters* filters,
+      const std::shared_ptr<BudgetResource>& resource, size_t contexts, QueryState& query) {
+    auto bitmap = MakeMembershipBitmap(filters, resource, query, true);
+    if (!bitmap) return {};
+    parallel_filters_.clear();
+    filter_zero_tasks_.clear();
+    filter_insert_tasks_.clear();
+    parallel_filters_.push_back(ParallelFilter{0, 0, bitmap, false});
+    AddFilterTasks(0, *bitmap, integer_.Values(0).size(), contexts);
+    filter_insert_distinct_.assign(filter_insert_tasks_.size(), 0);
+    return std::pair{filter_zero_tasks_.size(), filter_insert_tasks_.size()};
+  }
+
+  bool FinishScanMembership(JoinFilters& filters) {
+    auto bitmap = std::move(parallel_filters_.front().filter);
+    uint64_t distinct = 0;
+    for (const auto added : filter_insert_distinct_) distinct += added;
+    bitmap->AddDistinct(distinct);
+    parallel_filters_.clear();
+    filter_zero_tasks_.clear();
+    filter_insert_tasks_.clear();
+    filter_insert_distinct_.clear();
+    return PublishMembership(filters, std::move(bitmap));
   }
 
   void MakeFilters(JoinFilters& filters, const std::shared_ptr<BudgetResource>& resource,
@@ -1421,28 +1468,33 @@ class BuildStore {
           range.low, range.high, count, range_only ? 0 : cap, resource.get(), integer_.ordered(), true);
       const size_t pf_idx = parallel_filters_.size();
       parallel_filters_.push_back(ParallelFilter{b, key, filter, range_only});
-      const size_t words = filter->words().size();
-      if (words) {
-        if (words < 8192) {
-          filter->ClearRange(0, words);
-        } else {
-          const size_t zero_parts = std::min<size_t>({contexts, words / 4096});
-          for (size_t p = 0; p < zero_parts; ++p) {
-            const size_t lo = words * p / zero_parts;
-            const size_t hi = words * (p + 1) / zero_parts;
-            if (lo < hi) filter_zero_tasks_.push_back({filter.get(), lo, hi});
-          }
-        }
-        const size_t ins_parts = std::max<size_t>(1, std::min<size_t>({contexts, values.size() / 32768}));
-        for (size_t p = 0; p < ins_parts; ++p) {
-          const size_t lo = values.size() * p / ins_parts;
-          const size_t hi = values.size() * (p + 1) / ins_parts;
-          if (lo < hi) filter_insert_tasks_.push_back({pf_idx, lo, hi});
-        }
-      }
+      AddFilterTasks(pf_idx, *filter, values.size(), contexts);
     }
     filter_insert_distinct_.assign(filter_insert_tasks_.size(), 0);
     return {filter_zero_tasks_.size(), filter_insert_tasks_.size()};
+  }
+
+  // Splits clearing a filter's words and inserting `keys` keys between the
+  // contexts. A small bitmap is cleared at once.
+  void AddFilterTasks(size_t pf_index, RuntimeFilter& filter, size_t keys, size_t contexts) {
+    const size_t words = filter.words().size();
+    if (!words) return;
+    if (words < 8192) {
+      filter.ClearRange(0, words);
+    } else {
+      const size_t zero_parts = std::min<size_t>({contexts, words / 4096});
+      for (size_t p = 0; p < zero_parts; ++p) {
+        const size_t lo = words * p / zero_parts;
+        const size_t hi = words * (p + 1) / zero_parts;
+        if (lo < hi) filter_zero_tasks_.push_back({&filter, lo, hi});
+      }
+    }
+    const size_t ins_parts = std::max<size_t>(1, std::min<size_t>({contexts, keys / 32768}));
+    for (size_t p = 0; p < ins_parts; ++p) {
+      const size_t lo = keys * p / ins_parts;
+      const size_t hi = keys * (p + 1) / ins_parts;
+      if (lo < hi) filter_insert_tasks_.push_back({pf_index, lo, hi});
+    }
   }
 
   void RunFilterZero(size_t task) {
@@ -2511,9 +2563,8 @@ class JoinState {
         }
         complete_publish();
       };
-      auto finalize_index = [&]() -> InvokeResult {
-        if (TrackMatchedRight(plan_.type)) matched_build_.Resize(store_->row_count());
-        filter_only_ = store_->TryScanMembership(filters, resource_, query);
+      // Called once it is known whether a scan filter settles the join.
+      auto finish_index = [&]() -> InvokeResult {
         if (query.IsTerminal()) return InvokeResult::Cancelled;
         if (filter_only_) {
           store_.reset();
@@ -2529,6 +2580,24 @@ class JoinState {
           }
         }
         return InvokeResult::Ready;
+      };
+      auto finalize_index = [&]() -> InvokeResult {
+        if (TrackMatchedRight(plan_.type)) matched_build_.Resize(store_->row_count());
+        if (store_->CanParallelMakeFilters(locals_.size())) {
+          // A large build fills the membership bitmap on every context.
+          const auto tasks = store_->PrepareScanMembership(filters, resource_, locals_.size(), query);
+          if (query.IsTerminal()) return InvokeResult::Cancelled;
+          if (tasks) {
+            membership_zero_tasks_.store(tasks->first, std::memory_order_release);
+            membership_insert_tasks_.store(tasks->second, std::memory_order_release);
+            build_phase_.store(tasks->first ? BuildPhase::MembershipZero : BuildPhase::MembershipInsert,
+                               std::memory_order_release);
+            return InvokeResult::Ready;
+          }
+        } else {
+          filter_only_ = store_->TryScanMembership(filters, resource_, query);
+        }
+        return finish_index();
       };
       const auto phase_state = build_phase_.load(std::memory_order_acquire);
       bool wake = false;
@@ -2657,6 +2726,30 @@ class JoinState {
         store_->Build(task, Local(index).lookup, query);
         if (completed_.fetch_add(1, std::memory_order_acq_rel) + 1 == partitions) {
           publish();
+          wake = true;
+        }
+      } else if (phase_state == BuildPhase::MembershipZero) {
+        const auto total = membership_zero_tasks_.load(std::memory_order_acquire);
+        const auto task = next_membership_zero_.fetch_add(1, std::memory_order_relaxed);
+        if (task >= total) return InvokeResult::Waiting;
+        ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
+        store_->RunFilterZero(task);
+        if (completed_membership_zero_.fetch_add(1, std::memory_order_acq_rel) + 1 == total) {
+          if (query.IsTerminal()) return InvokeResult::Cancelled;
+          build_phase_.store(BuildPhase::MembershipInsert, std::memory_order_release);
+          wake = true;
+        }
+      } else if (phase_state == BuildPhase::MembershipInsert) {
+        const auto total = membership_insert_tasks_.load(std::memory_order_acquire);
+        const auto task = next_membership_insert_.fetch_add(1, std::memory_order_relaxed);
+        if (task >= total) return InvokeResult::Waiting;
+        ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
+        store_->RunFilterInsert(task, query);
+        if (completed_membership_insert_.fetch_add(1, std::memory_order_acq_rel) + 1 == total) {
+          if (query.IsTerminal()) return InvokeResult::Cancelled;
+          filter_only_ = store_->FinishScanMembership(*filters);
+          const auto result = finish_index();
+          if (result == InvokeResult::Cancelled) return result;
           wake = true;
         }
       } else if (phase_state == BuildPhase::FilterZero) {
@@ -3120,11 +3213,17 @@ class JoinState {
   size_t tail_position_ = 0;
   std::pmr::vector<std::shared_ptr<ProbeContext>> locals_;
   bool filter_non_throwing_ = false;
-  enum class BuildPhase : uint8_t { Ingest, Extract, Build, FilterZero, FilterInsert };
+  enum class BuildPhase : uint8_t {
+    Ingest, Extract, MembershipZero, MembershipInsert, Build, FilterZero, FilterInsert
+  };
   std::atomic<bool> received_build_batch_{false};
   std::atomic<BuildPhase> build_phase_{BuildPhase::Ingest};
   std::atomic<size_t> extract_tasks_{0}, next_extract_{0}, completed_extract_{0};
   std::atomic<size_t> partitions_{0}, next_partition_{0}, completed_{0};
+  // The membership bitmap has its own counters: a join whose bitmap does not
+  // settle it goes on to build its index and its ordinary filters.
+  std::atomic<size_t> membership_zero_tasks_{0}, next_membership_zero_{0}, completed_membership_zero_{0};
+  std::atomic<size_t> membership_insert_tasks_{0}, next_membership_insert_{0}, completed_membership_insert_{0};
   std::atomic<size_t> filter_zero_tasks_{0}, next_filter_zero_{0}, completed_filter_zero_{0};
   std::atomic<size_t> filter_insert_tasks_{0}, next_filter_insert_{0}, completed_filter_insert_{0};
   std::mutex mutex_;

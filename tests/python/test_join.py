@@ -682,6 +682,35 @@ def test_build_rows_after_probe_keep_order_across_build_batches(how, workers):
     assert join["batches_out"] <= 10
 
 
+@pytest.mark.parametrize("how", ["inner", "semi"])
+@pytest.mark.parametrize("repeated", [False, True])
+def test_large_build_as_scan_filter(tmp_path, how, repeated):
+    import os
+    import pyarrow.parquet as pq
+
+    if not os.environ.get("QUIXOTE_TEST_PARQUET"):
+        pytest.skip("Parquet component")
+    # A build of 200,000 keys is filled into the scan's membership filter by
+    # several contexts. An inner join with a repeated build key cannot use the
+    # filter alone and must still return each pair.
+    rows, keep = 600_000, 200_000
+    path = tmp_path / "probe.parquet"
+    pq.write_table(pa.table({"k": range(rows), "v": [i % 7 for i in range(rows)]}), path, row_group_size=50_000)
+    keys = [i * 3 for i in range(keep)]
+    build = pa.table({"k": keys + ([keys[5]] if repeated else [])})
+    with make_runtime(cpu_threads=8) as runtime, qe.Session(runtime) as session:
+        joined = session.scan_parquet(path).join(session.from_arrow(build), "k", how=how).select("k", "v")
+        result = joined.collect(profile=True)
+        table = pa.table(result)
+        scan, = [op for op in result.profile.operators if op["name"] == "ParquetScan"]
+    expected = sorted(keys + ([keys[5]] if repeated and how == "inner" else []))
+    assert sorted(table["k"].to_pylist()) == expected
+    assert table["v"].to_pylist() == [k % 7 for k in table["k"].to_pylist()]
+    # The filter leaves the scan only the rows whose key is in the build.
+    assert scan["rows_out"] == keep
+    assert runtime.stats()["working_live_bytes"] == 0
+
+
 def test_full_join_keeps_probe_rows_outside_parquet_build_range(tmp_path):
     import os
     import pyarrow.parquet as pq

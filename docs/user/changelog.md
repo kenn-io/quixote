@@ -10,6 +10,9 @@ published to PyPI.
 
 ## Unreleased
 
+- A semi join, or an inner join that only filters, with a large build side now
+  prepares its scan filter on all worker threads. With 32 threads a join of
+  `lineitem` to a 15M-key build runs about 1.7 times faster at SF 10.
 - Right semi and anti joins, and the unmatched rows of right and full outer
   joins, are now emitted by all worker threads after the probe, in full
   batches. One thread emitted them before, one build batch at a time. TPC-H

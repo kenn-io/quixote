@@ -316,14 +316,31 @@ Still open at 64 cores:
   the voluntary context switches per run rose from about 29,000 to about
   36,000, because 32 contexts now feed the consumer after the probe where one
   did; a join that spilled still emits these rows from one context.
-- **Remaining SQL gaps at SF 10 (runs for #150, best of two best-of-3 rounds,
-  SQL against hand-written):** Q10 384 ms against 109 ms (multi-key `GROUP BY`,
-  #148), Q21 220 ms against 134 ms after the change above (it reads `lineitem`
-  three times where the hand-written plan reads it twice, and a 7.3M-key scan
-  filter is built on one thread in about 25 ms), Q17 108 ms against 66 ms, Q22
-  33 ms against 18 ms, Q11 28 ms against 17 ms and Q13 106 ms against 79 ms.
-  The rest are within 1.3 times. These are diagnostic timings on a busy host,
-  not suite results; SF 100 is not remeasured.
+- **A large build that becomes a scan filter is filled on every context:** a
+  semi join, or an inner join that needs no column of its build side and has
+  unique build keys, is settled by an exact bitmap of the build keys that the
+  probe scan tests. One context filled that bitmap. Ordinary join filters of
+  the same size were already filled in parallel; a build of 65,536 keys or
+  more now uses the same tasks. At SF 10 (`ccfb050` plus this change; shared
+  128-CPU Linux host under load averages of 31 to 54, 32 threads, three
+  alternating rounds of best-of-5 warm runs) `lineitem JOIN orders` on a
+  15M-key build counted in 67 to 68 ms instead of 115 to 117 ms, `lineitem`
+  filtered by a 7.3M-key `IN` subquery on `orders` in 98 to 115 ms instead of
+  126 to 130 ms, and Q21 through SQL fell from 248–251 ms to 216–225 ms.
+  Builds of 2M and 1.5M keys gained 3 to 8 ms; smaller builds, process CPU
+  time and voluntary context switches did not change. Limitations: measured on
+  Linux x86-64 only; a join that spilled is not affected.
+- **Remaining SQL gaps at SF 10 (`ccfb050`, load averages of 25 to 28, best
+  of two best-of-3 rounds, SQL against hand-written):** all 22 queries take
+  1,885 ms through SQL and 1,616 ms hand-written; before the outer-join and
+  `GROUP BY` changes (`313227d`) the SQL total was 2,203 ms. Q11 34 ms against
+  18 ms, Q17 114 ms against 70 ms, Q10 194 ms against 123 ms (the per-row cost
+  of a multi-key `GROUP BY`, #148), Q22 32 ms against 21 ms, Q21 218 ms
+  against 147 ms before the change above (it reads `lineitem` three times
+  where the hand-written plan reads it twice), Q18 68 ms against 50 ms, Q19
+  83 ms against 63 ms and Q13 106 ms against 85 ms. The rest are within 1.2
+  times. Q11, Q17, Q22 and Q18 are not diagnosed. These are diagnostic timings
+  on a busy host, not suite results; SF 100 is not remeasured.
 - ADBC 1.1 driver: `Quixote::adbc` (static) and `libquixote_adbc` (exports only
   `AdbcDriverInit` and `QuixoteAdbcDriverInit`; links no Arrow, Python or Parquet
   shared library), bundled in the Python package as `quixote.adbc`. Checked by
