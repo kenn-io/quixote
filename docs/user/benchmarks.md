@@ -293,9 +293,13 @@ plans, Quixote SQL, and DuckDB directly.
 used for hand-written plans. At SF 100, Quixote SQL currently peaks at 52.4 GiB
 and needs a separate `suite.py` run with raised memory limits and a fresh
 `--out-dir` (resuming an existing `suite.py` directory rejects changed memory
-limits):
+limits). After `run.py` has built the Quixote package, generate the SF 100
+dataset if you do not already have it under `build/tpch-data/sf100`, then run
+`suite.py`:
 
 ```sh
+uv run --no-project benchmarks/tpch/generate.py build/tpch-data/sf100 \
+  --scale 100 --threads 64 --timing-runs 1
 uv run --no-sync python benchmarks/tpch/suite.py \
   --data-dir build/tpch-data/sf100 \
   --out-dir build/tpch-results/sf100-sql \
