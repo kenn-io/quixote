@@ -662,3 +662,65 @@ def test_quixote_sql_suite_command_normalization_and_scaling_overlay(tmp_path: P
     summary = bench_run.summarize(primary)
     assert "| Threads | Quixote | Quixote (SQL) |" in summary
     assert "| 8 | 22.00 | 35.00 |" in summary
+
+
+def test_polars_suite_command_multi_baseline_overlay_and_scaling_svg(tmp_path: Path, monkeypatch):
+    import argparse
+    from benchmarks.tpch import run as bench_run
+    from benchmarks.tpch import suite
+
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import render_benchmark_charts as charts
+
+    args = argparse.Namespace(
+        data_dir=tmp_path / "data",
+        runs=3,
+        io_threads=8,
+        memory_limit="16 GiB",
+        query_memory_limit="8 GiB",
+        build_dir=tmp_path / "build",
+    )
+    out = tmp_path / "polars-8t.json"
+    cmd, env = suite.engine_command("polars", args, 8, out)
+    assert "benchmarks/tpch/bench_polars.py" in cmd
+    assert env == {"POLARS_MAX_THREADS": "8"}
+
+    competitors = _scaling_dir(
+        tmp_path, "competitors", "a" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("quixote", 8, 50.0), ("duckdb", 8, 30.0), ("acero", 8, 60.0), ("datafusion", 8, 55.0)],
+    )
+    polars_sweep = _scaling_dir(
+        tmp_path, "polars_sweep", "b" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("polars", 8, 25.0)],
+    )
+    _edit_report(polars_sweep, "polars-8t.json", lambda r: r.update(version="2.2.0"))
+    primary = _scaling_dir(
+        tmp_path, "primary", "c" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("quixote", 8, 12.5)],
+    )
+
+    data = charts.load_scaling(primary, baseline_dir=[polars_sweep, competitors])
+    assert set(data["totals"]) == {"quixote", "polars", "duckdb", "acero", "datafusion"}
+    assert data["versions"]["polars"] == "2.2.0"
+    for mode in ("light", "dark"):
+        svg = charts.render_scaling_svg(data, mode)
+        assert "Polars" in svg and "25.0s" in svg and "Polars 2.2.0" in svg
+        assert "Quixote, Polars &amp; Acero: hand-written plans · DuckDB &amp; DataFusion: SQL" in svg
+
+    # CLI accepts repeatable --baseline-dir flags.
+    out_dir = tmp_path / "assets"
+    monkeypatch.setattr(sys, "argv", [
+        "render_benchmark_charts.py", "--scaling-dir", str(primary),
+        "--baseline-dir", str(polars_sweep),
+        "--baseline-dir", str(competitors),
+        "--out-dir", str(out_dir),
+    ])
+    charts.main()
+    light = (out_dir / "tpch-scaling-light.svg").read_text()
+    assert "Polars 2.2.0" in light and "25.0s" in light
+
+    # run.summarize renders the Polars column when present.
+    _rewrite(polars_sweep / "suite.json", lambda m: m.update(data_scale="100"))
+    summary = bench_run.summarize(polars_sweep)
+    assert "| Threads | Polars |" in summary
+    assert "| 8 | 25.00 |" in summary
