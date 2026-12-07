@@ -135,6 +135,12 @@ and ADBC APIs, installed-artifact checks and the short user guide in
 - Coordinate CPU and I/O through the shared runtime. Async dependencies are
   allowed when measurements justify them. Keep contexts independent of worker
   identity; no thread-indexed aggregate state or production affinity policy.
+- Be suspicious of every mutex or lock. Prefer atomics and lock-free data
+  structures wherever possible, and do no per-row work while holding a lock
+  (#150). Avoid unnecessary thread context switches, as in morsel-driven
+  parallelism: a worker should go on running morsels, not block or park. When
+  a change touches a shared path, count voluntary context switches and
+  blocking waits by call site before and after.
 - Preserve accounting by allocation capacity, output order, buffer leases and
   stream progress. Delivered storage transfers to held bytes; retaining earlier
   batches must not block the next pull. Streaming EOF must still be signaled.
