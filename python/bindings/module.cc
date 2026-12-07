@@ -10,6 +10,12 @@
 #ifdef QUIXOTE_WITH_TBB
 #include "quixote/tbb.h"
 #endif
+#ifdef QUIXOTE_WITH_VORTEX
+#include "quixote/vortex.h"
+#include "sql/catalog.h"
+#include "vortex/write.h"
+#endif
+#include <filesystem>
 #include <charconv>
 #include <limits>
 #include <string_view>
@@ -179,6 +185,47 @@ std::vector<std::string> FilePaths(nb::handle input) {
   for (auto item : input) paths.push_back(FilePath(item));
   return paths;
 }
+// A path list names Vortex input when every entry is a .vortex file or a
+// directory holding .vortex files and no .parquet files; otherwise Parquet.
+bool VortexPaths(const std::vector<std::string>& paths) {
+#ifdef QUIXOTE_WITH_VORTEX
+  for (const auto& text : paths) {
+    const auto path = detail::PathFromText(text);
+    std::error_code ec;
+    if (std::filesystem::is_directory(path, ec)) {
+      bool vortex = false;
+      for (const auto& entry : std::filesystem::directory_iterator(path, ec)) {
+        std::error_code entry_ec;
+        const auto entry_st = std::filesystem::status(entry.path(), entry_ec);
+        if (entry_ec || !std::filesystem::is_regular_file(entry_st)) continue;
+        if (entry.path().extension() == ".parquet") return false;
+        vortex |= entry.path().extension() == ".vortex";
+      }
+      if (!vortex) return false;
+    } else if (path.extension() != ".vortex") {
+      return false;
+    }
+  }
+  return !paths.empty();
+#else
+  (void)paths;
+  return false;
+#endif
+}
+#ifdef QUIXOTE_WITH_VORTEX
+// Directories become their sorted .vortex files, as read_vortex does.
+std::vector<std::string> VortexFiles(const std::vector<std::string>& paths) {
+  std::vector<std::string> files;
+  for (const auto& path : paths) {
+    auto expanded = detail::CatalogAccess::ExpandFilePath(path, "vortex");
+    files.insert(files.end(), expanded.begin(), expanded.end());
+  }
+  return files;
+}
+#endif
+[[noreturn, maybe_unused]] void NoVortex() {
+  throw EngineError(ErrorCode::NotImplemented, "Quixote was built without Vortex support");
+}
 template <class Operation, class Finish>
 auto Wait(Operation& operation, Finish finish) {
   try {
@@ -210,6 +257,12 @@ Query SqlSource(PySession& session, nb::handle source) {
     return *query.value;
   }
   if (IsPathLike(source) || IsPathList(source)) {
+#ifdef QUIXOTE_WITH_VORTEX
+    if (auto paths = FilePaths(source); VortexPaths(paths)) {
+      WithoutGil unlock;
+      return ScanVortex(*session.value, VortexFiles(paths));
+    }
+#endif
 #ifdef QUIXOTE_WITH_PARQUET
     auto paths = FilePaths(source);
     WithoutGil unlock;
@@ -250,6 +303,13 @@ void RegisterSource(PySession& session, std::string name, nb::handle source) {
     return;
   }
   if (IsPathLike(source) || IsPathList(source)) {
+#ifdef QUIXOTE_WITH_VORTEX
+    if (auto paths = FilePaths(source); VortexPaths(paths)) {
+      WithoutGil unlock;
+      RegisterVortex(*session.value, std::move(name), VortexFiles(paths));
+      return;
+    }
+#endif
 #ifdef QUIXOTE_WITH_PARQUET
     auto paths = FilePaths(source);
     WithoutGil unlock;
@@ -356,6 +416,9 @@ void Bind(nb::module_& module) {
 #ifdef QUIXOTE_WITH_PARQUET
       EnableParquetSql(*session);
 #endif
+#ifdef QUIXOTE_WITH_VORTEX
+      EnableVortexSql(*session);
+#endif
       new (self) PySession{std::move(session)};
     }, "runtime"_a, nb::kw_only(), "query_memory_limit"_a = "128 MiB")
     .def("from_arrow", FromArrow, "input"_a,
@@ -378,9 +441,27 @@ void Bind(nb::module_& module) {
 #endif
     }, "path"_a, nb::kw_only(), "columns"_a = nb::none(),
        "Scan a local path, directory, glob pattern, or iterable of them in order. columns limits input fields.\nMetadata is read during planning; data reads and decode run on execution.")
+    .def("scan_vortex", [](PySession& self, nb::handle path,
+                          std::optional<std::vector<std::string>> columns) -> std::unique_ptr<PyQuery> {
+#ifdef QUIXOTE_WITH_VORTEX
+      std::vector<std::string> paths;
+      if (PyUnicode_Check(path.ptr()) || PyBytes_Check(path.ptr()) || PyByteArray_Check(path.ptr()) ||
+          PyObject_HasAttrString(path.type().ptr(), "__fspath__")) {
+        paths.push_back(FilePath(path));
+      } else {
+        for (auto item : path) paths.push_back(FilePath(item));
+      }
+      WithoutGil unlock;
+      return std::make_unique<PyQuery>(ScanVortex(*self.value, paths, std::move(columns)), self.value);
+#else
+      (void)self; (void)path; (void)columns;
+      NoVortex();
+#endif
+    }, "path"_a, nb::kw_only(), "columns"_a = nb::none(),
+       "Scan a local Vortex file or an iterable of files in order. columns limits input fields.\nMetadata is read during planning; data reads run on execution.")
     .def("register", RegisterSource, "name"_a, "source"_a,
          "Register a SQL table name. source is a Query, Result, Batch, Arrow PyCapsule producer,\n"
-         "or a Parquet file, directory, glob pattern, or list of them. Arrow streams are materialized once.\n"
+         "or a Parquet or Vortex file, directory, glob pattern, or list of them. Arrow streams are materialized once.\n"
          "Registering an existing name replaces it.")
     .def("unregister", [](PySession& self, std::string_view name) {
       WithoutGil unlock; return self.value->Unregister(name);
@@ -712,6 +793,24 @@ void Bind(nb::module_& module) {
     }, "path"_a, nb::kw_only(), "compression"_a = "zstd", "row_group_rows"_a = 131072,
        "page_rows"_a = 8192, "overwrite"_a = false, "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(), "profile"_a = false,
        "Execute a bounded local Parquet write. compression is zstd, snappy, lz4, gzip or uncompressed.\nPaths accept str/PathLike[str]; overwrite is explicit. Waits for footer/close\nand removes a newly created partial output on failure.")
+    .def("sink_vortex", [](const PyQuery& self, nb::handle path, bool overwrite, nb::handle memory,
+                           nb::handle contexts, bool profile) -> std::optional<QueryProfile> {
+#ifdef QUIXOTE_WITH_VORTEX
+      const auto native_path = FilePath(path);
+      CheckSignals(); const auto execution = Options(memory, contexts, profile);
+      auto operation = [&] {
+        WithoutGil unlock;
+        return detail::vortex::StartWrite(*self.value, native_path, {.overwrite = overwrite}, execution);
+      }();
+      return Wait(operation, [&] { return operation.Finish(); });
+#else
+      (void)self; (void)path; (void)overwrite; (void)memory; (void)contexts; (void)profile;
+      NoVortex();
+#endif
+    }, "path"_a, nb::kw_only(), "overwrite"_a = false, "memory_limit"_a = nb::none(),
+       "max_contexts"_a = nb::none(), "profile"_a = false,
+       "Execute a local Vortex write. Paths accept str/PathLike[str]; overwrite is explicit.\n"
+       "The file appears only after a complete write; failure leaves no output.")
     .def("collect", [](const PyQuery& self, nb::handle memory, nb::handle contexts, bool profile) {
       CheckSignals(); const auto options = Options(memory, contexts, profile);
       auto collection = [&] { WithoutGil unlock; return detail::QueryAccess::StartCollect(*self.value, options); }();
@@ -726,6 +825,7 @@ void Bind(nb::module_& module) {
        "Start bounded batch production. Iterate the single cursor or export it through Arrow.\nRetaining delivered batches does not block later pulls. Close or use a with block.\nmemory_limit and max_contexts have the same meaning as in collect().");
   auto query_type = module.attr("Query");
   query_type.attr("write_parquet") = query_type.attr("sink_parquet");
+  query_type.attr("write_vortex") = query_type.attr("sink_vortex");
   nb::class_<PyGroupedQuery>(module, "GroupedQuery", "Grouped query builder; agg binds its reductions and returns a Query.")
     .def("agg", [](const PyGroupedQuery& self, nb::args expressions) {
       std::vector<Expr> aggregates; aggregates.reserve(expressions.size());

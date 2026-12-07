@@ -1,0 +1,861 @@
+// SPDX-License-Identifier: MIT
+#include "sql/cardinality.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <unordered_map>
+#include <vector>
+
+#include "expression.h"
+#include "join.h"
+#include "query.h"
+#include "scan.h"
+#include "shared_subplan.h"
+
+namespace quixote::sql {
+namespace {
+
+using detail::BoundExpr;
+using detail::BoundPlan;
+using detail::Input;
+using detail::Int128;
+using detail::Op;
+using detail::ScanColumnStats;
+
+constexpr double kDefaultUnknownRows = 10000.0;
+constexpr double kMaxEstimate = 1e300;
+constexpr double kDefaultEqSel = 0.1;
+constexpr double kDefaultRangeSel = 0.33;
+constexpr double kDefaultBetweenSel = 0.25;
+constexpr double kDefaultLikeSel = 0.1;
+constexpr double kDefaultNullSel = 0.05;
+constexpr double kDefaultUnknownSel = 0.5;
+
+double ClampPositive(double value, double upper) {
+  if (!std::isfinite(upper) || upper <= 0.0) return 0.0;
+  const double capped = std::min(kMaxEstimate, upper);
+  const double floor_val = std::min(1.0, capped);
+  if (!std::isfinite(value)) return capped;
+  return std::min(capped, std::max(floor_val, value));
+}
+
+double SafeProduct(double a, double b) {
+  if (a <= 0.0 || b <= 0.0) return 0.0;
+  if (!std::isfinite(a) || !std::isfinite(b)) return kMaxEstimate;
+  if (a > kMaxEstimate / b) return kMaxEstimate;
+  return a * b;
+}
+
+const BoundExpr* UnwrapLosslessCol(const BoundExpr* e) {
+  while (e && e->op == Op::Cast && e->left) {
+    const Type from = e->left->type;
+    const Type to = e->type;
+    const bool lossless_int = from.integer_bits() && to.integer_bits() &&
+                              from.is_unsigned_integer() == to.is_unsigned_integer() &&
+                              to.integer_bits() >= from.integer_bits();
+    const bool lossless_dec =
+        (from.integer_bits() && to.id() == TypeId::Decimal128) ||
+        (from.id() == TypeId::Decimal128 && to.id() == TypeId::Decimal128 && to.scale() >= from.scale());
+    if (!lossless_int && !lossless_dec) break;
+    e = e->left.get();
+  }
+  return (e && e->op == Op::Column) ? e : nullptr;
+}
+
+const BoundExpr* UnwrapLiteral(const BoundExpr* e) {
+  if (!e) return nullptr;
+  if (e->op == Op::Literal) return e;
+  return nullptr;
+}
+
+struct ScaledIntBound {
+  int64_t value = 0;
+  bool open = false;
+  bool exact = true;  // false when rounding occurred (cannot match point equality)
+};
+
+enum class BoundDir : uint8_t { Exact, Lower, Upper };
+
+Int128 FloorDiv128(Int128 num, Int128 den) {
+  Int128 q = num / den;
+  Int128 r = num % den;
+  if (r < 0) --q;
+  return q;
+}
+
+Int128 CeilDiv128(Int128 num, Int128 den) {
+  Int128 q = num / den;
+  Int128 r = num % den;
+  if (r > 0) ++q;
+  return q;
+}
+
+// Convert a numeric/decimal/date/time literal into `col_type`'s unscaled integer
+// coordinates with mathematically exact direction-aware rounding when the literal
+// has more fractional decimal digits than `col_type`.
+std::optional<ScaledIntBound> LiteralAsColumnBound(const BoundExpr& lit, Type col_type,
+                                                   BoundDir dir, bool open) {
+  if (lit.type.is_floating() || lit.type.has_byte_offsets() || lit.type == Type::Boolean) {
+    return std::nullopt;
+  }
+  const bool is_dec_col = (col_type.id() == TypeId::Decimal128);
+  const bool is_int_like_col =
+      col_type.id() == TypeId::Int8 || col_type.id() == TypeId::Int16 ||
+      col_type.id() == TypeId::Int32 || col_type.id() == TypeId::Int64 ||
+      col_type.id() == TypeId::Date32 || col_type.id() == TypeId::kDate64 ||
+      col_type.id() == TypeId::Timestamp || col_type.id() == TypeId::kTime32 ||
+      col_type.id() == TypeId::kTime64;
+  if (!is_dec_col && !is_int_like_col) return std::nullopt;
+
+  // Temporal columns only compare directly with matching temporal units (not scaled decimals).
+  const bool is_temporal = col_type.id() == TypeId::Date32 || col_type.id() == TypeId::kDate64 ||
+                           col_type.id() == TypeId::Timestamp || col_type.id() == TypeId::kTime32 ||
+                           col_type.id() == TypeId::kTime64;
+  if (is_temporal && lit.type != col_type) return std::nullopt;
+
+  const int target_scale = is_dec_col ? col_type.scale() : 0;
+  const int src_scale = lit.type.id() == TypeId::Decimal128 ? lit.type.scale() : 0;
+  Int128 val = detail::LiteralNumber(lit);
+  bool exact = true;
+  bool eff_open = open;
+
+  if (src_scale < target_scale) {
+    const int diff = target_scale - src_scale;
+    if (diff > 18) return std::nullopt;
+    for (int i = 0; i < diff; ++i) {
+      if (val > std::numeric_limits<int64_t>::max() / 10 ||
+          val < std::numeric_limits<int64_t>::min() / 10) {
+        return std::nullopt;
+      }
+      val *= 10;
+    }
+  } else if (src_scale > target_scale) {
+    const int diff = src_scale - target_scale;
+    if (diff > 18) return std::nullopt;
+    Int128 denom = 1;
+    for (int i = 0; i < diff; ++i) denom *= 10;
+    const Int128 rem = val % denom;
+    if (rem == 0) {
+      val /= denom;
+    } else {
+      exact = false;
+      // Fractional value strictly between floor(val/denom) and ceil(val/denom):
+      // both > and >= tighten to closed >= ceil; both < and <= tighten to closed <= floor.
+      if (dir == BoundDir::Lower) {
+        val = CeilDiv128(val, denom);
+        eff_open = false;
+      } else if (dir == BoundDir::Upper) {
+        val = FloorDiv128(val, denom);
+        eff_open = false;
+      } else {
+        // Exact equality with a non-representable fractional literal cannot match.
+        return ScaledIntBound{0, false, false};
+      }
+    }
+  }
+  if (val < std::numeric_limits<int64_t>::min() || val > std::numeric_limits<int64_t>::max()) {
+    return std::nullopt;
+  }
+  return ScaledIntBound{static_cast<int64_t>(val), eff_open, exact};
+}
+
+bool IsAlwaysNullPredicate(const BoundExpr& expr) {
+  if (expr.op == Op::TypedNull) return true;
+  if (expr.op == Op::Not) return expr.left && IsAlwaysNullPredicate(*expr.left);
+  if (expr.op == Op::Equal || expr.op == Op::NotEqual || expr.op == Op::Less || expr.op == Op::LessEqual) {
+    return (expr.left && expr.left->op == Op::TypedNull) ||
+           (expr.right && expr.right->op == Op::TypedNull);
+  }
+  if (expr.op == Op::Between) {
+    const bool left_null = expr.left && expr.left->op == Op::TypedNull;
+    const bool lo_null = expr.right && expr.right->op == Op::TypedNull;
+    const bool hi_null = expr.otherwise && expr.otherwise->op == Op::TypedNull;
+    if (left_null) return true;
+    // BETWEEN SYMMETRIC with any NULL bound is always UNKNOWN; ordinary BETWEEN
+    // (x >= lo AND x <= hi) is always UNKNOWN only when both bounds are NULL.
+    if (expr.value != 0) return lo_null || hi_null;
+    return lo_null && hi_null;
+  }
+  return false;
+}
+
+void FlattenAnd(const BoundExpr& expr, std::vector<const BoundExpr*>& out) {
+  if (expr.op == Op::And && expr.left && expr.right) {
+    FlattenAnd(*expr.left, out);
+    FlattenAnd(*expr.right, out);
+    return;
+  }
+  out.push_back(&expr);
+}
+
+struct ColRangeConstraint {
+  bool has_int_lo = false, int_lo_open = false;
+  int64_t int_lo = 0;
+  bool has_int_hi = false, int_hi_open = false;
+  int64_t int_hi = 0;
+  bool has_generic_eq = false;
+  bool has_generic_lo = false;
+  bool has_generic_hi = false;
+  bool empty = false;
+};
+
+void TightenLower(ColRangeConstraint& r, int64_t v, bool open) {
+  if (!r.has_int_lo || v > r.int_lo || (v == r.int_lo && open)) {
+    r.has_int_lo = true;
+    r.int_lo = v;
+    r.int_lo_open = open;
+  }
+}
+
+void TightenUpper(ColRangeConstraint& r, int64_t v, bool open) {
+  if (!r.has_int_hi || v < r.int_hi || (v == r.int_hi && open)) {
+    r.has_int_hi = true;
+    r.int_hi = v;
+    r.int_hi_open = open;
+  }
+}
+
+double EstimatePredicateSelectivity(
+    const std::vector<const BoundExpr*>& conjuncts,
+    double rows,
+    const std::vector<ScanColumnStats>& col_stats);
+
+double EstimateSingleExprSelectivity(
+    const BoundExpr& expr,
+    double rows,
+    const std::vector<ScanColumnStats>& col_stats) {
+  switch (expr.op) {
+    case Op::Literal:
+      return expr.value ? 1.0 : 0.0;
+    case Op::TypedNull:
+      return 0.0;
+    case Op::And: {
+      std::vector<const BoundExpr*> cs;
+      FlattenAnd(expr, cs);
+      return EstimatePredicateSelectivity(cs, rows, col_stats);
+    }
+    case Op::Or: {
+      if (!expr.left || !expr.right) return kDefaultUnknownSel;
+      const double a = EstimateSingleExprSelectivity(*expr.left, rows, col_stats);
+      const double b = EstimateSingleExprSelectivity(*expr.right, rows, col_stats);
+      return std::clamp(a + b - a * b, 0.0, 1.0);
+    }
+    case Op::Not: {
+      if (!expr.left) return kDefaultUnknownSel;
+      const auto& inner = *expr.left;
+      // Under SQL 3VL, NOT(UNKNOWN) is UNKNOWN (filtered out), never TRUE.
+      if (IsAlwaysNullPredicate(inner)) return 0.0;
+      if (inner.op == Op::IsIn && inner.membership && inner.membership->has_null) return 0.0;
+      if (inner.op == Op::InExprs &&
+          std::ranges::any_of(inner.fields, [](const auto& f) { return f && f->op == Op::TypedNull; })) {
+        return 0.0;
+      }
+      // Ordinary NOT (x BETWEEN lo AND hi) with exactly one NULL bound simplifies under
+      // SQL 3VL: NOT(x >= NULL AND x <= hi) === (x > hi), NOT(x >= lo AND x <= NULL) === (x < lo).
+      if (inner.op == Op::Between && inner.value == 0 && inner.left && inner.right && inner.otherwise) {
+        const bool lo_null = inner.right->op == Op::TypedNull;
+        const bool hi_null = inner.otherwise->op == Op::TypedNull;
+        if (lo_null != hi_null) {
+          BoundExpr cmp{Op::Less, Type::Boolean, true};
+          if (lo_null) {
+            cmp.left = inner.otherwise;  // hi < x  (x > hi)
+            cmp.right = inner.left;
+          } else {
+            cmp.left = inner.left;       // x < lo
+            cmp.right = inner.right;
+          }
+          return EstimateSingleExprSelectivity(cmp, rows, col_stats);
+        }
+      }
+      const double a = EstimateSingleExprSelectivity(inner, rows, col_stats);
+      if (a <= 0.0) return 1.0;
+      if (a >= 1.0) return 0.0;
+      return std::clamp(1.0 - a, 0.01, 0.99);
+    }
+    case Op::IsNull: {
+      const auto* col = UnwrapLosslessCol(expr.left.get());
+      if (col && col->column < col_stats.size() && col_stats[col->column].null_count >= 0 && rows > 0.0) {
+        return std::clamp(static_cast<double>(col_stats[col->column].null_count) / rows, 0.0, 1.0);
+      }
+      return kDefaultNullSel;
+    }
+    case Op::IsNotNull: {
+      const auto* col = UnwrapLosslessCol(expr.left.get());
+      if (col && col->column < col_stats.size() && col_stats[col->column].null_count >= 0 && rows > 0.0) {
+        const double nn = rows - static_cast<double>(col_stats[col->column].null_count);
+        return std::clamp(nn / rows, 0.0, 1.0);
+      }
+      return 1.0 - kDefaultNullSel;
+    }
+    case Op::IsIn: {
+      if (!expr.membership) return kDefaultUnknownSel;
+      const auto& m = *expr.membership;
+      const size_t nvals = m.integers.size() + m.strings.size();
+      if (nvals == 0) return 0.0;
+      const auto* col = UnwrapLosslessCol(expr.left.get());
+      if (col && col->column < col_stats.size() && col_stats[col->column].has_int_bounds &&
+          !m.integers.empty() && col->type.id() != TypeId::Decimal128 &&
+          (!m.element_type || m.element_type->id() != TypeId::Decimal128)) {
+        const auto& st = col_stats[col->column];
+        size_t in_range = 0;
+        for (Int128 v : m.integers) {
+          if (v >= st.min_int && v <= st.max_int) ++in_range;
+        }
+        if (in_range == 0) return 0.0;
+        const double span = static_cast<double>(st.max_int) - static_cast<double>(st.min_int) + 1.0;
+        const double ndv = std::min(std::max(1.0, rows), std::max(1.0, span));
+        return std::clamp(static_cast<double>(in_range) / ndv, 0.0, 1.0);
+      }
+      return std::min(0.5, kDefaultEqSel * static_cast<double>(nvals));
+    }
+    case Op::InExprs: {
+      if (expr.fields.empty()) return 0.0;
+      return std::min(0.5, kDefaultEqSel * static_cast<double>(expr.fields.size()));
+    }
+    case Op::Like:
+    case Op::StartsWith:
+    case Op::EndsWith:
+    case Op::Contains:
+    case Op::RegexpLike:
+      return kDefaultLikeSel;
+    case Op::NotEqual: {
+      const auto* lhs_col = UnwrapLosslessCol(expr.left.get());
+      const auto* rhs_col = UnwrapLosslessCol(expr.right.get());
+      const auto* lhs_lit = UnwrapLiteral(expr.left.get());
+      const auto* rhs_lit = UnwrapLiteral(expr.right.get());
+      const BoundExpr* col = lhs_col && rhs_lit ? lhs_col : (rhs_col && lhs_lit ? rhs_col : nullptr);
+      const BoundExpr* lit = lhs_col && rhs_lit ? rhs_lit : (rhs_col && lhs_lit ? lhs_lit : nullptr);
+      if (col && lit && col->column < col_stats.size() && col_stats[col->column].has_int_bounds) {
+        if (auto iv = LiteralAsColumnBound(*lit, col->type, BoundDir::Exact, false)) {
+          if (!iv->exact) return 1.0;
+          const auto& st = col_stats[col->column];
+          if (iv->value < st.min_int || iv->value > st.max_int) return 1.0;
+          if (st.min_int == st.max_int && st.min_int == iv->value) return 0.0;
+          const double span = static_cast<double>(st.max_int) - static_cast<double>(st.min_int) + 1.0;
+          const double ndv = std::min(std::max(1.0, rows), std::max(1.0, span));
+          return std::clamp(1.0 - 1.0 / ndv, 0.0, 1.0);
+        }
+      }
+      return 1.0 - kDefaultEqSel;
+    }
+    case Op::Equal:
+    case Op::Less:
+    case Op::LessEqual:
+    case Op::Between: {
+      std::vector<const BoundExpr*> single{&expr};
+      return EstimatePredicateSelectivity(single, rows, col_stats);
+    }
+    case Op::IsDistinctFrom:
+      return 1.0 - kDefaultEqSel;
+    default:
+      return kDefaultUnknownSel;
+  }
+}
+
+double EstimatePredicateSelectivity(
+    const std::vector<const BoundExpr*>& conjuncts,
+    double rows,
+    const std::vector<ScanColumnStats>& col_stats) {
+  std::unordered_map<size_t, ColRangeConstraint> ranges;
+  double sel = 1.0;
+
+  for (const BoundExpr* expr : conjuncts) {
+    if (!expr) continue;
+    if (expr->op == Op::Between && expr->left && expr->right && expr->otherwise) {
+      // Positive BETWEEN with any NULL operand can never evaluate to TRUE (only FALSE or UNKNOWN).
+      if (expr->left->op == Op::TypedNull || expr->right->op == Op::TypedNull ||
+          expr->otherwise->op == Op::TypedNull) {
+        return 0.0;
+      }
+      const auto* col = UnwrapLosslessCol(expr->left.get());
+      const auto* lo_lit = UnwrapLiteral(expr->right.get());
+      const auto* hi_lit = UnwrapLiteral(expr->otherwise.get());
+      if (col && lo_lit && hi_lit) {
+        auto& r = ranges[col->column];
+        if (col->column < col_stats.size() && col_stats[col->column].has_int_bounds) {
+          // For BETWEEN SYMMETRIC, compare raw operands first so we round the smaller
+          // bound up (Lower) and the larger bound down (Upper).
+          const BoundExpr* first_lit = lo_lit;
+          const BoundExpr* second_lit = hi_lit;
+          if (expr->value != 0 && !first_lit->type.is_floating() && !second_lit->type.is_floating() &&
+              !first_lit->type.has_byte_offsets() && !second_lit->type.has_byte_offsets()) {
+            const int s0 = first_lit->type.id() == TypeId::Decimal128 ? first_lit->type.scale() : 0;
+            const int s1 = second_lit->type.id() == TypeId::Decimal128 ? second_lit->type.scale() : 0;
+            if (detail::CompareDecimal(detail::LiteralNumber(*first_lit), s0,
+                                       detail::LiteralNumber(*second_lit), s1) > 0) {
+              std::swap(first_lit, second_lit);
+            }
+          }
+          auto lo_v = LiteralAsColumnBound(*first_lit, col->type, BoundDir::Lower, false);
+          auto hi_v = LiteralAsColumnBound(*second_lit, col->type, BoundDir::Upper, false);
+          if (lo_v && hi_v) {
+            if (lo_v->value > hi_v->value) {
+              r.empty = true;
+              continue;
+            }
+            TightenLower(r, lo_v->value, lo_v->open);
+            TightenUpper(r, hi_v->value, hi_v->open);
+            continue;
+          }
+        }
+        r.has_generic_lo = true;
+        r.has_generic_hi = true;
+        continue;
+      }
+      sel *= kDefaultBetweenSel;
+      continue;
+    }
+
+    if ((expr->op == Op::Equal || expr->op == Op::Less || expr->op == Op::LessEqual) &&
+        expr->left && expr->right) {
+      if (expr->left->op == Op::TypedNull || expr->right->op == Op::TypedNull) {
+        return 0.0;
+      }
+      const auto* lhs_col = UnwrapLosslessCol(expr->left.get());
+      const auto* rhs_col = UnwrapLosslessCol(expr->right.get());
+      const auto* lhs_lit = UnwrapLiteral(expr->left.get());
+      const auto* rhs_lit = UnwrapLiteral(expr->right.get());
+      const bool normal = lhs_col && rhs_lit;
+      const bool reversed = !normal && rhs_col && lhs_lit;
+      if (normal || reversed) {
+        const BoundExpr* col = normal ? lhs_col : rhs_col;
+        const BoundExpr* lit = normal ? rhs_lit : lhs_lit;
+        auto& r = ranges[col->column];
+        if (col->column < col_stats.size() && col_stats[col->column].has_int_bounds) {
+          const bool open = (expr->op == Op::Less);
+          const BoundDir dir = (expr->op == Op::Equal) ? BoundDir::Exact
+                             : normal ? BoundDir::Upper : BoundDir::Lower;
+          if (auto iv = LiteralAsColumnBound(*lit, col->type, dir, open)) {
+            if (expr->op == Op::Equal) {
+              if (!iv->exact) { r.empty = true; continue; }
+              TightenLower(r, iv->value, false);
+              TightenUpper(r, iv->value, false);
+            } else if (normal) {
+              TightenUpper(r, iv->value, iv->open);
+            } else {
+              TightenLower(r, iv->value, iv->open);
+            }
+            continue;
+          }
+        }
+        if (expr->op == Op::Equal) r.has_generic_eq = true;
+        else if (normal) r.has_generic_hi = true;
+        else r.has_generic_lo = true;
+        continue;
+      }
+      // Column-vs-column or general expression comparison.
+      sel *= (expr->op == Op::Equal) ? kDefaultEqSel : kDefaultRangeSel;
+      continue;
+    }
+
+    sel *= EstimateSingleExprSelectivity(*expr, rows, col_stats);
+    if (sel <= 0.0) return 0.0;
+  }
+
+  for (const auto& [col_idx, r] : ranges) {
+    if (r.empty) return 0.0;
+    if (col_idx < col_stats.size() && col_stats[col_idx].has_int_bounds && (r.has_int_lo || r.has_int_hi)) {
+      const auto& st = col_stats[col_idx];
+      int64_t lo = st.min_int;
+      int64_t hi = st.max_int;
+      if (r.has_int_lo) {
+        if (r.int_lo_open) {
+          if (r.int_lo == std::numeric_limits<int64_t>::max()) return 0.0;
+          lo = std::max(lo, r.int_lo + 1);
+        } else {
+          lo = std::max(lo, r.int_lo);
+        }
+      }
+      if (r.has_int_hi) {
+        if (r.int_hi_open) {
+          if (r.int_hi == std::numeric_limits<int64_t>::min()) return 0.0;
+          hi = std::min(hi, r.int_hi - 1);
+        } else {
+          hi = std::min(hi, r.int_hi);
+        }
+      }
+      if (lo > hi) return 0.0;
+      const double domain = static_cast<double>(st.max_int) - static_cast<double>(st.min_int) + 1.0;
+      const double width = static_cast<double>(hi) - static_cast<double>(lo) + 1.0;
+      double col_sel = 1.0;
+      if (lo == hi) {
+        const double ndv = std::min(std::max(1.0, rows), std::max(1.0, domain));
+        col_sel = 1.0 / ndv;
+      } else {
+        const double min_sel = rows > 0.0 ? std::min(1.0, 1.0 / rows) : 0.0;
+        col_sel = std::clamp(width / std::max(1.0, domain), min_sel, 1.0);
+      }
+      sel *= col_sel;
+    } else if (r.has_generic_eq) {
+      sel *= kDefaultEqSel;
+    } else if (r.has_generic_lo && r.has_generic_hi) {
+      sel *= kDefaultBetweenSel;
+    } else if (r.has_generic_lo || r.has_generic_hi) {
+      sel *= kDefaultRangeSel;
+    }
+    if (sel <= 0.0) return 0.0;
+  }
+
+  return std::clamp(sel, 0.0, 1.0);
+}
+
+void ApplyPredicates(double& rows,
+                     const std::vector<std::shared_ptr<const BoundExpr>>& predicates,
+                     const std::vector<ScanColumnStats>& col_stats) {
+  if (predicates.empty() || rows <= 0.0) return;
+  std::vector<const BoundExpr*> flat;
+  for (const auto& p : predicates) {
+    if (p) FlattenAnd(*p, flat);
+  }
+  const double sel = EstimatePredicateSelectivity(flat, rows, col_stats);
+  if (sel <= 0.0) {
+    rows = 0.0;
+  } else {
+    rows = ClampPositive(rows * sel, rows);
+  }
+}
+
+struct PlanMemoKey {
+  const Input* input = nullptr;
+  const BoundPlan* plan = nullptr;
+  bool operator==(const PlanMemoKey&) const = default;
+};
+
+struct PlanMemoKeyHash {
+  size_t operator()(const PlanMemoKey& k) const noexcept {
+    const size_t h1 = std::hash<const Input*>{}(k.input);
+    const size_t h2 = std::hash<const BoundPlan*>{}(k.plan);
+    return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+  }
+};
+
+struct EstimateMemo {
+  std::unordered_map<PlanMemoKey, QueryStats, PlanMemoKeyHash> plans;
+  std::unordered_map<const Input*, QueryStats> compound_inputs;
+};
+
+QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, EstimateMemo& memo);
+
+QueryStats EstimateInput(const Input& input,
+                         const std::vector<std::shared_ptr<const BoundExpr>>& bottom_preds,
+                         bool& bottom_preds_consumed,
+                         EstimateMemo& memo) {
+  QueryStats stats;
+  const size_t ncols = input.schema.fields.size();
+  stats.col_ndv.resize(ncols);
+  bottom_preds_consumed = false;
+
+  if (input.table) {
+    stats.rows = static_cast<double>(input.table->num_rows());
+    stats.base_rows = stats.rows;
+    return stats;
+  }
+
+  if (input.scan) {
+    stats.has_parquet_probe = true;
+    if (auto est = input.scan->EstimateScan(bottom_preds)) {
+      stats.base_rows = static_cast<double>(est->total_rows);
+      stats.rows = static_cast<double>(est->surviving_rows);
+      for (size_t c = 0; c < ncols && c < est->columns.size(); ++c) {
+        const auto& cs = est->columns[c];
+        if (cs.has_total_bounds && stats.base_rows > 0.0) {
+          const double span = static_cast<double>(cs.total_max_int) - static_cast<double>(cs.total_min_int) + 1.0;
+          stats.col_ndv[c] = std::min(stats.base_rows, std::max(1.0, span));
+        }
+      }
+      ApplyPredicates(stats.rows, bottom_preds, est->columns);
+      bottom_preds_consumed = true;
+      return stats;
+    }
+    if (auto est_rows = input.scan->EstimatedRows()) {
+      stats.rows = static_cast<double>(*est_rows);
+      stats.base_rows = stats.rows;
+      return stats;
+    }
+    stats.rows = kDefaultUnknownRows;
+    stats.base_rows = kDefaultUnknownRows;
+    return stats;
+  }
+
+  if (input.join || input.set_op) {
+    if (auto it = memo.compound_inputs.find(&input); it != memo.compound_inputs.end()) {
+      return it->second;
+    }
+  }
+
+  if (input.join) {
+    const auto& j = *input.join;
+    QueryStats left = EstimatePlan(*j.left.input, *j.left.plan, memo);
+    QueryStats right = EstimatePlan(*j.right.input, *j.right.plan, memo);
+
+    std::vector<std::pair<std::optional<double>, std::optional<double>>> key_ndvs;
+    key_ndvs.reserve(j.left_keys.size());
+    for (size_t i = 0; i < j.left_keys.size(); ++i) {
+      std::optional<double> nl = j.left_keys[i] < left.col_ndv.size() ? left.col_ndv[j.left_keys[i]] : std::nullopt;
+      std::optional<double> nr = j.right_keys[i] < right.col_ndv.size() ? right.col_ndv[j.right_keys[i]] : std::nullopt;
+      key_ndvs.emplace_back(nl, nr);
+    }
+
+    JoinCardEstimate inner = EstimateEquiJoinCardinality(
+        left.rows, left.base_rows, right.rows, right.base_rows, key_ndvs);
+    double inner_rows = inner.rows;
+    if (j.filter) {
+      ApplyPredicates(inner_rows, j.filter->predicates, {});
+    }
+
+    switch (j.type) {
+      case JoinType::Inner:
+      case JoinType::Cross:
+        stats.rows = inner_rows;
+        stats.base_rows = inner.base_rows;
+        break;
+      case JoinType::Left:
+        stats.rows = std::max(left.rows, inner_rows);
+        stats.base_rows = std::max(left.base_rows, inner.base_rows);
+        break;
+      case JoinType::Right:
+        stats.rows = std::max(right.rows, inner_rows);
+        stats.base_rows = std::max(right.base_rows, inner.base_rows);
+        break;
+      case JoinType::Full:
+        stats.rows = std::max({inner_rows, left.rows, right.rows});
+        stats.base_rows = std::max({inner.base_rows, left.base_rows, right.base_rows});
+        break;
+      case JoinType::LeftSemi:
+        stats.rows = std::min(left.rows, inner_rows);
+        stats.base_rows = left.base_rows;
+        break;
+      case JoinType::RightSemi:
+        stats.rows = std::min(right.rows, inner_rows);
+        stats.base_rows = right.base_rows;
+        break;
+      case JoinType::LeftAnti:
+        if (left.rows <= 0.0 || right.rows <= 0.0) stats.rows = left.rows;
+        else stats.rows = std::max(left.rows * 0.25, left.rows - inner_rows);
+        stats.base_rows = left.base_rows;
+        break;
+      case JoinType::RightAnti:
+        if (right.rows <= 0.0 || left.rows <= 0.0) stats.rows = right.rows;
+        else stats.rows = std::max(right.rows * 0.25, right.rows - inner_rows);
+        stats.base_rows = right.base_rows;
+        break;
+    }
+
+    stats.has_parquet_probe = left.has_parquet_probe;
+    const size_t left_n = left.col_ndv.size();
+    auto combined_ndv = [&](size_t idx) -> std::optional<double> {
+      if (idx < left_n) return left.col_ndv[idx];
+      if (idx - left_n < right.col_ndv.size()) return right.col_ndv[idx - left_n];
+      return std::nullopt;
+    };
+    stats.col_ndv.assign(j.schema.fields.size(), std::nullopt);
+    if (!j.output_columns.empty()) {
+      for (size_t i = 0; i < j.output_columns.size() && i < stats.col_ndv.size(); ++i) {
+        stats.col_ndv[i] = combined_ndv(j.output_columns[i]);
+      }
+    } else if (j.type == JoinType::LeftSemi || j.type == JoinType::LeftAnti) {
+      stats.col_ndv = std::move(left.col_ndv);
+    } else if (j.type == JoinType::RightSemi || j.type == JoinType::RightAnti) {
+      stats.col_ndv = std::move(right.col_ndv);
+    } else {
+      for (size_t i = 0; i < stats.col_ndv.size(); ++i) {
+        stats.col_ndv[i] = combined_ndv(i);
+      }
+    }
+    memo.compound_inputs.emplace(&input, stats);
+    return stats;
+  }
+
+  if (input.set_op) {
+    const auto& s = *input.set_op;
+    QueryStats left = EstimatePlan(*s.left.input, *s.left.plan, memo);
+    QueryStats right = EstimatePlan(*s.right.input, *s.right.plan, memo);
+    switch (s.kind) {
+      case detail::SetKind::UnionAll:
+        stats.rows = left.rows + right.rows;
+        stats.base_rows = left.base_rows + right.base_rows;
+        break;
+      case detail::SetKind::Intersect:
+      case detail::SetKind::IntersectAll:
+        stats.rows = std::min(left.rows, right.rows);
+        stats.base_rows = std::min(left.base_rows, right.base_rows);
+        break;
+      case detail::SetKind::Except:
+      case detail::SetKind::ExceptAll:
+        stats.rows = right.rows <= 0.0 ? left.rows : std::max(left.rows * 0.5, left.rows - right.rows);
+        stats.base_rows = left.base_rows;
+        break;
+    }
+    memo.compound_inputs.emplace(&input, stats);
+    return stats;
+  }
+
+  stats.rows = kDefaultUnknownRows;
+  stats.base_rows = kDefaultUnknownRows;
+  return stats;
+}
+
+QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, EstimateMemo& memo) {
+  const PlanMemoKey key{&input, &plan};
+  if (auto it = memo.plans.find(key); it != memo.plans.end()) {
+    return it->second;
+  }
+
+  std::vector<const BoundPlan*> stages;
+  for (const BoundPlan* cur = &plan; cur; cur = cur->upstream.get()) {
+    stages.push_back(cur);
+  }
+
+  const BoundPlan* bottom = stages.back();
+  bool bottom_preds_consumed = false;
+  QueryStats stats = EstimateInput(input, bottom->predicates, bottom_preds_consumed, memo);
+
+  for (size_t rev = stages.size(); rev-- > 0;) {
+    const BoundPlan& stage = *stages[rev];
+    const bool is_bottom = (rev == stages.size() - 1);
+
+    if (!(is_bottom && bottom_preds_consumed)) {
+      ApplyPredicates(stats.rows, stage.predicates, {});
+    }
+
+    if (stage.single_row) {
+      stats.rows = 1.0;
+      stats.base_rows = 1.0;
+      stats.has_parquet_probe = false;
+      continue;
+    }
+
+    if (stage.row_limit) {
+      const double after_off = std::max(0.0, stats.rows - static_cast<double>(stage.row_offset));
+      stats.rows = std::min(after_off, static_cast<double>(*stage.row_limit));
+      stats.base_rows = std::min(stats.base_rows, stats.rows);
+      stats.has_parquet_probe = false;
+      continue;
+    }
+
+    if (stage.window || !stage.order.empty() || stage.distinct == BoundPlan::Distinct::Mark) {
+      if (stage.window) {
+        stats.col_ndv.resize(stage.schema.fields.size());
+      }
+      stats.has_parquet_probe = false;
+      continue;
+    }
+
+    if (stage.aggregate) {
+      stats.has_parquet_probe = false;
+      if (stage.keys.empty()) {
+        // Global ungrouped aggregate produces 1 row.
+        stats.rows = 1.0;
+        stats.base_rows = 1.0;
+        stats.col_ndv.assign(stage.schema.fields.size(), 1.0);
+        continue;
+      }
+      double key_prod = 1.0;
+      bool all_known = true;
+      for (const auto& k : stage.keys) {
+        if (!k) continue;
+        if (k->op == Op::Literal || k->op == Op::TypedNull) continue;
+        const auto* col = UnwrapLosslessCol(k.get());
+        if (col && col->column < stats.col_ndv.size() && stats.col_ndv[col->column]) {
+          key_prod = SafeProduct(key_prod, std::max(1.0, *stats.col_ndv[col->column]));
+        } else {
+          all_known = false;
+        }
+      }
+      const double cap = 0.5;
+      double group_rows = 0.0;
+      if (stats.rows > 0.0) {
+        const double default_groups = ClampPositive(stats.rows * cap, stats.rows);
+        group_rows = all_known ? std::min(default_groups, key_prod) : default_groups;
+        group_rows = ClampPositive(group_rows, stats.rows);
+      }
+      std::vector<std::optional<double>> next_ndv(stage.schema.fields.size(), std::nullopt);
+      for (size_t i = 0; i < stage.keys.size() && i < next_ndv.size(); ++i) {
+        const auto* col = UnwrapLosslessCol(stage.keys[i].get());
+        if (col && col->column < stats.col_ndv.size() && stats.col_ndv[col->column]) {
+          next_ndv[i] = std::min(group_rows, *stats.col_ndv[col->column]);
+        } else if (group_rows > 0.0) {
+          next_ndv[i] = group_rows;
+        }
+      }
+      stats.rows = group_rows;
+      stats.base_rows = group_rows;
+      stats.col_ndv = std::move(next_ndv);
+      continue;
+    }
+
+    // Project / Select stage: propagate column NDV through column passthroughs.
+    std::vector<std::optional<double>> next_ndv(stage.values.size(), std::nullopt);
+    for (size_t i = 0; i < stage.values.size(); ++i) {
+      const auto* col = UnwrapLosslessCol(stage.values[i].get());
+      if (col && col->column < stats.col_ndv.size()) {
+        next_ndv[i] = stats.col_ndv[col->column];
+      }
+    }
+    stats.col_ndv = std::move(next_ndv);
+  }
+
+  memo.plans.emplace(key, stats);
+  return stats;
+}
+
+}  // namespace
+
+JoinCardEstimate EstimateEquiJoinCardinality(
+    double left_rows, double left_base_rows,
+    double right_rows, double right_base_rows,
+    const std::vector<std::pair<std::optional<double>, std::optional<double>>>& key_ndvs) {
+  if (key_ndvs.empty()) {
+    return {SafeProduct(left_rows, right_rows), SafeProduct(left_base_rows, right_base_rows)};
+  }
+  const double lb = std::min(kMaxEstimate, std::max(1.0, left_base_rows));
+  const double rb = std::min(kMaxEstimate, std::max(1.0, right_base_rows));
+  double prod_l = 1.0;
+  double prod_r = 1.0;
+  for (const auto& [nl, nr] : key_ndvs) {
+    if (nl && nr) {
+      prod_l = SafeProduct(prod_l, std::max(1.0, *nl));
+      prod_r = SafeProduct(prod_r, std::max(1.0, *nr));
+    } else if (nl) {
+      const double d = std::max(1.0, *nl);
+      prod_l = SafeProduct(prod_l, d);
+      prod_r = SafeProduct(prod_r, std::min(rb, d));
+    } else if (nr) {
+      const double d = std::max(1.0, *nr);
+      prod_l = SafeProduct(prod_l, std::min(lb, d));
+      prod_r = SafeProduct(prod_r, d);
+    } else {
+      const double d = std::max(1.0, std::min(lb, rb));
+      prod_l = SafeProduct(prod_l, d);
+      prod_r = SafeProduct(prod_r, d);
+    }
+    prod_l = std::min(prod_l, lb);
+    prod_r = std::min(prod_r, rb);
+  }
+  const double denom = std::max({1.0, prod_l, prod_r});
+  const double base_prod = SafeProduct(left_base_rows, right_base_rows);
+  const double out_base = (left_base_rows <= 0.0 || right_base_rows <= 0.0)
+                              ? 0.0
+                              : ClampPositive(base_prod / denom, base_prod);
+  if (left_rows <= 0.0 || right_rows <= 0.0) {
+    return {0.0, out_base};
+  }
+  const double row_prod = SafeProduct(left_rows, right_rows);
+  const double out_rows = ClampPositive(row_prod / denom, row_prod);
+  return {out_rows, out_base};
+}
+
+QueryStats EstimateQueryStats(const Query& query) {
+  const auto& data = detail::QueryAccess::Data(query);
+  EstimateMemo memo;
+  return EstimatePlan(*data.input, *data.plan, memo);
+}
+
+double EstimateCardinality(const Query& query) {
+  return EstimateQueryStats(query).rows;
+}
+
+}  // namespace quixote::sql

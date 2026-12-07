@@ -1,0 +1,404 @@
+// SPDX-License-Identifier: MIT
+// WriteVortex publishes a complete file or nothing, charges the batch in flight
+// to the writing query, and never lets a later scan see a replaced file's footer.
+#include "quixote/vortex.h"
+#include "vortex/file_sink.h"
+#include "vortex/publish.h"
+#include "vortex/write.h"
+#ifdef QUIXOTE_TEST_PARQUET
+#include "quixote/parquet.h"
+#endif
+#include "runtime_factory.h"
+#include "vortex_fixture.h"
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <sys/stat.h>
+#include <thread>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+
+namespace {
+using namespace quixote;
+using namespace vortex_test;
+
+std::string FileBytes(const std::string& path) {
+  std::ifstream input(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(input), {}};
+}
+
+bool OnlyFile(const TempDir& dir, const std::string& name) {
+  std::size_t count = 0;
+  bool found = false;
+  for (const auto& entry : std::filesystem::directory_iterator(dir.path())) {
+    ++count;
+    found |= entry.path().filename() == name;
+  }
+  return (name.empty() && count == 0) || (found && count == 1);
+}
+
+void RoundTripThroughQuery(const Session& s) {
+  TempDir dir;
+  const auto path = dir.File("round.vortex");
+  const auto id = Col("id");
+  const auto source = Ids(s, 3001).Select({
+      id,
+      NullEveryTenth(id.Cast(Type::Int32), Type::Int32).Alias("i32"),
+      NullEveryTenth(id.Cast(Type::Float64).Divide(Lit(8.0)), Type::Float64).Alias("f64"),
+      NullEveryTenth(id.Cast(Type::Utf8), Type::Utf8).Alias("text"),
+      NullEveryTenth(id.Modulo(Lit(int64_t{2})).Equal(Lit(int64_t{0})), Type::Boolean).Alias("even"),
+      NullEveryTenth(Day(id), Type::Date32).Alias("day"),
+      NullEveryTenth(id.Cast(Type::Decimal128(12, 3)), Type::Decimal128(12, 3)).Alias("amount"),
+  });
+  WriteVortex(source, path);
+  CHECK(OnlyFile(dir, "round.vortex"));
+  const auto read = ScanVortex(s, path);
+  CHECK(read.schema().fields.size() == 7);
+  CHECK(SameRows(read, source));
+  CHECK(Int64s(read.Collect(), 0).back() == Cell{3000});
+}
+
+void ExistingTargetWithoutOverwriteFails(const Session& s) {
+  TempDir dir;
+  const auto path = dir.File("exists.vortex");
+  WriteVortex(Ids(s, 10), path);
+  const auto before = FileBytes(path);
+  ExpectThrows([&] { WriteVortex(Ids(s, 20), path); }, ErrorCode::IO, "already exists");
+  CHECK(FileBytes(path) == before);
+  CHECK(OnlyFile(dir, "exists.vortex"));
+}
+
+void OverwriteThenRescanSeesNewFile(const Session& s) {
+  TempDir dir;
+  const auto path = dir.File("replace.vortex");
+  WriteVortex(Ids(s, 4).Select({Col("id").Alias("a")}), path);
+  const auto first = ScanVortex(s, path);
+  CHECK(first.schema().fields.size() == 1 && first.schema().fields[0].name == "a");
+  CHECK(Int64s(first.Collect(), 0) == (std::vector<Cell>{0, 1, 2, 3}));
+  WriteVortex(Ids(s, 2, 7).Select({Col("id").Cast(Type::Utf8).Alias("b")}), path, {.overwrite = true});
+  const auto second = ScanVortex(s, path);
+  CHECK(second.schema().fields.size() == 1 && second.schema().fields[0].name == "b");
+  CHECK(second.schema().fields[0].type == Type::Utf8);
+  CHECK(Strings(second.Collect(), 0) == (std::vector<std::optional<std::string>>{"7", "8"}));
+}
+
+// A file rewritten in place, same size, with its old modification time put
+// back, must not be read with the previous file's footer.
+void InPlaceRewriteWithRestoredMtime(const Session& s) {
+  TempDir dir;
+  const auto path = dir.File("inplace.vortex"), other = dir.File("other.vortex");
+  WriteVortex(Ids(s, 4).Select({Col("id").Alias("a")}), path);
+  WriteVortex(Ids(s, 4).Select({Col("id").Alias("b")}), other);
+  CHECK(std::filesystem::file_size(path) == std::filesystem::file_size(other));
+  CHECK(ScanVortex(s, path).schema().fields[0].name == "a");
+  const auto modified = std::filesystem::last_write_time(path);
+  const auto replacement = FileBytes(other);
+  {
+    std::ofstream output(path, std::ios::binary | std::ios::in | std::ios::out);
+    output.write(replacement.data(), static_cast<std::streamsize>(replacement.size()));
+  }
+  std::filesystem::last_write_time(path, modified);
+  const auto rescanned = ScanVortex(s, path);
+  CHECK(rescanned.schema().fields[0].name == "b");
+  CHECK(Int64s(rescanned.Collect(), 0) == (std::vector<Cell>{0, 1, 2, 3}));
+}
+
+// Vortex exports string leaves of nested columns as views, which the Arrow
+// import does not yet convert below the top level. The writer refuses them
+// rather than write files a scan cannot read; numeric nested columns work.
+void NestedColumns(const Session& s) {
+  TempDir dir;
+  const auto numeric = dir.File("numeric.vortex");
+  const auto pairs = Ids(s, 5).Select({Col("id"),
+      StructPack({{"x", Col("id")}, {"y", Col("id").Multiply(Lit(int64_t{2}))}}).Alias("pair")});
+  WriteVortex(pairs, numeric);
+  const auto read = ScanVortex(s, numeric);
+  CHECK(read.schema().fields[1].type == pairs.schema().fields[1].type);
+  const auto flat = read.Select({Col("pair").StructField("x").Alias("x"), Col("pair").StructField("y").Alias("y")}).Collect();
+  CHECK(Int64s(flat, 0) == (std::vector<Cell>{0, 1, 2, 3, 4}));
+  CHECK(Int64s(flat, 1) == (std::vector<Cell>{0, 2, 4, 6, 8}));
+  const auto text = Ids(s, 5).Select({StructPack({{"key", Col("id").Cast(Type::Utf8)}}).Alias("named")});
+  ExpectThrows([&] { WriteVortex(text, dir.File("text.vortex")); }, ErrorCode::NotImplemented, "column named");
+  CHECK(!std::filesystem::exists(dir.File("text.vortex")));
+}
+
+void FailureLeavesNoFile(const Session& s) {
+  TempDir dir;
+  const auto path = dir.File("failed.vortex");
+  const auto id = Col("id");
+  // Row 150000 holds text that cannot be cast back to an integer.
+  const auto text = IfElse(id.Equal(Lit(int64_t{150000})), LitUtf8("not a number"), id.Cast(Type::Utf8));
+  const auto failing = Ids(s, 200000).Select({id, text.Cast(Type::Int64).Alias("parsed")});
+  bool threw = false;
+  try {
+    WriteVortex(failing, path);
+  } catch (const EngineError& e) {
+    threw = e.code() != ErrorCode::IO;  // The query's own error, not a Vortex one.
+  }
+  CHECK(threw);
+  CHECK(OnlyFile(dir, ""));
+}
+
+// Produces one batch, then blocks until the query cancels it.
+class PausingSource final : public BatchSource {
+ public:
+  explicit PausingSource(Table first) : first_(std::move(first)) {}
+  const Schema& schema() const override { return first_.schema(); }
+  std::optional<Batch> Next() override {
+    std::unique_lock lock(mutex_);
+    if (calls_++ == 0) return first_.batches()[0];
+    paused_ = true;
+    changed_.notify_all();
+    changed_.wait(lock, [&] { return released_; });
+    throw EngineError(ErrorCode::Cancelled, "source cancelled");
+  }
+  void RequestCancel() noexcept override {
+    std::lock_guard lock(mutex_);
+    released_ = true;
+    changed_.notify_all();
+  }
+  void WaitPaused() {
+    std::unique_lock lock(mutex_);
+    changed_.wait(lock, [&] { return paused_; });
+  }
+
+ private:
+  Table first_;
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  int calls_ = 0;
+  bool paused_ = false, released_ = false;
+};
+
+void CancelLeavesNoFile() {
+  TempDir dir;
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 32 << 20);
+  const auto path = dir.File("cancelled.vortex");
+  auto source = std::make_shared<PausingSource>(Ids(session, 1000).Collect());
+  bool cancelled = false;
+  std::thread writer([&] {
+    try {
+      WriteVortex(session.FromSource(source), path);
+    } catch (const EngineError& e) {
+      cancelled = e.code() == ErrorCode::Cancelled;
+    }
+  });
+  source->WaitPaused();
+  session.Cancel();
+  writer.join();
+  CHECK(cancelled);
+  CHECK(OnlyFile(dir, ""));
+  CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
+}
+
+// Cancelling at different points of an overwrite either leaves the original
+// file untouched (when the write reports an error) or publishes all rows.
+void CancelledOverwriteKeepsOriginal() {
+  TempDir dir;
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  const auto path = dir.File("keep.vortex");
+  {
+    Session setup(runtime, 32 << 20);
+    WriteVortex(Ids(setup, 1, 7), path);
+  }
+  const auto original = FileBytes(path);
+  int failures = 0;
+  for (int attempt = 0; attempt < 20; ++attempt) {
+    Session session(runtime, 32 << 20);
+    std::atomic<bool> done{false};
+    std::thread canceller([&] {
+      for (;;) {
+        bool temporary = false;
+        for (const auto& entry : std::filesystem::directory_iterator(dir.path()))
+          temporary |= entry.path().filename().string().starts_with("keep.vortex.quixote-");
+        if (temporary || done) break;
+      }
+      for (volatile int spin = 0; spin < attempt * 20000; ++spin) {}
+      session.Cancel();
+    });
+    bool threw = false;
+    try {
+      WriteVortex(Ids(session, 200000), path, {.overwrite = true});
+    } catch (const EngineError&) {
+      threw = true;
+    }
+    done = true;
+    canceller.join();
+    if (threw) {
+      ++failures;
+      CHECK(FileBytes(path) == original);
+    } else {
+      CHECK(CountRows(ScanVortex(session, path)) == 200000);
+      Session restore(runtime, 32 << 20);
+      WriteVortex(Ids(restore, 1, 7), path, {.overwrite = true});
+      CHECK(FileBytes(path) == original);
+    }
+  }
+  CHECK(failures > 0);
+
+  // Closing an unfinished write, as Python does after an interrupt, cancels it.
+  for (int attempt = 0; attempt < 60; ++attempt) {
+    Session session(runtime, 32 << 20);
+    auto operation = detail::vortex::StartWrite(Ids(session, 16000), path, {.overwrite = true}, {});
+    for (;;) {
+      bool temporary = false;
+      for (const auto& entry : std::filesystem::directory_iterator(dir.path()))
+        temporary |= entry.path().filename().string().starts_with("keep.vortex.quixote-");
+      if (temporary || operation.WaitFor(std::chrono::milliseconds(0))) break;
+    }
+    for (volatile int spin = 0; spin < attempt * 5000; ++spin) {}
+    const bool finished = operation.WaitFor(std::chrono::milliseconds(0));
+    operation.Close();
+    if (!finished) CHECK(FileBytes(path) == original);
+    else {
+      Session restore(runtime, 32 << 20);
+      WriteVortex(Ids(restore, 1, 7), path, {.overwrite = true});
+    }
+  }
+}
+
+void SmallBudget() {
+  TempDir dir;
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 32 << 10);
+  const auto path = dir.File("budget.vortex");
+  ExpectThrows([&] { WriteVortex(Ids(session, 50000).Select({Col("id").Cast(Type::Utf8).Alias("t")}), path); },
+               ErrorCode::ResourceLimit);
+  CHECK(OnlyFile(dir, ""));
+}
+#ifdef QUIXOTE_TEST_PARQUET
+// A Parquet scan feeding a sink keeps small decimals in private 8-byte storage;
+// the Vortex writer must publish them as decimal128.
+void ParquetDecimalsToVortex(const Session& s) {
+  TempDir dir;
+  const auto parquet = dir.File("prices.parquet"), vortex = dir.File("prices.vortex");
+  const auto source = Ids(s, 2000).Select({
+      Col("id"), NullEveryTenth(Col("id").Cast(Type::Decimal128(12, 2)), Type::Decimal128(12, 2)).Alias("price")});
+  WriteParquet(source, parquet);
+  WriteVortex(ScanParquet(s, parquet), vortex);
+  const auto read = ScanVortex(s, vortex);
+  CHECK(read.schema().fields[1].type == Type::Decimal128(12, 2));
+  CHECK(SameRows(read, source));
+}
+#endif
+void StagingUsesOwnerOnlyDirectoryAndFile() {
+  TempDir dir;
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 32 << 20);
+  const auto target = dir.File("private.vortex");
+  {
+    detail::vortex::TemporaryPath staged(target, false);
+    std::filesystem::path stage_dir;
+    for (const auto& entry : std::filesystem::directory_iterator(dir.path())) {
+      if (entry.path().filename().string().starts_with("private.vortex.quixote-")) {
+        stage_dir = entry.path();
+      }
+    }
+    CHECK(!stage_dir.empty());
+    struct stat dir_st{};
+    CHECK(::lstat(stage_dir.c_str(), &dir_st) == 0);
+    CHECK(S_ISDIR(dir_st.st_mode));
+    CHECK((dir_st.st_mode & 0777) == 0700);
+    const auto staged_file = stage_dir / "data.vortex";
+    struct stat file_st{};
+    CHECK(::lstat(staged_file.c_str(), &file_st) == 0);
+    CHECK(S_ISREG(file_st.st_mode));
+    CHECK((file_st.st_mode & 0777) == 0600);
+  }
+  CHECK(OnlyFile(dir, ""));
+  WriteVortex(Ids(session, 16), target);
+  struct stat published_st{};
+  CHECK(::lstat(target.c_str(), &published_st) == 0);
+  CHECK(S_ISREG(published_st.st_mode));
+  CHECK((published_st.st_mode & 0777) == 0600);
+  CHECK(OnlyFile(dir, "private.vortex"));
+
+  // Simulate another user renaming the staging directory aside in a shared
+  // parent and substituting a decoy directory before Vortex opens the sink:
+  // writing through the retained fd must leak nothing to the decoy and must
+  // still publish the real 0600 Vortex file.
+  const auto sub_target = dir.File("substituted.vortex");
+  std::filesystem::path moved_aside;
+  std::filesystem::path decoy_dir;
+  {
+    detail::vortex::TemporaryPath staged(sub_target, false);
+    for (const auto& entry : std::filesystem::directory_iterator(dir.path())) {
+      if (entry.path().filename().string().starts_with("substituted.vortex.quixote-")) {
+        decoy_dir = entry.path();
+      }
+    }
+    CHECK(!decoy_dir.empty());
+    moved_aside = dir.path() / "moved-aside";
+    std::filesystem::rename(decoy_dir, moved_aside);
+    std::filesystem::create_directory(decoy_dir);
+    const auto decoy_file = decoy_dir / "data.vortex";
+    { std::ofstream out(decoy_file); }
+    ::chmod(decoy_file.c_str(), 0644);
+
+    auto v_session = detail::vortex::SharedSession({});
+    auto table = Ids(session, 32).Collect();
+    detail::vortex::FileSink sink(*v_session, staged.path(), table.schema());
+    for (const auto& batch : table.batches()) sink.Push(batch);
+    sink.Close();
+    staged.Publish();
+
+    CHECK(std::filesystem::file_size(decoy_file) == 0);
+  }
+  struct stat sub_st{};
+  CHECK(::lstat(sub_target.c_str(), &sub_st) == 0);
+  CHECK(S_ISREG(sub_st.st_mode));
+  CHECK((sub_st.st_mode & 0777) == 0600);
+  CHECK(CountRows(ScanVortex(session, sub_target)) == 32);
+  std::filesystem::remove_all(moved_aside);
+  std::filesystem::remove_all(decoy_dir);
+
+  // Deterministic pre-open substitution checks: if staging setup fails because
+  // a substituted directory has wrong permissions or already contains a private
+  // data.vortex, cleanup must never unlink or modify existing files.
+  {
+    const auto bad_perm_dir = dir.path() / "substituted-0755";
+    std::filesystem::create_directory(bad_perm_dir);
+    ::chmod(bad_perm_dir.c_str(), 0755);
+    const auto existing = bad_perm_dir / "data.vortex";
+    { std::ofstream out(existing); out << "private-content-0755"; }
+    ExpectThrows([&] {
+      (void)detail::vortex::TemporaryPath::OpenStaged(dir.File("bad-perm.vortex"), false, bad_perm_dir.string());
+    }, ErrorCode::IO);
+    CHECK(FileBytes(existing.string()) == "private-content-0755");
+    std::filesystem::remove_all(bad_perm_dir);
+  }
+  {
+    const auto pre_populated_dir = dir.path() / "substituted-0700";
+    std::filesystem::create_directory(pre_populated_dir);
+    ::chmod(pre_populated_dir.c_str(), 0700);
+    const auto existing = pre_populated_dir / "data.vortex";
+    { std::ofstream out(existing); out << "private-content-0700"; }
+    ExpectThrows([&] {
+      (void)detail::vortex::TemporaryPath::OpenStaged(dir.File("pre-pop.vortex"), false, pre_populated_dir.string());
+    }, ErrorCode::IO);
+    CHECK(FileBytes(existing.string()) == "private-content-0700");
+    std::filesystem::remove_all(pre_populated_dir);
+  }
+}
+}  // namespace
+
+int main() {
+  auto runtime = MakeTestRuntime({4, 2, 512 << 20});
+  Session session(runtime, 256 << 20);
+  RoundTripThroughQuery(session);
+  ExistingTargetWithoutOverwriteFails(session);
+  OverwriteThenRescanSeesNewFile(session);
+  InPlaceRewriteWithRestoredMtime(session);
+  NestedColumns(session);
+  FailureLeavesNoFile(session);
+  CancelLeavesNoFile();
+  SmallBudget();
+  CancelledOverwriteKeepsOriginal();
+  StagingUsesOwnerOnlyDirectoryAndFile();
+#ifdef QUIXOTE_TEST_PARQUET
+  ParquetDecimalsToVortex(session);
+#endif
+  std::cout << "vortex write tests passed\n";
+}

@@ -165,6 +165,28 @@ Still open at 64 cores:
   x86-64 (8 CPU threads) showed the same pattern: Q01 84 ms (hand-written
   29 ms), Q03 183 ms (37 ms), Q07 860 ms (39 ms), Q18 869 ms (21 ms), Q19 860 ms
   (32 ms). Published benchmarks still use the hand-written plans.
+- **Correlated aggregates read only demanded keys:** a correlated scalar
+  aggregate is decorrelated into a `GROUP BY` over the subquery's correlation
+  keys. When the outer relation is estimated to have fewer rows than that
+  grouping has groups, the subquery is first semi-joined to the outer
+  relation's distinct keys, so only those groups are aggregated. At SF 10
+  (`16d4621` plus this change; shared 128-CPU Linux host under load averages of
+  50 to 70, 32 threads, 6.4 GiB query budget, median of four best-of-3 warm
+  rounds in alternating order) Q17 fell from 1,445 ms and 4.9 GiB peak working
+  memory to 154 ms and 0.06 GiB (hand-written 95 ms), Q20 from 596 ms and
+  2.0 GiB to 120 ms and 0.13 GiB (108 ms), and Q02 from 101 ms and 0.32 GiB to
+  56 ms and 0.08 GiB (50 ms). The other 19 plans are unchanged. A diagnostic
+  query outside TPC-H, each `part` row compared with its parts' average
+  `lineitem` price, ran in the same time as before when the outer query kept
+  98% of the parts (about 1.3 s) and in 0.6 s, 0.12 s and 0.08 s when it kept
+  50%, 10% and 2%. Limitations: the rule depends on row estimates, so a wrong
+  estimate keeps the old plan or adds one semi join; the outer relation is
+  evaluated once and shared, which holds its rows in memory, or evaluated
+  twice when a `LIMIT` without `ORDER BY` elsewhere in the query turns sharing
+  off; the rewrite therefore applies only when a second read of the outer
+  relation must give the same rows, so an outer relation with a one-shot Arrow
+  stream, a `LIMIT`, a window function, `any_value` or a floating-point
+  aggregate keeps the old plan; SF 100 is not remeasured.
 - **Recent planner and SQL improvements (`d4ea564`..`09f0c11`, #125, #127, #128, #112):**
   - Constant folding (`TryFoldConstant`) evaluates pure constant scalar
     expressions during binding while preserving deferred runtime errors, and
@@ -181,9 +203,23 @@ Still open at 64 cores:
     `FROM '...'` / `DESCRIBE '...'` literals) expand `*`, `?`, `[...]`, and `**`
     globs, and `read_parquet(?)` supports bound string parameters in ADBC
     prepared statements (#112).
-  - Remaining planner gaps: joins execute in SQL `FROM` order without cost-based
-    reordering, unused columns are not pruned through joins, and correlated
-    subqueries and cross-table `OR` predicates need tighter rewrites.
+- **Cost-based planning (#136, #139):** joins are ordered from metadata-only
+  cardinality estimates, unused columns are pruned through the whole plan, and
+  a cross-table `OR` also filters each table that every arm restricts.
+- **SF 10 after the Q19 fix (`16d4621` plus this change; shared 128-CPU Linux
+  host under load averages of 30 to 100, 32 threads, 6.4 GiB query budget,
+  median of three best-of-3 warm rounds):** all 22 SQL queries pass. Q19 fell
+  from 1,744 ms to 92 ms (hand-written 74 ms). Its `OR` arms compare with
+  `1 + 10`-style constants, and a syntactic check treated any arithmetic as
+  able to fail, which disabled `OR` filter extraction; the check now runs on
+  the bound, constant-folded expression. The other 21 plans are unchanged.
+- **Remaining SQL gaps at SF 10 (same runs, SQL against hand-written):** Q17
+  1,517 ms against 83 ms and 4.9 GiB peak working memory against 0.07 GiB
+  (the correlated `avg` groups all of `lineitem`), Q20 610 ms against 95 ms
+  and 2.0 GiB (same cause), Q10 440 ms against 143 ms, Q13 190 ms against
+  94 ms, Q21 334 ms against 162 ms and Q02 114 ms against 48 ms. The rest are
+  within 1.3 times. These are diagnostic timings on a busy host, not suite
+  results; SF 100 is not remeasured.
 - ADBC 1.1 driver: `Quixote::adbc` (static) and `libquixote_adbc` (exports only
   `AdbcDriverInit` and `QuixoteAdbcDriverInit`; links no Arrow, Python or Parquet
   shared library), bundled in the Python package as `quixote.adbc`. Checked by
@@ -194,6 +230,36 @@ Still open at 64 cores:
   suite against candidate wheels on Linux, macOS and Windows. Parquet does not
   yet read or write non-microsecond timestamps, zones other than UTC or
   time-of-day types.
+
+## Vortex scan and writer (on `feature/vortex-scan`)
+
+- Optional `Quixote::vortex` component (`QUIXOTE_BUILD_VORTEX`, off by default)
+  wraps Vortex 0.93.0's C FFI (commit `c1439e6`, Rust 1.99.1). C++ `ScanVortex`,
+  `WriteVortex`, `EnableVortexSql`, `RegisterVortex`; Python `scan_vortex`,
+  `sink_vortex`; SQL `read_vortex` and `COPY ... (FORMAT VORTEX)`. Not in the
+  default wheel or ADBC. Design and research plan:
+  [docs/design/vortex.md](design/vortex.md); reference: [docs/vortex.md](vortex.md).
+- Verified on Linux x86-64 only: 57 native tests (5 Vortex), 1,818 Python tests
+  with Vortex and Parquet enabled, the GCC ASan/UBSan runner over all 5 Vortex
+  targets (`benchmarks/experiments/vortex_baseline/sanitize.toml`; Rust code not
+  instrumented), installed-SDK consumers (`lib` and `lib/x86_64-linux-gnu`), a
+  build with the component off, and TPC-H Q01–Q22 at SF 1 returning identical
+  results from Quixote-written Vortex files and the original Parquet
+  (`benchmarks/tpch/vortex_parity.py`).
+  macOS arm64 is not yet built or tested.
+- Sizes from the RelWithDebInfo development build: `libquixote_vortex.a` 8.3 MB,
+  Rust `libquixote_vortex_ffi.a` 155 MB (no Rust debug info), a linked test
+  executable about 149 MB. SF 1 tables: 253 MB as Vortex, 221 MB as Parquet.
+  No timing has been measured; the first scan pushes down only column selection.
+- Found while qualifying: Vortex 0.93 never fully frees a session that has run a
+  scan (about 90 KB, RSS +91 KB per scan over 2,000 scans with one session each).
+  Queries now share one session that rotates only when a scanned file is
+  replaced; RSS then stayed flat over 2,000 scan queries. Vortex also reads
+  paths as globs, so Quixote resolves paths and rejects glob characters.
+  Neither is reported upstream yet.
+- Not yet supported: nested columns with string or binary values (the writer
+  refuses them; Arrow import converts views only at the top level), and
+  profiles label Vortex operations `ParquetScan`/`ParquetWrite`.
 
 ## Windows
 

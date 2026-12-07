@@ -80,6 +80,22 @@ class ScanState {
 struct SinkProducerBound {
   uint64_t working_bytes = 0, rows = 0, variable_bytes = 0;
 };
+struct ScanColumnStats {
+  bool has_int_bounds = false;
+  int64_t min_int = 0;
+  int64_t max_int = 0;
+  int64_t null_count = -1;  // -1 when unknown across surviving groups
+  bool has_total_bounds = false;
+  int64_t total_min_int = 0;
+  int64_t total_max_int = 0;
+};
+struct ScanFilterEstimate {
+  uint64_t total_rows = 0;
+  uint64_t surviving_rows = 0;
+  size_t total_groups = 0;
+  size_t surviving_groups = 0;
+  std::vector<ScanColumnStats> columns;
+};
 
 class ScanPlan {
  public:
@@ -119,6 +135,12 @@ class ScanPlan {
   virtual bool IsPositionFetch() const { return false; }
   // Total row count from metadata when known without reading data.
   virtual std::optional<uint64_t> EstimatedRows() const { return {}; }
+  // Metadata-only filter selectivity and surviving-group column bounds without data I/O.
+  // Predicate column indices must be in scan schema coordinates.
+  virtual std::optional<ScanFilterEstimate> EstimateScan(
+      std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/) const {
+    return {};
+  }
   // Build a scan over the same schema that delivers exactly the rows at the
   // strictly increasing global source positions, in position order.
   virtual std::shared_ptr<ScanPlan> FetchPositions(

@@ -38,7 +38,7 @@ def capture_case(candidates, tmp_path):
     (build / "build.ninja").write_bytes(b"build _native.so: LINK native.o\n")
     (build / "CMakeFiles/rules.ninja").write_bytes(b"rule LINK\n")
     checks = tmp_path / "checks.xml"
-    checks.write_text('<testsuites><testsuite tests="3" errors="0" failures="0" skipped="0"/></testsuites>')
+    checks.write_bytes(wheel_junit("linux"))
     return host, wheel, module, build, checks
 
 
@@ -105,6 +105,19 @@ def test_retirement_replaces_a_read_only_container_receipt(capture_case, manifes
 def wheel_junit(platform):
     cases = '<testcase classname="test_query" name="test_collect"/>'
     skipped = 0
+    for name in (
+        "test_round_trip_pyarrow_table",
+        "test_columns_and_filter",
+        "test_sql_read_vortex_and_copy",
+        "test_overwrite_rule",
+        "test_pathlike_and_list",
+        "test_sql_tables_accept_vortex_directories",
+    ):
+        cases += (
+            f'<testcase classname="test_vortex" name="{name}">'
+            '<skipped message="requires the optional Vortex component"/></testcase>'
+        )
+        skipped += 1
     if platform in {"darwin", "windows"}:
         cases += (
             '<testcase classname="test_paths" name="test_pathlike_surrogateescaped_filename">'
@@ -206,7 +219,7 @@ def candidates(tmp_path, request):
             else "windows" if platform.startswith("win_")
             else "linux"
         )
-        skipped_count = {"linux": 0, "darwin": 3, "windows": 17}[platform_os]
+        skipped_count = {"linux": 6, "darwin": 9, "windows": 23}[platform_os]
         for minor in range(11, 15):
             abi = f"cp3{minor}"
             payload = f"native fixture {platform} {abi}".encode()
@@ -322,7 +335,7 @@ def test_manifest_rejects_incomplete_or_unqualified_collection(candidates, tmp_p
         elif fault == "flags":
             (directory / "CMakeCache.txt").write_bytes(b"different flags")
         else:
-            data = (directory / "checks.xml").read_bytes().replace(b'tests="1"', b'tests="4"')
+            data = (directory / "checks.xml").read_bytes().replace(b'tests="7"', b'tests="10"')
             (directory / "checks.xml").write_bytes(data)
             record["reports"]["checks.xml"] = hashlib.sha256(data).hexdigest()
             path.write_text(json.dumps(record))

@@ -2,8 +2,11 @@
 #include <array>
 #include <span>
 #include "sql/planner_internal.h"
+#include "sql/cardinality.h"
+#include "sql/join_order.h"
 #include "expression.h"
 #include "query.h"
+#include "shared_subplan.h"
 #include "quixote/error.h"
 #include <algorithm>
 #include <cmath>
@@ -2255,6 +2258,54 @@ bool IsInnerCorrelated(PlannerState& st, const QueryAst& sub, const std::vector<
   return SelectReferencesOuter(sel, outer_cols, cached_from->columns);
 }
 
+// Whether reading the relation a second time is guaranteed to give the same rows. The
+// engine evaluates a repeated subplan once only when it can share the result, so a
+// rewrite that reads a relation twice is correct only for a repeatable one:
+//  - a stream source can be read once;
+//  - a LIMIT keeps whichever rows arrive first, also among rows tied under its ORDER BY;
+//  - a window function numbers tied rows in arrival order;
+//  - ANY_VALUE keeps an arbitrary row, and a floating-point reduction depends on the
+//    order of its inputs.
+bool IsRepeatable(const Query& query) {
+  using detail::Op;
+  const auto order_free = [](const detail::BoundExpr& e) {
+    switch (e.op) {
+      case Op::Count: case Op::CountRows: case Op::CountDistinct: return true;
+      case Op::Sum: case Op::Avg: case Op::Min: case Op::Max: return !e.left->type.is_floating();
+      default: return false;
+    }
+  };
+  std::unordered_set<const detail::QueryData*> seen;
+  std::vector<const detail::QueryData*> pending{&detail::QueryAccess::Data(query)};
+  while (!pending.empty()) {
+    const auto* node = pending.back();
+    pending.pop_back();
+    if (!seen.insert(node).second) continue;
+    if (node->input->source) return false;
+    for (auto stage = node->plan.get(); stage; stage = stage->upstream.get()) {
+      if (stage->row_limit || stage->window) return false;
+      if (stage->aggregate &&
+          !std::ranges::all_of(stage->values, [&](const auto& value) { return order_free(*value); })) {
+        return false;
+      }
+    }
+    if (node->left) pending.push_back(node->left.get());
+    if (node->right) pending.push_back(node->right.get());
+  }
+  return true;
+}
+
+// The distinct correlation keys the outer relation has, under fresh names.
+Query DemandedOuterKeys(PlannerState& st, const Relation& rel, const std::vector<std::string>& outer_key_names,
+                        std::vector<std::string>& demand_names) {
+  std::vector<Expr> demand_proj;
+  for (const auto& key : outer_key_names) {
+    demand_names.push_back(st.FreshCol("__dk"));
+    demand_proj.push_back(Col(key).Alias(demand_names.back()));
+  }
+  return rel.query.Select(std::move(demand_proj)).Distinct();
+}
+
 // Build an AND expression from a list of ASTs.
 std::optional<ExprAst> CombineConjuncts(const std::vector<ExprAst>& list) {
   if (list.empty()) return std::nullopt;
@@ -2389,13 +2440,31 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     std::vector<Expr> gb_aggs;
     for (const auto& a : genv.aggs) gb_aggs.push_back(a.agg_expr);
     if (gb_aggs.empty()) gb_aggs.push_back(CountRows().Alias(st.FreshCol("__cnt")));
-    Query grouped_inner = inner.query.GroupBy(std::move(gb_keys), std::move(gb_aggs));
+    Query grouped_inner = inner.query.GroupBy(gb_keys, gb_aggs);
+    // The subquery is evaluated once per outer row, so a group whose key no outer row
+    // has is never read. When the outer relation has fewer rows than the subquery has
+    // groups, aggregate only the rows with a demanded key (TPC-H Q17 would otherwise
+    // average the quantity of every part to answer for the few parts of one brand).
+    // This reads the outer relation a second time, for its keys, so both reads must
+    // give the same rows.
+    if (!st.inferred_params && IsRepeatable(rel.query) &&
+        EstimateCardinality(rel.query) < EstimateCardinality(grouped_inner)) {
+      std::vector<std::string> demand_names;
+      Query demanded = DemandedOuterKeys(st, rel, outer_key_names, demand_names);
+      grouped_inner = inner.query.Join(demanded, inner_key_names, demand_names, JoinType::LeftSemi)
+                          .GroupBy(std::move(gb_keys), std::move(gb_aggs));
+    }
 
-    // 4. Decide Left vs Inner join optimization (only when mathematically identical).
+    // 4. Decide Left vs Inner join optimization (only when mathematically identical),
+    //    and flip build side to whichever input is smaller.
     const bool use_inner = strict_null_rejecting_parent && !sel.having &&
                            IsAbsentGroupGuaranteedNull(sel.items[0].expr);
-    rel.query = rel.query.Join(grouped_inner, outer_key_names, inner_key_names,
-                               use_inner ? JoinType::Inner : JoinType::Left);
+    const JoinType jtype = use_inner ? JoinType::Inner : JoinType::Left;
+    const bool flip = !st.inferred_params &&
+                      EstimateCardinality(rel.query) < EstimateCardinality(grouped_inner);
+    rel.query = flip
+        ? grouped_inner.Join(rel.query, inner_key_names, outer_key_names, FlipJoinType(jtype))
+        : rel.query.Join(grouped_inner, outer_key_names, inner_key_names, jtype);
 
     // 5. Restore COUNT/COUNT(*) NULL -> 0 for absent groups, then apply HAVING & post-agg expression!
     // Outer references were bound to physical names before grouping. Make the outer
@@ -2456,15 +2525,8 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
   auto outer_key_names = AppendProjectedCols(st, rel, outer_key_exprs);
   auto inner_key_names = AppendProjectedCols(st, inner, inner_key_exprs);
 
-  // Build demanded distinct outer keys.
-  std::vector<Expr> demand_proj;
   std::vector<std::string> demand_names;
-  for (size_t i = 0; i < outer_key_names.size(); ++i) {
-    std::string dn = st.FreshCol("__dk");
-    demand_proj.push_back(Col(outer_key_names[i]).Alias(dn));
-    demand_names.push_back(std::move(dn));
-  }
-  Query demanded = rel.query.Select(std::move(demand_proj)).Distinct();
+  Query demanded = DemandedOuterKeys(st, rel, outer_key_names, demand_names);
 
   // Filter inner to demanded keys only.
   inner.query = inner.query.Join(demanded, inner_key_names, demand_names, JoinType::LeftSemi);
@@ -2602,8 +2664,15 @@ std::optional<ExprAst> DecorrelateExists(PlannerState& st, Relation& rel, const 
     RestoreRelationCols(rel);
     return std::nullopt;
   }
-  rel.query = rel.query.Join(inner.query, outer_key_names, inner_key_names,
-                             negated ? JoinType::LeftAnti : JoinType::LeftSemi, residual);
+  const JoinType jtype = negated ? JoinType::LeftAnti : JoinType::LeftSemi;
+  std::vector<ColumnRef> combined_scope;
+  if (residual) combined_scope = CombinedScope(inner.columns, rel.columns);
+  const bool flip = !st.inferred_params &&
+                    (!residual || IsNonThrowingBound(combined_scope, *residual)) &&
+                    EstimateCardinality(rel.query) < EstimateCardinality(inner.query);
+  rel.query = flip
+      ? inner.query.Join(rel.query, inner_key_names, outer_key_names, FlipJoinType(jtype), residual)
+      : rel.query.Join(inner.query, outer_key_names, inner_key_names, jtype, residual);
   RestoreRelationCols(rel);
   return std::nullopt;
 }
@@ -2613,11 +2682,19 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
   const bool negated = in_ast.flag;
   const auto& sub = *in_ast.subquery;
   ExprAst probe_ast = DecorrelateScalarSubqueries(st, rel, in_ast.args[0]);
+  std::optional<Relation> cached_uncorr;
+  for (auto it = st.cached_uncorr_in.begin(); it != st.cached_uncorr_in.end(); ++it) {
+    if (it->first == in_ast.subquery.get()) {
+      cached_uncorr = std::move(it->second);
+      st.cached_uncorr_in.erase(it);
+      break;
+    }
+  }
   std::optional<Relation> inner_from;
-  const bool correlated = IsInnerCorrelated(st, sub, rel.columns, inner_from);
+  const bool correlated = !cached_uncorr && IsInnerCorrelated(st, sub, rel.columns, inner_from);
 
   if (!correlated) {
-    Relation inner = PlanQuery(st, sub);
+    Relation inner = cached_uncorr ? std::move(*cached_uncorr) : PlanQuery(st, sub);
     if (inner.columns.size() != 1) {
       Fail(in_ast.pos, "IN subquery must return exactly 1 column");
     }
@@ -2629,7 +2706,11 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
     auto inner_k = AppendProjectedCols(st, inner, {{std::move(yu.expr), yu.type}});
 
     if (!negated) {
-      rel.query = rel.query.Join(inner.query, outer_k, inner_k, JoinType::LeftSemi);
+      const bool flip = !st.inferred_params &&
+                        EstimateCardinality(rel.query) < EstimateCardinality(inner.query);
+      rel.query = flip
+          ? inner.query.Join(rel.query, inner_k, outer_k, JoinType::RightSemi)
+          : rel.query.Join(inner.query, outer_k, inner_k, JoinType::LeftSemi);
       RestoreRelationCols(rel);
       return std::nullopt;
     }
@@ -2640,7 +2721,11 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
     const std::string cnt_p = st.FreshCol("__nic");
     const std::string nn_p = st.FreshCol("__ninn");
     Query stats = inner.query.Select({CountRows().Alias(cnt_p), Col(inner_k[0]).Count().Alias(nn_p)});
-    rel.query = rel.query.Join(inner.query, outer_k, inner_k, JoinType::LeftAnti);
+    const bool flip = !st.inferred_params &&
+                      EstimateCardinality(rel.query) < EstimateCardinality(inner.query);
+    rel.query = flip
+        ? inner.query.Join(rel.query, inner_k, outer_k, JoinType::RightAnti)
+        : rel.query.Join(inner.query, outer_k, inner_k, JoinType::LeftAnti);
     rel.query = rel.query.Join(stats, {}, {}, JoinType::Cross);
     Expr keep = Col(cnt_p).Equal(Lit(int64_t{0})).Or(
         Col(cnt_p).Equal(Col(nn_p)).And(Col(outer_k[0]).IsNotNull()));
@@ -2747,7 +2832,14 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
                          Type::Boolean, bound_res.pos);
       residual = std::move(rb.expr);
     }
-    rel.query = rel.query.Join(inner.query, all_outer_keys, all_inner_keys, JoinType::LeftSemi, residual);
+    std::vector<ColumnRef> combined_scope;
+    if (residual) combined_scope = CombinedScope(inner.columns, rel.columns);
+    const bool flip = !st.inferred_params &&
+                      (!residual || IsNonThrowingBound(combined_scope, *residual)) &&
+                      EstimateCardinality(rel.query) < EstimateCardinality(inner.query);
+    rel.query = flip
+        ? inner.query.Join(rel.query, all_inner_keys, all_outer_keys, JoinType::RightSemi, residual)
+        : rel.query.Join(inner.query, all_outer_keys, all_inner_keys, JoinType::LeftSemi, residual);
     RestoreRelationCols(rel);
     return std::nullopt;
   }
@@ -2759,8 +2851,16 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
   for (const auto& ik : inner_corr_names) gb_keys.push_back(Col(ik));
   Query stats = inner.query.GroupBy(std::move(gb_keys),
                                     {CountRows().Alias(cnt_p), Col(inner_val_name).Count().Alias(nn_p)});
-  rel.query = rel.query.Join(inner.query, all_outer_keys, all_inner_keys, JoinType::LeftAnti);
-  rel.query = rel.query.Join(stats, outer_corr_names, inner_corr_names, JoinType::Left);
+  const bool flip_anti = !st.inferred_params &&
+                         EstimateCardinality(rel.query) < EstimateCardinality(inner.query);
+  rel.query = flip_anti
+      ? inner.query.Join(rel.query, all_inner_keys, all_outer_keys, JoinType::RightAnti)
+      : rel.query.Join(inner.query, all_outer_keys, all_inner_keys, JoinType::LeftAnti);
+  const bool flip_stats = !st.inferred_params &&
+                          EstimateCardinality(rel.query) < EstimateCardinality(stats);
+  rel.query = flip_stats
+      ? stats.Join(rel.query, inner_corr_names, outer_corr_names, JoinType::Right)
+      : rel.query.Join(stats, outer_corr_names, inner_corr_names, JoinType::Left);
   Expr cnt0 = Coalesce({Col(cnt_p), Lit(int64_t{0})});
   Expr nn0 = Coalesce({Col(nn_p), Lit(int64_t{0})});
   Expr keep = cnt0.Equal(Lit(int64_t{0})).Or(cnt0.Equal(nn0).And(Col(outer_probe_name).IsNotNull()));
@@ -2848,6 +2948,33 @@ ExprAst DecorrelatePredicate(PlannerState& st, Relation& rel, const ExprAst& pre
     return tr;
   }
   return *CombineConjuncts(remaining);
+}
+
+bool IsSubqueryCorrelated(PlannerState& st, const QueryAst& sub, const std::vector<ColumnRef>& outer_cols) {
+  std::optional<Relation> cached_from;
+  return IsInnerCorrelated(st, sub, outer_cols, cached_from);
+}
+
+bool TryApplyUncorrelatedPositiveIn(PlannerState& st, Relation& rel, const ExprAst& probe_ast,
+                                    Relation& inner, Position pos) {
+  auto pb = BindExpr(st, probe_ast, rel.columns);
+  BoundVal yb = BindColumnRef(st, inner.columns[0], std::nullopt);
+  auto [pu, yu] = UnifyPair(st, std::move(pb), std::move(yb), pos);
+  // Reject pushdown if UnifyPair wrapped the probe in a potentially throwing cast
+  // (e.g. timestamp[s] -> timestamp[ns] or integer -> decimal narrowing) that would
+  // now execute on rows the downstream join discards.
+  if (!IsNonThrowingScalarBound(rel.columns, pu.expr)) {
+    return false;
+  }
+  auto outer_k = AppendProjectedCols(st, rel, {{std::move(pu.expr), pu.type}});
+  auto inner_k = AppendProjectedCols(st, inner, {{std::move(yu.expr), yu.type}});
+  const bool flip = !st.inferred_params &&
+                    EstimateCardinality(rel.query) < EstimateCardinality(inner.query);
+  rel.query = flip
+      ? inner.query.Join(rel.query, inner_k, outer_k, JoinType::RightSemi)
+      : rel.query.Join(inner.query, outer_k, inner_k, JoinType::LeftSemi);
+  RestoreRelationCols(rel);
+  return true;
 }
 
 }  // namespace quixote::sql

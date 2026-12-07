@@ -1,0 +1,110 @@
+import datetime
+import os
+from decimal import Decimal
+from pathlib import Path
+
+import pyarrow as pa
+import pytest
+import quixote as qe
+from runtime_factory import make_runtime
+
+requires_vortex = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_VORTEX"),
+                                     reason="requires the optional Vortex component")
+
+
+@pytest.fixture
+def session():
+    with make_runtime(cpu_threads=2, io_threads=1, memory_limit="256 MiB") as runtime:
+        with qe.Session(runtime, query_memory_limit="64 MiB") as session:
+            yield session
+
+
+def sample():
+    rows = 1001
+    return pa.table({
+        "id": pa.array(range(rows), pa.int64()),
+        "price": pa.array([None if i % 10 == 0 else i / 4 for i in range(rows)], pa.float64()),
+        "name": pa.array([None if i % 10 == 0 else f"n{i}" for i in range(rows)], pa.utf8()),
+        "day": pa.array([None if i % 10 == 0 else datetime.date(2020, 1, 1) + datetime.timedelta(days=i)
+                         for i in range(rows)], pa.date32()),
+        "amount": pa.array([None if i % 10 == 0 else Decimal(i).scaleb(-2) for i in range(rows)],
+                           pa.decimal128(12, 2)),
+    })
+
+
+@requires_vortex
+def test_round_trip_pyarrow_table(session, tmp_path):
+    source = sample()
+    path = tmp_path / "sample.vortex"
+    assert session.from_arrow(source).sink_vortex(path) is None
+    result = pa.table(session.scan_vortex(path).collect())
+    assert result.schema.names == source.schema.names
+    assert result.equals(source.cast(result.schema))
+    assert result.column("name")[7].as_py() == "n7"
+    assert result.column("price")[0].as_py() is None
+
+
+@requires_vortex
+def test_columns_and_filter(session, tmp_path):
+    path = tmp_path / "sample.vortex"
+    session.from_arrow(sample()).sink_vortex(str(path))
+    query = session.scan_vortex(path, columns=["price", "id"])
+    assert [field.name for field in query.schema.fields] == ["price", "id"]
+    result = pa.table(query.filter(qe.col("id") < 4).select(qe.col("id")).collect())
+    assert result.column("id").to_pylist() == [0, 1, 2, 3]
+
+
+@requires_vortex
+def test_sql_read_vortex_and_copy(session, tmp_path):
+    path = tmp_path / "copied.vortex"
+    session.register("src", sample())
+    session.execute(f"COPY (SELECT id, name FROM src WHERE id < 5 ORDER BY id) TO '{path}' (FORMAT VORTEX)")
+    rows = pa.table(session.sql(f"SELECT name FROM read_vortex('{path}')").collect())
+    assert rows.column("name").to_pylist() == [None, "n1", "n2", "n3", "n4"]
+    session.register("v", path)
+    total = pa.table(session.sql("SELECT sum(id) AS total FROM v").collect())
+    assert total.column("total").to_pylist() == [10]
+
+
+@requires_vortex
+def test_overwrite_rule(session, tmp_path):
+    path = tmp_path / "once.vortex"
+    # A collected Result can feed several executions; an imported table cannot.
+    query = session.from_arrow(session.from_arrow(sample()).collect())
+    query.sink_vortex(path)
+    with pytest.raises(OSError, match="already exists"):
+        query.sink_vortex(path)
+    query.select(qe.col("id")).write_vortex(path, overwrite=True)
+    assert [field.name for field in session.scan_vortex(path).schema.fields] == ["id"]
+
+
+@requires_vortex
+def test_pathlike_and_list(session, tmp_path):
+    first, second = tmp_path / "a.vortex", tmp_path / "b.vortex"
+    session.from_arrow(pa.table({"id": pa.array([1, 2], pa.int64())})).sink_vortex(first)
+    session.from_arrow(pa.table({"id": pa.array([3], pa.int64())})).sink_vortex(str(second))
+    result = pa.table(session.scan_vortex([first, str(second)]).collect())
+    assert result.column("id").to_pylist() == [1, 2, 3]
+
+
+@pytest.mark.skipif(bool(os.environ.get("QUIXOTE_TEST_VORTEX")), reason="checks a build without Vortex")
+def test_not_built_message(session, tmp_path):
+    with pytest.raises(NotImplementedError, match="built without Vortex support"):
+        session.scan_vortex(tmp_path / "x.vortex")
+    with pytest.raises(NotImplementedError, match="built without Vortex support"):
+        session.from_arrow(sample()).sink_vortex(Path(tmp_path / "x.vortex"))
+
+
+@requires_vortex
+def test_sql_tables_accept_vortex_directories(session, tmp_path):
+    folder = tmp_path / "parts"
+    folder.mkdir()
+    # A subdirectory ending in .parquet must not be mistaken for a Parquet file.
+    (folder / "archive.parquet").mkdir()
+    session.from_arrow(pa.table({"id": pa.array([2, 3], pa.int64())})).sink_vortex(folder / "b.vortex")
+    session.from_arrow(pa.table({"id": pa.array([0, 1], pa.int64())})).sink_vortex(folder / "a.vortex")
+    rows = pa.table(session.sql("SELECT id FROM t", tables={"t": folder}).collect())
+    assert rows.column("id").to_pylist() == [0, 1, 2, 3]
+    session.register("listed", [folder, folder / "a.vortex"])
+    listed = pa.table(session.sql("SELECT id FROM listed").collect())
+    assert listed.column("id").to_pylist() == [0, 1, 2, 3, 0, 1]

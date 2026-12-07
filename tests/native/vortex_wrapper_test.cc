@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: MIT
+// Wrapper-level reads and writes: schema mapping, exact row ranges, column
+// projection and import of the Arrow representations Vortex produces.
+#include "vortex/file_sink.h"
+#include "vortex/source.h"
+#include "quixote/vortex.h"
+#include "runtime_factory.h"
+#include "vortex_fixture.h"
+#include <fstream>
+#include <iostream>
+
+namespace {
+using namespace quixote;
+using namespace quixote::detail::vortex;
+using namespace vortex_test;
+
+void Write(const Query& query, const std::string& path) {
+  const auto shared = SharedSession({});
+  const auto& session = *shared;
+  FileSink sink(session, path, query.schema());
+  const auto table = query.Collect();
+  for (const auto& batch : table.batches()) sink.Push(batch);
+  sink.Close();
+}
+
+Table Read(const std::string& path, std::optional<std::vector<std::string>> columns = std::nullopt,
+           std::optional<std::pair<uint64_t, uint64_t>> range = std::nullopt) {
+  // Register the path so a rewritten file is not read with an old footer.
+  const std::vector<std::string> paths{LiteralPath(path)};
+  const auto shared = SharedSession(paths);
+  const auto& session = *shared;
+  auto source = FileSource::Open(session, paths[0]);
+  std::vector<std::string> names;
+  if (columns) names = *columns;
+  else for (const auto& field : source.schema().fields) names.push_back(field.name);
+  Schema schema;
+  for (const auto& name : names) schema.fields.push_back(source.Select(name));
+  const auto [begin, end] = range.value_or(std::pair<uint64_t, uint64_t>{0, source.rows()});
+  RangeReader reader(session, source, names, begin, end);
+  std::vector<Batch> batches;
+  while (auto batch = reader.Next()) batches.push_back(std::move(*batch));
+  return Table::FromBatches(schema, std::move(batches));
+}
+
+void RoundTripAllTypes(Session& s) {
+  TempDir dir;
+  const auto path = dir.File("types.vortex");
+  const auto id = Col("id");
+  // Rows 0..1000: row 0 and row 1000 are null in every nullable column.
+  const auto source = Ids(s, 1001).Select({
+      id,
+      NullEveryTenth(id.Modulo(Lit(int64_t{100})).Cast(Type::Int8), Type::Int8).Alias("i8"),
+      NullEveryTenth(id.Cast(Type::Int16), Type::Int16).Alias("i16"),
+      NullEveryTenth(id.Cast(Type::Int32), Type::Int32).Alias("i32"),
+      NullEveryTenth(id.Multiply(Lit(int64_t{1} << 40)), Type::Int64).Alias("i64"),
+      NullEveryTenth(id.Modulo(Lit(int64_t{200})).Cast(Type::UInt8), Type::UInt8).Alias("u8"),
+      NullEveryTenth(id.Cast(Type::UInt16), Type::UInt16).Alias("u16"),
+      NullEveryTenth(id.Cast(Type::UInt32), Type::UInt32).Alias("u32"),
+      NullEveryTenth(id.Cast(Type::UInt64), Type::UInt64).Alias("u64"),
+      NullEveryTenth(id.Cast(Type::Float32).Divide(Lit(4.0).Cast(Type::Float32)), Type::Float32).Alias("f32"),
+      NullEveryTenth(id.Cast(Type::Float64).Divide(Lit(3.0)), Type::Float64).Alias("f64"),
+      NullEveryTenth(id.Modulo(Lit(int64_t{3})).Equal(Lit(int64_t{0})), Type::Boolean).Alias("flag"),
+      NullEveryTenth(id.Cast(Type::Utf8), Type::Utf8).Alias("text"),
+      NullEveryTenth(Bytes(id), Type::Binary()).Alias("bytes"),
+      NullEveryTenth(Day(id), Type::Date32).Alias("day"),
+      NullEveryTenth(id.Multiply(Lit(int64_t{1000000})).Cast(Type::TimestampUs()), Type::TimestampUs()).Alias("at"),
+      NullEveryTenth(id.Cast(Type::Decimal128(18, 2)), Type::Decimal128(18, 2)).Alias("price"),
+  });
+  Write(source, path);
+  const auto read = Read(path);
+  CHECK(read.num_rows() == 1001);
+  CHECK(read.schema().fields.size() == source.schema().fields.size());
+  for (std::size_t i = 0; i < read.schema().fields.size(); ++i) {
+    CHECK(read.schema().fields[i].name == source.schema().fields[i].name);
+    CHECK(read.schema().fields[i].type == source.schema().fields[i].type);
+  }
+  CHECK(SameRows(s.FromTable(read), source));
+  const auto ids = Int64s(read, 0);
+  CHECK(ids.front() == Cell{0} && ids.back() == Cell{1000});
+  const auto text = Strings(read, 12);
+  CHECK(!text[0] && !text[1000] && text[7] == std::optional<std::string>{"7"});
+}
+
+void LargeTypesBecomeOrdinary(Session& s) {
+  TempDir dir;
+  const auto path = dir.File("large.vortex");
+  const auto source = Ids(s, 50).Select({
+      Col("id"),
+      NullEveryTenth(Col("id").Cast(Type::LargeUtf8()), Type::LargeUtf8()).Alias("text"),
+      NullEveryTenth(Bytes(Col("id")).Cast(Type::LargeBinary()), Type::LargeBinary()).Alias("bytes"),
+  });
+  Write(source, path);
+  const auto read = Read(path);
+  CHECK(read.schema().fields[1].type == Type::Utf8);
+  CHECK(read.schema().fields[2].type == Type::Binary());
+  const auto expected = source.Select({Col("id"), Col("text").Cast(Type::Utf8).Alias("text"),
+                                       Col("bytes").Cast(Type::Binary()).Alias("bytes")});
+  CHECK(SameRows(s.FromTable(read), expected));
+}
+
+void RangeReadsExactRows(Session& s) {
+  TempDir dir;
+  const auto path = dir.File("ids.vortex");
+  Write(Ids(s, 10000), path);
+  CHECK(Int64s(Read(path, std::nullopt, {{0, 1}}), 0) == (std::vector<Cell>{0}));
+  CHECK(Int64s(Read(path, std::nullopt, {{4095, 4097}}), 0) == (std::vector<Cell>{4095, 4096}));
+  CHECK(Int64s(Read(path, std::nullopt, {{9999, 10000}}), 0) == (std::vector<Cell>{9999}));
+  const auto all = Int64s(Read(path), 0);
+  CHECK(all.size() == 10000);
+  for (int64_t i = 0; i < 10000; ++i) CHECK(all[i] == Cell{i});
+}
+
+void ColumnSubsetAndZeroColumns(Session& s) {
+  TempDir dir;
+  const auto path = dir.File("ab.vortex");
+  Write(Ids(s, 300).Select({Col("id").Alias("a"), Col("id").Multiply(Lit(int64_t{2})).Alias("b")}), path);
+  const auto b = Read(path, std::vector<std::string>{"b"}, {{10, 13}});
+  CHECK(b.schema().fields.size() == 1 && b.schema().fields[0].name == "b");
+  CHECK(Int64s(b, 0) == (std::vector<Cell>{20, 22, 24}));
+  const auto none = Read(path, std::vector<std::string>{}, {{5, 105}});
+  CHECK(none.schema().fields.empty());
+  CHECK(none.num_rows() == 100);
+}
+
+void ImportNormalizesDictionaryAndViews(Session& s) {
+  TempDir dir;
+  const auto path = dir.File("colors.vortex");
+  const auto id = Col("id");
+  const auto color = IfElse(id.Modulo(Lit(int64_t{3})).Equal(Lit(int64_t{0})), LitUtf8("red"),
+      IfElse(id.Modulo(Lit(int64_t{3})).Equal(Lit(int64_t{1})), LitUtf8("green"), LitUtf8("blue")));
+  Write(Ids(s, 20000).Select({id, color.Alias("color")}), path);
+  const auto read = Read(path);
+  CHECK(read.schema().fields[1].type == Type::Utf8);
+  const auto colors = Strings(read, 1);
+  CHECK(colors.size() == 20000);
+  CHECK(colors[0] == std::optional<std::string>{"red"});
+  CHECK(colors[19999] == std::optional<std::string>{"green"});  // 19999 % 3 == 1
+  CHECK(colors[19997] == std::optional<std::string>{"blue"});   // 19997 % 3 == 2
+}
+
+void CorruptFileFailsCleanly(Session& s) {
+  TempDir dir;
+  const auto path = dir.File("corrupt.vortex");
+  Write(Ids(s, 5000), path);
+  std::filesystem::resize_file(path, std::filesystem::file_size(path) / 2);
+  bool threw = false;
+  try {
+    (void)Read(path);
+  } catch (const EngineError&) {
+    threw = true;
+  }
+  CHECK(threw);
+}
+// Files written by Vortex's own Python package (tests/fixtures/vortex/README.md).
+void ReadsUpstreamFixture(const std::filesystem::path& fixtures) {
+  const auto read = Read((fixtures / "upstream_sample.vortex").string());
+  CHECK(read.num_rows() == 1000);
+  CHECK(read.schema().fields.size() == 4);
+  CHECK(read.schema().fields[3].type == Type::Date32);
+  const auto ids = Int64s(read, 0);
+  CHECK(ids.front() == Cell{0} && ids.back() == Cell{999});
+  const auto names = Strings(read, 1);
+  CHECK(!names[0] && names[7] == std::optional<std::string>{"red"} && names[13] == std::optional<std::string>{"violet"});
+  std::vector<double> prices;
+  std::vector<int32_t> days;
+  for (const auto& batch : read.batches()) {
+    const auto columns = detail::Columns(batch);
+    for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+      double price;
+      int32_t day;
+      std::memcpy(&price, columns[2].values.data() + (columns[2].offset + r) * 8, 8);
+      std::memcpy(&day, columns[3].values.data() + (columns[3].offset + r) * 4, 4);
+      prices.push_back(price);
+      days.push_back(day);
+    }
+  }
+  CHECK(prices[999] == 499.5);
+  CHECK(days[0] == 18262 && days[999] == 18262 + 999);  // 2020-01-01 is day 18262.
+}
+
+void UnsupportedDtypeNamesColumn(const Session& s, const std::filesystem::path& fixtures) {
+  const auto path = (fixtures / "upstream_unsupported.vortex").string();
+  ExpectThrows([&] { (void)Read(path); }, ErrorCode::NotImplemented, "column pair");
+  ExpectThrows([&] { (void)ScanVortex(s, path); }, ErrorCode::NotImplemented, "column pair");
+  // Columns the engine supports stay readable when the unsupported one is not selected.
+  CHECK(Int64s(ScanVortex(s, path, std::vector<std::string>{"id"}).Collect(), 0) ==
+        (std::vector<Cell>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}));
+  CHECK(CountRows(ScanVortex(s, path, std::vector<std::string>{})) == 10);
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  CHECK(argc == 2);
+  const std::filesystem::path fixtures = argv[1];
+  auto runtime = MakeTestRuntime({2, 1, 256 << 20});
+  Session session(runtime, 128 << 20);
+  RoundTripAllTypes(session);
+  LargeTypesBecomeOrdinary(session);
+  RangeReadsExactRows(session);
+  ColumnSubsetAndZeroColumns(session);
+  ImportNormalizesDictionaryAndViews(session);
+  CorruptFileFailsCleanly(session);
+  ReadsUpstreamFixture(fixtures);
+  UnsupportedDtypeNamesColumn(session, fixtures);
+  std::cout << "vortex wrapper tests passed\n";
+}

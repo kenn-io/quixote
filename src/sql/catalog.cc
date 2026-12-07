@@ -328,14 +328,21 @@ void SessionCatalog::Close() noexcept {
   if (owns_database_) main_entries = database->TakeAll();
 }
 
-ParquetSqlHooks SessionCatalog::GetParquetHooks() {
+FileFormatSqlHooks SessionCatalog::GetFormatHooks(std::string_view format) {
   std::lock_guard lock(hooks_mutex_);
-  return parquet_hooks_;
+  const auto it = format_hooks_.find(format);
+  return it == format_hooks_.end() ? FileFormatSqlHooks{} : it->second;
 }
 
-void SessionCatalog::SetParquetHooks(ParquetSqlHooks hooks) {
+void SessionCatalog::SetFormatHooks(std::string format, FileFormatSqlHooks hooks) {
   std::lock_guard lock(hooks_mutex_);
-  parquet_hooks_ = std::move(hooks);
+  format_hooks_[std::move(format)] = std::move(hooks);
+}
+
+std::string FileFormatLabel(std::string_view format) {
+  std::string label(format);
+  if (!label.empty() && label[0] >= 'a' && label[0] <= 'z') label[0] = static_cast<char>(label[0] - 'a' + 'A');
+  return label;
 }
 
 namespace {
@@ -417,14 +424,15 @@ bool IsNotFoundError(const std::error_code& ec) {
   return ec == std::errc::no_such_file_or_directory || ec == std::errc::not_a_directory;
 }
 
-void CheckFsStatus(const std::filesystem::path& p, const std::error_code& ec, bool allow_not_found) {
+void CheckFsStatus(const std::filesystem::path& p, const std::error_code& ec, bool allow_not_found,
+                   const std::string& label) {
   if (!ec) return;
   if (allow_not_found && IsNotFoundError(ec)) return;
-  throw EngineError(ErrorCode::IO, "failed to access Parquet path '" + PathText(p) + "': " + ec.message());
+  throw EngineError(ErrorCode::IO, "failed to access " + label + " path '" + PathText(p) + "': " + ec.message());
 }
 
 void WalkGlob(const std::filesystem::path& start_dir, size_t start_seg, const std::vector<std::string>& segs,
-              bool strip_dot, std::vector<std::string>& out) {
+              bool strip_dot, const std::string& label, std::vector<std::string>& out) {
   struct GlobFrame {
     std::filesystem::path dir;
     size_t seg_idx = 0;
@@ -446,20 +454,20 @@ void WalkGlob(const std::filesystem::path& start_dir, size_t start_seg, const st
       std::error_code ec;
       auto it = std::filesystem::directory_iterator(frame.dir, ec);
       if (ec) {
-        throw EngineError(ErrorCode::IO, "failed to read Parquet directory '" + PathText(frame.dir) +
+        throw EngineError(ErrorCode::IO, "failed to read " + label + " directory '" + PathText(frame.dir) +
                                              "': " + ec.message());
       }
       for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
         const auto entry_path = it->path();
         std::error_code sym_ec;
         const auto sym_st = std::filesystem::symlink_status(entry_path, sym_ec);
-        CheckFsStatus(entry_path, sym_ec, true);
+        CheckFsStatus(entry_path, sym_ec, true, label);
         if (sym_ec) continue;
         if (std::filesystem::is_symlink(sym_st)) {
           if (terminal) {
             std::error_code target_ec;
             const auto target_st = std::filesystem::status(entry_path, target_ec);
-            CheckFsStatus(entry_path, target_ec, true);
+            CheckFsStatus(entry_path, target_ec, true, label);
             if (!target_ec && std::filesystem::is_regular_file(target_st)) {
               out.push_back(FormatGlobPath(entry_path, strip_dot));
             }
@@ -473,7 +481,7 @@ void WalkGlob(const std::filesystem::path& start_dir, size_t start_seg, const st
         }
       }
       if (ec) {
-        throw EngineError(ErrorCode::IO, "failed to read Parquet directory '" + PathText(frame.dir) +
+        throw EngineError(ErrorCode::IO, "failed to read " + label + " directory '" + PathText(frame.dir) +
                                              "': " + ec.message());
       }
       continue;
@@ -485,7 +493,7 @@ void WalkGlob(const std::filesystem::path& start_dir, size_t start_seg, const st
       const auto child = frame.dir / PathFromText(seg);
       std::error_code st_ec;
       const auto st = std::filesystem::status(child, st_ec);
-      CheckFsStatus(child, st_ec, true);
+      CheckFsStatus(child, st_ec, true, label);
       if (st_ec) continue;
       if (last) {
         if (std::filesystem::is_regular_file(st)) out.push_back(FormatGlobPath(child, strip_dot));
@@ -498,7 +506,7 @@ void WalkGlob(const std::filesystem::path& start_dir, size_t start_seg, const st
     std::error_code ec;
     auto it = std::filesystem::directory_iterator(frame.dir, ec);
     if (ec) {
-      throw EngineError(ErrorCode::IO, "failed to read Parquet directory '" + PathText(frame.dir) +
+      throw EngineError(ErrorCode::IO, "failed to read " + label + " directory '" + PathText(frame.dir) +
                                            "': " + ec.message());
     }
     for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
@@ -507,7 +515,7 @@ void WalkGlob(const std::filesystem::path& start_dir, size_t start_seg, const st
       if (!GlobSegmentMatch(seg, name)) continue;
       std::error_code st_ec;
       const auto st = std::filesystem::status(entry_path, st_ec);
-      CheckFsStatus(entry_path, st_ec, true);
+      CheckFsStatus(entry_path, st_ec, true, label);
       if (st_ec) continue;
       if (last) {
         if (std::filesystem::is_regular_file(st)) out.push_back(FormatGlobPath(entry_path, strip_dot));
@@ -516,7 +524,7 @@ void WalkGlob(const std::filesystem::path& start_dir, size_t start_seg, const st
       }
     }
     if (ec) {
-      throw EngineError(ErrorCode::IO, "failed to read Parquet directory '" + PathText(frame.dir) +
+      throw EngineError(ErrorCode::IO, "failed to read " + label + " directory '" + PathText(frame.dir) +
                                            "': " + ec.message());
     }
   }
@@ -524,31 +532,33 @@ void WalkGlob(const std::filesystem::path& start_dir, size_t start_seg, const st
 
 }  // namespace
 
-std::vector<std::string> CatalogAccess::ExpandParquetPath(const std::string& path) {
-  if (path.empty()) throw EngineError(ErrorCode::Invalid, "Parquet path cannot be empty");
-  if (path.find('\0') != std::string::npos) throw EngineError(ErrorCode::Invalid, "Parquet path contains null byte");
+std::vector<std::string> CatalogAccess::ExpandFilePath(const std::string& path, std::string_view format) {
+  const auto label = FileFormatLabel(format);
+  const auto extension = "." + std::string(format);
+  if (path.empty()) throw EngineError(ErrorCode::Invalid, label + " path cannot be empty");
+  if (path.find('\0') != std::string::npos) throw EngineError(ErrorCode::Invalid, label + " path contains null byte");
   std::error_code ec;
   const auto p = PathFromText(path);
   const auto p_st = std::filesystem::status(p, ec);
   if (ec && !IsNotFoundError(ec)) {
-    throw EngineError(ErrorCode::IO, "failed to access Parquet path '" + path + "': " + ec.message());
+    throw EngineError(ErrorCode::IO, "failed to access " + label + " path '" + path + "': " + ec.message());
   }
   if (!ec && std::filesystem::is_directory(p_st)) {
     std::vector<std::string> files;
     auto it = std::filesystem::directory_iterator(p, ec);
-    if (ec) throw EngineError(ErrorCode::IO, "failed to read Parquet directory '" + path + "': " + ec.message());
+    if (ec) throw EngineError(ErrorCode::IO, "failed to read " + label + " directory '" + path + "': " + ec.message());
     for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
       const auto entry_path = it->path();
       std::error_code entry_ec;
       const auto entry_st = std::filesystem::status(entry_path, entry_ec);
-      CheckFsStatus(entry_path, entry_ec, true);
-      if (!entry_ec && std::filesystem::is_regular_file(entry_st) && entry_path.extension() == ".parquet") {
+      CheckFsStatus(entry_path, entry_ec, true, label);
+      if (!entry_ec && std::filesystem::is_regular_file(entry_st) && entry_path.extension() == extension) {
         files.push_back(PathText(entry_path));
       }
     }
-    if (ec) throw EngineError(ErrorCode::IO, "failed to read Parquet directory '" + path + "': " + ec.message());
+    if (ec) throw EngineError(ErrorCode::IO, "failed to read " + label + " directory '" + path + "': " + ec.message());
     if (files.empty())
-      throw EngineError(ErrorCode::Invalid, "Parquet directory contains no .parquet files: " + path);
+      throw EngineError(ErrorCode::Invalid, label + " directory contains no " + extension + " files: " + path);
     std::sort(files.begin(), files.end());
     return files;
   }
@@ -570,14 +580,14 @@ std::vector<std::string> CatalogAccess::ExpandParquetPath(const std::string& pat
   std::vector<std::string> matches;
   std::error_code start_ec;
   const auto start_st = std::filesystem::status(start_dir, start_ec);
-  CheckFsStatus(start_dir, start_ec, true);
+  CheckFsStatus(start_dir, start_ec, true, label);
   if (!start_ec && std::filesystem::is_directory(start_st)) {
-    WalkGlob(start_dir, first_glob, segs, strip_dot, matches);
+    WalkGlob(start_dir, first_glob, segs, strip_dot, label, matches);
   }
   std::sort(matches.begin(), matches.end());
   matches.erase(std::unique(matches.begin(), matches.end()), matches.end());
   if (matches.empty()) {
-    throw EngineError(ErrorCode::IO, "no files matched Parquet pattern: " + path);
+    throw EngineError(ErrorCode::IO, "no files matched " + label + " pattern: " + path);
   }
   return matches;
 }

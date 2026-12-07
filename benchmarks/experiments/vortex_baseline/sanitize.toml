@@ -1,0 +1,20 @@
+# GCC ASan/UBSan qualification of the Vortex wrapper, scan, writer and SQL tests.
+# The Rust FFI archive is not instrumented; only Quixote's C++ is checked.
+# Configure $san_build with the asan preset plus QUIXOTE_BUILD_VORTEX=ON,
+# QUIXOTE_VORTEX_SOURCE and QUIXOTE_BUILD_PARQUET=ON before running.
+[ctest]
+directory = "$san_build"
+build = ["$cmake", "--build", "$san_build", "--parallel", "8", "--target"]
+reserve_bytes = 8589934592
+include_regex = "^vortex_"
+
+[ctest.environment]
+ASAN_OPTIONS = "halt_on_error=1"
+UBSAN_OPTIONS = "halt_on_error=1:print_stacktrace=1"
+
+[ctest.targets]
+vortex_ffi_test = ["vortex_ffi"]
+vortex_wrapper_test = ["vortex_wrapper"]
+vortex_scan_test = ["vortex_scan"]
+vortex_write_test = ["vortex_write"]
+vortex_sql_test = ["vortex_sql"]

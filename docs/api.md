@@ -31,6 +31,8 @@ Python package binds this same execution path.
 The optional [Parquet component](parquet.md) supplies
 `ScanParquet(session, path)` / `session.scan_parquet(path)` as another query input.
 It reads metadata during planning and schedules data reads/decode on execution.
+The optional [Vortex component](vortex.md) does the same for Vortex files with
+`ScanVortex` / `session.scan_vortex`; it is not in the default build.
 
 `Query` is immutable. Filter and Select return new plans, and table queries can
 execute repeatedly. Binding validates fields and types before scheduling.

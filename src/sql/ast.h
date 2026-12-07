@@ -233,7 +233,7 @@ struct CopyAst {
   std::shared_ptr<QueryAst> query;
   std::string path;
   std::string format = "parquet";
-  std::string compression = "zstd";
+  std::string compression;  // Empty: the format's default.
   bool overwrite = true;
 };
 

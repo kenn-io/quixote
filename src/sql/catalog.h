@@ -15,8 +15,12 @@
 namespace quixote::detail {
 
 std::string FoldAscii(std::string_view text);
+// Display name of a lower-case format name: "parquet" -> "Parquet".
+std::string FileFormatLabel(std::string_view format);
 
-struct ParquetSqlHooks {
+// SQL access to one file format: read_<format>(...), COPY ... (FORMAT <format>)
+// and registered file tables. Optional components install them per session.
+struct FileFormatSqlHooks {
   std::function<Query(const Session&, const std::vector<std::string>&)> scan;
   std::function<Schema(const Session&, const std::vector<std::string>&)> inspect;
   std::function<void(const Query&, const std::string&, std::string_view compression, bool overwrite, ExecutionOptions)> write;
@@ -26,7 +30,8 @@ struct TableCatalogEntry {
   Table table;
 };
 
-struct ParquetCatalogEntry {
+struct FileCatalogEntry {
+  std::string format;  // Lower-case format name, such as "parquet".
   std::vector<std::string> paths;
   Schema schema;
 };
@@ -43,7 +48,7 @@ struct QueryCatalogEntry {
   Query query;
 };
 
-using SharedCatalogPayload = std::variant<TableCatalogEntry, ParquetCatalogEntry, ViewCatalogEntry, QueryCatalogEntry>;
+using SharedCatalogPayload = std::variant<TableCatalogEntry, FileCatalogEntry, ViewCatalogEntry, QueryCatalogEntry>;
 
 // A fresh, process-wide catalog object version.
 uint64_t NextCatalogVersion() noexcept;
@@ -62,7 +67,7 @@ struct StoredCatalogObject {
   }
   const Schema& table_schema() const noexcept {
     if (const auto* t = std::get_if<TableCatalogEntry>(&payload)) return t->table.schema();
-    if (const auto* p = std::get_if<ParquetCatalogEntry>(&payload)) return p->schema;
+    if (const auto* p = std::get_if<FileCatalogEntry>(&payload)) return p->schema;
     if (const auto* q = std::get_if<QueryCatalogEntry>(&payload)) return q->query.schema();
     return std::get<ViewCatalogEntry>(payload).schema;
   }
@@ -180,18 +185,19 @@ class SessionCatalog {
   void CheckOpen() const;
   void Close() noexcept;
 
-  ParquetSqlHooks GetParquetHooks();
-  void SetParquetHooks(ParquetSqlHooks hooks);
+  // Empty hooks when the format's component has not been enabled on this session.
+  FileFormatSqlHooks GetFormatHooks(std::string_view format);
+  void SetFormatHooks(std::string format, FileFormatSqlHooks hooks);
 
  private:
   bool owns_database_;
   mutable std::mutex admission_;
   bool closed_ = false;
   std::mutex hooks_mutex_;
-  ParquetSqlHooks parquet_hooks_;
+  std::map<std::string, FileFormatSqlHooks, std::less<>> format_hooks_;
 };
 
-// Internal access for Parquet hooks, ADBC shared catalogs, and SQL planner.
+// Internal access for file-format hooks, ADBC shared catalogs, and SQL planner.
 struct CatalogAccess {
   static std::shared_ptr<SessionCatalog> Get(const Session& session);
   static Session MakeSession(std::shared_ptr<Runtime> runtime, uint64_t query_memory_limit,
@@ -202,10 +208,11 @@ struct CatalogAccess {
   static std::shared_ptr<SessionState> NewSessionState(const std::shared_ptr<Runtime>& runtime,
                                                        uint64_t query_memory_limit,
                                                        std::shared_ptr<DatabaseCatalog> shared_database);
-  static void SetParquetHooks(Session& session, ParquetSqlHooks hooks);
-  static void RegisterParquetEntry(Session& session, std::string name, std::vector<std::string> paths,
-                                   Schema schema, bool temporary = false);
-  static std::vector<std::string> ExpandParquetPath(const std::string& path);
+  static void SetFormatHooks(Session& session, std::string format, FileFormatSqlHooks hooks);
+  static void RegisterFileEntry(Session& session, std::string format, std::string name,
+                                std::vector<std::string> paths, Schema schema, bool temporary = false);
+  // A directory expands to its sorted "*.<format>" files; any other path is kept.
+  static std::vector<std::string> ExpandFilePath(const std::string& path, std::string_view format);
 };
 
 }  // namespace quixote::detail

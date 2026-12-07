@@ -423,6 +423,59 @@ The optional [query benchmark harness](../benchmarks/README.md) compares native
 execution with the preserved Acero controls and can record separate CPU profiles
 and I/O/CPU traces. It is disabled in normal builds and adds no core dependency.
 
+## Optional Vortex scan and writer
+
+The Vortex component wraps Vortex's Rust C FFI (see
+[the design](design/vortex.md)). It builds from a local checkout of one pinned
+release with a Rust toolchain kept under `build/deps/`. Nothing is installed in
+the home directory, and the default build and wheels do not change.
+
+| Pin | Value |
+| --- | --- |
+| Release | Vortex 0.93.0 |
+| Commit | `c1439e69bf833fc702a60335ed674a1674ca358d` |
+| `vortex-ffi/cinclude/vortex.h` SHA-256 | `5fd19522da501bcfb0050670ad22eaa8a839f1c0a2c81806f8b44f4812687f93` |
+| `Cargo.lock` SHA-256 | `74698106d76fb47c81d0f5c02b86960aa10b0a7e9b62e34150a19601aadecd42` |
+| Rust toolchain (from Vortex's `rust-toolchain.toml`) | 1.99.1 |
+
+Set up the checkout and toolchain once, from the repository root:
+
+```sh
+git clone --depth 1 --branch 0.93.0 https://github.com/vortex-data/vortex build/deps/vortex
+RUSTUP_HOME=$PWD/build/deps/rustup CARGO_HOME=$PWD/build/deps/cargo \
+  rustup toolchain install 1.99.1 --profile minimal --no-self-update
+cmake --preset dev -DQUIXOTE_BUILD_VORTEX=ON -DQUIXOTE_VORTEX_SOURCE=$PWD/build/deps/vortex
+cmake --build --preset dev
+ctest --preset dev -L vortex --no-tests=error --output-on-failure
+```
+
+The option stays cached in `build/dev`. Configuration fails if the checkout is
+not at the pinned commit, the header hash differs, or Rust 1.99.1 is missing
+under `QUIXOTE_VORTEX_RUSTUP_HOME` (default: `rustup` next to the checkout).
+CMake calls that toolchain's `cargo` and `rustc` directly, so the rustup proxy
+never installs a toolchain elsewhere. Cargo downloads go to
+`QUIXOTE_VORTEX_CARGO_HOME` (default: `cargo` next to the checkout). The Rust
+build output is `build/dev/vortex-ffi/cargo-target` and counts against the
+workspace budget. Supported hosts are Linux x86-64 and macOS arm64.
+
+For the Python package, build the editable install with the same checkout and
+run the Vortex tests explicitly:
+
+```sh
+uv pip install --no-build-isolation --no-deps -e . \
+  -C cmake.define.QUIXOTE_BUILD_VORTEX=ON \
+  -C cmake.define.QUIXOTE_VORTEX_SOURCE=$PWD/build/deps/vortex
+QUIXOTE_TEST_VORTEX=1 QUIXOTE_TEST_PARQUET=1 uv run --no-sync pytest
+```
+
+Without `QUIXOTE_TEST_VORTEX`, the Vortex Python tests are skipped except the
+one that checks a build without Vortex. Use `TMPDIR` on a disk with room for
+the Rust and C++ link temporaries if `/tmp` is small or quota-limited.
+
+To upgrade Vortex, change the pins in `cmake/Vortex.cmake` and this table
+together, then rerun the full `vortex` test label and the checks in
+[the design](design/vortex.md#verification).
+
 ## Wheel candidates
 
 Runtime metadata and CMake accept Python 3.11 and newer. Developer/research tools

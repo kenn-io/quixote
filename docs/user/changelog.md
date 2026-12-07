@@ -10,6 +10,23 @@ published to PyPI.
 
 ## Unreleased
 
+- SQL `OR` conditions across joined tables now filter each table before the
+  join when their arms use constant arithmetic or casts, such as
+  `l_quantity <= 1 + 10`. TPC-H Q19 runs about 19 times faster at SF 10.
+- Added metadata-only cardinality estimation (using Parquet row-group bounds
+  and filter selectivity), DPccp cost-based join ordering with equality
+  equivalence classes, per-leaf `OR` filter extraction, selective single-leaf
+  `IN` subquery pushdown, and automatic build-side flipping for outer,
+  semi/anti, and correlated scalar joins in the SQL planner.
+- SQL correlated aggregate subqueries, such as
+  `WHERE x < (SELECT avg(y) FROM t WHERE t.k = outer.k)`, aggregate only the
+  keys the outer query has when the outer query is the smaller side. TPC-H Q17
+  runs about 9 times faster at SF 10 and uses about 1% of the working memory;
+  Q20 runs about 5 times faster.
+- Added optional Vortex file read and write support (`QUIXOTE_BUILD_VORTEX=ON`),
+  exposing C++ `ScanVortex`, `WriteVortex`, `EnableVortexSql`, and
+  `RegisterVortex`, Python `Session.scan_vortex` and `Query.sink_vortex` /
+  `write_vortex`, and SQL `read_vortex(...)` and `COPY ... (FORMAT VORTEX)`.
 - `ORDER BY ... LIMIT` (`TopK`) now runs per-context local heaps in parallel
   across worker threads (merging local winners at EOF while preserving exact
   source-order tie breaking) and uses first-key scalar screening for multi-key

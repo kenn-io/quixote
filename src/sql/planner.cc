@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "sql/planner_internal.h"
+#include "sql/cardinality.h"
+#include "sql/join_order.h"
 #include "batch.h"
 #include "expression.h"
 #include "memory.h"
@@ -152,15 +154,28 @@ std::string ExprDefaultName(const ExprAst& ast, const std::vector<ColumnRef>& co
 
 namespace {
 
+// File formats with SQL support in an optional component.
+bool KnownFileFormat(std::string_view format) { return format == "parquet" || format == "vortex"; }
+
+detail::FileFormatSqlHooks FormatHooks(PlannerState& st, std::string_view format, Position pos) {
+  auto hooks = detail::CatalogAccess::Get(st.session)->GetFormatHooks(format);
+  if (!hooks.scan) {
+    const auto label = detail::FileFormatLabel(format);
+    Fail(pos, label + " SQL support is not enabled; call Enable" + label + "Sql(session)", ErrorCode::NotImplemented);
+  }
+  return hooks;
+}
+
 // Thrown only during InferParameterTypes when a table function path parameter has no bound
 // value yet, after recording its expected Utf8 type.
 struct UnboundTableParam {};
 
-std::vector<std::string> ExtractParquetPaths(PlannerState& st, const TableRefAst& ref) {
+std::vector<std::string> ExtractFilePaths(PlannerState& st, const TableRefAst& ref, std::string_view format) {
+  const std::string fn = "read_" + std::string(format);
   std::vector<std::string> raw;
-  if (ref.func_args.size() != 1) Fail(ref.pos, "read_parquet requires 1 path or list of paths argument");
+  if (ref.func_args.size() != 1) Fail(ref.pos, fn + " requires 1 path or list of paths argument");
   bool unbound = false;
-  auto extract_one = [&](const ExprAst& elem, const char* err_msg) {
+  auto extract_one = [&](const ExprAst& elem, const std::string& err_msg) {
     if (elem.kind == ExprKind::String) {
       raw.push_back(elem.text);
       return;
@@ -175,7 +190,7 @@ std::vector<std::string> ExtractParquetPaths(PlannerState& st, const TableRefAst
             unbound = true;
             return;
           }
-          if (!p.type.is_text()) Fail(elem.pos, "read_parquet path parameter must be a string", ErrorCode::Type);
+          if (!p.type.is_text()) Fail(elem.pos, fn + " path parameter must be a string", ErrorCode::Type);
           raw.push_back(p.text_val);
           return;
         }
@@ -186,8 +201,8 @@ std::vector<std::string> ExtractParquetPaths(PlannerState& st, const TableRefAst
         Fail(elem.pos, "unbound SQL parameter $" + std::to_string(elem.param_index));
       }
       const auto& p = st.params[idx];
-      if (p.is_null) Fail(elem.pos, "read_parquet path parameter cannot be NULL");
-      if (!p.type.is_text()) Fail(elem.pos, "read_parquet path parameter must be a string", ErrorCode::Type);
+      if (p.is_null) Fail(elem.pos, fn + " path parameter cannot be NULL");
+      if (!p.type.is_text()) Fail(elem.pos, fn + " path parameter must be a string", ErrorCode::Type);
       raw.push_back(p.text_val);
       return;
     }
@@ -197,18 +212,18 @@ std::vector<std::string> ExtractParquetPaths(PlannerState& st, const TableRefAst
   const auto& arg = ref.func_args[0];
   if (arg.kind == ExprKind::Call && arg.text == "__list_literal") {
     for (const auto& elem : arg.args) {
-      extract_one(elem, "read_parquet path list entries must be string literals or parameters");
+      extract_one(elem, fn + " path list entries must be string literals or parameters");
     }
   } else {
-    extract_one(arg, "read_parquet requires a string literal, parameter, or list of them");
+    extract_one(arg, fn + " requires a string literal, parameter, or list of them");
   }
   if (unbound) throw UnboundTableParam{};
   std::vector<std::string> expanded;
   for (const auto& p : raw) {
-    auto ex = detail::CatalogAccess::ExpandParquetPath(p);
+    auto ex = detail::CatalogAccess::ExpandFilePath(p, format);
     expanded.insert(expanded.end(), ex.begin(), ex.end());
   }
-  if (expanded.empty()) Fail(ref.pos, "read_parquet matched no files");
+  if (expanded.empty()) Fail(ref.pos, fn + " matched no files");
   return expanded;
 }
 
@@ -317,11 +332,8 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
     Query q = RenameToFresh(st, r->query, std::move(qualifier), cols, col_aliases);
     return {std::move(q), std::move(cols)};
   }
-  if (const auto* p = std::get_if<detail::ParquetCatalogEntry>(&obj.payload)) {
-    auto hooks = detail::CatalogAccess::Get(st.session)->GetParquetHooks();
-    if (!hooks.scan) {
-      Fail(pos, "Parquet SQL support is not enabled; call EnableParquetSql(session)", ErrorCode::NotImplemented);
-    }
+  if (const auto* p = std::get_if<detail::FileCatalogEntry>(&obj.payload)) {
+    const auto hooks = FormatHooks(st, p->format, pos);
     Query q = hooks.scan(st.session, p->paths);
     std::vector<ColumnRef> cols;
     q = RenameToFresh(st, q, std::move(qualifier), cols, col_aliases);
@@ -482,6 +494,8 @@ void CollectInnerRegion(PlannerState& st, const TableRefAst& ref,
   leaves.push_back(PlanSingleTableRef(st, ref));
 }
 
+}  // namespace
+
 // Determine which leaf indices (0..leaves.size()-1) an expression references.
 void CollectLeafDeps(const ExprAst& ast, const std::vector<Relation>& leaves, std::set<size_t>& deps) {
   if (ast.kind == ExprKind::Column) {
@@ -536,37 +550,6 @@ void SplitDisjuncts(const ExprAst& ast, std::vector<const ExprAst*>& out) {
   out.push_back(&ast);
 }
 
-bool SameEquality(const ExprAst& a, const ExprAst& b) {
-  if (a.kind != ExprKind::Binary || a.text != "=" || a.args.size() != 2) return false;
-  if (b.kind != ExprKind::Binary || b.text != "=" || b.args.size() != 2) return false;
-  return (AstStructurallyEqual(a.args[0], b.args[0]) && AstStructurallyEqual(a.args[1], b.args[1])) ||
-         (AstStructurallyEqual(a.args[0], b.args[1]) && AstStructurallyEqual(a.args[1], b.args[0]));
-}
-
-std::vector<ExprAst> ExtractCommonOrEqualities(const ExprAst& pred) {
-  std::vector<const ExprAst*> arms;
-  SplitDisjuncts(pred, arms);
-  if (arms.size() < 2) return {};
-  std::vector<const ExprAst*> first_conj;
-  SplitConjuncts(*arms[0], first_conj);
-  std::vector<ExprAst> common;
-  for (const ExprAst* cand : first_conj) {
-    if (cand->kind != ExprKind::Binary || cand->text != "=" || cand->args.size() != 2) continue;
-    bool in_all = true;
-    for (size_t i = 1; i < arms.size(); ++i) {
-      std::vector<const ExprAst*> arm_conj;
-      SplitConjuncts(*arms[i], arm_conj);
-      bool found = false;
-      for (const ExprAst* ac : arm_conj) {
-        if (SameEquality(*cand, *ac)) { found = true; break; }
-      }
-      if (!found) { in_all = false; break; }
-    }
-    if (in_all) common.push_back(*cand);
-  }
-  return common;
-}
-
 // Helper: execute a join between `left` and `right` given extracted equality pairs and optional residual filter.
 Relation ExecuteInnerJoinPair(PlannerState& st, Relation left, Relation right,
                               const std::vector<std::pair<ExprAst, ExprAst>>& eqs,
@@ -614,7 +597,41 @@ Relation ExecuteInnerJoinPair(PlannerState& st, Relation left, Relation right,
   return {std::move(joined), std::move(combined)};
 }
 
-// Plan a contiguous inner/comma join region with single-table pushdown & greedy connected join ordering.
+namespace {
+
+bool SameEquality(const ExprAst& a, const ExprAst& b) {
+  if (a.kind != ExprKind::Binary || a.text != "=" || a.args.size() != 2) return false;
+  if (b.kind != ExprKind::Binary || b.text != "=" || b.args.size() != 2) return false;
+  return (AstStructurallyEqual(a.args[0], b.args[0]) && AstStructurallyEqual(a.args[1], b.args[1])) ||
+         (AstStructurallyEqual(a.args[0], b.args[1]) && AstStructurallyEqual(a.args[1], b.args[0]));
+}
+
+std::vector<ExprAst> ExtractCommonOrEqualities(const ExprAst& pred) {
+  std::vector<const ExprAst*> arms;
+  SplitDisjuncts(pred, arms);
+  if (arms.size() < 2) return {};
+  std::vector<const ExprAst*> first_conj;
+  SplitConjuncts(*arms[0], first_conj);
+  std::vector<ExprAst> common;
+  for (const ExprAst* cand : first_conj) {
+    if (cand->kind != ExprKind::Binary || cand->text != "=" || cand->args.size() != 2) continue;
+    bool in_all = true;
+    for (size_t i = 1; i < arms.size(); ++i) {
+      std::vector<const ExprAst*> arm_conj;
+      SplitConjuncts(*arms[i], arm_conj);
+      bool found = false;
+      for (const ExprAst* ac : arm_conj) {
+        if (SameEquality(*cand, *ac)) { found = true; break; }
+      }
+      if (!found) { in_all = false; break; }
+    }
+    if (in_all) common.push_back(*cand);
+  }
+  return common;
+}
+
+// Plan a contiguous inner/comma join region with single-table pushdown, OR factor
+// extraction, selective uncorrelated IN pushdown, and cost-based DPccp join ordering.
 Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
                          std::vector<ExprAst> preds, std::vector<ExprAst>& leftover_preds) {
   if (leaves.size() == 1) {
@@ -626,18 +643,11 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
     return std::move(leaves[0]);
   }
 
-  // Classify predicates: single-leaf filters push directly to leaf scans; multi-leaf predicates drive joins.
-  struct PredInfo {
-    ExprAst ast;
-    std::set<size_t> deps;
-    bool synthetic_key_only = false;  // extracted from OR disjunction (must keep original OR too)
-    bool consumed = false;
-    // Leaf dependencies of each side of an equality, resolved before leaves move into the join.
-    std::set<size_t> lhs_deps, rhs_deps;
-  };
-  std::vector<PredInfo> multi;
+  // Pass 1: push single-leaf predicates onto leaf scans; classify multi-leaf predicates.
+  std::vector<MultiLeafPred> multi;
+  std::vector<ExprAst> subquery_preds;
   auto add_multi = [&](ExprAst ast, std::set<size_t> deps, bool synthetic) {
-    PredInfo info{std::move(ast), std::move(deps), synthetic, false, {}, {}};
+    MultiLeafPred info{std::move(ast), std::move(deps), synthetic, false, {}, {}};
     if (info.ast.kind == ExprKind::Binary && info.ast.text == "=" && info.ast.args.size() == 2) {
       CollectLeafDeps(info.ast.args[0], leaves, info.lhs_deps);
       CollectLeafDeps(info.ast.args[1], leaves, info.rhs_deps);
@@ -645,7 +655,7 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
     multi.push_back(std::move(info));
   };
   for (const auto& p : preds) {
-    if (ContainsSubquery(p)) { leftover_preds.push_back(p); continue; }
+    if (ContainsSubquery(p)) { subquery_preds.push_back(p); continue; }
     std::set<size_t> deps;
     CollectLeafDeps(p, leaves, deps);
     if (deps.size() == 1) {
@@ -657,7 +667,8 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
       auto pb = CoerceTo(st, BindExpr(st, p, leaves[0].columns, nullptr, nullptr, Type::Boolean), Type::Boolean, p.pos);
       leaves[0].query = leaves[0].query.Filter(std::move(pb.expr));
     } else {
-      // Extract common equalities across OR arms (TPC-H Q19!) as extra join-key candidates.
+      // Extract common equalities across OR arms as join-key candidates; defer per-leaf
+      // OR factor pushdown until after checking all multi-leaf predicates for errors.
       if (p.kind == ExprKind::Binary && p.text == "or") {
         for (auto& eq : ExtractCommonOrEqualities(p)) {
           std::set<size_t> eq_deps;
@@ -669,90 +680,70 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
     }
   }
 
-  // SQL column order follows the FROM clause, not the chosen join order.
-  std::vector<ColumnRef> source_order;
-  for (const auto& leaf : leaves) source_order.insert(source_order.end(), leaf.columns.begin(), leaf.columns.end());
+  // Check once whether any multi-leaf join predicate can throw (syntactically or via
+  // implicit binding casts); if so, keep FROM-order joins and skip OR/IN pushdown so
+  // extracted filters cannot discard rows before a throwing join condition executes.
+  const bool has_throwing_multi =
+      !st.inferred_params && HasThrowingMultiLeafPred(st, multi, leaves);
 
-  // Greedy connected left-deep join ordering: start with leaf 0, repeatedly pick next remaining leaf
-  // that has an equality join edge to the current joined set (avoiding cross joins whenever possible).
-  std::set<size_t> joined_set{0};
-  Relation current = std::move(leaves[0]);
-  std::vector<bool> used(leaves.size(), false);
-  used[0] = true;
-
-  auto is_eq_between = [&](const PredInfo& pi, const std::set<size_t>& lhs_set, size_t rhs_idx,
-                           ExprAst& out_l, ExprAst& out_r) -> bool {
-    if (pi.ast.kind != ExprKind::Binary || pi.ast.text != "=" || pi.ast.args.size() != 2) return false;
-    const auto& d0 = pi.lhs_deps;
-    const auto& d1 = pi.rhs_deps;
-    if (d0.empty() || d1.empty()) return false;
-    auto all_in = [](const std::set<size_t>& sub, const std::set<size_t>& sup) {
-      for (size_t x : sub) if (!sup.count(x)) return false;
-      return true;
-    };
-    if (all_in(d0, lhs_set) && d1.size() == 1 && *d1.begin() == rhs_idx) {
-      out_l = pi.ast.args[0];
-      out_r = pi.ast.args[1];
-      return true;
-    }
-    if (all_in(d1, lhs_set) && d0.size() == 1 && *d0.begin() == rhs_idx) {
-      out_l = pi.ast.args[1];
-      out_r = pi.ast.args[0];
-      return true;
-    }
-    return false;
-  };
-
-  for (size_t step = 1; step < leaves.size(); ++step) {
-    // Pick unjoined leaf with maximum equality edges to `joined_set`.
-    size_t best_leaf = leaves.size();
-    size_t best_edges = 0;
-    for (size_t cand = 0; cand < leaves.size(); ++cand) {
-      if (used[cand]) continue;
-      size_t edges = 0;
-      for (const auto& pi : multi) {
-        if (pi.consumed) continue;
-        ExprAst l, r;
-        if (is_eq_between(pi, joined_set, cand, l, r)) ++edges;
-      }
-      if (best_leaf == leaves.size() || edges > best_edges) {
-        best_leaf = cand;
-        best_edges = edges;
+  // Apply sound per-leaf OR factors only when every multi-leaf predicate (both the OR
+  // disjunction and all other join conditions) is guaranteed non-throwing and the target
+  // leaf has no potentially throwing computations that the new filter would run ahead of.
+  if (!st.inferred_params && !has_throwing_multi) {
+    for (const auto& pi : multi) {
+      if (pi.synthetic_key_only || pi.ast.kind != ExprKind::Binary || pi.ast.text != "or") continue;
+      auto leaf_filters = ExtractOrLeafFilters(st, pi.ast, leaves);
+      for (size_t i = 0; i < leaves.size(); ++i) {
+        if (!CanSafelyPushFilterOntoLeaf(leaves[i].query)) continue;
+        for (const auto& f : leaf_filters[i].filters) {
+          auto pb = CoerceTo(st, BindExpr(st, f, leaves[i].columns, nullptr, nullptr, Type::Boolean),
+                             Type::Boolean, f.pos);
+          if (IsNonThrowingBound(leaves[i].columns, pb.expr)) {
+            leaves[i].query = leaves[i].query.Filter(std::move(pb.expr));
+          }
+        }
       }
     }
-
-    std::vector<std::pair<ExprAst, ExprAst>> eqs;
-    std::vector<ExprAst> residuals;
-    std::set<size_t> next_set = joined_set;
-    next_set.insert(best_leaf);
-
-    for (auto& pi : multi) {
-      if (pi.consumed) continue;
-      ExprAst l, r;
-      if (is_eq_between(pi, joined_set, best_leaf, l, r)) {
-        eqs.emplace_back(std::move(l), std::move(r));
-        pi.consumed = true;
-        continue;
-      }
-      if (pi.synthetic_key_only) continue;
-      bool ready = true;
-      for (size_t d : pi.deps) if (!next_set.count(d)) { ready = false; break; }
-      if (ready) {
-        residuals.push_back(pi.ast);
-        pi.consumed = true;
-      }
-    }
-
-    current = ExecuteInnerJoinPair(st, std::move(current), std::move(leaves[best_leaf]), eqs, residuals);
-    joined_set = std::move(next_set);
-    used[best_leaf] = true;
   }
 
-  for (const auto& pi : multi) {
-    if (!pi.consumed && !pi.synthetic_key_only) leftover_preds.push_back(pi.ast);
+  // Pass 2: push selective uncorrelated single-leaf positive IN subqueries onto their leaf
+  // before join ordering so selective semi-joins shrink large tables before joining.
+  // Stop pushing once any earlier subquery predicate is deferred, preserving written
+  // subquery evaluation order so a later IN cannot hide errors from an earlier EXISTS/subquery.
+  if (!subquery_preds.empty()) {
+    std::vector<ColumnRef> all_leaf_cols;
+    for (const auto& leaf : leaves) {
+      all_leaf_cols.insert(all_leaf_cols.end(), leaf.columns.begin(), leaf.columns.end());
+    }
+    bool deferred_prior_subquery = false;
+    for (const auto& p : subquery_preds) {
+      if (!st.inferred_params && !has_throwing_multi && !deferred_prior_subquery &&
+          p.kind == ExprKind::InSubquery && !p.flag && p.args.size() == 1 &&
+          !ContainsSubquery(p.args[0])) {
+        std::set<size_t> deps;
+        CollectLeafDeps(p.args[0], leaves, deps);
+        if (deps.size() == 1 && CanSafelyPushFilterOntoLeaf(leaves[*deps.begin()].query) &&
+            !IsSubqueryCorrelated(st, *p.subquery, all_leaf_cols)) {
+          const size_t idx = *deps.begin();
+          Relation inner = PlanQuery(st, *p.subquery);
+          if (inner.columns.size() == 1 &&
+              EstimateCardinality(inner.query) < EstimateCardinality(leaves[idx].query) &&
+              TryApplyUncorrelatedPositiveIn(st, leaves[idx], p.args[0], inner, p.pos)) {
+            continue;
+          }
+          // Reuse this already-planned uncorrelated subquery in DecorrelateInSubquery.
+          st.cached_uncorr_in.emplace_back(p.subquery.get(), std::move(inner));
+        }
+      }
+      deferred_prior_subquery = true;
+      leftover_preds.push_back(p);
+    }
   }
-  current.columns = std::move(source_order);
-  return current;
+
+  // Pass 3: cost-based DPccp join ordering and tree materialization (keep original
+  // connected FROM order during parameter inference or when a multi-leaf predicate can throw).
+  return OrderAndExecuteInnerJoins(st, std::move(leaves), std::move(multi), leftover_preds,
+                                   has_throwing_multi || st.inferred_params != nullptr);
 }
 
 // Plan an explicit outer join (LEFT / RIGHT / FULL) or USING join.
@@ -797,7 +788,11 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
     }
     left.query = left.query.Select(std::move(lproj));
     right.query = right.query.Select(std::move(rproj));
-    Query joined = left.query.Join(right.query, lkeys, rkeys, ref.join_type);
+    const bool flip = !st.inferred_params &&
+                      EstimateCardinality(left.query) < EstimateCardinality(right.query);
+    Query joined = flip
+        ? right.query.Join(left.query, rkeys, lkeys, FlipJoinType(ref.join_type))
+        : left.query.Join(right.query, lkeys, rkeys, ref.join_type);
     if (ref.join_type == JoinType::LeftSemi || ref.join_type == JoinType::LeftAnti) {
       // Semi and anti joins output only the left input; there is no merged key.
       std::vector<Expr> left_only;
@@ -918,7 +913,12 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
     res_expr = res_expr ? res_expr->And(std::move(rb.expr)) : std::move(rb.expr);
   }
 
-  Query joined = left.query.Join(right.query, lkeys, rkeys, ref.join_type, res_expr);
+  const bool flip = !st.inferred_params &&
+                    (!res_expr || IsNonThrowingBound(combined, *res_expr)) &&
+                    EstimateCardinality(left.query) < EstimateCardinality(right.query);
+  Query joined = flip
+      ? right.query.Join(left.query, rkeys, lkeys, FlipJoinType(ref.join_type), res_expr)
+      : left.query.Join(right.query, lkeys, rkeys, ref.join_type, res_expr);
   // Semi and anti joins output only the matching side's input.
   if (ref.join_type == JoinType::LeftSemi || ref.join_type == JoinType::LeftAnti) {
     combined.resize(left.columns.size());
@@ -957,16 +957,14 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
     }
     case TableRefKind::TableFunc: {
       const auto fn = detail::FoldAscii(ref.name);
-      if (fn != "read_parquet") Fail(ref.pos, "unknown table function: " + ref.name, ErrorCode::NotImplemented);
-      auto hooks = detail::CatalogAccess::Get(st.session)->GetParquetHooks();
-      if (!hooks.scan) {
-        Fail(ref.pos, "Parquet SQL support is not enabled; call EnableParquetSql(session)", ErrorCode::NotImplemented);
-      }
-      auto paths = ExtractParquetPaths(st, ref);
+      const auto format = fn.starts_with("read_") ? fn.substr(5) : std::string();
+      if (!KnownFileFormat(format)) Fail(ref.pos, "unknown table function: " + ref.name, ErrorCode::NotImplemented);
+      const auto hooks = FormatHooks(st, format, ref.pos);
+      auto paths = ExtractFilePaths(st, ref, format);
       Query q = hooks.scan(st.session, paths);
       std::vector<ColumnRef> cols;
       const auto* aliases = ref.column_aliases.empty() ? nullptr : &ref.column_aliases;
-      q = RenameToFresh(st, q, ref.alias.empty() ? "read_parquet" : ref.alias, cols, aliases);
+      q = RenameToFresh(st, q, ref.alias.empty() ? fn : ref.alias, cols, aliases);
       return {std::move(q), std::move(cols)};
     }
     case TableRefKind::Join: {
@@ -2404,12 +2402,14 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
   }
 
   if (const auto* cp = std::get_if<CopyAst>(&stmt.body)) {
-    if (detail::FoldAscii(cp->format) != "parquet") {
-      Fail(cp->pos, "COPY only supports FORMAT PARQUET", ErrorCode::NotImplemented);
+    const auto format = detail::FoldAscii(cp->format);
+    if (!KnownFileFormat(format)) {
+      Fail(cp->pos, "COPY only supports FORMAT PARQUET or FORMAT VORTEX", ErrorCode::NotImplemented);
     }
-    auto hooks = cat->GetParquetHooks();
+    auto hooks = cat->GetFormatHooks(format);
     if (!hooks.write) {
-      Fail(cp->pos, "Parquet SQL support is not enabled; call EnableParquetSql(session)", ErrorCode::NotImplemented);
+      const auto label = detail::FileFormatLabel(format);
+      Fail(cp->pos, label + " SQL support is not enabled; call Enable" + label + "Sql(session)", ErrorCode::NotImplemented);
     }
     PlannerState st{session, tables, params};
     Query planned = PlanQuery(st, *cp->query).query;
@@ -2506,11 +2506,13 @@ void CollectUnboundExprConstraints(PlannerState& st, const ExprAst& ast,
 
 void CollectUnboundTableConstraints(PlannerState& st, const TableRefAst& ref) {
   switch (ref.kind) {
-    case TableRefKind::TableFunc:
-      if (detail::FoldAscii(ref.name) == "read_parquet") {
+    case TableRefKind::TableFunc: {
+      const auto fn = detail::FoldAscii(ref.name);
+      if (fn.starts_with("read_") && KnownFileFormat(fn.substr(5))) {
         for (const auto& arg : ref.func_args) RecordParquetParamExpr(st, arg);
       }
       break;
+    }
     case TableRefKind::Subquery:
       if (ref.subquery) CollectUnboundQueryConstraints(st, *ref.subquery);
       break;

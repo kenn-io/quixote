@@ -1,0 +1,1174 @@
+// SPDX-License-Identifier: MIT
+#include "sql/join_order.h"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <numeric>
+#include <optional>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "expression.h"
+#include "query.h"
+#include "scan_predicate.h"
+#include "shared_subplan.h"
+#include "sql/cardinality.h"
+
+namespace quixote::sql {
+
+bool IsNonThrowingBound(const std::vector<ColumnRef>& cols, const Expr& expr) {
+  Schema sc;
+  sc.fields.reserve(cols.size());
+  for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
+  auto plan = detail::BindFilter(detail::BindInput(sc), expr);
+  return std::ranges::all_of(plan.predicates, [](const auto& p) {
+    return p && detail::IsNonThrowingScanExpr(*p);
+  });
+}
+
+bool IsNonThrowingScalarBound(const std::vector<ColumnRef>& cols, const Expr& expr) {
+  Schema sc;
+  sc.fields.reserve(cols.size());
+  for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
+  auto plan = detail::BindSelect(detail::BindInput(sc), {expr});
+  return plan.values.size() == 1 && plan.values[0] && detail::IsNonThrowingScanExpr(*plan.values[0]);
+}
+
+bool CanSafelyPushFilterOntoLeaf(const Query& query) {
+  const auto& data = detail::QueryAccess::Data(query);
+  if (!data.plan) return false;
+  const auto& plan = *data.plan;
+  // BindFilter stages a new downstream stage above aggregate/limit/sort/single_row plans,
+  // so existing computations always finish before the new filter executes.
+  if (plan.aggregate || plan.row_limit || !plan.order.empty() || plan.single_row) {
+    return true;
+  }
+  const auto safe = [](const auto& e) { return e && detail::IsNonThrowingScanExpr(*e); };
+  return std::ranges::all_of(plan.predicates, safe) && std::ranges::all_of(plan.values, safe);
+}
+
+bool HasThrowingMultiLeafPred(PlannerState& st,
+                              const std::vector<MultiLeafPred>& multi,
+                              const std::vector<Relation>& leaves) {
+  std::vector<ColumnRef> combined;
+  for (const auto& leaf : leaves) {
+    combined.insert(combined.end(), leaf.columns.begin(), leaf.columns.end());
+  }
+  for (const auto& pi : multi) {
+    if (pi.synthetic_key_only) continue;
+    auto pb = CoerceTo(st, BindExpr(st, pi.ast, combined, nullptr, nullptr, Type::Boolean),
+                       Type::Boolean, pi.ast.pos);
+    if (!IsNonThrowingBound(combined, pb.expr)) return true;
+  }
+  return false;
+}
+
+JoinType FlipJoinType(JoinType type) {
+  switch (type) {
+    case JoinType::Left: return JoinType::Right;
+    case JoinType::Right: return JoinType::Left;
+    case JoinType::LeftSemi: return JoinType::RightSemi;
+    case JoinType::RightSemi: return JoinType::LeftSemi;
+    case JoinType::LeftAnti: return JoinType::RightAnti;
+    case JoinType::RightAnti: return JoinType::LeftAnti;
+    case JoinType::Inner:
+    case JoinType::Full:
+    case JoinType::Cross:
+      return type;
+  }
+  return type;
+}
+
+namespace {
+
+ExprAst MakeBinaryAst(std::string op, ExprAst lhs, ExprAst rhs, Position pos) {
+  ExprAst out;
+  out.kind = ExprKind::Binary;
+  out.pos = pos;
+  out.text = std::move(op);
+  out.args = {std::move(lhs), std::move(rhs)};
+  return out;
+}
+
+ExprAst CombineAnd(const std::vector<const ExprAst*>& list) {
+  ExprAst cur = *list[0];
+  for (size_t i = 1; i < list.size(); ++i) {
+    cur = MakeBinaryAst("and", std::move(cur), *list[i], list[i]->pos);
+  }
+  return cur;
+}
+
+ExprAst CombineOr(std::vector<ExprAst> list) {
+  ExprAst cur = std::move(list[0]);
+  for (size_t i = 1; i < list.size(); ++i) {
+    const Position pos = list[i].pos;
+    cur = MakeBinaryAst("or", std::move(cur), std::move(list[i]), pos);
+  }
+  return cur;
+}
+
+ExprAst MakePhysicalColAst(const ColumnRef& col, Position pos) {
+  ExprAst ast;
+  ast.kind = ExprKind::Column;
+  ast.pos = pos;
+  ast.qualifier = col.qualifier;
+  ast.text = col.name;
+  ast.physical = col.physical;
+  return ast;
+}
+
+// Resolves a bare Column AST uniquely to one (leaf_idx, col_ref_idx) across all leaves.
+// Returns std::nullopt if not a Column, unknown, or ambiguous across multiple columns/leaves.
+struct ResolvedLeafCol {
+  size_t leaf = 0;
+  size_t col_idx = 0;
+};
+
+std::optional<ResolvedLeafCol> ResolveUniqueLeafColumn(const ExprAst& ast,
+                                                       const std::vector<Relation>& leaves) {
+  if (ast.kind != ExprKind::Column) return std::nullopt;
+  if (!ast.physical.empty()) {
+    for (size_t i = 0; i < leaves.size(); ++i) {
+      for (size_t j = 0; j < leaves[i].columns.size(); ++j) {
+        if (leaves[i].columns[j].physical == ast.physical) {
+          return ResolvedLeafCol{i, j};
+        }
+      }
+    }
+    return std::nullopt;
+  }
+  const auto fq = detail::FoldAscii(ast.qualifier);
+  const auto fn = detail::FoldAscii(ast.text);
+  std::optional<ResolvedLeafCol> found;
+  for (size_t i = 0; i < leaves.size(); ++i) {
+    for (size_t j = 0; j < leaves[i].columns.size(); ++j) {
+      const auto& c = leaves[i].columns[j];
+      if (c.hidden && fq.empty()) continue;
+      if (c.folded_name == fn && (fq.empty() || c.folded_qualifier == fq)) {
+        if (found) return std::nullopt;  // ambiguous
+        found = ResolvedLeafCol{i, j};
+      }
+    }
+  }
+  return found;
+}
+
+struct EquivMember {
+  size_t leaf = 0;
+  size_t col_idx = 0;
+  std::optional<double> ndv;
+};
+
+struct EquivClass {
+  std::vector<EquivMember> members;  // at most 1 canonical member per leaf
+  uint32_t leaf_mask = 0;            // valid when leaves.size() <= 32
+  Position pos{};
+};
+
+struct DirectEq {
+  size_t pred_idx = 0;
+  uint32_t lhs_mask = 0;
+  uint32_t rhs_mask = 0;
+  std::optional<double> lhs_ndv;
+  std::optional<double> rhs_ndv;
+};
+
+struct ResidualInfo {
+  size_t pred_idx = 0;
+  uint32_t deps_mask = 0;
+};
+
+struct JoinTreeNode {
+  bool is_leaf = true;
+  size_t leaf_idx = 0;
+  int left = -1;   // probe side
+  int right = -1;  // build side
+  double rows = 0.0;
+  double base_rows = 0.0;
+  double cost = 0.0;
+  bool has_parquet_probe = false;
+  std::set<size_t> leaf_set;
+};
+
+constexpr double kBuildCost = 4.0;
+constexpr double kProbeCost = 1.0;
+constexpr double kOutputCost = 0.5;
+constexpr double kResidualSel = 0.5;
+constexpr double kMaxPlanMetric = 1e300;
+constexpr size_t kMaxDpccpLeaves = 12;
+
+double SafeMul(double a, double b) {
+  if (a <= 0.0 || b <= 0.0) return 0.0;
+  if (!std::isfinite(a) || !std::isfinite(b)) return kMaxPlanMetric;
+  if (a > kMaxPlanMetric / b) return kMaxPlanMetric;
+  return a * b;
+}
+
+double SafeAdd(double a, double b) {
+  if (!std::isfinite(a) || !std::isfinite(b)) return kMaxPlanMetric;
+  const double sum = a + b;
+  return std::isfinite(sum) ? std::min(kMaxPlanMetric, sum) : kMaxPlanMetric;
+}
+
+double ComputeJoinStepCost(double probe_rows, bool probe_is_parquet,
+                           double build_rows, double out_rows) {
+  double probe_factor = 1.0;
+  if (probe_is_parquet && probe_rows > 0.0 && std::isfinite(probe_rows)) {
+    const double sel = std::isfinite(out_rows) ? std::clamp(out_rows / probe_rows, 0.0, 1.0) : 1.0;
+    probe_factor = (0.5 + 0.5 * sel) * 0.99;
+  }
+  const double build_part = SafeMul(kBuildCost, build_rows);
+  const double probe_part = SafeMul(kProbeCost * probe_factor, probe_rows);
+  const double out_part = SafeMul(kOutputCost, out_rows);
+  return SafeAdd(SafeAdd(build_part, probe_part), out_part);
+}
+
+bool IsSubsetSet(const std::set<size_t>& sub, const std::set<size_t>& sup) {
+  for (size_t x : sub) {
+    if (!sup.count(x)) return false;
+  }
+  return true;
+}
+
+bool HasOverlapSet(const std::set<size_t>& a, const std::set<size_t>& b) {
+  for (size_t x : a) {
+    if (b.count(x)) return true;
+  }
+  return false;
+}
+
+// Helper to look up schema-indexed col_ndv for a leaf's ColumnRef.
+std::optional<double> LookupLeafColNdv(const Relation& leaf, const QueryStats& stats, size_t col_idx) {
+  if (col_idx >= leaf.columns.size()) return std::nullopt;
+  const std::string& phys = leaf.columns[col_idx].physical;
+  const auto& fields = detail::QueryAccess::OutputSchema(leaf.query).fields;
+  for (size_t i = 0; i < fields.size() && i < stats.col_ndv.size(); ++i) {
+    if (fields[i].name == phys) return stats.col_ndv[i];
+  }
+  return std::nullopt;
+}
+
+// Preserves original FROM-clause connected left-deep join order when a multi-leaf
+// predicate can throw, so runtime error evaluation order stays unchanged.
+Relation ExecuteFromOrderInnerJoins(PlannerState& st,
+                                    std::vector<Relation> leaves,
+                                    std::vector<MultiLeafPred> multi,
+                                    std::vector<ExprAst>& leftover_preds) {
+  std::vector<ColumnRef> source_order;
+  for (const auto& leaf : leaves) {
+    source_order.insert(source_order.end(), leaf.columns.begin(), leaf.columns.end());
+  }
+  std::set<size_t> joined_set{0};
+  Relation current = std::move(leaves[0]);
+  std::vector<bool> used(leaves.size(), false);
+  used[0] = true;
+
+  auto is_eq_between = [&](const MultiLeafPred& pi, const std::set<size_t>& lhs_set, size_t rhs_idx,
+                           ExprAst& out_l, ExprAst& out_r) -> bool {
+    if (pi.ast.kind != ExprKind::Binary || pi.ast.text != "=" || pi.ast.args.size() != 2) return false;
+    if (pi.lhs_deps.empty() || pi.rhs_deps.empty()) return false;
+    if (IsSubsetSet(pi.lhs_deps, lhs_set) && pi.rhs_deps.size() == 1 && *pi.rhs_deps.begin() == rhs_idx) {
+      out_l = pi.ast.args[0];
+      out_r = pi.ast.args[1];
+      return true;
+    }
+    if (IsSubsetSet(pi.rhs_deps, lhs_set) && pi.lhs_deps.size() == 1 && *pi.lhs_deps.begin() == rhs_idx) {
+      out_l = pi.ast.args[1];
+      out_r = pi.ast.args[0];
+      return true;
+    }
+    return false;
+  };
+
+  for (size_t step = 1; step < leaves.size(); ++step) {
+    size_t best_leaf = leaves.size();
+    size_t best_edges = 0;
+    for (size_t cand = 0; cand < leaves.size(); ++cand) {
+      if (used[cand]) continue;
+      size_t edges = 0;
+      for (const auto& pi : multi) {
+        if (pi.consumed) continue;
+        ExprAst l, r;
+        if (is_eq_between(pi, joined_set, cand, l, r)) ++edges;
+      }
+      if (best_leaf == leaves.size() || edges > best_edges) {
+        best_leaf = cand;
+        best_edges = edges;
+      }
+    }
+    std::vector<std::pair<ExprAst, ExprAst>> eqs;
+    std::vector<ExprAst> join_residuals;
+    std::set<size_t> next_set = joined_set;
+    next_set.insert(best_leaf);
+    for (auto& pi : multi) {
+      if (pi.consumed) continue;
+      ExprAst l, r;
+      if (is_eq_between(pi, joined_set, best_leaf, l, r)) {
+        eqs.emplace_back(std::move(l), std::move(r));
+        pi.consumed = true;
+        continue;
+      }
+      if (pi.synthetic_key_only) continue;
+      if (IsSubsetSet(pi.deps, next_set)) {
+        join_residuals.push_back(pi.ast);
+        pi.consumed = true;
+      }
+    }
+    current = ExecuteInnerJoinPair(st, std::move(current), std::move(leaves[best_leaf]), eqs, join_residuals);
+    joined_set = std::move(next_set);
+    used[best_leaf] = true;
+  }
+  for (const auto& pi : multi) {
+    if (!pi.consumed && !pi.synthetic_key_only) leftover_preds.push_back(pi.ast);
+  }
+  current.columns = std::move(source_order);
+  return current;
+}
+
+}  // namespace
+
+std::vector<OrLeafFilters> ExtractOrLeafFilters(PlannerState& st,
+                                                const ExprAst& or_pred,
+                                                const std::vector<Relation>& leaves) {
+  std::vector<OrLeafFilters> out(leaves.size());
+  if (st.inferred_params) return out;
+  std::vector<const ExprAst*> arms;
+  SplitDisjuncts(or_pred, arms);
+  if (arms.size() < 2) return out;
+
+  // Split each arm into top-level AND conjuncts once.
+  std::vector<std::vector<const ExprAst*>> arm_conjs(arms.size());
+  for (size_t a = 0; a < arms.size(); ++a) {
+    SplitConjuncts(*arms[a], arm_conjs[a]);
+  }
+
+  for (size_t leaf = 0; leaf < leaves.size(); ++leaf) {
+    // Collect non-throwing single-leaf conjuncts for `leaf` in every arm (verified after
+    // binding so constant-folded expressions such as `1 + 10` or `CAST('1994-01-01' AS DATE)`
+    // are recognized as safe literals).
+    std::vector<std::vector<const ExprAst*>> per_arm(arms.size());
+    bool every_arm_constrained = true;
+    for (size_t a = 0; a < arms.size(); ++a) {
+      for (const ExprAst* c : arm_conjs[a]) {
+        std::set<size_t> deps;
+        CollectLeafDeps(*c, leaves, deps);
+        if (deps.size() != 1 || *deps.begin() != leaf) continue;
+        auto cb = CoerceTo(st, BindExpr(st, *c, leaves[leaf].columns, nullptr, nullptr, Type::Boolean),
+                           Type::Boolean, c->pos);
+        if (!IsNonThrowingBound(leaves[leaf].columns, cb.expr)) continue;
+        per_arm[a].push_back(c);
+      }
+      if (per_arm[a].empty()) {
+        every_arm_constrained = false;
+        break;
+      }
+    }
+    if (!every_arm_constrained) continue;
+
+    // 1. Factor out conjuncts structurally present in ALL arms as separate top-level filters.
+    std::vector<const ExprAst*> common;
+    for (const ExprAst* cand : per_arm[0]) {
+      bool already = false;
+      for (const ExprAst* existing : common) {
+        if (AstStructurallyEqual(*existing, *cand)) { already = true; break; }
+      }
+      if (already) continue;
+      bool in_all = true;
+      for (size_t a = 1; a < arms.size(); ++a) {
+        bool found = false;
+        for (const ExprAst* other : per_arm[a]) {
+          if (AstStructurallyEqual(*cand, *other)) { found = true; break; }
+        }
+        if (!found) { in_all = false; break; }
+      }
+      if (in_all) {
+        common.push_back(cand);
+        out[leaf].filters.push_back(*cand);
+      }
+    }
+
+    // 2. Build disjunction over remaining non-common conjuncts when every arm still has one.
+    std::vector<ExprAst> remaining_arms;
+    bool all_have_remaining = true;
+    for (size_t a = 0; a < arms.size(); ++a) {
+      std::vector<const ExprAst*> rem;
+      for (const ExprAst* c : per_arm[a]) {
+        bool is_common = false;
+        for (const ExprAst* cm : common) {
+          if (AstStructurallyEqual(*c, *cm)) { is_common = true; break; }
+        }
+        if (!is_common) rem.push_back(c);
+      }
+      if (rem.empty()) {
+        all_have_remaining = false;
+        break;
+      }
+      ExprAst arm_expr = CombineAnd(rem);
+      bool dup = false;
+      for (const auto& prev : remaining_arms) {
+        if (AstStructurallyEqual(prev, arm_expr)) { dup = true; break; }
+      }
+      if (!dup) remaining_arms.push_back(std::move(arm_expr));
+    }
+    if (all_have_remaining && !remaining_arms.empty()) {
+      out[leaf].filters.push_back(CombineOr(std::move(remaining_arms)));
+    }
+  }
+
+  return out;
+}
+
+Relation OrderAndExecuteInnerJoins(PlannerState& st,
+                                   std::vector<Relation> leaves,
+                                   std::vector<MultiLeafPred> multi,
+                                   std::vector<ExprAst>& leftover_preds,
+                                   bool preserve_from_order) {
+  if (preserve_from_order) {
+    return ExecuteFromOrderInnerJoins(st, std::move(leaves), std::move(multi), leftover_preds);
+  }
+  const size_t n = leaves.size();
+
+  // Preserve SQL FROM-clause column order for the final output schema.
+  std::vector<ColumnRef> source_order;
+  for (const auto& leaf : leaves) {
+    source_order.insert(source_order.end(), leaf.columns.begin(), leaf.columns.end());
+  }
+
+  // 1. Estimate per-leaf cardinality and column NDVs from metadata.
+  std::vector<QueryStats> leaf_stats(n);
+  for (size_t i = 0; i < n; ++i) {
+    leaf_stats[i] = EstimateQueryStats(leaves[i].query);
+  }
+
+  // 2. Build equality equivalence classes over same-type unique column equalities.
+  //    Never merge two distinct columns of a leaf whose top stage contains potentially
+  //    throwing computations, because pushing c0 = cj onto that leaf would run ahead of
+  //    its computed values/predicates and could hide runtime errors.
+  std::vector<bool> leaf_filter_safe(n, false);
+  for (size_t i = 0; i < n; ++i) {
+    leaf_filter_safe[i] = CanSafelyPushFilterOntoLeaf(leaves[i].query);
+  }
+  struct DsuNode {
+    size_t leaf;
+    size_t col_idx;
+    size_t parent;
+    Position pos;
+    std::set<size_t> unsafe_leaves;
+  };
+  std::vector<DsuNode> dsu;
+  std::unordered_map<std::string, size_t> phys_to_dsu;
+  auto get_dsu = [&](size_t leaf, size_t col_idx, Position pos) -> size_t {
+    const std::string& phys = leaves[leaf].columns[col_idx].physical;
+    auto it = phys_to_dsu.find(phys);
+    if (it != phys_to_dsu.end()) return it->second;
+    const size_t id = dsu.size();
+    DsuNode node{leaf, col_idx, id, pos, {}};
+    if (!leaf_filter_safe[leaf]) node.unsafe_leaves.insert(leaf);
+    dsu.push_back(std::move(node));
+    phys_to_dsu.emplace(phys, id);
+    return id;
+  };
+  auto find_root = [&](size_t x) {
+    while (dsu[x].parent != x) {
+      dsu[x].parent = dsu[dsu[x].parent].parent;
+      x = dsu[x].parent;
+    }
+    return x;
+  };
+
+  std::vector<bool> in_equiv_class(multi.size(), false);
+  for (size_t i = 0; i < multi.size(); ++i) {
+    const auto& pi = multi[i];
+    if (pi.synthetic_key_only || pi.consumed) continue;
+    if (pi.ast.kind != ExprKind::Binary || pi.ast.text != "=" || pi.ast.args.size() != 2) continue;
+    auto c0 = ResolveUniqueLeafColumn(pi.ast.args[0], leaves);
+    auto c1 = ResolveUniqueLeafColumn(pi.ast.args[1], leaves);
+    if (!c0 || !c1 || c0->leaf == c1->leaf) continue;
+    const auto& ref0 = leaves[c0->leaf].columns[c0->col_idx];
+    const auto& ref1 = leaves[c1->leaf].columns[c1->col_idx];
+    // Strict same-type check ensures transitivity; skip untyped NULL placeholders during inference.
+    if (ref0.type != ref1.type || ref0.untyped_null || ref1.untyped_null) continue;
+    const size_t r0 = find_root(get_dsu(c0->leaf, c0->col_idx, pi.ast.pos));
+    const size_t r1 = find_root(get_dsu(c1->leaf, c1->col_idx, pi.ast.pos));
+    if (r0 != r1) {
+      if (HasOverlapSet(dsu[r0].unsafe_leaves, dsu[r1].unsafe_leaves)) continue;
+      dsu[r1].parent = r0;
+      dsu[r0].unsafe_leaves.insert(dsu[r1].unsafe_leaves.begin(), dsu[r1].unsafe_leaves.end());
+    }
+    in_equiv_class[i] = true;
+  }
+
+  std::unordered_map<size_t, std::vector<size_t>> root_groups;
+  for (size_t id = 0; id < dsu.size(); ++id) {
+    root_groups[find_root(id)].push_back(id);
+  }
+
+  std::vector<EquivClass> equiv_classes;
+  std::vector<bool> leaf_stats_dirty(n, false);
+  for (auto& [root, ids] : root_groups) {
+    // Group members by leaf. If one leaf has multiple columns in the same equivalence
+    // class (e.g. a.x = b.k AND b.k = a.y), push c0 = cj onto that leaf directly so
+    // every leaf has at most one canonical representative per equivalence class.
+    std::unordered_map<size_t, std::vector<size_t>> by_leaf;
+    for (size_t id : ids) by_leaf[dsu[id].leaf].push_back(id);
+    if (by_leaf.size() < 2) continue;
+
+    EquivClass ec;
+    ec.pos = dsu[ids[0]].pos;
+    for (auto& [leaf_idx, leaf_ids] : by_leaf) {
+      std::sort(leaf_ids.begin(), leaf_ids.end());
+      const size_t rep_col = dsu[leaf_ids[0]].col_idx;
+      const std::string& rep_phys = leaves[leaf_idx].columns[rep_col].physical;
+      for (size_t k = 1; k < leaf_ids.size(); ++k) {
+        const size_t other_col = dsu[leaf_ids[k]].col_idx;
+        const std::string& other_phys = leaves[leaf_idx].columns[other_col].physical;
+        leaves[leaf_idx].query = leaves[leaf_idx].query.Filter(Col(rep_phys).Equal(Col(other_phys)));
+        leaf_stats_dirty[leaf_idx] = true;
+      }
+      ec.members.push_back({leaf_idx, rep_col, std::nullopt});
+      if (n <= 32) ec.leaf_mask |= (uint32_t{1} << leaf_idx);
+    }
+    std::sort(ec.members.begin(), ec.members.end(),
+              [](const EquivMember& a, const EquivMember& b) { return a.leaf < b.leaf; });
+    equiv_classes.push_back(std::move(ec));
+  }
+  for (size_t i = 0; i < n; ++i) {
+    if (leaf_stats_dirty[i]) leaf_stats[i] = EstimateQueryStats(leaves[i].query);
+  }
+  for (auto& ec : equiv_classes) {
+    double ec_min_domain = std::numeric_limits<double>::infinity();
+    for (auto& m : ec.members) {
+      m.ndv = LookupLeafColNdv(leaves[m.leaf], leaf_stats[m.leaf], m.col_idx);
+      const double dom = m.ndv.value_or(std::max(1.0, leaf_stats[m.leaf].base_rows));
+      ec_min_domain = std::min(ec_min_domain, dom);
+    }
+    // For columns without metadata bounds (e.g. in-memory tables), the smallest
+    // table in the equivalence class bounds the join-key domain (catching FK-FK
+    // many-to-many joins like customer.nk = supplier.nk via nation.nk).
+    if (std::isfinite(ec_min_domain)) {
+      for (auto& m : ec.members) {
+        if (!m.ndv) m.ndv = std::max(1.0, ec_min_domain);
+      }
+    }
+  }
+
+  // 3. Classify remaining predicates into direct equalities vs residuals.
+  std::vector<DirectEq> direct_eqs;
+  std::vector<ResidualInfo> residuals;
+  for (size_t i = 0; i < multi.size(); ++i) {
+    if (in_equiv_class[i] || multi[i].consumed) continue;
+    auto& pi = multi[i];
+    bool is_direct_eq = false;
+    if (pi.ast.kind == ExprKind::Binary && pi.ast.text == "=" && pi.ast.args.size() == 2 &&
+        !pi.lhs_deps.empty() && !pi.rhs_deps.empty() && !HasOverlapSet(pi.lhs_deps, pi.rhs_deps)) {
+      is_direct_eq = true;
+    }
+    if (is_direct_eq) {
+      auto c0 = ResolveUniqueLeafColumn(pi.ast.args[0], leaves);
+      auto c1 = ResolveUniqueLeafColumn(pi.ast.args[1], leaves);
+      // Skip synthetic OR-extracted equalities already represented by an equivalence class
+      // so the join does not hash duplicate key columns.
+      if (pi.synthetic_key_only && c0 && c1) {
+        const auto it0 = phys_to_dsu.find(leaves[c0->leaf].columns[c0->col_idx].physical);
+        const auto it1 = phys_to_dsu.find(leaves[c1->leaf].columns[c1->col_idx].physical);
+        if (it0 != phys_to_dsu.end() && it1 != phys_to_dsu.end() &&
+            find_root(it0->second) == find_root(it1->second)) {
+          pi.consumed = true;
+          continue;
+        }
+      }
+      DirectEq de;
+      de.pred_idx = i;
+      if (n <= 32) {
+        for (size_t d : pi.lhs_deps) de.lhs_mask |= (uint32_t{1} << d);
+        for (size_t d : pi.rhs_deps) de.rhs_mask |= (uint32_t{1} << d);
+      }
+      if (c0) de.lhs_ndv = LookupLeafColNdv(leaves[c0->leaf], leaf_stats[c0->leaf], c0->col_idx);
+      if (c1) de.rhs_ndv = LookupLeafColNdv(leaves[c1->leaf], leaf_stats[c1->leaf], c1->col_idx);
+      direct_eqs.push_back(de);
+    } else if (!pi.synthetic_key_only) {
+      ResidualInfo ri;
+      ri.pred_idx = i;
+      if (n <= 32) {
+        for (size_t d : pi.deps) ri.deps_mask |= (uint32_t{1} << d);
+      }
+      residuals.push_back(ri);
+    }
+  }
+
+  // 4. Plan join tree: DPccp for N <= 12, cost-based greedy for N > 12.
+  std::vector<JoinTreeNode> tree_nodes;
+  int root_node = -1;
+
+  auto add_leaf_node = [&](size_t leaf_idx) -> int {
+    int id = static_cast<int>(tree_nodes.size());
+    JoinTreeNode node;
+    node.is_leaf = true;
+    node.leaf_idx = leaf_idx;
+    node.rows = leaf_stats[leaf_idx].rows;
+    node.base_rows = leaf_stats[leaf_idx].base_rows;
+    node.cost = 0.0;
+    node.has_parquet_probe = leaf_stats[leaf_idx].has_parquet_probe;
+    node.leaf_set.insert(leaf_idx);
+    tree_nodes.push_back(std::move(node));
+    return id;
+  };
+
+  if (n <= kMaxDpccpLeaves) {
+    // Build undirected graph adjacency from equivalence classes and 2-leaf direct equalities.
+    std::vector<uint32_t> adj(n, 0);
+    for (const auto& ec : equiv_classes) {
+      for (const auto& m : ec.members) {
+        adj[m.leaf] |= (ec.leaf_mask & ~(uint32_t{1} << m.leaf));
+      }
+    }
+    for (const auto& de : direct_eqs) {
+      if (std::popcount(de.lhs_mask) == 1 && std::popcount(de.rhs_mask) == 1) {
+        const size_t u = static_cast<size_t>(std::countr_zero(de.lhs_mask));
+        const size_t v = static_cast<size_t>(std::countr_zero(de.rhs_mask));
+        adj[u] |= (uint32_t{1} << v);
+        adj[v] |= (uint32_t{1} << u);
+      }
+    }
+
+    // Decompose into connected components.
+    std::vector<bool> visited(n, false);
+    struct CompRoot {
+      int node_id;
+      uint32_t global_mask;
+    };
+    std::vector<CompRoot> comp_roots;
+
+    for (size_t start = 0; start < n; ++start) {
+      if (visited[start]) continue;
+      std::vector<size_t> comp;
+      std::vector<size_t> stack{start};
+      visited[start] = true;
+      while (!stack.empty()) {
+        size_t u = stack.back();
+        stack.pop_back();
+        comp.push_back(u);
+        uint32_t nb = adj[u];
+        while (nb) {
+          size_t v = static_cast<size_t>(std::countr_zero(nb));
+          nb &= (nb - 1);
+          if (!visited[v]) {
+            visited[v] = true;
+            stack.push_back(v);
+          }
+        }
+      }
+      std::sort(comp.begin(), comp.end());
+      const size_t k = comp.size();
+      if (k == 1) {
+        comp_roots.push_back({add_leaf_node(comp[0]), uint32_t{1} << comp[0]});
+        continue;
+      }
+
+      // Map global indices <-> local component bits [0..k-1].
+      std::vector<uint32_t> local_adj(k, 0);
+      std::vector<int> global_to_local(n, -1);
+      for (size_t li = 0; li < k; ++li) global_to_local[comp[li]] = static_cast<int>(li);
+      for (size_t li = 0; li < k; ++li) {
+        uint32_t nb = adj[comp[li]];
+        while (nb) {
+          size_t g = static_cast<size_t>(std::countr_zero(nb));
+          nb &= (nb - 1);
+          if (global_to_local[g] >= 0) local_adj[li] |= (uint32_t{1} << global_to_local[g]);
+        }
+      }
+
+      const uint32_t num_masks = uint32_t{1} << k;
+      std::vector<uint32_t> local_to_global(num_masks, 0);
+      for (uint32_t m = 1; m < num_masks; ++m) {
+        uint32_t lsb = m & (~m + 1u);
+        size_t bit = static_cast<size_t>(std::countr_zero(lsb));
+        local_to_global[m] = local_to_global[m ^ lsb] | (uint32_t{1} << comp[bit]);
+      }
+
+      struct DpEntry {
+        bool valid = false;
+        uint32_t left_local = 0;
+        uint32_t right_local = 0;
+        double rows = 0.0;
+        double base_rows = 0.0;
+        double cost = std::numeric_limits<double>::infinity();
+        bool has_parquet_probe = false;
+      };
+      std::vector<DpEntry> dp(num_masks);
+      for (size_t li = 0; li < k; ++li) {
+        auto& e = dp[uint32_t{1} << li];
+        e.valid = true;
+        e.rows = leaf_stats[comp[li]].rows;
+        e.base_rows = leaf_stats[comp[li]].base_rows;
+        e.cost = 0.0;
+        e.has_parquet_probe = leaf_stats[comp[li]].has_parquet_probe;
+      }
+
+      auto eval_directed = [&](uint32_t probe_l, uint32_t build_l) {
+        const auto& P = dp[probe_l];
+        const auto& B = dp[build_l];
+        if (!P.valid || !B.valid) return;
+        const uint32_t g1 = local_to_global[probe_l];
+        const uint32_t g2 = local_to_global[build_l];
+        const uint32_t gunion = g1 | g2;
+
+        std::vector<std::pair<std::optional<double>, std::optional<double>>> key_ndvs;
+        for (const auto& ec : equiv_classes) {
+          if ((ec.leaf_mask & g1) && (ec.leaf_mask & g2)) {
+            std::optional<double> nl, nr;
+            for (const auto& m : ec.members) {
+              if (!nl && (g1 & (uint32_t{1} << m.leaf))) nl = m.ndv;
+              if (!nr && (g2 & (uint32_t{1} << m.leaf))) nr = m.ndv;
+            }
+            key_ndvs.emplace_back(nl, nr);
+          }
+        }
+        for (const auto& de : direct_eqs) {
+          if ((de.lhs_mask & g1) == de.lhs_mask && (de.rhs_mask & g2) == de.rhs_mask) {
+            key_ndvs.emplace_back(de.lhs_ndv, de.rhs_ndv);
+          } else if ((de.rhs_mask & g1) == de.rhs_mask && (de.lhs_mask & g2) == de.lhs_mask) {
+            key_ndvs.emplace_back(de.rhs_ndv, de.lhs_ndv);
+          }
+        }
+        if (key_ndvs.empty()) return;
+
+        JoinCardEstimate est = EstimateEquiJoinCardinality(P.rows, P.base_rows, B.rows, B.base_rows, key_ndvs);
+        double out_rows = est.rows;
+        for (const auto& ri : residuals) {
+          if ((ri.deps_mask & gunion) == ri.deps_mask &&
+              (ri.deps_mask & g1) != 0 && (ri.deps_mask & g2) != 0) {
+            if (out_rows > 0.0) out_rows = std::max(1.0, out_rows * kResidualSel);
+          }
+        }
+        const double step_cost = ComputeJoinStepCost(P.rows, P.has_parquet_probe, B.rows, out_rows);
+        const double total_cost = SafeAdd(SafeAdd(P.cost, B.cost), step_cost);
+        auto& dst = dp[probe_l | build_l];
+        if (!dst.valid || total_cost < dst.cost) {
+          dst.valid = true;
+          dst.left_local = probe_l;
+          dst.right_local = build_l;
+          dst.rows = out_rows;
+          dst.base_rows = est.base_rows;
+          dst.cost = total_cost;
+          dst.has_parquet_probe = P.has_parquet_probe;
+        }
+      };
+
+      auto neighborhood = [&](uint32_t S, uint32_t X) -> uint32_t {
+        uint32_t nb = 0;
+        uint32_t tmp = S;
+        while (tmp) {
+          size_t u = static_cast<size_t>(std::countr_zero(tmp));
+          tmp &= (tmp - 1);
+          nb |= local_adj[u];
+        }
+        return nb & ~(S | X);
+      };
+
+      auto emit_pair = [&](uint32_t s1, uint32_t s2) {
+        eval_directed(s1, s2);
+        eval_directed(s2, s1);
+      };
+
+      // DPccp EnumerateCmpRec (Moerkotte & Neumann 2006) with Carry-Ripple ascending subset order.
+      auto enumerate_cmp_rec = [&](auto&& self, uint32_t s1, uint32_t s2, uint32_t x) -> void {
+        const uint32_t nb = neighborhood(s2, x);
+        if (!nb) return;
+        for (uint32_t sub = (0u - nb) & nb; sub != 0; sub = (sub - nb) & nb) {
+          emit_pair(s1, s2 | sub);
+        }
+        for (uint32_t sub = (0u - nb) & nb; sub != 0; sub = (sub - nb) & nb) {
+          self(self, s1, s2 | sub, x | nb);
+        }
+      };
+
+      auto emit_csg = [&](uint32_t s1) {
+        const uint32_t min_bit = s1 & (~s1 + 1u);
+        const uint32_t x_base = (min_bit - 1u) | s1;
+        const uint32_t nb = neighborhood(s1, x_base);
+        if (!nb) return;
+        for (int v = static_cast<int>(k) - 1; v >= 0; --v) {
+          const uint32_t vbit = uint32_t{1} << v;
+          if (!(nb & vbit)) continue;
+          emit_pair(s1, vbit);
+          const uint32_t x2 = x_base | (nb & (vbit - 1u)) | vbit;
+          enumerate_cmp_rec(enumerate_cmp_rec, s1, vbit, x2);
+        }
+      };
+
+      auto enumerate_csg_rec = [&](auto&& self, uint32_t s, uint32_t x) -> void {
+        const uint32_t nb = neighborhood(s, x);
+        if (!nb) return;
+        for (uint32_t sub = (0u - nb) & nb; sub != 0; sub = (sub - nb) & nb) {
+          emit_csg(s | sub);
+        }
+        for (uint32_t sub = (0u - nb) & nb; sub != 0; sub = (sub - nb) & nb) {
+          self(self, s | sub, x | nb);
+        }
+      };
+
+      for (int i = static_cast<int>(k) - 1; i >= 0; --i) {
+        const uint32_t s = uint32_t{1} << i;
+        const uint32_t bi = s - 1u;
+        emit_csg(s);
+        enumerate_csg_rec(enumerate_csg_rec, s, bi | s);
+      }
+
+      // Materialize DP table entry into JoinTreeNode pool.
+      auto build_dp_node = [&](auto&& self, uint32_t mask) -> int {
+        if (std::popcount(mask) == 1) {
+          size_t li = static_cast<size_t>(std::countr_zero(mask));
+          return add_leaf_node(comp[li]);
+        }
+        const auto& e = dp[mask];
+        const int lid = self(self, e.left_local);
+        const int rid = self(self, e.right_local);
+        int id = static_cast<int>(tree_nodes.size());
+        JoinTreeNode node;
+        node.is_leaf = false;
+        node.left = lid;
+        node.right = rid;
+        node.rows = e.rows;
+        node.base_rows = e.base_rows;
+        node.cost = e.cost;
+        node.has_parquet_probe = e.has_parquet_probe;
+        node.leaf_set = tree_nodes[lid].leaf_set;
+        node.leaf_set.insert(tree_nodes[rid].leaf_set.begin(), tree_nodes[rid].leaf_set.end());
+        tree_nodes.push_back(std::move(node));
+        return id;
+      };
+
+      const uint32_t full_mask = num_masks - 1u;
+      comp_roots.push_back({build_dp_node(build_dp_node, full_mask), local_to_global[full_mask]});
+    }
+
+    // Combine multiple connected components:
+    // 1. Merge components connected by hyperedge direct equalities first. If a hyperedge's
+    //    side (e.g. `a.k = b.k` in `(a.k = b.k) = c.flag`) is split across multiple components
+    //    that are disjoint from its other side, assemble that side first so the hyperedge
+    //    executes as a hash equi-join rather than a multi-way cross join.
+    while (comp_roots.size() > 1) {
+      size_t best_i = 0, best_j = 1;
+      bool found_equi = false;
+      double best_cost = std::numeric_limits<double>::infinity();
+      bool swap_ij = false;
+      JoinCardEstimate best_est{};
+
+      for (size_t i = 0; i < comp_roots.size(); ++i) {
+        for (size_t j = i + 1; j < comp_roots.size(); ++j) {
+          const uint32_t gi = comp_roots[i].global_mask;
+          const uint32_t gj = comp_roots[j].global_mask;
+          std::vector<std::pair<std::optional<double>, std::optional<double>>> key_ndvs;
+          for (const auto& de : direct_eqs) {
+            if ((de.lhs_mask & gi) == de.lhs_mask && (de.rhs_mask & gj) == de.rhs_mask) {
+              key_ndvs.emplace_back(de.lhs_ndv, de.rhs_ndv);
+            } else if ((de.rhs_mask & gi) == de.rhs_mask && (de.lhs_mask & gj) == de.lhs_mask) {
+              key_ndvs.emplace_back(de.rhs_ndv, de.lhs_ndv);
+            }
+          }
+          if (key_ndvs.empty()) continue;
+          const auto& ni = tree_nodes[comp_roots[i].node_id];
+          const auto& nj = tree_nodes[comp_roots[j].node_id];
+          JoinCardEstimate est =
+              EstimateEquiJoinCardinality(ni.rows, ni.base_rows, nj.rows, nj.base_rows, key_ndvs);
+          const double c_ij = ComputeJoinStepCost(ni.rows, ni.has_parquet_probe, nj.rows, est.rows);
+          const double c_ji = ComputeJoinStepCost(nj.rows, nj.has_parquet_probe, ni.rows, est.rows);
+          const bool pick_ji = c_ji < c_ij;
+          const double c = pick_ji ? c_ji : c_ij;
+          if (!found_equi || c < best_cost) {
+            found_equi = true;
+            best_cost = c;
+            best_i = i;
+            best_j = j;
+            swap_ij = pick_ji;
+            best_est = est;
+          }
+        }
+      }
+
+      if (!found_equi) {
+        // Look for a pair of components that both belong to one side of a split hyperedge
+        // while staying completely disjoint from the hyperedge's opposite side.
+        bool found_bridge = false;
+        for (const auto& de : direct_eqs) {
+          const std::pair<uint32_t, uint32_t> sides[2] = {
+              {de.lhs_mask, de.rhs_mask},
+              {de.rhs_mask, de.lhs_mask},
+          };
+          for (const auto& [side_mask, other_mask] : sides) {
+            if (std::popcount(side_mask) < 2) continue;
+            // Skip if any single component already mixes both sides of this hyperedge,
+            // or if the opposite side already has an empty component (joining with it directly is cheaper).
+            bool mixed = false;
+            bool other_empty = false;
+            std::vector<size_t> side_comps;
+            for (size_t idx = 0; idx < comp_roots.size(); ++idx) {
+              const uint32_t g = comp_roots[idx].global_mask;
+              const bool in_side = (g & side_mask) != 0;
+              const bool in_other = (g & other_mask) != 0;
+              if (in_side && in_other) { mixed = true; break; }
+              if (in_side) side_comps.push_back(idx);
+              if (in_other && tree_nodes[comp_roots[idx].node_id].rows <= 0.0) other_empty = true;
+            }
+            if (mixed || other_empty || side_comps.size() < 2) continue;
+            for (size_t a = 0; a < side_comps.size(); ++a) {
+              for (size_t b = a + 1; b < side_comps.size(); ++b) {
+                const size_t ci = side_comps[a];
+                const size_t cj = side_comps[b];
+                const auto& ni = tree_nodes[comp_roots[ci].node_id];
+                const auto& nj = tree_nodes[comp_roots[cj].node_id];
+                JoinCardEstimate est{SafeMul(ni.rows, nj.rows), SafeMul(ni.base_rows, nj.base_rows)};
+                const double c_ij = ComputeJoinStepCost(ni.rows, ni.has_parquet_probe, nj.rows, est.rows);
+                const double c_ji = ComputeJoinStepCost(nj.rows, nj.has_parquet_probe, ni.rows, est.rows);
+                const bool pick_ji = c_ji < c_ij;
+                const double c = pick_ji ? c_ji : c_ij;
+                if (!found_bridge || c < best_cost) {
+                  found_bridge = true;
+                  best_cost = c;
+                  best_i = ci;
+                  best_j = cj;
+                  swap_ij = pick_ji;
+                  best_est = est;
+                }
+              }
+            }
+          }
+        }
+        if (!found_bridge) break;
+      }
+
+      const size_t probe_idx = swap_ij ? best_j : best_i;
+      const size_t build_idx = swap_ij ? best_i : best_j;
+      const int lid = comp_roots[probe_idx].node_id;
+      const int rid = comp_roots[build_idx].node_id;
+      const uint32_t gmask = comp_roots[probe_idx].global_mask | comp_roots[build_idx].global_mask;
+      int nid = static_cast<int>(tree_nodes.size());
+      JoinTreeNode node;
+      node.is_leaf = false;
+      node.left = lid;
+      node.right = rid;
+      node.rows = best_est.rows;
+      node.base_rows = best_est.base_rows;
+      node.cost = SafeAdd(SafeAdd(tree_nodes[lid].cost, tree_nodes[rid].cost), best_cost);
+      node.has_parquet_probe = tree_nodes[lid].has_parquet_probe;
+      node.leaf_set = tree_nodes[lid].leaf_set;
+      node.leaf_set.insert(tree_nodes[rid].leaf_set.begin(), tree_nodes[rid].leaf_set.end());
+      tree_nodes.push_back(std::move(node));
+
+      const size_t hi = std::max(best_i, best_j);
+      const size_t lo = std::min(best_i, best_j);
+      comp_roots[lo] = {nid, gmask};
+      comp_roots.erase(comp_roots.begin() + static_cast<std::ptrdiff_t>(hi));
+    }
+
+    // 2. Combine remaining disconnected components via left-deep cross joins anchored on
+    //    the largest component (streaming probe), building each smaller component individually
+    //    so we never materialize an intermediate Cartesian product on a build side.
+    if (comp_roots.size() > 1) {
+      size_t largest = 0;
+      for (size_t i = 1; i < comp_roots.size(); ++i) {
+        const auto& a = tree_nodes[comp_roots[i].node_id];
+        const auto& b = tree_nodes[comp_roots[largest].node_id];
+        if (a.rows > b.rows || (a.rows == b.rows && a.has_parquet_probe && !b.has_parquet_probe)) {
+          largest = i;
+        }
+      }
+      CompRoot probe = comp_roots[largest];
+      comp_roots.erase(comp_roots.begin() + static_cast<std::ptrdiff_t>(largest));
+      std::sort(comp_roots.begin(), comp_roots.end(), [&](const CompRoot& a, const CompRoot& b) {
+        return tree_nodes[a.node_id].rows < tree_nodes[b.node_id].rows;
+      });
+      for (const auto& build : comp_roots) {
+        const int lid = probe.node_id;
+        const int rid = build.node_id;
+        const double out_rows = SafeMul(tree_nodes[lid].rows, tree_nodes[rid].rows);
+        const double out_base = SafeMul(tree_nodes[lid].base_rows, tree_nodes[rid].base_rows);
+        const double step_cost = ComputeJoinStepCost(
+            tree_nodes[lid].rows, tree_nodes[lid].has_parquet_probe, tree_nodes[rid].rows, out_rows);
+        int nid = static_cast<int>(tree_nodes.size());
+        JoinTreeNode node;
+        node.is_leaf = false;
+        node.left = lid;
+        node.right = rid;
+        node.rows = out_rows;
+        node.base_rows = out_base;
+        node.cost = SafeAdd(SafeAdd(tree_nodes[lid].cost, tree_nodes[rid].cost), step_cost);
+        node.has_parquet_probe = tree_nodes[lid].has_parquet_probe;
+        node.leaf_set = tree_nodes[lid].leaf_set;
+        node.leaf_set.insert(tree_nodes[rid].leaf_set.begin(), tree_nodes[rid].leaf_set.end());
+        tree_nodes.push_back(std::move(node));
+        probe = {nid, probe.global_mask | build.global_mask};
+      }
+      comp_roots = {probe};
+    }
+    root_node = comp_roots[0].node_id;
+  } else {
+    // Greedy cost-based fallback for N > 12:
+    // Start with the largest leaf on probe and greedily join the lowest-cost connected leaf.
+    size_t start = 0;
+    for (size_t i = 1; i < n; ++i) {
+      if (leaf_stats[i].rows > leaf_stats[start].rows ||
+          (leaf_stats[i].rows == leaf_stats[start].rows &&
+           leaf_stats[i].has_parquet_probe && !leaf_stats[start].has_parquet_probe)) {
+        start = i;
+      }
+    }
+    int cur = add_leaf_node(start);
+    std::vector<bool> used(n, false);
+    used[start] = true;
+
+    for (size_t step = 1; step < n; ++step) {
+      size_t best_leaf = n;
+      bool best_connected = false;
+      bool best_swap = false;
+      double best_cost = std::numeric_limits<double>::infinity();
+      JoinCardEstimate best_est{};
+
+      const auto& cur_node = tree_nodes[cur];
+      for (size_t cand = 0; cand < n; ++cand) {
+        if (used[cand]) continue;
+        const std::set<size_t> cand_set{cand};
+        std::vector<std::pair<std::optional<double>, std::optional<double>>> key_ndvs;
+        for (const auto& ec : equiv_classes) {
+          std::optional<double> nl, nr;
+          bool in_cur = false, in_cand = false;
+          for (const auto& m : ec.members) {
+            if (cur_node.leaf_set.count(m.leaf)) { in_cur = true; if (!nl) nl = m.ndv; }
+            if (m.leaf == cand) { in_cand = true; nr = m.ndv; }
+          }
+          if (in_cur && in_cand) key_ndvs.emplace_back(nl, nr);
+        }
+        for (const auto& de : direct_eqs) {
+          const auto& pi = multi[de.pred_idx];
+          if (IsSubsetSet(pi.lhs_deps, cur_node.leaf_set) && IsSubsetSet(pi.rhs_deps, cand_set)) {
+            key_ndvs.emplace_back(de.lhs_ndv, de.rhs_ndv);
+          } else if (IsSubsetSet(pi.rhs_deps, cur_node.leaf_set) && IsSubsetSet(pi.lhs_deps, cand_set)) {
+            key_ndvs.emplace_back(de.rhs_ndv, de.lhs_ndv);
+          }
+        }
+        const bool connected = !key_ndvs.empty();
+        if (best_leaf != n && best_connected && !connected) continue;
+        JoinCardEstimate est = connected
+            ? EstimateEquiJoinCardinality(cur_node.rows, cur_node.base_rows,
+                                          leaf_stats[cand].rows, leaf_stats[cand].base_rows, key_ndvs)
+            : JoinCardEstimate{SafeMul(cur_node.rows, leaf_stats[cand].rows),
+                               SafeMul(cur_node.base_rows, leaf_stats[cand].base_rows)};
+        const double c_cb = ComputeJoinStepCost(cur_node.rows, cur_node.has_parquet_probe,
+                                                leaf_stats[cand].rows, est.rows);
+        const double c_bc = ComputeJoinStepCost(leaf_stats[cand].rows, leaf_stats[cand].has_parquet_probe,
+                                                cur_node.rows, est.rows);
+        const bool swap = c_bc < c_cb;
+        const double cost = swap ? c_bc : c_cb;
+        if (best_leaf == n || (!best_connected && connected) || cost < best_cost) {
+          best_connected = connected;
+          best_cost = cost;
+          best_leaf = cand;
+          best_swap = swap;
+          best_est = est;
+        }
+      }
+      const int cid = add_leaf_node(best_leaf);
+      const int lid = best_swap ? cid : cur;
+      const int rid = best_swap ? cur : cid;
+      int nid = static_cast<int>(tree_nodes.size());
+      JoinTreeNode node;
+      node.is_leaf = false;
+      node.left = lid;
+      node.right = rid;
+      node.rows = best_est.rows;
+      node.base_rows = best_est.base_rows;
+      node.cost = SafeAdd(SafeAdd(tree_nodes[lid].cost, tree_nodes[rid].cost), best_cost);
+      node.has_parquet_probe = tree_nodes[lid].has_parquet_probe;
+      node.leaf_set = tree_nodes[lid].leaf_set;
+      node.leaf_set.insert(tree_nodes[rid].leaf_set.begin(), tree_nodes[rid].leaf_set.end());
+      tree_nodes.push_back(std::move(node));
+      cur = nid;
+      used[best_leaf] = true;
+    }
+    root_node = cur;
+  }
+
+  // 5. Materialize the chosen join tree using ExecuteInnerJoinPair.
+  // Keep copies of canonical ColumnRefs before `leaves` move into the join tree.
+  std::vector<std::vector<ColumnRef>> saved_leaf_cols(n);
+  for (size_t i = 0; i < n; ++i) saved_leaf_cols[i] = leaves[i].columns;
+
+  auto materialize = [&](auto&& self, int node_id) -> Relation {
+    const auto& node = tree_nodes[node_id];
+    if (node.is_leaf) return std::move(leaves[node.leaf_idx]);
+
+    Relation left_rel = self(self, node.left);
+    Relation right_rel = self(self, node.right);
+    const auto& s1 = tree_nodes[node.left].leaf_set;
+    const auto& s2 = tree_nodes[node.right].leaf_set;
+    const auto& sunion = node.leaf_set;
+
+    std::vector<std::pair<ExprAst, ExprAst>> eqs;
+    auto push_unique_eq = [&](ExprAst la, ExprAst ra) {
+      for (const auto& [el, er] : eqs) {
+        if (AstStructurallyEqual(el, la) && AstStructurallyEqual(er, ra)) return;
+      }
+      eqs.emplace_back(std::move(la), std::move(ra));
+    };
+
+    // Emit one join key per equivalence class spanning both sides.
+    for (const auto& ec : equiv_classes) {
+      const EquivMember* m1 = nullptr;
+      const EquivMember* m2 = nullptr;
+      for (const auto& m : ec.members) {
+        if (!m1 && s1.count(m.leaf)) m1 = &m;
+        if (!m2 && s2.count(m.leaf)) m2 = &m;
+      }
+      if (m1 && m2) {
+        push_unique_eq(
+            MakePhysicalColAst(saved_leaf_cols[m1->leaf][m1->col_idx], ec.pos),
+            MakePhysicalColAst(saved_leaf_cols[m2->leaf][m2->col_idx], ec.pos));
+      }
+    }
+
+    // Consume direct equalities connecting s1 and s2.
+    std::vector<ExprAst> join_residuals;
+    for (size_t i = 0; i < multi.size(); ++i) {
+      auto& pi = multi[i];
+      if (pi.consumed || in_equiv_class[i]) continue;
+      if (pi.ast.kind == ExprKind::Binary && pi.ast.text == "=" && pi.ast.args.size() == 2 &&
+          !pi.lhs_deps.empty() && !pi.rhs_deps.empty()) {
+        if (IsSubsetSet(pi.lhs_deps, s1) && IsSubsetSet(pi.rhs_deps, s2)) {
+          push_unique_eq(pi.ast.args[0], pi.ast.args[1]);
+          pi.consumed = true;
+          continue;
+        }
+        if (IsSubsetSet(pi.rhs_deps, s1) && IsSubsetSet(pi.lhs_deps, s2)) {
+          push_unique_eq(pi.ast.args[1], pi.ast.args[0]);
+          pi.consumed = true;
+          continue;
+        }
+      }
+      if (pi.synthetic_key_only) continue;
+      if (IsSubsetSet(pi.deps, sunion)) {
+        join_residuals.push_back(pi.ast);
+        pi.consumed = true;
+      }
+    }
+
+    return ExecuteInnerJoinPair(st, std::move(left_rel), std::move(right_rel), eqs, join_residuals);
+  };
+
+  Relation result = materialize(materialize, root_node);
+  for (size_t i = 0; i < multi.size(); ++i) {
+    if (!multi[i].consumed && !in_equiv_class[i] && !multi[i].synthetic_key_only) {
+      leftover_preds.push_back(multi[i].ast);
+    }
+  }
+  result.columns = std::move(source_order);
+  return result;
+}
+
+}  // namespace quixote::sql

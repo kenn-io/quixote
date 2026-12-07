@@ -1031,13 +1031,13 @@ std::shared_ptr<SessionState> CatalogAccess::NewSessionState(const std::shared_p
   if (runtime->state_->closed) throw EngineError(ErrorCode::Invalid, "runtime is closed");
   return state;
 }
-void CatalogAccess::SetParquetHooks(Session& session, ParquetSqlHooks hooks) {
-  session.state_->catalog->SetParquetHooks(std::move(hooks));
+void CatalogAccess::SetFormatHooks(Session& session, std::string format, FileFormatSqlHooks hooks) {
+  session.state_->catalog->SetFormatHooks(std::move(format), std::move(hooks));
 }
-void CatalogAccess::RegisterParquetEntry(Session& session, std::string name, std::vector<std::string> paths,
-                                         Schema schema, bool temporary) {
+void CatalogAccess::RegisterFileEntry(Session& session, std::string format, std::string name,
+                                      std::vector<std::string> paths, Schema schema, bool temporary) {
   session.state_->catalog->Register(temporary, std::move(name),
-                                    ParquetCatalogEntry{std::move(paths), std::move(schema)});
+                                    FileCatalogEntry{std::move(format), std::move(paths), std::move(schema)});
 }
 }  // namespace detail
 }  // namespace quixote

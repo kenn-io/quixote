@@ -589,9 +589,31 @@ def test_load_scaling_rejects_incompatible_or_noisy_baseline(tmp_path: Path, mon
     with pytest.raises(ValueError, match="other processes used"):
         charts.load_scaling(primary, baseline_dir=noisy_competitor)
 
-    no_extra_engines = _scaling_dir(tmp_path, "quixote_only", "a" * 40, "Threadripper 5995WX", [("quixote", 8, 30.0)])
+    empty_baseline = _scaling_dir(tmp_path, "empty_baseline", "a" * 40, "Threadripper 5995WX", [])
     with pytest.raises(ValueError, match="no engine reports"):
-        charts.load_scaling(primary, baseline_dir=no_extra_engines)
+        charts.load_scaling(primary, baseline_dir=empty_baseline)
+
+    # A valid baseline whose only engines are already supplied still checks compatibility
+    # and succeeds without overriding primary or earlier baseline results.
+    redundant = _scaling_dir(tmp_path, "quixote_only", "a" * 40, "Threadripper 5995WX", [("quixote", 8, 30.0)])
+    kept = charts.load_scaling(primary, baseline_dir=redundant)
+    assert kept["totals"] == {"quixote": {8: 20.0}}
+
+    redundant_wrong_cpu = _scaling_dir(tmp_path, "quixote_wrong_cpu", "a" * 40, "EPYC 7763", [("quixote", 8, 30.0)])
+    with pytest.raises(ValueError, match="host.cpu_model"):
+        charts.load_scaling(primary, baseline_dir=redundant_wrong_cpu)
+
+    # Multi-baseline overlay tolerates an overlapping baseline and keeps the first source per engine.
+    duck = _scaling_dir(tmp_path, "duck_first", "c" * 40, "Threadripper 5995WX", [("duckdb", 8, 28.0)])
+    duck_dup = _scaling_dir(tmp_path, "duck_dup", "d" * 40, "Threadripper 5995WX", [("duckdb", 8, 99.0)])
+    merged = charts.load_scaling(primary, baseline_dir=[duck, duck_dup])
+    assert merged["totals"] == {"quixote": {8: 20.0}, "duckdb": {8: 28.0}}
+
+    # A missing non-excluded report in a baseline is still rejected.
+    missing_comp = _scaling_dir(tmp_path, "missing_comp", "a" * 40, "Threadripper 5995WX", [("duckdb", 8, 30.0)])
+    (missing_comp / "duckdb-8t.json").unlink()
+    with pytest.raises(ValueError, match="records duckdb-8t.json, which is missing"):
+        charts.load_scaling(primary, baseline_dir=missing_comp)
 
     monkeypatch.setattr(sys, "argv", ["render_benchmark_charts.py", "--baseline-dir", str(wrong_cpu)])
     with pytest.raises(SystemExit) as exc:
@@ -662,3 +684,155 @@ def test_quixote_sql_suite_command_normalization_and_scaling_overlay(tmp_path: P
     summary = bench_run.summarize(primary)
     assert "| Threads | Quixote | Quixote (SQL) |" in summary
     assert "| 8 | 22.00 | 35.00 |" in summary
+
+
+def test_polars_suite_command_multi_baseline_overlay_and_scaling_svg(tmp_path: Path, monkeypatch):
+    import argparse
+    from benchmarks.tpch import run as bench_run
+    from benchmarks.tpch import suite
+
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import render_benchmark_charts as charts
+
+    args = argparse.Namespace(
+        data_dir=tmp_path / "data",
+        runs=3,
+        io_threads=8,
+        memory_limit="16 GiB",
+        query_memory_limit="8 GiB",
+        build_dir=tmp_path / "build",
+    )
+    out = tmp_path / "polars-8t.json"
+    cmd, env = suite.engine_command("polars", args, 8, out)
+    assert "benchmarks/tpch/bench_polars.py" in cmd
+    assert env == {"POLARS_MAX_THREADS": "8"}
+
+    competitors = _scaling_dir(
+        tmp_path, "competitors", "a" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("quixote", 8, 50.0), ("duckdb", 8, 30.0), ("acero", 8, 60.0), ("datafusion", 8, 55.0)],
+    )
+    polars_sweep = _scaling_dir(
+        tmp_path, "polars_sweep", "b" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("polars", 8, 25.0)],
+    )
+    _edit_report(polars_sweep, "polars-8t.json", lambda r: r.update(version="2.2.0"))
+    primary = _scaling_dir(
+        tmp_path, "primary", "c" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("quixote", 8, 12.5)],
+    )
+
+    data = charts.load_scaling(primary, baseline_dir=[polars_sweep, competitors])
+    assert set(data["totals"]) == {"quixote", "polars", "duckdb", "acero", "datafusion"}
+    assert data["versions"]["polars"] == "2.2.0"
+    for mode in ("light", "dark"):
+        svg = charts.render_scaling_svg(data, mode)
+        assert "Polars" in svg and "25.0s" in svg and "Polars 2.2.0" in svg
+        assert "Quixote, Polars &amp; Acero: hand-written plans · DuckDB &amp; DataFusion: SQL" in svg
+
+    # CLI accepts repeatable --baseline-dir flags.
+    out_dir = tmp_path / "assets"
+    monkeypatch.setattr(sys, "argv", [
+        "render_benchmark_charts.py", "--scaling-dir", str(primary),
+        "--baseline-dir", str(polars_sweep),
+        "--baseline-dir", str(competitors),
+        "--out-dir", str(out_dir),
+    ])
+    charts.main()
+    light = (out_dir / "tpch-scaling-light.svg").read_text()
+    assert "Polars 2.2.0" in light and "25.0s" in light
+
+    # run.summarize renders the Polars column when present.
+    _rewrite(polars_sweep / "suite.json", lambda m: m.update(data_scale="100"))
+    summary = bench_run.summarize(polars_sweep)
+    assert "| Threads | Polars |" in summary
+    assert "| 8 | 25.00 |" in summary
+
+
+def test_polars_ungrouped_aggregates_return_sql_null_on_empty_qualifying_input(tmp_path: Path):
+    import datetime as dt
+
+    pl = pytest.importorskip("polars")
+    from benchmarks.tpch import bench_polars
+
+    tables = tmp_path / "tables"
+    tables.mkdir()
+    dec15 = pa.decimal128(15, 2)
+
+    # Empty qualifying input: rows exist in the tables, but none satisfy Q06/Q14/Q17/Q19 filters.
+    pq.write_table(
+        pa.table({
+            "l_partkey": pa.array([1], pa.int64()),
+            "l_quantity": pa.array([Decimal("50.00")], dec15),
+            "l_extendedprice": pa.array([Decimal("100.00")], dec15),
+            "l_discount": pa.array([Decimal("0.01")], dec15),
+            "l_shipdate": pa.array([dt.date(1992, 1, 1)], pa.date32()),
+            "l_shipmode": pa.array(["TRUCK"], pa.string()),
+            "l_shipinstruct": pa.array(["NONE"], pa.string()),
+        }),
+        tables / "lineitem.parquet",
+    )
+    pq.write_table(
+        pa.table({
+            "p_partkey": pa.array([1], pa.int64()),
+            "p_brand": pa.array(["Brand#99"], pa.string()),
+            "p_type": pa.array(["STANDARD"], pa.string()),
+            "p_size": pa.array([40], pa.int32()),
+            "p_container": pa.array(["JUMBO DRUM"], pa.string()),
+        }),
+        tables / "part.parquet",
+    )
+
+    builders = bench_polars._build_queries(pl, tables)
+    for qid, col_name, is_decimal in [
+        (6, "revenue", True),
+        (14, "promo_revenue", False),
+        (17, "avg_yearly", False),
+        (19, "revenue", True),
+    ]:
+        out = builders[qid]().collect(engine="auto").to_arrow()
+        assert out.num_rows == 1, f"Q{qid:02d} should emit one row for ungrouped aggregate"
+        assert out.column_names == [col_name]
+        assert out.column(0).to_pylist() == [None], f"Q{qid:02d} should return SQL NULL, got {out.column(0).to_pylist()}"
+        if is_decimal:
+            assert pa.types.is_decimal(out.schema.field(0).type)
+        else:
+            assert pa.types.is_floating(out.schema.field(0).type)
+
+    # Populated qualifying input preserves exact decimal and float answers.
+    pq.write_table(
+        pa.table({
+            "l_partkey": pa.array([1, 1, 2], pa.int64()),
+            "l_quantity": pa.array([Decimal("1.00"), Decimal("19.00"), Decimal("5.00")], dec15),
+            "l_extendedprice": pa.array([Decimal("100.00"), Decimal("200.00"), Decimal("50.00")], dec15),
+            "l_discount": pa.array([Decimal("0.06"), Decimal("0.06"), Decimal("0.05")], dec15),
+            "l_shipdate": pa.array([dt.date(1994, 6, 1), dt.date(1995, 9, 15), dt.date(1995, 9, 20)], pa.date32()),
+            "l_shipmode": pa.array(["AIR", "AIR", "AIR"], pa.string()),
+            "l_shipinstruct": pa.array(["DELIVER IN PERSON"] * 3, pa.string()),
+        }),
+        tables / "lineitem.parquet",
+    )
+    pq.write_table(
+        pa.table({
+            "p_partkey": pa.array([1, 2], pa.int64()),
+            "p_brand": pa.array(["Brand#23", "Brand#12"], pa.string()),
+            "p_type": pa.array(["PROMO BRUSHED", "STANDARD"], pa.string()),
+            "p_size": pa.array([5, 3], pa.int32()),
+            "p_container": pa.array(["MED BOX", "SM CASE"], pa.string()),
+        }),
+        tables / "part.parquet",
+    )
+
+    q06_out = builders[6]().collect(engine="auto").to_arrow()
+    assert q06_out.column("revenue").to_pylist() == [Decimal("6.0000")]
+
+    q14_out = builders[14]().collect(engine="auto").to_arrow()
+    # Part 1 (PROMO): 200 * 0.94 = 188.0; Part 2 (non-PROMO): 50 * 0.95 = 47.5 -> 188 / 235.5 * 100
+    assert q14_out.column("promo_revenue").to_pylist()[0] == pytest.approx(100.0 * 188.0 / 235.5)
+
+    q17_out = builders[17]().collect(engine="auto").to_arrow()
+    # Part 1 avg_qty = 10.0, 0.2 * avg = 2.0 -> row with qty 1.0 qualifies (price 100.0 / 7.0)
+    assert q17_out.column("avg_yearly").to_pylist()[0] == pytest.approx(100.0 / 7.0)
+
+    q19_out = builders[19]().collect(engine="auto").to_arrow()
+    # Part 1 Brand#23 qty=19 (in 10..20): 200*0.94=188; Part 2 Brand#12 qty=5 (in 1..11): 50*0.95=47.5
+    assert q19_out.column("revenue").to_pylist() == [Decimal("235.5000")]

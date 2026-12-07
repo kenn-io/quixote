@@ -32,11 +32,12 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.tpch.cpus import core_count, default_thread_counts  # noqa: E402
 
-ENGINES = ("quixote", "duckdb", "acero", "datafusion")
-SUMMARY_ENGINES = ("quixote", "quixote-sql", "duckdb", "acero", "datafusion")
+ENGINES = ("quixote", "polars", "duckdb", "acero", "datafusion")
+SUMMARY_ENGINES = ("quixote", "quixote-sql", "polars", "duckdb", "acero", "datafusion")
 NAMES = {
     "quixote": "Quixote",
     "quixote-sql": "Quixote (SQL)",
+    "polars": "Polars",
     "duckdb": "DuckDB",
     "acero": "Acero",
     "datafusion": "DataFusion",
