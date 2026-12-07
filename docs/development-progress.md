@@ -246,15 +246,37 @@ Still open at 64 cores:
   fell from 152 to 161 ms to 106 to 108 ms (hand-written 79 to 82 ms); the
   other 21 SQL plans and all 22 hand-written plans are within run-to-run
   noise. At 1 and 4 threads there is no measurable difference. Limitations:
-  measured on Linux x86-64 only; the unmatched build rows are still emitted by
-  one context after the probe (5 to 6 ms for 1.5M build rows); a join that
-  spilled still records matches under its lock.
-- **Remaining SQL gaps at SF 10 (same runs, best of two best-of-3 rounds, SQL
-  against hand-written):** Q10 384 ms against 109 ms (multi-key `GROUP BY`,
-  #148), Q21 274 ms against 134 ms, Q17 108 ms against 66 ms, Q22 33 ms against
-  18 ms, Q11 28 ms against 17 ms and Q13 106 ms against 79 ms. The rest are
-  within 1.3 times. These are diagnostic timings on a busy host, not suite
-  results; SF 100 is not remeasured.
+  measured on Linux x86-64 only; a join that spilled still records matches
+  under its lock.
+- **Build rows emitted after the probe use every context (#149):** a right or
+  full outer join emits its unmatched build rows after the probe, and a right
+  semi or anti join emits all of its output then. One context did this, one
+  build batch per call, so a build that arrived in small batches produced
+  small output batches one at a time. In Q21 through SQL the two joins that
+  implement `EXISTS` and `NOT EXISTS` each have a 0.7M-row build that arrived
+  in about 2,400 batches; emitting them took 52 to 67 ms and 20 to 30 ms with
+  one core busy. Contexts now take ranges of 4,096 build rows the way they
+  take probe ranges, gather across build batches, and publish in build order
+  when the consumer needs order. At SF 10 (same host and settings as above,
+  load averages of 40 to 58, against the previous change) Q21 through SQL fell
+  from 290 to 345 ms to 220 to 274 ms (hand-written 134 to 179 ms) and Q04
+  from 44 to 52 ms to 32 to 43 ms; the other SQL plans and the hand-written
+  plans are within run-to-run noise. Joins outside TPC-H against a 15M-row
+  `orders` build: a right anti join that emits 12.9M rows 364 to 196 ms, a
+  right semi join that emits 2.1M rows 271 to 202 ms, right and full outer
+  joins with 12.9M unmatched rows 605 to 451 ms and 658 to 426 ms. One thread
+  is unchanged. Limitations: measured on Linux x86-64 only; in these joins
+  the voluntary context switches per run rose from about 29,000 to about
+  36,000, because 32 contexts now feed the consumer after the probe where one
+  did; a join that spilled still emits these rows from one context.
+- **Remaining SQL gaps at SF 10 (runs for #150, best of two best-of-3 rounds,
+  SQL against hand-written):** Q10 384 ms against 109 ms (multi-key `GROUP BY`,
+  #148), Q21 220 ms against 134 ms after the change above (it reads `lineitem`
+  three times where the hand-written plan reads it twice, and a 7.3M-key scan
+  filter is built on one thread in about 25 ms), Q17 108 ms against 66 ms, Q22
+  33 ms against 18 ms, Q11 28 ms against 17 ms and Q13 106 ms against 79 ms.
+  The rest are within 1.3 times. These are diagnostic timings on a busy host,
+  not suite results; SF 100 is not remeasured.
 - ADBC 1.1 driver: `Quixote::adbc` (static) and `libquixote_adbc` (exports only
   `AdbcDriverInit` and `QuixoteAdbcDriverInit`; links no Arrow, Python or Parquet
   shared library), bundled in the Python package as `quixote.adbc`. Checked by

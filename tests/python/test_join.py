@@ -646,6 +646,42 @@ def test_outer_join_matches_recorded_by_many_contexts(how, residual):
     assert len(pairs) == size + len(unmatched_probe)
 
 
+@pytest.mark.parametrize("how", ["right", "full", "right_semi", "right_anti"])
+@pytest.mark.parametrize("workers", [1, 8])
+def test_build_rows_after_probe_keep_order_across_build_batches(how, workers):
+    # The build side arrives in many small batches. The build rows emitted
+    # after the probe keep build order and fill whole output batches, however
+    # the build was cut into batches.
+    batches, rows = 200, 100
+    size = batches * rows
+    build = pa.Table.from_batches([
+        pa.record_batch({"id": range(b * rows, (b + 1) * rows),
+                         "name": [f"row-{i}" for i in range(b * rows, (b + 1) * rows)]})
+        for b in range(batches)])
+    keys = [-1] + list(range(0, size, 7))
+    matched = keys[1:]
+    unmatched = [i for i in range(size) if i % 7]
+    with make_runtime(cpu_threads=workers) as runtime, qe.Session(runtime) as session:
+        joined = session.from_arrow(pa.table({"k": keys})).join(
+            session.from_arrow(build), how=how, left_on="k", right_on="id")
+        result = joined.collect(profile=True)
+        table = pa.table(result)
+        join, = [op for op in result.profile.operators if op["name"] == "HashJoin"]
+    if how == "right_semi":
+        ids, k = matched, None
+    elif how == "right_anti":
+        ids, k = unmatched, None
+    else:
+        lost = [None] if how == "full" else []
+        ids = lost + matched + unmatched
+        k = [-1] * len(lost) + matched + [None] * len(unmatched)
+        assert table["k"].to_pylist() == k
+    assert table["id"].to_pylist() == ids
+    assert table["name"].to_pylist() == [None if i is None else f"row-{i}" for i in ids]
+    assert join["build_rows"] == size
+    assert join["batches_out"] <= 10
+
+
 def test_full_join_keeps_probe_rows_outside_parquet_build_range(tmp_path):
     import os
     import pyarrow.parquet as pq

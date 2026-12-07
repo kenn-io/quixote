@@ -10,6 +10,10 @@ published to PyPI.
 
 ## Unreleased
 
+- Right semi and anti joins, and the unmatched rows of right and full outer
+  joins, are now emitted by all worker threads after the probe, in full
+  batches. One thread emitted them before, one build batch at a time. TPC-H
+  Q21 through SQL runs about 1.3 times faster at SF 10 with 32 threads.
 - Right and full outer joins, and a SQL `LEFT JOIN` that the planner runs with
   the preserved table as the hash-build side, now probe on all worker threads.
   Before, each thread recorded its matched rows while holding the join's lock.
