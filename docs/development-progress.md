@@ -102,6 +102,10 @@ same host and script as above:
 | 64 | 2,087 ms | 1,014 ms | 16.47 s | 15.44 s |
 | 8 | 3,238 ms | 3,146 ms | 52.52 s | 52.38 s |
 
+Q22 also got faster, from 428 ms to 336 ms at 64 cores. Four
+queries measured 3% to 12% slower in that sweep (Q16, Q18, Q17, Q05). Seven
+more runs of each build, alternated twice, put them within 3% of each other.
+
 ### Group merge on more than eight contexts
 
 A `GROUP BY` with many groups merges each context's groups into shared tables
@@ -113,43 +117,41 @@ when the input ends. Two steps of that merge did not use the contexts:
   destination per context, still with at least 8,192 groups each.
 - **One context freed every merged input, under the operator's lock.** In Q10
   through SQL that took 104 to 138 ms with one core busy, after a merge that
-  took about 170 ms. Each context now frees its own input outside the lock,
-  as the dense count merge above already did.
+  took about 170 ms. The contexts now free the inputs between them, outside
+  the lock. The first group is emitted only when every input is freed, so the
+  operator never emits or ends while it still holds them.
 
 SF 10, 32 threads, `-O2` builds of `bd9ee1f` and this change, shared 128-CPU
-Linux host under load averages of 24 to 52, range over alternating rounds of
+Linux host under load averages of 22 to 45, range over alternating rounds of
 best-of-5 warm runs:
 
 | Query | Before | After |
 | --- | ---: | ---: |
-| TPC-H Q10 through SQL (7 keys, 381K groups) | 408–477 ms | 179–230 ms |
-| `c_name`, 1.5M string groups | 242–243 ms | 82–85 ms |
-| `p_name, p_brand`, 2M groups | 348–407 ms | 107–117 ms |
-| `o_custkey, o_orderpriority`, 4.6M groups | 446–468 ms | 172–186 ms |
-| `o_custkey, o_orderdate`, 15M groups | 614–634 ms | 254–256 ms |
-| `l_partkey, l_suppkey`, 8M groups | 3,537–3,610 ms | 1,867–1,954 ms |
-| `o_custkey`, 1M integer groups | 351–356 ms | 178–315 ms |
-| `o_orderpriority, o_clerk`, 50K groups | 134–136 ms | 104–107 ms |
-| `l_returnflag, l_linestatus`, 4 groups | 15–16 ms | 14–15 ms |
+| TPC-H Q10 through SQL (7 keys, 381K groups) | 386–427 ms | 178–189 ms |
+| `c_name`, 1.5M string groups | 287–288 ms | 81–97 ms |
+| `p_name, p_brand`, 2M groups | 368–445 ms | 118–122 ms |
+| `o_custkey, o_orderpriority`, 4.6M groups | 511–543 ms | 193–201 ms |
+| `o_custkey, o_orderdate`, 15M groups | 577–850 ms | 281–315 ms |
+| `l_partkey, l_suppkey`, 8M groups | 3,723–4,181 ms | 1,866–1,940 ms |
+| `o_custkey`, 1M integer groups | 356–403 ms | 190–227 ms |
+| `o_orderpriority, o_clerk`, 50K groups | 132–156 ms | 108–133 ms |
+| `o_clerk`, 10K groups | 70–87 ms | 68–72 ms |
+| `l_returnflag, l_linestatus`, 4 groups | 14–17 ms | 16–17 ms |
 
-With only the wider merge Q10 took 289 to 292 ms, and with only the parallel
-free 316 to 386 ms. The hand-written Q10 groups by one integer key and takes
-109 to 142 ms. The other 21 SQL plans and the 22 hand-written plans are within
-run-to-run noise, and so are the queries above at 8, 4 and 1 threads, where
-the number of destinations does not change. Peak working memory is unchanged
-within noise.
+In an earlier measurement Q10 took 289 to 292 ms with only the wider merge and
+316 to 386 ms with only the parallel free. The hand-written Q10 groups by one
+integer key and takes 109 to 142 ms. The other 21 SQL plans and the 22
+hand-written plans are within run-to-run noise. At 8 threads, where the
+number of destinations does not change, `c_name` fell from 372–403 ms to
+279–302 ms and the other queries above did not move. Peak working memory is
+unchanged within noise.
 
 Limitations: measured on Linux x86-64 only. Process CPU time rose by up to
-20% in the many-group queries, and voluntary context switches per run rose
-from 2,000–4,500 to 5,000–11,000, because 32 contexts now merge and free
-where 8 and 1 did. The merge still costs about 1.3 µs for each partial group
-of Q10's seven keys (#148). Freeing the inputs still takes about 40 ms of
-Q10 after the change; why is not diagnosed. Neither change applies to a
-`GROUP BY` that spilled to disk.
-
-Q22 also got faster, from 428 ms to 336 ms at 64 cores. Four
-queries measured 3% to 12% slower in that sweep (Q16, Q18, Q17, Q05). Seven
-more runs of each build, alternated twice, put them within 3% of each other.
+25% in some of the many-group queries, and voluntary context switches per run
+rose 2 to 3 times (from 2,000–4,500 to 6,000–12,000), because 32 contexts now
+merge and free where 8 and 1 did. The merge still costs about 1.3 µs for each
+partial group of Q10's seven keys (#148). Neither change applies to a `GROUP
+BY` that spilled to disk.
 
 ### Parallel join builds and unordered scans
 

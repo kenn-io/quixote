@@ -156,6 +156,81 @@ void MergeAcrossManyContexts() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// A distinct prefix count whose stream is closed after its first batch. The
+// merge keeps a second state for each destination; all of it must be released.
+void DistinctPrefixStreamClosedEarly() {
+  const Schema schema{{{"a", Type::Int64, true, {}}, {"b", Type::Int64, false, {}},
+                       {"c", Type::Int64, false, {}}, {"d", Type::Int64, false, {}}}, {}};
+  constexpr int n = 90001, rows = 4093;
+  std::vector<std::array<Cell, 4>> keys;
+  for (int i = 0; i < n; ++i)
+    keys.push_back({i % 13 == 0 ? Cell{} : Cell{i % 541}, i % 113, i % 7, i});
+  // Change from distinct keys to one repeated key, then revisit the first keys.
+  for (int i = 0; i < n; ++i) keys.push_back(keys[17]);
+  for (int i = n; i-- > 0;) keys.push_back(keys[i]);
+  std::vector<Batch> input;
+  for (size_t begin = 0; begin < keys.size(); begin += rows) {
+    std::vector<Cell> a, b, c, d;
+    for (size_t i = begin; i < std::min(keys.size(), begin + rows); ++i) {
+      a.push_back(keys[i][0]); b.push_back(keys[i][1]); c.push_back(keys[i][2]); d.push_back(keys[i][3]);
+    }
+    input.push_back(FixtureBatch(schema, {a, b, c, d}));
+  }
+  auto runtime = MakeTestRuntime({8, 1, 256 << 20});
+  Session session(runtime, 192 << 20);
+  auto query = [&] {
+    return session.FromTable(Table::FromBatches(schema, input))
+        .Select({Col("a").Cast(Type::Utf8).Alias("a"), Col("b"), Col("c"), Col("d")})
+        .GroupBy({Col("a"), Col("b"), Col("c"), Col("d")}, {})
+        .GroupBy({Col("a"), Col("b"), Col("c")}, {CountRows()});
+  };
+  for (int round = 0; round < 8; ++round) {
+    {
+      auto stream = query().Stream({.max_contexts = 8});
+      CHECK(stream.Next());
+    }
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  }
+  uint64_t groups = 0;
+  auto stream = query().Stream({.max_contexts = 8});
+  while (auto batch = stream.Next()) groups += batch->num_rows();
+  CHECK(groups > 0);
+}
+
+// The inputs of the merge are freed before the first group is emitted, also
+// when the merge has fewer destinations than contexts and feeds another stage.
+void MergeInputsFreedBeforeOutput() {
+  const Schema schema{{{"a", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  // Twelve contexts with 6,000 groups each merge into nine destinations. A
+  // key takes about 260 bytes, so each context's input holds about 1.6 MB.
+  constexpr int groups = 6000, batches = 48, contexts = 12, key_bytes = 260;
+  std::vector<Batch> input;
+  for (int batch = 0; batch < batches; ++batch) {
+    std::vector<Cell> a, v;
+    for (int i = 0; i < groups; ++i) {
+      a.push_back((i * 1031 + batch * 4099) % groups);
+      v.push_back(1);
+    }
+    input.push_back(FixtureBatch(schema, {a, v}));
+  }
+  auto runtime = MakeTestRuntime({contexts, 1, 256 << 20});
+  Session session(runtime, 192 << 20);
+  uint64_t live = 0;
+  {
+    auto key = LitUtf8(std::string(key_bytes - 4, 'x')).Concat(Col("a").Cast(Type::Utf8)).Alias("k");
+    auto stream = session.FromTable(Table::FromBatches(schema, input))
+        .Select({key, Col("v")})
+        .GroupBy({Col("k")}, {Col("v").Sum().Alias("total")})
+        .Select({Col("k"), Col("total")}).Stream({.max_contexts = contexts});
+    CHECK(stream.Next());
+    live = runtime->stats().working_live_bytes;
+  }
+  // The merged groups and the output in flight hold the keys at most about
+  // twice. The twelve inputs together hold them twelve times.
+  CHECK(live < uint64_t{3} * groups * key_bytes);
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
 void GroupJoinedLabelsAndDecimalPartials() {
   const Schema facts{{{"key", Type::Int64, false, {}}, {"origin", Type::Boolean, true, {}},
                       {"amount", Type::Decimal128(12, 2), false, {}}}, {}};
@@ -863,6 +938,8 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string_view(argv[1]) == "merge") {
       MergeAcrossManyContexts();
+      DistinctPrefixStreamClosedEarly();
+      MergeInputsFreedBeforeOutput();
       return 0;
     }
     SpilledCountsAndCancellation();
