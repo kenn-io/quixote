@@ -124,10 +124,11 @@ def test_late_topk_vortex(tmp_path):
         s.from_arrow(tbl.slice(0, 2000)).sink_vortex(p0)
         s.from_arrow(tbl.slice(2000, 2000)).sink_vortex(p1)
         s.register("eager_t", tbl)
-        ref = pa.table(s.sql("SELECT id, payload FROM eager_t ORDER BY k DESC NULLS LAST, id ASC LIMIT 15").collect())
+        # `id DESC` breaks ties against file order, so returning winners in file order fails.
+        ref = pa.table(s.sql("SELECT id, payload FROM eager_t ORDER BY k DESC NULLS LAST, id DESC LIMIT 15").collect())
         for threads in (1, 4):
             res = s.sql(
-                f"SELECT id, payload FROM read_vortex(['{p0}', '{p1}']) ORDER BY k DESC NULLS LAST, id ASC LIMIT 15"
+                f"SELECT id, payload FROM read_vortex(['{p0}', '{p1}']) ORDER BY k DESC NULLS LAST, id DESC LIMIT 15"
             ).collect(max_contexts=threads, profile=True)
             names = {op["name"] for op in res.profile.operators}
             assert {"TopK", "Fetch", "RankGather"} <= names

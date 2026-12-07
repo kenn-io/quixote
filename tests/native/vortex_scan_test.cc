@@ -356,10 +356,15 @@ void LateMaterializedTopK(const Session& session, const TempDir& dir) {
       vx_q = vx_q.Filter(*filter);
     }
     const Table expected = eager_q.Sort(order).Limit(limit, offset).Collect();
+    // `id` is unique, so its order is the result's row order.
+    const std::size_t id_col = 2;
+    CHECK(expected.schema().fields[id_col].name == "id");
+    const auto expected_ids = Int64s(expected, id_col);
     for (std::size_t ctx : {std::size_t{1}, std::size_t{4}}) {
       auto collected = vx_q.Sort(order).Limit(limit, offset).Collect({.max_contexts = ctx, .profile = true});
       has_ops(collected.profile(), expect_late);
       CHECK(SameRows(session.FromTable(collected), session.FromTable(expected)));
+      CHECK(Int64s(collected, id_col) == expected_ids);
 
       auto stream = vx_q.Sort(order).Limit(limit, offset).Stream({.max_contexts = ctx, .profile = true});
       std::vector<Batch> batches;
@@ -367,6 +372,7 @@ void LateMaterializedTopK(const Session& session, const TempDir& dir) {
       has_ops(stream.profile(), expect_late);
       auto streamed = Table::FromBatches(expected.schema(), std::move(batches));
       CHECK(SameRows(session.FromTable(streamed), session.FromTable(expected)));
+      CHECK(Int64s(streamed, id_col) == expected_ids);
     }
   };
 
@@ -374,6 +380,8 @@ void LateMaterializedTopK(const Session& session, const TempDir& dir) {
   check_case({{"k", true, false}}, 20, 0, std::nullopt, true);
   check_case({{"k", false, true}}, 25, 7, std::nullopt, true);
   check_case({{"k", true, false}, {"k2", false, true}}, 30, 5, std::nullopt, true);
+  // Rank order opposite to source order within each tied `k`.
+  check_case({{"k", true, false}, {"id", true}}, 40, 0, std::nullopt, true);
   check_case({{"k", true, false}}, 15, 0, Col("id").Greater(Lit(int64_t{3500})), true);
   // Filter removing all rows: still rewrites and returns 0 rows cleanly.
   check_case({{"k", true, false}}, 10, 0, Col("id").Less(Lit(int64_t{0})), true);

@@ -92,7 +92,7 @@ void SqlLateTopK(Session& s, const TempDir& dir) {
   }), path);
   s.RegisterTable("eager_v", ScanVortex(s, path).Collect());
   for (const std::string& sql : {
-           "SELECT id, payload FROM read_vortex(" + Quote(path) + ") ORDER BY k DESC, id ASC LIMIT 12",
+           "SELECT id, payload FROM read_vortex(" + Quote(path) + ") ORDER BY k DESC, id DESC LIMIT 12",
            "SELECT k, id, payload FROM read_vortex(" + Quote(path) + ") ORDER BY k DESC LIMIT 12 OFFSET 3",
        }) {
     const auto got = s.Sql(sql).Collect({.profile = true});
@@ -108,6 +108,10 @@ void SqlLateTopK(Session& s, const TempDir& dir) {
     }
     CHECK(has_fetch && has_gather);
     CHECK(SameRows(s.FromTable(got), s.FromTable(ref)));
+    // `id` is unique, so its order is the result's row order.
+    const std::size_t id_col = got.schema().fields[0].name == "id" ? 0 : 1;
+    CHECK(got.schema().fields[id_col].name == "id");
+    CHECK(Int64s(got, id_col) == Int64s(ref, id_col));
   }
 }
 }  // namespace
