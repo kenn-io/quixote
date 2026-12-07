@@ -10,6 +10,9 @@ published to PyPI.
 
 ## Unreleased
 
+- Fixed a cancelled query that could leave an imported Arrow stream unreleased
+  until its `Query` object was destroyed. It happened when the cancel arrived
+  just after the stream's `get_next` callback returned.
 - A semi join, or an inner join that only filters, with a large build side now
   prepares its scan filter on all worker threads. With 32 threads a join of
   `lineitem` to a 15M-key build runs about 1.7 times faster at SF 10.

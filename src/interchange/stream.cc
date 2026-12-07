@@ -25,41 +25,71 @@ class ImportedStream final : public BatchSource {
   explicit ImportedStream(Schema schema) : schema_(std::move(schema)) {}
   const Schema& schema() const override { return schema_; }
   std::optional<Batch> Next() override {
+    // Declared first, so that it releases after mutex_ is unlocked.
+    Detached detached;
     std::lock_guard lock(mutex_);
+    // A cancel that arrives while this call holds the stream leaves the
+    // release to it. Clearing reading_ before the last look at cancelled_
+    // means that either this call sees the cancel or the cancel sees that
+    // this call is done.
+    reading_ = true;
+    struct Leave {
+      ImportedStream& source;
+      Detached& detached;
+      ~Leave() {
+        source.reading_ = false;
+        if (source.cancelled_) source.Detach(detached);
+      }
+    } leave{*this, detached};
     if (error_) std::rethrow_exception(error_);
-    if (cancelled_) { ReleaseInput(); throw EngineError(ErrorCode::Cancelled, "input stream cancelled"); }
+    if (cancelled_) throw EngineError(ErrorCode::Cancelled, "input stream cancelled");
     if (!stream.value.release) return {};
     try {
       Owned<ArrowArray> next;
       CheckStreamCall(&stream.value, stream.value.get_next(&stream.value, &next.value));
       if (cancelled_) throw EngineError(ErrorCode::Cancelled, "input stream cancelled");
-      if (!next.value.release) { ReleaseInput(); return {}; }
+      if (!next.value.release) { Detach(detached); return {}; }
       return ReadArray(&c_schema.value, &next.value);
     } catch (...) {
       error_ = std::current_exception();
-      ReleaseInput();
+      Detach(detached);
       throw;
     }
   }
   void RequestCancel() noexcept override {
     cancelled_ = true;
     // C Stream offers no interruption callback. Never release during get_next.
-    // The active callback checks cancellation and releases after it returns.
+    // An active Next() releases when it leaves. Otherwise no call holds the
+    // stream for longer than it takes to return, and a cancelled query never
+    // calls Next() again, so the release has to happen here.
+    if (reading_) return;
+    Detached detached;
     try {
-      std::unique_lock lock(mutex_, std::try_to_lock);
-      if (lock.owns_lock()) ReleaseInput();
+      std::lock_guard lock(mutex_);
+      Detach(detached);
     } catch (...) {}
   }
   Owned<ArrowSchema> c_schema;
   Owned<ArrowArrayStream> stream;
  private:
-  void ReleaseInput() noexcept {
-    Release(&stream.value);
-    Release(&c_schema.value);
+  // The producer's release callbacks are host code and may cancel the
+  // session, which calls RequestCancel() again. So the stream and its schema
+  // are taken out under mutex_ and released by this object's destructor,
+  // after the caller has unlocked.
+  struct Detached {
+    // Members are destroyed in reverse order: the stream first.
+    Owned<ArrowSchema> schema;
+    Owned<ArrowArrayStream> stream;
+  };
+  void Detach(Detached& out) noexcept {
+    if (stream.value.release) stream.MoveTo(&out.stream.value);
+    if (c_schema.value.release) c_schema.MoveTo(&out.schema.value);
   }
   const Schema schema_;
   std::mutex mutex_;
   std::atomic<bool> cancelled_{false};
+  // Set while Next() holds mutex_.
+  std::atomic<bool> reading_{false};
   std::exception_ptr error_;
 };
 

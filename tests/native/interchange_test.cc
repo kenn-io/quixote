@@ -453,6 +453,84 @@ void CancelDuringForeignCall() {
   source.reset(); CHECK(producer.counts->streams == 1 && producer.counts->schemas == 1);
 }
 
+// A cancel can arrive after the producer's callback has returned and before
+// Next() lets go of the stream. Once both calls are back, the stream must be
+// released: a cancelled query never calls Next() again.
+void CancelAfterForeignCallReturns() {
+  struct Producer {
+    std::atomic<bool> returned{false};
+    std::shared_ptr<CCounts> counts = std::make_shared<CCounts>();
+  };
+  int released = 0;
+  constexpr int rounds = 2000;
+  for (int round = 0; round < rounds; ++round) {
+    Producer producer;
+    ArrowArrayStream stream{
+      [](ArrowArrayStream* s, ArrowSchema* out) {
+        ProduceSchema(out, static_cast<Producer*>(s->private_data)->counts); return 0;
+      },
+      [](ArrowArrayStream* s, ArrowArray* out) {
+        auto& p = *static_cast<Producer*>(s->private_data);
+        ProduceArray(out, p.counts);
+        p.returned.store(true);
+        return 0;
+      }, nullptr,
+      [](ArrowArrayStream* s) {
+        ++static_cast<Producer*>(s->private_data)->counts->streams; s->release = nullptr;
+      }, &producer};
+    auto source = ImportStream(&stream);
+    std::thread canceller([&] {
+      while (!producer.returned.load()) {}
+      source->RequestCancel();
+    });
+    try { (void)source->Next(); } catch (const EngineError&) {}
+    canceller.join();
+    released += producer.counts->streams.load();
+    source.reset();
+  }
+  CHECK(released == rounds);
+}
+
+// A producer may cancel from its release callback, which comes back into
+// RequestCancel() on the same thread. Neither an idle stream nor one that a
+// read releases on its way out may wait for itself.
+void ReleaseCallbackCancels() {
+  struct Producer {
+    std::shared_ptr<BatchSource> source;
+    std::shared_ptr<CCounts> counts = std::make_shared<CCounts>();
+    bool cancel_in_callback = false;
+  };
+  auto make = [](Producer& producer) {
+    ArrowArrayStream stream{
+      [](ArrowArrayStream* s, ArrowSchema* out) {
+        ProduceSchema(out, static_cast<Producer*>(s->private_data)->counts); return 0;
+      },
+      [](ArrowArrayStream* s, ArrowArray* out) {
+        auto& p = *static_cast<Producer*>(s->private_data);
+        if (p.cancel_in_callback) p.source->RequestCancel();
+        ProduceArray(out, p.counts); return 0;
+      }, nullptr,
+      [](ArrowArrayStream* s) {
+        auto& p = *static_cast<Producer*>(s->private_data);
+        ++p.counts->streams; s->release = nullptr;
+        p.source->RequestCancel();
+      }, &producer};
+    producer.source = ImportStream(&stream);
+  };
+  Producer idle;
+  make(idle);
+  idle.source->RequestCancel();
+  CHECK(idle.counts->streams == 1);
+
+  Producer reading;
+  reading.cancel_in_callback = true;
+  make(reading);
+  bool cancelled = false;
+  try { (void)reading.source->Next(); }
+  catch (const EngineError& e) { cancelled = e.code() == ErrorCode::Cancelled; }
+  CHECK(cancelled && reading.counts->streams == 1);
+}
+
 void ThrowingReleaseIsContained() {
   int schemas = 0, arrays = 0;
   ArrowSchema schema{"l", "x", nullptr, 0, 0, nullptr, nullptr,
@@ -899,7 +977,7 @@ int main() {
   converted::ImportsAndRejects();
   try { TypeValueSemantics(); MapSlice(); ReplayEmptyListStream(); NestedListSlices(); ImportAndExport(); TimestampArrays(); DateArrays(); StringSlices<int32_t>(false); StringSlices<int32_t>(true); StringSlices<int64_t>(false); StringSlices<int64_t>(true); RejectedOwnership(); Streams(); ReplayEmptyLargeStream(); PrimitiveAndEmpty();
         AliasesAndChildMove(); MetadataAndNames(); FailedStreamImportAndClose(); AllocationRollback(); ErrorMapping();
-        CancelDuringForeignCall(); ThrowingReleaseIsContained(); PrivateSinkStorageDoesNotExport();
+        CancelDuringForeignCall(); CancelAfterForeignCallReturns(); ReleaseCallbackCancels(); ThrowingReleaseIsContained(); PrivateSinkStorageDoesNotExport();
         SortReleasesForeignInputOutsidePublication(); }
   catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }
