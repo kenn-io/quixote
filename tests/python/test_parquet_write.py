@@ -105,22 +105,25 @@ def test_compact_decimal_output(tmp_path, precision, scale, physical, maximum,
 @pytest.mark.parametrize("nullable", [False, True])
 def test_compact_decimal_rejects_invalid_values(tmp_path, precision, nullable):
     dtype = pa.decimal128(precision, 2)
-    path = tmp_path / "invalid.parquet"
     # Foreign C Data can describe values that do not fit its declared precision.
     with make_runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime) as session:
-        for value in (10 ** precision, -(10 ** precision), 1 << 96, -(1 << 96)):
+        for i, value in enumerate((10 ** precision, -(10 ** precision), 1 << 96, -(1 << 96))):
+            # A directory per value, so no file is deleted after a read. Windows can keep a
+            # just-read file locked briefly outside the engine.
+            case = tmp_path / str(i)
+            case.mkdir()
+            path = case / "invalid.parquet"
             data = value.to_bytes(16, "little", signed=True) + (123).to_bytes(16, "little", signed=True)
             invalid = pa.Array.from_buffers(dtype, 2, [None, pa.py_buffer(data)])
             schema = pa.schema([pa.field("amount", dtype, nullable=nullable)])
             with pytest.raises(ValueError, match="decimal value exceeds its precision"):
                 session.from_arrow(pa.Table.from_arrays([invalid], schema=schema)).sink_parquet(str(path))
-            assert not list(tmp_path.iterdir())
+            assert not list(case.iterdir())
             if nullable:
                 # The same poison under a null bit must neither fail nor narrow into a value.
                 safe = pa.Array.from_buffers(dtype, 2, [pa.py_buffer(b"\x02"), pa.py_buffer(data)])
                 session.from_arrow(pa.table({"amount": safe})).sink_parquet(str(path))
                 assert pq.read_table(path).to_pydict() == {"amount": [None, Decimal("1.23")]}
-                path.unlink()
         assert runtime.stats()["working_live_bytes"] == 0
         assert runtime.stats()["active_reserved_bytes"] == 0
 
