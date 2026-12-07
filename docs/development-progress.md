@@ -258,14 +258,49 @@ Still open at 64 cores:
   (`tests/tools/test_tpch_sql.py`) and was checked once at SF 1 on Linux x86-64.
   The only type difference is `SUM(int)`: `int64` instead of `decimal(38, 0)`
   (Q12).
-- **SF 100 SQL diagnostic baseline (`755d70a`, 64 pinned cores on dual EPYC
-  7763, 64 GiB query budget):** five queries (**Q05, Q08, Q09, Q18, Q21**)
-  exceeded the 64 GiB working-memory limit (#118; Q02 also exceeds 8 GiB), and
-  the remaining 17 completed in **148.5 s** total versus about 15 s for all 22
-  hand-written plans on the same host (#119). Earlier warm SF 1 medians on Linux
-  x86-64 (8 CPU threads) showed the same pattern: Q01 84 ms (hand-written
-  29 ms), Q03 183 ms (37 ms), Q07 860 ms (39 ms), Q18 869 ms (21 ms), Q19 860 ms
-  (32 ms). Published benchmarks still use the hand-written plans.
+- **SF 100 through SQL (`37ed0f7`, 64 threads on the 64 cores of one socket
+  of a dual EPYC 7763 host):** all 22 queries return the golden answers inside
+  the suite's 8 GiB query budget (#118). The largest peak working memory is
+  6.7 GiB (Q10); the next are Q13 2.7 GiB, Q15 2.5 GiB and Q09 1.8 GiB. By the
+  best of two rounds of best-of-3 warm runs, the 22 queries take **14.7 s
+  through SQL and 12.0 s hand-written** (#119). At `755d70a`, five queries
+  exceeded 64 GiB and the other 17 took 148.5 s. Each failure had one of
+  three causes, found by running these queries on the commits in between:
+
+  | Query | Before #136 | After #136 | After #139 | After #144 | `37ed0f7` |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | Q05 | over 64 GiB | 25.6 GiB, 4.3 s | 0.5 GiB, 0.76 s | | 0.5 GiB, 0.75 s |
+  | Q08 | over 64 GiB | 29.8 GiB, 30.8 s | 0.5 GiB, 0.89 s | | 0.5 GiB, 0.86 s |
+  | Q09 | over 64 GiB | 43.2 GiB, 36.5 s | 1.8 GiB, 1.22 s | | 1.8 GiB, 1.21 s |
+  | Q18 | over 64 GiB | 21.7 GiB, 13.2 s | 0.6 GiB, 0.51 s | | 0.6 GiB, 0.49 s |
+  | Q21 | over 64 GiB | 46.7 GiB, 23.4 s | 1.3 GiB, 3.51 s | | 1.3 GiB, 1.71 s |
+  | Q17 | 47.5 GiB, 20.8 s | 46.2 GiB, 18.4 s | 46.6 GiB, 19.1 s | 0.2 GiB, 0.99 s | 0.2 GiB, 0.95 s |
+  | Q20 | 16.5 GiB, 8.6 s | 16.2 GiB, 8.0 s | 16.5 GiB, 7.6 s | 0.3 GiB, 0.65 s | 0.3 GiB, 0.59 s |
+  | Q02 | 13.9 GiB, 4.0 s | 3.5 GiB, 1.06 s | 2.8 GiB, 0.63 s | 0.2 GiB, 0.24 s | 0.2 GiB, 0.19 s |
+
+  - **Joins carried every column of their inputs.** Whole-plan column pruning
+    (#136) brought Q05, Q08, Q09, Q18 and Q21 under 64 GiB and Q02 under
+    8 GiB.
+  - **Joins ran in the order of the `FROM` clause, with the larger input as
+    the build side.** Cost-based join order and build-side choice (#139)
+    brought those five under 8 GiB and made them 6 to 35 times faster.
+  - **A correlated aggregate grouped all of its inner table.** Q17 and Q20
+    each grouped all of `lineitem`, and Q02 all of `partsupp`; reading only
+    the keys the outer query asks for (#144) fixed all three.
+
+  Q21 then fell from 3.5 s to 1.7 s with the changes to joins that emit build
+  rows (#152) and to scan filters (#155). What is left at SF 100, SQL against
+  hand-written: Q10 2.24 s against 0.67 s (the per-row cost of a seven-key
+  `GROUP BY`, #148, which is also the 6.7 GiB), Q21 1.71 s against 1.04 s,
+  Q17 0.95 s against 0.61 s, Q18 0.49 s against 0.31 s, Q16 0.24 s against
+  0.17 s, Q19 0.60 s against 0.48 s and Q07 0.84 s against 0.69 s. Seven
+  queries are faster through SQL, Q04 (0.28 s against 0.53 s) and Q14 (0.48 s
+  against 0.69 s) most. These are diagnostic timings from a probe script, not
+  `benchmarks/tpch/suite.py` results; published benchmarks still use the
+  hand-written plans. Earlier warm SF 1 medians on Linux x86-64 (8 CPU
+  threads, `755d70a`) showed the same pattern as the SF 100 failures: Q01
+  84 ms (hand-written 29 ms), Q03 183 ms (37 ms), Q07 860 ms (39 ms), Q18
+  869 ms (21 ms), Q19 860 ms (32 ms).
 - **Correlated aggregates read only demanded keys:** a correlated scalar
   aggregate is decorrelated into a `GROUP BY` over the subquery's correlation
   keys. When the outer relation is estimated to have fewer rows than that
@@ -284,7 +319,7 @@ Still open at 64 cores:
   estimate keeps the old plan or adds one semi join; the outer relation is
   evaluated once and shared, which holds its rows in memory, or evaluated
   twice when a `LIMIT` without `ORDER BY` elsewhere in the query turns sharing
-  off and a second read must give the same rows; SF 100 is not remeasured.
+  off and a second read must give the same rows.
 - **A relation read twice is evaluated once when a second read could differ
   (#146):** one query can read the same relation twice: a CTE named twice, a
   self-join of a `Query` object, or a planner rewrite that reads the outer
@@ -399,7 +434,8 @@ Still open at 64 cores:
   where the hand-written plan reads it twice), Q18 68 ms against 50 ms, Q19
   83 ms against 63 ms and Q13 106 ms against 85 ms. The rest are within 1.2
   times. Q11, Q17, Q22 and Q18 are not diagnosed. These are diagnostic timings
-  on a busy host, not suite results; SF 100 is not remeasured.
+  on a busy host, not suite results. SF 100 is in the first item of this
+  section.
 - ADBC 1.1 driver: `Quixote::adbc` (static) and `libquixote_adbc` (exports only
   `AdbcDriverInit` and `QuixoteAdbcDriverInit`; links no Arrow, Python or Parquet
   shared library), bundled in the Python package as `quixote.adbc`. Checked by
