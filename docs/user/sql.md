@@ -118,12 +118,12 @@ when sort keys are not selected. Several core planner passes are not built yet:
 - **Limited cross-table predicate and subquery pushdown.** Complex `OR`
   predicates across tables do not split per scan yet, and correlated subqueries
   can materialize more intermediate rows than the hand-written plans.
-- **Large-scale SQL performance and memory.** On TPC-H SF 100 (64 cores,
-  128 GiB budget), all 22 queries pass in 201.41 s total with 52.4 GiB peak
-  working memory (Q17), compared with 12.52 s and 2.5 GiB peak for the 22
-  hand-written plans on the same machine. Six single-table and simple-join
-  queries already match hand-written plans within 1.1x to 1.6x, while
-  multi-join queries remain 5x to 45x slower without cost-based join
+- **Large-scale SQL performance and memory.** In a 64-core SF 100 diagnostic
+  snapshot (`eval.py --frontend sql`, 128 GiB budget), all 22 queries pass in
+  201.41 s total with 52.4 GiB peak working memory (Q17), compared with 12.52 s
+  and 2.5 GiB peak for the 22 hand-written plans. Six single-table and
+  simple-join queries already match hand-written plans within 1.1x to 1.6x,
+  while multi-join queries remain 5x to 45x slower without cost-based join
   reordering. See the full
   [hand-written plans vs. SQL table](benchmarks.md#hand-written-plans-vs-sql-sf-100-64-cores).
   Tracked in issues [#118](https://github.com/kenn-io/quixote/issues/118) and

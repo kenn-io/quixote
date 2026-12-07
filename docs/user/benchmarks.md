@@ -7,29 +7,31 @@ DuckDB reference result.
 
 Quixote has two rows in these results because it has two entry points. Its
 execution engine finishes all 22 SF 100 queries in 12.52 s (2.5 GiB peak
-memory) when you build the physical plan directly. Its SQL frontend passes all
-22 queries with verified answers too, but without cost-based join reordering yet
-it takes 201.41 s total and peaks at 52.4 GiB on the same machine.
+memory) when you build the physical plan directly. In a 64-core diagnostic
+snapshot, its SQL frontend passes all 22 queries with verified answers too,
+taking 201.41 s total and peaking at 52.4 GiB without cost-based join
+reordering yet.
 
 ## At a glance (SF 100, 64 cores)
 
-23 GiB of Zstd Parquet (`lineitem` has 600 million rows), pinned to 64 physical
-cores on one AMD EPYC 7763 socket (512 GiB server), warm page cache, median of
-3 runs. Every row passes all 22 queries verified against DuckDB reference
-answers.
+23 GiB of Zstd Parquet (`lineitem` has 600 million rows) on one 64-core AMD
+EPYC 7763 socket (512 GiB server), warm page cache, median of 3 runs. Every row
+passes all 22 queries verified against DuckDB reference answers.
 
 | Engine | Input | Total (22 queries) | Peak working mem |
 | --- | --- | ---: | ---: |
 | **Quixote** | Plans | **12.52 s** | 2.5 GiB |
 | **Polars 2.2.0** | Plans | 15.92 s | — |
 | **Acero 26.0** | Plans | 100.32 s | — |
-| **Quixote** | SQL | 201.41 s | 52.4 GiB |
+| **Quixote** | SQL (diagnostic) | 201.41 s | 52.4 GiB |
 | **DuckDB 2.0.1** | SQL | 30.15 s | — |
 | **DataFusion 55.0** | SQL | 52.11 s | — |
 
-Quixote plans ran with an 8 GiB per-query budget; Quixote SQL ran with a
-128 GiB budget; Polars, DuckDB, DataFusion, and Acero ran with their default
-memory settings on the 512 GiB server.
+The five scaling-suite rows come from quiet-machine `suite.py` runs with
+recorded CPU pinning and report hashes (Quixote plans used an 8 GiB per-query
+budget; Polars, DuckDB, DataFusion, and Acero used default server memory). The
+Quixote SQL row is a diagnostic `eval.py --frontend sql` snapshot run with a
+128 GiB budget while SQL optimizer work is still in flight.
 
 **Why hand-written plans and SQL are separate rows.** Hand-written plans
 ([Quixote](https://github.com/kenn-io/quixote/tree/main/benchmarks/tpch),
@@ -48,9 +50,11 @@ result.
 
 ## Hand-written plans vs. SQL (SF 100, 64 cores)
 
-Running Quixote's SQL frontend on the same 64 cores and Parquet files (with a
-128 GiB budget) passes all 22 queries and pinpoints exactly where the planner
-still needs work:
+A diagnostic `eval.py --frontend sql` run on the 64-core EPYC server with a
+128 GiB budget passes all 22 queries and pinpoints where the SQL planner still
+needs work (note: this SQL snapshot was captured directly from `eval.py`
+without a `suite.json` manifest, so treat the SQL column as diagnostic rather
+than a formal `suite.py` baseline):
 
 - **6 queries already match the execution engine (Q01, Q06, Q12, Q14, Q15, Q16).**
   Quixote SQL runs within 1.1x to 1.6x of the hand-written plans, uses 84 MiB
@@ -234,17 +238,20 @@ AVX2 (x86-64) or NEON (Apple Silicon) kernels at run time.
 | Linux workstation (8 threads) | AMD Ryzen Threadripper PRO 5995WX, 64 cores | 512 GiB | Ubuntu Linux |
 | Apple M4 laptop (8 threads) | Apple M4, 10 cores | 24 GiB | macOS |
 
-Every raw JSON result file and `suite.json` manifest is archived on the
+The published scaling sweeps (with full `suite.json` manifests, source
+revisions, dataset hashes, CPU placement, quiet-machine measurements, and
+report hashes) and the diagnostic SQL snapshot are archived on the
 [`benchmark-data` branch](https://github.com/kenn-io/quixote/tree/benchmark-data):
 
-- SF 100 Quixote plans (1–64 cores): `tpch/sf100-scaling/2026-12-06-6337f6b` (commit `6337f6b`)
-- SF 100 Quixote SQL (64 cores, 128 GiB budget): `tpch/sf100-scaling/2026-12-06-6337f6b-sql-128g` (commit `6337f6b`)
-- SF 100 Polars 2.2.0 plans (1–64 cores, same host and dataset hash): `tpch/sf100-scaling/2026-12-06-polars-2.2.0`
-- SF 100 DuckDB, Acero, and DataFusion baseline (1–64 cores, same host and dataset hash): `tpch/sf100-scaling/2026-12-05-755d70a`
+- SF 100 Quixote plans (`suite.py`, 1–64 cores): `tpch/sf100-scaling/2026-12-06-6337f6b` (commit `6337f6b`)
+- SF 100 Polars 2.2.0 plans (`suite.py`, 1–64 cores, same host and dataset hash): `tpch/sf100-scaling/2026-12-06-polars-2.2.0`
+- SF 100 DuckDB, Acero, and DataFusion baseline (`suite.py`, 1–64 cores, same host and dataset hash): `tpch/sf100-scaling/2026-12-05-755d70a`
+- SF 100 Quixote SQL diagnostic snapshot (`eval.py --frontend sql`, 64 cores, 128 GiB budget, raw report without a `suite.json` manifest): `tpch/sf100-scaling/2026-12-06-6337f6b-sql-128g`
 - 8-thread workstation and M4 runs: `tpch/sf100-8t` (commit `8c70ca9`)
 
-`scripts/render_benchmark_charts.py` regenerates the SVG charts directly from a
-checkout of that branch.
+`scripts/render_benchmark_charts.py` regenerates the scaling SVG charts from
+the `suite.py` directories on that branch (ignoring any directory without a
+verified `suite.json`).
 
 ## Run it yourself
 
@@ -265,6 +272,22 @@ it stopped.
 Start with `--scale 1` for a quick check (a few minutes). SF 10 needs about
 3 GiB of disk; SF 100 needs about 60 GiB while generating data. Pass
 `--threads 8` for a single thread count, or
-`--engines quixote,quixote-sql,duckdb` to compare hand-written plans, Quixote
-SQL, and DuckDB directly. On Linux, `numactl` pins runs to physical cores when
-installed; macOS leaves scheduling to the OS.
+`--engines quixote,quixote-sql,duckdb` at SF 1 or SF 10 to compare hand-written
+plans, Quixote SQL, and DuckDB directly.
+
+`run.py` keeps `suite.py`'s default 16 GiB runtime / 8 GiB per-query limits
+used for hand-written plans. At SF 100, Quixote SQL currently peaks at 52.4 GiB
+and needs a separate `suite.py` run with raised memory limits and a fresh
+`--out-dir` (resuming an existing `suite.py` directory rejects changed memory
+limits):
+
+```sh
+uv run --no-sync python benchmarks/tpch/suite.py \
+  --data-dir build/tpch-data/sf100 \
+  --out-dir build/tpch-results/sf100-sql \
+  --engines quixote-sql --threads 64 --runs 3 \
+  --memory-limit "128 GiB" --query-memory-limit "128 GiB"
+```
+
+On Linux, `numactl` pins runs to physical cores when installed; macOS leaves
+scheduling to the OS.
