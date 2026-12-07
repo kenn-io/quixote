@@ -1106,11 +1106,16 @@ void GroupState::Partition(std::size_t begin, std::size_t count, Buckets& bucket
   std::array<uint32_t, 256> text_hashes;
   std::bitset<256> known;
   const auto width = prefix ? prefix : key_count_;
-  // A prefix count can have hundreds of destinations. Size each touched
-  // bucket once from the mean occupancy before appending its first row.
+  // Size each touched bucket once from the mean occupancy before appending
+  // its first row. A bucket that grows step by step makes one budgeted
+  // allocation per step, in every context, for every destination. A prefix
+  // count can have hundreds of destinations and gets no margin.
   auto bucket_for = [&](uint32_t hash) -> auto& {
     auto& bucket = buckets[hash % buckets.size()];
-    if (prefix && bucket.empty()) bucket.reserve(size() / buckets.size());
+    if (bucket.empty()) {
+      const auto mean = size() / buckets.size();
+      bucket.reserve(prefix ? mean : mean + mean / 4);
+    }
     return bucket;
   };
   auto partition_hash = [&](std::span<const int64_t> keys, std::span<const uint8_t> presence) {

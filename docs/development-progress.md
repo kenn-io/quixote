@@ -146,12 +146,43 @@ number of destinations does not change, `c_name` fell from 372–403 ms to
 279–302 ms and the other queries above did not move. Peak working memory is
 unchanged within noise.
 
-Limitations: measured on Linux x86-64 only. Process CPU time rose by up to
-25% in some of the many-group queries, and voluntary context switches per run
-rose 2 to 3 times (from 2,000–4,500 to 6,000–12,000), because 32 contexts now
-merge and free where 8 and 1 did. The merge still costs about 1.3 µs for each
-partial group of Q10's seven keys (#148). Neither change applies to a `GROUP
-BY` that spilled to disk.
+**Correction, and the buckets sized once.** The paragraph above was wrong
+about the hand-written plans: a quieter host showed the hand-written Q10 6%
+slower after the wider merge (122 to 124 ms against 114 to 117 ms, three
+alternating rounds). Its two `GROUP BY`s merge 350,000 to 470,000 partial
+groups on one integer key, and their CPU time had doubled.
+
+Before the merge, each context sorts its group IDs into one bucket for each
+destination. The buckets grew one step at a time, so the number of budgeted
+allocations rose with contexts times destinations, and every allocation takes
+the budget's lock. With 32 destinations that step took 390 ms of CPU for
+470,000 groups, against 113 ms with 8. Each bucket is now sized once, from the
+mean occupancy plus a quarter, when its first row arrives: 11 to 51 ms with 32
+destinations.
+
+Same host under load averages of 50 to 66, alternating rounds:
+
+| Measure | Before #153 | After #153 | Buckets sized once |
+| --- | ---: | ---: | ---: |
+| Hand-written Q10, best of six rounds | 112 ms | 122 ms | 104 ms |
+| Its first `GROUP BY`, CPU | 305–324 ms | 534–750 ms | 292–400 ms |
+| Its second `GROUP BY`, CPU | 149–168 ms | 336–417 ms | 215–225 ms |
+| One merge of 470,000 groups, wall | 13–19 ms | 21 ms | 7–8 ms |
+| Q10 through SQL, best of six rounds | — | 197 ms | 181 ms |
+| `o_custkey, o_orderdate`, voluntary context switches | 4,100–4,500 | 9,600–10,800 | 2,900–3,300 |
+| `c_name`, 1.5M groups | 287–288 ms | 84–99 ms | 74–83 ms |
+
+The rise in context switches reported for the wider merge came from these
+allocations, not from the merge: with the buckets sized once the counts are
+back at or below their earlier level in all seven many-group queries, and
+process CPU time is lower than after #153 in 20 of 21 comparisons, by 5 to
+15% in most.
+
+Limitations: measured on Linux x86-64 only, on a busy host. The second
+`GROUP BY` of the hand-written Q10 still uses about 40% more CPU than before
+#153; the destination tables grow by doubling, and there are now 32 of them.
+The merge still costs about 1.3 µs for each partial group of Q10's seven keys
+(#148). None of this applies to a `GROUP BY` that spilled to disk.
 
 ### Parallel join builds and unordered scans
 
