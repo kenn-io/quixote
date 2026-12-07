@@ -310,7 +310,8 @@ def _verified_total(path: Path, suite: dict, publication: bool) -> tuple[dict, d
 
 
 def _load_single_scaling(directory: Path, publication: bool = True,
-                         exclude_engines: set[str] | None = None) -> dict:
+                         exclude_engines: set[str] | None = None,
+                         *, allow_all_excluded: bool = False) -> dict:
     """Validate and load one suite.py output directory."""
     excluded = exclude_engines or set()
     suite = json.loads((directory / "suite.json").read_text())
@@ -339,8 +340,6 @@ def _load_single_scaling(directory: Path, publication: bool = True,
             raise ValueError(f"{path}: bound to different CPUs than another engine at {threads} threads")
         totals.setdefault(engine, {})[threads] = seconds
         records.append(record)
-    if not totals:
-        raise ValueError(f"{directory}: no engine reports")
     # A missing report would leave a gap that the line draws straight across.
     present = {r["result"] for r in records}
     missing = sorted(
@@ -348,8 +347,19 @@ def _load_single_scaling(directory: Path, publication: bool = True,
         for r in suite.get("runs", [])
         if r.get("result") and r.get("engine") not in excluded and r["result"] not in present
     )
-    if missing:
-        raise ValueError(f"{directory}: suite.json records {', '.join(missing)}, which is missing")
+    if not allow_all_excluded:
+        if not totals:
+            raise ValueError(f"{directory}: no engine reports")
+        if missing:
+            raise ValueError(f"{directory}: suite.json records {', '.join(missing)}, which is missing")
+    else:
+        if missing:
+            raise ValueError(f"{directory}: suite.json records {', '.join(missing)}, which is missing")
+        has_excluded_runs = any(
+            r.get("result") and r.get("engine") in excluded for r in suite.get("runs", [])
+        )
+        if not totals and not has_excluded_runs:
+            raise ValueError(f"{directory}: no engine reports")
     return {"suite": suite, "totals": totals, "versions": versions, "commits": dict.fromkeys(totals, built),
             "records": records, "placements": placements}
 
@@ -415,7 +425,7 @@ def load_scaling(directory: Path, publication: bool = True,
 
     for bdir in baseline_dirs:
         baseline = _load_single_scaling(
-            bdir, publication=publication, exclude_engines=set(totals)
+            bdir, publication=publication, exclude_engines=set(totals), allow_all_excluded=True
         )
         _check_compatible_baseline(primary["suite"], baseline["suite"], directory, bdir)
         for engine, series in baseline["totals"].items():

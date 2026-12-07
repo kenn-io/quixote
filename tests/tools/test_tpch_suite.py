@@ -589,9 +589,31 @@ def test_load_scaling_rejects_incompatible_or_noisy_baseline(tmp_path: Path, mon
     with pytest.raises(ValueError, match="other processes used"):
         charts.load_scaling(primary, baseline_dir=noisy_competitor)
 
-    no_extra_engines = _scaling_dir(tmp_path, "quixote_only", "a" * 40, "Threadripper 5995WX", [("quixote", 8, 30.0)])
+    empty_baseline = _scaling_dir(tmp_path, "empty_baseline", "a" * 40, "Threadripper 5995WX", [])
     with pytest.raises(ValueError, match="no engine reports"):
-        charts.load_scaling(primary, baseline_dir=no_extra_engines)
+        charts.load_scaling(primary, baseline_dir=empty_baseline)
+
+    # A valid baseline whose only engines are already supplied still checks compatibility
+    # and succeeds without overriding primary or earlier baseline results.
+    redundant = _scaling_dir(tmp_path, "quixote_only", "a" * 40, "Threadripper 5995WX", [("quixote", 8, 30.0)])
+    kept = charts.load_scaling(primary, baseline_dir=redundant)
+    assert kept["totals"] == {"quixote": {8: 20.0}}
+
+    redundant_wrong_cpu = _scaling_dir(tmp_path, "quixote_wrong_cpu", "a" * 40, "EPYC 7763", [("quixote", 8, 30.0)])
+    with pytest.raises(ValueError, match="host.cpu_model"):
+        charts.load_scaling(primary, baseline_dir=redundant_wrong_cpu)
+
+    # Multi-baseline overlay tolerates an overlapping baseline and keeps the first source per engine.
+    duck = _scaling_dir(tmp_path, "duck_first", "c" * 40, "Threadripper 5995WX", [("duckdb", 8, 28.0)])
+    duck_dup = _scaling_dir(tmp_path, "duck_dup", "d" * 40, "Threadripper 5995WX", [("duckdb", 8, 99.0)])
+    merged = charts.load_scaling(primary, baseline_dir=[duck, duck_dup])
+    assert merged["totals"] == {"quixote": {8: 20.0}, "duckdb": {8: 28.0}}
+
+    # A missing non-excluded report in a baseline is still rejected.
+    missing_comp = _scaling_dir(tmp_path, "missing_comp", "a" * 40, "Threadripper 5995WX", [("duckdb", 8, 30.0)])
+    (missing_comp / "duckdb-8t.json").unlink()
+    with pytest.raises(ValueError, match="records duckdb-8t.json, which is missing"):
+        charts.load_scaling(primary, baseline_dir=missing_comp)
 
     monkeypatch.setattr(sys, "argv", ["render_benchmark_charts.py", "--baseline-dir", str(wrong_cpu)])
     with pytest.raises(SystemExit) as exc:
