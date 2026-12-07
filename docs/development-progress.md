@@ -328,8 +328,13 @@ Still open at 64 cores:
   filtered by a 7.3M-key `IN` subquery on `orders` in 98 to 115 ms instead of
   126 to 130 ms, and Q21 through SQL fell from 248–251 ms to 216–225 ms.
   Builds of 2M and 1.5M keys gained 3 to 8 ms; smaller builds, process CPU
-  time and voluntary context switches did not change. Limitations: measured on
-  Linux x86-64 only; a join that spilled is not affected.
+  time and voluntary context switches did not change. On a quiet host (dual
+  64-core EPYC 7763, 32 threads pinned to 32 cores of one socket, three
+  alternating rounds) Q21 through SQL fell from 223–225 ms to 196–197 ms and
+  the 15M-key join from 130–135 ms to 56–59 ms, with the other 21 SQL queries
+  and the hand-written plans unchanged; the 7.3M-key `IN` query showed no
+  clear change there (159–177 ms against 159–182 ms). Limitations: measured
+  on Linux x86-64 only; a join that spilled is not affected.
 - **Remaining SQL gaps at SF 10 (`ccfb050`, load averages of 25 to 28, best
   of two best-of-3 rounds, SQL against hand-written):** all 22 queries take
   1,885 ms through SQL and 1,616 ms hand-written; before the outer-join and
