@@ -620,6 +620,32 @@ def test_outer_residual_across_output_batches(how):
     assert result["v_right"].to_pylist() == [size - 1] + [None] * len(unmatched_left) + list(range(size - 1))
 
 
+@pytest.mark.parametrize("how", ["right", "full"])
+@pytest.mark.parametrize("residual", [False, True])
+def test_outer_join_matches_recorded_by_many_contexts(how, residual):
+    import random
+
+    # Probe ranges on different contexts match neighbouring build rows, so the
+    # contexts record matches in the same words of the matched set at once.
+    size = 400_000
+    keys = [k for k in range(size) if k % 3]
+    random.Random(7).shuffle(keys)
+    probe = pa.table({"k": keys, "u": [int(k % 5 != 0) for k in keys]})
+    build = pa.table({"id": range(size), "v": [1] * size})
+    kept = [k for k in keys if k % 5] if residual else keys
+    with make_runtime(cpu_threads=8) as runtime, qe.Session(runtime) as session:
+        joined = session.from_arrow(probe).join(
+            session.from_arrow(build), how=how, left_on="k", right_on="id",
+            filter=qe.col("u") == qe.col("v") if residual else None)
+        result = pa.table(joined.select("k", "id").collect())
+    pairs = list(zip(result["k"].to_pylist(), result["id"].to_pylist()))
+    assert sorted(k for k, i in pairs if k == i) == sorted(kept)
+    assert sorted(i for k, i in pairs if k is None) == sorted(set(range(size)) - set(kept))
+    unmatched_probe = sorted(set(keys) - set(kept)) if how == "full" else []
+    assert sorted(k for k, i in pairs if i is None) == unmatched_probe
+    assert len(pairs) == size + len(unmatched_probe)
+
+
 def test_full_join_keeps_probe_rows_outside_parquet_build_range(tmp_path):
     import os
     import pyarrow.parquet as pq

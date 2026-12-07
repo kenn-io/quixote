@@ -2716,12 +2716,6 @@ class JoinState {
       if (local.left && (local.pending || local.lane == local.count)) {
         if (local.pending) {
           auto* parked = ordered ? &Window(local.ordinal) : nullptr;
-          // Publication is serialized, and the residual has already selected the pairs.
-          auto mark = [&] {
-            if (matched_build_.empty()) return;
-            for (const auto pair : local.result)
-              if (pair.right != missing) matched_build_.Set(pair.right);
-          };
           if (!ordered || (local.ordinal == publish_ && parked->next == parked->batches.size())) {
             bool full;
             {
@@ -2731,7 +2725,6 @@ class JoinState {
                 output.BlockProducer();
               } else {
                 ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
-                mark();
                 output.CountOutput(local.pending->num_rows());
                 output.PushBatch(std::move(*local.pending));
                 output.Notify();
@@ -2741,7 +2734,6 @@ class JoinState {
           } else if (parked_rows_ < locals_.size() * uint64_t{kPairs}) {
             // An earlier range has yet to publish. Keep this batch for its
             // turn so the context can go on probing.
-            mark();
             parked_rows_ += local.pending->num_rows();
             parked->batches.emplace_back(std::move(*local.pending));
           } else {
@@ -2974,6 +2966,15 @@ class JoinState {
     }
   }
 
+  // Each context records the build rows its own range matched, outside
+  // mutex_, so the others go on probing. The unmatched rows are read only
+  // after every range has published under mutex_.
+  void MarkMatched(std::span<const Pair> pairs) {
+    if (matched_build_.empty()) return;
+    for (const auto pair : pairs)
+      if (pair.right != missing) matched_build_.Set(pair.right);
+  }
+
   void ExpandUnfiltered(ProbeContext& p) {
     if (LeftOnly(plan_.type)) return ProbeMembership(p);
     if (RightOnly(plan_.type)) return ProbeRightMembership(p);
@@ -2997,7 +2998,9 @@ class JoinState {
       ++p.lane;
       if (p.lane < p.probed) p.next = p.lookup.groups[p.lane % kLookup];
     }
-    if (!p.result.empty()) p.pending = store_->Gather(budget_, *resource_, plan_.schema, *p.left, p.result);
+    if (p.result.empty()) return;
+    MarkMatched(p.result);
+    p.pending = store_->Gather(budget_, *resource_, plan_.schema, *p.left, p.result);
   }
 
   void Expand(ProbeContext& p) {
@@ -3054,7 +3057,9 @@ class JoinState {
         p.result.push_back({row, missing});
       p.matched = false;
     }
-    if (!p.result.empty()) p.pending = store_->Gather(budget_, *resource_, plan_.schema, *p.left, p.result);
+    if (p.result.empty()) return;
+    MarkMatched(p.result);
+    p.pending = store_->Gather(budget_, *resource_, plan_.schema, *p.left, p.result);
   }
 
   std::shared_ptr<BudgetResource> resource_;

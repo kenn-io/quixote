@@ -228,11 +228,31 @@ Still open at 64 cores:
   `1 + 10`-style constants, and a syntactic check treated any arithmetic as
   able to fail, which disabled `OR` filter extraction; the check now runs on
   the bound, constant-folded expression. The other 21 plans are unchanged.
-- **Remaining SQL gaps at SF 10 (same runs, SQL against hand-written):** Q17
-  1,517 ms against 83 ms and 4.9 GiB peak working memory against 0.07 GiB
-  (the correlated `avg` groups all of `lineitem`), Q20 610 ms against 95 ms
-  and 2.0 GiB (same cause), Q10 440 ms against 143 ms, Q13 190 ms against
-  94 ms, Q21 334 ms against 162 ms and Q02 114 ms against 48 ms. The rest are
+- **Right and full outer joins probe on every context (#149):** a join that
+  keeps the unmatched rows of its build side records which build rows matched.
+  Each probe context recorded its matches while holding the join's lock, so
+  the other contexts waited: at 32 threads the query kept about 6 cores busy
+  where the same inner join kept about 23. Each context now records its
+  matches before taking the lock; the matched set was already atomic. A SQL
+  `LEFT JOIN` is affected whenever the planner builds on the preserved table,
+  as in Q13. At SF 10 (`313227d` plus this change; shared 128-CPU Linux host
+  under load averages of 25 to 35, 32 threads, 6.4 GiB query budget, two
+  alternating rounds of best-of-5 warm runs) `customer LEFT JOIN orders`
+  counted in 36 to 38 ms instead of 105 to 114 ms (inner join 34 ms), the same
+  join carrying a string column in 70 to 75 ms instead of 127 to 140 ms, as a
+  `FULL JOIN` in 71 ms instead of 126 to 140 ms, with a residual condition in
+  156 ms instead of 214 to 221 ms, and a right join of `lineitem` to a 15M-row
+  `orders` build in 380 to 418 ms instead of 674 to 686 ms. Q13 through SQL
+  fell from 152 to 161 ms to 106 to 108 ms (hand-written 79 to 82 ms); the
+  other 21 SQL plans and all 22 hand-written plans are within run-to-run
+  noise. At 1 and 4 threads there is no measurable difference. Limitations:
+  measured on Linux x86-64 only; the unmatched build rows are still emitted by
+  one context after the probe (5 to 6 ms for 1.5M build rows); a join that
+  spilled still records matches under its lock.
+- **Remaining SQL gaps at SF 10 (same runs, best of two best-of-3 rounds, SQL
+  against hand-written):** Q10 384 ms against 109 ms (multi-key `GROUP BY`,
+  #148), Q21 274 ms against 134 ms, Q17 108 ms against 66 ms, Q22 33 ms against
+  18 ms, Q11 28 ms against 17 ms and Q13 106 ms against 79 ms. The rest are
   within 1.3 times. These are diagnostic timings on a busy host, not suite
   results; SF 100 is not remeasured.
 - ADBC 1.1 driver: `Quixote::adbc` (static) and `libquixote_adbc` (exports only

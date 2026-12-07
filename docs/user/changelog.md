@@ -10,6 +10,11 @@ published to PyPI.
 
 ## Unreleased
 
+- Right and full outer joins, and a SQL `LEFT JOIN` that the planner runs with
+  the preserved table as the hash-build side, now probe on all worker threads.
+  Before, each thread recorded its matched rows while holding the join's lock.
+  At SF 10 with 32 threads such joins run 1.4 to 3 times faster, and TPC-H Q13
+  through SQL about 1.4 times faster.
 - Fixed wrong results when one query reads the same relation twice and that
   relation has a `LIMIT`, a window function, `any_value` or a floating-point
   aggregate. A CTE with `LIMIT` that was joined to itself could return rows
