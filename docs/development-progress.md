@@ -178,7 +178,30 @@ back at or below their earlier level in all seven many-group queries, and
 process CPU time is lower than after #153 in 20 of 21 comparisons, by 5 to
 15% in most.
 
-Limitations: measured on Linux x86-64 only, on a busy host. The second
+A quiet host confirms it and shows the smaller regressions that the busy one
+hid (dual 64-core EPYC 7763, 32 threads pinned to 32 cores of one socket,
+range over three alternating rounds of best-of-5 warm runs):
+
+| Query | Before #153 | After #153 | Buckets sized once |
+| --- | ---: | ---: | ---: |
+| Hand-written Q10 | 117–121 ms | 125–127 ms | 108–112 ms |
+| Q11 through SQL | 31–33 ms | 34–35 ms | 29–30 ms |
+| Q15 through SQL | 93–95 ms | 96–98 ms | 85 ms |
+| Hand-written Q15 | 88–90 ms | 90–93 ms | 80–82 ms |
+| Hand-written Q03 | 77–78 ms | 79–80 ms | 75–76 ms |
+| Hand-written Q21 | 145–146 ms | 149–150 ms | 141–142 ms |
+| Q10 through SQL | 428–434 ms | 195 ms | 182–183 ms |
+| All 22 through SQL, sum of best | 2,314 ms | 1,959 ms | 1,920 ms |
+| All 22 hand-written, sum of best | 1,666 ms | 1,684 ms | 1,641 ms |
+
+So #153 had made the hand-written total about 1% slower, through queries
+whose merges are a few hundred thousand groups; with the buckets sized once
+it is 1.5% faster than before #153. No query, SQL or hand-written, is more
+than 2% slower than before #153 by its best round. Voluntary context switches
+in the eight queries with 10,000 groups or more are 1,900 to 3,900 per run,
+against 4,900 to 10,300 after #153 and 2,000 to 4,400 before it.
+
+Limitations: measured on Linux x86-64 only. The second
 `GROUP BY` of the hand-written Q10 still uses about 40% more CPU than before
 #153; the destination tables grow by doubling, and there are now 32 of them.
 The merge still costs about 1.3 µs for each partial group of Q10's seven keys
