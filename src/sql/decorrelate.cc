@@ -6,6 +6,7 @@
 #include "sql/join_order.h"
 #include "expression.h"
 #include "query.h"
+#include "shared_subplan.h"
 #include "quixote/error.h"
 #include <algorithm>
 #include <cmath>
@@ -2257,6 +2258,23 @@ bool IsInnerCorrelated(PlannerState& st, const QueryAst& sub, const std::vector<
   return SelectReferencesOuter(sel, outer_cols, cached_from->columns);
 }
 
+// A stream source can be read once. The engine evaluates a repeated subplan once only
+// when it can share the result, which a streaming LIMIT anywhere in the query turns
+// off, so a relation that reads a stream must appear in the plan once.
+bool ReadsStreamSource(const Query& query) {
+  std::unordered_set<const detail::QueryData*> seen;
+  std::vector<const detail::QueryData*> pending{&detail::QueryAccess::Data(query)};
+  while (!pending.empty()) {
+    const auto* node = pending.back();
+    pending.pop_back();
+    if (!seen.insert(node).second) continue;
+    if (node->input->source) return true;
+    if (node->left) pending.push_back(node->left.get());
+    if (node->right) pending.push_back(node->right.get());
+  }
+  return false;
+}
+
 // The distinct correlation keys the outer relation has, under fresh names.
 Query DemandedOuterKeys(PlannerState& st, const Relation& rel, const std::vector<std::string>& outer_key_names,
                         std::vector<std::string>& demand_names) {
@@ -2407,7 +2425,8 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     // has is never read. When the outer relation has fewer rows than the subquery has
     // groups, aggregate only the rows with a demanded key (TPC-H Q17 would otherwise
     // average the quantity of every part to answer for the few parts of one brand).
-    if (!st.inferred_params && EstimateCardinality(rel.query) < EstimateCardinality(grouped_inner)) {
+    if (!st.inferred_params && !ReadsStreamSource(rel.query) &&
+        EstimateCardinality(rel.query) < EstimateCardinality(grouped_inner)) {
       std::vector<std::string> demand_names;
       Query demanded = DemandedOuterKeys(st, rel, outer_key_names, demand_names);
       grouped_inner = inner.query.Join(demanded, inner_key_names, demand_names, JoinType::LeftSemi)

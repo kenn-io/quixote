@@ -308,7 +308,9 @@ a top-level conjunct) fail cleanly with `ErrorCode::NotImplemented`.
      the grouped RHS has groups, `LeftSemi` join the inner rows to the outer
      relation's distinct correlation keys before grouping. A group no outer
      row asks for is never read, so the result is unchanged; an error in the
-     aggregate argument of such a row is no longer raised.
+     aggregate argument of such a row is no longer raised. The rewrite reads
+     the outer relation twice, so it is skipped when that relation reads a
+     one-shot stream source.
 9. **Correlated non-aggregate scalar `(SELECT expr ... WHERE corr_eqs)`**:
    - Require exactly 1 output column.
    - Restrict inner to **demanded** outer correlation keys first via `LeftSemi`

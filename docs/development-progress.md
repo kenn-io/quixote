@@ -175,10 +175,16 @@ Still open at 64 cores:
   rounds in alternating order) Q17 fell from 1,445 ms and 4.9 GiB peak working
   memory to 154 ms and 0.06 GiB (hand-written 95 ms), Q20 from 596 ms and
   2.0 GiB to 120 ms and 0.13 GiB (108 ms), and Q02 from 101 ms and 0.32 GiB to
-  56 ms and 0.08 GiB (50 ms). The other 19 plans are unchanged. Limitations:
-  the rule depends on row estimates, so a wrong estimate keeps the old plan or
-  adds one semi join; the outer relation is evaluated once and shared, which
-  holds its rows in memory; SF 100 is not remeasured.
+  56 ms and 0.08 GiB (50 ms). The other 19 plans are unchanged. A diagnostic
+  query outside TPC-H, each `part` row compared with its parts' average
+  `lineitem` price, ran in the same time as before when the outer query kept
+  98% of the parts (about 1.3 s) and in 0.6 s, 0.12 s and 0.08 s when it kept
+  50%, 10% and 2%. Limitations: the rule depends on row estimates, so a wrong
+  estimate keeps the old plan or adds one semi join; the outer relation is
+  evaluated once and shared, which holds its rows in memory, or evaluated
+  twice when a `LIMIT` without `ORDER BY` turns sharing off; an outer relation
+  that reads a one-shot Arrow stream keeps the old plan, because a stream
+  cannot be read twice; SF 100 is not remeasured.
 - **Recent planner and SQL improvements (`d4ea564`..`09f0c11`, #125, #127, #128, #112):**
   - Constant folding (`TryFoldConstant`) evaluates pure constant scalar
     expressions during binding while preserving deferred runtime errors, and

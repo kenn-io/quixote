@@ -178,6 +178,16 @@ struct ListingSource : BatchSource {
   static inline bool released = false;
 };
 
+// A stream source: it yields its batch once and cannot be read again.
+struct OneBatchSource : BatchSource {
+  explicit OneBatchSource(Batch b) : s(b.schema()), batch(std::move(b)) {}
+  const Schema& schema() const override { return s; }
+  std::optional<Batch> Next() override { return std::exchange(batch, std::nullopt); }
+  void RequestCancel() noexcept override {}
+  Schema s;
+  std::optional<Batch> batch;
+};
+
 void FailedRegistrationTests() {
   auto rt = MakeTestRuntime({1, 1, 16 << 20});
   Session s(rt, 4 << 20);
@@ -2314,6 +2324,15 @@ void CorrelatedAggregateDemandTests() {
   // Key 7 sums to 5 on four rows, key 9 to 1 on four rows.
   CHECK(IntValues(rev_tbl, 1) == (std::vector<std::optional<int64_t>>{24}));
   CHECK(rev_groups <= 5);
+
+  // A stream source can be read once, so an outer relation that reads one is not read
+  // again to find its keys. The LIMIT bounds its size below the subquery's group count.
+  Schema once_schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, true, {}}}, {}};
+  s.RegisterQuery("agg_once", s.FromSource(std::make_shared<OneBatchSource>(
+                                  FixtureBatch(once_schema, {{7, 9, 1000}, {2, 3, 1}}))));
+  auto once = s.Sql("SELECT o.v FROM (SELECT * FROM agg_once LIMIT 5) o "
+                    "WHERE o.v < (SELECT avg(b.v) FROM agg_big b WHERE b.k = o.k) ORDER BY o.v").Collect();
+  CHECK(IntValues(once, 0) == (std::vector<std::optional<int64_t>>{2}));
 }
 
 }  // namespace
