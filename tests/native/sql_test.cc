@@ -1944,6 +1944,23 @@ void JoinOrderingAndBuildFlipTests() {
       (void)s.Sql("SELECT th_c.k FROM th_c, th_d_match d" + unfoldable).Collect();
     }, ErrorCode::Invalid);
 
+    // concat_ws fails for a row whose result passes 2 GiB, so an OR arm that uses it is
+    // not turned into a filter on cw_a or or_b: every row of both reaches the join.
+    std::vector<std::optional<int64_t>> ck;
+    std::vector<std::optional<std::string>> cs;
+    for (int64_t i = 1; i <= 50; ++i) {
+      ck.push_back(i);
+      cs.push_back("s" + std::to_string(i));
+    }
+    s.RegisterTable("cw_a", IntUtf8Table("k", "s", ck, cs));
+    auto [cw_tbl, cw_prof] = run_profiled(s.Sql(
+        "SELECT cw_a.k, or_b.z FROM cw_a, or_b WHERE "
+        "(cw_a.k = or_b.k AND concat_ws('-', cw_a.s, 'x') = 's3-x' AND or_b.z = 3) OR "
+        "(cw_a.k = or_b.k AND concat_ws('-', cw_a.s, 'x') = 's5-x' AND or_b.z = 5) "
+        "ORDER BY cw_a.k, or_b.z"));
+    CHECK(IntValues(cw_tbl, 0) == (std::vector<std::optional<int64_t>>{3, 3, 5, 5}));
+    CHECK(max_join_build_rows(cw_prof) >= 50);
+
     // Throwing OR arm (integer % throws on zero):
     // 1. Must NOT extract onto leaf th_a and fail prematurely on unmatched key k=1.
     s.RegisterTable("th_a", TwoIntTable("k", "z", {1, 2}, {0, 1}));

@@ -179,8 +179,8 @@ bool IsNonThrowingScanExpr(const BoundExpr& e) {
       return IsNonThrowingScanExpr(*e.left) && (!e.right || IsNonThrowingScanExpr(*e.right));
     case Op::Between:
       return IsNonThrowingScanExpr(*e.left) && IsNonThrowingScanExpr(*e.right) && IsNonThrowingScanExpr(*e.otherwise);
+    // ConcatWs is absent, like Concat: a row whose result passes the offset width fails.
     case Op::InExprs:
-    case Op::ConcatWs:
       return IsNonThrowingScanExpr(*e.left) &&
              std::ranges::all_of(e.fields, [](const auto& f) { return IsNonThrowingScanExpr(*f); });
     case Op::SimpleCase:
