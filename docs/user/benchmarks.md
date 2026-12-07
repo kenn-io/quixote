@@ -8,9 +8,11 @@ DuckDB reference result.
 Quixote has two rows in these results because it has two entry points. Its
 execution engine finishes all 22 SF 100 queries in 12.52 s (2.5 GiB peak
 memory) when you build the physical plan directly. In a 64-core diagnostic
-snapshot, its SQL frontend passes all 22 queries with verified answers too,
-taking 201.41 s total and peaking at 52.4 GiB without cost-based join
-reordering yet.
+snapshot at commit `6337f6b` (before the cost-based join ordering and subquery
+passes in [#139](https://github.com/kenn-io/quixote/pull/139),
+[#143](https://github.com/kenn-io/quixote/pull/143), and
+[#144](https://github.com/kenn-io/quixote/pull/144) landed), its SQL frontend
+passed all 22 queries in 201.41 s total with 52.4 GiB peak memory.
 
 ## At a glance (SF 100, 64 cores)
 
@@ -50,20 +52,24 @@ result.
 
 ## Hand-written plans vs. SQL (SF 100, 64 cores)
 
-A diagnostic `eval.py --frontend sql` run on the 64-core EPYC server with a
-128 GiB budget passes all 22 queries and pinpoints where the SQL planner still
-needs work (note: this SQL snapshot was captured directly from `eval.py`
-without a `suite.json` manifest, so treat the SQL column as diagnostic rather
-than a formal `suite.py` baseline):
+A diagnostic `eval.py --frontend sql` run at commit `6337f6b` on the 64-core
+EPYC server with a 128 GiB budget passes all 22 queries and illustrates the
+baseline before the cost-based join ordering and subquery passes in
+[#139](https://github.com/kenn-io/quixote/pull/139),
+[#143](https://github.com/kenn-io/quixote/pull/143), and
+[#144](https://github.com/kenn-io/quixote/pull/144) landed (note: this SQL
+snapshot was captured directly from `eval.py` without a `suite.json` manifest,
+so treat the SQL column as a pre-optimizer diagnostic baseline; we will publish
+a fresh `suite.py` SQL sweep once the remaining SQL optimizer PRs land):
 
-- **6 queries already match the execution engine (Q01, Q06, Q12, Q14, Q15, Q16).**
-  Quixote SQL runs within 1.1x to 1.6x of the hand-written plans, uses 84 MiB
-  to 2.4 GiB of memory, and beats DuckDB on all six.
-- **16 multi-join, subquery, and complex-`OR` queries are 5x to 45x slower.**
-  Because joins still execute in `FROM` order without cost-based join
-  reordering, large tables end up on the hash-table build side: Q08, Q09, Q17,
-  and Q21 take 20 s to 35 s and 30 GiB to 52.4 GiB peak working memory, while
-  the hand-written plans finish each in 0.6 s to 1.2 s under 1.5 GiB.
+- **6 queries already matched the execution engine (Q01, Q06, Q12, Q14, Q15, Q16).**
+  Quixote SQL ran within 1.1x to 1.6x of the hand-written plans, used 84 MiB
+  to 2.4 GiB of memory, and beat DuckDB on all six.
+- **16 multi-join, subquery, and complex-`OR` queries were 5x to 45x slower at `6337f6b`.**
+  Before cost-based join ordering landed, joins ran in `FROM` order and built
+  hash tables on large inputs: Q08, Q09, Q17, and Q21 took 20 s to 35 s and
+  30 GiB to 52.4 GiB peak working memory, while the hand-written plans finished
+  each in 0.6 s to 1.2 s under 1.5 GiB.
 
 - **Against Polars 2.2.0 on hand-written plans:** Quixote leads on 13 of 22
   queries (most notably Q01 at 0.57 s vs. 1.92 s and Q18 at 0.33 s vs. 1.72 s),
@@ -249,9 +255,10 @@ report hashes) and the diagnostic SQL snapshot are archived on the
 - SF 100 Quixote SQL diagnostic snapshot (`eval.py --frontend sql`, 64 cores, 128 GiB budget, raw report without a `suite.json` manifest): `tpch/sf100-scaling/2026-12-06-6337f6b-sql-128g`
 - 8-thread workstation and M4 runs: `tpch/sf100-8t` (commit `8c70ca9`)
 
-`scripts/render_benchmark_charts.py` regenerates the scaling SVG charts from
-the `suite.py` directories on that branch (ignoring any directory without a
-verified `suite.json`).
+`scripts/render_benchmark_charts.py` regenerates the five-engine scaling SVG
+charts from a checkout of `benchmark-data` (for example with `--scaling-dir
+build/benchmark-data/tpch/sf100-scaling/2026-12-06-6337f6b` and repeatable
+`--baseline-dir` flags for `2026-12-06-polars-2.2.0` and `2026-12-05-755d70a`).
 
 ## Run it yourself
 

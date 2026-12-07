@@ -25,10 +25,11 @@ The open question is how far that process can go. You can help answer it by
 pointing your own coding agent at one of the
 [open problems](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready)
 and spending your tokens on it. The largest gap right now is the SQL planner.
-The SQL frontend gets every TPC-H answer right and prunes unused columns across
-joins, but it still lacks cost-based join reordering and cross-table predicate
-pushdown, so on 64 cores at SF 100 it takes 201.41 s (52.4 GiB peak) vs.
-12.52 s (2.5 GiB peak) for the 22 hand-written plans.
+The SQL frontend gets every TPC-H answer right and now has whole-plan column
+pruning, cost-based join ordering, and `OR`/subquery pushdown passes landing,
+though broader optimizer tuning is still underway (a pre-optimizer 64-core
+SF 100 diagnostic snapshot at `6337f6b` took 201.41 s / 52.4 GiB peak vs.
+12.52 s / 2.5 GiB peak for the 22 hand-written plans).
 [CONTRIBUTING.md](CONTRIBUTING.md) explains how to get started.
 
 ## Execution benchmarks (hand-written plans)
@@ -39,10 +40,10 @@ DataFusion take unmodified SQL and must parse it, estimate cardinalities, choose
 join orders and build sides, and place filters themselves. Hand-coding the plan
 bypasses one of the hardest parts of a query engine and gives Quixote a large
 advantage. Quixote's own SQL frontend passes all 22 SF 100 queries on 64 cores,
-but without cost-based join reordering yet it takes 201.41 s (52.4 GiB peak) vs.
-12.52 s (2.5 GiB peak) for these hand-written plans. Treat this as a test of
-the execution operators and Parquet reader once a good plan is known, not a
-head-to-head comparison of SQL engines.
+and in a pre-optimizer diagnostic snapshot at `6337f6b` took 201.41 s
+(52.4 GiB peak) vs. 12.52 s (2.5 GiB peak) for these hand-written plans. Treat
+this as a test of the execution operators and Parquet reader once a good plan
+is known, not a head-to-head comparison of SQL engines.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://quixote.sh/assets/tpch-sf100-scaling-dark.svg">
@@ -107,8 +108,7 @@ and the C++20 SDK.
 - **Runs SQL and speaks ADBC.** Call `session.sql()` or `session.execute()` for
   PostgreSQL-style queries, views, in-memory tables and `COPY ... TO` Parquet,
   or connect from external tools through the bundled ADBC 1.1 driver. The SQL
-  frontend is correctness-first and its optimizer is still early (no cost-based
-  join reordering yet); see
+  optimizer is under active development; see
   [SQL planner limits](https://quixote.sh/sql/#current-planner-limits).
 - **Runs the usual query operations.** Filters, computed columns, every join
   type, grouped aggregates, window functions, set operations, sorting and

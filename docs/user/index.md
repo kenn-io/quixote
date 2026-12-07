@@ -27,7 +27,8 @@ SQL or by chaining methods such as <code>filter</code>, <code>join</code> and
 23 GiB of Parquet across 1 to 64 pinned physical cores on one AMD EPYC 7763
 socket. Quixote, Polars, and Acero run hand-written plans (fixing join order,
 build sides, and projections), while DuckDB and DataFusion plan unmodified SQL
-themselves. Quixote's own SQL frontend passes all 22 SF 100 queries on 64 cores
+themselves. In a 64-core SF 100 diagnostic snapshot at <code>6337f6b</code>
+(before recent SQL optimizer PRs), Quixote's SQL frontend passed all 22 queries
 in 201.41 s (52.4 GiB peak) vs. 12.52 s (2.5 GiB peak) hand-written.
 <a href="benchmarks/#hand-written-plans-vs-sql-sf-100-64-cores">Compare hand-written plans vs. SQL per query</a>.
 </p>
@@ -82,8 +83,8 @@ filter rules out. The writer supports Zstd, Snappy, LZ4 and Gzip.
 **Runs SQL and speaks ADBC.** Write PostgreSQL-style queries, views, in-memory
 tables and `COPY ... TO` Parquet with the [SQL frontend](sql.md), or connect
 from external tools through the bundled [ADBC 1.1 driver](adbc.md). The SQL
-optimizer is still early (correctness-first, without cost-based join reordering
-yet; see [current planner limits](sql.md#current-planner-limits)).
+optimizer is still actively being built out (see
+[current planner limits](sql.md#current-planner-limits)).
 
 **Runs the usual query operations.** Filters, computed columns, every join type,
 grouped aggregates, window functions, set operations, sorting and top-K. The
@@ -105,8 +106,7 @@ agent at an open problem. See [Contribute with your agent](contribute.md).
 ## Status
 
 Quixote is an alpha release, `0.2.0`. The Python, C++ and SQL interfaces will
-change, and the SQL query planner still lacks core optimizations such as
-cost-based join reordering (see
+change, and the SQL query optimizer is still maturing (see
 [SQL planner limits](sql.md#current-planner-limits)). It runs on a single
 machine.
 
