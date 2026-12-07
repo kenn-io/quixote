@@ -389,6 +389,27 @@ Still open at 64 cores:
   and the hand-written plans unchanged; the 7.3M-key `IN` query showed no
   clear change there (159–177 ms against 159–182 ms). Limitations: measured
   on Linux x86-64 only; a join that spilled is not affected.
+- **A decimal group key of at most 18 digits is grouped by its value
+  (#148):** every `Decimal128` key was treated as a wide value: each row's 16
+  bytes were interned through the context's string pool, at the cost of a
+  string key. A decimal of at most 18 digits fits the lookup's 64-bit lane,
+  so it now takes the integer path; wider decimals are unchanged. On a quiet
+  host (dual 64-core EPYC 7763, SF 10, 32 threads pinned to 32 cores of one
+  socket, `37ed0f7` plus this change) `customer JOIN orders` grouped by
+  `c_custkey, c_acctbal` (15M rows, 1M groups) fell from 831 ms to 282 ms,
+  from 1,385 ns to 442 ns of CPU per row, and from 2.9 GiB to 1.4 GiB of peak
+  working memory; the same query grouped by two integers takes 256 ms. Q10,
+  where `c_acctbal` is one of six wide keys, fell from 183–184 ms to
+  171–174 ms through SQL, and at SF 100 with 64 threads from about 2.25 s to
+  about 2.10 s and from 6.7 GiB to 5.0 GiB. The other 21 SQL queries and the
+  hand-written plans did not move by more than 3%, except the hand-written
+  Q02 and Q16, which vary by 15 to 20% between rounds on both builds and
+  group by no decimal.
+  Limitations: measured on Linux x86-64 only. Q10 at SF 100 has two modes on
+  the unchanged build, about 2.25 s in most runs and about 1.8 s in some;
+  with this change every run was near 2.1 s, so the best unchanged run is
+  still faster. The cause of the two modes is not known. String keys, which
+  are five of Q10's six wide keys, are unchanged.
 - **Remaining SQL gaps at SF 10 (`ccfb050`, load averages of 25 to 28, best
   of two best-of-3 rounds, SQL against hand-written):** all 22 queries take
   1,885 ms through SQL and 1,616 ms hand-written; before the outer-join and

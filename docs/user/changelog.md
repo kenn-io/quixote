@@ -10,6 +10,9 @@ published to PyPI.
 
 ## Unreleased
 
+- `GROUP BY` on a decimal column of at most 18 digits is about three times
+  faster and uses about half the memory. Such a key is now grouped by its
+  value like an integer; before, it was handled like a string.
 - Fixed a cancelled query that could leave an imported Arrow stream unreleased
   until its `Query` object was destroyed. It happened when the cancel arrived
   just after the stream's `get_next` callback returned.

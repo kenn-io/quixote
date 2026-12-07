@@ -12,7 +12,8 @@ template <class Fn>
 void VisitGroupKey(GroupState& groups, KernelScratch& scratch, const BoundExpr& expr,
                    std::span<const Column> batch, uint64_t begin, uint64_t count,
                    Selection selection, Fn fn) {
-  if (!InternedGroupKey(expr.type) && !expr.type.is_floating()) {
+  const bool decimal = expr.type.id() == TypeId::Decimal128;
+  if (!InternedGroupKey(expr.type) && !expr.type.is_floating() && !decimal) {
     VisitExpression(scratch, expr, batch, begin, count, selection, fn);
     return;
   }
@@ -20,11 +21,16 @@ void VisitGroupKey(GroupState& groups, KernelScratch& scratch, const BoundExpr& 
   const auto v = Evaluate(scratch, expr, batch, begin, count, selection);
   if (AnyErrors(v, {}, count, selection, false))
     throw EngineError(ErrorCode::Invalid, "group key overflow");
+  const bool interned = InternedGroupKey(expr.type);
   fn([&](uint64_t row) -> int64_t {
     if (expr.type.has_byte_offsets()) return groups.strings.Intern(*ReadString(v, row));
-    if (expr.type.id() == TypeId::Decimal128) {
+    if (decimal) {
       const Int128 value = ReadLane(v, row);
-      return groups.strings.Intern({reinterpret_cast<const char*>(&value), sizeof(value)});
+      if (interned) return groups.strings.Intern({reinterpret_cast<const char*>(&value), sizeof(value)});
+      // Two values that differ only above 64 bits must not share a group.
+      const auto lane = static_cast<int64_t>(value);
+      if (lane != value) throw EngineError(ErrorCode::Invalid, "group key overflow");
+      return lane;
     }
     const auto lane = ReadLane(v, row);
     return expr.type == Type::Float32 ? FloatKey(Float32Value(lane)) : FloatKey(FloatValue(lane, expr.type));
@@ -245,10 +251,13 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
     }
     OutputColumn output(budget, plan.schema.fields[c], count);
     if (plan.keys[c]->type.id() == TypeId::Decimal128) {
+      const bool interned = InternedGroupKey(plan.keys[c]->type);
       Write(output, plan.keys[c]->type, count, [](auto r) { return r; },
           [&](auto r) {
+            const auto key = groups.Key(begin + r)[c];
+            if (!interned) return Int128{key};
             Int128 value;
-            const auto bytes = groups.strings.Get(groups.Key(begin + r)[c]);
+            const auto bytes = groups.strings.Get(key);
             std::memcpy(&value, bytes.data(), sizeof(value));
             return value;
           }, [&](auto r) { return groups.Valid(begin + r)[c] != 0; });

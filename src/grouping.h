@@ -45,9 +45,10 @@ inline uint64_t HashGroupKey(uint64_t previous, int64_t value, bool valid) {
 #endif
 
 // The lookup table stores one 64-bit lane per key. Wider values use local
-// dictionary IDs, translated by value when contexts merge or spill.
+// dictionary IDs, translated by value when contexts merge or spill. A decimal
+// of at most 18 digits fits the lane and is its own key.
 inline bool InternedGroupKey(Type type) {
-  return type.has_byte_offsets() || type.id() == TypeId::Decimal128;
+  return type.has_byte_offsets() || (type.id() == TypeId::Decimal128 && type.precision() > 18);
 }
 
 struct GroupScratch {

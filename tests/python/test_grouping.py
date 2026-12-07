@@ -385,6 +385,67 @@ def test_parallel_merge_with_more_contexts_than_eight():
         assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
 
 
+@pytest.mark.parametrize("threads", [1, 8])
+@pytest.mark.parametrize("precision", [9, 15, 18, 19, 38])
+@pytest.mark.parametrize("storage", ["arrow", "parquet"])
+def test_decimal_group_keys_at_their_bounds(tmp_path, threads, precision, storage):
+    from decimal import Decimal, localcontext
+
+    if storage == "parquet" and not os.environ.get("QUIXOTE_TEST_PARQUET"):
+        pytest.skip("requires Parquet")
+    # A decimal that fits 64 bits is grouped by value; a wider one keeps its
+    # 128 bits. Both must tell apart the largest values, their negatives and
+    # NULL, in one context and across a merge.
+    cents = 10 ** precision - 1
+    with localcontext() as exact:
+        exact.prec = 50
+        values = [Decimal(c).scaleb(-2) if c is not None else None
+                  for c in (cents, -cents, cents - 1, 0, -1, None, 12345)]
+    n = 70_000
+    keys = pa.array([values[i % len(values)] for i in range(n)], pa.decimal128(precision, 2))
+    table = pa.table({"k": keys, "other": [i % 3 for i in range(n)], "v": [1] * n})
+    expected = Counter()
+    for i in range(n):
+        expected[(values[i % len(values)], i % 3)] += 1
+    with make_runtime(cpu_threads=threads) as runtime, qe.Session(runtime) as session:
+        if storage == "parquet":
+            path = tmp_path / "keys.parquet"
+            pq.write_table(table, path, row_group_size=8192, store_decimal_as_integer=True)
+
+        def source():
+            if storage == "parquet":
+                return session.scan_parquet(path)
+            return session.from_arrow(pa.Table.from_batches(table.to_batches(max_chunksize=4096)))
+
+        single = pa.table(source().group_by("k").agg(qe.col("v").sum().alias("n")).collect(max_contexts=threads))
+        assert single.schema.field("k").type == pa.decimal128(precision, 2)
+        assert rows(single) == Counter({(k, sum(c for (key, _), c in expected.items() if key == k)): 1 for k in values})
+        pair = pa.table(source().group_by("k", "other").agg(qe.col("v").sum().alias("n")).collect(max_contexts=threads))
+        assert rows(pair) == Counter({(k, o, c): 1 for (k, o), c in expected.items()})
+        assert runtime.stats()["working_live_bytes"] == 0
+
+
+@pytest.mark.parametrize("precision", [15, 18, 19])
+def test_decimal_group_keys_spill_and_merge(spill_path, precision):
+    from decimal import Decimal, localcontext
+
+    # Enough distinct decimal keys that the groups leave memory and come back.
+    n = 120_001
+    cents = 10 ** precision - 1
+    with localcontext() as exact:
+        exact.prec = 50
+        keys = [None if i == 0 else Decimal(cents - i if i % 2 else -cents + i).scaleb(-2) for i in range(n)]
+    batches = [pa.record_batch({"k": pa.array(keys, pa.decimal128(precision, 2)), "v": [amount] * n})
+               for amount in (3, 4)]
+    with qe.Runtime(cpu_threads=4, spill_directory=spill_path) as runtime, qe.Session(runtime) as session:
+        query = session.from_arrow(pa.Table.from_batches(batches)).group_by("k").agg(
+            qe.col("v").sum().alias("total"), qe.count_rows().alias("n"))
+        result = pa.table(query.collect(max_contexts=4, memory_limit="6 MiB"))
+        assert runtime.stats()["total_spilled_bytes"] > 0
+        assert runtime.stats()["working_live_bytes"] == 0
+    assert rows(result) == Counter((key, 7, 2) for key in keys)
+
+
 def test_parallel_numeric_merge_combines_partial_sums():
     from decimal import Decimal
 
