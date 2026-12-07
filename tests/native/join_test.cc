@@ -654,17 +654,19 @@ void RightSemiAndRightAntiTests() {
     auto semi_res = rsemi.Collect({.profile = true});
     CHECK(Values(semi_res, 0) == (std::vector<Cell>{1, 1, 2, 1}));
     CHECK(Values(semi_res, 1) == (std::vector<Cell>{10, 11, 20, 15}));
-    CHECK(semi_res.profile());
-    const auto semi_op = std::ranges::find(semi_res.profile()->operators, "HashJoin", &OperatorProfile::name);
-    CHECK(semi_op != semi_res.profile()->operators.end() && semi_op->detail == "right_semi");
+    const auto semi_profile = semi_res.profile();
+    CHECK(semi_profile);
+    const auto semi_op = std::ranges::find(semi_profile->operators, "HashJoin", &OperatorProfile::name);
+    CHECK(semi_op != semi_profile->operators.end() && semi_op->detail == "right_semi");
 
     // RightAnti preserves build order and keeps unmatched right rows including NULL keys.
     auto anti_res = ranti.Collect({.profile = true});
     CHECK(Values(anti_res, 0) == (std::vector<Cell>{{}, 3, 5}));
     CHECK(Values(anti_res, 1) == (std::vector<Cell>{12, 13, 50}));
-    CHECK(anti_res.profile());
-    const auto anti_op = std::ranges::find(anti_res.profile()->operators, "HashJoin", &OperatorProfile::name);
-    CHECK(anti_op != anti_res.profile()->operators.end() && anti_op->detail == "right_anti");
+    const auto anti_profile = anti_res.profile();
+    CHECK(anti_profile);
+    const auto anti_op = std::ranges::find(anti_profile->operators, "HashJoin", &OperatorProfile::name);
+    CHECK(anti_op != anti_profile->operators.end() && anti_op->detail == "right_anti");
 
     // PruneJoinInput on RightSemi/RightAnti (output column index 1 < left_schema width 3).
     CHECK(Values(rsemi.Select({Col("v")}).Collect(), 0) == (std::vector<Cell>{10, 11, 20, 15}));
