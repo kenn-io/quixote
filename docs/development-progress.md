@@ -446,6 +446,32 @@ Still open at 64 cores:
   same `GROUP BY` CPU, and a few earlier ones about 1.8 s; no run with the
   change was that fast, and the cause of those fast runs is not known.
   String keys, which are five of Q10's six wide keys, are unchanged.
+- **An interned group key keeps its hash (#148):** a CPU sample of
+  `customer JOIN orders` grouped by `c_custkey` and four string columns
+  (15M rows, 1M groups, 16 threads) put 67% of the query's CPU in the
+  string pool's `Intern`. The pool is a `std::unordered_map` with a custom
+  hash, so libstdc++ does not cache hash codes in its nodes: finding where a
+  bucket ends hashed the next stored key's bytes, growing the map hashed
+  every key again, and one new key was hashed three times (the caller's
+  cache, the find and the insert). A merge and its partitioning hashed each
+  source key once more. The pool now stores each key's hash beside it and
+  takes the caller's hash, and a merge or partition reads the stored hash.
+  On a quiet host (dual 64-core EPYC 7763, SF 10, 32 threads pinned to 32
+  cores of one socket, `3ced8bb` plus this change, best of two alternating
+  rounds) the query above fell from 3,708 ms to 3,345 ms and its `GROUP BY`
+  from 79.4 s to 69.7 s of CPU; one string key (`c_name`) from 875 ms to
+  830 ms; `orders` by `o_clerk` (10K groups) from 72 ms to 66 ms; `part` by
+  `p_name, p_brand` (2M groups) from 98 ms to 88 ms; Q10 through SQL from
+  174 ms to 164 ms in both rounds. Group-bys on integer keys and the other
+  21 SQL queries showed no clear change: `orders` by `o_custkey,
+  o_orderdate` took 215–242 ms before and 227–240 ms after over five rounds.
+  Limitations: measured on Linux x86-64 only. The sample after the change
+  shows the same share of CPU in `Intern`, now as cache misses on map nodes
+  (each lookup loads a bucket, a node and often a second node); a 5 to 10%
+  gain is what removing the hashing was worth. libc++ caches hash codes in
+  its nodes, so there only the repeated hashing of the looked-up key and of
+  merged keys is saved. The MSVC library was not examined, and neither was
+  measured.
 - **Remaining SQL gaps at SF 10 (`ccfb050`, load averages of 25 to 28, best
   of two best-of-3 rounds, SQL against hand-written):** all 22 queries take
   1,885 ms through SQL and 1,616 ms hand-written; before the outer-join and

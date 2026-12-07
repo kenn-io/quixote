@@ -10,6 +10,9 @@ published to PyPI.
 
 ## Unreleased
 
+- `GROUP BY` on string keys is 5 to 10% faster with many groups. Each distinct
+  key's hash is now computed once and kept; before, it was computed again
+  whenever the key was looked up, compared or merged.
 - `GROUP BY` on a decimal column of at most 18 digits is about three times
   faster and uses about half the memory. Such a key is now grouped by its
   value like an integer; before, it was handled like a string.

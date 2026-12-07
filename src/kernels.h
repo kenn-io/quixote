@@ -12,27 +12,48 @@
 namespace quixote::detail {
 // Invocation-local views never escape this context-owned, budgeted scratch.
 // Slots form a stack: a parent reclaims its children's slots after evaluation.
-// Map nodes keep the reverse index's views stable across insertions.
+// Map nodes keep the reverse index's pointers stable across insertions.
+// Each key keeps its hash. The map then walks a bucket and grows without
+// hashing stored bytes again, and a merge or partition reuses the hash.
 class StringPool {
+  struct Key {
+    std::pmr::string text;
+    size_t hash;
+  };
+  struct Probe {
+    std::string_view text;
+    size_t hash;
+  };
   struct Hash {
     using is_transparent = void;
-    size_t operator()(std::string_view text) const noexcept { return HashText(text); }
+    size_t operator()(const Key& key) const noexcept { return key.hash; }
+    size_t operator()(const Probe& probe) const noexcept { return probe.hash; }
+  };
+  struct Equal {
+    using is_transparent = void;
+    bool operator()(const Key& a, const Key& b) const noexcept { return a.hash == b.hash && a.text == b.text; }
+    bool operator()(const Probe& a, const Key& b) const noexcept { return a.hash == b.hash && a.text == b.text; }
+    bool operator()(const Key& a, const Probe& b) const noexcept { return a.hash == b.hash && a.text == b.text; }
   };
  public:
   StringPool(std::pmr::memory_resource* key_storage, std::pmr::memory_resource* resource)
       : ids_(key_storage), strings_(resource) {}
-  int64_t Intern(std::string_view text) {
-    auto found = ids_.find(text);
+  int64_t Intern(std::string_view text) { return Intern(text, HashText(text)); }
+  // `hash` is HashText(text), already computed by the caller.
+  int64_t Intern(std::string_view text, size_t hash) {
+    auto found = ids_.find(Probe{text, hash});
     if (found != ids_.end()) return found->second;
     auto id = strings_.size();
-    auto entry = ids_.emplace(std::pmr::string(text, ids_.get_allocator().resource()), id).first;
-    strings_.push_back(entry->first);
+    auto entry = ids_.emplace(Key{std::pmr::string(text, ids_.get_allocator().resource()), hash}, id).first;
+    strings_.push_back(&entry->first);
     return id;
   }
-  std::string_view Get(size_t id) const { return strings_[id]; }
+  int64_t Intern(const StringPool& other, size_t id) { return Intern(other.Get(id), other.HashOf(id)); }
+  std::string_view Get(size_t id) const { return strings_[id]->text; }
+  size_t HashOf(size_t id) const { return strings_[id]->hash; }
  private:
-  std::pmr::unordered_map<std::pmr::string, int64_t, Hash, std::equal_to<>> ids_;
-  std::pmr::vector<std::string_view> strings_;
+  std::pmr::unordered_map<Key, int64_t, Hash, Equal> ids_;
+  std::pmr::vector<const Key*> strings_;
 };
 struct Moments { double mean, m2; };
 // A nonempty string or statistical accumulator indexes its own arena in sum.

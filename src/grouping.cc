@@ -9,7 +9,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <bitset>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -393,7 +392,7 @@ int64_t GroupState::InternKey(std::string_view text) {
       if (cached == text) return entry.id - 1;
     }
   }
-  const auto id = strings.Intern(text);
+  const auto id = strings.Intern(text, hash);
   if (id >= 16 && size_t(id) >= intern_cache_.size() / 2 && intern_cache_.size() < 131072)
     intern_cache_.resize(std::max<size_t>(64, intern_cache_.size() * 2));
   if (!intern_cache_.empty() && id < UINT32_MAX && text.size() <= UINT32_MAX) {
@@ -678,10 +677,10 @@ bool GroupState::PackDistinct(const GroupState& source, std::span<const uint32_t
         if (lane != mask) {
           if (lane < translated.size()) {
             auto& dest = translated[lane];
-            if (dest < 0) dest = strings.Intern(source.strings.Get(lane));
+            if (dest < 0) dest = strings.Intern(source.strings, lane);
             lane = dest;
           } else {
-            lane = strings.Intern(source.strings.Get(lane));
+            lane = strings.Intern(source.strings, lane);
           }
           if (lane >= mask) return false;
         }
@@ -1103,8 +1102,6 @@ void GroupState::AddDecimals(size_t aggregate, const Vector& v, std::span<const 
 void GroupState::Partition(std::size_t begin, std::size_t count, Buckets& buckets, size_t prefix) const {
   const bool strings_in_key = std::ranges::any_of(plan.keys,
       [](const auto& key) { return InternedGroupKey(key->type); });
-  std::array<uint32_t, 256> text_hashes;
-  std::bitset<256> known;
   const auto width = prefix ? prefix : key_count_;
   // Size each touched bucket once from the mean occupancy before appending
   // its first row. A bucket that grows step by step makes one budgeted
@@ -1125,14 +1122,7 @@ void GroupState::Partition(std::size_t begin, std::size_t count, Buckets& bucket
       const bool valid = presence[c];
       uint32_t part;
       if (!InternedGroupKey(plan.keys[c]->type) || !valid) part = HashNumericGroupKey(key, valid);
-      else if (uint64_t(key) < known.size() && known[key]) part = text_hashes[key];
-      else {
-        part = static_cast<uint32_t>(HashText(strings.Get(key)));
-        if (uint64_t(key) < known.size()) {
-          text_hashes[key] = part;
-          known.set(key);
-        }
-      }
+      else part = static_cast<uint32_t>(strings.HashOf(key));
       hash ^= part + 0x9e3779b9u + (hash << 6) + (hash >> 2);
     }
     return hash;
@@ -1218,10 +1208,10 @@ void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t c
     for (size_t c = 0; c < key_count_; ++c) {
       if (valid[c] && InternedGroupKey(plan.keys[c]->type)) {
         const auto local = static_cast<size_t>(key[c]);
-        if (local >= translated.size()) key[c] = strings.Intern(other.strings.Get(local));
+        if (local >= translated.size()) key[c] = strings.Intern(other.strings, local);
         else {
           auto& mapped = translated[local];
-          if (mapped < 0) mapped = strings.Intern(other.strings.Get(local));
+          if (mapped < 0) mapped = strings.Intern(other.strings, local);
           key[c] = mapped;
         }
       }
