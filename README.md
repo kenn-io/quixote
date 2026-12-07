@@ -47,22 +47,22 @@ head-to-head comparison of SQL engines.
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://quixote.sh/assets/tpch-sf100-scaling-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="https://quixote.sh/assets/tpch-sf100-scaling-light.svg">
-  <img alt="TPC-H SF 100 total time from 1 to 64 cores: Quixote and Arrow Acero (hand-written plans) vs DuckDB 2.0.1 and DataFusion 55.0.0 (SQL) on AMD EPYC 7763" src="https://quixote.sh/assets/tpch-sf100-scaling-light.svg" width="760">
+  <img alt="TPC-H SF 100 total time from 1 to 64 cores: Quixote, Polars 2.2.0 and Arrow Acero (hand-written plans) vs DuckDB 2.0.1 and DataFusion 55.0.0 (SQL) on AMD EPYC 7763" src="https://quixote.sh/assets/tpch-sf100-scaling-light.svg" width="760">
 </picture>
 
 Total median time for all 22 TPC-H queries at SF 100 (23 GiB of Zstd Parquet),
 pinned to 1 through 64 physical cores on one AMD EPYC 7763 socket, with every
 answer checked against reference results (`other_cpu <= 0.24%`).
 
-| Cores | Quixote (plans) | DuckDB 2.0.1 (SQL) | Acero 26.0.0 (plans) | DataFusion 55.0.0 (SQL) |
-| ---: | ---: | ---: | ---: | ---: |
-| 64 | 12.52 s | 30.15 s | 100.32 s | 52.11 s |
-| 32 | 16.78 s | 37.69 s | 106.18 s | 57.26 s |
-| 16 | 28.57 s | 58.30 s | 131.85 s | 91.49 s |
-| 8 | 50.35 s | 98.98 s | 189.47 s | 160.86 s |
-| 4 | 97.80 s | 179.84 s | 300.14 s | 283.60 s |
-| 2 | 192.31 s | 343.63 s | 535.96 s | timed out (90 min) |
-| 1 | 382.69 s | 648.16 s | 1,015.55 s | not run |
+| Cores | Quixote (plans) | Polars 2.2.0 (plans) | DuckDB 2.0.1 (SQL) | DataFusion 55.0 (SQL) | Acero 26.0 (plans) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 12.52 s | 15.92 s | 30.15 s | 52.11 s | 100.32 s |
+| 32 | 16.78 s | 22.83 s | 37.69 s | 57.26 s | 106.18 s |
+| 16 | 28.57 s | 41.58 s | 58.30 s | 91.49 s | 131.85 s |
+| 8 | 50.35 s | 78.21 s | 98.98 s | 160.86 s | 189.47 s |
+| 4 | 97.80 s | 147.45 s | 179.84 s | 283.60 s | 300.14 s |
+| 2 | 192.31 s | 282.10 s | 343.63 s | timed out (90 min) | 535.96 s |
+| 1 | 382.69 s | 543.98 s | 648.16 s | not run | 1,015.55 s |
 
 The [benchmarks page](https://quixote.sh/benchmarks/) includes the per-query
 [hand-written plans vs. SQL comparison](https://quixote.sh/benchmarks/#hand-written-plans-vs-sql-sf-100-64-cores),
