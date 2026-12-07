@@ -2384,19 +2384,31 @@ void CorrelatedAggregateDemandTests() {
     CHECK(groups <= 3);
   }
 
+  // The profile lists an operator once for each time it runs.
+  auto limit_runs = [](const Query& q) {
+    auto stream = q.Stream({.profile = true});
+    std::vector<Batch> batches;
+    while (auto b = stream.Next()) batches.push_back(std::move(*b));
+    const auto profile = stream.profile();
+    size_t limits = 0;
+    for (const auto& op : profile->operators) limits += op.name == "Limit";
+    return std::pair{Table::FromBatches(q.schema(), std::move(batches)), limits};
+  };
   // A CTE named twice is one relation: its LIMIT runs once, so both sides hold the same keys.
-  auto cte = s.Sql("WITH x AS (SELECT k FROM agg_big WHERE k IS NOT NULL GROUP BY k LIMIT 50) "
-                   "SELECT count(*) FROM x a JOIN x b ON a.k = b.k").Stream({.profile = true});
-  std::vector<Batch> cte_batches;
-  while (auto b = cte.Next()) cte_batches.push_back(std::move(*b));
-  CHECK(IntValues(Table::FromBatches(cte.schema(), std::move(cte_batches)), 0) ==
-        (std::vector<std::optional<int64_t>>{50}));
-  CHECK(std::ranges::count_if(cte.profile()->operators, [](const auto& op) { return op.name == "Limit"; }) == 1);
+  auto [cte_tbl, cte_limits] = limit_runs(s.Sql(
+      "WITH x AS (SELECT k FROM agg_big WHERE k IS NOT NULL GROUP BY k LIMIT 50) "
+      "SELECT count(*) FROM x a JOIN x b ON a.k = b.k"));
+  CHECK(IntValues(cte_tbl, 0) == (std::vector<std::optional<int64_t>>{50}));
+  CHECK(cte_limits == 1);
 
-  // A subquery without an aggregate also reads the outer relation twice.
-  auto scalar = s.Sql("SELECT (SELECT b.v FROM agg_out b WHERE b.v = o.k) FROM "
-                      "(SELECT k FROM agg_keys GROUP BY k HAVING k < 9 LIMIT 5) o").Collect();
-  CHECK(IntValues(scalar, 0) == (std::vector<std::optional<int64_t>>{std::nullopt}));
+  // A subquery without an aggregate also reads the outer relation twice: once for its keys
+  // and once for the join. Keys 7 and 9 have a row in agg_keys; 1000 and NULL have none.
+  auto [scalar_tbl, scalar_limits] = limit_runs(s.Sql(
+      "SELECT o.k, (SELECT b.g FROM agg_keys b WHERE b.v = o.k - 6) FROM "
+      "(SELECT k FROM agg_out GROUP BY k LIMIT 5) o ORDER BY o.k"));
+  CHECK(IntValues(scalar_tbl, 0) == (std::vector<std::optional<int64_t>>{7, 9, 1000, std::nullopt}));
+  CHECK(IntValues(scalar_tbl, 1) == (std::vector<std::optional<int64_t>>{0, 2, std::nullopt, std::nullopt}));
+  CHECK(scalar_limits == 1);
 
   // A stream source can be read once. It serves both reads of the outer relation, and a
   // statement that names the stream table twice.

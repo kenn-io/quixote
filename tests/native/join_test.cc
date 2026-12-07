@@ -234,7 +234,8 @@ void RepeatedSubplanEvaluatedOnce(size_t threads) {
     uint64_t rows = 0;
     while (auto next = stream.Next()) rows += next->num_rows();
     size_t count = 0;
-    for (const auto& op : stream.profile()->operators) count += op.name == name && op.rows_in == rows_in;
+    const auto profile = stream.profile();
+    for (const auto& op : profile->operators) count += op.name == name && op.rows_in == rows_in;
     return rows == expected && count == 1;
   };
   const auto grouped = table.GroupBy({Col("k")}, {CountRows().Alias("n")});
