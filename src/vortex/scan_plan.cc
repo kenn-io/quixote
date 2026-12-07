@@ -127,32 +127,21 @@ class State final : public ScanState {
         c.output.clear();
         return {ScanStatus::Ready, {}, rows, ordinal};
       }
-      Fetch fetched;
-      {
-        std::lock_guard lock(c.mutex);
-        if (c.pending && !c.fetched) return {ScanStatus::Waiting, {}, 0};
-        if (c.pending) {
-          fetched = std::move(*c.fetched);
-          c.fetched.reset();
-          c.pending = false;
-        }
-      }
-      if (fetched.batch) {
+      // Vortex decodes on the thread that calls it, so read here on the CPU
+      // context rather than on an I/O worker. Vortex reads the file on its
+      // own blocking threads.
+      auto batch = Read(c);
+      if (batch) {
         // Copy into budget-charged storage and release Vortex's buffers now.
-        c.held = OwnSharedBuffers(budget_, resource_.get(), std::move(*fetched.batch), true);
+        c.held = OwnSharedBuffers(budget_, resource_.get(), std::move(*batch), true);
         c.held_position = 0;
         continue;
       }
-      if (fetched.eof) {
-        if (c.delivered != granule_rows)
-          throw EngineError(ErrorCode::Internal, "Vortex returned " + std::to_string(c.delivered) + " of " +
-              std::to_string(granule_rows) + " rows from " + Quoted(files_->sources[c.granule->file].path()));
-        c.reader.reset();
-        c.granule.reset();
-        continue;
-      }
-      StartRead(query, index, c);
-      return {ScanStatus::Waiting, {}, 0};
+      if (c.delivered != granule_rows)
+        throw EngineError(ErrorCode::Internal, "Vortex returned " + std::to_string(c.delivered) + " of " +
+            std::to_string(granule_rows) + " rows from " + Quoted(files_->sources[c.granule->file].path()));
+      c.reader.reset();
+      c.granule.reset();
     }
   }
 
@@ -165,20 +154,13 @@ class State final : public ScanState {
   }
 
  private:
-  struct Fetch {
-    std::optional<Batch> batch;
-    bool eof = false;
-  };
   struct Context {
     std::optional<Granule> granule;
     uint64_t delivered = 0;  // Rows of this granule already returned.
-    std::optional<RangeReader> reader;  // Used only inside this context's I/O body.
+    std::optional<RangeReader> reader;
     std::optional<Batch> held;
     uint64_t held_position = 0;
     std::vector<Column> filter, output;
-    std::mutex mutex;
-    bool pending = false;  // A read was accepted and its result not yet consumed.
-    std::optional<Fetch> fetched;
   };
 
   uint64_t Ordinal(const Context& c) const {
@@ -204,52 +186,39 @@ class State final : public ScanState {
             rows, ordinal};
   }
 
-  void StartRead(QueryState& query, std::size_t index, Context& c) {
-    {
-      std::lock_guard lock(c.mutex);
-      c.pending = true;
-    }
-    // A failure propagates to the runtime, which keeps the first error and
-    // never resumes this context.
-    query.StartIO(index, [this, &query, &c] {
-      if (query.IsTerminal()) return;
-      Fetch result;
-      if (!c.reader) {
-        const auto& granule = *c.granule;
-        if (granule.positions) {
-          const uint64_t base = files_->base[granule.file];
-          const auto global =
-              std::span<const uint64_t>(*granule.positions).subspan(granule.pos_offset, granule.pos_count);
-          if (base == 0) {
-            c.reader.emplace(*files_->session, files_->sources[granule.file], read_names_,
-                             granule.begin, granule.end, global);
-          } else {
-            std::pmr::vector<uint64_t> local(resource_.get());
-            local.reserve(global.size());
-            for (const uint64_t pos : global) local.push_back(pos - base);
-            c.reader.emplace(*files_->session, files_->sources[granule.file], read_names_,
-                             granule.begin, granule.end, std::span<const uint64_t>(local));
-          }
-        } else {
+  std::optional<Batch> Read(Context& c) {
+    if (!c.reader) {
+      const auto& granule = *c.granule;
+      if (granule.positions) {
+        const uint64_t base = files_->base[granule.file];
+        const auto global =
+            std::span<const uint64_t>(*granule.positions).subspan(granule.pos_offset, granule.pos_count);
+        if (base == 0) {
           c.reader.emplace(*files_->session, files_->sources[granule.file], read_names_,
-                           granule.begin, granule.end);
+                           granule.begin, granule.end, global);
+        } else {
+          std::pmr::vector<uint64_t> local(resource_.get());
+          local.reserve(global.size());
+          for (const uint64_t pos : global) local.push_back(pos - base);
+          c.reader.emplace(*files_->session, files_->sources[granule.file], read_names_,
+                           granule.begin, granule.end, std::span<const uint64_t>(local));
         }
+      } else {
+        c.reader.emplace(*files_->session, files_->sources[granule.file], read_names_,
+                         granule.begin, granule.end);
       }
-      // Conversion storage is not charged to the budget; read the settled
-      // remaining balance under the ledger mutex so concurrent overdraw claims
-      // cannot expose a wrapped uint64_t.
-      uint64_t available = 0;
-      {
-        auto& state = *budget_->state();
-        std::lock_guard lock(state.ledger->mutex);
-        BudgetState::Exact exact(state);
-        available = state.remaining.load(std::memory_order_relaxed);
-      }
-      result.batch = c.reader->Next(available);
-      result.eof = !result.batch;
-      std::lock_guard lock(c.mutex);
-      c.fetched = std::move(result);
-    });
+    }
+    // Conversion storage is not charged to the budget; read the settled
+    // remaining balance under the ledger mutex so concurrent overdraw claims
+    // cannot expose a wrapped uint64_t.
+    uint64_t available = 0;
+    {
+      auto& state = *budget_->state();
+      std::lock_guard lock(state.ledger->mutex);
+      BudgetState::Exact exact(state);
+      available = state.remaining.load(std::memory_order_relaxed);
+    }
+    return c.reader->Next(available);
   }
 
   std::shared_ptr<const Files> files_;

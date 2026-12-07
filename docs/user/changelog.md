@@ -10,6 +10,9 @@ published to PyPI.
 
 ## Unreleased
 
+- Vortex scans now decode on all of a query's CPU threads. Before, they decoded
+  only on the I/O threads, one by default, so adding threads barely helped. TPC-H
+  Q1 over SF 10 Vortex files with 32 threads went from 4.0 to 0.48 seconds.
 - `GROUP BY` on string keys is 5 to 10% faster with many groups. Each distinct
   key's hash is now computed once and kept; before, it was computed again
   whenever the key was looked up, compared or merged.

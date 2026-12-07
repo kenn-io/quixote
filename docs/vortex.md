@@ -52,9 +52,11 @@ files. ADBC connections do not support Vortex.
 ## How the scan runs
 
 Each file is split into row ranges of 65,536 rows. Scan contexts claim ranges in
-order, and each range is one Vortex scan with the selected columns. The blocking
-Vortex call runs as Quixote I/O work. Each Arrow batch it returns is copied into
-the query's memory budget and Vortex's buffers are released. Quixote evaluates
+order, and each range is one Vortex scan with the selected columns. The scan
+context calls Vortex itself, so Vortex decodes on Quixote's CPU threads and uses
+as many of them as the query does. Vortex reads the file on its own threads while
+the context waits. Each Arrow batch it returns is copied into the query's memory
+budget and Vortex's buffers are released. Quixote evaluates
 all filters; nothing but the column selection is pushed into Vortex yet.
 
 ## Known gaps
@@ -69,7 +71,7 @@ all filters; nothing but the column selection is pushed into Vortex yet.
 - Nested columns with string or binary values (see Contracts).
 - Profiles label Vortex scans and writes as `ParquetScan` and `ParquetWrite`.
 - Vortex performs its own file reads, so they bypass Quixote's I/O scheduling.
-  Decoding runs on the I/O worker that made the call.
+  A CPU thread waits while Vortex reads, so cold storage can leave it idle.
 - No filter pushdown or statistics pruning yet. These are the subject of the
   research program in the design.
 - The Vortex code is not covered by the sanitizer builds; only the C++ wrapper is.

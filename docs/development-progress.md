@@ -524,6 +524,20 @@ Still open at 64 cores:
 - Not yet supported: nested columns with string or binary values (the writer
   refuses them; Arrow import converts views only at the top level), and
   profiles label Vortex operations `ParquetScan`/`ParquetWrite`.
+- Scan threads (`feature/vortex-scan-scaling`): Vortex decodes on the thread
+  that calls it, and the scan used to call it from I/O workers, so decoding
+  never used more threads than `io_threads` (default 1). The scan context now
+  calls Vortex itself. Screen at SF 10 on a quiet dual 64-core EPYC 7763 host,
+  Quixote-written files, warm page cache, medians of 5: with one I/O worker at
+  32 threads, `sum(l_extendedprice)` 336 to 28 ms, `l_comment LIKE` 3,918 to
+  212 ms, Q1 4,022 to 478 ms, Q6 782 to 127 ms, Q12 3,114 to 223 ms; 1 thread
+  unchanged. With 8 I/O workers, 1.0x to 2.3x faster at 8 to 32 threads.
+  Adverse: with the Vortex file evicted from the page cache and 8 I/O workers,
+  Q1 was 14% slower at 8 threads (2,077 to 2,425 ms) and 8% slower at 32 (663
+  to 720 ms), because a CPU thread now waits while Vortex reads. Hiding that
+  wait needs Quixote-owned reads through the C interface. Screen only: no
+  seven-block series and no Apple Silicon run. Vortex Q1 is still about 6x
+  slower than Parquet (478 vs 80 ms at 32 threads); not yet profiled.
 
 ## Windows
 
