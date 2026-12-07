@@ -724,3 +724,93 @@ def test_polars_suite_command_multi_baseline_overlay_and_scaling_svg(tmp_path: P
     summary = bench_run.summarize(polars_sweep)
     assert "| Threads | Polars |" in summary
     assert "| 8 | 25.00 |" in summary
+
+
+def test_polars_ungrouped_aggregates_return_sql_null_on_empty_qualifying_input(tmp_path: Path):
+    import datetime as dt
+
+    pl = pytest.importorskip("polars")
+    from benchmarks.tpch import bench_polars
+
+    tables = tmp_path / "tables"
+    tables.mkdir()
+    dec15 = pa.decimal128(15, 2)
+
+    # Empty qualifying input: rows exist in the tables, but none satisfy Q06/Q14/Q17/Q19 filters.
+    pq.write_table(
+        pa.table({
+            "l_partkey": pa.array([1], pa.int64()),
+            "l_quantity": pa.array([Decimal("50.00")], dec15),
+            "l_extendedprice": pa.array([Decimal("100.00")], dec15),
+            "l_discount": pa.array([Decimal("0.01")], dec15),
+            "l_shipdate": pa.array([dt.date(1992, 1, 1)], pa.date32()),
+            "l_shipmode": pa.array(["TRUCK"], pa.string()),
+            "l_shipinstruct": pa.array(["NONE"], pa.string()),
+        }),
+        tables / "lineitem.parquet",
+    )
+    pq.write_table(
+        pa.table({
+            "p_partkey": pa.array([1], pa.int64()),
+            "p_brand": pa.array(["Brand#99"], pa.string()),
+            "p_type": pa.array(["STANDARD"], pa.string()),
+            "p_size": pa.array([40], pa.int32()),
+            "p_container": pa.array(["JUMBO DRUM"], pa.string()),
+        }),
+        tables / "part.parquet",
+    )
+
+    builders = bench_polars._build_queries(pl, tables)
+    for qid, col_name, is_decimal in [
+        (6, "revenue", True),
+        (14, "promo_revenue", False),
+        (17, "avg_yearly", False),
+        (19, "revenue", True),
+    ]:
+        out = builders[qid]().collect(engine="auto").to_arrow()
+        assert out.num_rows == 1, f"Q{qid:02d} should emit one row for ungrouped aggregate"
+        assert out.column_names == [col_name]
+        assert out.column(0).to_pylist() == [None], f"Q{qid:02d} should return SQL NULL, got {out.column(0).to_pylist()}"
+        if is_decimal:
+            assert pa.types.is_decimal(out.schema.field(0).type)
+        else:
+            assert pa.types.is_floating(out.schema.field(0).type)
+
+    # Populated qualifying input preserves exact decimal and float answers.
+    pq.write_table(
+        pa.table({
+            "l_partkey": pa.array([1, 1, 2], pa.int64()),
+            "l_quantity": pa.array([Decimal("1.00"), Decimal("19.00"), Decimal("5.00")], dec15),
+            "l_extendedprice": pa.array([Decimal("100.00"), Decimal("200.00"), Decimal("50.00")], dec15),
+            "l_discount": pa.array([Decimal("0.06"), Decimal("0.06"), Decimal("0.05")], dec15),
+            "l_shipdate": pa.array([dt.date(1994, 6, 1), dt.date(1995, 9, 15), dt.date(1995, 9, 20)], pa.date32()),
+            "l_shipmode": pa.array(["AIR", "AIR", "AIR"], pa.string()),
+            "l_shipinstruct": pa.array(["DELIVER IN PERSON"] * 3, pa.string()),
+        }),
+        tables / "lineitem.parquet",
+    )
+    pq.write_table(
+        pa.table({
+            "p_partkey": pa.array([1, 2], pa.int64()),
+            "p_brand": pa.array(["Brand#23", "Brand#12"], pa.string()),
+            "p_type": pa.array(["PROMO BRUSHED", "STANDARD"], pa.string()),
+            "p_size": pa.array([5, 3], pa.int32()),
+            "p_container": pa.array(["MED BOX", "SM CASE"], pa.string()),
+        }),
+        tables / "part.parquet",
+    )
+
+    q06_out = builders[6]().collect(engine="auto").to_arrow()
+    assert q06_out.column("revenue").to_pylist() == [Decimal("6.0000")]
+
+    q14_out = builders[14]().collect(engine="auto").to_arrow()
+    # Part 1 (PROMO): 200 * 0.94 = 188.0; Part 2 (non-PROMO): 50 * 0.95 = 47.5 -> 188 / 235.5 * 100
+    assert q14_out.column("promo_revenue").to_pylist()[0] == pytest.approx(100.0 * 188.0 / 235.5)
+
+    q17_out = builders[17]().collect(engine="auto").to_arrow()
+    # Part 1 avg_qty = 10.0, 0.2 * avg = 2.0 -> row with qty 1.0 qualifies (price 100.0 / 7.0)
+    assert q17_out.column("avg_yearly").to_pylist()[0] == pytest.approx(100.0 / 7.0)
+
+    q19_out = builders[19]().collect(engine="auto").to_arrow()
+    # Part 1 Brand#23 qty=19 (in 10..20): 200*0.94=188; Part 2 Brand#12 qty=5 (in 1..11): 50*0.95=47.5
+    assert q19_out.column("revenue").to_pylist() == [Decimal("235.5000")]

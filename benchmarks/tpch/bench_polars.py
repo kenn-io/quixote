@@ -63,6 +63,14 @@ def _build_queries(pl, tables_dir: Path) -> dict[int, Callable[[], object]]:
         # Preserve exact scale-4 decimal multiplication matching SQL/DuckDB golden outputs.
         return pl.col("l_extendedprice").cast(DEC4) * (1 - pl.col("l_discount")).cast(DEC4)
 
+    def sql_sum(expr, dtype=DEC4):
+        # Polars returns 0 for sum() over zero rows; SQL ungrouped SUM returns NULL.
+        return (
+            pl.when(expr.count() > 0)
+            .then(expr.sum().cast(dtype))
+            .otherwise(pl.lit(None, dtype=dtype))
+        )
+
     def q01():
         p = pl.col("l_extendedprice")
         d = pl.col("l_discount")
@@ -232,12 +240,11 @@ def _build_queries(pl, tables_dir: Path) -> dict[int, Callable[[], object]]:
                 & (pl.col("l_quantity") < Decimal("24"))
             )
             .select(
-                (
+                sql_sum(
                     pl.col("l_extendedprice").cast(DEC4)
-                    * pl.col("l_discount").cast(DEC4)
-                )
-                .sum()
-                .alias("revenue")
+                    * pl.col("l_discount").cast(DEC4),
+                    DEC4,
+                ).alias("revenue")
             )
         )
 
@@ -502,19 +509,15 @@ def _build_queries(pl, tables_dir: Path) -> dict[int, Callable[[], object]]:
             .select("l_partkey", volume().alias("rev"))
         )
         parts = scan("part").select("p_partkey", "p_type")
-        return (
-            lines.join(parts, left_on="l_partkey", right_on="p_partkey")
-            .select(
-                (
-                    100.0
-                    * pl.when(pl.col("p_type").str.starts_with("PROMO"))
-                    .then(pl.col("rev"))
-                    .otherwise(pl.lit(Decimal("0")).cast(DEC4))
-                    .sum()
-                    .cast(pl.Float64)
-                    / pl.col("rev").sum().cast(pl.Float64)
-                ).alias("promo_revenue")
-            )
+        promo = sql_sum(
+            pl.when(pl.col("p_type").str.starts_with("PROMO"))
+            .then(pl.col("rev"))
+            .otherwise(pl.lit(Decimal("0")).cast(DEC4)),
+            DEC4,
+        )
+        total = sql_sum(pl.col("rev"), DEC4)
+        return lines.join(parts, left_on="l_partkey", right_on="p_partkey").select(
+            (100.0 * promo.cast(pl.Float64) / total.cast(pl.Float64)).alias("promo_revenue")
         )
 
     def q15():
@@ -583,7 +586,11 @@ def _build_queries(pl, tables_dir: Path) -> dict[int, Callable[[], object]]:
         return (
             filtered.join(thresholds, on="l_partkey")
             .filter(pl.col("l_quantity").cast(pl.Float64) < pl.col("avg_qty"))
-            .select((pl.col("l_extendedprice").sum().cast(pl.Float64) / 7.0).alias("avg_yearly"))
+            .select(
+                (sql_sum(pl.col("l_extendedprice"), DEC2).cast(pl.Float64) / 7.0).alias(
+                    "avg_yearly"
+                )
+            )
         )
 
     def q18():
@@ -635,7 +642,7 @@ def _build_queries(pl, tables_dir: Path) -> dict[int, Callable[[], object]]:
                 | ((brand == "Brand#23") & (qty >= Decimal("10")) & (qty <= Decimal("20")))
                 | ((brand == "Brand#34") & (qty >= Decimal("20")) & (qty <= Decimal("30")))
             )
-            .select(volume().sum().alias("revenue"))
+            .select(sql_sum(volume(), DEC4).alias("revenue"))
         )
 
     def q20():
