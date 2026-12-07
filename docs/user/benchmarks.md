@@ -35,16 +35,21 @@ budget; Polars, DuckDB, DataFusion, and Acero used default server memory). The
 Quixote SQL row is a diagnostic `eval.py --frontend sql` snapshot run with a
 128 GiB budget while SQL optimizer work is still in flight.
 
-**Why hand-written plans and SQL are separate rows.** Hand-written plans
-([Quixote](https://github.com/kenn-io/quixote/tree/main/benchmarks/tpch),
-[Polars](https://github.com/kenn-io/quixote/blob/main/benchmarks/tpch/bench_polars.py),
-[Acero](https://github.com/kenn-io/quixote/blob/main/benchmarks/tpch/bench_acero.py))
-fix the join order, hash-join build sides, filter placement, and subquery
-decorrelation ahead of time, and pay no SQL parse or optimization time. DuckDB,
-DataFusion, and Quixote's SQL frontend take unmodified SQL and plan every query
-themselves. Choosing good join orders and build sides automatically from table
-statistics is one of the hardest parts of a query engine, and closing the gap
-between Quixote's two rows is our main open priority
+**Why hand-written plans and SQL are separate rows.**
+[Quixote](https://github.com/kenn-io/quixote/tree/main/benchmarks/tpch) and
+[Acero](https://github.com/kenn-io/quixote/blob/main/benchmarks/tpch/bench_acero.py)
+run fixed hand-written physical plans that choose the join order, hash-join
+build sides, filter placement, and subquery decorrelation ahead of time and pay
+no SQL parse or optimization cost.
+[Polars](https://github.com/kenn-io/quixote/blob/main/benchmarks/tpch/bench_polars.py)
+runs hand-written `LazyFrame` queries that also specify the join order and
+subquery structure in Python, while Polars' lazy optimizer (projection and
+predicate pushdown, common subplan elimination, and engine selection) still
+runs inside every timed `.collect(engine="auto")` call. DuckDB, DataFusion,
+and Quixote's SQL frontend take unmodified SQL and plan every query themselves
+from scratch. Choosing good join orders and build sides automatically from
+table statistics is one of the hardest parts of a query engine, and closing the
+gap between Quixote's two rows is our main open priority
 ([help close it](contribute.md)).
 
 These numbers are an informal engineering benchmark, not an audited TPC-H
@@ -204,10 +209,12 @@ timing, each runner executes the query once and compares its result against that
 reference (exact match for decimals, relative error within 1e-5 for floats). A
 mismatch fails the run.
 
-**What the timer covers.** Timing starts from the query plan or SQL text and
-ends when the full result is an Arrow table in Python. For DuckDB, DataFusion,
-and Quixote SQL, that includes SQL parsing and query planning. We report the
-median of 3 timed runs at SF 100 (5 at SF 1 and SF 10).
+**What the timer covers.** Timing starts from the query plan, `LazyFrame`, or
+SQL text and ends when the full result is an Arrow table in Python. For DuckDB,
+DataFusion, and Quixote SQL, that includes SQL parsing and query planning; for
+Polars, it includes lazy query optimization and execution in
+`.collect(engine="auto")`. We report the median of 3 timed runs at SF 100
+(5 at SF 1 and SF 10).
 
 **Acero plan notes.** Acero's hand-written plans follow Quixote's join order
 where Acero supports it. Acero has no cross join, so for Q11, Q15, and Q22 its
