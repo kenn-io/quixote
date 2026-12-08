@@ -129,18 +129,26 @@ Column GatherColumn(const std::shared_ptr<QueryBudget>& budget, const Field& fie
     return GatherStrings(budget, column, selection);
   if (selection.empty()) return {};
   if (preserve_storage && column.value_width && field.type.precision() <= 18) {
-    OutputColumn output(budget, field, selection.size(), column.value_width);
-    const auto* validity = reinterpret_cast<const uint8_t*>(column.validity.data());
-    for (std::size_t row = 0; row < selection.size(); ++row) {
-      const auto index = column.offset + selection[row];
-      const bool valid = !column.validity.size() || bits::GetBit(validity, index);
-      auto* value = output.data + row * column.value_width;
-      if (valid) std::memcpy(value, column.values.data() + index * column.value_width, column.value_width);
-      else std::memset(value, 0, column.value_width);
-      if (output.valid) bits::SetBitTo(output.valid, row, valid);
-    }
+    const auto width = column.value_width;
+    OutputColumn output(budget, field, selection.size(), width);
+    const auto* validity = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+    const auto* values = column.values.data();
+    // Fixed widths let each copy compile to one load and store.
+    const auto gather = [&]<std::size_t W>() {
+      for (std::size_t row = 0; row < selection.size(); ++row) {
+        const auto index = column.offset + selection[row];
+        const bool valid = !validity || bits::GetBit(validity, index);
+        std::byte value[W] = {};
+        if (valid) std::memcpy(value, values + index * W, W);
+        std::memcpy(output.data + row * W, value, W);
+        if (output.valid) bits::SetBitTo(output.valid, row, valid);
+      }
+    };
+    if (width == 8) gather.template operator()<8>();
+    else if (width == 4) gather.template operator()<4>();
+    else throw EngineError(ErrorCode::Internal, "unsupported private decimal width");
     auto result = output.Finish();
-    result.value_width = column.value_width;
+    result.value_width = width;
     return result;
   }
   OutputColumn output(budget, field, selection.size());

@@ -869,6 +869,34 @@ void ImportsAndRejects() {
   ArrowArray view_array{2, 0, 0, 4, 0, view_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
   CHECK(Strings(ImportArray(&view_schema, &view_array)) == (std::vector<std::string>{"hi", "twenty bytes of text"}));
 
+  // Nulls and an array offset: the slice skips the first view.
+  {
+    alignas(16) uint8_t sliced[64] = {};
+    const int32_t skip_size = 4, hi_size = 2;
+    std::memcpy(sliced, &skip_size, 4);
+    std::memcpy(sliced + 4, "skip", 4);
+    std::memcpy(sliced + 32, &hi_size, 4);
+    std::memcpy(sliced + 32 + 4, "hi", 2);
+    std::memcpy(sliced + 48, views + 16, 16);
+    const uint8_t validity = 0b1101;  // view 1 is null
+    const void* buffers[4] = {&validity, sliced, payload, sizes};
+    ArrowSchema schema{"vu", "v", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+    ArrowArray array{3, 1, 1, 4, 0, buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+    const auto batch = ImportArray(&schema, &array);
+    ArrowSchema out_schema{};
+    ArrowArray out{};
+    ExportArray(batch, &out_schema, &out);
+    const ArrowArray* column = out.n_children ? out.children[0] : &out;
+    const auto* bits = static_cast<const uint8_t*>(column->buffers[0]);
+    const auto valid = [&](int64_t i) { return (bits[(column->offset + i) / 8] >> ((column->offset + i) % 8)) & 1; };
+    CHECK(column->length == 3);
+    CHECK(bits);
+    CHECK(!valid(0) && valid(1) && valid(2));
+    out.release(&out);
+    out_schema.release(&out_schema);
+    CHECK(Strings(batch) == (std::vector<std::string>{"", "hi", "twenty bytes of text"}));
+  }
+
   // A reference past its buffer fails, and the caller keeps its array.
   const int32_t bad_offset = 10;
   std::memcpy(views + 16 + 12, &bad_offset, 4);

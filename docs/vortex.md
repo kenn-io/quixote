@@ -56,8 +56,12 @@ order, and each range is one Vortex scan with the selected columns. The scan
 context calls Vortex itself, so Vortex decodes on Quixote's CPU threads and uses
 as many of them as the query does. Vortex reads the file on its own threads while
 the context waits. Each Arrow batch it returns is copied into the query's memory
-budget and Vortex's buffers are released. Quixote evaluates
-all filters; nothing but the column selection is pushed into Vortex yet.
+budget and Vortex's buffers are released. Vortex 0.93 exports every decimal of
+up to 38 digits as 16-byte `Decimal128`. The copy keeps a decimal of at most 18
+digits in eight bytes, as a Parquet scan does, so arithmetic and sums on it take
+the narrow paths. Quixote evaluates all filters; nothing but the column
+selection is pushed into Vortex yet. The rows that pass are gathered into
+dense columns before later operators see them, as in a Parquet scan.
 
 ## Known gaps
 

@@ -3,9 +3,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
+#include <numeric>
 #include <mutex>
 
 #include "batch.h"
+#include "kernels.h"
+#include "kernels_output.h"
 #include "pipeline.h"
 #include "query.h"
 #include "quixote/vortex.h"
@@ -33,6 +37,52 @@ struct Granule {
 };
 
 std::string Quoted(const std::string& path) { return "'" + path + "'"; }
+
+bool Narrowable(const Field& field, const Column& column) {
+  return field.type.id() == TypeId::Decimal128 && field.type.precision() <= 18 && !column.value_width;
+}
+
+// Vortex exports every decimal of up to 38 digits as 16-byte Decimal128. One of
+// at most 18 digits fits the low eight bytes, the storage a Parquet INT64
+// decimal scans to, so expressions and sums take the narrow paths.
+Column NarrowDecimal(const std::shared_ptr<QueryBudget>& budget, const Field& field, const Column& column,
+                     uint64_t rows) {
+  OutputColumn output(budget, field, rows, 8);
+  const auto* values = column.values.data() + column.offset * 16;
+  const auto* validity = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+  for (uint64_t row = 0; row < rows; ++row) {
+    const bool valid = !validity || bits::GetBit(validity, column.offset + row);
+    int64_t value = 0;
+    if (valid) std::memcpy(&value, values + row * 16, sizeof(value));
+    std::memcpy(output.data + row * 8, &value, sizeof(value));
+    if (output.valid) bits::SetBitTo(output.valid, row, valid);
+  }
+  auto result = output.Finish();
+  result.value_width = 8;
+  return result;
+}
+
+// Copies an imported batch into budget-charged storage, releasing Vortex's
+// buffers, and narrows small decimals on the way.
+Batch OwnBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, const Batch& batch) {
+  const auto columns = Columns(batch);
+  const auto& fields = batch.schema().fields;
+  std::pmr::vector<uint32_t> rows(resource);
+  std::pmr::vector<Column> owned(resource);
+  owned.reserve(columns.size());
+  for (std::size_t i = 0; i < columns.size(); ++i) {
+    if (Narrowable(fields[i], columns[i])) {
+      owned.push_back(NarrowDecimal(budget, fields[i], columns[i], batch.num_rows()));
+      continue;
+    }
+    if (rows.empty()) {
+      rows.resize(batch.num_rows());
+      std::iota(rows.begin(), rows.end(), 0U);
+    }
+    owned.push_back(GatherColumn(budget, fields[i], columns[i], rows, true));
+  }
+  return MakeSinkBatch(budget, batch.schema(), batch.num_rows(), owned);
+}
 
 std::shared_ptr<const Files> OpenFiles(const std::vector<std::string>& paths,
                                        const std::optional<std::vector<std::string>>& columns) {
@@ -96,11 +146,13 @@ class State final : public ScanState {
     };
     for (const auto column : projection.filters) filter_positions_.push_back(position(column));
     for (const auto column : projection.outputs) output_positions_.push_back(position(column));
+    output_columns_.assign(projection.outputs.begin(), projection.outputs.end());
     for (std::size_t i = 0; i < contexts; ++i) contexts_.push_back(std::make_unique<Context>());
   }
 
   ScanResult Next(QueryState& query, std::size_t index, uint64_t max_rows, ScanWork&) override {
     auto& c = *contexts_[index];
+    c.compacted.clear();
     for (;;) {
       if (c.held && c.held_position < c.held->num_rows()) return Slice(c, max_rows);
       c.filter.clear();
@@ -132,8 +184,7 @@ class State final : public ScanState {
       // own blocking threads.
       auto batch = Read(c);
       if (batch) {
-        // Copy into budget-charged storage and release Vortex's buffers now.
-        c.held = OwnSharedBuffers(budget_, resource_.get(), std::move(*batch), true);
+        c.held = OwnBatch(budget_, resource_.get(), *batch);
         c.held_position = 0;
         continue;
       }
@@ -149,8 +200,16 @@ class State final : public ScanState {
     return std::span<const Column>(contexts_[index]->output);
   }
 
-  ScanOutput Hydrate(std::size_t index, uint32_t, std::span<const uint32_t>) override {
-    return {contexts_[index]->output, false};
+  // Gathers the passing rows, as a Parquet scan does, so later operators see
+  // dense rows rather than a selection.
+  ScanOutput Hydrate(std::size_t index, uint32_t rows, std::span<const uint32_t> selection) override {
+    auto& c = *contexts_[index];
+    if (selection.size() == rows) return {c.output, true};
+    c.compacted.clear();
+    for (std::size_t i = 0; i < c.output.size(); ++i)
+      c.compacted.push_back(GatherColumn(budget_, files_->schema.fields[output_columns_[i]], c.output[i],
+                                         selection, true));
+    return {c.compacted, true};
   }
 
  private:
@@ -160,7 +219,7 @@ class State final : public ScanState {
     std::optional<RangeReader> reader;
     std::optional<Batch> held;
     uint64_t held_position = 0;
-    std::vector<Column> filter, output;
+    std::vector<Column> filter, output, compacted;
   };
 
   uint64_t Ordinal(const Context& c) const {
@@ -227,7 +286,7 @@ class State final : public ScanState {
   std::shared_ptr<BudgetResource> resource_;
   const bool filtering_;
   std::vector<std::string> read_names_;
-  std::vector<std::size_t> filter_positions_, output_positions_;
+  std::vector<std::size_t> filter_positions_, output_positions_, output_columns_;
   std::vector<std::unique_ptr<Context>> contexts_;
   std::atomic<std::size_t> next_granule_{0};
 };

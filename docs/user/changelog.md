@@ -14,6 +14,11 @@ published to PyPI.
   has already removed most rows: TPC-H Q19 through SQL runs about 1.2 times
   faster. Each side of the `OR` is now checked only for the rows the other
   side has not already accepted.
+- Vortex queries with decimals or filters are faster: TPC-H Q1 over SF 10
+  Vortex files on 8 threads went from 1.7 to 0.76 seconds. Decimals of at most
+  18 digits are kept in eight bytes, filtered rows are packed before later
+  steps, and string views from Vortex or any Arrow input convert to Quixote's
+  layout faster.
 - Reading a dictionary-encoded Parquet string column whose values all have
   the same length is about 20% faster. Such columns hold codes, padded
   identifiers, UUIDs and the like.

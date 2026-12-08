@@ -671,8 +671,29 @@ Still open at 64 cores:
   Q1 was 14% slower at 8 threads (2,077 to 2,425 ms) and 8% slower at 32 (663
   to 720 ms), because a CPU thread now waits while Vortex reads. Hiding that
   wait needs Quixote-owned reads through the C interface. Screen only: no
-  seven-block series and no Apple Silicon run. Vortex Q1 is still about 6x
-  slower than Parquet (478 vs 80 ms at 32 threads); not yet profiled.
+  seven-block series and no Apple Silicon run. Vortex Q1 was still about 6x
+  slower than Parquet (478 vs 80 ms at 32 threads); see the next entry.
+- Decode costs (`feature/vortex-decode-speed`): a profile of Q1 on one thread
+  showed three costs Parquet does not pay. Vortex 0.93 exports every decimal of
+  up to 38 digits as `Decimal128`, so Q1's arithmetic and sums ran on 128-bit
+  paths; the scan now keeps a decimal of at most 18 digits in eight bytes. The
+  scan returned every row with a selection, which keeps grouped decimal sums
+  off their dense path; it now gathers the passing rows, as the Parquet scan
+  does. Converting string views appended one value at a time; views without a
+  dictionary now convert in one direct pass, which helps any Arrow import of
+  views. Measured on the busy shared development host, not the quiet one: SF 10,
+  one I/O worker, three alternating rounds of main, candidate and candidate
+  without the decimal change, medians of round medians. One thread:
+  `sum(l_extendedprice)` 1,190 to 329 ms, Q1 15,494 to 6,947 ms, Q6 3,711 to
+  2,386 ms, Q12 3,895 to 3,140 ms, `l_comment LIKE` unchanged. Eight threads:
+  Q1 1,721 to 758 ms, Q6 343 to 219 ms, Q12 709 to 545 ms, `LIKE` 761 to
+  649 ms, `sum` unchanged (56 to 59 ms). Without the decimal change, Q1 was
+  about 13% slower than the candidate and the plain sum kept its old time.
+  Every query returned the same result in every stage. Vortex is still slower
+  than Parquet here (Q1 758 vs 255 ms at 8 threads): the scan copies each batch
+  once into the budget and again when compacting, and Vortex expands
+  dictionary strings into views before export. Screen only: no seven-block
+  series, no quiet-host or Apple Silicon run.
 
 ## Windows
 
