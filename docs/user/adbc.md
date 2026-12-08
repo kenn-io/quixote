@@ -7,12 +7,38 @@ load Python, Arrow C++ or Parquet libraries.
 
 ## Python
 
-Install `adbc-driver-manager` (and PyArrow for Arrow-returning methods), then run
-`examples/adbc_query.py`:
+=== "Install from PyPI"
 
-```python
---8<-- "examples/adbc_query.py"
-```
+    Install `quixote-engine`, `adbc-driver-manager`, and `pyarrow`, then run
+    `examples/adbc_query.py`:
+
+    ```sh
+    uv pip install quixote-engine adbc-driver-manager pyarrow
+    ```
+
+    ```python
+    --8<-- "examples/adbc_query.py"
+    ```
+
+=== "Install with dbc"
+
+    Install the standalone Quixote driver with [dbc](https://docs.columnar.tech/dbc/),
+    then connect through `adbc_driver_manager` (`examples/adbc_dbc.py`):
+
+    ```sh
+    dbc install quixote
+    uv pip install adbc-driver-manager pyarrow
+    ```
+
+    ```python
+    --8<-- "examples/adbc_dbc.py"
+    ```
+
+    Once installed with `dbc`, any ADBC driver manager can load `quixote`
+    without the Python wheel. See
+    [ADBC Quickstarts](https://github.com/columnar-tech/adbc-quickstarts) for
+    examples in 9+ other languages (C++, C#, Go, Java, JavaScript/TypeScript,
+    Kotlin, R, Ruby, Rust, and Scala).
 
 `quixote.adbc.connect()` opens a DB-API connection to a new in-memory database.
 `quixote.adbc.driver_path()` returns the driver library for other driver managers;

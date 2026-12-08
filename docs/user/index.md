@@ -61,14 +61,33 @@ hand-written <code>LazyFrame</code> queries through Polars' lazy optimizer.
 
 === "ADBC"
 
-    ```sh
-    uv venv .venv --python 3.14
-    uv pip install --python .venv/bin/python quixote-engine adbc-driver-manager pyarrow
-    ```
+    === "Install from PyPI"
 
-    ```python
-    --8<-- "examples/adbc_query.py"
-    ```
+        ```sh
+        uv venv .venv --python 3.14
+        uv pip install --python .venv/bin/python quixote-engine adbc-driver-manager pyarrow
+        ```
+
+        ```python
+        --8<-- "examples/adbc_query.py"
+        ```
+
+    === "Install with dbc"
+
+        ```sh
+        dbc install quixote
+        uv pip install adbc-driver-manager pyarrow
+        ```
+
+        ```python
+        --8<-- "examples/adbc_dbc.py"
+        ```
+
+        Once installed with [dbc](https://docs.columnar.tech/dbc/), any ADBC
+        driver manager can load `quixote` directly. See
+        [ADBC Quickstarts](https://github.com/columnar-tech/adbc-quickstarts)
+        to use it in 9+ other languages (C++, C#, Go, Java, JavaScript/TypeScript,
+        Kotlin, R, Ruby, Rust, and Scala).
 
 === "C++20"
 

@@ -406,6 +406,67 @@ html {
   margin-bottom: 0;
 }
 
+/* Nested tab toggle (e.g. Install from PyPI / Install with dbc inside ADBC) */
+.md-typeset .tabbed-content .tabbed-set {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  margin: 0;
+  overflow: visible;
+}
+
+.md-typeset .tabbed-content .tabbed-labels {
+  background-color: var(--qx-surface-2);
+  border: 1px solid var(--qx-border);
+  border-radius: 8px;
+  box-shadow: none;
+  display: inline-flex;
+  width: fit-content;
+  padding: 0.16rem;
+  margin-bottom: 0.75rem;
+  gap: 0.15rem;
+}
+
+.md-typeset .tabbed-content .tabbed-labels::before,
+.js .md-typeset .tabbed-content .tabbed-labels::before {
+  display: none;
+}
+
+.md-typeset .tabbed-content .tabbed-labels > label {
+  border-radius: 6px;
+  padding: 0.28rem 0.7rem;
+  font-size: 0.69rem;
+  font-weight: 550;
+  color: var(--qx-muted);
+}
+
+.md-typeset .tabbed-content .tabbed-labels--linked > label {
+  padding: 0;
+}
+
+.md-typeset .tabbed-content .tabbed-labels--linked > label > a {
+  padding: 0.28rem 0.7rem;
+  border-radius: 6px;
+}
+
+.md-typeset .tabbed-content .tabbed-set > input:nth-child(1):checked ~ .tabbed-labels > label:nth-child(1),
+.md-typeset .tabbed-content .tabbed-set > input:nth-child(2):checked ~ .tabbed-labels > label:nth-child(2),
+.md-typeset .tabbed-content .tabbed-set > input:nth-child(3):checked ~ .tabbed-labels > label:nth-child(3) {
+  background-color: var(--qx-bg);
+  color: var(--qx-text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+.md-typeset .tabbed-content .tabbed-content {
+  padding: 0;
+}
+
+.md-typeset .tabbed-content .tabbed-block > p:last-child {
+  margin-bottom: 0;
+  font-size: 0.73rem;
+  color: var(--qx-muted);
+}
+
 /* ==========================================================================
    Tables — bordered container, crisp header fill, tabular numerals
    ========================================================================== */
