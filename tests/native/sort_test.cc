@@ -296,6 +296,72 @@ void SortStepsBoundComparisonsAndPreserveRows() {
   CHECK(ledger->stats().working_live_bytes == 0);
 }
 
+// Sorts shuffled batches of nullable integer, date and wide decimal keys in every
+// direction and null placement, and checks each result against a stable
+// comparison sort of the same rows. A small quantum makes every pass resume.
+void KeyOrderMatchesStableComparisonSort() {
+  using namespace quixote::detail;
+  const Schema schema{{{"a", Type::Int64, true, {}}, {"d", Type::Date32, true, {}},
+                       {"w", Type::Decimal128(30, 0), true, {}}}, {}};
+  // Few distinct values in `a` leave long runs for the later keys; `w` is nearly unique.
+  std::vector<Batch> batches;
+  std::vector<std::vector<std::vector<Cell>>> cells;
+  uint64_t state = 88172645463325252ULL;
+  const auto next = [&] { state ^= state << 13; state ^= state >> 7; state ^= state << 17; return state; };
+  for (std::size_t rows : {1, 0, 2000, 257, 3000, 65}) {
+    std::vector<std::vector<Cell>> columns(3);
+    for (std::size_t r = 0; r < rows; ++r) {
+      columns[0].push_back(next() % 11 == 0 ? Cell{} : Cell{int64_t(next() % 7) - 3});
+      columns[1].push_back(next() % 5 == 0 ? Cell{} : Cell{int64_t(next() % 300) - 150});
+      columns[2].push_back(next() % 9 == 0 ? Cell{} : Cell{int64_t(next())});
+    }
+    batches.push_back(FixtureBatch(schema, columns, batches.size()));
+    cells.push_back(std::move(columns));
+  }
+  // The source order is by batch number, not by position in `batches`.
+  const std::vector<uint64_t> numbers{50, 10, 40, 0, 30, 20};
+  struct Row { std::size_t batch; uint64_t row; };
+  std::vector<Row> source;
+  for (std::size_t batch : {3, 1, 5, 4, 2, 0})
+    for (uint64_t r = 0; r < batches[batch].num_rows(); ++r) source.push_back({batch, r});
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 16 << 20);
+  BudgetResource resource(budget);
+  // One to three keys from each starting column, in every direction and null placement.
+  for (unsigned variant = 0; variant < 9 * 64; ++variant) {
+    std::vector<KeyOrder::Key> keys;
+    const std::size_t first = variant % 3, count = 1 + variant / 3 % 3;
+    const unsigned flags = variant / 9;
+    for (std::size_t k = 0; k < count; ++k) {
+      const auto column = (first + k) % 3;
+      keys.push_back({column, schema.fields[column].type, bool(flags >> k & 1), bool(flags >> (3 + k) & 1)});
+    }
+    auto expected = source;
+    std::stable_sort(expected.begin(), expected.end(), [&](const Row& x, const Row& y) {
+      for (const auto& key : keys) {
+        const auto a = cells[x.batch][key.column][x.row], b = cells[y.batch][key.column][y.row];
+        if (a.has_value() != b.has_value()) return key.nulls_first ? !a : !b;
+        if (a && *a != *b) return key.descending ? *a > *b : *a < *b;
+      }
+      return false;
+    });
+    for (std::size_t quantum : {std::size_t{97}, std::size_t{1} << 16}) {
+      std::pmr::vector<SortRow> rows(&resource);
+      for (std::size_t b = 0; b < batches.size(); ++b)
+        for (uint64_t r = 0; r < batches[b].num_rows(); ++r) rows.push_back({b, r});
+      CHECK(KeyOrder::Supports(keys, batches));
+      KeyOrder order(&resource, keys, batches, numbers, quantum);
+      std::size_t steps = 1;
+      while (!order.Step(rows)) CHECK(++steps < 100 * expected.size());
+      CHECK((steps > 100) == (quantum == 97));
+      CHECK(rows.size() == expected.size());
+      for (std::size_t i = 0; i < rows.size(); ++i)
+        CHECK(rows[i].batch == expected[i].batch && rows[i].row == expected[i].row);
+    }
+  }
+  CHECK(ledger->stats().working_live_bytes == 0);
+}
+
 void MergeWorkspaceUsesQueryBudget() {
   using namespace quixote::detail;
   auto ledger = std::make_shared<MemoryLedger>();
@@ -1116,7 +1182,9 @@ int main() {
   EofWakeCanRunCancellationHook();
   IndependentQueryRunsDuringSorting();
   IndependentQueryRunsDuringSorting(true);
-  IndependentQueryRunsDuringSorting(true, 140);
+  // Late in the ordering: eight batches take about thirty steps.
+  IndependentQueryRunsDuringSorting(true, 24);
   SortStepsBoundComparisonsAndPreserveRows();
+  KeyOrderMatchesStableComparisonSort();
   MergeWorkspaceUsesQueryBudget();
 }

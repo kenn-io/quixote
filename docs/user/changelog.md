@@ -10,6 +10,10 @@ published to PyPI.
 
 ## Unreleased
 
+- `ORDER BY` without `LIMIT` is 4 to 7 times faster. One million rows by an
+  integer key take about 90 ms where they took about 620 ms. A window
+  function sorts its input the same way, and a query with one is about 3
+  times faster. The order of the result, ties included, is unchanged.
 - A subquery that compares a row with the other rows of its group no longer
   reads the table a second time, when the outer query joins that table to one
   with a declared primary key. `WHERE amount > (SELECT avg(o2.amount) FROM

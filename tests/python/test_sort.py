@@ -1,6 +1,7 @@
 """Ordering through the public query and Arrow stream APIs."""
 from datetime import date
 from decimal import Decimal
+import functools
 import os
 
 import pyarrow as pa
@@ -397,3 +398,95 @@ def test_offset_applies_after_merging_spilled_topk_runs(tmp_path, rows, offset):
         assert actual["id"].to_pylist() == expected
         assert rt.stats()["total_spilled_bytes"] > rt.stats()["peak_spilled_bytes"] > 0
         assert rt.stats()["spilled_bytes"] == 0
+
+
+def _reference_order(columns, keys):
+    """Row numbers in key order: nulls as placed, NaN largest, -0.0 equal to 0.0, ties in source order."""
+    import math
+
+    order = list(range(len(columns["id"])))
+    # Stable passes from the last key to the first. A reversed pass keeps ties in order too.
+    for name, descending, nulls_first in reversed(keys):
+        values = columns[name]
+        null_rank = 0 if nulls_first != descending else 2
+
+        def rank(row):
+            value = values[row]
+            if value is None:
+                return (null_rank,)
+            if isinstance(value, float):
+                return (1, math.isnan(value), 0.0 if math.isnan(value) else value)
+            return (1, value)
+
+        order.sort(key=rank, reverse=descending)
+    return order
+
+
+@functools.cache
+def _sort_fixture(rows):
+    import random
+    import struct
+
+    rng = random.Random(20260112)
+    some = lambda make, nulls=10: [None if nulls and rng.randrange(nulls) == 0 else make() for _ in range(rows)]
+    stems = ["", "a", "a\x00", "abcdefg", "abcdefgh", "abcdefg\x00", "shared prefix that is long ", "ü"]
+    text = lambda: rng.choice(stems) + "".join(rng.choice("ab\x00é") for _ in range(rng.randrange(4)))
+    # Every NaN is one value, whatever its sign and payload bits.
+    other_nans = [struct.unpack("d", struct.pack("Q", bits))[0] for bits in (0xFFF8000000000001, 0x7FF8000000000123)]
+    floats = [0.0, -0.0, float("nan"), float("inf"), float("-inf"), 5e-324, -5e-324, 1.5, -1.5] + other_nans
+    columns = {
+        "id": list(range(rows)),
+        "wide": some(lambda: rng.getrandbits(64) - 2**63),
+        "unsigned": some(lambda: rng.getrandbits(64)),
+        "narrow": some(lambda: rng.randrange(-3, 4), nulls=0),
+        "real": some(lambda: rng.choice(floats) if rng.randrange(3) else rng.uniform(-9, 9)),
+        "single": some(lambda: struct.unpack("f", struct.pack("f", rng.choice(floats[:5] + [rng.uniform(-9, 9)])))[0]),
+        "text": some(text),
+        "large_text": some(text, nulls=0),
+        "bytes": some(lambda: text().encode()),
+        "money": some(lambda: Decimal(rng.randrange(-10**30, 10**30)).scaleb(-2)),
+        "small_money": some(lambda: Decimal(rng.randrange(-500, 500)).scaleb(-2)),
+        "day": some(lambda: date.fromordinal(730000 + rng.randrange(-400, 400))),
+        "flag": some(lambda: rng.random() < 0.5),
+    }
+    types = {"id": pa.int64(), "wide": pa.int64(), "unsigned": pa.uint64(), "narrow": pa.int32(),
+             "real": pa.float64(), "single": pa.float32(), "text": pa.string(), "large_text": pa.large_string(),
+             "bytes": pa.binary(), "money": pa.decimal128(38, 2), "small_money": pa.decimal128(9, 2),
+             "day": pa.date32(), "flag": pa.bool_()}
+    arrays = {name: pa.array(values, types[name]) for name, values in columns.items()}
+    # Nulls that hide different stored values must still tie.
+    stored = [rng.randrange(-5, 5) for _ in range(rows)]
+    valid = [rng.randrange(3) != 0 for _ in range(rows)]
+    bitmap = bytearray((rows + 7) // 8)
+    for row, keep in enumerate(valid):
+        bitmap[row // 8] |= keep << (row % 8)
+    arrays["masked"] = pa.Array.from_buffers(pa.int64(), rows, [pa.py_buffer(bytes(bitmap)), pa.array(stored, pa.int64()).buffers()[1]])
+    columns["masked"] = [value if keep else None for value, keep in zip(stored, valid)]
+    return columns, pa.table(arrays)
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_sort_matches_a_stable_comparison_sort_for_every_key_type(workers):
+    # 70,000 rows take more than one step of the key sort, in batches that end mid-run.
+    import random
+
+    rows = 70_000
+    columns, table = _sort_fixture(rows)
+    batches = pa.Table.from_batches([b for at in range(0, rows, 9973) for b in table.slice(at, 9973).to_batches()])
+    rng = random.Random(7)
+    names = [name for name in columns if name != "id"]
+    orders = [[(name, bool(i & 1), bool(i & 2))] for i, name in enumerate(names)]
+    orders += [[(name, rng.random() < 0.5, rng.random() < 0.5) for name in rng.sample(names, rng.randrange(2, 5))]
+               for _ in range(12)]
+    with make_runtime(cpu_threads=workers) as runtime, qe.Session(runtime) as session:
+        session.register("t", batches)
+        for keys in orders:
+            order = ", ".join(f"{name} {'DESC' if descending else 'ASC'} NULLS {'FIRST' if first else 'LAST'}"
+                              for name, descending, first in keys)
+            result = pa.table(session.sql(f"SELECT id FROM t ORDER BY {order}").collect())
+            expected = _reference_order(columns, keys)
+            assert result.column("id").to_pylist() == expected, keys
+        # The other columns travel with their rows, nulls included.
+        carried = pa.table(session.sql(f"SELECT narrow, wide, small_money, money, text FROM t ORDER BY {order}").collect())
+        for name in carried.column_names:
+            assert carried.column(name).to_pylist() == [columns[name][row] for row in expected], name

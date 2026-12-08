@@ -866,6 +866,64 @@ Still open at 64 cores:
       no faster than the plan as written (159–160 ms), because a full sort
       costs about 600 ns a row (#174).
     - Measured on Linux x86-64 only.
+- **A full sort no longer compares rows pairwise (#174):** the sort kept an
+  index of `(batch, row)` pairs and ordered it with a comparison sort on one
+  thread. Every comparison found both rows' batches and columns, tested
+  validity, switched on the type and widened the value to 128 bits, at about
+  600 ns a row. The sort now copies an order-preserving 8-byte word of each
+  row's first key next to its index and orders the words with a stable radix
+  sort over the bytes that differ. Rows with equal words form a run, and a
+  run is ordered the same way on the next word of a long value or on the
+  next key, so only rows that tie are looked at again. A word holds a null
+  flag for a column with a validity buffer, then the value; a string takes
+  one word for every seven bytes. Each pass is stable and the rows start in
+  source order, so ties keep it, and a step still visits a bounded number of
+  rows (65,536) before it yields. Writing the sorted rows out was the larger
+  cost once the ordering was fast, at about 40 ns a value: it looked up the
+  batch and column for every value. It now finds each batch's column once
+  and copies values of one constant width. Measured on a shared 128-CPU host
+  (one million rows of `orders` in memory, four columns carried, 16 threads
+  under a CPU quota, load averages of 9 to 16, three alternating rounds of
+  best-of-3, DuckDB 2.0.1 on 16 threads in one round):
+
+  | `ORDER BY` | Before | After | DuckDB |
+  | --- | --- | --- | --- |
+  | `o_custkey` | 604–635 ms | 85–96 ms | 22 ms |
+  | `o_orderdate, o_custkey` | 731–771 ms | 115–119 ms | 22 ms |
+  | `o_totalprice DESC` | 692–732 ms | 92–104 ms | 23 ms |
+  | `o_custkey, o_orderdate DESC` | 639–682 ms | 102–107 ms | 22 ms |
+  | `o_orderpriority, o_totalprice` | 1,180–1,244 ms | 181–203 ms | 69 ms |
+  | `o_clerk` | 931–1,008 ms | 205–224 ms | 66 ms |
+  | `o_comment` | 1,249–1,358 ms | 301–306 ms | 69 ms |
+  | `avg(...) OVER (PARTITION BY o_custkey)` | 707–739 ms | 214–226 ms | 52 ms |
+  | `o_custkey LIMIT 100` | 8–10 ms | 8–9 ms | 2 ms |
+
+  Peak working memory is the same (50–73 MiB). The same rows sorted within
+  a 64 MiB query budget spill 91 MiB either way and take about half as long
+  (one round, best of three): by `o_clerk` 1,223 ms before and 662 ms after,
+  by `o_comment` 1,503 ms and 750 ms, by `o_totalprice` 1,163 ms and 575 ms.
+  The spilled sort's special case for a single string key is gone; the new
+  ordering covers it. All 22 TPC-H queries are unchanged (2,430–2,452 ms
+  before, 2,449–2,459 ms after); none sorts more than a few rows.
+  Limitations:
+    - The sort still runs on one thread. DuckDB is 3 to 5 times faster on
+      these with 16.
+    - Of the 85–96 ms for one integer key, about 30 ms orders the rows and
+      about 18 ms builds the index as batches arrive, one entry at a time
+      (both timed in one run). The rest, about 40 ms, is writing the rows
+      out.
+    - A string key costs a pass over its rows for every seven bytes they
+      share, and each pass reads the strings again.
+    - The window query spends 64–69 ms in its sort now; the rest is in the
+      window operator and is not diagnosed.
+    - A join that feeds a sort still delivers its batches in source order,
+      and many small batches still cost more than one large one: sorting
+      61K rows out of a selective join takes 136 ms where the rows alone
+      take 89 ms (it was 165 ms).
+    - Two or more keys with at most 254 values each keep the counting sort
+      they already had. Sorts with a small `LIMIT` and merges of spilled
+      runs are unchanged.
+    - Measured on Linux x86-64 only.
 - **Remaining SQL gaps at SF 10 (`ccfb050`, load averages of 25 to 28, best
   of two best-of-3 rounds, SQL against hand-written):** all 22 queries take
   1,885 ms through SQL and 1,616 ms hand-written; before the outer-join and
