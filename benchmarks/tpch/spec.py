@@ -12,6 +12,19 @@ TPCH_TABLES: tuple[str, ...] = (
     "supplier",
 )
 
+# The primary keys the TPC-H specification defines (clause 1.4.2). The SQL
+# benchmark declares them to Quixote, which does not check them.
+TPCH_PRIMARY_KEYS: dict[str, tuple[str, ...]] = {
+    "customer": ("c_custkey",),
+    "lineitem": ("l_orderkey", "l_linenumber"),
+    "nation": ("n_nationkey",),
+    "orders": ("o_orderkey",),
+    "part": ("p_partkey",),
+    "partsupp": ("ps_partkey", "ps_suppkey"),
+    "region": ("r_regionkey",),
+    "supplier": ("s_suppkey",),
+}
+
 
 @dataclass(frozen=True)
 class QuerySpec:

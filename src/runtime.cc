@@ -973,6 +973,11 @@ void Session::RegisterQuery(std::string name, Query query) {
   state_->catalog->Register(true, std::move(name), detail::QueryCatalogEntry{std::move(query)});
 }
 
+void Session::DeclarePrimaryKey(std::string_view table, const std::vector<std::string>& columns) {
+  if (!state_->catalog->DeclarePrimaryKey("", table, columns))
+    throw EngineError(ErrorCode::Invalid, "table not found: " + std::string(table));
+}
+
 bool Session::Unregister(std::string_view name) { return state_->catalog->Unregister(name); }
 
 std::vector<CatalogEntry> Session::ListTables() const {

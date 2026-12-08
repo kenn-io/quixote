@@ -66,6 +66,31 @@ DatabaseCatalog::Version DatabaseCatalog::Replace(std::string schema, std::strin
   return std::exchange(entries_, std::move(next));
 }
 
+DatabaseCatalog::Version DatabaseCatalog::DeclarePrimaryKey(std::string_view schema, std::string_view name,
+                                                            const std::vector<std::string>& columns) {
+  const auto key = MakeKey(schema, name);
+  std::lock_guard lock(mutex_);
+  auto it = entries_->find(key);
+  if (it == entries_->end()) return nullptr;
+  if (it->second.kind() == CatalogObjectKind::View)
+    throw EngineError(ErrorCode::Invalid, "a view cannot have a declared primary key: " + std::string(name));
+  if (columns.empty()) throw EngineError(ErrorCode::Invalid, "a primary key needs at least one column");
+  const auto& fields = it->second.table_schema().fields;
+  std::vector<std::string> resolved;
+  for (const auto& column : columns) {
+    const auto folded = FoldAscii(column);
+    const auto field = std::ranges::find_if(fields, [&](const Field& f) { return FoldAscii(f.name) == folded; });
+    if (field == fields.end())
+      throw EngineError(ErrorCode::Invalid, "primary key column not found in " + std::string(name) + ": " + column);
+    if (std::ranges::find(resolved, field->name) != resolved.end())
+      throw EngineError(ErrorCode::Invalid, "primary key column listed twice: " + column);
+    resolved.push_back(field->name);
+  }
+  auto next = std::make_shared<Entries>(*entries_);
+  next->at(key).primary_key = std::move(resolved);
+  return std::exchange(entries_, std::move(next));
+}
+
 DatabaseCatalog::Version DatabaseCatalog::Remove(std::string_view schema, std::string_view name,
                                                  std::optional<CatalogObjectKind> expected_kind) {
   const auto key = MakeKey(schema, name);
@@ -186,6 +211,7 @@ DatabaseCatalog::RewriteStatus DatabaseCatalog::RewriteTable(std::string_view sc
   auto stored = it->second;
   stored.payload = TableCatalogEntry{std::move(replacement)};
   stored.version = NextCatalogVersion();
+  stored.primary_key.clear();  // nothing checked the new rows against it
   next->insert_or_assign(key, std::move(stored));
   previous = std::exchange(entries_, std::move(next));
   return RewriteStatus::Ok;
@@ -317,6 +343,17 @@ bool SessionCatalog::Unregister(std::string_view name) {
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
   previous = temp->Remove(temp->default_schema(), name);
   if (!previous) previous = database->Remove(database->default_schema(), name);
+  return previous != nullptr;
+}
+
+bool SessionCatalog::DeclarePrimaryKey(std::string_view schema, std::string_view name,
+                                       const std::vector<std::string>& columns) {
+  DatabaseCatalog::Version previous;
+  std::lock_guard admission(admission_);
+  if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
+  const auto folded = FoldAscii(schema);
+  if (folded.empty() || folded == "temp") previous = temp->DeclarePrimaryKey(temp->default_schema(), name, columns);
+  if (!previous && folded != "temp") previous = database->DeclarePrimaryKey(database->default_schema(), name, columns);
   return previous != nullptr;
 }
 

@@ -50,6 +50,40 @@ def test_ingest_and_metadata(conn):
     assert info["vendor_name"] == "Quixote"
 
 
+def test_declared_primary_key_through_sql(conn):
+    # A connection has no register(); the statement is how it declares a key.
+    people = pa.table({"k": [1, 2, 3], "name": ["a", "b", "a"]})
+    visits = pa.table({"person": [1, 1, 2, 3, 3], "minutes": [5, 6, 7, 8, 9]})
+    query = "SELECT k, name, sum(minutes) AS total FROM people JOIN visits ON k = person GROUP BY k, name ORDER BY k"
+
+    def group_keys(cur):
+        cur.execute("EXPLAIN " + query)
+        (plan,), = cur.fetchall()
+        group = next(stage for stage in plan.split(" -> ") if stage.startswith("group ["))
+        return len(group[len("group ["):].partition("; ")[0].split(", "))
+
+    with conn.cursor() as cur:
+        cur.adbc_ingest("people", people, mode="create")
+        cur.adbc_ingest("visits", visits, mode="create")
+        cur.execute(query)
+        plain = cur.fetch_arrow_table()
+        assert group_keys(cur) == 2
+        cur.execute("ALTER TABLE people ADD PRIMARY KEY (k) NOT ENFORCED")
+        cur.execute("DESCRIBE people")
+        assert [(row[0], row[3]) for row in cur.fetchall()] == [("k", "PRI"), ("name", "")]
+        assert group_keys(cur) == 1
+        cur.execute(query)
+        assert cur.fetch_arrow_table().equals(plain)
+        assert plain.to_pydict() == {"k": [1, 2, 3], "name": ["a", "b", "a"], "total": [11, 7, 17]}
+        # Rows added later are not checked against the key, so it no longer holds.
+        cur.adbc_ingest("people", pa.table({"k": [1], "name": ["twin"]}), mode="append")
+        assert group_keys(cur) == 2
+        cur.execute(query)
+        assert cur.fetch_arrow_table().num_rows == 4
+        with pytest.raises(adbc_dbapi.NotSupportedError, match="NOT ENFORCED"):
+            cur.execute("ALTER TABLE people ADD PRIMARY KEY (k)")
+
+
 def test_errors_map_to_dbapi(conn):
     with conn.cursor() as cur:
         with pytest.raises(adbc_dbapi.ProgrammingError):

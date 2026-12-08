@@ -319,25 +319,44 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
   return {std::move(*acc), std::move(out_cols)};
 }
 
+// The declared primary key of a table, as a dependency over this reference's columns.
+// `cols` are the table's columns in schema order.
+std::vector<KeyDependency> DeclaredKeys(const detail::StoredCatalogObject& obj, const std::vector<ColumnRef>& cols) {
+  if (obj.primary_key.empty()) return {};
+  const auto& fields = obj.table_schema().fields;
+  if (fields.size() != cols.size()) return {};
+  KeyDependency dependency;
+  for (const auto& name : obj.primary_key) {
+    const auto field = std::ranges::find(fields, name, &Field::name);
+    if (field == fields.end()) return {};
+    dependency.key.push_back(cols[static_cast<size_t>(field - fields.begin())].physical);
+  }
+  for (const auto& c : cols) dependency.determined.push_back(c.physical);
+  return {std::move(dependency)};
+}
+
 Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject& obj, bool is_temp,
                             std::string qualifier, const std::vector<std::string>* col_aliases, Position pos) {
   if (const auto* t = std::get_if<detail::TableCatalogEntry>(&obj.payload)) {
     Query q = st.session.FromTable(t->table);
     std::vector<ColumnRef> cols;
     q = RenameToFresh(st, q, std::move(qualifier), cols, col_aliases);
-    return {std::move(q), std::move(cols)};
+    auto keys = DeclaredKeys(obj, cols);
+    return {std::move(q), std::move(cols), std::move(keys)};
   }
   if (const auto* r = std::get_if<detail::QueryCatalogEntry>(&obj.payload)) {
     std::vector<ColumnRef> cols;
     Query q = RenameToFresh(st, r->query, std::move(qualifier), cols, col_aliases);
-    return {std::move(q), std::move(cols)};
+    auto keys = DeclaredKeys(obj, cols);
+    return {std::move(q), std::move(cols), std::move(keys)};
   }
   if (const auto* p = std::get_if<detail::FileCatalogEntry>(&obj.payload)) {
     const auto hooks = FormatHooks(st, p->format, pos);
     Query q = hooks.scan(st.session, p->paths);
     std::vector<ColumnRef> cols;
     q = RenameToFresh(st, q, std::move(qualifier), cols, col_aliases);
-    return {std::move(q), std::move(cols)};
+    auto keys = DeclaredKeys(obj, cols);
+    return {std::move(q), std::move(cols), std::move(keys)};
   }
   const auto& v = std::get<detail::ViewCatalogEntry>(obj.payload);
   const std::string view_key = detail::FoldAscii(obj.catalog) + "." + detail::FoldAscii(obj.schema) + "." +
@@ -594,7 +613,40 @@ Relation ExecuteInnerJoinPair(PlannerState& st, Relation left, Relation right,
     for (const auto& c : combined) clean.push_back(Col(c.physical));
     joined = joined.Select(std::move(clean));
   }
-  return {std::move(joined), std::move(combined)};
+  // The join makes the two columns of every plain column equality equal on every row.
+  std::vector<std::pair<std::string, std::string>> joined_equal;
+  for (const auto& [la, ra] : eqs) {
+    if (la.kind != ExprKind::Column || ra.kind != ExprKind::Column) continue;
+    auto column = [](const ExprAst& c, const std::vector<ColumnRef>& cols) -> const ColumnRef* {
+      if (c.physical.empty()) return ResolveColumn(cols, c.qualifier, c.text, c.pos, true);
+      const auto found = std::ranges::find(cols, c.physical, &ColumnRef::physical);
+      return found == cols.end() ? nullptr : &*found;
+    };
+    const auto* a = column(la, left.columns);
+    const auto* b = column(ra, right.columns);
+    // Equal floating-point values can differ: 0.0 equals -0.0. Such a column
+    // does not tell which of the two the other one holds.
+    if (a && b && !a->type.is_floating() && !b->type.is_floating()) joined_equal.emplace_back(a->physical, b->physical);
+  }
+  // A side keeps one row per key only if each of its rows meets at most one row
+  // of the other side: the join fixes every column of a key that side still has
+  // one row for.
+  auto met_once = [&](const Relation& side, bool is_right) {
+    return std::ranges::any_of(side.keys, [&](const KeyDependency& dependency) {
+      return dependency.unique && std::ranges::all_of(dependency.key, [&](const std::string& k) {
+        return std::ranges::any_of(joined_equal, [&](const auto& pair) { return (is_right ? pair.second : pair.first) == k; });
+      });
+    });
+  };
+  const bool left_stays = met_once(right, true), right_stays = met_once(left, false);
+  for (auto& dependency : left.keys) dependency.unique &= left_stays;
+  for (auto& dependency : right.keys) dependency.unique &= right_stays;
+  // Each side's declared keys still determine its columns in the joined rows.
+  Relation out{std::move(joined), std::move(combined), std::move(left.keys), std::move(left.equal)};
+  std::ranges::move(right.keys, std::back_inserter(out.keys));
+  std::ranges::move(right.equal, std::back_inserter(out.equal));
+  std::ranges::move(joined_equal, std::back_inserter(out.equal));
+  return out;
 }
 
 namespace {
@@ -1130,6 +1182,64 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
   }
 }
 
+// Marks the GROUP BY keys to carry as one value per group instead of comparing
+// them for every row. `rel` holds the declared primary keys of its tables and
+// the columns its inner joins made equal: from a set of columns, a key adds every
+// column of its table, and an equality adds the other column. A key is dropped
+// only while the keys still kept reach it, so the kept keys split the rows
+// exactly as the full list did.
+//
+// Two cost rules narrow that. A carried column costs one stored value per group
+// in every thread; a compared key costs a lookup per row. Nothing is carried
+// when the keys hold a key that is still unique in `rel`: each group is then
+// one row, and there is no second row to save a lookup on. And a decimal stays
+// a key: the value an aggregate keeps for one is several times wider than the
+// key, and it took as long either way.
+std::vector<bool> DeterminedGroupKeys(const Relation& rel, const std::vector<ExprAst>& group_by) {
+  std::vector<bool> determined(group_by.size(), false);
+  if (rel.keys.empty() || group_by.size() < 2) return determined;
+  std::vector<std::string> physical(group_by.size());
+  std::vector<bool> carriable(group_by.size(), false);
+  for (size_t i = 0; i < group_by.size(); ++i) {
+    const auto& g = group_by[i];
+    if (g.kind != ExprKind::Column) continue;
+    const ColumnRef* ref = nullptr;
+    if (g.physical.empty()) ref = ResolveColumn(rel.columns, g.qualifier, g.text, g.pos, true);
+    else if (const auto found = std::ranges::find(rel.columns, g.physical, &ColumnRef::physical); found != rel.columns.end())
+      ref = &*found;
+    if (!ref) continue;
+    physical[i] = ref->physical;
+    carriable[i] = ref->type.id() != TypeId::Decimal128;
+  }
+  // The columns fixed by the kept keys other than `skip`.
+  auto closure = [&](size_t skip) {
+    std::set<std::string> reached;
+    for (size_t i = 0; i < group_by.size(); ++i)
+      if (i != skip && !determined[i] && !physical[i].empty()) reached.insert(physical[i]);
+    for (bool grew = true; grew;) {
+      grew = false;
+      for (const auto& [a, b] : rel.equal) {
+        if (reached.count(a) != reached.count(b)) grew |= reached.insert(a).second | reached.insert(b).second;
+      }
+      for (const auto& dependency : rel.keys) {
+        if (!std::ranges::all_of(dependency.key, [&](const auto& k) { return reached.count(k) != 0; })) continue;
+        for (const auto& column : dependency.determined) grew |= reached.insert(column).second;
+      }
+    }
+    return reached;
+  };
+  const auto all = closure(group_by.size());
+  const bool one_row_per_group = std::ranges::any_of(rel.keys, [&](const KeyDependency& dependency) {
+    return dependency.unique && std::ranges::all_of(dependency.key, [&](const auto& k) { return all.count(k) != 0; });
+  });
+  if (one_row_per_group) return determined;
+  // Later keys go first: a query lists the identifying column before what it describes.
+  for (size_t i = group_by.size(); i-- > 0;) {
+    if (carriable[i]) determined[i] = closure(i).count(physical[i]) != 0;
+  }
+  return determined;
+}
+
 Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
                          const std::vector<OrderAst>& order_by,
                          std::optional<uint64_t> limit, uint64_t offset) {
@@ -1223,6 +1333,11 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     std::vector<Expr> gb_keys;
     gb_keys.reserve(resolved_group_by.size());
     std::vector<ColumnRef> post_cols;
+    // A key that the other keys determine, by a declared primary key, cannot
+    // split a group. It is carried as one value per group instead of compared
+    // for every row.
+    std::vector<Expr> carried;
+    const auto determined = DeterminedGroupKeys(rel, resolved_group_by);
     for (size_t i = 0; i < resolved_group_by.size(); ++i) {
       auto kb = BindExpr(st, resolved_group_by[i], rel.columns);
       const bool key_untyped = kb.is_untyped_null && st.inferred_params && st.params.empty();
@@ -1230,7 +1345,8 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       if (key_untyped) CollectUntypedParams(kb, key_untyped_params);
       if (kb.is_untyped_null) kb = DefaultUntypedNull(st, std::move(kb), Type::Int32);
       std::string kphys = st.FreshCol("__gk");
-      gb_keys.push_back(std::move(kb.expr).Alias(kphys));
+      if (determined[i]) carried.push_back(std::move(kb.expr).AnyValue().Alias(kphys));
+      else gb_keys.push_back(std::move(kb.expr).Alias(kphys));
       genv.keys.push_back({&resolved_group_by[i], kphys, kb.type, key_untyped, key_untyped_params});
       // Preserve qualifier/name if the group key was a bare column so post-agg refs still work.
       std::string q, n = kphys;
@@ -1270,8 +1386,8 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     for (const auto& o : eff_order_by) collect_from(collect_from, o.expr);
 
     // Execute GroupBy (keyed) or Select (global).
-    std::vector<Expr> gb_aggs;
-    gb_aggs.reserve(genv.aggs.size());
+    std::vector<Expr> gb_aggs = std::move(carried);
+    gb_aggs.reserve(gb_aggs.size() + genv.aggs.size());
     for (const auto& a : genv.aggs) {
       gb_aggs.push_back(a.agg_expr);
       post_cols.push_back({"", "", a.physical, detail::FoldAscii(a.physical), a.physical, a.result_type, !a.is_count,
@@ -1296,6 +1412,9 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     // while `rel.columns` now reflects the post-aggregate relation!
     auto pre_cols = std::move(rel.columns);
     rel.columns = std::move(post_cols);
+    // The groups are new rows; what the tables' keys said about the old ones is spent.
+    rel.keys.clear();
+    rel.equal.clear();
 
     // Rewrite any SELECT / HAVING / ORDER BY AST nodes that match a GROUP BY key or collected aggregate
     // directly to their physical columns in `rel.columns`! This makes post-agg decorrelation (e.g. TPC-H Q11!)
@@ -1680,7 +1799,8 @@ Table BuildShowTables(const Session& session) {
   return MakeUtf8Table({"catalog", "schema", "name", "kind"}, std::move(rows));
 }
 
-Table BuildDescribe(const Relation& rel) {
+// `key` lists the physical columns of a described table's declared primary key.
+Table BuildDescribe(const Relation& rel, const std::vector<std::string>& key = {}) {
   const auto& fields = rel.query.schema().fields;
   std::vector<std::vector<std::string>> rows;
   rows.reserve(rel.columns.size());
@@ -1690,9 +1810,10 @@ Table BuildDescribe(const Relation& rel) {
     for (const auto& f : fields) {
       if (f.name == c.physical) nullable = f.nullable;
     }
-    rows.push_back({c.name, c.type.ToString(), nullable ? "YES" : "NO"});
+    const bool in_key = std::ranges::find(key, c.physical) != key.end();
+    rows.push_back({c.name, c.type.ToString(), nullable ? "YES" : "NO", in_key ? "PRI" : ""});
   }
-  return MakeUtf8Table({"column_name", "column_type", "null"}, std::move(rows));
+  return MakeUtf8Table({"column_name", "column_type", "null", "key"}, std::move(rows));
 }
 
 std::string FormatProfileSummary(const std::optional<QueryProfile>& prof) {
@@ -1730,7 +1851,9 @@ Query PlanStatement(const Session& session, const StatementAst& stmt,
       ref.catalog = desc->catalog;
       ref.schema = desc->schema;
       ref.name = desc->name;
-      return session.FromTable(BuildDescribe(ResolveNamedTable(st, ref)));
+      const auto table = ResolveNamedTable(st, ref);
+      // One table reference carries at most its own declared key.
+      return session.FromTable(BuildDescribe(table, table.keys.empty() ? std::vector<std::string>{} : table.keys[0].key));
     }
   }
   throw EngineError(ErrorCode::Invalid, "DDL/COPY statements must be run through Session::Execute()");
@@ -2204,9 +2327,10 @@ detail::SessionCatalog::Existing PutMode(bool or_replace, bool if_not_exists) {
 
 // Drops the visible object named by a DDL target. Session-registered queries are
 // temporary tables, so they are checked before stored temporary objects.
-bool DropObject(detail::SessionCatalog& cat, const std::string& catalog, const std::string& schema,
-                const std::string& name, CatalogObjectKind kind, Position pos,
-                const std::function<bool()>& cancelled = {}) {
+// The schema a statement on an existing object names: "temp", the main schema, or
+// "" for whichever of the two holds the name. Unknown catalogs and schemas fail.
+std::string VisibleSchema(const detail::SessionCatalog& cat, const std::string& catalog, const std::string& schema,
+                          Position pos) {
   const auto folded_catalog = detail::FoldAscii(catalog);
   if (!catalog.empty() && folded_catalog != detail::FoldAscii(cat.database->default_catalog())) {
     Fail(pos, "unknown catalog: " + catalog);
@@ -2217,7 +2341,13 @@ bool DropObject(detail::SessionCatalog& cat, const std::string& catalog, const s
   if (main_only && folded_schema != detail::FoldAscii(cat.database->default_schema())) {
     Fail(pos, "unknown schema: " + schema);
   }
-  return cat.DropVisible(temp_only ? "temp" : main_only ? cat.database->default_schema() : "", name, kind, cancelled);
+  return temp_only ? "temp" : main_only ? cat.database->default_schema() : "";
+}
+
+bool DropObject(detail::SessionCatalog& cat, const std::string& catalog, const std::string& schema,
+                const std::string& name, CatalogObjectKind kind, Position pos,
+                const std::function<bool()>& cancelled = {}) {
+  return cat.DropVisible(VisibleSchema(cat, catalog, schema, pos), name, kind, cancelled);
 }
 
 Query PlanExplained(const Session& session, const StatementAst& stmt,
@@ -2398,6 +2528,13 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
   if (const auto* dt = std::get_if<DropTableAst>(&stmt.body)) {
     const bool dropped = DropObject(*cat, dt->catalog, dt->schema, dt->name, CatalogObjectKind::Table, dt->pos, cancelled);
     if (!dropped && !dt->if_exists) Fail(dt->pos, "table does not exist: " + dt->name);
+    return {std::nullopt, 0};
+  }
+
+  if (const auto* at = std::get_if<AlterTableAst>(&stmt.body)) {
+    check_cancelled();
+    if (!cat->DeclarePrimaryKey(VisibleSchema(*cat, at->catalog, at->schema, at->pos), at->name, at->primary_key))
+      Fail(at->pos, "table does not exist: " + at->name);
     return {std::nullopt, 0};
   }
 

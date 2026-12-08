@@ -32,7 +32,7 @@ from benchmarks.tpch import harness
 from benchmarks.tpch.compare import compare_tables
 from benchmarks.tpch.queries import TPCH_QUERIES
 from benchmarks.tpch.simd_audit import audit_build_simd
-from benchmarks.tpch.spec import TPCH_SPECS, TPCH_TABLES
+from benchmarks.tpch.spec import TPCH_PRIMARY_KEYS, TPCH_SPECS, TPCH_TABLES
 
 
 @dataclass
@@ -318,7 +318,7 @@ def _execute_sql_query(
                     f"disallowed table path {resolved}; expected one of "
                     f"{sorted(p.name for p in allowed_paths)} in the verified tables directory"
                 )
-            session.register(name, resolved)
+            session.register(name, resolved, primary_key=list(TPCH_PRIMARY_KEYS[name]))
         t0 = time.perf_counter()
         c0 = time.process_time()
         query = session.sql(sql_text)

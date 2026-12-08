@@ -1,0 +1,221 @@
+"""A declared primary key: what the SQL planner does with it and how long it lasts."""
+from decimal import Decimal
+
+import pyarrow as pa
+import pytest
+import quixote as qe
+from runtime_factory import make_runtime
+
+
+CUSTOMER = pa.table(
+    {"id": [1, 2, 3, 4], "name": ["ann", "bob", "ann", "dee"], "city": ["x", None, "x", None],
+     "nation": [10, 20, 10, 30], "score": [0.5, 1.5, 0.5, 2.5],
+     "balance": [Decimal("1.50"), Decimal("-2.25"), Decimal("1.50"), Decimal("0.00")]},
+    schema=pa.schema([pa.field("id", pa.int64(), nullable=False), pa.field("name", pa.string(), nullable=False),
+                      pa.field("city", pa.string()), pa.field("nation", pa.int64(), nullable=False),
+                      pa.field("score", pa.float64(), nullable=False),
+                      pa.field("balance", pa.decimal128(12, 2), nullable=False)]))
+ORDERS = pa.table(
+    {"oid": [100, 101, 102, 103, 104, 105], "cust": [1, 1, 2, 3, 3, 3], "amount": [1.5, 2.5, 4.0, 8.0, 8.0, 16.0]},
+    schema=pa.schema([pa.field("oid", pa.int64(), nullable=False), pa.field("cust", pa.int64(), nullable=False),
+                      pa.field("amount", pa.float64(), nullable=False)]))
+NATION = pa.table(
+    {"nkey": [10, 20, 30], "nname": ["north", "south", "east"]},
+    schema=pa.schema([pa.field("nkey", pa.int64(), nullable=False), pa.field("nname", pa.string(), nullable=False)]))
+KEYS = {"customer": ["id"], "orders": ["oid"], "nation": ["nkey"]}
+
+
+@pytest.fixture
+def runtime():
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime:
+        yield runtime
+
+
+def open_session(runtime, keys):
+    session = qe.Session(runtime)
+    for name, data in (("customer", CUSTOMER), ("orders", ORDERS), ("nation", NATION)):
+        session.register(name, data, primary_key=KEYS[name] if keys else None)
+    return session
+
+
+def group_keys(query):
+    """How many keys each GROUP BY of the plan compares."""
+    counts = []
+    for stage in query.explain().split(" -> "):
+        if stage.startswith("group ["):
+            keys, _, values = stage[len("group ["):-1].partition("; ")
+            counts.append(len(keys.split(", ")))
+    return counts
+
+
+# Each query lists the number of keys its GROUP BY compares without and with declared keys.
+QUERIES = [
+    # The key determines its table's other columns, wherever it stands in the list.
+    ("SELECT id, name, city, sum(amount) AS total FROM customer JOIN orders ON id = cust GROUP BY id, name, city", 3, 1),
+    ("SELECT name, id, count(*) AS n FROM customer JOIN orders ON id = cust GROUP BY name, id", 2, 1),
+    # An inner join's equality lets the other table's column stand in for the key.
+    ("SELECT cust, name, city, sum(amount) AS total FROM customer, orders WHERE id = cust GROUP BY cust, name, city", 3, 1),
+    # Through two keys: the customer determines its nation's key, and that key the nation's name.
+    ("SELECT id, name, nname, sum(amount) AS total FROM customer, orders, nation "
+     "WHERE id = cust AND nation = nkey GROUP BY id, name, nname", 3, 1),
+    # A carried column can still be filtered, sorted and computed on after the grouping.
+    ("SELECT id, upper(name) AS shout, count(*) AS n FROM customer JOIN orders ON id = cust "
+     "GROUP BY id, name HAVING name <> 'bob' ORDER BY name DESC, id", 2, 1),
+    ("SELECT id, name, count(DISTINCT amount) AS kinds FROM customer JOIN orders ON id = cust GROUP BY id, name", None, None),
+    # Numbers are carried as strings are, but a decimal stays a key.
+    ("SELECT id, nation, score, name, count(*) AS n FROM customer JOIN orders ON id = cust "
+     "GROUP BY id, nation, score, name", 4, 1),
+    ("SELECT id, balance, name, count(*) AS n FROM customer JOIN orders ON id = cust GROUP BY id, balance, name", 3, 2),
+    # One row per group leaves nothing to save: the table alone, and a join that cannot repeat its rows.
+    ("SELECT id, name, count(*) AS n FROM customer GROUP BY id, name", 2, 2),
+    ("SELECT id, name, nname, count(*) AS n FROM customer JOIN nation ON nation = nkey GROUP BY id, name, nname", 3, 3),
+    ("SELECT oid, name, count(*) AS n FROM orders JOIN customer ON cust = id GROUP BY oid, name", 2, 2),
+    # The nation repeats once per customer, so its name is carried.
+    ("SELECT nkey, nname, count(*) AS n FROM customer JOIN nation ON nation = nkey GROUP BY nkey, nname", 2, 1),
+    # No key is among the columns, so nothing is determined.
+    ("SELECT name, city, count(*) AS n FROM customer JOIN orders ON id = cust GROUP BY name, city", 2, 2),
+    # An expression is compared as written, even over a determined column.
+    ("SELECT id, upper(name) AS shout, count(*) AS n FROM customer JOIN orders ON id = cust GROUP BY id, upper(name)", 2, 2),
+    # An outer join's condition does not make its two columns equal on every row.
+    ("SELECT cust, name, count(*) AS n FROM customer LEFT JOIN orders ON id = cust GROUP BY cust, name", 2, 2),
+]
+
+
+@pytest.mark.parametrize("sql,plain_keys,declared_keys", QUERIES)
+def test_declared_key_changes_the_plan_and_not_the_answer(runtime, sql, plain_keys, declared_keys):
+    with open_session(runtime, False) as plain, open_session(runtime, True) as declared:
+        expected = pa.table(plain.sql(sql).collect())
+        result = pa.table(declared.sql(sql).collect())
+        order = [(name, "ascending") for name in expected.column_names]
+        assert result.schema.equals(expected.schema)
+        assert result.sort_by(order).equals(expected.sort_by(order))
+        assert expected.num_rows > 1
+        if plain_keys is not None:
+            assert group_keys(plain.sql(sql)) == [plain_keys]
+            assert group_keys(declared.sql(sql)) == [declared_keys]
+
+
+def test_two_column_key_needs_both_columns(runtime):
+    lines = pa.table({"order_id": [1, 1, 2], "line": [1, 2, 1], "note": ["a", "b", "c"]})
+    parts = pa.table({"o": [1, 1, 1, 2], "l": [1, 1, 2, 1], "qty": [5, 6, 7, 8]})
+    both = "SELECT order_id, line, note, sum(qty) AS q FROM lines JOIN parts ON order_id = o AND line = l GROUP BY order_id, line, note"
+    half = "SELECT order_id, note, sum(qty) AS q FROM lines JOIN parts ON order_id = o AND line = l GROUP BY order_id, note"
+    with qe.Session(runtime) as session:
+        session.register("lines", lines, primary_key=["line", "ORDER_ID"])
+        session.register("parts", parts)
+        assert group_keys(session.sql(both)) == [2]
+        assert group_keys(session.sql(half)) == [2]
+        assert sorted(pa.table(session.sql(both).collect()).to_pylist(), key=lambda r: (r["order_id"], r["line"])) == [
+            {"order_id": 1, "line": 1, "note": "a", "q": 11}, {"order_id": 1, "line": 2, "note": "b", "q": 7},
+            {"order_id": 2, "line": 1, "note": "c", "q": 8}]
+        described = pa.table(session.sql("DESCRIBE lines").collect()).to_pylist()
+        assert [(r["column_name"], r["key"]) for r in described] == [("order_id", "PRI"), ("line", "PRI"), ("note", "")]
+
+
+def test_equal_floats_do_not_stand_in_for_each_other(runtime):
+    # 0.0 equals -0.0, so the join matches both rows, yet GROUP BY must still show both values of g.
+    left = pa.table({"k": [1], "f": [0.0]})
+    right = pa.table({"g": [0.0, -0.0], "v": [1, 2]})
+    sql = "SELECT f, g, sum(v) AS total FROM a JOIN b ON f = g GROUP BY f, g"
+    with qe.Session(runtime) as plain, qe.Session(runtime) as declared:
+        for session, key in ((plain, None), (declared, ["k"])):
+            session.register("a", left, primary_key=key)
+            session.register("b", right)
+        expected = pa.table(plain.sql(sql).collect())
+        result = pa.table(declared.sql(sql).collect())
+        assert group_keys(declared.sql(sql)) == [2]
+        assert sorted(map(repr, result.to_pylist())) == sorted(map(repr, expected.to_pylist()))
+
+
+def keyed(session, name):
+    described = pa.table(session.sql(f"DESCRIBE {name}").collect()).to_pylist()
+    return [r["column_name"] for r in described if r["key"] == "PRI"]
+
+
+def test_declared_key_lasts_until_the_table_changes(runtime, tmp_path):
+    with qe.Session(runtime) as session:
+        session.register("customer", CUSTOMER, primary_key=["ID"])
+        assert keyed(session, "customer") == ["id"]
+        # A view over the table is not a table with that key.
+        session.execute("CREATE VIEW v AS SELECT * FROM customer")
+        assert keyed(session, "v") == []
+
+        session.register("orders", ORDERS)
+        sql = "SELECT id, name, count(*) AS n FROM {} JOIN orders ON id = cust GROUP BY id, name"
+        assert group_keys(session.sql(sql.format("customer"))) == [1]
+
+        # Nothing checks new rows against the key, so writing to the table drops it.
+        session.execute("INSERT INTO customer VALUES (1, 'twin', NULL, 10, 0.0, 0.00)")
+        assert keyed(session, "customer") == []
+        assert group_keys(session.sql(sql.format("customer"))) == [2]
+        assert sorted(pa.table(session.sql(sql.format("customer")).collect()).to_pylist(), key=repr) == [
+            {"id": 1, "name": "ann", "n": 2}, {"id": 1, "name": "twin", "n": 2},
+            {"id": 2, "name": "bob", "n": 1}, {"id": 3, "name": "ann", "n": 3}]
+
+        session.register("customer", CUSTOMER, primary_key=["id"])
+        assert keyed(session, "customer") == ["id"]
+        session.execute("DELETE FROM customer WHERE id = 4")
+        assert keyed(session, "customer") == []
+
+        session.register("customer", CUSTOMER, primary_key=["id"])
+        session.register("customer", CUSTOMER)
+        assert keyed(session, "customer") == []
+
+        # A registered query and a registered file take a key as a table does.
+        path = tmp_path / "customer.parquet"
+        import pyarrow.parquet as pq
+        pq.write_table(CUSTOMER, path)
+        session.register("scanned", session.scan_parquet(path), primary_key=["id"])
+        session.register("filed", str(path), primary_key=["id"])
+        for name in ("scanned", "filed"):
+            assert keyed(session, name) == ["id"]
+            assert group_keys(session.sql(sql.format(name))) == [1]
+
+
+@pytest.mark.parametrize("key,message", [
+    (["missing"], "primary key column not found"), (["id", "ID"], "listed twice"), ([], "at least one column")])
+def test_rejected_key_leaves_the_table_without_one(runtime, key, message):
+    with qe.Session(runtime) as session:
+        session.register("customer", CUSTOMER.slice(0, 1), primary_key=["id"])
+        with pytest.raises(ValueError, match=message):
+            session.register("customer", CUSTOMER, primary_key=key)
+        # The new rows replaced the old ones, and no key from either call describes them.
+        assert keyed(session, "customer") == []
+        assert pa.table(session.sql("SELECT count(*) AS n FROM customer").collect()).to_pylist() == [{"n": 4}]
+        with pytest.raises(TypeError):
+            session.register("other", CUSTOMER, primary_key=7)
+        assert session.tables() == ["customer"]
+
+
+def test_alter_table_declares_a_key(runtime):
+    sql = "SELECT id, name, count(*) AS n FROM customer JOIN orders ON id = cust GROUP BY id, name"
+    with qe.Session(runtime) as session:
+        session.register("customer", CUSTOMER)
+        session.register("orders", ORDERS)
+        assert session.execute("ALTER TABLE customer ADD PRIMARY KEY (ID) NOT ENFORCED") is None
+        assert keyed(session, "customer") == ["id"]
+        assert group_keys(session.sql(sql)) == [1]
+        # A temporary table of the same name is the one a bare name means.
+        session.execute("CREATE TEMP TABLE customer AS SELECT id, name FROM main.customer WHERE id < 3")
+        assert keyed(session, "customer") == []
+        session.execute("ALTER TABLE customer ADD PRIMARY KEY (name, id) NOT ENFORCED")
+        assert keyed(session, "customer") == ["id", "name"]
+        session.execute("DROP TABLE temp.customer")
+        assert keyed(session, "customer") == ["id"]
+        session.execute("ALTER TABLE main.orders ADD PRIMARY KEY (oid) NOT ENFORCED")
+        assert keyed(session, "orders") == ["oid"]
+
+        session.execute("CREATE VIEW names AS SELECT id, name FROM customer")
+        for statement, error, message in [
+            ("ALTER TABLE customer ADD PRIMARY KEY (id)", NotImplementedError, "NOT ENFORCED"),
+            ("ALTER TABLE customer ADD COLUMN extra BIGINT", NotImplementedError, "ADD PRIMARY KEY"),
+            ("ALTER TABLE customer ADD PRIMARY KEY (missing) NOT ENFORCED", ValueError, "column not found"),
+            ("ALTER TABLE customer ADD PRIMARY KEY (id, id) NOT ENFORCED", ValueError, "listed twice"),
+            ("ALTER TABLE absent ADD PRIMARY KEY (id) NOT ENFORCED", ValueError, "does not exist"),
+            ("ALTER TABLE temp.orders ADD PRIMARY KEY (oid) NOT ENFORCED", ValueError, "does not exist"),
+            ("ALTER TABLE other.orders ADD PRIMARY KEY (oid) NOT ENFORCED", ValueError, "unknown schema"),
+            ("ALTER TABLE names ADD PRIMARY KEY (id) NOT ENFORCED", ValueError, "view"),
+        ]:
+            with pytest.raises(error, match=message):
+                session.execute(statement)
+        assert keyed(session, "customer") == ["id"]

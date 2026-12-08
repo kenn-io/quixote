@@ -228,6 +228,13 @@ struct DropTableAst {
   std::string catalog, schema, name;
 };
 
+// ALTER TABLE name ADD PRIMARY KEY (column, ...) NOT ENFORCED
+struct AlterTableAst {
+  Position pos{};
+  std::string catalog, schema, name;
+  std::vector<std::string> primary_key;
+};
+
 struct CopyAst {
   Position pos{};
   std::shared_ptr<QueryAst> query;
@@ -254,6 +261,7 @@ using StatementBody = std::variant<
     DropViewAst,
     CreateTableAsAst,
     DropTableAst,
+    AlterTableAst,
     CopyAst,
     ShowTablesAst,
     DescribeAst,

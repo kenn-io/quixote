@@ -391,6 +391,7 @@ class Parser {
     if (AtKw("explain")) return ParseExplain();
     if (AtKw("create")) return ParseCreate();
     if (AtKw("drop")) return ParseDrop();
+    if (AtKw("alter")) return ParseAlter();
     if (AtKw("copy")) return ParseCopy();
     if (AtKw("show")) return ParseShow();
     if (AtKw("describe") || AtKw("desc")) return ParseDescribe();
@@ -518,6 +519,23 @@ class Parser {
       return d;
     }
     Fail(Peek().pos, "expected VIEW or TABLE after DROP, got " + Describe(Peek()));
+  }
+
+  AlterTableAst ParseAlter() {
+    AlterTableAst a;
+    a.pos = Peek().pos;
+    ExpectKw("alter");
+    ExpectKw("table");
+    ParseQualifiedName(a.catalog, a.schema, a.name);
+    if (!AtKw("add") || !AtKw("primary", 1) || !AtKw("key", 2))
+      Fail(Peek().pos, "ALTER TABLE only supports ADD PRIMARY KEY (columns) NOT ENFORCED", ErrorCode::NotImplemented);
+    Advance(); Advance(); Advance();
+    a.primary_key = ParseColumnAliasList();
+    // Nothing checks the key, and the statement has to say so.
+    if (!AtKw("not") || !AtKw("enforced", 1))
+      Fail(Peek().pos, "a primary key is not checked; write NOT ENFORCED after its columns", ErrorCode::NotImplemented);
+    Advance(); Advance();
+    return a;
   }
 
   CopyAst ParseCopy() {

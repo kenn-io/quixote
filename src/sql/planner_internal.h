@@ -31,9 +31,26 @@ struct ColumnRef {
   std::vector<size_t> untyped_params;
 };
 
+// A declared primary key of one table reference, by physical column name: rows
+// that agree on `key` agree on every column in `determined`.
+struct KeyDependency {
+  std::vector<std::string> key, determined;
+  // No two rows of the relation share `key`. A join that can repeat the table's
+  // rows clears it; `determined` still holds then. It only says when a rewrite
+  // would not pay, so a subquery joined to the relation afterwards leaves it set.
+  bool unique = true;
+};
+
 struct Relation {
   Query query;
   std::vector<ColumnRef> columns;
+  // What the declared keys of the tables under this relation say about its rows,
+  // and the pairs of columns an inner join made equal on every row. A filter or
+  // a join that only removes or repeats rows leaves both true, and a computed
+  // column gets a new physical name, so neither can come to describe it. A
+  // relation built another way, such as from a query's output, starts empty.
+  std::vector<KeyDependency> keys;
+  std::vector<std::pair<std::string, std::string>> equal;
 };
 
 struct BoundVal {

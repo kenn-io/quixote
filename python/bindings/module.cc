@@ -459,10 +459,21 @@ void Bind(nb::module_& module) {
 #endif
     }, "path"_a, nb::kw_only(), "columns"_a = nb::none(),
        "Scan a local Vortex file or an iterable of files in order. columns limits input fields.\nMetadata is read during planning; data reads run on execution.")
-    .def("register", RegisterSource, "name"_a, "source"_a,
+    .def("register", [](PySession& self, std::string name, nb::handle source, nb::handle primary_key) {
+      // Read the key before registering, so an argument of the wrong kind registers nothing.
+      std::vector<std::string> key;
+      if (!primary_key.is_none()) key = ColumnNames(primary_key);
+      RegisterSource(self, name, source);
+      if (primary_key.is_none()) return;
+      WithoutGil unlock;
+      self.value->DeclarePrimaryKey(name, key);
+    }, "name"_a, "source"_a, nb::kw_only(), "primary_key"_a = nb::none(),
          "Register a SQL table name. source is a Query, Result, Batch, Arrow PyCapsule producer,\n"
          "or a Parquet or Vortex file, directory, glob pattern, or list of them. Arrow streams are materialized once.\n"
-         "Registering an existing name replaces it.")
+         "Registering an existing name replaces it.\n"
+         "primary_key names columns whose values are unique and never null. It is a promise, not a check:\n"
+         "the SQL planner relies on it, and a table that breaks it can give wrong results. Writing to the\n"
+         "table drops it. A key that names an unknown column raises after the table is registered without one.")
     .def("unregister", [](PySession& self, std::string_view name) {
       WithoutGil unlock; return self.value->Unregister(name);
     }, "name"_a, "Remove a registered table or view. Returns False when the name is unknown.")

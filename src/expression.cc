@@ -1205,6 +1205,13 @@ auto ColumnRef(size_t index, Type type, bool nullable) {
   return std::make_shared<BoundExpr>(BoundExpr{Op::Column, type, nullable, index});
 }
 
+// A group has at least one row, so its ANY_VALUE of a value that is never
+// null is never null. A reduction without keys still returns a row for no
+// input, and that row is null.
+bool NeverNullInGroup(const BoundExpr& reduction) {
+  return reduction.op == Op::AnyValue && !reduction.left->nullable;
+}
+
 // Bind the scalar result expressions separately from their aggregate leaves.
 // The input projection computes each operand before a sort can rearrange rows.
 BoundPlan BindDistinctAggregates(const BoundPlan& input, const std::vector<Expr>& keys,
@@ -1236,6 +1243,7 @@ BoundPlan BindDistinctAggregates(const BoundPlan& input, const std::vector<Expr>
     if (node.op == Op::CountDistinct) aggregate.op = Op::Count;
     auto binding = Bind(aggregate, input, true);
     auto reduction = std::make_shared<BoundExpr>(*binding.expr);
+    if (!keys.empty() && NeverNullInGroup(*reduction)) reduction->nullable = binding.field.nullable = false;
     if (reduction->left) {
       auto value = reduction->left;
       if (node.op == Op::CountDistinct && value->type.is_nested())
@@ -1322,6 +1330,11 @@ BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
   for (const auto& expression : aggregates) {
     auto binding = Bind(ExprAccess::Get(expression), input, true);
     if (!binding.aggregate) throw EngineError(ErrorCode::Invalid, "grouped values must be reductions");
+    if (NeverNullInGroup(*binding.expr)) {
+      auto value = std::make_shared<BoundExpr>(*binding.expr);
+      value->nullable = binding.field.nullable = false;
+      binding.expr = std::move(value);
+    }
     plan.values.push_back(std::move(binding.expr));
     plan.schema.fields.push_back(std::move(binding.field));
   }

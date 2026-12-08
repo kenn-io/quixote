@@ -63,6 +63,11 @@ class QUIXOTE_EXPORT Session {
   Query FromSource(std::shared_ptr<BatchSource> source) const;
   void RegisterTable(std::string name, Table table);
   void RegisterQuery(std::string name, Query query);
+  // Declares that no two rows of a registered table share values in `columns`
+  // and that none of those values is null. The declaration is not checked: a
+  // query over a table that breaks it can return wrong results. It lasts until
+  // the name is registered again or the table is modified.
+  void DeclarePrimaryKey(std::string_view table, const std::vector<std::string>& columns);
   bool Unregister(std::string_view name);
   std::vector<CatalogEntry> ListTables() const;
   Schema GetTableSchema(std::string_view name) const;
