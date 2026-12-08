@@ -692,7 +692,10 @@ Still open at 64 cores:
   column. A `GROUP BY` key reached that way from the keys still kept is taken
   out of the key and carried as `ANY_VALUE`. Two rules narrow this: nothing
   is carried when a key that is still unique is among the keys, since each
-  group is then one row, and a decimal stays a key. Measured on a busy shared
+  group is then one row, and a decimal stays a key. A floating-point or
+  nested column, and one whose field has metadata, also stays a key: grouping
+  folds -0.0 into 0.0 and keeps a field's metadata, and `ANY_VALUE` does
+  neither, so the answer would differ. Measured on a busy shared
   128-CPU host (SF 10, 16 threads under a CPU quota, one build with and
   without the TPC-H keys declared, alternating). All 22 queries gave the same
   answers and schemas both ways. Q10 fell from 216–231 ms to 194–208 ms over

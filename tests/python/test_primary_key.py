@@ -60,11 +60,11 @@ QUERIES = [
      "WHERE id = cust AND nation = nkey GROUP BY id, name, nname", 3, 1),
     # A carried column can still be filtered, sorted and computed on after the grouping.
     ("SELECT id, upper(name) AS shout, count(*) AS n FROM customer JOIN orders ON id = cust "
-     "GROUP BY id, name HAVING name <> 'bob' ORDER BY name DESC, id", 2, 1),
+     "GROUP BY id, name HAVING name <> 'ann' OR id = 1 ORDER BY name DESC, id", 2, 1),
     ("SELECT id, name, count(DISTINCT amount) AS kinds FROM customer JOIN orders ON id = cust GROUP BY id, name", None, None),
-    # Numbers are carried as strings are, but a decimal stays a key.
+    # Integers are carried as strings are, but a float and a decimal stay keys.
     ("SELECT id, nation, score, name, count(*) AS n FROM customer JOIN orders ON id = cust "
-     "GROUP BY id, nation, score, name", 4, 1),
+     "GROUP BY id, nation, score, name", 4, 2),
     ("SELECT id, balance, name, count(*) AS n FROM customer JOIN orders ON id = cust GROUP BY id, balance, name", 3, 2),
     # One row per group leaves nothing to save: the table alone, and a join that cannot repeat its rows.
     ("SELECT id, name, count(*) AS n FROM customer GROUP BY id, name", 2, 2),
@@ -86,9 +86,11 @@ def test_declared_key_changes_the_plan_and_not_the_answer(runtime, sql, plain_ke
     with open_session(runtime, False) as plain, open_session(runtime, True) as declared:
         expected = pa.table(plain.sql(sql).collect())
         result = pa.table(declared.sql(sql).collect())
-        order = [(name, "ascending") for name in expected.column_names]
         assert result.schema.equals(expected.schema)
-        assert result.sort_by(order).equals(expected.sort_by(order))
+        if " ORDER BY " not in sql:
+            order = [(name, "ascending") for name in expected.column_names]
+            result, expected = result.sort_by(order), expected.sort_by(order)
+        assert result.equals(expected)
         assert expected.num_rows > 1
         if plain_keys is not None:
             assert group_keys(plain.sql(sql)) == [plain_keys]
@@ -110,6 +112,31 @@ def test_two_column_key_needs_both_columns(runtime):
             {"order_id": 2, "line": 1, "note": "c", "q": 8}]
         described = pa.table(session.sql("DESCRIBE lines").collect()).to_pylist()
         assert [(r["column_name"], r["key"]) for r in described] == [("order_id", "PRI"), ("line", "PRI"), ("note", "")]
+
+
+def test_a_carried_column_comes_out_as_the_key_would(runtime):
+    # Grouping folds -0.0 into 0.0 and keeps a field's metadata. A carried value would do neither,
+    # so such columns stay keys, and only the plain string is carried.
+    people = pa.table(
+        {"id": [1, 2], "f": pa.array([-0.0, float("nan")], pa.float32()), "tag": ["a", "b"], "name": ["x", "y"]},
+        schema=pa.schema([pa.field("id", pa.int64(), nullable=False), pa.field("f", pa.float32(), nullable=False),
+                          pa.field("tag", pa.string(), nullable=False, metadata={"unit": "label"}),
+                          pa.field("name", pa.string(), nullable=False)]))
+    visits = pa.table({"person": [1, 1, 2], "minutes": [5, 6, 7]})
+    sql = ("SELECT id, f, CAST(f AS VARCHAR) AS shown, tag, name, sum(minutes) AS total "
+           "FROM people JOIN visits ON id = person GROUP BY id, f, tag, name ORDER BY id")
+    with qe.Session(runtime) as plain, qe.Session(runtime) as declared:
+        for session, key in ((plain, None), (declared, ["id"])):
+            session.register("people", people, primary_key=key)
+            session.register("visits", visits)
+        expected = pa.table(plain.sql(sql).collect())
+        result = pa.table(declared.sql(sql).collect())
+        assert group_keys(plain.sql(sql)) == [4]
+        assert group_keys(declared.sql(sql)) == [3]
+        assert result.schema.equals(expected.schema, check_metadata=True)
+        assert result.schema.field("tag").metadata == {b"unit": b"label"}
+        assert list(map(repr, result.to_pylist())) == list(map(repr, expected.to_pylist()))
+        assert result.column("shown").to_pylist() == ["0", "nan"]
 
 
 def test_equal_floats_do_not_stand_in_for_each_other(runtime):
@@ -189,12 +216,14 @@ def test_declared_key_lasts_until_the_table_changes(runtime, tmp_path):
 
 
 @pytest.mark.parametrize("key,message", [
-    (["missing"], "primary key column not found"), (["id", "ID"], "listed twice"), ([], "at least one column")])
+    (["missing"], "primary key column not found"), (["id", "ID"], "listed twice"), ([], "at least one column"),
+    # Two columns differ only by case, and SQL could not tell which one a query means either.
+    (["city"], "ambiguous")])
 def test_rejected_key_leaves_the_table_without_one(runtime, key, message):
     with qe.Session(runtime) as session:
         session.register("customer", CUSTOMER.slice(0, 1), primary_key=["id"])
         with pytest.raises(ValueError, match=message):
-            session.register("customer", CUSTOMER, primary_key=key)
+            session.register("customer", CUSTOMER.append_column("CITY", CUSTOMER.column("id")), primary_key=key)
         # The new rows replaced the old ones, and no key from either call describes them.
         assert keyed(session, "customer") == []
         assert pa.table(session.sql("SELECT count(*) AS n FROM customer").collect()).to_pylist() == [{"n": 4}]

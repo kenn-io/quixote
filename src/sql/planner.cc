@@ -1196,11 +1196,17 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
 // one row, and there is no second row to save a lookup on. And a decimal stays
 // a key: the value an aggregate keeps for one is several times wider than the
 // key, and it took as long either way.
+//
+// A carried column must also come out exactly as the key would have. Grouping
+// folds -0.0 into 0.0 and every NaN into one, and a key keeps its field's
+// metadata; an aggregate does neither. So a floating-point or nested column,
+// and one whose field has metadata, stays a key.
 std::vector<bool> DeterminedGroupKeys(const Relation& rel, const std::vector<ExprAst>& group_by) {
   std::vector<bool> determined(group_by.size(), false);
   if (rel.keys.empty() || group_by.size() < 2) return determined;
   std::vector<std::string> physical(group_by.size());
   std::vector<bool> carriable(group_by.size(), false);
+  const auto& fields = rel.query.schema().fields;
   for (size_t i = 0; i < group_by.size(); ++i) {
     const auto& g = group_by[i];
     if (g.kind != ExprKind::Column) continue;
@@ -1210,7 +1216,9 @@ std::vector<bool> DeterminedGroupKeys(const Relation& rel, const std::vector<Exp
       ref = &*found;
     if (!ref) continue;
     physical[i] = ref->physical;
-    carriable[i] = ref->type.id() != TypeId::Decimal128;
+    const auto field = std::ranges::find(fields, ref->physical, &Field::name);
+    carriable[i] = ref->type.id() != TypeId::Decimal128 && !ref->type.is_floating() && !ref->type.is_nested() &&
+                   field != fields.end() && field->metadata.empty();
   }
   // The columns fixed by the kept keys other than `skip`.
   auto closure = [&](size_t skip) {

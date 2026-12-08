@@ -79,9 +79,12 @@ DatabaseCatalog::Version DatabaseCatalog::DeclarePrimaryKey(std::string_view sch
   std::vector<std::string> resolved;
   for (const auto& column : columns) {
     const auto folded = FoldAscii(column);
-    const auto field = std::ranges::find_if(fields, [&](const Field& f) { return FoldAscii(f.name) == folded; });
+    const auto matches = [&](const Field& f) { return FoldAscii(f.name) == folded; };
+    const auto field = std::ranges::find_if(fields, matches);
     if (field == fields.end())
       throw EngineError(ErrorCode::Invalid, "primary key column not found in " + std::string(name) + ": " + column);
+    if (std::ranges::count_if(fields, matches) > 1)
+      throw EngineError(ErrorCode::Invalid, "primary key column is ambiguous in " + std::string(name) + ": " + column);
     if (std::ranges::find(resolved, field->name) != resolved.end())
       throw EngineError(ErrorCode::Invalid, "primary key column listed twice: " + column);
     resolved.push_back(field->name);
