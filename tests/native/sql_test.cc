@@ -16,6 +16,7 @@
 #endif
 #include "test_platform.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <filesystem>
