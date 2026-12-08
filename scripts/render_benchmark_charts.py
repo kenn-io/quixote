@@ -246,11 +246,11 @@ def render_queries_svg(linux: dict, m4: dict, mode: str) -> str:
 
 SCALING_ENGINES = (
     # key, label, dash pattern, marker
-    ("quixote", "Quixote", "", "circle"),
+    ("quixote", "Quixote plans", "", "circle"),
     ("quixote-sql", "Quixote SQL", "5,3", "ring"),
-    ("polars", "Polars", "4,2", "hex"),
+    ("polars", "Polars plans", "4,2", "hex"),
     ("duckdb", "DuckDB", "", "square"),
-    ("acero", "Acero", "6,4", "diamond"),
+    ("acero", "Acero plans", "6,4", "diamond"),
     ("datafusion", "DataFusion", "2,3", "triangle"),
 )
 
@@ -474,7 +474,7 @@ def render_scaling_svg(data: dict, mode: str) -> str:
     p = PALETTES[mode]
     totals = data["totals"]
     w, h = 760, 446
-    left, right, top, bottom = 64, 596, 92, 350
+    left, right, top, bottom = 64, 584, 92, 350
     threads = sorted({n for series in totals.values() for n in series})
     lo_t, hi_t = math.log2(threads[0]), math.log2(threads[-1])
     values = [v for series in totals.values() for v in series.values()]
@@ -577,7 +577,7 @@ def render_scaling_svg(data: dict, mode: str) -> str:
         else:
             color = p["muted"]
         out.append(f'  <text x="{right + 14}" y="{y + 4:.1f}" font-family="{FONT_SANS}" font-size="12" font-weight="{weight}" fill="{color}">{name}</text>')
-        out.append(f'  <text x="{right + 104}" y="{y + 4:.1f}" font-family="{FONT_MONO}" font-size="11" fill="{color}">{sec:.1f}s</text>')
+        out.append(f'  <text x="{right + 114}" y="{y + 4:.1f}" font-family="{FONT_MONO}" font-size="11" fill="{color}">{sec:.1f}s</text>')
 
     versions = data["versions"]
     commits = data.get("commits", {})
@@ -675,8 +675,8 @@ def render_headline_bar_svg(data: dict, mode: str, *, threads: int | None = None
             sql_rows.append((key, label, totals[key][t], _peak_working_gib(reports.get(key, {}).get(t))))
 
     plan_rows = []
-    for key, label in (("quixote", "Quixote plans"), ("polars", f'Polars {versions.get("polars", "")}'.strip()),
-                       ("acero", f'Acero {versions.get("acero", "")}'.strip())):
+    for key, label in (("quixote", "Quixote plans"), ("polars", f'Polars {versions.get("polars", "")} plans'.strip()),
+                       ("acero", f'Acero {versions.get("acero", "")} plans'.strip())):
         if key in totals and t in totals[key]:
             plan_rows.append((key, label, totals[key][t], _peak_working_gib(reports.get(key, {}).get(t))))
 

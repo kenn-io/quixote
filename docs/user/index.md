@@ -27,7 +27,7 @@ dependency.
   <div class="qx-stat">
     <div class="qx-stat-value qx-stat-value--plan">11.95 s</div>
     <div class="qx-stat-label">TPC-H SF 100 (plans)</div>
-    <div class="qx-stat-sub">22 queries, 64 cores. 1.33x faster than Polars.</div>
+    <div class="qx-stat-sub">22 queries, 64 cores. 1.33x faster than Polars plans.</div>
   </div>
   <div class="qx-stat">
     <div class="qx-stat-value">5.5 GiB</div>

@@ -502,7 +502,7 @@ def test_the_chart_names_the_scale_and_engines_that_were_measured(tmp_path: Path
     _rewrite(small / "suite.json", lambda m: m.update(data_scale="10"))
     svg = charts.render_scaling_svg(charts.load_scaling(small), "light")
     assert "TPC-H SF 10 total time by core count" in svg and "SF 100" not in svg
-    assert 'aria-label="TPC-H SF 10 total time from 4 to 8 cores for Quixote and DuckDB"' in svg
+    assert 'aria-label="TPC-H SF 10 total time from 4 to 8 cores for Quixote plans and DuckDB"' in svg
 
 
 def test_one_line_cannot_mix_engine_versions(tmp_path: Path):

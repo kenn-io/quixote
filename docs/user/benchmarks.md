@@ -81,14 +81,14 @@ commit `045a15f` on the 64-core EPYC server with the default 16 GiB runtime /
 - **Against SQL engines:** Quixote SQL beats DuckDB 2.0.1 on 21 of 22 queries
   (DuckDB leads on Q10 at 1.65 s vs. 1.91 s) and beats DataFusion 55.0 on all
   22.
-- **Against Polars 2.2.0 on hand-written plans:** Quixote plans lead on 15 of
-  22 queries (11.95 s vs. 15.92 s), while Polars leads on 7 (Q02, Q04, Q11,
+- **Against Polars 2.2.0 plans:** Quixote plans lead on 15 of
+  22 queries (11.95 s vs. 15.92 s), while Polars plans lead on 7 (Q02, Q04, Q11,
   Q13, Q14, Q17, and Q22).
 
 Median seconds per query (lower is better), with Quixote SQL's peak working
 memory per query.
 
-| Query | Qx plans | Polars | Qx SQL | SQL/plans | SQL peak | DuckDB | DataFusion | Acero |
+| Query | Qx plans | Polars plans | Qx SQL | SQL/plans | SQL peak | DuckDB | DataFusion | Acero |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Q01 | 0.57 s | 1.92 s | 0.64 s | 1.1x | 147 MiB | 1.21 s | 1.53 s | 3.43 s |
 | Q02 | 0.19 s | 0.14 s | 0.21 s | 1.1x | 248 MiB | 0.31 s | 0.60 s | 0.20 s |
@@ -124,7 +124,7 @@ memory per query.
 Total median time for all 22 TPC-H queries at SF 100, pinned to 1 through 64
 physical cores on one AMD EPYC 7763 socket.
 
-| Cores | Qx plans | Qx SQL | Polars | DuckDB | DataFusion | Acero | Plans peak | SQL peak |
+| Cores | Qx plans | Qx SQL | Polars plans | DuckDB | DataFusion | Acero | Plans peak | SQL peak |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 64 | **11.95 s** | **17.94 s** | 15.92 s | 30.15 s | 52.11 s | 100.32 s | 2.5 GiB | 5.5 GiB |
 | 32 | **16.57 s** | **22.45 s** | 22.83 s | 37.69 s | 57.26 s | 106.18 s | 1.8 GiB | 4.8 GiB |
@@ -135,9 +135,9 @@ physical cores on one AMD EPYC 7763 socket.
 | 1 | **382.42 s** | **452.50 s** | 543.98 s | 648.16 s | not run | 1,015.55 s | 1.7 GiB | 3.3 GiB |
 
 Quixote plans scale nearly linearly from 1 to 16 cores (13.7x) and reach 32.0x
-on 64 cores (Polars reaches 34.2x). Quixote SQL scales 12.4x to 16 cores and
+on 64 cores (Polars plans reach 34.2x). Quixote SQL scales 12.4x to 16 cores and
 25.2x to 64 cores (DuckDB reaches 21.5x), beating DuckDB across every core
-count and running faster than Polars' hand-written plans from 1 through 32
+count and running faster than Polars plans from 1 through 32
 cores. Scaling flattens above 32 cores; open work is tracked in
 [#120](https://github.com/kenn-io/quixote/issues/120) (Q13),
 [#121](https://github.com/kenn-io/quixote/issues/121) (Q21), and
