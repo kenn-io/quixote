@@ -119,18 +119,18 @@ sort keys are not selected. Remaining limits include:
   ordering currently relies on Parquet row-group metadata without column
   histograms or distinct-value sketches, and complex multi-subquery plans can
   still lag hand-written physical plans.
-- **Large-scale SQL performance and memory.** In a 64-core SF 100 diagnostic
-  snapshot at commit `6337f6b` (`eval.py --frontend sql`, 128 GiB budget,
-  measured before [#139](https://github.com/kenn-io/quixote/pull/139),
-  [#143](https://github.com/kenn-io/quixote/pull/143), and
-  [#144](https://github.com/kenn-io/quixote/pull/144) landed), all 22 queries
-  passed in 201.41 s total with 52.4 GiB peak working memory (Q17), compared
-  with 12.52 s and 2.5 GiB peak for the 22 hand-written plans. See the
-  [hand-written plans vs. SQL table](benchmarks.md#hand-written-plans-vs-sql-sf-100-64-cores);
-  we will publish an updated SF 100 SQL sweep once the remaining SQL optimizer
-  PRs land. Tracked in issues
-  [#118](https://github.com/kenn-io/quixote/issues/118) and
-  [#119](https://github.com/kenn-io/quixote/issues/119) (see
+- **Remaining speed and memory gap to hand-written plans.** In the verified
+  SF 100 `suite.py` sweep at commit `045a15f`, unmodified SQL passes all 22
+  queries inside the default 8 GiB per-query budget in 17.94 s at 64 cores
+  (5.5 GiB peak on Q10) — 1.68x faster than DuckDB 2.0.1 (30.15 s) and 2.90x
+  faster than DataFusion 55.0 (52.11 s) — compared with 11.95 s (2.5 GiB peak)
+  for the 22 hand-written plans. Seventeen queries are within 1.5x of the
+  hand-written plans; Q10's seven-key `GROUP BY` accounts for the largest gap
+  (1.91 s vs. 0.63 s) and the 5.5 GiB peak. See the
+  [hand-written plans vs. SQL table](benchmarks.md#hand-written-plans-vs-sql-sf-100-64-cores).
+  Tracked in issues
+  [#119](https://github.com/kenn-io/quixote/issues/119) and
+  [#148](https://github.com/kenn-io/quixote/issues/148) (see
   [Contribute with your agent](contribute.md)).
 - **Thread stack depth.** Deeply nested SQL queries need about 1.5 MiB of
   stack, which exceeds the default stack size of secondary threads on macOS

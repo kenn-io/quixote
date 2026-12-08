@@ -469,8 +469,8 @@ def _marker(shape: str, x: float, y: float, color: str, ring: str) -> str:
 def render_scaling_svg(data: dict, mode: str) -> str:
     p = PALETTES[mode]
     totals = data["totals"]
-    w, h = 760, 432
-    left, right, top, bottom = 64, 602, 78, 336
+    w, h = 760, 446
+    left, right, top, bottom = 64, 596, 92, 350
     threads = sorted({n for series in totals.values() for n in series})
     lo_t, hi_t = math.log2(threads[0]), math.log2(threads[-1])
     values = [v for series in totals.values() for v in series.values()]
@@ -509,14 +509,17 @@ def render_scaling_svg(data: dict, mode: str) -> str:
         method_parts.append(f"{_join_names(plan_engines)}: hand-written plans")
     if sql_engines:
         method_parts.append(f"{_join_names(sql_engines)}: SQL")
-    method_note = (" · " + " · ".join(method_parts)) if method_parts else ""
     out = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" '
         f'aria-label="{workload} total time from {threads[0]} to {threads[-1]} cores for {engines}">',
         f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12" fill="{p["card_bg"]}" stroke="{p["border"]}"/>',
         f'  <text x="24" y="34" font-family="{FONT_SANS}" font-size="15" font-weight="650" fill="{p["text"]}">{workload} total time by core count (22 queries)</text>',
-        f'  <text x="24" y="54" font-family="{FONT_SANS}" font-size="11.5" fill="{p["subtle"]}">{cpu}{placement} · log scales · lower is better{method_note}</text>',
+        f'  <text x="24" y="52" font-family="{FONT_SANS}" font-size="11.5" fill="{p["subtle"]}">{cpu}{placement} · log scales · lower is better</text>',
     ]
+    if method_parts:
+        out.append(
+            f'  <text x="24" y="68" font-family="{FONT_SANS}" font-size="11" fill="{p["subtle"]}">{" · ".join(method_parts)}</text>'
+        )
     for sec in y_ticks:
         y = py(sec)
         label = f"{sec:g}s"
@@ -570,7 +573,7 @@ def render_scaling_svg(data: dict, mode: str) -> str:
         else:
             color = p["muted"]
         out.append(f'  <text x="{right + 14}" y="{y + 4:.1f}" font-family="{FONT_SANS}" font-size="12" font-weight="{weight}" fill="{color}">{name}</text>')
-        out.append(f'  <text x="{right + 98}" y="{y + 4:.1f}" font-family="{FONT_MONO}" font-size="11" fill="{color}">{sec:.1f}s</text>')
+        out.append(f'  <text x="{right + 104}" y="{y + 4:.1f}" font-family="{FONT_MONO}" font-size="11" fill="{color}">{sec:.1f}s</text>')
 
     versions = data["versions"]
     commits = data.get("commits", {})

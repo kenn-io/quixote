@@ -17,13 +17,14 @@ Problems ready for an agent are GitHub issues labeled
 [`agent-ready`](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready).
 Each one says what is wrong, how it was measured and what counts as done.
 
-The largest is the [SQL frontend](sql.md#current-planner-limits). It runs
-DuckDB's unmodified TPC-H queries and gets every answer right, and constant
-folding plus tighter decimal literal sizing recently landed. At scale factor
-100, five queries still exceed a 64 GiB budget and the rest are many times
-slower than the hand-written plans that the [benchmarks](benchmarks.md) use.
-Closing that gap means building join reordering, column pruning through joins,
-stronger filter pushdown and tighter subquery planning.
+Two main tracks are open right now. First, the
+[SQL frontend](sql.md#current-planner-limits) now finishes all 22 unmodified
+TPC-H SF 100 queries inside an 8 GiB per-query budget in 17.94 s at 64 cores
+(5.5 GiB peak), compared with 11.95 s (2.5 GiB peak) for the hand-written plans
+on the [benchmarks](benchmarks.md) page; closing that remaining 1.5x gap
+focuses on multi-key `GROUP BY` performance (Q10) and complex subquery plans
+(Q17, Q18, Q21). Second, scaling past 32 cores still leaves room on Q13, Q21,
+and worker blocking waits.
 
 ## How to start
 

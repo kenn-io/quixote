@@ -19,19 +19,17 @@ SQL or by chaining methods such as <code>filter</code>, <code>join</code> and
 </div>
 
 <div class="qx-chart" markdown>
-![TPC-H SF 100 total time from 1 to 64 cores: Quixote, Polars 2.2.0 and Acero (hand-written plans) vs DuckDB 2.0.1 and DataFusion 55.0.0 (SQL)](assets/tpch-sf100-scaling-light.svg#only-light)
-![TPC-H SF 100 total time from 1 to 64 cores: Quixote, Polars 2.2.0 and Acero (hand-written plans) vs DuckDB 2.0.1 and DataFusion 55.0.0 (SQL)](assets/tpch-sf100-scaling-dark.svg#only-dark)
+![TPC-H SF 100 total time from 1 to 64 cores: Quixote, Polars 2.2.0 and Acero (hand-written plans) vs Quixote SQL, DuckDB 2.0.1 and DataFusion 55.0.0 (SQL)](assets/tpch-sf100-scaling-light.svg#only-light)
+![TPC-H SF 100 total time from 1 to 64 cores: Quixote, Polars 2.2.0 and Acero (hand-written plans) vs Quixote SQL, DuckDB 2.0.1 and DataFusion 55.0.0 (SQL)](assets/tpch-sf100-scaling-dark.svg#only-dark)
 
 <p class="qx-chart-note">
-<strong>Not an apples-to-apples SQL benchmark.</strong> All 22 TPC-H queries on
-23 GiB of Parquet across 1 to 64 pinned physical cores on one AMD EPYC 7763
-socket. Quixote and Acero run hand-written physical plans and Polars runs
-hand-written <code>LazyFrame</code> queries (fixing join order and subquery
-structure while still running Polars' lazy optimizer), whereas DuckDB and
-DataFusion plan unmodified SQL themselves. In a 64-core SF 100 diagnostic snapshot at <code>6337f6b</code>
-(before recent SQL optimizer PRs), Quixote's SQL frontend passed all 22 queries
-in 201.41 s (52.4 GiB peak) vs. 12.52 s (2.5 GiB peak) hand-written.
-<a href="benchmarks/#hand-written-plans-vs-sql-sf-100-64-cores">Compare hand-written plans vs. SQL per query</a>.
+All 22 TPC-H queries on 23 GiB of Parquet across 1 to 64 pinned physical cores
+on one AMD EPYC 7763 socket. <strong>Quixote SQL</strong> (17.94 s at 64 cores,
+5.5 GiB peak), DuckDB (30.15 s), and DataFusion (52.11 s) run unmodified SQL;
+<strong>Quixote</strong> (11.95 s, 2.5 GiB peak) and Acero (100.32 s) run
+hand-written physical plans, and Polars (15.92 s) runs hand-written
+<code>LazyFrame</code> queries through its lazy optimizer.
+<a href="benchmarks/#hand-written-plans-vs-sql-sf-100-64-cores">See the per-query breakdown and methodology</a>.
 </p>
 </div>
 
