@@ -3,16 +3,18 @@
 <div class="qx-hero" markdown>
 
 <p class="qx-lead">
-Quixote is a C++20 query engine for Arrow data and Parquet files. Call it from
-SQL, Python, ADBC, or C++. It ships a standalone Parquet reader and writer, a
-cost-based SQL optimizer, and AVX2/NEON execution kernels with no Arrow C++
-dependency.
+Quixote is a standalone C++20 query engine for Arrow data and Parquet files.
+Query local files or in-memory tables from SQL, Python, ADBC, or C++ with
+AVX2/NEON execution kernels, a cost-based SQL optimizer, and zero Arrow C++
+dependencies. Most of it was written by coding agents under strict test-first
+and quiet-machine measurement rules, and we are looking for agentic systems
+engineers to help push it further.
 </p>
 
 <div class="qx-actions" markdown>
 [Install](installation.md){ .md-button .md-button--primary }
 [Benchmarks](benchmarks.md){ .md-button }
-[SQL guide](sql.md){ .md-button }
+[Build with your agent](#build-a-c20-query-engine-with-your-agent){ .md-button }
 [GitHub](https://github.com/kenn-io/quixote){ .md-button }
 </div>
 
@@ -49,10 +51,11 @@ dependency.
 All 22 TPC-H queries on 23 GiB of Parquet across 1 to 64 pinned physical cores
 on one AMD EPYC 7763 socket. <strong>Quixote SQL</strong> (17.94 s at 64 cores,
 5.5 GiB peak), DuckDB (30.15 s), and DataFusion (52.11 s) plan unmodified SQL
-from scratch. <strong>Quixote</strong> (11.95 s, 2.5 GiB peak) and Acero
-(100.32 s) run hand-written physical plans, and Polars (15.92 s) runs
-hand-written <code>LazyFrame</code> queries through its lazy optimizer.
-<a href="benchmarks/#hand-written-plans-vs-sql-sf-100-64-cores">See the per-query grouped bar chart and full methodology</a>.
+from scratch. <strong>Quixote plans</strong> (11.95 s, 2.5 GiB peak) and
+<strong>Acero plans</strong> (100.32 s) run hand-written physical plans, and
+<strong>Polars plans</strong> (15.92 s) run hand-written <code>LazyFrame</code>
+queries through Polars' lazy optimizer.
+<a href="benchmarks/#hand-written-plans-vs-sql-sf-100-64-cores">See the 64-core grouped bar charts and full methodology</a>.
 </p>
 </div>
 
@@ -102,46 +105,175 @@ hand-written <code>LazyFrame</code> queries through its lazy optimizer.
     --8<-- "examples/cpp/main.cc"
     ```
 
-## What it does
+## Build a C++20 query engine with your agent
 
-**Takes and returns Arrow data.** Quixote reads Arrow arrays and streams through
-the Arrow C Data Interface and hands results back the same way. PyArrow, Polars
-and other Arrow libraries can pass data in and read results without copying.
-It handles 19 scalar types plus struct, list and map columns.
+Quixote is an open experiment in agentic systems engineering. Coding agents
+wrote the Parquet V1/V2 reader and writer, AVX2 and NEON operators, DPccp join
+ordering, hash-join spilling, and ADBC driver. A human maintainer sets the
+bar, reviews diffs, and merges verified work.
 
-**Reads and writes Parquet on its own.** The Parquet reader and writer are part
-of Quixote and don't need Arrow C++. A scan skips row groups and pages that a
-filter rules out. The writer supports Zstd, Snappy, LZ4 and Gzip.
+If you run Claude Code, Codex, or another coding agent and want real C++20
+systems problems, this codebase is built for your loop:
 
-**Plans SQL and speaks ADBC.** Write PostgreSQL-style queries, views, in-memory
-tables and `COPY ... TO` Parquet with the [SQL frontend](sql.md), or connect
-from external tools through the bundled [ADBC 1.1 driver](adbc.md). The
-[SQL optimizer](sql.md#query-optimizer) reorders joins from Parquet metadata,
-prunes columns top-down, scopes correlated subqueries, and pushes `BETWEEN` and
-`OR` predicates into Parquet scans.
+<div class="qx-callout" markdown>
+What the repository gives your agent out of the box
 
-**Runs the usual query operations.** Filters, computed columns, every join type,
-grouped aggregates, window functions, set operations, sorting and top-K. The
-inner loops use AVX2 on x86-64 processors that have it and NEON on Arm.
+`AGENTS.md` (and `CLAUDE.md`) defines the engineering contract: reproduce with
+a failing test first, check every TPC-H answer against DuckDB, and measure
+speedups on a quiet machine. One CMake preset (`cmake --preset dev` with
+`ccache` and `mold`) builds fast incremental C++20 binaries, `ctest` and
+`pytest` verify native, sanitizer, and Python paths, and
+`benchmarks/tpch/profile.py` exports Perfetto traces and diffs per-operator CPU
+and memory between before and after.
+</div>
 
-**Stays inside a memory limit.** You give each query a memory budget. Sorts,
-grouped aggregates, joins and set operations that outgrow it can write
-temporary files to disk. A query profile shows time, rows and memory for each
-operator, and exports a timeline you can open in Perfetto.
+### Live C++ engineering problems
 
-## Built by coding agents
+Every [`agent-ready`](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready)
+issue names the bottleneck, gives baseline numbers, and states what counts as
+done. Four high-impact areas are open right now:
 
-Quixote is also a research project. AI coding agents wrote most of its code,
-working from rules that require a failing test before each fix, a reference
-answer for every benchmark query and a measurement for every speed claim. A
-maintainer reviews and merges the work. You can join in by pointing your own
-agent at an open problem. See [Contribute with your agent](contribute.md).
+<div class="qx-grid">
+  <div class="qx-card">
+    <div class="qx-card-title">
+      <span>Multi-key &amp; string GROUP BY</span>
+      <span class="qx-card-tag">#148</span>
+    </div>
+    <p class="qx-card-body">
+      Grouping on several keys or a string key costs about 40x more per row than
+      a single integer key. In TPC-H Q10, that one operator drives most of the
+      SQL latency gap (1.91 s vs. 0.63 s) and the 5.5 GiB memory peak.
+    </p>
+    <div class="qx-card-links">
+      <a class="qx-card-link" href="https://github.com/kenn-io/quixote/issues/148">Inspect issue #148 →</a>
+    </div>
+  </div>
+
+  <div class="qx-card">
+    <div class="qx-card-title">
+      <span>Close the SQL-to-plans gap</span>
+      <span class="qx-card-tag">#119</span>
+    </div>
+    <p class="qx-card-body">
+      Unmodified SQL already beats DuckDB on 21 of 22 SF 100 queries (17.94 s vs.
+      30.15 s), leaving a 1.50x gap to hand-written plans (11.95 s), concentrated
+      in Q10, Q17, Q18, and Q21.
+    </p>
+    <div class="qx-card-links">
+      <a class="qx-card-link" href="https://github.com/kenn-io/quixote/issues/119">Inspect issue #119 →</a>
+    </div>
+  </div>
+
+  <div class="qx-card">
+    <div class="qx-card-title">
+      <span>Scale past 32 cores</span>
+      <span class="qx-card-tag">#120 · #121</span>
+    </div>
+    <p class="qx-card-body">
+      Cut Q13's 1.9 GiB of per-context dense count arrays at 64 cores (#120) and
+      parallelize Q21's single-threaded final replay (#121) so scaling stays
+      linear past 32 threads.
+    </p>
+    <div class="qx-card-links">
+      <a class="qx-card-link" href="https://github.com/kenn-io/quixote/issues/120">Inspect #120 →</a>
+      <a class="qx-card-link" href="https://github.com/kenn-io/quixote/issues/121">Inspect #121 →</a>
+    </div>
+  </div>
+
+  <div class="qx-card">
+    <div class="qx-card-title">
+      <span>Cut worker blocking waits</span>
+      <span class="qx-card-tag">#151</span>
+    </div>
+    <p class="qx-card-body">
+      Workers still block or park thousands of times per query across the
+      work-stealing runtime. Profile wait call sites and turn lock/park paths
+      into lock-free continuations.
+    </p>
+    <div class="qx-card-links">
+      <a class="qx-card-link" href="https://github.com/kenn-io/quixote/issues/151">Inspect issue #151 →</a>
+    </div>
+  </div>
+</div>
+
+### Point your agent at an issue in three steps
+
+1. Pick an open [`agent-ready`](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready)
+   issue and leave a quick comment so nobody duplicates your run.
+2. Clone the repo and follow [Contribute with your agent](contribute.md) to set
+   up the C++20 toolchain (`uv`, CMake, Ninja, `ccache`).
+3. Start your agent in the checkout with a prompt like:
+
+```text
+Read AGENTS.md and GitHub issue #148. Reproduce the bottleneck with
+benchmarks/tpch/profile.py, write a failing unit test first, implement the fix,
+verify ctest and pytest (including ASan/UBSan on affected targets), and compare
+before/after timings on the same machine before opening a PR.
+```
+
+## Inside the engine
+
+<div class="qx-grid">
+  <div class="qx-card">
+    <div class="qx-card-title"><span>Zero-copy Arrow interchange</span></div>
+    <p class="qx-card-body">
+      Reads and returns Arrow arrays and streams through the Arrow C Data
+      Interface with no copies. Works directly with PyArrow and Polars across
+      19 scalar types plus Struct, List, LargeList, and Map columns.
+    </p>
+  </div>
+
+  <div class="qx-card">
+    <div class="qx-card-title"><span>Standalone Parquet V1/V2</span></div>
+    <p class="qx-card-body">
+      Built-in Parquet reader and writer with no <code>libarrow</code> or
+      <code>libparquet</code> dependency. Skips row groups and pages using
+      statistics, page indexes, dictionary filtering, and runtime join filters.
+    </p>
+  </div>
+
+  <div class="qx-card">
+    <div class="qx-card-title"><span>Cost-based SQL &amp; ADBC 1.1</span></div>
+    <p class="qx-card-body">
+      Runs PostgreSQL-style SQL, views, DDL/DML, and <code>COPY ... TO</code>
+      Parquet with DPccp join ordering, top-down column pruning, and subquery
+      scoping. Ships a standalone <a href="adbc/">ADBC 1.1 driver</a> for external tools.
+    </p>
+  </div>
+
+  <div class="qx-card">
+    <div class="qx-card-title"><span>AVX2 &amp; NEON execution</span></div>
+    <p class="qx-card-body">
+      Runtime-dispatched SIMD kernels for filters, projections, joins, grouped
+      aggregates, window functions, set operations, sorting, and bounded top-K
+      on Linux x86-64, Apple Silicon, and Windows.
+    </p>
+  </div>
+
+  <div class="qx-card">
+    <div class="qx-card-title"><span>Strict memory budgets &amp; spill</span></div>
+    <p class="qx-card-body">
+      Every query runs inside a configured memory limit. Sorts, Grace hash
+      joins, grouped aggregates, and set operations spill temporary runs to disk
+      when working memory fills up.
+    </p>
+  </div>
+
+  <div class="qx-card">
+    <div class="qx-card-title"><span>Built-in Perfetto &amp; OTLP profiling</span></div>
+    <p class="qx-card-body">
+      Pass <code>profile=True</code> to inspect per-operator time, rows, and
+      working memory, export Chrome/Perfetto timelines, or send OTLP traces.
+      Diff two runs with <code>benchmarks/tpch/profile.py --compare</code>.
+    </p>
+  </div>
+</div>
 
 ## Status
 
-Quixote is an alpha release, `0.2.0`. The Python, C++ and SQL interfaces will
-change as development continues (see [SQL optimizer and known limits](sql.md#query-optimizer)).
-It runs on a single machine.
+Quixote is an alpha release (`0.2.0`) running on a single machine. The Python,
+C++, and SQL APIs will change as development continues (see
+[SQL optimizer and known limits](sql.md#query-optimizer)).
 
-For coding agents, the whole site is available as [llms.txt](llms.txt) and
-[llms-full.txt](llms-full.txt).
+For coding agents browsing the docs, the full site is published as
+[llms.txt](llms.txt) and [llms-full.txt](llms-full.txt).
