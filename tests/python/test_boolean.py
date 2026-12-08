@@ -138,3 +138,91 @@ def test_boolean_predicates_on_parquet(tmp_path):
             ((qe.col("x") > 0) | (qe.col("y") > 0)) & qe.col("d").is_not_null()).select(
                 (~(qe.col("x") > 0)).alias("flag"), qe.col("d").is_null().alias("null")).collect()
     assert pa.table(result).to_pydict() == {"flag": [None], "null": [False]}
+
+
+def _kleene_or(a, b):
+    return True if a is True or b is True else None if a is None or b is None else False
+
+
+def _kleene_and(a, b):
+    return False if a is False or b is False else None if a is None or b is None else True
+
+
+def _compare(op, a, b):
+    return None if a is None or b is None else op(a, b)
+
+
+@pytest.mark.parametrize("contexts", [1, 4])
+def test_filter_by_disjunction_keeps_exactly_the_true_rows(contexts):
+    # A filter decides OR and AND over plain comparisons arm by arm: the right
+    # arm only sees rows the left arm left undecided. The rows kept must be
+    # those a row-by-row evaluation finds true, with NULL arms, nested arms,
+    # every comparable type, and both as the first filter and after another.
+    import datetime as dt
+    import operator as op
+    import random
+
+    rng = random.Random(7)
+    n = 40_000
+    maybe = lambda value: None if rng.random() < 0.1 else value
+    start = dt.date(1995, 1, 1)
+    data = {
+        "k": list(range(n)),
+        "i": [maybe(rng.randrange(50)) for _ in range(n)],
+        "j": [rng.randrange(50) for _ in range(n)],
+        "small": [rng.randrange(100) for _ in range(n)],
+        "d": [maybe(Decimal(rng.randrange(5000)) / 100) for _ in range(n)],
+        "w": [maybe(Decimal(rng.randrange(-50, 50)) * Decimal(10) ** 25) for _ in range(n)],
+        "day": [maybe(start + dt.timedelta(days=rng.randrange(400))) for _ in range(n)],
+        "s": [maybe(rng.choice(["a", "b", "c", "dd"])) for _ in range(n)],
+        "b": [maybe(rng.random() < 0.3) for _ in range(n)],
+    }
+    table = pa.table({
+        "k": pa.array(data["k"], pa.int64()), "i": pa.array(data["i"], pa.int64()),
+        "j": pa.array(data["j"], pa.int64()), "small": pa.array(data["small"], pa.int32()),
+        "d": pa.array(data["d"], pa.decimal128(15, 2)), "w": pa.array(data["w"], pa.decimal128(38, 0)),
+        "day": pa.array(data["day"], pa.date32()), "s": pa.array(data["s"], pa.string()),
+        "b": pa.array(data["b"], pa.bool_()),
+    })
+    table = pa.Table.from_batches(table.to_batches(max_chunksize=4096))
+    c = qe.col
+    big = Decimal(10) ** 26
+    cutoff = start + dt.timedelta(days=200)
+    cases = {
+        "two comparisons": ((c("i") <= 11) | (c("i") >= 40),
+                            lambda r: _kleene_or(_compare(op.le, r["i"], 11), _compare(op.ge, r["i"], 40))),
+        "three ranges": (((c("d") >= Decimal("1")) & (c("d") <= Decimal("11")))
+                         | ((c("d") >= Decimal("10")) & (c("d") <= Decimal("20")))
+                         | ((c("d") >= Decimal("20")) & (c("d") <= Decimal("30"))),
+                         lambda r: None if r["d"] is None else 1 <= r["d"] <= 30),
+        "nested": (((c("i") < 10) | (c("small") > 90)) & ((c("day") < cutoff) | (c("s") == "b")),
+                   lambda r: _kleene_and(
+                       _kleene_or(_compare(op.lt, r["i"], 10), r["small"] > 90),
+                       _kleene_or(_compare(op.lt, r["day"], cutoff), _compare(op.eq, r["s"], "b")))),
+        "null arms": ((c("i") == 5) | (c("d") > Decimal("25")) | (c("s") != "a"),
+                      lambda r: _kleene_or(_kleene_or(_compare(op.eq, r["i"], 5), _compare(op.gt, r["d"], 25)),
+                                           _compare(op.ne, r["s"], "a"))),
+        "wide decimal": ((c("w") < -big) | (c("w") > big),
+                         lambda r: _kleene_or(_compare(op.lt, r["w"], -big), _compare(op.gt, r["w"], big))),
+        "two columns": ((c("i") < c("j")) | (c("i") == c("j")),
+                        lambda r: _compare(op.le, r["i"], r["j"])),
+        "boolean column": (c("b") | (c("i") < 3),
+                           lambda r: _kleene_or(r["b"], _compare(op.lt, r["i"], 3))),
+        "arithmetic arm": (((c("i") + 1) > 45) | (c("j") < 5),
+                           lambda r: _kleene_or(_compare(op.gt, None if r["i"] is None else r["i"] + 1, 45), r["j"] < 5)),
+        "membership arm": (c("s").is_in(["a", "dd"]) | (c("i") > 45),
+                           lambda r: _kleene_or(None if r["s"] is None else r["s"] in ("a", "dd"),
+                                                _compare(op.gt, r["i"], 45))),
+    }
+    rows_of = [{name: data[name][i] for name in data} for i in range(n)]
+    with make_runtime(cpu_threads=contexts) as runtime, qe.Session(runtime) as session:
+        for name, (predicate, truth) in cases.items():
+            kept = [r["k"] for r in rows_of if truth(r) is True]
+            assert kept and len(kept) < n, name
+            query = session.from_arrow(table)
+            result = pa.table(query.filter(predicate).select("k").collect(max_contexts=contexts))
+            assert sorted(result["k"].to_pylist()) == kept, name
+            later = [k for k in kept if k % 3 != 0]
+            narrowed = session.from_arrow(table).filter((c("k") % 3) != 0).filter(predicate).select("k")
+            result = pa.table(narrowed.collect(max_contexts=contexts))
+            assert sorted(result["k"].to_pylist()) == later, name

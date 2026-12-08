@@ -10,6 +10,10 @@ published to PyPI.
 
 ## Unreleased
 
+- A filter with `OR` between comparisons is faster when an earlier condition
+  has already removed most rows: TPC-H Q19 through SQL runs about 1.2 times
+  faster. Each side of the `OR` is now checked only for the rows the other
+  side has not already accepted.
 - Reading a dictionary-encoded Parquet string column whose values all have
   the same length is about 20% faster. Such columns hold codes, padded
   identifiers, UUIDs and the like.

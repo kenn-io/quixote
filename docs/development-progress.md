@@ -549,6 +549,38 @@ Still open at 64 cores:
   interns five strings per group, and, as an inference from its memory use
   and not a count, about half of its rows repeat the key of the row before,
   which the context's lookup removed before as well.
+- **A filter decides `OR` and `AND` over plain comparisons arm by arm:**
+  Q19 through SQL spent 491 ms of CPU in the `lineitem` filter against 106 ms
+  hand-written. The SQL planner already splits out the conditions every arm
+  of Q19's `OR` shares, so the filter was `l_shipmode IN (...)`,
+  `l_shipinstruct = ...` and an `OR` of three quantity ranges. The `OR` was
+  the cost: the expression evaluator handles a boolean node by reading every
+  operand for every row, one row at a time through a type switch, and it
+  cannot skip a row, because an arm with arithmetic must still report its
+  error. When every leaf is a comparison of columns and literals, a
+  membership or null test on a column, or a Boolean column, no arm can fail.
+  The filter then narrows a copy of the rows by the left arm, narrows the
+  rows the left arm did not keep by the right arm, and merges the two; a
+  nested `AND` narrows in sequence. Any other boolean expression is evaluated
+  whole as before. Measured on a busy shared 128-CPU host (SF 10, 16 threads
+  under a CPU quota, `045a15f` against this change, three alternating
+  rounds): the Q19 filter's CPU fell from 491 ms to 97 ms, Q19 through SQL
+  from 126–152 ms to 101–127 ms, and a `lineitem` filter of the same three
+  conditions from 634–646 ms to 197–201 ms of filter CPU. All 22 queries
+  returned the same answers through SQL and hand-written; no other query
+  moved beyond the host's noise. Limitations and what this does not fix:
+    - An `OR` that is the first condition still runs over every row. The
+      three quantity ranges alone cost 4,263–4,315 ms of filter CPU before
+      and 3,176–3,183 ms after, against 42 ms for one range, which the range
+      path handles with SIMD. Most of that is the comparison itself: the
+      literal `1` is a `DECIMAL(1,0)` and the column a `DECIMAL(15,2)`, so
+      every row is rescaled to compare them. Rescaling the literal once when
+      the expression is bound is the next change.
+    - The order of conditions matters and the planner keeps the written
+      order: the same three conditions with the `OR` first cost 4,816–4,855
+      ms of filter CPU. Ordering conditions by cost is not done.
+    - Measured on Linux x86-64 only, on a host too busy to resolve
+      differences under about 5%.
 - **Dictionary strings of one width are expanded by ID:** the Parquet
   reader copied each dictionary-encoded string through its general path:
   two dictionary offsets read per row, a start position kept per row in

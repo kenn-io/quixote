@@ -6,6 +6,91 @@
 #include "range_selection.h"
 
 namespace quixote::detail {
+namespace {
+// A comparison of two columns or literals of one type, or of two decimals of
+// any scales, a membership or null test on a column, and a Boolean column
+// cannot fail.
+bool CannotFail(const BoundExpr& e) {
+  auto operand = [](const BoundExpr& x) { return x.op == Op::Column || x.op == Op::Literal; };
+  auto decimal = [](const BoundExpr& x) { return x.type.id() == TypeId::Decimal128; };
+  switch (e.op) {
+    case Op::Less: case Op::LessEqual: case Op::Equal: case Op::NotEqual:
+      return operand(*e.left) && operand(*e.right) && !e.left->type.is_nested() &&
+             (e.left->type == e.right->type || (decimal(*e.left) && decimal(*e.right)));
+    case Op::IsIn: case Op::IsNull: case Op::IsNotNull:
+      return e.left->op == Op::Column && !e.left->type.is_nested();
+    case Op::Column:
+      return e.type == Type::Boolean;
+    default:
+      return false;
+  }
+}
+
+// An AND or OR whose every leaf cannot fail may be decided arm by arm: no row
+// that one arm has decided has an error to report from the other. Any other
+// boolean expression is evaluated whole, on its original input, so that a
+// failure in either arm is still raised.
+bool DecidedByArm(const BoundExpr& e) {
+  if (e.op == Op::And || e.op == Op::Or) return DecidedByArm(*e.left) && DecidedByArm(*e.right);
+  return CannotFail(e);
+}
+
+// Narrows `rows[0, active)`, ascending row numbers, to those where `predicate`
+// is true, in place, and returns how many remain. With `all` the input is
+// every row of the batch: `rows` holds nothing yet and `active` is `count`.
+uint64_t Narrow(KernelScratch& scratch, const BoundExpr& predicate, std::span<const Column> input,
+                uint64_t begin, uint64_t count, uint32_t* rows, uint64_t active, bool all) {
+  if (auto matched = SelectColumnPairs(predicate, input, begin, count, std::span(rows, active), all)) return *matched;
+  if (all && (predicate.op == Op::Less || predicate.op == Op::Equal) &&
+      predicate.left->op == Op::Column && predicate.left->type == Type::Int64 &&
+      predicate.right->op == Op::Literal) {
+    const auto& column = input[predicate.left->column];
+    const auto* data = column.values.data() + (column.offset + begin) * 8;
+    return SelectInt64(data, count, predicate.right->value, predicate.op == Op::Less,
+                       reinterpret_cast<std::byte*>(rows), column.validity.size() ?
+                           reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr,
+                       column.offset + begin);
+  }
+  if (predicate.op == Op::And && DecidedByArm(predicate)) {
+    active = Narrow(scratch, *predicate.left, input, begin, count, rows, active, all);
+    return active ? Narrow(scratch, *predicate.right, input, begin, count, rows, active, false) : 0;
+  }
+  if (predicate.op == Op::Or && DecidedByArm(predicate)) {
+    // The expression evaluator reads every operand of a boolean node for
+    // every row, one row at a time. Here the left arm narrows a copy of the
+    // rows, the right arm narrows the rows the left arm did not keep, and the
+    // two ascending results merge. Each leaf runs its typed comparison.
+    auto* resource = scratch.slots.get_allocator().resource();
+    std::pmr::vector<uint32_t> left(active, resource);
+    if (!all) std::copy_n(rows, active, left.data());
+    const auto kept = Narrow(scratch, *predicate.left, input, begin, count, left.data(), active, all);
+    std::pmr::vector<uint32_t> rest(active - kept, resource);
+    uint64_t undecided = 0;
+    for (uint64_t i = 0, l = 0; i < active; ++i) {
+      const auto row = all ? static_cast<uint32_t>(i) : rows[i];
+      if (l < kept && left[l] == row) ++l;
+      else rest[undecided++] = row;
+    }
+    const auto also = undecided
+        ? Narrow(scratch, *predicate.right, input, begin, count, rest.data(), undecided, false) : 0;
+    std::merge(left.begin(), left.begin() + kept, rest.begin(), rest.begin() + also, rows);
+    return kept + also;
+  }
+  uint64_t selected = 0;
+  VisitRows(!all, std::span<const uint32_t>(rows, active), [&](auto index) {
+    VisitExpression(scratch, predicate, input, begin, count,
+        all ? Selection{} : Selection{std::span<const uint32_t>(rows, active)}, [&](auto get, auto is_valid) {
+      for (uint64_t i = 0; i < active; ++i) {
+        const auto row = index(i);
+        rows[selected] = row;
+        selected += is_valid(row) && get(row) != 0;
+      }
+    });
+  });
+  return selected;
+}
+}  // namespace
+
 std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& plan,
     std::span<const Column> input,
     uint64_t begin, uint64_t count, std::pmr::vector<uint32_t>& selection,
@@ -28,41 +113,8 @@ std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& pl
     first = false;
   }
   for (const auto& predicate : std::span(plan.predicates).subspan(prefix ? prefix->predicates : ranges.predicates)) {
-    if (auto matched = SelectColumnPairs(*predicate, input, begin, count,
-                                        std::span(selection).first(active), first)) {
-      active = *matched;
-      if (!active) break;
-      first = false;
-      continue;
-    }
-    uint64_t selected = 0;
-    auto* output = selection.data();
-    if (first && (predicate->op == Op::Less || predicate->op == Op::Equal) &&
-        predicate->left->op == Op::Column && predicate->left->type == Type::Int64 &&
-        predicate->right->op == Op::Literal) {
-      const auto& column = input[predicate->left->column];
-      const auto* data = column.values.data() + (column.offset + begin) * 8;
-      selected = SelectInt64(data, count, predicate->right->value, predicate->op == Op::Less,
-                             reinterpret_cast<std::byte*>(output), column.validity.size() ?
-                                 reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr,
-                             column.offset + begin);
-      active = selected;
-      if (selected == 0) break;
-      first = false;
-      continue;
-    }
-    VisitRows(!first, std::span<const uint32_t>(selection.data(), active), [&](auto index) {
-      VisitExpression(scratch, *predicate, input, begin, count,
-          first ? Selection{} : Selection{std::span<const uint32_t>(selection.data(), active)}, [&](auto get, auto is_valid) {
-        for (uint64_t i = 0; i < active; ++i) {
-          const auto row = index(i);
-          output[selected] = row;
-          selected += is_valid(row) && get(row) != 0;
-        }
-      });
-    });
-    active = selected;
-    if (selected == 0) break;
+    active = Narrow(scratch, *predicate, input, begin, count, selection.data(), first ? count : active, first);
+    if (!active) break;
     first = false;
   }
   return {selection.data(), active};
