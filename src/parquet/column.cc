@@ -341,9 +341,11 @@ void ColumnReader::FinishPage(Page page) {
           DecodeStringPage({data, page_.size()}, page.num_values, format::Encoding::PLAIN);
       if (string_count_ != uint32_t(page.num_values)) Invalid("string dictionary length mismatch");
       dictionary_size_ = page.num_values;
-      single_byte_dictionary_ = string_dictionary_.values.size() == dictionary_size_;
-      for (uint32_t i = 0; single_byte_dictionary_ && i < dictionary_size_; ++i)
-        single_byte_dictionary_ = StringOffset(string_dictionary_, i + 1) == int32_t(i + 1);
+      dictionary_string_width_ = dictionary_size_ ? StringOffset(string_dictionary_, 1) : 0;
+      for (uint32_t i = 1; dictionary_string_width_ && i < dictionary_size_; ++i) {
+        if (StringOffset(string_dictionary_, i + 1) - StringOffset(string_dictionary_, i) != dictionary_string_width_)
+          dictionary_string_width_ = 0;
+      }
       seen_dictionary_ = true;
       return;
     }
@@ -1055,13 +1057,25 @@ Column ColumnReader::ReadStrings(uint32_t count, std::pmr::vector<int16_t>& leve
   auto* ends = reinterpret_cast<int32_t*>(offsets.data());
   ends[0] = 0;
   MutableBuffer bytes, validity;
-  if (dictionary_indices_ && single_byte_dictionary_ && !has_nulls) {
+  const auto width = static_cast<size_t>(dictionary_string_width_);
+  if (dictionary_indices_ && width == 1 && !has_nulls) {
     bytes = MutableBuffer::Allocate(budget_, rows);
     auto* out = bytes.data();
     for (size_t i = 0; i < rows; ++i) {
       auto row = selection ? (*selection)[i] : i;
       ends[i + 1] = i + 1;
       out[i] = source_bytes[indices[row]];
+    }
+  } else if (dictionary_indices_ && width > 1 && !has_nulls && rows <= size_t{INT32_MAX} / width) {
+    // Entries of one width need no offset lookup: the ID gives the source
+    // position and the row gives the destination. The general path below
+    // reads two offsets per row and keeps a start for each in scratch.
+    bytes = MutableBuffer::Allocate(budget_, rows * width);
+    auto* out = bytes.data();
+    for (size_t i = 0; i < rows; ++i) {
+      const auto row = selection ? (*selection)[i] : i;
+      ends[i + 1] = static_cast<int32_t>((i + 1) * width);
+      std::memcpy(out + i * width, source_bytes + size_t{indices[row]} * width, width);
     }
   } else {
     // Resolve the packed position just once per survivor. Cache the byte

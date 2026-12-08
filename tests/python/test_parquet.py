@@ -15,6 +15,45 @@ pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
                                 reason="requires the optional Parquet component")
 
 
+@pytest.mark.parametrize("width", [1, 2, 15, 36])
+@pytest.mark.parametrize("version", ["1.0", "2.0"])
+@pytest.mark.parametrize("string_type", [pa.string(), pa.large_string()])
+def test_dictionary_strings_of_one_width(tmp_path, width, version, string_type):
+    # A dictionary whose entries all have one width is expanded by ID, with no
+    # offset lookup. The values must match for dense and filtered reads, for a
+    # column with nulls, and for a column whose second row group has a
+    # dictionary of mixed widths.
+    n = 20_000
+    labels = [chr(ord("a") + i) for i in range(26)] if width == 1 else [f"{i:0{width}d}" for i in range(97)]
+    fixed = [labels[i * 7 % len(labels)] for i in range(n)]
+    mixed = [label if i < n // 2 else label + "x" * (i % 3) for i, label in enumerate(fixed)]
+    table = pa.table({
+        "k": pa.array(range(n), pa.int64()),
+        "fixed": pa.array(fixed, string_type),
+        "nullable": pa.array([None if i % 11 == 0 else label for i, label in enumerate(fixed)], string_type),
+        "mixed": pa.array(mixed, string_type),
+    })
+    path = tmp_path / "labels.parquet"
+    pq.write_table(table, path, use_dictionary=True, row_group_size=n // 2, data_page_size=4096,
+                   data_page_version=version, compression="zstd")
+    metadata = pq.ParquetFile(path).metadata
+    assert metadata.num_row_groups == 2
+    for group in range(2):
+        for column in range(1, 4):
+            chunk = metadata.row_group(group).column(column)
+            assert {"RLE_DICTIONARY", "PLAIN_DICTIONARY"} & set(chunk.encodings)
+            assert chunk.dictionary_page_offset is not None
+    sparse = list(range(3, n, 997))
+    for threads in (1, 4):
+        with make_runtime(cpu_threads=threads, io_threads=1) as runtime, qe.Session(runtime) as session:
+            scan = session.scan_parquet(path)
+            assert pa.table(scan.collect()).sort_by("k").equals(table)
+            dense = scan.filter((qe.col("k") >= 100) & (qe.col("k") < n - 100))
+            assert pa.table(dense.collect()).sort_by("k").equals(table.slice(100, n - 200))
+            picked = scan.filter(qe.col("k").is_in(sparse))
+            assert pa.table(picked.collect()).sort_by("k").equals(table.take(sparse))
+
+
 @pytest.mark.parametrize("kind", ["int64", "date32", "decimal32", "decimal64"])
 @pytest.mark.parametrize("codec", ["NONE", "zstd"])
 @pytest.mark.parametrize("version", ["1.0", "2.0"])

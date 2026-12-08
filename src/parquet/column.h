@@ -112,7 +112,9 @@ class ColumnReader {
   Buffer dictionary_matches_;
   std::optional<std::span<const uint8_t>> plain_strings_;
   uint32_t string_index_ = 0, string_count_ = 0;
-  bool dictionary_indices_ = false, single_byte_dictionary_ = false;
+  bool dictionary_indices_ = false;
+  // The width every entry of the string dictionary has, or zero when they differ.
+  int32_t dictionary_string_width_ = 0;
   void ReadIndices(std::span<uint32_t> out);
   int ReadLevels(int count, std::pmr::vector<int16_t>& levels);
   uint8_t StorageWidth() const { return encoding_.bytes <= 4 ? 4 : encoding_.bytes <= 8 ? 8 : 16; }
