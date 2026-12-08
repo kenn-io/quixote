@@ -217,6 +217,7 @@ class GroupState {
   GroupScratch scratch;
   StringPool strings;
   AggregateStorage aggregate_storage;
+  KeptStrings kept_strings;  // of aggregate_storage
   const BoundPlan& plan;
  private:
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)

@@ -1049,6 +1049,57 @@ void AppendedGroupsMergeToOnePerKey() {
 }
 #endif
 
+// ANY_VALUE stores a text once for the groups that keep it, while the column
+// has few enough kinds for its table. Whatever the table does, each call
+// returns a string equal to the text it was given.
+void AnyValueStringsAreShared() {
+  using namespace quixote::detail;
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
+  BudgetResource resource(budget);
+  const int few_column = 0, some_column = 0, many_column = 0, twin_column = 0;
+  struct Storage {
+    explicit Storage(std::pmr::memory_resource* resource) : strings(resource), kept(resource) {}
+    std::pmr::vector<std::pmr::string> strings;
+    KeptStrings kept;
+    size_t Keep(const std::string& text, const void* column) {
+      const auto index = kept.Keep(strings, text, column);
+      CHECK(std::string_view(strings[index]) == text);
+      return index;
+    }
+  };
+  {
+    Storage storage(&resource);
+    for (int i = 0; i < 100000; ++i) storage.Keep("kind-" + std::to_string(i % 5), &few_column);
+    CHECK(storage.strings.size() == 5);
+    CHECK(storage.Keep("", &few_column) == storage.Keep("", &few_column));
+  }
+  {
+    // The table grows several times on the way to 3,000 kinds, in any order of arrival.
+    Storage storage(&resource);
+    constexpr int kinds = 3000, rounds = 40;
+    for (int i = 0; i < kinds * rounds; ++i) storage.Keep("Clerk#" + std::to_string((i * 7919) % kinds), &some_column);
+    CHECK(storage.strings.size() == kinds);
+    // A column of more kinds than its table may hold stops looking: its texts
+    // are stored again. Another column's table is not disturbed.
+    const auto before = storage.strings.size();
+    for (int i = 0; i < 20000; ++i) storage.Keep("name-" + std::to_string(i), &many_column);
+    CHECK(storage.strings.size() == before + 20000);
+    for (int i = 0; i < 20000; ++i) storage.Keep("name-" + std::to_string(i), &many_column);
+    CHECK(storage.strings.size() == before + 40000);
+    for (int i = 0; i < kinds; ++i) storage.Keep("Clerk#" + std::to_string(i), &some_column);
+    CHECK(storage.strings.size() == before + 40000);
+  }
+  {
+    // Texts that differ only in the middle are different kinds.
+    Storage storage(&resource);
+    const std::string left = "aaaaaaaa-left-bbbbbbbb", right = "aaaaaaaa-rght-bbbbbbbb";
+    const auto first = storage.Keep(left, &twin_column);
+    CHECK(storage.Keep(left, &twin_column) == first);
+    CHECK(storage.Keep(right, &twin_column) != first);
+    CHECK(std::string_view(storage.strings[first]) == left);
+  }
+}
+
 int main(int argc, char** argv) {
   try {
     // Registered separately so the sanitizer run keeps each test within its timeout.
@@ -1079,6 +1130,7 @@ int main(int argc, char** argv) {
     LargeIntegerGroupsWithNulls();
 #endif
     GrowthStreamingAndBudget(); FailureAndCancellation();
+    AnyValueStringsAreShared();
     MergeYieldsAndCancels(false); MergeYieldsAndCancels(true);
     IdleMergeContextSleeps();
     FinalGroupWakeCanRunCancellationHook();

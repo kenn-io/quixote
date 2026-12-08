@@ -76,6 +76,25 @@ struct AggregateStorage {
   std::pmr::vector<Moments> moments;
 };
 
+// ANY_VALUE never changes the string it keeps, so groups that keep the same
+// text can share one. Each column has a table of the strings it has kept, as
+// one more than their index in the storage. A column with more kinds than the
+// table may hold has little to share: its table is dropped and each further
+// text is stored without a lookup. The tables belong to one storage and must
+// be replaced whenever it is.
+struct KeptStrings {
+  explicit KeptStrings(std::pmr::memory_resource* resource) : columns(resource) {}
+  struct Column {
+    const void* id;
+    std::pmr::vector<uint32_t> slots;
+    uint32_t kinds = 0;
+  };
+  std::pmr::vector<Column> columns;
+  // The index in `strings` of a string equal to `text`, added if the column
+  // has none on record. `column` tells one aggregate's strings from another's.
+  size_t Keep(std::pmr::vector<std::pmr::string>& strings, std::string_view text, const void* column);
+};
+
 struct NestedScratch;
 struct KernelScratch {
   explicit KernelScratch(std::pmr::memory_resource* resource) : slots(resource), aggregate_storage(resource) {}

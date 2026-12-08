@@ -177,9 +177,15 @@ void Store(const BoundExpr& e, Int128 v, Accumulator& a, DecimalSum* d) {
   else
     a.sum = static_cast<uint64_t>(v);
 }
-void UpdateStringExtremum(Op op, std::string_view candidate, Accumulator& state,
-                          AggregateStorage& aggregate_storage) {
+void UpdateStringExtremum(const BoundExpr& e, std::string_view candidate, Accumulator& state,
+                          AggregateStorage& aggregate_storage, KeptStrings* kept) {
+  const auto op = e.op;
   if (!state.count) {
+    if (op == Op::AnyValue && kept) {
+      state.sum = kept->Keep(aggregate_storage.strings, candidate, &e);
+      return;
+    }
+    // MIN and MAX replace their string in place, so each group owns its own.
     state.sum = aggregate_storage.strings.size();
     aggregate_storage.strings.emplace_back(candidate);
     return;
@@ -192,6 +198,43 @@ void AddDouble(Accumulator& a, double value) {
   a.sum = std::bit_cast<uint64_t>(std::bit_cast<double>(a.sum) + value);
 }
 }  // namespace
+size_t KeptStrings::Keep(std::pmr::vector<std::pmr::string>& strings, std::string_view text, const void* column) {
+  // At least twice as many slots as kinds keeps a lookup to a probe or two,
+  // and the largest table, of 128 KiB, fits the second-level cache.
+  constexpr size_t kFewestSlots = 64, kMostKinds = 16384;
+  auto found = std::ranges::find(columns, column, &Column::id);
+  if (found == columns.end()) {
+    columns.push_back({column, std::pmr::vector<uint32_t>(kFewestSlots, 0, columns.get_allocator())});
+    found = columns.end() - 1;
+  }
+  auto& [_, slots, kinds] = *found;
+  const auto index = strings.size();
+  // An index past 32 bits cannot be recorded; nor can anything once the table is gone.
+  if (slots.empty() || index >= UINT32_MAX) {
+    strings.emplace_back(text);
+    return index;
+  }
+  auto place = [&](std::string_view value) -> uint32_t& {
+    const auto mask = slots.size() - 1;
+    auto at = std::hash<std::string_view>{}(value) & mask;
+    while (slots[at] && strings[slots[at] - 1] != value) at = (at + 1) & mask;
+    return slots[at];
+  };
+  auto& slot = place(text);
+  if (slot) return slot - 1;
+  strings.emplace_back(text);
+  slot = static_cast<uint32_t>(index + 1);
+  if (++kinds == kMostKinds) {
+    std::pmr::vector<uint32_t>(columns.get_allocator()).swap(slots);
+    return index;
+  }
+  if (kinds * 2 <= slots.size()) return index;
+  std::pmr::vector<uint32_t> old(std::min(slots.size() * 4, kMostKinds * 2), 0, columns.get_allocator());
+  old.swap(slots);
+  for (const auto entry : old)
+    if (entry) place(strings[entry - 1]) = entry;
+  return index;
+}
 bool ExtendedOp(const BoundExpr& e) {
   return e.op == Op::Cast || e.op == Op::Modulo || e.op == Op::Divide || e.op == Op::Negate ||
          (e.right &&
@@ -268,7 +311,7 @@ void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& righ
   }
 }
 void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accumulator& a,
-                        DecimalSum* wide, AggregateStorage& aggregate_storage) {
+                        DecimalSum* wide, AggregateStorage& aggregate_storage, KeptStrings* kept) {
   if (v.validity && !bits::GetBit(v.validity, v.offset + row)) return;
   if (e.type.is_nested()) {
     if (!a.count) {
@@ -277,7 +320,7 @@ void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accum
       AppendCell(saved, e.type, CellAt(e.type, v, row));
     }
   } else if (e.type.has_byte_offsets()) {
-    UpdateStringExtremum(e.op, *ReadString(v, row), a, aggregate_storage);
+    UpdateStringExtremum(e, *ReadString(v, row), a, aggregate_storage, kept);
   } else {
     auto value = ReadLane(v, row);
     if (IsVariance(e.op)) {
@@ -304,10 +347,10 @@ void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accum
   ++a.count;
 }
 void MergeExtended(const BoundExpr& e, Accumulator& a, DecimalSum* wide, AggregateStorage& aggregate_storage,
-                   const Accumulator& b, const DecimalSum* other, const AggregateStorage& source) {
+                   const Accumulator& b, const DecimalSum* other, const AggregateStorage& source, KeptStrings* kept) {
   if (!b.count) return;
   if (e.type.has_byte_offsets() || e.type.is_nested()) {
-    UpdateStringExtremum(e.op, source.strings[b.sum], a, aggregate_storage);
+    UpdateStringExtremum(e, source.strings[b.sum], a, aggregate_storage, kept);
   } else if (IsVariance(e.op)) {
     const auto& from = source.moments[b.sum];
     if (!a.count) {

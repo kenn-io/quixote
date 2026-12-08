@@ -324,7 +324,8 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
       for (size_t r = 0; r < rows; ++r) {
         auto id = ids[r];
         AccumulateExtended(expr,v,selection ? (*selection)[r] : r,state[size_t(id)*aggregates+c],
-                           WideAggregate(expr) ? &groups.Decimal(id,c) : nullptr, groups.aggregate_storage);
+                           WideAggregate(expr) ? &groups.Decimal(id,c) : nullptr, groups.aggregate_storage,
+                           &groups.kept_strings);
       }
       continue;
     }
