@@ -127,76 +127,11 @@ speedups on a quiet machine. One CMake preset (`cmake --preset dev` with
 and memory between before and after.
 </div>
 
-### Live C++ engineering problems
-
-Every [`agent-ready`](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready)
-issue names the bottleneck, gives baseline numbers, and states what counts as
-done. Four high-impact areas are open right now:
-
-<div class="qx-grid">
-  <div class="qx-card">
-    <div class="qx-card-title">
-      <span>Multi-key &amp; string GROUP BY</span>
-      <span class="qx-card-tag">#148</span>
-    </div>
-    <p class="qx-card-body">
-      Grouping on several keys or a string key costs about 40x more per row than
-      a single integer key. In TPC-H Q10, that one operator drives most of the
-      SQL latency gap (1.91 s vs. 0.63 s) and the 5.5 GiB memory peak.
-    </p>
-    <div class="qx-card-links">
-      <a class="qx-card-link" href="https://github.com/kenn-io/quixote/issues/148">Inspect issue #148 →</a>
-    </div>
-  </div>
-
-  <div class="qx-card">
-    <div class="qx-card-title">
-      <span>Close the SQL-to-plans gap</span>
-      <span class="qx-card-tag">#119</span>
-    </div>
-    <p class="qx-card-body">
-      Unmodified SQL already beats DuckDB on 21 of 22 SF 100 queries (17.94 s vs.
-      30.15 s), leaving a 1.50x gap to hand-written plans (11.95 s), concentrated
-      in Q10, Q17, Q18, and Q21.
-    </p>
-    <div class="qx-card-links">
-      <a class="qx-card-link" href="https://github.com/kenn-io/quixote/issues/119">Inspect issue #119 →</a>
-    </div>
-  </div>
-
-  <div class="qx-card">
-    <div class="qx-card-title">
-      <span>Scale past 32 cores</span>
-      <span class="qx-card-tag">#120 · #121</span>
-    </div>
-    <p class="qx-card-body">
-      Cut Q13's 1.9 GiB of per-context dense count arrays at 64 cores (#120) and
-      parallelize Q21's single-threaded final replay (#121) so scaling stays
-      linear past 32 threads.
-    </p>
-    <div class="qx-card-links">
-      <a class="qx-card-link" href="https://github.com/kenn-io/quixote/issues/120">Inspect #120 →</a>
-      <a class="qx-card-link" href="https://github.com/kenn-io/quixote/issues/121">Inspect #121 →</a>
-    </div>
-  </div>
-
-  <div class="qx-card">
-    <div class="qx-card-title">
-      <span>Cut worker blocking waits</span>
-      <span class="qx-card-tag">#151</span>
-    </div>
-    <p class="qx-card-body">
-      Workers still block or park thousands of times per query across the
-      work-stealing runtime. Profile wait call sites and turn lock/park paths
-      into lock-free continuations.
-    </p>
-    <div class="qx-card-links">
-      <a class="qx-card-link" href="https://github.com/kenn-io/quixote/issues/151">Inspect issue #151 →</a>
-    </div>
-  </div>
-</div>
-
-### Point your agent at an issue in three steps
+Open work spans the SQL query optimizer, vectorized AVX2/NEON execution
+kernels, multi-key hashing and grouping, Parquet decoding, and scaling past 32
+cores. Browse open [`agent-ready` issues on GitHub](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready),
+each with baseline measurements and clear acceptance criteria, then point your
+agent at one:
 
 1. Pick an open [`agent-ready`](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready)
    issue and leave a quick comment so nobody duplicates your run.
@@ -205,10 +140,10 @@ done. Four high-impact areas are open right now:
 3. Start your agent in the checkout with a prompt like:
 
 ```text
-Read AGENTS.md and GitHub issue #148. Reproduce the bottleneck with
-benchmarks/tpch/profile.py, write a failing unit test first, implement the fix,
-verify ctest and pytest (including ASan/UBSan on affected targets), and compare
-before/after timings on the same machine before opening a PR.
+Read AGENTS.md and GitHub issue #<N>. Reproduce the problem with a failing test
+or benchmarks/tpch/profile.py, implement the fix, verify ctest and pytest
+(including ASan/UBSan on affected targets), and compare before/after timings on
+the same machine before opening a PR.
 ```
 
 ## Inside the engine

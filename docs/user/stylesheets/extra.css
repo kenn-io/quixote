@@ -213,21 +213,6 @@ html {
   font-weight: 650;
   color: var(--qx-text);
   line-height: 1.35;
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 0.5rem;
-}
-
-.qx-card-tag {
-  font-family: var(--md-code-font-family);
-  font-size: 0.66rem;
-  font-weight: 600;
-  color: var(--qx-accent);
-  background: var(--qx-accent-soft);
-  padding: 0.1rem 0.42rem;
-  border-radius: 999px;
-  white-space: nowrap;
 }
 
 .qx-card-body {
@@ -239,19 +224,6 @@ html {
 
 .qx-card-body code {
   font-size: 0.7rem;
-}
-
-.qx-card-links {
-  display: flex;
-  gap: 0.9rem;
-  margin-top: auto;
-  padding-top: 0.25rem;
-}
-
-.qx-card a.qx-card-link {
-  font-size: 0.72rem;
-  font-weight: 600;
-  text-decoration: none;
 }
 
 /* Agentic contributor callout */
