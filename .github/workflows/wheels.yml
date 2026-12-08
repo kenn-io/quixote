@@ -10,7 +10,9 @@ on:
 
 concurrency:
   # A new push to a pull request replaces its unfinished run.
-  group: wheels-${{ github.event.pull_request.number || github.run_id }}
+  # Serialize main runs so the next run starts from the previous run's cache;
+  # a newer push replaces any older queued main run.
+  group: wheels-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main') || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -94,11 +96,21 @@ jobs:
         with:
           name: quixote-source
           path: build/release/source
-      - name: Reuse compiler cache
-        # Pull requests and main reuse earlier objects. A release tag or a
-        # manual run compiles everything from source.
+      - name: Restore matching compiler cache
+        # Pull requests and main reuse earlier objects; release tags and manual
+        # runs compile from source. Check the header/build-config hash across
+        # both the current branch and main before falling back so a stale PR
+        # cache cannot shadow a newer matching cache on main.
+        id: ccache-restore
         if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
-        uses: actions/cache@v6.1.0
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: prefix/ccache-store
+          key: ccache-wheels-${{ matrix.platform }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'pyproject.toml', 'cmake/**', 'include/**', 'src/**/*.h', 'src/**/*.hpp', 'python/bindings/**/*.h', 'third_party/**/*.h', 'tests/support/**/*.h') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-wheels-${{ matrix.platform }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'pyproject.toml', 'cmake/**', 'include/**', 'src/**/*.h', 'src/**/*.hpp', 'python/bindings/**/*.h', 'third_party/**/*.h', 'tests/support/**/*.h') }}-
+      - name: Restore fallback compiler cache
+        if: (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && steps.ccache-restore.outputs.cache-matched-key == ''
+        uses: actions/cache/restore@v6.1.0
         with:
           path: prefix/ccache-store
           key: ccache-wheels-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -163,7 +175,9 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           uv run --no-sync python scripts/workspace.py check
-          uv run --no-sync pytest tests/tools/test_qualify_install.py::test_sdk_inventory_records_installed_library_and_header_before_relocation -q
+          uv run --no-sync pytest \
+            tests/tools/test_qualify_install.py::test_sdk_inventory_records_installed_library_and_header_before_relocation \
+            tests/tools/test_qualify_install.py::test_staged_nanobind_avoids_rebuilds_and_ccache_misses_across_venvs -q
       - name: Qualify standalone C++ SDK from the common source
         if: runner.os != 'Windows'
         run: |
@@ -269,6 +283,12 @@ jobs:
           path: build/release/candidates/
           if-no-files-found: error
           retention-days: 7
+      - name: Save compiler cache
+        if: (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && steps.ccache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: prefix/ccache-store
+          key: ${{ steps.ccache-restore.outputs.cache-primary-key }}
 
   verify:
     needs: wheels
