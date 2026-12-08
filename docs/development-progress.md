@@ -549,6 +549,32 @@ Still open at 64 cores:
   interns five strings per group, and, as an inference from its memory use
   and not a count, about half of its rows repeat the key of the row before,
   which the context's lookup removed before as well.
+- **Dictionary strings of one width are expanded by ID:** the Parquet
+  reader copied each dictionary-encoded string through its general path:
+  two dictionary offsets read per row, a start position kept per row in
+  scratch, and a second pass to copy. When every entry of the dictionary has
+  the same width the ID gives the source position and the row the
+  destination, so one pass with no offset lookup is enough. One-byte entries
+  already had such a path; this covers every other width, for rows without
+  nulls and 32-bit offsets. The idea comes from a study of string views on a
+  research branch, which measured it as a patch at 18% on `SELECT o_clerk
+  FROM orders` over 14 paired runs. Measured here on a busy shared 128-CPU host (SF 10, 4 threads
+  under a CPU quota, `045a15f` against this change, five alternating rounds,
+  best of nine runs each): `SELECT o_clerk FROM orders` (15M rows of 15
+  bytes) fell from 72–91 ms to 57–66 ms, and `SELECT p_brand, p_mfgr FROM
+  part` from 13.3–15.0 ms to 11.4–12.5 ms. Controls on other paths did not
+  move beyond the host's noise: `o_orderpriority` (mixed widths) 91–96 ms
+  and 85–93 ms, `o_orderstatus` (one byte) 35–40 ms and 35–40 ms,
+  `l_shipmode` 358–391 ms and 357–400 ms, `count(*)` by `o_clerk` 234–270 ms
+  and 240–242 ms, and all 22 TPC-H queries through SQL 2,646–2,808 ms and
+  2,675–2,742 ms at 16 threads over three rounds. A filtered read that keeps
+  one row in ten of `o_clerk` took 55–60 ms before and 56–62 ms after.
+  Limitations: measured
+  on Linux x86-64 only, on a host too busy to resolve differences under
+  about 5%; no TPC-H query materializes enough such strings to move. A copy
+  of two fixed-size moves for entries of up to 16 bytes, tried in place of
+  `memcpy`, was slower than both in three rounds on another host that was
+  not quiet at the time, and is not used.
 - **Remaining SQL gaps at SF 10 (`ccfb050`, load averages of 25 to 28, best
   of two best-of-3 rounds, SQL against hand-written):** all 22 queries take
   1,885 ms through SQL and 1,616 ms hand-written; before the outer-join and

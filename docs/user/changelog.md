@@ -10,6 +10,9 @@ published to PyPI.
 
 ## Unreleased
 
+- Reading a dictionary-encoded Parquet string column whose values all have
+  the same length is about 20% faster. Such columns hold codes, padded
+  identifiers, UUIDs and the like.
 - `GROUP BY` on string keys is about 1.5 times faster when most rows start a
   new group. A worker thread no longer looks such strings up in its own table
   before the merge looks them up again. A string column with few values, and
