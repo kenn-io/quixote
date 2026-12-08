@@ -210,6 +210,23 @@ def test_subquery_about_other_rows_than_the_outer_ones_reads_the_table(runtime):
             assert "semi join" in session.sql(sql).explain()
 
 
+def test_subquery_matched_on_a_null_column_skips_those_rows(runtime):
+    # Ann's visit with no room matches no visit, itself included: NULL equals nothing. The
+    # subquery must not read it, or `10 % 0` fails the query. Grouping the outer rows by
+    # person and room would read it, so the rows are grouped only when the subquery is
+    # matched on the join's columns and no others.
+    people = pa.table({"id": [1, 2, 3, 4, 5, 6], "team": ["x", "y", "z", "u", "v", "w"]})
+    visits = pa.table({"person": [1, 1, 1, 2, 3, 4, 5, 6], "room": [7, 7, None, 7, 9, 10, 11, 12],
+                       "minutes": [5, 6, 0, 9, 1, 1, 1, 1]})
+    sql = ("SELECT minutes FROM visits JOIN people ON person = id WHERE team = 'x' AND minutes >= "
+           "(SELECT max(10 % v2.minutes) FROM visits v2 WHERE v2.person = id AND v2.room = visits.room)")
+    with qe.Session(runtime) as session:
+        session.register("people", people, primary_key=["id"])
+        session.register("visits", visits)
+        assert "semi join" in session.sql(sql).explain()
+        assert sorted(r["minutes"] for r in pa.table(session.sql(sql).collect()).to_pylist()) == [5, 6]
+
+
 def test_two_column_key_needs_both_columns(runtime):
     lines = pa.table({"order_id": [1, 1, 2], "line": [1, 2, 1], "note": ["a", "b", "c"]})
     parts = pa.table({"o": [1, 1, 1, 2], "l": [1, 1, 2, 1], "qty": [5, 6, 7, 8]})

@@ -828,10 +828,13 @@ Still open at 64 cores:
   the outer relation is one whole read of that table joined by plain column
   equalities to an input with a key no two rows share on those columns (the
   record the grouping rule above keeps), each correlation compares the
-  subquery's column with the outer query's copy of it, and every join column
-  is among them. Each row of the table is then in the outer relation once or
-  not at all, and rows that agree on the correlation columns are all in it or
-  all out. It applies only where the planner already cut the subquery down
+  subquery's column with the outer query's copy of it, and the correlation
+  columns are exactly the join's columns. Each row of the table is then in
+  the outer relation once or not at all, rows that agree on the correlation
+  columns are all in it or all out, and none of those columns is null in an
+  outer row. A correlation on one more column is left alone: that column
+  can be null in an outer row, which matches nothing, and grouping the outer
+  rows would aggregate a row the subquery never reads. It applies only where the planner already cut the subquery down
   to the outer keys, that is, when the outer relation is estimated smaller
   than the subquery's groups. Measured on a shared 128-CPU host (SF 10, 16
   threads under a CPU quota, load averages of 13 to 21, the change above

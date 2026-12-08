@@ -2309,9 +2309,12 @@ struct OuterRows {
 //     once or not at all;
 //   - each correlation's outer column equals, on every outer row, the outer
 //     relation's copy of the subquery's column;
-//   - every column the join is on is among those copies. Rows that agree on the
-//     correlation columns then meet the same row or none, so the outer relation
-//     holds all of a key's rows or none of them.
+//   - those copies are the columns the join is on, all of them and no others.
+//     Rows that agree on them then meet the same row or none, so the outer
+//     relation holds all of a key's rows or none of them. And the join has
+//     dropped the rows in which one is null, which the subquery never reads:
+//     a correlation on another column could be null in an outer row, and
+//     grouping would then read a row that matches nothing.
 // A key with no outer row is never asked for.
 std::optional<OuterRows> OuterRowsOfSubquery(const Relation& rel, const Relation& inner, const CorrSplit& split) {
   if (!rel.key_join || !SameQuery(rel.query, rel.key_join->joined)) return std::nullopt;
@@ -2327,6 +2330,10 @@ std::optional<OuterRows> OuterRowsOfSubquery(const Relation& rel, const Relation
     if (!outer || !own) return std::nullopt;
     const auto& copy = rows.columns[static_cast<size_t>(own - inner.columns.data())];
     if (!EqualOnEveryRow(rel, outer->physical, copy.physical)) return std::nullopt;
+    if (std::ranges::find(rel.key_join->on, copy.physical, &std::pair<std::string, std::string>::first) ==
+        rel.key_join->on.end()) {
+      return std::nullopt;
+    }
     found.keys.push_back(copy.physical);
   }
   for (const auto& [row_column, looked_up] : rel.key_join->on) {
