@@ -1,118 +1,550 @@
+/* ==========================================================================
+   Quixote Docs — Crisp Zinc + Teal theme layered cleanly onto Zensical modern
+   ========================================================================== */
+
 :root,
 [data-md-color-scheme="default"] {
   --md-primary-fg-color: #0f766e;
   --md-primary-fg-color--light: #0d9488;
   --md-primary-fg-color--dark: #115e59;
-  --md-accent-fg-color: #0d9488;
-  --qx-surface: #f8fafc;
-  --qx-border: #e2e8f0;
-  --qx-text: #0f172a;
-  --qx-muted: #475569;
+  --md-accent-fg-color: #0f766e;
+  --md-accent-fg-color--transparent: rgba(15, 118, 110, 0.08);
+  --md-default-bg-color: #ffffff;
+  --md-default-bg-color--light: rgba(255, 255, 255, 0.84);
+  --md-default-fg-color: #18181b;
+  --md-default-fg-color--light: #52525b;
+  --md-default-fg-color--lighter: #71717a;
+  --md-default-fg-color--lightest: #e4e4e7;
+  --md-typeset-color: #27272a;
+  --md-typeset-a-color: #0f766e;
+  --md-code-bg-color: #fafafa;
+  --md-code-fg-color: #18181b;
+  --md-footer-bg-color: #ffffff;
+  --md-footer-bg-color--dark: #ffffff;
+
+  --qx-bg: #ffffff;
+  --qx-surface: #fafafa;
+  --qx-surface-2: #f4f4f5;
+  --qx-hover: rgba(24, 24, 27, 0.045);
+  --qx-border: #e4e4e7;
+  --qx-border-strong: #d4d4d8;
+  --qx-text: #09090b;
+  --qx-body: #27272a;
+  --qx-muted: #52525b;
+  --qx-subtle: #71717a;
   --qx-accent: #0f766e;
-  --qx-accent-soft: #ccfbf1;
+  --qx-accent-hover: #115e59;
+  --qx-accent-soft: rgba(15, 118, 110, 0.09);
+  --qx-accent-ring: rgba(15, 118, 110, 0.28);
+  --qx-btn-primary-fg: #ffffff;
 }
 
 [data-md-color-scheme="slate"] {
-  --md-primary-fg-color: #115e59;
-  --md-primary-fg-color--light: #0d9488;
-  --md-primary-fg-color--dark: #0b3f3c;
+  --md-primary-fg-color: #14b8a6;
+  --md-primary-fg-color--light: #2dd4bf;
+  --md-primary-fg-color--dark: #0d9488;
   --md-accent-fg-color: #2dd4bf;
-  --md-default-bg-color: #0e1319;
-  --md-code-bg-color: #151c25;
-  --qx-surface: #151c25;
-  --qx-border: #253140;
-  --qx-text: #f1f5f9;
-  --qx-muted: #94a3b8;
+  --md-accent-fg-color--transparent: rgba(45, 212, 191, 0.12);
+  --md-default-bg-color: #09090b;
+  --md-default-bg-color--light: rgba(9, 9, 11, 0.84);
+  --md-default-fg-color: #fafafa;
+  --md-default-fg-color--light: #a1a1aa;
+  --md-default-fg-color--lighter: #71717a;
+  --md-default-fg-color--lightest: #27272a;
+  --md-typeset-color: #d4d4d8;
+  --md-typeset-a-color: #2dd4bf;
+  --md-code-bg-color: #111114;
+  --md-code-fg-color: #e4e4e7;
+  --md-footer-bg-color: #09090b;
+  --md-footer-bg-color--dark: #09090b;
+
+  --qx-bg: #09090b;
+  --qx-surface: #111114;
+  --qx-surface-2: #18181b;
+  --qx-hover: rgba(250, 250, 250, 0.055);
+  --qx-border: #27272a;
+  --qx-border-strong: #3f3f46;
+  --qx-text: #fafafa;
+  --qx-body: #d4d4d8;
+  --qx-muted: #a1a1aa;
+  --qx-subtle: #71717a;
   --qx-accent: #2dd4bf;
-  --qx-accent-soft: #134e4a;
+  --qx-accent-hover: #5eead4;
+  --qx-accent-soft: rgba(45, 212, 191, 0.12);
+  --qx-accent-ring: rgba(45, 212, 191, 0.35);
+  --qx-btn-primary-fg: #042f2e;
 }
 
-/* Keep typography at a steady desktop scale instead of zooming to 137.5%/150% on wide displays */
+/* Steady desktop typographic scale across wide displays */
 html {
   font-size: 118.75% !important;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 .md-grid {
-  max-width: 68rem;
+  max-width: 72rem;
 }
 
-/* Crisp typography and numeric alignment */
+/* ==========================================================================
+   Header bar — frosted glass + 1px hairline, slim bordered search pill
+   ========================================================================== */
+
+.md-header {
+  background-color: var(--md-default-bg-color--light);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--qx-border);
+  box-shadow: none !important;
+}
+
+.md-header__inner {
+  padding-top: 0.15rem;
+  padding-bottom: 0.15rem;
+}
+
+.md-header__title {
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--qx-text);
+}
+
+.md-search__button {
+  background-color: var(--qx-surface) !important;
+  border: 1px solid var(--qx-border) !important;
+  border-radius: 8px !important;
+  color: var(--qx-subtle) !important;
+  box-shadow: none !important;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.md-search__button:hover {
+  border-color: var(--qx-border-strong) !important;
+  background-color: var(--qx-surface-2) !important;
+}
+
+.md-source {
+  font-size: 0.68rem;
+  font-weight: 500;
+  color: var(--qx-muted);
+  border-radius: 7px;
+  padding: 0.2rem 0.5rem;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.md-source:hover {
+  background-color: var(--qx-hover);
+  color: var(--qx-text);
+}
+
+/* ==========================================================================
+   Sidebars — grouped sections, hairline rail, clean teal active pills
+   ========================================================================== */
+
+@media screen and (min-width: 76.25em) {
+  .md-sidebar--primary {
+    padding-right: 0.65rem;
+  }
+
+  .md-content {
+    border-left: 1px solid var(--qx-border);
+  }
+
+  .md-content__inner {
+    margin-left: 1.75rem;
+    margin-right: 1.75rem;
+    padding-top: 1.4rem;
+  }
+}
+
+/* Section group headings in left nav */
+.md-nav--primary .md-nav__item--section > .md-nav__link,
+.md-nav--primary .md-nav__item--section > label.md-nav__link {
+  font-size: 0.64rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--qx-subtle);
+  margin-top: 0.9rem;
+  margin-bottom: 0.2rem;
+  padding: 0.2rem 0.6rem;
+}
+
+.md-nav--primary > .md-nav__list > .md-nav__item--section:first-child > .md-nav__link,
+.md-nav--primary > .md-nav__list > .md-nav__item--section:first-child > label.md-nav__link {
+  margin-top: 0.2rem;
+}
+
+.md-nav--primary .md-nav__item:not(.md-nav__item--section) > .md-nav__link {
+  font-size: 0.72rem;
+  font-weight: 450;
+  color: var(--qx-muted);
+  border-radius: 7px;
+  padding: 0.34rem 0.65rem;
+  margin: 0.06rem 0;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.md-nav--primary .md-nav__item:not(.md-nav__item--section) > .md-nav__link:hover {
+  background-color: var(--qx-hover);
+  color: var(--qx-text);
+}
+
+.md-nav--primary .md-nav__item:not(.md-nav__item--section) > .md-nav__link--active,
+.md-nav--primary .md-nav__item--active > .md-nav__link--active {
+  background-color: var(--qx-accent-soft) !important;
+  color: var(--qx-accent) !important;
+  font-weight: 600;
+}
+
+/* Right-hand TOC — Fumadocs vertical track line */
+.md-nav--secondary .md-nav__title {
+  font-size: 0.64rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--qx-subtle);
+  box-shadow: none;
+  background: transparent;
+  padding-left: 0.75rem;
+}
+
+.md-nav--secondary > .md-nav__list {
+  border-left: 1px solid var(--qx-border);
+  margin-left: 0.75rem;
+  padding-left: 0;
+}
+
+.md-nav--secondary .md-nav__link {
+  font-size: 0.68rem;
+  color: var(--qx-subtle);
+  padding: 0.24rem 0 0.24rem 0.75rem;
+  margin-left: -1px;
+  border-left: 1.5px solid transparent;
+  border-radius: 0;
+  transition: color 120ms ease, border-color 120ms ease;
+}
+
+.md-nav--secondary .md-nav__link:hover {
+  color: var(--qx-text);
+  border-left-color: var(--qx-border-strong);
+  background: transparent !important;
+}
+
+.md-nav--secondary .md-nav__link--active {
+  color: var(--qx-accent) !important;
+  border-left-color: var(--qx-accent) !important;
+  font-weight: 550;
+  background: transparent !important;
+}
+
+/* ==========================================================================
+   Typography — editorial hierarchy, clean hairlines, crisp inline code
+   ========================================================================== */
+
+.md-typeset {
+  font-size: 0.79rem;
+  line-height: 1.68;
+  color: var(--qx-body);
+}
+
 .md-typeset h1 {
-  letter-spacing: -0.025em;
+  font-size: 1.85rem;
+  line-height: 1.18;
+  letter-spacing: -0.032em;
   font-weight: 700;
+  color: var(--qx-text);
+  margin: 0 0 0.85rem;
 }
 
 .md-typeset h2 {
-  letter-spacing: -0.015em;
+  font-size: 1.18rem;
+  line-height: 1.3;
+  letter-spacing: -0.022em;
   font-weight: 650;
+  color: var(--qx-text);
+  margin: 2.2rem 0 0.75rem;
+  padding-top: 1.35rem;
+  border-top: 1px solid var(--qx-border);
+}
+
+.md-typeset h3 {
+  font-size: 0.94rem;
+  line-height: 1.35;
+  letter-spacing: -0.014em;
+  font-weight: 600;
+  color: var(--qx-text);
+  margin: 1.5rem 0 0.55rem;
+}
+
+.md-typeset strong {
+  color: var(--qx-text);
+  font-weight: 600;
+}
+
+.md-typeset a {
+  text-decoration: underline;
+  text-decoration-color: var(--qx-accent-ring);
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1px;
+  transition: color 120ms ease, text-decoration-color 120ms ease;
+}
+
+.md-typeset a:hover {
+  color: var(--qx-accent-hover);
+  text-decoration-color: var(--qx-accent);
+}
+
+.md-typeset a.headerlink {
+  text-decoration: none;
+}
+
+/* Inline code pill */
+.md-typeset :not(pre) > code {
+  background-color: var(--qx-surface-2);
+  border: 1px solid var(--qx-border);
+  border-radius: 5px;
+  padding: 0.1em 0.36em;
+  font-size: 0.84em;
+  color: var(--qx-text);
+  box-shadow: none;
+}
+
+/* ==========================================================================
+   Code blocks & tabbed code groups — framed, hairline-bordered, zero clutter
+   ========================================================================== */
+
+.md-typeset pre {
+  margin: 0.9rem 0;
+}
+
+.md-typeset pre > code {
+  background-color: var(--qx-surface);
+  border: 1px solid var(--qx-border);
+  border-radius: 10px;
+  padding: 0.9rem 1.05rem;
+  font-size: 0.74rem;
+  line-height: 1.58;
+  box-shadow: none;
+}
+
+.md-typeset .highlight {
+  border-radius: 10px;
+}
+
+.md-clipboard {
+  color: var(--qx-subtle);
+  border-radius: 6px;
+}
+
+.md-clipboard:hover {
+  color: var(--qx-text);
+  background-color: var(--qx-hover);
+}
+
+/* Framed Fumadocs-style tabbed sets */
+.md-typeset .tabbed-set {
+  border: 1px solid var(--qx-border);
+  border-radius: 11px;
+  background-color: var(--qx-bg);
+  overflow: hidden;
+  margin: 1rem 0 1.4rem;
+}
+
+.md-typeset .tabbed-labels {
+  background-color: var(--qx-surface);
+  box-shadow: inset 0 -1px 0 var(--qx-border);
+  padding: 0 0.45rem;
+  gap: 0.1rem;
+}
+
+.md-typeset .tabbed-labels::before,
+.js .md-typeset .tabbed-labels::before {
+  background-color: var(--qx-accent);
+  height: 2px;
+  z-index: 1;
+}
+
+.md-typeset .tabbed-labels > label {
+  font-size: 0.72rem;
+  font-weight: 550;
+  color: var(--qx-muted);
+  padding: 0.55rem 0.85rem;
+  border-bottom: none;
+  transition: color 120ms ease;
+}
+
+.md-typeset .tabbed-labels--linked > label {
+  padding: 0;
+}
+
+.md-typeset .tabbed-labels--linked > label > a {
+  padding: 0.55rem 0.85rem;
+  text-decoration: none;
+}
+
+.md-typeset .tabbed-labels > label:hover {
+  color: var(--qx-text);
+}
+
+.md-typeset .tabbed-set > input:checked + label,
+.md-typeset .tabbed-labels > label.tabbed-label--active {
+  color: var(--qx-text);
+}
+
+.md-typeset .tabbed-content {
+  padding: 0.8rem 0.9rem;
+}
+
+.md-typeset .tabbed-block > .highlight:first-child,
+.md-typeset .tabbed-block > .highlight:first-child > pre {
+  margin-top: 0;
+}
+
+.md-typeset .tabbed-block > .highlight:last-child,
+.md-typeset .tabbed-block > .highlight:last-child > pre {
+  margin-bottom: 0;
+}
+
+/* ==========================================================================
+   Tables — bordered container, crisp header fill, tabular numerals
+   ========================================================================== */
+
+.md-typeset__scrollwrap {
+  margin: 1rem 0 1.35rem;
 }
 
 .md-typeset__table {
   min-width: 100%;
+  padding: 0;
 }
 
 .md-typeset table:not([class]) {
+  display: table;
   font-variant-numeric: tabular-nums;
-  font-size: 0.68rem;
-  line-height: 1.4;
-  border-radius: 8px;
+  font-size: 0.7rem;
+  line-height: 1.42;
   width: 100%;
+  background-color: var(--qx-bg);
+  border: 1px solid var(--qx-border);
+  border-radius: 10px;
+  border-collapse: separate;
+  border-spacing: 0;
+  overflow: hidden;
+  box-shadow: none;
+}
+
+.md-typeset table:not([class]) thead th {
+  background-color: var(--qx-surface);
+  color: var(--qx-text);
+  font-weight: 600;
+  font-size: 0.67rem;
+  letter-spacing: 0.01em;
+  border-bottom: 1px solid var(--qx-border);
+  white-space: normal;
+  vertical-align: bottom;
 }
 
 .md-typeset table:not([class]) th,
 .md-typeset table:not([class]) td {
   min-width: 0;
-  padding: 0.45rem 0.65rem;
+  padding: 0.48rem 0.68rem;
+  border-top: none;
 }
 
-.md-typeset table:not([class]) th {
-  font-weight: 600;
-  white-space: normal;
-  vertical-align: bottom;
+.md-typeset table:not([class]) tbody tr + tr td {
+  border-top: 1px solid var(--qx-border);
+}
+
+.md-typeset table:not([class]) tbody tr {
+  transition: background-color 100ms ease;
+}
+
+.md-typeset table:not([class]) tbody tr:hover {
+  background-color: var(--qx-surface);
 }
 
 .md-typeset table:not([class]) td[style*="right"] {
   white-space: nowrap;
 }
 
-/* Compact landing hero */
+/* Details & admonitions */
+.md-typeset details {
+  border: 1px solid var(--qx-border);
+  border-radius: 10px;
+  background-color: var(--qx-surface);
+  box-shadow: none;
+  padding: 0.1rem 0.9rem;
+}
+
+.md-typeset details > summary {
+  background-color: transparent;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--qx-text);
+}
+
+/* ==========================================================================
+   Hero, action buttons, and benchmark chart frames
+   ========================================================================== */
+
 .qx-hero {
-  padding: 0.25rem 0 0.75rem;
+  padding: 0.15rem 0 0.55rem;
 }
 
 .qx-lead {
-  font-size: 1.05rem;
-  line-height: 1.55;
+  font-size: 0.96rem;
+  line-height: 1.62;
   color: var(--qx-muted);
-  margin: 0.35rem 0 1.1rem;
+  margin: 0.3rem 0 1.2rem;
   max-width: 44rem;
 }
 
 .qx-actions {
-  margin-bottom: 1.4rem;
+  margin-bottom: 1.5rem;
 }
 
 .md-typeset .qx-actions > p {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.65rem;
+  gap: 0.55rem;
   margin: 0;
 }
 
 .md-typeset .qx-actions .md-button {
   margin: 0;
-}
-
-.md-typeset .qx-actions .md-button {
-  border-radius: 7px;
-  padding: 0.5rem 1.05rem;
-  font-size: 0.84rem;
+  border-radius: 8px;
+  padding: 0.46rem 0.95rem;
+  font-size: 0.76rem;
   font-weight: 600;
+  text-decoration: none;
+  border: 1px solid var(--qx-border);
+  background-color: var(--qx-surface);
+  color: var(--qx-text);
+  box-shadow: none;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
 }
 
-/* Chart figure frame */
+.md-typeset .qx-actions .md-button:hover {
+  background-color: var(--qx-surface-2);
+  border-color: var(--qx-border-strong);
+  color: var(--qx-text);
+}
+
+.md-typeset .qx-actions .md-button--primary {
+  background-color: var(--qx-accent);
+  border-color: var(--qx-accent);
+  color: var(--qx-btn-primary-fg);
+}
+
+.md-typeset .qx-actions .md-button--primary:hover {
+  background-color: var(--qx-accent-hover);
+  border-color: var(--qx-accent-hover);
+  color: var(--qx-btn-primary-fg);
+}
+
 .qx-chart {
-  margin: 1rem 0 1.4rem;
+  margin: 1rem 0 1.5rem;
 }
 
 .qx-chart img {
@@ -123,7 +555,62 @@ html {
 }
 
 .qx-chart-note {
-  font-size: 0.78rem;
+  font-size: 0.74rem;
+  line-height: 1.55;
   color: var(--qx-muted);
-  margin-top: 0.5rem;
+  margin-top: 0.6rem;
+}
+
+/* ==========================================================================
+   Footer — Fumadocs-style Prev / Next bordered navigation cards
+   ========================================================================== */
+
+.md-footer {
+  background-color: var(--qx-bg);
+  border-top: 1px solid var(--qx-border);
+  margin-top: 2.5rem;
+}
+
+.md-footer__inner {
+  gap: 0.85rem;
+  padding: 1.25rem 0.8rem;
+}
+
+.md-footer__link {
+  border: 1px solid var(--qx-border);
+  border-radius: 10px;
+  background-color: var(--qx-surface);
+  padding: 0.7rem 0.95rem;
+  margin: 0;
+  min-width: 11rem;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.md-footer__link:hover {
+  opacity: 1;
+  border-color: var(--qx-border-strong);
+  background-color: var(--qx-surface-2);
+}
+
+.md-footer__direction {
+  font-size: 0.64rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--qx-subtle);
+}
+
+.md-footer__title {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--qx-text);
+}
+
+.md-footer-meta {
+  background-color: var(--qx-bg);
+  border-top: 1px solid var(--qx-border);
+}
+
+.md-copyright {
+  font-size: 0.66rem;
+  color: var(--qx-subtle);
 }

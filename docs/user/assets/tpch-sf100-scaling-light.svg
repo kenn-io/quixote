@@ -1,103 +1,103 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 446" width="760" height="446" role="img" aria-label="TPC-H SF 100 total time from 1 to 64 cores for Quixote plans, Quixote SQL, Polars plans, DuckDB, Acero plans and DataFusion">
-  <rect x="0.5" y="0.5" width="759" height="445" rx="12" fill="#f8fafc" stroke="#e2e8f0"/>
-  <text x="24" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="650" fill="#0f172a">TPC-H SF 100 total time by core count (22 queries)</text>
-  <text x="24" y="52" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#64748b">AMD EPYC 7763 · one socket · log scales · lower is better</text>
-  <text x="24" y="68" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#64748b">Quixote, Polars &amp; Acero: hand-written plans · Quixote SQL, DuckDB &amp; DataFusion: SQL</text>
-  <line x1="64" y1="350.0" x2="584" y2="350.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="56" y="353.5" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">10s</text>
-  <line x1="64" y1="316.2" x2="584" y2="316.2" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="56" y="319.7" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">20s</text>
-  <line x1="64" y1="271.6" x2="584" y2="271.6" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="56" y="275.1" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">50s</text>
-  <line x1="64" y1="237.9" x2="584" y2="237.9" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="56" y="241.4" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">100s</text>
-  <line x1="64" y1="204.1" x2="584" y2="204.1" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="56" y="207.6" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">200s</text>
-  <line x1="64" y1="159.5" x2="584" y2="159.5" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="56" y="163.0" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">500s</text>
-  <line x1="64" y1="125.8" x2="584" y2="125.8" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="56" y="129.3" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">1000s</text>
-  <line x1="64" y1="92.0" x2="584" y2="92.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="56" y="95.5" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">2000s</text>
-  <line x1="64.0" y1="350" x2="64.0" y2="354" stroke="#64748b" stroke-width="1"/>
-  <text x="64.0" y="368" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">1</text>
-  <line x1="150.7" y1="350" x2="150.7" y2="354" stroke="#64748b" stroke-width="1"/>
-  <text x="150.7" y="368" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">2</text>
-  <line x1="237.3" y1="350" x2="237.3" y2="354" stroke="#64748b" stroke-width="1"/>
-  <text x="237.3" y="368" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">4</text>
-  <line x1="324.0" y1="350" x2="324.0" y2="354" stroke="#64748b" stroke-width="1"/>
-  <text x="324.0" y="368" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">8</text>
-  <line x1="410.7" y1="350" x2="410.7" y2="354" stroke="#64748b" stroke-width="1"/>
-  <text x="410.7" y="368" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">16</text>
-  <line x1="497.3" y1="350" x2="497.3" y2="354" stroke="#64748b" stroke-width="1"/>
-  <text x="497.3" y="368" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">32</text>
-  <line x1="584.0" y1="350" x2="584.0" y2="354" stroke="#64748b" stroke-width="1"/>
-  <text x="584.0" y="368" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">64</text>
-  <line x1="64" y1="350" x2="584" y2="350" stroke="#64748b" stroke-width="1"/>
-  <text x="324.0" y="386" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#475569">Physical cores (threads)</text>
+  <rect x="0.5" y="0.5" width="759" height="445" rx="12" fill="#fafafa" stroke="#e4e4e7"/>
+  <text x="24" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="650" fill="#09090b">TPC-H SF 100 total time by core count (22 queries)</text>
+  <text x="24" y="52" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#71717a">AMD EPYC 7763 · one socket · log scales · lower is better</text>
+  <text x="24" y="68" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#71717a">Quixote, Polars &amp; Acero: hand-written plans · Quixote SQL, DuckDB &amp; DataFusion: SQL</text>
+  <line x1="64" y1="350.0" x2="584" y2="350.0" stroke="#e4e4e7" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="56" y="353.5" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#71717a">10s</text>
+  <line x1="64" y1="316.2" x2="584" y2="316.2" stroke="#e4e4e7" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="56" y="319.7" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#71717a">20s</text>
+  <line x1="64" y1="271.6" x2="584" y2="271.6" stroke="#e4e4e7" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="56" y="275.1" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#71717a">50s</text>
+  <line x1="64" y1="237.9" x2="584" y2="237.9" stroke="#e4e4e7" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="56" y="241.4" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#71717a">100s</text>
+  <line x1="64" y1="204.1" x2="584" y2="204.1" stroke="#e4e4e7" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="56" y="207.6" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#71717a">200s</text>
+  <line x1="64" y1="159.5" x2="584" y2="159.5" stroke="#e4e4e7" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="56" y="163.0" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#71717a">500s</text>
+  <line x1="64" y1="125.8" x2="584" y2="125.8" stroke="#e4e4e7" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="56" y="129.3" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#71717a">1000s</text>
+  <line x1="64" y1="92.0" x2="584" y2="92.0" stroke="#e4e4e7" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="56" y="95.5" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#71717a">2000s</text>
+  <line x1="64.0" y1="350" x2="64.0" y2="354" stroke="#71717a" stroke-width="1"/>
+  <text x="64.0" y="368" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#71717a">1</text>
+  <line x1="150.7" y1="350" x2="150.7" y2="354" stroke="#71717a" stroke-width="1"/>
+  <text x="150.7" y="368" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#71717a">2</text>
+  <line x1="237.3" y1="350" x2="237.3" y2="354" stroke="#71717a" stroke-width="1"/>
+  <text x="237.3" y="368" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#71717a">4</text>
+  <line x1="324.0" y1="350" x2="324.0" y2="354" stroke="#71717a" stroke-width="1"/>
+  <text x="324.0" y="368" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#71717a">8</text>
+  <line x1="410.7" y1="350" x2="410.7" y2="354" stroke="#71717a" stroke-width="1"/>
+  <text x="410.7" y="368" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#71717a">16</text>
+  <line x1="497.3" y1="350" x2="497.3" y2="354" stroke="#71717a" stroke-width="1"/>
+  <text x="497.3" y="368" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#71717a">32</text>
+  <line x1="584.0" y1="350" x2="584.0" y2="354" stroke="#71717a" stroke-width="1"/>
+  <text x="584.0" y="368" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#71717a">64</text>
+  <line x1="64" y1="350" x2="584" y2="350" stroke="#71717a" stroke-width="1"/>
+  <text x="324.0" y="386" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#52525b">Physical cores (threads)</text>
   <clipPath id="plot"><rect x="64" y="92" width="520" height="258"/></clipPath>
   <line x1="64.0" y1="172.6" x2="584.0" y2="375.1" clip-path="url(#plot)" stroke="#0f766e" stroke-opacity="0.35" stroke-width="1.5" stroke-dasharray="1,4" stroke-linecap="round"/>
   <line x1="546" y1="30" x2="570" y2="30" stroke="#0f766e" stroke-opacity="0.5" stroke-width="1.5" stroke-dasharray="1,4" stroke-linecap="round"/>
-  <text x="576" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#64748b">Quixote with perfect scaling</text>
-  <path d="M237.3 187.1L324.0 214.7L410.7 242.2L497.3 265.0L584.0 269.6" fill="none" stroke="#94a3b8" stroke-width="2" stroke-linejoin="round" stroke-dasharray="2,3"/>
-  <path d="M237.3 182.1L242.3 191.1L232.3 191.1Z" fill="#94a3b8" stroke="#f8fafc" stroke-width="2"/>
-  <path d="M324.0 209.7L329.0 218.7L319.0 218.7Z" fill="#94a3b8" stroke="#f8fafc" stroke-width="2"/>
-  <path d="M410.7 237.2L415.7 246.2L405.7 246.2Z" fill="#94a3b8" stroke="#f8fafc" stroke-width="2"/>
-  <path d="M497.3 260.0L502.3 269.0L492.3 269.0Z" fill="#94a3b8" stroke="#f8fafc" stroke-width="2"/>
-  <path d="M584.0 264.6L589.0 273.6L579.0 273.6Z" fill="#94a3b8" stroke="#f8fafc" stroke-width="2"/>
-  <path d="M64.0 125.0L150.7 156.1L237.3 184.4L324.0 206.8L410.7 224.4L497.3 235.0L584.0 237.7" fill="none" stroke="#64748b" stroke-width="2" stroke-linejoin="round" stroke-dasharray="6,4"/>
-  <path d="M64.0 119.8L69.2 125.0L64.0 130.2L58.8 125.0Z" fill="#64748b" stroke="#f8fafc" stroke-width="2"/>
-  <path d="M150.7 150.9L155.9 156.1L150.7 161.3L145.5 156.1Z" fill="#64748b" stroke="#f8fafc" stroke-width="2"/>
-  <path d="M237.3 179.2L242.5 184.4L237.3 189.6L232.1 184.4Z" fill="#64748b" stroke="#f8fafc" stroke-width="2"/>
-  <path d="M324.0 201.6L329.2 206.8L324.0 212.0L318.8 206.8Z" fill="#64748b" stroke="#f8fafc" stroke-width="2"/>
-  <path d="M410.7 219.2L415.9 224.4L410.7 229.6L405.5 224.4Z" fill="#64748b" stroke="#f8fafc" stroke-width="2"/>
-  <path d="M497.3 229.8L502.5 235.0L497.3 240.2L492.1 235.0Z" fill="#64748b" stroke="#f8fafc" stroke-width="2"/>
-  <path d="M584.0 232.5L589.2 237.7L584.0 242.9L578.8 237.7Z" fill="#64748b" stroke="#f8fafc" stroke-width="2"/>
-  <path d="M64.0 146.9L150.7 177.8L237.3 209.3L324.0 238.4L410.7 264.1L497.3 285.4L584.0 296.3" fill="none" stroke="#475569" stroke-width="2" stroke-linejoin="round"/>
-  <rect x="60.0" y="142.9" width="8.0" height="8.0" rx="1" fill="#475569" stroke="#f8fafc" stroke-width="2"/>
-  <rect x="146.7" y="173.8" width="8.0" height="8.0" rx="1" fill="#475569" stroke="#f8fafc" stroke-width="2"/>
-  <rect x="233.3" y="205.3" width="8.0" height="8.0" rx="1" fill="#475569" stroke="#f8fafc" stroke-width="2"/>
-  <rect x="320.0" y="234.4" width="8.0" height="8.0" rx="1" fill="#475569" stroke="#f8fafc" stroke-width="2"/>
-  <rect x="406.7" y="260.1" width="8.0" height="8.0" rx="1" fill="#475569" stroke="#f8fafc" stroke-width="2"/>
-  <rect x="493.3" y="281.4" width="8.0" height="8.0" rx="1" fill="#475569" stroke="#f8fafc" stroke-width="2"/>
-  <rect x="580.0" y="292.3" width="8.0" height="8.0" rx="1" fill="#475569" stroke="#f8fafc" stroke-width="2"/>
+  <text x="576" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#71717a">Quixote with perfect scaling</text>
+  <path d="M237.3 187.1L324.0 214.7L410.7 242.2L497.3 265.0L584.0 269.6" fill="none" stroke="#a1a1aa" stroke-width="2" stroke-linejoin="round" stroke-dasharray="2,3"/>
+  <path d="M237.3 182.1L242.3 191.1L232.3 191.1Z" fill="#a1a1aa" stroke="#fafafa" stroke-width="2"/>
+  <path d="M324.0 209.7L329.0 218.7L319.0 218.7Z" fill="#a1a1aa" stroke="#fafafa" stroke-width="2"/>
+  <path d="M410.7 237.2L415.7 246.2L405.7 246.2Z" fill="#a1a1aa" stroke="#fafafa" stroke-width="2"/>
+  <path d="M497.3 260.0L502.3 269.0L492.3 269.0Z" fill="#a1a1aa" stroke="#fafafa" stroke-width="2"/>
+  <path d="M584.0 264.6L589.0 273.6L579.0 273.6Z" fill="#a1a1aa" stroke="#fafafa" stroke-width="2"/>
+  <path d="M64.0 125.0L150.7 156.1L237.3 184.4L324.0 206.8L410.7 224.4L497.3 235.0L584.0 237.7" fill="none" stroke="#71717a" stroke-width="2" stroke-linejoin="round" stroke-dasharray="6,4"/>
+  <path d="M64.0 119.8L69.2 125.0L64.0 130.2L58.8 125.0Z" fill="#71717a" stroke="#fafafa" stroke-width="2"/>
+  <path d="M150.7 150.9L155.9 156.1L150.7 161.3L145.5 156.1Z" fill="#71717a" stroke="#fafafa" stroke-width="2"/>
+  <path d="M237.3 179.2L242.5 184.4L237.3 189.6L232.1 184.4Z" fill="#71717a" stroke="#fafafa" stroke-width="2"/>
+  <path d="M324.0 201.6L329.2 206.8L324.0 212.0L318.8 206.8Z" fill="#71717a" stroke="#fafafa" stroke-width="2"/>
+  <path d="M410.7 219.2L415.9 224.4L410.7 229.6L405.5 224.4Z" fill="#71717a" stroke="#fafafa" stroke-width="2"/>
+  <path d="M497.3 229.8L502.5 235.0L497.3 240.2L492.1 235.0Z" fill="#71717a" stroke="#fafafa" stroke-width="2"/>
+  <path d="M584.0 232.5L589.2 237.7L584.0 242.9L578.8 237.7Z" fill="#71717a" stroke="#fafafa" stroke-width="2"/>
+  <path d="M64.0 146.9L150.7 177.8L237.3 209.3L324.0 238.4L410.7 264.1L497.3 285.4L584.0 296.3" fill="none" stroke="#52525b" stroke-width="2" stroke-linejoin="round"/>
+  <rect x="60.0" y="142.9" width="8.0" height="8.0" rx="1" fill="#52525b" stroke="#fafafa" stroke-width="2"/>
+  <rect x="146.7" y="173.8" width="8.0" height="8.0" rx="1" fill="#52525b" stroke="#fafafa" stroke-width="2"/>
+  <rect x="233.3" y="205.3" width="8.0" height="8.0" rx="1" fill="#52525b" stroke="#fafafa" stroke-width="2"/>
+  <rect x="320.0" y="234.4" width="8.0" height="8.0" rx="1" fill="#52525b" stroke="#fafafa" stroke-width="2"/>
+  <rect x="406.7" y="260.1" width="8.0" height="8.0" rx="1" fill="#52525b" stroke="#fafafa" stroke-width="2"/>
+  <rect x="493.3" y="281.4" width="8.0" height="8.0" rx="1" fill="#52525b" stroke="#fafafa" stroke-width="2"/>
+  <rect x="580.0" y="292.3" width="8.0" height="8.0" rx="1" fill="#52525b" stroke="#fafafa" stroke-width="2"/>
   <path d="M64.0 155.4L150.7 187.4L237.3 219.0L324.0 249.8L410.7 280.6L497.3 309.8L584.0 327.4" fill="none" stroke="#7c3aed" stroke-width="2" stroke-linejoin="round" stroke-dasharray="4,2"/>
-  <path d="M64.0 150.4L68.4 152.8L68.4 158.0L64.0 160.4L59.6 158.0L59.6 152.8Z" fill="#7c3aed" stroke="#f8fafc" stroke-width="2"/>
-  <path d="M150.7 182.4L155.1 184.8L155.1 190.0L150.7 192.4L146.3 190.0L146.3 184.8Z" fill="#7c3aed" stroke="#f8fafc" stroke-width="2"/>
-  <path d="M237.3 214.0L241.7 216.4L241.7 221.6L237.3 224.0L232.9 221.6L232.9 216.4Z" fill="#7c3aed" stroke="#f8fafc" stroke-width="2"/>
-  <path d="M324.0 244.8L328.4 247.2L328.4 252.4L324.0 254.8L319.6 252.4L319.6 247.2Z" fill="#7c3aed" stroke="#f8fafc" stroke-width="2"/>
-  <path d="M410.7 275.6L415.1 278.0L415.1 283.2L410.7 285.6L406.3 283.2L406.3 278.0Z" fill="#7c3aed" stroke="#f8fafc" stroke-width="2"/>
-  <path d="M497.3 304.8L501.7 307.2L501.7 312.4L497.3 314.8L492.9 312.4L492.9 307.2Z" fill="#7c3aed" stroke="#f8fafc" stroke-width="2"/>
-  <path d="M584.0 322.4L588.4 324.8L588.4 330.0L584.0 332.4L579.6 330.0L579.6 324.8Z" fill="#7c3aed" stroke="#f8fafc" stroke-width="2"/>
+  <path d="M64.0 150.4L68.4 152.8L68.4 158.0L64.0 160.4L59.6 158.0L59.6 152.8Z" fill="#7c3aed" stroke="#fafafa" stroke-width="2"/>
+  <path d="M150.7 182.4L155.1 184.8L155.1 190.0L150.7 192.4L146.3 190.0L146.3 184.8Z" fill="#7c3aed" stroke="#fafafa" stroke-width="2"/>
+  <path d="M237.3 214.0L241.7 216.4L241.7 221.6L237.3 224.0L232.9 221.6L232.9 216.4Z" fill="#7c3aed" stroke="#fafafa" stroke-width="2"/>
+  <path d="M324.0 244.8L328.4 247.2L328.4 252.4L324.0 254.8L319.6 252.4L319.6 247.2Z" fill="#7c3aed" stroke="#fafafa" stroke-width="2"/>
+  <path d="M410.7 275.6L415.1 278.0L415.1 283.2L410.7 285.6L406.3 283.2L406.3 278.0Z" fill="#7c3aed" stroke="#fafafa" stroke-width="2"/>
+  <path d="M497.3 304.8L501.7 307.2L501.7 312.4L497.3 314.8L492.9 312.4L492.9 307.2Z" fill="#7c3aed" stroke="#fafafa" stroke-width="2"/>
+  <path d="M584.0 322.4L588.4 324.8L588.4 330.0L584.0 332.4L579.6 330.0L579.6 324.8Z" fill="#7c3aed" stroke="#fafafa" stroke-width="2"/>
   <path d="M64.0 164.4L150.7 197.1L237.3 229.4L324.0 260.4L410.7 287.1L497.3 310.6L584.0 321.5" fill="none" stroke="#0284c7" stroke-width="2" stroke-linejoin="round" stroke-dasharray="5,3"/>
-  <circle cx="64.0" cy="164.4" r="4.0" fill="#f8fafc" stroke="#0284c7" stroke-width="2.2"/>
-  <circle cx="150.7" cy="197.1" r="4.0" fill="#f8fafc" stroke="#0284c7" stroke-width="2.2"/>
-  <circle cx="237.3" cy="229.4" r="4.0" fill="#f8fafc" stroke="#0284c7" stroke-width="2.2"/>
-  <circle cx="324.0" cy="260.4" r="4.0" fill="#f8fafc" stroke="#0284c7" stroke-width="2.2"/>
-  <circle cx="410.7" cy="287.1" r="4.0" fill="#f8fafc" stroke="#0284c7" stroke-width="2.2"/>
-  <circle cx="497.3" cy="310.6" r="4.0" fill="#f8fafc" stroke="#0284c7" stroke-width="2.2"/>
-  <circle cx="584.0" cy="321.5" r="4.0" fill="#f8fafc" stroke="#0284c7" stroke-width="2.2"/>
+  <circle cx="64.0" cy="164.4" r="4.0" fill="#fafafa" stroke="#0284c7" stroke-width="2.2"/>
+  <circle cx="150.7" cy="197.1" r="4.0" fill="#fafafa" stroke="#0284c7" stroke-width="2.2"/>
+  <circle cx="237.3" cy="229.4" r="4.0" fill="#fafafa" stroke="#0284c7" stroke-width="2.2"/>
+  <circle cx="324.0" cy="260.4" r="4.0" fill="#fafafa" stroke="#0284c7" stroke-width="2.2"/>
+  <circle cx="410.7" cy="287.1" r="4.0" fill="#fafafa" stroke="#0284c7" stroke-width="2.2"/>
+  <circle cx="497.3" cy="310.6" r="4.0" fill="#fafafa" stroke="#0284c7" stroke-width="2.2"/>
+  <circle cx="584.0" cy="321.5" r="4.0" fill="#fafafa" stroke="#0284c7" stroke-width="2.2"/>
   <path d="M64.0 172.6L150.7 206.1L237.3 239.0L324.0 271.3L410.7 299.9L497.3 325.4L584.0 341.3" fill="none" stroke="#0f766e" stroke-width="2.5" stroke-linejoin="round"/>
-  <circle cx="64.0" cy="172.6" r="4.0" fill="#0f766e" stroke="#f8fafc" stroke-width="2"/>
-  <circle cx="150.7" cy="206.1" r="4.0" fill="#0f766e" stroke="#f8fafc" stroke-width="2"/>
-  <circle cx="237.3" cy="239.0" r="4.0" fill="#0f766e" stroke="#f8fafc" stroke-width="2"/>
-  <circle cx="324.0" cy="271.3" r="4.0" fill="#0f766e" stroke="#f8fafc" stroke-width="2"/>
-  <circle cx="410.7" cy="299.9" r="4.0" fill="#0f766e" stroke="#f8fafc" stroke-width="2"/>
-  <circle cx="497.3" cy="325.4" r="4.0" fill="#0f766e" stroke="#f8fafc" stroke-width="2"/>
-  <circle cx="584.0" cy="341.3" r="4.0" fill="#0f766e" stroke="#f8fafc" stroke-width="2"/>
-  <text x="598" y="241.7" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#475569">Acero plans</text>
-  <text x="698" y="241.7" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#475569">100.3s</text>
-  <text x="598" y="273.6" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#475569">DataFusion</text>
-  <text x="698" y="273.6" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#475569">52.1s</text>
-  <text x="598" y="300.3" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#475569">DuckDB</text>
-  <text x="698" y="300.3" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#475569">30.1s</text>
+  <circle cx="64.0" cy="172.6" r="4.0" fill="#0f766e" stroke="#fafafa" stroke-width="2"/>
+  <circle cx="150.7" cy="206.1" r="4.0" fill="#0f766e" stroke="#fafafa" stroke-width="2"/>
+  <circle cx="237.3" cy="239.0" r="4.0" fill="#0f766e" stroke="#fafafa" stroke-width="2"/>
+  <circle cx="324.0" cy="271.3" r="4.0" fill="#0f766e" stroke="#fafafa" stroke-width="2"/>
+  <circle cx="410.7" cy="299.9" r="4.0" fill="#0f766e" stroke="#fafafa" stroke-width="2"/>
+  <circle cx="497.3" cy="325.4" r="4.0" fill="#0f766e" stroke="#fafafa" stroke-width="2"/>
+  <circle cx="584.0" cy="341.3" r="4.0" fill="#0f766e" stroke="#fafafa" stroke-width="2"/>
+  <text x="598" y="241.7" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#52525b">Acero plans</text>
+  <text x="698" y="241.7" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#52525b">100.3s</text>
+  <text x="598" y="273.6" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#52525b">DataFusion</text>
+  <text x="698" y="273.6" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#52525b">52.1s</text>
+  <text x="598" y="300.3" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#52525b">DuckDB</text>
+  <text x="698" y="300.3" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#52525b">30.1s</text>
   <text x="598" y="325.5" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#0369a1">Quixote SQL</text>
   <text x="698" y="325.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#0369a1">17.9s</text>
-  <text x="598" y="340.5" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#475569">Polars plans</text>
-  <text x="698" y="340.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#475569">15.9s</text>
+  <text x="598" y="340.5" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#52525b">Polars plans</text>
+  <text x="698" y="340.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#52525b">15.9s</text>
   <text x="598" y="355.5" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#0f766e">Quixote plans</text>
   <text x="698" y="355.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#0f766e">12.0s</text>
-  <text x="24" y="402" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#64748b">Measured by benchmarks/tpch/suite.py · median of 3 timed runs per query · one thread per pinned physical core</text>
-  <text x="24" y="418" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#64748b">other processes used at most 0.2% of those cores · 2026-12-05 to 2026-12-08 · labels show 64-core totals · 22/22 verified</text>
-  <text x="24" y="434" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#64748b">Quixote 045a15f · Polars 2.2.0 · DuckDB 2.0.1 · Arrow Acero 26.0.0 · DataFusion 55.0.0</text>
+  <text x="24" y="402" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717a">Measured by benchmarks/tpch/suite.py · median of 3 timed runs per query · one thread per pinned physical core</text>
+  <text x="24" y="418" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717a">other processes used at most 0.2% of those cores · 2026-12-05 to 2026-12-08 · labels show 64-core totals · 22/22 verified</text>
+  <text x="24" y="434" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717a">Quixote 045a15f · Polars 2.2.0 · DuckDB 2.0.1 · Arrow Acero 26.0.0 · DataFusion 55.0.0</text>
 </svg>

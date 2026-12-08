@@ -1,124 +1,124 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 408" width="760" height="408" role="img" aria-label="TPC-H SF 100 per-query latency at 64 cores: Quixote hand-written plans vs Quixote SQL vs DuckDB SQL">
-  <rect x="0.5" y="0.5" width="759" height="407" rx="12" fill="#f8fafc" stroke="#e2e8f0"/>
-  <text x="24" y="32" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="650" fill="#0f172a">TPC-H SF 100 per-query latency: plans vs. SQL (64 cores)</text>
-  <text x="24" y="50" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#64748b">AMD EPYC 7763 · 64 pinned physical cores · median of 3 runs · lower is better</text>
+  <rect x="0.5" y="0.5" width="759" height="407" rx="12" fill="#fafafa" stroke="#e4e4e7"/>
+  <text x="24" y="32" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="650" fill="#09090b">TPC-H SF 100 per-query latency: plans vs. SQL (64 cores)</text>
+  <text x="24" y="50" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#71717a">AMD EPYC 7763 · 64 pinned physical cores · median of 3 runs · lower is better</text>
   <rect x="24" y="62" width="10" height="10" rx="2.5" fill="#0f766e"/>
-  <text x="39" y="71" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="550" fill="#475569">Quixote plans (11.95 s)</text>
+  <text x="39" y="71" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="550" fill="#52525b">Quixote plans (11.95 s)</text>
   <rect x="208" y="62" width="10" height="10" rx="2.5" fill="#0284c7"/>
-  <text x="223" y="71" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="550" fill="#475569">Quixote SQL (17.94 s)</text>
-  <rect x="384" y="62" width="10" height="10" rx="2.5" fill="#475569"/>
-  <text x="399" y="71" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="550" fill="#475569">DuckDB 2.0.1 SQL (30.15 s)</text>
-  <line x1="46" y1="318.0" x2="738" y2="318.0" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="38" y="321.5" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">0s</text>
-  <line x1="46" y1="262.0" x2="738" y2="262.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="38" y="265.5" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">1s</text>
-  <line x1="46" y1="206.0" x2="738" y2="206.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="38" y="209.5" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">2s</text>
-  <line x1="46" y1="150.0" x2="738" y2="150.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="38" y="153.5" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">3s</text>
-  <line x1="46" y1="94.0" x2="738" y2="94.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="38" y="97.5" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">4s</text>
+  <text x="223" y="71" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="550" fill="#52525b">Quixote SQL (17.94 s)</text>
+  <rect x="384" y="62" width="10" height="10" rx="2.5" fill="#52525b"/>
+  <text x="399" y="71" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="550" fill="#52525b">DuckDB 2.0.1 SQL (30.15 s)</text>
+  <line x1="46" y1="318.0" x2="738" y2="318.0" stroke="#e4e4e7" stroke-width="1"/>
+  <text x="38" y="321.5" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#71717a">0s</text>
+  <line x1="46" y1="262.0" x2="738" y2="262.0" stroke="#e4e4e7" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="38" y="265.5" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#71717a">1s</text>
+  <line x1="46" y1="206.0" x2="738" y2="206.0" stroke="#e4e4e7" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="38" y="209.5" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#71717a">2s</text>
+  <line x1="46" y1="150.0" x2="738" y2="150.0" stroke="#e4e4e7" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="38" y="153.5" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#71717a">3s</text>
+  <line x1="46" y1="94.0" x2="738" y2="94.0" stroke="#e4e4e7" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="38" y="97.5" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#71717a">4s</text>
   <rect x="49.8" y="285.9" width="7.0" height="32.1" rx="1.5" fill="#0f766e"/>
   <rect x="58.2" y="282.4" width="7.0" height="35.6" rx="1.5" fill="#0284c7"/>
-  <rect x="66.6" y="250.3" width="7.0" height="67.7" rx="1.5" fill="#475569"/>
-  <text x="61.7" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#475569">Q01</text>
-  <rect x="77.5" y="94" width="31.5" height="224" fill="#e2e8f0" opacity="0.22"/>
+  <rect x="66.6" y="250.3" width="7.0" height="67.7" rx="1.5" fill="#52525b"/>
+  <text x="61.7" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#52525b">Q01</text>
+  <rect x="77.5" y="94" width="31.5" height="224" fill="#e4e4e7" opacity="0.22"/>
   <rect x="81.3" y="307.5" width="7.0" height="10.5" rx="1.5" fill="#0f766e"/>
   <rect x="89.7" y="306.0" width="7.0" height="12.0" rx="1.5" fill="#0284c7"/>
-  <rect x="98.1" y="300.7" width="7.0" height="17.3" rx="1.5" fill="#475569"/>
-  <text x="93.2" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#475569">Q02</text>
+  <rect x="98.1" y="300.7" width="7.0" height="17.3" rx="1.5" fill="#52525b"/>
+  <text x="93.2" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#52525b">Q02</text>
   <rect x="112.7" y="286.6" width="7.0" height="31.4" rx="1.5" fill="#0f766e"/>
   <rect x="121.1" y="280.1" width="7.0" height="37.9" rx="1.5" fill="#0284c7"/>
-  <rect x="129.5" y="234.8" width="7.0" height="83.2" rx="1.5" fill="#475569"/>
-  <text x="124.6" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#475569">Q03</text>
-  <rect x="140.4" y="94" width="31.5" height="224" fill="#e2e8f0" opacity="0.22"/>
+  <rect x="129.5" y="234.8" width="7.0" height="83.2" rx="1.5" fill="#52525b"/>
+  <text x="124.6" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#52525b">Q03</text>
+  <rect x="140.4" y="94" width="31.5" height="224" fill="#e4e4e7" opacity="0.22"/>
   <rect x="144.2" y="286.6" width="7.0" height="31.4" rx="1.5" fill="#0f766e"/>
   <rect x="152.6" y="288.4" width="7.0" height="29.6" rx="1.5" fill="#0284c7"/>
-  <rect x="161.0" y="256.6" width="7.0" height="61.4" rx="1.5" fill="#475569"/>
-  <text x="156.1" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#475569">Q04</text>
+  <rect x="161.0" y="256.6" width="7.0" height="61.4" rx="1.5" fill="#52525b"/>
+  <text x="156.1" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#52525b">Q04</text>
   <rect x="175.6" y="279.4" width="7.0" height="38.6" rx="1.5" fill="#0f766e"/>
   <rect x="184.0" y="270.8" width="7.0" height="47.2" rx="1.5" fill="#0284c7"/>
-  <rect x="192.4" y="231.1" width="7.0" height="86.9" rx="1.5" fill="#475569"/>
-  <text x="187.5" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#475569">Q05</text>
-  <rect x="203.3" y="94" width="31.5" height="224" fill="#e2e8f0" opacity="0.22"/>
+  <rect x="192.4" y="231.1" width="7.0" height="86.9" rx="1.5" fill="#52525b"/>
+  <text x="187.5" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#52525b">Q05</text>
+  <rect x="203.3" y="94" width="31.5" height="224" fill="#e4e4e7" opacity="0.22"/>
   <rect x="207.1" y="303.3" width="7.0" height="14.7" rx="1.5" fill="#0f766e"/>
   <rect x="215.5" y="299.9" width="7.0" height="18.1" rx="1.5" fill="#0284c7"/>
-  <rect x="223.9" y="268.4" width="7.0" height="49.6" rx="1.5" fill="#475569"/>
-  <text x="219.0" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#475569">Q06</text>
+  <rect x="223.9" y="268.4" width="7.0" height="49.6" rx="1.5" fill="#52525b"/>
+  <text x="219.0" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#52525b">Q06</text>
   <rect x="238.6" y="279.4" width="7.0" height="38.6" rx="1.5" fill="#0f766e"/>
   <rect x="247.0" y="266.1" width="7.0" height="51.9" rx="1.5" fill="#0284c7"/>
-  <rect x="255.4" y="233.2" width="7.0" height="84.8" rx="1.5" fill="#475569"/>
-  <text x="250.5" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#475569">Q07</text>
-  <rect x="266.2" y="94" width="31.5" height="224" fill="#e2e8f0" opacity="0.22"/>
+  <rect x="255.4" y="233.2" width="7.0" height="84.8" rx="1.5" fill="#52525b"/>
+  <text x="250.5" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#52525b">Q07</text>
+  <rect x="266.2" y="94" width="31.5" height="224" fill="#e4e4e7" opacity="0.22"/>
   <rect x="270.0" y="273.6" width="7.0" height="44.4" rx="1.5" fill="#0f766e"/>
   <rect x="278.4" y="256.2" width="7.0" height="61.8" rx="1.5" fill="#0284c7"/>
-  <rect x="286.8" y="216.4" width="7.0" height="101.6" rx="1.5" fill="#475569"/>
-  <text x="281.9" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#475569">Q08</text>
+  <rect x="286.8" y="216.4" width="7.0" height="101.6" rx="1.5" fill="#52525b"/>
+  <text x="281.9" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#52525b">Q08</text>
   <rect x="301.5" y="252.8" width="7.0" height="65.2" rx="1.5" fill="#0f766e"/>
   <rect x="309.9" y="237.9" width="7.0" height="80.1" rx="1.5" fill="#0284c7"/>
-  <rect x="318.3" y="162.0" width="7.0" height="156.0" rx="1.5" fill="#475569"/>
-  <text x="313.4" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#475569">Q09</text>
-  <rect x="329.1" y="94" width="31.5" height="224" fill="#e2e8f0" opacity="0.22"/>
+  <rect x="318.3" y="162.0" width="7.0" height="156.0" rx="1.5" fill="#52525b"/>
+  <text x="313.4" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#52525b">Q09</text>
+  <rect x="329.1" y="94" width="31.5" height="224" fill="#e4e4e7" opacity="0.22"/>
   <rect x="332.9" y="283.0" width="7.0" height="35.0" rx="1.5" fill="#0f766e"/>
   <rect x="341.3" y="211.3" width="7.0" height="106.7" rx="1.5" fill="#0284c7"/>
-  <rect x="349.7" y="225.4" width="7.0" height="92.6" rx="1.5" fill="#475569"/>
-  <text x="344.8" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#475569">Q10</text>
+  <rect x="349.7" y="225.4" width="7.0" height="92.6" rx="1.5" fill="#52525b"/>
+  <text x="344.8" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#52525b">Q10</text>
   <rect x="364.4" y="310.9" width="7.0" height="7.1" rx="1.5" fill="#0f766e"/>
   <rect x="372.8" y="308.8" width="7.0" height="9.2" rx="1.5" fill="#0284c7"/>
-  <rect x="381.2" y="305.4" width="7.0" height="12.6" rx="1.5" fill="#475569"/>
-  <text x="376.3" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#475569">Q11</text>
-  <rect x="392.0" y="94" width="31.5" height="224" fill="#e2e8f0" opacity="0.22"/>
+  <rect x="381.2" y="305.4" width="7.0" height="12.6" rx="1.5" fill="#52525b"/>
+  <text x="376.3" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#52525b">Q11</text>
+  <rect x="392.0" y="94" width="31.5" height="224" fill="#e4e4e7" opacity="0.22"/>
   <rect x="395.8" y="297.0" width="7.0" height="21.0" rx="1.5" fill="#0f766e"/>
   <rect x="404.2" y="290.6" width="7.0" height="27.4" rx="1.5" fill="#0284c7"/>
-  <rect x="412.6" y="258.1" width="7.0" height="59.9" rx="1.5" fill="#475569"/>
-  <text x="407.7" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#475569">Q12</text>
+  <rect x="412.6" y="258.1" width="7.0" height="59.9" rx="1.5" fill="#52525b"/>
+  <text x="407.7" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#52525b">Q12</text>
   <rect x="427.3" y="268.8" width="7.0" height="49.2" rx="1.5" fill="#0f766e"/>
   <rect x="435.7" y="252.4" width="7.0" height="65.6" rx="1.5" fill="#0284c7"/>
-  <rect x="444.1" y="246.8" width="7.0" height="71.2" rx="1.5" fill="#475569"/>
-  <text x="439.2" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#475569">Q13</text>
-  <rect x="454.9" y="94" width="31.5" height="224" fill="#e2e8f0" opacity="0.22"/>
+  <rect x="444.1" y="246.8" width="7.0" height="71.2" rx="1.5" fill="#52525b"/>
+  <text x="439.2" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#52525b">Q13</text>
+  <rect x="454.9" y="94" width="31.5" height="224" fill="#e4e4e7" opacity="0.22"/>
   <rect x="458.7" y="279.7" width="7.0" height="38.3" rx="1.5" fill="#0f766e"/>
   <rect x="467.1" y="281.1" width="7.0" height="36.9" rx="1.5" fill="#0284c7"/>
-  <rect x="475.5" y="253.2" width="7.0" height="64.8" rx="1.5" fill="#475569"/>
-  <text x="470.6" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#475569">Q14</text>
+  <rect x="475.5" y="253.2" width="7.0" height="64.8" rx="1.5" fill="#52525b"/>
+  <text x="470.6" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#52525b">Q14</text>
   <rect x="490.2" y="291.2" width="7.0" height="26.8" rx="1.5" fill="#0f766e"/>
   <rect x="498.6" y="283.1" width="7.0" height="34.9" rx="1.5" fill="#0284c7"/>
-  <rect x="507.0" y="257.7" width="7.0" height="60.3" rx="1.5" fill="#475569"/>
-  <text x="502.1" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#475569">Q15</text>
-  <rect x="517.8" y="94" width="31.5" height="224" fill="#e2e8f0" opacity="0.22"/>
+  <rect x="507.0" y="257.7" width="7.0" height="60.3" rx="1.5" fill="#52525b"/>
+  <text x="502.1" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#52525b">Q15</text>
+  <rect x="517.8" y="94" width="31.5" height="224" fill="#e4e4e7" opacity="0.22"/>
   <rect x="521.6" y="309.1" width="7.0" height="8.9" rx="1.5" fill="#0f766e"/>
   <rect x="530.0" y="305.6" width="7.0" height="12.4" rx="1.5" fill="#0284c7"/>
-  <rect x="538.4" y="302.8" width="7.0" height="15.2" rx="1.5" fill="#475569"/>
-  <text x="533.5" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#475569">Q16</text>
+  <rect x="538.4" y="302.8" width="7.0" height="15.2" rx="1.5" fill="#52525b"/>
+  <text x="533.5" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#52525b">Q16</text>
   <rect x="553.1" y="284.7" width="7.0" height="33.3" rx="1.5" fill="#0f766e"/>
   <rect x="561.5" y="243.4" width="7.0" height="74.6" rx="1.5" fill="#0284c7"/>
-  <rect x="569.9" y="213.1" width="7.0" height="104.9" rx="1.5" fill="#475569"/>
-  <text x="565.0" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#475569">Q17</text>
-  <rect x="580.7" y="94" width="31.5" height="224" fill="#e2e8f0" opacity="0.22"/>
+  <rect x="569.9" y="213.1" width="7.0" height="104.9" rx="1.5" fill="#52525b"/>
+  <text x="565.0" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#52525b">Q17</text>
+  <rect x="580.7" y="94" width="31.5" height="224" fill="#e4e4e7" opacity="0.22"/>
   <rect x="584.6" y="300.2" width="7.0" height="17.8" rx="1.5" fill="#0f766e"/>
   <rect x="593.0" y="270.3" width="7.0" height="47.7" rx="1.5" fill="#0284c7"/>
-  <rect x="601.4" y="175.1" width="7.0" height="142.9" rx="1.5" fill="#475569"/>
-  <text x="596.5" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#475569">Q18</text>
+  <rect x="601.4" y="175.1" width="7.0" height="142.9" rx="1.5" fill="#52525b"/>
+  <text x="596.5" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#52525b">Q18</text>
   <rect x="616.0" y="291.5" width="7.0" height="26.5" rx="1.5" fill="#0f766e"/>
   <rect x="624.4" y="278.7" width="7.0" height="39.3" rx="1.5" fill="#0284c7"/>
-  <rect x="632.8" y="251.8" width="7.0" height="66.2" rx="1.5" fill="#475569"/>
-  <text x="627.9" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#475569">Q19</text>
-  <rect x="643.6" y="94" width="31.5" height="224" fill="#e2e8f0" opacity="0.22"/>
+  <rect x="632.8" y="251.8" width="7.0" height="66.2" rx="1.5" fill="#52525b"/>
+  <text x="627.9" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#52525b">Q19</text>
+  <rect x="643.6" y="94" width="31.5" height="224" fill="#e4e4e7" opacity="0.22"/>
   <rect x="647.5" y="288.7" width="7.0" height="29.3" rx="1.5" fill="#0f766e"/>
   <rect x="655.9" y="270.6" width="7.0" height="47.4" rx="1.5" fill="#0284c7"/>
-  <rect x="664.3" y="245.9" width="7.0" height="72.1" rx="1.5" fill="#475569"/>
-  <text x="659.4" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#475569">Q20</text>
+  <rect x="664.3" y="245.9" width="7.0" height="72.1" rx="1.5" fill="#52525b"/>
+  <text x="659.4" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#52525b">Q20</text>
   <rect x="678.9" y="259.6" width="7.0" height="58.4" rx="1.5" fill="#0f766e"/>
   <rect x="687.3" y="199.7" width="7.0" height="118.3" rx="1.5" fill="#0284c7"/>
-  <rect x="695.7" y="120.2" width="7.0" height="197.8" rx="1.5" fill="#475569"/>
-  <text x="690.8" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#475569">Q21</text>
-  <rect x="706.5" y="94" width="31.5" height="224" fill="#e2e8f0" opacity="0.22"/>
+  <rect x="695.7" y="120.2" width="7.0" height="197.8" rx="1.5" fill="#52525b"/>
+  <text x="690.8" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#52525b">Q21</text>
+  <rect x="706.5" y="94" width="31.5" height="224" fill="#e4e4e7" opacity="0.22"/>
   <rect x="710.4" y="307.2" width="7.0" height="10.8" rx="1.5" fill="#0f766e"/>
   <rect x="718.8" y="307.8" width="7.0" height="10.2" rx="1.5" fill="#0284c7"/>
-  <rect x="727.2" y="298.7" width="7.0" height="19.3" rx="1.5" fill="#475569"/>
-  <text x="722.3" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#475569">Q22</text>
-  <line x1="46" y1="318" x2="738" y2="318" stroke="#64748b" stroke-width="1"/>
-  <text x="24" y="368" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="550" fill="#475569">Quixote SQL beats DuckDB on 21/22 queries (all except Q10) and runs within 1.5x of hand-written plans on 17/22</text>
-  <text x="24" y="384" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#64748b">Measured by benchmarks/tpch/suite.py · Quixote 045a15f (8 GiB/query budget) · DuckDB 2.0.1 · other processes at most 0.2% · 22/22 verified</text>
-  <text x="24" y="398" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#64748b">Quixote plans run fixed physical plans; Quixote SQL and DuckDB plan unmodified SQL from scratch</text>
+  <rect x="727.2" y="298.7" width="7.0" height="19.3" rx="1.5" fill="#52525b"/>
+  <text x="722.3" y="334" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#52525b">Q22</text>
+  <line x1="46" y1="318" x2="738" y2="318" stroke="#71717a" stroke-width="1"/>
+  <text x="24" y="368" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="550" fill="#52525b">Quixote SQL beats DuckDB on 21/22 queries (all except Q10) and runs within 1.5x of hand-written plans on 17/22</text>
+  <text x="24" y="384" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717a">Measured by benchmarks/tpch/suite.py · Quixote 045a15f (8 GiB/query budget) · DuckDB 2.0.1 · other processes at most 0.2% · 22/22 verified</text>
+  <text x="24" y="398" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#71717a">Quixote plans run fixed physical plans; Quixote SQL and DuckDB plan unmodified SQL from scratch</text>
 </svg>

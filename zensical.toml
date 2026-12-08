@@ -1,6 +1,6 @@
 [project]
 site_name = "Quixote"
-site_description = "Experimental C++20 query engine for Apache Arrow data and local Parquet files, with Python, SQL, ADBC and C++ APIs."
+site_description = "Standalone C++20 query engine for Arrow data and Parquet files, with SQL, Python, ADBC, and C++ APIs."
 site_url = "https://quixote.sh/"
 repo_url = "https://github.com/kenn-io/quixote"
 repo_name = "kenn-io/quixote"
@@ -9,18 +9,24 @@ site_dir = "build/docs/site"
 watch = ["examples"]
 extra_css = ["stylesheets/extra.css"]
 nav = [
-  { "Overview" = "index.md" },
-  { "Install" = "installation.md" },
-  { "Python" = "python.md" },
-  { "SQL" = "sql.md" },
-  { "ADBC" = "adbc.md" },
-  { "C++" = "cpp.md" },
-  { "Parquet" = "parquet.md" },
-  { "Profiling" = "profiling.md" },
-  { "Benchmarks" = "benchmarks.md" },
-  { "Contribute" = "contribute.md" },
-  { "Reference" = "semantics.md" },
-  { "Changelog" = "changelog.md" },
+  { "Get Started" = [
+    { "Overview" = "index.md" },
+    { "Install" = "installation.md" },
+    { "Contribute" = "contribute.md" },
+  ]},
+  { "Guides" = [
+    { "SQL" = "sql.md" },
+    { "Python" = "python.md" },
+    { "ADBC" = "adbc.md" },
+    { "C++" = "cpp.md" },
+    { "Parquet" = "parquet.md" },
+    { "Profiling" = "profiling.md" },
+  ]},
+  { "Reference" = [
+    { "Benchmarks" = "benchmarks.md" },
+    { "Semantics & Limits" = "semantics.md" },
+    { "Changelog" = "changelog.md" },
+  ]},
 ]
 
 [project.theme]
@@ -33,6 +39,7 @@ features = [
   "navigation.footer",
   "navigation.instant",
   "navigation.instant.prefetch",
+  "navigation.sections",
   "navigation.top",
   "search.highlight",
 ]
