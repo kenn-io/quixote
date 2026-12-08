@@ -116,6 +116,10 @@ When the grouped rows only look such a table up, as orders look up their
 customer, Quixote groups the rows first and looks the table up once for each
 group. The aggregates must not read the looked-up table, and the query must
 not filter it; a filtered table is joined before the grouping as written.
+Rows whose lookup finds nothing are grouped too, and then dropped. If one of
+them fails, for example with a modulo by zero, a failed cast or a decimal
+overflow, the query reports that error. A `WHERE` clause on one table of a
+join has always behaved this way.
 
 Any `INSERT`, `UPDATE` or `DELETE` on the table removes the key, and so does
 registering the name again, because the new rows were not checked either.

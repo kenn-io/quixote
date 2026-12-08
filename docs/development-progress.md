@@ -793,6 +793,16 @@ Still open at 64 cores:
       joined to `orders` at 15M rows. A table with no filter whose key few
       rows refer to is therefore still looked up after the grouping; that
       groups rows the join would have dropped.
+    - Rows with no match in the looked-up table are aggregated before the
+      join drops their group, so an error in one of them now fails the
+      query: `sum(10 % amount)` with a zero amount, a cast that fails, a
+      decimal product past 38 digits, or a decimal sum that overflows. The
+      planner does not test for this. A `WHERE` clause on one table of a
+      join is already evaluated below the join and fails the same way
+      without a declared key, and a rule that held back every aggregate
+      that can fail on paper would hold back every decimal sum, Q10's among
+      them. Declared foreign keys would let the planner prove that every
+      row has a match.
     - Only the joins at the top of the join tree move, one table at a time.
       `lineitem`, `supplier` and `nation` grouped by the nation's key and
       name is unchanged (327–335 ms both ways): the planner joins `supplier`
