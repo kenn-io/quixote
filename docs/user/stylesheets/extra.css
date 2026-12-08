@@ -127,3 +127,59 @@ html {
   color: var(--qx-muted);
   margin-top: 0.5rem;
 }
+
+/* Landing page stat strip */
+.qx-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.7rem;
+  margin: 0.9rem 0 1.25rem;
+}
+
+@media screen and (max-width: 48em) {
+  .qx-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.qx-stat {
+  background: var(--qx-surface);
+  border: 1px solid var(--qx-border);
+  border-radius: 10px;
+  padding: 0.75rem 0.9rem;
+}
+
+.qx-stat-value {
+  font-size: 1.25rem;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--qx-text);
+}
+
+.qx-stat-value--sql {
+  color: #0369a1;
+}
+
+[data-md-color-scheme="slate"] .qx-stat-value--sql {
+  color: #38bdf8;
+}
+
+.qx-stat-value--plan {
+  color: var(--qx-accent);
+}
+
+.qx-stat-label {
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--qx-text);
+  margin-top: 0.22rem;
+}
+
+.qx-stat-sub {
+  font-size: 0.68rem;
+  line-height: 1.35;
+  color: var(--qx-muted);
+  margin-top: 0.16rem;
+}

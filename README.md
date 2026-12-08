@@ -38,7 +38,20 @@ above 32 cores ([#120](https://github.com/kenn-io/quixote/issues/120),
 and DataFusion take unmodified SQL and plan every query themselves from
 scratch. **Quixote (plans)** and Acero run hand-written physical plans, and
 Polars runs hand-written `LazyFrame` queries through its lazy optimizer. Both
-Quixote rows run inside the same 8 GiB per-query memory budget.
+Quixote rows pass all 22 queries inside the same 8 GiB per-query memory budget
+(peaking at 5.5 GiB for SQL and 2.5 GiB for plans).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://quixote.sh/assets/tpch-sf100-64c-summary-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="https://quixote.sh/assets/tpch-sf100-64c-summary-light.svg">
+  <img alt="TPC-H SF 100 total time at 64 cores: Quixote SQL (17.94 s), DuckDB 2.0.1 (30.15 s), DataFusion 55.0 (52.11 s) on SQL; Quixote plans (11.95 s), Polars 2.2.0 (15.92 s), Acero 26.0 (100.32 s) on hand-written plans" src="https://quixote.sh/assets/tpch-sf100-64c-summary-light.svg" width="760">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://quixote.sh/assets/tpch-sf100-64c-queries-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="https://quixote.sh/assets/tpch-sf100-64c-queries-light.svg">
+  <img alt="TPC-H SF 100 per-query latency at 64 cores for Q01 through Q22: Quixote hand-written plans vs Quixote SQL vs DuckDB 2.0.1 SQL" src="https://quixote.sh/assets/tpch-sf100-64c-queries-light.svg" width="760">
+</picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://quixote.sh/assets/tpch-sf100-scaling-dark.svg">
@@ -100,11 +113,11 @@ and the C++20 SDK.
   copying. It handles 19 scalar types plus struct, list and map columns.
 - **Reads and writes Parquet on its own.** The reader and writer don't need
   Arrow C++. Scans skip row groups and pages that a filter rules out.
-- **Runs SQL and speaks ADBC.** Call `session.sql()` or `session.execute()` for
+- **Plans SQL and speaks ADBC.** Call `session.sql()` or `session.execute()` for
   PostgreSQL-style queries, views, in-memory tables and `COPY ... TO` Parquet,
   or connect from external tools through the bundled ADBC 1.1 driver. The SQL
-  optimizer is under active development; see
-  [SQL planner limits](https://quixote.sh/sql/#current-planner-limits).
+  planner runs cost-based join ordering, column pruning, and subquery scoping;
+  see [SQL optimizer and known limits](https://quixote.sh/sql/#query-optimizer).
 - **Runs the usual query operations.** Filters, computed columns, every join
   type, grouped aggregates, window functions, set operations, sorting and
   top-K, with AVX2 and NEON versions of the inner loops.

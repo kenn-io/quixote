@@ -7,11 +7,11 @@ DuckDB reference result.
 
 Quixote has two rows in these results because it has two entry points, both
 measured across 1 to 64 cores inside the same 8 GiB per-query budget at commit
-`045a15f`. Its execution engine finishes all 22 SF 100 queries on 64 cores in
-11.95 s (2.5 GiB peak memory) when you build the physical plan directly. Through
-unmodified SQL, it finishes all 22 queries in 17.94 s (5.5 GiB peak memory) —
-1.68x faster than DuckDB 2.0.1 (30.15 s) and 2.90x faster than DataFusion 55.0
-(52.11 s).
+`045a15f`. Through unmodified SQL, Quixote finishes all 22 SF 100 queries on 64
+cores in 17.94 s (5.5 GiB peak memory). That is 1.68x faster than DuckDB 2.0.1
+(30.15 s) and 2.90x faster than DataFusion 55.0 (52.11 s). When you build the
+physical plan directly, Quixote finishes the same 22 queries in 11.95 s (2.5 GiB
+peak memory).
 
 ## At a glance (SF 100, 64 cores)
 
@@ -19,14 +19,19 @@ unmodified SQL, it finishes all 22 queries in 17.94 s (5.5 GiB peak memory) —
 EPYC 7763 socket (512 GiB server), warm page cache, median of 3 runs. Every row
 passes all 22 queries verified against DuckDB reference answers.
 
+<div class="qx-chart" markdown>
+![TPC-H SF 100 total time at 64 cores comparing unmodified SQL engines (Quixote SQL 17.94 s, DuckDB 30.15 s, DataFusion 52.11 s) and hand-written plans (Quixote plans 11.95 s, Polars 15.92 s, Acero 100.32 s)](assets/tpch-sf100-64c-summary-light.svg#only-light)
+![TPC-H SF 100 total time at 64 cores comparing unmodified SQL engines (Quixote SQL 17.94 s, DuckDB 30.15 s, DataFusion 52.11 s) and hand-written plans (Quixote plans 11.95 s, Polars 15.92 s, Acero 100.32 s)](assets/tpch-sf100-64c-summary-dark.svg#only-dark)
+</div>
+
 | Engine | Input | Total (22 queries) | Peak working mem |
 | --- | --- | ---: | ---: |
-| **Quixote** | Plans | **11.95 s** | 2.5 GiB |
-| **Polars 2.2.0** | Plans | 15.92 s | — |
-| **Acero 26.0** | Plans | 100.32 s | — |
 | **Quixote** | SQL | **17.94 s** | 5.5 GiB |
 | **DuckDB 2.0.1** | SQL | 30.15 s | — |
 | **DataFusion 55.0** | SQL | 52.11 s | — |
+| **Quixote** | Plans | **11.95 s** | 2.5 GiB |
+| **Polars 2.2.0** | Plans | 15.92 s | — |
+| **Acero 26.0** | Plans | 100.32 s | — |
 
 All six rows come from quiet-machine `suite.py` runs with recorded CPU pinning
 and report hashes (both Quixote plans and Quixote SQL ran with a 16 GiB runtime
@@ -55,6 +60,11 @@ These numbers are an informal engineering benchmark, not an audited TPC-H
 result.
 
 ## Hand-written plans vs. SQL (SF 100, 64 cores)
+
+<div class="qx-chart" markdown>
+![TPC-H SF 100 per-query latency at 64 cores for Q01 through Q22 comparing Quixote hand-written plans, Quixote SQL, and DuckDB 2.0.1 SQL](assets/tpch-sf100-64c-queries-light.svg#only-light)
+![TPC-H SF 100 per-query latency at 64 cores for Q01 through Q22 comparing Quixote hand-written plans, Quixote SQL, and DuckDB 2.0.1 SQL](assets/tpch-sf100-64c-queries-dark.svg#only-dark)
+</div>
 
 Both Quixote columns come from the same quiet-machine `suite.py` sweep at
 commit `045a15f` on the 64-core EPYC server with the default 16 GiB runtime /
@@ -261,8 +271,9 @@ report hashes) are archived on the
 - SF 100 DuckDB, Acero, and DataFusion baseline (`suite.py`, 1–64 cores, same host and dataset hash): `tpch/sf100-scaling/2026-12-05-755d70a`
 - 8-thread workstation and M4 runs: `tpch/sf100-8t` (commit `8c70ca9`)
 
-`scripts/render_benchmark_charts.py` regenerates the six-series scaling SVG
-charts from a checkout of `benchmark-data` (for example with `--scaling-dir
+`scripts/render_benchmark_charts.py` regenerates the 64-core summary, per-query
+grouped bar, and six-series scaling SVG charts from a checkout of
+`benchmark-data` (for example with `--scaling-dir
 build/benchmark-data/tpch/sf100-scaling/2026-12-07-045a15f` and repeatable
 `--baseline-dir` flags for `2026-12-06-polars-2.2.0` and `2026-12-05-755d70a`).
 

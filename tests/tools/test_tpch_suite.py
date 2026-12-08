@@ -836,3 +836,71 @@ def test_polars_ungrouped_aggregates_return_sql_null_on_empty_qualifying_input(t
     q19_out = builders[19]().collect(engine="auto").to_arrow()
     # Part 1 Brand#23 qty=19 (in 10..20): 200*0.94=188; Part 2 Brand#12 qty=5 (in 1..11): 50*0.95=47.5
     assert q19_out.column("revenue").to_pylist() == [Decimal("235.5000")]
+
+
+def test_render_headline_and_per_query_comparison_svgs(tmp_path: Path, monkeypatch):
+    import render_benchmark_charts as charts
+
+    competitors = _scaling_dir(
+        tmp_path, "competitors", "a" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("duckdb", 64, 30.0), ("datafusion", 64, 52.0), ("acero", 64, 100.0)],
+    )
+    polars_sweep = _scaling_dir(
+        tmp_path, "polars", "b" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("polars", 64, 16.0)],
+    )
+    _edit_report(polars_sweep, "polars-64t.json", lambda r: r.update(version="2.2.0"))
+    primary = _scaling_dir(
+        tmp_path, "primary", "c" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("quixote", 64, 12.0), ("quixote-sql", 64, 18.0)],
+    )
+    # Give Q10 a slower SQL time than DuckDB so the "all except Q10" note is exercised.
+    def _bump_q10(report: dict) -> None:
+        for q in report["queries"]:
+            if q["query"] == "Q10":
+                q["median_ms"] = 2000.0
+                q["peak_working_bytes"] = 5 * 1024**3
+            else:
+                q["median_ms"] = 761.9047619
+                q["peak_working_bytes"] = 512 * 1024**2
+        report["total_median_ms"] = sum(q["median_ms"] for q in report["queries"])
+
+    _edit_report(primary, "quixote-sql-64t.json", _bump_q10)
+    _edit_report(
+        primary,
+        "quixote-64t.json",
+        lambda r: [q.update(peak_working_bytes=2 * 1024**3) for q in r["queries"]],
+    )
+
+    out_dir = tmp_path / "assets"
+    monkeypatch.setattr(sys, "argv", [
+        "render_benchmark_charts.py", "--scaling-dir", str(primary),
+        "--baseline-dir", str(polars_sweep),
+        "--baseline-dir", str(competitors),
+        "--out-dir", str(out_dir),
+    ])
+    charts.main()
+
+    import xml.etree.ElementTree as ET
+
+    for mode in ("light", "dark"):
+        summary = (out_dir / f"tpch-64c-summary-{mode}.svg").read_text()
+        ET.fromstring(summary)
+        assert "UNMODIFIED SQL" in summary and "HAND-WRITTEN PLANS" in summary
+        assert "Quixote SQL" in summary and "5.0 GiB peak" in summary
+        assert "Quixote plans" in summary and "2.0 GiB peak" in summary
+        assert "Polars 2.2.0" in summary and "DuckDB" in summary
+
+        queries = (out_dir / f"tpch-64c-queries-{mode}.svg").read_text()
+        ET.fromstring(queries)
+        assert "plans vs. SQL (64 cores)" in queries
+        assert "beats DuckDB on 21/22 queries (all except Q10)" in queries
+        for i in range(1, 23):
+            assert f">Q{i:02d}<" in queries
+
+    # Missing quixote-sql raises clearly when calling per-query comparison directly.
+    only_plans = charts.load_scaling(
+        _scaling_dir(tmp_path, "plans_only", "d" * 40, "AMD EPYC 7763 64-Core Processor", [("quixote", 8, 12.0)])
+    )
+    with pytest.raises(ValueError, match="quixote, quixote-sql, and duckdb"):
+        charts.render_per_query_comparison_svg(only_plans, "light")

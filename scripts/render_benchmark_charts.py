@@ -321,6 +321,7 @@ def _load_single_scaling(directory: Path, publication: bool = True,
         raise ValueError(f"{directory}: not measured from a clean, committed source tree")
     built = commit + ("+uncommitted" if dirty else "")
     totals: dict[str, dict[int, float]] = {}
+    reports: dict[str, dict[int, dict]] = {}
     versions: dict[str, str] = {}
     records: list[dict] = []
     placements: dict[int, list[int]] = {}
@@ -339,6 +340,7 @@ def _load_single_scaling(directory: Path, publication: bool = True,
         if placements.setdefault(threads, record.get("cpus") or []) != (record.get("cpus") or []):
             raise ValueError(f"{path}: bound to different CPUs than another engine at {threads} threads")
         totals.setdefault(engine, {})[threads] = seconds
+        reports.setdefault(engine, {})[threads] = report
         records.append(record)
     # A missing report would leave a gap that the line draws straight across.
     present = {r["result"] for r in records}
@@ -360,8 +362,8 @@ def _load_single_scaling(directory: Path, publication: bool = True,
         )
         if not totals and not has_excluded_runs:
             raise ValueError(f"{directory}: no engine reports")
-    return {"suite": suite, "totals": totals, "versions": versions, "commits": dict.fromkeys(totals, built),
-            "records": records, "placements": placements}
+    return {"suite": suite, "totals": totals, "reports": reports, "versions": versions,
+            "commits": dict.fromkeys(totals, built), "records": records, "placements": placements}
 
 
 def _check_compatible_baseline(primary_suite: dict, baseline_suite: dict,
@@ -419,6 +421,7 @@ def load_scaling(directory: Path, publication: bool = True,
 
     placements = dict(primary["placements"])
     totals = {engine: dict(series) for engine, series in primary["totals"].items()}
+    reports = {engine: dict(series) for engine, series in primary["reports"].items()}
     versions = dict(primary["versions"])
     commits = dict(primary["commits"])
     records = list(primary["records"])
@@ -436,11 +439,12 @@ def load_scaling(directory: Path, publication: bool = True,
                         f"{bdir}: {engine} at {threads} threads bound to different CPUs than {directory}"
                     )
             totals[engine] = dict(series)
+            reports[engine] = dict(baseline["reports"][engine])
             versions[engine] = baseline["versions"][engine]
             commits[engine] = baseline["commits"][engine]
             records.extend(r for r in baseline["records"] if r["engine"] == engine)
-    return {"suite": primary["suite"], "totals": totals, "versions": versions, "commits": commits,
-            "records": records}
+    return {"suite": primary["suite"], "totals": totals, "reports": reports, "versions": versions,
+            "commits": commits, "records": records}
 
 
 def _marker(shape: str, x: float, y: float, color: str, ring: str) -> str:
@@ -623,6 +627,288 @@ def render_scaling_svg(data: dict, mode: str) -> str:
     return "\n".join(out) + "\n"
 
 
+def _shared_max_threads(data: dict, required: tuple[str, ...]) -> int | None:
+    totals = data.get("totals") or {}
+    if not all(eng in totals and totals[eng] for eng in required):
+        return None
+    common = set.intersection(*(set(totals[eng]) for eng in required))
+    return max(common) if common else None
+
+
+def _quixote_rev_label(data: dict) -> str:
+    commits = data.get("commits", {})
+    totals = data.get("totals", {})
+
+    def _fmt(raw: str) -> str:
+        return raw[:7] + (" with uncommitted changes" if raw.endswith("+uncommitted") else "")
+
+    q_rev = commits.get("quixote") if "quixote" in totals else None
+    sql_rev = commits.get("quixote-sql") if "quixote-sql" in totals else None
+    if q_rev and sql_rev and q_rev != sql_rev:
+        return f"Quixote {_fmt(q_rev)} · Quixote SQL {_fmt(sql_rev)}"
+    if q_rev:
+        return f"Quixote {_fmt(q_rev)}"
+    if sql_rev:
+        return f"Quixote SQL {_fmt(sql_rev)}"
+    return f"Quixote {_fmt(data['suite']['source']['commit'])}"
+
+
+def _peak_working_gib(report: dict | None) -> float | None:
+    if not report:
+        return None
+    peaks = [q["peak_working_bytes"] for q in report.get("queries", []) if "peak_working_bytes" in q]
+    return (max(peaks) / (1024.0 ** 3)) if peaks else None
+
+
+def render_headline_bar_svg(data: dict, mode: str, *, threads: int | None = None) -> str:
+    """Grouped horizontal bar chart at one core count separating unmodified SQL from hand-written plans."""
+    p = PALETTES[mode]
+    totals = data["totals"]
+    reports = data.get("reports", {})
+    versions = data.get("versions", {})
+    t = threads if threads is not None else max(n for s in totals.values() for n in s)
+
+    sql_rows = []
+    for key, label in (("quixote-sql", "Quixote SQL"), ("duckdb", f'DuckDB {versions.get("duckdb", "")}'.strip()),
+                       ("datafusion", f'DataFusion {versions.get("datafusion", "")}'.strip())):
+        if key in totals and t in totals[key]:
+            sql_rows.append((key, label, totals[key][t], _peak_working_gib(reports.get(key, {}).get(t))))
+
+    plan_rows = []
+    for key, label in (("quixote", "Quixote plans"), ("polars", f'Polars {versions.get("polars", "")}'.strip()),
+                       ("acero", f'Acero {versions.get("acero", "")}'.strip())):
+        if key in totals and t in totals[key]:
+            plan_rows.append((key, label, totals[key][t], _peak_working_gib(reports.get(key, {}).get(t))))
+
+    groups = [(name, rows) for name, rows in (("UNMODIFIED SQL", sql_rows), ("HAND-WRITTEN PLANS", plan_rows)) if rows]
+    if not groups:
+        raise ValueError(f"no engine totals available at {t} threads")
+
+    max_s = max(val for _, rows in groups for _, _, val, _ in rows)
+    step = 20 if max_s > 40 else (10 if max_s > 15 else 5)
+    max_val = float(math.ceil((max_s * 1.12) / step) * step)
+    ticks = list(range(0, int(max_val) + 1, step))
+
+    w = 760
+    bar_x = 152
+    bar_max_w = 438
+    row_pitch = 26
+    bar_h = 16
+
+    def bx(sec: float) -> float:
+        return (sec / max_val) * bar_max_w
+
+    suite = data["suite"]
+    cpu = re.sub(r"\s+\d+-Core Processor$", "", suite["host"]["cpu_model"])
+    scale = suite.get("data_scale")
+    workload = f"TPC-H SF {scale}" if scale else "TPC-H"
+    placement = " · one socket" if suite.get("pin") == "physical" else ""
+
+    grid_top = 66
+    y_cursor = grid_top + 16
+    group_layouts = []
+    for g_idx, (g_name, rows) in enumerate(groups):
+        if g_idx > 0:
+            y_cursor += 14
+        header_y = y_cursor
+        y_cursor += 10
+        row_ys = []
+        for row in rows:
+            row_ys.append((y_cursor, row))
+            y_cursor += row_pitch
+        group_layouts.append((g_name, header_y, row_ys))
+    grid_bottom = y_cursor + 6
+    h = grid_bottom + 68
+
+    out = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" '
+        f'aria-label="{workload} total time at {t} cores comparing unmodified SQL engines and hand-written plans">',
+        f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12" fill="{p["card_bg"]}" stroke="{p["border"]}"/>',
+        f'  <text x="24" y="32" font-family="{FONT_SANS}" font-size="15" font-weight="650" fill="{p["text"]}">{workload} total time at {t} cores (22 queries)</text>',
+        f'  <text x="24" y="50" font-family="{FONT_SANS}" font-size="11.5" fill="{p["subtle"]}">{cpu}{placement} · median of {suite.get("timed_runs", "?")} runs · lower is better</text>',
+    ]
+
+    for sec in ticks:
+        gx = bar_x + bx(sec)
+        dash = "" if sec == 0 else ' stroke-dasharray="3,3"'
+        out.append(f'  <line x1="{gx:.1f}" y1="{grid_top}" x2="{gx:.1f}" y2="{grid_bottom}" stroke="{p["grid"]}" stroke-width="1"{dash}/>')
+        out.append(f'  <text x="{gx:.1f}" y="{grid_bottom + 16}" text-anchor="middle" font-family="{FONT_MONO}" font-size="10.5" fill="{p["subtle"]}">{sec}s</text>')
+
+    for g_idx, (g_name, header_y, row_ys) in enumerate(group_layouts):
+        if g_idx > 0:
+            div_y = header_y - 16
+            out.append(f'  <line x1="24" y1="{div_y}" x2="{w - 24}" y2="{div_y}" stroke="{p["border"]}" stroke-width="1"/>')
+        out.append(
+            f'  <text x="24" y="{header_y}" font-family="{FONT_SANS}" font-size="10" font-weight="700" '
+            f'letter-spacing="0.06em" fill="{p["subtle"]}">{g_name}</text>'
+        )
+        base_s = row_ys[0][1][2]
+        for ry, (key, label, sec, peak_gib) in row_ys:
+            is_qx = key in ("quixote", "quixote-sql")
+            color = p[key]
+            tcolor = p["quixote_text"] if key == "quixote" else (p["quixote_sql_text"] if key == "quixote-sql" else p["muted"])
+            bw = max(4.0, bx(sec))
+            out.append(
+                f'  <text x="{bar_x - 10}" y="{ry + 12}" text-anchor="end" font-family="{FONT_SANS}" '
+                f'font-size="12" font-weight="{"700" if is_qx else "500"}" fill="{tcolor if is_qx else p["text"]}">{label}</text>'
+            )
+            out.append(f'  <rect x="{bar_x}" y="{ry}" width="{bw:.1f}" height="{bar_h}" rx="4" fill="{color}"/>')
+            val_x = bar_x + bw + 8
+            val_str = f"{sec:.2f} s"
+            if is_qx and peak_gib is not None:
+                meta = f"{peak_gib:.1f} GiB peak"
+            elif not is_qx and base_s > 0:
+                meta = f"{sec / base_s:.2f}x"
+            else:
+                meta = ""
+            out.append(
+                f'  <text x="{val_x:.1f}" y="{ry + 12}" font-family="{FONT_MONO}" font-size="11.5" '
+                f'font-weight="{"700" if is_qx else "500"}" fill="{tcolor}">{val_str}</text>'
+            )
+            if meta:
+                meta_x = val_x + len(val_str) * 7.2 + 6
+                out.append(
+                    f'  <text x="{meta_x:.1f}" y="{ry + 12}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">{meta}</text>'
+                )
+
+    records = data.get("records", [])
+    quiet_part = (
+        f"other processes at most {max(map(other_cpu_share, records)):.1%}"
+        if records and all("other_cpu_s" in r for r in records)
+        else "other processes not measured"
+    )
+    line1 = f"Measured by benchmarks/tpch/suite.py · one thread per pinned physical core · {quiet_part} · 22/22 verified"
+    built_parts = [f"{_quixote_rev_label(data)} (8 GiB/query budget)"]
+    for eng, label in (("polars", "Polars"), ("duckdb", "DuckDB"), ("acero", "Arrow Acero"), ("datafusion", "DataFusion")):
+        if eng in totals and t in totals[eng]:
+            built_parts.append(f'{label} {versions.get(eng, "?")}')
+    line2 = " · ".join(built_parts)
+    out.append(f'  <text x="24" y="{h - 28}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">{line1}</text>')
+    out.append(f'  <text x="24" y="{h - 12}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">{line2}</text>')
+    out.append("</svg>")
+    return "\n".join(out) + "\n"
+
+
+def render_per_query_comparison_svg(data: dict, mode: str, *, threads: int | None = None) -> str:
+    """Vertical grouped bar chart comparing Q01-Q22 across Quixote plans, Quixote SQL, and DuckDB SQL."""
+    p = PALETTES[mode]
+    reports = data.get("reports", {})
+    versions = data.get("versions", {})
+    required = ("quixote", "quixote-sql", "duckdb")
+    t = threads if threads is not None else _shared_max_threads(data, required)
+    if t is None or any(t not in reports.get(eng, {}) for eng in required):
+        raise ValueError("per-query comparison requires quixote, quixote-sql, and duckdb reports at a shared thread count")
+
+    q_rep = {r["query"]: r["median_ms"] / 1000.0 for r in reports["quixote"][t]["queries"]}
+    sql_rep = {r["query"]: r["median_ms"] / 1000.0 for r in reports["quixote-sql"][t]["queries"]}
+    dk_rep = {r["query"]: r["median_ms"] / 1000.0 for r in reports["duckdb"][t]["queries"]}
+    keys = [f"Q{i:02d}" for i in range(1, 23)]
+
+    tot_q = sum(q_rep.values())
+    tot_sql = sum(sql_rep.values())
+    tot_dk = sum(dk_rep.values())
+    max_s = max(max(q_rep.values()), max(sql_rep.values()), max(dk_rep.values()))
+    step = 1.0 if max_s > 2.0 else 0.5
+    max_y = math.ceil((max_s * 1.08) / step) * step
+    n_ticks = int(round(max_y / step))
+    y_ticks = [round(i * step, 2) for i in range(n_ticks + 1)]
+
+    w, h = 760, 408
+    left, right, top, bottom = 46, 738, 94, 318
+    plot_w = right - left
+    plot_h = bottom - top
+
+    def py(sec: float) -> float:
+        return bottom - (sec / max_y) * plot_h
+
+    suite = data["suite"]
+    cpu = re.sub(r"\s+\d+-Core Processor$", "", suite["host"]["cpu_model"])
+    scale = suite.get("data_scale")
+    workload = f"TPC-H SF {scale}" if scale else "TPC-H"
+    dk_ver = versions.get("duckdb", "")
+    dk_label = f"DuckDB {dk_ver} SQL".strip()
+
+    out = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" '
+        f'aria-label="{workload} per-query latency at {t} cores: Quixote hand-written plans vs Quixote SQL vs DuckDB SQL">',
+        f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12" fill="{p["card_bg"]}" stroke="{p["border"]}"/>',
+        f'  <text x="24" y="32" font-family="{FONT_SANS}" font-size="15" font-weight="650" fill="{p["text"]}">{workload} per-query latency: plans vs. SQL ({t} cores)</text>',
+        f'  <text x="24" y="50" font-family="{FONT_SANS}" font-size="11.5" fill="{p["subtle"]}">{cpu} · {t} pinned physical cores · median of {suite.get("timed_runs", "?")} runs · lower is better</text>',
+    ]
+
+    legend = [
+        (f"Quixote plans ({tot_q:.2f} s)", p["quixote"], 24),
+        (f"Quixote SQL ({tot_sql:.2f} s)", p["quixote-sql"], 208),
+        (f"{dk_label} ({tot_dk:.2f} s)", p["duckdb"], 384),
+    ]
+    for label, color, lx in legend:
+        out.append(f'  <rect x="{lx}" y="62" width="10" height="10" rx="2.5" fill="{color}"/>')
+        out.append(
+            f'  <text x="{lx + 15}" y="71" font-family="{FONT_SANS}" font-size="11.5" font-weight="550" fill="{p["muted"]}">{label}</text>'
+        )
+
+    for sec in y_ticks:
+        y = py(sec)
+        dash = "" if sec == 0 else ' stroke-dasharray="3,3"'
+        out.append(f'  <line x1="{left}" y1="{y:.1f}" x2="{right}" y2="{y:.1f}" stroke="{p["grid"]}" stroke-width="1"{dash}/>')
+        label = f"{sec:g}s"
+        out.append(f'  <text x="{left - 8}" y="{y + 3.5:.1f}" text-anchor="end" font-family="{FONT_MONO}" font-size="10.5" fill="{p["subtle"]}">{label}</text>')
+
+    slot_w = plot_w / len(keys)
+    bar_w = 7.0
+    bar_gap = 1.4
+    cluster_w = 3 * bar_w + 2 * bar_gap
+
+    for idx, k in enumerate(keys):
+        slot_x = left + idx * slot_w
+        if idx % 2 == 1:
+            out.append(
+                f'  <rect x="{slot_x:.1f}" y="{top}" width="{slot_w:.1f}" height="{plot_h}" fill="{p["border"]}" opacity="0.22"/>'
+            )
+        cx = slot_x + (slot_w - cluster_w) / 2.0
+        for b_idx, (val, color) in enumerate((
+            (q_rep[k], p["quixote"]),
+            (sql_rep[k], p["quixote-sql"]),
+            (dk_rep[k], p["duckdb"]),
+        )):
+            bx = cx + b_idx * (bar_w + bar_gap)
+            bh = max(2.0, (val / max_y) * plot_h)
+            by = bottom - bh
+            out.append(f'  <rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" rx="1.5" fill="{color}"/>')
+        out.append(
+            f'  <text x="{slot_x + slot_w / 2.0:.1f}" y="{bottom + 16}" text-anchor="middle" '
+            f'font-family="{FONT_MONO}" font-size="9.5" font-weight="600" fill="{p["muted"]}">{k}</text>'
+        )
+
+    out.append(f'  <line x1="{left}" y1="{bottom}" x2="{right}" y2="{bottom}" stroke="{p["subtle"]}" stroke-width="1"/>')
+
+    beats_dk = [k for k in keys if sql_rep[k] < dk_rep[k]]
+    lost_dk = [k for k in keys if sql_rep[k] >= dk_rep[k]]
+    within_1_5 = sum(1 for k in keys if sql_rep[k] <= 1.5 * q_rep[k])
+    dk_note = (
+        f"all except {', '.join(lost_dk)}" if 0 < len(lost_dk) <= 3 else f"{len(beats_dk)} of 22 queries"
+    )
+    summary_line = (
+        f"Quixote SQL beats DuckDB on {len(beats_dk)}/22 queries ({dk_note}) "
+        f"and runs within 1.5x of hand-written plans on {within_1_5}/22"
+    )
+    records = data.get("records", [])
+    quiet_part = (
+        f"other processes at most {max(map(other_cpu_share, records)):.1%}"
+        if records and all("other_cpu_s" in r for r in records)
+        else "other processes not measured"
+    )
+    prov_line = (
+        f"Measured by benchmarks/tpch/suite.py · {_quixote_rev_label(data)} (8 GiB/query budget) · "
+        f"DuckDB {dk_ver or '?'} · {quiet_part} · 22/22 verified"
+    )
+    out.append(f'  <text x="24" y="{h - 40}" font-family="{FONT_SANS}" font-size="10.5" font-weight="550" fill="{p["muted"]}">{summary_line}</text>')
+    out.append(f'  <text x="24" y="{h - 24}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">{prov_line}</text>')
+    out.append(f'  <text x="24" y="{h - 10}" font-family="{FONT_SANS}" font-size="10" fill="{p["subtle"]}">Quixote plans run fixed physical plans; Quixote SQL and DuckDB plan unmodified SQL from scratch</text>')
+    out.append("</svg>")
+    return "\n".join(out) + "\n"
+
+
 def render_logo_svg() -> str:
     """Minimal geometric Q + columnar bars mark for navbar and favicon."""
     return """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" fill="none">
@@ -655,9 +941,18 @@ def main() -> None:
     if args.scaling_dir is not None:
         data = load_scaling(args.scaling_dir, publication=not args.allow_local, baseline_dir=args.baseline_dir)
         scale = data["suite"].get("data_scale")
-        stem = f"tpch-sf{scale}-scaling" if scale else "tpch-scaling"
+        prefix = f"tpch-sf{scale}" if scale else "tpch"
         for mode in ("light", "dark"):
-            (args.out_dir / f"{stem}-{mode}.svg").write_text(render_scaling_svg(data, mode))
+            (args.out_dir / f"{prefix}-scaling-{mode}.svg").write_text(render_scaling_svg(data, mode))
+        top_t = _shared_max_threads(data, ("quixote", "quixote-sql", "duckdb"))
+        if top_t is not None:
+            for mode in ("light", "dark"):
+                (args.out_dir / f"{prefix}-{top_t}c-summary-{mode}.svg").write_text(
+                    render_headline_bar_svg(data, mode, threads=top_t)
+                )
+                (args.out_dir / f"{prefix}-{top_t}c-queries-{mode}.svg").write_text(
+                    render_per_query_comparison_svg(data, mode, threads=top_t)
+                )
         print(f"Wrote scaling SVG assets to {args.out_dir}")
         return
 
