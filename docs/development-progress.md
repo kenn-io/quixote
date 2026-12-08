@@ -635,7 +635,7 @@ Still open at 64 cores:
   come from its own arena, which takes large blocks from the budget and
   hands out small ones without a lock; the aggregate values now come from
   the same arena. Measured on a busy shared 128-CPU host (SF 10, 16 threads
-  under a CPU quota, `0d615aa` against this change, three alternating
+  under a CPU quota, `045a15f` against `0d615aa` with this change, three alternating
   rounds) on `customer JOIN orders` grouped by `c_custkey` (15M rows, 1M
   groups): `any_value(c_name)` fell from 6,148–7,552 ms to 472–503 ms, its
   `GROUP BY` from 98–132 s to 3.9–4.2 s of CPU, and its voluntary context
