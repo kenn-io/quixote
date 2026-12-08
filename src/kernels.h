@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <forward_list>
 #include <memory_resource>
 #include <optional>
 #include <unordered_map>
@@ -15,6 +16,9 @@ namespace quixote::detail {
 // Map nodes keep the reverse index's pointers stable across insertions.
 // Each key keeps its hash. The map then walks a bucket and grows without
 // hashing stored bytes again, and a merge or partition reuses the hash.
+// Append stores a key without looking it up, so the pool may then hold equal
+// keys under different IDs. Only a state that appends groups uses it; see
+// GroupState::AllowAppending.
 class StringPool {
   struct Key {
     std::pmr::string text;
@@ -37,7 +41,7 @@ class StringPool {
   };
  public:
   StringPool(std::pmr::memory_resource* key_storage, std::pmr::memory_resource* resource)
-      : ids_(key_storage), strings_(resource) {}
+      : ids_(key_storage), appended_(key_storage), strings_(resource) {}
   int64_t Intern(std::string_view text) { return Intern(text, HashText(text)); }
   // `hash` is HashText(text), already computed by the caller.
   int64_t Intern(std::string_view text, size_t hash) {
@@ -48,11 +52,19 @@ class StringPool {
     strings_.push_back(&entry->first);
     return id;
   }
+  int64_t Append(std::string_view text, size_t hash) {
+    auto id = strings_.size();
+    auto& key = appended_.emplace_front(Key{std::pmr::string(text, ids_.get_allocator().resource()), hash});
+    strings_.push_back(&key);
+    return id;
+  }
   int64_t Intern(const StringPool& other, size_t id) { return Intern(other.Get(id), other.HashOf(id)); }
   std::string_view Get(size_t id) const { return strings_[id]->text; }
+  size_t size() const { return strings_.size(); }
   size_t HashOf(size_t id) const { return strings_[id]->hash; }
  private:
   std::pmr::unordered_map<Key, int64_t, Hash, Equal> ids_;
+  std::pmr::forward_list<Key> appended_;
   std::pmr::vector<const Key*> strings_;
 };
 struct Moments { double mean, m2; };

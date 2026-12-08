@@ -79,4 +79,10 @@ nb::object Stream(nb::object schema, nb::object pull, nb::object released) {
 NB_MODULE(_quixote_test, module) {
   module.def("allocate", Allocate);
   module.def("stream", Stream);
+  // The experimental Acero grouping build has no append mode to assert on.
+#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  module.attr("appends_group_keys") = false;
+#else
+  module.attr("appends_group_keys") = true;
+#endif
 }

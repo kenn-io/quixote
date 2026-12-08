@@ -28,7 +28,7 @@ GroupState::GroupState(std::pmr::memory_resource* resource, const BoundPlan& pla
       accumulators_(resource),
       hashes_(resource),
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-      slots_(resource), distinct_bits_(resource), dense_counts_(resource), count_carries_(resource), packed_rows_(resource), ranges_(resource), intern_cache_(resource),
+      slots_(resource), distinct_bits_(resource), dense_counts_(resource), count_carries_(resource), packed_rows_(resource), ranges_(resource), intern_cache_(resource), sampled_(resource), append_text_(resource), text_added_(resource),
 #endif
       decimal_indices_(resource),
       decimal_sums_(resource) {
@@ -956,23 +956,137 @@ Batch GroupState::EmitDistinct(const std::shared_ptr<QueryBudget>& budget, size_
 }
 
 void GroupState::Grow() {
+  // Without a table there is nothing to tell appended groups from the rest.
+  if (slots_.empty()) unindexed_ = 0;
+  const auto indexed = hashes_.size() - unindexed_;
   auto capacity = slots_.empty() ? 32 : CheckedSize(slots_.size(), 2);
-  while (hashes_.size() + 1 > capacity / 2) capacity = CheckedSize(capacity, 2);
+  while (indexed + 1 > capacity / 2) capacity = CheckedSize(capacity, 2);
   std::pmr::vector<uint32_t> slots(capacity, resource_);
   auto reindex = [&](size_t id) {
     auto slot = hashes_[id] & (capacity - 1);
     while (slots[slot]) slot = (slot + 1) & (capacity - 1);
     slots[slot] = static_cast<uint32_t>(id + 1);
   };
-  for (size_t id = 0; id < hashes_.size(); ++id) reindex(id);
+  if (unindexed_) {
+    for (const auto slot : slots_) if (slot) reindex(slot - 1);
+  } else {
+    for (size_t id = 0; id < hashes_.size(); ++id) reindex(id);
+  }
   slots_.swap(slots);
+}
+
+void GroupState::AllowAppending() {
+  size_t texts = 0;
+  for (const auto& key : plan.keys) {
+    if (!InternedGroupKey(key->type)) continue;
+    if (key->op != Op::Column || !key->type.has_byte_offsets()) return;
+    ++texts;
+  }
+  append_text_.assign(texts, 0);
+  text_added_.assign(texts, 0);
+}
+
+uint64_t GroupState::KeyHash(size_t id) const {
+  const auto key = Key(id);
+  const auto valid = Valid(id);
+  uint64_t hash = 0;
+  for (size_t c = 0; c < key_count_; ++c) {
+    const bool text = valid[c] && plan.keys[c]->type.has_byte_offsets();
+    hash = HashGroupKey(hash, text ? static_cast<int64_t>(strings.HashOf(key[c])) : key[c], valid[c]);
+  }
+  return hash;
+}
+
+void GroupState::ObserveLookups(std::span<const uint32_t> ids, size_t groups, size_t pooled) {
+  // A pool this small stays in cache, and every pool starts with new strings
+  // only. A state with key ranges came from sorted input, whose ranges merge
+  // without a lookup; appending would give that up.
+  constexpr size_t kLargePool = 16384;
+  if (append_text_.empty() || !merge_certain_ || !ranges_.empty() || strings.size() < kLargePool) return;
+  const auto known = sampled_.size();
+  sampled_.resize(size());
+  for (size_t id = known; id < size(); ++id) sampled_[id] = Sampled(KeyHash(id));
+  size_t runs = 0, sampled = 0;
+  for (size_t i = 0; i < ids.size(); ++i) {
+    const bool run = i == 0 || ids[i] != ids[i - 1];
+    runs += run;
+    sampled += run && sampled_[ids[i]];
+  }
+  // Count the strings that are new, not the groups that carry one: a few
+  // new values of a column can arrive on every new group. Groups are stored
+  // in row order and a column's strings get rising IDs in that order, so a
+  // string is new where its ID passes every earlier group's.
+  std::array<uint32_t, 64> added{};
+  std::array<int64_t, 64> newest;
+  newest.fill(static_cast<int64_t>(pooled) - 1);
+  const auto texts = std::min(append_text_.size(), added.size());
+  for (size_t id = groups; id < size(); ++id) {
+    const auto key = Key(id);
+    const auto valid = Valid(id);
+    for (size_t c = 0, t = 0; c < key_count_ && t < texts; ++c) {
+      if (!plan.keys[c]->type.has_byte_offsets()) continue;
+      if (valid[c] && key[c] > newest[t]) {
+        newest[t] = key[c];
+        added[t] += sampled_[id];
+      }
+      ++t;
+    }
+  }
+  ObserveSample(runs, sampled, std::span(added).first(texts));
+}
+
+// A column starts to append when three of four sampled runs brought it a new
+// string, and returns to lookups when fewer than half do.
+void GroupState::ObserveSample(size_t runs, size_t sampled, std::span<const uint32_t> added) {
+  constexpr uint32_t kSampledRuns = 64, kStarvedRuns = 2048;
+  window_runs_ += static_cast<uint32_t>(runs);
+  sample_runs_ += static_cast<uint32_t>(sampled);
+  for (size_t t = 0; t < added.size(); ++t) text_added_[t] += added[t];
+  if (sample_runs_ < kSampledRuns) {
+    // One run in sixteen has a sampled key. At under half that share, most
+    // rows carry a few keys outside the sample, and nothing would show that
+    // those rows repeat: each would be appended again, without end. Only
+    // lookups remove them. The few sampled runs counted so far say nothing
+    // about such an input either, so they are dropped in both modes.
+    if (window_runs_ >= kStarvedRuns) {
+      std::ranges::fill(append_text_, 0);
+      std::ranges::fill(text_added_, 0);
+      appending_ = false;
+      sample_runs_ = window_runs_ = 0;
+    }
+    return;
+  }
+  appending_ = false;
+  for (size_t t = 0; t < append_text_.size(); ++t) {
+    append_text_[t] = append_text_[t] ? text_added_[t] * 2 >= sample_runs_ : text_added_[t] * 4 >= sample_runs_ * 3;
+    appending_ |= append_text_[t] != 0;
+    text_added_[t] = 0;
+  }
+  sample_runs_ = window_runs_ = 0;
+}
+
+uint32_t GroupState::FindInterned(std::span<const int64_t> key, std::span<const uint8_t> valid, uint64_t hash,
+                                  bool sampled) {
+  const auto before = size();
+  const auto id = FindOrInsert(key, valid, hash);
+  if (size() != before) sampled_.push_back(sampled);
+  return id;
+}
+
+uint32_t GroupState::AppendGroup(std::span<const int64_t> key, std::span<const uint8_t> valid, uint64_t hash) {
+  if (slots_.empty()) Grow();
+  const auto id = Append(key, valid, hash);
+  sampled_.push_back(0);
+  ++unindexed_;
+  appended_ = true;
+  return id;
 }
 
 uint32_t GroupState::Insert(std::span<const int64_t> key, std::span<const uint8_t> valid,
                            uint64_t hash, std::size_t slot) {
   if (size() == std::numeric_limits<uint32_t>::max())
     throw EngineError(ErrorCode::ResourceLimit, "too many groups");
-  if ((hashes_.size() + 1) * 2 > slots_.size()) {
+  if ((hashes_.size() - unindexed_ + 1) * 2 > slots_.size()) {
     Grow();
     slot = hash & (slots_.size() - 1);
     while (slots_[slot]) slot = (slot + 1) & (slots_.size() - 1);
@@ -1613,6 +1727,7 @@ void GroupState::DropLookup() {
   std::pmr::vector<GroupHash>(resource_).swap(hashes_);
 #else
   std::pmr::vector<uint32_t>(resource_).swap(slots_);
+  unindexed_ = 0;
   std::pmr::vector<uint64_t>(resource_).swap(distinct_bits_);
   std::pmr::vector<KeyRange>(resource_).swap(ranges_);
   std::pmr::vector<InternEntry>(resource_).swap(intern_cache_);
@@ -1621,6 +1736,13 @@ void GroupState::DropLookup() {
 }
 
 void GroupState::Reset() {
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  appending_ = appended_ = false;
+  std::pmr::vector<uint8_t>(resource_).swap(sampled_);
+  std::ranges::fill(append_text_, 0);
+  std::ranges::fill(text_added_, 0);
+  sample_runs_ = window_runs_ = 0;
+#endif
   strings = StringPool(resource_, resource_);
   aggregate_storage = AggregateStorage(resource_);
   std::pmr::vector<int64_t>(resource_).swap(keys_);

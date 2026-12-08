@@ -10,6 +10,11 @@ published to PyPI.
 
 ## Unreleased
 
+- `GROUP BY` on string keys is about 1.5 times faster when most rows start a
+  new group. A worker thread no longer looks such strings up in its own table
+  before the merge looks them up again. A string column with few values, and
+  a query on one thread, work as before. A profile shows the affected batches
+  as `GroupBy.Append`.
 - Vortex scans now decode on all of a query's CPU threads. Before, they decoded
   only on the I/O threads, one by default, so adding threads barely helped. TPC-H
   Q1 over SF 10 Vortex files with 32 threads went from 4.0 to 0.48 seconds.

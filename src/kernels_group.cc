@@ -3,6 +3,7 @@
 #include "nested.h"
 #include "kernels_output.h"
 #include "grouping.h"
+#include "string_ops_view.h"
 
 namespace quixote::detail {
 namespace {
@@ -78,6 +79,123 @@ Column MarkDistinctRuns(const std::shared_ptr<QueryBudget>& budget, const Batch&
   return {marked, marked};
 }
 
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+namespace {
+// Maps one batch for a state that appends groups: see GroupState::AllowAppending.
+// A row is looked up only if its key is sampled. Any other row becomes a new
+// group unless the row before it has the same key.
+void AppendGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
+                  uint64_t begin, uint64_t count, Selection selection, GroupState& groups) {
+  const auto rows = selection ? selection->size() : count;
+  const auto keys = plan.keys.size();
+  const size_t texts = std::ranges::count_if(plan.keys, [](const auto& key) { return key->type.has_byte_offsets(); });
+  auto& work = groups.scratch;
+  work.keys.resize(CheckedSize(rows, keys));
+  work.valid.resize(work.keys.size());
+  // The first `rows` hashes cover each row's whole key by value, so they do
+  // not depend on the IDs the pool gives its strings. Each string's own hash
+  // follows, for the pool.
+  work.hashes.assign(CheckedSize(rows, 1 + texts), 0);
+  auto* key_hashes = work.hashes.data();
+  auto* text_hashes = key_hashes + rows;
+  auto row_at = [&](size_t r) { return selection ? size_t((*selection)[r]) : r; };
+  for (size_t c = 0, t = 0; c < keys; ++c) {
+    const auto& expr = *plan.keys[c];
+    if (expr.type.has_byte_offsets()) {
+      const StringColumnView strings(input[expr.column]);
+      for (size_t r = 0; r < rows; ++r) {
+        const auto text = strings.Get(begin + row_at(r));
+        const uint64_t hash = text ? HashText(*text) : 0;
+        text_hashes[r * texts + t] = hash;
+        work.valid[r * keys + c] = text.has_value();
+        key_hashes[r] = HashGroupKey(key_hashes[r], static_cast<int64_t>(hash), text.has_value());
+      }
+      ++t;
+      continue;
+    }
+    VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
+      VisitGroupKey(groups, scratch, expr, input, begin, count, selection, [&](auto get, auto valid) {
+        for (size_t r = 0; r < rows; ++r) {
+          const auto row = index(r);
+          const bool present = valid(row);
+          const int64_t value = present ? get(row) : 0;
+          work.keys[r * keys + c] = value;
+          work.valid[r * keys + c] = present;
+          key_hashes[r] = HashGroupKey(key_hashes[r], value, present);
+        }
+      });
+    });
+  }
+  // A sampled key always gets the pool's one ID for each of its strings, so
+  // its group is found again. So does any row in a column that does not
+  // append. Other strings take a new ID without a lookup. A join often
+  // repeats a string on adjacent rows; those share the ID.
+  //
+  // The columns' modes are chosen again after every block of rows, not once
+  // per batch: a batch can hold 32,768 rows, and a context that appended a
+  // whole batch of keys it already holds would store each of them twice.
+  constexpr size_t kBlock = 1024;
+  work.ids.resize(rows);
+  for (size_t first = 0; first < rows; first += kBlock) {
+    const auto last = std::min<size_t>(rows, first + kBlock);
+    std::array<uint32_t, 64> added{};
+    for (size_t c = 0, t = 0; c < keys; ++c) {
+      const auto& expr = *plan.keys[c];
+      if (!expr.type.has_byte_offsets()) continue;
+      const bool appends = groups.AppendsText(t);
+      const StringColumnView strings(input[expr.column]);
+      StringValue previous;
+      int64_t previous_id = 0;
+      bool previous_interned = false;
+      for (size_t r = first; r < last; ++r) {
+        auto& lane = work.keys[r * keys + c];
+        lane = 0;
+        if (!work.valid[r * keys + c]) continue;
+        const auto text = strings.Get(begin + row_at(r));
+        const bool sampled = GroupState::Sampled(key_hashes[r]);
+        const bool interned = sampled || !appends;
+        if (text != previous || interned != previous_interned) {
+          const auto hash = text_hashes[r * texts + t];
+          const auto pooled = groups.strings.size();
+          previous_id = interned ? groups.strings.Intern(*text, hash) : groups.strings.Append(*text, hash);
+          if (sampled && t < added.size()) added[t] += size_t(previous_id) == pooled;
+          previous = text;
+          previous_interned = interned;
+        }
+        lane = previous_id;
+        // The low validity bit says the key is present; the next says its
+        // string was appended, so the row cannot match an existing group.
+        if (!interned) work.valid[r * keys + c] |= 2;
+      }
+      ++t;
+    }
+    size_t runs = 0, sampled_runs = 0;
+    for (size_t r = first; r < last; ++r) {
+      auto* key = work.keys.data() + r * keys;
+      auto* valid = work.valid.data() + r * keys;
+      bool appended = false;
+      for (size_t c = 0; c < keys; ++c) {
+        appended |= (valid[c] & 2) != 0;
+        valid[c] &= 1;
+      }
+      if (r && std::equal(key, key + keys, key - keys) && std::equal(valid, valid + keys, valid - keys)) {
+        work.ids[r] = work.ids[r - 1];
+        continue;
+      }
+      uint64_t hash = 0;
+      for (size_t c = 0; c < keys; ++c) hash = HashGroupKey(hash, key[c], valid[c]);
+      const bool sampled = GroupState::Sampled(key_hashes[r]);
+      ++runs;
+      sampled_runs += sampled;
+      work.ids[r] = appended ? groups.AppendGroup({key, keys}, {valid, keys}, hash)
+                             : groups.FindInterned({key, keys}, {valid, keys}, hash, sampled);
+    }
+    groups.ObserveSample(runs, sampled_runs, std::span(added).first(std::min(texts, added.size())));
+  }
+}
+}  // namespace
+#endif
+
 void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
     uint64_t begin, uint64_t count, Selection selection, GroupState& groups) {
   const auto rows = selection ? selection->size() : count;
@@ -136,7 +254,13 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
     groups.Map(work.keys, work.valid, work.hashes, work.ids);
   }
 #else
-  if (keys == 2 && groups.MapBytePairs(input, begin, count, selection)) {
+  // Only a state that may append keeps a sample. An appended batch counts
+  // its own, block by block; a looked-up batch is counted after it is mapped.
+  const bool observe = groups.MayAppend() && !groups.Appending();
+  const auto groups_before = observe ? groups.size() : 0, strings_before = observe ? groups.strings.size() : 0;
+  if (groups.Appending()) {
+    AppendGroups(scratch, plan, input, begin, count, selection, groups);
+  } else if (keys == 2 && groups.MapBytePairs(input, begin, count, selection)) {
     // The two key bytes identify an exact tuple in the batch cache.
   } else if (groups.MapFixedKeys(input, begin, count, selection)) {
     // Fixed-width column keys were mapped directly from their physical lanes.
@@ -174,6 +298,7 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
                                       std::span(work.valid).subspan(r * keys, keys), work.hashes[r]);
     }
   }
+  if (observe) groups.ObserveLookups(work.ids, groups_before, strings_before);
 #endif
   auto* state = groups.accumulators().data();
   const auto* ids = work.ids.data();

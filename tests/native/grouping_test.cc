@@ -17,7 +17,9 @@
 #include <iostream>
 #include <latch>
 #include <limits>
+#include <optional>
 #include <thread>
+#include <tuple>
 #include "test_platform.h"
 
 using namespace quixote;
@@ -927,6 +929,126 @@ void Decimal128GroupingKeysAndAggregates(const std::filesystem::path& spill) {
   CHECK(runtime->stats().total_spilled_bytes > 0);
 }
 
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+// A state stops looking strings up when nearly every row brings a new one,
+// then holds a key once for each row that carried it. One merge into a new
+// state leaves one group per key again.
+void AppendedGroupsMergeToOnePerKey() {
+  using namespace quixote::detail;
+  const Schema schema{{{"id", Type::Int64, true, {}}, {"name", Type::Utf8, true, {}},
+                       {"tag", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("id"), Col("name"), Col("tag")},
+                                {Col("v").Sum(), CountRows()});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
+  BudgetResource resource(budget);
+  GroupState state(&resource, plan, &resource);
+  state.AllowAppending();
+  state.MergeIsCertain();
+  KernelScratch scratch(&resource);
+  using Key = std::tuple<std::optional<int64_t>, std::optional<std::string>, std::string>;
+  std::map<Key, std::pair<int64_t, int64_t>> expected;
+  constexpr size_t rows = 4096, distinct = 32768;
+  const Schema numbers{{{"id", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};
+  std::string tag_prefix = "tag-";
+  int tag_count = 3;
+  auto feed = [&](size_t first, auto id_at) {
+    std::vector<Cell> ids, values;
+    std::vector<std::optional<std::string>> names;
+    std::vector<std::string> tags;
+    for (size_t i = 0; i < rows; ++i) {
+      const int64_t id = id_at(first + i);
+      const std::optional<int64_t> key = id % 97 ? std::optional<int64_t>(id) : std::nullopt;
+      ids.push_back(key ? Cell{*key} : Cell{});
+      values.push_back(id % 11);
+      names.push_back(id % 89 ? std::optional("customer-" + std::to_string(id) + "-with-a-long-name") : std::nullopt);
+      tags.push_back(tag_prefix + std::to_string(id % tag_count));
+      auto& total = expected[{key, names.back(), tags.back()}];
+      total.first += id % 11;
+      ++total.second;
+    }
+    const auto fixed = FixtureBatch(numbers, {ids, values});
+    const auto name = MakeStrings(budget, rows, 4, [&](size_t i) -> StringValue {
+      return names[i] ? StringValue(*names[i]) : StringValue();
+    });
+    const auto tag = MakeStrings(budget, rows, 4, [&](size_t i) -> StringValue { return tags[i]; });
+    std::array columns{Columns(fixed)[0], name, tag, Columns(fixed)[1]};
+    AccumulateGroups(scratch, plan, columns, 0, rows, {}, state);
+  };
+  // Every key arrives on two adjacent rows, as from a join. Each pair is one
+  // run, and every run brings a new name.
+  for (size_t first = 0; first < 2 * distinct; first += rows) feed(first, [](size_t i) { return i / 2; });
+  CHECK(state.Appending() && state.HasAppended());
+  // `name` appends; `tag` has three values and stays interned.
+  CHECK(state.AppendsText(0) && !state.AppendsText(1));
+  // An appended row joins the row before it when their keys are equal.
+  CHECK(state.size() == expected.size());
+  // Two keys that are not sampled, on alternate rows. No sampled key arrives
+  // to show that the rows repeat, so only the missing sample can stop the
+  // state from storing every row as a group.
+  std::array<int64_t, 2> hot{};
+  {
+    GroupState probe(&resource, plan, &resource);
+    std::vector<Cell> ids, values(64, Cell{0});
+    std::vector<std::string> names, tags;
+    for (int64_t id = 100003; ids.size() < 64; id += 2) {
+      if (id % 97 == 0 || id % 89 == 0) continue;
+      ids.push_back(id);
+      names.push_back("customer-" + std::to_string(id) + "-with-a-long-name");
+      tags.push_back("tag-" + std::to_string(id % 3));
+    }
+    const auto fixed = FixtureBatch(numbers, {ids, values});
+    const auto name = MakeStrings(budget, 64, 4, [&](size_t i) -> StringValue { return names[i]; });
+    const auto tag = MakeStrings(budget, 64, 4, [&](size_t i) -> StringValue { return tags[i]; });
+    std::array columns{Columns(fixed)[0], name, tag, Columns(fixed)[1]};
+    AccumulateGroups(scratch, plan, columns, 0, 64, {}, probe);
+    size_t found = 0;
+    for (size_t id = 0; id < probe.size() && found < hot.size(); ++id)
+      if (!GroupState::Sampled(probe.KeyHash(id))) hot[found++] = probe.Key(id)[0];
+    CHECK(found == hot.size());
+  }
+  const auto before_hot = state.size();
+  for (size_t first = 0; first < 8 * rows; first += rows) feed(first, [&](size_t i) { return hot[i % 2]; });
+  CHECK(!state.Appending());
+  CHECK(state.size() - before_hot <= rows);
+  // New keys start it appending again. They arrive with two tags it has not
+  // seen. Every new group carries one of them, but they are two new strings,
+  // not one per group: the tag column must stay interned, in the batch that
+  // is looked up and in the appended ones after it.
+  tag_prefix = "a-new-tag-that-is-long-enough-to-matter-if-it-were-copied-for-every-row-";
+  tag_count = 2;
+  for (size_t first = 0; first < 4 * rows; first += rows) {
+    feed(first, [](size_t i) { return 200000 + i / 2; });
+    CHECK(!state.AppendsText(1));
+  }
+  CHECK(state.Appending() && state.AppendsText(0));
+  tag_prefix = "tag-";
+  tag_count = 3;
+  // The same keys again, far from their first rows. Appended rows repeat
+  // them until the sampled keys show that most rows are no longer new.
+  for (size_t first = 0; first < distinct; first += rows)
+    feed(first, [](size_t i) { return (i * 7919) % distinct; });
+  CHECK(!state.Appending());
+  CHECK(state.size() > expected.size() && state.size() < 2 * expected.size());
+
+  GroupState merged(&resource, plan, &resource);
+  merged.Merge(state, 0, state.size());
+  CHECK(merged.size() == expected.size());
+  for (size_t id = 0; id < merged.size(); ++id) {
+    const auto key = merged.Key(id);
+    const auto valid = merged.Valid(id);
+    CHECK(valid[2]);
+    const auto found = expected.find({valid[0] ? std::optional<int64_t>(key[0]) : std::nullopt,
+        valid[1] ? std::optional(std::string(merged.strings.Get(key[1]))) : std::nullopt,
+        std::string(merged.strings.Get(key[2]))});
+    CHECK(found != expected.end());
+    CHECK(merged.accumulators()[id * 2].sum == static_cast<uint64_t>(found->second.first));
+    CHECK(merged.accumulators()[id * 2 + 1].count == static_cast<uint64_t>(found->second.second));
+    expected.erase(found);
+  }
+  CHECK(expected.empty());
+}
+#endif
+
 int main(int argc, char** argv) {
   try {
     // Registered separately so the sanitizer run keeps each test within its timeout.
@@ -940,6 +1062,9 @@ int main(int argc, char** argv) {
       MergeAcrossManyContexts();
       DistinctPrefixStreamClosedEarly();
       MergeInputsFreedBeforeOutput();
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+      AppendedGroupsMergeToOnePerKey();
+#endif
       return 0;
     }
     SpilledCountsAndCancellation();

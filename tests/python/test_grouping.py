@@ -9,6 +9,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 import quixote as qe
+import _quixote_test as support
 from runtime_factory import make_runtime
 
 
@@ -377,12 +378,73 @@ def test_parallel_merge_with_more_contexts_than_eight():
     batches = [pa.record_batch({"k": names if b % 2 else names[::-1],
                                 "i": list(range(n)) if b % 2 else list(range(n))[::-1],
                                 "v": [b] * n}) for b in range(16)]
-    with make_runtime(cpu_threads=16) as runtime, qe.Session(runtime) as session:
+    # The peak depends on how the scheduler shares the batches out. On main it
+    # reached 123 MiB of the default 128 MiB, so the limits are explicit here.
+    with make_runtime(cpu_threads=16, memory_limit="1 GiB") as runtime, \
+            qe.Session(runtime, query_memory_limit="512 MiB") as session:
         query = session.from_arrow(pa.Table.from_batches(batches)).group_by("k", "i").agg(
             qe.col("v").sum().alias("total"), qe.count_rows().alias("n"))
         result = pa.table(query.collect(max_contexts=16))
         assert rows(result) == Counter((name, i, sum(range(16)), 16) for i, name in enumerate(names))
         assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+
+
+def _appended_batches(profile):
+    return sum(span["name"] == "GroupBy.Append" for span in profile.spans)
+
+
+@pytest.mark.parametrize("contexts", [1, 4])
+@pytest.mark.parametrize("pattern", ["unique", "repeated far apart", "adjacent pairs", "unique then few"])
+def test_string_keys_appended_without_lookup(contexts, pattern):
+    # A context stops interning a string key column when nearly every row
+    # brings a new string, and stores such rows as groups without a lookup.
+    # It may then hold one key several times, and the merge must leave one
+    # group per key. Each of four contexts needs over 16,384 strings before it
+    # starts. A single context has no merge to rely on and keeps its lookups.
+    n = 240_000
+    ids = {
+        "unique": list(range(n)),
+        "repeated far apart": [i % (n // 2) for i in range(n)],
+        "adjacent pairs": [i // 2 for i in range(n)],
+        "unique then few": list(range(n // 2)) + [i % 300 for i in range(n // 2)],
+    }[pattern]
+    table = pa.table({
+        "id": pa.array([None if i % 97 == 0 else i for i in ids], pa.int64()),
+        "name": pa.array([None if i % 89 == 0 else f"customer-{i:09d}-with-a-long-name" for i in ids]),
+        "tag": [f"tag-{i % 3}" for i in ids],
+        "v": pa.array([i % 11 for i in range(n)], pa.int64()),
+        "w": [f"w{i % 13}" for i in range(n)],
+    })
+    table = pa.Table.from_batches(table.to_batches(max_chunksize=4096))
+    expected = table.group_by(["id", "name", "tag"]).aggregate(
+        [([], "count_all"), ("v", "sum"), ("v", "max"), ("w", "min")])
+    with make_runtime(cpu_threads=contexts, memory_limit="1 GiB") as runtime, \
+            qe.Session(runtime, query_memory_limit="512 MiB") as session:
+        query = session.from_arrow(table).group_by("id", "name", "tag").agg(
+            qe.count_rows().alias("n"), qe.col("v").sum().alias("total"),
+            qe.col("v").max().alias("largest"), qe.col("w").min().alias("first"))
+        result = query.collect(max_contexts=contexts, profile=True)
+        assert rows(pa.table(result)) == rows(expected.select(
+            ["id", "name", "tag", "count_all", "v_sum", "v_max", "w_min"]))
+        assert (_appended_batches(result.profile) > 0) == (contexts > 1 and support.appends_group_keys)
+        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+
+
+def test_string_keys_with_few_values_stay_interned(tmp_path):
+    # A string column with few values keeps its lookups even when every row
+    # is a new group. So does any plan that can spill: the spill reads a
+    # context's groups as one per key.
+    n = 120_000
+    few = pa.table({"id": pa.array(range(n), pa.int64()), "tag": [f"tag-{i % 5}" for i in range(n)]})
+    many = pa.table({"name": [f"customer-{i:09d}-with-a-long-name" for i in range(n)]})
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        query = session.from_arrow(pa.Table.from_batches(few.to_batches(max_chunksize=4096)))
+        result = query.group_by("id", "tag").agg(qe.count_rows().alias("n")).collect(profile=True)
+        assert pa.table(result).num_rows == n and _appended_batches(result.profile) == 0
+    with make_runtime(cpu_threads=2, spill_directory=tmp_path) as runtime, qe.Session(runtime) as session:
+        query = session.from_arrow(pa.Table.from_batches(many.to_batches(max_chunksize=4096)))
+        result = query.group_by("name").agg(qe.count_rows().alias("n")).collect(profile=True)
+        assert pa.table(result).num_rows == n and _appended_batches(result.profile) == 0
 
 
 @pytest.mark.parametrize("threads", [1, 8])

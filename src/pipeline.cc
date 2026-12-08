@@ -163,6 +163,9 @@ struct GroupContext {
   bool release = false;
   // Set while a context frees the input of a parallel merge outside the lock.
   bool releasing = false;
+  // This context's group count after its last batch. Other contexts read it
+  // under the pipeline's lock; the state itself belongs to its context.
+  uint32_t settled = 0;
 
   void Init(std::pmr::memory_resource* resource, const BoundPlan& plan) {
     state.emplace(resource, plan, &key_storage.emplace(resource));
@@ -529,6 +532,13 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     std::pmr::memory_resource* table_memory = resource_.get();
     if (spill_) table_memory = &spill_->memory;
     for (auto& group : groups_) group.Init(table_memory, *plan_);
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    // A state that appended groups can only be merged into new states. The
+    // spill, prefix-count and filtered-range paths read a context's state as
+    // one group per key, so they keep their lookups.
+    if (!spill_ && !prefix_ && !sum_filter_)
+      for (auto& group : groups_) group.state->AllowAppending();
+#endif
     for (auto group = filters; group && !eof_; group = group->downstream.get()) {
       for (const auto& binding : group->keys) {
         const auto& filter = *binding.filter;
@@ -947,8 +957,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     std::optional<Batch> result;
     if (!reduced) {
       if (!groups_.empty()) {
-        ProfileScope build(output_->op, "GroupBy.Build", ProfilePhase::Build);
         auto& group = *groups_[index].state;
+        const char* phase = "GroupBy.Build";
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+        if (group_merge_certain_.load(std::memory_order_relaxed)) group.MergeIsCertain();
+        // The profile shows which batches a context appended without lookups.
+        if (group.Appending()) phase = "GroupBy.Append";
+#endif
+        ProfileScope build(output_->op, phase, ProfilePhase::Build);
         if (spillable && &group.plan != plan_.get()) {
           spill_->AccumulateFloatingRows(group, local.scratch, columns, begin, count, selection);
         } else {
@@ -993,6 +1009,23 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     bool wake_all = false;
     {
       std::lock_guard lock(mutex_);
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+      // A context may append groups only once the parallel merge is certain:
+      // it then costs no merge that would not run anyway. That merge runs
+      // when the contexts other than the largest hold 32,768 groups, and
+      // their counts only grow. One context alone never merges, so it keeps
+      // its lookups: they are its final grouping.
+      if (!groups_.empty() && groups_[index].state->MayAppend() &&
+          !group_merge_certain_.load(std::memory_order_relaxed)) {
+        groups_[index].settled = static_cast<uint32_t>(groups_[index].state->size());
+        uint64_t total = 0, largest = 0;
+        for (const auto& context : groups_) {
+          total += context.settled;
+          largest = std::max<uint64_t>(largest, context.settled);
+        }
+        if (total - largest >= 32768) group_merge_certain_.store(true, std::memory_order_relaxed);
+      }
+#endif
       if (spillable && (spill_->deferred_bitmaps[index] || (groups_[index].state->size() &&
           (&groups_[index].state->plan != plan_.get() || GroupMemoryPressure(*groups_[index].state))))) {
         spill_->spilled = true;
@@ -1547,7 +1580,13 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     size_t to_merge = 0;
     for (size_t i = 0; i < groups_.size(); ++i)
       if (i != largest) to_merge += groups_[i].state->size();
+    // Appended groups can repeat a key within one state, the largest included.
+    // Only the parallel merge of every state into new ones leaves one group
+    // per key. A state appends only when that merge is certain, so this adds
+    // none; it keeps the shortcuts below from skipping it.
+    bool appended = false;
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    appended = std::ranges::any_of(groups_, [](const auto& g) { return g.state->HasAppended(); });
     const auto& destination = *groups_[largest].state;
     if (!prefix_ && std::ranges::all_of(groups_, [&](const auto& g) { return destination.CoversDistinct(*g.state); })) {
       // Every context counted into its own array over the same key range.
@@ -1565,8 +1604,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       return;
     }
     for (auto& group : groups_) group.state->MaterializeDistinct();
-    if (!prefix_ && (to_merge == 0 || (to_merge >= 32768 && PrepareOrderedGroups(to_merge)))) return;
-    if (!prefix_ && to_merge >= 32768 && PrepareRangeGroups(to_merge + destination.size())) return;
+    if (!prefix_ && !appended && (to_merge == 0 || (to_merge >= 32768 && PrepareOrderedGroups(to_merge)))) return;
+    if (!prefix_ && !appended && to_merge >= 32768 && PrepareRangeGroups(to_merge + destination.size())) return;
     for (auto& group : groups_) group.state->ExpandOrderedSums();
 #endif
     if (prefix_) {
@@ -1577,7 +1616,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       const auto partitions = std::max(std::min<size_t>({8, groups_.size(), 1 + to_merge / 4096}),
                                        std::min<size_t>(2048, 1 + rows / target_rows));
       parallel_merge_.emplace(resource_.get(), *plan_, groups_.size(), partitions, prefix_.get(), 2 * target_rows);
-    } else if (to_merge >= 32768) {
+    } else if (to_merge >= 32768 || appended) {
       // Size destinations independently of the 32K scheduling quantum. A
       // moderate merge can already keep several destination workers busy.
       const auto partitions = std::min<size_t>(groups_.size(), 1 + to_merge / 8192);
@@ -2205,6 +2244,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   // target. dense_merging_ counts those still adding a claimed range. They sit
   // here, in existing padding, because a sink must still fit an 8 KiB grant.
   bool merged_ = false, parallel_output_ = false, dense_merge_ = false;
+  // Set once the contexts hold enough groups that the parallel merge will run.
+  std::atomic<bool> group_merge_certain_{false};
   uint32_t dense_merging_ = 0;
   std::unique_ptr<ScanState> scan_;
   std::pmr::vector<ScanKeyFilter> runtime_filters_;

@@ -95,6 +95,50 @@ class GroupState {
     }
     return Insert(key, valid, hash, slot);
   }
+  // Appending. Interning a string key costs several cache misses once the
+  // pool is large, and it only pays when the string is often there. Where
+  // nearly every row brings a new string the lookup finds nothing, and the
+  // merge looks the same string up again in its destination. So a state can
+  // append: it stores such a string under a new ID without a lookup, and the
+  // row as a new group, unless the row before it has the same key. The state
+  // may then hold several groups with one key, and the pipeline must merge it
+  // into new states before output: see PrepareMerge. It appends only once
+  // that merge is certain to run anyway.
+  //
+  // The choice is made for each string key column. A column with few values
+  // stays interned: its lookups stay in cache and one copy serves every row.
+  // Only string keys read straight from a column qualify; integer keys
+  // measured no gain.
+  void AllowAppending();
+  bool MayAppend() const { return !append_text_.empty(); }
+  // The pipeline calls this once the contexts hold enough groups that the
+  // merge into new states will run whether or not this state appends.
+  void MergeIsCertain() { merge_certain_ = true; }
+  bool Appending() const { return appending_; }
+  bool HasAppended() const { return appended_; }
+  // Whether the `text`-th string key column appends.
+  bool AppendsText(size_t text) const { return append_text_[text]; }
+  // A key whose hash falls in this sixteenth of the hash space is sampled:
+  // every row with it is looked up, in both modes. So the share of sampled
+  // rows that bring a new string measures, without bias, how many rows of
+  // the whole input do. Rows of other keys cannot tell, because an appended
+  // string looks new again when a later row is looked up.
+  static bool Sampled(uint64_t key_hash) { return key_hash * 0x9e3779b97f4a7c15ULL >> 60 == 0; }
+  // The hash of group `id`'s key by value: the same for equal keys in any
+  // state, whatever IDs the pool gave their strings.
+  uint64_t KeyHash(size_t id) const;
+  // Counts the sampled runs in one batch of ordinary lookups. `groups` and
+  // `strings` are the sizes of the state and its pool ahead of the batch.
+  void ObserveLookups(std::span<const uint32_t> ids, size_t groups, size_t strings);
+  // Counts `runs` runs, `sampled` of them with a sampled key, in which
+  // `added[text]` strings were new to each string key column. It chooses each
+  // column's mode again once enough sampled runs are counted, and stops
+  // appending when the sampled keys stop arriving.
+  void ObserveSample(size_t runs, size_t sampled, std::span<const uint32_t> added);
+  // Looks a key up for an appending state and records a group it starts.
+  uint32_t FindInterned(std::span<const int64_t> key, std::span<const uint8_t> valid, uint64_t hash, bool sampled);
+  // Stores a key with an appended string as a new group.
+  uint32_t AppendGroup(std::span<const int64_t> key, std::span<const uint8_t> valid, uint64_t hash);
 #endif
   static constexpr size_t small_groups = 16;
   bool ReuseDecimalColumn(size_t aggregate);
@@ -199,6 +243,8 @@ class GroupState {
   std::pmr::vector<GroupHash> hashes_;
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   std::pmr::vector<uint32_t> slots_;
+  // Appended groups that are not in slots_. While any exist, slots_ is not empty.
+  uint32_t unindexed_ = 0;
   std::pmr::vector<uint64_t> distinct_bits_;
   std::pmr::vector<uint16_t> dense_counts_;
   // Only keys reaching 65536 contributions need a high part.
@@ -220,6 +266,14 @@ class GroupState {
     char bytes[24]{};
   };
   std::pmr::vector<InternEntry> intern_cache_;
+  bool merge_certain_ = false, appending_ = false, appended_ = false;
+  // Whether each group's key is sampled, once the pool is large enough to
+  // append. Then, for each string key column: its mode, and the new strings
+  // in the sampled runs counted since the modes were last chosen.
+  std::pmr::vector<uint8_t> sampled_;
+  std::pmr::vector<uint8_t> append_text_;
+  std::pmr::vector<uint32_t> text_added_;
+  uint32_t sample_runs_ = 0, window_runs_ = 0;
 #endif
   std::pmr::vector<std::size_t> decimal_indices_;
   std::pmr::vector<DecimalSum> decimal_sums_;

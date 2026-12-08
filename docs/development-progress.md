@@ -472,6 +472,83 @@ Still open at 64 cores:
   its nodes, so there only the repeated hashing of the looked-up key and of
   merged keys is saved. The MSVC library was not examined, and neither was
   measured.
+- **A context appends string keys that are nearly all new (#148):** a
+  `GROUP BY` on string keys looked every string up twice, once in the
+  context's own pool and once in the merge's destination, and each lookup
+  costs several cache misses in a large pool. Where nearly every row of a
+  context brings a new string, its own lookup finds nothing. Such a context
+  now stores the string under a new ID and the row as a new group, unless the
+  row before it has the same key, and leaves the lookup to the merge. The
+  rules, each of which replaced a version that measured worse:
+    - The choice is made for each string key column. A column with few values
+      stays interned. Appending every column made `orders` by `o_custkey,
+      o_orderpriority` 60% slower with twice the memory (311 ms, 1.62 GiB),
+      because five strings were stored once per row.
+    - The choice comes from a sample. Keys whose hash falls in one sixteenth
+      of the hash space are always looked up, and a column appends while at
+      least half of the sampled runs bring it a new string (three quarters to
+      start). Choosing from all rows switched the mode on every batch for an
+      input that repeated each key once, because an appended key looks new
+      again when it is next looked up.
+    - The choice is made again after every 1,024 rows. Made once per batch,
+      a context appended a whole batch of up to 32,768 keys it already held.
+      With 16 threads on three cores that raised the peak of a 16-context
+      merge test from 76–102 MiB to 92–110 MiB, and the test once exceeded
+      its 128 MiB limit on the macOS runner.
+    - A state stops appending when under half the expected share of runs has
+      a sampled key over 2,048 runs. Most rows then carry a few keys outside
+      the sample, and no sampled run would ever show that they repeat. Review
+      found this: after a run of new keys, two alternating keys outside the
+      sample were stored once per row without end.
+    - A column's new strings are counted, not the groups that carry one, and
+      each batch is counted once. Review found both: when two tags that the
+      state had not seen arrived on every new group, the tag column was
+      taken for all new and copied once per row until the next choice; and
+      an appended batch was counted a second time by the lookup path.
+    - A context starts only when its pool holds 16,384 strings and the
+      parallel merge is certain to run, that is when the contexts other than
+      the largest hold 32,768 groups. A single context has no merge; appending
+      there doubled its peak (190 MiB to 329 MiB for 300,000 unique keys).
+
+  On a quiet host (dual 64-core EPYC 7763, SF 10, 32 threads pinned to 32
+  cores of one socket, `ed5a452` against this change, both built on that
+  host, two alternating rounds) `customer JOIN orders` (15M rows, 1M groups)
+  grouped by `c_custkey` and five string or decimal customer columns fell
+  from 3,367–3,377 ms to 2,169–2,354 ms and its `GROUP BY` from 70.5–70.8 s
+  to 37.3–38.0 s of CPU; by `c_custkey, c_name, c_phone` from 1,683–1,699 ms
+  to 1,114–1,237 ms; by `c_name` alone from 823–844 ms to 627–669 ms. Peak
+  working memory fell 4 to 9% with three or more keys and changed by −5% to
+  +8% with one string key (2.72 GiB to 2.91–2.93 GiB for `c_name`). Q10
+  through SQL fell from 162–163 ms to 154 ms at SF 10. At SF 100 with 64
+  threads its peak fell from 5.65–5.67 GiB to 5.35–5.40 GiB; its time was
+  2,019 and 1,635 ms before and 1,410 and 1,912 ms after, where four rounds
+  of the two preceding versions of this change gave 2,033–2,085 ms before
+  and 1,863–1,955 ms after. The fast runs are the ones already recorded
+  above as unexplained, now seen on both builds, so the SF 100 time is not
+  evidence either way. Queries the change must leave alone did not move:
+  `orders` by `o_custkey, o_orderpriority` (4.6M groups, five priorities)
+  196–212 ms before and 185–186 ms after, by `o_clerk` 66 ms and 66–67 ms,
+  `c_custkey` alone 194–195 ms and 191–193 ms, the SQL total 1,885–1,891 ms
+  and 1,879–1,882 ms, and the hand-written total 1,659 ms and 1,661 ms in
+  one round. Over nine rounds of the last two versions of this change,
+  `orders` by `o_custkey, o_orderdate` ranged
+  from 213 to 249 ms before and from 212 to 245 ms after, although five
+  consecutive rounds of one session had every run after the change above
+  every run before. `part` by `p_name, p_brand` (2M groups) took 87–89 ms
+  before and 88–92 ms after over the same rounds: its contexts keep the sample
+  and gain nothing, because each holds only about 62,000 rows. Hand-written
+  Q16 ranged from 34 to 58 ms before and from 37 to 56 ms after over twelve
+  alternating runs. With 16 threads on three cores the 16-context merge
+  test peaked at 82–102 MiB before and 88–110 MiB after. Limitations:
+  measured on Linux x86-64 only. A runtime with a spill directory,
+  `COUNT(DISTINCT)` plans, plans with a pushed `HAVING` filter, string keys
+  that are expressions, wide decimal keys and states built from sorted key
+  ranges keep their lookups. A heavily skewed input can still cost memory:
+  while keys outside the sample carry up to about half of the runs, their
+  rows are appended and merged later. Q10 gains little. Its merge still
+  interns five strings per group, and, as an inference from its memory use
+  and not a count, about half of its rows repeat the key of the row before,
+  which the context's lookup removed before as well.
 - **Remaining SQL gaps at SF 10 (`ccfb050`, load averages of 25 to 28, best
   of two best-of-3 rounds, SQL against hand-written):** all 22 queries take
   1,885 ms through SQL and 1,616 ms hand-written; before the outer-join and
