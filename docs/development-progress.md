@@ -651,6 +651,35 @@ Still open at 64 cores:
   memory rose 4 to 12% (1.94 GiB to 2.16–2.20 GiB for `max(o_comment)`).
   Values of 4 KiB or more still go to the budget one by one. Measured on
   Linux x86-64 only.
+- **`ANY_VALUE` stores a repeated string once:** `ANY_VALUE` of a string
+  kept a separate copy for every group in every context, and another for
+  every group after the merge. It never changes the string it has kept, so
+  groups that keep the same text can share one. Each grouped state now looks
+  a new text up in a table for its column before storing it. A column with
+  more than 16,384 kinds has little to share: its table is dropped and the
+  rest of its texts are stored as before, without a lookup. `MIN` and `MAX`
+  replace their string in place and keep one per group. Measured on a busy
+  shared 128-CPU host (SF 10, 16 threads under a CPU quota, the arena change
+  above against this change on top of it, three alternating rounds, best of
+  three runs each). Over `orders JOIN lineitem` grouped by `o_orderkey` (60M
+  rows, 15M groups): `any_value(o_orderpriority)` (5 kinds) fell from
+  1,146–1,158 ms to 885–939 ms and its peak working memory from 4.29–4.38
+  GiB to 2.98–2.99 GiB; `any_value(o_clerk)` (10,000 kinds) from 1,121–1,162
+  ms to 923–1,019 ms and from 4.34–4.40 GiB to 2.94–3.01 GiB; those two with
+  `any_value(o_comment)` from 2,414–2,557 ms to 1,861–1,966 ms and from
+  11.08–11.54 GiB to 6.66–7.07 GiB. Over `customer JOIN orders` grouped by
+  `c_custkey` (15M rows, 1M groups): `any_value(c_mktsegment)` fell from
+  590–629 ms to 478–517 ms and from 2.16–2.17 GiB to 1.48–1.53 GiB.
+  Controls: the same queries with no string aggregate took 582–593 ms and
+  572–643 ms, and 276–307 ms and 284–323 ms; `min(o_clerk)` 995–1,002 ms and
+  978–1,032 ms. Columns with nothing to share did not move beyond that
+  noise: `any_value(o_comment)` 1,231–1,363 ms and 1,291–1,423 ms with the
+  same peak, `any_value(c_name)` 619–622 ms and 615–674 ms, four such
+  customer strings 1,692–1,834 ms and 1,715–1,863 ms. Limitations: a column
+  of between 16,384 kinds and one kind per group is stored as before; the
+  tables are per context, so each context and each merge partition stores
+  its own copy of a kind; an aggregate without `GROUP BY` is unchanged.
+  Measured on Linux x86-64 only, on a host whose controls moved by up to 5%.
 - **Remaining SQL gaps at SF 10 (`ccfb050`, load averages of 25 to 28, best
   of two best-of-3 rounds, SQL against hand-written):** all 22 queries take
   1,885 ms through SQL and 1,616 ms hand-written; before the outer-join and

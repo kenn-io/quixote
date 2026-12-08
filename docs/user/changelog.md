@@ -10,6 +10,10 @@ published to PyPI.
 
 ## Unreleased
 
+- `ANY_VALUE` of a string column with few distinct values, such as a status or
+  a category, uses about a third less memory in a `GROUP BY` with many groups
+  and runs about 1.2 times faster. Groups that pick the same text now share
+  one copy of it.
 - `MIN`, `MAX` and `ANY_VALUE` of a string column in a `GROUP BY` with many
   groups are about 10 times faster on many threads. Each group's value was
   allocated under a lock that every thread shared.
