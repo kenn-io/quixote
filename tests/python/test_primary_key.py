@@ -127,6 +127,22 @@ def test_equal_floats_do_not_stand_in_for_each_other(runtime):
         assert sorted(map(repr, result.to_pylist())) == sorted(map(repr, expected.to_pylist()))
 
 
+def test_columns_of_two_types_do_not_stand_in_for_each_other(runtime):
+    # The join converts one side to compare them, and a conversion can map several values to one.
+    people = pa.table({"k": pa.array([1, 2], pa.int64()), "name": ["a", "b"]})
+    visits = pa.table({"person": pa.array([1, 1, 2], pa.int32()), "minutes": [5, 6, 7]})
+    sql = "SELECT person, name, sum(minutes) AS total FROM people JOIN visits ON k = person GROUP BY person, name"
+    with qe.Session(runtime) as session:
+        session.register("people", people, primary_key=["k"])
+        session.register("visits", visits)
+        assert group_keys(session.sql(sql)) == [2]
+        assert sorted(pa.table(session.sql(sql).collect()).to_pylist(), key=lambda r: r["person"]) == [
+            {"person": 1, "name": "a", "total": 11}, {"person": 2, "name": "b", "total": 7}]
+        # The key itself still determines its own table's columns.
+        own = "SELECT k, name, sum(minutes) AS total FROM people JOIN visits ON k = person GROUP BY k, name"
+        assert group_keys(session.sql(own)) == [1]
+
+
 def keyed(session, name):
     described = pa.table(session.sql(f"DESCRIBE {name}").collect()).to_pylist()
     return [r["column_name"] for r in described if r["key"] == "PRI"]

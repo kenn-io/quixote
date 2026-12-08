@@ -216,6 +216,12 @@ Polars, it includes lazy query optimization and execution in
 `.collect(engine="auto")`. We report the median of 3 timed runs at SF 100
 (5 at SF 1 and SF 10).
 
+**Declared keys.** Quixote's SQL runner declares the primary keys the TPC-H
+specification defines when it registers the tables
+([how](sql.md#declare-a-primary-key)). Quixote trusts them without checking.
+DuckDB and DataFusion read the same Parquet files and are given no keys. The
+SQL results on this page were measured before the runner declared keys.
+
 **Acero plan notes.** Acero's hand-written plans follow Quixote's join order
 where Acero supports it. Acero has no cross join, so for Q11, Q15, and Q22 its
 runner executes one plan to compute a scalar value and passes that value into

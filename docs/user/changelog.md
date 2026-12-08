@@ -10,6 +10,20 @@ published to PyPI.
 
 ## Unreleased
 
+- A table can declare its primary key: `session.register(name, source,
+  primary_key=[...])` in Python, `Session::DeclarePrimaryKey` in C++, and
+  `ALTER TABLE name ADD PRIMARY KEY (...) NOT ENFORCED` in SQL and ADBC.
+  Quixote trusts the key without checking it. A `GROUP BY` that lists the key
+  and other columns of its table then compares the key alone, which makes
+  grouping by a key plus long strings such as names and addresses about twice
+  as fast. Writing to the table removes the key. See
+  [Declare a primary key](sql.md#declare-a-primary-key).
+- `DESCRIBE name` has a fourth column, `key`, that marks the columns of a
+  declared primary key with `PRI`.
+- `query.explain()` and `EXPLAIN` separate a group's keys from the values
+  computed for each group with a semicolon: `group [k; total, n]`.
+- `any_value()` in a `GROUP BY` returns a non-nullable column when its input
+  is non-nullable. It was always nullable before.
 - `ANY_VALUE` of a string column with few distinct values, such as a status or
   a category, uses about a third less memory in a `GROUP BY` with many groups
   and runs about 1.2 times faster. Groups that pick the same text now share

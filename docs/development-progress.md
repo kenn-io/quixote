@@ -680,6 +680,73 @@ Still open at 64 cores:
   tables are per context, so each context and each merge partition stores
   its own copy of a kind; an aggregate without `GROUP BY` is unchanged.
   Measured on Linux x86-64 only, on a host whose controls moved by up to 5%.
+- **A declared primary key shortens `GROUP BY`:** the SQL planner could not
+  know that a customer's key identifies the customer, so a query that groups
+  by the key and lists the customer's name, address, phone and comment had
+  each of those strings hashed and looked up for every row. A table can now
+  declare its primary key (`register(..., primary_key=)` in Python,
+  `Session::DeclarePrimaryKey` in C++, `ALTER TABLE ... ADD PRIMARY KEY (...)
+  NOT ENFORCED` in SQL and ADBC). Nothing checks it, and any write to the
+  table drops it. The planner follows a declared key to its table's columns
+  and an inner join's equality between two columns of one type to the other
+  column. A `GROUP BY` key reached that way from the keys still kept is taken
+  out of the key and carried as `ANY_VALUE`. Two rules narrow this: nothing
+  is carried when a key that is still unique is among the keys, since each
+  group is then one row, and a decimal stays a key. Measured on a busy shared
+  128-CPU host (SF 10, 16 threads under a CPU quota, one build with and
+  without the TPC-H keys declared, alternating). All 22 queries gave the same
+  answers and schemas both ways. Q10 fell from 216–231 ms to 194–208 ms over
+  four rounds (hand-written 133–137 ms), and its `GROUP BY` from 1,223–1,541
+  ms to 954–1,021 ms of CPU: it now compares `c_custkey` and `c_acctbal` and
+  carries five strings. Q3 and Q18 change plan and not time (99–103 ms and
+  99–119 ms; 96–97 ms and 95–103 ms). No other query's plan changes, and the
+  22 together took 2,568–2,637 ms and 2,551–2,763 ms. Other shapes, five
+  alternating rounds, best of three runs each:
+    - `customer JOIN orders` (15M rows, 1M groups), key and name:
+      1,346–1,438 ms to 638–696 ms. The same reached through `o_custkey`:
+      1,307–1,313 ms to 619–681 ms. Key, name, phone, address and comment:
+      4,270–4,688 ms to 1,794–2,021 ms, and peak working memory from 9.12
+      GiB to 6.46–7.03 GiB. Key and `c_mktsegment`: 559–609 ms to 494–515
+      ms. Key and `c_nationkey`: 411–444 ms to 390–438 ms.
+    - `orders JOIN lineitem` (60M rows, 15M groups), key and `o_comment`:
+      2,234–2,369 ms to 1,350–1,404 ms.
+    - `customer JOIN nation` grouped by the nation's key and name (25
+      groups): 9–12 ms to 6–8 ms.
+    - Plans the rules leave alone did not move: `orders` grouped by its own
+      key with one to three more columns (one row per group) took 741–789 ms
+      and 738–771 ms, 840–898 ms and 832–887 ms, 936–1,007 ms and 956–1,024
+      ms, 417–445 ms and 410–450 ms; key and `c_acctbal` 456–474 ms and
+      448–471 ms.
+  Adverse result and limitations:
+    - **One shape is slower when carried.** `orders JOIN lineitem` grouped by
+      `o_orderkey, o_orderdate, o_orderpriority, o_clerk` went from
+      1,006–1,028 ms to 1,439–1,487 ms, its `GROUP BY` from 6.2–6.9 s to
+      11.2–11.5 s of CPU and its peak from 2.49–2.61 GiB to 4.06–4.14 GiB.
+      The four-key plan runs on a path for input sorted by an integer first
+      key that appends groups without a hash table, and its two strings have
+      few distinct values, so interning them is cheap. Carried, each column
+      costs an accumulator per group in every context and again after the
+      merge. The planner cannot tell this case from the `o_comment` one: it
+      has no distinct-value estimate for strings.
+    - The cost of a carried column is per group and per context. A design
+      that stores carried values as key columns, written once when a group
+      is created, would remove the accumulators; it is not built.
+    - Before the change that shares `ANY_VALUE` strings, the same rewrite was
+      10% slower on key and `c_mktsegment`, and that shape used half as much
+      memory again.
+    - Carrying decimals too left Q10 within noise (196–212 ms against
+      201–220 ms) and raised peak memory on key and `c_acctbal` from 1.41 GiB
+      to 2.0–2.2 GiB.
+    - Keys do not pass through outer, semi or anti joins, derived tables,
+      views or CTEs: those relations start with none. The other gaps that
+      need key knowledge (Q10's late fetch of customer columns, Q17, Q18,
+      Q21) are not addressed.
+    - Two fixed-width keys cost more per row than four keys that include
+      strings on this sorted input (144 ns against 117 ns of `GROUP BY` CPU
+      per row), and an integer with a string more still (178–224 ns). This is the engine's
+      own path selection, not the planner's, and is not investigated here.
+    - Measured on Linux x86-64 only, on a host whose unchanged plans moved by
+      up to 6% between modes.
 - **Remaining SQL gaps at SF 10 (`ccfb050`, load averages of 25 to 28, best
   of two best-of-3 rounds, SQL against hand-written):** all 22 queries take
   1,885 ms through SQL and 1,616 ms hand-written; before the outer-join and

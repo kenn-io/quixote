@@ -624,9 +624,10 @@ Relation ExecuteInnerJoinPair(PlannerState& st, Relation left, Relation right,
     };
     const auto* a = column(la, left.columns);
     const auto* b = column(ra, right.columns);
-    // Equal floating-point values can differ: 0.0 equals -0.0. Such a column
-    // does not tell which of the two the other one holds.
-    if (a && b && !a->type.is_floating() && !b->type.is_floating()) joined_equal.emplace_back(a->physical, b->physical);
+    // Each column must tell exactly what the other holds. Columns of two types
+    // are compared after a conversion, which can map several values to one, and
+    // equal floating-point values can differ: 0.0 equals -0.0.
+    if (a && b && a->type == b->type && !a->type.is_floating()) joined_equal.emplace_back(a->physical, b->physical);
   }
   // A side keeps one row per key only if each of its rows meets at most one row
   // of the other side: the join fixes every column of a key that side still has
