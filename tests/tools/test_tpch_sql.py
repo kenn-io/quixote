@@ -176,6 +176,21 @@ def test_declared_keys_shorten_group_by(tpch, session):
     assert q10.count("(", 0, grouping) - q10.count(")", 0, grouping) == 2
 
 
+def test_q17_reads_lineitem_once_with_declared_keys(tpch, session):
+    # The subquery averages the lines of a part, and the outer query already has every line of
+    # each part it keeps: a part's key is declared, so no line can meet two parts.
+    data, queries, _ = tpch
+
+    def scans():
+        profile = session.sql(queries[17]).collect(profile=True).profile.to_dict()
+        return sum(op["name"] == "ParquetScan" for op in profile["operators"])
+
+    _register_tpch(session, data)
+    assert scans() == 3
+    _register_tpch(session, data, keys=True)
+    assert scans() == 2
+
+
 def test_q19_plans_keyed_join(tpch, session):
     data, queries, _ = tpch
     _register_tpch(session, data)

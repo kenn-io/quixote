@@ -816,6 +816,53 @@ Still open at 64 cores:
       Q17 (160 ms against 98 ms), Q21 (271 ms against 191 ms) and Q18 (96 ms
       against 75 ms) are the largest remaining gaps and are not addressed.
     - Measured on Linux x86-64 only.
+- **A correlated aggregate over the outer query's own rows reads the table
+  once:** Q17 keeps the lines of a few parts whose quantity is below a
+  fraction of that part's average. The planner cut the subquery down to the
+  part keys the outer join produced, so the second scan of `lineitem` could
+  not start until the first had finished: the two ran one after the other.
+  But for a part the outer query keeps, the lines the subquery averages are
+  the outer query's own lines of that part. The planner now groups the outer
+  rows for the subquery and does not read the table again. It does so when
+  the subquery reads one whole table with nothing but equality correlations,
+  the outer relation is one whole read of that table joined by plain column
+  equalities to an input with a key no two rows share on those columns (the
+  record the grouping rule above keeps), each correlation compares the
+  subquery's column with the outer query's copy of it, and every join column
+  is among them. Each row of the table is then in the outer relation once or
+  not at all, and rows that agree on the correlation columns are all in it or
+  all out. It applies only where the planner already cut the subquery down
+  to the outer keys, that is, when the outer relation is estimated smaller
+  than the subquery's groups. Measured on a shared 128-CPU host (SF 10, 16
+  threads under a CPU quota, load averages of 13 to 21, the change above
+  against this one with the TPC-H keys declared in both, three alternating
+  rounds of best-of-3):
+
+  | Query | Before | After | Hand-written |
+  | --- | --- | --- | --- |
+  | TPC-H Q17 | 158–184 ms | 108–117 ms | 98 ms |
+  | orders above their customer's average, one nation and segment | 62–63 ms | 41–46 ms | |
+  | lines above their order's average quantity, one order date | 155–157 ms | 119–125 ms | |
+  | the dearest line of each part of one size and container | 215–225 ms | 136–154 ms | |
+
+  The answers are the same, and each query reads two tables where it read
+  three. All 22 TPC-H queries took 2,478–2,580 ms before and 2,420–2,463 ms
+  after through SQL (2,257 ms hand-written in one round); only Q17's plan
+  changed. Limitations:
+    - It needs the declared key: without one a line could meet two parts,
+      and the outer rows would hold it twice.
+    - The table must be the direct input of the join. A table reached
+      through a second join, a view, a subquery in `FROM` or a CTE is read
+      again as before.
+    - A filter on the table in either query turns it off, even the same
+      filter in both.
+    - Of two such subqueries in one query, only the first is answered this
+      way: the second sees the first one's result joined on.
+    - The 10 ms left to the hand-written Q17 is not diagnosed.
+    - A one-scan form of Q17 with a window function was tried by hand and is
+      no faster than the plan as written (159–160 ms), because a full sort
+      costs about 600 ns a row (#174).
+    - Measured on Linux x86-64 only.
 - **Remaining SQL gaps at SF 10 (`ccfb050`, load averages of 25 to 28, best
   of two best-of-3 rounds, SQL against hand-written):** all 22 queries take
   1,885 ms through SQL and 1,616 ms hand-written; before the outer-join and

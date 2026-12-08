@@ -44,6 +44,7 @@ struct KeyDependency {
 };
 
 struct KeyJoin;
+struct SourceRead;
 
 struct Relation {
   Query query;
@@ -59,6 +60,17 @@ struct Relation {
   // up by a key of the other. Whoever reads it must check `query` is still that
   // join's output: a filter or a column added afterwards is not part of it.
   std::shared_ptr<const KeyJoin> key_join;
+  // The table or registered query this relation reads, when it was built by
+  // reading one. Use `ReadsWholeSource` to ask whether it is still only that.
+  std::shared_ptr<const SourceRead> source;
+};
+
+// One read of a catalog object: `query` gives every row of it once, with its
+// columns in schema order. Two reads of one `object` in a statement give the
+// same rows.
+struct SourceRead {
+  std::string object;
+  Query query;
 };
 
 // An inner join on plain column equalities alone, in which every row of `fact`
@@ -226,6 +238,12 @@ void RecordParamTypeIndices(PlannerState& st, const std::vector<size_t>& indices
 ExprAst DecorrelatePredicate(PlannerState& st, Relation& rel, const ExprAst& pred,
                              bool is_top_level_filter);
 ExprAst DecorrelateScalarSubqueries(PlannerState& st, Relation& rel, const ExprAst& expr);
+
+// Whether two handles are one node of a plan, not merely equal plans.
+bool SameQuery(const Query& a, const Query& b);
+// Whether `rel` is still every row of its source and nothing more: no filter,
+// join or added column has been applied since it was read.
+bool ReadsWholeSource(const Relation& rel);
 
 // Query planner (implemented in planner.cc):
 Relation PlanQuery(PlannerState& st, const QueryAst& ast,

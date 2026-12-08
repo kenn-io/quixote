@@ -121,6 +121,14 @@ them fails, for example with a modulo by zero, a failed cast or a decimal
 overflow, the query reports that error. A `WHERE` clause on one table of a
 join has always behaved this way.
 
+A subquery that compares a row with the other rows of its group uses the key
+as well. Take orders joined to a few customers, kept where `amount > (SELECT
+avg(o2.amount) FROM orders o2 WHERE o2.cust = customer.id)`. The outer query
+already has every order of each customer it keeps, so Quixote averages those
+rows and does not read `orders` a second time. The subquery must read the
+same table as the outer query with no filter of its own, and the outer query
+must not filter that table either.
+
 Any `INSERT`, `UPDATE` or `DELETE` on the table removes the key, and so does
 registering the name again, because the new rows were not checked either.
 Declare it again after you load data. `DESCRIBE name` marks the key's columns

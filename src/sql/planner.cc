@@ -20,6 +20,12 @@ namespace quixote::sql {
 // Synthetic Tables & Scope Helpers
 // ============================================================================
 
+bool SameQuery(const Query& a, const Query& b) {
+  return &detail::QueryAccess::Data(a) == &detail::QueryAccess::Data(b);
+}
+
+bool ReadsWholeSource(const Relation& rel) { return rel.source && SameQuery(rel.query, rel.source->query); }
+
 Table MakeDummyOneRowTable() {
   Schema schema{{{"__one", Type::Int64, false, {}}}, {}};
   auto budget = std::make_shared<detail::QueryBudget>(
@@ -337,26 +343,21 @@ std::vector<KeyDependency> DeclaredKeys(const detail::StoredCatalogObject& obj, 
 
 Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject& obj, bool is_temp,
                             std::string qualifier, const std::vector<std::string>* col_aliases, Position pos) {
-  if (const auto* t = std::get_if<detail::TableCatalogEntry>(&obj.payload)) {
-    Query q = st.session.FromTable(t->table);
+  // A table, a registered query or a file: every read of it gives the same rows.
+  auto read = [&](Query q) {
     std::vector<ColumnRef> cols;
     q = RenameToFresh(st, q, std::move(qualifier), cols, col_aliases);
     auto keys = DeclaredKeys(obj, cols);
-    return {std::move(q), std::move(cols), std::move(keys)};
-  }
-  if (const auto* r = std::get_if<detail::QueryCatalogEntry>(&obj.payload)) {
-    std::vector<ColumnRef> cols;
-    Query q = RenameToFresh(st, r->query, std::move(qualifier), cols, col_aliases);
-    auto keys = DeclaredKeys(obj, cols);
-    return {std::move(q), std::move(cols), std::move(keys)};
-  }
+    auto object = std::string(is_temp ? "temp:" : "main:") + detail::FoldAscii(obj.catalog) + "." +
+                  detail::FoldAscii(obj.schema) + "." + detail::FoldAscii(obj.name);
+    Relation rel{q, std::move(cols), std::move(keys)};
+    rel.source = std::make_shared<const SourceRead>(SourceRead{std::move(object), std::move(q)});
+    return rel;
+  };
+  if (const auto* t = std::get_if<detail::TableCatalogEntry>(&obj.payload)) return read(st.session.FromTable(t->table));
+  if (const auto* r = std::get_if<detail::QueryCatalogEntry>(&obj.payload)) return read(r->query);
   if (const auto* p = std::get_if<detail::FileCatalogEntry>(&obj.payload)) {
-    const auto hooks = FormatHooks(st, p->format, pos);
-    Query q = hooks.scan(st.session, p->paths);
-    std::vector<ColumnRef> cols;
-    q = RenameToFresh(st, q, std::move(qualifier), cols, col_aliases);
-    auto keys = DeclaredKeys(obj, cols);
-    return {std::move(q), std::move(cols), std::move(keys)};
+    return read(FormatHooks(st, p->format, pos).scan(st.session, p->paths));
   }
   const auto& v = std::get<detail::ViewCatalogEntry>(obj.payload);
   const std::string view_key = detail::FoldAscii(obj.catalog) + "." + detail::FoldAscii(obj.schema) + "." +
@@ -1342,7 +1343,7 @@ std::optional<Query> GroupBelowKeyJoins(PlannerState& st, const Relation& rel, c
   std::vector<const KeyJoin*> lookups;
   for (const Relation* rows = &rel; rows->key_join;) {
     const KeyJoin& join = *rows->key_join;
-    if (&detail::QueryAccess::Data(join.joined) != &detail::QueryAccess::Data(rows->query)) break;
+    if (!SameQuery(join.joined, rows->query)) break;
     if (std::ranges::any_of(read, [&](const auto& name) { return column(join.dim, name) != nullptr; })) break;
     const auto reached = Reached(*rows, needed);
     if (!std::ranges::all_of(join.on, [&](const auto& pair) { return reached.count(pair.first) != 0; })) break;

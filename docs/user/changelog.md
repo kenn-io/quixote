@@ -10,6 +10,12 @@ published to PyPI.
 
 ## Unreleased
 
+- A subquery that compares a row with the other rows of its group no longer
+  reads the table a second time, when the outer query joins that table to one
+  with a declared primary key. `WHERE amount > (SELECT avg(o2.amount) FROM
+  orders o2 WHERE o2.cust = customer.id)` over orders joined to a few
+  customers is about 1.3 to 1.6 times faster, and so is TPC-H Q17 through
+  SQL.
 - A `GROUP BY` over a join that only looks up a table with a declared primary
   key now groups first and looks the table up once for each group. A query
   that sums orders for each customer and lists the customer's name and

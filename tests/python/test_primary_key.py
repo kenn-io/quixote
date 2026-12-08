@@ -136,6 +136,80 @@ def test_a_group_whose_lookup_finds_nothing_is_dropped(runtime):
             {"person": 1, "name": "a", "total": 11, "n": 2}, {"person": 2, "name": "b", "total": 7, "n": 1}]
 
 
+def table_reads(query):
+    """How many times the query read a registered table."""
+    return sum(op["name"] == "TableScan" for op in query.collect(profile=True).profile.to_dict()["operators"])
+
+
+# A subquery that asks about the other orders of a row's customer, with how many tables are
+# read without and with declared keys. With them, a subquery that is answered from the rows the
+# outer query already has does not read `orders` again. Of two such subqueries the first is
+# answered that way; the second sees the first's result joined on and reads `orders`.
+SUBQUERIES = [
+    ("SELECT oid FROM orders, customer WHERE id = cust AND nation = 10 "
+     "AND amount > (SELECT avg(o2.amount) FROM orders o2 WHERE o2.cust = id)", 3, 2),
+    ("SELECT oid FROM orders o JOIN customer ON id = o.cust WHERE nation = 10 "
+     "AND amount >= (SELECT max(o2.amount) FROM orders o2 WHERE o2.cust = o.cust)", 3, 2),
+    ("SELECT oid, (SELECT sum(o2.amount) FROM orders o2 WHERE id = o2.cust) AS spent, "
+     "(SELECT count(*) FROM orders o2 WHERE id = o2.cust) AS n "
+     "FROM orders JOIN customer ON id = cust WHERE nation = 10", 4, 3),
+    # The first subquery's filter has dropped orders by the time the second is planned.
+    ("SELECT oid FROM orders, customer WHERE id = cust AND nation = 10 "
+     "AND amount > (SELECT avg(o2.amount) FROM orders o2 WHERE o2.cust = id) "
+     "AND oid > (SELECT min(o2.oid) FROM orders o2 WHERE o2.cust = id)", 4, 3),
+    # The subquery leaves some of the customer's orders out, or the outer query does.
+    ("SELECT oid FROM orders, customer WHERE id = cust AND nation = 10 "
+     "AND amount > (SELECT avg(o2.amount) FROM orders o2 WHERE o2.cust = id AND o2.oid <> 105)", 3, 3),
+    ("SELECT oid FROM orders, customer WHERE id = cust AND nation = 10 AND oid > 100 "
+     "AND amount > (SELECT avg(o2.amount) FROM orders o2 WHERE o2.cust = id)", 3, 3),
+    # The subquery's rows are not the rows of one customer.
+    ("SELECT oid FROM orders, customer WHERE id = cust AND nation = 10 "
+     "AND oid >= (SELECT max(o2.oid) FROM orders o2 WHERE o2.amount = orders.amount)", 3, 3),
+    # An outer join keeps customers that have no orders.
+    ("SELECT id FROM customer LEFT JOIN orders ON id = cust WHERE nation <> 20 "
+     "AND coalesce(amount, 0) >= (SELECT coalesce(max(o2.amount), 0) FROM orders o2 WHERE o2.cust = id)", 3, 3),
+]
+
+
+@pytest.mark.parametrize("sql,plain_reads,declared_reads", SUBQUERIES)
+def test_subquery_over_the_outer_rows_does_not_read_the_table_again(runtime, sql, plain_reads, declared_reads):
+    with open_session(runtime, False) as plain, open_session(runtime, True) as declared:
+        expected = pa.table(plain.sql(sql).collect())
+        result = pa.table(declared.sql(sql).collect())
+        order = [(name, "ascending") for name in expected.column_names]
+        assert result.sort_by(order).equals(expected.sort_by(order))
+        assert expected.num_rows > 1
+        assert table_reads(plain.sql(sql)) == plain_reads
+        assert table_reads(declared.sql(sql)) == declared_reads
+
+
+def test_subquery_about_other_rows_than_the_outer_ones_reads_the_table(runtime):
+    # The outer query has Ann's visits alone. Asked for her own longest visit, the subquery is
+    # answered from them. Asked about a room, where Bob stayed longer, about her boss, who is
+    # Bob, or about another table with the same columns, it is not: the planner still cuts the
+    # subquery down to the keys the outer rows have, with a semi join, and reads the table.
+    people = pa.table({"id": [1, 2, 3, 4, 5, 6], "team": ["x", "y", "z", "u", "v", "w"], "boss": [2] * 6})
+    visits = pa.table({"person": [1, 1, 2, 3, 4, 5, 6], "room": [7, 8, 7, 9, 10, 11, 12], "minutes": [5, 6, 9, 1, 1, 1, 1]})
+    booked = pa.table({"person": [1, 2, 3, 4], "room": [7, 7, 7, 7], "minutes": [5, 1, 1, 1]})
+    outer = "SELECT room FROM visits JOIN people ON person = id WHERE team = 'x' AND minutes >= "
+    own_longest = outer + "(SELECT max(v2.minutes) FROM visits v2 WHERE v2.person = id)"
+    others = [
+        (outer + "(SELECT max(v2.minutes) FROM visits v2 WHERE v2.room = visits.room)", [8]),
+        (outer + "(SELECT max(v2.minutes) - 4 FROM visits v2 WHERE v2.person = boss)", [7, 8]),
+        (outer + "(SELECT max(b.minutes) FROM booked b WHERE b.person = id)", [7, 8]),
+    ]
+    with qe.Session(runtime) as session:
+        session.register("people", people, primary_key=["id"])
+        session.register("visits", visits)
+        session.register("booked", booked)
+        assert pa.table(session.sql(own_longest).collect()).to_pylist() == [{"room": 8}]
+        assert "semi join" not in session.sql(own_longest).explain()
+        assert table_reads(session.sql(own_longest)) == 2
+        for sql, rooms in others:
+            assert sorted(r["room"] for r in pa.table(session.sql(sql).collect()).to_pylist()) == rooms
+            assert "semi join" in session.sql(sql).explain()
+
+
 def test_two_column_key_needs_both_columns(runtime):
     lines = pa.table({"order_id": [1, 1, 2], "line": [1, 2, 1], "note": ["a", "b", "c"]})
     parts = pa.table({"o": [1, 1, 1, 2], "l": [1, 1, 2, 1], "qty": [5, 6, 7, 8]})
