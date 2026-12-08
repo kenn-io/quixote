@@ -607,6 +607,26 @@ Still open at 64 cores:
   of two fixed-size moves for entries of up to 16 bytes, tried in place of
   `memcpy`, was slower than both in three rounds on another host that was
   not quiet at the time, and is not used.
+- **A decimal literal is rescaled once, when a comparison is bound:**
+  `l_quantity <= 11` compares a `DECIMAL(15,2)` column with a `DECIMAL(2,0)`
+  literal. The range path for a filter's leading conditions rescales such a
+  literal itself, but everywhere else the comparison rescaled both sides for
+  every row. A literal of a smaller scale than the other operand is now
+  rescaled when the comparison is bound, if it still fits 38 digits; the
+  comparison then reads both sides at one scale. Measured on a busy shared
+  128-CPU host (SF 10, 16 threads under a CPU quota, `045a15f` against this
+  change, three alternating rounds, filter CPU over 60M `lineitem` rows):
+  `l_quantity <= 11 OR l_quantity >= 20` fell from 1,419–1,428 ms to
+  644–651 ms, and an `OR` of three quantity ranges from 4,230–4,288 ms to
+  2,012–2,042 ms. Conditions the range path already handled did not move:
+  one range 43–44 ms and 43 ms. All 22 TPC-H queries returned the same
+  answers through SQL and hand-written, with no query moving beyond the
+  host's noise; Q19 does not gain from this alone, because its `OR` runs on
+  few rows and the cost there is the evaluator's, not the comparison's.
+  Limitations: measured on Linux x86-64
+  only. A literal of a larger scale than the column, a literal too long to
+  rescale, `BETWEEN` and `IN` are unchanged. An `OR` over 60M rows still
+  costs 15 times one range.
 - **Remaining SQL gaps at SF 10 (`ccfb050`, load averages of 25 to 28, best
   of two best-of-3 rounds, SQL against hand-written):** all 22 queries take
   1,885 ms through SQL and 1,616 ms hand-written; before the outer-join and

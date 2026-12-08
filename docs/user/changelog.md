@@ -10,6 +10,10 @@ published to PyPI.
 
 ## Unreleased
 
+- Comparing a decimal column with a literal that has fewer decimal places,
+  such as `l_quantity <= 11`, is about twice as fast where the comparison
+  sits inside an `OR` or another expression. The literal is now converted to
+  the column's scale once, not for every row.
 - A filter with `OR` between comparisons is faster when an earlier condition
   has already removed most rows: TPC-H Q19 through SQL runs about 1.2 times
   faster. Each side of the `OR` is now checked only for the rows the other

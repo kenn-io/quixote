@@ -1031,6 +1031,23 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     Widen(right, Type::Float64);
   } else Promote(left, right, !arithmetic);
   const bool decimals = left.field.type.id() == TypeId::Decimal128 && right.field.type.id() == TypeId::Decimal128;
+  // A decimal literal compared with a decimal of a larger scale is rescaled
+  // here, once. Left alone, the comparison rescales every row to match them.
+  if (decimals && !arithmetic) {
+    auto rescale = [](Binding& literal, int scale) {
+      const auto& e = *literal.expr;
+      const int delta = scale - e.type.scale();
+      Int128 value = e.decimal;
+      if (e.op != Op::Literal || delta <= 0 || e.type.precision() + delta > 38 ||
+          __builtin_mul_overflow(value, DecimalPower(delta), &value)) return;
+      auto scaled = std::make_shared<BoundExpr>(e);
+      scaled->decimal = value;
+      scaled->type = literal.field.type = Type::Decimal128(e.type.precision() + delta, scale);
+      literal.expr = std::move(scaled);
+    };
+    rescale(left, right.field.type.scale());
+    rescale(right, left.field.type.scale());
+  }
   if (node.op == Op::Modulo && (left.field.type.id() == TypeId::Decimal128 || right.field.type.id() == TypeId::Decimal128))
     throw EngineError(ErrorCode::Type, "modulo requires integer or floating-point operands");
   bool compatible = left.field.type == right.field.type;
