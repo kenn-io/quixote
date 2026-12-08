@@ -15,7 +15,7 @@ pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
                                 reason="requires the optional Parquet component")
 
 
-@pytest.mark.parametrize("width", [1, 2, 15, 36])
+@pytest.mark.parametrize("width", [1, 2, 3, 5, 8, 15, 16, 17, 36])
 @pytest.mark.parametrize("version", ["1.0", "2.0"])
 @pytest.mark.parametrize("string_type", [pa.string(), pa.large_string()])
 def test_dictionary_strings_of_one_width(tmp_path, width, version, string_type):

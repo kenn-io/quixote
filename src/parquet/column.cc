@@ -341,7 +341,8 @@ void ColumnReader::FinishPage(Page page) {
           DecodeStringPage({data, page_.size()}, page.num_values, format::Encoding::PLAIN);
       if (string_count_ != uint32_t(page.num_values)) Invalid("string dictionary length mismatch");
       dictionary_size_ = page.num_values;
-      dictionary_string_width_ = dictionary_size_ ? StringOffset(string_dictionary_, 1) : 0;
+      dictionary_string_width_ = dictionary_size_ && StringOffset(string_dictionary_, 0) == 0
+          ? StringOffset(string_dictionary_, 1) : 0;
       for (uint32_t i = 1; dictionary_string_width_ && i < dictionary_size_; ++i) {
         if (StringOffset(string_dictionary_, i + 1) - StringOffset(string_dictionary_, i) != dictionary_string_width_)
           dictionary_string_width_ = 0;
