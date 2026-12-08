@@ -140,18 +140,20 @@ def test_a_carried_column_comes_out_as_the_key_would(runtime):
 
 
 def test_equal_floats_do_not_stand_in_for_each_other(runtime):
-    # 0.0 equals -0.0, so the join matches both rows, yet GROUP BY must still show both values of g.
-    left = pa.table({"k": [1], "f": [0.0]})
-    right = pa.table({"g": [0.0, -0.0], "v": [1, 2]})
-    sql = "SELECT f, g, sum(v) AS total FROM a JOIN b ON f = g GROUP BY f, g"
+    # 0.0 equals -0.0, so g does not tell exactly what f holds, and the planner does not follow
+    # the join from g to the key f. If it did, name would be carried and one key compared.
+    left = pa.table({"f": [0.0, 1.0], "name": ["x", "y"]})
+    right = pa.table({"g": [0.0, -0.0, 1.0], "v": [1, 2, 4]})
+    sql = "SELECT g, name, sum(v) AS total FROM a JOIN b ON f = g GROUP BY g, name"
     with qe.Session(runtime) as plain, qe.Session(runtime) as declared:
-        for session, key in ((plain, None), (declared, ["k"])):
+        for session, key in ((plain, None), (declared, ["f"])):
             session.register("a", left, primary_key=key)
             session.register("b", right)
         expected = pa.table(plain.sql(sql).collect())
         result = pa.table(declared.sql(sql).collect())
         assert group_keys(declared.sql(sql)) == [2]
         assert sorted(map(repr, result.to_pylist())) == sorted(map(repr, expected.to_pylist()))
+        assert sorted(r["total"] for r in result.to_pylist()) == [3, 4]
 
 
 def test_columns_of_two_types_do_not_stand_in_for_each_other(runtime):
