@@ -112,6 +112,11 @@ in for it. The largest gain is for long strings such as names, addresses and
 comments. `query.explain()` lists a group's compared keys before a semicolon
 and the values kept for each group after it.
 
+When the grouped rows only look such a table up, as orders look up their
+customer, Quixote groups the rows first and looks the table up once for each
+group. The aggregates must not read the looked-up table, and the query must
+not filter it; a filtered table is joined before the grouping as written.
+
 Any `INSERT`, `UPDATE` or `DELETE` on the table removes the key, and so does
 registering the name again, because the new rows were not checked either.
 Declare it again after you load data. `DESCRIBE name` marks the key's columns

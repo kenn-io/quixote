@@ -166,11 +166,14 @@ def test_declared_keys_shorten_group_by(tpch, session):
     _register_tpch(session, data, keys=True)
     declared = {qid: _group_keys(session.sql(queries[qid]).explain())[-1] for qid in (3, 10, 18)}
     # Q3: the line's order key equals the order's key, which determines its date and priority.
-    # Q10: the customer's key determines six columns, one through the nation. The balance is
-    # a decimal and stays a key.
+    # Q10: the customer's key determines six columns, one through the nation, so the lines are
+    # grouped by their order's customer and the customer and nation are looked up afterwards.
     # Q18: the order's key determines its date and, through its customer, the customer's key
     # and name. The total is a decimal and stays.
-    assert declared == {3: 1, 10: 2, 18: 2}
+    assert declared == {3: 1, 10: 1, 18: 2}
+    q10 = session.sql(queries[10]).explain()
+    grouping = q10.rindex("group [")
+    assert q10.count("(", 0, grouping) - q10.count(")", 0, grouping) == 2
 
 
 def test_q19_plans_keyed_join(tpch, session):

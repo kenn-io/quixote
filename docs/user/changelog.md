@@ -10,6 +10,12 @@ published to PyPI.
 
 ## Unreleased
 
+- A `GROUP BY` over a join that only looks up a table with a declared primary
+  key now groups first and looks the table up once for each group. A query
+  that sums orders for each customer and lists the customer's name and
+  address is about 2 to 6 times faster and uses far less memory, and TPC-H
+  Q10 through SQL is about 1.5 times faster. The aggregates must read only
+  the grouped rows, and the looked-up table must not be filtered.
 - A table can declare its primary key: `session.register(name, source,
   primary_key=[...])` in Python, `Session::DeclarePrimaryKey` in C++, and
   `ALTER TABLE name ADD PRIMARY KEY (...) NOT ENFORCED` in SQL and ADBC.

@@ -750,6 +750,62 @@ Still open at 64 cores:
       own path selection, not the planner's, and is not investigated here.
     - Measured on Linux x86-64 only, on a host whose unchanged plans moved by
       up to 6% between modes.
+- **`GROUP BY` runs below a join that only looks a table up:** with a declared
+  key the planner knew that Q10's customer columns cannot split a group, but
+  it still joined the customer and nation to every row and carried six
+  columns through the grouping. When each grouped row meets at most one row
+  of a table, by a key of that table, and the aggregates read nothing from
+  it, the planner now groups first, by the columns the lookup is by, and
+  joins the table to the groups. The `GROUP BY` keys must fix those columns,
+  so each group finds one row or none. It repeats this from the top join
+  down, so Q10 groups `lineitem` and `orders` by `o_custkey` and then joins
+  `customer` and `nation`, which is the shape of the hand-written plan. Two
+  cost rules narrow it: a looked-up table that a filter has cut down stays
+  below the grouping, where it leaves fewer rows to group (done by hand, that
+  rewrite took 204–208 ms against 100–104 ms as written), and nothing moves
+  when each group is one row. A floating-point or nested key from the
+  looked-up table also keeps the join below, because the column would come
+  out as stored where grouping folds -0.0 into 0.0. Measured on a shared
+  128-CPU host (SF 10, 16 threads under a CPU quota, load averages of 4 to
+  16, `9478526` against this change with the TPC-H keys declared in both,
+  three alternating rounds of best-of-3):
+
+  | Query | Before | After | Peak before | Peak after |
+  | --- | --- | --- | --- | --- |
+  | TPC-H Q10 (hand-written 132–145 ms) | 201–209 ms | 132–136 ms | 0.43–0.45 GiB | 0.23 GiB |
+  | `lineitem` and `orders` by order key, date, priority, clerk (60M rows, 15M groups) | 1,400–1,446 ms | 710–735 ms | 4.21–4.45 GiB | 3.27–3.41 GiB |
+  | `orders` and `customer` by key, name, address, phone, comment (15M rows, 1M groups) | 1,778–1,794 ms | 281–303 ms | 6.56–6.81 GiB | 1.26 GiB |
+  | `orders` and `customer` by key, name | 663–691 ms | 250–265 ms | 2.39–2.44 GiB | 1.26 GiB |
+  | `lineitem` and `part` by key, name, type (60M rows, 2M groups) | 3,009–3,098 ms | 913–931 ms | 6.25–6.41 GiB | 2.88–2.89 GiB |
+  | `orders` and `customer` by customer, order date, name (about one row a group) | 1,474–1,548 ms | 766–851 ms | 5.05–5.20 GiB | 2.93–3.14 GiB |
+  | one day of `orders` and `customer` by key, name, address | 34–37 ms | 31–37 ms | 0.09 GiB | 0.08–0.09 GiB |
+  | `customer` filtered to one segment (not moved) | 101–107 ms | 100–102 ms | 0.36 GiB | 0.36–0.39 GiB |
+
+  The second row is the shape that the declared-key change made 43% slower;
+  it is now faster than that change measured it with no key declared
+  (1,006–1,028 ms). All 22
+  TPC-H queries return the same answers and took 2,571–2,615 ms before and
+  2,491–2,577 ms after through SQL (2,260 ms hand-written in one round); only
+  Q10 moved beyond the host's noise. Limitations:
+    - The planner tells a filtered table by the row estimate of that input
+      alone. It cannot use the estimate of the join's output, which takes a
+      column's range for its count of distinct values and puts `lineitem`
+      joined to `orders` at 15M rows. A table with no filter whose key few
+      rows refer to is therefore still looked up after the grouping; that
+      groups rows the join would have dropped.
+    - Only the joins at the top of the join tree move, one table at a time.
+      `lineitem`, `supplier` and `nation` grouped by the nation's key and
+      name is unchanged (327–335 ms both ways): the planner joins `supplier`
+      to `nation` first, and that pair is looked up by a supplier key the
+      `GROUP BY` does not fix.
+    - A join with a condition beyond its key equalities, an outer join, an
+      aggregate that reads the looked-up table and a `GROUP BY` key that is
+      an expression all keep the join below the grouping.
+    - Q10 still fetches every customer column for every group before its
+      `LIMIT 20`; the hand-written plan fetches them for the 20 it keeps.
+      Q17 (160 ms against 98 ms), Q21 (271 ms against 191 ms) and Q18 (96 ms
+      against 75 ms) are the largest remaining gaps and are not addressed.
+    - Measured on Linux x86-64 only.
 - **Remaining SQL gaps at SF 10 (`ccfb050`, load averages of 25 to 28, best
   of two best-of-3 rounds, SQL against hand-written):** all 22 queries take
   1,885 ms through SQL and 1,616 ms hand-written; before the outer-join and

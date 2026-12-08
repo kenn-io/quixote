@@ -36,10 +36,14 @@ struct ColumnRef {
 struct KeyDependency {
   std::vector<std::string> key, determined;
   // No two rows of the relation share `key`. A join that can repeat the table's
-  // rows clears it; `determined` still holds then. It only says when a rewrite
-  // would not pay, so a subquery joined to the relation afterwards leaves it set.
+  // rows clears it; `determined` still holds then. The planner relies on it, so
+  // whatever is applied to a relation that keeps its keys must not repeat a row:
+  // a filter, a semi or anti join, and a join to a subquery that has one row, or
+  // one row for each value of the join's keys.
   bool unique = true;
 };
+
+struct KeyJoin;
 
 struct Relation {
   Query query;
@@ -51,6 +55,20 @@ struct Relation {
   // relation built another way, such as from a query's output, starts empty.
   std::vector<KeyDependency> keys;
   std::vector<std::pair<std::string, std::string>> equal;
+  // The inner join that produced `query`, when it looked each row of one input
+  // up by a key of the other. Whoever reads it must check `query` is still that
+  // join's output: a filter or a column added afterwards is not part of it.
+  std::shared_ptr<const KeyJoin> key_join;
+};
+
+// An inner join on plain column equalities alone, in which every row of `fact`
+// met at most one row of `dim`: the columns of `dim` in `on` hold a key of
+// `dim` that no two of its rows share. `on` pairs a column of `fact` with the
+// column of `dim` it equals.
+struct KeyJoin {
+  Relation fact, dim;
+  std::vector<std::pair<std::string, std::string>> on;
+  Query joined;
 };
 
 struct BoundVal {

@@ -38,51 +38,77 @@ def open_session(runtime, keys):
     return session
 
 
+def group_shape(query):
+    """For each GROUP BY of the plan, the keys it compares and the joins it sits below."""
+    plan, shapes, at = query.explain(), [], 0
+    while (at := plan.find("group [", at)) >= 0:
+        keys = plan[at + len("group ["):plan.index("]", at)].partition("; ")[0]
+        shapes.append((len(keys.split(", ")), plan.count("(", 0, at) - plan.count(")", 0, at)))
+        at += 1
+    return shapes
+
+
 def group_keys(query):
     """How many keys each GROUP BY of the plan compares."""
-    counts = []
-    for stage in query.explain().split(" -> "):
-        if stage.startswith("group ["):
-            keys, _, values = stage[len("group ["):-1].partition("; ")
-            counts.append(len(keys.split(", ")))
-    return counts
+    return [keys for keys, _ in group_shape(query)]
 
 
-# Each query lists the number of keys its GROUP BY compares without and with declared keys.
+# Each query lists the number of keys its GROUP BY compares without and with declared keys,
+# and then the number of joins the grouping sits below once the keys are declared.
 QUERIES = [
-    # The key determines its table's other columns, wherever it stands in the list.
-    ("SELECT id, name, city, sum(amount) AS total FROM customer JOIN orders ON id = cust GROUP BY id, name, city", 3, 1),
-    ("SELECT name, id, count(*) AS n FROM customer JOIN orders ON id = cust GROUP BY name, id", 2, 1),
+    # The key determines its table's other columns, wherever it stands in the list. The orders
+    # are grouped by their customer alone, and each group's customer is looked up afterwards.
+    ("SELECT id, name, city, sum(amount) AS total FROM customer JOIN orders ON id = cust GROUP BY id, name, city", 3, 1, 1),
+    ("SELECT name, id, count(*) AS n FROM customer JOIN orders ON id = cust GROUP BY name, id", 2, 1, 1),
     # An inner join's equality lets the other table's column stand in for the key.
-    ("SELECT cust, name, city, sum(amount) AS total FROM customer, orders WHERE id = cust GROUP BY cust, name, city", 3, 1),
+    ("SELECT cust, name, city, sum(amount) AS total FROM customer, orders WHERE id = cust GROUP BY cust, name, city", 3, 1, 1),
     # Through two keys: the customer determines its nation's key, and that key the nation's name.
     ("SELECT id, name, nname, sum(amount) AS total FROM customer, orders, nation "
-     "WHERE id = cust AND nation = nkey GROUP BY id, name, nname", 3, 1),
-    # A carried column can still be filtered, sorted and computed on after the grouping.
+     "WHERE id = cust AND nation = nkey GROUP BY id, name, nname", 3, 1, 1),
+    # A looked-up column can still be filtered, sorted and computed on after the grouping.
     ("SELECT id, upper(name) AS shout, count(*) AS n FROM customer JOIN orders ON id = cust "
-     "GROUP BY id, name HAVING name <> 'ann' OR id = 1 ORDER BY name DESC, id", 2, 1),
-    ("SELECT id, name, count(DISTINCT amount) AS kinds FROM customer JOIN orders ON id = cust GROUP BY id, name", None, None),
-    # Integers are carried as strings are, but a float and a decimal stay keys.
+     "GROUP BY id, name HAVING name <> 'ann' OR id = 1 ORDER BY name DESC, id", 2, 1, 1),
+    ("SELECT id, name, count(DISTINCT amount) AS kinds, count(*) AS n FROM customer JOIN orders ON id = cust "
+     "GROUP BY id, name", 2, 1, 1),
+    # A filter on the rows that are grouped moves below the lookup with them, and so does a subquery.
+    ("SELECT id, name, sum(amount) AS total FROM customer JOIN orders ON id = cust WHERE amount > 2 GROUP BY id, name", 2, 1, 1),
+    ("SELECT id, name, sum(amount) AS total FROM (SELECT cust, amount FROM orders WHERE amount < 10) o "
+     "JOIN customer ON id = o.cust GROUP BY id, name", 2, 1, 1),
+    # The nation repeats once per customer, so the customers are grouped by their nation's key.
+    ("SELECT nkey, nname, count(*) AS n FROM customer JOIN nation ON nation = nkey GROUP BY nkey, nname", 2, 1, 1),
+    # A decimal that is looked up after the grouping is not a key of it.
+    ("SELECT id, balance, name, count(*) AS n FROM customer JOIN orders ON id = cust GROUP BY id, balance, name", 3, 1, 1),
+
+    # The join stays below the grouping when an aggregate reads the looked-up table, when a filter
+    # has cut that table down, and when the join compares more than the key. The key still lets
+    # the grouping carry the other columns as one value per group.
+    ("SELECT id, name, city, max(nation) AS top, sum(amount) AS total FROM customer JOIN orders ON id = cust "
+     "GROUP BY id, name, city", 3, 1, 0),
+    ("SELECT id, name, sum(amount) AS total FROM customer JOIN orders ON id = cust WHERE nation < 30 GROUP BY id, name", 2, 1, 0),
+    ("SELECT id, name, sum(amount) AS total FROM customer JOIN orders ON id = cust AND amount > score GROUP BY id, name", 2, 1, 0),
+    ("SELECT id, name, sum(amount) AS total FROM customer JOIN orders ON id = cust WHERE amount > score GROUP BY id, name", 2, 1, 0),
+    ("SELECT id, upper(name) AS shout, max(city) AS c FROM customer JOIN orders ON id = cust "
+     "GROUP BY id, name HAVING name <> 'ann' OR id = 1 ORDER BY name DESC, id", 2, 1, 0),
+    # Integers are carried as strings are, but a float and a decimal stay keys. A float from the
+    # looked-up table also keeps the join below: grouping would fold -0.0 into 0.0.
     ("SELECT id, nation, score, name, count(*) AS n FROM customer JOIN orders ON id = cust "
-     "GROUP BY id, nation, score, name", 4, 2),
-    ("SELECT id, balance, name, count(*) AS n FROM customer JOIN orders ON id = cust GROUP BY id, balance, name", 3, 2),
+     "GROUP BY id, nation, score, name", 4, 2, 0),
+    ("SELECT id, balance, name, max(city) AS c FROM customer JOIN orders ON id = cust GROUP BY id, balance, name", 3, 2, 0),
     # One row per group leaves nothing to save: the table alone, and a join that cannot repeat its rows.
-    ("SELECT id, name, count(*) AS n FROM customer GROUP BY id, name", 2, 2),
-    ("SELECT id, name, nname, count(*) AS n FROM customer JOIN nation ON nation = nkey GROUP BY id, name, nname", 3, 3),
-    ("SELECT oid, name, count(*) AS n FROM orders JOIN customer ON cust = id GROUP BY oid, name", 2, 2),
-    # The nation repeats once per customer, so its name is carried.
-    ("SELECT nkey, nname, count(*) AS n FROM customer JOIN nation ON nation = nkey GROUP BY nkey, nname", 2, 1),
+    ("SELECT id, name, count(*) AS n FROM customer GROUP BY id, name", 2, 2, 0),
+    ("SELECT id, name, nname, count(*) AS n FROM customer JOIN nation ON nation = nkey GROUP BY id, name, nname", 3, 3, 0),
+    ("SELECT oid, name, count(*) AS n FROM orders JOIN customer ON cust = id GROUP BY oid, name", 2, 2, 0),
     # No key is among the columns, so nothing is determined.
-    ("SELECT name, city, count(*) AS n FROM customer JOIN orders ON id = cust GROUP BY name, city", 2, 2),
+    ("SELECT name, city, count(*) AS n FROM customer JOIN orders ON id = cust GROUP BY name, city", 2, 2, 0),
     # An expression is compared as written, even over a determined column.
-    ("SELECT id, upper(name) AS shout, count(*) AS n FROM customer JOIN orders ON id = cust GROUP BY id, upper(name)", 2, 2),
+    ("SELECT id, upper(name) AS shout, count(*) AS n FROM customer JOIN orders ON id = cust GROUP BY id, upper(name)", 2, 2, 0),
     # An outer join's condition does not make its two columns equal on every row.
-    ("SELECT cust, name, count(*) AS n FROM customer LEFT JOIN orders ON id = cust GROUP BY cust, name", 2, 2),
+    ("SELECT cust, name, count(*) AS n FROM customer LEFT JOIN orders ON id = cust GROUP BY cust, name", 2, 2, 0),
 ]
 
 
-@pytest.mark.parametrize("sql,plain_keys,declared_keys", QUERIES)
-def test_declared_key_changes_the_plan_and_not_the_answer(runtime, sql, plain_keys, declared_keys):
+@pytest.mark.parametrize("sql,plain_keys,declared_keys,joins_above", QUERIES)
+def test_declared_key_changes_the_plan_and_not_the_answer(runtime, sql, plain_keys, declared_keys, joins_above):
     with open_session(runtime, False) as plain, open_session(runtime, True) as declared:
         expected = pa.table(plain.sql(sql).collect())
         result = pa.table(declared.sql(sql).collect())
@@ -92,9 +118,22 @@ def test_declared_key_changes_the_plan_and_not_the_answer(runtime, sql, plain_ke
             result, expected = result.sort_by(order), expected.sort_by(order)
         assert result.equals(expected)
         assert expected.num_rows > 1
-        if plain_keys is not None:
-            assert group_keys(plain.sql(sql)) == [plain_keys]
-            assert group_keys(declared.sql(sql)) == [declared_keys]
+        assert group_shape(plain.sql(sql))[-1] == (plain_keys, 0)
+        assert group_shape(declared.sql(sql))[-1] == (declared_keys, joins_above)
+
+
+def test_a_group_whose_lookup_finds_nothing_is_dropped(runtime):
+    # Order 3 names a customer that is not there and order 4 names none. Grouped first or
+    # joined first, neither group reaches the answer, and customer 9 has no orders to show.
+    people = pa.table({"id": [1, 2, 9], "name": ["a", "b", "z"]})
+    visits = pa.table({"person": pa.array([1, 1, 2, 3, None], pa.int64()), "minutes": [5, 6, 7, 8, 9]})
+    sql = "SELECT person, name, sum(minutes) AS total, count(*) AS n FROM visits JOIN people ON person = id GROUP BY person, name"
+    with qe.Session(runtime) as session:
+        session.register("people", people, primary_key=["id"])
+        session.register("visits", visits)
+        assert group_shape(session.sql(sql)) == [(1, 1)]
+        assert sorted(pa.table(session.sql(sql).collect()).to_pylist(), key=lambda r: r["person"]) == [
+            {"person": 1, "name": "a", "total": 11, "n": 2}, {"person": 2, "name": "b", "total": 7, "n": 1}]
 
 
 def test_two_column_key_needs_both_columns(runtime):
@@ -137,6 +176,14 @@ def test_a_carried_column_comes_out_as_the_key_would(runtime):
         assert result.schema.field("tag").metadata == {b"unit": b"label"}
         assert list(map(repr, result.to_pylist())) == list(map(repr, expected.to_pylist()))
         assert result.column("shown").to_pylist() == ["0", "nan"]
+        # Without the float the customer is looked up after the grouping, and its columns come
+        # out of the join as they are stored: the tag keeps its metadata.
+        looked_up = "SELECT id, tag, name, sum(minutes) AS total FROM people JOIN visits ON id = person GROUP BY id, tag, name"
+        expected = pa.table(plain.sql(looked_up).collect())
+        result = pa.table(declared.sql(looked_up).collect())
+        assert group_shape(declared.sql(looked_up)) == [(1, 1)]
+        assert result.schema.equals(expected.schema, check_metadata=True)
+        assert sorted(map(repr, result.to_pylist())) == sorted(map(repr, expected.to_pylist()))
 
 
 def test_equal_floats_do_not_stand_in_for_each_other(runtime):

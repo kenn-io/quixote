@@ -24,7 +24,7 @@ def run():
                 GROUP BY id, name, city
                 ORDER BY id
             """)
-            # The plan lists a group's keys before the semicolon: only the id is compared.
+            # The plan groups the orders by their customer alone, then looks each customer up once.
             plan = query.explain()
             result = query.collect()
     return pa.table(result), plan
@@ -36,6 +36,7 @@ if __name__ == "__main__":
         "id": [1, 2, 3], "name": ["Ada", "Grace", "Edsger"],
         "city": ["London", "New York", "Rotterdam"], "total": [195, 30, 275],
     }
+    # A group's keys come before the semicolon and its values after: one key, one total.
     group = next(stage for stage in plan.split(" -> ") if stage.startswith("group ["))
-    assert group.count(",") == 2 and group.index(";") < group.index(",")
+    assert ";" in group and "," not in group
     print(result)

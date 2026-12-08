@@ -573,6 +573,9 @@ void SplitDisjuncts(const ExprAst& ast, std::vector<const ExprAst*>& out) {
 Relation ExecuteInnerJoinPair(PlannerState& st, Relation left, Relation right,
                               const std::vector<std::pair<ExprAst, ExprAst>>& eqs,
                               const std::vector<ExprAst>& residuals) {
+  // The inputs as they came, in case this join turns out to look one up by a key of the other.
+  std::optional<std::pair<Relation, Relation>> inputs;
+  if (residuals.empty() && !eqs.empty() && (!left.keys.empty() || !right.keys.empty())) inputs.emplace(left, right);
   std::vector<std::string> left_keys, right_keys;
   if (!eqs.empty()) {
     std::vector<Expr> lproj, rproj;
@@ -646,6 +649,16 @@ Relation ExecuteInnerJoinPair(PlannerState& st, Relation left, Relation right,
   Relation out{std::move(joined), std::move(combined), std::move(left.keys), std::move(left.equal)};
   std::ranges::move(right.keys, std::back_inserter(out.keys));
   std::ranges::move(right.equal, std::back_inserter(out.equal));
+  if (inputs && joined_equal.size() == eqs.size() && (left_stays || right_stays)) {
+    // When each side has a key the join covers, either can be looked up; keep the left as the rows.
+    auto on = joined_equal;
+    if (!left_stays) {
+      std::swap(inputs->first, inputs->second);
+      for (auto& pair : on) std::swap(pair.first, pair.second);
+    }
+    out.key_join = std::make_shared<const KeyJoin>(
+        KeyJoin{std::move(inputs->first), std::move(inputs->second), std::move(on), out.query});
+  }
   std::ranges::move(joined_equal, std::back_inserter(out.equal));
   return out;
 }
@@ -1183,6 +1196,40 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
   }
 }
 
+// The columns that `from` fixes in every row of `rel`: a declared key adds every
+// column of its table, and an inner join's equality adds the other column.
+std::set<std::string> Reached(const Relation& rel, std::set<std::string> reached) {
+  for (bool grew = true; grew;) {
+    grew = false;
+    for (const auto& [a, b] : rel.equal) {
+      if (reached.count(a) != reached.count(b)) grew |= reached.insert(a).second | reached.insert(b).second;
+    }
+    for (const auto& dependency : rel.keys) {
+      if (!std::ranges::all_of(dependency.key, [&](const auto& k) { return reached.count(k) != 0; })) continue;
+      for (const auto& column : dependency.determined) grew |= reached.insert(column).second;
+    }
+  }
+  return reached;
+}
+
+// Whether rows that agree on `reached` are one row: it holds a key no two rows of `rel` share.
+bool OneRowPerGroup(const Relation& rel, const std::set<std::string>& reached) {
+  return std::ranges::any_of(rel.keys, [&](const KeyDependency& dependency) {
+    return dependency.unique && std::ranges::all_of(dependency.key, [&](const auto& k) { return reached.count(k) != 0; });
+  });
+}
+
+// Whether the looked-up input still has nearly every row of its tables. One
+// that a filter has cut down drops the rows that look for what is gone, and
+// that is cheaper before the grouping than after. The estimate of the join's
+// own output is not used: it takes a column's range for its count of distinct
+// values, and so puts a join of order lines to their orders at a quarter of
+// its size.
+bool KeepsItsRows(const Relation& looked_up) {
+  const auto stats = EstimateQueryStats(looked_up.query);
+  return stats.rows >= 0.9 * stats.base_rows;
+}
+
 // Marks the GROUP BY keys to carry as one value per group instead of comparing
 // them for every row. `rel` holds the declared primary keys of its tables and
 // the columns its inner joins made equal: from a set of columns, a key adds every
@@ -1201,52 +1248,158 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
 // folds -0.0 into 0.0 and every NaN into one, and a key keeps its field's
 // metadata; an aggregate does neither. So a floating-point or nested column,
 // and one whose field has metadata, stays a key.
-std::vector<bool> DeterminedGroupKeys(const Relation& rel, const std::vector<ExprAst>& group_by) {
-  std::vector<bool> determined(group_by.size(), false);
-  if (rel.keys.empty() || group_by.size() < 2) return determined;
-  std::vector<std::string> physical(group_by.size());
-  std::vector<bool> carriable(group_by.size(), false);
+std::vector<bool> DeterminedColumns(const Relation& rel, const std::vector<std::string>& physical) {
+  std::vector<bool> determined(physical.size(), false);
+  if (rel.keys.empty() || physical.size() < 2) return determined;
+  std::vector<bool> carriable(physical.size(), false);
   const auto& fields = rel.query.schema().fields;
-  for (size_t i = 0; i < group_by.size(); ++i) {
-    const auto& g = group_by[i];
-    if (g.kind != ExprKind::Column) continue;
-    const ColumnRef* ref = nullptr;
-    if (g.physical.empty()) ref = ResolveColumn(rel.columns, g.qualifier, g.text, g.pos, true);
-    else if (const auto found = std::ranges::find(rel.columns, g.physical, &ColumnRef::physical); found != rel.columns.end())
-      ref = &*found;
-    if (!ref) continue;
-    physical[i] = ref->physical;
+  for (size_t i = 0; i < physical.size(); ++i) {
+    const auto ref = std::ranges::find(rel.columns, physical[i], &ColumnRef::physical);
+    if (physical[i].empty() || ref == rel.columns.end()) continue;
     const auto field = std::ranges::find(fields, ref->physical, &Field::name);
     carriable[i] = ref->type.id() != TypeId::Decimal128 && !ref->type.is_floating() && !ref->type.is_nested() &&
                    field != fields.end() && field->metadata.empty();
   }
   // The columns fixed by the kept keys other than `skip`.
   auto closure = [&](size_t skip) {
-    std::set<std::string> reached;
-    for (size_t i = 0; i < group_by.size(); ++i)
-      if (i != skip && !determined[i] && !physical[i].empty()) reached.insert(physical[i]);
-    for (bool grew = true; grew;) {
-      grew = false;
-      for (const auto& [a, b] : rel.equal) {
-        if (reached.count(a) != reached.count(b)) grew |= reached.insert(a).second | reached.insert(b).second;
-      }
-      for (const auto& dependency : rel.keys) {
-        if (!std::ranges::all_of(dependency.key, [&](const auto& k) { return reached.count(k) != 0; })) continue;
-        for (const auto& column : dependency.determined) grew |= reached.insert(column).second;
-      }
-    }
-    return reached;
+    std::set<std::string> kept;
+    for (size_t i = 0; i < physical.size(); ++i)
+      if (i != skip && !determined[i] && !physical[i].empty()) kept.insert(physical[i]);
+    return Reached(rel, std::move(kept));
   };
-  const auto all = closure(group_by.size());
-  const bool one_row_per_group = std::ranges::any_of(rel.keys, [&](const KeyDependency& dependency) {
-    return dependency.unique && std::ranges::all_of(dependency.key, [&](const auto& k) { return all.count(k) != 0; });
-  });
-  if (one_row_per_group) return determined;
+  if (OneRowPerGroup(rel, closure(physical.size()))) return determined;
   // Later keys go first: a query lists the identifying column before what it describes.
-  for (size_t i = group_by.size(); i-- > 0;) {
+  for (size_t i = physical.size(); i-- > 0;) {
     if (carriable[i]) determined[i] = closure(i).count(physical[i]) != 0;
   }
   return determined;
+}
+
+// The column of `rel` a GROUP BY key names, or null when the key is anything else.
+const ColumnRef* GroupKeyColumn(const Relation& rel, const ExprAst& g) {
+  if (g.kind != ExprKind::Column) return nullptr;
+  if (g.physical.empty()) return ResolveColumn(rel.columns, g.qualifier, g.text, g.pos, true);
+  const auto found = std::ranges::find(rel.columns, g.physical, &ColumnRef::physical);
+  return found == rel.columns.end() ? nullptr : &*found;
+}
+
+std::vector<bool> DeterminedGroupKeys(const Relation& rel, const std::vector<ExprAst>& group_by) {
+  std::vector<std::string> physical(group_by.size());
+  for (size_t i = 0; i < group_by.size(); ++i) {
+    if (const auto* ref = GroupKeyColumn(rel, group_by[i])) physical[i] = ref->physical;
+  }
+  return DeterminedColumns(rel, physical);
+}
+
+void CollectColumns(const detail::ExprNode& node, std::set<std::string>& names) {
+  if (node.op == detail::Op::Column) names.insert(node.name);
+  if (node.left) CollectColumns(*node.left, names);
+  if (node.right) CollectColumns(*node.right, names);
+  if (node.otherwise) CollectColumns(*node.otherwise, names);
+  for (const auto& field : node.fields) CollectColumns(detail::ExprAccess::Get(field.second), names);
+}
+
+// Groups below the joins that only look up what describes a group, and joins
+// those tables to the groups afterwards. `SELECT c.id, c.name, sum(o.amount)
+// FROM orders o JOIN customer c ON o.cust = c.id GROUP BY c.id, c.name` then
+// groups `orders` by `cust` alone and looks each group's customer up once,
+// where the plan as written looks one up for every order and carries the name
+// through the grouping.
+//
+// A join can be taken out from under the grouping when each row of one input
+// met at most one row of the other, by a key of it no two rows share, and:
+//   - the aggregates read nothing from the looked-up input;
+//   - the GROUP BY keys fix the columns the lookup is by, so every row of a
+//     group finds the same row or none, and grouping by those columns and the
+//     keys that are left splits the rows exactly as before;
+//   - no key from the looked-up input is floating-point or nested: it now comes
+//     out as stored, and grouping would have folded -0.0 into 0.0.
+// A group whose lookup finds nothing is dropped by the inner join, as its rows
+// were before. Joins are taken out from the top while that holds.
+//
+// Two cost rules narrow it. A lookup in a table that a filter has cut down
+// stays below the grouping, where it leaves fewer rows to group. And nothing
+// moves when the keys hold a key that is still unique: each group is then one
+// row.
+std::optional<Query> GroupBelowKeyJoins(PlannerState& st, const Relation& rel, const std::vector<ExprAst>& group_by,
+                                        const GroupEnv& genv) {
+  if (st.inferred_params || !rel.key_join || group_by.empty()) return std::nullopt;
+  std::vector<std::string> physical;
+  for (const auto& g : group_by) {
+    const auto* ref = GroupKeyColumn(rel, g);
+    if (!ref) return std::nullopt;
+    physical.push_back(ref->physical);
+  }
+  std::set<std::string> read;
+  for (const auto& aggregate : genv.aggs) CollectColumns(detail::ExprAccess::Get(aggregate.agg_expr), read);
+  std::set<std::string> needed(physical.begin(), physical.end());
+  if (OneRowPerGroup(rel, Reached(rel, needed))) return std::nullopt;
+
+  auto column = [](const Relation& r, const std::string& name) {
+    const auto found = std::ranges::find(r.columns, name, &ColumnRef::physical);
+    return found == r.columns.end() ? nullptr : &*found;
+  };
+  std::vector<const KeyJoin*> lookups;
+  for (const Relation* rows = &rel; rows->key_join;) {
+    const KeyJoin& join = *rows->key_join;
+    if (&detail::QueryAccess::Data(join.joined) != &detail::QueryAccess::Data(rows->query)) break;
+    if (std::ranges::any_of(read, [&](const auto& name) { return column(join.dim, name) != nullptr; })) break;
+    const auto reached = Reached(*rows, needed);
+    if (!std::ranges::all_of(join.on, [&](const auto& pair) { return reached.count(pair.first) != 0; })) break;
+    if (std::ranges::any_of(needed, [&](const auto& name) {
+          const auto* looked_up = column(join.dim, name);
+          return looked_up && (looked_up->type.is_floating() || looked_up->type.is_nested());
+        })) break;
+    if (!KeepsItsRows(join.dim)) break;
+    std::erase_if(needed, [&](const auto& name) { return column(join.fact, name) == nullptr; });
+    for (const auto& pair : join.on) needed.insert(pair.first);
+    lookups.push_back(&join);
+    rows = &join.fact;
+  }
+  if (lookups.empty()) return std::nullopt;
+
+  // Group the rows that are left by the columns still needed from them.
+  const Relation& rows = lookups.back()->fact;
+  const std::vector<std::string> keys(needed.begin(), needed.end());
+  const auto determined = DeterminedColumns(rows, keys);
+  std::vector<Expr> compared, values;
+  for (size_t i = 0; i < keys.size(); ++i) {
+    if (determined[i]) values.push_back(Col(keys[i]).AnyValue().Alias(keys[i]));
+    else compared.push_back(Col(keys[i]));
+  }
+  for (const auto& aggregate : genv.aggs) values.push_back(aggregate.agg_expr);
+  Query grouped = rows.query.GroupBy(std::move(compared), std::move(values));
+  std::vector<std::string> columns = keys;
+  for (const auto& aggregate : genv.aggs) columns.push_back(aggregate.physical);
+
+  // Look the tables up again, the innermost first: a later lookup can be by a column of an earlier one.
+  for (size_t i = lookups.size(); i-- > 0;) {
+    const KeyJoin& join = *lookups[i];
+    std::vector<Expr> left, right;
+    std::vector<std::string> left_keys, right_keys;
+    for (const auto& name : columns) left.push_back(Col(name));
+    for (const auto& c : join.dim.columns) right.push_back(Col(c.physical));
+    for (const auto& [ours, theirs] : join.on) {
+      left_keys.push_back(st.FreshCol("__jk"));
+      right_keys.push_back(st.FreshCol("__jk"));
+      left.push_back(Col(ours).Alias(left_keys.back()));
+      right.push_back(Col(theirs).Alias(right_keys.back()));
+    }
+    const Query groups = grouped.Select(std::move(left));
+    const Query table = join.dim.query.Select(std::move(right));
+    // The smaller input is the one to build the join's table from.
+    grouped = EstimateCardinality(groups) < EstimateCardinality(table)
+                  ? table.Join(groups, right_keys, left_keys, JoinType::Inner)
+                  : groups.Join(table, left_keys, right_keys, JoinType::Inner);
+    for (const auto& c : join.dim.columns) columns.push_back(c.physical);
+    std::vector<Expr> clean;
+    for (const auto& name : columns) clean.push_back(Col(name));
+    grouped = grouped.Select(std::move(clean));
+  }
+  std::vector<Expr> out;
+  for (size_t i = 0; i < physical.size(); ++i) out.push_back(Col(physical[i]).Alias(genv.keys[i].physical));
+  for (const auto& aggregate : genv.aggs) out.push_back(Col(aggregate.physical));
+  return grouped.Select(std::move(out));
 }
 
 Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
@@ -1406,7 +1559,9 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       const auto& n = detail::ExprAccess::Get(e);
       return n.op == detail::Op::CountDistinct || (n.left && n.left->op == detail::Op::CountDistinct);
     });
-    if (gb_keys.empty() && !has_distinct_agg) {
+    if (auto below = GroupBelowKeyJoins(st, rel, resolved_group_by, genv)) {
+      rel.query = std::move(*below);
+    } else if (gb_keys.empty() && !has_distinct_agg) {
       // Global aggregation (including implicit grouping for SELECT 1 FROM t HAVING ... without aggregates!).
       if (gb_aggs.empty()) {
         std::string dummy_cnt = st.FreshCol("__gcnt");
