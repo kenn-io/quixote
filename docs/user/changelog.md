@@ -10,6 +10,9 @@ published to PyPI.
 
 ## Unreleased
 
+- `MIN`, `MAX` and `ANY_VALUE` of a string column in a `GROUP BY` with many
+  groups are about 10 times faster on many threads. Each group's value was
+  allocated under a lock that every thread shared.
 - Comparing a decimal column with a literal that has fewer decimal places,
   such as `l_quantity <= 11`, is about twice as fast where the comparison
   sits inside an `OR` or another expression. The literal is now converted to

@@ -18,7 +18,7 @@ GroupState::GroupState(std::pmr::memory_resource* resource, const BoundPlan& pla
                        std::pmr::memory_resource* key_storage)
     : scratch(resource),
       strings(key_storage, resource),
-      aggregate_storage(resource),
+      aggregate_storage(key_storage),
       plan(plan),
       resource_(resource),
       key_count_(plan.keys.size()),

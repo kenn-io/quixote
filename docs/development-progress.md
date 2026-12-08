@@ -627,6 +627,30 @@ Still open at 64 cores:
   only. A literal of a larger scale than the column, a literal too long to
   rescale, `BETWEEN` and `IN` are unchanged. An `OR` over 60M rows still
   costs 15 times one range.
+- **String aggregates keep their values in the context's arena:**
+  `MIN`, `MAX` and `ANY_VALUE` of a string keep one string per group. Each
+  was allocated through the query's budgeted resource, which takes a mutex
+  that every context shares, so with many groups every thread queued on one
+  lock for one small allocation per group. A context's group keys already
+  come from its own arena, which takes large blocks from the budget and
+  hands out small ones without a lock; the aggregate values now come from
+  the same arena. Measured on a busy shared 128-CPU host (SF 10, 16 threads
+  under a CPU quota, `0d615aa` against this change, three alternating
+  rounds) on `customer JOIN orders` grouped by `c_custkey` (15M rows, 1M
+  groups): `any_value(c_name)` fell from 6,148–7,552 ms to 472–503 ms, its
+  `GROUP BY` from 98–132 s to 3.9–4.2 s of CPU, and its voluntary context
+  switches from 1.9–4.7 million to about 2,100; `min(c_name)` from
+  6,786–8,916 ms to 578–590 ms; `max(o_comment)`, whose winner is replaced
+  often, from 9,512–11,706 ms to 611–652 ms; four `any_value` strings from
+  17.7–26.4 s to 1.5–1.8 s. The same query with only `sum(o_totalprice)`
+  took 294–310 ms before and 298–328 ms after, and `any_value` of a decimal
+  or an integer did not change. All 22 TPC-H queries gave the same answers;
+  none aggregates a string, and none moved beyond the host's noise.
+  Limitations: an arena frees nothing until its context is released, so a
+  value replaced by a longer one leaves its old bytes behind. Peak working
+  memory rose 4 to 12% (1.94 GiB to 2.16–2.20 GiB for `max(o_comment)`).
+  Values of 4 KiB or more still go to the budget one by one. Measured on
+  Linux x86-64 only.
 - **Remaining SQL gaps at SF 10 (`ccfb050`, load averages of 25 to 28, best
   of two best-of-3 rounds, SQL against hand-written):** all 22 queries take
   1,885 ms through SQL and 1,616 ms hand-written; before the outer-join and
