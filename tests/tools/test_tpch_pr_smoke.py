@@ -219,6 +219,9 @@ def test_github_client_app_auth_fork_bot_comment_and_errors(tmp_path: Path) -> N
             if self.path == "/repos/acme/quixote/issues/10/comments?per_page=100":
                 self._send(200, comments)
                 return
+            if self.path == "/repos/acme/quixote/git/ref/heads/main":
+                self._send(200, {"object": {"sha": "5169a2bb" * 5}})
+                return
             if self.path == "/repos/acme/quixote/pulls/99/files?per_page=100":
                 self._send(429, {"message": "secondary limit"}, headers={"Retry-After": "120"})
                 return
@@ -267,6 +270,8 @@ def test_github_client_app_auth_fork_bot_comment_and_errors(tmp_path: Path) -> N
         )
         prs = client.list_open_prs("acme/quixote")
         assert [(p.number, p.is_fork) for p in prs] == [(10, False), (11, True), (12, True)]
+        assert client.get_branch_sha("acme/quixote", "main") == "5169a2bb" * 5
+        assert client.get_branch_sha("acme/quixote", "missing") is None
 
         # First upsert ignores human comment 100 and creates bot comment 500.
         cid1 = client.upsert_sticky_comment("acme/quixote", 10, f"{pr_smoke.COMMENT_MARKER}\nv1")
@@ -422,6 +427,9 @@ def test_head_eval_timeout_comments_as_pr_failure_while_base_eval_timeout_is_inf
 
         def list_pr_files(self, repo: str, number: int) -> list[str]:
             return ["src/exec.cc"]
+
+        def get_branch_sha(self, repo: str, branch: str) -> str | None:
+            return None
 
         def upsert_sticky_comment(
             self, repo: str, number: int, body: str, *, comment_id: int | None = None, marker: str = pr_smoke.COMMENT_MARKER
@@ -808,6 +816,9 @@ def test_poll_once_counts_infra_failures_toward_max_runs(tmp_path: Path) -> None
         def list_pr_files(self, repo: str, number: int) -> list[str]:
             return ["src/a.cc"]
 
+        def get_branch_sha(self, repo: str, branch: str) -> str | None:
+            return None
+
         def upsert_sticky_comment(
             self, repo: str, number: int, body: str, *, comment_id: int | None = None, marker: str = pr_smoke.COMMENT_MARKER
         ) -> int:
@@ -851,6 +862,9 @@ def test_poll_once_caps_runs_on_publish_error_and_retries_pending_comment_withou
 
         def list_pr_files(self, repo: str, number: int) -> list[str]:
             return ["src/a.cc"]
+
+        def get_branch_sha(self, repo: str, branch: str) -> str | None:
+            return None
 
         def upsert_sticky_comment(
             self, repo: str, number: int, body: str, *, comment_id: int | None = None, marker: str = pr_smoke.COMMENT_MARKER
@@ -1015,6 +1029,8 @@ def test_poll_once_busy_and_head_moved_do_not_trigger_cooldown(tmp_path: Path) -
     open_prs = [_make_pr(50, "sha_50")]
     posted: list[tuple[int, str]] = []
     mode = ["busy"]
+    branch_tip = ["main_sha_1"]
+    branch_sha_calls: list[str] = []
 
     class StubClient:
         def get_token(self, repo: str) -> str:
@@ -1026,6 +1042,10 @@ def test_poll_once_busy_and_head_moved_do_not_trigger_cooldown(tmp_path: Path) -
         def list_pr_files(self, repo: str, number: int) -> list[str]:
             return ["src/a.cc"]
 
+        def get_branch_sha(self, repo: str, branch: str) -> str | None:
+            branch_sha_calls.append(branch)
+            return branch_tip[0]
+
         def upsert_sticky_comment(
             self, repo: str, number: int, body: str, *, comment_id: int | None = None, marker: str = pr_smoke.COMMENT_MARKER
         ) -> int:
@@ -1036,8 +1056,8 @@ def test_poll_once_busy_and_head_moved_do_not_trigger_cooldown(tmp_path: Path) -
         if mode[0] == "moved":
             raise pr_smoke.HeadMovedError("moved")
         if mode[0] == "conflict":
-            raise pr_smoke.MergeConflictError("conflict with origin/main")
-        return "base_sha", kwargs["expected_head_sha"]
+            raise pr_smoke.MergeConflictError("conflict with origin/main", base_sha="main_sha_1")
+        return "main_sha_2", kwargs["expected_head_sha"]
 
     def fake_compare(repo_dir: Path, wdir: Path, ddir: Path, *, base_sha: str, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
         if mode[0] == "busy":
@@ -1095,9 +1115,10 @@ def test_poll_once_busy_and_head_moved_do_not_trigger_cooldown(tmp_path: Path) -
     )
     assert [o["action"] for o in out3] == ["commented"]
     assert [p[0] for p in posted] == [50]
+    assert branch_sha_calls == []
 
     # Push a new conflicting SHA -> skipped with merge_conflict (no infra_failures, no cooldown),
-    # and stays skipped until a newer SHA is pushed.
+    # stays skipped while target base_sha is unchanged, and retries once target base_sha advances.
     open_prs[:] = [_make_pr(50, "sha_50_conflict")]
     mode[0] = "conflict"
     pr_smoke.poll_once(
@@ -1108,6 +1129,7 @@ def test_poll_once_busy_and_head_moved_do_not_trigger_cooldown(tmp_path: Path) -
     )
     st_conf = pr_smoke.PollerState.load(state_path)
     assert st_conf.prs["50"].last_conflict_sha == "sha_50_conflict"
+    assert st_conf.prs["50"].last_conflict_base_sha == "main_sha_1"
     assert st_conf.prs["50"].infra_failures == 0
     out_repeat = pr_smoke.poll_once(
         StubClient(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
@@ -1116,6 +1138,31 @@ def test_poll_once_busy_and_head_moved_do_not_trigger_cooldown(tmp_path: Path) -
         ensure_clone_fn=lambda *a, **kw: None,
     )
     assert out_repeat == []
+    assert branch_sha_calls == ["main"]
+
+    # Target branch advances to main_sha_2 (resolving conflict without changing PR head SHA) -> retries and comments.
+    branch_tip[0] = "main_sha_2"
+    mode[0] = "ok"
+    out_resolved = pr_smoke.poll_once(
+        StubClient(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=0, cooldown_seconds=0, max_runs=1,
+        now_fn=lambda: 2240.0, compare_fn=fake_compare, fetch_fn=fake_fetch,
+        ensure_clone_fn=lambda *a, **kw: None,
+    )
+    assert [o["action"] for o in out_resolved] == ["commented"]
+    st_resolved = pr_smoke.PollerState.load(state_path)
+    assert st_resolved.prs["50"].last_conflict_base_sha is None
+    assert branch_sha_calls == ["main", "main"]
+
+    # Subsequent tick for the now-benchmarked PR does not query the branch ref again.
+    out_done = pr_smoke.poll_once(
+        StubClient(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=0, cooldown_seconds=0, max_runs=1,
+        now_fn=lambda: 2360.0, compare_fn=fake_compare, fetch_fn=fake_fetch,
+        ensure_clone_fn=lambda *a, **kw: None,
+    )
+    assert out_done == []
+    assert branch_sha_calls == ["main", "main"]
 
 
 def test_sandboxed_env_strips_secrets_and_outer_venv(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1208,6 +1255,9 @@ def test_poll_once_isolates_failures_caps_noisy_retries_and_persists_before_comm
 
         def list_pr_files(self, repo: str, number: int) -> list[str]:
             return ["benchmarks/tpch/queries.py"] if number == 4 else ["src/a.cc"]
+
+        def get_branch_sha(self, repo: str, branch: str) -> str | None:
+            return None
 
         def upsert_sticky_comment(
             self, repo: str, number: int, body: str, *, comment_id: int | None = None, marker: str = pr_smoke.COMMENT_MARKER
@@ -1354,7 +1404,8 @@ def test_fetch_pr_commits_builds_post_merge_state_and_detects_conflicts(tmp_path
     clone = tmp_path / "clone"
     git(tmp_path, "clone", "--no-checkout", str(remote), str(clone))
 
-    # 1. Clean diverged PR #7 returns (main_tip, merged_sha) containing BOTH main's b.txt and PR's a.txt.
+    # 1. Clean diverged PR #7 returns (main_tip, merged_sha) containing BOTH main's b.txt and PR's a.txt,
+    # and repeating the fetch later produces the exact same deterministic merged_sha so build caches hit.
     got_base, got_merged = pr_smoke.fetch_pr_commits(
         clone, base_ref="main", pr_number=7, expected_head_sha=pr_sha, token=None
     )
@@ -1365,6 +1416,11 @@ def test_fetch_pr_commits_builds_post_merge_state_and_detects_conflicts(tmp_path
     assert git(clone, "show", f"{got_merged}:b.txt") == "from main"
     parents = git(clone, "rev-list", "--parents", "-n", "1", got_merged).split()[1:]
     assert parents == [main_tip, pr_sha]
+    assert git(clone, "show", "-s", "--format=%at:%ct", got_merged) == "0:0"
+    got_base_repeat, got_merged_repeat = pr_smoke.fetch_pr_commits(
+        clone, base_ref="main", pr_number=7, expected_head_sha=pr_sha, token=None
+    )
+    assert (got_base_repeat, got_merged_repeat) == (got_base, got_merged)
 
     # 2. Up-to-date PR #9 returns (main_tip, fresh_sha) directly without a synthetic merge commit.
     got_base_9, got_head_9 = pr_smoke.fetch_pr_commits(
@@ -1372,11 +1428,12 @@ def test_fetch_pr_commits_builds_post_merge_state_and_detects_conflicts(tmp_path
     )
     assert (got_base_9, got_head_9) == (main_tip, fresh_sha)
 
-    # 3. Conflicting PR #8 raises MergeConflictError.
-    with pytest.raises(pr_smoke.MergeConflictError):
+    # 3. Conflicting PR #8 raises MergeConflictError carrying the conflicting base_sha.
+    with pytest.raises(pr_smoke.MergeConflictError) as exc_conf:
         pr_smoke.fetch_pr_commits(
             clone, base_ref="main", pr_number=8, expected_head_sha=conflict_sha, token=None
         )
+    assert exc_conf.value.base_sha == main_tip
 
     # 4. Moved head raises HeadMovedError.
     with pytest.raises(pr_smoke.HeadMovedError):

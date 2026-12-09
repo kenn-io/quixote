@@ -34,6 +34,7 @@ import tempfile
 import time
 from typing import Any, Protocol
 import urllib.error
+import urllib.parse
 import urllib.request
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -125,6 +126,10 @@ class HeadMovedError(RuntimeError):
 class MergeConflictError(RuntimeError):
     """Raised when a PR head conflicts with the current target branch tip."""
 
+    def __init__(self, message: str, *, base_sha: str = "") -> None:
+        super().__init__(message)
+        self.base_sha = base_sha
+
 
 class BuildPhaseError(RuntimeError):
     """Raised when environment setup, timeout, or compilation fails."""
@@ -147,6 +152,7 @@ class GitHubAPI(Protocol):
     def get_token(self, repo: str) -> str: ...
     def list_open_prs(self, repo: str) -> list[PullRequest]: ...
     def list_pr_files(self, repo: str, number: int) -> list[str]: ...
+    def get_branch_sha(self, repo: str, branch: str) -> str | None: ...
     def upsert_sticky_comment(
         self, repo: str, number: int, body: str, *, comment_id: int | None = None, marker: str = COMMENT_MARKER
     ) -> int: ...
@@ -312,6 +318,23 @@ class GitHubClient:
                 paths.append(str(entry["previous_filename"]))
         return paths
 
+    def get_branch_sha(self, repo: str, branch: str) -> str | None:
+        owner, repo_name = _split_repo(repo)
+        encoded = urllib.parse.quote(branch, safe="/")
+        token = self.get_token(repo)
+        try:
+            ref_data, _ = self._raw_request(
+                "GET",
+                f"{self.api_base}/repos/{owner}/{repo_name}/git/ref/heads/{encoded}",
+                bearer=token,
+            )
+        except GitHubAPIError as exc:
+            if exc.status == 404:
+                return None
+            raise
+        obj = ref_data.get("object") if isinstance(ref_data, dict) else None
+        return str(obj["sha"]) if isinstance(obj, dict) and obj.get("sha") else None
+
     def _get_authenticated_login(self, repo: str) -> str | None:
         if self._authenticated_login is not None:
             return self._authenticated_login
@@ -427,6 +450,7 @@ class PRRecord:
     last_skipped_base_ref: str | None = None
     last_conflict_sha: str | None = None
     last_conflict_base_ref: str | None = None
+    last_conflict_base_sha: str | None = None
     comment_id: int | None = None
     inconclusive_attempts: int = 0
     infra_failures: int = 0
@@ -460,6 +484,7 @@ class PollerState:
                 last_skipped_base_ref=v.get("last_skipped_base_ref"),
                 last_conflict_sha=v.get("last_conflict_sha"),
                 last_conflict_base_ref=v.get("last_conflict_base_ref"),
+                last_conflict_base_sha=v.get("last_conflict_base_sha"),
                 comment_id=None if v.get("comment_id") is None else int(v["comment_id"]),
                 inconclusive_attempts=int(v.get("inconclusive_attempts") or 0),
                 infra_failures=int(v.get("infra_failures") or 0),
@@ -505,6 +530,7 @@ def evaluate_pr_eligibility(
     cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS,
     include_drafts: bool = False,
     max_infra_failures: int = DEFAULT_MAX_INFRA_FAILURES,
+    current_base_sha: str | None = None,
 ) -> tuple[bool, str, PRRecord | None]:
     """Decide whether a PR should be benchmarked on this tick.
 
@@ -537,6 +563,7 @@ def evaluate_pr_eligibility(
             last_skipped_base_ref=record.last_skipped_base_ref,
             last_conflict_sha=record.last_conflict_sha,
             last_conflict_base_ref=record.last_conflict_base_ref,
+            last_conflict_base_sha=record.last_conflict_base_sha,
             comment_id=record.comment_id,
             inconclusive_attempts=0,
             infra_failures=0,
@@ -549,7 +576,12 @@ def evaluate_pr_eligibility(
         return False, "already_benchmarked", rec
     if rec.last_skipped_sha == pr.head_sha and rec.last_skipped_base_ref == pr.base_ref:
         return False, "docs_only", rec
-    if rec.last_conflict_sha == pr.head_sha and rec.last_conflict_base_ref == pr.base_ref:
+    if (
+        rec.last_conflict_sha == pr.head_sha
+        and rec.last_conflict_base_ref == pr.base_ref
+        and current_base_sha is not None
+        and rec.last_conflict_base_sha == current_base_sha
+    ):
         return False, "merge_conflict", rec
     if (
         rec.pending_comment_file
@@ -1215,7 +1247,8 @@ def fetch_pr_commits(
         detail = (merge_out or merge_err).strip().splitlines()
         summary = "; ".join(line.strip() for line in detail[:4] if line.strip())
         raise MergeConflictError(
-            f"PR #{pr_number} ({expected_head_sha[:8]}) conflicts with origin/{base_ref} ({base_sha[:8]}): {summary}"
+            f"PR #{pr_number} ({expected_head_sha[:8]}) conflicts with origin/{base_ref} ({base_sha[:8]}): {summary}",
+            base_sha=base_sha,
         )
     if merge_proc.returncode != 0:
         raise RuntimeError(
@@ -1226,8 +1259,10 @@ def fetch_pr_commits(
         **git_env,
         "GIT_AUTHOR_NAME": "quixote-smoke",
         "GIT_AUTHOR_EMAIL": "quixote-smoke@localhost",
+        "GIT_AUTHOR_DATE": "1970-01-01T00:00:00Z",
         "GIT_COMMITTER_NAME": "quixote-smoke",
         "GIT_COMMITTER_EMAIL": "quixote-smoke@localhost",
+        "GIT_COMMITTER_DATE": "1970-01-01T00:00:00Z",
     }
     merged_sha = _run_checked(
         _git_cmd(
@@ -1894,16 +1929,46 @@ def poll_once(
     state.prune_closed(open_keys, now=now)
 
     eligible: list[tuple[PullRequest, PRRecord]] = []
+    branch_tips: dict[str, str | None] = {}
     for pr in open_prs:
         key = str(pr.number)
+        existing = state.prs.get(key)
+        current_base_sha: str | None = None
+        if (
+            existing is not None
+            and not (pr.draft and not include_drafts)
+            and not pr.is_fork
+            and not (
+                existing.last_benchmarked_sha == pr.head_sha
+                and existing.last_benchmarked_base_ref == pr.base_ref
+            )
+            and not (
+                existing.last_skipped_sha == pr.head_sha
+                and existing.last_skipped_base_ref == pr.base_ref
+            )
+            and existing.last_conflict_sha == pr.head_sha
+            and existing.last_conflict_base_ref == pr.base_ref
+            and existing.last_conflict_base_sha is not None
+        ):
+            if pr.base_ref not in branch_tips:
+                try:
+                    branch_tips[pr.base_ref] = client.get_branch_sha(repo, pr.base_ref)
+                except GitHubAPIError as exc:
+                    if exc.rate_limit_reset is not None:
+                        state.rate_limit_until = exc.rate_limit_reset
+                        state.save(state_path)
+                        raise
+                    branch_tips[pr.base_ref] = None
+            current_base_sha = branch_tips[pr.base_ref]
         ok, reason, updated = evaluate_pr_eligibility(
             pr,
-            state.prs.get(key),
+            existing,
             now=now,
             settle_seconds=settle_seconds,
             cooldown_seconds=cooldown_seconds,
             include_drafts=include_drafts,
             max_infra_failures=max_infra_failures,
+            current_base_sha=current_base_sha,
         )
         if updated is not None:
             state.prs[key] = updated
@@ -1987,6 +2052,9 @@ def poll_once(
                 expected_head_sha=pr.head_sha,
                 token=token,
             )
+            rec.last_conflict_sha = None
+            rec.last_conflict_base_ref = None
+            rec.last_conflict_base_sha = None
             result = compare_fn(
                 repo_dir,
                 work_dir,
@@ -2111,6 +2179,7 @@ def poll_once(
             rec.last_attempt_at = prev_last_attempt_at
             rec.last_conflict_sha = pr.head_sha
             rec.last_conflict_base_ref = pr.base_ref
+            rec.last_conflict_base_sha = exc.base_sha or None
             state.prs[key] = rec
             state.save(state_path)
             print(f"PR #{pr.number}: {exc}; skipping until updated", flush=True)
