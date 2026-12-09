@@ -14,10 +14,10 @@ published to PyPI.
   threads are added. Over 1.5 million rows on 16 threads they take 15 to
   50 ms where they took 0.8 to 2.8 seconds, and they are 1.4 to 1.9 times
   faster on one thread.
-- `GROUP BY` on string columns with many distinct values is about 1.5 times
-  faster, up to 2 times with several string keys, and uses 25 to 40% less
-  memory. Grouping 1.5 million customers by name takes about 57 ms where it
-  took about 90 ms, and by five columns, four of them strings, about 240 ms
+- `GROUP BY` on string columns with many distinct values is 1.5 to 1.8 times
+  faster, up to 2.5 times with several string keys, and uses 25 to 40% less
+  memory. Grouping 1.5 million customers by name takes about 50 ms where it
+  took about 90 ms, and by five columns, four of them strings, about 210 ms
   where it took about 530 ms.
 - An expression that fails on a row now names what failed. A filter on
   `a % b` with a zero divisor reports an invalid modulo, and a cast of a
