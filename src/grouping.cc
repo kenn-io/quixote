@@ -1375,11 +1375,33 @@ void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t c
     offset += n;
   }
 #endif
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  // Starts the loads that interning the string keys of a later row will wait
+  // for: first the source pool's entries, then, once those have arrived, the
+  // strings' bytes and their slots in this pool.
+  constexpr size_t kEntriesAhead = 16, kStringsAhead = 8;
+  const auto prefetch = [&](size_t row, bool entries) {
+    if (row >= count) return;
+    const size_t i = selected.empty() ? begin + row : selected[row];
+    if (i >= other.hashes_.size()) return;
+    const auto key = other.Key(i);
+    const auto valid = other.Valid(i);
+    for (size_t c = 0; c < key_count_; ++c) {
+      if (!valid[c] || !InternedGroupKey(plan.keys[c]->type)) continue;
+      if (entries) other.strings.PrefetchEntry(static_cast<size_t>(key[c]));
+      else strings.PrefetchIntern(other.strings, static_cast<size_t>(key[c]));
+    }
+  };
+#endif
   for (std::size_t row = 0; row < count; ++row) {
     const size_t i = selected.empty() ? begin + row : selected[row];
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     const auto id = scratch.ids[row];
 #else
+    if (remap) {
+      prefetch(row + kEntriesAhead, true);
+      prefetch(row + kStringsAhead, false);
+    }
     std::array<int64_t, 4> decoded;
     std::array<uint8_t, 4> presence;
     std::span<const int64_t> key;

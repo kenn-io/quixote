@@ -1003,13 +1003,28 @@ Still open at 64 cores:
   Limitations:
     - Interning is still 70% of the merge loop for one string key, now about
       190 ns a string: the source's entry, its bytes and the destination's
-      slot are each a cache miss. Looking a batch of strings up together
-      should hide most of that and is not done.
+      slot are each a cache miss. The next note starts those loads early.
     - A single string key is still looked up twice, in the pool and then in
       the group table by its ID.
     - A pool with one short string now takes a 1 KiB block where it took one
       small allocation.
     - Measured on Linux x86-64 only.
+- **A merge starts the loads for a string key a few rows ahead (#148):**
+  interning a string from another pool waits for three loads in turn: the
+  source pool's entry, the string's bytes and the slot in the destination.
+  The merge knows which strings the next rows carry, so it now prefetches
+  the entries of the row 16 ahead and the bytes and slots of the row 8
+  ahead. `GroupBy.Merge` CPU on the host and setup of the note above (three
+  alternating rounds of best-of-3, load averages of 9 to 14 over the run): `customer` by
+  `c_phone` 463–486 ms before and 386–390 ms after, by `c_name` 474–504 ms
+  and 392–431 ms, by `c_comment` 564–620 ms and 496–516 ms, by `c_custkey`
+  and four string columns 1,695–1,749 ms and 1,346–1,376 ms. The queries
+  take 53–59 ms and 49–51 ms, 55–59 ms and 47–53 ms, 74–85 ms and 69–74 ms,
+  233–239 ms and 206–218 ms. Keys with few values are unchanged
+  (`c_nationkey, c_mktsegment` 10–11 ms both ways, `substr(c_phone, 1, 6)`
+  21 ms and 20–22 ms). Limitations: the distances are fixed and were not
+  tuned; the build's own lookups and the group table's lookup by ID are not
+  prefetched; measured on Linux x86-64 only.
 - **Remaining SQL gaps at SF 10 (`ccfb050`, load averages of 25 to 28, best
   of two best-of-3 rounds, SQL against hand-written):** all 22 queries take
   1,885 ms through SQL and 1,616 ms hand-written; before the outer-join and

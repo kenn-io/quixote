@@ -46,6 +46,15 @@ class StringPool {
     return static_cast<int64_t>(entries_.size() - 1);
   }
   int64_t Intern(const StringPool& other, size_t id) { return Intern(other.Get(id), other.HashOf(id)); }
+  // Interning a string of another pool misses the cache three times: on the
+  // other pool's entry, on the string's bytes and on the slot here. A caller
+  // that knows the IDs ahead starts those loads early, the entry first.
+  void PrefetchEntry(size_t id) const { __builtin_prefetch(entries_.data() + id, 0, 1); }
+  void PrefetchIntern(const StringPool& other, size_t id) const {
+    const auto& entry = other.entries_[id];
+    __builtin_prefetch(entry.data, 0, 1);
+    if (!slots_.empty()) __builtin_prefetch(slots_.data() + (entry.hash & (slots_.size() - 1)), 0, 1);
+  }
   std::string_view Get(size_t id) const { return {entries_[id].data, entries_[id].size}; }
   size_t size() const { return entries_.size(); }
   size_t HashOf(size_t id) const { return entries_[id].hash; }
