@@ -144,6 +144,27 @@ def test_any_value_and_null_if_preserve_arrow_types(session, dtype, value):
     assert grouped["pick"].combine_chunks().equals(arr.slice(2))
 
 
+def test_grouped_any_value_is_nullable_only_when_its_input_is(session):
+    schema = pa.schema([pa.field("k", pa.int64(), nullable=False), pa.field("text", pa.string(), nullable=False),
+                        pa.field("n", pa.int64(), nullable=False), pa.field("maybe", pa.string()),
+                        pa.field("pair", pa.struct([("a", pa.int64())]), nullable=False)])
+    data = pa.table({"k": [1, 1, 2], "text": ["a", "a", "b"], "n": [7, 7, 8], "maybe": [None, None, "c"],
+                     "pair": [{"a": 1}, {"a": 1}, {"a": 2}]}, schema=schema)
+    picks = [qe.col(name).any_value().alias(name) for name in ("text", "n", "maybe", "pair")]
+    grouped = pa.table(session.from_arrow(data).group_by("k").agg(*picks).collect()).sort_by("k")
+    assert {f.name: f.nullable for f in grouped.schema} == {
+        "k": False, "text": False, "n": False, "maybe": True, "pair": False}
+    assert grouped.to_pydict() == {"k": [1, 2], "text": ["a", "b"], "n": [7, 8], "maybe": [None, "c"],
+                                   "pair": [{"a": 1}, {"a": 2}]}
+    # A value computed from the pick sees the same nullability.
+    shown = pa.table(session.from_arrow(data).group_by("k").agg(*picks).select(
+        qe.col("text").concat(qe.col("text")).alias("twice")).collect())
+    assert not shown.schema.field("twice").nullable and sorted(shown["twice"].to_pylist()) == ["aa", "bb"]
+    # Without a group there is one row even for no input, so the pick can be null.
+    alone = pa.table(session.from_arrow(data.slice(0, 0)).select(qe.col("text").any_value().alias("text")).collect())
+    assert alone.schema.field("text").nullable and alone.to_pydict() == {"text": [None]}
+
+
 def test_any_value_spill_preserves_each_type(tmp_path):
     n = 6000
     types = [*NUMBERS, pa.bool_(), pa.date32(), pa.timestamp("us", tz="UTC"), pa.string(), pa.binary()]

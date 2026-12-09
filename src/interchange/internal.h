@@ -44,4 +44,7 @@ struct NormalizeLimits {
 uint64_t NormalizeArray(const ArrowSchema* schema, const ArrowSchema* normalized, ArrowArray* array, ArrowArray* out,
                         const NormalizeLimits& limits = {});
 void RestoreNormalized(ArrowArray* normalized, ArrowArray* original) noexcept;
+// Releases the caller's source of each converted column now, rather than with
+// `normalized`. Afterwards RestoreNormalized returns an array fit only for release.
+void ReleaseConvertedSources(ArrowArray* normalized) noexcept;
 }  // namespace quixote::detail::interop

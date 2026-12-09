@@ -16,7 +16,9 @@ With two or more values, any NaN or infinity gives NaN. The result is also
 NaN if the Float64 calculation overflows.
 
 `any_value()` returns one non-null input with its original type, or null if
-there is none. The chosen value can vary with execution order.
+there is none. The chosen value can vary with execution order. Within a group
+its result is nullable only if its input is; without a group it is always
+nullable, because no input still returns one row.
 
 | Type | Operations and limits |
 | --- | --- |

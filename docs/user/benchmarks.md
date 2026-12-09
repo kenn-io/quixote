@@ -222,6 +222,13 @@ for Polars, it includes lazy query optimization and execution in
 `.collect(engine="auto")`. We report the median of 3 timed runs at SF 100
 (5 at SF 1 and SF 10).
 
+**Declared keys.** Quixote's SQL runner declares the primary keys the TPC-H
+specification (clause 1.4.2) defines when it registers the Parquet tables
+([how](sql.md#declare-a-primary-key)), enabling functional-dependency
+`GROUP BY` reduction and group-below-join planning. Quixote trusts declared
+keys without checking. DuckDB, DataFusion, and chDB read the same Parquet files
+without declared keys.
+
 **chDB SQL notes.** chDB runs embedded ClickHouse over the same local Parquet
 files with stock analyzer and Parquet reader defaults. The runner enables
 `join_use_nulls=1` so Q13's `LEFT OUTER JOIN` keeps SQL `NULL` semantics for
@@ -248,10 +255,7 @@ queries, or disk spilling. At SF 100, both Quixote hand-written plans and
 Quixote SQL ran with `suite.py`'s default 16 GiB runtime limit and 8 GiB
 per-query budget (peaking at 2.5 GiB for plans and 2.7 GiB for SQL), and
 Polars, DuckDB, DataFusion, and chDB ran with their default memory settings on
-the 512 GiB server. No query spilled. Quixote's SQL runner registers each TPC-H
-Parquet table with its TPC-H clause 1.4.2 primary key (for example
-`c_custkey` on `customer`), allowing functional-dependency `GROUP BY` reduction
-and group-below-join planning.
+the 512 GiB server. No query spilled.
 
 **Hardware and provenance.** Quixote was built with `-O2 -g0 -DNDEBUG` and picks
 AVX2 (x86-64) or NEON (Apple Silicon) kernels at run time.

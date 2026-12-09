@@ -16,7 +16,8 @@ Arrow table or stream (anything with `__arrow_c_stream__` or `__arrow_c_array__`
 or a Parquet file, directory, glob pattern or list of them. Arrow streams are read once when
 you register them, so the name can be queried many times. Registering a name
 again replaces it. `session.unregister(name)` removes it and `session.tables()`
-lists the names.
+lists the names. Pass `primary_key=[...]` to
+[declare the table's key](#declare-a-primary-key).
 
 To use a source for one statement only, pass `tables={"name": source}` to
 `sql()` or `execute()`.
@@ -60,6 +61,8 @@ each statement takes effect when it finishes; a later failure does not undo it.
 - `UPDATE name SET column = value, ... [WHERE condition]` and
   `DELETE FROM name [WHERE condition]`
 - `COPY (query) TO 'file.parquet' (FORMAT PARQUET)`
+- `ALTER TABLE name ADD PRIMARY KEY (column, ...) NOT ENFORCED`
+  (see [Declare a primary key](#declare-a-primary-key))
 - `SHOW TABLES`, `DESCRIBE name`, `EXPLAIN query` and `EXPLAIN ANALYZE query`
 
 `INSERT` and `UPDATE` convert each value to its column's type as `CAST` would,
@@ -83,6 +86,54 @@ A view stores its SQL and reads the current tables each time you query it.
 A view that uses a `Query` registered from Python must be a `TEMP` view.
 `sql()` accepts only read-only statements; use `execute()` for the others.
 
+## Declare a primary key
+
+If one or more columns identify each row of a table, tell Quixote. Run
+`examples/sql_primary_key.py` to declare a key and group by it:
+
+```python
+--8<-- "examples/sql_primary_key.py"
+```
+
+From SQL or an ADBC connection, write
+`ALTER TABLE customer ADD PRIMARY KEY (id) NOT ENFORCED` after the table is
+loaded. From C++, call `session.DeclarePrimaryKey("customer", {"id"})`.
+
+Quixote does not check the key. It trusts it, so a query over a table that
+breaks it can return wrong results. Declare a key only when no two rows share
+its values and none of them is null, and not while another thread is writing
+to the same table.
+
+The planner uses the key in `GROUP BY`. When the keys of a `GROUP BY` include a
+table's primary key, the other columns of that table cannot split a group, so
+Quixote compares the key alone and keeps one value of each other column per
+group. This also works through an inner join: a column equal to the key stands
+in for it. The largest gain is for long strings such as names, addresses and
+comments. `query.explain()` lists a group's compared keys before a semicolon
+and the values kept for each group after it.
+
+When the grouped rows only look such a table up, as orders look up their
+customer, Quixote groups the rows first and looks the table up once for each
+group. The aggregates must not read the looked-up table, and the query must
+not filter it; a filtered table is joined before the grouping as written.
+Rows whose lookup finds nothing are grouped too, and then dropped. If one of
+them fails, for example with a modulo by zero, a failed cast or a decimal
+overflow, the query reports that error. A `WHERE` clause on one table of a
+join has always behaved this way.
+
+A subquery that compares a row with the other rows of its group uses the key
+as well. Take orders joined to a few customers, kept where `amount > (SELECT
+avg(o2.amount) FROM orders o2 WHERE o2.cust = customer.id)`. The outer query
+already has every order of each customer it keeps, so Quixote averages those
+rows and does not read `orders` a second time. The subquery must read the
+same table as the outer query, matched on the join's columns alone with no
+filter of its own, and the outer query must not filter that table either.
+
+Any `INSERT`, `UPDATE` or `DELETE` on the table removes the key, and so does
+registering the name again, because the new rows were not checked either.
+Declare it again after you load data. `DESCRIBE name` marks the key's columns
+with `PRI` in its `key` column. A view cannot have a key.
+
 ## Dialect
 
 Quixote follows PostgreSQL syntax with DuckDB's analytical conventions. It runs
@@ -98,8 +149,10 @@ uses:
 These forms are not supported yet: `WITH RECURSIVE`, `NATURAL JOIN`, outer joins
 without an equality condition, custom window frames, window functions over
 aggregates such as `rank() OVER (ORDER BY sum(x))`, `first()` (use `any_value()`),
-non-literal `LIKE` patterns, subqueries inside `OR`, `NOT` or `CASE`, and a
-correlated `IN` over an aggregate that uses `HAVING` or a non-equality correlation.
+non-literal `LIKE` patterns, subqueries inside `OR`, `NOT` or `CASE`, a
+correlated `IN` over an aggregate that uses `HAVING` or a non-equality
+correlation, and an aggregate in a correlated subquery that reads a column of
+the outer query, such as `sum(o2.amount * customer.rate)`.
 They raise `NotImplementedError` or `ValueError`.
 
 ## Query optimizer
@@ -161,6 +214,7 @@ control over join order or operator layout.
 
 Include `<quixote/sql.h>` and call `session.Sql(statement)` or
 `session.Execute(script)`. Use `RegisterTable` and `RegisterQuery` to add
-names. With `Quixote::parquet`, call `EnableParquetSql(session)` to allow
+names, and `DeclarePrimaryKey` to
+[declare a table's key](#declare-a-primary-key). With `Quixote::parquet`, call `EnableParquetSql(session)` to allow
 `read_parquet(...)` and `COPY`, and `RegisterParquet(session, name, path)`
 to register files.

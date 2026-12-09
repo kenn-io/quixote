@@ -566,6 +566,20 @@ bool ReferencesInner(const ExprAst& ast, const std::vector<ColumnRef>& inner_col
   return ReferencesAny(ast, inner_cols, {});
 }
 
+// Whether an aggregate in `ast` reads a column of the outer query.
+bool AggregateReadsOuter(const ExprAst& ast, const std::vector<ColumnRef>& inner_cols,
+                         const std::vector<ColumnRef>& outer_cols) {
+  if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists || ast.kind == ExprKind::InSubquery) {
+    return false;
+  }
+  if (ast.kind == ExprKind::Call && !ast.window && IsAggregateName(detail::FoldAscii(ast.text))) {
+    return ReferencesOuter(ast, inner_cols, outer_cols);
+  }
+  return std::ranges::any_of(ast.args, [&](const ExprAst& arg) {
+    return AggregateReadsOuter(arg, inner_cols, outer_cols);
+  });
+}
+
 Type InferExprType(const std::vector<ColumnRef>& cols, const Expr& expr) {
   Schema schema;
   schema.fields.reserve(cols.size());
@@ -2268,6 +2282,82 @@ Query DemandedOuterKeys(PlannerState& st, const Relation& rel, const std::vector
   return rel.query.Select(std::move(demand_proj)).Distinct();
 }
 
+// The column a plain column reference names in `rel`, or null for anything else.
+const ColumnRef* PlainColumn(const Relation& rel, const ExprAst& ast) {
+  if (ast.kind != ExprKind::Column) return nullptr;
+  if (ast.physical.empty()) return ResolveColumn(rel.columns, ast.qualifier, ast.text, ast.pos, true);
+  const auto found = std::ranges::find(rel.columns, ast.physical, &ColumnRef::physical);
+  return found == rel.columns.end() ? nullptr : &*found;
+}
+
+// Whether an inner join made `a` and `b` equal on every row of `rel`.
+bool EqualOnEveryRow(const Relation& rel, const std::string& a, const std::string& b) {
+  std::set<std::string> same{a};
+  for (bool grew = true; grew && !same.count(b);) {
+    grew = false;
+    for (const auto& [x, y] : rel.equal) {
+      if (same.count(x) != same.count(y)) grew |= same.insert(x).second | same.insert(y).second;
+    }
+  }
+  return same.count(b) != 0;
+}
+
+// Where the outer relation already holds the rows a correlated subquery reads.
+struct OuterRows {
+  std::vector<std::string> columns;  // for each column of the subquery's table, the outer column holding it
+  std::vector<std::string> keys;     // for each correlation, the outer copy of the subquery's column
+};
+
+// A subquery such as `(SELECT avg(l2.qty) FROM lines l2 WHERE l2.part = p.id)` reads,
+// for one outer row, every row of `lines` with that row's part. When the outer
+// relation is `lines` itself looked up in `part` by the same column, those are
+// exactly the outer rows with that part, and the subquery can be answered by
+// grouping the outer rows: no second read of `lines` is needed.
+//
+// That holds when:
+//   - the subquery reads one whole table, filtered by nothing but its
+//     correlation equalities, each between a plain column and an outer column;
+//   - the outer relation is an inner join on plain column equalities alone, of
+//     one whole read of that same table to an input in which no two rows share
+//     the join's columns. Each row of the table is then in the outer relation
+//     once or not at all;
+//   - each correlation's outer column equals, on every outer row, the outer
+//     relation's copy of the subquery's column;
+//   - those copies are the columns the join is on, all of them and no others.
+//     Rows that agree on them then meet the same row or none, so the outer
+//     relation holds all of a key's rows or none of them. And the join has
+//     dropped the rows in which one is null, which the subquery never reads:
+//     a correlation on another column could be null in an outer row, and
+//     grouping would then read a row that matches nothing.
+// A key with no outer row is never asked for.
+std::optional<OuterRows> OuterRowsOfSubquery(const Relation& rel, const Relation& inner, const CorrSplit& split) {
+  if (!rel.key_join || !SameQuery(rel.query, rel.key_join->joined)) return std::nullopt;
+  const Relation& rows = rel.key_join->fact;
+  if (!ReadsWholeSource(inner) || !ReadsWholeSource(rows) || inner.source->object != rows.source->object ||
+      inner.columns.size() != rows.columns.size()) {
+    return std::nullopt;
+  }
+  OuterRows found;
+  for (const auto& [outer_ast, inner_ast] : split.corr_eqs) {
+    const ColumnRef* outer = PlainColumn(rel, outer_ast);
+    const ColumnRef* own = PlainColumn(inner, inner_ast);
+    if (!outer || !own) return std::nullopt;
+    const auto& copy = rows.columns[static_cast<size_t>(own - inner.columns.data())];
+    if (!EqualOnEveryRow(rel, outer->physical, copy.physical)) return std::nullopt;
+    if (std::ranges::find(rel.key_join->on, copy.physical, &std::pair<std::string, std::string>::first) ==
+        rel.key_join->on.end()) {
+      return std::nullopt;
+    }
+    found.keys.push_back(copy.physical);
+  }
+  for (const auto& [row_column, looked_up] : rel.key_join->on) {
+    (void)looked_up;
+    if (std::ranges::find(found.keys, row_column) == found.keys.end()) return std::nullopt;
+  }
+  for (const auto& column : rows.columns) found.columns.push_back(column.physical);
+  return found;
+}
+
 // Build an AND expression from a list of ASTs.
 std::optional<ExprAst> CombineConjuncts(const std::vector<ExprAst>& list) {
   if (list.empty()) return std::nullopt;
@@ -2367,6 +2457,13 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
   ValidateUnevaluatedClauses(st, sub, sel, inner.columns, rel.columns, is_ungrouped_agg, false);
 
   if (is_ungrouped_agg) {
+    // The aggregates are computed from the subquery's rows before the outer rows are
+    // joined on, so they cannot read an outer column.
+    if (AggregateReadsOuter(sel.items[0].expr, inner.columns, rel.columns) ||
+        (sel.having && AggregateReadsOuter(*sel.having, inner.columns, rel.columns))) {
+      Fail(sq_ast.pos, "an aggregate in a correlated subquery cannot use outer columns", ErrorCode::NotImplemented);
+    }
+    const auto outer_rows = OuterRowsOfSubquery(rel, inner, split);
     // 1. Project correlation keys on inner & outer.
     auto outer_key_names = AppendProjectedCols(st, rel, outer_key_exprs);
     auto inner_key_names = AppendProjectedCols(st, inner, inner_key_exprs);
@@ -2410,10 +2507,23 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     // This reads the outer relation a second time, for its keys. The engine evaluates a
     // relation that one query reads twice only once when a second read could differ.
     if (!st.inferred_params && EstimateCardinality(rel.query) < EstimateCardinality(grouped_inner)) {
-      std::vector<std::string> demand_names;
-      Query demanded = DemandedOuterKeys(st, rel, outer_key_names, demand_names);
-      grouped_inner = inner.query.Join(demanded, inner_key_names, demand_names, JoinType::LeftSemi)
-                          .GroupBy(std::move(gb_keys), std::move(gb_aggs));
+      if (outer_rows) {
+        // The outer rows are the rows the subquery reads: group them, under the
+        // subquery's names for their columns.
+        std::vector<Expr> as_table;
+        for (size_t i = 0; i < inner.columns.size(); ++i) {
+          as_table.push_back(Col(outer_rows->columns[i]).Alias(inner.columns[i].physical));
+        }
+        for (size_t i = 0; i < inner_key_names.size(); ++i) {
+          as_table.push_back(Col(outer_rows->keys[i]).Alias(inner_key_names[i]));
+        }
+        grouped_inner = rel.query.Select(std::move(as_table)).GroupBy(std::move(gb_keys), std::move(gb_aggs));
+      } else {
+        std::vector<std::string> demand_names;
+        Query demanded = DemandedOuterKeys(st, rel, outer_key_names, demand_names);
+        grouped_inner = inner.query.Join(demanded, inner_key_names, demand_names, JoinType::LeftSemi)
+                            .GroupBy(std::move(gb_keys), std::move(gb_aggs));
+      }
     }
 
     // 4. Decide Left vs Inner join optimization (only when mathematically identical),

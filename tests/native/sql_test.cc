@@ -16,6 +16,7 @@
 #endif
 #include "test_platform.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <filesystem>
@@ -2430,9 +2431,60 @@ void CorrelatedAggregateDemandTests() {
         (std::vector<std::optional<int64_t>>{3}));
 }
 
+void DeclaredPrimaryKeyTests() {
+  auto rt = MakeTestRuntime({2, 1, 32 << 20});
+  Session s(rt, 16 << 20);
+  const auto key_columns = [&](const std::string& name) {
+    const auto described = s.Sql("DESCRIBE " + name).Collect();
+    std::vector<std::string> out;
+    const auto names = StringValues(described, 0), keys = StringValues(described, 3);
+    for (size_t i = 0; i < names.size(); ++i) if (keys[i] == "PRI") out.push_back(*names[i]);
+    return out;
+  };
+  const std::string grouped = "SELECT id, label, sum(v) FROM items JOIN facts ON id = item GROUP BY id, label";
+  s.RegisterTable("items", IntUtf8Table("id", "label", {1, 2, 3}, {"a", "b", "a"}));
+  s.RegisterTable("facts", TwoIntTable("item", "v", {1, 1, 2, 3}, {10, 20, 5, 7}));
+  // The plan lists a group's keys before a semicolon and its values after.
+  const auto compared_keys = [&] {
+    const auto plan = s.Sql(grouped).Explain();
+    const auto begin = plan.find("group [");
+    CHECK(begin != std::string::npos);
+    const auto keys = plan.substr(begin, plan.find("; ", begin) - begin);
+    return 1 + std::ranges::count(keys, ',');
+  };
+  CHECK(compared_keys() == 2);
+  const auto plain = s.Sql(grouped + " ORDER BY id").Collect();
+
+  // A rejected declaration leaves the table as it was.
+  ExpectThrows([&] { s.DeclarePrimaryKey("items", {"nope"}); }, ErrorCode::Invalid, "primary key column not found");
+  ExpectThrows([&] { s.DeclarePrimaryKey("items", {"id", "ID"}); }, ErrorCode::Invalid, "listed twice");
+  ExpectThrows([&] { s.DeclarePrimaryKey("items", {}); }, ErrorCode::Invalid, "at least one column");
+  ExpectThrows([&] { s.DeclarePrimaryKey("absent", {"id"}); }, ErrorCode::Invalid, "table not found");
+  s.Execute("CREATE VIEW items_view AS SELECT * FROM items");
+  ExpectThrows([&] { s.DeclarePrimaryKey("items_view", {"id"}); }, ErrorCode::Invalid, "view");
+  CHECK(key_columns("items").empty());
+
+  // With the key, `label` is one value per group and only `id` is compared.
+  s.DeclarePrimaryKey("items", {"ID"});
+  CHECK(key_columns("items") == std::vector<std::string>{"id"});
+  CHECK(compared_keys() == 1);
+  const auto keyed = s.Sql(grouped + " ORDER BY id").Collect();
+  CHECK(keyed.schema() == plain.schema());
+  CHECK(IntValues(keyed, 0) == IntValues(plain, 0));
+  CHECK(StringValues(keyed, 1) == StringValues(plain, 1));
+  CHECK(StringValues(keyed, 1) == (std::vector<std::optional<std::string>>{"a", "b", "a"}));
+
+  // A second declaration replaces the first; registering the name again drops it.
+  s.DeclarePrimaryKey("items", {"label", "id"});
+  CHECK(key_columns("items") == (std::vector<std::string>{"id", "label"}));
+  s.RegisterTable("items", IntUtf8Table("id", "label", {1}, {"a"}));
+  CHECK(key_columns("items").empty());
+}
+
 }  // namespace
 
 int main() {
+  DeclaredPrimaryKeyTests();
   ParserAndDepthTests();
   ExpressionsAndTypedNullTests();
   DecorrelationEdgeCaseTests();

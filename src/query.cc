@@ -236,8 +236,10 @@ std::string ExplainPlan(const detail::Input& input, const detail::BoundPlan& pla
     result += stage.distinct == detail::BoundPlan::Distinct::Rows ? " -> distinct [" :
               !stage.keys.empty() ? " -> group [" :
               (stage.aggregate ? " -> reduce [" : " -> select [");
+    // A group lists its keys, then the values it computes for each group.
+    const auto keys = stage.distinct == detail::BoundPlan::Distinct::Rows ? 0 : stage.keys.size();
     for (std::size_t i = 0; i < stage.schema.fields.size(); ++i) {
-      if (i != 0) result += ", ";
+      if (i != 0) result += keys && i == keys ? "; " : ", ";
       result += stage.schema.fields[i].name;
     }
     result += "]";

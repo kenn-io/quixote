@@ -218,24 +218,28 @@ class Source {
         out.size_bytes = stop - start;
         return out;
       }
-      case NANOARROW_TYPE_STRING_VIEW: case NANOARROW_TYPE_BINARY_VIEW: {
-        const auto* entry = static_cast<const uint8_t*>(array_->buffers[1]) + static_cast<size_t>(at) * 16;
-        const int32_t size = Load<int32_t>(entry, 0);
-        if (size < 0) Malformed("negative view length");
-        if (size <= 12) {
-          out.data.data = entry + 4;
-        } else {
-          const int32_t buffer = Load<int32_t>(entry, 2), offset = Load<int32_t>(entry, 3);
-          if (buffer < 0 || buffer >= variadic_ || offset < 0 || !array_->buffers[2 + buffer] ||
-              static_cast<int64_t>(offset) + size > Load<int64_t>(sizes_, buffer))
-            Malformed("view reference out of range");
-          out.data.data = static_cast<const uint8_t*>(array_->buffers[2 + buffer]) + offset;
-        }
-        out.size_bytes = size;
-        return out;
-      }
+      case NANOARROW_TYPE_STRING_VIEW: case NANOARROW_TYPE_BINARY_VIEW: return View(i);
       default: Malformed("expected a byte-string column");
     }
+  }
+
+  // Bytes of a string or binary view, range-checked.
+  [[gnu::always_inline]] ArrowBufferView View(int64_t i) const {
+    const auto* entry = static_cast<const uint8_t*>(array_->buffers[1]) + static_cast<size_t>(array_->offset + i) * 16;
+    const int32_t size = Load<int32_t>(entry, 0);
+    ArrowBufferView out{};
+    if (size < 0) Malformed("negative view length");
+    if (size <= 12) {
+      out.data.data = entry + 4;
+    } else {
+      const int32_t buffer = Load<int32_t>(entry, 2), offset = Load<int32_t>(entry, 3);
+      if (buffer < 0 || buffer >= variadic_ || offset < 0 || !array_->buffers[2 + buffer] ||
+          static_cast<int64_t>(offset) + size > Load<int64_t>(sizes_, buffer))
+        Malformed("view reference out of range");
+      out.data.data = static_cast<const uint8_t*>(array_->buffers[2 + buffer]) + offset;
+    }
+    out.size_bytes = size;
+    return out;
   }
 
  private:
@@ -264,6 +268,43 @@ bool IsByteString(ArrowType type) {
     default:
       return false;
   }
+}
+
+// Copies string or binary views into the reserved offset and data buffers of
+// `built`, which holds only its first offset. The data buffer has 12 bytes of
+// padding past the values. `nulls` counts null rows.
+void AppendViews(const Source& values, int64_t rows, int64_t nulls, ArrowArray* built, const auto& check_cancelled) {
+  uint8_t* validity = nullptr;
+  if (nulls) {
+    ArrowBitmap* bitmap = ArrowArrayValidityBitmap(built);
+    CheckCode(ArrowBitmapReserve(bitmap, rows), "array");
+    validity = bitmap->buffer.data;
+    std::memset(validity, 0, static_cast<size_t>((rows + 7) / 8));
+    bitmap->size_bits = rows;
+    bitmap->buffer.size_bytes = (rows + 7) / 8;
+  }
+  ArrowBuffer* offsets = ArrowArrayBuffer(built, 1);
+  ArrowBuffer* data = ArrowArrayBuffer(built, 2);
+  auto* out_offsets = offsets->data + offsets->size_bytes;
+  uint8_t* out = data->data;
+  int32_t end = 0;
+  for (int64_t row = 0; row < rows; ++row) {
+    check_cancelled(row);
+    if (!values.IsNull(row)) {
+      const auto view = values.View(row);
+      // An inline value lies within its 16-byte view; copy a fixed 12 bytes
+      // into the padded buffer rather than calling memcpy per value.
+      if (view.size_bytes <= 12) std::memcpy(out + end, view.data.data, 12);
+      else std::memcpy(out + end, view.data.data, static_cast<size_t>(view.size_bytes));
+      end += static_cast<int32_t>(view.size_bytes);
+      if (validity) validity[row / 8] |= static_cast<uint8_t>(1u << (row % 8));
+    }
+    std::memcpy(out_offsets + static_cast<size_t>(row) * sizeof(end), &end, sizeof(end));
+  }
+  offsets->size_bytes += rows * static_cast<int64_t>(sizeof(end));
+  data->size_bytes += end;
+  built->length = rows;
+  built->null_count = nulls;
 }
 
 // Appends every value of `array` (described by `field`) to a new array of `target`.
@@ -296,8 +337,10 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
 
   // Size the output before allocating it, with checked arithmetic.
   const bool bytes = IsByteString(values.Type());
+  const bool views = values.Type() == NANOARROW_TYPE_STRING_VIEW || values.Type() == NANOARROW_TYPE_BINARY_VIEW;
   uint64_t output = 0;
   uint64_t data_bytes = 0;
+  int64_t nulls = 0;
   const auto charge = [&](uint64_t amount) {
     if (__builtin_add_overflow(output, amount, &output) || output > limits.max_bytes)
       throw EngineError(ErrorCode::ResourceLimit, "converted Arrow column exceeds the memory limit");
@@ -313,14 +356,28 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
     const std::string_view target_format = target->format;
     const uint64_t offset_width = target_format == "U" || target_format == "Z" ? 8 : 4;
     charge(product(static_cast<uint64_t>(rows) + 1, offset_width));
-    for (int64_t row = 0; row < rows; ++row) {
-      check_cancelled(row);
-      bool null;
-      const int64_t j = value_index(row, null);
-      if (null) continue;
-      const auto size = static_cast<uint64_t>(values.Bytes(j).size_bytes);
-      charge(size);
-      data_bytes += size;
+    if (views && !indexes) {
+      for (int64_t row = 0; row < rows; ++row) {
+        check_cancelled(row);
+        if (values.IsNull(row)) {
+          ++nulls;
+          continue;
+        }
+        const auto size = static_cast<uint64_t>(values.View(row).size_bytes);
+        if (__builtin_add_overflow(data_bytes, size, &data_bytes))
+          throw EngineError(ErrorCode::ResourceLimit, "converted Arrow column exceeds the memory limit");
+      }
+      charge(data_bytes);
+    } else {
+      for (int64_t row = 0; row < rows; ++row) {
+        check_cancelled(row);
+        bool null;
+        const int64_t j = value_index(row, null);
+        if (null) continue;
+        const auto size = static_cast<uint64_t>(values.Bytes(j).size_bytes);
+        charge(size);
+        data_bytes += size;
+      }
     }
   } else {
     charge(product(static_cast<uint64_t>(rows), 16));  // at most a Decimal128 per row
@@ -332,8 +389,22 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
   CheckCode(ArrowArrayStartAppending(&built.value), "array");
   // Reserve exactly what was charged, so appending never grows a buffer past it.
   CheckCode(ArrowArrayReserve(&built.value, rows), "array");
-  if (bytes && data_bytes > 0)
+  if (views && !indexes) {
+    // Views convert to 32-bit offsets.
+    if (data_bytes > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()))
+      throw EngineError(ErrorCode::Invalid, "cannot convert Arrow value (a column over 2 GiB of bytes?)");
+    charge(12);
+    CheckCode(ArrowBufferReserve(ArrowArrayBuffer(&built.value, 2), static_cast<int64_t>(data_bytes + 12)), "array");
+  } else if (bytes && data_bytes > 0) {
     CheckCode(ArrowBufferReserve(ArrowArrayBuffer(&built.value, 2), static_cast<int64_t>(data_bytes)), "array");
+  }
+  if (views && !indexes) {
+    // Offsets and data were reserved exactly, and the sizing pass checked every view.
+    AppendViews(values, rows, nulls, &built.value, check_cancelled);
+    Check(ArrowArrayFinishBuildingDefault(&built.value, &error), error);
+    built.MoveTo(out);
+    return output;
+  }
   ArrowSchemaView target_view{};
   Check(ArrowSchemaViewInit(&target_view, target, &error), error);
   for (int64_t row = 0; row < rows; ++row) {
@@ -472,6 +543,19 @@ uint64_t NormalizeArray(const ArrowSchema* schema, const ArrowSchema* normalized
   out->release = ReleaseWrapper;
   out->private_data = wrapper.release();
   return converted;
+}
+
+void ReleaseConvertedSources(ArrowArray* normalized) noexcept {
+  if (!normalized->release) return;
+  auto& wrapper = *static_cast<Wrapper*>(normalized->private_data);
+  if (wrapper.single.release) {
+    Release(&wrapper.original);
+    return;
+  }
+  // The C data interface lets a consumer release a child on its own; the
+  // parent's release then skips it. Unconverted children stay alive.
+  for (size_t i = 0; i < wrapper.converted.size(); ++i)
+    if (wrapper.converted[i].release) Release(wrapper.original.children[i]);
 }
 
 void RestoreNormalized(ArrowArray* normalized, ArrowArray* original) noexcept {

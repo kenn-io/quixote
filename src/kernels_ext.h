@@ -99,9 +99,11 @@ inline bool ExtendedAggregate(const BoundExpr& e) {
   return IsVariance(e.op) || e.op == Op::AnyValue || e.op == Op::Avg || e.op == Op::Min || e.op == Op::Max ||
          (e.op == Op::Sum && e.type == Type::Float64);
 }
-void AccumulateExtended(const BoundExpr&, const Vector&, uint64_t, Accumulator&, DecimalSum*, AggregateStorage&);
+// `kept`, where a caller has one for the storage, lets ANY_VALUE share strings.
+void AccumulateExtended(const BoundExpr&, const Vector&, uint64_t, Accumulator&, DecimalSum*, AggregateStorage&,
+                        KeptStrings* kept = nullptr);
 void MergeExtended(const BoundExpr&, Accumulator&, DecimalSum*, AggregateStorage&, const Accumulator&,
-                   const DecimalSum*, const AggregateStorage&);
+                   const DecimalSum*, const AggregateStorage&, KeptStrings* kept = nullptr);
 inline bool AggregateValid(Op op, const Accumulator& a) {
   return a.count > static_cast<uint64_t>(op == Op::VarSamp || op == Op::StddevSamp);
 }

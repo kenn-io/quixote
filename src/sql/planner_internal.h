@@ -31,9 +31,56 @@ struct ColumnRef {
   std::vector<size_t> untyped_params;
 };
 
+// A declared primary key of one table reference, by physical column name: rows
+// that agree on `key` agree on every column in `determined`.
+struct KeyDependency {
+  std::vector<std::string> key, determined;
+  // No two rows of the relation share `key`. A join that can repeat the table's
+  // rows clears it; `determined` still holds then. The planner relies on it, so
+  // whatever is applied to a relation that keeps its keys must not repeat a row:
+  // a filter, a semi or anti join, and a join to a subquery that has one row, or
+  // one row for each value of the join's keys.
+  bool unique = true;
+};
+
+struct KeyJoin;
+struct SourceRead;
+
 struct Relation {
   Query query;
   std::vector<ColumnRef> columns;
+  // What the declared keys of the tables under this relation say about its rows,
+  // and the pairs of columns an inner join made equal on every row. A filter or
+  // a join that only removes or repeats rows leaves both true, and a computed
+  // column gets a new physical name, so neither can come to describe it. A
+  // relation built another way, such as from a query's output, starts empty.
+  std::vector<KeyDependency> keys;
+  std::vector<std::pair<std::string, std::string>> equal;
+  // The inner join that produced `query`, when it looked each row of one input
+  // up by a key of the other. Whoever reads it must check `query` is still that
+  // join's output: a filter or a column added afterwards is not part of it.
+  std::shared_ptr<const KeyJoin> key_join;
+  // The table or registered query this relation reads, when it was built by
+  // reading one. Use `ReadsWholeSource` to ask whether it is still only that.
+  std::shared_ptr<const SourceRead> source;
+};
+
+// One read of a catalog object: `query` gives every row of it once, with its
+// columns in schema order. Two reads of one `object` in a statement give the
+// same rows.
+struct SourceRead {
+  std::string object;
+  Query query;
+};
+
+// An inner join on plain column equalities alone, in which every row of `fact`
+// met at most one row of `dim`: the columns of `dim` in `on` hold a key of
+// `dim` that no two of its rows share. `on` pairs a column of `fact` with the
+// column of `dim` it equals.
+struct KeyJoin {
+  Relation fact, dim;
+  std::vector<std::pair<std::string, std::string>> on;
+  Query joined;
 };
 
 struct BoundVal {
@@ -191,6 +238,12 @@ void RecordParamTypeIndices(PlannerState& st, const std::vector<size_t>& indices
 ExprAst DecorrelatePredicate(PlannerState& st, Relation& rel, const ExprAst& pred,
                              bool is_top_level_filter);
 ExprAst DecorrelateScalarSubqueries(PlannerState& st, Relation& rel, const ExprAst& expr);
+
+// Whether two handles are one node of a plan, not merely equal plans.
+bool SameQuery(const Query& a, const Query& b);
+// Whether `rel` is still every row of its source and nothing more: no filter,
+// join or added column has been applied since it was read.
+bool ReadsWholeSource(const Relation& rel);
 
 // Query planner (implemented in planner.cc):
 Relation PlanQuery(PlannerState& st, const QueryAst& ast,

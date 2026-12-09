@@ -449,6 +449,83 @@ def test_string_keys_with_few_values_stay_interned(tmp_path):
         assert pa.table(result).num_rows == n and _appended_batches(result.profile) == 0
 
 
+@pytest.mark.parametrize("contexts", [1, 4])
+def test_string_aggregates_over_many_groups(contexts):
+    # MIN, MAX and ANY_VALUE of a string keep one value per group in the
+    # context's own storage. The winners must survive growth of that storage,
+    # values that keep getting replaced by longer ones, values too long for
+    # its small blocks, NULLs, and the merge of the contexts.
+    n = 60_000
+    groups = 20_000
+    keys = [(i * 7919) % groups for i in range(n)]
+    text = [None if i % 13 == 0 else "v" * (1 + i % 40) + f"{i % 977:03d}" for i in range(n)]
+    long = [("L" * 5000 + f"{i % 5}") if i % 3001 == 0 else f"s{i % 11}" for i in range(n)]
+    table = pa.table({"k": pa.array(keys, pa.int64()), "text": text, "long": long})
+    table = pa.Table.from_batches(table.to_batches(max_chunksize=4096))
+    expected = table.group_by("k").aggregate([("text", "min"), ("text", "max"), ("long", "min"), ("text", "count")])
+    with make_runtime(cpu_threads=contexts, memory_limit="1 GiB") as runtime, \
+            qe.Session(runtime, query_memory_limit="512 MiB") as session:
+        query = session.from_arrow(table).group_by("k").agg(
+            qe.col("text").min().alias("lo"), qe.col("text").max().alias("hi"),
+            qe.col("long").min().alias("longest"), qe.col("text").count().alias("n"),
+            qe.col("long").any_value().alias("any"))
+        result = pa.table(query.collect(max_contexts=contexts)).sort_by("k")
+        wanted = expected.sort_by("k")
+        for ours, theirs in (("k", "k"), ("lo", "text_min"), ("hi", "text_max"), ("longest", "long_min"),
+                             ("n", "text_count")):
+            assert result[ours].to_pylist() == wanted[theirs].to_pylist(), ours
+        assert max(len(value) for value in result["longest"].to_pylist()) > 4096
+        seen = {}
+        for k, value in zip(keys, long):
+            seen.setdefault(k, set()).add(value)
+        assert all(value in seen[k] for k, value in zip(result["k"].to_pylist(), result["any"].to_pylist()))
+        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+
+
+@pytest.mark.parametrize("spill", [False, True])
+@pytest.mark.parametrize("contexts", [1, 4])
+def test_any_value_of_strings_that_repeat_across_groups(spill_path, contexts, spill):
+    # ANY_VALUE lets groups that keep the same text share one stored string.
+    # Each column here has one value per group, so every group has an exact
+    # answer: five kinds, a few thousand kinds (more than the first slots
+    # hold), a kind per group, long values, empty strings and NULLs. MIN and
+    # MAX of a column that varies within the group must keep their own strings.
+    n = 90_000
+    groups = 30_000
+    keys = [(i * 7919) % groups for i in range(n)]
+    columns = {
+        "few": lambda k: f"kind-{k % 5}",
+        "some": lambda k: f"Clerk#{k % 3000:09d}",
+        "many": lambda k: f"Customer#{k:09d}",
+        "long": lambda k: "L" * 5000 + str(k % 3),
+        "blank": lambda k: None if k % 7 == 0 else "" if k % 7 == 1 else f"b{k % 2}",
+    }
+    varying = [f"{(k * 31 + i) % 97:02d}" for i, k in enumerate(keys)]
+    table = pa.table({"k": pa.array(keys, pa.int64()), "varying": varying,
+                      **{name: pa.array([value(k) for k in keys], pa.string()) for name, value in columns.items()}})
+    table = pa.Table.from_batches(table.to_batches(max_chunksize=4096))
+    extremes = table.group_by("k").aggregate([("varying", "min"), ("varying", "max")]).sort_by("k")
+    seen = {}
+    for k, value in zip(keys, varying):
+        seen.setdefault(k, set()).add(value)
+    limit = "24 MiB" if spill else "1 GiB"
+    with make_runtime(cpu_threads=contexts, memory_limit="1 GiB", spill_directory=spill_path if spill else None) as runtime, \
+            qe.Session(runtime, query_memory_limit="512 MiB") as session:
+        query = session.from_arrow(table).group_by("k").agg(
+            *(qe.col(name).any_value().alias(name) for name in columns),
+            qe.col("varying").any_value().alias("one"), qe.col("varying").min().alias("lo"),
+            qe.col("varying").max().alias("hi"))
+        result = pa.table(query.stream(memory_limit=limit, max_contexts=contexts)).sort_by("k")
+        assert result["k"].to_pylist() == list(range(groups))
+        for name, value in columns.items():
+            assert result[name].to_pylist() == [value(k) for k in range(groups)], name
+        assert result["lo"].to_pylist() == extremes["varying_min"].to_pylist()
+        assert result["hi"].to_pylist() == extremes["varying_max"].to_pylist()
+        assert all(value in seen[k] for k, value in enumerate(result["one"].to_pylist()))
+        assert (runtime.stats()["total_spilled_bytes"] > 0) == spill
+        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+
+
 @pytest.mark.parametrize("threads", [1, 8])
 @pytest.mark.parametrize("precision", [9, 15, 18, 19, 38])
 @pytest.mark.parametrize("storage", ["arrow", "parquet"])

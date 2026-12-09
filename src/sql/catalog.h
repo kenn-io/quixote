@@ -61,6 +61,11 @@ struct StoredCatalogObject {
   // Changes whenever the object is published again, so a rewrite can tell that the
   // object it read is still current (even an empty table replaced by another).
   uint64_t version = NextCatalogVersion();
+  // Columns the user declared to be the table's primary key: no two rows share
+  // their values and none is null. Nothing checks this; the planner relies on it.
+  // Publishing the name again drops it, and so does rewriting the table's rows,
+  // as INSERT, UPDATE and DELETE do.
+  std::vector<std::string> primary_key;
 
   CatalogObjectKind kind() const noexcept {
     return std::holds_alternative<ViewCatalogEntry>(payload) ? CatalogObjectKind::View : CatalogObjectKind::Table;
@@ -95,6 +100,9 @@ class DatabaseCatalog {
   std::vector<CatalogEntry> List(const Version& version) const;
 
   Version Replace(std::string schema, std::string name, SharedCatalogPayload payload, bool replace);
+  // Publishes the object again with `columns` as its declared primary key. Returns
+  // null when the name is absent; throws Invalid for a view or an unknown column.
+  Version DeclarePrimaryKey(std::string_view schema, std::string_view name, const std::vector<std::string>& columns);
   // Returns null when nothing matched; throws Invalid when the object has another kind.
   Version Remove(std::string_view schema, std::string_view name, std::optional<CatalogObjectKind> expected_kind = {});
   // Publishes an empty version without allocating.
@@ -179,6 +187,9 @@ class SessionCatalog {
   // A visible object of another kind fails without removing anything.
   bool DropVisible(std::string_view schema, std::string_view name, CatalogObjectKind kind,
                    const std::function<bool()>& cancelled = {});
+  // Declares the primary key of a table: with no schema the temporary one if
+  // present, otherwise the main one. Returns false when no such table exists.
+  bool DeclarePrimaryKey(std::string_view schema, std::string_view name, const std::vector<std::string>& columns);
   // Removes the visible object: the temporary one if present, otherwise the main one.
   bool Unregister(std::string_view name);
   CatalogSnapshot Snapshot() const;

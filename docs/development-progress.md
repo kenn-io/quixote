@@ -549,6 +549,38 @@ Still open at 64 cores:
   interns five strings per group, and, as an inference from its memory use
   and not a count, about half of its rows repeat the key of the row before,
   which the context's lookup removed before as well.
+- **A filter decides `OR` and `AND` over plain comparisons arm by arm:**
+  Q19 through SQL spent 491 ms of CPU in the `lineitem` filter against 106 ms
+  hand-written. The SQL planner already splits out the conditions every arm
+  of Q19's `OR` shares, so the filter was `l_shipmode IN (...)`,
+  `l_shipinstruct = ...` and an `OR` of three quantity ranges. The `OR` was
+  the cost: the expression evaluator handles a boolean node by reading every
+  operand for every row, one row at a time through a type switch, and it
+  cannot skip a row, because an arm with arithmetic must still report its
+  error. When every leaf is a comparison of columns and literals, a
+  membership or null test on a column, or a Boolean column, no arm can fail.
+  The filter then narrows a copy of the rows by the left arm, narrows the
+  rows the left arm did not keep by the right arm, and merges the two; a
+  nested `AND` narrows in sequence. Any other boolean expression is evaluated
+  whole as before. Measured on a busy shared 128-CPU host (SF 10, 16 threads
+  under a CPU quota, `045a15f` against this change, three alternating
+  rounds): the Q19 filter's CPU fell from 491 ms to 97 ms, Q19 through SQL
+  from 126–152 ms to 101–127 ms, and a `lineitem` filter of the same three
+  conditions from 634–646 ms to 197–201 ms of filter CPU. All 22 queries
+  returned the same answers through SQL and hand-written; no other query
+  moved beyond the host's noise. Limitations and what this does not fix:
+    - An `OR` that is the first condition still runs over every row. The
+      three quantity ranges alone cost 4,263–4,315 ms of filter CPU before
+      and 3,176–3,183 ms after, against 42 ms for one range, which the range
+      path handles with SIMD. Most of that is the comparison itself: the
+      literal `1` is a `DECIMAL(1,0)` and the column a `DECIMAL(15,2)`, so
+      every row is rescaled to compare them. Rescaling the literal once when
+      the expression is bound is the next change.
+    - The order of conditions matters and the planner keeps the written
+      order: the same three conditions with the `OR` first cost 4,816–4,855
+      ms of filter CPU. Ordering conditions by cost is not done.
+    - Measured on Linux x86-64 only, on a host too busy to resolve
+      differences under about 5%.
 - **Dictionary strings of one width are expanded by ID:** the Parquet
   reader copied each dictionary-encoded string through its general path:
   two dictionary offsets read per row, a start position kept per row in
@@ -575,6 +607,374 @@ Still open at 64 cores:
   of two fixed-size moves for entries of up to 16 bytes, tried in place of
   `memcpy`, was slower than both in three rounds on another host that was
   not quiet at the time, and is not used.
+- **A decimal literal is rescaled once, when a comparison is bound:**
+  `l_quantity <= 11` compares a `DECIMAL(15,2)` column with a `DECIMAL(2,0)`
+  literal. The range path for a filter's leading conditions rescales such a
+  literal itself, but everywhere else the comparison rescaled both sides for
+  every row. A literal of a smaller scale than the other operand is now
+  rescaled when the comparison is bound, if it still fits 38 digits; the
+  comparison then reads both sides at one scale. Measured on a busy shared
+  128-CPU host (SF 10, 16 threads under a CPU quota, `045a15f` against this
+  change, three alternating rounds, filter CPU over 60M `lineitem` rows):
+  `l_quantity <= 11 OR l_quantity >= 20` fell from 1,419–1,428 ms to
+  644–651 ms, and an `OR` of three quantity ranges from 4,230–4,288 ms to
+  2,012–2,042 ms. Conditions the range path already handled did not move:
+  one range 43–44 ms and 43 ms. All 22 TPC-H queries returned the same
+  answers through SQL and hand-written, with no query moving beyond the
+  host's noise; Q19 does not gain from this alone, because its `OR` runs on
+  few rows and the cost there is the evaluator's, not the comparison's.
+  Limitations: measured on Linux x86-64
+  only. A literal of a larger scale than the column, a literal too long to
+  rescale, `BETWEEN` and `IN` are unchanged. An `OR` over 60M rows still
+  costs 15 times one range.
+- **String aggregates keep their values in the context's arena:**
+  `MIN`, `MAX` and `ANY_VALUE` of a string keep one string per group. Each
+  was allocated through the query's budgeted resource, which takes a mutex
+  that every context shares, so with many groups every thread queued on one
+  lock for one small allocation per group. A context's group keys already
+  come from its own arena, which takes large blocks from the budget and
+  hands out small ones without a lock; the aggregate values now come from
+  the same arena. Measured on a busy shared 128-CPU host (SF 10, 16 threads
+  under a CPU quota, `045a15f` against `0d615aa` with this change, three alternating
+  rounds) on `customer JOIN orders` grouped by `c_custkey` (15M rows, 1M
+  groups): `any_value(c_name)` fell from 6,148–7,552 ms to 472–503 ms, its
+  `GROUP BY` from 98–132 s to 3.9–4.2 s of CPU, and its voluntary context
+  switches from 1.9–4.7 million to about 2,100; `min(c_name)` from
+  6,786–8,916 ms to 578–590 ms; `max(o_comment)`, whose winner is replaced
+  often, from 9,512–11,706 ms to 611–652 ms; four `any_value` strings from
+  17.7–26.4 s to 1.5–1.8 s. The same query with only `sum(o_totalprice)`
+  took 294–310 ms before and 298–328 ms after, and `any_value` of a decimal
+  or an integer did not change. All 22 TPC-H queries gave the same answers;
+  none aggregates a string, and none moved beyond the host's noise.
+  Limitations: an arena frees nothing until its context is released, so a
+  value replaced by a longer one leaves its old bytes behind. Peak working
+  memory rose 4 to 12% (1.94 GiB to 2.16–2.20 GiB for `max(o_comment)`).
+  Values of 4 KiB or more still go to the budget one by one. Measured on
+  Linux x86-64 only.
+- **`ANY_VALUE` stores a repeated string once:** `ANY_VALUE` of a string
+  kept a separate copy for every group in every context, and another for
+  every group after the merge. It never changes the string it has kept, so
+  groups that keep the same text can share one. Each grouped state now looks
+  a new text up in a table for its column before storing it. A column with
+  more than 16,384 kinds has little to share: its table is dropped and the
+  rest of its texts are stored as before, without a lookup. `MIN` and `MAX`
+  replace their string in place and keep one per group. Measured on a busy
+  shared 128-CPU host (SF 10, 16 threads under a CPU quota, the arena change
+  above against this change on top of it, three alternating rounds, best of
+  three runs each). Over `orders JOIN lineitem` grouped by `o_orderkey` (60M
+  rows, 15M groups): `any_value(o_orderpriority)` (5 kinds) fell from
+  1,146–1,158 ms to 885–939 ms and its peak working memory from 4.29–4.38
+  GiB to 2.98–2.99 GiB; `any_value(o_clerk)` (10,000 kinds) from 1,121–1,162
+  ms to 923–1,019 ms and from 4.34–4.40 GiB to 2.94–3.01 GiB; those two with
+  `any_value(o_comment)` from 2,414–2,557 ms to 1,861–1,966 ms and from
+  11.08–11.54 GiB to 6.66–7.07 GiB. Over `customer JOIN orders` grouped by
+  `c_custkey` (15M rows, 1M groups): `any_value(c_mktsegment)` fell from
+  590–629 ms to 478–517 ms and from 2.16–2.17 GiB to 1.48–1.53 GiB.
+  Controls: the same queries with no string aggregate took 582–593 ms and
+  572–643 ms, and 276–307 ms and 284–323 ms; `min(o_clerk)` 995–1,002 ms and
+  978–1,032 ms. Columns with nothing to share did not move beyond that
+  noise: `any_value(o_comment)` 1,231–1,363 ms and 1,291–1,423 ms with the
+  same peak, `any_value(c_name)` 619–622 ms and 615–674 ms, four such
+  customer strings 1,692–1,834 ms and 1,715–1,863 ms. Limitations: a column
+  of between 16,384 kinds and one kind per group is stored as before; the
+  tables are per context, so each context and each merge partition stores
+  its own copy of a kind; an aggregate without `GROUP BY` is unchanged.
+  Measured on Linux x86-64 only, on a host whose controls moved by up to 5%.
+- **A declared primary key shortens `GROUP BY`:** the SQL planner could not
+  know that a customer's key identifies the customer, so a query that groups
+  by the key and lists the customer's name, address, phone and comment had
+  each of those strings hashed and looked up for every row. A table can now
+  declare its primary key (`register(..., primary_key=)` in Python,
+  `Session::DeclarePrimaryKey` in C++, `ALTER TABLE ... ADD PRIMARY KEY (...)
+  NOT ENFORCED` in SQL and ADBC). Nothing checks it, and any write to the
+  table drops it. The planner follows a declared key to its table's columns
+  and an inner join's equality between two columns of one type to the other
+  column. A `GROUP BY` key reached that way from the keys still kept is taken
+  out of the key and carried as `ANY_VALUE`. Two rules narrow this: nothing
+  is carried when a key that is still unique is among the keys, since each
+  group is then one row, and a decimal stays a key. A floating-point or
+  nested column, and one whose field has metadata, also stays a key: grouping
+  folds -0.0 into 0.0 and keeps a field's metadata, and `ANY_VALUE` does
+  neither, so the answer would differ. Measured on a busy shared
+  128-CPU host (SF 10, 16 threads under a CPU quota, one build with and
+  without the TPC-H keys declared, alternating). All 22 queries gave the same
+  answers and schemas both ways. Q10 fell from 216–231 ms to 194–208 ms over
+  four rounds (hand-written 133–137 ms), and its `GROUP BY` from 1,223–1,541
+  ms to 954–1,021 ms of CPU: it now compares `c_custkey` and `c_acctbal` and
+  carries five strings. Q3 and Q18 change plan and not time (99–103 ms and
+  99–119 ms; 96–97 ms and 95–103 ms). No other query's plan changes, and the
+  22 together took 2,568–2,637 ms and 2,551–2,763 ms. Other shapes, five
+  alternating rounds, best of three runs each:
+    - `customer JOIN orders` (15M rows, 1M groups), key and name:
+      1,346–1,438 ms to 638–696 ms. The same reached through `o_custkey`:
+      1,307–1,313 ms to 619–681 ms. Key, name, phone, address and comment:
+      4,270–4,688 ms to 1,794–2,021 ms, and peak working memory from 9.12
+      GiB to 6.46–7.03 GiB. Key and `c_mktsegment`: 559–609 ms to 494–515
+      ms. Key and `c_nationkey`: 411–444 ms to 390–438 ms.
+    - `orders JOIN lineitem` (60M rows, 15M groups), key and `o_comment`:
+      2,234–2,369 ms to 1,350–1,404 ms.
+    - `customer JOIN nation` grouped by the nation's key and name (25
+      groups): 9–12 ms to 6–8 ms.
+    - Plans the rules leave alone did not move: `orders` grouped by its own
+      key with one to three more columns (one row per group) took 741–789 ms
+      and 738–771 ms, 840–898 ms and 832–887 ms, 936–1,007 ms and 956–1,024
+      ms, 417–445 ms and 410–450 ms; key and `c_acctbal` 456–474 ms and
+      448–471 ms.
+  Adverse result and limitations:
+    - **One shape is slower when carried.** `orders JOIN lineitem` grouped by
+      `o_orderkey, o_orderdate, o_orderpriority, o_clerk` went from
+      1,006–1,028 ms to 1,439–1,487 ms, its `GROUP BY` from 6.2–6.9 s to
+      11.2–11.5 s of CPU and its peak from 2.49–2.61 GiB to 4.06–4.14 GiB.
+      The four-key plan runs on a path for input sorted by an integer first
+      key that appends groups without a hash table, and its two strings have
+      few distinct values, so interning them is cheap. Carried, each column
+      costs an accumulator per group in every context and again after the
+      merge. The planner cannot tell this case from the `o_comment` one: it
+      has no distinct-value estimate for strings.
+    - The cost of a carried column is per group and per context. A design
+      that stores carried values as key columns, written once when a group
+      is created, would remove the accumulators; it is not built.
+    - Before the change that shares `ANY_VALUE` strings, the same rewrite was
+      10% slower on key and `c_mktsegment`, and that shape used half as much
+      memory again.
+    - Carrying decimals too left Q10 within noise (196–212 ms against
+      201–220 ms) and raised peak memory on key and `c_acctbal` from 1.41 GiB
+      to 2.0–2.2 GiB.
+    - Keys do not pass through outer, semi or anti joins, derived tables,
+      views or CTEs: those relations start with none. The other gaps that
+      need key knowledge (Q10's late fetch of customer columns, Q17, Q18,
+      Q21) are not addressed.
+    - Two fixed-width keys cost more per row than four keys that include
+      strings on this sorted input (144 ns against 117 ns of `GROUP BY` CPU
+      per row), and an integer with a string more still (178–224 ns). This is the engine's
+      own path selection, not the planner's, and is not investigated here.
+    - Measured on Linux x86-64 only, on a host whose unchanged plans moved by
+      up to 6% between modes.
+- **`GROUP BY` runs below a join that only looks a table up:** with a declared
+  key the planner knew that Q10's customer columns cannot split a group, but
+  it still joined the customer and nation to every row and carried six
+  columns through the grouping. When each grouped row meets at most one row
+  of a table, by a key of that table, and the aggregates read nothing from
+  it, the planner now groups first, by the columns the lookup is by, and
+  joins the table to the groups. The `GROUP BY` keys must fix those columns,
+  so each group finds one row or none. It repeats this from the top join
+  down, so Q10 groups `lineitem` and `orders` by `o_custkey` and then joins
+  `customer` and `nation`, which is the shape of the hand-written plan. Two
+  cost rules narrow it: a looked-up table that a filter has cut down stays
+  below the grouping, where it leaves fewer rows to group (done by hand, that
+  rewrite took 204–208 ms against 100–104 ms as written), and nothing moves
+  when each group is one row. A floating-point or nested key from the
+  looked-up table also keeps the join below, because the column would come
+  out as stored where grouping folds -0.0 into 0.0. Measured on a shared
+  128-CPU host (SF 10, 16 threads under a CPU quota, load averages of 4 to
+  16, `9478526` against this change with the TPC-H keys declared in both,
+  three alternating rounds of best-of-3):
+
+  | Query | Before | After | Peak before | Peak after |
+  | --- | --- | --- | --- | --- |
+  | TPC-H Q10 (hand-written 132–145 ms) | 201–209 ms | 132–136 ms | 0.43–0.45 GiB | 0.23 GiB |
+  | `lineitem` and `orders` by order key, date, priority, clerk (60M rows, 15M groups) | 1,400–1,446 ms | 710–735 ms | 4.21–4.45 GiB | 3.27–3.41 GiB |
+  | `orders` and `customer` by key, name, address, phone, comment (15M rows, 1M groups) | 1,778–1,794 ms | 281–303 ms | 6.56–6.81 GiB | 1.26 GiB |
+  | `orders` and `customer` by key, name | 663–691 ms | 250–265 ms | 2.39–2.44 GiB | 1.26 GiB |
+  | `lineitem` and `part` by key, name, type (60M rows, 2M groups) | 3,009–3,098 ms | 913–931 ms | 6.25–6.41 GiB | 2.88–2.89 GiB |
+  | `orders` and `customer` by customer, order date, name (about one row a group) | 1,474–1,548 ms | 766–851 ms | 5.05–5.20 GiB | 2.93–3.14 GiB |
+  | one day of `orders` and `customer` by key, name, address | 34–37 ms | 31–37 ms | 0.09 GiB | 0.08–0.09 GiB |
+  | `customer` filtered to one segment (not moved) | 101–107 ms | 100–102 ms | 0.36 GiB | 0.36–0.39 GiB |
+
+  The second row is the shape that the declared-key change made 43% slower;
+  it is now faster than that change measured it with no key declared
+  (1,006–1,028 ms). All 22
+  TPC-H queries return the same answers and took 2,571–2,615 ms before and
+  2,491–2,577 ms after through SQL (2,260 ms hand-written in one round); only
+  Q10 moved beyond the host's noise. Limitations:
+    - The planner tells a filtered table by the row estimate of that input
+      alone. It cannot use the estimate of the join's output, which takes a
+      column's range for its count of distinct values and puts `lineitem`
+      joined to `orders` at 15M rows. A table with no filter whose key few
+      rows refer to is therefore still looked up after the grouping; that
+      groups rows the join would have dropped.
+    - Rows with no match in the looked-up table are aggregated before the
+      join drops their group, so an error in one of them now fails the
+      query: `sum(10 % amount)` with a zero amount, a cast that fails, a
+      decimal product past 38 digits, or a decimal sum that overflows. The
+      planner does not test for this. A `WHERE` clause on one table of a
+      join is already evaluated below the join and fails the same way
+      without a declared key, and a rule that held back every aggregate
+      that can fail on paper would hold back every decimal sum, Q10's among
+      them. Declared foreign keys would let the planner prove that every
+      row has a match.
+    - Only the joins at the top of the join tree move, one table at a time.
+      `lineitem`, `supplier` and `nation` grouped by the nation's key and
+      name is unchanged (327–335 ms both ways): the planner joins `supplier`
+      to `nation` first, and that pair is looked up by a supplier key the
+      `GROUP BY` does not fix.
+    - A join with a condition beyond its key equalities, an outer join, an
+      aggregate that reads the looked-up table and a `GROUP BY` key that is
+      an expression all keep the join below the grouping.
+    - Q10 still fetches every customer column for every group before its
+      `LIMIT 20`; the hand-written plan fetches them for the 20 it keeps.
+      Q17 (160 ms against 98 ms), Q21 (271 ms against 191 ms) and Q18 (96 ms
+      against 75 ms) are the largest remaining gaps and are not addressed.
+    - Measured on Linux x86-64 only.
+- **A correlated aggregate over the outer query's own rows reads the table
+  once:** Q17 keeps the lines of a few parts whose quantity is below a
+  fraction of that part's average. The planner cut the subquery down to the
+  part keys the outer join produced, so the second scan of `lineitem` could
+  not start until the first had finished: the two ran one after the other.
+  But for a part the outer query keeps, the lines the subquery averages are
+  the outer query's own lines of that part. The planner now groups the outer
+  rows for the subquery and does not read the table again. It does so when
+  the subquery reads one whole table with nothing but equality correlations,
+  the outer relation is one whole read of that table joined by plain column
+  equalities to an input with a key no two rows share on those columns (the
+  record the grouping rule above keeps), each correlation compares the
+  subquery's column with the outer query's copy of it, and the correlation
+  columns are exactly the join's columns. Each row of the table is then in
+  the outer relation once or not at all, rows that agree on the correlation
+  columns are all in it or all out, and none of those columns is null in an
+  outer row. A correlation on one more column is left alone: that column
+  can be null in an outer row, which matches nothing, and grouping the outer
+  rows would aggregate a row the subquery never reads. It applies only where the planner already cut the subquery down
+  to the outer keys, that is, when the outer relation is estimated smaller
+  than the subquery's groups. Measured on a shared 128-CPU host (SF 10, 16
+  threads under a CPU quota, load averages of 13 to 21, the change above
+  against this one with the TPC-H keys declared in both, three alternating
+  rounds of best-of-3):
+
+  | Query | Before | After | Hand-written |
+  | --- | --- | --- | --- |
+  | TPC-H Q17 | 158–184 ms | 108–117 ms | 98 ms |
+  | orders above their customer's average, one nation and segment | 62–63 ms | 41–46 ms | |
+  | lines above their order's average quantity, one order date | 155–157 ms | 119–125 ms | |
+  | the dearest line of each part of one size and container | 215–225 ms | 136–154 ms | |
+
+  The answers are the same, and each query reads two tables where it read
+  three. All 22 TPC-H queries took 2,478–2,580 ms before and 2,420–2,463 ms
+  after through SQL (2,257 ms hand-written in one round); only Q17's plan
+  changed. Limitations:
+    - It needs the declared key: without one a line could meet two parts,
+      and the outer rows would hold it twice.
+    - The table must be the direct input of the join. A table reached
+      through a second join, a view, a subquery in `FROM` or a CTE is read
+      again as before.
+    - A filter on the table in either query turns it off, even the same
+      filter in both.
+    - Of two such subqueries in one query, only the first is answered this
+      way: the second sees the first one's result joined on.
+    - The 10 ms left to the hand-written Q17 is not diagnosed.
+    - A one-scan form of Q17 with a window function was tried by hand and is
+      no faster than the plan as written (159–160 ms), because a full sort
+      costs about 600 ns a row (#174).
+    - Measured on Linux x86-64 only.
+- **A full sort no longer compares rows pairwise (#174):** the sort kept an
+  index of `(batch, row)` pairs and ordered it with a comparison sort on one
+  thread. Every comparison found both rows' batches and columns, tested
+  validity, switched on the type and widened the value to 128 bits, at about
+  600 ns a row. The sort now copies an order-preserving 8-byte word of each
+  row's first key next to its index and orders the words with a stable radix
+  sort over the bytes that differ. Rows with equal words form a run, and a
+  run is ordered the same way on the next word of a long value or on the
+  next key, so only rows that tie are looked at again. A word holds a null
+  flag for a column with a validity buffer, then the value; a string takes
+  one word for every seven bytes. Each pass is stable and the rows start in
+  source order, so ties keep it. A run is ordered as soon as it is found, and
+  only the rest of the range it came from waits, so the working memory is the
+  index and one scratch copy however many rows tie. A step still visits a
+  bounded number of rows or batches (65,536) before it yields: looking the
+  batches over, and putting them in source order when they arrived out of
+  it, count against the same bound. Writing the sorted rows out was the larger
+  cost once the ordering was fast, at about 40 ns a value: it looked up the
+  batch and column for every value. It now finds each batch's column once
+  and copies values of one constant width. Measured on a shared 128-CPU host
+  (one million rows of `orders` in memory, four columns carried, 16 threads
+  under a CPU quota, load averages of 9 to 16, three alternating rounds of
+  best-of-3, DuckDB 2.0.1 on 16 threads in one round):
+
+  | `ORDER BY` | Before | After | DuckDB |
+  | --- | --- | --- | --- |
+  | `o_custkey` | 604–635 ms | 85–96 ms | 22 ms |
+  | `o_orderdate, o_custkey` | 731–771 ms | 115–119 ms | 22 ms |
+  | `o_totalprice DESC` | 692–732 ms | 92–104 ms | 23 ms |
+  | `o_custkey, o_orderdate DESC` | 639–682 ms | 102–107 ms | 22 ms |
+  | `o_orderpriority, o_totalprice` | 1,180–1,244 ms | 181–203 ms | 69 ms |
+  | `o_clerk` | 931–1,008 ms | 205–224 ms | 66 ms |
+  | `o_comment` | 1,249–1,358 ms | 301–306 ms | 69 ms |
+  | `avg(...) OVER (PARTITION BY o_custkey)` | 707–739 ms | 214–226 ms | 52 ms |
+  | `o_custkey LIMIT 100` | 8–10 ms | 8–9 ms | 2 ms |
+
+  Peak working memory is the same (50–73 MiB). The same rows sorted within
+  a 64 MiB query budget spill 91 MiB either way and take about half as long
+  (one round, best of three): by `o_clerk` 1,223 ms before and 662 ms after,
+  by `o_comment` 1,503 ms and 750 ms, by `o_totalprice` 1,163 ms and 575 ms.
+  The spilled sort's special case for a single string key is gone; the new
+  ordering covers it. All 22 TPC-H queries are unchanged (2,430–2,452 ms
+  before, 2,449–2,459 ms after); none sorts more than a few rows.
+  Limitations:
+    - The sort still runs on one thread. DuckDB is 3 to 5 times faster on
+      these with 16.
+    - Of the 85–96 ms for one integer key, about 30 ms orders the rows and
+      about 18 ms builds the index as batches arrive, one entry at a time
+      (both timed in one run). The rest, about 40 ms, is writing the rows
+      out.
+    - A string key costs a pass over its rows for every seven bytes they
+      share, and each pass reads the strings again.
+    - The window query spends 64–69 ms in its sort now; the rest is in the
+      window operator and is not diagnosed.
+    - A join that feeds a sort still delivers its batches in source order,
+      and many small batches still cost more than one large one: sorting
+      61K rows out of a selective join takes 136 ms where the rows alone
+      take 89 ms (it was 165 ms).
+    - Two or more keys with at most 254 values each keep the counting sort
+      they already had. Sorts with a small `LIMIT` and merges of spilled
+      runs are unchanged.
+    - Measured on Linux x86-64 only.
+- **String group keys are stored in blocks and found through a flat table
+  (#148):** the note above on keeping a key's hash ends with the string
+  pool's `Intern` still taking the same share of CPU, as cache misses on the
+  nodes of a `std::unordered_map`. Counters around the merge of
+  `GROUP BY c_name` (1.5M groups) put 83% of the merge loop there, about
+  430 ns a string. Each distinct string was a map node holding a
+  `std::pmr::string`: two allocations through the query budget, and a bucket,
+  a node and the string's bytes to load for every lookup. The pool now copies
+  the bytes of each string into blocks that never move (1 KiB doubling to
+  1 MiB, a longer string in a block of its own), keeps a pointer, length and
+  hash for each in one vector, and finds strings through an open-addressing
+  table of IDs. An appended string is stored without a slot, as before, so a
+  later lookup does not find it. Measured on a shared 128-CPU host (SF 10,
+  16 threads under a CPU quota, `a4cfff8` against this change, three
+  alternating rounds of best-of-3, load averages of 16 to 18):
+
+  | `GROUP BY` | Groups | Before | After | Peak before | Peak after |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | `customer` by `c_name` | 1,500,000 | 86–97 ms | 55–59 ms | 530–534 MiB | 333–334 MiB |
+  | `customer` by `c_phone` | 1,499,963 | 78–82 ms | 53–58 ms | 420–429 MiB | 316–317 MiB |
+  | `customer` by `c_comment` | 1,496,636 | 132–138 ms | 80–84 ms | 690–695 MiB | 487–488 MiB |
+  | `customer` by `c_custkey, c_name, c_phone, c_address, c_comment` | 1,500,000 | 495–562 ms | 221–256 ms | 1,932–1,942 MiB | 1,096–1,148 MiB |
+  | `customer` by `substr(c_phone, 1, 6)` | 22,500 | 26–27 ms | 21–22 ms | 96–97 MiB | 78–79 MiB |
+  | `customer JOIN orders` by `c_custkey` and five customer columns | 999,982 | 3,968–4,190 ms | 2,465–2,537 ms | 8.9 GiB | 5.2 GiB |
+  | `customer JOIN orders` by `c_custkey, c_name, c_phone` | 999,982 | 1,899–2,102 ms | 1,220–1,403 ms | 4.0–4.1 GiB | 2.5 GiB |
+  | `customer JOIN orders` by `c_name` | 999,982 | 1,013–1,139 ms | 570–766 ms | 2.2–2.3 GiB | 1.5 GiB |
+  | `orders` by `o_clerk` | 10,000 | 67–69 ms | 47–53 ms | 45 MiB | 40 MiB |
+  | `part` by `p_name, p_brand` | 1,999,991 | 140–143 ms | 85–95 ms | 773–785 MiB | 550–563 MiB |
+
+  The `GROUP BY` of the first joined query fell from 46.0–47.5 s to
+  24.9–25.5 s of CPU. Queries the change should leave alone did not move
+  beyond noise: `customer` by `c_mktsegment` (5 groups) 6 ms both ways,
+  `orders` by `o_custkey, o_orderpriority` (4.6M groups, five strings)
+  440–501 ms before and 448–543 ms after, `orders` by `o_custkey,
+  o_orderdate` 507–603 ms and 507–589 ms, the 22 SQL queries 2,626–2,801 ms
+  and 2,572–2,874 ms, and the hand-written plans 2,273–2,472 ms and
+  2,261–2,292 ms (two rounds, load averages of 26 to 41).
+  Limitations:
+    - Interning is still 70% of the merge loop for one string key, now about
+      190 ns a string: the source's entry, its bytes and the destination's
+      slot are each a cache miss. Looking a batch of strings up together
+      should hide most of that and is not done.
+    - A single string key is still looked up twice, in the pool and then in
+      the group table by its ID.
+    - A pool with one short string now takes a 1 KiB block where it took one
+      small allocation.
+    - Measured on Linux x86-64 only.
 - **Remaining SQL gaps at SF 10 (`ccfb050`, load averages of 25 to 28, best
   of two best-of-3 rounds, SQL against hand-written):** all 22 queries take
   1,885 ms through SQL and 1,616 ms hand-written; before the outer-join and
@@ -639,8 +1039,42 @@ Still open at 64 cores:
   Q1 was 14% slower at 8 threads (2,077 to 2,425 ms) and 8% slower at 32 (663
   to 720 ms), because a CPU thread now waits while Vortex reads. Hiding that
   wait needs Quixote-owned reads through the C interface. Screen only: no
-  seven-block series and no Apple Silicon run. Vortex Q1 is still about 6x
-  slower than Parquet (478 vs 80 ms at 32 threads); not yet profiled.
+  seven-block series and no Apple Silicon run. Vortex Q1 was still about 6x
+  slower than Parquet (478 vs 80 ms at 32 threads); see the next entry.
+- Decode costs (`feature/vortex-decode-speed`): a profile of Q1 on one thread
+  showed three costs Parquet does not pay. Vortex 0.93 exports every decimal of
+  up to 38 digits as `Decimal128`, so Q1's arithmetic and sums ran on 128-bit
+  paths; the scan now keeps a decimal of at most 18 digits in eight bytes. The
+  scan returned every row with a selection, which keeps grouped decimal sums
+  off their dense path; it now gathers the passing rows, as the Parquet scan
+  does. Converting string views appended one value at a time; views without a
+  dictionary now convert in one direct pass, which helps any Arrow import of
+  views. Measured on the busy shared development host, not the quiet one: SF 10,
+  one I/O worker, three alternating rounds of main, candidate and candidate
+  without the decimal change, medians of round medians. One thread:
+  `sum(l_extendedprice)` 1,190 to 329 ms, Q1 15,494 to 6,947 ms, Q6 3,711 to
+  2,386 ms, Q12 3,895 to 3,140 ms, `l_comment LIKE` unchanged. Eight threads:
+  Q1 1,721 to 758 ms, Q6 343 to 219 ms, Q12 709 to 545 ms, `LIKE` 761 to
+  649 ms, `sum` unchanged (56 to 59 ms). Without the decimal change, Q1 was
+  about 13% slower than the candidate and the plain sum kept its old time.
+  Every query returned the same result in every stage. Vortex is still slower
+  than Parquet here (Q1 758 vs 255 ms at 8 threads): the scan copies each batch
+  once into the budget and again when compacting, and Vortex expands
+  dictionary strings into views before export. Screen only: no seven-block
+  series, no quiet-host or Apple Silicon run.
+- One copy (`feature/vortex-single-copy`): a filtered scan now evaluates its
+  filters on Vortex's buffers in place and copies only the passing output rows
+  into the budget, narrowing small decimals during that gather. Small decimal
+  filter columns are narrowed first, per slice. The held Vortex batch is
+  charged to the budget by its buffer sizes until released. Busy shared host,
+  SF 10, one I/O worker, four alternating rounds of main and the candidate,
+  medians of round medians. One thread: Q1 7,123 to 2,199 ms, Q6 2,654 to
+  480 ms, Q12 2,840 to 2,304 ms, `LIKE` 6,841 to 3,806 ms, `sum` 313 to
+  281 ms. Eight threads: Q1 659 to 636 ms, Q6 195 to 143 ms, Q12 566 to
+  391 ms, `LIKE` 633 to 571 ms, `sum` 83 to 55 ms. Same results in every run.
+  Eight-thread Q1 still uses about twice the CPU time of one thread (4.4 s
+  against 2.2 s), so its remaining gap to Parquet (255 ms) is not the copy;
+  not yet profiled. Screen only, as above.
 
 ## Windows
 

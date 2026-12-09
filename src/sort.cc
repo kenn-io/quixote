@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <tuple>
@@ -236,10 +238,9 @@ struct ExternalSort {
     bool eof = false;
     std::optional<Batch> head;
   };
-  explicit ExternalSort(std::pmr::memory_resource* resource) : runs(resource), text_keys(resource) {}
+  explicit ExternalSort(std::pmr::memory_resource* resource) : runs(resource) {}
   Schema spill_schema;
   std::pmr::vector<Run> runs;
-  std::pmr::vector<StringColumnView> text_keys;
   std::optional<SpillFile> destination;
   std::optional<Batch> remainder;
   uint64_t remainder_ordinal = 0;
@@ -317,6 +318,8 @@ class SortState {
       if (unordered_input_) external_->spill_schema.fields.push_back({"__sort_ordinal", Type::UInt64, false});
     }
     if (!heap_ && SortRanks::Supports(*plan_)) ranks_.emplace(resource_.get(), *plan_);
+    for (const auto& key : plan_->order)
+      order_keys_.push_back({key.column, plan_->schema.fields[key.column].type, key.descending, key.nulls_first});
   }
 
   InvokeResult Invoke(QueryState& query) {
@@ -437,25 +440,17 @@ class SortState {
           --heap_size_;
         }
         sorted_ = heap_size_ == 0;
-      } else if (external_ && !external_->text_keys.empty()) {
-        const auto& key = plan_->order.front();
-        size_t comparisons = 0;
-        sorted_ = order_.Step([&](SortRow left, SortRow right) {
-          if (++comparisons % 4096 == 0 && query.IsTerminal())
-            throw EngineError(ErrorCode::Cancelled, "sort cancelled");
-          const auto a = external_->text_keys[left.batch].Get(left.row);
-          const auto b = external_->text_keys[right.batch].Get(right.row);
-          if (a.has_value() != b.has_value()) return key.nulls_first ? !a : !b;
-          if (a) {
-            const auto cmp = a->compare(*b);
-            if (cmp) return key.descending ? cmp > 0 : cmp < 0;
-          }
-          return std::tie(batch_numbers_[left.batch], left.row) < std::tie(batch_numbers_[right.batch], right.row);
-        });
       } else if (ranks_) {
         sorted_ = ranks_->Step(order_.rows);
         if (sorted_) ranks_.reset();
+      } else if (keys_ || (!compared_ && KeyOrder::Supports(order_keys_))) {
+        if (!keys_) keys_.emplace(resource_.get(), order_keys_, batches_, batch_numbers_);
+        const auto status = keys_->Step(order_.rows);
+        if (status != KeyOrder::Status::Working) keys_.reset();
+        sorted_ = status == KeyOrder::Status::Sorted;
+        compared_ = status == KeyOrder::Status::TooLarge;
       } else {
+        compared_ = true;
         std::size_t comparisons = 0;
         sorted_ = order_.Step([&](const SortRow& left, const SortRow& right) {
           if (++comparisons % 4096 == 0 && query.IsTerminal())
@@ -540,13 +535,6 @@ class SortState {
   void BeginRun() {
     FinishIndex();
     external_->flush = true;
-    if (!heap_ && plan_->order.size() == 1) {
-      const auto col = plan_->order[0].column;
-      if (plan_->schema.fields[col].type.has_byte_offsets()) {
-        external_->text_keys.reserve(batches_.size());
-        for (const auto& batch : batches_) external_->text_keys.emplace_back(Columns(batch)[col]);
-      }
-    }
   }
 
   void MaybeFlush() {
@@ -602,8 +590,8 @@ class SortState {
     ext.runs.push_back({std::move(*ext.destination), 0, {}});
     ext.destination.reset();
     ext.flush = false;
-    ext.text_keys.clear();
     order_ = RowOrder(resource_.get());
+    compared_ = false;
     std::pmr::vector<Batch>(resource_.get()).swap(batches_);
     std::pmr::vector<uint64_t>(resource_.get()).swap(batch_numbers_);
     ext.run_position = 0;
@@ -855,6 +843,11 @@ class SortState {
   RowOrder order_;
   std::shared_ptr<ExternalSort> external_;
   std::optional<SortRanks> ranks_;
+  // The keys for `keys_`, which orders the rows unless a key's type or a batch's
+  // size is beyond it. `compared_` says this run fell back to comparing rows.
+  std::vector<KeyOrder::Key> order_keys_;
+  std::optional<KeyOrder> keys_;
+  bool compared_ = false;
   std::pmr::vector<uint64_t> batch_numbers_;
   std::pmr::vector<Batch> buffered_;
   std::pmr::vector<uint64_t> buffered_ordinals_;
@@ -1549,6 +1542,403 @@ class ParallelTopKState {
 };
 }  // namespace
 
+namespace {
+// Runs this short are ordered by insertion on their words; a radix pass costs 256 counters.
+constexpr std::size_t kInsertionRows = 64;
+constexpr uint64_t kSignBit = uint64_t{1} << 63;
+// The low byte of a string's word when the string goes on past the word's seven bytes.
+constexpr uint64_t kTextContinues = 8;
+
+// NaN is the largest value and equals itself; -0.0 equals 0.0 (see FloatCompare).
+uint64_t FloatWord(double value) {
+  if (std::isnan(value)) return UINT64_MAX;
+  if (value == 0) return kSignBit;
+  const auto bits = std::bit_cast<uint64_t>(value);
+  return bits & kSignBit ? ~bits : bits | kSignBit;
+}
+}  // namespace
+
+bool KeyOrder::Supports(std::span<const Key> keys) {
+  return !keys.empty() && std::ranges::all_of(keys, [](const Key& key) {
+    switch (key.type.id()) {
+      case TypeId::Boolean: case TypeId::Int8: case TypeId::Int16: case TypeId::Int32: case TypeId::Int64:
+      case TypeId::UInt8: case TypeId::UInt16: case TypeId::UInt32: case TypeId::UInt64:
+      case TypeId::kTime32: case TypeId::Date32: case TypeId::kDate64: case TypeId::Timestamp:
+      case TypeId::kTime64: case TypeId::Decimal128: case TypeId::Float32: case TypeId::Float64:
+        return true;
+      default:
+        return key.type.has_byte_offsets();
+    }
+  });
+}
+
+KeyOrder::KeyOrder(std::pmr::memory_resource* resource, std::span<const Key> keys, std::span<const Batch> batches,
+                   std::span<const uint64_t> batch_numbers, std::size_t quantum)
+    : resource_(resource), keys_(resource), batches_(batches), batch_numbers_(batch_numbers), unfinished_(resource),
+      quantum_(std::max<std::size_t>(quantum, 1)) {
+  keys_.reserve(keys.size());
+  for (const auto& key : keys) {
+    // A decimal is one signed word until a batch stores it sixteen bytes wide.
+    Kind kind = Kind::Signed;
+    if (key.type.has_byte_offsets()) kind = Kind::Text;
+    else if (key.type == Type::Float32) kind = Kind::Float32;
+    else if (key.type == Type::Float64) kind = Kind::Float64;
+    else if (key.type == Type::UInt64) kind = Kind::Unsigned;
+    keys_.push_back({key, kind, false});
+  }
+}
+
+KeyOrder::~KeyOrder() {
+  std::pmr::polymorphic_allocator<Entry> allocator(resource_);
+  if (entries_) allocator.deallocate(entries_, count_);
+  if (scratch_) allocator.deallocate(scratch_, count_);
+  if (batch_order_) allocator.deallocate(batch_order_, batches_.size());
+  if (batch_scratch_) allocator.deallocate(batch_scratch_, batches_.size());
+}
+
+uint64_t KeyOrder::Word(const Entry& entry, uint32_t index, uint32_t part) const {
+  const auto& [key, kind, has_nulls] = keys_[index];
+  const auto& column = Columns(batches_[entry.batch])[key.column];
+  if (has_nulls) {
+    // Nulls first: a null is 0 and a value 1. Nulls last: the other way round.
+    if (part == 0) return Valid(column, entry.row) == key.nulls_first;
+    --part;
+  }
+  uint64_t word = 0;
+  switch (kind) {
+    case Kind::Signed: word = uint64_t(int64_t(Value(key.type, column, entry.row))) ^ kSignBit; break;
+    case Kind::Unsigned: word = Load<uint64_t>(column, entry.row); break;
+    case Kind::Float32: word = FloatWord(Load<float>(column, entry.row)); break;
+    case Kind::Float64: word = FloatWord(Load<double>(column, entry.row)); break;
+    case Kind::WideDecimal: {
+      const auto value = Value(key.type, column, entry.row);
+      word = part == 0 ? uint64_t(value >> 64) ^ kSignBit : uint64_t(value);
+      break;
+    }
+    case Kind::Text: {
+      const auto text = *StringAt(column, entry.row);
+      const auto left = text.size() - std::size_t{part} * 7;
+      const auto take = std::min<std::size_t>(left, 7);
+      const auto* bytes = reinterpret_cast<const uint8_t*>(text.data()) + std::size_t{part} * 7;
+      for (std::size_t i = 0; i < take; ++i) word |= uint64_t{bytes[i]} << (56 - 8 * i);
+      word |= left > 7 ? kTextContinues : take;
+      break;
+    }
+  }
+  return key.descending ? ~word : word;
+}
+
+// Moves to what orders the rows that share `word` at (key, part). False when they tie on every key.
+bool KeyOrder::Advance(uint32_t& index, uint32_t& part, uint64_t word) const {
+  const auto& [key, kind, has_nulls] = keys_[index];
+  bool more = false;
+  if (has_nulls && part == 0) {
+    more = word == uint64_t{key.nulls_first};  // values go on to their value; nulls tie on this key
+  } else {
+    const auto value = key.descending ? ~word : word;
+    more = (kind == Kind::WideDecimal && part == uint32_t{has_nulls}) ||
+           (kind == Kind::Text && (value & 0xFF) == kTextContinues);
+  }
+  if (more) {
+    ++part;
+    return true;
+  }
+  ++index;
+  part = 0;
+  return index < keys_.size();
+}
+
+void KeyOrder::Begin(const Range& range) {
+  range_ = range;
+  position_ = range.begin;
+  differing_ = 0;
+  phase_ = range.end - range.begin <= kInsertionRows ? Phase::Small : Phase::Fill;
+}
+
+void KeyOrder::SortSmall() {
+  auto* first = entries_ + range_.begin;
+  auto* last = entries_ + range_.end;
+  for (auto* entry = first; entry != last; ++entry) entry->word = Word(*entry, range_.key, range_.part);
+  for (auto* entry = first + 1; entry != last; ++entry) {
+    const auto moved = *entry;
+    auto* slot = entry;
+    for (; slot != first && moved.word < slot[-1].word; --slot) *slot = slot[-1];
+    *slot = moved;
+  }
+}
+
+// Chooses the bytes that differ within the range, lowest first. An odd count
+// takes one more pass on a byte that does not, so the rows end where they began.
+void KeyOrder::BeginPass() {
+  pass_count_ = 0;
+  uint8_t same = 8;
+  for (uint8_t byte = 0; byte < 8; ++byte) {
+    if ((differing_ >> (8 * byte)) & 0xFF) passes_[pass_count_++] = byte;
+    else same = byte;
+  }
+  if (pass_count_ % 2) passes_[pass_count_++] = same;
+  pass_ = 0;
+  in_scratch_ = false;
+  position_ = range_.begin;
+  offsets_.fill(0);
+}
+
+// The two arrays the radix passes move entries between: the batches' while
+// those are put in source order, then the rows'.
+KeyOrder::Entry* KeyOrder::Side(bool scratch) const {
+  if (ordering_batches_) return scratch ? batch_scratch_ : batch_order_;
+  return scratch ? scratch_ : entries_;
+}
+
+KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& rows) {
+  std::pmr::polymorphic_allocator<Entry> allocator(resource_);
+  auto budget = quantum_;
+  // Visits up to the budget of rows from `position_`, and returns where it stopped.
+  const auto stop = [&](std::size_t end) {
+    const auto to = position_ + std::min(budget, end - position_);
+    budget -= to - position_;
+    return to;
+  };
+  while (budget) {
+    switch (phase_) {
+      case Phase::Inspect: {
+        if (batches_.size() > UINT32_MAX) return Status::TooLarge;
+        for (; budget && position_ < batches_.size(); ++position_) {
+          const auto& batch = batches_[position_];
+          if (batch.num_rows() > UINT32_MAX) return Status::TooLarge;
+          in_order_ &= !position_ || batch_numbers_[position_ - 1] <= batch_numbers_[position_];
+          count_ += batch.num_rows();
+          for (auto& [key, kind, has_nulls] : keys_) {
+            const auto& column = Columns(batch)[key.column];
+            has_nulls |= column.validity.size() != 0;
+            if (key.type.id() == TypeId::Decimal128 && column.value_width != 4 && column.value_width != 8)
+              kind = Kind::WideDecimal;
+          }
+          budget -= std::min(budget, keys_.size());
+        }
+        if (position_ < batches_.size()) break;
+        if (rows.size() != count_) throw EngineError(ErrorCode::Internal, "sort index does not match its batches");
+        std::pmr::vector<SortRow>(rows.get_allocator()).swap(rows);
+        if (!count_) {
+          phase_ = Phase::Done;
+          return Status::Sorted;
+        }
+        position_ = 0;
+        if (in_order_) {
+          entries_ = allocator.allocate(count_);
+          phase_ = Phase::Build;
+        } else {
+          batch_order_ = allocator.allocate(batches_.size());
+          phase_ = Phase::Number;
+        }
+        break;
+      }
+      case Phase::Number: {
+        for (const auto to = stop(batches_.size()); position_ < to; ++position_) {
+          batch_order_[position_] = {batch_numbers_[position_], uint32_t(position_), 0};
+          differing_ |= batch_numbers_[position_] ^ batch_numbers_[0];
+        }
+        if (position_ < batches_.size()) break;
+        batch_scratch_ = allocator.allocate(batches_.size());
+        ordering_batches_ = true;
+        range_ = {0, batches_.size(), 0, 0};
+        BeginPass();
+        phase_ = Phase::Count;
+        break;
+      }
+      case Phase::Build: {
+        while (budget && build_batch_ < batches_.size()) {
+          const auto batch = batch_order_ ? batch_order_[build_batch_].batch : uint32_t(build_batch_);
+          const auto batch_rows = batches_[batch].num_rows();
+          const auto take = std::min<uint64_t>(budget, batch_rows - run_begin_);
+          for (uint64_t i = 0; i < take; ++i)
+            entries_[position_ + i] = {0, batch, uint32_t(run_begin_ + i)};
+          position_ += take;
+          run_begin_ += take;
+          budget -= take;
+          if (run_begin_ == batch_rows) {
+            ++build_batch_;
+            run_begin_ = 0;
+            budget -= std::min<std::size_t>(budget, 1);
+          }
+        }
+        if (build_batch_ == batches_.size()) {
+          if (batch_order_) allocator.deallocate(std::exchange(batch_order_, nullptr), batches_.size());
+          Begin({0, count_, 0, 0});
+        }
+        break;
+      }
+      case Phase::Next:
+        if (unfinished_.empty()) {
+          if (scratch_) allocator.deallocate(std::exchange(scratch_, nullptr), count_);
+          rows.reserve(count_);
+          position_ = 0;
+          phase_ = Phase::Emit;
+          break;
+        }
+        range_ = unfinished_.back();
+        unfinished_.pop_back();
+        position_ = run_begin_ = range_.begin;
+        phase_ = Phase::Runs;
+        break;
+      case Phase::Small:
+        budget -= std::min(budget, range_.end - range_.begin);
+        SortSmall();
+        run_begin_ = range_.begin;
+        phase_ = Phase::Runs;
+        break;
+      case Phase::Fill: {
+        if (position_ == range_.begin) first_word_ = Word(entries_[position_], range_.key, range_.part);
+        for (const auto to = stop(range_.end); position_ < to; ++position_) {
+          auto& entry = entries_[position_];
+          entry.word = Word(entry, range_.key, range_.part);
+          differing_ |= entry.word ^ first_word_;
+        }
+        if (position_ < range_.end) break;
+        run_begin_ = range_.begin;
+        if (!differing_) {
+          phase_ = Phase::Runs;  // the whole range is one run
+          break;
+        }
+        if (!scratch_) scratch_ = allocator.allocate(count_);
+        BeginPass();
+        phase_ = Phase::Count;
+        break;
+      }
+      case Phase::Count: {
+        const auto* source = Side(in_scratch_);
+        const auto shift = 8 * passes_[pass_];
+        for (const auto to = stop(range_.end); position_ < to; ++position_)
+          ++offsets_[(source[position_].word >> shift) & 0xFF];
+        if (position_ < range_.end) break;
+        auto next = range_.begin;
+        for (auto& offset : offsets_) next += std::exchange(offset, next);
+        position_ = range_.begin;
+        phase_ = Phase::Scatter;
+        break;
+      }
+      case Phase::Scatter: {
+        const auto* source = Side(in_scratch_);
+        auto* target = Side(!in_scratch_);
+        const auto shift = 8 * passes_[pass_];
+        for (const auto to = stop(range_.end); position_ < to; ++position_)
+          target[offsets_[(source[position_].word >> shift) & 0xFF]++] = source[position_];
+        if (position_ < range_.end) break;
+        in_scratch_ = !in_scratch_;
+        position_ = range_.begin;
+        offsets_.fill(0);
+        if (++pass_ < pass_count_) {
+          phase_ = Phase::Count;
+        } else if (ordering_batches_) {
+          ordering_batches_ = false;
+          allocator.deallocate(std::exchange(batch_scratch_, nullptr), batches_.size());
+          entries_ = allocator.allocate(count_);
+          phase_ = Phase::Build;
+        } else {
+          phase_ = Phase::Runs;
+        }
+        break;
+      }
+      case Phase::Runs: {
+        // Rows from `run_begin_` up to `position_` share a word. Scans to the
+        // end of the next run that needs another word to order it.
+        const auto first = position_;
+        const auto to = position_ + std::min(budget, range_.end - position_);
+        Range run{};
+        const auto unordered = [&](std::size_t end) {
+          run = {run_begin_, end, range_.key, range_.part};
+          return end - run_begin_ > 1 && Advance(run.key, run.part, entries_[run_begin_].word);
+        };
+        bool found = false;
+        for (; position_ < to; ++position_) {
+          if (entries_[position_].word == entries_[run_begin_].word) continue;
+          if ((found = unordered(position_))) break;
+          run_begin_ = position_;
+        }
+        budget -= position_ - first;
+        if (found) {
+          // Order the run now and come back for the rows after it, so that
+          // what waits is one range a key word and not one a run.
+          unfinished_.push_back({position_, range_.end, range_.key, range_.part});
+        } else if (position_ < range_.end) {
+          break;  // this step's visits are used up
+        } else if (!unordered(range_.end)) {
+          phase_ = Phase::Next;
+          break;
+        }
+        Begin(run);
+        break;
+      }
+      case Phase::Emit: {
+        for (const auto to = stop(count_); position_ < to; ++position_)
+          rows.push_back({entries_[position_].batch, entries_[position_].row});
+        if (position_ < count_) break;
+        allocator.deallocate(std::exchange(entries_, nullptr), count_);
+        phase_ = Phase::Done;
+        return Status::Sorted;
+      }
+      case Phase::Done:
+        return Status::Sorted;
+    }
+  }
+  return Status::Working;
+}
+
+namespace {
+struct GatherSource {
+  const std::byte* values;
+  const uint8_t* validity;
+  uint64_t offset;
+};
+
+// Copies column `c` of each row into `out`, and sets the row's bit in `valid`
+// when there is one. A null row keeps the zeroes `out` starts with.
+template <std::size_t Width>
+void GatherWidth(std::span<const GatherSource> sources, std::span<const SortRow> rows, bool any_nulls,
+                 std::byte* out, uint8_t* valid) {
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    const auto& source = sources[rows[i].batch];
+    const auto index = source.offset + rows[i].row;
+    if (any_nulls && source.validity && !bits::GetBit(source.validity, index)) continue;
+    if (any_nulls && valid) valid[i / 8] |= uint8_t(1 << (i % 8));
+    std::memcpy(out + i * Width, source.values + index * Width, Width);
+  }
+}
+
+bool GatherFixedWidth(std::pmr::memory_resource* resource, std::span<const Batch> batches,
+                      std::span<const SortRow> rows, std::size_t c, std::size_t width, std::byte* out, uint8_t* valid) {
+  std::pmr::vector<GatherSource> sources(resource);
+  // The table only makes the copy faster. A query without room for it copies row by row.
+  try {
+    sources.reserve(batches.size());
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+    return false;
+  }
+  bool any_nulls = false;
+  for (const auto& batch : batches) {
+    const auto& column = Columns(batch)[c];
+    const auto* validity = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+    any_nulls |= validity != nullptr;
+    sources.push_back({column.values.data(), validity, column.offset});
+  }
+  switch (width) {
+    case 1: GatherWidth<1>(sources, rows, any_nulls, out, valid); break;
+    case 2: GatherWidth<2>(sources, rows, any_nulls, out, valid); break;
+    case 4: GatherWidth<4>(sources, rows, any_nulls, out, valid); break;
+    case 8: GatherWidth<8>(sources, rows, any_nulls, out, valid); break;
+    case 16: GatherWidth<16>(sources, rows, any_nulls, out, valid); break;
+    default: return false;
+  }
+  // With no validity anywhere every row is valid: set the first rows.size() bits.
+  if (!any_nulls && valid) {
+    std::memset(valid, 0xFF, rows.size() / 8);
+    if (rows.size() % 8) valid[rows.size() / 8] = uint8_t((1u << (rows.size() % 8)) - 1);
+  }
+  return true;
+}
+}  // namespace
+
 Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
                       const Schema& schema, std::span<const Batch> batches,
                       std::span<const SortRow> rows) {
@@ -1588,6 +1978,14 @@ Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memo
       std::memset(validity.data(), 0, validity.size());
     }
     auto* valid = validity.data();
+    // Where the output has at least a row for each batch, find each batch's
+    // column once and copy values of one constant width.
+    const bool plain = field.type != Type::Boolean && batches.size() <= count &&
+        std::ranges::none_of(batches, [&](const Batch& batch) { return Columns(batch)[c].value_width != 0; });
+    if (plain && GatherFixedWidth(resource, batches, rows, c, width, out, reinterpret_cast<uint8_t*>(valid))) {
+      columns.push_back({std::move(values).Freeze(), std::move(validity).Freeze()});
+      continue;
+    }
     for (std::size_t i = 0; i < count; ++i) {
       const auto& row = rows[i];
       const auto& source = Columns(batches[row.batch])[c];

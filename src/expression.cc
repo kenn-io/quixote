@@ -1031,6 +1031,23 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     Widen(right, Type::Float64);
   } else Promote(left, right, !arithmetic);
   const bool decimals = left.field.type.id() == TypeId::Decimal128 && right.field.type.id() == TypeId::Decimal128;
+  // A decimal literal compared with a decimal of a larger scale is rescaled
+  // here, once. Left alone, the comparison rescales every row to match them.
+  if (decimals && !arithmetic) {
+    auto rescale = [](Binding& literal, int scale) {
+      const auto& e = *literal.expr;
+      const int delta = scale - e.type.scale();
+      Int128 value = e.decimal;
+      if (e.op != Op::Literal || delta <= 0 || e.type.precision() + delta > 38 ||
+          __builtin_mul_overflow(value, DecimalPower(delta), &value)) return;
+      auto scaled = std::make_shared<BoundExpr>(e);
+      scaled->decimal = value;
+      scaled->type = literal.field.type = Type::Decimal128(e.type.precision() + delta, scale);
+      literal.expr = std::move(scaled);
+    };
+    rescale(left, right.field.type.scale());
+    rescale(right, left.field.type.scale());
+  }
   if (node.op == Op::Modulo && (left.field.type.id() == TypeId::Decimal128 || right.field.type.id() == TypeId::Decimal128))
     throw EngineError(ErrorCode::Type, "modulo requires integer or floating-point operands");
   bool compatible = left.field.type == right.field.type;
@@ -1188,6 +1205,13 @@ auto ColumnRef(size_t index, Type type, bool nullable) {
   return std::make_shared<BoundExpr>(BoundExpr{Op::Column, type, nullable, index});
 }
 
+// A group has at least one row, so its ANY_VALUE of a value that is never
+// null is never null. A reduction without keys still returns a row for no
+// input, and that row is null.
+bool NeverNullInGroup(const BoundExpr& reduction) {
+  return reduction.op == Op::AnyValue && !reduction.left->nullable;
+}
+
 // Bind the scalar result expressions separately from their aggregate leaves.
 // The input projection computes each operand before a sort can rearrange rows.
 BoundPlan BindDistinctAggregates(const BoundPlan& input, const std::vector<Expr>& keys,
@@ -1219,6 +1243,7 @@ BoundPlan BindDistinctAggregates(const BoundPlan& input, const std::vector<Expr>
     if (node.op == Op::CountDistinct) aggregate.op = Op::Count;
     auto binding = Bind(aggregate, input, true);
     auto reduction = std::make_shared<BoundExpr>(*binding.expr);
+    if (!keys.empty() && NeverNullInGroup(*reduction)) reduction->nullable = binding.field.nullable = false;
     if (reduction->left) {
       auto value = reduction->left;
       if (node.op == Op::CountDistinct && value->type.is_nested())
@@ -1305,6 +1330,11 @@ BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
   for (const auto& expression : aggregates) {
     auto binding = Bind(ExprAccess::Get(expression), input, true);
     if (!binding.aggregate) throw EngineError(ErrorCode::Invalid, "grouped values must be reductions");
+    if (NeverNullInGroup(*binding.expr)) {
+      auto value = std::make_shared<BoundExpr>(*binding.expr);
+      value->nullable = binding.field.nullable = false;
+      binding.expr = std::move(value);
+    }
     plan.values.push_back(std::move(binding.expr));
     plan.schema.fields.push_back(std::move(binding.field));
   }

@@ -173,7 +173,16 @@ inline bool IsValid(const Vector& value, uint64_t row) noexcept {
   return !value.validity || bits::GetBit(value.validity, value.offset + row);
 }
 
-bool AnyErrors(const Vector& left, const Vector& right, uint64_t count, Selection selection, bool strict);
+// The first row whose value failed. With `strict`, a row where either side is null does not count.
+std::optional<uint64_t> FirstError(const Vector& left, const Vector& right, uint64_t count, Selection selection,
+                                   bool strict);
+// What went wrong when `expr` itself failed and its operands did not.
+std::string FailureMessage(const BoundExpr& expr);
+// Reports the failure of `expr` on `row`, named for the operator inside it that
+// failed. A failed row carries only a flag, so this evaluates the row again,
+// operand by operand, down to the deepest operator that fails.
+[[noreturn]] void ThrowFailure(KernelScratch& scratch, const BoundExpr& expr, std::span<const Column> batch,
+                               uint64_t begin, uint64_t count, uint64_t row);
 Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const Column> batch,
                 uint64_t begin, uint64_t count, Selection selection, bool narrow_decimals = false);
 
@@ -183,27 +192,23 @@ template <class Fn>
 void VisitExpression(KernelScratch& scratch, const BoundExpr& expr, std::span<const Column> batch,
                      uint64_t begin, uint64_t count, Selection selection, Fn fn) {
   scratch.next = 0;
-  scratch.error_message = {};
   ArithmeticErrors errors;
   if (expr.op == Op::Column || expr.op == Op::Literal || expr.op == Op::TypedNull || IsBooleanOperator(expr.op) || expr.op >= Op::IfElse || ExtendedOp(expr)) {
     const auto vector = Evaluate(scratch, expr, batch, begin, count, selection);
-    if (AnyErrors(vector, {}, count, selection, false))
-      throw EngineError(ErrorCode::Invalid, !scratch.error_message.empty()
-          ? std::string(scratch.error_message)
-          : (expr.op == Op::Modulo ? "invalid modulo: division by zero or operand overflow" : "expression overflow"));
+    if (const auto row = FirstError(vector, {}, count, selection, false))
+      ThrowFailure(scratch, expr, batch, begin, count, *row);
     VisitTypedValues(expr.type, vector, [&](auto get) { VisitValidity(vector, [&](auto valid) { fn(get, valid); }); });
   } else {
     const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection);
     const auto right = Evaluate(scratch, *expr.right, batch, begin, count, selection);
-    if (AnyErrors(left, right, count, selection, true))
-      throw EngineError(ErrorCode::Invalid, !scratch.error_message.empty()
-          ? std::string(scratch.error_message) : "decimal arithmetic overflow");
+    if (const auto row = FirstError(left, right, count, selection, true))
+      ThrowFailure(scratch, expr, batch, begin, count, *row);
     auto consume = [&](auto get) {
       VisitBinaryValidity(left, right, [&](auto valid) { fn(get, valid); });
     };
     if (expr.left->type.id() == TypeId::Decimal128) VisitDecimalBinary(expr, left, right, errors, consume);
     else VisitIntegerBinary(expr, left, right, consume);
   }
-  if (errors.failed) throw EngineError(ErrorCode::Invalid, "decimal arithmetic overflow");
+  if (errors.failed) throw EngineError(ErrorCode::Invalid, FailureMessage(expr));
 }
 }  // namespace quixote::detail

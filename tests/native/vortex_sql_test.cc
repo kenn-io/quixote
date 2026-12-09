@@ -114,6 +114,41 @@ void SqlLateTopK(Session& s, const TempDir& dir) {
     CHECK(Int64s(got, id_col) == Int64s(ref, id_col));
   }
 }
+// Vortex exports decimals as Decimal128; the scan keeps those of at most 18
+// digits in eight bytes and hands filtered rows on compacted. Results must
+// match the same queries over the rows held in memory.
+void SqlDecimalsAndStringsMatchTable(Session& s, const TempDir& dir) {
+  const auto path = dir.File("sql_decimals.vortex");
+  const auto source = Ids(s, 6000).Select({
+      Col("id"),
+      Col("id").Modulo(Lit(int64_t{7})).Alias("g"),
+      NullEveryTenth(Col("id").Subtract(Lit(int64_t{3000})).Cast(Type::Decimal128(12, 2)), Type::Decimal128(12, 2))
+          .Alias("small"),
+      Col("id").Multiply(Lit(int64_t{100000000000000})).Subtract(Lit(int64_t{300000000000000000}))
+          .Cast(Type::Decimal128(18, 0)).Alias("big"),
+      Col("id").Cast(Type::Decimal128(30, 4)).Alias("wide"),
+      NullEveryTenth(Col("id").Cast(Type::Utf8), Type::Utf8).Alias("text"),
+  });
+  WriteVortex(source, path);
+  s.RegisterTable("decimals_ref", source.Collect());
+  const auto table = "read_vortex(" + Quote(path) + ")";
+  for (const std::string& query : {
+           "SELECT g, sum(small) AS s, sum(big) AS b, sum(wide) AS w, sum(small * (1 - small)) AS p, "
+           "count(text) AS n, min(text) AS t FROM {} WHERE id % 3 <> 0 GROUP BY g",
+           "SELECT id, small, big, wide, text FROM {} WHERE id % 5 = 1",
+           "SELECT sum(small * big) AS p, max(big) AS m FROM {} WHERE small > 0",
+           "SELECT small, big, text FROM {}",
+       }) {
+    auto with = [&](const std::string& name) {
+      auto sql = query;
+      sql.replace(sql.find("{}"), 2, name);
+      return s.Sql(sql).Collect();
+    };
+    const auto got = with(table), ref = with("decimals_ref");
+    CHECK(got.num_rows() == ref.num_rows() && got.num_rows() > 0);
+    CHECK(SameRows(s.FromTable(got), s.FromTable(ref)));
+  }
+}
 }  // namespace
 
 int main() {
@@ -128,5 +163,6 @@ int main() {
   NotEnabledMessage(runtime, dir);
   PathWithSpacesAndUnicode(session, dir);
   SqlLateTopK(session, dir);
+  SqlDecimalsAndStringsMatchTable(session, dir);
   std::cout << "vortex sql tests passed\n";
 }

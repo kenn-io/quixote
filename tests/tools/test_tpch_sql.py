@@ -80,9 +80,19 @@ def session():
         yield s
 
 
-def _register_tpch(session, data):
+def _primary_keys():
+    sys.path.insert(0, str(REPO_ROOT))
+    try:
+        from benchmarks.tpch.spec import TPCH_PRIMARY_KEYS
+    finally:
+        sys.path.remove(str(REPO_ROOT))
+    return TPCH_PRIMARY_KEYS
+
+
+def _register_tpch(session, data, *, keys=False):
+    declared = _primary_keys() if keys else {}
     for table in TPCH_TABLES:
-        session.register(table, data / f"{table}.parquet")
+        session.register(table, data / f"{table}.parquet", primary_key=declared.get(table))
 
 
 def _check_types(actual, expected, qid):
@@ -96,13 +106,14 @@ def _check_types(actual, expected, qid):
         assert got.type == want.type, (got, want)
 
 
+@pytest.mark.parametrize("keys", [False, True], ids=["plain", "declared keys"])
 @pytest.mark.parametrize("qid", range(1, 23))
-def test_tpch_sql_matches_duckdb(tpch, tpch_modules, session, qid):
+def test_tpch_sql_matches_duckdb(tpch, tpch_modules, session, qid, keys):
     import pyarrow as pa
 
     compare_tables, specs = tpch_modules
     data, queries, expected = tpch
-    _register_tpch(session, data)
+    _register_tpch(session, data, keys=keys)
     actual = pa.table(session.sql(queries[qid]).collect())
     _check_types(actual, expected[qid], qid)
     result = compare_tables(actual, expected[qid], specs[qid])
@@ -139,6 +150,45 @@ def test_q17_matches_duckdb_with_qualifying_parts(tpch_modules, session):
     _check_types(actual, expected, 17)
     result = compare_tables(actual, expected, specs[17])
     assert result.ok, result.error
+
+
+def _group_keys(plan):
+    """How many keys each GROUP BY of a plan compares."""
+    groups = [stage[len("group ["):] for stage in plan.split(" -> ") if stage.startswith("group [")]
+    return [len(group.partition("; ")[0].split(", ")) for group in groups]
+
+
+def test_declared_keys_shorten_group_by(tpch, session):
+    data, queries, _ = tpch
+    _register_tpch(session, data)
+    plain = {qid: _group_keys(session.sql(queries[qid]).explain())[-1] for qid in (3, 10, 18)}
+    assert plain == {3: 3, 10: 7, 18: 5}
+    _register_tpch(session, data, keys=True)
+    declared = {qid: _group_keys(session.sql(queries[qid]).explain())[-1] for qid in (3, 10, 18)}
+    # Q3: the line's order key equals the order's key, which determines its date and priority.
+    # Q10: the customer's key determines six columns, one through the nation, so the lines are
+    # grouped by their order's customer and the customer and nation are looked up afterwards.
+    # Q18: the order's key determines its date and, through its customer, the customer's key
+    # and name. The total is a decimal and stays.
+    assert declared == {3: 1, 10: 1, 18: 2}
+    q10 = session.sql(queries[10]).explain()
+    grouping = q10.rindex("group [")
+    assert q10.count("(", 0, grouping) - q10.count(")", 0, grouping) == 2
+
+
+def test_q17_reads_lineitem_once_with_declared_keys(tpch, session):
+    # The subquery averages the lines of a part, and the outer query already has every line of
+    # each part it keeps: a part's key is declared, so no line can meet two parts.
+    data, queries, _ = tpch
+
+    def scans():
+        profile = session.sql(queries[17]).collect(profile=True).profile.to_dict()
+        return sum(op["name"] == "ParquetScan" for op in profile["operators"])
+
+    _register_tpch(session, data)
+    assert scans() == 3
+    _register_tpch(session, data, keys=True)
+    assert scans() == 2
 
 
 def test_q19_plans_keyed_join(tpch, session):

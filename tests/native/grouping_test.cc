@@ -1049,6 +1049,109 @@ void AppendedGroupsMergeToOnePerKey() {
 }
 #endif
 
+// ANY_VALUE stores a text once for the groups that keep it, while the column
+// has few enough kinds for its table. Whatever the table does, each call
+// returns a string equal to the text it was given.
+void AnyValueStringsAreShared() {
+  using namespace quixote::detail;
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
+  BudgetResource resource(budget);
+  const int few_column = 0, some_column = 0, many_column = 0, twin_column = 0;
+  struct Storage {
+    explicit Storage(std::pmr::memory_resource* resource) : strings(resource), kept(resource) {}
+    std::pmr::vector<std::pmr::string> strings;
+    KeptStrings kept;
+    size_t Keep(const std::string& text, const void* column) {
+      const auto index = kept.Keep(strings, text, column);
+      CHECK(std::string_view(strings[index]) == text);
+      return index;
+    }
+  };
+  {
+    Storage storage(&resource);
+    for (int i = 0; i < 100000; ++i) storage.Keep("kind-" + std::to_string(i % 5), &few_column);
+    CHECK(storage.strings.size() == 5);
+    CHECK(storage.Keep("", &few_column) == storage.Keep("", &few_column));
+  }
+  {
+    // The table grows several times on the way to 3,000 kinds, in any order of arrival.
+    Storage storage(&resource);
+    constexpr int kinds = 3000, rounds = 40;
+    for (int i = 0; i < kinds * rounds; ++i) storage.Keep("Clerk#" + std::to_string((i * 7919) % kinds), &some_column);
+    CHECK(storage.strings.size() == kinds);
+    // A column of more kinds than its table may hold stops looking: its texts
+    // are stored again. Another column's table is not disturbed.
+    const auto before = storage.strings.size();
+    for (int i = 0; i < 20000; ++i) storage.Keep("name-" + std::to_string(i), &many_column);
+    CHECK(storage.strings.size() == before + 20000);
+    for (int i = 0; i < 20000; ++i) storage.Keep("name-" + std::to_string(i), &many_column);
+    CHECK(storage.strings.size() == before + 40000);
+    for (int i = 0; i < kinds; ++i) storage.Keep("Clerk#" + std::to_string(i), &some_column);
+    CHECK(storage.strings.size() == before + 40000);
+  }
+  {
+    // Texts that differ only in the middle are different kinds.
+    Storage storage(&resource);
+    const std::string left = "aaaaaaaa-left-bbbbbbbb", right = "aaaaaaaa-rght-bbbbbbbb";
+    const auto first = storage.Keep(left, &twin_column);
+    CHECK(storage.Keep(left, &twin_column) == first);
+    CHECK(storage.Keep(right, &twin_column) != first);
+    CHECK(std::string_view(storage.strings[first]) == left);
+  }
+}
+
+// A pool gives equal strings one ID, keeps every string's bytes where it
+// first put them however large it grows, and returns all its memory.
+void StringPoolKeepsStringsInPlace() {
+  using namespace quixote::detail;
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 64 << 20);
+  BudgetResource resource(budget);
+  {
+    StringPool pool(&resource, &resource);
+    const auto text = [](size_t i) {
+      // Lengths from 0 to 40 bytes, and one string longer than a block.
+      if (i == 777) return std::string((size_t{1} << 20) + 3, 'z');
+      return std::string(i % 41, char('a' + i % 7)) + std::to_string(i);
+    };
+    constexpr size_t count = 100000;
+    std::vector<std::string_view> first;
+    for (size_t i = 0; i < count; ++i) {
+      const auto value = text(i);
+      CHECK(pool.Intern(value) == int64_t(i));
+      first.push_back(pool.Get(i));
+    }
+    CHECK(pool.size() == count);
+    for (size_t i = 0; i < count; ++i) {
+      const auto value = text(i);
+      CHECK(pool.Intern(value) == int64_t(i));
+      CHECK(pool.Get(i) == value && pool.Get(i).data() == first[i].data());
+      CHECK(pool.HashOf(i) == HashText(value));
+    }
+    CHECK(pool.size() == count);
+    CHECK(pool.Intern("") == pool.Intern(std::string_view{}));
+    // Strings with one hash are still told apart, and found again, whatever their lengths.
+    const auto a = pool.Intern("left", 42), b = pool.Intern("right", 42), c = pool.Intern("lift", 42);
+    CHECK(a != b && a != c && pool.Intern("left", 42) == a && pool.Intern("right", 42) == b);
+    CHECK(pool.Intern("lift", 42) == c);
+    // So is a string from one that begins with it.
+    const auto longer = pool.Intern("prefixed", 7), shorter = pool.Intern("prefix", 7);
+    CHECK(longer != shorter && pool.Intern("prefixed", 7) == longer && pool.Intern("prefix", 7) == shorter);
+    // An appended string is stored without a lookup, and a later lookup does not find it.
+    const auto appended = pool.Append("left", 42);
+    CHECK(appended != a && pool.Get(appended) == "left" && pool.Intern("left", 42) == a);
+    const auto unseen = pool.Append("appended only", 9);
+    CHECK(pool.Intern("appended only", 9) != unseen);
+    // Another pool takes a string with its hash.
+    StringPool other(&resource, &resource);
+    CHECK(other.Intern(pool, 5) == 0 && other.Get(0) == text(5) && other.HashOf(0) == pool.HashOf(5));
+    // A moved pool keeps its strings where they are.
+    StringPool moved(std::move(pool));
+    CHECK(moved.size() == count + 9 && moved.Get(3).data() == first[3].data() && moved.Intern(text(9)) == 9);
+  }
+  CHECK(ledger->stats().working_live_bytes == 0);
+}
+
 int main(int argc, char** argv) {
   try {
     // Registered separately so the sanitizer run keeps each test within its timeout.
@@ -1079,6 +1182,8 @@ int main(int argc, char** argv) {
     LargeIntegerGroupsWithNulls();
 #endif
     GrowthStreamingAndBudget(); FailureAndCancellation();
+    AnyValueStringsAreShared();
+    StringPoolKeepsStringsInPlace();
     MergeYieldsAndCancels(false); MergeYieldsAndCancels(true);
     IdleMergeContextSleeps();
     FinalGroupWakeCanRunCancellationHook();

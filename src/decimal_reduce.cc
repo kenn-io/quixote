@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "decimal_reduce.h"
 #include "kernels_ext.h"
+#include "kernels_visit.h"
 #include "vendor/arrow/bit_util.h"
 #include "quixote/error.h"
 #include <bit>
@@ -125,8 +126,9 @@ bool AccumulateConditionalTotal(KernelScratch& scratch, const BoundPlan& plan,
   const auto rows = selection ? selection->size() : count;
   for (size_t i = 0; i < rows; ++i) {
     const auto row = selection ? (*selection)[i] : i;
-    if ((value.errors && bits::GetBit(value.errors, row)) || (test.errors && bits::GetBit(test.errors, row)))
-      throw EngineError(ErrorCode::Invalid, "decimal arithmetic overflow");
+    // The total reads the value on every row, so its failure comes first.
+    if (value.errors && bits::GetBit(value.errors, row)) ThrowFailure(scratch, operand, input, begin, count, row);
+    if (test.errors && bits::GetBit(test.errors, row)) ThrowFailure(scratch, *branch.left, input, begin, count, row);
     const bool selected = (!test.validity || bits::GetBit(test.validity, test.offset + row)) && ReadLane(test, row);
     if (value.validity && !bits::GetBit(value.validity, value.offset + row)) {
       valid_conditional += !selected;  // ELSE 0 contributes even if the operand is null.

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <memory_resource>
@@ -70,5 +71,75 @@ class RowOrder {
   std::size_t run_ = 0, width_ = run_rows, base_ = 0;
   std::size_t left_ = 0, middle_ = 0, right_ = 0, end_ = 0;
   bool pair_ = false;
+};
+
+// Orders rows by sort keys without comparing them pairwise. For the first key
+// it copies an order-preserving 8-byte word of each row's value next to the
+// row's index and sorts the words with a stable radix sort. Rows whose words
+// are equal form a run; a run is ordered the same way on the next word of a
+// long value or on the next key, and only rows that tie get there.
+//
+// A word is unsigned and compares the way the key orders its values: a null
+// flag first for a column that has a validity buffer, then the value. A string
+// takes one word for every seven bytes, with the low byte saying whether it
+// ends in that word. A descending key inverts its value words.
+//
+// Every pass is stable and the rows start in source order, so rows equal on
+// every key keep that order. Runs are ordered one at a time, so the working
+// memory is two index entries a row however many rows tie. One step does at
+// most `quantum` visits of a row or a batch.
+class KeyOrder {
+ public:
+  struct Key { std::size_t column; Type type; bool descending, nulls_first; };
+  enum class Status : uint8_t { Working, Sorted, TooLarge };
+  // Whether every key has a type this sorts.
+  static bool Supports(std::span<const Key> keys);
+  // `batch_numbers` orders the batches: the source order is by batch number, then row.
+  KeyOrder(std::pmr::memory_resource* resource, std::span<const Key> keys, std::span<const Batch> batches,
+           std::span<const uint64_t> batch_numbers, std::size_t quantum = std::size_t{1} << 16);
+  ~KeyOrder();
+  KeyOrder(const KeyOrder&) = delete;
+  KeyOrder& operator=(const KeyOrder&) = delete;
+  // `rows` holds one entry for each row of the batches, in any order. TooLarge
+  // says a batch or the batch count is beyond a 32-bit number, and leaves
+  // `rows` alone. Otherwise the storage of `rows` is released once the batches
+  // have been looked over, and Sorted returns it in key order.
+  Status Step(std::pmr::vector<SortRow>& rows);
+
+ private:
+  struct Entry { uint64_t word; uint32_t batch, row; };
+  // Rows to order by word `part` of `key`. On `unfinished_`, the rest of a
+  // range already in that order, whose runs are still to be found.
+  struct Range { std::size_t begin, end; uint32_t key, part; };
+  enum class Kind : uint8_t { Signed, Unsigned, Float32, Float64, WideDecimal, Text };
+  struct KeyState { Key key; Kind kind; bool has_nulls; };
+  enum class Phase : uint8_t { Inspect, Number, Build, Next, Small, Fill, Count, Scatter, Runs, Emit, Done };
+
+  uint64_t Word(const Entry& entry, uint32_t key, uint32_t part) const;
+  bool Advance(uint32_t& key, uint32_t& part, uint64_t word) const;
+  void Begin(const Range& range);
+  void SortSmall();
+  void BeginPass();
+  Entry* Side(bool scratch) const;
+
+  std::pmr::memory_resource* resource_;
+  std::pmr::vector<KeyState> keys_;
+  std::span<const Batch> batches_;
+  std::span<const uint64_t> batch_numbers_;
+  std::pmr::vector<Range> unfinished_;
+  std::size_t quantum_, count_ = 0;
+  Entry* entries_ = nullptr;
+  Entry* scratch_ = nullptr;
+  // The batches in source order, when they did not arrive in it.
+  Entry* batch_order_ = nullptr;
+  Entry* batch_scratch_ = nullptr;
+  Phase phase_ = Phase::Inspect;
+  Range range_{};
+  std::size_t position_ = 0, run_begin_ = 0, build_batch_ = 0;
+  uint64_t first_word_ = 0, differing_ = 0;
+  std::array<uint8_t, 9> passes_{};
+  std::size_t pass_ = 0, pass_count_ = 0;
+  bool in_scratch_ = false, in_order_ = true, ordering_batches_ = false;
+  std::array<std::size_t, 256> offsets_{};
 };
 }  // namespace quixote::detail

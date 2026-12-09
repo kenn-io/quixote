@@ -18,7 +18,8 @@ GroupState::GroupState(std::pmr::memory_resource* resource, const BoundPlan& pla
                        std::pmr::memory_resource* key_storage)
     : scratch(resource),
       strings(key_storage, resource),
-      aggregate_storage(resource),
+      aggregate_storage(key_storage),
+      kept_strings(key_storage),
       plan(plan),
       resource_(resource),
       key_count_(plan.keys.size()),
@@ -1436,7 +1437,7 @@ void GroupState::MergeRow(size_t id, const GroupState& other, size_t i) {
     const auto& expr = *plan.values[c];
     if (ExtendedAggregate(expr)) {
       MergeExtended(expr, target, WideAggregate(expr) ? &Decimal(id, c) : nullptr, aggregate_storage, source,
-                    WideAggregate(expr) ? &other.Decimal(i, c) : nullptr, other.aggregate_storage);
+                    WideAggregate(expr) ? &other.Decimal(i, c) : nullptr, other.aggregate_storage, &kept_strings);
       continue;
     }
     target.sum += source.sum;
@@ -1709,7 +1710,8 @@ void GroupState::MergePartials(const Batch& batch) {
           }
           target.count += acc.count;
         } else {
-          AccumulateExtended(expr, Vector{.string_literal = bytes}, 0, target, nullptr, aggregate_storage);
+          AccumulateExtended(expr, Vector{.string_literal = bytes}, 0, target, nullptr, aggregate_storage,
+                             &kept_strings);
           target.count += acc.count - 1;
         }
         acc.count = 0;  // Already merged, including the other contributing rows.
@@ -1745,6 +1747,7 @@ void GroupState::Reset() {
 #endif
   strings = StringPool(resource_, resource_);
   aggregate_storage = AggregateStorage(resource_);
+  kept_strings = KeptStrings(resource_);
   std::pmr::vector<int64_t>(resource_).swap(keys_);
   std::pmr::vector<uint8_t>(resource_).swap(valid_);
   std::pmr::vector<Accumulator>(resource_).swap(accumulators_);

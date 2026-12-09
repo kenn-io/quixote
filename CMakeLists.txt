@@ -420,9 +420,44 @@ endif()
 
 if(QUIXOTE_BUILD_PYTHON)
   find_package(Python 3.11 REQUIRED COMPONENTS Interpreter Development.Module)
-  execute_process(COMMAND ${Python_EXECUTABLE} -m nanobind --cmake_dir
-    OUTPUT_VARIABLE nanobind_DIR OUTPUT_STRIP_TRAILING_WHITESPACE
+  execute_process(COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
+    OUTPUT_VARIABLE quixote_nanobind_cmake_dir OUTPUT_STRIP_TRAILING_WHITESPACE
     COMMAND_ERROR_IS_FATAL ANY)
+  # Stage nanobind under the build tree so ephemeral build/test venv paths do
+  # not change compiler flags, defeat ccache, or trigger nanobind-static
+  # rebuilds when tests/wheel/run.py reconfigures with BUILD_TESTING=ON.
+  file(TO_CMAKE_PATH "${quixote_nanobind_cmake_dir}" quixote_nanobind_cmake_dir)
+  cmake_path(GET quixote_nanobind_cmake_dir PARENT_PATH quixote_nanobind_source)
+  set(quixote_nanobind_stage "${CMAKE_CURRENT_BINARY_DIR}/_nanobind")
+  set(quixote_nb_src_ver "${quixote_nanobind_source}/cmake/nanobind-config-version.cmake")
+  set(quixote_nb_dst_ver "${quixote_nanobind_stage}/cmake/nanobind-config-version.cmake")
+  if(EXISTS "${quixote_nanobind_stage}")
+    if(NOT EXISTS "${quixote_nb_dst_ver}" OR NOT EXISTS "${quixote_nb_src_ver}")
+      file(REMOVE_RECURSE "${quixote_nanobind_stage}")
+    else()
+      file(SHA256 "${quixote_nb_src_ver}" quixote_nb_src_sha)
+      file(SHA256 "${quixote_nb_dst_ver}" quixote_nb_dst_sha)
+      if(NOT quixote_nb_src_sha STREQUAL quixote_nb_dst_sha)
+        file(REMOVE_RECURSE "${quixote_nanobind_stage}")
+      endif()
+    endif()
+  endif()
+  file(GLOB_RECURSE quixote_nanobind_files RELATIVE "${quixote_nanobind_source}"
+    "${quixote_nanobind_source}/cmake/*"
+    "${quixote_nanobind_source}/ext/*"
+    "${quixote_nanobind_source}/include/*"
+    "${quixote_nanobind_source}/src/*")
+  foreach(quixote_nb_file IN LISTS quixote_nanobind_files)
+    if(quixote_nb_file MATCHES "(^|/)__pycache__/")
+      continue()
+    endif()
+    set(quixote_nb_dst "${quixote_nanobind_stage}/${quixote_nb_file}")
+    cmake_path(GET quixote_nb_dst PARENT_PATH quixote_nb_dst_dir)
+    file(MAKE_DIRECTORY "${quixote_nb_dst_dir}")
+    file(COPY_FILE "${quixote_nanobind_source}/${quixote_nb_file}" "${quixote_nb_dst}" ONLY_IF_DIFFERENT)
+  endforeach()
+  set(nanobind_DIR "${quixote_nanobind_stage}/cmake" CACHE PATH
+    "Staged nanobind CMake package directory" FORCE)
   find_package(nanobind 3.1.0 EXACT CONFIG REQUIRED)
   nanobind_add_module(_native NB_STATIC python/bindings/module.cc python/bindings/interchange.cc
     python/bindings/types.cc)
@@ -652,7 +687,8 @@ if(BUILD_TESTING)
   add_test(NAME c_stream COMMAND c_stream_consumer)
   set_tests_properties(c_stream PROPERTIES LABELS interchange TIMEOUT 20)
   add_executable(interchange_test tests/native/interchange_test.cc tests/support/c_producer.cc tests/support/failing_new.cc)
-  target_include_directories(interchange_test PRIVATE src tests/support)
+  target_include_directories(interchange_test PRIVATE src tests/support third_party/nanoarrow/include)
+  target_compile_definitions(interchange_test PRIVATE NANOARROW_DLL=)
   target_link_libraries(interchange_test PRIVATE Quixote::interchange)
   add_test(NAME interchange COMMAND interchange_test)
   set_tests_properties(interchange PROPERTIES LABELS interchange TIMEOUT 20)

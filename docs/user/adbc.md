@@ -83,6 +83,9 @@ tables with `CREATE TABLE ... AS`. A statement that returns no rows reports a
 - Bulk ingest (`adbc_ingest`) supports the `create`, `append`, `replace` and
   `create_append` modes. Data bound as a stream is held in memory and counts
   against `quixote.query_memory_limit`.
+- To [declare a table's primary key](sql.md#declare-a-primary-key), run
+  `ALTER TABLE name ADD PRIMARY KEY (...) NOT ENFORCED` after you load it.
+  A later ingest or write removes the key.
 - Parameters use `?` or `$1` and are positional. Bind one value per placeholder
   (`None` is a typed null). Passing multiple bound rows runs the statement once
   per row: queries return their results in row order, and other statements

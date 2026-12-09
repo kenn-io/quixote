@@ -10,6 +10,77 @@ published to PyPI.
 
 ## Unreleased
 
+- `GROUP BY` on string columns with many distinct values is about 1.5 times
+  faster, up to 2 times with several string keys, and uses 25 to 40% less
+  memory. Grouping 1.5 million customers by name takes about 57 ms where it
+  took about 90 ms, and by five columns, four of them strings, about 240 ms
+  where it took about 530 ms.
+- An expression that fails on a row now names what failed. A filter on
+  `a % b` with a zero divisor reports an invalid modulo, and a cast of a
+  value that does not fit reports `cast overflow: a value does not fit
+  int32`. Before, the message depended on where the expression was used: a
+  filter reported "decimal arithmetic overflow" and an aggregate "aggregate
+  operand overflow", whatever had gone wrong.
+- A correlated subquery whose aggregate reads a column of the outer query,
+  such as `(SELECT sum(o2.amount * customer.rate) FROM orders o2 WHERE
+  o2.cust = customer.id)`, now raises `NotImplementedError` with the
+  position of the subquery. It failed before with `unknown field` and an
+  internal column name. Multiply outside the aggregate where that means the
+  same: `sum(o2.amount) * customer.rate`.
+- `ORDER BY` without `LIMIT` is 4 to 7 times faster. One million rows by an
+  integer key take about 90 ms where they took about 620 ms. A window
+  function sorts its input the same way, and a query with one is about 3
+  times faster. The order of the result, ties included, is unchanged.
+- Filtered Vortex queries copy only the rows that pass: on one thread TPC-H
+  Q1 over SF 10 Vortex files is about 3 times faster and Q6 about 5 times
+  faster. Vortex's buffers count against the query's memory limit while a
+  scan holds them.
+- A subquery that compares a row with the other rows of its group no longer
+  reads the table a second time, when the outer query joins that table to one
+  with a declared primary key. `WHERE amount > (SELECT avg(o2.amount) FROM
+  orders o2 WHERE o2.cust = customer.id)` over orders joined to a few
+  customers is about 1.3 to 1.6 times faster, and so is TPC-H Q17 through
+  SQL.
+- A `GROUP BY` over a join that only looks up a table with a declared primary
+  key now groups first and looks the table up once for each group. A query
+  that sums orders for each customer and lists the customer's name and
+  address is about 2 to 6 times faster and uses far less memory, and TPC-H
+  Q10 through SQL is about 1.5 times faster. The aggregates must read only
+  the grouped rows, and the looked-up table must not be filtered.
+- A table can declare its primary key: `session.register(name, source,
+  primary_key=[...])` in Python, `Session::DeclarePrimaryKey` in C++, and
+  `ALTER TABLE name ADD PRIMARY KEY (...) NOT ENFORCED` in SQL and ADBC.
+  Quixote trusts the key without checking it. A `GROUP BY` that lists the key
+  and other columns of its table then compares the key alone, which makes
+  grouping by a key plus long strings such as names and addresses about twice
+  as fast. Writing to the table removes the key. See
+  [Declare a primary key](sql.md#declare-a-primary-key).
+- `DESCRIBE name` has a fourth column, `key`, that marks the columns of a
+  declared primary key with `PRI`.
+- `query.explain()` and `EXPLAIN` separate a group's keys from the values
+  computed for each group with a semicolon: `group [k; total, n]`.
+- `any_value()` in a `GROUP BY` returns a non-nullable column when its input
+  is non-nullable. It was always nullable before.
+- `ANY_VALUE` of a string column with few distinct values, such as a status or
+  a category, uses about a third less memory in a `GROUP BY` with many groups
+  and runs about 1.2 times faster. Groups that pick the same text now share
+  one copy of it.
+- `MIN`, `MAX` and `ANY_VALUE` of a string column in a `GROUP BY` with many
+  groups are about 10 times faster on many threads. Each group's value was
+  allocated under a lock that every thread shared.
+- Comparing a decimal column with a literal that has fewer decimal places,
+  such as `l_quantity <= 11`, is about twice as fast where the comparison
+  sits inside an `OR` or another expression. The literal is now converted to
+  the column's scale once, not for every row.
+- A filter with `OR` between comparisons is faster when an earlier condition
+  has already removed most rows: TPC-H Q19 through SQL runs about 1.2 times
+  faster. Each side of the `OR` is now checked only for the rows the other
+  side has not already accepted.
+- Vortex queries with decimals or filters are faster: TPC-H Q1 over SF 10
+  Vortex files on 8 threads went from 1.7 to 0.76 seconds. Decimals of at most
+  18 digits are kept in eight bytes, filtered rows are packed before later
+  steps, and string views from Vortex or any Arrow input convert to Quixote's
+  layout faster.
 - Reading a dictionary-encoded Parquet string column whose values all have
   the same length is about 20% faster. Such columns hold codes, padded
   identifiers, UUIDs and the like.
