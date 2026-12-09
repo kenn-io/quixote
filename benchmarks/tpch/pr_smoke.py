@@ -1165,6 +1165,25 @@ def _build_stamp(sha: str) -> str:
     return json.dumps(payload, sort_keys=True)
 
 
+def _worktree_matches_repo(repo_dir: Path, worktree_dir: Path, git_env: dict[str, str]) -> bool:
+    if not (worktree_dir / ".git").exists():
+        return False
+    try:
+        repo_common = _run_checked(
+            _git_cmd("rev-parse", "--path-format=absolute", "--git-common-dir"),
+            cwd=repo_dir,
+            env=git_env,
+        ).stdout.strip()
+        wt_common = _run_checked(
+            _git_cmd("rev-parse", "--path-format=absolute", "--git-common-dir"),
+            cwd=worktree_dir,
+            env=git_env,
+        ).stdout.strip()
+    except Exception:
+        return False
+    return Path(repo_common).resolve() == Path(wt_common).resolve()
+
+
 def prepare_worktree_and_build(
     repo_dir: Path,
     worktree_dir: Path,
@@ -1182,7 +1201,9 @@ def prepare_worktree_and_build(
     build_dir.parent.mkdir(parents=True, exist_ok=True)
     git_env = _isolated_git_env()
 
-    if not (worktree_dir / ".git").exists():
+    if not _worktree_matches_repo(repo_dir, worktree_dir, git_env):
+        if worktree_dir.exists():
+            shutil.rmtree(worktree_dir)
         if prune_worktrees:
             _run_checked(_git_cmd("worktree", "prune"), cwd=repo_dir, env=git_env)
         _run_checked(_git_cmd("worktree", "add", "--detach", str(worktree_dir), sha), cwd=repo_dir, env=git_env)
@@ -1662,6 +1683,7 @@ def poll_once(
         if runs_completed >= max_runs:
             break
         key = str(pr.number)
+        prev_last_attempt_at = rec.last_attempt_at
         try:
             if (
                 rec.pending_comment_file
@@ -1756,7 +1778,8 @@ def poll_once(
 
             finished_at = float(now_fn())
             if result.status == "busy":
-                rec.last_attempt_at = finished_at
+                # Do not burn the full per-PR cooldown when no build or benchmark ran.
+                rec.last_attempt_at = prev_last_attempt_at
                 state.prs[key] = rec
                 state.save(state_path)
                 print(f"PR #{pr.number} ({pr.head_sha[:8]}): deferred (host busy)", flush=True)
@@ -1772,9 +1795,12 @@ def poll_once(
                 rec.last_attempt_at = finished_at
                 state.prs[key] = rec
                 state.save(state_path)
+                detail_lines = (result.failure_detail or "").strip().splitlines()
+                detail_suffix = f": {detail_lines[-1]}" if detail_lines else ""
                 print(
                     f"PR #{pr.number} ({pr.head_sha[:8]}): infra/base failure "
-                    f"({result.failure_side}/{result.failure_phase}), attempt {rec.infra_failures}/{max_infra_failures}",
+                    f"({result.failure_side}/{result.failure_phase}), attempt {rec.infra_failures}/{max_infra_failures}"
+                    f"{detail_suffix}",
                     flush=True,
                 )
                 outcomes.append({
@@ -1835,6 +1861,9 @@ def poll_once(
                 "action": "commented",
             })
         except HeadMovedError as exc:
+            rec.last_attempt_at = prev_last_attempt_at
+            state.prs[key] = rec
+            state.save(state_path)
             print(f"PR #{pr.number}: {exc}; deferring to next tick", flush=True)
             outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "head_moved"})
         except GitHubAPIError as exc:

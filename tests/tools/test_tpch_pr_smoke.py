@@ -964,6 +964,104 @@ def test_prepare_worktree_and_build_clears_stale_build_dir_on_sha_change(tmp_pat
     pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha2)
     assert len(uv_calls) == 4 and not stale.exists()
 
+    # Sharing worktree_dir with a second repo that has a distinct commit replaces the mismatched worktree cleanly.
+    other_repo = tmp_path / "other_repo"
+    other_repo.mkdir()
+    git(other_repo, "init", "-b", "main")
+    (other_repo / "other.txt").write_text("from other\n", encoding="utf-8")
+    git(other_repo, "add", "other.txt")
+    git(other_repo, "commit", "-m", "other commit")
+    other_sha = git(other_repo, "rev-parse", "HEAD")
+
+    pr_smoke.prepare_worktree_and_build(other_repo, wt, bld, other_sha, prune_worktrees=True)
+    assert len(uv_calls) == 6
+    assert git(wt, "rev-parse", "HEAD") == other_sha
+    assert (wt / "other.txt").read_text(encoding="utf-8") == "from other\n"
+
+
+def test_poll_once_busy_and_head_moved_do_not_trigger_cooldown(tmp_path: Path) -> None:
+    open_prs = [_make_pr(50, "sha_50")]
+    posted: list[tuple[int, str]] = []
+    mode = ["busy"]
+
+    class StubClient:
+        def get_token(self, repo: str) -> str:
+            return "ghs_stub"
+
+        def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
+            return list(open_prs)
+
+        def list_pr_files(self, repo: str, number: int) -> list[str]:
+            return ["src/a.cc"]
+
+        def upsert_sticky_comment(
+            self, repo: str, number: int, body: str, *, comment_id: int | None = None, marker: str = pr_smoke.COMMENT_MARKER
+        ) -> int:
+            posted.append((number, body))
+            return 950
+
+    def fake_fetch(*args: Any, **kwargs: Any) -> str:
+        if mode[0] == "moved":
+            raise pr_smoke.HeadMovedError("moved")
+        return "base_sha"
+
+    def fake_compare(repo_dir: Path, wdir: Path, ddir: Path, *, base_sha: str, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
+        if mode[0] == "busy":
+            return pr_smoke.SmokeResult(
+                status="busy", base_sha=base_sha, head_sha=head_sha, scale="100",
+                host="linux-x86_64", threads=16, rounds=2, pinned=True,
+            )
+        return pr_smoke.SmokeResult(
+            status="no_regression", base_sha=base_sha, head_sha=head_sha, scale="100",
+            host="linux-x86_64", threads=16, rounds=2, pinned=True, max_other_cpus=0.05,
+            base_total_ms=32000.0, head_total_ms=32000.0, total_delta_ms=0.0, total_delta_pct=0.0,
+            base_peak_bytes=1024**3, head_peak_bytes=1024**3, passed_count=22, total_count=22,
+        )
+
+    state_path = tmp_path / "state.json"
+    pr_smoke.PollerState(
+        prs={
+            "50": pr_smoke.PRRecord(
+                last_seen_sha="sha_50",
+                sha_first_seen_at=0.0,
+                last_seen_base_ref="main",
+                last_seen_at=0.0,
+            )
+        }
+    ).save(state_path)
+
+    # Tick 1 (t=1000): host is busy -> deferred without setting last_attempt_at cooldown.
+    out1 = pr_smoke.poll_once(
+        StubClient(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=1,
+        now_fn=lambda: 1000.0, compare_fn=fake_compare, fetch_fn=fake_fetch,
+        ensure_clone_fn=lambda *a, **kw: None,
+    )
+    assert [o["action"] for o in out1] == ["deferred_busy"]
+    assert pr_smoke.PollerState.load(state_path).prs["50"].last_attempt_at is None
+
+    # Tick 2 (t=1120, only 2 min later): head moved -> deferred without setting cooldown.
+    mode[0] = "moved"
+    out2 = pr_smoke.poll_once(
+        StubClient(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=1,
+        now_fn=lambda: 1120.0, compare_fn=fake_compare, fetch_fn=fake_fetch,
+        ensure_clone_fn=lambda *a, **kw: None,
+    )
+    assert [o["action"] for o in out2] == ["head_moved"]
+    assert pr_smoke.PollerState.load(state_path).prs["50"].last_attempt_at is None
+
+    # Tick 3 (t=1240, still well inside 30 min): host is quiet -> runs and posts immediately.
+    mode[0] = "ok"
+    out3 = pr_smoke.poll_once(
+        StubClient(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=1,
+        now_fn=lambda: 1240.0, compare_fn=fake_compare, fetch_fn=fake_fetch,
+        ensure_clone_fn=lambda *a, **kw: None,
+    )
+    assert [o["action"] for o in out3] == ["commented"]
+    assert [p[0] for p in posted] == [50]
+
 
 def test_sandboxed_env_strips_secrets_and_outer_venv(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_secret")
