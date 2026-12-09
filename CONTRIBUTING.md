@@ -19,10 +19,10 @@ The two largest areas right now are below.
 
 - **Closing the remaining SQL gap to hand-written plans.** Quixote runs
   DuckDB's unmodified TPC-H SQL with correct answers and finishes all 22 SF 100
-  queries inside the 8 GiB per-query budget in 17.94 s at 64 cores (5.5 GiB
-  peak), compared with 11.95 s (2.5 GiB peak) for the hand-written plans in
-  `benchmarks/tpch/` (#119). The largest remaining bottleneck is multi-key
-  `GROUP BY` cost in Q10 (#148), along with Q17, Q18, and Q21.
+  queries inside the 8 GiB per-query budget in 16.15 s at 64 cores (2.7 GiB
+  peak), compared with 11.97 s (2.5 GiB peak) for the hand-written plans in
+  `benchmarks/tpch/` (#119). The largest remaining gaps are Q18, Q21, Q17, and
+  Q20, along with general multi-key `GROUP BY` performance (#148).
 - **Scaling past 32 cores.**
   [docs/development-progress.md](docs/development-progress.md) and open issues
   (#120, #121, #151) list the queries and waits that still leave cores idle.

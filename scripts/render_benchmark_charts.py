@@ -885,11 +885,14 @@ def render_per_query_comparison_svg(data: dict, mode: str, *, threads: int | Non
     beats_dk = [k for k in keys if sql_rep[k] < dk_rep[k]]
     lost_dk = [k for k in keys if sql_rep[k] >= dk_rep[k]]
     within_1_5 = sum(1 for k in keys if sql_rep[k] <= 1.5 * q_rep[k])
-    dk_note = (
-        f"all except {', '.join(lost_dk)}" if 0 < len(lost_dk) <= 3 else f"{len(beats_dk)} of 22 queries"
-    )
+    if not lost_dk:
+        dk_phrase = f"all {len(beats_dk)}/22 queries"
+    elif len(lost_dk) <= 3:
+        dk_phrase = f"{len(beats_dk)}/22 queries (all except {', '.join(lost_dk)})"
+    else:
+        dk_phrase = f"{len(beats_dk)}/22 queries"
     summary_line = (
-        f"Quixote SQL beats DuckDB on {len(beats_dk)}/22 queries ({dk_note}) "
+        f"Quixote SQL beats DuckDB on {dk_phrase} "
         f"and runs within 1.5x of hand-written plans on {within_1_5}/22"
     )
     records = data.get("records", [])
