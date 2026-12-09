@@ -12,6 +12,23 @@ Query QueryAccess::Make(const Session& session, std::shared_ptr<Input> input) {
   return Query(std::make_shared<QueryData>(RuntimeAccess::Bind(session), std::move(input), std::move(plan)));
 }
 
+// What a request to cancel acts on: the run a stream is on now, whichever that is. A request made
+// between two runs is kept, so that no second run starts after it.
+struct CancelTarget {
+  void Cancel() {
+    std::shared_ptr<QueryState> live;
+    {
+      std::lock_guard lock(mutex);
+      requested = true;
+      live = query.lock();
+    }
+    if (live) live->Cancel();
+  }
+  std::mutex mutex;
+  std::weak_ptr<QueryState> query;
+  bool requested = false;
+};
+
 struct StreamData {
   std::shared_ptr<QueryProfiler> profiler;
   std::shared_ptr<ProfileCompletion> completion;
@@ -48,6 +65,7 @@ struct StreamData {
   std::shared_ptr<OutputState> output;
   Schema schema;
   bool closed = false, eof = false;
+  std::shared_ptr<CancelTarget> cancel = std::make_shared<CancelTarget>();
   // Set where the query has a plan that needs less memory and can be run again: what to run, and
   // how. `delivered` says the caller already holds some of this run's result.
   std::shared_ptr<const QueryData> again;
@@ -89,14 +107,18 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
   };
   execution->query = RuntimeAccess::Start(data.binding, std::move(pipeline.invoke),
       options.memory_limit, std::move(cancel), contexts, pipeline.reservation, pipeline.serial_start, execution->profiler);
+  execution->cancel->query = execution->query;
   return execution;
 }
 
 // Where `error` is the memory limit, met before the caller got anything from a query that has a
-// plan needing less memory, starts that plan in place of the failed run and returns true. The
-// failed run has ended and given its memory back.
-bool RunWithLessMemory(std::unique_ptr<StreamData>& data, const std::exception_ptr& error) {
-  if (!data->again || data->delivered) return false;
+// plan needing less memory, starts that plan in place of the failed run and returns true.
+//
+// The stream object stays: a caller may hold its schema, its profile's place and a way to cancel
+// it. Only the run inside is replaced, and the failed run gives back all it holds first, so the
+// second is admitted even where the query's limit is all the runtime has.
+bool RunWithLessMemory(StreamData& data, const std::exception_ptr& error) {
+  if (!data.again || data.delivered) return false;
   try {
     std::rethrow_exception(error);
   } catch (const EngineError& failure) {
@@ -104,12 +126,34 @@ bool RunWithLessMemory(std::unique_ptr<StreamData>& data, const std::exception_p
   } catch (...) {
     return false;
   }
-  auto fresh = StartExecution(data->again, data->options, data->collect, true);
-  // A cursor made from the stream already holds the place its profile will be published. The
-  // profile is the second run's; the failed run publishes none.
-  if (data->completion && fresh->completion) fresh->completion = std::move(data->completion);
-  data->profiler.reset();
-  data = std::move(fresh);
+  {
+    // A caller that asked to cancel gets the first run's failure and no second run.
+    std::lock_guard lock(data.cancel->mutex);
+    if (data.cancel->requested) return false;
+  }
+  const auto again = std::move(data.again);
+  data.profiler.reset();
+  data.query.reset();
+  data.output.reset();
+  std::unique_ptr<StreamData> fresh;
+  try {
+    fresh = StartExecution(again, data.options, data.collect, true);
+  } catch (...) {
+    data.closed = true;  // nothing is left to wait for
+    throw;
+  }
+  data.query = std::move(fresh->query);
+  data.output = std::move(fresh->output);
+  data.profiler = std::move(fresh->profiler);
+  // A cursor made from the stream may hold the place its profile will be published; keep that one.
+  if (!data.completion) data.completion = std::move(fresh->completion);
+  bool cancelled;
+  {
+    std::lock_guard lock(data.cancel->mutex);
+    data.cancel->query = data.query;
+    cancelled = data.cancel->requested;
+  }
+  if (cancelled) data.query->Cancel();
   return true;
 }
 }  // namespace quixote::detail
@@ -165,10 +209,7 @@ Query Query::Except(Query other, bool all) const {
 }
 std::function<void()> detail::QueryAccess::CancelHandle(const ResultStream& stream) {
   if (!stream.data_ || !stream.data_->query) return [] {};
-  std::weak_ptr<QueryState> query = stream.data_->query;
-  return [query] {
-    if (auto live = query.lock()) live->Cancel();
-  };
+  return [target = stream.data_->cancel] { target->Cancel(); };
 }
 Query detail::QueryAccess::SingleRow(const Query& query) {
   return Query(detail::QueryData::Derive(query.data_, detail::BindSingleRow));
@@ -325,7 +366,7 @@ bool ResultStream::WaitFor(std::chrono::milliseconds duration) {
   try {
     data_->query->Wait();
   } catch (...) {
-    if (detail::RunWithLessMemory(data_, std::current_exception())) return false;
+    if (detail::RunWithLessMemory(*data_, std::current_exception())) return false;
   }
   return true;
 }
@@ -488,7 +529,7 @@ bool Collection::WaitFor(std::chrono::milliseconds duration) {
   try {
     data_->query->Wait();
   } catch (...) {
-    if (RunWithLessMemory(data_, std::current_exception())) return false;
+    if (RunWithLessMemory(*data_, std::current_exception())) return false;
   }
   return true;
 }

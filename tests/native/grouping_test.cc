@@ -7,6 +7,7 @@
 #include "quixote/query.h"
 #include "quixote/error.h"
 #include "pipeline.h"
+#include "query.h"
 #include "kernels_ext.h"
 #include "grouping.h"
 #include "text_hash.h"
@@ -213,8 +214,12 @@ void DistinctCountRunsAgainSortedWhenItsGroupsOutgrowMemory() {
     k.push_back(i % keys);
     x.push_back(i);
   }
-  auto query = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {k, x})}))
-      .GroupBy({Col("k")}, {Col("x").CountDistinct().Alias("dx"), Col("x").Sum().Alias("total"), CountRows().Alias("n")});
+  const auto table = Table::FromBatches(schema, {FixtureBatch(schema, {k, x})});
+  const auto grouped = [&](Session& from) {
+    return from.FromTable(table).GroupBy({Col("k")},
+        {Col("x").CountDistinct().Alias("dx"), Col("x").Sum().Alias("total"), CountRows().Alias("n")});
+  };
+  auto query = grouped(session);
   const auto check = [&](const Table& result) {
     CHECK(result.num_rows() == keys);
     const auto key = Values(result, 0), distinct = Values(result, 1), total = Values(result, 2);
@@ -226,10 +231,38 @@ void DistinctCountRunsAgainSortedWhenItsGroupsOutgrowMemory() {
   };
   check(query.Collect({.max_contexts = 2}));
   check(query.Collect({.memory_limit = 32 << 20, .max_contexts = 2}));
-  auto stream = query.Stream({.memory_limit = 32 << 20, .max_contexts = 2});
-  std::vector<Batch> batches;
-  while (auto batch = stream.Next()) batches.push_back(std::move(*batch));
-  check(Table::FromBatches(query.schema(), std::move(batches)));
+  {
+    auto stream = query.Stream({.memory_limit = 32 << 20, .max_contexts = 2});
+    // A caller may keep the stream's schema from before the second run takes the first one's place.
+    const Schema& kept = stream.schema();
+    std::vector<Batch> batches;
+    while (auto batch = stream.Next()) batches.push_back(std::move(*batch));
+    CHECK(kept.fields.size() == 4 && kept.fields[1].name == "dx" && kept.fields[3].name == "n");
+    check(Table::FromBatches(query.schema(), std::move(batches)));
+  }
+  {
+    // A request to cancel reaches the query whichever run it is on. The first run ends by itself at the
+    // limit, and the second starts only when the caller waits, so this request falls between the two.
+    auto stream = query.Stream({.memory_limit = 32 << 20, .max_contexts = 2});
+    const auto cancel = detail::QueryAccess::CancelHandle(stream);
+    while (runtime->stats().active_reserved_bytes != 0) std::this_thread::yield();
+    cancel();
+    bool delivered = false;
+    try {
+      while (stream.Next()) delivered = true;
+      CHECK(false);
+    } catch (const EngineError&) {
+    }
+    CHECK(!delivered);
+  }
+  {
+    // The failed run gives everything back before the second is admitted, its profile included: here the
+    // query's limit is all the runtime has.
+    auto small = MakeTestRuntime({2, 1, 32 << 20});
+    Session tight(small, 32 << 20);
+    check(grouped(tight).Collect({.max_contexts = 2, .profile = true}));
+    CHECK(small->stats().working_live_bytes == 0 && small->stats().active_reserved_bytes == 0);
+  }
   // Neither plan fits one megabyte, and the failure is still the memory limit.
   try {
     (void)query.Collect({.memory_limit = 1 << 20, .max_contexts = 2});
