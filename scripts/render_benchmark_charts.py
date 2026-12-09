@@ -35,6 +35,7 @@ PALETTES = {
         "quixote_sql_text": "#0369a1",
         "polars": "#7c3aed",
         "duckdb": "#52525b",
+        "chdb": "#d97706",
         "acero": "#71717a",
         "datafusion": "#a1a1aa",
         "pill_bg": "#ccfbf1",
@@ -54,6 +55,7 @@ PALETTES = {
         "quixote_sql_text": "#7dd3fc",
         "polars": "#a78bfa",
         "duckdb": "#a1a1aa",
+        "chdb": "#f59e0b",
         "acero": "#71717a",
         "datafusion": "#52525b",
         "pill_bg": "#134e4a",
@@ -250,6 +252,7 @@ SCALING_ENGINES = (
     ("quixote-sql", "Quixote SQL", "5,3", "ring"),
     ("polars", "Polars plans", "4,2", "hex"),
     ("duckdb", "DuckDB", "", "square"),
+    ("chdb", "chDB", "8,3", "plus"),
     ("acero", "Acero plans", "6,4", "diamond"),
     ("datafusion", "DataFusion", "2,3", "triangle"),
 )
@@ -396,22 +399,24 @@ def _check_compatible_baseline(primary_suite: dict, baseline_suite: dict,
 
 
 def load_scaling(directory: Path, publication: bool = True,
-                 baseline_dir: Path | list[Path] | tuple[Path, ...] | None = None) -> dict:
+                 baseline_dir: Path | list[Path] | tuple[Path, ...] | None = None,
+                 exclude_engines: set[str] | None = None) -> dict:
     """Total median seconds per engine and thread count from one suite output directory,
     optionally overlaid onto competitor engines from one or more verified same-host baseline sweeps.
 
     When `baseline_dir` is given (a single path or an ordered sequence of paths), every engine
     measured in `directory` is taken solely from `directory` (never mixing thread counts of one
-    engine across directories), and any other engines (typically static Polars, DuckDB, Acero,
-    and DataFusion runs) are taken from the first baseline directory that provides them after
-    verifying matching host, dataset hash, pinning, NUMA node, timed run count, and per-thread
-    CPU placement.
+    engine across directories), and any other engines (typically static Polars, DuckDB, chDB,
+    Acero, and DataFusion runs) are taken from the first baseline directory that provides them
+    after verifying matching host, dataset hash, pinning, NUMA node, timed run count, and
+    per-thread CPU placement.
 
     A chart for publication also needs clean, committed source trees and runs during which
     other processes used at most MAX_OTHER_CPU_SHARE of the cores. With `publication` false
     the chart is drawn anyway and says so.
     """
-    primary = _load_single_scaling(directory, publication=publication)
+    excluded = set(exclude_engines or ())
+    primary = _load_single_scaling(directory, publication=publication, exclude_engines=excluded)
     if baseline_dir is None:
         return {k: v for k, v in primary.items() if k != "placements"}
 
@@ -428,7 +433,7 @@ def load_scaling(directory: Path, publication: bool = True,
 
     for bdir in baseline_dirs:
         baseline = _load_single_scaling(
-            bdir, publication=publication, exclude_engines=set(totals), allow_all_excluded=True
+            bdir, publication=publication, exclude_engines=set(totals) | excluded, allow_all_excluded=True
         )
         _check_compatible_baseline(primary["suite"], baseline["suite"], directory, bdir)
         for engine, series in baseline["totals"].items():
@@ -463,6 +468,13 @@ def _marker(shape: str, x: float, y: float, color: str, ring: str) -> str:
         return f'<path d="{pts}" fill="{color}" stroke="{ring}" stroke-width="2"/>'
     if shape == "square":
         return f'<rect x="{x - r:.1f}" y="{y - r:.1f}" width="{2 * r}" height="{2 * r}" rx="1" fill="{color}" stroke="{ring}" stroke-width="2"/>'
+    if shape == "plus":
+        s = r * 1.15
+        return (
+            f'<g><circle cx="{x:.1f}" cy="{y:.1f}" r="{r + 0.6:.1f}" fill="{ring}"/>'
+            f'<path d="M{x - s:.1f} {y:.1f}H{x + s:.1f}M{x:.1f} {y - s:.1f}V{y + s:.1f}" '
+            f'stroke="{color}" stroke-width="2.2" stroke-linecap="round"/></g>'
+        )
     if shape == "diamond":
         d = r * 1.3
         return f'<path d="M{x:.1f} {y - d:.1f}L{x + d:.1f} {y:.1f}L{x:.1f} {y + d:.1f}L{x - d:.1f} {y:.1f}Z" fill="{color}" stroke="{ring}" stroke-width="2"/>'
@@ -503,7 +515,11 @@ def render_scaling_svg(data: dict, mode: str) -> str:
     plan_engines = [
         label for key, label in (("quixote", "Quixote"), ("polars", "Polars"), ("acero", "Acero")) if key in totals
     ]
-    sql_engines = [label for key, label in (("quixote-sql", "Quixote SQL"), ("duckdb", "DuckDB"), ("datafusion", "DataFusion")) if key in totals]
+    sql_engines = [
+        label
+        for key, label in (("quixote-sql", "Quixote SQL"), ("duckdb", "DuckDB"), ("chdb", "chDB"), ("datafusion", "DataFusion"))
+        if key in totals
+    ]
     def _join_names(names: list[str]) -> str:
         if len(names) <= 1:
             return "".join(names)
@@ -610,13 +626,15 @@ def render_scaling_svg(data: dict, mode: str) -> str:
         checked.append(days[0] if len(days) == 1 else f"{days[0]} to {days[-1]}")
     checked.append(f"labels show {threads[-1]}-core totals · 22/22 verified")
     built_parts = [quixote_built]
-    if "polars" in totals:
-        built_parts.append(f'Polars {versions.get("polars", "?")}')
-    built_parts.extend([
-        f'DuckDB {versions.get("duckdb", "?")}',
-        f'Arrow Acero {versions.get("acero", "?")}',
-        f'DataFusion {versions.get("datafusion", "?")}',
-    ])
+    for eng, label in (
+        ("polars", "Polars"),
+        ("duckdb", "DuckDB"),
+        ("chdb", "chDB"),
+        ("acero", "Arrow Acero"),
+        ("datafusion", "DataFusion"),
+    ):
+        if eng in totals:
+            built_parts.append(f'{label} {versions.get(eng, "?")}')
     built = " · ".join(built_parts)
     # Three short lines: one long line ran past the right edge of the image.
     for offset, text in ((44, " · ".join(measured)), (28, " · ".join(checked)), (12, built)):
@@ -669,8 +687,12 @@ def render_headline_bar_svg(data: dict, mode: str, *, threads: int | None = None
     t = threads if threads is not None else max(n for s in totals.values() for n in s)
 
     sql_rows = []
-    for key, label in (("quixote-sql", "Quixote SQL"), ("duckdb", f'DuckDB {versions.get("duckdb", "")}'.strip()),
-                       ("datafusion", f'DataFusion {versions.get("datafusion", "")}'.strip())):
+    for key, label in (
+        ("quixote-sql", "Quixote SQL"),
+        ("duckdb", f'DuckDB {versions.get("duckdb", "")}'.strip()),
+        ("datafusion", f'DataFusion {versions.get("datafusion", "")}'.strip()),
+        ("chdb", f'chDB {versions.get("chdb", "")}'.strip()),
+    ):
         if key in totals and t in totals[key]:
             sql_rows.append((key, label, totals[key][t], _peak_working_gib(reports.get(key, {}).get(t))))
 
@@ -685,8 +707,8 @@ def render_headline_bar_svg(data: dict, mode: str, *, threads: int | None = None
         raise ValueError(f"no engine totals available at {t} threads")
 
     max_s = max(val for _, rows in groups for _, _, val, _ in rows)
-    step = 20 if max_s > 40 else (10 if max_s > 15 else 5)
-    max_val = float(math.ceil((max_s * 1.12) / step) * step)
+    step = 20 if max_s > 65 else (10 if max_s > 15 else 5)
+    max_val = float(math.ceil((max_s * 1.08) / step) * step)
     ticks = list(range(0, int(max_val) + 1, step))
 
     w = 760
@@ -779,7 +801,7 @@ def render_headline_bar_svg(data: dict, mode: str, *, threads: int | None = None
     )
     line1 = f"Measured by benchmarks/tpch/suite.py · one thread per pinned physical core · {quiet_part} · 22/22 verified"
     built_parts = [f"{_quixote_rev_label(data)} (8 GiB/query budget)"]
-    for eng, label in (("polars", "Polars"), ("duckdb", "DuckDB"), ("acero", "Arrow Acero"), ("datafusion", "DataFusion")):
+    for eng, label in (("polars", "Polars"), ("duckdb", "DuckDB"), ("chdb", "chDB"), ("acero", "Arrow Acero"), ("datafusion", "DataFusion")):
         if eng in totals and t in totals[eng]:
             built_parts.append(f'{label} {versions.get(eng, "?")}')
     line2 = " · ".join(built_parts)
@@ -933,6 +955,8 @@ def main() -> None:
     parser.add_argument("--baseline-dir", type=Path, action="append", default=None,
                         help="Verified same-host suite directory providing static competitor engine baselines "
                              "(repeatable; used with --scaling-dir)")
+    parser.add_argument("--exclude-engine", action="append", default=None,
+                        help="Engine key to omit from rendered scaling/summary charts (repeatable; used with --scaling-dir)")
     parser.add_argument("--out-dir", type=Path, default=ASSETS_DIR,
                         help="Output directory for generated SVGs (default: docs/user/assets)")
     parser.add_argument("--allow-local", action="store_true",
@@ -940,9 +964,16 @@ def main() -> None:
     args = parser.parse_args()
     if args.baseline_dir is not None and args.scaling_dir is None:
         parser.error("--baseline-dir requires --scaling-dir")
+    if args.exclude_engine is not None and args.scaling_dir is None:
+        parser.error("--exclude-engine requires --scaling-dir")
     args.out_dir.mkdir(parents=True, exist_ok=True)
     if args.scaling_dir is not None:
-        data = load_scaling(args.scaling_dir, publication=not args.allow_local, baseline_dir=args.baseline_dir)
+        data = load_scaling(
+            args.scaling_dir,
+            publication=not args.allow_local,
+            baseline_dir=args.baseline_dir,
+            exclude_engines=set(args.exclude_engine or ()),
+        )
         scale = data["suite"].get("data_scale")
         prefix = f"tpch-sf{scale}" if scale else "tpch"
         for mode in ("light", "dark"):

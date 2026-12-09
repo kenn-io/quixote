@@ -20,17 +20,17 @@ rules, and we want more people pointing their agents at the C++ problems left.
 </div>
 
 <div class="qx-chart" markdown>
-![TPC-H SF 100 total time from 1 to 64 cores: Quixote plans, Polars plans and Acero plans vs Quixote SQL, DuckDB 2.0.1 and DataFusion 55.0.0](assets/tpch-sf100-scaling-light.svg#only-light)
-![TPC-H SF 100 total time from 1 to 64 cores: Quixote plans, Polars plans and Acero plans vs Quixote SQL, DuckDB 2.0.1 and DataFusion 55.0.0](assets/tpch-sf100-scaling-dark.svg#only-dark)
+![TPC-H SF 100 total time from 1 to 64 cores: Quixote plans and Polars plans vs Quixote SQL, DuckDB 2.0.1, DataFusion 55.0.0, and chDB 4.5.1](assets/tpch-sf100-scaling-light.svg#only-light)
+![TPC-H SF 100 total time from 1 to 64 cores: Quixote plans and Polars plans vs Quixote SQL, DuckDB 2.0.1, DataFusion 55.0.0, and chDB 4.5.1](assets/tpch-sf100-scaling-dark.svg#only-dark)
 
 <p class="qx-chart-note">
 All 22 TPC-H queries on 23 GiB of Parquet across 1 to 64 pinned physical cores
 on one AMD EPYC 7763 socket. <strong>Quixote SQL</strong> (16.15 s at 64 cores,
-2.7 GiB peak inside an 8 GiB budget), DuckDB (30.15 s), and DataFusion
-(52.11 s) plan unmodified SQL from scratch. <strong>Quixote plans</strong>
-(11.97 s, 2.5 GiB peak) and <strong>Acero plans</strong> (100.32 s) run
-hand-written physical plans, and <strong>Polars plans</strong> (15.92 s) run
-hand-written <code>LazyFrame</code> queries through Polars' lazy optimizer.
+2.7 GiB peak inside an 8 GiB budget), DuckDB (30.15 s), DataFusion (52.11 s),
+and chDB (54.04 s) plan unmodified SQL from scratch.
+<strong>Quixote plans</strong> (11.97 s, 2.5 GiB peak) run hand-written
+physical plans, and <strong>Polars plans</strong> (15.92 s) run hand-written
+<code>LazyFrame</code> queries through Polars' lazy optimizer.
 <a href="benchmarks/#hand-written-plans-vs-sql-sf-100-64-cores">See the 64-core grouped bar charts and full methodology</a>.
 </p>
 </div>

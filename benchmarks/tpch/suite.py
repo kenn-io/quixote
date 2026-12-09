@@ -49,7 +49,7 @@ from benchmarks.tpch.cpus import (
 )
 
 ENGINES = ("quixote", "polars", "duckdb", "acero", "datafusion")
-ALL_ENGINES = ("quixote", "quixote-sql", "polars", "duckdb", "acero", "datafusion")
+ALL_ENGINES = ("quixote", "quixote-sql", "polars", "duckdb", "chdb", "acero", "datafusion")
 QUIXOTE_ENGINES = ("quixote", "quixote-sql")
 
 
@@ -78,6 +78,8 @@ def engine_command(engine: str, args: argparse.Namespace, threads: int, out: Pat
         env["POLARS_MAX_THREADS"] = str(threads)
     elif engine == "duckdb":
         cmd = ["uv", "run", "--no-project", "benchmarks/tpch/bench_duckdb.py", *common]
+    elif engine == "chdb":
+        cmd = ["uv", "run", "--no-project", "benchmarks/tpch/bench_chdb.py", *common]
     elif engine == "acero":
         cmd = ["uv", "run", "--no-project", "benchmarks/tpch/bench_acero.py", *common]
     elif engine == "datafusion":

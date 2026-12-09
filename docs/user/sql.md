@@ -127,9 +127,9 @@ The SQL frontend runs six main optimization passes:
 In the verified SF 100 `suite.py` sweep at commit `483c304` (64 cores, default
 8 GiB per-query budget), unmodified SQL finishes all 22 TPC-H queries in
 **16.15 s** (2.7 GiB peak on Q13). That is 1.87x faster than DuckDB 2.0.1
-(30.15 s) and 3.23x faster than DataFusion 55.0 (52.11 s), beating both on all
-22 queries, with 18 of 22 queries within 1.5x of Quixote's hand-written plans
-(11.97 s, 2.5 GiB peak).
+(30.15 s), 3.23x faster than DataFusion 55.0 (52.11 s), and 3.35x faster than
+chDB 4.5.1 (54.04 s), beating all three on every query, with 18 of 22 queries
+within 1.5x of Quixote's hand-written plans (11.97 s, 2.5 GiB peak).
 
 <div class="qx-chart" markdown>
 ![TPC-H SF 100 per-query latency at 64 cores for Q01 through Q22 comparing Quixote hand-written plans, Quixote SQL, and DuckDB 2.0.1 SQL](assets/tpch-sf100-64c-queries-light.svg#only-light)

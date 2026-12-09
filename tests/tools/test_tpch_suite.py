@@ -904,3 +904,80 @@ def test_render_headline_and_per_query_comparison_svgs(tmp_path: Path, monkeypat
     )
     with pytest.raises(ValueError, match="quixote, quixote-sql, and duckdb"):
         charts.render_per_query_comparison_svg(only_plans, "light")
+
+
+def test_chdb_suite_command_and_exclude_engine_rendering(tmp_path: Path, monkeypatch, capsys):
+    import argparse
+    import xml.etree.ElementTree as ET
+    from benchmarks.tpch import run as bench_run
+    from benchmarks.tpch import suite
+
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import render_benchmark_charts as charts
+
+    args = argparse.Namespace(
+        data_dir=tmp_path / "data",
+        runs=3,
+        io_threads=8,
+        memory_limit="16 GiB",
+        query_memory_limit="8 GiB",
+        build_dir=tmp_path / "build",
+    )
+    out = tmp_path / "chdb-8t.json"
+    cmd, env = suite.engine_command("chdb", args, 8, out)
+    assert "benchmarks/tpch/bench_chdb.py" in cmd
+    assert env == {}
+
+    competitors = _scaling_dir(
+        tmp_path, "competitors", "a" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("duckdb", 64, 30.0), ("datafusion", 64, 52.0), ("acero", 64, 100.0)],
+    )
+    chdb_sweep = _scaling_dir(
+        tmp_path, "chdb_sweep", "b" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("chdb", 64, 54.0)],
+    )
+    _edit_report(chdb_sweep, "chdb-64t.json", lambda r: r.update(version="4.5.1"))
+    polars_sweep = _scaling_dir(
+        tmp_path, "polars_sweep", "c" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("polars", 64, 16.0)],
+    )
+    _edit_report(polars_sweep, "polars-64t.json", lambda r: r.update(version="2.2.0"))
+    primary = _scaling_dir(
+        tmp_path, "primary", "d" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("quixote", 64, 12.0), ("quixote-sql", 64, 16.2)],
+    )
+
+    out_dir = tmp_path / "assets"
+    monkeypatch.setattr(sys, "argv", [
+        "render_benchmark_charts.py", "--scaling-dir", str(primary),
+        "--baseline-dir", str(polars_sweep),
+        "--baseline-dir", str(chdb_sweep),
+        "--baseline-dir", str(competitors),
+        "--exclude-engine", "acero",
+        "--out-dir", str(out_dir),
+    ])
+    charts.main()
+
+    for mode in ("light", "dark"):
+        scaling = (out_dir / f"tpch-scaling-{mode}.svg").read_text()
+        ET.fromstring(scaling)
+        assert "chDB" in scaling and "chDB 4.5.1" in scaling and "54.0s" in scaling
+        assert "Acero" not in scaling
+
+        summary = (out_dir / f"tpch-64c-summary-{mode}.svg").read_text()
+        ET.fromstring(summary)
+        assert "chDB 4.5.1" in summary and "54.00 s" in summary
+        assert "Acero" not in summary
+
+    # run.summarize includes the chDB column when present.
+    _rewrite(chdb_sweep / "suite.json", lambda m: m.update(data_scale="100"))
+    summary_md = bench_run.summarize(chdb_sweep)
+    assert "| Threads | chDB |" in summary_md
+    assert "| 64 | 54.00 |" in summary_md
+
+    # --exclude-engine requires --scaling-dir.
+    monkeypatch.setattr(sys, "argv", ["render_benchmark_charts.py", "--exclude-engine", "acero"])
+    with pytest.raises(SystemExit) as exc:
+        charts.main()
+    assert exc.value.code == 2
+    assert "--exclude-engine requires --scaling-dir" in capsys.readouterr().err
