@@ -1348,12 +1348,11 @@ BoundPlan BindDistinctAggregates(const BoundPlan& input, const std::vector<Expr>
   // COUNT then drops the null suffix but retains its group.
   const bool unique_tuples = distinct_columns.size() == 1 && std::ranges::all_of(group.values,
       [](const auto& value) { return value->op == Op::CountDistinct; });
-  if (!unique_tuples && distinct_columns.size() == 1) {
-    if (auto grouped = GroupTwice(operands, keys.size(), distinct_columns.front(), group)) {
-      result.upstream = std::make_shared<BoundPlan>(std::move(*grouped));
-      return result;
-    }
-  }
+  // Grouping twice is the faster plan. It is built here, from the operands as they are before the
+  // sorting plan below rearranges them, and keeps that plan as the one to fall back on.
+  std::optional<BoundPlan> grouped;
+  if (!unique_tuples && distinct_columns.size() == 1)
+    grouped = GroupTwice(operands, keys.size(), distinct_columns.front(), group);
   if (unique_tuples) {
     operands = BindDistinct(operands);
   } else {
@@ -1383,9 +1382,23 @@ BoundPlan BindDistinctAggregates(const BoundPlan& input, const std::vector<Expr>
   }
   group.upstream = std::make_shared<BoundPlan>(std::move(operands));
   result.upstream = std::make_shared<BoundPlan>(std::move(group));
+  if (grouped) {
+    grouped->sorted = std::move(result.upstream);
+    result.upstream = std::make_shared<BoundPlan>(std::move(*grouped));
+  }
   return result;
 }
 }  // namespace
+
+std::shared_ptr<const BoundPlan> TakeSortedPlans(std::shared_ptr<const BoundPlan> plan) {
+  if (!plan) return plan;
+  if (plan->sorted) return TakeSortedPlans(plan->sorted);
+  auto upstream = TakeSortedPlans(plan->upstream);
+  if (upstream == plan->upstream) return plan;
+  auto chosen = std::make_shared<BoundPlan>(*plan);
+  chosen->upstream = std::move(upstream);
+  return chosen;
+}
 
 BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
                       const std::vector<Expr>& aggregates) {

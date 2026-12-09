@@ -22,6 +22,11 @@ published to PyPI.
   normalization so nested Polars columns such as `list[str]`, structs with
   strings, `list[Categorical]` and maps with string views or dictionary keys
   import cleanly.
+- A distinct count beside other aggregates no longer fails for want of memory
+  where the sorting plan it replaced in 0.3.0 would have fitted. If the grouping
+  plan outgrows the query's memory limit, the query runs again on the sorting
+  plan. This applies to queries over tables and files; a query over a one-shot
+  Arrow stream, or one written to Parquet, fails as before.
 
 ## 0.3.0
 

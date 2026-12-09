@@ -153,6 +153,12 @@ to count across the whole input.
 --8<-- "examples/distinct_suppliers.py"
 ```
 
+A distinct count beside other values, such as a sum, is computed by grouping,
+which is fast and keeps one entry for each distinct value. If that outgrows the
+query's memory limit, the query runs again on a slower plan that sorts the rows,
+provided it reads tables or files. A query over a one-shot Arrow stream cannot
+read its input twice and fails with the memory limit error.
+
 ## Nested Arrow columns
 
 Use `qe.col("order").struct_field("items")` to select a struct field.

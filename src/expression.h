@@ -105,7 +105,13 @@ struct BoundPlan {
   std::shared_ptr<const WindowPlan> window;
   // Append a trailing UInt64 source-position column to each projected scan batch.
   bool emit_row_position = false;
+  // Another plan with this one's result, which sorts where this one groups. This one is faster and
+  // holds a group for each distinct value; the other holds each row once. Neither always needs less
+  // memory, so a query that runs out of it on this plan can be run again on the other.
+  std::shared_ptr<const BoundPlan> sorted;
 };
+// The chain with every plan that has a sorted alternative replaced by it, or `plan` itself where none has.
+std::shared_ptr<const BoundPlan> TakeSortedPlans(std::shared_ptr<const BoundPlan> plan);
 BoundPlan BindInput(const Schema& schema);
 BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate);
 BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions);

@@ -48,6 +48,11 @@ struct StreamData {
   std::shared_ptr<OutputState> output;
   Schema schema;
   bool closed = false, eof = false;
+  // Set where the query has a plan that needs less memory and can be run again: what to run, and
+  // how. `delivered` says the caller already holds some of this run's result.
+  std::shared_ptr<const QueryData> again;
+  ExecutionOptions options;
+  bool collect = false, delivered = false;
 };
 
 std::size_t InputContexts(const QueryData& data, ExecutionOptions options) {
@@ -60,7 +65,9 @@ std::size_t InputContexts(const QueryData& data, ExecutionOptions options) {
   return contexts;
 }
 
-std::unique_ptr<StreamData> StartExecution(const QueryData& data, ExecutionOptions options, bool collect) {
+std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData>& source, ExecutionOptions options,
+                                           bool collect, bool least_memory = false) {
+  const auto& data = *source;
   RuntimeAccess::CheckProcess(data.binding);
   const auto contexts = InputContexts(data, options);
   auto execution = std::make_unique<StreamData>();
@@ -70,7 +77,12 @@ std::unique_ptr<StreamData> StartExecution(const QueryData& data, ExecutionOptio
   if (options.profile) execution->StartProfile(data.binding);
   auto output = execution->output;
   auto pipeline = PrepareQuery(data, output, collect, contexts,
-                              RuntimeAccess::MemoryLimit(data.binding, options.memory_limit));
+                              RuntimeAccess::MemoryLimit(data.binding, options.memory_limit), least_memory);
+  if (pipeline.can_use_less_memory) {
+    execution->again = source;
+    execution->options = options;
+    execution->collect = collect;
+  }
   auto cancel = [output, sources = std::move(pipeline.cancel_sources)] {
     output->Fail();
     if (sources) sources();
@@ -78,6 +90,27 @@ std::unique_ptr<StreamData> StartExecution(const QueryData& data, ExecutionOptio
   execution->query = RuntimeAccess::Start(data.binding, std::move(pipeline.invoke),
       options.memory_limit, std::move(cancel), contexts, pipeline.reservation, pipeline.serial_start, execution->profiler);
   return execution;
+}
+
+// Where `error` is the memory limit, met before the caller got anything from a query that has a
+// plan needing less memory, starts that plan in place of the failed run and returns true. The
+// failed run has ended and given its memory back.
+bool RunWithLessMemory(std::unique_ptr<StreamData>& data, const std::exception_ptr& error) {
+  if (!data->again || data->delivered) return false;
+  try {
+    std::rethrow_exception(error);
+  } catch (const EngineError& failure) {
+    if (failure.code() != ErrorCode::ResourceLimit) return false;
+  } catch (...) {
+    return false;
+  }
+  auto fresh = StartExecution(data->again, data->options, data->collect, true);
+  // A cursor made from the stream already holds the place its profile will be published. The
+  // profile is the second run's; the failed run publishes none.
+  if (data->completion && fresh->completion) fresh->completion = std::move(data->completion);
+  data->profiler.reset();
+  data = std::move(fresh);
+  return true;
 }
 }  // namespace quixote::detail
 
@@ -263,7 +296,7 @@ Table Query::Collect(ExecutionOptions options) const {
 }
 
 ResultStream Query::Stream(ExecutionOptions options) const {
-  return ResultStream(detail::StartExecution(*data_, options, false));
+  return ResultStream(detail::StartExecution(data_, options, false));
 }
 ResultStream::ResultStream(std::unique_ptr<detail::StreamData> data) : data_(std::move(data)) {}
 ResultStream::~ResultStream() = default;
@@ -287,10 +320,19 @@ bool ResultStream::WaitFor(std::chrono::milliseconds duration) {
   // callers can continue checking signals while a cancelled producer settles.
   lock.unlock();
   const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
-  return data_->query->WaitFor(std::max(remaining, std::chrono::milliseconds{0}));
+  if (!data_->query->WaitFor(std::max(remaining, std::chrono::milliseconds{0}))) return false;
+  // A run that met the memory limit may have another plan to run; the caller goes on waiting for it.
+  try {
+    data_->query->Wait();
+  } catch (...) {
+    if (detail::RunWithLessMemory(data_, std::current_exception())) return false;
+  }
+  return true;
 }
 std::optional<Batch> ResultStream::Next() {
   if (!data_ || data_->closed || data_->eof) return {};
+  // Waiting is where a run that met the memory limit gives way to the plan that needs less.
+  while (!WaitFor(std::chrono::seconds{1})) {}
   (void)data_->query->WaitFor(std::chrono::milliseconds{0});
   std::optional<Batch> result;
   try {
@@ -304,8 +346,14 @@ std::optional<Batch> ResultStream::Next() {
         output.batch.reset();
       }
     }
-    if (result) data_->query->Wake();
-    else { data_->query->Wait(); data_->eof = true; data_->FinishProfile(); }
+    if (result) {
+      data_->delivered = true;
+      data_->query->Wake();
+    } else {
+      data_->query->Wait();
+      data_->eof = true;
+      data_->FinishProfile();
+    }
   } catch (...) {
     data_->query->Fail(std::current_exception());
     data_->query->Wait();
@@ -327,7 +375,7 @@ void ResultStream::Close() { if (data_) data_->Close(); }
 namespace quixote::detail {
 Collection QueryAccess::StartCollect(const Query& query, ExecutionOptions options) {
   RuntimeAccess::CheckExternal(query.data_->binding);
-  return Collection(StartExecution(*query.data_, options, true));
+  return Collection(StartExecution(query.data_, options, true));
 }
 const Schema& QueryAccess::OutputSchema(const Query& query) { return query.data_->plan->schema; }
 const QueryData& QueryAccess::Data(const Query& query) { return *query.data_; }
@@ -435,10 +483,19 @@ bool Collection::WaitFor(std::chrono::milliseconds duration) {
   if (!output.failed) return true;
   lock.unlock();
   const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
-  return data_->query->WaitFor(std::max(remaining, std::chrono::milliseconds{0}));
+  if (!data_->query->WaitFor(std::max(remaining, std::chrono::milliseconds{0}))) return false;
+  // A run that met the memory limit may have another plan to run; the caller goes on waiting for it.
+  try {
+    data_->query->Wait();
+  } catch (...) {
+    if (RunWithLessMemory(data_, std::current_exception())) return false;
+  }
+  return true;
 }
 Table Collection::Finish() {
   if (!data_ || data_->closed || data_->eof) throw EngineError(ErrorCode::Invalid, "collection is closed or consumed");
+  // Waiting is where a run that met the memory limit gives way to the plan that needs less.
+  while (!WaitFor(std::chrono::seconds{1})) {}
   (void)data_->query->WaitFor(std::chrono::milliseconds{0});
   std::optional<Table> result;
   try {

@@ -343,11 +343,21 @@ class SharedPlanner {
 };
 }  // namespace
 
+// Whether a second execution can read everything `input` delivers: tables and scans, and joins and
+// set operations of them. A stream is spent by its first reader.
+bool ReadsAgain(const Input& input) {
+  if (input.join) return ReadsAgain(*input.join->left.input) && ReadsAgain(*input.join->right.input);
+  if (input.set_op) return ReadsAgain(*input.set_op->left.input) && ReadsAgain(*input.set_op->right.input);
+  return input.table.has_value() || input.scan != nullptr;
+}
+
 PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState> output,
-                              bool collect, size_t contexts, uint64_t limit) {
+                              bool collect, size_t contexts, uint64_t limit, bool least_memory) {
   const bool spill_enabled = RuntimeAccess::Ledger(data.binding)->spill != nullptr;
   // A union drives one branch at a time. Its repeated one-shot inputs replay
   // on demand, including when the first branch is an unbounded stream.
+  const auto sorted = TakeSortedPlans(data.plan);
+  const bool can_use_less_memory = !least_memory && sorted != data.plan && ReadsAgain(*data.input);
   JoinChild root{data.input, data.plan};
   std::vector<SharedProducer> producers;
   if (data.input->join || data.input->set_op) {
@@ -361,8 +371,11 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
       }
     }
   }
+  if (least_memory) root.plan = TakeSortedPlans(root.plan);
   PruneColumns(root, producers);
-  return MakePipeline(ReuseGroupedProbePages(root.input), root.plan, std::move(output), collect, contexts, limit,
-                      producers, spill_enabled);
+  auto pipeline = MakePipeline(ReuseGroupedProbePages(root.input), root.plan, std::move(output), collect, contexts,
+                               limit, producers, spill_enabled);
+  pipeline.can_use_less_memory = can_use_less_memory;
+  return pipeline;
 }
 }  // namespace quixote::detail

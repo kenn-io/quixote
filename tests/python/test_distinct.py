@@ -214,3 +214,59 @@ def test_one_distinct_count_beside_other_aggregates_groups_twice(threads):
             query = session.sql(sql)
             assert "mark distinct" in query.explain()
             assert pa.table(query.collect()).to_pylist() == db.sql(sql).to_arrow_table().to_pylist(), sql
+
+
+def test_a_distinct_count_that_outgrows_its_memory_runs_again_sorted():
+    # Every row is its own (k, x) group, so grouping twice holds a group for each row. Sorting holds
+    # each row once, which is less.
+    n = 200_000
+    table = pa.table({"k": pa.array([i % 50 for i in range(n)], pa.int64()), "x": pa.array(list(range(n)), pa.int64()),
+                      "d": pa.array([Decimal(i % 3000) / 100 for i in range(n)], pa.decimal128(12, 2)),
+                      "few": pa.array([i % 10 for i in range(n)], pa.int64())})
+    other = pa.table({"k": pa.array(list(range(50)), pa.int64()), "name": [f"n{i}" for i in range(50)]})
+    sql = "SELECT k, count(DISTINCT x) AS dx, sum(d) AS td, count(*) AS n FROM t GROUP BY k"
+    joined = "SELECT o.name, count(DISTINCT t.x) AS dx, sum(t.d) AS td FROM t JOIN o ON t.k = o.k GROUP BY o.name"
+    ordered = lambda rows: sorted(rows, key=lambda row: str(next(iter(row.values()))))
+
+    def run(query, **options):
+        # The rows in key order, and the operators of the run that produced them.
+        result = query.collect(profile=True, **options)
+        return ordered(pa.table(result).to_pylist()), [op["name"] for op in result.profile.to_dict()["operators"]]
+
+    with make_runtime(cpu_threads=2) as runtime:
+        with qe.Session(runtime, query_memory_limit="512 MiB") as roomy:
+            roomy.register("t", table)
+            roomy.register("o", other)
+            want, operators = run(roomy.sql(sql))
+            assert "Sort" not in operators and operators.count("GroupBy") == 2
+            assert [row["dx"] for row in want] == [n // 50] * 50
+            want_joined, operators = run(roomy.sql(joined))
+            assert "Sort" not in operators
+            # One execution with less memory than the groups need gives the same rows, sorted.
+            rows, operators = run(roomy.sql(sql), memory_limit="32 MiB")
+            assert rows == want and "Sort" in operators
+        with qe.Session(runtime, query_memory_limit="32 MiB") as tight:
+            tight.register("t", table)
+            tight.register("o", other)
+            rows, operators = run(tight.sql(sql))
+            assert rows == want and "Sort" in operators
+            # A stream of results runs again too, before it has delivered anything.
+            with tight.sql(sql).stream() as stream:
+                assert ordered(pa.Table.from_batches([pa.record_batch(b) for b in stream]).to_pylist()) == want
+            # So does a join of tables, which can be read again.
+            rows, operators = run(tight.sql(joined))
+            assert rows == want_joined and "Sort" in operators
+            # An Arrow stream is spent by its first reader, so it has no second run.
+            spent = tight.from_arrow(table).group_by("k").agg(
+                qe.col("x").count_distinct().alias("dx"), qe.col("d").sum().alias("td"), qe.count_rows().alias("n"))
+            with pytest.raises(qe.ResourceLimitError):
+                spent.collect()
+        # Ten distinct values need ten groups a key, where the sorted rows would not fit. Grouping
+        # twice is still what runs.
+        with qe.Session(runtime, query_memory_limit="6 MiB") as small:
+            small.register("t", table)
+            rows, operators = run(small.sql("SELECT k, count(DISTINCT few) AS dx, count(*) AS n FROM t GROUP BY k"))
+            assert "Sort" not in operators and [row["dx"] for row in rows] == [1] * 50
+            # Where neither plan fits, the query fails as it did.
+            with pytest.raises(qe.ResourceLimitError):
+                small.sql(sql).collect()

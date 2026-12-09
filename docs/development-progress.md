@@ -1052,6 +1052,51 @@ Still open at 64 cores:
     - A pool with one short string now takes a 1 KiB block where it took one
       small allocation.
     - Measured on Linux x86-64 only.
+- **A distinct count that outgrows its memory runs again sorted (#184):**
+  grouping twice, the plan for one `COUNT(DISTINCT)` beside other reductions,
+  holds a group for each distinct (keys, value); the sorting plan it replaced
+  holds each row once. Where the pairs are nearly as many as the rows the
+  groups need 2 to 3 times what the sorted rows do, so 0.3.0 fails some
+  queries with the memory limit that 0.2.0 ran: `count(DISTINCT o_custkey),
+  sum(o_totalprice)` over 15M orders needs 1.5 GiB grouped and 0.67 GiB
+  sorted. Neither plan always needs less, though. With few distinct values
+  the groups are few and the sorted rows are not: `count(DISTINCT
+  l_suppkey)` over 60M rows needs 0.2 GiB grouped and 2.5 GiB sorted.
+  A check before the query starts cannot tell these apart. One was built,
+  taking the grouping plan only where a group for every row fits the limit,
+  and measured: it sent the second query to the sorting plan under a 1 GiB
+  limit, where it failed, and it sorted queries that fit with room to spare
+  (all six at 4 GiB), because the true peak is a third of the worst case. An estimate of the sorted rows' size erred the other way. So the
+  choice is made by running: binding keeps both plans, the grouping plan
+  runs first, and where it meets the memory limit before delivering
+  anything and its inputs can be read again, the query runs again on the
+  sorting plan. Six queries at SF 10 on 16 threads (a shared 128-CPU host,
+  one run each, load averages of 7 to 24; time, and peak working memory):
+
+  | Query | Limit | 0.3.0 | This change |
+  | --- | ---: | --- | --- |
+  | `orders`: distinct `o_custkey`, `sum` | 1 GiB | fails | sorted, 3.3 s, 0.67 GiB |
+  | `orders` by `o_orderpriority`: distinct `o_custkey`, `sum` | 1 GiB | fails | sorted, 5.3 s, 0.85 GiB |
+  | `orders` by `o_custkey`: distinct `o_clerk`, `count` | 1 GiB | fails | sorted, 6.1 s, 0.83 GiB |
+  | `orders JOIN customer` by `c_mktsegment`: distinct `o_custkey`, `sum` | 1 GiB | fails | sorted, 6.1 s, 0.86 GiB |
+  | `lineitem`: distinct `l_suppkey`, `count`, `sum` | 1 GiB | grouped, 0.25 s, 0.2 GiB | grouped, 0.2 s, 0.2 GiB |
+  | `lineitem` by `l_returnflag`: distinct `l_partkey`, `sum` | 1 GiB | fails | fails: neither plan fits |
+  | the same | 4 GiB | fails | sorted, 21.3 s, 3.0 GiB |
+  | the same | 8 GiB | grouped, 3.1 s, 6.0 GiB | grouped, 3.1 s, 6.0 GiB |
+  | the other five | 4 GiB and up | grouped, 0.2–0.9 s | grouped, 0.2–0.9 s |
+
+  Limitations:
+    - The failed run is paid for: it took 0.26–1.2 s here before it met the
+      limit, on top of the 2.7–19 s of the sorting plan.
+    - A stream is spent by its first reader, so a query over a one-shot
+      Arrow source has no second run and fails as in 0.3.0. So does a query
+      written to Parquet, whose writer has no restart.
+    - Only a query whose own plan has the distinct count runs again. One
+      inside a join input or a union branch fails as before.
+    - A spill directory makes the question moot: grouping spills and fits
+      (2.4–13 s at 1 GiB for four `orders` queries).
+    - The plan that `explain()` prints is the first one tried.
+    - Measured on Linux x86-64 only.
 - **A merge starts the loads for a string key a few rows ahead (#148):**
   interning a string from another pool waits for three loads in turn: the
   source pool's entry, the string's bytes and the slot in the destination.

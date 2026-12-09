@@ -199,6 +199,46 @@ void DistinctPrefixStreamClosedEarly() {
   CHECK(groups > 0);
 }
 
+// A distinct count beside a sum groups twice, which holds a group for each distinct (key, value):
+// here one a row. Sorting the rows needs less. Under a limit the groups outgrow, a collected query
+// and a stream both give the result of a second run that sorts, and a larger limit never sorts.
+void DistinctCountRunsAgainSortedWhenItsGroupsOutgrowMemory() {
+  auto runtime = MakeTestRuntime({2, 1, 1 << 30});
+  Session session(runtime, 512 << 20);
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"x", Type::Int64, true, {}}}, {}};
+  constexpr int64_t rows = 200000, keys = 50;
+  std::vector<Cell> k, x;
+  for (int64_t i = 0; i < rows; ++i) {
+    k.push_back(i % keys);
+    x.push_back(i);
+  }
+  auto query = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {k, x})}))
+      .GroupBy({Col("k")}, {Col("x").CountDistinct().Alias("dx"), Col("x").Sum().Alias("total"), CountRows().Alias("n")});
+  const auto check = [&](const Table& result) {
+    CHECK(result.num_rows() == keys);
+    const auto key = Values(result, 0), distinct = Values(result, 1), total = Values(result, 2);
+    for (size_t r = 0; r < key.size(); ++r) {
+      CHECK(distinct[r] == Cell{rows / keys});
+      // The values of key j are j, j + 50, ..., j + 199950.
+      CHECK(total[r] == Cell{(rows / keys) * *key[r] + keys * (rows / keys) * (rows / keys - 1) / 2});
+    }
+  };
+  check(query.Collect({.max_contexts = 2}));
+  check(query.Collect({.memory_limit = 32 << 20, .max_contexts = 2}));
+  auto stream = query.Stream({.memory_limit = 32 << 20, .max_contexts = 2});
+  std::vector<Batch> batches;
+  while (auto batch = stream.Next()) batches.push_back(std::move(*batch));
+  check(Table::FromBatches(query.schema(), std::move(batches)));
+  // Neither plan fits one megabyte, and the failure is still the memory limit.
+  try {
+    (void)query.Collect({.memory_limit = 1 << 20, .max_contexts = 2});
+    CHECK(false);
+  } catch (const EngineError& error) {
+    CHECK(error.code() == ErrorCode::ResourceLimit);
+  }
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
 // The inputs of the merge are freed before the first group is emitted, also
 // when the merge has fewer destinations than contexts and feeds another stage.
 void MergeInputsFreedBeforeOutput() {
@@ -1182,6 +1222,7 @@ int main(int argc, char** argv) {
     LargeIntegerGroupsWithNulls();
 #endif
     GrowthStreamingAndBudget(); FailureAndCancellation();
+    DistinctCountRunsAgainSortedWhenItsGroupsOutgrowMemory();
     AnyValueStringsAreShared();
     StringPoolKeepsStringsInPlace();
     MergeYieldsAndCancels(false); MergeYieldsAndCancels(true);

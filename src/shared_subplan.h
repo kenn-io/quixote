@@ -52,6 +52,7 @@ struct QueryData {
   static std::shared_ptr<QueryData> Derive(std::shared_ptr<const QueryData> parent, BindUnary bind);
 };
 
+// `least_memory` takes the sorting plan wherever a plan has one in place of grouping.
 PreparedPipeline PrepareQuery(const QueryData&, std::shared_ptr<OutputState>, bool collect,
-                              size_t contexts, uint64_t limit);
+                              size_t contexts, uint64_t limit, bool least_memory = false);
 }  // namespace quixote::detail
