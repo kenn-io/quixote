@@ -678,6 +678,25 @@ def _peak_working_gib(report: dict | None) -> float | None:
     return (max(peaks) / (1024.0 ** 3)) if peaks else None
 
 
+def _query_memory_budget_label(data: dict, threads: int) -> str:
+    """Format the per-query memory budget recorded on the plotted Quixote report(s), or '' if unset."""
+    reports = data.get("reports") or {}
+    present: list[tuple[str, str | None]] = []
+    for eng, label in (("quixote", "plans"), ("quixote-sql", "SQL")):
+        rep = reports.get(eng, {}).get(threads)
+        if rep is None:
+            continue
+        limit = rep.get("query_memory_limit") or (rep.get("settings") or {}).get("query_memory_limit")
+        present.append((label, str(limit).strip() if limit else None))
+    if not present or any(limit is None for _, limit in present):
+        return ""
+    limits = [limit for _, limit in present]
+    if len(set(limits)) == 1:
+        return f" ({limits[0]}/query budget)"
+    detail = ", ".join(f"{label} {limit}" for label, limit in present)
+    return f" ({detail}/query budget)"
+
+
 def render_headline_bar_svg(data: dict, mode: str, *, threads: int | None = None) -> str:
     """Grouped horizontal bar chart at one core count separating unmodified SQL from hand-written plans."""
     p = PALETTES[mode]
@@ -799,8 +818,12 @@ def render_headline_bar_svg(data: dict, mode: str, *, threads: int | None = None
         if records and all("other_cpu_s" in r for r in records)
         else "other processes not measured"
     )
-    line1 = f"Measured by benchmarks/tpch/suite.py · one thread per pinned physical core · {quiet_part} · 22/22 verified"
-    built_parts = [f"{_quixote_rev_label(data)} (8 GiB/query budget)"]
+    line1_parts = ["Measured by benchmarks/tpch/suite.py"]
+    if suite.get("pin") == "physical":
+        line1_parts.append("one thread per pinned physical core")
+    line1_parts.extend([quiet_part, "22/22 verified"])
+    line1 = " · ".join(line1_parts)
+    built_parts = [f"{_quixote_rev_label(data)}{_query_memory_budget_label(data, t)}"]
     for eng, label in (("polars", "Polars"), ("duckdb", "DuckDB"), ("chdb", "chDB"), ("acero", "Arrow Acero"), ("datafusion", "DataFusion")):
         if eng in totals and t in totals[eng]:
             built_parts.append(f'{label} {versions.get(eng, "?")}')
@@ -850,12 +873,13 @@ def render_per_query_comparison_svg(data: dict, mode: str, *, threads: int | Non
     dk_ver = versions.get("duckdb", "")
     dk_label = f"DuckDB {dk_ver} SQL".strip()
 
+    pin_part = f"{t} pinned physical cores" if suite.get("pin") == "physical" else f"{t} threads"
     out = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" '
         f'aria-label="{workload} per-query latency at {t} cores: Quixote hand-written plans vs Quixote SQL vs DuckDB SQL">',
         f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12" fill="{p["card_bg"]}" stroke="{p["border"]}"/>',
         f'  <text x="24" y="32" font-family="{FONT_SANS}" font-size="15" font-weight="650" fill="{p["text"]}">{workload} per-query latency: plans vs. SQL ({t} cores)</text>',
-        f'  <text x="24" y="50" font-family="{FONT_SANS}" font-size="11.5" fill="{p["subtle"]}">{cpu} · {t} pinned physical cores · median of {suite.get("timed_runs", "?")} runs · lower is better</text>',
+        f'  <text x="24" y="50" font-family="{FONT_SANS}" font-size="11.5" fill="{p["subtle"]}">{cpu} · {pin_part} · median of {suite.get("timed_runs", "?")} runs · lower is better</text>',
     ]
 
     legend = [
@@ -924,7 +948,7 @@ def render_per_query_comparison_svg(data: dict, mode: str, *, threads: int | Non
         else "other processes not measured"
     )
     prov_line = (
-        f"Measured by benchmarks/tpch/suite.py · {_quixote_rev_label(data)} (8 GiB/query budget) · "
+        f"Measured by benchmarks/tpch/suite.py · {_quixote_rev_label(data)}{_query_memory_budget_label(data, t)} · "
         f"DuckDB {dk_ver or '?'} · {quiet_part} · 22/22 verified"
     )
     out.append(f'  <text x="24" y="{h - 40}" font-family="{FONT_SANS}" font-size="10.5" font-weight="550" fill="{p["muted"]}">{summary_line}</text>')

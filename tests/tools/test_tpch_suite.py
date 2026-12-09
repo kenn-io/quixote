@@ -981,3 +981,55 @@ def test_chdb_suite_command_and_exclude_engine_rendering(tmp_path: Path, monkeyp
         charts.main()
     assert exc.value.code == 2
     assert "--exclude-engine requires --scaling-dir" in capsys.readouterr().err
+
+
+def test_headline_and_per_query_captions_reflect_recorded_pinning_and_memory_budget(tmp_path: Path):
+    import xml.etree.ElementTree as ET
+
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import render_benchmark_charts as charts
+
+    # Unpinned run with non-default query memory limit (32 GiB): must neither claim
+    # pinned physical cores nor hardcode an 8 GiB/query budget.
+    unpinned = _scaling_dir(
+        tmp_path, "unpinned", "a" * 40, "Apple M4",
+        [("quixote", 8, 12.0), ("quixote-sql", 8, 16.0), ("duckdb", 8, 30.0)],
+    )
+    _rewrite(unpinned / "suite.json", lambda m: m.update(pin="none"))
+    for name in ("quixote-8t.json", "quixote-sql-8t.json"):
+        _edit_report(unpinned, name, lambda r: r.update(query_memory_limit="32 GiB"))
+
+    data = charts.load_scaling(unpinned)
+    summary_svg = charts.render_headline_bar_svg(data, "light", threads=8)
+    queries_svg = charts.render_per_query_comparison_svg(data, "light", threads=8)
+    ET.fromstring(summary_svg)
+    ET.fromstring(queries_svg)
+
+    assert "pinned physical core" not in summary_svg
+    assert "8 GiB/query budget" not in summary_svg
+    assert "(32 GiB/query budget)" in summary_svg
+
+    assert "pinned physical cores" not in queries_svg
+    assert "8 threads" in queries_svg
+    assert "8 GiB/query budget" not in queries_svg
+    assert "(32 GiB/query budget)" in queries_svg
+
+    # Missing query_memory_limit omits any budget claim instead of fabricating one.
+    no_budget = _scaling_dir(
+        tmp_path, "no_budget", "b" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("quixote", 8, 12.0), ("quixote-sql", 8, 16.0), ("duckdb", 8, 30.0)],
+    )
+    nb_data = charts.load_scaling(no_budget)
+    nb_summary = charts.render_headline_bar_svg(nb_data, "dark", threads=8)
+    nb_queries = charts.render_per_query_comparison_svg(nb_data, "dark", threads=8)
+    ET.fromstring(nb_summary)
+    ET.fromstring(nb_queries)
+    assert "budget" not in nb_summary and "one thread per pinned physical core" in nb_summary
+    assert "budget" not in nb_queries and "8 pinned physical cores" in nb_queries
+
+    # Distinct budgets across plans and SQL are reported separately.
+    _edit_report(no_budget, "quixote-8t.json", lambda r: r.update(query_memory_limit="8 GiB"))
+    _edit_report(no_budget, "quixote-sql-8t.json", lambda r: r.update(query_memory_limit="16 GiB"))
+    split_data = charts.load_scaling(no_budget)
+    assert "(plans 8 GiB, SQL 16 GiB/query budget)" in charts.render_headline_bar_svg(split_data, "light", threads=8)
+    assert "(plans 8 GiB, SQL 16 GiB/query budget)" in charts.render_per_query_comparison_svg(split_data, "light", threads=8)
