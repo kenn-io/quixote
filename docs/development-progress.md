@@ -928,6 +928,41 @@ Still open at 64 cores:
       they already had. Sorts with a small `LIMIT` and merges of spilled
       runs are unchanged.
     - Measured on Linux x86-64 only.
+- **Functions that build a string no longer allocate one for every row:**
+  `upper(c_comment)` over 1.5M customers took about 400 ms on one thread,
+  630 ms on four and about 1,000 ms on sixteen, and its CPU time rose from
+  0.3 s to 11.9 s.
+  `upper`, `lower`, `||`, `concat_ws`, `replace`, `regexp_replace` and the
+  casts of numbers to strings each kept a `std::pmr::string` for every row of
+  a batch. A string over 15 bytes was allocated and freed through the query
+  budget, and every thread of the query met on the budget's shared counters
+  twice a row. An expression now writes the strings of a batch one after
+  another into blocks owned by its scratch slot (4 KiB doubling to 1 MiB, a
+  longer string in a block of its own), keeps one block for the next batch,
+  and builds a string of unknown length in one reused buffer first. Measured
+  on a shared 128-CPU host (SF 10 `customer`, `sum(length(f(...)))`, 16
+  threads under a CPU quota, `a4cfff8` against this change, three alternating
+  rounds of best-of-3, load averages of 5 to 7; one round on one thread):
+
+  | Function | 16 threads before | After | 1 thread before | After |
+  | --- | ---: | ---: | ---: | ---: |
+  | `upper(c_comment)` | 1,016–1,112 ms | 43–46 ms | 347 ms | 197 ms |
+  | `lower(c_comment)` | 932–1,209 ms | 44–46 ms | 277 ms | 196 ms |
+  | `c_name \|\| c_address` | 805–1,046 ms | 14–15 ms | 215 ms | 131 ms |
+  | `concat_ws('-', c_name, c_phone, c_mktsegment)` | 1,559–1,754 ms | 15–16 ms | 294 ms | 155 ms |
+  | `replace(c_comment, 'e', 'EE')` | 2,591–2,815 ms | 52–53 ms | 578 ms | 329 ms |
+  | `regexp_replace(c_comment, '[aeiou]+', '-', 'g')` | 1,384–1,503 ms | 1,146–1,255 ms | 11.6 s | 11.5 s |
+  | `CAST(o_orderkey AS VARCHAR)` (15M rows) | 38–39 ms | 38–42 ms | 488 ms | 505 ms |
+
+  `length(c_comment)` and `substr(c_comment, 3, 10)`, which build nothing,
+  took 14–15 ms before and 13–17 ms after. Limitations:
+    - `regexp_replace` gains little: its time is the regular expression
+      engine's, about 7.7 µs a row here.
+    - The casts did not change: their strings are short enough to have needed
+      no allocation.
+    - Other code that allocates through the budget once a row or once a group
+      will meet the same counters. The budget itself is unchanged.
+    - Measured on Linux x86-64 only.
 - **String group keys are stored in blocks and found through a flat table
   (#148):** the note above on keeping a key's hash ends with the string
   pool's `Intern` still taking the same share of CPU, as cache misses on the

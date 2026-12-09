@@ -94,16 +94,47 @@ struct KeptStrings {
   size_t Keep(std::pmr::vector<std::pmr::string>& strings, std::string_view text, const void* column);
 };
 
+// The bytes of the strings an expression builds for one batch, one after
+// another in blocks that do not move, so the views it hands out stay valid
+// until Clear. A string of its own for every row went through the query
+// budget twice a row, and every thread of the query met on the budget's
+// counters: upper() over 1.5M rows took longer on 16 threads than on one.
+class BuiltText {
+ public:
+  explicit BuiltText(std::pmr::memory_resource* resource) : blocks_(resource) {}
+  // Room for `size` bytes.
+  char* Allocate(size_t size);
+  std::string_view Copy(std::string_view text) {
+    if (text.empty()) return {};
+    auto* bytes = Allocate(text.size());
+    std::memcpy(bytes, text.data(), text.size());
+    return {bytes, text.size()};
+  }
+  // Forgets the strings and keeps one block for the next batch.
+  void Clear();
+ private:
+  // Blocks double from the first size to the last; a longer string gets a block to itself.
+  static constexpr size_t kFirstBlock = 4096, kLastBlock = size_t{1} << 20;
+  std::pmr::vector<std::pmr::vector<char>> blocks_;
+};
+
 struct NestedScratch;
 struct KernelScratch {
   explicit KernelScratch(std::pmr::memory_resource* resource) : slots(resource), aggregate_storage(resource) {}
   struct Slot {
     explicit Slot(std::pmr::memory_resource* resource)
-        : values(resource), decimals(resource), strings(resource), owned_strings(resource), validity(resource), errors(resource) {}
+        : values(resource), decimals(resource), strings(resource), built(resource), building(resource), validity(resource), errors(resource) {}
     std::pmr::vector<int64_t> values;
     std::pmr::vector<Int128> decimals;
     std::pmr::vector<std::string_view> strings;
-    std::pmr::vector<std::pmr::string> owned_strings;
+    // The strings this slot's expression built, and one it is building.
+    BuiltText built;
+    std::pmr::string building;
+    // Before a batch of built strings. A very long string's storage is not kept.
+    void ResetBuilt() {
+      built.Clear();
+      if (building.capacity() > (size_t{1} << 20)) std::pmr::string(building.get_allocator()).swap(building);
+    }
     std::pmr::vector<uint8_t> validity;
     std::pmr::vector<uint8_t> errors;
     std::shared_ptr<NestedScratch> nested;

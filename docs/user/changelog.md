@@ -10,6 +10,10 @@ published to PyPI.
 
 ## Unreleased
 
+- `upper`, `lower`, `||`, `concat_ws` and `replace` no longer get slower as
+  threads are added. Over 1.5 million rows on 16 threads they take 15 to
+  50 ms where they took 0.8 to 2.8 seconds, and they are 1.4 to 1.9 times
+  faster on one thread.
 - `GROUP BY` on string columns with many distinct values is about 1.5 times
   faster, up to 2 times with several string keys, and uses 25 to 40% less
   memory. Grouping 1.5 million customers by name takes about 57 ms where it

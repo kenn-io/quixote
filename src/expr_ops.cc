@@ -246,10 +246,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     // Skipped lanes must not retain views into a previous batch.
     out.strings.assign(count, std::string_view{});
     result.strings = out.strings.data();
-    if (OwnsStringBytes(expr.op)) {
-      out.owned_strings.clear();
-      out.owned_strings.resize(selection ? selection->size() : count);
-    }
+    if (OwnsStringBytes(expr.op)) out.ResetBuilt();
   } else if (decimal) {
     out.decimals.resize(count);
     result.kind = Vector::Decimal128;
@@ -268,7 +265,6 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     out.validity.assign((count + 7) / 8, 0);
     result.validity = out.validity.data();
   }
-  if (expr.op == Op::ParseFloat32) out.owned_strings.resize(1);
   if (decimal || expr.op == Op::ParseInteger || expr.op == Op::ParseFloat32 || expr.op == Op::DateAddDays || expr.op == Op::DateTrunc || expr.op == Op::Abs ||
       expr.op == Op::RegexpReplace || left.errors || right.errors || other.errors)
     out.errors.assign((count + 7) / 8, 0);
@@ -393,8 +389,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           auto end = expr.left->type.is_unsigned_integer()
               ? std::to_chars(buf, std::end(buf), static_cast<uint64_t>(value)).ptr
               : std::to_chars(buf, std::end(buf), static_cast<int64_t>(value)).ptr;
-          out.owned_strings[j].assign(buf, end);
-          out.strings[row] = out.owned_strings[j];
+          out.strings[row] = out.built.Copy({buf, static_cast<size_t>(end - buf)});
           break;
         }
         case Op::ParseInteger: {
@@ -415,13 +410,12 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         case Op::FormatFloat32: {
           char text[48];
           auto end = std::to_chars(text, std::end(text), Float32Value(ReadLane(left, row))).ptr;
-          out.owned_strings[j].assign(text, end);
-          out.strings[row] = out.owned_strings[j];
+          out.strings[row] = out.built.Copy({text, static_cast<size_t>(end - text)});
           break;
         }
         case Op::ParseFloat32: {
           float value{};
-          failed = !ParseFloat32(text_at(row), out.owned_strings.front(), value);
+          failed = !ParseFloat32(text_at(row), out.building, value);
           out.values[row] = std::bit_cast<int32_t>(value);
           break;
         }
@@ -489,22 +483,23 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           const auto suffix = *ReadString(right, row);
           if (prefix.size() > max_bytes || suffix.size() > max_bytes - prefix.size())
             throw EngineError(ErrorCode::ResourceLimit, "concatenated text exceeds the output offset limit");
-          auto& value = out.owned_strings[j];
-          value.reserve(prefix.size() + suffix.size());
-          value.assign(prefix);
-          value.append(suffix);
-          out.strings[row] = value;
+          auto* value = out.built.Allocate(prefix.size() + suffix.size());
+          if (!prefix.empty()) std::memcpy(value, prefix.data(), prefix.size());
+          if (!suffix.empty()) std::memcpy(value + prefix.size(), suffix.data(), suffix.size());
+          out.strings[row] = {value, prefix.size() + suffix.size()};
           break;
         }
         case Op::Lower: case Op::Upper: {
-          auto& value = out.owned_strings[j];
-          value.assign(text_at(row));
-          if (expr.op == Op::Lower) {
-            for (auto& c : value) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-          } else {
-            for (auto& c : value) if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+          const auto text = text_at(row);
+          auto* value = out.built.Allocate(text.size());
+          // An ASCII letter of the other case is 32 away; every other byte is kept.
+          const char first = expr.op == Op::Lower ? 'A' : 'a';
+          const char shift = expr.op == Op::Lower ? 'a' - 'A' : 'A' - 'a';
+          for (size_t k = 0; k < text.size(); ++k) {
+            const char c = text[k];
+            value[k] = static_cast<unsigned char>(c - first) < 26 ? static_cast<char>(c + shift) : c;
           }
-          out.strings[row] = value;
+          out.strings[row] = {value, text.size()};
           break;
         }
         case Op::IsIn: {
@@ -533,13 +528,15 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         case Op::RegexpLike: out.values[row] = regex->Like(text_at(row)); break;
         case Op::RegexpExtract: out.strings[row] = regex->Extract(text_at(row), expr.value); break;
         case Op::RegexpReplace:
-          failed = !regex->Replace(text_at(row), expr.value != 0, max_bytes, out.owned_strings[j]);
-          if (!failed) out.strings[row] = out.owned_strings[j];
+          out.building.clear();
+          failed = !regex->Replace(text_at(row), expr.value != 0, max_bytes, out.building);
+          if (!failed) out.strings[row] = out.built.Copy(out.building);
           break;
         case Op::Replace: {
           auto text = text_at(row);
           const auto replacement = *ReadString(right, row);
-          auto& value = out.owned_strings[j];
+          auto& value = out.building;
+          value.clear();
           auto append = [&](std::string_view bytes) {
             if (bytes.size() > max_bytes - value.size())
               throw EngineError(ErrorCode::ResourceLimit, "replacement text exceeds the output offset limit");
@@ -553,7 +550,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
             }
           }
           append(text);
-          out.strings[row] = value;
+          out.strings[row] = out.built.Copy(value);
           break;
         }
         case Op::SplitPart: out.strings[row] = SplitPart(text_at(row), expr.text, expr.value); break;

@@ -2208,8 +2208,57 @@ void BetweenRangeSelectionTests() {
   CHECK(threw);
 }
 
+// The strings an expression builds for a batch stay where they are until the
+// next batch, whatever their lengths, and the store gives its memory back.
+void BuiltTextKeepsStringsUntilCleared() {
+  using namespace quixote::detail;
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 64 << 20);
+  BudgetResource resource(budget);
+  {
+    BuiltText built(&resource);
+    const auto text = [](size_t batch, size_t i) {
+      // Empty strings, short ones, and now and then one longer than any block.
+      if (i % 5000 == 77) return std::string((size_t{1} << 20) + batch + i % 3, char('A' + i % 26));
+      return std::string((i * 7 + batch) % 90, char('a' + (i + batch) % 26));
+    };
+    for (size_t batch = 0; batch < 4; ++batch) {
+      built.Clear();
+      const size_t rows = batch == 2 ? 100 : 20000;
+      std::vector<std::string_view> views;
+      for (size_t i = 0; i < rows; ++i) {
+        const auto value = text(batch, i);
+        if (i % 2) {
+          views.push_back(built.Copy(value));
+        } else {
+          auto* bytes = built.Allocate(value.size());
+          std::memcpy(bytes, value.data(), value.size());
+          views.emplace_back(bytes, value.size());
+        }
+      }
+      for (size_t i = 0; i < rows; ++i) CHECK(views[i] == text(batch, i));
+    }
+    // Batches of one size reuse the block the store kept: its memory stops
+    // growing, over more batches than one block could hold together.
+    uint64_t settled = 0;
+    for (size_t batch = 0; batch < 200; ++batch) {
+      built.Clear();
+      for (size_t i = 0; i < 1000; ++i) built.Copy("twenty bytes of text");
+      if (batch == 2) settled = ledger->stats().working_live_bytes;
+      if (batch > 2) CHECK(ledger->stats().working_live_bytes == settled);
+    }
+    // After a batch that ended on a long string, the store keeps no block of that size.
+    built.Clear();
+    built.Copy(std::string((size_t{4} << 20), 'x'));
+    built.Clear();
+    CHECK(ledger->stats().working_live_bytes < (size_t{1} << 20));
+  }
+  CHECK(ledger->stats().working_live_bytes == 0);
+}
+
 int main() {
   try {
+    BuiltTextKeepsStringsUntilCleared();
     TraceIdIgnoresHostLocale();
     FusedIntegerProfile();
     MaskedProjectionProfile();

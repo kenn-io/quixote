@@ -67,6 +67,32 @@ void StringPool::Grow() {
   slots_.swap(slots);
 }
 
+char* BuiltText::Allocate(size_t size) {
+  if (blocks_.empty() || blocks_.back().capacity() - blocks_.back().size() < size) {
+    const auto doubled = blocks_.empty() ? kFirstBlock : std::min(kLastBlock, 2 * blocks_.back().capacity());
+    blocks_.emplace_back().reserve(std::max(doubled, size));
+  }
+  // The block has room, so growing it does not move it.
+  auto& block = blocks_.back();
+  const auto at = block.size();
+  block.resize(at + size);
+  return block.data() + at;
+}
+
+void BuiltText::Clear() {
+  if (blocks_.empty()) return;
+  // The last block is the largest of the doubling ones. One made for a single long string is not kept.
+  if (blocks_.back().capacity() > kLastBlock) {
+    blocks_.clear();
+    return;
+  }
+  if (blocks_.size() > 1) {
+    std::swap(blocks_.front(), blocks_.back());
+    blocks_.resize(1);
+  }
+  blocks_.front().clear();
+}
+
 namespace {
 bool HasError(const Vector& value, uint64_t row) noexcept {
   return value.errors && bits::GetBit(value.errors, row);
@@ -260,8 +286,7 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
     auto& out = scratch.slots[slot];
     const auto rows = selection ? selection->size() : count;
     out.strings.assign(count, std::string_view{});
-    out.owned_strings.clear();
-    out.owned_strings.resize(rows);
+    out.ResetBuilt();
     if (expr.nullable) out.validity.assign((count + 7) / 8, 0);
     out.errors.assign((count + 7) / 8, 0);
     Vector result;
@@ -274,7 +299,8 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
       bool valid = !failed && IsValid(sep, row);
       if (valid) {
         const auto sep_sv = *ReadString(sep, row);
-        auto& buf = out.owned_strings[j];
+        auto& buf = out.building;
+        buf.clear();
         bool written = false;
         for (const auto& p : parts) {
           if (HasError(p, row)) { failed = true; break; }
@@ -286,7 +312,7 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
           buf.append(part_sv.data(), part_sv.size());
           written = true;
         }
-        if (!failed) out.strings[row] = buf;
+        if (!failed) out.strings[row] = out.built.Copy(buf);
       }
       if (failed) {
         bits::SetBitTo(out.errors.data(), row, true);
