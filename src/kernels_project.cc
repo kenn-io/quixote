@@ -174,11 +174,9 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
     const auto& expr = *plan.values[c];
     if (expr.type.is_nested() && expr.op != Op::Column) {
       scratch.next = 0;
-      scratch.error_message = {};
       auto value = Evaluate(scratch, expr, input, begin, count, selection);
-      if (AnyErrors(value, {}, count, selection, false))
-        throw EngineError(ErrorCode::Invalid, !scratch.error_message.empty()
-            ? std::string(scratch.error_message) : "nested expression overflow");
+      if (const auto row = FirstError(value, {}, count, selection, false))
+        ThrowFailure(scratch, expr, input, begin, count, *row);
       columns.push_back(PackCells(budget, expr.type, rows, [&](size_t i) {
         return CellAt(expr.type, value, filtered ? (*selection)[i] : i);
       }));
@@ -186,14 +184,12 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
     }
     if (expr.type.has_byte_offsets() && expr.op != Op::Column) {
       scratch.next = 0;
-      scratch.error_message = {};
       // MakeStrings checks the cumulative offsets of the selected output.
       // A final offset-width cast can therefore materialize its operand directly.
       const auto& operand = expr.op == Op::Cast && expr.left->type.has_byte_offsets() ? *expr.left : expr;
       auto value = Evaluate(scratch, operand, input, begin, count, selection);
-      if (AnyErrors(value, {}, count, selection, false))
-        throw EngineError(ErrorCode::Invalid, !scratch.error_message.empty()
-            ? std::string(scratch.error_message) : "string expression operand overflow");
+      if (const auto row = FirstError(value, {}, count, selection, false))
+        ThrowFailure(scratch, operand, input, begin, count, *row);
       columns.push_back(MakeStrings(budget, rows, expr.type.offset_width(), [&](size_t i) -> StringValue {
         auto row = filtered ? (*selection)[i] : i;
         return IsValid(value, row) ? ReadString(value, row) : std::nullopt;

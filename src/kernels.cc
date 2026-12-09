@@ -44,19 +44,67 @@ bool ValuesEqual(const Type& lt, const Vector& lv, const Type& rt, const Vector&
 }
 }  // namespace
 
-bool AnyErrors(const Vector& left, const Vector& right, uint64_t count,
-               Selection selection, bool strict) {
-  if (!left.errors && !right.errors) return false;
+std::optional<uint64_t> FirstError(const Vector& left, const Vector& right, uint64_t count,
+                                   Selection selection, bool strict) {
+  if (!left.errors && !right.errors) return std::nullopt;
   const auto failed = [&](uint64_t row) {
     return (!strict || (IsValid(left, row) && IsValid(right, row))) &&
            (HasError(left, row) || HasError(right, row));
   };
   if (selection) {
-    for (auto row : *selection) if (failed(row)) return true;
+    for (auto row : *selection) if (failed(row)) return row;
   } else {
-    for (uint64_t row = 0; row < count; ++row) if (failed(row)) return true;
+    for (uint64_t row = 0; row < count; ++row) if (failed(row)) return row;
   }
-  return false;
+  return std::nullopt;
+}
+
+std::string FailureMessage(const BoundExpr& expr) {
+  if (expr.op == Op::Assert) return expr.text;
+  if (expr.op == Op::Modulo) return "invalid modulo: division by zero or operand overflow";
+  if (expr.op == Op::Cast) return "cast overflow: a value does not fit " + expr.type.ToString();
+  if (expr.op == Op::ParseInteger || expr.op == Op::ParseFloat32)
+    return "invalid cast: a string cannot be converted to " + expr.type.ToString();
+  if (expr.type.id() == TypeId::Decimal128 || (expr.left && expr.left->type.id() == TypeId::Decimal128))
+    return "decimal arithmetic overflow";
+  if (expr.type.is_nested()) return "nested expression overflow";
+  if (expr.type.has_byte_offsets()) return "string expression overflow";
+  return "expression overflow";
+}
+
+void ThrowFailure(KernelScratch& scratch, const BoundExpr& expr, std::span<const Column> batch,
+                  uint64_t begin, uint64_t count, uint64_t row) {
+  const uint32_t rows[1] = {static_cast<uint32_t>(row)};
+  const auto fails = [&](const BoundExpr& operand) {
+    scratch.next = 0;
+    return HasError(Evaluate(scratch, operand, batch, begin, count, Selection(rows)), row);
+  };
+  // The operands of an operator, in the order it lists them.
+  const auto operand = [](auto& of, size_t index) -> decltype(&of.left) {
+    if (index == 0) return &of.left;
+    if (index == 1) return &of.right;
+    if (index == 2) return &of.otherwise;
+    return index - 3 < of.fields.size() ? &of.fields[index - 3] : nullptr;
+  };
+  for (const BoundExpr* failed = &expr;;) {
+    const BoundExpr* first = nullptr;
+    const BoundExpr* cause = nullptr;
+    for (size_t i = 0; !cause && operand(*failed, i); ++i) {
+      const auto& candidate = *operand(*failed, i);
+      if (!candidate || !fails(*candidate)) continue;
+      if (!first) first = candidate.get();
+      // An operator can discard an operand's failure, as CASE does for a branch
+      // it does not take. The operand is the cause if the operator succeeds
+      // with a constant in its place.
+      if (candidate->type.is_nested()) continue;
+      auto without = *failed;
+      *operand(without, i) = std::make_shared<BoundExpr>(BoundExpr{Op::Literal, candidate->type, false});
+      if (!fails(without)) cause = candidate.get();
+    }
+    // Without a single cause, as when two operands that are both used fail, name the first.
+    if (!first) throw EngineError(ErrorCode::Invalid, FailureMessage(*failed));
+    failed = cause ? cause : first;
+  }
 }
 
 Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const Column> batch,
@@ -160,7 +208,6 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
       if (HasError(left, row) || !IsValid(left, row) || !ReadLane(left, row)) {
         bits::SetBitTo(out.errors.data(), row, true);
         result.errors = out.errors.data();
-        if (!HasError(left, row) && scratch.error_message.empty()) scratch.error_message = expr.text;
       }
     }
     scratch.next = slot + 1;

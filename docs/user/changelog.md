@@ -10,6 +10,12 @@ published to PyPI.
 
 ## Unreleased
 
+- An expression that fails on a row now names what failed. A filter on
+  `a % b` with a zero divisor reports an invalid modulo, and a cast of a
+  value that does not fit reports `cast overflow: a value does not fit
+  int32`. Before, the message depended on where the expression was used: a
+  filter reported "decimal arithmetic overflow" and an aggregate "aggregate
+  operand overflow", whatever had gone wrong.
 - A correlated subquery whose aggregate reads a column of the outer query,
   such as `(SELECT sum(o2.amount * customer.rate) FROM orders o2 WHERE
   o2.cust = customer.id)`, now raises `NotImplementedError` with the

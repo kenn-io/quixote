@@ -20,8 +20,8 @@ void VisitGroupKey(GroupState& groups, KernelScratch& scratch, const BoundExpr& 
   }
   scratch.next = 0;
   const auto v = Evaluate(scratch, expr, batch, begin, count, selection);
-  if (AnyErrors(v, {}, count, selection, false))
-    throw EngineError(ErrorCode::Invalid, "group key overflow");
+  if (const auto row = FirstError(v, {}, count, selection, false))
+    ThrowFailure(scratch, expr, batch, begin, count, *row);
   const bool interned = InternedGroupKey(expr.type);
   fn([&](uint64_t row) -> int64_t {
     if (expr.type.has_byte_offsets()) return groups.strings.Intern(*ReadString(v, row));
@@ -312,7 +312,8 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
         const auto n = std::min<uint64_t>(512, count - first);
         scratch.next = 0;
         const auto v = Evaluate(scratch, *expr.left, input, begin + first, n, {}, true);
-        if (AnyErrors(v, {}, n, {}, false)) throw EngineError(ErrorCode::Invalid, "decimal arithmetic overflow");
+        if (const auto row = FirstError(v, {}, n, {}, false))
+          ThrowFailure(scratch, *expr.left, input, begin + first, n, *row);
         groups.AddDecimals(c, v, std::span(ids + first, n));
       }
       continue;
@@ -320,7 +321,8 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
     if (ExtendedAggregate(expr)) {
       scratch.next = 0;
       auto v = Evaluate(scratch,*expr.left,input,begin,count,selection);
-      if (AnyErrors(v, {}, count, selection, false)) throw EngineError(ErrorCode::Invalid, "aggregate operand overflow");
+      if (const auto row = FirstError(v, {}, count, selection, false))
+        ThrowFailure(scratch, *expr.left, input, begin, count, *row);
       for (size_t r = 0; r < rows; ++r) {
         auto id = ids[r];
         AccumulateExtended(expr,v,selection ? (*selection)[r] : r,state[size_t(id)*aggregates+c],

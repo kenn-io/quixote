@@ -20,7 +20,8 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
     if (ExtendedAggregate(expr)) {
       scratch.next = 0;
       auto v = Evaluate(scratch, *expr.left, input, begin, count, selection);
-      if (AnyErrors(v, {}, count, selection, false)) throw EngineError(ErrorCode::Invalid, "aggregate operand overflow");
+      if (const auto row = FirstError(v, {}, count, selection, false))
+        ThrowFailure(scratch, *expr.left, input, begin, count, *row);
       for (size_t r = 0; r < rows; ++r)
         AccumulateExtended(expr,v,selection ? (*selection)[r] : r, accumulator,
                            WideAggregate(expr) ? &decimals[c] : nullptr, scratch.aggregate_storage);
