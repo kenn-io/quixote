@@ -10,6 +10,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <string>
@@ -33,10 +34,6 @@ void CheckSchemaTree(const ArrowSchema* schema, int depth) {
   if (schema->dictionary) CheckSchemaTree(schema->dictionary, depth + 1);
 }
 
-bool IsStructSchema(const ArrowSchema* schema) {
-  return schema && schema->format && std::string_view(schema->format) == "+s";
-}
-
 bool HasExtension(const ArrowSchema* schema) {
   return schema->metadata && ArrowMetadataHasKey(schema->metadata, ArrowCharView("ARROW:extension:name"));
 }
@@ -54,14 +51,12 @@ std::string TargetFormat(const ArrowSchema* field) {
   return {};
 }
 
-std::vector<const ArrowSchema*> Columns(const ArrowSchema* schema) {
-  if (IsStructSchema(schema)) {
-    std::vector<const ArrowSchema*> fields;
-    for (int64_t i = 0; schema->children && i < schema->n_children; ++i)
-      if (schema->children[i]) fields.push_back(schema->children[i]);
-    return fields;
-  }
-  return {schema};
+bool NodeNeedsNormalize(const ArrowSchema* schema) {
+  if (!schema || !schema->format) return false;
+  if (!TargetFormat(schema).empty()) return true;
+  for (int64_t i = 0; i < schema->n_children; ++i)
+    if (NodeNeedsNormalize(schema->children[i])) return true;
+  return false;
 }
 
 void CheckCode(ArrowErrorCode code, const char* what) {
@@ -69,7 +64,8 @@ void CheckCode(ArrowErrorCode code, const char* what) {
 }
 
 // Writes `field` with the converted format into `out`, keeping its name, nullability and metadata.
-void ConvertField(const ArrowSchema* field, const std::string& format, ArrowSchema* out) {
+void ConvertField(const ArrowSchema* field, const std::string& format, ArrowSchema* out,
+                  bool preserve_non_null = false) {
   if (HasExtension(field) || (field->dictionary && HasExtension(field->dictionary)))
     throw EngineError(ErrorCode::NotImplemented, "extension types are unsupported");
   if (const auto* values = field->dictionary) {
@@ -81,8 +77,12 @@ void ConvertField(const ArrowSchema* field, const std::string& format, ArrowSche
     CheckCode(ArrowSchemaSetFormat(out, format.c_str()), "schema");
     CheckCode(ArrowSchemaSetName(out, field->name ? field->name : ""), "schema");
     CheckCode(ArrowSchemaSetMetadata(out, field->metadata), "schema metadata");
-    // A dictionary column is null where its index or the value it selects is null.
-    out->flags = (field->flags | (field->dictionary ? field->dictionary->flags : 0)) & ARROW_FLAG_NULLABLE;
+    // A dictionary column is null where its index or the value it selects is null,
+    // except a non-nullable map key keeps its non-nullable flag and rejects actual null keys on import.
+    const int64_t flags = preserve_non_null && !(field->flags & ARROW_FLAG_NULLABLE)
+                              ? 0
+                              : (field->flags | (field->dictionary ? field->dictionary->flags : 0));
+    out->flags = flags & ARROW_FLAG_NULLABLE;
   } catch (...) {
     out->release(out);
     throw;
@@ -445,20 +445,20 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
   return output;
 }
 
-// Owns the caller's array and the converted columns; unconverted columns are shallow
-// copies of the caller's children, kept alive by the caller's array.
+// Owns the caller's array and any converted nodes; unconverted nodes are shallow
+// copies kept alive by the caller's array.
 struct Wrapper {
   ArrowArray original{};
-  std::vector<ArrowArray> converted;  // released here; unconverted slots stay empty
-  std::vector<ArrowArray> shallow;
-  std::vector<ArrowArray*> children;
-  ArrowArray single{};  // a converted non-struct array
+  bool root_converted = false;
+  std::deque<ArrowArray> converted;            // released here
+  std::vector<ArrowArray*> converted_sources;  // replaced nodes inside `original`
+  std::deque<ArrowArray> shallow;              // non-owning shallow copies (NoRelease)
+  std::deque<std::vector<ArrowArray*>> child_lists;
   Wrapper() = default;
   Wrapper(const Wrapper&) = delete;
   Wrapper& operator=(const Wrapper&) = delete;
   ~Wrapper() {
     for (auto& array : converted) Release(&array);
-    Release(&single);
   }
 };
 
@@ -472,36 +472,86 @@ void ReleaseWrapper(ArrowArray* array) noexcept {
 
 void NoRelease(ArrowArray* array) noexcept { array->release = nullptr; }
 
+void NormalizeSchemaNode(const ArrowSchema* orig, ArrowSchema* dest, bool is_map_key = false) {
+  if (const auto format = TargetFormat(orig); !format.empty()) {
+    ArrowSchema converted;
+    ConvertField(orig, format, &converted, is_map_key);
+    dest->release(dest);
+    std::memcpy(dest, &converted, sizeof(ArrowSchema));  // the parent frees the slot itself
+    return;
+  }
+  const bool is_map = orig->format && std::string_view(orig->format) == "+m";
+  if (is_map && orig->n_children == 1 && orig->children[0] && !orig->children[0]->dictionary &&
+      orig->children[0]->format && std::string_view(orig->children[0]->format) == "+s" &&
+      orig->children[0]->n_children == 2) {
+    NormalizeSchemaNode(orig->children[0]->children[0], dest->children[0]->children[0], /*is_map_key=*/true);
+    NormalizeSchemaNode(orig->children[0]->children[1], dest->children[0]->children[1], /*is_map_key=*/false);
+    return;
+  }
+  for (int64_t i = 0; i < orig->n_children; ++i)
+    NormalizeSchemaNode(orig->children[i], dest->children[i], /*is_map_key=*/false);
+}
+
+ArrowArray* NormalizeNode(const ArrowSchema* schema, const ArrowSchema* normalized, ArrowArray* array,
+                          Wrapper& wrapper, NormalizeLimits& remaining, uint64_t& total_converted,
+                          ArrowArray* root_out) {
+  if (!array || !array->release) Malformed("released or missing array");
+  if (!TargetFormat(schema).empty()) {
+    ArrowArray& built = wrapper.converted.emplace_back();
+    const uint64_t bytes = ConvertColumn(schema, array, normalized, &built, remaining);
+    total_converted += bytes;
+    remaining.max_bytes -= bytes;
+    if (root_out) {
+      wrapper.root_converted = true;
+      *root_out = built;
+      return root_out;
+    }
+    wrapper.converted_sources.push_back(array);
+    return &built;
+  }
+  if (!NodeNeedsNormalize(schema)) {
+    if (root_out) {
+      *root_out = *array;
+      return root_out;
+    }
+    ArrowArray& shallow = wrapper.shallow.emplace_back(*array);
+    shallow.release = NoRelease;
+    return &shallow;
+  }
+  if (array->n_children != schema->n_children || (array->n_children && !array->children))
+    Malformed("child count differs from schema");
+  auto& children = wrapper.child_lists.emplace_back();
+  children.reserve(static_cast<size_t>(array->n_children));
+  for (int64_t i = 0; i < array->n_children; ++i) {
+    if (!array->children[i] || !array->children[i]->release) Malformed("missing or released child array");
+    children.push_back(NormalizeNode(schema->children[i], normalized->children[i], array->children[i],
+                                     wrapper, remaining, total_converted, nullptr));
+  }
+  if (root_out) {
+    *root_out = *array;
+    root_out->children = children.data();
+    return root_out;
+  }
+  ArrowArray& shallow = wrapper.shallow.emplace_back(*array);
+  shallow.children = children.data();
+  shallow.release = NoRelease;
+  return &shallow;
+}
+
 }  // namespace
 
 bool NeedsNormalize(const ArrowSchema* schema) {
   if (!schema) return false;
   CheckSchemaTree(schema, 0);
-  for (const auto* field : Columns(schema))
-    if (!TargetFormat(field).empty()) return true;
-  return false;
+  return NodeNeedsNormalize(schema);
 }
 
 void NormalizeSchema(const ArrowSchema* schema, ArrowSchema* out) {
+  CheckSchemaTree(schema, 0);
   Owned<ArrowSchema> copy;
   ArrowError error{};
   Check(ArrowSchemaDeepCopy(schema, &copy.value), error);
-  const bool root = IsStructSchema(schema);
-  for (int64_t i = 0; i < (root ? schema->n_children : 1); ++i) {
-    const ArrowSchema* field = root ? schema->children[i] : schema;
-    const auto format = TargetFormat(field);
-    if (format.empty()) continue;
-    ArrowSchema converted;
-    ConvertField(field, format, &converted);
-    ArrowSchema* slot = root ? copy.value.children[i] : &copy.value;
-    if (root) {
-      slot->release(slot);
-      std::memcpy(slot, &converted, sizeof(ArrowSchema));  // the parent frees the slot itself
-    } else {
-      copy.value.release(&copy.value);
-      copy.value = converted;
-    }
-  }
+  NormalizeSchemaNode(schema, &copy.value);
   copy.MoveTo(out);
 }
 
@@ -511,32 +561,7 @@ uint64_t NormalizeArray(const ArrowSchema* schema, const ArrowSchema* normalized
   auto wrapper = std::make_unique<Wrapper>();
   uint64_t converted = 0;
   NormalizeLimits remaining = limits;
-  if (!IsStructSchema(schema)) {
-    converted = ConvertColumn(schema, array, normalized, &wrapper->single, remaining);
-    *out = wrapper->single;
-  } else {
-    if (array->n_children != schema->n_children || (array->n_children && !array->children))
-      Malformed("child count differs from schema");
-    const auto n = static_cast<size_t>(array->n_children);
-    wrapper->converted.resize(n);
-    wrapper->shallow.resize(n);
-    for (size_t i = 0; i < n; ++i) {
-      if (!array->children[i] || !array->children[i]->release) Malformed("missing or released child array");
-      if (TargetFormat(schema->children[i]).empty()) {
-        wrapper->shallow[i] = *array->children[i];
-        wrapper->shallow[i].release = NoRelease;
-        wrapper->children.push_back(&wrapper->shallow[i]);
-      } else {
-        const uint64_t bytes =
-            ConvertColumn(schema->children[i], array->children[i], normalized->children[i], &wrapper->converted[i], remaining);
-        converted += bytes;
-        remaining.max_bytes -= bytes;
-        wrapper->children.push_back(&wrapper->converted[i]);
-      }
-    }
-    *out = *array;
-    out->children = wrapper->children.data();
-  }
+  NormalizeNode(schema, normalized, array, *wrapper, remaining, converted, out);
   // Take ownership only after every conversion succeeded.
   wrapper->original = *array;
   array->release = nullptr;
@@ -548,14 +573,13 @@ uint64_t NormalizeArray(const ArrowSchema* schema, const ArrowSchema* normalized
 void ReleaseConvertedSources(ArrowArray* normalized) noexcept {
   if (!normalized->release) return;
   auto& wrapper = *static_cast<Wrapper*>(normalized->private_data);
-  if (wrapper.single.release) {
+  if (wrapper.root_converted) {
     Release(&wrapper.original);
     return;
   }
   // The C data interface lets a consumer release a child on its own; the
   // parent's release then skips it. Unconverted children stay alive.
-  for (size_t i = 0; i < wrapper.converted.size(); ++i)
-    if (wrapper.converted[i].release) Release(wrapper.original.children[i]);
+  for (ArrowArray* source : wrapper.converted_sources) Release(source);
 }
 
 void RestoreNormalized(ArrowArray* normalized, ArrowArray* original) noexcept {

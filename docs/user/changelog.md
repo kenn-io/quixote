@@ -10,6 +10,19 @@ published to PyPI.
 
 ## Unreleased
 
+- Added opt-in `python_tables=True` to `qe.sql()`, `qe.execute()`,
+  `Session.sql()` and `Session.execute()` (when `tables=` is omitted) to resolve
+  missing unqualified table names from the caller's Python locals and globals.
+  All SQL entry points stay catalog-and-`tables=`-only by default, and
+  `CREATE VIEW` still reads only catalog objects. With `python_tables=True`, any
+  Polars `DataFrame`/`Series`, Arrow PyCapsule producer or Quixote
+  `Query`/`Result`/`Batch` works directly in `FROM` without calling `register()`
+  first. Added `qe.from_polars()` / `Session.from_polars()`, an actionable error
+  when a `polars.LazyFrame` is passed without `.collect()`, and recursive Arrow
+  normalization so nested Polars columns such as `list[str]`, structs with
+  strings, `list[Categorical]` and maps with string views or dictionary keys
+  import cleanly.
+
 ## 0.3.0
 
 <small>2026-12-09</small>
@@ -18,7 +31,6 @@ Streamlined Python and ADBC ergonomics with host-sized defaults, a cost-based
 SQL optimizer, faster sorting, string, `GROUP BY`, and join execution, Parquet
 glob scans, and optional Vortex support. The Python, C++, and SQL interfaces
 remain experimental and will change.
-
 - Python queries no longer require setting up a `Runtime` and `Session` first.
   Top-level helpers (`qe.sql`, `qe.execute`, `qe.register`, `qe.unregister`,
   `qe.tables`, `qe.from_arrow`, `qe.scan_parquet`, `qe.scan_vortex`) use a

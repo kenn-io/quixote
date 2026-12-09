@@ -56,7 +56,9 @@ struct Busy {
   ~Busy() { stream.busy = false; }
   PyStream& stream;
 };
+bool IsPolarsLazyFrame(nb::handle input);
 std::unique_ptr<PyQuery> FromArrow(PySession& session, nb::handle input);
+std::unique_ptr<PyQuery> FromPolars(PySession& session, nb::handle input);
 // A Python producer's exception on its way through the engine, which may keep the
 // error and rethrow it on later calls. Copies share one holder, so restoring the Python
 // exception once releases its traceback even where std::rethrow_exception throws a

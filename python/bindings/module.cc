@@ -3,6 +3,7 @@
 #include "path_text.h"
 #include "quixote/error.h"
 #include "quixote/sql.h"
+#include "sql/ast.h"
 #ifdef QUIXOTE_WITH_PARQUET
 #include "quixote/parquet.h"
 #include "parquet/write.h"
@@ -283,6 +284,79 @@ std::map<std::string, Query> SqlTables(PySession& session, nb::handle tables) {
   }
   return out;
 }
+struct CallerScope {
+  nb::object locals;
+  nb::object globals;
+  bool valid() const { return locals.is_valid() || globals.is_valid(); }
+};
+bool IsQuixoteSqlWrapper(nb::handle frame) {
+  nb::object globals = nb::getattr(frame, "f_globals", nb::none());
+  if (!globals.is_valid() || !PyDict_Check(globals.ptr())) return false;
+  PyObject* mod_name = PyDict_GetItemString(globals.ptr(), "__name__");
+  if (!mod_name || !PyUnicode_Check(mod_name) || PyUnicode_CompareWithASCIIString(mod_name, "quixote") != 0) {
+    return false;
+  }
+  nb::object code = nb::getattr(frame, "f_code", nb::none());
+  if (!code.is_valid()) return false;
+  nb::object co_name = nb::getattr(code, "co_name", nb::none());
+  if (!co_name.is_valid() || !PyUnicode_Check(co_name.ptr())) return false;
+  return PyUnicode_CompareWithASCIIString(co_name.ptr(), "sql") == 0 ||
+         PyUnicode_CompareWithASCIIString(co_name.ptr(), "execute") == 0;
+}
+CallerScope CaptureCallerScope() {
+  CallerScope scope;
+  PyFrameObject* frame = PyEval_GetFrame();
+  if (!frame) return scope;
+  nb::object target = nb::borrow(reinterpret_cast<PyObject*>(frame));
+  if (IsQuixoteSqlWrapper(target)) {
+    target = nb::getattr(target, "f_back", nb::none());
+  }
+  if (target.is_valid() && !target.is_none()) {
+    scope.locals = nb::getattr(target, "f_locals");
+    scope.globals = nb::getattr(target, "f_globals");
+  }
+  return scope;
+}
+bool LookupMapping(nb::handle mapping, nb::handle key, nb::object& out) {
+  if (!mapping.is_valid() || mapping.is_none()) return false;
+  PyObject* item = PyObject_GetItem(mapping.ptr(), key.ptr());
+  if (item) {
+    out = nb::steal(item);
+    return true;
+  }
+  if (PyErr_ExceptionMatches(PyExc_KeyError)) {
+    PyErr_Clear();
+    return false;
+  }
+  throw nb::python_error();
+}
+std::optional<Query> ResolveCallerTable(PySession& session, const CallerScope& scope, std::string_view name) {
+  nb::str key(name.data(), name.size());
+  nb::object obj;
+  bool found = LookupMapping(scope.locals, key, obj);
+  if (!found && scope.globals.ptr() != scope.locals.ptr()) {
+    found = LookupMapping(scope.globals, key, obj);
+  }
+  if (!found || !obj.is_valid() || obj.is_none() || PyType_Check(obj.ptr())) return std::nullopt;
+  if (nb::isinstance<PyQuery>(obj)) {
+    return *nb::cast<PyQuery*>(obj)->value;
+  }
+  if (nb::isinstance<Table>(obj)) {
+    return session.value->FromTable(nb::cast<Table>(obj));
+  }
+  if (nb::isinstance<Batch>(obj)) {
+    auto batch = nb::cast<Batch>(obj);
+    return session.value->FromTable(Table::FromBatches(batch.schema(), {batch}));
+  }
+  if (nb::hasattr(obj, "__arrow_c_array__") || nb::hasattr(obj, "__arrow_c_stream__")) {
+    return *FromArrow(session, obj)->value;
+  }
+  if (IsPolarsLazyFrame(obj)) {
+    throw nb::type_error(
+        "polars.LazyFrame does not implement the Arrow PyCapsule interface; call .collect() to materialize a DataFrame first");
+  }
+  return std::nullopt;
+}
 void RegisterSource(PySession& session, std::string name, nb::handle source) {
   if (nb::isinstance<PyQuery>(source)) {
     auto query = SqlSource(session, source);
@@ -492,6 +566,8 @@ void Bind(nb::module_& module) {
     })
     .def("from_arrow", FromArrow, "input"_a,
          "Import an Arrow PyCapsule array/stream producer without requiring PyArrow.\nArray inputs can execute repeatedly; imported streams admit one execution.\nQuixote Result/Batch inputs reuse their immutable owners.")
+    .def("from_polars", FromPolars, "df"_a,
+         "Import a Polars DataFrame or Series via the Arrow PyCapsule interface without requiring Polars.")
     .def("scan_parquet", [](PySession& self, nb::handle path,
                            std::optional<std::vector<std::string>> columns) -> std::unique_ptr<PyQuery> {
 #ifdef QUIXOTE_WITH_PARQUET
@@ -552,25 +628,67 @@ void Bind(nb::module_& module) {
       for (const auto& entry : entries) names.append(nb::str(entry.name.c_str(), entry.name.size()));
       return names;
     }, "Names of registered tables and views.")
-    .def("sql", [](PySession& self, std::string_view statement, nb::handle tables) {
+    .def("sql", [](PySession& self, std::string_view statement, nb::handle tables, bool python_tables) {
+      if (python_tables && !tables.is_none()) {
+        throw nb::value_error("python_tables=True cannot be combined with explicit tables=");
+      }
       auto extra = SqlTables(self, tables);
+      CallerScope scope;
+      sql::TableResolver resolver;
+      if (python_tables) {
+        scope = CaptureCallerScope();
+        if (scope.valid()) {
+          resolver = [&self, &scope](std::string_view name) -> std::optional<Query> {
+            nb::gil_scoped_acquire lock;
+            return ResolveCallerTable(self, scope, name);
+          };
+        }
+      }
       WithoutGil unlock;
-      return std::make_unique<PyQuery>(self.value->Sql(statement, extra), self.value);
-    }, "statement"_a, nb::kw_only(), "tables"_a = nb::none(),
+      auto stmt = sql::ParseStatement(statement);
+      return std::make_unique<PyQuery>(sql::PlanStatement(*self.value, stmt, extra, {}, resolver), self.value);
+    }, "statement"_a, nb::kw_only(), "tables"_a = nb::none(), "python_tables"_a = false,
        "Plan one read-only SQL statement as a lazy Query without reading data.\n"
-       "tables maps extra names to sources for this statement only. Use execute() for DDL.")
+       "tables maps extra names to sources for this statement only. Pass python_tables=True\n"
+       "(when tables is omitted) to resolve missing unqualified names from the caller's Python scope.\n"
+       "Use execute() for DDL.")
     .def("execute", [](PySession& self, std::string_view script, nb::handle tables, nb::handle memory,
-                       nb::handle contexts, bool profile) -> nb::object {
+                       nb::handle contexts, bool profile, bool python_tables) -> nb::object {
       CheckSignals();
+      if (python_tables && !tables.is_none()) {
+        throw nb::value_error("python_tables=True cannot be combined with explicit tables=");
+      }
       auto extra = SqlTables(self, tables);
       const auto options = Options(memory, contexts, profile);
-      auto result = [&] { WithoutGil unlock; return self.value->Execute(script, extra, options); }();
+      CallerScope scope;
+      sql::TableResolver resolver;
+      if (python_tables) {
+        scope = CaptureCallerScope();
+        if (scope.valid()) {
+          resolver = [&self, &scope](std::string_view name) -> std::optional<Query> {
+            nb::gil_scoped_acquire lock;
+            return ResolveCallerTable(self, scope, name);
+          };
+        }
+      }
+      auto result = [&] {
+        WithoutGil unlock;
+        auto stmts = sql::ParseScript(script);
+        if (stmts.empty()) throw EngineError(ErrorCode::Invalid, "empty SQL script");
+        SqlExecutionResult last;
+        for (const auto& stmt : stmts) {
+          last = sql::ExecuteStatement(*self.value, stmt, extra, options, {}, {}, resolver);
+        }
+        return last;
+      }();
       if (!result.table) return nb::none();
       return nb::cast(std::move(*result.table));
     }, "statement"_a, nb::kw_only(), "tables"_a = nb::none(), "memory_limit"_a = nb::none(),
-       "max_contexts"_a = nb::none(), "profile"_a = false,
+       "max_contexts"_a = nb::none(), "profile"_a = false, "python_tables"_a = false,
        "Run one or more semicolon-separated SQL statements, including CREATE/DROP VIEW,\n"
        "CREATE TABLE AS, DROP TABLE and COPY. Each statement commits on its own.\n"
+       "Pass python_tables=True (when tables is omitted) to resolve missing unqualified names\n"
+       "from the caller's Python scope (except inside CREATE VIEW).\n"
        "Returns the last statement's Result, or None when it produces no rows.")
     .def("cancel", [](PySession& self) { WithoutGil unlock; self.value->Cancel(); })
     .def("close", [](PySession& self) { WithoutGil unlock; self.value->Close(); })

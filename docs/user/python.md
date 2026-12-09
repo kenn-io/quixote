@@ -9,11 +9,11 @@ to filter a nullable Arrow column, compute a total and stream the selected value
 
 The filter keeps 1, 2 and 3. Adding 10 gives 11, 12 and 13, for a total of 36.
 
-Top-level helpers (`qe.from_arrow`, `qe.scan_parquet`, `qe.scan_vortex`,
-`qe.sql`, `qe.execute`, `qe.register`, `qe.unregister`, `qe.tables`) run on a
-lazily created default session and runtime that use all available CPU cores.
-To write queries in SQL instead of chaining Python methods, see [SQL](sql.md),
-or connect through [ADBC](adbc.md).
+Top-level helpers (`qe.from_arrow`, `qe.from_polars`, `qe.scan_parquet`,
+`qe.scan_vortex`, `qe.sql`, `qe.execute`, `qe.register`, `qe.unregister`,
+`qe.tables`) run on a lazily created default session and runtime that use all
+available CPU cores. To write queries in SQL instead of chaining Python methods,
+see [SQL](sql.md), or connect through [ADBC](adbc.md).
 
 ## Group and sort
 
@@ -45,9 +45,12 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
 
 ## Build and run a query
 
-- Use `qe.from_arrow()` (or `session.from_arrow()`) with an Arrow C Array or C
-  Stream producer. A PyArrow RecordBatch can run repeatedly. Import a PyArrow
-  Table again for a separate execution because it supplies a single-use stream.
+- Use `qe.from_arrow()` or `qe.from_polars()` (or the matching `Session`
+  methods) with a Polars `DataFrame` or `Series`, a PyArrow `Table` or
+  `RecordBatch`, or any Arrow C Array / C Stream producer. A PyArrow
+  `RecordBatch` can run repeatedly; import a PyArrow `Table` or Polars
+  `DataFrame` again for a separate execution because it supplies a single-use
+  stream. Call `.collect()` before passing a `polars.LazyFrame`.
 - Pass names or expressions to `select()`. Use `qe.col("amount")` to refer to a
   column and `.alias("name")` to name an output.
 - Build typed literals with `qe.lit()` or typed helpers. `qe.lit()` maps Python

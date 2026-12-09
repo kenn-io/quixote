@@ -456,6 +456,16 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
     if (temp_obj) {
       Fail(ref.pos, "persistent view cannot reference temporary object: " + ref.name + "; use CREATE TEMP VIEW");
     }
+    if (!st.in_persistent_view && st.table_resolver && *st.table_resolver) {
+      if (auto resolved = (*st.table_resolver)(ref.name)) {
+        if (!detail::QueryAccess::BelongsTo(st.session, *resolved)) {
+          Fail(ref.pos, "table '" + ref.name + "' does not belong to this session");
+        }
+        std::vector<ColumnRef> cols;
+        Query q = RenameToFresh(st, *resolved, disp_qual, cols, aliases);
+        return {std::move(q), std::move(cols)};
+      }
+    }
     Fail(ref.pos, "unknown table or view: " + ref.name);
   }
 
@@ -1986,12 +1996,27 @@ std::string FormatProfileSummary(const std::optional<QueryProfile>& prof) {
   return "\nExecution Profile:\n" + prof->Summary();
 }
 
+TableResolver CachedResolver(const TableResolver& resolver) {
+  if (!resolver) return {};
+  auto cache = std::make_shared<std::map<std::string, std::optional<Query>>>();
+  return [&resolver, cache](std::string_view name) -> std::optional<Query> {
+    std::string key(name);
+    if (auto it = cache->find(key); it != cache->end()) return it->second;
+    auto resolved = resolver(name);
+    auto [it, _] = cache->emplace(std::move(key), std::move(resolved));
+    return it->second;
+  };
+}
+
 }  // namespace
 
 Query PlanStatement(const Session& session, const StatementAst& stmt,
                     const std::map<std::string, Query>& tables,
-                    const std::vector<BoundParam>& params) {
+                    const std::vector<BoundParam>& params,
+                    const TableResolver& resolver) {
+  const auto cached = CachedResolver(resolver);
   PlannerState st{session, tables, params};
+  st.table_resolver = cached ? &cached : nullptr;
   if (const auto* q = std::get_if<QueryAst>(&stmt.body)) {
     return PlanQuery(st, *q).query;
   }
@@ -2406,6 +2431,7 @@ PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st
   } else {
     std::vector<std::vector<Type>>* inferred = std::exchange(st.inferred_params, nullptr);
     PlannerState probe{st.session, st.per_call_tables, st.params};
+    probe.table_resolver = st.table_resolver;
     std::vector<std::vector<Type>> discard(inferred ? inferred->size() : 0);
     if (inferred) {
       probe.inferred_params = &discard;
@@ -2517,10 +2543,13 @@ bool DropObject(detail::SessionCatalog& cat, const std::string& catalog, const s
 
 Query PlanExplained(const Session& session, const StatementAst& stmt,
                     const std::map<std::string, Query>& tables,
-                    const std::vector<BoundParam>& params) {
+                    const std::vector<BoundParam>& params,
+                    const TableResolver& resolver) {
   const auto* ex = std::get_if<ExplainAst>(&stmt.body);
   if (!ex) throw EngineError(ErrorCode::Invalid, "not an EXPLAIN statement");
+  const auto cached = CachedResolver(resolver);
   PlannerState st{session, tables, params};
+  st.table_resolver = cached ? &cached : nullptr;
   return PlanQuery(st, *ex->query).query;
 }
 
@@ -2532,7 +2561,8 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
                                     const std::map<std::string, Query>& tables,
                                     ExecutionOptions options,
                                     const std::vector<BoundParam>& params,
-                                    const std::function<bool()>& cancelled) {
+                                    const std::function<bool()>& cancelled,
+                                    const TableResolver& resolver) {
   auto check_cancelled = [&] {
     if (cancelled && cancelled()) throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
   };
@@ -2540,12 +2570,12 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
   if (std::holds_alternative<QueryAst>(stmt.body) ||
       std::holds_alternative<ShowTablesAst>(stmt.body) ||
       std::holds_alternative<DescribeAst>(stmt.body)) {
-    Query q = PlanStatement(session, stmt, tables, params);
+    Query q = PlanStatement(session, stmt, tables, params, resolver);
     check_cancelled();
     return {q.Collect(options), -1};
   }
   if (const auto* ex = std::get_if<ExplainAst>(&stmt.body)) {
-    Query planned = PlanExplained(session, stmt, tables, params);
+    Query planned = PlanExplained(session, stmt, tables, params, resolver);
     check_cancelled();
     if (!ex->analyze) return {MakeUtf8Table({"plan"}, {{planned.Explain()}}), -1};
     ExecutionOptions prof_opts = options;
@@ -2553,6 +2583,9 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
     Table res = planned.Collect(prof_opts);
     return {ExplainAnalyzeResult(planned, res.profile()), -1};
   }
+
+  const auto cached = CachedResolver(resolver);
+  const TableResolver* active_resolver = cached ? &cached : nullptr;
 
   auto cat = detail::CatalogAccess::Get(session);
   cat->CheckOpen();
@@ -2603,6 +2636,7 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
     std::optional<Table> table;
     if (ct->query) {
       PlannerState st{session, tables, params};
+      st.table_resolver = active_resolver;
       Query planned = PlanQuery(st, *ct->query).query;
       check_cancelled();
       table = planned.Collect(options);
@@ -2638,6 +2672,7 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
     check_cancelled();
     int64_t affected = static_cast<int64_t>(read.num_rows());  // UPDATE without WHERE changes every row
     PlannerState st{session, tables, params};
+    st.table_resolver = active_resolver;
     st.rewrite_source = numbered;
     Query planned = PlanQuery(st, prepared.rows).query;
     check_cancelled();
@@ -2668,6 +2703,7 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
 
   if (const auto* ins = std::get_if<InsertAst>(&stmt.body)) {
     PlannerState st{session, tables, params};
+    st.table_resolver = active_resolver;
     PreparedInsert prepared = PrepareInsert(*cat, st, *ins);
     check_cancelled();
     std::optional<Table> rows;
@@ -2714,6 +2750,7 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
       Fail(cp->pos, label + " SQL support is not enabled; call Enable" + label + "Sql(session)", ErrorCode::NotImplemented);
     }
     PlannerState st{session, tables, params};
+    st.table_resolver = active_resolver;
     Query planned = PlanQuery(st, *cp->query).query;
     check_cancelled();
     hooks.write(planned, cp->path, cp->compression, cp->overwrite, options);

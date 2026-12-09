@@ -1057,11 +1057,164 @@ void ImportsAndRejects() {
   ArrowArray empty_dict_array{1, 0, 0, 2, 0, zero_buffers, nullptr, &empty_values, NoArrayRelease, nullptr};
   CHECK(Strings(ImportArray(&empty_dict, &empty_dict_array)) == (std::vector<std::string>{""}));
 }
+
+void NestedNormalizationAndRollback() {
+  static int item_releases = 0;
+  static const char payload[] = "twenty bytes of text";
+  alignas(16) uint8_t views[32] = {};
+  const int32_t inline_size = 2, long_size = 20, zero = 0;
+  std::memcpy(views, &inline_size, 4);
+  std::memcpy(views + 4, "hi", 2);
+  std::memcpy(views + 16, &long_size, 4);
+  std::memcpy(views + 20, payload, 4);
+  std::memcpy(views + 24, &zero, 4);
+  std::memcpy(views + 28, &zero, 4);
+  int64_t sizes[1] = {20};
+  const void* view_buffers[4] = {nullptr, views, payload, sizes};
+  const int32_t list_offsets[3] = {0, 1, 2};
+  const void* list_buffers[2] = {nullptr, list_offsets};
+  const int32_t ids[2] = {10, 20};
+  const void* id_buffers[2] = {nullptr, ids};
+  const void* struct_buffers[1] = {nullptr};
+
+  ArrowSchema id_schema{"i", "id", nullptr, 0, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema item_schema{"vu", "item", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema* list_child_schemas[1] = {&item_schema};
+  ArrowSchema list_schema{"+l", "tags", nullptr, ARROW_FLAG_NULLABLE, 1, list_child_schemas, nullptr, NoSchemaRelease,
+                          nullptr};
+  ArrowSchema* root_child_schemas[2] = {&id_schema, &list_schema};
+  ArrowSchema root_schema{"+s", "", nullptr, 0, 2, root_child_schemas, nullptr, NoSchemaRelease, nullptr};
+
+  CHECK(detail::interop::NeedsNormalize(&root_schema));
+
+  // Nested limit rejection leaves the caller's original array untouched.
+  ArrowArray item_fail{2, 0, 0, 4, 0, view_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+  ArrowArray* list_fail_children[1] = {&item_fail};
+  ArrowArray list_fail{2, 0, 0, 2, 1, list_buffers, list_fail_children, nullptr, NoArrayRelease, nullptr};
+  ArrowArray id_fail{2, 0, 0, 2, 0, id_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+  ArrowArray* root_fail_children[2] = {&id_fail, &list_fail};
+  ArrowArray root_fail{2, 0, 0, 1, 2, struct_buffers, root_fail_children, nullptr, NoArrayRelease, nullptr};
+
+  ArrowSchema norm_schema{};
+  detail::interop::NormalizeSchema(&root_schema, &norm_schema);
+  CHECK(!detail::interop::NeedsNormalize(&norm_schema));
+  ArrowArray norm_fail{};
+  bool limited = false;
+  try {
+    (void)detail::interop::NormalizeArray(&root_schema, &norm_schema, &root_fail, &norm_fail, {.max_bytes = 4});
+  } catch (const EngineError& e) {
+    limited = e.code() == ErrorCode::ResourceLimit;
+  }
+  CHECK(limited && root_fail.release && !norm_fail.release);
+
+  // Nested ReleaseConvertedSources releases the converted grandchild early while keeping parent buffers alive.
+  item_releases = 0;
+  ArrowArray item_ok{2, 0, 0, 4, 0, view_buffers, nullptr, nullptr,
+                     [](ArrowArray* a) { ++item_releases; a->release = nullptr; }, nullptr};
+  ArrowArray* list_ok_children[1] = {&item_ok};
+  ArrowArray list_ok{2, 0, 0, 2, 1, list_buffers, list_ok_children, nullptr, [](ArrowArray* a) {
+    for (int64_t i = 0; i < a->n_children; ++i)
+      if (a->children[i]->release) a->children[i]->release(a->children[i]);
+    a->release = nullptr;
+  }, nullptr};
+  ArrowArray id_ok{2, 0, 0, 2, 0, id_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+  ArrowArray* root_ok_children[2] = {&id_ok, &list_ok};
+  ArrowArray root_ok{2, 0, 0, 1, 2, struct_buffers, root_ok_children, nullptr, [](ArrowArray* a) {
+    for (int64_t i = 0; i < a->n_children; ++i)
+      if (a->children[i]->release) a->children[i]->release(a->children[i]);
+    a->release = nullptr;
+  }, nullptr};
+
+  ArrowArray normalized{};
+  (void)detail::interop::NormalizeArray(&root_schema, &norm_schema, &root_ok, &normalized);
+  CHECK(item_releases == 0);
+  detail::interop::ReleaseConvertedSources(&normalized);
+  CHECK(item_releases == 1 && list_ok.release && id_ok.release);
+  {
+    const auto batch = detail::interop::ReadArray(&norm_schema, &normalized);
+    CHECK(batch.num_rows() == 2);
+    CHECK(batch.schema().fields[1].type == Type::List(Field{"item", Type::Utf8, true, {}}));
+  }
+  CHECK(!id_ok.release && !list_ok.release && item_releases == 1);
+  norm_schema.release(&norm_schema);
+}
+
+void MapDictionaryKeyNullability() {
+  // Dictionary values: ["k1", "k2", null] with nullable dictionary schema.
+  static const int32_t dict_offsets[4] = {0, 2, 4, 4};
+  static const char dict_data[] = "k1k2";
+  static const uint8_t dict_valid[1] = {0b011};  // index 0 and 1 valid, index 2 null
+  const void* dict_buffers[3] = {dict_valid, dict_offsets, dict_data};
+  ArrowArray dict_values{3, 1, 0, 3, 0, dict_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+
+  // Case 1: Map with non-nullable dictionary key referencing only non-null entries [0, 1].
+  static const int32_t ok_key_idx[2] = {0, 1};
+  const void* ok_key_buffers[2] = {nullptr, ok_key_idx};
+  ArrowArray ok_key_arr{2, 0, 0, 2, 0, ok_key_buffers, nullptr, &dict_values, NoArrayRelease, nullptr};
+  static const int32_t map_vals[2] = {10, 20};
+  const void* val_buffers[2] = {nullptr, map_vals};
+  ArrowArray val_arr{2, 0, 0, 2, 0, val_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+  ArrowArray* entry_children[2] = {&ok_key_arr, &val_arr};
+  const void* struct_buffers[1] = {nullptr};
+  ArrowArray entries_arr{2, 0, 0, 1, 2, struct_buffers, entry_children, nullptr, NoArrayRelease, nullptr};
+  static const int32_t map_offsets[2] = {0, 2};
+  const void* map_buffers[2] = {nullptr, map_offsets};
+  ArrowArray* map_children[1] = {&entries_arr};
+  ArrowArray map_arr{1, 0, 0, 2, 1, map_buffers, map_children, nullptr, NoArrayRelease, nullptr};
+
+  ArrowSchema dict_val_schema{"u", "", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema key_schema{"i", "key", nullptr, 0, 0, nullptr, &dict_val_schema, NoSchemaRelease, nullptr};
+  ArrowSchema val_schema{"i", "value", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema* entry_schemas[2] = {&key_schema, &val_schema};
+  ArrowSchema entries_schema{"+s", "entries", nullptr, 0, 2, entry_schemas, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema* map_child_schemas[1] = {&entries_schema};
+  ArrowSchema map_schema{"+m", "m", nullptr, ARROW_FLAG_NULLABLE, 1, map_child_schemas, nullptr, NoSchemaRelease,
+                         nullptr};
+
+  const auto batch = ImportArray(&map_schema, &map_arr);
+  CHECK(batch.num_rows() == 1);
+  CHECK(batch.schema().fields[0].type == Type::Map(Type::Utf8, Type::Int32));
+  CHECK(!batch.schema().fields[0].type.key_field().nullable);
+  ArrowSchema exported_schema{};
+  ArrowArray exported_array{};
+  ExportArray(batch, &exported_schema, &exported_array);
+  CHECK(!(exported_schema.children[0]->children[0]->children[0]->flags & ARROW_FLAG_NULLABLE));
+  exported_array.release(&exported_array);
+  exported_schema.release(&exported_schema);
+
+  // Case 2: Same schema, but a key index selects the null dictionary value -> rejected with Invalid.
+  static const int32_t bad_key_idx[2] = {0, 2};
+  const void* bad_key_buffers[2] = {nullptr, bad_key_idx};
+  ArrowArray bad_dict_values{3, 1, 0, 3, 0, dict_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+  ArrowArray bad_key_arr{2, 0, 0, 2, 0, bad_key_buffers, nullptr, &bad_dict_values, NoArrayRelease, nullptr};
+  ArrowArray bad_val_arr{2, 0, 0, 2, 0, val_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+  ArrowArray* bad_entry_children[2] = {&bad_key_arr, &bad_val_arr};
+  ArrowArray bad_entries_arr{2, 0, 0, 1, 2, struct_buffers, bad_entry_children, nullptr, NoArrayRelease, nullptr};
+  ArrowArray* bad_map_children[1] = {&bad_entries_arr};
+  ArrowArray bad_map_arr{1, 0, 0, 2, 1, map_buffers, bad_map_children, nullptr, NoArrayRelease, nullptr};
+  bool rejected = false;
+  try {
+    (void)ImportArray(&map_schema, &bad_map_arr);
+  } catch (const EngineError& e) {
+    rejected = e.code() == ErrorCode::Invalid;
+  }
+  CHECK(rejected && bad_map_arr.release);
+
+  // Case 3: Non-map dictionary field still propagates nullability from its dictionary values.
+  ArrowSchema* plain_fields[1] = {&key_schema};
+  ArrowSchema plain_struct{"+s", "", nullptr, 0, 1, plain_fields, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema norm_plain{};
+  detail::interop::NormalizeSchema(&plain_struct, &norm_plain);
+  CHECK((norm_plain.children[0]->flags & ARROW_FLAG_NULLABLE) != 0);
+  norm_plain.release(&norm_plain);
+}
 }  // namespace converted
 
 int main() {
   converted::ImportsAndRejects();
   converted::ConvertedSourcesReleaseEarly();
+  converted::NestedNormalizationAndRollback();
+  converted::MapDictionaryKeyNullability();
   try { TypeValueSemantics(); MapSlice(); ReplayEmptyListStream(); NestedListSlices(); ImportAndExport(); TimestampArrays(); DateArrays(); StringSlices<int32_t>(false); StringSlices<int32_t>(true); StringSlices<int64_t>(false); StringSlices<int64_t>(true); RejectedOwnership(); Streams(); ReplayEmptyLargeStream(); PrimitiveAndEmpty();
         AliasesAndChildMove(); MetadataAndNames(); FailedStreamImportAndClose(); AllocationRollback(); ErrorMapping();
         CancelDuringForeignCall(); CancelAfterForeignCallReturns(); ReleaseCallbackCancels(); ThrowingReleaseIsContained(); PrivateSinkStorageDoesNotExport();
