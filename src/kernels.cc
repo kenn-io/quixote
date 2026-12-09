@@ -79,12 +79,13 @@ void ThrowFailure(KernelScratch& scratch, const BoundExpr& expr, std::span<const
     scratch.next = 0;
     return HasError(Evaluate(scratch, operand, batch, begin, count, Selection(rows)), row);
   };
-  // The operands of an operator, in the order it lists them.
+  // The operands of an operator in the order it reads them: a CASE reads its
+  // ELSE last, after every WHEN and THEN.
   const auto operand = [](auto& of, size_t index) -> decltype(&of.left) {
     if (index == 0) return &of.left;
     if (index == 1) return &of.right;
-    if (index == 2) return &of.otherwise;
-    return index - 3 < of.fields.size() ? &of.fields[index - 3] : nullptr;
+    if (index - 2 < of.fields.size()) return &of.fields[index - 2];
+    return index - 2 == of.fields.size() ? &of.otherwise : nullptr;
   };
   for (const BoundExpr* failed = &expr;;) {
     const BoundExpr* first = nullptr;

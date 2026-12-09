@@ -52,6 +52,12 @@ FAILURES = [
     ("SELECT CASE WHEN b = 0 THEN a % b ELSE CAST(s AS BIGINT) END AS r FROM t", "invalid modulo"),
     ("SELECT CASE WHEN b <> 0 THEN a % b ELSE CAST(s AS BIGINT) END AS r FROM t", "invalid cast"),
     ("SELECT coalesce(a % b, CAST(s AS BIGINT)) AS r FROM t", "invalid modulo"),
+    # The WHEN value fails, so no branch is taken; the ELSE fails on the same row and is not used.
+    ("SELECT CASE a WHEN CAST(s AS BIGINT) THEN 1 ELSE a % b END AS r FROM t", "invalid cast"),
+    ("SELECT CASE WHEN CAST(s AS BIGINT) > 0 THEN 1 ELSE a % b END AS r FROM t", "invalid cast"),
+    # A conditional sum beside its total takes a path of its own.
+    ("SELECT sum(CASE WHEN CAST(s AS INT) > 0 THEN e ELSE 0 END) AS x, sum(e) AS y FROM t", "invalid cast"),
+    ("SELECT sum(CASE WHEN a % b = 0 THEN e ELSE 0 END) AS x, sum(e) AS y FROM t", "invalid modulo"),
 ]
 
 
@@ -61,7 +67,8 @@ def test_failed_row_names_the_operator_that_failed(sql, message):
     with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
         session.register("t", pa.table({
             "a": [10, 20, 30], "b": [1, 0, 2], "s": ["1", "x", "3"], "f": [1.5, 1e30, 2.0],
-            "d": pa.array([Decimal("1"), Decimal("9" * 30), Decimal("2")], pa.decimal128(38, 0))}))
+            "d": pa.array([Decimal("1"), Decimal("9" * 30), Decimal("2")], pa.decimal128(38, 0)),
+            "e": pa.array([Decimal("1.50"), Decimal("2.25"), Decimal("3.00")], pa.decimal128(12, 2))}))
         with pytest.raises(ValueError, match=message):
             session.sql(sql).collect()
         assert pa.table(session.sql("SELECT CASE WHEN b = 0 THEN 0 ELSE a % b END AS r FROM t").collect()
