@@ -1100,6 +1100,58 @@ void AnyValueStringsAreShared() {
   }
 }
 
+// A pool gives equal strings one ID, keeps every string's bytes where it
+// first put them however large it grows, and returns all its memory.
+void StringPoolKeepsStringsInPlace() {
+  using namespace quixote::detail;
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 64 << 20);
+  BudgetResource resource(budget);
+  {
+    StringPool pool(&resource, &resource);
+    const auto text = [](size_t i) {
+      // Lengths from 0 to 40 bytes, and one string longer than a block.
+      if (i == 777) return std::string((size_t{1} << 20) + 3, 'z');
+      return std::string(i % 41, char('a' + i % 7)) + std::to_string(i);
+    };
+    constexpr size_t count = 100000;
+    std::vector<std::string_view> first;
+    for (size_t i = 0; i < count; ++i) {
+      const auto value = text(i);
+      CHECK(pool.Intern(value) == int64_t(i));
+      first.push_back(pool.Get(i));
+    }
+    CHECK(pool.size() == count);
+    for (size_t i = 0; i < count; ++i) {
+      const auto value = text(i);
+      CHECK(pool.Intern(value) == int64_t(i));
+      CHECK(pool.Get(i) == value && pool.Get(i).data() == first[i].data());
+      CHECK(pool.HashOf(i) == HashText(value));
+    }
+    CHECK(pool.size() == count);
+    CHECK(pool.Intern("") == pool.Intern(std::string_view{}));
+    // Strings with one hash are still told apart, and found again, whatever their lengths.
+    const auto a = pool.Intern("left", 42), b = pool.Intern("right", 42), c = pool.Intern("lift", 42);
+    CHECK(a != b && a != c && pool.Intern("left", 42) == a && pool.Intern("right", 42) == b);
+    CHECK(pool.Intern("lift", 42) == c);
+    // So is a string from one that begins with it.
+    const auto longer = pool.Intern("prefixed", 7), shorter = pool.Intern("prefix", 7);
+    CHECK(longer != shorter && pool.Intern("prefixed", 7) == longer && pool.Intern("prefix", 7) == shorter);
+    // An appended string is stored without a lookup, and a later lookup does not find it.
+    const auto appended = pool.Append("left", 42);
+    CHECK(appended != a && pool.Get(appended) == "left" && pool.Intern("left", 42) == a);
+    const auto unseen = pool.Append("appended only", 9);
+    CHECK(pool.Intern("appended only", 9) != unseen);
+    // Another pool takes a string with its hash.
+    StringPool other(&resource, &resource);
+    CHECK(other.Intern(pool, 5) == 0 && other.Get(0) == text(5) && other.HashOf(0) == pool.HashOf(5));
+    // A moved pool keeps its strings where they are.
+    StringPool moved(std::move(pool));
+    CHECK(moved.size() == count + 9 && moved.Get(3).data() == first[3].data() && moved.Intern(text(9)) == 9);
+  }
+  CHECK(ledger->stats().working_live_bytes == 0);
+}
+
 int main(int argc, char** argv) {
   try {
     // Registered separately so the sanitizer run keeps each test within its timeout.
@@ -1131,6 +1183,7 @@ int main(int argc, char** argv) {
 #endif
     GrowthStreamingAndBudget(); FailureAndCancellation();
     AnyValueStringsAreShared();
+    StringPoolKeepsStringsInPlace();
     MergeYieldsAndCancels(false); MergeYieldsAndCancels(true);
     IdleMergeContextSleeps();
     FinalGroupWakeCanRunCancellationHook();

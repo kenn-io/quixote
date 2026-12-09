@@ -928,6 +928,53 @@ Still open at 64 cores:
       they already had. Sorts with a small `LIMIT` and merges of spilled
       runs are unchanged.
     - Measured on Linux x86-64 only.
+- **String group keys are stored in blocks and found through a flat table
+  (#148):** the note above on keeping a key's hash ends with the string
+  pool's `Intern` still taking the same share of CPU, as cache misses on the
+  nodes of a `std::unordered_map`. Counters around the merge of
+  `GROUP BY c_name` (1.5M groups) put 83% of the merge loop there, about
+  430 ns a string. Each distinct string was a map node holding a
+  `std::pmr::string`: two allocations through the query budget, and a bucket,
+  a node and the string's bytes to load for every lookup. The pool now copies
+  the bytes of each string into blocks that never move (1 KiB doubling to
+  1 MiB, a longer string in a block of its own), keeps a pointer, length and
+  hash for each in one vector, and finds strings through an open-addressing
+  table of IDs. An appended string is stored without a slot, as before, so a
+  later lookup does not find it. Measured on a shared 128-CPU host (SF 10,
+  16 threads under a CPU quota, `a4cfff8` against this change, three
+  alternating rounds of best-of-3, load averages of 16 to 18):
+
+  | `GROUP BY` | Groups | Before | After | Peak before | Peak after |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | `customer` by `c_name` | 1,500,000 | 86–97 ms | 55–59 ms | 530–534 MiB | 333–334 MiB |
+  | `customer` by `c_phone` | 1,499,963 | 78–82 ms | 53–58 ms | 420–429 MiB | 316–317 MiB |
+  | `customer` by `c_comment` | 1,496,636 | 132–138 ms | 80–84 ms | 690–695 MiB | 487–488 MiB |
+  | `customer` by `c_custkey, c_name, c_phone, c_address, c_comment` | 1,500,000 | 495–562 ms | 221–256 ms | 1,932–1,942 MiB | 1,096–1,148 MiB |
+  | `customer` by `substr(c_phone, 1, 6)` | 22,500 | 26–27 ms | 21–22 ms | 96–97 MiB | 78–79 MiB |
+  | `customer JOIN orders` by `c_custkey` and five customer columns | 999,982 | 3,968–4,190 ms | 2,465–2,537 ms | 8.9 GiB | 5.2 GiB |
+  | `customer JOIN orders` by `c_custkey, c_name, c_phone` | 999,982 | 1,899–2,102 ms | 1,220–1,403 ms | 4.0–4.1 GiB | 2.5 GiB |
+  | `customer JOIN orders` by `c_name` | 999,982 | 1,013–1,139 ms | 570–766 ms | 2.2–2.3 GiB | 1.5 GiB |
+  | `orders` by `o_clerk` | 10,000 | 67–69 ms | 47–53 ms | 45 MiB | 40 MiB |
+  | `part` by `p_name, p_brand` | 1,999,991 | 140–143 ms | 85–95 ms | 773–785 MiB | 550–563 MiB |
+
+  The `GROUP BY` of the first joined query fell from 46.0–47.5 s to
+  24.9–25.5 s of CPU. Queries the change should leave alone did not move
+  beyond noise: `customer` by `c_mktsegment` (5 groups) 6 ms both ways,
+  `orders` by `o_custkey, o_orderpriority` (4.6M groups, five strings)
+  440–501 ms before and 448–543 ms after, `orders` by `o_custkey,
+  o_orderdate` 507–603 ms and 507–589 ms, the 22 SQL queries 2,626–2,801 ms
+  and 2,572–2,874 ms, and the hand-written plans 2,273–2,472 ms and
+  2,261–2,292 ms (two rounds, load averages of 26 to 41).
+  Limitations:
+    - Interning is still 70% of the merge loop for one string key, now about
+      190 ns a string: the source's entry, its bytes and the destination's
+      slot are each a cache miss. Looking a batch of strings up together
+      should hide most of that and is not done.
+    - A single string key is still looked up twice, in the pool and then in
+      the group table by its ID.
+    - A pool with one short string now takes a 1 KiB block where it took one
+      small allocation.
+    - Measured on Linux x86-64 only.
 - **Remaining SQL gaps at SF 10 (`ccfb050`, load averages of 25 to 28, best
   of two best-of-3 rounds, SQL against hand-written):** all 22 queries take
   1,885 ms through SQL and 1,616 ms hand-written; before the outer-join and

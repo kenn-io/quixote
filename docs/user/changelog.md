@@ -10,6 +10,11 @@ published to PyPI.
 
 ## Unreleased
 
+- `GROUP BY` on string columns with many distinct values is about 1.5 times
+  faster, up to 2 times with several string keys, and uses 25 to 40% less
+  memory. Grouping 1.5 million customers by name takes about 57 ms where it
+  took about 90 ms, and by five columns, four of them strings, about 240 ms
+  where it took about 530 ms.
 - An expression that fails on a row now names what failed. A filter on
   `a % b` with a zero divisor reports an invalid modulo, and a cast of a
   value that does not fit reports `cast overflow: a value does not fit

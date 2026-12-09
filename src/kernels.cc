@@ -30,6 +30,43 @@ Vector ColumnVector(const Type& type, const Column& column, uint64_t begin) {
           column.offset + begin, 0, nullptr, 0, type.has_byte_offsets() ? &column : nullptr};
 }
 
+const char* StringPool::Copy(std::string_view text) {
+  if (text.empty()) return "";
+  if (blocks_.empty() || blocks_.back().capacity() - blocks_.back().size() < text.size()) {
+    const auto doubled = blocks_.empty() ? kFirstBlock : std::min(kLastBlock, 2 * blocks_.back().capacity());
+    blocks_.emplace_back().reserve(std::max(doubled, text.size()));
+  }
+  // The block has room, so appending does not move it.
+  auto& block = blocks_.back();
+  const auto* copy = block.data() + block.size();
+  block.insert(block.end(), text.begin(), text.end());
+  return copy;
+}
+
+int64_t StringPool::Insert(std::string_view text, size_t hash) {
+  if (entries_.size() >= UINT32_MAX - 1) throw EngineError(ErrorCode::ResourceLimit, "too many distinct strings");
+  if ((indexed_ + 1) * 2 > slots_.size()) Grow();
+  const auto mask = slots_.size() - 1;
+  auto slot = hash & mask;
+  while (slots_[slot]) slot = (slot + 1) & mask;
+  const auto id = Append(text, hash);
+  slots_[slot] = static_cast<uint32_t>(id + 1);
+  ++indexed_;
+  return id;
+}
+
+void StringPool::Grow() {
+  std::pmr::vector<uint32_t> slots(slots_.empty() ? 32 : CheckedSize(slots_.size(), 2), slots_.get_allocator());
+  const auto mask = slots.size() - 1;
+  for (const auto id : slots_) {
+    if (!id) continue;
+    auto slot = entries_[id - 1].hash & mask;
+    while (slots[slot]) slot = (slot + 1) & mask;
+    slots[slot] = id;
+  }
+  slots_.swap(slots);
+}
+
 namespace {
 bool HasError(const Vector& value, uint64_t row) noexcept {
   return value.errors && bits::GetBit(value.errors, row);

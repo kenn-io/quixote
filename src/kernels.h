@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-#include <forward_list>
+#include <cstring>
 #include <memory_resource>
 #include <optional>
-#include <unordered_map>
 #include <vector>
 #include "expression.h"
 #include "batch.h"
@@ -13,59 +12,59 @@
 namespace quixote::detail {
 // Invocation-local views never escape this context-owned, budgeted scratch.
 // Slots form a stack: a parent reclaims its children's slots after evaluation.
-// Map nodes keep the reverse index's pointers stable across insertions.
-// Each key keeps its hash. The map then walks a bucket and grows without
+
+// A pool of distinct strings, each with an ID: its number in the order added.
+// The bytes go one after another into large blocks that never move, so a view
+// from Get stays valid while the pool lives, and a string costs no allocation
+// of its own. Each entry keeps its hash: the lookup table then grows without
 // hashing stored bytes again, and a merge or partition reuses the hash.
 // Append stores a key without looking it up, so the pool may then hold equal
 // keys under different IDs. Only a state that appends groups uses it; see
 // GroupState::AllowAppending.
+//
+// Moving a pool keeps its views valid only between pools on the same
+// resources, as a moved vector keeps its storage only then.
 class StringPool {
-  struct Key {
-    std::pmr::string text;
-    size_t hash;
-  };
-  struct Probe {
-    std::string_view text;
-    size_t hash;
-  };
-  struct Hash {
-    using is_transparent = void;
-    size_t operator()(const Key& key) const noexcept { return key.hash; }
-    size_t operator()(const Probe& probe) const noexcept { return probe.hash; }
-  };
-  struct Equal {
-    using is_transparent = void;
-    bool operator()(const Key& a, const Key& b) const noexcept { return a.hash == b.hash && a.text == b.text; }
-    bool operator()(const Probe& a, const Key& b) const noexcept { return a.hash == b.hash && a.text == b.text; }
-    bool operator()(const Key& a, const Probe& b) const noexcept { return a.hash == b.hash && a.text == b.text; }
-  };
  public:
   StringPool(std::pmr::memory_resource* key_storage, std::pmr::memory_resource* resource)
-      : ids_(key_storage), appended_(key_storage), strings_(resource) {}
+      : blocks_(key_storage), slots_(key_storage), entries_(resource) {}
   int64_t Intern(std::string_view text) { return Intern(text, HashText(text)); }
   // `hash` is HashText(text), already computed by the caller.
   int64_t Intern(std::string_view text, size_t hash) {
-    auto found = ids_.find(Probe{text, hash});
-    if (found != ids_.end()) return found->second;
-    auto id = strings_.size();
-    auto entry = ids_.emplace(Key{std::pmr::string(text, ids_.get_allocator().resource()), hash}, id).first;
-    strings_.push_back(&entry->first);
-    return id;
+    if (!slots_.empty()) {
+      const auto mask = slots_.size() - 1;
+      for (auto slot = hash & mask; slots_[slot]; slot = (slot + 1) & mask) {
+        const auto& entry = entries_[slots_[slot] - 1];
+        if (entry.hash == hash && entry.size == text.size() &&
+            (text.empty() || std::memcmp(entry.data, text.data(), text.size()) == 0)) return slots_[slot] - 1;
+      }
+    }
+    return Insert(text, hash);
   }
   int64_t Append(std::string_view text, size_t hash) {
-    auto id = strings_.size();
-    auto& key = appended_.emplace_front(Key{std::pmr::string(text, ids_.get_allocator().resource()), hash});
-    strings_.push_back(&key);
-    return id;
+    entries_.push_back({Copy(text), text.size(), hash});
+    return static_cast<int64_t>(entries_.size() - 1);
   }
   int64_t Intern(const StringPool& other, size_t id) { return Intern(other.Get(id), other.HashOf(id)); }
-  std::string_view Get(size_t id) const { return strings_[id]->text; }
-  size_t size() const { return strings_.size(); }
-  size_t HashOf(size_t id) const { return strings_[id]->hash; }
+  std::string_view Get(size_t id) const { return {entries_[id].data, entries_[id].size}; }
+  size_t size() const { return entries_.size(); }
+  size_t HashOf(size_t id) const { return entries_[id].hash; }
  private:
-  std::pmr::unordered_map<Key, int64_t, Hash, Equal> ids_;
-  std::pmr::forward_list<Key> appended_;
-  std::pmr::vector<const Key*> strings_;
+  struct Entry {
+    const char* data;
+    size_t size, hash;
+  };
+  // Blocks double from the first size to the last; a longer string gets a block to itself.
+  static constexpr size_t kFirstBlock = 1024, kLastBlock = size_t{1} << 20;
+  const char* Copy(std::string_view text);
+  int64_t Insert(std::string_view text, size_t hash);
+  void Grow();
+
+  std::pmr::vector<std::pmr::vector<char>> blocks_;
+  // One more than the ID of the string in each slot, or zero. Appended strings have no slot.
+  std::pmr::vector<uint32_t> slots_;
+  std::pmr::vector<Entry> entries_;
+  size_t indexed_ = 0;
 };
 struct Moments { double mean, m2; };
 // A nonempty string or statistical accumulator indexes its own arena in sum.
