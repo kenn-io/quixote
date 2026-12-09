@@ -10,6 +10,10 @@ published to PyPI.
 
 ## Unreleased
 
+- String hashing on Windows now uses a word-at-a-time 64-bit hash across
+  grouping, joins, string deduplication, and spill files, and spill staging
+  buffers scale to match sort frame sizes to cut spill I/O system calls.
+
 ## 0.3.0
 
 <small>2026-12-09</small>
