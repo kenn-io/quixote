@@ -223,10 +223,10 @@ s = qe.default_session()
 assert rt.cpu_threads == 2
 assert rt.io_threads == 1
 assert rt.memory_limit == 32 * 1024 * 1024
-assert s.query_memory_limit == 8 * 1024 * 1024
+assert s.query_memory_limit == 1 * 1024 * 1024
 # An isolated Session() on the default runtime also inherits QUIXOTE_QUERY_MEMORY_LIMIT.
 with qe.Session() as isolated:
-    assert isolated.query_memory_limit == 8 * 1024 * 1024
+    assert isolated.query_memory_limit == 1 * 1024 * 1024
 # Explicit query_memory_limit takes precedence over the env var.
 with qe.Session(query_memory_limit="2 MiB") as overridden:
     assert overridden.query_memory_limit == 2 * 1024 * 1024
@@ -242,7 +242,7 @@ print("ENV_OK")
         "QUIXOTE_CPU_THREADS": "2",
         "QUIXOTE_IO_THREADS": "1",
         "QUIXOTE_MEMORY_LIMIT": "32 MiB",
-        "QUIXOTE_QUERY_MEMORY_LIMIT": "8 MiB",
+        "QUIXOTE_QUERY_MEMORY_LIMIT": "1 MiB",
     })
     child = subprocess.run([sys.executable, "-I", "-c", program], env=env, capture_output=True, text=True, timeout=20)
     assert child.returncode == 0, child.stdout + child.stderr
