@@ -25,7 +25,25 @@ creating a separate runtime. Pass `primary_key=[...]` to
 To use a source for one statement only, pass `tables={"name": source}` to
 `sql()` or `execute()`.
 
-Names match without regard to ASCII case and keep the spelling you gave them.
+## Query Polars and Arrow variables directly
+
+By default, `sql()` and `execute()` (both top-level `qe.*` helpers and explicit
+`Session` methods) read only registered catalog objects and any explicit
+`tables=` mapping. Pass `python_tables=True` (when `tables=` is omitted) to
+resolve missing unqualified table names against that exact variable name in the
+caller's Python locals and globals for any Polars `DataFrame`/`Series`, Arrow
+PyCapsule producer, or Quixote `Query`/`Result`/`Batch`. CTEs and registered
+catalog objects always take precedence, and `CREATE VIEW` never captures caller
+variables.
+
+Run `examples/polars_sql.py` to query a local Polars `DataFrame` directly:
+
+```python
+--8<-- "examples/polars_sql.py"
+```
+
+Catalog names match without regard to ASCII case and keep the spelling you gave them;
+Python variable lookup matches the exact Python variable name.
 
 ## Query Parquet files
 

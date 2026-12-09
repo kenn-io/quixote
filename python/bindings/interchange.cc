@@ -187,6 +187,26 @@ struct CursorOwner {
 };
 }  // namespace
 
+bool IsPolarsLazyFrame(nb::handle input) {
+  if (!input.is_valid() || PyType_Check(input.ptr())) return false;
+  nb::handle type(reinterpret_cast<PyObject*>(Py_TYPE(input.ptr())));
+  nb::object name = nb::getattr(type, "__name__", nb::none());
+  if (!name.is_valid() || !PyUnicode_Check(name.ptr()) ||
+      PyUnicode_CompareWithASCIIString(name.ptr(), "LazyFrame") != 0) {
+    return false;
+  }
+  nb::object mod = nb::getattr(type, "__module__", nb::none());
+  if (!mod.is_valid() || !PyUnicode_Check(mod.ptr())) return false;
+  Py_ssize_t len = 0;
+  const char* ptr = PyUnicode_AsUTF8AndSize(mod.ptr(), &len);
+  if (!ptr) {
+    PyErr_Clear();
+    return false;
+  }
+  const std::string_view module_name(ptr, static_cast<size_t>(len));
+  return module_name == "polars" || module_name.starts_with("polars.");
+}
+
 std::unique_ptr<PyQuery> FromArrow(PySession& session, nb::handle input) {
   if (nb::isinstance<Table>(input)) {
     return std::make_unique<PyQuery>(session.value->FromTable(nb::cast<Table>(input)), session.value);
@@ -194,6 +214,13 @@ std::unique_ptr<PyQuery> FromArrow(PySession& session, nb::handle input) {
   if (nb::isinstance<Batch>(input)) {
     auto batch = nb::cast<Batch>(input);
     return std::make_unique<PyQuery>(session.value->FromTable(Table::FromBatches(batch.schema(), {batch})), session.value);
+  }
+  if (IsPolarsLazyFrame(input)) {
+    throw nb::type_error(
+        "polars.LazyFrame does not implement the Arrow PyCapsule interface; call .collect() to materialize a DataFrame first");
+  }
+  if (PyType_Check(input.ptr())) {
+    throw nb::type_error("input must implement __arrow_c_array__ or __arrow_c_stream__");
   }
   auto producer = std::make_shared<PythonOwner>(input);
   if (nb::hasattr(input, "__arrow_c_array__")) {
@@ -235,6 +262,10 @@ std::unique_ptr<PyQuery> FromArrow(PySession& session, nb::handle input) {
     return std::make_unique<PyQuery>(session.value->FromSource(std::move(source)), session.value);
   }
   throw nb::type_error("input must implement __arrow_c_array__ or __arrow_c_stream__");
+}
+
+std::unique_ptr<PyQuery> FromPolars(PySession& session, nb::handle input) {
+  return FromArrow(session, input);
 }
 nb::object ExportBatch(const Batch& batch, nb::handle requested_schema) {
   CheckRequested(requested_schema);

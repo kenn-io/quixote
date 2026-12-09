@@ -78,6 +78,7 @@ def main():
         run(*python, ROOT / "examples/getting_started.py")
         run(*python, ROOT / "examples/parquet_roundtrip.py")
         run(*python, ROOT / "examples/sql.py")
+        run(*python, ROOT / "examples/polars_sql.py")
         run(*python, ROOT / "examples/sql_parquet.py")
         run(*python, ROOT / "examples/sql_primary_key.py")
         platform_name = {"linux": "linux", "darwin": "darwin", "win32": "windows"}[sys.platform]

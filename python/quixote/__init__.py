@@ -26,7 +26,7 @@ __all__ = [
     "int8", "lit_int8", "int16", "lit_int16", "uint8", "lit_uint8", "uint16", "lit_uint16", "uint32", "lit_uint32", "uint64", "lit_uint64",
     "Runtime", "Schema", "Session", "SortKey", "Stream", "Type", "TypeId", "__version__",
     "close_default_session", "coalesce", "col", "count_rows", "default_runtime", "default_session", "dense_rank",
-    "execute", "float32", "from_arrow", "if_else", "lit", "lit_float32", "lit_null", "null_if", "rank",
+    "execute", "float32", "from_arrow", "from_polars", "if_else", "lit", "lit_float32", "lit_null", "null_if", "rank",
     "register", "row_number", "scan_parquet", "scan_vortex", "set_default_session", "sql", "struct_",
     "tables", "union_all", "unregister",
 ]
@@ -192,6 +192,11 @@ def from_arrow(input: object) -> Query:
     return default_session().from_arrow(input)
 
 
+def from_polars(df: object) -> Query:
+    """Import a Polars DataFrame or Series on the default Session via the Arrow PyCapsule interface."""
+    return default_session().from_polars(df)
+
+
 def scan_parquet(path: str | os.PathLike[str] | Iterable[str | os.PathLike[str]], *,
                  columns: Sequence[str] | None = None) -> Query:
     """Scan local Parquet files, directories, or globs on the default Session."""
@@ -219,21 +224,32 @@ def tables() -> list[str]:
     return default_session().tables()
 
 
-def sql(statement: str, *, tables: Mapping[str, object] | None = None) -> Query:
-    """Plan one read-only SQL statement as a lazy Query on the default Session."""
-    return default_session().sql(statement, tables=tables)
+def sql(statement: str, *, tables: Mapping[str, object] | None = None,
+        python_tables: bool = False) -> Query:
+    """Plan one read-only SQL statement as a lazy Query on the default Session.
+
+    Pass python_tables=True (when tables is omitted) to resolve missing
+    unqualified names from the caller's Python locals and globals.
+    """
+    return default_session().sql(statement, tables=tables, python_tables=python_tables)
 
 
 def execute(statement: str, *, tables: Mapping[str, object] | None = None,
             memory_limit: int | str | None = None, max_contexts: int | None = None,
-            profile: bool = False) -> Result | None:
-    """Run one or more semicolon-separated SQL statements on the default Session."""
+            profile: bool = False, python_tables: bool = False) -> Result | None:
+    """Run one or more semicolon-separated SQL statements on the default Session.
+
+    Pass python_tables=True (when tables is omitted) to resolve missing
+    unqualified names from the caller's Python locals and globals (except
+    inside CREATE VIEW).
+    """
     return default_session().execute(
         statement,
         tables=tables,
         memory_limit=memory_limit,
         max_contexts=max_contexts,
         profile=profile,
+        python_tables=python_tables,
     )
 
 

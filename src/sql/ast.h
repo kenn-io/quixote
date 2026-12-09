@@ -292,22 +292,29 @@ struct BoundParam {
   std::string decimal_str;
 };
 
+// Fallback lookup for unqualified table names not found in CTEs, per-call
+// tables, or the session catalog (used by Python caller-scope lookup).
+using TableResolver = std::function<std::optional<Query>(std::string_view)>;
+
 Query PlanStatement(const Session& session, const StatementAst& stmt,
                     const std::map<std::string, Query>& tables,
-                    const std::vector<BoundParam>& params = {});
+                    const std::vector<BoundParam>& params = {},
+                    const TableResolver& resolver = {});
 
 SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
                                     const std::map<std::string, Query>& tables,
                                     ExecutionOptions options,
                                     const std::vector<BoundParam>& params = {},
-                                    const std::function<bool()>& cancelled = {});
+                                    const std::function<bool()>& cancelled = {},
+                                    const TableResolver& resolver = {});
 
 // EXPLAIN ANALYZE in two parts, for callers that run the profiled query as their
 // own stream: the query an EXPLAIN statement describes, and the one-row "plan"
 // table reporting it with the profile of its run.
 Query PlanExplained(const Session& session, const StatementAst& stmt,
                     const std::map<std::string, Query>& tables,
-                    const std::vector<BoundParam>& params = {});
+                    const std::vector<BoundParam>& params = {},
+                    const TableResolver& resolver = {});
 Table ExplainAnalyzeResult(const Query& planned, const std::optional<QueryProfile>& profile);
 
 // Inspect expected parameter types from a parsed statement where inferable.
