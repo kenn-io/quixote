@@ -84,6 +84,11 @@ class RowOrder {
 // takes one word for every seven bytes, with the low byte saying whether it
 // ends in that word. A descending key inverts its value words.
 //
+// Integer keys that follow one another share a word where their values leave
+// room: each takes the bits its range of values needs, less its smallest
+// value, with a bit for null. Rows that tie on the first of them are then
+// ordered by the rest in the same passes, without going back to the columns.
+//
 // Every pass is stable and the rows start in source order, so rows equal on
 // every key keep that order. Runs are ordered one at a time, so the working
 // memory is two index entries a row however many rows tie. One step does at
@@ -112,10 +117,25 @@ class KeyOrder {
   // range already in that order, whose runs are still to be found.
   struct Range { std::size_t begin, end; uint32_t key, part; };
   enum class Kind : uint8_t { Signed, Unsigned, Float32, Float64, WideDecimal, Text };
-  struct KeyState { Key key; Kind kind; bool has_nulls; };
-  enum class Phase : uint8_t { Inspect, Number, Build, Next, Small, Fill, Count, Scatter, Runs, Emit, Done };
+  struct KeyState {
+    Key key;
+    Kind kind;
+    bool has_nulls;
+    // For an integer key that may share a word: the least and greatest words of its values, and the bits
+    // the difference takes.
+    bool measured = false;
+    uint64_t low = UINT64_MAX, high = 0;
+    uint8_t bits = 0;
+    // On the first key of a shared word, the number of keys in it. For each of them, where its bits start.
+    uint8_t packed = 0, shift = 0;
+  };
+  enum class Phase : uint8_t { Inspect, Measure, Number, Build, Next, Small, Fill, Count, Scatter, Runs, Emit, Done };
+
+  static uint64_t IntegerWord(const KeyState& state, const Column& column, uint64_t row);
+  void Pack();
 
   uint64_t Word(const Entry& entry, uint32_t key, uint32_t part) const;
+  uint64_t SharedWord(const Entry& entry, uint32_t key) const;
   bool Advance(uint32_t& key, uint32_t& part, uint64_t word) const;
   void Begin(const Range& range);
   void SortSmall();
@@ -135,7 +155,7 @@ class KeyOrder {
   Entry* batch_scratch_ = nullptr;
   Phase phase_ = Phase::Inspect;
   Range range_{};
-  std::size_t position_ = 0, run_begin_ = 0, build_batch_ = 0;
+  std::size_t position_ = 0, run_begin_ = 0, build_batch_ = 0, measure_key_ = 0;
   uint64_t first_word_ = 0, differing_ = 0;
   std::array<uint8_t, 9> passes_{};
   std::size_t pass_ = 0, pass_count_ = 0;

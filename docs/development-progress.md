@@ -1006,6 +1006,50 @@ Still open at 64 cores:
     - Other code that allocates through the budget once a row or once a group
       will meet the same counters. The budget itself is unchanged.
     - Measured on Linux x86-64 only.
+- **Integer sort keys that follow one another share a word (#184):** ordering
+  15M rows of `orders` took 0.8 s by `o_custkey` and 2.2 s by `o_custkey,
+  o_orderdate`. The key sort orders the rows on a word of the first key and
+  then orders each run of tied rows on the next key, reading that key from
+  its column for the rows of the run. Those rows lie wherever the first key
+  sent them, so every read of the second key was to a different place: a
+  million runs of fifteen rows here. The sort now measures the least and
+  greatest value of each integer key (integers, dates, times, timestamps,
+  booleans and decimals stored in 4 or 8 bytes) in a pass over the batches,
+  and puts the keys that follow one another in one word where their ranges
+  fit in 64 bits together: each key takes the bits its range needs, less its
+  least value or reversed for a descending key, with one more bit for null.
+  The first read of the columns, which is in source order, then orders the
+  rows on all of those keys. A key alone keeps its own word, unless it has
+  nulls: its null flag and value then share one where they took a pass each.
+  Measured on a shared 128-CPU host (SF 10 Parquet, 16 threads under a CPU
+  quota, `8e5638d` against this change, three alternating rounds of
+  best-of-2, load averages of 4 to 10):
+
+  | Query | Rows sorted | Before | After |
+  | --- | ---: | ---: | ---: |
+  | `orders` by `o_custkey, o_orderdate` | 15,000,000 | 2,793–2,873 ms | 1,961–2,022 ms |
+  | `orders` by `o_orderdate, o_custkey` | 15,000,000 | 2,630–2,791 ms | 1,933–2,019 ms |
+  | `orders` by `o_orderdate DESC, o_custkey, o_orderkey` | 15,000,000 | 2,607–2,646 ms | 2,296–2,432 ms |
+  | `lineitem` shipped before 1993 by `l_suppkey, l_partkey` | 7,595,510 | 1,799–1,895 ms | 1,115–1,144 ms |
+  | `row_number() OVER (PARTITION BY o_custkey ORDER BY o_orderdate)` | 15,000,000 | 4,470–4,570 ms | 3,520–3,617 ms |
+  | `lag(o_orderdate) OVER (PARTITION BY o_custkey ORDER BY o_orderdate)` | 15,000,000 | 4,845–5,209 ms | 4,049–4,094 ms |
+
+  Two sorts the change should leave alone (two rounds of best-of-3; a third
+  was disturbed by other load on both builds): `orders` by `o_custkey` took
+  1,596–1,606 ms before and 1,578–1,582 ms after, and by `o_clerk,
+  o_orderdate` 6,020–6,183 ms before and 6,123–6,274 ms after. The ordering
+  span of that last query overlapped in three profiled runs of each build
+  (4,233–4,859 ms and 4,344–4,566 ms), and its path gained only a test of
+  one flag for each word, so the 1.5% is read as noise between builds.
+  Limitations:
+    - Keys share a word only where their measured ranges fit in 64 bits.
+      Two keys that each use most of 64 bits are ordered as before, and so
+      is an integer key beside a string, float or 16-byte decimal key.
+    - Three keys that fill most of a word gain little: the rows take a pass
+      for each byte that differs, eight here where the first key took two.
+    - Measuring is one more pass over each integer key that has a neighbour
+      or nulls. It reads values one at a time through the general reader.
+    - Measured on Linux x86-64 only.
 - **String group keys are stored in blocks and found through a flat table
   (#148):** the note above on keeping a key's hash ends with the string
   pool's `Intern` still taking the same share of CPU, as cache misses on the

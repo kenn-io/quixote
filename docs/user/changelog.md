@@ -10,6 +10,10 @@ published to PyPI.
 
 ## Unreleased
 
+- `ORDER BY` on two or more integer, date or timestamp columns is faster:
+  sorting 15 million orders by customer and then date takes about 2.0
+  seconds where it took about 2.8, and a window partitioned by one such
+  column and ordered by another finishes about a second sooner.
 - Added opt-in `python_tables=True` to `qe.sql()`, `qe.execute()`,
   `Session.sql()` and `Session.execute()` (when `tables=` is omitted) to resolve
   missing unqualified table names from the caller's Python locals and globals.
