@@ -928,6 +928,40 @@ Still open at 64 cores:
       they already had. Sorts with a small `LIMIT` and merges of spilled
       runs are unchanged.
     - Measured on Linux x86-64 only.
+- **A window finds its partitions and peer groups a column at a time
+  (#184):** the note above ends with the window operator's time not
+  diagnosed. Timers around its two halves put most of it in the half that
+  reads the sorted input: 1.0–2.5 s of a 15M-row query, against 0.2–1.0 s to
+  compute and write the results. For every row and every key, that half
+  built a generic value for the row and for the row before, through a
+  function call each, and compared the two. It now walks each key column of
+  a batch once, in the column's own width, and marks the rows that differ
+  from the row before; strings, floats and nulls have their own loops, and
+  booleans and nested keys keep the generic comparison. Measured on a shared
+  128-CPU host (SF 10, 16 threads under a CPU quota, `8e5638d` against this
+  change, two alternating rounds of best-of-2, load averages of 33 to 72):
+
+  | Query over `orders` (15M rows) | Before | After |
+  | --- | ---: | ---: |
+  | `row_number() OVER (PARTITION BY o_custkey ORDER BY o_orderdate)` | 4,729–5,193 ms | 3,535–3,722 ms |
+  | `sum(o_totalprice) OVER (PARTITION BY o_custkey)` | 4,410–5,867 ms | 3,418–3,487 ms |
+  | `sum(o_totalprice) OVER (PARTITION BY o_custkey ORDER BY o_orderdate)` | 7,506–8,391 ms | 5,542–5,546 ms |
+  | `lag(o_orderdate) OVER (PARTITION BY o_custkey ORDER BY o_orderdate)` | 5,330–7,716 ms | 3,925–3,971 ms |
+  | `dense_rank() OVER (PARTITION BY o_orderpriority ORDER BY o_clerk)` | 9,196–10,232 ms | 7,298–7,810 ms |
+  | `min(o_clerk) OVER (PARTITION BY o_custkey)` | 4,796–4,832 ms | 3,839–3,937 ms |
+  | `rank() OVER (ORDER BY c_acctbal DESC)` on `customer` (1.5M rows) | 309–498 ms | 195–222 ms |
+
+  The window operator's own CPU, from one profiled run of each build (load
+  averages of 24 and 37), fell from 1,640 to 395 ms for the first query,
+  from 2,674 to 813 ms for the third, from 2,220 to 430 ms for the fifth and
+  from 1,490 to 829 ms for the sixth. Limitations:
+    - The sort in front of the window is now 57 to 83% of the CPU of these
+      queries (2.6–6.6 s in the profiled runs) and runs on one thread.
+    - The half that writes results still builds a generic value for every
+      row: 0.4–0.8 s here, most for a running sum, `lag` and a string `min`.
+    - One entry is kept for each peer group, so a window whose rows are all
+      distinct holds 8 bytes a row for them, as before.
+    - Measured on Linux x86-64 only.
 - **One `COUNT(DISTINCT)` beside other reductions groups twice:** a
   `COUNT(DISTINCT x)` was answered by a hash `DISTINCT` only when it was the
   query's sole reduction. Beside a `count(*)` or a `sum`, the plan sorted the

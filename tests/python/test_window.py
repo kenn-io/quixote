@@ -216,3 +216,76 @@ def test_nan_signed_zero_and_null_order_peers():
         expected = db.sql("""select rank() over w r, dense_rank() over w d, count(*) over w n
             from t window w as(order by v desc nulls first) order by id""").to_arrow_table()
     assert actual.to_pydict() == expected.to_pydict()
+
+
+def _coded(dtype, codes):
+    """Values of `dtype` for small integer codes, equal exactly where DuckDB calls the values peers."""
+    import datetime
+
+    def value(code):
+        if code is None:
+            return None
+        if pa.types.is_boolean(dtype):
+            return code % 2 == 0
+        if pa.types.is_floating(dtype):
+            return [float("nan"), -0.0, 0.0][code] if code < 3 else (code - 20) * 0.5
+        if pa.types.is_unsigned_integer(dtype):
+            return code * ((1 << (dtype.bit_width - 6)) + 1)
+        if pa.types.is_integer(dtype):
+            return (code - 20) * (1 << (dtype.bit_width - 7)) + code % 3
+        if pa.types.is_date(dtype):
+            return date(2000, 1, 1) + datetime.timedelta(days=40 * code)
+        if pa.types.is_timestamp(dtype):
+            return datetime.datetime(2000, 1, 1) + datetime.timedelta(hours=1000 * code, microseconds=code)
+        if pa.types.is_decimal(dtype):
+            return Decimal(code - 20).scaleb(dtype.precision - dtype.scale - 3) + Decimal(code) / 4
+        text = ["", "é", "e"][code] if code < 3 else f"k{code:03d}" * (1 + code % 4)
+        return text.encode() if pa.types.is_binary(dtype) or pa.types.is_large_binary(dtype) else text
+    return pa.array([value(code) for code in codes], dtype)
+
+
+@pytest.mark.parametrize("dtype", [
+    pa.int8(), pa.int16(), pa.int32(), pa.int64(), pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64(),
+    pa.float32(), pa.float64(), pa.bool_(), pa.date32(), pa.timestamp("us"),
+    pa.decimal128(9, 2), pa.decimal128(38, 4), pa.string(), pa.large_string(), pa.binary(),
+], ids=str)
+def test_partitions_and_peers_of_every_key_type_across_batches(dtype):
+    import random
+    rng = random.Random(7)
+    rows = 9000
+    # A few partition values give runs longer than a batch. Many order values put a change, or a null
+    # beside a value, at most positions of a batch.
+    partition = [rng.choice([None, 3, 4, 5]) for _ in range(rows)]
+    order = [rng.choice([None] * 3 + list(range(40))) for _ in range(rows)]
+    t = pa.table({"id": range(rows), "p": _coded(dtype, partition), "o": _coded(dtype, order)})
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        result = session.from_arrow(t).window(
+            qe.rank().alias("r"), qe.dense_rank().alias("d"), qe.count_rows().alias("n"),
+            qe.col("id").sum().alias("s"), partition_by=["p"], order_by=[qe.SortKey("o", nulls_first=True)])
+        actual = pa.table(result.sort("id").select("r", "d", "n", "s").collect())
+    with duckdb.connect(config={"threads": 1}) as db:
+        expected = db.sql("""select rank() over w r, dense_rank() over w d, count(*) over w n, sum(id) over w s
+          from t window w as (partition by p order by o nulls first) order by id""").to_arrow_table()
+    assert actual.to_pydict() == expected.to_pydict()
+
+
+@pytest.mark.parametrize("shift", [0, 1])
+@pytest.mark.parametrize("nulls", ["required", "none", "one"])
+def test_peer_pairs_at_every_position_of_several_batches(shift, nulls):
+    import random
+    # Peers come in pairs, so a group starts at every other row: at the first row of a batch for one
+    # shift, and at its second row for the other. A required column reaches the window with no validity.
+    ids = list(range(70000))
+    random.Random(3).shuffle(ids)
+    keys = pa.array([None if nulls == "one" and i == 0 else (i + shift) // 2 for i in ids], pa.int64())
+    t = pa.table([pa.array(ids), keys], schema=pa.schema([
+        pa.field("id", pa.int64()), pa.field("k", pa.int64(), nullable=nulls != "required")]))
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        result = session.from_arrow(t).window(
+            qe.rank().alias("r"), qe.dense_rank().alias("d"), qe.count_rows().alias("n"),
+            order_by=[qe.SortKey("k", nulls_first=True)])
+        actual = pa.table(result.sort("id").select("r", "d", "n").collect())
+    with duckdb.connect(config={"threads": 1}) as db:
+        expected = db.sql("""select rank() over w r, dense_rank() over w d, count(*) over w n
+          from t window w as (order by k nulls first) order by id""").to_arrow_table()
+    assert actual.to_pydict() == expected.to_pydict()

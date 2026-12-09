@@ -77,6 +77,63 @@ Column Pack(const std::shared_ptr<QueryBudget>& budget, Type type, std::span<con
   return {std::move(values).Freeze(), std::move(validity).Freeze()};
 }
 
+// Marks each row after the first whose value differs from the row before. Two nulls are equal, whatever
+// bytes lie under them.
+template <class T, class Differs>
+void MarkLanes(const Vector& v, size_t rows, uint8_t mark, uint8_t* changed, Differs differs) {
+  const auto* values = v.values + v.offset * sizeof(T);
+  const auto load = [&](size_t row) {
+    T value;
+    std::memcpy(&value, values + row * sizeof(T), sizeof(T));
+    return value;
+  };
+  if (!v.validity) {
+    for (size_t row = 1; row < rows; ++row) changed[row] |= differs(load(row - 1), load(row)) ? mark : 0;
+    return;
+  }
+  bool before = bits::GetBit(v.validity, v.offset);
+  for (size_t row = 1; row < rows; ++row) {
+    const bool valid = bits::GetBit(v.validity, v.offset + row);
+    changed[row] |= valid != before || (valid && differs(load(row - 1), load(row))) ? mark : 0;
+    before = valid;
+  }
+}
+
+// Sets `mark` in `changed` for each row after the first whose value in `col` is not a peer of the row
+// before. Sorted input is compared a column at a time, and a value is read once in its own width.
+void MarkChanges(Type type, const Column& col, size_t rows, uint8_t mark, uint8_t* changed) {
+  if (type.has_byte_offsets()) {
+    auto before = StringAt(col, 0);
+    for (size_t row = 1; row < rows; ++row) {
+      const auto value = StringAt(col, row);
+      changed[row] |= value != before ? mark : 0;
+      before = value;
+    }
+    return;
+  }
+  if (!type.is_nested()) {
+    const auto v = ColumnVector(type, col);
+    const auto bits_differ = [](const auto& a, const auto& b) { return a != b; };
+    // NaNs are peers of each other, and so are the two zeros.
+    const auto floats_differ = [](double a, double b) { return FloatCompare(a, b) != 0; };
+    if (type == Type::Float32) return MarkLanes<float>(v, rows, mark, changed, floats_differ);
+    if (type.is_floating()) return MarkLanes<double>(v, rows, mark, changed, floats_differ);
+    switch (v.kind) {
+      case Vector::Int8: case Vector::UInt8: return MarkLanes<uint8_t>(v, rows, mark, changed, bits_differ);
+      case Vector::Int16: case Vector::UInt16: return MarkLanes<uint16_t>(v, rows, mark, changed, bits_differ);
+      case Vector::Integers32: case Vector::Decimal32: case Vector::UInt32:
+        return MarkLanes<uint32_t>(v, rows, mark, changed, bits_differ);
+      case Vector::Integers: case Vector::Decimal64: case Vector::UInt64:
+        return MarkLanes<uint64_t>(v, rows, mark, changed, bits_differ);
+      case Vector::Decimal128: return MarkLanes<Int128>(v, rows, mark, changed, bits_differ);
+      default: break;
+    }
+  }
+  // Booleans and nested values.
+  for (size_t row = 1; row < rows; ++row)
+    changed[row] |= Compare(type, Read(type, col, row - 1), Read(type, col, row)) ? mark : 0;
+}
+
 struct AggregateState {
   size_t partition = SIZE_MAX, consumed = 0;
   Accumulator acc{};
@@ -90,7 +147,7 @@ class WindowState {
               const Input& input, const BoundPlan& plan)
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(input), plan_(plan),
         spec_(*plan.window), batches_(resource_.get()), starts_(resource_.get()),
-        peers_(resource_.get()), partitions_(resource_.get()),
+        peers_(resource_.get()), partitions_(resource_.get()), changed_(resource_.get()),
         aggregates_(spec_.functions.size(), resource_.get()), cells_(resource_.get()), columns_(resource_.get()) {}
 
   InvokeResult Invoke(QueryState& query, OutputState& output) {
@@ -147,30 +204,30 @@ class WindowState {
 
   // All indexes use sorted row ordinals. A partition starts at a peer boundary.
   void Append(QueryState& query, Batch batch) {
+    CheckCancelled(query);
     const size_t index = batches_.size();
     starts_.push_back(rows_);
     batches_.push_back(OwnSharedBuffers(budget_, resource_.get(), std::move(batch)));
     const auto& current = batches_.back();
     const auto columns = Columns(current);
-    for (size_t row = 0; row < current.num_rows(); ++row) {
-      if (row % quantum == 0) CheckCancelled(query);
-      bool partition = rows_ == 0, peer = partition;
-      if (!peer) {
-        const auto& previous = row ? current : batches_[index - 1];
-        const auto previous_row = row ? row - 1 : previous.num_rows() - 1;
-        for (size_t k = 0; k < spec_.keys.size(); ++k) {
-          const auto c = spec_.keys[k].column;
-          auto type = input_.schema.fields[c].type;
-          if (Compare(type, Read(type, Columns(previous)[c], previous_row), Read(type, columns[c], row))) {
-            partition = k < spec_.partition_keys;
-            peer = true;
-            break;
-          }
-        }
+    const size_t count = current.num_rows();
+    changed_.assign(count, 0);
+    if (!rows_) changed_[0] = kPartition | kPeer;
+    for (size_t k = 0; k < spec_.keys.size(); ++k) {
+      const auto c = spec_.keys[k].column;
+      const auto type = input_.schema.fields[c].type;
+      // A row whose partition key changed starts a peer group too.
+      const uint8_t mark = k < spec_.partition_keys ? kPartition | kPeer : kPeer;
+      if (index) {
+        const auto& previous = batches_[index - 1];
+        if (Compare(type, Read(type, Columns(previous)[c], previous.num_rows() - 1), Read(type, columns[c], 0)))
+          changed_[0] |= mark;
       }
-      if (partition) partitions_.push_back(peers_.size());
-      if (peer) peers_.push_back(rows_);
-      ++rows_;
+      MarkChanges(type, columns[c], count, mark, changed_.data());
+    }
+    for (size_t row = 0; row < count; ++row, ++rows_) {
+      if (changed_[row] & kPartition) partitions_.push_back(peers_.size());
+      if (changed_[row]) peers_.push_back(rows_);
     }
   }
 
@@ -298,6 +355,8 @@ class WindowState {
   }
 
   static constexpr size_t quantum = 4096;
+  // Bits of changed_: the row starts a peer group, and it starts a partition.
+  static constexpr uint8_t kPeer = 1, kPartition = 2;
   std::shared_ptr<BudgetResource> resource_;
   std::shared_ptr<QueryBudget> budget_;
   const Input& input_;
@@ -305,6 +364,7 @@ class WindowState {
   const WindowPlan& spec_;
   std::pmr::vector<Batch> batches_;
   std::pmr::vector<size_t> starts_, peers_, partitions_;
+  std::pmr::vector<uint8_t> changed_;
   std::pmr::vector<AggregateState> aggregates_;
   std::pmr::vector<Cell> cells_;
   std::pmr::vector<Column> columns_;
