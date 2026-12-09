@@ -45,8 +45,9 @@ and ADBC APIs, installed-artifact checks and the short user guide in
   Zensical generates the agent index and expanded Markdown from those same pages;
   do not add a separate agent guide or documentation generator. Check the strict
   build, installed examples and served human/agent entry points when they change.
-- Add each user-visible change to `## Unreleased` in `docs/user/changelog.md`
-  in the same PR. A release renames that section to its version and date; the
+- Do not edit `docs/user/changelog.md` in a feature or fix PR. The changelog of
+  a release is written from the merged changes when the release is prepared;
+  entries added by PRs open at the same time conflict with one another. The
   release bundle refuses a version without a section.
 - Commit completed, verified work on its feature branch under the Git policy
   above. Preserve source hashes for earlier qualification and performance

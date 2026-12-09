@@ -3,7 +3,8 @@
 The release deliverable is one source distribution, twelve tested wheels, relocated
 Linux and macOS C++ SDKs, and a user guide built from that source. The current development version
 is not the final alpha. Candidate generation does not authorize publication.
-Record user-visible changes in [the changelog](user/changelog.md).
+Write the release's section of [the changelog](user/changelog.md) from the
+changes merged since the last release, as part of preparing it.
 See [the roadmap](roadmap.md) for the remaining work and
 [development](development.md) for the build toolchain and qualification commands.
 
