@@ -1205,6 +1205,46 @@ Still open at 64 cores:
       (2.4–13 s at 1 GiB for four `orders` queries).
     - The plan that `explain()` prints is the first one tried.
     - Measured on Linux x86-64 only.
+- **An average beside one `COUNT(DISTINCT)` groups twice too (#184):** the
+  note on grouping twice left `avg` on the plan that sorts the whole input on
+  one thread, because an average of averages is not the average. It is a sum
+  over a count, though, and both add up in two steps. The engine's own
+  average adds its values exactly and divides once as doubles, so the
+  rewrite keeps the sum exact: a decimal of up to 18 digits is summed as it
+  is, and an integer as a 20-digit decimal, which holds every 64-bit value
+  and leaves the sum 18 digits to grow. The result is then the sum over the
+  count, both cast to double, which is the division the engine does. A
+  decimal of more than 18 digits keeps the sorting plan, as for a sum.
+  Measured on a shared 128-CPU host (SF 10 Parquet, 16 threads under a CPU
+  quota, `8e5638d` against this change, three alternating rounds of
+  best-of-3, load averages of 39 to 59; DuckDB 2.0.1 once on the same threads):
+
+  | Query | Before | After | Peak before | Peak after | DuckDB |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | `count(DISTINCT o_custkey), avg(o_totalprice)` from `orders` | 2,889–3,434 ms | 366–428 ms | 689 MiB | 1.6 GiB | 65 ms |
+  | the same by `o_orderpriority` | 4,885–5,745 ms | 845–955 ms | 866 MiB | 2.4 GiB | 108 ms |
+  | `count(DISTINCT o_clerk), avg(o_totalprice)` by `o_custkey` | 7,282–7,455 ms | 1,274–1,432 ms | 960 MiB | 3.3–3.6 GiB | 263 ms |
+  | `count(DISTINCT l_partkey), avg(l_quantity), sum(l_extendedprice)` by `l_returnflag` | 27.3–30.4 s | 4.2–4.4 s | 3.3 GiB | 10.8 GiB | 391 ms |
+  | `count(DISTINCT l_suppkey), avg(l_discount), count(*)` from `lineitem` | 12.3–12.7 s | 258–281 ms | 2.5 GiB | 243 MiB | 149 ms |
+
+  `avg(o_totalprice)` by `o_orderpriority` with no distinct count took
+  42–54 ms before and 45–50 ms after, and `count(DISTINCT o_custkey),
+  sum(o_totalprice)` 268–349 ms and 266–319 ms. Limitations:
+    - Memory is the cost, more than for a sum. Where the keys and the
+      distinct value are nearly as many as the rows, every thread holds a
+      group for almost each of its rows, each with a 16-byte sum and a count
+      for the average: 10.8 GiB where the sort took 3.3 GiB in the fourth
+      row, and 51 s of CPU where it took 32 s. A query that fitted a memory
+      limit before may not fit now. The first grouping does not yet tell
+      that its groups are not combining.
+    - Averages of floats add up in another order than before, as they do on
+      several threads, and can differ in the last digits.
+    - A sum of integers that passes 64 bits is exact here and in the
+      engine's average, but the two turn a sum of more than 64 bits into a
+      double by different steps and could differ in the last bit for some
+      values. The test sums past 64 bits and the two agree there.
+    - Two distinct operands in one query still sort.
+    - Measured on Linux x86-64 only.
 - **A merge starts the loads for a string key a few rows ahead (#148):**
   interning a string from another pool waits for three loads in turn: the
   source pool's entry, the string's bytes and the slot in the destination.

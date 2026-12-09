@@ -1257,6 +1257,31 @@ std::optional<BoundPlan> GroupTwice(const BoundPlan& operands, size_t key_count,
         // Without keys and without rows there is no count to add up, and the count is zero.
         result = Coalesce({Col(name), Lit(int64_t{0})}).Alias(name);
         break;
+      case Op::Avg: {
+        // An average is a sum over a count, and both add up in two steps. The
+        // engine's average adds its values exactly and divides once as doubles,
+        // so the sum here is a decimal sum too: an integer is summed as a
+        // 20-digit decimal, which holds every 64-bit value and leaves the
+        // sum 18 digits to grow. A decimal of more than 18 digits could
+        // overflow a subtotal, as for a sum, and keeps the single sum.
+        const auto& type = value.left->type;
+        auto input = operand(value.left->column);
+        if (type.id() == TypeId::Decimal128) {
+          if (type.precision() > 18) return std::nullopt;
+        } else if (type.integer_bits()) {
+          input = input.Cast(Type::Decimal128(20, 0));
+        } else if (!type.is_floating()) {
+          return std::nullopt;
+        }
+        const auto total = "s" + std::to_string(i), count = "c" + std::to_string(i);
+        partials.push_back(input.Sum().Alias(partial));
+        partials.push_back(operand(value.left->column).Count().Alias(count));
+        finals.push_back(Col(partial).Sum().Alias(total));
+        finals.push_back(Col(count).Sum().Alias(count));
+        // With no values the sum is null, and so is the average.
+        result = Col(total).Cast(Type::Float64).Divide(Col(count).Cast(Type::Float64)).Alias(name);
+        break;
+      }
       case Op::Min:
         partials.push_back(operand(value.left->column).Min().Alias(partial));
         finals.push_back(Col(partial).Min().Alias(name));

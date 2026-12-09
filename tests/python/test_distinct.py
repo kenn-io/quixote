@@ -208,12 +208,61 @@ def test_one_distinct_count_beside_other_aggregates_groups_twice(threads):
                           ("SELECT k, count(DISTINCT v) AS dv, sum(w) AS t FROM wide GROUP BY k",
                            [{"k": 1, "dv": 2, "t": Decimal(0)}])):
             assert pa.table(session.sql(sql).collect()).to_pylist() == want, sql
-        # An average or a second distinct column still takes the sorting plan, and is right.
-        for sql in ("SELECT k, count(DISTINCT v) AS dv, avg(x) AS a FROM t GROUP BY k ORDER BY k NULLS LAST",
-                    "SELECT count(DISTINCT v) AS dv, count(DISTINCT x) AS dx, count(*) AS n FROM t"):
-            query = session.sql(sql)
-            assert "mark distinct" in query.explain()
-            assert pa.table(query.collect()).to_pylist() == db.sql(sql).to_arrow_table().to_pylist(), sql
+        # A second distinct column still takes the sorting plan, and is right.
+        sql = "SELECT count(DISTINCT v) AS dv, count(DISTINCT x) AS dx, count(*) AS n FROM t"
+        query = session.sql(sql)
+        assert "mark distinct" in query.explain()
+        assert pa.table(query.collect()).to_pylist() == db.sql(sql).to_arrow_table().to_pylist(), sql
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_an_average_beside_one_distinct_count_groups_twice(threads):
+    import math
+    n = 20000
+    top = 2**63 - 1
+    table = pa.table({
+        "k": pa.array([None if i % 13 == 5 else i % 7 for i in range(n)], pa.int32()),
+        "v": pa.array([None if i % 17 == 3 else (i * 31) % 97 for i in range(n)], pa.int64()),
+        "x": pa.array([None if i % 5 == 1 else i % 1000 - 500 for i in range(n)], pa.int64()),
+        "small": pa.array([None if i % 6 == 1 else i % 100 - 50 for i in range(n)], pa.int8()),
+        "u": pa.array([None if i % 8 == 1 else 2**64 - 1 - i % 50 for i in range(n)], pa.uint64()),
+        # Sums of these pass 64 bits within one distinct value, and the average does not.
+        "big": pa.array([None if i % 11 == 1 else top - i % 3 for i in range(n)], pa.int64()),
+        "d": pa.array([None if i % 9 == 2 else Decimal(i % 3000 - 1500) / 100 for i in range(n)], pa.decimal128(12, 2)),
+        "f": pa.array([None if i % 7 == 2 else (i % 64) / 4 for i in range(n)], pa.float64()),
+        "g": pa.array([None if i % 7 == 3 else (i % 32) / 2 for i in range(n)], pa.float32()),
+        "empty": pa.array([None] * n, pa.int64()),
+    })
+    names = ["x", "small", "u", "big", "d", "f", "g", "empty"]
+    averages = ", ".join(f"avg({name}) AS a_{name}" for name in names)
+    with make_runtime(cpu_threads=threads) as runtime, qe.Session(runtime) as session:
+        session.register("t", table)
+        for where in ("", " WHERE x > 100", " WHERE k IS NULL", " WHERE x > 5000"):
+            for keys in ("", "k"):
+                group = f" GROUP BY {keys} ORDER BY {keys} NULLS LAST" if keys else ""
+                prefix = f"{keys}, " if keys else ""
+                query = session.sql(f"SELECT {prefix}count(DISTINCT v) AS dv, count(*) AS n, {averages} FROM t{where}{group}")
+                plan = query.explain()
+                assert "mark distinct" not in plan and "sort" not in plan.split("reduce")[0].split("group")[0], plan
+                got = pa.table(query.collect())
+                # The engine's own average of the same rows, with no distinct count beside it.
+                want = pa.table(session.sql(f"SELECT {prefix}count(*) AS n, {averages} FROM t{where}{group}").collect())
+                assert got["n"].to_pylist() == want["n"].to_pylist()
+                for name in names:
+                    column = f"a_{name}"
+                    assert got[column].type == want[column].type == pa.float64()
+                    if name in ("f", "g"):
+                        # Floats add up in another order, as they do on several threads.
+                        for a, b in zip(got[column].to_pylist(), want[column].to_pylist()):
+                            assert (a is None and b is None) or math.isclose(a, b, rel_tol=1e-12), (column, where, keys)
+                    else:
+                        assert got[column].to_pylist() == want[column].to_pylist(), (column, where, keys)
+        # A decimal of more than 18 digits keeps the single sum of the sorting plan.
+        wide = pa.table({"v": [7, 7, 8, 8], "w": pa.array([Decimal(10) ** 30] * 4, pa.decimal128(38, 0))})
+        session.register("wide", wide)
+        query = session.sql("SELECT count(DISTINCT v) AS dv, avg(w) AS a FROM wide")
+        assert "mark distinct" in query.explain()
+        assert pa.table(query.collect()).to_pylist() == [{"dv": 2, "a": 1e30}]
 
 
 def test_a_distinct_count_that_outgrows_its_memory_runs_again_sorted():
