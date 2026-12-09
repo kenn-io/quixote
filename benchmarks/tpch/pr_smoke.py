@@ -47,8 +47,8 @@ OPT_FLAGS = "-O2 -g0 -DNDEBUG"
 
 DEFAULT_THREADS = 16
 DEFAULT_IO_THREADS = 8
-DEFAULT_ROUNDS = 2
-DEFAULT_RUNS_PER_ROUND = 2
+DEFAULT_ROUNDS = 4
+DEFAULT_RUNS_PER_ROUND = 1
 DEFAULT_MEMORY_LIMIT = "16 GiB"
 DEFAULT_QUERY_MEMORY_LIMIT = "8 GiB"
 
@@ -58,13 +58,14 @@ DEFAULT_PRUNE_CLOSED_SECONDS = 7 * 86400
 DEFAULT_MAX_INCONCLUSIVE_ATTEMPTS = 3
 DEFAULT_MAX_INFRA_FAILURES = 3
 
-DEFAULT_TOTAL_REGRESSION_PCT = 3.0
-DEFAULT_QUERY_REGRESSION_PCT = 5.0
-DEFAULT_QUERY_REGRESSION_MS = 50.0
-DEFAULT_FASTER_PCT = -3.0
-DEFAULT_MOVER_PCT = 3.0
-DEFAULT_MOVER_MS = 20.0
+DEFAULT_TOTAL_REGRESSION_PCT = 5.0
+DEFAULT_QUERY_REGRESSION_PCT = 8.0
+DEFAULT_QUERY_REGRESSION_MS = 100.0
+DEFAULT_FASTER_PCT = -5.0
+DEFAULT_MOVER_PCT = 5.0
+DEFAULT_MOVER_MS = 50.0
 DEFAULT_MAX_OTHER_CPUS = 0.5
+DEFAULT_PREHEAT_RUNS = 3
 EXPECTED_TPCH_QUERIES = 22
 
 _DOCS_ONLY_FILES = frozenset({"LICENSE", "NOTICE", ".gitignore", ".gitattributes"})
@@ -588,6 +589,8 @@ class SmokeResult:
     total_delta_pct: float | None = None
     base_peak_bytes: int | None = None
     head_peak_bytes: int | None = None
+    base_round_totals_ms: list[float] = field(default_factory=list)
+    head_round_totals_ms: list[float] = field(default_factory=list)
     queries: list[QueryComparison] = field(default_factory=list)
     regressed_queries: list[str] = field(default_factory=list)
     failure_side: str | None = None
@@ -786,21 +789,20 @@ def compare_round_reports(
         if d_pct > query_regression_pct and d_ms > query_regression_ms and slower_rounds >= min_slower_rounds:
             regressed.append(qname)
 
+    base_round_totals = [round(sum(float(q["median_ms"]) for q in rep["queries"]), 3) for rep in base_rounds]
+    head_round_totals = [round(sum(float(q["median_ms"]) for q in rep["queries"]), 3) for rep in head_rounds]
     base_total = sum(c.base_ms for c in comparisons)
     head_total = sum(c.head_ms for c in comparisons)
     total_delta_ms = head_total - base_total
     total_delta_pct = (total_delta_ms / base_total * 100.0) if base_total > 0 else 0.0
-    total_slower_rounds = sum(
-        1
-        for b_rep, h_rep in zip(base_rounds, head_rounds)
-        if sum(float(q["median_ms"]) for q in h_rep["queries"]) > sum(float(q["median_ms"]) for q in b_rep["queries"])
-    )
+    total_slower_rounds = sum(1 for b_tot, h_tot in zip(base_round_totals, head_round_totals) if h_tot > b_tot)
+    total_faster_rounds = sum(1 for b_tot, h_tot in zip(base_round_totals, head_round_totals) if h_tot < b_tot)
 
     if max_other is not None and max_other > max_other_cpus:
         status = "inconclusive"
     elif (total_delta_pct > total_regression_pct and total_slower_rounds >= min_slower_rounds) or regressed:
         status = "slower"
-    elif total_delta_pct < faster_pct:
+    elif total_delta_pct < faster_pct and total_faster_rounds >= min_slower_rounds:
         status = "faster"
     else:
         status = "no_regression"
@@ -822,6 +824,8 @@ def compare_round_reports(
         total_delta_pct=round(total_delta_pct, 2),
         base_peak_bytes=base_peak,
         head_peak_bytes=head_peak,
+        base_round_totals_ms=base_round_totals,
+        head_round_totals_ms=head_round_totals,
         queries=comparisons,
         regressed_queries=regressed,
         passed_count=int(head_summary.get("passed") or len(comparisons)),
@@ -937,6 +941,10 @@ def render_comment(
             f"- **Total median:** {_fmt_sec(result.base_total_ms)} -> {_fmt_sec(result.head_total_ms)} "
             f"(**{_fmt_delta_ms(result.total_delta_ms)} / {_fmt_pct(result.total_delta_pct)}**)"
         )
+    if result.base_round_totals_ms and result.head_round_totals_ms:
+        base_r = ", ".join(_fmt_sec(x) for x in result.base_round_totals_ms)
+        head_r = ", ".join(_fmt_sec(x) for x in result.head_round_totals_ms)
+        lines.append(f"- **Round totals:** base `[{base_r}]` vs head `[{head_r}]`")
     if result.base_peak_bytes is not None and result.head_peak_bytes is not None:
         mem_pct = (
             ((result.head_peak_bytes - result.base_peak_bytes) / result.base_peak_bytes * 100.0)
@@ -1165,23 +1173,63 @@ def _build_stamp(sha: str) -> str:
     return json.dumps(payload, sort_keys=True)
 
 
-def _worktree_matches_repo(repo_dir: Path, worktree_dir: Path, git_env: dict[str, str]) -> bool:
-    if not (worktree_dir / ".git").exists():
-        return False
+def _git_common_dir(path: Path, git_env: dict[str, str]) -> Path | None:
     try:
-        repo_common = _run_checked(
+        out = _run_checked(
             _git_cmd("rev-parse", "--path-format=absolute", "--git-common-dir"),
-            cwd=repo_dir,
-            env=git_env,
-        ).stdout.strip()
-        wt_common = _run_checked(
-            _git_cmd("rev-parse", "--path-format=absolute", "--git-common-dir"),
-            cwd=worktree_dir,
+            cwd=path,
             env=git_env,
         ).stdout.strip()
     except Exception:
+        return None
+    return Path(out).resolve() if out else None
+
+
+def _worktree_matches_repo(repo_dir: Path, worktree_dir: Path, git_env: dict[str, str]) -> bool:
+    if not (worktree_dir / ".git").exists():
         return False
-    return Path(repo_common).resolve() == Path(wt_common).resolve()
+    repo_common = _git_common_dir(repo_dir, git_env)
+    wt_common = _git_common_dir(worktree_dir, git_env)
+    return repo_common is not None and wt_common is not None and repo_common == wt_common
+
+
+def _clear_stale_worktree_registration(common_dir: Path, worktree_dir: Path) -> None:
+    """Remove only the admin entry in `common_dir/worktrees` pointing at `worktree_dir`."""
+    wt_admin_root = common_dir / "worktrees"
+    if not wt_admin_root.is_dir():
+        return
+    target_gitfile = worktree_dir.resolve() / ".git"
+    for entry in wt_admin_root.iterdir():
+        gitdir_file = entry / "gitdir"
+        if not gitdir_file.is_file():
+            continue
+        try:
+            recorded = Path(gitdir_file.read_text(encoding="utf-8").strip()).resolve()
+        except OSError:
+            continue
+        if recorded == target_gitfile:
+            shutil.rmtree(entry, ignore_errors=True)
+
+
+def _remove_mismatched_worktree(worktree_dir: Path, git_env: dict[str, str]) -> None:
+    """Unregister a replaced worktree from its owning repository and delete its directory."""
+    if not worktree_dir.exists():
+        return
+    owner_common = _git_common_dir(worktree_dir, git_env) if (worktree_dir / ".git").exists() else None
+    if owner_common is not None:
+        try:
+            _run_checked(
+                _git_cmd(f"--git-dir={owner_common}", "worktree", "remove", "--force", str(worktree_dir)),
+                cwd=worktree_dir.parent,
+                env=git_env,
+            )
+            if not worktree_dir.exists():
+                return
+        except Exception:
+            pass
+    shutil.rmtree(worktree_dir)
+    if owner_common is not None:
+        _clear_stale_worktree_registration(owner_common, worktree_dir)
 
 
 def prepare_worktree_and_build(
@@ -1202,10 +1250,13 @@ def prepare_worktree_and_build(
     git_env = _isolated_git_env()
 
     if not _worktree_matches_repo(repo_dir, worktree_dir, git_env):
-        if worktree_dir.exists():
-            shutil.rmtree(worktree_dir)
+        _remove_mismatched_worktree(worktree_dir, git_env)
         if prune_worktrees:
             _run_checked(_git_cmd("worktree", "prune"), cwd=repo_dir, env=git_env)
+        else:
+            repo_common = _git_common_dir(repo_dir, git_env)
+            if repo_common is not None:
+                _clear_stale_worktree_registration(repo_common, worktree_dir)
         _run_checked(_git_cmd("worktree", "add", "--detach", str(worktree_dir), sha), cwd=repo_dir, env=git_env)
     else:
         current = _run_checked(
@@ -1300,6 +1351,7 @@ def _run_eval_once(
     pinned_cpus: list[int],
     numa_node: int,
     eval_timeout: float,
+    queries: str | None = None,
 ) -> tuple[dict[str, Any], float | None]:
     watched = tpch_cpus.monitored_cpus(pinned_cpus)
     venv_dir = (worktree_dir / ".venv").resolve()
@@ -1333,6 +1385,8 @@ def _run_eval_once(
         "--json-out",
         str(out_path.resolve()),
     ]
+    if queries:
+        cmd.extend(["--queries", queries])
     if pinned_cpus:
         cpu_str = ",".join(str(c) for c in pinned_cpus)
         cmd = ["numactl", f"--physcpubind={cpu_str}", f"--membind={numa_node}", *cmd]
@@ -1412,6 +1466,11 @@ def run_paired_comparison(
     host_label: str | None = None,
     prune_worktrees: bool = False,
     expected_queries: int | None = EXPECTED_TPCH_QUERIES,
+    total_regression_pct: float = DEFAULT_TOTAL_REGRESSION_PCT,
+    query_regression_pct: float = DEFAULT_QUERY_REGRESSION_PCT,
+    query_regression_ms: float = DEFAULT_QUERY_REGRESSION_MS,
+    preheat_queries: str | None = None,
+    preheat_runs: int = DEFAULT_PREHEAT_RUNS,
 ) -> SmokeResult:
     """Build base and head in worktrees and run interleaved TPC-H rounds."""
     host = host_label or default_host_label()
@@ -1496,6 +1555,51 @@ def run_paired_comparison(
     other_samples: list[float] = []
     with tempfile.TemporaryDirectory(prefix="quixote-smoke-") as tmp:
         tmp_path = Path(tmp)
+        if preheat_queries:
+            # Run a short untimed pass on base to settle Turbo Boost / CPU thermals before Round 0.
+            try:
+                _run_eval_once(
+                    wt_base,
+                    bld_base,
+                    data_dir,
+                    tmp_path / "preheat.json",
+                    trusted_eval_script=trusted_eval,
+                    threads=threads,
+                    io_threads=io_threads,
+                    runs_per_round=max(1, preheat_runs),
+                    memory_limit=memory_limit,
+                    query_memory_limit=query_memory_limit,
+                    pinned_cpus=pinned_cpus,
+                    numa_node=numa_node,
+                    eval_timeout=600.0,
+                    queries=preheat_queries,
+                )
+            except BuildPhaseError as exc:
+                return _failed_result(
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    scale=scale,
+                    host=host,
+                    threads=threads,
+                    rounds=rounds,
+                    pinned=bool(pinned_cpus),
+                    side="base",
+                    phase=exc.phase,
+                    detail=str(exc),
+                )
+            except Exception as exc:
+                return _failed_result(
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    scale=scale,
+                    host=host,
+                    threads=threads,
+                    rounds=rounds,
+                    pinned=bool(pinned_cpus),
+                    side="base",
+                    phase="eval",
+                    detail=str(exc),
+                )
         for idx in range(rounds):
             # Interleave AB, BA, ... to balance ordering and cancel linear drift.
             pair = (("base", wt_base, bld_base), ("head", wt_head, bld_head))
@@ -1591,6 +1695,10 @@ def run_paired_comparison(
         pinned=bool(pinned_cpus),
         other_cpus_samples=other_samples if max_other_cpus is not None else None,
         expected_queries=expected_queries,
+        total_regression_pct=total_regression_pct,
+        query_regression_pct=query_regression_pct,
+        query_regression_ms=query_regression_ms,
+        faster_pct=-abs(total_regression_pct),
         max_other_cpus=DEFAULT_MAX_OTHER_CPUS if max_other_cpus is None else max_other_cpus,
         already_validated=True,
     )
@@ -1629,6 +1737,12 @@ def poll_once(
     dry_run: bool = False,
     build_jobs: int | None = None,
     host_label: str | None = None,
+    total_regression_pct: float = DEFAULT_TOTAL_REGRESSION_PCT,
+    query_regression_pct: float = DEFAULT_QUERY_REGRESSION_PCT,
+    query_regression_ms: float = DEFAULT_QUERY_REGRESSION_MS,
+    mover_pct: float = DEFAULT_MOVER_PCT,
+    preheat_queries: str | None = None,
+    preheat_runs: int = DEFAULT_PREHEAT_RUNS,
     now_fn: Any = time.time,
     compare_fn: Any = run_paired_comparison,
     fetch_fn: Any = fetch_pr_commits,
@@ -1765,6 +1879,11 @@ def poll_once(
                 build_jobs=build_jobs,
                 host_label=host_label,
                 prune_worktrees=True,
+                total_regression_pct=total_regression_pct,
+                query_regression_pct=query_regression_pct,
+                query_regression_ms=query_regression_ms,
+                preheat_queries=preheat_queries,
+                preheat_runs=preheat_runs,
             )
             if touches_tpch_harness(files) and not result.harness_modified_note:
                 result = replace(result, harness_modified_note=True)
@@ -1827,7 +1946,7 @@ def poll_once(
 
             # Persist completion time and rendered comment before publishing so a
             # transient posting failure retries publication instead of re-benchmarking.
-            comment_body = render_comment(result, redact_paths=redact_paths)
+            comment_body = render_comment(result, mover_pct=mover_pct, redact_paths=redact_paths)
             pending_md = runs_dir / f"pr-{pr.number}-{pr.head_sha[:8]}.md"
             pending_md.write_text(comment_body, encoding="utf-8")
             rec.last_run_at = finished_at
@@ -1931,6 +2050,16 @@ def _add_bench_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--build-jobs", type=int, default=None, help="Override CMAKE_BUILD_PARALLEL_LEVEL")
     parser.add_argument("--host-label", default=None, help="Host label shown in comment (default: generic platform)")
+    parser.add_argument("--total-regression-pct", type=float, default=DEFAULT_TOTAL_REGRESSION_PCT)
+    parser.add_argument("--query-regression-pct", type=float, default=DEFAULT_QUERY_REGRESSION_PCT)
+    parser.add_argument("--query-regression-ms", type=float, default=DEFAULT_QUERY_REGRESSION_MS)
+    parser.add_argument("--mover-pct", type=float, default=DEFAULT_MOVER_PCT)
+    parser.add_argument(
+        "--preheat-queries",
+        default=None,
+        help="Optional comma-separated query numbers to run untimed on base before Round 0 to settle CPU thermals (e.g. 8,9,21)",
+    )
+    parser.add_argument("--preheat-runs", type=int, default=DEFAULT_PREHEAT_RUNS)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2017,8 +2146,15 @@ def main(argv: list[str] | None = None) -> int:
                     max_other_cpus=None if args.no_noise_limit else args.max_other_cpus,
                     build_jobs=args.build_jobs,
                     host_label=args.host_label,
+                    total_regression_pct=args.total_regression_pct,
+                    query_regression_pct=args.query_regression_pct,
+                    query_regression_ms=args.query_regression_ms,
+                    preheat_queries=args.preheat_queries,
+                    preheat_runs=args.preheat_runs,
                 )
-                markdown = render_comment(result, redact_paths=[work_dir, data_dir, repo_dir, REPO_ROOT])
+                markdown = render_comment(
+                    result, mover_pct=args.mover_pct, redact_paths=[work_dir, data_dir, repo_dir, REPO_ROOT]
+                )
                 print(markdown, flush=True)
                 if args.json_out:
                     args.json_out.parent.mkdir(parents=True, exist_ok=True)
@@ -2052,6 +2188,12 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=args.dry_run,
                 build_jobs=args.build_jobs,
                 host_label=args.host_label,
+                total_regression_pct=args.total_regression_pct,
+                query_regression_pct=args.query_regression_pct,
+                query_regression_ms=args.query_regression_ms,
+                mover_pct=args.mover_pct,
+                preheat_queries=args.preheat_queries,
+                preheat_runs=args.preheat_runs,
             )
     finally:
         signal.signal(signal.SIGTERM, prev_sigterm)

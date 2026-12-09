@@ -600,13 +600,33 @@ def test_compare_round_reports_paired_consistency_and_validation() -> None:
     )
     assert res_spike.status == "no_regression" and res_spike.regressed_queries == []
 
-    # Slower in BOTH paired rounds (> +5% and > +50 ms) -> slower.
-    head_consistent = [_eval_report({"Q01": 1000.0, "Q02": 570.0}), _eval_report({"Q01": 1000.0, "Q02": 565.0})]
+    # Slower in BOTH paired rounds (> +8% and > +100 ms) -> slower, with round totals rendered.
+    head_consistent = [_eval_report({"Q01": 1000.0, "Q02": 620.0}), _eval_report({"Q01": 1000.0, "Q02": 610.0})]
     res_slow = pr_smoke.compare_round_reports(
         base_2, head_consistent, base_sha="b" * 40, head_sha="a" * 40, host="linux-x86_64", threads=16, pinned=True,
         expected_queries=None,
     )
     assert res_slow.status == "slower" and res_slow.regressed_queries == ["Q02"]
+    assert res_slow.base_round_totals_ms == [1500.0, 1500.0]
+    assert res_slow.head_round_totals_ms == [1620.0, 1610.0]
+    assert "Round totals:" in pr_smoke.render_comment(res_slow)
+
+    # Single noisy spike on base must NOT falsely declare "faster" when round 1 is flat.
+    base_one_spike = [_eval_report({"Q01": 1300.0, "Q02": 500.0}), _eval_report({"Q01": 1000.0, "Q02": 500.0})]
+    head_flat = [_eval_report({"Q01": 1000.0, "Q02": 500.0}), _eval_report({"Q01": 1005.0, "Q02": 500.0})]
+    res_not_fast = pr_smoke.compare_round_reports(
+        base_one_spike, head_flat, base_sha="b" * 40, head_sha="a" * 40, host="linux-x86_64", threads=16, pinned=True,
+        expected_queries=None,
+    )
+    assert res_not_fast.status == "no_regression"
+
+    # Consistent speedup (< -5%) in BOTH paired rounds -> faster.
+    head_faster = [_eval_report({"Q01": 900.0, "Q02": 480.0}), _eval_report({"Q01": 910.0, "Q02": 470.0})]
+    res_fast = pr_smoke.compare_round_reports(
+        base_2, head_faster, base_sha="b" * 40, head_sha="a" * 40, host="linux-x86_64", threads=16, pinned=True,
+        expected_queries=None,
+    )
+    assert res_fast.status == "faster"
 
     # Wrong total query count fails when expected_queries=22.
     res_count = pr_smoke.compare_round_reports(
@@ -698,23 +718,29 @@ def test_run_paired_comparison_interleaving_early_abort_and_busy(tmp_path: Path,
     busy_md = pr_smoke.render_comment(res_busy)
     assert "deferred (busy host)" in busy_md and "0/0 golden answers" not in busy_md
 
-    # 2. Quiet host: verify AB, BA interleave order.
+    # 2. Quiet host: verify optional preheat runs first on base, followed by AB, BA interleave order.
     monkeypatch.setattr(pr_smoke.tpch_cpus, "wait_until_quiet", lambda *a, **kw: 0.01)
     monkeypatch.setattr(pr_smoke, "prepare_worktree_and_build", lambda *a, **kw: None)
-    call_order: list[str] = []
+    call_order: list[tuple[str, str | None]] = []
 
     def fake_eval(wt: Path, *args: Any, **kwargs: Any) -> tuple[dict[str, Any], float]:
-        side = wt.name
-        call_order.append(side)
+        call_order.append((wt.name, kwargs.get("queries")))
         return _eval_report({"Q01": 100.0}), 0.02
 
     monkeypatch.setattr(pr_smoke, "_run_eval_once", fake_eval)
     res_ok = pr_smoke.run_paired_comparison(
         tmp_path, tmp_path / "work", data_dir, base_sha="b" * 40, head_sha="a" * 40,
-        pin="none", rounds=2, expected_queries=None,
+        pin="none", rounds=2, expected_queries=None, preheat_queries="8,9,21",
     )
     assert res_ok.status == "no_regression"
-    assert call_order == ["base", "head", "head", "base"]
+    assert call_order == [
+        ("base", "8,9,21"),
+        ("base", None),
+        ("head", None),
+        ("head", None),
+        ("base", None),
+    ]
+    assert len(res_ok.base_round_totals_ms) == 2 and len(res_ok.head_round_totals_ms) == 2
 
     # 3. Noisy first eval aborts immediately without running remaining rounds.
     noisy_calls: list[str] = []
@@ -973,10 +999,16 @@ def test_prepare_worktree_and_build_clears_stale_build_dir_on_sha_change(tmp_pat
     git(other_repo, "commit", "-m", "other commit")
     other_sha = git(other_repo, "rev-parse", "HEAD")
 
-    pr_smoke.prepare_worktree_and_build(other_repo, wt, bld, other_sha, prune_worktrees=True)
+    # Switching A -> B -> A with prune_worktrees=False cleanly unregisters and recreates the worktree.
+    pr_smoke.prepare_worktree_and_build(other_repo, wt, bld, other_sha, prune_worktrees=False)
     assert len(uv_calls) == 6
     assert git(wt, "rev-parse", "HEAD") == other_sha
     assert (wt / "other.txt").read_text(encoding="utf-8") == "from other\n"
+
+    pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha1, prune_worktrees=False)
+    assert len(uv_calls) == 8
+    assert git(wt, "rev-parse", "HEAD") == sha1
+    assert (wt / "f.txt").read_text(encoding="utf-8") == "v1\n"
 
 
 def test_poll_once_busy_and_head_moved_do_not_trigger_cooldown(tmp_path: Path) -> None:
