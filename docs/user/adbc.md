@@ -13,7 +13,8 @@ load Python, Arrow C++ or Parquet libraries.
     `examples/adbc_query.py`:
 
     ```sh
-    uv pip install quixote-engine adbc-driver-manager pyarrow
+    uv venv .venv --python 3.14
+    uv pip install --python .venv/bin/python quixote-engine adbc-driver-manager pyarrow
     ```
 
     ```python
@@ -27,7 +28,8 @@ load Python, Arrow C++ or Parquet libraries.
 
     ```sh
     dbc install quixote
-    uv pip install adbc-driver-manager pyarrow
+    uv venv .venv --python 3.14
+    uv pip install --python .venv/bin/python adbc-driver-manager pyarrow
     ```
 
     ```python

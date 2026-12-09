@@ -76,7 +76,8 @@ physical plans, and <strong>Polars plans</strong> (15.92 s) run hand-written
 
         ```sh
         dbc install quixote
-        uv pip install adbc-driver-manager pyarrow
+        uv venv .venv --python 3.14
+        uv pip install --python .venv/bin/python adbc-driver-manager pyarrow
         ```
 
         ```python
