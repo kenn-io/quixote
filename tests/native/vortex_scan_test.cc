@@ -287,15 +287,19 @@ void PushdownMatchesQuixote(const Session& s, const TempDir& dir) {
 
 // Adaptive pushdown stops after its sample granules when most rows pass, so a
 // scan mixes pushed and unpushed granules; output order and rows are unchanged.
+// The string column makes the scan eligible.
 void AdaptivePushdownMixesGranules(const Session& s, const TempDir& dir) {
   const auto path = dir.File("adaptive.vortex");
-  Write(Ids(s, 20000).Select({Col("id"), Col("id").Multiply(Lit(int64_t{2})).Alias("y")}), path);
+  Write(Ids(s, 20000).Select({Col("id"), Col("id").Multiply(Lit(int64_t{2})).Alias("y"),
+                              Col("id").Cast(Type::Utf8).Alias("text")}),
+        path);
   for (const auto& predicate : {Col("id").GreaterEqual(Lit(int64_t{5})), Col("id").Less(Lit(int64_t{1500}))}) {
     ForContexts([&](ExecutionOptions options) {
       const auto adaptive = Scan(s, {path}, 1000).Filter(predicate).Collect(options);
       const auto never = Scan(s, {path}, 1000, std::nullopt, vx::Pushdown::Never).Filter(predicate).Collect(options);
       CHECK(Int64s(adaptive, 0) == Int64s(never, 0));
       CHECK(Int64s(adaptive, 1) == Int64s(never, 1));
+      CHECK(Strings(adaptive, 2) == Strings(never, 2));
     });
   }
 }

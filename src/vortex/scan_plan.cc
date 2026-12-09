@@ -334,6 +334,15 @@ class State final : public ScanState {
         throw EngineError(ErrorCode::NotImplemented, std::string("Vortex cannot evaluate this filter: ") + reason);
     };
     if (projection.predicates.empty()) return decline("no scan predicates");
+    // The measured gain comes from strings: Vortex compares encoded strings
+    // without exporting them, and skips exporting string outputs for failing
+    // rows. With fixed-width columns only, pushed TPC-H scans used about the
+    // same CPU as Quixote's filter on Vortex's buffers and took longer.
+    if (pushdown_ == Pushdown::Adaptive &&
+        std::ranges::none_of(read_columns_, [&](std::size_t c) {
+          return files_->schema.fields[c].type.has_byte_offsets();
+        }))
+      return;
     if (projection.require_positions) return decline("source positions are required");
     for (const auto& granule : granules_)
       if (granule.positions) return decline("position fetch");
