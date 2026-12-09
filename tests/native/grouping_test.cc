@@ -204,22 +204,27 @@ void DistinctPrefixStreamClosedEarly() {
 // A distinct count beside a sum groups twice, which holds a group for each distinct (key, value):
 // here one a row. Sorting the rows needs less. Under a limit the groups outgrow, a collected query
 // and a stream both give the result of a second run that sorts, and a larger limit never sorts.
+//
+// The groups of 200,000 rows take 84 bytes each before any table has room to spare, which is 16 MiB,
+// and the sorted rows take two index entries of 16 bytes each. A limit of 10 MiB lies between the
+// two whatever the platform's containers add.
 void DistinctCountRunsAgainSortedWhenItsGroupsOutgrowMemory() {
   auto runtime = MakeTestRuntime({2, 1, 1 << 30});
   Session session(runtime, 512 << 20);
   const Schema schema{{{"k", Type::Int64, true, {}}, {"x", Type::Int64, true, {}}}, {}};
   constexpr int64_t rows = 200000, keys = 50;
+  constexpr uint64_t tight = 10 << 20;
   std::vector<Cell> k, x;
   for (int64_t i = 0; i < rows; ++i) {
     k.push_back(i % keys);
     x.push_back(i);
   }
   const auto table = Table::FromBatches(schema, {FixtureBatch(schema, {k, x})});
-  const auto grouped = [&](Session& from) {
-    return from.FromTable(table).GroupBy({Col("k")},
+  const auto grouped = [&](Session& from, const Table& input) {
+    return from.FromTable(input).GroupBy({Col("k")},
         {Col("x").CountDistinct().Alias("dx"), Col("x").Sum().Alias("total"), CountRows().Alias("n")});
   };
-  auto query = grouped(session);
+  auto query = grouped(session, table);
   const auto check = [&](const Table& result) {
     CHECK(result.num_rows() == keys);
     const auto key = Values(result, 0), distinct = Values(result, 1), total = Values(result, 2);
@@ -229,21 +234,35 @@ void DistinctCountRunsAgainSortedWhenItsGroupsOutgrowMemory() {
       CHECK(total[r] == Cell{(rows / keys) * *key[r] + keys * (rows / keys) * (rows / keys - 1) / 2});
     }
   };
-  check(query.Collect({.max_contexts = 2}));
-  check(query.Collect({.memory_limit = 32 << 20, .max_contexts = 2}));
-  {
-    auto stream = query.Stream({.memory_limit = 32 << 20, .max_contexts = 2});
-    // A caller may keep the stream's schema from before the second run takes the first one's place.
-    const Schema& kept = stream.schema();
+  const auto drain = [&](ResultStream& stream) {
     std::vector<Batch> batches;
     while (auto batch = stream.Next()) batches.push_back(std::move(*batch));
+    return Table::FromBatches(query.schema(), std::move(batches));
+  };
+  check(query.Collect({.max_contexts = 2}));
+  check(query.Collect({.memory_limit = tight, .max_contexts = 2}));
+  {
+    auto stream = query.Stream({.memory_limit = tight, .max_contexts = 2});
+    // A caller may keep the stream's schema from before the second run takes the first one's place.
+    const Schema& kept = stream.schema();
+    const auto result = drain(stream);
     CHECK(kept.fields.size() == 4 && kept.fields[1].name == "dx" && kept.fields[3].name == "n");
-    check(Table::FromBatches(query.schema(), std::move(batches)));
+    check(result);
+  }
+  {
+    // One wait with time to spare lasts through the second run: it ends when there is a result, and
+    // does not report that its time ran out because the first run failed.
+    auto stream = query.Stream({.memory_limit = tight, .max_contexts = 2});
+    CHECK(stream.WaitFor(std::chrono::hours{1}));
+    check(drain(stream));
+    auto collection = detail::QueryAccess::StartCollect(query, {.memory_limit = tight, .max_contexts = 2});
+    CHECK(collection.WaitFor(std::chrono::hours{1}));
+    check(collection.Finish());
   }
   {
     // A request to cancel reaches the query whichever run it is on. The first run ends by itself at the
     // limit, and the second starts only when the caller waits, so this request falls between the two.
-    auto stream = query.Stream({.memory_limit = 32 << 20, .max_contexts = 2});
+    auto stream = query.Stream({.memory_limit = tight, .max_contexts = 2});
     const auto cancel = detail::QueryAccess::CancelHandle(stream);
     while (runtime->stats().active_reserved_bytes != 0) std::this_thread::yield();
     cancel();
@@ -258,10 +277,22 @@ void DistinctCountRunsAgainSortedWhenItsGroupsOutgrowMemory() {
   {
     // The failed run gives everything back before the second is admitted, its profile included: here the
     // query's limit is all the runtime has.
-    auto small = MakeTestRuntime({2, 1, 32 << 20});
-    Session tight(small, 32 << 20);
-    check(grouped(tight).Collect({.max_contexts = 2, .profile = true}));
+    auto small = MakeTestRuntime({2, 1, tight});
+    Session all(small, tight);
+    check(grouped(all, table).Collect({.max_contexts = 2, .profile = true}));
     CHECK(small->stats().working_live_bytes == 0 && small->stats().active_reserved_bytes == 0);
+  }
+  {
+    // A stream keeps what it needs to run again only while it might. Its input here is a result the
+    // runtime holds for no one else, and is given back when the stream is closed, not when it is destroyed.
+    auto input = session.FromTable(table).Select({Col("k"), Col("x")}).Collect();
+    const auto held = runtime->stats().held_bytes;
+    CHECK(held > 0);
+    auto stream = grouped(session, input).Stream({.max_contexts = 2});
+    input = Table::FromBatches(schema, {});
+    CHECK(stream.Next());
+    stream.Close();
+    CHECK(runtime->stats().held_bytes < held);
   }
   // Neither plan fits one megabyte, and the failure is still the memory limit.
   try {

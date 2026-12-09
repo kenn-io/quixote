@@ -218,7 +218,9 @@ def test_one_distinct_count_beside_other_aggregates_groups_twice(threads):
 
 def test_a_distinct_count_that_outgrows_its_memory_runs_again_sorted():
     # Every row is its own (k, x) group, so grouping twice holds a group for each row. Sorting holds
-    # each row once, which is less.
+    # each row once, which is less. The groups of 200,000 rows take about 100 bytes each before any
+    # table has room to spare, which is 19 MiB, and the sorted rows take two index entries of 16
+    # bytes each. A limit of 12 MiB lies between the two on every platform.
     n = 200_000
     table = pa.table({"k": pa.array([i % 50 for i in range(n)], pa.int64()), "x": pa.array(list(range(n)), pa.int64()),
                       "d": pa.array([Decimal(i % 3000) / 100 for i in range(n)], pa.decimal128(12, 2)),
@@ -243,19 +245,19 @@ def test_a_distinct_count_that_outgrows_its_memory_runs_again_sorted():
             want_joined, operators = run(roomy.sql(joined))
             assert "Sort" not in operators
             # One execution with less memory than the groups need gives the same rows, sorted.
-            rows, operators = run(roomy.sql(sql), memory_limit="32 MiB")
+            rows, operators = run(roomy.sql(sql), memory_limit="12 MiB")
             assert rows == want and "Sort" in operators
-        with qe.Session(runtime, query_memory_limit="32 MiB") as tight:
+            # So does a join of tables, which can be read again. Its sorted rows take 12 MiB and its
+            # groups 18 MiB at the least.
+            rows, operators = run(roomy.sql(joined), memory_limit="15 MiB")
+            assert rows == want_joined and "Sort" in operators
+        with qe.Session(runtime, query_memory_limit="12 MiB") as tight:
             tight.register("t", table)
-            tight.register("o", other)
             rows, operators = run(tight.sql(sql))
             assert rows == want and "Sort" in operators
             # A stream of results runs again too, before it has delivered anything.
             with tight.sql(sql).stream() as stream:
                 assert ordered(pa.Table.from_batches([pa.record_batch(b) for b in stream]).to_pylist()) == want
-            # So does a join of tables, which can be read again.
-            rows, operators = run(tight.sql(joined))
-            assert rows == want_joined and "Sort" in operators
             # An Arrow stream is spent by its first reader, so it has no second run.
             spent = tight.from_arrow(table).group_by("k").agg(
                 qe.col("x").count_distinct().alias("dx"), qe.col("d").sum().alias("td"), qe.count_rows().alias("n"))
@@ -267,6 +269,8 @@ def test_a_distinct_count_that_outgrows_its_memory_runs_again_sorted():
             small.register("t", table)
             rows, operators = run(small.sql("SELECT k, count(DISTINCT few) AS dx, count(*) AS n FROM t GROUP BY k"))
             assert "Sort" not in operators and [row["dx"] for row in rows] == [1] * 50
-            # Where neither plan fits, the query fails as it did.
+        # Where neither plan fits, the query fails as it did: the sort's index alone is 3 MiB.
+        with qe.Session(runtime, query_memory_limit="2 MiB") as tiny:
+            tiny.register("t", table)
             with pytest.raises(qe.ResourceLimitError):
-                small.sql(sql).collect()
+                tiny.sql(sql).collect()
