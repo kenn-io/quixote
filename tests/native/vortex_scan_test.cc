@@ -4,6 +4,7 @@
 #include "quixote/vortex.h"
 #include "vortex/scan_plan.h"
 #include "vortex/file_sink.h"
+#include "expression.h"
 #include "query.h"
 #include "pipeline.h"
 #include "runtime.h"
@@ -28,8 +29,9 @@ void Write(const Query& query, const std::string& path) {
 
 // A scan with an explicit granule size, built like ScanVortex.
 Query Scan(const Session& session, std::vector<std::string> paths, uint64_t granule_rows,
-           std::optional<std::vector<std::string>> columns = std::nullopt) {
-  auto plan = vx::MakeVortexScan(std::move(paths), std::move(columns), granule_rows);
+           std::optional<std::vector<std::string>> columns = std::nullopt,
+           vx::Pushdown pushdown = vx::Pushdown::Adaptive) {
+  auto plan = vx::MakeVortexScan(std::move(paths), std::move(columns), granule_rows, pushdown);
   return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(std::move(plan)));
 }
 
@@ -184,6 +186,120 @@ void FilterAndProject(const Session& s, const TempDir& dir) {
   });
 }
 
+// Columns of every type pushdown handles, with nulls, small decimals that
+// Quixote narrows, a wide decimal, and repeated and distinct strings.
+Query PushdownColumns(const Session& s, int64_t rows, int64_t first) {
+  const auto id = Col("id");
+  const auto cents = id.Modulo(Lit(int64_t{2000})).Subtract(Lit(int64_t{1000}));
+  return Ids(s, rows, first).Select({
+      id,
+      NullEveryTenth(id.Multiply(Lit(int64_t{7})).Modulo(Lit(int64_t{1000})).Subtract(Lit(int64_t{500})), Type::Int64)
+          .Cast(Type::Int32).Alias("i32"),
+      id.Modulo(Lit(int64_t{900})).Subtract(Lit(int64_t{400})).Cast(Type::Int32).Alias("j32"),
+      id.Modulo(Lit(int64_t{300})).Cast(Type::UInt16).Alias("u16"),
+      id.Modulo(Lit(int64_t{200})).Subtract(Lit(int64_t{100})).Cast(Type::Int8).Alias("i8"),
+      NullEveryTenth(Day(id.Modulo(Lit(int64_t{400})).Add(Lit(int64_t{9000}))), Type::Date32).Alias("day"),
+      Day(id.Modulo(Lit(int64_t{300})).Add(Lit(int64_t{9100}))).Alias("day2"),
+      NullEveryTenth(cents.Cast(Type::Decimal128(15, 0)).Multiply(LitDecimal("0.01")).Cast(Type::Decimal128(15, 2)),
+                     Type::Decimal128(15, 2)).Alias("dec"),
+      id.Subtract(Lit(int64_t{3000})).Cast(Type::Decimal128(30, 4)).Alias("wide"),
+      NullEveryTenth(IfElse(id.Modulo(Lit(int64_t{3})).Equal(Lit(int64_t{0})), LitUtf8("a"),
+                            IfElse(id.Modulo(Lit(int64_t{3})).Equal(Lit(int64_t{1})), LitUtf8("b"), LitUtf8("c"))),
+                     Type::Utf8).Alias("flag"),
+      id.Cast(Type::Utf8).Alias("text"),
+  });
+}
+
+// Vortex returns exactly the rows Quixote's own evaluation keeps, in order,
+// for every predicate form that translates; Always fails for the others.
+void PushdownMatchesQuixote(const Session& s, const TempDir& dir) {
+  const auto first = dir.File("push-a.vortex"), second = dir.File("push-b.vortex");
+  Write(PushdownColumns(s, 6000, 0), first);
+  Write(PushdownColumns(s, 3000, 6000), second);
+  const auto i32 = Col("i32"), j32 = Col("j32"), day = Col("day"), dec = Col("dec"), flag = Col("flag");
+  const auto date = [](int days) { return Lit(std::chrono::sys_days{std::chrono::days{days}}); };
+  const std::vector<std::pair<std::string, Expr>> pushed{
+      {"i32 < 100", i32.Less(Lit(int64_t{100}))},
+      {"i32 = 7", i32.Equal(Lit(int64_t{7}))},
+      {"i32 != 7", i32.NotEqual(Lit(int64_t{7}))},
+      {"100 > i32", Lit(int64_t{100}).Greater(i32)},
+      {"i32 >= 250", i32.GreaterEqual(Lit(int64_t{250}))},
+      {"u16 between", detail::ExprAccess::Between(Col("u16"), Lit(int64_t{10}), Lit(int64_t{20}))},
+      {"i8 < -90", Col("i8").Less(Lit(int64_t{-90}))},
+      {"day range", day.GreaterEqual(date(9100)).And(day.Less(date(9200)))},
+      {"day < day2", day.Less(Col("day2"))},
+      {"i32 < j32", i32.Less(j32)},
+      {"dec < 1.5", dec.Less(LitDecimal("1.5"))},
+      {"dec <= 3", dec.LessEqual(LitDecimal("3"))},
+      {"dec = -2.25", dec.Equal(LitDecimal("-2.25"))},
+      {"wide >= 10", Col("wide").GreaterEqual(LitDecimal("10.5"))},
+      {"flag = b", flag.Equal(LitUtf8("b"))},
+      {"flag != b", flag.NotEqual(LitUtf8("b"))},
+      {"flag in", flag.IsIn({std::string("a"), std::string("c")})},
+      {"i32 in", i32.IsIn({int64_t{-500}, int64_t{7}, int64_t{499}})},
+      {"text = 4321", Col("text").Equal(LitUtf8("4321"))},
+      {"i32 is null", i32.IsNull()},
+      {"dec is not null", dec.IsNotNull()},
+      {"not i32 < 0", i32.Less(Lit(int64_t{0})).Not()},
+      {"or with nulls", i32.Less(Lit(int64_t{-400})).Or(flag.Equal(LitUtf8("a")))},
+      {"not or with nulls", i32.Less(Lit(int64_t{-400})).Or(flag.Equal(LitUtf8("a"))).Not()},
+      {"none pass", Col("id").Less(Lit(int64_t{-1}))},
+  };
+  for (const auto& [name, predicate] : pushed) {
+    for (const std::vector<std::string>& paths : {std::vector<std::string>{first},
+                                                   std::vector<std::string>{first, second}}) {
+      ForContexts([&, &name = name, &predicate = predicate](ExecutionOptions options) {
+        bool same = false;
+        try {
+          const auto never = Scan(s, paths, 700, std::nullopt, vx::Pushdown::Never).Filter(predicate);
+          const auto always = Scan(s, paths, 700, std::nullopt, vx::Pushdown::Always).Filter(predicate);
+          same = Int64s(always.Select({Col("id")}).Collect(options), 0) ==
+                     Int64s(never.Select({Col("id")}).Collect(options), 0) &&
+                 SameRows(always, never);
+        } catch (const EngineError& e) {
+          throw std::runtime_error(name + ": " + e.what());
+        }
+        if (!same) throw std::runtime_error("pushdown differs: " + name);
+      });
+    }
+  }
+  // Counting needs no output column; Vortex still returns the passing rows.
+  CHECK(CountRows(Scan(s, {first}, 700, std::nullopt, vx::Pushdown::Always).Filter(i32.Less(Lit(int64_t{0})))) ==
+        CountRows(Scan(s, {first}, 700, std::nullopt, vx::Pushdown::Never).Filter(i32.Less(Lit(int64_t{0})))));
+  const std::vector<std::pair<std::string, Expr>> declined{
+      {"float literal", i32.Cast(Type::Float64).Less(Lit(1.5))},
+      {"string order", flag.Less(LitUtf8("b"))},
+      {"inexact decimal", dec.Less(LitDecimal("0.555"))},
+      {"computed", i32.Add(Lit(int64_t{1})).Less(Lit(int64_t{5}))},
+      {"literal outside the column type", Col("i8").Less(Lit(int64_t{1000}))},
+      {"in with null", i32.IsIn({int64_t{1}, std::monostate{}})},
+      {"like", Col("text").Like("1%")},
+  };
+  for (const auto& [name, predicate] : declined) {
+    ExpectThrows([&] { (void)Scan(s, {first}, 700, std::nullopt, vx::Pushdown::Always).Filter(predicate).Collect(); },
+                 ErrorCode::NotImplemented, "Vortex cannot evaluate");
+    // The default scan falls back to Quixote's evaluation.
+    if (!SameRows(Scan(s, {first}, 700).Filter(predicate),
+                  Scan(s, {first}, 700, std::nullopt, vx::Pushdown::Never).Filter(predicate)))
+      throw std::runtime_error("fallback differs: " + name);
+  }
+}
+
+// Adaptive pushdown stops after its sample granules when most rows pass, so a
+// scan mixes pushed and unpushed granules; output order and rows are unchanged.
+void AdaptivePushdownMixesGranules(const Session& s, const TempDir& dir) {
+  const auto path = dir.File("adaptive.vortex");
+  Write(Ids(s, 20000).Select({Col("id"), Col("id").Multiply(Lit(int64_t{2})).Alias("y")}), path);
+  for (const auto& predicate : {Col("id").GreaterEqual(Lit(int64_t{5})), Col("id").Less(Lit(int64_t{1500}))}) {
+    ForContexts([&](ExecutionOptions options) {
+      const auto adaptive = Scan(s, {path}, 1000).Filter(predicate).Collect(options);
+      const auto never = Scan(s, {path}, 1000, std::nullopt, vx::Pushdown::Never).Filter(predicate).Collect(options);
+      CHECK(Int64s(adaptive, 0) == Int64s(never, 0));
+      CHECK(Int64s(adaptive, 1) == Int64s(never, 1));
+    });
+  }
+}
+
 void Repeatable(const Session& s, const TempDir& dir) {
   const auto path = dir.File("repeat.vortex");
   Write(Ids(s, 5000), path);
@@ -223,16 +339,19 @@ void SmallBudgetFailsCleanly(const TempDir& dir) {
   Write(Ids(writer, 100000).Select({Col("id"), Col("id").Cast(Type::Utf8).Alias("text")}), path);
   Session tight(runtime, 64 << 10);
   ExpectThrows([&] { (void)Scan(tight, {path}, 100000).Collect(); }, ErrorCode::ResourceLimit);
-  // A filter reads Vortex's buffers without copying them; they count against
-  // the budget while held, even when no row passes. Eight columns of 65,536
-  // rows hold 4 MiB; the filter itself needs far less than the 1 MiB budget.
+  // A filter Quixote evaluates reads Vortex's buffers without copying them;
+  // they count against the budget while held, even when no row passes. Eight
+  // columns of 65,536 rows hold 4 MiB; the filter needs far less than 1 MiB.
   const auto wide = dir.File("budget_wide.vortex");
   std::vector<Expr> columns{Col("id")};
   for (int i = 1; i < 8; ++i) columns.push_back(Col("id").Alias("c" + std::to_string(i)));
   Write(Ids(writer, 65536).Select(columns), wide);
   Session filtered(runtime, 1 << 20);
-  ExpectThrows([&] { (void)Scan(filtered, {wide}, 65536).Filter(Col("id").Less(Lit(int64_t{-1}))).Collect(); },
-               ErrorCode::ResourceLimit);
+  ExpectThrows([&] {
+    (void)Scan(filtered, {wide}, 65536, std::nullopt, vx::Pushdown::Never)
+        .Filter(Col("id").Less(Lit(int64_t{-1})))
+        .Collect();
+  }, ErrorCode::ResourceLimit);
   CHECK(runtime->stats().working_live_bytes == 0);
 }
 
@@ -421,6 +540,8 @@ int main() {
   PathsAreLiteral(session, dir);
   CountRowsWithoutColumns(session, dir);
   FilterAndProject(session, dir);
+  PushdownMatchesQuixote(session, dir);
+  AdaptivePushdownMixesGranules(session, dir);
   Repeatable(session, dir);
   CancelDuringPull(dir);
   SmallBudgetFailsCleanly(dir);

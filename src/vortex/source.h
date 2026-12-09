@@ -41,11 +41,13 @@ class FileSource {
 // Reads rows [begin, end) of selected columns, or strictly increasing file-local
 // row positions when `rows` is provided, in file order, as engine batches.
 // An empty column list yields zero-column batches that carry row counts.
+// With a filter, Vortex returns only the rows for which it is true.
 class RangeReader {
  public:
   RangeReader(const SessionHandle& session, const FileSource& source,
               std::span<const std::string> columns, uint64_t begin, uint64_t end,
-              std::optional<std::span<const uint64_t>> rows = std::nullopt);
+              std::optional<std::span<const uint64_t>> rows = std::nullopt,
+              const vx_expression* filter = nullptr);
   RangeReader(RangeReader&&) noexcept;
   RangeReader& operator=(RangeReader&&) noexcept;
   ~RangeReader();

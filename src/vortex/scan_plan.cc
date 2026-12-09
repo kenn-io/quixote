@@ -15,6 +15,7 @@
 #include "quixote/vortex.h"
 #include "runtime.h"
 #include "sql/catalog.h"
+#include "vortex/pushdown.h"
 #include "vortex/source.h"
 
 namespace quixote::detail::vortex {
@@ -37,6 +38,13 @@ struct Granule {
 };
 
 std::string Quoted(const std::string& path) { return "'" + path + "'"; }
+
+// Adaptive pushdown stops once this many pushed granules passed more than this
+// fraction of their rows. Filtering inside Vortex costs about the same as
+// filtering its output when nearly every row passes, and copies the passing
+// rows once more.
+constexpr uint64_t kPushdownSampleGranules = 4;
+constexpr double kPushdownMaxPassFraction = 0.5;
 
 bool Narrowable(const Field& field, const Column& column) {
   return field.type.id() == TypeId::Decimal128 && field.type.precision() <= 18 && !column.value_width;
@@ -161,9 +169,11 @@ std::shared_ptr<const Files> OpenFiles(const std::vector<std::string>& paths,
 class State final : public ScanState {
  public:
   State(std::shared_ptr<const Files> files, const std::vector<Granule>& granules,
-        std::shared_ptr<QueryBudget> budget, const ScanProjection& projection, std::size_t contexts)
+        std::shared_ptr<QueryBudget> budget, const ScanProjection& projection, std::size_t contexts,
+        Pushdown pushdown)
       : files_(std::move(files)), granules_(granules), budget_(std::move(budget)),
-        resource_(std::make_shared<BudgetResource>(budget_)), filtering_(projection.filtering) {
+        resource_(std::make_shared<BudgetResource>(budget_)), filtering_(projection.filtering),
+        pushdown_(pushdown) {
     // Read the union of predicate and output columns once, in schema order.
     std::vector<std::size_t> wanted(projection.filters.begin(), projection.filters.end());
     wanted.insert(wanted.end(), projection.outputs.begin(), projection.outputs.end());
@@ -177,6 +187,7 @@ class State final : public ScanState {
     for (const auto column : projection.filters) filter_positions_.push_back(position(column));
     for (const auto column : projection.outputs) output_positions_.push_back(position(column));
     for (std::size_t i = 0; i < contexts; ++i) contexts_.push_back(std::make_unique<Context>(resource_.get()));
+    PlanPushdown(projection);
   }
 
   ScanResult Next(QueryState& query, std::size_t index, uint64_t max_rows, ScanWork&) override {
@@ -194,6 +205,8 @@ class State final : public ScanState {
         if (next >= granules_.size()) return {ScanStatus::Finished, {}, 0};
         c.granule = granules_[next];
         c.delivered = 0;
+        c.passed = 0;
+        c.pushed = !filters_.empty() && !c.granule->positions && pushing_.load(std::memory_order_relaxed);
       }
       const uint64_t granule_rows = c.granule->positions ? c.granule->pos_count
                                                          : (c.granule->end - c.granule->begin);
@@ -222,6 +235,21 @@ class State final : public ScanState {
         c.charge.Charge(budget_->state(), bytes);
         c.held = std::move(batch);
         c.held_position = 0;
+        if (c.pushed) c.passed += c.held->num_rows();
+        continue;
+      }
+      if (c.pushed) {
+        // Vortex returned only the passing rows, each delivered as one source
+        // row. Skipping the rest keeps source order and row counts exact.
+        if (c.delivered > granule_rows)
+          throw EngineError(ErrorCode::Internal, "Vortex returned more rows than it scanned from " +
+              Quoted(files_->sources[c.granule->file].path()));
+        const uint64_t skipped = granule_rows - c.delivered;
+        const uint64_t ordinal = Ordinal(c);
+        RecordPushed(granule_rows, c.passed);
+        c.reader.reset();
+        c.granule.reset();
+        if (skipped) return {ScanStatus::Skipped, {}, skipped, ordinal};
         continue;
       }
       if (c.delivered != granule_rows)
@@ -245,8 +273,15 @@ class State final : public ScanState {
     auto& c = *contexts_[index];
     const bool all = selection.size() == rows;
     c.compacted.clear();
+    if (c.pushed) {
+      // Vortex already removed the failing rows; Next selected every row.
+      if (!all) throw EngineError(ErrorCode::Internal, "pushed Vortex slice was filtered again");
+      OwnOutputs(c, rows);
+      c.compacted = c.output;
+      return {c.compacted, true};
+    }
     for (const auto position : output_positions_) {
-      const auto& field = FieldAt(position);
+      const auto& field = FieldAt(c, position);
       const auto& column = c.slice[position];
       if (c.owned[position]) {
         c.compacted.push_back(all ? column : GatherColumn(budget_, field, column, selection, true));
@@ -263,6 +298,8 @@ class State final : public ScanState {
   struct Context {
     std::optional<Granule> granule;
     uint64_t delivered = 0;  // Rows of this granule already returned.
+    bool pushed = false;     // Vortex evaluates this granule's predicates.
+    uint64_t passed = 0;     // Rows Vortex returned for a pushed granule.
     std::optional<RangeReader> reader;
     std::optional<Batch> held;  // Vortex's buffers, charged while held.
     HeldCharge charge;
@@ -275,20 +312,69 @@ class State final : public ScanState {
     explicit Context(std::pmr::memory_resource* resource) : rows(resource) {}
   };
 
-  const Field& FieldAt(std::size_t position) const { return files_->schema.fields[read_columns_[position]]; }
+  const Field& FieldAt(const Context& c, std::size_t position) const {
+    return files_->schema.fields[(c.pushed ? pushed_columns_ : read_columns_)[position]];
+  }
+
+  void Iota(Context& c, uint64_t rows) {
+    if (c.rows.size() < rows) {
+      const auto size = c.rows.size();
+      c.rows.resize(rows);
+      std::iota(c.rows.begin() + size, c.rows.end(), uint32_t(size));
+    }
+  }
+
+  // Pushdown needs an exact Vortex form of every predicate in every file, and
+  // no source positions. Always fails a scan that cannot push.
+  void PlanPushdown(const ScanProjection& projection) {
+    if (pushdown_ == Pushdown::Never || !filtering_) return;
+    auto decline = [&](const char* reason) {
+      filters_.clear();
+      if (pushdown_ == Pushdown::Always)
+        throw EngineError(ErrorCode::NotImplemented, std::string("Vortex cannot evaluate this filter: ") + reason);
+    };
+    if (projection.predicates.empty()) return decline("no scan predicates");
+    if (projection.require_positions) return decline("source positions are required");
+    for (const auto& granule : granules_)
+      if (granule.positions) return decline("position fetch");
+    std::vector<std::string> names;
+    for (const auto column : projection.filters) names.push_back(files_->schema.fields[column].name);
+    for (const auto& source : files_->sources) {
+      auto filter = TranslateFilter(source, projection.predicates, names);
+      if (!filter) return decline("a predicate has no exact Vortex form");
+      filters_.push_back(std::move(filter));
+    }
+    // A pushed granule reads only the output columns.
+    std::vector<std::size_t> wanted(projection.outputs.begin(), projection.outputs.end());
+    std::sort(wanted.begin(), wanted.end());
+    wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
+    for (const auto column : wanted) pushed_names_.push_back(files_->schema.fields[column].name);
+    for (const auto column : projection.outputs)
+      pushed_output_positions_.push_back(std::lower_bound(wanted.begin(), wanted.end(), column) - wanted.begin());
+    pushed_columns_ = std::move(wanted);
+    pushing_.store(true, std::memory_order_relaxed);
+  }
+
+  // The pass fraction covers every pushed granule so far. Concurrent updates
+  // can make one check see slightly stale counts; a later granule's corrects it.
+  void RecordPushed(uint64_t rows, uint64_t passed) {
+    const uint64_t total = pushed_rows_.fetch_add(rows, std::memory_order_relaxed) + rows;
+    const uint64_t kept = pushed_passed_.fetch_add(passed, std::memory_order_relaxed) + passed;
+    const uint64_t granules = pushed_granules_.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (pushdown_ == Pushdown::Adaptive && granules >= kPushdownSampleGranules &&
+        double(kept) > kPushdownMaxPassFraction * double(total))
+      pushing_.store(false, std::memory_order_relaxed);
+  }
 
   // Copies a slice column into the budget, narrowing a small decimal.
   void Own(Context& c, std::size_t position, uint64_t rows) {
     if (c.owned[position]) return;
-    const auto& field = FieldAt(position);
+    const auto& field = FieldAt(c, position);
     auto& column = c.slice[position];
     if (Narrowable(field, column)) {
       column = NarrowDecimal(budget_, field, column, rows);
     } else {
-      if (c.rows.size() < rows) {
-        c.rows.resize(rows);
-        std::iota(c.rows.begin(), c.rows.end(), 0U);
-      }
+      Iota(c, rows);
       column = GatherColumn(budget_, field, column, std::span<const uint32_t>(c.rows).first(rows), true);
     }
     c.owned[position] = true;
@@ -296,7 +382,7 @@ class State final : public ScanState {
 
   void OwnOutputs(Context& c, uint64_t rows) {
     c.output.clear();
-    for (const auto position : output_positions_) {
+    for (const auto position : c.pushed ? pushed_output_positions_ : output_positions_) {
       Own(c, position, rows);
       c.output.push_back(c.slice[position]);
     }
@@ -314,10 +400,18 @@ class State final : public ScanState {
     c.owned.assign(c.slice.size(), false);
     c.filter.clear();
     c.output.clear();
+    if (c.pushed) {
+      // Every row passed inside Vortex; Hydrate copies the outputs.
+      Iota(c, rows);
+      const uint64_t ordinal = Ordinal(c);
+      c.delivered += rows;
+      c.held_position += rows;
+      return {ScanStatus::Ready, {}, rows, ordinal, std::span<const uint32_t>(c.rows).first(rows)};
+    }
     // Filters read Vortex's buffers in place, except that small decimals are
     // narrowed first so comparisons take the eight-byte paths.
     for (const auto position : filter_positions_) {
-      if (Narrowable(FieldAt(position), c.slice[position])) Own(c, position, rows);
+      if (Narrowable(FieldAt(c, position), c.slice[position])) Own(c, position, rows);
       c.filter.push_back(c.slice[position]);
     }
     if (!filtering_) OwnOutputs(c, rows);
@@ -345,6 +439,9 @@ class State final : public ScanState {
           c.reader.emplace(*files_->session, files_->sources[granule.file], read_names_,
                            granule.begin, granule.end, std::span<const uint64_t>(local));
         }
+      } else if (c.pushed) {
+        c.reader.emplace(*files_->session, files_->sources[granule.file], pushed_names_,
+                         granule.begin, granule.end, std::nullopt, filters_[granule.file].get());
       } else {
         c.reader.emplace(*files_->session, files_->sources[granule.file], read_names_,
                          granule.begin, granule.end);
@@ -368,8 +465,15 @@ class State final : public ScanState {
   std::shared_ptr<QueryBudget> budget_;
   std::shared_ptr<BudgetResource> resource_;
   const bool filtering_;
+  const Pushdown pushdown_;
   std::vector<std::string> read_names_;
   std::vector<std::size_t> read_columns_, filter_positions_, output_positions_;
+  // Pushdown: one filter per file, and the output columns a pushed granule reads.
+  std::vector<ExpressionHandle> filters_;
+  std::vector<std::string> pushed_names_;
+  std::vector<std::size_t> pushed_columns_, pushed_output_positions_;
+  std::atomic<bool> pushing_{false};
+  std::atomic<uint64_t> pushed_rows_{0}, pushed_passed_{0}, pushed_granules_{0};
   std::vector<std::unique_ptr<Context>> contexts_;
   std::atomic<std::size_t> next_granule_{0};
 };
@@ -377,8 +481,8 @@ class State final : public ScanState {
 class Plan final : public ScanPlan {
  public:
   Plan(const std::vector<std::string>& paths, const std::optional<std::vector<std::string>>& columns,
-       uint64_t granule_rows)
-      : files_(OpenFiles(paths, columns)) {
+       uint64_t granule_rows, Pushdown pushdown)
+      : files_(OpenFiles(paths, columns)), pushdown_(pushdown) {
     if (granule_rows == 0) throw EngineError(ErrorCode::Internal, "Vortex granule size must be positive");
     for (std::size_t f = 0; f < files_->sources.size(); ++f) {
       const uint64_t rows = files_->sources[f].rows();
@@ -426,7 +530,7 @@ class Plan final : public ScanPlan {
   }
   std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget> budget, const ScanProjection& projection,
                                   std::size_t contexts, std::span<const ScanKeyFilter>) const override {
-    return std::make_unique<State>(files_, granules_, std::move(budget), projection, contexts);
+    return std::make_unique<State>(files_, granules_, std::move(budget), projection, contexts, pushdown_);
   }
 
  private:
@@ -434,13 +538,14 @@ class Plan final : public ScanPlan {
   std::vector<Granule> granules_;
   uint64_t total_rows_ = 0;
   bool is_position_fetch_ = false;
+  Pushdown pushdown_ = Pushdown::Never;  // Position fetches carry no predicates.
 };
 }  // namespace
 
 std::shared_ptr<ScanPlan> MakeVortexScan(std::vector<std::string> paths, std::optional<std::vector<std::string>> columns,
-                                         uint64_t granule_rows) {
+                                         uint64_t granule_rows, Pushdown pushdown) {
   if (paths.empty()) throw EngineError(ErrorCode::Invalid, "ScanVortex requires at least one path");
-  return std::make_shared<Plan>(paths, columns, granule_rows);
+  return std::make_shared<Plan>(paths, columns, granule_rows, pushdown);
 }
 }  // namespace quixote::detail::vortex
 
