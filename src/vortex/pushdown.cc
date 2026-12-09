@@ -125,7 +125,7 @@ class Translator {
       return Checked(std::move(s), error);
     }
     if (type == Type::Date32) {
-      if (literal.type != Type::Date32) return {};
+      if (literal.type != Type::Date32 || literal.value < INT32_MIN || literal.value > INT32_MAX) return {};
       auto dtype = ColumnDtype(columns_[column.column]);
       if (!dtype) return {};
       ScalarHandle storage(vx_scalar_new_i32(int32_t(literal.value), false));
@@ -146,8 +146,9 @@ class Translator {
       if (scale > type.scale()) return {};
       Int128 limit = 1;
       for (int i = 0; i < type.precision(); ++i) limit *= 10;
+      // Each step must stay below the column's precision, so it cannot overflow.
       for (int i = scale; i < type.scale(); ++i) {
-        if (value > limit || value < -limit) return {};
+        if (value >= limit / 10 || value <= -limit / 10) return {};
         value *= 10;
       }
       if (value >= limit || value <= -limit) return {};
@@ -246,8 +247,10 @@ class Translator {
     const std::size_t size = column.type == Type::Utf8 ? list->strings.size() : list->integers.size();
     if (size == 0 || size > kMaxInList) return {};
     std::vector<ExpressionHandle> terms;
+    // Integer lists hold Int64 values; Scalar checks each fits the column.
+    const Type element = column.type.integer_bits() ? Type::Int64 : column.type;
     for (std::size_t i = 0; i < size; ++i) {
-      BoundExpr literal{Op::Literal, column.type, false};
+      BoundExpr literal{Op::Literal, element, false};
       if (column.type == Type::Utf8) {
         literal.text = list->strings[i];
       } else {
