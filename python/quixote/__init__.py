@@ -59,6 +59,10 @@ def _parse_env_bytes(name: str) -> int | str | None:
     return int(text) if text.isdigit() else text
 
 
+def _default_query_memory_limit() -> int | str | None:
+    return _parse_env_bytes("QUIXOTE_QUERY_MEMORY_LIMIT")
+
+
 def _ensure_default_runtime_locked() -> Runtime:
     global _default_runtime
     if _default_runtime is None:

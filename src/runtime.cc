@@ -916,6 +916,12 @@ uint64_t RuntimeAccess::MemoryLimit(const SessionBinding& binding, std::optional
   return override.value_or(binding.session->limit);
 }
 
+void RuntimeAccess::CheckProcess(const SessionBinding& binding) {
+  if (binding.runtime->state_->IsForkedChild()) {
+    throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
+  }
+}
+
 void RuntimeAccess::CheckExternal(const SessionBinding& binding) {
   binding.runtime->state_->CheckExternal();
 }
@@ -980,7 +986,12 @@ std::shared_ptr<Runtime> Runtime::Make(RuntimeOptions options) {
   return detail::RuntimeAccess::Make(options, detail::MakeThreadPool);
 }
 void Runtime::Close() { state_->Close(); }
-MemoryStats Runtime::stats() const { return state_->ledger->stats(); }
+MemoryStats Runtime::stats() const {
+  if (state_->IsForkedChild()) {
+    throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
+  }
+  return state_->ledger->stats();
+}
 std::size_t Runtime::cpu_threads() const noexcept { return state_->options.cpu_threads; }
 std::size_t Runtime::io_threads() const noexcept { return state_->options.io_threads; }
 uint64_t Runtime::memory_limit() const noexcept { return state_->options.memory_limit; }

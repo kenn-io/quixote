@@ -224,6 +224,16 @@ assert rt.cpu_threads == 2
 assert rt.io_threads == 1
 assert rt.memory_limit == 32 * 1024 * 1024
 assert s.query_memory_limit == 8 * 1024 * 1024
+# An isolated Session() on the default runtime also inherits QUIXOTE_QUERY_MEMORY_LIMIT.
+with qe.Session() as isolated:
+    assert isolated.query_memory_limit == 8 * 1024 * 1024
+# Explicit query_memory_limit takes precedence over the env var.
+with qe.Session(query_memory_limit="2 MiB") as overridden:
+    assert overridden.query_memory_limit == 2 * 1024 * 1024
+# An explicit Runtime derives its own 1/4 query budget without reading the env var.
+with qe.Runtime(cpu_threads=1, io_threads=1, memory_limit="16 MiB") as explicit_rt:
+    with qe.Session(explicit_rt) as explicit_s:
+        assert explicit_s.query_memory_limit == 4 * 1024 * 1024
 assert qe.sql("SELECT 5 AS n").to_arrow().to_pydict() == {"n": [5]}
 print("ENV_OK")
 """
@@ -307,6 +317,16 @@ if pid == 0:
     try:
         next(open_stream)
         raise AssertionError("expected post-fork stream pull to fail")
+    except ValueError as exc:
+        assert "fork" in str(exc)
+    try:
+        explicit_rt.stats()
+        raise AssertionError("expected post-fork runtime.stats() to fail")
+    except ValueError as exc:
+        assert "fork" in str(exc)
+    try:
+        explicit_session.sql("SELECT 1 AS a").stream(profile=True)
+        raise AssertionError("expected post-fork stream(profile=True) to fail")
     except ValueError as exc:
         assert "fork" in str(exc)
     open_stream.close()

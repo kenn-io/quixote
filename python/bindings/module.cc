@@ -452,18 +452,25 @@ void Bind(nb::module_& module) {
   nb::class_<PySession>(module, "Session", "Build queries and manage a SQL catalog on a Runtime.\n\nOmit runtime to attach to the shared default Runtime. query_memory_limit defaults to\n1/4 of runtime.memory_limit. Close cancels and drains this session's work without closing\nthe runtime; retained results stay usable.")
     .def("__init__", [](PySession* self, nb::handle runtime, nb::handle memory) {
       nb::object default_rt;
+      nb::object env_query_limit = nb::none();
       PyRuntime* rt = nullptr;
       if (runtime.is_none()) {
-        default_rt = nb::module_::import_("quixote").attr("default_runtime")();
+        auto mod = nb::module_::import_("quixote");
+        default_rt = mod.attr("default_runtime")();
         rt = nb::cast<PyRuntime*>(default_rt);
+        if (memory.is_none()) {
+          env_query_limit = mod.attr("_default_query_memory_limit")();
+        }
       } else if (nb::isinstance<PyRuntime>(runtime)) {
         rt = nb::cast<PyRuntime*>(runtime);
       } else {
         throw nb::type_error("runtime must be a Runtime or None");
       }
-      const auto limit = memory.is_none()
-          ? RuntimeOptions::DefaultQueryMemoryLimit(rt->value->memory_limit())
-          : Bytes(memory, "query_memory_limit");
+      const auto limit = !memory.is_none()
+          ? Bytes(memory, "query_memory_limit")
+          : (!env_query_limit.is_none()
+                 ? Bytes(env_query_limit, "query_memory_limit")
+                 : RuntimeOptions::DefaultQueryMemoryLimit(rt->value->memory_limit()));
       auto runtime_ref = rt->value;
       auto session = std::shared_ptr<Session>(new Session(runtime_ref, limit), [](Session* session) {
         WithoutGil unlock; delete session;

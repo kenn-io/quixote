@@ -61,6 +61,7 @@ std::size_t InputContexts(const QueryData& data, ExecutionOptions options) {
 }
 
 std::unique_ptr<StreamData> StartExecution(const QueryData& data, ExecutionOptions options, bool collect) {
+  RuntimeAccess::CheckProcess(data.binding);
   const auto contexts = InputContexts(data, options);
   auto execution = std::make_unique<StreamData>();
   execution->runtime = data.binding.runtime;
@@ -334,6 +335,7 @@ const QueryData& QueryAccess::Data(const Query& query) { return *query.data_; }
 SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, std::size_t preparations, ExecutionOptions options,
                                      SinkOverlap overlap) {
   const auto& data = *query.data_;
+  RuntimeAccess::CheckProcess(data.binding);
   const auto producers = InputContexts(data, options);
   const auto capacity = RuntimeAccess::CpuCapacity(data.binding);
   preparations = std::min({preparations, capacity, options.max_contexts.value_or(capacity)});

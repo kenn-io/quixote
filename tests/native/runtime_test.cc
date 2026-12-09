@@ -1313,6 +1313,32 @@ void HostDefaultsAndCgroupParsing() {
   test_mounts.v1_memory = {{"/docker/c1", bind_mem.string()}, {"/", full_mem.string()}};
   CHECK(ReadCgroupCpuLimit(test_paths, test_mounts, true) == std::optional<std::size_t>{2});
   CHECK(ReadCgroupMemoryLimit(test_paths, test_mounts, true, host_16g) == std::optional<uint64_t>{1024ULL * MiB});
+
+  // Container-relative subgroup "/worker" when mountinfo retains host-side mount
+  // roots: recover limits from mounts containing "/worker" and ignore unrelated mounts.
+  const auto ns_cpu = tmp_root / "ns_cpu";
+  const auto other_cpu = tmp_root / "other_cpu";
+  const auto ns_mem = tmp_root / "ns_mem";
+  const auto other_mem = tmp_root / "other_mem";
+  write_text(ns_cpu / "cpu.cfs_quota_us", "300000\n");
+  write_text(ns_cpu / "cpu.cfs_period_us", "100000\n");
+  write_text(ns_cpu / "worker/cpu.cfs_quota_us", "-1\n");
+  write_text(ns_cpu / "worker/cpu.cfs_period_us", "100000\n");
+  write_text(other_cpu / "cpu.cfs_quota_us", "100000\n");
+  write_text(other_cpu / "cpu.cfs_period_us", "100000\n");
+  write_text(ns_mem / "memory.limit_in_bytes", "2147483648\n");
+  write_text(ns_mem / "worker/memory.limit_in_bytes", "9223372036854771712\n");
+  write_text(other_mem / "memory.limit_in_bytes", "536870912\n");
+
+  CgroupPaths ns_paths;
+  ns_paths.v1_cpu = "/worker";
+  ns_paths.v1_memory = "/worker";
+  CgroupMounts ns_mounts;
+  ns_mounts.v1_cpu = {{"/docker/other", other_cpu.string()}, {"/docker/c1", ns_cpu.string()}};
+  ns_mounts.v1_memory = {{"/docker/other", other_mem.string()}, {"/docker/c1", ns_mem.string()}};
+  CHECK(ReadCgroupCpuLimit(ns_paths, ns_mounts, true) == std::optional<std::size_t>{3});
+  CHECK(ReadCgroupMemoryLimit(ns_paths, ns_mounts, true, host_16g) == std::optional<uint64_t>{2048ULL * MiB});
+
   std::filesystem::remove_all(tmp_root, ec);
 }
 

@@ -128,8 +128,7 @@ std::optional<std::string> ReadSmallFile(const std::filesystem::path& path) {
   return buffer.str();
 }
 
-template <class Fn>
-void WalkCgroupHierarchy(const std::filesystem::path& mount_point, std::string_view rel, Fn&& visit) {
+std::vector<std::filesystem::path> BuildCgroupChain(const std::filesystem::path& mount_point, std::string_view rel) {
   std::vector<std::filesystem::path> chain;
   chain.push_back(mount_point);
   std::size_t pos = 0;
@@ -141,9 +140,15 @@ void WalkCgroupHierarchy(const std::filesystem::path& mount_point, std::string_v
     pos = slash == std::string_view::npos ? rel.size() : slash + 1;
     if (seg.empty() || seg == ".") continue;
     // Never traverse above mount_point even if a path contains parent segments.
-    if (seg == "..") return;
+    if (seg == "..") return {};
     chain.push_back(chain.back() / std::filesystem::path(seg));
   }
+  return chain;
+}
+
+template <class Fn>
+void WalkCgroupHierarchy(const std::filesystem::path& mount_point, std::string_view rel, Fn&& visit) {
+  const auto chain = BuildCgroupChain(mount_point, rel);
   for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
     visit(*it);
   }
@@ -153,10 +158,34 @@ std::vector<ResolvedCgroupTarget> ResolveWithFallback(const std::vector<CgroupMo
                                                       bool have_mountinfo,
                                                       std::string_view fallback_mount,
                                                       std::string_view cgroup_path) {
-  if (have_mountinfo) {
-    return ResolveCgroupMounts(mounts, cgroup_path);
+  if (!have_mountinfo) {
+    return {ResolvedCgroupTarget{std::string(fallback_mount), NormalizeCgroupPath(cgroup_path)}};
   }
-  return {ResolvedCgroupTarget{std::string(fallback_mount), NormalizeCgroupPath(cgroup_path)}};
+  auto targets = ResolveCgroupMounts(mounts, cgroup_path);
+  if (!targets.empty()) return targets;
+  // In containers with virtualized /proc/self/cgroup (e.g. "/worker") and
+  // host-side mount roots in /proc/self/mountinfo, accept only controller
+  // mounts where the container-relative subgroup directory actually exists.
+  const std::string normalized = NormalizeCgroupPath(cgroup_path);
+  if (normalized != "/") {
+    for (const auto& mount : mounts) {
+      const auto chain = BuildCgroupChain(mount.mount_point, normalized);
+      if (chain.empty()) continue;
+      std::error_code ec;
+      if (!std::filesystem::is_directory(chain.back(), ec)) continue;
+      bool duplicate = false;
+      for (const auto& existing : targets) {
+        if (existing.mount_point == mount.mount_point && existing.relative_path == normalized) {
+          duplicate = true;
+          break;
+        }
+      }
+      if (!duplicate) {
+        targets.push_back(ResolvedCgroupTarget{mount.mount_point, normalized});
+      }
+    }
+  }
+  return targets;
 }
 
 #ifdef __linux__
