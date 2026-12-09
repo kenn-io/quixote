@@ -1889,6 +1889,8 @@ struct GatherSource {
   const std::byte* values;
   const uint8_t* validity;
   uint64_t offset;
+  // Bytes a decimal is stored in where that is fewer than its type's 16, else 0.
+  uint8_t narrow;
 };
 
 // Copies column `c` of each row into `out`, and sets the row's bit in `valid`
@@ -1905,6 +1907,30 @@ void GatherWidth(std::span<const GatherSource> sources, std::span<const SortRow>
   }
 }
 
+// The same for a decimal column that some batches store in 4 or 8 bytes. Every value is written in 16.
+void GatherDecimals(std::span<const GatherSource> sources, std::span<const SortRow> rows, bool any_nulls,
+                    std::byte* out, uint8_t* valid) {
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    const auto& source = sources[rows[i].batch];
+    const auto index = source.offset + rows[i].row;
+    if (any_nulls && source.validity && !bits::GetBit(source.validity, index)) continue;
+    if (any_nulls && valid) valid[i / 8] |= uint8_t(1 << (i % 8));
+    Int128 value;
+    if (source.narrow == 8) {
+      int64_t stored;
+      std::memcpy(&stored, source.values + index * 8, 8);
+      value = stored;
+    } else if (source.narrow == 4) {
+      int32_t stored;
+      std::memcpy(&stored, source.values + index * 4, 4);
+      value = stored;
+    } else {
+      std::memcpy(&value, source.values + index * 16, 16);
+    }
+    std::memcpy(out + i * 16, &value, 16);
+  }
+}
+
 bool GatherFixedWidth(std::pmr::memory_resource* resource, std::span<const Batch> batches,
                       std::span<const SortRow> rows, std::size_t c, std::size_t width, std::byte* out, uint8_t* valid) {
   std::pmr::vector<GatherSource> sources(resource);
@@ -1915,14 +1941,18 @@ bool GatherFixedWidth(std::pmr::memory_resource* resource, std::span<const Batch
     if (error.code() != ErrorCode::ResourceLimit) throw;
     return false;
   }
-  bool any_nulls = false;
+  bool any_nulls = false, any_narrow = false;
   for (const auto& batch : batches) {
     const auto& column = Columns(batch)[c];
     const auto* validity = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
     any_nulls |= validity != nullptr;
-    sources.push_back({column.values.data(), validity, column.offset});
+    any_narrow |= column.value_width != 0;
+    sources.push_back({column.values.data(), validity, column.offset, column.value_width});
   }
-  switch (width) {
+  if (any_narrow) {
+    if (width != 16) return false;
+    GatherDecimals(sources, rows, any_nulls, out, valid);
+  } else switch (width) {
     case 1: GatherWidth<1>(sources, rows, any_nulls, out, valid); break;
     case 2: GatherWidth<2>(sources, rows, any_nulls, out, valid); break;
     case 4: GatherWidth<4>(sources, rows, any_nulls, out, valid); break;
@@ -1980,8 +2010,7 @@ Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memo
     auto* valid = validity.data();
     // Where the output has at least a row for each batch, find each batch's
     // column once and copy values of one constant width.
-    const bool plain = field.type != Type::Boolean && batches.size() <= count &&
-        std::ranges::none_of(batches, [&](const Batch& batch) { return Columns(batch)[c].value_width != 0; });
+    const bool plain = field.type != Type::Boolean && batches.size() <= count;
     if (plain && GatherFixedWidth(resource, batches, rows, c, width, out, reinterpret_cast<uint8_t*>(valid))) {
       columns.push_back({std::move(values).Freeze(), std::move(validity).Freeze()});
       continue;

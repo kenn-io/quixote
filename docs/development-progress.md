@@ -971,6 +971,36 @@ Still open at 64 cores:
     - A sum of floating-point values is added in another order and can
       differ in its last digits.
     - Measured on Linux x86-64 only.
+- **A sort copies decimals stored in 4 or 8 bytes through its batch table
+  (#184):** timers around the three parts of a 15M-row sort showed that
+  writing the sorted rows took 0.35 s for an integer and a date column, and
+  1.7 s when one column was `o_totalprice`. A Parquet scan keeps a decimal
+  of up to 18 digits in 4 or 8 bytes. The sort's fast copy, which finds each
+  batch's column once, took only columns stored at their type's width, so
+  such a decimal fell to the copy that looks up the batch and the column
+  again for every row. The fast copy now takes these columns too and widens
+  each value to 16 bytes as it writes it; the sorted batches are the same.
+  Measured on a shared 128-CPU host (SF 10 Parquet, 16 threads under a CPU
+  quota, `8e5638d` against this change, three alternating rounds of
+  best-of-2, load averages of 16 to 26):
+
+  | Query | Rows sorted | Before | After |
+  | --- | ---: | ---: | ---: |
+  | `o_orderkey, o_custkey, o_orderdate, o_totalprice` of `orders` by `o_custkey` | 15,000,000 | 3,041–3,353 ms | 1,763–1,844 ms |
+  | `o_orderkey, o_totalprice` of `orders` by `o_totalprice DESC` | 15,000,000 | 2,713–2,840 ms | 1,518–1,571 ms |
+  | Five columns of `lineitem` shipped before 1993, by `l_extendedprice` | 7,595,510 | 3,675–4,081 ms | 1,215–1,280 ms |
+  | `c_custkey, c_acctbal` of `customer` by `c_acctbal` | 1,500,000 | 151–169 ms | 120–127 ms |
+  | `max` of `sum(o_totalprice) OVER (PARTITION BY o_custkey)` | 15,000,000 | 3,925–4,030 ms | 2,670–2,705 ms |
+  | `o_orderkey, o_custkey, o_orderdate` of `orders` by `o_custkey` (no decimal) | 15,000,000 | 1,554–1,600 ms | 1,530–1,891 ms |
+
+  Limitations:
+    - The copy still reads one row at a time from wherever the order sends
+      it, on one thread. For 15M rows and two columns that is about 0.35 s.
+    - The values leave the sort 16 bytes wide. Keeping them narrow for the
+      next operator would halve the bytes written and is not done.
+    - String columns are copied as before: about 2.4 s for two of them over
+      15M rows.
+    - Measured on Linux x86-64 only.
 - **Functions that build a string no longer allocate one for every row:**
   `upper(c_comment)` over 1.5M customers took about 400 ms on one thread,
   630 ms on four and about 1,000 ms on sixteen, and its CPU time rose from

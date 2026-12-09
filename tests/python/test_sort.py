@@ -490,3 +490,40 @@ def test_sort_matches_a_stable_comparison_sort_for_every_key_type(workers):
         carried = pa.table(session.sql(f"SELECT narrow, wide, small_money, money, text FROM t ORDER BY {order}").collect())
         for name in carried.column_names:
             assert carried.column(name).to_pylist() == [columns[name][row] for row in expected], name
+
+
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="Parquet component")
+def test_sorted_rows_keep_decimals_stored_in_fewer_bytes(tmp_path):
+    import random
+    import pyarrow.parquet as pq
+
+    rng = random.Random(11)
+    rows = 6000
+
+    def decimals(digits, scale):
+        # Negative values need their sign carried into the wider value.
+        return pa.array([None if rng.random() < 0.1 else Decimal(rng.randrange(-10**digits + 1, 10**digits)).scaleb(-scale)
+                         for _ in range(rows)], pa.decimal128(digits, scale))
+    ids = list(range(2 * rows))
+    rng.shuffle(ids)
+    tables = [pa.table({"id": ids[i * rows:(i + 1) * rows], "small": decimals(9, 2), "medium": decimals(18, 4),
+                        "large": decimals(38, 6)}) for i in range(2)]
+    # A Parquet scan keeps the first two columns in 4 and 8 bytes, and a table in memory keeps every
+    # decimal in 16. Sorted together by a shuffled id, one output batch takes rows of both.
+    path = tmp_path / "scanned.parquet"
+    pq.write_table(tables[0], path, use_dictionary=False, store_decimal_as_integer=True)
+    expected = pa.concat_tables(tables).sort_by("id")
+    both = "(SELECT id, small, medium, large FROM scanned UNION ALL SELECT id, small, medium, large FROM held)"
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session:
+        session.register("scanned", str(path))
+        session.register("held", tables[1])
+        actual = pa.table(session.sql(f"SELECT * FROM {both} t ORDER BY id").collect())
+        assert actual.to_pydict() == expected.to_pydict()
+        # The same rows through an operator that reads the sorted batches.
+        ranked = pa.table(session.sql(f"SELECT *, row_number() OVER (ORDER BY id) AS n FROM {both} t").collect())
+        ranked = ranked.sort_by("id")
+        assert ranked.drop(["n"]).to_pydict() == expected.to_pydict()
+        assert ranked["n"].to_pylist() == list(range(1, 2 * rows + 1))
+        # The scan alone, where every batch stores the column narrow.
+        alone = pa.table(session.sql("SELECT * FROM scanned ORDER BY id").collect())
+        assert alone.to_pydict() == tables[0].sort_by("id").to_pydict()
