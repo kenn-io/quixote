@@ -122,6 +122,10 @@ class HeadMovedError(RuntimeError):
     """Raised when a PR's fetched head commit no longer matches the polled SHA."""
 
 
+class MergeConflictError(RuntimeError):
+    """Raised when a PR head conflicts with the current target branch tip."""
+
+
 class BuildPhaseError(RuntimeError):
     """Raised when environment setup, timeout, or compilation fails."""
 
@@ -421,6 +425,8 @@ class PRRecord:
     last_benchmarked_base_ref: str | None = None
     last_skipped_sha: str | None = None
     last_skipped_base_ref: str | None = None
+    last_conflict_sha: str | None = None
+    last_conflict_base_ref: str | None = None
     comment_id: int | None = None
     inconclusive_attempts: int = 0
     infra_failures: int = 0
@@ -452,6 +458,8 @@ class PollerState:
                 last_benchmarked_base_ref=v.get("last_benchmarked_base_ref"),
                 last_skipped_sha=v.get("last_skipped_sha"),
                 last_skipped_base_ref=v.get("last_skipped_base_ref"),
+                last_conflict_sha=v.get("last_conflict_sha"),
+                last_conflict_base_ref=v.get("last_conflict_base_ref"),
                 comment_id=None if v.get("comment_id") is None else int(v["comment_id"]),
                 inconclusive_attempts=int(v.get("inconclusive_attempts") or 0),
                 infra_failures=int(v.get("infra_failures") or 0),
@@ -527,6 +535,8 @@ def evaluate_pr_eligibility(
             last_benchmarked_base_ref=record.last_benchmarked_base_ref,
             last_skipped_sha=record.last_skipped_sha,
             last_skipped_base_ref=record.last_skipped_base_ref,
+            last_conflict_sha=record.last_conflict_sha,
+            last_conflict_base_ref=record.last_conflict_base_ref,
             comment_id=record.comment_id,
             inconclusive_attempts=0,
             infra_failures=0,
@@ -539,6 +549,8 @@ def evaluate_pr_eligibility(
         return False, "already_benchmarked", rec
     if rec.last_skipped_sha == pr.head_sha and rec.last_skipped_base_ref == pr.base_ref:
         return False, "docs_only", rec
+    if rec.last_conflict_sha == pr.head_sha and rec.last_conflict_base_ref == pr.base_ref:
+        return False, "merge_conflict", rec
     if (
         rec.pending_comment_file
         and rec.pending_comment_sha == pr.head_sha
@@ -582,6 +594,8 @@ class SmokeResult:
     threads: int
     rounds: int
     pinned: bool
+    merged_sha: str | None = None
+    base_label: str | None = None
     max_other_cpus: float | None = None
     base_total_ms: float | None = None
     head_total_ms: float | None = None
@@ -893,11 +907,18 @@ def render_comment(
 
     pin_text = f"{result.threads} pinned physical cores" if result.pinned else f"{result.threads} threads (unpinned)"
     bg_text = f", bg CPU {result.max_other_cpus:.2f}" if result.max_other_cpus is not None else ", bg CPU unmonitored"
+    if result.base_label:
+        if result.merged_sha:
+            rev_text = f"`{result.head_sha[:8]}` merged into `{result.base_label}` (`{result.base_sha[:8]}`)"
+        else:
+            rev_text = f"`{result.head_sha[:8]}` vs `{result.base_label}` (`{result.base_sha[:8]}`)"
+    else:
+        rev_text = f"`{result.head_sha[:8]}` vs `{result.base_sha[:8]}`"
     lines = [
         COMMENT_MARKER,
         f"### TPC-H smoke (SF {result.scale}, {result.threads}t): {label}{headline_suffix}",
         "",
-        f"`{result.head_sha[:8]}` vs merge-base `{result.base_sha[:8]}` on `{result.host}` "
+        f"{rev_text} on `{result.host}` "
         f"({pin_text}, {result.rounds} interleaved round{'s' if result.rounds != 1 else ''}{bg_text})",
         "",
     ]
@@ -1122,8 +1143,14 @@ def fetch_pr_commits(
     pr_number: int,
     expected_head_sha: str,
     token: str | None,
-) -> str:
-    """Fetch base branch and PR head, verify the exact head SHA, and return merge-base."""
+) -> tuple[str, str]:
+    """Fetch base branch and PR head, verify the exact head SHA, and build a post-merge commit.
+
+    Returns `(base_sha, eval_head_sha)` where `base_sha` is the current tip of
+    `origin/<base_ref>` and `eval_head_sha` is either `expected_head_sha` (when
+    already up to date with `base_sha`) or a local merge commit combining
+    `base_sha` and `expected_head_sha` pinned under `refs/smoke/pr/<pr_number>`.
+    """
     with tempfile.TemporaryDirectory() as tmp:
         env = _git_env_with_token(token, Path(tmp))
         _run_checked(
@@ -1146,11 +1173,82 @@ def fetch_pr_commits(
     ).stdout.strip()
     if fetched != expected_head_sha:
         raise HeadMovedError(f"PR #{pr_number} head moved during fetch: expected {expected_head_sha}, got {fetched}")
-    return _run_checked(
-        _git_cmd("merge-base", f"refs/remotes/origin/{base_ref}", expected_head_sha),
+    base_sha = _run_checked(
+        _git_cmd("rev-parse", "--verify", "--end-of-options", f"refs/remotes/origin/{base_ref}^{{commit}}"),
         cwd=repo_dir,
         env=git_env,
     ).stdout.strip()
+
+    # If the PR already contains origin/<base_ref>, benchmark head directly without a synthetic merge commit.
+    is_anc = subprocess.run(
+        _git_cmd("merge-base", "--is-ancestor", base_sha, expected_head_sha),
+        cwd=repo_dir,
+        env=git_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if is_anc.returncode == 0:
+        return base_sha, expected_head_sha
+    if is_anc.returncode not in (0, 1):
+        raise RuntimeError(f"git merge-base --is-ancestor failed ({is_anc.returncode}): {is_anc.stderr.strip()}")
+
+    merge_proc = subprocess.Popen(
+        _git_cmd("merge-tree", "--write-tree", "--no-messages", base_sha, expected_head_sha),
+        cwd=repo_dir,
+        env=git_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        merge_out, merge_err = merge_proc.communicate(timeout=120.0)
+    except subprocess.TimeoutExpired as exc:
+        _terminate_process_group(merge_proc)
+        raise TimeoutError("git merge-tree timed out") from exc
+    except BaseException:
+        _terminate_process_group(merge_proc)
+        raise
+
+    if merge_proc.returncode == 1:
+        detail = (merge_out or merge_err).strip().splitlines()
+        summary = "; ".join(line.strip() for line in detail[:4] if line.strip())
+        raise MergeConflictError(
+            f"PR #{pr_number} ({expected_head_sha[:8]}) conflicts with origin/{base_ref} ({base_sha[:8]}): {summary}"
+        )
+    if merge_proc.returncode != 0:
+        raise RuntimeError(
+            f"git merge-tree failed ({merge_proc.returncode}): {(merge_err or merge_out).strip()}"
+        )
+    tree_oid = merge_out.splitlines()[0].strip()
+    commit_env = {
+        **git_env,
+        "GIT_AUTHOR_NAME": "quixote-smoke",
+        "GIT_AUTHOR_EMAIL": "quixote-smoke@localhost",
+        "GIT_COMMITTER_NAME": "quixote-smoke",
+        "GIT_COMMITTER_EMAIL": "quixote-smoke@localhost",
+    }
+    merged_sha = _run_checked(
+        _git_cmd(
+            "commit-tree",
+            tree_oid,
+            "-p",
+            base_sha,
+            "-p",
+            expected_head_sha,
+            "-m",
+            f"Smoke merge PR #{pr_number} ({expected_head_sha[:8]}) into {base_ref} ({base_sha[:8]})",
+        ),
+        cwd=repo_dir,
+        env=commit_env,
+    ).stdout.strip()
+    _run_checked(
+        _git_cmd("update-ref", f"refs/smoke/pr/{pr_number}", merged_sha),
+        cwd=repo_dir,
+        env=git_env,
+    )
+    return base_sha, merged_sha
 
 
 def _tool_version_line(executable: str) -> str:
@@ -1452,6 +1550,8 @@ def run_paired_comparison(
     *,
     base_sha: str,
     head_sha: str,
+    eval_head_sha: str | None = None,
+    base_label: str | None = None,
     threads: int = DEFAULT_THREADS,
     io_threads: int = DEFAULT_IO_THREADS,
     rounds: int = DEFAULT_ROUNDS,
@@ -1479,6 +1579,12 @@ def run_paired_comparison(
         raise FileNotFoundError(f"TPC-H dataset manifest not found: {manifest_path}")
     scale = str(json.loads(manifest_path.read_text(encoding="utf-8")).get("scale", "?"))
 
+    head_checkout_sha = eval_head_sha or head_sha
+    merged_sha = head_checkout_sha if head_checkout_sha != head_sha else None
+
+    def _tag(res: SmokeResult) -> SmokeResult:
+        return replace(res, merged_sha=merged_sha, base_label=base_label)
+
     pinned_cpus: list[int] = []
     if pin == "physical":
         if sys.platform != "linux":
@@ -1501,15 +1607,17 @@ def run_paired_comparison(
         try:
             tpch_cpus.wait_until_quiet(watched, max_other_cpus, quiet_timeout)
         except RuntimeError:
-            return SmokeResult(
-                status="busy",
-                base_sha=base_sha,
-                head_sha=head_sha,
-                scale=scale,
-                host=host,
-                threads=threads,
-                rounds=rounds,
-                pinned=bool(pinned_cpus),
+            return _tag(
+                SmokeResult(
+                    status="busy",
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    scale=scale,
+                    host=host,
+                    threads=threads,
+                    rounds=rounds,
+                    pinned=bool(pinned_cpus),
+                )
             )
 
     wt_base = work_dir / "worktrees" / "base"
@@ -1518,36 +1626,40 @@ def run_paired_comparison(
     bld_head = work_dir / "builds" / "head"
     trusted_eval = REPO_ROOT / "benchmarks" / "tpch" / "eval.py"
 
-    for side_name, wt, bld, sha in (("base", wt_base, bld_base, base_sha), ("head", wt_head, bld_head, head_sha)):
+    for side_name, wt, bld, sha in (("base", wt_base, bld_base, base_sha), ("head", wt_head, bld_head, head_checkout_sha)):
         try:
             prepare_worktree_and_build(
                 repo_dir, wt, bld, sha, build_jobs=build_jobs, prune_worktrees=prune_worktrees
             )
         except BuildPhaseError as exc:
-            return _failed_result(
-                base_sha=base_sha,
-                head_sha=head_sha,
-                scale=scale,
-                host=host,
-                threads=threads,
-                rounds=rounds,
-                pinned=bool(pinned_cpus),
-                side=side_name,
-                phase=exc.phase,
-                detail=str(exc),
+            return _tag(
+                _failed_result(
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    scale=scale,
+                    host=host,
+                    threads=threads,
+                    rounds=rounds,
+                    pinned=bool(pinned_cpus),
+                    side=side_name,
+                    phase=exc.phase,
+                    detail=str(exc),
+                )
             )
         except Exception as exc:
-            return _failed_result(
-                base_sha=base_sha,
-                head_sha=head_sha,
-                scale=scale,
-                host=host,
-                threads=threads,
-                rounds=rounds,
-                pinned=bool(pinned_cpus),
-                side=side_name,
-                phase="infra",
-                detail=str(exc),
+            return _tag(
+                _failed_result(
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    scale=scale,
+                    host=host,
+                    threads=threads,
+                    rounds=rounds,
+                    pinned=bool(pinned_cpus),
+                    side=side_name,
+                    phase="infra",
+                    detail=str(exc),
+                )
             )
 
     base_reports: list[dict[str, Any]] = []
@@ -1575,30 +1687,34 @@ def run_paired_comparison(
                     queries=preheat_queries,
                 )
             except BuildPhaseError as exc:
-                return _failed_result(
-                    base_sha=base_sha,
-                    head_sha=head_sha,
-                    scale=scale,
-                    host=host,
-                    threads=threads,
-                    rounds=rounds,
-                    pinned=bool(pinned_cpus),
-                    side="base",
-                    phase=exc.phase,
-                    detail=str(exc),
+                return _tag(
+                    _failed_result(
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        scale=scale,
+                        host=host,
+                        threads=threads,
+                        rounds=rounds,
+                        pinned=bool(pinned_cpus),
+                        side="base",
+                        phase=exc.phase,
+                        detail=str(exc),
+                    )
                 )
             except Exception as exc:
-                return _failed_result(
-                    base_sha=base_sha,
-                    head_sha=head_sha,
-                    scale=scale,
-                    host=host,
-                    threads=threads,
-                    rounds=rounds,
-                    pinned=bool(pinned_cpus),
-                    side="base",
-                    phase="eval",
-                    detail=str(exc),
+                return _tag(
+                    _failed_result(
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        scale=scale,
+                        host=host,
+                        threads=threads,
+                        rounds=rounds,
+                        pinned=bool(pinned_cpus),
+                        side="base",
+                        phase="eval",
+                        detail=str(exc),
+                    )
                 )
         for idx in range(rounds):
             # Interleave AB, BA, ... to balance ordering and cancel linear drift.
@@ -1624,83 +1740,93 @@ def run_paired_comparison(
                         eval_timeout=1800.0,
                     )
                 except BuildPhaseError as exc:
-                    return _failed_result(
-                        base_sha=base_sha,
-                        head_sha=head_sha,
-                        scale=scale,
-                        host=host,
-                        threads=threads,
-                        rounds=rounds,
-                        pinned=bool(pinned_cpus),
-                        side=side_name,
-                        phase=exc.phase,
-                        detail=str(exc),
-                    )
-                except Exception as exc:
-                    return _failed_result(
-                        base_sha=base_sha,
-                        head_sha=head_sha,
-                        scale=scale,
-                        host=host,
-                        threads=threads,
-                        rounds=rounds,
-                        pinned=bool(pinned_cpus),
-                        side=side_name,
-                        phase="eval",
-                        detail=str(exc),
-                    )
-                if other_avg is not None:
-                    other_samples.append(other_avg)
-                    if max_other_cpus is not None and other_avg > max_other_cpus:
-                        # Stop immediately rather than burning 16 cores on a noisy box.
-                        return SmokeResult(
-                            status="inconclusive",
+                    return _tag(
+                        _failed_result(
                             base_sha=base_sha,
                             head_sha=head_sha,
                             scale=scale,
                             host=host,
                             threads=threads,
-                            rounds=idx + 1,
+                            rounds=rounds,
                             pinned=bool(pinned_cpus),
-                            max_other_cpus=round(max(other_samples), 2),
+                            side=side_name,
+                            phase=exc.phase,
+                            detail=str(exc),
+                        )
+                    )
+                except Exception as exc:
+                    return _tag(
+                        _failed_result(
+                            base_sha=base_sha,
+                            head_sha=head_sha,
+                            scale=scale,
+                            host=host,
+                            threads=threads,
+                            rounds=rounds,
+                            pinned=bool(pinned_cpus),
+                            side=side_name,
+                            phase="eval",
+                            detail=str(exc),
+                        )
+                    )
+                if other_avg is not None:
+                    other_samples.append(other_avg)
+                    if max_other_cpus is not None and other_avg > max_other_cpus:
+                        # Stop immediately rather than burning 16 cores on a noisy box.
+                        return _tag(
+                            SmokeResult(
+                                status="inconclusive",
+                                base_sha=base_sha,
+                                head_sha=head_sha,
+                                scale=scale,
+                                host=host,
+                                threads=threads,
+                                rounds=idx + 1,
+                                pinned=bool(pinned_cpus),
+                                max_other_cpus=round(max(other_samples), 2),
+                            )
                         )
                 err = _validate_eval_report(report, side_name, expected_queries=expected_queries)
                 if err is not None:
-                    return _failed_result(
-                        base_sha=base_sha,
-                        head_sha=head_sha,
-                        scale=scale,
-                        host=host,
-                        threads=threads,
-                        rounds=rounds,
-                        pinned=bool(pinned_cpus),
-                        side=side_name,
-                        phase="eval",
-                        detail=err,
-                        max_other_cpus=round(max(other_samples), 2) if other_samples else None,
-                        simd_ok=bool((report.get("summary") or {}).get("simd_ok")),
+                    return _tag(
+                        _failed_result(
+                            base_sha=base_sha,
+                            head_sha=head_sha,
+                            scale=scale,
+                            host=host,
+                            threads=threads,
+                            rounds=rounds,
+                            pinned=bool(pinned_cpus),
+                            side=side_name,
+                            phase="eval",
+                            detail=err,
+                            max_other_cpus=round(max(other_samples), 2) if other_samples else None,
+                            simd_ok=bool((report.get("summary") or {}).get("simd_ok")),
+                        )
                     )
                 if side_name == "base":
                     base_reports.append(report)
                 else:
                     head_reports.append(report)
 
-    return compare_round_reports(
-        base_reports,
-        head_reports,
-        base_sha=base_sha,
-        head_sha=head_sha,
-        host=host,
-        threads=threads,
-        pinned=bool(pinned_cpus),
-        other_cpus_samples=other_samples if max_other_cpus is not None else None,
-        expected_queries=expected_queries,
-        total_regression_pct=total_regression_pct,
-        query_regression_pct=query_regression_pct,
-        query_regression_ms=query_regression_ms,
-        faster_pct=-abs(total_regression_pct),
-        max_other_cpus=DEFAULT_MAX_OTHER_CPUS if max_other_cpus is None else max_other_cpus,
-        already_validated=True,
+    return _tag(
+        compare_round_reports(
+            base_reports,
+            head_reports,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            host=host,
+            threads=threads,
+            pinned=bool(pinned_cpus),
+            other_cpus_samples=other_samples if max_other_cpus is not None else None,
+            expected_queries=expected_queries,
+            total_regression_pct=total_regression_pct,
+            query_regression_pct=query_regression_pct,
+            query_regression_ms=query_regression_ms,
+            faster_pct=-abs(total_regression_pct),
+            max_other_cpus=DEFAULT_MAX_OTHER_CPUS if max_other_cpus is None else max_other_cpus,
+            already_validated=True,
+        )
     )
 
 
@@ -1854,7 +1980,7 @@ def poll_once(
 
             token = client.get_token(repo)
             ensure_clone_fn(repo_dir, repo, token)
-            base_sha = fetch_fn(
+            base_sha, eval_head_sha = fetch_fn(
                 repo_dir,
                 base_ref=pr.base_ref,
                 pr_number=pr.number,
@@ -1867,6 +1993,8 @@ def poll_once(
                 data_dir,
                 base_sha=base_sha,
                 head_sha=pr.head_sha,
+                eval_head_sha=eval_head_sha,
+                base_label=f"origin/{pr.base_ref}",
                 threads=threads,
                 io_threads=io_threads,
                 rounds=rounds,
@@ -1979,6 +2107,14 @@ def poll_once(
                 "comment_id": comment_id,
                 "action": "commented",
             })
+        except MergeConflictError as exc:
+            rec.last_attempt_at = prev_last_attempt_at
+            rec.last_conflict_sha = pr.head_sha
+            rec.last_conflict_base_ref = pr.base_ref
+            state.prs[key] = rec
+            state.save(state_path)
+            print(f"PR #{pr.number}: {exc}; skipping until updated", flush=True)
+            outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "merge_conflict"})
         except HeadMovedError as exc:
             rec.last_attempt_at = prev_last_attempt_at
             state.prs[key] = rec

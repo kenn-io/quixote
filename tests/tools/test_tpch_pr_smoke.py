@@ -440,7 +440,7 @@ def test_head_eval_timeout_comments_as_pr_failure_while_base_eval_timeout_is_inf
     out = pr_smoke.poll_once(
         StubClient(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
         state_path=state_path, settle_seconds=0, max_runs=5,
-        compare_fn=fake_compare, fetch_fn=lambda *a, **kw: "base_sha", ensure_clone_fn=lambda *a, **kw: None,
+        compare_fn=fake_compare, fetch_fn=lambda *a, **kw: ("base_sha", kw["expected_head_sha"]), ensure_clone_fn=lambda *a, **kw: None,
     )
     assert {o["pr"]: o["action"] for o in out} == {20: "commented", 21: "infra_failure"}
     assert [p[0] for p in posted] == [20] and "eval_timeout" in posted[0][1]
@@ -825,7 +825,7 @@ def test_poll_once_counts_infra_failures_toward_max_runs(tmp_path: Path) -> None
         StubClient(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
         state_path=state_path, settle_seconds=0, cooldown_seconds=1800, max_runs=1,
         now_fn=lambda: 1000.0, compare_fn=fake_compare,
-        fetch_fn=lambda *a, **kw: "base_sha", ensure_clone_fn=lambda *a, **kw: None,
+        fetch_fn=lambda *a, **kw: ("base_sha", kw["expected_head_sha"]), ensure_clone_fn=lambda *a, **kw: None,
     )
     assert compared == ["sha_30"]
     assert out == [{"pr": 30, "head_sha": "sha_30", "action": "infra_failure", "detail": "base broke"}]
@@ -894,7 +894,7 @@ def test_poll_once_caps_runs_on_publish_error_and_retries_pending_comment_withou
         FlakyPublishClient(), repo="acme/quixote", work_dir=work_dir, data_dir=tmp_path / "data",
         state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=1,
         now_fn=lambda: 1000.0, compare_fn=fake_compare,
-        fetch_fn=lambda *a, **kw: "base_sha", ensure_clone_fn=lambda *a, **kw: None,
+        fetch_fn=lambda *a, **kw: ("base_sha", kw["expected_head_sha"]), ensure_clone_fn=lambda *a, **kw: None,
     )
     assert compared == ["sha_40"]
     assert [o["action"] for o in out1] == ["error"]
@@ -911,7 +911,7 @@ def test_poll_once_caps_runs_on_publish_error_and_retries_pending_comment_withou
         FlakyPublishClient(), repo="acme/quixote", work_dir=work_dir, data_dir=tmp_path / "data",
         state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=1,
         now_fn=lambda: 1120.0, compare_fn=fake_compare,
-        fetch_fn=lambda *a, **kw: "base_sha", ensure_clone_fn=lambda *a, **kw: None,
+        fetch_fn=lambda *a, **kw: ("base_sha", kw["expected_head_sha"]), ensure_clone_fn=lambda *a, **kw: None,
     )
     assert compared == ["sha_40", "sha_41"]
     assert {o["pr"]: o["action"] for o in out1b} == {41: "commented"}
@@ -922,7 +922,7 @@ def test_poll_once_caps_runs_on_publish_error_and_retries_pending_comment_withou
         FlakyPublishClient(), repo="acme/quixote", work_dir=work_dir, data_dir=tmp_path / "data",
         state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=1,
         now_fn=lambda: 1310.0, compare_fn=fake_compare,
-        fetch_fn=lambda *a, **kw: "base_sha", ensure_clone_fn=lambda *a, **kw: None,
+        fetch_fn=lambda *a, **kw: ("base_sha", kw["expected_head_sha"]), ensure_clone_fn=lambda *a, **kw: None,
     )
     assert compared == ["sha_40", "sha_41"]
     assert {o["pr"]: o["action"] for o in out2} == {40: "commented_pending"}
@@ -1032,10 +1032,12 @@ def test_poll_once_busy_and_head_moved_do_not_trigger_cooldown(tmp_path: Path) -
             posted.append((number, body))
             return 950
 
-    def fake_fetch(*args: Any, **kwargs: Any) -> str:
+    def fake_fetch(*args: Any, **kwargs: Any) -> tuple[str, str]:
         if mode[0] == "moved":
             raise pr_smoke.HeadMovedError("moved")
-        return "base_sha"
+        if mode[0] == "conflict":
+            raise pr_smoke.MergeConflictError("conflict with origin/main")
+        return "base_sha", kwargs["expected_head_sha"]
 
     def fake_compare(repo_dir: Path, wdir: Path, ddir: Path, *, base_sha: str, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
         if mode[0] == "busy":
@@ -1093,6 +1095,27 @@ def test_poll_once_busy_and_head_moved_do_not_trigger_cooldown(tmp_path: Path) -
     )
     assert [o["action"] for o in out3] == ["commented"]
     assert [p[0] for p in posted] == [50]
+
+    # Push a new conflicting SHA -> skipped with merge_conflict (no infra_failures, no cooldown),
+    # and stays skipped until a newer SHA is pushed.
+    open_prs[:] = [_make_pr(50, "sha_50_conflict")]
+    mode[0] = "conflict"
+    pr_smoke.poll_once(
+        StubClient(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=0, cooldown_seconds=0, max_runs=1,
+        now_fn=lambda: 2000.0, compare_fn=fake_compare, fetch_fn=fake_fetch,
+        ensure_clone_fn=lambda *a, **kw: None,
+    )
+    st_conf = pr_smoke.PollerState.load(state_path)
+    assert st_conf.prs["50"].last_conflict_sha == "sha_50_conflict"
+    assert st_conf.prs["50"].infra_failures == 0
+    out_repeat = pr_smoke.poll_once(
+        StubClient(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=0, cooldown_seconds=0, max_runs=1,
+        now_fn=lambda: 2120.0, compare_fn=fake_compare, fetch_fn=fake_fetch,
+        ensure_clone_fn=lambda *a, **kw: None,
+    )
+    assert out_repeat == []
 
 
 def test_sandboxed_env_strips_secrets_and_outer_venv(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1197,10 +1220,10 @@ def test_poll_once_isolates_failures_caps_noisy_retries_and_persists_before_comm
             posted.append((number, body, comment_id))
             return comment_id or (700 + number)
 
-    def fake_fetch(repo_dir: Path, *, pr_number: int, **kwargs: Any) -> str:
+    def fake_fetch(repo_dir: Path, *, pr_number: int, expected_head_sha: str, **kwargs: Any) -> tuple[str, str]:
         if pr_number == 1:
             raise RuntimeError("unrelated histories")
-        return "base_sha_1"
+        return "base_sha_1", expected_head_sha
 
     def fake_compare(repo_dir: Path, wdir: Path, ddir: Path, *, base_sha: str, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
         if head_sha == "sha_base_fail":
@@ -1270,7 +1293,7 @@ def test_poll_once_isolates_failures_caps_noisy_retries_and_persists_before_comm
     assert "4" not in st4.prs
 
 
-def test_fetch_pr_commits_verifies_exact_head_sha(tmp_path: Path) -> None:
+def test_fetch_pr_commits_builds_post_merge_state_and_detects_conflicts(tmp_path: Path) -> None:
     git_env = {
         **os.environ,
         "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -1294,30 +1317,96 @@ def test_fetch_pr_commits_verifies_exact_head_sha(tmp_path: Path) -> None:
     (src / "a.txt").write_text("base\n", encoding="utf-8")
     git(src, "add", "a.txt")
     git(src, "commit", "-m", "base")
-    base_sha = git(src, "rev-parse", "HEAD")
     git(src, "push", "origin", "HEAD:refs/heads/main")
 
+    # PR #7 touches a.txt before main advances b.txt (clean 3-way merge).
     git(src, "checkout", "-b", "feat")
     (src / "a.txt").write_text("pr\n", encoding="utf-8")
     git(src, "commit", "-am", "pr change")
     pr_sha = git(src, "rev-parse", "HEAD")
     git(src, "push", "origin", "HEAD:refs/pull/7/head")
 
+    # PR #8 also modifies b.txt differently from main (merge conflict).
     git(src, "checkout", "main")
-    (src / "b.txt").write_text("other\n", encoding="utf-8")
+    git(src, "checkout", "-b", "conflict-feat")
+    (src / "b.txt").write_text("from pr\n", encoding="utf-8")
+    git(src, "add", "b.txt")
+    git(src, "commit", "-m", "conflict pr")
+    conflict_sha = git(src, "rev-parse", "HEAD")
+    git(src, "push", "origin", "HEAD:refs/pull/8/head")
+
+    # Advance main with b.txt.
+    git(src, "checkout", "main")
+    (src / "b.txt").write_text("from main\n", encoding="utf-8")
     git(src, "add", "b.txt")
     git(src, "commit", "-m", "advance main")
+    main_tip = git(src, "rev-parse", "HEAD")
     git(src, "push", "origin", "HEAD:refs/heads/main")
+
+    # PR #9 is branched directly off main_tip (already up to date -> no synthetic merge needed).
+    git(src, "checkout", "-b", "up-to-date")
+    (src / "c.txt").write_text("fresh\n", encoding="utf-8")
+    git(src, "add", "c.txt")
+    git(src, "commit", "-m", "fresh pr")
+    fresh_sha = git(src, "rev-parse", "HEAD")
+    git(src, "push", "origin", "HEAD:refs/pull/9/head")
 
     clone = tmp_path / "clone"
     git(tmp_path, "clone", "--no-checkout", str(remote), str(clone))
 
-    got_base = pr_smoke.fetch_pr_commits(
+    # 1. Clean diverged PR #7 returns (main_tip, merged_sha) containing BOTH main's b.txt and PR's a.txt.
+    got_base, got_merged = pr_smoke.fetch_pr_commits(
         clone, base_ref="main", pr_number=7, expected_head_sha=pr_sha, token=None
     )
-    assert got_base == base_sha
+    assert got_base == main_tip
+    assert got_merged != pr_sha
+    assert git(clone, "rev-parse", "refs/smoke/pr/7") == got_merged
+    assert git(clone, "show", f"{got_merged}:a.txt") == "pr"
+    assert git(clone, "show", f"{got_merged}:b.txt") == "from main"
+    parents = git(clone, "rev-list", "--parents", "-n", "1", got_merged).split()[1:]
+    assert parents == [main_tip, pr_sha]
 
+    # 2. Up-to-date PR #9 returns (main_tip, fresh_sha) directly without a synthetic merge commit.
+    got_base_9, got_head_9 = pr_smoke.fetch_pr_commits(
+        clone, base_ref="main", pr_number=9, expected_head_sha=fresh_sha, token=None
+    )
+    assert (got_base_9, got_head_9) == (main_tip, fresh_sha)
+
+    # 3. Conflicting PR #8 raises MergeConflictError.
+    with pytest.raises(pr_smoke.MergeConflictError):
+        pr_smoke.fetch_pr_commits(
+            clone, base_ref="main", pr_number=8, expected_head_sha=conflict_sha, token=None
+        )
+
+    # 4. Moved head raises HeadMovedError.
     with pytest.raises(pr_smoke.HeadMovedError):
         pr_smoke.fetch_pr_commits(
             clone, base_ref="main", pr_number=7, expected_head_sha="0" * 40, token=None
         )
+
+
+def test_render_comment_shows_merged_into_base_label() -> None:
+    res = pr_smoke.SmokeResult(
+        status="no_regression",
+        base_sha="11112222" * 5,
+        head_sha="aaaabbbb" * 5,
+        merged_sha="99998888" * 5,
+        base_label="origin/main",
+        scale="100",
+        host="linux-x86_64",
+        threads=16,
+        rounds=4,
+        pinned=True,
+        max_other_cpus=0.1,
+        base_total_ms=32000.0,
+        head_total_ms=32100.0,
+        total_delta_ms=100.0,
+        total_delta_pct=0.31,
+        base_peak_bytes=1024**3,
+        head_peak_bytes=1024**3,
+        passed_count=22,
+        total_count=22,
+    )
+    md = pr_smoke.render_comment(res)
+    assert "`aaaabbbb` merged into `origin/main` (`11112222`)" in md
+    assert "99998888" not in md
