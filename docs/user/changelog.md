@@ -10,6 +10,15 @@ published to PyPI.
 
 ## Unreleased
 
+## 0.3.0
+
+<small>2026-12-09</small>
+
+Streamlined Python and ADBC ergonomics with host-sized defaults, a cost-based
+SQL optimizer, faster sorting, string, `GROUP BY`, and join execution, Parquet
+glob scans, and optional Vortex support. The Python, C++, and SQL interfaces
+remain experimental and will change.
+
 - Python queries no longer require setting up a `Runtime` and `Session` first.
   Top-level helpers (`qe.sql`, `qe.execute`, `qe.register`, `qe.unregister`,
   `qe.tables`, `qe.from_arrow`, `qe.scan_parquet`, `qe.scan_vortex`) use a

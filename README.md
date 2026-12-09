@@ -10,7 +10,7 @@ C++20, and you can call it from Python or C++. Build a query by chaining
 methods such as `filter`, `join` and `group_by`, or by writing SQL. Quixote
 runs it on as many threads as you give it, and also ships an ADBC driver.
 
-Quixote is an alpha release (`0.2.0`), and its APIs will change.
+Quixote is an alpha release (`0.3.0`), and its APIs will change.
 Documentation is at [quixote.sh](https://quixote.sh/).
 
 ## Built by coding agents, and open to yours
@@ -112,7 +112,7 @@ and the C++20 SDK.
   copying. It handles 19 scalar types plus struct, list and map columns.
 - **Reads and writes Parquet on its own.** The reader and writer don't need
   Arrow C++. Scans skip row groups and pages that a filter rules out.
-- **Plans SQL and speaks ADBC.** Call `session.sql()` or `session.execute()` for
+- **Plans SQL and speaks ADBC.** Call `qe.sql()` or `qe.execute()` for
   PostgreSQL-style queries, views, in-memory tables and `COPY ... TO` Parquet,
   or connect from external tools through the bundled ADBC 1.1 driver. The SQL
   planner runs cost-based join ordering, column pruning, and subquery scoping;

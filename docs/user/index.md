@@ -170,7 +170,7 @@ memory, or export timelines to Perfetto and OTLP.
 
 ## Status
 
-Quixote is an alpha release (`0.2.0`) running on a single machine. The Python,
+Quixote is an alpha release (`0.3.0`) running on a single machine. The Python,
 C++, and SQL APIs will change as development continues (see
 [SQL optimizer and known limits](sql.md#query-optimizer)).
 

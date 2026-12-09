@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "quixote-engine"
-version = "0.2.0"
+version = "0.3.0"
 description = "Query Arrow data and Parquet files from Python or C++"
 readme = "README.md"
 requires-python = ">=3.11"
