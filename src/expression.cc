@@ -1212,6 +1212,74 @@ bool NeverNullInGroup(const BoundExpr& reduction) {
   return reduction.op == Op::AnyValue && !reduction.left->nullable;
 }
 
+// One distinct operand beside reductions that can be reduced in two steps.
+// `operands` projects the keys and every reduction's operand; `group` reduces
+// them once, by the keys. This plan groups by the keys and the distinct
+// operand first, reducing each of its values on its own, and then by the
+// keys: the distinct count is then a count of groups, a sum is a sum of sums
+// and a count a sum of counts. Both steps are hash aggregations on every
+// thread, where marking distinct values needs the whole input sorted.
+// Nothing is returned for a reduction with no such second step, or when one
+// would come out with another type.
+std::optional<BoundPlan> GroupTwice(const BoundPlan& operands, size_t key_count, size_t distinct,
+                                    const BoundPlan& group) {
+  const auto operand = [&](size_t column) { return Col(operands.schema.fields[column].name); };
+  std::vector<Expr> inner_keys, partials, outer_keys, finals, results;
+  for (size_t k = 0; k < key_count; ++k) {
+    inner_keys.push_back(operand(k));
+    outer_keys.push_back(operand(k));
+    results.push_back(operand(k));
+  }
+  inner_keys.push_back(operand(distinct));
+  for (size_t i = 0; i < group.values.size(); ++i) {
+    const auto& value = *group.values[i];
+    const auto& name = group.schema.fields[key_count + i].name;
+    const auto partial = "p" + std::to_string(i);
+    auto result = Col(name);
+    switch (value.op) {
+      case Op::CountDistinct:
+        finals.push_back(operand(distinct).Count().Alias(name));
+        break;
+      case Op::Sum:
+        // A decimal sum is kept wide and checked against 38 digits at the
+        // end. The first step ends the sum of each distinct value, so a
+        // subtotal that overflows would fail a query whose total fits.
+        // Summing one that needs 20 digits more than its values have takes
+        // 10^20 rows; wider values keep the single sum.
+        if (value.left->type.id() == TypeId::Decimal128 &&
+            value.type.precision() - value.left->type.precision() < 20) return std::nullopt;
+        partials.push_back(operand(value.left->column).Sum().Alias(partial));
+        finals.push_back(Col(partial).Sum().Alias(name));
+        break;
+      case Op::Count: case Op::CountRows:
+        partials.push_back((value.op == Op::Count ? operand(value.left->column).Count() : CountRows()).Alias(partial));
+        finals.push_back(Col(partial).Sum().Alias(name));
+        // Without keys and without rows there is no count to add up, and the count is zero.
+        result = Coalesce({Col(name), Lit(int64_t{0})}).Alias(name);
+        break;
+      case Op::Min:
+        partials.push_back(operand(value.left->column).Min().Alias(partial));
+        finals.push_back(Col(partial).Min().Alias(name));
+        break;
+      case Op::Max:
+        partials.push_back(operand(value.left->column).Max().Alias(partial));
+        finals.push_back(Col(partial).Max().Alias(name));
+        break;
+      default:
+        return std::nullopt;
+    }
+    results.push_back(std::move(result));
+  }
+  const auto inner = BindGroupBy(operands, inner_keys, partials);
+  const auto outer = key_count ? BindGroupBy(inner, outer_keys, finals) : BindSelect(inner, finals);
+  auto plan = BindSelect(outer, results);
+  for (size_t i = 0; i < group.schema.fields.size(); ++i) {
+    if (plan.schema.fields[i].type != group.schema.fields[i].type ||
+        plan.schema.fields[i].nullable != group.schema.fields[i].nullable) return std::nullopt;
+  }
+  return plan;
+}
+
 // Bind the scalar result expressions separately from their aggregate leaves.
 // The input projection computes each operand before a sort can rearrange rows.
 BoundPlan BindDistinctAggregates(const BoundPlan& input, const std::vector<Expr>& keys,
@@ -1280,6 +1348,12 @@ BoundPlan BindDistinctAggregates(const BoundPlan& input, const std::vector<Expr>
   // COUNT then drops the null suffix but retains its group.
   const bool unique_tuples = distinct_columns.size() == 1 && std::ranges::all_of(group.values,
       [](const auto& value) { return value->op == Op::CountDistinct; });
+  if (!unique_tuples && distinct_columns.size() == 1) {
+    if (auto grouped = GroupTwice(operands, keys.size(), distinct_columns.front(), group)) {
+      result.upstream = std::make_shared<BoundPlan>(std::move(*grouped));
+      return result;
+    }
+  }
   if (unique_tuples) {
     operands = BindDistinct(operands);
   } else {

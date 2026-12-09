@@ -928,6 +928,49 @@ Still open at 64 cores:
       they already had. Sorts with a small `LIMIT` and merges of spilled
       runs are unchanged.
     - Measured on Linux x86-64 only.
+- **One `COUNT(DISTINCT)` beside other reductions groups twice:** a
+  `COUNT(DISTINCT x)` was answered by a hash `DISTINCT` only when it was the
+  query's sole reduction. Beside a `count(*)` or a `sum`, the plan sorted the
+  whole input by the keys and `x` on one thread and marked the first row of
+  each run. With one distinct operand and reductions that can be reduced in
+  two steps (`sum`, `count`, `min`, `max`), the plan now groups by the keys
+  and `x`, reducing within each value of `x`, and then by the keys: the
+  distinct count is a count of groups, a sum a sum of sums and a count a sum
+  of counts. The same holds in the Python and C++ APIs, where the rewrite is
+  made. Measured on a shared 128-CPU host (SF 10, 16 threads under a CPU
+  quota, `a4cfff8` against this change, three alternating rounds of
+  best-of-3, load averages of 4 to 6; DuckDB 2.0.1 on 16 threads, one round):
+
+  | Query | Before | After | DuckDB | Peak before | Peak after |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | `orders`: `count(*)`, distinct `o_custkey` | 1,242–1,303 ms | 17–18 ms | 50 ms | 574 MiB | 81 MiB |
+  | `orders` by `o_orderpriority`: distinct `o_custkey`, `sum` | 4,490–4,690 ms | 705–721 ms | 112 ms | 866 MiB | 2.0–2.1 GiB |
+  | `orders` by `o_custkey`: distinct `o_clerk`, `count(*)` | 4,852–5,159 ms | 792–813 ms | 231 ms | 846 MiB | 1.8 GiB |
+  | `lineitem`: distinct `l_orderkey`, `count(*)`, `sum` | 5,529–5,769 ms | 252–258 ms | 128 ms | 2.5 GiB | 1.8–2.0 GiB |
+  | `lineitem` by `l_returnflag`: distinct `l_partkey`, `sum` | 18.5–18.6 s | 2.7–2.8 s | 372 ms | 3.0 GiB | 6.1 GiB |
+  | `customer` by `c_nationkey`: distinct `c_mktsegment`, `min`, `max` | 367–390 ms | 14–15 ms | 17 ms | 140 MiB | 68 MiB |
+
+  A lone `COUNT(DISTINCT o_custkey)` keeps its plan (13 ms both ways).
+  Limitations:
+    - Memory. Where the keys and `x` together are nearly as many as the rows,
+      the first grouping holds a group for almost every row and the query
+      peaks at 2 to 2.4 times what the sort did. Where they are few it peaks
+      lower. Both plans can spill with a spill directory; that was not
+      measured.
+    - CPU time rises in the same cases (5.6–5.8 s to 9.1–9.5 s for `orders`
+      by priority) while the query finishes 6 times sooner: the grouping
+      runs on every thread and pays the merge cost of #148.
+    - A sum of decimals with more than 18 digits keeps the sorting plan. The
+      first grouping ends the sum of each distinct value, and such a subtotal
+      could pass 38 digits where the total, kept wide until the end, does
+      not.
+    - `avg`, `any_value`, the statistical reductions and a second distinct
+      operand keep the sorting plan: `count(DISTINCT o_custkey),
+      avg(o_totalprice)` over `orders` takes 2.5–2.8 s against 69 ms in
+      DuckDB, and two distinct counts over `lineitem` 10.8 s against 289 ms.
+    - A sum of floating-point values is added in another order and can
+      differ in its last digits.
+    - Measured on Linux x86-64 only.
 - **Functions that build a string no longer allocate one for every row:**
   `upper(c_comment)` over 1.5M customers took about 400 ms on one thread,
   630 ms on four and about 1,000 ms on sixteen, and its CPU time rose from

@@ -10,6 +10,12 @@ published to PyPI.
 
 ## Unreleased
 
+- One `COUNT(DISTINCT x)` beside `count`, `sum`, `min` or `max` no longer
+  sorts the whole input on one thread. `SELECT count(*), count(DISTINCT
+  o_custkey) FROM orders` over 15 million rows takes about 18 ms where it took
+  about 1.3 seconds, and grouped forms are about 6 times faster. Where nearly
+  every row has its own distinct value the query now uses 2 to 2.5 times
+  the memory. An average, or a second distinct column, still sorts.
 - `upper`, `lower`, `||`, `concat_ws` and `replace` no longer get slower as
   threads are added. Over 1.5 million rows on 16 threads they take 15 to
   50 ms where they took 0.8 to 2.8 seconds, and they are 1.4 to 1.9 times

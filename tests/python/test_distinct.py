@@ -169,3 +169,48 @@ def test_wide_decimal_keys_merge_and_spill(tmp_path):
         assert set(result["n"].to_pylist()) == {2}
         assert runtime.stats()["spilled_bytes"] == 0 < runtime.stats()["total_spilled_bytes"]
         assert not list(tmp_path.iterdir())
+
+
+# One COUNT(DISTINCT) beside sums, counts and extremes is answered by grouping twice:
+# first by the keys and the distinct value, then by the keys. The plan used to sort the
+# whole input. Checked against DuckDB with and without keys, nulls and an empty input.
+@pytest.mark.parametrize("threads", [1, 4])
+def test_one_distinct_count_beside_other_aggregates_groups_twice(threads):
+    n = 20000
+    table = pa.table({
+        "k": pa.array([None if i % 13 == 5 else i % 7 for i in range(n)], pa.int32()),
+        "v": pa.array([None if i % 17 == 3 else (i * 31) % 97 for i in range(n)], pa.int64()),
+        "x": pa.array([None if i % 5 == 1 else i % 1000 - 500 for i in range(n)], pa.int64()),
+        "d": pa.array([None if i % 9 == 2 else Decimal(i % 3000) / 100 for i in range(n)], pa.decimal128(12, 2)),
+        "s": pa.array([None if i % 4 == 0 else f"s{i % 53:02d}" for i in range(n)], pa.string()),
+    })
+    aggregates = ("count(DISTINCT v) AS dv, count(*) AS n, count(x) AS c, sum(x) AS t, sum(d) AS td, "
+                  "min(x) AS lo, max(s) AS hi, count(DISTINCT v) + count(*) AS both, min(v) AS mv")
+    with make_runtime(cpu_threads=threads) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        db.register("t", table)
+        session.register("t", table)
+        for where in ("", " WHERE x > 100", " WHERE k IS NULL", " WHERE x > 5000"):
+            for keys in ("", "k"):
+                select = f"{keys + ', ' if keys else ''}{aggregates} FROM t{where}"
+                group = f" GROUP BY {keys} ORDER BY {keys} NULLS LAST" if keys else ""
+                sql = f"SELECT {select}{group}"
+                query = session.sql(sql)
+                plan = query.explain()
+                assert "mark distinct" not in plan and "sort" not in plan.split("reduce")[0].split("group")[0], plan
+                assert pa.table(query.collect()).to_pylist() == db.sql(sql).to_arrow_table().to_pylist(), sql
+        # The sum of each distinct value could overflow where the total does not, so a sum of
+        # decimals with over 18 digits is still made in one step.
+        big = Decimal("5" + "0" * 37)
+        wide = pa.table({"k": [1, 1, 1, 1], "v": [7, 7, 8, 8],
+                         "w": pa.array([big, big, -big, -big], pa.decimal128(38, 0))})
+        session.register("wide", wide)
+        for sql, want in (("SELECT count(DISTINCT v) AS dv, sum(w) AS t FROM wide", [{"dv": 2, "t": Decimal(0)}]),
+                          ("SELECT k, count(DISTINCT v) AS dv, sum(w) AS t FROM wide GROUP BY k",
+                           [{"k": 1, "dv": 2, "t": Decimal(0)}])):
+            assert pa.table(session.sql(sql).collect()).to_pylist() == want, sql
+        # An average or a second distinct column still takes the sorting plan, and is right.
+        for sql in ("SELECT k, count(DISTINCT v) AS dv, avg(x) AS a FROM t GROUP BY k ORDER BY k NULLS LAST",
+                    "SELECT count(DISTINCT v) AS dv, count(DISTINCT x) AS dx, count(*) AS n FROM t"):
+            query = session.sql(sql)
+            assert "mark distinct" in query.explain()
+            assert pa.table(query.collect()).to_pylist() == db.sql(sql).to_arrow_table().to_pylist(), sql
