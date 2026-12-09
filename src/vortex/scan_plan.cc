@@ -39,12 +39,15 @@ struct Granule {
 
 std::string Quoted(const std::string& path) { return "'" + path + "'"; }
 
-// Adaptive pushdown stops once this many pushed granules passed more than this
+// Adaptive pushdown stops once this many pushed scans passed more than this
 // fraction of their rows. Filtering inside Vortex costs about the same as
 // filtering its output when nearly every row passes, and copies the passing
 // rows once more.
-constexpr uint64_t kPushdownSampleGranules = 4;
+constexpr uint64_t kPushdownSampleScans = 4;
 constexpr double kPushdownMaxPassFraction = 0.5;
+// A pushing context claims this many granules at once and reads those of one
+// file as a single Vortex scan.
+constexpr std::size_t kPushedGranules = 4;
 
 bool Narrowable(const Field& field, const Column& column) {
   return field.type.id() == TypeId::Decimal128 && field.type.precision() <= 18 && !column.value_width;
@@ -201,12 +204,25 @@ class State final : public ScanState {
       c.held.reset();
       c.charge.Release();
       if (!c.granule) {
-        const auto next = next_granule_.fetch_add(1, std::memory_order_relaxed);
-        if (next >= granules_.size()) return {ScanStatus::Finished, {}, 0};
-        c.granule = granules_[next];
+        const bool push = !filters_.empty() && pushing_.load(std::memory_order_relaxed);
+        if (c.claimed == c.claimed_end) {
+          const std::size_t count = push ? kPushedGranules : 1;
+          const auto next = next_granule_.fetch_add(count, std::memory_order_relaxed);
+          if (next >= granules_.size()) return {ScanStatus::Finished, {}, 0};
+          c.claimed = next;
+          c.claimed_end = std::min(next + count, granules_.size());
+        }
+        c.granule = granules_[c.claimed++];
         c.delivered = 0;
         c.passed = 0;
-        c.pushed = !filters_.empty() && !c.granule->positions && pushing_.load(std::memory_order_relaxed);
+        c.pushed = push;
+        // One Vortex scan covers the claimed granules of this file. Each pushed
+        // scan waits inside Vortex, and at 32 threads that wait outweighed the
+        // decoding pushdown saved on 65,536-row granules.
+        if (push) {
+          while (c.claimed < c.claimed_end && granules_[c.claimed].file == c.granule->file)
+            c.granule->end = granules_[c.claimed++].end;
+        }
       }
       const uint64_t granule_rows = c.granule->positions ? c.granule->pos_count
                                                          : (c.granule->end - c.granule->begin);
@@ -299,6 +315,7 @@ class State final : public ScanState {
     std::optional<Granule> granule;
     uint64_t delivered = 0;  // Rows of this granule already returned.
     bool pushed = false;     // Vortex evaluates this granule's predicates.
+    std::size_t claimed = 0, claimed_end = 0;  // Claimed granules not yet started.
     uint64_t passed = 0;     // Rows Vortex returned for a pushed granule.
     std::optional<RangeReader> reader;
     std::optional<Batch> held;  // Vortex's buffers, charged while held.
@@ -370,7 +387,7 @@ class State final : public ScanState {
     const uint64_t total = pushed_rows_.fetch_add(rows, std::memory_order_relaxed) + rows;
     const uint64_t kept = pushed_passed_.fetch_add(passed, std::memory_order_relaxed) + passed;
     const uint64_t granules = pushed_granules_.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (pushdown_ == Pushdown::Adaptive && granules >= kPushdownSampleGranules &&
+    if (pushdown_ == Pushdown::Adaptive && granules >= kPushdownSampleScans &&
         double(kept) > kPushdownMaxPassFraction * double(total))
       pushing_.store(false, std::memory_order_relaxed);
   }
