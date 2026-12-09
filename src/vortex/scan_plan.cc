@@ -39,12 +39,11 @@ struct Granule {
 
 std::string Quoted(const std::string& path) { return "'" + path + "'"; }
 
-// Adaptive pushdown stops once this many pushed scans passed more than this
-// fraction of their rows. Filtering inside Vortex costs about the same as
-// filtering its output when nearly every row passes, and copies the passing
-// rows once more.
+// Adaptive pushdown stops once at least this many pushed scans have finished
+// and more than half of their rows passed. Filtering inside Vortex costs about
+// the same as filtering its output when nearly every row passes, and copies the
+// passing rows once more.
 constexpr uint64_t kPushdownSampleScans = 4;
-constexpr double kPushdownMaxPassFraction = 0.5;
 // A pushing context claims this many granules at once and reads those of one
 // file as a single Vortex scan.
 constexpr std::size_t kPushedGranules = 4;
@@ -381,14 +380,16 @@ class State final : public ScanState {
     pushing_.store(true, std::memory_order_relaxed);
   }
 
-  // The pass fraction covers every pushed granule so far. Concurrent updates
-  // can make one check see slightly stale counts; a later granule's corrects it.
+  // Stopping is permanent, so the check must never see half of another scan's
+  // update. One counter holds passed minus failed rows over every finished
+  // pushed scan, and each scan adds its share in one step; it is positive
+  // exactly when more than half the rows passed. Every counted scan's share is
+  // visible to the thread that sees the count.
   void RecordPushed(uint64_t rows, uint64_t passed) {
-    const uint64_t total = pushed_rows_.fetch_add(rows, std::memory_order_relaxed) + rows;
-    const uint64_t kept = pushed_passed_.fetch_add(passed, std::memory_order_relaxed) + passed;
-    const uint64_t granules = pushed_granules_.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (pushdown_ == Pushdown::Adaptive && granules >= kPushdownSampleScans &&
-        double(kept) > kPushdownMaxPassFraction * double(total))
+    pushed_balance_.fetch_add(int64_t(2 * passed) - int64_t(rows), std::memory_order_relaxed);
+    const uint64_t scans = pushed_scans_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (pushdown_ == Pushdown::Adaptive && scans >= kPushdownSampleScans &&
+        pushed_balance_.load(std::memory_order_relaxed) > 0)
       pushing_.store(false, std::memory_order_relaxed);
   }
 
@@ -499,7 +500,8 @@ class State final : public ScanState {
   std::vector<std::string> pushed_names_;
   std::vector<std::size_t> pushed_columns_, pushed_output_positions_;
   std::atomic<bool> pushing_{false};
-  std::atomic<uint64_t> pushed_rows_{0}, pushed_passed_{0}, pushed_granules_{0};
+  std::atomic<int64_t> pushed_balance_{0};
+  std::atomic<uint64_t> pushed_scans_{0};
   std::vector<std::unique_ptr<Context>> contexts_;
   std::atomic<std::size_t> next_granule_{0};
 };
