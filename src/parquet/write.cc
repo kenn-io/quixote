@@ -910,7 +910,11 @@ class Writer final : public QuerySink {
       file_->Write(chunk->bytes.view());
       if (chunk->group_rows) if (auto* op = ProfileScope::Current())
         op->owner.Span("ParquetWrite.RowGroup", op->op.id, chunk->group_start, op->owner.Now(), 0, chunk->group_rows, 0);
-      if (chunk->final) { file_->Finish(); written_ = true; }
+      if (chunk->final) {
+        if (cancelled_ || query.IsTerminal()) throw EngineError(ErrorCode::Cancelled, "Parquet write cancelled");
+        file_->Finish();
+        written_ = true;
+      }
       chunk.reset();
       {
         std::lock_guard lock(mutex_);

@@ -13,8 +13,10 @@ from runtime_factory import make_runtime
 import _quixote_test as support
 
 
+@pytest.mark.parametrize("operation", ["collect", pytest.param("sink", marks=pytest.mark.skipif(
+    not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires the optional Parquet component"))])
 @pytest.mark.parametrize("settlement", ["batch", "eof", "error"])
-def test_cancel_background_python_producer(settlement):
+def test_cancel_background_python_producer(tmp_path, operation, settlement):
     entered, settle, released = threading.Event(), threading.Event(), threading.Event()
     errors = []
 
@@ -35,13 +37,16 @@ def test_cancel_background_python_producer(settlement):
         with qe.Session(runtime) as session, qe.Session(runtime) as other:
             query = session.from_arrow(Producer())
 
-            def collect():
+            def run():
                 try:
-                    query.collect()
+                    if operation == "sink":
+                        query.sink_parquet(tmp_path / "cancelled.parquet")
+                    else:
+                        query.collect()
                 except BaseException as error:
                     errors.append(error)
 
-            worker = threading.Thread(target=collect)
+            worker = threading.Thread(target=run)
             worker.start()
             try:
                 assert entered.wait(5)
@@ -53,6 +58,7 @@ def test_cancel_background_python_producer(settlement):
             assert len(errors) == 1 and isinstance(errors[0], qe.CancelledError)
             assert released.is_set()
             assert runtime.stats()["active_reserved_bytes"] == 0
+            assert not list(tmp_path.iterdir())
             assert pa.table(other.from_arrow(pa.record_batch({"x": [7]})).collect()).to_pydict() == {"x": [7]}
 
 

@@ -9,6 +9,7 @@ from runtime_factory import make_runtime
 import _quixote_test as support
 
 settle, released, ready_sent = threading.Event(), threading.Event(), threading.Event()
+empty = pa.record_batch({"x": pa.array([], pa.int64())})
 
 
 def interrupted(signum, frame):
@@ -18,7 +19,9 @@ def interrupted(signum, frame):
 
 def pull():
     if ready_sent.is_set():
-        return None
+        # Stay open until cancellation unwinds; returning EOF here lets
+        # sink_parquet finish and publish if settlement beats Wait()'s Close().
+        return empty
     ready_sent.set()
     print("READY", flush=True)
     assert settle.wait(30)
