@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace quixote::detail {
+
+struct CgroupPaths {
+  std::optional<std::string> v2;
+  std::optional<std::string> v1_cpu;
+  std::optional<std::string> v1_memory;
+};
+
+struct CgroupMount {
+  std::string root;
+  std::string mount_point;
+};
+
+struct CgroupMounts {
+  std::vector<CgroupMount> v2;
+  std::vector<CgroupMount> v1_cpu;
+  std::vector<CgroupMount> v1_memory;
+};
+
+struct ResolvedCgroupTarget {
+  std::string mount_point;
+  std::string relative_path;
+};
+
+// Pure parsers and resolvers kept internal and exposed to unit tests.
+CgroupPaths ParseProcSelfCgroup(std::string_view content);
+CgroupMounts ParseProcSelfMountinfo(std::string_view content);
+std::optional<std::string> TranslateCgroupPath(std::string_view mount_root, std::string_view cgroup_path);
+std::vector<ResolvedCgroupTarget> ResolveCgroupMounts(const std::vector<CgroupMount>& mounts,
+                                                      std::string_view cgroup_path);
+std::optional<std::size_t> ReadCgroupCpuLimit(const CgroupPaths& paths, const CgroupMounts& mounts,
+                                              bool have_mountinfo);
+std::optional<uint64_t> ReadCgroupMemoryLimit(const CgroupPaths& paths, const CgroupMounts& mounts,
+                                              bool have_mountinfo, uint64_t host_bytes);
+std::optional<std::size_t> ParseCgroupV2CpuMax(std::string_view content);
+std::optional<std::size_t> ParseCgroupV1CpuQuota(std::string_view quota_text, std::string_view period_text);
+std::optional<uint64_t> ParseCgroupMemoryMax(std::string_view content, uint64_t host_bytes);
+
+}  // namespace quixote::detail

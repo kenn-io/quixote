@@ -7,11 +7,21 @@
 #include <cstring>
 #include <limits>
 #include <utility>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 
 #include "quixote/error.h"
 
 namespace quixote::detail {
 namespace {
+
+#ifndef _WIN32
+std::atomic<uint64_t> g_fork_epoch{0};
+void OnForkChild() noexcept {
+  g_fork_epoch.fetch_add(1, std::memory_order_relaxed);
+}
+#endif
 
 uint64_t Add(uint64_t a, uint64_t b) {
   if (b > std::numeric_limits<uint64_t>::max() - a) {
@@ -63,6 +73,16 @@ void ExportLocked(BudgetState& state, uint64_t bytes) {
 
 }  // namespace
 
+uint64_t CurrentForkEpoch() noexcept {
+#ifndef _WIN32
+  static const bool registered = (pthread_atfork(nullptr, nullptr, OnForkChild), true);
+  (void)registered;
+  return g_fork_epoch.load(std::memory_order_relaxed);
+#else
+  return 0;
+#endif
+}
+
 MemoryStats MemoryLedger::stats() const {
   std::lock_guard lock(mutex);
   auto result = counters;
@@ -101,6 +121,7 @@ void MemoryLedger::ReleaseSpill(uint64_t bytes, ProfileSlot* op) noexcept {
 }
 
 void MemoryLedger::NotifyRelease() noexcept {
+  if (IsForkedChildChecked()) return;
   if (auto listener = observer.lock()) listener->MemoryChanged();
 }
 
@@ -126,7 +147,7 @@ void MetadataCharge::Resize(uint64_t bytes) {
 }
 
 ProfileLease::~ProfileLease() {
-  if (!ledger_ || !bytes_) return;
+  if (!ledger_ || !bytes_ || ledger_->IsForkedChild()) return;
   {
     std::lock_guard lock(ledger_->mutex);
     if (working_) ReleaseLocked(*working_, bytes_, false);
@@ -229,7 +250,9 @@ bool BudgetState::Claim(uint64_t bytes, bool optional, uint64_t& usage) {
     if (bytes > free) {
       if (optional) return false;
       if (bytes - free > limit - reservation)
-        throw EngineError(ErrorCode::ResourceLimit, "query working memory limit exceeded");
+        throw EngineError(ErrorCode::ResourceLimit,
+                          "query working memory limit exceeded (limit=" + std::to_string(limit) +
+                          " bytes; pass a larger memory_limit or use stream())");
       throw EngineError(ErrorCode::Internal, "prepared plan exceeded its working memory bound");
     }
     remaining.fetch_sub(bytes, std::memory_order_acq_rel);
@@ -310,6 +333,7 @@ bool QueryBudget::RestrictRemaining(uint64_t additional_bytes) {
 }
 
 void QueryBudget::Close() noexcept {
+  if (state_->ledger->IsForkedChild()) return;
   std::lock_guard lock(state_->ledger->mutex);
   if (state_->active) {
     state_->ledger->counters.active_reserved_bytes -= state_->reservation;
@@ -362,6 +386,7 @@ void* BudgetResource::do_allocate(std::size_t bytes, std::size_t alignment) {
 
 void BudgetResource::do_deallocate(void* ptr, std::size_t bytes, std::size_t alignment) {
   upstream_->deallocate(ptr, bytes, alignment);
+  if (state_->ledger->IsForkedChild()) return;
   bool notify;
   {
     std::lock_guard lock(mutex_);
@@ -418,6 +443,7 @@ class Allocation {
   }
   ~Allocation() {
     if (upstream_ && data) upstream_->deallocate(data, size, alignment_);
+    if (ledger_->IsForkedChild()) return;
     if (state_ && !exported_) state_->ReleaseWorking(size);
     else {
       std::lock_guard lock(ledger_->mutex);

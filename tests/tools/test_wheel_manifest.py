@@ -136,8 +136,10 @@ def wheel_junit(platform):
             '<skipped message="os.replace cannot replace a file another handle has open on Windows"/></testcase>'
             '<testcase classname="test_parquet" name="test_multi_file_descriptor_lifetime">'
             '<skipped message="requires a file descriptor directory"/></testcase>'
+            '<testcase classname="test_ergonomics" name="test_fork_after_default_session_runs_cleanly_in_child">'
+            '<skipped message="requires POSIX fork"/></testcase>'
         )
-        skipped += 2
+        skipped += 3
         for contexts in (1, 4):
             for cancel_first in (False, True):
                 for operation in ("collect", "next", "sink"):
@@ -220,7 +222,7 @@ def candidates(tmp_path, request):
             else "windows" if platform.startswith("win_")
             else "linux"
         )
-        skipped_count = {"linux": 7, "darwin": 10, "windows": 24}[platform_os]
+        skipped_count = {"linux": 7, "darwin": 10, "windows": 25}[platform_os]
         for minor in range(11, 15):
             abi = f"cp3{minor}"
             payload = f"native fixture {platform} {abi}".encode()

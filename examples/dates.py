@@ -10,12 +10,9 @@ data = pa.record_batch({
     "value": [99, 5, 8, 100, 2, 7],
 })
 
-with qe.Runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
-    query = session.from_arrow(data).filter(qe.col("day") >= dt.date(1994, 1, 1))
-    query = query.filter(qe.col("day") < dt.date(1995, 1, 1))
-    result = query.group_by("day").agg(qe.col("value").sum().alias("total")).collect()
-
-table = pa.table(result).sort_by("day")
+query = qe.from_arrow(data).filter(qe.col("day") >= dt.date(1994, 1, 1))
+query = query.filter(qe.col("day") < dt.date(1995, 1, 1))
+table = query.group_by("day").agg(qe.col("value").sum().alias("total")).sort("day").to_arrow()
 assert table.to_pydict() == {
     "day": [dt.date(1994, 1, 1), dt.date(1994, 12, 31)], "total": [7, 8]}
 print(table)

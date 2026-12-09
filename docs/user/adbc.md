@@ -46,9 +46,12 @@ load Python, Arrow C++ or Parquet libraries.
 `quixote.adbc.driver_path()` returns the driver library for other driver managers;
 its entry point is `AdbcDriverInit`.
 
-Pass settings with `connect(db_kwargs={...})`: `quixote.cpu_threads`,
-`quixote.io_threads`, `quixote.memory_limit` and `quixote.query_memory_limit`
-(byte counts and thread counts as strings).
+By default an ADBC database sizes its runtime to the host (and container cgroup
+limits on Linux): available CPU cores for `quixote.cpu_threads`,
+`min(cpu_threads, 8)` for `quixote.io_threads`, 80% of available RAM for
+`quixote.memory_limit`, and a quarter of that for `quixote.query_memory_limit`.
+Pass overrides with `connect(db_kwargs={...})` as strings, and read the resolved
+values back with `AdbcDatabaseGetOption` or `AdbcDatabaseGetOptionInt`.
 
 ## Other ADBC tools
 

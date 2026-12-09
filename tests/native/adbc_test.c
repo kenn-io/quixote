@@ -1015,8 +1015,63 @@ static void SharedDatabaseCatalog(struct AdbcDatabase* db) {
   OK(driver.ConnectionRelease(&other, &ok_error));
 }
 
+static void DatabaseOptionsAndHostDefaults(void) {
+  struct AdbcDatabase db = {0};
+  OK(driver.DatabaseNew(&db, &ok_error));
+  OK(driver.DatabaseInit(&db, &ok_error));
+
+  int64_t cpu = 0, io = 0, mem = 0, qmem = 0;
+  OK(driver.DatabaseGetOptionInt(&db, "quixote.cpu_threads", &cpu, &ok_error));
+  OK(driver.DatabaseGetOptionInt(&db, "quixote.io_threads", &io, &ok_error));
+  OK(driver.DatabaseGetOptionInt(&db, "quixote.memory_limit", &mem, &ok_error));
+  OK(driver.DatabaseGetOptionInt(&db, "quixote.query_memory_limit", &qmem, &ok_error));
+  CHECK(cpu >= 1);
+  CHECK(io == (cpu > 8 ? 8 : cpu));
+  CHECK(mem > 0);
+  CHECK(qmem == (mem >= 4 ? mem / 4 : 1));
+
+  char buf[64] = {0};
+  size_t len = sizeof(buf);
+  OK(driver.DatabaseGetOption(&db, "quixote.cpu_threads", buf, &len, &ok_error));
+  CHECK(len == strlen(buf) + 1);
+  CHECK(strtoll(buf, NULL, 10) == cpu);
+
+  /* Buffer-size query: length 0 returns required bytes including NUL. */
+  size_t needed = 0;
+  OK(driver.DatabaseGetOption(&db, "quixote.memory_limit", NULL, &needed, &ok_error));
+  CHECK(needed > 1);
+
+  struct AdbcError error = ADBC_ERROR_INIT;
+  CHECK(driver.DatabaseGetOptionInt(&db, "quixote.unknown", &cpu, &error) == ADBC_STATUS_NOT_FOUND);
+  error.release(&error);
+  OK(driver.DatabaseRelease(&db, &ok_error));
+
+  /* Explicit cpu_threads / memory_limit derive io_threads and query_memory_limit. */
+  struct AdbcDatabase custom = {0};
+  OK(driver.DatabaseNew(&custom, &ok_error));
+  OK(driver.DatabaseSetOption(&custom, "quixote.cpu_threads", "2", &ok_error));
+  OK(driver.DatabaseSetOption(&custom, "quixote.memory_limit", "67108864", &ok_error));
+  OK(driver.DatabaseInit(&custom, &ok_error));
+  OK(driver.DatabaseGetOptionInt(&custom, "quixote.cpu_threads", &cpu, &ok_error));
+  OK(driver.DatabaseGetOptionInt(&custom, "quixote.io_threads", &io, &ok_error));
+  OK(driver.DatabaseGetOptionInt(&custom, "quixote.memory_limit", &mem, &ok_error));
+  OK(driver.DatabaseGetOptionInt(&custom, "quixote.query_memory_limit", &qmem, &ok_error));
+  CHECK(cpu == 2 && io == 2 && mem == 67108864 && qmem == 16777216);
+  OK(driver.DatabaseRelease(&custom, &ok_error));
+
+  struct AdbcDatabase wide = {0};
+  OK(driver.DatabaseNew(&wide, &ok_error));
+  OK(driver.DatabaseSetOption(&wide, "quixote.cpu_threads", "12", &ok_error));
+  OK(driver.DatabaseInit(&wide, &ok_error));
+  OK(driver.DatabaseGetOptionInt(&wide, "quixote.cpu_threads", &cpu, &ok_error));
+  OK(driver.DatabaseGetOptionInt(&wide, "quixote.io_threads", &io, &ok_error));
+  CHECK(cpu == 12 && io == 8);
+  OK(driver.DatabaseRelease(&wide, &ok_error));
+}
+
 int main(void) {
   VersionNegotiation();
+  DatabaseOptionsAndHostDefaults();
   /* Driver managers pass the whole URI when the scheme selects the driver. */
   {
     const char* accepted[] = {"quixote://", "quixote:", "quixote://:memory:", ":memory:", ""};

@@ -13,21 +13,19 @@ def run():
         "customer_id": pa.array([1, 1, 2, 3, 3, 3], type=pa.int64()),
         "amount": pa.array([120, 75, 30, 200, 15, 60], type=pa.int64()),
     })
-    with qe.Runtime(cpu_threads=2, io_threads=1, memory_limit="64 MiB") as runtime:
-        with qe.Session(runtime, query_memory_limit="16 MiB") as session:
-            # No two customers share an id. Quixote trusts this and does not check it.
-            session.register("customer", customer, primary_key=["id"])
-            session.register("orders", orders)
-            query = session.sql("""
-                SELECT id, name, city, sum(amount) AS total
-                FROM customer JOIN orders ON id = customer_id
-                GROUP BY id, name, city
-                ORDER BY id
-            """)
-            # The plan groups the orders by their customer alone, then looks each customer up once.
-            plan = query.explain()
-            result = query.collect()
-    return pa.table(result), plan
+    with qe.Session() as session:
+        # No two customers share an id. Quixote trusts this and does not check it.
+        session.register("customer", customer, primary_key=["id"])
+        session.register("orders", orders)
+        query = session.sql("""
+            SELECT id, name, city, sum(amount) AS total
+            FROM customer JOIN orders ON id = customer_id
+            GROUP BY id, name, city
+            ORDER BY id
+        """)
+        # The plan groups the orders by their customer alone, then looks each customer up once.
+        plan = query.explain()
+        return query.to_arrow(), plan
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ import quixote as qe
 
 def test_operator_counts_and_exports():
     key = 'out"\\\n\x00\x1f'
-    with qe.Runtime(cpu_threads=2) as rt, qe.Session(rt) as session:
+    with qe.Runtime(cpu_threads=2, io_threads=1) as rt, qe.Session(rt) as session:
         q = session.from_arrow(pa.record_batch({"k": [1, 1, 2, 3], "v": [1, 3, 4, 5]}))
         other = session.from_arrow(pa.record_batch({"k": [1, 2]}))
         query = q.filter(qe.col("v") > 1).join(other, on="k").group_by("k").agg(
@@ -177,7 +177,7 @@ if os.environ.get("QUIXOTE_TEST_PARQUET"):
         build_keys = [high, *range(11, 8 * 8191, 8), 0, None]
         if duplicate:
             build_keys.append(0)
-        with qe.Runtime(cpu_threads=2) as rt, qe.Session(rt) as session:
+        with qe.Runtime(cpu_threads=2, io_threads=1) as rt, qe.Session(rt) as session:
             build = session.from_arrow(pa.table({"id": build_keys}))
             joined = session.scan_parquet(path).join(build, left_on="k", right_on="id")
             result = joined.select(qe.col("payload").alias("v")).collect(profile=True)

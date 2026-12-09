@@ -103,6 +103,8 @@ WINDOWS_SKIPS = MACOS_SKIPS | {
      "os.replace cannot replace a file another handle has open on Windows"),
     ("test_parquet", "test_multi_file_descriptor_lifetime",
      "requires a file descriptor directory"),
+    ("test_ergonomics", "test_fork_after_default_session_runs_cleanly_in_child",
+     "requires POSIX fork"),
     *(
         ("test_cancellation",
          f"test_sigint_while_python_producer_needs_gil[{contexts}-{cancel_first}-{operation}]",

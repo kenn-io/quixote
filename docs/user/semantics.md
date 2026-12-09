@@ -287,9 +287,21 @@ Closing a runtime drains its sessions and executors. Close is idempotent.
 Each query has a working memory budget. It covers execution state, temporary
 buffers and results that have not been handed to the caller.
 
+In Python and ADBC, an omitted `Runtime` `memory_limit` defaults to 80% of
+available host or container cgroup memory (`R`), and an omitted `Session`
+`query_memory_limit` defaults to `R // 4` (`Q`). Keeping `Q` at a quarter of
+`R` leaves admission headroom for a nested `collect()` while a `stream()` is
+open. In C++, `RuntimeOptions{}` keeps explicit defaults (`1` CPU thread, `1`
+I/O thread, `512 MiB` memory), and `RuntimeOptions::HostDefaults()`,
+`DefaultIoThreads()` and `DefaultQueryMemoryLimit()` compute the same host-sized
+defaults on request.
+
 - `collect()` keeps the whole result inside this budget until completion.
 - `stream()` hands over one batch at a time. Once delivered, a batch belongs to
   the caller. Keeping earlier batches does not block the next pull.
+- `to_arrow()` and `to_polars()` transfer buffers without copying, so Arrow
+  tables and Polars DataFrames backed by Quixote results still count toward
+  `held_bytes` until you release them.
 - A slice keeps its entire backing allocation alive; two views of the same
   allocation count it once.
 

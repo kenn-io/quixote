@@ -10,6 +10,9 @@
 #include <stdexcept>
 #include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 namespace quixote::detail {
 namespace {
@@ -55,13 +58,15 @@ struct alignas(64) TaskQueue {
 
 class ThreadPool final : public Executor {
  public:
-  explicit ThreadPool(std::size_t count) : locals_(count) {
+  explicit ThreadPool(std::size_t count)
+      : locals_(count), workers_(std::make_unique<std::vector<std::thread>>()),
+        park_(std::make_unique<ParkState>()) {
     if (count == 0) throw std::invalid_argument("pool capacity must be positive");
     injection_.slots.resize(count);
     for (auto& queue : locals_) queue.slots.resize(std::min<std::size_t>(4, count));
-    workers_.reserve(count);
+    workers_->reserve(count);
     try {
-      for (std::size_t i = 0; i < count; ++i) workers_.emplace_back([this, i] { Run(i); });
+      for (std::size_t i = 0; i < count; ++i) workers_->emplace_back([this, i] { Run(i); });
     } catch (...) {
       Close();
       throw;
@@ -83,8 +88,8 @@ class ThreadPool final : public Executor {
     // without locking queues under park_mutex_. Signed accounting handles an
     // active worker stealing the task before this increment runs.
     if (available_.fetch_add(1, std::memory_order_seq_cst) >= 0 && parked_.load(std::memory_order_seq_cst)) {
-      std::lock_guard lock(park_mutex_);
-      ready_.notify_one();
+      std::lock_guard lock(park_->mutex);
+      park_->ready.notify_one();
     }
     return true;
   }
@@ -93,7 +98,7 @@ class ThreadPool final : public Executor {
     return sizeof(*this) + injection_.slots.capacity() * sizeof(Task) +
            locals_.capacity() * sizeof(TaskQueue) +
            locals_.size() * locals_.front().slots.capacity() * sizeof(Task) +
-           workers_.capacity() * sizeof(workers_[0]);
+           (workers_ ? workers_->capacity() * sizeof(std::thread) : 0);
   }
   bool CanContinueInPlace(std::size_t runtime_queued = 0) const noexcept override {
     return (queued_.load(std::memory_order_acquire) & ~closed_bit) <= runtime_queued;
@@ -104,14 +109,24 @@ class ThreadPool final : public Executor {
     for (auto n = outstanding_.load(); n; n = outstanding_.load()) outstanding_.wait(n);
   }
   void Close() override {
+#ifndef _WIN32
+    // A forked child does not inherit the parent's worker threads; abandon
+    // their handles and condition variable instead of joining or blocking in
+    // pthread_cond_destroy on dead parent waiters.
+    if (getpid() != owner_pid_) {
+      (void)workers_.release();
+      (void)park_.release();
+      return;
+    }
+#endif
     if (IsWorker()) throw std::logic_error("a pool worker cannot close itself");
     std::call_once(close_, [&] {
       {
-        std::lock_guard lock(park_mutex_);
+        std::lock_guard lock(park_->mutex);
         queued_.fetch_or(closed_bit);
-        ready_.notify_all();
+        park_->ready.notify_all();
       }
-      for (auto& worker : workers_) worker.join();
+      for (auto& worker : *workers_) worker.join();
     });
   }
  private:
@@ -181,9 +196,9 @@ class ThreadPool final : public Executor {
         Take(schedule, task);
       }
       if (!task) {
-        std::unique_lock lock(park_mutex_);
+        std::unique_lock lock(park_->mutex);
         ++parked_;
-        ready_.wait(lock, [&] {
+        park_->ready.wait(lock, [&] {
           return available_.load(std::memory_order_seq_cst) > 0 ||
                  (queued_.load(std::memory_order_seq_cst) & closed_bit) != 0;
         });
@@ -211,12 +226,18 @@ class ThreadPool final : public Executor {
   static thread_local std::size_t worker_index_;
   std::vector<TaskQueue> locals_;
   TaskQueue injection_;
-  std::vector<std::thread> workers_;
+  std::unique_ptr<std::vector<std::thread>> workers_;
+#ifndef _WIN32
+  pid_t owner_pid_ = getpid();
+#endif
+  struct ParkState {
+    std::mutex mutex;
+    std::condition_variable ready;
+  };
   alignas(64) std::atomic<std::size_t> queued_{0}, outstanding_{0};
   alignas(64) std::atomic<int64_t> available_{0};
   alignas(64) std::atomic<std::size_t> parked_{0};
-  std::mutex park_mutex_;
-  std::condition_variable ready_;
+  std::unique_ptr<ParkState> park_;
   std::once_flag close_;
 };
 thread_local ThreadPool* ThreadPool::current_ = nullptr;

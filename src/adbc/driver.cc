@@ -167,11 +167,29 @@ constexpr std::string_view kQueryMemoryLimit = "quixote.query_memory_limit";
 
 struct DatabaseState {
   std::mutex mutex;
-  RuntimeOptions runtime_options{1, 1, 1ull << 30};
-  uint64_t query_memory_limit = 512ull << 20;
+  std::optional<std::size_t> cpu_threads;
+  std::optional<std::size_t> io_threads;
+  std::optional<uint64_t> memory_limit;
+  std::optional<uint64_t> query_memory_limit;
+  RuntimeOptions resolved_options{};
+  uint64_t resolved_query_memory_limit = 0;
   std::shared_ptr<Runtime> runtime;
   std::shared_ptr<detail::DatabaseCatalog> catalog;
   std::atomic<int64_t> connections{0};
+
+  std::pair<RuntimeOptions, uint64_t> EffectiveOptionsLocked() const {
+    if (runtime) return {resolved_options, resolved_query_memory_limit};
+    auto options = RuntimeOptions::HostDefaults();
+    if (cpu_threads) {
+      options.cpu_threads = *cpu_threads;
+      if (!io_threads) options.io_threads = RuntimeOptions::DefaultIoThreads(options.cpu_threads);
+    }
+    if (io_threads) options.io_threads = *io_threads;
+    if (memory_limit) options.memory_limit = *memory_limit;
+    const uint64_t query_limit =
+        query_memory_limit ? *query_memory_limit : RuntimeOptions::DefaultQueryMemoryLimit(options.memory_limit);
+    return {options, query_limit};
+  }
 };
 
 struct ConnectionState {
@@ -1178,11 +1196,11 @@ AdbcStatusCode QxDatabaseSetOption(AdbcDatabase* database, const char* key, cons
              "Quixote databases are in memory; use quixote://, quixote://:memory: or :memory:, got: " +
                  std::string(v));
     } else if (k == kCpuThreads) {
-      db->runtime_options.cpu_threads = *ParseCount(k, v);
+      db->cpu_threads = *ParseCount(k, v);
     } else if (k == kIoThreads) {
-      db->runtime_options.io_threads = *ParseCount(k, v);
+      db->io_threads = *ParseCount(k, v);
     } else if (k == kMemoryLimit) {
-      db->runtime_options.memory_limit = *ParseCount(k, v);
+      db->memory_limit = *ParseCount(k, v);
     } else {
       db->query_memory_limit = *ParseCount(k, v);
     }
@@ -1194,7 +1212,10 @@ AdbcStatusCode QxDatabaseInit(AdbcDatabase* database, AdbcError* error) {
     auto* db = Get<DatabaseState>(database ? database->private_data : nullptr, "database");
     std::lock_guard lock(db->mutex);
     if (db->runtime) Fail(ADBC_STATUS_INVALID_STATE, "database is already initialized");
-    db->runtime = Runtime::Make(db->runtime_options);
+    auto [options, query_limit] = db->EffectiveOptionsLocked();
+    db->resolved_options = options;
+    db->resolved_query_memory_limit = query_limit;
+    db->runtime = Runtime::Make(options);
     db->catalog = std::make_shared<detail::DatabaseCatalog>();
   });
 }
@@ -1265,7 +1286,7 @@ AdbcStatusCode QxConnectionInit(AdbcConnection* connection, AdbcDatabase* databa
       if (!db->runtime) Fail(ADBC_STATUS_INVALID_STATE, "database is not initialized");
       runtime = db->runtime;
       catalog = db->catalog;
-      limit = db->query_memory_limit;
+      limit = db->resolved_query_memory_limit;
     }
     conn->session = detail::CatalogAccess::NewSession(runtime, limit, catalog);
     conn->query_memory_limit = limit;
@@ -1693,14 +1714,38 @@ AdbcStatusCode OptionNotFound(Handle* handle, const char* key, AdbcError* error)
   });
 }
 
-AdbcStatusCode QxDatabaseGetOption(AdbcDatabase* d, const char* key, char*, size_t*, AdbcError* e) {
-  return OptionNotFound(d, key, e);
+uint64_t DatabaseNumericOption(DatabaseState& db, std::string_view key) {
+  std::lock_guard lock(db.mutex);
+  auto [options, query_limit] = db.EffectiveOptionsLocked();
+  if (key == kCpuThreads) return options.cpu_threads;
+  if (key == kIoThreads) return options.io_threads;
+  if (key == kMemoryLimit) return options.memory_limit;
+  if (key == kQueryMemoryLimit) return query_limit;
+  Fail(ADBC_STATUS_NOT_FOUND, "unknown option: " + std::string(key));
+}
+
+AdbcStatusCode QxDatabaseGetOption(AdbcDatabase* d, const char* key, char* value, size_t* length, AdbcError* e) {
+  return Guard(e, [&] {
+    auto* db = Get<DatabaseState>(d ? d->private_data : nullptr, "database");
+    if (!key || !length) Fail(ADBC_STATUS_INVALID_ARGUMENT, "option key and length must not be null");
+    const std::string text = std::to_string(DatabaseNumericOption(*db, key));
+    const size_t needed = text.size() + 1;
+    if (value && *length >= needed) std::memcpy(value, text.c_str(), needed);
+    *length = needed;
+  });
 }
 AdbcStatusCode QxDatabaseGetOptionBytes(AdbcDatabase* d, const char* key, uint8_t*, size_t*, AdbcError* e) {
   return OptionNotFound(d, key, e);
 }
-AdbcStatusCode QxDatabaseGetOptionInt(AdbcDatabase* d, const char* key, int64_t*, AdbcError* e) {
-  return OptionNotFound(d, key, e);
+AdbcStatusCode QxDatabaseGetOptionInt(AdbcDatabase* d, const char* key, int64_t* value, AdbcError* e) {
+  return Guard(e, [&] {
+    auto* db = Get<DatabaseState>(d ? d->private_data : nullptr, "database");
+    if (!key || !value) Fail(ADBC_STATUS_INVALID_ARGUMENT, "option key and value must not be null");
+    const uint64_t raw = DatabaseNumericOption(*db, key);
+    if (raw > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+      Fail(ADBC_STATUS_INVALID_STATE, std::string(key) + " exceeds int64");
+    *value = static_cast<int64_t>(raw);
+  });
 }
 AdbcStatusCode QxDatabaseGetOptionDouble(AdbcDatabase* d, const char* key, double*, AdbcError* e) {
   return OptionNotFound(d, key, e);

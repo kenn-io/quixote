@@ -1,7 +1,8 @@
 # SQL
 
-`session.sql(statement)` turns one SQL query into the same lazy `Query` the
-Python API builds. Nothing is read until you call `collect()` or `stream()`.
+`qe.sql(statement)` (or `session.sql(statement)` on an explicit `Session`) turns
+one SQL query into the same lazy `Query` the Python API builds. Nothing is read
+until you call `collect()`, `to_arrow()`, `to_polars()` or `stream()`.
 
 ## Register tables and run a query
 
@@ -11,12 +12,14 @@ Run `examples/sql.py` to register an Arrow table, create a view and group it.
 --8<-- "examples/sql.py"
 ```
 
-`session.register(name, source)` accepts a `Query`, a `Result`, a `Batch`, an
-Arrow table or stream (anything with `__arrow_c_stream__` or `__arrow_c_array__`),
-or a Parquet file, directory, glob pattern or list of them. Arrow streams are read once when
-you register them, so the name can be queried many times. Registering a name
-again replaces it. `session.unregister(name)` removes it and `session.tables()`
-lists the names. Pass `primary_key=[...]` to
+`qe.register(name, source)` and `session.register(name, source)` accept a
+`Query`, a `Result`, a `Batch`, an Arrow table or stream (anything with
+`__arrow_c_stream__` or `__arrow_c_array__`), or a Parquet file, directory,
+glob pattern or list of them. Arrow streams are read once when you register
+them, so the name can be queried many times. Registering a name again replaces
+it. `unregister(name)` removes it and `tables()` lists the names. Use
+`with qe.Session() as session:` when you want an isolated catalog without
+creating a separate runtime. Pass `primary_key=[...]` to
 [declare the table's key](#declare-a-primary-key).
 
 To use a source for one statement only, pass `tables={"name": source}` to

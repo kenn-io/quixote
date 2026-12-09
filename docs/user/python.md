@@ -8,11 +8,12 @@ to filter a nullable Arrow column, compute a total and stream the selected value
 ```
 
 The filter keeps 1, 2 and 3. Adding 10 gives 11, 12 and 13, for a total of 36.
-The example reads the result after the session and runtime close.
 
-To write queries in SQL instead of chaining Python methods, use `session.sql()`
-and `session.execute()` (see [SQL](sql.md)), or connect through
-[ADBC](adbc.md).
+Top-level helpers (`qe.from_arrow`, `qe.scan_parquet`, `qe.scan_vortex`,
+`qe.sql`, `qe.execute`, `qe.register`, `qe.unregister`, `qe.tables`) run on a
+lazily created default session and runtime that use all available CPU cores.
+To write queries in SQL instead of chaining Python methods, see [SQL](sql.md),
+or connect through [ADBC](adbc.md).
 
 ## Group and sort
 
@@ -44,9 +45,9 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
 
 ## Build and run a query
 
-- Use `session.from_arrow()` with an Arrow C Array or C Stream producer. A
-  PyArrow RecordBatch can run repeatedly. Import a PyArrow Table again for a
-  separate execution because it supplies a single-use stream.
+- Use `qe.from_arrow()` (or `session.from_arrow()`) with an Arrow C Array or C
+  Stream producer. A PyArrow RecordBatch can run repeatedly. Import a PyArrow
+  Table again for a separate execution because it supplies a single-use stream.
 - Pass names or expressions to `select()`. Use `qe.col("amount")` to refer to a
   column and `.alias("name")` to name an output.
 - Build typed literals with `qe.lit()` or typed helpers. `qe.lit()` maps Python
@@ -71,17 +72,45 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
 - Use `qe.null_if(qe.col("amount"), 0)` to treat zero as missing. Use
   `qe.col("amount") % 10` to compute a remainder.
 - Combine parenthesized comparisons with `&`, `|` and `~`.
-- Read `query.schema` or call `query.explain()` to inspect a plan before
-  execution. Call `collect()` or `stream()` to read results. Use
-  `sink_parquet(path)` or `write_parquet(path)` to write them to a file.
-- Read a collected result with `pa.table(result)` or `polars.from_arrow(result)`.
-  To read incrementally, use `with query.stream() as stream:` and pass each
-  batch to `pa.record_batch(batch)`. The context manager closes the stream
-  even if you stop early.
+- Read `query.schema` (and `query.schema.names`) or call `query.explain()` to
+  inspect a plan before execution. Call `collect()`, `to_arrow()`, `to_polars()`
+  or `stream()` to read results. Use `sink_parquet(path)` or
+  `write_parquet(path)` to write them to a file.
+- Convert a collected `Result` with `result.to_arrow()` or `result.to_polars()`
+  (or pass it directly to `pa.table(result)` or `polars.DataFrame(result)`).
+  Neither PyArrow nor Polars is required unless you call those helpers.
+  To read incrementally, use `with query.stream() as stream:` and call
+  `batch.to_arrow()` (or `pa.record_batch(batch)`). The context manager closes
+  the stream even if you stop early.
 
-Pass `memory_limit` to `collect()` or `stream()` to override the session's query
-budget. Byte limits accept integers or strings such as `"64 MiB"`. Set
-`max_contexts=1` to run with one execution context.
+Pass `memory_limit` to `collect()`, `to_arrow()`, `to_polars()` or `stream()`
+to override the session's query budget. Byte limits accept integers or strings
+such as `"64 MiB"`. Set `max_contexts=1` to run with one execution context.
+
+## Runtimes, sessions and limits
+
+Importing `quixote` does not start any worker threads. The first top-level call
+or `qe.Session()` creates one shared default `Runtime` sized to your machine
+(and container cgroup limits on Linux):
+
+- `cpu_threads`: available process CPUs
+- `io_threads`: `min(cpu_threads, 8)`
+- `memory_limit`: 80% of available RAM
+- default `Session` `query_memory_limit`: `runtime.memory_limit // 4`
+
+Set `QUIXOTE_CPU_THREADS`, `QUIXOTE_IO_THREADS`, `QUIXOTE_MEMORY_LIMIT` or
+`QUIXOTE_QUERY_MEMORY_LIMIT` before the first call to override those defaults.
+Use `with qe.Session() as session:` when you want an isolated SQL catalog that
+still shares the default runtime's thread pools and memory limit. Use
+`qe.default_runtime()`, `qe.default_session()`, `qe.set_default_session()` and
+`qe.close_default_session()` to inspect, swap or reset the default session.
+
+For resource-bounded or multi-tenant embedding, create an explicit `Runtime`
+and `Session`. Results remain readable after both close:
+
+```python
+--8<-- "examples/in_memory.py"
+```
 
 Read `runtime.stats()` after collection to see how much memory the query used.
 `peak_working_bytes`, `peak_reserved_bytes` and `peak_held_bytes` give the

@@ -10,13 +10,12 @@ sales = pa.record_batch({
     "quoted": [15.75, 18.00],
 })
 
-with qe.Runtime() as runtime, qe.Session(runtime) as session:
-    amount = qe.coalesce(qe.col("paid"), qe.col("quoted"))
-    query = session.from_arrow(sales).select(
-        qe.col("sold").date_trunc("day").alias("day"),
-        amount.abs().round(1).alias("amount"),
-    )
-    page = pa.table(query.sort("amount", descending=True).limit(1, offset=1).collect())
+amount = qe.coalesce(qe.col("paid"), qe.col("quoted"))
+query = qe.from_arrow(sales).select(
+    qe.col("sold").date_trunc("day").alias("day"),
+    amount.abs().round(1).alias("amount"),
+)
+page = query.sort("amount", descending=True).limit(1, offset=1).to_arrow()
 
 assert page.to_pydict() == {"day": [datetime(2025, 1, 4)], "amount": [12.3]}
 print(page)

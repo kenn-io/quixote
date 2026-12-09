@@ -12,10 +12,10 @@ memory with `union_all`, and write the combined rows to Parquet.
 --8<-- "examples/parquet_roundtrip.py"
 ```
 
-`session.scan_parquet(path, columns=["x", "y"])` reads the footer and exposes
-those fields in that order. Include fields used by filters as well as outputs.
-Omit `columns` to select every field. Use `columns=[]` to count rows without
-reading value columns.
+`qe.scan_parquet(path, columns=["x", "y"])` (or `session.scan_parquet(...)`)
+reads the footer and exposes those fields in that order. Include fields used by
+filters as well as outputs. Omit `columns` to select every field. Use
+`columns=[]` to count rows without reading value columns.
 
 Pass a single file, a directory of `.parquet` files, a glob pattern (`*`, `?`,
 `[...]`, `**`), or a nonempty iterable of them to scan several files in order.

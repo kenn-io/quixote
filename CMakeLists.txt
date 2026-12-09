@@ -80,7 +80,7 @@ if(QUIXOTE_TASK_TRACE)
   target_compile_definitions(quixote_thread_pool PUBLIC $<BUILD_INTERFACE:QUIXOTE_TASK_TRACE=1>)
 endif()
 
-add_library(quixote_core STATIC src/error.cc src/memory.cc src/batch.cc src/nested.cc src/decimal.cc src/runtime.cc
+add_library(quixote_core STATIC src/error.cc src/memory.cc src/batch.cc src/nested.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
   src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/join.cc src/join_lookup.cc src/runtime_filter.cc src/swiss_table.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc
   src/kernels_ext.cc src/expr_ops.cc src/regex_engine.cc src/string_ops.cc src/grouping.cc src/group_hash.cc

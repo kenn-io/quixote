@@ -32,6 +32,13 @@ struct RuntimeOptions {
   uint64_t memory_limit = 512 * 1024 * 1024;
   std::filesystem::path spill_directory{};
   uint64_t max_spill_bytes = 0;
+
+  // Host-aware defaults: all available process CPUs (respecting affinity and
+  // cgroup limits), min(cpu_threads, 8) I/O threads, and 80% of physical/cgroup
+  // memory (falling back to 512 MiB if host memory cannot be detected).
+  QUIXOTE_EXPORT static RuntimeOptions HostDefaults();
+  QUIXOTE_EXPORT static std::size_t DefaultIoThreads(std::size_t cpu_threads) noexcept;
+  QUIXOTE_EXPORT static uint64_t DefaultQueryMemoryLimit(uint64_t runtime_memory_limit) noexcept;
 };
 
 class QUIXOTE_EXPORT Runtime {
@@ -42,6 +49,9 @@ class QUIXOTE_EXPORT Runtime {
   Runtime& operator=(const Runtime&) = delete;
   void Close();
   MemoryStats stats() const;
+  std::size_t cpu_threads() const noexcept;
+  std::size_t io_threads() const noexcept;
+  uint64_t memory_limit() const noexcept;
  private:
   friend class Session;
   friend struct detail::RuntimeAccess;
@@ -59,6 +69,7 @@ class QUIXOTE_EXPORT Session {
   Session& operator=(const Session&) = delete;
   void Cancel() noexcept;
   void Close();
+  uint64_t query_memory_limit() const noexcept;
   Query FromTable(Table table) const;
   Query FromSource(std::shared_ptr<BatchSource> source) const;
   void RegisterTable(std::string name, Table table);

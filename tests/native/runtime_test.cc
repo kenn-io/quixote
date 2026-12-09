@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include <atomic>
 #include <array>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <iostream>
 #include <latch>
@@ -11,6 +13,7 @@
 #include "check.h"
 #include "runtime_factory.h"
 #include "controlled_source.h"
+#include "host_defaults.h"
 #include "runtime.h"
 #include "profile.h"
 #include "quixote/error.h"
@@ -1181,8 +1184,141 @@ void CompletedQueryReleasesMetadataBeforeWaitReturns() {
   CHECK(runtime->stats().metadata_logical_bytes == runtime_baseline);
 }
 
+void HostDefaultsAndCgroupParsing() {
+  // Explicit C++ RuntimeOptions{} defaults stay unchanged for existing SDK callers.
+  const RuntimeOptions legacy{};
+  CHECK(legacy.cpu_threads == 1);
+  CHECK(legacy.io_threads == 1);
+  CHECK(legacy.memory_limit == 512 * MiB);
+
+  CHECK(RuntimeOptions::DefaultIoThreads(0) == 1);
+  CHECK(RuntimeOptions::DefaultIoThreads(1) == 1);
+  CHECK(RuntimeOptions::DefaultIoThreads(2) == 2);
+  CHECK(RuntimeOptions::DefaultIoThreads(8) == 8);
+  CHECK(RuntimeOptions::DefaultIoThreads(64) == 8);
+
+  CHECK(RuntimeOptions::DefaultQueryMemoryLimit(0) == 1);
+  CHECK(RuntimeOptions::DefaultQueryMemoryLimit(3) == 1);
+  CHECK(RuntimeOptions::DefaultQueryMemoryLimit(4) == 1);
+  CHECK(RuntimeOptions::DefaultQueryMemoryLimit(512 * MiB) == 128 * MiB);
+
+  const auto host = RuntimeOptions::HostDefaults();
+  CHECK(host.cpu_threads >= 1);
+  CHECK(host.io_threads == RuntimeOptions::DefaultIoThreads(host.cpu_threads));
+  CHECK(host.memory_limit > 0);
+  auto runtime = MakeTestRuntime(host);
+  CHECK(runtime->cpu_threads() == host.cpu_threads);
+  CHECK(runtime->io_threads() == host.io_threads);
+  CHECK(runtime->memory_limit() == host.memory_limit);
+  const auto q_limit = RuntimeOptions::DefaultQueryMemoryLimit(runtime->memory_limit());
+  Session session(runtime, q_limit);
+  CHECK(session.query_memory_limit() == q_limit);
+
+  const auto v2_paths = ParseProcSelfCgroup("0::/kubepods.slice/pod123\n");
+  CHECK(v2_paths.v2.has_value() && *v2_paths.v2 == "/kubepods.slice/pod123");
+  CHECK(!v2_paths.v1_cpu.has_value() && !v2_paths.v1_memory.has_value());
+
+  const auto v1_paths = ParseProcSelfCgroup(
+      "8:cpu,cpuacct:/docker/container1\n"
+      "5:memory:/docker/container1\n"
+      "0::/\n");
+  CHECK(v1_paths.v2.has_value() && *v1_paths.v2 == "/");
+  CHECK(v1_paths.v1_cpu.has_value() && *v1_paths.v1_cpu == "/docker/container1");
+  CHECK(v1_paths.v1_memory.has_value() && *v1_paths.v1_memory == "/docker/container1");
+
+  CHECK(!ParseCgroupV2CpuMax("max 100000\n").has_value());
+  CHECK(ParseCgroupV2CpuMax("200000 100000\n") == std::optional<std::size_t>{2});
+  CHECK(ParseCgroupV2CpuMax("50000 100000\n") == std::optional<std::size_t>{1});
+  CHECK(ParseCgroupV2CpuMax("250000 100000\n") == std::optional<std::size_t>{3});
+  CHECK(!ParseCgroupV2CpuMax("bad input").has_value());
+
+  CHECK(!ParseCgroupV1CpuQuota("-1\n", "100000\n").has_value());
+  CHECK(!ParseCgroupV1CpuQuota("0\n", "100000\n").has_value());
+  CHECK(ParseCgroupV1CpuQuota("400000\n", "100000\n") == std::optional<std::size_t>{4});
+  CHECK(ParseCgroupV1CpuQuota("150000\n", "100000\n") == std::optional<std::size_t>{2});
+
+  constexpr uint64_t host_16g = 16ULL * 1024 * 1024 * 1024;
+  CHECK(!ParseCgroupMemoryMax("max\n", host_16g).has_value());
+  CHECK(!ParseCgroupMemoryMax("0\n", host_16g).has_value());
+  CHECK(!ParseCgroupMemoryMax("9223372036854771712\n", host_16g).has_value());
+  CHECK(ParseCgroupMemoryMax("1073741824\n", host_16g) == std::optional<uint64_t>{1024ULL * MiB});
+
+  const auto mounts = ParseProcSelfMountinfo(
+      "29 24 0:26 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n"
+      "35 24 0:31 / /sys/fs/cgroup/cpu,cpuacct rw,nosuid shared:10 - cgroup cgroup rw,cpu,cpuacct\n"
+      "36 24 0:32 /docker/container1 /mnt/cpu\\040bound rw,nosuid - cgroup cgroup rw,cpu,cpuacct\n"
+      "37 24 0:33 /docker/other /mnt/other rw,nosuid - cgroup cgroup rw,cpu\n"
+      "38 24 0:34 /docker/container1 /sys/fs/cgroup/memory rw,nosuid - cgroup cgroup rw,memory\n");
+  CHECK(mounts.v2.size() == 1 && mounts.v2[0].mount_point == "/sys/fs/cgroup");
+  CHECK(mounts.v1_cpu.size() == 3);
+  CHECK(mounts.v1_cpu[0].mount_point == "/sys/fs/cgroup/cpu,cpuacct");
+  CHECK(mounts.v1_cpu[1].mount_point == "/mnt/cpu bound");
+  CHECK(mounts.v1_memory.size() == 1 && mounts.v1_memory[0].root == "/docker/container1");
+
+  CHECK(TranslateCgroupPath("/", "/kubepods/pod1") == std::optional<std::string>{"/kubepods/pod1"});
+  CHECK(TranslateCgroupPath("/docker/container1", "/docker/container1") == std::optional<std::string>{"/"});
+  CHECK(TranslateCgroupPath("/docker/container1", "/docker/container1/sub") == std::optional<std::string>{"/sub"});
+  CHECK(!TranslateCgroupPath("/docker/other", "/docker/container1").has_value());
+
+  // Overlapping mounts return every matching mount (and exclude unrelated mounts).
+  const auto cpu_targets = ResolveCgroupMounts(mounts.v1_cpu, "/docker/container1/worker");
+  CHECK(cpu_targets.size() == 2);
+  CHECK(cpu_targets[0].mount_point == "/sys/fs/cgroup/cpu,cpuacct");
+  CHECK(cpu_targets[0].relative_path == "/docker/container1/worker");
+  CHECK(cpu_targets[1].mount_point == "/mnt/cpu bound");
+  CHECK(cpu_targets[1].relative_path == "/worker");
+
+  // Combined cpu,cpuacct mount without a /sys/fs/cgroup/cpu alias resolves cleanly.
+  const std::vector<CgroupMount> combined_only = {{"/", "/sys/fs/cgroup/cpu,cpuacct"}};
+  const auto combined_targets = ResolveCgroupMounts(combined_only, "/docker/abc");
+  CHECK(combined_targets.size() == 1);
+  CHECK(combined_targets[0].mount_point == "/sys/fs/cgroup/cpu,cpuacct");
+  CHECK(combined_targets[0].relative_path == "/docker/abc");
+
+  // Virtualized cgroup namespace reporting "/" still resolves to the container mount.
+  const auto ns_targets = ResolveCgroupMounts(mounts.v1_memory, "/");
+  CHECK(ns_targets.size() == 1);
+  CHECK(ns_targets[0].mount_point == "/sys/fs/cgroup/memory");
+  CHECK(ns_targets[0].relative_path == "/");
+
+  // Overlapping mounts: parent limit visible via full root mount must apply even
+  // when a deeper bind mount has no limit at the leaf.
+  const auto tmp_root = std::filesystem::temp_directory_path() /
+      ("quixote_cgroup_test_" + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id())));
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_root, ec);
+  auto write_text = [](const std::filesystem::path& path, std::string_view body) {
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream out(path);
+    out << body;
+  };
+  const auto full_cpu = tmp_root / "full_cpu";
+  const auto bind_cpu = tmp_root / "bind_cpu";
+  const auto full_mem = tmp_root / "full_mem";
+  const auto bind_mem = tmp_root / "bind_mem";
+  write_text(full_cpu / "docker/cpu.cfs_quota_us", "200000\n");
+  write_text(full_cpu / "docker/cpu.cfs_period_us", "100000\n");
+  write_text(full_cpu / "docker/c1/worker/cpu.cfs_quota_us", "-1\n");
+  write_text(full_cpu / "docker/c1/worker/cpu.cfs_period_us", "100000\n");
+  write_text(bind_cpu / "worker/cpu.cfs_quota_us", "-1\n");
+  write_text(bind_cpu / "worker/cpu.cfs_period_us", "100000\n");
+  write_text(full_mem / "docker/memory.limit_in_bytes", "1073741824\n");
+  write_text(bind_mem / "worker/memory.limit_in_bytes", "9223372036854771712\n");
+
+  CgroupPaths test_paths;
+  test_paths.v1_cpu = "/docker/c1/worker";
+  test_paths.v1_memory = "/docker/c1/worker";
+  CgroupMounts test_mounts;
+  test_mounts.v1_cpu = {{"/docker/c1", bind_cpu.string()}, {"/", full_cpu.string()}};
+  test_mounts.v1_memory = {{"/docker/c1", bind_mem.string()}, {"/", full_mem.string()}};
+  CHECK(ReadCgroupCpuLimit(test_paths, test_mounts, true) == std::optional<std::size_t>{2});
+  CHECK(ReadCgroupMemoryLimit(test_paths, test_mounts, true, host_16g) == std::optional<uint64_t>{1024ULL * MiB});
+  std::filesystem::remove_all(tmp_root, ec);
+}
+
 int main() {
   try {
+    HostDefaultsAndCgroupParsing();
     InitialGrantSafety();
 #ifdef QUIXOTE_TEST_TBB
     ReadyQueryReturnsTheSharedTbbWorker();

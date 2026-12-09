@@ -161,10 +161,12 @@ prunes columns top-down, scopes correlated subqueries, and pushes `BETWEEN` and
 grouped aggregates, window functions, set operations, sorting, and bounded
 top-K. Inner loops dispatch to AVX2 on x86-64 and NEON on Arm.
 
-**Stays inside a memory budget.** Each query gets a memory limit. Sorts, Grace
-hash joins, grouped aggregates, and set operations spill temporary runs to disk
-when working memory fills up. Pass `profile=True` for per-operator time, rows,
-and memory, or export timelines to Perfetto and OTLP.
+**Stays inside a memory budget.** By default Python and ADBC use available CPU
+cores and 80% of available memory, with a quarter of that per query, and you
+can set explicit bounds on any runtime, session, or query. Sorts, Grace hash
+joins, grouped aggregates, and set operations spill temporary runs to disk when
+working memory fills up. Pass `profile=True` for per-operator time, rows, and
+memory, or export timelines to Perfetto and OTLP.
 
 ## Status
 

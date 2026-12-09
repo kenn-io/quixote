@@ -10,6 +10,9 @@
 #include <list>
 #include <string>
 #include <utility>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include "batch.h"
 #include "executor.h"
@@ -58,8 +61,19 @@ struct RuntimeState : MemoryObserver {
         cpu(std::move(cpu_executor)), io(MakeThreadPool(options.io_threads)),
         metadata(ledger, sizeof(RuntimeState) + cpu->metadata_bytes() + io->metadata_bytes()) {}
 
+  bool IsForkedChild() const noexcept {
+#ifndef _WIN32
+    return getpid() != owner_pid;
+#else
+    return false;
+#endif
+  }
+
   void CheckExternal() const {
-    if (cpu->IsWorker() || io->IsWorker()) {
+    if (IsForkedChild()) {
+      throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
+    }
+    if ((cpu && cpu->IsWorker()) || (io && io->IsWorker())) {
       throw EngineError(ErrorCode::Invalid, "blocking waits and close require an external thread");
     }
   }
@@ -505,7 +519,10 @@ struct RuntimeState : MemoryObserver {
     return next;
   }
 
-  void MemoryChanged() noexcept override { Pump(); }
+  void MemoryChanged() noexcept override {
+    if (IsForkedChild()) return;
+    Pump();
+  }
 
   std::shared_ptr<QueryState> NextCleanupLocked(bool& call_hook) noexcept {
     if (!stopping_queries) return {};
@@ -617,6 +634,7 @@ struct RuntimeState : MemoryObserver {
   }
 
   void Pump() noexcept {
+    if (IsForkedChild()) return;
     for (;;) {
       std::shared_ptr<QueryState> cleanup;
       bool call_hook = false;
@@ -641,6 +659,10 @@ struct RuntimeState : MemoryObserver {
   }
 
   void CloseSession(const std::shared_ptr<SessionState>& session) {
+    if (IsForkedChild()) {
+      if (session) session->closed = true;
+      return;
+    }
     CheckExternal();
     CancelSession(session, true);
     std::unique_lock lock(mutex);
@@ -651,6 +673,15 @@ struct RuntimeState : MemoryObserver {
   }
 
   void Close() {
+    if (IsForkedChild()) {
+      closed = true;
+      if (ledger) ledger->observer.reset();
+      // Inherited executors can hold condition variables with parked parent
+      // waiters whose destruction blocks in pthread_cond_destroy after fork.
+      (void)cpu.release();
+      (void)io.release();
+      return;
+    }
     CheckExternal();
     {
       std::lock_guard lock(mutex);
@@ -667,6 +698,9 @@ struct RuntimeState : MemoryObserver {
   }
 
   RuntimeOptions options;
+#ifndef _WIN32
+  pid_t owner_pid = getpid();
+#endif
   std::shared_ptr<MemoryLedger> ledger;
   std::unique_ptr<Executor> cpu, io;
   MetadataCharge metadata;
@@ -784,7 +818,10 @@ bool QueryState::HasOutstandingIO(std::size_t index) const {
   return word.load(std::memory_order_acquire) & (uint64_t{1} << (index % 64));
 }
 
+bool QueryState::IsForkedChild() const noexcept { return runtime_->IsForkedChild(); }
+
 void QueryState::Cancel() noexcept {
+  if (IsForkedChild()) return;
   {
     std::lock_guard lock(runtime_->mutex);
     runtime_->CancelLocked(*this);
@@ -793,6 +830,7 @@ void QueryState::Cancel() noexcept {
 }
 
 void QueryState::Fail(std::exception_ptr error) noexcept {
+  if (IsForkedChild()) return;
   {
     std::lock_guard lock(runtime_->mutex);
     if (error) runtime_->FailLocked(*this, std::move(error));
@@ -801,6 +839,7 @@ void QueryState::Fail(std::exception_ptr error) noexcept {
 }
 
 void QueryState::FinishOutput() noexcept {
+  if (IsForkedChild()) return;
   {
     std::lock_guard lock(runtime_->mutex);
     if (phase_ == Phase::Active) runtime_->StopLocked(*this);
@@ -907,6 +946,9 @@ std::shared_ptr<QueryState> RuntimeAccess::Start(const SessionBinding& binding, 
                                            std::move(invoke), std::move(cancel_hook), contexts, serial_start);
   query->profiler = std::move(profiler);
   {
+    if (runtime->IsForkedChild()) {
+      throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
+    }
     std::lock_guard lock(runtime->mutex);
     if (runtime->closed || binding.session->closed) {
       throw EngineError(ErrorCode::Invalid, "runtime or session is closed");
@@ -939,11 +981,17 @@ std::shared_ptr<Runtime> Runtime::Make(RuntimeOptions options) {
 }
 void Runtime::Close() { state_->Close(); }
 MemoryStats Runtime::stats() const { return state_->ledger->stats(); }
+std::size_t Runtime::cpu_threads() const noexcept { return state_->options.cpu_threads; }
+std::size_t Runtime::io_threads() const noexcept { return state_->options.io_threads; }
+uint64_t Runtime::memory_limit() const noexcept { return state_->options.memory_limit; }
 
 Session::Session(std::shared_ptr<Runtime> runtime, uint64_t query_memory_limit)
     : runtime_(std::move(runtime)) {
   if (!runtime_ || query_memory_limit == 0) {
     throw EngineError(ErrorCode::Invalid, "session needs a runtime and positive query budget");
+  }
+  if (runtime_->state_->IsForkedChild()) {
+    throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
   }
   const auto id = runtime_->state_->next_session_id.fetch_add(1, std::memory_order_relaxed);
   auto state = std::make_shared<detail::SessionState>(id, runtime_->state_->ledger, query_memory_limit);
@@ -954,13 +1002,21 @@ Session::Session(std::shared_ptr<Runtime> runtime, uint64_t query_memory_limit)
 Session::Session(std::shared_ptr<Runtime> runtime, std::shared_ptr<detail::SessionState> state)
     : runtime_(std::move(runtime)), state_(std::move(state)) {}
 Session::~Session() { Close(); }
-void Session::Cancel() noexcept { runtime_->state_->CancelSession(state_, false); }
+void Session::Cancel() noexcept {
+  if (runtime_ && runtime_->state_->IsForkedChild()) return;
+  runtime_->state_->CancelSession(state_, false);
+}
 void Session::Close() {
+  if (runtime_ && runtime_->state_->IsForkedChild()) {
+    if (state_) state_->closed = true;
+    return;
+  }
   if (runtime_) runtime_->state_->CheckExternal();
   // Release session-bound queries first: they hold this SessionState alive.
   if (state_ && state_->catalog) state_->catalog->Close();
   runtime_->state_->CloseSession(state_);
 }
+uint64_t Session::query_memory_limit() const noexcept { return state_->limit; }
 
 void Session::RegisterTable(std::string name, Table table) {
   state_->catalog->Register(false, std::move(name), detail::TableCatalogEntry{std::move(table)});
@@ -1030,6 +1086,8 @@ std::shared_ptr<SessionState> CatalogAccess::NewSessionState(const std::shared_p
                                                             std::shared_ptr<DatabaseCatalog> shared_database) {
   if (!runtime || query_memory_limit == 0)
     throw EngineError(ErrorCode::Invalid, "session needs a runtime and positive query budget");
+  if (runtime->state_->IsForkedChild())
+    throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
   const auto id = runtime->state_->next_session_id.fetch_add(1, std::memory_order_relaxed);
   auto state = std::make_shared<SessionState>(id, runtime->state_->ledger, query_memory_limit, std::move(shared_database));
   std::lock_guard lock(runtime->state_->mutex);

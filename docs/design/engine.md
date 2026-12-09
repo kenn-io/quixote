@@ -348,7 +348,16 @@ Sessions share a caller-supplied runtime; creating a session does not create a
 pool or arena. Closing a session cancels and drains its queries without closing
 other sessions. Closing the runtime drains all of them. Separate explicitly
 created runtimes have independent limits and no cross-runtime fairness guarantee;
-their configured capacities can add. There is no hidden process-wide singleton.
+their configured capacities can add. The C++ core has no hidden process-wide
+singleton and keeps explicit `RuntimeOptions{}` defaults (`1` CPU thread, `1`
+I/O thread, `512 MiB` memory), with `RuntimeOptions::HostDefaults()`,
+`DefaultIoThreads()` and `DefaultQueryMemoryLimit()` available as opt-in
+helpers. On top of those explicit primitives, the Python package exposes a
+lazily initialized process-default `Runtime` (using `HostDefaults()` and
+optional `QUIXOTE_*` environment overrides) and process-default `Session`,
+cleaned up on interpreter exit and reset in forked children. Calling
+`qe.Session()` without a runtime attaches a fresh isolated catalog to that
+shared default runtime rather than spawning another thread pool.
 
 Between admission and execution, define only nonblocking task submission,
 capacity reporting and external-thread drain. A submission is either rejected
@@ -657,7 +666,22 @@ operator surface and documented semantics, rather than promise drop-in behavior.
 ([Lazy API](https://docs.pola.rs/user-guide/concepts/lazy-api/),
 [expressions](https://docs.pola.rs/user-guide/concepts/expressions-and-contexts/).)
 
-Illustrative first query using the Quixote working package name:
+Illustrative first query using the Quixote package:
+
+```python
+import quixote as qe
+
+query = (
+    qe.scan_parquet("input.parquet")
+    .filter(qe.col("x") < 512)
+    .select((qe.col("x") + qe.col("y")).sum().alias("total"))
+)
+print(query.explain())
+table = query.to_arrow()
+```
+
+For resource-bounded or multi-tenant embedding, construct an explicit `Runtime`
+and `Session`:
 
 ```python
 import quixote as qe
@@ -670,13 +694,18 @@ with qe.Runtime(cpu_threads=8, io_threads=2,
             .filter(qe.col("x") < 512)
             .select((qe.col("x") + qe.col("y")).sum().alias("total"))
         )
-        print(query.explain())
         result = query.collect(memory_limit="64 MiB")
 ```
 
-`Session` holds a shared reference to the supplied runtime and declares a default
-query budget; `collect(memory_limit=...)` and `stream(memory_limit=...)` override
-it per execution. Multiple sessions can share that runtime.
+`Runtime()` defaults omitted capacities from `RuntimeOptions::HostDefaults()`
+(available process/cgroup CPUs, `clamp(cpu_threads, 1, 8)` I/O threads, and 80%
+of host or cgroup memory). `Session(runtime=None, *, query_memory_limit=None)`
+holds a shared reference to the supplied runtime (or the lazily created default
+runtime when omitted) and declares a default query budget of
+`runtime.memory_limit // 4` when omitted, matching the 4:1 ratio that keeps a
+nested `collect()` admissible alongside an open `stream()`.
+`collect(memory_limit=...)` and `stream(memory_limit=...)` override it per
+execution. Multiple sessions can share one runtime.
 For streams, these limits bound working capacity and admission; caller-retained
 batches may exceed them. `collect()` must fit its whole output within its budget.
 Expressions build a logical plan; the native binder checks types and produces the
@@ -687,16 +716,22 @@ literals, comparison, arithmetic, filtering, projection, sum/count and `explain(
 executing data work. Grouped aggregation and Parquet output follow as separate
 complete query paths.
 
-Provide `session.from_arrow(obj)`, `query.stream()` and `query.collect()`.
+Provide `session.from_arrow(obj)`, `query.stream()`, `query.collect()`, and
+top-level convenience functions (`qe.sql`, `qe.execute`, `qe.register`,
+`qe.unregister`, `qe.tables`, `qe.from_arrow`, `qe.scan_parquet`,
+`qe.scan_vortex`) backed by the lazy default session.
 An imported stream is consumed once; reusable in-memory inputs retain their
 owners. Streaming output is iterable and supports explicit close and context
 management, with one consuming cursor. Streams and collected results expose
 `__arrow_c_stream__`; individual batches can expose `__arrow_c_array__`.
 Collected results own their buffers. This uses the documented
 [Arrow PyCapsule protocol](https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html),
-so PyArrow need not be a core runtime dependency. Optional `to_arrow()` convenience
-can return official objects. Verify actual PyArrow and Polars interchange in the
-selected supported versions before advertising it.
+so PyArrow and Polars need not be core runtime dependencies. `Result.to_arrow()`,
+`Result.to_polars()`, `Batch.to_arrow()`, `Query.to_arrow()` and
+`Query.to_polars()` import the target library on demand (checking the import
+before executing on `Query` and delegating through `collect()` so signal
+handling and `ResourceLimitError` semantics stay intact). Verify actual PyArrow
+and Polars interchange in the selected supported versions before advertising it.
 
 Keep Python-facing producer calls and lifetime release in an adapter with an
 explicit GIL policy; arbitrary imported callbacks must not be treated as native,

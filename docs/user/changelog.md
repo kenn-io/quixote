@@ -10,6 +10,32 @@ published to PyPI.
 
 ## Unreleased
 
+- Python queries no longer require setting up a `Runtime` and `Session` first.
+  Top-level helpers (`qe.sql`, `qe.execute`, `qe.register`, `qe.unregister`,
+  `qe.tables`, `qe.from_arrow`, `qe.scan_parquet`, `qe.scan_vortex`) use a
+  lazily created default session on a shared default runtime, and `qe.Session()`
+  without arguments creates an isolated catalog on that same default runtime.
+  Importing `quixote` still starts no threads, and `atexit` and POSIX `fork`
+  hooks clean up the default runtime automatically. Use `qe.default_runtime()`,
+  `qe.default_session()`, `qe.set_default_session()` and
+  `qe.close_default_session()` to inspect or replace the defaults, or set
+  `QUIXOTE_CPU_THREADS`, `QUIXOTE_IO_THREADS`, `QUIXOTE_MEMORY_LIMIT` and
+  `QUIXOTE_QUERY_MEMORY_LIMIT` before the first call.
+- `qe.Runtime()` and the ADBC driver now default to host-sized capacities rather
+  than 1 CPU thread and 512 MiB: all available process/cgroup CPUs,
+  `clamp(cpu_threads, 1, 8)` I/O threads, and 80% of host/cgroup RAM, with
+  `Session` and ADBC query budgets defaulting to one quarter of the runtime
+  memory limit. Read the resolved settings from `Runtime.cpu_threads`,
+  `Runtime.io_threads`, `Runtime.memory_limit`, `Session.runtime`,
+  `Session.query_memory_limit`, and ADBC `AdbcDatabaseGetOption` /
+  `AdbcDatabaseGetOptionInt`. In C++, `RuntimeOptions{}` keeps its explicit
+  defaults, and `RuntimeOptions::HostDefaults()`, `DefaultIoThreads()` and
+  `DefaultQueryMemoryLimit()` provide the same host sizing.
+- Added zero-dependency `.to_arrow()` and `.to_polars()` helpers on `Query` and
+  `Result`, `.to_arrow()` on `Batch`, `Schema.names`, readable `repr()` output
+  on `Runtime`, `Session`, `Query`, `Result` and `Batch`, and clearer working
+  memory limit errors that show the budget and suggest raising `memory_limit`
+  or using `stream()`.
 - One `COUNT(DISTINCT x)` beside `count`, `sum`, `min` or `max` no longer
   sorts the whole input on one thread. `SELECT count(*), count(DISTINCT
   o_custkey) FROM orders` over 15 million rows takes about 18 ms where it took

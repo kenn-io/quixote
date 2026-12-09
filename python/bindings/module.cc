@@ -334,6 +334,31 @@ void Close(PyStream& stream) {
   WithoutGil unlock;
   stream.value->Close(); stream.value.reset(); stream.session.reset();
 }
+nb::module_ ImportOptional(const char* module_name, const char* method_name) {
+  try {
+    return nb::module_::import_(module_name);
+  } catch (nb::python_error& err) {
+    if (err.matches(PyExc_ModuleNotFoundError)) {
+      const std::string msg = std::string(method_name) + "() requires the optional '" + module_name + "' package";
+      PyErr_SetString(PyExc_ImportError, msg.c_str());
+      throw nb::python_error();
+    }
+    throw;
+  }
+}
+std::string FormatSchemaSummary(const Schema& schema) {
+  std::string out = "[";
+  constexpr std::size_t kMaxFields = 8;
+  const std::size_t shown = std::min(schema.fields.size(), kMaxFields);
+  for (std::size_t i = 0; i < shown; ++i) {
+    if (i) out += ", ";
+    out += schema.fields[i].name + ": " + schema.fields[i].type.ToString();
+  }
+  if (schema.fields.size() > kMaxFields) {
+    out += ", ... (" + std::to_string(schema.fields.size()) + " total)";
+  }
+  return out + "]";
+}
 // Keep translator payloads in interpreter-owned state, so deleting a module
 // reference cannot invalidate a translator registered with nanobind.
 void RegisterErrors(nb::module_& module) {
@@ -372,10 +397,16 @@ void RegisterErrors(nb::module_& module) {
 void Bind(nb::module_& module) {
   RegisterErrors(module);
   BindTypes(module);
-  nb::class_<PyRuntime>(module, "Runtime", "Shared CPU/I/O workers and admission budget. Close explicitly or use a with block.\n\nThread counts are positive integers. memory_limit accepts integer bytes or a\nKiB/MiB/GiB string. Caller-held output can exceed this admission limit.")
+  nb::class_<PyRuntime>(module, "Runtime", "Shared CPU/I/O workers and admission budget. Close explicitly or use a with block.\n\nDefaults use all available process CPUs (affinity and cgroup aware), min(cpu_threads, 8)\nI/O threads, and 80% of physical/cgroup memory. Thread counts are positive integers.\nmemory_limit accepts integer bytes or a KiB/MiB/GiB string. Caller-held output can exceed\nthis admission limit.")
     .def("__init__", [](PyRuntime* self, nb::handle cpu, nb::handle io, nb::handle memory,
                         const std::string& executor, nb::handle directory, nb::handle max_spill) {
-      auto options = RuntimeOptions{Threads(cpu), Threads(io), Bytes(memory)};
+      auto options = RuntimeOptions::HostDefaults();
+      if (!cpu.is_none()) {
+        options.cpu_threads = Threads(cpu);
+        if (io.is_none()) options.io_threads = RuntimeOptions::DefaultIoThreads(options.cpu_threads);
+      }
+      if (!io.is_none()) options.io_threads = Threads(io);
+      if (!memory.is_none()) options.memory_limit = Bytes(memory);
       if (!directory.is_none()) options.spill_directory = detail::PathFromText(FilePath(directory));
       options.max_spill_bytes = Bytes(max_spill, "max_spill_bytes", true);
       WithoutGil unlock;
@@ -387,8 +418,14 @@ void Bind(nb::module_& module) {
         throw EngineError(ErrorCode::NotImplemented, "Quixote was built without the TBB executor");
 #endif
       } else throw EngineError(ErrorCode::Invalid, "unknown CPU executor: " + executor);
-    }, nb::kw_only(), "cpu_threads"_a = 1, "io_threads"_a = 1, "memory_limit"_a = "512 MiB",
+    }, nb::kw_only(), "cpu_threads"_a = nb::none(), "io_threads"_a = nb::none(), "memory_limit"_a = nb::none(),
        "cpu_executor"_a = "thread_pool", "spill_directory"_a = nb::none(), "max_spill_bytes"_a = 0)
+    .def_prop_ro("cpu_threads", [](const PyRuntime& self) { return self.value->cpu_threads(); },
+                 "Configured CPU worker thread count.")
+    .def_prop_ro("io_threads", [](const PyRuntime& self) { return self.value->io_threads(); },
+                 "Configured I/O worker thread count.")
+    .def_prop_ro("memory_limit", [](const PyRuntime& self) { return self.value->memory_limit(); },
+                 "Configured admission memory limit in bytes.")
     .def("close", [](PyRuntime& self) { WithoutGil unlock; self.value->Close(); })
     .def("stats", [](const PyRuntime& self) {
       auto stats = self.value->stats(); nb::dict out;
@@ -405,12 +442,30 @@ void Bind(nb::module_& module) {
       out["total_spilled_bytes"] = stats.total_spilled_bytes;
       return out;
     }, "Current byte counts and lifetime peaks for reserved, working and caller-held memory.")
+    .def("__repr__", [](const PyRuntime& self) {
+      return "Runtime(cpu_threads=" + std::to_string(self.value->cpu_threads()) +
+             ", io_threads=" + std::to_string(self.value->io_threads()) +
+             ", memory_limit=" + std::to_string(self.value->memory_limit()) + ")";
+    })
     .def("__enter__", [](PyRuntime& self) -> PyRuntime& { return self; }, nb::rv_policy::reference_internal)
     .def("__exit__", [](PyRuntime& self, nb::handle, nb::handle, nb::handle) { WithoutGil unlock; self.value->Close(); }, nb::arg().none(), nb::arg().none(), nb::arg().none());
-  nb::class_<PySession>(module, "Session", "Build queries on an explicit Runtime. query_memory_limit is the per-query default.\n\nClose cancels and drains this session's work. Retained results stay usable.")
-    .def("__init__", [](PySession* self, PyRuntime& runtime, nb::handle memory) {
-      const auto limit = Bytes(memory);
-      auto session = std::shared_ptr<Session>(new Session(runtime.value, limit), [](Session* session) {
+  nb::class_<PySession>(module, "Session", "Build queries and manage a SQL catalog on a Runtime.\n\nOmit runtime to attach to the shared default Runtime. query_memory_limit defaults to\n1/4 of runtime.memory_limit. Close cancels and drains this session's work without closing\nthe runtime; retained results stay usable.")
+    .def("__init__", [](PySession* self, nb::handle runtime, nb::handle memory) {
+      nb::object default_rt;
+      PyRuntime* rt = nullptr;
+      if (runtime.is_none()) {
+        default_rt = nb::module_::import_("quixote").attr("default_runtime")();
+        rt = nb::cast<PyRuntime*>(default_rt);
+      } else if (nb::isinstance<PyRuntime>(runtime)) {
+        rt = nb::cast<PyRuntime*>(runtime);
+      } else {
+        throw nb::type_error("runtime must be a Runtime or None");
+      }
+      const auto limit = memory.is_none()
+          ? RuntimeOptions::DefaultQueryMemoryLimit(rt->value->memory_limit())
+          : Bytes(memory, "query_memory_limit");
+      auto runtime_ref = rt->value;
+      auto session = std::shared_ptr<Session>(new Session(runtime_ref, limit), [](Session* session) {
         WithoutGil unlock; delete session;
       });
 #ifdef QUIXOTE_WITH_PARQUET
@@ -419,8 +474,15 @@ void Bind(nb::module_& module) {
 #ifdef QUIXOTE_WITH_VORTEX
       EnableVortexSql(*session);
 #endif
-      new (self) PySession{std::move(session)};
-    }, "runtime"_a, nb::kw_only(), "query_memory_limit"_a = "128 MiB")
+      new (self) PySession{std::move(session), std::move(runtime_ref)};
+    }, "runtime"_a = nb::none(), nb::kw_only(), "query_memory_limit"_a = nb::none())
+    .def_prop_ro("runtime", [](const PySession& self) { return PyRuntime{self.runtime}; },
+                 "The Runtime backing this session.")
+    .def_prop_ro("query_memory_limit", [](const PySession& self) { return self.value->query_memory_limit(); },
+                 "Default per-query working memory limit in bytes.")
+    .def("__repr__", [](const PySession& self) {
+      return "Session(query_memory_limit=" + std::to_string(self.value->query_memory_limit()) + ")";
+    })
     .def("from_arrow", FromArrow, "input"_a,
          "Import an Arrow PyCapsule array/stream producer without requiring PyArrow.\nArray inputs can execute repeatedly; imported streams admit one execution.\nQuixote Result/Batch inputs reuse their immutable owners.")
     .def("scan_parquet", [](PySession& self, nb::handle path,
@@ -828,6 +890,29 @@ void Bind(nb::module_& module) {
       return Wait(collection, [&] { return collection.Finish(); });
     }, nb::kw_only(), "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(), "profile"_a = false,
        "Execute and retain a Result. Complete output must fit the query working budget.\nmemory_limit overrides the session default; max_contexts is a positive CPU-context cap.\nUse stream() when the output would not fit. Python waits are interruptible.")
+    .def("to_arrow", [](const PyQuery& self, nb::handle memory, nb::handle contexts, bool profile) {
+      auto pyarrow = ImportOptional("pyarrow", "to_arrow");
+      CheckSignals(); const auto options = Options(memory, contexts, profile);
+      auto collection = [&] { WithoutGil unlock; return detail::QueryAccess::StartCollect(*self.value, options); }();
+      auto table = Wait(collection, [&] { return collection.Finish(); });
+      return pyarrow.attr("table")(nb::cast(std::move(table)));
+    }, nb::kw_only(), "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(), "profile"_a = false,
+       "Execute and return a PyArrow Table (zero-copy via Arrow C Stream). Requires pyarrow.\n"
+       "Uses the same working budget and Ctrl-C handling as collect(). Retained buffers count\n"
+       "toward runtime held_bytes until released.")
+    .def("to_polars", [](const PyQuery& self, nb::handle memory, nb::handle contexts, bool profile) {
+      auto polars = ImportOptional("polars", "to_polars");
+      CheckSignals(); const auto options = Options(memory, contexts, profile);
+      auto collection = [&] { WithoutGil unlock; return detail::QueryAccess::StartCollect(*self.value, options); }();
+      auto table = Wait(collection, [&] { return collection.Finish(); });
+      return polars.attr("DataFrame")(nb::cast(std::move(table)));
+    }, nb::kw_only(), "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(), "profile"_a = false,
+       "Execute and return a Polars DataFrame (zero-copy via Arrow C Stream). Requires polars.\n"
+       "Uses the same working budget and Ctrl-C handling as collect(). Retained buffers count\n"
+       "toward runtime held_bytes until released.")
+    .def("__repr__", [](const PyQuery& self) {
+      return "Query(schema=" + FormatSchemaSummary(self.value->schema()) + ")";
+    })
     .def("stream", [](const PyQuery& self, nb::handle memory, nb::handle contexts, bool profile) {
       CheckSignals(); const auto options = Options(memory, contexts, profile);
       WithoutGil unlock;
@@ -869,10 +954,27 @@ void Bind(nb::module_& module) {
       return nb::make_iterator<nb::rv_policy::copy>(nb::type<Table>(), "_BatchIterator",
                                                    batches.begin(), batches.end());
     }, nb::keep_alive<0, 1>(), "Iterate immutable batches from the beginning. The iterator retains this result;\neach returned batch owns its storage independently.")
+    .def("to_arrow", [](nb::handle self) {
+      return ImportOptional("pyarrow", "to_arrow").attr("table")(self);
+    }, "Return a PyArrow Table (zero-copy via Arrow C Stream). Requires pyarrow.\nRetained buffers count toward runtime held_bytes until released.")
+    .def("to_polars", [](nb::handle self) {
+      return ImportOptional("polars", "to_polars").attr("DataFrame")(self);
+    }, "Return a Polars DataFrame (zero-copy via Arrow C Stream). Requires polars.\nRetained buffers count toward runtime held_bytes until released.")
+    .def("__repr__", [](const Table& self) {
+      return "Result(num_rows=" + std::to_string(self.num_rows()) +
+             ", schema=" + FormatSchemaSummary(self.schema()) + ")";
+    })
     .def("__arrow_c_stream__", ExportResult, "requested_schema"_a = nb::none());
   nb::class_<Batch>(module, "Batch", "Immutable batch with schema, row count and Arrow C Data export. Retains its own storage.")
     .def_prop_ro("num_rows", &Batch::num_rows)
     .def_prop_ro("schema", &Batch::schema, nb::rv_policy::copy)
+    .def("to_arrow", [](nb::handle self) {
+      return ImportOptional("pyarrow", "to_arrow").attr("record_batch")(self);
+    }, "Return a PyArrow RecordBatch (zero-copy via Arrow C Data). Requires pyarrow.\nRetained buffers count toward runtime held_bytes until released.")
+    .def("__repr__", [](const Batch& self) {
+      return "Batch(num_rows=" + std::to_string(self.num_rows()) +
+             ", schema=" + FormatSchemaSummary(self.schema()) + ")";
+    })
     .def("__arrow_c_array__", ExportBatch, "requested_schema"_a = nb::none());
   nb::class_<PyStream>(module, "Stream", "Single-consumer batch cursor. Close or use a with block to cancel/drain unfinished work.\nArrow stream export transfers the cursor; retained batches remain valid.")
     .def_prop_ro("profile", [](PyStream& self) -> std::optional<QueryProfile> {

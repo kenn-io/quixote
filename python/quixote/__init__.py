@@ -1,6 +1,11 @@
 """An embeddable Arrow-compatible query engine."""
 
-from collections.abc import Iterable
+from __future__ import annotations
+
+import atexit
+from collections.abc import Iterable, Mapping, Sequence
+import os
+import threading
 
 from ._native import (
     Batch, CancelledError, Expr, Field, GroupedQuery, Query, QueryProfile, ResourceLimitError, Result, Runtime,
@@ -19,8 +24,213 @@ float32 = Type.float32
 __all__ = [
     "Batch", "CancelledError", "Expr", "Field", "GroupedQuery", "Query", "QueryProfile", "ResourceLimitError", "Result",
     "int8", "lit_int8", "int16", "lit_int16", "uint8", "lit_uint8", "uint16", "lit_uint16", "uint32", "lit_uint32", "uint64", "lit_uint64",
-    "Runtime", "Schema", "Session", "SortKey", "Stream", "Type", "TypeId", "__version__", "coalesce", "col", "count_rows", "dense_rank", "if_else", "null_if", "lit", "lit_float32", "lit_null", "float32", "rank", "row_number", "struct_", "union_all",
+    "Runtime", "Schema", "Session", "SortKey", "Stream", "Type", "TypeId", "__version__",
+    "close_default_session", "coalesce", "col", "count_rows", "default_runtime", "default_session", "dense_rank",
+    "execute", "float32", "from_arrow", "if_else", "lit", "lit_float32", "lit_null", "null_if", "rank",
+    "register", "row_number", "scan_parquet", "scan_vortex", "set_default_session", "sql", "struct_",
+    "tables", "union_all", "unregister",
 ]
+
+_state_lock = threading.Lock()
+_default_runtime: Runtime | None = None
+_default_session: Session | None = None
+_default_session_owned = False
+
+
+def _parse_env_int(name: str) -> int | None:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return None
+    text = raw.strip()
+    try:
+        value = int(text)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}") from exc
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}")
+    return value
+
+
+def _parse_env_bytes(name: str) -> int | str | None:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return None
+    text = raw.strip()
+    return int(text) if text.isdigit() else text
+
+
+def _ensure_default_runtime_locked() -> Runtime:
+    global _default_runtime
+    if _default_runtime is None:
+        _default_runtime = Runtime(
+            cpu_threads=_parse_env_int("QUIXOTE_CPU_THREADS"),
+            io_threads=_parse_env_int("QUIXOTE_IO_THREADS"),
+            memory_limit=_parse_env_bytes("QUIXOTE_MEMORY_LIMIT"),
+        )
+    return _default_runtime
+
+
+def default_runtime() -> Runtime:
+    """Return the lazily created process-default Runtime.
+
+    Respects QUIXOTE_CPU_THREADS, QUIXOTE_IO_THREADS and QUIXOTE_MEMORY_LIMIT
+    when read before first initialization. Importing quixote does not create it.
+    """
+    runtime = _default_runtime
+    if runtime is not None:
+        return runtime
+    with _state_lock:
+        return _ensure_default_runtime_locked()
+
+
+def default_session() -> Session:
+    """Return the lazily created process-default Session used by top-level helpers.
+
+    Respects QUIXOTE_QUERY_MEMORY_LIMIT when read before first initialization.
+    """
+    global _default_session, _default_session_owned
+    session = _default_session
+    if session is not None:
+        return session
+    with _state_lock:
+        if _default_session is None:
+            runtime = _ensure_default_runtime_locked()
+            _default_session = Session(
+                runtime,
+                query_memory_limit=_parse_env_bytes("QUIXOTE_QUERY_MEMORY_LIMIT"),
+            )
+            _default_session_owned = True
+        return _default_session
+
+
+def set_default_session(session: Session | None) -> None:
+    """Replace the process-default Session used by top-level helpers.
+
+    Pass None to clear it so the next top-level call creates a fresh default Session.
+    If the previous default Session was created internally, it is closed.
+    """
+    if session is not None and not isinstance(session, Session):
+        raise TypeError("session must be a Session or None")
+    previous: Session | None = None
+    close_previous = False
+    with _state_lock:
+        global _default_session, _default_session_owned
+        previous = _default_session
+        close_previous = _default_session_owned and previous is not session
+        _default_session = session
+        _default_session_owned = False
+    if close_previous and previous is not None:
+        previous.close()
+    del previous
+
+
+def close_default_session() -> None:
+    """Close and clear the process-default Session without closing the shared default Runtime.
+
+    The next top-level call creates a fresh default Session with an empty catalog.
+    """
+    previous: Session | None = None
+    with _state_lock:
+        global _default_session, _default_session_owned
+        previous = _default_session
+        _default_session = None
+        _default_session_owned = False
+    if previous is not None:
+        previous.close()
+
+
+def _shutdown_defaults() -> None:
+    session: Session | None = None
+    close_session = False
+    runtime: Runtime | None = None
+    with _state_lock:
+        global _default_session, _default_session_owned, _default_runtime
+        session = _default_session
+        close_session = _default_session_owned
+        _default_session = None
+        _default_session_owned = False
+        runtime = _default_runtime
+        _default_runtime = None
+    if close_session and session is not None:
+        session.close()
+    del session
+    if runtime is not None:
+        runtime.close()
+
+
+def _before_fork() -> None:
+    _state_lock.acquire()
+
+
+def _after_fork_in_parent() -> None:
+    _state_lock.release()
+
+
+def _after_fork_in_child() -> None:
+    global _state_lock, _default_session, _default_session_owned, _default_runtime
+    _state_lock = threading.Lock()
+    _default_session = None
+    _default_session_owned = False
+    _default_runtime = None
+
+
+atexit.register(_shutdown_defaults)
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=_before_fork,
+        after_in_parent=_after_fork_in_parent,
+        after_in_child=_after_fork_in_child,
+    )
+
+
+def from_arrow(input: object) -> Query:
+    """Import an Arrow PyCapsule array/stream producer on the default Session."""
+    return default_session().from_arrow(input)
+
+
+def scan_parquet(path: str | os.PathLike[str] | Iterable[str | os.PathLike[str]], *,
+                 columns: Sequence[str] | None = None) -> Query:
+    """Scan local Parquet files, directories, or globs on the default Session."""
+    return default_session().scan_parquet(path, columns=columns)
+
+
+def scan_vortex(path: str | os.PathLike[str] | Iterable[str | os.PathLike[str]], *,
+                columns: Sequence[str] | None = None) -> Query:
+    """Scan local Vortex files on the default Session."""
+    return default_session().scan_vortex(path, columns=columns)
+
+
+def register(name: str, source: object, *, primary_key: str | Sequence[str] | None = None) -> None:
+    """Register a SQL table or query on the default Session."""
+    default_session().register(name, source, primary_key=primary_key)
+
+
+def unregister(name: str) -> bool:
+    """Remove a registered table or view from the default Session."""
+    return default_session().unregister(name)
+
+
+def tables() -> list[str]:
+    """List tables and views registered on the default Session."""
+    return default_session().tables()
+
+
+def sql(statement: str, *, tables: Mapping[str, object] | None = None) -> Query:
+    """Plan one read-only SQL statement as a lazy Query on the default Session."""
+    return default_session().sql(statement, tables=tables)
+
+
+def execute(statement: str, *, tables: Mapping[str, object] | None = None,
+            memory_limit: int | str | None = None, max_contexts: int | None = None,
+            profile: bool = False) -> Result | None:
+    """Run one or more semicolon-separated SQL statements on the default Session."""
+    return default_session().execute(
+        statement,
+        tables=tables,
+        memory_limit=memory_limit,
+        max_contexts=max_contexts,
+        profile=profile,
+    )
 
 
 def union_all(queries: Iterable[Query]) -> Query:

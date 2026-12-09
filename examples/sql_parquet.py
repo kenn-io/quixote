@@ -7,20 +7,18 @@ import quixote as qe
 
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
-    with qe.Runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
-        for i, region in enumerate(["east", "west"]):
-            rows = pa.table({
-                "region": [region, region],
-                "amount": pa.array([100 + i * 50, 25], type=pa.int64()),
-            })
-            session.from_arrow(rows).sink_parquet(root / f"sales-{i}.parquet")
-        result = session.sql(f"""
-            SELECT region, sum(amount) AS total
-            FROM '{root / "sales-*.parquet"}'
-            GROUP BY region
-            ORDER BY total DESC
-        """).collect()
+    for i, region in enumerate(["east", "west"]):
+        rows = pa.table({
+            "region": [region, region],
+            "amount": pa.array([100 + i * 50, 25], type=pa.int64()),
+        })
+        qe.from_arrow(rows).sink_parquet(root / f"sales-{i}.parquet")
+    table = qe.sql(f"""
+        SELECT region, sum(amount) AS total
+        FROM '{root / "sales-*.parquet"}'
+        GROUP BY region
+        ORDER BY total DESC
+    """).to_arrow()
 
-table = pa.table(result)
 assert table.to_pydict() == {"region": ["west", "east"], "total": [175, 125]}
 print(table)

@@ -9,11 +9,17 @@
 #include <span>
 #include <utility>
 #include <unordered_map>
+#ifndef _WIN32
+#include <sys/types.h>
+#include <unistd.h>
+#endif
 
 #include "quixote/memory.h"
 #include "quixote/error.h"
 
 namespace quixote::detail {
+
+uint64_t CurrentForkEpoch() noexcept;
 
 struct MemoryObserver {
   virtual ~MemoryObserver() = default;
@@ -24,6 +30,20 @@ struct MemoryObserver {
 struct ProfileSlot;
 class SpillDirectory;
 struct MemoryLedger {
+  uint64_t owner_fork_epoch = CurrentForkEpoch();
+#ifndef _WIN32
+  pid_t owner_pid = getpid();
+#endif
+  bool IsForkedChild() const noexcept {
+    return owner_fork_epoch != CurrentForkEpoch();
+  }
+  bool IsForkedChildChecked() const noexcept {
+#ifndef _WIN32
+    return owner_fork_epoch != CurrentForkEpoch() || getpid() != owner_pid;
+#else
+    return false;
+#endif
+  }
   std::shared_ptr<SpillDirectory> spill;
   uint64_t max_spill_bytes = 0, reserved_spill_bytes = 0;
   void ReserveSpill(uint64_t bytes);

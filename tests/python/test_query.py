@@ -308,7 +308,7 @@ def test_invalid_sizes(size):
         make_runtime(memory_limit=size)
 
 
-@pytest.mark.parametrize("size", [True, 1.2, None])
+@pytest.mark.parametrize("size", [True, 1.2])
 def test_invalid_size_types(size):
     with pytest.raises(TypeError):
         make_runtime(memory_limit=size)

@@ -146,6 +146,13 @@ void BindTypes(nb::module_& module) {
         PyTuple_SET_ITEM(fields.ptr(), i, nb::cast(self.fields[i], nb::rv_policy::copy).release().ptr());
       return fields;
     })
+    .def_prop_ro("names", [](const Schema& self) {
+      auto names = nb::steal<nb::tuple>(PyTuple_New(self.fields.size()));
+      if (!names.is_valid()) throw nb::python_error();
+      for (std::size_t i = 0; i < self.fields.size(); ++i)
+        PyTuple_SET_ITEM(names.ptr(), i, nb::str(self.fields[i].name.c_str(), self.fields[i].name.size()).release().ptr());
+      return names;
+    }, "Column names in schema order.")
     .def_prop_ro("metadata", [](const Schema& self) { return MetadataTuple(self.metadata); })
     .def("__eq__", [](const Schema& self, const Schema& other) { return self == other; }, nb::is_operator())
     .def("__repr__", [](const Schema& self) {

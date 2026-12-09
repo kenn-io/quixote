@@ -50,6 +50,7 @@ class QueryState {
   void Wake() noexcept;
   void StartIO(std::size_t context, std::function<void()> body);
   bool HasOutstandingIO(std::size_t context) const;
+  bool IsForkedChild() const noexcept;
   void Cancel() noexcept;
   void Fail(std::exception_ptr error) noexcept;
   // The complete result was handed off; drain without resuming producers.

@@ -94,10 +94,9 @@ import pyarrow as pa
 import quixote as qe
 
 sales = pa.record_batch({"shop": ["east", "west", "east"], "units": [4, 2, 7]})
-with qe.Runtime() as runtime, qe.Session(runtime) as session:
-    query = session.from_arrow(sales).filter(qe.col("shop") == "east")
-    result = query.select(qe.col("units").sum().alias("sold")).collect()
-    assert pa.table(result).to_pydict() == {"sold": [11]}
+query = qe.from_arrow(sales).filter(qe.col("shop") == "east")
+table = query.select(qe.col("units").sum().alias("sold")).to_arrow()
+assert table.to_pydict() == {"sold": [11]}
 ```
 
 Prebuilt wheels cover CPython 3.11 through 3.14 on Linux x86-64

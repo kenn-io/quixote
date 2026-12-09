@@ -30,6 +30,12 @@ struct StreamData {
   ~StreamData() { try { Close(); } catch (...) {} }
   void Close() {
     if (closed || !query) return;
+    if (query->IsForkedChild()) {
+      // A forked child has none of the parent's worker threads; abandon the
+      // inherited stream without taking locks or waiting for parent tasks.
+      closed = true;
+      return;
+    }
     (void)query->WaitFor(std::chrono::milliseconds{0});  // Reject worker-thread drain.
     closed = true;
     if (eof) return;

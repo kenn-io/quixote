@@ -1,0 +1,446 @@
+// SPDX-License-Identifier: MIT
+#include "host_defaults.h"
+#include "quixote/runtime.h"
+
+#include <algorithm>
+#include <charconv>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
+#else
+#include <unistd.h>
+#ifdef __linux__
+#include <cerrno>
+#include <sched.h>
+#endif
+#endif
+
+namespace quixote::detail {
+namespace {
+
+std::string_view Trim(std::string_view text) {
+  while (!text.empty() && (text.front() == ' ' || text.front() == '\t' || text.front() == '\r' || text.front() == '\n')) {
+    text.remove_prefix(1);
+  }
+  while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\r' || text.back() == '\n')) {
+    text.remove_suffix(1);
+  }
+  return text;
+}
+
+std::optional<int64_t> ParseSigned(std::string_view text) {
+  text = Trim(text);
+  if (text.empty()) return std::nullopt;
+  int64_t value = 0;
+  auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+  if (ec != std::errc{} || end != text.data() + text.size()) return std::nullopt;
+  return value;
+}
+
+std::optional<uint64_t> ParseUnsigned(std::string_view text) {
+  text = Trim(text);
+  if (text.empty()) return std::nullopt;
+  uint64_t value = 0;
+  auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+  if (ec != std::errc{} || end != text.data() + text.size()) return std::nullopt;
+  return value;
+}
+
+std::optional<std::size_t> QuotaToCpus(int64_t quota, int64_t period) {
+  if (quota <= 0 || period <= 0) return std::nullopt;
+  const uint64_t q = static_cast<uint64_t>(quota);
+  const uint64_t p = static_cast<uint64_t>(period);
+  const uint64_t cpus = (q / p) + ((q % p) ? 1 : 0);
+  const uint64_t clamped = std::max<uint64_t>(1, cpus);
+  if (clamped > std::numeric_limits<std::size_t>::max()) return std::nullopt;
+  return static_cast<std::size_t>(clamped);
+}
+
+std::string UnescapeMountinfoField(std::string_view field) {
+  std::string out;
+  out.reserve(field.size());
+  for (std::size_t i = 0; i < field.size(); ++i) {
+    if (field[i] == '\\' && i + 3 < field.size() &&
+        field[i + 1] >= '0' && field[i + 1] <= '7' &&
+        field[i + 2] >= '0' && field[i + 2] <= '7' &&
+        field[i + 3] >= '0' && field[i + 3] <= '7') {
+      const unsigned code = static_cast<unsigned>(field[i + 1] - '0') * 64 +
+                            static_cast<unsigned>(field[i + 2] - '0') * 8 +
+                            static_cast<unsigned>(field[i + 3] - '0');
+      out.push_back(static_cast<char>(code));
+      i += 3;
+    } else {
+      out.push_back(field[i]);
+    }
+  }
+  return out;
+}
+
+std::string NormalizeCgroupPath(std::string_view raw) {
+  std::vector<std::string_view> parts;
+  std::size_t pos = 0;
+  while (pos < raw.size()) {
+    while (pos < raw.size() && raw[pos] == '/') ++pos;
+    if (pos >= raw.size()) break;
+    const auto slash = raw.find('/', pos);
+    const auto seg = slash == std::string_view::npos ? raw.substr(pos) : raw.substr(pos, slash - pos);
+    pos = slash == std::string_view::npos ? raw.size() : slash + 1;
+    if (seg.empty() || seg == ".") continue;
+    parts.push_back(seg);
+  }
+  if (parts.empty()) return "/";
+  std::string out;
+  for (const auto seg : parts) {
+    out.push_back('/');
+    out.append(seg);
+  }
+  return out;
+}
+
+bool HasCsvToken(std::string_view csv, std::string_view needle) {
+  while (!csv.empty()) {
+    const auto comma = csv.find(',');
+    const auto token = comma == std::string_view::npos ? csv : csv.substr(0, comma);
+    if (token == needle) return true;
+    if (comma == std::string_view::npos) break;
+    csv = csv.substr(comma + 1);
+  }
+  return false;
+}
+
+std::optional<std::string> ReadSmallFile(const std::filesystem::path& path) {
+  std::ifstream input(path);
+  if (!input.is_open()) return std::nullopt;
+  std::ostringstream buffer;
+  buffer << input.rdbuf();
+  if (input.bad()) return std::nullopt;
+  return buffer.str();
+}
+
+template <class Fn>
+void WalkCgroupHierarchy(const std::filesystem::path& mount_point, std::string_view rel, Fn&& visit) {
+  std::vector<std::filesystem::path> chain;
+  chain.push_back(mount_point);
+  std::size_t pos = 0;
+  while (pos < rel.size()) {
+    while (pos < rel.size() && rel[pos] == '/') ++pos;
+    if (pos >= rel.size()) break;
+    const auto slash = rel.find('/', pos);
+    const auto seg = slash == std::string_view::npos ? rel.substr(pos) : rel.substr(pos, slash - pos);
+    pos = slash == std::string_view::npos ? rel.size() : slash + 1;
+    if (seg.empty() || seg == ".") continue;
+    // Never traverse above mount_point even if a path contains parent segments.
+    if (seg == "..") return;
+    chain.push_back(chain.back() / std::filesystem::path(seg));
+  }
+  for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+    visit(*it);
+  }
+}
+
+std::vector<ResolvedCgroupTarget> ResolveWithFallback(const std::vector<CgroupMount>& mounts,
+                                                      bool have_mountinfo,
+                                                      std::string_view fallback_mount,
+                                                      std::string_view cgroup_path) {
+  if (have_mountinfo) {
+    return ResolveCgroupMounts(mounts, cgroup_path);
+  }
+  return {ResolvedCgroupTarget{std::string(fallback_mount), NormalizeCgroupPath(cgroup_path)}};
+}
+
+#ifdef __linux__
+std::optional<std::size_t> AffinityCpuCount() {
+  for (std::size_t max_cpus = 1024; max_cpus <= 65536; max_cpus *= 2) {
+    cpu_set_t* set = CPU_ALLOC(max_cpus);
+    if (!set) return std::nullopt;
+    const std::size_t size = CPU_ALLOC_SIZE(max_cpus);
+    CPU_ZERO_S(size, set);
+    const int rc = sched_getaffinity(0, size, set);
+    const int err = errno;
+    const int count = rc == 0 ? CPU_COUNT_S(size, set) : 0;
+    CPU_FREE(set);
+    if (rc == 0) {
+      return count > 0 ? std::optional<std::size_t>(static_cast<std::size_t>(count)) : std::nullopt;
+    }
+    if (err != EINVAL) return std::nullopt;
+  }
+  return std::nullopt;
+}
+#endif
+
+std::size_t DetectHostCpuThreads(
+#ifdef __linux__
+    const CgroupPaths& cgroups, const CgroupMounts& mounts, bool have_mountinfo
+#endif
+) {
+  std::size_t cpus = std::thread::hardware_concurrency();
+#ifdef __linux__
+  if (auto affinity = AffinityCpuCount()) cpus = *affinity;
+  if (auto cgroup = ReadCgroupCpuLimit(cgroups, mounts, have_mountinfo)) {
+    cpus = cpus ? std::min(cpus, *cgroup) : *cgroup;
+  }
+#endif
+  return std::max<std::size_t>(1, cpus);
+}
+
+uint64_t DetectHostPhysicalMemory() {
+#ifdef _WIN32
+  MEMORYSTATUSEX status{};
+  status.dwLength = sizeof(status);
+  if (GlobalMemoryStatusEx(&status) && status.ullTotalPhys > 0) {
+    return static_cast<uint64_t>(status.ullTotalPhys);
+  }
+  return 0;
+#elif defined(__APPLE__)
+  uint64_t bytes = 0;
+  std::size_t size = sizeof(bytes);
+  if (sysctlbyname("hw.memsize", &bytes, &size, nullptr, 0) == 0 && bytes > 0) {
+    return bytes;
+  }
+  return 0;
+#else
+  const long pages = sysconf(_SC_PHYS_PAGES);
+  const long page_size = sysconf(_SC_PAGESIZE);
+  if (pages <= 0 || page_size <= 0) return 0;
+  const uint64_t p = static_cast<uint64_t>(pages);
+  const uint64_t s = static_cast<uint64_t>(page_size);
+  if (p > std::numeric_limits<uint64_t>::max() / s) return 0;
+  return p * s;
+#endif
+}
+
+}  // namespace
+
+CgroupPaths ParseProcSelfCgroup(std::string_view content) {
+  CgroupPaths out;
+  while (!content.empty()) {
+    const auto newline = content.find('\n');
+    auto line = newline == std::string_view::npos ? content : content.substr(0, newline);
+    content = newline == std::string_view::npos ? std::string_view{} : content.substr(newline + 1);
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    const auto first = line.find(':');
+    if (first == std::string_view::npos) continue;
+    const auto second = line.find(':', first + 1);
+    if (second == std::string_view::npos) continue;
+    const auto id = line.substr(0, first);
+    const auto controllers = line.substr(first + 1, second - first - 1);
+    const auto path = std::string(line.substr(second + 1));
+    if (id == "0" && controllers.empty()) {
+      out.v2 = path;
+      continue;
+    }
+    if (HasCsvToken(controllers, "cpu")) out.v1_cpu = path;
+    if (HasCsvToken(controllers, "memory")) out.v1_memory = path;
+  }
+  return out;
+}
+
+CgroupMounts ParseProcSelfMountinfo(std::string_view content) {
+  CgroupMounts out;
+  while (!content.empty()) {
+    const auto newline = content.find('\n');
+    auto line = newline == std::string_view::npos ? content : content.substr(0, newline);
+    content = newline == std::string_view::npos ? std::string_view{} : content.substr(newline + 1);
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    std::vector<std::string_view> tokens;
+    std::size_t pos = 0;
+    while (pos < line.size()) {
+      while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
+      if (pos >= line.size()) break;
+      const auto end = line.find_first_of(" \t", pos);
+      tokens.push_back(end == std::string_view::npos ? line.substr(pos) : line.substr(pos, end - pos));
+      pos = end == std::string_view::npos ? line.size() : end + 1;
+    }
+    std::size_t sep = 0;
+    while (sep < tokens.size() && tokens[sep] != "-") ++sep;
+    if (sep < 6 || sep + 3 >= tokens.size()) continue;
+    const auto fstype = tokens[sep + 1];
+    if (fstype != "cgroup" && fstype != "cgroup2") continue;
+    CgroupMount mount{UnescapeMountinfoField(tokens[3]), UnescapeMountinfoField(tokens[4])};
+    if (fstype == "cgroup2") {
+      out.v2.push_back(std::move(mount));
+      continue;
+    }
+    const auto super_opts = tokens[sep + 3];
+    if (HasCsvToken(super_opts, "cpu")) out.v1_cpu.push_back(mount);
+    if (HasCsvToken(super_opts, "memory")) out.v1_memory.push_back(std::move(mount));
+  }
+  return out;
+}
+
+std::optional<std::string> TranslateCgroupPath(std::string_view mount_root, std::string_view cgroup_path) {
+  const std::string root = NormalizeCgroupPath(mount_root);
+  const std::string group = NormalizeCgroupPath(cgroup_path);
+  if (root == "/") return group;
+  if (group == root) return std::string("/");
+  if (group.size() > root.size() && group.starts_with(root) && group[root.size()] == '/') {
+    return group.substr(root.size());
+  }
+  return std::nullopt;
+}
+
+std::vector<ResolvedCgroupTarget> ResolveCgroupMounts(const std::vector<CgroupMount>& mounts,
+                                                      std::string_view cgroup_path) {
+  std::vector<ResolvedCgroupTarget> out;
+  auto add_unique = [&](std::string mount_point, std::string relative_path) {
+    for (const auto& existing : out) {
+      if (existing.mount_point == mount_point && existing.relative_path == relative_path) return;
+    }
+    out.push_back(ResolvedCgroupTarget{std::move(mount_point), std::move(relative_path)});
+  };
+  for (const auto& mount : mounts) {
+    if (auto translated = TranslateCgroupPath(mount.root, cgroup_path)) {
+      add_unique(mount.mount_point, std::move(*translated));
+    }
+  }
+  // A virtualized cgroup namespace can report "/" while mountinfo still lists a
+  // host-side mount root; check all mounted controller roots in that case.
+  if (out.empty() && NormalizeCgroupPath(cgroup_path) == "/") {
+    for (const auto& mount : mounts) {
+      add_unique(mount.mount_point, "/");
+    }
+  }
+  return out;
+}
+
+std::optional<std::size_t> ReadCgroupCpuLimit(const CgroupPaths& paths, const CgroupMounts& mounts,
+                                              bool have_mountinfo) {
+  std::optional<std::size_t> limit;
+  auto apply = [&](std::optional<std::size_t> candidate) {
+    if (!candidate) return;
+    limit = limit ? std::min(*limit, *candidate) : candidate;
+  };
+  if (paths.v2) {
+    for (const auto& target : ResolveWithFallback(mounts.v2, have_mountinfo, "/sys/fs/cgroup", *paths.v2)) {
+      WalkCgroupHierarchy(target.mount_point, target.relative_path, [&](const std::filesystem::path& dir) {
+        if (auto content = ReadSmallFile(dir / "cpu.max")) apply(ParseCgroupV2CpuMax(*content));
+      });
+    }
+  }
+  if (paths.v1_cpu) {
+    for (const auto& target : ResolveWithFallback(mounts.v1_cpu, have_mountinfo, "/sys/fs/cgroup/cpu", *paths.v1_cpu)) {
+      WalkCgroupHierarchy(target.mount_point, target.relative_path, [&](const std::filesystem::path& dir) {
+        auto quota = ReadSmallFile(dir / "cpu.cfs_quota_us");
+        auto period = ReadSmallFile(dir / "cpu.cfs_period_us");
+        if (quota && period) apply(ParseCgroupV1CpuQuota(*quota, *period));
+      });
+    }
+  }
+  return limit;
+}
+
+std::optional<uint64_t> ReadCgroupMemoryLimit(const CgroupPaths& paths, const CgroupMounts& mounts,
+                                              bool have_mountinfo, uint64_t host_bytes) {
+  std::optional<uint64_t> limit;
+  auto apply = [&](std::optional<uint64_t> candidate) {
+    if (!candidate) return;
+    limit = limit ? std::min(*limit, *candidate) : candidate;
+  };
+  if (paths.v2) {
+    for (const auto& target : ResolveWithFallback(mounts.v2, have_mountinfo, "/sys/fs/cgroup", *paths.v2)) {
+      WalkCgroupHierarchy(target.mount_point, target.relative_path, [&](const std::filesystem::path& dir) {
+        if (auto content = ReadSmallFile(dir / "memory.max")) apply(ParseCgroupMemoryMax(*content, host_bytes));
+      });
+    }
+  }
+  if (paths.v1_memory) {
+    for (const auto& target : ResolveWithFallback(mounts.v1_memory, have_mountinfo, "/sys/fs/cgroup/memory", *paths.v1_memory)) {
+      WalkCgroupHierarchy(target.mount_point, target.relative_path, [&](const std::filesystem::path& dir) {
+        if (auto content = ReadSmallFile(dir / "memory.limit_in_bytes")) {
+          apply(ParseCgroupMemoryMax(*content, host_bytes));
+        }
+      });
+    }
+  }
+  return limit;
+}
+
+std::optional<std::size_t> ParseCgroupV2CpuMax(std::string_view content) {
+  content = Trim(content);
+  const auto space = content.find_first_of(" \t");
+  if (space == std::string_view::npos) return std::nullopt;
+  const auto quota_str = content.substr(0, space);
+  if (quota_str == "max") return std::nullopt;
+  const auto quota = ParseSigned(quota_str);
+  const auto period = ParseSigned(content.substr(space + 1));
+  if (!quota || !period) return std::nullopt;
+  return QuotaToCpus(*quota, *period);
+}
+
+std::optional<std::size_t> ParseCgroupV1CpuQuota(std::string_view quota_text, std::string_view period_text) {
+  const auto quota = ParseSigned(quota_text);
+  const auto period = ParseSigned(period_text);
+  if (!quota || !period) return std::nullopt;
+  return QuotaToCpus(*quota, *period);
+}
+
+std::optional<uint64_t> ParseCgroupMemoryMax(std::string_view content, uint64_t host_bytes) {
+  content = Trim(content);
+  if (content.empty() || content == "max") return std::nullopt;
+  const auto value = ParseUnsigned(content);
+  if (!value || *value == 0) return std::nullopt;
+  // cgroup v1 signals "unlimited" with huge page-aligned sentinels near INT64_MAX.
+  constexpr uint64_t kUnlimitedSentinel = uint64_t{1} << 60;
+  if (*value >= kUnlimitedSentinel) return std::nullopt;
+  if (host_bytes > 0 && *value >= host_bytes) return std::nullopt;
+  return *value;
+}
+
+}  // namespace quixote::detail
+
+namespace quixote {
+
+std::size_t RuntimeOptions::DefaultIoThreads(std::size_t cpu_threads) noexcept {
+  return std::clamp<std::size_t>(cpu_threads, 1, 8);
+}
+
+uint64_t RuntimeOptions::DefaultQueryMemoryLimit(uint64_t runtime_memory_limit) noexcept {
+  return std::max<uint64_t>(1, runtime_memory_limit / 4);
+}
+
+RuntimeOptions RuntimeOptions::HostDefaults() {
+  constexpr uint64_t kFallbackMemoryLimit = 512ULL * 1024 * 1024;
+  RuntimeOptions options;
+#ifdef __linux__
+  detail::CgroupPaths cgroups;
+  if (auto proc_cgroup = detail::ReadSmallFile("/proc/self/cgroup")) {
+    cgroups = detail::ParseProcSelfCgroup(*proc_cgroup);
+  }
+  detail::CgroupMounts mounts;
+  bool have_mountinfo = false;
+  if (auto proc_mountinfo = detail::ReadSmallFile("/proc/self/mountinfo")) {
+    mounts = detail::ParseProcSelfMountinfo(*proc_mountinfo);
+    have_mountinfo = true;
+  }
+  options.cpu_threads = detail::DetectHostCpuThreads(cgroups, mounts, have_mountinfo);
+#else
+  options.cpu_threads = detail::DetectHostCpuThreads();
+#endif
+  options.io_threads = DefaultIoThreads(options.cpu_threads);
+
+  uint64_t total_memory = detail::DetectHostPhysicalMemory();
+#ifdef __linux__
+  if (auto cgroup_mem = detail::ReadCgroupMemoryLimit(cgroups, mounts, have_mountinfo, total_memory)) {
+    total_memory = total_memory ? std::min(total_memory, *cgroup_mem) : *cgroup_mem;
+  }
+#endif
+  if (total_memory > 0) {
+    options.memory_limit = std::max<uint64_t>(1, (total_memory / 10) * 8);
+  } else {
+    options.memory_limit = kFallbackMemoryLimit;
+  }
+  return options;
+}
+
+}  // namespace quixote
