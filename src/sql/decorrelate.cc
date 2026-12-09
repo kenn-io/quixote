@@ -566,6 +566,20 @@ bool ReferencesInner(const ExprAst& ast, const std::vector<ColumnRef>& inner_col
   return ReferencesAny(ast, inner_cols, {});
 }
 
+// Whether an aggregate in `ast` reads a column of the outer query.
+bool AggregateReadsOuter(const ExprAst& ast, const std::vector<ColumnRef>& inner_cols,
+                         const std::vector<ColumnRef>& outer_cols) {
+  if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists || ast.kind == ExprKind::InSubquery) {
+    return false;
+  }
+  if (ast.kind == ExprKind::Call && !ast.window && IsAggregateName(detail::FoldAscii(ast.text))) {
+    return ReferencesOuter(ast, inner_cols, outer_cols);
+  }
+  return std::ranges::any_of(ast.args, [&](const ExprAst& arg) {
+    return AggregateReadsOuter(arg, inner_cols, outer_cols);
+  });
+}
+
 Type InferExprType(const std::vector<ColumnRef>& cols, const Expr& expr) {
   Schema schema;
   schema.fields.reserve(cols.size());
@@ -2443,6 +2457,12 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
   ValidateUnevaluatedClauses(st, sub, sel, inner.columns, rel.columns, is_ungrouped_agg, false);
 
   if (is_ungrouped_agg) {
+    // The aggregates are computed from the subquery's rows before the outer rows are
+    // joined on, so they cannot read an outer column.
+    if (AggregateReadsOuter(sel.items[0].expr, inner.columns, rel.columns) ||
+        (sel.having && AggregateReadsOuter(*sel.having, inner.columns, rel.columns))) {
+      Fail(sq_ast.pos, "an aggregate in a correlated subquery cannot use outer columns", ErrorCode::NotImplemented);
+    }
     const auto outer_rows = OuterRowsOfSubquery(rel, inner, split);
     // 1. Project correlation keys on inner & outer.
     auto outer_key_names = AppendProjectedCols(st, rel, outer_key_exprs);

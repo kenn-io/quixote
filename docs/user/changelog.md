@@ -10,6 +10,12 @@ published to PyPI.
 
 ## Unreleased
 
+- A correlated subquery whose aggregate reads a column of the outer query,
+  such as `(SELECT sum(o2.amount * customer.rate) FROM orders o2 WHERE
+  o2.cust = customer.id)`, now raises `NotImplementedError` with the
+  position of the subquery. It failed before with `unknown field` and an
+  internal column name. Multiply outside the aggregate where that means the
+  same: `sum(o2.amount) * customer.rate`.
 - `ORDER BY` without `LIMIT` is 4 to 7 times faster. One million rows by an
   integer key take about 90 ms where they took about 620 ms. A window
   function sorts its input the same way, and a query with one is about 3

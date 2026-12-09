@@ -156,6 +156,22 @@ def test_output_names_keep_explicit_names(session):
     assert [f.name for f in session.sql("SELECT 1 AS x, 2 AS x, 3 AS X_1").schema.fields] == ["x", "x_2", "X_1"]
 
 
+# An aggregate over the subquery's rows that also reads the outer row cannot be computed
+# before the two are joined. Outside the aggregate an outer column is fine.
+@pytest.mark.parametrize("sql", [
+    "SELECT k, (SELECT sum(i.v * o.val) FROM i WHERE i.k = o.k) AS r FROM o",
+    "SELECT k FROM o WHERE val < (SELECT max(i.v + o.val) FROM i WHERE i.k = o.k)",
+    "SELECT k FROM o WHERE val IN (SELECT max(i.v + o.val) FROM i WHERE i.k = o.k)",
+    "SELECT k, (SELECT count(*) FILTER (WHERE i.v < o.val) FROM i WHERE i.k = o.k) AS r FROM o",
+    "SELECT k, (SELECT count(*) FROM i WHERE i.k = o.k HAVING sum(i.v + o.val) > 0) AS r FROM o",
+])
+def test_aggregate_in_a_correlated_subquery_cannot_read_the_outer_row(session, sql):
+    with pytest.raises(NotImplementedError, match="outer"):
+        session.sql(sql).collect()
+    assert rows(session, "SELECT k, (SELECT sum(i.v) * o.val FROM i WHERE i.k = o.k) AS r FROM o ORDER BY k") == [
+        {"k": 1, "r": 70}, {"k": 2, "r": None}]
+
+
 @pytest.mark.parametrize(("sql", "error"), [
     ("SELECT 1 WHERE missing_identifier > 0", ValueError),
     ("SELECT x LIKE x AS r FROM (VALUES ('a')) t(x)", NotImplementedError),
