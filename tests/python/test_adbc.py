@@ -205,6 +205,29 @@ def test_append_with_nullable_data_reports_schema_mismatch(conn):
         assert raised.value.status_code.name == "ALREADY_EXISTS"
 
 
+def test_a_parameter_beside_a_date_is_a_number_of_days(conn):
+    import datetime
+
+    with conn.cursor() as cur:
+        day = datetime.date(2024, 1, 10)
+        cases = [("SELECT DATE '2024-01-10' + ?", pa.int64(), 3, day + datetime.timedelta(days=3)),
+                 ("SELECT ? + DATE '2024-01-10'", pa.int64(), 3, day + datetime.timedelta(days=3)),
+                 ("SELECT DATE '2024-01-10' - ?", pa.int64(), 3, day - datetime.timedelta(days=3)),
+                 # Only a date can have a date subtracted from it.
+                 ("SELECT ? - DATE '2024-01-10'", pa.date32(), day + datetime.timedelta(days=3), 3)]
+        for sql, typ, value, want in cases:
+            schema = cur.adbc_prepare(sql)
+            assert schema.field(0).type == typ, sql
+            # A batch bound with the discovered schema runs.
+            cur.execute(sql, pa.record_batch([pa.array([value], typ)], schema=schema))
+            assert cur.fetchall() == [(want,)], sql
+        # A bound date still subtracts as a date where the parameter would be taken for days.
+        cur.execute("SELECT DATE '2024-01-10' - ?", (datetime.date(2024, 1, 1),))
+        assert cur.fetchall() == [(9,)]
+        # Arithmetic without a date keeps its integer parameter.
+        assert cur.adbc_prepare("SELECT 1 + ?").field(0).type == pa.int64()
+
+
 def test_typed_parameters_need_no_inference(conn):
     import datetime
 

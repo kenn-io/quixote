@@ -1453,6 +1453,11 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           l = CoerceTo(st, std::move(l), Type::Int64, ast.pos);
           r = CoerceTo(st, std::move(r), Type::Int64, ast.pos);
         }
+        // A NULL or a parameter added to a date, or subtracted from one, is a number of days, as in DuckDB.
+        // Only a date can have a date subtracted from it, so that one is left to take the date's type below.
+        if (op == "+" && l.is_untyped_null && r.type.is_date()) l = CoerceTo(st, std::move(l), Type::Int64, ast.pos);
+        if ((op == "+" || op == "-") && r.is_untyped_null && l.type.is_date())
+          r = CoerceTo(st, std::move(r), Type::Int64, ast.pos);
         if (l.is_untyped_null) l = CoerceTo(st, std::move(l), r.type, ast.pos);
         if (r.is_untyped_null) r = CoerceTo(st, std::move(r), l.type, ast.pos);
         // DATE - DATE is a number of days. DATE plus or minus an integer is the

@@ -724,6 +724,9 @@ def test_date_arithmetic_matches_duckdb():
         "SELECT a FROM t WHERE a - b > 20 ORDER BY a",
         "SELECT a - b AS r, count(*) AS c FROM t GROUP BY 1 ORDER BY 1 NULLS LAST",
         "SELECT NULL - a AS r FROM t",
+        "SELECT a - NULL AS r FROM t",
+        "SELECT a + NULL AS r FROM t",
+        "SELECT NULL + a AS r FROM t",
     ]
     with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
         db.register("t", table)
