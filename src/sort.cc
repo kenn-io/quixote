@@ -1588,6 +1588,37 @@ KeyOrder::KeyOrder(std::pmr::memory_resource* resource, std::span<const Key> key
   }
 }
 
+// The word of an integer value, as an ascending key orders it.
+uint64_t KeyOrder::IntegerWord(const KeyState& state, const Column& column, uint64_t row) {
+  if (state.kind == Kind::Unsigned) return Load<uint64_t>(column, row);
+  return uint64_t(int64_t(Value(state.key.type, column, row))) ^ kSignBit;
+}
+
+// Puts integer keys that follow one another in one word, as many as fit. A key alone keeps its own word
+// unless it has nulls, whose flag then shares the word with the value.
+void KeyOrder::Pack() {
+  const auto integer = [&](std::size_t k) { return keys_[k].measured; };
+  for (std::size_t first = 0; first < keys_.size();) {
+    std::size_t total = 0, end = first;
+    for (; end < keys_.size() && integer(end); ++end) {
+      auto& state = keys_[end];
+      state.bits = state.low > state.high ? 0 : uint8_t(std::bit_width(state.high - state.low));  // no values: all null
+      const std::size_t width = state.bits + state.has_nulls;
+      if (total + width > 64) break;
+      total += width;
+    }
+    if (end - first > 1 || (end - first == 1 && keys_[first].has_nulls)) {
+      keys_[first].packed = uint8_t(std::min<std::size_t>(end - first, UINT8_MAX));
+      end = first + keys_[first].packed;
+      for (auto k = first; k < end; ++k) {
+        total -= keys_[k].bits + keys_[k].has_nulls;
+        keys_[k].shift = uint8_t(total);
+      }
+    }
+    first = std::max(end, first + 1);
+  }
+}
+
 KeyOrder::~KeyOrder() {
   std::pmr::polymorphic_allocator<Entry> allocator(resource_);
   if (entries_) allocator.deallocate(entries_, count_);
@@ -1596,8 +1627,31 @@ KeyOrder::~KeyOrder() {
   if (batch_scratch_) allocator.deallocate(batch_scratch_, batches_.size());
 }
 
+// The word that the keys from `index` share: for each, its null flag and then its value less the key's
+// smallest, or the key's greatest less its value where it descends.
+uint64_t KeyOrder::SharedWord(const Entry& entry, uint32_t index) const {
+  uint64_t word = 0;
+  for (const auto& state : std::span(keys_).subspan(index, keys_[index].packed)) {
+    if (!state.bits && !state.has_nulls) continue;  // one value in every row
+    const auto& column = Columns(batches_[entry.batch])[state.key.column];
+    uint64_t field;
+    if (state.has_nulls && !Valid(column, entry.row)) {
+      field = state.key.nulls_first ? 0 : uint64_t{1} << state.bits;
+    } else {
+      const auto value = IntegerWord(state, column, entry.row);
+      field = state.key.descending ? state.high - value : value - state.low;
+      if (state.has_nulls && state.key.nulls_first) field |= uint64_t{1} << state.bits;
+    }
+    word |= field << state.shift;
+  }
+  return word;
+}
+
 uint64_t KeyOrder::Word(const Entry& entry, uint32_t index, uint32_t part) const {
-  const auto& [key, kind, has_nulls] = keys_[index];
+  if (keys_[index].packed) return SharedWord(entry, index);
+  const auto& key = keys_[index].key;
+  const auto kind = keys_[index].kind;
+  const auto has_nulls = keys_[index].has_nulls;
   const auto& column = Columns(batches_[entry.batch])[key.column];
   if (has_nulls) {
     // Nulls first: a null is 0 and a value 1. Nulls last: the other way round.
@@ -1630,7 +1684,13 @@ uint64_t KeyOrder::Word(const Entry& entry, uint32_t index, uint32_t part) const
 
 // Moves to what orders the rows that share `word` at (key, part). False when they tie on every key.
 bool KeyOrder::Advance(uint32_t& index, uint32_t& part, uint64_t word) const {
-  const auto& [key, kind, has_nulls] = keys_[index];
+  if (const auto packed = keys_[index].packed) {
+    index += packed;
+    return index < keys_.size();
+  }
+  const auto& key = keys_[index].key;
+  const auto kind = keys_[index].kind;
+  const auto has_nulls = keys_[index].has_nulls;
   bool more = false;
   if (has_nulls && part == 0) {
     more = word == uint64_t{key.nulls_first};  // values go on to their value; nulls tie on this key
@@ -1699,6 +1759,16 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& rows) {
     budget -= to - position_;
     return to;
   };
+  // Starts the index of rows, after putting the batches in source order if they did not arrive in it.
+  const auto index_rows = [&] {
+    if (in_order_) {
+      entries_ = allocator.allocate(count_);
+      phase_ = Phase::Build;
+    } else {
+      batch_order_ = allocator.allocate(batches_.size());
+      phase_ = Phase::Number;
+    }
+  };
   while (budget) {
     switch (phase_) {
       case Phase::Inspect: {
@@ -1708,11 +1778,11 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& rows) {
           if (batch.num_rows() > UINT32_MAX) return Status::TooLarge;
           in_order_ &= !position_ || batch_numbers_[position_ - 1] <= batch_numbers_[position_];
           count_ += batch.num_rows();
-          for (auto& [key, kind, has_nulls] : keys_) {
-            const auto& column = Columns(batch)[key.column];
-            has_nulls |= column.validity.size() != 0;
-            if (key.type.id() == TypeId::Decimal128 && column.value_width != 4 && column.value_width != 8)
-              kind = Kind::WideDecimal;
+          for (auto& state : keys_) {
+            const auto& column = Columns(batch)[state.key.column];
+            state.has_nulls |= column.validity.size() != 0;
+            if (state.key.type.id() == TypeId::Decimal128 && column.value_width != 4 && column.value_width != 8)
+              state.kind = Kind::WideDecimal;
           }
           budget -= std::min(budget, keys_.size());
         }
@@ -1724,13 +1794,47 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& rows) {
           return Status::Sorted;
         }
         position_ = 0;
-        if (in_order_) {
-          entries_ = allocator.allocate(count_);
-          phase_ = Phase::Build;
-        } else {
-          batch_order_ = allocator.allocate(batches_.size());
-          phase_ = Phase::Number;
+        // An integer key is worth measuring where it can share a word: with a neighbour, or with its own
+        // null flag.
+        const auto integer = [&](std::size_t k) {
+          return k < keys_.size() && (keys_[k].kind == Kind::Signed || keys_[k].kind == Kind::Unsigned);
+        };
+        bool measure = false;
+        for (std::size_t k = 0; k < keys_.size(); ++k) {
+          keys_[k].measured = integer(k) && (keys_[k].has_nulls || (k && integer(k - 1)) || integer(k + 1));
+          measure |= keys_[k].measured;
         }
+        if (measure) phase_ = Phase::Measure;
+        else index_rows();
+        break;
+      }
+      case Phase::Measure: {
+        while (budget && build_batch_ < batches_.size()) {
+          auto& state = keys_[measure_key_];
+          const auto& batch = batches_[build_batch_];
+          if (state.measured) {
+            const auto& column = Columns(batch)[state.key.column];
+            const auto to = run_begin_ + std::min<uint64_t>(budget, batch.num_rows() - run_begin_);
+            budget -= to - run_begin_;
+            for (; run_begin_ < to; ++run_begin_) {
+              if (!Valid(column, run_begin_)) continue;
+              const auto word = IntegerWord(state, column, run_begin_);
+              state.low = std::min(state.low, word);
+              state.high = std::max(state.high, word);
+            }
+            if (run_begin_ < batch.num_rows()) break;
+          }
+          run_begin_ = 0;
+          if (++measure_key_ == keys_.size()) {
+            measure_key_ = 0;
+            ++build_batch_;
+            budget -= std::min<std::size_t>(budget, 1);
+          }
+        }
+        if (build_batch_ < batches_.size()) break;
+        build_batch_ = 0;
+        Pack();
+        index_rows();
         break;
       }
       case Phase::Number: {
@@ -1889,6 +1993,8 @@ struct GatherSource {
   const std::byte* values;
   const uint8_t* validity;
   uint64_t offset;
+  // Bytes a decimal is stored in where that is fewer than its type's 16, else 0.
+  uint8_t narrow;
 };
 
 // Copies column `c` of each row into `out`, and sets the row's bit in `valid`
@@ -1905,6 +2011,30 @@ void GatherWidth(std::span<const GatherSource> sources, std::span<const SortRow>
   }
 }
 
+// The same for a decimal column that some batches store in 4 or 8 bytes. Every value is written in 16.
+void GatherDecimals(std::span<const GatherSource> sources, std::span<const SortRow> rows, bool any_nulls,
+                    std::byte* out, uint8_t* valid) {
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    const auto& source = sources[rows[i].batch];
+    const auto index = source.offset + rows[i].row;
+    if (any_nulls && source.validity && !bits::GetBit(source.validity, index)) continue;
+    if (any_nulls && valid) valid[i / 8] |= uint8_t(1 << (i % 8));
+    Int128 value;
+    if (source.narrow == 8) {
+      int64_t stored;
+      std::memcpy(&stored, source.values + index * 8, 8);
+      value = stored;
+    } else if (source.narrow == 4) {
+      int32_t stored;
+      std::memcpy(&stored, source.values + index * 4, 4);
+      value = stored;
+    } else {
+      std::memcpy(&value, source.values + index * 16, 16);
+    }
+    std::memcpy(out + i * 16, &value, 16);
+  }
+}
+
 bool GatherFixedWidth(std::pmr::memory_resource* resource, std::span<const Batch> batches,
                       std::span<const SortRow> rows, std::size_t c, std::size_t width, std::byte* out, uint8_t* valid) {
   std::pmr::vector<GatherSource> sources(resource);
@@ -1915,14 +2045,18 @@ bool GatherFixedWidth(std::pmr::memory_resource* resource, std::span<const Batch
     if (error.code() != ErrorCode::ResourceLimit) throw;
     return false;
   }
-  bool any_nulls = false;
+  bool any_nulls = false, any_narrow = false;
   for (const auto& batch : batches) {
     const auto& column = Columns(batch)[c];
     const auto* validity = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
     any_nulls |= validity != nullptr;
-    sources.push_back({column.values.data(), validity, column.offset});
+    any_narrow |= column.value_width != 0;
+    sources.push_back({column.values.data(), validity, column.offset, column.value_width});
   }
-  switch (width) {
+  if (any_narrow) {
+    if (width != 16) return false;
+    GatherDecimals(sources, rows, any_nulls, out, valid);
+  } else switch (width) {
     case 1: GatherWidth<1>(sources, rows, any_nulls, out, valid); break;
     case 2: GatherWidth<2>(sources, rows, any_nulls, out, valid); break;
     case 4: GatherWidth<4>(sources, rows, any_nulls, out, valid); break;
@@ -1980,8 +2114,7 @@ Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memo
     auto* valid = validity.data();
     // Where the output has at least a row for each batch, find each batch's
     // column once and copy values of one constant width.
-    const bool plain = field.type != Type::Boolean && batches.size() <= count &&
-        std::ranges::none_of(batches, [&](const Batch& batch) { return Columns(batch)[c].value_width != 0; });
+    const bool plain = field.type != Type::Boolean && batches.size() <= count;
     if (plain && GatherFixedWidth(resource, batches, rows, c, width, out, reinterpret_cast<uint8_t*>(valid))) {
       columns.push_back({std::move(values).Freeze(), std::move(validity).Freeze()});
       continue;

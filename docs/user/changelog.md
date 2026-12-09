@@ -10,6 +10,10 @@ published to PyPI.
 
 ## Unreleased
 
+- `ORDER BY` on two or more integer, date or timestamp columns is faster:
+  sorting 15 million orders by customer and then date takes about 2.0
+  seconds where it took about 2.8, and a window partitioned by one such
+  column and ordered by another finishes about a second sooner.
 - Added opt-in `python_tables=True` to `qe.sql()`, `qe.execute()`,
   `Session.sql()` and `Session.execute()` (when `tables=` is omitted) to resolve
   missing unqualified table names from the caller's Python locals and globals.
@@ -22,11 +26,9 @@ published to PyPI.
   normalization so nested Polars columns such as `list[str]`, structs with
   strings, `list[Categorical]` and maps with string views or dictionary keys
   import cleanly.
-- A distinct count beside other aggregates no longer fails for want of memory
-  where the sorting plan it replaced in 0.3.0 would have fitted. If the grouping
-  plan outgrows the query's memory limit, the query runs again on the sorting
-  plan. This applies to queries over tables and files; a query over a one-shot
-  Arrow stream, or one written to Parquet, fails as before.
+- `ORDER BY` and window functions over a Parquet table are faster when the
+  rows carry a decimal column of up to 18 digits: sorting 15 million orders
+  with their total price takes about 1.8 seconds where it took about 3.2.
 - String hashing on Windows now uses a word-at-a-time 64-bit hash across
   grouping, joins, string deduplication, and spill files, and spill staging
   buffers scale to match sort frame sizes to cut spill I/O system calls.

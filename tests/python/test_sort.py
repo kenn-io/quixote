@@ -465,6 +465,73 @@ def _sort_fixture(rows):
     return columns, pa.table(arrays)
 
 
+@functools.cache
+def _integer_key_fixture(rows):
+    import datetime
+    import random
+
+    rng = random.Random(20261209)
+
+    def some(values, nulls=8):
+        # A few values each, so rows tie on one key and the next key decides.
+        return [None if nulls and rng.randrange(nulls) == 0 else rng.choice(values) for _ in range(rows)]
+    spread = lambda low, high, count=20: [low, high] + [rng.randrange(low, high + 1) for _ in range(count)]
+    columns = {
+        "id": list(range(rows)),
+        # 40 and 24 bits fill a word exactly. With a null flag the pair is one bit too wide.
+        "bits40": some(spread(0, 2**40 - 1), nulls=0),
+        "bits24": some(spread(-2**23, 2**23 - 1), nulls=0),
+        "bits24_nulls": some(spread(-2**23, 2**23 - 1)),
+        "tiny": some(spread(-3, 3)),
+        "day": some([date.fromordinal(730000 + n) for n in spread(-400, 400)]),
+        "flag": some([False, True]),
+        "stamp": some([datetime.datetime(1970, 1, 1) + datetime.timedelta(microseconds=n) for n in spread(0, 2**50)], nulls=0),
+        # Values on both sides of the sign bit, and the whole range of 64 bits.
+        "unsigned": some(spread(2**63 - 1000, 2**63 + 1000)),
+        "extremes": some(spread(-2**63, 2**63 - 1)),
+        "constant": [7] * rows,
+        "all_null": [None] * rows,
+        "money": some([Decimal(n).scaleb(-2) for n in spread(-500, 500)]),
+        "text": some(["", "a", "ab", "b"]),
+    }
+    types = {"id": pa.int64(), "bits40": pa.int64(), "bits24": pa.int32(), "bits24_nulls": pa.int32(), "tiny": pa.int8(),
+             "day": pa.date32(), "flag": pa.bool_(), "stamp": pa.timestamp("us"), "unsigned": pa.uint64(),
+             "extremes": pa.int64(), "constant": pa.int32(), "all_null": pa.int32(), "money": pa.decimal128(9, 2),
+             "text": pa.string()}
+    arrays = {name: pa.array(values, types[name]) for name, values in columns.items()}
+    # Nulls that hide different stored values must still tie.
+    stored = [rng.randrange(-5, 5) for _ in range(rows)]
+    valid = [rng.randrange(3) != 0 for _ in range(rows)]
+    bitmap = bytearray((rows + 7) // 8)
+    for row, keep in enumerate(valid):
+        bitmap[row // 8] |= keep << (row % 8)
+    arrays["masked"] = pa.Array.from_buffers(pa.int64(), rows, [pa.py_buffer(bytes(bitmap)), pa.array(stored, pa.int64()).buffers()[1]])
+    columns["masked"] = [value if keep else None for value, keep in zip(stored, valid)]
+    return columns, pa.table(arrays)
+
+
+def test_sort_by_several_integer_keys_matches_a_stable_comparison_sort():
+    import itertools
+    import random
+
+    # Fewer rows than the counting sort for keys of few values takes, so every order here is the key sort's.
+    rows = 2000
+    columns, table = _integer_key_fixture(rows)
+    batches = pa.Table.from_batches([b for at in range(0, rows, 331) for b in table.slice(at, 331).to_batches()])
+    rng = random.Random(5)
+    names = [name for name in columns if name != "id"]
+    placed = lambda name: (name, rng.random() < 0.5, rng.random() < 0.5)
+    orders = [[placed(a), placed(b)] for a, b in itertools.permutations(names, 2)]
+    orders += [[placed(name) for name in rng.sample(names, rng.randrange(3, 7))] for _ in range(40)]
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        session.register("t", batches)
+        for keys in orders:
+            order = ", ".join(f"{name} {'DESC' if descending else 'ASC'} NULLS {'FIRST' if first else 'LAST'}"
+                              for name, descending, first in keys)
+            result = pa.table(session.sql(f"SELECT id FROM t ORDER BY {order}").collect())
+            assert result.column("id").to_pylist() == _reference_order(columns, keys), keys
+
+
 @pytest.mark.parametrize("workers", [1, 4])
 def test_sort_matches_a_stable_comparison_sort_for_every_key_type(workers):
     # 70,000 rows take more than one step of the key sort, in batches that end mid-run.
@@ -490,3 +557,40 @@ def test_sort_matches_a_stable_comparison_sort_for_every_key_type(workers):
         carried = pa.table(session.sql(f"SELECT narrow, wide, small_money, money, text FROM t ORDER BY {order}").collect())
         for name in carried.column_names:
             assert carried.column(name).to_pylist() == [columns[name][row] for row in expected], name
+
+
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="Parquet component")
+def test_sorted_rows_keep_decimals_stored_in_fewer_bytes(tmp_path):
+    import random
+    import pyarrow.parquet as pq
+
+    rng = random.Random(11)
+    rows = 6000
+
+    def decimals(digits, scale):
+        # Negative values need their sign carried into the wider value.
+        return pa.array([None if rng.random() < 0.1 else Decimal(rng.randrange(-10**digits + 1, 10**digits)).scaleb(-scale)
+                         for _ in range(rows)], pa.decimal128(digits, scale))
+    ids = list(range(2 * rows))
+    rng.shuffle(ids)
+    tables = [pa.table({"id": ids[i * rows:(i + 1) * rows], "small": decimals(9, 2), "medium": decimals(18, 4),
+                        "large": decimals(38, 6)}) for i in range(2)]
+    # A Parquet scan keeps the first two columns in 4 and 8 bytes, and a table in memory keeps every
+    # decimal in 16. Sorted together by a shuffled id, one output batch takes rows of both.
+    path = tmp_path / "scanned.parquet"
+    pq.write_table(tables[0], path, use_dictionary=False, store_decimal_as_integer=True)
+    expected = pa.concat_tables(tables).sort_by("id")
+    both = "(SELECT id, small, medium, large FROM scanned UNION ALL SELECT id, small, medium, large FROM held)"
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session:
+        session.register("scanned", str(path))
+        session.register("held", tables[1])
+        actual = pa.table(session.sql(f"SELECT * FROM {both} t ORDER BY id").collect())
+        assert actual.to_pydict() == expected.to_pydict()
+        # The same rows through an operator that reads the sorted batches.
+        ranked = pa.table(session.sql(f"SELECT *, row_number() OVER (ORDER BY id) AS n FROM {both} t").collect())
+        ranked = ranked.sort_by("id")
+        assert ranked.drop(["n"]).to_pydict() == expected.to_pydict()
+        assert ranked["n"].to_pylist() == list(range(1, 2 * rows + 1))
+        # The scan alone, where every batch stores the column narrow.
+        alone = pa.table(session.sql("SELECT * FROM scanned ORDER BY id").collect())
+        assert alone.to_pydict() == tables[0].sort_by("id").to_pydict()
