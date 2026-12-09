@@ -443,10 +443,12 @@ class SortState {
       } else if (ranks_) {
         sorted_ = ranks_->Step(order_.rows);
         if (sorted_) ranks_.reset();
-      } else if (keys_ || (!compared_ && KeyOrder::Supports(order_keys_, batches_))) {
+      } else if (keys_ || (!compared_ && KeyOrder::Supports(order_keys_))) {
         if (!keys_) keys_.emplace(resource_.get(), order_keys_, batches_, batch_numbers_);
-        sorted_ = keys_->Step(order_.rows);
-        if (sorted_) keys_.reset();
+        const auto status = keys_->Step(order_.rows);
+        if (status != KeyOrder::Status::Working) keys_.reset();
+        sorted_ = status == KeyOrder::Status::Sorted;
+        compared_ = status == KeyOrder::Status::TooLarge;
       } else {
         compared_ = true;
         std::size_t comparisons = 0;
@@ -1556,11 +1558,8 @@ uint64_t FloatWord(double value) {
 }
 }  // namespace
 
-bool KeyOrder::Supports(std::span<const Key> keys, std::span<const Batch> batches) {
-  if (keys.empty() || batches.size() > UINT32_MAX) return false;
-  for (const auto& batch : batches)
-    if (batch.num_rows() > UINT32_MAX) return false;
-  return std::ranges::all_of(keys, [](const Key& key) {
+bool KeyOrder::Supports(std::span<const Key> keys) {
+  return !keys.empty() && std::ranges::all_of(keys, [](const Key& key) {
     switch (key.type.id()) {
       case TypeId::Boolean: case TypeId::Int8: case TypeId::Int16: case TypeId::Int32: case TypeId::Int64:
       case TypeId::UInt8: case TypeId::UInt16: case TypeId::UInt32: case TypeId::UInt64:
@@ -1575,34 +1574,26 @@ bool KeyOrder::Supports(std::span<const Key> keys, std::span<const Batch> batche
 
 KeyOrder::KeyOrder(std::pmr::memory_resource* resource, std::span<const Key> keys, std::span<const Batch> batches,
                    std::span<const uint64_t> batch_numbers, std::size_t quantum)
-    : resource_(resource), keys_(resource), batches_(batches), batch_order_(resource), pending_(resource),
+    : resource_(resource), keys_(resource), batches_(batches), batch_numbers_(batch_numbers), unfinished_(resource),
       quantum_(std::max<std::size_t>(quantum, 1)) {
   keys_.reserve(keys.size());
   for (const auto& key : keys) {
+    // A decimal is one signed word until a batch stores it sixteen bytes wide.
     Kind kind = Kind::Signed;
-    bool has_nulls = false, narrow = true;
-    for (const auto& batch : batches) {
-      const auto& column = Columns(batch)[key.column];
-      has_nulls |= column.validity.size() != 0;
-      narrow &= column.value_width == 4 || column.value_width == 8;
-    }
     if (key.type.has_byte_offsets()) kind = Kind::Text;
     else if (key.type == Type::Float32) kind = Kind::Float32;
     else if (key.type == Type::Float64) kind = Kind::Float64;
     else if (key.type == Type::UInt64) kind = Kind::Unsigned;
-    else if (key.type.id() == TypeId::Decimal128 && !narrow) kind = Kind::WideDecimal;
-    keys_.push_back({key, kind, has_nulls});
+    keys_.push_back({key, kind, false});
   }
-  batch_order_.resize(batches.size());
-  for (uint32_t i = 0; i < batch_order_.size(); ++i) batch_order_[i] = i;
-  std::ranges::stable_sort(batch_order_, {}, [&](uint32_t batch) { return batch_numbers[batch]; });
-  for (const auto& batch : batches) count_ += batch.num_rows();
 }
 
 KeyOrder::~KeyOrder() {
   std::pmr::polymorphic_allocator<Entry> allocator(resource_);
   if (entries_) allocator.deallocate(entries_, count_);
   if (scratch_) allocator.deallocate(scratch_, count_);
+  if (batch_order_) allocator.deallocate(batch_order_, batches_.size());
+  if (batch_scratch_) allocator.deallocate(batch_scratch_, batches_.size());
 }
 
 uint64_t KeyOrder::Word(const Entry& entry, uint32_t index, uint32_t part) const {
@@ -1657,34 +1648,27 @@ bool KeyOrder::Advance(uint32_t& index, uint32_t& part, uint64_t word) const {
   return index < keys_.size();
 }
 
-void KeyOrder::CloseRun(std::size_t begin, std::size_t end) {
-  if (end - begin < 2) return;
-  Range next{begin, end, range_.key, range_.part};
-  if (Advance(next.key, next.part, entries_[begin].word)) pending_.push_back(next);
+void KeyOrder::Begin(const Range& range) {
+  range_ = range;
+  position_ = range.begin;
+  differing_ = 0;
+  phase_ = range.end - range.begin <= kInsertionRows ? Phase::Small : Phase::Fill;
 }
 
-void KeyOrder::SortSmall(const Range& range) {
-  auto* first = entries_ + range.begin;
-  auto* last = entries_ + range.end;
-  for (auto* entry = first; entry != last; ++entry) entry->word = Word(*entry, range.key, range.part);
+void KeyOrder::SortSmall() {
+  auto* first = entries_ + range_.begin;
+  auto* last = entries_ + range_.end;
+  for (auto* entry = first; entry != last; ++entry) entry->word = Word(*entry, range_.key, range_.part);
   for (auto* entry = first + 1; entry != last; ++entry) {
     const auto moved = *entry;
     auto* slot = entry;
     for (; slot != first && moved.word < slot[-1].word; --slot) *slot = slot[-1];
     *slot = moved;
   }
-  range_ = range;
-  auto run = range.begin;
-  for (auto i = range.begin + 1; i < range.end; ++i) {
-    if (entries_[i].word == entries_[run].word) continue;
-    CloseRun(run, i);
-    run = i;
-  }
-  CloseRun(run, range.end);
 }
 
 // Chooses the bytes that differ within the range, lowest first. An odd count
-// takes one more pass on a byte that does not, so the rows end in `entries_`.
+// takes one more pass on a byte that does not, so the rows end where they began.
 void KeyOrder::BeginPass() {
   pass_count_ = 0;
   uint8_t same = 8;
@@ -1699,7 +1683,14 @@ void KeyOrder::BeginPass() {
   offsets_.fill(0);
 }
 
-bool KeyOrder::Step(std::pmr::vector<SortRow>& rows) {
+// The two arrays the radix passes move entries between: the batches' while
+// those are put in source order, then the rows'.
+KeyOrder::Entry* KeyOrder::Side(bool scratch) const {
+  if (ordering_batches_) return scratch ? batch_scratch_ : batch_order_;
+  return scratch ? scratch_ : entries_;
+}
+
+KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& rows) {
   std::pmr::polymorphic_allocator<Entry> allocator(resource_);
   auto budget = quantum_;
   // Visits up to the budget of rows from `position_`, and returns where it stopped.
@@ -1710,19 +1701,54 @@ bool KeyOrder::Step(std::pmr::vector<SortRow>& rows) {
   };
   while (budget) {
     switch (phase_) {
-      case Phase::Start:
+      case Phase::Inspect: {
+        if (batches_.size() > UINT32_MAX) return Status::TooLarge;
+        for (; budget && position_ < batches_.size(); ++position_) {
+          const auto& batch = batches_[position_];
+          if (batch.num_rows() > UINT32_MAX) return Status::TooLarge;
+          in_order_ &= !position_ || batch_numbers_[position_ - 1] <= batch_numbers_[position_];
+          count_ += batch.num_rows();
+          for (auto& [key, kind, has_nulls] : keys_) {
+            const auto& column = Columns(batch)[key.column];
+            has_nulls |= column.validity.size() != 0;
+            if (key.type.id() == TypeId::Decimal128 && column.value_width != 4 && column.value_width != 8)
+              kind = Kind::WideDecimal;
+          }
+          budget -= std::min(budget, keys_.size());
+        }
+        if (position_ < batches_.size()) break;
         if (rows.size() != count_) throw EngineError(ErrorCode::Internal, "sort index does not match its batches");
         std::pmr::vector<SortRow>(rows.get_allocator()).swap(rows);
         if (!count_) {
           phase_ = Phase::Done;
-          return true;
+          return Status::Sorted;
         }
-        entries_ = allocator.allocate(count_);
-        phase_ = Phase::Build;
+        position_ = 0;
+        if (in_order_) {
+          entries_ = allocator.allocate(count_);
+          phase_ = Phase::Build;
+        } else {
+          batch_order_ = allocator.allocate(batches_.size());
+          phase_ = Phase::Number;
+        }
         break;
+      }
+      case Phase::Number: {
+        for (const auto to = stop(batches_.size()); position_ < to; ++position_) {
+          batch_order_[position_] = {batch_numbers_[position_], uint32_t(position_), 0};
+          differing_ |= batch_numbers_[position_] ^ batch_numbers_[0];
+        }
+        if (position_ < batches_.size()) break;
+        batch_scratch_ = allocator.allocate(batches_.size());
+        ordering_batches_ = true;
+        range_ = {0, batches_.size(), 0, 0};
+        BeginPass();
+        phase_ = Phase::Count;
+        break;
+      }
       case Phase::Build: {
-        while (budget && build_batch_ < batch_order_.size()) {
-          const auto batch = batch_order_[build_batch_];
+        while (budget && build_batch_ < batches_.size()) {
+          const auto batch = batch_order_ ? batch_order_[build_batch_].batch : uint32_t(build_batch_);
           const auto batch_rows = batches_[batch].num_rows();
           const auto take = std::min<uint64_t>(budget, batch_rows - run_begin_);
           for (uint64_t i = 0; i < take; ++i)
@@ -1733,32 +1759,33 @@ bool KeyOrder::Step(std::pmr::vector<SortRow>& rows) {
           if (run_begin_ == batch_rows) {
             ++build_batch_;
             run_begin_ = 0;
+            budget -= std::min<std::size_t>(budget, 1);
           }
         }
-        if (build_batch_ == batch_order_.size()) {
-          pending_.push_back({0, count_, 0, 0});
-          phase_ = Phase::Next;
+        if (build_batch_ == batches_.size()) {
+          if (batch_order_) allocator.deallocate(std::exchange(batch_order_, nullptr), batches_.size());
+          Begin({0, count_, 0, 0});
         }
         break;
       }
       case Phase::Next:
-        if (pending_.empty()) {
+        if (unfinished_.empty()) {
           if (scratch_) allocator.deallocate(std::exchange(scratch_, nullptr), count_);
           rows.reserve(count_);
           position_ = 0;
           phase_ = Phase::Emit;
           break;
         }
-        range_ = pending_.back();
-        pending_.pop_back();
-        if (range_.end - range_.begin <= kInsertionRows) {
-          budget -= std::min(budget, range_.end - range_.begin);
-          SortSmall(range_);
-          break;
-        }
-        position_ = range_.begin;
-        differing_ = 0;
-        phase_ = Phase::Fill;
+        range_ = unfinished_.back();
+        unfinished_.pop_back();
+        position_ = run_begin_ = range_.begin;
+        phase_ = Phase::Runs;
+        break;
+      case Phase::Small:
+        budget -= std::min(budget, range_.end - range_.begin);
+        SortSmall();
+        run_begin_ = range_.begin;
+        phase_ = Phase::Runs;
         break;
       case Phase::Fill: {
         if (position_ == range_.begin) first_word_ = Word(entries_[position_], range_.key, range_.part);
@@ -1768,9 +1795,9 @@ bool KeyOrder::Step(std::pmr::vector<SortRow>& rows) {
           differing_ |= entry.word ^ first_word_;
         }
         if (position_ < range_.end) break;
+        run_begin_ = range_.begin;
         if (!differing_) {
-          CloseRun(range_.begin, range_.end);
-          phase_ = Phase::Next;
+          phase_ = Phase::Runs;  // the whole range is one run
           break;
         }
         if (!scratch_) scratch_ = allocator.allocate(count_);
@@ -1779,7 +1806,7 @@ bool KeyOrder::Step(std::pmr::vector<SortRow>& rows) {
         break;
       }
       case Phase::Count: {
-        const auto* source = in_scratch_ ? scratch_ : entries_;
+        const auto* source = Side(in_scratch_);
         const auto shift = 8 * passes_[pass_];
         for (const auto to = stop(range_.end); position_ < to; ++position_)
           ++offsets_[(source[position_].word >> shift) & 0xFF];
@@ -1791,8 +1818,8 @@ bool KeyOrder::Step(std::pmr::vector<SortRow>& rows) {
         break;
       }
       case Phase::Scatter: {
-        const auto* source = in_scratch_ ? scratch_ : entries_;
-        auto* target = in_scratch_ ? entries_ : scratch_;
+        const auto* source = Side(in_scratch_);
+        auto* target = Side(!in_scratch_);
         const auto shift = 8 * passes_[pass_];
         for (const auto to = stop(range_.end); position_ < to; ++position_)
           target[offsets_[(source[position_].word >> shift) & 0xFF]++] = source[position_];
@@ -1802,21 +1829,44 @@ bool KeyOrder::Step(std::pmr::vector<SortRow>& rows) {
         offsets_.fill(0);
         if (++pass_ < pass_count_) {
           phase_ = Phase::Count;
-          break;
+        } else if (ordering_batches_) {
+          ordering_batches_ = false;
+          allocator.deallocate(std::exchange(batch_scratch_, nullptr), batches_.size());
+          entries_ = allocator.allocate(count_);
+          phase_ = Phase::Build;
+        } else {
+          phase_ = Phase::Runs;
         }
-        run_begin_ = range_.begin;
-        phase_ = Phase::Runs;
         break;
       }
       case Phase::Runs: {
-        for (const auto to = stop(range_.end); position_ < to; ++position_) {
+        // Rows from `run_begin_` up to `position_` share a word. Scans to the
+        // end of the next run that needs another word to order it.
+        const auto first = position_;
+        const auto to = position_ + std::min(budget, range_.end - position_);
+        Range run{};
+        const auto unordered = [&](std::size_t end) {
+          run = {run_begin_, end, range_.key, range_.part};
+          return end - run_begin_ > 1 && Advance(run.key, run.part, entries_[run_begin_].word);
+        };
+        bool found = false;
+        for (; position_ < to; ++position_) {
           if (entries_[position_].word == entries_[run_begin_].word) continue;
-          CloseRun(run_begin_, position_);
+          if ((found = unordered(position_))) break;
           run_begin_ = position_;
         }
-        if (position_ < range_.end) break;
-        CloseRun(run_begin_, range_.end);
-        phase_ = Phase::Next;
+        budget -= position_ - first;
+        if (found) {
+          // Order the run now and come back for the rows after it, so that
+          // what waits is one range a key word and not one a run.
+          unfinished_.push_back({position_, range_.end, range_.key, range_.part});
+        } else if (position_ < range_.end) {
+          break;  // this step's visits are used up
+        } else if (!unordered(range_.end)) {
+          phase_ = Phase::Next;
+          break;
+        }
+        Begin(run);
         break;
       }
       case Phase::Emit: {
@@ -1825,13 +1875,13 @@ bool KeyOrder::Step(std::pmr::vector<SortRow>& rows) {
         if (position_ < count_) break;
         allocator.deallocate(std::exchange(entries_, nullptr), count_);
         phase_ = Phase::Done;
-        return true;
+        return Status::Sorted;
       }
       case Phase::Done:
-        return true;
+        return Status::Sorted;
     }
   }
-  return false;
+  return Status::Working;
 }
 
 namespace {

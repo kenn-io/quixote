@@ -349,16 +349,92 @@ void KeyOrderMatchesStableComparisonSort() {
       std::pmr::vector<SortRow> rows(&resource);
       for (std::size_t b = 0; b < batches.size(); ++b)
         for (uint64_t r = 0; r < batches[b].num_rows(); ++r) rows.push_back({b, r});
-      CHECK(KeyOrder::Supports(keys, batches));
+      CHECK(KeyOrder::Supports(keys));
       KeyOrder order(&resource, keys, batches, numbers, quantum);
       std::size_t steps = 1;
-      while (!order.Step(rows)) CHECK(++steps < 100 * expected.size());
+      while (order.Step(rows) != KeyOrder::Status::Sorted) CHECK(++steps < 100 * expected.size());
       CHECK((steps > 100) == (quantum == 97));
       CHECK(rows.size() == expected.size());
       for (std::size_t i = 0; i < rows.size(); ++i)
         CHECK(rows[i].batch == expected[i].batch && rows[i].row == expected[i].row);
     }
   }
+  CHECK(ledger->stats().working_live_bytes == 0);
+}
+
+// Half a million tied pairs once queued one range each, which took a third
+// more memory than the index and its scratch copy. The sort has to fit a
+// budget with room for those two and little else.
+void KeyOrderOrdersTiedRunsWithinTheIndexMemory() {
+  using namespace quixote::detail;
+  constexpr int64_t count = 1 << 16;
+  const Schema schema{{{"pair", Type::Int64, false, {}}, {"x", Type::Int64, false, {}}}, {}};
+  std::vector<std::vector<Cell>> columns(2);
+  for (int64_t i = 0; i < count; ++i) {
+    columns[0].push_back((count - 1 - i) / 2);
+    columns[1].push_back(1 - i % 2);
+  }
+  const std::vector<Batch> batches{FixtureBatch(schema, columns)};
+  const std::vector<uint64_t> numbers{0};
+  const std::vector<KeyOrder::Key> keys{{0, Type::Int64, false, false}, {1, Type::Int64, false, false}};
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 2 * count * sizeof(SortRow) + 65536);
+  BudgetResource resource(budget);
+  {
+    std::pmr::vector<SortRow> rows(&resource);
+    rows.reserve(count);
+    for (uint64_t r = 0; r < count; ++r) rows.push_back({0, r});
+    KeyOrder order(&resource, keys, batches, numbers);
+    while (order.Step(rows) != KeyOrder::Status::Sorted) {}
+    CHECK(rows.size() == count);
+    // The pairs descend through the source and so does x within each pair: the order is the source reversed.
+    for (uint64_t i = 0; i < count; ++i) CHECK(rows[i].row == count - 1 - i);
+  }
+  CHECK(ledger->stats().working_live_bytes == 0);
+}
+
+// One-row batches cost a step as much as rows do: looking them over and
+// putting them in source order is spread over steps, never done in one.
+void KeyOrderSpreadsBatchWorkOverSteps() {
+  using namespace quixote::detail;
+  constexpr std::size_t count = 3000, quantum = 100;
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  const auto one_row = FixtureBatch(schema, {{Cell{int64_t{7}}}});
+  const std::vector<Batch> many(count, one_row);
+  std::vector<Cell> values(count, Cell{int64_t{7}});
+  const std::vector<Batch> one{FixtureBatch(schema, {values})};
+  const std::vector<KeyOrder::Key> keys{{0, Type::Int64, false, false}};
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 16 << 20);
+  BudgetResource resource(budget);
+  // Every row ties, so the rows come out in source order. Returns the steps taken.
+  const auto sort = [&](std::span<const Batch> batches, std::span<const uint64_t> numbers) {
+    std::pmr::vector<SortRow> rows(&resource);
+    for (std::size_t b = 0; b < batches.size(); ++b)
+      for (uint64_t r = 0; r < batches[b].num_rows(); ++r) rows.push_back({b, r});
+    KeyOrder order(&resource, keys, batches, numbers, quantum);
+    std::size_t steps = 1;
+    while (order.Step(rows) != KeyOrder::Status::Sorted) CHECK(++steps < 100 * count);
+    CHECK(rows.size() == count);
+    if (batches.size() > 1) {
+      for (std::size_t i = 0; i < count; ++i) CHECK(rows[i].row == 0);
+      for (std::size_t i = 1; i < count; ++i) CHECK(numbers[rows[i - 1].batch] < numbers[rows[i].batch]);
+    }
+    return steps;
+  };
+  std::vector<uint64_t> arrival(count), scattered(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    arrival[i] = i;
+    scattered[i] = i * 7919 % count * 65537;  // distinct numbers that differ in each of four bytes
+  }
+  const std::vector<uint64_t> single{0};
+  const auto one_batch = sort(one, single);
+  const auto in_order = sort(many, arrival);
+  const auto out_of_order = sort(many, scattered);
+  // A batch is visited twice, when it is looked over and when its rows are numbered.
+  CHECK(in_order >= one_batch + 2 * (count - 1) / quantum);
+  // Batches out of order are numbered, then counted and moved once for each byte of their numbers.
+  CHECK(out_of_order >= in_order + 9 * count / quantum);
   CHECK(ledger->stats().working_live_bytes == 0);
 }
 
@@ -1186,5 +1262,7 @@ int main() {
   IndependentQueryRunsDuringSorting(true, 24);
   SortStepsBoundComparisonsAndPreserveRows();
   KeyOrderMatchesStableComparisonSort();
+  KeyOrderOrdersTiedRunsWithinTheIndexMemory();
+  KeyOrderSpreadsBatchWorkOverSteps();
   MergeWorkspaceUsesQueryBudget();
 }

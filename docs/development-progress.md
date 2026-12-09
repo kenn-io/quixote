@@ -877,8 +877,12 @@ Still open at 64 cores:
   next key, so only rows that tie are looked at again. A word holds a null
   flag for a column with a validity buffer, then the value; a string takes
   one word for every seven bytes. Each pass is stable and the rows start in
-  source order, so ties keep it, and a step still visits a bounded number of
-  rows (65,536) before it yields. Writing the sorted rows out was the larger
+  source order, so ties keep it. A run is ordered as soon as it is found, and
+  only the rest of the range it came from waits, so the working memory is the
+  index and one scratch copy however many rows tie. A step still visits a
+  bounded number of rows or batches (65,536) before it yields: looking the
+  batches over, and putting them in source order when they arrived out of
+  it, count against the same bound. Writing the sorted rows out was the larger
   cost once the ordering was fast, at about 40 ns a value: it looked up the
   batch and column for every value. It now finds each batch's column once
   and copies values of one constant width. Measured on a shared 128-CPU host
