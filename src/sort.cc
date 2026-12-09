@@ -1908,7 +1908,13 @@ void GatherWidth(std::span<const GatherSource> sources, std::span<const SortRow>
 bool GatherFixedWidth(std::pmr::memory_resource* resource, std::span<const Batch> batches,
                       std::span<const SortRow> rows, std::size_t c, std::size_t width, std::byte* out, uint8_t* valid) {
   std::pmr::vector<GatherSource> sources(resource);
-  sources.reserve(batches.size());
+  // The table only makes the copy faster. A query without room for it copies row by row.
+  try {
+    sources.reserve(batches.size());
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+    return false;
+  }
   bool any_nulls = false;
   for (const auto& batch : batches) {
     const auto& column = Columns(batch)[c];

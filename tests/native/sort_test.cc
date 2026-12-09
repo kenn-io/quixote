@@ -438,6 +438,36 @@ void KeyOrderSpreadsBatchWorkOverSteps() {
   CHECK(ledger->stats().working_live_bytes == 0);
 }
 
+// Copying sorted rows out keeps a table of each batch's column, which is
+// scratch for a faster copy. Where a batch holds one row the table is three
+// times an output column of integers. A query with room for the output and
+// not for the table still gets its rows.
+void SortedRowsCopyWithoutRoomForTheBatchTable() {
+  using namespace quixote::detail;
+  constexpr std::size_t count = 4096;
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  std::vector<Batch> batches;
+  std::vector<SortRow> rows;
+  for (std::size_t i = 0; i < count; ++i) {
+    batches.push_back(FixtureBatch(schema, {{Cell{int64_t(i)}}}));
+    rows.push_back({count - 1 - i, 0});
+  }
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 2 * count * sizeof(int64_t));
+  BudgetResource resource(budget);
+  {
+    const auto sorted = MaterializeRows(budget, &resource, schema, batches, rows);
+    CHECK(sorted.num_rows() == count);
+    const auto& column = Columns(sorted)[0];
+    for (std::size_t i = 0; i < count; ++i) {
+      int64_t value;
+      std::memcpy(&value, column.values.data() + (column.offset + i) * 8, 8);
+      CHECK(value == int64_t(count - 1 - i));
+    }
+  }
+  CHECK(ledger->stats().working_live_bytes == 0);
+}
+
 void MergeWorkspaceUsesQueryBudget() {
   using namespace quixote::detail;
   auto ledger = std::make_shared<MemoryLedger>();
@@ -1264,5 +1294,6 @@ int main() {
   KeyOrderMatchesStableComparisonSort();
   KeyOrderOrdersTiedRunsWithinTheIndexMemory();
   KeyOrderSpreadsBatchWorkOverSteps();
+  SortedRowsCopyWithoutRoomForTheBatchTable();
   MergeWorkspaceUsesQueryBudget();
 }
