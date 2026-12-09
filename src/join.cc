@@ -9,6 +9,7 @@
 #include "kernels_ext.h"
 #include "spill.h"
 #include "swiss_table.h"
+#include "text_hash.h"
 #include "utf8.h"
 #include "vendor/arrow/bit_util.h"
 #include <algorithm>
@@ -159,7 +160,7 @@ uint64_t JoinHash(const Batch& batch, const std::vector<size_t>& keys, uint32_t 
     if (!Valid(col, row)) { valid = false; break; }
     const auto type = batch.schema().fields[key].type;
     const UInt128 value = type.has_byte_offsets()
-        ? std::hash<std::string_view>{}(*StringAt(col, row))
+        ? HashText(*StringAt(col, row))
         : static_cast<UInt128>(KeyValue(type, col, row));
     hash = Mix(hash + UINT64_C(0x9e3779b97f4a7c15) + static_cast<uint64_t>(value));
     if (type.id() == TypeId::Decimal128)

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "spill.h"
 #include "profile.h"
+#include "text_hash.h"
 #include "utf8.h"
 #include "path_text.h"
 
@@ -9,7 +10,6 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
-#include <functional>
 #include <string_view>
 #if defined(_WIN32)
 #include "win32.h"
@@ -40,7 +40,7 @@ struct FrameHash {
     // Writer and reader visit logical fields in the same order, regardless
     // of how staging buffers split their I/O. Files live within one process.
     const std::string_view field(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-    value = (value ^ std::hash<std::string_view>{}(field)) * 1099511628211ULL;
+    value = (value ^ HashText(field)) * 1099511628211ULL;
   }
 };
 }  // namespace
@@ -221,7 +221,7 @@ void SpillFile::Read(uint64_t offset, std::span<std::byte> bytes) const {
 
 void SpillWriter::Write(SpillFile& file, const Batch& batch, const std::shared_ptr<QueryBudget>& budget) try {
   FrameHash hash;
-  auto staging = MutableBuffer::Allocate(budget, std::min<uint64_t>(16 * 1024, budget->state()->limit / 64 + 1));
+  auto staging = MutableBuffer::Allocate(budget, std::min<uint64_t>(16 * 1024, budget->state()->limit / 32 + 1));
   size_t used = 0;
   auto flush = [&] {
     file.Append({staging.data(), used});
@@ -307,7 +307,7 @@ std::optional<Batch> SpillReader::Next(const SpillFile& file, const Schema& sche
                                        const std::shared_ptr<QueryBudget>& budget) {
   if (offset_ == file.size()) return {};
   FrameHash hash;
-  const auto capacity = std::min<uint64_t>({4096, file.size() - offset_, budget->state()->limit / 64 + 1});
+  const auto capacity = std::min<uint64_t>({16 * 1024, file.size() - offset_, budget->state()->limit / 32 + 1});
   auto staging = MutableBuffer::Allocate(budget, capacity);
   uint64_t buffered_end = offset_;
   size_t buffered_size = 0;

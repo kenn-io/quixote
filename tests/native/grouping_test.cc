@@ -9,6 +9,7 @@
 #include "pipeline.h"
 #include "kernels_ext.h"
 #include "grouping.h"
+#include "text_hash.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -1192,6 +1193,66 @@ void StringPoolKeepsStringsInPlace() {
   CHECK(ledger->stats().working_live_bytes == 0);
 }
 
+void HashText64BoundariesAndDiffusion() {
+  using namespace quixote::detail;
+  // Empty and null views hash identically; zero runs of different lengths diverge.
+  CHECK(HashText64(std::string_view{}) == HashText64(""));
+  std::vector<uint64_t> zero_hashes;
+  for (size_t len = 0; len <= 40; ++len) {
+    zero_hashes.push_back(HashText64(std::string(len, '\0')));
+  }
+  std::sort(zero_hashes.begin(), zero_hashes.end());
+  CHECK(std::unique(zero_hashes.begin(), zero_hashes.end()) == zero_hashes.end());
+
+  // Every length across the 32-byte 4-lane, 8-byte word, and 1..7-byte tail paths
+  // is sensitive to single-bit changes in every lane and at start, middle, and end,
+  // and invariant to alignment.
+  for (size_t len : std::array<size_t, 18>{1, 7, 8, 9, 15, 16, 23, 24, 31, 32, 33, 39, 40, 63, 64, 65, 96, 100}) {
+    std::string base(len, '\0');
+    for (size_t i = 0; i < len; ++i) base[i] = static_cast<char>(i * 31 + 7);
+    const uint64_t h = HashText64(base);
+    std::vector<size_t> positions{size_t{0}, len / 2, len - 1};
+    for (size_t lane_offset : std::array<size_t, 4>{0, 8, 16, 24}) {
+      if (lane_offset < len) positions.push_back(lane_offset);
+    }
+    for (size_t pos : positions) {
+      std::string flipped = base;
+      flipped[pos] ^= static_cast<char>(0x80);
+      CHECK(HashText64(flipped) != h);
+    }
+    std::string padded(len + 8, '\xff');
+    for (size_t offset = 0; offset < 8; ++offset) {
+      std::memcpy(padded.data() + offset, base.data(), len);
+      CHECK(HashText64(std::string_view(padded.data() + offset, len)) == h);
+    }
+  }
+
+  // Lane and block order affect the hash (non-commutative across every lane pair and 32-byte block).
+  const std::string a(8, 'A'), b(8, 'B'), c(8, 'C'), d(8, 'D');
+  const uint64_t abcd = HashText64(a + b + c + d);
+  CHECK(HashText64(b + a + c + d) != abcd);
+  CHECK(HashText64(a + c + b + d) != abcd);
+  CHECK(HashText64(a + b + d + c) != abcd);
+  const std::string block1 = a + b + c + d;
+  const std::string block2 = d + c + b + a;
+  CHECK(HashText64(block1 + block2) != HashText64(block2 + block1));
+
+  // Keys differing only in high nibble (0x00 vs 0x10) must spread across all 16 low-bit
+  // partitions on both the 1..7-byte tail path and the 8-byte word path.
+  for (size_t key_len : std::array<size_t, 2>{7, 8}) {
+    uint32_t seen_partitions = 0;
+    const uint32_t count = uint32_t{1} << key_len;
+    for (uint32_t mask = 0; mask < count; ++mask) {
+      char key[8];
+      for (size_t bit = 0; bit < key_len; ++bit) {
+        key[bit] = (mask & (uint32_t{1} << bit)) ? char{0x10} : char{0x00};
+      }
+      seen_partitions |= uint32_t{1} << (HashText64(std::string_view(key, key_len)) & 15u);
+    }
+    CHECK(seen_partitions == 0xffffu);
+  }
+}
+
 int main(int argc, char** argv) {
   try {
     // Registered separately so the sanitizer run keeps each test within its timeout.
@@ -1225,6 +1286,7 @@ int main(int argc, char** argv) {
     DistinctCountRunsAgainSortedWhenItsGroupsOutgrowMemory();
     AnyValueStringsAreShared();
     StringPoolKeepsStringsInPlace();
+    HashText64BoundariesAndDiffusion();
     MergeYieldsAndCancels(false); MergeYieldsAndCancels(true);
     IdleMergeContextSleeps();
     FinalGroupWakeCanRunCancellationHook();

@@ -600,13 +600,33 @@ def test_compare_round_reports_paired_consistency_and_validation() -> None:
     )
     assert res_spike.status == "no_regression" and res_spike.regressed_queries == []
 
-    # Slower in BOTH paired rounds (> +5% and > +50 ms) -> slower.
-    head_consistent = [_eval_report({"Q01": 1000.0, "Q02": 570.0}), _eval_report({"Q01": 1000.0, "Q02": 565.0})]
+    # Slower in BOTH paired rounds (> +8% and > +100 ms) -> slower, with round totals rendered.
+    head_consistent = [_eval_report({"Q01": 1000.0, "Q02": 620.0}), _eval_report({"Q01": 1000.0, "Q02": 610.0})]
     res_slow = pr_smoke.compare_round_reports(
         base_2, head_consistent, base_sha="b" * 40, head_sha="a" * 40, host="linux-x86_64", threads=16, pinned=True,
         expected_queries=None,
     )
     assert res_slow.status == "slower" and res_slow.regressed_queries == ["Q02"]
+    assert res_slow.base_round_totals_ms == [1500.0, 1500.0]
+    assert res_slow.head_round_totals_ms == [1620.0, 1610.0]
+    assert "Round totals:" in pr_smoke.render_comment(res_slow)
+
+    # Single noisy spike on base must NOT falsely declare "faster" when round 1 is flat.
+    base_one_spike = [_eval_report({"Q01": 1300.0, "Q02": 500.0}), _eval_report({"Q01": 1000.0, "Q02": 500.0})]
+    head_flat = [_eval_report({"Q01": 1000.0, "Q02": 500.0}), _eval_report({"Q01": 1005.0, "Q02": 500.0})]
+    res_not_fast = pr_smoke.compare_round_reports(
+        base_one_spike, head_flat, base_sha="b" * 40, head_sha="a" * 40, host="linux-x86_64", threads=16, pinned=True,
+        expected_queries=None,
+    )
+    assert res_not_fast.status == "no_regression"
+
+    # Consistent speedup (< -5%) in BOTH paired rounds -> faster.
+    head_faster = [_eval_report({"Q01": 900.0, "Q02": 480.0}), _eval_report({"Q01": 910.0, "Q02": 470.0})]
+    res_fast = pr_smoke.compare_round_reports(
+        base_2, head_faster, base_sha="b" * 40, head_sha="a" * 40, host="linux-x86_64", threads=16, pinned=True,
+        expected_queries=None,
+    )
+    assert res_fast.status == "faster"
 
     # Wrong total query count fails when expected_queries=22.
     res_count = pr_smoke.compare_round_reports(
@@ -698,23 +718,29 @@ def test_run_paired_comparison_interleaving_early_abort_and_busy(tmp_path: Path,
     busy_md = pr_smoke.render_comment(res_busy)
     assert "deferred (busy host)" in busy_md and "0/0 golden answers" not in busy_md
 
-    # 2. Quiet host: verify AB, BA interleave order.
+    # 2. Quiet host: verify optional preheat runs first on base, followed by AB, BA interleave order.
     monkeypatch.setattr(pr_smoke.tpch_cpus, "wait_until_quiet", lambda *a, **kw: 0.01)
     monkeypatch.setattr(pr_smoke, "prepare_worktree_and_build", lambda *a, **kw: None)
-    call_order: list[str] = []
+    call_order: list[tuple[str, str | None]] = []
 
     def fake_eval(wt: Path, *args: Any, **kwargs: Any) -> tuple[dict[str, Any], float]:
-        side = wt.name
-        call_order.append(side)
+        call_order.append((wt.name, kwargs.get("queries")))
         return _eval_report({"Q01": 100.0}), 0.02
 
     monkeypatch.setattr(pr_smoke, "_run_eval_once", fake_eval)
     res_ok = pr_smoke.run_paired_comparison(
         tmp_path, tmp_path / "work", data_dir, base_sha="b" * 40, head_sha="a" * 40,
-        pin="none", rounds=2, expected_queries=None,
+        pin="none", rounds=2, expected_queries=None, preheat_queries="8,9,21",
     )
     assert res_ok.status == "no_regression"
-    assert call_order == ["base", "head", "head", "base"]
+    assert call_order == [
+        ("base", "8,9,21"),
+        ("base", None),
+        ("head", None),
+        ("head", None),
+        ("base", None),
+    ]
+    assert len(res_ok.base_round_totals_ms) == 2 and len(res_ok.head_round_totals_ms) == 2
 
     # 3. Noisy first eval aborts immediately without running remaining rounds.
     noisy_calls: list[str] = []
@@ -963,6 +989,110 @@ def test_prepare_worktree_and_build_clears_stale_build_dir_on_sha_change(tmp_pat
     # Switching to sha2 deletes build_dir (removing stale.o) and rebuilds.
     pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha2)
     assert len(uv_calls) == 4 and not stale.exists()
+
+    # Sharing worktree_dir with a second repo that has a distinct commit replaces the mismatched worktree cleanly.
+    other_repo = tmp_path / "other_repo"
+    other_repo.mkdir()
+    git(other_repo, "init", "-b", "main")
+    (other_repo / "other.txt").write_text("from other\n", encoding="utf-8")
+    git(other_repo, "add", "other.txt")
+    git(other_repo, "commit", "-m", "other commit")
+    other_sha = git(other_repo, "rev-parse", "HEAD")
+
+    # Switching A -> B -> A with prune_worktrees=False cleanly unregisters and recreates the worktree.
+    pr_smoke.prepare_worktree_and_build(other_repo, wt, bld, other_sha, prune_worktrees=False)
+    assert len(uv_calls) == 6
+    assert git(wt, "rev-parse", "HEAD") == other_sha
+    assert (wt / "other.txt").read_text(encoding="utf-8") == "from other\n"
+
+    pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha1, prune_worktrees=False)
+    assert len(uv_calls) == 8
+    assert git(wt, "rev-parse", "HEAD") == sha1
+    assert (wt / "f.txt").read_text(encoding="utf-8") == "v1\n"
+
+
+def test_poll_once_busy_and_head_moved_do_not_trigger_cooldown(tmp_path: Path) -> None:
+    open_prs = [_make_pr(50, "sha_50")]
+    posted: list[tuple[int, str]] = []
+    mode = ["busy"]
+
+    class StubClient:
+        def get_token(self, repo: str) -> str:
+            return "ghs_stub"
+
+        def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
+            return list(open_prs)
+
+        def list_pr_files(self, repo: str, number: int) -> list[str]:
+            return ["src/a.cc"]
+
+        def upsert_sticky_comment(
+            self, repo: str, number: int, body: str, *, comment_id: int | None = None, marker: str = pr_smoke.COMMENT_MARKER
+        ) -> int:
+            posted.append((number, body))
+            return 950
+
+    def fake_fetch(*args: Any, **kwargs: Any) -> str:
+        if mode[0] == "moved":
+            raise pr_smoke.HeadMovedError("moved")
+        return "base_sha"
+
+    def fake_compare(repo_dir: Path, wdir: Path, ddir: Path, *, base_sha: str, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
+        if mode[0] == "busy":
+            return pr_smoke.SmokeResult(
+                status="busy", base_sha=base_sha, head_sha=head_sha, scale="100",
+                host="linux-x86_64", threads=16, rounds=2, pinned=True,
+            )
+        return pr_smoke.SmokeResult(
+            status="no_regression", base_sha=base_sha, head_sha=head_sha, scale="100",
+            host="linux-x86_64", threads=16, rounds=2, pinned=True, max_other_cpus=0.05,
+            base_total_ms=32000.0, head_total_ms=32000.0, total_delta_ms=0.0, total_delta_pct=0.0,
+            base_peak_bytes=1024**3, head_peak_bytes=1024**3, passed_count=22, total_count=22,
+        )
+
+    state_path = tmp_path / "state.json"
+    pr_smoke.PollerState(
+        prs={
+            "50": pr_smoke.PRRecord(
+                last_seen_sha="sha_50",
+                sha_first_seen_at=0.0,
+                last_seen_base_ref="main",
+                last_seen_at=0.0,
+            )
+        }
+    ).save(state_path)
+
+    # Tick 1 (t=1000): host is busy -> deferred without setting last_attempt_at cooldown.
+    out1 = pr_smoke.poll_once(
+        StubClient(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=1,
+        now_fn=lambda: 1000.0, compare_fn=fake_compare, fetch_fn=fake_fetch,
+        ensure_clone_fn=lambda *a, **kw: None,
+    )
+    assert [o["action"] for o in out1] == ["deferred_busy"]
+    assert pr_smoke.PollerState.load(state_path).prs["50"].last_attempt_at is None
+
+    # Tick 2 (t=1120, only 2 min later): head moved -> deferred without setting cooldown.
+    mode[0] = "moved"
+    out2 = pr_smoke.poll_once(
+        StubClient(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=1,
+        now_fn=lambda: 1120.0, compare_fn=fake_compare, fetch_fn=fake_fetch,
+        ensure_clone_fn=lambda *a, **kw: None,
+    )
+    assert [o["action"] for o in out2] == ["head_moved"]
+    assert pr_smoke.PollerState.load(state_path).prs["50"].last_attempt_at is None
+
+    # Tick 3 (t=1240, still well inside 30 min): host is quiet -> runs and posts immediately.
+    mode[0] = "ok"
+    out3 = pr_smoke.poll_once(
+        StubClient(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=1,
+        now_fn=lambda: 1240.0, compare_fn=fake_compare, fetch_fn=fake_fetch,
+        ensure_clone_fn=lambda *a, **kw: None,
+    )
+    assert [o["action"] for o in out3] == ["commented"]
+    assert [p[0] for p in posted] == [50]
 
 
 def test_sandboxed_env_strips_secrets_and_outer_venv(monkeypatch: pytest.MonkeyPatch) -> None:

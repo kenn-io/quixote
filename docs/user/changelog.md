@@ -27,6 +27,9 @@ published to PyPI.
   plan outgrows the query's memory limit, the query runs again on the sorting
   plan. This applies to queries over tables and files; a query over a one-shot
   Arrow stream, or one written to Parquet, fails as before.
+- String hashing on Windows now uses a word-at-a-time 64-bit hash across
+  grouping, joins, string deduplication, and spill files, and spill staging
+  buffers scale to match sort frame sizes to cut spill I/O system calls.
 
 ## 0.3.0
 
