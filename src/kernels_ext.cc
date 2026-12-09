@@ -3,6 +3,7 @@
 #include "kernels_ext.h"
 #include "nested.h"
 #include "string_ops.h"
+#include "text_hash.h"
 #include "vendor/arrow/bit_util.h"
 #include <cmath>
 #include <limits>
@@ -216,7 +217,7 @@ size_t KeptStrings::Keep(std::pmr::vector<std::pmr::string>& strings, std::strin
   }
   auto place = [&](std::string_view value) -> uint32_t& {
     const auto mask = slots.size() - 1;
-    auto at = std::hash<std::string_view>{}(value) & mask;
+    auto at = HashText(value) & mask;
     while (slots[at] && strings[slots[at] - 1] != value) at = (at + 1) & mask;
     return slots[at];
   };
