@@ -2,6 +2,7 @@
 #include "quixote/interchange.h"
 #include "quixote/error.h"
 #include "array_fixture.h"
+#include "interchange/internal.h"
 #include "c_producer.h"
 #include "failing_new.h"
 #include <cerrno>
@@ -835,11 +836,11 @@ namespace converted {
 void NoSchemaRelease(ArrowSchema* s) { s->release = nullptr; }
 void NoArrayRelease(ArrowArray* a) { a->release = nullptr; }
 
-std::vector<std::string> Strings(const Batch& batch) {
+std::vector<std::string> Strings(const Batch& batch, int64_t index = 0) {
   ArrowSchema schema{};
   ArrowArray array{};
   ExportArray(batch, &schema, &array);
-  const ArrowArray* column = array.n_children ? array.children[0] : &array;
+  const ArrowArray* column = array.n_children ? array.children[index] : &array;
   std::vector<std::string> out;
   const auto* offsets = static_cast<const int32_t*>(column->buffers[1]);
   const auto* data = static_cast<const char*>(column->buffers[2]);
@@ -850,6 +851,63 @@ std::vector<std::string> Strings(const Batch& batch) {
   array.release(&array);
   schema.release(&schema);
   return out;
+}
+
+// A scan that holds a converted batch releases each converted column's source
+// at once; the parent still releases its other children later, once.
+void ConvertedSourcesReleaseEarly() {
+  static int view_releases = 0;
+  static const char payload[] = "twenty bytes of text";
+  alignas(16) uint8_t views[32] = {};
+  const int32_t inline_size = 2, long_size = 20, zero = 0;
+  std::memcpy(views, &inline_size, 4);
+  std::memcpy(views + 4, "hi", 2);
+  std::memcpy(views + 16, &long_size, 4);
+  std::memcpy(views + 20, payload, 4);
+  std::memcpy(views + 24, &zero, 4);
+  std::memcpy(views + 28, &zero, 4);
+  int64_t sizes[1] = {20};
+  const int32_t ints[2] = {7, 8};
+  const void* int_buffers[2] = {nullptr, ints};
+  const void* view_buffers[4] = {nullptr, views, payload, sizes};
+  const void* struct_buffers[1] = {nullptr};
+  ArrowArray int_child{2, 0, 0, 2, 0, int_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+  ArrowArray view_child{2, 0, 0, 4, 0, view_buffers, nullptr, nullptr,
+                        [](ArrowArray* a) { ++view_releases; a->release = nullptr; }, nullptr};
+  ArrowArray* children[2] = {&int_child, &view_child};
+  // As the C data interface's example producer: skip children already released.
+  ArrowArray parent{2, 0, 0, 1, 2, struct_buffers, children, nullptr, [](ArrowArray* a) {
+    for (int64_t i = 0; i < a->n_children; ++i)
+      if (a->children[i]->release) a->children[i]->release(a->children[i]);
+    a->release = nullptr;
+  }, nullptr};
+  ArrowSchema int_schema{"i", "n", nullptr, 0, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema view_schema{"vu", "s", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema* child_schemas[2] = {&int_schema, &view_schema};
+  ArrowSchema schema{"+s", "", nullptr, 0, 2, child_schemas, nullptr, NoSchemaRelease, nullptr};
+
+  ArrowSchema normalized_schema{};
+  detail::interop::NormalizeSchema(&schema, &normalized_schema);
+  ArrowArray normalized{};
+  detail::interop::NormalizeArray(&schema, &normalized_schema, &parent, &normalized);
+  CHECK(view_releases == 0);
+  detail::interop::ReleaseConvertedSources(&normalized);
+  CHECK(view_releases == 1);
+  CHECK(int_child.release);
+  {
+    const auto batch = detail::interop::ReadArray(&normalized_schema, &normalized);
+    CHECK(Strings(batch, 1) == (std::vector<std::string>{"hi", "twenty bytes of text"}));
+    ArrowSchema out_schema{};
+    ArrowArray out{};
+    ExportArray(batch, &out_schema, &out);
+    const auto* values = static_cast<const int32_t*>(out.children[0]->buffers[1]);
+    CHECK(values[0] == 7 && values[1] == 8);
+    out.release(&out);
+    out_schema.release(&out_schema);
+  }
+  CHECK(!int_child.release);
+  CHECK(view_releases == 1);
+  normalized_schema.release(&normalized_schema);
 }
 
 void ImportsAndRejects() {
@@ -1003,6 +1061,7 @@ void ImportsAndRejects() {
 
 int main() {
   converted::ImportsAndRejects();
+  converted::ConvertedSourcesReleaseEarly();
   try { TypeValueSemantics(); MapSlice(); ReplayEmptyListStream(); NestedListSlices(); ImportAndExport(); TimestampArrays(); DateArrays(); StringSlices<int32_t>(false); StringSlices<int32_t>(true); StringSlices<int64_t>(false); StringSlices<int64_t>(true); RejectedOwnership(); Streams(); ReplayEmptyLargeStream(); PrimitiveAndEmpty();
         AliasesAndChildMove(); MetadataAndNames(); FailedStreamImportAndClose(); AllocationRollback(); ErrorMapping();
         CancelDuringForeignCall(); CancelAfterForeignCallReturns(); ReleaseCallbackCancels(); ThrowingReleaseIsContained(); PrivateSinkStorageDoesNotExport();

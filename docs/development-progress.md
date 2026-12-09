@@ -1015,6 +1015,19 @@ Still open at 64 cores:
   once into the budget and again when compacting, and Vortex expands
   dictionary strings into views before export. Screen only: no seven-block
   series, no quiet-host or Apple Silicon run.
+- One copy (`feature/vortex-single-copy`): a filtered scan now evaluates its
+  filters on Vortex's buffers in place and copies only the passing output rows
+  into the budget, narrowing small decimals during that gather. Small decimal
+  filter columns are narrowed first, per slice. The held Vortex batch is
+  charged to the budget by its buffer sizes until released. Busy shared host,
+  SF 10, one I/O worker, four alternating rounds of main and the candidate,
+  medians of round medians. One thread: Q1 7,123 to 2,199 ms, Q6 2,654 to
+  480 ms, Q12 2,840 to 2,304 ms, `LIKE` 6,841 to 3,806 ms, `sum` 313 to
+  281 ms. Eight threads: Q1 659 to 636 ms, Q6 195 to 143 ms, Q12 566 to
+  391 ms, `LIKE` 633 to 571 ms, `sum` 83 to 55 ms. Same results in every run.
+  Eight-thread Q1 still uses about twice the CPU time of one thread (4.4 s
+  against 2.2 s), so its remaining gap to Parquet (255 ms) is not the copy;
+  not yet profiled. Screen only, as above.
 
 ## Windows
 

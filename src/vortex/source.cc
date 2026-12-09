@@ -185,6 +185,9 @@ std::optional<Batch> RangeReader::Next(uint64_t max_converted_bytes) {
     // Takes ownership of the array only on success.
     interop::NormalizeArray(&schema_, &normalized_schema.value, &array.value, &normalized,
                             {.max_bytes = max_converted_bytes});
+    // The scan holds the batch and charges its buffers; Vortex's views and
+    // dictionaries for converted columns would otherwise stay alive uncharged.
+    interop::ReleaseConvertedSources(&normalized);
     try {
       return interop::ReadArray(&normalized_schema.value, &normalized);
     } catch (...) {

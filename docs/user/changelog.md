@@ -14,6 +14,10 @@ published to PyPI.
   integer key take about 90 ms where they took about 620 ms. A window
   function sorts its input the same way, and a query with one is about 3
   times faster. The order of the result, ties included, is unchanged.
+- Filtered Vortex queries copy only the rows that pass: on one thread TPC-H
+  Q1 over SF 10 Vortex files is about 3 times faster and Q6 about 5 times
+  faster. Vortex's buffers count against the query's memory limit while a
+  scan holds them.
 - A subquery that compares a row with the other rows of its group no longer
   reads the table a second time, when the outer query joins that table to one
   with a declared primary key. `WHERE amount > (SELECT avg(o2.amount) FROM

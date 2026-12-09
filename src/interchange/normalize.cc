@@ -545,6 +545,19 @@ uint64_t NormalizeArray(const ArrowSchema* schema, const ArrowSchema* normalized
   return converted;
 }
 
+void ReleaseConvertedSources(ArrowArray* normalized) noexcept {
+  if (!normalized->release) return;
+  auto& wrapper = *static_cast<Wrapper*>(normalized->private_data);
+  if (wrapper.single.release) {
+    Release(&wrapper.original);
+    return;
+  }
+  // The C data interface lets a consumer release a child on its own; the
+  // parent's release then skips it. Unconverted children stay alive.
+  for (size_t i = 0; i < wrapper.converted.size(); ++i)
+    if (wrapper.converted[i].release) Release(wrapper.original.children[i]);
+}
+
 void RestoreNormalized(ArrowArray* normalized, ArrowArray* original) noexcept {
   if (!normalized->release) return;
   auto* wrapper = static_cast<Wrapper*>(normalized->private_data);

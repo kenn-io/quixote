@@ -223,6 +223,17 @@ void SmallBudgetFailsCleanly(const TempDir& dir) {
   Write(Ids(writer, 100000).Select({Col("id"), Col("id").Cast(Type::Utf8).Alias("text")}), path);
   Session tight(runtime, 64 << 10);
   ExpectThrows([&] { (void)Scan(tight, {path}, 100000).Collect(); }, ErrorCode::ResourceLimit);
+  // A filter reads Vortex's buffers without copying them; they count against
+  // the budget while held, even when no row passes. Eight columns of 65,536
+  // rows hold 4 MiB; the filter itself needs far less than the 1 MiB budget.
+  const auto wide = dir.File("budget_wide.vortex");
+  std::vector<Expr> columns{Col("id")};
+  for (int i = 1; i < 8; ++i) columns.push_back(Col("id").Alias("c" + std::to_string(i)));
+  Write(Ids(writer, 65536).Select(columns), wide);
+  Session filtered(runtime, 1 << 20);
+  ExpectThrows([&] { (void)Scan(filtered, {wide}, 65536).Filter(Col("id").Less(Lit(int64_t{-1}))).Collect(); },
+               ErrorCode::ResourceLimit);
+  CHECK(runtime->stats().working_live_bytes == 0);
 }
 
 void RetainedBatchDoesNotBlock(const TempDir& dir) {

@@ -62,27 +62,56 @@ Column NarrowDecimal(const std::shared_ptr<QueryBudget>& budget, const Field& fi
   return result;
 }
 
-// Copies an imported batch into budget-charged storage, releasing Vortex's
-// buffers, and narrows small decimals on the way.
-Batch OwnBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, const Batch& batch) {
-  const auto columns = Columns(batch);
-  const auto& fields = batch.schema().fields;
-  std::pmr::vector<uint32_t> rows(resource);
-  std::pmr::vector<Column> owned(resource);
-  owned.reserve(columns.size());
-  for (std::size_t i = 0; i < columns.size(); ++i) {
-    if (Narrowable(fields[i], columns[i])) {
-      owned.push_back(NarrowDecimal(budget, fields[i], columns[i], batch.num_rows()));
-      continue;
-    }
-    if (rows.empty()) {
-      rows.resize(batch.num_rows());
-      std::iota(rows.begin(), rows.end(), 0U);
-    }
-    owned.push_back(GatherColumn(budget, fields[i], columns[i], rows, true));
+// Gathers selected rows of a Decimal128 column of at most 18 digits into eight
+// bytes, so the passing rows are copied once and narrowed on the way.
+Column NarrowGather(const std::shared_ptr<QueryBudget>& budget, const Field& field, const Column& column,
+                    std::span<const uint32_t> selection) {
+  OutputColumn output(budget, field, selection.size(), 8);
+  const auto* values = column.values.data() + column.offset * 16;
+  const auto* validity = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+  for (std::size_t i = 0; i < selection.size(); ++i) {
+    const uint32_t row = selection[i];
+    const bool valid = !validity || bits::GetBit(validity, column.offset + row);
+    int64_t value = 0;
+    if (valid) std::memcpy(&value, values + std::size_t(row) * 16, sizeof(value));
+    std::memcpy(output.data + i * 8, &value, sizeof(value));
+    if (output.valid) bits::SetBitTo(output.valid, i, valid);
   }
-  return MakeSinkBatch(budget, batch.schema(), batch.num_rows(), owned);
+  auto result = output.Finish();
+  result.value_width = 8;
+  return result;
 }
+
+uint64_t ColumnBytes(const Column& column) {
+  uint64_t bytes = column.values.size() + column.validity.size() + column.offsets.size();
+  if (column.children)
+    for (const auto& child : column.children->columns) bytes += ColumnBytes(child);
+  return bytes;
+}
+
+// Charges a held Vortex batch's buffers to the query budget until released.
+class HeldCharge {
+ public:
+  HeldCharge() = default;
+  HeldCharge(const HeldCharge&) = delete;
+  HeldCharge& operator=(const HeldCharge&) = delete;
+  ~HeldCharge() { Release(); }
+  void Charge(const std::shared_ptr<BudgetState>& state, uint64_t bytes) {
+    Release();
+    state->Reserve(bytes);
+    state_ = state;
+    bytes_ = bytes;
+  }
+  void Release() noexcept {
+    if (bytes_) state_->ReleaseWorking(bytes_);
+    bytes_ = 0;
+    state_.reset();
+  }
+
+ private:
+  std::shared_ptr<BudgetState> state_;
+  uint64_t bytes_ = 0;
+};
 
 std::shared_ptr<const Files> OpenFiles(const std::vector<std::string>& paths,
                                        const std::optional<std::vector<std::string>>& columns) {
@@ -141,13 +170,13 @@ class State final : public ScanState {
     std::sort(wanted.begin(), wanted.end());
     wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
     for (const auto column : wanted) read_names_.push_back(files_->schema.fields[column].name);
+    read_columns_ = wanted;
     auto position = [&](std::size_t column) {
       return std::size_t(std::lower_bound(wanted.begin(), wanted.end(), column) - wanted.begin());
     };
     for (const auto column : projection.filters) filter_positions_.push_back(position(column));
     for (const auto column : projection.outputs) output_positions_.push_back(position(column));
-    output_columns_.assign(projection.outputs.begin(), projection.outputs.end());
-    for (std::size_t i = 0; i < contexts; ++i) contexts_.push_back(std::make_unique<Context>());
+    for (std::size_t i = 0; i < contexts; ++i) contexts_.push_back(std::make_unique<Context>(resource_.get()));
   }
 
   ScanResult Next(QueryState& query, std::size_t index, uint64_t max_rows, ScanWork&) override {
@@ -157,7 +186,9 @@ class State final : public ScanState {
       if (c.held && c.held_position < c.held->num_rows()) return Slice(c, max_rows);
       c.filter.clear();
       c.output.clear();
+      c.slice.clear();
       c.held.reset();
+      c.charge.Release();
       if (!c.granule) {
         const auto next = next_granule_.fetch_add(1, std::memory_order_relaxed);
         if (next >= granules_.size()) return {ScanStatus::Finished, {}, 0};
@@ -184,7 +215,12 @@ class State final : public ScanState {
       // own blocking threads.
       auto batch = Read(c);
       if (batch) {
-        c.held = OwnBatch(budget_, resource_.get(), *batch);
+        // Keep Vortex's buffers, charged to the budget, and copy only what
+        // later operators keep: filters read them in place.
+        uint64_t bytes = 0;
+        for (const auto& column : Columns(*batch)) bytes += ColumnBytes(column);
+        c.charge.Charge(budget_->state(), bytes);
+        c.held = std::move(batch);
         c.held_position = 0;
         continue;
       }
@@ -196,19 +232,30 @@ class State final : public ScanState {
     }
   }
 
-  std::optional<std::span<const Column>> BorrowOutput(std::size_t index, uint32_t) override {
-    return std::span<const Column>(contexts_[index]->output);
+  std::optional<std::span<const Column>> BorrowOutput(std::size_t index, uint32_t rows) override {
+    auto& c = *contexts_[index];
+    OwnOutputs(c, rows);
+    return std::span<const Column>(c.output);
   }
 
   // Gathers the passing rows, as a Parquet scan does, so later operators see
-  // dense rows rather than a selection.
+  // dense rows rather than a selection. Each output value is copied once, from
+  // Vortex's buffers or from a column the filter already narrowed.
   ScanOutput Hydrate(std::size_t index, uint32_t rows, std::span<const uint32_t> selection) override {
     auto& c = *contexts_[index];
-    if (selection.size() == rows) return {c.output, true};
+    const bool all = selection.size() == rows;
     c.compacted.clear();
-    for (std::size_t i = 0; i < c.output.size(); ++i)
-      c.compacted.push_back(GatherColumn(budget_, files_->schema.fields[output_columns_[i]], c.output[i],
-                                         selection, true));
+    for (const auto position : output_positions_) {
+      const auto& field = FieldAt(position);
+      const auto& column = c.slice[position];
+      if (c.owned[position]) {
+        c.compacted.push_back(all ? column : GatherColumn(budget_, field, column, selection, true));
+      } else if (Narrowable(field, column)) {
+        c.compacted.push_back(NarrowGather(budget_, field, column, selection));
+      } else {
+        c.compacted.push_back(GatherColumn(budget_, field, column, selection, true));
+      }
+    }
     return {c.compacted, true};
   }
 
@@ -217,10 +264,43 @@ class State final : public ScanState {
     std::optional<Granule> granule;
     uint64_t delivered = 0;  // Rows of this granule already returned.
     std::optional<RangeReader> reader;
-    std::optional<Batch> held;
+    std::optional<Batch> held;  // Vortex's buffers, charged while held.
+    HeldCharge charge;
     uint64_t held_position = 0;
+    // The current slice by read position; owned marks budget copies.
+    std::vector<Column> slice;
+    std::vector<bool> owned;
+    std::pmr::vector<uint32_t> rows;  // 0, 1, ...: gathers every row of a slice.
     std::vector<Column> filter, output, compacted;
+    explicit Context(std::pmr::memory_resource* resource) : rows(resource) {}
   };
+
+  const Field& FieldAt(std::size_t position) const { return files_->schema.fields[read_columns_[position]]; }
+
+  // Copies a slice column into the budget, narrowing a small decimal.
+  void Own(Context& c, std::size_t position, uint64_t rows) {
+    if (c.owned[position]) return;
+    const auto& field = FieldAt(position);
+    auto& column = c.slice[position];
+    if (Narrowable(field, column)) {
+      column = NarrowDecimal(budget_, field, column, rows);
+    } else {
+      if (c.rows.size() < rows) {
+        c.rows.resize(rows);
+        std::iota(c.rows.begin(), c.rows.end(), 0U);
+      }
+      column = GatherColumn(budget_, field, column, std::span<const uint32_t>(c.rows).first(rows), true);
+    }
+    c.owned[position] = true;
+  }
+
+  void OwnOutputs(Context& c, uint64_t rows) {
+    c.output.clear();
+    for (const auto position : output_positions_) {
+      Own(c, position, rows);
+      c.output.push_back(c.slice[position]);
+    }
+  }
 
   uint64_t Ordinal(const Context& c) const {
     return c.granule->ordinal_base + c.delivered;
@@ -229,15 +309,18 @@ class State final : public ScanState {
   ScanResult Slice(Context& c, uint64_t max_rows) {
     const uint64_t rows = std::min(max_rows, c.held->num_rows() - c.held_position);
     const auto columns = Columns(*c.held);
-    auto view = [&](std::size_t position) {
-      Column column = columns[position];
-      column.offset += c.held_position;
-      return column;
-    };
+    c.slice.assign(columns.begin(), columns.end());
+    for (auto& column : c.slice) column.offset += c.held_position;
+    c.owned.assign(c.slice.size(), false);
     c.filter.clear();
     c.output.clear();
-    for (const auto position : filter_positions_) c.filter.push_back(view(position));
-    for (const auto position : output_positions_) c.output.push_back(view(position));
+    // Filters read Vortex's buffers in place, except that small decimals are
+    // narrowed first so comparisons take the eight-byte paths.
+    for (const auto position : filter_positions_) {
+      if (Narrowable(FieldAt(position), c.slice[position])) Own(c, position, rows);
+      c.filter.push_back(c.slice[position]);
+    }
+    if (!filtering_) OwnOutputs(c, rows);
     const uint64_t ordinal = Ordinal(c);
     c.delivered += rows;
     c.held_position += rows;
@@ -286,7 +369,7 @@ class State final : public ScanState {
   std::shared_ptr<BudgetResource> resource_;
   const bool filtering_;
   std::vector<std::string> read_names_;
-  std::vector<std::size_t> filter_positions_, output_positions_, output_columns_;
+  std::vector<std::size_t> read_columns_, filter_positions_, output_positions_;
   std::vector<std::unique_ptr<Context>> contexts_;
   std::atomic<std::size_t> next_granule_{0};
 };
