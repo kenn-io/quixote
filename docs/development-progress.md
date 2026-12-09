@@ -1234,9 +1234,10 @@ Still open at 64 cores:
       distinct value are nearly as many as the rows, every thread holds a
       group for almost each of its rows, each with a 16-byte sum and a count
       for the average: 10.8 GiB where the sort took 3.3 GiB in the fourth
-      row, and 51 s of CPU where it took 32 s. A query that fitted a memory
-      limit before may not fit now. The first grouping does not yet tell
-      that its groups are not combining.
+      row, and 51 s of CPU where it took 32 s. Under a limit the groups
+      outgrow, the query runs again on the sorting plan, as the note above
+      describes, where its inputs can be read again. The first grouping
+      does not yet tell that its groups are not combining.
     - Averages of floats add up in another order than before, as they do on
       several threads, and can differ in the last digits.
     - A sum of integers that passes 64 bits is exact here and in the
