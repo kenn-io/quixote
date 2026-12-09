@@ -1168,6 +1168,34 @@ Still open at 64 cores:
   Eight-thread Q1 still uses about twice the CPU time of one thread (4.4 s
   against 2.2 s), so its remaining gap to Parquet (255 ms) is not the copy;
   not yet profiled. Screen only, as above.
+- Filter pushdown (`feature/vortex-filter-pushdown`): when every scan
+  predicate has an exact Vortex form (integer, date and decimal comparisons,
+  string equality and `IN`, `BETWEEN`, null tests, `AND`/`OR`/`NOT`) and the
+  scan reads a string column, Vortex evaluates the filter on its encoded data
+  and returns only passing rows. A pushing context reads four 65,536-row
+  granules as one Vortex scan; pushdown stops when more than half the rows of
+  the first four pushed scans pass. Tests compare 26 predicate forms pushed
+  and unpushed over nulls, two files and 1 and 4 contexts. Quiet dual 64-core
+  EPYC 7763 host, SF 10 Quixote-written files, warm cache, one I/O worker,
+  `-O2` modules of `5fad076` and the branch plus a layout control (`5fad076`
+  with one unused function), rotated per round; medians of round medians of 5
+  runs; all 22 queries returned identical results in every stage. 8 threads (5
+  rounds): Q19 636 to 144 ms, Q12 447 to 224 ms, Q10 606 to 327 ms, Q4 204 to
+  172 ms, Q21 909 to 840 ms; every other query within 2.5% of the control. 32
+  threads (3 rounds): Q19 207 to 98 ms, Q12 149 to 111 ms, Q10 244 to 180 ms,
+  Q4 85 to 76 ms; others within 3.5% of the control. 16 threads (3 rounds):
+  Q19 350 to 111 ms, Q12 252 to 152 ms, Q10 367 to 215 ms; others within 3% of
+  the control. One thread (2 rounds): Q19 3,858 to 716 ms, Q12 2,882 to 1,310
+  ms, Q10 3,805 to 1,943 ms; Q1 is bimodal there (about 2.85 or 4.2 to 4.8 s)
+  in every stage. Main and the control differ by up to 6% on `sum_price`, a
+  code-layout effect. Pushing one granule per Vortex scan made Q12 33% slower
+  at 32 threads: time inside Vortex calls rose from 1.7 to 2.8 s across
+  contexts while CPU fell, consistent with every scan sharing one Vortex
+  executor. Pushing scans of fixed-width columns too (with merged granules)
+  made Q6 1.6x faster at 8 threads and 5.5x at one, but Q3 21% and Q7 13%
+  slower at 32 threads, so it is not enabled. Pushed filter columns are
+  decoded inside Vortex and not charged to the budget. No seven-block series
+  or Apple Silicon run.
 
 ## Windows
 

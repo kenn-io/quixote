@@ -56,10 +56,23 @@ order, and each range is one Vortex scan with the selected columns. The scan
 context calls Vortex itself, so Vortex decodes on Quixote's CPU threads and uses
 as many of them as the query does. Vortex reads the file on its own threads while
 the context waits. Each Arrow batch it returns counts against the query's memory
-budget while the context holds it. Quixote evaluates all filters on Vortex's
-buffers in place; nothing but the column selection is pushed into Vortex yet.
-Only the rows that pass are copied, into dense columns in the budget, as in a
-Parquet scan; without a filter every row is copied. Vortex 0.93 exports every
+budget while the context holds it. Quixote evaluates filters on Vortex's
+buffers in place, and only the rows that pass are copied, into dense columns in
+the budget, as in a Parquet scan; without a filter every row is copied.
+
+Vortex evaluates a scan's filter itself when every predicate has an exact Vortex
+form and the scan reads a string or binary column. Vortex then compares values
+while they are still encoded, for example a string against a dictionary once
+per distinct value, and exports only the passing rows. The forms are
+comparisons of integer, date and decimal columns with literals or with a column
+of the same type, equality and `IN` on strings, `BETWEEN`, null tests, and
+`AND`, `OR` and `NOT` of these. Literals must convert to the column's type
+without rounding. Floats, string ordering, `LIKE` and computed expressions stay
+in Quixote. A context that pushes reads four consecutive ranges of a file as one
+Vortex scan, since every Vortex scan in the process shares one executor and
+waits there. The scan stops pushing once more than half the rows of its first
+four pushed scans pass, since filtering inside Vortex then saves little. A scan
+that must report source row positions does not push. Vortex 0.93 exports every
 decimal of up to 38 digits as 16-byte `Decimal128`. A decimal of at most 18
 digits is kept in eight bytes, as a Parquet scan does, so comparisons,
 arithmetic and sums on it take the narrow paths.
@@ -72,11 +85,15 @@ arithmetic and sums on it take the narrow paths.
 - Memory Vortex allocates internally (decode scratch, read-ahead) is not charged
   to the query budget. Only the copied batches are. Converting string views and
   dictionaries also allocates before that copy; it is capped at the budget's
-  remaining bytes but not charged.
+  remaining bytes but not charged. A pushed filter's columns are decoded inside
+  Vortex, one range at a time per context, and are not charged either.
 - Nested columns with string or binary values (see Contracts).
 - Profiles label Vortex scans and writes as `ParquetScan` and `ParquetWrite`.
 - Vortex performs its own file reads, so they bypass Quixote's I/O scheduling.
   A CPU thread waits while Vortex reads, so cold storage can leave it idle.
-- No filter pushdown or statistics pruning yet. These are the subject of the
-  research program in the design.
+- Scans that read only fixed-width columns keep their filters in Quixote.
+  Pushing them made TPC-H Q6 1.6 times faster on eight threads, but made Q3
+  21% and Q7 13% slower on 32 threads, where about a third to a half of the
+  rows pass and feed a join. They need a better rule before they are pushed.
+- No statistics pruning beyond what Vortex does for a pushed filter.
 - The Vortex code is not covered by the sanitizer builds; only the C++ wrapper is.

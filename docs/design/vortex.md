@@ -277,8 +277,16 @@ batch does not say how many source rows it consumed, and `ScanResult` must repor
 source ordinals and row counts. The preferred fix is to deliver a pushed-down
 granule's survivors only after the granule completes, as compacted output that
 accounts for the whole granule's row count. The alternative is an upstream FFI
-addition that projects Vortex's row index next to the data. The builder picks
-one in E2's design note, with the seam change stated against `src/scan.h`.
+addition that projects Vortex's row index next to the data.
+
+*Decided (2026-12-09):* no `src/scan.h` change. A pushed granule delivers its
+survivors as they arrive, as slices whose `ScanResult::selection` covers every
+row, each survivor counting as one source row. When Vortex finishes the granule,
+a `Skipped` result advances source order by the rows it removed. Source order
+and row counts stay exact; positions inside the granule do not, so a scan that
+requires positions does not push. Pushdown shipped before E2's measurements, for
+comparisons, string equality and `IN`, not `LIKE`; see
+[the reference](../vortex.md#how-the-scan-runs).
 
 **After E1/E2.** Decide from the measurements which to pursue:
 

@@ -25,6 +25,11 @@ published to PyPI.
 - String hashing on Windows now uses a word-at-a-time 64-bit hash across
   grouping, joins, string deduplication, and spill files, and spill staging
   buffers scale to match sort frame sizes to cut spill I/O system calls.
+- Vortex scans that read string columns let Vortex evaluate simple filters on
+  its compressed data and return only the matching rows. Comparisons, string
+  equality, `IN`, `BETWEEN` and null tests qualify. On eight threads TPC-H Q19
+  over Vortex files runs about 4 times as fast, and Q12 and Q10 about twice as
+  fast.
 
 ## 0.3.0
 
