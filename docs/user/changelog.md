@@ -25,6 +25,9 @@ published to PyPI.
   int32`. Before, the message depended on where the expression was used: a
   filter reported "decimal arithmetic overflow" and an aggregate "aggregate
   operand overflow", whatever had gone wrong.
+- SQL can subtract two dates and add days to a date: `l_receiptdate -
+  l_shipdate` is a number of days, and `o_orderdate + 7` a date. Both raised
+  a type error before.
 - A correlated subquery whose aggregate reads a column of the outer query,
   such as `(SELECT sum(o2.amount * customer.rate) FROM orders o2 WHERE
   o2.cust = customer.id)`, now raises `NotImplementedError` with the

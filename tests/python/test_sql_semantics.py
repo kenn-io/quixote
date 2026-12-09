@@ -697,3 +697,47 @@ def test_sql_right_semi_and_right_anti_joins():
             s.sql("SELECT l.lv FROM l RIGHT SEMI JOIN r ON l.k = r.k").collect()
         with pytest.raises(ValueError, match="unknown"):
             s.sql("SELECT l.lv FROM l RIGHT ANTI JOIN r ON l.k = r.k").collect()
+
+
+# DATE - DATE is a number of days, and DATE plus or minus an integer is a date, as in
+# PostgreSQL and DuckDB.
+def test_date_arithmetic_matches_duckdb():
+    import datetime
+    import duckdb
+    table = pa.table({
+        "a": pa.array([datetime.date(2024, 3, 1), None, datetime.date(1999, 12, 31), datetime.date(1970, 1, 1)]),
+        "b": pa.array([datetime.date(2024, 2, 1), datetime.date(2020, 1, 1), None, datetime.date(2262, 4, 11)]),
+        "n": pa.array([3, 4, None, -400], pa.int32()),
+        "big": pa.array([1, None, 36525, -1], pa.int64()),
+    })
+    queries = [
+        "SELECT a - b AS r FROM t",
+        "SELECT a - DATE '2024-01-01' AS r FROM t",
+        "SELECT DATE '2024-01-01' - b AS r FROM t",
+        "SELECT a - n AS r FROM t",
+        "SELECT a + n AS r FROM t",
+        "SELECT n + a AS r FROM t",
+        "SELECT a - 1 AS r FROM t",
+        "SELECT a + 7 AS r FROM t",
+        "SELECT (a - b) * 2 + n AS r FROM t",
+        "SELECT avg(a - b) AS r, min(a + 1) AS lo, max(b - a) AS s FROM t",
+        "SELECT a FROM t WHERE a - b > 20 ORDER BY a",
+        "SELECT a - b AS r, count(*) AS c FROM t GROUP BY 1 ORDER BY 1 NULLS LAST",
+        "SELECT NULL - a AS r FROM t",
+    ]
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        db.register("t", table)
+        session.register("t", table)
+        for sql in queries:
+            got, want = pa.table(session.sql(sql).collect()), db.sql(sql).to_arrow_table()
+            assert got.schema.types == want.schema.types, sql
+            assert got.to_pylist() == want.to_pylist(), sql
+        # DuckDB takes only a 32-bit count of days. Any integer type is taken here.
+        days = [None if a is None or n is None else datetime.timedelta(days=n)
+                for a, n in zip(table["a"].to_pylist(), table["big"].to_pylist())]
+        assert pa.table(session.sql("SELECT a + big AS r, a - big AS s FROM t").collect()).to_pydict() == {
+            "r": [None if d is None else a + d for a, d in zip(table["a"].to_pylist(), days)],
+            "s": [None if d is None else a - d for a, d in zip(table["a"].to_pylist(), days)]}
+        # An integer minus a date has no meaning.
+        with pytest.raises((TypeError, ValueError)):
+            session.sql("SELECT n - a FROM t").collect()

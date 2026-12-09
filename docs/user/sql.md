@@ -145,6 +145,8 @@ uses:
 - `/` returns a floating-point result.
 - `SUM` of signed integers returns `int64`, not a decimal.
 - `concat(...)` skips nulls; `a || b` returns null when either side is null.
+- `date - date` returns the number of days as `int64`. `date + n` and
+  `date - n` return the date `n` days away, for any integer `n`.
 
 These forms are not supported yet: `WITH RECURSIVE`, `NATURAL JOIN`, outer joins
 without an equality condition, custom window frames, window functions over
