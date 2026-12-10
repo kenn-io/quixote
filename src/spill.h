@@ -58,6 +58,7 @@ class SpillReader {
  public:
   std::optional<Batch> Next(const SpillFile& file, const Schema& schema,
                             const std::shared_ptr<QueryBudget>& budget);
+  uint64_t offset() const noexcept { return offset_; }
  private:
   uint64_t offset_ = 0;
 };
