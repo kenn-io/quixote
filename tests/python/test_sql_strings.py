@@ -278,7 +278,8 @@ def test_initcap_ascii_chr_translate_matches_duckdb():
         "SELECT translate(s, 'el', 'ip') AS a, translate(s, 'el', 'i') AS b, translate(s, 'ell', '123') AS c FROM t",
         "SELECT translate(s, '', 'abc') AS a, translate(s, 'el', '') AS b FROM t",
         "SELECT translate(s, f, t) AS a FROM t",
-        "SELECT translate('café🎉', 'é🎉', 'e!') AS a, translate('café🎉', 'é🎉', 'e') AS b, translate('a', 'a', '🎉') AS c",
+        "SELECT translate('café🎉', 'é🎉', 'e!') AS a, translate('café🎉', 'é🎉', 'e') AS b, "
+        "translate('a', 'a', '🎉') AS c, translate('é', 'éé', 'xy') AS d",
         "SELECT translate(NULL, 'a', 'b') AS a, translate('a', NULL, 'b') AS b, translate('a', 'b', NULL) AS c",
         "SELECT ascii(s) AS a, chr(cp) AS c, translate(s, 'a', 'b') AS tr FROM e",
     ]
@@ -311,9 +312,12 @@ def test_initcap_ascii_chr_translate_matches_duckdb():
         for bad_cp in [-1, 55296, 57343, 1114112, 9223372036854775807]:
             with pytest.raises(ValueError, match="code point"):
                 session.sql(f"SELECT chr({bad_cp}::BIGINT)").collect()
-        session.register("min_i64", pa.table({"x": pa.array([-9223372036854775808], pa.int64())}))
+        session.register("min_i64", pa.table({"x": pa.array([-9223372036854775808], pa.int64()),
+                                              "u": pa.array([(1 << 64) - 1], pa.uint64())}))
         with pytest.raises(ValueError, match="code point"):
             session.sql("SELECT chr(x) FROM min_i64").collect()
+        with pytest.raises(ValueError, match="code point"):
+            session.sql("SELECT chr(u) FROM min_i64").collect()
         for type_err in [
             "SELECT initcap(123)",
             "SELECT ascii(123)",

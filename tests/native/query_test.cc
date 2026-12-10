@@ -2571,7 +2571,10 @@ int main() {
       CHECK(bad_escape);
       CHECK(Values(q.Select({LitUtf8("hello-world café").InitCap().Equal(LitUtf8("Hello-World Café"))}).Collect()) ==
             (std::vector<Cell>{1, 1, 1, 1}));
-      CHECK(Values(q.Select({LitUtf8("🎉").Ascii()}).Collect()) == (std::vector<Cell>{127881, 127881, 127881, 127881}));
+      auto ascii_q = q.Select({LitUtf8("🎉").Ascii()});
+      CHECK(ascii_q.schema().fields[0].type == Type::Int32);
+      CHECK(Values(q.Select({LitUtf8("🎉").Ascii().Cast(Type::Int64)}).Collect()) ==
+            (std::vector<Cell>{127881, 127881, 127881, 127881}));
       CHECK(Values(q.Select({Lit(int64_t{127881}).Chr().Equal(LitUtf8("🎉"))}).Collect()) ==
             (std::vector<Cell>{1, 1, 1, 1}));
       CHECK(Values(q.Select({LitUtf8("café🎉").Translate(LitUtf8("é🎉"), LitUtf8("e!")).Equal(LitUtf8("cafe!"))}).Collect()) ==
@@ -2580,6 +2583,14 @@ int main() {
       try { (void)q.Select({Lit(int64_t{0xd800}).Chr()}).Collect(); }
       catch (const EngineError& e) { bad_chr = e.code() == ErrorCode::Invalid; }
       CHECK(bad_chr);
+      auto expect_type_err = [&](Expr expr) {
+        bool threw = false;
+        try { (void)q.Select({expr}); } catch (const EngineError& e) { threw = e.code() == ErrorCode::Type; }
+        CHECK(threw);
+      };
+      expect_type_err(LitUtf8("a").Chr());
+      expect_type_err(Lit(int64_t{1}).Ascii());
+      expect_type_err(Lit(int64_t{1}).Translate(LitUtf8("a"), LitUtf8("b")));
     }
     FixedWidthIntegers();
     DecimalFloat32Limits();

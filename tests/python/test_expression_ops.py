@@ -686,6 +686,21 @@ def test_initcap_ascii_chr_translate_expr():
         assert mout.schema.types == [pa.large_string(), pa.large_string(), pa.int32()]
         assert mout.to_pydict() == {"lic": ["Café", None], "ltr": ["XbY", None], "lasc": [99, None]}
 
+        # Python Expr bind-time type checks and UINT64_MAX rejection in chr.
+        for bad_expr in [
+            qe.col("s").chr(),
+            qe.col("cp").ascii(),
+            qe.col("cp").initcap(),
+            qe.col("cp").translate("a", "b"),
+            qe.col("s").translate(1, "b"),
+            qe.col("s").translate("a", 1),
+        ]:
+            with pytest.raises(TypeError):
+                session.from_arrow(table).select(bad_expr).collect()
+        u64_max = pa.table({"u": pa.array([(1 << 64) - 1], pa.uint64())})
+        with pytest.raises(ValueError, match="code point"):
+            session.from_arrow(u64_max).select(qe.col("u").chr()).collect()
+
 
 @pytest.mark.parametrize("contexts", [1, 4])
 def test_initcap_chr_translate_built_strings_across_batches(contexts):

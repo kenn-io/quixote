@@ -218,9 +218,10 @@ word (sequences of ASCII letters/digits and non-ASCII non-space characters) and
 lowercases subsequent ASCII letters. `ascii()` returns the Unicode code point
 of the first character as Int32, or `0` for `""`. `chr()` turns an integer
 Unicode code point (`0` through `0x10FFFF`, excluding UTF-16 surrogates) into a
-one-character Utf8 string. `translate(from_chars, to_chars)` replaces each code
-point in `from_chars` with the matching code point in `to_chars` (the first
-occurrence in `from_chars` wins, and unmapped characters beyond `to_chars` are
+one-character Utf8 string and raises an error for any other value.
+`translate(from_chars, to_chars)` replaces each code point in `from_chars` with
+the matching code point in `to_chars` (the first occurrence in `from_chars`
+wins, and characters in `from_chars` with no counterpart in `to_chars` are
 removed; `LargeUtf8` widens if either the input or `to_chars` is `LargeUtf8`).
 `trim()`, `ltrim()` and `rtrim()` remove Unicode
 space separators (category Zs) from both ends, the start or the end,
