@@ -1415,10 +1415,11 @@ std::optional<Query> GroupBelowKeyJoins(PlannerState& st, const Relation& rel, c
 
 bool HasColumnRef(const ExprAst& ast) {
   if (ast.kind == ExprKind::Column) return true;
-  if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists ||
-      ast.kind == ExprKind::InSubquery) {
-    return false;
+  if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) return false;
+  if (ast.kind == ExprKind::InSubquery) {
+    return !ast.args.empty() && HasColumnRef(ast.args[0]);
   }
+  if (ast.kind == ExprKind::Call && !ast.window && ContainsAggregate(ast)) return false;
   for (const auto& a : ast.args) {
     if (HasColumnRef(a)) return true;
   }

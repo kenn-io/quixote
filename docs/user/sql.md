@@ -169,7 +169,10 @@ uses:
 - `date - date` returns the number of days as `int64`. `date + n` and
   `date - n` return the date `n` days away, for any integer `n`.
 - `GROUP BY ALL` groups by every non-aggregate expression in the `SELECT` list
-  that references an input column, as in DuckDB.
+  that references an input column outside subqueries. Unlike DuckDB, an
+  expression that combines a grouped key with an aggregate (such as
+  `region || CAST(count(*) AS VARCHAR)`) is allowed when `region` is also
+  selected.
 
 These forms are not supported yet: `WITH RECURSIVE`, `NATURAL JOIN`, outer joins
 without an equality condition, custom window frames, window functions over
