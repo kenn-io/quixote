@@ -779,7 +779,15 @@ class Parser {
     if (MatchKw("where")) sel.where = ParseExpr();
     if (MatchKw("group")) {
       ExpectKw("by");
-      do { sel.group_by.push_back(ParseExpr()); } while (MatchSym(","));
+      if (MatchKw("all")) {
+        if (AtSym(",")) Fail(Peek().pos, "GROUP BY ALL cannot be combined with other GROUP BY expressions");
+        sel.group_by_all = true;
+      } else {
+        do {
+          if (AtKw("all")) Fail(Peek().pos, "GROUP BY ALL cannot be combined with other GROUP BY expressions");
+          sel.group_by.push_back(ParseExpr());
+        } while (MatchSym(","));
+      }
     }
     if (MatchKw("having")) sel.having = ParseExpr();
     QueryAst q;

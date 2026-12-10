@@ -133,6 +133,7 @@ struct SelectAst {
   std::shared_ptr<TableRefAst> from;  // nullptr for SELECT without FROM
   std::optional<ExprAst> where;
   std::vector<ExprAst> group_by;
+  bool group_by_all = false;
   std::optional<ExprAst> having;
 };
 

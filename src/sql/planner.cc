@@ -1413,6 +1413,27 @@ std::optional<Query> GroupBelowKeyJoins(PlannerState& st, const Relation& rel, c
   return grouped.Select(std::move(out));
 }
 
+bool HasColumnRef(const ExprAst& ast) {
+  if (ast.kind == ExprKind::Column) return true;
+  if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists ||
+      ast.kind == ExprKind::InSubquery) {
+    return false;
+  }
+  for (const auto& a : ast.args) {
+    if (HasColumnRef(a)) return true;
+  }
+  if (ast.filter && HasColumnRef(*ast.filter)) return true;
+  if (ast.window) {
+    for (const auto& p : ast.window->partition_by) {
+      if (HasColumnRef(p)) return true;
+    }
+    for (const auto& o : ast.window->order_by) {
+      if (HasColumnRef(o.expr)) return true;
+    }
+  }
+  return false;
+}
+
 Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
                          const std::vector<OrderAst>& order_by,
                          std::optional<uint64_t> limit, uint64_t offset) {
@@ -1448,7 +1469,32 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   }
 
   // 3. Determine whether grouping/aggregation applies.
-  bool has_agg = !sel.group_by.empty() || sel.having.has_value();
+  std::vector<ExprAst> resolved_group_by;
+  if (sel.group_by_all) {
+    for (const auto& it : items) {
+      if (ContainsAggregate(it.expr) || !HasColumnRef(it.expr)) continue;
+      if (ContainsWindow(it.expr)) {
+        Fail(it.expr.pos, "GROUP BY ALL cannot group on a window expression");
+      }
+      const ColumnRef* it_col = GroupKeyColumn(rel, it.expr);
+      bool dup = false;
+      for (const auto& existing : resolved_group_by) {
+        if (AstStructurallyEqual(existing, it.expr)) {
+          dup = true;
+          break;
+        }
+        if (it_col) {
+          const ColumnRef* ex_col = GroupKeyColumn(rel, existing);
+          if (ex_col && ex_col->physical == it_col->physical) {
+            dup = true;
+            break;
+          }
+        }
+      }
+      if (!dup) resolved_group_by.push_back(it.expr);
+    }
+  }
+  bool has_agg = !sel.group_by.empty() || !resolved_group_by.empty() || sel.having.has_value();
   if (!has_agg) {
     for (const auto& it : items) if (ContainsAggregate(it.expr)) { has_agg = true; break; }
   }
@@ -1457,8 +1503,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   }
 
   // Helper to resolve GROUP BY positional integers & SELECT alias references (TPC-H Q15!).
-  std::vector<ExprAst> resolved_group_by;
-  if (has_agg) {
+  if (has_agg && !sel.group_by_all) {
     for (const auto& g : sel.group_by) {
       if (g.kind == ExprKind::Number && !g.flag) {
         const int64_t idx = ParseSqlInt64(g.text, g.pos);
@@ -1523,12 +1568,9 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       genv.keys.push_back({&resolved_group_by[i], kphys, kb.type, key_untyped, key_untyped_params});
       // Preserve qualifier/name if the group key was a bare column so post-agg refs still work.
       std::string q, n = kphys;
-      if (resolved_group_by[i].kind == ExprKind::Column) {
-        if (const auto* orig = ResolveColumn(rel.columns, resolved_group_by[i].qualifier,
-                                             resolved_group_by[i].text, resolved_group_by[i].pos, true)) {
-          q = orig->qualifier;
-          n = orig->name;
-        }
+      if (const auto* orig = GroupKeyColumn(rel, resolved_group_by[i])) {
+        q = orig->qualifier;
+        n = orig->name;
       }
       post_cols.push_back({q, detail::FoldAscii(q), n, detail::FoldAscii(n), kphys, kb.type, true, false,
                            key_untyped, std::move(key_untyped_params)});
