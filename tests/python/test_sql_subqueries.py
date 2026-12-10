@@ -99,8 +99,12 @@ def test_subquery_marks_in_expressions_match_duckdb():
         "SELECT id, NULL IN (SELECT rep FROM reps) AS a, rep IN (SELECT NULL) AS b, "
         "rep IN (VALUES (NULL)) AS c, rep IN (SELECT NULL FROM reps) AS d, "
         "rep NOT IN (SELECT NULL FROM empty_reps) AS e FROM sales ORDER BY id",
+        "SELECT id FROM sales WHERE rep IN (SELECT NULL) ORDER BY id",
         "SELECT id FROM sales WHERE rep IN (SELECT NULL FROM reps) ORDER BY id",
         "SELECT id FROM sales WHERE rep NOT IN (SELECT NULL FROM reps) ORDER BY id",
+        "SELECT s.id FROM sales s JOIN reps r ON s.team = r.team WHERE s.rep IN (SELECT NULL) ORDER BY s.id",
+        "SELECT s.id FROM sales s CROSS JOIN reps r WHERE s.rep IN (SELECT NULL) ORDER BY s.id",
+        "SELECT s.id FROM sales s JOIN reps r ON s.team = r.team WHERE s.rep IN (SELECT NULL FROM reps) ORDER BY s.id",
         # Top-level correlated NOT IN with non-equality residual (and NOT (rep IN ...)).
         "SELECT id FROM sales s WHERE rep NOT IN "
         "(SELECT r.rep FROM reps_with_null r WHERE r.team = s.team AND r.quota > s.qty) ORDER BY id",

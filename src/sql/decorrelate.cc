@@ -3494,6 +3494,11 @@ bool TryApplyUncorrelatedPositiveIn(PlannerState& st, Relation& rel, const ExprA
                                     Relation& inner, Position pos) {
   auto pb = BindExpr(st, probe_ast, rel.columns);
   BoundVal yb = BindColumnRef(st, inner.columns[0], std::nullopt);
+  if (inner.columns[0].untyped_null) {
+    yb.expr = LitNull(inner.columns[0].type);
+    yb.is_untyped_null = true;
+    yb.untyped_params = inner.columns[0].untyped_params;
+  }
   auto [pu, yu] = UnifyPair(st, std::move(pb), std::move(yb), pos);
   // Reject pushdown if UnifyPair wrapped the probe in a potentially throwing cast
   // (e.g. timestamp[s] -> timestamp[ns] or integer -> decimal narrowing) that would
