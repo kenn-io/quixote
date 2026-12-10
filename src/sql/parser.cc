@@ -183,7 +183,8 @@ std::vector<Token> Tokenize(std::string_view input) {
     // Two-character operators
     if (i + 1 < input.size()) {
       const std::string_view two = input.substr(i, 2);
-      if (two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "::" || two == ":=" || two == "//") {
+      if (two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "::" || two == ":=" ||
+          (two == "//" && !(i + 2 < input.size() && input[i + 2] == '*'))) {
         advance(); advance();
         tokens.push_back({TokKind::Symbol, std::string(two), {}, pos, start, i});
         continue;

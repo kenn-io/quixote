@@ -1510,6 +1510,17 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           }
           return {l.expr.Divide(r.expr), Type::Float64, false, nullptr};
         }
+        if (op == "//" && (l.type.id() == TypeId::Decimal128 || r.type.id() == TypeId::Decimal128)) {
+          l = CoerceTo(st, std::move(l), Type::Float64, ast.pos);
+          r = CoerceTo(st, std::move(r), Type::Float64, ast.pos);
+          return {l.expr.IntDivide(r.expr), Type::Float64, false, nullptr};
+        }
+        if (op == "%" && (l.type.id() == TypeId::Decimal128 || r.type.id() == TypeId::Decimal128) &&
+            !DecimalCommonFits(l.type, r.type)) {
+          l = CoerceTo(st, std::move(l), Type::Float64, ast.pos);
+          r = CoerceTo(st, std::move(r), Type::Float64, ast.pos);
+          return {l.expr.Modulo(r.expr), Type::Float64, false, nullptr};
+        }
         // Integer operands of decimal arithmetic become Decimal128(p, 0), so decimal(15,2) * int keeps scale 2.
         if (op == "+" || op == "-" || op == "*") {
           if (l.type.id() == TypeId::Decimal128 && r.type.id() != TypeId::Decimal128) {

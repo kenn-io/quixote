@@ -2368,7 +2368,7 @@ int main() {
       Session session(runtime, 16ULL << 20);
       Schema schema{{{"i", Type::Int64, true}, {"j", Type::Int64, true}, {"dec", Type::Decimal128(10, 2), true}}};
       auto batch = FixtureBatch(schema, {
-          {7, -7, 0, {}},
+          {17, -17, 0, {}},
           {2, 2, 3, 2},
           {750, -750, 0, {}},
       });
@@ -2392,12 +2392,12 @@ int main() {
           Lit(8.0).Log2().Alias("l2"),
           Lit(0.0).Exp().Alias("e0"),
       }).Collect();
-      CHECK(Values(res, 0) == (std::vector<Cell>{3, -3, 0, {}}));
+      CHECK(Values(res, 0) == (std::vector<Cell>{8, -8, 0, {}}));
       CHECK(Values(res, 1) == (std::vector<Cell>{1, -1, 0, {}}));
       CHECK(Values(res, 2) == (std::vector<Cell>{1, -1, 0, {}}));
       CHECK(Values(res, 3) == (std::vector<Cell>{1, -1, 0, {}}));
       CHECK(Values(res, 4) == (std::vector<Cell>{75, -75, 0, {}}));
-      CHECK(Values(res, 5) == (std::vector<Cell>{0, 0, 0, {}}));
+      CHECK(Values(res, 5) == (std::vector<Cell>{10, -10, 0, {}}));
       CHECK(Values(res, 6) == (std::vector<Cell>{150, -150, 0, {}}));
       CHECK(std::bit_cast<double>(*Values(res, 7)[0]) == 2.0);
       CHECK(std::bit_cast<double>(*Values(res, 8)[0]) == 8.0);

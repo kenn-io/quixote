@@ -814,6 +814,8 @@ def test_sql_math_functions_match_duckdb():
         # Integer division operator // across integers, floats, decimals, and precedence.
         "SELECT i32 // div_i AS a, i64 // div_i AS b, u8 // 2::UTINYINT AS c, u64 // 2::UBIGINT AS d FROM nums",
         "SELECT f64 // div_d AS a, f32 // 2.0::FLOAT AS b, dec // div_dec AS c FROM nums",
+        "SELECT 123.45::DECIMAL(38,2) // 1.23456::DECIMAL(10,5) AS a, 123.45::DECIMAL(38,2) % 1.23456::DECIMAL(10,5) AS b, mod(123.45::DECIMAL(38,2), 1.23456::DECIMAL(10,5)) AS c",
+        "SELECT 10//*c*/2 AS a",
         "SELECT 7::BIGINT // 2::BIGINT AS a, -7::BIGINT // 2::BIGINT AS b, 7::BIGINT // -2::BIGINT AS c, -7::BIGINT // -2::BIGINT AS d, 1::BIGINT + 10::BIGINT // 3::BIGINT * 2::BIGINT AS prec",
         # Constant NULLs and empty input.
         "SELECT sqrt(NULL) AS a, power(NULL, 2) AS b, ln(NULL) AS c, log(NULL) AS d, log(2, NULL) AS e, log10(NULL) AS f, log2(NULL) AS g, exp(NULL) AS h, sign(NULL) AS k, trunc(NULL) AS m, mod(NULL, 2::BIGINT) AS n, NULL // 2::BIGINT AS q",
@@ -838,11 +840,20 @@ def test_sql_math_functions_match_duckdb():
         ).collect()).to_pydict()
         assert min_trunc == {"a": [-120], "b": [-9223372036854775800]}
 
-        # Runtime errors: division/modulo by zero and signed integer division overflow.
+        # Signed zero preservation and extreme trunc digits.
+        sz = pa.table(session.sql(
+            "SELECT sqrt(f64) AS sq, trunc(f64) AS tr, trunc(f64, -309) AS tz FROM nums"
+        ).collect()).to_pydict()
+        assert math.copysign(1.0, sz["sq"][2]) == -1.0
+        assert math.copysign(1.0, sz["tr"][2]) == -1.0
+        assert sz["tz"][0] == 0.0 and math.copysign(1.0, sz["tz"][1]) == -1.0
+
+        # Runtime errors: division/modulo by zero (constant and column) and signed integer division overflow.
         for bad_sql in [
             "SELECT 7 // 0",
             "SELECT 7.0::DOUBLE // 0.0::DOUBLE",
             "SELECT 7.0::FLOAT // 0.0::FLOAT",
+            "SELECT f64 // 0.0::DOUBLE FROM nums",
             "SELECT CAST(-128 AS TINYINT) // CAST(-1 AS TINYINT)",
             "SELECT CAST(-9223372036854775808 AS BIGINT) // CAST(-1 AS BIGINT)",
             "SELECT mod(7, 0)",

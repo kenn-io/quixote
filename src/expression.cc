@@ -1081,17 +1081,17 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     const auto lhs = left.field.type, rhs = right.field.type;
     const int scale = std::max(lhs.scale(), rhs.scale());
     const int digits = std::max(lhs.precision() - lhs.scale(), rhs.precision() - rhs.scale()) + scale;
-    if (digits > 38) throw EngineError(ErrorCode::Type, "modulo decimal operands exceed 38 digits");
-    const Type common = Type::Decimal128(digits, scale);
+    const Type common = digits > 38 ? Type::Float64 : Type::Decimal128(digits, scale);
     Widen(left, common);
     Widen(right, common);
   }
+  const bool same_decimals = left.field.type.id() == TypeId::Decimal128 && right.field.type.id() == TypeId::Decimal128;
   bool compatible = left.field.type == right.field.type;
   if (!compatible && left.field.type.is_nested() && (node.op == Op::Equal || node.op == Op::NotEqual)) {
     NestedCommonType(left.field.type, right.field.type);
     compatible = true;
   }
-  if (!decimals && (!compatible ||
+  if (!same_decimals && (!compatible ||
       (arithmetic && !Numeric(left.field.type)) ||
       (!arithmetic && node.op != Op::Equal && node.op != Op::NotEqual &&
        !Numeric(left.field.type) && !left.field.type.has_byte_offsets() && left.field.type.id() != TypeId::Timestamp &&
@@ -1102,7 +1102,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   result->right = right.expr;
   result->type = binding.field.type =
       node.op == Op::Divide && left.field.type != Type::Float32 ? Type::Float64 : arithmetic ? left.field.type : Type::Boolean;
-  if (decimals && arithmetic && node.op != Op::Divide && node.op != Op::Modulo) {
+  if (same_decimals && arithmetic && node.op != Op::Divide && node.op != Op::Modulo) {
     const auto lhs = left.field.type, rhs = right.field.type;
     const auto scale = node.op == Op::Multiply ? lhs.scale() + rhs.scale() : std::max(lhs.scale(), rhs.scale());
     if (scale > 38) throw EngineError(ErrorCode::NotImplemented, "decimal result scale exceeds38");
