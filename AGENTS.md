@@ -49,6 +49,11 @@ and ADBC APIs, installed-artifact checks and the short user guide in
   a release is written from the merged changes when the release is prepared;
   entries added by PRs open at the same time conflict with one another. The
   release bundle refuses a version without a section.
+- Do not add to the end of a file that other open PRs add to. Put new tests in
+  the test file for their area, or in a new one such as
+  `tests/python/test_sql_<area>.py`. Add an enumerator, a function or a line of
+  documentation beside the related ones, not after the last. Twenty-four SQL
+  PRs open at once all conflicted in one test file, one paragraph and one enum.
 - Commit completed, verified work on its feature branch under the Git policy
   above. Preserve source hashes for earlier qualification and performance
   evidence; commits identify subsequent source changes.

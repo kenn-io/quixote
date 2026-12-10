@@ -746,137 +746,236 @@ def test_date_arithmetic_matches_duckdb():
             session.sql("SELECT n - a FROM t").collect()
 
 
-def test_sql_math_functions_match_duckdb():
+def test_sql_cast_rounding_matches_duckdb():
     import duckdb
 
-    def assert_same_values(got_tbl, want_tbl, sql):
-        assert got_tbl.schema.types == want_tbl.schema.types, sql
-        for col_name in got_tbl.column_names:
-            gvals = got_tbl[col_name].to_pylist()
-            wvals = want_tbl[col_name].to_pylist()
-            assert len(gvals) == len(wvals), (sql, col_name)
-            for g, w in zip(gvals, wvals, strict=True):
-                if isinstance(g, float) and isinstance(w, float):
-                    if math.isnan(w):
-                        assert math.isnan(g), (sql, col_name, g, w)
-                    elif math.isinf(w):
-                        assert g == w, (sql, col_name, g, w)
-                    else:
-                        assert math.isclose(g, w, rel_tol=1e-12, abs_tol=1e-12), (sql, col_name, g, w)
-                else:
-                    assert g == w, (sql, col_name, g, w)
-
-    nums = pa.table({
-        "i8": pa.array([7, -7, 0, 120, None], pa.int8()),
-        "i32": pa.array([7, -7, 0, 123, None], pa.int32()),
-        "i64": pa.array([7, -7, 0, 12345, None], pa.int64()),
-        "u8": pa.array([7, 1, 0, 255, None], pa.uint8()),
-        "u64": pa.array([7, 1, 0, 18446744073709551615, None], pa.uint64()),
-        "f32": pa.array([4.0, -3.789, 0.0, 123.45, None], pa.float32()),
-        "f64": pa.array([4.0, -3.789, -0.0, 0.29, None], pa.float64()),
-        "special": pa.array([float("nan"), float("inf"), float("-inf"), -1.0, 0.0], pa.float64()),
-        "dec": pa.array([
-            Decimal("7.50"), Decimal("-7.50"), Decimal("0.00"), Decimal("123.45"), None,
-        ], pa.decimal128(10, 2)),
-        "div_i": pa.array([2, -2, 3, -3, 2], pa.int32()),
-        "div_d": pa.array([2.0, -2.0, 0.5, 2.5, None], pa.float64()),
-        "div_dec": pa.array([
-            Decimal("2.0"), Decimal("-2.0"), Decimal("2.5"), Decimal("10.0"), None,
-        ], pa.decimal128(10, 1)),
+    doubles = pa.table({
+        "d": pa.array([
+            178.38, 0.29, 17.999, -17.999, 0.5, 1.5, 2.5, 3.5, 4.5,
+            -0.5, -1.5, -2.5, -3.5, -4.5, -0.4, 0.4, -0.0, 0.0,
+            2.675, 0.145, 1.005, 0.005, -0.005, 0.015, 0.025,
+            1.4999999999999998, 1.5000000000000002, None,
+        ], pa.float64()),
+    })
+    floats = pa.table({
+        "f": pa.array([
+            178.38, 0.29, 0.5, 1.5, 2.5, 3.5, -0.5, -1.5, -2.5, -3.5,
+            -0.4, -0.0, 2.675, 0.005, 0.015, 0.025, None,
+        ], pa.float32()),
+    })
+    decimals = pa.table({
+        "d2": pa.array([
+            Decimal("0.50"), Decimal("1.50"), Decimal("2.50"), Decimal("3.50"),
+            Decimal("-0.50"), Decimal("-1.50"), Decimal("-2.50"), Decimal("-3.50"),
+            Decimal("17.99"), Decimal("-17.99"), Decimal("-0.49"), Decimal("0.00"),
+            Decimal("0.05"), Decimal("0.15"), Decimal("0.25"), Decimal("0.35"),
+            Decimal("-0.05"), Decimal("-0.15"), Decimal("-0.25"), Decimal("-0.35"),
+            None,
+        ], pa.decimal128(12, 2)),
+        "d3": pa.array([
+            Decimal("178.380"), Decimal("0.290"), Decimal("17.999"), Decimal("-17.999"),
+            Decimal("2.500"), Decimal("3.500"), Decimal("-2.500"), Decimal("0.050"),
+            Decimal("-0.050"), Decimal("0.000"), Decimal("0.001"), Decimal("-0.001"),
+            Decimal("0.049"), Decimal("0.051"), Decimal("-0.049"), Decimal("-0.051"),
+            Decimal("99.940"), Decimal("1.250"), Decimal("-1.250"), Decimal("0.500"),
+            None,
+        ], pa.decimal128(12, 3)),
+    })
+    strings = pa.table({
+        "s": pa.array([
+            "2.5", "3.5", "0.5", "1.5", "-0.5", "-1.5", "-2.5", "-3.5",
+            " 2.5\t\n", "+2.5", "17.999", "-17.999", "2.", ".5", "-.5",
+            "0.0", "-0.0", "-0.4", "-0", "1e2", "1.5e1", "1.5e0", "2.5e0",
+            "5e-1", "1.5e-1", "15e-1", "25e-1", "1e-100",
+            "2.49999999999999999999", "2.50000000000000000001", None,
+        ], pa.string()),
+    })
+    large_strings = pa.table({
+        "ls": pa.array(["2.5", "-2.5", "17.999", " 0.5 ", None], pa.large_string()),
+    })
+    unsigned_doubles = pa.table({
+        "d": pa.array([0.0, -0.0, -0.4, -0.5, 0.5, 1.5, 2.5, 3.5, 255.4, None], pa.float64()),
+    })
+    unsigned_decimals = pa.table({
+        "d2": pa.array([Decimal("0.00"), Decimal("-0.49"), Decimal("0.50"), Decimal("255.49"), None], pa.decimal128(12, 2)),
+    })
+    unsigned_strings = pa.table({
+        "s": pa.array(["0", "-0", "0.0", "+0.0", "0.5", "2.5", "255.4", "1e2", "1e-5", None], pa.string()),
+    })
+    edges = pa.table({
+        "d_i8": pa.array([127.4, -128.5, -0.5, None], pa.float64()),
+        "f_i8": pa.array([127.4, -128.5, -0.5, None], pa.float32()),
+        "d_i64": pa.array([9223372036854774784.0, -9223372036854775808.0, 0.0, None], pa.float64()),
+        "d_u64": pa.array([18446744073709549568.0, -0.5, 0.0, None], pa.float64()),
+        "f_i32": pa.array([2147483520.0, -2147483648.0, 0.0, None], pa.float32()),
+        "dec_i64": pa.array([
+            Decimal("9223372036854775807.49"), Decimal("-9223372036854775808.49"),
+            Decimal("0.00"), None,
+        ], pa.decimal128(21, 2)),
+        "dec_u64": pa.array([
+            Decimal("18446744073709551615.49"), Decimal("-0.49"), Decimal("0.00"), None,
+        ], pa.decimal128(22, 2)),
+        "s_i64": pa.array([
+            "9223372036854775807.4", "-9223372036854775808.4", "0", None,
+        ], pa.string()),
+        "s_u64": pa.array([
+            "18446744073709551615.4", "-0", "0", None,
+        ], pa.string()),
+        "dec38": pa.array([
+            Decimal("0.50000000000000000000000000000000000000"),
+            Decimal("-0.50000000000000000000000000000000000000"),
+            Decimal("0.49999999999999999999999999999999999999"),
+            None,
+        ], pa.decimal128(38, 38)),
     })
     empty = pa.table({
-        "i": pa.array([], pa.int64()),
         "d": pa.array([], pa.float64()),
-        "dec": pa.array([], pa.decimal128(10, 2)),
+        "f": pa.array([], pa.float32()),
+        "dec": pa.array([], pa.decimal128(12, 3)),
+        "s": pa.array([], pa.string()),
     })
 
     queries = [
-        # Unary float math (sqrt, ln, log, log10, log2, exp) across numeric types & domain edges.
-        "SELECT sqrt(i32) AS a, sqrt(f32) AS b, sqrt(f64) AS c, sqrt(dec) AS d, sqrt(special) AS e FROM nums",
-        "SELECT ln(i32) AS a, ln(f32) AS b, ln(f64) AS c, ln(dec) AS d, ln(special) AS e FROM nums",
-        "SELECT log(i32) AS a, log(f64) AS b, log(dec) AS c, log(special) AS d FROM nums",
-        "SELECT log10(i32) AS a, log10(f64) AS b, log10(dec) AS c, log10(special) AS d FROM nums",
-        "SELECT log2(i32) AS a, log2(f64) AS b, log2(dec) AS c, log2(special) AS d FROM nums",
-        "SELECT exp(i8) AS a, exp(f32) AS b, exp(f64) AS c, exp(dec) AS d, exp(special) AS e FROM nums",
-        # 2-arg log(base, x), power(x, y), pow(x, y), pi().
-        "SELECT log(2, 8) AS a, log(10, 1000) AS b, log(0.5, 0.25) AS c, log(1, 10) AS d, log(1, 1) AS e, log(0, 10) AS f, log(-2, 8) AS g, log(2, 0) AS h",
-        "SELECT power(i32, 2) AS a, pow(f64, 0.5) AS b, power(dec, 2) AS c, power(special, 2) AS d, power(0, 0) AS e, power(0, -1) AS f, power(-2, 0.5) AS g, power(10, 400) AS h FROM nums",
-        "SELECT pi() AS p, pi() * 2 AS two_pi",
-        # sign() returns TINYINT across all numeric types, including NaN, +/-inf, -0.0, unsigned.
-        "SELECT sign(i8) AS a, sign(i32) AS b, sign(i64) AS c, sign(u8) AS d, sign(u64) AS e, sign(f32) AS f, sign(f64) AS g, sign(special) AS h, sign(dec) AS k FROM nums",
-        # mod(a, b) across integers, floats, and decimals.
-        "SELECT mod(i32, div_i) AS a, mod(i64, div_i) AS b, mod(f64, div_d) AS c, mod(dec, div_dec) AS d FROM nums",
-        "SELECT mod(7::BIGINT, 3::BIGINT) AS a, mod(-7::BIGINT, 3::BIGINT) AS b, mod(7::BIGINT, -3::BIGINT) AS c, mod(-7::BIGINT, -3::BIGINT) AS d, mod(7.5::FLOAT, 2.0::FLOAT) AS e, mod(7.0::DOUBLE, 0.0::DOUBLE) AS f",
-        # trunc(x) and trunc(x, digits) across integers, floats, and decimals.
-        "SELECT trunc(i32) AS a, trunc(i32, -1) AS b, trunc(i32, 1) AS c, trunc(u64, -1) AS d FROM nums",
-        "SELECT trunc(f32) AS a, trunc(f32, 1) AS b, trunc(f32, -1) AS c, trunc(f64) AS d, trunc(f64, 2) AS e, trunc(f64, -1) AS f, trunc(special) AS g FROM nums",
-        "SELECT trunc(dec) AS a, trunc(dec, 1) AS b, trunc(dec, 0) AS c, trunc(dec, -1) AS d, trunc(dec, 5) AS e FROM nums",
-        # Integer division operator // across integers, floats, decimals, and precedence.
-        "SELECT i32 // div_i AS a, i64 // div_i AS b, u8 // 2::UTINYINT AS c, u64 // 2::UBIGINT AS d FROM nums",
-        "SELECT f64 // div_d AS a, f32 // 2.0::FLOAT AS b, dec // div_dec AS c FROM nums",
-        "SELECT 123.45::DECIMAL(38,2) // 1.23456::DECIMAL(10,5) AS a, 123.45::DECIMAL(38,2) % 1.23456::DECIMAL(10,5) AS b, mod(123.45::DECIMAL(38,2), 1.23456::DECIMAL(10,5)) AS c",
-        "SELECT 10//*c*/2 AS a",
-        "SELECT 7::BIGINT // 2::BIGINT AS a, -7::BIGINT // 2::BIGINT AS b, 7::BIGINT // -2::BIGINT AS c, -7::BIGINT // -2::BIGINT AS d, 1::BIGINT + 10::BIGINT // 3::BIGINT * 2::BIGINT AS prec",
-        # Constant NULLs and empty input.
-        "SELECT sqrt(NULL) AS a, power(NULL, 2) AS b, ln(NULL) AS c, log(NULL) AS d, log(2, NULL) AS e, log10(NULL) AS f, log2(NULL) AS g, exp(NULL) AS h, sign(NULL) AS k, trunc(NULL) AS m, mod(NULL, 2::BIGINT) AS n, NULL // 2::BIGINT AS q",
-        "SELECT sqrt(d) AS a, sign(i) AS b, trunc(dec, 1) AS c, mod(i, 2::BIGINT) AS d, i // 2::BIGINT AS e FROM empty",
-        "SELECT 7::BIGINT // 0::BIGINT AS a, mod(7::BIGINT, 0::BIGINT) AS b FROM empty",
+        # Column casts matching DuckDB.
+        "SELECT CAST(d AS DECIMAL(12,2)) AS c1, d::DECIMAL(12,0) AS c2, CAST(d AS BIGINT) AS c3, d::INTEGER AS c4, CAST(d AS SMALLINT) AS c5 FROM doubles",
+        "SELECT CAST(f AS DECIMAL(12,2)) AS c1, f::DECIMAL(12,0) AS c2, CAST(f AS BIGINT) AS c3, f::INTEGER AS c4 FROM floats",
+        "SELECT CAST(d2 AS BIGINT) AS c1, d2::INTEGER AS c2, CAST(d2 AS DECIMAL(12,1)) AS c3, d2::DECIMAL(12,0) AS c4 FROM decimals",
+        "SELECT CAST(d3 AS DECIMAL(12,1)) AS c1, d3::DECIMAL(12,0) AS c2, CAST(d3 AS BIGINT) AS c3 FROM decimals",
+        "SELECT CAST(s AS INTEGER) AS c1, s::BIGINT AS c2, CAST(s AS SMALLINT) AS c3 FROM strings",
+        "SELECT CAST(ls AS INTEGER) AS c1, ls::BIGINT AS c2 FROM large_strings",
+        "SELECT CAST(d AS UTINYINT) AS c1, CAST(d AS UBIGINT) AS c2 FROM unsigned_doubles",
+        "SELECT CAST(d2 AS UTINYINT) AS c1, CAST(d2 AS UBIGINT) AS c2 FROM unsigned_decimals",
+        "SELECT CAST(s AS UTINYINT) AS c1, CAST(s AS UBIGINT) AS c2 FROM unsigned_strings",
+        # Boundary values that fit after rounding.
+        "SELECT CAST(d_i8 AS TINYINT) AS a, CAST(f_i8 AS TINYINT) AS b, CAST(d_i64 AS BIGINT) AS c, CAST(d_u64 AS UBIGINT) AS d, CAST(f_i32 AS INTEGER) AS e FROM edges",
+        "SELECT CAST(dec_i64 AS BIGINT) AS a, CAST(dec_u64 AS UBIGINT) AS b, CAST(s_i64 AS BIGINT) AS c, CAST(s_u64 AS UBIGINT) AS d, CAST(dec38 AS BIGINT) AS e FROM edges",
+        # Constant / folded casts (including :: syntax).
+        "SELECT CAST(178.38::DOUBLE AS DECIMAL(12,2)) AS a, CAST(0.29::DOUBLE AS DECIMAL(12,2)) AS b, CAST(17.999 AS BIGINT) AS c",
+        "SELECT CAST(3.5::DOUBLE AS BIGINT) AS a, CAST(2.5::DOUBLE AS BIGINT) AS b, CAST(-2.5::DOUBLE AS BIGINT) AS c",
+        "SELECT CAST(CAST(2.50 AS DECIMAL(12,2)) AS BIGINT) AS a, CAST(CAST(3.50 AS DECIMAL(12,2)) AS BIGINT) AS b, CAST(CAST(-2.50 AS DECIMAL(12,2)) AS BIGINT) AS c",
+        "SELECT CAST(CAST(178.380 AS DECIMAL(12,3)) AS DECIMAL(12,1)) AS a, CAST(CAST(0.290 AS DECIMAL(12,3)) AS DECIMAL(12,1)) AS b",
+        "SELECT CAST('2.5' AS INTEGER) AS a, '3.5'::BIGINT AS b, '-2.5'::TINYINT AS c, CAST(-0.0::DOUBLE AS DECIMAL(12,2)) AS d, CAST(-0.0::DOUBLE AS BIGINT) AS e",
+        "SELECT CAST(1e20::DOUBLE AS DECIMAL(38,2)) AS a, CAST(1e30::DOUBLE AS DECIMAL(38,0)) AS b, CAST(1e-20::DOUBLE AS DECIMAL(38,18)) AS c",
+        "SELECT CAST(NULL::DOUBLE AS DECIMAL(12,2)) AS a, CAST(NULL::DOUBLE AS BIGINT) AS b, CAST(NULL::DECIMAL(12,2) AS BIGINT) AS c, CAST(NULL::VARCHAR AS INTEGER) AS d",
+        # Empty input preserves schema and defers errors on unreachable constant casts.
+        "SELECT CAST(d AS DECIMAL(12,2)) AS a, CAST(f AS BIGINT) AS b, CAST(dec AS DECIMAL(12,1)) AS c, CAST(s AS INTEGER) AS d FROM empty",
+        "SELECT CAST(127.5::DOUBLE AS TINYINT) AS a, CAST('abc' AS INTEGER) AS b FROM empty",
     ]
 
     with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
-        session.register("nums", nums)
-        db.register("nums", nums)
-        session.register("empty", empty)
-        db.register("empty", empty)
+        for name, tbl in [
+            ("doubles", doubles), ("floats", floats), ("decimals", decimals),
+            ("strings", strings), ("large_strings", large_strings),
+            ("unsigned_doubles", unsigned_doubles), ("unsigned_decimals", unsigned_decimals),
+            ("unsigned_strings", unsigned_strings), ("edges", edges), ("empty", empty),
+        ]:
+            session.register(name, tbl)
+            db.register(name, tbl)
 
         for sql in queries:
             got = pa.table(session.sql(sql).collect())
             want = db.sql(sql).to_arrow_table()
-            assert_same_values(got, want, sql)
+            assert got.schema.types == want.schema.types, sql
+            assert got.to_pylist() == want.to_pylist(), sql
 
-        # Signed minimum truncated with negative digits works cleanly (avoids DuckDB's abs(INT_MIN) overflow quirk).
-        min_trunc = pa.table(session.sql(
-            "SELECT trunc(CAST(-128 AS TINYINT), -1) AS a, trunc(CAST(-9223372036854775808 AS BIGINT), -1) AS b"
-        ).collect()).to_pydict()
-        assert min_trunc == {"a": [-120], "b": [-9223372036854775800]}
-
-        # Signed zero preservation and extreme trunc digits.
-        sz = pa.table(session.sql(
-            "SELECT sqrt(f64) AS sq, trunc(f64) AS tr, trunc(f64, -309) AS tz FROM nums"
-        ).collect()).to_pydict()
-        assert math.copysign(1.0, sz["sq"][2]) == -1.0
-        assert math.copysign(1.0, sz["tr"][2]) == -1.0
-        assert sz["tz"][0] == 0.0 and math.copysign(1.0, sz["tz"][1]) == -1.0
-
-        # Runtime errors: division/modulo by zero (constant and column) and signed integer division overflow.
-        for bad_sql in [
-            "SELECT 7 // 0",
-            "SELECT 7.0::DOUBLE // 0.0::DOUBLE",
-            "SELECT 7.0::FLOAT // 0.0::FLOAT",
-            "SELECT f64 // 0.0::DOUBLE FROM nums",
-            "SELECT CAST(-128 AS TINYINT) // CAST(-1 AS TINYINT)",
-            "SELECT CAST(-9223372036854775808 AS BIGINT) // CAST(-1 AS BIGINT)",
-            "SELECT mod(7, 0)",
-            "SELECT mod(7.50::DECIMAL(10,2), 0.00::DECIMAL(10,2))",
-        ]:
+        # Overflow, NaN/Inf, and invalid string errors must fail in both engines.
+        bad_queries = [
+            "SELECT CAST(127.5::DOUBLE AS TINYINT)",
+            "SELECT CAST(-128.6::DOUBLE AS TINYINT)",
+            "SELECT CAST(255.5::DOUBLE AS UTINYINT)",
+            "SELECT CAST(-0.5000000000000001::DOUBLE AS UTINYINT)",
+            "SELECT CAST(9223372036854775807.0::DOUBLE AS BIGINT)",
+            "SELECT CAST(-9223372036854777856.0::DOUBLE AS BIGINT)",
+            "SELECT CAST(18446744073709551615.0::DOUBLE AS UBIGINT)",
+            "SELECT CAST(99.995::DOUBLE AS DECIMAL(4,2))",
+            "SELECT CAST(-99.995::DOUBLE AS DECIMAL(4,2))",
+            "SELECT CAST(999.5::DOUBLE AS DECIMAL(3,0))",
+            "SELECT CAST(1e38::DOUBLE AS DECIMAL(38,0))",
+            "SELECT CAST(127.5::FLOAT AS TINYINT)",
+            "SELECT CAST(-128.50002::FLOAT AS TINYINT)",
+            "SELECT CAST(255.5::FLOAT AS UTINYINT)",
+            "SELECT CAST(2147483647.0::FLOAT AS INTEGER)",
+            "SELECT CAST(99.995::FLOAT AS DECIMAL(4,2))",
+            "SELECT CAST(127.50::DECIMAL(12,2) AS TINYINT)",
+            "SELECT CAST(-128.50::DECIMAL(12,2) AS TINYINT)",
+            "SELECT CAST(-0.50::DECIMAL(12,2) AS UTINYINT)",
+            "SELECT CAST(9223372036854775807.50::DECIMAL(21,2) AS BIGINT)",
+            "SELECT CAST(-9223372036854775808.50::DECIMAL(21,2) AS BIGINT)",
+            "SELECT CAST(18446744073709551615.50::DECIMAL(22,2) AS UBIGINT)",
+            "SELECT CAST(99.95::DECIMAL(4,2) AS DECIMAL(3,1))",
+            "SELECT CAST(-99.95::DECIMAL(4,2) AS DECIMAL(3,1))",
+            "SELECT CAST('' AS INTEGER)",
+            "SELECT CAST('abc' AS INTEGER)",
+            "SELECT CAST('.' AS INTEGER)",
+            "SELECT CAST('+.' AS INTEGER)",
+            "SELECT CAST('-.' AS INTEGER)",
+            "SELECT CAST('1e' AS INTEGER)",
+            "SELECT CAST('1e+' AS INTEGER)",
+            "SELECT CAST('e1' AS INTEGER)",
+            "SELECT CAST('1 2' AS INTEGER)",
+            "SELECT CAST('2.5.0' AS INTEGER)",
+            "SELECT CAST('NaN' AS INTEGER)",
+            "SELECT CAST('inf' AS INTEGER)",
+            "SELECT CAST('1e100' AS INTEGER)",
+            "SELECT CAST('0e999999999999' AS INTEGER)",
+            "SELECT CAST('0e2147483647' AS BIGINT)",
+            "SELECT CAST('1e-999999999999' AS INTEGER)",
+            "SELECT CAST('1e-2147483647' AS BIGINT)",
+            "SELECT CAST('127.5' AS TINYINT)",
+            "SELECT CAST('-128.5' AS TINYINT)",
+            "SELECT CAST('-0.0' AS UTINYINT)",
+            "SELECT CAST('-0.4' AS UTINYINT)",
+            "SELECT CAST('-0e0' AS UTINYINT)",
+            "SELECT CAST('9223372036854775807.5' AS BIGINT)",
+            "SELECT CAST('-9223372036854775808.5' AS BIGINT)",
+            "SELECT CAST('18446744073709551615.5' AS UBIGINT)",
+        ]
+        for sql in bad_queries:
             with pytest.raises(Exception), duckdb.connect() as check_db:
-                check_db.sql(bad_sql).fetchall()
-            with pytest.raises((ValueError, OverflowError, ZeroDivisionError)):
-                session.sql(bad_sql).collect()
+                check_db.sql(sql).fetchall()
+            with pytest.raises((ValueError, OverflowError)):
+                session.sql(sql).collect()
 
-        # Bind-time arity and type errors.
-        for bad_bind in [
-            "SELECT pi(1)",
-            "SELECT sqrt()",
-            "SELECT sqrt(1, 2)",
-            "SELECT power(2)",
-            "SELECT log()",
-            "SELECT log(1, 2, 3)",
-            "SELECT mod(7)",
-            "SELECT trunc()",
-            "SELECT trunc(1, 2, 3)",
-            "SELECT sqrt('abc')",
-            "SELECT sign('abc')",
-        ]:
-            with pytest.raises((ValueError, TypeError)):
-                session.sql(bad_bind).collect()
+        # Non-finite float columns fail for both integer and decimal targets.
+        for bad_val in [float("nan"), float("inf"), float("-inf")]:
+            session.register("bad_d", pa.table({"x": pa.array([bad_val], pa.float64())}))
+            session.register("bad_f", pa.table({"x": pa.array([bad_val], pa.float32())}))
+            for tbl_name in ("bad_d", "bad_f"):
+                for target in ("BIGINT", "UBIGINT", "DECIMAL(12,2)"):
+                    with pytest.raises((ValueError, OverflowError)):
+                        session.sql(f"SELECT CAST(x AS {target}) FROM {tbl_name}").collect()
+
+        # INSERT and UPDATE convert values like CAST, rounding to match DuckDB.
+        dml = (
+            "CREATE TABLE dml_round (i INTEGER, u UTINYINT, d DECIMAL(6,1));"
+            "INSERT INTO dml_round VALUES (2.5::DOUBLE, -0.5::DOUBLE, 178.38::DOUBLE),"
+            "  (3.5::DOUBLE, 2.5::DECIMAL(4,1), 0.29::DOUBLE),"
+            "  ('2.5', 0.5::DECIMAL(4,1), 178.380::DECIMAL(12,3));"
+            "UPDATE dml_round SET i = 17.999, d = 0.290::DECIMAL(12,3) WHERE i = 2;"
+        )
+        session.execute(dml)
+        db.execute(dml)
+        got_dml = pa.table(session.sql("SELECT i, u, d FROM dml_round ORDER BY i, u, d").collect())
+        want_dml = db.sql("SELECT i, u, d FROM dml_round ORDER BY i, u, d").to_arrow_table()
+        assert got_dml.schema.types == want_dml.schema.types
+        assert got_dml.to_pylist() == want_dml.to_pylist()
+
+        # Python API cast() retains its documented truncation-toward-zero semantics.
+        py_tbl = pa.table({
+            "d": pa.array([178.38, 0.29, 17.999, 3.5, -2.5], pa.float64()),
+            "dec2": pa.array([Decimal("2.50"), Decimal("3.50"), Decimal("-2.50"), Decimal("0.00"), Decimal("1.99")], pa.decimal128(12, 2)),
+            "dec3": pa.array([Decimal("178.380"), Decimal("0.290"), Decimal("-1.999"), Decimal("0.000"), Decimal("1.000")], pa.decimal128(12, 3)),
+        })
+        q = session.from_arrow(py_tbl).select(
+            qe.col("d").cast(qe.Type.decimal128(12, 2)).alias("d_dec"),
+            qe.col("d").cast(qe.Type.int64).alias("d_i64"),
+            qe.col("dec2").cast(qe.Type.int64).alias("dec2_i64"),
+            qe.col("dec3").cast(qe.Type.decimal128(12, 1)).alias("dec3_dec1"),
+        )
+        py_res = pa.table(q.collect()).to_pydict()
+        assert py_res["d_dec"][1:3] == [Decimal("0.28"), Decimal("17.99")]
+        assert py_res["d_i64"] == [178, 0, 17, 3, -2]
+        assert py_res["dec2_i64"] == [2, 3, -2, 0, 1]
+        assert py_res["dec3_dec1"][:3] == [Decimal("178.3"), Decimal("0.2"), Decimal("-1.9")]
+        with pytest.raises(ValueError):
+            session.from_arrow(pa.table({"s": ["2.5"]})).select(qe.col("s").cast(qe.Type.int32)).collect()

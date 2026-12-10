@@ -252,6 +252,61 @@ void DecimalFloat32Limits() {
   }
 }
 
+void MathKernelTests() {
+  // Math kernels C++ entry points: Sqrt, Power, Ln, Log10, Log2, Exp, Sign, Trunc, IntDivide, decimal Modulo.
+  auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
+  Session session(runtime, 16ULL << 20);
+  Schema schema{{{"i", Type::Int64, true}, {"j", Type::Int64, true}, {"dec", Type::Decimal128(10, 2), true}}};
+  auto batch = FixtureBatch(schema, {
+      {17, -17, 0, {}},
+      {2, 2, 3, 2},
+      {750, -750, 0, {}},
+  });
+  auto q = session.FromTable(Table::FromBatches(schema, {batch}))
+      .Select({Col("i"), Col("j"), Col("dec"),
+               Col("i").Cast(Type::Float64).Alias("d")});
+  auto sgn_schema = q.Select({Col("i").Sign().Alias("sgn_i")}).schema();
+  CHECK(sgn_schema.fields[0].type == Type::Int8);
+  auto res = q.Select({
+      Col("i").IntDivide(Col("j")).Alias("idiv"),
+      Col("i").Sign().Cast(Type::Int64).Alias("sgn_i"),
+      Col("d").Sign().Cast(Type::Int64).Alias("sgn_d"),
+      Col("dec").Sign().Cast(Type::Int64).Alias("sgn_dec"),
+      Col("dec").Trunc(1).Alias("t_dec"),
+      Col("i").Trunc(-1).Alias("t_i"),
+      Col("dec").Modulo(LitDecimal("2.00")).Alias("mod_dec"),
+      Lit(4.0).Sqrt().Alias("sq"),
+      Lit(2.0).Power(Lit(3.0)).Alias("pw"),
+      Lit(1.0).Ln().Alias("ln1"),
+      Lit(100.0).Log10().Alias("l10"),
+      Lit(8.0).Log2().Alias("l2"),
+      Lit(0.0).Exp().Alias("e0"),
+  }).Collect();
+  CHECK(Values(res, 0) == (std::vector<Cell>{8, -8, 0, {}}));
+  CHECK(Values(res, 1) == (std::vector<Cell>{1, -1, 0, {}}));
+  CHECK(Values(res, 2) == (std::vector<Cell>{1, -1, 0, {}}));
+  CHECK(Values(res, 3) == (std::vector<Cell>{1, -1, 0, {}}));
+  CHECK(Values(res, 4) == (std::vector<Cell>{75, -75, 0, {}}));
+  CHECK(Values(res, 5) == (std::vector<Cell>{10, -10, 0, {}}));
+  CHECK(Values(res, 6) == (std::vector<Cell>{150, -150, 0, {}}));
+  CHECK(std::bit_cast<double>(*Values(res, 7)[0]) == 2.0);
+  CHECK(std::bit_cast<double>(*Values(res, 8)[0]) == 8.0);
+  CHECK(std::bit_cast<double>(*Values(res, 9)[0]) == 0.0);
+  CHECK(std::bit_cast<double>(*Values(res, 10)[0]) == 2.0);
+  CHECK(std::bit_cast<double>(*Values(res, 11)[0]) == 3.0);
+  CHECK(std::bit_cast<double>(*Values(res, 12)[0]) == 1.0);
+  // Division by zero and INT64_MIN // -1 fail.
+  Schema edge_s{{{"a", Type::Int64, false}, {"b", Type::Int64, false}}};
+  auto div0 = session.FromTable(Table::FromBatches(edge_s, {FixtureBatch(edge_s, {{7}, {0}})}));
+  bool threw = false;
+  try { (void)div0.Select({Col("a").IntDivide(Col("b"))}).Collect(); } catch (const EngineError&) { threw = true; }
+  CHECK(threw);
+  auto ovf = session.FromTable(Table::FromBatches(edge_s, {FixtureBatch(edge_s, {{INT64_MIN}, {-1}})}));
+  threw = false;
+  try { (void)ovf.Select({Col("a").IntDivide(Col("b"))}).Collect(); } catch (const EngineError&) { threw = true; }
+  CHECK(threw);
+}
+
 void DecimalQueries() {
   using namespace std::chrono;
   const auto decimal = Type::Decimal128(15, 2);
@@ -2330,6 +2385,7 @@ int main() {
     FixedWidthIntegers();
     DecimalFloat32Limits();
     DecimalQueries();
+    MathKernelTests();
     SubtractionAndInequality();
     BooleanLogicAndCheckedErrors();
     AggregateStages();
@@ -2362,60 +2418,6 @@ int main() {
     SourceAdmissionRetryAndCompetingExecution();
     TypedNullBetweenInExprsSingleRowAndAssert();
     BetweenRangeSelectionTests();
-    {
-      // Math kernels C++ entry points: Sqrt, Power, Ln, Log10, Log2, Exp, Sign, Trunc, IntDivide, decimal Modulo.
-      auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
-      Session session(runtime, 16ULL << 20);
-      Schema schema{{{"i", Type::Int64, true}, {"j", Type::Int64, true}, {"dec", Type::Decimal128(10, 2), true}}};
-      auto batch = FixtureBatch(schema, {
-          {17, -17, 0, {}},
-          {2, 2, 3, 2},
-          {750, -750, 0, {}},
-      });
-      auto q = session.FromTable(Table::FromBatches(schema, {batch}))
-          .Select({Col("i"), Col("j"), Col("dec"),
-                   Col("i").Cast(Type::Float64).Alias("d")});
-      auto sgn_schema = q.Select({Col("i").Sign().Alias("sgn_i")}).schema();
-      CHECK(sgn_schema.fields[0].type == Type::Int8);
-      auto res = q.Select({
-          Col("i").IntDivide(Col("j")).Alias("idiv"),
-          Col("i").Sign().Cast(Type::Int64).Alias("sgn_i"),
-          Col("d").Sign().Cast(Type::Int64).Alias("sgn_d"),
-          Col("dec").Sign().Cast(Type::Int64).Alias("sgn_dec"),
-          Col("dec").Trunc(1).Alias("t_dec"),
-          Col("i").Trunc(-1).Alias("t_i"),
-          Col("dec").Modulo(LitDecimal("2.00")).Alias("mod_dec"),
-          Lit(4.0).Sqrt().Alias("sq"),
-          Lit(2.0).Power(Lit(3.0)).Alias("pw"),
-          Lit(1.0).Ln().Alias("ln1"),
-          Lit(100.0).Log10().Alias("l10"),
-          Lit(8.0).Log2().Alias("l2"),
-          Lit(0.0).Exp().Alias("e0"),
-      }).Collect();
-      CHECK(Values(res, 0) == (std::vector<Cell>{8, -8, 0, {}}));
-      CHECK(Values(res, 1) == (std::vector<Cell>{1, -1, 0, {}}));
-      CHECK(Values(res, 2) == (std::vector<Cell>{1, -1, 0, {}}));
-      CHECK(Values(res, 3) == (std::vector<Cell>{1, -1, 0, {}}));
-      CHECK(Values(res, 4) == (std::vector<Cell>{75, -75, 0, {}}));
-      CHECK(Values(res, 5) == (std::vector<Cell>{10, -10, 0, {}}));
-      CHECK(Values(res, 6) == (std::vector<Cell>{150, -150, 0, {}}));
-      CHECK(std::bit_cast<double>(*Values(res, 7)[0]) == 2.0);
-      CHECK(std::bit_cast<double>(*Values(res, 8)[0]) == 8.0);
-      CHECK(std::bit_cast<double>(*Values(res, 9)[0]) == 0.0);
-      CHECK(std::bit_cast<double>(*Values(res, 10)[0]) == 2.0);
-      CHECK(std::bit_cast<double>(*Values(res, 11)[0]) == 3.0);
-      CHECK(std::bit_cast<double>(*Values(res, 12)[0]) == 1.0);
-      // Division by zero and INT64_MIN // -1 fail.
-      Schema edge_s{{{"a", Type::Int64, false}, {"b", Type::Int64, false}}};
-      auto div0 = session.FromTable(Table::FromBatches(edge_s, {FixtureBatch(edge_s, {{7}, {0}})}));
-      bool threw = false;
-      try { (void)div0.Select({Col("a").IntDivide(Col("b"))}).Collect(); } catch (const EngineError&) { threw = true; }
-      CHECK(threw);
-      auto ovf = session.FromTable(Table::FromBatches(edge_s, {FixtureBatch(edge_s, {{INT64_MIN}, {-1}})}));
-      threw = false;
-      try { (void)ovf.Select({Col("a").IntDivide(Col("b"))}).Collect(); } catch (const EngineError&) { threw = true; }
-      CHECK(threw);
-    }
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

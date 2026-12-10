@@ -398,11 +398,8 @@ Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const 
     if (target_type.is_time())
       return LitTicks(ParseTimeTicks(literal_ast->text, target_type.unit(), literal_ast->pos), target_type);
     if (target_type.id() == TypeId::Decimal128) {
-      // As in DuckDB, a quoted number rounds half away from zero to the target scale
-      // ('0.9' as DECIMAL(4,0) is 1); a plain Cast would truncate.
-      auto value = LitDecimal(literal_ast->text);
-      if (detail::ExprAccess::Get(value).type.scale() > target_type.scale()) value = value.Round(target_type.scale());
-      return value.Cast(target_type);
+      // As in DuckDB, a quoted number rounds half away from zero to the target scale.
+      return detail::ExprAccess::RoundingCast(LitDecimal(literal_ast->text), target_type);
     }
     if (target_type == Type::Float64) return Lit(ParseSqlDouble(literal_ast->text, literal_ast->pos));
     if (target_type == Type::Float32) return LitFloat32(static_cast<float>(ParseSqlDouble(literal_ast->text, literal_ast->pos)));
@@ -414,9 +411,9 @@ Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const 
     }
   }
   if (literal_ast && literal_ast->kind == ExprKind::Number && target_type.id() == TypeId::Decimal128 && !literal_ast->flag) {
-    return LitDecimal(literal_ast->text).Cast(target_type);
+    return detail::ExprAccess::RoundingCast(LitDecimal(literal_ast->text), target_type);
   }
-  return expr.Cast(target_type);
+  return detail::ExprAccess::RoundingCast(std::move(expr), target_type);
 }
 
 namespace {
