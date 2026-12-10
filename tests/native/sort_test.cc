@@ -2,11 +2,15 @@
 #include "array_fixture.h"
 #include "quixote/query.h"
 #include "runtime_factory.h"
+#include "kernels_ext.h"
 #include "pipeline.h"
 #include "sort.h"
 #include "test_platform.h"
+#include "vendor/arrow/bit_util.h"
 #include "window.h"
 #include <atomic>
+#include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <future>
 #include <latch>
@@ -1270,6 +1274,395 @@ void ParallelTopKWideRowBudgetTests() {
   }
 }
 
+void WindowStreamingPartitionsBoundedMemory() {
+  using namespace quixote::detail;
+  // 40 sorted batches x 2,000 rows = 80,000 rows (~42 MiB of string payloads):
+  // - Partition 0 spans batches 0..3 (8,000 rows, multi-batch partition).
+  // - Partitions 1..3,600 have 20 rows each across batches 4..39 (triggers multiple
+  //   batch retirements and peers_/partitions_ compactions).
+  // Under a 16 MiB query budget, retaining all batches until EOF would fail with
+  // ResourceLimit; streaming completed partitions finishes cleanly and verifies
+  // cross-batch LAG/LEAD, string MIN/MAX, and scalar aggregates.
+  const Schema schema{{
+      {"k", Type::Int64, false, {}},
+      {"o", Type::Int64, false, {}},
+      {"v", Type::Int64, true, {}},
+      {"s", Type::Utf8, true, {}},
+  }, {}};
+  constexpr size_t kBatches = 40;
+  constexpr size_t kPerBatch = 2000;
+  constexpr size_t kTotal = kBatches * kPerBatch;
+
+  auto row_info = [](size_t g) {
+    struct Info {
+      int64_t k, o;
+      std::optional<int64_t> v;
+      size_t part_start, part_len, pos_in_part;
+    };
+    if (g < 8000) {
+      std::optional<int64_t> v = (g % 10 == 0) ? std::nullopt : std::optional<int64_t>(static_cast<int64_t>(g % 97) - 40);
+      return Info{0, static_cast<int64_t>(g / 2), v, 0, 8000, g};
+    }
+    const size_t rel = g - 8000;
+    const size_t p = 1 + rel / 20;
+    const size_t pos = rel % 20;
+    std::optional<int64_t> v = (pos == 5) ? std::nullopt : std::optional<int64_t>(static_cast<int64_t>(p * 3 + pos));
+    return Info{static_cast<int64_t>(p), static_cast<int64_t>(pos / 2), v, 8000 + (p - 1) * 20, 20, pos};
+  };
+  auto make_str = [](size_t g) -> std::optional<std::string> {
+    if (g % 13 == 0) return std::nullopt;
+    std::string s(512, static_cast<char>('a' + (g % 23)));
+    char tag[24];
+    std::snprintf(tag, sizeof(tag), "%08zu", g);
+    std::memcpy(s.data(), tag, 8);
+    return s;
+  };
+
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 16 << 20);
+  auto channel = std::make_shared<OutputState>();
+  channel->ordered_output = true;
+  channel->internal_sink = true;
+  channel->max_buffered = 2;
+
+  auto win_plan = BindWindow(
+      BindInput(schema), {"k"}, {{"o"}},
+      {
+          RowNumber().Alias("rn"),
+          Rank().Alias("rk"),
+          DenseRank().Alias("dr"),
+          CountRows().Alias("cr"),
+          Col("v").Sum().Alias("sv"),
+          Col("v").Count().Alias("cv"),
+          Col("s").Min().Alias("mins"),
+          Col("s").Max().Alias("maxs"),
+          Col("v").Lag(4097, Lit(int64_t{-1})).Alias("lagv"),
+          Col("v").Lead(4097, Lit(int64_t{-2})).Alias("leadv"),
+          Col("s").Lag(2, LitUtf8("def")).Alias("lags"),
+          Col("s").Lead(2, LitUtf8("def")).Alias("leads"),
+      }).upstream;
+  auto output = std::make_shared<OutputState>();
+  output->max_buffered = 2;
+  auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, channel), win_plan, output);
+
+  size_t next_batch = 0;
+  size_t verified = 0;
+  auto make_input_batch = [&](const std::shared_ptr<QueryBudget>& budget, size_t b) {
+    auto kbuf = MutableBuffer::Allocate(budget, kPerBatch * sizeof(int64_t));
+    auto obuf = MutableBuffer::Allocate(budget, kPerBatch * sizeof(int64_t));
+    auto vbuf = MutableBuffer::Allocate(budget, kPerBatch * sizeof(int64_t));
+    auto vval = MutableBuffer::Allocate(budget, (kPerBatch + 7) / 8);
+    std::memset(vbuf.data(), 0, vbuf.size());
+    std::memset(vval.data(), 0, vval.size());
+    std::vector<std::optional<std::string>> strs(kPerBatch);
+    for (size_t r = 0; r < kPerBatch; ++r) {
+      const size_t g = b * kPerBatch + r;
+      const auto info = row_info(g);
+      std::memcpy(kbuf.data() + r * sizeof(int64_t), &info.k, sizeof(int64_t));
+      std::memcpy(obuf.data() + r * sizeof(int64_t), &info.o, sizeof(int64_t));
+      if (info.v) {
+        vval.data()[r / 8] |= std::byte(1u << (r % 8));
+        std::memcpy(vbuf.data() + r * sizeof(int64_t), &*info.v, sizeof(int64_t));
+      }
+      strs[r] = make_str(g);
+    }
+    auto scol = MakeStrings(budget, kPerBatch, 4, [&](size_t r) -> StringValue {
+      return strs[r] ? StringValue(*strs[r]) : std::nullopt;
+    });
+    std::vector<Column> cols;
+    cols.emplace_back(std::move(kbuf).Freeze());
+    cols.emplace_back(std::move(obuf).Freeze());
+    cols.emplace_back(std::move(vbuf).Freeze(), std::move(vval).Freeze());
+    cols.push_back(std::move(scol));
+    return MakeSinkBatch(budget, schema, kPerBatch, cols);
+  };
+
+  // Precompute expected prefix sums/counts/min/max within partitions for O(1) verification.
+  std::vector<Int128> exp_sum(kTotal, 0);
+  std::vector<int64_t> exp_cnt(kTotal, 0);
+  std::vector<std::optional<std::string>> exp_min(kTotal), exp_max(kTotal);
+  {
+    size_t g = 0;
+    while (g < kTotal) {
+      const auto pinfo = row_info(g);
+      Int128 running_sum = 0;
+      int64_t running_cnt = 0;
+      std::optional<std::string> rmin, rmax;
+      for (size_t i = 0; i < pinfo.part_len; ) {
+        const auto cur_o = row_info(pinfo.part_start + i).o;
+        size_t j = i;
+        while (j < pinfo.part_len && row_info(pinfo.part_start + j).o == cur_o) {
+          const size_t idx = pinfo.part_start + j;
+          if (auto v = row_info(idx).v) {
+            running_sum += *v;
+            ++running_cnt;
+          }
+          if (auto s = make_str(idx)) {
+            if (!rmin || *s < *rmin) rmin = s;
+            if (!rmax || *s > *rmax) rmax = s;
+          }
+          ++j;
+        }
+        for (size_t t = i; t < j; ++t) {
+          exp_sum[pinfo.part_start + t] = running_sum;
+          exp_cnt[pinfo.part_start + t] = running_cnt;
+          exp_min[pinfo.part_start + t] = rmin;
+          exp_max[pinfo.part_start + t] = rmax;
+        }
+        i = j;
+      }
+      g = pinfo.part_start + pinfo.part_len;
+    }
+  }
+
+  auto drain_output = [&](QueryState& state) {
+    while (true) {
+      std::optional<Batch> out;
+      bool wake_prod = false;
+      {
+        std::lock_guard lock(output->mutex);
+        out = output->TakeBatch(&wake_prod);
+      }
+      if (wake_prod) state.Wake();
+      if (!out) break;
+      CHECK(out->num_rows() <= 4096);
+      const auto cols = Columns(*out);
+      for (uint64_t r = 0; r < out->num_rows(); ++r, ++verified) {
+        const auto info = row_info(verified);
+        const auto i64 = [&](size_t c) {
+          int64_t x = 0;
+          std::memcpy(&x, cols[c].values.data() + (cols[c].offset + r) * sizeof(int64_t), sizeof(int64_t));
+          return x;
+        };
+        CHECK(i64(4) == static_cast<int64_t>(info.pos_in_part + 1));           // rn
+        CHECK(i64(5) == static_cast<int64_t>((info.pos_in_part / 2) * 2 + 1)); // rk
+        CHECK(i64(6) == static_cast<int64_t>(info.pos_in_part / 2 + 1));       // dr
+        CHECK(i64(7) == static_cast<int64_t>(std::min(info.part_len, (info.pos_in_part / 2 + 1) * 2)));  // cr
+        const bool sv_valid = !cols[8].validity.size() ||
+            bits::GetBit(reinterpret_cast<const uint8_t*>(cols[8].validity.data()), cols[8].offset + r);
+        CHECK(sv_valid == (exp_cnt[verified] > 0));
+        if (sv_valid) {
+          Int128 actual_sv = 0;
+          std::memcpy(&actual_sv, cols[8].values.data() + (cols[8].offset + r) * sizeof(Int128), sizeof(Int128));
+          CHECK(actual_sv == exp_sum[verified]);
+        }
+        CHECK(i64(9) == exp_cnt[verified]);  // cv
+        const auto got_min = StringAt(cols[10], r);
+        const auto got_max = StringAt(cols[11], r);
+        CHECK(got_min.has_value() == exp_min[verified].has_value());
+        CHECK(got_max.has_value() == exp_max[verified].has_value());
+        if (exp_min[verified]) CHECK(*got_min == *exp_min[verified]);
+        if (exp_max[verified]) CHECK(*got_max == *exp_max[verified]);
+        auto check_nav_v = [&](size_t c, bool is_lag, int64_t def) {
+          const bool valid = !cols[c].validity.size() ||
+              bits::GetBit(reinterpret_cast<const uint8_t*>(cols[c].validity.data()), cols[c].offset + r);
+          if (is_lag ? info.pos_in_part < 4097 : (info.part_len - 1 - info.pos_in_part) < 4097) {
+            CHECK(valid && i64(c) == def);
+          } else {
+            const size_t target = is_lag ? verified - 4097 : verified + 4097;
+            const auto exp = row_info(target).v;
+            CHECK(valid == exp.has_value());
+            if (exp) CHECK(i64(c) == *exp);
+          }
+        };
+        check_nav_v(12, true, -1);
+        check_nav_v(13, false, -2);
+        auto check_nav_s = [&](size_t c, bool is_lag) {
+          const auto got = StringAt(cols[c], r);
+          if (is_lag ? info.pos_in_part < 2 : (info.part_len - 1 - info.pos_in_part) < 2) {
+            CHECK(got.has_value() && *got == "def");
+          } else {
+            const size_t target = is_lag ? verified - 2 : verified + 2;
+            const auto exp = make_str(target);
+            CHECK(got.has_value() == exp.has_value());
+            if (exp) CHECK(*got == *exp);
+          }
+        };
+        check_nav_s(14, true);
+        check_nav_s(15, false);
+      }
+    }
+  };
+
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+    bool can_push = false;
+    {
+      std::lock_guard lock(channel->mutex);
+      can_push = !channel->Full();
+    }
+    if (can_push && next_batch < kBatches) {
+      auto batch = make_input_batch(state.budget(), next_batch++);
+      std::lock_guard lock(channel->mutex);
+      channel->PushBatch(std::move(batch));
+      if (next_batch == kBatches) channel->finished = true;
+      channel->Notify();
+    }
+    const auto res = invoke(state, index);
+    drain_output(state);
+    bool done = false;
+    {
+      std::lock_guard lock(output->mutex);
+      done = output->finished && !output->batch && output->extra.empty();
+    }
+    if (done) return InvokeResult::Finished;
+    return InvokeResult::Ready;
+  });
+  query->Wait();
+  CHECK(verified == kTotal);
+  CHECK(runtime->stats().working_live_bytes == 0);
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+}
+
+void WindowTypedNarrowDecimalsAndEdgeValues() {
+  using namespace quixote::detail;
+  // Feed narrow 4-byte and 8-byte Decimal128 columns with non-zero offsets and nulls
+  // directly into MakeWindowPipeline, exercising typed AccumulateFrame and Lag/Lead widening.
+  const Schema schema{{
+      {"k", Type::Int64, false, {}},
+      {"d4", Type::Decimal128(9, 2), true, {}},
+      {"d8", Type::Decimal128(15, 2), true, {}},
+      {"u64", Type::UInt64, true, {}},
+      {"f32", Type::Float32, true, {}},
+  }, {}};
+  auto runtime = MakeTestRuntime({1, 1, 32 << 20});
+  Session session(runtime, 16 << 20);
+
+  auto src_ledger = std::make_shared<MemoryLedger>();
+  auto src_budget = std::make_shared<QueryBudget>(src_ledger, 16 << 20);
+  constexpr size_t kPad = 5;
+  constexpr size_t kRows = 6;
+  const int64_t ks[kRows] = {1, 1, 1, 2, 2, 3};
+  const std::optional<int32_t> d4s[kRows] = {125, std::nullopt, -50, std::nullopt, std::nullopt, 999};
+  const std::optional<int64_t> d8s[kRows] = {100000000000LL, -25000000000LL, std::nullopt, std::nullopt, std::nullopt, 42};
+  const std::optional<uint64_t> u64s[kRows] = {UINT64_MAX - 10, 5, std::nullopt, 0, UINT64_MAX, std::nullopt};
+  const float nan32 = std::numeric_limits<float>::quiet_NaN();
+  const std::optional<float> f32s[kRows] = {-0.0f, 1.5f, nan32, std::nullopt, std::nullopt, -2.5f};
+
+  auto make_fixed = [&]<class T>(const std::optional<T>* vals, uint8_t width) -> Column {
+    auto buf = MutableBuffer::Allocate(src_budget, (kPad + kRows) * sizeof(T));
+    auto val = MutableBuffer::Allocate(src_budget, (kPad + kRows + 7) / 8);
+    std::memset(buf.data(), 0, buf.size());
+    std::memset(val.data(), 0, val.size());
+    for (size_t i = 0; i < kRows; ++i) {
+      if (!vals[i]) continue;
+      const size_t idx = kPad + i;
+      val.data()[idx / 8] |= std::byte(1u << (idx % 8));
+      std::memcpy(buf.data() + idx * sizeof(T), &*vals[i], sizeof(T));
+    }
+    return {std::move(buf).Freeze(), std::move(val).Freeze(), kPad, width};
+  };
+  auto kbuf = MutableBuffer::Allocate(src_budget, (kPad + kRows) * sizeof(int64_t));
+  std::memset(kbuf.data(), 0, kbuf.size());
+  for (size_t i = 0; i < kRows; ++i)
+    std::memcpy(kbuf.data() + (kPad + i) * sizeof(int64_t), &ks[i], sizeof(int64_t));
+
+  std::vector<Column> cols{
+      Column{std::move(kbuf).Freeze(), Buffer{}, kPad},
+      make_fixed(d4s, 4),
+      make_fixed(d8s, 8),
+      make_fixed(u64s, 0),
+      make_fixed(f32s, 0),
+  };
+  auto batch = MakeSinkBatch(src_budget, schema, kRows, cols);
+
+  auto channel = std::make_shared<OutputState>();
+  channel->batch = batch;
+  channel->finished = true;
+  auto win_plan = BindWindow(
+      BindInput(schema), {"k"}, {},
+      {
+          Col("d4").Sum().Alias("sd4"),
+          Col("d4").Min().Alias("mind4"),
+          Col("d4").Max().Alias("maxd4"),
+          Col("d4").Lag(1).Alias("lagd4"),
+          Col("d8").Sum().Alias("sd8"),
+          Col("d8").Lead(1).Alias("leadd8"),
+          Col("u64").Sum().Alias("su64"),
+          Col("u64").Min().Alias("minu64"),
+          Col("u64").Max().Alias("maxu64"),
+          Col("f32").Sum().Alias("sf32"),
+          Col("f32").Min().Alias("minf32"),
+          Col("f32").Max().Alias("maxf32"),
+      }).upstream;
+  auto output = std::make_shared<OutputState>();
+  auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, channel), win_plan, output);
+  std::vector<Batch> out_batches;
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+    const auto res = invoke(state, index);
+    if (output->batch) {
+      out_batches.push_back(*output->batch);
+      output->batch.reset();
+    }
+    return res;
+  });
+  query->Wait();
+  CHECK(out_batches.size() == 1 && out_batches[0].num_rows() == kRows);
+  const auto out_cols = Columns(out_batches[0]);
+  auto is_valid = [&](size_t c, size_t r) {
+    return !out_cols[c].validity.size() ||
+        bits::GetBit(reinterpret_cast<const uint8_t*>(out_cols[c].validity.data()), out_cols[c].offset + r);
+  };
+  auto dec128 = [&](size_t c, size_t r) {
+    Int128 v = 0;
+    std::memcpy(&v, out_cols[c].values.data() + (out_cols[c].offset + r) * sizeof(Int128), sizeof(Int128));
+    return v;
+  };
+  auto u64_at = [&](size_t c, size_t r) {
+    uint64_t v = 0;
+    std::memcpy(&v, out_cols[c].values.data() + (out_cols[c].offset + r) * sizeof(uint64_t), sizeof(uint64_t));
+    return v;
+  };
+  auto f32_at = [&](size_t c, size_t r) {
+    float v = 0;
+    std::memcpy(&v, out_cols[c].values.data() + (out_cols[c].offset + r) * sizeof(float), sizeof(float));
+    return v;
+  };
+  auto f64_at = [&](size_t c, size_t r) {
+    double v = 0;
+    std::memcpy(&v, out_cols[c].values.data() + (out_cols[c].offset + r) * sizeof(double), sizeof(double));
+    return v;
+  };
+
+  // Partition k=1 (rows 0..2): d4={125,null,-50}, d8={1e11,-2.5e10,null}, u64={UINT64_MAX-10,5,null}, f32={-0.0,1.5,NaN}
+  for (size_t r = 0; r < 3; ++r) {
+    CHECK(is_valid(5, r) && dec128(5, r) == 75);               // sd4
+    CHECK(is_valid(6, r) && dec128(6, r) == -50);              // mind4
+    CHECK(is_valid(7, r) && dec128(7, r) == 125);              // maxd4
+    CHECK(is_valid(9, r) && dec128(9, r) == 75000000000LL);    // sd8
+    CHECK(is_valid(11, r) && dec128(11, r) == Int128(UINT64_MAX - 10) + 5);  // su64
+    CHECK(is_valid(12, r) && u64_at(12, r) == 5);              // minu64
+    CHECK(is_valid(13, r) && u64_at(13, r) == UINT64_MAX - 10);  // maxu64
+    CHECK(is_valid(14, r) && std::isnan(f64_at(14, r)));       // sf32
+    CHECK(is_valid(15, r) && f32_at(15, r) == 0.0f);           // minf32
+    CHECK(is_valid(16, r) && std::isnan(f32_at(16, r)));       // maxf32
+  }
+  // lagd4 on k=1: [null, 125, null]
+  CHECK(!is_valid(8, 0));
+  CHECK(is_valid(8, 1) && dec128(8, 1) == 125);
+  CHECK(!is_valid(8, 2));
+  // leadd8 on k=1: [-25000000000, null, null]
+  CHECK(is_valid(10, 0) && dec128(10, 0) == -25000000000LL);
+  CHECK(!is_valid(10, 1) && !is_valid(10, 2));
+  // Partition k=2 (rows 3..4): all-null d4/d8/f32, u64={0, UINT64_MAX}
+  for (size_t r : {size_t{3}, size_t{4}}) {
+    CHECK(!is_valid(5, r) && !is_valid(6, r) && !is_valid(7, r) && !is_valid(9, r));
+    CHECK(is_valid(11, r) && dec128(11, r) == Int128(UINT64_MAX));
+    CHECK(is_valid(12, r) && u64_at(12, r) == 0);
+    CHECK(is_valid(13, r) && u64_at(13, r) == UINT64_MAX);
+    CHECK(!is_valid(14, r) && !is_valid(15, r) && !is_valid(16, r));
+  }
+  // Partition k=3 (row 5): single row d4=999, d8=42, u64=null, f32=-2.5
+  CHECK(is_valid(5, 5) && dec128(5, 5) == 999);
+  CHECK(is_valid(9, 5) && dec128(9, 5) == 42);
+  CHECK(!is_valid(11, 5) && !is_valid(12, 5) && !is_valid(13, 5));
+  CHECK(is_valid(14, 5) && f64_at(14, 5) == -2.5);
+  CHECK(is_valid(15, 5) && f32_at(15, 5) == -2.5f);
+  CHECK(is_valid(16, 5) && f32_at(16, 5) == -2.5f);
+  out_batches.clear();
+  CHECK(runtime->stats().working_live_bytes == 0);
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+}
+
 int main() {
   ParallelTopKTests();
   ParallelTopKWideRowBudgetTests();
@@ -1279,6 +1672,8 @@ int main() {
   ShortQueryRunsDuringWindowReduction(true);
   WindowPeersAcrossBatches();
   WindowLargeLiteralDefaults();
+  WindowStreamingPartitionsBoundedMemory();
+  WindowTypedNarrowDecimalsAndEdgeValues();
   SortBatchesAndCompose(1);
   SortBatchesAndCompose(4);
   TopKSpansOutputBatches();

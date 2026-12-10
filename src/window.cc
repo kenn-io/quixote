@@ -4,6 +4,9 @@
 
 #include "kernels_ext.h"
 #include "vendor/arrow/bit_util.h"
+#include <algorithm>
+#include <bit>
+#include <cstring>
 
 namespace quixote {
 Expr RowNumber() { return detail::ExprAccess::Make({detail::Op::RowNumber}); }
@@ -44,37 +47,68 @@ int Compare(Type type, Cell a, Cell b) {
   return (a.value > b.value) - (a.value < b.value);
 }
 
-Column Pack(const std::shared_ptr<QueryBudget>& budget, Type type, std::span<const Cell> cells) {
-  if (type.is_nested()) return PackCells(budget, type, cells.size(), [&](size_t i) {
-    return CellValue{.valid = cells[i].valid, .nested = cells[i].nested};
-  });
-  if (type.has_byte_offsets())
-    return MakeStrings(budget, cells.size(), type.offset_width(), [&](size_t i) -> StringValue {
-      return cells[i].valid ? StringValue(cells[i].text) : std::nullopt;
-    });
-  const size_t bytes = (cells.size() + 7) / 8;
-  const size_t width = ValueBitWidth(type) / 8;
-  auto values = MutableBuffer::Allocate(budget, width ? cells.size() * width : bytes);
-  if (!width) std::memset(values.data(), 0, bytes);
-  MutableBuffer validity;
-  for (size_t i = 0; i < cells.size(); ++i) {
-    const auto& cell = cells[i];
-    if (!cell.valid) {
-      if (!validity.size()) {
-        validity = MutableBuffer::Allocate(budget, bytes);
-        std::memset(validity.data(), 0xff, bytes);
-      }
-      validity.data()[i / 8] &= ~std::byte(1 << (i % 8));
-    }
-    auto store = [&](auto v) { std::memcpy(values.data() + i * width, &v, sizeof(v)); };
-    if (width == 16) store(cell.value);
-    else if (width == 8) store(static_cast<int64_t>(cell.value));
-    else if (width == 4) store(static_cast<int32_t>(cell.value));
-    else if (width == 2) store(static_cast<uint16_t>(cell.value));
-    else if (width == 1) store(static_cast<uint8_t>(cell.value));
-    else if (cell.value) values.data()[i / 8] |= std::byte(1 << (i % 8));
+size_t CountValidBits(const uint8_t* bits, size_t offset, size_t count) {
+  size_t total = 0, i = 0;
+  while (i < count && ((offset + i) & 7)) {
+    total += bits::GetBit(bits, offset + i);
+    ++i;
   }
-  return {std::move(values).Freeze(), std::move(validity).Freeze()};
+  const uint8_t* p = bits + ((offset + i) >> 3);
+  size_t rem = count - i;
+  while (rem >= 64) {
+    uint64_t word;
+    std::memcpy(&word, p, sizeof(word));
+    total += static_cast<size_t>(std::popcount(word));
+    p += 8;
+    rem -= 64;
+  }
+  while (rem >= 8) {
+    total += static_cast<size_t>(std::popcount(*p++));
+    rem -= 8;
+  }
+  for (size_t b = 0; b < rem; ++b) total += (*p >> b) & 1u;
+  return total;
+}
+
+void FillBits(std::byte* bits, size_t pos, size_t count, bool value) {
+  size_t i = 0;
+  while (i < count && ((pos + i) & 7)) {
+    const size_t bit = pos + i;
+    if (value) bits[bit >> 3] |= std::byte(1u << (bit & 7));
+    else bits[bit >> 3] &= ~std::byte(1u << (bit & 7));
+    ++i;
+  }
+  const size_t whole = (count - i) >> 3;
+  if (whole) std::memset(bits + ((pos + i) >> 3), value ? 0xff : 0x00, whole);
+  i += whole << 3;
+  for (; i < count; ++i) {
+    const size_t bit = pos + i;
+    if (value) bits[bit >> 3] |= std::byte(1u << (bit & 7));
+    else bits[bit >> 3] &= ~std::byte(1u << (bit & 7));
+  }
+}
+
+void EnsureValidity(const std::shared_ptr<QueryBudget>& budget, MutableBuffer& validity, size_t rows) {
+  if (!validity.size()) {
+    const size_t bytes = (rows + 7) / 8;
+    validity = MutableBuffer::Allocate(budget, bytes);
+    std::memset(validity.data(), 0xff, bytes);
+  }
+}
+
+void FillFixedScalar(std::byte* out, size_t width, size_t pos, size_t count, Int128 value) {
+  auto fill = [&]<class T>(T typed) {
+    std::byte* dst = out + pos * sizeof(T);
+    for (size_t i = 0; i < count; ++i) std::memcpy(dst + i * sizeof(T), &typed, sizeof(T));
+  };
+  switch (width) {
+    case 16: fill(value); break;
+    case 8: fill(static_cast<int64_t>(value)); break;
+    case 4: fill(static_cast<int32_t>(value)); break;
+    case 2: fill(static_cast<uint16_t>(value)); break;
+    case 1: std::memset(out + pos, static_cast<uint8_t>(value), count); break;
+    default: break;
+  }
 }
 
 // Marks each row after the first whose value differs from the row before. Two nulls are equal, whatever
@@ -82,20 +116,28 @@ Column Pack(const std::shared_ptr<QueryBudget>& budget, Type type, std::span<con
 template <class T, class Differs>
 void MarkLanes(const Vector& v, size_t rows, uint8_t mark, uint8_t* changed, Differs differs) {
   const auto* values = v.values + v.offset * sizeof(T);
-  const auto load = [&](size_t row) {
+  auto load = [&](size_t row) {
     T value;
     std::memcpy(&value, values + row * sizeof(T), sizeof(T));
     return value;
   };
   if (!v.validity) {
-    for (size_t row = 1; row < rows; ++row) changed[row] |= differs(load(row - 1), load(row)) ? mark : 0;
+    T prev = load(0);
+    for (size_t row = 1; row < rows; ++row) {
+      const T cur = load(row);
+      changed[row] |= differs(prev, cur) ? mark : 0;
+      prev = cur;
+    }
     return;
   }
   bool before = bits::GetBit(v.validity, v.offset);
+  T prev = before ? load(0) : T{};
   for (size_t row = 1; row < rows; ++row) {
     const bool valid = bits::GetBit(v.validity, v.offset + row);
-    changed[row] |= valid != before || (valid && differs(load(row - 1), load(row))) ? mark : 0;
+    const T cur = valid ? load(row) : T{};
+    changed[row] |= (valid != before || (valid && differs(prev, cur))) ? mark : 0;
     before = valid;
+    prev = cur;
   }
 }
 
@@ -141,6 +183,280 @@ struct AggregateState {
   Cell extremum{.valid = false};
 };
 
+// Accumulate a slice of at most `quantum` (4096) rows of a fixed integer or narrow
+// decimal column into a wider scalar subtotal, folding into DecimalSum once per slice.
+template <class T, class Acc>
+void AccumulateIntSum(const Vector& view, size_t local, size_t count, AggregateState& state) {
+  const auto* src = view.values + (view.offset + local) * sizeof(T);
+  Acc chunk_sum = 0;
+  if (!view.validity) {
+    for (size_t i = 0; i < count; ++i) {
+      T v;
+      std::memcpy(&v, src + i * sizeof(T), sizeof(T));
+      chunk_sum += static_cast<Acc>(v);
+    }
+    state.wide.Add(static_cast<Int128>(chunk_sum));
+    state.acc.count += count;
+    return;
+  }
+  uint64_t valid = 0;
+  for (size_t i = 0; i < count; ++i) {
+    if (!bits::GetBit(view.validity, view.offset + local + i)) continue;
+    T v;
+    std::memcpy(&v, src + i * sizeof(T), sizeof(T));
+    chunk_sum += static_cast<Acc>(v);
+    ++valid;
+  }
+  if (valid) {
+    state.wide.Add(static_cast<Int128>(chunk_sum));
+    state.acc.count += valid;
+  }
+}
+
+template <class Float>
+void AccumulateFloatSum(const Vector& view, size_t local, size_t count, AggregateState& state) {
+  const auto* src = view.values + (view.offset + local) * sizeof(Float);
+  double sum = std::bit_cast<double>(state.acc.sum);
+  if (!view.validity) {
+    for (size_t i = 0; i < count; ++i) {
+      Float v;
+      std::memcpy(&v, src + i * sizeof(Float), sizeof(Float));
+      sum += static_cast<double>(v);
+    }
+    state.acc.sum = std::bit_cast<uint64_t>(sum);
+    state.acc.count += count;
+    return;
+  }
+  uint64_t valid = 0;
+  for (size_t i = 0; i < count; ++i) {
+    if (!bits::GetBit(view.validity, view.offset + local + i)) continue;
+    Float v;
+    std::memcpy(&v, src + i * sizeof(Float), sizeof(Float));
+    sum += static_cast<double>(v);
+    ++valid;
+  }
+  state.acc.sum = std::bit_cast<uint64_t>(sum);
+  state.acc.count += valid;
+}
+
+template <class T, bool IsMax>
+void AccumulateIntExtremum(const Vector& view, size_t local, size_t count, AggregateState& state) {
+  const auto* src = view.values + (view.offset + local) * sizeof(T);
+  bool has = state.extremum.valid;
+  T best = has ? static_cast<T>(state.extremum.value) : T{};
+  if (!view.validity) {
+    size_t i = 0;
+    if (!has) {
+      std::memcpy(&best, src, sizeof(T));
+      has = true;
+      i = 1;
+    }
+    for (; i < count; ++i) {
+      T v;
+      std::memcpy(&v, src + i * sizeof(T), sizeof(T));
+      if constexpr (IsMax) {
+        if (v > best) best = v;
+      } else {
+        if (v < best) best = v;
+      }
+    }
+    state.extremum.value = static_cast<Int128>(best);
+    state.extremum.valid = true;
+    state.acc.count += count;
+    return;
+  }
+  uint64_t valid = 0;
+  for (size_t i = 0; i < count; ++i) {
+    if (!bits::GetBit(view.validity, view.offset + local + i)) continue;
+    T v;
+    std::memcpy(&v, src + i * sizeof(T), sizeof(T));
+    if (!has || (IsMax ? (v > best) : (v < best))) {
+      best = v;
+      has = true;
+    }
+    ++valid;
+  }
+  if (has) {
+    state.extremum.value = static_cast<Int128>(best);
+    state.extremum.valid = true;
+  }
+  state.acc.count += valid;
+}
+
+template <class Float, bool IsMax>
+void AccumulateFloatExtremum(const Vector& view, size_t local, size_t count, AggregateState& state) {
+  using Bits = std::conditional_t<sizeof(Float) == 4, int32_t, int64_t>;
+  const auto* src = view.values + (view.offset + local) * sizeof(Float);
+  bool has = state.extremum.valid;
+  Float best = has ? std::bit_cast<Float>(static_cast<Bits>(state.extremum.value)) : Float{0};
+  uint64_t valid = 0;
+  for (size_t i = 0; i < count; ++i) {
+    if (view.validity && !bits::GetBit(view.validity, view.offset + local + i)) continue;
+    Float v;
+    std::memcpy(&v, src + i * sizeof(Float), sizeof(Float));
+    const int cmp = has ? FloatCompare(static_cast<double>(v), static_cast<double>(best)) : 0;
+    if (!has || (IsMax ? (cmp > 0) : (cmp < 0))) {
+      best = v;
+      has = true;
+    }
+    ++valid;
+  }
+  if (has) {
+    state.extremum.value = static_cast<Int128>(std::bit_cast<Bits>(best));
+    state.extremum.valid = true;
+  }
+  state.acc.count += valid;
+}
+
+template <bool IsMax>
+void AccumulateStringExtremum(const Column& col, size_t local, size_t count, AggregateState& state) {
+  const auto* validity = col.validity.size() ? reinterpret_cast<const uint8_t*>(col.validity.data()) : nullptr;
+  const auto* chars = reinterpret_cast<const char*>(col.values.data());
+  const auto* offsets = col.offsets.data();
+  const bool wide = col.offset_width == 8;
+  const size_t base = col.offset + local;
+  auto load_off = [&](size_t idx) -> int64_t {
+    if (wide) {
+      int64_t v;
+      std::memcpy(&v, offsets + idx * 8, 8);
+      return v;
+    }
+    int32_t v;
+    std::memcpy(&v, offsets + idx * 4, 4);
+    return v;
+  };
+  bool has = state.extremum.valid;
+  std::string_view best = state.extremum.text;
+  uint64_t valid = 0;
+  int64_t start = load_off(base);
+  for (size_t i = 0; i < count; ++i) {
+    const int64_t next = load_off(base + i + 1);
+    if (!validity || bits::GetBit(validity, base + i)) {
+      const std::string_view cur(chars + start, static_cast<size_t>(next - start));
+      if (!has || (IsMax ? (cur > best) : (cur < best))) {
+        best = cur;
+        has = true;
+      }
+      ++valid;
+    }
+    start = next;
+  }
+  if (has) {
+    state.extremum.text = best;
+    state.extremum.valid = true;
+  }
+  state.acc.count += valid;
+}
+
+void AccumulateSlice(Op op, Type type, const Column& col, const Vector& view,
+                     size_t local, size_t count, AggregateState& state) {
+  if (!count) return;
+  if (op == Op::Count) {
+    state.acc.count += view.validity ? CountValidBits(view.validity, view.offset + local, count) : count;
+    return;
+  }
+  if (op == Op::Sum || op == Op::Avg) {
+    if (type == Type::Float32) return AccumulateFloatSum<float>(view, local, count, state);
+    if (type == Type::Float64) return AccumulateFloatSum<double>(view, local, count, state);
+    switch (view.kind) {
+      case Vector::Int8: return AccumulateIntSum<int8_t, int64_t>(view, local, count, state);
+      case Vector::Int16: return AccumulateIntSum<int16_t, int64_t>(view, local, count, state);
+      case Vector::Integers32: case Vector::Decimal32:
+        return AccumulateIntSum<int32_t, int64_t>(view, local, count, state);
+      case Vector::UInt8: return AccumulateIntSum<uint8_t, int64_t>(view, local, count, state);
+      case Vector::UInt16: return AccumulateIntSum<uint16_t, int64_t>(view, local, count, state);
+      case Vector::UInt32: return AccumulateIntSum<uint32_t, int64_t>(view, local, count, state);
+      case Vector::Integers: case Vector::Decimal64:
+        return AccumulateIntSum<int64_t, Int128>(view, local, count, state);
+      case Vector::UInt64: return AccumulateIntSum<uint64_t, Int128>(view, local, count, state);
+      case Vector::Decimal128: {
+        const auto* src = view.values + (view.offset + local) * sizeof(Int128);
+        uint64_t valid = 0;
+        for (size_t i = 0; i < count; ++i) {
+          if (view.validity && !bits::GetBit(view.validity, view.offset + local + i)) continue;
+          Int128 v;
+          std::memcpy(&v, src + i * sizeof(Int128), sizeof(Int128));
+          state.wide.Add(v);
+          ++valid;
+        }
+        state.acc.count += valid;
+        return;
+      }
+      case Vector::Bitmap: {
+        const auto* data = reinterpret_cast<const uint8_t*>(view.values);
+        if (!view.validity) {
+          state.wide.Add(static_cast<Int128>(CountValidBits(data, view.offset + local, count)));
+          state.acc.count += count;
+          return;
+        }
+        uint64_t valid = 0, ones = 0;
+        for (size_t i = 0; i < count; ++i) {
+          if (!bits::GetBit(view.validity, view.offset + local + i)) continue;
+          ones += bits::GetBit(data, view.offset + local + i);
+          ++valid;
+        }
+        if (valid) {
+          state.wide.Add(static_cast<Int128>(ones));
+          state.acc.count += valid;
+        }
+        return;
+      }
+      default: break;
+    }
+  }
+  if (op == Op::Min || op == Op::Max) {
+    const bool is_max = op == Op::Max;
+    if (type.has_byte_offsets()) {
+      return is_max ? AccumulateStringExtremum<true>(col, local, count, state)
+                    : AccumulateStringExtremum<false>(col, local, count, state);
+    }
+    if (!type.is_nested()) {
+      if (type == Type::Float32) {
+        return is_max ? AccumulateFloatExtremum<float, true>(view, local, count, state)
+                      : AccumulateFloatExtremum<float, false>(view, local, count, state);
+      }
+      if (type == Type::Float64) {
+        return is_max ? AccumulateFloatExtremum<double, true>(view, local, count, state)
+                      : AccumulateFloatExtremum<double, false>(view, local, count, state);
+      }
+      auto dispatch_int = [&]<class T>() {
+        if (is_max) AccumulateIntExtremum<T, true>(view, local, count, state);
+        else AccumulateIntExtremum<T, false>(view, local, count, state);
+      };
+      switch (view.kind) {
+        case Vector::Int8: return dispatch_int.template operator()<int8_t>();
+        case Vector::Int16: return dispatch_int.template operator()<int16_t>();
+        case Vector::Integers32: case Vector::Decimal32: return dispatch_int.template operator()<int32_t>();
+        case Vector::Integers: case Vector::Decimal64: return dispatch_int.template operator()<int64_t>();
+        case Vector::UInt8: return dispatch_int.template operator()<uint8_t>();
+        case Vector::UInt16: return dispatch_int.template operator()<uint16_t>();
+        case Vector::UInt32: return dispatch_int.template operator()<uint32_t>();
+        case Vector::UInt64: return dispatch_int.template operator()<uint64_t>();
+        case Vector::Decimal128: return dispatch_int.template operator()<Int128>();
+        default: break;
+      }
+    }
+  }
+  // Fallback for Boolean/Nested Min/Max and any remaining forms.
+  for (size_t i = local; i < local + count; ++i) {
+    if (view.validity && !bits::GetBit(view.validity, view.offset + i)) continue;
+    if (op == Op::Min || op == Op::Max) {
+      const auto cell = Read(type, col, i);
+      const int cmp = Compare(type, cell, state.extremum);
+      if (!state.extremum.valid || (op == Op::Min ? cmp < 0 : cmp > 0)) state.extremum = cell;
+    } else {
+      auto value = ReadLane(view, i);
+      if (type.is_floating()) {
+        const double sum = std::bit_cast<double>(state.acc.sum) + FloatValue(value, type);
+        state.acc.sum = std::bit_cast<uint64_t>(sum);
+      } else {
+        state.wide.Add(value);
+      }
+    }
+    ++state.acc.count;
+  }
+}
+
 class WindowState {
  public:
   WindowState(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
@@ -148,41 +464,43 @@ class WindowState {
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(input), plan_(plan),
         spec_(*plan.window), batches_(resource_.get()), starts_(resource_.get()),
         peers_(resource_.get()), partitions_(resource_.get()), changed_(resource_.get()),
-        aggregates_(spec_.functions.size(), resource_.get()), cells_(resource_.get()), columns_(resource_.get()) {}
+        aggregates_(spec_.functions.size(), resource_.get()), pending_(resource_.get()),
+        columns_(resource_.get()) {}
 
   InvokeResult Invoke(QueryState& query, OutputState& output) {
     if (output.stopped) return InvokeResult::Finished;
-    if (!sealed_) {
+    if (!CanEmit() && !sealed_) {
       std::optional<Batch> batch;
-      bool eof;
+      bool eof = false, wake_producer = false;
       {
         auto& channel = *input_.channel;
         std::lock_guard lock(channel.mutex);
-        batch.swap(channel.batch);
-        eof = channel.finished;
+        batch = channel.TakeBatch(&wake_producer);
+        eof = !batch && channel.finished;
       }
+      if (wake_producer) query.Wake();
       if (batch) {
         ProfileScope append(output.op);
         if (output.op) output.op->Input(batch->num_rows());
         if (batch->num_rows()) Append(query, std::move(*batch));
-        query.Wake();
         return InvokeResult::Ready;
       }
       if (!eof) return InvokeResult::Waiting;
       sealed_ = true;
-      partitions_.push_back(peers_.size());
+      partitions_.push_back(peer_base_ + peers_.size());
       peers_.push_back(rows_);
     }
     {
       std::lock_guard lock(output.mutex);
       if (output.failed) return InvokeResult::Cancelled;
-      if (output.batch) return output.BlockProducer();
-      if (position_ == rows_) {
+      const bool full = output.max_buffered > 1 ? output.Full() : output.batch.has_value();
+      if (full) return output.BlockProducer();
+      if (sealed_ && position_ == rows_) {
         output.finished = true;
         output.Notify();
       }
     }
-    if (position_ == rows_) {
+    if (sealed_ && position_ == rows_) {
       query.Wake();
       return InvokeResult::Finished;
     }
@@ -191,18 +509,61 @@ class WindowState {
     if (!batch) return InvokeResult::Ready;
     std::lock_guard lock(output.mutex);
     if (output.failed) return InvokeResult::Cancelled;
+    if (output.stopped) return InvokeResult::Finished;
     output.CountOutput(batch->num_rows());
-    output.batch = std::move(batch);
+    if (output.max_buffered > 1) output.PushBatch(std::move(*batch));
+    else output.batch = std::move(batch);
     output.Notify();
     return InvokeResult::Ready;
   }
 
  private:
+  struct PendingColumn {
+    MutableBuffer values;
+    MutableBuffer validity;
+    std::pmr::vector<std::optional<std::string_view>> strings;
+    std::pmr::vector<Cell> cells;
+    size_t count = 0;
+
+    explicit PendingColumn(std::pmr::memory_resource* r) : strings(r), cells(r) {}
+
+    void Reset() {
+      values = {};
+      validity = {};
+      strings.clear();
+      cells.clear();
+      count = 0;
+    }
+  };
+
   static void CheckCancelled(QueryState& query) {
     if (query.IsTerminal()) throw EngineError(ErrorCode::Cancelled, "window cancelled");
   }
 
-  // All indexes use sorted row ordinals. A partition starts at a peer boundary.
+  static size_t RangeIndex(std::span<const size_t> starts, size_t position) {
+    return size_t(std::upper_bound(starts.begin(), starts.end(), position) - starts.begin() - 1);
+  }
+
+  size_t ReadyRows() const {
+    if (sealed_) return rows_;
+    if (spec_.partition_keys && partitions_.size() >= 2)
+      return peers_[partitions_.back() - peer_base_];
+    return 0;
+  }
+
+  bool CanEmit() const {
+    if (sealed_) return position_ < rows_;
+    if (position_ >= rows_ || batches_.empty()) return false;
+    const size_t ready = ReadyRows();
+    if (ready <= position_) return false;
+    if (next_cell_ > 0 || !columns_.empty()) return true;
+    const size_t b = RangeIndex(starts_, position_);
+    const size_t batch_end = starts_[b] + batches_[b].num_rows();
+    const size_t emit_end = std::min(position_ + quantum, batch_end);
+    return ready >= emit_end;
+  }
+
+  // All indexes use sorted global row ordinals. A partition starts at a peer boundary.
   void Append(QueryState& query, Batch batch) {
     CheckCancelled(query);
     const size_t index = batches_.size();
@@ -226,60 +587,72 @@ class WindowState {
       MarkChanges(type, columns[c], count, mark, changed_.data());
     }
     for (size_t row = 0; row < count; ++row, ++rows_) {
-      if (changed_[row] & kPartition) partitions_.push_back(peers_.size());
+      if (changed_[row] & kPartition) partitions_.push_back(peer_base_ + peers_.size());
       if (changed_[row]) peers_.push_back(rows_);
     }
   }
 
-  static size_t RangeIndex(std::span<const size_t> starts, size_t position) {
-    return size_t(std::upper_bound(starts.begin(), starts.end(), position) - starts.begin() - 1);
-  }
-
-  Cell Navigation(const WindowFunction& fn, Type type, size_t row, size_t start, size_t end) const {
-    const bool lag = fn.op == Op::Lag;
-    if (fn.offset > (lag ? row - start : end - 1 - row)) {
-      if (!fn.fallback) return {.valid = false};
-      const auto& v = *fn.fallback;
-      return {LiteralNumber(v), v.text};
+  void RetireConsumed() {
+    if (sealed_ || !spec_.partition_keys || batches_.empty()) return;
+    const size_t live_peer = RangeIndex(peers_, position_);
+    const size_t live_part = RangeIndex(partitions_, peer_base_ + live_peer);
+    const size_t live_row = peers_[partitions_[live_part] - peer_base_];
+    size_t drop_batches = 0;
+    // Always keep batches_.back() so Append can compare its final row against the next batch.
+    while (drop_batches + 1 < batches_.size() && starts_[drop_batches + 1] <= live_row) ++drop_batches;
+    if (drop_batches) {
+      // Clear finished partition extrema before releasing batches they may borrow from.
+      for (auto& agg : aggregates_) {
+        if (agg.partition < live_row) agg = {};
+      }
+      batches_.erase(batches_.begin(), batches_.begin() + drop_batches);
+      starts_.erase(starts_.begin(), starts_.begin() + drop_batches);
     }
-    const size_t target = lag ? row - fn.offset : row + fn.offset;
-    const auto b = RangeIndex(starts_, target);
-    return Read(type, Columns(batches_[b])[fn.column], target - starts_[b]);
+    const size_t drop_peers = partitions_[live_part] - peer_base_;
+    if (live_part >= 1024 || drop_peers >= 4096) {
+      partitions_.erase(partitions_.begin(), partitions_.begin() + live_part);
+      peers_.erase(peers_.begin(), peers_.begin() + drop_peers);
+      peer_base_ += drop_peers;
+    }
   }
 
-  bool AccumulateFrame(const WindowFunction& fn, AggregateState& state,
-                       size_t start, size_t end, size_t& remaining) {
+  bool AccumulateFrame(const WindowFunction& fn, Type type, AggregateState& state,
+                       size_t start, size_t end, size_t& remaining,
+                       size_t cur_batch, size_t cur_batch_start, size_t cur_batch_end,
+                       const Column& cur_col, const Vector& cur_view) {
     if (state.partition != start) {
       state = {};
       state.partition = state.consumed = start;
     }
-    const Type type = input_.schema.fields[fn.column].type;
+    if (state.consumed >= end) return true;
+    // Fast path: entire needed range lies inside the current emit batch (no binary search or ColumnVector rebuild).
+    if (state.consumed >= cur_batch_start && end <= cur_batch_end) {
+      const size_t need = end - state.consumed;
+      if (need <= remaining) {
+        AccumulateSlice(fn.op, type, cur_col, cur_view, state.consumed - cur_batch_start, need, state);
+        state.consumed = end;
+        remaining -= need;
+        return true;
+      }
+      if (!remaining) return false;
+      AccumulateSlice(fn.op, type, cur_col, cur_view, state.consumed - cur_batch_start, remaining, state);
+      state.consumed += remaining;
+      remaining = 0;
+      return false;
+    }
+    size_t b = (state.consumed >= cur_batch_start && state.consumed < cur_batch_end)
+        ? cur_batch : RangeIndex(starts_, state.consumed);
     while (state.consumed < end) {
       if (!remaining) return false;
-      const size_t b = RangeIndex(starts_, state.consumed);
       const auto& batch = batches_[b];
-      const auto& col = Columns(batch)[fn.column];
+      const auto& col = (b == cur_batch) ? cur_col : Columns(batch)[fn.column];
       const auto local = state.consumed - starts_[b];
       const auto count = std::min({remaining, end - state.consumed, size_t(batch.num_rows() - local)});
-      const auto view = ColumnVector(type, col);
-      for (size_t i = local; i < local + count; ++i) {
-        if (view.validity && !bits::GetBit(view.validity, view.offset + i)) continue;
-        if (fn.op == Op::Min || fn.op == Op::Max) {
-          const auto cell = Read(type, col, i);
-          int cmp = Compare(type, cell, state.extremum);
-          if (!state.extremum.valid || (fn.op == Op::Min ? cmp < 0 : cmp > 0)) state.extremum = cell;
-        } else if (fn.op != Op::Count) {
-          auto value = ReadLane(view, i);
-          if (type.is_floating()) {
-            const double sum = std::bit_cast<double>(state.acc.sum) +
-                               FloatValue(value, type);
-            state.acc.sum = std::bit_cast<uint64_t>(sum);
-          } else state.wide.Add(value);
-        }
-        ++state.acc.count;
-      }
+      const auto view = (b == cur_batch) ? cur_view : ColumnVector(type, col);
+      AccumulateSlice(fn.op, type, col, view, local, count, state);
       state.consumed += count;
       remaining -= count;
+      if (local + count == batch.num_rows()) ++b;
     }
     return true;
   }
@@ -293,6 +666,307 @@ class WindowState {
     Int128 sum;
     if (!state.wide.Get(output, sum)) throw EngineError(ErrorCode::Invalid, "window sum overflow");
     return {sum};
+  }
+
+  Column EmitInt64Rank(Op op, size_t count, size_t peer, size_t partition) const {
+    auto values = MutableBuffer::Allocate(budget_, count * sizeof(int64_t));
+    auto* out = values.data();
+    size_t i = 0;
+    if (op == Op::RowNumber) {
+      while (i < count) {
+        const size_t row = position_ + i;
+        while (partition + 1 < partitions_.size() &&
+               row >= peers_[partitions_[partition + 1] - peer_base_]) {
+          ++partition;
+        }
+        const size_t start = peers_[partitions_[partition] - peer_base_];
+        const size_t part_end = peers_[partitions_[partition + 1] - peer_base_];
+        const size_t run = std::min(count - i, part_end - row);
+        int64_t v = static_cast<int64_t>(row - start + 1);
+        for (size_t k = 0; k < run; ++k, ++v) std::memcpy(out + (i + k) * sizeof(int64_t), &v, sizeof(int64_t));
+        i += run;
+      }
+      return {std::move(values).Freeze(), {}};
+    }
+    while (i < count) {
+      const size_t row = position_ + i;
+      if (row == peers_[peer + 1]) ++peer;
+      if (peer_base_ + peer == partitions_[partition + 1]) ++partition;
+      const size_t start = peers_[partitions_[partition] - peer_base_];
+      const size_t peer_end = peers_[peer + 1];
+      const size_t run = std::min(count - i, peer_end - row);
+      int64_t v = 0;
+      if (op == Op::Rank) v = static_cast<int64_t>(peers_[peer] - start + 1);
+      else if (op == Op::DenseRank) v = static_cast<int64_t>((peer_base_ + peer) - partitions_[partition] + 1);
+      else v = static_cast<int64_t>(peer_end - start);
+      for (size_t k = 0; k < run; ++k) std::memcpy(out + (i + k) * sizeof(int64_t), &v, sizeof(int64_t));
+      i += run;
+    }
+    return {std::move(values).Freeze(), {}};
+  }
+
+  Column EmitNavigation(const WindowFunction& fn, Type type, size_t count, size_t partition) const {
+    const bool lag = fn.op == Op::Lag;
+    if (type.is_nested()) {
+      size_t cur_part = partition;
+      return PackCells(budget_, type, count, [&](size_t i) -> CellValue {
+        const size_t row = position_ + i;
+        if (i == 0 || row < peers_[partitions_[cur_part] - peer_base_]) cur_part = partition;
+        while (cur_part + 1 < partitions_.size() &&
+               row >= peers_[partitions_[cur_part + 1] - peer_base_]) {
+          ++cur_part;
+        }
+        const size_t start = peers_[partitions_[cur_part] - peer_base_];
+        const size_t part_end = peers_[partitions_[cur_part + 1] - peer_base_];
+        if (fn.offset > (lag ? row - start : part_end - 1 - row)) return {.valid = false};
+        const size_t target = static_cast<size_t>(lag ? row - fn.offset : row + fn.offset);
+        const size_t b = RangeIndex(starts_, target);
+        const auto& col = Columns(batches_[b])[fn.column];
+        const auto local = target - starts_[b];
+        if (col.validity.size() && !bits::GetBit(reinterpret_cast<const uint8_t*>(col.validity.data()),
+                                                 col.offset + local)) {
+          return {.valid = false};
+        }
+        return {.valid = true, .nested = {&col, local}};
+      });
+    }
+    if (type.has_byte_offsets()) {
+      const StringValue fallback = fn.fallback ? StringValue(fn.fallback->text) : std::nullopt;
+      size_t cur_part = partition;
+      size_t sb = SIZE_MAX;
+      size_t sb_start = 0, sb_end = 0;
+      const uint8_t* sv = nullptr;
+      const char* chars = nullptr;
+      const std::byte* offsets = nullptr;
+      size_t col_offset = 0;
+      bool wide = false;
+      auto load_batch = [&](size_t target) {
+        sb = RangeIndex(starts_, target);
+        sb_start = starts_[sb];
+        sb_end = sb_start + batches_[sb].num_rows();
+        const auto& scol = Columns(batches_[sb])[fn.column];
+        sv = scol.validity.size() ? reinterpret_cast<const uint8_t*>(scol.validity.data()) : nullptr;
+        chars = reinterpret_cast<const char*>(scol.values.data());
+        offsets = scol.offsets.data();
+        col_offset = scol.offset;
+        wide = scol.offset_width == 8;
+      };
+      auto read_off = [&](size_t idx) -> int64_t {
+        if (wide) {
+          int64_t v;
+          std::memcpy(&v, offsets + idx * 8, 8);
+          return v;
+        }
+        int32_t v;
+        std::memcpy(&v, offsets + idx * 4, 4);
+        return v;
+      };
+      return MakeStrings(budget_, count, type.offset_width(), [&](size_t i) -> StringValue {
+        const size_t row = position_ + i;
+        if (i == 0 || row < peers_[partitions_[cur_part] - peer_base_]) cur_part = partition;
+        while (cur_part + 1 < partitions_.size() &&
+               row >= peers_[partitions_[cur_part + 1] - peer_base_]) {
+          ++cur_part;
+        }
+        const size_t start = peers_[partitions_[cur_part] - peer_base_];
+        const size_t part_end = peers_[partitions_[cur_part + 1] - peer_base_];
+        if (fn.offset > (lag ? row - start : part_end - 1 - row)) return fallback;
+        const size_t target = static_cast<size_t>(lag ? row - fn.offset : row + fn.offset);
+        if (sb == SIZE_MAX || target < sb_start || target >= sb_end) load_batch(target);
+        const size_t idx = col_offset + (target - sb_start);
+        if (sv && !bits::GetBit(sv, idx)) return std::nullopt;
+        const int64_t a = read_off(idx), b = read_off(idx + 1);
+        return std::string_view(chars + a, static_cast<size_t>(b - a));
+      });
+    }
+    const size_t width = ValueBitWidth(type) / 8;
+    const bool has_fallback = fn.fallback != nullptr;
+    const Int128 fallback_val = has_fallback ? LiteralNumber(*fn.fallback) : 0;
+    if (width == 0) {
+      // Boolean navigation.
+      const size_t bytes = (count + 7) / 8;
+      auto values = MutableBuffer::Allocate(budget_, bytes);
+      std::memset(values.data(), 0, bytes);
+      MutableBuffer validity;
+      size_t cur_part = partition;
+      size_t sb = 0;
+      for (size_t i = 0; i < count; ++i) {
+        const size_t row = position_ + i;
+        while (cur_part + 1 < partitions_.size() &&
+               row >= peers_[partitions_[cur_part + 1] - peer_base_]) {
+          ++cur_part;
+        }
+        const size_t start = peers_[partitions_[cur_part] - peer_base_];
+        const size_t part_end = peers_[partitions_[cur_part + 1] - peer_base_];
+        if (fn.offset > (lag ? row - start : part_end - 1 - row)) {
+          if (!has_fallback) {
+            EnsureValidity(budget_, validity, count);
+            validity.data()[i >> 3] &= ~std::byte(1u << (i & 7));
+          } else if (fallback_val) {
+            values.data()[i >> 3] |= std::byte(1u << (i & 7));
+          }
+          continue;
+        }
+        const size_t target = static_cast<size_t>(lag ? row - fn.offset : row + fn.offset);
+        if (sb >= batches_.size() || target < starts_[sb] ||
+            target >= starts_[sb] + batches_[sb].num_rows()) {
+          sb = RangeIndex(starts_, target);
+        }
+        const auto& scol = Columns(batches_[sb])[fn.column];
+        const size_t local = target - starts_[sb];
+        if (scol.validity.size() && !bits::GetBit(reinterpret_cast<const uint8_t*>(scol.validity.data()),
+                                                  scol.offset + local)) {
+          EnsureValidity(budget_, validity, count);
+          validity.data()[i >> 3] &= ~std::byte(1u << (i & 7));
+        } else if (bits::GetBit(reinterpret_cast<const uint8_t*>(scol.values.data()), scol.offset + local)) {
+          values.data()[i >> 3] |= std::byte(1u << (i & 7));
+        }
+      }
+      return {std::move(values).Freeze(), std::move(validity).Freeze()};
+    }
+
+    // Fixed-width scalar navigation: copy contiguous shifted runs directly from source batches.
+    auto values = MutableBuffer::Allocate(budget_, count * width);
+    MutableBuffer validity;
+    auto fill_oob = [&](size_t dst_pos, size_t n) {
+      if (!n) return;
+      if (has_fallback) {
+        FillFixedScalar(values.data(), width, dst_pos, n, fallback_val);
+      } else {
+        EnsureValidity(budget_, validity, count);
+        FillBits(validity.data(), dst_pos, n, false);
+        std::memset(values.data() + dst_pos * width, 0, n * width);
+      }
+    };
+    auto copy_range = [&](size_t dst_pos, size_t t_begin, size_t n) {
+      if (!n) return;
+      size_t sb = RangeIndex(starts_, t_begin);
+      size_t rem = n;
+      size_t dst_cur = dst_pos;
+      size_t t_cur = t_begin;
+      while (rem) {
+        const auto& batch = batches_[sb];
+        const auto& scol = Columns(batch)[fn.column];
+        const size_t src_local = t_cur - starts_[sb];
+        const size_t sub = std::min(rem, size_t(batch.num_rows() - src_local));
+        if (type.id() == TypeId::Decimal128 && scol.value_width == 4) {
+          const auto* src = scol.values.data() + (scol.offset + src_local) * 4;
+          auto* dst = values.data() + dst_cur * 16;
+          for (size_t k = 0; k < sub; ++k) {
+            int32_t v;
+            std::memcpy(&v, src + k * 4, 4);
+            const Int128 wide = v;
+            std::memcpy(dst + k * 16, &wide, 16);
+          }
+        } else if (type.id() == TypeId::Decimal128 && scol.value_width == 8) {
+          const auto* src = scol.values.data() + (scol.offset + src_local) * 8;
+          auto* dst = values.data() + dst_cur * 16;
+          for (size_t k = 0; k < sub; ++k) {
+            int64_t v;
+            std::memcpy(&v, src + k * 8, 8);
+            const Int128 wide = v;
+            std::memcpy(dst + k * 16, &wide, 16);
+          }
+        } else {
+          std::memcpy(values.data() + dst_cur * width,
+                      scol.values.data() + (scol.offset + src_local) * width, sub * width);
+        }
+        if (scol.validity.size()) {
+          const auto* sv = reinterpret_cast<const uint8_t*>(scol.validity.data());
+          const size_t sbase = scol.offset + src_local;
+          for (size_t k = 0; k < sub; ++k) {
+            if (!bits::GetBit(sv, sbase + k)) {
+              EnsureValidity(budget_, validity, count);
+              const size_t bit = dst_cur + k;
+              validity.data()[bit >> 3] &= ~std::byte(1u << (bit & 7));
+            }
+          }
+        }
+        dst_cur += sub;
+        t_cur += sub;
+        rem -= sub;
+        ++sb;
+      }
+    };
+    size_t i = 0;
+    while (i < count) {
+      const size_t row = position_ + i;
+      while (partition + 1 < partitions_.size() &&
+             row >= peers_[partitions_[partition + 1] - peer_base_]) {
+        ++partition;
+      }
+      const size_t start = peers_[partitions_[partition] - peer_base_];
+      const size_t part_end = peers_[partitions_[partition + 1] - peer_base_];
+      const size_t run = std::min(count - i, part_end - row);
+      if (lag) {
+        const size_t oob = (row - start < fn.offset)
+            ? static_cast<size_t>(std::min<uint64_t>(run, fn.offset - (row - start))) : 0;
+        fill_oob(i, oob);
+        copy_range(i + oob, static_cast<size_t>(row + oob - fn.offset), run - oob);
+      } else {
+        const size_t in_cnt = (fn.offset < part_end - row)
+            ? static_cast<size_t>(std::min<uint64_t>(run, (part_end - row) - fn.offset)) : 0;
+        copy_range(i, static_cast<size_t>(row + fn.offset), in_cnt);
+        fill_oob(i + in_cnt, run - in_cnt);
+      }
+      i += run;
+    }
+    return {std::move(values).Freeze(), std::move(validity).Freeze()};
+  }
+
+  void InitPending(Type type, size_t count) {
+    pending_.Reset();
+    pending_.count = count;
+    if (type.is_nested()) {
+      pending_.cells.resize(count);
+    } else if (type.has_byte_offsets()) {
+      pending_.strings.resize(count);
+    } else {
+      const size_t width = ValueBitWidth(type) / 8;
+      const size_t bytes = width ? count * width : (count + 7) / 8;
+      pending_.values = MutableBuffer::Allocate(budget_, bytes);
+      if (!width) std::memset(pending_.values.data(), 0, bytes);
+    }
+  }
+
+  void FillPending(Type type, size_t pos, size_t n, const Cell& val) {
+    if (type.is_nested()) {
+      std::fill_n(pending_.cells.begin() + pos, n, val);
+      return;
+    }
+    if (type.has_byte_offsets()) {
+      std::fill_n(pending_.strings.begin() + pos, n, val.valid ? std::optional(val.text) : std::nullopt);
+      return;
+    }
+    const size_t width = ValueBitWidth(type) / 8;
+    if (!val.valid) {
+      EnsureValidity(budget_, pending_.validity, pending_.count);
+      FillBits(pending_.validity.data(), pos, n, false);
+      if (width) std::memset(pending_.values.data() + pos * width, 0, n * width);
+      return;
+    }
+    if (!width) {
+      if (val.value) FillBits(pending_.values.data(), pos, n, true);
+      return;
+    }
+    FillFixedScalar(pending_.values.data(), width, pos, n, val.value);
+  }
+
+  Column FinishPending(Type type) {
+    Column result;
+    if (type.is_nested()) {
+      result = PackCells(budget_, type, pending_.count, [&](size_t i) {
+        return CellValue{.valid = pending_.cells[i].valid, .nested = pending_.cells[i].nested};
+      });
+    } else if (type.has_byte_offsets()) {
+      result = MakeStrings(budget_, pending_.count, type.offset_width(), [&](size_t i) -> StringValue {
+        return pending_.strings[i];
+      });
+    } else {
+      result = {std::move(pending_.values).Freeze(), std::move(pending_.validity).Freeze()};
+    }
+    pending_.Reset();
+    return result;
   }
 
   std::optional<Batch> Emit() {
@@ -312,45 +986,48 @@ class WindowState {
       }
       for (auto& col : columns_) col.offset += offset;
     }
-    cells_.resize(count);
     // Finish at most one output column and scan at most one input quantum.
-    // Earlier cells and packed columns stay private while a frame is incomplete.
+    // Earlier packed columns stay private while a frame is incomplete.
     const size_t f = columns_.size() - original;
     const auto& fn = spec_.functions[f];
     const auto type = plan_.schema.fields[original + f].type;
     size_t peer = RangeIndex(peers_, position_ + next_cell_);
-    size_t partition = RangeIndex(partitions_, peer);
-    size_t remaining = quantum;
-    while (next_cell_ < count) {
-      const size_t row = position_ + next_cell_;
-      if (row == peers_[peer + 1]) ++peer;
-      if (peer == partitions_[partition + 1]) ++partition;
-      const size_t start = peers_[partitions_[partition]], end = peers_[peer + 1];
-      switch (fn.op) {
-        case Op::RowNumber: cells_[next_cell_] = {row - start + 1}; break;
-        case Op::Rank: cells_[next_cell_] = {peers_[peer] - start + 1}; break;
-        case Op::DenseRank: cells_[next_cell_] = {peer - partitions_[partition] + 1}; break;
-        case Op::CountRows: cells_[next_cell_] = {end - start}; break;
-        case Op::Lag: case Op::Lead:
-          cells_[next_cell_] = Navigation(fn, type, row, start, peers_[partitions_[partition + 1]]);
-          break;
-        default: {
-          auto& state = aggregates_[f];
-          if (!AccumulateFrame(fn, state, start, end, remaining)) return {};
-          const auto same_frame = std::min(count - next_cell_, end - row);
-          std::fill_n(cells_.begin() + next_cell_, same_frame, FrameValue(fn, type, state));
-          next_cell_ += same_frame;
-          continue;
+    size_t partition = RangeIndex(partitions_, peer_base_ + peer);
+    if (fn.op == Op::RowNumber || fn.op == Op::Rank || fn.op == Op::DenseRank || fn.op == Op::CountRows) {
+      columns_.push_back(EmitInt64Rank(fn.op, count, peer, partition));
+    } else if (fn.op == Op::Lag || fn.op == Op::Lead) {
+      columns_.push_back(EmitNavigation(fn, type, count, partition));
+    } else {
+      if (next_cell_ == 0) InitPending(type, count);
+      size_t remaining = quantum;
+      auto& state = aggregates_[f];
+      const Type in_type = input_.schema.fields[fn.column].type;
+      const auto& cur_col = Columns(batch)[fn.column];
+      const auto cur_view = ColumnVector(in_type, cur_col);
+      const size_t cur_batch_start = starts_[b];
+      const size_t cur_batch_end = cur_batch_start + batch.num_rows();
+      while (next_cell_ < count) {
+        const size_t row = position_ + next_cell_;
+        if (row == peers_[peer + 1]) ++peer;
+        if (peer_base_ + peer == partitions_[partition + 1]) ++partition;
+        const size_t start = peers_[partitions_[partition] - peer_base_];
+        const size_t end = peers_[peer + 1];
+        if (!AccumulateFrame(fn, in_type, state, start, end, remaining,
+                             b, cur_batch_start, cur_batch_end, cur_col, cur_view)) {
+          return {};
         }
+        const auto same_frame = std::min(count - next_cell_, end - row);
+        FillPending(type, next_cell_, same_frame, FrameValue(fn, type, state));
+        next_cell_ += same_frame;
       }
-      ++next_cell_;
+      columns_.push_back(FinishPending(type));
+      next_cell_ = 0;
     }
-    columns_.push_back(Pack(budget_, type, cells_));
-    next_cell_ = 0;
     if (columns_.size() < plan_.schema.fields.size()) return {};
     auto result = MakeSinkBatch(budget_, plan_.schema, count, columns_);
     columns_.clear();
     position_ += count;
+    RetireConsumed();
     return result;
   }
 
@@ -364,9 +1041,10 @@ class WindowState {
   const WindowPlan& spec_;
   std::pmr::vector<Batch> batches_;
   std::pmr::vector<size_t> starts_, peers_, partitions_;
+  size_t peer_base_ = 0;
   std::pmr::vector<uint8_t> changed_;
   std::pmr::vector<AggregateState> aggregates_;
-  std::pmr::vector<Cell> cells_;
+  PendingColumn pending_;
   std::pmr::vector<Column> columns_;
   size_t rows_ = 0, position_ = 0, next_cell_ = 0;
   bool sealed_ = false;

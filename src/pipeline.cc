@@ -3320,8 +3320,13 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     }
     if (input->channel) {
       input->channel->consumer = stages.size();
-      if (!stage->window && !stage->single_row && stage->distinct != BoundPlan::Distinct::Mark &&
-          contexts > 1 && limit / contexts >= (64U << 20)) {
+      if (stage->window && contexts > 1 && limit / contexts >= (64U << 20)) {
+        // Window is single-context; a small double-buffer overlaps upstream Sort
+        // without retaining 8 batches while Sort still holds its input.
+        input->channel->max_buffered = 2;
+        input->channel->max_buffered_rows = 2 * 32768;
+      } else if (!stage->window && !stage->single_row && stage->distinct != BoundPlan::Distinct::Mark &&
+                 contexts > 1 && limit / contexts >= (64U << 20)) {
         input->channel->max_buffered = std::min<size_t>(contexts, 32);
         input->channel->max_buffered_rows = std::min<size_t>(contexts, 8) * 32768;
       }
