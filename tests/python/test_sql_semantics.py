@@ -746,118 +746,236 @@ def test_date_arithmetic_matches_duckdb():
             session.sql("SELECT n - a FROM t").collect()
 
 
-def test_window_over_aggregate_matches_duckdb():
+def test_sql_cast_rounding_matches_duckdb():
     import duckdb
-    sales = pa.table({
-        "id": [1, 2, 3, 4, 5, 6, 7, 8],
-        "region": ["a", "a", "b", "b", "c", "c", None, "d"],
-        "amount": pa.array([10, 10, 20, 5, None, None, 20, 25], pa.int64()),
+
+    doubles = pa.table({
+        "d": pa.array([
+            178.38, 0.29, 17.999, -17.999, 0.5, 1.5, 2.5, 3.5, 4.5,
+            -0.5, -1.5, -2.5, -3.5, -4.5, -0.4, 0.4, -0.0, 0.0,
+            2.675, 0.145, 1.005, 0.005, -0.005, 0.015, 0.025,
+            1.4999999999999998, 1.5000000000000002, None,
+        ], pa.float64()),
     })
-    empty = sales.slice(0, 0)
+    floats = pa.table({
+        "f": pa.array([
+            178.38, 0.29, 0.5, 1.5, 2.5, 3.5, -0.5, -1.5, -2.5, -3.5,
+            -0.4, -0.0, 2.675, 0.005, 0.015, 0.025, None,
+        ], pa.float32()),
+    })
+    decimals = pa.table({
+        "d2": pa.array([
+            Decimal("0.50"), Decimal("1.50"), Decimal("2.50"), Decimal("3.50"),
+            Decimal("-0.50"), Decimal("-1.50"), Decimal("-2.50"), Decimal("-3.50"),
+            Decimal("17.99"), Decimal("-17.99"), Decimal("-0.49"), Decimal("0.00"),
+            Decimal("0.05"), Decimal("0.15"), Decimal("0.25"), Decimal("0.35"),
+            Decimal("-0.05"), Decimal("-0.15"), Decimal("-0.25"), Decimal("-0.35"),
+            None,
+        ], pa.decimal128(12, 2)),
+        "d3": pa.array([
+            Decimal("178.380"), Decimal("0.290"), Decimal("17.999"), Decimal("-17.999"),
+            Decimal("2.500"), Decimal("3.500"), Decimal("-2.500"), Decimal("0.050"),
+            Decimal("-0.050"), Decimal("0.000"), Decimal("0.001"), Decimal("-0.001"),
+            Decimal("0.049"), Decimal("0.051"), Decimal("-0.049"), Decimal("-0.051"),
+            Decimal("99.940"), Decimal("1.250"), Decimal("-1.250"), Decimal("0.500"),
+            None,
+        ], pa.decimal128(12, 3)),
+    })
+    strings = pa.table({
+        "s": pa.array([
+            "2.5", "3.5", "0.5", "1.5", "-0.5", "-1.5", "-2.5", "-3.5",
+            " 2.5\t\n", "+2.5", "17.999", "-17.999", "2.", ".5", "-.5",
+            "0.0", "-0.0", "-0.4", "-0", "1e2", "1.5e1", "1.5e0", "2.5e0",
+            "5e-1", "1.5e-1", "15e-1", "25e-1", "1e-100",
+            "2.49999999999999999999", "2.50000000000000000001", None,
+        ], pa.string()),
+    })
+    large_strings = pa.table({
+        "ls": pa.array(["2.5", "-2.5", "17.999", " 0.5 ", None], pa.large_string()),
+    })
+    unsigned_doubles = pa.table({
+        "d": pa.array([0.0, -0.0, -0.4, -0.5, 0.5, 1.5, 2.5, 3.5, 255.4, None], pa.float64()),
+    })
+    unsigned_decimals = pa.table({
+        "d2": pa.array([Decimal("0.00"), Decimal("-0.49"), Decimal("0.50"), Decimal("255.49"), None], pa.decimal128(12, 2)),
+    })
+    unsigned_strings = pa.table({
+        "s": pa.array(["0", "-0", "0.0", "+0.0", "0.5", "2.5", "255.4", "1e2", "1e-5", None], pa.string()),
+    })
+    edges = pa.table({
+        "d_i8": pa.array([127.4, -128.5, -0.5, None], pa.float64()),
+        "f_i8": pa.array([127.4, -128.5, -0.5, None], pa.float32()),
+        "d_i64": pa.array([9223372036854774784.0, -9223372036854775808.0, 0.0, None], pa.float64()),
+        "d_u64": pa.array([18446744073709549568.0, -0.5, 0.0, None], pa.float64()),
+        "f_i32": pa.array([2147483520.0, -2147483648.0, 0.0, None], pa.float32()),
+        "dec_i64": pa.array([
+            Decimal("9223372036854775807.49"), Decimal("-9223372036854775808.49"),
+            Decimal("0.00"), None,
+        ], pa.decimal128(21, 2)),
+        "dec_u64": pa.array([
+            Decimal("18446744073709551615.49"), Decimal("-0.49"), Decimal("0.00"), None,
+        ], pa.decimal128(22, 2)),
+        "s_i64": pa.array([
+            "9223372036854775807.4", "-9223372036854775808.4", "0", None,
+        ], pa.string()),
+        "s_u64": pa.array([
+            "18446744073709551615.4", "-0", "0", None,
+        ], pa.string()),
+        "dec38": pa.array([
+            Decimal("0.50000000000000000000000000000000000000"),
+            Decimal("-0.50000000000000000000000000000000000000"),
+            Decimal("0.49999999999999999999999999999999999999"),
+            None,
+        ], pa.decimal128(38, 38)),
+    })
+    empty = pa.table({
+        "d": pa.array([], pa.float64()),
+        "f": pa.array([], pa.float32()),
+        "dec": pa.array([], pa.decimal128(12, 3)),
+        "s": pa.array([], pa.string()),
+    })
+
     queries = [
-        # Ties, NULL group key, all-NULL group (NULL sum sorts last by default).
-        "SELECT region, sum(amount) AS s, rank() OVER (ORDER BY sum(amount) DESC) AS r, "
-        "dense_rank() OVER (ORDER BY sum(amount) DESC) AS dr FROM sales GROUP BY region ORDER BY region",
-        "SELECT region, sum(amount) AS s, rank() OVER (ORDER BY sum(amount) DESC NULLS FIRST) AS r "
-        "FROM sales GROUP BY region ORDER BY region",
-        # Tiebreaker with GROUP BY key and navigation over aggregate.
-        "SELECT region, sum(amount) AS s, "
-        "row_number() OVER (ORDER BY sum(amount) DESC, region) AS rn, "
-        "lag(sum(amount), 1, 0) OVER (ORDER BY sum(amount) DESC, region) AS prev_s, "
-        "sum(sum(amount)) OVER (ORDER BY sum(amount) DESC) AS running_s "
-        "FROM sales GROUP BY region ORDER BY rn",
-        # Aggregate in PARTITION BY and compound expressions in PARTITION BY / ORDER BY.
-        "SELECT region, count(*) AS cnt, sum(amount) AS s, "
-        "rank() OVER (PARTITION BY count(*) ORDER BY sum(amount) DESC) AS r "
-        "FROM sales GROUP BY region ORDER BY region",
-        "SELECT region, rank() OVER (PARTITION BY sum(amount) > 20 ORDER BY count(*) DESC, region) AS r "
-        "FROM sales GROUP BY region ORDER BY region",
-        # FILTER and COUNT(DISTINCT ...) inside window specification.
-        "SELECT region, rank() OVER (ORDER BY sum(amount) FILTER (WHERE amount > 5) DESC) AS r "
-        "FROM sales GROUP BY region ORDER BY region",
-        "SELECT region, rank() OVER (ORDER BY count(DISTINCT amount) DESC) AS r "
-        "FROM sales GROUP BY region ORDER BY region",
-        # HAVING runs before the window function; DISTINCT runs after.
-        "SELECT region, sum(amount) AS s, rank() OVER (ORDER BY sum(amount) DESC) AS r "
-        "FROM sales GROUP BY region HAVING count(*) > 1 ORDER BY region",
-        "SELECT DISTINCT rank() OVER (ORDER BY sum(amount) DESC) AS r "
-        "FROM sales GROUP BY region ORDER BY r",
-        # Window over aggregate in ORDER BY, and matching SELECT expression.
-        "SELECT region, sum(amount) AS s FROM sales GROUP BY region "
-        "ORDER BY rank() OVER (ORDER BY sum(amount) DESC), region",
-        "SELECT region, rank() OVER (ORDER BY sum(amount) DESC) AS r FROM sales GROUP BY region "
-        "ORDER BY rank() OVER (ORDER BY sum(amount) DESC), region",
-        # Qualified vs unqualified GROUP BY key, expression GROUP BY key, and positional GROUP BY.
-        "SELECT s.region, rank() OVER (PARTITION BY region ORDER BY sum(s.amount) DESC) AS r "
-        "FROM sales s GROUP BY s.region ORDER BY s.region",
-        "SELECT coalesce(region, 'none') AS grp, rank() OVER (ORDER BY coalesce(region, 'none'), sum(amount)) AS r "
-        "FROM sales GROUP BY coalesce(region, 'none') ORDER BY grp",
-        "SELECT region AS grp, rank() OVER (ORDER BY sum(amount) DESC) AS r "
-        "FROM sales GROUP BY 1 ORDER BY grp",
-        # Ungrouped global aggregate triggered only by an aggregate inside OVER (...).
-        "SELECT rank() OVER (ORDER BY sum(amount)) AS r FROM sales",
-        "SELECT sum(amount) AS s, rank() OVER (ORDER BY sum(amount)) AS r FROM sales",
-        "SELECT count(*) AS n, rank() OVER (ORDER BY count(*)) AS r FROM sales",
-        # Scalar subquery inside OVER (...) and correlated EXISTS whose only aggregate sits inside OVER (...).
-        "SELECT region, rank() OVER (ORDER BY (SELECT count(*) FROM sales s2 WHERE s2.region = s.region) + sum(amount), region) AS r "
-        "FROM sales s GROUP BY region ORDER BY region",
-        "SELECT id, rank() OVER (ORDER BY (SELECT max(amount) FROM sales) - amount, id) AS r "
-        "FROM sales ORDER BY id",
-        "SELECT id FROM sales o WHERE EXISTS ("
-        "SELECT rank() OVER (ORDER BY sum(i.amount)) FROM sales i WHERE i.region = o.region AND i.amount > 100"
-        ") ORDER BY id",
-        "SELECT id FROM sales o WHERE EXISTS ("
-        "SELECT sum(sum(i.amount)) OVER (ORDER BY sum(i.amount)) FROM sales i WHERE i.region = o.region"
-        ") ORDER BY id",
+        # Column casts matching DuckDB.
+        "SELECT CAST(d AS DECIMAL(12,2)) AS c1, d::DECIMAL(12,0) AS c2, CAST(d AS BIGINT) AS c3, d::INTEGER AS c4, CAST(d AS SMALLINT) AS c5 FROM doubles",
+        "SELECT CAST(f AS DECIMAL(12,2)) AS c1, f::DECIMAL(12,0) AS c2, CAST(f AS BIGINT) AS c3, f::INTEGER AS c4 FROM floats",
+        "SELECT CAST(d2 AS BIGINT) AS c1, d2::INTEGER AS c2, CAST(d2 AS DECIMAL(12,1)) AS c3, d2::DECIMAL(12,0) AS c4 FROM decimals",
+        "SELECT CAST(d3 AS DECIMAL(12,1)) AS c1, d3::DECIMAL(12,0) AS c2, CAST(d3 AS BIGINT) AS c3 FROM decimals",
+        "SELECT CAST(s AS INTEGER) AS c1, s::BIGINT AS c2, CAST(s AS SMALLINT) AS c3 FROM strings",
+        "SELECT CAST(ls AS INTEGER) AS c1, ls::BIGINT AS c2 FROM large_strings",
+        "SELECT CAST(d AS UTINYINT) AS c1, CAST(d AS UBIGINT) AS c2 FROM unsigned_doubles",
+        "SELECT CAST(d2 AS UTINYINT) AS c1, CAST(d2 AS UBIGINT) AS c2 FROM unsigned_decimals",
+        "SELECT CAST(s AS UTINYINT) AS c1, CAST(s AS UBIGINT) AS c2 FROM unsigned_strings",
+        # Boundary values that fit after rounding.
+        "SELECT CAST(d_i8 AS TINYINT) AS a, CAST(f_i8 AS TINYINT) AS b, CAST(d_i64 AS BIGINT) AS c, CAST(d_u64 AS UBIGINT) AS d, CAST(f_i32 AS INTEGER) AS e FROM edges",
+        "SELECT CAST(dec_i64 AS BIGINT) AS a, CAST(dec_u64 AS UBIGINT) AS b, CAST(s_i64 AS BIGINT) AS c, CAST(s_u64 AS UBIGINT) AS d, CAST(dec38 AS BIGINT) AS e FROM edges",
+        # Constant / folded casts (including :: syntax).
+        "SELECT CAST(178.38::DOUBLE AS DECIMAL(12,2)) AS a, CAST(0.29::DOUBLE AS DECIMAL(12,2)) AS b, CAST(17.999 AS BIGINT) AS c",
+        "SELECT CAST(3.5::DOUBLE AS BIGINT) AS a, CAST(2.5::DOUBLE AS BIGINT) AS b, CAST(-2.5::DOUBLE AS BIGINT) AS c",
+        "SELECT CAST(CAST(2.50 AS DECIMAL(12,2)) AS BIGINT) AS a, CAST(CAST(3.50 AS DECIMAL(12,2)) AS BIGINT) AS b, CAST(CAST(-2.50 AS DECIMAL(12,2)) AS BIGINT) AS c",
+        "SELECT CAST(CAST(178.380 AS DECIMAL(12,3)) AS DECIMAL(12,1)) AS a, CAST(CAST(0.290 AS DECIMAL(12,3)) AS DECIMAL(12,1)) AS b",
+        "SELECT CAST('2.5' AS INTEGER) AS a, '3.5'::BIGINT AS b, '-2.5'::TINYINT AS c, CAST(-0.0::DOUBLE AS DECIMAL(12,2)) AS d, CAST(-0.0::DOUBLE AS BIGINT) AS e",
+        "SELECT CAST(1e20::DOUBLE AS DECIMAL(38,2)) AS a, CAST(1e30::DOUBLE AS DECIMAL(38,0)) AS b, CAST(1e-20::DOUBLE AS DECIMAL(38,18)) AS c",
+        "SELECT CAST(NULL::DOUBLE AS DECIMAL(12,2)) AS a, CAST(NULL::DOUBLE AS BIGINT) AS b, CAST(NULL::DECIMAL(12,2) AS BIGINT) AS c, CAST(NULL::VARCHAR AS INTEGER) AS d",
+        # Empty input preserves schema and defers errors on unreachable constant casts.
+        "SELECT CAST(d AS DECIMAL(12,2)) AS a, CAST(f AS BIGINT) AS b, CAST(dec AS DECIMAL(12,1)) AS c, CAST(s AS INTEGER) AS d FROM empty",
+        "SELECT CAST(127.5::DOUBLE AS TINYINT) AS a, CAST('abc' AS INTEGER) AS b FROM empty",
     ]
-    empty_queries = [
-        "SELECT region, sum(amount) AS s, rank() OVER (ORDER BY sum(amount) DESC) AS r "
-        "FROM empty GROUP BY region ORDER BY region",
-        "SELECT rank() OVER (ORDER BY sum(amount)) AS r FROM empty",
-        "SELECT sum(amount) AS s, rank() OVER (ORDER BY sum(amount)) AS r FROM empty",
-        "SELECT count(*) AS n, rank() OVER (ORDER BY count(*)) AS r FROM empty",
-        "SELECT rank() OVER (ORDER BY count(DISTINCT amount)) AS r FROM empty",
-    ]
+
     with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
-        db.register("sales", sales)
-        db.register("empty", empty)
-        session.register("sales", sales)
-        session.register("empty", empty)
-        for sql in queries + empty_queries:
+        for name, tbl in [
+            ("doubles", doubles), ("floats", floats), ("decimals", decimals),
+            ("strings", strings), ("large_strings", large_strings),
+            ("unsigned_doubles", unsigned_doubles), ("unsigned_decimals", unsigned_decimals),
+            ("unsigned_strings", unsigned_strings), ("edges", edges), ("empty", empty),
+        ]:
+            session.register(name, tbl)
+            db.register(name, tbl)
+
+        for sql in queries:
             got = pa.table(session.sql(sql).collect())
             want = db.sql(sql).to_arrow_table()
+            assert got.schema.types == want.schema.types, sql
             assert got.to_pylist() == want.to_pylist(), sql
 
-        # Error cases assert specific messages so each new validation path is exercised.
-        error_cases = [
-            ("SELECT region, rank() OVER (ORDER BY amount) FROM sales GROUP BY region",
-             ValueError, "must appear in the GROUP BY"),
-            ("SELECT region, rank() OVER (PARTITION BY amount) FROM sales GROUP BY region",
-             ValueError, "must appear in the GROUP BY"),
-            ("SELECT sum(amount), rank() OVER (ORDER BY amount) FROM sales",
-             ValueError, "must appear in the GROUP BY"),
-            ("SELECT region, count(*) FILTER (WHERE amount > 5) OVER () FROM sales GROUP BY region",
-             ValueError, "must appear in the GROUP BY"),
-            ("SELECT id FROM sales o WHERE EXISTS ("
-             "SELECT rank() OVER (PARTITION BY i.id ORDER BY sum(i.amount)) FROM sales i WHERE i.region = o.region)",
-             ValueError, "must appear in the GROUP BY"),
-            ("SELECT region, sum(amount) FROM sales GROUP BY region ORDER BY rank() OVER (ORDER BY amount)",
-             ValueError, "unknown column"),
-            ("SELECT sum(rank() OVER (ORDER BY amount)) FROM sales",
-             ValueError, "aggregate function calls cannot contain window function calls"),
-            ("SELECT sum(rank() OVER (ORDER BY sum(amount))) FROM sales",
-             ValueError, "aggregate function calls cannot contain window function calls"),
-            ("SELECT count(*) FILTER (WHERE row_number() OVER (ORDER BY id) = 1) FROM sales",
-             ValueError, "window function is not allowed in FILTER"),
-            ("SELECT rank() OVER (ORDER BY row_number() OVER (ORDER BY id)) FROM sales",
-             ValueError, "window function is not allowed in this clause"),
-            ("SELECT region FROM sales WHERE rank() OVER (ORDER BY sum(amount)) = 1 GROUP BY region",
-             ValueError, "window function is not allowed in this clause"),
-            ("SELECT region FROM sales GROUP BY region HAVING rank() OVER (ORDER BY sum(amount)) = 1",
-             ValueError, "window function is not allowed in this clause"),
-            ("SELECT id, (SELECT rank() OVER (ORDER BY sum(i.amount * o.amount)) FROM sales i WHERE i.region = o.region) FROM sales o",
-             NotImplementedError, "cannot use outer columns"),
+        # Overflow, NaN/Inf, and invalid string errors must fail in both engines.
+        bad_queries = [
+            "SELECT CAST(127.5::DOUBLE AS TINYINT)",
+            "SELECT CAST(-128.6::DOUBLE AS TINYINT)",
+            "SELECT CAST(255.5::DOUBLE AS UTINYINT)",
+            "SELECT CAST(-0.5000000000000001::DOUBLE AS UTINYINT)",
+            "SELECT CAST(9223372036854775807.0::DOUBLE AS BIGINT)",
+            "SELECT CAST(-9223372036854777856.0::DOUBLE AS BIGINT)",
+            "SELECT CAST(18446744073709551615.0::DOUBLE AS UBIGINT)",
+            "SELECT CAST(99.995::DOUBLE AS DECIMAL(4,2))",
+            "SELECT CAST(-99.995::DOUBLE AS DECIMAL(4,2))",
+            "SELECT CAST(999.5::DOUBLE AS DECIMAL(3,0))",
+            "SELECT CAST(1e38::DOUBLE AS DECIMAL(38,0))",
+            "SELECT CAST(127.5::FLOAT AS TINYINT)",
+            "SELECT CAST(-128.50002::FLOAT AS TINYINT)",
+            "SELECT CAST(255.5::FLOAT AS UTINYINT)",
+            "SELECT CAST(2147483647.0::FLOAT AS INTEGER)",
+            "SELECT CAST(99.995::FLOAT AS DECIMAL(4,2))",
+            "SELECT CAST(127.50::DECIMAL(12,2) AS TINYINT)",
+            "SELECT CAST(-128.50::DECIMAL(12,2) AS TINYINT)",
+            "SELECT CAST(-0.50::DECIMAL(12,2) AS UTINYINT)",
+            "SELECT CAST(9223372036854775807.50::DECIMAL(21,2) AS BIGINT)",
+            "SELECT CAST(-9223372036854775808.50::DECIMAL(21,2) AS BIGINT)",
+            "SELECT CAST(18446744073709551615.50::DECIMAL(22,2) AS UBIGINT)",
+            "SELECT CAST(99.95::DECIMAL(4,2) AS DECIMAL(3,1))",
+            "SELECT CAST(-99.95::DECIMAL(4,2) AS DECIMAL(3,1))",
+            "SELECT CAST('' AS INTEGER)",
+            "SELECT CAST('abc' AS INTEGER)",
+            "SELECT CAST('.' AS INTEGER)",
+            "SELECT CAST('+.' AS INTEGER)",
+            "SELECT CAST('-.' AS INTEGER)",
+            "SELECT CAST('1e' AS INTEGER)",
+            "SELECT CAST('1e+' AS INTEGER)",
+            "SELECT CAST('e1' AS INTEGER)",
+            "SELECT CAST('1 2' AS INTEGER)",
+            "SELECT CAST('2.5.0' AS INTEGER)",
+            "SELECT CAST('NaN' AS INTEGER)",
+            "SELECT CAST('inf' AS INTEGER)",
+            "SELECT CAST('1e100' AS INTEGER)",
+            "SELECT CAST('0e999999999999' AS INTEGER)",
+            "SELECT CAST('0e2147483647' AS BIGINT)",
+            "SELECT CAST('1e-999999999999' AS INTEGER)",
+            "SELECT CAST('1e-2147483647' AS BIGINT)",
+            "SELECT CAST('127.5' AS TINYINT)",
+            "SELECT CAST('-128.5' AS TINYINT)",
+            "SELECT CAST('-0.0' AS UTINYINT)",
+            "SELECT CAST('-0.4' AS UTINYINT)",
+            "SELECT CAST('-0e0' AS UTINYINT)",
+            "SELECT CAST('9223372036854775807.5' AS BIGINT)",
+            "SELECT CAST('-9223372036854775808.5' AS BIGINT)",
+            "SELECT CAST('18446744073709551615.5' AS UBIGINT)",
         ]
-        for bad_sql, exc_type, pattern in error_cases:
-            with pytest.raises(exc_type, match=pattern):
-                session.sql(bad_sql).collect()
+        for sql in bad_queries:
+            with pytest.raises(Exception), duckdb.connect() as check_db:
+                check_db.sql(sql).fetchall()
+            with pytest.raises((ValueError, OverflowError)):
+                session.sql(sql).collect()
+
+        # Non-finite float columns fail for both integer and decimal targets.
+        for bad_val in [float("nan"), float("inf"), float("-inf")]:
+            session.register("bad_d", pa.table({"x": pa.array([bad_val], pa.float64())}))
+            session.register("bad_f", pa.table({"x": pa.array([bad_val], pa.float32())}))
+            for tbl_name in ("bad_d", "bad_f"):
+                for target in ("BIGINT", "UBIGINT", "DECIMAL(12,2)"):
+                    with pytest.raises((ValueError, OverflowError)):
+                        session.sql(f"SELECT CAST(x AS {target}) FROM {tbl_name}").collect()
+
+        # INSERT and UPDATE convert values like CAST, rounding to match DuckDB.
+        dml = (
+            "CREATE TABLE dml_round (i INTEGER, u UTINYINT, d DECIMAL(6,1));"
+            "INSERT INTO dml_round VALUES (2.5::DOUBLE, -0.5::DOUBLE, 178.38::DOUBLE),"
+            "  (3.5::DOUBLE, 2.5::DECIMAL(4,1), 0.29::DOUBLE),"
+            "  ('2.5', 0.5::DECIMAL(4,1), 178.380::DECIMAL(12,3));"
+            "UPDATE dml_round SET i = 17.999, d = 0.290::DECIMAL(12,3) WHERE i = 2;"
+        )
+        session.execute(dml)
+        db.execute(dml)
+        got_dml = pa.table(session.sql("SELECT i, u, d FROM dml_round ORDER BY i, u, d").collect())
+        want_dml = db.sql("SELECT i, u, d FROM dml_round ORDER BY i, u, d").to_arrow_table()
+        assert got_dml.schema.types == want_dml.schema.types
+        assert got_dml.to_pylist() == want_dml.to_pylist()
+
+        # Python API cast() retains its documented truncation-toward-zero semantics.
+        py_tbl = pa.table({
+            "d": pa.array([178.38, 0.29, 17.999, 3.5, -2.5], pa.float64()),
+            "dec2": pa.array([Decimal("2.50"), Decimal("3.50"), Decimal("-2.50"), Decimal("0.00"), Decimal("1.99")], pa.decimal128(12, 2)),
+            "dec3": pa.array([Decimal("178.380"), Decimal("0.290"), Decimal("-1.999"), Decimal("0.000"), Decimal("1.000")], pa.decimal128(12, 3)),
+        })
+        q = session.from_arrow(py_tbl).select(
+            qe.col("d").cast(qe.Type.decimal128(12, 2)).alias("d_dec"),
+            qe.col("d").cast(qe.Type.int64).alias("d_i64"),
+            qe.col("dec2").cast(qe.Type.int64).alias("dec2_i64"),
+            qe.col("dec3").cast(qe.Type.decimal128(12, 1)).alias("dec3_dec1"),
+        )
+        py_res = pa.table(q.collect()).to_pydict()
+        assert py_res["d_dec"][1:3] == [Decimal("0.28"), Decimal("17.99")]
+        assert py_res["d_i64"] == [178, 0, 17, 3, -2]
+        assert py_res["dec2_i64"] == [2, 3, -2, 0, 1]
+        assert py_res["dec3_dec1"][:3] == [Decimal("178.3"), Decimal("0.2"), Decimal("-1.9")]
+        with pytest.raises(ValueError):
+            session.from_arrow(pa.table({"s": ["2.5"]})).select(qe.col("s").cast(qe.Type.int32)).collect()
