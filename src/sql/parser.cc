@@ -997,6 +997,68 @@ class Parser {
     return AtKw("select", k) || AtKw("with", k) || AtKw("values", k);
   }
 
+  // Called right after consuming '(' when AtSym("(") is true, to distinguish a
+  // parenthesized query like ((SELECT 1) UNION (SELECT 2)) from a parenthesized
+  // expression, tuple, or IN-list whose first element is a scalar subquery like
+  // ((SELECT 1), b) or ((SELECT 1) + 2).
+  bool LookaheadIsParenthesizedQuery() const {
+    size_t k = 0;
+    while (AtSym("(", k)) ++k;
+    if (k == 0 || !(AtKw("select", k) || AtKw("with", k) || AtKw("values", k))) {
+      return false;
+    }
+    auto is_query_continuation = [&](size_t idx) {
+      return AtSym(")", idx) || AtKw("union", idx) || AtKw("except", idx) ||
+             AtKw("intersect", idx) || AtKw("order", idx) || AtKw("limit", idx) ||
+             AtKw("offset", idx) || AtKw("fetch", idx);
+    };
+    size_t depth = k;
+    size_t remaining_open = k;
+    for (size_t i = k; pos_ + i < tokens_.size(); ++i) {
+      if (AtSym("(", i)) {
+        ++depth;
+      } else if (AtSym(")", i)) {
+        --depth;
+        if (depth < remaining_open) {
+          remaining_open = depth;
+          if (!is_query_continuation(i + 1)) return false;
+          if (remaining_open == 0) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  ExprAst ExpandTupleEquality(ExprAst lhs, ExprAst rhs, Position p) {
+    if (lhs.kind == ExprKind::Tuple && rhs.kind == ExprKind::Tuple &&
+        lhs.args.size() == rhs.args.size() && !lhs.args.empty()) {
+      std::vector<ExprAst> terms;
+      terms.reserve(lhs.args.size());
+      for (size_t i = 0; i < lhs.args.size(); ++i) {
+        terms.push_back(ExpandTupleEquality(std::move(lhs.args[i]), std::move(rhs.args[i]), p));
+      }
+      auto build = [&](auto& self, size_t lo, size_t hi) -> ExprAst {
+        if (lo + 1 == hi) return std::move(terms[lo]);
+        const size_t mid = lo + (hi - lo) / 2;
+        ExprAst both;
+        both.kind = ExprKind::Binary;
+        both.pos = p;
+        both.text = "and";
+        both.args = {self(self, lo, mid), self(self, mid, hi)};
+        FinalizeExpr(both);
+        return both;
+      };
+      return build(build, 0, terms.size());
+    }
+    ExprAst eq;
+    eq.kind = ExprKind::Binary;
+    eq.pos = p;
+    eq.text = "=";
+    eq.args = {std::move(lhs), std::move(rhs)};
+    FinalizeExpr(eq);
+    return eq;
+  }
+
   // Expressions (Pratt precedence climbing)
   ExprAst ParseExpr() { return ParseOr(); }
 
@@ -1139,7 +1201,8 @@ class Parser {
       }
       if (MatchKw("in")) {
         ExpectSym("(");
-        if (AtKw("select") || AtKw("with") || AtKw("values") || (AtSym("(") && LookaheadIsQuery())) {
+        if (AtKw("select") || AtKw("with") || AtKw("values") ||
+            (AtSym("(") && LookaheadIsParenthesizedQuery())) {
           auto sub = std::make_shared<QueryAst>(ParseQuery());
           ExpectSym(")");
           ExprAst e;
@@ -1172,7 +1235,8 @@ class Parser {
           const bool is_all = AtKw("all");
           Advance();
           ExpectSym("(");
-          if (AtKw("select") || AtKw("with") || AtKw("values") || (AtSym("(") && LookaheadIsQuery())) {
+          if (AtKw("select") || AtKw("with") || AtKw("values") ||
+              (AtSym("(") && LookaheadIsParenthesizedQuery())) {
             auto sub = std::make_shared<QueryAst>(ParseQuery());
             ExpectSym(")");
             ExprAst e;
@@ -1188,11 +1252,28 @@ class Parser {
           }
           Fail(Peek().pos, "ANY/SOME/ALL requires a subquery", ErrorCode::NotImplemented);
         }
+        auto rhs = ParseConcat();
+        if ((op == "=" || op == "!=") &&
+            left.kind == ExprKind::Tuple && rhs.kind == ExprKind::Tuple &&
+            left.args.size() == rhs.args.size() && !left.args.empty()) {
+          ExprAst conj = ExpandTupleEquality(std::move(left), std::move(rhs), p);
+          if (op == "!=") {
+            ExprAst neg_ast;
+            neg_ast.kind = ExprKind::Unary;
+            neg_ast.pos = p;
+            neg_ast.text = "not";
+            neg_ast.args = {std::move(conj)};
+            FinalizeExpr(neg_ast);
+            conj = std::move(neg_ast);
+          }
+          left = std::move(conj);
+          continue;
+        }
         ExprAst e;
         e.kind = ExprKind::Binary;
         e.pos = p;
         e.text = std::move(op);
-        e.args = {std::move(left), ParseConcat()};
+        e.args = {std::move(left), std::move(rhs)};
         FinalizeExpr(e);
         left = std::move(e);
         continue;
@@ -1417,7 +1498,8 @@ class Parser {
       return e;
     }
     if (MatchSym("(")) {
-      if (AtKw("select") || AtKw("with") || AtKw("values") || (AtSym("(") && LookaheadIsQuery())) {
+      if (AtKw("select") || AtKw("with") || AtKw("values") ||
+          (AtSym("(") && LookaheadIsParenthesizedQuery())) {
         auto sub = std::make_shared<QueryAst>(ParseQuery());
         ExpectSym(")");
         ExprAst e;

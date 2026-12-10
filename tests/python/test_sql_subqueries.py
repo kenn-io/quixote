@@ -604,6 +604,69 @@ def test_tuple_in_subqueries_and_lists_match_duckdb():
         ).collect()).to_pylist()
         assert tup_eq == [{"a": None, "b": False, "c": True, "d": None, "e": None, "f": True}]
 
+        # Tuple equality expands to element-wise AND so join/correlation key extraction works everywhere.
+        tup_join_queries = [
+            (
+                "SELECT s.id, r.quota FROM sales s, reps r WHERE (s.region, s.rep) = (r.region, r.rep) "
+                "ORDER BY s.id, r.quota",
+                "SELECT s.id, r.quota FROM sales s, reps r WHERE s.region = r.region AND s.rep = r.rep "
+                "ORDER BY s.id, r.quota",
+            ),
+            (
+                "SELECT s.id, r.quota FROM sales s JOIN reps r ON (s.region, s.rep) = (r.region, r.rep) "
+                "ORDER BY s.id, r.quota",
+                "SELECT s.id, r.quota FROM sales s JOIN reps r ON s.region = r.region AND s.rep = r.rep "
+                "ORDER BY s.id, r.quota",
+            ),
+            (
+                "SELECT s.id, r.quota FROM sales s LEFT JOIN reps r ON (s.region, s.rep) = (r.region, r.rep) "
+                "ORDER BY s.id, r.quota NULLS LAST",
+                "SELECT s.id, r.quota FROM sales s LEFT JOIN reps r ON s.region = r.region AND s.rep = r.rep "
+                "ORDER BY s.id, r.quota NULLS LAST",
+            ),
+            (
+                "SELECT s.id FROM sales s WHERE EXISTS "
+                "(SELECT 1 FROM reps r WHERE (r.region, r.rep) = (s.region, s.rep)) ORDER BY s.id",
+                "SELECT s.id FROM sales s WHERE EXISTS "
+                "(SELECT 1 FROM reps r WHERE r.region = s.region AND r.rep = s.rep) ORDER BY s.id",
+            ),
+            (
+                "SELECT s.id, (SELECT max(r.quota) FROM reps r WHERE (r.region, r.rep) = (s.region, s.rep)) AS mq "
+                "FROM sales s ORDER BY s.id",
+                "SELECT s.id, (SELECT max(r.quota) FROM reps r WHERE r.region = s.region AND r.rep = s.rep) AS mq "
+                "FROM sales s ORDER BY s.id",
+            ),
+            (
+                "SELECT s.id FROM sales s WHERE (s.region, s.rep) IN "
+                "(SELECT r.region, r.rep FROM reps r WHERE (r.team, r.region) = (s.team, s.region)) ORDER BY s.id",
+                "SELECT s.id FROM sales s WHERE EXISTS "
+                "(SELECT 1 FROM reps r WHERE r.team = s.team AND r.region = s.region "
+                "AND s.region = r.region AND s.rep = r.rep) ORDER BY s.id",
+            ),
+        ]
+        for q_sql, ref_sql in tup_join_queries:
+            q_plan = s.sql(q_sql)
+            assert "cross join" not in q_plan.explain().lower(), f"unexpected cross join for: {q_sql}"
+            assert pa.table(q_plan.collect()).to_pylist() == db.sql(ref_sql).to_arrow_table().to_pylist(), (
+                f"tuple join mismatch on: {q_sql}"
+            )
+
+        # Tuple whose first element is a scalar subquery, parenthesized expressions starting with
+        # scalar subqueries, IN-lists of scalar subqueries, and parenthesized UNION queries.
+        paren_subq_queries = [
+            "SELECT id FROM sales WHERE ((SELECT max(region) FROM reps), rep) IN (SELECT region, rep FROM reps) ORDER BY id",
+            "SELECT ((SELECT 1) + 2) AS v",
+            "SELECT id FROM sales WHERE id IN ((SELECT 1), (SELECT 3)) ORDER BY id",
+            "SELECT id FROM sales WHERE region IN ((SELECT 'north') UNION (SELECT 'south')) ORDER BY id",
+        ]
+        for sql in paren_subq_queries:
+            assert pa.table(s.sql(sql).collect()).to_pylist() == db.sql(sql).to_arrow_table().to_pylist(), (
+                f"paren subquery mismatch on: {sql}"
+            )
+        assert pa.table(s.sql(
+            "SELECT id FROM sales WHERE ((SELECT 'north'), rep) IN (('north', 'alice'), ('south', 'carol')) ORDER BY id"
+        ).collect()).to_pylist() == [{"id": 1}, {"id": 5}]
+
         # Swapped-join paths (small outer vs larger inner) for tuple IN / NOT IN.
         small_outer = pa.table({
             "id": pa.array([1, 2, 3], pa.int64()),
@@ -620,6 +683,8 @@ def test_tuple_in_subqueries_and_lists_match_duckdb():
         s.register("large_inner", large_inner)
         db.register("small_outer", small_outer)
         db.register("large_inner", large_inner)
+        top_swap = "SELECT id FROM small_outer WHERE (region, rep) IN (SELECT region, rep FROM large_inner) ORDER BY id"
+        assert pa.table(s.sql(top_swap).collect()).to_pylist() == db.sql(top_swap).to_arrow_table().to_pylist()
         uncorr_swap = (
             "SELECT id, (region, rep) IN (SELECT region, rep FROM large_inner) AS m, "
             "(region, rep) NOT IN (SELECT region, rep FROM large_inner) AS nm FROM small_outer ORDER BY id"
@@ -644,6 +709,30 @@ def test_tuple_in_subqueries_and_lists_match_duckdb():
         )
         assert pa.table(s.sql(corr_swap_q).collect()).to_pylist() == db.sql(corr_swap_ref).to_arrow_table().to_pylist()
 
+        # Float64 NaN and mixed-scale Decimal128 in tuple IN / NOT IN.
+        from decimal import Decimal
+        num_outer = pa.table({
+            "id": pa.array([1, 2, 3, 4], pa.int64()),
+            "f": pa.array([1.0, float("nan"), None, 2.0], pa.float64()),
+            "d": pa.array([Decimal("1.50"), Decimal("2.00"), Decimal("1.50"), None], pa.decimal128(10, 2)),
+        })
+        num_inner = pa.table({
+            "f": pa.array([1.0, float("nan"), 2.0], pa.float64()),
+            "d": pa.array([Decimal("1.5"), Decimal("2.0"), None], pa.decimal128(10, 1)),
+        })
+        s.register("num_outer", num_outer)
+        s.register("num_inner", num_inner)
+        db.register("num_outer", num_outer)
+        db.register("num_inner", num_inner)
+        for sql in [
+            "SELECT id FROM num_outer WHERE (f, d) IN (SELECT f, d FROM num_inner) ORDER BY id",
+            "SELECT id, (f, d) IN (SELECT f, d FROM num_inner) AS m, "
+            "(f, d) NOT IN (SELECT f, d FROM num_inner) AS nm FROM num_outer ORDER BY id",
+        ]:
+            assert pa.table(s.sql(sql).collect()).to_pylist() == db.sql(sql).to_arrow_table().to_pylist(), (
+                f"numeric tuple mismatch on: {sql}"
+            )
+
         # Arity mismatch and unsupported standalone tuple raise clean errors.
         with pytest.raises(ValueError, match="2 columns"):
             s.sql("SELECT id FROM sales WHERE (region, rep) IN (SELECT rep FROM reps)").collect()
@@ -655,6 +744,14 @@ def test_tuple_in_subqueries_and_lists_match_duckdb():
             s.sql("SELECT (region, rep) FROM sales").collect()
 
         # Multiple tuple IN marks scale linearly in plan size (no UnionAll duplication of outer).
+        uncorr_two_sql = (
+            "SELECT id, (region, rep) IN (SELECT region, rep FROM reps) AS m1, "
+            "(region, rep) NOT IN (SELECT region, rep FROM reps_one_null_coord) AS m2 FROM sales ORDER BY id"
+        )
+        uncorr_two = s.sql(uncorr_two_sql)
+        assert uncorr_two.explain().count("join (") == 4
+        assert pa.table(uncorr_two.collect()).to_pylist() == db.sql(uncorr_two_sql).to_arrow_table().to_pylist()
+
         three_tup_sql = (
             "SELECT count(*) AS n FROM sales s WHERE qty > 100 "
             "OR (s.region, s.rep) IN (SELECT r.region, r.rep FROM reps r WHERE r.team = s.team AND r.quota > s.qty + 0) "

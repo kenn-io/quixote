@@ -583,6 +583,26 @@ void DecorrelationEdgeCaseTests() {
     auto res2 = sql::PlanStatement(s, stmt, {}, {p2}).Collect();
     CHECK(res2.num_rows() == 0);
   }
+
+  // 9. Correlated tuple NOT IN with prepared parameter in residual (exercises row-id mark path).
+  {
+    auto stmt = sql::ParseStatement(
+        "SELECT g, x FROM c_outer o "
+        "WHERE (o.g, o.x) NOT IN (SELECT i.g, i.y FROM c_inner i WHERE i.g = o.g AND (i.y IS NULL OR i.y >= $1)) "
+        "ORDER BY g, x");
+    auto inf = sql::InferParameterTypes(s, stmt);
+    CHECK(inf.size() == 1 && inf[0] == Type::Int64);
+    sql::BoundParam p1{.type = Type::Int64, .is_null = false, .int_val = 1};
+    auto plan1 = sql::PlanStatement(s, stmt, {}, {p1});
+    CHECK(plan1.Explain().find("window") != std::string::npos);
+    auto res1 = plan1.Collect();
+    CHECK(IntValues(res1, 0) == (std::vector<std::optional<int64_t>>{1, 3}));
+    CHECK(IntValues(res1, 1) == (std::vector<std::optional<int64_t>>{std::nullopt, 9}));
+    sql::BoundParam p2{.type = Type::Int64, .is_null = false, .int_val = 2};
+    auto res2 = sql::PlanStatement(s, stmt, {}, {p2}).Collect();
+    CHECK(IntValues(res2, 0) == (std::vector<std::optional<int64_t>>{1, 3, 3, 3}));
+    CHECK(IntValues(res2, 1) == (std::vector<std::optional<int64_t>>{std::nullopt, 1, 9, std::nullopt}));
+  }
 }
 
 void JoinsPushdownAndCteTests() {

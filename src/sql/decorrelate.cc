@@ -3387,7 +3387,8 @@ ExprAst RewriteScalarsInExpr(PlannerState& st, Relation& rel, const ExprAst& exp
                              const ExprAst* top_conjunct, bool allow_subqueries);
 
 // Decorrelate tuple (x1, ..., xk) IN / NOT IN (SELECT y1, ..., yk ...) into a nullable Boolean
-// mark column on `rel`, with exact partial-null three-valued logic matching DuckDB 2.0.1.
+// mark column on `rel`, with exact SQL-standard partial-null three-valued logic (matching DuckDB
+// 2.0.1 for uncorrelated subqueries and PostgreSQL/SQL-standard 3VL for correlated subqueries).
 ExprAst DecorrelateTupleInMark(PlannerState& st, Relation& rel, const ExprAst& in_ast, bool allow_scalars) {
   const bool negated = in_ast.flag;
   const auto& sub = *in_ast.subquery;
