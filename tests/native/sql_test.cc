@@ -2874,7 +2874,10 @@ void ExtractAndDateTruncTests() {
             "(3, NULL, NULL)");
   auto r = s.Sql("SELECT extract(dow FROM d), extract(doy FROM d), extract(week FROM d),"
                  " extract(quarter FROM d), extract(epoch FROM ts),"
-                 " date_trunc('week', ts), date_trunc('quarter', ts) FROM dt ORDER BY id").Collect();
+                 " date_trunc('week', ts), date_trunc('quarter', ts),"
+                 " CAST(extract(epoch FROM ts) * 2 AS BIGINT),"
+                 " extract(day FROM date_trunc('week', ts)),"
+                 " extract(month FROM date_trunc('quarter', ts)) FROM dt ORDER BY id").Collect();
   CHECK(IntValues(r, 0) == (std::vector<std::optional<int64_t>>{0, 2, std::nullopt}));
   CHECK(IntValues(r, 1) == (std::vector<std::optional<int64_t>>{7, 366, std::nullopt}));
   CHECK(IntValues(r, 2) == (std::vector<std::optional<int64_t>>{1, 1, std::nullopt}));
@@ -2882,6 +2885,9 @@ void ExtractAndDateTruncTests() {
   CHECK(r.schema().fields[4].type == Type::Float64);
   CHECK(r.schema().fields[5].type == Type::TimestampUs());
   CHECK(r.schema().fields[6].type == Type::TimestampUs());
+  CHECK(IntValues(r, 7) == (std::vector<std::optional<int64_t>>{3409261291LL, 3471249600LL, std::nullopt}));
+  CHECK(IntValues(r, 8) == (std::vector<std::optional<int64_t>>{1, 30, std::nullopt}));
+  CHECK(IntValues(r, 9) == (std::vector<std::optional<int64_t>>{1, 10, std::nullopt}));
 }
 
 }  // namespace

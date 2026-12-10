@@ -2093,24 +2093,37 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (fn == "minute") return {v.expr.Minute(), Type::Int32, false, nullptr};
         return {v.expr.Second(), Type::Int32, false, nullptr};
       }
-      if (fn == "dow" || fn == "dayofweek" || fn == "isodow" || fn == "doy" || fn == "dayofyear" ||
-          fn == "week" || fn == "quarter" || fn == "epoch") {
+      if (fn == "dow" || fn == "dayofweek" || fn == "weekday" || fn == "isodow" ||
+          fn == "doy" || fn == "dayofyear" || fn == "week" || fn == "weekofyear" ||
+          fn == "quarter" || fn == "epoch") {
         if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
         const Type def_t = (fn == "epoch") ? Type::TimestampUs() : Type::Date32;
         auto v = BindExpr(st, ast.args[0], cols, group_env, windows, def_t);
         if (v.is_untyped_null) v = CoerceTo(st, std::move(v), def_t, ast.pos);
         if (v.literal_ast && v.literal_ast->kind == ExprKind::String) v = CoerceTo(st, std::move(v), def_t, ast.pos);
-        if (fn == "dow" || fn == "dayofweek") return {v.expr.DayOfWeek(), Type::Int64, false, nullptr};
+        if (fn == "dow" || fn == "dayofweek" || fn == "weekday") return {v.expr.DayOfWeek(), Type::Int64, false, nullptr};
         if (fn == "isodow") return {v.expr.IsoDayOfWeek(), Type::Int64, false, nullptr};
         if (fn == "doy" || fn == "dayofyear") return {v.expr.DayOfYear(), Type::Int64, false, nullptr};
-        if (fn == "week") return {v.expr.Week(), Type::Int64, false, nullptr};
+        if (fn == "week" || fn == "weekofyear") return {v.expr.Week(), Type::Int64, false, nullptr};
         if (fn == "quarter") return {v.expr.Quarter(), Type::Int64, false, nullptr};
         return {v.expr.Epoch(), Type::Float64, false, nullptr};
       }
       if (fn == "date_part") {
         if (ast.args.size() != 2) Fail(ast.pos, "DATE_PART requires (unit, expr)");
+        const std::string raw_unit = RequireConstString(ast.args[0], "DATE_PART unit");
+        std::string unit = detail::FoldAscii(raw_unit);
+        if (unit == "years" || unit == "quarters" || unit == "months" || unit == "weeks" ||
+            unit == "days" || unit == "hours" || unit == "minutes" || unit == "seconds") {
+          unit.pop_back();
+        }
+        if (unit != "year" && unit != "quarter" && unit != "month" && unit != "week" &&
+            unit != "weekofyear" && unit != "day" && unit != "hour" && unit != "minute" &&
+            unit != "second" && unit != "dow" && unit != "dayofweek" && unit != "weekday" &&
+            unit != "isodow" && unit != "doy" && unit != "dayofyear" && unit != "epoch") {
+          Fail(ast.args[0].pos, "unsupported DATE_PART/EXTRACT unit: " + raw_unit);
+        }
         ExprAst synthetic = ast;
-        synthetic.text = detail::FoldAscii(RequireConstString(ast.args[0], "DATE_PART unit"));
+        synthetic.text = std::move(unit);
         synthetic.args = {ast.args[1]};
         return BindExpr(st, synthetic, cols, group_env, windows, expected_type);
       }
@@ -2121,8 +2134,11 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
             unit == "days" || unit == "hours" || unit == "minutes" || unit == "seconds") {
           unit.pop_back();
         }
+        const Type null_t = (unit == "hour" || unit == "minute" || unit == "second")
+                                ? Type::TimestampUs()
+                                : Type::Date32;
         auto v = BindExpr(st, ast.args[1], cols, group_env, windows, Type::TimestampUs());
-        if (v.is_untyped_null) v = CoerceTo(st, std::move(v), Type::Date32, ast.pos);
+        if (v.is_untyped_null) v = CoerceTo(st, std::move(v), null_t, ast.pos);
         if (v.literal_ast && v.literal_ast->kind == ExprKind::String)
           v = CoerceTo(st, std::move(v), Type::TimestampUs(), ast.pos);
         return {v.expr.DateTrunc(unit), v.type, false, nullptr};

@@ -631,10 +631,69 @@ def test_extract_parts_and_date_trunc_units_match_duckdb():
         assert empty_out.num_rows == 0
         assert empty_out.schema.types == [pa.int64(), pa.int64(), pa.int64(), pa.int64(), pa.float64(), pa.date32(), pa.date32()]
 
-        # Overflow on Date32 INT32_MIN and Timestamp(ns) INT64_MIN for date_trunc('week'/'quarter').
+        # Plural/synonym extract and date_part units match DuckDB.
+        for alias_sql in [
+            "SELECT extract(weeks FROM d) AS w, extract(quarters FROM d) AS q,"
+            " extract(weekday FROM d) AS wd, extract(weekofyear FROM d) AS woy FROM t ORDER BY id",
+            "SELECT date_part('weeks', d) AS w, date_part('quarters', d) AS q,"
+            " date_part('weekday', d) AS wd, date_part('weekofyear', d) AS woy FROM t ORDER BY id",
+            "SELECT weekday(d) AS wd, weekofyear(d) AS woy FROM t ORDER BY id",
+            "SELECT id FROM t WHERE epoch(DATE '1970-01-02') = 86400.0 AND id = 1",
+        ]:
+            got_a, want_a = pa.table(session.sql(alias_sql).collect()), db.sql(alias_sql).to_arrow_table()
+            assert got_a.schema.types == want_a.schema.types, alias_sql
+            assert got_a.to_pylist() == want_a.to_pylist(), alias_sql
+
+        # Reject arbitrary non-temporal unit names in extract/date_part.
+        for bad_unit in [
+            "SELECT extract(upper FROM 'abc')",
+            "SELECT date_part('length', 'abcd')",
+            "SELECT extract(bogus FROM DATE '2024-01-01')",
+        ]:
+            with pytest.raises(ValueError, match="unsupported DATE_PART/EXTRACT unit"):
+                session.sql(bad_unit).collect()
+
+        # Time32 (s, ms) and Time64 (ns) epoch, plus Timestamp(ns) parts and epoch.
+        session.register("sub_t", pa.table({
+            "t32s": pa.array([0, 3723, None, None], pa.time32("s")),
+            "t32ms": pa.array([0, 3723500, None, None], pa.time32("ms")),
+            "t64ns": pa.array([0, 1, 3723500000000, None], pa.time64("ns")),
+            "ts_ns": pa.array([
+                0,
+                1,
+                # 2024-02-29 23:59:59.999999999 UTC (Thursday; floored, not rounded to Friday).
+                1709251199_999_999_999,
+                None,
+            ], pa.timestamp("ns")),
+            "ts_ny": pa.array([
+                datetime.datetime(2024, 1, 8, 2, 0, 0, tzinfo=datetime.timezone.utc),  # Mon UTC / Sun 21:00 NY
+                None, None, None,
+            ], pa.timestamp("us", tz="America/New_York")),
+        }))
+        sub_out = pa.table(session.sql(
+            "SELECT epoch(t32s) AS es, epoch(t32ms) AS ems, epoch(t64ns) AS ens,"
+            " dayofweek(ts_ns) AS ns_dow, epoch(ts_ns) AS ns_ep FROM sub_t"
+        ).collect())
+        assert sub_out["es"].to_pylist()[:3] == [0.0, 3723.0, None]
+        assert sub_out["ems"].to_pylist()[:3] == [0.0, 3723.5, None]
+        assert sub_out["ens"].to_pylist() == [0.0, 1e-9, 3723.5, None]
+        assert sub_out["ns_dow"].to_pylist() == [4, 4, 4, None]
+        assert sub_out["ns_ep"].to_pylist()[0:2] == [0.0, 1e-9]
+
+        # Non-UTC zoned timestamp computes parts and truncation in UTC while preserving timezone.
+        ny_out = pa.table(session.sql(
+            "SELECT dayofweek(ts_ny) AS dow, date_trunc('week', ts_ny) AS tw FROM sub_t"
+        ).collect())
+        assert ny_out["dow"].to_pylist()[:2] == [1, None]
+        assert ny_out["tw"].type == pa.timestamp("us", tz="America/New_York")
+        assert ny_out["tw"].cast(pa.int64()).to_pylist()[:2] == [1704672000 * 1_000_000, None]
+
+        # Overflow on Date32 INT32_MIN and Timestamp(ns) INT64_MIN for date_trunc('week'/'quarter'),
+        # plus CASE deferral when the overflowing row is skipped.
         session.register("min_vals", pa.table({
-            "d": pa.array([-(2**31)], pa.int32()).cast(pa.date32()),
-            "ns": pa.array([-(2**63)], pa.int64()).cast(pa.timestamp("ns")),
+            "flag": pa.array([0, 1], pa.int32()),
+            "d": pa.array([-(2**31), 0], pa.int32()).cast(pa.date32()),
+            "ns": pa.array([-(2**63), 0], pa.int64()).cast(pa.timestamp("ns")),
         }))
         for bad_sql in [
             "SELECT date_trunc('week', d) FROM min_vals",
@@ -644,6 +703,12 @@ def test_extract_parts_and_date_trunc_units_match_duckdb():
         ]:
             with pytest.raises(ValueError, match="overflow"):
                 session.sql(bad_sql).collect()
+        case_out = pa.table(session.sql(
+            "SELECT CASE WHEN flag = 1 THEN date_trunc('week', d) ELSE DATE '2024-01-01' END AS w,"
+            " date_trunc('hour', NULL) AS nh FROM min_vals ORDER BY flag"
+        ).collect())
+        assert case_out["w"].to_pylist() == [datetime.date(2024, 1, 1), datetime.date(1969, 12, 29)]
+        assert case_out["nh"].type == pa.timestamp("us") and case_out["nh"].to_pylist() == [None, None]
 
         # Type errors on non-temporal columns.
         with pytest.raises((TypeError, ValueError)):

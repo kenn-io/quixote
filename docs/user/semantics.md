@@ -134,8 +134,9 @@ since 1970-01-01 00:00:00 UTC as Float64 and also accepts Time32 and Time64
 Timestamp columns also support `hour()`, `minute()` and `second()`, all returning
 Int32. Use `date_trunc("year")`, `"quarter"`, `"month"`, `"week"`, or `"day"` on
 either type (`"week"` truncates to Monday). Timestamps
-also accept `"hour"`, `"minute"` and `"second"`. Truncation returns the start of
-that period in the input type and timezone. An unrepresentable start raises an overflow error.
+also accept `"hour"`, `"minute"` and `"second"`. Calendar parts and truncation
+are computed in UTC; truncation keeps the input's type and timezone. An
+unrepresentable start raises an overflow error.
 For date columns, `d.date_add_days(n)` accepts signed Int32 or Int64 days
 and preserves the input type and any time within the day.
 A result outside the signed 32-bit day range raises an overflow error.

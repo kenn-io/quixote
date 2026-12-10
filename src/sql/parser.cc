@@ -1466,11 +1466,15 @@ class Parser {
       ExpectKw("from");
       auto arg = ParseExpr();
       ExpectSym(")");
+      ExprAst unit;
+      unit.kind = ExprKind::String;
+      unit.pos = p;
+      unit.text = field;
       ExprAst call;
       call.kind = ExprKind::Call;
       call.pos = p;
-      call.text = field;  // year, month, day, hour, minute, second
-      call.args = {std::move(arg)};
+      call.text = "date_part";
+      call.args = {std::move(unit), std::move(arg)};
       FinalizeExpr(call);
       return call;
     }
