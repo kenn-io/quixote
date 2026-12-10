@@ -253,6 +253,9 @@ Still open at 64 cores:
 - `Session::Sql`/`Execute` and Python `session.sql`/`execute`/`register` lower
   PostgreSQL-style SQL with DuckDB analytical conventions into `Query` plans.
   Design: [docs/design/sql-and-adbc.md](design/sql-and-adbc.md).
+- Added scalar math kernels (`sqrt`, `power`/`pow`, `ln`, `log`/`log10`/`log2`,
+  `exp`, `sign`, `trunc`, `int_divide` / `//`, decimal `modulo` / `mod`, and
+  SQL `pi()`) across C++, Python, and SQL matching DuckDB 2.0.1.
 - DuckDB's unmodified TPC-H Q01 through Q22 SQL matches DuckDB 2.0.1 names,
   Arrow types, decimal scales, rows and order at SF 0.01
   (`tests/tools/test_tpch_sql.py`) and was checked once at SF 1 on Linux x86-64.

@@ -8,9 +8,9 @@
 
 namespace quixote::detail {
 enum class Op { Column, Literal, TypedNull, Add, Multiply, Less, Equal, Sum, Count, CountRows, Alias, LessEqual,
-                Divide, Modulo, Negate, Cast, Avg, Min, Max, Subtract, NotEqual, And, Or, Not, IsNull, IsNotNull,
+                Divide, Modulo, IntDivide, Negate, Cast, Avg, Min, Max, Subtract, NotEqual, And, Or, Not, IsNull, IsNotNull,
                 IfElse, NullIf, Between, InExprs, Assert, ConcatWs, IsDistinctFrom, SimpleCase, Year, Month, Day, DateAddDays, DateDiffDays, IsIn, StartsWith, EndsWith, Contains, Like, Substr,
-                Length, ByteLength, Lower, Upper, Trim, LTrim, RTrim, Replace, RegexpLike, RegexpExtract, RegexpReplace, SplitPart, Concat, Coalesce, Abs, Floor, Ceil, Round, Hour, Minute, Second, DateTrunc,
+                Length, ByteLength, Lower, Upper, Trim, LTrim, RTrim, Replace, RegexpLike, RegexpExtract, RegexpReplace, SplitPart, Concat, Coalesce, Abs, Floor, Ceil, Round, Trunc, Sqrt, Power, Ln, Log10, Log2, Exp, Sign, Hour, Minute, Second, DateTrunc,
                 ParseFloat32, FormatFloat32, ParseInteger, FormatInteger, CountDistinct, StddevSamp, StddevPop, VarSamp, VarPop, AnyValue, RowNumber, Rank, DenseRank, Lag, Lead, StructPack, StructField, ListLength, ListElement, ListContains, MapKeys, MapValues, MapGet };
 
 inline bool IsVariance(Op op) {

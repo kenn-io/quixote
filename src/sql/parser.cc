@@ -183,7 +183,7 @@ std::vector<Token> Tokenize(std::string_view input) {
     // Two-character operators
     if (i + 1 < input.size()) {
       const std::string_view two = input.substr(i, 2);
-      if (two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "::" || two == ":=") {
+      if (two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "::" || two == ":=" || two == "//") {
         advance(); advance();
         tokens.push_back({TokKind::Symbol, std::string(two), {}, pos, start, i});
         continue;
@@ -1211,7 +1211,7 @@ class Parser {
   ExprAst ParseMul() {
     auto left = ParseUnary();
     size_t links = 0;
-    while (AtSym("*") || AtSym("/") || AtSym("%")) {
+    while (AtSym("*") || AtSym("/") || AtSym("//") || AtSym("%")) {
       CountChain(links, Peek().pos);
       const Position p = Peek().pos;
       std::string op = Advance().text;

@@ -136,6 +136,9 @@ Expr Expr::Divide(Expr other) const {
 Expr Expr::Modulo(Expr other) const {
   return detail::ExprAccess::Make({detail::Op::Modulo, {}, 0, Type::Int64, node_, other.node_});
 }
+Expr Expr::IntDivide(Expr other) const {
+  return detail::ExprAccess::Make({detail::Op::IntDivide, {}, 0, Type::Int64, node_, other.node_});
+}
 Expr Expr::Greater(Expr other) const { return other.Less(*this); }
 Expr Expr::GreaterEqual(Expr other) const { return other.LessEqual(*this); }
 Expr Expr::Cast(Type type) const { return detail::ExprAccess::Make({detail::Op::Cast, {}, 0, type, node_}); }
@@ -184,6 +187,18 @@ Expr Expr::Ceil() const { return detail::ExprAccess::Make({detail::Op::Ceil, {},
 Expr Expr::Round(int32_t digits) const {
   return detail::ExprAccess::Make({detail::Op::Round, {}, digits, Type::Int64, node_});
 }
+Expr Expr::Trunc(int32_t digits) const {
+  return detail::ExprAccess::Make({detail::Op::Trunc, {}, digits, Type::Int64, node_});
+}
+Expr Expr::Sqrt() const { return detail::ExprAccess::Make({detail::Op::Sqrt, {}, 0, Type::Float64, node_}); }
+Expr Expr::Power(Expr exponent) const {
+  return detail::ExprAccess::Make({detail::Op::Power, {}, 0, Type::Float64, node_, exponent.node_});
+}
+Expr Expr::Ln() const { return detail::ExprAccess::Make({detail::Op::Ln, {}, 0, Type::Float64, node_}); }
+Expr Expr::Log10() const { return detail::ExprAccess::Make({detail::Op::Log10, {}, 0, Type::Float64, node_}); }
+Expr Expr::Log2() const { return detail::ExprAccess::Make({detail::Op::Log2, {}, 0, Type::Float64, node_}); }
+Expr Expr::Exp() const { return detail::ExprAccess::Make({detail::Op::Exp, {}, 0, Type::Float64, node_}); }
+Expr Expr::Sign() const { return detail::ExprAccess::Make({detail::Op::Sign, {}, 0, Type::Int8, node_}); }
 Expr Expr::Hour() const { return detail::ExprAccess::Make({detail::Op::Hour, {}, 0, Type::Int32, node_}); }
 Expr Expr::Minute() const { return detail::ExprAccess::Make({detail::Op::Minute, {}, 0, Type::Int32, node_}); }
 Expr Expr::Second() const { return detail::ExprAccess::Make({detail::Op::Second, {}, 0, Type::Int32, node_}); }
@@ -865,15 +880,23 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     std::string name;
     switch (node.op) {
       case Op::Year: name = "year"; break;
-      case Op::Abs: case Op::Floor: case Op::Ceil: case Op::Round: {
-        name = node.op == Op::Abs ? "abs" : node.op == Op::Floor ? "floor" : node.op == Op::Ceil ? "ceil" : "round";
+      case Op::Abs: case Op::Floor: case Op::Ceil: case Op::Round: case Op::Trunc: {
+        name = node.op == Op::Abs ? "abs" : node.op == Op::Floor ? "floor" : node.op == Op::Ceil ? "ceil" :
+               node.op == Op::Round ? "round" : "trunc";
         if (!Numeric(type)) throw EngineError(ErrorCode::Type, name + " requires numeric input");
         result->type = type;
         if (node.op != Op::Abs && type.id() == TypeId::Decimal128) {
-          int scale = node.op == Op::Round ? std::clamp<int>(node.value, 0, type.scale()) : 0;
+          int scale = (node.op == Op::Round || node.op == Op::Trunc) ? std::clamp<int>(node.value, 0, type.scale()) : 0;
           result->type = Type::Decimal128(type.precision(), scale);
         } else if (node.op == Op::Round && !type.is_floating())
           throw EngineError(ErrorCode::Type, "round requires Float32, Float64 or Decimal128");
+        break;
+      }
+      case Op::Sqrt: case Op::Power: case Op::Ln: case Op::Log10: case Op::Log2: case Op::Exp: case Op::Sign: {
+        name = node.op == Op::Sqrt ? "sqrt" : node.op == Op::Power ? "power" : node.op == Op::Ln ? "ln" :
+               node.op == Op::Log10 ? "log10" : node.op == Op::Log2 ? "log2" : node.op == Op::Exp ? "exp" : "sign";
+        if (!Numeric(type)) throw EngineError(ErrorCode::Type, name + " requires numeric input");
+        result->type = node.op == Op::Sign ? Type::Int8 : Type::Float64;
         break;
       }
       case Op::Hour: case Op::Minute: case Op::Second:
@@ -953,12 +976,14 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         throw EngineError(ErrorCode::Type, "date_diff_days requires a date as its start");
       if (node.op == Op::Concat && !rhs.is_text())
         throw EngineError(ErrorCode::Type, "concat requires UTF-8");
+      if (node.op == Op::Power && !Numeric(rhs))
+        throw EngineError(ErrorCode::Type, "power requires numeric input");
       if (node.op == Op::Concat && rhs.offset_width() == 8) result->type = rhs;
       result->right = right.expr;
       result->nullable |= right.field.nullable;
       arguments += ", " + right.field.name;
       if (node.op == Op::RegexpReplace && node.value) arguments += ", true";
-    } else if (node.op == Op::Round) {
+    } else if (node.op == Op::Round || node.op == Op::Trunc) {
       arguments += ", " + std::to_string(node.value);
     } else if (node.op == Op::DateTrunc) {
       arguments += ", '" + node.name + "'";
@@ -1024,8 +1049,12 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     binding.field.name = "(" + left.field.name + (node.op == Op::And ? " & " : " | ") + right.field.name + ")";
     return binding;
   }
-  const bool arithmetic = node.op == Op::Modulo || node.op == Op::Divide || node.op == Op::Add || node.op == Op::Subtract || node.op == Op::Multiply;
-  if (node.op == Op::Modulo && Numeric(left.field.type) && Numeric(right.field.type) &&
+  const bool arithmetic = node.op == Op::Modulo || node.op == Op::IntDivide || node.op == Op::Divide || node.op == Op::Add || node.op == Op::Subtract || node.op == Op::Multiply;
+  if (node.op == Op::IntDivide && Numeric(left.field.type) && Numeric(right.field.type) &&
+      (left.field.type.id() == TypeId::Decimal128 || right.field.type.id() == TypeId::Decimal128)) {
+    Widen(left, Type::Float64);
+    Widen(right, Type::Float64);
+  } else if ((node.op == Op::Modulo || node.op == Op::IntDivide) && Numeric(left.field.type) && Numeric(right.field.type) &&
       left.field.type != right.field.type && (left.field.type.is_floating() || right.field.type.is_floating())) {
     Widen(left, Type::Float64);
     Widen(right, Type::Float64);
@@ -1048,8 +1077,15 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     rescale(left, right.field.type.scale());
     rescale(right, left.field.type.scale());
   }
-  if (node.op == Op::Modulo && (left.field.type.id() == TypeId::Decimal128 || right.field.type.id() == TypeId::Decimal128))
-    throw EngineError(ErrorCode::Type, "modulo requires integer or floating-point operands");
+  if (node.op == Op::Modulo && decimals && left.field.type != right.field.type) {
+    const auto lhs = left.field.type, rhs = right.field.type;
+    const int scale = std::max(lhs.scale(), rhs.scale());
+    const int digits = std::max(lhs.precision() - lhs.scale(), rhs.precision() - rhs.scale()) + scale;
+    if (digits > 38) throw EngineError(ErrorCode::Type, "modulo decimal operands exceed 38 digits");
+    const Type common = Type::Decimal128(digits, scale);
+    Widen(left, common);
+    Widen(right, common);
+  }
   bool compatible = left.field.type == right.field.type;
   if (!compatible && left.field.type.is_nested() && (node.op == Op::Equal || node.op == Op::NotEqual)) {
     NestedCommonType(left.field.type, right.field.type);
@@ -1066,7 +1102,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   result->right = right.expr;
   result->type = binding.field.type =
       node.op == Op::Divide && left.field.type != Type::Float32 ? Type::Float64 : arithmetic ? left.field.type : Type::Boolean;
-  if (decimals && arithmetic && node.op != Op::Divide) {
+  if (decimals && arithmetic && node.op != Op::Divide && node.op != Op::Modulo) {
     const auto lhs = left.field.type, rhs = right.field.type;
     const auto scale = node.op == Op::Multiply ? lhs.scale() + rhs.scale() : std::max(lhs.scale(), rhs.scale());
     if (scale > 38) throw EngineError(ErrorCode::NotImplemented, "decimal result scale exceeds38");
@@ -1076,7 +1112,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   }
   result->nullable = binding.field.nullable = left.field.nullable || right.field.nullable;
   const auto* symbol = node.op == Op::Add ? " + " : node.op == Op::Subtract ? " - " :
-                       node.op == Op::Modulo ? " % " : node.op == Op::Divide ? " / " : node.op == Op::Multiply ? " * " : node.op == Op::NotEqual ? " != " :
+                       node.op == Op::Modulo ? " % " : node.op == Op::IntDivide ? " // " : node.op == Op::Divide ? " / " : node.op == Op::Multiply ? " * " : node.op == Op::NotEqual ? " != " :
                        node.op == Op::Less ? " < " : node.op == Op::LessEqual ? " <= " : " == ";
   binding.field.name = "(" + left.field.name + symbol + right.field.name + ")";
   return binding;

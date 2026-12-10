@@ -163,7 +163,12 @@ uses:
 
 - `ORDER BY` puts nulls last for both `ASC` and `DESC` unless you write
   `NULLS FIRST`.
-- `/` returns a floating-point result.
+- `/` returns a floating-point result. `//` performs truncating integer division
+  on integers (raising on zero or signed-minimum overflow) and floating-point
+  division with a zero check on floats and decimals, matching DuckDB.
+- One-argument `log(x)` is base 10; `log(base, x)` takes the base first.
+  `sqrt`, `ln`, `log`, `log10`, `log2`, `exp`, `power`/`pow`, and `pi()` return
+  `DOUBLE` with IEEE 754 `NaN`/`inf` at domain edges. `sign` returns `TINYINT`.
 - `SUM` of signed integers returns `int64`, not a decimal.
 - `concat(...)` skips nulls; `a || b` returns null when either side is null.
 - `date - date` returns the number of days as `int64`. `date + n` and

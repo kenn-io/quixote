@@ -701,6 +701,7 @@ void Bind(nb::module_& module) {
     .def("__rsub__", [](const Expr& self, nb::handle other) { return Expression(other).Subtract(self); }, nb::is_operator())
     .def("__truediv__", [](const Expr& self, nb::handle other) { return self.Divide(Expression(other)); }, nb::is_operator())
     .def("__rtruediv__", [](const Expr& self, nb::handle other) { return Expression(other).Divide(self); }, nb::is_operator())
+    .def("int_divide", [](const Expr& self, nb::handle other) { return self.IntDivide(Expression(other)); }, "other"_a)
     .def("modulo", [](const Expr& self, nb::handle other) { return self.Modulo(Expression(other)); }, "other"_a)
     .def("__mod__", [](const Expr& self, nb::handle other) { return self.Modulo(Expression(other)); }, nb::is_operator())
     .def("__rmod__", [](const Expr& self, nb::handle other) { return Expression(other).Modulo(self); }, nb::is_operator())
@@ -720,6 +721,24 @@ void Bind(nb::module_& module) {
       }
       return self.Round(static_cast<int32_t>(value));
     }, "digits"_a = 0)
+    .def("trunc", [](const Expr& self, nb::handle digits) {
+      if (!PyLong_Check(digits.ptr()) || PyBool_Check(digits.ptr()))
+        throw nb::type_error("trunc digits must be a signed 32-bit integer");
+      const auto value = PyLong_AsLongLong(digits.ptr());
+      if (PyErr_Occurred()) throw nb::python_error();
+      if (value < INT32_MIN || value > INT32_MAX) {
+        PyErr_SetString(PyExc_OverflowError, "trunc digits exceeds int32");
+        throw nb::python_error();
+      }
+      return self.Trunc(static_cast<int32_t>(value));
+    }, "digits"_a = 0)
+    .def("sqrt", &Expr::Sqrt)
+    .def("power", [](const Expr& self, nb::handle exponent) { return self.Power(Expression(exponent)); }, "exponent"_a)
+    .def("ln", &Expr::Ln)
+    .def("log10", &Expr::Log10)
+    .def("log2", &Expr::Log2)
+    .def("exp", &Expr::Exp)
+    .def("sign", &Expr::Sign)
     .def("hour", &Expr::Hour)
     .def("minute", &Expr::Minute)
     .def("second", &Expr::Second)

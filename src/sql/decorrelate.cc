@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numbers>
 #include <sstream>
 #include <unordered_set>
 
@@ -277,15 +278,28 @@ bool IsAbsentGroupGuaranteedNull(const ExprAst& expr) {
       }
       if (fn == "count" || fn == "coalesce") return false;
       // Strict scalar functions: NULL if any arg is guaranteed NULL.
-      if (fn == "abs" || fn == "floor" || fn == "ceil" || fn == "ceiling" || fn == "round") {
+      if (fn == "abs" || fn == "floor" || fn == "ceil" || fn == "ceiling" || fn == "round" ||
+          fn == "trunc" || fn == "sqrt" || fn == "ln" || fn == "log10" || fn == "log2" ||
+          fn == "exp" || fn == "sign") {
         return !expr.args.empty() && IsAbsentGroupGuaranteedNull(expr.args[0]);
+      }
+      if (fn == "power" || fn == "pow" || fn == "mod") {
+        return expr.args.size() == 2 &&
+               (IsAbsentGroupGuaranteedNull(expr.args[0]) || IsAbsentGroupGuaranteedNull(expr.args[1]));
+      }
+      if (fn == "log") {
+        if (expr.args.size() == 1) return IsAbsentGroupGuaranteedNull(expr.args[0]);
+        if (expr.args.size() == 2) {
+          return IsAbsentGroupGuaranteedNull(expr.args[0]) || IsAbsentGroupGuaranteedNull(expr.args[1]);
+        }
       }
       return false;
     }
     case ExprKind::Unary:
       return !expr.args.empty() && IsAbsentGroupGuaranteedNull(expr.args[0]);
     case ExprKind::Binary:
-      if (expr.text == "+" || expr.text == "-" || expr.text == "*" || expr.text == "/" || expr.text == "%") {
+      if (expr.text == "+" || expr.text == "-" || expr.text == "*" || expr.text == "/" ||
+          expr.text == "//" || expr.text == "%") {
         return expr.args.size() == 2 &&
                (IsAbsentGroupGuaranteedNull(expr.args[0]) || IsAbsentGroupGuaranteedNull(expr.args[1]));
       }
@@ -602,6 +616,7 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::Multiply:
     case Op::Divide:
     case Op::Modulo:
+    case Op::IntDivide:
     case Op::Negate:
     case Op::Cast:
     case Op::Equal:
@@ -653,6 +668,14 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::Floor:
     case Op::Ceil:
     case Op::Round:
+    case Op::Trunc:
+    case Op::Sqrt:
+    case Op::Power:
+    case Op::Ln:
+    case Op::Log10:
+    case Op::Log2:
+    case Op::Exp:
+    case Op::Sign:
     case Op::ParseFloat32:
     case Op::FormatFloat32:
     case Op::ParseInteger:
@@ -1444,7 +1467,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }
       // Arithmetic on decimals: avoid pre-widening both to identical scale if multiplication would overflow scale,
       // and keep exact decimal precision/scale rules from Quixote's Bind().
-      if (op == "+" || op == "-" || op == "*" || op == "/" || op == "%") {
+      if (op == "+" || op == "-" || op == "*" || op == "/" || op == "//" || op == "%") {
         if (l.is_untyped_null && r.is_untyped_null) {
           if (IsPureUntypedNullExpr(l.expr) && IsPureUntypedNullExpr(r.expr)) {
             const Type t = expected_type.value_or(Type::Int64);
@@ -1529,6 +1552,13 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           return {std::move(res), rt, false, nullptr};
         }
         if (op == "/") return {lu.expr.Divide(ru.expr), lu.type == Type::Float32 ? Type::Float32 : Type::Float64, false, nullptr};
+        if (op == "//") {
+          if (lu.type.id() == TypeId::Decimal128) {
+            lu = CoerceTo(st, std::move(lu), Type::Float64, ast.pos);
+            ru = CoerceTo(st, std::move(ru), Type::Float64, ast.pos);
+          }
+          return {lu.expr.IntDivide(ru.expr), lu.type, false, nullptr};
+        }
         if (op == "%") return {lu.expr.Modulo(ru.expr), lu.type, false, nullptr};
       }
       // Comparisons
@@ -1912,6 +1942,67 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
                                ? Type::Decimal128(v.type.precision(), std::clamp<int>(digits, 0, v.type.scale()))
                                : v.type;
         return {v.expr.Round(digits), out_t, false, nullptr};
+      }
+      if (fn == "trunc") {
+        if (ast.args.empty() || ast.args.size() > 2) Fail(ast.pos, "TRUNC requires 1 or 2 arguments");
+        auto v = BindExpr(st, ast.args[0], cols, group_env, windows, expected_type);
+        if (v.is_untyped_null) v = CoerceTo(st, std::move(v), Type::Int64, ast.pos);
+        int32_t digits = 0;
+        if (ast.args.size() == 2) {
+          const int64_t d64 = RequireConstInt(ast.args[1], "TRUNC digits");
+          if (d64 < std::numeric_limits<int32_t>::min() || d64 > std::numeric_limits<int32_t>::max())
+            Fail(ast.args[1].pos, "TRUNC digits out of range");
+          digits = static_cast<int32_t>(d64);
+        }
+        const Type out_t = (v.type.id() == TypeId::Decimal128)
+                               ? Type::Decimal128(v.type.precision(), std::clamp<int>(digits, 0, v.type.scale()))
+                               : v.type;
+        return {v.expr.Trunc(digits), out_t, false, nullptr};
+      }
+      if (fn == "sqrt" || fn == "ln" || fn == "log10" || fn == "log2" || fn == "exp" || fn == "sign") {
+        if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
+        auto v = BindExpr(st, ast.args[0], cols, group_env, windows);
+        if (v.is_untyped_null) v = CoerceTo(st, std::move(v), Type::Float64, ast.pos);
+        if (fn == "sign") return {v.expr.Sign(), Type::Int8, false, nullptr};
+        if (fn == "sqrt") return {v.expr.Sqrt(), Type::Float64, false, nullptr};
+        if (fn == "ln") return {v.expr.Ln(), Type::Float64, false, nullptr};
+        if (fn == "log10") return {v.expr.Log10(), Type::Float64, false, nullptr};
+        if (fn == "log2") return {v.expr.Log2(), Type::Float64, false, nullptr};
+        return {v.expr.Exp(), Type::Float64, false, nullptr};
+      }
+      if (fn == "log") {
+        if (ast.args.empty() || ast.args.size() > 2) Fail(ast.pos, "LOG requires 1 or 2 arguments");
+        if (ast.args.size() == 1) {
+          auto v = BindExpr(st, ast.args[0], cols, group_env, windows);
+          if (v.is_untyped_null) v = CoerceTo(st, std::move(v), Type::Float64, ast.pos);
+          return {v.expr.Log10(), Type::Float64, false, nullptr};
+        }
+        auto base = BindExpr(st, ast.args[0], cols, group_env, windows);
+        auto x = BindExpr(st, ast.args[1], cols, group_env, windows);
+        if (base.is_untyped_null) base = CoerceTo(st, std::move(base), Type::Float64, ast.pos);
+        if (x.is_untyped_null) x = CoerceTo(st, std::move(x), Type::Float64, ast.pos);
+        return {x.expr.Log10().Divide(base.expr.Log10()), Type::Float64, false, nullptr};
+      }
+      if (fn == "power" || fn == "pow") {
+        if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
+        auto base = BindExpr(st, ast.args[0], cols, group_env, windows);
+        auto exp = BindExpr(st, ast.args[1], cols, group_env, windows);
+        if (base.is_untyped_null) base = CoerceTo(st, std::move(base), Type::Float64, ast.pos);
+        if (exp.is_untyped_null) exp = CoerceTo(st, std::move(exp), Type::Float64, ast.pos);
+        return {base.expr.Power(exp.expr), Type::Float64, false, nullptr};
+      }
+      if (fn == "mod") {
+        if (ast.args.size() != 2) Fail(ast.pos, "MOD requires 2 arguments");
+        ExprAst synthetic;
+        synthetic.kind = ExprKind::Binary;
+        synthetic.pos = ast.pos;
+        synthetic.text = "%";
+        synthetic.args = ast.args;
+        return BindExpr(st, synthetic, cols, group_env, windows, expected_type);
+      }
+      if (fn == "pi") {
+        if (!ast.args.empty()) Fail(ast.pos, "PI takes no arguments");
+        return {Lit(std::numbers::pi), Type::Float64, false, nullptr};
       }
 
       // Date / time functions

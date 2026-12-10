@@ -243,6 +243,60 @@ def test_round_requires_signed_integer_digits():
     for bad in [True, False, 1.5, "1", 1 << 31, -(1 << 31) - 1]:
         with pytest.raises((TypeError, OverflowError)):
             qe.col("v").round(bad)
+        with pytest.raises((TypeError, OverflowError)):
+            qe.col("v").trunc(bad)
+
+
+def test_python_math_expressions():
+    batch = pa.record_batch({
+        "i": pa.array([7, -7, 0, 123, None], pa.int64()),
+        "d": pa.array([4.0, -3.78, 0.0, float("nan"), None], pa.float64()),
+        "dec": pa.array([Decimal("7.50"), Decimal("-7.50"), Decimal("0.00"), Decimal("123.45"), None], pa.decimal128(10, 2)),
+    })
+    with make_runtime() as rt, qe.Session(rt) as s:
+        q = s.from_arrow(batch)
+        res = pa.table(q.select(
+            qe.col("d").sqrt().alias("sqrt"),
+            qe.col("i").power(2).alias("pow"),
+            qe.col("d").exp().alias("exp"),
+            qe.col("d").ln().alias("ln"),
+            qe.col("d").log10().alias("log10"),
+            qe.col("d").log2().alias("log2"),
+            qe.col("i").sign().alias("sgn_i"),
+            qe.col("d").sign().alias("sgn_d"),
+            qe.col("dec").sign().alias("sgn_dec"),
+            qe.col("d").trunc().alias("trunc_d0"),
+            qe.col("d").trunc(1).alias("trunc_d1"),
+            qe.col("i").trunc(-1).alias("trunc_i"),
+            qe.col("dec").trunc(1).alias("trunc_dec"),
+            qe.col("i").int_divide(2).alias("idiv"),
+            (qe.col("dec") % qe.lit(Decimal("2.00"))).alias("dec_mod"),
+        ).collect()).to_pydict()
+        assert res["sqrt"][0] == 2.0 and math.isnan(res["sqrt"][1]) and res["sqrt"][2] == 0.0 and res["sqrt"][4] is None
+        assert res["pow"] == [49.0, 49.0, 0.0, 15129.0, None]
+        assert res["exp"][2] == 1.0 and math.isnan(res["exp"][3]) and res["exp"][4] is None
+        assert math.isclose(res["ln"][0], math.log(4.0)) and math.isnan(res["ln"][1]) and res["ln"][2] == float("-inf")
+        assert math.isclose(res["log10"][0], math.log10(4.0)) and res["log10"][2] == float("-inf")
+        assert res["log2"][0] == 2.0 and res["log2"][2] == float("-inf")
+        assert res["sgn_i"] == [1, -1, 0, 1, None]
+        assert res["sgn_d"] == [1, -1, 0, 0, None]
+        assert res["sgn_dec"] == [1, -1, 0, 1, None]
+        assert res["trunc_d0"][:3] == [4.0, -3.0, 0.0] and math.isnan(res["trunc_d0"][3]) and res["trunc_d0"][4] is None
+        assert res["trunc_d1"][:3] == [4.0, -3.7, 0.0] and res["trunc_d1"][4] is None
+        assert res["trunc_i"] == [0, 0, 0, 120, None]
+        assert res["trunc_dec"] == [Decimal("7.5"), Decimal("-7.5"), Decimal("0.0"), Decimal("123.4"), None]
+        assert res["idiv"] == [3, -3, 0, 61, None]
+        assert res["dec_mod"] == [Decimal("1.50"), Decimal("-1.50"), Decimal("0.00"), Decimal("1.45"), None]
+
+        # Non-numeric types fail at bind time.
+        str_q = s.from_arrow(pa.record_batch({"s": pa.array(["a"])}))
+        for expr in [
+            qe.col("s").sqrt(), qe.col("s").ln(), qe.col("s").log10(), qe.col("s").log2(),
+            qe.col("s").exp(), qe.col("s").sign(), qe.col("s").trunc(),
+            qe.col("s").power(2), qe.col("s").int_divide(2),
+        ]:
+            with pytest.raises(TypeError):
+                str_q.select(expr).collect()
 
 
 @pytest.mark.parametrize("digits", [309, 314, 323])

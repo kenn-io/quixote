@@ -99,6 +99,14 @@ as `2.675` is just below the halfway point and rounds to `2.67` at two places.
 Decimal results retain their precision. Floor and ceil use scale zero. Round
 clamps the output scale to the range between zero and the input scale.
 A result outside the decimal precision raises an overflow error.
+`trunc(digits=0)` accepts integers, floating-point values and Decimal128 and
+truncates toward zero. `sqrt()`, `power()`, `ln()`, `log10()`, `log2()` and
+`exp()` accept numeric inputs and return Float64, following IEEE 754 for domain
+edges (`NaN`, `-inf`, `inf`). `sign()` accepts numeric inputs and returns Int8
+(`-1`, `0`, or `1`, with `0` for `NaN`). `int_divide()` truncates integer
+quotients toward zero and raises on zero divisors or minimum signed integer
+division by `-1`; for floating-point and decimal inputs it performs floating-point
+division and raises on zero divisors. `modulo` also supports Decimal128.
 These operations preserve nulls.
 
 Casting a timestamp to Int64 gives its signed microsecond count. Casting that

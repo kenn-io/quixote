@@ -151,12 +151,18 @@ bool TruncateDate(int64_t value, Type type, DateUnit unit, int64_t& output) {
   return days >= INT32_MIN;
 }
 
+double ToDouble(Int128 v, Type t) {
+  if (t.is_floating()) return FloatValue(v, t);
+  if (t.id() == TypeId::Decimal128) return static_cast<double>(v) / static_cast<double>(DecimalPower(t.scale()));
+  return static_cast<double>(v);
+}
+
 bool DecimalMath(const BoundExpr& expr, Int128 value, Int128& output) {
   if (expr.op == Op::Abs) {
     if (value < 0 && __builtin_sub_overflow(Int128{0}, value, &value)) return false;
     output = value;
   } else {
-    const auto digits = expr.op == Op::Round ? expr.value : 0;
+    const auto digits = (expr.op == Op::Round || expr.op == Op::Trunc) ? expr.value : 0;
     const auto drop = expr.left->type.scale() - digits;
     if (drop <= 0) output = value;
     else if (drop > expr.left->type.precision()) output = 0;
@@ -166,8 +172,10 @@ bool DecimalMath(const BoundExpr& expr, Int128 value, Int128& output) {
       const auto remainder = value % divisor;
       if (expr.op == Op::Floor) output -= remainder < 0;
       else if (expr.op == Op::Ceil) output += remainder > 0;
-      else {
+      else if (expr.op == Op::Round) {
         output += (remainder >= divisor / 2) - (remainder <= -divisor / 2);
+        if (digits < 0 && __builtin_mul_overflow(output, DecimalPower(-digits), &output)) return false;
+      } else {
         if (digits < 0 && __builtin_mul_overflow(output, DecimalPower(-digits), &output)) return false;
       }
     }
@@ -181,6 +189,30 @@ Float FloatMath(Op op, Float x, int64_t digits, double factor) {
   if (op == Op::Floor) return std::floor(x);
   if (op == Op::Ceil) return std::ceil(x);
   if (!std::isfinite(x) || x == 0.) return x;
+  if (op == Op::Trunc) {
+    if (digits == 0) return std::trunc(x);
+    if (digits > 323 || (digits > 0 && std::trunc(x) == x)) return x;
+    if (digits < -308) return std::copysign(Float{0}, x);
+    const double ax = std::abs(static_cast<double>(x));
+    if (digits > 0) {
+      if (digits <= 308) {
+        const double scale = digits <= 22 ? static_cast<double>(DecimalPower(static_cast<int>(digits)))
+                                          : std::pow(10.0, static_cast<double>(digits));
+        const double scaled = ax * scale;
+        if (!std::isfinite(scaled)) return x;
+        return std::copysign(static_cast<Float>(std::trunc(scaled) / scale), x);
+      }
+      const double s1 = 1e160;
+      const double s2 = std::pow(10.0, static_cast<double>(digits - 160));
+      const double scaled = (ax * s1) * s2;
+      if (!std::isfinite(scaled)) return x;
+      return std::copysign(static_cast<Float>((std::trunc(scaled) / s2) / s1), x);
+    }
+    const int64_t shift = -digits;
+    const double scale = shift <= 22 ? static_cast<double>(DecimalPower(static_cast<int>(shift)))
+                                     : std::pow(10.0, static_cast<double>(shift));
+    return std::copysign(static_cast<Float>(std::trunc(ax / scale) * scale), x);
+  }
   if (digits == 0) return std::round(x);
   // At 324 places the decimal quantum is smaller than the least binary64 spacing.
   if (digits > 323 || (digits > 0 && std::trunc(x) == x)) return x;
@@ -440,7 +472,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         case Op::DateTrunc:
           failed = !TruncateDate(ReadLane(left, row), expr.type, static_cast<DateUnit>(expr.value), out.values[row]);
           break;
-        case Op::Abs: case Op::Floor: case Op::Ceil: case Op::Round: {
+        case Op::Abs: case Op::Floor: case Op::Ceil: case Op::Round: case Op::Trunc: {
           const auto value = ReadLane(left, row);
           if (decimal) failed = !DecimalMath(expr, value, out.decimals[row]);
           else if (expr.type == Type::Float32) {
@@ -451,7 +483,38 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           } else if (expr.op == Op::Abs && value < 0) {
             failed = value == IntegerMinimum(expr.type);
             if (!failed) out.values[row] = -value;
-          } else out.values[row] = value;
+          } else if (expr.op == Op::Trunc && expr.value < 0) {
+            if (expr.value <= -20) out.values[row] = 0;
+            else {
+              const auto p = DecimalPower(static_cast<int>(-expr.value));
+              out.values[row] = static_cast<int64_t>((value / p) * p);
+            }
+          } else out.values[row] = static_cast<int64_t>(value);
+          break;
+        }
+        case Op::Sqrt: case Op::Ln: case Op::Log10: case Op::Log2: case Op::Exp: {
+          const double x = ToDouble(ReadLane(left, row), expr.left->type);
+          const double r = expr.op == Op::Sqrt ? std::sqrt(x) :
+                           expr.op == Op::Ln ? std::log(x) :
+                           expr.op == Op::Log10 ? std::log10(x) :
+                           expr.op == Op::Log2 ? std::log2(x) : std::exp(x);
+          out.values[row] = std::bit_cast<int64_t>(r);
+          break;
+        }
+        case Op::Power: {
+          const double x = ToDouble(ReadLane(left, row), expr.left->type);
+          const double y = ToDouble(ReadLane(right, row), expr.right->type);
+          out.values[row] = std::bit_cast<int64_t>(std::pow(x, y));
+          break;
+        }
+        case Op::Sign: {
+          const auto value = ReadLane(left, row);
+          if (expr.left->type.is_floating()) {
+            const double x = FloatValue(value, expr.left->type);
+            out.values[row] = std::isnan(x) ? 0 : (x > 0.0) - (x < 0.0);
+          } else {
+            out.values[row] = (value > 0) - (value < 0);
+          }
           break;
         }
         case Op::DateAddDays: {

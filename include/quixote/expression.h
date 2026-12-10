@@ -28,6 +28,7 @@ class QUIXOTE_EXPORT Expr {
   Expr Add(Expr other) const;
   Expr Subtract(Expr other) const;
   Expr Divide(Expr other) const;
+  Expr IntDivide(Expr other) const;
   Expr Modulo(Expr other) const;
   Expr Negate() const;
   Expr Cast(Type type) const;
@@ -56,6 +57,14 @@ class QUIXOTE_EXPORT Expr {
   Expr Floor() const;
   Expr Ceil() const;
   Expr Round(int32_t digits = 0) const;
+  Expr Trunc(int32_t digits = 0) const;
+  Expr Sqrt() const;
+  Expr Power(Expr exponent) const;
+  Expr Ln() const;
+  Expr Log10() const;
+  Expr Log2() const;
+  Expr Exp() const;
+  Expr Sign() const;
   Expr Hour() const;
   Expr Minute() const;
   Expr Second() const;
