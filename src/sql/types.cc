@@ -197,7 +197,7 @@ std::chrono::sys_days AddIntervalToDate(std::chrono::sys_days d, int64_t value, 
   };
   if (u == "day" || u == "days") return check_date32(CheckedAdd(d.time_since_epoch().count(), value, pos));
   if (u == "week" || u == "weeks") return check_date32(CheckedAdd(d.time_since_epoch().count(), CheckedMul(value, 7, pos), pos));
-  if (u == "month" || u == "months" || u == "year" || u == "years") {
+  if (u == "month" || u == "months" || u == "quarter" || u == "quarters" || u == "year" || u == "years") {
     constexpr int64_t kMinYearDays = sys_days{year::min() / January / 1}.time_since_epoch().count();
     constexpr int64_t kMaxYearDays = sys_days{year::max() / December / 31}.time_since_epoch().count();
     const int64_t cur_days = d.time_since_epoch().count();
@@ -206,7 +206,8 @@ std::chrono::sys_days AddIntervalToDate(std::chrono::sys_days d, int64_t value, 
     const year_month_day ymd{d};
     const int64_t base_months = static_cast<int64_t>(int{ymd.year()}) * 12 +
                                 static_cast<int64_t>(unsigned{ymd.month()}) - 1;
-    const int64_t delta_months = (u[0] == 'y') ? CheckedMul(value, 12, pos) : value;
+    const int64_t delta_months = (u[0] == 'y') ? CheckedMul(value, 12, pos) :
+                                 (u[0] == 'q') ? CheckedMul(value, 3, pos) : value;
     const int64_t total_months = CheckedAdd(base_months, delta_months, pos);
     int64_t ny = total_months / 12;
     int64_t nm = total_months % 12;
@@ -224,12 +225,14 @@ std::chrono::sys_days AddIntervalToDate(std::chrono::sys_days d, int64_t value, 
 TimestampValue AddIntervalToTimestamp(TimestampValue ts, int64_t value, std::string_view unit, Position pos) {
   const auto u = detail::FoldAscii(unit);
   constexpr int64_t kSec = 1000000LL;
+  if (u == "microsecond" || u == "microseconds") return {CheckedAdd(ts.micros, value, pos), ts.utc};
+  if (u == "millisecond" || u == "milliseconds") return {CheckedAdd(ts.micros, CheckedMul(value, 1000LL, pos), pos), ts.utc};
   if (u == "second" || u == "seconds") return {CheckedAdd(ts.micros, CheckedMul(value, kSec, pos), pos), ts.utc};
   if (u == "minute" || u == "minutes") return {CheckedAdd(ts.micros, CheckedMul(value, 60LL * kSec, pos), pos), ts.utc};
   if (u == "hour" || u == "hours") return {CheckedAdd(ts.micros, CheckedMul(value, 3600LL * kSec, pos), pos), ts.utc};
   if (u == "day" || u == "days") return {CheckedAdd(ts.micros, CheckedMul(value, 86400LL * kSec, pos), pos), ts.utc};
   if (u == "week" || u == "weeks") return {CheckedAdd(ts.micros, CheckedMul(value, 7LL * 86400LL * kSec, pos), pos), ts.utc};
-  if (u == "month" || u == "months" || u == "year" || u == "years") {
+  if (u == "month" || u == "months" || u == "quarter" || u == "quarters" || u == "year" || u == "years") {
     constexpr int64_t kDayUs = 86400LL * kSec;
     int64_t days = ts.micros / kDayUs;
     int64_t rem = ts.micros % kDayUs;

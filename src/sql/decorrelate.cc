@@ -140,6 +140,29 @@ bool IsNiladicCurrentTimestamp(const ExprAst& ast) {
          detail::FoldAscii(ast.text) == "current_timestamp";
 }
 
+std::optional<std::string> TryNormalizeIntervalUnit(std::string_view raw) {
+  std::string u = detail::FoldAscii(raw);
+  if (u == "years" || u == "quarters" || u == "months" || u == "weeks" || u == "days" ||
+      u == "hours" || u == "minutes" || u == "seconds" || u == "milliseconds" || u == "microseconds") {
+    u.pop_back();
+  }
+  if (u == "year" || u == "quarter" || u == "month" || u == "week" || u == "day" ||
+      u == "hour" || u == "minute" || u == "second" || u == "millisecond" || u == "microsecond") {
+    return u;
+  }
+  return std::nullopt;
+}
+
+std::string NormalizeIntervalUnit(std::string_view raw, Position pos, std::string_view what) {
+  if (auto u = TryNormalizeIntervalUnit(raw)) return *u;
+  Fail(pos, "unsupported " + std::string(what) + " unit: " + std::string(raw));
+}
+
+bool IsDateOnlyIntervalUnit(std::string_view canonical_unit) {
+  return canonical_unit == "year" || canonical_unit == "quarter" || canonical_unit == "month" ||
+         canonical_unit == "week" || canonical_unit == "day";
+}
+
 bool TryExtractConstDate(const PlannerState& st, const std::vector<ColumnRef>& cols,
                          const ExprAst& ast, std::chrono::sys_days& out) {
   if (ast.kind == ExprKind::Date) {
@@ -167,14 +190,18 @@ bool TryExtractConstDate(const PlannerState& st, const std::vector<ColumnRef>& c
   if (ast.kind == ExprKind::Binary && (ast.text == "+" || ast.text == "-") && ast.args.size() == 2) {
     std::chrono::sys_days base;
     if (TryExtractConstDate(st, cols, ast.args[0], base) && ast.args[1].kind == ExprKind::Interval) {
+      const auto u = TryNormalizeIntervalUnit(ast.args[1].text);
+      if (!u || !IsDateOnlyIntervalUnit(*u)) return false;
       int64_t cnt = ParseSqlInt64(ast.args[1].extra, ast.args[1].pos);
       if (ast.text == "-") cnt = NegateIntervalCount(cnt, ast.pos);
-      out = AddIntervalToDate(base, cnt, ast.args[1].text, ast.pos);
+      out = AddIntervalToDate(base, cnt, *u, ast.pos);
       return true;
     }
     if (ast.text == "+" && ast.args[0].kind == ExprKind::Interval && TryExtractConstDate(st, cols, ast.args[1], base)) {
+      const auto u = TryNormalizeIntervalUnit(ast.args[0].text);
+      if (!u || !IsDateOnlyIntervalUnit(*u)) return false;
       const int64_t cnt = ParseSqlInt64(ast.args[0].extra, ast.args[0].pos);
-      out = AddIntervalToDate(base, cnt, ast.args[0].text, ast.pos);
+      out = AddIntervalToDate(base, cnt, *u, ast.pos);
       return true;
     }
   }
@@ -244,19 +271,58 @@ bool TryExtractConstTimestamp(const PlannerState& st, const std::vector<ColumnRe
     }
   }
   if (ast.kind == ExprKind::Binary && (ast.text == "+" || ast.text == "-") && ast.args.size() == 2) {
+    auto widen_cast_to = [](std::optional<Type>& cast_to, std::string_view unit) {
+      if (!cast_to) return;
+      if (unit == "millisecond" && cast_to->unit() == TimeUnit::Second)
+        cast_to = Type::Timestamp(TimeUnit::Milli, cast_to->timezone());
+      else if (unit == "microsecond" &&
+               (cast_to->unit() == TimeUnit::Second || cast_to->unit() == TimeUnit::Milli))
+        cast_to = Type::Timestamp(TimeUnit::Micro, cast_to->timezone());
+    };
     ConstTimestamp base;
     if (TryExtractConstTimestamp(st, cols, ast.args[0], base) && ast.args[1].kind == ExprKind::Interval) {
+      const auto u = NormalizeIntervalUnit(ast.args[1].text, ast.args[1].pos, "interval");
       int64_t cnt = ParseSqlInt64(ast.args[1].extra, ast.args[1].pos);
       if (ast.text == "-") cnt = NegateIntervalCount(cnt, ast.pos);
       out = base;
-      out.value = AddIntervalToTimestamp(base.value, cnt, ast.args[1].text, ast.pos);
+      out.value = AddIntervalToTimestamp(base.value, cnt, u, ast.pos);
+      widen_cast_to(out.cast_to, u);
       return true;
     }
     if (ast.text == "+" && ast.args[0].kind == ExprKind::Interval && TryExtractConstTimestamp(st, cols, ast.args[1], base)) {
+      const auto u = NormalizeIntervalUnit(ast.args[0].text, ast.args[0].pos, "interval");
       const int64_t cnt = ParseSqlInt64(ast.args[0].extra, ast.args[0].pos);
       out = base;
-      out.value = AddIntervalToTimestamp(base.value, cnt, ast.args[0].text, ast.pos);
+      out.value = AddIntervalToTimestamp(base.value, cnt, u, ast.pos);
+      widen_cast_to(out.cast_to, u);
       return true;
+    }
+    // Constant DATE +/- sub-day INTERVAL promotes to TIMESTAMP(us).
+    std::chrono::sys_days dbase;
+    if (TryExtractConstDate(st, cols, ast.args[0], dbase) && ast.args[1].kind == ExprKind::Interval) {
+      const auto u = NormalizeIntervalUnit(ast.args[1].text, ast.args[1].pos, "interval");
+      if (!IsDateOnlyIntervalUnit(u)) {
+        int64_t cnt = ParseSqlInt64(ast.args[1].extra, ast.args[1].pos);
+        if (ast.text == "-") cnt = NegateIntervalCount(cnt, ast.pos);
+        int64_t base_us = 0;
+        if (__builtin_mul_overflow(static_cast<int64_t>(dbase.time_since_epoch().count()), 86400LL * 1000000LL, &base_us))
+          Fail(ast.pos, "interval arithmetic overflow");
+        out = {};
+        out.value = AddIntervalToTimestamp({base_us, false}, cnt, u, ast.pos);
+        return true;
+      }
+    }
+    if (ast.text == "+" && ast.args[0].kind == ExprKind::Interval && TryExtractConstDate(st, cols, ast.args[1], dbase)) {
+      const auto u = NormalizeIntervalUnit(ast.args[0].text, ast.args[0].pos, "interval");
+      if (!IsDateOnlyIntervalUnit(u)) {
+        const int64_t cnt = ParseSqlInt64(ast.args[0].extra, ast.args[0].pos);
+        int64_t base_us = 0;
+        if (__builtin_mul_overflow(static_cast<int64_t>(dbase.time_since_epoch().count()), 86400LL * 1000000LL, &base_us))
+          Fail(ast.pos, "interval arithmetic overflow");
+        out = {};
+        out.value = AddIntervalToTimestamp({base_us, false}, cnt, u, ast.pos);
+        return true;
+      }
     }
   }
   return false;
@@ -738,6 +804,8 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::Week:
     case Op::Quarter:
     case Op::Epoch:
+    case Op::DateAddInterval:
+    case Op::DateDiff:
     case Op::StartsWith:
     case Op::EndsWith:
     case Op::Contains:
@@ -1547,20 +1615,36 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         ConstTimestamp cts;
         if (TryExtractConstTimestamp(st, cols, ast, cts)) return ConstTimestampValue(cts, ast.pos);
         const bool lhs_intv = ast.args[0].kind == ExprKind::Interval;
-        if (lhs_intv && op == "-") Fail(ast.pos, "cannot subtract DATE from INTERVAL");
+        if (lhs_intv && op == "-") Fail(ast.pos, "cannot subtract temporal value from INTERVAL");
         const auto& intv = lhs_intv ? ast.args[0] : ast.args[1];
         const auto& dt_ast = lhs_intv ? ast.args[1] : ast.args[0];
-        auto dt = BindExpr(st, dt_ast, cols, group_env, windows);
+        const std::string unit = NormalizeIntervalUnit(intv.text, intv.pos, "interval");
+        const bool date_only = IsDateOnlyIntervalUnit(unit);
+        auto dt = BindExpr(st, dt_ast, cols, group_env, windows, date_only ? Type::Date32 : Type::TimestampUs());
+        if (dt.is_untyped_null)
+          dt = CoerceTo(st, std::move(dt), date_only ? Type::Date32 : Type::TimestampUs(), ast.pos);
+        if (dt.literal_ast && dt.literal_ast->kind == ExprKind::String)
+          dt = CoerceTo(st, std::move(dt), Type::TimestampUs(), ast.pos);
+        if (!dt.type.is_date() && dt.type.id() != TypeId::Timestamp)
+          Fail(ast.pos, "INTERVAL arithmetic requires DATE or TIMESTAMP operand");
         int64_t cnt = ParseSqlInt64(intv.extra, intv.pos);
         if (op == "-") cnt = NegateIntervalCount(cnt, ast.pos);
-        const auto u = detail::FoldAscii(intv.text);
-        if (dt.type.is_date() && (u == "day" || u == "days" || u == "week" || u == "weeks")) {
-          int64_t days = cnt;
-          if (u[0] == 'w' && __builtin_mul_overflow(cnt, int64_t{7}, &days))
-            Fail(ast.pos, "interval arithmetic overflow");
-          return {dt.expr.DateAddDays(Lit(days)), dt.type, false, nullptr};
+        int64_t checked = 0;
+        if ((unit == "week" && __builtin_mul_overflow(cnt, int64_t{7}, &checked)) ||
+            (unit == "year" && __builtin_mul_overflow(cnt, int64_t{12}, &checked)) ||
+            (unit == "quarter" && __builtin_mul_overflow(cnt, int64_t{3}, &checked))) {
+          Fail(ast.pos, "interval arithmetic overflow");
         }
-        Fail(ast.pos, "runtime INTERVAL arithmetic only supports DAY/WEEK on DATE columns", ErrorCode::NotImplemented);
+        Type out_type = dt.type;
+        if (dt.type.is_date()) {
+          if (!date_only) out_type = Type::TimestampUs();
+        } else if (unit == "millisecond" && dt.type.unit() == TimeUnit::Second) {
+          out_type = Type::Timestamp(TimeUnit::Milli, dt.type.timezone());
+        } else if (unit == "microsecond" &&
+                   (dt.type.unit() == TimeUnit::Second || dt.type.unit() == TimeUnit::Milli)) {
+          out_type = Type::Timestamp(TimeUnit::Micro, dt.type.timezone());
+        }
+        return {dt.expr.DateAddInterval(unit, Lit(cnt)), out_type, false, nullptr};
       }
       // Check folded constant DATE/TIMESTAMP +/- INTERVAL even if nested
       if (op == "+" || op == "-") {
@@ -1651,6 +1735,11 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
                                ? (l.type.precision() + r.type.precision() + 1)
                                : (std::max(l.type.precision() - l.type.scale(), r.type.precision() - r.type.scale()) + scale + 1);
           return {std::move(res), Type::Decimal128(std::min(38, prec), scale), false, nullptr};
+        }
+        if (op == "-" && l.type.id() == TypeId::Timestamp && r.type.id() == TypeId::Timestamp) {
+          Fail(ast.pos,
+               "timestamp subtraction requires an interval type (not yet supported); use date_diff(unit, start, end)",
+               ErrorCode::NotImplemented);
         }
         auto [lu, ru] = UnifyPair(st, std::move(l), std::move(r), ast.pos);
         if (op == "+") {
@@ -2217,12 +2306,32 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }
       if (fn == "datediff" || fn == "date_diff") {
         if (ast.args.size() != 3) Fail(ast.pos, "DATEDIFF requires (unit, start, end)");
-        const auto unit = detail::FoldAscii(RequireConstString(ast.args[0], "DATEDIFF unit"));
-        if (unit != "day" && unit != "days") Fail(ast.pos, "DATEDIFF only supports 'day'", ErrorCode::NotImplemented);
-        auto start = BindExpr(st, ast.args[1], cols, group_env, windows, Type::Date32);
-        auto end = BindExpr(st, ast.args[2], cols, group_env, windows, Type::Date32);
-        auto [eu, su] = UnifyPair(st, std::move(end), std::move(start), ast.pos);
-        return {eu.expr.DateDiffDays(su.expr), Type::Int64, false, nullptr};
+        const std::string unit = NormalizeIntervalUnit(
+            RequireConstString(ast.args[0], "DATEDIFF unit"), ast.args[0].pos, "DATEDIFF");
+        const Type def_t = IsDateOnlyIntervalUnit(unit) ? Type::Date32 : Type::TimestampUs();
+        auto start = BindExpr(st, ast.args[1], cols, group_env, windows, def_t);
+        auto end = BindExpr(st, ast.args[2], cols, group_env, windows, def_t);
+        if (start.is_untyped_null && end.is_untyped_null) {
+          start = CoerceTo(st, std::move(start), def_t, ast.pos);
+          end = CoerceTo(st, std::move(end), def_t, ast.pos);
+        } else if (start.is_untyped_null) {
+          start = CoerceTo(st, std::move(start), end.type, ast.pos);
+        } else if (end.is_untyped_null) {
+          end = CoerceTo(st, std::move(end), start.type, ast.pos);
+        }
+        if (start.literal_ast && start.literal_ast->kind == ExprKind::String) {
+          const Type target = (end.type.is_date() || end.type.id() == TypeId::Timestamp || end.type.is_time())
+                                  ? end.type
+                                  : Type::TimestampUs();
+          start = CoerceTo(st, std::move(start), target, ast.args[1].pos);
+        }
+        if (end.literal_ast && end.literal_ast->kind == ExprKind::String) {
+          const Type target = (start.type.is_date() || start.type.id() == TypeId::Timestamp || start.type.is_time())
+                                  ? start.type
+                                  : Type::TimestampUs();
+          end = CoerceTo(st, std::move(end), target, ast.args[2].pos);
+        }
+        return {end.expr.DateDiff(unit, start.expr), Type::Int64, false, nullptr};
       }
 
       // String functions

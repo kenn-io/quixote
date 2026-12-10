@@ -247,6 +247,125 @@ double ToDouble(Int128 v, Type t) {
   return static_cast<double>(v);
 }
 
+Int128 FloorDiv128(Int128 value, int64_t divisor) {
+  return value / divisor - (value % divisor < 0);
+}
+
+int64_t DaysInMonth(Int128 year, int64_t month) {
+  constexpr int days[]{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  if (month != 2) return days[month - 1];
+  const bool leap = (year % 4 == 0) && ((year % 100 != 0) || (year % 400 == 0));
+  return leap ? 29 : 28;
+}
+
+Int128 DaysFromCivil(Int128 year, int64_t month, int64_t day) {
+  year -= (month <= 2);
+  const Int128 era = (year >= 0 ? year : year - 399) / 400;
+  const Int128 yoe = year - era * 400;
+  const Int128 doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+  const Int128 doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + doe - 719468;
+}
+
+bool AddIntervalValue(int64_t raw, Type src, Type dst, IntervalUnit unit, int64_t count, int64_t& output) {
+  auto store = [&](Int128 value) {
+    if (dst == Type::Date32) {
+      if (value < INT32_MIN || value > INT32_MAX) return false;
+    } else if (value < INT64_MIN || value > INT64_MAX) {
+      return false;
+    }
+    output = static_cast<int64_t>(value);
+    return true;
+  };
+  if (unit == IntervalUnit::Year || unit == IntervalUnit::Quarter || unit == IntervalUnit::Month) {
+    const int64_t tpd = TicksPerDay(src);
+    const int64_t days = FloorQuotient(raw, tpd);
+    int64_t rem = raw % tpd;
+    if (rem < 0) rem += tpd;
+    const auto [year, month, day] = GregorianDate(days);
+    const int64_t mult = unit == IntervalUnit::Year ? 12 : unit == IntervalUnit::Quarter ? 3 : 1;
+    const Int128 total_months = Int128(year) * 12 + (month - 1) + Int128(count) * mult;
+    const Int128 ny = FloorDiv128(total_months, 12);
+    const int64_t nm = static_cast<int64_t>(total_months - ny * 12) + 1;
+    const int64_t clamped = std::min(day, DaysInMonth(ny, nm));
+    const Int128 new_days = DaysFromCivil(ny, nm, clamped);
+    return store(new_days * TicksPerDay(dst) + rem);
+  }
+  const int64_t dst_tpd = TicksPerDay(dst);
+  Int128 base = 0;
+  if (src == Type::Date32) {
+    base = Int128(raw) * dst_tpd;
+  } else if (src == Type::Date64()) {
+    base = dst == Type::Date64() ? Int128(raw) : Int128(raw) * (TicksPerSecond(dst.unit()) / 1000);
+  } else {
+    base = Int128(raw) * (TicksPerSecond(dst.unit()) / TicksPerSecond(src.unit()));
+  }
+  Int128 unit_ticks = 0;
+  if (unit == IntervalUnit::Week) unit_ticks = Int128(7) * dst_tpd;
+  else if (unit == IntervalUnit::Day) unit_ticks = dst_tpd;
+  else {
+    const int64_t dst_tps = TicksPerSecond(dst.unit());
+    switch (unit) {
+      case IntervalUnit::Hour: unit_ticks = Int128(3600) * dst_tps; break;
+      case IntervalUnit::Minute: unit_ticks = Int128(60) * dst_tps; break;
+      case IntervalUnit::Second: unit_ticks = dst_tps; break;
+      case IntervalUnit::Millisecond: unit_ticks = dst_tps / 1000; break;
+      case IntervalUnit::Microsecond: unit_ticks = dst_tps / 1000000; break;
+      default: return false;
+    }
+  }
+  return store(base + Int128(count) * unit_ticks);
+}
+
+Int128 ToDiffUnitTicks(int64_t raw, Type type, IntervalUnit unit) {
+  if (type == Type::Date32) {
+    switch (unit) {
+      case IntervalUnit::Hour: return Int128(raw) * 24;
+      case IntervalUnit::Minute: return Int128(raw) * 1440;
+      case IntervalUnit::Second: return Int128(raw) * 86400;
+      case IntervalUnit::Millisecond: return Int128(raw) * 86400000LL;
+      case IntervalUnit::Microsecond: return Int128(raw) * 86400000000LL;
+      default: return raw;
+    }
+  }
+  const int64_t src_tps = type == Type::Date64() ? 1000 : TicksPerSecond(type.unit());
+  if (unit == IntervalUnit::Hour || unit == IntervalUnit::Minute || unit == IntervalUnit::Second) {
+    const int64_t sec_mult = unit == IntervalUnit::Hour ? 3600 : unit == IntervalUnit::Minute ? 60 : 1;
+    return FloorQuotient(raw, src_tps * sec_mult);
+  }
+  const int64_t dst_tps = unit == IntervalUnit::Millisecond ? 1000 : 1000000;
+  if (src_tps >= dst_tps) return FloorQuotient(raw, src_tps / dst_tps);
+  return Int128(raw) * (dst_tps / src_tps);
+}
+
+bool DiffTemporalValues(int64_t end_raw, Type end_type, int64_t start_raw, Type start_type,
+                        IntervalUnit unit, int64_t& output) {
+  Int128 diff = 0;
+  if (unit <= IntervalUnit::Day) {
+    const int64_t end_days = FloorQuotient(end_raw, TicksPerDay(end_type));
+    const int64_t start_days = FloorQuotient(start_raw, TicksPerDay(start_type));
+    if (unit == IntervalUnit::Day) {
+      diff = Int128(end_days) - Int128(start_days);
+    } else if (unit == IntervalUnit::Week) {
+      diff = (Int128(end_days) - Int128(start_days)) / 7;
+    } else {
+      const auto e = GregorianDate(end_days), s = GregorianDate(start_days);
+      if (unit == IntervalUnit::Year) {
+        diff = Int128(e.year) - Int128(s.year);
+      } else if (unit == IntervalUnit::Quarter) {
+        diff = (Int128(e.year) * 4 + (e.month - 1) / 3) - (Int128(s.year) * 4 + (s.month - 1) / 3);
+      } else {
+        diff = (Int128(e.year) * 12 + (e.month - 1)) - (Int128(s.year) * 12 + (s.month - 1));
+      }
+    }
+  } else {
+    diff = ToDiffUnitTicks(end_raw, end_type, unit) - ToDiffUnitTicks(start_raw, start_type, unit);
+  }
+  if (diff < INT64_MIN || diff > INT64_MAX) return false;
+  output = static_cast<int64_t>(diff);
+  return true;
+}
+
 bool DecimalMath(const BoundExpr& expr, Int128 value, Int128& output) {
   if (expr.op == Op::Abs) {
     if (value < 0 && __builtin_sub_overflow(Int128{0}, value, &value)) return false;
@@ -612,6 +731,16 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           out.values[row] = std::bit_cast<int64_t>(seconds);
           break;
         }
+        case Op::DateAddInterval:
+          failed = !AddIntervalValue(static_cast<int64_t>(ReadLane(left, row)), expr.left->type, expr.type,
+                                     static_cast<IntervalUnit>(expr.value), static_cast<int64_t>(ReadLane(right, row)),
+                                     out.values[row]);
+          break;
+        case Op::DateDiff:
+          failed = !DiffTemporalValues(static_cast<int64_t>(ReadLane(left, row)), expr.left->type,
+                                       static_cast<int64_t>(ReadLane(right, row)), expr.right->type,
+                                       static_cast<IntervalUnit>(expr.value), out.values[row]);
+          break;
         case Op::Abs: case Op::Floor: case Op::Ceil: case Op::Round: case Op::Trunc: {
           const auto value = ReadLane(left, row);
           if (decimal) failed = !DecimalMath(expr, value, out.decimals[row]);

@@ -2932,9 +2932,41 @@ void ExtractAndDateTruncTests() {
   CHECK(IntValues(r, 9) == (std::vector<std::optional<int64_t>>{1, 10, std::nullopt}));
 }
 
+void IntervalsAndDateDiffSqlTests() {
+  auto rt = Runtime::Make({2, 1, 16ULL << 20});
+  Session s(rt, 4ULL << 20);
+  s.Execute("CREATE TABLE dt (id INT, d DATE, ts TIMESTAMP)");
+  s.Execute("INSERT INTO dt VALUES "
+            "(1, DATE '2024-01-31', TIMESTAMP '2024-01-31 12:30:00'), "
+            "(2, DATE '2023-01-31', TIMESTAMP '2023-01-31 23:00:00'), "
+            "(3, NULL, NULL)");
+  auto r = s.Sql("SELECT extract(day FROM d + INTERVAL '1 month'),"
+                 " extract(year FROM d + INTERVAL 1 YEAR),"
+                 " extract(hour FROM ts + INTERVAL 90 MINUTE),"
+                 " extract(day FROM ts + INTERVAL '1 day'),"
+                 " date_diff('month', DATE '2023-01-01', d),"
+                 " date_diff('minute', TIMESTAMP '2024-01-31 12:00:00', ts)"
+                 " FROM dt ORDER BY id").Collect();
+  CHECK(IntValues(r, 0) == (std::vector<std::optional<int64_t>>{29, 28, std::nullopt}));
+  CHECK(IntValues(r, 1) == (std::vector<std::optional<int64_t>>{2025, 2024, std::nullopt}));
+  CHECK(IntValues(r, 2) == (std::vector<std::optional<int64_t>>{14, 0, std::nullopt}));
+  CHECK(IntValues(r, 3) == (std::vector<std::optional<int64_t>>{1, 1, std::nullopt}));
+  CHECK(IntValues(r, 4) == (std::vector<std::optional<int64_t>>{12, 0, std::nullopt}));
+  CHECK(IntValues(r, 5) == (std::vector<std::optional<int64_t>>{30, -524940, std::nullopt}));
+
+  bool threw_not_impl = false;
+  try {
+    (void)s.Sql("SELECT ts - TIMESTAMP '2024-01-01 00:00:00' FROM dt").Collect();
+  } catch (const EngineError& err) {
+    threw_not_impl = err.code() == ErrorCode::NotImplemented;
+  }
+  CHECK(threw_not_impl);
+}
+
 }  // namespace
 
 int main() {
+  IntervalsAndDateDiffSqlTests();
   DeclaredPrimaryKeyTests();
   TemporalCastAndComparisonTests();
   CurrentDateAndTimestampTests();

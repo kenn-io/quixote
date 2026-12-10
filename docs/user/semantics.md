@@ -140,8 +140,17 @@ unrepresentable start raises an overflow error.
 For date columns, `d.date_add_days(n)` accepts signed Int32 or Int64 days
 and preserves the input type and any time within the day.
 A result outside the signed 32-bit day range raises an overflow error.
+`d.date_add_interval(unit, count)` shifts a Date32, Date64 or Timestamp by a
+signed Int32 or Int64 count of `"year"`, `"quarter"`, `"month"`, `"week"`,
+`"day"`, `"hour"`, `"minute"`, `"second"`, `"millisecond"`, or `"microsecond"`.
+Month, quarter, and year shifts clamp the day of month to the last day of the
+target month (for example, Jan 31 plus 1 month is Feb 28 or Feb 29). Adding a
+sub-day unit to a date returns a microsecond Timestamp; adding a finer sub-second
+unit to a coarser Timestamp widens its precision while preserving its timezone.
 `end.date_diff_days(start)` returns the signed number of days from start to
-end as Int64. These date operations propagate nulls.
+end as Int64, and `end.date_diff(unit, start)` counts unit boundary crossings
+(with `"week"` dividing elapsed days by 7 toward zero) across dates, timestamps,
+or compatible times. These date operations propagate nulls and check overflow.
 
 For integer, string, binary, date and timestamp columns, `is_in(values)` returns null for null inputs.
 A missing value returns null if the list contains null, and false otherwise.

@@ -1308,6 +1308,9 @@ class Parser {
     std::string val_text, unit_text;
     if (Peek().kind == TokKind::String) {
       std::string raw = Advance().text;
+      const auto first = raw.find_first_not_of(" \t");
+      if (first == std::string::npos) raw.clear();
+      else raw = raw.substr(first, raw.find_last_not_of(" \t") - first + 1);
       // Check if unit is embedded inside string e.g. '90 days' or '-3 months'
       auto sp = raw.find_first_of(" \t");
       if (sp != std::string::npos) {

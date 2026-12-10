@@ -243,6 +243,22 @@ Expr Expr::DateAddDays(Expr days) const {
 Expr Expr::DateDiffDays(Expr start) const {
   return detail::ExprAccess::Make({detail::Op::DateDiffDays, {}, 0, Type::Int64, node_, start.node_});
 }
+Expr Expr::DateAddInterval(std::string unit, Expr count) const {
+  constexpr std::string_view units[]{"year", "quarter", "month", "week", "day",
+                                     "hour", "minute", "second", "millisecond", "microsecond"};
+  auto it = std::ranges::find(units, unit);
+  if (it == std::end(units)) throw EngineError(ErrorCode::Invalid, "invalid interval unit: " + unit);
+  return detail::ExprAccess::Make(
+      {detail::Op::DateAddInterval, std::move(unit), it - units, Type::Date32, node_, count.node_});
+}
+Expr Expr::DateDiff(std::string unit, Expr start) const {
+  constexpr std::string_view units[]{"year", "quarter", "month", "week", "day",
+                                     "hour", "minute", "second", "millisecond", "microsecond"};
+  auto it = std::ranges::find(units, unit);
+  if (it == std::end(units)) throw EngineError(ErrorCode::Invalid, "invalid date_diff unit: " + unit);
+  return detail::ExprAccess::Make(
+      {detail::Op::DateDiff, std::move(unit), it - units, Type::Int64, node_, start.node_});
+}
 Expr Expr::Length() const {
   return detail::ExprAccess::Make({detail::Op::Length, {}, 0, Type::Int64, node_});
 }
@@ -953,6 +969,33 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         if (!type.is_date() && type.id() != TypeId::Timestamp && !type.is_time())
           throw EngineError(ErrorCode::Type, "epoch requires Date32, Date64, Timestamp or Time");
         break;
+      case Op::DateAddInterval: {
+        name = "date_add_interval";
+        if (!type.is_date() && type.id() != TypeId::Timestamp)
+          throw EngineError(ErrorCode::Type, "date_add_interval requires Date32, Date64 or Timestamp");
+        const auto unit = static_cast<IntervalUnit>(node.value);
+        if (type.is_date()) {
+          result->type = unit > IntervalUnit::Day ? Type::TimestampUs() : type;
+        } else if (unit == IntervalUnit::Millisecond && type.unit() == TimeUnit::Second) {
+          result->type = Type::Timestamp(TimeUnit::Milli, type.timezone());
+        } else if (unit == IntervalUnit::Microsecond &&
+                   (type.unit() == TimeUnit::Second || type.unit() == TimeUnit::Milli)) {
+          result->type = Type::Timestamp(TimeUnit::Micro, type.timezone());
+        } else {
+          result->type = type;
+        }
+        break;
+      }
+      case Op::DateDiff: {
+        name = "date_diff";
+        const auto unit = static_cast<IntervalUnit>(node.value);
+        if (!type.is_date() && type.id() != TypeId::Timestamp && !type.is_time())
+          throw EngineError(ErrorCode::Type, "date_diff requires Date32, Date64, Timestamp or Time");
+        if (type.is_time() && unit < IntervalUnit::Hour)
+          throw EngineError(ErrorCode::Invalid, "invalid time date_diff unit: " + node.name);
+        result->type = Type::Int64;
+        break;
+      }
       case Op::Month: name = "month"; break;
       case Op::Day: name = "day"; break;
       case Op::DateAddDays: result->type = type; name = "date_add_days"; break;
@@ -1013,15 +1056,25 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         throw EngineError(ErrorCode::Invalid, "regexp_extract group must be between 0 and 9");
       result->regex = CompileRegex(node.name, node.right ? std::optional<std::string_view>(node.right->name) : std::nullopt);
     }
-    if (regex || node.op == Op::Replace || node.op == Op::SplitPart) arguments += ", '" + LiteralName(node.name) + "'";
+    if (regex || node.op == Op::Replace || node.op == Op::SplitPart ||
+        node.op == Op::DateAddInterval || node.op == Op::DateDiff)
+      arguments += ", '" + LiteralName(node.name) + "'";
     if (node.op == Op::SplitPart || node.op == Op::RegexpExtract) arguments += ", " + std::to_string(node.value);
     if (node.right) {
       auto right = Bind(*node.right, input, false, extract);
       const auto rhs = right.field.type;
       if (node.op == Op::DateAddDays && rhs != Type::Int32 && rhs != Type::Int64)
         throw EngineError(ErrorCode::Type, "date_add_days requires Int32 or Int64 days");
+      if (node.op == Op::DateAddInterval && rhs != Type::Int32 && rhs != Type::Int64)
+        throw EngineError(ErrorCode::Type, "date_add_interval requires Int32 or Int64 count");
       if (node.op == Op::DateDiffDays && !rhs.is_date())
         throw EngineError(ErrorCode::Type, "date_diff_days requires a date as its start");
+      if (node.op == Op::DateDiff) {
+        const bool lhs_time = type.is_time();
+        const bool rhs_time = rhs.is_time();
+        if (lhs_time != rhs_time || (!rhs_time && !rhs.is_date() && rhs.id() != TypeId::Timestamp))
+          throw EngineError(ErrorCode::Type, "date_diff requires compatible temporal operands");
+      }
       if (node.op == Op::Concat && !rhs.is_text())
         throw EngineError(ErrorCode::Type, "concat requires UTF-8");
       if (node.op == Op::Power && !Numeric(rhs))

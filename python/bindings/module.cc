@@ -754,6 +754,12 @@ void Bind(nb::module_& module) {
     .def("day", &Expr::Day)
     .def("date_add_days", [](const Expr& self, nb::handle days) { return self.DateAddDays(Expression(days)); }, "days"_a)
     .def("date_diff_days", [](const Expr& self, nb::handle start) { return self.DateDiffDays(Expression(start)); }, "start"_a)
+    .def("date_add_interval", [](const Expr& self, std::string unit, nb::handle count) {
+      return self.DateAddInterval(std::move(unit), Expression(count));
+    }, "unit"_a, "count"_a)
+    .def("date_diff", [](const Expr& self, std::string unit, nb::handle start) {
+      return self.DateDiff(std::move(unit), Expression(start));
+    }, "unit"_a, "start"_a)
     .def("struct_field", &Expr::StructField, "name"_a)
     .def("map_keys", &Expr::MapKeys)
     .def("map_values", &Expr::MapValues)

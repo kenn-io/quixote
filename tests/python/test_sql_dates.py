@@ -755,3 +755,200 @@ def test_extract_parts_and_date_trunc_units_match_duckdb():
              [0, 1, 2, 3, 4, None]),
         ]:
             assert pa.table(session.sql(gb_sql).collect())[0].to_pylist() == want_vals, gb_sql
+
+
+def test_runtime_intervals_and_date_diff_match_duckdb():
+    import datetime
+    import duckdb
+
+    table = pa.table({
+        "id": pa.array([1, 2, 3, 4, 5, 6, 7], pa.int32()),
+        "d": pa.array([
+            datetime.date(2024, 1, 31),   # leap-year Jan 31 -> Feb 29
+            datetime.date(2023, 1, 31),   # non-leap Jan 31 -> Feb 28
+            datetime.date(2024, 2, 29),   # leap day + 1 year -> 2025-02-28
+            datetime.date(2024, 3, 31),   # Mar 31 - 1 month -> Feb 29
+            datetime.date(1969, 12, 31),  # pre-epoch
+            datetime.date(1970, 1, 1),    # epoch
+            None,
+        ], pa.date32()),
+        "d2": pa.array([
+            datetime.date(2024, 2, 1),
+            datetime.date(2024, 2, 7),
+            datetime.date(2025, 2, 28),
+            datetime.date(2024, 3, 24),
+            datetime.date(1970, 1, 7),
+            datetime.date(1969, 12, 25),
+            None,
+        ], pa.date32()),
+        "ts": pa.array([
+            datetime.datetime(2024, 1, 31, 12, 30, 45, 123456),
+            datetime.datetime(2023, 1, 31, 23, 15, 0, 500000),
+            datetime.datetime(2024, 2, 29, 0, 0, 0, 999999),
+            datetime.datetime(2024, 3, 31, 10, 0, 0, 0),
+            datetime.datetime(1969, 12, 31, 23, 59, 59, 500000),
+            datetime.datetime(1970, 1, 1, 0, 0, 0, 500000),
+            None,
+        ], pa.timestamp("us")),
+        "ts2": pa.array([
+            datetime.datetime(2024, 2, 1, 0, 0, 0, 0),
+            datetime.datetime(2024, 2, 7, 1, 45, 30, 750000),
+            datetime.datetime(2024, 2, 28, 23, 59, 59, 0),
+            datetime.datetime(2024, 4, 1, 10, 0, 0, 0),
+            datetime.datetime(1970, 1, 1, 0, 0, 0, 500000),
+            datetime.datetime(1969, 12, 31, 23, 59, 59, 500000),
+            None,
+        ], pa.timestamp("us")),
+        "ts_tz": pa.array([
+            datetime.datetime(2024, 1, 31, 12, 30, 0, tzinfo=datetime.timezone.utc),
+            datetime.datetime(1969, 12, 31, 23, 0, 0, tzinfo=datetime.timezone.utc),
+            None, None, None, None, None,
+        ], pa.timestamp("us", tz="UTC")),
+        "tm1": pa.array([0, 3600000000, 86399999999, None, None, None, None], pa.time64("us")),
+        "tm2": pa.array([5400500000, 1800000000, 0, None, None, None, None], pa.time64("us")),
+    })
+    exact_queries = [
+        # Timestamp +/- INTERVAL (exact schema + values match DuckDB)
+        "SELECT ts + INTERVAL '1 month' AS a, ts - INTERVAL '1 month' AS b,"
+        " ts + INTERVAL 1 YEAR AS c, ts + INTERVAL '1 quarter' AS d,"
+        " ts + INTERVAL 90 MINUTE AS e, ts - INTERVAL '90 minutes' AS f,"
+        " ts + INTERVAL '1 day' AS g, ts + INTERVAL '2 weeks' AS h,"
+        " ts + INTERVAL '500 millisecond' AS ms, ts + INTERVAL '250 microsecond' AS us,"
+        " INTERVAL '1 month' + ts AS comm_m, INTERVAL 90 MINUTE + ts AS comm_min"
+        " FROM t ORDER BY id",
+        "SELECT ts_tz + INTERVAL '1 month' AS m, ts_tz + INTERVAL 90 MINUTE AS mn FROM t ORDER BY id",
+        # DATE +/- sub-day INTERVAL promotes to TIMESTAMP(us) (matches DuckDB)
+        "SELECT d + INTERVAL 90 MINUTE AS a, d - INTERVAL '30 seconds' AS b,"
+        " INTERVAL '2 hours' + d AS c, DATE '2024-01-31' + INTERVAL 90 MINUTE AS k FROM t ORDER BY id",
+        # date_diff / datediff across all 10 units on DATE, TIMESTAMP, mixed, TIMESTAMPTZ, TIME
+        "SELECT date_diff('year', d, d2) AS y, date_diff('quarter', d, d2) AS q,"
+        " date_diff('month', d, d2) AS m, date_diff('week', d, d2) AS w,"
+        " date_diff('day', d, d2) AS dy, date_diff('hour', d, d2) AS h,"
+        " date_diff('minute', d, d2) AS mn, date_diff('second', d, d2) AS s,"
+        " date_diff('millisecond', d, d2) AS ms, date_diff('microsecond', d, d2) AS us FROM t ORDER BY id",
+        "SELECT datediff('years', ts, ts2) AS y, datediff('quarters', ts, ts2) AS q,"
+        " datediff('months', ts, ts2) AS m, datediff('weeks', ts, ts2) AS w,"
+        " datediff('days', ts, ts2) AS dy, datediff('hours', ts, ts2) AS h,"
+        " datediff('minutes', ts, ts2) AS mn, datediff('seconds', ts, ts2) AS s,"
+        " datediff('milliseconds', ts, ts2) AS ms, datediff('microseconds', ts, ts2) AS us FROM t ORDER BY id",
+        "SELECT date_diff('day', d, ts2) AS dd, date_diff('hour', d, ts2) AS dh,"
+        " date_diff('month', ts, d2) AS dm, date_diff('microsecond', d, ts2) AS dus FROM t ORDER BY id",
+        "SELECT date_diff('hour', tm1, tm2) AS h, date_diff('minute', tm1, tm2) AS m,"
+        " date_diff('second', tm1, tm2) AS s, date_diff('millisecond', tm1, tm2) AS ms,"
+        " date_diff('microsecond', tm1, tm2) AS us FROM t ORDER BY id",
+        "SELECT date_diff('month', ts_tz, TIMESTAMP WITH TIME ZONE '2024-06-01 00:00:00+00') AS m FROM t ORDER BY id",
+        # Constant intervals with whitespace and quarters
+        "SELECT TIMESTAMP '2024-01-31 12:00:00' + INTERVAL ' 1 month ' AS a,"
+        " TIMESTAMP '2024-01-31 12:00:00' + INTERVAL '1 quarter' AS b,"
+        " TIMESTAMP '2024-01-31 12:00:00' + INTERVAL '500 milliseconds' AS c,"
+        " TIMESTAMP '2024-01-31 12:00:00' + INTERVAL '250 microseconds' AS d",
+    ]
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        db.execute("SET TimeZone = 'UTC'")
+        db.register("t", table)
+        session.register("t", table)
+        for sql in exact_queries:
+            got, want = pa.table(session.sql(sql).collect()), db.sql(sql).to_arrow_table()
+            assert got.schema.types == want.schema.types, sql
+            assert got.to_pylist() == want.to_pylist(), sql
+
+        # DATE +/- (day|week|month|quarter|year) INTERVAL preserves DATE type (DuckDB returns TIMESTAMP).
+        date_sql = (
+            "SELECT d + INTERVAL '1 month' AS m1, d - INTERVAL '1 month' AS mm1,"
+            " d + INTERVAL 1 YEAR AS y1, d + INTERVAL '1 quarter' AS q1,"
+            " d + INTERVAL '1 week' AS w1, INTERVAL ' 1 month ' + d AS cm,"
+            " DATE '2024-01-31' + INTERVAL '1 month' AS km,"
+            " DATE '2024-01-31' + INTERVAL '1 quarter' AS kq FROM t ORDER BY id"
+        )
+        got_d = pa.table(session.sql(date_sql).collect())
+        want_d = db.sql(date_sql).to_arrow_table()
+        assert got_d.schema.types == [pa.date32()] * 8
+        for name in got_d.column_names:
+            assert got_d[name].to_pylist() == [None if x is None else x.date() for x in want_d[name].to_pylist()], name
+
+        # Precision widening on coarser Timestamp units, plus nanosecond preservation on month shifts.
+        session.register("units", pa.table({
+            "ts_s": pa.array([0, 1706659200, None], pa.timestamp("s")),
+            "ts_ms": pa.array([0, 1706659200500, None], pa.timestamp("ms")),
+            "ts_ns": pa.array([1706659200_000_000_123, -1, None], pa.timestamp("ns")),
+            "d64": pa.array([19753 * 86400000, None, -86400000], pa.date64()),
+        }))
+        u_out = pa.table(session.sql(
+            "SELECT ts_s + INTERVAL '500 millisecond' AS s_ms,"
+            " ts_s + INTERVAL '250 microsecond' AS s_us,"
+            " ts_ms + INTERVAL '250 microsecond' AS ms_us,"
+            " ts_ns + INTERVAL '1 month' AS ns_m,"
+            " d64 + INTERVAL '1 month' AS d64_m,"
+            " date_diff('millisecond', ts_s, ts_ms) AS d_sms FROM units"
+        ).collect())
+        assert u_out["s_ms"].type == pa.timestamp("ms")
+        assert u_out["s_ms"].cast(pa.int64()).to_pylist() == [500, 1706659200500, None]
+        assert u_out["s_us"].type == pa.timestamp("us")
+        assert u_out["s_us"].cast(pa.int64()).to_pylist() == [250, 1706659200000250, None]
+        assert u_out["ms_us"].type == pa.timestamp("us")
+        assert u_out["ms_us"].cast(pa.int64()).to_pylist() == [250, 1706659200500250, None]
+        assert u_out["ns_m"].type == pa.timestamp("ns")
+        assert u_out["ns_m"].cast(pa.int64()).to_pylist()[0] == 1709164800_000_000_123  # 2024-02-29 + 123 ns
+        assert u_out["d64_m"].type == pa.date64()
+        assert u_out["d64_m"].cast(pa.int64()).to_pylist() == [19782 * 86400000, None, 30 * 86400000]
+        assert u_out["d_sms"].to_pylist() == [0, 500, None]
+
+        # Empty input preserves types.
+        session.register("empty_t", table.slice(0, 0))
+        empty_out = pa.table(session.sql(
+            "SELECT d + INTERVAL '1 month' AS dm, d + INTERVAL 90 MINUTE AS dmin,"
+            " ts + INTERVAL '1 day' AS td, date_diff('month', d, d2) AS diff FROM empty_t"
+        ).collect())
+        assert empty_out.num_rows == 0
+        assert empty_out.schema.types == [pa.date32(), pa.timestamp("us"), pa.timestamp("us"), pa.int64()]
+
+        # Overflow checks and CASE deferral on runtime intervals and date_diff.
+        session.register("extreme", pa.table({
+            "flag": pa.array([0, 1], pa.int32()),
+            "d": pa.array([2**31 - 1, 0], pa.int32()).cast(pa.date32()),
+            "ts_min": pa.array([-(2**63), 0], pa.int64()).cast(pa.timestamp("ns")),
+        }))
+        with pytest.raises(ValueError, match="overflow"):
+            session.sql("SELECT d + INTERVAL '1 month' FROM extreme").collect()
+        with pytest.raises(ValueError, match="overflow"):
+            session.sql("SELECT ts_min - INTERVAL '1 month' FROM extreme").collect()
+        deferred = pa.table(session.sql(
+            "SELECT CASE WHEN flag = 1 THEN d + INTERVAL '1 month' ELSE DATE '2024-01-01' END AS dm,"
+            " CASE WHEN flag = 1 THEN ts_min + INTERVAL '0 month' ELSE TIMESTAMP '1970-01-01 00:00:00' END AS tn"
+            " FROM extreme ORDER BY flag"
+        ).collect())
+        assert deferred["dm"].to_pylist() == [datetime.date(2024, 1, 1), datetime.date(1970, 2, 1)]
+        assert deferred["tn"].to_pylist() == [datetime.datetime(1970, 1, 1), datetime.datetime(1970, 1, 1)]
+
+        # ts - ts raises NotImplementedError cleanly (no INTERVAL column type yet).
+        with pytest.raises(NotImplementedError, match="date_diff"):
+            session.sql("SELECT ts2 - ts FROM t").collect()
+        with pytest.raises(NotImplementedError, match="date_diff"):
+            session.sql("SELECT ts - TIMESTAMP '2024-01-01 00:00:00' FROM t").collect()
+
+        # Invalid units and types fail cleanly.
+        with pytest.raises(ValueError):
+            session.sql("SELECT date_diff('bogus', d, d2) FROM t").collect()
+        with pytest.raises(ValueError):
+            session.sql("SELECT date_diff('day', tm1, tm2) FROM t").collect()
+        with pytest.raises(ValueError):
+            session.sql("SELECT INTERVAL '1 month' - d FROM t").collect()
+
+        # Python expression API.
+        q = session.from_arrow(table.slice(0, 4))
+        py_out = pa.table(q.select(
+            qe.col("d").date_add_interval("month", 1).alias("m1"),
+            qe.col("d").date_add_interval("minute", 90).alias("dmin"),
+            qe.col("ts").date_add_interval("minute", 90).alias("tmin"),
+            qe.col("d2").date_diff("month", qe.col("d")).alias("dm"),
+            qe.col("ts2").date_diff("minute", qe.col("ts")).alias("dmin2"),
+        ).collect())
+        assert py_out["m1"].to_pylist() == [
+            datetime.date(2024, 2, 29), datetime.date(2023, 2, 28),
+            datetime.date(2024, 3, 29), datetime.date(2024, 4, 30),
+        ]
+        assert py_out["dmin"].type == pa.timestamp("us")
+        assert py_out["dmin"].to_pylist()[0] == datetime.datetime(2024, 1, 31, 1, 30)
+        assert py_out["tmin"].to_pylist()[0] == datetime.datetime(2024, 1, 31, 14, 0, 45, 123456)
+        assert py_out["dm"].to_pylist() == [1, 13, 12, 0]
+        assert py_out["dmin2"].to_pylist() == [690, 534390, -1, 1440]

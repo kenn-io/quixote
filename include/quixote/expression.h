@@ -79,6 +79,8 @@ class QUIXOTE_EXPORT Expr {
   Expr Day() const;
   Expr DateAddDays(Expr days) const;
   Expr DateDiffDays(Expr start) const;
+  Expr DateAddInterval(std::string unit, Expr count) const;
+  Expr DateDiff(std::string unit, Expr start) const;
   Expr StructField(std::string name) const;
   Expr MapKeys() const;
   Expr MapValues() const;

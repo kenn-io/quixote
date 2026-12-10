@@ -96,6 +96,8 @@ enum class Op {
   Week,
   Quarter,
   Epoch,
+  DateAddInterval,
+  DateDiff,
   ParseFloat32,
   FormatFloat32,
   ParseInteger,
@@ -154,6 +156,8 @@ inline bool CanFailOnARow(Op op) {
     case Op::ParseTemporal:
     case Op::DateAddDays:
     case Op::DateTrunc:
+    case Op::DateAddInterval:
+    case Op::DateDiff:
     case Op::Abs:
     case Op::RegexpReplace:
     case Op::LPad:
@@ -165,6 +169,7 @@ inline bool CanFailOnARow(Op op) {
   }
 }
 enum class DateUnit { Year, Quarter, Month, Week, Day, Hour, Minute, Second };
+enum class IntervalUnit { Year, Quarter, Month, Week, Day, Hour, Minute, Second, Millisecond, Microsecond };
 struct InList {
   std::optional<Type> element_type;
   std::vector<Int128> integers;
