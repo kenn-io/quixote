@@ -371,4 +371,74 @@ int64_t StrposString(std::string_view text, std::string_view needle) {
     chars += (static_cast<unsigned char>(text[i]) & 0xc0) != 0x80;
   return chars;
 }
+
+void InitCapString(std::string_view text, char* dst) {
+  bool in_word = false;
+  for (size_t pos = 0; pos < text.size();) {
+    const auto c = static_cast<unsigned char>(text[pos]);
+    if (c < 128) {
+      const bool lower = c >= 'a' && c <= 'z';
+      const bool upper = c >= 'A' && c <= 'Z';
+      const bool digit = c >= '0' && c <= '9';
+      if (lower || upper || digit) {
+        if (!in_word) {
+          dst[pos] = lower ? static_cast<char>(c - ('a' - 'A')) : static_cast<char>(c);
+        } else {
+          dst[pos] = upper ? static_cast<char>(c + ('a' - 'A')) : static_cast<char>(c);
+        }
+        in_word = true;
+      } else {
+        dst[pos] = static_cast<char>(c);
+        in_word = false;
+      }
+      ++pos;
+    } else {
+      const size_t next = NextCharacter(text, pos);
+      const auto ch = text.substr(pos, next - pos);
+      std::memcpy(dst + pos, ch.data(), ch.size());
+      in_word = !IsSpaceSeparator(ch);
+      pos = next;
+    }
+  }
+}
+
+int32_t AsciiCodePoint(std::string_view text) {
+  if (text.empty()) return 0;
+  const auto c = static_cast<unsigned char>(text[0]);
+  if (c < 128) return c;
+  const unsigned n = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : 2;
+  if (c < 0xc2 || c > 0xf4 || n > text.size()) return c;
+  int32_t value = c & (0x7f >> n);
+  for (unsigned i = 1; i < n; ++i) {
+    const auto byte = static_cast<unsigned char>(text[i]);
+    if ((byte & 0xc0) != 0x80) return c;
+    value = (value << 6) | (byte & 63);
+  }
+  if ((n == 3 && value < 0x800) || (n == 4 && value < 0x10000) ||
+      (value >= 0xd800 && value <= 0xdfff) || value >= 0x110000) return c;
+  return value;
+}
+
+size_t EncodeUtf8(uint32_t cp, char out[4]) {
+  if (cp < 0x80) {
+    out[0] = static_cast<char>(cp);
+    return 1;
+  }
+  if (cp < 0x800) {
+    out[0] = static_cast<char>(0xc0 | (cp >> 6));
+    out[1] = static_cast<char>(0x80 | (cp & 0x3f));
+    return 2;
+  }
+  if (cp < 0x10000) {
+    out[0] = static_cast<char>(0xe0 | (cp >> 12));
+    out[1] = static_cast<char>(0x80 | ((cp >> 6) & 0x3f));
+    out[2] = static_cast<char>(0x80 | (cp & 0x3f));
+    return 3;
+  }
+  out[0] = static_cast<char>(0xf0 | (cp >> 18));
+  out[1] = static_cast<char>(0x80 | ((cp >> 12) & 0x3f));
+  out[2] = static_cast<char>(0x80 | ((cp >> 6) & 0x3f));
+  out[3] = static_cast<char>(0x80 | (cp & 0x3f));
+  return 4;
+}
 }

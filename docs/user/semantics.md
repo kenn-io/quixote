@@ -213,7 +213,16 @@ and patterns exceeding its size or nesting limits.
 `s.length()` counts Unicode code points, including combining marks.
 `s.byte_length()` counts UTF-8 bytes. Both return Int64.
 `lower()` and `upper()` change ASCII letters only. For example, uppercasing
-`"café"` gives `"CAFé"`. `trim()`, `ltrim()` and `rtrim()` remove Unicode
+`"café"` gives `"CAFé"`. `initcap()` capitalizes the first ASCII letter of each
+word (sequences of ASCII letters/digits and non-ASCII non-space characters) and
+lowercases subsequent ASCII letters. `ascii()` returns the Unicode code point
+of the first character as Int32, or `0` for `""`. `chr()` turns an integer
+Unicode code point (`0` through `0x10FFFF`, excluding UTF-16 surrogates) into a
+one-character Utf8 string. `translate(from_chars, to_chars)` replaces each code
+point in `from_chars` with the matching code point in `to_chars` (the first
+occurrence in `from_chars` wins, and unmapped characters beyond `to_chars` are
+removed; `LargeUtf8` widens if either the input or `to_chars` is `LargeUtf8`).
+`trim()`, `ltrim()` and `rtrim()` remove Unicode
 space separators (category Zs) from both ends, the start or the end,
 respectively. Tabs and line breaks are preserved. `s.concat(t)` joins two
 strings and returns null if either input is null. All unary string operations

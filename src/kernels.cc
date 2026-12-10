@@ -135,6 +135,7 @@ std::string FailureMessage(const BoundExpr& expr) {
   if (expr.op == Op::LPad || expr.op == Op::RPad)
     return "insufficient padding or string expression overflow";
   if (expr.op == Op::LikeExpr) return "LIKE pattern ends with incomplete ESCAPE sequence";
+  if (expr.op == Op::Chr) return "invalid Unicode code point in chr";
   if (expr.type.has_byte_offsets()) return "string expression overflow";
   return "expression overflow";
 }

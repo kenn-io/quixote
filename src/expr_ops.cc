@@ -1041,6 +1041,123 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           failed = !valid_pattern;
           break;
         }
+        case Op::InitCap: {
+          const auto text = text_at(row);
+          if (text.empty()) {
+            out.strings[row] = {};
+          } else {
+            char* dst = out.built.Allocate(text.size());
+            InitCapString(text, dst);
+            out.strings[row] = {dst, text.size()};
+          }
+          break;
+        }
+        case Op::Ascii: out.values[row] = AsciiCodePoint(text_at(row)); break;
+        case Op::Chr: {
+          const auto cp = ReadLane(left, row);
+          if (cp < 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+            failed = true;
+            break;
+          }
+          char buf[4];
+          const size_t n = EncodeUtf8(static_cast<uint32_t>(cp), buf);
+          out.strings[row] = out.built.Copy({buf, n});
+          break;
+        }
+        case Op::Translate: {
+          const auto text = text_at(row);
+          const auto from = *ReadString(right, row);
+          const auto to = *ReadString(other, row);
+          if (text.empty()) {
+            out.strings[row] = {};
+            break;
+          }
+          if (from.empty()) {
+            // OwnsStringBytes is true, so copy into out.built rather than borrowing left.
+            out.strings[row] = out.built.Copy(text);
+            break;
+          }
+          auto next_char = [](std::string_view s, size_t p) {
+            ++p;
+            while (p < s.size() && (static_cast<unsigned char>(s[p]) & 0xc0) == 0x80) ++p;
+            return p;
+          };
+          auto& value = out.building;
+          value.clear();
+          auto append = [&](std::string_view piece) -> bool {
+            if (piece.size() > max_bytes - value.size()) {
+              failed = true;
+              return false;
+            }
+            value.append(piece);
+            return true;
+          };
+          bool from_ascii = true;
+          for (unsigned char c : from) {
+            if (c >= 128) { from_ascii = false; break; }
+          }
+          if (from_ascii) {
+            constexpr size_t kUnmapped = std::numeric_limits<size_t>::max();
+            constexpr size_t kDelete = kUnmapped - 1;
+            std::array<size_t, 128> map_off;
+            std::array<size_t, 128> map_len{};
+            map_off.fill(kUnmapped);
+            size_t to_pos = 0;
+            for (size_t i = 0; i < from.size(); ++i) {
+              const auto key = static_cast<unsigned char>(from[i]);
+              size_t to_next = to_pos;
+              if (to_pos < to.size()) to_next = next_char(to, to_pos);
+              if (map_off[key] == kUnmapped) {
+                if (to_pos < to.size()) {
+                  map_off[key] = to_pos;
+                  map_len[key] = to_next - to_pos;
+                } else {
+                  map_off[key] = kDelete;
+                }
+              }
+              to_pos = to_next;
+            }
+            for (size_t p = 0; p < text.size();) {
+              const auto c = static_cast<unsigned char>(text[p]);
+              if (c < 128) {
+                const size_t off = map_off[c];
+                if (off == kUnmapped) {
+                  if (!append(text.substr(p, 1))) break;
+                } else if (off != kDelete) {
+                  if (!append(to.substr(off, map_len[c]))) break;
+                }
+                ++p;
+              } else {
+                const size_t next = next_char(text, p);
+                if (!append(text.substr(p, next - p))) break;
+                p = next;
+              }
+            }
+          } else {
+            for (size_t p = 0; p < text.size();) {
+              const size_t next = next_char(text, p);
+              const auto ch = text.substr(p, next - p);
+              size_t fp = 0, tp = 0;
+              bool matched = false;
+              while (fp < from.size()) {
+                const size_t fn = next_char(from, fp);
+                const size_t tn = tp < to.size() ? next_char(to, tp) : tp;
+                if (from.substr(fp, fn - fp) == ch) {
+                  matched = true;
+                  if (tp < to.size() && !append(to.substr(tp, tn - tp))) break;
+                  break;
+                }
+                fp = fn;
+                tp = tn;
+              }
+              if (failed) break;
+              if (!matched && !append(ch)) break;
+              p = next;
+            }
+          }
+          if (!failed) out.strings[row] = out.built.Copy(value);
+          break;
+        }
         default: throw EngineError(ErrorCode::Internal, "unexpected scalar operation");
       }
     }

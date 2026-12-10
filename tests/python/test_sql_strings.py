@@ -258,3 +258,83 @@ def test_dynamic_like_bound_parameters():
             assert cur.fetchall() == [(True, True, True)]
             cur.execute("SELECT 'abc' LIKE ? AS a", parameters=(None,))
             assert cur.fetchall() == [(None,)]
+
+
+def test_initcap_ascii_chr_translate_matches_duckdb():
+    import duckdb
+    table = pa.table({
+        "s": pa.array(["hello", "café🎉", "日本語", "", None, "aaa", "🎉"], pa.string()),
+        "cp": pa.array([65, 97, 233, 127881, None, 0, 1114111], pa.int32()),
+        "f": pa.array(["el", "é🎉", "本", "a", "x", "a", None], pa.string()),
+        "t": pa.array(["ip", "e!", "", "b", "y", "🎉", "z"], pa.string()),
+    })
+    empty = pa.table({"s": pa.array([], pa.string()), "cp": pa.array([], pa.int32())})
+    queries = [
+        "SELECT ascii(s) AS a FROM t",
+        "SELECT ascii('A') AS a, ascii('abc') AS b, ascii('') AS c, ascii('é') AS d, ascii('🎉') AS e, ascii(NULL) AS f",
+        "SELECT chr(cp) AS a FROM t",
+        "SELECT chr(65) AS a, chr(233) AS b, chr(127881) AS c, chr(0) AS d, chr(1114111) AS e, chr(NULL) AS f",
+        "SELECT chr(0) = '' AS eq, length(chr(0)) AS l",
+        "SELECT translate(s, 'el', 'ip') AS a, translate(s, 'el', 'i') AS b, translate(s, 'ell', '123') AS c FROM t",
+        "SELECT translate(s, '', 'abc') AS a, translate(s, 'el', '') AS b FROM t",
+        "SELECT translate(s, f, t) AS a FROM t",
+        "SELECT translate('café🎉', 'é🎉', 'e!') AS a, translate('café🎉', 'é🎉', 'e') AS b, translate('a', 'a', '🎉') AS c",
+        "SELECT translate(NULL, 'a', 'b') AS a, translate('a', NULL, 'b') AS b, translate('a', 'b', NULL) AS c",
+        "SELECT ascii(s) AS a, chr(cp) AS c, translate(s, 'a', 'b') AS tr FROM e",
+    ]
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        db.register("t", table)
+        session.register("t", table)
+        db.register("e", empty)
+        session.register("e", empty)
+        for sql in queries:
+            got, want = pa.table(session.sql(sql).collect()), db.sql(sql).to_arrow_table()
+            assert got.schema.types == want.schema.types, sql
+            assert got.to_pylist() == want.to_pylist(), sql
+        # chr() accepts any integer width in Quixote (DuckDB restricts to INT32).
+        assert rows(session, "SELECT chr(65::BIGINT) AS a, chr(97::TINYINT) AS b, chr(66::UINT64) AS c") == [
+            {"a": "A", "b": "a", "c": "B"}]
+        # initcap() follows PostgreSQL word boundaries with Quixote's ASCII case rule (absent in DuckDB 2.0.1).
+        assert rows(session,
+                    "SELECT initcap('hello world') AS a, initcap('hELLO wORLD') AS b, "
+                    "initcap('foo-bar_baz 123abc') AS c, initcap('café naïve') AS d, "
+                    "initcap('hello''s world') AS e, initcap('') AS f, initcap(NULL) AS g, "
+                    "initcap('café\u00a0world') AS h") == [{
+            "a": "Hello World", "b": "Hello World", "c": "Foo-Bar_Baz 123abc", "d": "Café Naïve",
+            "e": "Hello'S World", "f": "", "g": None, "h": "Café\u00a0World"}]
+        # Deferred error masking in CASE and NULL masking on 3rd operand of translate.
+        assert rows(session, "SELECT CASE WHEN FALSE THEN chr(-1) ELSE 'ok' END AS a, "
+                             "translate(NULL, 'a', chr(-1)) AS b, translate('a', NULL, chr(-1)) AS c") == [
+            {"a": "ok", "b": None, "c": None}]
+        with pytest.raises(ValueError, match="code point"):
+            session.sql("SELECT translate('a', 'a', chr(-1))").collect()
+        for bad_cp in [-1, 55296, 57343, 1114112, 9223372036854775807]:
+            with pytest.raises(ValueError, match="code point"):
+                session.sql(f"SELECT chr({bad_cp}::BIGINT)").collect()
+        session.register("min_i64", pa.table({"x": pa.array([-9223372036854775808], pa.int64())}))
+        with pytest.raises(ValueError, match="code point"):
+            session.sql("SELECT chr(x) FROM min_i64").collect()
+        for type_err in [
+            "SELECT initcap(123)",
+            "SELECT ascii(123)",
+            "SELECT chr(65.5)",
+            "SELECT chr('65')",
+            "SELECT translate(123, '1', '2')",
+            "SELECT translate('abc', 1, '2')",
+            "SELECT translate('abc', 'a', 2)",
+        ]:
+            with pytest.raises(TypeError):
+                session.sql(type_err).collect()
+
+
+def test_initcap_ascii_chr_translate_bound_parameters():
+    adbc_dbapi = pytest.importorskip("adbc_driver_manager.dbapi")
+    import quixote.adbc as qadbc
+
+    with adbc_dbapi.connect(driver=str(qadbc.driver_path()), entrypoint="AdbcDriverInit") as conn:
+        with conn.cursor() as cur:
+            schema = cur.adbc_prepare("SELECT initcap(?) AS a, ascii(?) AS b, chr(?) AS c, translate(?, ?, ?) AS d")
+            assert [f.type for f in schema] == [pa.string(), pa.string(), pa.int32(), pa.string(), pa.string(), pa.string()]
+            cur.execute("SELECT initcap(?) AS a, ascii(?) AS b, chr(?) AS c, translate(?, ?, ?) AS d",
+                        parameters=("hi there", "é", 127881, "café", "é", "e"))
+            assert cur.fetchall() == [("Hi There", 233, "🎉", "cafe")]

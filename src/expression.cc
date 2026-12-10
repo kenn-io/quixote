@@ -416,6 +416,20 @@ Expr Expr::Reverse() const {
 Expr Expr::Strpos(Expr needle) const {
   return detail::ExprAccess::Make({detail::Op::Strpos, {}, 0, Type::Int64, node_, needle.node_});
 }
+Expr Expr::InitCap() const {
+  return detail::ExprAccess::Make({detail::Op::InitCap, {}, 0, Type::Utf8, node_});
+}
+Expr Expr::Ascii() const {
+  return detail::ExprAccess::Make({detail::Op::Ascii, {}, 0, Type::Int32, node_});
+}
+Expr Expr::Chr() const {
+  return detail::ExprAccess::Make({detail::Op::Chr, {}, 0, Type::Utf8, node_});
+}
+Expr Expr::Translate(Expr from, Expr to) const {
+  detail::ExprNode node{detail::Op::Translate, {}, 0, Type::Utf8, node_, from.node_};
+  node.otherwise = to.node_;
+  return detail::ExprAccess::Make(std::move(node));
+}
 Expr Expr::Sum() const { return detail::ExprAccess::Make({detail::Op::Sum, {}, 0, Type::Int64, node_}); }
 Expr Expr::Count() const { return detail::ExprAccess::Make({detail::Op::Count, {}, 0, Type::Int64, node_}); }
 Expr Expr::CountDistinct() const {
@@ -1081,6 +1095,13 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       case Op::Reverse: name = "reverse"; break;
       case Op::Strpos: name = "strpos"; break;
       case Op::LikeExpr: name = node.value ? "ilike" : "like"; break;
+      case Op::InitCap: name = "initcap"; break;
+      case Op::Ascii: name = "ascii"; break;
+      case Op::Translate: name = "translate"; break;
+      case Op::Chr:
+        name = "chr";
+        if (!type.integer_bits()) throw EngineError(ErrorCode::Type, "chr requires an integer");
+        break;
       default: throw EngineError(ErrorCode::Internal, "unknown scalar operation");
     }
     if (result->type == Type::Utf8 && type.is_text()) result->type = type;
@@ -1130,6 +1151,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         throw EngineError(ErrorCode::Type, "strpos requires UTF-8 needle");
       if (node.op == Op::LikeExpr && !rhs.is_text())
         throw EngineError(ErrorCode::Type, name + " requires UTF-8 pattern");
+      if (node.op == Op::Translate && !rhs.is_text())
+        throw EngineError(ErrorCode::Type, "translate requires UTF-8");
       result->right = right.expr;
       result->nullable |= right.field.nullable;
       arguments += ", " + right.field.name;
@@ -1148,7 +1171,10 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       auto other = Bind(*node.otherwise, input, false, extract);
       if ((node.op == Op::LPad || node.op == Op::RPad) && !other.field.type.is_text())
         throw EngineError(ErrorCode::Type, name + " requires UTF-8 padding");
-      if ((node.op == Op::LPad || node.op == Op::RPad) && other.field.type.offset_width() == 8)
+      if (node.op == Op::Translate && !other.field.type.is_text())
+        throw EngineError(ErrorCode::Type, "translate requires UTF-8");
+      if ((node.op == Op::LPad || node.op == Op::RPad || node.op == Op::Translate) &&
+          other.field.type.offset_width() == 8)
         result->type = other.field.type;
       result->otherwise = other.expr;
       result->nullable |= other.field.nullable;

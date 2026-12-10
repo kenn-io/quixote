@@ -118,6 +118,10 @@ class QUIXOTE_EXPORT Expr {
   Expr Repeat(Expr count) const;
   Expr Reverse() const;
   Expr Strpos(Expr needle) const;
+  Expr InitCap() const;
+  Expr Ascii() const;
+  Expr Chr() const;
+  Expr Translate(Expr from, Expr to) const;
   Expr Sum() const;
   Expr Count() const;
   Expr CountDistinct() const;

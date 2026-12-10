@@ -2569,6 +2569,17 @@ int main() {
       try { (void)q.Select({LitUtf8("a").Like(LitUtf8("a!"), "!")}).Collect(); }
       catch (const EngineError& e) { bad_escape = e.code() == ErrorCode::Invalid; }
       CHECK(bad_escape);
+      CHECK(Values(q.Select({LitUtf8("hello-world café").InitCap().Equal(LitUtf8("Hello-World Café"))}).Collect()) ==
+            (std::vector<Cell>{1, 1, 1, 1}));
+      CHECK(Values(q.Select({LitUtf8("🎉").Ascii()}).Collect()) == (std::vector<Cell>{127881, 127881, 127881, 127881}));
+      CHECK(Values(q.Select({Lit(int64_t{127881}).Chr().Equal(LitUtf8("🎉"))}).Collect()) ==
+            (std::vector<Cell>{1, 1, 1, 1}));
+      CHECK(Values(q.Select({LitUtf8("café🎉").Translate(LitUtf8("é🎉"), LitUtf8("e!")).Equal(LitUtf8("cafe!"))}).Collect()) ==
+            (std::vector<Cell>{1, 1, 1, 1}));
+      bool bad_chr = false;
+      try { (void)q.Select({Lit(int64_t{0xd800}).Chr()}).Collect(); }
+      catch (const EngineError& e) { bad_chr = e.code() == ErrorCode::Invalid; }
+      CHECK(bad_chr);
     }
     FixedWidthIntegers();
     DecimalFloat32Limits();

@@ -647,6 +647,82 @@ def test_dynamic_like_and_ilike_expr():
                 qe.col("s").like(qe.col("p"), escape="!")).collect()
 
 
+def test_initcap_ascii_chr_translate_expr():
+    table = pa.table({
+        "s": pa.array(["hello world", "café naïve", "foo-bar_baz 123abc", "", None, "🎉x"], pa.string()),
+        "cp": pa.array([65, 233, 127881, 0, None, 1114111], pa.int64()),
+        "f": pa.array(["el", "éï", "ab", "", "x", "🎉"], pa.string()),
+        "t": pa.array(["ip", "e", "1", "z", "y", "!"], pa.string()),
+    })
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        s, cp, f, t = qe.col("s"), qe.col("cp"), qe.col("f"), qe.col("t")
+        res = pa.table(session.from_arrow(table).select(
+            s.initcap().alias("ic"),
+            s.ascii().alias("asc"),
+            cp.chr().alias("ch"),
+            s.translate(f, t).alias("tr"),
+            # Sibling upper(t) reuses upper(s)'s scratch slot when from == "".
+            s.upper().translate("", "x").concat(t.upper()).alias("copy_owned"),
+        ).collect())
+        assert res.schema.field("asc").type == pa.int32()
+        d = res.to_pydict()
+        assert d["ic"] == ["Hello World", "Café Naïve", "Foo-Bar_Baz 123abc", "", None, "🎉x"]
+        assert d["asc"] == [104, 99, 102, 0, None, 127881]
+        assert d["ch"] == ["A", "é", "🎉", "\x00", None, "\U0010ffff"]
+        assert d["tr"] == ["hippo worpd", "cafe nave", "foo-1r_1z 1231c", "", None, "!x"]
+        assert d["copy_owned"] == ["HELLO WORLDIP", "CAFé NAïVEE", "FOO-BAR_BAZ 123ABC1", "Z", None, "🎉X!"]
+
+        # LargeUtf8 preservation and widening through to_chars alone.
+        mixed = pa.table({
+            "s": pa.array(["abc", None], pa.string()),
+            "ls": pa.array(["café", None], pa.large_string()),
+            "lt": pa.array(["XYZ", "q"], pa.large_string()),
+        })
+        mout = pa.table(session.from_arrow(mixed).select(
+            qe.col("ls").initcap().alias("lic"),
+            qe.col("s").translate("ac", qe.col("lt")).alias("ltr"),
+            qe.col("ls").ascii().alias("lasc"),
+        ).collect())
+        assert mout.schema.types == [pa.large_string(), pa.large_string(), pa.int32()]
+        assert mout.to_pydict() == {"lic": ["Café", None], "ltr": ["XbY", None], "lasc": [99, None]}
+
+
+@pytest.mark.parametrize("contexts", [1, 4])
+def test_initcap_chr_translate_built_strings_across_batches(contexts):
+    def batch(first, rows, length):
+        s = [None if i % 11 == 3 else ("ab-cD " * length + str(i))[:length + (i % 5)] for i in range(first, first + rows)]
+        return pa.record_batch({
+            "id": pa.array(range(first, first + rows), pa.int64()),
+            "s": pa.array(s, pa.string()),
+            "cp": pa.array([None if i % 7 == 2 else (65 + (i % 26)) for i in range(first, first + rows)], pa.int32()),
+        })
+    batches = [batch(0, 500, 200), batch(500, 600, 3), batch(1100, 300, 40), batch(1400, 300, 0)]
+    table = pa.Table.from_batches(batches)
+    with make_runtime(cpu_threads=contexts) as runtime, qe.Session(runtime) as session:
+        session.register("src", table)
+        got = pa.table(session.sql(
+            "SELECT id, initcap(s) AS ic, chr(cp) AS ch, translate(s, 'aD', 'X') AS tr "
+            "FROM src WHERE id % 3 <> 1 ORDER BY id").collect()).to_pylist()
+    rows = [row for row in table.to_pylist() if row["id"] % 3 != 1]
+    assert len(got) == len(rows)
+    for out, row in zip(got, rows):
+        s, cp = row["s"], row["cp"]
+        assert out["ch"] == (None if cp is None else chr(cp))
+        assert out["tr"] == (None if s is None else s.replace("a", "X").replace("D", ""))
+        if s is None:
+            assert out["ic"] is None
+        else:
+            expect, in_word = [], False
+            for c in s:
+                if c.isalnum():
+                    expect.append(c.upper() if not in_word else c.lower())
+                    in_word = True
+                else:
+                    expect.append(c)
+                    in_word = False
+            assert out["ic"] == "".join(expect)
+
+
 def test_modulo_errors_only_on_selected_valid_rows():
     with make_runtime() as rt, qe.Session(rt) as s:
         q = s.from_arrow(pa.record_batch({"a": [5, None, 7], "b": [0, 0, 2], "use": [False, True, True]}))

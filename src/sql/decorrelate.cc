@@ -847,6 +847,10 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::Repeat:
     case Op::Reverse:
     case Op::Strpos:
+    case Op::InitCap:
+    case Op::Ascii:
+    case Op::Chr:
+    case Op::Translate:
     case Op::Concat:
     case Op::ConcatWs:
     case Op::Abs:
@@ -2627,6 +2631,46 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (!s.type.is_text() || !needle.type.is_text())
           Fail(ast.pos, fn + " requires string arguments", ErrorCode::Type);
         return {s.expr.Strpos(std::move(needle.expr)), Type::Int64, false, nullptr};
+      }
+      if (fn == "initcap") {
+        if (ast.args.size() != 1) Fail(ast.pos, "INITCAP requires 1 argument");
+        auto s = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8);
+        if (s.is_untyped_null) s = CoerceTo(st, std::move(s), Type::Utf8, ast.args[0].pos);
+        else RecordParamType(st, s, Type::Utf8);
+        if (!s.type.is_text()) Fail(ast.args[0].pos, "INITCAP requires a string argument", ErrorCode::Type);
+        return {s.expr.InitCap(), s.type, false, nullptr};
+      }
+      if (fn == "ascii") {
+        if (ast.args.size() != 1) Fail(ast.pos, "ASCII requires 1 argument");
+        auto s = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8);
+        if (s.is_untyped_null) s = CoerceTo(st, std::move(s), Type::Utf8, ast.args[0].pos);
+        else RecordParamType(st, s, Type::Utf8);
+        if (!s.type.is_text()) Fail(ast.args[0].pos, "ASCII requires a string argument", ErrorCode::Type);
+        return {s.expr.Ascii(), Type::Int32, false, nullptr};
+      }
+      if (fn == "chr") {
+        if (ast.args.size() != 1) Fail(ast.pos, "CHR requires 1 argument");
+        auto n = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Int32);
+        if (n.is_untyped_null) n = CoerceTo(st, std::move(n), Type::Int32, ast.args[0].pos);
+        else RecordParamType(st, n, Type::Int32);
+        if (!n.type.integer_bits()) Fail(ast.args[0].pos, "CHR requires an integer argument", ErrorCode::Type);
+        return {n.expr.Chr(), Type::Utf8, false, nullptr};
+      }
+      if (fn == "translate") {
+        if (ast.args.size() != 3) Fail(ast.pos, "TRANSLATE requires 3 arguments");
+        auto s = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8);
+        if (s.is_untyped_null) s = CoerceTo(st, std::move(s), Type::Utf8, ast.args[0].pos);
+        else RecordParamType(st, s, Type::Utf8);
+        auto from = BindExpr(st, ast.args[1], cols, group_env, windows, Type::Utf8);
+        if (from.is_untyped_null) from = CoerceTo(st, std::move(from), Type::Utf8, ast.args[1].pos);
+        else RecordParamType(st, from, Type::Utf8);
+        auto to = BindExpr(st, ast.args[2], cols, group_env, windows, Type::Utf8);
+        if (to.is_untyped_null) to = CoerceTo(st, std::move(to), Type::Utf8, ast.args[2].pos);
+        else RecordParamType(st, to, Type::Utf8);
+        if (!s.type.is_text() || !from.type.is_text() || !to.type.is_text())
+          Fail(ast.pos, "TRANSLATE requires string arguments", ErrorCode::Type);
+        const Type out_t = (s.type.offset_width() == 8 || to.type.offset_width() == 8) ? Type::LargeUtf8() : Type::Utf8;
+        return {s.expr.Translate(std::move(from.expr), std::move(to.expr)), out_t, false, nullptr};
       }
       if (fn == "regexp_matches" || fn == "regexp_like") {
         if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");

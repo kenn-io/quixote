@@ -840,6 +840,12 @@ void Bind(nb::module_& module) {
     .def("repeat", [](const Expr& self, nb::handle count) { return self.Repeat(Expression(count)); }, "count"_a)
     .def("reverse", &Expr::Reverse)
     .def("strpos", [](const Expr& self, nb::handle needle) { return self.Strpos(Expression(needle)); }, "needle"_a)
+    .def("initcap", &Expr::InitCap)
+    .def("ascii", &Expr::Ascii)
+    .def("chr", &Expr::Chr)
+    .def("translate", [](const Expr& self, nb::handle from, nb::handle to) {
+      return self.Translate(Expression(from), Expression(to));
+    }, "from_chars"_a, "to_chars"_a)
     .def("stddev_samp", &Expr::StddevSamp)
     .def("stddev_pop", &Expr::StddevPop)
     .def("var_samp", &Expr::VarSamp)

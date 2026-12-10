@@ -74,6 +74,9 @@ enum class Op {
   Reverse,
   Strpos,
   LikeExpr,
+  InitCap,
+  Ascii,
+  Translate,
   Concat,
   Coalesce,
   Greatest,
@@ -102,6 +105,7 @@ enum class Op {
   Epoch,
   DateAddInterval,
   DateDiff,
+  Chr,
   ParseFloat32,
   FormatFloat32,
   ParseInteger,
@@ -145,6 +149,9 @@ inline bool OwnsStringBytes(Op op) {
     case Op::RPad:
     case Op::Repeat:
     case Op::Reverse:
+    case Op::InitCap:
+    case Op::Translate:
+    case Op::Chr:
     case Op::Concat:
     case Op::ConcatWs:
       return true;
@@ -168,6 +175,8 @@ inline bool CanFailOnARow(Op op) {
     case Op::RPad:
     case Op::Repeat:
     case Op::LikeExpr:
+    case Op::Chr:
+    case Op::Translate:
       return true;
     default:
       return false;
