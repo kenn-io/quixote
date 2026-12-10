@@ -253,6 +253,10 @@ Still open at 64 cores:
 - `Session::Sql`/`Execute` and Python `session.sql`/`execute`/`register` lower
   PostgreSQL-style SQL with DuckDB analytical conventions into `Query` plans.
   Design: [docs/design/sql-and-adbc.md](design/sql-and-adbc.md).
+- SQL `CAST`, `::`, `INSERT`, and `UPDATE` round numeric and string-to-integer
+  conversions to match DuckDB (ties to even from floating point to integer; ties
+  away from zero for decimals, strings, and floating point to decimal), while
+  Python and C++ `cast()` keep truncating toward zero.
 - DuckDB's unmodified TPC-H Q01 through Q22 SQL matches DuckDB 2.0.1 names,
   Arrow types, decimal scales, rows and order at SF 0.01
   (`tests/tools/test_tpch_sql.py`) and was checked once at SF 1 on Linux x86-64.
@@ -1274,19 +1278,6 @@ Still open at 64 cores:
   times. Q11, Q17, Q22 and Q18 are not diagnosed. These are diagnostic timings
   on a busy host, not suite results. SF 100 is in the first item of this
   section.
-- **`IN`, `NOT IN`, `EXISTS` and `NOT EXISTS` in expression contexts:**
-  uncorrelated and correlated `IN`/`NOT IN` and `EXISTS`/`NOT EXISTS` now
-  lower to Boolean mark columns inside `OR`, `NOT`, `CASE`, `SELECT`,
-  `HAVING`, `ORDER BY`, positional/aliased `GROUP BY` keys and aggregate
-  arguments/filters, with three-valued null semantics matching DuckDB 2.0.1.
-  Top-level correlated `NOT IN` with non-equality correlation predicates and
-  untyped `NULL` columns in uncorrelated `IN` subqueries also work through the
-  same path. Existing top-level `WHERE` conjunct rewrites and all 22 TPC-H
-  plans are unchanged, and no join operator was modified. Correlated
-  non-equality marks use an unpartitioned `row_number()` window and
-  `GroupBy(rid)` carrying outer columns via `AnyValue`, which keeps plan size
-  linear per mark while holding the outer relation in memory; performance was
-  not measured on this host.
 - ADBC 1.1 driver: `Quixote::adbc` (static) and `libquixote_adbc` (exports only
   `AdbcDriverInit` and `QuixoteAdbcDriverInit`; links no Arrow, Python or Parquet
   shared library), bundled in the Python package as `quixote.adbc`. Checked by

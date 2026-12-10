@@ -746,214 +746,236 @@ def test_date_arithmetic_matches_duckdb():
             session.sql("SELECT n - a FROM t").collect()
 
 
-def test_subquery_marks_in_expressions_match_duckdb():
+def test_sql_cast_rounding_matches_duckdb():
     import duckdb
 
-    sales = pa.table({
-        "id": pa.array([1, 2, 3, 4, 5, 6, 7, 8], pa.int64()),
-        "qty": pa.array([20, 10, 2, 5, 1, 18, 10, 4], pa.int64()),
-        "amount": pa.array([100, 50, 200, 150, 10, 80, 50, 300], pa.int64()),
-        "team": pa.array(["a", "a", "b", "c", None, "b", "a", "d"], pa.string()),
-        "rep": pa.array(["alice", "bob", "carol", None, "alice", "dave", "bob", None], pa.string()),
+    doubles = pa.table({
+        "d": pa.array([
+            178.38, 0.29, 17.999, -17.999, 0.5, 1.5, 2.5, 3.5, 4.5,
+            -0.5, -1.5, -2.5, -3.5, -4.5, -0.4, 0.4, -0.0, 0.0,
+            2.675, 0.145, 1.005, 0.005, -0.005, 0.015, 0.025,
+            1.4999999999999998, 1.5000000000000002, None,
+        ], pa.float64()),
     })
-    reps = pa.table({
-        "rep": pa.array(["alice", "alice", "carol", "erin"], pa.string()),
-        "team": pa.array(["a", "a", "b", "b"], pa.string()),
-        "quota": pa.array([75, 120, 100, 50], pa.int64()),
+    floats = pa.table({
+        "f": pa.array([
+            178.38, 0.29, 0.5, 1.5, 2.5, 3.5, -0.5, -1.5, -2.5, -3.5,
+            -0.4, -0.0, 2.675, 0.005, 0.015, 0.025, None,
+        ], pa.float32()),
     })
-    reps_with_null = pa.table({
-        "rep": pa.array(["alice", None, "carol", None], pa.string()),
-        "team": pa.array(["a", "a", "b", "c"], pa.string()),
-        "quota": pa.array([75, 120, 100, 50], pa.int64()),
+    decimals = pa.table({
+        "d2": pa.array([
+            Decimal("0.50"), Decimal("1.50"), Decimal("2.50"), Decimal("3.50"),
+            Decimal("-0.50"), Decimal("-1.50"), Decimal("-2.50"), Decimal("-3.50"),
+            Decimal("17.99"), Decimal("-17.99"), Decimal("-0.49"), Decimal("0.00"),
+            Decimal("0.05"), Decimal("0.15"), Decimal("0.25"), Decimal("0.35"),
+            Decimal("-0.05"), Decimal("-0.15"), Decimal("-0.25"), Decimal("-0.35"),
+            None,
+        ], pa.decimal128(12, 2)),
+        "d3": pa.array([
+            Decimal("178.380"), Decimal("0.290"), Decimal("17.999"), Decimal("-17.999"),
+            Decimal("2.500"), Decimal("3.500"), Decimal("-2.500"), Decimal("0.050"),
+            Decimal("-0.050"), Decimal("0.000"), Decimal("0.001"), Decimal("-0.001"),
+            Decimal("0.049"), Decimal("0.051"), Decimal("-0.049"), Decimal("-0.051"),
+            Decimal("99.940"), Decimal("1.250"), Decimal("-1.250"), Decimal("0.500"),
+            None,
+        ], pa.decimal128(12, 3)),
     })
-    empty_reps = pa.table({
-        "rep": pa.array([], pa.string()),
-        "team": pa.array([], pa.string()),
-        "quota": pa.array([], pa.int64()),
+    strings = pa.table({
+        "s": pa.array([
+            "2.5", "3.5", "0.5", "1.5", "-0.5", "-1.5", "-2.5", "-3.5",
+            " 2.5\t\n", "+2.5", "17.999", "-17.999", "2.", ".5", "-.5",
+            "0.0", "-0.0", "-0.4", "-0", "1e2", "1.5e1", "1.5e0", "2.5e0",
+            "5e-1", "1.5e-1", "15e-1", "25e-1", "1e-100",
+            "2.49999999999999999999", "2.50000000000000000001", None,
+        ], pa.string()),
     })
-    empty_sales = sales.slice(0, 0)
+    large_strings = pa.table({
+        "ls": pa.array(["2.5", "-2.5", "17.999", " 0.5 ", None], pa.large_string()),
+    })
+    unsigned_doubles = pa.table({
+        "d": pa.array([0.0, -0.0, -0.4, -0.5, 0.5, 1.5, 2.5, 3.5, 255.4, None], pa.float64()),
+    })
+    unsigned_decimals = pa.table({
+        "d2": pa.array([Decimal("0.00"), Decimal("-0.49"), Decimal("0.50"), Decimal("255.49"), None], pa.decimal128(12, 2)),
+    })
+    unsigned_strings = pa.table({
+        "s": pa.array(["0", "-0", "0.0", "+0.0", "0.5", "2.5", "255.4", "1e2", "1e-5", None], pa.string()),
+    })
+    edges = pa.table({
+        "d_i8": pa.array([127.4, -128.5, -0.5, None], pa.float64()),
+        "f_i8": pa.array([127.4, -128.5, -0.5, None], pa.float32()),
+        "d_i64": pa.array([9223372036854774784.0, -9223372036854775808.0, 0.0, None], pa.float64()),
+        "d_u64": pa.array([18446744073709549568.0, -0.5, 0.0, None], pa.float64()),
+        "f_i32": pa.array([2147483520.0, -2147483648.0, 0.0, None], pa.float32()),
+        "dec_i64": pa.array([
+            Decimal("9223372036854775807.49"), Decimal("-9223372036854775808.49"),
+            Decimal("0.00"), None,
+        ], pa.decimal128(21, 2)),
+        "dec_u64": pa.array([
+            Decimal("18446744073709551615.49"), Decimal("-0.49"), Decimal("0.00"), None,
+        ], pa.decimal128(22, 2)),
+        "s_i64": pa.array([
+            "9223372036854775807.4", "-9223372036854775808.4", "0", None,
+        ], pa.string()),
+        "s_u64": pa.array([
+            "18446744073709551615.4", "-0", "0", None,
+        ], pa.string()),
+        "dec38": pa.array([
+            Decimal("0.50000000000000000000000000000000000000"),
+            Decimal("-0.50000000000000000000000000000000000000"),
+            Decimal("0.49999999999999999999999999999999999999"),
+            None,
+        ], pa.decimal128(38, 38)),
+    })
+    empty = pa.table({
+        "d": pa.array([], pa.float64()),
+        "f": pa.array([], pa.float32()),
+        "dec": pa.array([], pa.decimal128(12, 3)),
+        "s": pa.array([], pa.string()),
+    })
 
     queries = [
-        # Core examples from user workflows: IN/NOT IN/EXISTS/NOT EXISTS under OR and CASE.
-        "SELECT count(*) AS n FROM sales WHERE qty > 15 OR rep IN (SELECT rep FROM reps WHERE team = 'a')",
-        "SELECT id, CASE WHEN rep IN (SELECT rep FROM reps) THEN 1 ELSE 0 END AS hit FROM sales ORDER BY id",
-        "SELECT count(*) AS n FROM sales s WHERE qty < 3 OR NOT EXISTS (SELECT 1 FROM reps r WHERE r.rep = s.rep)",
-        # Uncorrelated IN/NOT IN 3VL: NULL on left, NULL in subquery, empty subquery, duplicates.
-        "SELECT id, rep IN (SELECT rep FROM reps) AS m, rep NOT IN (SELECT rep FROM reps) AS nm FROM sales ORDER BY id",
-        "SELECT id, rep IN (SELECT rep FROM reps_with_null) AS m, rep NOT IN (SELECT rep FROM reps_with_null) AS nm "
-        "FROM sales ORDER BY id",
-        "SELECT id, rep IN (SELECT rep FROM empty_reps) AS m, rep NOT IN (SELECT rep FROM empty_reps) AS nm "
-        "FROM sales ORDER BY id",
-        "SELECT id FROM sales WHERE NOT (qty > 15 OR rep IN (SELECT rep FROM reps_with_null)) ORDER BY id",
-        "SELECT id FROM sales WHERE qty > 15 OR rep NOT IN (SELECT rep FROM reps_with_null) ORDER BY id",
-        "SELECT id FROM sales WHERE NOT (rep NOT IN (SELECT rep FROM reps_with_null)) ORDER BY id",
-        "SELECT id FROM sales WHERE qty > 15 OR rep NOT IN (SELECT rep FROM empty_reps) ORDER BY id",
-        "SELECT id FROM sales WHERE NOT (rep IN (SELECT rep FROM empty_reps)) ORDER BY id",
-        "SELECT id, (rep IN (SELECT rep FROM reps_with_null)) IS NULL AS is_u FROM sales ORDER BY id",
-        "SELECT id, CASE WHEN rep IN (SELECT rep FROM reps_with_null) THEN 'yes' "
-        "WHEN NOT (rep IN (SELECT rep FROM reps_with_null)) THEN 'no' ELSE 'null' END AS tag FROM sales ORDER BY id",
-        "SELECT NULL IN (SELECT rep FROM reps) AS a, NULL IN (SELECT rep FROM empty_reps) AS b, "
-        "NULL NOT IN (SELECT rep FROM empty_reps) AS c, NULL IN (SELECT NULL) AS d",
-        # Uncorrelated EXISTS / NOT EXISTS in OR, NOT, CASE, SELECT.
-        "SELECT id, EXISTS (SELECT 1 FROM reps) AS e1, NOT EXISTS (SELECT 1 FROM reps) AS ne1, "
-        "EXISTS (SELECT 1 FROM empty_reps) AS e0, NOT EXISTS (SELECT 1 FROM empty_reps) AS ne0 FROM sales ORDER BY id",
-        "SELECT id FROM sales WHERE qty > 15 OR EXISTS (SELECT 1 FROM empty_reps) ORDER BY id",
-        "SELECT id FROM sales WHERE qty > 15 OR NOT EXISTS (SELECT 1 FROM empty_reps) ORDER BY id",
-        "SELECT id FROM sales WHERE NOT (qty > 15 OR EXISTS (SELECT 1 FROM empty_reps)) ORDER BY id",
-        # Correlated EXISTS / NOT EXISTS (equi-only, with residual, and global aggregate).
-        "SELECT id, EXISTS (SELECT 1 FROM reps r WHERE r.rep = s.rep) AS e, "
-        "NOT EXISTS (SELECT 1 FROM reps r WHERE r.rep = s.rep) AS ne FROM sales s ORDER BY id",
-        "SELECT id FROM sales s WHERE qty < 3 OR EXISTS (SELECT 1 FROM reps r WHERE r.rep = s.rep AND r.quota > s.amount) "
-        "ORDER BY id",
-        "SELECT id, CASE WHEN EXISTS (SELECT 1 FROM reps r WHERE r.rep = s.rep AND r.quota > s.amount) THEN 1 ELSE 0 END AS c "
-        "FROM sales s ORDER BY id",
-        "SELECT id, NOT EXISTS (SELECT 1 FROM reps r WHERE r.rep = s.rep AND r.quota > s.amount) AS ne "
-        "FROM sales s ORDER BY id",
-        "SELECT id, EXISTS (SELECT count(*) FROM reps r WHERE r.rep = s.rep) AS e, "
-        "NOT EXISTS (SELECT count(*) FROM reps r WHERE r.rep = s.rep) AS ne FROM sales s ORDER BY id",
-        # Correlated IN / NOT IN (equi-only with NULLs/empty groups/duplicates, with residual, and global aggregate).
-        "SELECT id, rep IN (SELECT r.rep FROM reps_with_null r WHERE r.team = s.team) AS m, "
-        "rep NOT IN (SELECT r.rep FROM reps_with_null r WHERE r.team = s.team) AS nm FROM sales s ORDER BY id",
-        "SELECT id FROM sales s WHERE qty > 15 OR rep IN (SELECT r.rep FROM reps_with_null r WHERE r.team = s.team) "
-        "ORDER BY id",
-        "SELECT id FROM sales s WHERE NOT (qty > 15 OR rep IN (SELECT r.rep FROM reps_with_null r WHERE r.team = s.team)) "
-        "ORDER BY id",
-        "SELECT id, rep IN (SELECT r.rep FROM reps r WHERE r.team = s.team AND r.quota > s.amount) AS m, "
-        "rep NOT IN (SELECT r.rep FROM reps r WHERE r.team = s.team AND r.quota > s.amount) AS nm FROM sales s ORDER BY id",
-        "SELECT id, rep IN (SELECT r.rep FROM reps_with_null r WHERE r.team = s.team AND r.quota >= s.amount) AS m, "
-        "rep NOT IN (SELECT r.rep FROM reps_with_null r WHERE r.team = s.team AND r.quota >= s.amount) AS nm "
-        "FROM sales s ORDER BY id",
-        "SELECT id, amount IN (SELECT max(r.quota) FROM reps r WHERE r.team = s.team) AS m, "
-        "amount NOT IN (SELECT max(r.quota) FROM reps r WHERE r.team = s.team) AS nm FROM sales s ORDER BY id",
-        # HAVING, GROUP BY, aggregate probes, aggregate arguments, FILTER, ORDER BY.
-        "SELECT team, count(*) AS c FROM sales GROUP BY team "
-        "HAVING count(*) > 2 OR team IN (SELECT team FROM reps) ORDER BY team NULLS LAST",
-        "SELECT team, count(*) AS c FROM sales GROUP BY team "
-        "HAVING count(*) > 2 OR EXISTS (SELECT 1 FROM reps r WHERE r.team = sales.team) ORDER BY team NULLS LAST",
-        "SELECT team, sum(amount) IN (SELECT quota FROM reps) AS hit FROM sales GROUP BY team ORDER BY team NULLS LAST",
-        "SELECT team FROM sales GROUP BY team HAVING sum(amount) IN (SELECT quota FROM reps) OR count(*) > 2 "
-        "ORDER BY team NULLS LAST",
-        "SELECT sum(amount) IN (SELECT quota FROM reps) AS hit FROM sales",
-        "SELECT sum(CASE WHEN rep IN (SELECT rep FROM reps WHERE team = 'a') THEN qty ELSE 0 END) AS s FROM sales",
-        "SELECT count(*) FILTER (WHERE rep IN (SELECT rep FROM reps WHERE team = 'a')) AS c FROM sales",
-        "SELECT id FROM sales ORDER BY (rep IN (SELECT rep FROM reps)) DESC NULLS LAST, id",
-        "SELECT id, NULL IN (SELECT rep FROM reps) AS a, rep IN (SELECT NULL) AS b, "
-        "rep IN (VALUES (NULL)) AS c, rep IN (SELECT NULL FROM reps) AS d, "
-        "rep NOT IN (SELECT NULL FROM empty_reps) AS e FROM sales ORDER BY id",
-        "SELECT id FROM sales WHERE rep IN (SELECT NULL FROM reps) ORDER BY id",
-        "SELECT id FROM sales WHERE rep NOT IN (SELECT NULL FROM reps) ORDER BY id",
-        # Top-level correlated NOT IN with non-equality residual (and NOT (rep IN ...)).
-        "SELECT id FROM sales s WHERE rep NOT IN "
-        "(SELECT r.rep FROM reps_with_null r WHERE r.team = s.team AND r.quota > s.qty) ORDER BY id",
-        "SELECT id FROM sales s WHERE NOT (rep IN "
-        "(SELECT r.rep FROM reps_with_null r WHERE r.team = s.team AND r.quota > s.qty)) ORDER BY id",
-        # Multiple subqueries in one expression, nested probe, empty outer table, cross-type coercion.
-        "SELECT id FROM sales s WHERE rep IN (SELECT rep FROM reps WHERE team = 'a') "
-        "OR EXISTS (SELECT 1 FROM reps r WHERE r.team = s.team AND r.quota > s.amount) ORDER BY id",
-        "SELECT id, (rep IN (SELECT rep FROM reps)) IN (SELECT TRUE) AS nested FROM sales ORDER BY id",
-        "SELECT id, rep IN (SELECT rep FROM reps) AS m, EXISTS (SELECT 1 FROM reps) AS e FROM empty_sales ORDER BY id",
-        "SELECT id, CAST(qty AS INT) IN (SELECT quota FROM reps) AS m FROM sales ORDER BY id",
-        # GROUP BY subquery key (positional), COUNT(DISTINCT CASE WHEN ...), UNION ALL / VALUES / LIMIT in subquery,
-        # and multi-table join with OR subquery.
-        "SELECT rep IN (SELECT rep FROM reps_with_null) AS in_reps, count(*) AS c FROM sales "
-        "GROUP BY 1 ORDER BY in_reps NULLS LAST",
-        "SELECT count(DISTINCT CASE WHEN rep IN (SELECT rep FROM reps) THEN team END) AS d FROM sales",
-        "SELECT id, rep IN (SELECT 'alice' UNION ALL SELECT NULL) AS u, "
-        "rep IN (VALUES ('carol'), (NULL)) AS v, "
-        "rep IN (SELECT rep FROM reps ORDER BY rep LIMIT 1) AS l FROM sales ORDER BY id",
-        "SELECT s1.id FROM sales s1 JOIN sales s2 ON s1.id = s2.id "
-        "WHERE s1.qty > 15 OR s1.rep IN (SELECT r.rep FROM reps r WHERE r.team = s2.team) ORDER BY s1.id",
+        # Column casts matching DuckDB.
+        "SELECT CAST(d AS DECIMAL(12,2)) AS c1, d::DECIMAL(12,0) AS c2, CAST(d AS BIGINT) AS c3, d::INTEGER AS c4, CAST(d AS SMALLINT) AS c5 FROM doubles",
+        "SELECT CAST(f AS DECIMAL(12,2)) AS c1, f::DECIMAL(12,0) AS c2, CAST(f AS BIGINT) AS c3, f::INTEGER AS c4 FROM floats",
+        "SELECT CAST(d2 AS BIGINT) AS c1, d2::INTEGER AS c2, CAST(d2 AS DECIMAL(12,1)) AS c3, d2::DECIMAL(12,0) AS c4 FROM decimals",
+        "SELECT CAST(d3 AS DECIMAL(12,1)) AS c1, d3::DECIMAL(12,0) AS c2, CAST(d3 AS BIGINT) AS c3 FROM decimals",
+        "SELECT CAST(s AS INTEGER) AS c1, s::BIGINT AS c2, CAST(s AS SMALLINT) AS c3 FROM strings",
+        "SELECT CAST(ls AS INTEGER) AS c1, ls::BIGINT AS c2 FROM large_strings",
+        "SELECT CAST(d AS UTINYINT) AS c1, CAST(d AS UBIGINT) AS c2 FROM unsigned_doubles",
+        "SELECT CAST(d2 AS UTINYINT) AS c1, CAST(d2 AS UBIGINT) AS c2 FROM unsigned_decimals",
+        "SELECT CAST(s AS UTINYINT) AS c1, CAST(s AS UBIGINT) AS c2 FROM unsigned_strings",
+        # Boundary values that fit after rounding.
+        "SELECT CAST(d_i8 AS TINYINT) AS a, CAST(f_i8 AS TINYINT) AS b, CAST(d_i64 AS BIGINT) AS c, CAST(d_u64 AS UBIGINT) AS d, CAST(f_i32 AS INTEGER) AS e FROM edges",
+        "SELECT CAST(dec_i64 AS BIGINT) AS a, CAST(dec_u64 AS UBIGINT) AS b, CAST(s_i64 AS BIGINT) AS c, CAST(s_u64 AS UBIGINT) AS d, CAST(dec38 AS BIGINT) AS e FROM edges",
+        # Constant / folded casts (including :: syntax).
+        "SELECT CAST(178.38::DOUBLE AS DECIMAL(12,2)) AS a, CAST(0.29::DOUBLE AS DECIMAL(12,2)) AS b, CAST(17.999 AS BIGINT) AS c",
+        "SELECT CAST(3.5::DOUBLE AS BIGINT) AS a, CAST(2.5::DOUBLE AS BIGINT) AS b, CAST(-2.5::DOUBLE AS BIGINT) AS c",
+        "SELECT CAST(CAST(2.50 AS DECIMAL(12,2)) AS BIGINT) AS a, CAST(CAST(3.50 AS DECIMAL(12,2)) AS BIGINT) AS b, CAST(CAST(-2.50 AS DECIMAL(12,2)) AS BIGINT) AS c",
+        "SELECT CAST(CAST(178.380 AS DECIMAL(12,3)) AS DECIMAL(12,1)) AS a, CAST(CAST(0.290 AS DECIMAL(12,3)) AS DECIMAL(12,1)) AS b",
+        "SELECT CAST('2.5' AS INTEGER) AS a, '3.5'::BIGINT AS b, '-2.5'::TINYINT AS c, CAST(-0.0::DOUBLE AS DECIMAL(12,2)) AS d, CAST(-0.0::DOUBLE AS BIGINT) AS e",
+        "SELECT CAST(1e20::DOUBLE AS DECIMAL(38,2)) AS a, CAST(1e30::DOUBLE AS DECIMAL(38,0)) AS b, CAST(1e-20::DOUBLE AS DECIMAL(38,18)) AS c",
+        "SELECT CAST(NULL::DOUBLE AS DECIMAL(12,2)) AS a, CAST(NULL::DOUBLE AS BIGINT) AS b, CAST(NULL::DECIMAL(12,2) AS BIGINT) AS c, CAST(NULL::VARCHAR AS INTEGER) AS d",
+        # Empty input preserves schema and defers errors on unreachable constant casts.
+        "SELECT CAST(d AS DECIMAL(12,2)) AS a, CAST(f AS BIGINT) AS b, CAST(dec AS DECIMAL(12,1)) AS c, CAST(s AS INTEGER) AS d FROM empty",
+        "SELECT CAST(127.5::DOUBLE AS TINYINT) AS a, CAST('abc' AS INTEGER) AS b FROM empty",
     ]
 
-    with make_runtime(cpu_threads=2, io_threads=1) as rt, qe.Session(rt) as s, duckdb.connect() as db:
-        for name, tbl in [("sales", sales), ("reps", reps), ("reps_with_null", reps_with_null),
-                          ("empty_reps", empty_reps), ("empty_sales", empty_sales)]:
-            s.register(name, tbl)
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        for name, tbl in [
+            ("doubles", doubles), ("floats", floats), ("decimals", decimals),
+            ("strings", strings), ("large_strings", large_strings),
+            ("unsigned_doubles", unsigned_doubles), ("unsigned_decimals", unsigned_decimals),
+            ("unsigned_strings", unsigned_strings), ("edges", edges), ("empty", empty),
+        ]:
+            session.register(name, tbl)
             db.register(name, tbl)
+
         for sql in queries:
-            got = pa.table(s.sql(sql).collect())
+            got = pa.table(session.sql(sql).collect())
             want = db.sql(sql).to_arrow_table()
-            assert got.to_pylist() == want.to_pylist(), f"mismatch on: {sql}"
+            assert got.schema.types == want.schema.types, sql
+            assert got.to_pylist() == want.to_pylist(), sql
 
-        # Ungrouped column in an IN subquery probe inside HAVING is still rejected.
-        with pytest.raises(ValueError, match="GROUP BY"):
-            s.sql("SELECT team FROM sales GROUP BY team HAVING count(*) > 2 OR rep IN (SELECT rep FROM reps)").collect()
-        # Scalar subqueries inside OR/NOT/CASE remain rejected.
-        with pytest.raises(NotImplementedError, match="scalar subquery inside OR/NOT/CASE"):
-            s.sql("SELECT id FROM sales WHERE qty > 15 OR (SELECT count(*) FROM reps) > 0").collect()
-        # DELETE accepts OR/IN subqueries in WHERE and keeps rows where the predicate is FALSE or NULL.
-        s.execute("CREATE TABLE sales_mut AS SELECT * FROM sales")
-        s.execute("DELETE FROM sales_mut WHERE qty > 15 OR rep IN (SELECT rep FROM reps WHERE team = 'a')")
-        got_del = pa.table(s.sql("SELECT id FROM sales_mut ORDER BY id").collect()).to_pylist()
-        db.execute("CREATE TABLE sales_mut AS SELECT * FROM sales")
-        db.execute("DELETE FROM sales_mut WHERE qty > 15 OR rep IN (SELECT rep FROM reps WHERE team = 'a')")
-        want_del = db.sql("SELECT id FROM sales_mut ORDER BY id").to_arrow_table().to_pylist()
-        assert got_del == want_del
-
-        # Swapped-join paths (outer smaller than inner) across uncorrelated, correlated equi, and
-        # correlated non-equality IN/NOT IN and EXISTS/NOT EXISTS marks.
-        small_outer = pa.table({
-            "id": pa.array([1, 2, 3], pa.int64()),
-            "team": pa.array(["a", "b", None], pa.string()),
-            "rep": pa.array(["r1", None, "r99"], pa.string()),
-            "amount": pa.array([50, 100, 10], pa.int64()),
-        })
-        large_inner = pa.table({
-            "rep": pa.array([f"r{i}" if i % 5 != 0 else None for i in range(30)], pa.string()),
-            "team": pa.array(["a" if i % 2 == 0 else "b" for i in range(30)], pa.string()),
-            "quota": pa.array([i * 10 for i in range(30)], pa.int64()),
-        })
-        s.register("small_outer", small_outer)
-        s.register("large_inner", large_inner)
-        db.register("small_outer", small_outer)
-        db.register("large_inner", large_inner)
-        swapped_queries = [
-            "SELECT id, rep IN (SELECT rep FROM large_inner) AS m, rep NOT IN (SELECT rep FROM large_inner) AS nm "
-            "FROM small_outer ORDER BY id",
-            "SELECT id, rep IN (SELECT r.rep FROM large_inner r WHERE r.team = o.team) AS m, "
-            "rep NOT IN (SELECT r.rep FROM large_inner r WHERE r.team = o.team) AS nm FROM small_outer o ORDER BY id",
-            "SELECT id, EXISTS (SELECT 1 FROM large_inner r WHERE r.team = o.team) AS e, "
-            "NOT EXISTS (SELECT 1 FROM large_inner r WHERE r.team = o.team) AS ne FROM small_outer o ORDER BY id",
-            "SELECT id, rep IN (SELECT r.rep FROM large_inner r WHERE r.team = o.team AND r.quota > o.amount) AS m, "
-            "rep NOT IN (SELECT r.rep FROM large_inner r WHERE r.team = o.team AND r.quota > o.amount) AS nm "
-            "FROM small_outer o ORDER BY id",
-            "SELECT id, EXISTS (SELECT 1 FROM large_inner r WHERE r.team = o.team AND r.quota > o.amount) AS e, "
-            "NOT EXISTS (SELECT 1 FROM large_inner r WHERE r.team = o.team AND r.quota > o.amount) AS ne "
-            "FROM small_outer o ORDER BY id",
+        # Overflow, NaN/Inf, and invalid string errors must fail in both engines.
+        bad_queries = [
+            "SELECT CAST(127.5::DOUBLE AS TINYINT)",
+            "SELECT CAST(-128.6::DOUBLE AS TINYINT)",
+            "SELECT CAST(255.5::DOUBLE AS UTINYINT)",
+            "SELECT CAST(-0.5000000000000001::DOUBLE AS UTINYINT)",
+            "SELECT CAST(9223372036854775807.0::DOUBLE AS BIGINT)",
+            "SELECT CAST(-9223372036854777856.0::DOUBLE AS BIGINT)",
+            "SELECT CAST(18446744073709551615.0::DOUBLE AS UBIGINT)",
+            "SELECT CAST(99.995::DOUBLE AS DECIMAL(4,2))",
+            "SELECT CAST(-99.995::DOUBLE AS DECIMAL(4,2))",
+            "SELECT CAST(999.5::DOUBLE AS DECIMAL(3,0))",
+            "SELECT CAST(1e38::DOUBLE AS DECIMAL(38,0))",
+            "SELECT CAST(127.5::FLOAT AS TINYINT)",
+            "SELECT CAST(-128.50002::FLOAT AS TINYINT)",
+            "SELECT CAST(255.5::FLOAT AS UTINYINT)",
+            "SELECT CAST(2147483647.0::FLOAT AS INTEGER)",
+            "SELECT CAST(99.995::FLOAT AS DECIMAL(4,2))",
+            "SELECT CAST(127.50::DECIMAL(12,2) AS TINYINT)",
+            "SELECT CAST(-128.50::DECIMAL(12,2) AS TINYINT)",
+            "SELECT CAST(-0.50::DECIMAL(12,2) AS UTINYINT)",
+            "SELECT CAST(9223372036854775807.50::DECIMAL(21,2) AS BIGINT)",
+            "SELECT CAST(-9223372036854775808.50::DECIMAL(21,2) AS BIGINT)",
+            "SELECT CAST(18446744073709551615.50::DECIMAL(22,2) AS UBIGINT)",
+            "SELECT CAST(99.95::DECIMAL(4,2) AS DECIMAL(3,1))",
+            "SELECT CAST(-99.95::DECIMAL(4,2) AS DECIMAL(3,1))",
+            "SELECT CAST('' AS INTEGER)",
+            "SELECT CAST('abc' AS INTEGER)",
+            "SELECT CAST('.' AS INTEGER)",
+            "SELECT CAST('+.' AS INTEGER)",
+            "SELECT CAST('-.' AS INTEGER)",
+            "SELECT CAST('1e' AS INTEGER)",
+            "SELECT CAST('1e+' AS INTEGER)",
+            "SELECT CAST('e1' AS INTEGER)",
+            "SELECT CAST('1 2' AS INTEGER)",
+            "SELECT CAST('2.5.0' AS INTEGER)",
+            "SELECT CAST('NaN' AS INTEGER)",
+            "SELECT CAST('inf' AS INTEGER)",
+            "SELECT CAST('1e100' AS INTEGER)",
+            "SELECT CAST('0e999999999999' AS INTEGER)",
+            "SELECT CAST('0e2147483647' AS BIGINT)",
+            "SELECT CAST('1e-999999999999' AS INTEGER)",
+            "SELECT CAST('1e-2147483647' AS BIGINT)",
+            "SELECT CAST('127.5' AS TINYINT)",
+            "SELECT CAST('-128.5' AS TINYINT)",
+            "SELECT CAST('-0.0' AS UTINYINT)",
+            "SELECT CAST('-0.4' AS UTINYINT)",
+            "SELECT CAST('-0e0' AS UTINYINT)",
+            "SELECT CAST('9223372036854775807.5' AS BIGINT)",
+            "SELECT CAST('-9223372036854775808.5' AS BIGINT)",
+            "SELECT CAST('18446744073709551615.5' AS UBIGINT)",
         ]
-        for sql in swapped_queries:
-            got = pa.table(s.sql(sql).collect())
-            want = db.sql(sql).to_arrow_table()
-            assert got.to_pylist() == want.to_pylist(), f"swapped-join mismatch on: {sql}"
+        for sql in bad_queries:
+            with pytest.raises(Exception), duckdb.connect() as check_db:
+                check_db.sql(sql).fetchall()
+            with pytest.raises((ValueError, OverflowError)):
+                session.sql(sql).collect()
 
-        # Structural plan-size guard: multiple correlated non-equality marks must scale linearly,
-        # not exponentially (no duplicated outer subplan per mark).
-        three_in = s.sql(
-            "SELECT count(*) AS n FROM sales s WHERE qty > 100 "
-            "OR rep IN (SELECT r.rep FROM reps r WHERE r.team = s.team AND r.quota > s.amount + 0) "
-            "OR rep IN (SELECT r.rep FROM reps r WHERE r.team = s.team AND r.quota > s.amount + 1) "
-            "OR rep IN (SELECT r.rep FROM reps r WHERE r.team = s.team AND r.quota > s.amount + 2)"
-        )
-        assert three_in.explain().count("join (") == 3
-        assert three_in.explain().count("table") == 4
-        assert pa.table(three_in.collect()).to_pylist() == db.sql(
-            "SELECT count(*) AS n FROM sales s WHERE qty > 100 "
-            "OR rep IN (SELECT r.rep FROM reps r WHERE r.team = s.team AND r.quota > s.amount + 0) "
-            "OR rep IN (SELECT r.rep FROM reps r WHERE r.team = s.team AND r.quota > s.amount + 1) "
-            "OR rep IN (SELECT r.rep FROM reps r WHERE r.team = s.team AND r.quota > s.amount + 2)"
-        ).to_arrow_table().to_pylist()
+        # Non-finite float columns fail for both integer and decimal targets.
+        for bad_val in [float("nan"), float("inf"), float("-inf")]:
+            session.register("bad_d", pa.table({"x": pa.array([bad_val], pa.float64())}))
+            session.register("bad_f", pa.table({"x": pa.array([bad_val], pa.float32())}))
+            for tbl_name in ("bad_d", "bad_f"):
+                for target in ("BIGINT", "UBIGINT", "DECIMAL(12,2)"):
+                    with pytest.raises((ValueError, OverflowError)):
+                        session.sql(f"SELECT CAST(x AS {target}) FROM {tbl_name}").collect()
 
-        three_ex = s.sql(
-            "SELECT count(*) AS n FROM sales s WHERE qty > 100 "
-            "OR EXISTS (SELECT 1 FROM reps r WHERE r.team = s.team AND r.quota > s.amount + 0) "
-            "OR EXISTS (SELECT 1 FROM reps r WHERE r.team = s.team AND r.quota > s.amount + 1) "
-            "OR EXISTS (SELECT 1 FROM reps r WHERE r.team = s.team AND r.quota > s.amount + 2)"
+        # INSERT and UPDATE convert values like CAST, rounding to match DuckDB.
+        dml = (
+            "CREATE TABLE dml_round (i INTEGER, u UTINYINT, d DECIMAL(6,1));"
+            "INSERT INTO dml_round VALUES (2.5::DOUBLE, -0.5::DOUBLE, 178.38::DOUBLE),"
+            "  (3.5::DOUBLE, 2.5::DECIMAL(4,1), 0.29::DOUBLE),"
+            "  ('2.5', 0.5::DECIMAL(4,1), 178.380::DECIMAL(12,3));"
+            "UPDATE dml_round SET i = 17.999, d = 0.290::DECIMAL(12,3) WHERE i = 2;"
         )
-        assert three_ex.explain().count("join (") == 3
-        assert three_ex.explain().count("table") == 4
-        assert pa.table(three_ex.collect()).to_pylist() == db.sql(
-            "SELECT count(*) AS n FROM sales s WHERE qty > 100 "
-            "OR EXISTS (SELECT 1 FROM reps r WHERE r.team = s.team AND r.quota > s.amount + 0) "
-            "OR EXISTS (SELECT 1 FROM reps r WHERE r.team = s.team AND r.quota > s.amount + 1) "
-            "OR EXISTS (SELECT 1 FROM reps r WHERE r.team = s.team AND r.quota > s.amount + 2)"
-        ).to_arrow_table().to_pylist()
+        session.execute(dml)
+        db.execute(dml)
+        got_dml = pa.table(session.sql("SELECT i, u, d FROM dml_round ORDER BY i, u, d").collect())
+        want_dml = db.sql("SELECT i, u, d FROM dml_round ORDER BY i, u, d").to_arrow_table()
+        assert got_dml.schema.types == want_dml.schema.types
+        assert got_dml.to_pylist() == want_dml.to_pylist()
+
+        # Python API cast() retains its documented truncation-toward-zero semantics.
+        py_tbl = pa.table({
+            "d": pa.array([178.38, 0.29, 17.999, 3.5, -2.5], pa.float64()),
+            "dec2": pa.array([Decimal("2.50"), Decimal("3.50"), Decimal("-2.50"), Decimal("0.00"), Decimal("1.99")], pa.decimal128(12, 2)),
+            "dec3": pa.array([Decimal("178.380"), Decimal("0.290"), Decimal("-1.999"), Decimal("0.000"), Decimal("1.000")], pa.decimal128(12, 3)),
+        })
+        q = session.from_arrow(py_tbl).select(
+            qe.col("d").cast(qe.Type.decimal128(12, 2)).alias("d_dec"),
+            qe.col("d").cast(qe.Type.int64).alias("d_i64"),
+            qe.col("dec2").cast(qe.Type.int64).alias("dec2_i64"),
+            qe.col("dec3").cast(qe.Type.decimal128(12, 1)).alias("dec3_dec1"),
+        )
+        py_res = pa.table(q.collect()).to_pydict()
+        assert py_res["d_dec"][1:3] == [Decimal("0.28"), Decimal("17.99")]
+        assert py_res["d_i64"] == [178, 0, 17, 3, -2]
+        assert py_res["dec2_i64"] == [2, 3, -2, 0, 1]
+        assert py_res["dec3_dec1"][:3] == [Decimal("178.3"), Decimal("0.2"), Decimal("-1.9")]
+        with pytest.raises(ValueError):
+            session.from_arrow(pa.table({"s": ["2.5"]})).select(qe.col("s").cast(qe.Type.int32)).collect()

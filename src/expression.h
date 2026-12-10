@@ -7,17 +7,116 @@
 #include "decimal.h"
 
 namespace quixote::detail {
-enum class Op { Column, Literal, TypedNull, Add, Multiply, Less, Equal, Sum, Count, CountRows, Alias, LessEqual,
-                Divide, Modulo, Negate, Cast, Avg, Min, Max, Subtract, NotEqual, And, Or, Not, IsNull, IsNotNull,
-                IfElse, NullIf, Between, InExprs, Assert, ConcatWs, IsDistinctFrom, SimpleCase, Year, Month, Day, DateAddDays, DateDiffDays, IsIn, StartsWith, EndsWith, Contains, Like, Substr,
-                Length, ByteLength, Lower, Upper, Trim, LTrim, RTrim, Replace, RegexpLike, RegexpExtract, RegexpReplace, SplitPart, Concat, Coalesce, Abs, Floor, Ceil, Round, Hour, Minute, Second, DateTrunc,
-                ParseFloat32, FormatFloat32, ParseInteger, FormatInteger, CountDistinct, StddevSamp, StddevPop, VarSamp, VarPop, AnyValue, RowNumber, Rank, DenseRank, Lag, Lead, StructPack, StructField, ListLength, ListElement, ListContains, MapKeys, MapValues, MapGet };
+enum class Op {
+  Column,
+  Literal,
+  TypedNull,
+  Add,
+  Multiply,
+  Less,
+  Equal,
+  Sum,
+  Count,
+  CountRows,
+  Alias,
+  LessEqual,
+  Divide,
+  Modulo,
+  Negate,
+  Cast,
+  Avg,
+  Min,
+  Max,
+  Subtract,
+  NotEqual,
+  And,
+  Or,
+  Not,
+  IsNull,
+  IsNotNull,
+  IfElse,
+  NullIf,
+  Between,
+  InExprs,
+  Assert,
+  ConcatWs,
+  IsDistinctFrom,
+  SimpleCase,
+  Year,
+  Month,
+  Day,
+  DateAddDays,
+  DateDiffDays,
+  IsIn,
+  StartsWith,
+  EndsWith,
+  Contains,
+  Like,
+  Substr,
+  Length,
+  ByteLength,
+  Lower,
+  Upper,
+  Trim,
+  LTrim,
+  RTrim,
+  Replace,
+  RegexpLike,
+  RegexpExtract,
+  RegexpReplace,
+  SplitPart,
+  Concat,
+  Coalesce,
+  Abs,
+  Floor,
+  Ceil,
+  Round,
+  Hour,
+  Minute,
+  Second,
+  DateTrunc,
+  ParseFloat32,
+  FormatFloat32,
+  ParseInteger,
+  FormatInteger,
+  CountDistinct,
+  StddevSamp,
+  StddevPop,
+  VarSamp,
+  VarPop,
+  AnyValue,
+  RowNumber,
+  Rank,
+  DenseRank,
+  Lag,
+  Lead,
+  StructPack,
+  StructField,
+  ListLength,
+  ListElement,
+  ListContains,
+  MapKeys,
+  MapValues,
+  MapGet,
+};
 
 inline bool IsVariance(Op op) {
   return op == Op::StddevSamp || op == Op::StddevPop || op == Op::VarSamp || op == Op::VarPop;
 }
 inline bool OwnsStringBytes(Op op) {
-  return op == Op::Replace || op == Op::RegexpReplace || op == Op::FormatInteger || op == Op::FormatFloat32 || op == Op::Lower || op == Op::Upper || op == Op::Concat || op == Op::ConcatWs;
+  switch (op) {
+    case Op::Replace:
+    case Op::RegexpReplace:
+    case Op::FormatInteger:
+    case Op::FormatFloat32:
+    case Op::Lower:
+    case Op::Upper:
+    case Op::Concat:
+    case Op::ConcatWs:
+      return true;
+    default:
+      return false;
+  }
 }
 enum class DateUnit { Year, Month, Day, Hour, Minute, Second };
 struct InList {
@@ -47,6 +146,7 @@ struct ExprAccess {
   static Expr ConcatWs(Expr separator, std::vector<Expr> values);
   static Expr IsDistinctFrom(Expr left, Expr right, bool negated = false);
   static Expr SimpleCase(Expr operand, std::vector<Expr> when_then, Expr else_expr);
+  static Expr RoundingCast(Expr expr, Type type);
 };
 struct RegexProgram;
 struct BoundExpr {
