@@ -330,3 +330,21 @@ def test_temporal_casts_and_comparisons_match_duckdb():
             datetime.datetime(2024, 3, 1, 12, 34, 56),
             datetime.datetime(2024, 3, 1, 0, 0),
         ]
+
+        # Constant timestamp cast from an offset string keeps destination timezone/offset rules
+        # when combined with an interval, matching plain CAST and DuckDB.
+        for cast_sql, want_type, want_val in [
+            ("SELECT CAST('2024-03-01 12:00:00+02' AS TIMESTAMP) AS v",
+             pa.timestamp("us"), datetime.datetime(2024, 3, 1, 12, 0, 0)),
+            ("SELECT CAST('2024-03-01 12:00:00+02' AS TIMESTAMP) + INTERVAL '0' SECOND AS v",
+             pa.timestamp("us"), datetime.datetime(2024, 3, 1, 12, 0, 0)),
+            ("SELECT CAST('2024-03-01 12:00:00+02' AS TIMESTAMP(0)) + INTERVAL 1 HOUR AS v",
+             pa.timestamp("s"), datetime.datetime(2024, 3, 1, 13, 0, 0)),
+            ("SELECT CAST('2024-03-01 12:00:00+02' AS TIMESTAMPTZ) + INTERVAL '0' SECOND AS v",
+             pa.timestamp("us", tz="UTC"), datetime.datetime(2024, 3, 1, 10, 0, 0, tzinfo=datetime.timezone.utc)),
+            ("SELECT CAST('2024-03-01 12:00:00+02' AS TIMESTAMP WITH TIME ZONE) + INTERVAL 1 HOUR AS v",
+             pa.timestamp("us", tz="UTC"), datetime.datetime(2024, 3, 1, 11, 0, 0, tzinfo=datetime.timezone.utc)),
+        ]:
+            got_c = pa.table(session.sql(cast_sql).collect())
+            assert got_c["v"].type == want_type, cast_sql
+            assert got_c["v"].to_pylist() == [want_val], cast_sql

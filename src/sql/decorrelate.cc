@@ -184,22 +184,30 @@ bool TryExtractConstTimestamp(const ExprAst& ast, ConstTimestamp& out) {
   }
   if (ast.kind == ExprKind::Cast && (ast.args.size() == 1 || ast.args.size() == 2) && !ast.resolved_type) {
     const auto tn = detail::FoldAscii(ast.text);
-    if ((tn == "timestamp" || tn == "timestamptz" || tn == "datetime") && ast.args[0].kind == ExprKind::String) {
-      literal(ast.args[0].text, ast.args[0].pos, tn == "timestamptz", false);
-      out.nanos = false;  // folded in microseconds, then cast to the requested unit
-      out.extra_nanos = 0;
-      if (ast.args.size() == 2) {
-        out.cast_to = ParseSqlType(ast);
-        if (out.cast_to->unit() == TimeUnit::Nano) {
-          // Keep the literal's nanoseconds rather than flooring them away first.
-          const auto parts = ParseIsoTimestampParts(ast.args[0].text, ast.args[0].pos);
-          out.extra_nanos = parts.nanos % 1000;
-          out.nanos = true;
-        }
-        // The cast itself must fit its unit; a later interval cannot bring it back in range.
-        if (out.cast_to->unit() != TimeUnit::Micro)
-          (void)ParseTimestampTicks(ast.args[0].text, out.cast_to->unit(), ast.args[0].pos);
+    if ((tn == "timestamp" || tn == "timestamptz" || tn == "timestamp with time zone" || tn == "datetime") &&
+        ast.args[0].kind == ExprKind::String) {
+      const Type target = ParseSqlType(ast);
+      const bool zoned = !target.timezone().empty();
+      // Use the same conversion as SqlCast: apply UTC offset only for zoned destinations
+      // and check range in the destination unit.
+      const int64_t ticks = ParseTimestampTicks(ast.args[0].text, target.unit(), ast.args[0].pos, zoned);
+      out = {};
+      if (target.unit() == TimeUnit::Nano) {
+        const int64_t us = ticks / 1000 - (ticks % 1000 < 0);
+        int64_t rem = ticks % 1000;
+        if (rem < 0) rem += 1000;
+        out.value = TimestampValue{us, zoned};
+        out.extra_nanos = rem;
+        out.nanos = true;
+      } else {
+        int64_t us = ticks;
+        if (target.unit() == TimeUnit::Second && __builtin_mul_overflow(ticks, int64_t{1000000}, &us))
+          Fail(ast.args[0].pos, "timestamp is out of range: " + ast.args[0].text);
+        if (target.unit() == TimeUnit::Milli && __builtin_mul_overflow(ticks, int64_t{1000}, &us))
+          Fail(ast.args[0].pos, "timestamp is out of range: " + ast.args[0].text);
+        out.value = TimestampValue{us, zoned};
       }
+      if (ast.args.size() == 2) out.cast_to = target;
       return true;
     }
   }
