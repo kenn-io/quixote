@@ -1177,22 +1177,58 @@ void StringFlushWriters() {
   using namespace quixote::detail;
   const auto path = MakeTestDirectory("quixote-string-flush");
   constexpr size_t limit = 256 << 20;
-  const Schema schema{{{"k", Type::Utf8, false}}};
+  const Schema schema{{{"t", Type::Int64, false}, {"k", Type::Utf8, false}}};
   auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), limit);
-  for (bool oversized : {false, true}) {
+  enum class Mode { DirectSingleRow, ComputedPlusMultiRowMorsel, OversizedSingleKey };
+  for (Mode mode : {Mode::DirectSingleRow, Mode::ComputedPlusMultiRowMorsel, Mode::OversizedSingleKey}) {
+    const bool oversized = mode == Mode::OversizedSingleKey;
+    const bool computed_morsel = mode == Mode::ComputedPlusMultiRowMorsel;
     std::vector<std::string> keys;
     std::vector<Batch> batches;
-    for (size_t i = 0; i < 96; ++i) {
-      // One row per morsel keeps every bounded key below the 1 MiB allowance.
-      auto& key = keys.emplace_back((oversized && i == 4) ? 1 << 20 : 64 << 10, 'k');
-      key += std::to_string(i);
-      auto col = MakeStrings(storage, 1, 4, [&](size_t) -> StringValue { return key; });
-      batches.push_back(MakeBatch(storage, schema, 1, {&col, 1}));
+    if (computed_morsel) {
+      // 4 batches x 24 rows x 64 KiB = 1.5 MiB per morsel (> 1 MiB parallel_key_bytes),
+      // while every individual key stays at 64 KiB (< 1 MiB), paired with a computed
+      // fixed-width key (t + 7). Must stay on parallel flush.
+      for (size_t b = 0; b < 4; ++b) {
+        constexpr size_t rows = 24;
+        auto t_buf = MutableBuffer::Allocate(storage, rows * sizeof(int64_t));
+        std::vector<std::string> batch_keys;
+        batch_keys.reserve(rows);
+        for (size_t r = 0; r < rows; ++r) {
+          const size_t i = b * rows + r;
+          const int64_t t = static_cast<int64_t>(i % 21);
+          std::memcpy(t_buf.data() + r * sizeof(int64_t), &t, sizeof(t));
+          auto& key = keys.emplace_back(64 << 10, 'k');
+          key += std::to_string(i);
+          batch_keys.push_back(key);
+        }
+        std::vector<Column> cols{
+            Column(std::move(t_buf).Freeze()),
+            MakeStrings(storage, rows, 4, [&](size_t r) -> StringValue { return batch_keys[r]; }),
+        };
+        batches.push_back(MakeBatch(storage, schema, rows, cols));
+      }
+    } else {
+      for (size_t i = 0; i < 96; ++i) {
+        auto t_buf = MutableBuffer::Allocate(storage, sizeof(int64_t));
+        const int64_t t = static_cast<int64_t>(i % 21);
+        std::memcpy(t_buf.data(), &t, sizeof(t));
+        // For DirectSingleRow every key is 64 KiB (< 1 MiB); OversizedSingleKey adds one 1 MiB+ key.
+        auto& key = keys.emplace_back((oversized && i == 4) ? 1 << 20 : 64 << 10, 'k');
+        key += std::to_string(i);
+        std::vector<Column> cols{
+            Column(std::move(t_buf).Freeze()),
+            MakeStrings(storage, 1, 4, [&](size_t) -> StringValue { return key; }),
+        };
+        batches.push_back(MakeBatch(storage, schema, 1, cols));
+      }
     }
     auto repeated = batches;
     repeated.insert(repeated.end(), batches.begin(), batches.end());
     auto input = std::make_shared<Input>(Table::FromBatches(schema, std::move(repeated)));
-    auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
+    auto plan = computed_morsel
+        ? std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("t").Add(Lit(int64_t{7})).Alias("m"), Col("k")}, {CountRows()}))
+        : std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
     auto output = std::make_shared<OutputState>();
     auto invoke = MakePipeline(input, plan, output, true, 2, limit).invoke;
     static Executor* cpu;
@@ -1240,12 +1276,14 @@ void StringFlushWriters() {
     CHECK(second_writer == !oversized);
     CHECK(output->table && output->table->num_rows() == keys.size());
     std::unordered_set<std::string_view> expected(keys.begin(), keys.end());
+    const size_t key_col = computed_morsel ? 1 : 0;
+    const size_t count_col = computed_morsel ? 2 : 1;
     for (const auto& batch : output->table->batches()) {
       for (uint64_t i = 0; i < batch.num_rows(); ++i)
-        CHECK(expected.erase(StringAt(Columns(batch)[0], i).value()) == 1);
+        CHECK(expected.erase(StringAt(Columns(batch)[key_col], i).value()) == 1);
     }
     CHECK(expected.empty());
-    for (auto count : Values(*output->table, 1)) CHECK(count == 2);
+    for (auto count : Values(*output->table, count_col)) CHECK(count == 2);
     output->table.reset();
     const auto stats = runtime->stats();
     CHECK(stats.total_spilled_bytes > 0 && stats.peak_working_bytes <= limit);

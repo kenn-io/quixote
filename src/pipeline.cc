@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <unordered_map>
 #include <numeric>
@@ -219,9 +220,11 @@ struct GroupSpill {
     Selection selection;
   };
   GroupSpill(std::pmr::memory_resource* resource, size_t contexts, uint64_t limit, const BoundPlan& plan)
-      : frame_schema(GroupState::SpillSchema(plan)), memory(resource), partitions(fanout, resource), prefixes(fanout, resource),
+      : frame_schema(GroupState::SpillSchema(plan)), memory(resource), context_memory(resource),
+        partitions(fanout, resource), prefixes(fanout, resource),
         runs(resource), replays(resource), max_replay_width(contexts), tails(contexts, resource), flush_offsets(contexts, resource),
         deferred_bitmaps(contexts, resource), nested_winners(resource), input_bytes(limit / contexts / 16) {
+    for (size_t i = 0; i < contexts; ++i) context_memory.emplace_back(&memory);
     for (const auto& value : plan.values)
       if (value->op == Op::AnyValue && value->type.is_nested()) nested_winners.push_back(value->left.get());
   }
@@ -346,6 +349,7 @@ struct GroupSpill {
   Phase phase = Phase::Input;
   const Schema& frame_schema;
   GroupMemory memory;
+  std::pmr::deque<GroupMemory> context_memory;
   Files partitions, prefixes;
   std::pmr::vector<Run> runs;
   // The disk runs remain intact until the entire window fits in memory.
@@ -567,9 +571,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       const size_t row_bytes = 64 + 32 * plan_->keys.size() + 128 * plan_->values.size();
       spill_->input_rows = std::clamp<size_t>(budget_->state()->limit / contexts / 8 / row_bytes, 1, 32768);
     }
-    std::pmr::memory_resource* table_memory = resource_.get();
-    if (spill_) table_memory = &spill_->memory;
-    for (auto& group : groups_) group.Init(table_memory, *plan_);
+    for (size_t i = 0; i < groups_.size(); ++i) {
+      std::pmr::memory_resource* table_memory = spill_
+          ? static_cast<std::pmr::memory_resource*>(&spill_->context_memory[i])
+          : resource_.get();
+      groups_[i].Init(table_memory, *plan_);
+    }
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     // A state that appended groups can only be merged into new states. The
     // spill, prefix-count and filtered-range paths read a context's state as
@@ -1015,8 +1022,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
             // hash entry. Keep the bitmap for the disk writer before that jump.
             if (spillable && group.DistinctWords() && MergeWouldExceedShare(group.size())) {
               auto& bitmap = spill_->deferred_bitmaps[index];
+              auto* mem = &spill_->context_memory[index];
               bitmap = std::allocate_shared<GroupState>(ResourceAllocator<GroupState>(resource_),
-                                                         &spill_->memory, *plan_, &spill_->memory);
+                                                         mem, *plan_, mem);
               group.MoveBitmapTo(*bitmap);
             }
             if (!(prefix_ && group.BufferDistinct(columns, begin, count, selection,
@@ -1069,7 +1077,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 #endif
       if (spillable && (spill_->deferred_bitmaps[index] || (groups_[index].state->size() &&
           (&groups_[index].state->plan != plan_.get() ||
-           GroupMemoryPressure(*groups_[index].state, groups_.size() > 1, false))))) {
+           GroupMemoryPressure(*groups_[index].state, groups_.size() > 1, false,
+                               spill_->context_memory[index].size()))))) {
         spill_->spilled = true;
         spill_->phase = GroupSpill::Phase::Flush;
       }
@@ -1854,7 +1863,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 
   bool GroupMemoryPressure([[maybe_unused]] const GroupState& group,
                            bool parallel_input = false,
-                           bool parallel_replay = false) const {
+                           bool parallel_replay = false,
+                           size_t context_bytes = 0) const {
     const auto& state = *budget_->state();
     std::lock_guard guard(state.ledger->mutex);
     // Other stages (notably join builds and collected output) can stay live
@@ -1874,9 +1884,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 #endif
     if (parallel_input && spill_->parallel_flush &&
         !spill_->oversized_keys.load(std::memory_order_relaxed)) {
-      // With multiple independent context tables and bounded key lengths, a
-      // single table resize adds a small fraction of total memory, and leaving
-      // ~57% of the remaining budget free still fits parallel merge or flush.
+      // A single dominant context still needs full vector-doubling headroom
+      // before flushing. Only relax the aggregate threshold when this context
+      // holds a small share of the remaining headroom.
+      const auto self_limit = has_variable_groups_ ? free / 4 : free / 3;
+      if (context_bytes >= self_limit) return true;
       return used >= (free / 4) * 3;
     }
     // Variable-width arenas may need to serialize an oversized key before release.
@@ -1971,10 +1983,18 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     auto& state = bitmap ? *bitmap : *group.state;
     if (position == 0) locals_[index].scratch = KernelScratch(resource_.get());
     if (position < state.SpillExtent()) {
-      const auto per_context = budget_->state()->limit / groups_.size();
-      const size_t bytes = per_context >= (128u << 20)
+      const auto& st = *budget_->state();
+      uint64_t free_bytes = 0;
+      {
+        std::lock_guard guard(st.ledger->mutex);
+        free_bytes = st.limit > st.used ? st.limit - st.used : 0;
+      }
+      const auto per_context = st.limit / groups_.size();
+      const uint64_t target = per_context >= (128u << 20)
           ? std::min<uint64_t>(16 << 20, per_context / 16)
           : std::min<uint64_t>(8 << 20, per_context / 64);
+      const uint64_t free_cap = std::max<uint64_t>(64 << 10, free_bytes / groups_.size() / 8);
+      const size_t bytes = static_cast<size_t>(std::min(target, free_cap));
       lock.unlock();
       auto batch = state.EncodePartials(budget_, spill.frame_schema, position, std::max<size_t>(16384, bytes / 32), bytes);
       spill.Write(query, budget_, spill.partitions, batch, 0, resource_.get(), index);
@@ -1986,7 +2006,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       return InvokeResult::Ready;
     }
     group.Reset();
-    if (!eof_) group.Init(&spill.memory, *plan_);
+    if (!eof_) group.Init(&spill.context_memory[index], *plan_);
     position = SIZE_MAX;
     if (++spill.flushed_sources == groups_.size()) {
       std::ranges::fill(spill.flush_offsets, 0);
@@ -2147,7 +2167,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         group.Reset();
         if (!eof_) {
           spill.PrepareFloatingRows(plan, budget_);
-          group.Init(&spill.memory, spill.float_rows ? *spill.float_rows : plan);
+          group.Init(&spill.context_memory[spill.source], spill.float_rows ? *spill.float_rows : plan);
         }
         ++spill.source;
         position = 0;
@@ -2169,6 +2189,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         return InvokeResult::Ready;
       }
       if (spill.runs.empty()) {
+        DrainOrdered();
+        if (!ordered_.empty()) {
+          std::lock_guard lock(output_->mutex);
+          if (output_->Full()) return output_->BlockProducer();
+          return InvokeResult::Ready;
+        }
         {
           std::lock_guard lock(output_->mutex);
           if (collect_) output_->table.emplace(MakeTable(plan.schema, collected_resource_, std::move(collected_)));
@@ -2178,11 +2204,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         return InvokeResult::Ready;
       }
       if (!collect_) {
+        DrainOrdered();
         // A published batch stays on the working budget until its consumer
         // takes it. Reading the next frame on top of it can exceed a budget
         // that fits one partition, so wait for the output slot first.
         std::lock_guard lock(output_->mutex);
-        if (output_->batch) return output_->BlockProducer();
+        if (!ordered_.empty() || output_->batch) return output_->BlockProducer();
       }
       if (!group.state && !spill.splitting && !spill.frame) {
         const auto width = ReplayWidth();
@@ -2254,6 +2281,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 
     auto& target = *group.state;
     if (position == target.size()) {
+      DrainOrdered();
+      if (!ordered_.empty()) {
+        std::lock_guard lock(output_->mutex);
+        if (output_->Full()) return output_->BlockProducer();
+        return InvokeResult::Ready;
+      }
       group.Reset();
       position = 0;
       if (spill.replays.empty() || ++spill.publish_replay == spill.replays.size()) {
@@ -2268,10 +2301,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       spill.Write(query, budget_, spill.prefixes, batch, 0, resource_.get());
     } else {
       const auto max_rows = SpillPublishRows(1);
+      const bool multi_buffer = max_rows > 1024;
+      if (ordered_.front_ready()) DrainOrdered();
       {
         std::lock_guard lock(output_->mutex);
-        const bool multi_buffer = max_rows > 1024;
-        if (multi_buffer ? output_->Full() : output_->batch.has_value())
+        if (output_->stopped) return InvokeResult::Finished;
+        if (!ordered_.available(0) || (multi_buffer ? output_->Full() : output_->batch.has_value()))
           return output_->BlockProducer();
       }
       auto n = GroupBatchRows(target, position, target.size(), max_rows);
@@ -2287,12 +2322,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       position += n;
       if (batch) {
-        std::lock_guard lock(output_->mutex);
-        if (output_->stopped) return InvokeResult::Finished;
-        output_->CountOutput(batch->num_rows());
-        if (collect_) collected_.push_back(std::move(*batch));
-        else output_->PushBatch(std::move(*batch), next_ordinal_++);
-        output_->Notify();
+        ordered_.Reserve(0, next_ordinal_++, 1);
+        ordered_.Publish(0, std::move(batch));
+        DrainOrdered();
       }
     }
     return InvokeResult::Ready;
