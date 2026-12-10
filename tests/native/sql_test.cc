@@ -476,6 +476,29 @@ void DecorrelationEdgeCaseTests() {
   ExpectThrows([&] {
     (void)s.Sql("SELECT id FROM users WHERE id = 1 OR (SELECT COUNT(*) FROM items WHERE items.uid = users.id) > 0");
   }, ErrorCode::NotImplemented);
+
+  // 8. Parameter inference and execution through mark subqueries (IN and correlated residual EXISTS).
+  {
+    auto stmt = sql::ParseStatement(
+        "SELECT id FROM users WHERE id = $1 OR id IN (SELECT y FROM clean_sub WHERE y > $2) ORDER BY id");
+    auto inf = sql::InferParameterTypes(s, stmt);
+    CHECK(inf.size() == 2 && inf[0] == Type::Int64 && inf[1] == Type::Int64);
+    sql::BoundParam p1{.type = Type::Int64, .is_null = false, .int_val = 3};
+    sql::BoundParam p2{.type = Type::Int64, .is_null = false, .int_val = 1};
+    auto res = sql::PlanStatement(s, stmt, {}, {p1, p2}).Collect();
+    CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{2, 3}));
+  }
+  {
+    auto stmt = sql::ParseStatement(
+        "SELECT id FROM users WHERE id = $1 OR EXISTS (SELECT 1 FROM items WHERE items.uid = users.id AND items.val > $2) "
+        "ORDER BY id");
+    auto inf = sql::InferParameterTypes(s, stmt);
+    CHECK(inf.size() == 2 && inf[0] == Type::Int64 && inf[1] == Type::Int64);
+    sql::BoundParam p1{.type = Type::Int64, .is_null = false, .int_val = 3};
+    sql::BoundParam p2{.type = Type::Int64, .is_null = false, .int_val = 15};
+    auto res = sql::PlanStatement(s, stmt, {}, {p1, p2}).Collect();
+    CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{1, 3}));
+  }
 }
 
 void JoinsPushdownAndCteTests() {

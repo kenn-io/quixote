@@ -837,6 +837,16 @@ def test_subquery_marks_in_expressions_match_duckdb():
         "SELECT sum(CASE WHEN rep IN (SELECT rep FROM reps WHERE team = 'a') THEN qty ELSE 0 END) AS s FROM sales",
         "SELECT count(*) FILTER (WHERE rep IN (SELECT rep FROM reps WHERE team = 'a')) AS c FROM sales",
         "SELECT id FROM sales ORDER BY (rep IN (SELECT rep FROM reps)) DESC NULLS LAST, id",
+        "SELECT id, NULL IN (SELECT rep FROM reps) AS a, rep IN (SELECT NULL) AS b, "
+        "rep IN (VALUES (NULL)) AS c, rep IN (SELECT NULL FROM reps) AS d, "
+        "rep NOT IN (SELECT NULL FROM empty_reps) AS e FROM sales ORDER BY id",
+        "SELECT id FROM sales WHERE rep IN (SELECT NULL FROM reps) ORDER BY id",
+        "SELECT id FROM sales WHERE rep NOT IN (SELECT NULL FROM reps) ORDER BY id",
+        # Top-level correlated NOT IN with non-equality residual (and NOT (rep IN ...)).
+        "SELECT id FROM sales s WHERE rep NOT IN "
+        "(SELECT r.rep FROM reps_with_null r WHERE r.team = s.team AND r.quota > s.qty) ORDER BY id",
+        "SELECT id FROM sales s WHERE NOT (rep IN "
+        "(SELECT r.rep FROM reps_with_null r WHERE r.team = s.team AND r.quota > s.qty)) ORDER BY id",
         # Multiple subqueries in one expression, nested probe, empty outer table, cross-type coercion.
         "SELECT id FROM sales s WHERE rep IN (SELECT rep FROM reps WHERE team = 'a') "
         "OR EXISTS (SELECT 1 FROM reps r WHERE r.team = s.team AND r.quota > s.amount) ORDER BY id",
@@ -879,3 +889,71 @@ def test_subquery_marks_in_expressions_match_duckdb():
         db.execute("DELETE FROM sales_mut WHERE qty > 15 OR rep IN (SELECT rep FROM reps WHERE team = 'a')")
         want_del = db.sql("SELECT id FROM sales_mut ORDER BY id").to_arrow_table().to_pylist()
         assert got_del == want_del
+
+        # Swapped-join paths (outer smaller than inner) across uncorrelated, correlated equi, and
+        # correlated non-equality IN/NOT IN and EXISTS/NOT EXISTS marks.
+        small_outer = pa.table({
+            "id": pa.array([1, 2, 3], pa.int64()),
+            "team": pa.array(["a", "b", None], pa.string()),
+            "rep": pa.array(["r1", None, "r99"], pa.string()),
+            "amount": pa.array([50, 100, 10], pa.int64()),
+        })
+        large_inner = pa.table({
+            "rep": pa.array([f"r{i}" if i % 5 != 0 else None for i in range(30)], pa.string()),
+            "team": pa.array(["a" if i % 2 == 0 else "b" for i in range(30)], pa.string()),
+            "quota": pa.array([i * 10 for i in range(30)], pa.int64()),
+        })
+        s.register("small_outer", small_outer)
+        s.register("large_inner", large_inner)
+        db.register("small_outer", small_outer)
+        db.register("large_inner", large_inner)
+        swapped_queries = [
+            "SELECT id, rep IN (SELECT rep FROM large_inner) AS m, rep NOT IN (SELECT rep FROM large_inner) AS nm "
+            "FROM small_outer ORDER BY id",
+            "SELECT id, rep IN (SELECT r.rep FROM large_inner r WHERE r.team = o.team) AS m, "
+            "rep NOT IN (SELECT r.rep FROM large_inner r WHERE r.team = o.team) AS nm FROM small_outer o ORDER BY id",
+            "SELECT id, EXISTS (SELECT 1 FROM large_inner r WHERE r.team = o.team) AS e, "
+            "NOT EXISTS (SELECT 1 FROM large_inner r WHERE r.team = o.team) AS ne FROM small_outer o ORDER BY id",
+            "SELECT id, rep IN (SELECT r.rep FROM large_inner r WHERE r.team = o.team AND r.quota > o.amount) AS m, "
+            "rep NOT IN (SELECT r.rep FROM large_inner r WHERE r.team = o.team AND r.quota > o.amount) AS nm "
+            "FROM small_outer o ORDER BY id",
+            "SELECT id, EXISTS (SELECT 1 FROM large_inner r WHERE r.team = o.team AND r.quota > o.amount) AS e, "
+            "NOT EXISTS (SELECT 1 FROM large_inner r WHERE r.team = o.team AND r.quota > o.amount) AS ne "
+            "FROM small_outer o ORDER BY id",
+        ]
+        for sql in swapped_queries:
+            got = pa.table(s.sql(sql).collect())
+            want = db.sql(sql).to_arrow_table()
+            assert got.to_pylist() == want.to_pylist(), f"swapped-join mismatch on: {sql}"
+
+        # Structural plan-size guard: multiple correlated non-equality marks must scale linearly,
+        # not exponentially (no duplicated outer subplan per mark).
+        three_in = s.sql(
+            "SELECT count(*) AS n FROM sales s WHERE qty > 100 "
+            "OR rep IN (SELECT r.rep FROM reps r WHERE r.team = s.team AND r.quota > s.amount + 0) "
+            "OR rep IN (SELECT r.rep FROM reps r WHERE r.team = s.team AND r.quota > s.amount + 1) "
+            "OR rep IN (SELECT r.rep FROM reps r WHERE r.team = s.team AND r.quota > s.amount + 2)"
+        )
+        assert three_in.explain().count("join (") == 3
+        assert three_in.explain().count("table") == 4
+        assert pa.table(three_in.collect()).to_pylist() == db.sql(
+            "SELECT count(*) AS n FROM sales s WHERE qty > 100 "
+            "OR rep IN (SELECT r.rep FROM reps r WHERE r.team = s.team AND r.quota > s.amount + 0) "
+            "OR rep IN (SELECT r.rep FROM reps r WHERE r.team = s.team AND r.quota > s.amount + 1) "
+            "OR rep IN (SELECT r.rep FROM reps r WHERE r.team = s.team AND r.quota > s.amount + 2)"
+        ).to_arrow_table().to_pylist()
+
+        three_ex = s.sql(
+            "SELECT count(*) AS n FROM sales s WHERE qty > 100 "
+            "OR EXISTS (SELECT 1 FROM reps r WHERE r.team = s.team AND r.quota > s.amount + 0) "
+            "OR EXISTS (SELECT 1 FROM reps r WHERE r.team = s.team AND r.quota > s.amount + 1) "
+            "OR EXISTS (SELECT 1 FROM reps r WHERE r.team = s.team AND r.quota > s.amount + 2)"
+        )
+        assert three_ex.explain().count("join (") == 3
+        assert three_ex.explain().count("table") == 4
+        assert pa.table(three_ex.collect()).to_pylist() == db.sql(
+            "SELECT count(*) AS n FROM sales s WHERE qty > 100 "
+            "OR EXISTS (SELECT 1 FROM reps r WHERE r.team = s.team AND r.quota > s.amount + 0) "
+            "OR EXISTS (SELECT 1 FROM reps r WHERE r.team = s.team AND r.quota > s.amount + 1) "
+            "OR EXISTS (SELECT 1 FROM reps r WHERE r.team = s.team AND r.quota > s.amount + 2)"
+        ).to_arrow_table().to_pylist()

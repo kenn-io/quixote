@@ -1277,11 +1277,13 @@ Still open at 64 cores:
 - **`IN`, `NOT IN`, `EXISTS` and `NOT EXISTS` in expression contexts:**
   uncorrelated and correlated `IN`/`NOT IN` and `EXISTS`/`NOT EXISTS` now
   lower to Boolean mark columns inside `OR`, `NOT`, `CASE`, `SELECT`,
-  `HAVING`, `ORDER BY`, `GROUP BY` keys and aggregate arguments/filters, with
-  three-valued null semantics matching DuckDB 2.0.1. Existing top-level `WHERE`
-  conjunct rewrites and all 22 TPC-H plans are unchanged, and no join operator
-  was modified (so existing join hot paths were not altered and were not
-  measured on this host).
+  `HAVING`, `ORDER BY`, positional/aliased `GROUP BY` keys and aggregate
+  arguments/filters, with three-valued null semantics matching DuckDB 2.0.1.
+  Top-level correlated `NOT IN` with non-equality correlation predicates and
+  untyped `NULL` columns in uncorrelated `IN` subqueries also work through the
+  same path. Existing top-level `WHERE` conjunct rewrites and all 22 TPC-H
+  plans are unchanged, and no join operator was modified (so existing join hot
+  paths were not altered and were not measured on this host).
 - ADBC 1.1 driver: `Quixote::adbc` (static) and `libquixote_adbc` (exports only
   `AdbcDriverInit` and `QuixoteAdbcDriverInit`; links no Arrow, Python or Parquet
   shared library), bundled in the Python package as `quixote.adbc`. Checked by
