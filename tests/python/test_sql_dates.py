@@ -935,6 +935,53 @@ def test_runtime_intervals_and_date_diff_match_duckdb():
         assert str_got.to_pylist() == str_want.to_pylist()
         assert str_got["h"].to_pylist()[0] == 10
 
+        # Coarser TIME peers keep fractional seconds from time strings, and zoned timestamp
+        # peers apply explicit UTC offsets in string operands (matching DuckDB).
+        str_peer = pa.table(session.sql(
+            "SELECT date_diff('millisecond', t32s, '00:00:00.500') AS ms_s,"
+            " date_diff('millisecond', '00:00:00.500', t32s) AS ms_s_rev,"
+            " date_diff('microsecond', t32s, '00:00:00.500001') AS us_s,"
+            " date_diff('microsecond', t32ms, '00:00:01.500500') AS us_ms,"
+            " date_diff('hour', ts_ny, '2024-03-10 08:30:00+02:00') AS ny_off,"
+            " date_diff('hour', TIMESTAMPTZ '2024-01-01 00:00:00+00:00', '2024-01-01 02:00:00+02:00') AS utc_off,"
+            " date_diff('hour', '2024-01-01 02:00:00+02:00', TIMESTAMPTZ '2024-01-01 00:00:00+00:00') AS utc_off_rev,"
+            " date_diff('hour', TIMESTAMP '2024-01-01 00:00:00', '2024-01-01 02:00:00+02:00') AS naive_off"
+            " FROM units"
+        ).collect())
+        assert str_peer["ms_s"].to_pylist() == [500, -3599500, None]
+        assert str_peer["ms_s_rev"].to_pylist() == [-500, 3599500, None]
+        assert str_peer["us_s"].to_pylist() == [500001, -3599499999, None]
+        assert str_peer["us_ms"].to_pylist() == [500, -5398999500, None]
+        assert str_peer["ny_off"].to_pylist() == [0, None, None]
+        want_off = db.sql(
+            "SELECT date_diff('hour', TIMESTAMPTZ '2024-01-01 00:00:00+00:00', '2024-01-01 02:00:00+02:00') AS utc_off,"
+            " date_diff('hour', '2024-01-01 02:00:00+02:00', TIMESTAMPTZ '2024-01-01 00:00:00+00:00') AS utc_off_rev,"
+            " date_diff('hour', TIMESTAMP '2024-01-01 00:00:00', '2024-01-01 02:00:00+02:00') AS naive_off"
+        ).to_arrow_table().to_pylist()[0]
+        assert str_peer["utc_off"].to_pylist()[0] == want_off["utc_off"] == 0
+        assert str_peer["utc_off_rev"].to_pylist()[0] == want_off["utc_off_rev"] == 0
+        assert str_peer["naive_off"].to_pylist()[0] == want_off["naive_off"] == 2
+
+        # Untyped NULL paired with TIME in date_diff infers TIME in either operand order (matching DuckDB).
+        null_tm = pa.table(session.sql(
+            "SELECT date_diff('hour', tm1, NULL) AS a, date_diff('hour', NULL, tm1) AS b FROM t ORDER BY id"
+        ).collect())
+        want_null_tm = db.sql(
+            "SELECT date_diff('hour', tm1, NULL) AS a, date_diff('hour', NULL, tm1) AS b FROM t ORDER BY id"
+        ).to_arrow_table()
+        assert null_tm.to_pylist() == want_null_tm.to_pylist()
+
+        # Unbound parameter paired with TIME infers TIME instead of prematurely defaulting to TIMESTAMP.
+        adbc_dbapi = pytest.importorskip("adbc_driver_manager.dbapi")
+        import quixote.adbc as qadbc
+        _ = adbc_dbapi
+        with qadbc.connect(db_kwargs={"quixote.cpu_threads": "2"}) as conn, conn.cursor() as cur:
+            cur.adbc_ingest("t_time", pa.table({"tm": pa.array([3600_000_000], pa.time64("us"))}), mode="create")
+            assert cur.adbc_prepare("SELECT date_diff('hour', tm, ?) FROM t_time").field(0).type == pa.time64("us")
+            assert cur.adbc_prepare("SELECT date_diff('hour', ?, tm) FROM t_time").field(0).type == pa.time64("us")
+            cur.execute("SELECT date_diff('hour', tm, ?) AS d FROM t_time", parameters=(datetime.time(4, 0, 0),))
+            assert cur.fetchall() == [(3,)]
+
         # Mixing Date and Time in date_diff reports incompatible temporal operands regardless of order.
         with pytest.raises(TypeError, match="compatible temporal"):
             session.sql("SELECT date_diff('day', d, tm1) FROM t").collect()
@@ -962,11 +1009,11 @@ def test_runtime_intervals_and_date_diff_match_duckdb():
             session.sql("SELECT ts_min - INTERVAL '1 month' FROM extreme").collect()
         deferred = pa.table(session.sql(
             "SELECT CASE WHEN flag = 1 THEN d + INTERVAL '1 month' ELSE DATE '2024-01-01' END AS dm,"
-            " CASE WHEN flag = 1 THEN ts_min + INTERVAL '0 month' ELSE TIMESTAMP '1970-01-01 00:00:00' END AS tn"
+            " CASE WHEN flag = 1 THEN ts_min - INTERVAL '1 month' ELSE TIMESTAMP '1970-01-01 00:00:00' END AS tn"
             " FROM extreme ORDER BY flag"
         ).collect())
         assert deferred["dm"].to_pylist() == [datetime.date(2024, 1, 1), datetime.date(1970, 2, 1)]
-        assert deferred["tn"].to_pylist() == [datetime.datetime(1970, 1, 1), datetime.datetime(1970, 1, 1)]
+        assert deferred["tn"].to_pylist() == [datetime.datetime(1970, 1, 1), datetime.datetime(1969, 12, 1)]
 
         # ts - ts raises NotImplementedError cleanly (no INTERVAL column type yet).
         with pytest.raises(NotImplementedError, match="date_diff"):

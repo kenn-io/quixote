@@ -2322,18 +2322,25 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         const std::string unit = NormalizeIntervalUnit(
             RequireConstString(ast.args[0], "DATEDIFF unit"), ast.args[0].pos, "DATEDIFF");
         const Type def_t = IsDateOnlyIntervalUnit(unit) ? Type::Date32 : Type::TimestampUs();
-        auto start = BindExpr(st, ast.args[1], cols, group_env, windows, def_t);
-        auto end = BindExpr(st, ast.args[2], cols, group_env, windows, def_t);
+        auto start = BindExpr(st, ast.args[1], cols, group_env, windows);
+        auto end = BindExpr(st, ast.args[2], cols, group_env, windows);
+        auto null_target = [&](const BoundVal& peer) {
+          return (peer.literal_ast && peer.literal_ast->kind == ExprKind::String) ? def_t : peer.type;
+        };
         if (start.is_untyped_null && end.is_untyped_null) {
           start = CoerceTo(st, std::move(start), def_t, ast.pos);
           end = CoerceTo(st, std::move(end), def_t, ast.pos);
         } else if (start.is_untyped_null) {
-          start = CoerceTo(st, std::move(start), end.type, ast.pos);
+          start = CoerceTo(st, std::move(start), null_target(end), ast.pos);
         } else if (end.is_untyped_null) {
-          end = CoerceTo(st, std::move(end), start.type, ast.pos);
+          end = CoerceTo(st, std::move(end), null_target(start), ast.pos);
         }
         auto string_target = [](Type peer) {
-          return peer.is_time() ? peer : Type::TimestampUs();
+          if (peer.is_time()) return peer.unit() == TimeUnit::Nano ? peer : Type::Time(TimeUnit::Micro);
+          if (peer.id() == TypeId::Timestamp) {
+            return Type::Timestamp(peer.unit() == TimeUnit::Nano ? TimeUnit::Nano : TimeUnit::Micro, peer.timezone());
+          }
+          return Type::TimestampUs();
         };
         if (start.literal_ast && start.literal_ast->kind == ExprKind::String)
           start = CoerceTo(st, std::move(start), string_target(end.type), ast.args[1].pos);

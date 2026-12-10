@@ -223,7 +223,8 @@ yet. An unsupported form raises `NotImplementedError` or `ValueError`.
 Not supported yet: unquoted columns or aliases named `current_date` or
 `current_timestamp` in ambiguous joins, compound `ORDER BY` expressions, or
 post-aggregation scopes (quote them as `"current_date"` / `"current_timestamp"`
-so they never fall back to the clock).
+so they never fall back to the clock); dates outside the microsecond timestamp
+range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 
 ### Strings and patterns
 
