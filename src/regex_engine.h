@@ -20,6 +20,8 @@ class RegexMatcher {
   bool Like(std::string_view text);
   std::string_view Extract(std::string_view text, int group);
   bool Replace(std::string_view text, bool all, size_t limit, std::pmr::string& output);
+  bool ReplaceView(std::string_view text, bool all, size_t limit,
+                   std::pmr::string& scratch, std::string_view& result);
 
  private:
   struct Thread {
@@ -28,7 +30,8 @@ class RegexMatcher {
   };
   using Queue = std::pmr::vector<Thread>;
   bool Find(std::string_view text, size_t start, bool existence_only);
-  void Add(Queue& queue, Thread thread, std::string_view text, size_t pos);
+  void Add(Queue& queue, int pc, const std::array<size_t, 20>& slots,
+           std::string_view text, size_t pos, size_t nslots);
   void IndexSuffixes(std::string_view text);
   const RegexProgram& program_;
   Queue current_, next_, pending_;

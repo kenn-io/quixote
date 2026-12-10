@@ -682,11 +682,18 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         }
         case Op::RegexpLike: out.values[row] = regex->Like(text_at(row)); break;
         case Op::RegexpExtract: out.strings[row] = regex->Extract(text_at(row), expr.value); break;
-        case Op::RegexpReplace:
-          out.building.clear();
-          failed = !regex->Replace(text_at(row), expr.value != 0, max_bytes, out.building);
-          if (!failed) out.strings[row] = out.built.Copy(out.building);
+        case Op::RegexpReplace: {
+          const auto input_text = text_at(row);
+          std::string_view replaced;
+          failed = !regex->ReplaceView(input_text, expr.value != 0, max_bytes, out.building, replaced);
+          if (!failed) {
+            const bool borrowed = replaced.empty() ||
+                (replaced.data() >= input_text.data() &&
+                 replaced.data() + replaced.size() <= input_text.data() + input_text.size());
+            out.strings[row] = borrowed ? replaced : out.built.Copy(replaced);
+          }
           break;
+        }
         case Op::Replace: {
           auto text = text_at(row);
           const auto replacement = *ReadString(right, row);
