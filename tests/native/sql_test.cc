@@ -2843,11 +2843,27 @@ void TemporalCastAndComparisonTests() {
   CHECK(BoolValues(r, 6) == (std::vector<std::optional<bool>>{true, false, std::nullopt}));
 }
 
+void CurrentDateAndTimestampTests() {
+  auto rt = Runtime::Make({2, 1, 16ULL << 20});
+  Session s(rt, 4ULL << 20);
+  auto r = s.Sql("SELECT current_date, today(), current_timestamp, now(),"
+                 " current_date = today(), current_timestamp = now()").Collect();
+  CHECK(r.schema().fields[0].type == Type::Date32);
+  CHECK(r.schema().fields[1].type == Type::Date32);
+  CHECK(r.schema().fields[2].type == Type::TimestampUtc());
+  CHECK(r.schema().fields[3].type == Type::TimestampUtc());
+  CHECK(BoolValues(r, 4) == (std::vector<std::optional<bool>>{true}));
+  CHECK(BoolValues(r, 5) == (std::vector<std::optional<bool>>{true}));
+  ExpectThrows([&] { (void)s.Sql("SELECT now(1)"); }, ErrorCode::Invalid, "takes no arguments");
+  ExpectThrows([&] { (void)s.Sql("SELECT today(1)"); }, ErrorCode::Invalid, "takes no arguments");
+}
+
 }  // namespace
 
 int main() {
   DeclaredPrimaryKeyTests();
   TemporalCastAndComparisonTests();
+  CurrentDateAndTimestampTests();
   ParserAndDepthTests();
   ExpressionsAndTypedNullTests();
   DecorrelationEdgeCaseTests();

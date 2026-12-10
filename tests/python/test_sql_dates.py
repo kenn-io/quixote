@@ -348,3 +348,106 @@ def test_temporal_casts_and_comparisons_match_duckdb():
             got_c = pa.table(session.sql(cast_sql).collect())
             assert got_c["v"].type == want_type, cast_sql
             assert got_c["v"].to_pylist() == [want_val], cast_sql
+
+
+def test_current_date_and_timestamp():
+    import datetime
+    import duckdb
+
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        db.execute("SET TimeZone = 'UTC'")
+        before = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0) - datetime.timedelta(seconds=1)
+        out = pa.table(session.sql(
+            "SELECT current_date AS cd, today() AS td, current_date() AS cd2,"
+            " current_timestamp AS ct, now() AS nw,"
+            " current_date = today() AS d_eq, current_timestamp = now() AS ts_eq"
+        ).collect())
+        after = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=1)
+
+        duck_types = db.sql(
+            "SELECT current_date AS cd, today() AS td, current_date() AS cd2,"
+            " current_timestamp AS ct, now() AS nw"
+        ).to_arrow_table().schema.types
+        assert out.schema.types[:5] == duck_types
+        row = out.to_pylist()[0]
+        assert row["d_eq"] is True and row["ts_eq"] is True
+        assert row["cd"] == row["td"] == row["cd2"] == row["ct"].date()
+        assert row["ct"] == row["nw"]
+        assert before <= row["ct"] <= after
+
+        # Statement consistency across batches, CTEs, subqueries, UNION, and views.
+        b1 = pa.record_batch({"k": pa.array([1, 2, 3], pa.int32())})
+        b2 = pa.record_batch({"k": pa.array([4, 5, 6], pa.int32())})
+        session.register("nums", pa.Table.from_batches([b1, b2]))
+        session.execute("CREATE VIEW v_now AS SELECT now() AS ts, current_date AS d")
+        cons = pa.table(session.sql("""
+            WITH c AS (SELECT now() AS cts, current_date AS cd)
+            SELECT
+                count(DISTINCT now()) AS distinct_now,
+                count(DISTINCT current_date) AS distinct_cd,
+                sum(CASE WHEN now() = current_timestamp THEN 1 ELSE 0 END) AS all_ts_eq,
+                sum(CASE WHEN current_date = today() THEN 1 ELSE 0 END) AS all_d_eq,
+                sum(CASE WHEN now() = c.cts THEN 1 ELSE 0 END) AS cte_eq,
+                sum(CASE WHEN now() = v_now.ts THEN 1 ELSE 0 END) AS view_ts_eq,
+                sum(CASE WHEN current_date = v_now.d THEN 1 ELSE 0 END) AS view_d_eq,
+                sum(CASE WHEN year(now()) = year(current_date)
+                              AND month(now()) = month(current_date)
+                              AND day(now()) = day(current_date) THEN 1 ELSE 0 END) AS utc_parts_eq
+            FROM nums CROSS JOIN c CROSS JOIN v_now
+        """).collect()).to_pylist()[0]
+        assert cons == {
+            "distinct_now": 1,
+            "distinct_cd": 1,
+            "all_ts_eq": 6,
+            "all_d_eq": 6,
+            "cte_eq": 6,
+            "view_ts_eq": 6,
+            "view_d_eq": 6,
+            "utc_parts_eq": 6,
+        }
+        # Scalar subquery and UNION ALL also see the exact same statement instant.
+        sub_eq = pa.table(session.sql(
+            "SELECT now() = (SELECT now()) AS sq_eq,"
+            " (SELECT count(DISTINCT ts) FROM (SELECT now() AS ts UNION ALL SELECT current_timestamp AS ts) u) AS u_cnt"
+        ).collect()).to_pylist()[0]
+        assert sub_eq == {"sq_eq": True, "u_cnt": 1}
+
+        # Works with intervals, arithmetic, aggregates, and empty input.
+        arith = pa.table(session.sql(
+            "SELECT (current_date + INTERVAL '1' DAY) - current_date AS d_delta,"
+            " (current_date + 7) - today() AS int_delta,"
+            " (now() + INTERVAL '1' HOUR) > current_timestamp AS ts_gt,"
+            " count(*) AS cnt, current_date AS cd, now() AS nw FROM nums"
+        ).collect()).to_pylist()[0]
+        assert arith["d_delta"] == 1
+        assert arith["int_delta"] == 7
+        assert arith["ts_gt"] is True
+        assert arith["cnt"] == 6
+
+        session.register("empty_nums", pa.table({"k": pa.array([], pa.int32())}))
+        empty_out = pa.table(session.sql("SELECT current_date AS d, now() AS ts FROM empty_nums").collect())
+        assert empty_out.num_rows == 0
+        assert empty_out.schema.types == [pa.date32(), pa.timestamp("us", tz="UTC")]
+
+        # Quoted and qualified identifiers named current_date / current_timestamp still resolve as columns.
+        session.register("shadow", pa.table({
+            "current_date": pa.array([42], pa.int32()),
+            "current_timestamp": pa.array([99], pa.int32()),
+        }))
+        sh = pa.table(session.sql(
+            'SELECT "current_date" AS qd, shadow.current_date AS qfd,'
+            ' "current_timestamp" AS qt, current_date AS fn_d FROM shadow'
+        ).collect()).to_pylist()[0]
+        assert sh["qd"] == 42 and sh["qfd"] == 42 and sh["qt"] == 99
+        assert isinstance(sh["fn_d"], datetime.date)
+
+        # DML (INSERT / UPDATE) uses current_date / now().
+        session.execute("CREATE TABLE log (d DATE, ts TIMESTAMPTZ)")
+        session.execute("INSERT INTO log VALUES (current_date, now())")
+        logged = pa.table(session.sql("SELECT d, ts FROM log").collect()).to_pylist()[0]
+        assert logged["d"] == logged["ts"].date()
+
+        # Passing arguments is rejected.
+        for bad in ["SELECT now(1)", "SELECT today(1)", "SELECT current_date(1)", "SELECT current_timestamp(1)"]:
+            with pytest.raises(ValueError):
+                session.sql(bad).collect()

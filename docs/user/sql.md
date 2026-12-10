@@ -182,6 +182,9 @@ yet. An unsupported form raises `NotImplementedError` or `ValueError`.
   timestamps). Casting a zoned timestamp to `VARCHAR` formats in UTC with `+00`.
   Comparing a `DATE` or `TIMESTAMP` column with a `VARCHAR` column requires an
   explicit `CAST` (quoted string literals still coerce directly).
+- `current_date` (`today()`, `current_date()`) returns the UTC `DATE` and
+  `current_timestamp` (`now()`) returns the UTC `TIMESTAMPTZ` (microseconds).
+  All calls within one statement return the same instant.
 
 ### Strings and patterns
 

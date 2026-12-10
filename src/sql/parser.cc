@@ -1577,6 +1577,15 @@ class Parser {
       if (!quoted && MatchSym("(")) {
         return ParseFunctionCall(p, folded);
       }
+      // Niladic SQL current date/time expressions (quoted or qualified forms stay column names).
+      if (!quoted && (folded == "current_date" || folded == "current_timestamp") && !AtSym(".")) {
+        ExprAst call;
+        call.kind = ExprKind::Call;
+        call.pos = p;
+        call.text = folded;
+        FinalizeExpr(call);
+        return call;
+      }
       // Qualified column or table.* or struct field access (a.b or a.b.c)
       if (MatchSym(".")) {
         if (MatchSym("*")) {

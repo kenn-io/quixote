@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -185,6 +186,16 @@ struct PlannerState {
   // Uncorrelated IN subqueries planned during join-region pushdown checks that were
   // deferred (not selective or throwing probe cast) so DecorrelateInSubquery reuses them.
   std::vector<std::pair<const QueryAst*, Relation>> cached_uncorr_in;
+  // Wall-clock UTC instant captured once per statement so current_date, today(),
+  // current_timestamp, and now() return one consistent value across the whole statement.
+  int64_t statement_time_us = std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+
+  std::chrono::sys_days StatementDate() const {
+    constexpr int64_t kDayUs = 86400LL * 1000000LL;
+    const int64_t days = statement_time_us / kDayUs - (statement_time_us % kDayUs < 0);
+    return std::chrono::sys_days{std::chrono::days{days}};
+  }
 
   std::string FreshCol(std::string_view prefix = "__c") {
     return std::string(prefix) + std::to_string(next_col_id++);
