@@ -139,6 +139,9 @@ Expr Expr::Modulo(Expr other) const {
 Expr Expr::Greater(Expr other) const { return other.Less(*this); }
 Expr Expr::GreaterEqual(Expr other) const { return other.LessEqual(*this); }
 Expr Expr::Cast(Type type) const { return detail::ExprAccess::Make({detail::Op::Cast, {}, 0, type, node_}); }
+Expr detail::ExprAccess::RoundingCast(Expr expr, Type type) {
+  return Make({detail::Op::Cast, {}, 1, type, std::move(expr.node_)});
+}
 Expr Expr::Negate() const { return detail::ExprAccess::Make({detail::Op::Negate, {}, 0, Type::Int64, node_}); }
 Expr Expr::Avg() const { return detail::ExprAccess::Make({detail::Op::Avg, {}, 0, Type::Int64, node_}); }
 Expr Expr::StddevSamp() const { return detail::ExprAccess::Make({detail::Op::StddevSamp, {}, 0, Type::Int64, node_}); }
@@ -998,6 +1001,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       return binding;
     }
     result->left = left.expr;
+    result->value = node.op == Op::Cast ? node.value : 0;
     result->type = binding.field.type = node.op == Op::Cast ? node.type : left.field.type;
     result->nullable = binding.field.nullable = left.field.nullable;
     binding.field.name = (node.op == Op::Cast ? "cast(" : "negate(") + left.field.name + ")";

@@ -47,6 +47,7 @@ struct ExprAccess {
   static Expr ConcatWs(Expr separator, std::vector<Expr> values);
   static Expr IsDistinctFrom(Expr left, Expr right, bool negated = false);
   static Expr SimpleCase(Expr operand, std::vector<Expr> when_then, Expr else_expr);
+  static Expr RoundingCast(Expr expr, Type type);
 };
 struct RegexProgram;
 struct BoundExpr {

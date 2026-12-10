@@ -51,7 +51,7 @@ inline bool FitsInteger(Int128 value, Type type) {
   const auto minimum = IntegerMinimum(type);
   return value >= minimum && value <= minimum + (Int128{1} << type.integer_bits()) - 1;
 }
-bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result);
+bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round = false);
 Column GatherStrings(const std::shared_ptr<QueryBudget>&, const Column&, std::span<const uint32_t>);
 bool TryDecimal64(const BoundExpr&, const Vector&, const Vector&, size_t, KernelScratch::Slot&);
 bool ExtendedOp(const BoundExpr&);

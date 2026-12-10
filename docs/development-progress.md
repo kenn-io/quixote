@@ -1411,6 +1411,14 @@ Still open at 64 cores:
   than a default Windows thread (1 MiB) or macOS secondary thread (512 KiB)
   provides.
 
+## SQL coverage
+
+- SQL `CAST` and `::` (`feature/sql-cast-rounding`) now round to match DuckDB:
+  floating-point to integer rounds ties to even, and decimal, string, and
+  floating-point-to-decimal casts round ties away from zero, with overflow
+  checks applied after rounding. Python and C++ `cast()` keep truncating toward
+  zero.
+
 See [docs/user/benchmarks.md](user/benchmarks.md) for current TPC-H reference
 numbers and reproduction steps, [docs/design/engine.md](design/engine.md) for
 architecture contracts, and [docs/user/changelog.md](user/changelog.md) for

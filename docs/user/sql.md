@@ -168,6 +168,9 @@ uses:
 - `concat(...)` skips nulls; `a || b` returns null when either side is null.
 - `date - date` returns the number of days as `int64`. `date + n` and
   `date - n` return the date `n` days away, for any integer `n`.
+- `CAST` and `::` round to match DuckDB: floating-point to integer rounds ties
+  to even, while decimal, string, and floating-point-to-decimal casts round
+  ties away from zero. Python and C++ `cast()` still truncate toward zero.
 
 These forms are not supported yet: `WITH RECURSIVE`, `NATURAL JOIN`, outer joins
 without an equality condition, custom window frames, window functions over
