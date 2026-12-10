@@ -1500,15 +1500,7 @@ std::shared_ptr<const BoundExpr> NavigationDefault(const ExprNode& node, const B
     }
   }
   if (from.id() == TypeId::Decimal128 && type.id() == TypeId::Decimal128) {
-    // DuckDB casts a decimal default to the value column's scale, rounding
-    // halves away from zero. Round the remainder to avoid intermediate overflow.
-    Int128 value = literal->decimal;
-    if (from.scale() > type.scale()) {
-      const auto divisor = DecimalPower(from.scale() - type.scale());
-      auto remainder = value % divisor;
-      value = value / divisor + (remainder >= divisor / 2) - (remainder <= -divisor / 2);
-      if (FitsDecimal(value, type)) { adjusted->decimal = value; return adjusted; }
-    } else if (ConvertNumeric(value, from, type, adjusted->decimal)) return adjusted;
+    if (ConvertNumeric(literal->decimal, from, type, adjusted->decimal, true)) return adjusted;
   }
   throw EngineError(ErrorCode::Type, "navigation default does not match the input type");
 }

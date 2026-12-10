@@ -76,9 +76,10 @@ bool ParseSqlInteger(std::string_view text, Type target, Int128& result) {
       ++i;
     }
     const size_t exp_start = i;
-    constexpr int64_t kMaxExp = 1'000'000'000;
+    constexpr int64_t kMaxExp = 32767;
     while (i < text.size() && text[i] >= '0' && text[i] <= '9') {
-      if (exp10 < kMaxExp) exp10 = exp10 * 10 + (text[i] - '0');
+      exp10 = exp10 * 10 + (text[i] - '0');
+      if (exp10 > kMaxExp) return false;
       ++i;
     }
     if (i == exp_start) return false;

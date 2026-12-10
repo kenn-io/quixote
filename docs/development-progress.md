@@ -253,6 +253,10 @@ Still open at 64 cores:
 - `Session::Sql`/`Execute` and Python `session.sql`/`execute`/`register` lower
   PostgreSQL-style SQL with DuckDB analytical conventions into `Query` plans.
   Design: [docs/design/sql-and-adbc.md](design/sql-and-adbc.md).
+- SQL `CAST`, `::`, `INSERT`, and `UPDATE` round numeric and string-to-integer
+  conversions to match DuckDB (ties to even from floating point to integer; ties
+  away from zero for decimals, strings, and floating point to decimal), while
+  Python and C++ `cast()` keep truncating toward zero.
 - DuckDB's unmodified TPC-H Q01 through Q22 SQL matches DuckDB 2.0.1 names,
   Arrow types, decimal scales, rows and order at SF 0.01
   (`tests/tools/test_tpch_sql.py`) and was checked once at SF 1 on Linux x86-64.
@@ -1410,14 +1414,6 @@ Still open at 64 cores:
   The SQL front end needs about 1.5 MiB of stack at its nesting limits, more
   than a default Windows thread (1 MiB) or macOS secondary thread (512 KiB)
   provides.
-
-## SQL coverage
-
-- SQL `CAST` and `::` (`feature/sql-cast-rounding`) now round to match DuckDB:
-  floating-point to integer rounds ties to even, and decimal, string, and
-  floating-point-to-decimal casts round ties away from zero, with overflow
-  checks applied after rounding. Python and C++ `cast()` keep truncating toward
-  zero.
 
 See [docs/user/benchmarks.md](user/benchmarks.md) for current TPC-H reference
 numbers and reproduction steps, [docs/design/engine.md](design/engine.md) for

@@ -917,6 +917,10 @@ def test_sql_cast_rounding_matches_duckdb():
             "SELECT CAST('NaN' AS INTEGER)",
             "SELECT CAST('inf' AS INTEGER)",
             "SELECT CAST('1e100' AS INTEGER)",
+            "SELECT CAST('0e999999999999' AS INTEGER)",
+            "SELECT CAST('0e2147483647' AS BIGINT)",
+            "SELECT CAST('1e-999999999999' AS INTEGER)",
+            "SELECT CAST('1e-2147483647' AS BIGINT)",
             "SELECT CAST('127.5' AS TINYINT)",
             "SELECT CAST('-128.5' AS TINYINT)",
             "SELECT CAST('-0.0' AS UTINYINT)",
@@ -941,6 +945,21 @@ def test_sql_cast_rounding_matches_duckdb():
                     with pytest.raises((ValueError, OverflowError)):
                         session.sql(f"SELECT CAST(x AS {target}) FROM {tbl_name}").collect()
 
+        # INSERT and UPDATE convert values like CAST, rounding to match DuckDB.
+        dml = (
+            "CREATE TABLE dml_round (i INTEGER, u UTINYINT, d DECIMAL(6,1));"
+            "INSERT INTO dml_round VALUES (2.5::DOUBLE, -0.5::DOUBLE, 178.38::DOUBLE),"
+            "  (3.5::DOUBLE, 2.5::DECIMAL(4,1), 0.29::DOUBLE),"
+            "  ('2.5', 0.5::DECIMAL(4,1), 178.380::DECIMAL(12,3));"
+            "UPDATE dml_round SET i = 17.999, d = 0.290::DECIMAL(12,3) WHERE i = 2;"
+        )
+        session.execute(dml)
+        db.execute(dml)
+        got_dml = pa.table(session.sql("SELECT i, u, d FROM dml_round ORDER BY i, u, d").collect())
+        want_dml = db.sql("SELECT i, u, d FROM dml_round ORDER BY i, u, d").to_arrow_table()
+        assert got_dml.schema.types == want_dml.schema.types
+        assert got_dml.to_pylist() == want_dml.to_pylist()
+
         # Python API cast() retains its documented truncation-toward-zero semantics.
         py_tbl = pa.table({
             "d": pa.array([178.38, 0.29, 17.999, 3.5, -2.5], pa.float64()),
@@ -954,7 +973,7 @@ def test_sql_cast_rounding_matches_duckdb():
             qe.col("dec3").cast(qe.Type.decimal128(12, 1)).alias("dec3_dec1"),
         )
         py_res = pa.table(q.collect()).to_pydict()
-        assert py_res["d_dec"][:2] == [Decimal("178.37"), Decimal("0.28")]
+        assert py_res["d_dec"][1:3] == [Decimal("0.28"), Decimal("17.99")]
         assert py_res["d_i64"] == [178, 0, 17, 3, -2]
         assert py_res["dec2_i64"] == [2, 3, -2, 0, 1]
         assert py_res["dec3_dec1"][:3] == [Decimal("178.3"), Decimal("0.2"), Decimal("-1.9")]
