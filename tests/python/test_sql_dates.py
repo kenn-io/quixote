@@ -742,3 +742,16 @@ def test_extract_parts_and_date_trunc_units_match_duckdb():
             datetime.date(2024, 1, 1), datetime.date(2024, 1, 1),
             datetime.date(2024, 1, 1), datetime.date(2024, 10, 1),
         ]
+
+        # Mixing EXTRACT and scalar function spellings in GROUP BY remains interchangeable.
+        for gb_sql, want_vals in [
+            ("SELECT year(d) AS y FROM t GROUP BY EXTRACT(year FROM d) ORDER BY y NULLS LAST",
+             [1969, 1970, 2020, 2023, 2024, None]),
+            ("SELECT EXTRACT(year FROM d) AS y FROM t GROUP BY year(d) ORDER BY y NULLS LAST",
+             [1969, 1970, 2020, 2023, 2024, None]),
+            ("SELECT week(d) AS w FROM t GROUP BY EXTRACT(week FROM d) ORDER BY w NULLS LAST",
+             [1, 9, 52, 53, None]),
+            ("SELECT EXTRACT(dow FROM d) AS dw FROM t GROUP BY dayofweek(d) ORDER BY dw NULLS LAST",
+             [0, 1, 2, 3, 4, None]),
+        ]:
+            assert pa.table(session.sql(gb_sql).collect())[0].to_pylist() == want_vals, gb_sql

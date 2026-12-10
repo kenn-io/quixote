@@ -1466,15 +1466,32 @@ class Parser {
       ExpectKw("from");
       auto arg = ParseExpr();
       ExpectSym(")");
-      ExprAst unit;
-      unit.kind = ExprKind::String;
-      unit.pos = p;
-      unit.text = field;
+      std::string canonical = field;
+      if (canonical == "years" || canonical == "quarters" || canonical == "months" ||
+          canonical == "weeks" || canonical == "days" || canonical == "hours" ||
+          canonical == "minutes" || canonical == "seconds") {
+        canonical.pop_back();
+      }
+      if (canonical == "dow" || canonical == "weekday") canonical = "dayofweek";
+      else if (canonical == "doy") canonical = "dayofyear";
+      else if (canonical == "weekofyear") canonical = "week";
       ExprAst call;
       call.kind = ExprKind::Call;
       call.pos = p;
-      call.text = "date_part";
-      call.args = {std::move(unit), std::move(arg)};
+      if (canonical == "year" || canonical == "quarter" || canonical == "month" ||
+          canonical == "week" || canonical == "day" || canonical == "hour" ||
+          canonical == "minute" || canonical == "second" || canonical == "dayofweek" ||
+          canonical == "isodow" || canonical == "dayofyear" || canonical == "epoch") {
+        call.text = std::move(canonical);
+        call.args = {std::move(arg)};
+      } else {
+        ExprAst unit;
+        unit.kind = ExprKind::String;
+        unit.pos = p;
+        unit.text = field;
+        call.text = "date_part";
+        call.args = {std::move(unit), std::move(arg)};
+      }
       FinalizeExpr(call);
       return call;
     }
