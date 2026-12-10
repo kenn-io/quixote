@@ -534,6 +534,17 @@ def test_strpos_expr():
             qe.col("s").strpos(qe.col("n")).alias("p"),
         ).collect())
         assert lres.to_pydict() == {"p": [5, None]}
+        mixed = pa.table({
+            "ls": pa.array(["café🎉x", None], pa.large_string()),
+            "ns": pa.array(["café🎉x", "abc"], pa.string()),
+            "ln": pa.array(["🎉", "b"], pa.large_string()),
+            "nn": pa.array(["🎉", "a"], pa.string()),
+        })
+        mres = pa.table(session.from_arrow(mixed).select(
+            qe.col("ls").strpos(qe.col("nn")).alias("large_narrow"),
+            qe.col("ns").strpos(qe.col("ln")).alias("narrow_large"),
+        ).collect())
+        assert mres.to_pydict() == {"large_narrow": [5, None], "narrow_large": [5, 2]}
         with pytest.raises(TypeError):
             session.from_arrow(table).select(qe.col("s").strpos(123)).collect()
 

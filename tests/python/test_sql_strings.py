@@ -118,6 +118,9 @@ def test_strpos_instr_position_matches_duckdb():
         "SELECT strpos(s, '') AS a, position('' IN s) AS b, strpos('', s) AS c, position(s IN '') AS d FROM t",
         "SELECT strpos('café🎉x', 'é') AS a, strpos('café🎉x', '🎉') AS b, strpos('café🎉x', 'x') AS c",
         "SELECT position('a' || 'b' IN 'xxaby') AS a, position('b' IN 'a' || 'b') AS b",
+        "SELECT position((CASE WHEN TRUE THEN 'é' ELSE 'x' END) IN s) AS a, "
+        "position(('l') IN s) AS b, position(CAST(1 AS VARCHAR) IN 'x1y') AS c FROM t",
+        "SELECT s, position('l' IN s) + 10 AS p FROM t WHERE s IS NOT NULL ORDER BY position('l' IN s), s",
         "SELECT strpos(NULL, 'a') AS a, strpos('a', NULL) AS b, instr(NULL, NULL) AS c, position(NULL IN 'a') AS d, position('a' IN NULL) AS e",
         "SELECT s FROM t WHERE position('é' IN s) > 0",
         "SELECT position FROM (VALUES (1::BIGINT), (2::BIGINT)) v(position) ORDER BY position",
@@ -135,14 +138,47 @@ def test_strpos_instr_position_matches_duckdb():
         want_e = db.sql("SELECT strpos(s, needle) AS a, position(needle IN s) AS b FROM e").to_arrow_table()
         assert got_e.schema.types == want_e.schema.types
         assert got_e.to_pylist() == want_e.to_pylist()
-        for bad in [
-            "SELECT position('a', 'ab')",
-            "SELECT position()",
-            "SELECT strpos('a')",
-            "SELECT strpos('a', 'b', 'c')",
+        # Mixed Utf8 and LargeUtf8 widths in SQL.
+        session.register("mw", pa.table({
+            "ls": pa.array(["café🎉x", None], pa.large_string()),
+            "ns": pa.array(["café🎉x", "abc"], pa.string()),
+            "ln": pa.array(["🎉", "b"], pa.large_string()),
+            "nn": pa.array(["🎉", "a"], pa.string()),
+        }))
+        assert rows(session, "SELECT strpos(ls, nn) AS a, position(ln IN ns) AS b FROM mw") == [
+            {"a": 5, "b": 5}, {"a": None, "b": 2}]
+        # Error propagation from the needle operand and NULL masking from haystack.
+        session.register("bad_n", pa.table({"x": ["not_an_int"]}))
+        assert rows(session, "SELECT strpos(NULL, CAST(CAST(x AS INT) AS VARCHAR)) AS a FROM bad_n") == [{"a": None}]
+        with pytest.raises(ValueError):
+            session.sql("SELECT strpos('abc', CAST(CAST(x AS INT) AS VARCHAR)) FROM bad_n").collect()
+        for syntax_err, pat in [
+            ("SELECT position('a', 'ab')", "expected"),
+            ("SELECT position()", "unexpected"),
+            ("SELECT strpos('a')", "requires 2"),
+            ("SELECT strpos('a', 'b', 'c')", "requires 2"),
+        ]:
+            with pytest.raises(ValueError, match=pat):
+                session.sql(syntax_err).collect()
+        for type_err in [
             "SELECT strpos(123, '1')",
             "SELECT strpos('123', 1)",
             "SELECT position(1 IN '123')",
         ]:
-            with pytest.raises((ValueError, TypeError)):
-                session.sql(bad).collect()
+            with pytest.raises(TypeError):
+                session.sql(type_err).collect()
+
+
+def test_strpos_and_position_bound_parameters():
+    adbc_dbapi = pytest.importorskip("adbc_driver_manager.dbapi")
+    import quixote.adbc as qadbc
+
+    with adbc_dbapi.connect(driver=str(qadbc.driver_path()), entrypoint="AdbcDriverInit") as conn:
+        with conn.cursor() as cur:
+            schema = cur.adbc_prepare("SELECT strpos('café🎉x', ?) AS a, position(? IN 'café🎉x') AS b")
+            assert [f.type for f in schema] == [pa.string(), pa.string()]
+            cur.execute("SELECT strpos('café🎉x', ?) AS a, position(? IN 'café🎉x') AS b, instr(?, ?) AS c",
+                        parameters=("🎉", "é", "日本語", "語"))
+            assert cur.fetchall() == [(5, 4, 3)]
+            with pytest.raises(Exception):
+                cur.execute("SELECT strpos('abc', ?)", parameters=(123,))
