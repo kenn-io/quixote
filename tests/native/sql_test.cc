@@ -570,6 +570,19 @@ void DecorrelationEdgeCaseTests() {
     auto res = sql::PlanStatement(s, stmt, {}, {p1}).Collect();
     CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{1, 2}));
   }
+  // 10. Tuple IN subquery with prepared parameters.
+  {
+    auto stmt = sql::ParseStatement(
+        "SELECT id FROM users WHERE (id, id * 10) IN (SELECT uid, val FROM items WHERE val >= $1) ORDER BY id");
+    auto inf = sql::InferParameterTypes(s, stmt);
+    CHECK(inf.size() == 1 && inf[0] == Type::Int64);
+    sql::BoundParam p1{.type = Type::Int64, .is_null = false, .int_val = 10};
+    auto res1 = sql::PlanStatement(s, stmt, {}, {p1}).Collect();
+    CHECK(IntValues(res1, 0) == (std::vector<std::optional<int64_t>>{1}));
+    sql::BoundParam p2{.type = Type::Int64, .is_null = false, .int_val = 20};
+    auto res2 = sql::PlanStatement(s, stmt, {}, {p2}).Collect();
+    CHECK(res2.num_rows() == 0);
+  }
 }
 
 void JoinsPushdownAndCteTests() {

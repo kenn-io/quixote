@@ -1427,6 +1427,18 @@ class Parser {
         return e;
       }
       auto inner = ParseExpr();
+      if (MatchSym(",")) {
+        ExprAst tup;
+        tup.kind = ExprKind::Tuple;
+        tup.pos = p;
+        tup.args.push_back(std::move(inner));
+        do {
+          tup.args.push_back(ParseExpr());
+        } while (MatchSym(","));
+        ExpectSym(")");
+        FinalizeExpr(tup);
+        return tup;
+      }
       ExpectSym(")");
       return inner;
     }

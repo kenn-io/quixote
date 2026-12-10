@@ -255,6 +255,10 @@ Not supported yet: `first()` (use `any_value()`).
 
 ### Subqueries
 
+- Tuple equality (`(a, b) = (c, d)`) and tuple `IN` lists follow PostgreSQL
+  three-valued logic, matching `(a, b) IN (SELECT ...)`, rather than DuckDB's
+  struct comparison on null fields.
+
 Not supported yet: scalar subqueries inside `OR`, `NOT` or `CASE`, a correlated
 `IN` over an aggregate that uses `HAVING` or a non-equality correlation, and an
 aggregate in a correlated subquery that reads a column of the outer query, such

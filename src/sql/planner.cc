@@ -797,7 +797,7 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
     for (const auto& p : subquery_preds) {
       if (!st.inferred_params && !has_throwing_multi && !deferred_prior_subquery &&
           p.kind == ExprKind::InSubquery && !p.flag && p.args.size() == 1 &&
-          !ContainsSubquery(p.args[0])) {
+          p.args[0].kind != ExprKind::Tuple && !ContainsSubquery(p.args[0])) {
         std::set<size_t> deps;
         CollectLeafDeps(p.args[0], leaves, deps);
         if (deps.size() == 1 && CanSafelyPushFilterOntoLeaf(leaves[*deps.begin()].query) &&
