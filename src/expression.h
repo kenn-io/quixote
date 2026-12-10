@@ -118,6 +118,20 @@ inline bool OwnsStringBytes(Op op) {
       return false;
   }
 }
+// Operations that can fail on one row, and so need an error bitmap of their own.
+inline bool CanFailOnARow(Op op) {
+  switch (op) {
+    case Op::ParseInteger:
+    case Op::ParseFloat32:
+    case Op::DateAddDays:
+    case Op::DateTrunc:
+    case Op::Abs:
+    case Op::RegexpReplace:
+      return true;
+    default:
+      return false;
+  }
+}
 enum class DateUnit { Year, Month, Day, Hour, Minute, Second };
 struct InList {
   std::optional<Type> element_type;
