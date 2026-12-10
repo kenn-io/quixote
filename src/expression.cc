@@ -121,6 +121,12 @@ Expr detail::ExprAccess::SimpleCase(Expr operand, std::vector<Expr> when_then, E
   for (auto& e : when_then) node.fields.emplace_back("", std::move(e));
   return Make(std::move(node));
 }
+Expr detail::ExprAccess::SumDistinct(Expr value) {
+  return Make({Op::SumDistinct, {}, 0, Type::Int64, value.node_});
+}
+Expr detail::ExprAccess::AvgDistinct(Expr value) {
+  return Make({Op::AvgDistinct, {}, 0, Type::Float64, value.node_});
+}
 Expr Expr::Add(Expr other) const {
   return detail::ExprAccess::Make({detail::Op::Add, {}, 0, Type::Int64, node_, other.node_});
 }
@@ -540,9 +546,22 @@ Type ConditionalType(Binding& yes, Binding& no) {
   return type;
 }
 
+bool IsDistinctAggregate(Op op) {
+  return op == Op::CountDistinct || op == Op::SumDistinct || op == Op::AvgDistinct;
+}
+
+Op BaseAggregateOp(Op op) {
+  switch (op) {
+    case Op::CountDistinct: return Op::Count;
+    case Op::SumDistinct: return Op::Sum;
+    case Op::AvgDistinct: return Op::Avg;
+    default: return op;
+  }
+}
+
 bool IsAggregate(Op op) {
   return IsVariance(op) || op == Op::AnyValue || op == Op::Avg || op == Op::Min || op == Op::Max || op == Op::Sum ||
-         op == Op::Count || op == Op::CountRows || op == Op::CountDistinct;
+         op == Op::Count || op == Op::CountRows || IsDistinctAggregate(op);
 }
 
 using BindReduction = std::function<Binding(const ExprNode&)>;
@@ -552,8 +571,8 @@ Binding BindCoalesce(const ExprNode&, const BoundPlan&, const BindReduction*);
 Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
              const BindReduction* extract = nullptr) {
   if (extract && IsAggregate(node.op)) return (*extract)(node);
-  if (node.op == Op::CountDistinct)
-    throw EngineError(ErrorCode::Invalid, "count_distinct requires a group_by aggregate");
+  if (IsDistinctAggregate(node.op))
+    throw EngineError(ErrorCode::Invalid, "distinct aggregates require a group_by aggregate");
   if (node.op >= Op::RowNumber && node.op <= Op::Lead)
     throw EngineError(ErrorCode::Invalid, "Pass window functions to Window()/window().");
   if (node.op == Op::Column) {
@@ -1414,7 +1433,7 @@ BoundPlan BindDistinct(const BoundPlan& input) {
 
 namespace {
 bool ContainsDistinct(const ExprNode& node) {
-  return node.op == Op::CountDistinct || (node.left && ContainsDistinct(*node.left)) ||
+  return IsDistinctAggregate(node.op) || (node.left && ContainsDistinct(*node.left)) ||
          (node.right && ContainsDistinct(*node.right)) || (node.otherwise && ContainsDistinct(*node.otherwise)) ||
          std::ranges::any_of(node.fields, [](const auto& field) { return ContainsDistinct(ExprAccess::Get(field.second)); });
 }
@@ -1457,6 +1476,12 @@ std::optional<BoundPlan> GroupTwice(const BoundPlan& operands, size_t key_count,
     switch (value.op) {
       case Op::CountDistinct:
         finals.push_back(operand(distinct).Count().Alias(name));
+        break;
+      case Op::SumDistinct:
+        finals.push_back(operand(distinct).Sum().Alias(name));
+        break;
+      case Op::AvgDistinct:
+        finals.push_back(operand(distinct).Avg().Alias(name));
         break;
       case Op::Sum:
         // A decimal sum is kept wide and checked against 38 digits at the
@@ -1549,28 +1574,30 @@ BoundPlan BindDistinctAggregates(const BoundPlan& input, const std::vector<Expr>
   std::vector<size_t> distinct_columns;
   std::vector<std::shared_ptr<const BoundExpr>> distinct_inputs;
   BindReduction extract = [&](const ExprNode& node) -> Binding {
-    // COUNT and COUNT DISTINCT have the same public type and nullability.
+    // Distinct aggregates share the public type and nullability of their base reduction.
     auto aggregate = node;
-    if (node.op == Op::CountDistinct) aggregate.op = Op::Count;
+    const bool is_distinct = IsDistinctAggregate(node.op);
+    if (is_distinct) aggregate.op = BaseAggregateOp(node.op);
     auto binding = Bind(aggregate, input, true);
     auto reduction = std::make_shared<BoundExpr>(*binding.expr);
     if (!keys.empty() && NeverNullInGroup(*reduction)) reduction->nullable = binding.field.nullable = false;
     if (reduction->left) {
       auto value = reduction->left;
-      if (node.op == Op::CountDistinct && value->type.is_nested())
+      if (is_distinct && value->type.is_nested())
         throw EngineError(ErrorCode::Type, "nested distinct keys are unsupported");
       auto found = std::ranges::find(distinct_inputs, value);
-      if (node.op == Op::CountDistinct && found != distinct_inputs.end()) {
+      if (is_distinct && found != distinct_inputs.end()) {
         reduction->left = ColumnRef(distinct_columns[found - distinct_inputs.begin()], value->type, value->nullable);
       } else {
         reduction->left = append_operand({value, {"", value->type, value->nullable, {}}});
-        if (node.op == Op::CountDistinct) {
+        if (is_distinct) {
           distinct_inputs.push_back(value);
           distinct_columns.push_back(reduction->left->column);
         }
       }
     }
     if (node.op == Op::CountDistinct) binding.field.name.insert(5, "_distinct");
+    else if (node.op == Op::SumDistinct || node.op == Op::AvgDistinct) binding.field.name.insert(3, "_distinct");
     reduction->op = node.op;
     size_t column = group.schema.fields.size();
     group.schema.fields.push_back({"a" + std::to_string(column), reduction->type, reduction->nullable, {}});
@@ -1588,40 +1615,84 @@ BoundPlan BindDistinctAggregates(const BoundPlan& input, const std::vector<Expr>
   CheckNames(result.schema);
 
   // A single distinct operand needs only unique (keys, operand) tuples.
-  // COUNT then drops the null suffix but retains its group.
+  // COUNT/SUM/AVG then ignore the null suffix while retaining its group.
   const bool unique_tuples = distinct_columns.size() == 1 && std::ranges::all_of(group.values,
-      [](const auto& value) { return value->op == Op::CountDistinct; });
+      [](const auto& value) { return IsDistinctAggregate(value->op); });
   // Grouping twice is the faster plan. It is built here, from the operands as they are before the
   // sorting plan below rearranges them, and keeps that plan as the one to fall back on.
   std::optional<BoundPlan> grouped;
   if (!unique_tuples && distinct_columns.size() == 1)
     grouped = GroupTwice(operands, keys.size(), distinct_columns.front(), group);
+  std::vector<size_t> mark_column(operands.values.size(), SIZE_MAX);
   if (unique_tuples) {
     operands = BindDistinct(operands);
   } else {
+    // MarkDistinct overwrites the sorted operand column with a Boolean flag.
+    // Distinct columns read by SUM or AVG keep their original values and mark a copy instead.
+    std::vector<bool> keep_value(operands.values.size(), false);
+    bool any_keep = false;
+    for (const auto& value : group.values) {
+      if (value->op == Op::SumDistinct || value->op == Op::AvgDistinct) {
+        keep_value[value->left->column] = true;
+        any_keep = true;
+      }
+    }
+    if (any_keep) {
+      auto staged = StageInput(operands);
+      for (auto c : distinct_columns) {
+        if (keep_value[c]) {
+          const size_t m = staged.values.size();
+          const auto& field = staged.schema.fields[c];
+          staged.values.push_back(ColumnRef(c, field.type, field.nullable));
+          staged.schema.fields.push_back({"m" + std::to_string(m), field.type, field.nullable, {}});
+          mark_column[c] = m;
+        } else {
+          mark_column[c] = c;
+        }
+      }
+      operands = std::move(staged);
+    } else {
+      for (auto c : distinct_columns) mark_column[c] = c;
+    }
     for (auto c : distinct_columns) {
+      const size_t sort_col = mark_column[c];
       auto sorted = StageInput(operands);
       for (size_t i = 0; i < keys.size(); ++i) sorted.order.push_back({i});
-      sorted.order.push_back({c});
+      sorted.order.push_back({sort_col});
       auto marked = StageInput(sorted);
       marked.distinct = BoundPlan::Distinct::Mark;
       marked.order = sorted.order;
-      marked.schema.fields[c].type = Type::Boolean;
-      marked.schema.fields[c].nullable = true;
-      marked.values[c] = ColumnRef(c, Type::Boolean, true);
+      marked.schema.fields[sort_col].type = Type::Boolean;
+      marked.schema.fields[sort_col].nullable = true;
+      marked.values[sort_col] = ColumnRef(sort_col, Type::Boolean, true);
       operands = std::move(marked);
     }
   }
   for (auto& value : group.values) {
-    if (value->op != Op::CountDistinct) continue;
-    auto count = std::make_shared<BoundExpr>(*value);
-    count->op = Op::Count;
-    if (!unique_tuples) count->left = ColumnRef(count->left->column, Type::Boolean, true);
-    else if (!count->left->nullable) {
-      count->op = Op::CountRows;
-      count->left.reset();
+    if (!IsDistinctAggregate(value->op)) continue;
+    auto reduced = std::make_shared<BoundExpr>(*value);
+    const size_t c = value->left->column;
+    if (value->op == Op::CountDistinct) {
+      reduced->op = Op::Count;
+      if (!unique_tuples) {
+        reduced->left = ColumnRef(mark_column[c], Type::Boolean, true);
+      } else if (!reduced->left->nullable) {
+        reduced->op = Op::CountRows;
+        reduced->left.reset();
+      }
+    } else {
+      reduced->op = BaseAggregateOp(value->op);
+      if (!unique_tuples) {
+        const Type val_type = value->left->type;
+        auto null_val = std::make_shared<BoundExpr>(BoundExpr{Op::TypedNull, val_type, true});
+        reduced->left = std::make_shared<BoundExpr>(BoundExpr{
+            Op::IfElse, val_type, true, 0, 0,
+            ColumnRef(mark_column[c], Type::Boolean, true),
+            ColumnRef(c, val_type, value->left->nullable),
+            0, {}, std::move(null_val)});
+      }
     }
-    value = std::move(count);
+    value = std::move(reduced);
   }
   group.upstream = std::make_shared<BoundPlan>(std::move(operands));
   result.upstream = std::make_shared<BoundPlan>(std::move(group));

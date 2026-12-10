@@ -1659,8 +1659,11 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
                            true, a.untyped_null, a.untyped_params});
     }
     const bool has_distinct_agg = std::any_of(gb_aggs.begin(), gb_aggs.end(), [](const Expr& e) {
+      const auto is_distinct = [](detail::Op op) {
+        return op == detail::Op::CountDistinct || op == detail::Op::SumDistinct || op == detail::Op::AvgDistinct;
+      };
       const auto& n = detail::ExprAccess::Get(e);
-      return n.op == detail::Op::CountDistinct || (n.left && n.left->op == detail::Op::CountDistinct);
+      return is_distinct(n.op) || (n.left && is_distinct(n.left->op));
     });
     if (auto below = GroupBelowKeyJoins(st, rel, resolved_group_by, genv)) {
       rel.query = std::move(*below);

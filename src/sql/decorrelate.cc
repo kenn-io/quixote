@@ -1188,7 +1188,9 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     raw_agg = (fn == "bool_and") ? inner.Min() : inner.Max();
     result_type = Type::Boolean;
   } else {
-    if (ast.flag) Fail(ast.pos, fn + "(DISTINCT ...) is not supported", ErrorCode::NotImplemented);
+    if (ast.flag && fn != "sum" && fn != "avg") {
+      Fail(ast.pos, fn + "(DISTINCT ...) is not supported", ErrorCode::NotImplemented);
+    }
     if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
     auto v = bind_arg(ast.args[0]);
     if (v.is_untyped_null) {
@@ -1203,8 +1205,8 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
       }
     }
     Expr inner = filter_cond ? IfElse(*filter_cond, std::move(v.expr), LitNull(v.type)) : std::move(v.expr);
-    if (fn == "sum") raw_agg = inner.Sum();
-    else if (fn == "avg") raw_agg = inner.Avg();
+    if (fn == "sum") raw_agg = ast.flag ? detail::ExprAccess::SumDistinct(std::move(inner)) : inner.Sum();
+    else if (fn == "avg") raw_agg = ast.flag ? detail::ExprAccess::AvgDistinct(std::move(inner)) : inner.Avg();
     else if (fn == "min") raw_agg = inner.Min();
     else if (fn == "max") raw_agg = inner.Max();
     else if (fn == "stddev" || fn == "stddev_samp") raw_agg = inner.StddevSamp();
@@ -1218,11 +1220,12 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     }
     else Fail(ast.pos, "unsupported aggregate function: " + fn, ErrorCode::NotImplemented);
 
-    // Infer exact Quixote reduction output type using BindSelect on input schema.
+    // Infer exact Quixote reduction output type using BindSelect/BindGroupBy on input schema.
     Schema sc;
     sc.fields.reserve(cols.size());
     for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
-    auto plan = detail::BindSelect(detail::BindInput(sc), {raw_agg});
+    auto plan = ast.flag ? detail::BindGroupBy(detail::BindInput(sc), {}, {raw_agg})
+                         : detail::BindSelect(detail::BindInput(sc), {raw_agg});
     result_type = plan.schema.fields.front().type;
   }
 

@@ -1,4 +1,5 @@
 """SQL grouping forms and aggregates compared against DuckDB."""
+from decimal import Decimal
 import pyarrow as pa
 import pytest
 import quixote as qe
@@ -189,3 +190,132 @@ def test_bool_and_bool_or_matches_duckdb():
                 session.sql(bad).collect()
         with pytest.raises(ValueError, match="1 argument"):
             session.sql("SELECT bool_and(b, b) FROM t").collect()
+
+
+def test_sum_avg_distinct_matches_duckdb():
+    import duckdb
+    table = pa.table({
+        "k": pa.array([1, 1, 1, 1, 2, 2, 3, 3, None, None], pa.int64()),
+        "x": pa.array([10, 10, 20, None, None, None, 5, 5, 3, 3], pa.int64()),
+        "y": pa.array([1, 2, 2, 3, 4, 4, None, 6, 1, 2], pa.int64()),
+        "f": pa.array([1.5, 1.5, 2.5, -0.0, 0.0, None, None, None, 4.0, 4.0], pa.float64()),
+        "d": pa.array(
+            [Decimal("1.25"), Decimal("1.25"), Decimal("2.50"), None, None, None,
+             Decimal("3.00"), Decimal("3.00"), Decimal("0.50"), Decimal("0.50")],
+            pa.decimal128(10, 2),
+        ),
+        "s": pa.array(["a"] * 10, pa.string()),
+        "b": pa.array([True] * 10, pa.bool_()),
+    })
+    outer = pa.table({"k": pa.array([1, 2, 99], pa.int64())})
+    # Values compared against DuckDB (types compared separately below because Quixote SUM(int) is int64).
+    queries = [
+        # unique_tuples path (distinct aggs over one column)
+        "SELECT sum(DISTINCT x) AS sx, avg(DISTINCT x) AS ax, count(DISTINCT x) AS cx FROM t",
+        "SELECT k, sum(DISTINCT x) AS sx, avg(DISTINCT x) AS ax, count(DISTINCT x) AS cx "
+        "FROM t GROUP BY k ORDER BY k NULLS LAST",
+        # Empty input and all-null inputs
+        "SELECT sum(DISTINCT x) AS sx, avg(DISTINCT x) AS ax FROM t WHERE false",
+        "SELECT k, sum(DISTINCT x) AS sx, avg(DISTINCT x) AS ax FROM t WHERE false GROUP BY k",
+        "SELECT sum(DISTINCT x) AS sx, avg(DISTINCT x) AS ax FROM t WHERE k = 2",
+        "SELECT sum(DISTINCT NULL) AS sx, avg(DISTINCT NULL) AS ax",
+        # GroupTwice path (one distinct column beside non-distinct aggs)
+        "SELECT sum(DISTINCT x) AS sx, avg(DISTINCT x) AS ax, sum(y) AS sy, avg(y) AS ay, count(*) AS n FROM t",
+        "SELECT k, sum(DISTINCT x) AS sx, avg(DISTINCT x) AS ax, sum(y) AS sy, avg(y) AS ay, "
+        "min(y) AS mny, max(y) AS mxy, count(*) AS n FROM t GROUP BY k ORDER BY k NULLS LAST",
+        "SELECT sum(DISTINCT x) AS sx, avg(DISTINCT x) AS ax, count(*) AS n FROM t WHERE false",
+        # Same column distinct and non-distinct together
+        "SELECT k, sum(DISTINCT x) AS sdx, sum(x) AS sx, avg(DISTINCT x) AS adx, avg(x) AS ax "
+        "FROM t GROUP BY k ORDER BY k NULLS LAST",
+        # Sorting (MarkDistinct) path: two distinct operands + count(DISTINCT) on one of them + non-distinct agg
+        "SELECT sum(DISTINCT x) AS sx, avg(DISTINCT x) AS ax, count(DISTINCT x) AS cx, "
+        "sum(DISTINCT y) AS sy, avg(DISTINCT y) AS ay, count(DISTINCT y) AS cy, count(*) AS n FROM t",
+        "SELECT k, sum(DISTINCT x) AS sx, avg(DISTINCT x) AS ax, count(DISTINCT x) AS cx, "
+        "sum(DISTINCT y) AS sy, avg(DISTINCT y) AS ay, count(DISTINCT y) AS cy, count(*) AS n "
+        "FROM t GROUP BY k ORDER BY k NULLS LAST",
+        "SELECT k, sum(DISTINCT x) AS sx, sum(DISTINCT y) AS sy FROM t WHERE false GROUP BY k",
+        "SELECT sum(DISTINCT x) AS sx, sum(DISTINCT y) AS sy FROM t WHERE false",
+        # Floats (including -0.0 and +0.0) and Decimals
+        "SELECT k, sum(DISTINCT f) AS sf, avg(DISTINCT f) AS af FROM t GROUP BY k ORDER BY k NULLS LAST",
+        "SELECT k, sum(DISTINCT d) AS sd, avg(DISTINCT d) AS ad, sum(d) AS plain_sd "
+        "FROM t GROUP BY k ORDER BY k NULLS LAST",
+        # Expressions and FILTER (WHERE ...)
+        "SELECT k, sum(DISTINCT x + 1) AS sx, avg(DISTINCT x + 1) AS ax FROM t GROUP BY k ORDER BY k NULLS LAST",
+        "SELECT k, sum(DISTINCT x) FILTER (WHERE y > 1) AS sx, avg(DISTINCT x) FILTER (WHERE y > 1) AS ax "
+        "FROM t GROUP BY k ORDER BY k NULLS LAST",
+        # Correlated scalar subquery (including all-null group k=2 and absent outer key k=99)
+        "SELECT o.k, (SELECT sum(DISTINCT t.x) FROM t WHERE t.k = o.k) AS sx, "
+        "(SELECT avg(DISTINCT t.x) FROM t WHERE t.k = o.k) AS ax FROM o ORDER BY o.k",
+    ]
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        for name, tbl in [("t", table), ("o", outer)]:
+            db.register(name, tbl)
+            session.register(name, tbl)
+        for sql in queries:
+            got = pa.table(session.sql(sql).collect()).to_pylist()
+            want = db.sql(sql).to_arrow_table().to_pylist()
+            assert got == want, sql
+
+        # Result types and overflow match plain sum/avg across all numeric types.
+        typed_cases = [
+            (pa.int8(), [10, 10, 20, None], pa.int64()),
+            (pa.int16(), [100, 100, -50, None], pa.int64()),
+            (pa.int32(), [1000, 1000, 2000, None], pa.int64()),
+            (pa.int64(), [2**63 - 1, 2**63 - 1, 1, None], pa.int64()),
+            (pa.uint8(), [200, 200, 100, None], pa.uint64()),
+            (pa.uint16(), [40000, 40000, 30000, None], pa.uint64()),
+            (pa.uint32(), [2**31, 2**31, 5, None], pa.uint64()),
+            (pa.uint64(), [2**64 - 1, 2**64 - 1, 2, None], pa.uint64()),
+            (pa.float32(), [1.5, 1.5, 2.5, None], pa.float64()),
+            (pa.float64(), [1.5, 1.5, 2.5, None], pa.float64()),
+            (pa.decimal128(10, 2), [Decimal("1.25"), Decimal("1.25"), Decimal("2.50"), None], pa.decimal128(38, 2)),
+            # Wide decimal (>18 digits) forces sorting plan when paired with plain sum.
+            (pa.decimal128(25, 2), [Decimal("12345678901234567890.12"), Decimal("12345678901234567890.12"), Decimal("1.00"), None],
+             pa.decimal128(38, 2)),
+        ]
+        for arrow_type, vals, expected_sum_type in typed_cases:
+            tbl = pa.table({"k": pa.array([1] * len(vals), pa.int64()), "v": pa.array(vals, arrow_type)})
+            session.register("typed", tbl)
+            got = pa.table(session.sql("SELECT sum(DISTINCT v) AS sd, avg(DISTINCT v) AS ad FROM typed").collect())
+            # Compare against plain sum/avg over deduplicated values.
+            want = pa.table(session.sql(
+                "SELECT sum(v) AS sd, avg(v) AS ad FROM (SELECT DISTINCT v FROM typed) u"
+            ).collect())
+            assert got.schema.field("sd").type == expected_sum_type, arrow_type
+            assert got.schema.field("ad").type == pa.float64(), arrow_type
+            assert got.schema == want.schema, arrow_type
+            assert got.to_pylist() == want.to_pylist(), arrow_type
+            # Also exercise sorting path (two distinct columns or wide decimal beside plain sum).
+            got_sort = pa.table(session.sql(
+                "SELECT k, sum(DISTINCT v) AS sd, avg(DISTINCT v) AS ad, sum(v) AS ps FROM typed GROUP BY k"
+            ).collect())
+            assert got_sort.schema.field("sd").type == expected_sum_type, arrow_type
+            assert got_sort.schema.field("ad").type == pa.float64(), arrow_type
+            assert got_sort.column("sd").to_pylist() == want.column("sd").to_pylist(), arrow_type
+            assert got_sort.column("ad").to_pylist() == want.column("ad").to_pylist(), arrow_type
+
+        # Decimal overflow: duplicates that fit when deduplicated succeed even if plain sum overflows;
+        # distinct sum past 38 digits raises the same overflow error as plain sum.
+        big = Decimal("9" * 37)
+        session.register("dec_fit", pa.table({"v": pa.array([big] * 12 + [Decimal(1)], pa.decimal128(38, 0))}))
+        assert pa.table(session.sql("SELECT sum(DISTINCT v) AS s FROM dec_fit").collect()).to_pydict() == {
+            "s": [big + 1]
+        }
+        with pytest.raises(ValueError, match="overflow"):
+            session.sql("SELECT sum(v) FROM dec_fit").collect()
+        big2 = Decimal("9" * 38)
+        session.register("dec_ovf", pa.table({"v": pa.array([big2, big2, Decimal(1)], pa.decimal128(38, 0))}))
+        with pytest.raises(ValueError, match="overflow"):
+            session.sql("SELECT sum(DISTINCT v) FROM dec_ovf").collect()
+
+        # Error cases
+        for bad in [
+            "SELECT sum(DISTINCT s) FROM t",
+            "SELECT avg(DISTINCT s) FROM t",
+            "SELECT sum(DISTINCT b) FROM t",
+            "SELECT avg(DISTINCT b) FROM t",
+        ]:
+            with pytest.raises(TypeError):
+                session.sql(bad).collect()
+        with pytest.raises(ValueError):
+            session.sql("SELECT sum(DISTINCT x, y) FROM t").collect()
