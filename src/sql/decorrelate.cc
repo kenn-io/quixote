@@ -487,7 +487,7 @@ bool ReferencesAny(const ExprAst& ast, const std::vector<ColumnRef>& target_cols
 
 bool ContainsAggregate(const ExprAst& ast) {
   if (ast.kind == ExprKind::Call && !ast.window && IsAggregateName(detail::FoldAscii(ast.text))) return true;
-  if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists || ast.kind == ExprKind::InSubquery) {
+  if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) {
     return false;
   }
   for (const auto& a : ast.args) if (ContainsAggregate(a)) return true;
@@ -496,7 +496,7 @@ bool ContainsAggregate(const ExprAst& ast) {
 
 bool ContainsWindow(const ExprAst& ast) {
   if (ast.kind == ExprKind::Call && ast.window != nullptr) return true;
-  if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists || ast.kind == ExprKind::InSubquery) {
+  if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) {
     return false;
   }
   for (const auto& a : ast.args) if (ContainsWindow(a)) return true;
@@ -569,7 +569,7 @@ bool ReferencesInner(const ExprAst& ast, const std::vector<ColumnRef>& inner_col
 // Whether an aggregate in `ast` reads a column of the outer query.
 bool AggregateReadsOuter(const ExprAst& ast, const std::vector<ColumnRef>& inner_cols,
                          const std::vector<ColumnRef>& outer_cols) {
-  if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists || ast.kind == ExprKind::InSubquery) {
+  if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) {
     return false;
   }
   if (ast.kind == ExprKind::Call && !ast.window && IsAggregateName(detail::FoldAscii(ast.text))) {
@@ -2959,6 +2959,416 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
 }
 
 ExprAst RewriteScalarsInExpr(PlannerState& st, Relation& rel, const ExprAst& expr,
+                             const ExprAst* top_conjunct, bool allow_subqueries);
+
+ExprAst MakeMarkColAst(Relation& rel, std::string mark_phys, bool nullable, Position pos) {
+  rel.columns.push_back({"", "", mark_phys, detail::FoldAscii(mark_phys), mark_phys, Type::Boolean, nullable, true});
+  ExprAst col_ast;
+  col_ast.kind = ExprKind::Column;
+  col_ast.pos = pos;
+  col_ast.text = mark_phys;
+  col_ast.physical = std::move(mark_phys);
+  return col_ast;
+}
+
+// Appends a non-nullable Boolean column indicating whether each row of `rel.query` matches at
+// least one row of `inner_q` on (outer_keys = inner_keys) and optional `residual`, without
+// duplicating outer rows or altering existing join kinds.
+std::string AddMarkBySemiAnti(PlannerState& st, Relation& rel, const Query& inner_q,
+                              const std::vector<std::string>& outer_keys,
+                              const std::vector<std::string>& inner_keys,
+                              const std::optional<Expr>& residual,
+                              bool negated, bool residual_non_throwing) {
+  const std::string mark_p = st.FreshCol("__mk");
+  const auto fields = rel.query.schema().fields;
+  const bool flip = !st.inferred_params && residual_non_throwing &&
+                    EstimateCardinality(rel.query) < EstimateCardinality(inner_q);
+  Query matched = flip
+      ? inner_q.Join(rel.query, inner_keys, outer_keys, JoinType::RightSemi, residual)
+      : rel.query.Join(inner_q, outer_keys, inner_keys, JoinType::LeftSemi, residual);
+  Query unmatched = flip
+      ? inner_q.Join(rel.query, inner_keys, outer_keys, JoinType::RightAnti, residual)
+      : rel.query.Join(inner_q, outer_keys, inner_keys, JoinType::LeftAnti, residual);
+  std::vector<Expr> yes_proj, no_proj;
+  yes_proj.reserve(fields.size() + 1);
+  no_proj.reserve(fields.size() + 1);
+  for (const auto& f : fields) {
+    yes_proj.push_back(Col(f.name));
+    no_proj.push_back(Col(f.name));
+  }
+  yes_proj.push_back(Lit(!negated).Alias(mark_p));
+  no_proj.push_back(Lit(negated).Alias(mark_p));
+  rel.query = matched.Select(std::move(yes_proj)).UnionAll(unmatched.Select(std::move(no_proj)));
+  return mark_p;
+}
+
+// Decorrelate EXISTS / NOT EXISTS in expression context (OR / NOT / CASE / SELECT / HAVING)
+// by attaching a non-nullable Boolean mark column to `rel`.
+ExprAst DecorrelateExistsMark(PlannerState& st, Relation& rel, const ExprAst& ex_ast) {
+  const bool negated = ex_ast.flag;
+  const auto& sub = *ex_ast.subquery;
+  std::optional<Relation> inner_from;
+  const bool correlated = IsInnerCorrelated(st, sub, rel.columns, inner_from);
+
+  if (!correlated) {
+    Relation inner = PlanQuery(st, sub);
+    const std::string cnt_p = st.FreshCol("__ex");
+    const std::string mark_p = st.FreshCol("__mk");
+    Query exists_q = inner.query.Limit(1).Select({CountRows().Alias(cnt_p)});
+    rel.query = rel.query.Join(exists_q, {}, {}, JoinType::Cross);
+    std::vector<Expr> proj;
+    proj.reserve(rel.columns.size() + 1);
+    for (const auto& c : rel.columns) proj.push_back(Col(c.physical));
+    Expr mark_expr = negated ? Col(cnt_p).Equal(Lit(int64_t{0})) : Col(cnt_p).Greater(Lit(int64_t{0}));
+    proj.push_back(std::move(mark_expr).Alias(mark_p));
+    rel.query = rel.query.Select(std::move(proj));
+    return MakeMarkColAst(rel, mark_p, false, ex_ast.pos);
+  }
+
+  if (sub.limit || sub.offset > 0) {
+    Fail(ex_ast.pos, "correlated EXISTS with LIMIT/OFFSET is not supported", ErrorCode::NotImplemented);
+  }
+  const SelectAst sel = AnnotateSelect(std::get<SelectAst>(sub.body), inner_from->columns, rel.columns);
+  if (!sel.group_by.empty() || sel.having) {
+    Fail(ex_ast.pos, "correlated EXISTS with GROUP BY/HAVING is not supported", ErrorCode::NotImplemented);
+  }
+  bool ungrouped_aggregate = false;
+  for (const auto& it : sel.items) ungrouped_aggregate = ungrouped_aggregate || ContainsAggregate(it.expr);
+  for (const auto& o : sub.order_by) ungrouped_aggregate = ungrouped_aggregate || ContainsAggregate(o.expr);
+  Relation inner = std::move(*inner_from);
+  CorrSplit split;
+  if (sel.where) split = SplitCorrelatedWhere(*sel.where, inner.columns, rel.columns);
+  if (split.corr_eqs.empty()) {
+    Fail(ex_ast.pos, "correlated EXISTS requires at least one equality correlation predicate", ErrorCode::NotImplemented);
+  }
+  if (!split.inner_only.empty() && sel.from) {
+    inner = PlanFromWithPredicates(st, *sel.from, split.inner_only);
+  } else if (auto inner_where = CombineConjuncts(split.inner_only)) {
+    ExprAst rewritten = DecorrelatePredicate(st, inner, *inner_where, true);
+    auto pred = CoerceTo(st, BindExpr(st, rewritten, inner.columns, nullptr, nullptr, Type::Boolean),
+                         Type::Boolean, rewritten.pos);
+    inner.query = inner.query.Filter(std::move(pred.expr));
+  }
+
+  std::vector<std::pair<Expr, Type>> outer_key_exprs, inner_key_exprs;
+  for (const auto& [o_ast, i_ast] : split.corr_eqs) {
+    auto ob = BindExpr(st, o_ast, rel.columns);
+    auto ib = BindExpr(st, i_ast, inner.columns);
+    auto [ou, iu] = UnifyPair(st, std::move(ob), std::move(ib), o_ast.pos);
+    outer_key_exprs.emplace_back(std::move(ou.expr), ou.type);
+    inner_key_exprs.emplace_back(std::move(iu.expr), iu.type);
+  }
+
+  std::optional<Expr> residual;
+  std::vector<ColumnRef> combined_scope;
+  if (auto res_ast = CombineConjuncts(split.corr_other)) {
+    combined_scope = CombinedScope(inner.columns, rel.columns);
+    ExprAst bound_res = *res_ast;
+    BindOuterRefsToPhysical(bound_res, inner.columns, rel.columns);
+    auto rb = CoerceTo(st, BindExpr(st, bound_res, combined_scope, nullptr, nullptr, Type::Boolean),
+                       Type::Boolean, bound_res.pos);
+    residual = std::move(rb.expr);
+  }
+
+  ValidateUnevaluatedClauses(st, sub, sel, inner.columns, rel.columns, ungrouped_aggregate, true);
+  if (ungrouped_aggregate) {
+    const std::string mark_p = st.FreshCol("__mk");
+    std::vector<Expr> proj;
+    proj.reserve(rel.columns.size() + 1);
+    for (const auto& c : rel.columns) proj.push_back(Col(c.physical));
+    proj.push_back(Lit(!negated).Alias(mark_p));
+    rel.query = rel.query.Select(std::move(proj));
+    return MakeMarkColAst(rel, mark_p, false, ex_ast.pos);
+  }
+
+  auto outer_key_names = AppendProjectedCols(st, rel, std::move(outer_key_exprs));
+  auto inner_key_names = AppendProjectedCols(st, inner, std::move(inner_key_exprs));
+
+  if (!residual) {
+    Expr not_null = Col(inner_key_names[0]).IsNotNull();
+    for (size_t i = 1; i < inner_key_names.size(); ++i) {
+      not_null = not_null.And(Col(inner_key_names[i]).IsNotNull());
+    }
+    std::vector<Expr> key_cols;
+    key_cols.reserve(inner_key_names.size() + 1);
+    for (const auto& ik : inner_key_names) key_cols.push_back(Col(ik));
+    Query distinct_keys = inner.query.Filter(std::move(not_null)).Select(key_cols).Distinct();
+    const std::string hit_p = st.FreshCol("__exh");
+    key_cols.push_back(Lit(true).Alias(hit_p));
+    distinct_keys = distinct_keys.Select(std::move(key_cols));
+
+    const bool flip = !st.inferred_params &&
+                      EstimateCardinality(rel.query) < EstimateCardinality(distinct_keys);
+    rel.query = flip
+        ? distinct_keys.Join(rel.query, inner_key_names, outer_key_names, JoinType::Right)
+        : rel.query.Join(distinct_keys, outer_key_names, inner_key_names, JoinType::Left);
+    const std::string mark_p = st.FreshCol("__mk");
+    std::vector<Expr> proj;
+    proj.reserve(rel.columns.size() + 1);
+    for (const auto& c : rel.columns) proj.push_back(Col(c.physical));
+    Expr mark_expr = negated ? Col(hit_p).IsNull() : Col(hit_p).IsNotNull();
+    proj.push_back(std::move(mark_expr).Alias(mark_p));
+    rel.query = rel.query.Select(std::move(proj));
+    return MakeMarkColAst(rel, mark_p, false, ex_ast.pos);
+  }
+
+  const bool non_throwing = IsNonThrowingBound(combined_scope, *residual);
+  const std::string mark_p = AddMarkBySemiAnti(
+      st, rel, inner.query, outer_key_names, inner_key_names, residual, negated, non_throwing);
+  std::vector<Expr> proj;
+  proj.reserve(rel.columns.size() + 1);
+  for (const auto& c : rel.columns) proj.push_back(Col(c.physical));
+  proj.push_back(Col(mark_p));
+  rel.query = rel.query.Select(std::move(proj));
+  return MakeMarkColAst(rel, mark_p, false, ex_ast.pos);
+}
+
+// Decorrelate IN / NOT IN subquery in expression context (OR / NOT / CASE / SELECT / HAVING)
+// with exact SQL three-valued logic by attaching a nullable Boolean mark column to `rel`.
+ExprAst DecorrelateInMark(PlannerState& st, Relation& rel, const ExprAst& in_ast, bool allow_scalars) {
+  const bool negated = in_ast.flag;
+  const auto& sub = *in_ast.subquery;
+  ExprAst probe_ast = RewriteScalarsInExpr(st, rel, in_ast.args[0], nullptr, allow_scalars);
+  std::optional<Relation> cached_uncorr;
+  for (auto it = st.cached_uncorr_in.begin(); it != st.cached_uncorr_in.end(); ++it) {
+    if (it->first == in_ast.subquery.get()) {
+      cached_uncorr = std::move(it->second);
+      st.cached_uncorr_in.erase(it);
+      break;
+    }
+  }
+  std::optional<Relation> inner_from;
+  const bool correlated = !cached_uncorr && IsInnerCorrelated(st, sub, rel.columns, inner_from);
+
+  if (!correlated) {
+    Relation inner = cached_uncorr ? std::move(*cached_uncorr) : PlanQuery(st, sub);
+    if (inner.columns.size() != 1) {
+      Fail(in_ast.pos, "IN subquery must return exactly 1 column");
+    }
+    auto pb = BindExpr(st, probe_ast, rel.columns);
+    BoundVal yb = BindColumnRef(st, inner.columns[0], std::nullopt);
+    auto [pu, yu] = UnifyPair(st, std::move(pb), std::move(yb), in_ast.pos);
+
+    auto outer_k = AppendProjectedCols(st, rel, {{std::move(pu.expr), pu.type}});
+    auto inner_k = AppendProjectedCols(st, inner, {{std::move(yu.expr), yu.type}});
+
+    const std::string cnt_p = st.FreshCol("__nic");
+    const std::string nn_p = st.FreshCol("__ninn");
+    const std::string hit_p = st.FreshCol("__inh");
+    Query stats = inner.query.Select({CountRows().Alias(cnt_p), Col(inner_k[0]).Count().Alias(nn_p)});
+    Query distinct_nonnull = inner.query.Filter(Col(inner_k[0]).IsNotNull())
+                                 .Select({Col(inner_k[0])})
+                                 .Distinct()
+                                 .Select({Col(inner_k[0]), Lit(true).Alias(hit_p)});
+
+    const bool flip = !st.inferred_params &&
+                      EstimateCardinality(rel.query) < EstimateCardinality(distinct_nonnull);
+    rel.query = flip
+        ? distinct_nonnull.Join(rel.query, inner_k, outer_k, JoinType::Right)
+        : rel.query.Join(distinct_nonnull, outer_k, inner_k, JoinType::Left);
+    rel.query = rel.query.Join(stats, {}, {}, JoinType::Cross);
+
+    Expr in_val = IfElse(
+        Col(cnt_p).Equal(Lit(int64_t{0})),
+        Lit(false),
+        IfElse(
+            Col(hit_p).IsNotNull(),
+            Lit(true),
+            IfElse(
+                Col(outer_k[0]).IsNull().Or(Col(cnt_p).Greater(Col(nn_p))),
+                LitNull(Type::Boolean),
+                Lit(false))));
+    Expr mark_expr = negated ? in_val.Not() : std::move(in_val);
+
+    const std::string mark_p = st.FreshCol("__mk");
+    std::vector<Expr> proj;
+    proj.reserve(rel.columns.size() + 1);
+    for (const auto& c : rel.columns) proj.push_back(Col(c.physical));
+    proj.push_back(std::move(mark_expr).Alias(mark_p));
+    rel.query = rel.query.Select(std::move(proj));
+    return MakeMarkColAst(rel, mark_p, true, in_ast.pos);
+  }
+
+  // Correlated IN / NOT IN mark
+  if (sub.limit || sub.offset > 0) {
+    Fail(in_ast.pos, "correlated IN subquery with LIMIT/OFFSET is not supported", ErrorCode::NotImplemented);
+  }
+  {
+    const auto& raw = std::get<SelectAst>(sub.body);
+    bool global_aggregate = false;
+    for (const auto& it : raw.items) global_aggregate = global_aggregate || (raw.group_by.empty() && ContainsAggregate(it.expr));
+    for (const auto& o : sub.order_by) global_aggregate = global_aggregate || (raw.group_by.empty() && ContainsAggregate(o.expr));
+    if (global_aggregate) {
+      if (raw.having) {
+        Fail(in_ast.pos, "correlated IN over an aggregate with HAVING is not supported", ErrorCode::NotImplemented);
+      }
+      if (raw.where) {
+        const auto annotated = AnnotateSelect(raw, inner_from->columns, rel.columns);
+        if (!SplitCorrelatedWhere(*annotated.where, inner_from->columns, rel.columns).corr_other.empty()) {
+          Fail(in_ast.pos, "correlated IN over an aggregate needs equality correlation predicates",
+               ErrorCode::NotImplemented);
+        }
+      }
+      ExprAst scalar;
+      scalar.kind = ExprKind::ScalarSubquery;
+      scalar.pos = in_ast.pos;
+      scalar.subquery = in_ast.subquery;
+      ExprAst compare;
+      compare.kind = ExprKind::Binary;
+      compare.pos = in_ast.pos;
+      compare.text = negated ? "!=" : "=";
+      compare.args = {probe_ast, DecorrelateOneScalar(st, rel, scalar, false)};
+      return compare;
+    }
+  }
+
+  const SelectAst sel = AnnotateSelect(std::get<SelectAst>(sub.body), inner_from->columns, rel.columns);
+  if (!sel.group_by.empty() || sel.having || sel.items.size() != 1 || sel.items[0].expr.kind == ExprKind::Star) {
+    Fail(in_ast.pos, "correlated IN subquery must select 1 column without GROUP BY/HAVING", ErrorCode::NotImplemented);
+  }
+  Relation inner = std::move(*inner_from);
+  CorrSplit split;
+  if (sel.where) split = SplitCorrelatedWhere(*sel.where, inner.columns, rel.columns);
+  if (split.corr_eqs.empty()) {
+    Fail(in_ast.pos, "correlated IN subquery requires equality correlation predicates", ErrorCode::NotImplemented);
+  }
+  if (!split.inner_only.empty() && sel.from) {
+    inner = PlanFromWithPredicates(st, *sel.from, split.inner_only);
+  } else if (auto inner_where = CombineConjuncts(split.inner_only)) {
+    ExprAst rewritten = DecorrelatePredicate(st, inner, *inner_where, true);
+    auto pred = CoerceTo(st, BindExpr(st, rewritten, inner.columns, nullptr, nullptr, Type::Boolean),
+                         Type::Boolean, rewritten.pos);
+    inner.query = inner.query.Filter(std::move(pred.expr));
+  }
+
+  std::vector<std::pair<Expr, Type>> outer_corr_exprs, inner_corr_exprs;
+  for (const auto& [o_ast, i_ast] : split.corr_eqs) {
+    auto ob = BindExpr(st, o_ast, rel.columns);
+    auto ib = BindExpr(st, i_ast, inner.columns);
+    auto [ou, iu] = UnifyPair(st, std::move(ob), std::move(ib), o_ast.pos);
+    outer_corr_exprs.emplace_back(std::move(ou.expr), ou.type);
+    inner_corr_exprs.emplace_back(std::move(iu.expr), iu.type);
+  }
+  auto pb = BindExpr(st, probe_ast, rel.columns);
+  if (ReferencesOuter(sel.items[0].expr, inner.columns, rel.columns)) {
+    Fail(in_ast.pos, "a correlated IN subquery cannot use outer columns in its select list", ErrorCode::NotImplemented);
+  }
+  auto yb = BindExpr(st, sel.items[0].expr, inner.columns);
+  auto [pu, yu] = UnifyPair(st, std::move(pb), std::move(yb), in_ast.pos);
+
+  outer_corr_exprs.emplace_back(std::move(pu.expr), pu.type);
+  inner_corr_exprs.emplace_back(std::move(yu.expr), yu.type);
+  auto all_outer_keys = AppendProjectedCols(st, rel, std::move(outer_corr_exprs));
+  auto all_inner_keys = AppendProjectedCols(st, inner, std::move(inner_corr_exprs));
+  std::vector<std::string> outer_corr_names(all_outer_keys.begin(), all_outer_keys.end() - 1);
+  std::vector<std::string> inner_corr_names(all_inner_keys.begin(), all_inner_keys.end() - 1);
+  const std::string outer_probe_name = all_outer_keys.back();
+  const std::string inner_val_name = all_inner_keys.back();
+
+  if (split.corr_other.empty()) {
+    const std::string cnt_p = st.FreshCol("__nic");
+    const std::string nn_p = st.FreshCol("__ninn");
+    const std::string hit_p = st.FreshCol("__inh");
+    std::vector<Expr> gb_keys;
+    gb_keys.reserve(inner_corr_names.size());
+    for (const auto& ik : inner_corr_names) gb_keys.push_back(Col(ik));
+    Query stats = inner.query.GroupBy(std::move(gb_keys),
+                                      {CountRows().Alias(cnt_p), Col(inner_val_name).Count().Alias(nn_p)});
+
+    Expr not_null = Col(all_inner_keys[0]).IsNotNull();
+    for (size_t i = 1; i < all_inner_keys.size(); ++i) {
+      not_null = not_null.And(Col(all_inner_keys[i]).IsNotNull());
+    }
+    std::vector<Expr> key_cols;
+    key_cols.reserve(all_inner_keys.size() + 1);
+    for (const auto& ik : all_inner_keys) key_cols.push_back(Col(ik));
+    Query distinct_nonnull = inner.query.Filter(std::move(not_null)).Select(key_cols).Distinct();
+    key_cols.push_back(Lit(true).Alias(hit_p));
+    distinct_nonnull = distinct_nonnull.Select(std::move(key_cols));
+
+    const bool flip_hit = !st.inferred_params &&
+                          EstimateCardinality(rel.query) < EstimateCardinality(distinct_nonnull);
+    rel.query = flip_hit
+        ? distinct_nonnull.Join(rel.query, all_inner_keys, all_outer_keys, JoinType::Right)
+        : rel.query.Join(distinct_nonnull, all_outer_keys, all_inner_keys, JoinType::Left);
+    // Drop inner key columns from Join 1 before joining `stats` on `inner_corr_names`.
+    {
+      std::vector<Expr> mid_proj;
+      mid_proj.reserve(rel.columns.size() + all_outer_keys.size() + 1);
+      for (const auto& c : rel.columns) mid_proj.push_back(Col(c.physical));
+      for (const auto& ok : all_outer_keys) mid_proj.push_back(Col(ok));
+      mid_proj.push_back(Col(hit_p));
+      rel.query = rel.query.Select(std::move(mid_proj));
+    }
+
+    const bool flip_stats = !st.inferred_params &&
+                            EstimateCardinality(rel.query) < EstimateCardinality(stats);
+    rel.query = flip_stats
+        ? stats.Join(rel.query, inner_corr_names, outer_corr_names, JoinType::Right)
+        : rel.query.Join(stats, outer_corr_names, inner_corr_names, JoinType::Left);
+
+    Expr cnt0 = Coalesce({Col(cnt_p), Lit(int64_t{0})});
+    Expr nn0 = Coalesce({Col(nn_p), Lit(int64_t{0})});
+    Expr in_val = IfElse(
+        cnt0.Equal(Lit(int64_t{0})),
+        Lit(false),
+        IfElse(
+            Col(hit_p).IsNotNull(),
+            Lit(true),
+            IfElse(
+                Col(outer_probe_name).IsNull().Or(cnt0.Greater(nn0)),
+                LitNull(Type::Boolean),
+                Lit(false))));
+    Expr mark_expr = negated ? in_val.Not() : std::move(in_val);
+
+    const std::string mark_p = st.FreshCol("__mk");
+    std::vector<Expr> proj;
+    proj.reserve(rel.columns.size() + 1);
+    for (const auto& c : rel.columns) proj.push_back(Col(c.physical));
+    proj.push_back(std::move(mark_expr).Alias(mark_p));
+    rel.query = rel.query.Select(std::move(proj));
+    return MakeMarkColAst(rel, mark_p, true, in_ast.pos);
+  }
+
+  // Correlated IN / NOT IN with non-equality residual predicates.
+  std::vector<ColumnRef> combined_scope = CombinedScope(inner.columns, rel.columns);
+  ExprAst bound_res = *CombineConjuncts(split.corr_other);
+  BindOuterRefsToPhysical(bound_res, inner.columns, rel.columns);
+  auto rb = CoerceTo(st, BindExpr(st, bound_res, combined_scope, nullptr, nullptr, Type::Boolean),
+                     Type::Boolean, bound_res.pos);
+  const Expr residual = std::move(rb.expr);
+  const bool non_throwing = IsNonThrowingBound(combined_scope, residual);
+
+  const std::string hit_p = AddMarkBySemiAnti(
+      st, rel, inner.query, all_outer_keys, all_inner_keys, residual, false, non_throwing);
+  const std::string non_empty_p = AddMarkBySemiAnti(
+      st, rel, inner.query, outer_corr_names, inner_corr_names, residual, false, non_throwing);
+  const std::string has_null_p = AddMarkBySemiAnti(
+      st, rel, inner.query, outer_corr_names, inner_corr_names,
+      residual.And(Col(inner_val_name).IsNull()), false, non_throwing);
+
+  Expr in_val = IfElse(
+      Col(non_empty_p).Not(),
+      Lit(false),
+      IfElse(
+          Col(hit_p),
+          Lit(true),
+          IfElse(
+              Col(outer_probe_name).IsNull().Or(Col(has_null_p)),
+              LitNull(Type::Boolean),
+              Lit(false))));
+  Expr mark_expr = negated ? in_val.Not() : std::move(in_val);
+
+  const std::string mark_p = st.FreshCol("__mk");
+  std::vector<Expr> proj;
+  proj.reserve(rel.columns.size() + 1);
+  for (const auto& c : rel.columns) proj.push_back(Col(c.physical));
+  proj.push_back(std::move(mark_expr).Alias(mark_p));
+  rel.query = rel.query.Select(std::move(proj));
+  return MakeMarkColAst(rel, mark_p, true, in_ast.pos);
+}
+
+ExprAst RewriteScalarsInExpr(PlannerState& st, Relation& rel, const ExprAst& expr,
                              const ExprAst* top_conjunct, bool allow_subqueries) {
   if (expr.kind == ExprKind::ScalarSubquery) {
     if (!allow_subqueries) {
@@ -2967,8 +3377,11 @@ ExprAst RewriteScalarsInExpr(PlannerState& st, Relation& rel, const ExprAst& exp
     const bool strict = top_conjunct && IsStrictNullRejectingConjunct(*top_conjunct, &expr);
     return DecorrelateOneScalar(st, rel, expr, strict);
   }
-  if (expr.kind == ExprKind::Exists || expr.kind == ExprKind::InSubquery) {
-    Fail(expr.pos, "EXISTS/IN subquery is only supported as a top-level WHERE conjunct", ErrorCode::NotImplemented);
+  if (expr.kind == ExprKind::Exists) {
+    return DecorrelateExistsMark(st, rel, expr);
+  }
+  if (expr.kind == ExprKind::InSubquery) {
+    return DecorrelateInMark(st, rel, expr, allow_subqueries);
   }
   ExprAst out = expr;
   const bool child_allow = allow_subqueries &&

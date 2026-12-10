@@ -172,7 +172,7 @@ uses:
 These forms are not supported yet: `WITH RECURSIVE`, `NATURAL JOIN`, outer joins
 without an equality condition, custom window frames, window functions over
 aggregates such as `rank() OVER (ORDER BY sum(x))`, `first()` (use `any_value()`),
-non-literal `LIKE` patterns, subqueries inside `OR`, `NOT` or `CASE`, a
+non-literal `LIKE` patterns, scalar subqueries inside `OR`, `NOT` or `CASE`, a
 correlated `IN` over an aggregate that uses `HAVING` or a non-equality
 correlation, and an aggregate in a correlated subquery that reads a column of
 the outer query, such as `sum(o2.amount * customer.rate)`.

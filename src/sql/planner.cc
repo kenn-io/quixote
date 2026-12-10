@@ -1499,8 +1499,27 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   GroupEnv genv;
   std::vector<OrderAst> eff_order_by = order_by;
   if (has_agg) {
-    // Decorrelate any scalar subqueries in GROUP BY keys (rare) before grouping.
-    for (auto& g : resolved_group_by) g = DecorrelateScalarSubqueries(st, rel, g);
+    // Decorrelate subqueries in GROUP BY keys before grouping, and replace matching
+    // SELECT / HAVING / ORDER BY expressions (such as GROUP BY 1 or GROUP BY alias)
+    // with the rewritten key so post-aggregate matching still finds them.
+    std::optional<ExprAst> having_ast = sel.having;
+    auto replace_subexpr = [](auto& self, ExprAst& ast, const ExprAst& from, const ExprAst& to) -> void {
+      if (AstStructurallyEqual(ast, from)) {
+        ast = to;
+        return;
+      }
+      if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) return;
+      for (auto& a : ast.args) self(self, a, from, to);
+      if (ast.filter) self(self, *ast.filter, from, to);
+    };
+    for (auto& g : resolved_group_by) {
+      if (!ContainsSubquery(g)) continue;
+      ExprAst orig = g;
+      g = DecorrelateScalarSubqueries(st, rel, g);
+      for (auto& it : items) replace_subexpr(replace_subexpr, it.expr, orig, g);
+      if (having_ast) replace_subexpr(replace_subexpr, *having_ast, orig, g);
+      for (auto& o : eff_order_by) replace_subexpr(replace_subexpr, o.expr, orig, g);
+    }
 
     // Bind GROUP BY key expressions and project them to fresh physical key columns.
     std::vector<Expr> gb_keys;
@@ -1534,11 +1553,36 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
                            key_untyped, std::move(key_untyped_params)});
     }
 
+    // Decorrelate subqueries inside aggregate arguments or FILTER clauses before grouping.
+    auto decorrelate_agg_args = [&](auto& self, ExprAst& ast) -> void {
+      if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) return;
+      if (ast.kind == ExprKind::Call && !ast.window) {
+        const auto fn = detail::FoldAscii(ast.text);
+        if (fn == "count" || fn == "sum" || fn == "avg" || fn == "min" || fn == "max" ||
+            fn == "stddev" || fn == "stddev_samp" || fn == "stddev_pop" ||
+            fn == "var_samp" || fn == "variance" || fn == "var_pop" ||
+            fn == "any_value" || fn == "first") {
+          for (auto& a : ast.args) {
+            if (ContainsSubquery(a)) a = DecorrelateScalarSubqueries(st, rel, a);
+          }
+          if (ast.filter && ContainsSubquery(*ast.filter)) {
+            ast.filter = std::make_shared<ExprAst>(DecorrelateScalarSubqueries(st, rel, *ast.filter));
+          }
+          return;
+        }
+      }
+      for (auto& a : ast.args) self(self, a);
+      if (ast.filter) self(self, *ast.filter);
+    };
+    for (auto& it : items) decorrelate_agg_args(decorrelate_agg_args, it.expr);
+    if (having_ast) decorrelate_agg_args(decorrelate_agg_args, *having_ast);
+    for (auto& o : eff_order_by) decorrelate_agg_args(decorrelate_agg_args, o.expr);
+
     // Collect pure aggregates from SELECT, HAVING, and ORDER BY (without binding scalar subqueries yet).
     genv.active = true;
     genv.collect_aggs = true;
     auto collect_from = [&](auto& self, const ExprAst& ast) -> void {
-      if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists || ast.kind == ExprKind::InSubquery) {
+      if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) {
         return;
       }
       if (ast.kind == ExprKind::Call && !ast.window) {
@@ -1555,7 +1599,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       if (ast.filter) self(self, *ast.filter);
     };
     for (const auto& it : items) collect_from(collect_from, it.expr);
-    if (sel.having) collect_from(collect_from, *sel.having);
+    if (having_ast) collect_from(collect_from, *having_ast);
     for (const auto& o : eff_order_by) collect_from(collect_from, o.expr);
 
     // Execute GroupBy (keyed) or Select (global).
@@ -1595,7 +1639,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     // directly to their physical columns in `rel.columns`! This makes post-agg decorrelation (e.g. TPC-H Q11!)
     // and window functions over aggregates completely seamless!
     auto rewrite_post_agg = [&](auto& self, const ExprAst& ast) -> ExprAst {
-      if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists || ast.kind == ExprKind::InSubquery) {
+      if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) {
         return ast;
       }
       for (const auto& gk : genv.keys) {
@@ -1657,7 +1701,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
 
     // Enforce ungrouped column check in rewritten SELECT & HAVING ASTs:
     auto check_no_ungrouped = [&](auto& self, const ExprAst& ast) -> void {
-      if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists || ast.kind == ExprKind::InSubquery) {
+      if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) {
         return;
       }
       if (ast.kind == ExprKind::Column && ast.physical.empty()) {
@@ -1671,8 +1715,8 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       it.expr = rewrite_post_agg(rewrite_post_agg, it.expr);
       check_no_ungrouped(check_no_ungrouped, it.expr);
     }
-    if (sel.having) {
-      ExprAst h_ast = rewrite_post_agg(rewrite_post_agg, *sel.having);
+    if (having_ast) {
+      ExprAst h_ast = rewrite_post_agg(rewrite_post_agg, *having_ast);
       check_no_ungrouped(check_no_ungrouped, h_ast);
       h_ast = DecorrelatePredicate(st, rel, h_ast, true);
       auto hb = CoerceTo(st, BindExpr(st, h_ast, rel.columns, nullptr, nullptr, Type::Boolean), Type::Boolean, h_ast.pos);

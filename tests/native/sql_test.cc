@@ -468,9 +468,13 @@ void DecorrelationEdgeCaseTests() {
     (void)s.Sql("SELECT (SELECT y FROM clean_sub) AS v").Collect();
   }, ErrorCode::Invalid, "more than one row");
 
-  // 7. Subquery inside OR / CASE rejected cleanly with NotImplemented
+  // 7. EXISTS/IN inside OR/CASE work via mark columns; scalar subqueries inside OR/CASE still throw NotImplemented.
+  auto or_ex = s.Sql(
+      "SELECT id FROM users WHERE id = 3 OR EXISTS (SELECT 1 FROM items WHERE items.uid = users.id) ORDER BY id")
+      .Collect();
+  CHECK(IntValues(or_ex, 0) == (std::vector<std::optional<int64_t>>{1, 2, 3}));
   ExpectThrows([&] {
-    (void)s.Sql("SELECT id FROM users WHERE id = 1 OR EXISTS (SELECT 1 FROM items WHERE items.uid = users.id)");
+    (void)s.Sql("SELECT id FROM users WHERE id = 1 OR (SELECT COUNT(*) FROM items WHERE items.uid = users.id) > 0");
   }, ErrorCode::NotImplemented);
 }
 

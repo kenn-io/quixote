@@ -1274,6 +1274,14 @@ Still open at 64 cores:
   times. Q11, Q17, Q22 and Q18 are not diagnosed. These are diagnostic timings
   on a busy host, not suite results. SF 100 is in the first item of this
   section.
+- **`IN`, `NOT IN`, `EXISTS` and `NOT EXISTS` in expression contexts:**
+  uncorrelated and correlated `IN`/`NOT IN` and `EXISTS`/`NOT EXISTS` now
+  lower to Boolean mark columns inside `OR`, `NOT`, `CASE`, `SELECT`,
+  `HAVING`, `ORDER BY`, `GROUP BY` keys and aggregate arguments/filters, with
+  three-valued null semantics matching DuckDB 2.0.1. Existing top-level `WHERE`
+  conjunct rewrites and all 22 TPC-H plans are unchanged, and no join operator
+  was modified (so existing join hot paths were not altered and were not
+  measured on this host).
 - ADBC 1.1 driver: `Quixote::adbc` (static) and `libquixote_adbc` (exports only
   `AdbcDriverInit` and `QuixoteAdbcDriverInit`; links no Arrow, Python or Parquet
   shared library), bundled in the Python package as `quixote.adbc`. Checked by
