@@ -351,64 +351,6 @@ def test_replace_and_split_part_duckdb():
         assert masked.to_pylist() == ["aaaaa", "étéé", "😀😀b😀", "", None, None]
 
 
-def test_modulo_errors_only_on_selected_valid_rows():
-    with make_runtime() as rt, qe.Session(rt) as s:
-        q = s.from_arrow(pa.record_batch({"a": [5, None, 7], "b": [0, 0, 2], "use": [False, True, True]}))
-        rem = qe.col("a") % qe.col("b")
-        result = pa.table(q.select(qe.if_else(qe.col("use"), rem, 42)).collect())
-        assert result[0].to_pylist() == [42, None, 1]
-        assert pa.table(q.filter(qe.col("use")).select(rem).collect())[0].to_pylist() == [None, 1]
-
-
-def test_null_if_compares_decimals_before_rescaling():
-    with make_runtime() as rt, qe.Session(rt) as s:
-        q = s.from_arrow(pa.record_batch({"v": pa.array([Decimal("1.20"), Decimal("-3.45"), None],
-                                                          pa.decimal128(7, 2))}))
-        result = pa.table(q.select(qe.null_if(qe.col("v"), Decimal("1.200"))).collect())[0]
-        assert result.type == pa.decimal128(8, 3)
-        assert result.to_pylist() == [None, Decimal("-3.450"), None]
-        mixed = pa.table(q.select(qe.col("v") % 2.0).collect())[0]
-        assert mixed.type == pa.float64()
-        assert mixed.to_pylist() == pytest.approx([1.2, -1.45, None])
-
-
-# A function that builds a string for each row keeps the row's storage for the next
-# batch. A batch of long strings, then short ones, then a different number of rows
-# must not leave any of an earlier batch's bytes in a later result.
-@pytest.mark.parametrize("contexts", [1, 4])
-def test_built_strings_do_not_keep_bytes_of_an_earlier_batch(contexts):
-    import re
-    def batch(first, rows, length):
-        s = [None if i % 11 == 3 else ("Ab" * length + str(i))[:length + (i % 5)] for i in range(first, first + rows)]
-        return pa.record_batch({
-            "id": pa.array(range(first, first + rows), pa.int64()),
-            "s": pa.array(s, pa.string()),
-            "t": pa.array([None if i % 7 == 2 else "x" * (i % 3) for i in range(first, first + rows)], pa.string()),
-            "n": pa.array([i * 7919 % 100003 - 50000 for i in range(first, first + rows)], pa.int64()),
-        })
-    # Long strings (over a kilobyte in some rows), then short, then long again in fewer rows.
-    batches = [batch(0, 4000, 700), batch(4000, 5000, 3), batch(9000, 700, 40), batch(9700, 3000, 0)]
-    table = pa.Table.from_batches(batches)
-    with make_runtime(cpu_threads=contexts) as runtime, qe.Session(runtime) as session:
-        session.register("src", table)
-        got = pa.table(session.sql(
-            "SELECT id, upper(s) AS u, lower(s) AS l, replace(s, 'b', 'xyz') AS r, "
-            "regexp_replace(s, 'A+', '', 'g') AS g, s || t AS c, concat_ws('-', s, t) AS w, "
-            "CAST(n AS VARCHAR) AS f FROM src WHERE id % 3 <> 1 ORDER BY id").collect()).to_pylist()
-    rows = [row for row in table.to_pylist() if row["id"] % 3 != 1]
-    assert len(got) == len(rows)
-    for out, row in zip(got, rows):
-        s, t = row["s"], row["t"]
-        assert out["id"] == row["id"]
-        assert out["u"] == (None if s is None else s.upper())
-        assert out["l"] == (None if s is None else s.lower())
-        assert out["r"] == (None if s is None else s.replace("b", "xyz"))
-        assert out["g"] == (None if s is None else re.sub("A+", "", s))
-        assert out["c"] == (None if s is None or t is None else s + t)
-        assert out["w"] == "-".join(part for part in (s, t) if part is not None)
-        assert out["f"] == str(row["n"])
-
-
 def test_string_slice_pad_repeat_reverse_expr():
     table = pa.table({
         "s": pa.array(["hello", "café🎉", "", None, "日本語"], pa.string()),
@@ -511,3 +453,61 @@ def test_slice_pad_repeat_reverse_built_strings_across_batches(contexts):
                 pad_text = (p * (need // len(p) + 1))[:need]
                 assert out["lp"] == pad_text + u
                 assert out["rp"] == u + pad_text
+
+
+def test_modulo_errors_only_on_selected_valid_rows():
+    with make_runtime() as rt, qe.Session(rt) as s:
+        q = s.from_arrow(pa.record_batch({"a": [5, None, 7], "b": [0, 0, 2], "use": [False, True, True]}))
+        rem = qe.col("a") % qe.col("b")
+        result = pa.table(q.select(qe.if_else(qe.col("use"), rem, 42)).collect())
+        assert result[0].to_pylist() == [42, None, 1]
+        assert pa.table(q.filter(qe.col("use")).select(rem).collect())[0].to_pylist() == [None, 1]
+
+
+def test_null_if_compares_decimals_before_rescaling():
+    with make_runtime() as rt, qe.Session(rt) as s:
+        q = s.from_arrow(pa.record_batch({"v": pa.array([Decimal("1.20"), Decimal("-3.45"), None],
+                                                          pa.decimal128(7, 2))}))
+        result = pa.table(q.select(qe.null_if(qe.col("v"), Decimal("1.200"))).collect())[0]
+        assert result.type == pa.decimal128(8, 3)
+        assert result.to_pylist() == [None, Decimal("-3.450"), None]
+        mixed = pa.table(q.select(qe.col("v") % 2.0).collect())[0]
+        assert mixed.type == pa.float64()
+        assert mixed.to_pylist() == pytest.approx([1.2, -1.45, None])
+
+
+# A function that builds a string for each row keeps the row's storage for the next
+# batch. A batch of long strings, then short ones, then a different number of rows
+# must not leave any of an earlier batch's bytes in a later result.
+@pytest.mark.parametrize("contexts", [1, 4])
+def test_built_strings_do_not_keep_bytes_of_an_earlier_batch(contexts):
+    import re
+    def batch(first, rows, length):
+        s = [None if i % 11 == 3 else ("Ab" * length + str(i))[:length + (i % 5)] for i in range(first, first + rows)]
+        return pa.record_batch({
+            "id": pa.array(range(first, first + rows), pa.int64()),
+            "s": pa.array(s, pa.string()),
+            "t": pa.array([None if i % 7 == 2 else "x" * (i % 3) for i in range(first, first + rows)], pa.string()),
+            "n": pa.array([i * 7919 % 100003 - 50000 for i in range(first, first + rows)], pa.int64()),
+        })
+    # Long strings (over a kilobyte in some rows), then short, then long again in fewer rows.
+    batches = [batch(0, 4000, 700), batch(4000, 5000, 3), batch(9000, 700, 40), batch(9700, 3000, 0)]
+    table = pa.Table.from_batches(batches)
+    with make_runtime(cpu_threads=contexts) as runtime, qe.Session(runtime) as session:
+        session.register("src", table)
+        got = pa.table(session.sql(
+            "SELECT id, upper(s) AS u, lower(s) AS l, replace(s, 'b', 'xyz') AS r, "
+            "regexp_replace(s, 'A+', '', 'g') AS g, s || t AS c, concat_ws('-', s, t) AS w, "
+            "CAST(n AS VARCHAR) AS f FROM src WHERE id % 3 <> 1 ORDER BY id").collect()).to_pylist()
+    rows = [row for row in table.to_pylist() if row["id"] % 3 != 1]
+    assert len(got) == len(rows)
+    for out, row in zip(got, rows):
+        s, t = row["s"], row["t"]
+        assert out["id"] == row["id"]
+        assert out["u"] == (None if s is None else s.upper())
+        assert out["l"] == (None if s is None else s.lower())
+        assert out["r"] == (None if s is None else s.replace("b", "xyz"))
+        assert out["g"] == (None if s is None else re.sub("A+", "", s))
+        assert out["c"] == (None if s is None or t is None else s + t)
+        assert out["w"] == "-".join(part for part in (s, t) if part is not None)
+        assert out["f"] == str(row["n"])
