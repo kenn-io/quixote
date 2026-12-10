@@ -229,11 +229,18 @@ def summarize(out_dir: Path) -> str:
         )
     engines = [e for e in ALL_ENGINES if e in totals]
     threads = sorted({n for series in totals.values() for n in series}, reverse=True)
+    selected_queries = suite.get("queries") or []
+    if len(selected_queries) == len(CLICKBENCH_SPECS):
+        query_desc = f"all {len(selected_queries)} queries (Q00-Q42)"
+    elif selected_queries:
+        query_desc = f"{len(selected_queries)}/{len(CLICKBENCH_SPECS)} queries ({', '.join(selected_queries)})"
+    else:
+        query_desc = "selected queries"
     lines = [
         f"# ClickBench ({suite['dataset']}, {suite['rows']:,} rows) on {suite['host']['cpu_model']}",
         "",
         f"Total of median seconds across passed queries ({suite['timed_runs']} timed "
-        f"run{'s' if suite['timed_runs'] != 1 else ''} per query). "
+        f"run{'s' if suite['timed_runs'] != 1 else ''} per query; {query_desc}). "
         f"Source {suite['source']['commit'][:10]}{' (uncommitted changes)' if suite['source']['dirty'] else ''}, "
         f"core pinning: {suite['pin']}.",
         "",
@@ -247,8 +254,7 @@ def summarize(out_dir: Path) -> str:
                 cells.append("")
             else:
                 sec, passed, tot = totals[e][n]
-                suffix = f" ({passed}/{tot})" if passed != tot else ""
-                cells.append(f"{sec:.2f} s{suffix}")
+                cells.append(f"{sec:.2f} s ({passed}/{tot})")
         lines.append(f"| {n} | " + " | ".join(cells) + " |")
     return "\n".join(lines) + "\n"
 
@@ -280,7 +286,7 @@ def main() -> None:
     args.data_dir = args.data_dir.resolve()
     args.out_dir.mkdir(parents=True, exist_ok=True)
     engines = [e.strip() for e in args.engines.split(",") if e.strip()]
-    thread_counts = [int(t) for t in args.threads.split(",") if t.strip()]
+    thread_counts = sorted({int(t) for t in args.threads.split(",") if t.strip()}, reverse=True)
     qids = harness.parse_queries(args.queries)
     selected_qids = qids if qids is not None else sorted(CLICKBENCH_SPECS)
     expected_queries = [f"Q{qid:02d}" for qid in selected_qids]

@@ -242,6 +242,41 @@ def test_suite_resume_rejects_incompatible_provenance_and_unpinned_monitors_sibl
     assert suite.select_monitored_cpus("none", None) == [0, 1, 64, 65]
 
 
+def test_suite_summarize_reports_query_subset_and_counts(tmp_path: Path) -> None:
+    report = {
+        "engine": "quixote-sql",
+        "threads": 8,
+        "total_median_ms": 1250.0,
+        "summary": {"passed": 2, "failed": 0, "total": 2},
+    }
+    report_path = tmp_path / "quixote-sql-8t.json"
+    raw = json.dumps(report).encode()
+    report_path.write_bytes(raw)
+    import hashlib
+    manifest = {
+        "dataset": "synthetic",
+        "rows": 1200,
+        "host": {"cpu_model": "TestCPU"},
+        "timed_runs": 1,
+        "queries": ["Q00", "Q05"],
+        "source": {"commit": "0123456789abcdef", "dirty": False},
+        "pin": "none",
+        "runs": [
+            {
+                "engine": "quixote-sql",
+                "threads": 8,
+                "status": "ok",
+                "result": report_path.name,
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            }
+        ],
+    }
+    (tmp_path / "suite.json").write_text(json.dumps(manifest))
+    summary = suite.summarize(tmp_path)
+    assert "2/43 queries (Q00, Q05)" in summary
+    assert "| 8 | 1.25 s (2/2) |" in summary
+
+
 def test_clickbench_43_queries_match_duckdb_on_synthetic_parquet(tmp_path: Path) -> None:
     pytest.importorskip("duckdb")
     pytest.importorskip("quixote")
