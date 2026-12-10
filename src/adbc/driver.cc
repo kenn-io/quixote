@@ -198,8 +198,9 @@ struct ConnectionState {
   std::atomic<int64_t> statements{0};
   std::mutex mutex;  // serializes statement work and metadata on this connection
   uint64_t query_memory_limit = 0;  // also caps data buffered by BindStream
-  // Advanced by ConnectionCancel; operations started earlier observe the change.
-  std::atomic<uint64_t> cancel_epoch{0};
+  // Advanced by ConnectionCancel; operations and streams started earlier observe the change.
+  // Shared with streams, which can outlive the connection.
+  std::shared_ptr<std::atomic<uint64_t>> cancel_epoch = std::make_shared<std::atomic<uint64_t>>(0);
   // Running operations plus unfinished result streams; ConnectionCancel needs one.
   // Shared with streams, which can outlive the connection.
   std::shared_ptr<std::atomic<int64_t>> busy = std::make_shared<std::atomic<int64_t>>(0);
@@ -306,7 +307,7 @@ struct Operation {
   // The epoch is read before busy is raised, so a ConnectionCancel that sees this
   // operation also advances the epoch past it.
   Operation(StatementState& st, std::atomic<bool>& flag)
-      : st(st), flag(flag), epoch(st.connection->cancel_epoch.load()) {
+      : st(st), flag(flag), epoch(st.connection->cancel_epoch->load()) {
     st.cancel_requested = false;
     flag = true;
     ++*st.connection->busy;
@@ -316,7 +317,7 @@ struct Operation {
     --*st.connection->busy;
   }
   // StatementCancel, or ConnectionCancel since this operation started.
-  bool Cancelled() const { return st.cancel_requested || st.connection->cancel_epoch.load() != epoch; }
+  bool Cancelled() const { return st.cancel_requested || st.connection->cancel_epoch->load() != epoch; }
   StatementState& st;
   std::atomic<bool>& flag;
   uint64_t epoch;
@@ -486,15 +487,16 @@ void ExportMaterialized(ArrowArrayStream inner, Schema schema, StatementState& s
   out->private_data = state.release();
 }
 
-std::shared_ptr<Execution> StartStream(const Query& query, const std::shared_ptr<std::atomic<int64_t>>& busy,
+std::shared_ptr<Execution> StartStream(const Query& query, const ConnectionState& conn, uint64_t cancel_epoch,
                                        ExecutionOptions options = {}) {
   auto execution = std::make_shared<Execution>();
   execution->schema = query.schema();
-  auto stream = query.Stream(options);
+  auto stream = detail::QueryAccess::StartStream(
+      query, options, [epoch = conn.cancel_epoch, cancel_epoch] { return epoch->load() != cancel_epoch; });
   execution->cancel = detail::QueryAccess::CancelHandle(stream);
   execution->stream.emplace(std::move(stream));
-  execution->busy = busy;
-  ++*busy;
+  execution->busy = conn.busy;
+  ++*conn.busy;
   return execution;
 }
 
@@ -1071,7 +1073,7 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
         parts.push_back(sql::PlanStatement(session, statements.front(), {}, params));
       }
       if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
-      auto execution = StartStream(UnionAllInOrder(parts, 0, parts.size()), st.connection->busy);
+      auto execution = StartStream(UnionAllInOrder(parts, 0, parts.size()), *st.connection, execution_op.epoch);
       st.SetActive(execution);
       if (cancelled()) {
         st.InvalidateActive();
@@ -1088,7 +1090,7 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
             // Queries run as this statement's own stream, so StatementCancel stops only them.
             const Query planned = sql::PlanStatement(session, stmt, no_tables, params);
             if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
-            auto execution = StartStream(planned, st.connection->busy);
+            auto execution = StartStream(planned, *st.connection, execution_op.epoch);
             st.SetActive(execution);
             if (cancelled()) {
               st.InvalidateActive();
@@ -1104,7 +1106,7 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
             if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
             ExecutionOptions options;
             options.profile = true;
-            auto execution = StartStream(planned, st.connection->busy, options);
+            auto execution = StartStream(planned, *st.connection, execution_op.epoch, options);
             st.SetActive(execution);
             if (cancelled()) {
               st.InvalidateActive();
@@ -1347,6 +1349,7 @@ AdbcStatusCode QxConnectionRelease(AdbcConnection* connection, AdbcError* error)
     auto* conn = Get<ConnectionState>(connection ? connection->private_data : nullptr, "connection");
     if (conn->statements.load() > 0) Fail(ADBC_STATUS_INVALID_STATE, "connection still has open statements");
     if (conn->session) {
+      ++*conn->cancel_epoch;
       conn->session->Cancel();
       conn->session->Close();
       conn->session.reset();
@@ -1361,7 +1364,7 @@ AdbcStatusCode QxConnectionCancel(AdbcConnection* connection, AdbcError* error) 
   return Guard(error, [&] {
     auto* conn = Live(connection);
     if (conn->busy->load() == 0) Fail(ADBC_STATUS_INVALID_STATE, "connection has no operation to cancel");
-    ++conn->cancel_epoch;  // stops binding and ingest, which run outside the session
+    ++*conn->cancel_epoch;  // stops binding, ingest, and stream retries outside the session
     conn->session->Cancel();
   });
 }

@@ -275,6 +275,23 @@ void DistinctCountRunsAgainSortedWhenItsGroupsOutgrowMemory() {
     CHECK(!delivered);
   }
   {
+    // A persistent connection-level cancellation predicate passed to StartStream stops
+    // RunWithLessMemory even after the first run leaves the runtime registry.
+    std::atomic<bool> cancel_flag{false};
+    auto stream = detail::QueryAccess::StartStream(
+        query, {.memory_limit = tight, .max_contexts = 2}, [&] { return cancel_flag.load(); });
+    while (runtime->stats().active_reserved_bytes != 0) std::this_thread::yield();
+    cancel_flag.store(true);
+    bool delivered = false;
+    try {
+      while (stream.Next()) delivered = true;
+      CHECK(false);
+    } catch (const EngineError& error) {
+      CHECK(error.code() == ErrorCode::Cancelled);
+    }
+    CHECK(!delivered);
+  }
+  {
     // The failed run gives everything back before the second is admitted, its profile included: here the
     // query's limit is all the runtime has.
     auto small = MakeTestRuntime({2, 1, tight});

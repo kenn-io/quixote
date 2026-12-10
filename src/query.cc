@@ -389,6 +389,12 @@ std::optional<Batch> ResultStream::Next() {
   if (!data_ || data_->closed || data_->eof) return {};
   // Waiting is where a run that met the memory limit gives way to the plan that needs less.
   while (!WaitFor(std::chrono::seconds{1})) {}
+  if (data_->cancel_triggered) {
+    data_->eof = true;
+    data_->again.reset();
+    data_->query->Wait();
+    throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
+  }
   (void)data_->query->WaitFor(std::chrono::milliseconds{0});
   std::optional<Batch> result;
   try {
@@ -437,6 +443,11 @@ Collection QueryAccess::StartCollect(const Query& query, ExecutionOptions option
   auto execution = StartExecution(query.data_, options, true);
   execution->cancelled = std::move(cancelled);
   return Collection(std::move(execution));
+}
+ResultStream QueryAccess::StartStream(const Query& query, ExecutionOptions options, std::function<bool()> cancelled) {
+  auto execution = StartExecution(query.data_, options, false);
+  execution->cancelled = std::move(cancelled);
+  return ResultStream(std::move(execution));
 }
 const Schema& QueryAccess::OutputSchema(const Query& query) { return query.data_->plan->schema; }
 const QueryData& QueryAccess::Data(const Query& query) { return *query.data_; }

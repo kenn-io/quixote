@@ -1058,6 +1058,60 @@ static void InvalidUnalignedAndExtensionParams(struct AdbcConnection* conn) {
     CHECK(driver.ConnectionCancel(conn, &cancel_err) == ADBC_STATUS_INVALID_STATE);
     if (cancel_err.release) cancel_err.release(&cancel_err);
   }
+
+  /* Exported ADBC COUNT(DISTINCT ...) streams honor ConnectionCancel across lower-memory retry. */
+  {
+    struct AdbcDatabase retry_db = {0};
+    struct AdbcConnection retry_conn = {0};
+    struct AdbcStatement retry_stmt = {0};
+    OK(driver.DatabaseNew(&retry_db, &ok_error));
+    OK(driver.DatabaseSetOption(&retry_db, "quixote.cpu_threads", "2", &ok_error));
+    OK(driver.DatabaseSetOption(&retry_db, "quixote.memory_limit", "1073741824", &ok_error));
+    OK(driver.DatabaseSetOption(&retry_db, "quixote.query_memory_limit", "10485760", &ok_error));
+    OK(driver.DatabaseInit(&retry_db, &ok_error));
+    OK(driver.ConnectionNew(&retry_conn, &ok_error));
+    OK(driver.ConnectionInit(&retry_conn, &retry_db, &ok_error));
+    CHECK(Update(&retry_conn,
+                 "CREATE TABLE ten AS SELECT x FROM (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) t(x)",
+                 NULL) == ADBC_STATUS_OK);
+    CHECK(Update(&retry_conn,
+                 "CREATE TABLE two AS SELECT x FROM (VALUES (0),(1)) t(x)",
+                 NULL) == ADBC_STATUS_OK);
+    CHECK(Update(&retry_conn,
+                 "CREATE TABLE dr AS "
+                 "SELECT (t.x * 100000 + a.x * 10000 + b.x * 1000 + c.x * 100 + d.x * 10 + e.x) AS x, "
+                 "((t.x * 100000 + a.x * 10000 + b.x * 1000 + c.x * 100 + d.x * 10 + e.x) % 50) AS k "
+                 "FROM two t, ten a, ten b, ten c, ten d, ten e",
+                 NULL) == ADBC_STATUS_OK);
+    const char* distinct_sql = "SELECT k, COUNT(DISTINCT x) AS dx, SUM(x) AS total FROM dr GROUP BY k";
+    OK(driver.StatementNew(&retry_conn, &retry_stmt, &ok_error));
+    OK(driver.StatementSetSqlQuery(&retry_stmt, distinct_sql, &ok_error));
+    /* Without cancellation, the lower-memory sorted retry succeeds and returns all 50 groups. */
+    struct ArrowArrayStream ok_stream = {0};
+    OK(driver.StatementExecuteQuery(&retry_stmt, &ok_stream, NULL, &ok_error));
+    int64_t total_rows = 0;
+    for (;;) {
+      struct ArrowArray batch = {0};
+      CHECK(ok_stream.get_next(&ok_stream, &batch) == 0);
+      if (!batch.release) break;
+      total_rows += batch.length;
+      batch.release(&batch);
+    }
+    ok_stream.release(&ok_stream);
+    CHECK(total_rows == 50);
+
+    /* With ConnectionCancel before pulling, the stream fails with ECANCELED and delivers no rows. */
+    struct ArrowArrayStream cancel_stream = {0};
+    OK(driver.StatementExecuteQuery(&retry_stmt, &cancel_stream, NULL, &ok_error));
+    OK(driver.ConnectionCancel(&retry_conn, &ok_error));
+    struct ArrowArray cancel_batch = {0};
+    CHECK(cancel_stream.get_next(&cancel_stream, &cancel_batch) == ECANCELED);
+    cancel_stream.release(&cancel_stream);
+
+    OK(driver.StatementRelease(&retry_stmt, &ok_error));
+    OK(driver.ConnectionRelease(&retry_conn, &ok_error));
+    OK(driver.DatabaseRelease(&retry_db, &ok_error));
+  }
 }
 
 static void SharedDatabaseCatalog(struct AdbcDatabase* db) {
