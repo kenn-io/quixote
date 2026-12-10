@@ -744,3 +744,90 @@ def test_date_arithmetic_matches_duckdb():
         # An integer minus a date has no meaning.
         with pytest.raises((TypeError, ValueError)):
             session.sql("SELECT n - a FROM t").collect()
+
+
+def test_window_over_aggregate_matches_duckdb():
+    import duckdb
+    sales = pa.table({
+        "id": [1, 2, 3, 4, 5, 6, 7, 8],
+        "region": ["a", "a", "b", "b", "c", "c", None, "d"],
+        "amount": pa.array([10, 10, 20, 5, None, None, 20, 25], pa.int64()),
+    })
+    empty = sales.slice(0, 0)
+    queries = [
+        # Ties, NULL group key, all-NULL group (NULL sum sorts last by default).
+        "SELECT region, sum(amount) AS s, rank() OVER (ORDER BY sum(amount) DESC) AS r, "
+        "dense_rank() OVER (ORDER BY sum(amount) DESC) AS dr FROM sales GROUP BY region ORDER BY region",
+        "SELECT region, sum(amount) AS s, rank() OVER (ORDER BY sum(amount) DESC NULLS FIRST) AS r "
+        "FROM sales GROUP BY region ORDER BY region",
+        # Tiebreaker with GROUP BY key and navigation over aggregate.
+        "SELECT region, sum(amount) AS s, "
+        "row_number() OVER (ORDER BY sum(amount) DESC, region) AS rn, "
+        "lag(sum(amount), 1, 0) OVER (ORDER BY sum(amount) DESC, region) AS prev_s, "
+        "sum(sum(amount)) OVER (ORDER BY sum(amount) DESC) AS running_s "
+        "FROM sales GROUP BY region ORDER BY rn",
+        # Aggregate in PARTITION BY and compound expressions in PARTITION BY / ORDER BY.
+        "SELECT region, count(*) AS cnt, sum(amount) AS s, "
+        "rank() OVER (PARTITION BY count(*) ORDER BY sum(amount) DESC) AS r "
+        "FROM sales GROUP BY region ORDER BY region",
+        "SELECT region, rank() OVER (PARTITION BY sum(amount) > 20 ORDER BY count(*) DESC, region) AS r "
+        "FROM sales GROUP BY region ORDER BY region",
+        # FILTER and COUNT(DISTINCT ...) inside window specification.
+        "SELECT region, rank() OVER (ORDER BY sum(amount) FILTER (WHERE amount > 5) DESC) AS r "
+        "FROM sales GROUP BY region ORDER BY region",
+        "SELECT region, rank() OVER (ORDER BY count(DISTINCT amount) DESC) AS r "
+        "FROM sales GROUP BY region ORDER BY region",
+        # HAVING runs before the window function; DISTINCT runs after.
+        "SELECT region, sum(amount) AS s, rank() OVER (ORDER BY sum(amount) DESC) AS r "
+        "FROM sales GROUP BY region HAVING count(*) > 1 ORDER BY region",
+        "SELECT DISTINCT rank() OVER (ORDER BY sum(amount) DESC) AS r "
+        "FROM sales GROUP BY region ORDER BY r",
+        # Window over aggregate in ORDER BY, and matching SELECT expression.
+        "SELECT region, sum(amount) AS s FROM sales GROUP BY region "
+        "ORDER BY rank() OVER (ORDER BY sum(amount) DESC), region",
+        "SELECT region, rank() OVER (ORDER BY sum(amount) DESC) AS r FROM sales GROUP BY region "
+        "ORDER BY rank() OVER (ORDER BY sum(amount) DESC), region",
+        # Qualified vs unqualified GROUP BY key, expression GROUP BY key, and positional GROUP BY.
+        "SELECT s.region, rank() OVER (PARTITION BY region ORDER BY sum(s.amount) DESC) AS r "
+        "FROM sales s GROUP BY s.region ORDER BY s.region",
+        "SELECT coalesce(region, 'none') AS grp, rank() OVER (ORDER BY coalesce(region, 'none'), sum(amount)) AS r "
+        "FROM sales GROUP BY coalesce(region, 'none') ORDER BY grp",
+        "SELECT region AS grp, rank() OVER (ORDER BY sum(amount) DESC) AS r "
+        "FROM sales GROUP BY 1 ORDER BY grp",
+        # Ungrouped global aggregate triggered only by an aggregate inside OVER (...).
+        "SELECT rank() OVER (ORDER BY sum(amount)) AS r FROM sales",
+        "SELECT sum(amount) AS s, rank() OVER (ORDER BY sum(amount)) AS r FROM sales",
+        "SELECT count(*) AS n, rank() OVER (ORDER BY count(*)) AS r FROM sales",
+    ]
+    empty_queries = [
+        "SELECT region, sum(amount) AS s, rank() OVER (ORDER BY sum(amount) DESC) AS r "
+        "FROM empty GROUP BY region ORDER BY region",
+        "SELECT rank() OVER (ORDER BY sum(amount)) AS r FROM empty",
+        "SELECT sum(amount) AS s, rank() OVER (ORDER BY sum(amount)) AS r FROM empty",
+        "SELECT count(*) AS n, rank() OVER (ORDER BY count(*)) AS r FROM empty",
+        "SELECT rank() OVER (ORDER BY count(DISTINCT amount)) AS r FROM empty",
+    ]
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        db.register("sales", sales)
+        db.register("empty", empty)
+        session.register("sales", sales)
+        session.register("empty", empty)
+        for sql in queries + empty_queries:
+            got = pa.table(session.sql(sql).collect())
+            want = db.sql(sql).to_arrow_table()
+            assert got.to_pylist() == want.to_pylist(), sql
+
+        # Error cases: ungrouped columns in OVER, windows inside aggregates, nested windows, and disallowed clauses.
+        for bad_sql in [
+            "SELECT region, rank() OVER (ORDER BY amount) FROM sales GROUP BY region",
+            "SELECT region, rank() OVER (PARTITION BY amount) FROM sales GROUP BY region",
+            "SELECT sum(amount), rank() OVER (ORDER BY amount) FROM sales",
+            "SELECT region, sum(amount) FROM sales GROUP BY region ORDER BY rank() OVER (ORDER BY amount)",
+            "SELECT sum(rank() OVER (ORDER BY amount)) FROM sales",
+            "SELECT sum(rank() OVER (ORDER BY sum(amount))) FROM sales",
+            "SELECT rank() OVER (ORDER BY row_number() OVER (ORDER BY id)) FROM sales",
+            "SELECT region FROM sales WHERE rank() OVER (ORDER BY sum(amount)) = 1 GROUP BY region",
+            "SELECT region FROM sales GROUP BY region HAVING rank() OVER (ORDER BY sum(amount)) = 1",
+        ]:
+            with pytest.raises(ValueError):
+                session.sql(bad_sql).collect()

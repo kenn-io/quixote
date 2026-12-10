@@ -1553,6 +1553,10 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       }
       for (const auto& a : ast.args) self(self, a);
       if (ast.filter) self(self, *ast.filter);
+      if (ast.window) {
+        for (const auto& p : ast.window->partition_by) self(self, p);
+        for (const auto& o : ast.window->order_by) self(self, o.expr);
+      }
     };
     for (const auto& it : items) collect_from(collect_from, it.expr);
     if (sel.having) collect_from(collect_from, *sel.having);
@@ -1652,6 +1656,12 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       ExprAst out = ast;
       for (size_t i = 0; i < out.args.size(); ++i) out.args[i] = self(self, out.args[i]);
       if (out.filter) out.filter = std::make_shared<ExprAst>(self(self, *out.filter));
+      if (out.window) {
+        auto win = std::make_shared<WindowAst>(*out.window);
+        for (auto& p : win->partition_by) p = self(self, p);
+        for (auto& o : win->order_by) o.expr = self(self, o.expr);
+        out.window = std::move(win);
+      }
       return out;
     };
 
@@ -1665,6 +1675,11 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
                           "' must appear in the GROUP BY clause or be used in an aggregate function");
       }
       for (const auto& a : ast.args) self(self, a);
+      if (ast.filter) self(self, *ast.filter);
+      if (ast.window) {
+        for (const auto& p : ast.window->partition_by) self(self, p);
+        for (const auto& o : ast.window->order_by) self(self, o.expr);
+      }
     };
 
     for (auto& it : items) {

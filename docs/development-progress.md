@@ -1284,6 +1284,10 @@ Still open at 64 cores:
   suite against candidate wheels on Linux, macOS and Windows. Parquet does not
   yet read or write non-microsecond timestamps, zones other than UTC or
   time-of-day types.
+- Window functions over aggregates: `PARTITION BY` and `ORDER BY` inside
+  `OVER (...)` now collect, rewrite, and validate aggregate expressions and
+  group keys, including ungrouped queries whose only aggregate sits in a window
+  specification (`tests/python/test_sql_semantics.py`).
 
 ## Vortex scan and writer (on `feature/vortex-scan`)
 
