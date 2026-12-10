@@ -270,26 +270,43 @@ def _quote_ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+def _sql_literal(val: object, fam: str) -> str:
+    if val is None:
+        return "NULL"
+    if fam == "int":
+        return str(int(val))
+    if fam == "decimal":
+        return str(val)
+    if fam == "float":
+        return repr(float(val))
+    if fam == "bool":
+        return "TRUE" if val else "FALSE"
+    if fam == "date":
+        return f"DATE '{val.isoformat()}'"
+    if fam == "timestamp":
+        return f"TIMESTAMP '{val.isoformat(sep=' ')}'"
+    text = str(val).replace("'", "''")
+    return f"'{text}'"
+
+
 def _boundary_condition(
     table: pa.Table,
     order_by: tuple[tuple[int, bool], ...],
     key_vals: tuple,
     families: list[str],
-) -> tuple[str, list]:
+) -> str:
     clauses: list[str] = []
-    params: list = []
     for (col_idx, _desc), val in zip(order_by, key_vals):
         col = _quote_ident(table.column_names[col_idx])
         fam = families[col_idx]
         if val is None:
             clauses.append(f"{col} IS NULL")
         elif fam == "float":
-            clauses.append(f"ABS(CAST({col} AS DOUBLE) - ?) <= 1e-5 * GREATEST(1.0, ABS(?))")
-            params.extend([float(val), float(val)])
+            lit = _sql_literal(val, fam)
+            clauses.append(f"ABS(CAST({col} AS DOUBLE) - {lit}) <= 1e-5 * GREATEST(1.0, ABS({lit}))")
         else:
-            clauses.append(f"{col} IS NOT DISTINCT FROM ?")
-            params.append(val)
-    return " AND ".join(clauses), params
+            clauses.append(f"{col} IS NOT DISTINCT FROM {_sql_literal(val, fam)}")
+    return " AND ".join(clauses)
 
 
 def _generate_goldens(out_dir: Path, *, threads: int) -> dict[str, dict]:
@@ -325,9 +342,9 @@ def _generate_goldens(out_dir: Path, *, threads: int) -> dict[str, dict]:
                         'WHERE "EventTime" <= cutoff.max_t '
                         'ORDER BY "EventTime" ASC'
                     )
-                    ref_tbl = con.sql(ref_sql).to_arrow_table()
                     ref_path = golden_dir / f"q{qid:02d}_ref.parquet"
-                    pq.write_table(ref_tbl, ref_path)
+                    ref_esc = ref_path.as_posix().replace("'", "''")
+                    con.execute(f"COPY ({ref_sql}) TO '{ref_esc}' (FORMAT PARQUET, COMPRESSION ZSTD)")
                     meta["reference"] = str(ref_path.relative_to(out_dir))
                     meta["reference_sha256"] = _sha256_file(ref_path)
                 elif spec.order_by and spec.limit is not None:
@@ -350,26 +367,23 @@ def _generate_goldens(out_dir: Path, *, threads: int) -> dict[str, dict]:
                             tbl_families = [_type_family(tbl.schema.field(i).type) for i in range(tbl.num_columns)]
                             tbl_rows = _rows_from_table(tbl, tbl_families)
                             conds: list[str] = []
-                            params: list = []
                             if first_split:
-                                c, p = _boundary_condition(
+                                c = _boundary_condition(
                                     tbl, spec.order_by, _key_tuple(tbl_rows[0], spec.order_by), tbl_families
                                 )
                                 conds.append(f"({c})")
-                                params.extend(p)
                             if last_split:
                                 fk = _key_tuple(tbl_rows[0], spec.order_by)
                                 lk = _key_tuple(tbl_rows[-1], spec.order_by)
                                 if not first_split or not _keys_equal(fk, lk, spec.order_by, tbl_families):
-                                    c, p = _boundary_condition(tbl, spec.order_by, lk, tbl_families)
+                                    c = _boundary_condition(tbl, spec.order_by, lk, tbl_families)
                                     conds.append(f"({c})")
-                                    params.extend(p)
-                            ref_tbl = con.execute(
-                                f"SELECT * FROM ({base_sql}) AS _q WHERE {' OR '.join(conds)}",
-                                params,
-                            ).to_arrow_table()
                             ref_path = golden_dir / f"q{qid:02d}_ref.parquet"
-                            pq.write_table(ref_tbl, ref_path)
+                            ref_esc = ref_path.as_posix().replace("'", "''")
+                            con.execute(
+                                f"COPY (SELECT * FROM ({base_sql}) AS _q WHERE {' OR '.join(conds)}) "
+                                f"TO '{ref_esc}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+                            )
                             meta["reference"] = str(ref_path.relative_to(out_dir))
                             meta["reference_sha256"] = _sha256_file(ref_path)
                     meta["first_split"] = first_split

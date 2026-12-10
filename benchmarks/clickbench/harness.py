@@ -98,12 +98,12 @@ def verify_query(
     golden = pq.read_table(data_dir / "golden" / f"q{qid:02d}.parquet")
     actual = normalize(warm, golden) if normalize else warm
     meta = (manifest or {}).get("queries", {}).get(qname, {})
-    reference = None
+    ref_path: Path | None = None
     ref_rel = meta.get("reference")
     if ref_rel:
-        ref_path = data_dir / ref_rel
-        if ref_path.exists():
-            reference = pq.read_table(ref_path)
+        candidate = data_dir / ref_rel
+        if candidate.exists():
+            ref_path = candidate
     boundary_splits = None
     if "first_split" in meta and "last_split" in meta:
         boundary_splits = (bool(meta["first_split"]), bool(meta["last_split"]))
@@ -113,7 +113,7 @@ def verify_query(
         CLICKBENCH_SPECS[qid],
         rel_tol=rel_tol,
         abs_tol=abs_tol,
-        reference=reference,
+        reference_path=ref_path,
         boundary_splits=boundary_splits,
     )
     if not cmp.ok:

@@ -102,6 +102,45 @@ def test_compare_limit_offset_validates_unsplit_and_split_boundaries() -> None:
     assert not compare_tables(illegal_alt, exp_off, spec_off, reference=ref_off, boundary_splits=(True, True)).ok
 
 
+def test_compare_streamed_parquet_reference_validates_membership_and_duplicates(tmp_path: Path) -> None:
+    # Write a multi-row-group Parquet reference file mimicking a large count-1
+    # tie group (such as Q32) and verify streamed validation via reference_path.
+    ref_path = tmp_path / "q32_ref.parquet"
+    ref_tbl = pa.table({
+        "WatchID": pa.array(list(range(1000)) + [42], type=pa.int64()),
+        "ClientIP": pa.array([i % 17 for i in range(1000)] + [42 % 17], type=pa.int32()),
+        "c": pa.array([1] * 1001, type=pa.int64()),
+    })
+    pq.write_table(ref_tbl, ref_path, row_group_size=128)
+    spec = ClickBenchQuerySpec(96, "SELECT ...", order_by=((2, True),), limit=3)
+    exp = pa.table({
+        "WatchID": pa.array([1, 2, 3], type=pa.int64()),
+        "ClientIP": pa.array([1, 2, 3], type=pa.int32()),
+        "c": pa.array([1, 1, 1], type=pa.int64()),
+    })
+    # Duplicate (42, 42%17, 1) appears twice in reference -> legal.
+    legal_dup = pa.table({
+        "WatchID": pa.array([42, 42, 999], type=pa.int64()),
+        "ClientIP": pa.array([42 % 17, 42 % 17, 999 % 17], type=pa.int32()),
+        "c": pa.array([1, 1, 1], type=pa.int64()),
+    })
+    # (7, 7, 1) appears only once in reference -> returning it twice must fail.
+    over_dup = pa.table({
+        "WatchID": pa.array([7, 7, 999], type=pa.int64()),
+        "ClientIP": pa.array([7, 7, 999 % 17], type=pa.int32()),
+        "c": pa.array([1, 1, 1], type=pa.int64()),
+    })
+    # Fabricated row not in reference must fail.
+    missing = pa.table({
+        "WatchID": pa.array([999999, 1, 2], type=pa.int64()),
+        "ClientIP": pa.array([0, 1, 2], type=pa.int32()),
+        "c": pa.array([1, 1, 1], type=pa.int64()),
+    })
+    assert compare_tables(legal_dup, exp, spec, reference_path=ref_path, boundary_splits=(False, True)).ok
+    assert not compare_tables(over_dup, exp, spec, reference_path=ref_path, boundary_splits=(False, True)).ok
+    assert not compare_tables(missing, exp, spec, reference_path=ref_path, boundary_splits=(False, True)).ok
+
+
 def test_prepare_rejects_nonempty_dir_and_overwrite_removes_stale_partitions(tmp_path: Path) -> None:
     pytest.importorskip("duckdb")
     data_dir = tmp_path / "dataset"

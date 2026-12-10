@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
 import datetime as dt
 from decimal import Decimal
 import math
+from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
 
 from benchmarks.clickbench.spec import ClickBenchQuerySpec
 
@@ -228,6 +232,218 @@ def _check_monotonic(
     return None
 
 
+def _iter_reference_batches(
+    reference: pa.Table | None,
+    reference_path: Path | None,
+    *,
+    batch_size: int = 65536,
+) -> Iterable[pa.RecordBatch]:
+    if reference is not None:
+        yield from reference.to_batches(max_chunksize=batch_size)
+    elif reference_path is not None:
+        pf = pq.ParquetFile(reference_path)
+        yield from pf.iter_batches(batch_size=batch_size)
+
+
+def _filter_batch_for_targets(
+    batch: pa.RecordBatch,
+    target_rows: list[tuple[Any, ...]],
+    families: list[str],
+) -> pa.RecordBatch:
+    """Narrow a reference RecordBatch in C++ before converting surviving rows to Python."""
+    mask: pa.Array | None = None
+    for col_idx, fam in enumerate(families):
+        if fam in ("float", "decimal"):
+            continue
+        col = batch.column(col_idx)
+        vals = {row[col_idx] for row in target_rows}
+        has_null = None in vals
+        non_null = [v for v in vals if v is not None]
+        col_mask: pa.Array | None = None
+        if non_null:
+            try:
+                value_set = pa.array(non_null, type=col.type)
+                col_mask = pc.is_in(col, value_set=value_set)
+            except (pa.ArrowInvalid, pa.ArrowTypeError, TypeError, ValueError):
+                continue
+        if has_null:
+            null_mask = pc.is_null(col)
+            col_mask = null_mask if col_mask is None else pc.or_kleene(col_mask, null_mask)
+        if col_mask is None:
+            continue
+        mask = col_mask if mask is None else pc.and_kleene(mask, col_mask)
+    if mask is None:
+        return batch
+    return batch.filter(pc.fill_null(mask, False))
+
+
+def _validate_split_boundaries_batched(
+    target_rows: list[tuple[Any, ...]],
+    families: list[str],
+    batches: Iterable[pa.RecordBatch],
+    *,
+    rel_tol: float,
+    abs_tol: float,
+) -> tuple[bool, str | None]:
+    """Validate that returned split-boundary rows are a sub-multiset of streamed reference batches."""
+    if not target_rows:
+        return True, None
+    if "float" not in families:
+        needed = Counter(target_rows)
+        found: Counter[tuple[Any, ...]] = Counter()
+        remaining = len(target_rows)
+        for batch in batches:
+            if batch.num_rows == 0:
+                continue
+            narrowed = _filter_batch_for_targets(batch, target_rows, families)
+            if narrowed.num_rows == 0:
+                continue
+            for row in _rows_from_table(pa.Table.from_batches([narrowed]), families):
+                want = needed.get(row, 0)
+                if want and found[row] < want:
+                    found[row] += 1
+                    remaining -= 1
+                    if remaining == 0:
+                        return True, None
+        for row, want in needed.items():
+            if found[row] < want:
+                return (
+                    False,
+                    f"illegal or over-represented boundary row {row!r} (count={want} > ref={found[row]})",
+                )
+        return True, None
+
+    matched = [False] * len(target_rows)
+    remaining = len(target_rows)
+    for batch in batches:
+        if batch.num_rows == 0:
+            continue
+        narrowed = _filter_batch_for_targets(batch, target_rows, families)
+        if narrowed.num_rows == 0:
+            continue
+        for ref_row in _rows_from_table(pa.Table.from_batches([narrowed]), families):
+            for i, a_row in enumerate(target_rows):
+                if matched[i]:
+                    continue
+                if all(
+                    _values_equal(a_val, r_val, fam, rel_tol=rel_tol, abs_tol=abs_tol)
+                    for a_val, r_val, fam in zip(a_row, ref_row, families)
+                ):
+                    matched[i] = True
+                    remaining -= 1
+                    if remaining == 0:
+                        return True, None
+                    break
+    bad = next(target_rows[i] for i, ok in enumerate(matched) if not ok)
+    return False, f"illegal or over-represented boundary row {bad!r}"
+
+
+def _validate_unprojected_order_batched(
+    actual_rows: list[tuple[Any, ...]],
+    batches: Iterable[pa.RecordBatch],
+) -> ComparisonResult:
+    """Validate Q24 EventTime groups in ascending order using bounded per-group memory."""
+    total = len(actual_rows)
+    pos = 0
+    cur_ts: Any = None
+    has_group = False
+    cur_counts: Counter[str] = Counter()
+    cur_size = 0
+    ref_families: list[str] | None = None
+
+    # Track only returned phrases once a group could exceed the remaining window.
+    tail_needed: Counter[str] | None = None
+    tail_found: Counter[str] = Counter()
+
+    def _finish_group() -> ComparisonResult | None:
+        nonlocal pos, tail_needed, tail_found
+        rem = total - pos
+        if rem == 0:
+            return None
+        if tail_needed is not None or cur_size > rem:
+            actual_tail = Counter(r[0] for r in actual_rows[pos:])
+            if tail_needed is not None:
+                for phrase, want in actual_tail.items():
+                    if tail_found[phrase] < want:
+                        return ComparisonResult(
+                            False,
+                            f"boundary EventTime group {cur_ts!r} mismatch: "
+                            f"phrase={phrase!r} count={want} > ref={tail_found[phrase]}",
+                        )
+            else:
+                excess = actual_tail - cur_counts
+                if excess:
+                    bad = next(iter(excess.elements()))
+                    return ComparisonResult(
+                        False,
+                        f"boundary EventTime group {cur_ts!r} mismatch: "
+                        f"phrase={bad!r} count={actual_tail[bad]} > ref={cur_counts[bad]}",
+                    )
+            pos = total
+            return None
+        actual_counts = Counter(r[0] for r in actual_rows[pos : pos + cur_size])
+        if actual_counts != cur_counts:
+            extra = next(iter((actual_counts - cur_counts).elements()), None)
+            missing = next(iter((cur_counts - actual_counts).elements()), None)
+            return ComparisonResult(
+                False,
+                f"EventTime group {cur_ts!r} mismatch at offset {pos}: "
+                f"missing={missing!r} extra={extra!r}",
+            )
+        pos += cur_size
+        return None
+
+    for batch in batches:
+        if batch.num_columns != 2:
+            return ComparisonResult(
+                False, f"invalid unprojected reference column count: {batch.num_columns}"
+            )
+        if ref_families is None:
+            ref_families = [_type_family(batch.schema.field(i).type) for i in range(2)]
+        if batch.num_rows == 0:
+            continue
+        ts_col = [_canonicalize_value(v, ref_families[0]) for v in batch.column(0).to_pylist()]
+        ph_col = [_canonicalize_value(v, ref_families[1]) for v in batch.column(1).to_pylist()]
+        for ts, phrase in zip(ts_col, ph_col):
+            if pos == total:
+                return ComparisonResult(True, rows=total)
+            if not has_group:
+                cur_ts = ts
+                has_group = True
+            elif ts != cur_ts:
+                err = _finish_group()
+                if err is not None:
+                    return err
+                if pos == total:
+                    return ComparisonResult(True, rows=total)
+                cur_ts = ts
+                cur_counts.clear()
+                cur_size = 0
+                tail_needed = None
+                tail_found.clear()
+            rem = total - pos
+            if tail_needed is None:
+                cur_counts[phrase] += 1
+                cur_size += 1
+                if cur_size > rem:
+                    # Switch to bounded tracking of only the remaining returned phrases.
+                    tail_needed = Counter(r[0] for r in actual_rows[pos:])
+                    tail_found = Counter({p: min(cur_counts[p], want) for p, want in tail_needed.items()})
+                    cur_counts.clear()
+            else:
+                want = tail_needed.get(phrase, 0)
+                if want and tail_found[phrase] < want:
+                    tail_found[phrase] += 1
+
+    if has_group and pos < total:
+        err = _finish_group()
+        if err is not None:
+            return err
+    if pos != total:
+        return ComparisonResult(False, f"reference covered {pos} rows, expected {total}")
+    return ComparisonResult(True, rows=total)
+
+
 def compare_tables(
     actual: pa.Table,
     expected: pa.Table,
@@ -236,6 +452,7 @@ def compare_tables(
     rel_tol: float = 1e-5,
     abs_tol: float = 1e-5,
     reference: pa.Table | None = None,
+    reference_path: Path | None = None,
     boundary_splits: tuple[bool, bool] | None = None,
 ) -> ComparisonResult:
     if not isinstance(actual, pa.Table):
@@ -297,53 +514,10 @@ def compare_tables(
         for r_idx, row in enumerate(actual_rows):
             if not row[0]:
                 return ComparisonResult(False, f"empty SearchPhrase at row {r_idx}")
-        if reference is not None:
-            if reference.num_columns != 2:
-                return ComparisonResult(
-                    False, f"invalid unprojected reference column count: {reference.num_columns}"
-                )
-            ref_families = [_type_family(reference.schema.field(i).type) for i in range(2)]
-            ref_rows = _rows_from_table(reference, ref_families)
-            groups: list[tuple[Any, Counter[str]]] = []
-            for ts, phrase in ref_rows:
-                if not groups or groups[-1][0] != ts:
-                    groups.append((ts, Counter([phrase])))
-                else:
-                    groups[-1][1][phrase] += 1
-            pos = 0
-            total = len(actual_rows)
-            for ts, counts in groups:
-                rem = total - pos
-                if rem == 0:
-                    break
-                group_size = sum(counts.values())
-                if group_size <= rem:
-                    actual_counts = Counter(r[0] for r in actual_rows[pos : pos + group_size])
-                    if actual_counts != counts:
-                        extra = next(iter((actual_counts - counts).elements()), None)
-                        missing = next(iter((counts - actual_counts).elements()), None)
-                        return ComparisonResult(
-                            False,
-                            f"EventTime group {ts!r} mismatch at offset {pos}: "
-                            f"missing={missing!r} extra={extra!r}",
-                        )
-                    pos += group_size
-                else:
-                    actual_tail = Counter(r[0] for r in actual_rows[pos:])
-                    excess = actual_tail - counts
-                    if excess:
-                        bad = next(iter(excess.elements()))
-                        return ComparisonResult(
-                            False,
-                            f"boundary EventTime group {ts!r} mismatch: "
-                            f"phrase={bad!r} count={actual_tail[bad]} > ref={counts[bad]}",
-                        )
-                    pos = total
-                    break
-            if pos != total:
-                return ComparisonResult(
-                    False, f"reference covered {pos} rows, expected {total}"
-                )
+        if reference is not None or reference_path is not None:
+            return _validate_unprojected_order_batched(
+                actual_rows, _iter_reference_batches(reference, reference_path)
+            )
         return ComparisonResult(True, rows=actual.num_rows)
 
     # Unordered queries without LIMIT (Q00-Q06, Q19, Q20, Q29): exact multiset match.
@@ -407,21 +581,16 @@ def compare_tables(
     if not ok:
         return ComparisonResult(False, err, rows=actual.num_rows)
 
-    if reference is not None:
-        ref_rows = _rows_from_table(reference, families)
-        for sk in split_keys:
-            a_grp = [
-                r
-                for r in actual_rows
-                if _keys_equal(_key_tuple(r, spec.order_by), sk, spec.order_by, families, rel_tol=rel_tol, abs_tol=abs_tol)
-            ]
-            r_grp = [
-                r
-                for r in ref_rows
-                if _keys_equal(_key_tuple(r, spec.order_by), sk, spec.order_by, families, rel_tol=rel_tol, abs_tol=abs_tol)
-            ]
-            ok, err = _is_submultiset(a_grp, r_grp, families, rel_tol=rel_tol, abs_tol=abs_tol)
-            if not ok:
-                return ComparisonResult(False, err, rows=actual.num_rows)
+    if reference is not None or reference_path is not None:
+        a_split = [r for r in actual_rows if _is_split_row(r)]
+        ok, err = _validate_split_boundaries_batched(
+            a_split,
+            families,
+            _iter_reference_batches(reference, reference_path),
+            rel_tol=rel_tol,
+            abs_tol=abs_tol,
+        )
+        if not ok:
+            return ComparisonResult(False, err, rows=actual.num_rows)
 
     return ComparisonResult(True, rows=actual.num_rows)
