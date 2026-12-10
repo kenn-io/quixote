@@ -988,11 +988,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       }
       case Op::DateDiff: {
         name = "date_diff";
-        const auto unit = static_cast<IntervalUnit>(node.value);
         if (!type.is_date() && type.id() != TypeId::Timestamp && !type.is_time())
           throw EngineError(ErrorCode::Type, "date_diff requires Date32, Date64, Timestamp or Time");
-        if (type.is_time() && unit < IntervalUnit::Hour)
-          throw EngineError(ErrorCode::Invalid, "invalid time date_diff unit: " + node.name);
         result->type = Type::Int64;
         break;
       }
@@ -1074,6 +1071,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         const bool rhs_time = rhs.is_time();
         if (lhs_time != rhs_time || (!rhs_time && !rhs.is_date() && rhs.id() != TypeId::Timestamp))
           throw EngineError(ErrorCode::Type, "date_diff requires compatible temporal operands");
+        if (lhs_time && static_cast<IntervalUnit>(node.value) < IntervalUnit::Hour)
+          throw EngineError(ErrorCode::Invalid, "invalid time date_diff unit: " + node.name);
       }
       if (node.op == Op::Concat && !rhs.is_text())
         throw EngineError(ErrorCode::Type, "concat requires UTF-8");

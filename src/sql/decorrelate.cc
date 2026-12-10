@@ -271,6 +271,17 @@ bool TryExtractConstTimestamp(const PlannerState& st, const std::vector<ColumnRe
     }
   }
   if (ast.kind == ExprKind::Binary && (ast.text == "+" || ast.text == "-") && ast.args.size() == 2) {
+    auto floor_to_cast_unit = [](ConstTimestamp& ts, Position pos) {
+      if (!ts.cast_to) return;
+      int64_t step = 0;
+      if (ts.cast_to->unit() == TimeUnit::Second) step = 1000000LL;
+      else if (ts.cast_to->unit() == TimeUnit::Milli) step = 1000LL;
+      if (step) {
+        const int64_t q = ts.value.micros / step - (ts.value.micros % step < 0);
+        if (__builtin_mul_overflow(q, step, &ts.value.micros))
+          Fail(pos, "interval arithmetic overflow");
+      }
+    };
     auto widen_cast_to = [](std::optional<Type>& cast_to, std::string_view unit) {
       if (!cast_to) return;
       if (unit == "millisecond" && cast_to->unit() == TimeUnit::Second)
@@ -284,6 +295,7 @@ bool TryExtractConstTimestamp(const PlannerState& st, const std::vector<ColumnRe
       const auto u = NormalizeIntervalUnit(ast.args[1].text, ast.args[1].pos, "interval");
       int64_t cnt = ParseSqlInt64(ast.args[1].extra, ast.args[1].pos);
       if (ast.text == "-") cnt = NegateIntervalCount(cnt, ast.pos);
+      floor_to_cast_unit(base, ast.pos);
       out = base;
       out.value = AddIntervalToTimestamp(base.value, cnt, u, ast.pos);
       widen_cast_to(out.cast_to, u);
@@ -292,6 +304,7 @@ bool TryExtractConstTimestamp(const PlannerState& st, const std::vector<ColumnRe
     if (ast.text == "+" && ast.args[0].kind == ExprKind::Interval && TryExtractConstTimestamp(st, cols, ast.args[1], base)) {
       const auto u = NormalizeIntervalUnit(ast.args[0].text, ast.args[0].pos, "interval");
       const int64_t cnt = ParseSqlInt64(ast.args[0].extra, ast.args[0].pos);
+      floor_to_cast_unit(base, ast.pos);
       out = base;
       out.value = AddIntervalToTimestamp(base.value, cnt, u, ast.pos);
       widen_cast_to(out.cast_to, u);
@@ -2319,18 +2332,13 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         } else if (end.is_untyped_null) {
           end = CoerceTo(st, std::move(end), start.type, ast.pos);
         }
-        if (start.literal_ast && start.literal_ast->kind == ExprKind::String) {
-          const Type target = (end.type.is_date() || end.type.id() == TypeId::Timestamp || end.type.is_time())
-                                  ? end.type
-                                  : Type::TimestampUs();
-          start = CoerceTo(st, std::move(start), target, ast.args[1].pos);
-        }
-        if (end.literal_ast && end.literal_ast->kind == ExprKind::String) {
-          const Type target = (start.type.is_date() || start.type.id() == TypeId::Timestamp || start.type.is_time())
-                                  ? start.type
-                                  : Type::TimestampUs();
-          end = CoerceTo(st, std::move(end), target, ast.args[2].pos);
-        }
+        auto string_target = [](Type peer) {
+          return peer.is_time() ? peer : Type::TimestampUs();
+        };
+        if (start.literal_ast && start.literal_ast->kind == ExprKind::String)
+          start = CoerceTo(st, std::move(start), string_target(end.type), ast.args[1].pos);
+        if (end.literal_ast && end.literal_ast->kind == ExprKind::String)
+          end = CoerceTo(st, std::move(end), string_target(start.type), ast.args[2].pos);
         return {end.expr.DateDiff(unit, start.expr), Type::Int64, false, nullptr};
       }
 

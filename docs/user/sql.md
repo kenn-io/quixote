@@ -202,15 +202,21 @@ yet. An unsupported form raises `NotImplementedError` or `ValueError`.
   `extract`, `date_part`, and `date_trunc` accept plural unit names, and
   `date_trunc` on a `DATE` input returns a `DATE` (DuckDB returns a
   `TIMESTAMP`). Calendar parts and truncation are computed in UTC.
-- `INTERVAL` addition and subtraction support `year`, `quarter`, `month`,
-  `week`, `day`, `hour`, `minute`, `second`, `millisecond`, and `microsecond`
-  (singular or plural) on both `DATE` and `TIMESTAMP` columns and constants,
-  with month-end clamping. `DATE +/- INTERVAL` with day, week, month, quarter,
-  or year units returns a `DATE` (DuckDB returns a `TIMESTAMP`); sub-day units
-  on a `DATE` return a microsecond `TIMESTAMP`.
+- `INTERVAL` addition and subtraction support single-unit integer intervals of
+  `year`, `quarter`, `month`, `week`, `day`, `hour`, `minute`, `second`,
+  `millisecond`, and `microsecond` (singular or plural) on both `DATE` and
+  `TIMESTAMP` columns and constants, with month-end clamping in UTC.
+  `DATE +/- INTERVAL` with day, week, month, quarter, or year units returns a
+  `DATE` (DuckDB returns a `TIMESTAMP`); sub-day units on a `DATE` return a
+  microsecond `TIMESTAMP`. `TIMESTAMP(s/ms/ns) +/- INTERVAL` keeps or widens
+  its unit rather than converting `s`/`ms` to `us`. Compound, fractional,
+  abbreviated (`mon`, `hr`, `us`), and non-literal `INTERVAL (expr)` forms are
+  not supported yet.
 - `date_diff(unit, start, end)` (and `datediff`) supports the same ten units
   across dates, timestamps (including mixed date/timestamp inputs), and times
-  (for sub-day units), following DuckDB boundary-crossing semantics.
+  (for sub-day units). It counts UTC unit boundary crossings (with `week`
+  dividing elapsed days by 7 toward zero, matching DuckDB); nanosecond inputs
+  floor to the target unit rather than rounding through microseconds.
 - Subtracting two timestamps (`ts1 - ts2`) is not supported yet because the
   engine has no `INTERVAL` column type; use `date_diff(unit, start, end)`.
 

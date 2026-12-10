@@ -146,11 +146,13 @@ signed Int32 or Int64 count of `"year"`, `"quarter"`, `"month"`, `"week"`,
 Month, quarter, and year shifts clamp the day of month to the last day of the
 target month (for example, Jan 31 plus 1 month is Feb 28 or Feb 29). Adding a
 sub-day unit to a date returns a microsecond Timestamp; adding a finer sub-second
-unit to a coarser Timestamp widens its precision while preserving its timezone.
+unit to a coarser Timestamp widens its precision while keeping its timezone.
 `end.date_diff_days(start)` returns the signed number of days from start to
 end as Int64, and `end.date_diff(unit, start)` counts unit boundary crossings
-(with `"week"` dividing elapsed days by 7 toward zero) across dates, timestamps,
-or compatible times. These date operations propagate nulls and check overflow.
+(with `"week"` dividing elapsed days by 7 toward zero, and nanosecond inputs
+flooring to the target unit) across dates, timestamps, or compatible times.
+Calendar interval shifts and `date_diff` compute calendar fields in UTC while
+keeping the input timezone. These date operations propagate nulls and check overflow.
 
 For integer, string, binary, date and timestamp columns, `is_in(values)` returns null for null inputs.
 A missing value returns null if the list contains null, and false otherwise.

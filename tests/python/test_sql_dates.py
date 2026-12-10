@@ -871,7 +871,15 @@ def test_runtime_intervals_and_date_diff_match_duckdb():
             "ts_s": pa.array([0, 1706659200, None], pa.timestamp("s")),
             "ts_ms": pa.array([0, 1706659200500, None], pa.timestamp("ms")),
             "ts_ns": pa.array([1706659200_000_000_123, -1, None], pa.timestamp("ns")),
-            "d64": pa.array([19753 * 86400000, None, -86400000], pa.date64()),
+            "ts_ns2": pa.array([1706659200_000_001_500, 1, None], pa.timestamp("ns")),
+            "d64": pa.array([19753 * 86400000, -86400000, None], pa.date64()),
+            "d64_2": pa.array([19782 * 86400000, 0, None], pa.date64()),
+            "t32s": pa.array([0, 3600, None], pa.time32("s")),
+            "t32ms": pa.array([1500, 5400500, None], pa.time32("ms")),
+            "ts_ny": pa.array([
+                datetime.datetime(2024, 3, 10, 6, 30, 0, tzinfo=datetime.timezone.utc),
+                None, None,
+            ], pa.timestamp("us", tz="America/New_York")),
         }))
         u_out = pa.table(session.sql(
             "SELECT ts_s + INTERVAL '500 millisecond' AS s_ms,"
@@ -879,7 +887,12 @@ def test_runtime_intervals_and_date_diff_match_duckdb():
             " ts_ms + INTERVAL '250 microsecond' AS ms_us,"
             " ts_ns + INTERVAL '1 month' AS ns_m,"
             " d64 + INTERVAL '1 month' AS d64_m,"
-            " date_diff('millisecond', ts_s, ts_ms) AS d_sms FROM units"
+            " date_diff('millisecond', ts_s, ts_ms) AS d_sms,"
+            " date_diff('month', d64, d64_2) AS d_d64,"
+            " date_diff('millisecond', t32s, t32ms) AS d_t32,"
+            " date_diff('microsecond', ts_ns, ts_ns2) AS d_ns_us,"
+            " date_diff('second', ts_ns, ts_ns2) AS d_ns_s,"
+            " ts_ny + INTERVAL '1 day' AS ny_d FROM units"
         ).collect())
         assert u_out["s_ms"].type == pa.timestamp("ms")
         assert u_out["s_ms"].cast(pa.int64()).to_pylist() == [500, 1706659200500, None]
@@ -890,8 +903,43 @@ def test_runtime_intervals_and_date_diff_match_duckdb():
         assert u_out["ns_m"].type == pa.timestamp("ns")
         assert u_out["ns_m"].cast(pa.int64()).to_pylist()[0] == 1709164800_000_000_123  # 2024-02-29 + 123 ns
         assert u_out["d64_m"].type == pa.date64()
-        assert u_out["d64_m"].cast(pa.int64()).to_pylist() == [19782 * 86400000, None, 30 * 86400000]
+        assert u_out["d64_m"].cast(pa.int64()).to_pylist() == [19782 * 86400000, 30 * 86400000, None]
         assert u_out["d_sms"].to_pylist() == [0, 500, None]
+        assert u_out["d_d64"].to_pylist() == [1, 1, None]
+        assert u_out["d_t32"].to_pylist() == [1500, 1800500, None]
+        # Nanosecond date_diff floors nanoseconds to the target unit: -1 ns floors to -1 us / -1 s.
+        assert u_out["d_ns_us"].to_pylist() == [1, 1, None]
+        assert u_out["d_ns_s"].to_pylist() == [0, 1, None]
+        assert u_out["ny_d"].type == pa.timestamp("us", tz="America/New_York")
+        assert u_out["ny_d"].cast(pa.int64()).to_pylist()[0] == (
+            int(datetime.datetime(2024, 3, 11, 6, 30, 0, tzinfo=datetime.timezone.utc).timestamp()) * 1_000_000
+        )
+
+        # Constant CAST(... AS TIMESTAMP(p)) + finer INTERVAL floors to p before adding.
+        const_p = pa.table(session.sql(
+            "SELECT CAST('2024-01-01 00:00:00.7' AS TIMESTAMP(0)) + INTERVAL 500 MILLISECOND AS a,"
+            " CAST('2024-01-01 00:00:00.0007' AS TIMESTAMP(3)) + INTERVAL 500 MICROSECOND AS b,"
+            " CAST('1969-12-31 23:59:59.7' AS TIMESTAMP(0)) + INTERVAL 1 MILLISECOND AS c"
+        ).collect())
+        assert const_p.schema.types == [pa.timestamp("ms"), pa.timestamp("us"), pa.timestamp("ms")]
+        assert const_p.to_pylist() == [{
+            "a": datetime.datetime(2024, 1, 1, 0, 0, 0, 500000),
+            "b": datetime.datetime(2024, 1, 1, 0, 0, 0, 500),
+            "c": datetime.datetime(1969, 12, 31, 23, 59, 59, 1000),
+        }]
+
+        # String timestamp literal paired with DATE in sub-day date_diff keeps its time component
+        # (matching TIMESTAMP '2024-01-31 10:00:00'; DuckDB coerces bare string to DATE and drops 10:00:00).
+        str_got = pa.table(session.sql("SELECT date_diff('hour', d, '2024-01-31 10:00:00') AS h FROM t ORDER BY id").collect())
+        str_want = db.sql("SELECT date_diff('hour', d, TIMESTAMP '2024-01-31 10:00:00') AS h FROM t ORDER BY id").to_arrow_table()
+        assert str_got.to_pylist() == str_want.to_pylist()
+        assert str_got["h"].to_pylist()[0] == 10
+
+        # Mixing Date and Time in date_diff reports incompatible temporal operands regardless of order.
+        with pytest.raises(TypeError, match="compatible temporal"):
+            session.sql("SELECT date_diff('day', d, tm1) FROM t").collect()
+        with pytest.raises(TypeError, match="compatible temporal"):
+            session.sql("SELECT date_diff('day', tm1, d) FROM t").collect()
 
         # Empty input preserves types.
         session.register("empty_t", table.slice(0, 0))

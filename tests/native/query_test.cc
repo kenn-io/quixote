@@ -503,6 +503,29 @@ void IntervalsAndDateDiff() {
   CHECK(Values(table, 5) == (std::vector<Cell>{4, 4, 52, 0, {}}));
   CHECK(Values(table, 6) == (std::vector<Cell>{23, 1, 1, 0, {}}));
   CHECK(Values(table, 7) == (std::vector<Cell>{82800000000LL, 5400000000LL, 2, 1000, {}}));
+
+  // Non-literal Int32 count column via Cast, plus invalid unit and type errors.
+  auto counts = q.Select({
+      Col("d").DateAddInterval("month", Col("d2").DateDiff("month", Col("d")).Cast(Type::Int32)).Alias("dyn"),
+  }).Collect();
+  CHECK(Values(counts, 0) == (std::vector<Cell>{19782, 19416, 20147, 30, {}}));
+
+  bool bad_unit = false;
+  try { (void)Col("d").DateAddInterval("century", Lit(int64_t{1})); }
+  catch (const EngineError& err) { bad_unit = err.code() == ErrorCode::Invalid; }
+  CHECK(bad_unit);
+  bool bad_diff_unit = false;
+  try { (void)Col("d").DateDiff("decade", Col("d2")); }
+  catch (const EngineError& err) { bad_diff_unit = err.code() == ErrorCode::Invalid; }
+  CHECK(bad_diff_unit);
+  bool bad_type = false;
+  try { (void)q.Select({Col("raw_ts").DateAddInterval("day", Lit(int64_t{1}))}); }
+  catch (const EngineError& err) { bad_type = err.code() == ErrorCode::Type; }
+  CHECK(bad_type);
+  bool bad_diff_type = false;
+  try { (void)q.Select({Col("d").DateDiff("day", Col("raw_ts"))}); }
+  catch (const EngineError& err) { bad_diff_type = err.code() == ErrorCode::Type; }
+  CHECK(bad_diff_type);
 }
 
 void Multiplication() {
