@@ -2158,19 +2158,27 @@ Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const 
           (!plan->row_offset || *plan->row_limit <= RowOrder::run_rows) && input->channel) {
         const uint64_t k = *plan->row_limit;
         bool fixed_only = true;
+        bool has_nested = false;
         WorkingBound fixed_row_bound(limit_bytes);
         for (const auto& field : plan->schema.fields) {
-          if (field.type.has_byte_offsets() || field.type.is_nested()) {
+          if (field.type.is_nested()) {
             fixed_only = false;
+            has_nested = true;
             break;
+          }
+          if (field.type.has_byte_offsets()) {
+            fixed_only = false;
+            continue;
           }
           const uint64_t width = (ValueBitWidth(field.type) + 7) / 8 + (field.nullable ? 1 : 0);
           fixed_row_bound.Add(k, width);
         }
-        // When spilling is enabled, variable-width or nested rows have unknown
-        // payload sizes at plan time; preserve spill-capable serial SortState
-        // for both collect and stream.
-        if (fixed_only || !spill_enabled) {
+        // When spilling is enabled, nested rows have unbounded structure sizes
+        // and large limits can exceed working memory; preserve spill-capable
+        // serial SortState there. For small non-nested top-K on ample budgets,
+        // ParallelTopKState compacts batches and folds to one worker on pressure.
+        const bool allow_variable_with_spill = !has_nested && k <= 1024 && limit_bytes >= (64U << 20);
+        if (fixed_only || !spill_enabled || allow_variable_with_spill) {
           WorkingBound per_worker_bound(limit_bytes);
           if (fixed_only) {
             // Bound each worker's compacted K-row heap, one temporary
@@ -2178,9 +2186,10 @@ Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const 
             per_worker_bound.Add(fixed_row_bound.bytes(), 2);
             per_worker_bound.Add(k, 64);
           } else {
-            per_worker_bound.Add(k, 256);
+            per_worker_bound.Add(fixed_row_bound.bytes(), 2);
+            per_worker_bound.Add(k, spill_enabled ? 4096 : 256);
           }
-          const uint64_t min_budget = spill_enabled ? (16U << 20) : (1U << 20);
+          const uint64_t min_budget = spill_enabled ? (fixed_only ? (16U << 20) : (64U << 20)) : (1U << 20);
           if (limit_bytes >= min_budget && fixed_row_bound.bytes() < limit_bytes &&
               per_worker_bound.bytes() > 0 && per_worker_bound.bytes() < limit_bytes) {
             const uint64_t usable = limit_bytes / (spill_enabled ? 8 : 4);
