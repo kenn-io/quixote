@@ -84,14 +84,14 @@ def test_string_slice_pad_repeat_reverse_matches_duckdb():
         assert wide_out.to_pydict() == {"lp": ["00hi", None], "rp": ["hi00", None]}
         # reverse() reverses Unicode code points (PostgreSQL convention, not grapheme clusters).
         assert rows(session, "SELECT reverse('e\u0301x') AS r") == [{"r": "x\u0301e"}]
-        for bad in [
-            "SELECT lpad('hi', 5, '')",
-            "SELECT rpad('hi', 5, '')",
-            "SELECT repeat('ab', 9223372036854775807)",
-            "SELECT lpad('a', 9223372036854775807, 'x')",
-            "SELECT rpad('a', 9223372036854775807, 'x')",
+        for bad, pat in [
+            ("SELECT lpad('hi', 5, '')", "padding"),
+            ("SELECT rpad('hi', 5, '')", "padding"),
+            ("SELECT repeat('ab', 9223372036854775807)", "overflow"),
+            ("SELECT lpad('a', 9223372036854775807, 'x')", "overflow"),
+            ("SELECT rpad('a', 9223372036854775807, 'x')", "overflow"),
         ]:
-            with pytest.raises((ValueError, MemoryError)):
+            with pytest.raises(ValueError, match=pat):
                 session.sql(bad).collect()
         for type_err in [
             "SELECT left(123, 2)",
