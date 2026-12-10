@@ -301,12 +301,15 @@ class SortState {
  public:
   SortState(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
       std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
-      std::shared_ptr<OutputState> output, bool collect)
+      std::shared_ptr<OutputState> output, bool collect,
+      bool track_row_ordinals = false, uint64_t next_row_ordinal = 0)
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(std::move(input)),
         plan_(std::move(plan)), output_(std::move(output)), collect_(collect),
         unordered_input_(input_->channel && !input_->channel->ordered_output),
+        spill_ordinals_(unordered_input_ || track_row_ordinals),
         batches_(resource_.get()), order_(resource_.get()), batch_numbers_(resource_.get()),
         buffered_(resource_.get()), buffered_ordinals_(resource_.get()),
+        next_row_ordinal_(next_row_ordinal),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
         collected_(collected_resource_.get()) {
     if (!input_->channel) throw EngineError(ErrorCode::Internal, "sort requires a stage channel");
@@ -315,11 +318,22 @@ class SortState {
     if (resource_->ledger()->spill) {
       external_ = std::allocate_shared<ExternalSort>(ResourceAllocator<ExternalSort>(resource_), resource_.get());
       external_->spill_schema = plan_->schema;
-      if (unordered_input_) external_->spill_schema.fields.push_back({"__sort_ordinal", Type::UInt64, false});
+      if (spill_ordinals_) external_->spill_schema.fields.push_back({"__sort_ordinal", Type::UInt64, false});
     }
     if (!heap_ && SortRanks::Supports(*plan_)) ranks_.emplace(resource_.get(), *plan_);
     for (const auto& key : plan_->order)
       order_keys_.push_back({key.column, plan_->schema.fields[key.column].type, key.descending, key.nulls_first});
+  }
+
+  const Schema& SpillSchema() const { return external_->spill_schema; }
+
+  void AdoptSpilledRun(SpillFile file, uint64_t largest_frame) {
+    external_->runs.push_back({std::move(file), 0, {}});
+    external_->largest_frame = std::max(external_->largest_frame, largest_frame);
+  }
+
+  void PrepareHandoffMerge() {
+    if (external_ && !external_->runs.empty()) ScheduleMerge();
   }
 
   InvokeResult Invoke(QueryState& query) {
@@ -381,7 +395,14 @@ class SortState {
             batch.emplace(prefix);
           }
         }
-        if (!unordered_input_) batch_ordinal = next_batch_number_++;
+        if (!unordered_input_) {
+          if (spill_ordinals_) {
+            batch_ordinal = next_row_ordinal_;
+            next_row_ordinal_ += batch->num_rows();
+          } else {
+            batch_ordinal = next_batch_number_++;
+          }
+        }
         if (plan_->row_limit && !heap_ && (!external_ || !external_->remainder)) {
           // A large limit may cover most of the input. Keep the ordinary row
           // index while it fits in two runs of k, then replay that prefix into
@@ -583,7 +604,7 @@ class SortState {
         ++count;
       }
       auto batch = Materialize(std::span(order_.rows).subspan(ext.run_position, count),
-                               unordered_input_ ? MaterializeMode::SpillFromInput : MaterializeMode::Public);
+                               spill_ordinals_ ? MaterializeMode::SpillFromInput : MaterializeMode::Public);
       ext.run_position += count;
       return WriteFrame(query, std::move(batch));
     }
@@ -648,7 +669,7 @@ class SortState {
       for (size_t i = 0; i < runs.size(); ++i)
         if (runs[i].head) heap[active++] = i;
       auto later = [&](size_t a, size_t b) {
-        const bool earlier = unordered_input_
+        const bool earlier = spill_ordinals_
             ? Load<uint64_t>(Columns(*runs[b].head).back(), runs[b].row) <
               Load<uint64_t>(Columns(*runs[a].head).back(), runs[a].row)
             : b < a;
@@ -675,7 +696,7 @@ class SortState {
         if (ext.final_merge && ext.emitted < plan_->row_offset)
           rows = rows.subspan(std::min<uint64_t>(rows.size(), plan_->row_offset - ext.emitted));
         std::optional<Batch> batch;
-        const auto mode = (ext.final_merge || !unordered_input_) ? MaterializeMode::Public : MaterializeMode::SpillFromRuns;
+        const auto mode = (ext.final_merge || !spill_ordinals_) ? MaterializeMode::Public : MaterializeMode::SpillFromRuns;
         if (!rows.empty()) batch.emplace(Materialize(rows, mode));
         ext.emitted += order_.rows.size();
         order_.rows.clear();
@@ -838,7 +859,7 @@ class SortState {
   std::shared_ptr<Input> input_;
   std::shared_ptr<const BoundPlan> plan_;
   std::shared_ptr<OutputState> output_;
-  bool collect_, unordered_input_, input_finished_ = false, sorted_ = false, published_ = false;
+  bool collect_, unordered_input_, spill_ordinals_, input_finished_ = false, sorted_ = false, published_ = false;
   std::pmr::vector<Batch> batches_;
   RowOrder order_;
   std::shared_ptr<ExternalSort> external_;
@@ -854,7 +875,7 @@ class SortState {
   size_t buffered_index_ = 0;
   bool heap_ = false;
   std::optional<Batch> pending_;
-  uint64_t next_batch_number_ = 0, batch_number_ = 0, next_row_ = 0;
+  uint64_t next_batch_number_ = 0, next_row_ordinal_ = 0, batch_number_ = 0, next_row_ = 0;
   std::shared_ptr<BudgetResource> collected_resource_;
   std::pmr::vector<Batch> collected_;
   std::size_t position_ = 0, heap_size_ = 0;
@@ -890,14 +911,12 @@ struct LocalTopKHeap {
     std::pmr::vector<Batch>(resource.get()).swap(batches);
   }
 
-  void Compact(const BoundPlan& plan, const std::shared_ptr<QueryBudget>& budget) {
+  void DropUnreferenced() {
     batches_since_compact = 0;
     if (heap.empty()) {
       batches.clear();
       return;
     }
-
-    // 1. Drop unreferenced batches immediately with zero payload copies.
     std::pmr::vector<uint32_t> live_counts(batches.size(), 0, resource.get());
     for (const auto& entry : heap) ++live_counts[entry.batch];
     std::pmr::vector<uint32_t> remap(batches.size(), UINT32_MAX, resource.get());
@@ -905,16 +924,19 @@ struct LocalTopKHeap {
     for (uint32_t b = 0; b < batches.size(); ++b) {
       if (live_counts[b] == 0) continue;
       remap[b] = kept;
-      if (kept != b) {
-        batches[kept] = std::move(batches[b]);
-        live_counts[kept] = live_counts[b];
-      }
+      if (kept != b) batches[kept] = std::move(batches[b]);
       ++kept;
     }
     batches.erase(batches.begin() + kept, batches.end());
-    live_counts.resize(kept);
     for (auto& entry : heap) entry.batch = remap[entry.batch];
+  }
+
+  void Compact(const BoundPlan& plan, const std::shared_ptr<QueryBudget>& budget) {
+    DropUnreferenced();
     if (batches.empty()) return;
+    const uint32_t kept = static_cast<uint32_t>(batches.size());
+    std::pmr::vector<uint32_t> live_counts(kept, 0, resource.get());
+    for (const auto& entry : heap) ++live_counts[entry.batch];
 
     // 2. Retain externally owned (borrowed) batches by reference so compaction
     //    never converts 0-byte borrowed rows into budget-charged copies.
@@ -1170,6 +1192,7 @@ class ParallelTopKState {
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(std::move(input)),
         plan_(std::move(plan)), output_(std::move(output)), collect_(collect),
         unordered_input_(input_->channel && !input_->channel->ordered_output),
+        spill_enabled_(resource_->ledger()->spill != nullptr),
         limit_(*plan_->row_limit), position_(plan_->row_offset),
         active_workers_(workers),
         locals_(resource_.get()),
@@ -1210,12 +1233,13 @@ class ParallelTopKState {
           phase = phase_.load(std::memory_order_relaxed);
           if (phase == Phase::Accumulate) {
             const auto& st = *budget_->state();
-            if (!folding_ && active_workers_.load(std::memory_order_relaxed) > 1 &&
+            if (!folding_ && (spill_enabled_ || active_workers_.load(std::memory_order_relaxed) > 1) &&
                 st.used.load(std::memory_order_relaxed) >= st.limit / 3) {
               folding_ = true;
               if (in_flight_ == 0) {
-                phase_.store(Phase::Fold, std::memory_order_release);
-                phase = Phase::Fold;
+                const auto next = spill_enabled_ ? Phase::Spill : Phase::Fold;
+                phase_.store(next, std::memory_order_release);
+                phase = next;
                 wake_merge = true;
               }
             }
@@ -1289,11 +1313,15 @@ class ParallelTopKState {
           std::lock_guard state_lock(state_mutex_);
           guard.active = false;
           --in_flight_;
-          if (pressure && !folding_ && active_workers_.load(std::memory_order_relaxed) > 1) {
+          if (pressure && !folding_ && (spill_enabled_ || active_workers_.load(std::memory_order_relaxed) > 1)) {
             folding_ = true;
           }
           if (in_flight_ == 0) {
-            if (input_eof_) {
+            if (folding_ && spill_enabled_) {
+              phase_.store(Phase::Spill, std::memory_order_release);
+              phase = Phase::Spill;
+              wake_merge = true;
+            } else if (input_eof_) {
               phase_.store(Phase::Merge, std::memory_order_release);
               phase = Phase::Merge;
               wake_merge = true;
@@ -1315,6 +1343,9 @@ class ParallelTopKState {
     if (index != 0) {
       return output_->finished.load(std::memory_order_acquire) ? InvokeResult::Finished : InvokeResult::Waiting;
     }
+
+    if (phase == Phase::Serial) return serial_->Invoke(query);
+    if (phase == Phase::Spill) return SpillStep(query);
 
     if (phase == Phase::Fold) {
       ProfileScope scope(output_->op, "TopK.Merge");
@@ -1359,8 +1390,20 @@ class ParallelTopKState {
       if (StepMerge(locals_.size())) {
         merge_src_bids_.clear();
         std::pmr::vector<uint32_t>(resource_.get()).swap(merge_src_bids_);
+        const auto& st = *budget_->state();
+        if (spill_enabled_ && st.used.load(std::memory_order_relaxed) >= st.limit / 3) {
+          phase_.store(Phase::Spill, std::memory_order_release);
+          return InvokeResult::Ready;
+        }
         heap_size_ = merge_target_ < locals_.size() ? locals_[merge_target_].heap.size() : 0;
         phase_.store(Phase::Order, std::memory_order_release);
+      } else if (merge_pos_ == 0 && spill_enabled_) {
+        const auto& st = *budget_->state();
+        if (st.used.load(std::memory_order_relaxed) >= st.limit / 3) {
+          merge_src_bids_.clear();
+          std::pmr::vector<uint32_t>(resource_.get()).swap(merge_src_bids_);
+          phase_.store(Phase::Spill, std::memory_order_release);
+        }
       }
       return InvokeResult::Ready;
     }
@@ -1404,9 +1447,17 @@ class ParallelTopKState {
       try {
         batch.emplace(MaterializeRows(budget_, resource_.get(), plan_->schema, dst.batches, rows));
       } catch (const EngineError& error) {
-        if (collect_ || count == 1 || error.code() != ErrorCode::ResourceLimit) throw;
-        emit_chunk_rows_ = count / 2;
-        return InvokeResult::Ready;
+        if (error.code() != ErrorCode::ResourceLimit) throw;
+        if (!collect_ && count > 1) {
+          emit_chunk_rows_ = count / 2;
+          return InvokeResult::Ready;
+        }
+        if (spill_enabled_ && position_ == plan_->row_offset) {
+          already_ordered_ = true;
+          phase_.store(Phase::Spill, std::memory_order_release);
+          return InvokeResult::Ready;
+        }
+        throw;
       }
       position_ += count;
       std::lock_guard lock(output_->mutex);
@@ -1518,25 +1569,153 @@ class ParallelTopKState {
     return false;
   }
 
-  enum class Phase : uint8_t { Accumulate, Fold, Merge, Order, Emit };
+  Batch MaterializeSpillFrame(const LocalTopKHeap& local, size_t start, size_t count,
+                              const Schema& spill_schema) {
+    auto slice_single = [&](size_t idx) {
+      const auto& e = local.heap[idx];
+      const auto src_cols = Columns(local.batches[e.batch]);
+      std::pmr::vector<Column> columns(src_cols.begin(), src_cols.end(), resource_.get());
+      for (auto& col : columns) col.offset += e.row;
+      auto ordinals = MutableBuffer::Allocate(budget_, sizeof(uint64_t));
+      std::memcpy(ordinals.data(), &e.ordinal, sizeof(uint64_t));
+      columns.push_back({std::move(ordinals).Freeze(), {}});
+      return MakeSinkBatch(budget_, spill_schema, 1, columns);
+    };
+    if (count == 1) return slice_single(start);
+    std::pmr::vector<SortRow> rows(resource_.get());
+    rows.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      const auto& e = local.heap[start + i];
+      rows.push_back({e.batch, e.row});
+    }
+    auto base = MaterializeRows(budget_, resource_.get(), plan_->schema, local.batches, rows);
+    const auto base_cols = Columns(base);
+    std::pmr::vector<Column> columns(base_cols.begin(), base_cols.end(), resource_.get());
+    auto ordinals = MutableBuffer::Allocate(budget_, CheckedSize(count, sizeof(uint64_t)));
+    auto* out = reinterpret_cast<uint64_t*>(ordinals.data());
+    for (size_t i = 0; i < count; ++i) out[i] = local.heap[start + i].ordinal;
+    columns.push_back({std::move(ordinals).Freeze(), {}});
+    return MakeBatch(budget_, spill_schema, count, columns);
+  }
+
+  InvokeResult SpillStep(QueryState& query) {
+    ProfileScope scope(output_->op, "Sort.SpillRun");
+    if (!serial_) {
+      merge_src_bids_.clear();
+      std::pmr::vector<uint32_t>(resource_.get()).swap(merge_src_bids_);
+      for (auto& local : locals_) {
+        try {
+          local.DropUnreferenced();
+        } catch (const EngineError& error) {
+          if (error.code() != ErrorCode::ResourceLimit) throw;
+        }
+      }
+      serial_ = std::allocate_shared<SortState>(
+          ResourceAllocator<SortState>(resource_),
+          resource_, budget_, input_, plan_, output_, collect_,
+          /*track_row_ordinals=*/true, next_row_ordinal_);
+      spill_local_idx_ = 0;
+      spill_row_pos_ = 0;
+      spill_heap_size_ = 0;
+      spill_local_ordered_ = false;
+    }
+    while (spill_local_idx_ < locals_.size() && locals_[spill_local_idx_].heap.empty()) {
+      locals_[spill_local_idx_].Reset();
+      ++spill_local_idx_;
+      spill_local_ordered_ = false;
+      spill_row_pos_ = 0;
+    }
+    if (spill_local_idx_ < locals_.size()) {
+      auto& local = locals_[spill_local_idx_];
+      if (!spill_local_ordered_) {
+        if (already_ordered_) {
+          spill_local_ordered_ = true;
+          spill_row_pos_ = 0;
+        } else {
+          if (spill_heap_size_ == 0) spill_heap_size_ = local.heap.size();
+          const auto before = [&](const HeapEntry& a, const HeapEntry& b) {
+            return BeforeRows(*plan_, Columns(local.batches[a.batch]), a.row,
+                              Columns(local.batches[b.batch]), b.row, a.ordinal < b.ordinal);
+          };
+          const size_t stop = spill_heap_size_ - std::min(spill_heap_size_, RowOrder::run_rows);
+          while (spill_heap_size_ > stop) {
+            std::pop_heap(local.heap.begin(), local.heap.begin() + spill_heap_size_, before);
+            --spill_heap_size_;
+          }
+          if (spill_heap_size_ == 0) {
+            spill_local_ordered_ = true;
+            spill_row_pos_ = 0;
+          }
+          return InvokeResult::Ready;
+        }
+      }
+      if (spill_row_pos_ < local.heap.size()) {
+        const uint64_t frame_budget = std::min<uint64_t>(256 * 1024, budget_->state()->limit / 32);
+        size_t count = 0;
+        uint64_t bytes = 0;
+        while (spill_row_pos_ + count < local.heap.size() && count < ExternalSort::max_frame_rows) {
+          const auto& e = local.heap[spill_row_pos_ + count];
+          const auto size = SortRowBytes(plan_->schema, local.batches[e.batch], e.row) + sizeof(uint64_t);
+          if (count && bytes + size > frame_budget) break;
+          bytes += size;
+          ++count;
+        }
+        std::optional<Batch> batch;
+        try {
+          batch.emplace(MaterializeSpillFrame(local, spill_row_pos_, count, serial_->SpillSchema()));
+        } catch (const EngineError& error) {
+          if (count == 1 || error.code() != ErrorCode::ResourceLimit) throw;
+          count = 1;
+          batch.emplace(MaterializeSpillFrame(local, spill_row_pos_, 1, serial_->SpillSchema()));
+        }
+        spill_row_pos_ += count;
+        query.StartIO(0, [this, batch = std::move(*batch)] {
+          if (!spill_dest_) spill_dest_.emplace(resource_->ledger());
+          auto& file = *spill_dest_;
+          const auto start = file.size();
+          SpillWriter::Write(file, batch, budget_);
+          spill_largest_frame_ = std::max(spill_largest_frame_, file.size() - start);
+        });
+        return InvokeResult::Ready;
+      }
+      serial_->AdoptSpilledRun(std::move(*spill_dest_), spill_largest_frame_);
+      spill_dest_.reset();
+      spill_largest_frame_ = 1;
+      local.Reset();
+      ++spill_local_idx_;
+      spill_local_ordered_ = false;
+      spill_row_pos_ = 0;
+      return InvokeResult::Ready;
+    }
+    serial_->PrepareHandoffMerge();
+    phase_.store(Phase::Serial, std::memory_order_release);
+    return InvokeResult::Ready;
+  }
+
+  enum class Phase : uint8_t { Accumulate, Fold, Merge, Order, Emit, Spill, Serial };
   std::shared_ptr<BudgetResource> resource_;
   std::shared_ptr<QueryBudget> budget_;
   std::shared_ptr<Input> input_;
   std::shared_ptr<const BoundPlan> plan_;
   std::shared_ptr<OutputState> output_;
-  bool collect_, unordered_input_, published_ = false;
+  bool collect_, unordered_input_, spill_enabled_, published_ = false;
   uint64_t limit_;
   size_t position_ = 0, heap_size_ = 0, emit_chunk_rows_ = 32768;
   std::mutex state_mutex_;
   std::atomic<Phase> phase_{Phase::Accumulate};
   std::atomic<size_t> active_workers_{1};
   size_t in_flight_ = 0;
-  bool input_eof_ = false, folding_ = false;
+  bool input_eof_ = false, folding_ = false, already_ordered_ = false;
   uint64_t next_row_ordinal_ = 0;
   std::pmr::vector<LocalTopKHeap> locals_;
   bool merge_started_ = false;
   size_t merge_target_ = 0, merge_idx_ = 0, merge_pos_ = 0;
   std::pmr::vector<uint32_t> merge_src_bids_;
+  std::shared_ptr<SortState> serial_;
+  size_t spill_local_idx_ = 0, spill_row_pos_ = 0, spill_heap_size_ = 0;
+  bool spill_local_ordered_ = false;
+  std::optional<SpillFile> spill_dest_;
+  uint64_t spill_largest_frame_ = 1;
   std::shared_ptr<BudgetResource> collected_resource_;
   std::pmr::vector<Batch> collected_;
 };
@@ -2176,7 +2355,8 @@ Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const 
         // When spilling is enabled, nested rows have unbounded structure sizes
         // and large limits can exceed working memory; preserve spill-capable
         // serial SortState there. For small non-nested top-K on ample budgets,
-        // ParallelTopKState compacts batches and folds to one worker on pressure.
+        // ParallelTopKState compacts batches and transitions to spill-capable
+        // SortState under memory pressure.
         const bool allow_variable_with_spill = !has_nested && k <= 1024 && limit_bytes >= (64U << 20);
         if (fixed_only || !spill_enabled || allow_variable_with_spill) {
           WorkingBound per_worker_bound(limit_bytes);

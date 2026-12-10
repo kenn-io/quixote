@@ -1193,6 +1193,126 @@ void ParallelTopKWideRowBudgetTests() {
     std::filesystem::remove_all(spill_dir);
   }
 
+  // 2c. Wide budget-charged rows with spilling enabled under a 64 MiB budget
+  //     (entering ParallelTopKState with 4 contexts): both collect=true (36 MiB
+  //     top-K output exceeding copy headroom) and collect=false (72 MiB top-K
+  //     output exceeding the entire 64 MiB working budget) must transition at
+  //     runtime to spill-capable SortState, spill to disk, and clean up.
+  {
+    const auto spill_dir = MakeTestDirectory("quixote-parallel-topk-64m-spill-transition");
+    for (bool collect : {true, false}) {
+      constexpr size_t kStrBytes = 1U << 20;
+      constexpr size_t kBatches = 40;
+      constexpr size_t kRowsPerBatch = 2;
+      const size_t kLimit = collect ? 36 : 72;
+      auto runtime = MakeTestRuntime({4, 2, 128 << 20, spill_dir});
+      Session session(runtime, 64 << 20);
+      auto channel = std::make_shared<OutputState>();
+      channel->ordered_output = true;
+      channel->internal_sink = true;
+      channel->max_buffered = 1;
+      auto output = std::make_shared<OutputState>();
+      auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(str_schema), {{"k", true, false}}));
+      plan->row_limit = kLimit;
+      auto invoke = MakeSortPipeline(std::make_shared<Input>(str_schema, channel), plan, output, collect, 4);
+      std::atomic<size_t> produced{0};
+      std::vector<int64_t> streamed_keys;
+      std::mutex out_mutex;
+      auto query = RuntimeAccess::Start(session,
+          [invoke = std::move(invoke), channel, output, collect, &produced, &make_charged_string_batch,
+           &streamed_keys, &out_mutex](QueryState& state, size_t index) {
+            if (index == 0) {
+              bool can_push = false;
+              {
+                std::lock_guard lock(channel->mutex);
+                can_push = !channel->finished && !channel->Full();
+              }
+              if (can_push) {
+                const size_t b = produced.load(std::memory_order_relaxed);
+                if (b < kBatches) {
+                  const int64_t k0 = static_cast<int64_t>(3000 + b * kRowsPerBatch);
+                  const int64_t k1 = k0 + 1;
+                  auto batch = make_charged_string_batch(state.budget(), {k0, k1}, kStrBytes);
+                  produced.store(b + 1, std::memory_order_relaxed);
+                  {
+                    std::lock_guard lock(channel->mutex);
+                    channel->PushBatch(std::move(batch), b * kRowsPerBatch);
+                    if (b + 1 == kBatches) channel->finished = true;
+                  }
+                  channel->Notify();
+                  state.Wake();
+                }
+              }
+            }
+            const auto res = invoke(state, index);
+            if (collect) {
+              bool ready = false;
+              {
+                std::lock_guard lock(output->mutex);
+                ready = output->table.has_value();
+              }
+              if (ready) {
+                if (index == 0) state.Wake();
+                return InvokeResult::Finished;
+              }
+              return res;
+            }
+            if (index == 0) {
+              std::optional<Batch> taken;
+              {
+                std::lock_guard lock(output->mutex);
+                taken.swap(output->batch);
+              }
+              if (taken) {
+                const auto& key_col = Columns(*taken)[0];
+                const auto& str_col = Columns(*taken)[1];
+                const auto* offs = reinterpret_cast<const int32_t*>(str_col.offsets.data());
+                std::lock_guard slock(out_mutex);
+                for (uint64_t r = 0; r < taken->num_rows(); ++r) {
+                  int64_t key = 0;
+                  std::memcpy(&key, key_col.values.data() + (key_col.offset + r) * sizeof(key), sizeof(key));
+                  const auto start = offs[str_col.offset + r];
+                  const auto end = offs[str_col.offset + r + 1];
+                  CHECK(static_cast<size_t>(end - start) == kStrBytes);
+                  int64_t stamped = 0;
+                  std::memcpy(&stamped, str_col.values.data() + start, sizeof(stamped));
+                  CHECK(stamped == key);
+                  streamed_keys.push_back(key);
+                }
+                state.Wake();
+              }
+            }
+            {
+              std::lock_guard lock(output->mutex);
+              if (!output->batch && output->finished) {
+                if (index == 0) state.Wake();
+                return InvokeResult::Finished;
+              }
+            }
+            return res;
+          }, std::nullopt, {}, 4);
+      query->Wait();
+      std::vector<int64_t> expected;
+      expected.reserve(kLimit);
+      for (size_t i = 0; i < kLimit; ++i) {
+        expected.push_back(static_cast<int64_t>(3000 + kBatches * kRowsPerBatch - 1 - i));
+      }
+      if (collect) {
+        CHECK(output->table.has_value());
+        check_string_results(*output->table, expected, kStrBytes);
+        output->table.reset();
+      } else {
+        CHECK(streamed_keys == expected);
+      }
+      const auto stats = runtime->stats();
+      CHECK(stats.total_spilled_bytes > 0);
+      CHECK(stats.spilled_bytes == 0);
+      CHECK(stats.working_live_bytes == 0);
+      CHECK(stats.active_reserved_bytes == 0);
+    }
+    std::filesystem::remove_all(spill_dir);
+  }
+
   // 3. Wide fixed-width schema (64 Int64 columns, ~576 B/row) with K = 1000
   //    (~576 KiB final result) under a 4 MiB budget with 8 contexts: MakeSortPipeline
   //    must account for actual schema row width instead of a fixed 128 B/row guess.
