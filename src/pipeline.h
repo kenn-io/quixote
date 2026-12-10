@@ -146,12 +146,14 @@ struct SharedProducer {
 // pipeline mutex protects all operations.
 class OrderedBatches {
  public:
-  OrderedBatches(std::size_t contexts, std::size_t depth, std::pmr::memory_resource* resource, bool ordered = true)
+  OrderedBatches(std::size_t contexts, std::size_t depth, std::pmr::memory_resource* resource,
+                 bool ordered = true, std::size_t max_empty_ranges = kMaxEmptyRanges)
       : slots_(contexts * depth, resource), ordered_(ordered) {
     // One slot per context is quick to search and must fit the smallest
     // budgets, so only a deeper buffer pays for an index of its slots.
     if (depth > 1)
-      ahead_ = std::allocate_shared<Ahead>(std::pmr::polymorphic_allocator<Ahead>(resource), contexts, slots_.size(), resource);
+      ahead_ = std::allocate_shared<Ahead>(std::pmr::polymorphic_allocator<Ahead>(resource),
+                                           contexts, slots_.size(), max_empty_ranges, resource);
   }
   static uint64_t StorageBytes(std::size_t capacity, uint64_t cap) {
     WorkingBound total(cap);
@@ -164,7 +166,7 @@ class OrderedBatches {
   std::size_t FreeSlot(std::size_t context, uint64_t ahead_rows) const {
     if (!slots_[context].reserved) return context;
     if (!ahead_ || ahead_->waiting_rows >= ahead_rows ||
-        ahead_->empty_ranges.size() >= kMaxEmptyRanges) return SIZE_MAX;
+        ahead_->empty_ranges.size() >= ahead_->max_empty_ranges) return SIZE_MAX;
     for (auto slot = context + ahead_->contexts; slot < slots_.size(); slot += ahead_->contexts)
       if (!slots_[slot].reserved) return slot;
     return SIZE_MAX;
@@ -177,20 +179,27 @@ class OrderedBatches {
   }
   void Publish(std::size_t slot, std::optional<Batch> batch) {
     if (ahead_ && ordered_ && !batch) {
-      // An empty or skipped slice needs no batch buffer slot; record only its
-      // ordinal range so the slot can be reused immediately for scanning ahead.
       const auto ordinal = slots_[slot].ordinal;
       const auto extent = slots_[slot].extent;
-      slots_[slot] = {};
-      --count_;
       if (ordinal == next_) {
+        slots_[slot] = {};
+        --count_;
         next_ += extent;
         AdvanceSkipped();
-      } else {
+        return;
+      }
+      if (ahead_->empty_ranges.size() < ahead_->max_empty_ranges) {
+        // An empty or skipped slice needs no batch buffer slot; record only its
+        // ordinal range so the slot can be reused immediately for scanning ahead.
+        slots_[slot] = {};
+        --count_;
         ahead_->empty_ranges.push_back({ordinal, extent});
         std::push_heap(ahead_->empty_ranges.begin(), ahead_->empty_ranges.end(), LaterRange);
+        return;
       }
-      return;
+      // Once empty_ranges reaches its cap, retain the excess empty result in
+      // its reserved slot so ahead contexts wait instead of growing bookkeeping
+      // memory while the earliest ordinal can still progress.
     }
     if (ahead_ && batch) ahead_->waiting_rows += batch->num_rows();
     slots_[slot].batch = std::move(batch);
@@ -248,12 +257,15 @@ class OrderedBatches {
   }
   // What a buffer with more than one slot per context keeps besides its slots.
   struct Ahead {
-    Ahead(std::size_t contexts, std::size_t slots, std::pmr::memory_resource* resource)
-        : order(resource), empty_ranges(resource), contexts(contexts) { order.reserve(slots); }
+    Ahead(std::size_t contexts, std::size_t slots, std::size_t max_empty, std::pmr::memory_resource* resource)
+        : order(resource), empty_ranges(resource), contexts(contexts), max_empty_ranges(max_empty) {
+      order.reserve(slots);
+    }
     std::pmr::vector<Entry> order;
     std::pmr::vector<EmptyRange> empty_ranges;
     uint64_t waiting_rows = 0;  // Rows in batches that wait to be published.
     std::size_t contexts;
+    std::size_t max_empty_ranges;
   };
   // The slot to publish next, or SIZE_MAX.
   std::size_t Front() const {
