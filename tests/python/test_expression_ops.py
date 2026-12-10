@@ -578,8 +578,22 @@ def test_dynamic_like_and_ilike_expr():
         ).collect()).to_pydict()
         assert mres == {"a": [True, None], "b": [True, True]}
 
+        # Unaliased like(p) and like(p, escape="!") have distinct default output names,
+        # and string patterns work with both escape and ilike.
+        named = pa.table(session.from_arrow(table).select(
+            qe.col("s").like(qe.col("p")),
+            qe.col("s").like(qe.col("p"), escape="!"),
+            qe.col("s").like("a!%", escape="!").alias("lit_esc"),
+            qe.col("s").ilike("ä%").alias("lit_ilike"),
+        ).collect())
+        assert named.column_names[:2] == ["like(s, p)", "like(s, p, '!')"]
+        assert named.column("lit_esc").to_pylist() == [False, False, False, False, None, False]
+        assert named.column("lit_ilike").to_pylist() == [False, False, False, True, None, False]
+
         with pytest.raises(ValueError, match="ESCAPE"):
             qe.col("s").like(qe.col("p"), escape="!!")
+        with pytest.raises(ValueError, match="ESCAPE"):
+            qe.col("s").like(qe.col("p"), escape="\x00")
         with pytest.raises(ValueError, match="ESCAPE"):
             session.from_arrow(pa.table({"s": ["a"], "p": ["a!"]})).select(
                 qe.col("s").like(qe.col("p"), escape="!")).collect()

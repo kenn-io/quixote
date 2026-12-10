@@ -190,7 +190,6 @@ def test_dynamic_like_ilike_matches_duckdb():
         "note": pa.array(["north-order", "south_100%", "café🎉!", "ÄK", "a\nb", "", None, "abc"], pa.string()),
         "region": pa.array(["north", "SOUTH", "caf", "ä", "a", "", "x", None], pa.string()),
         "pat": pa.array(["north%", "south!_100!%", "caf_🎉!!", "äk", "a_b", "%", "x%", None], pa.string()),
-        "esc_pct": pa.array(["a", "%", "%%", "a%%", "a", "%", "x", None], pa.string()),
     })
     empty = pa.table({"note": pa.array([], pa.string()), "pat": pa.array([], pa.string())})
     queries = [
@@ -204,6 +203,9 @@ def test_dynamic_like_ilike_matches_duckdb():
         "SELECT esc_pct LIKE '%%' ESCAPE '%' AS a, esc_pct LIKE esc_pct ESCAPE '%' AS b FROM (VALUES ('%%'), ('a')) v(esc_pct)",
         "SELECT s LIKE p ESCAPE '_' AS a FROM (VALUES ('_', '__'), ('a', '__'), ('a', 'a')) v(s, p)",
         "SELECT s LIKE p ESCAPE '%' AS a FROM (VALUES ('a', '%a'), ('ba', '%a'), ('a', 'a%%'), ('%', '%%')) v(s, p)",
+        # Escaped tokens after % backtracking, multi-byte escaped chars, and unequal byte-width ILIKE (K vs k).
+        "SELECT s LIKE p ESCAPE '!' AS a FROM (VALUES ('xa%', '%a!%'), ('aXb_c', '%b!_c'), ('café🎉', 'caf!é!🎉')) v(s, p)",
+        "SELECT s ILIKE p AS a FROM (VALUES ('K', 'k'), ('k', 'K'), ('Kx', 'k_')) v(s, p)",
         "SELECT note FROM t WHERE note LIKE region || '%' ORDER BY note",
         "SELECT note LIKE pat AS a, note ILIKE pat AS b FROM e",
     ]
@@ -216,13 +218,27 @@ def test_dynamic_like_ilike_matches_duckdb():
             got, want = pa.table(session.sql(sql).collect()), db.sql(sql).to_arrow_table()
             assert got.schema.types == want.schema.types, sql
             assert got.to_pylist() == want.to_pylist(), sql
-        # Incomplete trailing ESCAPE in a dynamic pattern fails unless masked by NULL or CASE.
+        # LargeUtf8 columns in SQL with both literal and dynamic LIKE/ILIKE.
+        session.register("lt", pa.table({
+            "s": pa.array(["café🎉", "ÄK", None], pa.large_string()),
+            "p": pa.array(["caf_🎉", "äk", "x%"], pa.large_string()),
+        }))
+        assert rows(session, "SELECT s LIKE 'caf%' AS a, s ILIKE 'ä%' AS b, s LIKE p AS c, s ILIKE p AS d FROM lt") == [
+            {"a": True, "b": False, "c": True, "d": True},
+            {"a": False, "b": True, "c": False, "d": True},
+            {"a": None, "b": None, "c": None, "d": None},
+        ]
+        # Incomplete trailing ESCAPE in a dynamic pattern fails (including under NOT) unless masked by NULL or CASE.
         session.register("bad_pat", pa.table({"s": ["abc", None], "p": ["a!", "a!"]}))
         assert rows(session, "SELECT s LIKE p ESCAPE '!' AS r FROM bad_pat WHERE s IS NULL") == [{"r": None}]
         assert rows(session, "SELECT CASE WHEN FALSE THEN s LIKE p ESCAPE '!' ELSE TRUE END AS r FROM bad_pat") == [
             {"r": True}, {"r": True}]
         with pytest.raises(ValueError, match="ESCAPE"):
             session.sql("SELECT s LIKE p ESCAPE '!' FROM bad_pat").collect()
+        with pytest.raises(ValueError, match="ESCAPE"):
+            session.sql("SELECT s NOT LIKE p ESCAPE '!' FROM bad_pat").collect()
+        with pytest.raises(ValueError, match="ESCAPE"):
+            session.sql("SELECT s NOT ILIKE p ESCAPE '!' FROM bad_pat").collect()
         with pytest.raises(ValueError, match="ESCAPE"):
             session.sql("SELECT s LIKE p ESCAPE '!!' FROM bad_pat").collect()
         with pytest.raises(ValueError, match="ESCAPE"):

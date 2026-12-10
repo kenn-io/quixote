@@ -160,8 +160,10 @@ A missing value returns null if the list contains null, and false otherwise.
 String expressions support `starts_with`, `ends_with`, and `contains`.
 `like(pattern, escape="")` and `ilike(pattern, escape="")` match the whole
 string against a literal or expression pattern. Use `%` for any sequence, `_`
-for one Unicode code point, and an optional single ASCII `escape` character to
-match wildcards literally. `ilike` uses Unicode simple case folding.
+for one Unicode code point, and an optional single non-NUL ASCII `escape`
+character to match wildcards literally. `ilike` uses Unicode simple case
+folding (matching regex `(?i)`), which differs from DuckDB's lowercasing on a
+few characters such as `ſ`/`ς`/`µ`/`İ`.
 `substr(start_1based, length)` counts code points starting at one.
 `strpos(needle)` returns the one-based Unicode code-point position of the first
 match as Int64, `1` for an empty needle, or `0` when absent. These operations

@@ -1870,8 +1870,8 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
     }
 
     case ExprKind::Like: {
-      if (ast.extra.size() > 1 || (!ast.extra.empty() && static_cast<unsigned char>(ast.extra[0]) >= 0x80))
-        Fail(ast.pos, "ESCAPE must be a single ASCII character");
+      if (ast.extra.size() > 1 || (!ast.extra.empty() && (ast.extra[0] == '\0' || static_cast<unsigned char>(ast.extra[0]) >= 0x80)))
+        Fail(ast.pos, "ESCAPE must be a single non-NUL ASCII character");
       auto lhs = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8);
       if (!lhs.type.is_text() || lhs.is_untyped_null)
         lhs = CoerceTo(st, std::move(lhs), Type::Utf8, ast.args[0].pos);
