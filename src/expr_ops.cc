@@ -687,8 +687,11 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           std::string_view replaced;
           failed = !regex->ReplaceView(input_text, expr.value != 0, max_bytes, out.building, replaced);
           if (!failed) {
+            // Only borrow views directly from stable column/literal inputs;
+            // computed scratch inputs may be recycled when OwnsStringBytes reuses child slots.
+            const bool stable_input = !left.strings;
             const bool borrowed = replaced.empty() ||
-                (replaced.data() >= input_text.data() &&
+                (stable_input && replaced.data() >= input_text.data() &&
                  replaced.data() + replaced.size() <= input_text.data() + input_text.size());
             out.strings[row] = borrowed ? replaced : out.built.Copy(replaced);
           }

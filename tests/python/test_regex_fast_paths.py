@@ -78,3 +78,34 @@ def test_anchored_vs_multiline_and_self_loop_boundaries_match_duckdb():
     ]
     for pattern, rewrite, group in cases:
         _check_against_duckdb(values, pattern, rewrite, group=group)
+
+
+def test_regexp_replace_over_computed_strings_with_sibling_concat():
+    # Exercises nonmatches and whole-string capture replacements over computed
+    # child scratch strings spanning multiple BuiltText blocks (> 1 MiB) before
+    # a sibling expression recycles the child scratch slot.
+    pad = "x" * 256
+    rows = [
+        f"HTTP://WWW.HOST-{i:04d}.EXAMPLE/{pad}" if i % 2 == 0 else f"NO-MATCH-{i:04d}-{pad}"
+        for i in range(6000)
+    ]
+    tbl = pa.table({"s": pa.array(rows, pa.string())})
+    pattern = r"^https?://(?:www\.)?([^/]+)/.*$"
+    expected = [
+        (f"host-{i:04d}.example" if i % 2 == 0 else f"no-match-{i:04d}-{pad}")
+        + "|"
+        + row.upper()
+        for i, row in enumerate(rows)
+    ]
+    with qe.Runtime(cpu_threads=2) as rt, qe.Session(rt) as s:
+        s.register("t", tbl)
+        res = pa.table(
+            s.sql(
+                f"SELECT REGEXP_REPLACE(LOWER(s), '{pattern}', '\\1') || '|' || UPPER(s) AS out FROM t"
+            ).collect()
+        )
+        assert res["out"].to_pylist() == expected
+        del res
+        stats = rt.stats()
+        assert stats["working_live_bytes"] == 0
+        assert stats["active_reserved_bytes"] == 0
