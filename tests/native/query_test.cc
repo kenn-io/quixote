@@ -307,6 +307,31 @@ void MathKernelTests() {
   CHECK(threw);
 }
 
+void GreatestLeastTests() {
+  // Greatest / Least C++ entry points.
+  auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
+  Session session(runtime, 16ULL << 20);
+  Schema schema{{{"a", Type::Int64, true}, {"b", Type::Int64, true}, {"c", Type::Int64, true}}};
+  auto batch = FixtureBatch(schema, {
+      {1, {}, {}, 10},
+      {5, 2, {}, 4},
+      {3, 7, {}, {}},
+  });
+  auto q = session.FromTable(Table::FromBatches(schema, {batch}));
+  auto res = q.Select({
+      Greatest({Col("a"), Col("b"), Col("c")}).Alias("g"),
+      Least({Col("a"), Col("b"), Col("c")}).Alias("l"),
+  }).Collect();
+  CHECK(Values(res, 0) == (std::vector<Cell>{5, 7, {}, 10}));
+  CHECK(Values(res, 1) == (std::vector<Cell>{1, 2, {}, 4}));
+  bool threw = false;
+  try { (void)Greatest({Col("a")}); } catch (const EngineError&) { threw = true; }
+  CHECK(threw);
+  threw = false;
+  try { (void)Least({}); } catch (const EngineError&) { threw = true; }
+  CHECK(threw);
+}
+
 void DecimalQueries() {
   using namespace std::chrono;
   const auto decimal = Type::Decimal128(15, 2);
@@ -2419,6 +2444,7 @@ int main() {
     DecimalFloat32Limits();
     DecimalQueries();
     MathKernelTests();
+    GreatestLeastTests();
     SubtractionAndInequality();
     BooleanLogicAndCheckedErrors();
     AggregateStages();
@@ -2451,30 +2477,6 @@ int main() {
     SourceAdmissionRetryAndCompetingExecution();
     TypedNullBetweenInExprsSingleRowAndAssert();
     BetweenRangeSelectionTests();
-    {
-      // Greatest / Least C++ entry points.
-      auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
-      Session session(runtime, 16ULL << 20);
-      Schema schema{{{"a", Type::Int64, true}, {"b", Type::Int64, true}, {"c", Type::Int64, true}}};
-      auto batch = FixtureBatch(schema, {
-          {1, {}, {}, 10},
-          {5, 2, {}, 4},
-          {3, 7, {}, {}},
-      });
-      auto q = session.FromTable(Table::FromBatches(schema, {batch}));
-      auto res = q.Select({
-          Greatest({Col("a"), Col("b"), Col("c")}).Alias("g"),
-          Least({Col("a"), Col("b"), Col("c")}).Alias("l"),
-      }).Collect();
-      CHECK(Values(res, 0) == (std::vector<Cell>{5, 7, {}, 10}));
-      CHECK(Values(res, 1) == (std::vector<Cell>{1, 2, {}, 4}));
-      bool threw = false;
-      try { (void)Greatest({Col("a")}); } catch (const EngineError&) { threw = true; }
-      CHECK(threw);
-      threw = false;
-      try { (void)Least({}); } catch (const EngineError&) { threw = true; }
-      CHECK(threw);
-    }
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;
