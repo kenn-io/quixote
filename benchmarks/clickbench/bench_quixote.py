@@ -20,7 +20,6 @@ import tempfile
 import time
 
 import pyarrow as pa
-import pyarrow.parquet as pq
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -28,7 +27,6 @@ if str(REPO_ROOT) not in sys.path:
 
 import quixote as qe
 from benchmarks.clickbench import harness
-from benchmarks.clickbench.compare import compare_tables
 from benchmarks.clickbench.spec import CLICKBENCH_SPECS, query_sql
 
 
@@ -96,6 +94,7 @@ def main() -> None:
     args = parser.parse_args()
 
     data_dir = args.data_dir.resolve()
+    manifest = harness.load_manifest(data_dir)
     hits_glob = harness.hits_parquet_glob(data_dir)
     qids = harness.parse_queries(args.queries)
     if qids is None:
@@ -119,11 +118,13 @@ def main() -> None:
                     spill_dir=spill_dir,
                     max_spill_bytes=args.max_spill_bytes,
                 )
-                golden = pq.read_table(data_dir / "golden" / f"q{qid:02d}.parquet")
-                actual = harness.normalize_sql_result(warm, golden)
-                cmp = compare_tables(actual, golden, CLICKBENCH_SPECS[qid])
-                if not cmp.ok:
-                    raise RuntimeError(f"{qname} mismatch against golden output: {cmp.error}")
+                harness.verify_query(
+                    data_dir,
+                    qid,
+                    warm,
+                    manifest=manifest,
+                    normalize=harness.normalize_sql_result,
+                )
 
                 samples = []
                 for _ in range(args.runs):

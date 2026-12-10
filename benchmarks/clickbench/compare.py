@@ -145,6 +145,45 @@ def _multiset_equal(
     return True, None
 
 
+def _is_submultiset(
+    actual_rows: list[tuple[Any, ...]],
+    reference_rows: list[tuple[Any, ...]],
+    families: list[str],
+    *,
+    rel_tol: float,
+    abs_tol: float,
+) -> tuple[bool, str | None]:
+    if len(actual_rows) > len(reference_rows):
+        return (
+            False,
+            f"boundary group has more rows than reference: actual={len(actual_rows)} ref={len(reference_rows)}",
+        )
+    if "float" not in families:
+        ac = Counter(actual_rows)
+        rc = Counter(reference_rows)
+        excess = ac - rc
+        if not excess:
+            return True, None
+        bad = next(iter(excess.elements()))
+        return False, f"illegal or over-represented boundary row {bad!r} (count={ac[bad]} > ref={rc[bad]})"
+    used = [False] * len(reference_rows)
+    for a_row in actual_rows:
+        matched = False
+        for j, r_row in enumerate(reference_rows):
+            if used[j]:
+                continue
+            if all(
+                _values_equal(a_val, r_val, fam, rel_tol=rel_tol, abs_tol=abs_tol)
+                for a_val, r_val, fam in zip(a_row, r_row, families)
+            ):
+                used[j] = True
+                matched = True
+                break
+        if not matched:
+            return False, f"illegal boundary row {a_row!r}"
+    return True, None
+
+
 def _key_tuple(row: tuple[Any, ...], order_by: tuple[tuple[int, bool], ...]) -> tuple[Any, ...]:
     return tuple(row[idx] for idx, _ in order_by)
 
@@ -155,8 +194,8 @@ def _keys_equal(
     order_by: tuple[tuple[int, bool], ...],
     families: list[str],
     *,
-    rel_tol: float,
-    abs_tol: float,
+    rel_tol: float = 1e-5,
+    abs_tol: float = 1e-5,
 ) -> bool:
     return all(
         _values_equal(v1, v2, families[idx], rel_tol=rel_tol, abs_tol=abs_tol)
@@ -196,6 +235,8 @@ def compare_tables(
     *,
     rel_tol: float = 1e-5,
     abs_tol: float = 1e-5,
+    reference: pa.Table | None = None,
+    boundary_splits: tuple[bool, bool] | None = None,
 ) -> ComparisonResult:
     if not isinstance(actual, pa.Table):
         return ComparisonResult(False, f"actual must be pyarrow.Table, got {type(actual).__name__}")
@@ -249,12 +290,60 @@ def compare_tables(
         return ComparisonResult(True, rows=actual.num_rows)
 
     # Q24: ORDER BY EventTime LIMIT 10 where EventTime is unprojected.
-    # Ties on EventTime may swap which SearchPhrase appears at a given position,
-    # so validate non-empty strings (matching WHERE SearchPhrase <> '') and exact row count.
+    # Ties on EventTime may reorder phrases within an equal-EventTime group, but
+    # distinct EventTime groups must appear in ascending order with exact
+    # membership and duplicate counts.
     if spec.order_by_unprojected:
         for r_idx, row in enumerate(actual_rows):
             if not row[0]:
                 return ComparisonResult(False, f"empty SearchPhrase at row {r_idx}")
+        if reference is not None:
+            if reference.num_columns != 2:
+                return ComparisonResult(
+                    False, f"invalid unprojected reference column count: {reference.num_columns}"
+                )
+            ref_families = [_type_family(reference.schema.field(i).type) for i in range(2)]
+            ref_rows = _rows_from_table(reference, ref_families)
+            groups: list[tuple[Any, Counter[str]]] = []
+            for ts, phrase in ref_rows:
+                if not groups or groups[-1][0] != ts:
+                    groups.append((ts, Counter([phrase])))
+                else:
+                    groups[-1][1][phrase] += 1
+            pos = 0
+            total = len(actual_rows)
+            for ts, counts in groups:
+                rem = total - pos
+                if rem == 0:
+                    break
+                group_size = sum(counts.values())
+                if group_size <= rem:
+                    actual_counts = Counter(r[0] for r in actual_rows[pos : pos + group_size])
+                    if actual_counts != counts:
+                        extra = next(iter((actual_counts - counts).elements()), None)
+                        missing = next(iter((counts - actual_counts).elements()), None)
+                        return ComparisonResult(
+                            False,
+                            f"EventTime group {ts!r} mismatch at offset {pos}: "
+                            f"missing={missing!r} extra={extra!r}",
+                        )
+                    pos += group_size
+                else:
+                    actual_tail = Counter(r[0] for r in actual_rows[pos:])
+                    excess = actual_tail - counts
+                    if excess:
+                        bad = next(iter(excess.elements()))
+                        return ComparisonResult(
+                            False,
+                            f"boundary EventTime group {ts!r} mismatch: "
+                            f"phrase={bad!r} count={actual_tail[bad]} > ref={counts[bad]}",
+                        )
+                    pos = total
+                    break
+            if pos != total:
+                return ComparisonResult(
+                    False, f"reference covered {pos} rows, expected {total}"
+                )
         return ComparisonResult(True, rows=actual.num_rows)
 
     # Unordered queries without LIMIT (Q00-Q06, Q19, Q20, Q29): exact multiset match.
@@ -282,39 +371,57 @@ def compare_tables(
         ok, err = _multiset_equal(actual_rows, expected_rows, families, rel_tol=rel_tol, abs_tol=abs_tol)
         return ComparisonResult(ok, err, rows=actual.num_rows)
 
-    # Ordered LIMIT (no OFFSET): every tie group strictly before the last row's
-    # order key must match the golden multiset exactly; rows tied with the cutoff
-    # key are only required to match the cutoff key (checked above).
-    if spec.offset == 0:
-        cutoff_key = _key_tuple(expected_rows[-1], spec.order_by)
-        a_strict = [
-            r for r in actual_rows
-            if not _keys_equal(_key_tuple(r, spec.order_by), cutoff_key, spec.order_by, families, rel_tol=rel_tol, abs_tol=abs_tol)
-        ]
-        e_strict = [
-            r for r in expected_rows
-            if not _keys_equal(_key_tuple(r, spec.order_by), cutoff_key, spec.order_by, families, rel_tol=rel_tol, abs_tol=abs_tol)
-        ]
-        ok, err = _multiset_equal(a_strict, e_strict, families, rel_tol=rel_tol, abs_tol=abs_tol)
+    if boundary_splits is not None:
+        first_split, last_split = boundary_splits
+    else:
+        first_split = spec.offset > 0
+        last_split = spec.limit is not None and actual.num_rows == spec.limit
+
+    # When neither boundary splits a tie group (including LIMIT returning fewer
+    # rows than the limit, or unique keys like Q42), compare complete rows.
+    if not first_split and not last_split:
+        ok, err = _multiset_equal(actual_rows, expected_rows, families, rel_tol=rel_tol, abs_tol=abs_tol)
         return ComparisonResult(ok, err, rows=actual.num_rows)
 
-    # Ordered LIMIT + OFFSET (Q38-Q42): any tie group strictly inside the window
-    # (strictly between first row's key and last row's key) must match the golden
-    # multiset; first/last boundary keys can contain partial tie groups split by OFFSET/LIMIT.
     first_key = _key_tuple(expected_rows[0], spec.order_by)
     last_key = _key_tuple(expected_rows[-1], spec.order_by)
-    if not _keys_equal(first_key, last_key, spec.order_by, families, rel_tol=rel_tol, abs_tol=abs_tol):
-        a_mid = [
-            r for r in actual_rows
-            if not _keys_equal(_key_tuple(r, spec.order_by), first_key, spec.order_by, families, rel_tol=rel_tol, abs_tol=abs_tol)
-            and not _keys_equal(_key_tuple(r, spec.order_by), last_key, spec.order_by, families, rel_tol=rel_tol, abs_tol=abs_tol)
-        ]
-        e_mid = [
-            r for r in expected_rows
-            if not _keys_equal(_key_tuple(r, spec.order_by), first_key, spec.order_by, families, rel_tol=rel_tol, abs_tol=abs_tol)
-            and not _keys_equal(_key_tuple(r, spec.order_by), last_key, spec.order_by, families, rel_tol=rel_tol, abs_tol=abs_tol)
-        ]
-        ok, err = _multiset_equal(a_mid, e_mid, families, rel_tol=rel_tol, abs_tol=abs_tol)
-        return ComparisonResult(ok, err, rows=actual.num_rows)
+    split_keys: list[tuple[Any, ...]] = []
+    if first_split:
+        split_keys.append(first_key)
+    if last_split and (
+        not first_split
+        or not _keys_equal(first_key, last_key, spec.order_by, families, rel_tol=rel_tol, abs_tol=abs_tol)
+    ):
+        split_keys.append(last_key)
+
+    def _is_split_row(row: tuple[Any, ...]) -> bool:
+        rk = _key_tuple(row, spec.order_by)
+        return any(
+            _keys_equal(rk, sk, spec.order_by, families, rel_tol=rel_tol, abs_tol=abs_tol)
+            for sk in split_keys
+        )
+
+    a_strict = [r for r in actual_rows if not _is_split_row(r)]
+    e_strict = [r for r in expected_rows if not _is_split_row(r)]
+    ok, err = _multiset_equal(a_strict, e_strict, families, rel_tol=rel_tol, abs_tol=abs_tol)
+    if not ok:
+        return ComparisonResult(False, err, rows=actual.num_rows)
+
+    if reference is not None:
+        ref_rows = _rows_from_table(reference, families)
+        for sk in split_keys:
+            a_grp = [
+                r
+                for r in actual_rows
+                if _keys_equal(_key_tuple(r, spec.order_by), sk, spec.order_by, families, rel_tol=rel_tol, abs_tol=abs_tol)
+            ]
+            r_grp = [
+                r
+                for r in ref_rows
+                if _keys_equal(_key_tuple(r, spec.order_by), sk, spec.order_by, families, rel_tol=rel_tol, abs_tol=abs_tol)
+            ]
+            ok, err = _is_submultiset(a_grp, r_grp, families, rel_tol=rel_tol, abs_tol=abs_tol)
+            if not ok:
+                return ComparisonResult(False, err, rows=actual.num_rows)
 
     return ComparisonResult(True, rows=actual.num_rows)

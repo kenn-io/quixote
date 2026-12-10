@@ -16,7 +16,7 @@ if str(REPO_ROOT) not in sys.path:
 pa = pytest.importorskip("pyarrow")
 pq = pytest.importorskip("pyarrow.parquet")
 
-from benchmarks.clickbench import harness  # noqa: E402
+from benchmarks.clickbench import harness, suite  # noqa: E402
 from benchmarks.clickbench.compare import compare_tables  # noqa: E402
 from benchmarks.clickbench.spec import CLICKBENCH_SPECS, ClickBenchQuerySpec, query_sql  # noqa: E402
 
@@ -52,6 +52,155 @@ def test_compare_tables_enforces_exact_and_tie_safe_contracts() -> None:
     swapped_q26 = pa.table({"SearchPhrase": ["beta", "alpha"]})
     assert compare_tables(exp_q26, exp_q26, spec_q26).ok
     assert not compare_tables(swapped_q26, exp_q26, spec_q26).ok
+
+
+def test_compare_q24_validates_event_time_groups_and_boundary_ties() -> None:
+    spec_q24 = CLICKBENCH_SPECS[24]
+    ref = pa.table({
+        "EventTime": pa.array([1, 2, 2, 3, 3, 3], type=pa.int64()),
+        "SearchPhrase": ["p1", "p2a", "p2b", "p3a", "p3b", "p3c"],
+    })
+    exp = pa.table({"SearchPhrase": ["p1", "p2a", "p2b", "p3a"]})
+
+    # Reordering within equal EventTime and picking a legal tie at the cutoff pass.
+    legal = pa.table({"SearchPhrase": ["p1", "p2b", "p2a", "p3c"]})
+    assert compare_tables(legal, exp, spec_q24, reference=ref).ok
+
+    # Fabricated phrase, reversed distinct groups, and duplicate over-count must fail.
+    fabricated = pa.table({"SearchPhrase": ["p1", "p2a", "p2b", "fake"]})
+    reversed_groups = pa.table({"SearchPhrase": ["p2a", "p2b", "p1", "p3a"]})
+    dup_phrase = pa.table({"SearchPhrase": ["p1", "p2a", "p2a", "p3a"]})
+    assert not compare_tables(fabricated, exp, spec_q24, reference=ref).ok
+    assert not compare_tables(reversed_groups, exp, spec_q24, reference=ref).ok
+    assert not compare_tables(dup_phrase, exp, spec_q24, reference=ref).ok
+
+
+def test_compare_limit_offset_validates_unsplit_and_split_boundaries() -> None:
+    # Q42 shape: OFFSET 1000 with unique keys (neither boundary split) checks all columns.
+    spec_q42 = CLICKBENCH_SPECS[42]
+    exp_q42 = pa.table({"m": [10, 11, 12], "c": [5, 8, 3]})
+    bad_first = pa.table({"m": [10, 11, 12], "c": [999, 8, 3]})
+    bad_last = pa.table({"m": [10, 11, 12], "c": [5, 8, 999]})
+    assert compare_tables(exp_q42, exp_q42, spec_q42, boundary_splits=(False, False)).ok
+    assert not compare_tables(bad_first, exp_q42, spec_q42, boundary_splits=(False, False)).ok
+    assert not compare_tables(bad_last, exp_q42, spec_q42, boundary_splits=(False, False)).ok
+
+    # Without OFFSET, returning fewer rows than LIMIT must compare complete rows.
+    spec_top5 = ClickBenchQuerySpec(98, "SELECT k, c ...", order_by=((1, True),), limit=5)
+    exp_short = pa.table({"k": ["a", "b"], "c": [10, 5]})
+    bad_short = pa.table({"k": ["a", "wrong"], "c": [10, 5]})
+    assert compare_tables(exp_short, exp_short, spec_top5).ok
+    assert not compare_tables(bad_short, exp_short, spec_top5).ok
+
+    # Split boundary with reference checks membership and duplicate counts.
+    spec_off = ClickBenchQuerySpec(97, "SELECT k, c ...", order_by=((1, True),), limit=3, offset=1)
+    exp_off = pa.table({"k": ["b", "c", "d"], "c": [10, 5, 2]})
+    ref_off = pa.table({"k": ["a", "b", "d", "e"], "c": [10, 10, 2, 2]})
+    legal_alt = pa.table({"k": ["a", "c", "e"], "c": [10, 5, 2]})
+    illegal_alt = pa.table({"k": ["z", "c", "e"], "c": [10, 5, 2]})
+    assert compare_tables(legal_alt, exp_off, spec_off, reference=ref_off, boundary_splits=(True, True)).ok
+    assert not compare_tables(illegal_alt, exp_off, spec_off, reference=ref_off, boundary_splits=(True, True)).ok
+
+
+def test_prepare_rejects_nonempty_dir_and_overwrite_removes_stale_partitions(tmp_path: Path) -> None:
+    pytest.importorskip("duckdb")
+    data_dir = tmp_path / "dataset"
+    prep = [sys.executable, str(REPO_ROOT / "benchmarks/clickbench/prepare.py"), str(data_dir)]
+
+    subprocess.run([*prep, "--synthetic-rows", "400", "--partitions", "4", "--threads", "2"], cwd=REPO_ROOT, check=True)
+    assert len(list((data_dir / "tables" / "hits").glob("*.parquet"))) == 4
+
+    # Reusing a populated directory without --overwrite must fail and leave files intact.
+    res = subprocess.run(
+        [*prep, "--synthetic-rows", "200", "--partitions", "2", "--threads", "2"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode != 0
+    assert harness.load_manifest(data_dir)["rows"] == 400
+
+    # With --overwrite and fewer partitions, stale partitions are removed cleanly.
+    subprocess.run(
+        [*prep, "--synthetic-rows", "200", "--partitions", "2", "--threads", "2", "--overwrite"],
+        cwd=REPO_ROOT,
+        check=True,
+    )
+    files = sorted((data_dir / "tables" / "hits").glob("*.parquet"))
+    assert [f.name for f in files] == ["hits_00.parquet", "hits_01.parquet"]
+    manifest = harness.load_manifest(data_dir)
+    assert manifest["rows"] == 200
+    assert manifest["partitions"] == 2
+    assert pq.read_table(data_dir / "golden" / "q00.parquet").column(0).to_pylist() == [200]
+    assert "reference" in manifest["queries"]["Q24"]
+
+
+def test_suite_resume_rejects_incompatible_provenance_and_unpinned_monitors_siblings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("duckdb")
+    data_dir = tmp_path / "data"
+    out_dir = tmp_path / "out"
+    subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "benchmarks/clickbench/prepare.py"),
+            str(data_dir),
+            "--synthetic-rows", "200",
+            "--partitions", "2",
+            "--threads", "2",
+        ],
+        cwd=REPO_ROOT,
+        check=True,
+    )
+    suite_cmd = [
+        sys.executable,
+        str(REPO_ROOT / "benchmarks/clickbench/suite.py"),
+        "--data-dir", str(data_dir),
+        "--out-dir", str(out_dir),
+        "--engines", "duckdb",
+        "--threads", "2",
+        "--pin", "none",
+    ]
+    subprocess.run([*suite_cmd, "--runs", "1", "--queries", "0,1"], cwd=REPO_ROOT, check=True)
+    before = (out_dir / "suite.json").read_text()
+
+    # Different query subset of the same size must be rejected without mutating suite.json.
+    bad_queries = subprocess.run(
+        [*suite_cmd, "--runs", "1", "--queries", "2,3"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert bad_queries.returncode != 0
+    assert (out_dir / "suite.json").read_text() == before
+
+    # Different run count must also be rejected without mutating suite.json.
+    bad_runs = subprocess.run(
+        [*suite_cmd, "--runs", "2", "--queries", "0,1"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert bad_runs.returncode != 0
+    assert (out_dir / "suite.json").read_text() == before
+
+    # Identical settings resume cleanly and skip the completed run.
+    ok_resume = subprocess.run(
+        [*suite_cmd, "--runs", "1", "--queries", "0,1"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "skipping completed duckdb-2t.json" in ok_resume.stdout
+
+    # Unpinned monitoring expands allowed CPUs to include SMT hardware siblings.
+    from benchmarks.tpch import cpus as tpch_cpus
+
+    monkeypatch.setattr(tpch_cpus, "allowed_cpus", lambda: [0, 1])
+    monkeypatch.setattr(tpch_cpus, "with_siblings", lambda cs: sorted(set(cs) | {c + 64 for c in cs}))
+    assert suite.select_monitored_cpus("none", None) == [0, 1, 64, 65]
 
 
 def test_clickbench_43_queries_match_duckdb_on_synthetic_parquet(tmp_path: Path) -> None:

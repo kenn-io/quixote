@@ -31,6 +31,8 @@ import hashlib
 import json
 from pathlib import Path
 import random
+import re
+import shutil
 import sys
 import tempfile
 import urllib.request
@@ -43,6 +45,8 @@ import pyarrow.parquet as pq
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+
+from benchmarks.clickbench.compare import _key_tuple, _keys_equal, _rows_from_table, _type_family
 
 from benchmarks.clickbench.spec import (
     CLICKBENCH_COLUMNS,
@@ -259,6 +263,35 @@ def _generate_synthetic_partition(
     return dst.name, n_rows, _sha256_file(dst)
 
 
+_LIMIT_OFFSET_RE = re.compile(r"\s+LIMIT\s+\d+(?:\s+OFFSET\s+\d+)?\s*$", re.IGNORECASE)
+
+
+def _quote_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _boundary_condition(
+    table: pa.Table,
+    order_by: tuple[tuple[int, bool], ...],
+    key_vals: tuple,
+    families: list[str],
+) -> tuple[str, list]:
+    clauses: list[str] = []
+    params: list = []
+    for (col_idx, _desc), val in zip(order_by, key_vals):
+        col = _quote_ident(table.column_names[col_idx])
+        fam = families[col_idx]
+        if val is None:
+            clauses.append(f"{col} IS NULL")
+        elif fam == "float":
+            clauses.append(f"ABS(CAST({col} AS DOUBLE) - ?) <= 1e-5 * GREATEST(1.0, ABS(?))")
+            params.extend([float(val), float(val)])
+        else:
+            clauses.append(f"{col} IS NOT DISTINCT FROM ?")
+            params.append(val)
+    return " AND ".join(clauses), params
+
+
 def _generate_goldens(out_dir: Path, *, threads: int) -> dict[str, dict]:
     golden_dir = out_dir / "golden"
     golden_dir.mkdir(parents=True, exist_ok=True)
@@ -268,15 +301,80 @@ def _generate_goldens(out_dir: Path, *, threads: int) -> dict[str, dict]:
         with duckdb.connect(":memory:", config={"threads": str(threads), "temp_directory": scratch}) as con:
             con.execute(f"CREATE VIEW hits AS SELECT * FROM read_parquet('{glob_path}')")
             for qid in sorted(CLICKBENCH_SPECS):
+                spec = CLICKBENCH_SPECS[qid]
                 sql = query_sql(qid, byte_length_fn="STRLEN")
                 tbl = con.sql(sql).to_arrow_table()
                 gpath = golden_dir / f"q{qid:02d}.parquet"
                 pq.write_table(tbl, gpath)
-                queries_meta[f"Q{qid:02d}"] = {
+                meta: dict = {
                     "file": str(gpath.relative_to(out_dir)),
                     "rows": tbl.num_rows,
                     "sha256": _sha256_file(gpath),
                 }
+                if spec.order_by_unprojected and spec.limit is not None:
+                    ref_sql = (
+                        'WITH ranked AS ('
+                        '  SELECT "EventTime", "SearchPhrase", '
+                        '         ROW_NUMBER() OVER (ORDER BY "EventTime" ASC) AS __rn '
+                        '  FROM hits WHERE "SearchPhrase" <> \'\''
+                        '), cutoff AS ('
+                        f'  SELECT MAX("EventTime") AS max_t FROM ranked WHERE __rn <= {spec.limit}'
+                        ') '
+                        'SELECT "EventTime", "SearchPhrase" '
+                        'FROM ranked, cutoff '
+                        'WHERE "EventTime" <= cutoff.max_t '
+                        'ORDER BY "EventTime" ASC'
+                    )
+                    ref_tbl = con.sql(ref_sql).to_arrow_table()
+                    ref_path = golden_dir / f"q{qid:02d}_ref.parquet"
+                    pq.write_table(ref_tbl, ref_path)
+                    meta["reference"] = str(ref_path.relative_to(out_dir))
+                    meta["reference_sha256"] = _sha256_file(ref_path)
+                elif spec.order_by and spec.limit is not None:
+                    first_split = False
+                    last_split = False
+                    if tbl.num_rows > 0 and (spec.offset > 0 or tbl.num_rows == spec.limit):
+                        base_sql = _LIMIT_OFFSET_RE.sub("", sql)
+                        probe = con.sql(f"{base_sql} LIMIT {spec.offset + spec.limit + 1}").to_arrow_table()
+                        families = [_type_family(probe.schema.field(i).type) for i in range(probe.num_columns)]
+                        probe_rows = _rows_from_table(probe, families)
+                        if spec.offset > 0 and len(probe_rows) > spec.offset:
+                            prev_k = _key_tuple(probe_rows[spec.offset - 1], spec.order_by)
+                            first_k = _key_tuple(probe_rows[spec.offset], spec.order_by)
+                            first_split = _keys_equal(prev_k, first_k, spec.order_by, families)
+                        if len(probe_rows) > spec.offset + spec.limit:
+                            last_k = _key_tuple(probe_rows[spec.offset + spec.limit - 1], spec.order_by)
+                            next_k = _key_tuple(probe_rows[spec.offset + spec.limit], spec.order_by)
+                            last_split = _keys_equal(last_k, next_k, spec.order_by, families)
+                        if first_split or last_split:
+                            tbl_families = [_type_family(tbl.schema.field(i).type) for i in range(tbl.num_columns)]
+                            tbl_rows = _rows_from_table(tbl, tbl_families)
+                            conds: list[str] = []
+                            params: list = []
+                            if first_split:
+                                c, p = _boundary_condition(
+                                    tbl, spec.order_by, _key_tuple(tbl_rows[0], spec.order_by), tbl_families
+                                )
+                                conds.append(f"({c})")
+                                params.extend(p)
+                            if last_split:
+                                fk = _key_tuple(tbl_rows[0], spec.order_by)
+                                lk = _key_tuple(tbl_rows[-1], spec.order_by)
+                                if not first_split or not _keys_equal(fk, lk, spec.order_by, tbl_families):
+                                    c, p = _boundary_condition(tbl, spec.order_by, lk, tbl_families)
+                                    conds.append(f"({c})")
+                                    params.extend(p)
+                            ref_tbl = con.execute(
+                                f"SELECT * FROM ({base_sql}) AS _q WHERE {' OR '.join(conds)}",
+                                params,
+                            ).to_arrow_table()
+                            ref_path = golden_dir / f"q{qid:02d}_ref.parquet"
+                            pq.write_table(ref_tbl, ref_path)
+                            meta["reference"] = str(ref_path.relative_to(out_dir))
+                            meta["reference_sha256"] = _sha256_file(ref_path)
+                    meta["first_split"] = first_split
+                    meta["last_split"] = last_split
+                queries_meta[f"Q{qid:02d}"] = meta
     return queries_meta
 
 
@@ -291,80 +389,103 @@ def main() -> None:
     parser.add_argument("--compression", default="zstd", help="Parquet compression codec (default: zstd)")
     parser.add_argument("--threads", type=int, default=8, help="Worker threads for conversion and golden generation")
     parser.add_argument("--seed", type=int, default=42, help="RNG seed for --synthetic-rows")
+    parser.add_argument("--overwrite", action="store_true", help="Replace existing prepared tables, goldens, and manifest")
     args = parser.parse_args()
 
     out_dir = args.out_dir.resolve()
-    hits_dir = out_dir / "tables" / "hits"
-    hits_dir.mkdir(parents=True, exist_ok=True)
+    existing = [p for p in out_dir.iterdir() if p.name != "raw"] if out_dir.exists() else []
+    if existing and not args.overwrite:
+        sys.exit(
+            f"Refusing to prepare into nonempty directory {out_dir} "
+            "(pass --overwrite to replace existing tables/goldens/manifest or choose a fresh directory)."
+        )
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    file_records: list[tuple[str, int, str]] = []
-    if args.synthetic_rows is not None:
-        if args.synthetic_rows < 1:
-            sys.exit("--synthetic-rows must be positive")
-        per = args.synthetic_rows // args.partitions
-        rem = args.synthetic_rows % args.partitions
-        start_id = 1
-        for i in range(args.partitions):
-            n = per + (1 if i < rem else 0)
-            if n == 0:
-                continue
-            dst = hits_dir / f"hits_{i:02d}.parquet"
-            rec = _generate_synthetic_partition(
-                args.seed + i, n, start_id, dst,
-                row_group_size=args.row_group_size, compression=args.compression,
-            )
-            file_records.append(rec)
-            start_id += n
-        dataset_name = f"synthetic-{args.synthetic_rows}"
-    else:
-        raw_dir = (args.raw_dir or out_dir / "raw").resolve()
-        if args.download:
-            print(f"Downloading 100 ClickBench partitions into {raw_dir}...", flush=True)
-            raw_files = _download_raw_partitioned(raw_dir, min(args.threads, 16))
+    stage = Path(tempfile.mkdtemp(prefix=".clickbench-prepare-", dir=out_dir))
+    try:
+        hits_dir = stage / "tables" / "hits"
+        hits_dir.mkdir(parents=True, exist_ok=True)
+
+        file_records: list[tuple[str, int, str]] = []
+        if args.synthetic_rows is not None:
+            if args.synthetic_rows < 1:
+                sys.exit("--synthetic-rows must be positive")
+            if args.partitions < 1:
+                sys.exit("--partitions must be positive")
+            per = args.synthetic_rows // args.partitions
+            rem = args.synthetic_rows % args.partitions
+            start_id = 1
+            for i in range(args.partitions):
+                n = per + (1 if i < rem else 0)
+                if n == 0:
+                    continue
+                dst = hits_dir / f"hits_{i:02d}.parquet"
+                rec = _generate_synthetic_partition(
+                    args.seed + i, n, start_id, dst,
+                    row_group_size=args.row_group_size, compression=args.compression,
+                )
+                file_records.append(rec)
+                start_id += n
+            dataset_name = f"synthetic-{args.synthetic_rows}"
         else:
-            raw_files = sorted(raw_dir.glob("hits_*.parquet"), key=lambda p: int(p.stem.split("_")[1]))
-            if not raw_files:
-                sys.exit(f"No hits_*.parquet found in {raw_dir}. Pass --download or point --raw-dir at them.")
-        print(f"Normalizing {len(raw_files)} ClickBench partitions into {hits_dir}...", flush=True)
+            raw_dir = (args.raw_dir or out_dir / "raw").resolve()
+            if args.download:
+                print(f"Downloading 100 ClickBench partitions into {raw_dir}...", flush=True)
+                raw_files = _download_raw_partitioned(raw_dir, min(args.threads, 16))
+            else:
+                raw_files = sorted(raw_dir.glob("hits_*.parquet"), key=lambda p: int(p.stem.split("_")[1]))
+                if not raw_files:
+                    sys.exit(f"No hits_*.parquet found in {raw_dir}. Pass --download or point --raw-dir at them.")
+            print(f"Normalizing {len(raw_files)} ClickBench partitions into {hits_dir}...", flush=True)
 
-        def convert_one(pair: tuple[int, Path]) -> tuple[str, int, str]:
-            idx, src = pair
-            dst = hits_dir / f"hits_{idx:02d}.parquet"
-            return _normalize_file(
-                src, dst, row_group_size=args.row_group_size, compression=args.compression
-            )
+            def convert_one(pair: tuple[int, Path]) -> tuple[str, int, str]:
+                idx, src = pair
+                dst = hits_dir / f"hits_{idx:02d}.parquet"
+                return _normalize_file(
+                    src, dst, row_group_size=args.row_group_size, compression=args.compression
+                )
 
-        with ThreadPoolExecutor(max_workers=min(args.threads, len(raw_files))) as pool:
-            file_records = list(pool.map(convert_one, enumerate(raw_files)))
-        dataset_name = f"partitioned-{len(raw_files)}"
+            with ThreadPoolExecutor(max_workers=min(args.threads, len(raw_files))) as pool:
+                file_records = list(pool.map(convert_one, enumerate(raw_files)))
+            dataset_name = f"partitioned-{len(raw_files)}"
 
-    total_rows = sum(r[1] for r in file_records)
-    print(f"Prepared {len(file_records)} partitions ({total_rows:,} rows). Generating DuckDB golden answers...", flush=True)
-    queries_meta = _generate_goldens(out_dir, threads=args.threads)
+        total_rows = sum(r[1] for r in file_records)
+        print(f"Prepared {len(file_records)} partitions ({total_rows:,} rows). Generating DuckDB golden answers...", flush=True)
+        queries_meta = _generate_goldens(stage, threads=args.threads)
 
-    manifest = {
-        "benchmark": "clickbench",
-        "dataset": dataset_name,
-        "rows": total_rows,
-        "partitions": len(file_records),
-        "row_group_size": args.row_group_size,
-        "compression": args.compression,
-        "duckdb_version": duckdb.__version__,
-        "tables": {
-            "hits": {
-                "glob": "tables/hits/*.parquet",
-                "files": [
-                    {"file": f"tables/hits/{name}", "rows": rows, "sha256": digest}
-                    for name, rows, digest in file_records
-                ],
-            }
-        },
-        "queries": queries_meta,
-    }
-    manifest_path = out_dir / "manifest.json"
-    tmp = manifest_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(manifest, indent=2) + "\n")
-    tmp.replace(manifest_path)
+        manifest = {
+            "benchmark": "clickbench",
+            "dataset": dataset_name,
+            "rows": total_rows,
+            "partitions": len(file_records),
+            "row_group_size": args.row_group_size,
+            "compression": args.compression,
+            "duckdb_version": duckdb.__version__,
+            "tables": {
+                "hits": {
+                    "glob": "tables/hits/*.parquet",
+                    "files": [
+                        {"file": f"tables/hits/{name}", "rows": rows, "sha256": digest}
+                        for name, rows, digest in file_records
+                    ],
+                }
+            },
+            "queries": queries_meta,
+        }
+        manifest_tmp = stage / "manifest.json"
+        manifest_tmp.write_text(json.dumps(manifest, indent=2) + "\n")
+
+        # Promote staged artifacts cleanly so stale partitions or goldens never survive.
+        for name in ("tables", "golden"):
+            dst = out_dir / name
+            if dst.exists():
+                shutil.rmtree(dst)
+            (stage / name).rename(dst)
+        manifest_path = out_dir / "manifest.json"
+        manifest_tmp.replace(manifest_path)
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage, ignore_errors=True)
     print(f"Wrote {manifest_path} ({len(queries_meta)} golden query answers).", flush=True)
 
 

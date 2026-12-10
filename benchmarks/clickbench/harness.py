@@ -83,6 +83,43 @@ def parse_queries(text: str | None) -> list[int] | None:
     return out
 
 
+def verify_query(
+    data_dir: Path,
+    qid: int,
+    warm: pa.Table,
+    *,
+    manifest: dict | None = None,
+    normalize: Normalizer | None = None,
+    rel_tol: float = 1e-5,
+    abs_tol: float = 1e-5,
+) -> None:
+    """Validate a query result against its prepared golden and tie-group reference."""
+    qname = f"Q{qid:02d}"
+    golden = pq.read_table(data_dir / "golden" / f"q{qid:02d}.parquet")
+    actual = normalize(warm, golden) if normalize else warm
+    meta = (manifest or {}).get("queries", {}).get(qname, {})
+    reference = None
+    ref_rel = meta.get("reference")
+    if ref_rel:
+        ref_path = data_dir / ref_rel
+        if ref_path.exists():
+            reference = pq.read_table(ref_path)
+    boundary_splits = None
+    if "first_split" in meta and "last_split" in meta:
+        boundary_splits = (bool(meta["first_split"]), bool(meta["last_split"]))
+    cmp = compare_tables(
+        actual,
+        golden,
+        CLICKBENCH_SPECS[qid],
+        rel_tol=rel_tol,
+        abs_tol=abs_tol,
+        reference=reference,
+        boundary_splits=boundary_splits,
+    )
+    if not cmp.ok:
+        raise RuntimeError(f"{qname} mismatch against golden output: {cmp.error}")
+
+
 def time_queries(
     data_dir: Path,
     execute: Callable[[int], pa.Table],
@@ -97,16 +134,21 @@ def time_queries(
     """Verify then time each query; raise on mismatch when require_all is True."""
     if runs < 1:
         raise ValueError("runs must be at least 1")
+    manifest = load_manifest(data_dir)
     records: list[dict] = []
     for qid in queries if queries is not None else sorted(CLICKBENCH_SPECS):
         qname = f"Q{qid:02d}"
         try:
             warm = execute(qid)
-            golden = pq.read_table(data_dir / "golden" / f"q{qid:02d}.parquet")
-            actual = normalize(warm, golden) if normalize else warm
-            cmp = compare_tables(actual, golden, CLICKBENCH_SPECS[qid], rel_tol=rel_tol, abs_tol=abs_tol)
-            if not cmp.ok:
-                raise RuntimeError(f"{qname} mismatch against golden output: {cmp.error}")
+            verify_query(
+                data_dir,
+                qid,
+                warm,
+                manifest=manifest,
+                normalize=normalize,
+                rel_tol=rel_tol,
+                abs_tol=abs_tol,
+            )
 
             samples_ms: list[float] = []
             for _ in range(runs):

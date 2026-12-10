@@ -32,14 +32,13 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.clickbench import harness
+from benchmarks.clickbench.spec import CLICKBENCH_SPECS
 from benchmarks.tpch.cpus import (
-    allowed_cpus,
     busy_cpu_seconds,
     children_cpu_seconds,
     monitored_cpus,
     physical_cores,
     wait_until_quiet,
-    with_siblings,
 )
 from benchmarks.tpch.suite import host_environment, source_revision
 
@@ -94,32 +93,99 @@ def dataset_fingerprint(manifest: dict) -> str:
             (f.get("file"), f.get("sha256"))
             for f in (manifest.get("tables", {}).get("hits", {}).get("files") or [])
         ],
-        "queries": {k: v.get("sha256") for k, v in sorted((manifest.get("queries") or {}).items())},
+        "queries": {
+            k: {
+                "sha256": v.get("sha256"),
+                "reference_sha256": v.get("reference_sha256"),
+                "first_split": v.get("first_split"),
+                "last_split": v.get("last_split"),
+            }
+            for k, v in sorted((manifest.get("queries") or {}).items())
+        },
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
-def is_complete_report(path: Path, engine: str, threads: int, expected_total: int, allow_failures: bool) -> bool:
+PROVENANCE_KEYS = (
+    "benchmark",
+    "dataset",
+    "rows",
+    "partitions",
+    "dataset_sha256",
+    "source",
+    "queries",
+    "pin",
+    "numa_node",
+    "timed_runs",
+    "io_threads",
+    "memory_limit",
+    "query_memory_limit",
+    "max_spill_bytes",
+)
+
+
+def incompatible_provenance(existing: dict, expected: dict) -> list[str]:
+    """Return provenance keys whose values differ between an existing suite and a new run."""
+    return [k for k in PROVENANCE_KEYS if existing.get(k) != expected.get(k)]
+
+
+def is_complete_report(
+    path: Path,
+    engine: str,
+    threads: int,
+    *,
+    expected_queries: list[str],
+    expected_runs: int,
+    expected_dataset: str,
+    expected_rows: int,
+    expected_settings: dict | None,
+    manifest_runs: list[dict],
+    allow_failures: bool,
+) -> bool:
     try:
-        report = json.loads(path.read_text())
+        raw = path.read_bytes()
+        report = json.loads(raw)
     except (OSError, json.JSONDecodeError):
         return False
     if not isinstance(report, dict):
         return False
     summary = report.get("summary")
-    if not isinstance(summary, dict):
+    queries = report.get("queries")
+    if not isinstance(summary, dict) or not isinstance(queries, list):
         return False
     if (
         report.get("engine") != engine
         or report.get("threads") != threads
-        or summary.get("total") != expected_total
+        or report.get("runs") != expected_runs
+        or report.get("dataset") != expected_dataset
+        or report.get("rows") != expected_rows
+        or summary.get("total") != len(expected_queries)
+        or [q.get("query") for q in queries if isinstance(q, dict)] != expected_queries
         or not isinstance(report.get("total_median_ms"), (int, float))
         or not report.get("version")
     ):
         return False
+    if expected_settings is not None and report.get("settings") != expected_settings:
+        return False
     if not allow_failures and summary.get("failed") != 0:
         return False
+    digest = hashlib.sha256(raw).hexdigest()
+    recorded = next(
+        (
+            r
+            for r in manifest_runs
+            if r.get("engine") == engine and r.get("threads") == threads and r.get("status") == "ok"
+        ),
+        None,
+    )
+    if recorded is None or recorded.get("result") != path.name or recorded.get("sha256") != digest:
+        return False
     return True
+
+
+def select_monitored_cpus(pin: str, pinned: list[int] | None) -> list[int]:
+    """Return all logical CPUs sharing physical cores with the run."""
+    return monitored_cpus(pinned or []) if pin == "physical" else monitored_cpus([])
 
 
 def run_engine(cmd: list[str], env: dict, timeout: float | None) -> bool:
@@ -140,7 +206,19 @@ def run_engine(cmd: list[str], env: dict, timeout: float | None) -> bool:
 
 
 def summarize(out_dir: Path) -> str:
-    reports = [json.loads(p.read_text()) for p in sorted(out_dir.glob("*-*t.json"))]
+    suite = json.loads((out_dir / "suite.json").read_text())
+    reports: list[dict] = []
+    for entry in suite.get("runs") or []:
+        result_name = entry.get("result")
+        if entry.get("status") != "ok" or not result_name:
+            continue
+        rpath = out_dir / result_name
+        if not rpath.exists():
+            continue
+        raw = rpath.read_bytes()
+        if entry.get("sha256") and hashlib.sha256(raw).hexdigest() != entry["sha256"]:
+            continue
+        reports.append(json.loads(raw))
     totals: dict[str, dict[int, tuple[float, int, int]]] = {}
     for r in reports:
         s = r["summary"]
@@ -151,7 +229,6 @@ def summarize(out_dir: Path) -> str:
         )
     engines = [e for e in ALL_ENGINES if e in totals]
     threads = sorted({n for series in totals.values() for n in series}, reverse=True)
-    suite = json.loads((out_dir / "suite.json").read_text())
     lines = [
         f"# ClickBench ({suite['dataset']}, {suite['rows']:,} rows) on {suite['host']['cpu_model']}",
         "",
@@ -205,7 +282,8 @@ def main() -> None:
     engines = [e.strip() for e in args.engines.split(",") if e.strip()]
     thread_counts = [int(t) for t in args.threads.split(",") if t.strip()]
     qids = harness.parse_queries(args.queries)
-    expected_total = len(qids) if qids is not None else 43
+    selected_qids = qids if qids is not None else sorted(CLICKBENCH_SPECS)
+    expected_queries = [f"Q{qid:02d}" for qid in selected_qids]
     cores = physical_cores(args.numa_node) if args.pin == "physical" else []
     if args.pin == "physical" and not cores:
         parser.error(f"NUMA node {args.numa_node} has no allowed physical cores")
@@ -214,25 +292,33 @@ def main() -> None:
 
     data_manifest = harness.load_manifest(args.data_dir)
     manifest_path = args.out_dir / "suite.json"
-    manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {"runs": []}
-    manifest.update(
-        {
-            "benchmark": "clickbench",
-            "dataset": data_manifest["dataset"],
-            "rows": data_manifest["rows"],
-            "partitions": data_manifest["partitions"],
-            "dataset_sha256": dataset_fingerprint(data_manifest),
-            "source": source_revision(),
-            "host": harness.host_info(),
-            "pin": args.pin,
-            "numa_node": args.numa_node if args.pin == "physical" else None,
-            "timed_runs": args.runs,
-            "io_threads": args.io_threads,
-            "memory_limit": args.memory_limit,
-            "query_memory_limit": args.query_memory_limit,
-            "max_spill_bytes": args.max_spill_bytes,
-        }
-    )
+    expected_config = {
+        "benchmark": "clickbench",
+        "dataset": data_manifest["dataset"],
+        "rows": data_manifest["rows"],
+        "partitions": data_manifest["partitions"],
+        "dataset_sha256": dataset_fingerprint(data_manifest),
+        "source": source_revision(),
+        "queries": expected_queries,
+        "pin": args.pin,
+        "numa_node": args.numa_node if args.pin == "physical" else None,
+        "timed_runs": args.runs,
+        "io_threads": args.io_threads,
+        "memory_limit": args.memory_limit,
+        "query_memory_limit": args.query_memory_limit,
+        "max_spill_bytes": args.max_spill_bytes,
+    }
+    if manifest_path.exists():
+        existing = json.loads(manifest_path.read_text())
+        mismatches = incompatible_provenance(existing, expected_config)
+        if mismatches:
+            sys.exit(
+                f"Refusing to resume incompatible suite in {args.out_dir}: "
+                f"mismatched {', '.join(mismatches)}. Use a fresh --out-dir."
+            )
+        manifest = existing
+    else:
+        manifest = {"runs": [], **expected_config, "host": harness.host_info()}
 
     def save_manifest() -> None:
         tmp = manifest_path.with_suffix(".json.tmp")
@@ -241,10 +327,28 @@ def main() -> None:
 
     save_manifest()
 
+    quixote_settings = {
+        "io_threads": args.io_threads,
+        "memory_limit": args.memory_limit,
+        "query_memory_limit": args.query_memory_limit,
+        "max_spill_bytes": args.max_spill_bytes,
+    }
+
     for engine in engines:
         for threads in thread_counts:
             out = args.out_dir / f"{engine}-{threads}t.json"
-            if is_complete_report(out, engine, threads, expected_total, args.allow_failures):
+            if is_complete_report(
+                out,
+                engine,
+                threads,
+                expected_queries=expected_queries,
+                expected_runs=args.runs,
+                expected_dataset=data_manifest["dataset"],
+                expected_rows=data_manifest["rows"],
+                expected_settings=quixote_settings if engine == "quixote-sql" else None,
+                manifest_runs=manifest.get("runs") or [],
+                allow_failures=args.allow_failures,
+            ):
                 print(f"skipping completed {out.name}", flush=True)
                 continue
 
@@ -253,10 +357,9 @@ def main() -> None:
                 pinned = cores[:threads]
                 cpu_arg = ",".join(str(c) for c in pinned)
                 cmd = ["numactl", f"--physcpubind={cpu_arg}", f"--membind={args.numa_node}", *cmd]
-                mon_cpus = monitored_cpus(pinned)
             else:
                 pinned = None
-                mon_cpus = allowed_cpus()
+            mon_cpus = select_monitored_cpus(args.pin, pinned)
 
             if args.max_background_cpus is not None:
                 wait_until_quiet(mon_cpus, args.max_background_cpus, args.settle_timeout)
