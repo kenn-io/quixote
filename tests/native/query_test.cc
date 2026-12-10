@@ -431,6 +431,37 @@ void Dates() {
   try { (void)far_q.Select({Col("d").Cast(Type::Timestamp(TimeUnit::Nano))}).Collect(); }
   catch (const EngineError& error) { overflowed = error.code() == ErrorCode::Invalid; }
   CHECK(overflowed);
+  // Date parts (dow, isodow, doy, week, quarter, epoch) and week/quarter truncation.
+  // Days: -1 = 1969-12-31 (Wed), 0 = 1970-01-01 (Thu), 19723 = 2024-01-01 (Mon), 20088 = 2024-12-31 (Tue, ISO week 1 of 2025).
+  const Schema part_schema{{{"d", Type::Date32, true, {}}}, {}};
+  auto part_q = session.FromTable(Table::FromBatches(part_schema, {FixtureBatch(part_schema, {{-1, 0, {}, 19723, 20088}})}));
+  auto parts = part_q.Select({
+      Col("d").DayOfWeek().Alias("dow"),
+      Col("d").IsoDayOfWeek().Alias("isodow"),
+      Col("d").DayOfYear().Alias("doy"),
+      Col("d").Week().Alias("week"),
+      Col("d").Quarter().Alias("q"),
+      Col("d").Epoch().Alias("ep"),
+      Col("d").DateTrunc("week").Alias("tw"),
+      Col("d").DateTrunc("quarter").Alias("tq"),
+  }).Collect();
+  CHECK(Values(parts, 0) == (std::vector<Cell>{3, 4, {}, 1, 2}));
+  CHECK(Values(parts, 1) == (std::vector<Cell>{3, 4, {}, 1, 2}));
+  CHECK(Values(parts, 2) == (std::vector<Cell>{365, 1, {}, 1, 366}));
+  CHECK(Values(parts, 3) == (std::vector<Cell>{1, 1, {}, 1, 1}));
+  CHECK(Values(parts, 4) == (std::vector<Cell>{4, 1, {}, 1, 4}));
+  CHECK(Values(parts, 5) == (std::vector<Cell>{std::bit_cast<int64_t>(-86400.0), std::bit_cast<int64_t>(0.0), {},
+                                               std::bit_cast<int64_t>(19723.0 * 86400.0), std::bit_cast<int64_t>(20088.0 * 86400.0)}));
+  CHECK(Values(parts, 6) == (std::vector<Cell>{-3, -3, {}, 19723, 20087}));
+  CHECK(Values(parts, 7) == (std::vector<Cell>{-92, 0, {}, 19723, 19997}));
+  // DateTrunc('week') / ('quarter') at INT32_MIN overflows cleanly.
+  auto min_q = session.FromTable(Table::FromBatches(part_schema, {FixtureBatch(part_schema, {{INT32_MIN}})}));
+  for (const char* u : {"week", "quarter"}) {
+    bool overflowed = false;
+    try { (void)min_q.Select({Col("d").DateTrunc(u)}).Collect(); }
+    catch (const EngineError& error) { overflowed = error.code() == ErrorCode::Invalid; }
+    CHECK(overflowed);
+  }
 }
 
 void Multiplication() {

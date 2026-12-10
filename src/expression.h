@@ -84,6 +84,12 @@ enum class Op {
   Minute,
   Second,
   DateTrunc,
+  DayOfWeek,
+  IsoDayOfWeek,
+  DayOfYear,
+  Week,
+  Quarter,
+  Epoch,
   ParseFloat32,
   FormatFloat32,
   ParseInteger,
@@ -145,7 +151,7 @@ inline bool CanFailOnARow(Op op) {
       return false;
   }
 }
-enum class DateUnit { Year, Month, Day, Hour, Minute, Second };
+enum class DateUnit { Year, Quarter, Month, Week, Day, Hour, Minute, Second };
 struct InList {
   std::optional<Type> element_type;
   std::vector<Int128> integers;

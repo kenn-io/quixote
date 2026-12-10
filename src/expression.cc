@@ -206,11 +206,17 @@ Expr Expr::Hour() const { return detail::ExprAccess::Make({detail::Op::Hour, {},
 Expr Expr::Minute() const { return detail::ExprAccess::Make({detail::Op::Minute, {}, 0, Type::Int32, node_}); }
 Expr Expr::Second() const { return detail::ExprAccess::Make({detail::Op::Second, {}, 0, Type::Int32, node_}); }
 Expr Expr::DateTrunc(std::string unit) const {
-  constexpr std::string_view units[]{"year", "month", "day", "hour", "minute", "second"};
+  constexpr std::string_view units[]{"year", "quarter", "month", "week", "day", "hour", "minute", "second"};
   auto it = std::ranges::find(units, unit);
   if (it == std::end(units)) throw EngineError(ErrorCode::Invalid, "invalid date_trunc unit: " + unit);
   return detail::ExprAccess::Make({detail::Op::DateTrunc, std::move(unit), it - units, Type::Date32, node_});
 }
+Expr Expr::DayOfWeek() const { return detail::ExprAccess::Make({detail::Op::DayOfWeek, {}, 0, Type::Int64, node_}); }
+Expr Expr::IsoDayOfWeek() const { return detail::ExprAccess::Make({detail::Op::IsoDayOfWeek, {}, 0, Type::Int64, node_}); }
+Expr Expr::DayOfYear() const { return detail::ExprAccess::Make({detail::Op::DayOfYear, {}, 0, Type::Int64, node_}); }
+Expr Expr::Week() const { return detail::ExprAccess::Make({detail::Op::Week, {}, 0, Type::Int64, node_}); }
+Expr Expr::Quarter() const { return detail::ExprAccess::Make({detail::Op::Quarter, {}, 0, Type::Int64, node_}); }
+Expr Expr::Epoch() const { return detail::ExprAccess::Make({detail::Op::Epoch, {}, 0, Type::Float64, node_}); }
 Expr Coalesce(std::vector<Expr> expressions) {
   if (expressions.size() < 2) throw EngineError(ErrorCode::Invalid, "coalesce requires at least two arguments");
   // Keep the evaluation stack shallow while preserving left-to-right precedence.
@@ -913,6 +919,17 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         if (type.is_date() && static_cast<DateUnit>(node.value) > DateUnit::Day)
           throw EngineError(ErrorCode::Invalid, "invalid date truncation unit: " + node.name);
         result->type = type;
+        break;
+      case Op::DayOfWeek: case Op::IsoDayOfWeek: case Op::DayOfYear: case Op::Week: case Op::Quarter:
+        name = node.op == Op::DayOfWeek ? "day_of_week" : node.op == Op::IsoDayOfWeek ? "iso_day_of_week" :
+               node.op == Op::DayOfYear ? "day_of_year" : node.op == Op::Week ? "week" : "quarter";
+        if (!type.is_date() && type.id() != TypeId::Timestamp)
+          throw EngineError(ErrorCode::Type, name + " requires Date32, Date64 or Timestamp");
+        break;
+      case Op::Epoch:
+        name = "epoch";
+        if (!type.is_date() && type.id() != TypeId::Timestamp && !type.is_time())
+          throw EngineError(ErrorCode::Type, "epoch requires Date32, Date64, Timestamp or Time");
         break;
       case Op::Month: name = "month"; break;
       case Op::Day: name = "day"; break;

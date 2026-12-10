@@ -685,6 +685,12 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::DateAddDays:
     case Op::DateDiffDays:
     case Op::DateTrunc:
+    case Op::DayOfWeek:
+    case Op::IsoDayOfWeek:
+    case Op::DayOfYear:
+    case Op::Week:
+    case Op::Quarter:
+    case Op::Epoch:
     case Op::StartsWith:
     case Op::EndsWith:
     case Op::Contains:
@@ -2087,6 +2093,20 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (fn == "minute") return {v.expr.Minute(), Type::Int32, false, nullptr};
         return {v.expr.Second(), Type::Int32, false, nullptr};
       }
+      if (fn == "dow" || fn == "dayofweek" || fn == "isodow" || fn == "doy" || fn == "dayofyear" ||
+          fn == "week" || fn == "quarter" || fn == "epoch") {
+        if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
+        const Type def_t = (fn == "epoch") ? Type::TimestampUs() : Type::Date32;
+        auto v = BindExpr(st, ast.args[0], cols, group_env, windows, def_t);
+        if (v.is_untyped_null) v = CoerceTo(st, std::move(v), def_t, ast.pos);
+        if (v.literal_ast && v.literal_ast->kind == ExprKind::String) v = CoerceTo(st, std::move(v), def_t, ast.pos);
+        if (fn == "dow" || fn == "dayofweek") return {v.expr.DayOfWeek(), Type::Int64, false, nullptr};
+        if (fn == "isodow") return {v.expr.IsoDayOfWeek(), Type::Int64, false, nullptr};
+        if (fn == "doy" || fn == "dayofyear") return {v.expr.DayOfYear(), Type::Int64, false, nullptr};
+        if (fn == "week") return {v.expr.Week(), Type::Int64, false, nullptr};
+        if (fn == "quarter") return {v.expr.Quarter(), Type::Int64, false, nullptr};
+        return {v.expr.Epoch(), Type::Float64, false, nullptr};
+      }
       if (fn == "date_part") {
         if (ast.args.size() != 2) Fail(ast.pos, "DATE_PART requires (unit, expr)");
         ExprAst synthetic = ast;
@@ -2096,9 +2116,15 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }
       if (fn == "date_trunc") {
         if (ast.args.size() != 2) Fail(ast.pos, "DATE_TRUNC requires (unit, expr)");
-        const std::string unit = detail::FoldAscii(RequireConstString(ast.args[0], "DATE_TRUNC unit"));
+        std::string unit = detail::FoldAscii(RequireConstString(ast.args[0], "DATE_TRUNC unit"));
+        if (unit == "years" || unit == "quarters" || unit == "months" || unit == "weeks" ||
+            unit == "days" || unit == "hours" || unit == "minutes" || unit == "seconds") {
+          unit.pop_back();
+        }
         auto v = BindExpr(st, ast.args[1], cols, group_env, windows, Type::TimestampUs());
         if (v.is_untyped_null) v = CoerceTo(st, std::move(v), Type::Date32, ast.pos);
+        if (v.literal_ast && v.literal_ast->kind == ExprKind::String)
+          v = CoerceTo(st, std::move(v), Type::TimestampUs(), ast.pos);
         return {v.expr.DateTrunc(unit), v.type, false, nullptr};
       }
       if (fn == "date_add_days") {

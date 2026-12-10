@@ -126,8 +126,14 @@ timestamps ignore any written UTC offset, while zoned timestamps apply it.
 
 For a Date32, Date64 or Timestamp column `d`, `d.year()` returns the Gregorian year as Int64.
 `d.month()` (1 to 12) and `d.day()` (1 to 31) return Int32.
+`d.day_of_week()` (0 for Sunday to 6 for Saturday), `d.iso_day_of_week()` (1 for
+Monday to 7 for Sunday), `d.day_of_year()` (1 to 366), `d.week()` (ISO 8601 week
+1 to 53), and `d.quarter()` (1 to 4) return Int64. `d.epoch()` returns seconds
+since 1970-01-01 00:00:00 UTC as Float64 and also accepts Time32 and Time64
+(seconds since midnight).
 Timestamp columns also support `hour()`, `minute()` and `second()`, all returning
-Int32. Use `date_trunc("year")`, `"month"` or `"day"` on either type. Timestamps
+Int32. Use `date_trunc("year")`, `"quarter"`, `"month"`, `"week"`, or `"day"` on
+either type (`"week"` truncates to Monday). Timestamps
 also accept `"hour"`, `"minute"` and `"second"`. Truncation returns the start of
 that period in the input type and timezone. An unrepresentable start raises an overflow error.
 For date columns, `d.date_add_days(n)` accepts signed Int32 or Int64 days

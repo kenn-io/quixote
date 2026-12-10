@@ -155,7 +155,7 @@ def test_written_bounds_skip_damaged_pages(tmp_path, typ, values, bound):
 @pytest.mark.parametrize("dtype", [pa.date32(), pa.timestamp("us"), pa.timestamp("us", "UTC")])
 def test_calendar_truncation_and_extraction(dtype):
     is_date = pa.types.is_date32(dtype)
-    units = ["year", "month", "day"] if is_date else ["year", "month", "day", "hour", "minute", "second"]
+    units = ["year", "quarter", "month", "week", "day"] if is_date else ["year", "quarter", "month", "week", "day", "hour", "minute", "second"]
     # Includes 1900 (not a leap year), the final microsecond of 1969 and leap day 2000.
     days = [-25508, -1, 0, 11016, None]
     values = days if is_date else [None if d is None else (d + 1) * 86400000000 - 1 for d in days]
@@ -170,10 +170,12 @@ def test_calendar_truncation_and_extraction(dtype):
             assert result[1].type == dtype
             if unit in ("hour", "minute", "second"):
                 assert result[0].type == pa.int32()
+            elif unit in ("quarter", "week"):
+                assert result[0].type == pa.int64()
             for row, (part, start) in zip(result.to_pylist(), expected, strict=True):
                 assert row["part"] == part
                 assert row["start"] == (start.date() if is_date and isinstance(start, datetime) else start)
-        for unit in ["week", "minute" if is_date else ""]:
+        for unit in ["millennium", "minute" if is_date else ""]:
             with pytest.raises(ValueError):
                 q.select(t.date_trunc(unit))
         if is_date:

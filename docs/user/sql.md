@@ -194,6 +194,12 @@ yet. An unsupported form raises `NotImplementedError` or `ValueError`.
   again repeats it (querying a `VIEW` or calling `sql()` again captures a fresh
   instant). Unquoted `current_date` and `current_timestamp` resolve to a column
   or alias of that name when one is in scope, matching DuckDB.
+- `extract(...)`, `date_part(...)`, and the scalar functions `dayofweek`,
+  `isodow`, `dayofyear`, `week` (ISO 8601), `quarter`, and `epoch` work on
+  dates and timestamps (`epoch` also works on `TIME`). `date_trunc` supports
+  `'week'` (Monday) and `'quarter'` in addition to `'year'`, `'month'`, `'day'`,
+  `'hour'`, `'minute'`, and `'second'`; on a `DATE` input it returns a `DATE`
+  (DuckDB returns a `TIMESTAMP`).
 
 Not supported yet: unquoted columns or aliases named `current_date` or
 `current_timestamp` in ambiguous joins, compound `ORDER BY` expressions, or

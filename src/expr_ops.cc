@@ -204,6 +204,18 @@ int64_t TicksPerDay(const Type& type) {
   return type == Type::Date64() ? day_us / 1000 : 1;
 }
 
+int64_t DayOfYearOf(int64_t year, int64_t month, int64_t day) {
+  constexpr int starts[]{0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+  const bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+  return starts[month - 1] + (leap && month > 2) + day;
+}
+
+int64_t IsoDayOfWeekOf(int64_t days) {
+  int64_t rem = (days + 3) % 7;
+  if (rem < 0) rem += 7;
+  return rem + 1;
+}
+
 bool TruncateDate(int64_t value, Type type, DateUnit unit, int64_t& output) {
   if (unit >= DateUnit::Hour) {
     const int64_t second = TicksPerSecond(type.unit());
@@ -212,13 +224,16 @@ bool TruncateDate(int64_t value, Type type, DateUnit unit, int64_t& output) {
   }
   const int64_t ticks_per_day = TicksPerDay(type);
   auto days = FloorQuotient(value, ticks_per_day);
-  if (unit != DateUnit::Day) {
+  if (unit == DateUnit::Week) {
+    days -= IsoDayOfWeekOf(days) - 1;
+  } else if (unit != DateUnit::Day) {
     const auto [year, month, day] = GregorianDate(days);
     days -= day - 1;
     if (unit == DateUnit::Year) {
-      constexpr int starts[]{0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
-      const bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-      days -= starts[month - 1] + (leap && month > 2);
+      days -= DayOfYearOf(year, month, 1) - 1;
+    } else if (unit == DateUnit::Quarter) {
+      const int64_t q_month = ((month - 1) / 3) * 3 + 1;
+      days -= DayOfYearOf(year, month, 1) - DayOfYearOf(year, q_month, 1);
     }
   }
   if (ticks_per_day != 1) return !__builtin_mul_overflow(days, ticks_per_day, &output);
@@ -564,6 +579,35 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         case Op::DateTrunc:
           failed = !TruncateDate(ReadLane(left, row), expr.type, static_cast<DateUnit>(expr.value), out.values[row]);
           break;
+        case Op::DayOfWeek: case Op::IsoDayOfWeek: case Op::DayOfYear: case Op::Week: case Op::Quarter: {
+          const int64_t days = FloorQuotient(static_cast<int64_t>(ReadLane(left, row)), TicksPerDay(expr.left->type));
+          if (expr.op == Op::DayOfWeek) {
+            int64_t dow = (days + 4) % 7;
+            if (dow < 0) dow += 7;
+            out.values[row] = dow;
+          } else if (expr.op == Op::IsoDayOfWeek) {
+            out.values[row] = IsoDayOfWeekOf(days);
+          } else if (expr.op == Op::Week) {
+            const int64_t thu_days = days + (4 - IsoDayOfWeekOf(days));
+            const auto thu = GregorianDate(thu_days);
+            out.values[row] = (DayOfYearOf(thu.year, thu.month, thu.day) - 1) / 7 + 1;
+          } else {
+            const auto date = GregorianDate(days);
+            out.values[row] = expr.op == Op::DayOfYear ? DayOfYearOf(date.year, date.month, date.day)
+                                                       : (date.month - 1) / 3 + 1;
+          }
+          break;
+        }
+        case Op::Epoch: {
+          const int64_t raw = static_cast<int64_t>(ReadLane(left, row));
+          const Type src = expr.left->type;
+          double seconds = 0.0;
+          if (src == Type::Date32) seconds = static_cast<double>(raw) * 86400.0;
+          else if (src == Type::Date64()) seconds = static_cast<double>(raw) / 1000.0;
+          else seconds = static_cast<double>(raw) / static_cast<double>(TicksPerSecond(src.unit()));
+          out.values[row] = std::bit_cast<int64_t>(seconds);
+          break;
+        }
         case Op::Abs: case Op::Floor: case Op::Ceil: case Op::Round: case Op::Trunc: {
           const auto value = ReadLane(left, row);
           if (decimal) failed = !DecimalMath(expr, value, out.decimals[row]);

@@ -69,6 +69,12 @@ class QUIXOTE_EXPORT Expr {
   Expr Minute() const;
   Expr Second() const;
   Expr DateTrunc(std::string unit) const;
+  Expr DayOfWeek() const;
+  Expr IsoDayOfWeek() const;
+  Expr DayOfYear() const;
+  Expr Week() const;
+  Expr Quarter() const;
+  Expr Epoch() const;
   Expr Month() const;
   Expr Day() const;
   Expr DateAddDays(Expr days) const;
