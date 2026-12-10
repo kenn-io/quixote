@@ -1735,12 +1735,39 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     }
   }
 
-  // 5. Decorrelate scalar subqueries in SELECT items (and ORDER BY).
+  // 5. Decorrelate scalar and mark subqueries in SELECT items (and ORDER BY).
+  // Materialize window functions used inside IN probes before mark lowering binds them.
+  auto materialize_probe_windows = [&](auto& self, ExprAst& ast, bool in_probe) -> void {
+    if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) return;
+    if (ast.kind == ExprKind::InSubquery) {
+      if (!ast.args.empty()) self(self, ast.args[0], true);
+      return;
+    }
+    if (in_probe && ast.kind == ExprKind::Call && ast.window) {
+      std::vector<WindowBinding> probe_wins;
+      (void)BindExpr(st, ast, rel.columns, nullptr, &probe_wins);
+      ApplyWindowStages(st, rel, probe_wins);
+      if (!probe_wins.empty()) {
+        ExprAst col;
+        col.kind = ExprKind::Column;
+        col.pos = ast.pos;
+        col.text = probe_wins.back().physical;
+        col.physical = probe_wins.back().physical;
+        ast = std::move(col);
+      }
+      return;
+    }
+    for (auto& a : ast.args) self(self, a, in_probe);
+  };
   for (auto& it : items) {
+    if (ContainsSubquery(it.expr)) materialize_probe_windows(materialize_probe_windows, it.expr, false);
     it.expr = DecorrelateScalarSubqueries(st, rel, it.expr);
   }
   for (auto& o : eff_order_by) {
-    if (ContainsSubquery(o.expr)) o.expr = DecorrelateScalarSubqueries(st, rel, o.expr);
+    if (ContainsSubquery(o.expr)) {
+      materialize_probe_windows(materialize_probe_windows, o.expr, false);
+      o.expr = DecorrelateScalarSubqueries(st, rel, o.expr);
+    }
   }
 
   // 6. Bind SELECT expressions (collecting any window functions first).

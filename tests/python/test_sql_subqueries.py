@@ -126,6 +126,11 @@ def test_subquery_marks_in_expressions_match_duckdb():
         "rep IN (SELECT rep FROM reps ORDER BY rep LIMIT 1) AS l FROM sales ORDER BY id",
         "SELECT s1.id FROM sales s1 JOIN sales s2 ON s1.id = s2.id "
         "WHERE s1.qty > 15 OR s1.rep IN (SELECT r.rep FROM reps r WHERE r.team = s2.team) ORDER BY s1.id",
+        # Window functions inside IN probes in SELECT and ORDER BY (uncorrelated and correlated).
+        "SELECT row_number() OVER (ORDER BY x) IN (SELECT 1) AS r FROM (VALUES (1), (2)) t(x)",
+        "SELECT id, (row_number() OVER (ORDER BY id) * 25) IN (SELECT r.quota FROM reps r WHERE r.team = s.team) AS r "
+        "FROM sales s ORDER BY id",
+        "SELECT id FROM sales ORDER BY (row_number() OVER (ORDER BY id) IN (SELECT 1)) DESC, id",
     ]
 
     with make_runtime(cpu_threads=2, io_threads=1) as rt, qe.Session(rt) as s, duckdb.connect() as db:
@@ -141,6 +146,11 @@ def test_subquery_marks_in_expressions_match_duckdb():
         # Ungrouped column in an IN subquery probe inside HAVING is still rejected.
         with pytest.raises(ValueError, match="GROUP BY"):
             s.sql("SELECT team FROM sales GROUP BY team HAVING count(*) > 2 OR rep IN (SELECT rep FROM reps)").collect()
+        # Window functions inside WHERE and GROUP BY IN probes remain rejected.
+        with pytest.raises(ValueError, match="window function"):
+            s.sql("SELECT id FROM sales WHERE row_number() OVER (ORDER BY id) IN (SELECT 1)").collect()
+        with pytest.raises(ValueError, match="window function"):
+            s.sql("SELECT count(*) FROM sales GROUP BY row_number() OVER (ORDER BY id) IN (SELECT 1)").collect()
         # Scalar subqueries inside OR/NOT/CASE remain rejected.
         with pytest.raises(NotImplementedError, match="scalar subquery inside OR/NOT/CASE"):
             s.sql("SELECT id FROM sales WHERE qty > 15 OR (SELECT count(*) FROM reps) > 0").collect()
