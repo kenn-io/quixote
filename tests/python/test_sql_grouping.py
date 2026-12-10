@@ -153,13 +153,18 @@ def test_bool_and_bool_or_matches_duckdb():
         "SELECT k, bool_and(b) AS ba FROM t GROUP BY k HAVING bool_or(b) ORDER BY k NULLS LAST",
         "SELECT k, count(DISTINCT x) AS nx, bool_and(b) AS ba, bool_or(b) AS bo "
         "FROM t GROUP BY k ORDER BY k NULLS LAST",
-        # Correlated scalar subquery (including absent outer key k=99 and all-null group k=3)
+        # Correlated scalar subquery (including absent outer key k=99, all-null group k=3, and strict comparison)
         "SELECT o.k, (SELECT bool_and(t.b) FROM t WHERE t.k = o.k) AS ba, "
         "(SELECT bool_or(t.b) FROM t WHERE t.k = o.k) AS bo FROM o ORDER BY o.k",
-        # Window form
+        "SELECT o.k FROM o WHERE true = (SELECT bool_or(t.b) FROM t WHERE t.k = o.k) ORDER BY o.k",
+        # Window form (partitioned, ordered with unique keys, ordered with tied keys, NULL/literal coercion)
         "SELECT k, x, bool_and(b) OVER (PARTITION BY k) AS ba, bool_or(b) OVER (PARTITION BY k) AS bo "
         "FROM t ORDER BY k NULLS LAST, x, b NULLS LAST",
         "SELECT k, b, bool_and(b) OVER (ORDER BY k, x) AS ba, bool_or(b) OVER (ORDER BY k, x) AS bo "
+        "FROM ord ORDER BY k, x",
+        "SELECT k, x, bool_and(b) OVER (ORDER BY k) AS ba, bool_or(b) OVER (ORDER BY k) AS bo "
+        "FROM ord ORDER BY k, x",
+        "SELECT k, bool_and(NULL) OVER () AS ba, bool_or('false') OVER () AS bo, bool_and('true') OVER () AS bt "
         "FROM ord ORDER BY k, x",
     ]
     with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
@@ -171,7 +176,7 @@ def test_bool_and_bool_or_matches_duckdb():
             want = db.sql(sql).to_arrow_table()
             assert got.schema.types == want.schema.types, sql
             assert got.to_pylist() == want.to_pylist(), sql
-        # Non-boolean inputs fail cleanly.
+        # Non-boolean inputs fail with TypeError; wrong arity fails with ValueError.
         for bad in [
             "SELECT bool_and(1)",
             "SELECT bool_or(1)",
@@ -179,7 +184,8 @@ def test_bool_and_bool_or_matches_duckdb():
             "SELECT bool_or(s) FROM t",
             "SELECT bool_and(x) OVER () FROM t",
             "SELECT bool_or(x) OVER () FROM t",
-            "SELECT bool_and(b, b) FROM t",
         ]:
-            with pytest.raises((TypeError, ValueError)):
+            with pytest.raises(TypeError, match="boolean"):
                 session.sql(bad).collect()
+        with pytest.raises(ValueError, match="1 argument"):
+            session.sql("SELECT bool_and(b, b) FROM t").collect()
