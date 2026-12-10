@@ -1466,6 +1466,17 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
 
 namespace {
 
+Expr FoldBalanced(std::vector<Expr> terms, bool is_and) {
+  auto build = [&](auto& self, size_t lo, size_t hi) -> Expr {
+    if (lo + 1 == hi) return std::move(terms[lo]);
+    const size_t mid = lo + (hi - lo) / 2;
+    Expr l = self(self, lo, mid);
+    Expr r = self(self, mid, hi);
+    return is_and ? std::move(l).And(std::move(r)) : std::move(l).Or(std::move(r));
+  };
+  return build(build, 0, terms.size());
+}
+
 BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
                       GroupEnv* group_env, std::vector<WindowBinding>* windows,
                       std::optional<Type> expected_type) {
@@ -1643,14 +1654,15 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           Fail(ast.pos, "tuple comparison requires tuples of equal length");
         }
         const size_t arity = ast.args[0].args.size();
-        Expr eq_all = Lit(true);
+        std::vector<Expr> eq_terms;
+        eq_terms.reserve(arity);
         for (size_t j = 0; j < arity; ++j) {
           auto lj = BindExpr(st, ast.args[0].args[j], cols, group_env, windows);
           auto rj = BindExpr(st, ast.args[1].args[j], cols, group_env, windows);
           auto [lu, ru] = UnifyForCompare(st, std::move(lj), std::move(rj), ast.pos);
-          Expr eq_j = lu.expr.Equal(ru.expr);
-          eq_all = (j == 0) ? std::move(eq_j) : eq_all.And(std::move(eq_j));
+          eq_terms.push_back(lu.expr.Equal(ru.expr));
         }
+        Expr eq_all = FoldBalanced(std::move(eq_terms), /*is_and=*/true);
         if (op == "!=") eq_all = eq_all.Not();
         return {std::move(eq_all), Type::Boolean, false, nullptr};
       }
@@ -1964,14 +1976,17 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           }
           (void)UnifyComparisonList(st, probes[j], col_items[j], ast.pos);
         }
-        Expr any_match = Lit(false);
+        std::vector<Expr> item_terms;
+        item_terms.reserve(n_items);
         for (size_t i = 0; i < n_items; ++i) {
-          Expr row_eq = probes[0].expr.Equal(col_items[0][i].expr);
-          for (size_t j = 1; j < arity; ++j) {
-            row_eq = row_eq.And(probes[j].expr.Equal(col_items[j][i].expr));
+          std::vector<Expr> row_terms;
+          row_terms.reserve(arity);
+          for (size_t j = 0; j < arity; ++j) {
+            row_terms.push_back(probes[j].expr.Equal(col_items[j][i].expr));
           }
-          any_match = (i == 0) ? std::move(row_eq) : any_match.Or(std::move(row_eq));
+          item_terms.push_back(FoldBalanced(std::move(row_terms), /*is_and=*/true));
         }
+        Expr any_match = FoldBalanced(std::move(item_terms), /*is_and=*/false);
         if (ast.flag) any_match = any_match.Not();
         return {std::move(any_match), Type::Boolean, false, nullptr};
       }
@@ -3443,18 +3458,20 @@ ExprAst DecorrelateTupleInMark(PlannerState& st, Relation& rel, const ExprAst& i
     auto inner_k = AppendProjectedCols(st, inner, std::move(inner_exprs));
 
     // Step 1: exact non-null tuple match via hash join on all k columns.
-    Expr inner_all_not_null = Col(inner_k[0]).IsNotNull();
-    Expr inner_any_null = Col(inner_k[0]).IsNull();
-    Expr outer_any_null = Col(outer_k[0]).IsNull();
-    std::vector<Expr> ik_cols;
+    std::vector<Expr> inner_nn_terms, inner_null_terms, outer_null_terms, ik_cols;
+    inner_nn_terms.reserve(arity);
+    inner_null_terms.reserve(arity);
+    outer_null_terms.reserve(arity);
     ik_cols.reserve(arity + 2);
-    ik_cols.push_back(Col(inner_k[0]));
-    for (size_t j = 1; j < arity; ++j) {
-      inner_all_not_null = inner_all_not_null.And(Col(inner_k[j]).IsNotNull());
-      inner_any_null = inner_any_null.Or(Col(inner_k[j]).IsNull());
-      outer_any_null = outer_any_null.Or(Col(outer_k[j]).IsNull());
+    for (size_t j = 0; j < arity; ++j) {
+      inner_nn_terms.push_back(Col(inner_k[j]).IsNotNull());
+      inner_null_terms.push_back(Col(inner_k[j]).IsNull());
+      outer_null_terms.push_back(Col(outer_k[j]).IsNull());
       ik_cols.push_back(Col(inner_k[j]));
     }
+    Expr inner_all_not_null = FoldBalanced(std::move(inner_nn_terms), /*is_and=*/true);
+    Expr inner_any_null = FoldBalanced(std::move(inner_null_terms), /*is_and=*/false);
+    Expr outer_any_null = FoldBalanced(std::move(outer_null_terms), /*is_and=*/false);
     const std::string hit_p = st.FreshCol("__thit");
     Query exact_keys = inner.query.Filter(std::move(inner_all_not_null)).Select(ik_cols).Distinct();
     {
@@ -3499,11 +3516,13 @@ ExprAst DecorrelateTupleInMark(PlannerState& st, Relation& rel, const ExprAst& i
     proj_b2.push_back(Lit(int64_t{1}).Alias(tag_p));
     Query bucketed_inner = distinct_inner.Select(std::move(proj_b1)).UnionAll(null_inner.Select(std::move(proj_b2)));
 
-    Expr nonfalse = Col(outer_k[0]).IsNull().Or(Col(inner_k[0]).IsNull()).Or(Col(outer_k[0]).Equal(Col(inner_k[0])));
-    for (size_t j = 1; j < arity; ++j) {
-      nonfalse = nonfalse.And(
+    std::vector<Expr> nf_terms;
+    nf_terms.reserve(arity);
+    for (size_t j = 0; j < arity; ++j) {
+      nf_terms.push_back(
           Col(outer_k[j]).IsNull().Or(Col(inner_k[j]).IsNull()).Or(Col(outer_k[j]).Equal(Col(inner_k[j]))));
     }
+    Expr nonfalse = FoldBalanced(std::move(nf_terms), /*is_and=*/true);
     const bool flip_nm = !st.inferred_params &&
                          EstimateCardinality(rel.query) < EstimateCardinality(bucketed_inner);
     rel.query = flip_nm
@@ -3632,14 +3651,19 @@ ExprAst DecorrelateTupleInMark(PlannerState& st, Relation& rel, const ExprAst& i
       ? inner.query.Join(rel.query, inner_corr_names, outer_corr_names, JoinType::Right, residual)
       : rel.query.Join(inner.query, outer_corr_names, inner_corr_names, JoinType::Left, residual);
 
-  Expr pair_exact = Col(tag_p).IsNotNull();
-  Expr pair_nonfalse = Col(tag_p).IsNotNull();
+  std::vector<Expr> exact_terms, nf_terms;
+  exact_terms.reserve(arity + 1);
+  nf_terms.reserve(arity + 1);
+  exact_terms.push_back(Col(tag_p).IsNotNull());
+  nf_terms.push_back(Col(tag_p).IsNotNull());
   for (size_t j = 0; j < arity; ++j) {
-    pair_exact = pair_exact.And(Col(outer_probe_names[j]).Equal(Col(inner_val_names[j])));
-    pair_nonfalse = pair_nonfalse.And(
+    exact_terms.push_back(Col(outer_probe_names[j]).Equal(Col(inner_val_names[j])));
+    nf_terms.push_back(
         Col(outer_probe_names[j]).IsNull().Or(Col(inner_val_names[j]).IsNull())
             .Or(Col(outer_probe_names[j]).Equal(Col(inner_val_names[j]))));
   }
+  Expr pair_exact = FoldBalanced(std::move(exact_terms), /*is_and=*/true);
+  Expr pair_nonfalse = FoldBalanced(std::move(nf_terms), /*is_and=*/true);
   std::vector<Expr> aggs;
   aggs.reserve(rel.columns.size() + 2);
   for (const auto& c : rel.columns) aggs.push_back(Col(c.physical).AnyValue().Alias(c.physical));

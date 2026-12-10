@@ -767,3 +767,41 @@ def test_tuple_in_subqueries_and_lists_match_duckdb():
         three_tup = s.sql(three_tup_sql)
         assert three_tup.explain().count("join (") == 3
         assert pa.table(three_tup.collect()).to_pylist() == db.sql(three_tup_ref).to_arrow_table().to_pylist()
+
+        # Large flat tuple IN list (balanced OR tree prevents stack overflow) and wide tuple (balanced AND tree).
+        long_items = ", ".join(f"({i}, {i * 10})" for i in range(100000, 110000)) + ", (2, 20), (3, NULL)"
+        long_t = pa.table({
+            "id": pa.array([1, 2, 3, 4], pa.int64()),
+            "a": pa.array([1, 2, 3, 4], pa.int64()),
+            "b": pa.array([10, 20, 99, 40], pa.int64()),
+        })
+        s.register("long_t", long_t)
+        long_res = pa.table(s.sql(
+            f"SELECT id, (a, b) IN ({long_items}) AS m, (a, b) NOT IN ({long_items}) AS nm FROM long_t ORDER BY id"
+        ).collect()).to_pylist()
+        assert long_res == [
+            {"id": 1, "m": False, "nm": True},
+            {"id": 2, "m": True, "nm": False},
+            {"id": 3, "m": None, "nm": None},
+            {"id": 4, "m": False, "nm": True},
+        ]
+
+        width = 64
+        wide_cols = [f"c{j}" for j in range(width)]
+        wide_t = pa.table({
+            "id": pa.array([1, 2, 3], pa.int64()),
+            **{f"c{j}": pa.array([j, j + 1, None if j == width - 1 else j], pa.int64()) for j in range(width)},
+        })
+        s.register("wide_t", wide_t)
+        col_tuple = "(" + ", ".join(wide_cols) + ")"
+        match_lit = "(" + ", ".join(str(j) for j in range(width)) + ")"
+        miss_lit = "(" + ", ".join(str(j + 100) for j in range(width)) + ")"
+        wide_res = pa.table(s.sql(
+            f"SELECT id, {col_tuple} IN ({miss_lit}, {match_lit}) AS in_list, "
+            f"{col_tuple} = {match_lit} AS eq_lit FROM wide_t ORDER BY id"
+        ).collect()).to_pylist()
+        assert wide_res == [
+            {"id": 1, "in_list": True, "eq_lit": True},
+            {"id": 2, "in_list": False, "eq_lit": False},
+            {"id": 3, "in_list": None, "eq_lit": None},
+        ]
