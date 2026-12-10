@@ -428,7 +428,9 @@ def test_string_slice_pad_repeat_reverse_expr():
             s.rpad(4).alias("rp_def"),
             s.repeat(2).alias("rep"),
             s.reverse().alias("rev"),
-            s.upper().lpad(3, "x").alias("trunc_owned"),
+            # Sibling upper(pad) reuses upper(s)'s scratch slot after lpad finishes,
+            # verifying lpad's truncation branch copies into BuiltText instead of borrowing.
+            s.upper().lpad(3, "x").concat(pad.upper()).alias("trunc_owned"),
         ).collect()).to_pydict()
         assert res["l"] == ["hel", "café", "", None, "日本"]
         assert res["r"] == ["llo", "afé🎉", "", None, "本語"]
@@ -438,7 +440,7 @@ def test_string_slice_pad_repeat_reverse_expr():
         assert res["rp_def"] == ["hell", "café", "    ", None, "日本語 "]
         assert res["rep"] == ["hellohello", "café🎉café🎉", "", None, "日本語日本語"]
         assert res["rev"] == ["olleh", "🎉éfac", "", None, "語本日"]
-        assert res["trunc_owned"] == ["HEL", "CAF", "xxx", None, "日本語"]
+        assert res["trunc_owned"] == ["HELXY", "CAF🎉A", "xxxZ", None, "日本語0"]
         with pytest.raises(ValueError, match="padding"):
             session.from_arrow(table).select(s.lpad(6, "")).collect()
 
@@ -462,6 +464,17 @@ def test_string_slice_pad_repeat_reverse_expr():
             "rep": ["café🎉café🎉", None],
             "rev": ["🎉éfac", None],
         }
+        # Widening to LargeUtf8 through the pad argument alone.
+        mixed = pa.table({
+            "s": pa.array(["hi", None], pa.string()),
+            "big_pad": pa.array(["0", "x"], pa.large_string()),
+        })
+        mout = pa.table(session.from_arrow(mixed).select(
+            qe.col("s").lpad(4, qe.col("big_pad")).alias("lp"),
+            qe.col("s").rpad(4, qe.col("big_pad")).alias("rp"),
+        ).collect())
+        assert mout.schema.types == [pa.large_string(), pa.large_string()]
+        assert mout.to_pydict() == {"lp": ["00hi", None], "rp": ["hi00", None]}
 
 
 @pytest.mark.parametrize("contexts", [1, 4])

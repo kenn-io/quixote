@@ -140,9 +140,10 @@ code points of `pad` to `length` code points, truncate to the first `length`
 code points when the string is already long enough, return `""` for nonpositive
 lengths, and raise an error if padding is needed with an empty `pad`.
 `repeat(n)` repeats the string `n` times and returns `""` for nonpositive `n`.
-`reverse()` reverses Unicode code points. These functions preserve nulls and
-`Utf8`/`LargeUtf8` offset width (`lpad` and `rpad` widen to `LargeUtf8` if
-either string operand is `LargeUtf8`).
+`reverse()` reverses Unicode code points (matching PostgreSQL; unlike DuckDB, it
+does not group combining marks or multi-code-point emoji into grapheme clusters).
+These functions preserve nulls and `Utf8`/`LargeUtf8` offset width (`lpad` and
+`rpad` widen to `LargeUtf8` if either string operand is `LargeUtf8`).
 
 `regexp_like(pattern)` searches anywhere in a string. `regexp_extract(pattern, group=0)`
 returns the first match. Group 0 selects the whole match and groups 1 through 9

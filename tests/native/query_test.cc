@@ -2343,6 +2343,14 @@ int main() {
       check_str(LitUtf8("é🎉").Repeat(Lit(int64_t{2})), "é🎉é🎉");
       check_str(LitUtf8("é🎉").Repeat(Lit(int64_t{-1})), "");
       check_str(sliced.Reverse(), "🎉éfac");
+      auto expect_invalid = [&](Expr expr) {
+        bool threw = false;
+        try { (void)q.Select({expr}).Collect(); } catch (const EngineError& e) { threw = e.code() == ErrorCode::Invalid; }
+        CHECK(threw);
+      };
+      expect_invalid(LitUtf8("hi").LPad(Lit(int64_t{5}), LitUtf8("")));
+      expect_invalid(LitUtf8("hi").RPad(Lit(int64_t{5}), LitUtf8("")));
+      expect_invalid(LitUtf8("ab").Repeat(Lit(INT64_MAX)));
     }
     FixedWidthIntegers();
     DecimalFloat32Limits();

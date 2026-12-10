@@ -802,6 +802,25 @@ def test_string_slice_pad_repeat_reverse_matches_duckdb():
         assert rows(session, "SELECT CASE WHEN FALSE THEN lpad('hi', 5, '') ELSE 'ok' END AS a, "
                              "CASE WHEN FALSE THEN repeat('a', 9223372036854775807) ELSE 'ok' END AS b") == [
             {"a": "ok", "b": "ok"}]
+        # Error propagation and NULL masking on the 3rd (pad) operand.
+        assert rows(session, "SELECT lpad(NULL::VARCHAR, 5, repeat('ab', 9223372036854775807)) AS a, "
+                             "lpad('a', NULL::BIGINT, repeat('ab', 9223372036854775807)) AS b") == [
+            {"a": None, "b": None}]
+        with pytest.raises(ValueError):
+            session.sql("SELECT lpad('a', 5, repeat('ab', 9223372036854775807))").collect()
+        # Sibling expression reuses upper(s)'s scratch slot after lpad truncates.
+        assert rows(session, "SELECT lpad(upper(s), 3, 'x') || upper(p) AS r FROM t WHERE s = 'hello'") == [
+            {"r": "HELXY"}]
+        # LargeUtf8 widening through pad alone in SQL.
+        session.register("lp_wide", pa.table({
+            "s": pa.array(["hi", None], pa.string()),
+            "bp": pa.array(["0", "x"], pa.large_string()),
+        }))
+        wide_out = pa.table(session.sql("SELECT lpad(s, 4, bp) AS lp, rpad(s, 4, bp) AS rp FROM lp_wide").collect())
+        assert wide_out.schema.types == [pa.large_string(), pa.large_string()]
+        assert wide_out.to_pydict() == {"lp": ["00hi", None], "rp": ["hi00", None]}
+        # reverse() reverses Unicode code points (PostgreSQL convention, not grapheme clusters).
+        assert rows(session, "SELECT reverse('e\u0301x') AS r") == [{"r": "x\u0301e"}]
         for bad in [
             "SELECT lpad('hi', 5, '')",
             "SELECT rpad('hi', 5, '')",

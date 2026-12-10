@@ -168,6 +168,8 @@ uses:
 - `concat(...)` skips nulls; `a || b` returns null when either side is null.
 - `date - date` returns the number of days as `int64`. `date + n` and
   `date - n` return the date `n` days away, for any integer `n`.
+- `reverse(s)` reverses Unicode code points as in PostgreSQL rather than
+  grapheme clusters as in DuckDB.
 
 These forms are not supported yet: `WITH RECURSIVE`, `NATURAL JOIN`, outer joins
 without an equality condition, custom window frames, window functions over
