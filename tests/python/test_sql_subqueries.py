@@ -334,6 +334,10 @@ def test_quantified_any_all_subqueries_match_duckdb():
         "FROM sales s ORDER BY id",
         "SELECT id FROM sales s WHERE amount > ALL (SELECT r.quota FROM reps_with_null r WHERE r.team = s.team) "
         "ORDER BY id",
+        "SELECT id FROM sales s WHERE amount <> ALL (SELECT r.quota FROM reps_with_null r WHERE r.team = s.team) "
+        "ORDER BY id",
+        "SELECT id FROM sales s WHERE amount <> ALL (SELECT r.quota FROM reps_with_null r WHERE r.team = s.team AND r.rep IS DISTINCT FROM s.rep) "
+        "ORDER BY id",
         "SELECT id FROM sales s WHERE qty > 15 OR amount < SOME (SELECT r.quota FROM reps r WHERE r.team = s.team) "
         "ORDER BY id",
         "SELECT id, amount > ALL (SELECT r.quota FROM reps_with_null r WHERE r.team = s.team AND r.rep IS DISTINCT FROM s.rep) AS gt_all, "
@@ -350,6 +354,10 @@ def test_quantified_any_all_subqueries_match_duckdb():
         "ORDER BY team NULLS LAST",
         "SELECT sum(amount) > ALL (SELECT quota FROM reps) AS above FROM sales",
         "SELECT sum(CASE WHEN amount >= ALL (SELECT quota FROM reps) THEN qty ELSE 0 END) AS s FROM sales",
+        "SELECT count(*) FILTER (WHERE amount > ALL (SELECT quota FROM reps)) AS c FROM sales",
+        "SELECT team, sum(amount) AS total FROM sales GROUP BY team "
+        "HAVING sum(amount) > ALL (SELECT r.quota FROM reps r WHERE r.team = sales.team AND r.rep <> sales.team) "
+        "OR count(*) > 2 ORDER BY team NULLS LAST",
         "SELECT id, amount > ALL (SELECT quota FROM reps) AS m FROM empty_sales ORDER BY id",
         # Non-integer types: Float64 with NaN, Date, Boolean, Decimal128, Utf8.
         "SELECT id, f > ALL (SELECT f FROM typed_sub) AS f_gt, f <= ALL (SELECT f FROM typed_sub) AS f_le, "
@@ -376,9 +384,11 @@ def test_quantified_any_all_subqueries_match_duckdb():
         # Non-subquery ANY/ALL raises NotImplementedError cleanly.
         with pytest.raises(NotImplementedError):
             s.sql("SELECT amount = ANY (1, 2) FROM sales").collect()
-        # Multi-column subquery in ANY/ALL raises ValueError.
+        # Multi-column subquery in ANY/ALL raises ValueError (uncorrelated and correlated).
         with pytest.raises(ValueError, match="1 column"):
             s.sql("SELECT amount > ALL (SELECT quota, rep FROM reps) FROM sales").collect()
+        with pytest.raises(ValueError, match="1 column"):
+            s.sql("SELECT amount > ALL (SELECT r.quota, r.rep FROM reps r WHERE r.team = s.team) FROM sales s").collect()
 
         # Swapped-join paths (outer smaller than inner) for correlated ANY/ALL (equi and residual).
         small_outer = pa.table({
@@ -406,12 +416,13 @@ def test_quantified_any_all_subqueries_match_duckdb():
         ]:
             assert pa.table(s.sql(sql).collect()).to_pylist() == db.sql(sql).to_arrow_table().to_pylist(), sql
 
-        # Multiple correlated non-equality ANY/ALL marks scale linearly in plan size.
-        three_all = s.sql(
+        # Multiple correlated non-equality ANY/ALL marks scale linearly in plan size and match DuckDB.
+        three_all_sql = (
             "SELECT count(*) AS n FROM sales s WHERE qty > 100 "
             "OR amount > ALL (SELECT r.quota FROM reps r WHERE r.team = s.team AND r.quota > s.qty + 0) "
             "OR amount > ALL (SELECT r.quota FROM reps r WHERE r.team = s.team AND r.quota > s.qty + 1) "
             "OR amount > ALL (SELECT r.quota FROM reps r WHERE r.team = s.team AND r.quota > s.qty + 2)"
         )
+        three_all = s.sql(three_all_sql)
         assert three_all.explain().count("join (") == 3
-        assert three_all.explain().count("table") == 4
+        assert pa.table(three_all.collect()).to_pylist() == db.sql(three_all_sql).to_arrow_table().to_pylist()

@@ -3851,8 +3851,11 @@ ExprAst DecorrelateQuantifiedMark(PlannerState& st, Relation& rel, const ExprAst
   }
 
   const SelectAst sel = AnnotateSelect(std::get<SelectAst>(sub.body), inner_from->columns, rel.columns);
-  if (!sel.group_by.empty() || sel.having || sel.items.size() != 1 || sel.items[0].expr.kind == ExprKind::Star) {
-    Fail(q_ast.pos, "correlated ANY/ALL subquery must select 1 column without GROUP BY/HAVING",
+  if (sel.items.size() != 1 || sel.items[0].expr.kind == ExprKind::Star) {
+    Fail(q_ast.pos, "ANY/ALL subquery must return exactly 1 column");
+  }
+  if (!sel.group_by.empty() || sel.having) {
+    Fail(q_ast.pos, "correlated ANY/ALL subquery with GROUP BY/HAVING is not supported",
          ErrorCode::NotImplemented);
   }
   Relation inner = std::move(*inner_from);
