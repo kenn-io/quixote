@@ -299,7 +299,8 @@ using TableResolver = std::function<std::optional<Query>(std::string_view)>;
 Query PlanStatement(const Session& session, const StatementAst& stmt,
                     const std::map<std::string, Query>& tables,
                     const std::vector<BoundParam>& params = {},
-                    const TableResolver& resolver = {});
+                    const TableResolver& resolver = {},
+                    std::optional<int64_t> statement_time_us = std::nullopt);
 
 SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
                                     const std::map<std::string, Query>& tables,

@@ -2847,15 +2847,21 @@ void CurrentDateAndTimestampTests() {
   auto rt = Runtime::Make({2, 1, 16ULL << 20});
   Session s(rt, 4ULL << 20);
   auto r = s.Sql("SELECT current_date, today(), current_timestamp, now(),"
-                 " current_date = today(), current_timestamp = now()").Collect();
+                 " current_date = today(), current_timestamp = now(),"
+                 " (now() + INTERVAL '1' HOUR) - INTERVAL '1' HOUR = current_timestamp").Collect();
   CHECK(r.schema().fields[0].type == Type::Date32);
   CHECK(r.schema().fields[1].type == Type::Date32);
   CHECK(r.schema().fields[2].type == Type::TimestampUtc());
   CHECK(r.schema().fields[3].type == Type::TimestampUtc());
   CHECK(BoolValues(r, 4) == (std::vector<std::optional<bool>>{true}));
   CHECK(BoolValues(r, 5) == (std::vector<std::optional<bool>>{true}));
+  CHECK(BoolValues(r, 6) == (std::vector<std::optional<bool>>{true}));
+  // Column named current_date takes precedence over the niladic function.
+  s.RegisterTable("sh", IntTable("current_date", {42}));
+  CHECK(IntValues(s.Sql("SELECT current_date + 1 FROM sh").Collect(), 0) == (std::vector<std::optional<int64_t>>{43}));
   ExpectThrows([&] { (void)s.Sql("SELECT now(1)"); }, ErrorCode::Invalid, "takes no arguments");
   ExpectThrows([&] { (void)s.Sql("SELECT today(1)"); }, ErrorCode::Invalid, "takes no arguments");
+  ExpectThrows([&] { (void)s.Sql("SELECT current_timestamp()"); }, ErrorCode::NotImplemented, "unknown SQL function");
 }
 
 }  // namespace

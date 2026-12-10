@@ -1068,9 +1068,11 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
         Fail(ADBC_STATUS_NOT_IMPLEMENTED, "a script cannot return a result set for several rows of bound parameters");
       std::vector<Query> parts;
       parts.reserve(param_rows.size());
+      const int64_t exec_time_us = std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::system_clock::now().time_since_epoch()).count();
       for (const auto& params : param_rows) {
         if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
-        parts.push_back(sql::PlanStatement(session, statements.front(), {}, params));
+        parts.push_back(sql::PlanStatement(session, statements.front(), {}, params, {}, exec_time_us));
       }
       if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
       auto execution = StartStream(UnionAllInOrder(parts, 0, parts.size()), *st.connection, execution_op.epoch);

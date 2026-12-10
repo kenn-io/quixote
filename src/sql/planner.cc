@@ -1661,6 +1661,13 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
         return;
       }
       if (ast.kind == ExprKind::Column && ast.physical.empty()) {
+        if (ast.qualifier.empty() && !ast.flag) {
+          const auto folded = detail::FoldAscii(ast.text);
+          if ((folded == "current_date" || folded == "current_timestamp") &&
+              !ResolveColumn(pre_cols, "", ast.text, ast.pos, true)) {
+            return;
+          }
+        }
         Fail(ast.pos, "column '" + (ast.qualifier.empty() ? ast.text : ast.qualifier + "." + ast.text) +
                           "' must appear in the GROUP BY clause or be used in an aggregate function");
       }
@@ -2013,9 +2020,11 @@ TableResolver CachedResolver(const TableResolver& resolver) {
 Query PlanStatement(const Session& session, const StatementAst& stmt,
                     const std::map<std::string, Query>& tables,
                     const std::vector<BoundParam>& params,
-                    const TableResolver& resolver) {
+                    const TableResolver& resolver,
+                    std::optional<int64_t> statement_time_us) {
   const auto cached = CachedResolver(resolver);
   PlannerState st{session, tables, params};
+  if (statement_time_us) st.statement_time_us = *statement_time_us;
   st.table_resolver = cached ? &cached : nullptr;
   if (const auto* q = std::get_if<QueryAst>(&stmt.body)) {
     return PlanQuery(st, *q).query;

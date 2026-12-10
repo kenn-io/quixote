@@ -412,16 +412,20 @@ def test_current_date_and_timestamp():
         ).collect()).to_pylist()[0]
         assert sub_eq == {"sq_eq": True, "u_cnt": 1}
 
-        # Works with intervals, arithmetic, aggregates, and empty input.
+        # Works with intervals (including month/year folding), arithmetic, aggregates, and empty input.
         arith = pa.table(session.sql(
-            "SELECT (current_date + INTERVAL '1' DAY) - current_date AS d_delta,"
+            "SELECT (current_date + INTERVAL '1' MONTH) AS next_m,"
+            " (INTERVAL '1' YEAR + today()) AS next_y,"
             " (current_date + 7) - today() AS int_delta,"
-            " (now() + INTERVAL '1' HOUR) > current_timestamp AS ts_gt,"
+            " (now() + INTERVAL '1' HOUR) - INTERVAL '1' HOUR = current_timestamp AS ts_rt,"
             " count(*) AS cnt, current_date AS cd, now() AS nw FROM nums"
         ).collect()).to_pylist()[0]
-        assert arith["d_delta"] == 1
+        expected_m = db.sql(f"SELECT CAST(DATE '{arith['cd']}' + INTERVAL '1' MONTH AS DATE)").fetchall()[0][0]
+        expected_y = db.sql(f"SELECT CAST(DATE '{arith['cd']}' + INTERVAL '1' YEAR AS DATE)").fetchall()[0][0]
+        assert arith["next_m"] == expected_m
+        assert arith["next_y"] == expected_y
         assert arith["int_delta"] == 7
-        assert arith["ts_gt"] is True
+        assert arith["ts_rt"] is True
         assert arith["cnt"] == 6
 
         session.register("empty_nums", pa.table({"k": pa.array([], pa.int32())}))
@@ -429,25 +433,52 @@ def test_current_date_and_timestamp():
         assert empty_out.num_rows == 0
         assert empty_out.schema.types == [pa.date32(), pa.timestamp("us", tz="UTC")]
 
-        # Quoted and qualified identifiers named current_date / current_timestamp still resolve as columns.
-        session.register("shadow", pa.table({
-            "current_date": pa.array([42], pa.int32()),
-            "current_timestamp": pa.array([99], pa.int32()),
-        }))
-        sh = pa.table(session.sql(
-            'SELECT "current_date" AS qd, shadow.current_date AS qfd,'
-            ' "current_timestamp" AS qt, current_date AS fn_d FROM shadow'
-        ).collect()).to_pylist()[0]
-        assert sh["qd"] == 42 and sh["qfd"] == 42 and sh["qt"] == 99
-        assert isinstance(sh["fn_d"], datetime.date)
+        # Columns and aliases named current_date / current_timestamp take precedence over niladic functions, matching DuckDB.
+        shadow_tbl = pa.table({
+            "current_date": pa.array([42], pa.int64()),
+            "current_timestamp": pa.array([99], pa.int64()),
+        })
+        order_tbl = pa.table({"a": pa.array([3, 1, 2], pa.int64())})
+        session.register("shadow", shadow_tbl)
+        session.register("ord_t", order_tbl)
+        db.register("shadow", shadow_tbl)
+        db.register("ord_t", order_tbl)
+        for sql in [
+            "SELECT current_date, current_timestamp FROM shadow",
+            "SELECT current_date + 1 AS v FROM shadow",
+            "SELECT current_date FROM shadow WHERE current_date = 42",
+            "SELECT current_date FROM (SELECT CAST(5 AS BIGINT) AS current_date) sub",
+            "SELECT a AS current_date FROM ord_t ORDER BY current_date",
+            "SELECT a % 2 AS current_date, count(*) AS c FROM ord_t GROUP BY current_date ORDER BY current_date",
+        ]:
+            got, want = pa.table(session.sql(sql).collect()), db.sql(sql).to_arrow_table()
+            assert got.schema.types == want.schema.types, sql
+            assert got.to_pylist() == want.to_pylist(), sql
 
-        # DML (INSERT / UPDATE) uses current_date / now().
-        session.execute("CREATE TABLE log (d DATE, ts TIMESTAMPTZ)")
-        session.execute("INSERT INTO log VALUES (current_date, now())")
-        logged = pa.table(session.sql("SELECT d, ts FROM log").collect()).to_pylist()[0]
-        assert logged["d"] == logged["ts"].date()
+        # Quoted "current_date" never falls back to the niladic function when no column exists.
+        with pytest.raises(ValueError, match="unknown"):
+            session.sql('SELECT "current_date" FROM ord_t').collect()
 
-        # Passing arguments is rejected.
-        for bad in ["SELECT now(1)", "SELECT today(1)", "SELECT current_date(1)", "SELECT current_timestamp(1)"]:
+        # DML (CREATE TABLE AS, INSERT, UPDATE, DELETE), EXPLAIN, DESCRIBE, and repeated Query.collect().
+        session.execute("CREATE TABLE log (id INT, d DATE, ts TIMESTAMPTZ)")
+        session.execute("INSERT INTO log VALUES (1, current_date, now()), (2, today(), current_timestamp)")
+        session.execute("UPDATE log SET d = current_date, ts = now() WHERE id = 2")
+        session.execute("DELETE FROM log WHERE d > current_date")
+        logged = pa.table(session.sql("SELECT id, d, ts FROM log ORDER BY id").collect()).to_pylist()
+        assert len(logged) == 2
+        assert logged[0]["d"] == logged[0]["ts"].date() and logged[1]["d"] == logged[1]["ts"].date()
+        assert logged[1]["ts"] >= logged[0]["ts"]
+        session.execute("CREATE TABLE snap AS SELECT current_date AS d, now() AS ts FROM nums")
+        assert pa.table(session.sql("SELECT count(DISTINCT ts) AS n FROM snap").collect())["n"].to_pylist() == [1]
+        assert pa.table(session.sql("EXPLAIN SELECT current_date, now()").collect()).num_rows >= 1
+        assert pa.table(session.sql("DESCRIBE snap").collect()).num_rows == 2
+
+        lazy_q = session.sql("SELECT now() AS ts")
+        assert pa.table(lazy_q.collect())["ts"].to_pylist() == pa.table(lazy_q.collect())["ts"].to_pylist()
+
+        # Passing arguments or calling current_timestamp() with parens is rejected (matches DuckDB).
+        for bad in ["SELECT now(1)", "SELECT today(1)", "SELECT current_date(1)"]:
             with pytest.raises(ValueError):
                 session.sql(bad).collect()
+        with pytest.raises(NotImplementedError):
+            session.sql("SELECT current_timestamp()").collect()

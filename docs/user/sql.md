@@ -184,7 +184,11 @@ yet. An unsupported form raises `NotImplementedError` or `ValueError`.
   explicit `CAST` (quoted string literals still coerce directly).
 - `current_date` (`today()`, `current_date()`) returns the UTC `DATE` and
   `current_timestamp` (`now()`) returns the UTC `TIMESTAMPTZ` (microseconds).
-  All calls within one statement return the same instant.
+  The instant is captured once when a statement is planned, so every call in
+  one statement returns the same value and collecting the same `Query` object
+  again repeats it (querying a `VIEW` or calling `sql()` again captures a fresh
+  instant). Unquoted `current_date` and `current_timestamp` resolve to a column
+  or alias of that name when one is in scope, matching DuckDB.
 
 ### Strings and patterns
 
