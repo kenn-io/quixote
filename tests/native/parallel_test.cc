@@ -77,15 +77,21 @@ void OrderedRunAhead() {
   CHECK(!window.front_ready());
   // Three rows wait. A context may not take an extra slot once that many do.
   CHECK(window.FreeSlot(1, 4) == 5 && window.FreeSlot(1, 3) == SIZE_MAX);
+  // Empty filtered batches release their slot immediately so scanning can run
+  // ahead, while their ordinal range still settles in order.
   window.Reserve(5, 3, 1);
   window.Publish(5, {});
-  CHECK(window.FreeSlot(1, 8) == SIZE_MAX);  // All of its slots are taken.
+  CHECK(window.FreeSlot(1, 8) == 5);
+  window.Reserve(5, 4, 1);
+  window.Publish(5, FixtureBatch(schema, {{40}}));
+  CHECK(window.FreeSlot(1, 8) == SIZE_MAX);  // All of its slots hold live batches.
   window.Publish(0, FixtureBatch(schema, {{10}}));
   CHECK(values(window.Take()) == (std::vector<Cell>{10}));
   CHECK(window.FreeSlot(0, 0) == 0);  // Its first slot never depends on the rows waiting.
   CHECK(values(window.Take()) == (std::vector<Cell>{20, 21}));
   CHECK(values(window.Take()) == (std::vector<Cell>{30}));
-  CHECK(window.front_ready() && !window.Take() && window.empty() && !window.front_ready());
+  CHECK(values(window.Take()) == (std::vector<Cell>{40}));
+  CHECK(window.empty() && !window.front_ready());
 
   // Without an order, any finished batch can leave.
   OrderedBatches any(2, 2, &resource, false);

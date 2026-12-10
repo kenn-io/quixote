@@ -486,8 +486,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         plan_(std::move(plan)), output_(std::move(output)), collect_(collect), sum_filter_(sum_filter), prefix_(std::move(prefix)),
         locals_(resource_.get()), groups_(plan_->keys.empty() ? 0 : contexts, resource_.get()),
         runtime_filters_(resource_.get()), payload_filters_(resource_.get()),
-        scan_ahead_(contexts > 1 && input_->scan && (projection.filtering || filters || input_->scan->IsPositionFetch()) &&
-                    output_->internal_sink && !plan_->aggregate && !plan_->row_limit && output_->ordered_output),
+        scan_ahead_(contexts > 1 && input_->scan &&
+                    (projection.filtering || !plan_->predicates.empty() || filters || input_->scan->IsPositionFetch()) &&
+                    (output_->internal_sink || collect_ || budget_->state()->limit / contexts >= (4u << 20)) &&
+                    !plan_->aggregate && !plan_->row_limit && output_->ordered_output),
         direct_unordered_(contexts > 1 && input_->scan && !plan_->aggregate && !collect_ &&
                           !plan_->row_limit && !output_->ordered_output && output_->internal_sink),
         ordered_(contexts, scan_ahead_ ? kScanAhead : 1, resource_.get(), output_->ordered_output || plan_->row_limit.has_value()),
@@ -822,6 +824,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           if (!plan_->aggregate) {
             ordered_.Reserve(slot, next.ordinal, next.rows);
             ordered_.Publish(slot, {});
+            if (DrainOrdered() && ordered_waiting_) {
+              ordered_waiting_ = false;
+              wake_all = true;
+            }
           }
           --active_;
           // The last active reader wakes context zero if it is waiting to start a flush.
