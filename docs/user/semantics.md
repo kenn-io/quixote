@@ -158,11 +158,14 @@ For integer, string, binary, date and timestamp columns, `is_in(values)` returns
 A missing value returns null if the list contains null, and false otherwise.
 
 String expressions support `starts_with`, `ends_with`, and `contains`.
-`like(pattern)` matches the whole string. Use `%` for any sequence and `_` for one
-Unicode code point. `substr(start_1based, length)` counts code points starting
-at one. `strpos(needle)` returns the one-based Unicode code-point position of
-the first match as Int64, `1` for an empty needle, or `0` when absent. These
-operations preserve nulls and match case exactly.
+`like(pattern, escape="")` and `ilike(pattern, escape="")` match the whole
+string against a literal or expression pattern. Use `%` for any sequence, `_`
+for one Unicode code point, and an optional single ASCII `escape` character to
+match wildcards literally. `ilike` uses Unicode simple case folding.
+`substr(start_1based, length)` counts code points starting at one.
+`strpos(needle)` returns the one-based Unicode code-point position of the first
+match as Int64, `1` for an empty needle, or `0` when absent. These operations
+preserve nulls.
 
 `replace(old, new)` replaces non-overlapping matches from left to right. An
 empty search string leaves the input unchanged. `split_part(delimiter, part)`

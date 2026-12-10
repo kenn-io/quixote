@@ -24,6 +24,8 @@ struct LikeLiterals {
 };
 bool ContainsString(std::string_view text, std::string_view needle, ByteSearch search);
 bool LikeString(std::string_view text, std::string_view pattern, ByteSearch search);
+bool LikeStringDynamic(std::string_view text, std::string_view pattern, char escape,
+                       bool case_insensitive, ByteSearch search, bool& valid_pattern);
 std::string_view TrimSpaces(std::string_view text, bool left, bool right);
 std::string_view SplitPart(std::string_view text, std::string_view delimiter, int64_t part);
 std::string_view Substring(std::string_view text, int64_t start, int64_t length);

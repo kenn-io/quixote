@@ -787,7 +787,14 @@ void Bind(nb::module_& module) {
     .def("starts_with", &Expr::StartsWith, "prefix"_a)
     .def("ends_with", &Expr::EndsWith, "suffix"_a)
     .def("contains", &Expr::Contains, "needle"_a)
-    .def("like", &Expr::Like, "pattern"_a)
+    .def("like", [](const Expr& self, nb::handle pattern, std::string escape) {
+      if (escape.empty() && PyUnicode_Check(pattern.ptr()))
+        return self.Like(nb::cast<std::string>(pattern));
+      return self.Like(Expression(pattern), std::move(escape));
+    }, "pattern"_a, "escape"_a = "")
+    .def("ilike", [](const Expr& self, nb::handle pattern, std::string escape) {
+      return self.ILike(Expression(pattern), std::move(escape));
+    }, "pattern"_a, "escape"_a = "")
     .def("substr", &Expr::Substr, "start_1based"_a, "length"_a)
     .def("is_in", [](const Expr& self, nb::sequence items) {
       std::vector<InValue> values;

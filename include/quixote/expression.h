@@ -103,6 +103,8 @@ class QUIXOTE_EXPORT Expr {
   Expr EndsWith(std::string suffix) const;
   Expr Contains(std::string needle) const;
   Expr Like(std::string pattern) const;
+  Expr Like(Expr pattern, std::string escape = "") const;
+  Expr ILike(Expr pattern, std::string escape = "") const;
   Expr Replace(std::string from, std::string to) const;
   Expr RegexpLike(std::string pattern) const;
   Expr RegexpExtract(std::string pattern, int64_t group = 0) const;

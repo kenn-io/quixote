@@ -991,6 +991,14 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           break;
         }
         case Op::Strpos: out.values[row] = StrposString(text_at(row), *ReadString(right, row)); break;
+        case Op::LikeExpr: {
+          const char esc = expr.text.empty() ? '\0' : expr.text[0];
+          bool valid_pattern = true;
+          out.values[row] = LikeStringDynamic(text_at(row), *ReadString(right, row), esc,
+                                              expr.value != 0, search, valid_pattern);
+          failed = !valid_pattern;
+          break;
+        }
         default: throw EngineError(ErrorCode::Internal, "unexpected scalar operation");
       }
     }

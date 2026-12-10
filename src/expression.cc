@@ -331,6 +331,16 @@ Expr Expr::Contains(std::string pattern) const {
 Expr Expr::Like(std::string pattern) const {
   return detail::ExprAccess::Make({detail::Op::Like, std::move(pattern), 0, Type::Boolean, node_});
 }
+Expr Expr::Like(Expr pattern, std::string escape) const {
+  if (escape.size() > 1 || (!escape.empty() && static_cast<unsigned char>(escape[0]) >= 0x80))
+    throw EngineError(ErrorCode::Invalid, "ESCAPE must be a single ASCII character");
+  return detail::ExprAccess::Make({detail::Op::LikeExpr, std::move(escape), 0, Type::Boolean, node_, pattern.node_});
+}
+Expr Expr::ILike(Expr pattern, std::string escape) const {
+  if (escape.size() > 1 || (!escape.empty() && static_cast<unsigned char>(escape[0]) >= 0x80))
+    throw EngineError(ErrorCode::Invalid, "ESCAPE must be a single ASCII character");
+  return detail::ExprAccess::Make({detail::Op::LikeExpr, std::move(escape), 1, Type::Boolean, node_, pattern.node_});
+}
 Expr Expr::Replace(std::string from, std::string to) const {
   return detail::ExprAccess::Make({detail::Op::Replace, std::move(from), 0, Type::Utf8, node_, LitUtf8(to).node_});
 }
@@ -1041,6 +1051,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       case Op::Repeat: name = "repeat"; break;
       case Op::Reverse: name = "reverse"; break;
       case Op::Strpos: name = "strpos"; break;
+      case Op::LikeExpr: name = node.value ? "ilike" : "like"; break;
       default: throw EngineError(ErrorCode::Internal, "unknown scalar operation");
     }
     if (result->type == Type::Utf8 && type.is_text()) result->type = type;
@@ -1088,6 +1099,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         throw EngineError(ErrorCode::Type, name + " requires an integer count");
       if (node.op == Op::Strpos && !rhs.is_text())
         throw EngineError(ErrorCode::Type, "strpos requires UTF-8 needle");
+      if (node.op == Op::LikeExpr && !rhs.is_text())
+        throw EngineError(ErrorCode::Type, name + " requires UTF-8 pattern");
       result->right = right.expr;
       result->nullable |= right.field.nullable;
       arguments += ", " + right.field.name;

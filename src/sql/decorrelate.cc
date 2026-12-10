@@ -823,6 +823,7 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::EndsWith:
     case Op::Contains:
     case Op::Like:
+    case Op::LikeExpr:
     case Op::Substr:
     case Op::Length:
     case Op::ByteLength:
@@ -1869,17 +1870,29 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
     }
 
     case ExprKind::Like: {
-      auto lhs = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.pos);
-      const std::string pat = RequireConstString(ast.args[1], ast.flag2 ? "ILIKE pattern" : "LIKE pattern",
-                                                 ErrorCode::NotImplemented);
+      if (ast.extra.size() > 1 || (!ast.extra.empty() && static_cast<unsigned char>(ast.extra[0]) >= 0x80))
+        Fail(ast.pos, "ESCAPE must be a single ASCII character");
+      auto lhs = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8);
+      if (!lhs.type.is_text() || lhs.is_untyped_null)
+        lhs = CoerceTo(st, std::move(lhs), Type::Utf8, ast.args[0].pos);
+      else RecordParamType(st, lhs, Type::Utf8);
+      auto pat = BindExpr(st, ast.args[1], cols, group_env, windows, Type::Utf8);
+      if (!pat.type.is_text() || pat.is_untyped_null)
+        pat = CoerceTo(st, std::move(pat), Type::Utf8, ast.args[1].pos);
+      else RecordParamType(st, pat, Type::Utf8);
+      const auto& pat_node = detail::ExprAccess::Get(pat.expr);
       Expr res = Lit(false);
-      // ILIKE always uses the Unicode case-insensitive regex so folding agrees regardless of
-      // whether ESCAPE is specified or whether the input contains non-ASCII fold targets (e.g. 'K').
-      if (!ast.extra.empty() || ast.flag2) {
-        if (ast.extra.size() > 1) Fail(ast.pos, "ESCAPE must be a single ASCII character");
-        res = lhs.expr.RegexpLike(LikeToRegex(pat, ast.extra.empty() ? '\0' : ast.extra[0], ast.flag2));
+      if (pat_node.op == detail::Op::Literal) {
+        // ILIKE always uses the Unicode case-insensitive regex so folding agrees regardless of
+        // whether ESCAPE is specified or whether the input contains non-ASCII fold targets (e.g. 'K').
+        if (!ast.extra.empty() || ast.flag2) {
+          res = lhs.expr.RegexpLike(LikeToRegex(pat_node.name, ast.extra.empty() ? '\0' : ast.extra[0], ast.flag2));
+        } else {
+          res = lhs.expr.Like(pat_node.name);
+        }
       } else {
-        res = lhs.expr.Like(pat);
+        res = ast.flag2 ? lhs.expr.ILike(std::move(pat.expr), ast.extra)
+                        : lhs.expr.Like(std::move(pat.expr), ast.extra);
       }
       if (ast.flag) res = res.Not();
       return {std::move(res), Type::Boolean, false, nullptr};

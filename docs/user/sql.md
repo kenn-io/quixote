@@ -232,8 +232,6 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 - `reverse(s)` reverses Unicode code points as in PostgreSQL rather than
   grapheme clusters as in DuckDB.
 
-Not supported yet: non-literal `LIKE` patterns.
-
 ### Sorting and windows
 
 - `ORDER BY` puts nulls last for both `ASC` and `DESC` unless you write

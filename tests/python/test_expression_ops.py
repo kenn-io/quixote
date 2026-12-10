@@ -549,6 +549,42 @@ def test_strpos_expr():
             session.from_arrow(table).select(qe.col("s").strpos(123)).collect()
 
 
+def test_dynamic_like_and_ilike_expr():
+    table = pa.table({
+        "s": pa.array(["north-1", "a%b", "café🎉", "ÄK", None, "abc"], pa.string()),
+        "p": pa.array(["north%", "a!%b", "caf_🎉", "äk", "x%", None], pa.string()),
+    })
+    mixed = pa.table({
+        "ls": pa.array(["café🎉", None], pa.large_string()),
+        "ns": pa.array(["ÄK", "abc"], pa.string()),
+        "lp": pa.array(["äk", "a%"], pa.large_string()),
+        "np": pa.array(["caf_🎉", "x%"], pa.string()),
+    })
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        res = pa.table(session.from_arrow(table).select(
+            qe.col("s").like(qe.col("p")).alias("lk"),
+            qe.col("s").like(qe.col("p"), escape="!").alias("lk_esc"),
+            qe.col("s").ilike(qe.col("p")).alias("ilk"),
+            qe.col("s").ilike(qe.col("p"), escape="!").alias("ilk_esc"),
+        ).collect()).to_pydict()
+        assert res["lk"] == [True, False, True, False, None, None]
+        assert res["lk_esc"] == [True, True, True, False, None, None]
+        assert res["ilk"] == [True, False, True, True, None, None]
+        assert res["ilk_esc"] == [True, True, True, True, None, None]
+
+        mres = pa.table(session.from_arrow(mixed).select(
+            qe.col("ls").like(qe.col("np")).alias("a"),
+            qe.col("ns").ilike(qe.col("lp")).alias("b"),
+        ).collect()).to_pydict()
+        assert mres == {"a": [True, None], "b": [True, True]}
+
+        with pytest.raises(ValueError, match="ESCAPE"):
+            qe.col("s").like(qe.col("p"), escape="!!")
+        with pytest.raises(ValueError, match="ESCAPE"):
+            session.from_arrow(pa.table({"s": ["a"], "p": ["a!"]})).select(
+                qe.col("s").like(qe.col("p"), escape="!")).collect()
+
+
 def test_modulo_errors_only_on_selected_valid_rows():
     with make_runtime() as rt, qe.Session(rt) as s:
         q = s.from_arrow(pa.record_batch({"a": [5, None, 7], "b": [0, 0, 2], "use": [False, True, True]}))

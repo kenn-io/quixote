@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "string_ops.h"
 #include "string_search_block.h"
+#include <algorithm>
 #include <cstring>
+#include <iterator>
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -126,6 +128,120 @@ bool LikeString(std::string_view text, std::string_view pattern, ByteSearch sear
     } else return false;
   }
   while (token < pattern.size() && pattern[token] == '%') ++token;
+  return token == pattern.size();
+}
+
+static int DecodeCodePoint(std::string_view s) {
+  if (s.empty()) return -1;
+  const auto c = static_cast<unsigned char>(s[0]);
+  if (c < 128) return s.size() == 1 ? c : -1;
+  const unsigned n = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : 2;
+  if (c < 0xc2 || c > 0xf4 || n != s.size()) return -1;
+  int value = c & (0x7f >> n);
+  for (unsigned i = 1; i < n; ++i) {
+    const auto byte = static_cast<unsigned char>(s[i]);
+    if ((byte & 0xc0) != 0x80) return -1;
+    value = (value << 6) | (byte & 63);
+  }
+  if ((n == 3 && value < 0x800) || (n == 4 && value < 0x10000) ||
+      (value >= 0xd800 && value <= 0xdfff) || value >= 0x110000) return -1;
+  return value;
+}
+
+static int SimpleCaseFold(int cp) {
+  if (cp < 128) return (cp >= 'A' && cp <= 'Z') ? cp + 32 : cp;
+  static constexpr struct { int first, last, step, delta; } folds[] = {
+#include "regex_casefold.inc"
+  };
+  const auto it = std::lower_bound(std::begin(folds), std::end(folds), cp,
+                                   [](const auto& r, int v) { return r.last < v; });
+  if (it != std::end(folds) && cp >= it->first && (cp - it->first) % it->step == 0) {
+    return cp + it->delta;
+  }
+  return cp;
+}
+
+static bool CharsMatch(std::string_view a, std::string_view b, bool case_insensitive) {
+  if (!case_insensitive) return a == b;
+  if (a.size() == 1 && b.size() == 1) {
+    const auto ca = static_cast<unsigned char>(a[0]);
+    const auto cb = static_cast<unsigned char>(b[0]);
+    const unsigned char fa = (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca + 32) : ca;
+    const unsigned char fb = (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb + 32) : cb;
+    return fa == fb;
+  }
+  const int ca = DecodeCodePoint(a);
+  const int cb = DecodeCodePoint(b);
+  if (ca < 0 || cb < 0) return a == b;
+  return SimpleCaseFold(ca) == SimpleCaseFold(cb);
+}
+
+static bool HasValidLikeEscape(std::string_view pattern, char escape) {
+  if (escape == '\0') return true;
+  for (size_t i = 0; i < pattern.size();) {
+    if (pattern[i] == escape) {
+      if (i + 1 >= pattern.size()) return false;
+      i = NextCharacter(pattern, i + 1);
+    } else {
+      i = NextCharacter(pattern, i);
+    }
+  }
+  return true;
+}
+
+bool LikeStringDynamic(std::string_view text, std::string_view pattern, char escape,
+                       bool case_insensitive, ByteSearch search, bool& valid_pattern) {
+  if (!HasValidLikeEscape(pattern, escape)) {
+    valid_pattern = false;
+    return false;
+  }
+  valid_pattern = true;
+  if (!case_insensitive && escape == '\0') {
+    return LikeString(text, pattern, search);
+  }
+  size_t pos = 0, token = 0, retry = 0, after_percent = pattern.npos;
+  while (pos < text.size()) {
+    if (token < pattern.size()) {
+      const char pc = pattern[token];
+      if (escape != '\0' && pc == escape) {
+        const size_t pat_start = token + 1;
+        const size_t pat_end = NextCharacter(pattern, pat_start);
+        const size_t txt_end = NextCharacter(text, pos);
+        if (CharsMatch(text.substr(pos, txt_end - pos),
+                       pattern.substr(pat_start, pat_end - pat_start), case_insensitive)) {
+          pos = txt_end;
+          token = pat_end;
+          continue;
+        }
+      } else if (pc == '%') {
+        after_percent = ++token;
+        retry = pos;
+        if (token == pattern.size()) return true;
+        continue;
+      } else if (pc == '_') {
+        pos = NextCharacter(text, pos);
+        ++token;
+        continue;
+      } else {
+        const size_t pat_end = NextCharacter(pattern, token);
+        const size_t txt_end = NextCharacter(text, pos);
+        if (CharsMatch(text.substr(pos, txt_end - pos),
+                       pattern.substr(token, pat_end - token), case_insensitive)) {
+          pos = txt_end;
+          token = pat_end;
+          continue;
+        }
+      }
+    }
+    if (after_percent != pattern.npos && retry < text.size()) {
+      retry = NextCharacter(text, retry);
+      token = after_percent;
+      pos = retry;
+    } else {
+      return false;
+    }
+  }
+  while (token < pattern.size() && pattern[token] == '%' && escape != '%') ++token;
   return token == pattern.size();
 }
 

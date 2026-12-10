@@ -2537,6 +2537,13 @@ int main() {
       CHECK(Values(q.Select({LitUtf8("café🎉x").Strpos(LitUtf8("🎉"))}).Collect()) == (std::vector<Cell>{5, 5, 5, 5}));
       CHECK(Values(q.Select({LitUtf8("café🎉x").Strpos(LitUtf8("z"))}).Collect()) == (std::vector<Cell>{0, 0, 0, 0}));
       CHECK(Values(q.Select({LitUtf8("").Strpos(LitUtf8(""))}).Collect()) == (std::vector<Cell>{1, 1, 1, 1}));
+      CHECK(Values(q.Select({LitUtf8("café🎉").Like(LitUtf8("caf_🎉"))}).Collect()) == (std::vector<Cell>{1, 1, 1, 1}));
+      CHECK(Values(q.Select({LitUtf8("a%b").Like(LitUtf8("a!%b"), "!")}).Collect()) == (std::vector<Cell>{1, 1, 1, 1}));
+      CHECK(Values(q.Select({LitUtf8("ÄK").ILike(LitUtf8("äk"))}).Collect()) == (std::vector<Cell>{1, 1, 1, 1}));
+      bool bad_escape = false;
+      try { (void)q.Select({LitUtf8("a").Like(LitUtf8("a!"), "!")}).Collect(); }
+      catch (const EngineError& e) { bad_escape = e.code() == ErrorCode::Invalid; }
+      CHECK(bad_escape);
     }
     FixedWidthIntegers();
     DecimalFloat32Limits();
