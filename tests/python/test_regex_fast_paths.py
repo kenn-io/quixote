@@ -101,7 +101,7 @@ def test_regexp_replace_over_computed_strings_with_sibling_concat():
         s.register("t", tbl)
         res = pa.table(
             s.sql(
-                f"SELECT REGEXP_REPLACE(LOWER(s), '{pattern}', '\\1') || '|' || UPPER(s) AS out FROM t"
+                f"SELECT REGEXP_REPLACE(LOWER(s), '{pattern}', '\\1') || ('|' || UPPER(s)) AS out FROM t"
             ).collect()
         )
         assert res["out"].to_pylist() == expected
