@@ -587,7 +587,7 @@ static void ExplainAnalyzeIsOwnedByItsStatement(struct AdbcConnection* conn) {
     struct AdbcError error = ADBC_ERROR_INIT;
     cancelled = driver.StatementCancel(&explain, &error) == ADBC_STATUS_OK;
     if (error.release) error.release(&error);
-    TestSleepMilliseconds(1);
+    if (!cancelled) TestSleepMilliseconds(1);
   }
   CHECK(TestThreadJoin(&thread) == 0);
   CHECK(cancelled && run.status == ADBC_STATUS_CANCELLED);
@@ -987,14 +987,28 @@ static void InvalidUnalignedAndExtensionParams(struct AdbcConnection* conn) {
     struct ExplainRun run = {&stmt, ADBC_STATUS_OK, 0};
     TestThread thread;
     CHECK(TestThreadCreate(&thread, RunExplain, &run) == 0);
-    /* Let the fast first statement commit before cancelling the slow second statement. */
-    TestSleepMilliseconds(50);
+    /* Wait until the first statement publishes kept_ddl before cancelling the script. */
+    int kept_visible = 0;
+    for (int i = 0; i < 60000 && !kept_visible && !__atomic_load_n(&run.finished, __ATOMIC_ACQUIRE); ++i) {
+      struct ArrowSchema schema = {0};
+      struct AdbcError error = ADBC_ERROR_INIT;
+      const AdbcStatusCode status = driver.ConnectionGetTableSchema(conn, NULL, NULL, "kept_ddl", &schema, &error);
+      if (status == ADBC_STATUS_OK) {
+        schema.release(&schema);
+        kept_visible = 1;
+      } else {
+        CHECK(status == ADBC_STATUS_NOT_FOUND);
+        if (error.release) error.release(&error);
+        TestSleepMilliseconds(1);
+      }
+    }
+    CHECK(kept_visible);
     int cancelled = 0;
     for (int i = 0; i < 60000 && !cancelled && !__atomic_load_n(&run.finished, __ATOMIC_ACQUIRE); ++i) {
       struct AdbcError error = ADBC_ERROR_INIT;
       cancelled = driver.StatementCancel(&stmt, &error) == ADBC_STATUS_OK;
       if (error.release) error.release(&error);
-      TestSleepMilliseconds(1);
+      if (!cancelled) TestSleepMilliseconds(1);
     }
     CHECK(TestThreadJoin(&thread) == 0);
     CHECK(cancelled && run.status == ADBC_STATUS_CANCELLED);

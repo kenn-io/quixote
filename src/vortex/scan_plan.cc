@@ -17,6 +17,7 @@
 #include "sql/catalog.h"
 #include "vortex/pushdown.h"
 #include "vortex/source.h"
+#include "vortex/write.h"
 
 namespace quixote::detail::vortex {
 namespace {
@@ -599,7 +600,7 @@ void EnableVortexSql(Session& session) {
                    ExecutionOptions options) {
     if (!compression.empty())
       throw EngineError(ErrorCode::Invalid, "Vortex files do not take a COPY compression option");
-    WriteVortex(query, path, {.overwrite = overwrite}, options);
+    return detail::vortex::StartWrite(query, path, {.overwrite = overwrite}, options);
   };
   detail::CatalogAccess::SetFormatHooks(session, "vortex", std::move(hooks));
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "profile.h"
+#include "parquet/write.h"
 #include "quixote/parquet.h"
 #include "sql/catalog.h"
 #include "batch.h"
@@ -1829,7 +1830,7 @@ void EnableParquetSql(Session& session) {
     else if (compression == "lz4") wo.compression = ParquetCompression::Lz4Raw;
     else if (compression == "gzip") wo.compression = ParquetCompression::Gzip;
     else throw EngineError(ErrorCode::Invalid, "unknown Parquet compression: " + std::string(compression));
-    WriteParquet(query, path, wo, options);
+    return detail::parquet_write::StartWrite(query, detail::parquet_write::OpenWriteFile(path, wo.overwrite), wo, options);
   };
   detail::CatalogAccess::SetFormatHooks(session, "parquet", std::move(hooks));
 }

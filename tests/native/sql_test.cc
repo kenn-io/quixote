@@ -5,22 +5,25 @@
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
+#include "pipeline.h"
+#include "query.h"
 #include "sql/ast.h"
 #include "sql/catalog.h"
 #ifdef QUIXOTE_TEST_PARQUET
 #include "quixote/parquet.h"
 #include "parquet/file.h"
-#include "pipeline.h"
-#include "query.h"
 #include "scan.h"
 #endif
 #include "test_platform.h"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <filesystem>
 #include <iostream>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -36,6 +39,36 @@ Table IntTable(const std::string& c0, std::vector<std::optional<int64_t>> v0) {
   Schema s{{{c0, Type::Int64, true, {}}}, {}};
   return Table::FromBatches(s, {FixtureBatch(s, {std::move(v0)})});
 }
+
+// Blocks on Next() until RequestCancel() arrives (with a 5 s safety bound), so tests
+// can deterministically exercise cancellation right after query/sink registration.
+struct BlockingCancelSource final : BatchSource {
+  explicit BlockingCancelSource(Schema schema) : schema_(std::move(schema)) {}
+  const Schema& schema() const override { return schema_; }
+  std::optional<Batch> Next() override {
+    std::unique_lock lock(mutex_);
+    entered_ = true;
+    cv_.notify_all();
+    cv_.wait_for(lock, std::chrono::seconds(5), [&] { return cancelled_; });
+    return std::nullopt;
+  }
+  void RequestCancel() noexcept override {
+    {
+      std::lock_guard lock(mutex_);
+      cancelled_ = true;
+    }
+    cv_.notify_all();
+  }
+  void WaitEntered() {
+    std::unique_lock lock(mutex_);
+    CHECK(cv_.wait_for(lock, std::chrono::seconds(5), [&] { return entered_; }));
+  }
+  Schema schema_;
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool entered_ = false;
+  bool cancelled_ = false;
+};
 
 Table TwoIntTable(const std::string& c0, const std::string& c1,
                   std::vector<std::optional<int64_t>> v0,
@@ -916,21 +949,87 @@ void ReviewRegressionTests() {
     CHECK(IntValues(ncase, 0) == (std::vector<std::optional<int64_t>>{10, 20, 30}));
   }
 
-  // 5. DDL cancellation token checked before planning, after planning, and under catalog lock before publish
+  // 5. DDL cancellation token checked before planning, before StartCollect,
+  // right after StartCollect (cancelling an already-started query), and under catalog lock before publish
   {
     auto stmt_ctas = sql::ParseStatement("CREATE TABLE ctas_cancelled AS SELECT 1 AS x");
-    // Cancel after planning (2nd check: entry=false, post-plan=true)
+    // Cancel after planning, before StartCollect (2nd check: entry=false, pre-StartCollect=true)
     int calls = 0;
     ExpectThrows([&] {
       (void)sql::ExecuteStatement(s, stmt_ctas, {}, {}, {}, [&] { return ++calls >= 2; });
     }, ErrorCode::Cancelled);
+    CHECK(calls == 2);
     ExpectThrows([&] { (void)s.Sql("SELECT * FROM ctas_cancelled"); }, ErrorCode::Invalid, "unknown table");
 
-    // Cancel after Collect, under catalog lock inside PutObject (3rd check)
+    // Cancel right after StartCollect registers a blocking query (3rd check) so Finish() never hangs.
+    auto blocking_src = std::make_shared<BlockingCancelSource>(Schema{{{"x", Type::Int64, false, {}}}, {}});
+    s.RegisterQuery("blocking_ctas_src", s.FromSource(blocking_src));
+    auto stmt_blocking = sql::ParseStatement("CREATE TABLE ctas_started AS SELECT x FROM blocking_ctas_src");
     calls = 0;
     ExpectThrows([&] {
-      (void)sql::ExecuteStatement(s, stmt_ctas, {}, {}, {}, [&] { return ++calls >= 3; });
+      (void)sql::ExecuteStatement(s, stmt_blocking, {}, {}, {}, [&] {
+        if (++calls < 3) return false;
+        blocking_src->WaitEntered();
+        return true;
+      });
     }, ErrorCode::Cancelled);
+    CHECK(calls == 3 && blocking_src->cancelled_);
+    ExpectThrows([&] { (void)s.Sql("SELECT * FROM ctas_started"); }, ErrorCode::Invalid, "unknown table");
+    CHECK(s.Unregister("blocking_ctas_src"));
+
+    // Cancel COPY right after hooks.write registers its sink (3rd check) so Finish() never hangs.
+    {
+      struct CancelProbeSink final : detail::QuerySink {
+        detail::InvokeResult Prepare(detail::QueryState& query, detail::OutputState& output, std::size_t) override {
+          std::lock_guard lock(output.mutex);
+          if (output.batch) {
+            output.batch.reset();
+            query.Wake();
+            return detail::InvokeResult::Ready;
+          }
+          if (output.finished) {
+            finished_ = true;
+            query.Wake();
+            return detail::InvokeResult::Finished;
+          }
+          return detail::InvokeResult::Waiting;
+        }
+        detail::InvokeResult Write(detail::QueryState&, std::size_t) override {
+          return finished_ ? detail::InvokeResult::Finished : detail::InvokeResult::Waiting;
+        }
+        void RequestCancel() noexcept override {}
+        std::atomic<bool> finished_{false};
+      };
+      Session copy_s(rt, 4 << 20);
+      detail::FileFormatSqlHooks hooks;
+      hooks.write = [](const Query& query, const std::string&, std::string_view, bool, ExecutionOptions opts) {
+        return detail::QueryAccess::StartSink(
+            query, [](const Schema&, std::shared_ptr<detail::QueryBudget>, std::size_t) {
+              return std::make_shared<CancelProbeSink>();
+            },
+            1, opts);
+      };
+      detail::CatalogAccess::SetFormatHooks(copy_s, "parquet", std::move(hooks));
+      auto blocking_copy = std::make_shared<BlockingCancelSource>(Schema{{{"x", Type::Int64, false, {}}}, {}});
+      copy_s.RegisterQuery("blocking_copy_src", copy_s.FromSource(blocking_copy));
+      auto stmt_copy = sql::ParseStatement("COPY (SELECT x FROM blocking_copy_src) TO 'unused.parquet' (FORMAT PARQUET)");
+      calls = 0;
+      ExpectThrows([&] {
+        (void)sql::ExecuteStatement(copy_s, stmt_copy, {}, {}, {}, [&] {
+          if (++calls < 3) return false;
+          blocking_copy->WaitEntered();
+          return true;
+        });
+      }, ErrorCode::Cancelled);
+      CHECK(calls == 3 && blocking_copy->cancelled_);
+    }
+
+    // Cancel after Collect, under catalog lock inside PutObject (4th check)
+    calls = 0;
+    ExpectThrows([&] {
+      (void)sql::ExecuteStatement(s, stmt_ctas, {}, {}, {}, [&] { return ++calls >= 4; });
+    }, ErrorCode::Cancelled);
+    CHECK(calls == 4);
     ExpectThrows([&] { (void)s.Sql("SELECT * FROM ctas_cancelled"); }, ErrorCode::Invalid, "unknown table");
 
     // Cancel DROP TABLE under catalog lock without dropping the existing table
@@ -1157,6 +1256,27 @@ void ParquetSqlTests() {
   EnableParquetSql(s);
   s.RegisterTable("src", TwoIntTable("id", "v", {1, 2, 3}, {10, 20, 30}));
   s.Execute("COPY (SELECT id, v FROM src ORDER BY id) TO '" + tmp.string() + "' (FORMAT PARQUET)");
+
+  // Cancel Parquet COPY right after StartWrite registers its sink; no output file is published.
+  {
+    const auto cancelled_tmp = std::filesystem::temp_directory_path() / "quixote_sql_parquet_cancel_test.parquet";
+    std::filesystem::remove(cancelled_tmp);
+    auto blocking_copy = std::make_shared<BlockingCancelSource>(Schema{{{"x", Type::Int64, false, {}}}, {}});
+    s.RegisterQuery("blocking_pq_copy_src", s.FromSource(blocking_copy));
+    auto stmt_copy =
+        sql::ParseStatement("COPY (SELECT x FROM blocking_pq_copy_src) TO '" + cancelled_tmp.string() + "' (FORMAT PARQUET)");
+    int calls = 0;
+    ExpectThrows([&] {
+      (void)sql::ExecuteStatement(s, stmt_copy, {}, {}, {}, [&] {
+        if (++calls < 3) return false;
+        blocking_copy->WaitEntered();
+        return true;
+      });
+    }, ErrorCode::Cancelled);
+    CHECK(calls == 3 && blocking_copy->cancelled_);
+    CHECK(!std::filesystem::exists(cancelled_tmp));
+    CHECK(s.Unregister("blocking_pq_copy_src"));
+  }
 
   // read_parquet table function and bare file literal
   auto r1 = s.Sql("SELECT SUM(v) AS total FROM read_parquet('" + tmp.string() + "')").Collect();

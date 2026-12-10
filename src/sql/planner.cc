@@ -2566,21 +2566,31 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
   auto check_cancelled = [&] {
     if (cancelled && cancelled()) throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
   };
+  auto collect = [&](const Query& q, ExecutionOptions opts) -> Table {
+    check_cancelled();
+    auto running = detail::QueryAccess::StartCollect(q, opts);
+    if (cancelled && cancelled()) {
+      running.Close();
+      throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
+    }
+    return running.Finish();
+  };
   check_cancelled();
   if (std::holds_alternative<QueryAst>(stmt.body) ||
       std::holds_alternative<ShowTablesAst>(stmt.body) ||
       std::holds_alternative<DescribeAst>(stmt.body)) {
     Query q = PlanStatement(session, stmt, tables, params, resolver);
-    check_cancelled();
-    return {q.Collect(options), -1};
+    return {collect(q, options), -1};
   }
   if (const auto* ex = std::get_if<ExplainAst>(&stmt.body)) {
     Query planned = PlanExplained(session, stmt, tables, params, resolver);
-    check_cancelled();
-    if (!ex->analyze) return {MakeUtf8Table({"plan"}, {{planned.Explain()}}), -1};
+    if (!ex->analyze) {
+      check_cancelled();
+      return {MakeUtf8Table({"plan"}, {{planned.Explain()}}), -1};
+    }
     ExecutionOptions prof_opts = options;
     prof_opts.profile = true;
-    Table res = planned.Collect(prof_opts);
+    Table res = collect(planned, prof_opts);
     return {ExplainAnalyzeResult(planned, res.profile()), -1};
   }
 
@@ -2638,8 +2648,7 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
       PlannerState st{session, tables, params};
       st.table_resolver = active_resolver;
       Query planned = PlanQuery(st, *ct->query).query;
-      check_cancelled();
-      table = planned.Collect(options);
+      table = collect(planned, options);
     } else {
       Schema columns;
       std::unordered_set<std::string> seen;
@@ -2668,17 +2677,15 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
     // Number the version read once; the selection and the new rows both read these numbers.
     PlannerState number_state{session, tables, params};
     number_state.rewrite_source = session.FromTable(read);
-    const Query numbered = session.FromTable(PlanQuery(number_state, prepared.numbered).query.Collect(options));
-    check_cancelled();
+    const Query numbered = session.FromTable(collect(PlanQuery(number_state, prepared.numbered).query, options));
     int64_t affected = static_cast<int64_t>(read.num_rows());  // UPDATE without WHERE changes every row
     PlannerState st{session, tables, params};
     st.table_resolver = active_resolver;
     st.rewrite_source = numbered;
     Query planned = PlanQuery(st, prepared.rows).query;
-    check_cancelled();
     std::optional<Table> rows;
     try {
-      const Table collected = planned.Collect(options);
+      const Table collected = collect(planned, options);
       if (prepared.hit_column) affected = CountTrue(collected, read.schema().fields.size());
       rows = WithSchema(collected, read.schema());
     } catch (const EngineError& e) {
@@ -2705,10 +2712,9 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
     PlannerState st{session, tables, params};
     st.table_resolver = active_resolver;
     PreparedInsert prepared = PrepareInsert(*cat, st, *ins);
-    check_cancelled();
     std::optional<Table> rows;
     try {
-      rows = WithSchema(prepared.query.Collect(options), prepared.schema);
+      rows = WithSchema(collect(prepared.query, options), prepared.schema);
     } catch (const EngineError& e) {
       if (e.code() == ErrorCode::Cancelled) throw;
       throw EngineError(e.code(), std::string("INSERT into ") + ins->name + ": " + e.what());
@@ -2753,7 +2759,12 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
     st.table_resolver = active_resolver;
     Query planned = PlanQuery(st, *cp->query).query;
     check_cancelled();
-    hooks.write(planned, cp->path, cp->compression, cp->overwrite, options);
+    auto running = hooks.write(planned, cp->path, cp->compression, cp->overwrite, options);
+    if (cancelled && cancelled()) {
+      running.Close();
+      throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
+    }
+    (void)running.Finish();
     return {std::nullopt, -1};
   }
 
