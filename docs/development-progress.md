@@ -253,9 +253,10 @@ Still open at 64 cores:
 - `Session::Sql`/`Execute` and Python `session.sql`/`execute`/`register` lower
   PostgreSQL-style SQL with DuckDB analytical conventions into `Query` plans.
   Design: [docs/design/sql-and-adbc.md](design/sql-and-adbc.md).
-- **`GROUP BY ALL`:** expands to every non-aggregate, column-referencing
-  expression in the `SELECT` list (after `*` expansion), matching DuckDB 2.0.1
-  on empty inputs, constant-only lists, duplicates, and window/combining errors.
+- SQL `CAST`, `::`, `INSERT`, and `UPDATE` round numeric and string-to-integer
+  conversions to match DuckDB (ties to even from floating point to integer; ties
+  away from zero for decimals, strings, and floating point to decimal), while
+  Python and C++ `cast()` keep truncating toward zero.
 - DuckDB's unmodified TPC-H Q01 through Q22 SQL matches DuckDB 2.0.1 names,
   Arrow types, decimal scales, rows and order at SF 0.01
   (`tests/tools/test_tpch_sql.py`) and was checked once at SF 1 on Linux x86-64.

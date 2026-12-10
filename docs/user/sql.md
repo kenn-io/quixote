@@ -158,30 +158,58 @@ with `PRI` in its `key` column. A view cannot have a key.
 ## Dialect
 
 Quixote follows PostgreSQL syntax with DuckDB's analytical conventions. It runs
-DuckDB's TPC-H queries Q01 through Q22 unchanged. Where the two differ, Quixote
-uses:
+DuckDB's TPC-H queries Q01 through Q22 unchanged. The sections below say where
+Quixote differs from one of them, and which forms each area does not support
+yet. An unsupported form raises `NotImplementedError` or `ValueError`.
+
+### Numbers and casts
+
+- `/` returns a floating-point result.
+- `SUM` of signed integers returns `int64`, not a decimal.
+- `CAST` and `::` round to match DuckDB: floating-point to integer rounds ties
+  to even, while decimal, string, and floating-point-to-decimal casts round
+  ties away from zero. Python and C++ `cast()` still truncate toward zero.
+
+### Dates and times
+
+- `date - date` returns the number of days as `int64`. `date + n` and
+  `date - n` return the date `n` days away, for any integer `n`.
+
+### Strings and patterns
+
+- `concat(...)` skips nulls; `a || b` returns null when either side is null.
+
+Not supported yet: non-literal `LIKE` patterns.
+
+### Sorting and windows
 
 - `ORDER BY` puts nulls last for both `ASC` and `DESC` unless you write
   `NULLS FIRST`.
-- `/` returns a floating-point result.
-- `SUM` of signed integers returns `int64`, not a decimal.
-- `concat(...)` skips nulls; `a || b` returns null when either side is null.
-- `date - date` returns the number of days as `int64`. `date + n` and
-  `date - n` return the date `n` days away, for any integer `n`.
+
+Not supported yet: custom window frames, and window functions over aggregates
+such as `rank() OVER (ORDER BY sum(x))`.
+
+### Grouping and aggregates
+
 - `GROUP BY ALL` groups by every non-aggregate expression in the `SELECT` list
   that references an input column outside subqueries. Unlike DuckDB, an
   expression that combines a grouped key with an aggregate (such as
   `region || CAST(count(*) AS VARCHAR)`) is allowed when `region` is also
   selected.
 
-These forms are not supported yet: `WITH RECURSIVE`, `NATURAL JOIN`, outer joins
-without an equality condition, custom window frames, window functions over
-aggregates such as `rank() OVER (ORDER BY sum(x))`, `first()` (use `any_value()`),
-non-literal `LIKE` patterns, subqueries inside `OR`, `NOT` or `CASE`, a
-correlated `IN` over an aggregate that uses `HAVING` or a non-equality
-correlation, and an aggregate in a correlated subquery that reads a column of
-the outer query, such as `sum(o2.amount * customer.rate)`.
-They raise `NotImplementedError` or `ValueError`.
+Not supported yet: `first()` (use `any_value()`).
+
+### Subqueries
+
+Not supported yet: subqueries inside `OR`, `NOT` or `CASE`, a correlated `IN`
+over an aggregate that uses `HAVING` or a non-equality correlation, and an
+aggregate in a correlated subquery that reads a column of the outer query,
+such as `sum(o2.amount * customer.rate)`.
+
+### Joins and common table expressions
+
+Not supported yet: `WITH RECURSIVE`, `NATURAL JOIN`, and outer joins without an
+equality condition.
 
 ## Query optimizer
 
