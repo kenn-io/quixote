@@ -1083,6 +1083,11 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
         Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
       }
     } else {
+      std::optional<int64_t> batch_time_us;
+      if (statements.size() == 1 && param_rows.size() > 1) {
+        batch_time_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+      }
       for (const auto& params : param_rows) {
         for (size_t i = 0; i < statements.size(); ++i) {
           if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
@@ -1090,7 +1095,7 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
           const bool last = i + 1 == statements.size();
           if (ProducesRows(stmt)) {
             // Queries run as this statement's own stream, so StatementCancel stops only them.
-            const Query planned = sql::PlanStatement(session, stmt, no_tables, params);
+            const Query planned = sql::PlanStatement(session, stmt, no_tables, params, {}, batch_time_us);
             if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
             auto execution = StartStream(planned, *st.connection, execution_op.epoch);
             st.SetActive(execution);
@@ -1125,7 +1130,7 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
             // session and the operation cancellation token checked during planning,
             // collection startup, and publication.
             ScopedFlag ddl(st.ddl_running);
-            result = sql::ExecuteStatement(session, stmt, no_tables, {}, params, cancelled);
+            result = sql::ExecuteStatement(session, stmt, no_tables, {}, params, cancelled, {}, batch_time_us);
           }
           if (result.rows_affected >= 0) {
             affected += result.rows_affected;

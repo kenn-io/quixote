@@ -476,6 +476,25 @@ def test_current_date_and_timestamp():
         lazy_q = session.sql("SELECT now() AS ts")
         assert pa.table(lazy_q.collect())["ts"].to_pylist() == pa.table(lazy_q.collect())["ts"].to_pylist()
 
+        # Quoted vs unquoted ordinary columns remain structurally equal in GROUP BY and DISTINCT ORDER BY.
+        for eq_sql in [
+            'SELECT a + 1 AS v FROM ord_t GROUP BY "a" + 1 ORDER BY 1',
+            'SELECT DISTINCT a + 1 AS v FROM ord_t ORDER BY "a" + 1',
+        ]:
+            got_e, want_e = pa.table(session.sql(eq_sql).collect()), db.sql(eq_sql).to_arrow_table()
+            assert got_e.schema.types == want_e.schema.types, eq_sql
+            assert got_e.to_pylist() == want_e.to_pylist(), eq_sql
+
+        # Multi-row ADBC bound INSERT shares one statement timestamp across all bound rows.
+        adbc_dbapi = pytest.importorskip("adbc_driver_manager.dbapi")
+        import quixote.adbc as qadbc
+        _ = adbc_dbapi
+        with qadbc.connect(db_kwargs={"quixote.cpu_threads": "2"}) as conn, conn.cursor() as cur:
+            cur.execute("CREATE TABLE adbc_log (id INT, ts TIMESTAMPTZ)")
+            cur.executemany("INSERT INTO adbc_log VALUES (?, now())", [(i,) for i in range(50)])
+            cur.execute("SELECT count(DISTINCT ts) AS n, count(*) AS c FROM adbc_log")
+            assert cur.fetch_arrow_table().to_pydict() == {"n": [1], "c": [50]}
+
         # Passing arguments or calling current_timestamp() with parens is rejected (matches DuckDB).
         for bad in ["SELECT now(1)", "SELECT today(1)", "SELECT current_date(1)"]:
             with pytest.raises(ValueError):

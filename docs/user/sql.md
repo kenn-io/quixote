@@ -190,6 +190,11 @@ yet. An unsupported form raises `NotImplementedError` or `ValueError`.
   instant). Unquoted `current_date` and `current_timestamp` resolve to a column
   or alias of that name when one is in scope, matching DuckDB.
 
+Not supported yet: unquoted columns or aliases named `current_date` or
+`current_timestamp` in ambiguous joins, compound `ORDER BY` expressions, or
+post-aggregation scopes (quote them as `"current_date"` / `"current_timestamp"`
+so they never fall back to the clock).
+
 ### Strings and patterns
 
 - `concat(...)` skips nulls; `a || b` returns null when either side is null.

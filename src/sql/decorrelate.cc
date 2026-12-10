@@ -552,7 +552,8 @@ bool ContainsSubquery(const ExprAst& ast) {
 }
 
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b) {
-  if (a.kind != b.kind || a.flag != b.flag || a.flag2 != b.flag2 || a.param_index != b.param_index ||
+  const bool same_flag = a.kind == ExprKind::Column ? true : (a.flag == b.flag);
+  if (a.kind != b.kind || !same_flag || a.flag2 != b.flag2 || a.param_index != b.param_index ||
       a.args.size() != b.args.size() || a.physical != b.physical || a.extra != b.extra) {
     return false;
   }

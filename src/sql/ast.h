@@ -307,7 +307,8 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
                                     ExecutionOptions options,
                                     const std::vector<BoundParam>& params = {},
                                     const std::function<bool()>& cancelled = {},
-                                    const TableResolver& resolver = {});
+                                    const TableResolver& resolver = {},
+                                    std::optional<int64_t> statement_time_us = std::nullopt);
 
 // EXPLAIN ANALYZE in two parts, for callers that run the profiled query as their
 // own stream: the query an EXPLAIN statement describes, and the one-row "plan"
