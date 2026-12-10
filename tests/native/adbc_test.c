@@ -548,24 +548,6 @@ static void* RunExplain(void* arg) {
   return NULL;
 }
 
-struct StreamRun {
-  struct AdbcStatement* stmt;
-  struct ArrowArrayStream stream;
-  AdbcStatusCode status;
-  int started;
-  int finished;
-};
-
-static void* RunStream(void* arg) {
-  struct StreamRun* run = arg;
-  struct AdbcError error = ADBC_ERROR_INIT;
-  __atomic_store_n(&run->started, 1, __ATOMIC_RELEASE);
-  run->status = driver.StatementExecuteQuery(run->stmt, &run->stream, NULL, &error);
-  if (error.release) error.release(&error);
-  __atomic_store_n(&run->finished, 1, __ATOMIC_RELEASE);
-  return NULL;
-}
-
 /* EXPLAIN ANALYZE reports a profile, and cancelling it leaves other statements' streams. */
 static void ExplainAnalyzeIsOwnedByItsStatement(struct AdbcConnection* conn) {
   struct AdbcStatement explain = {0}, other = {0};
@@ -1037,7 +1019,7 @@ static void InvalidUnalignedAndExtensionParams(struct AdbcConnection* conn) {
     CHECK(Update(conn, "DROP TABLE kept_ddl", NULL) == ADBC_STATUS_OK);
   }
 
-  /* Multi-row bound-parameter queries honor ConnectionCancel even while another stream is open. */
+  /* Multi-row bound-parameter streams support StatementCancel (isolated) and ConnectionCancel. */
   {
     struct AdbcStatement held = {0}, multi = {0};
     OK(driver.StatementNew(conn, &held, &ok_error));
@@ -1048,37 +1030,27 @@ static void InvalidUnalignedAndExtensionParams(struct AdbcConnection* conn) {
     OK(driver.StatementNew(conn, &multi, &ok_error));
     OK(driver.StatementSetSqlQuery(&multi, "SELECT count(*) AS n FROM wide a, wide b, wide c WHERE a.x >= ?",
                                    &ok_error));
-    int64_t params[8];
-    for (int i = 0; i < 8; ++i) params[i] = i;
+    const int64_t params[2] = {0, 1};
     struct ArrowSchema pschema = {0};
     struct ArrowArray parray = {0};
-    MakeInt64Batch("p", params, 8, &pschema, &parray);
+    MakeInt64Batch("p", params, 2, &pschema, &parray);
     OK(driver.StatementBind(&multi, &parray, &pschema, &ok_error));
 
-    struct StreamRun mrun = {&multi, {0}, ADBC_STATUS_OK, 0, 0};
-    TestThread mthread;
-    CHECK(TestThreadCreate(&mthread, RunStream, &mrun) == 0);
-    while (!__atomic_load_n(&mrun.started, __ATOMIC_ACQUIRE)) {}
-    /* Cancel via StatementCancel once executing starts, or via ConnectionCancel while held_stream is open. */
-    int mcancelled = 0;
-    for (int i = 0; i < 60000 && !mcancelled && !__atomic_load_n(&mrun.finished, __ATOMIC_ACQUIRE); ++i) {
-      struct AdbcError err = ADBC_ERROR_INIT;
-      mcancelled = driver.StatementCancel(&multi, &err) == ADBC_STATUS_OK;
-      if (err.release) err.release(&err);
-    }
-    if (!mcancelled) {
-      OK(driver.ConnectionCancel(conn, &ok_error));
-    }
-    CHECK(TestThreadJoin(&mthread) == 0);
-    if (mrun.status == ADBC_STATUS_OK) {
-      CHECK(mrun.stream.release != NULL);
-      struct ArrowArray batch = {0};
-      CHECK(mrun.stream.get_next(&mrun.stream, &batch) != 0);
-      mrun.stream.release(&mrun.stream);
-    } else {
-      CHECK(mrun.status == ADBC_STATUS_CANCELLED);
-      CHECK(mrun.stream.release == NULL);
-    }
+    struct ArrowArrayStream out_stream = {0};
+    OK(driver.StatementExecuteQuery(&multi, &out_stream, NULL, &ok_error));
+    OK(driver.StatementCancel(&multi, &ok_error));
+    struct ArrowArray batch = {0};
+    CHECK(out_stream.get_next(&out_stream, &batch) == ECANCELED);
+    out_stream.release(&out_stream);
+    int64_t kept_sum = 0;
+    CHECK(ReadInt64Sum(&held_stream, &kept_sum) == 3 && kept_sum == 6);
+
+    /* ConnectionCancel stops both an open stream and a multi-row stream, leaving busy at zero. */
+    OK(driver.StatementExecuteQuery(&held, &held_stream, NULL, &ok_error));
+    OK(driver.StatementExecuteQuery(&multi, &out_stream, NULL, &ok_error));
+    OK(driver.ConnectionCancel(conn, &ok_error));
+    CHECK(out_stream.get_next(&out_stream, &batch) != 0);
+    out_stream.release(&out_stream);
     held_stream.release(&held_stream);
     OK(driver.StatementRelease(&multi, &ok_error));
     OK(driver.StatementRelease(&held, &ok_error));

@@ -1025,6 +1025,83 @@ void ReviewRegressionTests() {
       CHECK(calls == 3 && blocking_copy->cancelled_);
     }
 
+    // Cancellation arriving after sink publication (MarkPublished) but before Write finishes
+    // preserves success for both explicit SinkExecution::Cancel() and Session::Cancel().
+    {
+      struct PublishedThenHoldSink final : detail::QuerySink {
+        detail::InvokeResult Prepare(detail::QueryState& query, detail::OutputState& output, std::size_t) override {
+          std::lock_guard lock(output.mutex);
+          if (output.batch) {
+            output.batch.reset();
+            query.Wake();
+            return detail::InvokeResult::Ready;
+          }
+          if (output.finished) {
+            finished_ = true;
+            query.Wake();
+            return detail::InvokeResult::Finished;
+          }
+          return detail::InvokeResult::Waiting;
+        }
+        detail::InvokeResult Write(detail::QueryState& query, std::size_t index) override {
+          std::lock_guard lock(mutex_);
+          if (done_) return detail::InvokeResult::Finished;
+          if (!finished_ || started_) return detail::InvokeResult::Waiting;
+          started_ = true;
+          query.StartIO(index, [this, &query] {
+            query.MarkPublished();
+            {
+              std::lock_guard g(mutex_);
+              published_ = true;
+            }
+            cv_.notify_all();
+            {
+              std::unique_lock g(mutex_);
+              CHECK(cv_.wait_for(g, std::chrono::seconds(5), [&] { return release_; }));
+              done_ = true;
+            }
+            query.Wake();
+          });
+          return detail::InvokeResult::Waiting;
+        }
+        void RequestCancel() noexcept override {}
+        void WaitPublished() {
+          std::unique_lock g(mutex_);
+          CHECK(cv_.wait_for(g, std::chrono::seconds(5), [&] { return published_; }));
+        }
+        void Release() {
+          {
+            std::lock_guard g(mutex_);
+            release_ = true;
+          }
+          cv_.notify_all();
+        }
+        std::mutex mutex_;
+        std::condition_variable cv_;
+        std::atomic<bool> finished_{false};
+        bool started_ = false, published_ = false, release_ = false, done_ = false;
+      };
+      auto sink = std::make_shared<PublishedThenHoldSink>();
+      Session pub_s(rt, 4 << 20);
+      detail::FileFormatSqlHooks hooks;
+      hooks.write = [sink](const Query& query, const std::string&, std::string_view, bool, ExecutionOptions opts,
+                           const std::function<bool()>&) {
+        return detail::QueryAccess::StartSink(
+            query, [sink](const Schema&, std::shared_ptr<detail::QueryBudget>, std::size_t) { return sink; }, 1, opts);
+      };
+      detail::CatalogAccess::SetFormatHooks(pub_s, "parquet", std::move(hooks));
+      auto stmt_pub = sql::ParseStatement("COPY (SELECT 1 AS x) TO 'published.parquet' (FORMAT PARQUET)");
+      calls = 0;
+      (void)sql::ExecuteStatement(pub_s, stmt_pub, {}, {}, {}, [&] {
+        if (++calls < 3) return false;
+        sink->WaitPublished();
+        pub_s.Cancel();  // Session::Cancel while query is still Phase::Active after MarkPublished
+        sink->Release();
+        return true;     // Also triggers running.Cancel() in CopyAst while still active/draining
+      });
+      CHECK(calls == 3);
+    }
+
     // Cancel after a startup failure preserves the first error instead of masking it as Cancelled.
     {
       struct FailingSource final : BatchSource {

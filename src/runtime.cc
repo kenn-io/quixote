@@ -162,6 +162,7 @@ struct RuntimeState : MemoryObserver {
   }
 
   void CancelLocked(QueryState& query) noexcept {
+    if (query.published_) return;
     try { throw EngineError(ErrorCode::Cancelled, "query cancelled"); }
     catch (...) { FailLocked(query, std::current_exception()); }
   }
@@ -836,6 +837,19 @@ void QueryState::Fail(std::exception_ptr error) noexcept {
     if (error) runtime_->FailLocked(*this, std::move(error));
   }
   runtime_->Pump();
+}
+
+void QueryState::MarkPublished() noexcept {
+  if (IsForkedChild()) return;
+  std::lock_guard lock(runtime_->mutex);
+  published_ = true;
+  if (error_) {
+    try {
+      std::rethrow_exception(error_);
+    } catch (const EngineError& e) {
+      if (e.code() == ErrorCode::Cancelled) error_ = nullptr;
+    } catch (...) {}
+  }
 }
 
 void QueryState::FinishOutput() noexcept {

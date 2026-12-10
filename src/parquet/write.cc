@@ -913,6 +913,7 @@ class Writer final : public QuerySink {
       if (chunk->final) {
         if (cancelled_ || query.IsTerminal()) throw EngineError(ErrorCode::Cancelled, "Parquet write cancelled");
         file_->Finish();
+        query.MarkPublished();
         written_ = true;
       }
       chunk.reset();

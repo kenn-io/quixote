@@ -53,6 +53,8 @@ class QueryState {
   bool IsForkedChild() const noexcept;
   void Cancel() noexcept;
   void Fail(std::exception_ptr error) noexcept;
+  // A sink has durably published its output; later cancellations must not fail it.
+  void MarkPublished() noexcept;
   // The complete result was handed off; drain without resuming producers.
   void FinishOutput() noexcept;
   bool WaitFor(std::chrono::milliseconds duration) const;
@@ -96,6 +98,7 @@ class QueryState {
   std::atomic<uint64_t>& IoWord(std::size_t index) noexcept;
   std::atomic<bool> terminal_{false};
   bool hook_needed_ = false, hook_running_ = false, hook_called_ = false;
+  bool published_ = false;
   bool serial_start_;
 };
 

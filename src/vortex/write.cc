@@ -94,6 +94,7 @@ class Writer final : public QuerySink {
       // arrived meanwhile must not publish. Only the rename itself remains.
       if (IsCancelled() || query.IsTerminal()) throw EngineError(ErrorCode::Cancelled, "Vortex write cancelled");
       output_.Publish();
+      query.MarkPublished();
       {
         std::lock_guard done(mutex_);
         published_ = true;
