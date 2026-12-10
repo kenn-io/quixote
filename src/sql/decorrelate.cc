@@ -1983,7 +1983,8 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
               if (t.unit() == TimeUnit::Milli) return "TIMESTAMP_MS";
               if (t.unit() == TimeUnit::Nano) return "TIMESTAMP_NS";
               return "TIMESTAMP";
-            case TypeId::kTime32: case TypeId::kTime64: return "TIME";
+            case TypeId::kTime32: case TypeId::kTime64:
+              return t.unit() == TimeUnit::Nano ? "TIME_NS" : "TIME";
             case TypeId::kList: case TypeId::kLargeList:
               return self(self, t.value_field().type) + "[]";
             case TypeId::kMap:
@@ -1992,7 +1993,18 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
               std::string s = "STRUCT(";
               for (size_t i = 0; i < t.fields().size(); ++i) {
                 if (i) s += ", ";
-                s += t.fields()[i].name + " " + self(self, t.fields()[i].type);
+                const auto& fname = t.fields()[i].name;
+                const bool simple = !fname.empty() &&
+                    (std::isalpha(static_cast<unsigned char>(fname[0])) || fname[0] == '_') &&
+                    std::all_of(fname.begin(), fname.end(), [](unsigned char c) { return std::isalnum(c) || c == '_'; });
+                if (simple) {
+                  s += fname;
+                } else {
+                  s += '"';
+                  for (char c : fname) { if (c == '"') s += '"'; s += c; }
+                  s += '"';
+                }
+                s += " " + self(self, t.fields()[i].type);
               }
               return s + ")";
             }

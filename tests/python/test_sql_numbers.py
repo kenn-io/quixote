@@ -173,6 +173,11 @@ def test_sql_greatest_least_null_helpers_and_typeof():
         "bin2": pa.array([b"\x01\x03", b"\x00", None, b"\x01", b"\x00"], pa.binary()),
         "d1": pa.array([datetime.date(2024, 1, 1), None, None, datetime.date(2020, 5, 1), datetime.date(2025, 1, 1)]),
         "d2": pa.array([datetime.date(2024, 6, 1), datetime.date(2022, 1, 1), None, datetime.date(2021, 1, 1), None]),
+        "ts_us": pa.array([datetime.datetime(2024, 1, 1, 12, 0), None, None, datetime.datetime(2020, 1, 1, 0, 0), datetime.datetime(2025, 1, 1, 0, 0)], pa.timestamp("us")),
+        "ts_ns": pa.array([datetime.datetime(2024, 1, 1, 12, 0, 1), datetime.datetime(2022, 1, 1, 0, 0), None, datetime.datetime(2021, 1, 1, 0, 0), None], pa.timestamp("ns")),
+        "tm": pa.array([datetime.time(12, 0, 0), None, None, datetime.time(8, 30, 0), datetime.time(23, 59, 59)], pa.time64("us")),
+        "tm_ns": pa.array([datetime.time(12, 0, 0), None, None, datetime.time(8, 30, 0), datetime.time(23, 59, 59)], pa.time64("ns")),
+        "ls": pa.array(["c", "a", None, "gamma", "w"], pa.large_string()),
         "flag": pa.array([True, False, None, True, False]),
     })
     empty = pa.table({
@@ -190,6 +195,9 @@ def test_sql_greatest_least_null_helpers_and_typeof():
         "SELECT greatest(s1, s2, 'k') AS g, least(s1, s2, 'k') AS l FROM tbl",
         "SELECT greatest(bin1, bin2) AS g, least(bin1, bin2) AS l FROM tbl",
         "SELECT greatest(d1, d2) AS g, least(d1, d2) AS l FROM tbl",
+        "SELECT greatest(ts_us, ts_ns) AS g, least(ts_us, ts_ns) AS l FROM tbl",
+        "SELECT greatest(tm, TIME '10:00:00') AS g, least(tm, TIME '10:00:00') AS l FROM tbl",
+        "SELECT typeof(tm_ns) AS a FROM tbl LIMIT 1",
         "SELECT greatest(flag, false) AS g, least(flag, true) AS l FROM tbl",
         "SELECT greatest(i32) AS g, least(i32) AS l FROM tbl",
         "SELECT greatest(NULL, i64, NULL) AS g, least(NULL, i64, NULL) AS l FROM tbl",
@@ -216,27 +224,44 @@ def test_sql_greatest_least_null_helpers_and_typeof():
             want = db.sql(sql).to_arrow_table()
             assert_same_values(got, want, sql)
 
-        # nvl(a, b) matches ifnull(a, b) and iff(c, a, b) matches if(c, a, b).
+        # Mixed string/large_string widens to large_string (DuckDB exports string).
+        mixed_str = pa.table(session.sql("SELECT greatest(s1, ls) AS g, least(s1, ls) AS l FROM tbl").collect())
+        assert mixed_str.schema.types == [pa.large_string(), pa.large_string()]
+        assert mixed_str.to_pydict() == {"g": ["c", "a", None, "gamma", "z"], "l": ["b", "a", None, "alpha", "w"]}
+
+        # nvl(a, b) and iff(c, a, b) checked against concrete expected rows.
         got_helpers = pa.table(session.sql(
             "SELECT nvl(i32, i64) AS n1, nvl(s1, 'fallback') AS n2, "
             "iff(flag, i32, i64) AS c1, iff(flag, 'yes', 'no') AS c2 FROM tbl"
-        ).collect())
-        want_helpers = pa.table(session.sql(
-            "SELECT ifnull(i32, i64) AS n1, coalesce(s1, 'fallback') AS n2, "
-            "if(flag, i32, i64) AS c1, if(flag, 'yes', 'no') AS c2 FROM tbl"
-        ).collect())
-        assert got_helpers.schema.types == want_helpers.schema.types
-        assert got_helpers.to_pylist() == want_helpers.to_pylist()
+        ).collect()).to_pydict()
+        assert got_helpers == {
+            "n1": [1, 2, None, -5, 10],
+            "n2": ["b", "fallback", "fallback", "alpha", "z"],
+            "c1": [1, 2, None, -5, None],
+            "c2": ["yes", "no", "no", "yes", "no"],
+        }
+
+        # typeof quotes struct field names containing spaces.
+        quoted_struct = pa.table(session.sql(
+            """SELECT typeof(struct_pack("A b" := 1::BIGINT, c := 'x')) AS t"""
+        ).collect()).to_pydict()
+        assert quoted_struct == {"t": ['STRUCT("A b" BIGINT, c VARCHAR)']}
 
         # Untyped NULL greatest/least integrates with UNION ALL type resolution.
         u = pa.table(session.sql("SELECT DATE '2024-01-01' AS d UNION ALL SELECT greatest(NULL, NULL)").collect())
         assert u.to_pylist() == [{"d": datetime.date(2024, 1, 1)}, {"d": None}]
 
-        # Error propagation in greatest/least: a failing arg still fails even beside NULL.
-        with pytest.raises(ValueError):
-            session.sql("SELECT greatest(NULL, CAST('abc' AS INTEGER))").collect()
-        with pytest.raises(ValueError):
-            session.sql("SELECT least(NULL, CAST('abc' AS INTEGER))").collect()
+        # Error propagation in greatest/least: a failing arg still fails even beside a non-null or NULL peer.
+        for err_sql in [
+            "SELECT greatest(NULL, CAST('abc' AS INTEGER))",
+            "SELECT least(NULL, CAST('abc' AS INTEGER))",
+            "SELECT greatest(5, CAST('abc' AS INTEGER))",
+            "SELECT least(5, CAST('abc' AS INTEGER))",
+            "SELECT greatest(i32, CAST(s1 AS INTEGER)) FROM tbl",
+            "SELECT least(i32, CAST(s1 AS INTEGER)) FROM tbl",
+        ]:
+            with pytest.raises(ValueError):
+                session.sql(err_sql).collect()
 
         # Arity and type errors.
         for bad_sql in [

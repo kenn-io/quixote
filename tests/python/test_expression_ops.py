@@ -308,6 +308,8 @@ def test_python_greatest_and_least():
         "s2": pa.array(["a", "m", None, "y"], pa.string()),
         "d1": pa.array([Decimal("1.5"), None, None, Decimal("-2.0")], pa.decimal128(4, 1)),
         "d2": pa.array([Decimal("1.25"), Decimal("0.50"), None, Decimal("-2.50")], pa.decimal128(5, 2)),
+        "b1": pa.array([True, False, None, False]),
+        "b2": pa.array([False, True, None, False]),
     })
     with make_runtime() as rt, qe.Session(rt) as s:
         q = s.from_arrow(batch)
@@ -320,6 +322,8 @@ def test_python_greatest_and_least():
             qe.least(qe.col("s1"), qe.col("s2")).alias("ls"),
             qe.greatest(qe.col("d1"), qe.col("d2")).alias("gd"),
             qe.least(qe.col("d1"), qe.col("d2")).alias("ld"),
+            qe.greatest(qe.col("b1"), qe.col("b2")).alias("gb"),
+            qe.least(qe.col("b1"), qe.col("b2")).alias("lb"),
         ).collect()).to_pydict()
         assert res["gi"] == [5, 2, None, 10]
         assert res["li"] == [1, 2, None, 4]
@@ -329,6 +333,8 @@ def test_python_greatest_and_least():
         assert res["ls"] == ["a", "m", None, "y"]
         assert res["gd"] == [Decimal("1.50"), Decimal("0.50"), None, Decimal("-2.00")]
         assert res["ld"] == [Decimal("1.25"), Decimal("0.50"), None, Decimal("-2.50")]
+        assert res["gb"] == [True, True, None, False]
+        assert res["lb"] == [False, False, None, False]
 
         with pytest.raises((TypeError, ValueError)):
             qe.greatest(qe.col("a"))
