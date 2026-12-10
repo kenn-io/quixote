@@ -1,10 +1,15 @@
 # SPDX-License-Identifier: MIT
 """Behavioral tests for parallel TopK with string payloads when spill is configured."""
 
+import os
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import quixote as qe
+
+requires_parquet = pytest.mark.skipif(
+    not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires Parquet support"
+)
 
 
 @pytest.mark.parametrize("mode", ["collect", "stream"])
@@ -99,6 +104,7 @@ def _write_wide_string_parquet(path, num_batches: int, rows_per_batch: int, pad_
     return expected_rows
 
 
+@requires_parquet
 def test_topk_string_payload_tight_budget_preserves_spill_path(tmp_path):
     # Under a budget between 16 and 64 MiB with budget-charged wide strings,
     # string top-K must stay on the spill-capable serial sort path, spill to
@@ -133,6 +139,7 @@ def test_topk_string_payload_tight_budget_preserves_spill_path(tmp_path):
     assert list(spill_dir.iterdir()) == []
 
 
+@requires_parquet
 @pytest.mark.parametrize("mode", ["collect", "stream"])
 def test_parallel_topk_wide_charged_strings_spill_transition(tmp_path, mode):
     # Under a 64 MiB budget with spill configured and k <= 1024, MakeSortPipeline
