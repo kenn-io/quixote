@@ -1442,6 +1442,24 @@ auto ColumnRef(size_t index, Type type, bool nullable) {
   return std::make_shared<BoundExpr>(BoundExpr{Op::Column, type, nullable, index});
 }
 
+bool BoundExprEqual(const std::shared_ptr<const BoundExpr>& a, const std::shared_ptr<const BoundExpr>& b) {
+  if (a == b) return true;
+  if (!a || !b) return false;
+  if (a->op != b->op || a->type != b->type || a->nullable != b->nullable || a->column != b->column ||
+      a->value != b->value || a->decimal != b->decimal || a->text != b->text || a->length != b->length ||
+      a->membership != b->membership || a->regex != b->regex || a->fields.size() != b->fields.size()) {
+    return false;
+  }
+  if (!BoundExprEqual(a->left, b->left) || !BoundExprEqual(a->right, b->right) ||
+      !BoundExprEqual(a->otherwise, b->otherwise)) {
+    return false;
+  }
+  for (size_t i = 0; i < a->fields.size(); ++i) {
+    if (!BoundExprEqual(a->fields[i], b->fields[i])) return false;
+  }
+  return true;
+}
+
 // A group has at least one row, so its ANY_VALUE of a value that is never
 // null is never null. A reduction without keys still returns a row for no
 // input, and that row is null.
@@ -1585,7 +1603,8 @@ BoundPlan BindDistinctAggregates(const BoundPlan& input, const std::vector<Expr>
       auto value = reduction->left;
       if (is_distinct && value->type.is_nested())
         throw EngineError(ErrorCode::Type, "nested distinct keys are unsupported");
-      auto found = std::ranges::find(distinct_inputs, value);
+      auto found = std::ranges::find_if(
+          distinct_inputs, [&](const auto& existing) { return BoundExprEqual(existing, value); });
       if (is_distinct && found != distinct_inputs.end()) {
         reduction->left = ColumnRef(distinct_columns[found - distinct_inputs.begin()], value->type, value->nullable);
       } else {

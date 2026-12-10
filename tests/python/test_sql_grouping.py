@@ -1,5 +1,6 @@
 """SQL grouping forms and aggregates compared against DuckDB."""
 from decimal import Decimal
+import math
 import pyarrow as pa
 import pytest
 import quixote as qe
@@ -198,7 +199,7 @@ def test_sum_avg_distinct_matches_duckdb():
         "k": pa.array([1, 1, 1, 1, 2, 2, 3, 3, None, None], pa.int64()),
         "x": pa.array([10, 10, 20, None, None, None, 5, 5, 3, 3], pa.int64()),
         "y": pa.array([1, 2, 2, 3, 4, 4, None, 6, 1, 2], pa.int64()),
-        "f": pa.array([1.5, 1.5, 2.5, -0.0, 0.0, None, None, None, 4.0, 4.0], pa.float64()),
+        "f": pa.array([-0.0, 0.0, 1.0, 1.0, None, None, float("nan"), float("nan"), 4.0, 4.0], pa.float64()),
         "d": pa.array(
             [Decimal("1.25"), Decimal("1.25"), Decimal("2.50"), None, None, None,
              Decimal("3.00"), Decimal("3.00"), Decimal("0.50"), Decimal("0.50")],
@@ -254,9 +255,39 @@ def test_sum_avg_distinct_matches_duckdb():
         for sql in queries:
             got = pa.table(session.sql(sql).collect()).to_pylist()
             want = db.sql(sql).to_arrow_table().to_pylist()
-            assert got == want, sql
+            assert len(got) == len(want), sql
+            for gr, wr in zip(got, want):
+                assert gr.keys() == wr.keys(), sql
+                for col_name in gr:
+                    gv, wv = gr[col_name], wr[col_name]
+                    if isinstance(gv, float) and isinstance(wv, float) and math.isnan(gv) and math.isnan(wv):
+                        continue
+                    assert gv == wv, (sql, col_name, gv, wv)
 
-        # Result types and overflow match plain sum/avg across all numeric types.
+        # Verify plan selection: single distinct operand (including shared expressions/FILTER)
+        # uses BindDistinct or GroupTwice without MarkDistinct; two distinct operands use MarkDistinct.
+        assert "mark distinct" not in session.sql(
+            "SELECT k, sum(DISTINCT x), avg(DISTINCT x) FROM t GROUP BY k"
+        ).explain().lower()
+        assert "mark distinct" not in session.sql(
+            "SELECT k, sum(DISTINCT x + 1), avg(DISTINCT x + 1) FROM t GROUP BY k"
+        ).explain().lower()
+        assert "mark distinct" not in session.sql(
+            "SELECT k, sum(DISTINCT x) FILTER (WHERE y > 1), avg(DISTINCT x) FILTER (WHERE y > 1) FROM t GROUP BY k"
+        ).explain().lower()
+        assert "mark distinct" not in session.sql(
+            "SELECT k, sum(DISTINCT x), avg(DISTINCT x), sum(y), count(*) FROM t GROUP BY k"
+        ).explain().lower()
+        assert "mark distinct" in session.sql(
+            "SELECT k, sum(DISTINCT x), avg(DISTINCT y) FROM t GROUP BY k"
+        ).explain().lower()
+
+        # Default column names match DuckDB.
+        unaliased_sql = "SELECT sum(DISTINCT x), avg(DISTINCT x) FROM t"
+        assert pa.table(session.sql(unaliased_sql).collect()).schema.names == db.sql(unaliased_sql).to_arrow_table().schema.names
+
+        # Result types and overflow match plain sum/avg across all numeric types, in both
+        # single-operand and multi-distinct (MarkDistinct sort) plans.
         typed_cases = [
             (pa.int8(), [10, 10, 20, None], pa.int64()),
             (pa.int16(), [100, 100, -50, None], pa.int64()),
@@ -274,7 +305,11 @@ def test_sum_avg_distinct_matches_duckdb():
              pa.decimal128(38, 2)),
         ]
         for arrow_type, vals, expected_sum_type in typed_cases:
-            tbl = pa.table({"k": pa.array([1] * len(vals), pa.int64()), "v": pa.array(vals, arrow_type)})
+            tbl = pa.table({
+                "k": pa.array([1] * len(vals), pa.int64()),
+                "k2": pa.array(list(range(len(vals))), pa.int64()),
+                "v": pa.array(vals, arrow_type),
+            })
             session.register("typed", tbl)
             got = pa.table(session.sql("SELECT sum(DISTINCT v) AS sd, avg(DISTINCT v) AS ad FROM typed").collect())
             # Compare against plain sum/avg over deduplicated values.
@@ -285,17 +320,20 @@ def test_sum_avg_distinct_matches_duckdb():
             assert got.schema.field("ad").type == pa.float64(), arrow_type
             assert got.schema == want.schema, arrow_type
             assert got.to_pylist() == want.to_pylist(), arrow_type
-            # Also exercise sorting path (two distinct columns or wide decimal beside plain sum).
-            got_sort = pa.table(session.sql(
-                "SELECT k, sum(DISTINCT v) AS sd, avg(DISTINCT v) AS ad, sum(v) AS ps FROM typed GROUP BY k"
-            ).collect())
+            # Second distinct operand forces the MarkDistinct sort plan for every type.
+            sort_q = session.sql(
+                "SELECT k, sum(DISTINCT v) AS sd, avg(DISTINCT v) AS ad, count(DISTINCT k2) AS c2 "
+                "FROM typed GROUP BY k"
+            )
+            assert "mark distinct" in sort_q.explain().lower(), arrow_type
+            got_sort = pa.table(sort_q.collect())
             assert got_sort.schema.field("sd").type == expected_sum_type, arrow_type
             assert got_sort.schema.field("ad").type == pa.float64(), arrow_type
             assert got_sort.column("sd").to_pylist() == want.column("sd").to_pylist(), arrow_type
             assert got_sort.column("ad").to_pylist() == want.column("ad").to_pylist(), arrow_type
 
         # Decimal overflow: duplicates that fit when deduplicated succeed even if plain sum overflows;
-        # distinct sum past 38 digits raises the same overflow error as plain sum.
+        # distinct sum past 38 digits raises the same overflow error in all three plans.
         big = Decimal("9" * 37)
         session.register("dec_fit", pa.table({"v": pa.array([big] * 12 + [Decimal(1)], pa.decimal128(38, 0))}))
         assert pa.table(session.sql("SELECT sum(DISTINCT v) AS s FROM dec_fit").collect()).to_pydict() == {
@@ -304,9 +342,18 @@ def test_sum_avg_distinct_matches_duckdb():
         with pytest.raises(ValueError, match="overflow"):
             session.sql("SELECT sum(v) FROM dec_fit").collect()
         big2 = Decimal("9" * 38)
-        session.register("dec_ovf", pa.table({"v": pa.array([big2, big2, Decimal(1)], pa.decimal128(38, 0))}))
-        with pytest.raises(ValueError, match="overflow"):
-            session.sql("SELECT sum(DISTINCT v) FROM dec_ovf").collect()
+        session.register("dec_ovf", pa.table({
+            "k": pa.array([1, 1, 1], pa.int64()),
+            "k2": pa.array([1, 2, 3], pa.int64()),
+            "v": pa.array([big2, big2, Decimal(1)], pa.decimal128(38, 0)),
+        }))
+        for ovf_sql in [
+            "SELECT sum(DISTINCT v) FROM dec_ovf",
+            "SELECT k, sum(DISTINCT v), count(*) FROM dec_ovf GROUP BY k",
+            "SELECT k, sum(DISTINCT v), count(DISTINCT k2) FROM dec_ovf GROUP BY k",
+        ]:
+            with pytest.raises(ValueError, match="overflow"):
+                session.sql(ovf_sql).collect()
 
         # Error cases
         for bad in [
