@@ -822,6 +822,7 @@ void Bind(nb::module_& module) {
     }, "length"_a, "pad"_a = " ")
     .def("repeat", [](const Expr& self, nb::handle count) { return self.Repeat(Expression(count)); }, "count"_a)
     .def("reverse", &Expr::Reverse)
+    .def("strpos", [](const Expr& self, nb::handle needle) { return self.Strpos(Expression(needle)); }, "needle"_a)
     .def("stddev_samp", &Expr::StddevSamp)
     .def("stddev_pop", &Expr::StddevPop)
     .def("var_samp", &Expr::VarSamp)

@@ -1637,6 +1637,14 @@ class Parser {
         while (MatchSym(",")) call.args.push_back(ParseExpr());
       }
       ExpectSym(")");
+    } else if (call.text == "position") {
+      auto needle = ParseConcat();
+      ExpectKw("in");
+      auto haystack = ParseExpr();
+      ExpectSym(")");
+      call.text = "strpos";
+      call.args.push_back(std::move(haystack));
+      call.args.push_back(std::move(needle));
     } else if (call.text == "trim") {
       if (MatchKw("leading")) call.text = "ltrim";
       else if (MatchKw("trailing")) call.text = "rtrim";

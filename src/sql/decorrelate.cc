@@ -708,6 +708,7 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::RPad:
     case Op::Repeat:
     case Op::Reverse:
+    case Op::Strpos:
     case Op::Concat:
     case Op::ConcatWs:
     case Op::Abs:
@@ -2285,6 +2286,18 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         else RecordParamType(st, s, Type::Utf8);
         if (!s.type.is_text()) Fail(ast.args[0].pos, "REVERSE requires a string argument", ErrorCode::Type);
         return {s.expr.Reverse(), s.type, false, nullptr};
+      }
+      if (fn == "strpos" || fn == "instr") {
+        if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
+        auto s = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8);
+        if (s.is_untyped_null) s = CoerceTo(st, std::move(s), Type::Utf8, ast.args[0].pos);
+        else RecordParamType(st, s, Type::Utf8);
+        auto needle = BindExpr(st, ast.args[1], cols, group_env, windows, Type::Utf8);
+        if (needle.is_untyped_null) needle = CoerceTo(st, std::move(needle), Type::Utf8, ast.args[1].pos);
+        else RecordParamType(st, needle, Type::Utf8);
+        if (!s.type.is_text() || !needle.type.is_text())
+          Fail(ast.pos, fn + " requires string arguments", ErrorCode::Type);
+        return {s.expr.Strpos(std::move(needle.expr)), Type::Int64, false, nullptr};
       }
       if (fn == "regexp_matches" || fn == "regexp_like") {
         if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");

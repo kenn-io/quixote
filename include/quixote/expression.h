@@ -107,6 +107,7 @@ class QUIXOTE_EXPORT Expr {
   Expr RPad(Expr length, std::optional<Expr> pad = {}) const;
   Expr Repeat(Expr count) const;
   Expr Reverse() const;
+  Expr Strpos(Expr needle) const;
   Expr Sum() const;
   Expr Count() const;
   Expr CountDistinct() const;

@@ -2439,6 +2439,9 @@ int main() {
       expect_invalid(LitUtf8("hi").LPad(Lit(int64_t{5}), LitUtf8("")));
       expect_invalid(LitUtf8("hi").RPad(Lit(int64_t{5}), LitUtf8("")));
       expect_invalid(LitUtf8("ab").Repeat(Lit(INT64_MAX)));
+      CHECK(Values(q.Select({LitUtf8("café🎉x").Strpos(LitUtf8("🎉"))}).Collect()) == (std::vector<Cell>{5, 5, 5, 5}));
+      CHECK(Values(q.Select({LitUtf8("café🎉x").Strpos(LitUtf8("z"))}).Collect()) == (std::vector<Cell>{0, 0, 0, 0}));
+      CHECK(Values(q.Select({LitUtf8("").Strpos(LitUtf8(""))}).Collect()) == (std::vector<Cell>{1, 1, 1, 1}));
     }
     FixedWidthIntegers();
     DecimalFloat32Limits();

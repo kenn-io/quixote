@@ -509,6 +509,35 @@ def test_slice_pad_repeat_reverse_built_strings_across_batches(contexts):
                 assert out["rp"] == u + pad_text
 
 
+def test_strpos_expr():
+    table = pa.table({
+        "s": pa.array(["hello", "café🎉x", "日本語", "", None, "abc"], pa.string()),
+        "n": pa.array(["l", "🎉", "語", "", "a", None], pa.string()),
+    })
+    large = pa.table({
+        "s": pa.array(["café🎉x", None], pa.large_string()),
+        "n": pa.array(["🎉", "a"], pa.large_string()),
+    })
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        res = pa.table(session.from_arrow(table).select(
+            qe.col("s").strpos(qe.col("n")).alias("col_pos"),
+            qe.col("s").strpos("é").alias("lit_pos"),
+            qe.col("s").strpos("").alias("empty_pos"),
+        ).collect())
+        assert res.schema.types == [pa.int64(), pa.int64(), pa.int64()]
+        assert res.to_pydict() == {
+            "col_pos": [3, 5, 3, 1, None, None],
+            "lit_pos": [0, 4, 0, 0, None, 0],
+            "empty_pos": [1, 1, 1, 1, None, 1],
+        }
+        lres = pa.table(session.from_arrow(large).select(
+            qe.col("s").strpos(qe.col("n")).alias("p"),
+        ).collect())
+        assert lres.to_pydict() == {"p": [5, None]}
+        with pytest.raises(TypeError):
+            session.from_arrow(table).select(qe.col("s").strpos(123)).collect()
+
+
 def test_modulo_errors_only_on_selected_valid_rows():
     with make_runtime() as rt, qe.Session(rt) as s:
         q = s.from_arrow(pa.record_batch({"a": [5, None, 7], "b": [0, 0, 2], "use": [False, True, True]}))

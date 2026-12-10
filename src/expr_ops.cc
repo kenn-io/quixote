@@ -817,6 +817,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           out.strings[row] = {dst, total};
           break;
         }
+        case Op::Strpos: out.values[row] = StrposString(text_at(row), *ReadString(right, row)); break;
         default: throw EngineError(ErrorCode::Internal, "unexpected scalar operation");
       }
     }

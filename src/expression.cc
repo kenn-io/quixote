@@ -353,6 +353,9 @@ Expr Expr::Repeat(Expr count) const {
 Expr Expr::Reverse() const {
   return detail::ExprAccess::Make({detail::Op::Reverse, {}, 0, Type::Utf8, node_});
 }
+Expr Expr::Strpos(Expr needle) const {
+  return detail::ExprAccess::Make({detail::Op::Strpos, {}, 0, Type::Int64, node_, needle.node_});
+}
 Expr Expr::Sum() const { return detail::ExprAccess::Make({detail::Op::Sum, {}, 0, Type::Int64, node_}); }
 Expr Expr::Count() const { return detail::ExprAccess::Make({detail::Op::Count, {}, 0, Type::Int64, node_}); }
 Expr Expr::CountDistinct() const {
@@ -980,6 +983,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       case Op::RPad: name = "rpad"; break;
       case Op::Repeat: name = "repeat"; break;
       case Op::Reverse: name = "reverse"; break;
+      case Op::Strpos: name = "strpos"; break;
       default: throw EngineError(ErrorCode::Internal, "unknown scalar operation");
     }
     if (result->type == Type::Utf8 && type.is_text()) result->type = type;
@@ -1013,6 +1017,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       if ((node.op == Op::Left || node.op == Op::Right || node.op == Op::LPad ||
            node.op == Op::RPad || node.op == Op::Repeat) && !rhs.integer_bits())
         throw EngineError(ErrorCode::Type, name + " requires an integer count");
+      if (node.op == Op::Strpos && !rhs.is_text())
+        throw EngineError(ErrorCode::Type, "strpos requires UTF-8 needle");
       result->right = right.expr;
       result->nullable |= right.field.nullable;
       arguments += ", " + right.field.name;

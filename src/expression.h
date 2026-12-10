@@ -72,6 +72,7 @@ enum class Op {
   RPad,
   Repeat,
   Reverse,
+  Strpos,
   Concat,
   Coalesce,
   Abs,

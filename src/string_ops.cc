@@ -245,4 +245,14 @@ size_t PrefixBytes(std::string_view text, uint64_t chars, size_t* actual_chars) 
   if (actual_chars) *actual_chars = seen;
   return pos;
 }
+
+int64_t StrposString(std::string_view text, std::string_view needle) {
+  if (needle.empty()) return 1;
+  const size_t byte_pos = text.find(needle);
+  if (byte_pos == std::string_view::npos) return 0;
+  int64_t chars = 1;
+  for (size_t i = 0; i < byte_pos; ++i)
+    chars += (static_cast<unsigned char>(text[i]) & 0xc0) != 0x80;
+  return chars;
+}
 }

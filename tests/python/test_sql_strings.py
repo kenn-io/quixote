@@ -103,3 +103,46 @@ def test_string_slice_pad_repeat_reverse_matches_duckdb():
         ]:
             with pytest.raises((TypeError, ValueError)):
                 session.sql(type_err).collect()
+
+
+def test_strpos_instr_position_matches_duckdb():
+    import duckdb
+    table = pa.table({
+        "s": pa.array(["hello", "café🎉x", "日本語", "", None, "aaa", "ab"], pa.string()),
+        "needle": pa.array(["l", "🎉", "語", "", "a", "aa", None], pa.string()),
+    })
+    empty = pa.table({"s": pa.array([], pa.string()), "needle": pa.array([], pa.string())})
+    queries = [
+        "SELECT strpos(s, 'l') AS a, instr(s, 'l') AS b, position('l' IN s) AS c FROM t",
+        "SELECT strpos(s, needle) AS a, instr(s, needle) AS b, position(needle IN s) AS c FROM t",
+        "SELECT strpos(s, '') AS a, position('' IN s) AS b, strpos('', s) AS c, position(s IN '') AS d FROM t",
+        "SELECT strpos('café🎉x', 'é') AS a, strpos('café🎉x', '🎉') AS b, strpos('café🎉x', 'x') AS c",
+        "SELECT position('a' || 'b' IN 'xxaby') AS a, position('b' IN 'a' || 'b') AS b",
+        "SELECT strpos(NULL, 'a') AS a, strpos('a', NULL) AS b, instr(NULL, NULL) AS c, position(NULL IN 'a') AS d, position('a' IN NULL) AS e",
+        "SELECT s FROM t WHERE position('é' IN s) > 0",
+        "SELECT position FROM (VALUES (1::BIGINT), (2::BIGINT)) v(position) ORDER BY position",
+    ]
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        db.register("t", table)
+        session.register("t", table)
+        db.register("e", empty)
+        session.register("e", empty)
+        for sql in queries:
+            got, want = pa.table(session.sql(sql).collect()), db.sql(sql).to_arrow_table()
+            assert got.schema.types == want.schema.types, sql
+            assert got.to_pylist() == want.to_pylist(), sql
+        got_e = pa.table(session.sql("SELECT strpos(s, needle) AS a, position(needle IN s) AS b FROM e").collect())
+        want_e = db.sql("SELECT strpos(s, needle) AS a, position(needle IN s) AS b FROM e").to_arrow_table()
+        assert got_e.schema.types == want_e.schema.types
+        assert got_e.to_pylist() == want_e.to_pylist()
+        for bad in [
+            "SELECT position('a', 'ab')",
+            "SELECT position()",
+            "SELECT strpos('a')",
+            "SELECT strpos('a', 'b', 'c')",
+            "SELECT strpos(123, '1')",
+            "SELECT strpos('123', 1)",
+            "SELECT position(1 IN '123')",
+        ]:
+            with pytest.raises((ValueError, TypeError)):
+                session.sql(bad).collect()
