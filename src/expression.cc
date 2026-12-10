@@ -313,6 +313,28 @@ Expr Expr::Substr(int64_t start, int64_t length) const {
   node.length = length;
   return detail::ExprAccess::Make(std::move(node));
 }
+Expr Expr::Left(Expr count) const {
+  return detail::ExprAccess::Make({detail::Op::Left, {}, 0, Type::Utf8, node_, count.node_});
+}
+Expr Expr::Right(Expr count) const {
+  return detail::ExprAccess::Make({detail::Op::Right, {}, 0, Type::Utf8, node_, count.node_});
+}
+Expr Expr::LPad(Expr length, std::optional<Expr> pad) const {
+  detail::ExprNode node{detail::Op::LPad, {}, 0, Type::Utf8, node_, length.node_};
+  node.otherwise = pad ? pad->node_ : LitUtf8(" ").node_;
+  return detail::ExprAccess::Make(std::move(node));
+}
+Expr Expr::RPad(Expr length, std::optional<Expr> pad) const {
+  detail::ExprNode node{detail::Op::RPad, {}, 0, Type::Utf8, node_, length.node_};
+  node.otherwise = pad ? pad->node_ : LitUtf8(" ").node_;
+  return detail::ExprAccess::Make(std::move(node));
+}
+Expr Expr::Repeat(Expr count) const {
+  return detail::ExprAccess::Make({detail::Op::Repeat, {}, 0, Type::Utf8, node_, count.node_});
+}
+Expr Expr::Reverse() const {
+  return detail::ExprAccess::Make({detail::Op::Reverse, {}, 0, Type::Utf8, node_});
+}
 Expr Expr::Sum() const { return detail::ExprAccess::Make({detail::Op::Sum, {}, 0, Type::Int64, node_}); }
 Expr Expr::Count() const { return detail::ExprAccess::Make({detail::Op::Count, {}, 0, Type::Int64, node_}); }
 Expr Expr::CountDistinct() const {
@@ -926,6 +948,12 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       case Op::Replace: name = "replace"; break;
       case Op::SplitPart: name = "split_part"; break;
       case Op::Substr: name = "substr"; break;
+      case Op::Left: name = "left"; break;
+      case Op::Right: name = "right"; break;
+      case Op::LPad: name = "lpad"; break;
+      case Op::RPad: name = "rpad"; break;
+      case Op::Repeat: name = "repeat"; break;
+      case Op::Reverse: name = "reverse"; break;
       default: throw EngineError(ErrorCode::Internal, "unknown scalar operation");
     }
     if (result->type == Type::Utf8 && type.is_text()) result->type = type;
@@ -954,6 +982,9 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       if (node.op == Op::Concat && !rhs.is_text())
         throw EngineError(ErrorCode::Type, "concat requires UTF-8");
       if (node.op == Op::Concat && rhs.offset_width() == 8) result->type = rhs;
+      if ((node.op == Op::Left || node.op == Op::Right || node.op == Op::LPad ||
+           node.op == Op::RPad || node.op == Op::Repeat) && !rhs.integer_bits())
+        throw EngineError(ErrorCode::Type, name + " requires an integer count");
       result->right = right.expr;
       result->nullable |= right.field.nullable;
       arguments += ", " + right.field.name;
@@ -966,6 +997,16 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       arguments += ", " + std::to_string(node.value) + ", " + std::to_string(node.length);
     } else if (node.op >= Op::StartsWith && node.op <= Op::Like) {
       arguments += ", '" + node.name + "'";
+    }
+    if (node.otherwise) {
+      auto other = Bind(*node.otherwise, input, false, extract);
+      if ((node.op == Op::LPad || node.op == Op::RPad) && !other.field.type.is_text())
+        throw EngineError(ErrorCode::Type, name + " requires UTF-8 padding");
+      if ((node.op == Op::LPad || node.op == Op::RPad) && other.field.type.offset_width() == 8)
+        result->type = other.field.type;
+      result->otherwise = other.expr;
+      result->nullable |= other.field.nullable;
+      arguments += ", " + other.field.name;
     }
     return {result, {name + "(" + arguments + ")", result->type, result->nullable}};
   }

@@ -92,6 +92,12 @@ class QUIXOTE_EXPORT Expr {
   Expr RegexpReplace(std::string pattern, std::string replacement, bool replace_all = false) const;
   Expr SplitPart(std::string delimiter, int64_t part_number) const;
   Expr Substr(int64_t start_1based, int64_t length) const;
+  Expr Left(Expr count) const;
+  Expr Right(Expr count) const;
+  Expr LPad(Expr length, std::optional<Expr> pad = {}) const;
+  Expr RPad(Expr length, std::optional<Expr> pad = {}) const;
+  Expr Repeat(Expr count) const;
+  Expr Reverse() const;
   Expr Sum() const;
   Expr Count() const;
   Expr CountDistinct() const;

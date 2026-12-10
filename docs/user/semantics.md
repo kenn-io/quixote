@@ -133,7 +133,16 @@ at one. These operations preserve nulls and match case exactly.
 empty search string leaves the input unchanged. `split_part(delimiter, part)`
 counts fields from one, or from the end for negative positions. Zero and
 out-of-range positions return an empty string. An empty delimiter splits on
-Unicode code points. Both functions preserve nulls.
+Unicode code points. `left(n)` and `right(n)` keep `n` code points from the
+start or end, or drop `|n|` code points from the opposite end when `n` is
+negative. `lpad(length, pad=" ")` and `rpad(length, pad=" ")` pad with repeated
+code points of `pad` to `length` code points, truncate to the first `length`
+code points when the string is already long enough, return `""` for nonpositive
+lengths, and raise an error if padding is needed with an empty `pad`.
+`repeat(n)` repeats the string `n` times and returns `""` for nonpositive `n`.
+`reverse()` reverses Unicode code points. These functions preserve nulls and
+`Utf8`/`LargeUtf8` offset width (`lpad` and `rpad` widen to `LargeUtf8` if
+either string operand is `LargeUtf8`).
 
 `regexp_like(pattern)` searches anywhere in a string. `regexp_extract(pattern, group=0)`
 returns the first match. Group 0 selects the whole match and groups 1 through 9

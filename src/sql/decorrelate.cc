@@ -647,6 +647,12 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::RegexpExtract:
     case Op::RegexpReplace:
     case Op::SplitPart:
+    case Op::Left:
+    case Op::Right:
+    case Op::LPad:
+    case Op::RPad:
+    case Op::Repeat:
+    case Op::Reverse:
     case Op::Concat:
     case Op::ConcatWs:
     case Op::Abs:
@@ -2073,6 +2079,53 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         return {s.expr.SplitPart(RequireConstString(ast.args[1], "SPLIT_PART delimiter"),
                                  RequireConstInt(ast.args[2], "SPLIT_PART index")),
                 s.type, false, nullptr};
+      }
+      if (fn == "left" || fn == "right" || fn == "repeat") {
+        if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
+        auto s = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8);
+        if (s.is_untyped_null) s = CoerceTo(st, std::move(s), Type::Utf8, ast.args[0].pos);
+        else RecordParamType(st, s, Type::Utf8);
+        auto n = BindExpr(st, ast.args[1], cols, group_env, windows, Type::Int64);
+        if (n.is_untyped_null) n = CoerceTo(st, std::move(n), Type::Int64, ast.args[1].pos);
+        else RecordParamType(st, n, Type::Int64);
+        if (!s.type.is_text()) Fail(ast.args[0].pos, fn + " requires a string argument", ErrorCode::Type);
+        if (!n.type.integer_bits()) Fail(ast.args[1].pos, fn + " requires an integer count", ErrorCode::Type);
+        Expr res = fn == "left" ? s.expr.Left(std::move(n.expr))
+                 : fn == "right" ? s.expr.Right(std::move(n.expr))
+                 : s.expr.Repeat(std::move(n.expr));
+        return {std::move(res), s.type, false, nullptr};
+      }
+      if (fn == "lpad" || fn == "rpad") {
+        if (ast.args.size() != 2 && ast.args.size() != 3) Fail(ast.pos, fn + " requires 2 or 3 arguments");
+        auto s = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8);
+        if (s.is_untyped_null) s = CoerceTo(st, std::move(s), Type::Utf8, ast.args[0].pos);
+        else RecordParamType(st, s, Type::Utf8);
+        auto n = BindExpr(st, ast.args[1], cols, group_env, windows, Type::Int64);
+        if (n.is_untyped_null) n = CoerceTo(st, std::move(n), Type::Int64, ast.args[1].pos);
+        else RecordParamType(st, n, Type::Int64);
+        if (!s.type.is_text()) Fail(ast.args[0].pos, fn + " requires a string argument", ErrorCode::Type);
+        if (!n.type.integer_bits()) Fail(ast.args[1].pos, fn + " requires an integer length", ErrorCode::Type);
+        Type out_t = s.type;
+        std::optional<Expr> pad_expr;
+        if (ast.args.size() == 3) {
+          auto p = BindExpr(st, ast.args[2], cols, group_env, windows, Type::Utf8);
+          if (p.is_untyped_null) p = CoerceTo(st, std::move(p), Type::Utf8, ast.args[2].pos);
+          else RecordParamType(st, p, Type::Utf8);
+          if (!p.type.is_text()) Fail(ast.args[2].pos, fn + " requires a string pad", ErrorCode::Type);
+          if (p.type.offset_width() == 8) out_t = p.type;
+          pad_expr = std::move(p.expr);
+        }
+        Expr res = fn == "lpad" ? s.expr.LPad(std::move(n.expr), std::move(pad_expr))
+                                : s.expr.RPad(std::move(n.expr), std::move(pad_expr));
+        return {std::move(res), out_t, false, nullptr};
+      }
+      if (fn == "reverse") {
+        if (ast.args.size() != 1) Fail(ast.pos, "REVERSE requires 1 argument");
+        auto s = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8);
+        if (s.is_untyped_null) s = CoerceTo(st, std::move(s), Type::Utf8, ast.args[0].pos);
+        else RecordParamType(st, s, Type::Utf8);
+        if (!s.type.is_text()) Fail(ast.args[0].pos, "REVERSE requires a string argument", ErrorCode::Type);
+        return {s.expr.Reverse(), s.type, false, nullptr};
       }
       if (fn == "regexp_matches" || fn == "regexp_like") {
         if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");

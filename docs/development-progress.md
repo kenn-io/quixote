@@ -1284,6 +1284,11 @@ Still open at 64 cores:
   suite against candidate wheels on Linux, macOS and Windows. Parquet does not
   yet read or write non-microsecond timestamps, zones other than UTC or
   time-of-day types.
+- **String slicing and padding (`left`, `right`, `lpad`, `rpad`, `repeat`,
+  `reverse`):** added Unicode code-point kernels using scratch `BuiltText`
+  storage, exposed across C++, Python and SQL. `lpad`/`rpad` also accept a
+  two-argument form defaulting the pad to `' '`, and `left` accepts arbitrary
+  64-bit counts without DuckDB's 32-bit length cap.
 
 ## Vortex scan and writer (on `feature/vortex-scan`)
 

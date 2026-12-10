@@ -266,7 +266,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     result.validity = out.validity.data();
   }
   if (decimal || expr.op == Op::ParseInteger || expr.op == Op::ParseFloat32 || expr.op == Op::DateAddDays || expr.op == Op::DateTrunc || expr.op == Op::Abs ||
-      expr.op == Op::RegexpReplace || left.errors || right.errors || other.errors)
+      expr.op == Op::RegexpReplace || expr.op == Op::LPad || expr.op == Op::RPad || expr.op == Op::Repeat || left.errors || right.errors || other.errors)
     out.errors.assign((count + 7) / 8, 0);
   // Borrow physical string buffers once. Arrow inputs can have unaligned
   // offsets and sliced validity. Call this only after checking the lane.
@@ -297,6 +297,10 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     if (expr.right && expr.op != Op::IfElse && expr.op != Op::Coalesce && expr.op != Op::NullIf && expr.op != Op::Between) {
       valid = valid && Valid(right, row);
       failed = valid && (failed || Failed(right, row));
+    }
+    if (expr.otherwise && expr.op != Op::IfElse && expr.op != Op::Between) {
+      valid = valid && Valid(other, row);
+      failed = valid && (failed || Failed(other, row));
     }
     if (expr.op == Op::NullIf) {
       if (valid && Valid(right, row)) {
@@ -555,6 +559,109 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         }
         case Op::SplitPart: out.strings[row] = SplitPart(text_at(row), expr.text, expr.value); break;
         case Op::Substr: out.strings[row] = Substring(text_at(row), expr.value, expr.length); break;
+        case Op::Left: {
+          const auto n = ReadLane(right, row);
+          const bool neg = n < 0;
+          out.strings[row] = LeftString(text_at(row), static_cast<uint64_t>(neg ? -n : n), neg);
+          break;
+        }
+        case Op::Right: {
+          const auto n = ReadLane(right, row);
+          const bool neg = n < 0;
+          out.strings[row] = RightString(text_at(row), static_cast<uint64_t>(neg ? -n : n), neg);
+          break;
+        }
+        case Op::Reverse: {
+          const auto text = text_at(row);
+          if (text.empty()) {
+            out.strings[row] = {};
+          } else {
+            char* dst = out.built.Allocate(text.size());
+            ReverseString(text, dst);
+            out.strings[row] = {dst, text.size()};
+          }
+          break;
+        }
+        case Op::Repeat: {
+          const auto text = text_at(row);
+          const auto n = ReadLane(right, row);
+          if (n <= 0 || text.empty()) {
+            out.strings[row] = {};
+            break;
+          }
+          const size_t limit = std::min<size_t>(max_bytes, std::numeric_limits<size_t>::max());
+          if (n > Int128(limit / text.size())) {
+            failed = true;
+            break;
+          }
+          const size_t copies = static_cast<size_t>(n);
+          const size_t total = copies * text.size();
+          char* dst = out.built.Allocate(total);
+          std::memcpy(dst, text.data(), text.size());
+          for (size_t done = text.size(); done < total;) {
+            const size_t chunk = std::min(done, total - done);
+            std::memcpy(dst + done, dst, chunk);
+            done += chunk;
+          }
+          out.strings[row] = {dst, total};
+          break;
+        }
+        case Op::LPad: case Op::RPad: {
+          const auto text = text_at(row);
+          const auto target = ReadLane(right, row);
+          const auto pad = *ReadString(other, row);
+          if (target <= 0) {
+            out.strings[row] = {};
+            break;
+          }
+          const uint64_t target_u64 = static_cast<uint64_t>(target);
+          size_t src_chars = 0;
+          const size_t keep_bytes = PrefixBytes(text, target_u64, &src_chars);
+          if (src_chars == target_u64) {
+            // OwnsStringBytes is true, so copy into out.built rather than borrowing left.
+            out.strings[row] = out.built.Copy(text.substr(0, keep_bytes));
+            break;
+          }
+          if (pad.empty()) {
+            failed = true;
+            break;
+          }
+          const uint64_t needed = target_u64 - src_chars;
+          const size_t pad_chars = CountCharacters(pad);
+          const uint64_t full_copies = needed / pad_chars;
+          const size_t rem_chars = static_cast<size_t>(needed % pad_chars);
+          const size_t rem_bytes = PrefixBytes(pad, rem_chars);
+          const size_t limit = std::min<size_t>(max_bytes, std::numeric_limits<size_t>::max());
+          if (text.size() > limit || rem_bytes > limit - text.size() ||
+              full_copies > (limit - text.size() - rem_bytes) / pad.size()) {
+            failed = true;
+            break;
+          }
+          const size_t full_bytes = static_cast<size_t>(full_copies) * pad.size();
+          const size_t pad_bytes = full_bytes + rem_bytes;
+          const size_t total = text.size() + pad_bytes;
+          char* dst = out.built.Allocate(total);
+          auto write_pad = [&](char* p) {
+            if (full_copies > 0) {
+              std::memcpy(p, pad.data(), pad.size());
+              for (size_t done = pad.size(); done < full_bytes;) {
+                const size_t chunk = std::min(done, full_bytes - done);
+                std::memcpy(p + done, p, chunk);
+                done += chunk;
+              }
+            }
+            if (rem_bytes > 0) std::memcpy(p + full_bytes, pad.data(), rem_bytes);
+          };
+          if (expr.op == Op::LPad) {
+            write_pad(dst);
+            if (!text.empty()) std::memcpy(dst + pad_bytes, text.data(), text.size());
+          } else {
+            if (!text.empty()) std::memcpy(dst, text.data(), text.size());
+            write_pad(dst + text.size());
+          }
+          out.strings[row] = {dst, total};
+          break;
+        }
         default: throw EngineError(ErrorCode::Internal, "unexpected scalar operation");
       }
     }

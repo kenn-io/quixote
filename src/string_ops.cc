@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "string_ops.h"
 #include "string_search_block.h"
+#include <cstring>
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -185,5 +186,63 @@ std::string_view Substring(std::string_view text, int64_t start, int64_t length)
   const auto begin = pos;
   while (pos < text.size() && length-- > 0) pos = NextCharacter(text, pos);
   return text.substr(begin, pos - begin);
+}
+
+static size_t PrevCharacter(std::string_view text, size_t pos) {
+  --pos;
+  while (pos > 0 && (static_cast<unsigned char>(text[pos]) & 0xc0) == 0x80) --pos;
+  return pos;
+}
+
+std::string_view LeftString(std::string_view text, uint64_t count, bool negative) {
+  if (count == 0) return {};
+  if (!negative) {
+    size_t pos = 0;
+    while (pos < text.size() && count-- > 0) pos = NextCharacter(text, pos);
+    return text.substr(0, pos);
+  }
+  size_t end = text.size();
+  while (end > 0 && count-- > 0) end = PrevCharacter(text, end);
+  return text.substr(0, end);
+}
+
+std::string_view RightString(std::string_view text, uint64_t count, bool negative) {
+  if (count == 0) return {};
+  if (!negative) {
+    size_t pos = text.size();
+    while (pos > 0 && count-- > 0) pos = PrevCharacter(text, pos);
+    return text.substr(pos);
+  }
+  size_t pos = 0;
+  while (pos < text.size() && count-- > 0) pos = NextCharacter(text, pos);
+  return text.substr(pos);
+}
+
+void ReverseString(std::string_view text, char* dst) {
+  size_t pos = 0;
+  while (pos < text.size()) {
+    const size_t next = NextCharacter(text, pos);
+    std::memcpy(dst + (text.size() - next), text.data() + pos, next - pos);
+    pos = next;
+  }
+}
+
+size_t CountCharacters(std::string_view text) {
+  size_t pos = 0, count = 0;
+  while (pos < text.size()) {
+    pos = NextCharacter(text, pos);
+    ++count;
+  }
+  return count;
+}
+
+size_t PrefixBytes(std::string_view text, uint64_t chars, size_t* actual_chars) {
+  size_t pos = 0, seen = 0;
+  while (pos < text.size() && seen < chars) {
+    pos = NextCharacter(text, pos);
+    ++seen;
+  }
+  if (actual_chars) *actual_chars = seen;
+  return pos;
 }
 }

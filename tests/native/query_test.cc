@@ -2326,6 +2326,23 @@ int main() {
       CHECK(Values(matches) == (std::vector<Cell>{1, 1, 1, 1}));
       auto field = LitUtf8("α:β:β").Replace("β", "γ").SplitPart(":", -1);
       CHECK(Values(q.Select({field.Equal(LitUtf8("γ"))}).Collect()) == (std::vector<Cell>{1, 1, 1, 1}));
+      auto sliced = LitUtf8("café🎉");
+      auto check_str = [&](Expr expr, std::string_view expected) {
+        CHECK(Values(q.Select({expr.Equal(LitUtf8(expected))}).Collect()) == (std::vector<Cell>{1, 1, 1, 1}));
+      };
+      check_str(sliced.Left(Lit(int64_t{4})), "café");
+      check_str(sliced.Left(Lit(int64_t{-1})), "café");
+      check_str(sliced.Left(Lit(INT64_MIN)), "");
+      check_str(sliced.Right(Lit(int64_t{2})), "é🎉");
+      check_str(sliced.Right(Lit(int64_t{-2})), "fé🎉");
+      check_str(sliced.Right(Lit(INT64_MIN)), "");
+      check_str(LitUtf8("é").LPad(Lit(int64_t{4}), LitUtf8("🎉a")), "🎉a🎉é");
+      check_str(LitUtf8("é").RPad(Lit(int64_t{4}), LitUtf8("🎉a")), "é🎉a🎉");
+      check_str(LitUtf8("hi").LPad(Lit(int64_t{4})), "  hi");
+      check_str(LitUtf8("hi").RPad(Lit(int64_t{4})), "hi  ");
+      check_str(LitUtf8("é🎉").Repeat(Lit(int64_t{2})), "é🎉é🎉");
+      check_str(LitUtf8("é🎉").Repeat(Lit(int64_t{-1})), "");
+      check_str(sliced.Reverse(), "🎉éfac");
     }
     FixedWidthIntegers();
     DecimalFloat32Limits();

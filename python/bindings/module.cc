@@ -793,6 +793,16 @@ void Bind(nb::module_& module) {
     .def("regexp_replace", &Expr::RegexpReplace, "pattern"_a, "replacement"_a,
          nb::kw_only(), "replace_all"_a.noconvert() = false)
     .def("split_part", &Expr::SplitPart, "delimiter"_a, "part_number"_a)
+    .def("left", [](const Expr& self, nb::handle count) { return self.Left(Expression(count)); }, "count"_a)
+    .def("right", [](const Expr& self, nb::handle count) { return self.Right(Expression(count)); }, "count"_a)
+    .def("lpad", [](const Expr& self, nb::handle length, nb::handle pad) {
+      return self.LPad(Expression(length), Expression(pad));
+    }, "length"_a, "pad"_a = " ")
+    .def("rpad", [](const Expr& self, nb::handle length, nb::handle pad) {
+      return self.RPad(Expression(length), Expression(pad));
+    }, "length"_a, "pad"_a = " ")
+    .def("repeat", [](const Expr& self, nb::handle count) { return self.Repeat(Expression(count)); }, "count"_a)
+    .def("reverse", &Expr::Reverse)
     .def("stddev_samp", &Expr::StddevSamp)
     .def("stddev_pop", &Expr::StddevPop)
     .def("var_samp", &Expr::VarSamp)

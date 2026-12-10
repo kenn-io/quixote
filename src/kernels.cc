@@ -131,6 +131,8 @@ std::string FailureMessage(const BoundExpr& expr) {
   if (expr.type.id() == TypeId::Decimal128 || (expr.left && expr.left->type.id() == TypeId::Decimal128))
     return "decimal arithmetic overflow";
   if (expr.type.is_nested()) return "nested expression overflow";
+  if (expr.op == Op::LPad || expr.op == Op::RPad)
+    return "insufficient padding or string expression overflow";
   if (expr.type.has_byte_offsets()) return "string expression overflow";
   return "expression overflow";
 }
