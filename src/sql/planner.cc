@@ -563,7 +563,8 @@ void CollectLeafDeps(const ExprAst& ast, const std::vector<Relation>& leaves, st
     }
     return;
   }
-  if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists || ast.kind == ExprKind::InSubquery) {
+  if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists ||
+      ast.kind == ExprKind::InSubquery || ast.kind == ExprKind::QuantifiedSubquery) {
     return;
   }
   for (const auto& a : ast.args) CollectLeafDeps(a, leaves, deps);
@@ -1577,7 +1578,6 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     for (auto& it : items) decorrelate_agg_args(decorrelate_agg_args, it.expr);
     if (having_ast) decorrelate_agg_args(decorrelate_agg_args, *having_ast);
     for (auto& o : eff_order_by) decorrelate_agg_args(decorrelate_agg_args, o.expr);
-
     // Collect pure aggregates from SELECT, HAVING, and ORDER BY (without binding scalar subqueries yet).
     genv.active = true;
     genv.collect_aggs = true;
@@ -2896,7 +2896,7 @@ namespace {
 bool IsStandaloneExpr(const ExprAst& ast) {
   if (ast.kind == ExprKind::Column || ast.kind == ExprKind::Star ||
       ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists ||
-      ast.kind == ExprKind::InSubquery) {
+      ast.kind == ExprKind::InSubquery || ast.kind == ExprKind::QuantifiedSubquery) {
     return false;
   }
   if (ast.kind == ExprKind::Call && (ast.window || ContainsAggregate(ast))) return false;

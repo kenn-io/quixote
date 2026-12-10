@@ -46,6 +46,7 @@ enum class ExprKind : uint8_t {
   Like,
   InList,
   InSubquery,
+  QuantifiedSubquery,
   Exists,
   ScalarSubquery,
   Case,

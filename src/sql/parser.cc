@@ -1160,6 +1160,26 @@ class Parser {
       if (AtSym("=") || AtSym("!=") || AtSym("<>") || AtSym("<") || AtSym("<=") || AtSym(">") || AtSym(">=")) {
         std::string op = Advance().text;
         if (op == "<>") op = "!=";
+        if ((AtKw("any") || AtKw("some") || AtKw("all")) && AtSym("(", 1)) {
+          const bool is_all = AtKw("all");
+          Advance();
+          ExpectSym("(");
+          if (AtKw("select") || AtKw("with") || AtKw("values") || (AtSym("(") && LookaheadIsQuery())) {
+            auto sub = std::make_shared<QueryAst>(ParseQuery());
+            ExpectSym(")");
+            ExprAst e;
+            e.kind = ExprKind::QuantifiedSubquery;
+            e.pos = p;
+            e.text = std::move(op);
+            e.flag = is_all;
+            e.args = {std::move(left)};
+            e.subquery = std::move(sub);
+            FinalizeExpr(e);
+            left = std::move(e);
+            continue;
+          }
+          Fail(Peek().pos, "ANY/SOME/ALL requires a subquery", ErrorCode::NotImplemented);
+        }
         ExprAst e;
         e.kind = ExprKind::Binary;
         e.pos = p;

@@ -1,4 +1,6 @@
 """SQL subquery semantics: IN/NOT IN and EXISTS/NOT EXISTS in expression contexts."""
+from decimal import Decimal
+
 import pyarrow as pa
 import pytest
 import quixote as qe
@@ -230,3 +232,186 @@ def test_subquery_marks_in_expressions_match_duckdb():
             "OR EXISTS (SELECT 1 FROM reps r WHERE r.team = s.team AND r.quota > s.amount + 1) "
             "OR EXISTS (SELECT 1 FROM reps r WHERE r.team = s.team AND r.quota > s.amount + 2)"
         ).to_arrow_table().to_pylist()
+
+
+def test_quantified_any_all_subqueries_match_duckdb():
+    import datetime
+    import duckdb
+
+    sales = pa.table({
+        "id": pa.array([1, 2, 3, 4, 5, 6, 7], pa.int64()),
+        "qty": pa.array([20, 10, 2, 5, 1, 18, 10], pa.int64()),
+        "amount": pa.array([150, 100, 75, 50, None, 120, 200], pa.int64()),
+        "team": pa.array(["a", "a", "b", "c", None, "b", "d"], pa.string()),
+        "rep": pa.array(["alice", "bob", "carol", None, "alice", "dave", "erin"], pa.string()),
+    })
+    reps = pa.table({
+        "rep": pa.array(["alice", "alice", "carol", "erin"], pa.string()),
+        "team": pa.array(["a", "a", "b", "b"], pa.string()),
+        "quota": pa.array([75, 120, 100, 50], pa.int64()),
+    })
+    reps_with_null = pa.table({
+        "rep": pa.array(["alice", None, "carol", None], pa.string()),
+        "team": pa.array(["a", "a", "b", "c"], pa.string()),
+        "quota": pa.array([75, None, 100, None], pa.int64()),
+    })
+    empty_reps = pa.table({
+        "rep": pa.array([], pa.string()),
+        "team": pa.array([], pa.string()),
+        "quota": pa.array([], pa.int64()),
+    })
+    empty_sales = sales.slice(0, 0)
+    typed = pa.table({
+        "id": pa.array([1, 2, 3, 4], pa.int64()),
+        "f": pa.array([1.0, float("nan"), -2.5, None], pa.float64()),
+        "d": pa.array([datetime.date(2024, 1, 1), datetime.date(2024, 6, 1), None, datetime.date(2024, 12, 1)]),
+        "b": pa.array([True, False, None, True], pa.bool_()),
+        "dec": pa.array([Decimal("10.00"), Decimal("20.50"), None, Decimal("5.25")], pa.decimal128(10, 2)),
+    })
+    typed_sub = pa.table({
+        "f": pa.array([1.0, float("nan")], pa.float64()),
+        "d": pa.array([datetime.date(2024, 6, 1), datetime.date(2024, 1, 1)]),
+        "b": pa.array([False, True], pa.bool_()),
+        "dec": pa.array([Decimal("10.00"), Decimal("15.00")], pa.decimal128(10, 2)),
+    })
+
+    queries = [
+        # Core examples: > ALL, = ANY, < SOME in WHERE, OR, NOT, CASE, SELECT, HAVING.
+        "SELECT count(*) AS n FROM sales WHERE amount > ALL (SELECT quota FROM reps)",
+        "SELECT count(*) AS n FROM sales WHERE amount = ANY (SELECT quota FROM reps)",
+        "SELECT count(*) AS n FROM sales WHERE amount < SOME (SELECT quota FROM reps)",
+        "SELECT count(*) AS n FROM sales WHERE amount <> ALL (SELECT quota FROM reps)",
+        # All 6 operators with ANY/SOME and ALL over clean, null-bearing, and empty subqueries.
+        "SELECT id, amount > ALL (SELECT quota FROM reps) AS gt_all, amount >= ALL (SELECT quota FROM reps) AS ge_all, "
+        "amount < ALL (SELECT quota FROM reps) AS lt_all, amount <= ALL (SELECT quota FROM reps) AS le_all, "
+        "amount = ALL (SELECT quota FROM reps) AS eq_all, amount <> ALL (SELECT quota FROM reps) AS ne_all "
+        "FROM sales ORDER BY id",
+        "SELECT id, amount > ANY (SELECT quota FROM reps) AS gt_any, amount >= SOME (SELECT quota FROM reps) AS ge_any, "
+        "amount < ANY (SELECT quota FROM reps) AS lt_any, amount <= SOME (SELECT quota FROM reps) AS le_any, "
+        "amount = ANY (SELECT quota FROM reps) AS eq_any, amount != ANY (SELECT quota FROM reps) AS ne_any "
+        "FROM sales ORDER BY id",
+        # Subquery containing NULL: counterexample still makes ALL FALSE, witness still makes ANY TRUE, else NULL.
+        "SELECT id, amount > ALL (SELECT quota FROM reps_with_null) AS gt_all, "
+        "amount >= ALL (SELECT quota FROM reps_with_null) AS ge_all, "
+        "amount < ALL (SELECT quota FROM reps_with_null) AS lt_all, "
+        "amount <= ALL (SELECT quota FROM reps_with_null) AS le_all, "
+        "amount = ALL (SELECT quota FROM reps_with_null) AS eq_all, "
+        "amount != ALL (SELECT quota FROM reps_with_null) AS ne_all FROM sales ORDER BY id",
+        "SELECT id, amount > ANY (SELECT quota FROM reps_with_null) AS gt_any, "
+        "amount >= ANY (SELECT quota FROM reps_with_null) AS ge_any, "
+        "amount < ANY (SELECT quota FROM reps_with_null) AS lt_any, "
+        "amount <= ANY (SELECT quota FROM reps_with_null) AS le_any, "
+        "amount = ANY (SELECT quota FROM reps_with_null) AS eq_any, "
+        "amount <> ANY (SELECT quota FROM reps_with_null) AS ne_any FROM sales ORDER BY id",
+        # Empty subquery: ALL is TRUE (even for NULL left), ANY/SOME is FALSE (even for NULL left).
+        "SELECT id, amount > ALL (SELECT quota FROM empty_reps) AS gt_all, "
+        "amount = ALL (SELECT quota FROM empty_reps) AS eq_all, "
+        "amount <> ALL (SELECT quota FROM empty_reps) AS ne_all, "
+        "amount > ANY (SELECT quota FROM empty_reps) AS gt_any, "
+        "amount = SOME (SELECT quota FROM empty_reps) AS eq_any, "
+        "amount != ANY (SELECT quota FROM empty_reps) AS ne_any FROM sales ORDER BY id",
+        "SELECT NULL > ALL (SELECT quota FROM empty_reps) AS a, NULL > ALL (SELECT quota FROM reps) AS b, "
+        "NULL < ANY (SELECT quota FROM empty_reps) AS c, NULL = ANY (SELECT quota FROM reps) AS d, "
+        "amount > ALL (SELECT NULL FROM reps) AS e, amount > ALL (SELECT NULL FROM empty_reps) AS f "
+        "FROM sales ORDER BY id",
+        # Single-value subquery for = ALL and != ANY edge cases.
+        "SELECT id, amount = ALL (SELECT 100) AS eq_all, amount != ANY (SELECT 100) AS ne_any, "
+        "amount = ALL (SELECT 100 UNION ALL SELECT NULL) AS eq_all_n, "
+        "amount != ANY (SELECT 100 UNION ALL SELECT NULL) AS ne_any_n FROM sales ORDER BY id",
+        # Under OR, NOT, CASE in WHERE and SELECT.
+        "SELECT id FROM sales WHERE qty > 15 OR amount > ALL (SELECT quota FROM reps_with_null) ORDER BY id",
+        "SELECT id FROM sales WHERE NOT (amount > ALL (SELECT quota FROM reps_with_null)) ORDER BY id",
+        "SELECT id FROM sales WHERE NOT (qty > 15 OR amount < ANY (SELECT quota FROM reps_with_null)) ORDER BY id",
+        "SELECT id, CASE WHEN amount >= ALL (SELECT quota FROM reps) THEN 'top' "
+        "WHEN amount = ANY (SELECT quota FROM reps) THEN 'exact' ELSE 'other' END AS tier FROM sales ORDER BY id",
+        # Correlated ANY/ALL: equi-only (with nulls, empty groups, duplicates), residual, and global aggregate.
+        "SELECT id, amount > ALL (SELECT r.quota FROM reps_with_null r WHERE r.team = s.team) AS gt_all, "
+        "amount <= ANY (SELECT r.quota FROM reps_with_null r WHERE r.team = s.team) AS le_any, "
+        "amount = ALL (SELECT r.quota FROM reps_with_null r WHERE r.team = s.team) AS eq_all, "
+        "amount != ANY (SELECT r.quota FROM reps_with_null r WHERE r.team = s.team) AS ne_any, "
+        "amount = ANY (SELECT r.quota FROM reps_with_null r WHERE r.team = s.team) AS eq_any, "
+        "amount <> ALL (SELECT r.quota FROM reps_with_null r WHERE r.team = s.team) AS ne_all "
+        "FROM sales s ORDER BY id",
+        "SELECT id FROM sales s WHERE amount > ALL (SELECT r.quota FROM reps_with_null r WHERE r.team = s.team) "
+        "ORDER BY id",
+        "SELECT id FROM sales s WHERE qty > 15 OR amount < SOME (SELECT r.quota FROM reps r WHERE r.team = s.team) "
+        "ORDER BY id",
+        "SELECT id, amount > ALL (SELECT r.quota FROM reps_with_null r WHERE r.team = s.team AND r.rep IS DISTINCT FROM s.rep) AS gt_all, "
+        "amount < ANY (SELECT r.quota FROM reps_with_null r WHERE r.team = s.team AND r.rep IS DISTINCT FROM s.rep) AS lt_any, "
+        "amount = ANY (SELECT r.quota FROM reps_with_null r WHERE r.team = s.team AND r.rep IS DISTINCT FROM s.rep) AS eq_any, "
+        "amount <> ALL (SELECT r.quota FROM reps_with_null r WHERE r.team = s.team AND r.rep IS DISTINCT FROM s.rep) AS ne_all "
+        "FROM sales s ORDER BY id",
+        "SELECT id, amount > ALL (SELECT max(r.quota) FROM reps r WHERE r.team = s.team) AS gt_all, "
+        "amount = ANY (SELECT max(r.quota) FROM reps r WHERE r.team = s.team) AS eq_any FROM sales s ORDER BY id",
+        # HAVING, GROUP BY, aggregate probes, aggregate arguments, empty outer table.
+        "SELECT team, sum(amount) AS total FROM sales GROUP BY team "
+        "HAVING sum(amount) > ALL (SELECT quota FROM reps) ORDER BY team NULLS LAST",
+        "SELECT team, sum(amount) > ALL (SELECT quota FROM reps) AS above FROM sales GROUP BY team "
+        "ORDER BY team NULLS LAST",
+        "SELECT sum(amount) > ALL (SELECT quota FROM reps) AS above FROM sales",
+        "SELECT sum(CASE WHEN amount >= ALL (SELECT quota FROM reps) THEN qty ELSE 0 END) AS s FROM sales",
+        "SELECT id, amount > ALL (SELECT quota FROM reps) AS m FROM empty_sales ORDER BY id",
+        # Non-integer types: Float64 with NaN, Date, Boolean, Decimal128, Utf8.
+        "SELECT id, f > ALL (SELECT f FROM typed_sub) AS f_gt, f <= ALL (SELECT f FROM typed_sub) AS f_le, "
+        "f = ANY (SELECT f FROM typed_sub) AS f_eq, "
+        "d >= ALL (SELECT d FROM typed_sub) AS d_ge, d < ANY (SELECT d FROM typed_sub) AS d_lt, "
+        "b = ALL (SELECT b FROM typed_sub) AS b_eq, b != ANY (SELECT b FROM typed_sub) AS b_ne, "
+        "dec > ALL (SELECT dec FROM typed_sub) AS dec_gt, dec <= ANY (SELECT dec FROM typed_sub) AS dec_le "
+        "FROM typed ORDER BY id",
+        "SELECT id, rep >= ALL (SELECT rep FROM reps) AS s_ge, rep < SOME (SELECT rep FROM reps) AS s_lt "
+        "FROM sales ORDER BY id",
+    ]
+
+    with make_runtime(cpu_threads=2, io_threads=1) as rt, qe.Session(rt) as s, duckdb.connect() as db:
+        for name, tbl in [("sales", sales), ("reps", reps), ("reps_with_null", reps_with_null),
+                          ("empty_reps", empty_reps), ("empty_sales", empty_sales),
+                          ("typed", typed), ("typed_sub", typed_sub)]:
+            s.register(name, tbl)
+            db.register(name, tbl)
+        for sql in queries:
+            got = pa.table(s.sql(sql).collect())
+            want = db.sql(sql).to_arrow_table()
+            assert got.to_pylist() == want.to_pylist(), f"mismatch on: {sql}"
+
+        # Non-subquery ANY/ALL raises NotImplementedError cleanly.
+        with pytest.raises(NotImplementedError):
+            s.sql("SELECT amount = ANY (1, 2) FROM sales").collect()
+        # Multi-column subquery in ANY/ALL raises ValueError.
+        with pytest.raises(ValueError, match="1 column"):
+            s.sql("SELECT amount > ALL (SELECT quota, rep FROM reps) FROM sales").collect()
+
+        # Swapped-join paths (outer smaller than inner) for correlated ANY/ALL (equi and residual).
+        small_outer = pa.table({
+            "id": pa.array([1, 2, 3], pa.int64()),
+            "team": pa.array(["a", "b", None], pa.string()),
+            "amount": pa.array([50, 150, None], pa.int64()),
+        })
+        large_inner = pa.table({
+            "team": pa.array(["a" if i % 2 == 0 else "b" for i in range(30)], pa.string()),
+            "quota": pa.array([None if i % 7 == 0 else i * 10 for i in range(30)], pa.int64()),
+            "flag": pa.array([i % 3 for i in range(30)], pa.int64()),
+        })
+        s.register("small_outer", small_outer)
+        s.register("large_inner", large_inner)
+        db.register("small_outer", small_outer)
+        db.register("large_inner", large_inner)
+        for sql in [
+            "SELECT id, amount > ALL (SELECT r.quota FROM large_inner r WHERE r.team = o.team) AS gt_all, "
+            "amount = ANY (SELECT r.quota FROM large_inner r WHERE r.team = o.team) AS eq_any, "
+            "amount <> ALL (SELECT r.quota FROM large_inner r WHERE r.team = o.team) AS ne_all "
+            "FROM small_outer o ORDER BY id",
+            "SELECT id, amount > ALL (SELECT r.quota FROM large_inner r WHERE r.team = o.team AND r.flag < o.id) AS gt_all, "
+            "amount <= ANY (SELECT r.quota FROM large_inner r WHERE r.team = o.team AND r.flag < o.id) AS le_any "
+            "FROM small_outer o ORDER BY id",
+        ]:
+            assert pa.table(s.sql(sql).collect()).to_pylist() == db.sql(sql).to_arrow_table().to_pylist(), sql
+
+        # Multiple correlated non-equality ANY/ALL marks scale linearly in plan size.
+        three_all = s.sql(
+            "SELECT count(*) AS n FROM sales s WHERE qty > 100 "
+            "OR amount > ALL (SELECT r.quota FROM reps r WHERE r.team = s.team AND r.quota > s.qty + 0) "
+            "OR amount > ALL (SELECT r.quota FROM reps r WHERE r.team = s.team AND r.quota > s.qty + 1) "
+            "OR amount > ALL (SELECT r.quota FROM reps r WHERE r.team = s.team AND r.quota > s.qty + 2)"
+        )
+        assert three_all.explain().count("join (") == 3
+        assert three_all.explain().count("table") == 4
