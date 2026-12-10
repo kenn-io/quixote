@@ -176,12 +176,12 @@ inline bool ParseTemporal(std::string_view text, const Type& target, int64_t& ou
     int64_t hour = 0, minute = 0, second = 0;
     if (!read_digits(s, 1, 2, hour) || s.empty() || s[0] != ':') return false;
     s.remove_prefix(1);
-    if (!read_digits(s, 2, 2, minute)) return false;
+    if (!read_digits(s, 1, 2, minute)) return false;
     nanos = 0;
     if (!s.empty()) {
       if (s[0] != ':') return false;
       s.remove_prefix(1);
-      if (!read_digits(s, 2, 2, second)) return false;
+      if (!read_digits(s, 1, 2, second)) return false;
       if (!s.empty()) {
         if (s[0] != '.') return false;
         s.remove_prefix(1);
@@ -222,9 +222,34 @@ inline bool ParseTemporal(std::string_view text, const Type& target, int64_t& ou
     return true;
   };
 
+  const auto parse_date_prefix = [&](std::string_view& s, int64_t& days) -> bool {
+    int64_t year = 0, month = 0, day = 0;
+    if (!read_digits(s, 4, 12, year) || s.empty() || s[0] != '-') return false;
+    s.remove_prefix(1);
+    if (!read_digits(s, 1, 2, month) || s.empty() || s[0] != '-') return false;
+    s.remove_prefix(1);
+    if (!read_digits(s, 1, 2, day)) return false;
+    if (s.starts_with(" (BC)")) {
+      if (year == 0) return false;
+      year = 1 - year;
+      s.remove_prefix(5);
+    }
+    if (month < 1 || month > 12 || day < 1 || day > DaysInMonth(year, static_cast<int>(month))) return false;
+    days = DaysFromCivil(year, static_cast<int>(month), static_cast<int>(day));
+    return true;
+  };
+
   if (target.is_time()) {
     int64_t clock_sec = 0, nanos = 0;
-    if (!parse_clock(text, clock_sec, nanos)) return false;
+    std::string_view clock_text = text;
+    if (!parse_clock(clock_text, clock_sec, nanos)) {
+      int64_t ignored_days = 0, ignored_offset = 0;
+      std::string_view s = text;
+      if (!parse_date_prefix(s, ignored_days) || s.empty() || (s[0] != ' ' && s[0] != 'T' && s[0] != 't')) return false;
+      auto rest = s.substr(1);
+      if (!parse_offset(rest, ignored_offset)) return false;
+      if (!parse_clock(rest, clock_sec, nanos)) return false;
+    }
     const int64_t per_sec = TicksPerSecond(target.unit());
     const int64_t ticks = clock_sec * per_sec + nanos / (1000000000 / per_sec);
     if (target.id() == TypeId::kTime32 && (ticks < INT32_MIN || ticks > INT32_MAX)) return false;
@@ -232,19 +257,8 @@ inline bool ParseTemporal(std::string_view text, const Type& target, int64_t& ou
     return true;
   }
 
-  int64_t year = 0, month = 0, day = 0;
-  if (!read_digits(text, 4, 12, year) || text.empty() || text[0] != '-') return false;
-  text.remove_prefix(1);
-  if (!read_digits(text, 1, 2, month) || text.empty() || text[0] != '-') return false;
-  text.remove_prefix(1);
-  if (!read_digits(text, 1, 2, day)) return false;
-  if (text.starts_with(" (BC)")) {
-    if (year == 0) return false;
-    year = 1 - year;
-    text.remove_prefix(5);
-  }
-  if (month < 1 || month > 12 || day < 1 || day > DaysInMonth(year, static_cast<int>(month))) return false;
-  const int64_t days = DaysFromCivil(year, static_cast<int>(month), static_cast<int>(day));
+  int64_t days = 0;
+  if (!parse_date_prefix(text, days)) return false;
 
   int64_t clock_sec = 0, nanos = 0, offset_sec = 0;
   if (!text.empty()) {

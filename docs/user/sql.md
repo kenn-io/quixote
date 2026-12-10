@@ -168,14 +168,14 @@ uses:
 - `concat(...)` skips nulls; `a || b` returns null when either side is null.
 - `date - date` returns the number of days as `int64`. `date + n` and
   `date - n` return the date `n` days away, for any integer `n`.
-- Comparing or unifying a `DATE` with a `TIMESTAMP` promotes the date to
-  midnight in that timestamp's unit and timezone (`DATE64` keeps at least
-  millisecond precision). Casting a `TIMESTAMP` to `DATE` always floors to the
-  start of the UTC day (including nanosecond values within 500 ns of midnight,
-  where DuckDB rounds through microsecond timestamps into the next day). Casting
-  a zoned timestamp to `VARCHAR` formats in UTC with `+00`. Comparing a `DATE`
-  or `TIMESTAMP` column with a `VARCHAR` column requires an explicit `CAST`
-  (quoted string literals still coerce directly).
+- Comparing or unifying a `DATE` with a `TIMESTAMP` promotes `DATE32` to
+  midnight UTC in that timestamp's unit and timezone (`DATE64` keeps its
+  milliseconds at millisecond precision or finer). Casting a `TIMESTAMP` to
+  `DATE` or `TIME` always floors to the target unit (including nanosecond values
+  within 500 ns of a boundary, where DuckDB rounds through microsecond
+  timestamps). Casting a zoned timestamp to `VARCHAR` formats in UTC with `+00`.
+  Comparing a `DATE` or `TIMESTAMP` column with a `VARCHAR` column requires an
+  explicit `CAST` (quoted string literals still coerce directly).
 
 These forms are not supported yet: `WITH RECURSIVE`, `NATURAL JOIN`, outer joins
 without an equality condition, custom window frames, window functions over

@@ -901,14 +901,68 @@ def test_temporal_casts_and_comparisons_match_duckdb():
             assert got.schema.types == want.schema.types, sql
             assert got.to_pylist() == want.to_pylist(), sql
 
-        # Sub-microsecond nanosecond timestamps near midnight floor to the UTC day
-        # (DuckDB rounds through microsecond TIMESTAMP, turning both into the next day).
+        # Sub-microsecond nanosecond timestamps near midnight floor to the UTC day and time
+        # (DuckDB rounds through microsecond TIMESTAMP, turning both into the next day/midnight).
         session.register("near_midnight_ns", pa.table({"ns": pa.array([-1, 946684799999999999], pa.timestamp("ns"))}))
-        ns_out = pa.table(session.sql("SELECT CAST(ns AS DATE) AS d, CAST(ns AS VARCHAR) AS s FROM near_midnight_ns").collect())
+        ns_out = pa.table(session.sql(
+            "SELECT CAST(ns AS DATE) AS d, CAST(ns AS TIME) AS tm, CAST(ns AS VARCHAR) AS s FROM near_midnight_ns"
+        ).collect())
         assert ns_out.to_pydict() == {
             "d": [datetime.date(1969, 12, 31), datetime.date(1999, 12, 31)],
+            "tm": [datetime.time(23, 59, 59, 999999), datetime.time(23, 59, 59, 999999)],
             "s": ["1969-12-31 23:59:59.999999999", "1999-12-31 23:59:59.999999999"],
         }
+
+        # Named non-UTC timezone is preserved through unification and casts (UTC calendar semantics).
+        session.register("named_tz", pa.table({
+            "d": pa.array([datetime.date(1970, 1, 1), datetime.date(2024, 3, 1), None], pa.date32()),
+            "ts_ny": pa.array([0, 1709296496789000, None], pa.timestamp("us", tz="America/New_York")),
+        }))
+        ny_out = pa.table(session.sql(
+            "SELECT d = ts_ny AS eq, COALESCE(d, ts_ny) AS coal, CAST(ts_ny AS DATE) AS d_out,"
+            " CAST(ts_ny AS VARCHAR) AS s_out FROM named_tz"
+        ).collect())
+        assert ny_out.schema.field("coal").type == pa.timestamp("us", tz="America/New_York")
+        assert ny_out["eq"].to_pylist() == [True, False, None]
+        assert ny_out["d_out"].to_pylist() == [datetime.date(1970, 1, 1), datetime.date(2024, 3, 1), None]
+        assert ny_out["s_out"].to_pylist() == ["1970-01-01 00:00:00+00", "2024-03-01 12:34:56.789+00", None]
+
+        # Time32(s), Time32(ms), Time64(ns), Timestamp -> Time32, and date-prefixed text -> TIME.
+        session.register("times_all", pa.table({
+            "ts": pa.array([0, 3661500000, -1, None], pa.timestamp("us")),
+            "t_s": pa.array([0, 3661, 86399, None], pa.time32("s")),
+            "t_ms": pa.array([0, 3661500, 86399999, None], pa.time32("ms")),
+            "t_ns": pa.array([0, 3661000000001, 86399999999999, None], pa.time64("ns")),
+            "s_t": pa.array(["00:00:00", "01:01:01.5", "2024-03-01 23:59:59.999999", None], pa.large_string()),
+            "s_ts": pa.array(["1970-01-01 00:00:00", "2024-03-01 01:02:03.456", "2024-03-01 1:2:3", None], pa.large_string()),
+        }))
+        t_out = pa.table(session.sql(
+            "SELECT CAST(ts AS TIME(0)) AS ts_s, CAST(ts AS TIME(3)) AS ts_ms,"
+            " CAST(t_s AS VARCHAR) AS s0, CAST(t_ms AS VARCHAR) AS s3, CAST(t_ns AS VARCHAR) AS s9,"
+            " CAST(s_t AS TIME(0)) AS p0, CAST(s_t AS TIME(3)) AS p3, CAST(s_t AS TIME(9)) AS p9,"
+            " CAST(CAST(ts AS VARCHAR) AS TIME) AS ts_rt,"
+            " CAST(s_ts AS TIMESTAMP(0)) AS pts0, CAST(s_ts AS TIMESTAMP(3)) AS pts3,"
+            " CAST(s_ts AS TIMESTAMP(9)) AS pts9 FROM times_all"
+        ).collect())
+        assert t_out.schema.types == [
+            pa.time32("s"), pa.time32("ms"),
+            pa.string(), pa.string(), pa.string(),
+            pa.time32("s"), pa.time32("ms"), pa.time64("ns"),
+            pa.time64("us"),
+            pa.timestamp("s"), pa.timestamp("ms"), pa.timestamp("ns"),
+        ]
+        assert t_out["ts_s"].cast(pa.int32()).to_pylist() == [0, 3661, 86399, None]
+        assert t_out["ts_ms"].cast(pa.int32()).to_pylist() == [0, 3661500, 86399999, None]
+        assert t_out["s0"].to_pylist() == ["00:00:00", "01:01:01", "23:59:59", None]
+        assert t_out["s3"].to_pylist() == ["00:00:00", "01:01:01.5", "23:59:59.999", None]
+        assert t_out["s9"].to_pylist() == ["00:00:00", "01:01:01.000000001", "23:59:59.999999999", None]
+        assert t_out["p0"].cast(pa.int32()).to_pylist() == [0, 3661, 86399, None]
+        assert t_out["p3"].cast(pa.int32()).to_pylist() == [0, 3661500, 86399999, None]
+        assert t_out["p9"].cast(pa.int64()).to_pylist() == [0, 3661500000000, 86399999999000, None]
+        assert t_out["ts_rt"].cast(pa.int64()).to_pylist() == [0, 3661500000, 86399999999, None]
+        assert t_out["pts0"].cast(pa.int64()).to_pylist() == [0, 1709254923, 1709254923, None]
+        assert t_out["pts3"].cast(pa.int64()).to_pylist() == [0, 1709254923456, 1709254923000, None]
+        assert t_out["pts9"].cast(pa.int64()).to_pylist() == [0, 1709254923456000000, 1709254923000000000, None]
 
         # Empty input preserves output types.
         empty = table.slice(0, 0)
@@ -920,7 +974,7 @@ def test_temporal_casts_and_comparisons_match_duckdb():
         assert out.num_rows == 0
         assert out.schema.types == [pa.date32(), pa.timestamp("us"), pa.string(), pa.date32(), pa.bool_()]
 
-        # Date64 and LargeUtf8 conversions.
+        # Date64 and LargeUtf8 conversions (values asserted for every column).
         session.register("d64", pa.table({
             "d64": pa.array([0, -1, 86400000, None], pa.date64()),
             "ls": pa.array(["2024-03-01", "1969-12-31", "2000-02-29", None], pa.large_string()),
@@ -933,6 +987,7 @@ def test_temporal_casts_and_comparisons_match_duckdb():
         assert out["s"].to_pylist() == ["1970-01-01", "1969-12-31", "1970-01-02", None]
         assert out["ls_out"].to_pylist() == ["1970-01-01", "1969-12-31", "1970-01-02", None]
         assert out["d32"].to_pylist() == [datetime.date(2024, 3, 1), datetime.date(1969, 12, 31), datetime.date(2000, 2, 29), None]
+        assert out["d64_out"].cast(pa.int64()).to_pylist() == [19783 * 86400000, -86400000, 11016 * 86400000, None]
 
         # Date64 compared with Timestamp(0) preserves Date64's millisecond precision.
         session.register("d64_cmp", pa.table({
@@ -944,35 +999,39 @@ def test_temporal_casts_and_comparisons_match_duckdb():
             "c": [datetime.datetime(1970, 1, 1, 0, 0, 1, 500000)],
         }
 
-        # Overflow and invalid-input errors.
+        # Overflow and invalid-input errors: each bad string is tested individually.
         session.register("bad_range", pa.table({
             "d_far": pa.array([datetime.date(1, 1, 1)], pa.date32()),
             "d_max": pa.array([2**31 - 1], pa.int32()).cast(pa.date32()),
             "ts_huge_s": pa.array([2**62], pa.timestamp("s")),
         }))
-        session.register("bad_str", pa.table({
-            "s_bad": pa.array(["2023-02-29", "not-a-date", "", "2024-03-01 garbage", "2024-03-01 25:00:00"], pa.string()),
-        }))
-        session.register("bad_deferred", pa.table({
-            "s_ok_and_bad": pa.array(["2024-03-01", "not-a-date"], pa.string()),
-            "keep": pa.array([True, False]),
-        }))
         for bad_sql in [
             "SELECT CAST(d_far AS TIMESTAMP(9)) FROM bad_range",
             "SELECT CAST(d_max AS TIMESTAMP) FROM bad_range",
             "SELECT CAST(ts_huge_s AS DATE) FROM bad_range",
-            "SELECT CAST(s_bad AS DATE) FROM bad_str",
-            "SELECT CAST(s_bad AS TIMESTAMP) FROM bad_str",
-            "SELECT CAST(s_bad AS TIME) FROM bad_str",
         ]:
             with pytest.raises(ValueError):
                 session.sql(bad_sql).collect()
 
-        # Invalid strings in untaken CASE arms or filtered rows do not fail.
+        for bad_val in ["2023-02-29", "not-a-date", "", "2024-03-01 garbage", "2024-03-01 25:00:00", "0000-01-01 (BC)"]:
+            session.register("one_bad", pa.table({"s": pa.array([bad_val], pa.string())}))
+            for target_t in ["DATE", "TIMESTAMP", "TIME"]:
+                with pytest.raises(ValueError, match="invalid cast"):
+                    session.sql(f"SELECT CAST(s AS {target_t}) FROM one_bad").collect()
+
+        # Invalid strings in untaken CASE arms (both column and folded constant) or filtered rows do not fail.
+        session.register("bad_deferred", pa.table({
+            "s_ok_and_bad": pa.array(["2024-03-01", "not-a-date"], pa.string()),
+            "keep": pa.array([True, False]),
+        }))
         deferred = pa.table(session.sql(
-            "SELECT CASE WHEN keep THEN CAST(s_ok_and_bad AS DATE) ELSE DATE '1970-01-01' END AS r FROM bad_deferred"
+            "SELECT CASE WHEN keep THEN CAST(s_ok_and_bad AS DATE) ELSE DATE '1970-01-01' END AS r,"
+            " CASE WHEN NOT keep THEN DATE '1970-01-01' ELSE"
+            "   CASE WHEN keep THEN DATE '2024-03-01' ELSE CAST(CAST(DATE '2024-01-01' AS VARCHAR) || 'y' AS DATE) END"
+            " END AS folded_r FROM bad_deferred"
         ).collect())
         assert deferred["r"].to_pylist() == [datetime.date(2024, 3, 1), datetime.date(1970, 1, 1)]
+        assert deferred["folded_r"].to_pylist() == [datetime.date(2024, 3, 1), datetime.date(1970, 1, 1)]
         filtered = pa.table(session.sql("SELECT CAST(s_ok_and_bad AS DATE) AS r FROM bad_deferred WHERE keep").collect())
         assert filtered["r"].to_pylist() == [datetime.date(2024, 3, 1)]
 
@@ -984,26 +1043,30 @@ def test_temporal_casts_and_comparisons_match_duckdb():
         with pytest.raises((TypeError, ValueError)):
             session.sql("SELECT d + ts FROM t").collect()
 
-        # Python expression API casts directly.
+        # Python expression API casts directly across units, Time32/Time64, and LargeUtf8.
         q = session.from_arrow(table.slice(0, 3))
         py_out = pa.table(q.select(
             qe.col("ts").cast(qe.Type.date32).alias("ts_to_d"),
-            qe.col("d").cast(qe.Type.timestamp("us")).alias("d_to_ts"),
-            qe.col("d").cast(qe.Type.utf8).alias("d_to_s"),
-            qe.col("ts").cast(qe.Type.utf8).alias("ts_to_s"),
-            qe.col("s_date").cast(qe.Type.date32).alias("s_to_d"),
-            qe.col("s_ts").cast(qe.Type.timestamp("us")).alias("s_to_ts"),
+            qe.col("ts_ns").cast(qe.Type.date32).alias("ns_to_d"),
+            qe.col("d").cast(qe.Type.timestamp("s")).alias("d_to_s_ts"),
+            qe.col("d").cast(qe.Type.timestamp("us", tz="UTC")).alias("d_to_tz"),
+            qe.col("ts").cast(qe.Type.time("s")).alias("ts_to_t32"),
+            qe.col("d").cast(qe.Type.large_utf8()).alias("d_to_ls"),
+            qe.col("tm").cast(qe.Type.utf8).alias("tm_to_s"),
+            qe.col("s_date").cast(qe.Type.large_utf8()).cast(qe.Type.date32).alias("ls_to_d"),
+            qe.col("s_ts").cast(qe.Type.timestamp("ms")).alias("s_to_ts_ms"),
         ).collect())
         assert py_out["ts_to_d"].to_pylist() == [datetime.date(2024, 3, 1), datetime.date(1970, 1, 1), datetime.date(1969, 12, 31)]
-        assert py_out["d_to_ts"].to_pylist() == [
-            datetime.datetime(2024, 3, 1, 0, 0),
-            datetime.datetime(1970, 1, 1, 0, 0),
-            datetime.datetime(1969, 12, 31, 0, 0),
-        ]
-        assert py_out["d_to_s"].to_pylist() == ["2024-03-01", "1970-01-01", "1969-12-31"]
-        assert py_out["ts_to_s"].to_pylist() == ["2024-03-01 00:00:00", "1970-01-01 12:34:56.789", "1969-12-31 23:59:59.999999"]
-        assert py_out["s_to_d"].to_pylist() == [datetime.date(2024, 3, 1), datetime.date(1970, 1, 1), datetime.date(1969, 12, 31)]
-        assert py_out["s_to_ts"].to_pylist() == [
+        assert py_out["ns_to_d"].to_pylist() == [datetime.date(2024, 3, 1), datetime.date(1970, 1, 1), datetime.date(1969, 12, 31)]
+        assert py_out["d_to_s_ts"].type == pa.timestamp("s")
+        assert py_out["d_to_tz"].type == pa.timestamp("us", tz="UTC")
+        assert py_out["ts_to_t32"].cast(pa.int32()).to_pylist() == [0, 45296, 86399]
+        assert py_out["d_to_ls"].type == pa.large_string()
+        assert py_out["d_to_ls"].to_pylist() == ["2024-03-01", "1970-01-01", "1969-12-31"]
+        assert py_out["tm_to_s"].to_pylist() == ["00:00:00", "01:01:01.5", "23:59:59.999999"]
+        assert py_out["ls_to_d"].to_pylist() == [datetime.date(2024, 3, 1), datetime.date(1970, 1, 1), datetime.date(1969, 12, 31)]
+        assert py_out["s_to_ts_ms"].type == pa.timestamp("ms")
+        assert py_out["s_to_ts_ms"].to_pylist() == [
             datetime.datetime(2024, 3, 1, 12, 34, 56, 789000),
             datetime.datetime(2024, 3, 1, 12, 34, 56),
             datetime.datetime(2024, 3, 1, 0, 0),

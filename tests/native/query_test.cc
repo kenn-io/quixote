@@ -362,6 +362,13 @@ void Dates() {
   CHECK(Values(cast_res, 2) == (std::vector<Cell>{86399999999LL, 0, {}, 3661500000LL}));
   CHECK(Values(cast_res, 3) == (std::vector<Cell>{-1, 0, {}, 19783}));
   CHECK(Values(cast_res, 4) == (std::vector<Cell>{-1, 0, {}, 86400000000LL * 19783 + 3661500000LL}));
+  // Check formatted text directly, not only via round-trip.
+  auto fmt_res = cast_q.Select({
+      Col("d").Cast(Type::Utf8).Equal(LitUtf8("1969-12-31")).Alias("d_eq"),
+      ts.Cast(Type::Utf8).Equal(LitUtf8("1969-12-31 23:59:59.999999")).Alias("ts_eq"),
+  }).Collect();
+  CHECK(Values(fmt_res, 0) == (std::vector<Cell>{1, 0, {}, 0}));
+  CHECK(Values(fmt_res, 1) == (std::vector<Cell>{1, 0, {}, 0}));
   // Overflow on Date32 -> Timestamp(ns) fails.
   const Schema far_schema{{{"d", Type::Date32, false, {}}}, {}};
   auto far_q = session.FromTable(Table::FromBatches(far_schema, {FixtureBatch(far_schema, {{-719162}})}));
