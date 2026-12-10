@@ -174,6 +174,10 @@ yet. An unsupported form raises `NotImplementedError` or `ValueError`.
 - `CAST` and `::` round to match DuckDB: floating-point to integer rounds ties
   to even, while decimal, string, and floating-point-to-decimal casts round
   ties away from zero. Python and C++ `cast()` still truncate toward zero.
+- `greatest(...)` and `least(...)` ignore nulls unless every argument is null,
+  matching DuckDB and PostgreSQL. `ifnull(a, b)` and `nvl(a, b)` alias
+  `coalesce(a, b)`, `iff(c, a, b)` aliases `if(c, a, b)`, and `typeof(x)`
+  returns the expression's SQL type name.
 
 ### Dates and times
 

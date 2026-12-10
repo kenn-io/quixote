@@ -225,6 +225,32 @@ Expr Coalesce(std::vector<Expr> expressions) {
   }
   return expressions.front();
 }
+Expr Greatest(std::vector<Expr> expressions) {
+  if (expressions.size() < 2) throw EngineError(ErrorCode::Invalid, "greatest requires at least two arguments");
+  while (expressions.size() > 1) {
+    size_t count = 0;
+    for (size_t i = 0; i < expressions.size(); i += 2) {
+      if (i + 1 == expressions.size()) expressions[count++] = expressions[i];
+      else expressions[count++] = detail::ExprAccess::Make({
+          detail::Op::Greatest, {}, 0, Type::Int64, expressions[i].node_, expressions[i + 1].node_});
+    }
+    expressions.erase(expressions.begin() + count, expressions.end());
+  }
+  return expressions.front();
+}
+Expr Least(std::vector<Expr> expressions) {
+  if (expressions.size() < 2) throw EngineError(ErrorCode::Invalid, "least requires at least two arguments");
+  while (expressions.size() > 1) {
+    size_t count = 0;
+    for (size_t i = 0; i < expressions.size(); i += 2) {
+      if (i + 1 == expressions.size()) expressions[count++] = expressions[i];
+      else expressions[count++] = detail::ExprAccess::Make({
+          detail::Op::Least, {}, 0, Type::Int64, expressions[i].node_, expressions[i + 1].node_});
+    }
+    expressions.erase(expressions.begin() + count, expressions.end());
+  }
+  return expressions.front();
+}
 Expr Expr::Month() const {
   return detail::ExprAccess::Make({detail::Op::Month, {}, 0, Type::Int32, node_});
 }
@@ -558,7 +584,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->type = Type::Struct(std::move(fields));
     return {result, {"struct", result->type, false}};
   }
-  if (node.op == Op::Coalesce) return BindCoalesce(node, input, extract);
+  if (node.op == Op::Coalesce || node.op == Op::Greatest || node.op == Op::Least)
+    return BindCoalesce(node, input, extract);
   auto left = Bind(*node.left, input, false, extract);
   if (node.op == Op::StructField) {
     auto fields = left.field.type.fields();
@@ -1129,11 +1156,13 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
 }
 
 Binding BindCoalesce(const ExprNode& root, const BoundPlan& input, const BindReduction* extract) {
+  const Op op = root.op;
+  const char* op_name = op == Op::Coalesce ? "coalesce" : op == Op::Greatest ? "greatest" : "least";
   // Resolve one type for the whole argument list before binding its balanced
   // evaluation tree. Pairwise promotion would depend on the argument order.
   std::vector<Binding> terms;
   auto collect = [&](auto& self, const ExprNode& node) -> void {
-    if (node.op != Op::Coalesce) {
+    if (node.op != op) {
       terms.push_back(Bind(node, input, false, extract));
       return;
     }
@@ -1142,30 +1171,41 @@ Binding BindCoalesce(const ExprNode& root, const BoundPlan& input, const BindRed
   };
   collect(collect, root);
   auto type = terms.front().field.type;
+  if (op != Op::Coalesce && type.is_nested())
+    throw EngineError(ErrorCode::Type, std::string(op_name) + " does not support nested types");
   if (!std::ranges::all_of(terms, [type](const Binding& term) { return term.field.type == type; })) {
     const auto all = [&](auto pred) { return std::ranges::all_of(terms, [&](const Binding& b) { return pred(b.field.type); }); };
-    if (type.is_nested()) {
+    if (op == Op::Coalesce && type.is_nested()) {
       for (const auto& term : terms) type = NestedCommonType(type, term.field.type);
     } else if (all([](Type t) { return t.is_text(); })) type = Type::LargeUtf8();
     else if (all([](Type t) { return t.is_binary(); })) type = Type::LargeBinary();
     else if (all([](Type t) { return t.is_date(); })) type = Type::Date64();
     else if (all([](Type t) { return t.integer_bits(); })) {
       for (const auto& term : terms) type = CommonInteger(type, term.field.type);
+    } else if (op != Op::Coalesce && all([](Type t) { return t.id() == TypeId::Decimal128; })) {
+      int max_int = 0, max_scale = 0;
+      for (const auto& term : terms) {
+        max_int = std::max(max_int, term.field.type.precision() - term.field.type.scale());
+        max_scale = std::max(max_scale, term.field.type.scale());
+      }
+      if (max_int + max_scale > 38)
+        throw EngineError(ErrorCode::Type, std::string(op_name) + " decimal arguments exceed 38 digits");
+      type = Type::Decimal128(max_int + max_scale, max_scale);
     } else if (all(Numeric) &&
                (std::ranges::any_of(terms, [](const Binding& b) { return b.field.type == Type::Float32; }) ||
                 all([](Type t) { return t.integer_bits() || t.is_floating(); }))) {
       type = Type::Float64;
-    } else throw EngineError(ErrorCode::Type, "coalesce requires compatible argument types");
+    } else throw EngineError(ErrorCode::Type, std::string(op_name) + " requires compatible argument types");
     if (!type.is_nested()) for (auto& term : terms) Widen(term, type);
   }
   auto next = terms.begin();
   auto combine = [&](auto& self, const ExprNode& node) -> Binding {
-    if (node.op != Op::Coalesce) return std::move(*next++);
+    if (node.op != op) return std::move(*next++);
     auto left = self(self, *node.left);
     auto right = self(self, *node.right);
     const bool nullable = left.field.nullable && right.field.nullable;
-    auto bound = std::make_shared<BoundExpr>(BoundExpr{Op::Coalesce, type, nullable, 0, 0, left.expr, right.expr});
-    return {bound, {"coalesce(" + left.field.name + ", " + right.field.name + ")", type, nullable}};
+    auto bound = std::make_shared<BoundExpr>(BoundExpr{op, type, nullable, 0, 0, left.expr, right.expr});
+    return {bound, {std::string(op_name) + "(" + left.field.name + ", " + right.field.name + ")", type, nullable}};
   };
   return combine(combine, root);
 }

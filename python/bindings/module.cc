@@ -854,6 +854,18 @@ void Bind(nb::module_& module) {
     for (auto arg : args) expressions.push_back(Expression(arg));
     return Coalesce(std::move(expressions));
   }, "Return the first non-null value from two or more arguments of identical type.");
+  module.def("greatest", [](nb::args args) {
+    std::vector<Expr> expressions;
+    expressions.reserve(args.size());
+    for (auto arg : args) expressions.push_back(Expression(arg));
+    return Greatest(std::move(expressions));
+  }, "Return the largest non-null value from two or more compatible arguments.");
+  module.def("least", [](nb::args args) {
+    std::vector<Expr> expressions;
+    expressions.reserve(args.size());
+    for (auto arg : args) expressions.push_back(Expression(arg));
+    return Least(std::move(expressions));
+  }, "Return the smallest non-null value from two or more compatible arguments.");
   module.def("struct_", [](nb::kwargs fields) {
     std::vector<std::pair<std::string, Expr>> values;
     for (auto [name, value] : fields) values.emplace_back(nb::cast<std::string>(name), Expression(value));

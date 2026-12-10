@@ -68,6 +68,8 @@ enum class Op {
   SplitPart,
   Concat,
   Coalesce,
+  Greatest,
+  Least,
   Abs,
   Floor,
   Ceil,

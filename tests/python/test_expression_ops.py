@@ -299,6 +299,48 @@ def test_python_math_expressions():
                 str_q.select(expr).collect()
 
 
+def test_python_greatest_and_least():
+    batch = pa.record_batch({
+        "a": pa.array([1, None, None, 10], pa.int32()),
+        "b": pa.array([5, 2, None, 4], pa.int64()),
+        "c": pa.array([3.5, float("nan"), None, -1.0], pa.float64()),
+        "s1": pa.array(["b", None, None, "z"], pa.string()),
+        "s2": pa.array(["a", "m", None, "y"], pa.string()),
+        "d1": pa.array([Decimal("1.5"), None, None, Decimal("-2.0")], pa.decimal128(4, 1)),
+        "d2": pa.array([Decimal("1.25"), Decimal("0.50"), None, Decimal("-2.50")], pa.decimal128(5, 2)),
+    })
+    with make_runtime() as rt, qe.Session(rt) as s:
+        q = s.from_arrow(batch)
+        res = pa.table(q.select(
+            qe.greatest(qe.col("a"), qe.col("b")).alias("gi"),
+            qe.least(qe.col("a"), qe.col("b")).alias("li"),
+            qe.greatest(qe.col("a"), qe.col("c")).alias("gf"),
+            qe.least(qe.col("a"), qe.col("c")).alias("lf"),
+            qe.greatest(qe.col("s1"), qe.col("s2")).alias("gs"),
+            qe.least(qe.col("s1"), qe.col("s2")).alias("ls"),
+            qe.greatest(qe.col("d1"), qe.col("d2")).alias("gd"),
+            qe.least(qe.col("d1"), qe.col("d2")).alias("ld"),
+        ).collect()).to_pydict()
+        assert res["gi"] == [5, 2, None, 10]
+        assert res["li"] == [1, 2, None, 4]
+        assert res["gf"][0] == 3.5 and math.isnan(res["gf"][1]) and res["gf"][2] is None and res["gf"][3] == 10.0
+        assert res["lf"][0] == 1.0 and math.isnan(res["lf"][1]) and res["lf"][2] is None and res["lf"][3] == -1.0
+        assert res["gs"] == ["b", "m", None, "z"]
+        assert res["ls"] == ["a", "m", None, "y"]
+        assert res["gd"] == [Decimal("1.50"), Decimal("0.50"), None, Decimal("-2.00")]
+        assert res["ld"] == [Decimal("1.25"), Decimal("0.50"), None, Decimal("-2.50")]
+
+        with pytest.raises((TypeError, ValueError)):
+            qe.greatest(qe.col("a"))
+        with pytest.raises((TypeError, ValueError)):
+            qe.least(qe.col("a"))
+        with pytest.raises(TypeError):
+            q.select(qe.greatest(qe.col("a"), qe.col("s1"))).collect()
+        nested_q = s.from_arrow(pa.record_batch({"x": pa.array([[1], [2]]), "y": pa.array([[3], [4]])}))
+        with pytest.raises(TypeError):
+            nested_q.select(qe.greatest(qe.col("x"), qe.col("y"))).collect()
+
+
 @pytest.mark.parametrize("digits", [309, 314, 323])
 def test_round_subnormal_float64(digits):
     # Construct each input directly from decimal text, including subnormals.

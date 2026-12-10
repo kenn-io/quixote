@@ -400,7 +400,8 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     const auto row = selection ? (*selection)[j] : j;
     bool valid = Valid(left, row);
     bool failed = Failed(left, row);
-    if (expr.right && expr.op != Op::IfElse && expr.op != Op::Coalesce && expr.op != Op::NullIf && expr.op != Op::Between) {
+    if (expr.right && expr.op != Op::IfElse && expr.op != Op::Coalesce &&
+        expr.op != Op::Greatest && expr.op != Op::Least && expr.op != Op::NullIf && expr.op != Op::Between) {
       valid = valid && Valid(right, row);
       failed = valid && (failed || Failed(right, row));
     }
@@ -486,6 +487,37 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           if (value == 0 || input_type.scale() == expr.type.scale()) out.decimals[row] = value;
           else failed = !ConvertNumeric(value, input_type, expr.type, out.decimals[row]);
         } else out.values[row] = static_cast<int64_t>(ReadLane(arm, row));
+      }
+    } else if (expr.op == Op::Greatest || expr.op == Op::Least) {
+      const bool l_err = Failed(left, row), r_err = Failed(right, row);
+      const bool l_val = !l_err && Valid(left, row), r_val = !r_err && Valid(right, row);
+      failed = l_err || r_err;
+      if (!failed) {
+        valid = l_val || r_val;
+        if (valid) {
+          bool pick_left = !r_val;
+          if (l_val && r_val) {
+            int cmp = 0;
+            if (string) {
+              const int c = ReadString(left, row)->compare(*ReadString(right, row));
+              cmp = (c > 0) - (c < 0);
+            } else if (expr.type.is_floating()) {
+              cmp = FloatCompare(FloatValue(ReadLane(left, row), expr.type),
+                                 FloatValue(ReadLane(right, row), expr.type));
+            } else if (decimal) {
+              cmp = CompareDecimal(ReadLane(left, row), expr.left->type.scale(),
+                                   ReadLane(right, row), expr.right->type.scale());
+            } else {
+              const auto a = ReadLane(left, row), b = ReadLane(right, row);
+              cmp = (a > b) - (a < b);
+            }
+            pick_left = expr.op == Op::Greatest ? (cmp >= 0) : (cmp <= 0);
+          }
+          const auto& arm = pick_left ? left : right;
+          if (string) out.strings[row] = *ReadString(arm, row);
+          else if (decimal) out.decimals[row] = ReadLane(arm, row);
+          else out.values[row] = static_cast<int64_t>(ReadLane(arm, row));
+        }
       }
     } else if (valid && !failed) {
       switch (expr.op) {

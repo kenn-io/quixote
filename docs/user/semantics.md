@@ -90,6 +90,12 @@ follow the type rules for conditional branches.
 two arguments. Mixing Float32 with another numeric type promotes both to Float64.
 Integer arguments follow arithmetic promotion, and integers mixed with floating-point arguments use Float64. Other types must match, including decimal precision and scale or timestamp timezone. The result is nullable only when every argument is nullable.
 
+`greatest(a, b, ...)` and `least(a, b, ...)` return the largest or smallest
+non-null value per row across two or more compatible scalar arguments (including
+decimals of mixed precision and scale). Nulls are ignored unless every argument
+is null. For floating-point inputs, `NaN` sorts after all finite and infinite
+values.
+
 `abs()` accepts integers, floating-point values and Decimal128. The minimum signed integer
 raises an overflow error. `floor()` and `ceil()` accept the same types and leave
 integers unchanged. `round(digits=0)` accepts floating-point values and Decimal128 and rounds

@@ -111,6 +111,8 @@ class QUIXOTE_EXPORT Expr {
   friend QUIXOTE_EXPORT Expr IfElse(Expr, Expr, Expr);
   friend QUIXOTE_EXPORT Expr NullIf(Expr, Expr);
   friend QUIXOTE_EXPORT Expr Coalesce(std::vector<Expr>);
+  friend QUIXOTE_EXPORT Expr Greatest(std::vector<Expr>);
+  friend QUIXOTE_EXPORT Expr Least(std::vector<Expr>);
   friend struct detail::ExprAccess;
   explicit Expr(std::shared_ptr<const detail::ExprNode> node);
   std::shared_ptr<const detail::ExprNode> node_;
@@ -139,6 +141,8 @@ QUIXOTE_EXPORT Expr IfElse(Expr condition, Expr then_expr, Expr else_expr);
 QUIXOTE_EXPORT Expr NullIf(Expr a, Expr b);
 QUIXOTE_EXPORT Expr CountRows();
 QUIXOTE_EXPORT Expr Coalesce(std::vector<Expr> expressions);
+QUIXOTE_EXPORT Expr Greatest(std::vector<Expr> expressions);
+QUIXOTE_EXPORT Expr Least(std::vector<Expr> expressions);
 QUIXOTE_EXPORT Expr RowNumber();
 QUIXOTE_EXPORT Expr Rank();
 QUIXOTE_EXPORT Expr DenseRank();
