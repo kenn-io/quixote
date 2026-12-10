@@ -30,7 +30,8 @@ namespace {
 
 class LocalWriteFile final : public WriteFile {
  public:
-  LocalWriteFile(std::string path, bool overwrite) : path_(std::move(path)), overwrite_(overwrite) {
+  LocalWriteFile(std::string path, bool overwrite, std::function<bool()> cancel_check)
+      : path_(std::move(path)), overwrite_(overwrite), cancel_check_(std::move(cancel_check)) {
     if (path_.empty() || path_.find('\0') != std::string::npos)
       throw EngineError(ErrorCode::Invalid, "invalid Parquet output path");
   }
@@ -75,7 +76,8 @@ class LocalWriteFile final : public WriteFile {
   void RequestCancel() noexcept override { cancelled_ = true; }
  private:
   void CheckCancelled() {
-    if (cancelled_) throw EngineError(ErrorCode::Cancelled, "Parquet write cancelled");
+    if (cancelled_ || (cancel_check_ && cancel_check_()))
+      throw EngineError(ErrorCode::Cancelled, "Parquet write cancelled");
   }
   // Renames the open temporary file with POSIX semantics: a reader that still has the
   // replaced file open does not block publication, as with rename() elsewhere.
@@ -112,11 +114,13 @@ class LocalWriteFile final : public WriteFile {
   bool overwrite_, finished_ = false;
   HANDLE file_ = INVALID_HANDLE_VALUE;
   std::atomic<bool> cancelled_{false};
+  std::function<bool()> cancel_check_;
 };
 #else
 class LocalWriteFile final : public WriteFile {
  public:
-  LocalWriteFile(std::string path, bool overwrite) : path_(std::move(path)), overwrite_(overwrite) {
+  LocalWriteFile(std::string path, bool overwrite, std::function<bool()> cancel_check)
+      : path_(std::move(path)), overwrite_(overwrite), cancel_check_(std::move(cancel_check)) {
     if (path_.empty() || path_.find('\0') != std::string::npos)
       throw EngineError(ErrorCode::Invalid, "invalid Parquet output path");
   }
@@ -154,7 +158,8 @@ class LocalWriteFile final : public WriteFile {
   void RequestCancel() noexcept override { cancelled_ = true; }
  private:
   void CheckCancelled() {
-    if (cancelled_) throw EngineError(ErrorCode::Cancelled, "Parquet write cancelled");
+    if (cancelled_ || (cancel_check_ && cancel_check_()))
+      throw EngineError(ErrorCode::Cancelled, "Parquet write cancelled");
   }
   void Open() {
     CheckCancelled();
@@ -169,6 +174,7 @@ class LocalWriteFile final : public WriteFile {
   bool overwrite_, finished_ = false;
   int fd_ = -1;
   std::atomic<bool> cancelled_{false};
+  std::function<bool()> cancel_check_;
 };
 #endif
 }
@@ -191,7 +197,7 @@ void IndexSpool::CopyTo(WriteFile& out) {
   if (std::ferror(file_.get())) IOError("read Parquet index spool");
   file_.reset();
 }
-std::shared_ptr<WriteFile> OpenWriteFile(const std::string& path, bool overwrite) {
-  return std::make_shared<LocalWriteFile>(path, overwrite);
+std::shared_ptr<WriteFile> OpenWriteFile(const std::string& path, bool overwrite, std::function<bool()> cancelled) {
+  return std::make_shared<LocalWriteFile>(path, overwrite, std::move(cancelled));
 }
 }  // namespace quixote::detail::parquet_write

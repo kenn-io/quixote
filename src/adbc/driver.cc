@@ -1049,11 +1049,24 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
     // A query runs once per bound row; its results arrive in row order as one stream.
     if (statements.size() != 1)
       Fail(ADBC_STATUS_NOT_IMPLEMENTED, "a script cannot return a result set for several rows of bound parameters");
-    std::vector<Query> parts;
-    parts.reserve(param_rows.size());
-    for (const auto& params : param_rows) parts.push_back(sql::PlanStatement(session, statements.front(), {}, params));
-    auto execution = StartStream(UnionAllInOrder(parts, 0, parts.size()), st.connection->busy);
-    st.SetActive(execution);
+    {
+      Operation execution_op(st, st.executing);
+      auto cancelled = [&] { return execution_op.Cancelled(); };
+      std::vector<Query> parts;
+      parts.reserve(param_rows.size());
+      for (const auto& params : param_rows) {
+        if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+        parts.push_back(sql::PlanStatement(session, statements.front(), {}, params));
+      }
+      if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+      auto execution = StartStream(UnionAllInOrder(parts, 0, parts.size()), st.connection->busy);
+      st.SetActive(execution);
+      if (cancelled()) {
+        st.InvalidateActive();
+        execution->CloseStream();
+        Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+      }
+    }
     ExportExecution(st.LoadActive(), out);
     return;
   }

@@ -30,6 +30,7 @@ class SinkExecution {
   SinkExecution& operator=(SinkExecution&&) noexcept;
   bool WaitFor(std::chrono::milliseconds);
   std::optional<QueryProfile> Finish();
+  void Cancel();
   void Close();
  private:
   friend struct QueryAccess;

@@ -73,7 +73,8 @@ struct StreamData {
   // `delivered` says the caller already holds some of this run's result.
   std::shared_ptr<const QueryData> again;
   ExecutionOptions options;
-  bool collect = false, delivered = false;
+  std::function<bool()> cancelled;
+  bool collect = false, delivered = false, cancel_triggered = false;
 };
 
 std::size_t InputContexts(const QueryData& data, ExecutionOptions options) {
@@ -136,6 +137,10 @@ bool RunWithLessMemory(StreamData& data, const std::exception_ptr& error) {
     std::lock_guard lock(data.cancel->mutex);
     if (data.cancel->requested) return false;
   }
+  if (data.cancelled && data.cancelled()) {
+    data.closed = true;
+    throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
+  }
   data.profiler.reset();
   data.query.reset();
   data.output.reset();
@@ -157,7 +162,10 @@ bool RunWithLessMemory(StreamData& data, const std::exception_ptr& error) {
     data.cancel->query = data.query;
     cancelled = data.cancel->requested;
   }
-  if (cancelled) data.query->Cancel();
+  if (cancelled || (data.cancelled && data.cancelled())) {
+    data.cancel_triggered = true;
+    data.query->Cancel();
+  }
   return true;
 }
 }  // namespace quixote::detail
@@ -424,9 +432,11 @@ void ResultStream::Close() { if (data_) data_->Close(); }
 }  // namespace quixote
 
 namespace quixote::detail {
-Collection QueryAccess::StartCollect(const Query& query, ExecutionOptions options) {
+Collection QueryAccess::StartCollect(const Query& query, ExecutionOptions options, std::function<bool()> cancelled) {
   RuntimeAccess::CheckExternal(query.data_->binding);
-  return Collection(StartExecution(query.data_, options, true));
+  auto execution = StartExecution(query.data_, options, true);
+  execution->cancelled = std::move(cancelled);
+  return Collection(std::move(execution));
 }
 const Schema& QueryAccess::OutputSchema(const Query& query) { return query.data_->plan->schema; }
 const QueryData& QueryAccess::Data(const Query& query) { return *query.data_; }
@@ -506,6 +516,9 @@ SinkExecution::SinkExecution(std::unique_ptr<StreamData> data) : data_(std::move
 SinkExecution::~SinkExecution() = default;
 SinkExecution::SinkExecution(SinkExecution&&) noexcept = default;
 SinkExecution& SinkExecution::operator=(SinkExecution&&) noexcept = default;
+void SinkExecution::Cancel() {
+  if (data_ && !data_->closed && !data_->eof && data_->query) data_->query->Cancel();
+}
 void SinkExecution::Close() { if (data_) data_->Close(); }
 bool SinkExecution::WaitFor(std::chrono::milliseconds duration) {
   return !data_ || data_->closed || data_->eof || data_->query->WaitFor(duration);
@@ -523,6 +536,9 @@ Collection::Collection(std::unique_ptr<StreamData> data) : data_(std::move(data)
 Collection::~Collection() = default;
 Collection::Collection(Collection&&) noexcept = default;
 Collection& Collection::operator=(Collection&&) noexcept = default;
+void Collection::Cancel() {
+  if (data_ && !data_->closed && !data_->eof) data_->cancel->Cancel();
+}
 void Collection::Close() { if (data_) data_->Close(); }
 bool Collection::WaitFor(std::chrono::milliseconds duration) {
   const auto deadline = std::chrono::steady_clock::now() + duration;
@@ -575,6 +591,7 @@ Table Collection::Finish() {
   data_->eof = true;
   data_->again.reset();
   data_->query->Wait();
+  if (data_->cancel_triggered) throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
   if (!result) throw EngineError(ErrorCode::Internal, "query finished without a collected result");
   data_->FinishProfile();
   if (data_->completion) AttachProfile(*result, data_->completion->Get());

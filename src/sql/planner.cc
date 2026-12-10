@@ -2568,9 +2568,10 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
   };
   auto collect = [&](const Query& q, ExecutionOptions opts) -> Table {
     check_cancelled();
-    auto running = detail::QueryAccess::StartCollect(q, opts);
+    auto running = detail::QueryAccess::StartCollect(q, opts, cancelled);
     if (cancelled && cancelled()) {
-      running.Close();
+      running.Cancel();
+      (void)running.Finish();
       throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
     }
     return running.Finish();
@@ -2759,11 +2760,8 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
     st.table_resolver = active_resolver;
     Query planned = PlanQuery(st, *cp->query).query;
     check_cancelled();
-    auto running = hooks.write(planned, cp->path, cp->compression, cp->overwrite, options);
-    if (cancelled && cancelled()) {
-      running.Close();
-      throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
-    }
+    auto running = hooks.write(planned, cp->path, cp->compression, cp->overwrite, options, cancelled);
+    if (cancelled && cancelled()) running.Cancel();
     (void)running.Finish();
     return {std::nullopt, -1};
   }

@@ -2,6 +2,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -26,5 +27,5 @@ class IndexSpool {
   struct Close { void operator()(std::FILE* f) const { std::fclose(f); } };
   std::unique_ptr<std::FILE, Close> file_;
 };
-std::shared_ptr<WriteFile> OpenWriteFile(const std::string& path, bool overwrite);
+std::shared_ptr<WriteFile> OpenWriteFile(const std::string& path, bool overwrite, std::function<bool()> cancelled = {});
 }  // namespace quixote::detail::parquet_write

@@ -34,8 +34,11 @@ Batch Publishable(const std::shared_ptr<QueryBudget>& budget, BudgetResource* sc
 
 class Writer final : public QuerySink {
  public:
-  Writer(const Schema& schema, const std::string& path, bool overwrite)
-      : output_(path, overwrite), session_(SharedSession({})), sink_(*session_, output_.path(), schema) {}
+  Writer(const Schema& schema, const std::string& path, bool overwrite, std::function<bool()> cancel_check)
+      : output_(path, overwrite),
+        session_(SharedSession({})),
+        sink_(*session_, output_.path(), schema),
+        cancel_check_(std::move(cancel_check)) {}
 
   void Bind(std::shared_ptr<QueryBudget> budget) {
     budget_ = std::move(budget);
@@ -73,7 +76,7 @@ class Writer final : public QuerySink {
     if (pending_) {
       in_flight_ = true;
       query.StartIO(index, [this, &query, batch = std::move(*pending_)] {
-        if (cancelled_) throw EngineError(ErrorCode::Cancelled, "Vortex write cancelled");
+        if (IsCancelled()) throw EngineError(ErrorCode::Cancelled, "Vortex write cancelled");
         sink_.Push(batch);
         Done(query);
       });
@@ -85,11 +88,11 @@ class Writer final : public QuerySink {
     if (published_) return InvokeResult::Finished;
     in_flight_ = true;
     query.StartIO(index, [this, &query] {
-      if (cancelled_) throw EngineError(ErrorCode::Cancelled, "Vortex write cancelled");
+      if (IsCancelled()) throw EngineError(ErrorCode::Cancelled, "Vortex write cancelled");
       sink_.Close();
       // Writing the footer can take a while; a cancellation or failure that
       // arrived meanwhile must not publish. Only the rename itself remains.
-      if (cancelled_ || query.IsTerminal()) throw EngineError(ErrorCode::Cancelled, "Vortex write cancelled");
+      if (IsCancelled() || query.IsTerminal()) throw EngineError(ErrorCode::Cancelled, "Vortex write cancelled");
       output_.Publish();
       {
         std::lock_guard done(mutex_);
@@ -110,6 +113,7 @@ class Writer final : public QuerySink {
     }
     query.Wake();
   }
+  bool IsCancelled() const { return cancelled_ || (cancel_check_ && cancel_check_()); }
   // Declared first so it is destroyed last: an aborted sink's file is removed.
   TemporaryPath output_;
   std::shared_ptr<const SessionHandle> session_;
@@ -120,6 +124,7 @@ class Writer final : public QuerySink {
   std::optional<Batch> pending_;
   bool finished_ = false, in_flight_ = false, published_ = false;
   std::atomic<bool> cancelled_{false};
+  std::function<bool()> cancel_check_;
 };
 
 }  // namespace
@@ -134,7 +139,7 @@ bool HasTextLeaf(const Type& type) {
 }  // namespace
 
 SinkExecution StartWrite(const Query& query, const std::string& path, VortexWriteOptions options,
-                         ExecutionOptions execution) {
+                         ExecutionOptions execution, std::function<bool()> cancelled) {
   const auto& schema = QueryAccess::OutputSchema(query);
   // Vortex returns string and binary values inside nested columns as Arrow
   // views, which Quixote's Arrow import converts only at the top level. Refuse
@@ -144,7 +149,7 @@ SinkExecution StartWrite(const Query& query, const std::string& path, VortexWrit
       throw EngineError(ErrorCode::NotImplemented,
                         "Vortex nested columns with string or binary values are not supported yet: column " +
                             field.name);
-  auto writer = std::make_shared<Writer>(schema, path, options.overwrite);
+  auto writer = std::make_shared<Writer>(schema, path, options.overwrite, std::move(cancelled));
   return QueryAccess::StartSink(query, [writer](const Schema&, std::shared_ptr<QueryBudget> budget, std::size_t) {
     writer->Bind(std::move(budget));
     return writer;

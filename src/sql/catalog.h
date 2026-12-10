@@ -24,7 +24,9 @@ std::string FileFormatLabel(std::string_view format);
 struct FileFormatSqlHooks {
   std::function<Query(const Session&, const std::vector<std::string>&)> scan;
   std::function<Schema(const Session&, const std::vector<std::string>&)> inspect;
-  std::function<SinkExecution(const Query&, const std::string&, std::string_view compression, bool overwrite, ExecutionOptions)> write;
+  std::function<SinkExecution(const Query&, const std::string&, std::string_view compression, bool overwrite,
+                              ExecutionOptions, const std::function<bool()>& cancelled)>
+      write;
 };
 
 struct TableCatalogEntry {

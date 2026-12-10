@@ -1821,7 +1821,7 @@ void EnableParquetSql(Session& session) {
     return ScanExpandedParquet(s, paths, std::nullopt).schema();
   };
   hooks.write = [](const Query& query, const std::string& path, std::string_view compression,
-                   bool overwrite, ExecutionOptions options) {
+                   bool overwrite, ExecutionOptions options, const std::function<bool()>& cancelled) {
     ParquetWriteOptions wo;
     wo.overwrite = overwrite;
     if (compression.empty() || compression == "zstd") wo.compression = ParquetCompression::Zstd;
@@ -1830,7 +1830,8 @@ void EnableParquetSql(Session& session) {
     else if (compression == "lz4") wo.compression = ParquetCompression::Lz4Raw;
     else if (compression == "gzip") wo.compression = ParquetCompression::Gzip;
     else throw EngineError(ErrorCode::Invalid, "unknown Parquet compression: " + std::string(compression));
-    return detail::parquet_write::StartWrite(query, detail::parquet_write::OpenWriteFile(path, wo.overwrite), wo, options);
+    return detail::parquet_write::StartWrite(query, detail::parquet_write::OpenWriteFile(path, wo.overwrite, cancelled),
+                                             wo, options);
   };
   detail::CatalogAccess::SetFormatHooks(session, "parquet", std::move(hooks));
 }
