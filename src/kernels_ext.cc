@@ -34,6 +34,16 @@ Moments MergeMoments(Moments left, uint64_t left_count, const Moments& right, ui
   return FiniteMoments(left) ? left : kUndefinedMoments;
 }
 
+double RoundHalfToEven(double x) noexcept {
+  // |x| >= 2^52 has no fractional part in IEEE-754 binary64.
+  if (!std::isfinite(x) || std::fabs(x) >= 0x1p52) return x;
+  const double lo = std::floor(x);
+  const double frac = x - lo;
+  if (frac > 0.5) return lo + 1.0;
+  if (frac < 0.5) return lo;
+  return std::fmod(lo, 2.0) == 0.0 ? lo : lo + 1.0;
+}
+
 bool Float32ToDecimal(uint32_t bits, Type to, Int128& result) {
   const auto exponent = (bits >> 23) & 255;
   if (exponent == 255) return false;
@@ -90,7 +100,7 @@ Column GatherStrings(const std::shared_ptr<QueryBudget>& budget, const Column& c
   return {std::move(values).Freeze(), {}, 0, 0, std::move(out_offsets).Freeze()};
 }
 
-bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result) {
+bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round) {
   if ((from.id() == TypeId::Timestamp && to.id() == TypeId::Timestamp) || (from.is_time() && to.is_time())) {
     int64_t ticks;
     if (!ConvertTicks(static_cast<int64_t>(input), from.unit(), to.unit(), ticks)) return false;
@@ -159,14 +169,39 @@ bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result) {
     result = std::bit_cast<int64_t>(Number(input, from));
     return true;
   }
-  if (from == Type::Float32 && to.id() == TypeId::Decimal128)
+  if (!round && from == Type::Float32 && to.id() == TypeId::Decimal128)
     return Float32ToDecimal(static_cast<uint32_t>(input), to, result);
   if (from.is_floating()) {
+    if (round) {
+      const double x = FloatValue(input, from);
+      if (!std::isfinite(x)) return false;
+      if (to.id() == TypeId::Decimal128) {
+        const double v = std::round(x * static_cast<double>(DecimalPower(to.scale())));
+        if (!std::isfinite(v) || std::fabs(v) >= static_cast<double>(DecimalPower(to.precision()))) return false;
+        result = static_cast<Int128>(v);
+        return FitsDecimal(result, to);
+      }
+      const double r = RoundHalfToEven(x);
+      if (to == Type::UInt64) {
+        if (r < 0.0 || r >= std::ldexp(1.0, 64)) return false;
+        result = static_cast<uint64_t>(r);
+        return true;
+      }
+      if (r < -std::ldexp(1.0, 63) || r >= std::ldexp(1.0, 63)) return false;
+      result = static_cast<int64_t>(r);
+      return to.integer_bits() ? FitsInteger(result, to) : true;
+    }
     auto v = std::trunc(static_cast<long double>(Number(input, from)) * DecimalPower(to.scale()));
     if (!std::isfinite(v) || v < -std::ldexp(1.L, 127) || v >= std::ldexp(1.L, 127)) return false;
     result = static_cast<Int128>(v);
   } else if (from.scale() > to.scale()) {
-    result = input / DecimalPower(from.scale() - to.scale());
+    const auto divisor = DecimalPower(from.scale() - to.scale());
+    result = input / divisor;
+    if (round) {
+      const auto remainder = input % divisor;
+      const auto half = divisor / 2;
+      result += (remainder >= half) - (remainder <= -half);
+    }
   } else if (__builtin_mul_overflow(input, DecimalPower(to.scale() - from.scale()), &result)) {
     return false;
   }
@@ -278,7 +313,7 @@ void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& righ
     Int128 v = 0;
     bool ok = true;
     if (e.op == Op::Cast) {
-      ok = ConvertNumeric(a, type, e.type, v);
+      ok = ConvertNumeric(a, type, e.type, v, e.value != 0);
     } else if (e.op == Op::Modulo) {
       if (type == Type::Float32)
         v = std::bit_cast<int32_t>(std::fmod(Float32Value(a), Float32Value(b)));

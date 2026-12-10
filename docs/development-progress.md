@@ -253,6 +253,10 @@ Still open at 64 cores:
 - `Session::Sql`/`Execute` and Python `session.sql`/`execute`/`register` lower
   PostgreSQL-style SQL with DuckDB analytical conventions into `Query` plans.
   Design: [docs/design/sql-and-adbc.md](design/sql-and-adbc.md).
+- SQL `CAST`, `::`, `INSERT`, and `UPDATE` round numeric and string-to-integer
+  conversions to match DuckDB (ties to even from floating point to integer; ties
+  away from zero for decimals, strings, and floating point to decimal), while
+  Python and C++ `cast()` keep truncating toward zero.
 - DuckDB's unmodified TPC-H Q01 through Q22 SQL matches DuckDB 2.0.1 names,
   Arrow types, decimal scales, rows and order at SF 0.01
   (`tests/tools/test_tpch_sql.py`) and was checked once at SF 1 on Linux x86-64.
@@ -354,10 +358,6 @@ Still open at 64 cores:
     `FROM '...'` / `DESCRIBE '...'` literals) expand `*`, `?`, `[...]`, and `**`
     globs, and `read_parquet(?)` supports bound string parameters in ADBC
     prepared statements (#112).
-  - Temporal casts and comparisons: `Date32 <-> Timestamp`, `Timestamp -> Time`,
-    and `Date/Timestamp/Time <-> Utf8/LargeUtf8` casts work in SQL, Python, and
-    C++, and SQL unifies `DATE` with `TIMESTAMP` in comparisons, conditionals,
-    joins, and set operations.
 - **Cost-based planning (#136, #139):** joins are ordered from metadata-only
   cardinality estimates, unused columns are pruned through the whole plan, and
   a cross-table `OR` also filters each table that every arm restricts.

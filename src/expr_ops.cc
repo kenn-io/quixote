@@ -33,6 +33,102 @@ bool ParseFloat32(std::string_view text, std::pmr::string& scratch, float& value
   return end == scratch.data() + scratch.size() && !(errno == ERANGE && std::isinf(value));
 }
 
+// SQL CAST(text AS integer) accepts signed decimal and scientific notation and
+// rounds ties away from zero, matching DuckDB without binary-float rounding error.
+bool ParseSqlInteger(std::string_view text, Type target, Int128& result) {
+  constexpr std::string_view spaces = " \t\n\r\v\f";
+  const auto first = text.find_first_not_of(spaces);
+  if (first == text.npos) return false;
+  const auto last = text.find_last_not_of(spaces);
+  text = text.substr(first, last - first + 1);
+
+  bool negative = false;
+  if (text.front() == '-' || text.front() == '+') {
+    negative = text.front() == '-';
+    text.remove_prefix(1);
+  }
+  if (text.empty()) return false;
+
+  size_t i = 0;
+  const size_t int_start = i;
+  while (i < text.size() && text[i] >= '0' && text[i] <= '9') ++i;
+  const size_t int_end = i;
+
+  bool has_dot = false;
+  size_t frac_start = i, frac_end = i;
+  if (i < text.size() && text[i] == '.') {
+    has_dot = true;
+    ++i;
+    frac_start = i;
+    while (i < text.size() && text[i] >= '0' && text[i] <= '9') ++i;
+    frac_end = i;
+  }
+  if (int_end == int_start && frac_end == frac_start) return false;
+
+  bool has_exp = false;
+  int64_t exp10 = 0;
+  if (i < text.size() && (text[i] == 'e' || text[i] == 'E')) {
+    has_exp = true;
+    ++i;
+    bool exp_neg = false;
+    if (i < text.size() && (text[i] == '+' || text[i] == '-')) {
+      exp_neg = text[i] == '-';
+      ++i;
+    }
+    const size_t exp_start = i;
+    constexpr int64_t kMaxExp = 32767;
+    while (i < text.size() && text[i] >= '0' && text[i] <= '9') {
+      exp10 = exp10 * 10 + (text[i] - '0');
+      if (exp10 > kMaxExp) return false;
+      ++i;
+    }
+    if (i == exp_start) return false;
+    if (exp_neg) exp10 = -exp10;
+  }
+  if (i != text.size()) return false;
+
+  if (negative && target.is_unsigned_integer() && (has_dot || has_exp)) return false;
+
+  const auto int_part = text.substr(int_start, int_end - int_start);
+  const auto frac_part = text.substr(frac_start, frac_end - frac_start);
+  const size_t total_digits = int_part.size() + frac_part.size();
+  auto digit_at = [&](size_t idx) -> char {
+    return idx < int_part.size() ? int_part[idx] : frac_part[idx - int_part.size()];
+  };
+  size_t sig_idx = 0;
+  while (sig_idx < total_digits && digit_at(sig_idx) == '0') ++sig_idx;
+  if (sig_idx == total_digits) {
+    result = 0;
+    return true;
+  }
+
+  const int64_t int_len = static_cast<int64_t>(int_part.size()) - static_cast<int64_t>(sig_idx) + exp10;
+  if (int_len > 21) return false;
+
+  UInt128 magnitude = 0;
+  if (int_len < 0) {
+    magnitude = 0;
+  } else if (int_len == 0) {
+    magnitude = digit_at(sig_idx) >= '5' ? 1 : 0;
+  } else {
+    for (int64_t k = 0; k < int_len; ++k) {
+      const size_t pos = sig_idx + static_cast<size_t>(k);
+      const char ch = pos < total_digits ? digit_at(pos) : '0';
+      magnitude = magnitude * 10 + static_cast<unsigned>(ch - '0');
+    }
+    const size_t next_pos = sig_idx + static_cast<size_t>(int_len);
+    if (next_pos < total_digits && digit_at(next_pos) >= '5') ++magnitude;
+  }
+
+  if (negative) {
+    if (target.is_unsigned_integer() && magnitude != 0) return false;
+    result = -static_cast<Int128>(magnitude);
+  } else {
+    result = static_cast<Int128>(magnitude);
+  }
+  return FitsInteger(result, target);
+}
+
 // For four to eight bytes two (possibly overlapping) loads cover the value.
 uint64_t ShortWord(std::string_view text) {
   uint32_t head, tail;
@@ -244,8 +340,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     out.validity.assign((count + 7) / 8, 0);
     result.validity = out.validity.data();
   }
-  if (decimal || expr.op == Op::ParseInteger || expr.op == Op::ParseFloat32 || expr.op == Op::ParseTemporal || expr.op == Op::DateAddDays || expr.op == Op::DateTrunc || expr.op == Op::Abs ||
-      expr.op == Op::RegexpReplace || left.errors || right.errors || other.errors)
+  if (decimal || CanFailOnARow(expr.op) || left.errors || right.errors || other.errors)
     out.errors.assign((count + 7) / 8, 0);
   // Borrow physical string buffers once. Arrow inputs can have unaligned
   // offsets and sliced validity. Call this only after checking the lane.
@@ -372,17 +467,23 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           break;
         }
         case Op::ParseInteger: {
-          auto text = TrimSpaces(text_at(row), true, true);
-          const bool minus = text.starts_with('-');
-          if (minus || text.starts_with('+')) text.remove_prefix(1);
-          uint64_t magnitude = 0;
-          failed = text.empty();
-          if (!failed) {
-            const auto end = text.data() + text.size();
-            const auto parsed = std::from_chars(text.data(), end, magnitude);
-            const Int128 n = minus ? -Int128(magnitude) : Int128(magnitude);
-            failed = parsed.ec != std::errc{} || parsed.ptr != end || !FitsInteger(n, expr.type);
+          if (expr.value != 0) {
+            Int128 n = 0;
+            failed = !ParseSqlInteger(text_at(row), expr.type, n);
             if (!failed) out.values[row] = static_cast<int64_t>(n);
+          } else {
+            auto text = TrimSpaces(text_at(row), true, true);
+            const bool minus = text.starts_with('-');
+            if (minus || text.starts_with('+')) text.remove_prefix(1);
+            uint64_t magnitude = 0;
+            failed = text.empty();
+            if (!failed) {
+              const auto end = text.data() + text.size();
+              const auto parsed = std::from_chars(text.data(), end, magnitude);
+              const Int128 n = minus ? -Int128(magnitude) : Int128(magnitude);
+              failed = parsed.ec != std::errc{} || parsed.ptr != end || !FitsInteger(n, expr.type);
+              if (!failed) out.values[row] = static_cast<int64_t>(n);
+            }
           }
           break;
         }
