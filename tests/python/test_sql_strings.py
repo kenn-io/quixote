@@ -70,7 +70,7 @@ def test_string_slice_pad_repeat_reverse_matches_duckdb():
                              "lpad('a', NULL::BIGINT, repeat('ab', 9223372036854775807)) AS b") == [
             {"a": None, "b": None}]
         with pytest.raises(ValueError):
-            session.sql("SELECT lpad('a', 5, repeat('ab', 9223372036854775807))").collect()
+            session.sql("SELECT lpad('a', 1, repeat('ab', 9223372036854775807))").collect()
         # Sibling expression reuses upper(s)'s scratch slot after lpad truncates.
         assert rows(session, "SELECT lpad(upper(s), 3, 'x') || upper(p) AS r FROM t WHERE s = 'hello'") == [
             {"r": "HELXY"}]
