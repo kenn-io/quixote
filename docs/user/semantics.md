@@ -107,7 +107,14 @@ count to a naive or UTC timestamp preserves the value.
 Casting Date64 to Date32 floors to the start of the day. For example,
 `-1` millisecond becomes 1969-12-31. Casting to Timestamp preserves the
 milliseconds as microseconds. Casting back floors to the preceding millisecond.
-Both casts check the destination range.
+Casting Timestamp to Date32 floors to the start of the UTC day, casting Date32
+to Timestamp yields midnight UTC in the destination unit, and casting Timestamp
+to Time32 or Time64 extracts the UTC time of day. All of these casts check the
+destination range. Casting Date32, Date64, Timestamp, Time32, or Time64 to Utf8
+or LargeUtf8 formats ISO text (UTC with a `+00` suffix for zoned timestamps,
+trailing fractional zeros omitted, and `(BC)` for years before 1 CE). Casting
+Utf8 or LargeUtf8 back parses ISO dates, timestamps, and times; naive
+timestamps ignore any written UTC offset, while zoned timestamps apply it.
 
 For a Date32, Date64 or Timestamp column `d`, `d.year()` returns the Gregorian year as Int64.
 `d.month()` (1 to 12) and `d.day()` (1 to 31) return Int32.

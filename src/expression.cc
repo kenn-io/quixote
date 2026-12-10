@@ -985,10 +985,16 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     if (scalar_cast && node.type.is_text()) result->op = left.field.type.integer_bits() ? Op::FormatInteger : Op::FormatFloat32;
     if (scalar_cast && left.field.type.is_text()) result->op = node.type.integer_bits() ? Op::ParseInteger : Op::ParseFloat32;
     const auto from = left.field.type, to = node.type;
+    const auto is_temporal = [](Type t) { return t.is_date() || t.id() == TypeId::Timestamp || t.is_time(); };
+    const bool temporal_text_cast = node.op == Op::Cast &&
+        ((is_temporal(from) && to.is_text()) || (from.is_text() && is_temporal(to)));
+    if (temporal_text_cast) result->op = to.is_text() ? Op::FormatTemporal : Op::ParseTemporal;
     const auto date_peer = [&](Type t) { return time_storage(t) || t == Type::Date32; };
-    const bool date_cast = (from == Type::Date64() && date_peer(to)) || (to == Type::Date64() && date_peer(from));
+    const bool date_cast = (from == Type::Date64() && date_peer(to)) || (to == Type::Date64() && date_peer(from)) ||
+                           (from == Type::Date32 && to.id() == TypeId::Timestamp) ||
+                           (from.id() == TypeId::Timestamp && (to == Type::Date32 || to.is_time()));
     const bool offset_cast = (from.is_text() && to.is_text()) || (from.is_binary() && to.is_binary());
-    if (!scalar_cast && !timestamp_cast && !(node.op == Op::Cast && (date_cast || offset_cast)) && (!Numeric(left.field.type) || (node.op == Op::Cast && !Numeric(node.type))))
+    if (!scalar_cast && !temporal_text_cast && !timestamp_cast && !(node.op == Op::Cast && (date_cast || offset_cast)) && (!Numeric(left.field.type) || (node.op == Op::Cast && !Numeric(node.type))))
       throw EngineError(ErrorCode::Type, "numeric operand required");
     if (node.op == Op::Cast && left.expr->op == Op::TypedNull) {
       result->op = Op::TypedNull;

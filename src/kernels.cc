@@ -126,7 +126,7 @@ std::string FailureMessage(const BoundExpr& expr) {
   if (expr.op == Op::Assert) return expr.text;
   if (expr.op == Op::Modulo) return "invalid modulo: division by zero or operand overflow";
   if (expr.op == Op::Cast) return "cast overflow: a value does not fit " + expr.type.ToString();
-  if (expr.op == Op::ParseInteger || expr.op == Op::ParseFloat32)
+  if (expr.op == Op::ParseInteger || expr.op == Op::ParseFloat32 || expr.op == Op::ParseTemporal)
     return "invalid cast: a string cannot be converted to " + expr.type.ToString();
   if (expr.type.id() == TypeId::Decimal128 || (expr.left && expr.left->type.id() == TypeId::Decimal128))
     return "decimal arithmetic overflow";

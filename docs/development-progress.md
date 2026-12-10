@@ -354,6 +354,10 @@ Still open at 64 cores:
     `FROM '...'` / `DESCRIBE '...'` literals) expand `*`, `?`, `[...]`, and `**`
     globs, and `read_parquet(?)` supports bound string parameters in ADBC
     prepared statements (#112).
+  - Temporal casts and comparisons: `Date32 <-> Timestamp`, `Timestamp -> Time`,
+    and `Date/Timestamp/Time <-> Utf8/LargeUtf8` casts work in SQL, Python, and
+    C++, and SQL unifies `DATE` with `TIMESTAMP` in comparisons, conditionals,
+    joins, and set operations.
 - **Cost-based planning (#136, #139):** joins are ordered from metadata-only
   cardinality estimates, unused columns are pruned through the whole plan, and
   a cross-table `OR` also filters each table that every arm restricts.

@@ -45,56 +45,58 @@ double ParseSqlDouble(const std::string& text, Position pos) {
 }
 
 std::chrono::sys_days ParseIsoDate(std::string_view text, Position pos) {
-  using namespace std::chrono;
-  while (!text.empty() && text.front() == ' ') text.remove_prefix(1);
-  while (!text.empty() && text.back() == ' ') text.remove_suffix(1);
-  if (text.size() != 10 || text[4] != '-' || text[7] != '-')
+  int64_t days = 0;
+  if (!detail::ParseTemporal(text, Type::Date32, days))
     Fail(pos, "expected ISO date YYYY-MM-DD, got: " + std::string(text));
-  for (size_t i = 0; i < text.size(); ++i)
-    if (i != 4 && i != 7 && (text[i] < '0' || text[i] > '9'))
-      Fail(pos, "expected ISO date YYYY-MM-DD, got: " + std::string(text));
-  auto parse_num = [&](std::string_view s) {
-    int v = 0;
-    auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
-    if (ec != std::errc{} || end != s.data() + s.size())
-      Fail(pos, "invalid date literal: " + std::string(text));
-    return v;
-  };
-  const auto y = parse_num(text.substr(0, 4));
-  const auto m = parse_num(text.substr(5, 2));
-  const auto d = parse_num(text.substr(8, 2));
-  const auto ymd = year{y} / month{static_cast<unsigned>(m)} / day{static_cast<unsigned>(d)};
-  if (!ymd.ok()) Fail(pos, "invalid calendar date: " + std::string(text));
-  return sys_days{ymd};
+  return std::chrono::sys_days{std::chrono::days{days}};
 }
 
 namespace {
-// Seconds and nanoseconds since midnight of 'HH:MM:SS[.fffffffff]'.
+// Seconds and nanoseconds since midnight of 'HH:MM[:SS[.fffffffff]]'.
 void ParseClock(std::string_view clock, std::string_view text, Position pos, int64_t& seconds, int64_t& nanos,
                 int& digits) {
-  if (clock.size() < 8 || clock[2] != ':' || clock[5] != ':')
+  const auto read_digits = [&](size_t& i, size_t min_d, size_t max_d, int64_t& val) -> bool {
+    size_t n = 0;
+    int64_t acc = 0;
+    while (i + n < clock.size() && clock[i + n] >= '0' && clock[i + n] <= '9') {
+      if (n == max_d) return false;
+      acc = acc * 10 + (clock[i + n] - '0');
+      ++n;
+    }
+    if (n < min_d) return false;
+    i += n;
+    val = acc;
+    return true;
+  };
+  size_t i = 0;
+  int64_t hour = 0, minute = 0, second = 0;
+  if (!read_digits(i, 1, 2, hour) || i >= clock.size() || clock[i] != ':')
     Fail(pos, "invalid time component: " + std::string(text));
-  for (size_t i : {0, 1, 3, 4, 6, 7})
-    if (clock[i] < '0' || clock[i] > '9') Fail(pos, "invalid time component: " + std::string(text));
-  const int64_t hour = ParseSqlInt64(clock.substr(0, 2), pos);
-  const int64_t minute = ParseSqlInt64(clock.substr(3, 2), pos);
-  const int64_t second = ParseSqlInt64(clock.substr(6, 2), pos);
+  ++i;
+  if (!read_digits(i, 2, 2, minute))
+    Fail(pos, "invalid time component: " + std::string(text));
+  nanos = 0;
+  digits = 0;
+  if (i < clock.size()) {
+    if (clock[i] != ':') Fail(pos, "invalid time component: " + std::string(text));
+    ++i;
+    if (!read_digits(i, 2, 2, second))
+      Fail(pos, "invalid time component: " + std::string(text));
+    if (i < clock.size()) {
+      if (clock[i] != '.') Fail(pos, "invalid fractional seconds: " + std::string(text));
+      const auto frac = clock.substr(i + 1);
+      if (frac.empty() || frac.size() > 9) Fail(pos, "fractional seconds allow 1 to 9 digits: " + std::string(text));
+      for (char c : frac) {
+        if (c < '0' || c > '9') Fail(pos, "invalid fractional seconds: " + std::string(text));
+        nanos = nanos * 10 + (c - '0');
+      }
+      digits = static_cast<int>(frac.size());
+      for (int k = digits; k < 9; ++k) nanos *= 10;
+    }
+  }
   if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59)
     Fail(pos, "time component out of range: " + std::string(text));
   seconds = hour * 3600 + minute * 60 + second;
-  nanos = 0;
-  digits = 0;
-  if (clock.size() > 8) {
-    if (clock[8] != '.') Fail(pos, "invalid fractional seconds: " + std::string(text));
-    const auto frac = clock.substr(9);
-    if (frac.empty() || frac.size() > 9) Fail(pos, "fractional seconds allow 1 to 9 digits: " + std::string(text));
-    for (char c : frac) {
-      if (c < '0' || c > '9') Fail(pos, "invalid fractional seconds: " + std::string(text));
-      nanos = nanos * 10 + (c - '0');
-    }
-    digits = static_cast<int>(frac.size());
-    for (int i = digits; i < 9; ++i) nanos *= 10;
-  }
 }
 
 int64_t ScaleTicks(int64_t seconds, int64_t nanos, TimeUnit unit, std::string_view what, std::string_view text,
@@ -111,18 +113,25 @@ int64_t ScaleTicks(int64_t seconds, int64_t nanos, TimeUnit unit, std::string_vi
 ParsedTimestamp ParseIsoTimestampParts(std::string_view text, Position pos) {
   while (!text.empty() && text.front() == ' ') text.remove_prefix(1);
   while (!text.empty() && text.back() == ' ') text.remove_suffix(1);
-  if (text.size() < 10) Fail(pos, "invalid timestamp literal: " + std::string(text));
+  // Split date prefix (which may end with " (BC)") from optional separator + clock.
+  size_t sep = std::string_view::npos;
+  const size_t bc_pos = text.find(" (BC)");
+  const size_t search_from = bc_pos != std::string_view::npos ? bc_pos + 5 : 0;
+  if (search_from < text.size()) {
+    sep = text.find_first_of(" Tt", search_from);
+  }
+  const auto date_part = sep == std::string_view::npos ? text : text.substr(0, sep);
+  if (date_part.size() < 8) Fail(pos, "invalid timestamp literal: " + std::string(text));
   ParsedTimestamp out;
-  const int64_t days = ParseIsoDate(text.substr(0, 10), pos).time_since_epoch().count();
+  const int64_t days = ParseIsoDate(date_part, pos).time_since_epoch().count();
   int64_t clock_seconds = 0, offset_seconds = 0;
-  if (text.size() > 10) {
-    if (text[10] != ' ' && text[10] != 'T' && text[10] != 't')
-      Fail(pos, "invalid timestamp separator: " + std::string(text));
-    auto rest = text.substr(11);
+  if (sep != std::string_view::npos) {
+    auto rest = text.substr(sep + 1);
     if (!rest.empty() && (rest.back() == 'Z' || rest.back() == 'z')) {
       out.zoned = true;
       rest.remove_suffix(1);
-    } else if (const auto sign = rest.find_first_of("+-", 8); sign != std::string_view::npos) {
+    } else if (const auto sign = rest.find_first_of("+-"); sign != std::string_view::npos) {
+      if (sign < 4) Fail(pos, "invalid timestamp UTC offset: " + std::string(text));
       // A UTC offset: +HH, +HHMM or +HH:MM. The value is converted to UTC.
       auto offset = rest.substr(sign + 1);
       if (!(offset.size() == 2 || offset.size() == 4 || (offset.size() == 5 && offset[2] == ':')))
@@ -330,6 +339,12 @@ Type CommonSqlType(Type a, Type b, Position pos) {
   if (a.is_text() && b.is_text()) return (a.offset_width() == 8 || b.offset_width() == 8) ? Type::LargeUtf8() : Type::Utf8;
   if (a.is_binary() && b.is_binary()) return (a.offset_width() == 8 || b.offset_width() == 8) ? Type::LargeBinary() : Type::Binary();
   if (a.is_date() && b.is_date()) return Type::Date64();
+  if ((a.is_date() && b.id() == TypeId::Timestamp) || (b.is_date() && a.id() == TypeId::Timestamp)) {
+    const Type& d = a.is_date() ? a : b;
+    const Type& ts = a.is_date() ? b : a;
+    const auto unit = (d == Type::Date64() && detail::TicksPerSecond(ts.unit()) < 1000) ? TimeUnit::Milli : ts.unit();
+    return Type::Timestamp(unit, ts.timezone());
+  }
   if (a.id() == TypeId::Timestamp && b.id() == TypeId::Timestamp) {
     // The finer unit; a zone wins over naive, and two different zones meet in UTC.
     const auto unit = detail::TicksPerSecond(a.unit()) >= detail::TicksPerSecond(b.unit()) ? a.unit() : b.unit();
@@ -394,7 +409,9 @@ Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const 
       return Lit(std::chrono::sys_days{std::chrono::days{days}}).Cast(Type::Date64());
     }
     if (target_type.id() == TypeId::Timestamp)
-      return LitTicks(ParseTimestampTicks(literal_ast->text, target_type.unit(), literal_ast->pos), target_type);
+      return LitTicks(ParseTimestampTicks(literal_ast->text, target_type.unit(), literal_ast->pos,
+                                          !target_type.timezone().empty()),
+                      target_type);
     if (target_type.is_time())
       return LitTicks(ParseTimeTicks(literal_ast->text, target_type.unit(), literal_ast->pos), target_type);
     if (target_type.id() == TypeId::Decimal128) {

@@ -657,6 +657,8 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::FormatFloat32:
     case Op::ParseInteger:
     case Op::FormatInteger:
+    case Op::ParseTemporal:
+    case Op::FormatTemporal:
       break;
     default:
       return false;

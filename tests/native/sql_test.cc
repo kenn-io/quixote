@@ -2481,10 +2481,33 @@ void DeclaredPrimaryKeyTests() {
   CHECK(key_columns("items").empty());
 }
 
+void TemporalCastAndComparisonTests() {
+  auto rt = Runtime::Make({2, 1, 16ULL << 20});
+  Session s(rt, 4ULL << 20);
+  s.Execute("CREATE TABLE dt (id INT, d DATE, ts TIMESTAMP, str VARCHAR)");
+  s.Execute("INSERT INTO dt VALUES "
+            "(1, DATE '2024-03-01', TIMESTAMP '2024-03-01 00:00:00', '2024-03-01'), "
+            "(2, DATE '1969-12-31', TIMESTAMP '1969-12-31 23:59:59.999999', '1969-12-31'), "
+            "(3, NULL, NULL, NULL)");
+  auto r = s.Sql("SELECT CAST(ts AS DATE), CAST(d AS TIMESTAMP), CAST(d AS VARCHAR), CAST(ts AS VARCHAR),"
+                 " CAST(str AS DATE), d > ts, d = ts FROM dt ORDER BY id").Collect();
+  CHECK(r.schema().fields[0].type == Type::Date32);
+  CHECK(r.schema().fields[1].type == Type::TimestampUs());
+  CHECK(r.schema().fields[2].type == Type::Utf8);
+  CHECK(r.schema().fields[3].type == Type::Utf8);
+  CHECK(r.schema().fields[4].type == Type::Date32);
+  CHECK(StringValues(r, 2) == (std::vector<std::optional<std::string>>{"2024-03-01", "1969-12-31", std::nullopt}));
+  CHECK(StringValues(r, 3) ==
+        (std::vector<std::optional<std::string>>{"2024-03-01 00:00:00", "1969-12-31 23:59:59.999999", std::nullopt}));
+  CHECK(BoolValues(r, 5) == (std::vector<std::optional<bool>>{false, false, std::nullopt}));
+  CHECK(BoolValues(r, 6) == (std::vector<std::optional<bool>>{true, false, std::nullopt}));
+}
+
 }  // namespace
 
 int main() {
   DeclaredPrimaryKeyTests();
+  TemporalCastAndComparisonTests();
   ParserAndDepthTests();
   ExpressionsAndTypedNullTests();
   DecorrelationEdgeCaseTests();

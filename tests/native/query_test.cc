@@ -343,6 +343,32 @@ void Dates() {
       CHECK(rejected);
     }
   }
+  // Date32 <-> Timestamp, Timestamp -> Time, and Temporal <-> Utf8 casts.
+  const Schema cast_schema{{{"d", Type::Date32, true, {}},
+                            {"raw_ts", Type::Int64, true, {}}},
+                           {}};
+  auto cast_batch = FixtureBatch(cast_schema, {{-1, 0, {}, 19783}, {-1, 0, {}, 86400000000LL * 19783 + 3661500000LL}});
+  auto cast_q = session.FromTable(Table::FromBatches(cast_schema, {cast_batch}));
+  auto ts = Col("raw_ts").Cast(Type::TimestampUs());
+  auto cast_res = cast_q.Select({
+      ts.Cast(Type::Date32).Alias("ts_to_d"),
+      Col("d").Cast(Type::TimestampUs()).Alias("d_to_ts"),
+      ts.Cast(Type::Time(TimeUnit::Micro)).Alias("ts_to_tm"),
+      Col("d").Cast(Type::Utf8).Cast(Type::Date32).Alias("d_rt"),
+      ts.Cast(Type::Utf8).Cast(Type::TimestampUs()).Alias("ts_rt"),
+  }).Collect();
+  CHECK(Values(cast_res, 0) == (std::vector<Cell>{-1, 0, {}, 19783}));
+  CHECK(Values(cast_res, 1) == (std::vector<Cell>{-86400000000LL, 0, {}, 86400000000LL * 19783}));
+  CHECK(Values(cast_res, 2) == (std::vector<Cell>{86399999999LL, 0, {}, 3661500000LL}));
+  CHECK(Values(cast_res, 3) == (std::vector<Cell>{-1, 0, {}, 19783}));
+  CHECK(Values(cast_res, 4) == (std::vector<Cell>{-1, 0, {}, 86400000000LL * 19783 + 3661500000LL}));
+  // Overflow on Date32 -> Timestamp(ns) fails.
+  const Schema far_schema{{{"d", Type::Date32, false, {}}}, {}};
+  auto far_q = session.FromTable(Table::FromBatches(far_schema, {FixtureBatch(far_schema, {{-719162}})}));
+  bool overflowed = false;
+  try { (void)far_q.Select({Col("d").Cast(Type::Timestamp(TimeUnit::Nano))}).Collect(); }
+  catch (const EngineError& error) { overflowed = error.code() == ErrorCode::Invalid; }
+  CHECK(overflowed);
 }
 
 void Multiplication() {

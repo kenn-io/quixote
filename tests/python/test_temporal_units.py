@@ -242,12 +242,13 @@ def test_insert_sources_with_limits_unions_and_parentheses(session):
     days = table(session, "SELECT d FROM d")["d"].to_pylist()  # append order
     assert [x.isoformat() if x else None for x in days] == ["2024-01-01", None, "2024-01-02", "2024-01-03", "2024-01-04"]
     # As in PostgreSQL, set operations combine their arms before the column conversion:
-    # UNION removes duplicates first, and text arms stay text.
+    # UNION removes duplicates first, so distinct text spellings survive into the DATE cast.
     session.execute("CREATE TABLE ints2 (v INTEGER)")
     session.execute("INSERT INTO ints2 SELECT 1.1 UNION SELECT 1.2")
     assert table(session, "SELECT count(*) AS c FROM ints2").to_pylist() == [{"c": 2}]
-    with pytest.raises((TypeError, ValueError)):
-        session.execute("INSERT INTO d SELECT '2024-01-05' UNION ALL SELECT '2024-01-06'")
+    session.execute("CREATE TABLE d2 (d DATE)")
+    session.execute("INSERT INTO d2 SELECT '2024-01-05' UNION SELECT ' 2024-01-05 '")
+    assert [x.isoformat() for x in table(session, "SELECT d FROM d2")["d"].to_pylist()] == ["2024-01-05", "2024-01-05"]
 
 
 def test_casts_with_precision_fold_with_intervals(session):

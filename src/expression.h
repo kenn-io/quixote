@@ -11,13 +11,13 @@ enum class Op { Column, Literal, TypedNull, Add, Multiply, Less, Equal, Sum, Cou
                 Divide, Modulo, Negate, Cast, Avg, Min, Max, Subtract, NotEqual, And, Or, Not, IsNull, IsNotNull,
                 IfElse, NullIf, Between, InExprs, Assert, ConcatWs, IsDistinctFrom, SimpleCase, Year, Month, Day, DateAddDays, DateDiffDays, IsIn, StartsWith, EndsWith, Contains, Like, Substr,
                 Length, ByteLength, Lower, Upper, Trim, LTrim, RTrim, Replace, RegexpLike, RegexpExtract, RegexpReplace, SplitPart, Concat, Coalesce, Abs, Floor, Ceil, Round, Hour, Minute, Second, DateTrunc,
-                ParseFloat32, FormatFloat32, ParseInteger, FormatInteger, CountDistinct, StddevSamp, StddevPop, VarSamp, VarPop, AnyValue, RowNumber, Rank, DenseRank, Lag, Lead, StructPack, StructField, ListLength, ListElement, ListContains, MapKeys, MapValues, MapGet };
+                ParseFloat32, FormatFloat32, ParseInteger, FormatInteger, ParseTemporal, FormatTemporal, CountDistinct, StddevSamp, StddevPop, VarSamp, VarPop, AnyValue, RowNumber, Rank, DenseRank, Lag, Lead, StructPack, StructField, ListLength, ListElement, ListContains, MapKeys, MapValues, MapGet };
 
 inline bool IsVariance(Op op) {
   return op == Op::StddevSamp || op == Op::StddevPop || op == Op::VarSamp || op == Op::VarPop;
 }
 inline bool OwnsStringBytes(Op op) {
-  return op == Op::Replace || op == Op::RegexpReplace || op == Op::FormatInteger || op == Op::FormatFloat32 || op == Op::Lower || op == Op::Upper || op == Op::Concat || op == Op::ConcatWs;
+  return op == Op::Replace || op == Op::RegexpReplace || op == Op::FormatInteger || op == Op::FormatFloat32 || op == Op::FormatTemporal || op == Op::Lower || op == Op::Upper || op == Op::Concat || op == Op::ConcatWs;
 }
 enum class DateUnit { Year, Month, Day, Hour, Minute, Second };
 struct InList {

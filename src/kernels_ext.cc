@@ -97,6 +97,27 @@ bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result) {
     result = ticks;
     return to.id() != TypeId::kTime32 || (ticks >= INT32_MIN && ticks <= INT32_MAX);
   }
+  if (from == Type::Date32 && to.id() == TypeId::Timestamp) {
+    int64_t ticks;
+    if (__builtin_mul_overflow(static_cast<int64_t>(input), 86400LL * TicksPerSecond(to.unit()), &ticks)) return false;
+    result = ticks;
+    return true;
+  }
+  if (from.id() == TypeId::Timestamp && to == Type::Date32) {
+    const int64_t days = FloorQuotient(static_cast<int64_t>(input), 86400LL * TicksPerSecond(from.unit()));
+    if (days < INT32_MIN || days > INT32_MAX) return false;
+    result = days;
+    return true;
+  }
+  if (from.id() == TypeId::Timestamp && to.is_time()) {
+    const int64_t tpd = 86400LL * TicksPerSecond(from.unit());
+    int64_t tod = static_cast<int64_t>(input) % tpd;
+    if (tod < 0) tod += tpd;
+    int64_t ticks;
+    if (!ConvertTicks(tod, from.unit(), to.unit(), ticks)) return false;
+    result = ticks;
+    return to.id() != TypeId::kTime32 || (ticks >= INT32_MIN && ticks <= INT32_MAX);
+  }
   if (from == Type::Date64() || to == Type::Date64()) {
     constexpr int64_t day_ms = 86400000;
     result = input;

@@ -744,3 +744,267 @@ def test_date_arithmetic_matches_duckdb():
         # An integer minus a date has no meaning.
         with pytest.raises((TypeError, ValueError)):
             session.sql("SELECT n - a FROM t").collect()
+
+
+def test_temporal_casts_and_comparisons_match_duckdb():
+    import datetime
+    import duckdb
+
+    table = pa.table({
+        "id": pa.array([1, 2, 3, 4, 5, 6], pa.int32()),
+        "d": pa.array([
+            datetime.date(2024, 3, 1),
+            datetime.date(1970, 1, 1),
+            datetime.date(1969, 12, 31),
+            datetime.date(1999, 12, 31),
+            datetime.date(2000, 2, 29),
+            None,
+        ], pa.date32()),
+        "ts": pa.array([
+            datetime.datetime(2024, 3, 1, 0, 0, 0),
+            datetime.datetime(1970, 1, 1, 12, 34, 56, 789000),
+            datetime.datetime(1969, 12, 31, 23, 59, 59, 999999),
+            datetime.datetime(1999, 12, 31, 0, 0, 0, 1),
+            datetime.datetime(2000, 2, 28, 23, 59, 59, 999999),
+            None,
+        ], pa.timestamp("us")),
+        "ts_s": pa.array([
+            datetime.datetime(2024, 3, 1, 12, 34, 56),
+            datetime.datetime(1970, 1, 1, 0, 0, 0),
+            datetime.datetime(1969, 12, 31, 23, 59, 59),
+            datetime.datetime(2000, 1, 1, 0, 0, 0),
+            datetime.datetime(2000, 2, 29, 0, 0, 0),
+            None,
+        ], pa.timestamp("s")),
+        "ts_ms": pa.array([
+            datetime.datetime(2024, 3, 1, 12, 34, 56, 780000),
+            datetime.datetime(1970, 1, 1, 0, 0, 0, 100000),
+            datetime.datetime(1969, 12, 31, 23, 59, 59, 999000),
+            datetime.datetime(1999, 12, 31, 0, 0, 0, 0),
+            datetime.datetime(2000, 2, 29, 0, 0, 0, 500000),
+            None,
+        ], pa.timestamp("ms")),
+        "ts_ns": pa.array([
+            1709296496789000001,
+            0,
+            -1000,
+            946684799999999000,
+            951782400000000000,
+            None,
+        ], pa.timestamp("ns")),
+        "ts_tz": pa.array([
+            datetime.datetime(2024, 3, 1, 0, 0, 0, tzinfo=datetime.timezone.utc),
+            datetime.datetime(1970, 1, 1, 12, 34, 56, 789000, tzinfo=datetime.timezone.utc),
+            datetime.datetime(1969, 12, 31, 23, 59, 59, 999999, tzinfo=datetime.timezone.utc),
+            datetime.datetime(1999, 12, 31, 0, 0, 0, tzinfo=datetime.timezone.utc),
+            datetime.datetime(2000, 2, 29, 1, 2, 3, tzinfo=datetime.timezone.utc),
+            None,
+        ], pa.timestamp("us", tz="UTC")),
+        "tm": pa.array([0, 3661500000, 86399999999, 32701000000, 45296000001, None], pa.time64("us")),
+        "s_date": pa.array([
+            "2024-03-01",
+            " 1970-01-01 ",
+            "1969-12-31",
+            "2024-3-1",
+            "2024-03-01 12:34:56",
+            None,
+        ], pa.string()),
+        "s_ts": pa.array([
+            "2024-03-01 12:34:56.789",
+            "2024-03-01T12:34:56",
+            "2024-03-01",
+            "1969-12-31 23:59:59.999999",
+            " 2024-03-01 09:05 ",
+            None,
+        ], pa.string()),
+        "s_tz": pa.array([
+            "2024-03-01 12:34:56+02:00",
+            "2024-03-01 12:34:56Z",
+            "2024-03-01 00:00:00-05:30",
+            "1970-01-01 00:00:00+00",
+            "2024-03-01 12:34:56.123456+00",
+            None,
+        ], pa.string()),
+        "s_time": pa.array([
+            "00:00:00",
+            "01:01:01.5",
+            "23:59:59.999999",
+            "09:05",
+            " 12:34:56.000001 ",
+            None,
+        ], pa.string()),
+    })
+    queries = [
+        # Timestamp -> Date and Date -> Timestamp across units and zones
+        "SELECT CAST(ts AS DATE) AS r FROM t ORDER BY id",
+        "SELECT CAST(ts_s AS DATE) AS r FROM t ORDER BY id",
+        "SELECT CAST(ts_ms AS DATE) AS r FROM t ORDER BY id",
+        "SELECT CAST(ts_ns AS DATE) AS r FROM t ORDER BY id",
+        "SELECT CAST(ts_tz AS DATE) AS r FROM t ORDER BY id",
+        "SELECT CAST(d AS TIMESTAMP) AS r FROM t ORDER BY id",
+        "SELECT CAST(d AS TIMESTAMP(0)) AS r FROM t ORDER BY id",
+        "SELECT CAST(d AS TIMESTAMP(3)) AS r FROM t ORDER BY id",
+        "SELECT CAST(d AS TIMESTAMP(9)) AS r FROM t ORDER BY id",
+        "SELECT CAST(d AS TIMESTAMPTZ) AS r FROM t ORDER BY id",
+        "SELECT CAST(ts AS TIME) AS r FROM t ORDER BY id",
+        # Temporal -> VARCHAR
+        "SELECT CAST(d AS VARCHAR) AS r FROM t ORDER BY id",
+        "SELECT CAST(ts AS VARCHAR) AS r FROM t ORDER BY id",
+        "SELECT CAST(ts_s AS VARCHAR) AS r FROM t ORDER BY id",
+        "SELECT CAST(ts_ms AS VARCHAR) AS r FROM t ORDER BY id",
+        "SELECT CAST(ts_ns AS VARCHAR) AS r FROM t ORDER BY id",
+        "SELECT CAST(ts_tz AS VARCHAR) AS r FROM t ORDER BY id",
+        "SELECT CAST(tm AS VARCHAR) AS r FROM t ORDER BY id",
+        # VARCHAR -> Temporal
+        "SELECT CAST(s_date AS DATE) AS r FROM t ORDER BY id",
+        "SELECT CAST(s_ts AS TIMESTAMP) AS r FROM t ORDER BY id",
+        "SELECT CAST(s_tz AS TIMESTAMPTZ) AS r FROM t ORDER BY id",
+        "SELECT CAST(s_tz AS TIMESTAMP) AS r FROM t ORDER BY id",
+        "SELECT CAST(s_time AS TIME) AS r FROM t ORDER BY id",
+        # Date / Timestamp comparisons across all units and zones
+        "SELECT d > ts AS gt, d >= ts AS ge, d < ts AS lt, d <= ts AS le, d = ts AS eq, d != ts AS ne FROM t ORDER BY id",
+        "SELECT ts > d AS gt, ts = d AS eq, d IS DISTINCT FROM ts AS df FROM t ORDER BY id",
+        "SELECT d > ts_s AS s, d > ts_ms AS ms, d > ts_ns AS ns, d > ts_tz AS tz FROM t ORDER BY id",
+        "SELECT id FROM t WHERE d >= ts ORDER BY id",
+        "SELECT id FROM t WHERE d > TIMESTAMP '1999-12-31 00:00:00' ORDER BY id",
+        # BETWEEN, IN, COALESCE, CASE, NULLIF, set ops, JOIN
+        "SELECT d BETWEEN TIMESTAMP '1970-01-01 00:00:00' AND TIMESTAMP '2000-02-29 00:00:00' AS r FROM t ORDER BY id",
+        "SELECT d IN (TIMESTAMP '2024-03-01 00:00:00', TIMESTAMP '1970-01-01 12:00:00', NULL) AS r FROM t ORDER BY id",
+        "SELECT COALESCE(d, ts) AS r FROM t ORDER BY id",
+        "SELECT CASE WHEN id % 2 = 0 THEN d ELSE ts END AS r FROM t ORDER BY id",
+        "SELECT NULLIF(ts, d) AS r FROM t ORDER BY id",
+        "SELECT d AS v FROM t UNION ALL SELECT ts AS v FROM t ORDER BY v NULLS LAST",
+        "SELECT a.id FROM t a JOIN t b ON a.d = b.ts ORDER BY a.id",
+        # Constant / boundary dates including BC and >4-digit years
+        "SELECT CAST(DATE '0001-01-01' AS VARCHAR) AS a, CAST(DATE '9999-12-31' AS VARCHAR) AS b,"
+        " CAST(DATE '9999-12-31' + 1 AS VARCHAR) AS c, CAST(DATE '0001-01-01' - 1 AS VARCHAR) AS d,"
+        " CAST(DATE '0001-01-01' - 367 AS VARCHAR) AS e",
+        "SELECT CAST(TIMESTAMP '0000-01-01 12:34:56' AS VARCHAR) AS a,"
+        " CAST(TIMESTAMP '2024-03-01 12:34:56.100000' AS VARCHAR) AS b,"
+        " CAST(TIMESTAMP '2024-03-01 12:34:56.000000' AS VARCHAR) AS c",
+        "SELECT CAST(CAST('0001-12-31 (BC)' AS DATE) AS VARCHAR) AS r",
+    ]
+    duckdb_unit_map = {
+        "TIMESTAMP(0)": "TIMESTAMP_S",
+        "TIMESTAMP(3)": "TIMESTAMP_MS",
+        "TIMESTAMP(9)": "TIMESTAMP_NS",
+    }
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        db.execute("SET TimeZone = 'UTC'")
+        db.register("t", table)
+        session.register("t", table)
+        for sql in queries:
+            duck_sql = sql
+            for qx_t, duck_t in duckdb_unit_map.items():
+                duck_sql = duck_sql.replace(qx_t, duck_t)
+            got, want = pa.table(session.sql(sql).collect()), db.sql(duck_sql).to_arrow_table()
+            assert got.schema.types == want.schema.types, sql
+            assert got.to_pylist() == want.to_pylist(), sql
+
+        # Sub-microsecond nanosecond timestamps near midnight floor to the UTC day
+        # (DuckDB rounds through microsecond TIMESTAMP, turning both into the next day).
+        session.register("near_midnight_ns", pa.table({"ns": pa.array([-1, 946684799999999999], pa.timestamp("ns"))}))
+        ns_out = pa.table(session.sql("SELECT CAST(ns AS DATE) AS d, CAST(ns AS VARCHAR) AS s FROM near_midnight_ns").collect())
+        assert ns_out.to_pydict() == {
+            "d": [datetime.date(1969, 12, 31), datetime.date(1999, 12, 31)],
+            "s": ["1969-12-31 23:59:59.999999999", "1999-12-31 23:59:59.999999999"],
+        }
+
+        # Empty input preserves output types.
+        empty = table.slice(0, 0)
+        session.register("empty_t", empty)
+        out = pa.table(session.sql(
+            "SELECT CAST(ts AS DATE) AS a, CAST(d AS TIMESTAMP) AS b, CAST(d AS VARCHAR) AS c,"
+            " CAST(s_date AS DATE) AS e, d > ts AS f FROM empty_t"
+        ).collect())
+        assert out.num_rows == 0
+        assert out.schema.types == [pa.date32(), pa.timestamp("us"), pa.string(), pa.date32(), pa.bool_()]
+
+        # Date64 and LargeUtf8 conversions.
+        session.register("d64", pa.table({
+            "d64": pa.array([0, -1, 86400000, None], pa.date64()),
+            "ls": pa.array(["2024-03-01", "1969-12-31", "2000-02-29", None], pa.large_string()),
+        }))
+        out = pa.table(session.sql(
+            "SELECT CAST(d64 AS VARCHAR) AS s, CAST(d64 AS LARGE_VARCHAR) AS ls_out,"
+            " CAST(ls AS DATE) AS d32, CAST(ls AS DATE64) AS d64_out FROM d64"
+        ).collect())
+        assert out.schema.types == [pa.string(), pa.large_string(), pa.date32(), pa.date64()]
+        assert out["s"].to_pylist() == ["1970-01-01", "1969-12-31", "1970-01-02", None]
+        assert out["ls_out"].to_pylist() == ["1970-01-01", "1969-12-31", "1970-01-02", None]
+        assert out["d32"].to_pylist() == [datetime.date(2024, 3, 1), datetime.date(1969, 12, 31), datetime.date(2000, 2, 29), None]
+
+        # Date64 compared with Timestamp(0) preserves Date64's millisecond precision.
+        session.register("d64_cmp", pa.table({
+            "d64": pa.array([1500], pa.date64()),
+            "ts_s": pa.array([1], pa.timestamp("s")),
+        }))
+        assert pa.table(session.sql("SELECT d64 > ts_s AS gt, COALESCE(d64, ts_s) AS c FROM d64_cmp").collect()).to_pydict() == {
+            "gt": [True],
+            "c": [datetime.datetime(1970, 1, 1, 0, 0, 1, 500000)],
+        }
+
+        # Overflow and invalid-input errors.
+        session.register("bad_range", pa.table({
+            "d_far": pa.array([datetime.date(1, 1, 1)], pa.date32()),
+            "d_max": pa.array([2**31 - 1], pa.int32()).cast(pa.date32()),
+            "ts_huge_s": pa.array([2**62], pa.timestamp("s")),
+        }))
+        session.register("bad_str", pa.table({
+            "s_bad": pa.array(["2023-02-29", "not-a-date", "", "2024-03-01 garbage", "2024-03-01 25:00:00"], pa.string()),
+        }))
+        session.register("bad_deferred", pa.table({
+            "s_ok_and_bad": pa.array(["2024-03-01", "not-a-date"], pa.string()),
+            "keep": pa.array([True, False]),
+        }))
+        for bad_sql in [
+            "SELECT CAST(d_far AS TIMESTAMP(9)) FROM bad_range",
+            "SELECT CAST(d_max AS TIMESTAMP) FROM bad_range",
+            "SELECT CAST(ts_huge_s AS DATE) FROM bad_range",
+            "SELECT CAST(s_bad AS DATE) FROM bad_str",
+            "SELECT CAST(s_bad AS TIMESTAMP) FROM bad_str",
+            "SELECT CAST(s_bad AS TIME) FROM bad_str",
+        ]:
+            with pytest.raises(ValueError):
+                session.sql(bad_sql).collect()
+
+        # Invalid strings in untaken CASE arms or filtered rows do not fail.
+        deferred = pa.table(session.sql(
+            "SELECT CASE WHEN keep THEN CAST(s_ok_and_bad AS DATE) ELSE DATE '1970-01-01' END AS r FROM bad_deferred"
+        ).collect())
+        assert deferred["r"].to_pylist() == [datetime.date(2024, 3, 1), datetime.date(1970, 1, 1)]
+        filtered = pa.table(session.sql("SELECT CAST(s_ok_and_bad AS DATE) AS r FROM bad_deferred WHERE keep").collect())
+        assert filtered["r"].to_pylist() == [datetime.date(2024, 3, 1)]
+
+        # Incompatible DATE/VARCHAR mixing still raises a type error without an explicit cast.
+        with pytest.raises((TypeError, ValueError)):
+            session.sql("SELECT d > s_date FROM t").collect()
+        with pytest.raises((TypeError, ValueError)):
+            session.sql("SELECT COALESCE(d, s_date) FROM t").collect()
+        with pytest.raises((TypeError, ValueError)):
+            session.sql("SELECT d + ts FROM t").collect()
+
+        # Python expression API casts directly.
+        q = session.from_arrow(table.slice(0, 3))
+        py_out = pa.table(q.select(
+            qe.col("ts").cast(qe.Type.date32).alias("ts_to_d"),
+            qe.col("d").cast(qe.Type.timestamp("us")).alias("d_to_ts"),
+            qe.col("d").cast(qe.Type.utf8).alias("d_to_s"),
+            qe.col("ts").cast(qe.Type.utf8).alias("ts_to_s"),
+            qe.col("s_date").cast(qe.Type.date32).alias("s_to_d"),
+            qe.col("s_ts").cast(qe.Type.timestamp("us")).alias("s_to_ts"),
+        ).collect())
+        assert py_out["ts_to_d"].to_pylist() == [datetime.date(2024, 3, 1), datetime.date(1970, 1, 1), datetime.date(1969, 12, 31)]
+        assert py_out["d_to_ts"].to_pylist() == [
+            datetime.datetime(2024, 3, 1, 0, 0),
+            datetime.datetime(1970, 1, 1, 0, 0),
+            datetime.datetime(1969, 12, 31, 0, 0),
+        ]
+        assert py_out["d_to_s"].to_pylist() == ["2024-03-01", "1970-01-01", "1969-12-31"]
+        assert py_out["ts_to_s"].to_pylist() == ["2024-03-01 00:00:00", "1970-01-01 12:34:56.789", "1969-12-31 23:59:59.999999"]
+        assert py_out["s_to_d"].to_pylist() == [datetime.date(2024, 3, 1), datetime.date(1970, 1, 1), datetime.date(1969, 12, 31)]
+        assert py_out["s_to_ts"].to_pylist() == [
+            datetime.datetime(2024, 3, 1, 12, 34, 56, 789000),
+            datetime.datetime(2024, 3, 1, 12, 34, 56),
+            datetime.datetime(2024, 3, 1, 0, 0),
+        ]
