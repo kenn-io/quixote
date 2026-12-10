@@ -248,6 +248,10 @@ Not supported yet: custom window frames.
   expression that combines a grouped key with an aggregate (such as
   `region || CAST(count(*) AS VARCHAR)`) is allowed when `region` is also
   selected.
+- `bool_and(x)` and `bool_or(x)` reduce boolean inputs (ignoring nulls and
+  returning null when all values are null or the input is empty), matching
+  DuckDB 2.0.1. `every(x)` is not provided because DuckDB 2.0.1 does not define
+  it.
 
 Not supported yet: `first()` (use `any_value()`).
 

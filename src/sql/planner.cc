@@ -1631,6 +1631,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       if (ast.kind == ExprKind::Call && !ast.window) {
         const auto fn = detail::FoldAscii(ast.text);
         if (fn == "count" || fn == "sum" || fn == "avg" || fn == "min" || fn == "max" ||
+            fn == "bool_and" || fn == "bool_or" ||
             fn == "stddev" || fn == "stddev_samp" || fn == "stddev_pop" ||
             fn == "var_samp" || fn == "variance" || fn == "var_pop" ||
             fn == "any_value" || fn == "first") {
@@ -1722,6 +1723,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       if (ast.kind == ExprKind::Call && !ast.window) {
         const auto fn = detail::FoldAscii(ast.text);
         if (fn == "count" || fn == "sum" || fn == "avg" || fn == "min" || fn == "max" ||
+            fn == "bool_and" || fn == "bool_or" ||
             fn == "stddev" || fn == "stddev_samp" || fn == "stddev_pop" ||
             fn == "var_samp" || fn == "variance" || fn == "var_pop" ||
             fn == "any_value" || fn == "first") {

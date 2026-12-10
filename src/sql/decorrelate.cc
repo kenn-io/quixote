@@ -20,6 +20,7 @@ namespace {
 
 bool IsAggregateName(std::string_view fn) {
   return fn == "count" || fn == "sum" || fn == "avg" || fn == "min" || fn == "max" ||
+         fn == "bool_and" || fn == "bool_or" ||
          fn == "stddev" || fn == "stddev_samp" || fn == "stddev_pop" ||
          fn == "var_samp" || fn == "variance" || fn == "var_pop" ||
          fn == "any_value" || fn == "first";
@@ -389,6 +390,7 @@ bool IsAbsentGroupGuaranteedNull(const ExprAst& expr) {
       if (expr.window) return false;
       const auto fn = detail::FoldAscii(expr.text);
       if (fn == "sum" || fn == "avg" || fn == "min" || fn == "max" ||
+          fn == "bool_and" || fn == "bool_or" ||
           fn == "stddev" || fn == "stddev_samp" || fn == "stddev_pop" ||
           fn == "var_samp" || fn == "variance" || fn == "var_pop" ||
           fn == "any_value" || fn == "first") {
@@ -1149,6 +1151,19 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     } else {
       Fail(ast.pos, "COUNT requires 1 argument");
     }
+  } else if (fn == "bool_and" || fn == "bool_or") {
+    // Boolean min/max is idempotent, so DISTINCT produces the same result.
+    if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
+    auto v = bind_arg(ast.args[0], Type::Boolean);
+    const bool quoted_str = v.literal_ast && v.literal_ast->kind == ExprKind::String && v.type.is_text();
+    if (v.is_untyped_null || (v.type != Type::Boolean && quoted_str)) {
+      v = CoerceTo(st, std::move(v), Type::Boolean, ast.args[0].pos);
+    } else if (v.type != Type::Boolean) {
+      Fail(ast.args[0].pos, fn + " requires a boolean argument", ErrorCode::Type);
+    }
+    Expr inner = filter_cond ? IfElse(*filter_cond, std::move(v.expr), LitNull(Type::Boolean)) : std::move(v.expr);
+    raw_agg = (fn == "bool_and") ? inner.Min() : inner.Max();
+    result_type = Type::Boolean;
   } else {
     if (ast.flag) Fail(ast.pos, fn + "(DISTINCT ...) is not supported", ErrorCode::NotImplemented);
     if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
@@ -1364,6 +1379,15 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
       Fail(ast.pos, "COUNT requires 1 argument");
     }
     result_type = Type::Int64;
+  } else if (fn == "bool_and" || fn == "bool_or") {
+    if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
+    auto val = BindExpr(st, ast.args[0], cols, group_env, nullptr, Type::Boolean);
+    if (val.is_untyped_null || (val.type != Type::Boolean && IsQuotedStringLiteral(val))) {
+      val = CoerceTo(st, std::move(val), Type::Boolean, ast.args[0].pos);
+    } else if (val.type != Type::Boolean) {
+      Fail(ast.args[0].pos, fn + " requires a boolean argument", ErrorCode::Type);
+    }
+    raw_win = (fn == "bool_and") ? val.expr.Min() : val.expr.Max();
   } else if (fn == "sum" || fn == "avg" || fn == "min" || fn == "max") {
     if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
     const bool numeric_win = fn == "sum" || fn == "avg";

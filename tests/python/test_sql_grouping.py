@@ -111,3 +111,75 @@ def test_group_by_all_matches_duckdb():
             session.sql(
                 "SELECT region FROM sales o WHERE o.rep IN (SELECT i.rep FROM sales i WHERE i.region = o.region GROUP BY ALL)"
             ).collect()
+
+
+def test_bool_and_bool_or_matches_duckdb():
+    import duckdb
+    table = pa.table({
+        "k": pa.array([1, 1, 2, 2, 3, 3, 4, 4, 5, 5, None, None], pa.int64()),
+        "b": pa.array([True, True, True, False, None, None, False, None, True, None, True, False], pa.bool_()),
+        "x": pa.array([1, 2, 1, 1, 1, 2, 1, 2, 1, 1, 1, 2], pa.int64()),
+        "s": pa.array(["true"] * 12, pa.string()),
+    })
+    non_null = pa.table({
+        "k": pa.array([1, 1, 2], pa.int64()),
+        "b": pa.array([True, True, False], pa.bool_()),
+    }, schema=pa.schema([pa.field("k", pa.int64()), pa.field("b", pa.bool_(), nullable=False)]))
+    ordered = pa.table({
+        "k": pa.array([1, 1, 2, 2], pa.int64()),
+        "x": pa.array([1, 2, 1, 2], pa.int64()),
+        "b": pa.array([True, None, False, True], pa.bool_()),
+    })
+    outer = pa.table({"k": pa.array([1, 3, 99], pa.int64())})
+    queries = [
+        # Scalar reductions: mixed, all true+null, all false+null, all null, empty input
+        "SELECT bool_and(b) AS ba, bool_or(b) AS bo FROM t",
+        "SELECT bool_and(b) AS ba, bool_or(b) AS bo FROM t WHERE k = 1",
+        "SELECT bool_and(b) AS ba, bool_or(b) AS bo FROM t WHERE k = 3",
+        "SELECT bool_and(b) AS ba, bool_or(b) AS bo FROM t WHERE k = 4",
+        "SELECT bool_and(b) AS ba, bool_or(b) AS bo FROM t WHERE k = 5",
+        "SELECT bool_and(b) AS ba, bool_or(b) AS bo FROM t WHERE false",
+        "SELECT bool_and(b) AS ba, bool_or(b) AS bo FROM nn WHERE false",
+        "SELECT bool_and(NULL) AS ba, bool_or(NULL) AS bo",
+        "SELECT bool_and('true') AS ba, bool_or('false') AS bo",
+        # Grouped (includes all-null group k=3, null key, all-true, all-false, mixed)
+        "SELECT k, bool_and(b) AS ba, bool_or(b) AS bo FROM t GROUP BY k ORDER BY k NULLS LAST",
+        "SELECT k, bool_and(b) AS ba, bool_or(b) AS bo FROM t WHERE false GROUP BY k",
+        # Expressions, FILTER, DISTINCT, HAVING, alongside COUNT(DISTINCT)
+        "SELECT k, bool_and(x > 0) AS ba, bool_or(x = 2) AS bo FROM t GROUP BY k ORDER BY k NULLS LAST",
+        "SELECT k, bool_and(b) FILTER (WHERE x = 1) AS ba, bool_or(b) FILTER (WHERE x = 2) AS bo "
+        "FROM t GROUP BY k ORDER BY k NULLS LAST",
+        "SELECT k, bool_and(DISTINCT b) AS ba, bool_or(DISTINCT b) AS bo FROM t GROUP BY k ORDER BY k NULLS LAST",
+        "SELECT k, bool_and(b) AS ba FROM t GROUP BY k HAVING bool_or(b) ORDER BY k NULLS LAST",
+        "SELECT k, count(DISTINCT x) AS nx, bool_and(b) AS ba, bool_or(b) AS bo "
+        "FROM t GROUP BY k ORDER BY k NULLS LAST",
+        # Correlated scalar subquery (including absent outer key k=99 and all-null group k=3)
+        "SELECT o.k, (SELECT bool_and(t.b) FROM t WHERE t.k = o.k) AS ba, "
+        "(SELECT bool_or(t.b) FROM t WHERE t.k = o.k) AS bo FROM o ORDER BY o.k",
+        # Window form
+        "SELECT k, x, bool_and(b) OVER (PARTITION BY k) AS ba, bool_or(b) OVER (PARTITION BY k) AS bo "
+        "FROM t ORDER BY k NULLS LAST, x, b NULLS LAST",
+        "SELECT k, b, bool_and(b) OVER (ORDER BY k, x) AS ba, bool_or(b) OVER (ORDER BY k, x) AS bo "
+        "FROM ord ORDER BY k, x",
+    ]
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        for name, tbl in [("t", table), ("nn", non_null), ("ord", ordered), ("o", outer)]:
+            db.register(name, tbl)
+            session.register(name, tbl)
+        for sql in queries:
+            got = pa.table(session.sql(sql).collect())
+            want = db.sql(sql).to_arrow_table()
+            assert got.schema.types == want.schema.types, sql
+            assert got.to_pylist() == want.to_pylist(), sql
+        # Non-boolean inputs fail cleanly.
+        for bad in [
+            "SELECT bool_and(1)",
+            "SELECT bool_or(1)",
+            "SELECT bool_and(s) FROM t",
+            "SELECT bool_or(s) FROM t",
+            "SELECT bool_and(x) OVER () FROM t",
+            "SELECT bool_or(x) OVER () FROM t",
+            "SELECT bool_and(b, b) FROM t",
+        ]:
+            with pytest.raises((TypeError, ValueError)):
+                session.sql(bad).collect()
