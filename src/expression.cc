@@ -1215,8 +1215,10 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     };
     const bool scalar_cast = node.op == Op::Cast &&
         (text_or_bool_cast(left.field.type, node.type) || text_or_bool_cast(node.type, left.field.type));
+    const bool parse_float64 = node.op == Op::Cast && left.field.type.is_text() && node.type == Type::Float64;
     if (scalar_cast && node.type.is_text()) result->op = left.field.type.integer_bits() ? Op::FormatInteger : Op::FormatFloat32;
-    if (scalar_cast && left.field.type.is_text()) result->op = node.type.integer_bits() ? Op::ParseInteger : Op::ParseFloat32;
+    if ((scalar_cast && left.field.type.is_text()) || parse_float64)
+      result->op = node.type.integer_bits() ? Op::ParseInteger : Op::ParseFloat32;
     const auto from = left.field.type, to = node.type;
     const auto is_temporal = [](Type t) { return t.is_date() || t.id() == TypeId::Timestamp || t.is_time(); };
     const bool temporal_text_cast = node.op == Op::Cast &&
@@ -1227,7 +1229,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
                            (from == Type::Date32 && to.id() == TypeId::Timestamp) ||
                            (from.id() == TypeId::Timestamp && (to == Type::Date32 || to.is_time()));
     const bool offset_cast = (from.is_text() && to.is_text()) || (from.is_binary() && to.is_binary());
-    if (!scalar_cast && !temporal_text_cast && !timestamp_cast && !(node.op == Op::Cast && (date_cast || offset_cast)) && (!Numeric(left.field.type) || (node.op == Op::Cast && !Numeric(node.type))))
+    if (!scalar_cast && !parse_float64 && !temporal_text_cast && !timestamp_cast && !(node.op == Op::Cast && (date_cast || offset_cast)) && (!Numeric(left.field.type) || (node.op == Op::Cast && !Numeric(node.type))))
       throw EngineError(ErrorCode::Type, "numeric operand required");
     const bool try_cast = node.op == Op::Cast && (node.value & 2) != 0;
     if (node.op == Op::Cast && left.expr->op == Op::TypedNull) {

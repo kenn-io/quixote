@@ -394,11 +394,11 @@ Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const 
   if (detail::ExprAccess::Get(expr).op == detail::Op::TypedNull) return LitNull(target_type);
   // A constant string that is not a SQL literal (e.g. a bound parameter or a
   // same-type VARCHAR cast) converts like a quoted literal for types that lack
-  // a runtime string-parse kernel (decimals, doubles, booleans).
+  // a runtime string-parse kernel (decimals, booleans).
   ExprAst constant;
   const auto& node = detail::ExprAccess::Get(expr);
   if (!(literal_ast && literal_ast->kind == ExprKind::String) && node.op == detail::Op::Literal && source_type.is_text() &&
-      (target_type.id() == TypeId::Decimal128 || target_type == Type::Float64 || target_type == Type::Boolean)) {
+      (target_type.id() == TypeId::Decimal128 || target_type == Type::Boolean)) {
     constant.kind = ExprKind::String;
     constant.pos = pos;
     constant.text = node.name;
@@ -424,8 +424,6 @@ Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const 
         // As in DuckDB, a quoted number rounds half away from zero to the target scale.
         return detail::ExprAccess::RoundingCast(LitDecimal(literal_ast->text), target_type, try_cast);
       }
-      if (target_type == Type::Float64) return Lit(ParseSqlDouble(literal_ast->text, literal_ast->pos));
-      if (target_type == Type::Float32) return LitFloat32(static_cast<float>(ParseSqlDouble(literal_ast->text, literal_ast->pos)));
       if (target_type == Type::Boolean) {
         const auto f = detail::FoldAscii(literal_ast->text);
         if (f == "true" || f == "t" || f == "1") return Lit(true);

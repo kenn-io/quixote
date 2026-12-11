@@ -321,7 +321,7 @@ def test_sql_try_cast_matches_duckdb():
         "SELECT TRY_CAST(i64 AS TINYINT) AS a, TRY_CAST(i64 AS UTINYINT) AS b, TRY_CAST(s_int AS TINYINT) AS c, TRY_CAST(s_int AS INTEGER) AS d FROM nonnull",
         "SELECT TRY_CAST(i64 AS TINYINT) AS a, TRY_CAST(i64 AS UTINYINT) AS b, TRY_CAST(d AS BIGINT) AS c, TRY_CAST(d AS TINYINT) AS t, TRY_CAST(d AS DECIMAL(10,2)) AS e FROM mixed",
         "SELECT TRY_CAST(dec AS DECIMAL(4,1)) AS a, TRY_CAST(dec AS TINYINT) AS b, TRY_CAST(dec AS UTINYINT) AS c FROM mixed",
-        "SELECT TRY_CAST(s AS TINYINT) AS a, TRY_CAST(s AS INTEGER) AS b, TRY_CAST(s AS UTINYINT) AS u, TRY_CAST(sf AS FLOAT) AS c, TRY_CAST(ls AS TINYINT) AS d FROM mixed",
+        "SELECT TRY_CAST(s AS TINYINT) AS a, TRY_CAST(s AS INTEGER) AS b, TRY_CAST(s AS UTINYINT) AS u, TRY_CAST(sf AS FLOAT) AS c, TRY_CAST(sf AS DOUBLE) AS cf, TRY_CAST(ls AS TINYINT) AS d FROM mixed",
         "SELECT TRY_CAST(sdt AS DATE) AS a, TRY_CAST(sts AS TIMESTAMP) AS b, TRY_CAST(stm AS TIME) AS c FROM mixed",
         "SELECT TRY_CAST(i64 AS TINYINT) AS a, TRY_CAST(d AS TINYINT) AS b, TRY_CAST(s AS INTEGER) AS c FROM sliced",
         # Same-type and NULL inputs.
@@ -413,6 +413,35 @@ def test_sql_try_cast_matches_duckdb():
         # TRY_CAST(1e300::DOUBLE AS FLOAT) returns NULL where CAST raises overflow.
         f32_ovf = pa.table(session.sql("SELECT TRY_CAST(1e300::DOUBLE AS FLOAT) AS f").collect())
         assert f32_ovf.to_pydict() == {"f": [None]}
+
+        # String-to-FLOAT/DOUBLE (quoted literals and runtime columns) vs DOUBLE-to-FLOAT narrowing:
+        # DuckDB produces +/-inf for overflowing text and NULL only when narrowing finite DOUBLE to FLOAT.
+        float_cases = pa.table({
+            "s": pa.array(["1e39", "1e100", "-1e100", "1e400", "inf", "nan"], pa.string()),
+            "d": pa.array([1e39, 1e100, -1e100, float("inf"), float("-inf"), float("nan")], pa.float64()),
+        })
+        session.register("float_cases", float_cases)
+        db.register("float_cases", float_cases)
+
+        def assert_float_matches(sql):
+            got = pa.table(session.sql(sql).collect())
+            want = db.sql(sql).to_arrow_table()
+            assert got.schema.types == want.schema.types, sql
+            for col in got.column_names:
+                for g, w in zip(got[col].to_pylist(), want[col].to_pylist(), strict=True):
+                    if isinstance(w, float) and math.isnan(w):
+                        assert isinstance(g, float) and math.isnan(g), (sql, col, g, w)
+                    else:
+                        assert g == w, (sql, col, g, w)
+
+        for fn in ("CAST", "TRY_CAST"):
+            for target in ("FLOAT", "DOUBLE"):
+                for txt in ("1e39", "1e100", "-1e100", "1e400", "inf", "nan"):
+                    assert_float_matches(f"SELECT {fn}('{txt}' AS {target}) AS v")
+                assert_float_matches(f"SELECT {fn}(s AS {target}) AS v FROM float_cases")
+        assert_float_matches("SELECT TRY_CAST(d AS FLOAT) AS v FROM float_cases")
+        with pytest.raises(ValueError):
+            session.sql("SELECT CAST(d AS FLOAT) FROM float_cases").collect()
 
         # Column named try_cast still works when not followed by '('.
         session.register("kw", pa.table({"try_cast": [1, 2]}))
