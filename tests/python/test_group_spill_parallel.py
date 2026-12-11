@@ -2,9 +2,16 @@
 """Behavioral tests for parallel GROUP BY spill, adaptive replay and publish."""
 
 from collections import Counter
+from decimal import Decimal
+import os
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 import quixote as qe
+
+requires_parquet = pytest.mark.skipif(
+    not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires Parquet support"
+)
 
 
 @pytest.fixture
@@ -407,6 +414,129 @@ def test_balanced_workers_wide_aggregates_prepare_merge_within_budget(
                 f"grp-{k:06d}-" + ("z" * 48),
                 [((k + j) % 19) + 1 for j in range(num_aggs)],
             )
+        stats = rt.stats()
+        assert stats["total_spilled_bytes"] > 0
+        assert stats["spilled_bytes"] == 0
+        assert stats["working_live_bytes"] == 0
+        assert stats["active_reserved_bytes"] == 0
+        assert stats["peak_working_bytes"] <= limit_bytes
+    assert list(spill_path.iterdir()) == []
+
+
+def test_parallel_spill_publish_retries_large_variable_payloads(spill_path):
+    # Under 20 MiB across 4 contexts (5 MiB/context >= 4 MiB for
+    # CanParallelPublishReplays), spilled partitions holding wide string/binary
+    # keys and 64 KiB string ANY_VALUE payloads must emit every group cleanly
+    # (retrying smaller output slices on ResourceLimit and preserving declared
+    # 32-bit string/binary types) without exceeding budget.
+    num_groups = 320
+    str_pad = "p" * (64 * 1024)
+    bin_pad = b"\x01\x02" * 512
+    batches = []
+    expected = {}
+    for b in range(4):
+        ks, bks, vals = [], [], []
+        for i in range(b, num_groups, 4):
+            k = f"key-{i:04d}"
+            bk = f"bin-{i:04d}-".encode("ascii") + bin_pad
+            val = f"val-{i:04d}-{str_pad}"
+            ks.append(k)
+            bks.append(bk)
+            vals.append(val)
+            expected[(k, bk)] = (2, val)
+        batches.append(pa.record_batch({
+            "k": pa.array(ks, pa.string()),
+            "bk": pa.array(bks, pa.binary()),
+            "v": pa.array(vals, pa.string()),
+        }))
+    table = pa.Table.from_batches(batches + batches)
+
+    limit_bytes = 20 << 20
+    with qe.Runtime(cpu_threads=4, io_threads=2, spill_directory=spill_path) as rt, qe.Session(rt) as s:
+        q = (
+            s.from_arrow(table)
+            .group_by("k", "bk")
+            .agg(qe.count_rows().alias("c"), qe.col("v").any_value().alias("av"))
+        )
+        got = {}
+        seen_types = None
+        with q.stream(memory_limit="20 MiB", max_contexts=4) as stream:
+            for batch in stream:
+                rb = pa.record_batch(batch)
+                if seen_types is None:
+                    seen_types = {field.name: field.type for field in rb.schema}
+                for k, bk, c, av in zip(
+                    rb["k"].to_pylist(),
+                    rb["bk"].to_pylist(),
+                    rb["c"].to_pylist(),
+                    rb["av"].to_pylist(),
+                ):
+                    got[(k, bk)] = (c, av)
+                del rb, batch
+        assert seen_types["k"] == pa.string()
+        assert seen_types["bk"] == pa.binary()
+        assert seen_types["av"] == pa.string()
+        assert got == expected
+        stats = rt.stats()
+        assert stats["total_spilled_bytes"] > 0
+        assert stats["spilled_bytes"] == 0
+        assert stats["working_live_bytes"] == 0
+        assert stats["active_reserved_bytes"] == 0
+        assert stats["peak_working_bytes"] <= limit_bytes
+    assert list(spill_path.iterdir()) == []
+
+
+@requires_parquet
+def test_interleaved_filtered_compact_decimal_sums_spill_within_budget(tmp_path, spill_path):
+    # Four workers read sorted, interleaved narrow-decimal runs with a HAVING
+    # filter on SUM(v). Compact sum states bypass ordered-output shortcuts due
+    # to interleaving, so PrepareMerge must include ExpandOrderedSums() memory
+    # in its headroom check and spill intact compact states within budget.
+    rows_per_rg = 60_000
+    n_rgs = 4
+    path = tmp_path / "interleaved_narrow_dec.parquet"
+    schema = pa.schema([("k", pa.int32()), ("v", pa.decimal128(12, 0))])
+    with pq.ParquetWriter(
+        path, schema, compression="zstd", use_dictionary=False, store_decimal_as_integer=True
+    ) as writer:
+        for b in range(n_rgs):
+            ks = [b + n_rgs * i for i in range(rows_per_rg)]
+            vs = [(k % 5) - 1 for k in ks]
+            writer.write_table(
+                pa.table({"k": pa.array(ks, pa.int32()), "v": pa.array(vs, pa.decimal128(12, 0))}),
+                row_group_size=rows_per_rg,
+            )
+
+    total_keys = rows_per_rg * n_rgs
+    expected_passing = sum(1 for k in range(total_keys) if (k % 5) - 1 > 0)
+    limit_bytes = 24 << 20
+    with qe.Runtime(cpu_threads=4, io_threads=2, spill_directory=spill_path) as rt, qe.Session(rt) as s:
+        q = (
+            s.scan_parquet(path)
+            .group_by("k")
+            .agg(qe.col("v").sum().alias("s"))
+            .filter(qe.col("s") > Decimal(0))
+        )
+        row_count = 0
+        samples = {}
+        sample_keys = {2, 3, 4, total_keys - 1}
+        with q.stream(memory_limit="24 MiB", max_contexts=4) as stream:
+            for batch in stream:
+                rb = pa.record_batch(batch)
+                ks = rb["k"].to_pylist()
+                ss = rb["s"].to_pylist()
+                row_count += len(ks)
+                for k, sv in zip(ks, ss):
+                    assert sv > Decimal(0)
+                    if k in sample_keys:
+                        samples[k] = sv
+                del rb, batch
+        assert row_count == expected_passing
+        for k in sample_keys:
+            if (k % 5) - 1 > 0:
+                assert samples[k] == Decimal((k % 5) - 1)
+            else:
+                assert k not in samples
         stats = rt.stats()
         assert stats["total_spilled_bytes"] > 0
         assert stats["spilled_bytes"] == 0

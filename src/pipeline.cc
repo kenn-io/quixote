@@ -1658,6 +1658,27 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     for (auto& group : groups_) group.state->MaterializeDistinct();
     if (!prefix_ && !appended && (to_merge == 0 || (to_merge >= 32768 && PrepareOrderedGroups(to_merge)))) return;
     if (!prefix_ && !appended && to_merge >= 32768 && PrepareRangeGroups(to_merge + destination.size())) return;
+    uint64_t compact_expand_bytes = 0;
+    const uint64_t expand_row = sizeof(uint8_t) + sizeof(GroupHash) + sizeof(DecimalSum);
+    for (const auto& group : groups_) {
+      if (group.state->compact_sums()) {
+        const auto n = group.state->size();
+        if (n > (UINT64_MAX - compact_expand_bytes) / expand_row) compact_expand_bytes = UINT64_MAX;
+        else compact_expand_bytes += n * expand_row;
+      }
+    }
+    if (spillable && !prefix_) {
+      const size_t total_rows = to_merge + groups_[largest].state->size();
+      const bool parallel_merge = to_merge >= 32768 || appended;
+      if (parallel_merge || to_merge > 0 || compact_expand_bytes > 0) {
+        if (MergeExceedsHeadroom(total_rows, parallel_merge, largest, compact_expand_bytes)) {
+          merge_target_.reset();
+          spill_->spilled = true;
+          spill_->phase = GroupSpill::Phase::Flush;
+          return;
+        }
+      }
+    }
     for (auto& group : groups_) group.state->ExpandOrderedSums();
 #endif
     if (prefix_) {
@@ -1669,23 +1690,28 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
                                        std::min<size_t>(2048, 1 + rows / target_rows));
       parallel_merge_.emplace(resource_.get(), *plan_, groups_.size(), partitions, prefix_.get(), 2 * target_rows);
     } else if (to_merge >= 32768 || appended) {
+#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
       if (spillable && MergeExceedsHeadroom(to_merge + groups_[largest].state->size(), true, largest)) {
         merge_target_.reset();
         spill_->spilled = true;
         spill_->phase = GroupSpill::Phase::Flush;
         return;
       }
+#endif
       // Size destinations independently of the 32K scheduling quantum. A
       // moderate merge can already keep several destination workers busy.
       const auto partitions = std::min<size_t>(groups_.size(), 1 + to_merge / 8192);
       parallel_merge_.emplace(resource_.get(), *plan_, groups_.size(), partitions, nullptr);
-    } else if (spillable && to_merge > 0 &&
-               MergeExceedsHeadroom(to_merge + groups_[largest].state->size(), false, largest)) {
+    }
+#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    else if (spillable && to_merge > 0 &&
+             MergeExceedsHeadroom(to_merge + groups_[largest].state->size(), false, largest)) {
       merge_target_.reset();
       spill_->spilled = true;
       spill_->phase = GroupSpill::Phase::Flush;
       return;
     }
+#endif
   }
 
   InvokeResult MergePartition(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
@@ -1854,10 +1880,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return InvokeResult::Ready;
   }
 
-  bool MergeExceedsHeadroom(size_t total_rows, bool parallel, size_t largest_index) const {
+  bool MergeExceedsHeadroom(size_t total_rows, bool parallel, size_t largest_index,
+                            uint64_t extra_bytes = 0) const {
     const auto& state = *budget_->state();
     std::lock_guard guard(state.ledger->mutex);
     const uint64_t free = state.limit > state.used ? state.limit - state.used : 0;
+    if (extra_bytes >= free) return true;
     const uint64_t used_groups = spill_->memory.size();
     const uint64_t key_vec = plan_->keys.size() * sizeof(int64_t);
     const uint64_t acc_vec = plan_->values.size() * sizeof(Accumulator);
@@ -1878,6 +1906,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     const uint64_t already_in_largest = parallel ? 0 : spill_->context_memory[largest_index].size();
     const uint64_t ceiling = free > UINT64_MAX - already_in_largest ? UINT64_MAX : free + already_in_largest;
     WorkingBound peak(ceiling);
+    peak.Add(extra_bytes);
     if (parallel) peak.Add(total_rows, sizeof(uint32_t) * 2);
     peak.Add(cap_slots, fixed_row);
     peak.Add(overlap_slots, max_vec);
@@ -1947,6 +1976,43 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         budget_->state()->limit / groups_.size() >= (4u << 20);
   }
 
+  size_t SpillPublishBatchRows(const GroupState& groups, size_t begin, size_t end,
+                               size_t max_rows, size_t publishers) const {
+    const size_t count = GroupBatchRows(groups, begin, end, max_rows);
+    if (!has_variable_groups_ || count <= 1) return count;
+    const auto& state = *budget_->state();
+    uint64_t free = 0;
+    {
+      std::lock_guard guard(state.ledger->mutex);
+      free = state.limit > state.used ? state.limit - state.used : 0;
+    }
+    const uint64_t byte_target = std::max<uint64_t>(1u << 20, free / (publishers * 8));
+    struct ByteCol { size_t column; bool wide; uint64_t bytes; };
+    std::array<ByteCol, 16> byte_keys;
+    size_t num_byte_keys = 0;
+    for (size_t c = 0; c < groups.plan.keys.size() && num_byte_keys < byte_keys.size(); ++c) {
+      const auto type = groups.plan.keys[c]->type;
+      if (type.has_byte_offsets()) byte_keys[num_byte_keys++] = {c, type.offset_width() == 8, 0};
+    }
+    if (num_byte_keys == 0) return count;
+    uint64_t total_bytes = 0;
+    for (size_t r = 0; r < count; ++r) {
+      const auto id = begin + r;
+      for (size_t k = 0; k < num_byte_keys; ++k) {
+        auto& col = byte_keys[k];
+        if (!groups.Valid(id)[col.column]) continue;
+        const auto len = groups.strings.Get(groups.Key(id)[col.column]).size();
+        if (!col.wide && len > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) - col.bytes)
+          return std::max<size_t>(1, r);
+        if (r > 0 && len > byte_target - std::min(byte_target, total_bytes))
+          return r;
+        col.bytes += len;
+        total_bytes += len;
+      }
+    }
+    return count;
+  }
+
   InvokeResult PublishSpillSlice(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
     ProfileScope phase(output_->op);
     if (ordered_.front_ready() && DrainOrdered()) query.Wake();
@@ -1981,10 +2047,13 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       return InvokeResult::Waiting;
     }
     auto& slice = group_slices_.back();
-    auto& source = groups_[slice.source];
+    const size_t slice_source = slice.source;
+    auto& source = groups_[slice_source];
     const auto begin = slice.begin;
-    const auto count = GroupBatchRows(*source.state, begin, slice.end, SpillPublishRows(groups_.size()));
+    const auto count = SpillPublishBatchRows(*source.state, begin, slice.end,
+                                             SpillPublishRows(groups_.size()), groups_.size());
     slice.begin += count;
+    const bool claimed_last = slice.begin == slice.end && slice.last;
     if (slice.begin == slice.end) {
       source.last_slice_claimed = slice.last;
       group_slices_.pop_back();
@@ -1994,9 +2063,24 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     lock.unlock();
     auto& target = *source.state;
     std::optional<Batch> batch;
-    if (count) batch = sum_filter_ ? sum_filter_->Reduce(budget_, resource_.get(), target, begin, count) :
-        std::optional(ReduceGroups(budget_, resource_.get(), target.plan, target, begin, count));
+    size_t reduced = count;
+    if (reduced) {
+      while (true) {
+        try {
+          batch = sum_filter_ ? sum_filter_->Reduce(budget_, resource_.get(), target, begin, reduced) :
+              std::optional(ReduceGroups(budget_, resource_.get(), target.plan, target, begin, reduced));
+          break;
+        } catch (const EngineError& error) {
+          if (error.code() != ErrorCode::ResourceLimit || reduced <= 1) throw;
+          reduced /= 2;
+        }
+      }
+    }
     lock.lock();
+    if (reduced < count) {
+      if (claimed_last) source.last_slice_claimed = false;
+      group_slices_.push_back({slice_source, begin + reduced, begin + count, claimed_last});
+    }
     ordered_.Publish(index, std::move(batch));
     DrainOrdered();
     if (!--source.readers && source.last_slice_claimed) {
@@ -2346,16 +2430,17 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (!ordered_.available(0) || (multi_buffer ? output_->Full() : output_->batch.has_value()))
           return output_->BlockProducer();
       }
-      auto n = GroupBatchRows(target, position, target.size(), max_rows);
+      auto n = SpillPublishBatchRows(target, position, target.size(), max_rows, 1);
       std::optional<Batch> batch;
-      try {
-        batch = sum_filter_ ? sum_filter_->Reduce(budget_, resource_.get(), target, position, n) :
-            std::optional(ReduceGroups(budget_, resource_.get(), plan, target, position, n));
-      } catch (const EngineError& error) {
-        if (error.code() != ErrorCode::ResourceLimit || n <= 1024) throw;
-        n = GroupBatchRows(target, position, target.size(), 1024);
-        batch = sum_filter_ ? sum_filter_->Reduce(budget_, resource_.get(), target, position, n) :
-            std::optional(ReduceGroups(budget_, resource_.get(), plan, target, position, n));
+      while (true) {
+        try {
+          batch = sum_filter_ ? sum_filter_->Reduce(budget_, resource_.get(), target, position, n) :
+              std::optional(ReduceGroups(budget_, resource_.get(), plan, target, position, n));
+          break;
+        } catch (const EngineError& error) {
+          if (error.code() != ErrorCode::ResourceLimit || n <= 1) throw;
+          n /= 2;
+        }
       }
       position += n;
       if (batch) {
