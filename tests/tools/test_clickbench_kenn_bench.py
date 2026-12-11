@@ -15,11 +15,16 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from benchmarks.clickbench import kenn_bench, prepare
+from benchmarks.clickbench import kenn_bench
 
 
 def test_prepare_download_sends_explicit_user_agent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("duckdb")
+    pytest.importorskip("pyarrow")
+    from benchmarks.clickbench import prepare
+
     seen_ua: list[str] = []
+    truncate_first = [True]
 
     class _Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
@@ -33,6 +38,13 @@ def test_prepare_download_sends_explicit_user_agent(tmp_path: Path, monkeypatch:
                 self.end_headers()
                 return
             payload = f"ok:{self.path}".encode()
+            if truncate_first[0]:
+                truncate_first[0] = False
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload) + 50))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
             self.send_response(200)
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
@@ -48,10 +60,17 @@ def test_prepare_download_sends_explicit_user_agent(tmp_path: Path, monkeypatch:
         for i in range(1, 100):
             (raw_dir / f"hits_{i}.parquet").write_bytes(b"cached")
         monkeypatch.setattr(prepare, "PARTITIONED_URL", f"http://127.0.0.1:{server.server_port}/hits_{{i}}.parquet")
+
+        # Truncated response (fewer bytes than Content-Length) must fail and leave no corrupt destination file.
+        with pytest.raises(OSError, match="incomplete download"):
+            prepare._download_raw_partitioned(raw_dir, workers=2)
+        assert not (raw_dir / "hits_0.parquet").exists()
+
+        # Retrying after the truncated response succeeds cleanly.
         files = prepare._download_raw_partitioned(raw_dir, workers=2)
         assert len(files) == 100
         assert (raw_dir / "hits_0.parquet").read_bytes() == b"ok:/hits_0.parquet"
-        assert seen_ua == ["quixote-clickbench/1.0"]
+        assert seen_ua == ["quixote-clickbench/1.0", "quixote-clickbench/1.0"]
     finally:
         server.shutdown()
         server.server_close()

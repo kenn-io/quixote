@@ -141,8 +141,25 @@ def _download_raw_partitioned(raw_dir: Path, workers: int) -> list[Path]:
             PARTITIONED_URL.format(i=i),
             headers={"User-Agent": "quixote-clickbench/1.0"},
         )
-        with urllib.request.urlopen(req, timeout=120) as resp, tmp.open("wb") as out:
-            shutil.copyfileobj(resp, out)
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            content_length = resp.headers.get("Content-Length")
+            expected_bytes = int(content_length) if content_length and content_length.strip().isdigit() else None
+            written = 0
+            with tmp.open("wb") as out:
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    written += len(chunk)
+            if expected_bytes is not None and written != expected_bytes:
+                tmp.unlink(missing_ok=True)
+                raise OSError(
+                    f"incomplete download for {dst.name}: got {written} bytes, expected {expected_bytes}"
+                )
+            if written == 0:
+                tmp.unlink(missing_ok=True)
+                raise OSError(f"empty download for {dst.name}")
         tmp.replace(dst)
         return dst
 
