@@ -27,7 +27,8 @@ bool IsAggregateName(std::string_view fn) {
 }
 
 bool IsWindowOnlyName(std::string_view fn) {
-  return fn == "row_number" || fn == "rank" || fn == "dense_rank" || fn == "lag" || fn == "lead";
+  return fn == "row_number" || fn == "rank" || fn == "dense_rank" || fn == "lag" || fn == "lead" ||
+         fn == "percent_rank" || fn == "cume_dist" || fn == "ntile";
 }
 
 // Convert LIKE pattern with custom ESCAPE character into an anchored RE2 regex.
@@ -1371,6 +1372,81 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
   Type result_type = Type::Int64;
   bool defer_type = false;
   std::vector<size_t> untyped_params;
+
+  if (fn == "percent_rank" || fn == "cume_dist" || fn == "ntile") {
+    auto part_only_spec = [&]() {
+      auto p = std::make_shared<WindowAst>();
+      p->partition_by = ast.window->partition_by;
+      return p;
+    };
+    auto push_win = [&](std::string_view tag, Expr expr, std::shared_ptr<WindowAst> spec) -> std::string {
+      ExprAst synth;
+      synth.kind = ExprKind::Call;
+      synth.text = std::string("__synth_") + std::string(tag);
+      synth.window = spec;
+      for (const auto& existing : windows) {
+        if (!existing.untyped_null && existing.result_type == Type::Int64 &&
+            AstStructurallyEqual(existing.key_ast, synth)) {
+          return existing.physical;
+        }
+      }
+      std::string p = st.FreshCol("__win");
+      windows.push_back({std::move(synth), p, std::move(expr).Alias(p), Type::Int64, std::move(spec), false});
+      return p;
+    };
+    if (fn == "percent_rank") {
+      if (!ast.args.empty()) Fail(ast.pos, "percent_rank takes no arguments");
+      const std::string n_phys = push_win("count_rows", CountRows(), part_only_spec());
+      const std::string r_phys = push_win("rank", Rank(), ast.window);
+      Expr denom = IfElse(Col(n_phys).LessEqual(Lit(int64_t{1})), Lit(int64_t{1}),
+                          Col(n_phys).Subtract(Lit(int64_t{1})));
+      Expr res = Col(r_phys).Subtract(Lit(int64_t{1})).Divide(std::move(denom));
+      return {std::move(res), Type::Float64, false, nullptr};
+    }
+    if (fn == "cume_dist") {
+      if (!ast.args.empty()) Fail(ast.pos, "cume_dist takes no arguments");
+      const std::string n_phys = push_win("count_rows", CountRows(), part_only_spec());
+      if (ast.window->order_by.empty()) {
+        return {Col(n_phys).Divide(Col(n_phys)), Type::Float64, false, nullptr};
+      }
+      auto peer_spec = std::make_shared<WindowAst>();
+      peer_spec->partition_by = ast.window->partition_by;
+      peer_spec->order_by = ast.window->order_by;
+      const std::string c_phys = push_win("count_rows", CountRows(), std::move(peer_spec));
+      return {Col(c_phys).Divide(Col(n_phys)), Type::Float64, false, nullptr};
+    }
+    // ntile(k)
+    if (ast.args.size() != 1) Fail(ast.pos, "ntile requires 1 argument");
+    auto k_val = BindExpr(st, ast.args[0], cols, group_env, nullptr, Type::Int64);
+    if (k_val.is_untyped_null || (k_val.type.integer_bits() && k_val.type != Type::UInt64) ||
+        IsQuotedStringLiteral(k_val)) {
+      k_val = CoerceTo(st, std::move(k_val), Type::Int64, ast.args[0].pos);
+    } else {
+      Fail(ast.args[0].pos, "ntile requires an integer argument, got " + k_val.type.ToString(), ErrorCode::Type);
+    }
+    const auto& k_node = detail::ExprAccess::Get(k_val.expr);
+    if (!k_val.has_param && k_node.op == detail::Op::Literal && k_node.value <= 0) {
+      Fail(ast.args[0].pos, "ntile argument must be greater than zero");
+    }
+    const std::string n_phys = push_win("count_rows", CountRows(), part_only_spec());
+    const std::string r_phys = push_win("row_number", RowNumber(), ast.window);
+    // For non-constant bucket counts, map k <= 0 to 0 so N % safe_k raises per evaluated row
+    // while keeping NULL k as NULL.
+    Expr safe_k = IfElse(k_val.expr.LessEqual(Lit(int64_t{0})), Lit(int64_t{0}), k_val.expr);
+    Expr n_col = Col(n_phys);
+    Expr i_col = Col(r_phys).Subtract(Lit(int64_t{1}));
+    Expr rem = n_col.Modulo(safe_k);
+    Expr q = n_col.Subtract(rem).Divide(safe_k).Cast(Type::Int64);
+    Expr q1 = q.Add(Lit(int64_t{1}));
+    Expr big_rows = rem.Multiply(q1);
+    Expr safe_q = IfElse(q.Equal(Lit(int64_t{0})), Lit(int64_t{1}), q);
+    Expr head_bucket = i_col.Subtract(i_col.Modulo(q1)).Divide(q1).Cast(Type::Int64).Add(Lit(int64_t{1}));
+    Expr tail_off = i_col.Subtract(big_rows);
+    Expr tail_bucket =
+        rem.Add(tail_off.Subtract(tail_off.Modulo(safe_q)).Divide(safe_q).Cast(Type::Int64)).Add(Lit(int64_t{1}));
+    Expr res = IfElse(i_col.Less(big_rows), std::move(head_bucket), std::move(tail_bucket));
+    return {std::move(res), Type::Int64, false, nullptr};
+  }
 
   if (fn == "row_number" || fn == "rank" || fn == "dense_rank") {
     if (!ast.args.empty()) Fail(ast.pos, fn + " takes no arguments");

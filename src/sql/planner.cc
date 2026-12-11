@@ -2026,6 +2026,12 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   // When QUALIFY contains a subquery, extract window calls first so windows run on all rows
   // before any IN/EXISTS semi-join or post-window filter removes rows.
   std::optional<Expr> qualify_expr;
+  struct QualifyComputed {
+    std::string physical;
+    Expr expr;
+    Type type;
+  };
+  std::vector<QualifyComputed> qualify_computed;
   if (qualify_ast) {
     if (!ContainsSubquery(*qualify_ast)) {
       auto qb = CoerceTo(st, BindExpr(st, *qualify_ast, rel.columns, nullptr, &windows, Type::Boolean),
@@ -2043,7 +2049,13 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
           ExprAst wcall = ast;
           for (auto& a : wcall.args) a = DecorrelateScalarSubqueries(st, rel, a);
           auto bv = BindExpr(st, wcall, rel.columns, nullptr, &windows);
-          const std::string phys = detail::ExprAccess::Get(bv.expr).name;
+          std::string phys;
+          if (detail::ExprAccess::Get(bv.expr).op == detail::Op::Column) {
+            phys = detail::ExprAccess::Get(bv.expr).name;
+          } else {
+            phys = st.FreshCol("__qwin");
+            qualify_computed.push_back({phys, std::move(bv.expr), bv.type});
+          }
           ExprAst col;
           col.kind = ExprKind::Column;
           col.pos = ast.pos;
@@ -2131,6 +2143,16 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   }
 
   ApplyWindowStages(st, rel, windows, materialized_windows);
+  if (!qualify_computed.empty()) {
+    std::vector<Expr> qproj;
+    qproj.reserve(rel.columns.size() + qualify_computed.size());
+    for (const auto& c : rel.columns) qproj.push_back(Col(c.physical));
+    for (auto& qc : qualify_computed) {
+      qproj.push_back(std::move(qc.expr).Alias(qc.physical));
+      rel.columns.push_back({"", "", qc.physical, detail::FoldAscii(qc.physical), qc.physical, qc.type, true, true});
+    }
+    rel.query = rel.query.Select(std::move(qproj));
+  }
   if (qualify_expr) {
     rel.query = rel.query.Filter(std::move(*qualify_expr));
   } else if (qualify_ast) {

@@ -430,3 +430,132 @@ def test_named_window_matches_duckdb():
         for bad_sql, exc_type, pattern in error_cases:
             with pytest.raises(exc_type, match=pattern):
                 session.sql(bad_sql).collect()
+
+
+def test_percent_rank_cume_dist_ntile_matches_duckdb():
+    sales = pa.table({
+        "id": [1, 2, 3, 4, 5, 6, 7, 8],
+        "p": ["a", "a", "a", "a", "b", None, None, None],
+        "v": pa.array([10, 10, 20, None, 5, 1, 1, 2], pa.int64()),
+    })
+    five = pa.table({"id": [1, 2, 3, 4, 5]})
+    one = pa.table({"id": [1], "v": [42]})
+    empty = sales.slice(0, 0)
+    dyn = pa.table({
+        "id": [1, 2, 3, 4],
+        "n": pa.array([2, 3, 1, 2], pa.int64()),
+        "n_null": pa.array([2, None, 2, 2], pa.int64()),
+        "n_zero": pa.array([2, 0, 2, 2], pa.int64()),
+        "n_neg": pa.array([2, -5, 2, 2], pa.int64()),
+    })
+
+    queries = [
+        # Partitioned with ties, single-row partition ('b'), NULL partition key, NULL order key,
+        # and ntile with fewer, equal, and more buckets than rows.
+        "SELECT id, p, v, "
+        "percent_rank() OVER (PARTITION BY p ORDER BY v) AS pr, "
+        "cume_dist() OVER (PARTITION BY p ORDER BY v) AS cd, "
+        "ntile(1) OVER (PARTITION BY p ORDER BY v, id) AS n1, "
+        "ntile(2) OVER (PARTITION BY p ORDER BY v, id) AS n2, "
+        "ntile(3) OVER (PARTITION BY p ORDER BY v, id) AS n3, "
+        "ntile(10) OVER (PARTITION BY p ORDER BY v, id) AS n10 "
+        "FROM sales ORDER BY id",
+        # DESC NULLS FIRST across whole table.
+        "SELECT id, "
+        "percent_rank() OVER (ORDER BY v DESC NULLS FIRST) AS pr, "
+        "cume_dist() OVER (ORDER BY v DESC NULLS FIRST) AS cd, "
+        "ntile(3) OVER (ORDER BY v DESC NULLS FIRST, id) AS nt "
+        "FROM sales ORDER BY id",
+        # No ORDER BY: all rows are peers (percent_rank=0.0, cume_dist=1.0).
+        "SELECT id, "
+        "percent_rank() OVER (PARTITION BY p) AS pr, "
+        "cume_dist() OVER (PARTITION BY p) AS cd, "
+        "percent_rank() OVER () AS pr_all, "
+        "cume_dist() OVER () AS cd_all "
+        "FROM sales ORDER BY id",
+        # Remainder distribution: 5 rows across 3 buckets -> [1, 1, 2, 2, 3].
+        "SELECT id, ntile(3) OVER (ORDER BY id) AS nt, "
+        "ntile(5) OVER (ORDER BY id) AS n5, "
+        "ntile(1000000000000000000) OVER (ORDER BY id) AS n_huge "
+        "FROM five ORDER BY id",
+        # Single-row input: percent_rank=0.0, cume_dist=1.0, ntile=1.
+        "SELECT id, percent_rank() OVER (ORDER BY v) AS pr, "
+        "cume_dist() OVER (ORDER BY v) AS cd, "
+        "ntile(3) OVER (ORDER BY v) AS nt FROM one",
+        # Empty input.
+        "SELECT id, percent_rank() OVER (PARTITION BY p ORDER BY v) AS pr, "
+        "cume_dist() OVER (PARTITION BY p ORDER BY v) AS cd, "
+        "ntile(3) OVER (PARTITION BY p ORDER BY v) AS nt FROM empty",
+        # Dynamic per-row bucket counts, NULL bucket counts, and narrow integer / quoted string args.
+        "SELECT id, ntile(n) OVER (ORDER BY id) AS nt, "
+        "ntile(n_null) OVER (ORDER BY id) AS nt_null, "
+        "ntile(NULL) OVER (ORDER BY id) AS nt_lit_null, "
+        "ntile(CAST(2 AS TINYINT)) OVER (ORDER BY id) AS nt_i8, "
+        "ntile(CAST(2 AS UINTEGER)) OVER (ORDER BY id) AS nt_u32, "
+        "ntile('2') OVER (ORDER BY id) AS nt_str "
+        "FROM dyn ORDER BY id",
+        # Used in ORDER BY, DISTINCT, GROUP BY, named WINDOW, and QUALIFY.
+        "SELECT DISTINCT percent_rank() OVER (ORDER BY v) AS pr, "
+        "cume_dist() OVER (ORDER BY v) AS cd FROM sales ORDER BY pr, cd",
+        "SELECT id FROM sales ORDER BY percent_rank() OVER (ORDER BY v DESC), id",
+        "SELECT p, percent_rank() OVER (ORDER BY p) AS pr, "
+        "cume_dist() OVER (ORDER BY p) AS cd, "
+        "ntile(2) OVER (ORDER BY p) AS nt FROM sales GROUP BY p ORDER BY p",
+        "SELECT id, percent_rank() OVER w AS pr, cume_dist() OVER w AS cd, ntile(2) OVER (w ORDER BY id) AS nt "
+        "FROM sales WINDOW w AS (PARTITION BY p) QUALIFY nt = 1 ORDER BY id",
+        "SELECT p, CAST(sum(v) AS BIGINT) AS s, percent_rank() OVER (ORDER BY sum(v) DESC NULLS LAST) AS pr "
+        "FROM sales GROUP BY p QUALIFY cume_dist() OVER (ORDER BY sum(v) DESC NULLS LAST) <= 0.7 ORDER BY p",
+        # Combined with subqueries inside QUALIFY, both directly and through SELECT aliases.
+        "SELECT id FROM sales QUALIFY percent_rank() OVER (ORDER BY id) >= (SELECT 0.5) ORDER BY id",
+        "SELECT id, percent_rank() OVER (ORDER BY id) AS pr FROM sales QUALIFY pr >= (SELECT 0.5) ORDER BY id",
+        "SELECT id FROM sales QUALIFY cume_dist() OVER (ORDER BY id) <= (SELECT 0.5) ORDER BY id",
+        "SELECT id, cume_dist() OVER (ORDER BY id) AS cd FROM sales QUALIFY cd <= (SELECT 0.5) ORDER BY id",
+        "SELECT id FROM sales QUALIFY ntile(3) OVER (ORDER BY id) = (SELECT 2) ORDER BY id",
+        "SELECT id, ntile(3) OVER (ORDER BY id) AS nt FROM sales QUALIFY nt IN (SELECT 1 UNION ALL SELECT 3) ORDER BY id",
+    ]
+
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        for name, tbl in [("sales", sales), ("five", five), ("one", one), ("empty", empty), ("dyn", dyn)]:
+            db.register(name, tbl)
+            session.register(name, tbl)
+
+        for sql in queries:
+            got = pa.table(session.sql(sql).collect())
+            want = db.sql(sql).to_arrow_table()
+            assert got.schema.types == want.schema.types, sql
+            assert got.to_pylist() == want.to_pylist(), sql
+
+        # Unordered ntile shared between SELECT and QUALIFY deduplicates synthetic windows.
+        nt_qual = pa.table(session.sql(
+            "SELECT id, p, ntile(2) OVER (PARTITION BY p) AS nt FROM sales QUALIFY nt = 1"
+        ).collect()).to_pylist()
+        assert len(nt_qual) == 5
+        assert all(r["nt"] == 1 for r in nt_qual)
+
+        # Error cases.
+        error_cases = [
+            ("SELECT percent_rank() FROM sales", ValueError, "requires an OVER"),
+            ("SELECT cume_dist() FROM sales", ValueError, "requires an OVER"),
+            ("SELECT ntile(2) FROM sales", ValueError, "requires an OVER"),
+            ("SELECT percent_rank(1) OVER (ORDER BY id) FROM sales", ValueError, "takes no arguments"),
+            ("SELECT cume_dist(1) OVER (ORDER BY id) FROM sales", ValueError, "takes no arguments"),
+            ("SELECT ntile() OVER (ORDER BY id) FROM sales", ValueError, "requires 1 argument"),
+            ("SELECT ntile(1, 2) OVER (ORDER BY id) FROM sales", ValueError, "requires 1 argument"),
+            ("SELECT ntile(2.5) OVER (ORDER BY id) FROM sales", TypeError, "integer"),
+            ("SELECT ntile(CAST(2 AS DOUBLE)) OVER (ORDER BY id) FROM sales", TypeError, "integer"),
+            ("SELECT ntile(CAST(2 AS UINT64)) OVER (ORDER BY id) FROM sales", TypeError, "integer"),
+            ("SELECT ntile(CAST('2' AS VARCHAR)) OVER (ORDER BY id) FROM sales", TypeError, "integer"),
+            ("SELECT ntile(TRUE) OVER (ORDER BY id) FROM sales", TypeError, "integer"),
+            ("SELECT ntile(0) OVER (ORDER BY id) FROM one", ValueError, "ntile argument must be greater than zero"),
+            ("SELECT ntile(-1) OVER (ORDER BY id) FROM one", ValueError, "ntile argument must be greater than zero"),
+            ("SELECT ntile(-9223372036854775808) OVER (ORDER BY id) FROM one",
+             ValueError, "ntile argument must be greater than zero"),
+            ("SELECT id, CASE WHEN id > 100 THEN ntile(0) OVER (ORDER BY id) END FROM one",
+             ValueError, "ntile argument must be greater than zero"),
+            ("SELECT ntile(0) OVER (ORDER BY id) FROM empty", ValueError, "ntile argument must be greater than zero"),
+            ("SELECT ntile(n_zero) OVER (ORDER BY id) FROM dyn", ValueError, "modulo"),
+            ("SELECT ntile(n_neg) OVER (ORDER BY id) FROM dyn", ValueError, "modulo"),
+        ]
+        for bad_sql, exc_type, pattern in error_cases:
+            with pytest.raises(exc_type, match=pattern):
+                session.sql(bad_sql).collect()

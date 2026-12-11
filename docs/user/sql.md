@@ -245,6 +245,9 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 - Named `WINDOW` definitions follow DuckDB's left-to-right resolution and
   non-override extension rules, and are also visible in `ORDER BY` of the same
   `SELECT` as in PostgreSQL.
+- `percent_rank()`, `cume_dist()`, and `ntile(n)` are supported in SQL. Constant
+  non-positive `ntile` counts fail at plan time even on empty input; dynamic
+  non-positive counts fail at evaluation time on surviving rows.
 
 Not supported yet: custom window frames, correlated subqueries that use
 `QUALIFY` or `WINDOW`, and subqueries inside a window function or its
