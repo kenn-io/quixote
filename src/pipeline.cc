@@ -15,6 +15,7 @@
 #include "decimal_reduce.h"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -1668,22 +1669,22 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
                                        std::min<size_t>(2048, 1 + rows / target_rows));
       parallel_merge_.emplace(resource_.get(), *plan_, groups_.size(), partitions, prefix_.get(), 2 * target_rows);
     } else if (to_merge >= 32768 || appended) {
-      if (spillable) {
-        const auto& state = *budget_->state();
-        std::lock_guard guard(state.ledger->mutex);
-        const auto free = state.limit > state.used ? state.limit - state.used : 0;
-        const auto bucket_bytes = (to_merge + groups_[largest].state->size()) * sizeof(uint32_t);
-        if (spill_->memory.size() + bucket_bytes >= free) {
-          merge_target_.reset();
-          spill_->spilled = true;
-          spill_->phase = GroupSpill::Phase::Flush;
-          return;
-        }
+      if (spillable && MergeExceedsHeadroom(to_merge + groups_[largest].state->size(), true, largest)) {
+        merge_target_.reset();
+        spill_->spilled = true;
+        spill_->phase = GroupSpill::Phase::Flush;
+        return;
       }
       // Size destinations independently of the 32K scheduling quantum. A
       // moderate merge can already keep several destination workers busy.
       const auto partitions = std::min<size_t>(groups_.size(), 1 + to_merge / 8192);
       parallel_merge_.emplace(resource_.get(), *plan_, groups_.size(), partitions, nullptr);
+    } else if (spillable && to_merge > 0 &&
+               MergeExceedsHeadroom(to_merge + groups_[largest].state->size(), false, largest)) {
+      merge_target_.reset();
+      spill_->spilled = true;
+      spill_->phase = GroupSpill::Phase::Flush;
+      return;
     }
   }
 
@@ -1851,6 +1852,42 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     }
     query.Wake();
     return InvokeResult::Ready;
+  }
+
+  bool MergeExceedsHeadroom(size_t total_rows, bool parallel, size_t largest_index) const {
+    const auto& state = *budget_->state();
+    std::lock_guard guard(state.ledger->mutex);
+    const uint64_t free = state.limit > state.used ? state.limit - state.used : 0;
+    const uint64_t used_groups = spill_->memory.size();
+    const uint64_t key_vec = plan_->keys.size() * sizeof(int64_t);
+    const uint64_t acc_vec = plan_->values.size() * sizeof(Accumulator);
+    const uint64_t dec_vec = has_decimal_sums_ ? plan_->values.size() * sizeof(DecimalSum) : 0;
+    const uint64_t fixed_row = key_vec + plan_->keys.size() + acc_vec + dec_vec +
+        sizeof(GroupHash) + moment_bytes_per_group_ + 8;
+    const uint64_t max_vec = std::max<uint64_t>({key_vec, acc_vec, dec_vec, uint64_t{16}});
+    // Account for power-of-2 destination capacity rounding (including when all
+    // rows hash into one skewed partition) plus overlapping growth of the
+    // largest vector during its final doubling.
+    const uint64_t rounded = total_rows > (UINT64_MAX / 2)
+        ? UINT64_MAX
+        : std::bit_ceil(std::max<size_t>(total_rows, 16));
+    const uint64_t cap_slots = parallel
+        ? (total_rows > (UINT64_MAX / 2) ? UINT64_MAX : std::max<uint64_t>(rounded, uint64_t{total_rows} * 2))
+        : rounded;
+    const uint64_t overlap_slots = parallel ? uint64_t{total_rows} : cap_slots / 2;
+    const uint64_t already_in_largest = parallel ? 0 : spill_->context_memory[largest_index].size();
+    const uint64_t ceiling = free > UINT64_MAX - already_in_largest ? UINT64_MAX : free + already_in_largest;
+    WorkingBound peak(ceiling);
+    if (parallel) peak.Add(total_rows, sizeof(uint32_t) * 2);
+    peak.Add(cap_slots, fixed_row);
+    peak.Add(overlap_slots, max_vec);
+    if (has_variable_groups_) {
+      WorkingBound source_fixed(used_groups);
+      source_fixed.Add(total_rows, fixed_row - 8);
+      const uint64_t var_bytes = used_groups > source_fixed.bytes() ? used_groups - source_fixed.bytes() : 0;
+      peak.Add(var_bytes, 2);
+    }
+    return peak.bytes() >= ceiling;
   }
 
   bool MergeWouldExceedShare(size_t rows) const {

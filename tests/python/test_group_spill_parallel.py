@@ -172,20 +172,29 @@ def test_parallel_replay_adapts_and_feeds_topk(spill_path, limit):
 
 
 def test_parallel_publish_cancellation_releases_spill_and_memory(spill_path):
-    # Cancelling a stream mid-output after spilling must drain all readers and
-    # leave zero leaked spill files or working bytes across platforms.
-    n = 120_000
+    # Cancelling a stream mid-output after spilling must exercise concurrent
+    # replay publication (limit / contexts >= 4 MiB with multiple level-1
+    # partitions fitting the replay window) and leave zero leaked spill files,
+    # working bytes, or active reservations.
+    n = 80_000
     batches = [
         pa.record_batch({
             "k": pa.array(range(b * n, (b + 1) * n), pa.int64()),
-            "v": pa.array([(i % 7) + 1 for i in range(n)], pa.int64()),
+            "v1": pa.array([(i % 7) + 1 for i in range(n)], pa.int64()),
+            "v2": pa.array([(i % 13) + 1 for i in range(n)], pa.int64()),
         })
         for b in range(4)
     ]
     table = pa.Table.from_batches(batches)
     with qe.Runtime(cpu_threads=4, io_threads=2, spill_directory=spill_path) as rt, qe.Session(rt) as s:
-        q = s.from_arrow(table).group_by("k").agg(qe.col("v").sum().alias("sv"))
-        with q.stream(memory_limit="4 MiB", max_contexts=4) as stream:
+        q = s.from_arrow(table).group_by("k").agg(
+            qe.col("v1").sum().alias("s1"),
+            qe.col("v2").sum().alias("s2"),
+        )
+        # 20 MiB across 4 contexts = 5 MiB/context (>= 4 MiB required for
+        # CanParallelPublishReplays), with ~700 KiB/partition on disk so 3
+        # level-1 partitions replay and publish concurrently.
+        with q.stream(memory_limit="20 MiB", max_contexts=4) as stream:
             first = next(stream)
             assert first.num_rows > 0
             s.cancel()
@@ -329,6 +338,75 @@ def test_single_dominant_context_many_aggregates_spills_within_budget(spill_path
         assert check_rows[12345] == [(12345 + j) % 17 for j in range(16)]
         assert check_rows[n - 1] == [(n - 1 + j) % 17 for j in range(16)]
         assert check_rows[n + 1] == [3 * (j + 1) for j in range(16)]
+        stats = rt.stats()
+        assert stats["total_spilled_bytes"] > 0
+        assert stats["spilled_bytes"] == 0
+        assert stats["working_live_bytes"] == 0
+        assert stats["active_reserved_bytes"] == 0
+        assert stats["peak_working_bytes"] <= limit_bytes
+    assert list(spill_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "rows_per_batch,num_aggs,limit",
+    [
+        # Serial merge candidate (to_merge < 32,768) with 16 wide aggregates and
+        # composite (int64, string) keys across 4 balanced workers: finishes
+        # input under ~42% of budget, then PrepareMerge must spill rather than
+        # overflow during capacity doubling.
+        (2_600, 16, "18 MiB"),
+        # Parallel merge candidate (to_merge >= 32,768) with 4 wide aggregates
+        # and composite (int64, string) keys across 4 balanced workers: finishes
+        # input below pressure (~11 MiB / 32 MiB), then PrepareMerge must spill
+        # rather than overflow destination capacity + overlapping growth.
+        (11_000, 4, "32 MiB"),
+    ],
+)
+def test_balanced_workers_wide_aggregates_prepare_merge_within_budget(
+    spill_path, rows_per_batch, num_aggs, limit
+):
+    # Balanced workers can finish input below the per-worker spill threshold
+    # while holding ~35-40% of the budget in wide aggregate rows. PrepareMerge
+    # must account for power-of-2 capacity rounding and overlapping doubling
+    # allocations, spilling when the merge peak would exceed free headroom.
+    batches = []
+    for b in range(4):
+        base = b * rows_per_batch
+        cols = {
+            "k": pa.array(range(base, base + rows_per_batch), pa.int64()),
+            "s": pa.array([f"grp-{base + i:06d}-" + ("z" * 48) for i in range(rows_per_batch)], pa.string()),
+        }
+        for j in range(num_aggs):
+            cols[f"v{j}"] = pa.array([((base + i + j) % 19) + 1 for i in range(rows_per_batch)], pa.int64())
+        batches.append(pa.record_batch(cols))
+    table = pa.Table.from_batches(batches)
+
+    aggs = [qe.col(f"v{j}").sum().alias(f"s{j}") for j in range(num_aggs)]
+    total_expected = 4 * rows_per_batch
+    limit_bytes = int(limit.split()[0]) * (1 << 20)
+    with qe.Runtime(cpu_threads=4, io_threads=2, spill_directory=spill_path) as rt, qe.Session(rt) as s:
+        q = s.from_arrow(table).group_by("k", "s").agg(*aggs)
+        row_count = 0
+        samples = {}
+        sample_keys = {0, rows_per_batch, total_expected - 1}
+        with q.stream(memory_limit=limit, max_contexts=4) as stream:
+            for batch in stream:
+                rb = pa.record_batch(batch)
+                ks = rb["k"].to_pylist()
+                row_count += len(ks)
+                for pos, k in enumerate(ks):
+                    if k in sample_keys:
+                        samples[k] = (
+                            rb["s"][pos].as_py(),
+                            [rb[f"s{j}"][pos].as_py() for j in range(num_aggs)],
+                        )
+                del rb, batch
+        assert row_count == total_expected
+        for k in sample_keys:
+            assert samples[k] == (
+                f"grp-{k:06d}-" + ("z" * 48),
+                [((k + j) % 19) + 1 for j in range(num_aggs)],
+            )
         stats = rt.stats()
         assert stats["total_spilled_bytes"] > 0
         assert stats["spilled_bytes"] == 0
