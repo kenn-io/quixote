@@ -209,6 +209,10 @@ def test_qualify_matches_duckdb():
         "SELECT id, row_number() OVER () AS rn, row_number() OVER (ORDER BY id DESC) AS d "
         "FROM (VALUES (1), (2)) t(id) "
         "QUALIFY struct_extract(struct_pack(a := row_number() OVER ()), 'a') = 1",
+        # Window materialized for a SELECT IN-subquery probe must be reused by QUALIFY
+        # even when another window reorders rows.
+        "SELECT id, row_number() OVER () IN (SELECT 1) AS keep, row_number() OVER (ORDER BY id DESC) AS d "
+        "FROM (VALUES (1), (2)) t(id) QUALIFY keep",
     ]
     with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
         for name, tbl in [("sales", sales), ("empty", empty), ("zero_div", zero_div), ("ord_win", ord_win)]:

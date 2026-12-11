@@ -1161,11 +1161,12 @@ std::vector<std::string> UniqueOutputNames(std::vector<std::string> names) {
   return names;
 }
 
-// Apply Window stages to `rel` for all collected WindowBindings.
-void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<WindowBinding>& windows) {
-  if (windows.empty()) return;
+// Apply Window stages to `rel` for collected WindowBindings starting at `start`.
+void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<WindowBinding>& windows, size_t start = 0) {
+  if (start >= windows.size()) return;
   // Execute each window binding (or group bindings sharing identical spec).
-  for (const auto& wb : windows) {
+  for (size_t i = start; i < windows.size(); ++i) {
+    const auto& wb = windows[i];
     std::vector<std::string> part_names;
     std::vector<SortKey> order_keys;
     std::vector<Expr> pre_proj;
@@ -1895,7 +1896,10 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   }
 
   // 5. Decorrelate scalar and mark subqueries in SELECT items (and ORDER BY).
-  // Materialize window functions used inside IN / ANY / ALL probes before mark lowering binds them.
+  // Materialize window functions used inside IN / ANY / ALL probes before mark lowering binds them,
+  // recording them in `windows` so later clauses reuse the same columns instead of recomputing.
+  std::vector<WindowBinding> windows;
+  size_t materialized_windows = 0;
   auto materialize_probe_windows = [&](auto& self, ExprAst& ast, bool in_probe) -> void {
     if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) return;
     if (ast.kind == ExprKind::InSubquery || ast.kind == ExprKind::QuantifiedSubquery) {
@@ -1903,15 +1907,18 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       return;
     }
     if (in_probe && ast.kind == ExprKind::Call && ast.window) {
-      std::vector<WindowBinding> probe_wins;
-      (void)BindExpr(st, ast, rel.columns, nullptr, &probe_wins);
-      ApplyWindowStages(st, rel, probe_wins);
-      if (!probe_wins.empty()) {
+      auto bv = BindExpr(st, ast, rel.columns, nullptr, &windows);
+      if (windows.size() > materialized_windows) {
+        ApplyWindowStages(st, rel, windows, materialized_windows);
+        materialized_windows = windows.size();
+      }
+      const std::string phys = detail::ExprAccess::Get(bv.expr).name;
+      if (!phys.empty()) {
         ExprAst col;
         col.kind = ExprKind::Column;
         col.pos = ast.pos;
-        col.text = probe_wins.back().physical;
-        col.physical = probe_wins.back().physical;
+        col.text = phys;
+        col.physical = phys;
         ast = std::move(col);
       }
       return;
@@ -1930,7 +1937,6 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   }
 
   // 6. Bind SELECT expressions (collecting any window functions first).
-  std::vector<WindowBinding> windows;
   std::vector<BoundVal> bound_items;
   bound_items.reserve(items.size());
   std::vector<bool> untyped_items;
@@ -2066,7 +2072,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     ++extra_sort_cols;
   }
 
-  ApplyWindowStages(st, rel, windows);
+  ApplyWindowStages(st, rel, windows, materialized_windows);
   if (qualify_expr) {
     rel.query = rel.query.Filter(std::move(*qualify_expr));
   } else if (qualify_ast) {
