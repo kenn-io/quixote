@@ -5,12 +5,15 @@
 Use Acero's batched SwissTable algorithms for the next implementation. The
 fingerprint experiment below regresses common queries and is not adopted.
 `main` keeps the original linear lookup while the Acero candidate is
-qualified, with one exception. A grouping that passes 131,072 groups in a
-context becomes hash-partitioned, and each partition's table uses the
-SwissTable lookup. The
-[measurements](../development-progress.md#hash-partitioned-grouping-for-many-groups)
-are from Linux x86-64; Apple Silicon is not yet measured for that path. Every
-other grouping, and each context before that point, uses the original lookup.
+qualified. A second experimental option,
+`-DQUIXOTE_EXPERIMENTAL_PARTITIONED_GROUPING=ON`, lets a grouping that passes
+131,072 groups in a context become hash-partitioned, with the SwissTable
+lookup in each partition's table; every other grouping, and each context
+before that point, keeps the original lookup. It is off in ordinary builds.
+Its [measurements](../development-progress.md#hash-partitioned-grouping-for-many-groups)
+on Linux x86-64 are whole queries. On an Apple M4 its tests pass and its CPU
+time and memory were measured, but not its wall time: the machine was shared
+and busy. The option stays off until that is measured.
 The experimental
 `group_index.{h,cc}` compiles only into its standalone test, never into the
 installed core archive. Its source and tests preserve the investigation;

@@ -213,8 +213,11 @@ A `GROUP BY` kept one table of groups in each context and merged them when the
 input ended. With many groups every context held most of them, so memory grew
 with the number of contexts, and the merge ran after all rows had arrived.
 
-A context that passes 131,072 groups now makes the grouping partitioned, or
-16,384 groups when each context has less than 64 MiB. Each context writes its
+A build with `-DQUIXOTE_EXPERIMENTAL_PARTITIONED_GROUPING=ON` partitions such
+a grouping. The option is off in ordinary builds, which behave as before, and
+every result below was measured with it on. With it, a context that passes
+131,072 groups makes the grouping partitioned, or 16,384 groups when each
+context has less than 64 MiB. Each context writes its
 groups to 16 to 128 partitions by hash, once, and sends later rows to those
 partitions in chunks. One context at a time groups a partition's queued chunks
 into that partition's table, which uses the Acero SwissTable lookup
@@ -313,9 +316,32 @@ Four ClickBench queries are slower, and that is accepted for this change:
   hold all the groups and each hands over its own, where the merge it
   replaces used every thread.
 
-Limitations: measured on Linux x86-64 only, on a busy host. Apple Silicon is
-not measured, which the [group lookup](design/group-index.md) decision
-requires before the SwissTable replaces the original lookup everywhere. The
+On an Apple M4 with 24 GB, 8 threads, the native tests pass with the option
+on, the partition tests in 20 repeated runs. With the default memory limit of
+that machine, about 4.8 GiB for a query, `GROUP BY l_partkey, l_suppkey` at
+SF 10 fails with the memory limit before this change and finishes with it.
+Under a 16 GiB limit, over three rounds, CPU time and peak memory were:
+
+| Query | CPU before | CPU after | Peak before | Peak after |
+| --- | ---: | ---: | ---: | ---: |
+| `GROUP BY l_partkey, l_suppkey` | 20.6–24.3 s | 6.6–7.1 s | 7.1 GiB | 0.8 GiB |
+| 6.0 M string keys, even | 19.2–20.4 s | 7.3–7.6 s | 5.3–5.7 GiB | 1.1 GiB |
+| `GROUP BY o_comment` | 8.8–9.9 s | 6.0–6.6 s | 3.4–3.5 GiB | 2.2 GiB |
+| `count(DISTINCT l_partkey), avg, sum` by `l_returnflag` | 26.2–29.5 s | 9.1–9.5 s | 6.5–7.1 GiB | 1.1 GiB |
+| 6.0 M integer keys, 85% of rows on one | 1.42–1.49 s | 1.28–1.32 s | 0.9 GiB | 0.5 GiB |
+
+The four queries that never make partitions used the same CPU time and memory
+before and after. Wall time was not measured there: other users' virtual
+machines held five to six of the ten cores and the load average ran from 9 to
+49, so the two builds' times differed more by the order they ran in than by
+the build. The queries with a spill directory and the 22 TPC-H queries were
+not run on that machine.
+
+Limitations: the option is off in ordinary builds until whole-query wall
+times are measured on Apple Silicon, which the
+[group lookup](design/group-index.md) decision requires before the
+SwissTable replaces the original lookup. The Linux measurements are from a
+busy host. The
 skewed integer key is 11% to 16% slower than before, at half the memory. The
 context switches are not attributed to call sites. A context takes a
 partition back for the rest of the query, also when the rows that filled it
