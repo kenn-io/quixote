@@ -568,6 +568,11 @@ def test_grouping_sets_rollup_cube_matches_duckdb():
         "FROM g GROUP BY ROLLUP (k1) "
         "QUALIFY rank() OVER (PARTITION BY grouping(k1) ORDER BY sum(v) DESC NULLS LAST) = 1 "
         "ORDER BY g1, k1 NULLS LAST",
+        # SELECT DISTINCT with equivalent GROUPING() spellings shares one output column
+        "SELECT DISTINCT k1, grouping(k1) AS g1 FROM g GROUP BY ROLLUP (k1) ORDER BY grouping(g.k1), k1 NULLS LAST",
+        "SELECT DISTINCT k1, grouping(k1) AS g1 FROM g GROUP BY ROLLUP (k1) ORDER BY grouping(), k1 NULLS LAST",
+        "SELECT DISTINCT upper(k1) AS u, grouping(u) AS gu FROM g GROUP BY ROLLUP (u) "
+        "ORDER BY grouping(upper(k1)), u NULLS LAST",
         # grouping() on plain GROUP BY (including ORDER BY grouping(...) and window PARTITION BY grouping(...))
         "SELECT k1, k2, count(*) AS n, grouping(k1, k2) AS g12 "
         "FROM g GROUP BY k1, k2 ORDER BY grouping(k1), k1 NULLS LAST, k2 NULLS LAST",
@@ -646,6 +651,7 @@ def test_grouping_sets_rollup_cube_matches_duckdb():
             "SELECT k1, k2, sum(v) FROM g GROUP BY GROUPING SETS ((k1), ())",
             "SELECT k1 AS x, grouping(x) FROM g GROUP BY k1",
             "SELECT grouping(x), k1 AS x FROM g GROUP BY k1",
+            "SELECT DISTINCT k1, k2, grouping(k1, k2) FROM g GROUP BY ROLLUP (k1, k2) ORDER BY grouping(k2, k1)",
         ]:
             with pytest.raises(ValueError):
                 session.sql(bad).collect()

@@ -1743,7 +1743,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   // 4. Grouping & HAVING stage
   GroupEnv genv;
   struct GroupingCallBinding {
-    ExprAst ast;
+    std::vector<ExprAst> asts;
     std::string physical;
     std::vector<size_t> key_indices;
   };
@@ -1889,7 +1889,9 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
             if (ast.filter) Fail(ast.pos, "GROUPING() does not support FILTER");
             if (ast.args.size() > 63) Fail(ast.pos, "GROUPING() supports at most 63 arguments");
             for (const auto& existing : grouping_calls) {
-              if (AstStructurallyEqual(existing.ast, ast)) return;
+              for (const auto& ex_ast : existing.asts) {
+                if (AstStructurallyEqual(ex_ast, ast)) return;
+              }
             }
             std::vector<size_t> key_indices;
             if (ast.args.empty()) {
@@ -1906,8 +1908,14 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
                 key_indices.push_back(*idx);
               }
             }
+            for (auto& existing : grouping_calls) {
+              if (existing.key_indices == key_indices) {
+                existing.asts.push_back(ast);
+                return;
+              }
+            }
             std::string gphys = st.FreshCol("__grp");
-            grouping_calls.push_back({ast, gphys, std::move(key_indices)});
+            grouping_calls.push_back({{ast}, gphys, std::move(key_indices)});
             post_cols.push_back({"", "", gphys, detail::FoldAscii(gphys), gphys, Type::Int64, false, true});
             return;
           }
@@ -2047,13 +2055,15 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
         if (fn == "grouping") {
           if (has_grouping_sets) {
             for (const auto& gc : grouping_calls) {
-              if (AstStructurallyEqual(gc.ast, ast)) {
-                ExprAst col;
-                col.kind = ExprKind::Column;
-                col.pos = ast.pos;
-                col.text = gc.physical;
-                col.physical = gc.physical;
-                return col;
+              for (const auto& gc_ast : gc.asts) {
+                if (AstStructurallyEqual(gc_ast, ast)) {
+                  ExprAst col;
+                  col.kind = ExprKind::Column;
+                  col.pos = ast.pos;
+                  col.text = gc.physical;
+                  col.physical = gc.physical;
+                  return col;
+                }
               }
             }
           } else {
