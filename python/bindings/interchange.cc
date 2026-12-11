@@ -9,9 +9,16 @@ namespace quixote::python {
 namespace {
 using detail::interop::Owned;
 using detail::interop::Release;
+// A destructor can run while its thread has a Python exception pending: the
+// interpreter drops objects as it unwinds, for example after Ctrl-C. A foreign
+// release callback must neither see that exception nor clear it.
+struct ReleaseScope {
+  nb::gil_scoped_acquire lock;
+  nb::error_scope pending;
+};
 struct PythonOwner {
   explicit PythonOwner(nb::handle owner) : object(owner.inc_ref().ptr()) {}
-  ~PythonOwner() { nb::gil_scoped_acquire lock; Py_DECREF(object); }
+  ~PythonOwner() { ReleaseScope scope; Py_DECREF(object); }
   PyObject* object;
 };
 // Only the root is replaced; its foreign release callback still sees the exact
@@ -19,7 +26,7 @@ struct PythonOwner {
 template <class T> struct ForeignOwner {
   T original{};
   std::shared_ptr<PythonOwner> producer;
-  ~ForeignOwner() { nb::gil_scoped_acquire lock; Release(&original); producer.reset(); }
+  ~ForeignOwner() { ReleaseScope scope; Release(&original); producer.reset(); }
   static void Free(T* value) noexcept {
     if (!value->release) return;
     value->release = nullptr;
@@ -106,7 +113,7 @@ struct PythonStream {
   std::shared_ptr<PythonOwner> producer;
   std::shared_ptr<CallbackError> error;
   ~PythonStream() {
-    nb::gil_scoped_acquire lock;
+    ReleaseScope scope;
     if (owns) Release(&original);
     producer.reset();
   }
