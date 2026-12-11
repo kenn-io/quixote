@@ -1758,10 +1758,10 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   }
 
   // 5. Decorrelate scalar and mark subqueries in SELECT items (and ORDER BY).
-  // Materialize window functions used inside IN probes before mark lowering binds them.
+  // Materialize window functions used inside IN / ANY / ALL probes before mark lowering binds them.
   auto materialize_probe_windows = [&](auto& self, ExprAst& ast, bool in_probe) -> void {
     if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) return;
-    if (ast.kind == ExprKind::InSubquery) {
+    if (ast.kind == ExprKind::InSubquery || ast.kind == ExprKind::QuantifiedSubquery) {
       if (!ast.args.empty()) self(self, ast.args[0], true);
       return;
     }

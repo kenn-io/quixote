@@ -368,6 +368,12 @@ def test_quantified_any_all_subqueries_match_duckdb():
         "FROM typed ORDER BY id",
         "SELECT id, rep >= ALL (SELECT rep FROM reps) AS s_ge, rep < SOME (SELECT rep FROM reps) AS s_lt "
         "FROM sales ORDER BY id",
+        # Window functions inside ANY/ALL probes in SELECT and ORDER BY.
+        "SELECT row_number() OVER (ORDER BY x) = ANY (SELECT 1) AS eq_any, "
+        "row_number() OVER (ORDER BY x) > ALL (SELECT 0) AS gt_all FROM (VALUES (1), (2)) t(x)",
+        "SELECT id FROM sales ORDER BY (row_number() OVER (ORDER BY id) = ANY (SELECT 1)) DESC, id",
+        "SELECT id, (row_number() OVER (ORDER BY id) * 25) <= ANY (SELECT r.quota FROM reps r WHERE r.team = s.team) AS r "
+        "FROM sales s ORDER BY id",
     ]
 
     with make_runtime(cpu_threads=2, io_threads=1) as rt, qe.Session(rt) as s, duckdb.connect() as db:
@@ -381,6 +387,11 @@ def test_quantified_any_all_subqueries_match_duckdb():
             want = db.sql(sql).to_arrow_table()
             assert got.to_pylist() == want.to_pylist(), f"mismatch on: {sql}"
 
+        # Window functions inside WHERE and GROUP BY ANY/ALL probes remain rejected.
+        with pytest.raises(ValueError, match="window function"):
+            s.sql("SELECT id FROM sales WHERE row_number() OVER (ORDER BY id) = ANY (SELECT 1)").collect()
+        with pytest.raises(ValueError, match="window function"):
+            s.sql("SELECT count(*) FROM sales GROUP BY row_number() OVER (ORDER BY id) > ALL (SELECT 0)").collect()
         # Non-subquery ANY/ALL raises NotImplementedError cleanly.
         with pytest.raises(NotImplementedError):
             s.sql("SELECT amount = ANY (1, 2) FROM sales").collect()
