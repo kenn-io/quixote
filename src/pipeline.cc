@@ -662,7 +662,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (spill_->phase != GroupSpill::Phase::Input) {
           scan_work.read_bytes = 0;
           if (active_) return InvokeResult::Waiting;
-          if (spill_->phase == GroupSpill::Phase::Flush && !radix_ && spill_->parallel_flush &&
+          if (spill_->phase == GroupSpill::Phase::Flush && radix_)
+            return RadixSpillStep(query, index, lock);
+          if (spill_->phase == GroupSpill::Phase::Flush && spill_->parallel_flush &&
               !spill_->oversized_keys.load(std::memory_order_relaxed))
             return FlushContext(query, index, lock);
           if (spill_->phase == GroupSpill::Phase::ParallelRead)
@@ -2055,7 +2057,109 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     std::lock_guard guard(state.ledger->mutex);
     const auto free = state.limit - state.used;
     const auto used = spill_->memory.size();
+    if (spill_->parallel_flush && !spill_->oversized_keys.load(std::memory_order_relaxed)) {
+      // The same room as GroupMemoryPressure leaves contexts that flush in
+      // parallel. No context holds a table of its own share here, so the
+      // limit for one context does not apply.
+      if (groups_.size() >= 8 && plan_->values.size() <= 4) return used >= (free / 4) * 3;
+      return used >= free / 2;
+    }
     return has_variable_groups_ ? used >= free / 3 : used >= free / 2;
+  }
+
+  // Writes a partitioned grouping to the spill partitions, one frame a call.
+  // First each worker's own groups and its staged rows, then each partition.
+  // Contexts claim the workers and the partitions between them, as at end of
+  // input, where the frames can be written in parallel; otherwise context
+  // zero takes them all in turn. No input invocation runs meanwhile.
+  //
+  // A partition gives up memory at every step: its queued partial batches go
+  // to disk as they are, then its table without its lookup, then its queued
+  // rows through a small table at a time.
+  InvokeResult RadixSpillStep(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
+    ProfileScope flush(output_->op, "GroupBy.Spill");
+    auto& spill = *spill_;
+    auto radix = radix_;
+    const bool parallel = spill.parallel_flush && !spill.oversized_keys.load(std::memory_order_relaxed);
+    if (!parallel && index != 0) return InvokeResult::Waiting;
+    if (!radix->spill_started) {
+      radix->spill_started = true;
+      // Input invocations have settled. Scan tails can still borrow selection
+      // indices and scan columns, but expression temporaries can be released.
+      for (auto& local : locals_) local.scratch = KernelScratch(resource_.get());
+    }
+    const size_t frame_bytes = parallel ? ParallelFlushFrameBytes() :
+        std::max<uint64_t>(1, std::min<uint64_t>(1 << 20, budget_->state()->limit / 64));
+    const size_t frame_rows = parallel ? std::max<size_t>(16384, frame_bytes / 32) : 16384;
+    auto write = [&](const Batch& batch) {
+      spill.Write(query, budget_, spill.partitions, batch, 0, resource_.get(), index);
+      return InvokeResult::Ready;
+    };
+    auto& claim = radix->FinalClaim(index);
+    auto& cursor = radix->SpillCursor(index);
+    if (!radix->AllEofWorkersFlushed()) {
+      if (claim == SIZE_MAX && (claim = radix->ClaimEofWorker()) == SIZE_MAX) return InvokeResult::Waiting;
+      const size_t w = claim;
+      lock.unlock();
+      if (auto& bitmap = spill.deferred_bitmaps[w]) {
+        if (cursor.offset < bitmap->SpillExtent())
+          return write(bitmap->EncodePartials(budget_, spill.frame_schema, cursor.offset, frame_rows, frame_bytes));
+        bitmap.reset();
+        cursor.offset = 0;
+      }
+      if (groups_[w].state) {
+        auto& state = *groups_[w].state;
+        if (cursor.offset < state.SpillExtent())
+          return write(state.EncodePartials(budget_, spill.frame_schema, cursor.offset, frame_rows, frame_bytes));
+        groups_[w].Reset();
+      }
+      radix->FinishWorkerFlush(w);
+      claim = SIZE_MAX;
+      cursor = {};
+      if (radix->MarkWorkerFlushedEof()) query.Wake();
+      return InvokeResult::Ready;
+    }
+    if (claim == SIZE_MAX && (claim = radix->ClaimFinalPartition()) == SIZE_MAX) return InvokeResult::Waiting;
+    const size_t p = claim;
+    lock.unlock();
+    if (cursor.stage == 0) {
+      if (auto batch = radix->PopSpillPartialBatch(p)) return write(*batch);
+      cursor.stage = 1;
+    }
+    while (true) {
+      if (cursor.stage == 1) {
+        radix->DropPartitionLookup(p);
+        auto& target = radix->targets()[p];
+        if (target.state && cursor.offset < target.state->SpillExtent())
+          return write(target.state->EncodePartials(budget_, spill.frame_schema, cursor.offset, frame_rows, frame_bytes));
+        target.Reset();
+        cursor.offset = 0;
+        cursor.stage = 2;
+      }
+      if (!radix->DrainSpillSlice(p, std::min<size_t>(frame_rows, 65536))) break;
+      cursor.stage = 1;
+    }
+    claim = SIZE_MAX;
+    cursor = {};
+    lock.lock();
+    if (radix->MarkFinalPartitionDone()) {
+      radix_.reset();
+      radix_active_.store(false, std::memory_order_release);
+      for (size_t i = 0; i < groups_.size(); ++i) {
+        auto& g = groups_[i];
+        g.Reset();
+        if (!eof_) {
+          spill.PrepareFloatingRows(*plan_, budget_);
+          g.Init(&spill.context_memory[i], spill.float_rows ? *spill.float_rows : *plan_);
+        }
+      }
+      spill.source = 0;
+      spill.position = 0;
+      if (eof_) spill.Push(spill.partitions, 1);
+      spill.phase = eof_ ? GroupSpill::Phase::Read : GroupSpill::Phase::Input;
+      query.Wake();
+    }
+    return InvokeResult::Ready;
   }
 
   size_t SpillPublishRows(size_t publishers) const {
@@ -2186,6 +2290,24 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return InvokeResult::Ready;
   }
 
+  // The size of one frame of partials where every context writes frames at
+  // once: large, since each frame is a round trip to an I/O thread, within
+  // what the contexts can hold together.
+  size_t ParallelFlushFrameBytes() const {
+    const auto& st = *budget_->state();
+    uint64_t free_bytes = 0;
+    {
+      std::lock_guard guard(st.ledger->mutex);
+      free_bytes = st.limit > st.used ? st.limit - st.used : 0;
+    }
+    const auto per_context = st.limit / groups_.size();
+    const uint64_t target = per_context >= (128u << 20)
+        ? std::min<uint64_t>(16 << 20, per_context / 16)
+        : std::min<uint64_t>(8 << 20, per_context / 64);
+    const uint64_t free_cap = std::max<uint64_t>(64 << 10, free_bytes / groups_.size() / 8);
+    return static_cast<size_t>(std::min(target, free_cap));
+  }
+
   InvokeResult FlushContext(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
     ProfileScope phase(output_->op, "GroupBy.Spill");
     auto& spill = *spill_;
@@ -2196,18 +2318,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     auto& state = bitmap ? *bitmap : *group.state;
     if (position == 0) locals_[index].scratch = KernelScratch(resource_.get());
     if (position < state.SpillExtent()) {
-      const auto& st = *budget_->state();
-      uint64_t free_bytes = 0;
-      {
-        std::lock_guard guard(st.ledger->mutex);
-        free_bytes = st.limit > st.used ? st.limit - st.used : 0;
-      }
-      const auto per_context = st.limit / groups_.size();
-      const uint64_t target = per_context >= (128u << 20)
-          ? std::min<uint64_t>(16 << 20, per_context / 16)
-          : std::min<uint64_t>(8 << 20, per_context / 64);
-      const uint64_t free_cap = std::max<uint64_t>(64 << 10, free_bytes / groups_.size() / 8);
-      const size_t bytes = static_cast<size_t>(std::min(target, free_cap));
+      const size_t bytes = ParallelFlushFrameBytes();
       lock.unlock();
       auto batch = state.EncodePartials(budget_, spill.frame_schema, position, std::max<size_t>(16384, bytes / 32), bytes);
       spill.Write(query, budget_, spill.partitions, batch, 0, resource_.get(), index);
@@ -2359,89 +2470,6 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     const auto frame_bytes = std::max<uint64_t>(1, std::min<uint64_t>(1 << 20, budget_->state()->limit / 64));
     if (spill.phase == Phase::Flush) {
       ProfileScope flush(output_->op, "GroupBy.Spill");
-      if (radix_) {
-        auto& radix = *radix_;
-        if (!radix.spill_workers_done) {
-          if (radix.spill_worker == 0 && radix.spill_offset == 0) {
-            for (auto& local : locals_) local.scratch = KernelScratch(resource_.get());
-          }
-          while (radix.spill_worker < groups_.size()) {
-            const size_t w = radix.spill_worker;
-            if (auto& bitmap = spill.deferred_bitmaps[w]) {
-              if (radix.spill_offset < bitmap->SpillExtent()) {
-                auto batch = bitmap->EncodePartials(budget_, spill.frame_schema, radix.spill_offset, 16384, frame_bytes);
-                spill.Write(query, budget_, spill.partitions, batch, 0, resource_.get());
-                return InvokeResult::Ready;
-              }
-              bitmap.reset();
-              radix.spill_offset = 0;
-            }
-            if (groups_[w].state) {
-              auto& state = *groups_[w].state;
-              if (radix.spill_offset < state.SpillExtent()) {
-                auto batch = state.EncodePartials(budget_, spill.frame_schema, radix.spill_offset, 16384, frame_bytes);
-                spill.Write(query, budget_, spill.partitions, batch, 0, resource_.get());
-                return InvokeResult::Ready;
-              }
-              groups_[w].Reset();
-              radix.MarkWorkerLocalFlushed(w);
-            }
-            radix.FinishWorkerFlush(w);
-            ++radix.spill_worker;
-            radix.spill_offset = 0;
-          }
-          radix.spill_workers_done = true;
-        }
-        while (radix.spill_part < radix.num_partitions()) {
-          const size_t p = radix.spill_part;
-          if (radix.spill_stage == 0) {
-            if (auto batch = radix.PopSpillPartialBatch(p)) {
-              spill.Write(query, budget_, spill.partitions, *batch, 0, resource_.get());
-              return InvokeResult::Ready;
-            }
-            radix.spill_stage = 1;
-            radix.spill_offset = 0;
-          }
-          if (radix.spill_stage == 1) {
-            radix.DropPartitionLookup(p);
-            auto& target = radix.targets()[p];
-            if (target.state && radix.spill_offset < target.state->SpillExtent()) {
-              auto batch = target.state->EncodePartials(budget_, spill.frame_schema, radix.spill_offset, 16384, frame_bytes);
-              spill.Write(query, budget_, spill.partitions, batch, 0, resource_.get());
-              return InvokeResult::Ready;
-            }
-            target.Reset();
-            radix.spill_offset = 0;
-            radix.spill_stage = 2;
-          }
-          if (radix.DrainSpillSlice(p, 16384)) {
-            radix.spill_stage = 1;
-            radix.spill_offset = 0;
-            continue;
-          }
-          ++radix.spill_part;
-          radix.spill_stage = 0;
-          radix.spill_offset = 0;
-        }
-        radix_.reset();
-        radix_active_.store(false, std::memory_order_release);
-        for (size_t i = 0; i < groups_.size(); ++i) {
-          auto& g = groups_[i];
-          g.Reset();
-          if (!eof_) {
-            spill.PrepareFloatingRows(plan, budget_);
-            g.Init(&spill.context_memory[i], spill.float_rows ? *spill.float_rows : plan);
-          }
-        }
-        spill.source = 0;
-        position = 0;
-        if (!eof_) {
-          spill.phase = Phase::Input;
-          return InvokeResult::Ready;
-        }
-        spill.Push(spill.partitions, 1);
-        spill.phase = Phase::Read;
-      } else {
       if (spill.source == 0 && position == 0) {
         // Input invocations have settled. Scan tails can still borrow selection
         // indices and scan columns, but expression temporaries can be released.
@@ -2477,7 +2505,6 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       spill.Push(spill.partitions, 1);
       spill.phase = Phase::Read;
-      }
     }
 
     auto& group = groups_[spill.replays.empty() ? 0 : spill.publish_replay];

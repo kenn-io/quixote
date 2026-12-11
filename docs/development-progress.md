@@ -260,6 +260,30 @@ measured before it. Five alternating rounds of three of them, under load
 averages of 55 to 82, showed no difference outside the spread between rounds
 (390–673 ms before and 401–498 ms after for the skewed string key).
 
+With a spill directory, a partitioned grouping that comes under memory
+pressure writes its partitions to disk and goes on as a spilled grouping. It
+uses the pressure rule of the ordinary path, and the contexts share the
+workers and the partitions between them where that path writes frames in
+parallel. Same builds and host, 16 threads, a spill directory and a memory
+limit for the query, best of two or three runs, range over two or three
+alternating rounds:
+
+| Query | Limit | Before | After |
+| --- | ---: | ---: | ---: |
+| `GROUP BY l_partkey, l_suppkey` | 8 GiB | 4,389–4,416 ms, spills 4.1 GiB | 707–719 ms, no spill |
+| | 2 GiB | 9,895–10,139 ms, spills 4.6 GiB | 680–701 ms, no spill |
+| | 1 GiB | 27–33 s, spills 4.6 GiB | 27–34 s, spills 4.5 GiB |
+| `GROUP BY o_comment` | 8 GiB | 1,086–1,187 ms, no spill | 728–939 ms, no spill |
+| | 4 GiB | 1,140–1,300 ms, spills 0.9 GiB | 1,293–1,331 ms, the same |
+| | 2 GiB | 1,231–1,366 ms, spills 0.9 GiB | 1,558–1,626 ms, the same |
+| `GROUP BY o_custkey, o_orderdate, o_comment` | 8 GiB | 1,333–1,373 ms, no spill | 825–851 ms, no spill |
+| | 4 GiB | 1,319–1,354 ms, spills 1.1 GiB | 1,547–1,634 ms, the same |
+| | 2 GiB | 1,680–1,713 ms, spills 1.1 GiB | 1,921–2,066 ms, the same |
+
+A grouping that fits where it did not before is several times faster. A
+grouping with string keys that has to spill either way is 13% to 24% slower:
+it makes the partitions and then gives them up.
+
 Voluntary context switches rose in most partitioned queries: from 800–900 to
 2,500–4,100 a run for `GROUP BY o_custkey`, from 3,600–4,100 to 5,700–8,300
 for `o_comment`, and from 1,900–2,100 to 8,000–13,200 for the skewed integer

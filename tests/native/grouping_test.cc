@@ -1890,10 +1890,10 @@ void PartitionedWideDecimalAndFloatKeys() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
-// Spillable handoff: 2 contexts, 100,000 distinct string+int keys under a 40 MiB budget
-// with spill directory configured. Must activate radix grouping and then degrade cleanly
-// to disk spill inside one streaming run, matching the 1-context reference.
-void PartitionedGroupsHandedToSpill() {
+// Spillable handoff: 2 contexts, 100,000 distinct string+int keys under a 40 or 52 MiB
+// budget with spill directory configured. Must activate radix grouping and then degrade
+// cleanly to disk spill inside one streaming run, matching the 1-context reference.
+void PartitionedGroupsHandedToSpill(bool text_aggregate) {
   using namespace quixote::detail;
   const auto spill_dir = MakeTestDirectory("quixote-radix-group-spill");
   const Schema schema{{{"k", Type::Int64, false, {}}, {"s", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}}}, {}};
@@ -1921,26 +1921,35 @@ void PartitionedGroupsHandedToSpill() {
   auto table = Table::FromBatches(schema, std::move(batches));
   auto runtime = MakeTestRuntime({4, 1, 128 << 20, spill_dir});
   Session session(runtime, 96 << 20);
-  auto make_q = [&] {
-    return session.FromTable(table).GroupBy({Col("k"), Col("s")}, {Col("v").Sum().Alias("sv"), CountRows().Alias("c")});
-  };
-  const auto ref = SortedTextRows(make_q().Collect({.memory_limit = 96 << 20, .max_contexts = 1}));
-  std::vector<std::vector<std::string>> spilled;
-  std::optional<QueryProfile> prof;
-  {
-    auto stream = make_q().Stream({.memory_limit = 40 << 20, .max_contexts = 2, .profile = true});
-    while (auto batch = stream.Next()) {
-      auto rows = SortedTextRows(Table::FromBatches(stream.schema(), {*batch}));
-      spilled.insert(spilled.end(), std::make_move_iterator(rows.begin()), std::make_move_iterator(rows.end()));
+  // Where every context can write frames at once, the contexts share the
+  // workers and partitions between them. A string aggregate rules that out,
+  // and context zero writes them all.
+  auto run = [&](size_t contexts, uint64_t limit, bool text_aggregate) {
+    auto make_q = [&] {
+      std::vector<Expr> aggregates{Col("v").Sum().Alias("sv"), CountRows().Alias("c")};
+      if (text_aggregate) aggregates.push_back(Col("s").Min().Alias("m"));
+      return session.FromTable(table).GroupBy({Col("k"), Col("s")}, aggregates);
+    };
+    const auto ref = SortedTextRows(make_q().Collect({.memory_limit = 96 << 20, .max_contexts = 1}));
+    std::vector<std::vector<std::string>> spilled;
+    std::optional<QueryProfile> prof;
+    {
+      auto stream = make_q().Stream({.memory_limit = limit, .max_contexts = contexts, .profile = true});
+      while (auto batch = stream.Next()) {
+        auto rows = SortedTextRows(Table::FromBatches(stream.schema(), {*batch}));
+        spilled.insert(spilled.end(), std::make_move_iterator(rows.begin()), std::make_move_iterator(rows.end()));
+      }
+      prof = stream.profile();
     }
-    prof = stream.profile();
-  }
-  std::sort(spilled.begin(), spilled.end());
-  CHECK(!kPartitionedGrouping || HasSpan(prof, "GroupBy.RadixBuild"));
-  CHECK(prof && prof->total_spilled_bytes > 0);
-  CHECK(spilled.size() == kDistinct);
-  CHECK(spilled == ref);
-  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+    std::sort(spilled.begin(), spilled.end());
+    CHECK(!kPartitionedGrouping || HasSpan(prof, "GroupBy.RadixBuild"));
+    CHECK(prof && prof->total_spilled_bytes > 0);
+    CHECK(spilled.size() == kDistinct);
+    CHECK(spilled == ref);
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  };
+  if (text_aggregate) run(2, 52 << 20, true);
+  else run(2, 40 << 20, false);
   CHECK(std::filesystem::is_empty(spill_dir));
   std::filesystem::remove_all(spill_dir);
 }
@@ -1974,7 +1983,11 @@ int main(int argc, char** argv) {
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-spill") {
-      PartitionedGroupsHandedToSpill();
+      PartitionedGroupsHandedToSpill(false);
+      return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "partition-spill-serial") {
+      PartitionedGroupsHandedToSpill(true);
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "merge") {

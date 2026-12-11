@@ -124,7 +124,6 @@ class RadixGroupState {
       const BoundPlan& plan, size_t contexts, uint64_t headroom_bytes);
 
   bool WorkerLocalFlushed(size_t worker) const { return workers_[worker].local_flushed; }
-  void MarkWorkerLocalFlushed(size_t worker) { workers_[worker].local_flushed = true; }
 
   // Encodes a context's own GroupState into partition partial batches and
   // resets it: the groups it held when the partitions were made, and at end
@@ -170,8 +169,9 @@ class RadixGroupState {
   // finds none releases the partition's SwissTable lookup storage.
   bool DrainPartitionFinal(size_t p, size_t max_rows = SIZE_MAX);
 
-  // The worker or partition a context took at end of input and has not
-  // finished, or SIZE_MAX. Only that context reads or writes its value.
+  // The worker or partition a context took at end of input, or to write to
+  // disk, and has not finished; or SIZE_MAX. Only that context reads or
+  // writes its value.
   size_t& FinalClaim(size_t context) { return workers_[context].final_claim; }
 
   // Spill-flush helpers (called with no active workers, monotonically freeing memory).
@@ -193,19 +193,16 @@ class RadixGroupState {
   bool AllEofWorkersFlushed() const {
     return eof_workers_flushed_.load(std::memory_order_acquire) == workers_.size();
   }
-  void ResetFinalCounters() {
-    next_eof_worker_.store(0, std::memory_order_relaxed);
-    eof_workers_flushed_.store(0, std::memory_order_relaxed);
-    next_final_part_.store(0, std::memory_order_relaxed);
-    final_parts_done_.store(0, std::memory_order_relaxed);
-  }
 
-  // Spill flush cursor owned by context 0 during GroupSpill::Phase::Flush.
-  size_t spill_worker = 0;
-  size_t spill_part = 0;
-  size_t spill_stage = 0;
-  size_t spill_offset = 0;
-  bool spill_workers_done = false;
+  // Where a context is in the worker or partition it writes to disk, while
+  // the pipeline spills this grouping. Only that context reads or writes it.
+  struct SpillPosition {
+    size_t stage = 0;
+    size_t offset = 0;
+  };
+  SpillPosition& SpillCursor(size_t context) { return workers_[context].spill_cursor; }
+  // Set under the pipeline's lock by the first context that starts to spill.
+  bool spill_started = false;
 
  private:
   struct TileStr {
@@ -256,6 +253,7 @@ class RadixGroupState {
     GroupState::Buckets flush_buckets;
     size_t flush_pos = 0;
     size_t final_claim = SIZE_MAX;
+    SpillPosition spill_cursor;
     size_t batches_seen = 0;
     size_t next_hot_probe = 0;
     size_t hot_probe_interval = 16;
