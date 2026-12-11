@@ -266,8 +266,8 @@ def test_execute_query_rejects_from_arrow_golden_mutation_and_discarded_scan(tmp
 
 
 def test_run_eval_no_warmup_skips_extra_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    pa = pytest.importorskip("pyarrow")
-    pq = pytest.importorskip("pyarrow.parquet")
+    pa, _, _, _, _ = _require_eval()
+    import pyarrow.parquet as pq
     import benchmarks.tpch.eval as tpch_eval
     from benchmarks.tpch.simd_audit import SimdAuditReport
 
