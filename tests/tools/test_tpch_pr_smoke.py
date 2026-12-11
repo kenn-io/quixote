@@ -561,6 +561,45 @@ def test_eligibility_settle_cooldown_attempt_backoff_fork_and_draft() -> None:
     assert (ok, reason) == (True, "eligible")
 
 
+def test_comment_says_faster_or_slower_in_words() -> None:
+    def compare(base: dict[str, float], head: dict[str, float]) -> pr_smoke.SmokeResult:
+        return pr_smoke.compare_round_reports(
+            [_eval_report(base), _eval_report(base)], [_eval_report(head), _eval_report(head)],
+            base_sha="b" * 40, head_sha="a" * 40, host="linux-x86_64", threads=16, pinned=True, expected_queries=None,
+        )
+
+    # One query regresses in a run whose total is much faster. The verdict stays "slower" for the
+    # poller, but the comment must not put that word in front of the faster total.
+    mixed = compare({"Q01": 4000.0, "Q02": 500.0}, {"Q01": 3000.0, "Q02": 620.0})
+    assert mixed.status == "slower" and mixed.total_status == "faster" and mixed.regressed_queries == ["Q02"]
+    md = pr_smoke.render_comment(mixed)
+    assert "### TPC-H smoke (SF 100, 16t): 1 query slower (total 19.6% faster)\n" in md
+    assert "- **Total median:** 4.50 s -> 3.62 s (**880 ms / 19.6% faster**)" in md
+    assert "- **Peak working memory:** 512 MiB -> 512 MiB (no change)" in md
+    assert "- **Queries flagged slower:** Q02" in md
+    assert "| Q02 | 0.50 s | 0.62 s | 24.0% slower (120 ms) |" in md
+    assert "| Q01 | 4.00 s | 3.00 s | 25.0% faster (1.00 s) |" in md
+
+    # The total itself is slower.
+    slower = compare({"Q01": 1000.0, "Q02": 500.0}, {"Q01": 1000.0, "Q02": 615.0})
+    assert slower.total_status == "slower"
+    assert "### TPC-H smoke (SF 100, 16t): slower (total 7.7% slower)\n" in pr_smoke.render_comment(slower)
+
+    # A total that moved by less than its threshold is no verdict.
+    flat = compare({"Q01": 1000.0, "Q02": 500.0}, {"Q01": 1000.0, "Q02": 530.0})
+    assert flat.status == "no_regression" and flat.total_status is None
+    assert "### TPC-H smoke (SF 100, 16t): no regression (total 2.0% slower)\n" in pr_smoke.render_comment(flat)
+
+    # With ClickBench beside TPC-H, each total is named.
+    faster = compare({"Q01": 1000.0, "Q02": 500.0}, {"Q01": 900.0, "Q02": 470.0})
+    both = pr_smoke._combine_suite_results(faster, mixed)
+    assert both.status == "slower"
+    assert (
+        "### PR smoke (TPC-H SF 100 + ClickBench, 16t): 1 query slower "
+        "(TPC-H total 8.7% faster, ClickBench total 19.6% faster)\n"
+    ) in pr_smoke.render_comment(both)
+
+
 def test_compare_round_reports_paired_consistency_and_validation() -> None:
     # 2 paired rounds: Q02 has a single-round spike in round 1 (not slower in round 0) -> no false regression.
     base_2 = [_eval_report({"Q01": 1000.0, "Q02": 500.0}), _eval_report({"Q01": 1000.0, "Q02": 500.0})]
@@ -840,7 +879,7 @@ def test_run_paired_comparison_with_clickbench_reuses_build_combines_verdict_and
     assert res.clickbench.regressed_queries == ["Q32"]
     assert res.clickbench.max_spilled_bytes == 2 * 1024 * 1024
     md = pr_smoke.render_comment(res)
-    assert "### PR smoke (TPC-H SF 100 + ClickBench, 16t): slower" in md
+    assert "### PR smoke (TPC-H SF 100 + ClickBench, 16t): slower (TPC-H total no change, ClickBench total 22.7% slower)" in md
     assert "#### TPC-H (SF 100, 2 interleaved rounds)" in md
     assert "#### ClickBench (partitioned-100, 2 interleaved rounds)" in md
     assert "2 MiB spill" in md

@@ -600,6 +600,9 @@ class SmokeResult:
     head_total_ms: float | None = None
     total_delta_ms: float | None = None
     total_delta_pct: float | None = None
+    # Whether the total alone moved past its threshold in enough rounds: "slower", "faster" or None.
+    # `status` is also "slower" when single queries regressed and the total did not.
+    total_status: str | None = None
     base_peak_bytes: int | None = None
     head_peak_bytes: int | None = None
     base_round_totals_ms: list[float] = field(default_factory=list)
@@ -840,11 +843,17 @@ def compare_round_reports(
     total_slower_rounds = sum(1 for b_tot, h_tot in zip(base_round_totals, head_round_totals) if h_tot > b_tot)
     total_faster_rounds = sum(1 for b_tot, h_tot in zip(base_round_totals, head_round_totals) if h_tot < b_tot)
 
+    total_status = None
+    if total_delta_pct > total_regression_pct and total_slower_rounds >= min_slower_rounds:
+        total_status = "slower"
+    elif total_delta_pct < faster_pct and total_faster_rounds >= min_slower_rounds:
+        total_status = "faster"
+
     if max_other is not None and max_other > max_other_cpus:
         status = "inconclusive"
-    elif (total_delta_pct > total_regression_pct and total_slower_rounds >= min_slower_rounds) or regressed:
+    elif total_status == "slower" or regressed:
         status = "slower"
-    elif total_delta_pct < faster_pct and total_faster_rounds >= min_slower_rounds:
+    elif total_status == "faster":
         status = "faster"
     else:
         status = "no_regression"
@@ -864,6 +873,7 @@ def compare_round_reports(
         head_total_ms=round(head_total, 3),
         total_delta_ms=round(total_delta_ms, 3),
         total_delta_pct=round(total_delta_pct, 2),
+        total_status=total_status,
         base_peak_bytes=base_peak,
         head_peak_bytes=head_peak,
         base_round_totals_ms=base_round_totals,
@@ -920,18 +930,54 @@ def _fmt_sec(ms: float) -> str:
     return f"{ms / 1000.0:.2f} s"
 
 
-def _fmt_delta_ms(ms: float) -> str:
-    sign = "+" if ms >= 0 else "-"
+def _fmt_abs_ms(ms: float) -> str:
     abs_ms = abs(ms)
     if abs_ms >= 1000.0:
-        return f"{sign}{abs_ms / 1000.0:.2f} s"
-    return f"{sign}{abs_ms:.0f} ms"
+        return f"{abs_ms / 1000.0:.2f} s"
+    return f"{abs_ms:.0f} ms"
 
 
-def _fmt_pct(pct: float) -> str:
+def _fmt_change(pct: float, *, more: str = "slower", less: str = "faster") -> str:
+    """A head-against-base percentage in words, so that no reader has to know what the sign means."""
     if abs(pct) < 0.05:
-        pct = 0.0
-    return f"{pct:+.1f}%"
+        return "no change"
+    return f"{abs(pct):.1f}% {more if pct > 0 else less}"
+
+
+def _total_is_slower(suite: SmokeResult) -> bool:
+    if suite.total_status is not None:
+        return suite.total_status == "slower"
+    return suite.status == "slower" and not suite.regressed_queries
+
+
+def _fmt_query_change(q: QueryComparison) -> str:
+    change = _fmt_change(q.delta_pct)
+    return change if change == "no change" else f"{change} ({_fmt_abs_ms(q.delta_ms)})"
+
+
+def _fmt_headline(result: SmokeResult) -> str:
+    """The verdict and the totals of a finished comparison, for the comment's first line.
+
+    One regressed query makes `status` "slower" even when the totals are faster. The headline
+    says which of the two it is, and gives each total as "faster" or "slower" in words.
+    """
+    cb = result.clickbench
+    suites = [("TPC-H", result)] + ([("ClickBench", cb)] if cb is not None else [])
+    measured = [(name, s) for name, s in suites if s.total_delta_pct is not None]
+    flagged = sum(len(s.regressed_queries) for _, s in measured)
+    if any(_total_is_slower(s) for _, s in measured):
+        verdict = "slower"
+    elif flagged:
+        verdict = f"{flagged} quer{'y' if flagged == 1 else 'ies'} slower"
+    elif result.status == "faster":
+        verdict = "faster"
+    else:
+        verdict = "no regression"
+    if cb is None:
+        totals = [f"total {_fmt_change(s.total_delta_pct)}" for _, s in measured]
+    else:
+        totals = [f"{name} total {_fmt_change(s.total_delta_pct)}" for name, s in measured]
+    return f"{verdict} ({', '.join(totals)})" if totals else verdict
 
 
 def _fmt_mib(num_bytes: int) -> str:
@@ -985,9 +1031,11 @@ def _render_suite_metrics(
 
     if suite.base_total_ms is not None and suite.head_total_ms is not None:
         assert suite.total_delta_ms is not None and suite.total_delta_pct is not None
+        change = _fmt_change(suite.total_delta_pct)
+        if change != "no change":
+            change = f"{_fmt_abs_ms(suite.total_delta_ms)} / {change}"
         lines.append(
-            f"- **Total median:** {_fmt_sec(suite.base_total_ms)} -> {_fmt_sec(suite.head_total_ms)} "
-            f"(**{_fmt_delta_ms(suite.total_delta_ms)} / {_fmt_pct(suite.total_delta_pct)}**)"
+            f"- **Total median:** {_fmt_sec(suite.base_total_ms)} -> {_fmt_sec(suite.head_total_ms)} (**{change}**)"
         )
     if suite.base_round_totals_ms and suite.head_round_totals_ms:
         base_r = ", ".join(_fmt_sec(x) for x in suite.base_round_totals_ms)
@@ -1001,7 +1049,7 @@ def _render_suite_metrics(
         )
         lines.append(
             f"- **Peak working memory:** {_fmt_mib(suite.base_peak_bytes)} -> "
-            f"{_fmt_mib(suite.head_peak_bytes)} ({_fmt_pct(mem_pct)})"
+            f"{_fmt_mib(suite.head_peak_bytes)} ({_fmt_change(mem_pct, more='more', less='less')})"
         )
     if is_clickbench:
         spill_text = f"{_fmt_mib(suite.max_spilled_bytes)} spill" if suite.max_spilled_bytes > 0 else "0 spill"
@@ -1012,7 +1060,7 @@ def _render_suite_metrics(
             f"SIMD audit {'pass' if suite.simd_ok else 'fail'}, {suite.max_spilled_bytes} spill"
         )
     if suite.regressed_queries:
-        lines.append(f"- **Regressed queries:** {', '.join(suite.regressed_queries)}")
+        lines.append(f"- **Queries flagged slower:** {', '.join(suite.regressed_queries)}")
 
     movers = [
         q for q in suite.queries if abs(q.delta_pct) >= mover_pct and abs(q.delta_ms) >= mover_ms
@@ -1023,13 +1071,12 @@ def _render_suite_metrics(
             "",
             f"{heading_level} Queries moving >= {mover_pct:g}% (and >= {mover_ms:g} ms)",
             "",
-            "| Query | Base | Head | Delta |",
+            "| Query | Base | Head | Change |",
             "| --- | ---: | ---: | ---: |",
         ])
         for q in movers:
             lines.append(
-                f"| {q.query} | {_fmt_sec(q.base_ms)} | {_fmt_sec(q.head_ms)} | "
-                f"{_fmt_pct(q.delta_pct)} ({_fmt_delta_ms(q.delta_ms)}) |"
+                f"| {q.query} | {_fmt_sec(q.base_ms)} | {_fmt_sec(q.head_ms)} | {_fmt_query_change(q)} |"
             )
 
     if suite.queries:
@@ -1038,13 +1085,13 @@ def _render_suite_metrics(
             "",
             f"<details><summary>All {len(suite.queries)} {label_prefix}queries</summary>",
             "",
-            "| Query | Base | Head | Delta | Peak mem |",
+            "| Query | Base | Head | Change | Peak mem |",
             "| --- | ---: | ---: | ---: | ---: |",
         ])
         for q in suite.queries:
             lines.append(
                 f"| {q.query} | {_fmt_sec(q.base_ms)} | {_fmt_sec(q.head_ms)} | "
-                f"{_fmt_pct(q.delta_pct)} ({_fmt_delta_ms(q.delta_ms)}) | {_fmt_mib(q.head_peak_bytes)} |"
+                f"{_fmt_query_change(q)} | {_fmt_mib(q.head_peak_bytes)} |"
             )
         lines.append("")
         lines.append("</details>")
@@ -1078,14 +1125,13 @@ def render_comment(
     else:
         rev_text = f"`{result.head_sha[:8]}` vs `{result.base_sha[:8]}`"
 
+    # A run that compared nothing, or that the host made unusable, keeps its plain label.
+    headline = label if result.status in ("failed", "busy", "inconclusive") else _fmt_headline(result)
     cb = result.clickbench
     if cb is None:
-        headline_suffix = ""
-        if result.total_delta_pct is not None and result.status not in ("failed", "busy"):
-            headline_suffix = f" ({_fmt_pct(result.total_delta_pct)})"
         lines = [
             COMMENT_MARKER,
-            f"### TPC-H smoke (SF {result.scale}, {result.threads}t): {label}{headline_suffix}",
+            f"### TPC-H smoke (SF {result.scale}, {result.threads}t): {headline}",
             "",
             f"{rev_text} on `{result.host}` "
             f"({pin_text}, {result.rounds} interleaved round{'s' if result.rounds != 1 else ''}{bg_text})",
@@ -1104,17 +1150,19 @@ def render_comment(
         return "\n".join(lines) + "\n"
 
     # Combined TPC-H + ClickBench comment.
-    summary_parts: list[str] = []
-    if result.total_delta_pct is not None:
-        summary_parts.append(f"TPC-H {_fmt_pct(result.total_delta_pct)}")
-    if cb.total_delta_pct is not None:
-        summary_parts.append(f"ClickBench {_fmt_pct(cb.total_delta_pct)}")
-    elif cb.status in ("failed", "inconclusive"):
-        summary_parts.append(f"ClickBench {verdict_labels.get(cb.status, cb.status)}")
-    headline_suffix = f" ({', '.join(summary_parts)})" if summary_parts else ""
+    if headline == label:
+        summary_parts: list[str] = []
+        if result.total_delta_pct is not None:
+            summary_parts.append(f"TPC-H total {_fmt_change(result.total_delta_pct)}")
+        if cb.total_delta_pct is not None:
+            summary_parts.append(f"ClickBench total {_fmt_change(cb.total_delta_pct)}")
+        elif cb.status in ("failed", "inconclusive"):
+            summary_parts.append(f"ClickBench {verdict_labels.get(cb.status, cb.status)}")
+        if summary_parts:
+            headline = f"{label} ({', '.join(summary_parts)})"
     lines = [
         COMMENT_MARKER,
-        f"### PR smoke (TPC-H SF {result.scale} + ClickBench, {result.threads}t): {label}{headline_suffix}",
+        f"### PR smoke (TPC-H SF {result.scale} + ClickBench, {result.threads}t): {headline}",
         "",
         f"{rev_text} on `{result.host}` ({pin_text}{bg_text})",
         "",
