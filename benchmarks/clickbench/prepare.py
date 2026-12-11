@@ -137,7 +137,12 @@ def _download_raw_partitioned(raw_dir: Path, workers: int) -> list[Path]:
         if dst.exists() and dst.stat().st_size > 0:
             return dst
         tmp = dst.with_suffix(".parquet.tmp")
-        urllib.request.urlretrieve(PARTITIONED_URL.format(i=i), tmp)
+        req = urllib.request.Request(
+            PARTITIONED_URL.format(i=i),
+            headers={"User-Agent": "quixote-clickbench/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=120) as resp, tmp.open("wb") as out:
+            shutil.copyfileobj(resp, out)
         tmp.replace(dst)
         return dst
 
