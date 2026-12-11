@@ -95,11 +95,23 @@ def test_offsets_above_int32(binary):
     with qe.Runtime() as rt, qe.Session(rt) as session:
         array = values([0, end - 1, end])
         cast = qe.col("v").cast(target)
+        try_cast = qe.col("v").try_cast(target)
         q = session.from_arrow(pa.record_batch({"v": array.slice(1)}))
         assert pa.table(q.select(cast).collect())[0].to_pylist() == [tail]
+        assert pa.table(q.select(try_cast).collect())[0].to_pylist() == [tail]
         q = session.from_arrow(pa.record_batch({"v": array, "take": [False, True]}))
         with pytest.raises((ValueError, qe.ResourceLimitError), match="32-bit"):
             q.select(cast).collect()
+        # try_cast nulls the oversized value while preserving its neighbor.
+        assert pa.table(q.select(try_cast).collect())[0].to_pylist() == [None, tail]
+        # Null markers and neighbors stay aligned when try_cast nulls a value in a sliced input.
+        sliced = pa.Array.from_buffers(dtype, 6, [
+            pa.py_buffer(bytes([0b011011])),
+            pa.py_buffer(struct.pack("=7q", 0, 0, 0, 0, end - 1, end, end)),
+            pa.py_buffer(memory),
+        ]).slice(1)
+        q_sliced = session.from_arrow(pa.record_batch({"v": sliced}))
+        assert pa.table(q_sliced.select(try_cast).collect())[0].to_pylist() == [empty, None, None, tail, None]
         out = q.select(qe.if_else(qe.col("take"), cast, empty).alias("chosen"),
                        qe.coalesce(ok, cast).alias("fallback")).collect()
         assert pa.table(out).to_pydict() == {"chosen": [empty, tail], "fallback": [ok, ok]}
@@ -114,6 +126,9 @@ def test_offsets_above_int32(binary):
         assert pa.table(q.select(qe.if_else(False, cast, ok)).collect())[0].to_pylist() == [ok, ok]
         with pytest.raises(qe.ResourceLimitError, match="32-bit"):
             q.select(qe.if_else(True, cast, ok)).collect()
+        # Cumulative narrow output overflow still raises under try_cast.
+        with pytest.raises(qe.ResourceLimitError, match="32-bit"):
+            q.select(try_cast).collect()
 
 
 def test_relations():
