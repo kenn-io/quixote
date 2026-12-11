@@ -288,3 +288,145 @@ def test_qualify_matches_duckdb():
         for bad_sql, exc_type, pattern in error_cases:
             with pytest.raises(exc_type, match=pattern):
                 session.sql(bad_sql).collect()
+
+
+def test_named_window_matches_duckdb():
+    sales = pa.table({
+        "id": [1, 2, 3, 4, 5, 6],
+        "region": ["a", "a", "a", "b", "b", None],
+        "amount": pa.array([10, 10, None, 20, 5, 15], pa.int64()),
+    })
+    empty = sales.slice(0, 0)
+    queries = [
+        # Shared named window across multiple functions, ties, NULLs, and NULL partition key.
+        "SELECT id, sum(amount) OVER w AS s, count(*) OVER w AS c, rank() OVER w AS r "
+        "FROM sales WINDOW w AS (PARTITION BY region ORDER BY amount DESC NULLS FIRST, id) ORDER BY id",
+        # Parenthesized reference and extending a named window with ORDER BY or PARTITION BY.
+        "SELECT id, sum(amount) OVER (w) AS s, count(*) OVER (w ORDER BY id) AS c "
+        "FROM sales WINDOW w AS (PARTITION BY region) ORDER BY id",
+        "SELECT id, sum(amount) OVER (w PARTITION BY region) AS s "
+        "FROM sales WINDOW w AS (ORDER BY id) ORDER BY id",
+        # Empty base window extended with both PARTITION BY and ORDER BY.
+        "SELECT id, sum(amount) OVER w AS total, count(*) OVER (w PARTITION BY region ORDER BY id) AS c "
+        "FROM sales WINDOW w AS () ORDER BY id",
+        # Chained inheritance across WINDOW definitions.
+        "SELECT id, sum(amount) OVER w2 AS s, row_number() OVER w2 AS rn "
+        "FROM sales WINDOW w1 AS (PARTITION BY region), w2 AS (w1 ORDER BY id) ORDER BY id",
+        # Case-insensitive and quoted window names.
+        "SELECT id, sum(amount) OVER W AS s FROM sales WINDOW w AS (ORDER BY id) ORDER BY id",
+        'SELECT id, sum(amount) OVER "my win" AS s FROM sales WINDOW "my win" AS (ORDER BY id) ORDER BY id',
+        # Combined with WHERE, GROUP BY, HAVING, DISTINCT, QUALIFY, and ORDER BY matching SELECT.
+        "SELECT id, sum(amount) OVER w AS s FROM sales WHERE amount IS NOT NULL "
+        "WINDOW w AS (PARTITION BY region ORDER BY id) ORDER BY id",
+        "SELECT region, sum(amount) AS total, rank() OVER w AS r "
+        "FROM sales GROUP BY region HAVING count(*) >= 1 WINDOW w AS (ORDER BY region DESC) ORDER BY region",
+        "SELECT region, sum(amount) AS total, rank() OVER w AS r "
+        "FROM sales GROUP BY region WINDOW w AS (ORDER BY sum(amount) DESC) ORDER BY region",
+        "SELECT id FROM sales WINDOW w AS (PARTITION BY region ORDER BY id) QUALIFY row_number() OVER w = 1 ORDER BY id",
+        "SELECT id, row_number() OVER w AS rn FROM sales WINDOW w AS (PARTITION BY region ORDER BY id) QUALIFY rn = 1 ORDER BY id",
+        "SELECT DISTINCT count(*) OVER w AS c FROM sales WINDOW w AS (PARTITION BY region) ORDER BY c",
+        "SELECT id, sum(amount) OVER w AS s FROM sales WINDOW w AS (ORDER BY id) "
+        "ORDER BY sum(amount) OVER (ORDER BY id) DESC, id DESC",
+        # Independent WINDOW scopes in CTEs, subqueries, and UNION ALL.
+        "WITH cte AS (SELECT id, sum(amount) OVER w AS s FROM sales WINDOW w AS (PARTITION BY region ORDER BY id)) "
+        "SELECT id, s FROM cte ORDER BY id",
+        "SELECT id, sum(amount) OVER w AS s FROM sales WINDOW w AS (ORDER BY id) "
+        "UNION ALL SELECT id, sum(amount) OVER w AS s FROM sales WINDOW w AS (ORDER BY id DESC) ORDER BY 1, 2",
+        # Unused named window does not fail (matching DuckDB).
+        "SELECT id FROM sales WINDOW w AS (ORDER BY nonexistent_col) ORDER BY id",
+        # Valid ORDER BY inside correlated IN / NOT IN continues to work.
+        "SELECT o.id FROM sales o WHERE o.id IN ("
+        "SELECT i.id FROM sales i WHERE i.id = o.id ORDER BY i.id) ORDER BY o.id",
+        "SELECT o.id FROM sales o WHERE o.id NOT IN ("
+        "SELECT i.id FROM sales i WHERE i.id = o.id AND i.amount > 10 ORDER BY i.id) ORDER BY o.id",
+        # Empty input.
+        "SELECT id, sum(amount) OVER w AS s, count(*) OVER (w ORDER BY id) AS c "
+        "FROM empty WINDOW w AS (PARTITION BY region)",
+    ]
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        db.register("sales", sales)
+        db.register("empty", empty)
+        session.register("sales", sales)
+        session.register("empty", empty)
+        for sql in queries:
+            got = pa.table(session.sql(sql).collect())
+            want = db.sql(sql).to_arrow_table()
+            assert got.to_pylist() == want.to_pylist(), sql
+
+        # Default column names keep the original OVER w spelling.
+        q = session.sql("SELECT id, sum(amount) OVER w FROM sales WINDOW w AS (ORDER BY id) ORDER BY id")
+        assert [f.name for f in q.schema.fields] == ["id", "sum(amount) OVER w"]
+
+        # PostgreSQL allows ORDER BY to reference a named window of the same SELECT
+        # (DuckDB rejects it in its parser).
+        ordered = pa.table(session.sql(
+            "SELECT id FROM sales WINDOW w AS (ORDER BY id) ORDER BY row_number() OVER w DESC"
+        ).collect())
+        assert ordered.to_pylist() == [{"id": i} for i in [6, 5, 4, 3, 2, 1]]
+
+        # Error cases.
+        error_cases = [
+            ("SELECT id, sum(amount) OVER missing_w FROM sales",
+             ValueError, "does not exist"),
+            ("SELECT id, sum(amount) OVER (missing_w ORDER BY id) FROM sales",
+             ValueError, "does not exist"),
+            ("SELECT id, sum(amount) OVER w FROM sales WINDOW w AS (ORDER BY id), W AS (PARTITION BY region)",
+             ValueError, "already defined"),
+            ("SELECT id, sum(amount) OVER w1 FROM sales WINDOW w1 AS (w2 ORDER BY id), w2 AS (PARTITION BY region)",
+             ValueError, "does not exist"),
+            ("SELECT id, sum(amount) OVER w1 FROM sales WINDOW w1 AS (w1)",
+             ValueError, "does not exist"),
+            ("SELECT id, sum(amount) OVER (w PARTITION BY amount) FROM sales WINDOW w AS (PARTITION BY region)",
+             ValueError, "cannot override PARTITION BY"),
+            ("SELECT id, sum(amount) OVER (w ORDER BY amount) FROM sales WINDOW w AS (PARTITION BY region ORDER BY id)",
+             ValueError, "cannot override ORDER BY"),
+            ("SELECT id, (SELECT sum(amount) OVER w FROM sales LIMIT 1) FROM sales WINDOW w AS (ORDER BY id)",
+             ValueError, "does not exist"),
+            ("SELECT id, sum(amount) OVER w FROM sales WINDOW w AS (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)",
+             NotImplementedError, "custom window frame"),
+            ("SELECT id, sum(amount) OVER FROM sales",
+             ValueError, "expected window name"),
+            ("SELECT sum(amount) OVER w FROM sales WINDOW w AS (ORDER BY rank() OVER w)",
+             ValueError, "window functions are not allowed in window definitions"),
+            ("SELECT sum(amount) OVER w1 FROM sales "
+             "WINDOW w1 AS (PARTITION BY rank() OVER w2), w2 AS (ORDER BY rank() OVER w1)",
+             ValueError, "window functions are not allowed in window definitions"),
+            ("SELECT o.id FROM sales o WHERE EXISTS ("
+             "SELECT row_number() OVER nope FROM sales i WHERE i.id = o.id)",
+             ValueError, "does not exist"),
+            ("SELECT o.id FROM sales o WHERE EXISTS ("
+             "SELECT 1 FROM sales i WHERE i.id = o.id ORDER BY row_number() OVER nope)",
+             ValueError, "does not exist"),
+            ("SELECT o.id FROM sales o WHERE o.id IN ("
+             "SELECT i.id FROM sales i WHERE i.id = o.id ORDER BY row_number() OVER nope)",
+             ValueError, "does not exist"),
+            ("SELECT o.id FROM sales o WHERE o.id NOT IN ("
+             "SELECT i.id FROM sales i WHERE i.id = o.id ORDER BY row_number() OVER nope)",
+             ValueError, "does not exist"),
+            ("SELECT id FROM sales o WHERE EXISTS ("
+             "SELECT row_number() OVER w FROM sales i WHERE i.region = o.region WINDOW w AS (ORDER BY i.id))",
+             NotImplementedError, "WINDOW"),
+            ("SELECT id, (SELECT row_number() OVER w FROM sales i WHERE i.id = o.id WINDOW w AS (ORDER BY i.id)) FROM sales o",
+             NotImplementedError, "WINDOW"),
+            ("SELECT id FROM sales o WHERE id IN ("
+             "SELECT i.id FROM sales i WHERE i.region = o.region WINDOW w AS (ORDER BY i.id))",
+             NotImplementedError, "WINDOW"),
+            ("SELECT o.id FROM sales o WHERE o.id > ALL ("
+             "SELECT 10 FROM sales i WHERE i.id = o.id WINDOW w AS (ORDER BY count(*)) ORDER BY row_number() OVER w)",
+             NotImplementedError, "WINDOW"),
+            ("SELECT o.id FROM sales o WHERE (o.id, 1) IN ("
+             "SELECT 1, 1 FROM sales i WHERE i.id = o.id WINDOW w AS (ORDER BY count(*)) ORDER BY row_number() OVER w)",
+             NotImplementedError, "WINDOW"),
+            ("SELECT o.id FROM sales o WHERE (o.id, 1) NOT IN ("
+             "SELECT 1, 1 FROM sales i WHERE i.id = o.id WINDOW w AS (ORDER BY count(*)) ORDER BY row_number() OVER w)",
+             NotImplementedError, "WINDOW"),
+            ("SELECT o.id FROM sales o WHERE o.id > ALL ("
+             "SELECT i.id FROM sales i WHERE i.id = o.id ORDER BY row_number() OVER nope)",
+             ValueError, "does not exist"),
+            ("SELECT o.id FROM sales o WHERE (o.id, o.id) IN ("
+             "SELECT i.id, i.id FROM sales i WHERE i.id = o.id ORDER BY row_number() OVER nope)",
+             ValueError, "does not exist"),
+        ]
+        for bad_sql, exc_type, pattern in error_cases:
+            with pytest.raises(exc_type, match=pattern):
+                session.sql(bad_sql).collect()

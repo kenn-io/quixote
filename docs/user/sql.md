@@ -242,10 +242,13 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
   `NULLS FIRST`.
 - `QUALIFY` requires a boolean predicate and rejects ambiguous `SELECT` aliases
   (whereas DuckDB implicitly casts integers and picks the last duplicate alias).
+- Named `WINDOW` definitions follow DuckDB's left-to-right resolution and
+  non-override extension rules, and are also visible in `ORDER BY` of the same
+  `SELECT` as in PostgreSQL.
 
 Not supported yet: custom window frames, correlated subqueries that use
-`QUALIFY`, and subqueries inside a window function or its specification under
-`QUALIFY`.
+`QUALIFY` or `WINDOW`, and subqueries inside a window function or its
+specification under `QUALIFY`.
 
 ### Grouping and aggregates
 

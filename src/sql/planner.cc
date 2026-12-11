@@ -1471,9 +1471,69 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     raw_names.push_back(!it.alias.empty() ? it.alias : ExprDefaultName(it.expr, rel.columns));
   }
 
-  // 2b. Resolve SELECT aliases in QUALIFY (input columns take precedence, as in DuckDB and GROUP BY).
-  std::optional<ExprAst> qualify_ast;
-  if (sel.qualify) {
+  // 2b. Resolve named WINDOW definitions and expand OVER w / OVER (w ...) references.
+  std::vector<OrderAst> eff_order_by = order_by;
+  std::optional<ExprAst> qualify_ast = sel.qualify;
+  {
+    std::unordered_map<std::string, WindowAst> named_windows;
+    auto check_no_nested_window = [](const WindowAst& spec) {
+      for (const auto& p : spec.partition_by) {
+        if (ContainsWindow(p)) Fail(p.pos, "window functions are not allowed in window definitions");
+      }
+      for (const auto& o : spec.order_by) {
+        if (ContainsWindow(o.expr)) Fail(o.expr.pos, "window functions are not allowed in window definitions");
+      }
+    };
+    auto merge_window = [&](const WindowAst& spec) -> WindowAst {
+      if (spec.ref_name.empty()) return spec;
+      const auto key = detail::FoldAscii(spec.ref_name);
+      const auto found = named_windows.find(key);
+      if (found == named_windows.end()) {
+        Fail(spec.pos, "window '" + spec.ref_name + "' does not exist");
+      }
+      const auto& base = found->second;
+      if (!spec.partition_by.empty() && !base.partition_by.empty()) {
+        Fail(spec.pos, "cannot override PARTITION BY clause of window '" + spec.ref_name + "'");
+      }
+      if (!spec.order_by.empty() && !base.order_by.empty()) {
+        Fail(spec.pos, "cannot override ORDER BY clause of window '" + spec.ref_name + "'");
+      }
+      WindowAst merged;
+      merged.pos = spec.pos;
+      merged.partition_by = !spec.partition_by.empty() ? spec.partition_by : base.partition_by;
+      merged.order_by = !spec.order_by.empty() ? spec.order_by : base.order_by;
+      return merged;
+    };
+    for (const auto& nw : sel.windows) {
+      const auto key = detail::FoldAscii(nw.name);
+      if (named_windows.count(key)) {
+        Fail(nw.pos, "window '" + nw.name + "' is already defined");
+      }
+      check_no_nested_window(nw.spec);
+      named_windows.emplace(key, merge_window(nw.spec));
+    }
+    auto resolve_window_refs = [&](auto& self, const ExprAst& ast) -> ExprAst {
+      if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) return ast;
+      if (ast.kind == ExprKind::InSubquery) {
+        ExprAst out = ast;
+        if (!out.args.empty()) out.args[0] = self(self, out.args[0]);
+        return out;
+      }
+      ExprAst out = ast;
+      for (size_t i = 0; i < out.args.size(); ++i) out.args[i] = self(self, out.args[i]);
+      if (out.filter) out.filter = std::make_shared<ExprAst>(self(self, *out.filter));
+      if (out.window) {
+        out.window = std::make_shared<WindowAst>(merge_window(*out.window));
+      }
+      return out;
+    };
+    for (auto& it : items) it.expr = resolve_window_refs(resolve_window_refs, it.expr);
+    if (qualify_ast) *qualify_ast = resolve_window_refs(resolve_window_refs, *qualify_ast);
+    for (auto& o : eff_order_by) o.expr = resolve_window_refs(resolve_window_refs, o.expr);
+  }
+
+  // 2c. Resolve SELECT aliases in QUALIFY (input columns take precedence, as in DuckDB and GROUP BY).
+  if (qualify_ast) {
     auto resolve_qualify_aliases = [&](auto& self, const ExprAst& ast) -> ExprAst {
       if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) {
         return ast;
@@ -1513,7 +1573,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       }
       return out;
     };
-    qualify_ast = resolve_qualify_aliases(resolve_qualify_aliases, *sel.qualify);
+    *qualify_ast = resolve_qualify_aliases(resolve_qualify_aliases, *qualify_ast);
     bool has_window = ContainsWindow(*qualify_ast);
     if (!has_window) {
       for (const auto& it : items) {
@@ -1521,7 +1581,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       }
     }
     if (!has_window) {
-      for (const auto& o : order_by) {
+      for (const auto& o : eff_order_by) {
         if (ContainsWindow(o.expr)) { has_window = true; break; }
       }
     }
@@ -1551,7 +1611,6 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     for (const auto& it : items) check_no_subquery_in_window(check_no_subquery_in_window, it.expr);
     for (const auto& o : order_by) check_no_subquery_in_window(check_no_subquery_in_window, o.expr);
   }
-
   // 3. Determine whether grouping/aggregation applies.
   std::vector<ExprAst> resolved_group_by;
   if (sel.group_by_all) {
@@ -1584,7 +1643,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     for (const auto& it : items) if (ContainsAggregate(it.expr)) { has_agg = true; break; }
   }
   if (!has_agg) {
-    for (const auto& o : order_by) if (ContainsAggregate(o.expr)) { has_agg = true; break; }
+    for (const auto& o : eff_order_by) if (ContainsAggregate(o.expr)) { has_agg = true; break; }
   }
 
   // Helper to resolve GROUP BY positional integers & SELECT alias references (TPC-H Q15!).
@@ -1627,7 +1686,6 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
 
   // 4. Grouping & HAVING stage
   GroupEnv genv;
-  std::vector<OrderAst> eff_order_by = order_by;
   if (has_agg) {
     // Decorrelate subqueries in GROUP BY keys before grouping, and replace matching
     // SELECT / HAVING / ORDER BY expressions (such as GROUP BY 1 or GROUP BY alias)
@@ -3178,6 +3236,10 @@ void CollectUnboundQueryConstraints(PlannerState& st, const QueryAst& q) {
     if (sel->where) CollectUnboundExprConstraints(st, *sel->where, Type::Boolean);
     for (const auto& g : sel->group_by) CollectUnboundExprConstraints(st, g);
     if (sel->having) CollectUnboundExprConstraints(st, *sel->having, Type::Boolean);
+    for (const auto& nw : sel->windows) {
+      for (const auto& p : nw.spec.partition_by) CollectUnboundExprConstraints(st, p);
+      for (const auto& o : nw.spec.order_by) CollectUnboundExprConstraints(st, o.expr);
+    }
     if (sel->qualify) CollectUnboundExprConstraints(st, *sel->qualify, Type::Boolean);
   } else if (const auto* setop = std::get_if<SetOpAst>(&q.body)) {
     if (setop->left) CollectUnboundQueryConstraints(st, *setop->left);

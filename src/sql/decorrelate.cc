@@ -102,7 +102,7 @@ std::string AstSignature(const ExprAst& a) {
   if (a.filter) out << "|F:" << AstSignature(*a.filter);
   if (a.subquery) out << "|Q:" << a.subquery.get();
   if (a.window) {
-    out << "|W:";
+    out << "|W:" << detail::FoldAscii(a.window->ref_name) << ":";
     for (const auto& p : a.window->partition_by) out << AstSignature(p) << ",";
     out << ";";
     for (const auto& o : a.window->order_by) out << AstSignature(o.expr) << o.descending << o.nulls_first << ",";
@@ -546,11 +546,28 @@ void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const Sel
       for (const auto& ord : wb.spec->order_by) (void)BindExpr(st, ord.expr, scope, env);
     }
   };
+  auto check_no_unresolved_window = [](auto& self, const ExprAst& a) -> void {
+    if (a.kind == ExprKind::ScalarSubquery || a.kind == ExprKind::Exists) return;
+    if (a.kind == ExprKind::InSubquery) {
+      if (!a.args.empty()) self(self, a.args[0]);
+      return;
+    }
+    if (a.window && !a.window->ref_name.empty()) {
+      Fail(a.window->pos, "window '" + a.window->ref_name + "' does not exist");
+    }
+    for (const auto& arg : a.args) self(self, arg);
+    if (a.filter) self(self, *a.filter);
+    if (a.window) {
+      for (const auto& p : a.window->partition_by) self(self, p);
+      for (const auto& ord : a.window->order_by) self(self, ord.expr);
+    }
+  };
   std::unordered_set<std::string> aliases;
   bool star = false;
   for (const auto& it : sel.items) {
     if (!it.alias.empty()) aliases.insert(detail::FoldAscii(it.alias));
     star = star || it.expr.kind == ExprKind::Star;
+    if (check_items) check_no_unresolved_window(check_no_unresolved_window, it.expr);
     if (!check_items || it.expr.kind == ExprKind::Star || ContainsSubquery(it.expr)) continue;
     bind_checked(it.expr);
   }
@@ -573,6 +590,7 @@ void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const Sel
       }
       continue;
     }
+    check_no_unresolved_window(check_no_unresolved_window, o.expr);
     if (uses_alias(uses_alias, o.expr) || ContainsSubquery(o.expr)) continue;
     ExprAst item = o.expr;
     BindOuterRefsToPhysical(item, inner_cols, outer_cols);
@@ -588,6 +606,10 @@ SelectAst AnnotateSelect(const SelectAst& sel, const std::vector<ColumnRef>& inn
   if (out.where) BindOuterRefsToPhysical(*out.where, inner_cols, outer_cols);
   for (auto& g : out.group_by) BindOuterRefsToPhysical(g, inner_cols, outer_cols);
   if (out.having) BindOuterRefsToPhysical(*out.having, inner_cols, outer_cols);
+  for (auto& nw : out.windows) {
+    for (auto& p : nw.spec.partition_by) BindOuterRefsToPhysical(p, inner_cols, outer_cols);
+    for (auto& o : nw.spec.order_by) BindOuterRefsToPhysical(o.expr, inner_cols, outer_cols);
+  }
   if (out.qualify) BindOuterRefsToPhysical(*out.qualify, inner_cols, outer_cols);
   return out;
 }
@@ -707,6 +729,7 @@ bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b) {
   if (a.window) {
     const auto& wa = *a.window;
     const auto& wb = *b.window;
+    if (detail::FoldAscii(wa.ref_name) != detail::FoldAscii(wb.ref_name)) return false;
     if (wa.partition_by.size() != wb.partition_by.size() || wa.order_by.size() != wb.order_by.size()) return false;
     for (size_t i = 0; i < wa.partition_by.size(); ++i) {
       if (!AstStructurallyEqual(wa.partition_by[i], wb.partition_by[i])) return false;
@@ -2979,6 +3002,14 @@ bool SelectReferencesOuter(const SelectAst& s, const std::vector<ColumnRef>& out
     if (ReferencesOuter(g, inner_cols, outer_cols)) return true;
   }
   if (s.having && ReferencesOuter(*s.having, inner_cols, outer_cols)) return true;
+  for (const auto& nw : s.windows) {
+    for (const auto& p : nw.spec.partition_by) {
+      if (ReferencesOuter(p, inner_cols, outer_cols)) return true;
+    }
+    for (const auto& o : nw.spec.order_by) {
+      if (ReferencesOuter(o.expr, inner_cols, outer_cols)) return true;
+    }
+  }
   if (s.qualify && ReferencesOuter(*s.qualify, inner_cols, outer_cols)) return true;
   return false;
 }
@@ -3004,6 +3035,10 @@ bool IsInnerCorrelated(PlannerState& st, const QueryAst& sub, const std::vector<
 
 void RejectCorrelatedWindowClauses(const QueryAst& sub, Position pos, std::string_view context) {
   const auto& sel = std::get<SelectAst>(sub.body);
+  if (!sel.windows.empty()) {
+    Fail(pos, "correlated " + std::string(context) + " with WINDOW is not supported",
+         ErrorCode::NotImplemented);
+  }
   if (sel.qualify) {
     Fail(pos, "correlated " + std::string(context) + " with QUALIFY is not supported",
          ErrorCode::NotImplemented);
@@ -3664,6 +3699,8 @@ ExprAst DecorrelateTupleInMark(PlannerState& st, Relation& rel, const ExprAst& i
     Fail(in_ast.pos, "correlated IN subquery with GROUP BY/HAVING is not supported", ErrorCode::NotImplemented);
   }
   Relation inner = std::move(*inner_from);
+  // ORDER BY does not affect IN membership, but its expressions must still be valid.
+  ValidateUnevaluatedClauses(st, sub, sel, inner.columns, rel.columns, false, false);
   CorrSplit split;
   if (sel.where) split = SplitCorrelatedWhere(*sel.where, inner.columns, rel.columns);
   if (split.corr_eqs.empty()) {
@@ -3843,6 +3880,8 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
       Fail(in_ast.pos, "correlated IN subquery with GROUP BY/HAVING is not supported", ErrorCode::NotImplemented);
     }
     Relation inner = std::move(*inner_from);
+    // ORDER BY does not affect IN membership, but its expressions must still be valid.
+    ValidateUnevaluatedClauses(st, sub, sel, inner.columns, rel.columns, false, false);
     CorrSplit split;
     if (sel.where) split = SplitCorrelatedWhere(*sel.where, inner.columns, rel.columns);
     if (split.corr_eqs.empty()) {
@@ -3999,6 +4038,8 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
     Fail(in_ast.pos, "correlated IN subquery must select 1 column without GROUP BY/HAVING", ErrorCode::NotImplemented);
   }
   Relation inner = std::move(*inner_from);
+  // ORDER BY does not affect IN membership, but its expressions must still be valid.
+  ValidateUnevaluatedClauses(st, sub, sel, inner.columns, rel.columns, false, false);
   CorrSplit split;
   if (sel.where) split = SplitCorrelatedWhere(*sel.where, inner.columns, rel.columns);
   if (split.corr_eqs.empty()) {
@@ -4361,6 +4402,8 @@ ExprAst DecorrelateInMark(PlannerState& st, Relation& rel, const ExprAst& in_ast
     Fail(in_ast.pos, "correlated IN subquery must select 1 column without GROUP BY/HAVING", ErrorCode::NotImplemented);
   }
   Relation inner = std::move(*inner_from);
+  // ORDER BY does not affect IN membership, but its expressions must still be valid.
+  ValidateUnevaluatedClauses(st, sub, sel, inner.columns, rel.columns, false, false);
   CorrSplit split;
   if (sel.where) split = SplitCorrelatedWhere(*sel.where, inner.columns, rel.columns);
   if (split.corr_eqs.empty()) {
@@ -4719,6 +4762,8 @@ ExprAst DecorrelateQuantifiedMark(PlannerState& st, Relation& rel, const ExprAst
          ErrorCode::NotImplemented);
   }
   Relation inner = std::move(*inner_from);
+  // ORDER BY does not affect ANY/ALL comparisons, but its expressions must still be valid.
+  ValidateUnevaluatedClauses(st, sub, sel, inner.columns, rel.columns, false, false);
   CorrSplit split;
   if (sel.where) split = SplitCorrelatedWhere(*sel.where, inner.columns, rel.columns);
   if (split.corr_eqs.empty()) {

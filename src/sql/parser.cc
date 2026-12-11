@@ -791,6 +791,18 @@ class Parser {
       }
     }
     if (MatchKw("having")) sel.having = ParseExpr();
+    if (MatchKw("window")) {
+      size_t links = 0;
+      do {
+        CountChain(links, Peek().pos);
+        NamedWindowAst nw;
+        nw.pos = Peek().pos;
+        nw.name = ParseIdent();
+        ExpectKw("as");
+        nw.spec = ParseWindowSpec();
+        sel.windows.push_back(std::move(nw));
+      } while (MatchSym(","));
+    }
     if (MatchKw("qualify")) sel.qualify = ParseExpr();
     QueryAst q;
     q.pos = sel.pos;
@@ -1840,34 +1852,55 @@ class Parser {
     }
     if (MatchKw("over")) {
       auto win = std::make_shared<WindowAst>();
-      ExpectSym("(");
-      if (MatchKw("partition")) {
-        ExpectKw("by");
-        do { win->partition_by.push_back(ParseExpr()); } while (MatchSym(","));
+      if (AtSym("(")) {
+        *win = ParseWindowSpec();
+      } else {
+        const auto& t = Peek();
+        if (t.kind == TokKind::Ident && IsAliasStopKeyword(t.folded)) {
+          Fail(t.pos, "expected window name or '(' after OVER, got " + Describe(t));
+        }
+        win->pos = t.pos;
+        win->ref_name = ParseIdent();
       }
-      if (MatchKw("order")) {
-        ExpectKw("by");
-        do {
-          OrderAst ord;
-          ord.expr = ParseExpr();
-          if (MatchKw("desc")) ord.descending = true;
-          else MatchKw("asc");
-          if (MatchKw("nulls")) {
-            if (MatchKw("first")) ord.nulls_first = true;
-            else if (MatchKw("last")) ord.nulls_first = false;
-            else Fail(Peek().pos, "expected FIRST or LAST after NULLS");
-          }
-          win->order_by.push_back(std::move(ord));
-        } while (MatchSym(","));
-      }
-      if (AtKw("rows") || AtKw("range") || AtKw("groups")) {
-        Fail(Peek().pos, "custom window frame clauses are not supported", ErrorCode::NotImplemented);
-      }
-      ExpectSym(")");
       call.window = std::move(win);
     }
     FinalizeExpr(call);
     return call;
+  }
+
+  WindowAst ParseWindowSpec() {
+    WindowAst win;
+    win.pos = Peek().pos;
+    ExpectSym("(");
+    if (!AtSym(")") && !(AtKw("partition") && AtKw("by", 1)) && !(AtKw("order") && AtKw("by", 1)) &&
+        !AtKw("rows") && !AtKw("range") && !AtKw("groups") &&
+        (Peek().kind == TokKind::Ident || Peek().kind == TokKind::QuotedIdent)) {
+      win.ref_name = ParseIdent();
+    }
+    if (MatchKw("partition")) {
+      ExpectKw("by");
+      do { win.partition_by.push_back(ParseExpr()); } while (MatchSym(","));
+    }
+    if (MatchKw("order")) {
+      ExpectKw("by");
+      do {
+        OrderAst ord;
+        ord.expr = ParseExpr();
+        if (MatchKw("desc")) ord.descending = true;
+        else MatchKw("asc");
+        if (MatchKw("nulls")) {
+          if (MatchKw("first")) ord.nulls_first = true;
+          else if (MatchKw("last")) ord.nulls_first = false;
+          else Fail(Peek().pos, "expected FIRST or LAST after NULLS");
+        }
+        win.order_by.push_back(std::move(ord));
+      } while (MatchSym(","));
+    }
+    if (AtKw("rows") || AtKw("range") || AtKw("groups")) {
+      Fail(Peek().pos, "custom window frame clauses are not supported", ErrorCode::NotImplemented);
+    }
+    ExpectSym(")");
+    return win;
   }
 
   std::string_view source_;
