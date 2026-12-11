@@ -1391,6 +1391,9 @@ void PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext() {
   // A context that drains its share queues the same keys and takes none back.
   for (size_t batch = 0; batch < 4; ++batch)
     CHECK(feed(1, batch * batch_rows, batch_rows, 8, 4 * batch_rows) == 0);
+  // The rows not yet grouped are the queued ones and those this context has
+  // staged for the partitions.
+  CHECK(radix.PendingBytes() > radix.queued_bytes());
   // End of input goes in steps, as the pipeline takes them between returns
   // to the scheduler.
   for (size_t worker = 0; worker < 2; ++worker) {
@@ -1423,7 +1426,7 @@ void PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext() {
   }
   CHECK(expected.empty());
   CHECK(drain_steps > partitions);
-  CHECK(radix.queued_bytes() == 0);
+  CHECK(radix.queued_bytes() == 0 && radix.PendingBytes() == 0);
 }
 
 // A spill can begin while a context has handed over only some of its groups.

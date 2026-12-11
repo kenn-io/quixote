@@ -208,6 +208,13 @@ class RadixGroupState {
   // Set under the pipeline's lock by the first context that starts to spill.
   bool spill_started = false;
 
+  // The bytes of rows that no partition has grouped yet: the queued chunks
+  // and what the workers hold for the partitions. Each of these rows can
+  // become a group at end of input. Call only while no context runs a batch.
+  size_t PendingBytes() const;
+  // Set under the pipeline's lock by the first context at end of input.
+  bool finalize_started = false;
+
  private:
   struct TileStr {
     const char* direct = nullptr;

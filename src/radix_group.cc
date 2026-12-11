@@ -827,6 +827,16 @@ void RadixGroupState::FinishWorkerFlush(size_t worker) {
   std::pmr::vector<uint8_t>(table_resource_).swap(w.own_part);
 }
 
+size_t RadixGroupState::PendingBytes() const {
+  size_t bytes = queued_bytes_.load(std::memory_order_relaxed);
+  for (const auto& w : workers_) {
+    for (const auto& st : w.staging) bytes += static_cast<size_t>(st.count) * layout_.row_stride + st.text.size();
+    for (const auto& rows : w.hot_staging) bytes += rows.size() * sizeof(HotEvictedRow);
+    for (const auto& slot : w.hot) bytes += slot.occupied ? sizeof(HotEvictedRow) : 0;
+  }
+  return bytes;
+}
+
 void RadixGroupState::EnsurePartitionInitialized(size_t p) {
   auto& part = partitions_[p];
   if (!targets_[p].state) targets_[p].Init(table_resource_, plan_);

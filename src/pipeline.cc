@@ -1846,6 +1846,29 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   InvokeResult RadixFinalizeStep(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
     constexpr size_t step_rows = 32768;
     auto radix = radix_;
+    if (spill_ && !radix->finalize_started) {
+      radix->finalize_started = true;
+      // The rest of the work adds groups to the partitions and tests no
+      // memory limit: a group for each row that no partition has grouped
+      // yet, and the groups the contexts kept, which are held twice while
+      // they are handed over. Where that may not fit, write the grouping to
+      // disk now, while no context has begun. A group takes up to about
+      // three times the bytes of its row.
+      size_t kept = 0;
+      for (const auto& memory : spill_->context_memory) kept += memory.size();
+      const auto& state = *budget_->state();
+      uint64_t free = 0;
+      {
+        std::lock_guard guard(state.ledger->mutex);
+        free = state.limit > state.used ? state.limit - state.used : 0;
+      }
+      if (free < 3 * radix->PendingBytes() + kept) {
+        spill_->spilled = true;
+        spill_->phase = GroupSpill::Phase::Flush;
+        query.Wake();
+        return InvokeResult::Ready;
+      }
+    }
     auto& claim = radix->FinalClaim(index);
     if (!radix->AllEofWorkersFlushed()) {
       if (claim == SIZE_MAX && (claim = radix->ClaimEofWorker()) == SIZE_MAX) return InvokeResult::Waiting;
