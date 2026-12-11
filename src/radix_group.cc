@@ -165,6 +165,9 @@ RadixGroupState::RadixGroupState(std::pmr::memory_resource* table_resource,
       part_shift_(64 - static_cast<unsigned>(std::countr_zero(partitions))),
       chunk_rows_(chunk_rows),
       max_queued_bytes_(max_queued_bytes),
+      max_queued_rows_(std::clamp<size_t>(
+          4 * max_queued_bytes / std::max<size_t>(1, partitions * layout_.row_stride),
+          4 * chunk_rows, kMaxQueuedRows)),
       max_recycled_chunks_(std::clamp<size_t>(
           max_queued_bytes / std::max<size_t>(1, partitions * chunk_rows * layout_.row_stride * 2),
           1, kMaxRecycledChunks)),
@@ -182,6 +185,7 @@ RadixGroupState::RadixGroupState(std::pmr::memory_resource* table_resource,
     auto& w = workers_.emplace_back(table_resource);
     w.staging.reserve(partitions);
     for (size_t p = 0; p < partitions; ++p) w.staging.emplace_back(table_resource);
+    w.own_part.assign(partitions, 0);
     // Start with HotCache disabled and probe lazily with a zero-alloc stack filter
     // staggered across workers so non-skewed queries avoid HotCache allocation traffic.
     w.next_hot_probe = 1 + (i & 7);
@@ -189,36 +193,55 @@ RadixGroupState::RadixGroupState(std::pmr::memory_resource* table_resource,
   }
 }
 
-void RadixGroupState::FlushLocalGroupState(size_t worker, GroupContext& local_ctx) {
+bool RadixGroupState::FlushLocalGroupState(size_t worker, GroupContext& local_ctx, size_t max_rows) {
   auto& w = workers_[worker];
-  if (w.local_flushed) return;
   w.local_flushed = true;
   if (!local_ctx.state || local_ctx.state->size() == 0) {
     local_ctx.Reset();
-    return;
+    return true;
   }
   auto& state = *local_ctx.state;
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-  state.MaterializeDistinct();
-  state.ExpandOrderedSums();
-#endif
   const size_t n = state.size();
-  GroupState::Buckets buckets(num_partitions_, table_resource_);
-  for (size_t id = 0; id < n; ++id) {
-    const uint64_t h64 = state.RadixKeyHash(id);
-    const size_t p = static_cast<size_t>(h64 >> part_shift_);
-    buckets[p].push_back(static_cast<uint32_t>(id));
+  if (w.flush_ends.empty()) {
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    state.MaterializeDistinct();
+    state.ExpandOrderedSums();
+#endif
+    // Order the groups by partition, so that a later call can go on from a position.
+    w.flush_ends.assign(num_partitions_ + 1, 0);
+    w.flush_parts.resize(n);
+    for (size_t id = 0; id < n; ++id) {
+      const auto p = static_cast<uint8_t>(state.RadixKeyHash(id) >> part_shift_);
+      w.flush_parts[id] = p;
+      ++w.flush_ends[p + 1];
+    }
+    for (size_t p = 0; p < num_partitions_; ++p) w.flush_ends[p + 1] += w.flush_ends[p];
+    w.flush_ids.resize(n);
+    std::pmr::vector<size_t> next(w.flush_ends.begin(), w.flush_ends.end() - 1, table_resource_);
+    for (size_t id = 0; id < n; ++id) w.flush_ids[next[w.flush_parts[id]]++] = static_cast<uint32_t>(id);
+    std::pmr::vector<uint8_t>(table_resource_).swap(w.flush_parts);
+    w.flush_pos = 0;
+    w.flush_part = 0;
   }
   const auto& frame_schema = GroupState::SpillSchema(plan_);
-  for (size_t p = 0; p < num_partitions_; ++p) {
-    if (buckets[p].empty()) continue;
-    auto batch = state.EncodeSelectedPartials(budget_, frame_schema, buckets[p]);
-    auto& part = partitions_[p];
-    std::lock_guard lock(part.mu);
-    part.partial_batches.push_back(std::move(batch));
-    part.queued_rows.fetch_add(buckets[p].size(), std::memory_order_relaxed);
+  for (size_t done = 0; w.flush_pos < n && done < max_rows;) {
+    while (w.flush_pos == w.flush_ends[w.flush_part + 1]) ++w.flush_part;
+    const size_t take = std::min({kPartialRows, max_rows - done, w.flush_ends[w.flush_part + 1] - w.flush_pos});
+    auto batch = state.EncodeSelectedPartials(budget_, frame_schema, std::span(w.flush_ids).subspan(w.flush_pos, take));
+    auto& part = partitions_[w.flush_part];
+    {
+      std::lock_guard lock(part.mu);
+      part.partial_batches.push_back(std::move(batch));
+      part.queued_rows.fetch_add(take, std::memory_order_relaxed);
+    }
+    w.flush_pos += take;
+    done += take;
   }
+  if (w.flush_pos < n) return false;
+  std::pmr::vector<uint32_t>(table_resource_).swap(w.flush_ids);
+  std::pmr::vector<size_t>(table_resource_).swap(w.flush_ends);
   local_ctx.Reset();
+  return true;
 }
 
 void RadixGroupState::FlushChunkToPartition(WorkerState& w, size_t p) {
@@ -244,12 +267,21 @@ void RadixGroupState::FlushChunkToPartition(WorkerState& w, size_t p) {
     }
   }
   if (p_rows >= kDrainThresholdRows || total_q >= max_queued_bytes_) {
-    DrainPartitionTry(p);
+    // Rows reach this partition faster than one context at a time can group
+    // them when this context could not drain it and its queue is past the
+    // limit. Waiting for the drain would park this context, and queueing more
+    // would grow without bound. From here this context groups the partition's
+    // rows itself, as it did before the partitions existed.
+    if (!DrainPartitionTry(w, p) &&
+        (p_rows >= max_queued_rows_ || total_q / 2 >= max_queued_bytes_)) {
+      w.own_part[p] = 1;
+      w.owns_parts = true;
+    }
     if (queued_bytes_.load(std::memory_order_relaxed) >= max_queued_bytes_) {
-      for (size_t off = 1; off < num_partitions_; ++off) {
+      for (size_t off = 1; off < num_partitions_ && w.drain_rows; ++off) {
         const size_t q = (p + off) & (num_partitions_ - 1);
         if (partitions_[q].queued_rows.load(std::memory_order_relaxed) >= chunk_rows_) {
-          DrainPartitionTry(q);
+          DrainPartitionTry(w, q);
           if (queued_bytes_.load(std::memory_order_relaxed) * 2 < max_queued_bytes_) break;
         }
       }
@@ -276,7 +308,7 @@ void RadixGroupState::FlushHotToPartition(WorkerState& w, size_t p, bool allow_d
       part.free_hot_chunks.pop_back();
     }
   }
-  if (allow_drain && (p_rows >= kDrainThresholdRows || total_q >= max_queued_bytes_)) DrainPartitionTry(p);
+  if (allow_drain && (p_rows >= kDrainThresholdRows || total_q >= max_queued_bytes_)) DrainPartitionTry(w, p);
 }
 
 void RadixGroupState::FlushAllHotCache(WorkerState& w, bool allow_drain) {
@@ -297,13 +329,16 @@ void RadixGroupState::FlushAllHotCache(WorkerState& w, bool allow_drain) {
   }
 }
 
-void RadixGroupState::ScatterBatch(size_t worker, KernelScratch& scratch,
-                                   std::span<const Column> input, uint64_t begin,
-                                   uint64_t count, Selection selection) {
+std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScratch& scratch,
+                                                        std::span<const Column> input, uint64_t begin,
+                                                        uint64_t count, Selection selection,
+                                                        size_t drain_rows) {
   const size_t total_rows = selection ? selection->size() : static_cast<size_t>(count);
-  if (!total_rows) return;
+  if (!total_rows) return {};
 
   auto& w = workers_[worker];
+  w.drain_rows = drain_rows;
+  w.own_rows.clear();
   const size_t K = layout_.keys.size();
   const size_t A = layout_.aggs.size();
   const size_t stride = layout_.row_stride;
@@ -329,6 +364,10 @@ void RadixGroupState::ScatterBatch(size_t worker, KernelScratch& scratch,
     Selection tile_sel;
     if (selection) tile_sel = selection->subspan(tile_start, n);
     auto row_at = [&](size_t r) -> uint64_t { return tile_sel ? (*tile_sel)[r] : r; };
+    // A row's place in the batch, as a selection gives it to the caller.
+    auto batch_row = [&](size_t r) -> uint32_t {
+      return tile_sel ? (*tile_sel)[r] : static_cast<uint32_t>(tile_start + r);
+    };
 
     std::byte* rows_base = w.tile_rows.data();
     std::memset(rows_base, 0, n * stride);
@@ -597,6 +636,10 @@ void RadixGroupState::ScatterBatch(size_t worker, KernelScratch& scratch,
       const size_t k0_off = layout_.keys[0].offset;
       const size_t k1_off = K == 2 ? layout_.keys[1].offset : 0;
       for (size_t r = 0; r < n; ++r) {
+        if (w.owns_parts && w.own_part[parts_out[r]]) {
+          w.own_rows.push_back(batch_row(r));
+          continue;
+        }
         const std::byte* src = rows_base + r * stride;
         uint32_t h32;
         std::memcpy(&h32, src, sizeof(uint32_t));
@@ -659,6 +702,10 @@ void RadixGroupState::ScatterBatch(size_t worker, KernelScratch& scratch,
     } else if (!layout_.has_text) {
       for (size_t r = 0; r < n; ++r) {
         const size_t p = parts_out[r];
+        if (w.own_part[p]) {
+          w.own_rows.push_back(batch_row(r));
+          continue;
+        }
         auto& st = w.staging[p];
         if (st.rows.empty()) st.rows.resize(chunk_rows_ * stride);
         std::memcpy(st.rows.data() + static_cast<size_t>(st.count) * stride, rows_base + r * stride, stride);
@@ -667,6 +714,10 @@ void RadixGroupState::ScatterBatch(size_t worker, KernelScratch& scratch,
     } else {
       for (size_t r = 0; r < n; ++r) {
         const size_t p = parts_out[r];
+        if (w.own_part[p]) {
+          w.own_rows.push_back(batch_row(r));
+          continue;
+        }
         auto& st = w.staging[p];
         // Measure total text bytes for this row to keep chunk text bounded cleanly.
         size_t row_text = 0;
@@ -725,6 +776,7 @@ void RadixGroupState::ScatterBatch(size_t worker, KernelScratch& scratch,
       w.hot_probe_interval = 16;
     }
   }
+  return w.own_rows;
 }
 
 void RadixGroupState::FinishWorkerFlush(size_t worker) {
@@ -770,6 +822,8 @@ void RadixGroupState::FinishWorkerFlush(size_t worker) {
   std::pmr::vector<uint8_t>(table_resource_).swap(w.tile_part);
   std::pmr::vector<TileStr>(table_resource_).swap(w.tile_strs);
   std::pmr::vector<char>(table_resource_).swap(w.tile_text_copy);
+  std::pmr::vector<uint32_t>(table_resource_).swap(w.own_rows);
+  std::pmr::vector<uint8_t>(table_resource_).swap(w.own_part);
 }
 
 void RadixGroupState::EnsurePartitionInitialized(size_t p) {
@@ -988,7 +1042,7 @@ void RadixGroupState::IngestHotRows(size_t p, std::span<const HotEvictedRow> row
   }
 }
 
-void RadixGroupState::DrainPartitionLoop(size_t p, bool recycle) {
+size_t RadixGroupState::DrainPartitionPass(size_t p) {
   auto& part = partitions_[p];
   auto& kbuf = part.drain_kbuf;
   auto& vbuf = part.drain_vbuf;
@@ -998,70 +1052,73 @@ void RadixGroupState::DrainPartitionLoop(size_t p, bool recycle) {
   auto& hot_chunks = part.drain_hot;
   auto& chunks = part.drain_chunks;
 
-  while (true) {
-    partials.clear();
-    hot_chunks.clear();
-    chunks.clear();
-    {
-      std::lock_guard lock(part.mu);
-      if (part.partial_batches.empty() && part.hot_queue.empty() && part.queue.empty()) return;
-      partials.swap(part.partial_batches);
-      hot_chunks.swap(part.hot_queue);
-      chunks.swap(part.queue);
-      part.queued_rows.store(0, std::memory_order_relaxed);
-    }
-    size_t popped_bytes = 0;
-    for (const auto& hc : hot_chunks) popped_bytes += hc.queued_bytes;
-    for (const auto& ch : chunks) popped_bytes += ch.queued_bytes;
-    if (popped_bytes) queued_bytes_.fetch_sub(popped_bytes, std::memory_order_relaxed);
-
-    EnsurePartitionInitialized(p);
-    auto& state = *targets_[p].state;
-    for (const auto& batch : partials) {
-      state.MergePartialsWithSwiss(batch, *part.swiss, *part.temp);
-    }
-    partials.clear();
-    for (auto& hc : hot_chunks) {
-      for (size_t off = 0; off < hc.rows.size(); off += SwissTable::kMiniBatchLength) {
-        const size_t cnt = std::min<size_t>(SwissTable::kMiniBatchLength, hc.rows.size() - off);
-        IngestHotRows(p, std::span(hc.rows).subspan(off, cnt), kbuf, vbuf, hbuf, gids);
-      }
-      hc.rows.clear();
-      hc.queued_bytes = 0;
-    }
-    for (auto& ch : chunks) {
-      IngestStagedChunk(p, ch, kbuf, vbuf, hbuf, gids);
-      ch.count = 0;
-      ch.queued_bytes = 0;
-      ch.text.clear();
-    }
-    // Recycle chunks into the partition free list so workers avoid BudgetResource mutex traffic.
-    if (recycle && (!chunks.empty() || !hot_chunks.empty())) {
-      std::lock_guard lock(part.mu);
-      for (auto& ch : chunks) {
-        if (part.free_chunks.size() < max_recycled_chunks_ && ch.text.capacity() <= kChunkTextBytes * 2) {
-          part.free_chunks.push_back(std::move(ch));
-        }
-      }
-      for (auto& hc : hot_chunks) {
-        if (part.free_hot_chunks.size() < kMaxRecycledHotChunks) {
-          part.free_hot_chunks.push_back(std::move(hc));
-        }
-      }
-    }
-    chunks.clear();
-    hot_chunks.clear();
+  partials.clear();
+  hot_chunks.clear();
+  chunks.clear();
+  size_t rows = 0;
+  {
+    std::lock_guard lock(part.mu);
+    if (part.partial_batches.empty() && part.hot_queue.empty() && part.queue.empty()) return 0;
+    partials.swap(part.partial_batches);
+    hot_chunks.swap(part.hot_queue);
+    chunks.swap(part.queue);
+    rows = part.queued_rows.exchange(0, std::memory_order_relaxed);
   }
+  size_t popped_bytes = 0;
+  for (const auto& hc : hot_chunks) popped_bytes += hc.queued_bytes;
+  for (const auto& ch : chunks) popped_bytes += ch.queued_bytes;
+  if (popped_bytes) queued_bytes_.fetch_sub(popped_bytes, std::memory_order_relaxed);
+
+  EnsurePartitionInitialized(p);
+  auto& state = *targets_[p].state;
+  for (const auto& batch : partials) {
+    state.MergePartialsWithSwiss(batch, *part.swiss, *part.temp);
+  }
+  partials.clear();
+  for (auto& hc : hot_chunks) {
+    for (size_t off = 0; off < hc.rows.size(); off += SwissTable::kMiniBatchLength) {
+      const size_t cnt = std::min<size_t>(SwissTable::kMiniBatchLength, hc.rows.size() - off);
+      IngestHotRows(p, std::span(hc.rows).subspan(off, cnt), kbuf, vbuf, hbuf, gids);
+    }
+    hc.rows.clear();
+    hc.queued_bytes = 0;
+  }
+  for (auto& ch : chunks) {
+    IngestStagedChunk(p, ch, kbuf, vbuf, hbuf, gids);
+    ch.count = 0;
+    ch.queued_bytes = 0;
+    ch.text.clear();
+  }
+  // Recycle chunks into the partition free list so workers avoid BudgetResource mutex traffic.
+  if (!chunks.empty() || !hot_chunks.empty()) {
+    std::lock_guard lock(part.mu);
+    for (auto& ch : chunks) {
+      if (part.free_chunks.size() < max_recycled_chunks_ && ch.text.capacity() <= kChunkTextBytes * 2) {
+        part.free_chunks.push_back(std::move(ch));
+      }
+    }
+    for (auto& hc : hot_chunks) {
+      if (part.free_hot_chunks.size() < kMaxRecycledHotChunks) {
+        part.free_hot_chunks.push_back(std::move(hc));
+      }
+    }
+  }
+  chunks.clear();
+  hot_chunks.clear();
+  return rows;
 }
 
-void RadixGroupState::DrainPartitionTry(size_t p) {
+bool RadixGroupState::DrainPartitionTry(WorkerState& w, size_t p) {
+  if (!w.drain_rows) return false;
   auto& part = partitions_[p];
-  if (part.draining.exchange(true, std::memory_order_acquire)) return;
-  struct Guard {
-    std::atomic<bool>& flag;
-    ~Guard() { flag.store(false, std::memory_order_release); }
-  } guard{part.draining};
-  DrainPartitionLoop(p, true);
+  if (part.draining.exchange(true, std::memory_order_acquire)) return false;
+  // A pass that throws stops between a group's key and its aggregate slots.
+  // The claim is not released then: no context may read this partition again,
+  // and the query fails with the error the pass raised.
+  const size_t rows = DrainPartitionPass(p);
+  part.draining.store(false, std::memory_order_release);
+  w.drain_rows -= std::min(w.drain_rows, rows);
+  return true;
 }
 
 void RadixGroupState::DropPartitionLookup(size_t p) {
@@ -1083,9 +1140,52 @@ void RadixGroupState::DropPartitionLookup(size_t p) {
   if (targets_[p].state) targets_[p].state->DropLookup();
 }
 
-void RadixGroupState::DrainPartitionFinal(size_t p) {
-  DrainPartitionLoop(p, false);
+bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows) {
+  auto& part = partitions_[p];
+  for (size_t rows = 0; rows < max_rows;) {
+    std::optional<Batch> partial;
+    std::optional<HotChunk> hot;
+    std::optional<StagedChunk> chunk;
+    {
+      std::lock_guard lock(part.mu);
+      if (!part.partial_batches.empty()) {
+        partial.emplace(std::move(part.partial_batches.back()));
+        part.partial_batches.pop_back();
+      } else if (!part.hot_queue.empty()) {
+        hot.emplace(std::move(part.hot_queue.back()));
+        part.hot_queue.pop_back();
+      } else if (!part.queue.empty()) {
+        chunk.emplace(std::move(part.queue.back()));
+        part.queue.pop_back();
+      } else {
+        part.queued_rows.store(0, std::memory_order_relaxed);
+        break;
+      }
+    }
+    EnsurePartitionInitialized(p);
+    if (partial) {
+      targets_[p].state->MergePartialsWithSwiss(*partial, *part.swiss, *part.temp);
+      rows += partial->num_rows();
+    } else if (hot) {
+      queued_bytes_.fetch_sub(hot->queued_bytes, std::memory_order_relaxed);
+      for (size_t off = 0; off < hot->rows.size(); off += SwissTable::kMiniBatchLength) {
+        const size_t cnt = std::min<size_t>(SwissTable::kMiniBatchLength, hot->rows.size() - off);
+        IngestHotRows(p, std::span(hot->rows).subspan(off, cnt), part.drain_kbuf, part.drain_vbuf,
+                      part.drain_hbuf, part.drain_gids);
+      }
+      rows += hot->rows.size();
+    } else {
+      queued_bytes_.fetch_sub(chunk->queued_bytes, std::memory_order_relaxed);
+      IngestStagedChunk(p, *chunk, part.drain_kbuf, part.drain_vbuf, part.drain_hbuf, part.drain_gids);
+      rows += chunk->count;
+    }
+  }
+  {
+    std::lock_guard lock(part.mu);
+    if (!part.partial_batches.empty() || !part.hot_queue.empty() || !part.queue.empty()) return false;
+  }
   DropPartitionLookup(p);
+  return true;
 }
 
 std::optional<Batch> RadixGroupState::PopSpillPartialBatch(size_t p) {

@@ -66,12 +66,22 @@ struct RadixGroupLayout {
 // cache). Partitions drain incrementally via non-blocking try_claim into
 // per-partition GroupStates indexed by Acero's batched SwissTable, keeping
 // live memory O(distinct groups) with zero merge phase.
+//
+// One context at a time drains a partition, in one pass over what is queued.
+// A context that finds a partition's queue past its limit and cannot drain it
+// stops queueing to it: from then on it groups that partition's rows in its
+// own GroupState, which joins the partition at end of input. So a key that
+// most rows share is grouped by every context, the queues stay bounded, and
+// no context waits. The cost is one copy of that partition's groups in each
+// such context.
 class RadixGroupState {
  public:
   static constexpr size_t kActivateGroups = 131072;
   static constexpr size_t kTightActivateGroups = 16384;
   static constexpr size_t kHotCacheSlots = 2048;
   static constexpr size_t kDrainThresholdRows = 4096;
+  static constexpr size_t kMaxQueuedRows = 65536;
+  static constexpr size_t kPartialRows = 16384;
   static constexpr size_t kChunkTextBytes = 64 << 10;
   static constexpr size_t kMaxRecycledChunks = 32;
   static constexpr size_t kMaxRecycledHotChunks = 8;
@@ -112,15 +122,26 @@ class RadixGroupState {
   bool WorkerLocalFlushed(size_t worker) const { return workers_[worker].local_flushed; }
   void MarkWorkerLocalFlushed(size_t worker) { workers_[worker].local_flushed = true; }
 
-  // Encodes a context's initial local GroupState into partition partial
-  // batches and immediately resets the local GroupContext.
-  void FlushLocalGroupState(size_t worker, GroupContext& local_ctx);
+  // Encodes a context's own GroupState into partition partial batches and
+  // resets it: the groups it held when the partitions were made, and at end
+  // of input the groups of the partitions it took back. A call encodes at most
+  // `max_rows` groups and returns false while groups remain; the next call
+  // for the worker goes on from there, and the state must not change between.
+  bool FlushLocalGroupState(size_t worker, GroupContext& local_ctx, size_t max_rows = SIZE_MAX);
 
   // Evaluates keys and aggregate inputs in L1-friendly 1,024-row tiles,
   // scatters rows into per-partition staged chunks, and triggers non-blocking
   // incremental partition drains when queued rows or bytes cross thresholds.
-  void ScatterBatch(size_t worker, KernelScratch& scratch, std::span<const Column> input,
-                    uint64_t begin, uint64_t count, Selection selection);
+  // The call drains at most about `drain_rows` rows, so that one invocation
+  // stays near the size of its batch whatever the other contexts queue.
+  //
+  // Returns the rows the caller must add to the context's own GroupState, as
+  // a selection of the batch. They belong to partitions that receive rows
+  // faster than they drain; see FlushChunkToPartition. The span is valid until
+  // this worker's next call.
+  [[nodiscard]] std::span<const uint32_t> ScatterBatch(
+      size_t worker, KernelScratch& scratch, std::span<const Column> input,
+      uint64_t begin, uint64_t count, Selection selection, size_t drain_rows);
 
   // Flushes a worker's hot cache and remaining <chunk_rows staging buffers at
   // EOF or before a spill flush. Safe to call once per worker.
@@ -138,9 +159,14 @@ class RadixGroupState {
     return p < num_partitions_ ? p : SIZE_MAX;
   }
 
-  // Drains all remaining partials, hot rows, and staged chunks for partition p
-  // and immediately releases its SwissTable lookup storage.
-  void DrainPartitionFinal(size_t p);
+  // Groups what is queued for partition p once no context queues more: about
+  // `max_rows` rows a call. Returns false while rows remain. The call that
+  // finds none releases the partition's SwissTable lookup storage.
+  bool DrainPartitionFinal(size_t p, size_t max_rows = SIZE_MAX);
+
+  // The worker or partition a context took at end of input and has not
+  // finished, or SIZE_MAX. Only that context reads or writes its value.
+  size_t& FinalClaim(size_t context) { return workers_[context].final_claim; }
 
   // Spill-flush helpers (called with no active workers, monotonically freeing memory).
   std::optional<Batch> PopSpillPartialBatch(size_t p);
@@ -213,6 +239,20 @@ class RadixGroupState {
     std::pmr::vector<uint8_t> tile_part;
     std::pmr::vector<TileStr> tile_strs;
     std::pmr::vector<char> tile_text_copy;
+    // Partitions whose rows this context groups itself, and those rows of the
+    // current batch.
+    std::pmr::vector<uint8_t> own_part;
+    std::pmr::vector<uint32_t> own_rows;
+    size_t drain_rows = 0;
+    bool owns_parts = false;
+    // Where FlushLocalGroupState goes on: the groups in partition order, each
+    // partition's end among them, and the next group to encode.
+    std::pmr::vector<uint32_t> flush_ids;
+    std::pmr::vector<uint8_t> flush_parts;
+    std::pmr::vector<size_t> flush_ends;
+    size_t flush_pos = 0;
+    size_t flush_part = 0;
+    size_t final_claim = SIZE_MAX;
     size_t batches_seen = 0;
     size_t next_hot_probe = 0;
     size_t hot_probe_interval = 16;
@@ -222,7 +262,8 @@ class RadixGroupState {
 
     explicit WorkerState(std::pmr::memory_resource* r)
         : staging(r), hot_staging(r), hot(r), tile_rows(r), tile_h64(r),
-          tile_part(r), tile_strs(r), tile_text_copy(r) {}
+          tile_part(r), tile_strs(r), tile_text_copy(r), own_part(r), own_rows(r),
+          flush_ids(r), flush_parts(r), flush_ends(r) {}
   };
 
   struct alignas(64) Partition {
@@ -254,8 +295,8 @@ class RadixGroupState {
   void FlushChunkToPartition(WorkerState& w, size_t p);
   void FlushHotToPartition(WorkerState& w, size_t p, bool allow_drain = true);
   void FlushAllHotCache(WorkerState& w, bool allow_drain = true);
-  void DrainPartitionTry(size_t p);
-  void DrainPartitionLoop(size_t p, bool recycle);
+  bool DrainPartitionTry(WorkerState& w, size_t p);
+  size_t DrainPartitionPass(size_t p);
   void EnsurePartitionInitialized(size_t p);
   void IngestStagedChunk(size_t p, const StagedChunk& chunk,
                          std::pmr::vector<int64_t>& kbuf,
@@ -276,6 +317,7 @@ class RadixGroupState {
   unsigned part_shift_;
   size_t chunk_rows_;
   size_t max_queued_bytes_;
+  size_t max_queued_rows_;
   size_t max_recycled_chunks_;
   std::atomic<size_t> queued_bytes_{0};
   std::pmr::vector<GroupContext> targets_;

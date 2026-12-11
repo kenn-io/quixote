@@ -683,7 +683,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         }
       }
       if (!finished_ && eof_ && !active_ && radix_active_.load(std::memory_order_acquire)) {
-        const auto result = RadixFinalizeStep(query, lock);
+        const auto result = RadixFinalizeStep(query, index, lock);
         if (result == InvokeResult::Ready) remaining = 0;
         return result;
       }
@@ -978,7 +978,16 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           ProfileScope build(output_->op, "GroupBy.RadixBuild", ProfilePhase::Build);
           auto& radix = *radix_;
           if (!radix.WorkerLocalFlushed(index)) radix.FlushLocalGroupState(index, groups_[index]);
-          radix.ScatterBatch(index, local.scratch, columns, begin, count, selection);
+          const size_t rows = selection ? selection->size() : count;
+          const auto own_rows = radix.ScatterBatch(index, local.scratch, columns, begin, count, selection, 4 * rows);
+          if (!own_rows.empty()) {
+            auto& own = groups_[index];
+            if (!own.state) {
+              own.Init(spillable ? static_cast<std::pmr::memory_resource*>(&spill_->context_memory[index])
+                                 : static_cast<std::pmr::memory_resource*>(resource_.get()), *plan_);
+            }
+            AccumulateGroups(local.scratch, *plan_, columns, begin, count, own_rows, *own.state);
+          }
         } else {
         auto& group = *groups_[index].state;
         const char* phase = "GroupBy.Build";
@@ -1796,23 +1805,30 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return InvokeResult::Ready;
   }
 
-  InvokeResult RadixFinalizeStep(QueryState& query, std::unique_lock<std::mutex>& lock) {
+  // One bounded step at end of input, so that a context returns to the
+  // scheduler between steps and a cancelled query stops. A context keeps the
+  // worker or partition it took until that is finished.
+  InvokeResult RadixFinalizeStep(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
+    constexpr size_t step_rows = 65536;
     auto radix = radix_;
+    auto& claim = radix->FinalClaim(index);
     if (!radix->AllEofWorkersFlushed()) {
-      const size_t w = radix->ClaimEofWorker();
-      if (w == SIZE_MAX) return InvokeResult::Waiting;
+      if (claim == SIZE_MAX && (claim = radix->ClaimEofWorker()) == SIZE_MAX) return InvokeResult::Waiting;
+      const size_t w = claim;
       ProfileScope phase(output_->op, "GroupBy.RadixBuild", ProfilePhase::Build);
       lock.unlock();
-      if (!radix->WorkerLocalFlushed(w)) radix->FlushLocalGroupState(w, groups_[w]);
+      if (!radix->FlushLocalGroupState(w, groups_[w], step_rows)) return InvokeResult::Ready;
       radix->FinishWorkerFlush(w);
+      claim = SIZE_MAX;
       if (radix->MarkWorkerFlushedEof()) query.Wake();
       return InvokeResult::Ready;
     }
-    const size_t p = radix->ClaimFinalPartition();
-    if (p == SIZE_MAX) return InvokeResult::Waiting;
+    if (claim == SIZE_MAX && (claim = radix->ClaimFinalPartition()) == SIZE_MAX) return InvokeResult::Waiting;
+    const size_t p = claim;
     ProfileScope drain(output_->op, "GroupBy.RadixDrain", ProfilePhase::Probe);
     lock.unlock();
-    radix->DrainPartitionFinal(p);
+    if (!radix->DrainPartitionFinal(p, step_rows)) return InvokeResult::Ready;
+    claim = SIZE_MAX;
     lock.lock();
     if (radix->MarkFinalPartitionDone()) {
       groups_.swap(radix->targets());
@@ -2347,7 +2363,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
               bitmap.reset();
               radix.spill_offset = 0;
             }
-            if (!radix.WorkerLocalFlushed(w) && groups_[w].state) {
+            if (groups_[w].state) {
               auto& state = *groups_[w].state;
               if (radix.spill_offset < state.SpillExtent()) {
                 auto batch = state.EncodePartials(budget_, spill.frame_schema, radix.spill_offset, 16384, frame_bytes);
