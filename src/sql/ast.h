@@ -145,6 +145,9 @@ struct SelectAst {
   std::optional<ExprAst> where;
   std::vector<ExprAst> group_by;
   bool group_by_all = false;
+  // Non-empty when GROUP BY uses ROLLUP, CUBE, GROUPING SETS, or ().
+  // Each inner vector is one grouping set (empty vector = grand-total set).
+  std::vector<std::vector<ExprAst>> grouping_sets;
   std::optional<ExprAst> having;
   std::vector<NamedWindowAst> windows;
   std::optional<ExprAst> qualify;

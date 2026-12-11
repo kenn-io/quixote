@@ -269,8 +269,12 @@ specification under `QUALIFY`.
 - `SELECT DISTINCT ON (keys) ...` follows DuckDB: `ORDER BY` need not start with
   the `DISTINCT ON` keys, and omitting `ORDER BY` keeps one arbitrary row per
   key.
+- `GROUP BY ROLLUP(...)`, `CUBE(...)`, `GROUPING SETS(...)`, `GROUP BY ()`, and
+  `GROUPING(...)` follow DuckDB (`GROUPING(...)` returns an `int64` bitmask).
+  Grouping sets expand up to 1,024 sets, read their input once per set, and are
+  not supported inside correlated subqueries.
 
-Not supported yet: `first()` (use `any_value()`).
+Not supported yet: `first()` (use `any_value()`), `GROUPING(...)` inside `IN (SELECT ...)`, and subqueries in grouping-set keys.
 
 ### Subqueries
 

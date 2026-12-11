@@ -498,3 +498,175 @@ def test_distinct_on_matches_duckdb():
         ]:
             with pytest.raises(NotImplementedError):
                 session.sql(bad_corr).collect()
+
+
+def test_grouping_sets_rollup_cube_matches_duckdb():
+    import datetime
+    import duckdb
+    g = pa.table({
+        "k1": pa.array(["a", "a", "b", None, "c"], pa.string()),
+        "k2": pa.array([1, 2, 1, 1, 1], pa.int64()),
+        "v": pa.array([10, 20, 30, 40, None], pa.int64()),
+    })
+    typed = pa.table({
+        "d": pa.array([datetime.date(2024, 1, 1), datetime.date(2024, 1, 2)], pa.date32()),
+        "dec": pa.array([Decimal("1.50"), Decimal("2.25")], pa.decimal128(10, 2)),
+        "b": pa.array([True, False], pa.bool_()),
+        "v": pa.array([10, 20], pa.int64()),
+    }, schema=pa.schema([
+        pa.field("d", pa.date32(), nullable=False),
+        pa.field("dec", pa.decimal128(10, 2), nullable=False),
+        pa.field("b", pa.bool_(), nullable=False),
+        pa.field("v", pa.int64(), nullable=False),
+    ]))
+    queries = [
+        # ROLLUP with real NULL in k1 beside rolled-up NULL, all-null value group k1='c', and grouping() bitmasks
+        "SELECT k1, k2, sum(v) AS s, count(v) AS cv, count(*) AS n, "
+        "grouping(k1) AS g1, grouping(k2) AS g2, grouping(k1, k2) AS g12, grouping(k2, k1) AS g21, grouping() AS gall "
+        "FROM g GROUP BY ROLLUP (k1, k2) ORDER BY g12, k1 NULLS LAST, k2 NULLS LAST",
+        # CUBE
+        "SELECT k1, k2, sum(v) AS s, count(*) AS n, grouping(k1, k2) AS g12 "
+        "FROM g GROUP BY CUBE (k1, k2) ORDER BY g12, k1 NULLS LAST, k2 NULLS LAST",
+        # GROUPING SETS (explicit tuples, bare expressions, duplicate sets)
+        "SELECT k1, k2, sum(v) AS s, grouping(k1, k2) AS g12 "
+        "FROM g GROUP BY GROUPING SETS ((k1), (k2), ()) ORDER BY g12, k1 NULLS LAST, k2 NULLS LAST",
+        "SELECT k1, k2, sum(v) AS s, grouping(k1, k2) AS g12 "
+        "FROM g GROUP BY GROUPING SETS ((k1, k2), (k1), ()) ORDER BY g12, k1 NULLS LAST, k2 NULLS LAST",
+        "SELECT k1, k2, sum(v) AS s "
+        "FROM g GROUP BY GROUPING SETS (k1, k2) ORDER BY k1 NULLS LAST, k2 NULLS LAST",
+        "SELECT k1, count(*) AS n FROM g GROUP BY GROUPING SETS ((k1), (k1)) ORDER BY k1 NULLS LAST",
+        "SELECT count(*) AS n FROM g GROUP BY GROUPING SETS ((), ())",
+        "SELECT sum(v) AS s, count(*) AS n FROM g GROUP BY ()",
+        # Combined Cartesian-product forms, composite tuples, nested GROUPING SETS, and parenthesized expressions
+        "SELECT k1, k2, sum(v) AS s, grouping(k1) AS g1, grouping(k2) AS g2 "
+        "FROM g GROUP BY k1, ROLLUP (k2) ORDER BY g2, k1 NULLS LAST, k2 NULLS LAST",
+        "SELECT k1, k2, sum(v) AS s, grouping(k1, k2) AS g12 "
+        "FROM g GROUP BY k1, GROUPING SETS ((k2), ()) ORDER BY g12, k1 NULLS LAST, k2 NULLS LAST",
+        "SELECT k1, k2, sum(v) AS s, grouping(k1, k2) AS g12 "
+        "FROM g GROUP BY ROLLUP ((k1, k2)) ORDER BY g12, k1 NULLS LAST, k2 NULLS LAST",
+        "SELECT k1, k2, sum(v) AS s, grouping(k1, k2) AS g12 "
+        "FROM g GROUP BY ROLLUP (k1), ROLLUP (k2) ORDER BY g12, k1 NULLS LAST, k2 NULLS LAST",
+        "SELECT k1, k2, sum(v) AS s, grouping(k1, k2) AS g12 "
+        "FROM g GROUP BY GROUPING SETS ((k1), ROLLUP (k2)) ORDER BY g12, k1 NULLS LAST, k2 NULLS LAST",
+        "SELECT k1, k2, sum(v) AS s, grouping(k1, k2) AS g12 "
+        "FROM g GROUP BY GROUPING SETS (GROUPING SETS ((k1)), CUBE (k2)) ORDER BY g12, k1 NULLS LAST, k2 NULLS LAST",
+        "SELECT (k2 + 1) * 2 AS e, count(*) AS n FROM g GROUP BY ROLLUP ((k2 + 1) * 2) ORDER BY e NULLS LAST",
+        "SELECT (k2) + 1 AS e, count(*) AS n FROM g GROUP BY GROUPING SETS ((k2) + 1, ()) ORDER BY e NULLS LAST",
+        "SELECT k1, sum(v) AS s, grouping(k1) AS g1 FROM g GROUP BY ROLLUP (k1, k1) ORDER BY g1, k1 NULLS LAST",
+        # Positional integers, expressions, aliases, CASE, HAVING, ORDER BY grouping(), and windows over grouping()
+        "SELECT k1, sum(v) AS s, grouping(k1) AS g1 FROM g GROUP BY ROLLUP (1) ORDER BY g1, k1 NULLS LAST",
+        "SELECT upper(k1) AS u, sum(v) AS s, grouping(u) AS gu FROM g GROUP BY ROLLUP (u) ORDER BY gu, u NULLS LAST",
+        "SELECT upper(k1) AS u, sum(v) AS s, grouping(upper(k1)) AS gu "
+        "FROM g GROUP BY ROLLUP (upper(k1)) ORDER BY gu, u NULLS LAST",
+        "SELECT k1, sum(v) AS s, CASE WHEN grouping(k1) = 1 THEN 'TOTAL' ELSE coalesce(k1, 'NULL_KEY') END AS lbl "
+        "FROM g GROUP BY ROLLUP (k1) ORDER BY lbl",
+        "SELECT k1, sum(v) AS s FROM g GROUP BY ROLLUP (k1) HAVING grouping(k1) = 1 OR sum(v) >= 30 "
+        "ORDER BY grouping(k1), k1 NULLS LAST",
+        "SELECT k1, rank() OVER (PARTITION BY grouping(k1) ORDER BY k1 NULLS LAST) AS rk "
+        "FROM g GROUP BY ROLLUP (k1) ORDER BY rk, k1 NULLS LAST",
+        "SELECT k1, sum(v) AS s, grouping(k1) AS g1 "
+        "FROM g GROUP BY ROLLUP (k1) "
+        "QUALIFY rank() OVER (PARTITION BY grouping(k1) ORDER BY sum(v) DESC NULLS LAST) = 1 "
+        "ORDER BY g1, k1 NULLS LAST",
+        # grouping() on plain GROUP BY (including ORDER BY grouping(...) and window PARTITION BY grouping(...))
+        "SELECT k1, k2, count(*) AS n, grouping(k1, k2) AS g12 "
+        "FROM g GROUP BY k1, k2 ORDER BY grouping(k1), k1 NULLS LAST, k2 NULLS LAST",
+        "SELECT k1, rank() OVER (PARTITION BY grouping(k1) ORDER BY k1 NULLS LAST) AS rk "
+        "FROM g GROUP BY k1 ORDER BY rk",
+        # No aggregates (including constant-only GROUP BY () needing the dummy count column)
+        "SELECT k1, k2 FROM g GROUP BY ROLLUP (k1, k2) ORDER BY k1 NULLS LAST, k2 NULLS LAST",
+        "SELECT 1 AS x FROM g GROUP BY ()",
+        "SELECT 1 AS x FROM g WHERE false GROUP BY ()",
+        # COUNT(DISTINCT) inside ROLLUP
+        "SELECT k1, count(DISTINCT v) AS dv, count(*) AS n, grouping(k1) AS g1 "
+        "FROM g GROUP BY ROLLUP (k1) ORDER BY g1, k1 NULLS LAST",
+        # Empty input
+        "SELECT k1, k2, count(*) AS n, sum(v) AS s, grouping(k1, k2) AS g12 FROM g WHERE false GROUP BY ROLLUP (k1, k2)",
+        "SELECT k1, k2, count(*) AS n, grouping(k1, k2) AS g12 FROM g WHERE false GROUP BY CUBE (k1, k2)",
+        "SELECT k1, k2, count(*) AS n FROM g WHERE false GROUP BY GROUPING SETS ((k1), (k2))",
+        "SELECT count(*) AS n FROM g WHERE false GROUP BY GROUPING SETS ((), ())",
+        "SELECT sum(v) AS s, count(*) AS n FROM g WHERE false GROUP BY ()",
+        "SELECT k1, k2 FROM g WHERE false GROUP BY ROLLUP (k1, k2)",
+        # Non-nullable typed keys rolled up to typed NULLs (date, decimal, bool)
+        "SELECT d, dec, b, count(*) AS n, grouping(d, dec, b) AS grp "
+        "FROM typed GROUP BY ROLLUP (d, dec, b) ORDER BY grp, d NULLS LAST, dec NULLS LAST, b NULLS LAST",
+    ]
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        for name, tbl in [("g", g), ("typed", typed)]:
+            db.register(name, tbl)
+            session.register(name, tbl)
+        for sql in queries:
+            got = pa.table(session.sql(sql).collect())
+            want = db.sql(sql).to_arrow_table()
+            assert got.to_pylist() == want.to_pylist(), sql
+            if "sum(" not in sql and "SELECT 1 AS x" not in sql:
+                assert got.schema.types == want.schema.types, sql
+
+        # Rolled-up non-nullable keys become nullable in the output schema, preserving exact types.
+        res_typed = pa.table(session.sql(
+            "SELECT d, dec, b, count(*) AS n, grouping(d, dec, b) AS grp FROM typed GROUP BY ROLLUP (d, dec, b)"
+        ).collect())
+        assert res_typed.schema.field("d") == pa.field("d", pa.date32(), nullable=True)
+        assert res_typed.schema.field("dec") == pa.field("dec", pa.decimal128(10, 2), nullable=True)
+        assert res_typed.schema.field("b") == pa.field("b", pa.bool_(), nullable=True)
+        assert res_typed.schema.field("grp").type == pa.int64()
+
+        # Parenthesized continuation with a '?' parameter must not count the parameter twice (ADBC).
+        adbc_mod = pytest.importorskip("adbc_driver_manager.dbapi")
+        import quixote.adbc as qadbc
+        with qadbc.connect() as conn, conn.cursor() as cur:
+            cur.adbc_ingest("g", g, mode="create")
+            param_schema = cur.adbc_prepare("SELECT count(*) AS n FROM g GROUP BY ROLLUP ((k2 + ?) * 2)")
+            assert len(param_schema) == 1
+            cur.execute("SELECT count(*) AS n FROM g GROUP BY ROLLUP ((k2 + ?) * 2) ORDER BY n", (1,))
+            assert cur.fetchall() == [(1,), (4,), (5,)]
+
+        # INSERT ... SELECT with a rolled-up constant must preserve the rolled-up NULL row.
+        session.execute("CREATE TABLE ins_dst (k VARCHAR)")
+        session.execute("INSERT INTO ins_dst SELECT 'x' AS k GROUP BY ROLLUP (k)")
+        assert pa.table(session.sql("SELECT k FROM ins_dst ORDER BY k NULLS FIRST").collect()).to_pydict() == {
+            "k": [None, "x"]
+        }
+        session.execute("CREATE TABLE ins_date (d DATE)")
+        session.execute("INSERT INTO ins_date SELECT DATE '2024-01-01' AS d GROUP BY ROLLUP (d)")
+        assert pa.table(session.sql("SELECT d FROM ins_date ORDER BY d NULLS FIRST").collect()).to_pydict() == {
+            "d": [None, datetime.date(2024, 1, 1)]
+        }
+
+        # Error cases
+        for bad in [
+            "SELECT sum(v) FROM g GROUP BY ROLLUP ()",
+            "SELECT sum(v) FROM g GROUP BY CUBE ()",
+            "SELECT sum(v) FROM g GROUP BY GROUPING SETS ()",
+            "SELECT grouping(k1) FROM g",
+            "SELECT grouping() FROM g GROUP BY ()",
+            "SELECT k1, sum(v), grouping(v) FROM g GROUP BY ROLLUP (k1)",
+            "SELECT k1, sum(v) FROM g WHERE grouping(k1) = 0 GROUP BY ROLLUP (k1)",
+            "SELECT k1, sum(grouping(k1)) FROM g GROUP BY ROLLUP (k1)",
+            "SELECT k1, k2, sum(v) FROM g GROUP BY GROUPING SETS ((k1), ())",
+            "SELECT k1 AS x, grouping(x) FROM g GROUP BY k1",
+            "SELECT grouping(x), k1 AS x FROM g GROUP BY k1",
+        ]:
+            with pytest.raises(ValueError):
+                session.sql(bad).collect()
+        with pytest.raises(ValueError, match="ROLLUP exceeds maximum grouping sets limit"):
+            cols = ", ".join(["k1"] * 1024)
+            session.sql(f"SELECT count(*) FROM g GROUP BY ROLLUP ({cols})").collect()
+        with pytest.raises(ValueError, match="CUBE exceeds maximum grouping sets limit"):
+            session.sql("SELECT count(*) FROM g GROUP BY CUBE (k1, k2, v, k1, k2, v, k1, k2, v, k1, k2)").collect()
+        with pytest.raises(ValueError, match="maximum grouping sets limit"):
+            session.sql("SELECT count(*) FROM g GROUP BY CUBE (k1, k2, v, k1, k2, v), CUBE (k1, k2, v, k1, k2)").collect()
+        for bad_corr in [
+            "SELECT k1 FROM g o WHERE EXISTS (SELECT k2 FROM g i WHERE i.k1 = o.k1 GROUP BY ROLLUP (k2))",
+            "SELECT k1 FROM g o WHERE EXISTS (SELECT 1 FROM g i GROUP BY ROLLUP (o.k1))",
+            "SELECT k1, (SELECT count(*) FROM g i WHERE i.k1 = o.k1 GROUP BY ROLLUP (i.k2)) FROM g o",
+            "SELECT k1 FROM g o WHERE o.k2 IN (SELECT i.k2 FROM g i WHERE i.k1 = o.k1 GROUP BY ROLLUP (i.k2))",
+            "SELECT k1 FROM g o WHERE o.k2 = ANY (SELECT i.k2 FROM g i WHERE i.k1 = o.k1 GROUP BY ROLLUP (i.k2))",
+            "SELECT k1 FROM g o WHERE (o.k1, o.k2) IN (SELECT i.k1, i.k2 FROM g i WHERE i.k1 = o.k1 GROUP BY ROLLUP (i.k1, i.k2))",
+            "SELECT k1 FROM g o WHERE (o.k1, o.k2) NOT IN (SELECT i.k1, i.k2 FROM g i WHERE i.k1 = o.k1 GROUP BY ROLLUP (i.k1, i.k2))",
+            "SELECT (SELECT 1) AS k, count(*) AS n FROM g GROUP BY ROLLUP (1)",
+            "SELECT (SELECT 1) AS k, count(*) AS n FROM g GROUP BY ROLLUP ((SELECT 1))",
+            "SELECT k2 + (SELECT 1) AS k, count(*) AS n FROM g GROUP BY GROUPING SETS ((1), ())",
+        ]:
+            with pytest.raises(NotImplementedError):
+                session.sql(bad_corr).collect()

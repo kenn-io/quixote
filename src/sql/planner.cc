@@ -1645,7 +1645,8 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       if (!dup) resolved_group_by.push_back(it.expr);
     }
   }
-  bool has_agg = !sel.group_by.empty() || !resolved_group_by.empty() || sel.having.has_value();
+  const bool has_grouping_sets = !sel.grouping_sets.empty();
+  bool has_agg = !sel.group_by.empty() || !resolved_group_by.empty() || has_grouping_sets || sel.having.has_value();
   if (!has_agg && qualify_ast && ContainsAggregate(*qualify_ast)) has_agg = true;
   if (!has_agg) {
     for (const auto& it : items) if (ContainsAggregate(it.expr)) { has_agg = true; break; }
@@ -1658,45 +1659,95 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   }
 
   // Helper to resolve GROUP BY positional integers & SELECT alias references (TPC-H Q15!).
-  if (has_agg && !sel.group_by_all) {
+  auto resolve_select_alias = [&](const ExprAst& g) -> std::optional<ExprAst> {
+    if (g.kind == ExprKind::Column && g.qualifier.empty() && g.physical.empty()) {
+      // Input columns take precedence; otherwise resolve unambiguous SELECT alias.
+      if (!ResolveColumn(rel.columns, "", g.text, g.pos, true)) {
+        const auto fg = detail::FoldAscii(g.text);
+        const SelectItemAst* alias_hit = nullptr;
+        size_t alias_cnt = 0;
+        for (const auto& it : items) {
+          if (!it.alias.empty() && detail::FoldAscii(it.alias) == fg) {
+            alias_hit = &it;
+            ++alias_cnt;
+          }
+        }
+        if (alias_cnt == 1) return alias_hit->expr;
+        if (alias_cnt > 1) Fail(g.pos, "ambiguous GROUP BY alias: " + g.text);
+      }
+    }
+    return std::nullopt;
+  };
+  auto resolve_gb_expr = [&](const ExprAst& g) -> ExprAst {
+    if (g.kind == ExprKind::Number && !g.flag) {
+      const int64_t idx = ParseSqlInt64(g.text, g.pos);
+      if (idx < 1 || static_cast<size_t>(idx) > items.size()) {
+        Fail(g.pos, "GROUP BY position " + std::to_string(idx) + " is out of range");
+      }
+      const auto& target = items[static_cast<size_t>(idx - 1)].expr;
+      if (ContainsAggregate(target) || ContainsWindow(target)) {
+        Fail(g.pos, "GROUP BY cannot reference an aggregate or window expression");
+      }
+      return target;
+    }
+    if (auto aliased = resolve_select_alias(g)) return *aliased;
+    return g;
+  };
+  auto find_key_index = [](const std::vector<ExprAst>& keys, const std::vector<ColumnRef>& scope,
+                           const ExprAst& expr) -> std::optional<size_t> {
+    auto resolve_col = [&](const ExprAst& c) -> const ColumnRef* {
+      if (c.kind != ExprKind::Column) return nullptr;
+      if (!c.physical.empty()) {
+        for (const auto& sc : scope) if (sc.physical == c.physical) return &sc;
+        return nullptr;
+      }
+      return ResolveColumn(scope, c.qualifier, c.text, c.pos, true);
+    };
+    const ColumnRef* expr_col = resolve_col(expr);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (AstStructurallyEqual(expr, keys[i])) return i;
+      if (expr_col) {
+        const ColumnRef* kc = resolve_col(keys[i]);
+        if (kc && kc->physical == expr_col->physical) return i;
+      }
+    }
+    return std::nullopt;
+  };
+
+  std::vector<std::vector<size_t>> grouping_set_key_indices;
+  if (has_agg && !sel.group_by_all && !has_grouping_sets) {
     for (const auto& g : sel.group_by) {
-      if (g.kind == ExprKind::Number && !g.flag) {
-        const int64_t idx = ParseSqlInt64(g.text, g.pos);
-        if (idx < 1 || static_cast<size_t>(idx) > items.size()) {
-          Fail(g.pos, "GROUP BY position " + std::to_string(idx) + " is out of range");
+      resolved_group_by.push_back(resolve_gb_expr(g));
+    }
+  } else if (has_grouping_sets) {
+    grouping_set_key_indices.reserve(sel.grouping_sets.size());
+    for (const auto& raw_set : sel.grouping_sets) {
+      std::vector<size_t> indices;
+      indices.reserve(raw_set.size());
+      for (const auto& raw_g : raw_set) {
+        ExprAst g = resolve_gb_expr(raw_g);
+        if (ContainsSubquery(g)) {
+          Fail(g.pos, "subqueries in grouping sets are not supported", ErrorCode::NotImplemented);
         }
-        const auto& target = items[static_cast<size_t>(idx - 1)].expr;
-        if (ContainsAggregate(target) || ContainsWindow(target)) {
-          Fail(g.pos, "GROUP BY cannot reference an aggregate or window expression");
-        }
-        resolved_group_by.push_back(target);
-        continue;
-      }
-      if (g.kind == ExprKind::Column && g.qualifier.empty() && g.physical.empty()) {
-        // Input columns take precedence; otherwise resolve unambiguous SELECT alias.
-        if (!ResolveColumn(rel.columns, "", g.text, g.pos, true)) {
-          const auto fg = detail::FoldAscii(g.text);
-          const SelectItemAst* alias_hit = nullptr;
-          size_t alias_cnt = 0;
-          for (const auto& it : items) {
-            if (!it.alias.empty() && detail::FoldAscii(it.alias) == fg) {
-              alias_hit = &it;
-              ++alias_cnt;
-            }
-          }
-          if (alias_cnt == 1) {
-            resolved_group_by.push_back(alias_hit->expr);
-            continue;
-          }
-          if (alias_cnt > 1) Fail(g.pos, "ambiguous GROUP BY alias: " + g.text);
+        if (auto found = find_key_index(resolved_group_by, rel.columns, g)) {
+          indices.push_back(*found);
+        } else {
+          indices.push_back(resolved_group_by.size());
+          resolved_group_by.push_back(std::move(g));
         }
       }
-      resolved_group_by.push_back(g);
+      grouping_set_key_indices.push_back(std::move(indices));
     }
   }
 
   // 4. Grouping & HAVING stage
   GroupEnv genv;
+  struct GroupingCallBinding {
+    ExprAst ast;
+    std::string physical;
+    std::vector<size_t> key_indices;
+  };
+  std::vector<GroupingCallBinding> grouping_calls;
   if (has_agg) {
     // Decorrelate subqueries in GROUP BY keys before grouping, and replace matching
     // SELECT / HAVING / ORDER BY expressions (such as GROUP BY 1 or GROUP BY alias)
@@ -1724,13 +1775,17 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
 
     // Bind GROUP BY key expressions and project them to fresh physical key columns.
     std::vector<Expr> gb_keys;
+    std::vector<Expr> gs_key_exprs;
+    std::vector<std::string> gs_key_phys;
+    std::vector<Type> gs_key_types;
     gb_keys.reserve(resolved_group_by.size());
     std::vector<ColumnRef> post_cols;
     // A key that the other keys determine, by a declared primary key, cannot
     // split a group. It is carried as one value per group instead of compared
     // for every row.
     std::vector<Expr> carried;
-    const auto determined = DeterminedGroupKeys(rel, resolved_group_by);
+    const auto determined = has_grouping_sets ? std::vector<bool>(resolved_group_by.size(), false)
+                                              : DeterminedGroupKeys(rel, resolved_group_by);
     for (size_t i = 0; i < resolved_group_by.size(); ++i) {
       auto kb = BindExpr(st, resolved_group_by[i], rel.columns);
       const bool key_untyped = kb.is_untyped_null && st.inferred_params && st.params.empty();
@@ -1738,8 +1793,15 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       if (key_untyped) CollectUntypedParams(kb, key_untyped_params);
       if (kb.is_untyped_null) kb = DefaultUntypedNull(st, std::move(kb), Type::Int32);
       std::string kphys = st.FreshCol("__gk");
-      if (determined[i]) carried.push_back(std::move(kb.expr).AnyValue().Alias(kphys));
-      else gb_keys.push_back(std::move(kb.expr).Alias(kphys));
+      if (has_grouping_sets) {
+        gs_key_exprs.push_back(std::move(kb.expr));
+        gs_key_phys.push_back(kphys);
+        gs_key_types.push_back(kb.type);
+      } else if (determined[i]) {
+        carried.push_back(std::move(kb.expr).AnyValue().Alias(kphys));
+      } else {
+        gb_keys.push_back(std::move(kb.expr).Alias(kphys));
+      }
       genv.keys.push_back({&resolved_group_by[i], kphys, kb.type, key_untyped, key_untyped_params});
       // Preserve qualifier/name if the group key was a bare column so post-agg refs still work.
       std::string q, n = kphys;
@@ -1807,7 +1869,64 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     for (const auto& o : eff_order_by) collect_from(collect_from, o.expr);
     for (const auto& d : eff_distinct_on) collect_from(collect_from, d);
 
-    // Execute GroupBy (keyed) or Select (global).
+    // Collect GROUPING(...) calls when grouping sets are present.
+    if (has_grouping_sets) {
+      auto collect_grouping = [&](auto& self, const ExprAst& ast) -> void {
+        if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists || ast.kind == ExprKind::InSubquery) {
+          return;
+        }
+        if (ast.kind == ExprKind::Call && !ast.window) {
+          const auto fn = detail::FoldAscii(ast.text);
+          if (fn == "count" || fn == "sum" || fn == "avg" || fn == "min" || fn == "max" ||
+              fn == "bool_and" || fn == "bool_or" ||
+              fn == "stddev" || fn == "stddev_samp" || fn == "stddev_pop" ||
+              fn == "var_samp" || fn == "variance" || fn == "var_pop" ||
+              fn == "any_value" || fn == "first") {
+            return;
+          }
+          if (fn == "grouping") {
+            if (ast.flag) Fail(ast.pos, "GROUPING() does not support DISTINCT");
+            if (ast.filter) Fail(ast.pos, "GROUPING() does not support FILTER");
+            if (ast.args.size() > 63) Fail(ast.pos, "GROUPING() supports at most 63 arguments");
+            for (const auto& existing : grouping_calls) {
+              if (AstStructurallyEqual(existing.ast, ast)) return;
+            }
+            std::vector<size_t> key_indices;
+            if (ast.args.empty()) {
+              if (resolved_group_by.empty()) Fail(ast.pos, "GROUPING() requires at least one grouping column");
+              if (resolved_group_by.size() > 63) Fail(ast.pos, "GROUPING() supports at most 63 grouping keys");
+              key_indices.reserve(resolved_group_by.size());
+              for (size_t i = 0; i < resolved_group_by.size(); ++i) key_indices.push_back(i);
+            } else {
+              key_indices.reserve(ast.args.size());
+              for (const auto& arg : ast.args) {
+                ExprAst resolved = resolve_select_alias(arg).value_or(arg);
+                auto idx = find_key_index(resolved_group_by, rel.columns, resolved);
+                if (!idx) Fail(arg.pos, "GROUPING() argument must appear in GROUP BY");
+                key_indices.push_back(*idx);
+              }
+            }
+            std::string gphys = st.FreshCol("__grp");
+            grouping_calls.push_back({ast, gphys, std::move(key_indices)});
+            post_cols.push_back({"", "", gphys, detail::FoldAscii(gphys), gphys, Type::Int64, false, true});
+            return;
+          }
+        }
+        for (const auto& a : ast.args) self(self, a);
+        if (ast.filter) self(self, *ast.filter);
+        if (ast.window) {
+          for (const auto& p : ast.window->partition_by) self(self, p);
+          for (const auto& o : ast.window->order_by) self(self, o.expr);
+        }
+      };
+      for (const auto& it : items) collect_grouping(collect_grouping, it.expr);
+      if (having_ast) collect_grouping(collect_grouping, *having_ast);
+      if (qualify_ast) collect_grouping(collect_grouping, *qualify_ast);
+      for (const auto& o : eff_order_by) collect_grouping(collect_grouping, o.expr);
+      for (const auto& d : eff_distinct_on) collect_grouping(collect_grouping, d);
+    }
+
+    // Execute GroupBy (keyed), Select (global), or UnionAll of per-set groupings (GROUPING SETS).
     std::vector<Expr> gb_aggs = std::move(carried);
     gb_aggs.reserve(gb_aggs.size() + genv.aggs.size());
     for (const auto& a : genv.aggs) {
@@ -1822,7 +1941,50 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       const auto& n = detail::ExprAccess::Get(e);
       return is_distinct(n.op) || (n.left && is_distinct(n.left->op));
     });
-    if (auto below = GroupBelowKeyJoins(st, rel, resolved_group_by, genv)) {
+    if (has_grouping_sets) {
+      // Group once per grouping set and UnionAll the results with typed NULLs for omitted keys
+      // and Int64 bitmasks for GROUPING(...) calls.
+      const bool need_dummy = resolved_group_by.empty() && gb_aggs.empty() && grouping_calls.empty();
+      const std::string dummy_cnt = need_dummy ? st.FreshCol("__gcnt") : "";
+      if (need_dummy) {
+        post_cols.push_back({"", "", dummy_cnt, detail::FoldAscii(dummy_cnt), dummy_cnt, Type::Int64, false, true});
+      }
+      std::optional<Query> combined;
+      for (size_t s = 0; s < grouping_set_key_indices.size(); ++s) {
+        std::vector<bool> in_set(resolved_group_by.size(), false);
+        for (size_t idx : grouping_set_key_indices[s]) in_set[idx] = true;
+        std::vector<Expr> set_keys;
+        for (size_t i = 0; i < resolved_group_by.size(); ++i) {
+          if (in_set[i]) set_keys.push_back(gs_key_exprs[i].Alias(gs_key_phys[i]));
+        }
+        std::vector<Expr> set_aggs = gb_aggs;
+        Query branch = rel.query;
+        if (set_keys.empty() && !has_distinct_agg) {
+          if (set_aggs.empty()) {
+            set_aggs.push_back(CountRows().Alias(need_dummy ? dummy_cnt : st.FreshCol("__gcnt")));
+          }
+          branch = branch.Select(std::move(set_aggs));
+        } else {
+          branch = branch.GroupBy(std::move(set_keys), std::move(set_aggs));
+        }
+        std::vector<Expr> proj;
+        proj.reserve(resolved_group_by.size() + genv.aggs.size() + grouping_calls.size() + (need_dummy ? 1 : 0));
+        for (size_t i = 0; i < resolved_group_by.size(); ++i) {
+          if (in_set[i]) proj.push_back(Col(gs_key_phys[i]));
+          else proj.push_back(LitNull(gs_key_types[i]).Alias(gs_key_phys[i]));
+        }
+        for (const auto& a : genv.aggs) proj.push_back(Col(a.physical));
+        for (const auto& gc : grouping_calls) {
+          int64_t mask = 0;
+          for (size_t idx : gc.key_indices) mask = (mask << 1) | (in_set[idx] ? 0 : 1);
+          proj.push_back(Lit(mask).Alias(gc.physical));
+        }
+        if (need_dummy) proj.push_back(Col(dummy_cnt));
+        branch = branch.Select(std::move(proj));
+        combined = combined ? combined->UnionAll(std::move(branch)) : std::move(branch);
+      }
+      rel.query = std::move(*combined);
+    } else if (auto below = GroupBelowKeyJoins(st, rel, resolved_group_by, genv)) {
       rel.query = std::move(*below);
     } else if (gb_keys.empty() && !has_distinct_agg) {
       // Global aggregation (including implicit grouping for SELECT 1 FROM t HAVING ... without aggregates!).
@@ -1882,6 +2044,42 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       }
       if (ast.kind == ExprKind::Call && !ast.window) {
         const auto fn = detail::FoldAscii(ast.text);
+        if (fn == "grouping") {
+          if (has_grouping_sets) {
+            for (const auto& gc : grouping_calls) {
+              if (AstStructurallyEqual(gc.ast, ast)) {
+                ExprAst col;
+                col.kind = ExprKind::Column;
+                col.pos = ast.pos;
+                col.text = gc.physical;
+                col.physical = gc.physical;
+                return col;
+              }
+            }
+          } else {
+            if (sel.group_by.empty() && !sel.group_by_all) Fail(ast.pos, "GROUPING() requires a GROUP BY clause");
+            if (ast.flag) Fail(ast.pos, "GROUPING() does not support DISTINCT");
+            if (ast.filter) Fail(ast.pos, "GROUPING() does not support FILTER");
+            if (ast.args.size() > 63) Fail(ast.pos, "GROUPING() supports at most 63 arguments");
+            for (const auto& arg : ast.args) {
+              if (!find_key_index(resolved_group_by, pre_cols, arg)) {
+                Fail(arg.pos, "GROUPING() argument must appear in GROUP BY");
+              }
+            }
+            ExprAst zero;
+            zero.kind = ExprKind::Number;
+            zero.pos = ast.pos;
+            zero.text = "0";
+            // Wrap in a resolved Int64 cast so ORDER BY grouping(...) does not treat 0 as a column position.
+            ExprAst typed_zero;
+            typed_zero.kind = ExprKind::Cast;
+            typed_zero.pos = ast.pos;
+            typed_zero.text = "bigint";
+            typed_zero.resolved_type = std::make_shared<const Type>(Type::Int64);
+            typed_zero.args.push_back(std::move(zero));
+            return typed_zero;
+          }
+        }
         if (fn == "count" || fn == "sum" || fn == "avg" || fn == "min" || fn == "max" ||
             fn == "bool_and" || fn == "bool_or" ||
             fn == "stddev" || fn == "stddev_samp" || fn == "stddev_pop" ||
@@ -2584,7 +2782,7 @@ QueryAst InsertQuery(const QueryAst& source, const Schema& table, const std::vec
   auto inner = std::make_shared<QueryAst>(source);
   const auto* select = std::get_if<SelectAst>(&inner->body);
   const auto constant_item = [&](size_t j) -> const ExprAst* {
-    if (!select || select->items.size() != source_count) return nullptr;
+    if (!select || !select->grouping_sets.empty() || select->items.size() != source_count) return nullptr;
     const auto& expr = select->items[j].expr;
     const bool constant = expr.kind == ExprKind::Null || expr.kind == ExprKind::String || expr.kind == ExprKind::Param;
     return constant ? &expr : nullptr;
@@ -3375,6 +3573,9 @@ void CollectUnboundQueryConstraints(PlannerState& st, const QueryAst& q) {
     for (const auto& it : sel->items) CollectUnboundExprConstraints(st, it.expr);
     if (sel->where) CollectUnboundExprConstraints(st, *sel->where, Type::Boolean);
     for (const auto& g : sel->group_by) CollectUnboundExprConstraints(st, g);
+    for (const auto& gs : sel->grouping_sets) {
+      for (const auto& g : gs) CollectUnboundExprConstraints(st, g);
+    }
     if (sel->having) CollectUnboundExprConstraints(st, *sel->having, Type::Boolean);
     for (const auto& nw : sel->windows) {
       for (const auto& p : nw.spec.partition_by) CollectUnboundExprConstraints(st, p);

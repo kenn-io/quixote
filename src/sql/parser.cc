@@ -796,15 +796,7 @@ class Parser {
     if (MatchKw("where")) sel.where = ParseExpr();
     if (MatchKw("group")) {
       ExpectKw("by");
-      if (MatchKw("all")) {
-        if (AtSym(",")) Fail(Peek().pos, "GROUP BY ALL cannot be combined with other GROUP BY expressions");
-        sel.group_by_all = true;
-      } else {
-        do {
-          if (AtKw("all")) Fail(Peek().pos, "GROUP BY ALL cannot be combined with other GROUP BY expressions");
-          sel.group_by.push_back(ParseExpr());
-        } while (MatchSym(","));
-      }
+      ParseGroupByClause(sel);
     }
     if (MatchKw("having")) sel.having = ParseExpr();
     if (MatchKw("window")) {
@@ -824,6 +816,159 @@ class Parser {
     q.pos = sel.pos;
     q.body = std::move(sel);
     return q;
+  }
+
+  static constexpr size_t kMaxGroupingSets = 1024;
+
+  // Parses one item inside ROLLUP(...), CUBE(...), or GROUPING SETS(...):
+  // (), (e1, e2, ...), or a single expression (including parenthesized expressions like (a + 1) * 2).
+  std::vector<ExprAst> ParseGroupingTuple() {
+    if (AtSym("(")) {
+      if (AtSym(")", 1)) {
+        Advance();
+        Advance();
+        return {};
+      }
+      const size_t saved = pos_;
+      const size_t saved_params = param_count_;
+      const bool saved_qmark = seen_qmark_;
+      const bool saved_numbered = seen_numbered_;
+      Advance();  // '('
+      ExprAst first = ParseExpr();
+      if (MatchSym(",")) {
+        std::vector<ExprAst> elems;
+        elems.push_back(std::move(first));
+        do { elems.push_back(ParseExpr()); } while (MatchSym(","));
+        ExpectSym(")");
+        return elems;
+      }
+      if (MatchSym(")") && (AtSym(",") || AtSym(")"))) {
+        return {std::move(first)};
+      }
+      // Parenthesized expression continues (e.g. (a + 1) * 2): rewind and parse as one expr.
+      pos_ = saved;
+      param_count_ = saved_params;
+      seen_qmark_ = saved_qmark;
+      seen_numbered_ = saved_numbered;
+    }
+    return {ParseExpr()};
+  }
+
+  std::vector<std::vector<ExprAst>> ParseGroupingElement(bool& has_sets) {
+    DepthGuard guard(depth_, Peek().pos);
+    const Position p = Peek().pos;
+    if ((AtKw("rollup") || AtKw("cube")) && AtSym("(", 1)) {
+      const bool is_cube = AtKw("cube");
+      has_sets = true;
+      Advance();
+      ExpectSym("(");
+      if (AtSym(")")) Fail(p, std::string(is_cube ? "CUBE" : "ROLLUP") + " requires at least one expression");
+      std::vector<std::vector<ExprAst>> elems;
+      do { elems.push_back(ParseGroupingTuple()); } while (MatchSym(","));
+      ExpectSym(")");
+      std::vector<std::vector<ExprAst>> out;
+      if (!is_cube) {
+        if (elems.size() + 1 > kMaxGroupingSets) {
+          Fail(p, "ROLLUP exceeds maximum grouping sets limit (1024)");
+        }
+        out.reserve(elems.size() + 1);
+        for (size_t k = elems.size() + 1; k-- > 0;) {
+          std::vector<ExprAst> gs;
+          for (size_t i = 0; i < k; ++i) {
+            gs.insert(gs.end(), elems[i].begin(), elems[i].end());
+          }
+          out.push_back(std::move(gs));
+        }
+      } else {
+        if (elems.size() > 10) Fail(p, "CUBE exceeds maximum grouping sets limit (1024)");
+        const size_t total = size_t{1} << elems.size();
+        out.reserve(total);
+        for (size_t mask = total; mask-- > 0;) {
+          std::vector<ExprAst> gs;
+          for (size_t i = 0; i < elems.size(); ++i) {
+            if ((mask >> (elems.size() - 1 - i)) & 1u) {
+              gs.insert(gs.end(), elems[i].begin(), elems[i].end());
+            }
+          }
+          out.push_back(std::move(gs));
+        }
+      }
+      return out;
+    }
+    if (AtKw("grouping") && AtKw("sets", 1) && AtSym("(", 2)) {
+      has_sets = true;
+      Advance();
+      Advance();
+      ExpectSym("(");
+      if (AtSym(")")) Fail(p, "GROUPING SETS requires at least one grouping set");
+      std::vector<std::vector<ExprAst>> out;
+      do {
+        if ((AtKw("rollup") || AtKw("cube")) && AtSym("(", 1)) {
+          auto child = ParseGroupingElement(has_sets);
+          if (out.size() + child.size() > kMaxGroupingSets) {
+            Fail(p, "GROUPING SETS exceeds maximum grouping sets limit (1024)");
+          }
+          for (auto& s : child) out.push_back(std::move(s));
+        } else if (AtKw("grouping") && AtKw("sets", 1) && AtSym("(", 2)) {
+          auto child = ParseGroupingElement(has_sets);
+          if (out.size() + child.size() > kMaxGroupingSets) {
+            Fail(p, "GROUPING SETS exceeds maximum grouping sets limit (1024)");
+          }
+          for (auto& s : child) out.push_back(std::move(s));
+        } else {
+          if (out.size() + 1 > kMaxGroupingSets) {
+            Fail(p, "GROUPING SETS exceeds maximum grouping sets limit (1024)");
+          }
+          out.push_back(ParseGroupingTuple());
+        }
+      } while (MatchSym(","));
+      ExpectSym(")");
+      return out;
+    }
+    if (AtSym("(") && AtSym(")", 1)) {
+      has_sets = true;
+      Advance();
+      Advance();
+      return {{}};
+    }
+    return {{ParseExpr()}};
+  }
+
+  void ParseGroupByClause(SelectAst& sel) {
+    const Position p = Peek().pos;
+    if (MatchKw("all")) {
+      if (AtSym(",")) Fail(Peek().pos, "GROUP BY ALL cannot be combined with other GROUP BY expressions");
+      sel.group_by_all = true;
+      return;
+    }
+    bool has_sets = false;
+    std::vector<std::vector<std::vector<ExprAst>>> elements;
+    do {
+      if (AtKw("all")) Fail(Peek().pos, "GROUP BY ALL cannot be combined with other GROUP BY expressions");
+      elements.push_back(ParseGroupingElement(has_sets));
+    } while (MatchSym(","));
+    if (!has_sets) {
+      sel.group_by.reserve(elements.size());
+      for (auto& el : elements) sel.group_by.push_back(std::move(el[0][0]));
+      return;
+    }
+    std::vector<std::vector<ExprAst>> product = {{}};
+    for (const auto& el : elements) {
+      if (el.size() > 0 && product.size() > kMaxGroupingSets / el.size()) {
+        Fail(p, "GROUP BY exceeds maximum grouping sets limit (1024)");
+      }
+      std::vector<std::vector<ExprAst>> next;
+      next.reserve(product.size() * el.size());
+      for (const auto& lhs : product) {
+        for (const auto& rhs : el) {
+          std::vector<ExprAst> combined = lhs;
+          combined.insert(combined.end(), rhs.begin(), rhs.end());
+          next.push_back(std::move(combined));
+        }
+      }
+      product = std::move(next);
+    }
+    sel.grouping_sets = std::move(product);
   }
 
   void ParseOrderLimitOffset(QueryAst& q) {
