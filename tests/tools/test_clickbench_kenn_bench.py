@@ -107,6 +107,13 @@ def test_corpus_phase_and_sha256_verification_rejects_tampering_and_stray_files(
         kenn_bench._verify_clickbench_corpus(corpus_dir, manifest)
     stray.unlink()
 
+    # Unlisted symlink pointing to a listed partition is also rejected so the scan cannot double-read it.
+    alias = corpus_dir / "tables" / "hits" / "hits_alias.parquet"
+    alias.symlink_to(part0)
+    with pytest.raises(ValueError, match="unexpected unverified parquet files"):
+        kenn_bench._verify_clickbench_corpus(corpus_dir, manifest)
+    alias.unlink()
+
     # Tampering with a golden file breaks verification.
     q00 = corpus_dir / "golden" / "q00.parquet"
     orig_q00 = q00.read_bytes()
@@ -242,19 +249,37 @@ def test_run_phase_writes_benchdb_records_with_verified_synthetic_corpus(
         "--query-memory-limit", "1 GiB",
     ])
 
+    # Partial query runs omit clickbench-total so subset sums cannot masquerade as a full 43-query total.
     records = json.loads((results_dir / "clickbench.json").read_text(encoding="utf-8"))
     assert [r["tags"]["name"] for r in records] == [
         "clickbench-q00",
         "clickbench-q01",
         "clickbench-q24",
-        "clickbench-total",
     ]
     for rec in records:
         assert rec["stats"]["unit"] == "s"
         assert rec["stats"]["iterations"] == 2
         assert len(rec["stats"]["data"]) == 2
         assert all(isinstance(v, float) and v > 0 for v in rec["stats"]["data"])
-    # Each clickbench-total sample equals the sum of the selected queries in that iteration.
-    for idx in range(2):
-        expected_sum = sum(records[q]["stats"]["data"][idx] for q in range(3))
-        assert records[3]["stats"]["data"][idx] == pytest.approx(expected_sum)
+
+    # Full 43-query runs emit clickbench-q00..q42 plus clickbench-total equal to their per-iteration sum.
+    full_results_dir = tmp_path / "results-full"
+    kenn_bench.main([
+        "run",
+        "--build-out", str(tmp_path / "build"),
+        "--corpus-dir", str(corpus_dir),
+        "--results-dir", str(full_results_dir),
+        "--scratch-dir", str(scratch_dir),
+        "--iterations", "1",
+        "--threads", "2",
+        "--io-threads", "2",
+        "--memory-limit", "2 GiB",
+        "--query-memory-limit", "1 GiB",
+    ])
+    full_records = json.loads((full_results_dir / "clickbench.json").read_text(encoding="utf-8"))
+    assert [r["tags"]["name"] for r in full_records] == [
+        *[f"clickbench-q{qid:02d}" for qid in range(43)],
+        "clickbench-total",
+    ]
+    expected_total = sum(r["stats"]["data"][0] for r in full_records[:43])
+    assert full_records[43]["stats"]["data"] == [pytest.approx(expected_total)]

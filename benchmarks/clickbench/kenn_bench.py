@@ -58,26 +58,32 @@ def _verify_clickbench_corpus(
     if not hits_root.is_dir():
         raise ValueError(f"{corpus_dir}: missing hits partition directory {hits_root}")
 
-    expected_partitions: set[Path] = set()
+    expected_partition_names: set[str] = set()
     for entry in files_meta:
         if not isinstance(entry, dict) or not entry.get("file") or not entry.get("sha256"):
             raise ValueError(f"{corpus_dir}: malformed partition entry in manifest: {entry!r}")
         rel = str(entry["file"])
-        resolved = (corpus_dir / rel).resolve()
-        if resolved.parent != hits_root or resolved.suffix != ".parquet":
+        raw_path = corpus_dir / rel
+        resolved = raw_path.resolve()
+        if (
+            raw_path.parent.resolve() != hits_root
+            or resolved.parent != hits_root
+            or raw_path.suffix != ".parquet"
+            or resolved.suffix != ".parquet"
+        ):
             raise ValueError(f"{corpus_dir}: partition path outside tables/hits: {rel!r}")
         if not resolved.is_file():
             raise ValueError(f"{corpus_dir}: missing partition file {resolved}")
         actual_sha = _sha256_file(resolved)
         if actual_sha != entry["sha256"]:
             raise ValueError(
-                f"{corpus_dir}: partition {resolved.name} sha256 mismatch: "
+                f"{corpus_dir}: partition {raw_path.name} sha256 mismatch: "
                 f"expected {entry['sha256']}, got {actual_sha}"
             )
-        expected_partitions.add(resolved)
+        expected_partition_names.add(raw_path.name)
 
-    actual_partitions = {p.resolve() for p in hits_root.glob("*.parquet")}
-    unexpected = sorted(p.name for p in actual_partitions - expected_partitions)
+    actual_partition_names = {p.name for p in hits_root.glob("*.parquet")}
+    unexpected = sorted(actual_partition_names - expected_partition_names)
     if unexpected:
         raise ValueError(f"{corpus_dir}: unexpected unverified parquet files in tables/hits: {unexpected}")
 
@@ -299,16 +305,17 @@ def cmd_run(args: argparse.Namespace) -> None:
                 },
             }
         )
-    records.append(
-        {
-            "tags": {"name": "clickbench-total"},
-            "stats": {
-                "data": total_samples,
-                "unit": "s",
-                "iterations": args.iterations,
-            },
-        }
-    )
+    if set(qids) == set(CLICKBENCH_SPECS):
+        records.append(
+            {
+                "tags": {"name": "clickbench-total"},
+                "stats": {
+                    "data": total_samples,
+                    "unit": "s",
+                    "iterations": args.iterations,
+                },
+            }
+        )
 
     out_path = results_dir / "clickbench.json"
     out_path.write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
