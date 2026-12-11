@@ -103,7 +103,12 @@ class RadixGroupState {
     Int128 sums[4]{};
   };
 
+  // `targets_resource` allocates the vector that targets() returns, and only
+  // that: the pipeline swaps it with its own vector of groups, which standard
+  // containers allow only between equal resources. The tables in it, and all
+  // else, use `table_resource`.
   RadixGroupState(std::pmr::memory_resource* table_resource,
+                  std::pmr::memory_resource* targets_resource,
                   std::shared_ptr<QueryBudget> budget,
                   const BoundPlan& plan,
                   size_t contexts,
@@ -132,8 +137,10 @@ class RadixGroupState {
   // Evaluates keys and aggregate inputs in L1-friendly 1,024-row tiles,
   // scatters rows into per-partition staged chunks, and triggers non-blocking
   // incremental partition drains when queued rows or bytes cross thresholds.
-  // The call drains at most about `drain_rows` rows, so that one invocation
-  // stays near the size of its batch whatever the other contexts queue.
+  // The call drains about `drain_rows` rows at most: it starts no pass once
+  // it has drained that many, and a pass takes whole chunks up to what is
+  // left. So one invocation stays near the size of its batch whatever the
+  // other contexts queue.
   //
   // Returns the rows the caller must add to the context's own GroupState, as
   // a selection of the batch. They belong to partitions that receive rows
@@ -296,7 +303,8 @@ class RadixGroupState {
   void FlushHotToPartition(WorkerState& w, size_t p, bool allow_drain = true);
   void FlushAllHotCache(WorkerState& w, bool allow_drain = true);
   bool DrainPartitionTry(WorkerState& w, size_t p);
-  size_t DrainPartitionPass(size_t p);
+  size_t DrainPartitionPass(size_t p, size_t max_rows);
+  void DrainOrTakeBack(WorkerState& w, size_t p, size_t p_rows, size_t total_q);
   void EnsurePartitionInitialized(size_t p);
   void IngestStagedChunk(size_t p, const StagedChunk& chunk,
                          std::pmr::vector<int64_t>& kbuf,

@@ -151,6 +151,7 @@ std::optional<std::pair<size_t, size_t>> RadixGroupState::ChooseConfig(
 }
 
 RadixGroupState::RadixGroupState(std::pmr::memory_resource* table_resource,
+                                 std::pmr::memory_resource* targets_resource,
                                  std::shared_ptr<QueryBudget> budget,
                                  const BoundPlan& plan,
                                  size_t contexts,
@@ -171,7 +172,7 @@ RadixGroupState::RadixGroupState(std::pmr::memory_resource* table_resource,
       max_recycled_chunks_(std::clamp<size_t>(
           max_queued_bytes / std::max<size_t>(1, partitions * chunk_rows * layout_.row_stride * 2),
           1, kMaxRecycledChunks)),
-      targets_(partitions, table_resource),
+      targets_(partitions, targets_resource),
       partitions_(table_resource),
       workers_(table_resource) {
   for (size_t p = 0; p < partitions; ++p) {
@@ -267,16 +268,7 @@ void RadixGroupState::FlushChunkToPartition(WorkerState& w, size_t p) {
     }
   }
   if (p_rows >= kDrainThresholdRows || total_q >= max_queued_bytes_) {
-    // Rows reach this partition faster than one context at a time can group
-    // them when this context could not drain it and its queue is past the
-    // limit. Waiting for the drain would park this context, and queueing more
-    // would grow without bound. From here this context groups the partition's
-    // rows itself, as it did before the partitions existed.
-    if (!DrainPartitionTry(w, p) &&
-        (p_rows >= max_queued_rows_ || total_q / 2 >= max_queued_bytes_)) {
-      w.own_part[p] = 1;
-      w.owns_parts = true;
-    }
+    DrainOrTakeBack(w, p, p_rows, total_q);
     if (queued_bytes_.load(std::memory_order_relaxed) >= max_queued_bytes_) {
       for (size_t off = 1; off < num_partitions_ && w.drain_rows; ++off) {
         const size_t q = (p + off) & (num_partitions_ - 1);
@@ -286,6 +278,21 @@ void RadixGroupState::FlushChunkToPartition(WorkerState& w, size_t p) {
         }
       }
     }
+  }
+}
+
+// Rows reach a partition faster than one context at a time can group them
+// when this context could not drain it and its queue is past the limit.
+// Waiting for the drain would park this context, and queueing more would grow
+// without bound. From here this context groups the partition's rows itself,
+// as it did before the partitions existed. That holds for the rows the cache
+// of repeated keys would take as well: what the cache already holds for the
+// partition still reaches it when the cache gives those keys up.
+void RadixGroupState::DrainOrTakeBack(WorkerState& w, size_t p, size_t p_rows, size_t total_q) {
+  if (!DrainPartitionTry(w, p) &&
+      (p_rows >= max_queued_rows_ || total_q / 2 >= max_queued_bytes_)) {
+    w.own_part[p] = 1;
+    w.owns_parts = true;
   }
 }
 
@@ -308,7 +315,8 @@ void RadixGroupState::FlushHotToPartition(WorkerState& w, size_t p, bool allow_d
       part.free_hot_chunks.pop_back();
     }
   }
-  if (allow_drain && (p_rows >= kDrainThresholdRows || total_q >= max_queued_bytes_)) DrainPartitionTry(w, p);
+  if (allow_drain && (p_rows >= kDrainThresholdRows || total_q >= max_queued_bytes_))
+    DrainOrTakeBack(w, p, p_rows, total_q);
 }
 
 void RadixGroupState::FlushAllHotCache(WorkerState& w, bool allow_drain) {
@@ -1042,7 +1050,7 @@ void RadixGroupState::IngestHotRows(size_t p, std::span<const HotEvictedRow> row
   }
 }
 
-size_t RadixGroupState::DrainPartitionPass(size_t p) {
+size_t RadixGroupState::DrainPartitionPass(size_t p, size_t max_rows) {
   auto& part = partitions_[p];
   auto& kbuf = part.drain_kbuf;
   auto& vbuf = part.drain_vbuf;
@@ -1059,10 +1067,28 @@ size_t RadixGroupState::DrainPartitionPass(size_t p) {
   {
     std::lock_guard lock(part.mu);
     if (part.partial_batches.empty() && part.hot_queue.empty() && part.queue.empty()) return 0;
-    partials.swap(part.partial_batches);
-    hot_chunks.swap(part.hot_queue);
-    chunks.swap(part.queue);
-    rows = part.queued_rows.exchange(0, std::memory_order_relaxed);
+    const size_t queued = part.queued_rows.load(std::memory_order_relaxed);
+    if (queued <= max_rows) {
+      partials.swap(part.partial_batches);
+      hot_chunks.swap(part.hot_queue);
+      chunks.swap(part.queue);
+      part.queued_rows.store(0, std::memory_order_relaxed);
+      rows = queued;
+    } else {
+      // More is queued than this caller may group. Take whole batches and
+      // chunks until the rows are enough, and leave the others for a later pass.
+      auto take = [&](auto& from, auto& to, auto count) {
+        while (rows < max_rows && !from.empty()) {
+          rows += count(from.back());
+          to.push_back(std::move(from.back()));
+          from.pop_back();
+        }
+      };
+      take(part.partial_batches, partials, [](const Batch& batch) { return size_t(batch.num_rows()); });
+      take(part.hot_queue, hot_chunks, [](const HotChunk& chunk) { return chunk.rows.size(); });
+      take(part.queue, chunks, [](const StagedChunk& chunk) { return size_t(chunk.count); });
+      part.queued_rows.store(queued - std::min(queued, rows), std::memory_order_relaxed);
+    }
   }
   size_t popped_bytes = 0;
   for (const auto& hc : hot_chunks) popped_bytes += hc.queued_bytes;
@@ -1115,7 +1141,7 @@ bool RadixGroupState::DrainPartitionTry(WorkerState& w, size_t p) {
   // A pass that throws stops between a group's key and its aggregate slots.
   // The claim is not released then: no context may read this partition again,
   // and the query fails with the error the pass raised.
-  const size_t rows = DrainPartitionPass(p);
+  const size_t rows = DrainPartitionPass(p, w.drain_rows);
   part.draining.store(false, std::memory_order_release);
   w.drain_rows -= std::min(w.drain_rows, rows);
   return true;

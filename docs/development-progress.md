@@ -252,6 +252,12 @@ the same before and after: `GROUP BY l_orderkey` (316–399 and 306–324 ms),
 `o_clerk, o_orderstatus` (114–149 and 112–127 ms), `l_returnflag,
 l_linestatus` (38–44 and 38–40 ms) and `l_suppkey` (158–202 and 146–187 ms).
 
+A later change limits each drain to the rows its caller may group and extends
+the take-back to keys that go through the cache. The string-key queries were
+measured before it. Five alternating rounds of three of them, under load
+averages of 55 to 82, showed no difference outside the spread between rounds
+(390–673 ms before and 401–498 ms after for the skewed string key).
+
 Voluntary context switches rose in most partitioned queries: from 800–900 to
 2,500–4,100 a run for `GROUP BY o_custkey`, from 3,600–4,100 to 5,700–8,300
 for `o_comment`, and from 1,900–2,100 to 8,000–13,200 for the skewed integer

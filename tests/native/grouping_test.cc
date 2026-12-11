@@ -1347,18 +1347,18 @@ void PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext() {
   const Schema numbers{{{"v", Type::Int64, false, {}}}, {}};
   const auto plan = BindGroupBy(BindInput(schema), {Col("s")}, {Col("v").Sum(), CountRows()});
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
-  BudgetResource resource(budget);
-  constexpr size_t partitions = 16, chunk_rows = 64, queue_bytes = 64 << 10, rows = 4096;
-  RadixGroupState radix(&resource, budget, plan, 2, partitions, chunk_rows, queue_bytes);
+  BudgetResource resource(budget), results(budget);
+  constexpr size_t partitions = 16, chunk_rows = 64, queue_bytes = 64 << 10, batch_rows = 4096;
+  RadixGroupState radix(&resource, &results, budget, plan, 2, partitions, chunk_rows, queue_bytes);
   KernelScratch scratch(&resource);
   std::array<GroupContext, 2> own;
   std::map<std::string, std::pair<int64_t, int64_t>> expected;
-  // Seven rows of eight share one key. The others take `distinct` keys in turn.
-  auto feed = [&](size_t worker, size_t first, size_t distinct, size_t drain_rows) {
+  // One row of `every` takes one of 6,000 keys in turn. The others share a key.
+  auto feed = [&](size_t worker, size_t first, size_t rows, size_t every, size_t drain_rows) {
     std::vector<Cell> values;
     std::vector<std::string> keys;
     for (size_t i = first; i < first + rows; ++i) {
-      keys.push_back(i % 8 ? "the key most rows share" : "key-" + std::to_string(i / 8 % distinct));
+      keys.push_back(i % every ? "the key most rows share" : "key-" + std::to_string(i / every % 6000));
       values.push_back(int64_t(i % 5));
       auto& total = expected[keys.back()];
       total.first += int64_t(i % 5);
@@ -1376,15 +1376,21 @@ void PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext() {
   };
   size_t kept = 0;
   for (size_t batch = 0; batch < 16; ++batch) {
-    kept = feed(0, batch * rows, 6000, 0);
+    kept = feed(0, batch * batch_rows, batch_rows, 8, 0);
     // The limit is twice the target and one more chunk for each partition.
     // Queued without limit, these batches would hold over 5 MiB.
     CHECK(radix.queued_bytes() <= 4 * queue_bytes);
   }
   // By now the context keeps every row of the shared key.
-  CHECK(kept >= rows / 8 * 7);
+  CHECK(kept >= batch_rows / 8 * 7);
+  // A context that may drain one chunk's rows queues one chunk of the shared
+  // key. It takes about that much from the queue and leaves the rest of it.
+  const size_t queued = radix.queued_bytes();
+  CHECK(feed(1, 1, chunk_rows, SIZE_MAX, chunk_rows) == 0);
+  CHECK(radix.queued_bytes() >= queued - queued / 8);
   // A context that drains its share queues the same keys and takes none back.
-  for (size_t batch = 0; batch < 4; ++batch) CHECK(feed(1, batch * rows, 6000, 4 * rows) == 0);
+  for (size_t batch = 0; batch < 4; ++batch)
+    CHECK(feed(1, batch * batch_rows, batch_rows, 8, 4 * batch_rows) == 0);
   // End of input goes in steps, as the pipeline takes them between returns
   // to the scheduler.
   for (size_t worker = 0; worker < 2; ++worker) {
@@ -1396,8 +1402,16 @@ void PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext() {
   size_t drain_steps = 0;
   for (size_t p = 0; p < partitions; ++p) {
     do ++drain_steps; while (!radix.DrainPartitionFinal(p, 100));
-    if (!radix.targets()[p].state) continue;
-    const auto& groups = *radix.targets()[p].state;
+  }
+  // The pipeline takes the partitions as its result by a swap with its own
+  // vector, which needs the two to allocate from one resource. The tables
+  // stay on the other.
+  std::pmr::vector<GroupContext> result(&results);
+  CHECK(radix.targets().get_allocator() == result.get_allocator());
+  result.swap(radix.targets());
+  for (size_t p = 0; p < partitions; ++p) {
+    if (!result[p].state) continue;
+    const auto& groups = *result[p].state;
     for (size_t id = 0; id < groups.size(); ++id) {
       // Each key is in one partition only, so it is found once.
       const auto found = expected.find(std::string(groups.strings.Get(groups.Key(id)[0])));
@@ -1409,6 +1423,67 @@ void PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext() {
   }
   CHECK(expected.empty());
   CHECK(drain_steps > partitions);
+  CHECK(radix.queued_bytes() == 0);
+}
+
+// Integer keys that repeat go through a cache in each context, and what the
+// cache gives up is queued apart from the chunks. A context that cannot drain
+// must take a partition back on that way too.
+void CachedKeysAlsoLeaveAQueueThatDoesNotDrain() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {Col("v").Sum(), CountRows()});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
+  BudgetResource resource(budget);
+  constexpr size_t partitions = 16, chunk_rows = 64, queue_bytes = 64 << 10, rows = 4096;
+  RadixGroupState radix(&resource, &resource, budget, plan, 1, partitions, chunk_rows, queue_bytes);
+  KernelScratch scratch(&resource);
+  GroupContext own;
+  std::map<int64_t, std::pair<int64_t, int64_t>> expected;
+  size_t kept = 0;
+  for (int64_t batch = 0; batch < 24; ++batch) {
+    // Every second row has one of 64 keys, in every partition, which keeps
+    // the cache in use. The other rows are new keys, and each puts an earlier
+    // key out of the cache and into a queue.
+    std::vector<Cell> keys, values;
+    for (int64_t i = batch * int64_t(rows); i < (batch + 1) * int64_t(rows); ++i) {
+      const int64_t key = i % 2 ? (i / 2 % 64) * 1000003 + 5 : (i << 20) + 1;
+      keys.push_back(key);
+      values.push_back(i % 5);
+      auto& total = expected[key];
+      total.first += i % 5;
+      ++total.second;
+    }
+    const auto input = FixtureBatch(schema, {keys, values});
+    const auto own_rows = radix.ScatterBatch(0, scratch, Columns(input), 0, rows, {}, 0);
+    kept = own_rows.size();
+    if (kept) {
+      if (!own.state) own.Init(&resource, plan);
+      AccumulateGroups(scratch, plan, Columns(input), 0, rows, own_rows, *own.state);
+    }
+    // Twice the target, two chunks for each partition, and what the cache
+    // holds when the context turns it off. Queued without limit, these
+    // batches would hold about 6 MiB.
+    CHECK(radix.queued_bytes() <= 2 * queue_bytes +
+          (2 * partitions * chunk_rows + RadixGroupState::kHotCacheSlots) * sizeof(RadixGroupState::HotEvictedRow));
+  }
+  // By now the context keeps the rows of every partition.
+  CHECK(kept == rows);
+  while (!radix.FlushLocalGroupState(0, own, 1000)) {}
+  radix.FinishWorkerFlush(0);
+  for (size_t p = 0; p < partitions; ++p) {
+    while (!radix.DrainPartitionFinal(p, 1000)) {}
+    if (!radix.targets()[p].state) continue;
+    const auto& groups = *radix.targets()[p].state;
+    for (size_t id = 0; id < groups.size(); ++id) {
+      const auto found = expected.find(groups.Key(id)[0]);
+      CHECK(found != expected.end());
+      CHECK(groups.accumulators()[id * 2].sum == static_cast<uint64_t>(found->second.first));
+      CHECK(groups.accumulators()[id * 2 + 1].count == static_cast<uint64_t>(found->second.second));
+      expected.erase(found);
+    }
+  }
+  CHECK(expected.empty());
   CHECK(radix.queued_bytes() == 0);
 }
 
@@ -1454,7 +1529,7 @@ void PartitionLeftHalfGroupedIsNotUsedAgain() {
   // Fail each allocation in turn, until a run needs fewer than that.
   for (size_t fail_at = 1;; ++fail_at) {
     FailingResource failing(&resource);
-    RadixGroupState radix(&failing, budget, plan, 2, partitions, 64, 4 << 10);
+    RadixGroupState radix(&failing, &resource, budget, plan, 2, partitions, 64, 4 << 10);
     KernelScratch scratch(&resource);
     failing.allocations = 0;
     failing.fail_at = fail_at;
@@ -1881,6 +1956,7 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string_view(argv[1]) == "partitions") {
       PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext();
+      CachedKeysAlsoLeaveAQueueThatDoesNotDrain();
       PartitionLeftHalfGroupedIsNotUsedAgain();
       PartitionedGroupingReportsTheMemoryLimit();
       return 0;
