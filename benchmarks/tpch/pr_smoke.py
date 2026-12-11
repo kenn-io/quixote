@@ -944,12 +944,6 @@ def _fmt_change(pct: float, *, more: str = "slower", less: str = "faster") -> st
     return f"{abs(pct):.1f}% {more if pct > 0 else less}"
 
 
-def _total_is_slower(suite: SmokeResult) -> bool:
-    if suite.total_status is not None:
-        return suite.total_status == "slower"
-    return suite.status == "slower" and not suite.regressed_queries
-
-
 def _fmt_query_change(q: QueryComparison) -> str:
     change = _fmt_change(q.delta_pct)
     return change if change == "no change" else f"{change} ({_fmt_abs_ms(q.delta_ms)})"
@@ -965,7 +959,9 @@ def _fmt_headline(result: SmokeResult) -> str:
     suites = [("TPC-H", result)] + ([("ClickBench", cb)] if cb is not None else [])
     measured = [(name, s) for name, s in suites if s.total_delta_pct is not None]
     flagged = sum(len(s.regressed_queries) for _, s in measured)
-    if any(_total_is_slower(s) for _, s in measured):
+    # Only a suite's own total counts here. In a combined result the TPC-H `status` is the
+    # verdict of both suites, so it says nothing about the TPC-H total.
+    if any(s.total_status == "slower" for _, s in measured):
         verdict = "slower"
     elif flagged:
         verdict = f"{flagged} quer{'y' if flagged == 1 else 'ies'} slower"

@@ -599,6 +599,17 @@ def test_comment_says_faster_or_slower_in_words() -> None:
         "(TPC-H total 8.7% faster, ClickBench total 19.6% faster)\n"
     ) in pr_smoke.render_comment(both)
 
+    # TPC-H moves by less than its threshold and flags nothing; one ClickBench query regresses.
+    # The combined result gives TPC-H the status "slower", which is not about the TPC-H total.
+    slightly_faster = compare({"Q01": 1000.0, "Q02": 500.0}, {"Q01": 980.0, "Q02": 490.0})
+    assert slightly_faster.status == "no_regression" and slightly_faster.total_status is None
+    both = pr_smoke._combine_suite_results(slightly_faster, mixed)
+    assert both.status == "slower" and both.total_status is None
+    assert (
+        "### PR smoke (TPC-H SF 100 + ClickBench, 16t): 1 query slower "
+        "(TPC-H total 2.0% faster, ClickBench total 19.6% faster)\n"
+    ) in pr_smoke.render_comment(both)
+
 
 def test_compare_round_reports_paired_consistency_and_validation() -> None:
     # 2 paired rounds: Q02 has a single-round spike in round 1 (not slower in round 0) -> no false regression.
