@@ -782,17 +782,19 @@ std::optional<Type> IntegerOperandAsDecimal(const BoundVal& v) {
 // digit count so expressions like CASE ... ELSE 0 or COALESCE(d, 0) stay narrow.
 std::optional<Type> CommonResultType(std::span<const std::pair<const BoundVal*, Position>> vals) {
   bool any_decimal = false;
+  bool any_float = false;
   for (const auto& [v, _] : vals) {
-    if (!v->is_untyped_null && v->type.id() == TypeId::Decimal128) {
-      any_decimal = true;
-      break;
-    }
+    if (v->is_untyped_null) continue;
+    if (v->type.id() == TypeId::Decimal128) any_decimal = true;
+    else if (v->type.is_floating()) any_float = true;
   }
   std::optional<Type> result;
   for (const auto& [v, pos] : vals) {
     if (v->is_untyped_null) continue;
     Type t = v->type;
-    if (any_decimal && IsSqlIntegerLiteral(v->literal_ast)) {
+    if (any_float && t.id() == TypeId::Decimal128) {
+      t = Type::Float64;
+    } else if (any_decimal && IsSqlIntegerLiteral(v->literal_ast)) {
       if (auto dt = IntegerOperandAsDecimal(*v)) t = *dt;
     }
     result = result ? CommonSqlType(*result, t, pos) : t;
@@ -1959,6 +1961,22 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if (fn == "typeof") {
         if (ast.args.size() != 1) Fail(ast.pos, "TYPEOF requires 1 argument");
         auto v = BindExpr(st, ast.args[0], cols, group_env, windows);
+        if (!v.is_untyped_null) {
+          Schema check_schema;
+          std::unordered_set<std::string_view> seen;
+          auto add_field = [&](const std::string& phys, const Type& type, bool nullable) {
+            if (seen.insert(phys).second) check_schema.fields.push_back({phys, type, nullable, {}});
+          };
+          for (const auto& c : cols) add_field(c.physical, c.type, c.nullable);
+          if (group_env) {
+            for (const auto& k : group_env->keys) add_field(k.physical, k.type, true);
+            for (const auto& a : group_env->aggs) add_field(a.physical, a.result_type, true);
+          }
+          if (windows) {
+            for (const auto& w : *windows) add_field(w.physical, w.result_type, true);
+          }
+          v.type = detail::BindSelect(detail::BindInput(check_schema), {v.expr}).schema.fields.front().type;
+        }
         auto sql_type_name = [](const auto& self, const Type& t) -> std::string {
           switch (t.id()) {
             case TypeId::Boolean: return "BOOLEAN";

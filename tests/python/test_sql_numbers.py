@@ -202,6 +202,8 @@ def test_sql_greatest_least_null_helpers_and_typeof():
         "SELECT greatest(i32) AS g, least(i32) AS l FROM tbl",
         "SELECT greatest(NULL, i64, NULL) AS g, least(NULL, i64, NULL) AS l FROM tbl",
         "SELECT greatest(1.0::DOUBLE, f64, -1.0::DOUBLE) AS g, least(1.0::DOUBLE, f64, -1.0::DOUBLE) AS l FROM tbl",
+        # Order-independent floating-point promotion when incompatible decimals precede a double.
+        "SELECT greatest(1::DECIMAL(38,0), 0.1::DECIMAL(10,5), 1.0::DOUBLE) AS g1, greatest(1.0::DOUBLE, 1::DECIMAL(38,0), 0.1::DECIMAL(10,5)) AS g2, least(1::DECIMAL(38,0), 0.1::DECIMAL(10,5), 1.0::DOUBLE) AS l1",
         # ifnull matches DuckDB.
         "SELECT ifnull(i32, i64) AS a, ifnull(i32, f64) AS b, ifnull(s1, s2) AS c, ifnull(NULL, i32) AS d FROM tbl",
         # typeof matches DuckDB type names and does not evaluate runtime cast errors.
@@ -241,11 +243,13 @@ def test_sql_greatest_least_null_helpers_and_typeof():
             "c2": ["yes", "no", "no", "yes", "no"],
         }
 
-        # typeof quotes struct field names containing spaces.
+        # typeof quotes struct field names containing spaces and validates aggregate/window args.
         quoted_struct = pa.table(session.sql(
             """SELECT typeof(struct_pack("A b" := 1::BIGINT, c := 'x')) AS t"""
         ).collect()).to_pydict()
         assert quoted_struct == {"t": ['STRUCT("A b" BIGINT, c VARCHAR)']}
+        assert pa.table(session.sql("SELECT typeof(sum(i32)) AS a FROM tbl").collect()).to_pydict() == {"a": ["BIGINT"]}
+        assert pa.table(session.sql("SELECT typeof(row_number() OVER ()) AS a FROM tbl LIMIT 1").collect()).to_pydict() == {"a": ["BIGINT"]}
 
         # Untyped NULL greatest/least integrates with UNION ALL type resolution.
         u = pa.table(session.sql("SELECT DATE '2024-01-01' AS d UNION ALL SELECT greatest(NULL, NULL)").collect())
@@ -275,7 +279,9 @@ def test_sql_greatest_least_null_helpers_and_typeof():
             "SELECT iff(true, 1, 2, 3)",
             "SELECT typeof()",
             "SELECT typeof(1, 2)",
+            "SELECT typeof(abs('text'))",
             "SELECT greatest(1, 'a')",
+            "SELECT greatest(1::DECIMAL(38,0), 0.1::DECIMAL(10,5))",
         ]:
             with pytest.raises((ValueError, TypeError)):
                 session.sql(bad_sql).collect()
