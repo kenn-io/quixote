@@ -207,6 +207,66 @@ Limitations: measured on Linux x86-64 only. The second
 The merge still costs about 1.3 µs for each partial group of Q10's seven keys
 (#148). None of this applies to a `GROUP BY` that spilled to disk.
 
+### Hash-partitioned grouping for many groups
+
+A `GROUP BY` kept one table of groups in each context and merged them when the
+input ended. With many groups every context held most of them, so memory grew
+with the number of contexts, and the merge ran after all rows had arrived.
+
+A context that passes 131,072 groups now makes the grouping partitioned, or
+16,384 groups when each context has less than 64 MiB. Each context writes its
+groups to 16 to 128 partitions by hash, once, and sends later rows to those
+partitions in chunks. One context at a time groups a partition's queued chunks
+into that partition's table, which uses the Acero SwissTable lookup
+([group lookup](design/group-index.md)). Each group is stored once, and the
+partitions are the result, so no merge follows. Groupings on a dense integer
+key, an ordered key or a key range stay on their existing paths.
+
+A partition can receive rows faster than one context groups them, which a key
+that most rows share does. A context that finds such a queue past its limit,
+and cannot drain it, takes the partition back. From then on it groups that
+partition's rows in its own table, and hands them over when the input ends.
+The queue stays bounded and no context waits. Each such context holds one copy
+of that partition's groups.
+
+SF 10 and a 40-million-row table with 6.0 million string keys, 16 threads,
+`-O2` builds of `d8ad9fc` and this change, shared 128-CPU Linux host under
+load averages of 12 to 47. Best of three runs with a fresh runtime, range over
+three alternating rounds:
+
+| Query | Before | After | Peak before | Peak after |
+| --- | ---: | ---: | ---: | ---: |
+| `GROUP BY l_partkey, l_suppkey` (8.0 M groups) | 2,850–3,073 ms | 658–719 ms | 7.1 GiB | 857 MiB |
+| `GROUP BY o_custkey` (1.0 M) | 235–329 ms | 121–128 ms | 1,288 MiB | 157–296 MiB |
+| `GROUP BY o_comment` (14.1 M strings) | 874–1,057 ms | 571–601 ms | 3.6 GiB | 2.5 GiB |
+| 6.0 M string keys, even | 1,837–2,141 ms | 766–833 ms | 4.9 GiB | 1.5 GiB |
+| 6.0 M string keys, 85% of rows on one | 563–595 ms | 358–383 ms | 2.0 GiB | 1.6 GiB |
+| 6.0 M integer keys, 85% of rows on one | 131–134 ms | 146–156 ms | 966–1,022 MiB | 490–520 MiB |
+| `count(DISTINCT l_partkey), avg, sum` by `l_returnflag` | 4,062–4,407 ms | 927–964 ms | 10.5 GiB | 1.2 GiB |
+| `count(DISTINCT o_custkey), avg` by `o_orderpriority` | 839–851 ms | 293–326 ms | 2.4 GiB | 791–794 MiB |
+| `count(DISTINCT o_custkey), avg` | 343–363 ms | 134–154 ms | 1.5 GiB | 407–434 MiB |
+
+The three `count(DISTINCT)` queries group twice, and their first grouping is
+the one that is partitioned. Four queries that never make partitions measured
+the same before and after: `GROUP BY l_orderkey` (316–399 and 306–324 ms),
+`o_clerk, o_orderstatus` (114–149 and 112–127 ms), `l_returnflag,
+l_linestatus` (38–44 and 38–40 ms) and `l_suppkey` (158–202 and 146–187 ms).
+
+Voluntary context switches rose in most partitioned queries: from 800–900 to
+2,500–4,100 a run for `GROUP BY o_custkey`, from 3,600–4,100 to 5,700–8,300
+for `o_comment`, and from 1,900–2,100 to 8,000–13,200 for the skewed integer
+key. They fell for `l_partkey, l_suppkey`, from 3,600–4,400 to 2,400–3,200.
+
+Limitations: measured on Linux x86-64 only, on a busy host. Apple Silicon is
+not measured, which the [group lookup](design/group-index.md) decision
+requires before the SwissTable replaces the original lookup everywhere. The
+skewed integer key is 11% to 16% slower than before, at half the memory. The
+context switches are not attributed to call sites. A context takes a
+partition back for the rest of the query, also when the rows that filled it
+were a short run. None of this applies to a nested key, to a grouping with a
+distinct prefix or a filter on its sums, or once the grouping spills: it then
+writes the partitions to disk and continues as before.
+
 ### Parallel join builds and unordered scans
 
 At 64 cores, single-threaded hash-join build work stalled upstream scans and left

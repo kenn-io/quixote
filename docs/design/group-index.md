@@ -5,7 +5,13 @@
 Use Acero's batched SwissTable algorithms for the next implementation. The
 fingerprint experiment below regresses common queries and is not adopted.
 `main` keeps the original linear lookup while the Acero candidate is
-qualified. The experimental
+qualified, with one exception. A grouping that passes 131,072 groups in a
+context becomes hash-partitioned, and each partition's table uses the
+SwissTable lookup. The
+[measurements](../development-progress.md#hash-partitioned-grouping-for-many-groups)
+are from Linux x86-64; Apple Silicon is not yet measured for that path. Every
+other grouping, and each context before that point, uses the original lookup.
+The experimental
 `group_index.{h,cc}` compiles only into its standalone test, never into the
 installed core archive. Its source and tests preserve the investigation;
 the public query benchmark remains useful for the Acero port.

@@ -986,6 +986,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
               own.Init(spillable ? static_cast<std::pmr::memory_resource*>(&spill_->context_memory[index])
                                  : static_cast<std::pmr::memory_resource*>(resource_.get()), *plan_);
             }
+            // The profile shows the batches whose rows a context kept from a partition.
+            ProfileScope kept(output_->op, "GroupBy.RadixOwn", ProfilePhase::Build);
             AccumulateGroups(local.scratch, *plan_, columns, begin, count, own_rows, *own.state);
           }
         } else {
@@ -1807,9 +1809,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 
   // One bounded step at end of input, so that a context returns to the
   // scheduler between steps and a cancelled query stops. A context keeps the
-  // worker or partition it took until that is finished.
+  // worker or partition it took until that is finished. The step is the
+  // merge's quantum of 32,768 groups.
   InvokeResult RadixFinalizeStep(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
-    constexpr size_t step_rows = 65536;
+    constexpr size_t step_rows = 32768;
     auto radix = radix_;
     auto& claim = radix->FinalClaim(index);
     if (!radix->AllEofWorkersFlushed()) {
