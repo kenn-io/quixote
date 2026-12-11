@@ -1,0 +1,79 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#   "chdb==4.5.1",
+#   "pyarrow==26.0.0",
+# ]
+# ///
+"""Benchmark chDB (embedded ClickHouse) on prepared ClickBench Parquet datasets.
+
+Usage:
+  uv run --no-project benchmarks/clickbench/bench_chdb.py \\
+    --data-dir build/clickbench-data/partitioned --threads 64 --runs 3 \\
+    --out chdb-64t.json
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.metadata
+from pathlib import Path
+import sys
+
+import chdb
+from chdb import session as chdb_session
+import pyarrow as pa
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from benchmarks.clickbench import harness
+from benchmarks.clickbench.spec import query_sql
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--data-dir", type=Path, required=True)
+    parser.add_argument("--threads", type=int, default=8)
+    parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--queries", help="Comma-separated query numbers or ranges, e.g. 0-10,20,28")
+    parser.add_argument("--allow-failures", action="store_true")
+    parser.add_argument("--out", type=Path)
+    args = parser.parse_args()
+
+    data_dir = args.data_dir.resolve()
+    hits_glob = harness.hits_parquet_glob(data_dir).replace("'", "''")
+    settings = f"max_threads={args.threads}"
+
+    sess = chdb_session.Session()
+    try:
+        sess.query(f"CREATE VIEW hits AS SELECT * FROM file('{hits_glob}', 'Parquet')")
+
+        def execute(qid: int) -> pa.Table:
+            return sess.query(f"{query_sql(qid)} SETTINGS {settings}", "ArrowTable")
+
+        records = harness.time_queries(
+            data_dir,
+            execute,
+            runs=args.runs,
+            queries=harness.parse_queries(args.queries),
+            normalize=harness.normalize_sql_result,
+            require_all=not args.allow_failures,
+        )
+    finally:
+        sess.close()
+
+    report = harness.build_report(
+        engine="chdb",
+        version=importlib.metadata.version("chdb"),
+        data_dir=data_dir,
+        threads=args.threads,
+        runs=args.runs,
+        records=records,
+        settings={"chdb_core": chdb.__version__, "max_threads": args.threads},
+    )
+    harness.write_report(report, args.out)
+
+
+if __name__ == "__main__":
+    main()

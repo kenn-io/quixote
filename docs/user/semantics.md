@@ -90,6 +90,12 @@ follow the type rules for conditional branches.
 two arguments. Mixing Float32 with another numeric type promotes both to Float64.
 Integer arguments follow arithmetic promotion, and integers mixed with floating-point arguments use Float64. Other types must match, including decimal precision and scale or timestamp timezone. The result is nullable only when every argument is nullable.
 
+`greatest(a, b, ...)` and `least(a, b, ...)` return the largest or smallest
+non-null value per row across two or more compatible scalar arguments (including
+decimals of mixed precision and scale). Nulls are ignored unless every argument
+is null. For floating-point inputs, `NaN` sorts after all finite and infinite
+values.
+
 `abs()` accepts integers, floating-point values and Decimal128. The minimum signed integer
 raises an overflow error. `floor()` and `ceil()` accept the same types and leave
 integers unchanged. `round(digits=0)` accepts floating-point values and Decimal128 and rounds
@@ -99,6 +105,14 @@ as `2.675` is just below the halfway point and rounds to `2.67` at two places.
 Decimal results retain their precision. Floor and ceil use scale zero. Round
 clamps the output scale to the range between zero and the input scale.
 A result outside the decimal precision raises an overflow error.
+`trunc(digits=0)` accepts integers, floating-point values and Decimal128 and
+truncates toward zero. `sqrt()`, `power()`, `ln()`, `log10()`, `log2()` and
+`exp()` accept numeric inputs and return Float64, following IEEE 754 for domain
+edges (`NaN`, `-inf`, `inf`). `sign()` accepts numeric inputs and returns Int8
+(`-1`, `0`, or `1`, with `0` for `NaN`). `int_divide()` truncates integer
+quotients toward zero and raises on zero divisors or minimum signed integer
+division by `-1`; for floating-point and decimal inputs it performs floating-point
+division and raises on zero divisors. `modulo` also supports Decimal128.
 These operations preserve nulls.
 
 Casting a timestamp to Int64 gives its signed microsecond count. Casting that
@@ -118,29 +132,64 @@ timestamps ignore any written UTC offset, while zoned timestamps apply it.
 
 For a Date32, Date64 or Timestamp column `d`, `d.year()` returns the Gregorian year as Int64.
 `d.month()` (1 to 12) and `d.day()` (1 to 31) return Int32.
+`d.day_of_week()` (0 for Sunday to 6 for Saturday), `d.iso_day_of_week()` (1 for
+Monday to 7 for Sunday), `d.day_of_year()` (1 to 366), `d.week()` (ISO 8601 week
+1 to 53), and `d.quarter()` (1 to 4) return Int64. `d.epoch()` returns seconds
+since 1970-01-01 00:00:00 UTC as Float64 and also accepts Time32 and Time64
+(seconds since midnight).
 Timestamp columns also support `hour()`, `minute()` and `second()`, all returning
-Int32. Use `date_trunc("year")`, `"month"` or `"day"` on either type. Timestamps
-also accept `"hour"`, `"minute"` and `"second"`. Truncation returns the start of
-that period in the input type and timezone. An unrepresentable start raises an overflow error.
+Int32. Use `date_trunc("year")`, `"quarter"`, `"month"`, `"week"`, or `"day"` on
+either type (`"week"` truncates to Monday). Timestamps
+also accept `"hour"`, `"minute"` and `"second"`. Calendar parts and truncation
+are computed in UTC; truncation keeps the input's type and timezone. An
+unrepresentable start raises an overflow error.
 For date columns, `d.date_add_days(n)` accepts signed Int32 or Int64 days
 and preserves the input type and any time within the day.
 A result outside the signed 32-bit day range raises an overflow error.
+`d.date_add_interval(unit, count)` shifts a Date32, Date64 or Timestamp by a
+signed Int32 or Int64 count of `"year"`, `"quarter"`, `"month"`, `"week"`,
+`"day"`, `"hour"`, `"minute"`, `"second"`, `"millisecond"`, or `"microsecond"`.
+Month, quarter, and year shifts clamp the day of month to the last day of the
+target month (for example, Jan 31 plus 1 month is Feb 28 or Feb 29). Adding a
+sub-day unit to a date returns a microsecond Timestamp; adding a finer sub-second
+unit to a coarser Timestamp widens its precision while keeping its timezone.
 `end.date_diff_days(start)` returns the signed number of days from start to
-end as Int64. These date operations propagate nulls.
+end as Int64, and `end.date_diff(unit, start)` counts unit boundary crossings
+(with `"week"` dividing elapsed days by 7 toward zero, and nanosecond inputs
+flooring to the target unit) across dates, timestamps, or compatible times.
+Calendar interval shifts and `date_diff` compute calendar fields in UTC while
+keeping the input timezone. These date operations propagate nulls and check overflow.
 
 For integer, string, binary, date and timestamp columns, `is_in(values)` returns null for null inputs.
 A missing value returns null if the list contains null, and false otherwise.
 
 String expressions support `starts_with`, `ends_with`, and `contains`.
-`like(pattern)` matches the whole string. Use `%` for any sequence and `_` for one
-Unicode code point. `substr(start_1based, length)` counts code points starting
-at one. These operations preserve nulls and match case exactly.
+`like(pattern, escape="")` and `ilike(pattern, escape="")` match the whole
+string against a literal or expression pattern. Use `%` for any sequence, `_`
+for one Unicode code point, and an optional single non-NUL ASCII `escape`
+character to match wildcards literally. `ilike` uses Unicode simple case
+folding (matching regex `(?i)`), which differs from DuckDB's lowercasing on a
+few characters such as `ſ`/`ς`/`µ`/`İ`.
+`substr(start_1based, length)` counts code points starting at one.
+`strpos(needle)` returns the one-based Unicode code-point position of the first
+match as Int64, `1` for an empty needle, or `0` when absent. These operations
+preserve nulls.
 
 `replace(old, new)` replaces non-overlapping matches from left to right. An
 empty search string leaves the input unchanged. `split_part(delimiter, part)`
 counts fields from one, or from the end for negative positions. Zero and
 out-of-range positions return an empty string. An empty delimiter splits on
-Unicode code points. Both functions preserve nulls.
+Unicode code points. `left(n)` and `right(n)` keep `n` code points from the
+start or end, or drop `|n|` code points from the opposite end when `n` is
+negative. `lpad(length, pad=" ")` and `rpad(length, pad=" ")` pad with repeated
+code points of `pad` to `length` code points, truncate to the first `length`
+code points when the string is already long enough, return `""` for nonpositive
+lengths, and raise an error if padding is needed with an empty `pad`.
+`repeat(n)` repeats the string `n` times and returns `""` for nonpositive `n`.
+`reverse()` reverses Unicode code points (matching PostgreSQL; unlike DuckDB, it
+does not group combining marks or multi-code-point emoji into grapheme clusters).
+These functions preserve nulls and `Utf8`/`LargeUtf8` offset width (`lpad` and
+`rpad` widen to `LargeUtf8` if either string operand is `LargeUtf8`).
 
 `regexp_like(pattern)` searches anywhere in a string. `regexp_extract(pattern, group=0)`
 returns the first match. Group 0 selects the whole match and groups 1 through 9
@@ -164,7 +213,17 @@ and patterns exceeding its size or nesting limits.
 `s.length()` counts Unicode code points, including combining marks.
 `s.byte_length()` counts UTF-8 bytes. Both return Int64.
 `lower()` and `upper()` change ASCII letters only. For example, uppercasing
-`"café"` gives `"CAFé"`. `trim()`, `ltrim()` and `rtrim()` remove Unicode
+`"café"` gives `"CAFé"`. `initcap()` capitalizes the first ASCII letter of each
+word (sequences of ASCII letters/digits and non-ASCII non-space characters) and
+lowercases subsequent ASCII letters. `ascii()` returns the Unicode code point
+of the first character as Int32, or `0` for `""`. `chr()` turns an integer
+Unicode code point (`0` through `0x10FFFF`, excluding UTF-16 surrogates) into a
+one-character Utf8 string and raises an error for any other value.
+`translate(from_chars, to_chars)` replaces each code point in `from_chars` with
+the matching code point in `to_chars` (the first occurrence in `from_chars`
+wins, and characters in `from_chars` with no counterpart in `to_chars` are
+removed; `LargeUtf8` widens if either the input or `to_chars` is `LargeUtf8`).
+`trim()`, `ltrim()` and `rtrim()` remove Unicode
 space separators (category Zs) from both ends, the start or the end,
 respectively. Tabs and line breaks are preserved. `s.concat(t)` joins two
 strings and returns null if either input is null. All unary string operations

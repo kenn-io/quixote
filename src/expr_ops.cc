@@ -204,6 +204,18 @@ int64_t TicksPerDay(const Type& type) {
   return type == Type::Date64() ? day_us / 1000 : 1;
 }
 
+int64_t DayOfYearOf(int64_t year, int64_t month, int64_t day) {
+  constexpr int starts[]{0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+  const bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+  return starts[month - 1] + (leap && month > 2) + day;
+}
+
+int64_t IsoDayOfWeekOf(int64_t days) {
+  int64_t rem = (days + 3) % 7;
+  if (rem < 0) rem += 7;
+  return rem + 1;
+}
+
 bool TruncateDate(int64_t value, Type type, DateUnit unit, int64_t& output) {
   if (unit >= DateUnit::Hour) {
     const int64_t second = TicksPerSecond(type.unit());
@@ -212,13 +224,16 @@ bool TruncateDate(int64_t value, Type type, DateUnit unit, int64_t& output) {
   }
   const int64_t ticks_per_day = TicksPerDay(type);
   auto days = FloorQuotient(value, ticks_per_day);
-  if (unit != DateUnit::Day) {
+  if (unit == DateUnit::Week) {
+    days -= IsoDayOfWeekOf(days) - 1;
+  } else if (unit != DateUnit::Day) {
     const auto [year, month, day] = GregorianDate(days);
     days -= day - 1;
     if (unit == DateUnit::Year) {
-      constexpr int starts[]{0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
-      const bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-      days -= starts[month - 1] + (leap && month > 2);
+      days -= DayOfYearOf(year, month, 1) - 1;
+    } else if (unit == DateUnit::Quarter) {
+      const int64_t q_month = ((month - 1) / 3) * 3 + 1;
+      days -= DayOfYearOf(year, month, 1) - DayOfYearOf(year, q_month, 1);
     }
   }
   if (ticks_per_day != 1) return !__builtin_mul_overflow(days, ticks_per_day, &output);
@@ -226,12 +241,137 @@ bool TruncateDate(int64_t value, Type type, DateUnit unit, int64_t& output) {
   return days >= INT32_MIN;
 }
 
+double ToDouble(Int128 v, Type t) {
+  if (t.is_floating()) return FloatValue(v, t);
+  if (t.id() == TypeId::Decimal128) return static_cast<double>(v) / static_cast<double>(DecimalPower(t.scale()));
+  return static_cast<double>(v);
+}
+
+Int128 FloorDiv128(Int128 value, int64_t divisor) {
+  return value / divisor - (value % divisor < 0);
+}
+
+int64_t DaysInMonth(Int128 year, int64_t month) {
+  constexpr int days[]{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  if (month != 2) return days[month - 1];
+  const bool leap = (year % 4 == 0) && ((year % 100 != 0) || (year % 400 == 0));
+  return leap ? 29 : 28;
+}
+
+Int128 DaysFromCivil(Int128 year, int64_t month, int64_t day) {
+  year -= (month <= 2);
+  const Int128 era = (year >= 0 ? year : year - 399) / 400;
+  const Int128 yoe = year - era * 400;
+  const Int128 doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+  const Int128 doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + doe - 719468;
+}
+
+bool AddIntervalValue(int64_t raw, Type src, Type dst, IntervalUnit unit, int64_t count, int64_t& output) {
+  auto store = [&](Int128 value) {
+    if (dst == Type::Date32) {
+      if (value < INT32_MIN || value > INT32_MAX) return false;
+    } else if (value < INT64_MIN || value > INT64_MAX) {
+      return false;
+    }
+    output = static_cast<int64_t>(value);
+    return true;
+  };
+  if (unit == IntervalUnit::Year || unit == IntervalUnit::Quarter || unit == IntervalUnit::Month) {
+    const int64_t tpd = TicksPerDay(src);
+    const int64_t days = FloorQuotient(raw, tpd);
+    int64_t rem = raw % tpd;
+    if (rem < 0) rem += tpd;
+    const auto [year, month, day] = GregorianDate(days);
+    const int64_t mult = unit == IntervalUnit::Year ? 12 : unit == IntervalUnit::Quarter ? 3 : 1;
+    const Int128 total_months = Int128(year) * 12 + (month - 1) + Int128(count) * mult;
+    const Int128 ny = FloorDiv128(total_months, 12);
+    const int64_t nm = static_cast<int64_t>(total_months - ny * 12) + 1;
+    const int64_t clamped = std::min(day, DaysInMonth(ny, nm));
+    const Int128 new_days = DaysFromCivil(ny, nm, clamped);
+    return store(new_days * TicksPerDay(dst) + rem);
+  }
+  const int64_t dst_tpd = TicksPerDay(dst);
+  Int128 base = 0;
+  if (src == Type::Date32) {
+    base = Int128(raw) * dst_tpd;
+  } else if (src == Type::Date64()) {
+    base = dst == Type::Date64() ? Int128(raw) : Int128(raw) * (TicksPerSecond(dst.unit()) / 1000);
+  } else {
+    base = Int128(raw) * (TicksPerSecond(dst.unit()) / TicksPerSecond(src.unit()));
+  }
+  Int128 unit_ticks = 0;
+  if (unit == IntervalUnit::Week) unit_ticks = Int128(7) * dst_tpd;
+  else if (unit == IntervalUnit::Day) unit_ticks = dst_tpd;
+  else {
+    const int64_t dst_tps = TicksPerSecond(dst.unit());
+    switch (unit) {
+      case IntervalUnit::Hour: unit_ticks = Int128(3600) * dst_tps; break;
+      case IntervalUnit::Minute: unit_ticks = Int128(60) * dst_tps; break;
+      case IntervalUnit::Second: unit_ticks = dst_tps; break;
+      case IntervalUnit::Millisecond: unit_ticks = dst_tps / 1000; break;
+      case IntervalUnit::Microsecond: unit_ticks = dst_tps / 1000000; break;
+      default: return false;
+    }
+  }
+  return store(base + Int128(count) * unit_ticks);
+}
+
+Int128 ToDiffUnitTicks(int64_t raw, Type type, IntervalUnit unit) {
+  if (type == Type::Date32) {
+    switch (unit) {
+      case IntervalUnit::Hour: return Int128(raw) * 24;
+      case IntervalUnit::Minute: return Int128(raw) * 1440;
+      case IntervalUnit::Second: return Int128(raw) * 86400;
+      case IntervalUnit::Millisecond: return Int128(raw) * 86400000LL;
+      case IntervalUnit::Microsecond: return Int128(raw) * 86400000000LL;
+      default: return raw;
+    }
+  }
+  const int64_t src_tps = type == Type::Date64() ? 1000 : TicksPerSecond(type.unit());
+  if (unit == IntervalUnit::Hour || unit == IntervalUnit::Minute || unit == IntervalUnit::Second) {
+    const int64_t sec_mult = unit == IntervalUnit::Hour ? 3600 : unit == IntervalUnit::Minute ? 60 : 1;
+    return FloorQuotient(raw, src_tps * sec_mult);
+  }
+  const int64_t dst_tps = unit == IntervalUnit::Millisecond ? 1000 : 1000000;
+  if (src_tps >= dst_tps) return FloorQuotient(raw, src_tps / dst_tps);
+  return Int128(raw) * (dst_tps / src_tps);
+}
+
+bool DiffTemporalValues(int64_t end_raw, Type end_type, int64_t start_raw, Type start_type,
+                        IntervalUnit unit, int64_t& output) {
+  Int128 diff = 0;
+  if (unit <= IntervalUnit::Day) {
+    const int64_t end_days = FloorQuotient(end_raw, TicksPerDay(end_type));
+    const int64_t start_days = FloorQuotient(start_raw, TicksPerDay(start_type));
+    if (unit == IntervalUnit::Day) {
+      diff = Int128(end_days) - Int128(start_days);
+    } else if (unit == IntervalUnit::Week) {
+      diff = (Int128(end_days) - Int128(start_days)) / 7;
+    } else {
+      const auto e = GregorianDate(end_days), s = GregorianDate(start_days);
+      if (unit == IntervalUnit::Year) {
+        diff = Int128(e.year) - Int128(s.year);
+      } else if (unit == IntervalUnit::Quarter) {
+        diff = (Int128(e.year) * 4 + (e.month - 1) / 3) - (Int128(s.year) * 4 + (s.month - 1) / 3);
+      } else {
+        diff = (Int128(e.year) * 12 + (e.month - 1)) - (Int128(s.year) * 12 + (s.month - 1));
+      }
+    }
+  } else {
+    diff = ToDiffUnitTicks(end_raw, end_type, unit) - ToDiffUnitTicks(start_raw, start_type, unit);
+  }
+  if (diff < INT64_MIN || diff > INT64_MAX) return false;
+  output = static_cast<int64_t>(diff);
+  return true;
+}
+
 bool DecimalMath(const BoundExpr& expr, Int128 value, Int128& output) {
   if (expr.op == Op::Abs) {
     if (value < 0 && __builtin_sub_overflow(Int128{0}, value, &value)) return false;
     output = value;
   } else {
-    const auto digits = expr.op == Op::Round ? expr.value : 0;
+    const auto digits = (expr.op == Op::Round || expr.op == Op::Trunc) ? expr.value : 0;
     const auto drop = expr.left->type.scale() - digits;
     if (drop <= 0) output = value;
     else if (drop > expr.left->type.precision()) output = 0;
@@ -241,8 +381,10 @@ bool DecimalMath(const BoundExpr& expr, Int128 value, Int128& output) {
       const auto remainder = value % divisor;
       if (expr.op == Op::Floor) output -= remainder < 0;
       else if (expr.op == Op::Ceil) output += remainder > 0;
-      else {
+      else if (expr.op == Op::Round) {
         output += (remainder >= divisor / 2) - (remainder <= -divisor / 2);
+        if (digits < 0 && __builtin_mul_overflow(output, DecimalPower(-digits), &output)) return false;
+      } else {
         if (digits < 0 && __builtin_mul_overflow(output, DecimalPower(-digits), &output)) return false;
       }
     }
@@ -256,6 +398,30 @@ Float FloatMath(Op op, Float x, int64_t digits, double factor) {
   if (op == Op::Floor) return std::floor(x);
   if (op == Op::Ceil) return std::ceil(x);
   if (!std::isfinite(x) || x == 0.) return x;
+  if (op == Op::Trunc) {
+    if (digits == 0) return std::trunc(x);
+    if (digits > 323 || (digits > 0 && std::trunc(x) == x)) return x;
+    if (digits < -308) return std::copysign(Float{0}, x);
+    const double ax = std::abs(static_cast<double>(x));
+    if (digits > 0) {
+      if (digits <= 308) {
+        const double scale = digits <= 22 ? static_cast<double>(DecimalPower(static_cast<int>(digits)))
+                                          : std::pow(10.0, static_cast<double>(digits));
+        const double scaled = ax * scale;
+        if (!std::isfinite(scaled)) return x;
+        return std::copysign(static_cast<Float>(std::trunc(scaled) / scale), x);
+      }
+      const double s1 = 1e160;
+      const double s2 = std::pow(10.0, static_cast<double>(digits - 160));
+      const double scaled = (ax * s1) * s2;
+      if (!std::isfinite(scaled)) return x;
+      return std::copysign(static_cast<Float>((std::trunc(scaled) / s2) / s1), x);
+    }
+    const int64_t shift = -digits;
+    const double scale = shift <= 22 ? static_cast<double>(DecimalPower(static_cast<int>(shift)))
+                                     : std::pow(10.0, static_cast<double>(shift));
+    return std::copysign(static_cast<Float>(std::trunc(ax / scale) * scale), x);
+  }
   if (digits == 0) return std::round(x);
   // At 324 places the decimal quantum is smaller than the least binary64 spacing.
   if (digits > 323 || (digits > 0 && std::trunc(x) == x)) return x;
@@ -368,9 +534,14 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     const auto row = selection ? (*selection)[j] : j;
     bool valid = Valid(left, row);
     bool failed = Failed(left, row);
-    if (expr.right && expr.op != Op::IfElse && expr.op != Op::Coalesce && expr.op != Op::NullIf && expr.op != Op::Between) {
+    if (expr.right && expr.op != Op::IfElse && expr.op != Op::Coalesce &&
+        expr.op != Op::Greatest && expr.op != Op::Least && expr.op != Op::NullIf && expr.op != Op::Between) {
       valid = valid && Valid(right, row);
       failed = valid && (failed || Failed(right, row));
+    }
+    if (expr.otherwise && expr.op != Op::IfElse && expr.op != Op::Between) {
+      valid = valid && Valid(other, row);
+      failed = valid && (failed || Failed(other, row));
     }
     if (expr.op == Op::NullIf) {
       if (valid && Valid(right, row)) {
@@ -455,6 +626,37 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           else failed = !ConvertNumeric(value, input_type, expr.type, out.decimals[row]);
         } else out.values[row] = static_cast<int64_t>(ReadLane(arm, row));
       }
+    } else if (expr.op == Op::Greatest || expr.op == Op::Least) {
+      const bool l_err = Failed(left, row), r_err = Failed(right, row);
+      const bool l_val = !l_err && Valid(left, row), r_val = !r_err && Valid(right, row);
+      failed = l_err || r_err;
+      if (!failed) {
+        valid = l_val || r_val;
+        if (valid) {
+          bool pick_left = !r_val;
+          if (l_val && r_val) {
+            int cmp = 0;
+            if (string) {
+              const int c = ReadString(left, row)->compare(*ReadString(right, row));
+              cmp = (c > 0) - (c < 0);
+            } else if (expr.type.is_floating()) {
+              cmp = FloatCompare(FloatValue(ReadLane(left, row), expr.type),
+                                 FloatValue(ReadLane(right, row), expr.type));
+            } else if (decimal) {
+              cmp = CompareDecimal(ReadLane(left, row), expr.left->type.scale(),
+                                   ReadLane(right, row), expr.right->type.scale());
+            } else {
+              const auto a = ReadLane(left, row), b = ReadLane(right, row);
+              cmp = (a > b) - (a < b);
+            }
+            pick_left = expr.op == Op::Greatest ? (cmp >= 0) : (cmp <= 0);
+          }
+          const auto& arm = pick_left ? left : right;
+          if (string) out.strings[row] = *ReadString(arm, row);
+          else if (decimal) out.decimals[row] = ReadLane(arm, row);
+          else out.values[row] = static_cast<int64_t>(ReadLane(arm, row));
+        }
+      }
     } else if (valid && !failed) {
       switch (expr.op) {
         case Op::FormatInteger: {
@@ -532,7 +734,46 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         case Op::DateTrunc:
           failed = !TruncateDate(ReadLane(left, row), expr.type, static_cast<DateUnit>(expr.value), out.values[row]);
           break;
-        case Op::Abs: case Op::Floor: case Op::Ceil: case Op::Round: {
+        case Op::DayOfWeek: case Op::IsoDayOfWeek: case Op::DayOfYear: case Op::Week: case Op::Quarter: {
+          const int64_t days = FloorQuotient(static_cast<int64_t>(ReadLane(left, row)), TicksPerDay(expr.left->type));
+          if (expr.op == Op::DayOfWeek) {
+            int64_t dow = (days + 4) % 7;
+            if (dow < 0) dow += 7;
+            out.values[row] = dow;
+          } else if (expr.op == Op::IsoDayOfWeek) {
+            out.values[row] = IsoDayOfWeekOf(days);
+          } else if (expr.op == Op::Week) {
+            const int64_t thu_days = days + (4 - IsoDayOfWeekOf(days));
+            const auto thu = GregorianDate(thu_days);
+            out.values[row] = (DayOfYearOf(thu.year, thu.month, thu.day) - 1) / 7 + 1;
+          } else {
+            const auto date = GregorianDate(days);
+            out.values[row] = expr.op == Op::DayOfYear ? DayOfYearOf(date.year, date.month, date.day)
+                                                       : (date.month - 1) / 3 + 1;
+          }
+          break;
+        }
+        case Op::Epoch: {
+          const int64_t raw = static_cast<int64_t>(ReadLane(left, row));
+          const Type src = expr.left->type;
+          double seconds = 0.0;
+          if (src == Type::Date32) seconds = static_cast<double>(raw) * 86400.0;
+          else if (src == Type::Date64()) seconds = static_cast<double>(raw) / 1000.0;
+          else seconds = static_cast<double>(raw) / static_cast<double>(TicksPerSecond(src.unit()));
+          out.values[row] = std::bit_cast<int64_t>(seconds);
+          break;
+        }
+        case Op::DateAddInterval:
+          failed = !AddIntervalValue(static_cast<int64_t>(ReadLane(left, row)), expr.left->type, expr.type,
+                                     static_cast<IntervalUnit>(expr.value), static_cast<int64_t>(ReadLane(right, row)),
+                                     out.values[row]);
+          break;
+        case Op::DateDiff:
+          failed = !DiffTemporalValues(static_cast<int64_t>(ReadLane(left, row)), expr.left->type,
+                                       static_cast<int64_t>(ReadLane(right, row)), expr.right->type,
+                                       static_cast<IntervalUnit>(expr.value), out.values[row]);
+          break;
+        case Op::Abs: case Op::Floor: case Op::Ceil: case Op::Round: case Op::Trunc: {
           const auto value = ReadLane(left, row);
           if (decimal) failed = !DecimalMath(expr, value, out.decimals[row]);
           else if (expr.type == Type::Float32) {
@@ -543,7 +784,38 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           } else if (expr.op == Op::Abs && value < 0) {
             failed = value == IntegerMinimum(expr.type);
             if (!failed) out.values[row] = -value;
-          } else out.values[row] = value;
+          } else if (expr.op == Op::Trunc && expr.value < 0) {
+            if (expr.value <= -20) out.values[row] = 0;
+            else {
+              const auto p = DecimalPower(static_cast<int>(-expr.value));
+              out.values[row] = static_cast<int64_t>((value / p) * p);
+            }
+          } else out.values[row] = static_cast<int64_t>(value);
+          break;
+        }
+        case Op::Sqrt: case Op::Ln: case Op::Log10: case Op::Log2: case Op::Exp: {
+          const double x = ToDouble(ReadLane(left, row), expr.left->type);
+          const double r = expr.op == Op::Sqrt ? std::sqrt(x) :
+                           expr.op == Op::Ln ? std::log(x) :
+                           expr.op == Op::Log10 ? std::log10(x) :
+                           expr.op == Op::Log2 ? std::log2(x) : std::exp(x);
+          out.values[row] = std::bit_cast<int64_t>(r);
+          break;
+        }
+        case Op::Power: {
+          const double x = ToDouble(ReadLane(left, row), expr.left->type);
+          const double y = ToDouble(ReadLane(right, row), expr.right->type);
+          out.values[row] = std::bit_cast<int64_t>(std::pow(x, y));
+          break;
+        }
+        case Op::Sign: {
+          const auto value = ReadLane(left, row);
+          if (expr.left->type.is_floating()) {
+            const double x = FloatValue(value, expr.left->type);
+            out.values[row] = std::isnan(x) ? 0 : (x > 0.0) - (x < 0.0);
+          } else {
+            out.values[row] = (value > 0) - (value < 0);
+          }
           break;
         }
         case Op::DateAddDays: {
@@ -619,11 +891,21 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         }
         case Op::RegexpLike: out.values[row] = regex->Like(text_at(row)); break;
         case Op::RegexpExtract: out.strings[row] = regex->Extract(text_at(row), expr.value); break;
-        case Op::RegexpReplace:
-          out.building.clear();
-          failed = !regex->Replace(text_at(row), expr.value != 0, max_bytes, out.building);
-          if (!failed) out.strings[row] = out.built.Copy(out.building);
+        case Op::RegexpReplace: {
+          const auto input_text = text_at(row);
+          std::string_view replaced;
+          failed = !regex->ReplaceView(input_text, expr.value != 0, max_bytes, out.building, replaced);
+          if (!failed) {
+            // Only borrow views directly from stable column/literal inputs;
+            // computed scratch inputs may be recycled when OwnsStringBytes reuses child slots.
+            const bool stable_input = !left.strings;
+            const bool borrowed = replaced.empty() ||
+                (stable_input && replaced.data() >= input_text.data() &&
+                 replaced.data() + replaced.size() <= input_text.data() + input_text.size());
+            out.strings[row] = borrowed ? replaced : out.built.Copy(replaced);
+          }
           break;
+        }
         case Op::Replace: {
           auto text = text_at(row);
           const auto replacement = *ReadString(right, row);
@@ -647,6 +929,235 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         }
         case Op::SplitPart: out.strings[row] = SplitPart(text_at(row), expr.text, expr.value); break;
         case Op::Substr: out.strings[row] = Substring(text_at(row), expr.value, expr.length); break;
+        case Op::Left: {
+          const auto n = ReadLane(right, row);
+          const bool neg = n < 0;
+          out.strings[row] = LeftString(text_at(row), static_cast<uint64_t>(neg ? -n : n), neg);
+          break;
+        }
+        case Op::Right: {
+          const auto n = ReadLane(right, row);
+          const bool neg = n < 0;
+          out.strings[row] = RightString(text_at(row), static_cast<uint64_t>(neg ? -n : n), neg);
+          break;
+        }
+        case Op::Reverse: {
+          const auto text = text_at(row);
+          if (text.empty()) {
+            out.strings[row] = {};
+          } else {
+            char* dst = out.built.Allocate(text.size());
+            ReverseString(text, dst);
+            out.strings[row] = {dst, text.size()};
+          }
+          break;
+        }
+        case Op::Repeat: {
+          const auto text = text_at(row);
+          const auto n = ReadLane(right, row);
+          if (n <= 0 || text.empty()) {
+            out.strings[row] = {};
+            break;
+          }
+          const size_t limit = std::min<size_t>(max_bytes, std::numeric_limits<size_t>::max());
+          if (n > Int128(limit / text.size())) {
+            failed = true;
+            break;
+          }
+          const size_t copies = static_cast<size_t>(n);
+          const size_t total = copies * text.size();
+          char* dst = out.built.Allocate(total);
+          std::memcpy(dst, text.data(), text.size());
+          for (size_t done = text.size(); done < total;) {
+            const size_t chunk = std::min(done, total - done);
+            std::memcpy(dst + done, dst, chunk);
+            done += chunk;
+          }
+          out.strings[row] = {dst, total};
+          break;
+        }
+        case Op::LPad: case Op::RPad: {
+          const auto text = text_at(row);
+          const auto target = ReadLane(right, row);
+          const auto pad = *ReadString(other, row);
+          if (target <= 0) {
+            out.strings[row] = {};
+            break;
+          }
+          const uint64_t target_u64 = static_cast<uint64_t>(target);
+          size_t src_chars = 0;
+          const size_t keep_bytes = PrefixBytes(text, target_u64, &src_chars);
+          if (src_chars == target_u64) {
+            // OwnsStringBytes is true, so copy into out.built rather than borrowing left.
+            out.strings[row] = out.built.Copy(text.substr(0, keep_bytes));
+            break;
+          }
+          if (pad.empty()) {
+            failed = true;
+            break;
+          }
+          const uint64_t needed = target_u64 - src_chars;
+          const size_t pad_chars = CountCharacters(pad);
+          const uint64_t full_copies = needed / pad_chars;
+          const size_t rem_chars = static_cast<size_t>(needed % pad_chars);
+          const size_t rem_bytes = PrefixBytes(pad, rem_chars);
+          const size_t limit = std::min<size_t>(max_bytes, std::numeric_limits<size_t>::max());
+          if (text.size() > limit || rem_bytes > limit - text.size() ||
+              full_copies > (limit - text.size() - rem_bytes) / pad.size()) {
+            failed = true;
+            break;
+          }
+          const size_t full_bytes = static_cast<size_t>(full_copies) * pad.size();
+          const size_t pad_bytes = full_bytes + rem_bytes;
+          const size_t total = text.size() + pad_bytes;
+          char* dst = out.built.Allocate(total);
+          auto write_pad = [&](char* p) {
+            if (full_copies > 0) {
+              std::memcpy(p, pad.data(), pad.size());
+              for (size_t done = pad.size(); done < full_bytes;) {
+                const size_t chunk = std::min(done, full_bytes - done);
+                std::memcpy(p + done, p, chunk);
+                done += chunk;
+              }
+            }
+            if (rem_bytes > 0) std::memcpy(p + full_bytes, pad.data(), rem_bytes);
+          };
+          if (expr.op == Op::LPad) {
+            write_pad(dst);
+            if (!text.empty()) std::memcpy(dst + pad_bytes, text.data(), text.size());
+          } else {
+            if (!text.empty()) std::memcpy(dst, text.data(), text.size());
+            write_pad(dst + text.size());
+          }
+          out.strings[row] = {dst, total};
+          break;
+        }
+        case Op::Strpos: out.values[row] = StrposString(text_at(row), *ReadString(right, row)); break;
+        case Op::LikeExpr: {
+          const char esc = expr.text.empty() ? '\0' : expr.text[0];
+          bool valid_pattern = true;
+          out.values[row] = LikeStringDynamic(text_at(row), *ReadString(right, row), esc,
+                                              expr.value != 0, search, valid_pattern);
+          failed = !valid_pattern;
+          break;
+        }
+        case Op::InitCap: {
+          const auto text = text_at(row);
+          if (text.empty()) {
+            out.strings[row] = {};
+          } else {
+            char* dst = out.built.Allocate(text.size());
+            InitCapString(text, dst);
+            out.strings[row] = {dst, text.size()};
+          }
+          break;
+        }
+        case Op::Ascii: out.values[row] = AsciiCodePoint(text_at(row)); break;
+        case Op::Chr: {
+          const auto cp = ReadLane(left, row);
+          if (cp < 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+            failed = true;
+            break;
+          }
+          char buf[4];
+          const size_t n = EncodeUtf8(static_cast<uint32_t>(cp), buf);
+          out.strings[row] = out.built.Copy({buf, n});
+          break;
+        }
+        case Op::Translate: {
+          const auto text = text_at(row);
+          const auto from = *ReadString(right, row);
+          const auto to = *ReadString(other, row);
+          if (text.empty()) {
+            out.strings[row] = {};
+            break;
+          }
+          if (from.empty()) {
+            // OwnsStringBytes is true, so copy into out.built rather than borrowing left.
+            out.strings[row] = out.built.Copy(text);
+            break;
+          }
+          auto next_char = [](std::string_view s, size_t p) {
+            ++p;
+            while (p < s.size() && (static_cast<unsigned char>(s[p]) & 0xc0) == 0x80) ++p;
+            return p;
+          };
+          auto& value = out.building;
+          value.clear();
+          auto append = [&](std::string_view piece) -> bool {
+            if (piece.size() > max_bytes - value.size()) {
+              failed = true;
+              return false;
+            }
+            value.append(piece);
+            return true;
+          };
+          bool from_ascii = true;
+          for (unsigned char c : from) {
+            if (c >= 128) { from_ascii = false; break; }
+          }
+          if (from_ascii) {
+            constexpr size_t kUnmapped = std::numeric_limits<size_t>::max();
+            constexpr size_t kDelete = kUnmapped - 1;
+            std::array<size_t, 128> map_off;
+            std::array<size_t, 128> map_len{};
+            map_off.fill(kUnmapped);
+            size_t to_pos = 0;
+            for (size_t i = 0; i < from.size(); ++i) {
+              const auto key = static_cast<unsigned char>(from[i]);
+              size_t to_next = to_pos;
+              if (to_pos < to.size()) to_next = next_char(to, to_pos);
+              if (map_off[key] == kUnmapped) {
+                if (to_pos < to.size()) {
+                  map_off[key] = to_pos;
+                  map_len[key] = to_next - to_pos;
+                } else {
+                  map_off[key] = kDelete;
+                }
+              }
+              to_pos = to_next;
+            }
+            for (size_t p = 0; p < text.size();) {
+              const auto c = static_cast<unsigned char>(text[p]);
+              if (c < 128) {
+                const size_t off = map_off[c];
+                if (off == kUnmapped) {
+                  if (!append(text.substr(p, 1))) break;
+                } else if (off != kDelete) {
+                  if (!append(to.substr(off, map_len[c]))) break;
+                }
+                ++p;
+              } else {
+                const size_t next = next_char(text, p);
+                if (!append(text.substr(p, next - p))) break;
+                p = next;
+              }
+            }
+          } else {
+            for (size_t p = 0; p < text.size();) {
+              const size_t next = next_char(text, p);
+              const auto ch = text.substr(p, next - p);
+              size_t fp = 0, tp = 0;
+              bool matched = false;
+              while (fp < from.size()) {
+                const size_t fn = next_char(from, fp);
+                const size_t tn = tp < to.size() ? next_char(to, tp) : tp;
+                if (from.substr(fp, fn - fp) == ch) {
+                  matched = true;
+                  if (tp < to.size() && !append(to.substr(tp, tn - tp))) break;
+                  break;
+                }
+                fp = fn;
+                tp = tn;
+              }
+              if (failed) break;
+              if (!matched && !append(ch)) break;
+              p = next;
+            }
+          }
+          if (!failed) out.strings[row] = out.built.Copy(value);
+          break;
+        }
         default: throw EngineError(ErrorCode::Internal, "unexpected scalar operation");
       }
     }

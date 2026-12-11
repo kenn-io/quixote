@@ -180,16 +180,23 @@ std::vector<Token> Tokenize(std::string_view input) {
       tokens.push_back(std::move(tok));
       continue;
     }
-    // Two-character operators
+    // Three- and two-character operators
+    if (i + 2 < input.size() && input.substr(i, 3) == "!~*") {
+      advance(); advance(); advance();
+      tokens.push_back({TokKind::Symbol, "!~*", {}, pos, start, i});
+      continue;
+    }
     if (i + 1 < input.size()) {
       const std::string_view two = input.substr(i, 2);
-      if (two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "::" || two == ":=") {
+      if (two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "::" || two == ":=" ||
+          two == "!~" || two == "~*" ||
+          (two == "//" && !(i + 2 < input.size() && input[i + 2] == '*'))) {
         advance(); advance();
         tokens.push_back({TokKind::Symbol, std::string(two), {}, pos, start, i});
         continue;
       }
     }
-    if (std::string_view("+-*/%<>=(),.;[]").find(static_cast<char>(c)) != std::string_view::npos) {
+    if (std::string_view("+-*/%<>=~(),.;[]").find(static_cast<char>(c)) != std::string_view::npos) {
       advance();
       tokens.push_back({TokKind::Symbol, std::string(1, static_cast<char>(c)), {}, pos, start, i});
       continue;
@@ -779,9 +786,30 @@ class Parser {
     if (MatchKw("where")) sel.where = ParseExpr();
     if (MatchKw("group")) {
       ExpectKw("by");
-      do { sel.group_by.push_back(ParseExpr()); } while (MatchSym(","));
+      if (MatchKw("all")) {
+        if (AtSym(",")) Fail(Peek().pos, "GROUP BY ALL cannot be combined with other GROUP BY expressions");
+        sel.group_by_all = true;
+      } else {
+        do {
+          if (AtKw("all")) Fail(Peek().pos, "GROUP BY ALL cannot be combined with other GROUP BY expressions");
+          sel.group_by.push_back(ParseExpr());
+        } while (MatchSym(","));
+      }
     }
     if (MatchKw("having")) sel.having = ParseExpr();
+    if (MatchKw("window")) {
+      size_t links = 0;
+      do {
+        CountChain(links, Peek().pos);
+        NamedWindowAst nw;
+        nw.pos = Peek().pos;
+        nw.name = ParseIdent();
+        ExpectKw("as");
+        nw.spec = ParseWindowSpec();
+        sel.windows.push_back(std::move(nw));
+      } while (MatchSym(","));
+    }
+    if (MatchKw("qualify")) sel.qualify = ParseExpr();
     QueryAst q;
     q.pos = sel.pos;
     q.body = std::move(sel);
@@ -988,6 +1016,68 @@ class Parser {
     return AtKw("select", k) || AtKw("with", k) || AtKw("values", k);
   }
 
+  // Called right after consuming '(' when AtSym("(") is true, to distinguish a
+  // parenthesized query like ((SELECT 1) UNION (SELECT 2)) from a parenthesized
+  // expression, tuple, or IN-list whose first element is a scalar subquery like
+  // ((SELECT 1), b) or ((SELECT 1) + 2).
+  bool LookaheadIsParenthesizedQuery() const {
+    size_t k = 0;
+    while (AtSym("(", k)) ++k;
+    if (k == 0 || !(AtKw("select", k) || AtKw("with", k) || AtKw("values", k))) {
+      return false;
+    }
+    auto is_query_continuation = [&](size_t idx) {
+      return AtSym(")", idx) || AtKw("union", idx) || AtKw("except", idx) ||
+             AtKw("intersect", idx) || AtKw("order", idx) || AtKw("limit", idx) ||
+             AtKw("offset", idx) || AtKw("fetch", idx);
+    };
+    size_t depth = k;
+    size_t remaining_open = k;
+    for (size_t i = k; pos_ + i < tokens_.size(); ++i) {
+      if (AtSym("(", i)) {
+        ++depth;
+      } else if (AtSym(")", i)) {
+        --depth;
+        if (depth < remaining_open) {
+          remaining_open = depth;
+          if (!is_query_continuation(i + 1)) return false;
+          if (remaining_open == 0) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  ExprAst ExpandTupleEquality(ExprAst lhs, ExprAst rhs, Position p) {
+    if (lhs.kind == ExprKind::Tuple && rhs.kind == ExprKind::Tuple &&
+        lhs.args.size() == rhs.args.size() && !lhs.args.empty()) {
+      std::vector<ExprAst> terms;
+      terms.reserve(lhs.args.size());
+      for (size_t i = 0; i < lhs.args.size(); ++i) {
+        terms.push_back(ExpandTupleEquality(std::move(lhs.args[i]), std::move(rhs.args[i]), p));
+      }
+      auto build = [&](auto& self, size_t lo, size_t hi) -> ExprAst {
+        if (lo + 1 == hi) return std::move(terms[lo]);
+        const size_t mid = lo + (hi - lo) / 2;
+        ExprAst both;
+        both.kind = ExprKind::Binary;
+        both.pos = p;
+        both.text = "and";
+        both.args = {self(self, lo, mid), self(self, mid, hi)};
+        FinalizeExpr(both);
+        return both;
+      };
+      return build(build, 0, terms.size());
+    }
+    ExprAst eq;
+    eq.kind = ExprKind::Binary;
+    eq.pos = p;
+    eq.text = "=";
+    eq.args = {std::move(lhs), std::move(rhs)};
+    FinalizeExpr(eq);
+    return eq;
+  }
+
   // Expressions (Pratt precedence climbing)
   ExprAst ParseExpr() { return ParseOr(); }
 
@@ -1047,7 +1137,7 @@ class Parser {
   }
 
   ExprAst ParseComparison() {
-    auto left = ParseConcat();
+    auto left = ParsePattern();
     size_t links = 0;
     for (;;) {
       CountChain(links, Peek().pos);
@@ -1082,7 +1172,7 @@ class Parser {
           e.kind = ExprKind::Binary;
           e.pos = p;
           e.text = neg ? "is_not_distinct_from" : "is_distinct_from";
-          e.args = {std::move(left), ParseConcat()};
+          e.args = {std::move(left), ParsePattern()};
           FinalizeExpr(e);
           left = std::move(e);
           continue;
@@ -1096,9 +1186,9 @@ class Parser {
 
       if (MatchKw("between")) {
         const bool sym = MatchKw("symmetric");
-        auto low = ParseConcat();
+        auto low = ParsePattern();
         ExpectKw("and");
-        auto high = ParseConcat();
+        auto high = ParsePattern();
         ExprAst e;
         e.kind = ExprKind::Between;
         e.pos = p;
@@ -1111,7 +1201,7 @@ class Parser {
       }
       if (MatchKw("like") || MatchKw("ilike")) {
         const bool ilike = tokens_[pos_ - 1].folded == "ilike";
-        auto pat = ParseConcat();
+        auto pat = ParsePattern();
         std::string esc;
         if (MatchKw("escape")) {
           if (Peek().kind != TokKind::String) Fail(Peek().pos, "ESCAPE requires a string literal");
@@ -1130,7 +1220,8 @@ class Parser {
       }
       if (MatchKw("in")) {
         ExpectSym("(");
-        if (AtKw("select") || AtKw("with") || AtKw("values") || (AtSym("(") && LookaheadIsQuery())) {
+        if (AtKw("select") || AtKw("with") || AtKw("values") ||
+            (AtSym("(") && LookaheadIsParenthesizedQuery())) {
           auto sub = std::make_shared<QueryAst>(ParseQuery());
           ExpectSym(")");
           ExprAst e;
@@ -1159,6 +1250,85 @@ class Parser {
       if (AtSym("=") || AtSym("!=") || AtSym("<>") || AtSym("<") || AtSym("<=") || AtSym(">") || AtSym(">=")) {
         std::string op = Advance().text;
         if (op == "<>") op = "!=";
+        if ((AtKw("any") || AtKw("some") || AtKw("all")) && AtSym("(", 1)) {
+          const bool is_all = AtKw("all");
+          Advance();
+          ExpectSym("(");
+          if (AtKw("select") || AtKw("with") || AtKw("values") ||
+              (AtSym("(") && LookaheadIsParenthesizedQuery())) {
+            auto sub = std::make_shared<QueryAst>(ParseQuery());
+            ExpectSym(")");
+            ExprAst e;
+            e.kind = ExprKind::QuantifiedSubquery;
+            e.pos = p;
+            e.text = std::move(op);
+            e.flag = is_all;
+            e.args = {std::move(left)};
+            e.subquery = std::move(sub);
+            FinalizeExpr(e);
+            left = std::move(e);
+            continue;
+          }
+          Fail(Peek().pos, "ANY/SOME/ALL requires a subquery", ErrorCode::NotImplemented);
+        }
+        auto rhs = ParsePattern();
+        if ((op == "=" || op == "!=") &&
+            left.kind == ExprKind::Tuple && rhs.kind == ExprKind::Tuple &&
+            left.args.size() == rhs.args.size() && !left.args.empty()) {
+          ExprAst conj = ExpandTupleEquality(std::move(left), std::move(rhs), p);
+          if (op == "!=") {
+            ExprAst neg_ast;
+            neg_ast.kind = ExprKind::Unary;
+            neg_ast.pos = p;
+            neg_ast.text = "not";
+            neg_ast.args = {std::move(conj)};
+            FinalizeExpr(neg_ast);
+            conj = std::move(neg_ast);
+          }
+          left = std::move(conj);
+          continue;
+        }
+        ExprAst e;
+        e.kind = ExprKind::Binary;
+        e.pos = p;
+        e.text = std::move(op);
+        e.args = {std::move(left), std::move(rhs)};
+        FinalizeExpr(e);
+        left = std::move(e);
+        continue;
+      }
+      break;
+    }
+    return left;
+  }
+
+  ExprAst ParsePattern() {
+    auto left = ParseConcat();
+    size_t links = 0;
+    for (;;) {
+      CountChain(links, Peek().pos);
+      const Position p = Peek().pos;
+      const bool negated = AtKw("not") && AtKw("similar", 1) && AtKw("to", 2);
+      if (negated) Advance();
+      if (AtKw("similar") && AtKw("to", 1)) {
+        Advance();
+        Advance();
+        auto pat = ParseConcat();
+        const Position ep = Peek().pos;
+        if (MatchKw("escape")) {
+          Fail(ep, "ESCAPE is not supported with SIMILAR TO", ErrorCode::NotImplemented);
+        }
+        ExprAst e;
+        e.kind = ExprKind::Binary;
+        e.pos = p;
+        e.text = negated ? "not_similar_to" : "similar_to";
+        e.args = {std::move(left), std::move(pat)};
+        FinalizeExpr(e);
+        left = std::move(e);
+        continue;
+      }
+      if (AtSym("~") || AtSym("!~") || AtSym("~*") || AtSym("!~*")) {
+        std::string op = Advance().text;
         ExprAst e;
         e.kind = ExprKind::Binary;
         e.pos = p;
@@ -1211,7 +1381,7 @@ class Parser {
   ExprAst ParseMul() {
     auto left = ParseUnary();
     size_t links = 0;
-    while (AtSym("*") || AtSym("/") || AtSym("%")) {
+    while (AtSym("*") || AtSym("/") || AtSym("//") || AtSym("%")) {
       CountChain(links, Peek().pos);
       const Position p = Peek().pos;
       std::string op = Advance().text;
@@ -1307,6 +1477,9 @@ class Parser {
     std::string val_text, unit_text;
     if (Peek().kind == TokKind::String) {
       std::string raw = Advance().text;
+      const auto first = raw.find_first_not_of(" \t");
+      if (first == std::string::npos) raw.clear();
+      else raw = raw.substr(first, raw.find_last_not_of(" \t") - first + 1);
       // Check if unit is embedded inside string e.g. '90 days' or '-3 months'
       auto sp = raw.find_first_of(" \t");
       if (sp != std::string::npos) {
@@ -1385,7 +1558,8 @@ class Parser {
       return e;
     }
     if (MatchSym("(")) {
-      if (AtKw("select") || AtKw("with") || AtKw("values") || (AtSym("(") && LookaheadIsQuery())) {
+      if (AtKw("select") || AtKw("with") || AtKw("values") ||
+          (AtSym("(") && LookaheadIsParenthesizedQuery())) {
         auto sub = std::make_shared<QueryAst>(ParseQuery());
         ExpectSym(")");
         ExprAst e;
@@ -1395,6 +1569,18 @@ class Parser {
         return e;
       }
       auto inner = ParseExpr();
+      if (MatchSym(",")) {
+        ExprAst tup;
+        tup.kind = ExprKind::Tuple;
+        tup.pos = p;
+        tup.args.push_back(std::move(inner));
+        do {
+          tup.args.push_back(ParseExpr());
+        } while (MatchSym(","));
+        ExpectSym(")");
+        FinalizeExpr(tup);
+        return tup;
+      }
       ExpectSym(")");
       return inner;
     }
@@ -1465,11 +1651,32 @@ class Parser {
       ExpectKw("from");
       auto arg = ParseExpr();
       ExpectSym(")");
+      std::string canonical = field;
+      if (canonical == "years" || canonical == "quarters" || canonical == "months" ||
+          canonical == "weeks" || canonical == "days" || canonical == "hours" ||
+          canonical == "minutes" || canonical == "seconds") {
+        canonical.pop_back();
+      }
+      if (canonical == "dow" || canonical == "weekday") canonical = "dayofweek";
+      else if (canonical == "doy") canonical = "dayofyear";
+      else if (canonical == "weekofyear") canonical = "week";
       ExprAst call;
       call.kind = ExprKind::Call;
       call.pos = p;
-      call.text = field;  // year, month, day, hour, minute, second
-      call.args = {std::move(arg)};
+      if (canonical == "year" || canonical == "quarter" || canonical == "month" ||
+          canonical == "week" || canonical == "day" || canonical == "hour" ||
+          canonical == "minute" || canonical == "second" || canonical == "dayofweek" ||
+          canonical == "isodow" || canonical == "dayofyear" || canonical == "epoch") {
+        call.text = std::move(canonical);
+        call.args = {std::move(arg)};
+      } else {
+        ExprAst unit;
+        unit.kind = ExprKind::String;
+        unit.pos = p;
+        unit.text = field;
+        call.text = "date_part";
+        call.args = {std::move(unit), std::move(arg)};
+      }
       FinalizeExpr(call);
       return call;
     }
@@ -1636,6 +1843,14 @@ class Parser {
         while (MatchSym(",")) call.args.push_back(ParseExpr());
       }
       ExpectSym(")");
+    } else if (call.text == "position") {
+      auto needle = ParseConcat();
+      ExpectKw("in");
+      auto haystack = ParseExpr();
+      ExpectSym(")");
+      call.text = "strpos";
+      call.args.push_back(std::move(haystack));
+      call.args.push_back(std::move(needle));
     } else if (call.text == "trim") {
       if (MatchKw("leading")) call.text = "ltrim";
       else if (MatchKw("trailing")) call.text = "rtrim";
@@ -1684,34 +1899,55 @@ class Parser {
     }
     if (MatchKw("over")) {
       auto win = std::make_shared<WindowAst>();
-      ExpectSym("(");
-      if (MatchKw("partition")) {
-        ExpectKw("by");
-        do { win->partition_by.push_back(ParseExpr()); } while (MatchSym(","));
+      if (AtSym("(")) {
+        *win = ParseWindowSpec();
+      } else {
+        const auto& t = Peek();
+        if (t.kind == TokKind::Ident && IsAliasStopKeyword(t.folded)) {
+          Fail(t.pos, "expected window name or '(' after OVER, got " + Describe(t));
+        }
+        win->pos = t.pos;
+        win->ref_name = ParseIdent();
       }
-      if (MatchKw("order")) {
-        ExpectKw("by");
-        do {
-          OrderAst ord;
-          ord.expr = ParseExpr();
-          if (MatchKw("desc")) ord.descending = true;
-          else MatchKw("asc");
-          if (MatchKw("nulls")) {
-            if (MatchKw("first")) ord.nulls_first = true;
-            else if (MatchKw("last")) ord.nulls_first = false;
-            else Fail(Peek().pos, "expected FIRST or LAST after NULLS");
-          }
-          win->order_by.push_back(std::move(ord));
-        } while (MatchSym(","));
-      }
-      if (AtKw("rows") || AtKw("range") || AtKw("groups")) {
-        Fail(Peek().pos, "custom window frame clauses are not supported", ErrorCode::NotImplemented);
-      }
-      ExpectSym(")");
       call.window = std::move(win);
     }
     FinalizeExpr(call);
     return call;
+  }
+
+  WindowAst ParseWindowSpec() {
+    WindowAst win;
+    win.pos = Peek().pos;
+    ExpectSym("(");
+    if (!AtSym(")") && !(AtKw("partition") && AtKw("by", 1)) && !(AtKw("order") && AtKw("by", 1)) &&
+        !AtKw("rows") && !AtKw("range") && !AtKw("groups") &&
+        (Peek().kind == TokKind::Ident || Peek().kind == TokKind::QuotedIdent)) {
+      win.ref_name = ParseIdent();
+    }
+    if (MatchKw("partition")) {
+      ExpectKw("by");
+      do { win.partition_by.push_back(ParseExpr()); } while (MatchSym(","));
+    }
+    if (MatchKw("order")) {
+      ExpectKw("by");
+      do {
+        OrderAst ord;
+        ord.expr = ParseExpr();
+        if (MatchKw("desc")) ord.descending = true;
+        else MatchKw("asc");
+        if (MatchKw("nulls")) {
+          if (MatchKw("first")) ord.nulls_first = true;
+          else if (MatchKw("last")) ord.nulls_first = false;
+          else Fail(Peek().pos, "expected FIRST or LAST after NULLS");
+        }
+        win.order_by.push_back(std::move(ord));
+      } while (MatchSym(","));
+    }
+    if (AtKw("rows") || AtKw("range") || AtKw("groups")) {
+      Fail(Peek().pos, "custom window frame clauses are not supported", ErrorCode::NotImplemented);
+    }
+    ExpectSym(")");
+    return win;
   }
 
   std::string_view source_;

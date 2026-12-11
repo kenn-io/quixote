@@ -1,0 +1,206 @@
+"""Tests for the three-phase kenn-bench (`kind = "command"`) TPC-H driver."""
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import types
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from benchmarks.tpch import kenn_bench
+
+
+def test_parse_scale_specs_and_cpu_list() -> None:
+    assert kenn_bench._parse_scale_specs("sf1:1,sf10:10,sf100:100") == [
+        ("sf1", "1"),
+        ("sf10", "10"),
+        ("sf100", "100"),
+    ]
+    assert kenn_bench._parse_scale_specs("sf1:0.01,sf10:0.01") == [
+        ("sf1", "0.01"),
+        ("sf10", "0.01"),
+    ]
+    with pytest.raises(ValueError, match="duplicate"):
+        kenn_bench._parse_scale_specs("sf1:1,sf1:10")
+    with pytest.raises(ValueError, match="positive"):
+        kenn_bench._parse_scale_specs("sf1:0")
+
+    assert kenn_bench._parse_cpu_list("0-3,8,10-11") == [0, 1, 2, 3, 8, 10, 11]
+    with pytest.raises(ValueError, match="invalid CPU range"):
+        kenn_bench._parse_cpu_list("4-2")
+
+
+def test_corpus_phase_generates_deterministic_parquet_and_goldens_and_verifies_digests(
+    tmp_path: Path,
+) -> None:
+    first = tmp_path / "corpus-1"
+    second = tmp_path / "corpus-2"
+    kenn_bench.main(["corpus", "--output", str(first), "--scales", "sf1:0.01"])
+    kenn_bench.main(["corpus", "--output", str(second), "--scales", "sf1:0.01"])
+
+    slot_dir = first / "sf1"
+    d1 = json.loads((slot_dir / "dataset.json").read_text(encoding="utf-8"))
+    d2 = json.loads((second / "sf1" / "dataset.json").read_text(encoding="utf-8"))
+    assert d1["scale"] == "0.01"
+    assert set(d1["tables"]) == set(kenn_bench.TPCH_TABLES)
+    assert len(d1["queries"]) == 22
+    assert d1 == d2
+
+    kenn_bench._verify_scale_corpus(slot_dir, d1)
+
+    # Altering a table file breaks SHA-256 verification before warmup.
+    nation_path = slot_dir / "tables" / "nation.parquet"
+    original_nation = nation_path.read_bytes()
+    nation_path.write_bytes(original_nation + b"tampered")
+    with pytest.raises(ValueError, match="table nation sha256 mismatch"):
+        kenn_bench._verify_scale_corpus(slot_dir, d1)
+    nation_path.write_bytes(original_nation)
+
+    # Altering a golden output file also breaks SHA-256 verification.
+    q01_path = slot_dir / "golden" / "q01.parquet"
+    q01_path.write_bytes(q01_path.read_bytes() + b"tampered")
+    with pytest.raises(ValueError, match="golden Q01 sha256 mismatch"):
+        kenn_bench._verify_scale_corpus(slot_dir, d1)
+
+
+def test_import_staged_quixote_bypasses_editable_finder_and_cached_modules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    staged_python = tmp_path / "staged" / "python"
+    staged_pkg = staged_python / "quixote"
+    staged_pkg.mkdir(parents=True)
+    (staged_pkg / "__init__.py").write_text("MARKER = 'staged'\n", encoding="utf-8")
+    (staged_pkg / "_native.py").write_text("NATIVE_MARKER = 'staged-native'\n", encoding="utf-8")
+
+    host_pkg = tmp_path / "host-editable" / "quixote"
+    host_pkg.mkdir(parents=True)
+    (host_pkg / "__init__.py").write_text("MARKER = 'host'\n", encoding="utf-8")
+    (host_pkg / "_native.py").write_text("NATIVE_MARKER = 'host-native'\n", encoding="utf-8")
+
+    class _EditableFinder:
+        def find_spec(self, fullname, path, target=None):
+            if fullname == "quixote":
+                return importlib.util.spec_from_file_location(
+                    fullname,
+                    host_pkg / "__init__.py",
+                    submodule_search_locations=[str(host_pkg)],
+                )
+            if fullname == "quixote._native":
+                return importlib.util.spec_from_file_location(fullname, host_pkg / "_native.py")
+            return None
+
+    stale = types.ModuleType("quixote")
+    stale.__file__ = str(host_pkg / "__init__.py")
+    saved_quixote_modules = {
+        name: mod
+        for name, mod in sys.modules.items()
+        if name == "quixote" or name.startswith("quixote.")
+    }
+    monkeypatch.setattr(sys, "meta_path", [_EditableFinder(), *sys.meta_path])
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    sys.modules["quixote"] = stale
+    try:
+        loaded = kenn_bench._import_staged_quixote(staged_python)
+        assert loaded.MARKER == "staged"
+        assert Path(loaded.__file__).resolve().is_relative_to(staged_pkg.resolve())
+        assert Path(sys.modules["quixote._native"].__file__).resolve().is_relative_to(
+            staged_pkg.resolve()
+        )
+    finally:
+        for name in [n for n in sys.modules if n == "quixote" or n.startswith("quixote.")]:
+            del sys.modules[name]
+        sys.modules.update(saved_quixote_modules)
+
+
+def test_audited_context_rejects_unverified_scans_and_from_arrow(tmp_path: Path) -> None:
+    allowed_file = tmp_path / "lineitem.parquet"
+    allowed_file.write_bytes(b"")
+    forbidden_file = tmp_path / "other.parquet"
+    forbidden_file.write_bytes(b"")
+
+    class _FakeQuery:
+        def __init__(self, plan: str) -> None:
+            self._plan = plan
+
+        def explain(self) -> str:
+            return self._plan
+
+    class _FakeSession:
+        def scan_parquet(self, path, *, columns=None):
+            return _FakeQuery(f"parquet -> {path}")
+
+    audited, resolve = kenn_bench._make_audited_context(None, _FakeSession(), {allowed_file.resolve()})
+    with pytest.raises(PermissionError, match="from_arrow"):
+        audited.from_arrow(None)
+    with pytest.raises(PermissionError, match="disallowed scan path"):
+        audited.scan_parquet(forbidden_file)
+
+    handle = audited.scan_parquet(allowed_file)
+    assert resolve(handle).explain().startswith("parquet ->")
+
+
+def test_execute_query_disables_spilling_and_rejects_transient_spill(tmp_path: Path) -> None:
+    table_file = tmp_path / "lineitem.parquet"
+    table_file.write_bytes(b"")
+    runtime_kwargs: list[dict] = []
+
+    class _FakeQuery:
+        def explain(self) -> str:
+            return f"parquet -> {table_file}"
+
+        def collect(self):
+            return {"ok": True}
+
+    class _FakeSession:
+        def __init__(self, runtime, *, query_memory_limit: str) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc) -> None:
+            pass
+
+        def scan_parquet(self, path, *, columns=None):
+            return _FakeQuery()
+
+    class _FakeRuntime:
+        def __init__(self, **kwargs) -> None:
+            runtime_kwargs.append(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc) -> None:
+            pass
+
+        def stats(self) -> dict[str, int]:
+            return {
+                "spilled_bytes": 0,
+                "total_spilled_bytes": 4096,
+                "active_reserved_bytes": 0,
+                "working_live_bytes": 0,
+            }
+
+    fake_qe = types.SimpleNamespace(Runtime=_FakeRuntime, Session=_FakeSession)
+    fake_pa = types.SimpleNamespace(table=lambda result: result)
+
+    with pytest.raises(RuntimeError, match="total_spilled_bytes=4096"):
+        kenn_bench._execute_query(
+            fake_qe,
+            fake_pa,
+            lambda session, tables_dir: session.scan_parquet(tables_dir / "lineitem.parquet"),
+            tmp_path,
+            {table_file.resolve()},
+            cpu_threads=1,
+            io_threads=1,
+            memory_limit="2 GiB",
+            query_memory_limit="1 GiB",
+        )
+    assert runtime_kwargs == [{"cpu_threads": 1, "io_threads": 1, "memory_limit": "2 GiB"}]

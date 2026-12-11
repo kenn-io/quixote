@@ -252,6 +252,86 @@ void DecimalFloat32Limits() {
   }
 }
 
+void MathKernelTests() {
+  // Math kernels C++ entry points: Sqrt, Power, Ln, Log10, Log2, Exp, Sign, Trunc, IntDivide, decimal Modulo.
+  auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
+  Session session(runtime, 16ULL << 20);
+  Schema schema{{{"i", Type::Int64, true}, {"j", Type::Int64, true}, {"dec", Type::Decimal128(10, 2), true}}};
+  auto batch = FixtureBatch(schema, {
+      {17, -17, 0, {}},
+      {2, 2, 3, 2},
+      {750, -750, 0, {}},
+  });
+  auto q = session.FromTable(Table::FromBatches(schema, {batch}))
+      .Select({Col("i"), Col("j"), Col("dec"),
+               Col("i").Cast(Type::Float64).Alias("d")});
+  auto sgn_schema = q.Select({Col("i").Sign().Alias("sgn_i")}).schema();
+  CHECK(sgn_schema.fields[0].type == Type::Int8);
+  auto res = q.Select({
+      Col("i").IntDivide(Col("j")).Alias("idiv"),
+      Col("i").Sign().Cast(Type::Int64).Alias("sgn_i"),
+      Col("d").Sign().Cast(Type::Int64).Alias("sgn_d"),
+      Col("dec").Sign().Cast(Type::Int64).Alias("sgn_dec"),
+      Col("dec").Trunc(1).Alias("t_dec"),
+      Col("i").Trunc(-1).Alias("t_i"),
+      Col("dec").Modulo(LitDecimal("2.00")).Alias("mod_dec"),
+      Lit(4.0).Sqrt().Alias("sq"),
+      Lit(2.0).Power(Lit(3.0)).Alias("pw"),
+      Lit(1.0).Ln().Alias("ln1"),
+      Lit(100.0).Log10().Alias("l10"),
+      Lit(8.0).Log2().Alias("l2"),
+      Lit(0.0).Exp().Alias("e0"),
+  }).Collect();
+  CHECK(Values(res, 0) == (std::vector<Cell>{8, -8, 0, {}}));
+  CHECK(Values(res, 1) == (std::vector<Cell>{1, -1, 0, {}}));
+  CHECK(Values(res, 2) == (std::vector<Cell>{1, -1, 0, {}}));
+  CHECK(Values(res, 3) == (std::vector<Cell>{1, -1, 0, {}}));
+  CHECK(Values(res, 4) == (std::vector<Cell>{75, -75, 0, {}}));
+  CHECK(Values(res, 5) == (std::vector<Cell>{10, -10, 0, {}}));
+  CHECK(Values(res, 6) == (std::vector<Cell>{150, -150, 0, {}}));
+  CHECK(std::bit_cast<double>(*Values(res, 7)[0]) == 2.0);
+  CHECK(std::bit_cast<double>(*Values(res, 8)[0]) == 8.0);
+  CHECK(std::bit_cast<double>(*Values(res, 9)[0]) == 0.0);
+  CHECK(std::bit_cast<double>(*Values(res, 10)[0]) == 2.0);
+  CHECK(std::bit_cast<double>(*Values(res, 11)[0]) == 3.0);
+  CHECK(std::bit_cast<double>(*Values(res, 12)[0]) == 1.0);
+  // Division by zero and INT64_MIN // -1 fail.
+  Schema edge_s{{{"a", Type::Int64, false}, {"b", Type::Int64, false}}};
+  auto div0 = session.FromTable(Table::FromBatches(edge_s, {FixtureBatch(edge_s, {{7}, {0}})}));
+  bool threw = false;
+  try { (void)div0.Select({Col("a").IntDivide(Col("b"))}).Collect(); } catch (const EngineError&) { threw = true; }
+  CHECK(threw);
+  auto ovf = session.FromTable(Table::FromBatches(edge_s, {FixtureBatch(edge_s, {{INT64_MIN}, {-1}})}));
+  threw = false;
+  try { (void)ovf.Select({Col("a").IntDivide(Col("b"))}).Collect(); } catch (const EngineError&) { threw = true; }
+  CHECK(threw);
+}
+
+void GreatestLeastTests() {
+  // Greatest / Least C++ entry points.
+  auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
+  Session session(runtime, 16ULL << 20);
+  Schema schema{{{"a", Type::Int64, true}, {"b", Type::Int64, true}, {"c", Type::Int64, true}}};
+  auto batch = FixtureBatch(schema, {
+      {1, {}, {}, 10},
+      {5, 2, {}, 4},
+      {3, 7, {}, {}},
+  });
+  auto q = session.FromTable(Table::FromBatches(schema, {batch}));
+  auto res = q.Select({
+      Greatest({Col("a"), Col("b"), Col("c")}).Alias("g"),
+      Least({Col("a"), Col("b"), Col("c")}).Alias("l"),
+  }).Collect();
+  CHECK(Values(res, 0) == (std::vector<Cell>{5, 7, {}, 10}));
+  CHECK(Values(res, 1) == (std::vector<Cell>{1, 2, {}, 4}));
+  bool threw = false;
+  try { (void)Greatest({Col("a")}); } catch (const EngineError&) { threw = true; }
+  CHECK(threw);
+  threw = false;
+  try { (void)Least({}); } catch (const EngineError&) { threw = true; }
+  CHECK(threw);
+}
+
 void DecimalQueries() {
   using namespace std::chrono;
   const auto decimal = Type::Decimal128(15, 2);
@@ -376,6 +456,101 @@ void Dates() {
   try { (void)far_q.Select({Col("d").Cast(Type::Timestamp(TimeUnit::Nano))}).Collect(); }
   catch (const EngineError& error) { overflowed = error.code() == ErrorCode::Invalid; }
   CHECK(overflowed);
+  // Date parts (dow, isodow, doy, week, quarter, epoch) and week/quarter truncation.
+  // Days: -1 = 1969-12-31 (Wed), 0 = 1970-01-01 (Thu), 19723 = 2024-01-01 (Mon), 20088 = 2024-12-31 (Tue, ISO week 1 of 2025).
+  const Schema part_schema{{{"d", Type::Date32, true, {}}}, {}};
+  auto part_q = session.FromTable(Table::FromBatches(part_schema, {FixtureBatch(part_schema, {{-1, 0, {}, 19723, 20088}})}));
+  auto parts = part_q.Select({
+      Col("d").DayOfWeek().Alias("dow"),
+      Col("d").IsoDayOfWeek().Alias("isodow"),
+      Col("d").DayOfYear().Alias("doy"),
+      Col("d").Week().Alias("week"),
+      Col("d").Quarter().Alias("q"),
+      Col("d").Epoch().Alias("ep"),
+      Col("d").DateTrunc("week").Alias("tw"),
+      Col("d").DateTrunc("quarter").Alias("tq"),
+  }).Collect();
+  CHECK(Values(parts, 0) == (std::vector<Cell>{3, 4, {}, 1, 2}));
+  CHECK(Values(parts, 1) == (std::vector<Cell>{3, 4, {}, 1, 2}));
+  CHECK(Values(parts, 2) == (std::vector<Cell>{365, 1, {}, 1, 366}));
+  CHECK(Values(parts, 3) == (std::vector<Cell>{1, 1, {}, 1, 1}));
+  CHECK(Values(parts, 4) == (std::vector<Cell>{4, 1, {}, 1, 4}));
+  CHECK(Values(parts, 5) == (std::vector<Cell>{std::bit_cast<int64_t>(-86400.0), std::bit_cast<int64_t>(0.0), {},
+                                               std::bit_cast<int64_t>(19723.0 * 86400.0), std::bit_cast<int64_t>(20088.0 * 86400.0)}));
+  CHECK(Values(parts, 6) == (std::vector<Cell>{-3, -3, {}, 19723, 20087}));
+  CHECK(Values(parts, 7) == (std::vector<Cell>{-92, 0, {}, 19723, 19997}));
+  // DateTrunc('week') / ('quarter') at INT32_MIN overflows cleanly.
+  auto min_q = session.FromTable(Table::FromBatches(part_schema, {FixtureBatch(part_schema, {{INT32_MIN}})}));
+  for (const char* u : {"week", "quarter"}) {
+    bool overflowed = false;
+    try { (void)min_q.Select({Col("d").DateTrunc(u)}).Collect(); }
+    catch (const EngineError& error) { overflowed = error.code() == ErrorCode::Invalid; }
+    CHECK(overflowed);
+  }
+}
+
+void IntervalsAndDateDiff() {
+  const Schema schema{{
+      {"d", Type::Date32, true, {}},
+      {"d2", Type::Date32, true, {}},
+      {"raw_ts", Type::Int64, true, {}},
+      {"raw_ts2", Type::Int64, true, {}},
+  }, {}};
+  auto runtime = MakeTestRuntime({2, 1, 16 << 20});
+  Session session(runtime, 4 << 20);
+  // 2024-01-31 = 19753, 2023-01-31 = 19388, 2024-02-29 = 19782, 1969-12-31 = -1.
+  auto batch = FixtureBatch(
+      schema,
+      {{19753, 19388, 19782, -1, {}},
+       {19782, 19416, 20147, 0, {}},
+       {19753LL * 86400000000LL + 3600000000LL, 0, -1, 19782LL * 86400000000LL, {}},
+       {19754LL * 86400000000LL, 5400000000LL, 1, 19782LL * 86400000000LL + 1000LL, {}}},
+      0, true);
+  auto q = session.FromTable(Table::FromBatches(schema, {batch}));
+  auto ts = Col("raw_ts").Cast(Type::TimestampUs());
+  auto ts2 = Col("raw_ts2").Cast(Type::TimestampUs());
+  auto table = q.Select({
+      Col("d").DateAddInterval("month", Lit(int64_t{1})).Alias("m1"),
+      Col("d").DateAddInterval("year", Lit(int64_t{1})).Alias("y1"),
+      Col("d").DateAddInterval("minute", Lit(int64_t{90})).Alias("min90"),
+      ts.DateAddInterval("minute", Lit(int64_t{90})).Alias("ts_min90"),
+      Col("d2").DateDiff("month", Col("d")).Alias("dm"),
+      Col("d2").DateDiff("week", Col("d")).Alias("dw"),
+      ts2.DateDiff("hour", ts).Alias("dh"),
+      ts2.DateDiff("microsecond", ts).Alias("dus"),
+  }).Collect();
+  CHECK(table.schema().fields[0].type == Type::Date32);
+  CHECK(table.schema().fields[2].type == Type::TimestampUs());
+  CHECK(table.schema().fields[3].type == Type::TimestampUs());
+  CHECK(Values(table, 0) == (std::vector<Cell>{19782, 19416, 19811, 30, {}}));
+  CHECK(Values(table, 1) == (std::vector<Cell>{20119, 19753, 20147, 364, {}}));
+  CHECK(Values(table, 4) == (std::vector<Cell>{1, 1, 12, 1, {}}));
+  CHECK(Values(table, 5) == (std::vector<Cell>{4, 4, 52, 0, {}}));
+  CHECK(Values(table, 6) == (std::vector<Cell>{23, 1, 1, 0, {}}));
+  CHECK(Values(table, 7) == (std::vector<Cell>{82800000000LL, 5400000000LL, 2, 1000, {}}));
+
+  // Non-literal Int32 count column via Cast, plus invalid unit and type errors.
+  auto counts = q.Select({
+      Col("d").DateAddInterval("month", Col("d2").DateDiff("month", Col("d")).Cast(Type::Int32)).Alias("dyn"),
+  }).Collect();
+  CHECK(Values(counts, 0) == (std::vector<Cell>{19782, 19416, 20147, 30, {}}));
+
+  bool bad_unit = false;
+  try { (void)Col("d").DateAddInterval("century", Lit(int64_t{1})); }
+  catch (const EngineError& err) { bad_unit = err.code() == ErrorCode::Invalid; }
+  CHECK(bad_unit);
+  bool bad_diff_unit = false;
+  try { (void)Col("d").DateDiff("decade", Col("d2")); }
+  catch (const EngineError& err) { bad_diff_unit = err.code() == ErrorCode::Invalid; }
+  CHECK(bad_diff_unit);
+  bool bad_type = false;
+  try { (void)q.Select({Col("raw_ts").DateAddInterval("day", Lit(int64_t{1}))}); }
+  catch (const EngineError& err) { bad_type = err.code() == ErrorCode::Type; }
+  CHECK(bad_type);
+  bool bad_diff_type = false;
+  try { (void)q.Select({Col("d").DateDiff("day", Col("raw_ts"))}); }
+  catch (const EngineError& err) { bad_diff_type = err.code() == ErrorCode::Type; }
+  CHECK(bad_diff_type);
 }
 
 void Multiplication() {
@@ -1177,22 +1352,58 @@ void StringFlushWriters() {
   using namespace quixote::detail;
   const auto path = MakeTestDirectory("quixote-string-flush");
   constexpr size_t limit = 256 << 20;
-  const Schema schema{{{"k", Type::Utf8, false}}};
+  const Schema schema{{{"t", Type::Int64, false}, {"k", Type::Utf8, false}}};
   auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), limit);
-  for (bool oversized : {false, true}) {
+  enum class Mode { DirectSingleRow, ComputedPlusMultiRowMorsel, OversizedSingleKey };
+  for (Mode mode : {Mode::DirectSingleRow, Mode::ComputedPlusMultiRowMorsel, Mode::OversizedSingleKey}) {
+    const bool oversized = mode == Mode::OversizedSingleKey;
+    const bool computed_morsel = mode == Mode::ComputedPlusMultiRowMorsel;
     std::vector<std::string> keys;
     std::vector<Batch> batches;
-    for (size_t i = 0; i < 96; ++i) {
-      // One row per morsel keeps every bounded key below the 1 MiB allowance.
-      auto& key = keys.emplace_back((oversized && i == 4) ? 1 << 20 : 64 << 10, 'k');
-      key += std::to_string(i);
-      auto col = MakeStrings(storage, 1, 4, [&](size_t) -> StringValue { return key; });
-      batches.push_back(MakeBatch(storage, schema, 1, {&col, 1}));
+    if (computed_morsel) {
+      // 4 batches x 24 rows x 64 KiB = 1.5 MiB per morsel (> 1 MiB parallel_key_bytes),
+      // while every individual key stays at 64 KiB (< 1 MiB), paired with a computed
+      // fixed-width key (t + 7). Must stay on parallel flush.
+      for (size_t b = 0; b < 4; ++b) {
+        constexpr size_t rows = 24;
+        auto t_buf = MutableBuffer::Allocate(storage, rows * sizeof(int64_t));
+        std::vector<std::string> batch_keys;
+        batch_keys.reserve(rows);
+        for (size_t r = 0; r < rows; ++r) {
+          const size_t i = b * rows + r;
+          const int64_t t = static_cast<int64_t>(i % 21);
+          std::memcpy(t_buf.data() + r * sizeof(int64_t), &t, sizeof(t));
+          auto& key = keys.emplace_back(64 << 10, 'k');
+          key += std::to_string(i);
+          batch_keys.push_back(key);
+        }
+        std::vector<Column> cols{
+            Column(std::move(t_buf).Freeze()),
+            MakeStrings(storage, rows, 4, [&](size_t r) -> StringValue { return batch_keys[r]; }),
+        };
+        batches.push_back(MakeBatch(storage, schema, rows, cols));
+      }
+    } else {
+      for (size_t i = 0; i < 96; ++i) {
+        auto t_buf = MutableBuffer::Allocate(storage, sizeof(int64_t));
+        const int64_t t = static_cast<int64_t>(i % 21);
+        std::memcpy(t_buf.data(), &t, sizeof(t));
+        // For DirectSingleRow every key is 64 KiB (< 1 MiB); OversizedSingleKey adds one 1 MiB+ key.
+        auto& key = keys.emplace_back((oversized && i == 4) ? 1 << 20 : 64 << 10, 'k');
+        key += std::to_string(i);
+        std::vector<Column> cols{
+            Column(std::move(t_buf).Freeze()),
+            MakeStrings(storage, 1, 4, [&](size_t) -> StringValue { return key; }),
+        };
+        batches.push_back(MakeBatch(storage, schema, 1, cols));
+      }
     }
     auto repeated = batches;
     repeated.insert(repeated.end(), batches.begin(), batches.end());
     auto input = std::make_shared<Input>(Table::FromBatches(schema, std::move(repeated)));
-    auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
+    auto plan = computed_morsel
+        ? std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("t").Add(Lit(int64_t{7})).Alias("m"), Col("k")}, {CountRows()}))
+        : std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
     auto output = std::make_shared<OutputState>();
     auto invoke = MakePipeline(input, plan, output, true, 2, limit).invoke;
     static Executor* cpu;
@@ -1240,12 +1451,14 @@ void StringFlushWriters() {
     CHECK(second_writer == !oversized);
     CHECK(output->table && output->table->num_rows() == keys.size());
     std::unordered_set<std::string_view> expected(keys.begin(), keys.end());
+    const size_t key_col = computed_morsel ? 1 : 0;
+    const size_t count_col = computed_morsel ? 2 : 1;
     for (const auto& batch : output->table->batches()) {
       for (uint64_t i = 0; i < batch.num_rows(); ++i)
-        CHECK(expected.erase(StringAt(Columns(batch)[0], i).value()) == 1);
+        CHECK(expected.erase(StringAt(Columns(batch)[key_col], i).value()) == 1);
     }
     CHECK(expected.empty());
-    for (auto count : Values(*output->table, 1)) CHECK(count == 2);
+    for (auto count : Values(*output->table, count_col)) CHECK(count == 2);
     output->table.reset();
     const auto stats = runtime->stats();
     CHECK(stats.total_spilled_bytes > 0 && stats.peak_working_bytes <= limit);
@@ -1253,6 +1466,139 @@ void StringFlushWriters() {
     CHECK(stats.held_bytes == 0);
     CHECK(std::filesystem::is_empty(path));
   }
+  CHECK(std::filesystem::remove(path));
+}
+
+void ParallelSpillPublishRetryPreservesSource() {
+  using namespace quixote::detail;
+  const auto path = MakeTestDirectory("quixote-parallel-spill-publish-retry");
+  constexpr size_t limit = 20 << 20;
+  constexpr size_t kTotalKeys = 40'000;
+  constexpr size_t kWideKeys = 3'200;
+  constexpr size_t kWideLen = 4096;
+  const Schema schema{{{"k", Type::Int64, false}, {"v", Type::Utf8, false}}};
+  auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
+  const std::string wide_pad(kWideLen, 'W');
+  const std::string tiny_pad = "tiny";
+  std::vector<Batch> batches;
+  constexpr size_t kBatches = 4;
+  constexpr size_t kRowsPerBatch = kTotalKeys / kBatches;
+  for (size_t b = 0; b < kBatches; ++b) {
+    auto k_buf = MutableBuffer::Allocate(storage, kRowsPerBatch * sizeof(int64_t));
+    std::vector<std::string> vals;
+    vals.reserve(kRowsPerBatch);
+    for (size_t r = 0; r < kRowsPerBatch; ++r) {
+      const int64_t key = static_cast<int64_t>(b * kRowsPerBatch + r);
+      std::memcpy(k_buf.data() + r * sizeof(int64_t), &key, sizeof(key));
+      vals.push_back(static_cast<size_t>(key) < kWideKeys
+          ? std::to_string(key) + ":" + wide_pad
+          : std::to_string(key) + ":" + tiny_pad);
+    }
+    std::vector<Column> cols{
+        Column(std::move(k_buf).Freeze()),
+        MakeStrings(storage, kRowsPerBatch, 4, [&](size_t r) -> StringValue { return vals[r]; }),
+    };
+    batches.push_back(MakeBatch(storage, schema, kRowsPerBatch, cols));
+  }
+  auto input = std::make_shared<Input>(Table::FromBatches(schema, std::move(batches)));
+  auto plan = std::make_shared<BoundPlan>(
+      BindGroupBy(BindInput(schema), {Col("k")}, {Col("v").AnyValue().Alias("av")}));
+  auto output = std::make_shared<OutputState>();
+  output->ordered_output = true;
+  output->max_buffered = 4;
+  auto invoke = MakePipeline(input, plan, output, false, 4, limit).invoke;
+  auto runtime = MakeTestRuntime({4, 2, limit + (2 << 20), path});
+  Session session(runtime, limit);
+
+  std::mutex consumer_mutex;
+  std::vector<uint8_t> seen(kTotalKeys, 0);
+  size_t seen_count = 0;
+  size_t batches_seen = 0;
+  MutableBuffer pressure;
+
+  auto query = RuntimeAccess::Start(session,
+      [invoke = std::move(invoke), output, &consumer_mutex, &seen, &seen_count,
+       &batches_seen, &pressure, &wide_pad, &tiny_pad](QueryState& state, size_t index) {
+        const auto res = invoke(state, index);
+        if (index == 0) {
+          while (true) {
+            std::optional<Batch> taken;
+            bool wake = false;
+            bool done = false;
+            {
+              std::lock_guard lock(output->mutex);
+              taken = output->TakeBatch(&wake);
+              done = !taken && output->finished;
+            }
+            if (wake) state.Wake();
+            if (!taken) {
+              if (done) {
+                std::lock_guard lock(consumer_mutex);
+                pressure = {};
+                state.Wake();
+                return InvokeResult::Finished;
+              }
+              break;
+            }
+            std::lock_guard lock(consumer_mutex);
+            ++batches_seen;
+            const auto cols = Columns(*taken);
+            for (uint64_t r = 0; r < taken->num_rows(); ++r) {
+              int64_t key = 0;
+              std::memcpy(&key, cols[0].values.data() + (cols[0].offset + r) * sizeof(key), sizeof(key));
+              CHECK(key >= 0 && static_cast<size_t>(key) < kTotalKeys);
+              CHECK(seen[static_cast<size_t>(key)] == 0);
+              seen[static_cast<size_t>(key)] = 1;
+              ++seen_count;
+              const auto val = StringAt(cols[1], r);
+              CHECK(val.has_value());
+              const auto expected = std::to_string(key) + ":" +
+                  (static_cast<size_t>(key) < kWideKeys ? wide_pad : tiny_pad);
+              CHECK(*val == expected);
+            }
+            taken.reset();
+            // Once parallel publish begins, inject allocation pressure so a
+            // wide-string slice must hit ResourceLimit, retry smaller batches,
+            // and requeue its remainder while sibling workers finish other
+            // slices of the same replay partition concurrently.
+            if (batches_seen == 1 || batches_seen == 8) {
+              pressure = {};
+              const auto& st = *state.budget()->state();
+              size_t free_bytes = 0;
+              {
+                std::lock_guard guard(st.ledger->mutex);
+                free_bytes = st.limit > st.used ? st.limit - st.used : 0;
+              }
+              if (free_bytes > (384 << 10)) {
+                try {
+                  pressure = MutableBuffer::Allocate(state.budget(), free_bytes - (256 << 10));
+                } catch (const EngineError& error) {
+                  if (error.code() != ErrorCode::ResourceLimit) throw;
+                }
+              }
+            } else if (batches_seen == 6 || batches_seen == 14) {
+              pressure = {};
+            }
+            state.Wake();
+          }
+        }
+        {
+          std::lock_guard lock(output->mutex);
+          if (!output->batch && output->finished) {
+            if (index == 0) state.Wake();
+            return InvokeResult::Finished;
+          }
+        }
+        return res;
+      }, {}, {}, 4);
+  query->Wait();
+  pressure = {};
+  CHECK(seen_count == kTotalKeys);
+  const auto stats = runtime->stats();
+  CHECK(stats.total_spilled_bytes > 0 && stats.peak_working_bytes <= limit);
+  CHECK(stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0 && stats.spilled_bytes == 0);
+  CHECK(stats.held_bytes == 0);
+  CHECK(std::filesystem::is_empty(path));
   CHECK(std::filesystem::remove(path));
 }
 
@@ -2359,19 +2705,80 @@ int main() {
       CHECK(Values(matches) == (std::vector<Cell>{1, 1, 1, 1}));
       auto field = LitUtf8("α:β:β").Replace("β", "γ").SplitPart(":", -1);
       CHECK(Values(q.Select({field.Equal(LitUtf8("γ"))}).Collect()) == (std::vector<Cell>{1, 1, 1, 1}));
+      auto sliced = LitUtf8("café🎉");
+      auto check_str = [&](Expr expr, std::string_view expected) {
+        CHECK(Values(q.Select({expr.Equal(LitUtf8(expected))}).Collect()) == (std::vector<Cell>{1, 1, 1, 1}));
+      };
+      check_str(sliced.Left(Lit(int64_t{4})), "café");
+      check_str(sliced.Left(Lit(int64_t{-1})), "café");
+      check_str(sliced.Left(Lit(INT64_MIN)), "");
+      check_str(sliced.Right(Lit(int64_t{2})), "é🎉");
+      check_str(sliced.Right(Lit(int64_t{-2})), "fé🎉");
+      check_str(sliced.Right(Lit(INT64_MIN)), "");
+      check_str(LitUtf8("é").LPad(Lit(int64_t{4}), LitUtf8("🎉a")), "🎉a🎉é");
+      check_str(LitUtf8("é").RPad(Lit(int64_t{4}), LitUtf8("🎉a")), "é🎉a🎉");
+      check_str(LitUtf8("hi").LPad(Lit(int64_t{4})), "  hi");
+      check_str(LitUtf8("hi").RPad(Lit(int64_t{4})), "hi  ");
+      check_str(LitUtf8("é🎉").Repeat(Lit(int64_t{2})), "é🎉é🎉");
+      check_str(LitUtf8("é🎉").Repeat(Lit(int64_t{-1})), "");
+      check_str(sliced.Reverse(), "🎉éfac");
+      auto expect_invalid = [&](Expr expr) {
+        bool threw = false;
+        try { (void)q.Select({expr}).Collect(); } catch (const EngineError& e) { threw = e.code() == ErrorCode::Invalid; }
+        CHECK(threw);
+      };
+      expect_invalid(LitUtf8("hi").LPad(Lit(int64_t{5}), LitUtf8("")));
+      expect_invalid(LitUtf8("hi").RPad(Lit(int64_t{5}), LitUtf8("")));
+      expect_invalid(LitUtf8("ab").Repeat(Lit(INT64_MAX)));
+      CHECK(Values(q.Select({LitUtf8("café🎉x").Strpos(LitUtf8("🎉"))}).Collect()) == (std::vector<Cell>{5, 5, 5, 5}));
+      CHECK(Values(q.Select({LitUtf8("café🎉x").Strpos(LitUtf8("z"))}).Collect()) == (std::vector<Cell>{0, 0, 0, 0}));
+      CHECK(Values(q.Select({LitUtf8("").Strpos(LitUtf8(""))}).Collect()) == (std::vector<Cell>{1, 1, 1, 1}));
+      CHECK(Values(q.Select({LitUtf8("café🎉").Like(LitUtf8("caf_🎉"))}).Collect()) == (std::vector<Cell>{1, 1, 1, 1}));
+      CHECK(Values(q.Select({LitUtf8("a%b").Like(LitUtf8("a!%b"), "!")}).Collect()) == (std::vector<Cell>{1, 1, 1, 1}));
+      CHECK(Values(q.Select({LitUtf8("ÄK").ILike(LitUtf8("äk"))}).Collect()) == (std::vector<Cell>{1, 1, 1, 1}));
+      bool bad_escape = false;
+      try { (void)q.Select({LitUtf8("a").Like(LitUtf8("a!"), "!")}).Collect(); }
+      catch (const EngineError& e) { bad_escape = e.code() == ErrorCode::Invalid; }
+      CHECK(bad_escape);
+      CHECK(Values(q.Select({LitUtf8("hello-world café").InitCap().Equal(LitUtf8("Hello-World Café"))}).Collect()) ==
+            (std::vector<Cell>{1, 1, 1, 1}));
+      auto ascii_q = q.Select({LitUtf8("🎉").Ascii()});
+      CHECK(ascii_q.schema().fields[0].type == Type::Int32);
+      CHECK(Values(q.Select({LitUtf8("🎉").Ascii().Cast(Type::Int64)}).Collect()) ==
+            (std::vector<Cell>{127881, 127881, 127881, 127881}));
+      CHECK(Values(q.Select({Lit(int64_t{127881}).Chr().Equal(LitUtf8("🎉"))}).Collect()) ==
+            (std::vector<Cell>{1, 1, 1, 1}));
+      CHECK(Values(q.Select({LitUtf8("café🎉").Translate(LitUtf8("é🎉"), LitUtf8("e!")).Equal(LitUtf8("cafe!"))}).Collect()) ==
+            (std::vector<Cell>{1, 1, 1, 1}));
+      bool bad_chr = false;
+      try { (void)q.Select({Lit(int64_t{0xd800}).Chr()}).Collect(); }
+      catch (const EngineError& e) { bad_chr = e.code() == ErrorCode::Invalid; }
+      CHECK(bad_chr);
+      auto expect_type_err = [&](Expr expr) {
+        bool threw = false;
+        try { (void)q.Select({expr}); } catch (const EngineError& e) { threw = e.code() == ErrorCode::Type; }
+        CHECK(threw);
+      };
+      expect_type_err(LitUtf8("a").Chr());
+      expect_type_err(Lit(int64_t{1}).Ascii());
+      expect_type_err(Lit(int64_t{1}).Translate(LitUtf8("a"), LitUtf8("b")));
     }
     FixedWidthIntegers();
     DecimalFloat32Limits();
     DecimalQueries();
+    MathKernelTests();
+    GreatestLeastTests();
     SubtractionAndInequality();
     BooleanLogicAndCheckedErrors();
     AggregateStages();
     StringFlushWriters();
+    ParallelSpillPublishRetryPreservesSource();
     OrderedLimits();
     LimitDrainsAcceptedSourceIO(0);
     LimitDrainsAcceptedSourceIO(1);
     StagedSourceOwnershipAndCancellation();
     Dates();
+    IntervalsAndDateDiff();
     Multiplication();
     NullsOverflowAndBoundaries();
     NestedBatchExpressions();

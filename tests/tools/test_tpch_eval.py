@@ -265,6 +265,69 @@ def test_execute_query_rejects_from_arrow_golden_mutation_and_discarded_scan(tmp
         )
 
 
+def test_run_eval_no_warmup_skips_extra_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    pa, _, _, _, _ = _require_eval()
+    import pyarrow.parquet as pq
+    import benchmarks.tpch.eval as tpch_eval
+    from benchmarks.tpch.simd_audit import SimdAuditReport
+
+    tables_dir = tmp_path / "tables"
+    golden_dir = tmp_path / "golden"
+    tables_dir.mkdir()
+    golden_dir.mkdir()
+    golden_table = pa.table({"revenue": pa.array([Decimal("19.0000")], type=pa.decimal128(38, 4))})
+    pq.write_table(golden_table, golden_dir / "q06.parquet")
+    (tables_dir / "lineitem.parquet").write_bytes(b"stub")
+    manifest = {
+        "scale": "0.01",
+        "threads": 4,
+        "tables": {"lineitem": {"file": "tables/lineitem.parquet"}},
+        "queries": {"Q06": {"file": "golden/q06.parquet"}},
+    }
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    timings = iter([100.0, 200.0, 300.0, 400.0, 500.0])
+    calls: list[int] = []
+
+    def fake_execute(*args, **kwargs):
+        calls.append(1)
+        ms = next(timings)
+        return golden_table, tpch_eval.QuerySample(ms, ms, 1024, 1024, 0, 0)
+
+    monkeypatch.setattr(tpch_eval, "_execute_query", fake_execute)
+    monkeypatch.setattr(
+        tpch_eval,
+        "audit_build_simd",
+        lambda *a, **kw: SimdAuditReport(
+            ok=True,
+            status="pass",
+            platform_arch="x86_64",
+            avx2_objects={},
+            baseline_leaks={},
+            symmetry_gaps=[],
+            neon_objects={},
+            errors=[],
+        ),
+    )
+
+    # Default warmup=True with runs=1 executes twice (1 untimed warmup + 1 timed run).
+    rep_warm = tpch_eval.run_eval(tmp_path, mode="benchmark", query_ids=[6], runs=1, warmup=True, skip_hash_check=True)
+    assert len(calls) == 2
+    assert rep_warm["queries"][0]["median_ms"] == 200.0
+
+    # warmup=False with runs=1 executes once, using the verified run as the timed sample.
+    calls.clear()
+    rep_nowarm = tpch_eval.run_eval(tmp_path, mode="benchmark", query_ids=[6], runs=1, warmup=False, skip_hash_check=True)
+    assert len(calls) == 1
+    assert rep_nowarm["queries"][0]["median_ms"] == 300.0
+
+    # warmup=False with runs=2 executes twice and takes the median of both runs.
+    calls.clear()
+    rep_nowarm2 = tpch_eval.run_eval(tmp_path, mode="benchmark", query_ids=[6], runs=2, warmup=False, skip_hash_check=True)
+    assert len(calls) == 2
+    assert rep_nowarm2["queries"][0]["median_ms"] == 450.0
+
+
 @pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
 @pytest.mark.parametrize(("runtime_limit", "query_limit", "expected_status"), [
     ("64 MiB", "16 MiB", "pass"),

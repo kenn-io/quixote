@@ -2,6 +2,7 @@
 #include "regex_engine.h"
 #include "quixote/error.h"
 #include <algorithm>
+#include <cstring>
 
 namespace quixote::detail {
 namespace {
@@ -86,13 +87,41 @@ struct Node {
   std::vector<int> children;
 };
 struct Flags { bool fold = false, dotall = false, multiline = false; };
+struct SymbolSet {
+  std::array<uint64_t, 2> ascii{0, 0};
+  Ranges ranges;
+  bool matches(int c) const noexcept {
+    if (static_cast<unsigned>(c) < 128)
+      return (ascii[c >> 6] >> (c & 63)) & 1;
+    return Contains(ranges, c);
+  }
+  bool matches_ascii(unsigned char c) const noexcept {
+    return (ascii[c >> 6] >> (c & 63)) & 1;
+  }
+};
+SymbolSet MakeSymbolSet(Ranges ranges) {
+  SymbolSet set;
+  set.ranges = std::move(ranges);
+  for (auto [lo, hi] : set.ranges) {
+    if (lo >= 128) break;
+    const int stop = std::min(hi, 127);
+    for (int c = lo; c <= stop; ++c) set.ascii[c >> 6] |= uint64_t{1} << (c & 63);
+  }
+  return set;
+}
 }
 
 struct RegexProgram {
   int start = 0;
+  int prefix_pc = 0;
+  size_t num_slots = 2;
+  bool anchored_begin = false;
+  std::string anchored_prefix;
   std::optional<unsigned char> first_byte;
   std::vector<Inst> code;
-  std::vector<Ranges> symbols;
+  std::vector<SymbolSet> symbols;
+  // >= 0: disjoint ASCII exit Consume pc; -1: End(0) tail loop; -2: not a fast loop.
+  std::vector<int> ascii_loop_exit;
   std::vector<Piece> rewrite;
   std::vector<std::vector<int>> epsilon_parents;
 };
@@ -108,16 +137,51 @@ class Compiler {
     if (!s_.empty()) Invalid("unexpected closing parenthesis");
     int accept = Emit(Code::Accept, -1);
     program_.start = Compile(root, accept);
+    program_.num_slots = std::min<size_t>(20, 2 * static_cast<size_t>(groups_ + 1));
     int pc = program_.start;
+    while (program_.code[pc].code == Code::Save) pc = program_.code[pc].out;
+    if (program_.code[pc].code == Code::Begin && program_.code[pc].arg == 0) {
+      program_.anchored_begin = true;
+      int p = program_.code[pc].out;
+      while (program_.code[p].code == Code::Consume) {
+        const auto& ranges = program_.symbols[program_.code[p].arg].ranges;
+        if (ranges.size() != 1 || ranges[0].lo != ranges[0].hi || ranges[0].lo >= 128) break;
+        program_.anchored_prefix.push_back(static_cast<char>(ranges[0].lo));
+        p = program_.code[p].out;
+      }
+      if (!program_.anchored_prefix.empty()) program_.prefix_pc = p;
+    }
     while (program_.code[pc].code == Code::Save || program_.code[pc].code == Code::Begin)
       pc = program_.code[pc].out;
     auto inst = program_.code[pc];
     if (inst.code == Code::Consume) {
-      const auto& ranges = program_.symbols[inst.arg];
+      const auto& ranges = program_.symbols[inst.arg].ranges;
       if (ranges.size() == 1 && ranges[0].lo == ranges[0].hi) {
         const auto c = ranges[0].lo;
         program_.first_byte = c < 128 ? c : c < 0x800 ? 0xc0 | (c >> 6) :
                               c < 0x10000 ? 0xe0 | (c >> 12) : 0xf0 | (c >> 18);
+      }
+    }
+    // Annotate greedy single-symbol self-loops whose exit branch cannot match
+    // any ASCII byte accepted by the loop symbol (either non-multiline `$` or a
+    // disjoint ASCII Consume), enabling tight ASCII scanning inside Find().
+    program_.ascii_loop_exit.assign(program_.code.size(), -2);
+    for (int i = 0; i < static_cast<int>(program_.code.size()); ++i) {
+      const auto loop_inst = program_.code[i];
+      if (loop_inst.code != Code::Consume) continue;
+      const auto split = program_.code[loop_inst.out];
+      if (split.code != Code::Split || split.out != i) continue;
+      int exit = split.arg;
+      int steps = 0;
+      while (program_.code[exit].code == Code::Save && ++steps <= 20)
+        exit = program_.code[exit].out;
+      const auto exit_inst = program_.code[exit];
+      if (exit_inst.code == Code::End && exit_inst.arg == 0) {
+        program_.ascii_loop_exit[i] = -1;
+      } else if (exit_inst.code == Code::Consume) {
+        const auto& a = program_.symbols[loop_inst.arg].ascii;
+        const auto& b = program_.symbols[exit_inst.arg].ascii;
+        if ((a[0] & b[0]) == 0 && (a[1] & b[1]) == 0) program_.ascii_loop_exit[i] = exit;
       }
     }
     if (replacement) {
@@ -198,7 +262,7 @@ class Compiler {
     return Add(std::move(repeat));
   }
   int Symbol(Ranges set) {
-    program_.symbols.push_back(std::move(set));
+    program_.symbols.push_back(MakeSymbolSet(std::move(set)));
     return Add({Kind::Symbol, static_cast<int>(program_.symbols.size()-1)});
   }
   // A shorthand can denote several ranges and cannot be a range endpoint.
@@ -377,45 +441,146 @@ RegexMatcher::RegexMatcher(const RegexProgram& program, std::pmr::memory_resourc
 
 // Ordered epsilon closure. The first path to an instruction at this position
 // wins, including its captures. Save and Split never recurse on the C++ stack.
-void RegexMatcher::Add(Queue& queue, Thread t, std::string_view text, size_t pos) {
-  pending_.push_back(t);
+void RegexMatcher::Add(Queue& queue, int pc, const std::array<size_t, 20>& src_slots,
+                       std::string_view text, size_t pos, size_t nslots) {
+  // Fast straight-line path avoids touching pending_ when no Split is hit.
+  const size_t* active = src_slots.data();
+  std::array<size_t, 20> local;
+  bool copied = false;
+  while (seen_[pc] != generation_) {
+    seen_[pc] = generation_;
+    const auto inst = program_.code[pc];
+    if (inst.code == Code::Consume || inst.code == Code::Accept) {
+      auto& dst = queue.emplace_back();
+      dst.pc = pc;
+      if (nslots) std::memcpy(dst.slots.data(), active, nslots * sizeof(size_t));
+      return;
+    }
+    if (inst.code == Code::Split) {
+      auto& branch = pending_.emplace_back();
+      branch.pc = inst.arg;
+      if (nslots) std::memcpy(branch.slots.data(), active, nslots * sizeof(size_t));
+      pc = inst.out;
+      break;
+    }
+    if (inst.code == Code::Save) {
+      if (nslots) {
+        if (!copied) {
+          std::memcpy(local.data(), active, nslots * sizeof(size_t));
+          active = local.data();
+          copied = true;
+        }
+        local[inst.arg] = pos;
+      }
+    } else if (!AtAnchor(inst, text, pos)) {
+      return;
+    }
+    pc = inst.out;
+  }
+  if (pending_.empty()) return;
+  auto& first = pending_.emplace_back();
+  first.pc = pc;
+  if (nslots) std::memcpy(first.slots.data(), active, nslots * sizeof(size_t));
   while (!pending_.empty()) {
-    t = pending_.back();
+    int cur = pending_.back().pc;
+    if (nslots) std::memcpy(local.data(), pending_.back().slots.data(), nslots * sizeof(size_t));
     pending_.pop_back();
-    while (seen_[t.pc] != generation_) {
-      seen_[t.pc] = generation_;
-      auto inst = program_.code[t.pc];
+    while (seen_[cur] != generation_) {
+      seen_[cur] = generation_;
+      const auto inst = program_.code[cur];
       if (inst.code == Code::Consume || inst.code == Code::Accept) {
-        queue.push_back(t);
+        auto& dst = queue.emplace_back();
+        dst.pc = cur;
+        if (nslots) std::memcpy(dst.slots.data(), local.data(), nslots * sizeof(size_t));
         break;
       }
       if (inst.code == Code::Split) {
-        t.pc = inst.arg;
-        pending_.push_back(t);
-      } else if (inst.code == Code::Save) t.slots[inst.arg] = pos;
-      else if (!AtAnchor(inst, text, pos)) break;
-      t.pc = inst.out;
+        auto& branch = pending_.emplace_back();
+        branch.pc = inst.arg;
+        if (nslots) std::memcpy(branch.slots.data(), local.data(), nslots * sizeof(size_t));
+      } else if (inst.code == Code::Save) {
+        if (nslots) local[inst.arg] = pos;
+      } else if (!AtAnchor(inst, text, pos)) {
+        break;
+      }
+      cur = inst.out;
     }
   }
 }
 
 bool RegexMatcher::Find(std::string_view text, size_t pos, bool existence_only) {
+  if (program_.anchored_begin) {
+    if (pos > 0) { scanned_ = pos; return false; }
+    if (!program_.anchored_prefix.empty()) {
+      if (!text.starts_with(program_.anchored_prefix)) {
+        scanned_ = 0;
+        return false;
+      }
+    } else if (program_.first_byte &&
+        (text.empty() || static_cast<unsigned char>(text[0]) != *program_.first_byte)) {
+      scanned_ = 0;
+      return false;
+    }
+  }
+  const size_t nslots = existence_only ? 0 : program_.num_slots;
   current_.clear();
   ++generation_;
   bool found = false;
-  Thread initial{program_.start, {}};
-  initial.slots.fill(missing);
+  std::array<size_t, 20> initial_slots;
+  if (nslots) std::fill_n(initial_slots.data(), nslots, missing);
+  bool seeded = false;
+  if (program_.anchored_begin && !program_.anchored_prefix.empty()) {
+    // Only jump past the literal prefix when no Save precedes Begin(0).
+    if (program_.code[program_.start].code == Code::Begin) {
+      if (nslots) initial_slots[0] = 0;
+      pos = program_.anchored_prefix.size();
+      Add(current_, program_.prefix_pc, initial_slots, text, pos, nslots);
+      seeded = true;
+    }
+  }
   for (;;) {
-    if (!found) {
-      if (current_.empty() && program_.first_byte) {
+    if (!found && (!program_.anchored_begin || !seeded)) {
+      if (current_.empty() && program_.first_byte && !program_.anchored_begin) {
         // A failed anchor may have visited instructions at the old position.
         // The literal scan can jump to a different line where that anchor holds.
         ++generation_;
         pos = text.find(static_cast<char>(*program_.first_byte), pos);
         if (pos == missing) { scanned_ = text.size(); return false; }
       }
-      initial.slots[0] = pos;
-      Add(current_, initial, text, pos);
+      if (nslots) initial_slots[0] = pos;
+      Add(current_, program_.start, initial_slots, text, pos, nslots);
+      seeded = true;
+    }
+    if (current_.empty() && program_.anchored_begin) {
+      scanned_ = pos;
+      return found;
+    }
+    // Accelerate deterministic greedy ASCII self-loops (e.g. [^/]+/ or .*$),
+    // including when the disjoint exit Consume is already paired in current_.
+    if (!current_.empty() && (found || program_.anchored_begin) && checkpoints_.empty()) {
+      const int pc = current_[0].pc;
+      const int loop_exit = program_.ascii_loop_exit[pc];
+      const bool can_skip = (current_.size() == 1 && loop_exit >= -1) ||
+                            (current_.size() == 2 && loop_exit >= 0 && current_[1].pc == loop_exit);
+      if (can_skip) {
+        const auto& sym = program_.symbols[program_.code[pc].arg];
+        const char* data = text.data();
+        const size_t n = text.size();
+        size_t p = pos;
+        while (p < n) {
+          const auto b = static_cast<unsigned char>(data[p]);
+          if (b >= 128 || !sym.matches_ascii(b)) break;
+          ++p;
+        }
+        if (p > pos) {
+          next_.clear();
+          ++generation_;
+          Add(next_, program_.code[pc].out, current_[0].slots, text, p, nslots);
+          current_.swap(next_);
+          pos = p;
+          continue;
+        }
+      }
     }
     auto [c, width] = Decode(text, pos);
     const uint64_t* viable = nullptr;
@@ -426,17 +591,25 @@ bool RegexMatcher::Find(std::string_view text, size_t pos, bool existence_only) 
     for (const auto& thread : current_) {
       auto inst = program_.code[thread.pc];
       if (inst.code == Code::Accept) {
-        match_ = thread.slots;
+        if (nslots) std::memcpy(match_.data(), thread.slots.data(), nslots * sizeof(size_t));
         match_[1] = pos;
         found = true;
         if (existence_only) return true;
         break;  // Higher-priority consuming threads can still supersede this match.
       }
       if (viable && !(viable[thread.pc/64] & (uint64_t{1} << (thread.pc%64)))) continue;
-      if (width && Contains(program_.symbols[inst.arg], c)) {
-        auto advanced = thread;
-        advanced.pc = inst.out;
-        Add(next_, advanced, text, pos+width);
+      if (width && program_.symbols[inst.arg].matches(c)) {
+        const int out = inst.out;
+        if (program_.code[out].code == Code::Consume) {
+          if (seen_[out] != generation_) {
+            seen_[out] = generation_;
+            auto& dst = next_.emplace_back();
+            dst.pc = out;
+            if (nslots) std::memcpy(dst.slots.data(), thread.slots.data(), nslots * sizeof(size_t));
+          }
+        } else {
+          Add(next_, out, thread.slots, text, pos+width, nslots);
+        }
       }
     }
     if (!width || (found && next_.empty())) { scanned_ = pos; return found; }
@@ -469,7 +642,7 @@ void RegexMatcher::IndexSuffixes(std::string_view text) {
     for (size_t i = 0; i < size; ++i) {
       auto inst = program_.code[i];
       if (inst.code == Code::Accept ||
-          (inst.code == Code::Consume && width && after[inst.out] && Contains(program_.symbols[inst.arg], c))) {
+          (inst.code == Code::Consume && width && after[inst.out] && program_.symbols[inst.arg].matches(c))) {
         here[i] = 1;
         stack.push_back(static_cast<int>(i));
       }
@@ -492,6 +665,47 @@ void RegexMatcher::IndexSuffixes(std::string_view text) {
     --pos;
     while (pos && (static_cast<unsigned char>(text[pos]) & 0xc0) == 0x80) --pos;
   }
+}
+
+bool RegexMatcher::ReplaceView(std::string_view text, bool all, size_t limit,
+                               std::pmr::string& scratch, std::string_view& result) {
+  checkpoints_.clear();
+  if (!Find(text, 0, false)) {
+    if (text.size() > limit) return false;
+    result = text;
+    return true;
+  }
+  const size_t lo = match_[0], hi = match_[1];
+  if (!all || (lo == 0 && hi == text.size())) {
+    if (lo == 0 && hi == text.size() &&
+        program_.rewrite.size() == 1 && program_.rewrite[0].group >= 0) {
+      const auto cap = Capture(text, match_, program_.rewrite[0].group);
+      if (cap.size() > limit) return false;
+      result = cap;
+      return true;
+    }
+    size_t bytes = lo;
+    if (bytes > limit) return false;
+    const size_t tail = text.size() - hi;
+    if (tail > limit - bytes) return false;
+    bytes += tail;
+    for (const auto& p : program_.rewrite) {
+      const size_t piece_len = p.group < 0 ? p.literal.size() : Capture(text, match_, p.group).size();
+      if (piece_len > limit - bytes) return false;
+      bytes += piece_len;
+    }
+    scratch.clear();
+    scratch.reserve(bytes);
+    scratch.append(text.substr(0, lo));
+    for (const auto& p : program_.rewrite)
+      scratch.append(p.group < 0 ? std::string_view(p.literal) : Capture(text, match_, p.group));
+    scratch.append(text.substr(hi));
+    result = scratch;
+    return true;
+  }
+  if (!Replace(text, true, limit, scratch)) return false;
+  result = scratch;
+  return true;
 }
 
 bool RegexMatcher::Replace(std::string_view text, bool all, size_t limit, std::pmr::string& output) {

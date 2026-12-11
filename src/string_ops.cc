@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "string_ops.h"
 #include "string_search_block.h"
+#include <algorithm>
+#include <cstring>
+#include <iterator>
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -128,6 +131,120 @@ bool LikeString(std::string_view text, std::string_view pattern, ByteSearch sear
   return token == pattern.size();
 }
 
+static int DecodeCodePoint(std::string_view s) {
+  if (s.empty()) return -1;
+  const auto c = static_cast<unsigned char>(s[0]);
+  if (c < 128) return s.size() == 1 ? c : -1;
+  const unsigned n = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : 2;
+  if (c < 0xc2 || c > 0xf4 || n != s.size()) return -1;
+  int value = c & (0x7f >> n);
+  for (unsigned i = 1; i < n; ++i) {
+    const auto byte = static_cast<unsigned char>(s[i]);
+    if ((byte & 0xc0) != 0x80) return -1;
+    value = (value << 6) | (byte & 63);
+  }
+  if ((n == 3 && value < 0x800) || (n == 4 && value < 0x10000) ||
+      (value >= 0xd800 && value <= 0xdfff) || value >= 0x110000) return -1;
+  return value;
+}
+
+static int SimpleCaseFold(int cp) {
+  if (cp < 128) return (cp >= 'A' && cp <= 'Z') ? cp + 32 : cp;
+  static constexpr struct { int first, last, step, delta; } folds[] = {
+#include "regex_casefold.inc"
+  };
+  const auto it = std::lower_bound(std::begin(folds), std::end(folds), cp,
+                                   [](const auto& r, int v) { return r.last < v; });
+  if (it != std::end(folds) && cp >= it->first && (cp - it->first) % it->step == 0) {
+    return cp + it->delta;
+  }
+  return cp;
+}
+
+static bool CharsMatch(std::string_view a, std::string_view b, bool case_insensitive) {
+  if (!case_insensitive) return a == b;
+  if (a.size() == 1 && b.size() == 1) {
+    const auto ca = static_cast<unsigned char>(a[0]);
+    const auto cb = static_cast<unsigned char>(b[0]);
+    const unsigned char fa = (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca + 32) : ca;
+    const unsigned char fb = (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb + 32) : cb;
+    return fa == fb;
+  }
+  const int ca = DecodeCodePoint(a);
+  const int cb = DecodeCodePoint(b);
+  if (ca < 0 || cb < 0) return a == b;
+  return SimpleCaseFold(ca) == SimpleCaseFold(cb);
+}
+
+static bool HasValidLikeEscape(std::string_view pattern, char escape) {
+  if (escape == '\0') return true;
+  for (size_t i = 0; i < pattern.size();) {
+    if (pattern[i] == escape) {
+      if (i + 1 >= pattern.size()) return false;
+      i = NextCharacter(pattern, i + 1);
+    } else {
+      i = NextCharacter(pattern, i);
+    }
+  }
+  return true;
+}
+
+bool LikeStringDynamic(std::string_view text, std::string_view pattern, char escape,
+                       bool case_insensitive, ByteSearch search, bool& valid_pattern) {
+  if (!HasValidLikeEscape(pattern, escape)) {
+    valid_pattern = false;
+    return false;
+  }
+  valid_pattern = true;
+  if (!case_insensitive && escape == '\0') {
+    return LikeString(text, pattern, search);
+  }
+  size_t pos = 0, token = 0, retry = 0, after_percent = pattern.npos;
+  while (pos < text.size()) {
+    if (token < pattern.size()) {
+      const char pc = pattern[token];
+      if (escape != '\0' && pc == escape) {
+        const size_t pat_start = token + 1;
+        const size_t pat_end = NextCharacter(pattern, pat_start);
+        const size_t txt_end = NextCharacter(text, pos);
+        if (CharsMatch(text.substr(pos, txt_end - pos),
+                       pattern.substr(pat_start, pat_end - pat_start), case_insensitive)) {
+          pos = txt_end;
+          token = pat_end;
+          continue;
+        }
+      } else if (pc == '%') {
+        after_percent = ++token;
+        retry = pos;
+        if (token == pattern.size()) return true;
+        continue;
+      } else if (pc == '_') {
+        pos = NextCharacter(text, pos);
+        ++token;
+        continue;
+      } else {
+        const size_t pat_end = NextCharacter(pattern, token);
+        const size_t txt_end = NextCharacter(text, pos);
+        if (CharsMatch(text.substr(pos, txt_end - pos),
+                       pattern.substr(token, pat_end - token), case_insensitive)) {
+          pos = txt_end;
+          token = pat_end;
+          continue;
+        }
+      }
+    }
+    if (after_percent != pattern.npos && retry < text.size()) {
+      retry = NextCharacter(text, retry);
+      token = after_percent;
+      pos = retry;
+    } else {
+      return false;
+    }
+  }
+  while (token < pattern.size() && pattern[token] == '%' && escape != '%') ++token;
+  return token == pattern.size();
+}
+
 // Unicode Space_Separator (Zs). ASCII controls such as tab are not separators.
 static bool IsSpaceSeparator(std::string_view character) {
   return character == " " || character == "\u00a0" || character == "\u1680" ||
@@ -185,5 +302,143 @@ std::string_view Substring(std::string_view text, int64_t start, int64_t length)
   const auto begin = pos;
   while (pos < text.size() && length-- > 0) pos = NextCharacter(text, pos);
   return text.substr(begin, pos - begin);
+}
+
+static size_t PrevCharacter(std::string_view text, size_t pos) {
+  --pos;
+  while (pos > 0 && (static_cast<unsigned char>(text[pos]) & 0xc0) == 0x80) --pos;
+  return pos;
+}
+
+std::string_view LeftString(std::string_view text, uint64_t count, bool negative) {
+  if (count == 0) return {};
+  if (!negative) {
+    size_t pos = 0;
+    while (pos < text.size() && count-- > 0) pos = NextCharacter(text, pos);
+    return text.substr(0, pos);
+  }
+  size_t end = text.size();
+  while (end > 0 && count-- > 0) end = PrevCharacter(text, end);
+  return text.substr(0, end);
+}
+
+std::string_view RightString(std::string_view text, uint64_t count, bool negative) {
+  if (count == 0) return {};
+  if (!negative) {
+    size_t pos = text.size();
+    while (pos > 0 && count-- > 0) pos = PrevCharacter(text, pos);
+    return text.substr(pos);
+  }
+  size_t pos = 0;
+  while (pos < text.size() && count-- > 0) pos = NextCharacter(text, pos);
+  return text.substr(pos);
+}
+
+void ReverseString(std::string_view text, char* dst) {
+  size_t pos = 0;
+  while (pos < text.size()) {
+    const size_t next = NextCharacter(text, pos);
+    std::memcpy(dst + (text.size() - next), text.data() + pos, next - pos);
+    pos = next;
+  }
+}
+
+size_t CountCharacters(std::string_view text) {
+  size_t pos = 0, count = 0;
+  while (pos < text.size()) {
+    pos = NextCharacter(text, pos);
+    ++count;
+  }
+  return count;
+}
+
+size_t PrefixBytes(std::string_view text, uint64_t chars, size_t* actual_chars) {
+  size_t pos = 0, seen = 0;
+  while (pos < text.size() && seen < chars) {
+    pos = NextCharacter(text, pos);
+    ++seen;
+  }
+  if (actual_chars) *actual_chars = seen;
+  return pos;
+}
+
+int64_t StrposString(std::string_view text, std::string_view needle) {
+  if (needle.empty()) return 1;
+  const size_t byte_pos = text.find(needle);
+  if (byte_pos == std::string_view::npos) return 0;
+  int64_t chars = 1;
+  for (size_t i = 0; i < byte_pos; ++i)
+    chars += (static_cast<unsigned char>(text[i]) & 0xc0) != 0x80;
+  return chars;
+}
+
+void InitCapString(std::string_view text, char* dst) {
+  bool in_word = false;
+  for (size_t pos = 0; pos < text.size();) {
+    const auto c = static_cast<unsigned char>(text[pos]);
+    if (c < 128) {
+      const bool lower = c >= 'a' && c <= 'z';
+      const bool upper = c >= 'A' && c <= 'Z';
+      const bool digit = c >= '0' && c <= '9';
+      if (lower || upper || digit) {
+        if (!in_word) {
+          dst[pos] = lower ? static_cast<char>(c - ('a' - 'A')) : static_cast<char>(c);
+        } else {
+          dst[pos] = upper ? static_cast<char>(c + ('a' - 'A')) : static_cast<char>(c);
+        }
+        in_word = true;
+      } else {
+        dst[pos] = static_cast<char>(c);
+        in_word = false;
+      }
+      ++pos;
+    } else {
+      const size_t next = NextCharacter(text, pos);
+      const auto ch = text.substr(pos, next - pos);
+      std::memcpy(dst + pos, ch.data(), ch.size());
+      in_word = !IsSpaceSeparator(ch);
+      pos = next;
+    }
+  }
+}
+
+int32_t AsciiCodePoint(std::string_view text) {
+  if (text.empty()) return 0;
+  const auto c = static_cast<unsigned char>(text[0]);
+  if (c < 128) return c;
+  const unsigned n = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : 2;
+  if (c < 0xc2 || c > 0xf4 || n > text.size()) return c;
+  int32_t value = c & (0x7f >> n);
+  for (unsigned i = 1; i < n; ++i) {
+    const auto byte = static_cast<unsigned char>(text[i]);
+    if ((byte & 0xc0) != 0x80) return c;
+    value = (value << 6) | (byte & 63);
+  }
+  if ((n == 3 && value < 0x800) || (n == 4 && value < 0x10000) ||
+      (value >= 0xd800 && value <= 0xdfff) || value >= 0x110000) return c;
+  return value;
+}
+
+size_t EncodeUtf8(uint32_t cp, char out[4]) {
+  if (cp < 0x80) {
+    out[0] = static_cast<char>(cp);
+    return 1;
+  }
+  if (cp < 0x800) {
+    out[0] = static_cast<char>(0xc0 | (cp >> 6));
+    out[1] = static_cast<char>(0x80 | (cp & 0x3f));
+    return 2;
+  }
+  if (cp < 0x10000) {
+    out[0] = static_cast<char>(0xe0 | (cp >> 12));
+    out[1] = static_cast<char>(0x80 | ((cp >> 6) & 0x3f));
+    out[2] = static_cast<char>(0x80 | (cp & 0x3f));
+    return 3;
+  }
+  out[0] = static_cast<char>(0xf0 | (cp >> 18));
+  out[1] = static_cast<char>(0x80 | ((cp >> 12) & 0x3f));
+  out[2] = static_cast<char>(0x80 | ((cp >> 6) & 0x3f));
+  out[3] = static_cast<char>(0x80 | (cp & 0x3f));
+  return 4;
 }
 }

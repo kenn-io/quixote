@@ -174,7 +174,6 @@ def test_aggregate_in_a_correlated_subquery_cannot_read_the_outer_row(session, s
 
 @pytest.mark.parametrize(("sql", "error"), [
     ("SELECT 1 WHERE missing_identifier > 0", ValueError),
-    ("SELECT x LIKE x AS r FROM (VALUES ('a')) t(x)", NotImplementedError),
     ("SELECT first(v) FROM (VALUES (1)) t(v)", NotImplementedError),
     ("SELECT " + "NOT " * 129 + "TRUE", ValueError),
     ("SELECT " + " OR ".join(["TRUE"] * 1002), ValueError),
@@ -190,7 +189,7 @@ def test_aggregate_in_a_correlated_subquery_cannot_read_the_outer_row(session, s
     ("SELECT k FROM o WHERE 1 IN (SELECT count(*) FROM i WHERE i.k = o.k ORDER BY missing)", ValueError),
     ("SELECT k FROM o WHERE EXISTS (SELECT i.k FROM i WHERE i.k = o.k ORDER BY 2)", ValueError),
     ("SELECT k FROM o WHERE k NOT IN (SELECT count(*) FROM i WHERE i.k = o.k HAVING FALSE)", NotImplementedError),
-], ids=["unknown-column", "nonliteral-like", "first", "not-depth", "or-chain", "exists-binds",
+], ids=["unknown-column", "first", "not-depth", "or-chain", "exists-binds",
         "having-ungrouped-inner", "ambiguous-after-pushdown", "exists-order-binds", "exists-ungrouped",
         "inner-ambiguity-not-outer", "exists-aggregate-order", "exists-select-list", "in-aggregate-order",
         "exists-ordinal", "not-in-aggregate-having"])

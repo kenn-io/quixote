@@ -293,7 +293,7 @@ size_t KeptStrings::Keep(std::pmr::vector<std::pmr::string>& strings, std::strin
   return index;
 }
 bool ExtendedOp(const BoundExpr& e) {
-  return e.op == Op::Cast || e.op == Op::Modulo || e.op == Op::Divide || e.op == Op::Negate ||
+  return e.op == Op::Cast || e.op == Op::Modulo || e.op == Op::IntDivide || e.op == Op::Divide || e.op == Op::Negate ||
          (e.right &&
           (e.left->type.is_nested() || e.left->type.has_byte_offsets() || e.left->type.is_floating() || (e.left->type.integer_bits() && e.left->type != Type::Int64)));
 }
@@ -320,7 +320,22 @@ void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& righ
       else if (type == Type::Float64)
         v = std::bit_cast<int64_t>(std::fmod(FloatValue(a, type), FloatValue(b, type)));
       else if (b == 0) ok = false;
+      else if (type.id() == TypeId::Decimal128) v = a % b;
       else if (b != -1) v = a % b;
+    } else if (e.op == Op::IntDivide) {
+      if (type == Type::Float32) {
+        const float y = Float32Value(b);
+        if (y == 0.0f) ok = false;
+        else v = std::bit_cast<int32_t>(Float32Value(a) / y);
+      } else if (type == Type::Float64) {
+        const double y = FloatValue(b, type);
+        if (y == 0.0) ok = false;
+        else v = std::bit_cast<int64_t>(FloatValue(a, type) / y);
+      } else if (b == 0 || (!type.is_unsigned_integer() && a == IntegerMinimum(type) && b == -1)) {
+        ok = false;
+      } else {
+        v = a / b;
+      }
     } else if (type == Type::Float32) {
       float x = Float32Value(a), y = Float32Value(b);
       if (e.type == Type::Boolean)

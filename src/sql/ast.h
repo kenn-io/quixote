@@ -46,12 +46,14 @@ enum class ExprKind : uint8_t {
   Like,
   InList,
   InSubquery,
+  QuantifiedSubquery,
   Exists,
   ScalarSubquery,
   Case,
   Cast,
   Call,
   Subscript,
+  Tuple,
 };
 
 struct ExprAst {
@@ -83,8 +85,16 @@ struct OrderAst {
 };
 
 struct WindowAst {
+  Position pos{};
+  std::string ref_name;  // optional named window reference (OVER w or OVER (w ...))
   std::vector<ExprAst> partition_by;
   std::vector<OrderAst> order_by;
+};
+
+struct NamedWindowAst {
+  Position pos{};
+  std::string name;
+  WindowAst spec;
 };
 
 struct SelectItemAst {
@@ -133,7 +143,10 @@ struct SelectAst {
   std::shared_ptr<TableRefAst> from;  // nullptr for SELECT without FROM
   std::optional<ExprAst> where;
   std::vector<ExprAst> group_by;
+  bool group_by_all = false;
   std::optional<ExprAst> having;
+  std::vector<NamedWindowAst> windows;
+  std::optional<ExprAst> qualify;
 };
 
 struct SetOpAst {

@@ -164,11 +164,20 @@ yet. An unsupported form raises `NotImplementedError` or `ValueError`.
 
 ### Numbers and casts
 
-- `/` returns a floating-point result.
+- `/` returns a floating-point result. `//` performs truncating integer division
+  on integers (raising on zero or signed-minimum overflow) and floating-point
+  division with a zero check on floats and decimals, matching DuckDB.
+- One-argument `log(x)` is base 10; `log(base, x)` takes the base first.
+  `sqrt`, `ln`, `log`, `log10`, `log2`, `exp`, `power`/`pow`, and `pi()` return
+  `DOUBLE` with IEEE 754 `NaN`/`inf` at domain edges. `sign` returns `TINYINT`.
 - `SUM` of signed integers returns `int64`, not a decimal.
 - `CAST` and `::` round to match DuckDB: floating-point to integer rounds ties
   to even, while decimal, string, and floating-point-to-decimal casts round
   ties away from zero. Python and C++ `cast()` still truncate toward zero.
+- `greatest(...)` and `least(...)` ignore nulls unless every argument is null,
+  matching DuckDB and PostgreSQL. `ifnull(a, b)` and `nvl(a, b)` alias
+  `coalesce(a, b)`, `iff(c, a, b)` aliases `if(c, a, b)`, and `typeof(x)`
+  returns the expression's SQL type name.
 
 ### Dates and times
 
@@ -189,36 +198,87 @@ yet. An unsupported form raises `NotImplementedError` or `ValueError`.
   again repeats it (querying a `VIEW` or calling `sql()` again captures a fresh
   instant). Unquoted `current_date` and `current_timestamp` resolve to a column
   or alias of that name when one is in scope, matching DuckDB.
+- `extract(...)`, `date_part(...)`, and the scalar functions `dayofweek`
+  (`weekday`), `isodow`, `dayofyear`, `week` (`weekofyear`, ISO 8601),
+  `quarter`, and `epoch` work on dates and timestamps (`epoch` also works on
+  `TIME`). `date_trunc` supports `'week'` (Monday) and `'quarter'` in addition
+  to `'year'`, `'month'`, `'day'`, `'hour'`, `'minute'`, and `'second'`; SQL
+  `extract`, `date_part`, and `date_trunc` accept plural unit names, and
+  `date_trunc` on a `DATE` input returns a `DATE` (DuckDB returns a
+  `TIMESTAMP`). Calendar parts and truncation are computed in UTC.
+- `INTERVAL` addition and subtraction support single-unit integer intervals of
+  `year`, `quarter`, `month`, `week`, `day`, `hour`, `minute`, `second`,
+  `millisecond`, and `microsecond` (singular or plural) on both `DATE` and
+  `TIMESTAMP` columns and constants, with month-end clamping in UTC.
+  `DATE +/- INTERVAL` with day, week, month, quarter, or year units returns a
+  `DATE` (DuckDB returns a `TIMESTAMP`); sub-day units on a `DATE` return a
+  microsecond `TIMESTAMP`. `TIMESTAMP(s/ms/ns) +/- INTERVAL` keeps or widens
+  its unit rather than converting `s`/`ms` to `us`. Compound, fractional,
+  abbreviated (`mon`, `hr`, `us`), and non-literal `INTERVAL (expr)` forms are
+  not supported yet.
+- `date_diff(unit, start, end)` (and `datediff`) supports the same ten units
+  across dates, timestamps (including mixed date/timestamp inputs), and times
+  (for sub-day units). It counts UTC unit boundary crossings (with `week`
+  dividing elapsed days by 7 toward zero, matching DuckDB); nanosecond inputs
+  floor to the target unit rather than rounding through microseconds.
+- Subtracting two timestamps (`ts1 - ts2`) is not supported yet because the
+  engine has no `INTERVAL` column type; use `date_diff(unit, start, end)`.
 
 Not supported yet: unquoted columns or aliases named `current_date` or
 `current_timestamp` in ambiguous joins, compound `ORDER BY` expressions, or
 post-aggregation scopes (quote them as `"current_date"` / `"current_timestamp"`
-so they never fall back to the clock).
+so they never fall back to the clock); dates outside the microsecond timestamp
+range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 
 ### Strings and patterns
 
 - `concat(...)` skips nulls; `a || b` returns null when either side is null.
-
-Not supported yet: non-literal `LIKE` patterns.
+- `reverse(s)` reverses Unicode code points as in PostgreSQL rather than
+  grapheme clusters as in DuckDB.
+- `SIMILAR TO` and `~`, `!~`, `~*`, `!~*` follow DuckDB: `SIMILAR TO` runs a
+  full-string regular expression match (without PostgreSQL's `%`/`_` wildcards
+  or `ESCAPE`), and `~` searches anywhere in the string. All five require a
+  constant pattern and share the [regular expression limits](semantics.md#values-and-reductions).
 
 ### Sorting and windows
 
 - `ORDER BY` puts nulls last for both `ASC` and `DESC` unless you write
   `NULLS FIRST`.
+- `QUALIFY` requires a boolean predicate and rejects ambiguous `SELECT` aliases
+  (whereas DuckDB implicitly casts integers and picks the last duplicate alias).
+- Named `WINDOW` definitions follow DuckDB's left-to-right resolution and
+  non-override extension rules, and are also visible in `ORDER BY` of the same
+  `SELECT` as in PostgreSQL.
+- `percent_rank()`, `cume_dist()`, and `ntile(n)` are supported in SQL. Constant
+  non-positive `ntile` counts fail at plan time even on empty input; dynamic
+  non-positive counts fail at evaluation time on surviving rows.
 
-Not supported yet: custom window frames, and window functions over aggregates
-such as `rank() OVER (ORDER BY sum(x))`.
+Not supported yet: custom window frames, correlated subqueries that use
+`QUALIFY` or `WINDOW`, and subqueries inside a window function or its
+specification under `QUALIFY`.
 
 ### Grouping and aggregates
+
+- `GROUP BY ALL` groups by every non-aggregate expression in the `SELECT` list
+  that references an input column outside subqueries. Unlike DuckDB, an
+  expression that combines a grouped key with an aggregate (such as
+  `region || CAST(count(*) AS VARCHAR)`) is allowed when `region` is also
+  selected.
+- `bool_and(x)` and `bool_or(x)` are supported without PostgreSQL's `every(x)`
+  alias, following DuckDB 2.0.1.
 
 Not supported yet: `first()` (use `any_value()`).
 
 ### Subqueries
 
-Not supported yet: subqueries inside `OR`, `NOT` or `CASE`, a correlated `IN`
-over an aggregate that uses `HAVING` or a non-equality correlation, and an
-aggregate in a correlated subquery that reads a column of the outer query,
-such as `sum(o2.amount * customer.rate)`.
+- Tuple equality (`(a, b) = (c, d)`) and tuple `IN` lists follow PostgreSQL
+  three-valued logic, matching `(a, b) IN (SELECT ...)`, rather than DuckDB's
+  struct comparison on null fields.
+
+Not supported yet: scalar subqueries inside `OR`, `NOT` or `CASE`, a correlated
+`IN` over an aggregate that uses `HAVING` or a non-equality correlation, and an
+aggregate in a correlated subquery that reads a column of the outer query, such
+as `sum(o2.amount * customer.rate)`.
 
 ### Joins and common table expressions
 

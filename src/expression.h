@@ -22,6 +22,7 @@ enum class Op {
   LessEqual,
   Divide,
   Modulo,
+  IntDivide,
   Negate,
   Cast,
   Avg,
@@ -65,16 +66,46 @@ enum class Op {
   RegexpExtract,
   RegexpReplace,
   SplitPart,
+  Left,
+  Right,
+  LPad,
+  RPad,
+  Repeat,
+  Reverse,
+  Strpos,
+  LikeExpr,
+  InitCap,
+  Ascii,
+  Translate,
   Concat,
   Coalesce,
+  Greatest,
+  Least,
   Abs,
   Floor,
   Ceil,
   Round,
+  Trunc,
+  Sqrt,
+  Power,
+  Ln,
+  Log10,
+  Log2,
+  Exp,
+  Sign,
   Hour,
   Minute,
   Second,
   DateTrunc,
+  DayOfWeek,
+  IsoDayOfWeek,
+  DayOfYear,
+  Week,
+  Quarter,
+  Epoch,
+  DateAddInterval,
+  DateDiff,
+  Chr,
   ParseFloat32,
   FormatFloat32,
   ParseInteger,
@@ -82,6 +113,8 @@ enum class Op {
   ParseTemporal,
   FormatTemporal,
   CountDistinct,
+  SumDistinct,
+  AvgDistinct,
   StddevSamp,
   StddevPop,
   VarSamp,
@@ -114,6 +147,13 @@ inline bool OwnsStringBytes(Op op) {
     case Op::FormatTemporal:
     case Op::Lower:
     case Op::Upper:
+    case Op::LPad:
+    case Op::RPad:
+    case Op::Repeat:
+    case Op::Reverse:
+    case Op::InitCap:
+    case Op::Translate:
+    case Op::Chr:
     case Op::Concat:
     case Op::ConcatWs:
       return true;
@@ -129,14 +169,23 @@ inline bool CanFailOnARow(Op op) {
     case Op::ParseTemporal:
     case Op::DateAddDays:
     case Op::DateTrunc:
+    case Op::DateAddInterval:
+    case Op::DateDiff:
     case Op::Abs:
     case Op::RegexpReplace:
+    case Op::LPad:
+    case Op::RPad:
+    case Op::Repeat:
+    case Op::LikeExpr:
+    case Op::Chr:
+    case Op::Translate:
       return true;
     default:
       return false;
   }
 }
-enum class DateUnit { Year, Month, Day, Hour, Minute, Second };
+enum class DateUnit { Year, Quarter, Month, Week, Day, Hour, Minute, Second };
+enum class IntervalUnit { Year, Quarter, Month, Week, Day, Hour, Minute, Second, Millisecond, Microsecond };
 struct InList {
   std::optional<Type> element_type;
   std::vector<Int128> integers;
@@ -165,6 +214,8 @@ struct ExprAccess {
   static Expr IsDistinctFrom(Expr left, Expr right, bool negated = false);
   static Expr SimpleCase(Expr operand, std::vector<Expr> when_then, Expr else_expr);
   static Expr RoundingCast(Expr expr, Type type);
+  static Expr SumDistinct(Expr value);
+  static Expr AvgDistinct(Expr value);
 };
 struct RegexProgram;
 struct BoundExpr {

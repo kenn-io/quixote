@@ -121,6 +121,12 @@ Expr detail::ExprAccess::SimpleCase(Expr operand, std::vector<Expr> when_then, E
   for (auto& e : when_then) node.fields.emplace_back("", std::move(e));
   return Make(std::move(node));
 }
+Expr detail::ExprAccess::SumDistinct(Expr value) {
+  return Make({Op::SumDistinct, {}, 0, Type::Int64, value.node_});
+}
+Expr detail::ExprAccess::AvgDistinct(Expr value) {
+  return Make({Op::AvgDistinct, {}, 0, Type::Float64, value.node_});
+}
 Expr Expr::Add(Expr other) const {
   return detail::ExprAccess::Make({detail::Op::Add, {}, 0, Type::Int64, node_, other.node_});
 }
@@ -135,6 +141,9 @@ Expr Expr::Divide(Expr other) const {
 }
 Expr Expr::Modulo(Expr other) const {
   return detail::ExprAccess::Make({detail::Op::Modulo, {}, 0, Type::Int64, node_, other.node_});
+}
+Expr Expr::IntDivide(Expr other) const {
+  return detail::ExprAccess::Make({detail::Op::IntDivide, {}, 0, Type::Int64, node_, other.node_});
 }
 Expr Expr::Greater(Expr other) const { return other.Less(*this); }
 Expr Expr::GreaterEqual(Expr other) const { return other.LessEqual(*this); }
@@ -187,15 +196,33 @@ Expr Expr::Ceil() const { return detail::ExprAccess::Make({detail::Op::Ceil, {},
 Expr Expr::Round(int32_t digits) const {
   return detail::ExprAccess::Make({detail::Op::Round, {}, digits, Type::Int64, node_});
 }
+Expr Expr::Trunc(int32_t digits) const {
+  return detail::ExprAccess::Make({detail::Op::Trunc, {}, digits, Type::Int64, node_});
+}
+Expr Expr::Sqrt() const { return detail::ExprAccess::Make({detail::Op::Sqrt, {}, 0, Type::Float64, node_}); }
+Expr Expr::Power(Expr exponent) const {
+  return detail::ExprAccess::Make({detail::Op::Power, {}, 0, Type::Float64, node_, exponent.node_});
+}
+Expr Expr::Ln() const { return detail::ExprAccess::Make({detail::Op::Ln, {}, 0, Type::Float64, node_}); }
+Expr Expr::Log10() const { return detail::ExprAccess::Make({detail::Op::Log10, {}, 0, Type::Float64, node_}); }
+Expr Expr::Log2() const { return detail::ExprAccess::Make({detail::Op::Log2, {}, 0, Type::Float64, node_}); }
+Expr Expr::Exp() const { return detail::ExprAccess::Make({detail::Op::Exp, {}, 0, Type::Float64, node_}); }
+Expr Expr::Sign() const { return detail::ExprAccess::Make({detail::Op::Sign, {}, 0, Type::Int8, node_}); }
 Expr Expr::Hour() const { return detail::ExprAccess::Make({detail::Op::Hour, {}, 0, Type::Int32, node_}); }
 Expr Expr::Minute() const { return detail::ExprAccess::Make({detail::Op::Minute, {}, 0, Type::Int32, node_}); }
 Expr Expr::Second() const { return detail::ExprAccess::Make({detail::Op::Second, {}, 0, Type::Int32, node_}); }
 Expr Expr::DateTrunc(std::string unit) const {
-  constexpr std::string_view units[]{"year", "month", "day", "hour", "minute", "second"};
+  constexpr std::string_view units[]{"year", "quarter", "month", "week", "day", "hour", "minute", "second"};
   auto it = std::ranges::find(units, unit);
   if (it == std::end(units)) throw EngineError(ErrorCode::Invalid, "invalid date_trunc unit: " + unit);
   return detail::ExprAccess::Make({detail::Op::DateTrunc, std::move(unit), it - units, Type::Date32, node_});
 }
+Expr Expr::DayOfWeek() const { return detail::ExprAccess::Make({detail::Op::DayOfWeek, {}, 0, Type::Int64, node_}); }
+Expr Expr::IsoDayOfWeek() const { return detail::ExprAccess::Make({detail::Op::IsoDayOfWeek, {}, 0, Type::Int64, node_}); }
+Expr Expr::DayOfYear() const { return detail::ExprAccess::Make({detail::Op::DayOfYear, {}, 0, Type::Int64, node_}); }
+Expr Expr::Week() const { return detail::ExprAccess::Make({detail::Op::Week, {}, 0, Type::Int64, node_}); }
+Expr Expr::Quarter() const { return detail::ExprAccess::Make({detail::Op::Quarter, {}, 0, Type::Int64, node_}); }
+Expr Expr::Epoch() const { return detail::ExprAccess::Make({detail::Op::Epoch, {}, 0, Type::Float64, node_}); }
 Expr Coalesce(std::vector<Expr> expressions) {
   if (expressions.size() < 2) throw EngineError(ErrorCode::Invalid, "coalesce requires at least two arguments");
   // Keep the evaluation stack shallow while preserving left-to-right precedence.
@@ -205,6 +232,32 @@ Expr Coalesce(std::vector<Expr> expressions) {
       if (i + 1 == expressions.size()) expressions[count++] = expressions[i];
       else expressions[count++] = detail::ExprAccess::Make({
           detail::Op::Coalesce, {}, 0, Type::Int64, expressions[i].node_, expressions[i + 1].node_});
+    }
+    expressions.erase(expressions.begin() + count, expressions.end());
+  }
+  return expressions.front();
+}
+Expr Greatest(std::vector<Expr> expressions) {
+  if (expressions.size() < 2) throw EngineError(ErrorCode::Invalid, "greatest requires at least two arguments");
+  while (expressions.size() > 1) {
+    size_t count = 0;
+    for (size_t i = 0; i < expressions.size(); i += 2) {
+      if (i + 1 == expressions.size()) expressions[count++] = expressions[i];
+      else expressions[count++] = detail::ExprAccess::Make({
+          detail::Op::Greatest, {}, 0, Type::Int64, expressions[i].node_, expressions[i + 1].node_});
+    }
+    expressions.erase(expressions.begin() + count, expressions.end());
+  }
+  return expressions.front();
+}
+Expr Least(std::vector<Expr> expressions) {
+  if (expressions.size() < 2) throw EngineError(ErrorCode::Invalid, "least requires at least two arguments");
+  while (expressions.size() > 1) {
+    size_t count = 0;
+    for (size_t i = 0; i < expressions.size(); i += 2) {
+      if (i + 1 == expressions.size()) expressions[count++] = expressions[i];
+      else expressions[count++] = detail::ExprAccess::Make({
+          detail::Op::Least, {}, 0, Type::Int64, expressions[i].node_, expressions[i + 1].node_});
     }
     expressions.erase(expressions.begin() + count, expressions.end());
   }
@@ -221,6 +274,22 @@ Expr Expr::DateAddDays(Expr days) const {
 }
 Expr Expr::DateDiffDays(Expr start) const {
   return detail::ExprAccess::Make({detail::Op::DateDiffDays, {}, 0, Type::Int64, node_, start.node_});
+}
+Expr Expr::DateAddInterval(std::string unit, Expr count) const {
+  constexpr std::string_view units[]{"year", "quarter", "month", "week", "day",
+                                     "hour", "minute", "second", "millisecond", "microsecond"};
+  auto it = std::ranges::find(units, unit);
+  if (it == std::end(units)) throw EngineError(ErrorCode::Invalid, "invalid interval unit: " + unit);
+  return detail::ExprAccess::Make(
+      {detail::Op::DateAddInterval, std::move(unit), it - units, Type::Date32, node_, count.node_});
+}
+Expr Expr::DateDiff(std::string unit, Expr start) const {
+  constexpr std::string_view units[]{"year", "quarter", "month", "week", "day",
+                                     "hour", "minute", "second", "millisecond", "microsecond"};
+  auto it = std::ranges::find(units, unit);
+  if (it == std::end(units)) throw EngineError(ErrorCode::Invalid, "invalid date_diff unit: " + unit);
+  return detail::ExprAccess::Make(
+      {detail::Op::DateDiff, std::move(unit), it - units, Type::Int64, node_, start.node_});
 }
 Expr Expr::Length() const {
   return detail::ExprAccess::Make({detail::Op::Length, {}, 0, Type::Int64, node_});
@@ -294,6 +363,18 @@ Expr Expr::Contains(std::string pattern) const {
 Expr Expr::Like(std::string pattern) const {
   return detail::ExprAccess::Make({detail::Op::Like, std::move(pattern), 0, Type::Boolean, node_});
 }
+Expr Expr::Like(Expr pattern, std::string escape) const {
+  if (escape.size() > 1 || (!escape.empty() && (escape[0] == '\0' || static_cast<unsigned char>(escape[0]) >= 0x80)))
+    throw EngineError(ErrorCode::Invalid, "ESCAPE must be a single non-NUL ASCII character");
+  if (escape.empty() && pattern.node_->op == detail::Op::Literal && pattern.node_->type.is_text())
+    return Like(pattern.node_->name);
+  return detail::ExprAccess::Make({detail::Op::LikeExpr, std::move(escape), 0, Type::Boolean, node_, pattern.node_});
+}
+Expr Expr::ILike(Expr pattern, std::string escape) const {
+  if (escape.size() > 1 || (!escape.empty() && (escape[0] == '\0' || static_cast<unsigned char>(escape[0]) >= 0x80)))
+    throw EngineError(ErrorCode::Invalid, "ESCAPE must be a single non-NUL ASCII character");
+  return detail::ExprAccess::Make({detail::Op::LikeExpr, std::move(escape), 1, Type::Boolean, node_, pattern.node_});
+}
 Expr Expr::Replace(std::string from, std::string to) const {
   return detail::ExprAccess::Make({detail::Op::Replace, std::move(from), 0, Type::Utf8, node_, LitUtf8(to).node_});
 }
@@ -314,6 +395,45 @@ Expr Expr::Substr(int64_t start, int64_t length) const {
   if (length < 0) throw EngineError(ErrorCode::Invalid, "substring length must be nonnegative");
   detail::ExprNode node{detail::Op::Substr, {}, start, Type::Utf8, node_};
   node.length = length;
+  return detail::ExprAccess::Make(std::move(node));
+}
+Expr Expr::Left(Expr count) const {
+  return detail::ExprAccess::Make({detail::Op::Left, {}, 0, Type::Utf8, node_, count.node_});
+}
+Expr Expr::Right(Expr count) const {
+  return detail::ExprAccess::Make({detail::Op::Right, {}, 0, Type::Utf8, node_, count.node_});
+}
+Expr Expr::LPad(Expr length, std::optional<Expr> pad) const {
+  detail::ExprNode node{detail::Op::LPad, {}, 0, Type::Utf8, node_, length.node_};
+  node.otherwise = pad ? pad->node_ : LitUtf8(" ").node_;
+  return detail::ExprAccess::Make(std::move(node));
+}
+Expr Expr::RPad(Expr length, std::optional<Expr> pad) const {
+  detail::ExprNode node{detail::Op::RPad, {}, 0, Type::Utf8, node_, length.node_};
+  node.otherwise = pad ? pad->node_ : LitUtf8(" ").node_;
+  return detail::ExprAccess::Make(std::move(node));
+}
+Expr Expr::Repeat(Expr count) const {
+  return detail::ExprAccess::Make({detail::Op::Repeat, {}, 0, Type::Utf8, node_, count.node_});
+}
+Expr Expr::Reverse() const {
+  return detail::ExprAccess::Make({detail::Op::Reverse, {}, 0, Type::Utf8, node_});
+}
+Expr Expr::Strpos(Expr needle) const {
+  return detail::ExprAccess::Make({detail::Op::Strpos, {}, 0, Type::Int64, node_, needle.node_});
+}
+Expr Expr::InitCap() const {
+  return detail::ExprAccess::Make({detail::Op::InitCap, {}, 0, Type::Utf8, node_});
+}
+Expr Expr::Ascii() const {
+  return detail::ExprAccess::Make({detail::Op::Ascii, {}, 0, Type::Int32, node_});
+}
+Expr Expr::Chr() const {
+  return detail::ExprAccess::Make({detail::Op::Chr, {}, 0, Type::Utf8, node_});
+}
+Expr Expr::Translate(Expr from, Expr to) const {
+  detail::ExprNode node{detail::Op::Translate, {}, 0, Type::Utf8, node_, from.node_};
+  node.otherwise = to.node_;
   return detail::ExprAccess::Make(std::move(node));
 }
 Expr Expr::Sum() const { return detail::ExprAccess::Make({detail::Op::Sum, {}, 0, Type::Int64, node_}); }
@@ -440,9 +560,22 @@ Type ConditionalType(Binding& yes, Binding& no) {
   return type;
 }
 
+bool IsDistinctAggregate(Op op) {
+  return op == Op::CountDistinct || op == Op::SumDistinct || op == Op::AvgDistinct;
+}
+
+Op BaseAggregateOp(Op op) {
+  switch (op) {
+    case Op::CountDistinct: return Op::Count;
+    case Op::SumDistinct: return Op::Sum;
+    case Op::AvgDistinct: return Op::Avg;
+    default: return op;
+  }
+}
+
 bool IsAggregate(Op op) {
   return IsVariance(op) || op == Op::AnyValue || op == Op::Avg || op == Op::Min || op == Op::Max || op == Op::Sum ||
-         op == Op::Count || op == Op::CountRows || op == Op::CountDistinct;
+         op == Op::Count || op == Op::CountRows || IsDistinctAggregate(op);
 }
 
 using BindReduction = std::function<Binding(const ExprNode&)>;
@@ -452,8 +585,8 @@ Binding BindCoalesce(const ExprNode&, const BoundPlan&, const BindReduction*);
 Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
              const BindReduction* extract = nullptr) {
   if (extract && IsAggregate(node.op)) return (*extract)(node);
-  if (node.op == Op::CountDistinct)
-    throw EngineError(ErrorCode::Invalid, "count_distinct requires a group_by aggregate");
+  if (IsDistinctAggregate(node.op))
+    throw EngineError(ErrorCode::Invalid, "distinct aggregates require a group_by aggregate");
   if (node.op >= Op::RowNumber && node.op <= Op::Lead)
     throw EngineError(ErrorCode::Invalid, "Pass window functions to Window()/window().");
   if (node.op == Op::Column) {
@@ -543,7 +676,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->type = Type::Struct(std::move(fields));
     return {result, {"struct", result->type, false}};
   }
-  if (node.op == Op::Coalesce) return BindCoalesce(node, input, extract);
+  if (node.op == Op::Coalesce || node.op == Op::Greatest || node.op == Op::Least)
+    return BindCoalesce(node, input, extract);
   auto left = Bind(*node.left, input, false, extract);
   if (node.op == Op::StructField) {
     auto fields = left.field.type.fields();
@@ -868,15 +1002,23 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     std::string name;
     switch (node.op) {
       case Op::Year: name = "year"; break;
-      case Op::Abs: case Op::Floor: case Op::Ceil: case Op::Round: {
-        name = node.op == Op::Abs ? "abs" : node.op == Op::Floor ? "floor" : node.op == Op::Ceil ? "ceil" : "round";
+      case Op::Abs: case Op::Floor: case Op::Ceil: case Op::Round: case Op::Trunc: {
+        name = node.op == Op::Abs ? "abs" : node.op == Op::Floor ? "floor" : node.op == Op::Ceil ? "ceil" :
+               node.op == Op::Round ? "round" : "trunc";
         if (!Numeric(type)) throw EngineError(ErrorCode::Type, name + " requires numeric input");
         result->type = type;
         if (node.op != Op::Abs && type.id() == TypeId::Decimal128) {
-          int scale = node.op == Op::Round ? std::clamp<int>(node.value, 0, type.scale()) : 0;
+          int scale = (node.op == Op::Round || node.op == Op::Trunc) ? std::clamp<int>(node.value, 0, type.scale()) : 0;
           result->type = Type::Decimal128(type.precision(), scale);
         } else if (node.op == Op::Round && !type.is_floating())
           throw EngineError(ErrorCode::Type, "round requires Float32, Float64 or Decimal128");
+        break;
+      }
+      case Op::Sqrt: case Op::Power: case Op::Ln: case Op::Log10: case Op::Log2: case Op::Exp: case Op::Sign: {
+        name = node.op == Op::Sqrt ? "sqrt" : node.op == Op::Power ? "power" : node.op == Op::Ln ? "ln" :
+               node.op == Op::Log10 ? "log10" : node.op == Op::Log2 ? "log2" : node.op == Op::Exp ? "exp" : "sign";
+        if (!Numeric(type)) throw EngineError(ErrorCode::Type, name + " requires numeric input");
+        result->type = node.op == Op::Sign ? Type::Int8 : Type::Float64;
         break;
       }
       case Op::Hour: case Op::Minute: case Op::Second:
@@ -891,6 +1033,41 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
           throw EngineError(ErrorCode::Invalid, "invalid date truncation unit: " + node.name);
         result->type = type;
         break;
+      case Op::DayOfWeek: case Op::IsoDayOfWeek: case Op::DayOfYear: case Op::Week: case Op::Quarter:
+        name = node.op == Op::DayOfWeek ? "day_of_week" : node.op == Op::IsoDayOfWeek ? "iso_day_of_week" :
+               node.op == Op::DayOfYear ? "day_of_year" : node.op == Op::Week ? "week" : "quarter";
+        if (!type.is_date() && type.id() != TypeId::Timestamp)
+          throw EngineError(ErrorCode::Type, name + " requires Date32, Date64 or Timestamp");
+        break;
+      case Op::Epoch:
+        name = "epoch";
+        if (!type.is_date() && type.id() != TypeId::Timestamp && !type.is_time())
+          throw EngineError(ErrorCode::Type, "epoch requires Date32, Date64, Timestamp or Time");
+        break;
+      case Op::DateAddInterval: {
+        name = "date_add_interval";
+        if (!type.is_date() && type.id() != TypeId::Timestamp)
+          throw EngineError(ErrorCode::Type, "date_add_interval requires Date32, Date64 or Timestamp");
+        const auto unit = static_cast<IntervalUnit>(node.value);
+        if (type.is_date()) {
+          result->type = unit > IntervalUnit::Day ? Type::TimestampUs() : type;
+        } else if (unit == IntervalUnit::Millisecond && type.unit() == TimeUnit::Second) {
+          result->type = Type::Timestamp(TimeUnit::Milli, type.timezone());
+        } else if (unit == IntervalUnit::Microsecond &&
+                   (type.unit() == TimeUnit::Second || type.unit() == TimeUnit::Milli)) {
+          result->type = Type::Timestamp(TimeUnit::Micro, type.timezone());
+        } else {
+          result->type = type;
+        }
+        break;
+      }
+      case Op::DateDiff: {
+        name = "date_diff";
+        if (!type.is_date() && type.id() != TypeId::Timestamp && !type.is_time())
+          throw EngineError(ErrorCode::Type, "date_diff requires Date32, Date64, Timestamp or Time");
+        result->type = Type::Int64;
+        break;
+      }
       case Op::Month: name = "month"; break;
       case Op::Day: name = "day"; break;
       case Op::DateAddDays: result->type = type; name = "date_add_days"; break;
@@ -929,6 +1106,21 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       case Op::Replace: name = "replace"; break;
       case Op::SplitPart: name = "split_part"; break;
       case Op::Substr: name = "substr"; break;
+      case Op::Left: name = "left"; break;
+      case Op::Right: name = "right"; break;
+      case Op::LPad: name = "lpad"; break;
+      case Op::RPad: name = "rpad"; break;
+      case Op::Repeat: name = "repeat"; break;
+      case Op::Reverse: name = "reverse"; break;
+      case Op::Strpos: name = "strpos"; break;
+      case Op::LikeExpr: name = node.value ? "ilike" : "like"; break;
+      case Op::InitCap: name = "initcap"; break;
+      case Op::Ascii: name = "ascii"; break;
+      case Op::Translate: name = "translate"; break;
+      case Op::Chr:
+        name = "chr";
+        if (!type.integer_bits()) throw EngineError(ErrorCode::Type, "chr requires an integer");
+        break;
       default: throw EngineError(ErrorCode::Internal, "unknown scalar operation");
     }
     if (result->type == Type::Utf8 && type.is_text()) result->type = type;
@@ -945,23 +1137,47 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         throw EngineError(ErrorCode::Invalid, "regexp_extract group must be between 0 and 9");
       result->regex = CompileRegex(node.name, node.right ? std::optional<std::string_view>(node.right->name) : std::nullopt);
     }
-    if (regex || node.op == Op::Replace || node.op == Op::SplitPart) arguments += ", '" + LiteralName(node.name) + "'";
+    if (regex || node.op == Op::Replace || node.op == Op::SplitPart ||
+        node.op == Op::DateAddInterval || node.op == Op::DateDiff)
+      arguments += ", '" + LiteralName(node.name) + "'";
     if (node.op == Op::SplitPart || node.op == Op::RegexpExtract) arguments += ", " + std::to_string(node.value);
     if (node.right) {
       auto right = Bind(*node.right, input, false, extract);
       const auto rhs = right.field.type;
       if (node.op == Op::DateAddDays && rhs != Type::Int32 && rhs != Type::Int64)
         throw EngineError(ErrorCode::Type, "date_add_days requires Int32 or Int64 days");
+      if (node.op == Op::DateAddInterval && rhs != Type::Int32 && rhs != Type::Int64)
+        throw EngineError(ErrorCode::Type, "date_add_interval requires Int32 or Int64 count");
       if (node.op == Op::DateDiffDays && !rhs.is_date())
         throw EngineError(ErrorCode::Type, "date_diff_days requires a date as its start");
+      if (node.op == Op::DateDiff) {
+        const bool lhs_time = type.is_time();
+        const bool rhs_time = rhs.is_time();
+        if (lhs_time != rhs_time || (!rhs_time && !rhs.is_date() && rhs.id() != TypeId::Timestamp))
+          throw EngineError(ErrorCode::Type, "date_diff requires compatible temporal operands");
+        if (lhs_time && static_cast<IntervalUnit>(node.value) < IntervalUnit::Hour)
+          throw EngineError(ErrorCode::Invalid, "invalid time date_diff unit: " + node.name);
+      }
       if (node.op == Op::Concat && !rhs.is_text())
         throw EngineError(ErrorCode::Type, "concat requires UTF-8");
+      if (node.op == Op::Power && !Numeric(rhs))
+        throw EngineError(ErrorCode::Type, "power requires numeric input");
       if (node.op == Op::Concat && rhs.offset_width() == 8) result->type = rhs;
+      if ((node.op == Op::Left || node.op == Op::Right || node.op == Op::LPad ||
+           node.op == Op::RPad || node.op == Op::Repeat) && !rhs.integer_bits())
+        throw EngineError(ErrorCode::Type, name + " requires an integer count");
+      if (node.op == Op::Strpos && !rhs.is_text())
+        throw EngineError(ErrorCode::Type, "strpos requires UTF-8 needle");
+      if (node.op == Op::LikeExpr && !rhs.is_text())
+        throw EngineError(ErrorCode::Type, name + " requires UTF-8 pattern");
+      if (node.op == Op::Translate && !rhs.is_text())
+        throw EngineError(ErrorCode::Type, "translate requires UTF-8");
       result->right = right.expr;
       result->nullable |= right.field.nullable;
       arguments += ", " + right.field.name;
+      if (node.op == Op::LikeExpr && !node.name.empty()) arguments += ", '" + LiteralName(node.name) + "'";
       if (node.op == Op::RegexpReplace && node.value) arguments += ", true";
-    } else if (node.op == Op::Round) {
+    } else if (node.op == Op::Round || node.op == Op::Trunc) {
       arguments += ", " + std::to_string(node.value);
     } else if (node.op == Op::DateTrunc) {
       arguments += ", '" + node.name + "'";
@@ -969,6 +1185,19 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       arguments += ", " + std::to_string(node.value) + ", " + std::to_string(node.length);
     } else if (node.op >= Op::StartsWith && node.op <= Op::Like) {
       arguments += ", '" + node.name + "'";
+    }
+    if (node.otherwise) {
+      auto other = Bind(*node.otherwise, input, false, extract);
+      if ((node.op == Op::LPad || node.op == Op::RPad) && !other.field.type.is_text())
+        throw EngineError(ErrorCode::Type, name + " requires UTF-8 padding");
+      if (node.op == Op::Translate && !other.field.type.is_text())
+        throw EngineError(ErrorCode::Type, "translate requires UTF-8");
+      if ((node.op == Op::LPad || node.op == Op::RPad || node.op == Op::Translate) &&
+          other.field.type.offset_width() == 8)
+        result->type = other.field.type;
+      result->otherwise = other.expr;
+      result->nullable |= other.field.nullable;
+      arguments += ", " + other.field.name;
     }
     return {result, {name + "(" + arguments + ")", result->type, result->nullable}};
   }
@@ -1034,8 +1263,12 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     binding.field.name = "(" + left.field.name + (node.op == Op::And ? " & " : " | ") + right.field.name + ")";
     return binding;
   }
-  const bool arithmetic = node.op == Op::Modulo || node.op == Op::Divide || node.op == Op::Add || node.op == Op::Subtract || node.op == Op::Multiply;
-  if (node.op == Op::Modulo && Numeric(left.field.type) && Numeric(right.field.type) &&
+  const bool arithmetic = node.op == Op::Modulo || node.op == Op::IntDivide || node.op == Op::Divide || node.op == Op::Add || node.op == Op::Subtract || node.op == Op::Multiply;
+  if (node.op == Op::IntDivide && Numeric(left.field.type) && Numeric(right.field.type) &&
+      (left.field.type.id() == TypeId::Decimal128 || right.field.type.id() == TypeId::Decimal128)) {
+    Widen(left, Type::Float64);
+    Widen(right, Type::Float64);
+  } else if ((node.op == Op::Modulo || node.op == Op::IntDivide) && Numeric(left.field.type) && Numeric(right.field.type) &&
       left.field.type != right.field.type && (left.field.type.is_floating() || right.field.type.is_floating())) {
     Widen(left, Type::Float64);
     Widen(right, Type::Float64);
@@ -1058,14 +1291,21 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     rescale(left, right.field.type.scale());
     rescale(right, left.field.type.scale());
   }
-  if (node.op == Op::Modulo && (left.field.type.id() == TypeId::Decimal128 || right.field.type.id() == TypeId::Decimal128))
-    throw EngineError(ErrorCode::Type, "modulo requires integer or floating-point operands");
+  if (node.op == Op::Modulo && decimals && left.field.type != right.field.type) {
+    const auto lhs = left.field.type, rhs = right.field.type;
+    const int scale = std::max(lhs.scale(), rhs.scale());
+    const int digits = std::max(lhs.precision() - lhs.scale(), rhs.precision() - rhs.scale()) + scale;
+    const Type common = digits > 38 ? Type::Float64 : Type::Decimal128(digits, scale);
+    Widen(left, common);
+    Widen(right, common);
+  }
+  const bool same_decimals = left.field.type.id() == TypeId::Decimal128 && right.field.type.id() == TypeId::Decimal128;
   bool compatible = left.field.type == right.field.type;
   if (!compatible && left.field.type.is_nested() && (node.op == Op::Equal || node.op == Op::NotEqual)) {
     NestedCommonType(left.field.type, right.field.type);
     compatible = true;
   }
-  if (!decimals && (!compatible ||
+  if (!same_decimals && (!compatible ||
       (arithmetic && !Numeric(left.field.type)) ||
       (!arithmetic && node.op != Op::Equal && node.op != Op::NotEqual &&
        !Numeric(left.field.type) && !left.field.type.has_byte_offsets() && left.field.type.id() != TypeId::Timestamp &&
@@ -1076,7 +1316,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   result->right = right.expr;
   result->type = binding.field.type =
       node.op == Op::Divide && left.field.type != Type::Float32 ? Type::Float64 : arithmetic ? left.field.type : Type::Boolean;
-  if (decimals && arithmetic && node.op != Op::Divide) {
+  if (same_decimals && arithmetic && node.op != Op::Divide && node.op != Op::Modulo) {
     const auto lhs = left.field.type, rhs = right.field.type;
     const auto scale = node.op == Op::Multiply ? lhs.scale() + rhs.scale() : std::max(lhs.scale(), rhs.scale());
     if (scale > 38) throw EngineError(ErrorCode::NotImplemented, "decimal result scale exceeds38");
@@ -1086,18 +1326,20 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   }
   result->nullable = binding.field.nullable = left.field.nullable || right.field.nullable;
   const auto* symbol = node.op == Op::Add ? " + " : node.op == Op::Subtract ? " - " :
-                       node.op == Op::Modulo ? " % " : node.op == Op::Divide ? " / " : node.op == Op::Multiply ? " * " : node.op == Op::NotEqual ? " != " :
+                       node.op == Op::Modulo ? " % " : node.op == Op::IntDivide ? " // " : node.op == Op::Divide ? " / " : node.op == Op::Multiply ? " * " : node.op == Op::NotEqual ? " != " :
                        node.op == Op::Less ? " < " : node.op == Op::LessEqual ? " <= " : " == ";
   binding.field.name = "(" + left.field.name + symbol + right.field.name + ")";
   return binding;
 }
 
 Binding BindCoalesce(const ExprNode& root, const BoundPlan& input, const BindReduction* extract) {
+  const Op op = root.op;
+  const char* op_name = op == Op::Coalesce ? "coalesce" : op == Op::Greatest ? "greatest" : "least";
   // Resolve one type for the whole argument list before binding its balanced
   // evaluation tree. Pairwise promotion would depend on the argument order.
   std::vector<Binding> terms;
   auto collect = [&](auto& self, const ExprNode& node) -> void {
-    if (node.op != Op::Coalesce) {
+    if (node.op != op) {
       terms.push_back(Bind(node, input, false, extract));
       return;
     }
@@ -1106,30 +1348,41 @@ Binding BindCoalesce(const ExprNode& root, const BoundPlan& input, const BindRed
   };
   collect(collect, root);
   auto type = terms.front().field.type;
+  if (op != Op::Coalesce && type.is_nested())
+    throw EngineError(ErrorCode::Type, std::string(op_name) + " does not support nested types");
   if (!std::ranges::all_of(terms, [type](const Binding& term) { return term.field.type == type; })) {
     const auto all = [&](auto pred) { return std::ranges::all_of(terms, [&](const Binding& b) { return pred(b.field.type); }); };
-    if (type.is_nested()) {
+    if (op == Op::Coalesce && type.is_nested()) {
       for (const auto& term : terms) type = NestedCommonType(type, term.field.type);
     } else if (all([](Type t) { return t.is_text(); })) type = Type::LargeUtf8();
     else if (all([](Type t) { return t.is_binary(); })) type = Type::LargeBinary();
     else if (all([](Type t) { return t.is_date(); })) type = Type::Date64();
     else if (all([](Type t) { return t.integer_bits(); })) {
       for (const auto& term : terms) type = CommonInteger(type, term.field.type);
+    } else if (op != Op::Coalesce && all([](Type t) { return t.id() == TypeId::Decimal128; })) {
+      int max_int = 0, max_scale = 0;
+      for (const auto& term : terms) {
+        max_int = std::max(max_int, term.field.type.precision() - term.field.type.scale());
+        max_scale = std::max(max_scale, term.field.type.scale());
+      }
+      if (max_int + max_scale > 38)
+        throw EngineError(ErrorCode::Type, std::string(op_name) + " decimal arguments exceed 38 digits");
+      type = Type::Decimal128(max_int + max_scale, max_scale);
     } else if (all(Numeric) &&
                (std::ranges::any_of(terms, [](const Binding& b) { return b.field.type == Type::Float32; }) ||
                 all([](Type t) { return t.integer_bits() || t.is_floating(); }))) {
       type = Type::Float64;
-    } else throw EngineError(ErrorCode::Type, "coalesce requires compatible argument types");
+    } else throw EngineError(ErrorCode::Type, std::string(op_name) + " requires compatible argument types");
     if (!type.is_nested()) for (auto& term : terms) Widen(term, type);
   }
   auto next = terms.begin();
   auto combine = [&](auto& self, const ExprNode& node) -> Binding {
-    if (node.op != Op::Coalesce) return std::move(*next++);
+    if (node.op != op) return std::move(*next++);
     auto left = self(self, *node.left);
     auto right = self(self, *node.right);
     const bool nullable = left.field.nullable && right.field.nullable;
-    auto bound = std::make_shared<BoundExpr>(BoundExpr{Op::Coalesce, type, nullable, 0, 0, left.expr, right.expr});
-    return {bound, {"coalesce(" + left.field.name + ", " + right.field.name + ")", type, nullable}};
+    auto bound = std::make_shared<BoundExpr>(BoundExpr{op, type, nullable, 0, 0, left.expr, right.expr});
+    return {bound, {std::string(op_name) + "(" + left.field.name + ", " + right.field.name + ")", type, nullable}};
   };
   return combine(combine, root);
 }
@@ -1206,13 +1459,31 @@ BoundPlan BindDistinct(const BoundPlan& input) {
 
 namespace {
 bool ContainsDistinct(const ExprNode& node) {
-  return node.op == Op::CountDistinct || (node.left && ContainsDistinct(*node.left)) ||
+  return IsDistinctAggregate(node.op) || (node.left && ContainsDistinct(*node.left)) ||
          (node.right && ContainsDistinct(*node.right)) || (node.otherwise && ContainsDistinct(*node.otherwise)) ||
          std::ranges::any_of(node.fields, [](const auto& field) { return ContainsDistinct(ExprAccess::Get(field.second)); });
 }
 
 auto ColumnRef(size_t index, Type type, bool nullable) {
   return std::make_shared<BoundExpr>(BoundExpr{Op::Column, type, nullable, index});
+}
+
+bool BoundExprEqual(const std::shared_ptr<const BoundExpr>& a, const std::shared_ptr<const BoundExpr>& b) {
+  if (a == b) return true;
+  if (!a || !b) return false;
+  if (a->op != b->op || a->type != b->type || a->nullable != b->nullable || a->column != b->column ||
+      a->value != b->value || a->decimal != b->decimal || a->text != b->text || a->length != b->length ||
+      a->membership != b->membership || a->regex != b->regex || a->fields.size() != b->fields.size()) {
+    return false;
+  }
+  if (!BoundExprEqual(a->left, b->left) || !BoundExprEqual(a->right, b->right) ||
+      !BoundExprEqual(a->otherwise, b->otherwise)) {
+    return false;
+  }
+  for (size_t i = 0; i < a->fields.size(); ++i) {
+    if (!BoundExprEqual(a->fields[i], b->fields[i])) return false;
+  }
+  return true;
 }
 
 // A group has at least one row, so its ANY_VALUE of a value that is never
@@ -1249,6 +1520,12 @@ std::optional<BoundPlan> GroupTwice(const BoundPlan& operands, size_t key_count,
     switch (value.op) {
       case Op::CountDistinct:
         finals.push_back(operand(distinct).Count().Alias(name));
+        break;
+      case Op::SumDistinct:
+        finals.push_back(operand(distinct).Sum().Alias(name));
+        break;
+      case Op::AvgDistinct:
+        finals.push_back(operand(distinct).Avg().Alias(name));
         break;
       case Op::Sum:
         // A decimal sum is kept wide and checked against 38 digits at the
@@ -1341,28 +1618,31 @@ BoundPlan BindDistinctAggregates(const BoundPlan& input, const std::vector<Expr>
   std::vector<size_t> distinct_columns;
   std::vector<std::shared_ptr<const BoundExpr>> distinct_inputs;
   BindReduction extract = [&](const ExprNode& node) -> Binding {
-    // COUNT and COUNT DISTINCT have the same public type and nullability.
+    // Distinct aggregates share the public type and nullability of their base reduction.
     auto aggregate = node;
-    if (node.op == Op::CountDistinct) aggregate.op = Op::Count;
+    const bool is_distinct = IsDistinctAggregate(node.op);
+    if (is_distinct) aggregate.op = BaseAggregateOp(node.op);
     auto binding = Bind(aggregate, input, true);
     auto reduction = std::make_shared<BoundExpr>(*binding.expr);
     if (!keys.empty() && NeverNullInGroup(*reduction)) reduction->nullable = binding.field.nullable = false;
     if (reduction->left) {
       auto value = reduction->left;
-      if (node.op == Op::CountDistinct && value->type.is_nested())
+      if (is_distinct && value->type.is_nested())
         throw EngineError(ErrorCode::Type, "nested distinct keys are unsupported");
-      auto found = std::ranges::find(distinct_inputs, value);
-      if (node.op == Op::CountDistinct && found != distinct_inputs.end()) {
+      auto found = std::ranges::find_if(
+          distinct_inputs, [&](const auto& existing) { return BoundExprEqual(existing, value); });
+      if (is_distinct && found != distinct_inputs.end()) {
         reduction->left = ColumnRef(distinct_columns[found - distinct_inputs.begin()], value->type, value->nullable);
       } else {
         reduction->left = append_operand({value, {"", value->type, value->nullable, {}}});
-        if (node.op == Op::CountDistinct) {
+        if (is_distinct) {
           distinct_inputs.push_back(value);
           distinct_columns.push_back(reduction->left->column);
         }
       }
     }
     if (node.op == Op::CountDistinct) binding.field.name.insert(5, "_distinct");
+    else if (node.op == Op::SumDistinct || node.op == Op::AvgDistinct) binding.field.name.insert(3, "_distinct");
     reduction->op = node.op;
     size_t column = group.schema.fields.size();
     group.schema.fields.push_back({"a" + std::to_string(column), reduction->type, reduction->nullable, {}});
@@ -1380,40 +1660,84 @@ BoundPlan BindDistinctAggregates(const BoundPlan& input, const std::vector<Expr>
   CheckNames(result.schema);
 
   // A single distinct operand needs only unique (keys, operand) tuples.
-  // COUNT then drops the null suffix but retains its group.
+  // COUNT/SUM/AVG then ignore the null suffix while retaining its group.
   const bool unique_tuples = distinct_columns.size() == 1 && std::ranges::all_of(group.values,
-      [](const auto& value) { return value->op == Op::CountDistinct; });
+      [](const auto& value) { return IsDistinctAggregate(value->op); });
   // Grouping twice is the faster plan. It is built here, from the operands as they are before the
   // sorting plan below rearranges them, and keeps that plan as the one to fall back on.
   std::optional<BoundPlan> grouped;
   if (!unique_tuples && distinct_columns.size() == 1)
     grouped = GroupTwice(operands, keys.size(), distinct_columns.front(), group);
+  std::vector<size_t> mark_column(operands.values.size(), SIZE_MAX);
   if (unique_tuples) {
     operands = BindDistinct(operands);
   } else {
+    // MarkDistinct overwrites the sorted operand column with a Boolean flag.
+    // Distinct columns read by SUM or AVG keep their original values and mark a copy instead.
+    std::vector<bool> keep_value(operands.values.size(), false);
+    bool any_keep = false;
+    for (const auto& value : group.values) {
+      if (value->op == Op::SumDistinct || value->op == Op::AvgDistinct) {
+        keep_value[value->left->column] = true;
+        any_keep = true;
+      }
+    }
+    if (any_keep) {
+      auto staged = StageInput(operands);
+      for (auto c : distinct_columns) {
+        if (keep_value[c]) {
+          const size_t m = staged.values.size();
+          const auto& field = staged.schema.fields[c];
+          staged.values.push_back(ColumnRef(c, field.type, field.nullable));
+          staged.schema.fields.push_back({"m" + std::to_string(m), field.type, field.nullable, {}});
+          mark_column[c] = m;
+        } else {
+          mark_column[c] = c;
+        }
+      }
+      operands = std::move(staged);
+    } else {
+      for (auto c : distinct_columns) mark_column[c] = c;
+    }
     for (auto c : distinct_columns) {
+      const size_t sort_col = mark_column[c];
       auto sorted = StageInput(operands);
       for (size_t i = 0; i < keys.size(); ++i) sorted.order.push_back({i});
-      sorted.order.push_back({c});
+      sorted.order.push_back({sort_col});
       auto marked = StageInput(sorted);
       marked.distinct = BoundPlan::Distinct::Mark;
       marked.order = sorted.order;
-      marked.schema.fields[c].type = Type::Boolean;
-      marked.schema.fields[c].nullable = true;
-      marked.values[c] = ColumnRef(c, Type::Boolean, true);
+      marked.schema.fields[sort_col].type = Type::Boolean;
+      marked.schema.fields[sort_col].nullable = true;
+      marked.values[sort_col] = ColumnRef(sort_col, Type::Boolean, true);
       operands = std::move(marked);
     }
   }
   for (auto& value : group.values) {
-    if (value->op != Op::CountDistinct) continue;
-    auto count = std::make_shared<BoundExpr>(*value);
-    count->op = Op::Count;
-    if (!unique_tuples) count->left = ColumnRef(count->left->column, Type::Boolean, true);
-    else if (!count->left->nullable) {
-      count->op = Op::CountRows;
-      count->left.reset();
+    if (!IsDistinctAggregate(value->op)) continue;
+    auto reduced = std::make_shared<BoundExpr>(*value);
+    const size_t c = value->left->column;
+    if (value->op == Op::CountDistinct) {
+      reduced->op = Op::Count;
+      if (!unique_tuples) {
+        reduced->left = ColumnRef(mark_column[c], Type::Boolean, true);
+      } else if (!reduced->left->nullable) {
+        reduced->op = Op::CountRows;
+        reduced->left.reset();
+      }
+    } else {
+      reduced->op = BaseAggregateOp(value->op);
+      if (!unique_tuples) {
+        const Type val_type = value->left->type;
+        auto null_val = std::make_shared<BoundExpr>(BoundExpr{Op::TypedNull, val_type, true});
+        reduced->left = std::make_shared<BoundExpr>(BoundExpr{
+            Op::IfElse, val_type, true, 0, 0,
+            ColumnRef(mark_column[c], Type::Boolean, true),
+            ColumnRef(c, val_type, value->left->nullable),
+            0, {}, std::move(null_val)});
+      }
     }
-    value = std::move(count);
+    value = std::move(reduced);
   }
   group.upstream = std::make_shared<BoundPlan>(std::move(operands));
   result.upstream = std::make_shared<BoundPlan>(std::move(group));

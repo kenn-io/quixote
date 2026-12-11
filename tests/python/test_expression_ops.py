@@ -243,6 +243,108 @@ def test_round_requires_signed_integer_digits():
     for bad in [True, False, 1.5, "1", 1 << 31, -(1 << 31) - 1]:
         with pytest.raises((TypeError, OverflowError)):
             qe.col("v").round(bad)
+        with pytest.raises((TypeError, OverflowError)):
+            qe.col("v").trunc(bad)
+
+
+def test_python_math_expressions():
+    batch = pa.record_batch({
+        "i": pa.array([7, -7, 0, 123, None], pa.int64()),
+        "d": pa.array([4.0, -3.78, 0.0, float("nan"), None], pa.float64()),
+        "dec": pa.array([Decimal("7.50"), Decimal("-7.50"), Decimal("0.00"), Decimal("123.45"), None], pa.decimal128(10, 2)),
+    })
+    with make_runtime() as rt, qe.Session(rt) as s:
+        q = s.from_arrow(batch)
+        res = pa.table(q.select(
+            qe.col("d").sqrt().alias("sqrt"),
+            qe.col("i").power(2).alias("pow"),
+            qe.col("d").exp().alias("exp"),
+            qe.col("d").ln().alias("ln"),
+            qe.col("d").log10().alias("log10"),
+            qe.col("d").log2().alias("log2"),
+            qe.col("i").sign().alias("sgn_i"),
+            qe.col("d").sign().alias("sgn_d"),
+            qe.col("dec").sign().alias("sgn_dec"),
+            qe.col("d").trunc().alias("trunc_d0"),
+            qe.col("d").trunc(1).alias("trunc_d1"),
+            qe.col("i").trunc(-1).alias("trunc_i"),
+            qe.col("dec").trunc(1).alias("trunc_dec"),
+            qe.col("i").int_divide(2).alias("idiv"),
+            (qe.col("dec") % qe.lit(Decimal("2.00"))).alias("dec_mod"),
+        ).collect()).to_pydict()
+        assert res["sqrt"][0] == 2.0 and math.isnan(res["sqrt"][1]) and res["sqrt"][2] == 0.0 and res["sqrt"][4] is None
+        assert res["pow"] == [49.0, 49.0, 0.0, 15129.0, None]
+        assert res["exp"][2] == 1.0 and math.isnan(res["exp"][3]) and res["exp"][4] is None
+        assert math.isclose(res["ln"][0], math.log(4.0)) and math.isnan(res["ln"][1]) and res["ln"][2] == float("-inf")
+        assert math.isclose(res["log10"][0], math.log10(4.0)) and res["log10"][2] == float("-inf")
+        assert res["log2"][0] == 2.0 and res["log2"][2] == float("-inf")
+        assert res["sgn_i"] == [1, -1, 0, 1, None]
+        assert res["sgn_d"] == [1, -1, 0, 0, None]
+        assert res["sgn_dec"] == [1, -1, 0, 1, None]
+        assert res["trunc_d0"][:3] == [4.0, -3.0, 0.0] and math.isnan(res["trunc_d0"][3]) and res["trunc_d0"][4] is None
+        assert res["trunc_d1"][:3] == [4.0, -3.7, 0.0] and res["trunc_d1"][4] is None
+        assert res["trunc_i"] == [0, 0, 0, 120, None]
+        assert res["trunc_dec"] == [Decimal("7.5"), Decimal("-7.5"), Decimal("0.0"), Decimal("123.4"), None]
+        assert res["idiv"] == [3, -3, 0, 61, None]
+        assert res["dec_mod"] == [Decimal("1.50"), Decimal("-1.50"), Decimal("0.00"), Decimal("1.45"), None]
+
+        # Non-numeric types fail at bind time.
+        str_q = s.from_arrow(pa.record_batch({"s": pa.array(["a"])}))
+        for expr in [
+            qe.col("s").sqrt(), qe.col("s").ln(), qe.col("s").log10(), qe.col("s").log2(),
+            qe.col("s").exp(), qe.col("s").sign(), qe.col("s").trunc(),
+            qe.col("s").power(2), qe.col("s").int_divide(2),
+        ]:
+            with pytest.raises(TypeError):
+                str_q.select(expr).collect()
+
+
+def test_python_greatest_and_least():
+    batch = pa.record_batch({
+        "a": pa.array([1, None, None, 10], pa.int32()),
+        "b": pa.array([5, 2, None, 4], pa.int64()),
+        "c": pa.array([3.5, float("nan"), None, -1.0], pa.float64()),
+        "s1": pa.array(["b", None, None, "z"], pa.string()),
+        "s2": pa.array(["a", "m", None, "y"], pa.string()),
+        "d1": pa.array([Decimal("1.5"), None, None, Decimal("-2.0")], pa.decimal128(4, 1)),
+        "d2": pa.array([Decimal("1.25"), Decimal("0.50"), None, Decimal("-2.50")], pa.decimal128(5, 2)),
+        "b1": pa.array([True, False, None, False]),
+        "b2": pa.array([False, True, None, False]),
+    })
+    with make_runtime() as rt, qe.Session(rt) as s:
+        q = s.from_arrow(batch)
+        res = pa.table(q.select(
+            qe.greatest(qe.col("a"), qe.col("b")).alias("gi"),
+            qe.least(qe.col("a"), qe.col("b")).alias("li"),
+            qe.greatest(qe.col("a"), qe.col("c")).alias("gf"),
+            qe.least(qe.col("a"), qe.col("c")).alias("lf"),
+            qe.greatest(qe.col("s1"), qe.col("s2")).alias("gs"),
+            qe.least(qe.col("s1"), qe.col("s2")).alias("ls"),
+            qe.greatest(qe.col("d1"), qe.col("d2")).alias("gd"),
+            qe.least(qe.col("d1"), qe.col("d2")).alias("ld"),
+            qe.greatest(qe.col("b1"), qe.col("b2")).alias("gb"),
+            qe.least(qe.col("b1"), qe.col("b2")).alias("lb"),
+        ).collect()).to_pydict()
+        assert res["gi"] == [5, 2, None, 10]
+        assert res["li"] == [1, 2, None, 4]
+        assert res["gf"][0] == 3.5 and math.isnan(res["gf"][1]) and res["gf"][2] is None and res["gf"][3] == 10.0
+        assert res["lf"][0] == 1.0 and math.isnan(res["lf"][1]) and res["lf"][2] is None and res["lf"][3] == -1.0
+        assert res["gs"] == ["b", "m", None, "z"]
+        assert res["ls"] == ["a", "m", None, "y"]
+        assert res["gd"] == [Decimal("1.50"), Decimal("0.50"), None, Decimal("-2.00")]
+        assert res["ld"] == [Decimal("1.25"), Decimal("0.50"), None, Decimal("-2.50")]
+        assert res["gb"] == [True, True, None, False]
+        assert res["lb"] == [False, False, None, False]
+
+        with pytest.raises((TypeError, ValueError)):
+            qe.greatest(qe.col("a"))
+        with pytest.raises((TypeError, ValueError)):
+            qe.least(qe.col("a"))
+        with pytest.raises(TypeError):
+            q.select(qe.greatest(qe.col("a"), qe.col("s1"))).collect()
+        nested_q = s.from_arrow(pa.record_batch({"x": pa.array([[1], [2]]), "y": pa.array([[3], [4]])}))
+        with pytest.raises(TypeError):
+            nested_q.select(qe.greatest(qe.col("x"), qe.col("y"))).collect()
 
 
 @pytest.mark.parametrize("digits", [309, 314, 323])
@@ -349,6 +451,291 @@ def test_replace_and_split_part_duckdb():
         assert pa.table(q.select(v.split_part("a", -(2**63))).collect())[0].to_pylist() == [""]*4 + [None, ""]
         masked = pa.table(q.select(qe.null_if(v, "a\x00b")).collect())[0]
         assert masked.to_pylist() == ["aaaaa", "étéé", "😀😀b😀", "", None, None]
+
+
+def test_string_slice_pad_repeat_reverse_expr():
+    table = pa.table({
+        "s": pa.array(["hello", "café🎉", "", None, "日本語"], pa.string()),
+        "n": pa.array([3, -1, 2, 4, 2], pa.int64()),
+        "pad": pa.array(["xy", "🎉a", "z", "q", "0"], pa.string()),
+    })
+    large = pa.table({"s": pa.array(["café🎉", None], pa.large_string())})
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        q = session.from_arrow(table)
+        s, n, pad = qe.col("s"), qe.col("n"), qe.col("pad")
+        res = pa.table(q.select(
+            s.left(n).alias("l"),
+            s.right(n).alias("r"),
+            s.lpad(4, pad).alias("lp"),
+            s.rpad(4, pad).alias("rp"),
+            s.lpad(4).alias("lp_def"),
+            s.rpad(4).alias("rp_def"),
+            s.repeat(2).alias("rep"),
+            s.reverse().alias("rev"),
+            # Sibling upper(pad) reuses upper(s)'s scratch slot after lpad finishes,
+            # verifying lpad's truncation branch copies into BuiltText instead of borrowing.
+            s.upper().lpad(3, "x").concat(pad.upper()).alias("trunc_owned"),
+        ).collect()).to_pydict()
+        assert res["l"] == ["hel", "café", "", None, "日本"]
+        assert res["r"] == ["llo", "afé🎉", "", None, "本語"]
+        assert res["lp"] == ["hell", "café", "zzzz", None, "0日本語"]
+        assert res["rp"] == ["hell", "café", "zzzz", None, "日本語0"]
+        assert res["lp_def"] == ["hell", "café", "    ", None, " 日本語"]
+        assert res["rp_def"] == ["hell", "café", "    ", None, "日本語 "]
+        assert res["rep"] == ["hellohello", "café🎉café🎉", "", None, "日本語日本語"]
+        assert res["rev"] == ["olleh", "🎉éfac", "", None, "語本日"]
+        assert res["trunc_owned"] == ["HELXY", "CAF🎉A", "xxxZ", None, "日本語0"]
+        with pytest.raises(ValueError, match="padding"):
+            session.from_arrow(table).select(s.lpad(6, "")).collect()
+
+        lq = session.from_arrow(large)
+        ls = qe.col("s")
+        lout = pa.table(lq.select(
+            ls.left(3).alias("l"),
+            ls.right(2).alias("r"),
+            ls.lpad(6, "x").alias("lp"),
+            ls.rpad(6, "x").alias("rp"),
+            ls.repeat(2).alias("rep"),
+            ls.reverse().alias("rev"),
+        ).collect())
+        for field in lout.schema:
+            assert field.type == pa.large_string()
+        assert lout.to_pydict() == {
+            "l": ["caf", None],
+            "r": ["é🎉", None],
+            "lp": ["xcafé🎉", None],
+            "rp": ["café🎉x", None],
+            "rep": ["café🎉café🎉", None],
+            "rev": ["🎉éfac", None],
+        }
+        # Widening to LargeUtf8 through the pad argument alone.
+        mixed = pa.table({
+            "s": pa.array(["hi", None], pa.string()),
+            "big_pad": pa.array(["0", "x"], pa.large_string()),
+        })
+        mout = pa.table(session.from_arrow(mixed).select(
+            qe.col("s").lpad(4, qe.col("big_pad")).alias("lp"),
+            qe.col("s").rpad(4, qe.col("big_pad")).alias("rp"),
+        ).collect())
+        assert mout.schema.types == [pa.large_string(), pa.large_string()]
+        assert mout.to_pydict() == {"lp": ["00hi", None], "rp": ["hi00", None]}
+
+
+@pytest.mark.parametrize("contexts", [1, 4])
+def test_slice_pad_repeat_reverse_built_strings_across_batches(contexts):
+    def batch(first, rows, length):
+        s = [None if i % 11 == 3 else ("Abé" * length + str(i))[:length + (i % 5)] for i in range(first, first + rows)]
+        return pa.record_batch({
+            "id": pa.array(range(first, first + rows), pa.int64()),
+            "s": pa.array(s, pa.string()),
+            "p": pa.array([None if i % 7 == 2 else ("x" if i % 2 == 0 else "🎉y") for i in range(first, first + rows)], pa.string()),
+        })
+    batches = [batch(0, 500, 300), batch(500, 700, 2), batch(1200, 300, 30), batch(1500, 400, 0)]
+    table = pa.Table.from_batches(batches)
+    with make_runtime(cpu_threads=contexts) as runtime, qe.Session(runtime) as session:
+        session.register("src", table)
+        got = pa.table(session.sql(
+            "SELECT id, lpad(upper(s), 5, p) AS lp, rpad(upper(s), 5, p) AS rp, "
+            "repeat(left(s, 3), 2) AS rep, reverse(s) AS rev "
+            "FROM src WHERE id % 3 <> 1 ORDER BY id").collect()).to_pylist()
+    rows = [row for row in table.to_pylist() if row["id"] % 3 != 1]
+    assert len(got) == len(rows)
+    for out, row in zip(got, rows):
+        s, p = row["s"], row["p"]
+        assert out["rev"] == (None if s is None else s[::-1])
+        assert out["rep"] == (None if s is None else s[:3] * 2)
+        if s is None or p is None:
+            assert out["lp"] is None and out["rp"] is None
+        else:
+            u = "".join(c.upper() if "a" <= c <= "z" else c for c in s)
+            if len(u) >= 5:
+                assert out["lp"] == u[:5] and out["rp"] == u[:5]
+            else:
+                need = 5 - len(u)
+                pad_text = (p * (need // len(p) + 1))[:need]
+                assert out["lp"] == pad_text + u
+                assert out["rp"] == u + pad_text
+
+
+def test_strpos_expr():
+    table = pa.table({
+        "s": pa.array(["hello", "café🎉x", "日本語", "", None, "abc"], pa.string()),
+        "n": pa.array(["l", "🎉", "語", "", "a", None], pa.string()),
+    })
+    large = pa.table({
+        "s": pa.array(["café🎉x", None], pa.large_string()),
+        "n": pa.array(["🎉", "a"], pa.large_string()),
+    })
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        res = pa.table(session.from_arrow(table).select(
+            qe.col("s").strpos(qe.col("n")).alias("col_pos"),
+            qe.col("s").strpos("é").alias("lit_pos"),
+            qe.col("s").strpos("").alias("empty_pos"),
+        ).collect())
+        assert res.schema.types == [pa.int64(), pa.int64(), pa.int64()]
+        assert res.to_pydict() == {
+            "col_pos": [3, 5, 3, 1, None, None],
+            "lit_pos": [0, 4, 0, 0, None, 0],
+            "empty_pos": [1, 1, 1, 1, None, 1],
+        }
+        lres = pa.table(session.from_arrow(large).select(
+            qe.col("s").strpos(qe.col("n")).alias("p"),
+        ).collect())
+        assert lres.to_pydict() == {"p": [5, None]}
+        mixed = pa.table({
+            "ls": pa.array(["café🎉x", None], pa.large_string()),
+            "ns": pa.array(["café🎉x", "abc"], pa.string()),
+            "ln": pa.array(["🎉", "b"], pa.large_string()),
+            "nn": pa.array(["🎉", "a"], pa.string()),
+        })
+        mres = pa.table(session.from_arrow(mixed).select(
+            qe.col("ls").strpos(qe.col("nn")).alias("large_narrow"),
+            qe.col("ns").strpos(qe.col("ln")).alias("narrow_large"),
+        ).collect())
+        assert mres.to_pydict() == {"large_narrow": [5, None], "narrow_large": [5, 2]}
+        with pytest.raises(TypeError):
+            session.from_arrow(table).select(qe.col("s").strpos(123)).collect()
+
+
+def test_dynamic_like_and_ilike_expr():
+    table = pa.table({
+        "s": pa.array(["north-1", "a%b", "café🎉", "ÄK", None, "abc"], pa.string()),
+        "p": pa.array(["north%", "a!%b", "caf_🎉", "äk", "x%", None], pa.string()),
+    })
+    mixed = pa.table({
+        "ls": pa.array(["café🎉", None], pa.large_string()),
+        "ns": pa.array(["ÄK", "abc"], pa.string()),
+        "lp": pa.array(["äk", "a%"], pa.large_string()),
+        "np": pa.array(["caf_🎉", "x%"], pa.string()),
+    })
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        res = pa.table(session.from_arrow(table).select(
+            qe.col("s").like(qe.col("p")).alias("lk"),
+            qe.col("s").like(qe.col("p"), escape="!").alias("lk_esc"),
+            qe.col("s").ilike(qe.col("p")).alias("ilk"),
+            qe.col("s").ilike(qe.col("p"), escape="!").alias("ilk_esc"),
+        ).collect()).to_pydict()
+        assert res["lk"] == [True, False, True, False, None, None]
+        assert res["lk_esc"] == [True, True, True, False, None, None]
+        assert res["ilk"] == [True, False, True, True, None, None]
+        assert res["ilk_esc"] == [True, True, True, True, None, None]
+
+        mres = pa.table(session.from_arrow(mixed).select(
+            qe.col("ls").like(qe.col("np")).alias("a"),
+            qe.col("ns").ilike(qe.col("lp")).alias("b"),
+        ).collect()).to_pydict()
+        assert mres == {"a": [True, None], "b": [True, True]}
+
+        # Unaliased like(p) and like(p, escape="!") have distinct default output names,
+        # and string patterns work with both escape and ilike.
+        named = pa.table(session.from_arrow(table).select(
+            qe.col("s").like(qe.col("p")),
+            qe.col("s").like(qe.col("p"), escape="!"),
+            qe.col("s").like("a!%", escape="!").alias("lit_esc"),
+            qe.col("s").ilike("ä%").alias("lit_ilike"),
+        ).collect())
+        assert named.column_names[:2] == ["like(s, p)", "like(s, p, '!')"]
+        assert named.column("lit_esc").to_pylist() == [False, False, False, False, None, False]
+        assert named.column("lit_ilike").to_pylist() == [False, False, False, True, None, False]
+
+        with pytest.raises(ValueError, match="ESCAPE"):
+            qe.col("s").like(qe.col("p"), escape="!!")
+        with pytest.raises(ValueError, match="ESCAPE"):
+            qe.col("s").like(qe.col("p"), escape="\x00")
+        with pytest.raises(ValueError, match="ESCAPE"):
+            session.from_arrow(pa.table({"s": ["a"], "p": ["a!"]})).select(
+                qe.col("s").like(qe.col("p"), escape="!")).collect()
+
+
+def test_initcap_ascii_chr_translate_expr():
+    table = pa.table({
+        "s": pa.array(["hello world", "café naïve", "foo-bar_baz 123abc", "", None, "🎉x"], pa.string()),
+        "cp": pa.array([65, 233, 127881, 0, None, 1114111], pa.int64()),
+        "f": pa.array(["el", "éï", "ab", "", "x", "🎉"], pa.string()),
+        "t": pa.array(["ip", "e", "1", "z", "y", "!"], pa.string()),
+    })
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        s, cp, f, t = qe.col("s"), qe.col("cp"), qe.col("f"), qe.col("t")
+        res = pa.table(session.from_arrow(table).select(
+            s.initcap().alias("ic"),
+            s.ascii().alias("asc"),
+            cp.chr().alias("ch"),
+            s.translate(f, t).alias("tr"),
+            # Sibling upper(t) reuses upper(s)'s scratch slot when from == "".
+            s.upper().translate("", "x").concat(t.upper()).alias("copy_owned"),
+        ).collect())
+        assert res.schema.field("asc").type == pa.int32()
+        d = res.to_pydict()
+        assert d["ic"] == ["Hello World", "Café Naïve", "Foo-Bar_Baz 123abc", "", None, "🎉x"]
+        assert d["asc"] == [104, 99, 102, 0, None, 127881]
+        assert d["ch"] == ["A", "é", "🎉", "\x00", None, "\U0010ffff"]
+        assert d["tr"] == ["hippo worpd", "cafe nave", "foo-1r_1z 1231c", "", None, "!x"]
+        assert d["copy_owned"] == ["HELLO WORLDIP", "CAFé NAïVEE", "FOO-BAR_BAZ 123ABC1", "Z", None, "🎉X!"]
+
+        # LargeUtf8 preservation and widening through to_chars alone.
+        mixed = pa.table({
+            "s": pa.array(["abc", None], pa.string()),
+            "ls": pa.array(["café", None], pa.large_string()),
+            "lt": pa.array(["XYZ", "q"], pa.large_string()),
+        })
+        mout = pa.table(session.from_arrow(mixed).select(
+            qe.col("ls").initcap().alias("lic"),
+            qe.col("s").translate("ac", qe.col("lt")).alias("ltr"),
+            qe.col("ls").ascii().alias("lasc"),
+        ).collect())
+        assert mout.schema.types == [pa.large_string(), pa.large_string(), pa.int32()]
+        assert mout.to_pydict() == {"lic": ["Café", None], "ltr": ["XbY", None], "lasc": [99, None]}
+
+        # Python Expr bind-time type checks and UINT64_MAX rejection in chr.
+        for bad_expr in [
+            qe.col("s").chr(),
+            qe.col("cp").ascii(),
+            qe.col("cp").initcap(),
+            qe.col("cp").translate("a", "b"),
+            qe.col("s").translate(1, "b"),
+            qe.col("s").translate("a", 1),
+        ]:
+            with pytest.raises(TypeError):
+                session.from_arrow(table).select(bad_expr).collect()
+        u64_max = pa.table({"u": pa.array([(1 << 64) - 1], pa.uint64())})
+        with pytest.raises(ValueError, match="code point"):
+            session.from_arrow(u64_max).select(qe.col("u").chr()).collect()
+
+
+@pytest.mark.parametrize("contexts", [1, 4])
+def test_initcap_chr_translate_built_strings_across_batches(contexts):
+    def batch(first, rows, length):
+        s = [None if i % 11 == 3 else ("ab-cD " * length + str(i))[:length + (i % 5)] for i in range(first, first + rows)]
+        return pa.record_batch({
+            "id": pa.array(range(first, first + rows), pa.int64()),
+            "s": pa.array(s, pa.string()),
+            "cp": pa.array([None if i % 7 == 2 else (65 + (i % 26)) for i in range(first, first + rows)], pa.int32()),
+        })
+    batches = [batch(0, 500, 200), batch(500, 600, 3), batch(1100, 300, 40), batch(1400, 300, 0)]
+    table = pa.Table.from_batches(batches)
+    with make_runtime(cpu_threads=contexts) as runtime, qe.Session(runtime) as session:
+        session.register("src", table)
+        got = pa.table(session.sql(
+            "SELECT id, initcap(s) AS ic, chr(cp) AS ch, translate(s, 'aD', 'X') AS tr "
+            "FROM src WHERE id % 3 <> 1 ORDER BY id").collect()).to_pylist()
+    rows = [row for row in table.to_pylist() if row["id"] % 3 != 1]
+    assert len(got) == len(rows)
+    for out, row in zip(got, rows):
+        s, cp = row["s"], row["cp"]
+        assert out["ch"] == (None if cp is None else chr(cp))
+        assert out["tr"] == (None if s is None else s.replace("a", "X").replace("D", ""))
+        if s is None:
+            assert out["ic"] is None
+        else:
+            expect, in_word = [], False
+            for c in s:
+                if c.isalnum():
+                    expect.append(c.upper() if not in_word else c.lower())
+                    in_word = True
+                else:
+                    expect.append(c)
+                    in_word = False
+            assert out["ic"] == "".join(expect)
 
 
 def test_modulo_errors_only_on_selected_valid_rows():

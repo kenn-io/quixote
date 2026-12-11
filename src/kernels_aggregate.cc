@@ -4,7 +4,113 @@
 #include "kernels_output.h"
 #include "decimal_reduce.h"
 
+#include <array>
+
 namespace quixote::detail {
+namespace {
+bool IsLosslessInt64Source(Type type) noexcept {
+  return type.integer_bits() && (!type.is_unsigned_integer() || type.integer_bits() < 64);
+}
+
+bool UnwrapIntColumn(const BoundExpr& expr, std::size_t& col_idx, Type& col_type) noexcept {
+  if (expr.op == Op::Column && IsLosslessInt64Source(expr.type)) {
+    col_idx = expr.column;
+    col_type = expr.type;
+    return true;
+  }
+  if (expr.op == Op::Cast && expr.type == Type::Int64 && expr.left &&
+      expr.left->op == Op::Column && IsLosslessInt64Source(expr.left->type)) {
+    col_idx = expr.left->column;
+    col_type = expr.left->type;
+    return true;
+  }
+  return false;
+}
+
+bool ExtractLinearIntSum(const BoundExpr& expr, std::size_t& col_idx, Type& col_type,
+                         int64_t& sign, uint64_t& offset) noexcept {
+  if (expr.op != Op::Sum || expr.type != Type::Int64 || ExtendedAggregate(expr) || !expr.left)
+    return false;
+  const auto& arg = *expr.left;
+  if (UnwrapIntColumn(arg, col_idx, col_type)) {
+    sign = 1;
+    offset = 0;
+    return true;
+  }
+  if ((arg.op == Op::Add || arg.op == Op::Subtract) && arg.type == Type::Int64 &&
+      arg.left && arg.right) {
+    if (UnwrapIntColumn(*arg.left, col_idx, col_type) &&
+        arg.right->op == Op::Literal && arg.right->type == Type::Int64) {
+      sign = 1;
+      const auto lit = static_cast<uint64_t>(arg.right->value);
+      offset = (arg.op == Op::Add) ? lit : (uint64_t{0} - lit);
+      return true;
+    }
+    if (arg.left->op == Op::Literal && arg.left->type == Type::Int64 &&
+        UnwrapIntColumn(*arg.right, col_idx, col_type)) {
+      sign = (arg.op == Op::Add) ? 1 : -1;
+      offset = static_cast<uint64_t>(arg.left->value);
+      return true;
+    }
+  }
+  return false;
+}
+
+template <class T>
+void SumTypedColumn(const Column& col, uint64_t begin, uint64_t count, Selection selection,
+                    uint64_t& sum_out, uint64_t& count_out) noexcept {
+  const auto* raw = col.values.data() + (col.offset + begin) * sizeof(T);
+  const auto* valid = col.validity.size()
+      ? reinterpret_cast<const uint8_t*>(col.validity.data()) : nullptr;
+  const uint64_t valid_base = col.offset + begin;
+  uint64_t sum = 0;
+  uint64_t valid_count = 0;
+  auto load = [&](uint64_t i) noexcept -> uint64_t {
+    T val;
+    std::memcpy(&val, raw + i * sizeof(T), sizeof(T));
+    if constexpr (std::is_signed_v<T>) return static_cast<uint64_t>(static_cast<int64_t>(val));
+    else return static_cast<uint64_t>(val);
+  };
+  if (!selection) {
+    if (!valid) {
+      for (uint64_t i = 0; i < count; ++i) sum += load(i);
+      valid_count = count;
+    } else {
+      for (uint64_t i = 0; i < count; ++i) {
+        const bool ok = bits::GetBit(valid, valid_base + i);
+        valid_count += ok;
+        sum += ok ? load(i) : 0;
+      }
+    }
+  } else {
+    const auto sel = *selection;
+    if (!valid) {
+      for (uint32_t i : sel) sum += load(i);
+      valid_count = sel.size();
+    } else {
+      for (uint32_t i : sel) {
+        const bool ok = bits::GetBit(valid, valid_base + i);
+        valid_count += ok;
+        sum += ok ? load(i) : 0;
+      }
+    }
+  }
+  sum_out = sum;
+  count_out = valid_count;
+}
+
+void SumIntegerColumn(const Column& col, Type col_type, uint64_t begin, uint64_t count,
+                      Selection selection, uint64_t& sum_out, uint64_t& count_out) noexcept {
+  if (col_type == Type::Int8) SumTypedColumn<int8_t>(col, begin, count, selection, sum_out, count_out);
+  else if (col_type == Type::Int16) SumTypedColumn<int16_t>(col, begin, count, selection, sum_out, count_out);
+  else if (col_type == Type::Int32) SumTypedColumn<int32_t>(col, begin, count, selection, sum_out, count_out);
+  else if (col_type == Type::Int64) SumTypedColumn<int64_t>(col, begin, count, selection, sum_out, count_out);
+  else if (col_type == Type::UInt8) SumTypedColumn<uint8_t>(col, begin, count, selection, sum_out, count_out);
+  else if (col_type == Type::UInt16) SumTypedColumn<uint16_t>(col, begin, count, selection, sum_out, count_out);
+  else SumTypedColumn<uint32_t>(col, begin, count, selection, sum_out, count_out);
+}
+}  // namespace
+
 void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
     uint64_t begin, uint64_t count, Selection selection,
     std::span<Accumulator> state, std::span<DecimalSum> decimals) {
@@ -13,9 +119,41 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
   if (!rows) return;
   if (plan.values.size() == 2 && AccumulateConditionalTotal(
       scratch, plan, input, begin, count, selection, state, decimals, Evaluate)) return;
+  struct CachedColumnSum {
+    std::size_t col;
+    uint64_t sum;
+    uint64_t count;
+  };
+  std::array<CachedColumnSum, 8> col_cache;
+  std::size_t col_cache_size = 0;
   for (std::size_t c = 0; c < plan.values.size(); ++c) {
     const auto& expr = *plan.values[c];
     if (expr.op == Op::CountRows) { state[c].count += rows; continue; }
+    std::size_t col_idx = 0;
+    Type col_type = Type::Int64;
+    int64_t sign = 1;
+    uint64_t offset = 0;
+    if (ExtractLinearIntSum(expr, col_idx, col_type, sign, offset)) {
+      uint64_t col_sum = 0, col_count = 0;
+      bool hit = false;
+      for (std::size_t k = 0; k < col_cache_size; ++k) {
+        if (col_cache[k].col == col_idx) {
+          col_sum = col_cache[k].sum;
+          col_count = col_cache[k].count;
+          hit = true;
+          break;
+        }
+      }
+      if (!hit) {
+        SumIntegerColumn(input[col_idx], col_type, begin, count, selection, col_sum, col_count);
+        if (col_cache_size < col_cache.size())
+          col_cache[col_cache_size++] = {col_idx, col_sum, col_count};
+      }
+      const uint64_t signed_sum = (sign >= 0) ? col_sum : (uint64_t{0} - col_sum);
+      state[c].sum += signed_sum + offset * col_count;
+      state[c].count += col_count;
+      continue;
+    }
     auto& accumulator = state[c];
     if (ExtendedAggregate(expr)) {
       scratch.next = 0;

@@ -116,10 +116,12 @@ struct AggBinding {
 };
 
 struct WindowBinding {
+  ExprAst key_ast;         // structural key for deduplicating identical window calls
   std::string physical;    // "__winN"
   Expr win_expr;           // pure Quixote window expression (already aliased to physical)
   Type result_type = Type::Int64;
   std::shared_ptr<WindowAst> spec;
+  bool untyped_null = false;
 };
 
 struct GroupEnv {

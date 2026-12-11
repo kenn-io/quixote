@@ -563,7 +563,8 @@ void CollectLeafDeps(const ExprAst& ast, const std::vector<Relation>& leaves, st
     }
     return;
   }
-  if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists || ast.kind == ExprKind::InSubquery) {
+  if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists ||
+      ast.kind == ExprKind::InSubquery || ast.kind == ExprKind::QuantifiedSubquery) {
     return;
   }
   for (const auto& a : ast.args) CollectLeafDeps(a, leaves, deps);
@@ -796,7 +797,7 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
     for (const auto& p : subquery_preds) {
       if (!st.inferred_params && !has_throwing_multi && !deferred_prior_subquery &&
           p.kind == ExprKind::InSubquery && !p.flag && p.args.size() == 1 &&
-          !ContainsSubquery(p.args[0])) {
+          p.args[0].kind != ExprKind::Tuple && !ContainsSubquery(p.args[0])) {
         std::set<size_t> deps;
         CollectLeafDeps(p.args[0], leaves, deps);
         if (deps.size() == 1 && CanSafelyPushFilterOntoLeaf(leaves[*deps.begin()].query) &&
@@ -1160,11 +1161,12 @@ std::vector<std::string> UniqueOutputNames(std::vector<std::string> names) {
   return names;
 }
 
-// Apply Window stages to `rel` for all collected WindowBindings.
-void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<WindowBinding>& windows) {
-  if (windows.empty()) return;
+// Apply Window stages to `rel` for collected WindowBindings starting at `start`.
+void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<WindowBinding>& windows, size_t start = 0) {
+  if (start >= windows.size()) return;
   // Execute each window binding (or group bindings sharing identical spec).
-  for (const auto& wb : windows) {
+  for (size_t i = start; i < windows.size(); ++i) {
+    const auto& wb = windows[i];
     std::vector<std::string> part_names;
     std::vector<SortKey> order_keys;
     std::vector<Expr> pre_proj;
@@ -1413,6 +1415,28 @@ std::optional<Query> GroupBelowKeyJoins(PlannerState& st, const Relation& rel, c
   return grouped.Select(std::move(out));
 }
 
+bool HasColumnRef(const ExprAst& ast) {
+  if (ast.kind == ExprKind::Column) return true;
+  if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) return false;
+  if (ast.kind == ExprKind::InSubquery) {
+    return !ast.args.empty() && HasColumnRef(ast.args[0]);
+  }
+  if (ast.kind == ExprKind::Call && !ast.window && ContainsAggregate(ast)) return false;
+  for (const auto& a : ast.args) {
+    if (HasColumnRef(a)) return true;
+  }
+  if (ast.filter && HasColumnRef(*ast.filter)) return true;
+  if (ast.window) {
+    for (const auto& p : ast.window->partition_by) {
+      if (HasColumnRef(p)) return true;
+    }
+    for (const auto& o : ast.window->order_by) {
+      if (HasColumnRef(o.expr)) return true;
+    }
+  }
+  return false;
+}
+
 Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
                          const std::vector<OrderAst>& order_by,
                          std::optional<uint64_t> limit, uint64_t offset) {
@@ -1447,18 +1471,183 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     raw_names.push_back(!it.alias.empty() ? it.alias : ExprDefaultName(it.expr, rel.columns));
   }
 
+  // 2b. Resolve named WINDOW definitions and expand OVER w / OVER (w ...) references.
+  std::vector<OrderAst> eff_order_by = order_by;
+  std::optional<ExprAst> qualify_ast = sel.qualify;
+  {
+    std::unordered_map<std::string, WindowAst> named_windows;
+    auto check_no_nested_window = [](const WindowAst& spec) {
+      for (const auto& p : spec.partition_by) {
+        if (ContainsWindow(p)) Fail(p.pos, "window functions are not allowed in window definitions");
+      }
+      for (const auto& o : spec.order_by) {
+        if (ContainsWindow(o.expr)) Fail(o.expr.pos, "window functions are not allowed in window definitions");
+      }
+    };
+    auto merge_window = [&](const WindowAst& spec) -> WindowAst {
+      if (spec.ref_name.empty()) return spec;
+      const auto key = detail::FoldAscii(spec.ref_name);
+      const auto found = named_windows.find(key);
+      if (found == named_windows.end()) {
+        Fail(spec.pos, "window '" + spec.ref_name + "' does not exist");
+      }
+      const auto& base = found->second;
+      if (!spec.partition_by.empty() && !base.partition_by.empty()) {
+        Fail(spec.pos, "cannot override PARTITION BY clause of window '" + spec.ref_name + "'");
+      }
+      if (!spec.order_by.empty() && !base.order_by.empty()) {
+        Fail(spec.pos, "cannot override ORDER BY clause of window '" + spec.ref_name + "'");
+      }
+      WindowAst merged;
+      merged.pos = spec.pos;
+      merged.partition_by = !spec.partition_by.empty() ? spec.partition_by : base.partition_by;
+      merged.order_by = !spec.order_by.empty() ? spec.order_by : base.order_by;
+      return merged;
+    };
+    for (const auto& nw : sel.windows) {
+      const auto key = detail::FoldAscii(nw.name);
+      if (named_windows.count(key)) {
+        Fail(nw.pos, "window '" + nw.name + "' is already defined");
+      }
+      check_no_nested_window(nw.spec);
+      named_windows.emplace(key, merge_window(nw.spec));
+    }
+    auto resolve_window_refs = [&](auto& self, const ExprAst& ast) -> ExprAst {
+      if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) return ast;
+      if (ast.kind == ExprKind::InSubquery) {
+        ExprAst out = ast;
+        if (!out.args.empty()) out.args[0] = self(self, out.args[0]);
+        return out;
+      }
+      ExprAst out = ast;
+      for (size_t i = 0; i < out.args.size(); ++i) out.args[i] = self(self, out.args[i]);
+      if (out.filter) out.filter = std::make_shared<ExprAst>(self(self, *out.filter));
+      if (out.window) {
+        out.window = std::make_shared<WindowAst>(merge_window(*out.window));
+      }
+      return out;
+    };
+    for (auto& it : items) it.expr = resolve_window_refs(resolve_window_refs, it.expr);
+    if (qualify_ast) *qualify_ast = resolve_window_refs(resolve_window_refs, *qualify_ast);
+    for (auto& o : eff_order_by) o.expr = resolve_window_refs(resolve_window_refs, o.expr);
+  }
+
+  // 2c. Resolve SELECT aliases in QUALIFY (input columns take precedence, as in DuckDB and GROUP BY).
+  if (qualify_ast) {
+    auto resolve_qualify_aliases = [&](auto& self, const ExprAst& ast) -> ExprAst {
+      if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) {
+        return ast;
+      }
+      if (ast.kind == ExprKind::InSubquery) {
+        ExprAst out = ast;
+        if (!out.args.empty()) out.args[0] = self(self, out.args[0]);
+        return out;
+      }
+      if (ast.kind == ExprKind::Column && ast.qualifier.empty() && ast.physical.empty()) {
+        bool in_input = false;
+        const auto fn = detail::FoldAscii(ast.text);
+        for (const auto& c : rel.columns) {
+          if (!c.hidden && c.folded_name == fn) { in_input = true; break; }
+        }
+        if (!in_input) {
+          const SelectItemAst* alias_hit = nullptr;
+          size_t alias_cnt = 0;
+          for (const auto& it : items) {
+            if (!it.alias.empty() && detail::FoldAscii(it.alias) == fn) {
+              alias_hit = &it;
+              ++alias_cnt;
+            }
+          }
+          if (alias_cnt == 1) return alias_hit->expr;
+          if (alias_cnt > 1) Fail(ast.pos, "ambiguous QUALIFY alias: " + ast.text);
+        }
+      }
+      ExprAst out = ast;
+      for (size_t i = 0; i < out.args.size(); ++i) out.args[i] = self(self, out.args[i]);
+      if (out.filter) out.filter = std::make_shared<ExprAst>(self(self, *out.filter));
+      if (out.window) {
+        auto win = std::make_shared<WindowAst>(*out.window);
+        for (auto& p : win->partition_by) p = self(self, p);
+        for (auto& o : win->order_by) o.expr = self(self, o.expr);
+        out.window = std::move(win);
+      }
+      return out;
+    };
+    *qualify_ast = resolve_qualify_aliases(resolve_qualify_aliases, *qualify_ast);
+    bool has_window = ContainsWindow(*qualify_ast);
+    if (!has_window) {
+      for (const auto& it : items) {
+        if (ContainsWindow(it.expr)) { has_window = true; break; }
+      }
+    }
+    if (!has_window) {
+      for (const auto& o : eff_order_by) {
+        if (ContainsWindow(o.expr)) { has_window = true; break; }
+      }
+    }
+    if (!has_window) {
+      Fail(qualify_ast->pos, "at least one window function must appear in the SELECT, QUALIFY, or ORDER BY clause");
+    }
+    auto check_no_subquery_in_window = [](auto& self, const ExprAst& ast) -> void {
+      if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) return;
+      if (ast.kind == ExprKind::InSubquery) {
+        if (!ast.args.empty()) self(self, ast.args[0]);
+        return;
+      }
+      if (ast.kind == ExprKind::Call && ast.window) {
+        bool has_sq = false;
+        for (const auto& a : ast.args) has_sq = has_sq || ContainsSubquery(a);
+        for (const auto& p : ast.window->partition_by) has_sq = has_sq || ContainsSubquery(p);
+        for (const auto& o : ast.window->order_by) has_sq = has_sq || ContainsSubquery(o.expr);
+        if (has_sq) {
+          Fail(ast.pos, "subquery inside a window function is not supported with QUALIFY",
+               ErrorCode::NotImplemented);
+        }
+      }
+      for (const auto& a : ast.args) self(self, a);
+      if (ast.filter) self(self, *ast.filter);
+    };
+    check_no_subquery_in_window(check_no_subquery_in_window, *qualify_ast);
+    for (const auto& it : items) check_no_subquery_in_window(check_no_subquery_in_window, it.expr);
+    for (const auto& o : order_by) check_no_subquery_in_window(check_no_subquery_in_window, o.expr);
+  }
   // 3. Determine whether grouping/aggregation applies.
-  bool has_agg = !sel.group_by.empty() || sel.having.has_value();
+  std::vector<ExprAst> resolved_group_by;
+  if (sel.group_by_all) {
+    for (const auto& it : items) {
+      if (ContainsAggregate(it.expr) || !HasColumnRef(it.expr)) continue;
+      if (ContainsWindow(it.expr)) {
+        Fail(it.expr.pos, "GROUP BY ALL cannot group on a window expression");
+      }
+      const ColumnRef* it_col = GroupKeyColumn(rel, it.expr);
+      bool dup = false;
+      for (const auto& existing : resolved_group_by) {
+        if (AstStructurallyEqual(existing, it.expr)) {
+          dup = true;
+          break;
+        }
+        if (it_col) {
+          const ColumnRef* ex_col = GroupKeyColumn(rel, existing);
+          if (ex_col && ex_col->physical == it_col->physical) {
+            dup = true;
+            break;
+          }
+        }
+      }
+      if (!dup) resolved_group_by.push_back(it.expr);
+    }
+  }
+  bool has_agg = !sel.group_by.empty() || !resolved_group_by.empty() || sel.having.has_value();
+  if (!has_agg && qualify_ast && ContainsAggregate(*qualify_ast)) has_agg = true;
   if (!has_agg) {
     for (const auto& it : items) if (ContainsAggregate(it.expr)) { has_agg = true; break; }
   }
   if (!has_agg) {
-    for (const auto& o : order_by) if (ContainsAggregate(o.expr)) { has_agg = true; break; }
+    for (const auto& o : eff_order_by) if (ContainsAggregate(o.expr)) { has_agg = true; break; }
   }
 
   // Helper to resolve GROUP BY positional integers & SELECT alias references (TPC-H Q15!).
-  std::vector<ExprAst> resolved_group_by;
-  if (has_agg) {
+  if (has_agg && !sel.group_by_all) {
     for (const auto& g : sel.group_by) {
       if (g.kind == ExprKind::Number && !g.flag) {
         const int64_t idx = ParseSqlInt64(g.text, g.pos);
@@ -1497,10 +1686,29 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
 
   // 4. Grouping & HAVING stage
   GroupEnv genv;
-  std::vector<OrderAst> eff_order_by = order_by;
   if (has_agg) {
-    // Decorrelate any scalar subqueries in GROUP BY keys (rare) before grouping.
-    for (auto& g : resolved_group_by) g = DecorrelateScalarSubqueries(st, rel, g);
+    // Decorrelate subqueries in GROUP BY keys before grouping, and replace matching
+    // SELECT / HAVING / ORDER BY expressions (such as GROUP BY 1 or GROUP BY alias)
+    // with the rewritten key so post-aggregate matching still finds them.
+    std::optional<ExprAst> having_ast = sel.having;
+    auto replace_subexpr = [](auto& self, ExprAst& ast, const ExprAst& from, const ExprAst& to) -> void {
+      if (AstStructurallyEqual(ast, from)) {
+        ast = to;
+        return;
+      }
+      if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) return;
+      for (auto& a : ast.args) self(self, a, from, to);
+      if (ast.filter) self(self, *ast.filter, from, to);
+    };
+    for (auto& g : resolved_group_by) {
+      if (!ContainsSubquery(g)) continue;
+      ExprAst orig = g;
+      g = DecorrelateScalarSubqueries(st, rel, g);
+      for (auto& it : items) replace_subexpr(replace_subexpr, it.expr, orig, g);
+      if (having_ast) replace_subexpr(replace_subexpr, *having_ast, orig, g);
+      if (qualify_ast) replace_subexpr(replace_subexpr, *qualify_ast, orig, g);
+      for (auto& o : eff_order_by) replace_subexpr(replace_subexpr, o.expr, orig, g);
+    }
 
     // Bind GROUP BY key expressions and project them to fresh physical key columns.
     std::vector<Expr> gb_keys;
@@ -1523,27 +1731,50 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       genv.keys.push_back({&resolved_group_by[i], kphys, kb.type, key_untyped, key_untyped_params});
       // Preserve qualifier/name if the group key was a bare column so post-agg refs still work.
       std::string q, n = kphys;
-      if (resolved_group_by[i].kind == ExprKind::Column) {
-        if (const auto* orig = ResolveColumn(rel.columns, resolved_group_by[i].qualifier,
-                                             resolved_group_by[i].text, resolved_group_by[i].pos, true)) {
-          q = orig->qualifier;
-          n = orig->name;
-        }
+      if (const auto* orig = GroupKeyColumn(rel, resolved_group_by[i])) {
+        q = orig->qualifier;
+        n = orig->name;
       }
       post_cols.push_back({q, detail::FoldAscii(q), n, detail::FoldAscii(n), kphys, kb.type, true, false,
                            key_untyped, std::move(key_untyped_params)});
     }
 
+    // Decorrelate subqueries inside aggregate arguments or FILTER clauses before grouping.
+    auto decorrelate_agg_args = [&](auto& self, ExprAst& ast) -> void {
+      if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) return;
+      if (ast.kind == ExprKind::Call && !ast.window) {
+        const auto fn = detail::FoldAscii(ast.text);
+        if (fn == "count" || fn == "sum" || fn == "avg" || fn == "min" || fn == "max" ||
+            fn == "stddev" || fn == "stddev_samp" || fn == "stddev_pop" ||
+            fn == "var_samp" || fn == "variance" || fn == "var_pop" ||
+            fn == "any_value" || fn == "first") {
+          for (auto& a : ast.args) {
+            if (ContainsSubquery(a)) a = DecorrelateScalarSubqueries(st, rel, a);
+          }
+          if (ast.filter && ContainsSubquery(*ast.filter)) {
+            ast.filter = std::make_shared<ExprAst>(DecorrelateScalarSubqueries(st, rel, *ast.filter));
+          }
+          return;
+        }
+      }
+      for (auto& a : ast.args) self(self, a);
+      if (ast.filter) self(self, *ast.filter);
+    };
+    for (auto& it : items) decorrelate_agg_args(decorrelate_agg_args, it.expr);
+    if (having_ast) decorrelate_agg_args(decorrelate_agg_args, *having_ast);
+    if (qualify_ast) decorrelate_agg_args(decorrelate_agg_args, *qualify_ast);
+    for (auto& o : eff_order_by) decorrelate_agg_args(decorrelate_agg_args, o.expr);
     // Collect pure aggregates from SELECT, HAVING, and ORDER BY (without binding scalar subqueries yet).
     genv.active = true;
     genv.collect_aggs = true;
     auto collect_from = [&](auto& self, const ExprAst& ast) -> void {
-      if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists || ast.kind == ExprKind::InSubquery) {
+      if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) {
         return;
       }
       if (ast.kind == ExprKind::Call && !ast.window) {
         const auto fn = detail::FoldAscii(ast.text);
         if (fn == "count" || fn == "sum" || fn == "avg" || fn == "min" || fn == "max" ||
+            fn == "bool_and" || fn == "bool_or" ||
             fn == "stddev" || fn == "stddev_samp" || fn == "stddev_pop" ||
             fn == "var_samp" || fn == "variance" || fn == "var_pop" ||
             fn == "any_value" || fn == "first") {
@@ -1553,9 +1784,14 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       }
       for (const auto& a : ast.args) self(self, a);
       if (ast.filter) self(self, *ast.filter);
+      if (ast.window) {
+        for (const auto& p : ast.window->partition_by) self(self, p);
+        for (const auto& o : ast.window->order_by) self(self, o.expr);
+      }
     };
     for (const auto& it : items) collect_from(collect_from, it.expr);
-    if (sel.having) collect_from(collect_from, *sel.having);
+    if (having_ast) collect_from(collect_from, *having_ast);
+    if (qualify_ast) collect_from(collect_from, *qualify_ast);
     for (const auto& o : eff_order_by) collect_from(collect_from, o.expr);
 
     // Execute GroupBy (keyed) or Select (global).
@@ -1567,8 +1803,11 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
                            true, a.untyped_null, a.untyped_params});
     }
     const bool has_distinct_agg = std::any_of(gb_aggs.begin(), gb_aggs.end(), [](const Expr& e) {
+      const auto is_distinct = [](detail::Op op) {
+        return op == detail::Op::CountDistinct || op == detail::Op::SumDistinct || op == detail::Op::AvgDistinct;
+      };
       const auto& n = detail::ExprAccess::Get(e);
-      return n.op == detail::Op::CountDistinct || (n.left && n.left->op == detail::Op::CountDistinct);
+      return is_distinct(n.op) || (n.left && is_distinct(n.left->op));
     });
     if (auto below = GroupBelowKeyJoins(st, rel, resolved_group_by, genv)) {
       rel.query = std::move(*below);
@@ -1595,7 +1834,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     // directly to their physical columns in `rel.columns`! This makes post-agg decorrelation (e.g. TPC-H Q11!)
     // and window functions over aggregates completely seamless!
     auto rewrite_post_agg = [&](auto& self, const ExprAst& ast) -> ExprAst {
-      if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists || ast.kind == ExprKind::InSubquery) {
+      if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) {
         return ast;
       }
       for (const auto& gk : genv.keys) {
@@ -1631,6 +1870,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       if (ast.kind == ExprKind::Call && !ast.window) {
         const auto fn = detail::FoldAscii(ast.text);
         if (fn == "count" || fn == "sum" || fn == "avg" || fn == "min" || fn == "max" ||
+            fn == "bool_and" || fn == "bool_or" ||
             fn == "stddev" || fn == "stddev_samp" || fn == "stddev_pop" ||
             fn == "var_samp" || fn == "variance" || fn == "var_pop" ||
             fn == "any_value" || fn == "first") {
@@ -1652,12 +1892,18 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       ExprAst out = ast;
       for (size_t i = 0; i < out.args.size(); ++i) out.args[i] = self(self, out.args[i]);
       if (out.filter) out.filter = std::make_shared<ExprAst>(self(self, *out.filter));
+      if (out.window) {
+        auto win = std::make_shared<WindowAst>(*out.window);
+        for (auto& p : win->partition_by) p = self(self, p);
+        for (auto& o : win->order_by) o.expr = self(self, o.expr);
+        out.window = std::move(win);
+      }
       return out;
     };
 
     // Enforce ungrouped column check in rewritten SELECT & HAVING ASTs:
     auto check_no_ungrouped = [&](auto& self, const ExprAst& ast) -> void {
-      if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists || ast.kind == ExprKind::InSubquery) {
+      if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) {
         return;
       }
       if (ast.kind == ExprKind::Column && ast.physical.empty()) {
@@ -1672,18 +1918,27 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
                           "' must appear in the GROUP BY clause or be used in an aggregate function");
       }
       for (const auto& a : ast.args) self(self, a);
+      if (ast.filter) self(self, *ast.filter);
+      if (ast.window) {
+        for (const auto& p : ast.window->partition_by) self(self, p);
+        for (const auto& o : ast.window->order_by) self(self, o.expr);
+      }
     };
 
     for (auto& it : items) {
       it.expr = rewrite_post_agg(rewrite_post_agg, it.expr);
       check_no_ungrouped(check_no_ungrouped, it.expr);
     }
-    if (sel.having) {
-      ExprAst h_ast = rewrite_post_agg(rewrite_post_agg, *sel.having);
+    if (having_ast) {
+      ExprAst h_ast = rewrite_post_agg(rewrite_post_agg, *having_ast);
       check_no_ungrouped(check_no_ungrouped, h_ast);
       h_ast = DecorrelatePredicate(st, rel, h_ast, true);
       auto hb = CoerceTo(st, BindExpr(st, h_ast, rel.columns, nullptr, nullptr, Type::Boolean), Type::Boolean, h_ast.pos);
       rel.query = rel.query.Filter(std::move(hb.expr));
+    }
+    if (qualify_ast) {
+      *qualify_ast = rewrite_post_agg(rewrite_post_agg, *qualify_ast);
+      check_no_ungrouped(check_no_ungrouped, *qualify_ast);
     }
     // An unqualified ORDER BY name refers to an output alias before an input column,
     // so leave alias references for the output-name match below.
@@ -1698,16 +1953,59 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     }
   }
 
-  // 5. Decorrelate scalar subqueries in SELECT items (and ORDER BY).
+  // 5. Decorrelate scalar and mark subqueries in SELECT items (and ORDER BY).
+  // Materialize window functions used inside IN / ANY / ALL probes before mark lowering binds them,
+  // recording them in `windows` so later clauses reuse the same columns instead of recomputing.
+  std::vector<WindowBinding> windows;
+  size_t materialized_windows = 0;
+  auto materialize_probe_windows = [&](auto& self, ExprAst& ast, bool in_probe) -> void {
+    if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) return;
+    if (ast.kind == ExprKind::InSubquery || ast.kind == ExprKind::QuantifiedSubquery) {
+      if (!ast.args.empty()) self(self, ast.args[0], true);
+      return;
+    }
+    if (in_probe && ast.kind == ExprKind::Call && ast.window) {
+      auto bv = BindExpr(st, ast, rel.columns, nullptr, &windows);
+      if (windows.size() > materialized_windows) {
+        ApplyWindowStages(st, rel, windows, materialized_windows);
+        materialized_windows = windows.size();
+      }
+      std::string phys;
+      if (detail::ExprAccess::Get(bv.expr).op == detail::Op::Column) {
+        phys = detail::ExprAccess::Get(bv.expr).name;
+      } else {
+        phys = st.FreshCol("__pwin");
+        std::vector<Expr> pproj;
+        pproj.reserve(rel.columns.size() + 1);
+        for (const auto& c : rel.columns) pproj.push_back(Col(c.physical));
+        pproj.push_back(std::move(bv.expr).Alias(phys));
+        rel.query = rel.query.Select(std::move(pproj));
+        rel.columns.push_back({"", "", phys, detail::FoldAscii(phys), phys, bv.type, true, true});
+      }
+      if (!phys.empty()) {
+        ExprAst col;
+        col.kind = ExprKind::Column;
+        col.pos = ast.pos;
+        col.text = phys;
+        col.physical = phys;
+        ast = std::move(col);
+      }
+      return;
+    }
+    for (auto& a : ast.args) self(self, a, in_probe);
+  };
   for (auto& it : items) {
+    if (ContainsSubquery(it.expr)) materialize_probe_windows(materialize_probe_windows, it.expr, false);
     it.expr = DecorrelateScalarSubqueries(st, rel, it.expr);
   }
   for (auto& o : eff_order_by) {
-    if (ContainsSubquery(o.expr)) o.expr = DecorrelateScalarSubqueries(st, rel, o.expr);
+    if (ContainsSubquery(o.expr)) {
+      materialize_probe_windows(materialize_probe_windows, o.expr, false);
+      o.expr = DecorrelateScalarSubqueries(st, rel, o.expr);
+    }
   }
 
   // 6. Bind SELECT expressions (collecting any window functions first).
-  std::vector<WindowBinding> windows;
   std::vector<BoundVal> bound_items;
   bound_items.reserve(items.size());
   std::vector<bool> untyped_items;
@@ -1734,7 +2032,56 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     if (bv.is_untyped_null) bv = DefaultUntypedNull(st, std::move(bv), Type::Int32);
     bound_items.push_back(std::move(bv));
   }
-  ApplyWindowStages(st, rel, windows);
+
+  // 6b. Bind QUALIFY predicate (collecting its window functions into the same window list).
+  // When QUALIFY contains a subquery, extract window calls first so windows run on all rows
+  // before any IN/EXISTS semi-join or post-window filter removes rows.
+  std::optional<Expr> qualify_expr;
+  struct QualifyComputed {
+    std::string physical;
+    Expr expr;
+    Type type;
+  };
+  std::vector<QualifyComputed> qualify_computed;
+  if (qualify_ast) {
+    if (!ContainsSubquery(*qualify_ast)) {
+      auto qb = CoerceTo(st, BindExpr(st, *qualify_ast, rel.columns, nullptr, &windows, Type::Boolean),
+                         Type::Boolean, qualify_ast->pos);
+      qualify_expr = std::move(qb.expr);
+    } else {
+      auto extract_qualify_windows = [&](auto& self, const ExprAst& ast) -> ExprAst {
+        if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) return ast;
+        if (ast.kind == ExprKind::InSubquery) {
+          ExprAst out = ast;
+          if (!out.args.empty()) out.args[0] = self(self, out.args[0]);
+          return out;
+        }
+        if (ast.kind == ExprKind::Call && ast.window) {
+          ExprAst wcall = ast;
+          for (auto& a : wcall.args) a = DecorrelateScalarSubqueries(st, rel, a);
+          auto bv = BindExpr(st, wcall, rel.columns, nullptr, &windows);
+          std::string phys;
+          if (detail::ExprAccess::Get(bv.expr).op == detail::Op::Column) {
+            phys = detail::ExprAccess::Get(bv.expr).name;
+          } else {
+            phys = st.FreshCol("__qwin");
+            qualify_computed.push_back({phys, std::move(bv.expr), bv.type});
+          }
+          ExprAst col;
+          col.kind = ExprKind::Column;
+          col.pos = ast.pos;
+          col.text = phys;
+          col.physical = phys;
+          return col;
+        }
+        ExprAst out = ast;
+        for (size_t i = 0; i < out.args.size(); ++i) out.args[i] = self(self, out.args[i]);
+        if (out.filter) out.filter = std::make_shared<ExprAst>(self(self, *out.filter));
+        return out;
+      };
+      *qualify_ast = extract_qualify_windows(extract_qualify_windows, *qualify_ast);
+    }
+  }
 
   // 7. Compute output column display names (deterministic deduplication).
   std::vector<std::string> out_names = UniqueOutputNames(std::move(raw_names));
@@ -1796,15 +2143,34 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       Fail(o.expr.pos, "ORDER BY expressions must appear in SELECT list when DISTINCT is specified");
     }
     // Evaluate extra sort expression before projection, sort, then drop it.
-    std::vector<WindowBinding> ord_wins;
-    auto ob = BindExpr(st, o.expr, rel.columns, nullptr, &ord_wins);
+    // Collect any window functions into the shared window list so they evaluate before QUALIFY.
+    auto ob = BindExpr(st, o.expr, rel.columns, nullptr, &windows);
     if (ob.is_untyped_null) ob = DefaultUntypedNull(st, std::move(ob), Type::Int32);
-    ApplyWindowStages(st, rel, ord_wins);
     std::string sp;
     do { sp = st.FreshCol("__ord"); } while (!proj_names.insert(sp).second);
     proj_exprs.push_back(std::move(ob.expr).Alias(sp));
     sort_keys.push_back({sp, o.descending, o.nulls_first});
     ++extra_sort_cols;
+  }
+
+  ApplyWindowStages(st, rel, windows, materialized_windows);
+  if (!qualify_computed.empty()) {
+    std::vector<Expr> qproj;
+    qproj.reserve(rel.columns.size() + qualify_computed.size());
+    for (const auto& c : rel.columns) qproj.push_back(Col(c.physical));
+    for (auto& qc : qualify_computed) {
+      qproj.push_back(std::move(qc.expr).Alias(qc.physical));
+      rel.columns.push_back({"", "", qc.physical, detail::FoldAscii(qc.physical), qc.physical, qc.type, true, true});
+    }
+    rel.query = rel.query.Select(std::move(qproj));
+  }
+  if (qualify_expr) {
+    rel.query = rel.query.Filter(std::move(*qualify_expr));
+  } else if (qualify_ast) {
+    *qualify_ast = DecorrelatePredicate(st, rel, *qualify_ast, true);
+    auto qb = CoerceTo(st, BindExpr(st, *qualify_ast, rel.columns, nullptr, nullptr, Type::Boolean),
+                       Type::Boolean, qualify_ast->pos);
+    rel.query = rel.query.Filter(std::move(qb.expr));
   }
 
   Query q = rel.query.Select(std::move(proj_exprs));
@@ -2810,7 +3176,7 @@ namespace {
 bool IsStandaloneExpr(const ExprAst& ast) {
   if (ast.kind == ExprKind::Column || ast.kind == ExprKind::Star ||
       ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists ||
-      ast.kind == ExprKind::InSubquery) {
+      ast.kind == ExprKind::InSubquery || ast.kind == ExprKind::QuantifiedSubquery) {
     return false;
   }
   if (ast.kind == ExprKind::Call && (ast.window || ContainsAggregate(ast))) return false;
@@ -2903,6 +3269,11 @@ void CollectUnboundQueryConstraints(PlannerState& st, const QueryAst& q) {
     if (sel->where) CollectUnboundExprConstraints(st, *sel->where, Type::Boolean);
     for (const auto& g : sel->group_by) CollectUnboundExprConstraints(st, g);
     if (sel->having) CollectUnboundExprConstraints(st, *sel->having, Type::Boolean);
+    for (const auto& nw : sel->windows) {
+      for (const auto& p : nw.spec.partition_by) CollectUnboundExprConstraints(st, p);
+      for (const auto& o : nw.spec.order_by) CollectUnboundExprConstraints(st, o.expr);
+    }
+    if (sel->qualify) CollectUnboundExprConstraints(st, *sel->qualify, Type::Boolean);
   } else if (const auto* setop = std::get_if<SetOpAst>(&q.body)) {
     if (setop->left) CollectUnboundQueryConstraints(st, *setop->left);
     if (setop->right) CollectUnboundQueryConstraints(st, *setop->right);

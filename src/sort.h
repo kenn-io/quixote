@@ -14,7 +14,7 @@ struct SortRow { std::size_t batch; uint64_t row; };
 
 Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
                       const Schema& schema, std::span<const Batch> batches,
-                      std::span<const SortRow> rows);
+                      std::span<const SortRow> rows, bool preserve_narrow_decimals = false);
 
 // One context owns both indexes. Every step sorts one small run or emits at
 // most one merge quantum; neither a full sort nor a full merge holds a worker.

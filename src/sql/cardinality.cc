@@ -316,6 +316,7 @@ double EstimateSingleExprSelectivity(
       return std::min(0.5, kDefaultEqSel * static_cast<double>(expr.fields.size()));
     }
     case Op::Like:
+    case Op::LikeExpr:
     case Op::StartsWith:
     case Op::EndsWith:
     case Op::Contains:

@@ -1,5 +1,9 @@
 import gc
+import os
+from pathlib import Path
 import queue
+import subprocess
+import sys
 import threading
 
 import pyarrow as pa
@@ -280,3 +284,13 @@ def test_early_close_drains_python_callback_and_retains_delivered_batch():
     del retained
     gc.collect()
     assert runtime.stats()["held_bytes"] == 0
+
+
+def test_producer_released_under_pending_exception_keeps_the_exception():
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [env.get("PYTHONPATH"), str(Path(support.__file__).parent)]))
+    child = subprocess.run([sys.executable, str(Path(__file__).with_name("pending_exception_child.py"))],
+                           text=True, capture_output=True, timeout=30, env=env)
+    assert child.returncode == 0, child.stdout + child.stderr
+    assert child.stdout.strip() == "INTERRUPT_KEPT_AND_RELEASED"
+    assert "Exception ignored" not in child.stderr and "leaked" not in child.stderr

@@ -289,3 +289,61 @@ def test_peer_pairs_at_every_position_of_several_batches(shift, nulls):
         expected = db.sql("""select rank() over w r, dense_rank() over w d, count(*) over w n
           from t window w as (order by k nulls first) order by id""").to_arrow_table()
     assert actual.to_pydict() == expected.to_pydict()
+
+
+def test_many_partitions_and_multi_batch_partition_stream():
+    import random
+    rng = random.Random(19)
+    # Partition 0 spans 9,000 rows (> 2 window quanta), followed by 2,500 smaller
+    # partitions (15 rows each, 46,500 rows total) exercising batch retirement and
+    # peer/partition table compaction across multi-batch streaming channels.
+    parts = [0] * 9000 + [1 + i // 15 for i in range(2500 * 15)]
+    n = len(parts)
+    ids = list(range(n))
+    orders = [i // 3 for i in range(n)]
+    vals = [None if i % 11 == 0 else rng.randint(-500, 500) for i in range(n)]
+    strs = [None if i % 13 == 0 else f"v{i % 97:03d}" for i in range(n)]
+    t = pa.table({
+        "id": pa.array(ids, pa.int64()),
+        "p": pa.array(parts, pa.int64()),
+        "o": pa.array(orders, pa.int64()),
+        "v": pa.array(vals, pa.int64()),
+        "s": pa.array(strs, pa.string()),
+    })
+    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
+        v = qe.col("v")
+        s = qe.col("s")
+        q = session.from_arrow(t).window(
+            qe.row_number().alias("rn"),
+            qe.rank().alias("rk"),
+            qe.dense_rank().alias("dr"),
+            qe.count_rows().alias("cr"),
+            v.sum().alias("sv"),
+            v.avg().alias("av"),
+            v.count().alias("cv"),
+            v.min().alias("minv"),
+            v.max().alias("maxv"),
+            s.min().alias("mins"),
+            s.max().alias("maxs"),
+            v.lag(5000, default=-999).alias("lagv"),
+            v.lead(5000, default=-888).alias("leadv"),
+            s.lag(2, default="d").alias("lags"),
+            s.lead(2, default="d").alias("leads"),
+            partition_by=["p"],
+            order_by=["o"],
+        ).sort("id").select("rn", "rk", "dr", "cr", "sv", "av", "cv", "minv", "maxv",
+                            "mins", "maxs", "lagv", "leadv", "lags", "leads")
+        actual = pa.table(q.collect())
+    with duckdb.connect(config={"threads": 1}) as db:
+        expected = db.sql("""
+            SELECT row_number() OVER w AS rn, rank() OVER w AS rk, dense_rank() OVER w AS dr,
+                   count(*) OVER w AS cr, sum(v) OVER w AS sv, avg(v) OVER w AS av,
+                   count(v) OVER w AS cv, min(v) OVER w AS minv, max(v) OVER w AS maxv,
+                   min(s) OVER w AS mins, max(s) OVER w AS maxs,
+                   lag(v, 5000, -999) OVER w AS lagv, lead(v, 5000, -888) OVER w AS leadv,
+                   lag(s, 2, 'd') OVER w AS lags, lead(s, 2, 'd') OVER w AS leads
+            FROM t WINDOW w AS (PARTITION BY p ORDER BY o) ORDER BY id
+        """).to_arrow_table()
+    assert actual.column_names == expected.column_names
+    for name in actual.column_names:
+        assert actual[name].equals(expected[name]), f"mismatch on column {name}"

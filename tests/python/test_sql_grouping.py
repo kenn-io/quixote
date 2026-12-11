@@ -1,0 +1,368 @@
+"""SQL grouping forms and aggregates compared against DuckDB."""
+from decimal import Decimal
+import math
+import pyarrow as pa
+import pytest
+import quixote as qe
+from runtime_factory import make_runtime
+
+
+def test_group_by_all_matches_duckdb():
+    import duckdb
+    sales = pa.table({
+        "region": pa.array(["east", "east", "west", None, None], pa.string()),
+        "rep": pa.array(["ann", "ann", "bob", "ann", "ann"], pa.string()),
+        "amt": pa.array([10, 20, 30, 5, None], pa.int64()),
+    })
+    tall = pa.table({"all": pa.array([1, 1, 2], pa.int64()), "v": pa.array([10, 20, 30], pa.int64())})
+    queries = [
+        "SELECT region, rep, count(*) AS n FROM sales GROUP BY ALL ORDER BY 1 NULLS LAST, 2 NULLS LAST",
+        "SELECT upper(region) AS r, sum(amt) AS s FROM sales GROUP BY ALL ORDER BY 1 NULLS LAST",
+        "SELECT 1 AS k, region, sum(amt) AS s FROM sales GROUP BY ALL ORDER BY 2 NULLS LAST",
+        "SELECT region, rep FROM sales GROUP BY ALL ORDER BY 1 NULLS LAST, 2 NULLS LAST",
+        "SELECT count(*) AS n, sum(amt) AS s FROM sales GROUP BY ALL",
+        "SELECT region, sum(amt) + 1 AS s1 FROM sales GROUP BY ALL ORDER BY 1 NULLS LAST",
+        "SELECT region, sum(amt) AS s FROM sales GROUP BY ALL HAVING sum(amt) >= 30 ORDER BY 1 NULLS LAST",
+        "SELECT region, region AS r2, count(*) AS n FROM sales GROUP BY ALL HAVING region IS NOT NULL ORDER BY 1",
+        "SELECT * FROM sales GROUP BY ALL ORDER BY 1 NULLS LAST, 2 NULLS LAST, 3 NULLS LAST",
+        "SELECT *, region AS dup_r FROM sales GROUP BY ALL HAVING region = 'east' ORDER BY 1, 2, 3",
+        "SELECT region, count(*) OVER () AS total_groups FROM sales GROUP BY ALL ORDER BY 1 NULLS LAST",
+        "SELECT region, (SELECT max(amt) FROM sales) AS m, count(*) AS n FROM sales GROUP BY ALL ORDER BY 1 NULLS LAST",
+        "SELECT (SELECT max(amt) FROM sales) AS m, count(*) AS n FROM sales WHERE false GROUP BY ALL",
+        "SELECT region, (SELECT count(*) FROM sales s2 WHERE s2.region = sales.region) AS same_r, count(*) AS n "
+        "FROM sales GROUP BY ALL ORDER BY 1 NULLS LAST",
+        "SELECT DISTINCT region, count(*) AS n FROM sales GROUP BY ALL ORDER BY 1 NULLS LAST",
+        "SELECT a.region, b.rep, count(*) AS n FROM sales a JOIN sales b ON a.region = b.region "
+        "GROUP BY ALL ORDER BY 1 NULLS LAST, 2 NULLS LAST",
+        # Empty input and constant-only lists
+        "SELECT count(*) AS n FROM sales WHERE false GROUP BY ALL",
+        "SELECT region, count(*) AS n FROM sales WHERE false GROUP BY ALL",
+        "SELECT 1 AS k, count(*) AS n FROM sales WHERE false GROUP BY ALL",
+        "SELECT 1 AS k, region, count(*) AS n FROM sales WHERE false GROUP BY ALL",
+        "SELECT NULL AS k, count(*) AS n FROM sales WHERE false GROUP BY ALL",
+        "SELECT 1 + 2 AS c FROM sales GROUP BY ALL",
+        "SELECT 1 + 2 AS c FROM sales WHERE false GROUP BY ALL",
+        "SELECT 1 AS a, 2 AS b FROM sales WHERE false GROUP BY ALL HAVING count(*) = 0",
+        "SELECT 1 AS a, count(*) AS n GROUP BY ALL",
+        # Column literally named "all": unquoted ALL is the keyword, quoted "all" is the column.
+        'SELECT "all", sum(v) AS s FROM tall GROUP BY ALL ORDER BY 1',
+        'SELECT "all", sum(v) AS s FROM tall GROUP BY "all" ORDER BY 1',
+        # Inside a CTE / subquery
+        "WITH g AS (SELECT region, count(*) AS n FROM sales GROUP BY ALL) "
+        "SELECT region, n FROM g ORDER BY 1 NULLS LAST",
+    ]
+    # Exact schema + row equivalence against explicit GROUP BY in Quixote.
+    explicit_pairs = [
+        (
+            "SELECT region, rep, count(*) AS n, sum(amt) AS s FROM sales GROUP BY ALL ORDER BY 1 NULLS LAST, 2 NULLS LAST",
+            "SELECT region, rep, count(*) AS n, sum(amt) AS s FROM sales GROUP BY region, rep ORDER BY 1 NULLS LAST, 2 NULLS LAST",
+        ),
+        (
+            "SELECT upper(region) AS r, sum(amt) AS s FROM sales GROUP BY ALL ORDER BY 1 NULLS LAST",
+            "SELECT upper(region) AS r, sum(amt) AS s FROM sales GROUP BY upper(region) ORDER BY 1 NULLS LAST",
+        ),
+        (
+            "SELECT 1 AS k, count(*) AS n FROM sales WHERE false GROUP BY ALL",
+            "SELECT 1 AS k, count(*) AS n FROM sales WHERE false",
+        ),
+        (
+            "SELECT region, region AS r2, count(*) AS n FROM sales GROUP BY ALL HAVING region IS NOT NULL ORDER BY 1",
+            "SELECT region, region AS r2, count(*) AS n FROM sales GROUP BY region HAVING region IS NOT NULL ORDER BY 1",
+        ),
+        (
+            "SELECT region, region || CAST(count(*) AS VARCHAR) AS s FROM sales GROUP BY ALL ORDER BY 1 NULLS LAST",
+            "SELECT region, region || CAST(count(*) AS VARCHAR) AS s FROM sales GROUP BY region ORDER BY 1 NULLS LAST",
+        ),
+    ]
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        for name, tbl in [("sales", sales), ("tall", tall)]:
+            db.register(name, tbl)
+            session.register(name, tbl)
+        for sql in queries:
+            got = pa.table(session.sql(sql).collect()).to_pylist()
+            want = db.sql(sql).to_arrow_table().to_pylist()
+            assert got == want, sql
+        for all_sql, explicit_sql in explicit_pairs:
+            got = pa.table(session.sql(all_sql).collect())
+            want = pa.table(session.sql(explicit_sql).collect())
+            assert got.schema == want.schema, all_sql
+            assert got.to_pylist() == want.to_pylist(), all_sql
+        # Error cases
+        with pytest.raises(ValueError, match="cannot be combined"):
+            session.sql("SELECT region, rep, count(*) FROM sales GROUP BY ALL, rep").collect()
+        with pytest.raises(ValueError, match="cannot be combined"):
+            session.sql("SELECT region, rep, count(*) FROM sales GROUP BY rep, ALL").collect()
+        with pytest.raises(ValueError, match="cannot be combined"):
+            session.sql('SELECT "all", sum(v) FROM tall GROUP BY "all", ALL').collect()
+        with pytest.raises(ValueError, match="GROUP BY"):
+            session.sql("SELECT region || CAST(count(*) AS VARCHAR) FROM sales GROUP BY ALL").collect()
+        with pytest.raises(ValueError, match="window"):
+            session.sql("SELECT region, row_number() OVER (ORDER BY region) FROM sales GROUP BY ALL").collect()
+        with pytest.raises(ValueError, match="window"):
+            session.sql("SELECT region, sum(amt) OVER () FROM sales GROUP BY ALL").collect()
+        # Correlated subqueries with GROUP BY ALL fail cleanly rather than returning wrong rows.
+        with pytest.raises(NotImplementedError):
+            session.sql(
+                "SELECT region FROM sales o WHERE EXISTS (SELECT rep FROM sales i WHERE i.region = o.region GROUP BY ALL)"
+            ).collect()
+        with pytest.raises(NotImplementedError):
+            session.sql(
+                "SELECT region, (SELECT i.rep FROM sales i WHERE i.region = o.region GROUP BY ALL) FROM sales o"
+            ).collect()
+        with pytest.raises(NotImplementedError):
+            session.sql(
+                "SELECT region FROM sales o WHERE o.rep IN (SELECT i.rep FROM sales i WHERE i.region = o.region GROUP BY ALL)"
+            ).collect()
+
+
+def test_bool_and_bool_or_matches_duckdb():
+    import duckdb
+    table = pa.table({
+        "k": pa.array([1, 1, 2, 2, 3, 3, 4, 4, 5, 5, None, None], pa.int64()),
+        "b": pa.array([True, True, True, False, None, None, False, None, True, None, True, False], pa.bool_()),
+        "x": pa.array([1, 2, 1, 1, 1, 2, 1, 2, 1, 1, 1, 2], pa.int64()),
+        "s": pa.array(["true"] * 12, pa.string()),
+    })
+    non_null = pa.table({
+        "k": pa.array([1, 1, 2], pa.int64()),
+        "b": pa.array([True, True, False], pa.bool_()),
+    }, schema=pa.schema([pa.field("k", pa.int64()), pa.field("b", pa.bool_(), nullable=False)]))
+    ordered = pa.table({
+        "k": pa.array([1, 1, 2, 2], pa.int64()),
+        "x": pa.array([1, 2, 1, 2], pa.int64()),
+        "b": pa.array([True, None, False, True], pa.bool_()),
+    })
+    outer = pa.table({"k": pa.array([1, 3, 99], pa.int64())})
+    queries = [
+        # Scalar reductions: mixed, all true+null, all false+null, all null, empty input
+        "SELECT bool_and(b) AS ba, bool_or(b) AS bo FROM t",
+        "SELECT bool_and(b) AS ba, bool_or(b) AS bo FROM t WHERE k = 1",
+        "SELECT bool_and(b) AS ba, bool_or(b) AS bo FROM t WHERE k = 3",
+        "SELECT bool_and(b) AS ba, bool_or(b) AS bo FROM t WHERE k = 4",
+        "SELECT bool_and(b) AS ba, bool_or(b) AS bo FROM t WHERE k = 5",
+        "SELECT bool_and(b) AS ba, bool_or(b) AS bo FROM t WHERE false",
+        "SELECT bool_and(b) AS ba, bool_or(b) AS bo FROM nn WHERE false",
+        "SELECT bool_and(NULL) AS ba, bool_or(NULL) AS bo",
+        "SELECT bool_and('true') AS ba, bool_or('false') AS bo",
+        # Grouped (includes all-null group k=3, null key, all-true, all-false, mixed)
+        "SELECT k, bool_and(b) AS ba, bool_or(b) AS bo FROM t GROUP BY k ORDER BY k NULLS LAST",
+        "SELECT k, bool_and(b) AS ba, bool_or(b) AS bo FROM t WHERE false GROUP BY k",
+        # Expressions, FILTER, DISTINCT, HAVING, alongside COUNT(DISTINCT)
+        "SELECT k, bool_and(x > 0) AS ba, bool_or(x = 2) AS bo FROM t GROUP BY k ORDER BY k NULLS LAST",
+        "SELECT k, bool_and(b) FILTER (WHERE x = 1) AS ba, bool_or(b) FILTER (WHERE x = 2) AS bo "
+        "FROM t GROUP BY k ORDER BY k NULLS LAST",
+        "SELECT k, bool_and(DISTINCT b) AS ba, bool_or(DISTINCT b) AS bo FROM t GROUP BY k ORDER BY k NULLS LAST",
+        "SELECT k, bool_and(b) AS ba FROM t GROUP BY k HAVING bool_or(b) ORDER BY k NULLS LAST",
+        "SELECT k, count(DISTINCT x) AS nx, bool_and(b) AS ba, bool_or(b) AS bo "
+        "FROM t GROUP BY k ORDER BY k NULLS LAST",
+        # Correlated scalar subquery (including absent outer key k=99, all-null group k=3, and strict comparison)
+        "SELECT o.k, (SELECT bool_and(t.b) FROM t WHERE t.k = o.k) AS ba, "
+        "(SELECT bool_or(t.b) FROM t WHERE t.k = o.k) AS bo FROM o ORDER BY o.k",
+        "SELECT o.k FROM o WHERE true = (SELECT bool_or(t.b) FROM t WHERE t.k = o.k) ORDER BY o.k",
+        # Window form (partitioned, ordered with unique keys, ordered with tied keys, NULL/literal coercion)
+        "SELECT k, x, bool_and(b) OVER (PARTITION BY k) AS ba, bool_or(b) OVER (PARTITION BY k) AS bo "
+        "FROM t ORDER BY k NULLS LAST, x, b NULLS LAST",
+        "SELECT k, b, bool_and(b) OVER (ORDER BY k, x) AS ba, bool_or(b) OVER (ORDER BY k, x) AS bo "
+        "FROM ord ORDER BY k, x",
+        "SELECT k, x, bool_and(b) OVER (ORDER BY k) AS ba, bool_or(b) OVER (ORDER BY k) AS bo "
+        "FROM ord ORDER BY k, x",
+        "SELECT k, bool_and(NULL) OVER () AS ba, bool_or('false') OVER () AS bo, bool_and('true') OVER () AS bt "
+        "FROM ord ORDER BY k, x",
+    ]
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        for name, tbl in [("t", table), ("nn", non_null), ("ord", ordered), ("o", outer)]:
+            db.register(name, tbl)
+            session.register(name, tbl)
+        for sql in queries:
+            got = pa.table(session.sql(sql).collect())
+            want = db.sql(sql).to_arrow_table()
+            assert got.schema.types == want.schema.types, sql
+            assert got.to_pylist() == want.to_pylist(), sql
+        # Non-boolean inputs fail with TypeError; wrong arity fails with ValueError.
+        for bad in [
+            "SELECT bool_and(1)",
+            "SELECT bool_or(1)",
+            "SELECT bool_and(s) FROM t",
+            "SELECT bool_or(s) FROM t",
+            "SELECT bool_and(x) OVER () FROM t",
+            "SELECT bool_or(x) OVER () FROM t",
+        ]:
+            with pytest.raises(TypeError, match="boolean"):
+                session.sql(bad).collect()
+        with pytest.raises(ValueError, match="1 argument"):
+            session.sql("SELECT bool_and(b, b) FROM t").collect()
+
+
+def test_sum_avg_distinct_matches_duckdb():
+    import duckdb
+    table = pa.table({
+        "k": pa.array([1, 1, 1, 1, 2, 2, 3, 3, None, None], pa.int64()),
+        "x": pa.array([10, 10, 20, None, None, None, 5, 5, 3, 3], pa.int64()),
+        "y": pa.array([1, 2, 2, 3, 4, 4, None, 6, 1, 2], pa.int64()),
+        "f": pa.array([-0.0, 0.0, 1.0, 1.0, None, None, float("nan"), float("nan"), 4.0, 4.0], pa.float64()),
+        "d": pa.array(
+            [Decimal("1.25"), Decimal("1.25"), Decimal("2.50"), None, None, None,
+             Decimal("3.00"), Decimal("3.00"), Decimal("0.50"), Decimal("0.50")],
+            pa.decimal128(10, 2),
+        ),
+        "s": pa.array(["a"] * 10, pa.string()),
+        "b": pa.array([True] * 10, pa.bool_()),
+    })
+    outer = pa.table({"k": pa.array([1, 2, 99], pa.int64())})
+    # Values compared against DuckDB (types compared separately below because Quixote SUM(int) is int64).
+    queries = [
+        # unique_tuples path (distinct aggs over one column)
+        "SELECT sum(DISTINCT x) AS sx, avg(DISTINCT x) AS ax, count(DISTINCT x) AS cx FROM t",
+        "SELECT k, sum(DISTINCT x) AS sx, avg(DISTINCT x) AS ax, count(DISTINCT x) AS cx "
+        "FROM t GROUP BY k ORDER BY k NULLS LAST",
+        # Empty input and all-null inputs
+        "SELECT sum(DISTINCT x) AS sx, avg(DISTINCT x) AS ax FROM t WHERE false",
+        "SELECT k, sum(DISTINCT x) AS sx, avg(DISTINCT x) AS ax FROM t WHERE false GROUP BY k",
+        "SELECT sum(DISTINCT x) AS sx, avg(DISTINCT x) AS ax FROM t WHERE k = 2",
+        "SELECT sum(DISTINCT NULL) AS sx, avg(DISTINCT NULL) AS ax",
+        # GroupTwice path (one distinct column beside non-distinct aggs)
+        "SELECT sum(DISTINCT x) AS sx, avg(DISTINCT x) AS ax, sum(y) AS sy, avg(y) AS ay, count(*) AS n FROM t",
+        "SELECT k, sum(DISTINCT x) AS sx, avg(DISTINCT x) AS ax, sum(y) AS sy, avg(y) AS ay, "
+        "min(y) AS mny, max(y) AS mxy, count(*) AS n FROM t GROUP BY k ORDER BY k NULLS LAST",
+        "SELECT sum(DISTINCT x) AS sx, avg(DISTINCT x) AS ax, count(*) AS n FROM t WHERE false",
+        # Same column distinct and non-distinct together
+        "SELECT k, sum(DISTINCT x) AS sdx, sum(x) AS sx, avg(DISTINCT x) AS adx, avg(x) AS ax "
+        "FROM t GROUP BY k ORDER BY k NULLS LAST",
+        # Sorting (MarkDistinct) path: two distinct operands + count(DISTINCT) on one of them + non-distinct agg
+        "SELECT sum(DISTINCT x) AS sx, avg(DISTINCT x) AS ax, count(DISTINCT x) AS cx, "
+        "sum(DISTINCT y) AS sy, avg(DISTINCT y) AS ay, count(DISTINCT y) AS cy, count(*) AS n FROM t",
+        "SELECT k, sum(DISTINCT x) AS sx, avg(DISTINCT x) AS ax, count(DISTINCT x) AS cx, "
+        "sum(DISTINCT y) AS sy, avg(DISTINCT y) AS ay, count(DISTINCT y) AS cy, count(*) AS n "
+        "FROM t GROUP BY k ORDER BY k NULLS LAST",
+        "SELECT k, sum(DISTINCT x) AS sx, sum(DISTINCT y) AS sy FROM t WHERE false GROUP BY k",
+        "SELECT sum(DISTINCT x) AS sx, sum(DISTINCT y) AS sy FROM t WHERE false",
+        # Floats (including -0.0 and +0.0) and Decimals
+        "SELECT k, sum(DISTINCT f) AS sf, avg(DISTINCT f) AS af FROM t GROUP BY k ORDER BY k NULLS LAST",
+        "SELECT k, sum(DISTINCT d) AS sd, avg(DISTINCT d) AS ad, sum(d) AS plain_sd "
+        "FROM t GROUP BY k ORDER BY k NULLS LAST",
+        # Expressions and FILTER (WHERE ...)
+        "SELECT k, sum(DISTINCT x + 1) AS sx, avg(DISTINCT x + 1) AS ax FROM t GROUP BY k ORDER BY k NULLS LAST",
+        "SELECT k, sum(DISTINCT x) FILTER (WHERE y > 1) AS sx, avg(DISTINCT x) FILTER (WHERE y > 1) AS ax "
+        "FROM t GROUP BY k ORDER BY k NULLS LAST",
+        # Correlated scalar subquery (including all-null group k=2 and absent outer key k=99)
+        "SELECT o.k, (SELECT sum(DISTINCT t.x) FROM t WHERE t.k = o.k) AS sx, "
+        "(SELECT avg(DISTINCT t.x) FROM t WHERE t.k = o.k) AS ax FROM o ORDER BY o.k",
+    ]
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        for name, tbl in [("t", table), ("o", outer)]:
+            db.register(name, tbl)
+            session.register(name, tbl)
+        for sql in queries:
+            got = pa.table(session.sql(sql).collect()).to_pylist()
+            want = db.sql(sql).to_arrow_table().to_pylist()
+            assert len(got) == len(want), sql
+            for gr, wr in zip(got, want):
+                assert gr.keys() == wr.keys(), sql
+                for col_name in gr:
+                    gv, wv = gr[col_name], wr[col_name]
+                    if isinstance(gv, float) and isinstance(wv, float) and math.isnan(gv) and math.isnan(wv):
+                        continue
+                    assert gv == wv, (sql, col_name, gv, wv)
+
+        # Verify plan selection: single distinct operand (including shared expressions/FILTER)
+        # uses BindDistinct or GroupTwice without MarkDistinct; two distinct operands use MarkDistinct.
+        assert "mark distinct" not in session.sql(
+            "SELECT k, sum(DISTINCT x), avg(DISTINCT x) FROM t GROUP BY k"
+        ).explain().lower()
+        assert "mark distinct" not in session.sql(
+            "SELECT k, sum(DISTINCT x + 1), avg(DISTINCT x + 1) FROM t GROUP BY k"
+        ).explain().lower()
+        assert "mark distinct" not in session.sql(
+            "SELECT k, sum(DISTINCT x) FILTER (WHERE y > 1), avg(DISTINCT x) FILTER (WHERE y > 1) FROM t GROUP BY k"
+        ).explain().lower()
+        assert "mark distinct" not in session.sql(
+            "SELECT k, sum(DISTINCT x), avg(DISTINCT x), sum(y), count(*) FROM t GROUP BY k"
+        ).explain().lower()
+        assert "mark distinct" in session.sql(
+            "SELECT k, sum(DISTINCT x), avg(DISTINCT y) FROM t GROUP BY k"
+        ).explain().lower()
+
+        # Default column names match DuckDB.
+        unaliased_sql = "SELECT sum(DISTINCT x), avg(DISTINCT x) FROM t"
+        assert pa.table(session.sql(unaliased_sql).collect()).schema.names == db.sql(unaliased_sql).to_arrow_table().schema.names
+
+        # Result types and overflow match plain sum/avg across all numeric types, in both
+        # single-operand and multi-distinct (MarkDistinct sort) plans.
+        typed_cases = [
+            (pa.int8(), [10, 10, 20, None], pa.int64()),
+            (pa.int16(), [100, 100, -50, None], pa.int64()),
+            (pa.int32(), [1000, 1000, 2000, None], pa.int64()),
+            (pa.int64(), [2**63 - 1, 2**63 - 1, 1, None], pa.int64()),
+            (pa.uint8(), [200, 200, 100, None], pa.uint64()),
+            (pa.uint16(), [40000, 40000, 30000, None], pa.uint64()),
+            (pa.uint32(), [2**31, 2**31, 5, None], pa.uint64()),
+            (pa.uint64(), [2**64 - 1, 2**64 - 1, 2, None], pa.uint64()),
+            (pa.float32(), [1.5, 1.5, 2.5, None], pa.float64()),
+            (pa.float64(), [1.5, 1.5, 2.5, None], pa.float64()),
+            (pa.decimal128(10, 2), [Decimal("1.25"), Decimal("1.25"), Decimal("2.50"), None], pa.decimal128(38, 2)),
+            # Wide decimal (>18 digits) forces sorting plan when paired with plain sum.
+            (pa.decimal128(25, 2), [Decimal("12345678901234567890.12"), Decimal("12345678901234567890.12"), Decimal("1.00"), None],
+             pa.decimal128(38, 2)),
+        ]
+        for arrow_type, vals, expected_sum_type in typed_cases:
+            tbl = pa.table({
+                "k": pa.array([1] * len(vals), pa.int64()),
+                "k2": pa.array(list(range(len(vals))), pa.int64()),
+                "v": pa.array(vals, arrow_type),
+            })
+            session.register("typed", tbl)
+            got = pa.table(session.sql("SELECT sum(DISTINCT v) AS sd, avg(DISTINCT v) AS ad FROM typed").collect())
+            # Compare against plain sum/avg over deduplicated values.
+            want = pa.table(session.sql(
+                "SELECT sum(v) AS sd, avg(v) AS ad FROM (SELECT DISTINCT v FROM typed) u"
+            ).collect())
+            assert got.schema.field("sd").type == expected_sum_type, arrow_type
+            assert got.schema.field("ad").type == pa.float64(), arrow_type
+            assert got.schema == want.schema, arrow_type
+            assert got.to_pylist() == want.to_pylist(), arrow_type
+            # Second distinct operand forces the MarkDistinct sort plan for every type.
+            sort_q = session.sql(
+                "SELECT k, sum(DISTINCT v) AS sd, avg(DISTINCT v) AS ad, count(DISTINCT k2) AS c2 "
+                "FROM typed GROUP BY k"
+            )
+            assert "mark distinct" in sort_q.explain().lower(), arrow_type
+            got_sort = pa.table(sort_q.collect())
+            assert got_sort.schema.field("sd").type == expected_sum_type, arrow_type
+            assert got_sort.schema.field("ad").type == pa.float64(), arrow_type
+            assert got_sort.column("sd").to_pylist() == want.column("sd").to_pylist(), arrow_type
+            assert got_sort.column("ad").to_pylist() == want.column("ad").to_pylist(), arrow_type
+
+        # Decimal overflow: duplicates that fit when deduplicated succeed even if plain sum overflows;
+        # distinct sum past 38 digits raises the same overflow error in all three plans.
+        big = Decimal("9" * 37)
+        session.register("dec_fit", pa.table({"v": pa.array([big] * 12 + [Decimal(1)], pa.decimal128(38, 0))}))
+        assert pa.table(session.sql("SELECT sum(DISTINCT v) AS s FROM dec_fit").collect()).to_pydict() == {
+            "s": [big + 1]
+        }
+        with pytest.raises(ValueError, match="overflow"):
+            session.sql("SELECT sum(v) FROM dec_fit").collect()
+        big2 = Decimal("9" * 38)
+        session.register("dec_ovf", pa.table({
+            "k": pa.array([1, 1, 1], pa.int64()),
+            "k2": pa.array([1, 2, 3], pa.int64()),
+            "v": pa.array([big2, big2, Decimal(1)], pa.decimal128(38, 0)),
+        }))
+        for ovf_sql in [
+            "SELECT sum(DISTINCT v) FROM dec_ovf",
+            "SELECT k, sum(DISTINCT v), count(*) FROM dec_ovf GROUP BY k",
+            "SELECT k, sum(DISTINCT v), count(DISTINCT k2) FROM dec_ovf GROUP BY k",
+        ]:
+            with pytest.raises(ValueError, match="overflow"):
+                session.sql(ovf_sql).collect()
+
+        # Error cases
+        for bad in [
+            "SELECT sum(DISTINCT s) FROM t",
+            "SELECT avg(DISTINCT s) FROM t",
+            "SELECT sum(DISTINCT b) FROM t",
+            "SELECT avg(DISTINCT b) FROM t",
+        ]:
+            with pytest.raises(TypeError):
+                session.sql(bad).collect()
+        with pytest.raises(ValueError):
+            session.sql("SELECT sum(DISTINCT x, y) FROM t").collect()

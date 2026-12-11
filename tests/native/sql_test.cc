@@ -501,10 +501,108 @@ void DecorrelationEdgeCaseTests() {
     (void)s.Sql("SELECT (SELECT y FROM clean_sub) AS v").Collect();
   }, ErrorCode::Invalid, "more than one row");
 
-  // 7. Subquery inside OR / CASE rejected cleanly with NotImplemented
+  // 7. EXISTS/IN inside OR/CASE work via mark columns; scalar subqueries inside OR/CASE still throw NotImplemented.
+  auto or_ex = s.Sql(
+      "SELECT id FROM users WHERE id = 3 OR EXISTS (SELECT 1 FROM items WHERE items.uid = users.id) ORDER BY id")
+      .Collect();
+  CHECK(IntValues(or_ex, 0) == (std::vector<std::optional<int64_t>>{1, 2, 3}));
   ExpectThrows([&] {
-    (void)s.Sql("SELECT id FROM users WHERE id = 1 OR EXISTS (SELECT 1 FROM items WHERE items.uid = users.id)");
+    (void)s.Sql("SELECT id FROM users WHERE id = 1 OR (SELECT COUNT(*) FROM items WHERE items.uid = users.id) > 0");
   }, ErrorCode::NotImplemented);
+  // 8. Parameter inference and execution through mark subqueries (IN and correlated residual EXISTS).
+  {
+    auto stmt = sql::ParseStatement(
+        "SELECT id FROM users WHERE id = $1 OR id IN (SELECT y FROM clean_sub WHERE y > $2) ORDER BY id");
+    auto inf = sql::InferParameterTypes(s, stmt);
+    CHECK(inf.size() == 2 && inf[0] == Type::Int64 && inf[1] == Type::Int64);
+    sql::BoundParam p1{.type = Type::Int64, .is_null = false, .int_val = 3};
+    sql::BoundParam p2{.type = Type::Int64, .is_null = false, .int_val = 1};
+    auto res = sql::PlanStatement(s, stmt, {}, {p1, p2}).Collect();
+    CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{2, 3}));
+  }
+  {
+    auto stmt = sql::ParseStatement(
+        "SELECT id FROM users WHERE id = $1 "
+        "OR EXISTS (SELECT 1 FROM items WHERE items.uid = users.id AND items.val > users.id + $2) ORDER BY id");
+    auto inf = sql::InferParameterTypes(s, stmt);
+    CHECK(inf.size() == 2 && inf[0] == Type::Int64 && inf[1] == Type::Int64);
+    sql::BoundParam p1{.type = Type::Int64, .is_null = false, .int_val = 3};
+    sql::BoundParam p2{.type = Type::Int64, .is_null = false, .int_val = 15};
+    auto planned = sql::PlanStatement(s, stmt, {}, {p1, p2});
+    CHECK(planned.Explain().find("window") != std::string::npos);
+    auto res = planned.Collect();
+    CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{1, 3}));
+  }
+  {
+    auto stmt = sql::ParseStatement(
+        "SELECT id FROM users WHERE id = $1 "
+        "OR id NOT IN (SELECT items.val FROM items WHERE items.uid = users.id AND items.val > users.id + $2) ORDER BY id");
+    auto inf = sql::InferParameterTypes(s, stmt);
+    CHECK(inf.size() == 2 && inf[0] == Type::Int64 && inf[1] == Type::Int64);
+    sql::BoundParam p1{.type = Type::Int64, .is_null = false, .int_val = 3};
+    sql::BoundParam p2{.type = Type::Int64, .is_null = false, .int_val = 15};
+    auto planned = sql::PlanStatement(s, stmt, {}, {p1, p2});
+    CHECK(planned.Explain().find("window") != std::string::npos);
+    auto res = planned.Collect();
+    CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{1, 2, 3, std::nullopt}));
+  }
+
+  // 9. Quantified ANY/ALL subqueries with prepared parameters.
+  {
+    auto stmt = sql::ParseStatement(
+        "SELECT id FROM users WHERE id > ALL (SELECT y FROM clean_sub WHERE y > $1) ORDER BY id");
+    auto inf = sql::InferParameterTypes(s, stmt);
+    CHECK(inf.size() == 1 && inf[0] == Type::Int64);
+    sql::BoundParam p1{.type = Type::Int64, .is_null = false, .int_val = 1};
+    auto res1 = sql::PlanStatement(s, stmt, {}, {p1}).Collect();
+    CHECK(IntValues(res1, 0) == (std::vector<std::optional<int64_t>>{3}));
+    // Binding $1 = 2 empties the subquery, so > ALL becomes TRUE for every row including NULL.
+    sql::BoundParam p2{.type = Type::Int64, .is_null = false, .int_val = 2};
+    auto res2 = sql::PlanStatement(s, stmt, {}, {p2}).Collect();
+    CHECK(IntValues(res2, 0) == (std::vector<std::optional<int64_t>>{1, 2, 3, std::nullopt}));
+  }
+  {
+    auto stmt = sql::ParseStatement(
+        "SELECT id FROM users WHERE id < ANY (SELECT items.val FROM items WHERE items.uid = users.id AND items.val > users.id + $1) ORDER BY id");
+    auto inf = sql::InferParameterTypes(s, stmt);
+    CHECK(inf.size() == 1 && inf[0] == Type::Int64);
+    sql::BoundParam p1{.type = Type::Int64, .is_null = false, .int_val = 2};
+    auto res = sql::PlanStatement(s, stmt, {}, {p1}).Collect();
+    CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{1, 2}));
+  }
+  // 10. Tuple IN subquery with prepared parameters.
+  {
+    auto stmt = sql::ParseStatement(
+        "SELECT id FROM users WHERE (id, id * 10) IN (SELECT uid, val FROM items WHERE val >= $1) ORDER BY id");
+    auto inf = sql::InferParameterTypes(s, stmt);
+    CHECK(inf.size() == 1 && inf[0] == Type::Int64);
+    sql::BoundParam p1{.type = Type::Int64, .is_null = false, .int_val = 10};
+    auto res1 = sql::PlanStatement(s, stmt, {}, {p1}).Collect();
+    CHECK(IntValues(res1, 0) == (std::vector<std::optional<int64_t>>{1}));
+    sql::BoundParam p2{.type = Type::Int64, .is_null = false, .int_val = 20};
+    auto res2 = sql::PlanStatement(s, stmt, {}, {p2}).Collect();
+    CHECK(res2.num_rows() == 0);
+  }
+
+  // 9. Correlated tuple NOT IN with prepared parameter in residual (exercises row-id mark path).
+  {
+    auto stmt = sql::ParseStatement(
+        "SELECT g, x FROM c_outer o "
+        "WHERE (o.g, o.x) NOT IN (SELECT i.g, i.y FROM c_inner i WHERE i.g = o.g AND (i.y IS NULL OR i.y >= $1)) "
+        "ORDER BY g, x");
+    auto inf = sql::InferParameterTypes(s, stmt);
+    CHECK(inf.size() == 1 && inf[0] == Type::Int64);
+    sql::BoundParam p1{.type = Type::Int64, .is_null = false, .int_val = 1};
+    auto plan1 = sql::PlanStatement(s, stmt, {}, {p1});
+    CHECK(plan1.Explain().find("window") != std::string::npos);
+    auto res1 = plan1.Collect();
+    CHECK(IntValues(res1, 0) == (std::vector<std::optional<int64_t>>{1, 3}));
+    CHECK(IntValues(res1, 1) == (std::vector<std::optional<int64_t>>{std::nullopt, 9}));
+    sql::BoundParam p2{.type = Type::Int64, .is_null = false, .int_val = 2};
+    auto res2 = sql::PlanStatement(s, stmt, {}, {p2}).Collect();
+    CHECK(IntValues(res2, 0) == (std::vector<std::optional<int64_t>>{1, 3, 3, 3}));
+    CHECK(IntValues(res2, 1) == (std::vector<std::optional<int64_t>>{std::nullopt, 1, 9, std::nullopt}));
+  }
 }
 
 void JoinsPushdownAndCteTests() {
@@ -2864,12 +2962,71 @@ void CurrentDateAndTimestampTests() {
   ExpectThrows([&] { (void)s.Sql("SELECT current_timestamp()"); }, ErrorCode::NotImplemented, "unknown SQL function");
 }
 
+void ExtractAndDateTruncTests() {
+  auto rt = Runtime::Make({2, 1, 16ULL << 20});
+  Session s(rt, 4ULL << 20);
+  s.Execute("CREATE TABLE dt (id INT, d DATE, ts TIMESTAMP)");
+  s.Execute("INSERT INTO dt VALUES "
+            "(1, DATE '2024-01-07', TIMESTAMP '2024-01-07 12:30:45.500000'), "
+            "(2, DATE '2024-12-31', TIMESTAMP '2024-12-31 06:00:00'), "
+            "(3, NULL, NULL)");
+  auto r = s.Sql("SELECT extract(dow FROM d), extract(doy FROM d), extract(week FROM d),"
+                 " extract(quarter FROM d), extract(epoch FROM ts),"
+                 " date_trunc('week', ts), date_trunc('quarter', ts),"
+                 " CAST(extract(epoch FROM ts) * 2 AS BIGINT),"
+                 " extract(day FROM date_trunc('week', ts)),"
+                 " extract(month FROM date_trunc('quarter', ts)) FROM dt ORDER BY id").Collect();
+  CHECK(IntValues(r, 0) == (std::vector<std::optional<int64_t>>{0, 2, std::nullopt}));
+  CHECK(IntValues(r, 1) == (std::vector<std::optional<int64_t>>{7, 366, std::nullopt}));
+  CHECK(IntValues(r, 2) == (std::vector<std::optional<int64_t>>{1, 1, std::nullopt}));
+  CHECK(IntValues(r, 3) == (std::vector<std::optional<int64_t>>{1, 4, std::nullopt}));
+  CHECK(r.schema().fields[4].type == Type::Float64);
+  CHECK(r.schema().fields[5].type == Type::TimestampUs());
+  CHECK(r.schema().fields[6].type == Type::TimestampUs());
+  CHECK(IntValues(r, 7) == (std::vector<std::optional<int64_t>>{3409261291LL, 3471249600LL, std::nullopt}));
+  CHECK(IntValues(r, 8) == (std::vector<std::optional<int64_t>>{1, 30, std::nullopt}));
+  CHECK(IntValues(r, 9) == (std::vector<std::optional<int64_t>>{1, 10, std::nullopt}));
+}
+
+void IntervalsAndDateDiffSqlTests() {
+  auto rt = Runtime::Make({2, 1, 16ULL << 20});
+  Session s(rt, 4ULL << 20);
+  s.Execute("CREATE TABLE dt (id INT, d DATE, ts TIMESTAMP)");
+  s.Execute("INSERT INTO dt VALUES "
+            "(1, DATE '2024-01-31', TIMESTAMP '2024-01-31 12:30:00'), "
+            "(2, DATE '2023-01-31', TIMESTAMP '2023-01-31 23:00:00'), "
+            "(3, NULL, NULL)");
+  auto r = s.Sql("SELECT extract(day FROM d + INTERVAL '1 month'),"
+                 " extract(year FROM d + INTERVAL 1 YEAR),"
+                 " extract(hour FROM ts + INTERVAL 90 MINUTE),"
+                 " extract(day FROM ts + INTERVAL '1 day'),"
+                 " date_diff('month', DATE '2023-01-01', d),"
+                 " date_diff('minute', TIMESTAMP '2024-01-31 12:00:00', ts)"
+                 " FROM dt ORDER BY id").Collect();
+  CHECK(IntValues(r, 0) == (std::vector<std::optional<int64_t>>{29, 28, std::nullopt}));
+  CHECK(IntValues(r, 1) == (std::vector<std::optional<int64_t>>{2025, 2024, std::nullopt}));
+  CHECK(IntValues(r, 2) == (std::vector<std::optional<int64_t>>{14, 0, std::nullopt}));
+  CHECK(IntValues(r, 3) == (std::vector<std::optional<int64_t>>{1, 1, std::nullopt}));
+  CHECK(IntValues(r, 4) == (std::vector<std::optional<int64_t>>{12, 0, std::nullopt}));
+  CHECK(IntValues(r, 5) == (std::vector<std::optional<int64_t>>{30, -524940, std::nullopt}));
+
+  bool threw_not_impl = false;
+  try {
+    (void)s.Sql("SELECT ts - TIMESTAMP '2024-01-01 00:00:00' FROM dt").Collect();
+  } catch (const EngineError& err) {
+    threw_not_impl = err.code() == ErrorCode::NotImplemented;
+  }
+  CHECK(threw_not_impl);
+}
+
 }  // namespace
 
 int main() {
+  IntervalsAndDateDiffSqlTests();
   DeclaredPrimaryKeyTests();
   TemporalCastAndComparisonTests();
   CurrentDateAndTimestampTests();
+  ExtractAndDateTruncTests();
   ParserAndDepthTests();
   ExpressionsAndTypedNullTests();
   DecorrelationEdgeCaseTests();

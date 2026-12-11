@@ -701,6 +701,7 @@ void Bind(nb::module_& module) {
     .def("__rsub__", [](const Expr& self, nb::handle other) { return Expression(other).Subtract(self); }, nb::is_operator())
     .def("__truediv__", [](const Expr& self, nb::handle other) { return self.Divide(Expression(other)); }, nb::is_operator())
     .def("__rtruediv__", [](const Expr& self, nb::handle other) { return Expression(other).Divide(self); }, nb::is_operator())
+    .def("int_divide", [](const Expr& self, nb::handle other) { return self.IntDivide(Expression(other)); }, "other"_a)
     .def("modulo", [](const Expr& self, nb::handle other) { return self.Modulo(Expression(other)); }, "other"_a)
     .def("__mod__", [](const Expr& self, nb::handle other) { return self.Modulo(Expression(other)); }, nb::is_operator())
     .def("__rmod__", [](const Expr& self, nb::handle other) { return Expression(other).Modulo(self); }, nb::is_operator())
@@ -720,15 +721,45 @@ void Bind(nb::module_& module) {
       }
       return self.Round(static_cast<int32_t>(value));
     }, "digits"_a = 0)
+    .def("trunc", [](const Expr& self, nb::handle digits) {
+      if (!PyLong_Check(digits.ptr()) || PyBool_Check(digits.ptr()))
+        throw nb::type_error("trunc digits must be a signed 32-bit integer");
+      const auto value = PyLong_AsLongLong(digits.ptr());
+      if (PyErr_Occurred()) throw nb::python_error();
+      if (value < INT32_MIN || value > INT32_MAX) {
+        PyErr_SetString(PyExc_OverflowError, "trunc digits exceeds int32");
+        throw nb::python_error();
+      }
+      return self.Trunc(static_cast<int32_t>(value));
+    }, "digits"_a = 0)
+    .def("sqrt", &Expr::Sqrt)
+    .def("power", [](const Expr& self, nb::handle exponent) { return self.Power(Expression(exponent)); }, "exponent"_a)
+    .def("ln", &Expr::Ln)
+    .def("log10", &Expr::Log10)
+    .def("log2", &Expr::Log2)
+    .def("exp", &Expr::Exp)
+    .def("sign", &Expr::Sign)
     .def("hour", &Expr::Hour)
     .def("minute", &Expr::Minute)
     .def("second", &Expr::Second)
     .def("date_trunc", &Expr::DateTrunc, "unit"_a)
+    .def("day_of_week", &Expr::DayOfWeek)
+    .def("iso_day_of_week", &Expr::IsoDayOfWeek)
+    .def("day_of_year", &Expr::DayOfYear)
+    .def("week", &Expr::Week)
+    .def("quarter", &Expr::Quarter)
+    .def("epoch", &Expr::Epoch)
     .def("year", &Expr::Year)
     .def("month", &Expr::Month)
     .def("day", &Expr::Day)
     .def("date_add_days", [](const Expr& self, nb::handle days) { return self.DateAddDays(Expression(days)); }, "days"_a)
     .def("date_diff_days", [](const Expr& self, nb::handle start) { return self.DateDiffDays(Expression(start)); }, "start"_a)
+    .def("date_add_interval", [](const Expr& self, std::string unit, nb::handle count) {
+      return self.DateAddInterval(std::move(unit), Expression(count));
+    }, "unit"_a, "count"_a)
+    .def("date_diff", [](const Expr& self, std::string unit, nb::handle start) {
+      return self.DateDiff(std::move(unit), Expression(start));
+    }, "unit"_a, "start"_a)
     .def("struct_field", &Expr::StructField, "name"_a)
     .def("map_keys", &Expr::MapKeys)
     .def("map_values", &Expr::MapValues)
@@ -756,7 +787,12 @@ void Bind(nb::module_& module) {
     .def("starts_with", &Expr::StartsWith, "prefix"_a)
     .def("ends_with", &Expr::EndsWith, "suffix"_a)
     .def("contains", &Expr::Contains, "needle"_a)
-    .def("like", &Expr::Like, "pattern"_a)
+    .def("like", [](const Expr& self, nb::handle pattern, std::string escape) {
+      return self.Like(Expression(pattern), std::move(escape));
+    }, "pattern"_a, "escape"_a = "")
+    .def("ilike", [](const Expr& self, nb::handle pattern, std::string escape) {
+      return self.ILike(Expression(pattern), std::move(escape));
+    }, "pattern"_a, "escape"_a = "")
     .def("substr", &Expr::Substr, "start_1based"_a, "length"_a)
     .def("is_in", [](const Expr& self, nb::sequence items) {
       std::vector<InValue> values;
@@ -793,6 +829,23 @@ void Bind(nb::module_& module) {
     .def("regexp_replace", &Expr::RegexpReplace, "pattern"_a, "replacement"_a,
          nb::kw_only(), "replace_all"_a.noconvert() = false)
     .def("split_part", &Expr::SplitPart, "delimiter"_a, "part_number"_a)
+    .def("left", [](const Expr& self, nb::handle count) { return self.Left(Expression(count)); }, "count"_a)
+    .def("right", [](const Expr& self, nb::handle count) { return self.Right(Expression(count)); }, "count"_a)
+    .def("lpad", [](const Expr& self, nb::handle length, nb::handle pad) {
+      return self.LPad(Expression(length), Expression(pad));
+    }, "length"_a, "pad"_a = " ")
+    .def("rpad", [](const Expr& self, nb::handle length, nb::handle pad) {
+      return self.RPad(Expression(length), Expression(pad));
+    }, "length"_a, "pad"_a = " ")
+    .def("repeat", [](const Expr& self, nb::handle count) { return self.Repeat(Expression(count)); }, "count"_a)
+    .def("reverse", &Expr::Reverse)
+    .def("strpos", [](const Expr& self, nb::handle needle) { return self.Strpos(Expression(needle)); }, "needle"_a)
+    .def("initcap", &Expr::InitCap)
+    .def("ascii", &Expr::Ascii)
+    .def("chr", &Expr::Chr)
+    .def("translate", [](const Expr& self, nb::handle from, nb::handle to) {
+      return self.Translate(Expression(from), Expression(to));
+    }, "from_chars"_a, "to_chars"_a)
     .def("stddev_samp", &Expr::StddevSamp)
     .def("stddev_pop", &Expr::StddevPop)
     .def("var_samp", &Expr::VarSamp)
@@ -835,6 +888,18 @@ void Bind(nb::module_& module) {
     for (auto arg : args) expressions.push_back(Expression(arg));
     return Coalesce(std::move(expressions));
   }, "Return the first non-null value from two or more arguments of identical type.");
+  module.def("greatest", [](nb::args args) {
+    std::vector<Expr> expressions;
+    expressions.reserve(args.size());
+    for (auto arg : args) expressions.push_back(Expression(arg));
+    return Greatest(std::move(expressions));
+  }, "Return the largest non-null value from two or more compatible arguments.");
+  module.def("least", [](nb::args args) {
+    std::vector<Expr> expressions;
+    expressions.reserve(args.size());
+    for (auto arg : args) expressions.push_back(Expression(arg));
+    return Least(std::move(expressions));
+  }, "Return the smallest non-null value from two or more compatible arguments.");
   module.def("struct_", [](nb::kwargs fields) {
     std::vector<std::pair<std::string, Expr>> values;
     for (auto [name, value] : fields) values.emplace_back(nb::cast<std::string>(name), Expression(value));

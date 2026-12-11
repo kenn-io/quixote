@@ -77,15 +77,42 @@ void OrderedRunAhead() {
   CHECK(!window.front_ready());
   // Three rows wait. A context may not take an extra slot once that many do.
   CHECK(window.FreeSlot(1, 4) == 5 && window.FreeSlot(1, 3) == SIZE_MAX);
+  // Empty filtered batches release their slot immediately so scanning can run
+  // ahead, while their ordinal range still settles in order.
   window.Reserve(5, 3, 1);
   window.Publish(5, {});
-  CHECK(window.FreeSlot(1, 8) == SIZE_MAX);  // All of its slots are taken.
+  CHECK(window.FreeSlot(1, 8) == 5);
+  window.Reserve(5, 4, 1);
+  window.Publish(5, FixtureBatch(schema, {{40}}));
+  CHECK(window.FreeSlot(1, 8) == SIZE_MAX);  // All of its slots hold live batches.
   window.Publish(0, FixtureBatch(schema, {{10}}));
   CHECK(values(window.Take()) == (std::vector<Cell>{10}));
   CHECK(window.FreeSlot(0, 0) == 0);  // Its first slot never depends on the rows waiting.
   CHECK(values(window.Take()) == (std::vector<Cell>{20, 21}));
   CHECK(values(window.Take()) == (std::vector<Cell>{30}));
-  CHECK(window.front_ready() && !window.Take() && window.empty() && !window.front_ready());
+  CHECK(values(window.Take()) == (std::vector<Cell>{40}));
+  CHECK(window.empty() && !window.front_ready());
+
+  // Bounded empty-range bookkeeping: once empty_ranges hits its cap while
+  // ordinal 0 is stalled, excess empty results stay in reserved slots and
+  // throttle context 1 without blocking context 0 from draining everything.
+  OrderedBatches bounded(2, 3, &resource, true, 2);
+  bounded.Reserve(0, 0, 1);  // Context 0 stalled on ordinal 0.
+  for (uint64_t ord = 1; ord <= 2; ++ord) {
+    CHECK(bounded.FreeSlot(1, 8) == 1);
+    bounded.Reserve(1, ord, 1);
+    bounded.Publish(1, {});  // Stored in empty_ranges; slot 1 is freed.
+  }
+  // Third empty result exceeds cap=2, so it stays in slot 1 and blocks further run-ahead.
+  CHECK(bounded.FreeSlot(1, 8) == 1);
+  bounded.Reserve(1, 3, 1);
+  bounded.Publish(1, {});
+  CHECK(bounded.FreeSlot(1, 8) == SIZE_MAX);
+  // Context 0 finishes ordinal 0; ordinals 1..2 drain via empty_ranges, then ordinal 3 takes cleanly.
+  bounded.Publish(0, FixtureBatch(schema, {{99}}));
+  CHECK(values(bounded.Take()) == (std::vector<Cell>{99}));
+  CHECK(bounded.front_ready() && !bounded.Take());
+  CHECK(bounded.empty() && !bounded.front_ready());
 
   // Without an order, any finished batch can leave.
   OrderedBatches any(2, 2, &resource, false);

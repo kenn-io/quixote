@@ -24,7 +24,18 @@ struct LikeLiterals {
 };
 bool ContainsString(std::string_view text, std::string_view needle, ByteSearch search);
 bool LikeString(std::string_view text, std::string_view pattern, ByteSearch search);
+bool LikeStringDynamic(std::string_view text, std::string_view pattern, char escape,
+                       bool case_insensitive, ByteSearch search, bool& valid_pattern);
 std::string_view TrimSpaces(std::string_view text, bool left, bool right);
 std::string_view SplitPart(std::string_view text, std::string_view delimiter, int64_t part);
 std::string_view Substring(std::string_view text, int64_t start, int64_t length);
+std::string_view LeftString(std::string_view text, uint64_t count, bool negative);
+std::string_view RightString(std::string_view text, uint64_t count, bool negative);
+void ReverseString(std::string_view text, char* dst);
+size_t CountCharacters(std::string_view text);
+size_t PrefixBytes(std::string_view text, uint64_t chars, size_t* actual_chars = nullptr);
+int64_t StrposString(std::string_view text, std::string_view needle);
+void InitCapString(std::string_view text, char* dst);
+int32_t AsciiCodePoint(std::string_view text);
+size_t EncodeUtf8(uint32_t cp, char out[4]);
 }

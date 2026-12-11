@@ -125,12 +125,17 @@ std::optional<uint64_t> FirstError(const Vector& left, const Vector& right, uint
 std::string FailureMessage(const BoundExpr& expr) {
   if (expr.op == Op::Assert) return expr.text;
   if (expr.op == Op::Modulo) return "invalid modulo: division by zero or operand overflow";
+  if (expr.op == Op::IntDivide) return "invalid integer division: division by zero or operand overflow";
   if (expr.op == Op::Cast) return "cast overflow: a value does not fit " + expr.type.ToString();
   if (expr.op == Op::ParseInteger || expr.op == Op::ParseFloat32 || expr.op == Op::ParseTemporal)
     return "invalid cast: a string cannot be converted to " + expr.type.ToString();
   if (expr.type.id() == TypeId::Decimal128 || (expr.left && expr.left->type.id() == TypeId::Decimal128))
     return "decimal arithmetic overflow";
   if (expr.type.is_nested()) return "nested expression overflow";
+  if (expr.op == Op::LPad || expr.op == Op::RPad)
+    return "insufficient padding or string expression overflow";
+  if (expr.op == Op::LikeExpr) return "LIKE pattern ends with incomplete ESCAPE sequence";
+  if (expr.op == Op::Chr) return "invalid Unicode code point in chr";
   if (expr.type.has_byte_offsets()) return "string expression overflow";
   return "expression overflow";
 }
