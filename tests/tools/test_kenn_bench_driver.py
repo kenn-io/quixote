@@ -1,10 +1,17 @@
 """Tests for the three-phase kenn-bench (`kind = "command"`) TPC-H driver."""
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
+import sys
+import types
 
 import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.tpch import kenn_bench
 
@@ -29,18 +36,86 @@ def test_parse_scale_specs_and_cpu_list() -> None:
         kenn_bench._parse_cpu_list("4-2")
 
 
-def test_corpus_phase_generates_deterministic_parquet_and_goldens(tmp_path: Path) -> None:
+def test_corpus_phase_generates_deterministic_parquet_and_goldens_and_verifies_digests(
+    tmp_path: Path,
+) -> None:
     first = tmp_path / "corpus-1"
     second = tmp_path / "corpus-2"
-    kenn_bench.main(["corpus", "--output", str(first), "--scales", "sf1:0.01", "--threads", "2"])
-    kenn_bench.main(["corpus", "--output", str(second), "--scales", "sf1:0.01", "--threads", "2"])
+    kenn_bench.main(["corpus", "--output", str(first), "--scales", "sf1:0.01"])
+    kenn_bench.main(["corpus", "--output", str(second), "--scales", "sf1:0.01"])
 
-    d1 = json.loads((first / "sf1" / "dataset.json").read_text(encoding="utf-8"))
+    slot_dir = first / "sf1"
+    d1 = json.loads((slot_dir / "dataset.json").read_text(encoding="utf-8"))
     d2 = json.loads((second / "sf1" / "dataset.json").read_text(encoding="utf-8"))
     assert d1["scale"] == "0.01"
     assert set(d1["tables"]) == set(kenn_bench.TPCH_TABLES)
     assert len(d1["queries"]) == 22
     assert d1 == d2
+
+    kenn_bench._verify_scale_corpus(slot_dir, d1)
+
+    # Altering a table file breaks SHA-256 verification before warmup.
+    nation_path = slot_dir / "tables" / "nation.parquet"
+    original_nation = nation_path.read_bytes()
+    nation_path.write_bytes(original_nation + b"tampered")
+    with pytest.raises(ValueError, match="table nation sha256 mismatch"):
+        kenn_bench._verify_scale_corpus(slot_dir, d1)
+    nation_path.write_bytes(original_nation)
+
+    # Altering a golden output file also breaks SHA-256 verification.
+    q01_path = slot_dir / "golden" / "q01.parquet"
+    q01_path.write_bytes(q01_path.read_bytes() + b"tampered")
+    with pytest.raises(ValueError, match="golden Q01 sha256 mismatch"):
+        kenn_bench._verify_scale_corpus(slot_dir, d1)
+
+
+def test_import_staged_quixote_bypasses_editable_finder_and_cached_modules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    staged_python = tmp_path / "staged" / "python"
+    staged_pkg = staged_python / "quixote"
+    staged_pkg.mkdir(parents=True)
+    (staged_pkg / "__init__.py").write_text("MARKER = 'staged'\n", encoding="utf-8")
+    (staged_pkg / "_native.py").write_text("NATIVE_MARKER = 'staged-native'\n", encoding="utf-8")
+
+    host_pkg = tmp_path / "host-editable" / "quixote"
+    host_pkg.mkdir(parents=True)
+    (host_pkg / "__init__.py").write_text("MARKER = 'host'\n", encoding="utf-8")
+    (host_pkg / "_native.py").write_text("NATIVE_MARKER = 'host-native'\n", encoding="utf-8")
+
+    class _EditableFinder:
+        def find_spec(self, fullname, path, target=None):
+            if fullname == "quixote":
+                return importlib.util.spec_from_file_location(
+                    fullname,
+                    host_pkg / "__init__.py",
+                    submodule_search_locations=[str(host_pkg)],
+                )
+            if fullname == "quixote._native":
+                return importlib.util.spec_from_file_location(fullname, host_pkg / "_native.py")
+            return None
+
+    stale = types.ModuleType("quixote")
+    stale.__file__ = str(host_pkg / "__init__.py")
+    saved_quixote_modules = {
+        name: mod
+        for name, mod in sys.modules.items()
+        if name == "quixote" or name.startswith("quixote.")
+    }
+    monkeypatch.setattr(sys, "meta_path", [_EditableFinder(), *sys.meta_path])
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    sys.modules["quixote"] = stale
+    try:
+        loaded = kenn_bench._import_staged_quixote(staged_python)
+        assert loaded.MARKER == "staged"
+        assert Path(loaded.__file__).resolve().is_relative_to(staged_pkg.resolve())
+        assert Path(sys.modules["quixote._native"].__file__).resolve().is_relative_to(
+            staged_pkg.resolve()
+        )
+    finally:
+        for name in [n for n in sys.modules if n == "quixote" or n.startswith("quixote.")]:
+            del sys.modules[name]
+        sys.modules.update(saved_quixote_modules)
 
 
 def test_audited_context_rejects_unverified_scans_and_from_arrow(tmp_path: Path) -> None:

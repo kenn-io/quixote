@@ -15,6 +15,8 @@ from __future__ import annotations
 import argparse
 from decimal import Decimal
 import hashlib
+import importlib
+import importlib.machinery
 import json
 import os
 from pathlib import Path
@@ -133,13 +135,13 @@ def _duckdb_extension_dir(scratch: Path) -> Path:
     return scratch / "extensions"
 
 
-def _duckdb_config(scratch: Path, threads: int, memory_limit: str | None) -> dict[str, str]:
+def _duckdb_config(scratch: Path, memory_limit: str | None) -> dict[str, str]:
     config = {
         "extension_directory": str(_duckdb_extension_dir(scratch)),
         "temp_directory": str(scratch / "spill"),
         "autoload_known_extensions": "false",
         "autoinstall_known_extensions": "false",
-        "threads": str(threads),
+        "threads": "1",
     }
     if memory_limit:
         config["memory_limit"] = memory_limit
@@ -160,7 +162,6 @@ def _generate_scale(
     output_dir: Path,
     scale_text: str,
     *,
-    threads: int,
     memory_limit: str | None,
 ) -> dict:
     import duckdb
@@ -180,14 +181,12 @@ def _generate_scale(
 
     with tempfile.TemporaryDirectory(prefix="tpch-duckdb-", dir=output_dir) as scratch_str:
         scratch = Path(scratch_str)
-        config = _duckdb_config(scratch, threads, memory_limit)
+        # Keep DuckDB strictly single-threaded across dbgen, Parquet table writes,
+        # and golden reference queries so every generated file is byte-deterministic.
+        config = _duckdb_config(scratch, memory_limit)
         with duckdb.connect(":memory:", config=config) as con:
             _load_tpch_extension(con)
             con.execute("CALL dbgen(sf=?)", [float(scale)])
-            # DuckDB's parallel Parquet writer makes row-group boundaries depend
-            # on thread timing, so write tables single-threaded for identical
-            # bytes across generations.
-            con.execute("SET threads = 1")
             for table in TPCH_TABLES:
                 out_file = tables_dir / f"{table}.parquet"
                 con.execute(
@@ -264,7 +263,6 @@ def cmd_corpus(args: argparse.Namespace) -> None:
         _generate_scale(
             slot_dir,
             scale_text,
-            threads=args.threads,
             memory_limit=memory_limit,
         )
         generated_by_scale[scale_text] = slot_dir
@@ -532,6 +530,90 @@ def _execute_query(
     return table, wall_s
 
 
+def _verify_scale_corpus(slot_dir: Path, dataset: dict) -> None:
+    """Verify every TPC-H table and golden Parquet file against dataset.json SHA-256."""
+    tables_meta = dataset.get("tables")
+    if not isinstance(tables_meta, dict):
+        raise ValueError(f"{slot_dir}: dataset.json missing tables metadata")
+    for name in TPCH_TABLES:
+        info = tables_meta.get(name)
+        if not isinstance(info, dict) or not info.get("file") or not info.get("sha256"):
+            raise ValueError(f"{slot_dir}: dataset.json missing file or sha256 for table {name}")
+        expected_path = (slot_dir / "tables" / f"{name}.parquet").resolve()
+        manifest_path = (slot_dir / info["file"]).resolve()
+        if manifest_path != expected_path:
+            raise ValueError(f"{slot_dir}: dataset path mismatch for table {name}")
+        if not manifest_path.is_file():
+            raise ValueError(f"{slot_dir}: missing table file {manifest_path}")
+        actual_sha = _sha256_file(manifest_path)
+        if actual_sha != info["sha256"]:
+            raise ValueError(
+                f"{slot_dir}: table {name} sha256 mismatch: expected {info['sha256']}, got {actual_sha}"
+            )
+
+    queries_meta = dataset.get("queries")
+    if not isinstance(queries_meta, dict):
+        raise ValueError(f"{slot_dir}: dataset.json missing queries metadata")
+    for qid in range(1, 23):
+        key = f"Q{qid:02d}"
+        qinfo = queries_meta.get(key)
+        if not isinstance(qinfo, dict) or not qinfo.get("file") or not qinfo.get("sha256"):
+            raise ValueError(f"{slot_dir}: dataset.json missing file or sha256 for {key}")
+        expected_path = (slot_dir / "golden" / f"q{qid:02d}.parquet").resolve()
+        manifest_path = (slot_dir / qinfo["file"]).resolve()
+        if manifest_path != expected_path:
+            raise ValueError(f"{slot_dir}: dataset path mismatch for {key}")
+        if not manifest_path.is_file():
+            raise ValueError(f"{slot_dir}: missing golden file {manifest_path}")
+        actual_sha = _sha256_file(manifest_path)
+        if actual_sha != qinfo["sha256"]:
+            raise ValueError(
+                f"{slot_dir}: golden {key} sha256 mismatch: expected {qinfo['sha256']}, got {actual_sha}"
+            )
+
+
+def _import_staged_quixote(staged_python: Path):
+    """Import quixote and quixote._native strictly from the Phase B staged directory."""
+    staged_root = staged_python.resolve()
+    staged_pkg = (staged_root / "quixote").resolve()
+    if not staged_pkg.is_dir():
+        raise RuntimeError(f"staged quixote package missing under {staged_root}")
+
+    for mod_name in [name for name in sys.modules if name == "quixote" or name.startswith("quixote.")]:
+        del sys.modules[mod_name]
+
+    staged_str = str(staged_root)
+    sys.path = [staged_str, *[entry for entry in sys.path if entry != staged_str]]
+
+    standard_finders = (
+        importlib.machinery.BuiltinImporter,
+        importlib.machinery.FrozenImporter,
+        importlib.machinery.PathFinder,
+    )
+    saved_meta_path = list(sys.meta_path)
+    isolated_meta_path = [finder for finder in saved_meta_path if finder in standard_finders]
+    if importlib.machinery.PathFinder not in isolated_meta_path:
+        isolated_meta_path.append(importlib.machinery.PathFinder)
+    try:
+        sys.meta_path = isolated_meta_path
+        importlib.invalidate_caches()
+        qe = importlib.import_module("quixote")
+        native = importlib.import_module("quixote._native")
+    finally:
+        sys.meta_path = saved_meta_path
+
+    for label, mod in (("quixote", qe), ("quixote._native", native)):
+        mod_file = getattr(mod, "__file__", None)
+        if not mod_file:
+            raise RuntimeError(f"{label} loaded without __file__; expected path under {staged_pkg}")
+        resolved = Path(mod_file).resolve()
+        if not resolved.is_relative_to(staged_pkg):
+            raise RuntimeError(
+                f"{label} loaded from {resolved}, outside staged package {staged_pkg}"
+            )
+    return qe
+
+
 def cmd_run(args: argparse.Namespace) -> None:
     build_out = (args.build_out or _env_path("KENN_BUILD_OUT")).resolve()
     corpus_dir = (args.corpus_dir or _env_path("KENN_CORPUS_DIR")).resolve()
@@ -549,15 +631,11 @@ def cmd_run(args: argparse.Namespace) -> None:
             cpu_threads = os.cpu_count() or 1
 
     # Import Quixote strictly from the Phase B staged output so Phase C never
-    # loads an ambient host package.
-    staged_python = build_out / "python"
-    if not (staged_python / "quixote").is_dir():
-        raise RuntimeError(f"staged quixote package missing under {staged_python}")
-    sys.path.insert(0, str(staged_python))
+    # loads an ambient or editable-installed host package.
+    qe = _import_staged_quixote(build_out / "python")
 
     import pyarrow as pa
     import pyarrow.parquet as pq
-    import quixote as qe
 
     from benchmarks.tpch.compare import compare_tables
     from benchmarks.tpch.queries import TPCH_QUERIES
@@ -575,6 +653,7 @@ def cmd_run(args: argparse.Namespace) -> None:
     for slot in scales:
         slot_dir = corpus_dir / slot
         dataset = json.loads((slot_dir / "dataset.json").read_text(encoding="utf-8"))
+        _verify_scale_corpus(slot_dir, dataset)
         tables_dir = slot_dir / "tables"
         memory_limit, query_memory_limit = _memory_limits_for(slot, str(dataset["scale"]))
 
@@ -664,7 +743,6 @@ def main(argv: list[str] | None = None) -> None:
     corpus_parser = subparsers.add_parser("corpus", help="Phase A: generate TPC-H corpus")
     corpus_parser.add_argument("--output", type=Path, default=None)
     corpus_parser.add_argument("--scales", default=DEFAULT_CORPUS_SCALES)
-    corpus_parser.add_argument("--threads", type=int, default=4)
     corpus_parser.add_argument("--memory-limit", default="")
     corpus_parser.set_defaults(func=cmd_corpus)
 
