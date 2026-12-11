@@ -165,8 +165,12 @@ def is_complete_report(
         or not report.get("version")
     ):
         return False
-    if expected_settings is not None and report.get("settings") != expected_settings:
-        return False
+    if expected_settings is not None:
+        actual_settings = report.get("settings")
+        if not isinstance(actual_settings, dict):
+            return False
+        if {"warmup": True, **actual_settings} != {"warmup": True, **expected_settings}:
+            return False
     if not allow_failures and summary.get("failed") != 0:
         return False
     digest = hashlib.sha256(raw).hexdigest()
@@ -338,6 +342,7 @@ def main() -> None:
         "memory_limit": args.memory_limit,
         "query_memory_limit": args.query_memory_limit,
         "max_spill_bytes": args.max_spill_bytes,
+        "warmup": True,
     }
 
     for engine in engines:
