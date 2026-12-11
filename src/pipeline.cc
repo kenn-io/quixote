@@ -703,6 +703,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           radix->FlushLocalGroupState(index, groups_[index], 32768);
         }
         lock.lock();
+        // The partials a step queues are a second copy of its groups, with
+        // every string written out again, until a batch drains them. No batch
+        // tests the memory while every context is in these steps, so each
+        // step does. A spill writes the queued partials to disk as they are.
+        if (spillable && RadixMemoryPressure()) {
+          spill_->spilled = true;
+          spill_->phase = GroupSpill::Phase::Flush;
+        }
         if (!--active_ && (eof_ || (spillable && spill_->phase == GroupSpill::Phase::Flush)))
           wake_after_lock = true;
         remaining = 0;

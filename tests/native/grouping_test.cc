@@ -1944,9 +1944,11 @@ void PartitionedWideDecimalAndFloatKeys() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
-// Spillable handoff: 2 contexts, 100,000 distinct string+int keys under a 40 or 52 MiB
-// budget with spill directory configured. Must activate radix grouping and then degrade
-// cleanly to disk spill inside one streaming run, matching the 1-context reference.
+// Spillable handoff: 2 contexts and over 100,000 groups with a spill directory, under 18 MiB
+// for two integer keys or 52 MiB for an integer and a string key. Must activate radix
+// grouping and then degrade cleanly to disk spill inside one streaming run, matching the
+// 1-context reference. This checks the result of each way to write the partitions, not
+// that two contexts wrote at the same moment.
 void PartitionedGroupsHandedToSpill(bool text_aggregate) {
   using namespace quixote::detail;
   const auto spill_dir = MakeTestDirectory("quixote-radix-group-spill");
@@ -1975,14 +1977,15 @@ void PartitionedGroupsHandedToSpill(bool text_aggregate) {
   auto table = Table::FromBatches(schema, std::move(batches));
   auto runtime = MakeTestRuntime({4, 1, 128 << 20, spill_dir});
   Session session(runtime, 96 << 20);
-  // Where every context can write frames at once, the contexts share the
-  // workers and partitions between them. A string aggregate rules that out,
-  // and context zero writes them all.
+  // With fixed-width keys every context may write frames, and the contexts
+  // share the workers and partitions between them. With a string key and a
+  // string aggregate context zero writes them all.
   auto run = [&](size_t contexts, uint64_t limit, bool text_aggregate) {
     auto make_q = [&] {
-      std::vector<Expr> aggregates{Col("v").Sum().Alias("sv"), CountRows().Alias("c")};
-      if (text_aggregate) aggregates.push_back(Col("s").Min().Alias("m"));
-      return session.FromTable(table).GroupBy({Col("k"), Col("s")}, aggregates);
+      if (!text_aggregate)
+        return session.FromTable(table).GroupBy({Col("k"), Col("v")}, {Col("v").Sum().Alias("sv"), CountRows().Alias("c")});
+      return session.FromTable(table).GroupBy(
+          {Col("k"), Col("s")}, {Col("v").Sum().Alias("sv"), CountRows().Alias("c"), Col("s").Min().Alias("m")});
     };
     const auto ref = SortedTextRows(make_q().Collect({.memory_limit = 96 << 20, .max_contexts = 1}));
     std::vector<std::vector<std::string>> spilled;
@@ -1998,12 +2001,12 @@ void PartitionedGroupsHandedToSpill(bool text_aggregate) {
     std::sort(spilled.begin(), spilled.end());
     CHECK(!kPartitionedGrouping || HasSpan(prof, "GroupBy.RadixBuild"));
     CHECK(prof && prof->total_spilled_bytes > 0);
-    CHECK(spilled.size() == kDistinct);
+    CHECK(spilled.size() >= kDistinct);
     CHECK(spilled == ref);
     CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
   };
   if (text_aggregate) run(2, 52 << 20, true);
-  else run(2, 40 << 20, false);
+  else run(2, 18 << 20, false);
   CHECK(std::filesystem::is_empty(spill_dir));
   std::filesystem::remove_all(spill_dir);
 }
