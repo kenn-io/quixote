@@ -290,17 +290,20 @@ for `o_comment`, and from 1,900–2,100 to 8,000–13,200 for the skewed integer
 key. They fell for `l_partkey, l_suppkey`, from 3,600–4,400 to 2,400–3,200.
 
 The pull request's smoke run, 16 pinned cores, measured the whole change
-against main on `5503692`: the 43 ClickBench queries took 43.65 s before and
-38.42 s after (12.0% faster), and the 22 TPC-H queries at SF 100 took 32.35 s
-before and 31.02 s after (4.1% faster). Q18, Q33 and Q34 of ClickBench went
-from 3.62, 3.72 and 4.16 s to 2.09, 2.84 and 3.02 s.
+against main three times, on `dc13d19`, `5503692` and `d219f35`. The 43
+ClickBench queries were 17.5%, 12.0% and 10.5% faster: 42.99 s before and
+38.47 s after in the last run. Q18, Q33 and Q34 went from 3.33, 3.84 and
+3.96 s to 2.15, 2.87 and 2.95 s there. The 22 TPC-H queries at SF 100 did not
+change: the three runs gave 4.1% faster, 4.1% faster and 0.2% slower, and the
+first two came from slow rounds of main (31.3 to 34.3 s a round, against 30.8
+to 32.5 s for this change in all three).
 
 Four ClickBench queries are slower, and that is accepted for this change:
 
 - **Q04, Q15 and Q28**, whose keys repeat often: one integer key in Q04 and
   Q15, and in Q28 a computed string with few groups for its rows. A context's
-  own table absorbs the repeats; the partitions get every row. The smoke run
-  measured 0.49 to 0.69 s, 0.55 to 0.68 s and 4.52 to 4.91 s. On a quiet dual
+  own table absorbs the repeats; the partitions get every row. The smoke runs
+  measured about 0.47 to 0.70 s, 0.55 to 0.68 s and 4.6 to 5.0 s. On a quiet dual
   64-core EPYC 7763 host with 16 pinned cores the same queries were 6% slower,
   9% faster and 4% slower, each at about half the peak memory, so the size of
   the loss depends on the host.
