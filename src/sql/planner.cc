@@ -1970,7 +1970,18 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
         ApplyWindowStages(st, rel, windows, materialized_windows);
         materialized_windows = windows.size();
       }
-      const std::string phys = detail::ExprAccess::Get(bv.expr).name;
+      std::string phys;
+      if (detail::ExprAccess::Get(bv.expr).op == detail::Op::Column) {
+        phys = detail::ExprAccess::Get(bv.expr).name;
+      } else {
+        phys = st.FreshCol("__pwin");
+        std::vector<Expr> pproj;
+        pproj.reserve(rel.columns.size() + 1);
+        for (const auto& c : rel.columns) pproj.push_back(Col(c.physical));
+        pproj.push_back(std::move(bv.expr).Alias(phys));
+        rel.query = rel.query.Select(std::move(pproj));
+        rel.columns.push_back({"", "", phys, detail::FoldAscii(phys), phys, bv.type, true, true});
+      }
       if (!phys.empty()) {
         ExprAst col;
         col.kind = ExprKind::Column;

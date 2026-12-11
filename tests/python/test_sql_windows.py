@@ -512,6 +512,11 @@ def test_percent_rank_cume_dist_ntile_matches_duckdb():
         "SELECT id, cume_dist() OVER (ORDER BY id) AS cd FROM sales QUALIFY cd <= (SELECT 0.5) ORDER BY id",
         "SELECT id FROM sales QUALIFY ntile(3) OVER (ORDER BY id) = (SELECT 2) ORDER BY id",
         "SELECT id, ntile(3) OVER (ORDER BY id) AS nt FROM sales QUALIFY nt IN (SELECT 1 UNION ALL SELECT 3) ORDER BY id",
+        # Left of IN (SELECT ...) in SELECT and ORDER BY (compound lowered window probes).
+        "SELECT id, percent_rank() OVER (ORDER BY id) IN (SELECT 0.0) AS ok FROM five ORDER BY id",
+        "SELECT id, cume_dist() OVER (ORDER BY id) IN (SELECT 1.0) AS ok FROM five ORDER BY id",
+        "SELECT id, ntile(2) OVER (ORDER BY id) IN (SELECT 1) AS ok FROM five ORDER BY id",
+        "SELECT id FROM five ORDER BY ntile(2) OVER (ORDER BY id) IN (SELECT 2) DESC, id",
     ]
 
     with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
