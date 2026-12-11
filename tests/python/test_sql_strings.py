@@ -260,6 +260,114 @@ def test_dynamic_like_bound_parameters():
             assert cur.fetchall() == [(None,)]
 
 
+def test_similar_to_and_regex_operators_match_duckdb():
+    import duckdb
+    table = pa.table({
+        "s": pa.array(["abc", "ABC", "a\nb", "abc\n", "café🎉", "ÄK", "", None, "a", "b"], pa.string()),
+    })
+    empty = pa.table({"s": pa.array([], pa.string())})
+    queries = [
+        "SELECT s ~ 'b' AS a, s !~ 'b' AS b, s ~* 'b' AS c, s !~* 'b' AS d FROM t",
+        "SELECT s ~ '^a.*c$' AS a, s ~* 'ä' AS b, s ~ 'caf.🎉' AS c, s ~ '' AS d FROM t",
+        "SELECT s ~ 'a|b' AS a, s ~* 'a|c' AS b FROM t",
+        "SELECT s SIMILAR TO 'a.*c' AS a, s NOT SIMILAR TO 'a.*c' AS b, NOT s SIMILAR TO 'a.*c' AS c FROM t",
+        "SELECT s SIMILAR TO 'abc' AS trail_nl, s SIMILAR TO 'a|b' AS a, s SIMILAR TO '' AS b, "
+        "s SIMILAR TO 'a%c' AS c, s SIMILAR TO 'a_c' AS d FROM t",
+        "SELECT s SIMILAR TO '(?i)abc' AS a, s SIMILAR TO '(?s)a.*b' AS b, s SIMILAR TO 'a.*b' AS c FROM t",
+        "SELECT s SIMILAR TO '(?m)a' AS a, s SIMILAR TO 'caf.🎉' AS b FROM t",
+        "SELECT s ~ 'a' || 'b' AS a, s SIMILAR TO 'a' || '.*' AS b, (s ~ 'a' || 'b' = FALSE) AS c FROM t",
+        # Precedence: ~ and SIMILAR TO bind tighter than = on either side, and work without spaces.
+        "SELECT TRUE = 'abc' ~ 'b' AS a, 'abc' ~ 'b' = 'abd' ~ 'd' AS b, "
+        "TRUE = 'abc' SIMILAR TO 'a.*c' AS c, 'a'!~*'A' AS d, 'abc'~'b' AS e, 'abc'!~'z' AS f, 'abc'~*'B' AS g",
+        "SELECT s ~ 'b' AS matched, count(*) AS n FROM t GROUP BY s ~ 'b' ORDER BY s ~ 'b' NULLS LAST",
+        "SELECT s SIMILAR TO 'a.*c' AS matched, count(*) AS n FROM t "
+        "GROUP BY s SIMILAR TO 'a.*c' ORDER BY s SIMILAR TO 'a.*c' NULLS LAST",
+        "SELECT s ~ NULL AS a, s !~ NULL AS b, s ~* NULL AS c, s !~* NULL AS d, "
+        "s SIMILAR TO NULL AS e, s NOT SIMILAR TO NULL AS f FROM t",
+        "SELECT NULL ~ 'a' AS a, NULL !~ 'a' AS b, NULL ~* 'a' AS c, NULL SIMILAR TO 'a' AS d",
+        "SELECT s FROM t WHERE s ~ '^[a-z]+$' ORDER BY s",
+        "SELECT s ~ 'a' AS a, s SIMILAR TO 'a.*' AS b FROM e",
+    ]
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        db.register("t", table)
+        session.register("t", table)
+        db.register("e", empty)
+        session.register("e", empty)
+        for sql in queries:
+            got, want = pa.table(session.sql(sql).collect()), db.sql(sql).to_arrow_table()
+            assert got.schema.types == want.schema.types, sql
+            assert got.to_pylist() == want.to_pylist(), sql
+        # `similar` stays unreserved as an identifier in Quixote (DuckDB reserves it).
+        assert rows(session, "SELECT similar FROM (VALUES (1::BIGINT), (2::BIGINT)) v(similar) ORDER BY similar") == [
+            {"similar": 1}, {"similar": 2}]
+        # LargeUtf8 columns work directly with regex match operators and SIMILAR TO.
+        session.register("lt", pa.table({"s": pa.array(["café🎉", "ABC", None], pa.large_string())}))
+        assert rows(session, "SELECT s ~ 'é.' AS a, s ~* 'abc' AS b, s SIMILAR TO 'caf.🎉' AS c FROM lt") == [
+            {"a": True, "b": False, "c": True},
+            {"a": False, "b": True, "c": False},
+            {"a": None, "b": None, "c": None},
+        ]
+        # Unbalanced ')' must not escape the wrapper group in SIMILAR TO or ~*.
+        for bad_regex in [
+            "SELECT 'ab' SIMILAR TO 'a)(b'",
+            "SELECT 'ab' ~* 'a)(b'",
+            "SELECT 'ab' ~ '[unclosed'",
+            "SELECT NULL::VARCHAR ~ '[unclosed'",
+            "SELECT 'ab' ~ '(?=a)'",
+            "SELECT 'ab' ~ '(a)\\1'",
+            "SELECT 'ab' ~ 'a{1001}'",
+        ]:
+            with pytest.raises(ValueError, match="regular expression"):
+                session.sql(bad_regex).collect()
+        for bad_escape in [
+            "SELECT 'a%b' SIMILAR TO 'a!%b' ESCAPE '!'",
+            "SELECT 'a%b' NOT SIMILAR TO 'a!%b' ESCAPE '!'",
+        ]:
+            with pytest.raises(NotImplementedError, match="ESCAPE"):
+                session.sql(bad_escape).collect()
+        for non_const, pat in [
+            ("SELECT s ~ s FROM t", "constant"),
+            ("SELECT s ~* s FROM t", "constant"),
+            ("SELECT s SIMILAR TO s FROM t", "SIMILAR TO pattern"),
+            ("SELECT s NOT SIMILAR TO s FROM t", "NOT SIMILAR TO pattern"),
+        ]:
+            with pytest.raises(NotImplementedError, match=pat):
+                session.sql(non_const).collect()
+        for type_err in [
+            "SELECT 123 ~ '1'",
+            "SELECT '123' ~ 1",
+            "SELECT 123 SIMILAR TO '1'",
+            "SELECT '123' SIMILAR TO 1",
+        ]:
+            with pytest.raises(TypeError):
+                session.sql(type_err).collect()
+
+
+def test_similar_to_and_regex_op_bound_parameters():
+    adbc_dbapi = pytest.importorskip("adbc_driver_manager.dbapi")
+    import quixote.adbc as qadbc
+
+    with adbc_dbapi.connect(driver=str(qadbc.driver_path()), entrypoint="AdbcDriverInit") as conn:
+        with conn.cursor() as cur:
+            schema = cur.adbc_prepare(
+                "SELECT 'café🎉' ~ ? AS a, 'ABC' ~* ? AS b, 'abc' SIMILAR TO ? AS c, "
+                "'abc' !~ ? AS d, 'ABC' !~* ? AS e, 'abc' NOT SIMILAR TO ? AS f")
+            assert [f.type for f in schema] == [pa.string()] * 6
+            cur.execute(
+                "SELECT 'café🎉' ~ ? AS a, 'ABC' ~* ? AS b, 'abc' SIMILAR TO ? AS c, "
+                "'abc' !~ ? AS d, 'ABC' !~* ? AS e, 'abc' NOT SIMILAR TO ? AS f",
+                parameters=("é.", "abc", "a.*c", "z", "abc", "a.*c"))
+            assert cur.fetchall() == [(True, True, True, True, False, False)]
+            cur.execute("SELECT 'abc' ~ ? AS a, 'abc' SIMILAR TO ? AS b", parameters=(None, None))
+            assert cur.fetchall() == [(None, None)]
+            # Null-typed LHS with a LargeUtf8 bound pattern resolves cleanly during inference.
+            batch = pa.RecordBatch.from_arrays(
+                [pa.nulls(1), pa.array(["a"], pa.large_string())], names=["lhs", "pat"])
+            for sql in ("SELECT ? ~ ?", "SELECT ? ~* ?", "SELECT ? SIMILAR TO ?", "SELECT ? NOT SIMILAR TO ?"):
+                cur.execute(sql, parameters=batch)
+                assert cur.fetchall() == [(None,)], sql
+
+
 def test_initcap_ascii_chr_translate_matches_duckdb():
     import duckdb
     table = pa.table({

@@ -180,17 +180,23 @@ std::vector<Token> Tokenize(std::string_view input) {
       tokens.push_back(std::move(tok));
       continue;
     }
-    // Two-character operators
+    // Three- and two-character operators
+    if (i + 2 < input.size() && input.substr(i, 3) == "!~*") {
+      advance(); advance(); advance();
+      tokens.push_back({TokKind::Symbol, "!~*", {}, pos, start, i});
+      continue;
+    }
     if (i + 1 < input.size()) {
       const std::string_view two = input.substr(i, 2);
       if (two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "::" || two == ":=" ||
+          two == "!~" || two == "~*" ||
           (two == "//" && !(i + 2 < input.size() && input[i + 2] == '*'))) {
         advance(); advance();
         tokens.push_back({TokKind::Symbol, std::string(two), {}, pos, start, i});
         continue;
       }
     }
-    if (std::string_view("+-*/%<>=(),.;[]").find(static_cast<char>(c)) != std::string_view::npos) {
+    if (std::string_view("+-*/%<>=~(),.;[]").find(static_cast<char>(c)) != std::string_view::npos) {
       advance();
       tokens.push_back({TokKind::Symbol, std::string(1, static_cast<char>(c)), {}, pos, start, i});
       continue;
@@ -1118,7 +1124,7 @@ class Parser {
   }
 
   ExprAst ParseComparison() {
-    auto left = ParseConcat();
+    auto left = ParsePattern();
     size_t links = 0;
     for (;;) {
       CountChain(links, Peek().pos);
@@ -1153,7 +1159,7 @@ class Parser {
           e.kind = ExprKind::Binary;
           e.pos = p;
           e.text = neg ? "is_not_distinct_from" : "is_distinct_from";
-          e.args = {std::move(left), ParseConcat()};
+          e.args = {std::move(left), ParsePattern()};
           FinalizeExpr(e);
           left = std::move(e);
           continue;
@@ -1167,9 +1173,9 @@ class Parser {
 
       if (MatchKw("between")) {
         const bool sym = MatchKw("symmetric");
-        auto low = ParseConcat();
+        auto low = ParsePattern();
         ExpectKw("and");
-        auto high = ParseConcat();
+        auto high = ParsePattern();
         ExprAst e;
         e.kind = ExprKind::Between;
         e.pos = p;
@@ -1182,7 +1188,7 @@ class Parser {
       }
       if (MatchKw("like") || MatchKw("ilike")) {
         const bool ilike = tokens_[pos_ - 1].folded == "ilike";
-        auto pat = ParseConcat();
+        auto pat = ParsePattern();
         std::string esc;
         if (MatchKw("escape")) {
           if (Peek().kind != TokKind::String) Fail(Peek().pos, "ESCAPE requires a string literal");
@@ -1252,7 +1258,7 @@ class Parser {
           }
           Fail(Peek().pos, "ANY/SOME/ALL requires a subquery", ErrorCode::NotImplemented);
         }
-        auto rhs = ParseConcat();
+        auto rhs = ParsePattern();
         if ((op == "=" || op == "!=") &&
             left.kind == ExprKind::Tuple && rhs.kind == ExprKind::Tuple &&
             left.args.size() == rhs.args.size() && !left.args.empty()) {
@@ -1274,6 +1280,47 @@ class Parser {
         e.pos = p;
         e.text = std::move(op);
         e.args = {std::move(left), std::move(rhs)};
+        FinalizeExpr(e);
+        left = std::move(e);
+        continue;
+      }
+      break;
+    }
+    return left;
+  }
+
+  ExprAst ParsePattern() {
+    auto left = ParseConcat();
+    size_t links = 0;
+    for (;;) {
+      CountChain(links, Peek().pos);
+      const Position p = Peek().pos;
+      const bool negated = AtKw("not") && AtKw("similar", 1) && AtKw("to", 2);
+      if (negated) Advance();
+      if (AtKw("similar") && AtKw("to", 1)) {
+        Advance();
+        Advance();
+        auto pat = ParseConcat();
+        const Position ep = Peek().pos;
+        if (MatchKw("escape")) {
+          Fail(ep, "ESCAPE is not supported with SIMILAR TO", ErrorCode::NotImplemented);
+        }
+        ExprAst e;
+        e.kind = ExprKind::Binary;
+        e.pos = p;
+        e.text = negated ? "not_similar_to" : "similar_to";
+        e.args = {std::move(left), std::move(pat)};
+        FinalizeExpr(e);
+        left = std::move(e);
+        continue;
+      }
+      if (AtSym("~") || AtSym("!~") || AtSym("~*") || AtSym("!~*")) {
+        std::string op = Advance().text;
+        ExprAst e;
+        e.kind = ExprKind::Binary;
+        e.pos = p;
+        e.text = std::move(op);
+        e.args = {std::move(left), ParseConcat()};
         FinalizeExpr(e);
         left = std::move(e);
         continue;

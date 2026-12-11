@@ -235,6 +235,10 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 - `concat(...)` skips nulls; `a || b` returns null when either side is null.
 - `reverse(s)` reverses Unicode code points as in PostgreSQL rather than
   grapheme clusters as in DuckDB.
+- `SIMILAR TO` and `~`, `!~`, `~*`, `!~*` follow DuckDB: `SIMILAR TO` runs a
+  full-string regular expression match (without PostgreSQL's `%`/`_` wildcards
+  or `ESCAPE`), and `~` searches anywhere in the string. All five require a
+  constant pattern and share the [regular expression limits](semantics.md#values-and-reductions).
 
 ### Sorting and windows
 

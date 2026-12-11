@@ -6,6 +6,7 @@
 #include "sql/join_order.h"
 #include "expression.h"
 #include "query.h"
+#include "regex_engine.h"
 #include "quixote/error.h"
 #include <algorithm>
 #include <cmath>
@@ -1706,6 +1707,46 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         auto l = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.pos);
         auto r = CoerceTo(st, BindExpr(st, ast.args[1], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.pos);
         return {l.expr.Concat(r.expr), Type::Utf8, false, nullptr};
+      }
+      if (op == "~" || op == "!~" || op == "~*" || op == "!~*" ||
+          op == "similar_to" || op == "not_similar_to") {
+        const std::string display = op == "similar_to" ? "SIMILAR TO"
+                                  : op == "not_similar_to" ? "NOT SIMILAR TO" : op;
+        auto lhs = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8);
+        if (lhs.is_untyped_null) lhs = CoerceTo(st, std::move(lhs), Type::Utf8, ast.args[0].pos);
+        else RecordParamType(st, lhs, Type::Utf8);
+        if (!lhs.type.is_text()) Fail(ast.args[0].pos, display + " requires a string operand", ErrorCode::Type);
+
+        auto pat = BindExpr(st, ast.args[1], cols, group_env, windows, Type::Utf8);
+        if (pat.is_untyped_null) pat = CoerceTo(st, std::move(pat), Type::Utf8, ast.args[1].pos);
+        else RecordParamType(st, pat, Type::Utf8);
+        if (!pat.type.is_text()) Fail(ast.args[1].pos, display + " requires a string pattern", ErrorCode::Type);
+
+        const auto* pat_node = &detail::ExprAccess::Get(pat.expr);
+        // Bound LargeUtf8 parameters arrive as Cast(Literal, LargeUtf8) during null-type inference.
+        while (pat_node->op == detail::Op::Cast && pat_node->left &&
+               pat_node->type.is_text() && pat_node->left->type.is_text()) {
+          pat_node = pat_node->left.get();
+        }
+        if (pat_node->op == detail::Op::TypedNull) {
+          return {LitNull(Type::Boolean), Type::Boolean, false, nullptr};
+        }
+        if (pat_node->op != detail::Op::Literal) {
+          Fail(ast.args[1].pos, display + " pattern requires a constant string", ErrorCode::NotImplemented);
+        }
+        const bool negated = (op == "!~" || op == "!~*" || op == "not_similar_to");
+        const bool case_insensitive = (op == "~*" || op == "!~*");
+        const bool full_match = (op == "similar_to" || op == "not_similar_to");
+        std::string regex = pat_node->name;
+        if (case_insensitive || full_match) {
+          // Validate the raw pattern first so an unbalanced ')' cannot escape the wrapper group.
+          (void)detail::CompileRegex(regex);
+          if (case_insensitive) regex = "(?i:" + regex + ")";
+          if (full_match) regex = "^(?:" + regex + ")$";
+        }
+        Expr res = lhs.expr.RegexpLike(std::move(regex));
+        if (negated) res = res.Not();
+        return {std::move(res), Type::Boolean, false, nullptr};
       }
       // DATE / TIMESTAMP +/- INTERVAL
       if ((op == "+" || op == "-") &&
