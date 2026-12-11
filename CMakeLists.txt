@@ -726,8 +726,8 @@ if(BUILD_TESTING)
       set_tests_properties(grouping_decimal PROPERTIES LABELS core TIMEOUT 20 PROCESSORS 4)
       add_test(NAME grouping_merge COMMAND grouping_test merge)
       set_tests_properties(grouping_merge PROPERTIES LABELS core TIMEOUT 20 PROCESSORS 4)
-      # One test each, as above: under sanitizers the four together take over a minute.
-      foreach(part partitions partition-keys partition-floats partition-spill)
+      # Registered apart, as above: under sanitizers they take over a minute together.
+      foreach(part partitions partition-limits partition-keys partition-floats partition-spill)
         string(REPLACE "-" "_" part_name ${part})
         add_test(NAME grouping_${part_name} COMMAND grouping_test ${part})
         set_tests_properties(grouping_${part_name} PROPERTIES LABELS core TIMEOUT 20 PROCESSORS 4)

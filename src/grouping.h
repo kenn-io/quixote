@@ -356,6 +356,10 @@ struct GroupContext {
   // under the pipeline's lock; the state itself belongs to its context.
   uint32_t settled = 0;
   uint32_t batches = 0;
+  // Whether the state held its groups as a bitmap after this context's last
+  // batch: one bit and a small count for each, where the ordinary form has a
+  // full entry. Read by other contexts under the pipeline's lock, like `settled`.
+  bool bitmap = false;
 
   void Init(std::pmr::memory_resource* resource, const BoundPlan& plan) {
     state.emplace(resource, plan, &key_storage.emplace(resource));
@@ -365,6 +369,7 @@ struct GroupContext {
     state.reset();
     key_storage.reset();
     batches = 0;
+    bitmap = false;
   }
 };
 }  // namespace quixote::detail

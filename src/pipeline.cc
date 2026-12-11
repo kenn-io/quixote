@@ -1078,6 +1078,16 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         }
       }
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+      if (!groups_.empty() && !radix_ && groups_[index].state)
+        groups_[index].bitmap = groups_[index].state->DistinctWords() != 0;
+      // Partitions start only while no context holds its groups as a bitmap.
+      // Each context writes its groups to the partitions at its next batch,
+      // which takes a full entry for every group: millions of them for a
+      // context that held one bit each, with no test of the memory that needs
+      // and no way to spill first. Such a grouping stays on the path that
+      // merges at end of input, also when that context takes no more batches.
+      // A context in its first batch has not said yet which form it holds, so
+      // it can expand that one batch.
       if (!groups_.empty() && !radix_ &&
           (!spillable || (!spill_->spilled && spill_->phase == GroupSpill::Phase::Input &&
                           std::ranges::none_of(spill_->deferred_bitmaps, [](const auto& b) { return b != nullptr; }))) &&
@@ -1088,9 +1098,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         const size_t threshold = (budget_->state()->limit / groups_.size() < (64ULL << 20))
             ? RadixGroupState::kTightActivateGroups
             : RadixGroupState::kActivateGroups;
-        if (!g.DistinctWords() && !g.compact_sums() &&
-            g.KeyRanges().empty() && g.OrderedKeys().empty() &&
-            ((batches >= 2 && g.size() > threshold) || g.size() > threshold * 2)) {
+        if (!g.compact_sums() && g.KeyRanges().empty() && g.OrderedKeys().empty() &&
+            ((batches >= 2 && g.size() > threshold) || g.size() > threshold * 2) &&
+            std::ranges::none_of(groups_, [](const GroupContext& context) { return context.bitmap; })) {
           uint64_t headroom = 0;
           {
             const auto& bstate = *budget_->state();

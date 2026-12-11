@@ -81,7 +81,6 @@ class RadixGroupState {
   static constexpr size_t kHotCacheSlots = 2048;
   static constexpr size_t kDrainThresholdRows = 4096;
   static constexpr size_t kMaxQueuedRows = 65536;
-  static constexpr size_t kPartialRows = 16384;
   static constexpr size_t kChunkTextBytes = 64 << 10;
   static constexpr size_t kMaxRecycledChunks = 32;
   static constexpr size_t kMaxRecycledHotChunks = 8;
@@ -252,13 +251,10 @@ class RadixGroupState {
     std::pmr::vector<uint32_t> own_rows;
     size_t drain_rows = 0;
     bool owns_parts = false;
-    // Where FlushLocalGroupState goes on: the groups in partition order, each
-    // partition's end among them, and the next group to encode.
-    std::pmr::vector<uint32_t> flush_ids;
-    std::pmr::vector<uint8_t> flush_parts;
-    std::pmr::vector<size_t> flush_ends;
+    // Where FlushLocalGroupState goes on, and the groups of its current
+    // range for each partition.
+    GroupState::Buckets flush_buckets;
     size_t flush_pos = 0;
-    size_t flush_part = 0;
     size_t final_claim = SIZE_MAX;
     size_t batches_seen = 0;
     size_t next_hot_probe = 0;
@@ -270,7 +266,7 @@ class RadixGroupState {
     explicit WorkerState(std::pmr::memory_resource* r)
         : staging(r), hot_staging(r), hot(r), tile_rows(r), tile_h64(r),
           tile_part(r), tile_strs(r), tile_text_copy(r), own_part(r), own_rows(r),
-          flush_ids(r), flush_parts(r), flush_ends(r) {}
+          flush_buckets(r) {}
   };
 
   struct alignas(64) Partition {

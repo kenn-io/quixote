@@ -202,45 +202,37 @@ bool RadixGroupState::FlushLocalGroupState(size_t worker, GroupContext& local_ct
     return true;
   }
   auto& state = *local_ctx.state;
-  const size_t n = state.size();
-  if (w.flush_ends.empty()) {
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  if (w.flush_pos == 0) {
     state.MaterializeDistinct();
     state.ExpandOrderedSums();
+  }
 #endif
-    // Order the groups by partition, so that a later call can go on from a position.
-    w.flush_ends.assign(num_partitions_ + 1, 0);
-    w.flush_parts.resize(n);
-    for (size_t id = 0; id < n; ++id) {
-      const auto p = static_cast<uint8_t>(state.RadixKeyHash(id) >> part_shift_);
-      w.flush_parts[id] = p;
-      ++w.flush_ends[p + 1];
-    }
-    for (size_t p = 0; p < num_partitions_; ++p) w.flush_ends[p + 1] += w.flush_ends[p];
-    w.flush_ids.resize(n);
-    std::pmr::vector<size_t> next(w.flush_ends.begin(), w.flush_ends.end() - 1, table_resource_);
-    for (size_t id = 0; id < n; ++id) w.flush_ids[next[w.flush_parts[id]]++] = static_cast<uint32_t>(id);
-    std::pmr::vector<uint8_t>(table_resource_).swap(w.flush_parts);
-    w.flush_pos = 0;
-    w.flush_part = 0;
+  // Hash and encode one range of the groups a call, so that the hashing is
+  // within the call's limit as well as the encoding.
+  const size_t n = state.size();
+  const size_t end = n - w.flush_pos > max_rows ? w.flush_pos + max_rows : n;
+  if (w.flush_buckets.empty()) w.flush_buckets.resize(num_partitions_);
+  for (size_t id = w.flush_pos; id < end; ++id) {
+    w.flush_buckets[state.RadixKeyHash(id) >> part_shift_].push_back(static_cast<uint32_t>(id));
   }
   const auto& frame_schema = GroupState::SpillSchema(plan_);
-  for (size_t done = 0; w.flush_pos < n && done < max_rows;) {
-    while (w.flush_pos == w.flush_ends[w.flush_part + 1]) ++w.flush_part;
-    const size_t take = std::min({kPartialRows, max_rows - done, w.flush_ends[w.flush_part + 1] - w.flush_pos});
-    auto batch = state.EncodeSelectedPartials(budget_, frame_schema, std::span(w.flush_ids).subspan(w.flush_pos, take));
-    auto& part = partitions_[w.flush_part];
+  for (size_t p = 0; p < num_partitions_; ++p) {
+    auto& ids = w.flush_buckets[p];
+    if (ids.empty()) continue;
+    auto batch = state.EncodeSelectedPartials(budget_, frame_schema, ids);
+    auto& part = partitions_[p];
     {
       std::lock_guard lock(part.mu);
       part.partial_batches.push_back(std::move(batch));
-      part.queued_rows.fetch_add(take, std::memory_order_relaxed);
+      part.queued_rows.fetch_add(ids.size(), std::memory_order_relaxed);
     }
-    w.flush_pos += take;
-    done += take;
+    ids.clear();
   }
-  if (w.flush_pos < n) return false;
-  std::pmr::vector<uint32_t>(table_resource_).swap(w.flush_ids);
-  std::pmr::vector<size_t>(table_resource_).swap(w.flush_ends);
+  w.flush_pos = end;
+  if (end < n) return false;
+  w.flush_pos = 0;
+  GroupState::Buckets(table_resource_).swap(w.flush_buckets);
   local_ctx.Reset();
   return true;
 }

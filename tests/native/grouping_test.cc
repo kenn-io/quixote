@@ -1957,6 +1957,9 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string_view(argv[1]) == "partitions") {
       PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext();
       CachedKeysAlsoLeaveAQueueThatDoesNotDrain();
+      return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "partition-limits") {
       PartitionLeftHalfGroupedIsNotUsedAgain();
       PartitionedGroupingReportsTheMemoryLimit();
       return 0;

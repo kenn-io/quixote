@@ -220,7 +220,9 @@ partitions in chunks. One context at a time groups a partition's queued chunks
 into that partition's table, which uses the Acero SwissTable lookup
 ([group lookup](design/group-index.md)). Each group is stored once, and the
 partitions are the result, so no merge follows. Groupings on a dense integer
-key, an ordered key or a key range stay on their existing paths.
+key, an ordered key or a key range stay on their existing paths. So does a
+grouping while any context holds its groups as a bitmap, since to write those
+to partitions takes a full entry for each bit.
 
 A partition can receive rows faster than one context groups them, which a key
 that most rows share does. A context that finds such a queue past its limit,
