@@ -240,9 +240,9 @@ def test_dynamic_like_ilike_matches_duckdb():
         with pytest.raises(ValueError, match="ESCAPE"):
             session.sql("SELECT s NOT ILIKE p ESCAPE '!' FROM bad_pat").collect()
         with pytest.raises(ValueError, match="ESCAPE"):
-            session.sql("SELECT s LIKE p ESCAPE '!!' FROM bad_pat").collect()
+            session.sql("SELECT note LIKE pat ESCAPE '!!' FROM t").collect()
         with pytest.raises(ValueError, match="ESCAPE"):
-            session.sql("SELECT s LIKE p ESCAPE 'é' FROM bad_pat").collect()
+            session.sql("SELECT note LIKE pat ESCAPE 'é' FROM t").collect()
 
 
 def test_dynamic_like_bound_parameters():
