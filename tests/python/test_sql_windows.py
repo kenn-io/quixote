@@ -266,6 +266,15 @@ def test_qualify_matches_duckdb():
             ("SELECT id, (SELECT i.id FROM sales i WHERE i.region = o.region QUALIFY row_number() OVER (ORDER BY i.id) = 1) "
              "FROM sales o",
              NotImplementedError, "QUALIFY"),
+            ("SELECT o.id FROM sales o WHERE (o.id, o.id) IN ("
+             "SELECT i.id, i.id FROM sales i WHERE i.id = o.id QUALIFY row_number() OVER (ORDER BY i.id) > 1)",
+             NotImplementedError, "QUALIFY"),
+            ("SELECT o.id FROM sales o WHERE (o.id, o.id) NOT IN ("
+             "SELECT i.id, i.id FROM sales i WHERE i.id = o.id QUALIFY row_number() OVER (ORDER BY i.id) > 1)",
+             NotImplementedError, "QUALIFY"),
+            ("SELECT o.id FROM sales o WHERE o.id > ANY ("
+             "SELECT i.id - 1 FROM sales i WHERE i.id = o.id QUALIFY row_number() OVER (ORDER BY i.id) > 1)",
+             NotImplementedError, "QUALIFY"),
             # Subqueries inside a window function or its specification are rejected with QUALIFY.
             ("SELECT id, lag(id + (SELECT 0)) OVER () AS p, row_number() OVER (ORDER BY id DESC) AS d "
              "FROM (VALUES (1), (2)) t(id) QUALIFY p IS NULL",
