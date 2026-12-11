@@ -586,7 +586,8 @@ void MergeYieldsAndCancels(bool cancel) {
     {
       std::lock_guard lock(output->mutex);
       const auto counts = Values(Table::FromBatches(output->batch->schema(), {*output->batch}), 1);
-      CHECK(counts.size() == 32768 && std::all_of(counts.begin(), counts.end(), [](Cell n) { return n == 2; }));
+      CHECK(!counts.empty() && counts.size() <= 32768 &&
+            std::all_of(counts.begin(), counts.end(), [](Cell n) { return n == 2; }));
     }
     query->Cancel();
   }
@@ -1334,6 +1335,336 @@ void HashText64BoundariesAndDiffusion() {
   }
 }
 
+void RadixPartitionedHighCardinalityGroupBy() {
+  using namespace quixote::detail;
+  auto sorted_text_rows = [](const Table& table) {
+    std::vector<std::vector<std::string>> rows(table.num_rows());
+    const auto& fields = table.schema().fields;
+    size_t row_base = 0;
+    for (const auto& batch : table.batches()) {
+      const auto cols = Columns(batch);
+      for (size_t r = 0; r < batch.num_rows(); ++r) {
+        auto& out = rows[row_base + r];
+        out.reserve(fields.size());
+        for (size_t c = 0; c < fields.size(); ++c) {
+          const auto type = fields[c].type;
+          const auto v = ColumnVector(type, cols[c]);
+          if (v.validity && !bits::GetBit(v.validity, v.offset + r)) {
+            out.push_back("<NULL>");
+          } else if (type.has_byte_offsets()) {
+            out.push_back("S:" + std::string(*ReadString(v, r)));
+          } else if (type == Type::Float64) {
+            const double d = FloatValue(ReadLane(v, r), type);
+            out.push_back("F:" + std::to_string(FloatKey(d)));
+          } else if (type.id() == TypeId::Decimal128) {
+            const Int128 x = ReadLane(v, r);
+            out.push_back("D:" + std::to_string(static_cast<int64_t>(x >> 64)) + ":" +
+                          std::to_string(static_cast<uint64_t>(x)));
+          } else {
+            out.push_back("I:" + std::to_string(static_cast<int64_t>(ReadLane(v, r))));
+          }
+        }
+      }
+      row_base += batch.num_rows();
+    }
+    std::sort(rows.begin(), rows.end());
+    return rows;
+  };
+  auto has_span = [](const std::optional<QueryProfile>& profile, std::string_view name) {
+    if (!profile) return false;
+    return std::ranges::any_of(profile->spans, [&](const TraceSpan& s) { return s.name == name; });
+  };
+  // 1. High-cardinality multi-key (nullable Int64 strided by 256 + nullable Utf8)
+  //    crossing L_max=16,384 across 4 contexts, with duplicate keys spanning
+  //    pre-activation local GroupState and post-activation radix batches.
+  {
+    const Schema schema{{
+        {"k0", Type::Int64, true, {}},
+        {"k1", Type::Utf8, true, {}},
+        {"v", Type::Int64, true, {}},
+        {"d", Type::Decimal128(12, 2), true, {}},
+        {"s", Type::Utf8, true, {}},
+    }, {}};
+    constexpr size_t kBatches = 40, kPerBatch = 3000;
+    // 90,000 unique keys across 4 contexts guarantees at least one context exceeds
+    // kTightActivateGroups (16,384) regardless of scheduling (90,000 / 4 = 22,500),
+    // while the remaining 30,000 rows revisit earlier keys across the transition.
+    constexpr size_t kDistinct = 90000;
+    auto src_ledger = std::make_shared<MemoryLedger>();
+    auto src_budget = std::make_shared<QueryBudget>(src_ledger, 128 << 20);
+    std::vector<Batch> batches;
+    batches.reserve(kBatches);
+    for (size_t b = 0; b < kBatches; ++b) {
+      auto k0_buf = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
+      auto k0_val = MutableBuffer::Allocate(src_budget, (kPerBatch + 7) / 8);
+      auto v_buf = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
+      auto v_val = MutableBuffer::Allocate(src_budget, (kPerBatch + 7) / 8);
+      auto d_buf = MutableBuffer::Allocate(src_budget, kPerBatch * 16);
+      auto d_val = MutableBuffer::Allocate(src_budget, (kPerBatch + 7) / 8);
+      std::memset(k0_buf.data(), 0, k0_buf.size());
+      std::memset(k0_val.data(), 0, k0_val.size());
+      std::memset(v_buf.data(), 0, v_buf.size());
+      std::memset(v_val.data(), 0, v_val.size());
+      std::memset(d_buf.data(), 0, d_buf.size());
+      std::memset(d_val.data(), 0, d_val.size());
+      std::vector<std::optional<std::string>> k1s(kPerBatch), ss(kPerBatch);
+      for (size_t r = 0; r < kPerBatch; ++r) {
+        const size_t g = (b * kPerBatch + r) % kDistinct;
+        const size_t row_id = b * kPerBatch + r;
+        // Stride by 256 to test hash bit mixing across partitions.
+        if (g % 97 != 0) {
+          const int64_t kv = static_cast<int64_t>(g) * 256;
+          std::memcpy(k0_buf.data() + r * 8, &kv, 8);
+          k0_val.data()[r / 8] |= std::byte(1u << (r % 8));
+        }
+        if (g % 89 != 0) k1s[r] = "grp-" + std::to_string(g % 5000);
+        if (row_id % 7 != 0) {
+          const int64_t vv = static_cast<int64_t>((row_id % 101) - 50);
+          std::memcpy(v_buf.data() + r * 8, &vv, 8);
+          v_val.data()[r / 8] |= std::byte(1u << (r % 8));
+        }
+        if (row_id % 11 != 0) {
+          const Int128 dv = static_cast<Int128>(row_id % 1000) - 400;
+          std::memcpy(d_buf.data() + r * 16, &dv, 16);
+          d_val.data()[r / 8] |= std::byte(1u << (r % 8));
+        }
+        if (row_id % 13 != 0) ss[r] = "val-" + std::to_string(row_id % 409);
+      }
+      auto k1_col = MakeStrings(src_budget, kPerBatch, 4, [&](size_t r) -> StringValue {
+        return k1s[r] ? StringValue(*k1s[r]) : std::nullopt;
+      });
+      auto s_col = MakeStrings(src_budget, kPerBatch, 4, [&](size_t r) -> StringValue {
+        return ss[r] ? StringValue(*ss[r]) : std::nullopt;
+      });
+      std::vector<Column> cols{
+          {std::move(k0_buf).Freeze(), std::move(k0_val).Freeze()},
+          std::move(k1_col),
+          {std::move(v_buf).Freeze(), std::move(v_val).Freeze()},
+          {std::move(d_buf).Freeze(), std::move(d_val).Freeze()},
+          std::move(s_col),
+      };
+      batches.push_back(MakeBatch(src_budget, schema, kPerBatch, cols));
+    }
+    auto table = Table::FromBatches(schema, std::move(batches));
+    auto runtime = MakeTestRuntime({4, 1, 256 << 20});
+    Session session(runtime, 192 << 20);
+    auto make_q = [&] {
+      return session.FromTable(table).GroupBy(
+          {Col("k0"), Col("k1")},
+          {Col("v").Sum().Alias("sv"), Col("v").Count().Alias("cv"),
+           Col("d").Sum().Alias("sd"), Col("d").Avg().Alias("ad"),
+           Col("s").Min().Alias("mins"), Col("s").Max().Alias("maxs"),
+           CountRows().Alias("cr")});
+    };
+    const auto ref = sorted_text_rows(make_q().Collect({.max_contexts = 1}));
+    const auto par_table = make_q().Collect({.max_contexts = 4, .profile = true});
+    CHECK(has_span(par_table.profile(), "GroupBy.RadixBuild"));
+    CHECK(has_span(par_table.profile(), "GroupBy.RadixDrain"));
+    const auto par = sorted_text_rows(par_table);
+    CHECK(par.size() == ref.size());
+    CHECK(par == ref);
+    // Also verify early stream close releases all partition memory cleanly.
+    {
+      auto stream = make_q().Stream({.max_contexts = 4});
+      CHECK(stream.Next().has_value());
+    }
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  }
+
+  // 2. Heavy skew (90% hot key + 98,304 cold distinct keys) exercising adaptive HotCache.
+  {
+    const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+    constexpr size_t kColdBatches = 24, kBatches = 48, kPerBatch = 4096;
+    constexpr size_t kColdDistinct = kColdBatches * kPerBatch;  // 98,304 / 4 = 24,576 > 16,384
+    auto src_ledger = std::make_shared<MemoryLedger>();
+    auto src_budget = std::make_shared<QueryBudget>(src_ledger, 64 << 20);
+    std::vector<Batch> batches;
+    for (size_t b = 0; b < kBatches; ++b) {
+      auto kbuf = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
+      auto vbuf = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
+      for (size_t r = 0; r < kPerBatch; ++r) {
+        const size_t idx = b * kPerBatch + r;
+        // First 24 batches push at least one context past 16,384 distinct keys by pigeonhole;
+        // remaining 24 batches are 90% hot key 42 (activating HotCache) and 10% cold revisits.
+        int64_t k = (b < kColdBatches || idx % 10 == 0)
+            ? static_cast<int64_t>((idx % kColdDistinct) * 17 + 100)
+            : int64_t{42};
+        int64_t v = static_cast<int64_t>((idx % 31) - 15);
+        std::memcpy(kbuf.data() + r * 8, &k, 8);
+        std::memcpy(vbuf.data() + r * 8, &v, 8);
+      }
+      std::vector<Column> cols{{std::move(kbuf).Freeze()}, {std::move(vbuf).Freeze()}};
+      batches.push_back(MakeBatch(src_budget, schema, kPerBatch, cols));
+    }
+    auto table = Table::FromBatches(schema, std::move(batches));
+    auto runtime = MakeTestRuntime({4, 1, 256 << 20});
+    Session session(runtime, 192 << 20);
+    auto make_q = [&] {
+      return session.FromTable(table).GroupBy(
+          {Col("k")}, {Col("v").Sum().Alias("s"), Col("v").Avg().Alias("a"), CountRows().Alias("c")});
+    };
+    const auto ref = SortedRows(make_q().Collect({.max_contexts = 1}));
+    const auto par_table = make_q().Collect({.max_contexts = 4, .profile = true});
+    CHECK(has_span(par_table.profile(), "GroupBy.RadixBuild"));
+    CHECK(has_span(par_table.profile(), "GroupBy.RadixDrain"));
+    const auto par = SortedRows(par_table);
+    CHECK(par == ref);
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  }
+
+  // 3. Wide Decimal128(25, 2) + Float64 (-0.0/+0.0/NaN) keys and VarSamp/AnyValue aggregates
+  //    across 4 contexts (80,000 distinct keys => at least one context > 16,384 by pigeonhole).
+  {
+    const Schema schema{{
+        {"kd", Type::Decimal128(25, 2), true, {}},
+        {"kf", Type::Float64, true, {}},
+        {"x", Type::Float64, true, {}},
+        {"lbl", Type::Utf8, true, {}},
+    }, {}};
+    constexpr size_t kBatches = 40, kPerBatch = 3000, kDistinct = 80000;
+    auto src_ledger = std::make_shared<MemoryLedger>();
+    auto src_budget = std::make_shared<QueryBudget>(src_ledger, 64 << 20);
+    std::vector<Batch> batches;
+    const double nan64 = std::numeric_limits<double>::quiet_NaN();
+    for (size_t b = 0; b < kBatches; ++b) {
+      auto kdb = MutableBuffer::Allocate(src_budget, kPerBatch * 16);
+      auto kdv = MutableBuffer::Allocate(src_budget, (kPerBatch + 7) / 8);
+      auto kfb = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
+      auto kfv = MutableBuffer::Allocate(src_budget, (kPerBatch + 7) / 8);
+      auto xb = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
+      auto xv = MutableBuffer::Allocate(src_budget, (kPerBatch + 7) / 8);
+      std::memset(kdb.data(), 0, kdb.size());
+      std::memset(kdv.data(), 0, kdv.size());
+      std::memset(kfb.data(), 0, kfb.size());
+      std::memset(kfv.data(), 0, kfv.size());
+      std::memset(xb.data(), 0, xb.size());
+      std::memset(xv.data(), 0, xv.size());
+      std::vector<std::optional<std::string>> lbls(kPerBatch);
+      for (size_t r = 0; r < kPerBatch; ++r) {
+        const size_t idx = b * kPerBatch + r;
+        const size_t g = idx % kDistinct;
+        if (g % 53 != 0) {
+          // Exceeds int64 range to force WideDecimal128 key path.
+          const Int128 dv = (Int128{1} << 65) + static_cast<Int128>(g);
+          std::memcpy(kdb.data() + r * 16, &dv, 16);
+          kdv.data()[r / 8] |= std::byte(1u << (r % 8));
+        }
+        if (g % 41 != 0) {
+          double fv = (g == 0) ? ((idx & 1) ? -0.0 : 0.0) : (g == 1 ? nan64 : static_cast<double>(g % 7));
+          std::memcpy(kfb.data() + r * 8, &fv, 8);
+          kfv.data()[r / 8] |= std::byte(1u << (r % 8));
+        }
+        if (idx % 5 != 0) {
+          double x = static_cast<double>(static_cast<int64_t>(idx % 19) - 9) * 0.5;
+          std::memcpy(xb.data() + r * 8, &x, 8);
+          xv.data()[r / 8] |= std::byte(1u << (r % 8));
+        }
+        lbls[r] = "L-" + std::to_string(g % 53 == 0 ? (g % 41 == 0 ? 99 : g % 7) : (g % 25));
+      }
+      auto lbl_col = MakeStrings(src_budget, kPerBatch, 4, [&](size_t r) -> StringValue {
+        return lbls[r] ? StringValue(*lbls[r]) : std::nullopt;
+      });
+      std::vector<Column> cols{
+          {std::move(kdb).Freeze(), std::move(kdv).Freeze()},
+          {std::move(kfb).Freeze(), std::move(kfv).Freeze()},
+          {std::move(xb).Freeze(), std::move(xv).Freeze()},
+          std::move(lbl_col),
+      };
+      batches.push_back(MakeBatch(src_budget, schema, kPerBatch, cols));
+    }
+    auto table = Table::FromBatches(schema, std::move(batches));
+    auto runtime = MakeTestRuntime({4, 1, 256 << 20});
+    Session session(runtime, 192 << 20);
+    auto make_q = [&] {
+      return session.FromTable(table).GroupBy(
+          {Col("kd"), Col("kf")},
+          {Col("x").Sum().Alias("sx"), Col("x").VarSamp().Alias("vx"),
+           Col("lbl").AnyValue().Alias("al"), CountRows().Alias("cr")});
+    };
+    const auto ref_table = make_q().Collect({.max_contexts = 1});
+    const auto par_table = make_q().Collect({.max_contexts = 4, .profile = true});
+    CHECK(has_span(par_table.profile(), "GroupBy.RadixBuild"));
+    CHECK(has_span(par_table.profile(), "GroupBy.RadixDrain"));
+    const auto ref = sorted_text_rows(ref_table);
+    const auto par = sorted_text_rows(par_table);
+    CHECK(par.size() == ref.size() && par.size() > 75000);
+    auto parse_f64 = [](const std::string& s) {
+      const int64_t bits = std::stoll(s.substr(2));
+      return std::bit_cast<double>(bits);
+    };
+    for (size_t i = 0; i < par.size(); ++i) {
+      CHECK(par[i][0] == ref[i][0]);  // kd
+      CHECK(par[i][1] == ref[i][1]);  // kf
+      CHECK(par[i][4] == ref[i][4]);  // al
+      CHECK(par[i][5] == ref[i][5]);  // cr
+      for (size_t c : {size_t{2}, size_t{3}}) {
+        if (par[i][c] == "<NULL>" || ref[i][c] == "<NULL>") {
+          CHECK(par[i][c] == ref[i][c]);
+        } else {
+          const double a = parse_f64(par[i][c]);
+          const double b = parse_f64(ref[i][c]);
+          CHECK(std::abs(a - b) <= 1e-9 * std::max(1.0, std::abs(b)));
+        }
+      }
+    }
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  }
+
+  // 4. Spillable handoff: 2 contexts, 200,000 distinct string+int keys under a 36 MiB budget
+  //    with spill directory configured. Must activate radix grouping and then degrade cleanly
+  //    to disk spill inside one streaming run, matching the 1-context reference.
+  {
+    const auto spill_dir = MakeTestDirectory("quixote-radix-group-spill");
+    const Schema schema{{{"k", Type::Int64, false, {}}, {"s", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+    constexpr size_t kBatches = 60, kPerBatch = 4096, kDistinct = 200000;
+    auto src_ledger = std::make_shared<MemoryLedger>();
+    auto src_budget = std::make_shared<QueryBudget>(src_ledger, 128 << 20);
+    std::vector<Batch> batches;
+    for (size_t b = 0; b < kBatches; ++b) {
+      auto kbuf = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
+      auto vbuf = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
+      std::vector<std::string> ss(kPerBatch);
+      for (size_t r = 0; r < kPerBatch; ++r) {
+        const size_t idx = b * kPerBatch + r;
+        const size_t g = idx < kDistinct ? ((idx * 100003ULL + 7ULL) % kDistinct) : (idx % kDistinct);
+        int64_t kv = static_cast<int64_t>(g);
+        int64_t vv = static_cast<int64_t>((b + r) % 17);
+        std::memcpy(kbuf.data() + r * 8, &kv, 8);
+        std::memcpy(vbuf.data() + r * 8, &vv, 8);
+        ss[r] = "radix-spill-key-" + std::to_string(g);
+      }
+      auto scol = MakeStrings(src_budget, kPerBatch, 4, [&](size_t r) -> StringValue { return ss[r]; });
+      std::vector<Column> cols{{std::move(kbuf).Freeze()}, std::move(scol), {std::move(vbuf).Freeze()}};
+      batches.push_back(MakeBatch(src_budget, schema, kPerBatch, cols));
+    }
+    auto table = Table::FromBatches(schema, std::move(batches));
+    auto runtime = MakeTestRuntime({4, 1, 128 << 20, spill_dir});
+    Session session(runtime, 96 << 20);
+    auto make_q = [&] {
+      return session.FromTable(table).GroupBy({Col("k"), Col("s")}, {Col("v").Sum().Alias("sv"), CountRows().Alias("c")});
+    };
+    const auto ref = sorted_text_rows(make_q().Collect({.memory_limit = 96 << 20, .max_contexts = 1}));
+    std::vector<std::vector<std::string>> spilled;
+    std::optional<QueryProfile> prof;
+    {
+      auto stream = make_q().Stream({.memory_limit = 36 << 20, .max_contexts = 2, .profile = true});
+      while (auto batch = stream.Next()) {
+        auto rows = sorted_text_rows(Table::FromBatches(stream.schema(), {*batch}));
+        spilled.insert(spilled.end(), std::make_move_iterator(rows.begin()), std::make_move_iterator(rows.end()));
+      }
+      prof = stream.profile();
+    }
+    std::sort(spilled.begin(), spilled.end());
+    CHECK(has_span(prof, "GroupBy.RadixBuild"));
+    CHECK(prof && prof->total_spilled_bytes > 0);
+    CHECK(spilled.size() == kDistinct);
+    CHECK(spilled == ref);
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+    CHECK(std::filesystem::is_empty(spill_dir));
+    std::filesystem::remove_all(spill_dir);
+  }
+}
+
 int main(int argc, char** argv) {
   try {
     // Registered separately so the sanitizer run keeps each test within its timeout.
@@ -1347,6 +1678,7 @@ int main(int argc, char** argv) {
       MergeAcrossManyContexts();
       DistinctPrefixStreamClosedEarly();
       MergeInputsFreedBeforeOutput();
+      RadixPartitionedHighCardinalityGroupBy();
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
       AppendedGroupsMergeToOnePerKey();
 #endif

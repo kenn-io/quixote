@@ -1544,7 +1544,7 @@ Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, con
       if (!dense_counts_.empty()) dense.count = DenseCount(row);
     } else if (compact_sums_) {
       keys = Key(row);
-    } else if (row >= hashes_.size()) {
+    } else if (!swiss_indexed_ && row >= hashes_.size()) {
       auto k = std::span(decoded).first(key_count_);
       auto v = std::span(presence).first(key_count_);
       PackedLayout(key_count_).Decode(packed_rows_[row - hashes_.size()], k, v);
@@ -1633,6 +1633,328 @@ Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, con
     return MakeSinkBatch(budget, frame_schema, offsets.size() - 1, {&column, 1});
   };
   return width == 8 ? frame.template operator()<int64_t>() : frame.template operator()<int32_t>();
+}
+
+Batch GroupState::EncodeSelectedPartials(const std::shared_ptr<QueryBudget>& budget, const Schema& frame_schema,
+                                         std::span<const uint32_t> rows) const {
+  const bool single_count = aggregate_count_ == 1 &&
+      (plan.values[0]->op == Op::Count || plan.values[0]->op == Op::CountRows);
+  const auto width = frame_schema.fields.front().type.offset_width();
+  auto encode = [&](size_t row, std::byte* destination) -> size_t {
+    Record record{destination, width};
+    std::span<const int64_t> keys;
+    std::span<const uint8_t> valid;
+    std::array<int64_t, 4> decoded;
+    std::array<uint8_t, 4> presence;
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    if (compact_sums_) {
+      keys = Key(row);
+    } else if (!swiss_indexed_ && row >= hashes_.size()) {
+      auto k = std::span(decoded).first(key_count_);
+      auto v = std::span(presence).first(key_count_);
+      PackedLayout(key_count_).Decode(packed_rows_[row - hashes_.size()], k, v);
+      keys = k;
+      valid = v;
+    } else
+#endif
+    {
+      keys = Key(row);
+      valid = Valid(row);
+    }
+    if (width == 8) record.Put(uint64_t{0});
+    else record.Put(uint32_t{0});
+    for (size_t c = 0; c < key_count_; ++c) {
+      if (!valid.empty() && !valid[c]) {
+        record.Put(uint8_t{0});
+      } else if (InternedGroupKey(plan.keys[c]->type)) {
+        record.Put(uint8_t{1});
+        record.PutText(strings.Get(keys[c]));
+      } else if (std::in_range<int32_t>(keys[c])) {
+        record.Put(uint8_t{1});
+        record.Put(static_cast<int32_t>(keys[c]));
+      } else {
+        record.Put(uint8_t{2});
+        record.Put(keys[c]);
+      }
+    }
+    if (destination) {
+      Record header{destination, width};
+      if (width == 8) header.Put(static_cast<uint64_t>(record.size - width));
+      else header.Put(static_cast<uint32_t>(record.size - width));
+    }
+    for (size_t c = 0; c < aggregate_count_; ++c) {
+      auto acc = accumulators_[row * aggregate_count_ + c];
+      const auto& expr = *plan.values[c];
+      if (single_count && acc.count <= UINT32_MAX) {
+        record.Put(static_cast<uint32_t>(acc.count));
+        continue;
+      }
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+      if (compact_sums_ && acc.count <= UINT32_MAX && std::in_range<int32_t>(OrderedSum(row))) {
+        record.Put(static_cast<uint32_t>(acc.count));
+        record.Put(static_cast<int32_t>(OrderedSum(row)));
+        continue;
+      }
+#endif
+      record.Put(acc);
+      if (IsVariance(expr.op) && acc.count) record.Put(aggregate_storage.moments[acc.sum]);
+      if ((expr.type.has_byte_offsets() || expr.type.is_nested()) && acc.count)
+        record.PutText(aggregate_storage.strings[acc.sum]);
+      if (WideAggregate(expr)) {
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+        if (compact_sums_) {
+          DecimalSum sum;
+          sum.Add(OrderedSum(row));
+          record.Put(sum);
+        } else
+#endif
+        record.Put(Decimal(row, c));
+      }
+    }
+    return record.size;
+  };
+  auto frame = [&]<class Offset>() {
+    std::pmr::vector<Offset> offsets(1, 0, resource_);
+    offsets.reserve(rows.size() + 1);
+    for (uint32_t row : rows) {
+      const auto bytes = encode(row, nullptr);
+      const size_t used = offsets.back();
+      if (bytes > std::numeric_limits<Offset>::max() - used)
+        throw EngineError(ErrorCode::ResourceLimit, "group partial record exceeds binary offset range");
+      offsets.push_back(static_cast<Offset>(used + bytes));
+    }
+    auto data = MutableBuffer::Allocate(budget, offsets.back());
+    if (data.size()) {
+      auto* out = data.data();
+      for (uint32_t row : rows) out += encode(row, out);
+    }
+    Column column{std::move(data).Freeze(), {}, 0, 0, Buffer::Copy(budget, std::as_bytes(std::span(offsets))), width};
+    return MakeSinkBatch(budget, frame_schema, offsets.size() - 1, {&column, 1});
+  };
+  return width == 8 ? frame.template operator()<int64_t>() : frame.template operator()<int32_t>();
+}
+
+uint64_t GroupState::RadixKeyHash(size_t id) const {
+  std::array<int64_t, 4> decoded;
+  std::array<uint8_t, 4> presence;
+  std::span<const int64_t> key;
+  std::span<const uint8_t> valid;
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  if (!swiss_indexed_ && !compact_sums_ && id >= hashes_.size()) {
+    auto k = std::span(decoded).first(key_count_);
+    auto v = std::span(presence).first(key_count_);
+    PackedLayout(key_count_).Decode(packed_rows_[id - hashes_.size()], k, v);
+    key = k;
+    valid = v;
+  } else
+#endif
+  {
+    key = Key(id);
+    valid = Valid(id);
+  }
+  uint64_t h = 0;
+  for (size_t c = 0; c < key_count_; ++c) {
+    const bool present = valid.empty() || valid[c] != 0;
+    uint64_t lane = 0x9e3779b97f4a7c15ULL;
+    if (present) {
+      if (InternedGroupKey(plan.keys[c]->type)) lane = HashText(strings.Get(key[c]));
+      else lane = RadixNumericLaneHash(key[c], true);
+    }
+    h = RadixStepHash(h, lane);
+  }
+  return MixRadixHash64(h);
+}
+
+void GroupState::MapKeysWithSwiss(SwissTable& table, swiss_util::TempVectorStack& temp,
+                                  std::span<const int64_t> keys, std::span<const uint8_t> valid,
+                                  std::span<const uint32_t> hashes, std::span<uint32_t> ids) {
+  if (hashes.empty()) return;
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  swiss_indexed_ = true;
+#endif
+  struct Input {
+    GroupState& groups;
+    std::span<const int64_t> keys;
+    std::span<const uint8_t> valid;
+  };
+  static const SwissTable::EqualImpl equal = [](int count, const uint16_t* selected,
+      const uint32_t* gids, uint32_t* mismatches, uint16_t* output, void* context) {
+    const auto& in = *static_cast<const Input*>(context);
+    const auto& groups = in.groups;
+    const auto width = groups.key_count_;
+    const auto* stored_keys = groups.keys_.data();
+    const auto* stored_valid = groups.valid_.data();
+    const auto* kdata = in.keys.data();
+    const auto* vdata = in.valid.data();
+    uint32_t out = 0;
+    auto compare = [&]<bool Selected>(auto matches) {
+      for (int i = 0; i < count; ++i) {
+        const auto row = Selected ? selected[i] : i;
+        if (!matches(row, gids[row])) output[out++] = row;
+      }
+    };
+    auto compare_rows = [&](auto matches) {
+      if (selected) compare.template operator()<true>(matches);
+      else compare.template operator()<false>(matches);
+    };
+    if (width == 1) {
+      compare_rows([&](int row, uint32_t id) {
+        return stored_keys[id] == kdata[row] && stored_valid[id] == vdata[row];
+      });
+    } else if (width == 2) {
+      compare_rows([&](int row, uint32_t id) {
+        const size_t r2 = static_cast<size_t>(row) * 2;
+        const size_t i2 = static_cast<size_t>(id) * 2;
+        return stored_keys[i2] == kdata[r2] && stored_keys[i2 + 1] == kdata[r2 + 1] &&
+               stored_valid[i2] == vdata[r2] && stored_valid[i2 + 1] == vdata[r2 + 1];
+      });
+    } else {
+      compare_rows([&](int row, uint32_t id) {
+        const auto* k = kdata + static_cast<size_t>(row) * width;
+        const auto* v = vdata + static_cast<size_t>(row) * width;
+        const size_t off = static_cast<size_t>(id) * width;
+        return std::equal(k, k + width, stored_keys + off) &&
+               std::equal(v, v + width, stored_valid + off);
+      });
+    }
+    *mismatches = out;
+  };
+  static const SwissTable::AppendImpl append = [](int count, const uint16_t* selected, void* context) {
+    if (!count) return;
+    const auto& in = *static_cast<const Input*>(context);
+    auto& groups = in.groups;
+    const auto width = groups.key_count_;
+    const size_t old_groups = groups.keys_.size() / width;
+    const size_t new_groups = old_groups + static_cast<size_t>(count);
+    if (new_groups > std::numeric_limits<uint32_t>::max())
+      throw EngineError(ErrorCode::ResourceLimit, "too many groups");
+    groups.keys_.resize(CheckedSize(new_groups, width));
+    groups.valid_.resize(CheckedSize(new_groups, width));
+    for (int i = 0; i < count; ++i) {
+      const size_t row = selected[i];
+      const size_t dst = (old_groups + static_cast<size_t>(i)) * width;
+      const size_t src = row * width;
+      std::memcpy(groups.keys_.data() + dst, in.keys.data() + src, width * sizeof(int64_t));
+      std::memcpy(groups.valid_.data() + dst, in.valid.data() + src, width * sizeof(uint8_t));
+    }
+    groups.accumulators_.resize(CheckedSize(new_groups, groups.aggregate_count_));
+    if (groups.decimal_count_)
+      groups.decimal_sums_.resize(CheckedSize(new_groups, groups.decimal_count_));
+  };
+
+  std::array<uint8_t, SwissTable::kMiniBatchLength / 8> matches;
+  std::array<uint8_t, SwissTable::kMiniBatchLength> slots;
+  std::array<uint16_t, SwissTable::kMiniBatchLength> missing;
+  for (size_t begin = 0; begin < hashes.size();) {
+    const size_t cnt = std::min<size_t>(SwissTable::kMiniBatchLength, hashes.size() - begin);
+    const auto ksub = keys.subspan(begin * key_count_, cnt * key_count_);
+    const auto vsub = valid.subspan(begin * key_count_, cnt * key_count_);
+    const auto hsub = hashes.subspan(begin, cnt);
+    const auto isub = ids.subspan(begin, cnt);
+    Input input{*this, ksub, vsub};
+    const int n = static_cast<int>(cnt);
+    table.prefetch_blocks(n, hsub.data());
+    int num_missing = 0;
+    if (key_count_ == 1) {
+      num_missing = table.find_one_batch(n, hsub.data(), ksub.data(), vsub.data(),
+                                         keys_.data(), valid_.data(), isub.data(), missing.data());
+    } else {
+      table.early_filter(n, hsub.data(), matches.data(), slots.data());
+      table.find(n, hsub.data(), matches.data(), slots.data(), isub.data(), &temp, equal, &input);
+      swiss_util::bit_util::bits_to_indexes(0, n, matches.data(), &num_missing, missing.data());
+    }
+    if (num_missing) {
+      table.map_new_keys(static_cast<uint32_t>(num_missing), missing.data(), hsub.data(),
+                         isub.data(), &temp, equal, append, &input);
+    }
+    begin += cnt;
+  }
+}
+
+void GroupState::MergePartialsWithSwiss(const Batch& batch, SwissTable& table,
+                                        swiss_util::TempVectorStack& temp) {
+  GroupState partial(resource_, plan, resource_);
+  partial.accumulators_.resize(aggregate_count_);
+  partial.decimal_sums_.resize(decimal_count_);
+  const auto width = Columns(batch)[0].offset_width;
+  const StringColumnView records(Columns(batch)[0]);
+  scratch.keys.resize(key_count_);
+  scratch.valid.resize(key_count_);
+  const bool single_count = aggregate_count_ == 1 &&
+      (plan.values[0]->op == Op::Count || plan.values[0]->op == Op::CountRows);
+  const bool decimal_sum = aggregate_count_ == 1 && plan.values[0]->op == Op::Sum && decimal_count_;
+  for (size_t r = 0; r < batch.num_rows(); ++r) {
+    auto record = records.Get(r).value();
+    auto key = TakeText(record, width);
+    uint64_t h64 = 0;
+    for (size_t c = 0; c < key_count_; ++c) {
+      const auto tag = Take<uint8_t>(key);
+      const bool valid = tag != 0;
+      int64_t value = 0;
+      uint64_t lane = 0x9e3779b97f4a7c15ULL;
+      if (valid && InternedGroupKey(plan.keys[c]->type)) {
+        if (tag != 1) throw EngineError(ErrorCode::IO, "invalid grouped spill string tag");
+        const auto text = TakeText(key, width);
+        lane = HashText(text);
+        value = strings.Intern(text, lane);
+      } else if (tag == 1) {
+        value = Take<int32_t>(key);
+        lane = RadixNumericLaneHash(value, true);
+      } else if (tag == 2) {
+        value = Take<int64_t>(key);
+        lane = RadixNumericLaneHash(value, true);
+      } else if (valid) {
+        throw EngineError(ErrorCode::IO, "invalid grouped spill integer tag");
+      }
+      scratch.keys[c] = value;
+      scratch.valid[c] = valid;
+      h64 = RadixStepHash(h64, lane);
+    }
+    const uint32_t h32 = static_cast<uint32_t>(MixRadixHash64(h64));
+    uint32_t id = 0;
+    MapKeysWithSwiss(table, temp, scratch.keys, scratch.valid, {&h32, 1}, {&id, 1});
+    if (key.empty() && single_count && record.size() == sizeof(uint32_t)) {
+      accumulators_[id].count += Take<uint32_t>(record);
+      continue;
+    }
+    if (key.empty() && decimal_sum && record.size() == sizeof(uint32_t) + sizeof(int32_t)) {
+      const auto count = Take<uint32_t>(record);
+      if (count > UINT64_MAX - accumulators_[id].count)
+        throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
+      accumulators_[id].count += count;
+      Decimal(id, 0).Add(Take<int32_t>(record));
+      continue;
+    }
+    partial.aggregate_storage.moments.clear();
+    for (size_t c = 0; c < aggregate_count_; ++c) {
+      const auto& expr = *plan.values[c];
+      auto& acc = partial.accumulators_[c];
+      acc = Take<Accumulator>(record);
+      if (IsVariance(expr.op) && acc.count) {
+        acc.sum = partial.aggregate_storage.moments.size();
+        partial.aggregate_storage.moments.push_back(Take<Moments>(record));
+      }
+      if ((expr.type.has_byte_offsets() || expr.type.is_nested()) && acc.count) {
+        auto& target = accumulators_[id * aggregate_count_ + c];
+        auto bytes = TakeText(record, width);
+        if (expr.type.is_nested()) {
+          if (!target.count) {
+            target.sum = aggregate_storage.strings.size();
+            aggregate_storage.strings.emplace_back(bytes);
+          }
+          target.count += acc.count;
+        } else {
+          AccumulateExtended(expr, Vector{.string_literal = bytes}, 0, target, nullptr, aggregate_storage,
+                             &kept_strings);
+          target.count += acc.count - 1;
+        }
+        acc.count = 0;
+      }
+      if (WideAggregate(expr)) partial.Decimal(0, c) = Take<DecimalSum>(record);
+    }
+    if (!key.empty() || !record.empty()) throw EngineError(ErrorCode::IO, "invalid grouped spill record");
+    MergeRow(id, partial, 0);
+  }
 }
 
 void GroupState::PartitionPartials(const Batch& batch, unsigned level, Buckets& buckets) {
@@ -1781,6 +2103,7 @@ void GroupState::Reset() {
   distinct_count_ = 0;
   std::pmr::vector<uint64_t>(resource_).swap(packed_rows_);
   compact_sums_ = false;
+  swiss_indexed_ = false;
 #endif
   DropLookup();
 }

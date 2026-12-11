@@ -18,12 +18,25 @@
 #include "kernels.h"
 #include <algorithm>
 #include <map>
+#include <memory_resource>
+#include <optional>
 #include "group_hash.h"
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
 #include "swiss_table.h"
-#endif
 
 namespace quixote::detail {
+inline uint64_t MixRadixHash64(uint64_t h) noexcept {
+  h ^= h >> 33;
+  h *= 0xff51afd7ed558ccdULL;
+  h ^= h >> 33;
+  return h;
+}
+inline uint64_t RadixStepHash(uint64_t previous, uint64_t lane_hash) noexcept {
+  return previous ^ (lane_hash + 0x9e3779b97f4a7c15ULL + (previous << 6) + (previous >> 2));
+}
+inline uint64_t RadixNumericLaneHash(int64_t value, bool valid) noexcept {
+  if (!valid) return 0x9e3779b97f4a7c15ULL;
+  return __builtin_bswap64(static_cast<uint64_t>(value) * 11400714785074694791ULL);
+}
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
 using GroupHash = uint32_t;
 inline uint32_t CombineGroupHashes(uint32_t previous, uint32_t hash) {
@@ -192,8 +205,15 @@ class GroupState {
   size_t SpillExtent() const;
   Batch EncodePartials(const std::shared_ptr<QueryBudget>&, const Schema& frame_schema, size_t& position, size_t max_rows,
                        size_t byte_target, size_t prefix = 0) const;
+  Batch EncodeSelectedPartials(const std::shared_ptr<QueryBudget>&, const Schema& frame_schema,
+                               std::span<const uint32_t> rows) const;
   static void PartitionPartials(const Batch&, unsigned level, Buckets&);
   void MergePartials(const Batch&);
+  void MergePartialsWithSwiss(const Batch&, SwissTable&, swiss_util::TempVectorStack&);
+  void MapKeysWithSwiss(SwissTable&, swiss_util::TempVectorStack&, std::span<const int64_t> keys,
+                        std::span<const uint8_t> valid, std::span<const uint32_t> hashes,
+                        std::span<uint32_t> ids);
+  uint64_t RadixKeyHash(size_t id) const;
   void Merge(const GroupState&, std::size_t begin, std::size_t count,
              std::span<const uint32_t> selected = {});
   void MergeRow(size_t destination, const GroupState& source, size_t row);
@@ -202,7 +222,12 @@ class GroupState {
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   std::size_t size() const { return keys_.size() / key_count_; }
 #else
-  std::size_t size() const { return compact_sums_ ? keys_.size() : distinct_bits_.empty() ? hashes_.size() + packed_rows_.size() : distinct_count_; }
+  std::size_t size() const {
+    return swiss_indexed_ ? (key_count_ ? keys_.size() / key_count_ : 0)
+         : compact_sums_ ? keys_.size()
+         : distinct_bits_.empty() ? hashes_.size() + packed_rows_.size()
+         : distinct_count_;
+  }
 #endif
   std::span<const int64_t> Key(std::size_t id) const { return std::span(keys_).subspan(id * key_count_, key_count_); }
   std::span<const uint8_t> Valid(std::size_t id) const { return std::span(valid_).subspan(id * key_count_, key_count_); }
@@ -275,6 +300,7 @@ class GroupState {
   std::pmr::vector<uint8_t> append_text_;
   std::pmr::vector<uint32_t> text_added_;
   uint32_t sample_runs_ = 0, window_runs_ = 0;
+  bool swiss_indexed_ = false;
 #endif
   std::pmr::vector<std::size_t> decimal_indices_;
   std::pmr::vector<DecimalSum> decimal_sums_;
@@ -293,5 +319,52 @@ struct SumFilter {
   static std::optional<SumFilter> Bind(const BoundPlan&, const BoundPlan*);
   std::optional<Batch> Reduce(const std::shared_ptr<QueryBudget>&, BudgetResource*,
                               const GroupState&, size_t begin, size_t count) const;
+};
+
+// Pool small interned strings and map nodes. An oversized key must not set
+// the arena's next chunk size when the map then allocates a small node.
+class GroupKeyStorage final : public std::pmr::memory_resource {
+ public:
+  explicit GroupKeyStorage(std::pmr::memory_resource* upstream) : arena_(upstream) {}
+
+ private:
+  std::pmr::memory_resource* ResourceFor(size_t bytes) {
+    return bytes >= 4096 ? arena_.upstream_resource() : &arena_;
+  }
+  void* do_allocate(size_t bytes, size_t alignment) override {
+    return ResourceFor(bytes)->allocate(bytes, alignment);
+  }
+  void do_deallocate(void* p, size_t bytes, size_t alignment) override {
+    ResourceFor(bytes)->deallocate(p, bytes, alignment);
+  }
+  bool do_is_equal(const memory_resource& other) const noexcept override { return this == &other; }
+  std::pmr::monotonic_buffer_resource arena_;
+};
+
+struct GroupContext {
+  std::optional<GroupKeyStorage> key_storage;
+  std::optional<GroupState> state;
+  std::optional<size_t> range_begin;
+  size_t readers = 0;
+  bool last_slice_claimed = false;
+  // Set when these groups were merged into another context's and wait to be
+  // freed: dense counts, or the input of a parallel merge.
+  bool release = false;
+  // Set while a context frees the input of a parallel merge outside the lock.
+  bool releasing = false;
+  // This context's group count after its last batch. Other contexts read it
+  // under the pipeline's lock; the state itself belongs to its context.
+  uint32_t settled = 0;
+  uint32_t batches = 0;
+
+  void Init(std::pmr::memory_resource* resource, const BoundPlan& plan) {
+    state.emplace(resource, plan, &key_storage.emplace(resource));
+  }
+  void Reset() {
+    range_begin.reset();
+    state.reset();
+    key_storage.reset();
+    batches = 0;
+  }
 };
 }  // namespace quixote::detail
