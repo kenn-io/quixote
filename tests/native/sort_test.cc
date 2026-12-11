@@ -6,6 +6,7 @@
 #include "pipeline.h"
 #include "sort.h"
 #include "test_platform.h"
+#include "utf8.h"
 #include "vendor/arrow/bit_util.h"
 #include "window.h"
 #include <atomic>
@@ -1912,9 +1913,736 @@ void WindowStreamingRetiresMidBatchPartitions() {
   CHECK(runtime->stats().active_reserved_bytes == 0);
 }
 
+void ParallelSortMaterializeCollectAndStream() {
+  using namespace quixote::detail;
+  const Schema schema{{
+      {"k", Type::Int64, true, {}},
+      {"id", Type::Int64, false, {}},
+      {"s", Type::Utf8, true, {}},
+      {"ls", Type::LargeUtf8(), true, {}},
+  }, {}};
+  // 70,000 rows spans 3 output batches (32,768 rows each) across 5 input batches
+  // with non-zero batch offsets, empty strings, embedded NULs, long strings, and ties.
+  // Running with 4 contexts exercises both active workers (0..2) and idle peers (>= emit_workers_).
+  constexpr size_t kBatches = 5;
+  constexpr size_t kRowsPerBatch = 14000;
+  constexpr size_t kTotal = kBatches * kRowsPerBatch;
+
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 128 << 20);
+  std::vector<std::optional<std::string>> all_strings(kTotal);
+  for (size_t id = 0; id < kTotal; ++id) {
+    if (id % 11 == 0) all_strings[id] = std::nullopt;
+    else if (id % 7 == 0) all_strings[id] = std::string{};
+    else if (id % 13 == 0) all_strings[id] = std::string("a\0b", 3) + std::to_string(id);
+    else if (id % 997 == 0) all_strings[id] = std::string(4500, static_cast<char>('a' + (id % 26)));
+    else all_strings[id] = "row-" + std::to_string(id % 1009) + "-é";
+  }
+
+  std::vector<Batch> input_batches;
+  std::vector<std::optional<int64_t>> all_keys(kTotal);
+  for (size_t b = 0; b < kBatches; ++b) {
+    const size_t pad = (b % 3) * 5;
+    const size_t total = pad + kRowsPerBatch;
+    auto k_buf = MutableBuffer::Allocate(budget, total * sizeof(int64_t));
+    auto k_val = MutableBuffer::Allocate(budget, (total + 7) / 8);
+    std::memset(k_val.data(), 0, k_val.size());
+    auto id_buf = MutableBuffer::Allocate(budget, total * sizeof(int64_t));
+    for (size_t r = 0; r < kRowsPerBatch; ++r) {
+      const size_t gid = b * kRowsPerBatch + r;
+      const size_t idx = pad + r;
+      if (gid % 17 != 0) {
+        const int64_t kv = static_cast<int64_t>((gid * 2654435761ULL) % 5003) - 2500;
+        all_keys[gid] = kv;
+        std::memcpy(k_buf.data() + idx * sizeof(int64_t), &kv, sizeof(kv));
+        k_val.data()[idx / 8] |= std::byte(1u << (idx % 8));
+      }
+      const int64_t idv = static_cast<int64_t>(gid);
+      std::memcpy(id_buf.data() + idx * sizeof(int64_t), &idv, sizeof(idv));
+    }
+    auto make_str_col = [&](uint8_t offset_width) {
+      auto col = MakeStrings(budget, total, offset_width, [&](size_t i) -> StringValue {
+        if (i < pad) return std::nullopt;
+        const auto& s = all_strings[b * kRowsPerBatch + (i - pad)];
+        if (!s) return std::nullopt;
+        return std::string_view(*s);
+      });
+      col.offset = pad;
+      return col;
+    };
+    std::vector<Column> cols;
+    cols.emplace_back(std::move(k_buf).Freeze(), std::move(k_val).Freeze(), pad);
+    cols.emplace_back(std::move(id_buf).Freeze(), Buffer{}, pad);
+    cols.push_back(make_str_col(4));
+    cols.push_back(make_str_col(8));
+    input_batches.push_back(MakeBatch(budget, schema, kRowsPerBatch, cols));
+  }
+  auto input_table = Table::FromBatches(schema, std::move(input_batches));
+
+  std::vector<size_t> expected(kTotal);
+  for (size_t i = 0; i < kTotal; ++i) expected[i] = i;
+  std::stable_sort(expected.begin(), expected.end(), [&](size_t a, size_t b) {
+    if (all_keys[a].has_value() != all_keys[b].has_value()) return all_keys[a].has_value();
+    if (!all_keys[a]) return false;
+    return *all_keys[a] < *all_keys[b];
+  });
+
+  {
+    auto runtime = MakeTestRuntime({4, 1, 256 << 20});
+    Session session(runtime, 192 << 20);
+    auto query = session.FromTable(input_table).Sort({{"k", false, false}});
+    for (bool collect : {true, false}) {
+      Table result = collect ? query.Collect() : [&] {
+        std::vector<Batch> out;
+        auto stream = query.Stream();
+        while (auto b = stream.Next()) out.push_back(std::move(*b));
+        return Table::FromBatches(schema, std::move(out));
+      }();
+      CHECK(result.num_rows() == kTotal);
+      size_t pos = 0;
+      for (const auto& batch : result.batches()) {
+        const auto cols = Columns(batch);
+        for (uint64_t r = 0; r < batch.num_rows(); ++r, ++pos) {
+          const size_t gid = expected[pos];
+          int64_t actual_id = 0;
+          std::memcpy(&actual_id, cols[1].values.data() + (cols[1].offset + r) * sizeof(int64_t), sizeof(int64_t));
+          CHECK(actual_id == static_cast<int64_t>(gid));
+          const auto& exp_s = all_strings[gid];
+          const auto s4 = StringAt(cols[2], r);
+          const auto s8 = StringAt(cols[3], r);
+          CHECK(s4.has_value() == exp_s.has_value());
+          CHECK(s8.has_value() == exp_s.has_value());
+          if (exp_s) {
+            CHECK(*s4 == *exp_s);
+            CHECK(*s8 == *exp_s);
+          }
+        }
+      }
+      CHECK(pos == kTotal);
+    }
+    CHECK(runtime->stats().working_live_bytes == 0);
+    CHECK(runtime->stats().active_reserved_bytes == 0);
+  }
+}
+
+void ParallelSortMaterializeStreamCloseAndLimitStop() {
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"id", Type::Int64, false, {}}}, {}};
+  constexpr size_t kRows = 70000;
+  std::vector<Cell> keys(kRows), ids(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    keys[i] = static_cast<int64_t>(kRows - 1 - i);
+    ids[i] = static_cast<int64_t>(i);
+  }
+  auto table = Table::FromBatches(schema, {FixtureBatch(schema, {keys, ids})});
+
+  // 1. Close stream mid-materialization under 4 workers; retained batch stays valid.
+  {
+    auto runtime = MakeTestRuntime({4, 1, 64 << 20});
+    Session session(runtime, 32 << 20);
+    auto stream = session.FromTable(table).Sort({{"k"}}).Stream();
+    auto first = stream.Next();
+    CHECK(first && first->num_rows() == 32768);
+    stream.Close();
+    CHECK(runtime->stats().working_live_bytes == 0);
+    CHECK(runtime->stats().active_reserved_bytes == 0);
+    runtime->Close();
+    const auto retained = Values(Table::FromBatches(schema, {*first}), 0);
+    CHECK(retained.front() == 0 && retained.back() == 32767);
+  }
+
+  // 2. Full sort feeding a streaming Limit with large offset (not pushed into TopK):
+  //    downstream Limit sets output->stopped mid-materialization.
+  {
+    auto runtime = MakeTestRuntime({4, 1, 64 << 20});
+    Session session(runtime, 32 << 20);
+    auto result = session.FromTable(table).Sort({{"k"}}).Limit(100, 5000).Collect();
+    const auto vals = Values(result, 0);
+    CHECK(vals.size() == 100);
+    CHECK(vals.front() == 5000 && vals.back() == 5099);
+    CHECK(runtime->stats().working_live_bytes == 0);
+    CHECK(runtime->stats().active_reserved_bytes == 0);
+  }
+}
+
+void ParallelSortMaterializeNarrowDecimals() {
+  using namespace quixote::detail;
+  const Schema schema{{
+      {"d4", Type::Decimal128(9, 2), true, {}},
+      {"d8", Type::Decimal128(15, 2), true, {}},
+      {"d48", Type::Decimal128(15, 2), true, {}},
+      {"dmix", Type::Decimal128(15, 2), true, {}},
+  }, {}};
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 16 << 20);
+  BudgetResource resource(budget);
+
+  auto make_dec_col = [&](const std::vector<std::optional<int64_t>>& vals, uint8_t width) -> Column {
+    const size_t n = vals.size();
+    const size_t w = width ? width : 16;
+    auto buf = MutableBuffer::Allocate(budget, n * w);
+    std::memset(buf.data(), 0, buf.size());
+    auto val = MutableBuffer::Allocate(budget, (n + 7) / 8);
+    std::memset(val.data(), 0, val.size());
+    for (size_t i = 0; i < n; ++i) {
+      if (!vals[i]) continue;
+      val.data()[i / 8] |= std::byte(1u << (i % 8));
+      if (w == 4) {
+        int32_t v = static_cast<int32_t>(*vals[i]);
+        std::memcpy(buf.data() + i * 4, &v, 4);
+      } else if (w == 8) {
+        int64_t v = *vals[i];
+        std::memcpy(buf.data() + i * 8, &v, 8);
+      } else {
+        Int128 v = *vals[i];
+        std::memcpy(buf.data() + i * 16, &v, 16);
+      }
+    }
+    return {std::move(buf).Freeze(), std::move(val).Freeze(), 0, width};
+  };
+
+  constexpr size_t kPerBatch = 100;
+  std::vector<std::optional<int64_t>> v0(kPerBatch), v1(kPerBatch);
+  for (size_t i = 0; i < kPerBatch; ++i) {
+    v0[i] = (i % 9 == 0) ? std::nullopt : std::optional<int64_t>(static_cast<int64_t>(i) - 50);
+    v1[i] = (i % 7 == 0) ? std::nullopt : std::optional<int64_t>(-1000 - static_cast<int64_t>(i));
+  }
+  std::vector<Column> c0{make_dec_col(v0, 4), make_dec_col(v0, 8), make_dec_col(v0, 4), make_dec_col(v0, 8)};
+  std::vector<Column> c1{make_dec_col(v1, 4), make_dec_col(v1, 8), make_dec_col(v1, 8), make_dec_col(v1, 0)};
+  std::vector<Batch> batches{
+      MakeSinkBatch(budget, schema, kPerBatch, c0),
+      MakeSinkBatch(budget, schema, kPerBatch, c1),
+  };
+  std::vector<SortRow> rows;
+  rows.reserve(2 * kPerBatch);
+  for (size_t i = 0; i < kPerBatch; ++i) {
+    rows.push_back({1, kPerBatch - 1 - i});
+    rows.push_back({0, i});
+  }
+
+  auto check_values = [&](const Batch& out, bool expect_narrow) {
+    const auto cols = Columns(out);
+    CHECK(cols[0].value_width == (expect_narrow ? 4 : 0));
+    CHECK(cols[1].value_width == (expect_narrow ? 8 : 0));
+    CHECK(cols[2].value_width == (expect_narrow ? 8 : 0));
+    CHECK(cols[3].value_width == 0);
+    for (size_t c = 0; c < 4; ++c) {
+      const auto vec = ColumnVector(schema.fields[c].type, cols[c]);
+      for (size_t i = 0; i < rows.size(); ++i) {
+        const auto exp = rows[i].batch == 0 ? v0[rows[i].row] : v1[rows[i].row];
+        const bool valid = !vec.validity || bits::GetBit(vec.validity, vec.offset + i);
+        CHECK(valid == exp.has_value());
+        if (exp) CHECK(ReadLane(vec, i) == Int128(*exp));
+      }
+    }
+  };
+
+  {
+    auto internal = MaterializeRows(budget, &resource, schema, batches, rows, /*preserve_narrow_decimals=*/true);
+    check_values(internal, true);
+    auto pub = MaterializeRows(budget, &resource, schema, batches, rows, /*preserve_narrow_decimals=*/false);
+    check_values(pub, false);
+  }
+  batches.clear();
+  c0.clear();
+  c1.clear();
+  CHECK(ledger->stats().working_live_bytes == 0);
+}
+
+void ParallelSortMaterializeStringFallbackUnderTightBudget() {
+  using namespace quixote::detail;
+  // 1. TryGatherStrings fallback both when spans (256 KiB) cannot fit alone (180 KiB)
+  //    and when spans fits alone but cannot coexist with offsets+values (~346 KiB > 310 KiB).
+  {
+    constexpr size_t kRows = 16384;
+    const Schema schema{{{"s", Type::Utf8, false, {}}}, {}};
+    auto src_ledger = std::make_shared<MemoryLedger>();
+    auto src_budget = std::make_shared<QueryBudget>(src_ledger, 16 << 20);
+    auto col = MakeStrings(src_budget, kRows, 4, [](size_t i) -> StringValue {
+      return (i & 1) ? std::string_view("ab") : std::string_view("c");
+    });
+    std::vector<Column> src_cols{std::move(col)};
+    std::vector<Batch> batches{MakeBatch(src_budget, schema, kRows, src_cols)};
+    std::vector<SortRow> rows(kRows);
+    for (size_t i = 0; i < kRows; ++i) rows[i] = {0, kRows - 1 - i};
+
+    for (uint64_t limit : {uint64_t{180} << 10, uint64_t{310} << 10}) {
+      auto ledger = std::make_shared<MemoryLedger>();
+      auto budget = std::make_shared<QueryBudget>(ledger, limit);
+      BudgetResource resource(budget);
+      {
+        auto out = MaterializeRows(budget, &resource, schema, batches, rows);
+        CHECK(out.num_rows() == kRows);
+        const auto& out_col = Columns(out)[0];
+        for (size_t i = 0; i < kRows; ++i) {
+          const size_t src = kRows - 1 - i;
+          const auto got = StringAt(out_col, i);
+          CHECK(got.has_value());
+          CHECK(*got == ((src & 1) ? "ab" : "c"));
+        }
+      }
+      CHECK(ledger->stats().working_live_bytes == 0);
+    }
+  }
+
+  // 2. TryGatherFixedColumn fallback when sources table (4096 * 32 = 128 KiB) fits alone
+  //    and output values (32 KiB) fit alone, but both together exceed 148 KiB.
+  {
+    constexpr size_t kCount = 4096;
+    const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+    std::vector<Batch> batches;
+    std::vector<SortRow> rows;
+    batches.reserve(kCount);
+    rows.reserve(kCount);
+    for (size_t i = 0; i < kCount; ++i) {
+      batches.push_back(FixtureBatch(schema, {{Cell{static_cast<int64_t>(i)}}}));
+      rows.push_back({kCount - 1 - i, 0});
+    }
+    auto ledger = std::make_shared<MemoryLedger>();
+    auto budget = std::make_shared<QueryBudget>(ledger, 148 << 10);
+    BudgetResource resource(budget);
+    {
+      auto out = MaterializeRows(budget, &resource, schema, batches, rows);
+      CHECK(out.num_rows() == kCount);
+      const auto& column = Columns(out)[0];
+      for (size_t i = 0; i < kCount; ++i) {
+        int64_t value = 0;
+        std::memcpy(&value, column.values.data() + (column.offset + i) * 8, 8);
+        CHECK(value == static_cast<int64_t>(kCount - 1 - i));
+      }
+    }
+    CHECK(ledger->stats().working_live_bytes == 0);
+  }
+
+  // 3. StringColumnView fallback when views (4096 * 40 = 160 KiB) fits alone
+  //    and output (~24 KiB) fits alone, but both together exceed 172 KiB.
+  {
+    constexpr size_t kCount = 4096;
+    const Schema schema{{{"s", Type::Utf8, false, {}}}, {}};
+    auto src_ledger = std::make_shared<MemoryLedger>();
+    auto src_budget = std::make_shared<QueryBudget>(src_ledger, 32 << 20);
+    std::vector<Batch> batches;
+    std::vector<SortRow> rows;
+    batches.reserve(kCount);
+    rows.reserve(kCount);
+    for (size_t i = 0; i < kCount; ++i) {
+      auto col = MakeStrings(src_budget, 1, 4, [&](size_t) -> StringValue {
+        return (i & 1) ? std::string_view("ab") : std::string_view("c");
+      });
+      std::vector<Column> cols{std::move(col)};
+      batches.push_back(MakeBatch(src_budget, schema, 1, cols));
+      rows.push_back({kCount - 1 - i, 0});
+    }
+    auto ledger = std::make_shared<MemoryLedger>();
+    auto budget = std::make_shared<QueryBudget>(ledger, 172 << 10);
+    BudgetResource resource(budget);
+    {
+      auto out = MaterializeRows(budget, &resource, schema, batches, rows);
+      CHECK(out.num_rows() == kCount);
+      const auto& out_col = Columns(out)[0];
+      for (size_t i = 0; i < kCount; ++i) {
+        const size_t src = kCount - 1 - i;
+        const auto got = StringAt(out_col, i);
+        CHECK(got.has_value());
+        CHECK(*got == ((src & 1) ? "ab" : "c"));
+      }
+    }
+    CHECK(ledger->stats().working_live_bytes == 0);
+  }
+}
+
+void ParallelSortMaterializeSkewedTightBudgetFallback() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"s", Type::Utf8, false, {}}}, {}};
+  auto src_ledger = std::make_shared<MemoryLedger>();
+  auto src_budget = std::make_shared<QueryBudget>(src_ledger, 128 << 20);
+
+  auto make_batch = [&](size_t n, auto key_fn, size_t str_len) {
+    auto kbuf = MutableBuffer::Allocate(src_budget, n * sizeof(int64_t));
+    for (size_t r = 0; r < n; ++r) {
+      const int64_t k = static_cast<int64_t>(key_fn(r));
+      std::memcpy(kbuf.data() + r * sizeof(int64_t), &k, sizeof(k));
+    }
+    const std::string payload(str_len, 'x');
+    auto scol = MakeStrings(src_budget, n, 4, [&](size_t) -> StringValue { return payload; });
+    std::vector<Column> cols;
+    cols.emplace_back(std::move(kbuf).Freeze());
+    cols.push_back(std::move(scol));
+    return MakeBatch(src_budget, schema, n, cols);
+  };
+
+  // 1. Streaming WITHOUT spill: 112,304 rows (4 chunks: 32,768/32,768/32,768/14,000).
+  //    Batches 0..15 have 2-byte strings so StartEmit starts 4 parallel workers.
+  //    Chunks 1, 2 and 3 each carry ~5.9 MiB of strings. Under a 10 MiB budget,
+  //    any two wide chunks exceed the limit while one chunk fits serially (~8.3 MiB
+  //    peak), so fallback must release all discarded and worker-retained batches
+  //    before Serial starts.
+  {
+    constexpr size_t kPerBatch = 3500;
+    constexpr size_t kWidePerChunk = 4 * kPerBatch;
+    constexpr size_t kTotal = 3 * 32768 + kWidePerChunk;
+    std::vector<Batch> batches;
+    batches.reserve(32);
+    std::vector<size_t> expected_len(kTotal, 2);
+    size_t tiny_cursor = 0;
+    auto next_tiny_key = [&] {
+      while ((tiny_cursor >= 32768 && tiny_cursor < 32768 + kWidePerChunk) ||
+             (tiny_cursor >= 65536 && tiny_cursor < 65536 + kWidePerChunk) ||
+             (tiny_cursor >= 98304)) {
+        ++tiny_cursor;
+      }
+      return tiny_cursor++;
+    };
+    for (size_t b = 0; b < 20; ++b) {
+      const size_t n = b < 16 ? kPerBatch : 3576;
+      std::vector<size_t> keys(n);
+      for (size_t r = 0; r < n; ++r) keys[r] = next_tiny_key();
+      batches.push_back(make_batch(n, [&](size_t r) { return keys[r]; }, 2));
+    }
+    CHECK(tiny_cursor == 98304);
+    for (size_t chunk_base : {size_t{32768}, size_t{65536}, size_t{98304}}) {
+      for (size_t b = 0; b < 4; ++b) {
+        const size_t base = chunk_base + b * kPerBatch;
+        for (size_t r = 0; r < kPerBatch; ++r) expected_len[base + r] = 420;
+        batches.push_back(make_batch(kPerBatch, [&](size_t r) { return base + r; }, 420));
+      }
+    }
+    auto table = Table::FromBatches(schema, std::move(batches));
+
+    auto runtime = MakeTestRuntime({4, 1, 32 << 20});
+    Session session(runtime, 10 << 20);
+    for (int run = 0; run < 4; ++run) {
+      auto stream = session.FromTable(table).Sort({{"k"}}).Stream();
+      uint64_t rows = 0;
+      int64_t prev = -1;
+      while (auto b = stream.Next()) {
+        const auto cols = Columns(*b);
+        for (uint64_t r = 0; r < b->num_rows(); ++r) {
+          int64_t v = 0;
+          std::memcpy(&v, cols[0].values.data() + (cols[0].offset + r) * sizeof(int64_t), sizeof(int64_t));
+          CHECK(v == prev + 1);
+          const auto s = StringAt(cols[1], r);
+          CHECK(s.has_value() && s->size() == expected_len[static_cast<size_t>(v)]);
+          prev = v;
+          ++rows;
+        }
+      }
+      CHECK(rows == kTotal);
+    }
+    CHECK(runtime->stats().working_live_bytes == 0);
+    CHECK(runtime->stats().active_reserved_bytes == 0);
+  }
+
+  // Build 70,000-row skewed table for spill-assisted streaming and collection fallback tests:
+  // Batches 0..15 (tiny 2-byte strings) cover all of chunk 0 ([0, 32768)), the tail of chunk 1,
+  // and all of chunk 2 ([65536, 70000), tiny ~70 KiB so it finishes rapidly before chunk 1).
+  // Batches 16..19 (14,000 rows x 2,048 B = 28.7 MiB) map to chunk 1 ([32768, 46768)).
+  constexpr size_t kSkewPerBatch = 3500;
+  constexpr size_t kSkewTotal = 20 * kSkewPerBatch;
+  std::vector<size_t> skew_expected_len(kSkewTotal, 2);
+  Table skew_table = [&] {
+    std::vector<Batch> batches;
+    batches.reserve(20);
+    size_t tiny_cursor = 0;
+    auto next_tiny_key = [&] {
+      if (tiny_cursor == 32768) tiny_cursor = 32768 + 4 * kSkewPerBatch;
+      return tiny_cursor++;
+    };
+    for (size_t b = 0; b < 16; ++b) {
+      std::vector<size_t> keys(kSkewPerBatch);
+      for (size_t r = 0; r < kSkewPerBatch; ++r) keys[r] = next_tiny_key();
+      batches.push_back(make_batch(kSkewPerBatch, [&](size_t r) { return keys[r]; }, 2));
+    }
+    for (size_t b = 0; b < 4; ++b) {
+      const size_t base = 32768 + b * kSkewPerBatch;
+      for (size_t r = 0; r < kSkewPerBatch; ++r) skew_expected_len[base + r] = 2048;
+      batches.push_back(make_batch(kSkewPerBatch, [&](size_t r) { return base + r; }, 2048));
+    }
+    return Table::FromBatches(schema, std::move(batches));
+  }();
+
+  // 2. Streaming WITH spill enabled under a 16 MiB budget: high enough to avoid any
+  //    ingestion spill (assert total_spilled_bytes == 0), so StartEmit enters ParallelStream.
+  //    Chunk 2 (tiny) finishes before chunk 1 (28.7 MiB) hits ResourceLimit; fallback
+  //    discards chunk 2, frees memory before Serial, halves chunk size, and delivers all rows.
+  const auto spill_dir = MakeTestDirectory("quixote-parallel-materialize-skew-fallback");
+  {
+    auto runtime = MakeTestRuntime({4, 1, 64 << 20, spill_dir});
+    Session session(runtime, 16 << 20);
+    auto stream = session.FromTable(skew_table).Sort({{"k"}}).Stream();
+    uint64_t rows = 0;
+    int64_t prev = -1;
+    while (auto b = stream.Next()) {
+      const auto cols = Columns(*b);
+      for (uint64_t r = 0; r < b->num_rows(); ++r) {
+        int64_t v = 0;
+        std::memcpy(&v, cols[0].values.data() + (cols[0].offset + r) * sizeof(int64_t), sizeof(int64_t));
+        CHECK(v == prev + 1);
+        const auto s = StringAt(cols[1], r);
+        CHECK(s.has_value() && s->size() == skew_expected_len[static_cast<size_t>(v)]);
+        prev = v;
+        ++rows;
+      }
+    }
+    CHECK(rows == kSkewTotal);
+    CHECK(runtime->stats().total_spilled_bytes == 0);
+    CHECK(runtime->stats().working_live_bytes == 0);
+    CHECK(runtime->stats().active_reserved_bytes == 0);
+  }
+
+  // 3a. Collection OOM unwind: same 70,000-row skewed table under 16 MiB (no spill).
+  //     ParallelCollect finishes tiny chunks 0 and 2, chunk 1 hits ResourceLimit,
+  //     rewinds and releases discards, serial retry throws ResourceLimit with zero leaks.
+  {
+    auto runtime = MakeTestRuntime({4, 1, 64 << 20});
+    Session session(runtime, 16 << 20);
+    bool hit_limit = false;
+    try {
+      (void)session.FromTable(skew_table).Sort({{"k"}}).Collect();
+    } catch (const EngineError& error) {
+      hit_limit = error.code() == ErrorCode::ResourceLimit;
+    }
+    CHECK(hit_limit);
+    CHECK(runtime->stats().working_live_bytes == 0);
+    CHECK(runtime->stats().active_reserved_bytes == 0);
+  }
+
+  // 3b. Deterministic ParallelCollect fallback that succeeds after releasing pressure:
+  //     70,000 rows where chunk 0 and chunk 2 are tiny and chunk 1 holds ~7.0 MiB (512 B strings).
+  //     After ingest finishes (so no ingest spill happens), an 8 MiB sibling buffer on the query
+  //     budget forces chunk 1 to fail in ParallelCollect while chunks 0 and 2 succeed. Fallback
+  //     discards chunk 2, frees it before Serial, halves chunk rows, and once the first halved
+  //     serial sub-chunk is counted (impossible before fallback), the sibling buffer releases and
+  //     Serial finishes the complete, ordered 70,000-row table with zero drops or duplicates.
+  {
+    std::vector<size_t> collect_expected_len(kSkewTotal, 2);
+    std::vector<Batch> batches;
+    batches.reserve(20);
+    size_t tiny_cursor = 0;
+    auto next_tiny_key = [&] {
+      if (tiny_cursor == 32768) tiny_cursor = 32768 + 4 * kSkewPerBatch;
+      return tiny_cursor++;
+    };
+    for (size_t b = 0; b < 16; ++b) {
+      std::vector<size_t> keys(kSkewPerBatch);
+      for (size_t r = 0; r < kSkewPerBatch; ++r) keys[r] = next_tiny_key();
+      batches.push_back(make_batch(kSkewPerBatch, [&](size_t r) { return keys[r]; }, 2));
+    }
+    for (size_t b = 0; b < 4; ++b) {
+      const size_t base = 32768 + b * kSkewPerBatch;
+      for (size_t r = 0; r < kSkewPerBatch; ++r) collect_expected_len[base + r] = 512;
+      batches.push_back(make_batch(kSkewPerBatch, [&](size_t r) { return base + r; }, 512));
+    }
+
+    auto runtime = MakeTestRuntime({4, 1, 64 << 20, spill_dir});
+    Session session(runtime, 16 << 20);
+    auto channel = std::make_shared<OutputState>();
+    channel->ordered_output = true;
+    channel->internal_sink = true;
+    channel->max_buffered = batches.size() + 1;
+    for (size_t b = 0; b < batches.size(); ++b) channel->PushBatch(batches[b], b * kSkewPerBatch);
+    channel->finished = true;
+
+    QueryProfiler profiler(RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), 4, 1);
+    auto output = std::make_shared<OutputState>();
+    output->profiler = &profiler;
+    output->op = profiler.Operator("Sort");
+    auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"k"}}));
+    auto invoke = MakeSortPipeline(std::make_shared<Input>(schema, channel), plan, output, true, 4);
+
+    std::mutex pressure_mu;
+    std::optional<MutableBuffer> pressure;
+    bool saw_empty_channel = false;
+    bool pressure_armed = false;
+    bool pressure_released = false;
+    auto query = RuntimeAccess::Start(session,
+        [invoke = std::move(invoke), channel, output, &pressure_mu, &pressure,
+         &saw_empty_channel, &pressure_armed, &pressure_released](QueryState& state, size_t index) {
+          {
+            std::lock_guard lock(pressure_mu);
+            if (!pressure_armed && index == 0) {
+              // Wait until index 0 has already observed empty channel + EOF on an earlier
+              // invocation so input_finished_ is true and MaybeFlush cannot trigger an ingest spill.
+              if (saw_empty_channel) {
+                pressure.emplace(MutableBuffer::Allocate(state.budget(), 8 << 20));
+                pressure_armed = true;
+              } else {
+                std::lock_guard ch_lock(channel->mutex);
+                if (!channel->batch && channel->finished) saw_empty_channel = true;
+              }
+            } else if (pressure_armed && !pressure_released) {
+              // ParallelCollect commits output counts only on completion or fallback;
+              // seeing a non-multiple of 32,768 proves Serial fallback ran and halved output_chunk_rows.
+              const uint64_t out_rows = std::atomic_ref(output->op->op.rows_out).load(std::memory_order_relaxed);
+              if (out_rows > 0 && (out_rows % 32768) != 0) {
+                pressure.reset();
+                pressure_released = true;
+              }
+            }
+          }
+          const auto res = invoke(state, index);
+          bool ready = false;
+          {
+            std::lock_guard lock(output->mutex);
+            ready = output->table.has_value();
+          }
+          if (ready) {
+            if (index == 0) state.Wake();
+            return InvokeResult::Finished;
+          }
+          return res;
+        }, std::nullopt, {}, 4);
+    query->Wait();
+    CHECK(pressure_armed && pressure_released);
+    CHECK(output->table.has_value());
+    CHECK(output->op->op.rows_out == kSkewTotal);
+    CHECK(runtime->stats().total_spilled_bytes == 0);
+    const auto& result = *output->table;
+    CHECK(result.num_rows() == kSkewTotal);
+    int64_t prev = -1;
+    uint64_t rows = 0;
+    for (const auto& batch : result.batches()) {
+      const auto cols = Columns(batch);
+      for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+        int64_t v = 0;
+        std::memcpy(&v, cols[0].values.data() + (cols[0].offset + r) * sizeof(int64_t), sizeof(int64_t));
+        CHECK(v == prev + 1);
+        const auto s = StringAt(cols[1], r);
+        CHECK(s.has_value() && s->size() == collect_expected_len[static_cast<size_t>(v)]);
+        prev = v;
+        ++rows;
+      }
+    }
+    CHECK(rows == kSkewTotal);
+    output->table.reset();
+    CHECK(runtime->stats().working_live_bytes == 0);
+    CHECK(runtime->stats().active_reserved_bytes == 0);
+  }
+
+  // 3c. ParallelCollect WITHOUT spill: 84,000 rows (3 chunks; chunk 0 tiny, chunks 1 and 2
+  //     ~5.0 MiB each). Under a 13.5 MiB budget with a 3.5 MiB sibling buffer held until
+  //     more than chunk 0 has been committed, chunks 1 and 2 cannot coexist in parallel.
+  //     Fallback must release discarded and worker-retained tail chunks before Serial retries
+  //     chunk 1; once chunk 1 commits (> 32,768 rows), the sibling buffer releases and Serial
+  //     finishes chunk 2 without OOM.
+  {
+    constexpr size_t kPerBatch = 3500;
+    constexpr size_t kTotal = 24 * kPerBatch;
+    std::vector<size_t> collect_expected_len(kTotal, 2);
+    std::vector<Batch> batches;
+    batches.reserve(24);
+    size_t tiny_cursor = 0;
+    auto next_tiny_key = [&] {
+      while ((tiny_cursor >= 32768 && tiny_cursor < 32768 + 14000) ||
+             (tiny_cursor >= 65536 && tiny_cursor < 65536 + 14000)) {
+        ++tiny_cursor;
+      }
+      return tiny_cursor++;
+    };
+    for (size_t b = 0; b < 16; ++b) {
+      std::vector<size_t> keys(kPerBatch);
+      for (size_t r = 0; r < kPerBatch; ++r) keys[r] = next_tiny_key();
+      batches.push_back(make_batch(kPerBatch, [&](size_t r) { return keys[r]; }, 2));
+    }
+    for (size_t chunk_base : {size_t{32768}, size_t{65536}}) {
+      for (size_t b = 0; b < 4; ++b) {
+        const size_t base = chunk_base + b * kPerBatch;
+        for (size_t r = 0; r < kPerBatch; ++r) collect_expected_len[base + r] = 360;
+        batches.push_back(make_batch(kPerBatch, [&](size_t r) { return base + r; }, 360));
+      }
+    }
+
+    auto runtime = MakeTestRuntime({4, 1, 64 << 20});
+    Session session(runtime, (13 << 20) + (512 << 10));
+    for (int run = 0; run < 4; ++run) {
+      auto channel = std::make_shared<OutputState>();
+      channel->ordered_output = true;
+      channel->internal_sink = true;
+      channel->max_buffered = batches.size() + 1;
+      for (size_t b = 0; b < batches.size(); ++b) channel->PushBatch(batches[b], b * kPerBatch);
+      channel->finished = true;
+
+      QueryProfiler profiler(RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), 4, 1);
+      auto output = std::make_shared<OutputState>();
+      output->profiler = &profiler;
+      output->op = profiler.Operator("Sort");
+      auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"k"}}));
+      auto invoke = MakeSortPipeline(std::make_shared<Input>(schema, channel), plan, output, true, 4);
+
+      std::mutex pressure_mu;
+      std::optional<MutableBuffer> pressure;
+      bool saw_empty_channel = false;
+      bool pressure_armed = false;
+      bool pressure_released = false;
+      auto query = RuntimeAccess::Start(session,
+          [invoke = std::move(invoke), channel, output, &pressure_mu, &pressure,
+           &saw_empty_channel, &pressure_armed, &pressure_released](QueryState& state, size_t index) {
+            {
+              std::lock_guard lock(pressure_mu);
+              if (!pressure_armed && index == 0) {
+                if (saw_empty_channel) {
+                  pressure.emplace(MutableBuffer::Allocate(state.budget(), (3 << 20) + (512 << 10)));
+                  pressure_armed = true;
+                } else {
+                  std::lock_guard ch_lock(channel->mutex);
+                  if (!channel->batch && channel->finished) saw_empty_channel = true;
+                }
+              } else if (pressure_armed && !pressure_released) {
+                const uint64_t out_rows = std::atomic_ref(output->op->op.rows_out).load(std::memory_order_relaxed);
+                if (out_rows > 32768) {
+                  pressure.reset();
+                  pressure_released = true;
+                }
+              }
+            }
+            const auto res = invoke(state, index);
+            bool ready = false;
+            {
+              std::lock_guard lock(output->mutex);
+              ready = output->table.has_value();
+            }
+            if (ready) {
+              if (index == 0) state.Wake();
+              return InvokeResult::Finished;
+            }
+            return res;
+          }, std::nullopt, {}, 4);
+      query->Wait();
+      CHECK(pressure_armed && pressure_released);
+      CHECK(output->table.has_value());
+      CHECK(output->op->op.rows_out == kTotal);
+      const auto& result = *output->table;
+      CHECK(result.num_rows() == kTotal);
+      int64_t prev = -1;
+      uint64_t rows = 0;
+      for (const auto& batch : result.batches()) {
+        const auto cols = Columns(batch);
+        for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+          int64_t v = 0;
+          std::memcpy(&v, cols[0].values.data() + (cols[0].offset + r) * sizeof(int64_t), sizeof(int64_t));
+          CHECK(v == prev + 1);
+          const auto s = StringAt(cols[1], r);
+          CHECK(s.has_value() && s->size() == collect_expected_len[static_cast<size_t>(v)]);
+          prev = v;
+          ++rows;
+        }
+      }
+      CHECK(rows == kTotal);
+      output->table.reset();
+    }
+    CHECK(runtime->stats().working_live_bytes == 0);
+    CHECK(runtime->stats().active_reserved_bytes == 0);
+  }
+  std::filesystem::remove_all(spill_dir);
+}
+
 int main() {
   ParallelTopKTests();
   ParallelTopKWideRowBudgetTests();
+  ParallelSortMaterializeCollectAndStream();
+  ParallelSortMaterializeStreamCloseAndLimitStop();
+  ParallelSortMaterializeNarrowDecimals();
+  ParallelSortMaterializeStringFallbackUnderTightBudget();
+  ParallelSortMaterializeSkewedTightBudgetFallback();
   UnorderedOrdinalSortPreservesTies();
   UnorderedOrdinalSpillSortPreservesTies();
   ShortQueryRunsDuringWindowReduction(false);

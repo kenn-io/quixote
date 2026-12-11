@@ -1395,6 +1395,43 @@ Still open at 64 cores:
   decoded inside Vortex and not charged to the budget. No seven-block series
   or Apple Silicon run.
 
+## Sort and window throughput
+
+- Parallel sort materialization (`feature/parallel-sort-materialize`): `SortState`
+  now materializes sorted 32,768-row output chunks in parallel across all
+  available contexts (direct indexed slots for collection and a bounded ordered
+  ring for streaming and internal channels, with per-worker `BudgetResource`
+  scratch and automatic serial fallback on `ResourceLimit`). `MaterializeRows`
+  resolves string offsets once into a scratch span array with 32-row prefetch
+  tiles for both offsets and payloads (falling back to two-pass `MakeStrings`
+  when budget is tight), prefetches fixed-width and decimal gathers in 32-row
+  tiles, skips validity allocation and output zeroing when no input batch has
+  nulls, and preserves 4- and 8-byte decimal storage when writing to streaming
+  internal sinks (`Sort -> Window`, `Sort -> ParquetWrite`, `Sort -> Project`).
+  Screen on a shared Linux x86-64 host, SF 10 Parquet, 16 CPU threads / 2 I/O
+  threads, three alternating rounds of `87f67b8` and the branch (medians):
+  - `orders` 15M rows, 2 string columns (`o_clerk`, `o_comment`) collect:
+    4,119 to 1,644 ms (2.51x), voluntary context switches 13,444 to 4,430;
+    stream: 3,848 to 1,685 ms (2.28x), voluntary context switches 23,653 to
+    5,739; 1-thread control: 5,769 to 4,752 ms (1.21x).
+  - `customer` 1.5M rows, 3 string columns: 575 to 186 ms (3.09x); 1-thread
+    control: 877 to 715 ms (1.23x).
+  - `orders` 15M rows, 4 fixed/decimal columns: 1,806 to 1,152 ms (1.57x);
+    1-thread control: 2,426 to 2,362 ms (1.03x).
+  - `orders` 15M rows, 1 int column (`ORDER BY o_orderdate, o_orderkey`):
+    1,796 to 1,492 ms (1.20x), voluntary context switches 28,057 to 18,108.
+  - `sum(o_totalprice) OVER (PARTITION BY o_custkey)` (15M rows): 2,087 to
+    1,590 ms (1.31x), peak working memory 819 to 705 MiB (-114 MiB), voluntary
+    context switches 111,579 to 98,124.
+  - `rank() OVER (ORDER BY c_acctbal DESC)` (1.5M rows): 217 to 182 ms (1.20x),
+    peak working memory 90 to 82 MiB.
+  - TPC-H Q01-Q22 SF 10 (SQL, 16 threads): 22/22 passed, SIMD audit pass,
+    total 2,612 to 2,622 ms (+0.38%).
+  Remaining gap: sort ingest and `KeyOrder` ordering still run on one context
+  (about 1.2 s of the 1.49 s remaining on `orders`), and `Window` still runs on
+  one context with `Cell`/`Pack`. Linux x86-64 screen only; no Apple Silicon or
+  seven-block series run yet.
+
 ## Windows
 
 - clang-cl (LLVM 23.1.6) with the MSVC runtime builds core, Parquet, the ADBC

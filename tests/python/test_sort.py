@@ -594,3 +594,103 @@ def test_sorted_rows_keep_decimals_stored_in_fewer_bytes(tmp_path):
         # The scan alone, where every batch stores the column narrow.
         alone = pa.table(session.sql("SELECT * FROM scanned ORDER BY id").collect())
         assert alone.to_pydict() == tables[0].sort_by("id").to_pydict()
+
+
+@pytest.mark.parametrize("mode", ["collect", "stream"])
+def test_parallel_sort_materialize_strings_and_nulls(mode):
+    import random
+
+    rng = random.Random(20260401)
+    rows = 100_000  # Spans 4 output chunks of 32,768 rows.
+    keys = [None if i % 19 == 0 else rng.randrange(-500, 500) for i in range(rows)]
+    stems = ["", "x", "a\x00b", "prefix-é-", "z" * 200]
+    texts = [None if i % 13 == 0 else stems[i % len(stems)] + str(i % 97) for i in range(rows)]
+    large_texts = [None if i % 11 == 0 else stems[(i + 2) % len(stems)] + str(i % 53) for i in range(rows)]
+    bins = [None if t is None else t.encode("utf-8") for t in texts]
+    table = pa.table({
+        "k": pa.array(keys, pa.int64()),
+        "id": pa.array(range(rows), pa.int64()),
+        "s": pa.array(texts, pa.string()),
+        "ls": pa.array(large_texts, pa.large_string()),
+        "b": pa.array(bins, pa.binary()),
+    })
+    # Slice and split into multiple uneven batches to exercise non-zero column offsets.
+    sliced = table.slice(7)
+    batches = pa.Table.from_batches(
+        [b for at in range(0, len(sliced), 7919) for b in sliced.slice(at, 7919).to_batches()]
+    )
+    expected = sliced.sort_by([("k", "ascending"), ("id", "ascending")])
+    with make_runtime(cpu_threads=4) as rt, qe.Session(rt) as session:
+        q = session.from_arrow(batches).sort("k")
+        if mode == "collect":
+            actual = pa.table(q.collect())
+        else:
+            actual = pa.table(q.stream())
+        assert actual.equals(expected)
+        assert rt.stats()["working_live_bytes"] == 0
+
+
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="Parquet component")
+def test_parallel_sort_narrow_decimals_internal_and_public(tmp_path):
+    import random
+    import pyarrow.parquet as pq
+
+    rng = random.Random(20260402)
+    rows = 100_000
+    groups = [rng.randrange(0, 2000) for _ in range(rows)]
+    keys = [rng.randrange(-10000, 10000) for _ in range(rows)]
+    d4 = pa.array(
+        [None if i % 17 == 0 else Decimal(rng.randrange(-50000, 50000)).scaleb(-2) for i in range(rows)],
+        pa.decimal128(9, 2),
+    )
+    d8 = pa.array(
+        [None if i % 23 == 0 else Decimal(rng.randrange(-10**11, 10**11)).scaleb(-2) for i in range(rows)],
+        pa.decimal128(15, 2),
+    )
+    d16 = pa.array(
+        [None if i % 29 == 0 else Decimal(rng.randrange(-10**25, 10**25)).scaleb(-4) for i in range(rows)],
+        pa.decimal128(30, 4),
+    )
+    tbl = pa.table({"id": pa.array(range(rows), pa.int64()), "g": pa.array(groups, pa.int32()),
+                    "k": pa.array(keys, pa.int32()), "d4": d4, "d8": d8, "d16": d16})
+    path = tmp_path / "decimals.parquet"
+    pq.write_table(tbl, path, row_group_size=25000, use_dictionary=False, store_decimal_as_integer=True)
+
+    expected_sorted = tbl.sort_by([("k", "ascending"), ("id", "ascending")])
+    # Compute reference group sums for window check.
+    sum_d4: dict[int, Decimal | None] = {}
+    sum_d8: dict[int, Decimal | None] = {}
+    for g, v4, v8 in zip(groups, d4.to_pylist(), d8.to_pylist()):
+        if v4 is not None:
+            sum_d4[g] = v4 if g not in sum_d4 or sum_d4[g] is None else sum_d4[g] + v4
+        elif g not in sum_d4:
+            sum_d4[g] = None
+        if v8 is not None:
+            sum_d8[g] = v8 if g not in sum_d8 or sum_d8[g] is None else sum_d8[g] + v8
+        elif g not in sum_d8:
+            sum_d8[g] = None
+
+    with make_runtime(cpu_threads=4, io_threads=2) as rt, qe.Session(rt) as session:
+        session.register("p", str(path))
+        # 1. Public collect and stream must canonicalize decimals cleanly across multiple chunks.
+        pub_collect = pa.table(session.sql("SELECT id, g, k, d4, d8, d16 FROM p ORDER BY k, id").collect())
+        assert pub_collect.equals(expected_sorted)
+        pub_stream = pa.table(session.sql("SELECT id, g, k, d4, d8, d16 FROM p ORDER BY k, id").stream())
+        assert pub_stream.equals(expected_sorted)
+
+        # 2. Internal Sort -> Window -> canonical projection preserves exact sums and values.
+        win = pa.table(session.sql(
+            "SELECT id, g, d4, d8, sum(d4) OVER (PARTITION BY g) AS s4, "
+            "sum(d8) OVER (PARTITION BY g) AS s8 FROM p"
+        ).collect()).sort_by("id")
+        assert win["d4"].equals(tbl["d4"])
+        assert win["d8"].equals(tbl["d8"])
+        assert win["s4"].to_pylist() == [sum_d4[g] for g in groups]
+        assert win["s8"].to_pylist() == [sum_d8[g] for g in groups]
+
+        # 3. Internal Sort -> ParquetWrite round-trip preserves exact narrow decimals.
+        out_path = tmp_path / "sorted.parquet"
+        session.sql("SELECT id, g, k, d4, d8, d16 FROM p ORDER BY k, id").write_parquet(str(out_path))
+        roundtrip = pq.read_table(out_path)
+        assert roundtrip.equals(expected_sorted)
+        assert rt.stats()["working_live_bytes"] == 0

@@ -301,17 +301,21 @@ class SortState {
  public:
   SortState(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
       std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
-      std::shared_ptr<OutputState> output, bool collect,
+      std::shared_ptr<OutputState> output, bool collect, std::size_t contexts = 1,
       bool track_row_ordinals = false, uint64_t next_row_ordinal = 0)
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(std::move(input)),
         plan_(std::move(plan)), output_(std::move(output)), collect_(collect),
         unordered_input_(input_->channel && !input_->channel->ordered_output),
         spill_ordinals_(unordered_input_ || track_row_ordinals),
+        contexts_(std::max<std::size_t>(1, contexts)),
         batches_(resource_.get()), order_(resource_.get()), batch_numbers_(resource_.get()),
         buffered_(resource_.get()), buffered_ordinals_(resource_.get()),
         next_row_ordinal_(next_row_ordinal),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
-        collected_(collected_resource_.get()) {
+        collected_(collected_resource_.get()),
+        emit_collected_(collected_resource_.get()),
+        emit_ring_(resource_.get()),
+        emit_resources_(resource_.get()) {
     if (!input_->channel) throw EngineError(ErrorCode::Internal, "sort requires a stage channel");
     heap_ = plan_->row_limit && *plan_->row_limit <= RowOrder::run_rows;
     if (heap_) position_ = plan_->row_offset;
@@ -336,9 +340,14 @@ class SortState {
     if (external_ && !external_->runs.empty()) ScheduleMerge();
   }
 
-  InvokeResult Invoke(QueryState& query) {
+  InvokeResult Invoke(QueryState& query, std::size_t index = 0) {
     if (query.IsTerminal()) return InvokeResult::Cancelled;
-    if (output_->stopped) return InvokeResult::Finished;
+    if (output_->stopped) return StopEmit();
+    const auto mode = emit_mode_.load(std::memory_order_acquire);
+    if (mode == EmitMode::Done) return collect_ ? InvokeResult::Waiting : InvokeResult::Finished;
+    if (mode == EmitMode::ParallelCollect) return ParallelCollectStep(query, index);
+    if (mode == EmitMode::ParallelStream) return ParallelStreamStep(query, index);
+    if (index != 0) return InvokeResult::Waiting;
     if (external_ && external_->merge_count) return MergeStep(query);
     if (external_ && external_->flush && sorted_) return WriteRun(query);
     if ((!external_ || !external_->flush) && !pending_ && !buffered_.empty()) {
@@ -483,15 +492,25 @@ class SortState {
       return InvokeResult::Ready;
     }
 
+    if (emit_mode_.load(std::memory_order_acquire) == EmitMode::Pending) {
+      const auto started = StartEmit(query);
+      if (started == EmitMode::Done) return collect_ ? InvokeResult::Waiting : InvokeResult::Finished;
+      if (started == EmitMode::ParallelCollect) return ParallelCollectStep(query, 0);
+      if (started == EmitMode::ParallelStream) return ParallelStreamStep(query, 0);
+      if (query.IsTerminal()) return InvokeResult::Cancelled;
+      if (output_->stopped) return InvokeResult::Finished;
+    }
+
     {
       std::lock_guard lock(output_->mutex);
       if (output_->failed) return InvokeResult::Cancelled;
-      if (output_->batch) return output_->BlockProducer();
+      const bool full = output_->max_buffered > 1 ? output_->Full() : output_->batch.has_value();
+      if (!collect_ && full) return output_->BlockProducer();
     }
-    ProfileScope publish(output_->op);
+    ProfileScope publish(output_->op, "Sort.Materialize");
     const size_t output_rows = std::min<uint64_t>(plan_->row_limit.value_or(UINT64_MAX), order_.rows.size());
     if (position_ < output_rows) {
-      const auto chunk = external_ ? external_->output_chunk_rows : 32768;
+      const auto chunk = external_ ? external_->output_chunk_rows : kEmitChunkRows;
       const auto count = std::min(chunk, output_rows - position_);
       std::optional<Batch> batch;
       try {
@@ -505,6 +524,11 @@ class SortState {
       }
       position_ += count;
       return Publish(std::move(*batch));
+    }
+    if (!collect_ && !output_->internal_sink) {
+      std::lock_guard lock(output_->mutex);
+      if (output_->failed) return InvokeResult::Cancelled;
+      if (output_->batch) return output_->BlockProducer();
     }
     // Foreign release callbacks and exported-buffer accounting can synchronously
     // pump cancellation, whose hook needs output_->mutex.
@@ -520,6 +544,7 @@ class SortState {
       if (output_->failed) return InvokeResult::Cancelled;
       output_->table.emplace(std::move(table));
       published_ = true;
+      emit_mode_.store(EmitMode::Done, std::memory_order_release);
       output_->Notify();
       return InvokeResult::Waiting;
     }
@@ -527,6 +552,7 @@ class SortState {
       std::lock_guard lock(output_->mutex);
       if (output_->failed) return InvokeResult::Cancelled;
       output_->finished = true;
+      emit_mode_.store(EmitMode::Done, std::memory_order_release);
       output_->Notify();
     }
     query.Wake();
@@ -534,14 +560,681 @@ class SortState {
   }
 
  private:
+  static constexpr std::size_t kEmitChunkRows = 32768;
+  enum class EmitMode : uint8_t { Pending, Serial, ParallelCollect, ParallelStream, Done };
+  struct EmitSlot {
+    std::optional<Batch> batch;
+    std::size_t begin = 0, count = 0;
+    uint64_t ordinal = 0;
+    bool active = false, ready = false;
+  };
+
   InvokeResult Publish(Batch batch) {
     std::lock_guard lock(output_->mutex);
     if (output_->failed) return InvokeResult::Cancelled;
     output_->CountOutput(batch.num_rows());
     if (collect_) collected_.push_back(std::move(batch));
+    else if (output_->max_buffered > 1) output_->PushBatch(std::move(batch));
     else output_->batch.emplace(std::move(batch));
     output_->Notify();
     return InvokeResult::Ready;
+  }
+
+  uint64_t EstimateEmitChunkBytes(std::size_t chunk_rows) const {
+    const bool preserve_narrow = output_->internal_sink && !collect_;
+    uint64_t sampled_rows = 0, sampled_bytes = 0;
+    std::size_t sampled_batches = 0;
+    for (const auto& batch : batches_) {
+      const auto rows = batch.num_rows();
+      if (!rows) continue;
+      const auto cols = Columns(batch);
+      for (std::size_t c = 0; c < plan_->schema.fields.size(); ++c) {
+        const auto& field = plan_->schema.fields[c];
+        const auto& col = cols[c];
+        if (field.type.has_byte_offsets()) {
+          sampled_bytes += static_cast<uint64_t>(
+              StringOffset(col, col.offset + rows) - StringOffset(col, col.offset));
+          sampled_bytes += rows * col.offset_width;
+        } else if (field.type.is_nested()) {
+          sampled_bytes += ColumnRangeBytes(field.type, col, 0, rows);
+        } else if (field.type == Type::Boolean) {
+          sampled_bytes += (rows + 7) / 8;
+        } else {
+          const uint64_t w = (preserve_narrow && col.value_width) ? col.value_width : ValueBitWidth(field.type) / 8;
+          sampled_bytes += rows * w;
+        }
+        if (col.validity.size()) sampled_bytes += (rows + 7) / 8;
+      }
+      sampled_rows += rows;
+      if (++sampled_batches == 16) break;
+    }
+    const uint64_t per_row = sampled_rows ? std::max<uint64_t>(8, (sampled_bytes + sampled_rows - 1) / sampled_rows) : 64;
+    return per_row * chunk_rows;
+  }
+
+  EmitMode StartEmit(QueryState& query) {
+    emit_output_rows_ = std::min<uint64_t>(plan_->row_limit.value_or(UINT64_MAX), order_.rows.size());
+    const std::size_t remaining = emit_output_rows_ > position_ ? emit_output_rows_ - position_ : 0;
+    const std::size_t chunk = external_ ? external_->output_chunk_rows : kEmitChunkRows;
+    if (contexts_ <= 1 || remaining <= chunk || (external_ && external_->final_merge)) {
+      emit_mode_.store(EmitMode::Serial, std::memory_order_release);
+      return EmitMode::Serial;
+    }
+    const std::size_t chunks = (remaining + chunk - 1) / chunk;
+    const auto& st = *budget_->state();
+    const uint64_t used = st.used.load(std::memory_order_relaxed);
+    const uint64_t headroom = st.limit > used ? st.limit - used : 0;
+    const bool has_strings = std::ranges::any_of(plan_->schema.fields, [](const Field& f) {
+      return f.type.has_byte_offsets();
+    });
+    const uint64_t scratch_per_worker = has_strings ? (uint64_t(chunk) * 16 + (64ULL << 10)) : (64ULL << 10);
+    const uint64_t per_worker = EstimateEmitChunkBytes(chunk) + scratch_per_worker;
+    const uint64_t usable = headroom / 2;
+    const std::size_t budget_slots = per_worker ? static_cast<std::size_t>(usable / per_worker) : contexts_ * 2;
+    const std::size_t workers = std::min({contexts_, chunks, budget_slots});
+    if (workers < 2) {
+      emit_mode_.store(EmitMode::Serial, std::memory_order_release);
+      return EmitMode::Serial;
+    }
+    try {
+      emit_resources_.clear();
+      emit_resources_.reserve(workers);
+      for (std::size_t i = 0; i < workers; ++i)
+        emit_resources_.push_back(std::make_shared<BudgetResource>(budget_));
+      emit_workers_ = workers;
+      emit_chunk_rows_ = chunk;
+      emit_start_pos_ = position_;
+      emit_total_chunks_ = chunks;
+      emit_in_flight_ = 0;
+      emit_serial_fallback_ = false;
+      emit_finishing_ = false;
+      emit_ring_waiters_ = false;
+      if (collect_) {
+        collected_.reserve(collected_.size() + chunks);
+        emit_collected_.assign(chunks, std::nullopt);
+        emit_next_chunk_ = 0;
+        emit_done_chunks_ = 0;
+        emit_rewind_chunk_ = SIZE_MAX;
+        emit_mode_.store(EmitMode::ParallelCollect, std::memory_order_release);
+      } else {
+        const std::size_t ring_size = std::clamp<std::size_t>(budget_slots, workers, std::min(chunks, workers * 2));
+        emit_ring_.assign(ring_size, EmitSlot{});
+        emit_next_pos_ = position_;
+        emit_next_ordinal_ = 0;
+        emit_drain_ordinal_ = 0;
+        emit_rewind_ordinal_ = UINT64_MAX;
+        emit_rewind_pos_ = 0;
+        emit_mode_.store(EmitMode::ParallelStream, std::memory_order_release);
+      }
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+      std::pmr::vector<std::optional<Batch>>(collected_resource_.get()).swap(emit_collected_);
+      std::pmr::vector<EmitSlot>(resource_.get()).swap(emit_ring_);
+      std::pmr::vector<std::shared_ptr<BudgetResource>>(resource_.get()).swap(emit_resources_);
+      emit_mode_.store(EmitMode::Serial, std::memory_order_release);
+      return EmitMode::Serial;
+    }
+    query.Wake();
+    return emit_mode_.load(std::memory_order_acquire);
+  }
+
+  void ReleaseEmitInputs() {
+    std::pmr::vector<std::optional<Batch>>(collected_resource_.get()).swap(emit_collected_);
+    std::pmr::vector<EmitSlot>(resource_.get()).swap(emit_ring_);
+    std::pmr::vector<std::shared_ptr<BudgetResource>>(resource_.get()).swap(emit_resources_);
+    std::pmr::vector<uint64_t>(resource_.get()).swap(batch_numbers_);
+    batches_.clear();
+    std::pmr::vector<Batch>(resource_.get()).swap(batches_);
+    std::pmr::vector<SortRow>(resource_.get()).swap(order_.rows);
+  }
+
+  InvokeResult StopEmit() {
+    const auto mode = emit_mode_.load(std::memory_order_acquire);
+    if (mode == EmitMode::ParallelCollect || mode == EmitMode::ParallelStream) {
+      bool release = false;
+      {
+        std::lock_guard lock(emit_mutex_);
+        if (emit_in_flight_ == 0 && !emit_finishing_) {
+          emit_finishing_ = true;
+          emit_mode_.store(EmitMode::Done, std::memory_order_release);
+          release = true;
+        }
+      }
+      if (release) ReleaseEmitInputs();
+    }
+    return InvokeResult::Finished;
+  }
+
+  Batch MaterializeRange(std::size_t worker, std::size_t begin, std::size_t count) {
+    const bool preserve_narrow = output_->internal_sink && !collect_;
+    return MaterializeRows(budget_, emit_resources_[worker].get(), plan_->schema, batches_,
+                           std::span(order_.rows).subspan(begin, count), preserve_narrow);
+  }
+
+  InvokeResult ParallelCollectStep(QueryState& query, std::size_t index) {
+    if (index >= emit_workers_) return InvokeResult::Waiting;
+    std::size_t chunk_id = SIZE_MAX;
+    bool transition_serial = false;
+    std::vector<Batch> discards;
+    {
+      std::lock_guard lock(emit_mutex_);
+      const auto mode = emit_mode_.load(std::memory_order_acquire);
+      if (mode == EmitMode::Done) return InvokeResult::Waiting;
+      if (mode == EmitMode::Serial) return index == 0 ? InvokeResult::Ready : InvokeResult::Waiting;
+      if (output_->failed) return InvokeResult::Cancelled;
+      if (emit_finishing_) return InvokeResult::Waiting;
+      if (emit_serial_fallback_) {
+        if (emit_in_flight_ == 0 && !emit_finishing_) {
+          FinishCollectSerialFallbackLocked(discards);
+          transition_serial = true;
+        }
+      } else if (emit_next_chunk_ < emit_total_chunks_) {
+        chunk_id = emit_next_chunk_++;
+        ++emit_in_flight_;
+      }
+    }
+    if (transition_serial) return CompleteSerialFallback(query, index, discards);
+    discards.clear();
+    if (chunk_id == SIZE_MAX) return InvokeResult::Waiting;
+
+    struct InFlightGuard {
+      SortState& self;
+      QueryState& query;
+      bool active = true;
+      ~InFlightGuard() {
+        if (!active) return;
+        {
+          std::lock_guard lock(self.emit_mutex_);
+          if (self.emit_in_flight_) --self.emit_in_flight_;
+        }
+        query.Wake();
+      }
+    } guard{*this, query};
+
+    const std::size_t begin = emit_start_pos_ + chunk_id * emit_chunk_rows_;
+    const std::size_t count = std::min(emit_chunk_rows_, emit_output_rows_ - begin);
+    std::optional<Batch> batch;
+    bool hit_limit = false;
+    {
+      ProfileScope phase(output_->op, "Sort.Materialize");
+      try {
+        batch.emplace(MaterializeRange(index, begin, count));
+      } catch (const EngineError& error) {
+        if (error.code() != ErrorCode::ResourceLimit) throw;
+        hit_limit = true;
+      }
+    }
+
+    bool finish_table = false;
+    bool more = false;
+    bool stopped_release = false;
+    bool cancelled = false;
+    bool deferred_discard = false;
+    {
+      std::lock_guard lock(emit_mutex_);
+      if (output_->failed || query.IsTerminal()) {
+        guard.active = false;
+        --emit_in_flight_;
+        cancelled = true;
+        if (batch) {
+          discards.push_back(*batch);
+          batch.reset();
+        }
+      } else if (output_->stopped) {
+        guard.active = false;
+        --emit_in_flight_;
+        if (batch) {
+          discards.push_back(*batch);
+          batch.reset();
+        }
+        if (emit_in_flight_ == 0 && !emit_finishing_) {
+          emit_finishing_ = true;
+          emit_mode_.store(EmitMode::Done, std::memory_order_release);
+          stopped_release = true;
+        }
+      } else if (hit_limit || emit_serial_fallback_) {
+        if (hit_limit) {
+          emit_serial_fallback_ = true;
+          if (chunk_id < emit_rewind_chunk_) {
+            const std::size_t prev = std::min(emit_rewind_chunk_, emit_collected_.size());
+            emit_rewind_chunk_ = chunk_id;
+            for (std::size_t c = chunk_id; c < prev; ++c) {
+              if (emit_collected_[c]) {
+                discards.push_back(*emit_collected_[c]);
+                emit_collected_[c].reset();
+              }
+            }
+          }
+        } else if (chunk_id < emit_rewind_chunk_) {
+          emit_collected_[chunk_id].emplace(*batch);
+          batch.reset();
+        } else {
+          discards.push_back(*batch);
+          batch.reset();
+        }
+        if (emit_in_flight_ == 1 && !emit_finishing_) {
+          guard.active = false;
+          --emit_in_flight_;
+          FinishCollectSerialFallbackLocked(discards);
+          transition_serial = true;
+        } else if (!discards.empty()) {
+          // Keep emit_in_flight_ held until discarded batches release their
+          // budget outside locks so serial retry cannot start early.
+          deferred_discard = true;
+        } else {
+          guard.active = false;
+          --emit_in_flight_;
+        }
+      } else {
+        guard.active = false;
+        --emit_in_flight_;
+        emit_collected_[chunk_id].emplace(*batch);
+        batch.reset();
+        const std::size_t done = ++emit_done_chunks_;
+        if (done == emit_total_chunks_ && !emit_finishing_) {
+          emit_finishing_ = true;
+          finish_table = true;
+        } else {
+          more = emit_next_chunk_ < emit_total_chunks_;
+        }
+      }
+    }
+    if (deferred_discard) {
+      discards.clear();
+      {
+        std::lock_guard lock(emit_mutex_);
+        guard.active = false;
+        --emit_in_flight_;
+        if (output_->failed || query.IsTerminal()) {
+          cancelled = true;
+        } else if (output_->stopped) {
+          if (emit_in_flight_ == 0 && !emit_finishing_) {
+            emit_finishing_ = true;
+            emit_mode_.store(EmitMode::Done, std::memory_order_release);
+            stopped_release = true;
+          }
+        } else if (emit_serial_fallback_ && emit_in_flight_ == 0 && !emit_finishing_) {
+          FinishCollectSerialFallbackLocked(discards);
+          transition_serial = true;
+        }
+      }
+    }
+    if (transition_serial) return CompleteSerialFallback(query, index, discards);
+    discards.clear();
+    if (cancelled) return InvokeResult::Cancelled;
+    if (stopped_release) {
+      ReleaseEmitInputs();
+      return InvokeResult::Finished;
+    }
+    if (finish_table) {
+      collected_.reserve(collected_.size() + emit_collected_.size());
+      for (auto& slot : emit_collected_) {
+        if (slot) {
+          output_->CountOutput(slot->num_rows());
+          collected_.push_back(*slot);
+          slot.reset();
+        }
+      }
+      ReleaseEmitInputs();
+      if (query.IsTerminal()) return InvokeResult::Cancelled;
+      auto table = MakeTable(plan_->schema, collected_resource_, std::move(collected_));
+      {
+        std::lock_guard lock(output_->mutex);
+        if (output_->failed) return InvokeResult::Cancelled;
+        output_->table.emplace(std::move(table));
+        published_ = true;
+        emit_mode_.store(EmitMode::Done, std::memory_order_release);
+        output_->Notify();
+      }
+      query.Wake();
+      return InvokeResult::Waiting;
+    }
+    if (output_->stopped) return InvokeResult::Finished;
+    return more ? InvokeResult::Ready : InvokeResult::Waiting;
+  }
+
+  // Keeps emit_mode_ in the parallel state with emit_finishing_ = true until
+  // CompleteSerialFallback releases all discarded batches and scratch outside
+  // locks, preventing context 0 from starting serial emit before budget frees.
+  void FinishCollectSerialFallbackLocked(std::vector<Batch>& discards) {
+    emit_finishing_ = true;
+    const std::size_t keep = std::min(emit_rewind_chunk_, emit_collected_.size());
+    for (std::size_t c = 0; c < keep; ++c) {
+      if (emit_collected_[c]) {
+        output_->CountOutput(emit_collected_[c]->num_rows());
+        collected_.push_back(*emit_collected_[c]);
+        emit_collected_[c].reset();
+      }
+    }
+    for (std::size_t c = keep; c < emit_collected_.size(); ++c) {
+      if (emit_collected_[c]) {
+        discards.push_back(*emit_collected_[c]);
+        emit_collected_[c].reset();
+      }
+    }
+    position_ = emit_start_pos_ + keep * emit_chunk_rows_;
+    if (external_ && emit_chunk_rows_ > 1) external_->output_chunk_rows = emit_chunk_rows_ / 2;
+  }
+
+  InvokeResult CompleteSerialFallback(QueryState& query, std::size_t index,
+                                      std::vector<Batch>& discards) {
+    discards.clear();
+    std::pmr::vector<std::optional<Batch>>(collected_resource_.get()).swap(emit_collected_);
+    std::pmr::vector<EmitSlot>(resource_.get()).swap(emit_ring_);
+    std::pmr::vector<std::shared_ptr<BudgetResource>>(resource_.get()).swap(emit_resources_);
+    if (query.IsTerminal()) return InvokeResult::Cancelled;
+    emit_mode_.store(EmitMode::Serial, std::memory_order_release);
+    query.Wake();
+    return index == 0 ? InvokeResult::Ready : InvokeResult::Waiting;
+  }
+
+  void DrainRingLocked(bool& drained_any, bool& output_blocked, bool& output_failed) {
+    const std::size_t ring_size = emit_ring_.size();
+    const bool multi = output_->max_buffered > 1;
+    while (emit_drain_ordinal_ < emit_next_ordinal_) {
+      if (emit_serial_fallback_ && emit_drain_ordinal_ >= emit_rewind_ordinal_) break;
+      auto& slot = emit_ring_[emit_drain_ordinal_ % ring_size];
+      if (!slot.active || !slot.ready || slot.ordinal != emit_drain_ordinal_) break;
+      {
+        std::lock_guard out_lock(output_->mutex);
+        if (output_->failed) { output_failed = true; return; }
+        const bool full = multi ? output_->Full() : output_->batch.has_value();
+        if (full) {
+          output_->BlockProducer();
+          output_blocked = true;
+          return;
+        }
+        output_->CountOutput(slot.batch->num_rows());
+        if (multi) output_->PushBatch(*slot.batch);
+        else output_->batch.emplace(*slot.batch);
+        slot.batch.reset();
+        output_->Notify();
+      }
+      slot = {};
+      ++emit_drain_ordinal_;
+      drained_any = true;
+    }
+  }
+
+  void FinishStreamSerialFallbackLocked(std::vector<Batch>& discards) {
+    emit_finishing_ = true;
+    for (auto& slot : emit_ring_) {
+      if (slot.batch) {
+        discards.push_back(*slot.batch);
+        slot.batch.reset();
+      }
+      slot = {};
+    }
+    position_ = emit_rewind_pos_;
+    if (external_ && emit_chunk_rows_ > 1) external_->output_chunk_rows = emit_chunk_rows_ / 2;
+  }
+
+  InvokeResult FinishParallelStream(QueryState& query) {
+    ReleaseEmitInputs();
+    if (query.IsTerminal()) return InvokeResult::Cancelled;
+    {
+      std::lock_guard lock(output_->mutex);
+      if (output_->failed) return InvokeResult::Cancelled;
+      output_->finished = true;
+      emit_mode_.store(EmitMode::Done, std::memory_order_release);
+      output_->Notify();
+    }
+    query.Wake();
+    return InvokeResult::Finished;
+  }
+
+  InvokeResult ParallelStreamStep(QueryState& query, std::size_t index) {
+    if (index >= emit_workers_) {
+      return emit_mode_.load(std::memory_order_acquire) == EmitMode::Done
+          ? InvokeResult::Finished : InvokeResult::Waiting;
+    }
+    bool claimed = false, drained_any = false, output_blocked = false, output_failed = false;
+    bool finish_stream = false, transition_serial = false, wake_peers = false;
+    std::size_t begin = 0, count = 0;
+    uint64_t ord = 0;
+    std::vector<Batch> discards;
+    {
+      std::lock_guard lock(emit_mutex_);
+      const auto mode = emit_mode_.load(std::memory_order_acquire);
+      if (mode == EmitMode::Done) return InvokeResult::Finished;
+      if (mode == EmitMode::Serial) return index == 0 ? InvokeResult::Ready : InvokeResult::Waiting;
+      if (emit_finishing_) return InvokeResult::Waiting;
+      DrainRingLocked(drained_any, output_blocked, output_failed);
+      if (output_failed) return InvokeResult::Cancelled;
+      if (emit_serial_fallback_) {
+        if (emit_in_flight_ == 0 && emit_drain_ordinal_ == emit_rewind_ordinal_ && !emit_finishing_) {
+          FinishStreamSerialFallbackLocked(discards);
+          transition_serial = true;
+        }
+      } else if (emit_next_pos_ == emit_output_rows_ &&
+                 emit_drain_ordinal_ == emit_next_ordinal_ && emit_in_flight_ == 0) {
+        bool consumer_busy = false;
+        if (!output_->internal_sink) {
+          std::lock_guard out_lock(output_->mutex);
+          if (output_->failed) return InvokeResult::Cancelled;
+          if (output_->batch) {
+            output_->BlockProducer();
+            consumer_busy = true;
+          }
+        }
+        if (consumer_busy) {
+          output_blocked = true;
+        } else {
+          emit_finishing_ = true;
+          finish_stream = true;
+        }
+      } else if (emit_next_pos_ < emit_output_rows_ &&
+                 (emit_next_ordinal_ - emit_drain_ordinal_) < emit_ring_.size()) {
+        ord = emit_next_ordinal_++;
+        begin = emit_next_pos_;
+        count = std::min(emit_chunk_rows_, emit_output_rows_ - begin);
+        emit_next_pos_ += count;
+        emit_ring_[ord % emit_ring_.size()] = {std::nullopt, begin, count, ord, true, false};
+        ++emit_in_flight_;
+        claimed = true;
+      } else if (emit_next_pos_ < emit_output_rows_) {
+        emit_ring_waiters_ = true;
+      }
+      if (drained_any && emit_ring_waiters_ &&
+          (emit_next_ordinal_ - emit_drain_ordinal_) < emit_ring_.size()) {
+        emit_ring_waiters_ = false;
+        wake_peers = true;
+      }
+    }
+    if (transition_serial) return CompleteSerialFallback(query, index, discards);
+    discards.clear();
+    if (wake_peers) query.Wake();
+    if (finish_stream) return FinishParallelStream(query);
+    if (!claimed) {
+      if (output_blocked) return InvokeResult::OutputBlocked;
+      return InvokeResult::Waiting;
+    }
+
+    struct InFlightGuard {
+      SortState& self;
+      QueryState& query;
+      uint64_t ord;
+      bool active = true;
+      bool clear_slot = true;
+      ~InFlightGuard() {
+        if (!active) return;
+        {
+          std::lock_guard lock(self.emit_mutex_);
+          if (self.emit_in_flight_) --self.emit_in_flight_;
+          if (clear_slot && !self.emit_ring_.empty()) self.emit_ring_[ord % self.emit_ring_.size()] = {};
+        }
+        query.Wake();
+      }
+    } guard{*this, query, ord};
+
+    std::optional<Batch> batch;
+    bool hit_limit = false;
+    {
+      ProfileScope phase(output_->op, "Sort.Materialize");
+      try {
+        batch.emplace(MaterializeRange(index, begin, count));
+      } catch (const EngineError& error) {
+        if (error.code() != ErrorCode::ResourceLimit) throw;
+        hit_limit = true;
+      }
+    }
+
+    bool can_continue = false, stopped_release = false, cancelled = false;
+    bool deferred_discard = false;
+    drained_any = false;
+    output_blocked = false;
+    output_failed = false;
+    wake_peers = false;
+    {
+      std::lock_guard lock(emit_mutex_);
+      guard.clear_slot = false;
+      auto& slot = emit_ring_[ord % emit_ring_.size()];
+      const bool stopped = output_->stopped.load(std::memory_order_acquire);
+      if (output_->failed || query.IsTerminal()) {
+        slot = {};
+        if (batch) {
+          discards.push_back(*batch);
+          batch.reset();
+        }
+        cancelled = true;
+      } else if (stopped) {
+        slot = {};
+        if (batch) {
+          discards.push_back(*batch);
+          batch.reset();
+        }
+        guard.active = false;
+        --emit_in_flight_;
+        if (emit_in_flight_ == 0 && !emit_finishing_) {
+          emit_finishing_ = true;
+          emit_mode_.store(EmitMode::Done, std::memory_order_release);
+          stopped_release = true;
+        }
+      } else if (hit_limit) {
+        slot = {};
+        emit_serial_fallback_ = true;
+        if (ord < emit_rewind_ordinal_) {
+          emit_rewind_ordinal_ = ord;
+          emit_rewind_pos_ = begin;
+          for (auto& s : emit_ring_) {
+            if (s.active && s.ready && s.ordinal >= emit_rewind_ordinal_) {
+              if (s.batch) {
+                discards.push_back(*s.batch);
+                s.batch.reset();
+              }
+              s = {};
+            }
+          }
+        }
+      } else if (emit_serial_fallback_ && ord >= emit_rewind_ordinal_) {
+        slot = {};
+        discards.push_back(*batch);
+        batch.reset();
+      } else {
+        slot.batch.emplace(*batch);
+        batch.reset();
+        slot.ready = true;
+      }
+      if (cancelled) {
+        guard.active = false;
+        --emit_in_flight_;
+      } else if (!stopped) {
+        DrainRingLocked(drained_any, output_blocked, output_failed);
+        if (output_failed) {
+          guard.active = false;
+          --emit_in_flight_;
+          cancelled = true;
+        } else if (emit_serial_fallback_) {
+          if (emit_in_flight_ == 1 && emit_drain_ordinal_ == emit_rewind_ordinal_ && !emit_finishing_) {
+            guard.active = false;
+            --emit_in_flight_;
+            FinishStreamSerialFallbackLocked(discards);
+            transition_serial = true;
+          } else if (!discards.empty()) {
+            // Keep emit_in_flight_ held until discarded batches release their
+            // budget outside locks so serial retry cannot start early.
+            deferred_discard = true;
+          } else {
+            guard.active = false;
+            --emit_in_flight_;
+          }
+        } else {
+          guard.active = false;
+          --emit_in_flight_;
+          if (emit_next_pos_ == emit_output_rows_ &&
+              emit_drain_ordinal_ == emit_next_ordinal_ && emit_in_flight_ == 0 && !emit_finishing_) {
+            bool consumer_busy = false;
+            if (!output_->internal_sink) {
+              std::lock_guard out_lock(output_->mutex);
+              if (output_->failed) {
+                cancelled = true;
+              } else if (output_->batch) {
+                output_->BlockProducer();
+                consumer_busy = true;
+              }
+            }
+            if (!cancelled) {
+              if (consumer_busy) {
+                output_blocked = true;
+              } else {
+                emit_finishing_ = true;
+                finish_stream = true;
+              }
+            }
+          } else {
+            can_continue = emit_next_pos_ < emit_output_rows_ &&
+                (emit_next_ordinal_ - emit_drain_ordinal_) < emit_ring_.size();
+            if (!can_continue && emit_next_pos_ < emit_output_rows_) emit_ring_waiters_ = true;
+            if (drained_any && emit_ring_waiters_ &&
+                (emit_next_ordinal_ - emit_drain_ordinal_) < emit_ring_.size()) {
+              emit_ring_waiters_ = false;
+              wake_peers = true;
+            }
+          }
+        }
+      }
+    }
+    if (deferred_discard) {
+      discards.clear();
+      {
+        std::lock_guard lock(emit_mutex_);
+        guard.active = false;
+        --emit_in_flight_;
+        if (output_->failed || query.IsTerminal()) {
+          cancelled = true;
+        } else if (output_->stopped) {
+          if (emit_in_flight_ == 0 && !emit_finishing_) {
+            emit_finishing_ = true;
+            emit_mode_.store(EmitMode::Done, std::memory_order_release);
+            stopped_release = true;
+          }
+        } else {
+          drained_any = false;
+          output_blocked = false;
+          DrainRingLocked(drained_any, output_blocked, output_failed);
+          if (output_failed) {
+            cancelled = true;
+          } else if (emit_serial_fallback_ && emit_in_flight_ == 0 &&
+                     emit_drain_ordinal_ == emit_rewind_ordinal_ && !emit_finishing_) {
+            FinishStreamSerialFallbackLocked(discards);
+            transition_serial = true;
+          }
+        }
+      }
+    }
+    if (transition_serial) return CompleteSerialFallback(query, index, discards);
+    discards.clear();
+    if (cancelled) return InvokeResult::Cancelled;
+    if (stopped_release) {
+      ReleaseEmitInputs();
+      return InvokeResult::Finished;
+    }
+    if (finish_stream) return FinishParallelStream(query);
+    if (output_->stopped) return InvokeResult::Finished;
+    if (wake_peers) query.Wake();
+    if (can_continue) return InvokeResult::Ready;
+    if (output_blocked) return InvokeResult::OutputBlocked;
+    return InvokeResult::Waiting;
   }
 
   void FinishIndex() {
@@ -837,9 +1530,10 @@ class SortState {
 
   Batch Materialize(std::span<const SortRow> rows, MaterializeMode mode = MaterializeMode::Public) {
     if (mode == MaterializeMode::Public)
-      return MaterializeRows(budget_, resource_.get(), plan_->schema, batches_, rows);
+      return MaterializeRows(budget_, resource_.get(), plan_->schema, batches_, rows,
+                             output_->internal_sink && !collect_);
     const auto count = rows.size();
-    auto base = MaterializeRows(budget_, resource_.get(), plan_->schema, batches_, rows);
+    auto base = MaterializeRows(budget_, resource_.get(), plan_->schema, batches_, rows, false);
     const auto base_cols = Columns(base);
     std::pmr::vector<Column> columns(base_cols.begin(), base_cols.end(), resource_.get());
     auto ordinals = MutableBuffer::Allocate(budget_, CheckedSize(count, sizeof(uint64_t)));
@@ -860,6 +1554,7 @@ class SortState {
   std::shared_ptr<const BoundPlan> plan_;
   std::shared_ptr<OutputState> output_;
   bool collect_, unordered_input_, spill_ordinals_, input_finished_ = false, sorted_ = false, published_ = false;
+  std::size_t contexts_ = 1;
   std::pmr::vector<Batch> batches_;
   RowOrder order_;
   std::shared_ptr<ExternalSort> external_;
@@ -879,6 +1574,19 @@ class SortState {
   std::shared_ptr<BudgetResource> collected_resource_;
   std::pmr::vector<Batch> collected_;
   std::size_t position_ = 0, heap_size_ = 0;
+  // Parallel materialization state. Protected by emit_mutex_ once emit_mode_
+  // transitions from Pending to ParallelCollect or ParallelStream.
+  std::atomic<EmitMode> emit_mode_{EmitMode::Pending};
+  std::mutex emit_mutex_;
+  std::pmr::vector<std::optional<Batch>> emit_collected_;
+  std::pmr::vector<EmitSlot> emit_ring_;
+  std::pmr::vector<std::shared_ptr<BudgetResource>> emit_resources_;
+  std::size_t emit_workers_ = 0, emit_chunk_rows_ = kEmitChunkRows;
+  std::size_t emit_start_pos_ = 0, emit_output_rows_ = 0, emit_total_chunks_ = 0;
+  std::size_t emit_next_chunk_ = 0, emit_done_chunks_ = 0, emit_rewind_chunk_ = SIZE_MAX;
+  std::size_t emit_next_pos_ = 0, emit_rewind_pos_ = 0, emit_in_flight_ = 0;
+  uint64_t emit_next_ordinal_ = 0, emit_drain_ordinal_ = 0, emit_rewind_ordinal_ = UINT64_MAX;
+  bool emit_serial_fallback_ = false, emit_finishing_ = false, emit_ring_waiters_ = false;
 };
 
 constexpr uint64_t kParallelTopKMaxRows = 16384;
@@ -1613,7 +2321,7 @@ class ParallelTopKState {
       serial_ = std::allocate_shared<SortState>(
           ResourceAllocator<SortState>(resource_),
           resource_, budget_, input_, plan_, output_, collect_,
-          /*track_row_ordinals=*/true, next_row_ordinal_);
+          /*contexts=*/1, /*track_row_ordinals=*/true, next_row_ordinal_);
       spill_local_idx_ = 0;
       spill_row_pos_ = 0;
       spill_heap_size_ = 0;
@@ -2176,16 +2884,84 @@ struct GatherSource {
   uint8_t narrow;
 };
 
-// Copies column `c` of each row into `out`, and sets the row's bit in `valid`
-// when there is one. A null row keeps the zeroes `out` starts with.
+struct StringGatherSource {
+  const std::byte* offsets;
+  const char* bytes;
+  const uint8_t* validity;
+  uint64_t offset;
+};
+
+struct StringSpan {
+  const char* ptr;
+  uint64_t size;
+};
+
+constexpr uint64_t kNullStringSpan = UINT64_MAX;
+constexpr std::size_t kGatherPrefetchTile = 32;
+
+// Copies column `c` of each row into `out`, setting `valid` bits when nullable.
+// A null row receives zeroes in `out`. Uses a stack prefetch tile to hide
+// random cross-batch cache misses.
 template <std::size_t Width>
 void GatherWidth(std::span<const GatherSource> sources, std::span<const SortRow> rows, bool any_nulls,
                  std::byte* out, uint8_t* valid) {
+  if (!any_nulls) {
+    if (rows.size() >= kGatherPrefetchTile * 2) {
+      std::array<const std::byte*, kGatherPrefetchTile> addrs;
+      for (std::size_t base = 0; base < rows.size(); base += kGatherPrefetchTile) {
+        const auto n = std::min(kGatherPrefetchTile, rows.size() - base);
+        for (std::size_t j = 0; j < n; ++j) {
+          const auto& r = rows[base + j];
+          const auto& source = sources[r.batch];
+          addrs[j] = source.values + (source.offset + r.row) * Width;
+          __builtin_prefetch(addrs[j], 0, 1);
+        }
+        for (std::size_t j = 0; j < n; ++j)
+          std::memcpy(out + (base + j) * Width, addrs[j], Width);
+      }
+      return;
+    }
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+      const auto& source = sources[rows[i].batch];
+      std::memcpy(out + i * Width, source.values + (source.offset + rows[i].row) * Width, Width);
+    }
+    return;
+  }
+  if (rows.size() >= kGatherPrefetchTile * 2) {
+    std::array<const std::byte*, kGatherPrefetchTile> addrs;
+    for (std::size_t base = 0; base < rows.size(); base += kGatherPrefetchTile) {
+      const auto n = std::min(kGatherPrefetchTile, rows.size() - base);
+      for (std::size_t j = 0; j < n; ++j) {
+        const auto& r = rows[base + j];
+        const auto& source = sources[r.batch];
+        const auto index = source.offset + r.row;
+        if (source.validity && !bits::GetBit(source.validity, index)) {
+          addrs[j] = nullptr;
+        } else {
+          addrs[j] = source.values + index * Width;
+          __builtin_prefetch(addrs[j], 0, 1);
+        }
+      }
+      for (std::size_t j = 0; j < n; ++j) {
+        const auto i = base + j;
+        if (addrs[j]) {
+          if (valid) valid[i / 8] |= uint8_t(1u << (i % 8));
+          std::memcpy(out + i * Width, addrs[j], Width);
+        } else {
+          std::memset(out + i * Width, 0, Width);
+        }
+      }
+    }
+    return;
+  }
   for (std::size_t i = 0; i < rows.size(); ++i) {
     const auto& source = sources[rows[i].batch];
     const auto index = source.offset + rows[i].row;
-    if (any_nulls && source.validity && !bits::GetBit(source.validity, index)) continue;
-    if (any_nulls && valid) valid[i / 8] |= uint8_t(1 << (i % 8));
+    if (source.validity && !bits::GetBit(source.validity, index)) {
+      std::memset(out + i * Width, 0, Width);
+      continue;
+    }
+    if (valid) valid[i / 8] |= uint8_t(1u << (i % 8));
     std::memcpy(out + i * Width, source.values + index * Width, Width);
   }
 }
@@ -2193,68 +2969,330 @@ void GatherWidth(std::span<const GatherSource> sources, std::span<const SortRow>
 // The same for a decimal column that some batches store in 4 or 8 bytes. Every value is written in 16.
 void GatherDecimals(std::span<const GatherSource> sources, std::span<const SortRow> rows, bool any_nulls,
                     std::byte* out, uint8_t* valid) {
+  auto widen = [](const std::byte* ptr, uint8_t narrow) -> Int128 {
+    if (narrow == 8) {
+      int64_t stored;
+      std::memcpy(&stored, ptr, 8);
+      return stored;
+    }
+    if (narrow == 4) {
+      int32_t stored;
+      std::memcpy(&stored, ptr, 4);
+      return stored;
+    }
+    Int128 value;
+    std::memcpy(&value, ptr, 16);
+    return value;
+  };
+  if (rows.size() >= kGatherPrefetchTile * 2) {
+    std::array<const std::byte*, kGatherPrefetchTile> addrs;
+    std::array<uint8_t, kGatherPrefetchTile> widths;
+    for (std::size_t base = 0; base < rows.size(); base += kGatherPrefetchTile) {
+      const auto n = std::min(kGatherPrefetchTile, rows.size() - base);
+      for (std::size_t j = 0; j < n; ++j) {
+        const auto& r = rows[base + j];
+        const auto& source = sources[r.batch];
+        const auto index = source.offset + r.row;
+        if (any_nulls && source.validity && !bits::GetBit(source.validity, index)) {
+          addrs[j] = nullptr;
+          widths[j] = 0;
+        } else {
+          const uint8_t w = source.narrow ? source.narrow : 16;
+          widths[j] = source.narrow;
+          addrs[j] = source.values + index * w;
+          __builtin_prefetch(addrs[j], 0, 1);
+        }
+      }
+      for (std::size_t j = 0; j < n; ++j) {
+        const auto i = base + j;
+        if (addrs[j]) {
+          if (valid) valid[i / 8] |= uint8_t(1u << (i % 8));
+          const Int128 value = widen(addrs[j], widths[j]);
+          std::memcpy(out + i * 16, &value, 16);
+        } else {
+          std::memset(out + i * 16, 0, 16);
+        }
+      }
+    }
+    return;
+  }
   for (std::size_t i = 0; i < rows.size(); ++i) {
     const auto& source = sources[rows[i].batch];
     const auto index = source.offset + rows[i].row;
-    if (any_nulls && source.validity && !bits::GetBit(source.validity, index)) continue;
-    if (any_nulls && valid) valid[i / 8] |= uint8_t(1 << (i % 8));
-    Int128 value;
-    if (source.narrow == 8) {
-      int64_t stored;
-      std::memcpy(&stored, source.values + index * 8, 8);
-      value = stored;
-    } else if (source.narrow == 4) {
-      int32_t stored;
-      std::memcpy(&stored, source.values + index * 4, 4);
-      value = stored;
-    } else {
-      std::memcpy(&value, source.values + index * 16, 16);
+    if (any_nulls && source.validity && !bits::GetBit(source.validity, index)) {
+      std::memset(out + i * 16, 0, 16);
+      continue;
     }
+    if (valid) valid[i / 8] |= uint8_t(1u << (i % 8));
+    const uint8_t w = source.narrow ? source.narrow : 16;
+    const Int128 value = widen(source.values + index * w, source.narrow);
     std::memcpy(out + i * 16, &value, 16);
   }
 }
 
-bool GatherFixedWidth(std::pmr::memory_resource* resource, std::span<const Batch> batches,
-                      std::span<const SortRow> rows, std::size_t c, std::size_t width, std::byte* out, uint8_t* valid) {
-  std::pmr::vector<GatherSource> sources(resource);
-  // The table only makes the copy faster. A query without room for it copies row by row.
+// Gathers a decimal column whose batches store values in 4 or 8 bytes into an 8-byte sink column.
+void GatherDecimalsTo8(std::span<const GatherSource> sources, std::span<const SortRow> rows, bool any_nulls,
+                       std::byte* out, uint8_t* valid) {
+  if (rows.size() >= kGatherPrefetchTile * 2) {
+    std::array<const std::byte*, kGatherPrefetchTile> addrs;
+    std::array<uint8_t, kGatherPrefetchTile> widths;
+    for (std::size_t base = 0; base < rows.size(); base += kGatherPrefetchTile) {
+      const auto n = std::min(kGatherPrefetchTile, rows.size() - base);
+      for (std::size_t j = 0; j < n; ++j) {
+        const auto& r = rows[base + j];
+        const auto& source = sources[r.batch];
+        const auto index = source.offset + r.row;
+        if (any_nulls && source.validity && !bits::GetBit(source.validity, index)) {
+          addrs[j] = nullptr;
+          widths[j] = 0;
+        } else {
+          widths[j] = source.narrow;
+          addrs[j] = source.values + index * source.narrow;
+          __builtin_prefetch(addrs[j], 0, 1);
+        }
+      }
+      for (std::size_t j = 0; j < n; ++j) {
+        const auto i = base + j;
+        if (addrs[j]) {
+          if (valid) valid[i / 8] |= uint8_t(1u << (i % 8));
+          int64_t value;
+          if (widths[j] == 4) {
+            int32_t stored;
+            std::memcpy(&stored, addrs[j], 4);
+            value = stored;
+          } else {
+            std::memcpy(&value, addrs[j], 8);
+          }
+          std::memcpy(out + i * 8, &value, 8);
+        } else {
+          std::memset(out + i * 8, 0, 8);
+        }
+      }
+    }
+    return;
+  }
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    const auto& source = sources[rows[i].batch];
+    const auto index = source.offset + rows[i].row;
+    if (any_nulls && source.validity && !bits::GetBit(source.validity, index)) {
+      std::memset(out + i * 8, 0, 8);
+      continue;
+    }
+    if (valid) valid[i / 8] |= uint8_t(1u << (i % 8));
+    int64_t value;
+    if (source.narrow == 4) {
+      int32_t stored;
+      std::memcpy(&stored, source.values + index * 4, 4);
+      value = stored;
+    } else {
+      std::memcpy(&value, source.values + index * 8, 8);
+    }
+    std::memcpy(out + i * 8, &value, 8);
+  }
+}
+
+std::optional<Column> TryGatherFixedColumn(const std::shared_ptr<QueryBudget>& budget,
+                                           std::pmr::memory_resource* resource,
+                                           const Field& field, std::span<const Batch> batches,
+                                           std::span<const SortRow> rows, std::size_t c,
+                                           bool preserve_narrow_decimals) {
+  if (field.type == Type::Boolean || batches.size() > rows.size()) return std::nullopt;
+  // Release both temporary source table and any partial output buffers on
+  // ResourceLimit so the caller can retry row by row with zero scratch.
   try {
+    std::pmr::vector<GatherSource> sources(resource);
     sources.reserve(batches.size());
+    bool any_nulls = false, any_narrow = false;
+    bool all_narrow = !batches.empty();
+    uint8_t min_narrow = UINT8_MAX, max_narrow = 0;
+    for (const auto& batch : batches) {
+      const auto& column = Columns(batch)[c];
+      const auto* validity = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+      any_nulls |= validity != nullptr;
+      any_narrow |= column.value_width != 0;
+      if (batch.num_rows()) {
+        if (column.value_width == 4 || column.value_width == 8) {
+          min_narrow = std::min(min_narrow, column.value_width);
+          max_narrow = std::max(max_narrow, column.value_width);
+        } else {
+          all_narrow = false;
+        }
+      }
+      sources.push_back({column.values.data(), validity, column.offset, column.value_width});
+    }
+    const uint8_t out_narrow = (preserve_narrow_decimals && field.type.id() == TypeId::Decimal128 &&
+                                field.type.precision() <= 18 && all_narrow && max_narrow != 0)
+        ? max_narrow : 0;
+    const std::size_t out_width = out_narrow ? out_narrow : ValueBitWidth(field.type) / 8;
+    if (out_width != 1 && out_width != 2 && out_width != 4 && out_width != 8 && out_width != 16)
+      return std::nullopt;
+    if (!out_narrow && any_narrow && out_width != 16) return std::nullopt;
+
+    auto values = MutableBuffer::Allocate(budget, CheckedSize(rows.size(), out_width));
+    MutableBuffer validity;
+    if (any_nulls && field.nullable) {
+      validity = MutableBuffer::Allocate(budget, (rows.size() + 7) / 8);
+      std::memset(validity.data(), 0, validity.size());
+    }
+    auto* out = values.data();
+    auto* valid = reinterpret_cast<uint8_t*>(validity.data());
+    if (out_narrow == 4) {
+      GatherWidth<4>(sources, rows, any_nulls, out, valid);
+    } else if (out_narrow == 8) {
+      if (min_narrow == 8) GatherWidth<8>(sources, rows, any_nulls, out, valid);
+      else GatherDecimalsTo8(sources, rows, any_nulls, out, valid);
+    } else if (any_narrow) {
+      GatherDecimals(sources, rows, any_nulls, out, valid);
+    } else {
+      switch (out_width) {
+        case 1: GatherWidth<1>(sources, rows, any_nulls, out, valid); break;
+        case 2: GatherWidth<2>(sources, rows, any_nulls, out, valid); break;
+        case 4: GatherWidth<4>(sources, rows, any_nulls, out, valid); break;
+        case 8: GatherWidth<8>(sources, rows, any_nulls, out, valid); break;
+        case 16: GatherWidth<16>(sources, rows, any_nulls, out, valid); break;
+        default: return std::nullopt;
+      }
+    }
+    return Column{std::move(values).Freeze(), std::move(validity).Freeze(), 0, out_narrow};
   } catch (const EngineError& error) {
     if (error.code() != ErrorCode::ResourceLimit) throw;
-    return false;
+    return std::nullopt;
   }
-  bool any_nulls = false, any_narrow = false;
-  for (const auto& batch : batches) {
-    const auto& column = Columns(batch)[c];
-    const auto* validity = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
-    any_nulls |= validity != nullptr;
-    any_narrow |= column.value_width != 0;
-    sources.push_back({column.values.data(), validity, column.offset, column.value_width});
+}
+
+// Single-pass resolution + prefetched byte copy for string/binary columns.
+// Resolves each row's (ptr, len) once into a scratch span array so offsets and
+// validity bitmaps are visited only once instead of twice, and prefetches both
+// offsets and string payloads in 32-row tiles. Falls back to MakeStrings if
+// scratch plus output buffers cannot coexist within the working budget.
+template <class Offset>
+std::optional<Column> TryGatherStrings(const std::shared_ptr<QueryBudget>& budget,
+                                       std::pmr::memory_resource* resource,
+                                       std::span<const Batch> batches,
+                                       std::span<const SortRow> rows, std::size_t c) {
+  const auto count = rows.size();
+  if (!count || batches.size() > count) return std::nullopt;
+  bool offset_overflow = false;
+  try {
+    std::pmr::vector<StringGatherSource> sources(resource);
+    std::pmr::vector<StringSpan> spans(resource);
+    sources.reserve(batches.size());
+    spans.resize(count);
+    bool any_nulls = false;
+    for (const auto& batch : batches) {
+      const auto& column = Columns(batch)[c];
+      if (batch.num_rows() && column.offset_width != sizeof(Offset)) return std::nullopt;
+      const auto* validity = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+      any_nulls |= validity != nullptr;
+      sources.push_back({column.offsets.data(), reinterpret_cast<const char*>(column.values.data()),
+                         validity, column.offset});
+    }
+
+    auto offsets = MutableBuffer::Allocate(budget, CheckedSize(count + 1, sizeof(Offset)));
+    auto* ends = reinterpret_cast<Offset*>(offsets.data());
+    ends[0] = 0;
+    bool has_null = false;
+
+    // Pass 1: resolve offsets & validity once with tiled prefetch.
+    std::array<const std::byte*, kGatherPrefetchTile> off_ptrs;
+    for (std::size_t base = 0; base < count; base += kGatherPrefetchTile) {
+      const auto n = std::min(kGatherPrefetchTile, count - base);
+      if (n >= 8) {
+        for (std::size_t j = 0; j < n; ++j) {
+          const auto& r = rows[base + j];
+          const auto& s = sources[r.batch];
+          const auto idx = s.offset + r.row;
+          off_ptrs[j] = s.offsets + idx * sizeof(Offset);
+          __builtin_prefetch(off_ptrs[j], 0, 1);
+          if (any_nulls && s.validity) __builtin_prefetch(s.validity + idx / 8, 0, 1);
+        }
+      } else {
+        for (std::size_t j = 0; j < n; ++j) {
+          const auto& r = rows[base + j];
+          const auto& s = sources[r.batch];
+          off_ptrs[j] = s.offsets + (s.offset + r.row) * sizeof(Offset);
+        }
+      }
+      for (std::size_t j = 0; j < n; ++j) {
+        const auto i = base + j;
+        const auto& r = rows[i];
+        const auto& s = sources[r.batch];
+        if (any_nulls && s.validity && !bits::GetBit(s.validity, s.offset + r.row)) {
+          spans[i] = {nullptr, kNullStringSpan};
+          has_null = true;
+          ends[i + 1] = ends[i];
+          continue;
+        }
+        Offset start, end;
+        std::memcpy(&start, off_ptrs[j], sizeof(Offset));
+        std::memcpy(&end, off_ptrs[j] + sizeof(Offset), sizeof(Offset));
+        const uint64_t len = static_cast<uint64_t>(end - start);
+        if (len > static_cast<uint64_t>(std::numeric_limits<Offset>::max() - ends[i])) {
+          offset_overflow = true;
+          throw EngineError(ErrorCode::ResourceLimit,
+              sizeof(Offset) == 4 ? "byte data exceeds 32-bit offsets" : "byte data exceeds 64-bit offsets");
+        }
+        spans[i] = {len ? (s.bytes + start) : nullptr, len};
+        ends[i + 1] = ends[i] + static_cast<Offset>(len);
+      }
+    }
+    // Release per-batch source table before allocating output string payload buffer.
+    std::pmr::vector<StringGatherSource>(resource).swap(sources);
+
+    auto values = MutableBuffer::Allocate(budget, static_cast<std::size_t>(ends[count]));
+    auto* out = values.data();
+    MutableBuffer validity;
+    if (has_null) {
+      validity = MutableBuffer::Allocate(budget, (count + 7) / 8);
+      std::memset(validity.data(), 0, validity.size());
+    }
+    auto* valid = reinterpret_cast<uint8_t*>(validity.data());
+
+    // Pass 2: copy bytes from cached spans with tiled prefetch.
+    if (!has_null) {
+      for (std::size_t base = 0; base < count; base += kGatherPrefetchTile) {
+        const auto n = std::min(kGatherPrefetchTile, count - base);
+        if (n >= 8) {
+          for (std::size_t j = 0; j < n; ++j) {
+            if (spans[base + j].size) __builtin_prefetch(spans[base + j].ptr, 0, 1);
+          }
+        }
+        for (std::size_t j = 0; j < n; ++j) {
+          const auto i = base + j;
+          const auto& sp = spans[i];
+          if (sp.size) std::memcpy(out + ends[i], sp.ptr, sp.size);
+        }
+      }
+    } else {
+      for (std::size_t base = 0; base < count; base += kGatherPrefetchTile) {
+        const auto n = std::min(kGatherPrefetchTile, count - base);
+        if (n >= 8) {
+          for (std::size_t j = 0; j < n; ++j) {
+            const auto& sp = spans[base + j];
+            if (sp.size && sp.size != kNullStringSpan) __builtin_prefetch(sp.ptr, 0, 1);
+          }
+        }
+        for (std::size_t j = 0; j < n; ++j) {
+          const auto i = base + j;
+          const auto& sp = spans[i];
+          if (sp.size == kNullStringSpan) continue;
+          valid[i / 8] |= uint8_t(1u << (i % 8));
+          if (sp.size) std::memcpy(out + ends[i], sp.ptr, sp.size);
+        }
+      }
+    }
+    return Column{std::move(values).Freeze(), std::move(validity).Freeze(), 0, 0,
+                  std::move(offsets).Freeze(), sizeof(Offset)};
+  } catch (const EngineError& error) {
+    if (offset_overflow || error.code() != ErrorCode::ResourceLimit) throw;
+    return std::nullopt;
   }
-  if (any_narrow) {
-    if (width != 16) return false;
-    GatherDecimals(sources, rows, any_nulls, out, valid);
-  } else switch (width) {
-    case 1: GatherWidth<1>(sources, rows, any_nulls, out, valid); break;
-    case 2: GatherWidth<2>(sources, rows, any_nulls, out, valid); break;
-    case 4: GatherWidth<4>(sources, rows, any_nulls, out, valid); break;
-    case 8: GatherWidth<8>(sources, rows, any_nulls, out, valid); break;
-    case 16: GatherWidth<16>(sources, rows, any_nulls, out, valid); break;
-    default: return false;
-  }
-  // With no validity anywhere every row is valid: set the first rows.size() bits.
-  if (!any_nulls && valid) {
-    std::memset(valid, 0xFF, rows.size() / 8);
-    if (rows.size() % 8) valid[rows.size() / 8] = uint8_t((1u << (rows.size() % 8)) - 1);
-  }
-  return true;
 }
 }  // namespace
 
 Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
                       const Schema& schema, std::span<const Batch> batches,
-                      std::span<const SortRow> rows) {
+                      std::span<const SortRow> rows, bool preserve_narrow_decimals) {
   const auto count = rows.size();
   std::pmr::vector<Column> columns(resource);
   columns.reserve(schema.fields.size());
@@ -2268,16 +3306,35 @@ Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memo
       continue;
     }
     if (field.type.has_byte_offsets()) {
-      std::pmr::vector<StringColumnView> views(resource);
+      auto gathered = field.type.offset_width() == 8
+          ? TryGatherStrings<int64_t>(budget, resource, batches, rows, c)
+          : TryGatherStrings<int32_t>(budget, resource, batches, rows, c);
+      if (gathered) {
+        columns.push_back(std::move(*gathered));
+        continue;
+      }
       if (batches.size() <= count) {
-        views.reserve(batches.size());
-        for (const auto& batch : batches) views.emplace_back(Columns(batch)[c]);
+        try {
+          std::pmr::vector<StringColumnView> views(resource);
+          views.reserve(batches.size());
+          for (const auto& batch : batches) views.emplace_back(Columns(batch)[c]);
+          columns.push_back(MakeStrings(budget, count, field.type.offset_width(), [&](size_t i) {
+            const auto& row = rows[i];
+            return views[row.batch].Get(row.row);
+          }));
+          continue;
+        } catch (const EngineError& error) {
+          if (error.code() != ErrorCode::ResourceLimit) throw;
+        }
       }
       columns.push_back(MakeStrings(budget, count, field.type.offset_width(), [&](size_t i) {
         const auto& row = rows[i];
-        return views.empty() ? StringAt(Columns(batches[row.batch])[c], row.row)
-                             : views[row.batch].Get(row.row);
+        return StringAt(Columns(batches[row.batch])[c], row.row);
       }));
+      continue;
+    }
+    if (auto gathered = TryGatherFixedColumn(budget, resource, field, batches, rows, c, preserve_narrow_decimals)) {
+      columns.push_back(std::move(*gathered));
       continue;
     }
     const auto width = ValueBitWidth(field.type) / 8;
@@ -2291,13 +3348,6 @@ Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memo
       std::memset(validity.data(), 0, validity.size());
     }
     auto* valid = validity.data();
-    // Where the output has at least a row for each batch, find each batch's
-    // column once and copy values of one constant width.
-    const bool plain = field.type != Type::Boolean && batches.size() <= count;
-    if (plain && GatherFixedWidth(resource, batches, rows, c, width, out, reinterpret_cast<uint8_t*>(valid))) {
-      columns.push_back({std::move(values).Freeze(), std::move(validity).Freeze()});
-      continue;
-    }
     for (std::size_t i = 0; i < count; ++i) {
       const auto& row = rows[i];
       const auto& source = Columns(batches[row.batch])[c];
@@ -2314,7 +3364,8 @@ Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memo
     }
     columns.push_back({std::move(values).Freeze(), std::move(validity).Freeze()});
   }
-  return MakeBatch(budget, schema, count, columns);
+  return preserve_narrow_decimals ? MakeSinkBatch(budget, schema, count, columns)
+                                  : MakeBatch(budget, schema, count, columns);
 }
 
 Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
@@ -2387,12 +3438,11 @@ Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const 
             resource, query.budget(), input, plan, output, collect, workers);
       } else {
         lazy->serial = std::allocate_shared<SortState>(ResourceAllocator<SortState>(resource),
-            resource, query.budget(), input, plan, output, collect);
+            resource, query.budget(), input, plan, output, collect, contexts);
       }
     });
     if (lazy->parallel) return lazy->parallel->Invoke(query, index);
-    if (index) return InvokeResult::Waiting;
-    return lazy->serial->Invoke(query);
+    return lazy->serial->Invoke(query, index);
   };
 }
 }  // namespace quixote::detail
