@@ -277,6 +277,58 @@ def test_suite_summarize_reports_query_subset_and_counts(tmp_path: Path) -> None
     assert "| 8 | 1.25 s (2/2) |" in summary
 
 
+def test_bench_quixote_no_warmup_skips_extra_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("quixote")
+    from benchmarks.clickbench import bench_quixote
+
+    hits_dir = tmp_path / "tables" / "hits"
+    golden_dir = tmp_path / "golden"
+    hits_dir.mkdir(parents=True)
+    golden_dir.mkdir(parents=True)
+    (hits_dir / "hits_00.parquet").write_bytes(b"stub")
+    golden_table = pa.table({"c": pa.array([42], type=pa.int64())})
+    pq.write_table(golden_table, golden_dir / "q00.parquet")
+    manifest = {
+        "benchmark": "clickbench",
+        "dataset": "synthetic-42",
+        "rows": 42,
+        "partitions": 1,
+        "queries": {"Q00": {"file": "golden/q00.parquet"}},
+    }
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    timings = iter([100.0, 200.0, 300.0, 400.0, 500.0])
+    calls: list[int] = []
+
+    def fake_run_once(*args, **kwargs):
+        calls.append(1)
+        ms = next(timings)
+        return golden_table, {
+            "wall_ms": ms,
+            "cpu_ms": ms,
+            "peak_working_bytes": 1024,
+            "peak_reserved_bytes": 1024,
+            "peak_spilled_bytes": 0,
+            "total_spilled_bytes": 0,
+        }
+
+    monkeypatch.setattr(bench_quixote, "_run_once", fake_run_once)
+
+    rep_warm = bench_quixote.run_benchmark(tmp_path, query_ids=[0], runs=1, warmup=True)
+    assert len(calls) == 2
+    assert rep_warm["queries"][0]["median_ms"] == 200.0
+
+    calls.clear()
+    rep_nowarm = bench_quixote.run_benchmark(tmp_path, query_ids=[0], runs=1, warmup=False)
+    assert len(calls) == 1
+    assert rep_nowarm["queries"][0]["median_ms"] == 300.0
+
+    calls.clear()
+    rep_nowarm2 = bench_quixote.run_benchmark(tmp_path, query_ids=[0], runs=2, warmup=False)
+    assert len(calls) == 2
+    assert rep_nowarm2["queries"][0]["median_ms"] == 450.0
+
+
 def test_clickbench_43_queries_match_duckdb_on_synthetic_parquet(tmp_path: Path) -> None:
     pytest.importorskip("duckdb")
     pytest.importorskip("quixote")

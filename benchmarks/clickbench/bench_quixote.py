@@ -78,45 +78,45 @@ def _run_once(
     }
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--data-dir", type=Path, required=True)
-    parser.add_argument("--threads", type=int, default=8)
-    parser.add_argument("--io-threads", type=int, default=4)
-    parser.add_argument("--runs", type=int, default=3)
-    parser.add_argument("--queries", help="Comma-separated query numbers or ranges, e.g. 0-10,20,28")
-    parser.add_argument("--memory-limit", default="64GiB")
-    parser.add_argument("--query-memory-limit", default="16GiB")
-    parser.add_argument("--max-spill-bytes", default="64GiB")
-    parser.add_argument("--spill-dir", type=Path, help="Optional spill directory (default: temporary dir)")
-    parser.add_argument("--allow-failures", action="store_true", help="Record failed queries instead of aborting")
-    parser.add_argument("--out", type=Path)
-    args = parser.parse_args()
+def run_benchmark(
+    data_dir: Path,
+    *,
+    query_ids: list[int] | None = None,
+    threads: int = 8,
+    io_threads: int = 4,
+    runs: int = 3,
+    warmup: bool = True,
+    memory_limit: str = "64GiB",
+    query_memory_limit: str = "16GiB",
+    max_spill_bytes: str | int = "64GiB",
+    spill_dir: Path | None = None,
+    allow_failures: bool = False,
+) -> dict:
+    if runs < 1:
+        raise ValueError(f"runs must be >= 1, got {runs}")
 
-    data_dir = args.data_dir.resolve()
+    data_dir = data_dir.resolve()
     manifest = harness.load_manifest(data_dir)
     hits_glob = harness.hits_parquet_glob(data_dir)
-    qids = harness.parse_queries(args.queries)
-    if qids is None:
-        qids = sorted(CLICKBENCH_SPECS)
+    qids = query_ids if query_ids is not None else sorted(CLICKBENCH_SPECS)
 
     records: list[dict] = []
     with tempfile.TemporaryDirectory(prefix="clickbench-quixote-spill-") as tmp_spill:
-        spill_dir = args.spill_dir.resolve() if args.spill_dir else Path(tmp_spill)
-        spill_dir.mkdir(parents=True, exist_ok=True)
+        active_spill = spill_dir.resolve() if spill_dir else Path(tmp_spill)
+        active_spill.mkdir(parents=True, exist_ok=True)
         for qid in qids:
             qname = f"Q{qid:02d}"
             sql_text = query_sql(qid)
             try:
-                warm, _ = _run_once(
+                warm, first_sample = _run_once(
                     hits_glob,
                     sql_text,
-                    cpu_threads=args.threads,
-                    io_threads=args.io_threads,
-                    memory_limit=args.memory_limit,
-                    query_memory_limit=args.query_memory_limit,
-                    spill_dir=spill_dir,
-                    max_spill_bytes=args.max_spill_bytes,
+                    cpu_threads=threads,
+                    io_threads=io_threads,
+                    memory_limit=memory_limit,
+                    query_memory_limit=query_memory_limit,
+                    spill_dir=active_spill,
+                    max_spill_bytes=max_spill_bytes,
                 )
                 harness.verify_query(
                     data_dir,
@@ -126,17 +126,22 @@ def main() -> None:
                     normalize=harness.normalize_sql_result,
                 )
 
-                samples = []
-                for _ in range(args.runs):
+                if warmup:
+                    samples = []
+                    extra_runs = runs
+                else:
+                    samples = [first_sample]
+                    extra_runs = max(0, runs - 1)
+                for _ in range(extra_runs):
                     _, s = _run_once(
                         hits_glob,
                         sql_text,
-                        cpu_threads=args.threads,
-                        io_threads=args.io_threads,
-                        memory_limit=args.memory_limit,
-                        query_memory_limit=args.query_memory_limit,
-                        spill_dir=spill_dir,
-                        max_spill_bytes=args.max_spill_bytes,
+                        cpu_threads=threads,
+                        io_threads=io_threads,
+                        memory_limit=memory_limit,
+                        query_memory_limit=query_memory_limit,
+                        spill_dir=active_spill,
+                        max_spill_bytes=max_spill_bytes,
                     )
                     samples.append(s)
                 wall_list = [s["wall_ms"] for s in samples]
@@ -165,7 +170,7 @@ def main() -> None:
                     flush=True,
                 )
             except Exception as exc:
-                if not args.allow_failures:
+                if not allow_failures:
                     raise
                 records.append(
                     {
@@ -176,21 +181,62 @@ def main() -> None:
                 )
                 print(f"{qname}: FAIL ({type(exc).__name__}: {exc})", flush=True)
 
-    report = harness.build_report(
+    return harness.build_report(
         engine="quixote-sql",
         version=qe.__version__,
         data_dir=data_dir,
-        threads=args.threads,
-        runs=args.runs,
+        threads=threads,
+        runs=runs,
         records=records,
         settings={
-            "io_threads": args.io_threads,
-            "memory_limit": args.memory_limit,
-            "query_memory_limit": args.query_memory_limit,
-            "max_spill_bytes": args.max_spill_bytes,
+            "io_threads": io_threads,
+            "memory_limit": memory_limit,
+            "query_memory_limit": query_memory_limit,
+            "max_spill_bytes": max_spill_bytes,
+            "warmup": warmup,
         },
     )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--data-dir", type=Path, required=True)
+    parser.add_argument("--threads", type=int, default=8)
+    parser.add_argument("--io-threads", type=int, default=4)
+    parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument(
+        "--no-warmup",
+        action="store_true",
+        help="Count the initial verified run as the first timed run",
+    )
+    parser.add_argument("--queries", help="Comma-separated query numbers or ranges, e.g. 0-10,20,28")
+    parser.add_argument("--memory-limit", default="64GiB")
+    parser.add_argument("--query-memory-limit", default="16GiB")
+    parser.add_argument("--max-spill-bytes", default="64GiB")
+    parser.add_argument("--spill-dir", type=Path, help="Optional spill directory (default: temporary dir)")
+    parser.add_argument("--allow-failures", action="store_true", help="Record failed queries instead of aborting")
+    parser.add_argument("--require-all", action="store_true", help="Exit nonzero unless all selected queries pass")
+    parser.add_argument("--out", type=Path)
+    args = parser.parse_args()
+
+    qids = harness.parse_queries(args.queries)
+    report = run_benchmark(
+        args.data_dir,
+        query_ids=qids,
+        threads=args.threads,
+        io_threads=args.io_threads,
+        runs=args.runs,
+        warmup=not args.no_warmup,
+        memory_limit=args.memory_limit,
+        query_memory_limit=args.query_memory_limit,
+        max_spill_bytes=args.max_spill_bytes,
+        spill_dir=args.spill_dir,
+        allow_failures=args.allow_failures,
+    )
     harness.write_report(report, args.out)
+    summary = report["summary"]
+    if args.require_all and (summary["failed"] > 0 or summary["passed"] != summary["total"]):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

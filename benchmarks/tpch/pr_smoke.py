@@ -68,6 +68,11 @@ DEFAULT_MOVER_MS = 50.0
 DEFAULT_MAX_OTHER_CPUS = 0.5
 DEFAULT_PREHEAT_RUNS = 3
 EXPECTED_TPCH_QUERIES = 22
+DEFAULT_CLICKBENCH_ROUNDS = 2
+DEFAULT_CLICKBENCH_MEMORY_LIMIT = "64GiB"
+DEFAULT_CLICKBENCH_QUERY_MEMORY_LIMIT = "16GiB"
+DEFAULT_CLICKBENCH_MAX_SPILL_BYTES = "64GiB"
+EXPECTED_CLICKBENCH_QUERIES = 43
 
 _DOCS_ONLY_FILES = frozenset({"LICENSE", "NOTICE", ".gitignore", ".gitattributes"})
 _DOCS_ONLY_PREFIXES = ("docs/", ".github/")
@@ -364,6 +369,40 @@ def touches_tpch_harness(filenames: list[str]) -> bool:
     return any(name.removeprefix("./").startswith("benchmarks/tpch/") for name in filenames)
 
 
+def touches_clickbench_harness(filenames: list[str]) -> bool:
+    return any(name.removeprefix("./").startswith("benchmarks/clickbench/") for name in filenames)
+
+
+def _normalize_clickbench_queries(queries: str | None) -> tuple[str | None, int]:
+    """Parse and deduplicate ClickBench query specs, returning `(normalized_csv, count)`."""
+    if not queries or not queries.strip():
+        return None, EXPECTED_CLICKBENCH_QUERIES
+    unique_ids: list[int] = []
+    seen: set[int] = set()
+    for part in queries.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if part.upper().startswith("Q"):
+            part = part[1:]
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            qids = range(int(lo), int(hi) + 1)
+        else:
+            qids = (int(part),)
+        for qid in qids:
+            if qid not in seen:
+                seen.add(qid)
+                unique_ids.append(qid)
+    if not unique_ids:
+        raise ValueError(f"ClickBench query selection matched no queries: {queries!r}")
+    return ",".join(str(qid) for qid in unique_ids), len(unique_ids)
+
+
+def _parse_clickbench_query_count(queries: str | None) -> int:
+    return _normalize_clickbench_queries(queries)[1]
+
+
 @dataclass
 class PRRecord:
     last_seen_sha: str
@@ -575,6 +614,7 @@ class SmokeResult:
     simd_ok: bool = True
     max_spilled_bytes: int = 0
     harness_modified_note: bool = False
+    clickbench: SmokeResult | None = None
 
 
 def _failed_result(
@@ -614,12 +654,14 @@ def _validate_eval_report(
     side: str,
     *,
     expected_queries: int | None = EXPECTED_TPCH_QUERIES,
+    check_simd: bool = True,
+    allow_spill: bool = False,
 ) -> str | None:
     summary = report.get("summary") or {}
     total = int(summary.get("total") or 0)
     passed = int(summary.get("passed") or 0)
     failed = int(summary.get("failed") or 0)
-    simd_ok = bool(summary.get("simd_ok"))
+    simd_ok = bool(summary.get("simd_ok")) if check_simd else True
     if expected_queries is not None and total != expected_queries:
         return f"{side} ran {total} queries, expected {expected_queries}"
     if failed > 0 or passed != total or total == 0:
@@ -630,17 +672,29 @@ def _validate_eval_report(
         ]
         detail = "; ".join(bad[:6]) or f"{passed}/{total} passed, {failed} failed"
         return f"{side} failed query validation ({detail})"
-    if not simd_ok:
+    seen_queries: set[str] = set()
+    duplicate_queries: list[str] = []
+    for q in report.get("queries") or []:
+        qname = str(q.get("query") or "")
+        if qname in seen_queries:
+            if qname not in duplicate_queries:
+                duplicate_queries.append(qname)
+        else:
+            seen_queries.add(qname)
+    if duplicate_queries:
+        return f"{side} reported duplicate queries: {', '.join(duplicate_queries[:6])}"
+    if check_simd and not simd_ok:
         simd = report.get("simd") or {}
         issues = [*(simd.get("symmetry_gaps") or []), *(simd.get("errors") or [])]
         return f"{side} failed SIMD audit ({'; '.join(str(i) for i in issues[:4]) or simd.get('status')})"
-    spilled = [
-        f"{q['query']} ({q.get('total_spilled_bytes')} B)"
-        for q in (report.get("queries") or [])
-        if (q.get("total_spilled_bytes") or 0) > 0
-    ]
-    if spilled:
-        return f"{side} spilled to disk: {', '.join(spilled[:6])}"
+    if not allow_spill:
+        spilled = [
+            f"{q['query']} ({q.get('total_spilled_bytes')} B)"
+            for q in (report.get("queries") or [])
+            if (q.get("total_spilled_bytes") or 0) > 0
+        ]
+        if spilled:
+            return f"{side} spilled to disk: {', '.join(spilled[:6])}"
     return None
 
 
@@ -661,21 +715,35 @@ def compare_round_reports(
     faster_pct: float = DEFAULT_FASTER_PCT,
     max_other_cpus: float = DEFAULT_MAX_OTHER_CPUS,
     already_validated: bool = False,
+    check_simd: bool = True,
+    allow_spill: bool = False,
 ) -> SmokeResult:
-    """Aggregate interleaved `eval.py` reports for base and head into a verdict."""
+    """Aggregate interleaved benchmark reports for base and head into a verdict."""
     if not base_rounds or not head_rounds:
         raise ValueError("base_rounds and head_rounds must both be non-empty")
     if len(base_rounds) != len(head_rounds):
         raise ValueError("base_rounds and head_rounds must have equal length")
 
-    scale = str(head_rounds[0].get("scale") or base_rounds[0].get("scale") or "?")
+    scale = str(
+        head_rounds[0].get("scale")
+        or base_rounds[0].get("scale")
+        or head_rounds[0].get("dataset")
+        or base_rounds[0].get("dataset")
+        or "?"
+    )
     rounds = len(base_rounds)
     max_other = max(other_cpus_samples) if other_cpus_samples else None
 
     if not already_validated:
         for side_name, side_rounds in (("base", base_rounds), ("head", head_rounds)):
             for report in side_rounds:
-                err = _validate_eval_report(report, side_name, expected_queries=expected_queries)
+                err = _validate_eval_report(
+                    report,
+                    side_name,
+                    expected_queries=expected_queries,
+                    check_simd=check_simd,
+                    allow_spill=allow_spill,
+                )
                 if err is not None:
                     return _failed_result(
                         base_sha=base_sha,
@@ -689,7 +757,7 @@ def compare_round_reports(
                         phase="eval",
                         detail=err,
                         max_other_cpus=None if max_other is None else round(max_other, 2),
-                        simd_ok=bool((report.get("summary") or {}).get("simd_ok")),
+                        simd_ok=True if not check_simd else bool((report.get("summary") or {}).get("simd_ok")),
                     )
 
     base_by_q: dict[str, list[dict[str, Any]]] = {}
@@ -804,9 +872,35 @@ def compare_round_reports(
         regressed_queries=regressed,
         passed_count=int(head_summary.get("passed") or len(comparisons)),
         total_count=int(head_summary.get("total") or len(comparisons)),
-        simd_ok=bool(head_summary.get("simd_ok", True)),
+        simd_ok=True if not check_simd else bool(head_summary.get("simd_ok", True)),
         max_spilled_bytes=max_spilled,
     )
+
+
+def _combine_suite_results(tpch: SmokeResult, clickbench: SmokeResult) -> SmokeResult:
+    """Merge a TPC-H SmokeResult and a ClickBench SmokeResult into a combined verdict."""
+    other_vals = [x for x in (tpch.max_other_cpus, clickbench.max_other_cpus) if x is not None]
+    max_other = round(max(other_vals), 2) if other_vals else None
+    if clickbench.status == "failed":
+        detail = f"ClickBench: {clickbench.failure_detail}" if clickbench.failure_detail else "ClickBench failed"
+        return replace(
+            tpch,
+            status="failed",
+            failure_side=clickbench.failure_side,
+            failure_phase=clickbench.failure_phase,
+            failure_detail=detail,
+            max_other_cpus=max_other,
+            clickbench=clickbench,
+        )
+    if clickbench.status == "inconclusive":
+        return replace(tpch, status="inconclusive", max_other_cpus=max_other, clickbench=clickbench)
+    if "slower" in (tpch.status, clickbench.status):
+        status = "slower"
+    elif "faster" in (tpch.status, clickbench.status):
+        status = "faster"
+    else:
+        status = "no_regression"
+    return replace(tpch, status=status, max_other_cpus=max_other, clickbench=clickbench)
 
 
 def scrub_text(text: str, *, redact_paths: list[Path] | None = None) -> str:
@@ -844,113 +938,90 @@ def _fmt_mib(num_bytes: int) -> str:
     return f"{num_bytes / (1024 * 1024):,.0f} MiB"
 
 
-def render_comment(
+def _render_failure_lines(
     result: SmokeResult,
     *,
-    mover_pct: float = DEFAULT_MOVER_PCT,
-    mover_ms: float = DEFAULT_MOVER_MS,
     redact_paths: list[Path] | None = None,
-) -> str:
-    """Render the sticky PR comment Markdown."""
-    verdict_labels = {
-        "no_regression": "no regression",
-        "slower": "slower",
-        "faster": "faster",
-        "inconclusive": "inconclusive (noisy host)",
-        "busy": "deferred (busy host)",
-        "failed": "failed",
-    }
-    label = verdict_labels.get(result.status, result.status)
-    headline_suffix = ""
-    if result.total_delta_pct is not None and result.status not in ("failed", "busy"):
-        headline_suffix = f" ({_fmt_pct(result.total_delta_pct)})"
-
-    pin_text = f"{result.threads} pinned physical cores" if result.pinned else f"{result.threads} threads (unpinned)"
-    bg_text = f", bg CPU {result.max_other_cpus:.2f}" if result.max_other_cpus is not None else ", bg CPU unmonitored"
-    if result.base_label:
-        if result.merged_sha:
-            rev_text = f"`{result.head_sha[:8]}` merged into `{result.base_label}` (`{result.base_sha[:8]}`)"
+) -> list[str]:
+    lines: list[str] = []
+    side = result.failure_side or "head"
+    phase = result.failure_phase or "run"
+    lines.append(f"- **Failure:** `{side}` failed during `{phase}`")
+    if result.failure_detail:
+        safe_detail = scrub_text(result.failure_detail.strip(), redact_paths=redact_paths)
+        detail_lines = safe_detail.splitlines()
+        if len(detail_lines) == 1:
+            lines.append(f"- **Detail:** `{detail_lines[0].replace('`', chr(39))}`")
         else:
-            rev_text = f"`{result.head_sha[:8]}` vs `{result.base_label}` (`{result.base_sha[:8]}`)"
-    else:
-        rev_text = f"`{result.head_sha[:8]}` vs `{result.base_sha[:8]}`"
-    lines = [
-        COMMENT_MARKER,
-        f"### TPC-H smoke (SF {result.scale}, {result.threads}t): {label}{headline_suffix}",
-        "",
-        f"{rev_text} on `{result.host}` "
-        f"({pin_text}, {result.rounds} interleaved round{'s' if result.rounds != 1 else ''}{bg_text})",
-        "",
-    ]
+            fence = "~~~~"
+            while any(fence in line for line in detail_lines[-40:]):
+                fence += "~"
+            lines.append("")
+            lines.append("<details><summary>Error output</summary>")
+            lines.append("")
+            lines.append(f"{fence}text")
+            lines.extend(detail_lines[-40:])
+            lines.append(fence)
+            lines.append("</details>")
+    return lines
 
-    if result.harness_modified_note:
-        lines.append("- **Note:** this PR modifies `benchmarks/tpch/`; both revisions ran with the baseline runner's queries.")
 
-    if result.status == "failed":
-        side = result.failure_side or "head"
-        phase = result.failure_phase or "run"
-        lines.append(f"- **Failure:** `{side}` failed during `{phase}`")
-        if result.failure_detail:
-            safe_detail = scrub_text(result.failure_detail.strip(), redact_paths=redact_paths)
-            detail_lines = safe_detail.splitlines()
-            if len(detail_lines) == 1:
-                lines.append(f"- **Detail:** `{detail_lines[0].replace('`', chr(39))}`")
-            else:
-                fence = "~~~~"
-                while any(fence in line for line in detail_lines[-40:]):
-                    fence += "~"
-                lines.append("")
-                lines.append("<details><summary>Error output</summary>")
-                lines.append("")
-                lines.append(f"{fence}text")
-                lines.extend(detail_lines[-40:])
-                lines.append(fence)
-                lines.append("</details>")
-        return "\n".join(lines) + "\n"
-
-    if result.status == "busy":
-        lines.append("- **Detail:** deferred because other processes kept the pinned cores busy.")
-        return "\n".join(lines) + "\n"
-
-    if result.status == "inconclusive" and result.base_total_ms is None:
+def _render_suite_metrics(
+    suite: SmokeResult,
+    *,
+    mover_pct: float,
+    mover_ms: float,
+    redact_paths: list[Path] | None,
+    is_clickbench: bool = False,
+    heading_level: str = "####",
+) -> list[str]:
+    lines: list[str] = []
+    if suite.status == "failed":
+        lines.extend(_render_failure_lines(suite, redact_paths=redact_paths))
+        return lines
+    if suite.status == "inconclusive" and suite.base_total_ms is None:
         lines.append("- **Detail:** aborted early after background CPU load on the pinned cores exceeded the noise threshold.")
-        return "\n".join(lines) + "\n"
+        return lines
 
-    if result.base_total_ms is not None and result.head_total_ms is not None:
-        assert result.total_delta_ms is not None and result.total_delta_pct is not None
+    if suite.base_total_ms is not None and suite.head_total_ms is not None:
+        assert suite.total_delta_ms is not None and suite.total_delta_pct is not None
         lines.append(
-            f"- **Total median:** {_fmt_sec(result.base_total_ms)} -> {_fmt_sec(result.head_total_ms)} "
-            f"(**{_fmt_delta_ms(result.total_delta_ms)} / {_fmt_pct(result.total_delta_pct)}**)"
+            f"- **Total median:** {_fmt_sec(suite.base_total_ms)} -> {_fmt_sec(suite.head_total_ms)} "
+            f"(**{_fmt_delta_ms(suite.total_delta_ms)} / {_fmt_pct(suite.total_delta_pct)}**)"
         )
-    if result.base_round_totals_ms and result.head_round_totals_ms:
-        base_r = ", ".join(_fmt_sec(x) for x in result.base_round_totals_ms)
-        head_r = ", ".join(_fmt_sec(x) for x in result.head_round_totals_ms)
+    if suite.base_round_totals_ms and suite.head_round_totals_ms:
+        base_r = ", ".join(_fmt_sec(x) for x in suite.base_round_totals_ms)
+        head_r = ", ".join(_fmt_sec(x) for x in suite.head_round_totals_ms)
         lines.append(f"- **Round totals:** base `[{base_r}]` vs head `[{head_r}]`")
-    if result.base_peak_bytes is not None and result.head_peak_bytes is not None:
+    if suite.base_peak_bytes is not None and suite.head_peak_bytes is not None:
         mem_pct = (
-            ((result.head_peak_bytes - result.base_peak_bytes) / result.base_peak_bytes * 100.0)
-            if result.base_peak_bytes > 0
+            ((suite.head_peak_bytes - suite.base_peak_bytes) / suite.base_peak_bytes * 100.0)
+            if suite.base_peak_bytes > 0
             else 0.0
         )
         lines.append(
-            f"- **Peak working memory:** {_fmt_mib(result.base_peak_bytes)} -> "
-            f"{_fmt_mib(result.head_peak_bytes)} ({_fmt_pct(mem_pct)})"
+            f"- **Peak working memory:** {_fmt_mib(suite.base_peak_bytes)} -> "
+            f"{_fmt_mib(suite.head_peak_bytes)} ({_fmt_pct(mem_pct)})"
         )
-    lines.append(
-        f"- **Checks:** {result.passed_count}/{result.total_count} golden answers pass, "
-        f"SIMD audit {'pass' if result.simd_ok else 'fail'}, {result.max_spilled_bytes} spill"
-    )
-    if result.regressed_queries:
-        lines.append(f"- **Regressed queries:** {', '.join(result.regressed_queries)}")
+    if is_clickbench:
+        spill_text = f"{_fmt_mib(suite.max_spilled_bytes)} spill" if suite.max_spilled_bytes > 0 else "0 spill"
+        lines.append(f"- **Checks:** {suite.passed_count}/{suite.total_count} golden answers pass, {spill_text}")
+    else:
+        lines.append(
+            f"- **Checks:** {suite.passed_count}/{suite.total_count} golden answers pass, "
+            f"SIMD audit {'pass' if suite.simd_ok else 'fail'}, {suite.max_spilled_bytes} spill"
+        )
+    if suite.regressed_queries:
+        lines.append(f"- **Regressed queries:** {', '.join(suite.regressed_queries)}")
 
     movers = [
-        q for q in result.queries if abs(q.delta_pct) >= mover_pct and abs(q.delta_ms) >= mover_ms
+        q for q in suite.queries if abs(q.delta_pct) >= mover_pct and abs(q.delta_ms) >= mover_ms
     ]
     movers.sort(key=lambda q: q.delta_pct, reverse=True)
     if movers:
         lines.extend([
             "",
-            f"#### Queries moving >= {mover_pct:g}% (and >= {mover_ms:g} ms)",
+            f"{heading_level} Queries moving >= {mover_pct:g}% (and >= {mover_ms:g} ms)",
             "",
             "| Query | Base | Head | Delta |",
             "| --- | ---: | ---: | ---: |",
@@ -961,22 +1032,130 @@ def render_comment(
                 f"{_fmt_pct(q.delta_pct)} ({_fmt_delta_ms(q.delta_ms)}) |"
             )
 
-    if result.queries:
+    if suite.queries:
+        label_prefix = "ClickBench " if is_clickbench else ""
         lines.extend([
             "",
-            f"<details><summary>All {len(result.queries)} queries</summary>",
+            f"<details><summary>All {len(suite.queries)} {label_prefix}queries</summary>",
             "",
             "| Query | Base | Head | Delta | Peak mem |",
             "| --- | ---: | ---: | ---: | ---: |",
         ])
-        for q in result.queries:
+        for q in suite.queries:
             lines.append(
                 f"| {q.query} | {_fmt_sec(q.base_ms)} | {_fmt_sec(q.head_ms)} | "
                 f"{_fmt_pct(q.delta_pct)} ({_fmt_delta_ms(q.delta_ms)}) | {_fmt_mib(q.head_peak_bytes)} |"
             )
         lines.append("")
         lines.append("</details>")
+    return lines
 
+
+def render_comment(
+    result: SmokeResult,
+    *,
+    mover_pct: float = DEFAULT_MOVER_PCT,
+    mover_ms: float = DEFAULT_MOVER_MS,
+    redact_paths: list[Path] | None = None,
+) -> str:
+    """Render the PR smoke comment Markdown."""
+    verdict_labels = {
+        "no_regression": "no regression",
+        "slower": "slower",
+        "faster": "faster",
+        "inconclusive": "inconclusive (noisy host)",
+        "busy": "deferred (busy host)",
+        "failed": "failed",
+    }
+    label = verdict_labels.get(result.status, result.status)
+    pin_text = f"{result.threads} pinned physical cores" if result.pinned else f"{result.threads} threads (unpinned)"
+    bg_text = f", bg CPU {result.max_other_cpus:.2f}" if result.max_other_cpus is not None else ", bg CPU unmonitored"
+    if result.base_label:
+        if result.merged_sha:
+            rev_text = f"`{result.head_sha[:8]}` merged into `{result.base_label}` (`{result.base_sha[:8]}`)"
+        else:
+            rev_text = f"`{result.head_sha[:8]}` vs `{result.base_label}` (`{result.base_sha[:8]}`)"
+    else:
+        rev_text = f"`{result.head_sha[:8]}` vs `{result.base_sha[:8]}`"
+
+    cb = result.clickbench
+    if cb is None:
+        headline_suffix = ""
+        if result.total_delta_pct is not None and result.status not in ("failed", "busy"):
+            headline_suffix = f" ({_fmt_pct(result.total_delta_pct)})"
+        lines = [
+            COMMENT_MARKER,
+            f"### TPC-H smoke (SF {result.scale}, {result.threads}t): {label}{headline_suffix}",
+            "",
+            f"{rev_text} on `{result.host}` "
+            f"({pin_text}, {result.rounds} interleaved round{'s' if result.rounds != 1 else ''}{bg_text})",
+            "",
+        ]
+        if result.harness_modified_note:
+            lines.append("- **Note:** this PR modifies `benchmarks/tpch/`; both revisions ran with the baseline runner's queries.")
+        if result.status == "busy":
+            lines.append("- **Detail:** deferred because other processes kept the pinned cores busy.")
+            return "\n".join(lines) + "\n"
+        lines.extend(
+            _render_suite_metrics(
+                result, mover_pct=mover_pct, mover_ms=mover_ms, redact_paths=redact_paths, is_clickbench=False
+            )
+        )
+        return "\n".join(lines) + "\n"
+
+    # Combined TPC-H + ClickBench comment.
+    summary_parts: list[str] = []
+    if result.total_delta_pct is not None:
+        summary_parts.append(f"TPC-H {_fmt_pct(result.total_delta_pct)}")
+    if cb.total_delta_pct is not None:
+        summary_parts.append(f"ClickBench {_fmt_pct(cb.total_delta_pct)}")
+    elif cb.status in ("failed", "inconclusive"):
+        summary_parts.append(f"ClickBench {verdict_labels.get(cb.status, cb.status)}")
+    headline_suffix = f" ({', '.join(summary_parts)})" if summary_parts else ""
+    lines = [
+        COMMENT_MARKER,
+        f"### PR smoke (TPC-H SF {result.scale} + ClickBench, {result.threads}t): {label}{headline_suffix}",
+        "",
+        f"{rev_text} on `{result.host}` ({pin_text}{bg_text})",
+        "",
+    ]
+    if result.harness_modified_note:
+        lines.append("- **Note:** this PR modifies `benchmarks/tpch/`; both revisions ran with the baseline runner's queries.")
+    if cb.harness_modified_note:
+        lines.append("- **Note:** this PR modifies `benchmarks/clickbench/`; both revisions ran with the baseline runner's queries.")
+
+    tpch_section = replace(result, status="no_regression" if result.status == "failed" and result.base_total_ms is not None else result.status)
+    lines.extend([
+        "",
+        f"#### TPC-H (SF {result.scale}, {result.rounds} interleaved round{'s' if result.rounds != 1 else ''})",
+        "",
+    ])
+    lines.extend(
+        _render_suite_metrics(
+            tpch_section,
+            mover_pct=mover_pct,
+            mover_ms=mover_ms,
+            redact_paths=redact_paths,
+            is_clickbench=False,
+            heading_level="#####",
+        )
+    )
+
+    lines.extend([
+        "",
+        f"#### ClickBench ({cb.scale}, {cb.rounds} interleaved round{'s' if cb.rounds != 1 else ''})",
+        "",
+    ])
+    lines.extend(
+        _render_suite_metrics(
+            cb,
+            mover_pct=mover_pct,
+            mover_ms=mover_ms,
+            redact_paths=redact_paths,
+            is_clickbench=True,
+            heading_level="#####",
+        )
+    )
     return "\n".join(lines) + "\n"
 
 
@@ -1512,6 +1691,111 @@ def _run_eval_once(
     return report, other_cpus_avg
 
 
+def _run_clickbench_once(
+    worktree_dir: Path,
+    data_dir: Path,
+    out_path: Path,
+    *,
+    trusted_clickbench_script: Path,
+    threads: int,
+    io_threads: int,
+    runs_per_round: int,
+    memory_limit: str,
+    query_memory_limit: str,
+    max_spill_bytes: str,
+    pinned_cpus: list[int],
+    numa_node: int,
+    eval_timeout: float,
+    queries: str | None = None,
+    no_warmup: bool = True,
+) -> tuple[dict[str, Any], float | None]:
+    watched = tpch_cpus.monitored_cpus(pinned_cpus)
+    venv_dir = (worktree_dir / ".venv").resolve()
+    cmd = [
+        "uv",
+        "run",
+        "--no-project",
+        "--active",
+        "python",
+        str(trusted_clickbench_script.resolve()),
+        "--data-dir",
+        str(data_dir.resolve()),
+        "--threads",
+        str(threads),
+        "--io-threads",
+        str(io_threads),
+        "--runs",
+        str(runs_per_round),
+        "--memory-limit",
+        memory_limit,
+        "--query-memory-limit",
+        query_memory_limit,
+        "--max-spill-bytes",
+        max_spill_bytes,
+        "--allow-failures",
+        "--require-all",
+        "--out",
+        str(out_path.resolve()),
+    ]
+    if queries:
+        cmd.extend(["--queries", queries])
+    if no_warmup:
+        cmd.append("--no-warmup")
+    if pinned_cpus:
+        cpu_str = ",".join(str(c) for c in pinned_cpus)
+        cmd = ["numactl", f"--physcpubind={cpu_str}", f"--membind={numa_node}", *cmd]
+
+    started = time.monotonic()
+    busy_before = tpch_cpus.busy_cpu_seconds(watched)
+    own_before = tpch_cpus.children_cpu_seconds()
+    proc = subprocess.Popen(
+        cmd,
+        cwd=worktree_dir,
+        env=_sandboxed_env({"VIRTUAL_ENV": str(venv_dir)}),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        out, _ = proc.communicate(timeout=eval_timeout)
+    except subprocess.TimeoutExpired as exc:
+        _terminate_process_group(proc)
+        raise BuildPhaseError("eval_timeout", f"bench_quixote.py timed out after {eval_timeout:g}s") from exc
+    except BaseException:
+        _terminate_process_group(proc)
+        raise
+    wall = max(time.monotonic() - started, 1e-6)
+    other_cpus_avg: float | None = None
+    if busy_before is not None:
+        busy_after = tpch_cpus.busy_cpu_seconds(watched)
+        if busy_after is not None:
+            own = tpch_cpus.children_cpu_seconds() - own_before
+            other_s = max(0.0, (busy_after - busy_before) - own)
+            other_cpus_avg = other_s / wall
+
+    report: dict[str, Any] | None = None
+    if out_path.exists():
+        try:
+            report = json.loads(out_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            report = None
+
+    if proc.returncode != 0:
+        if report is not None:
+            detail = _validate_eval_report(
+                report, "clickbench", expected_queries=None, check_simd=False, allow_spill=True
+            )
+            if detail:
+                raise RuntimeError(f"{detail} (exit {proc.returncode})")
+        tail = "\n".join((out or "").splitlines()[-40:])
+        raise RuntimeError(f"bench_quixote.py exited with status {proc.returncode}\n{tail}".strip())
+
+    if report is None:
+        raise RuntimeError(f"bench_quixote.py exited 0 without writing valid JSON to {out_path}")
+    return report, other_cpus_avg
+
+
 def default_host_label() -> str:
     return f"{sys.platform}-{platform.machine()}"
 
@@ -1545,13 +1829,26 @@ def run_paired_comparison(
     preheat_queries: str | None = None,
     preheat_runs: int = DEFAULT_PREHEAT_RUNS,
     per_round_warmup: bool = False,
+    clickbench_data_dir: Path | None = None,
+    clickbench_rounds: int | None = None,
+    clickbench_queries: str | None = None,
+    clickbench_memory_limit: str = DEFAULT_CLICKBENCH_MEMORY_LIMIT,
+    clickbench_query_memory_limit: str = DEFAULT_CLICKBENCH_QUERY_MEMORY_LIMIT,
+    clickbench_max_spill_bytes: str = DEFAULT_CLICKBENCH_MAX_SPILL_BYTES,
+    clickbench_expected_queries: int | None = None,
 ) -> SmokeResult:
-    """Build base and head in worktrees and run interleaved TPC-H rounds."""
+    """Build base and head in worktrees and run interleaved TPC-H (and optional ClickBench) rounds."""
     host = host_label or default_host_label()
     manifest_path = data_dir / "manifest.json"
     if not manifest_path.exists():
         raise FileNotFoundError(f"TPC-H dataset manifest not found: {manifest_path}")
     scale = str(json.loads(manifest_path.read_text(encoding="utf-8")).get("scale", "?"))
+    cb_dataset = "?"
+    if clickbench_data_dir is not None:
+        cb_manifest_path = clickbench_data_dir / "manifest.json"
+        if not cb_manifest_path.exists():
+            raise FileNotFoundError(f"ClickBench dataset manifest not found: {cb_manifest_path}")
+        cb_dataset = str(json.loads(cb_manifest_path.read_text(encoding="utf-8")).get("dataset", "?"))
 
     head_checkout_sha = eval_head_sha or head_sha
     merged_sha = head_checkout_sha if head_checkout_sha != head_sha else None
@@ -1784,25 +2081,151 @@ def run_paired_comparison(
                 else:
                     head_reports.append(report)
 
-    return _tag(
-        compare_round_reports(
-            base_reports,
-            head_reports,
-            base_sha=base_sha,
-            head_sha=head_sha,
-            host=host,
-            threads=threads,
-            pinned=bool(pinned_cpus),
-            other_cpus_samples=other_samples if max_other_cpus is not None else None,
-            expected_queries=expected_queries,
-            total_regression_pct=total_regression_pct,
-            query_regression_pct=query_regression_pct,
-            query_regression_ms=query_regression_ms,
-            faster_pct=-abs(total_regression_pct),
-            max_other_cpus=DEFAULT_MAX_OTHER_CPUS if max_other_cpus is None else max_other_cpus,
-            already_validated=True,
-        )
+    tpch_result = compare_round_reports(
+        base_reports,
+        head_reports,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        host=host,
+        threads=threads,
+        pinned=bool(pinned_cpus),
+        other_cpus_samples=other_samples if max_other_cpus is not None else None,
+        expected_queries=expected_queries,
+        total_regression_pct=total_regression_pct,
+        query_regression_pct=query_regression_pct,
+        query_regression_ms=query_regression_ms,
+        faster_pct=-abs(total_regression_pct),
+        max_other_cpus=DEFAULT_MAX_OTHER_CPUS if max_other_cpus is None else max_other_cpus,
+        already_validated=True,
     )
+    if clickbench_data_dir is None or tpch_result.status in ("failed", "busy", "inconclusive"):
+        return _tag(tpch_result)
+
+    cb_rounds = DEFAULT_CLICKBENCH_ROUNDS if clickbench_rounds is None else max(1, clickbench_rounds)
+    normalized_cb_queries, parsed_cb_count = _normalize_clickbench_queries(clickbench_queries)
+    cb_expected = clickbench_expected_queries if clickbench_expected_queries is not None else parsed_cb_count
+    trusted_cb = REPO_ROOT / "benchmarks" / "clickbench" / "bench_quixote.py"
+    cb_base_reports: list[dict[str, Any]] = []
+    cb_head_reports: list[dict[str, Any]] = []
+    cb_other_samples: list[float] = []
+    with tempfile.TemporaryDirectory(prefix="quixote-smoke-cb-") as cb_tmp:
+        cb_tmp_path = Path(cb_tmp)
+        for idx in range(cb_rounds):
+            pair = (("base", wt_base), ("head", wt_head))
+            if idx % 2 == 1:
+                pair = (pair[1], pair[0])
+            for side_name, wt in pair:
+                out_json = cb_tmp_path / f"cb-r{idx}-{side_name}.json"
+                try:
+                    report, other_avg = _run_clickbench_once(
+                        wt,
+                        clickbench_data_dir,
+                        out_json,
+                        trusted_clickbench_script=trusted_cb,
+                        threads=threads,
+                        io_threads=io_threads,
+                        runs_per_round=runs_per_round,
+                        memory_limit=clickbench_memory_limit,
+                        query_memory_limit=clickbench_query_memory_limit,
+                        max_spill_bytes=clickbench_max_spill_bytes,
+                        pinned_cpus=pinned_cpus,
+                        numa_node=numa_node,
+                        eval_timeout=1800.0,
+                        queries=normalized_cb_queries,
+                        no_warmup=not per_round_warmup,
+                    )
+                except BuildPhaseError as exc:
+                    cb_fail = _failed_result(
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        scale=cb_dataset,
+                        host=host,
+                        threads=threads,
+                        rounds=cb_rounds,
+                        pinned=bool(pinned_cpus),
+                        side=side_name,
+                        phase=exc.phase,
+                        detail=str(exc),
+                        max_other_cpus=round(max(cb_other_samples), 2) if cb_other_samples else None,
+                    )
+                    return _tag(_combine_suite_results(tpch_result, cb_fail))
+                except Exception as exc:
+                    cb_fail = _failed_result(
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        scale=cb_dataset,
+                        host=host,
+                        threads=threads,
+                        rounds=cb_rounds,
+                        pinned=bool(pinned_cpus),
+                        side=side_name,
+                        phase="eval",
+                        detail=str(exc),
+                        max_other_cpus=round(max(cb_other_samples), 2) if cb_other_samples else None,
+                    )
+                    return _tag(_combine_suite_results(tpch_result, cb_fail))
+                if other_avg is not None:
+                    cb_other_samples.append(other_avg)
+                    if max_other_cpus is not None and other_avg > max_other_cpus:
+                        cb_inc = SmokeResult(
+                            status="inconclusive",
+                            base_sha=base_sha,
+                            head_sha=head_sha,
+                            scale=cb_dataset,
+                            host=host,
+                            threads=threads,
+                            rounds=idx + 1,
+                            pinned=bool(pinned_cpus),
+                            max_other_cpus=round(max(cb_other_samples), 2),
+                        )
+                        return _tag(_combine_suite_results(tpch_result, cb_inc))
+                err = _validate_eval_report(
+                    report,
+                    side_name,
+                    expected_queries=cb_expected,
+                    check_simd=False,
+                    allow_spill=True,
+                )
+                if err is not None:
+                    cb_fail = _failed_result(
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        scale=cb_dataset,
+                        host=host,
+                        threads=threads,
+                        rounds=cb_rounds,
+                        pinned=bool(pinned_cpus),
+                        side=side_name,
+                        phase="eval",
+                        detail=err,
+                        max_other_cpus=round(max(cb_other_samples), 2) if cb_other_samples else None,
+                    )
+                    return _tag(_combine_suite_results(tpch_result, cb_fail))
+                if side_name == "base":
+                    cb_base_reports.append(report)
+                else:
+                    cb_head_reports.append(report)
+
+    cb_result = compare_round_reports(
+        cb_base_reports,
+        cb_head_reports,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        host=host,
+        threads=threads,
+        pinned=bool(pinned_cpus),
+        other_cpus_samples=cb_other_samples if max_other_cpus is not None else None,
+        expected_queries=cb_expected,
+        total_regression_pct=total_regression_pct,
+        query_regression_pct=query_regression_pct,
+        query_regression_ms=query_regression_ms,
+        faster_pct=-abs(total_regression_pct),
+        max_other_cpus=DEFAULT_MAX_OTHER_CPUS if max_other_cpus is None else max_other_cpus,
+        already_validated=True,
+        check_simd=False,
+        allow_spill=True,
+    )
+    return _tag(_combine_suite_results(tpch_result, cb_result))
 
 
 def _is_pr_attributable_failure(result: SmokeResult) -> bool:
@@ -1845,6 +2268,12 @@ def poll_once(
     preheat_queries: str | None = None,
     preheat_runs: int = DEFAULT_PREHEAT_RUNS,
     per_round_warmup: bool = False,
+    clickbench_data_dir: Path | None = None,
+    clickbench_rounds: int | None = None,
+    clickbench_queries: str | None = None,
+    clickbench_memory_limit: str = DEFAULT_CLICKBENCH_MEMORY_LIMIT,
+    clickbench_query_memory_limit: str = DEFAULT_CLICKBENCH_QUERY_MEMORY_LIMIT,
+    clickbench_max_spill_bytes: str = DEFAULT_CLICKBENCH_MAX_SPILL_BYTES,
     now_fn: Any = time.time,
     compare_fn: Any = run_paired_comparison,
     fetch_fn: Any = fetch_pr_commits,
@@ -1941,6 +2370,8 @@ def poll_once(
     repo_dir = work_dir / "repo"
     runs_completed = 0
     redact_paths = [work_dir, data_dir, repo_dir, REPO_ROOT]
+    if clickbench_data_dir is not None:
+        redact_paths.append(clickbench_data_dir)
 
     for pr, rec in eligible:
         if runs_completed >= max_runs:
@@ -2037,9 +2468,21 @@ def poll_once(
                 preheat_queries=preheat_queries,
                 preheat_runs=preheat_runs,
                 per_round_warmup=per_round_warmup,
+                clickbench_data_dir=clickbench_data_dir,
+                clickbench_rounds=clickbench_rounds,
+                clickbench_queries=clickbench_queries,
+                clickbench_memory_limit=clickbench_memory_limit,
+                clickbench_query_memory_limit=clickbench_query_memory_limit,
+                clickbench_max_spill_bytes=clickbench_max_spill_bytes,
             )
             if touches_tpch_harness(files) and not result.harness_modified_note:
                 result = replace(result, harness_modified_note=True)
+            if (
+                result.clickbench is not None
+                and touches_clickbench_harness(files)
+                and not result.clickbench.harness_modified_note
+            ):
+                result = replace(result, clickbench=replace(result.clickbench, harness_modified_note=True))
 
             runs_dir = work_dir / "runs"
             runs_dir.mkdir(parents=True, exist_ok=True)
@@ -2225,6 +2668,26 @@ def _add_bench_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Run an extra untimed full-suite warmup inside each eval round",
     )
+    parser.add_argument(
+        "--clickbench-data-dir",
+        type=Path,
+        default=None,
+        help="Optional prepared ClickBench dataset directory to run on the same built worktrees",
+    )
+    parser.add_argument(
+        "--clickbench-rounds",
+        type=int,
+        default=DEFAULT_CLICKBENCH_ROUNDS,
+        help="Interleaved base/head ClickBench rounds when --clickbench-data-dir is set",
+    )
+    parser.add_argument(
+        "--clickbench-queries",
+        default=None,
+        help="Optional ClickBench query subset, e.g. 0-42",
+    )
+    parser.add_argument("--clickbench-memory-limit", default=DEFAULT_CLICKBENCH_MEMORY_LIMIT)
+    parser.add_argument("--clickbench-query-memory-limit", default=DEFAULT_CLICKBENCH_QUERY_MEMORY_LIMIT)
+    parser.add_argument("--clickbench-max-spill-bytes", default=DEFAULT_CLICKBENCH_MAX_SPILL_BYTES)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2294,6 +2757,7 @@ def main(argv: list[str] | None = None) -> int:
                     env=git_env,
                 ).stdout.strip()
                 data_dir = args.data_dir.resolve()
+                cb_data_dir = args.clickbench_data_dir.resolve() if args.clickbench_data_dir else None
                 result = run_paired_comparison(
                     repo_dir,
                     work_dir,
@@ -2317,10 +2781,17 @@ def main(argv: list[str] | None = None) -> int:
                     preheat_queries=args.preheat_queries,
                     preheat_runs=args.preheat_runs,
                     per_round_warmup=args.per_round_warmup,
+                    clickbench_data_dir=cb_data_dir,
+                    clickbench_rounds=args.clickbench_rounds,
+                    clickbench_queries=args.clickbench_queries,
+                    clickbench_memory_limit=args.clickbench_memory_limit,
+                    clickbench_query_memory_limit=args.clickbench_query_memory_limit,
+                    clickbench_max_spill_bytes=args.clickbench_max_spill_bytes,
                 )
-                markdown = render_comment(
-                    result, mover_pct=args.mover_pct, redact_paths=[work_dir, data_dir, repo_dir, REPO_ROOT]
-                )
+                redact_paths = [work_dir, data_dir, repo_dir, REPO_ROOT]
+                if cb_data_dir is not None:
+                    redact_paths.append(cb_data_dir)
+                markdown = render_comment(result, mover_pct=args.mover_pct, redact_paths=redact_paths)
                 print(markdown, flush=True)
                 if args.json_out:
                     args.json_out.parent.mkdir(parents=True, exist_ok=True)
@@ -2361,6 +2832,12 @@ def main(argv: list[str] | None = None) -> int:
                 preheat_queries=args.preheat_queries,
                 preheat_runs=args.preheat_runs,
                 per_round_warmup=args.per_round_warmup,
+                clickbench_data_dir=args.clickbench_data_dir.resolve() if args.clickbench_data_dir else None,
+                clickbench_rounds=args.clickbench_rounds,
+                clickbench_queries=args.clickbench_queries,
+                clickbench_memory_limit=args.clickbench_memory_limit,
+                clickbench_query_memory_limit=args.clickbench_query_memory_limit,
+                clickbench_max_spill_bytes=args.clickbench_max_spill_bytes,
             )
     finally:
         signal.signal(signal.SIGTERM, prev_sigterm)

@@ -672,6 +672,43 @@ def test_run_eval_once_fails_on_nonzero_exit_even_with_valid_json(tmp_path: Path
         )
 
 
+def test_run_clickbench_once_passes_no_warmup_and_surfaces_query_failure(tmp_path: Path) -> None:
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    subprocess.run(["uv", "venv", "--quiet", str(wt / ".venv")], check=True)
+    fake_cb = tmp_path / "fake_cb.py"
+    fake_cb.write_text(
+        "import json, sys\n"
+        "assert '--no-warmup' in sys.argv\n"
+        "assert '--allow-failures' in sys.argv and '--require-all' in sys.argv\n"
+        "out = sys.argv[sys.argv.index('--out') + 1]\n"
+        "open(out, 'w').write(json.dumps({\n"
+        "  'benchmark': 'clickbench', 'dataset': 'partitioned-100',\n"
+        "  'summary': {'passed': 0, 'failed': 1, 'total': 1},\n"
+        "  'queries': [{'query': 'Q32', 'status': 'fail', 'error': 'RuntimeError: boom'}],\n"
+        "}))\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="Q32: RuntimeError: boom"):
+        pr_smoke._run_clickbench_once(
+            wt,
+            tmp_path / "cb-data",
+            tmp_path / "cb.json",
+            trusted_clickbench_script=fake_cb,
+            threads=1,
+            io_threads=1,
+            runs_per_round=1,
+            memory_limit="64GiB",
+            query_memory_limit="16GiB",
+            max_spill_bytes="64GiB",
+            pinned_cpus=[],
+            numa_node=0,
+            eval_timeout=30.0,
+            no_warmup=True,
+        )
+
+
 def test_run_paired_comparison_interleaving_early_abort_and_busy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     data_dir = tmp_path / "data"
     data_dir.mkdir()
@@ -727,6 +764,200 @@ def test_run_paired_comparison_interleaving_early_abort_and_busy(tmp_path: Path,
     )
     assert res_noisy.status == "inconclusive"
     assert noisy_calls == ["base"]
+
+
+def test_run_paired_comparison_with_clickbench_reuses_build_combines_verdict_and_renders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tpch_dir = tmp_path / "tpch"
+    tpch_dir.mkdir()
+    (tpch_dir / "manifest.json").write_text(json.dumps({"scale": "100"}), encoding="utf-8")
+    cb_dir = tmp_path / "clickbench"
+    cb_dir.mkdir()
+    (cb_dir / "manifest.json").write_text(json.dumps({"dataset": "partitioned-100", "rows": 1000}), encoding="utf-8")
+
+    monkeypatch.setattr(pr_smoke.tpch_cpus, "busy_cpu_seconds", lambda cpus: 0.0)
+    monkeypatch.setattr(pr_smoke.tpch_cpus, "wait_until_quiet", lambda *a, **kw: 0.01)
+
+    builds: list[str] = []
+    monkeypatch.setattr(pr_smoke, "prepare_worktree_and_build", lambda repo, wt, bld, sha, **kw: builds.append(wt.name))
+    monkeypatch.setattr(pr_smoke, "_run_eval_once", lambda *a, **kw: (_eval_report({"Q01": 1000.0}), 0.02))
+
+    cb_calls: list[tuple[str, bool]] = []
+
+    def _cb_report(timings: dict[str, float], *, spilled: int = 0, failed: str | None = None) -> dict[str, Any]:
+        queries = []
+        for q, ms in timings.items():
+            if q == failed:
+                queries.append({"query": q, "status": "fail", "error": "wrong result"})
+            else:
+                queries.append({
+                    "query": q,
+                    "status": "pass",
+                    "rows": 10,
+                    "median_ms": ms,
+                    "min_ms": ms,
+                    "cpu_ms": ms,
+                    "peak_working_bytes": 512 * 1024 * 1024,
+                    "peak_spilled_bytes": spilled,
+                    "total_spilled_bytes": spilled,
+                })
+        passed = sum(1 for q in queries if q["status"] == "pass")
+        return {
+            "benchmark": "clickbench",
+            "dataset": "partitioned-100",
+            "summary": {"passed": passed, "failed": len(queries) - passed, "total": len(queries)},
+            "queries": queries,
+        }
+
+    # 1. TPC-H is flat, ClickBench Q32 regresses (and spills legitimately) -> combined status is "slower", single build pair.
+    def fake_cb(wt: Path, *args: Any, **kwargs: Any) -> tuple[dict[str, Any], float]:
+        cb_calls.append((wt.name, bool(kwargs.get("no_warmup", False))))
+        if wt.name == "base":
+            return _cb_report({"Q00": 100.0, "Q32": 1000.0}, spilled=1024 * 1024), 0.03
+        return _cb_report({"Q00": 100.0, "Q32": 1250.0}, spilled=2 * 1024 * 1024), 0.04
+
+    monkeypatch.setattr(pr_smoke, "_run_clickbench_once", fake_cb)
+    res = pr_smoke.run_paired_comparison(
+        tmp_path,
+        tmp_path / "work",
+        tpch_dir,
+        base_sha="b" * 40,
+        head_sha="a" * 40,
+        base_label="origin/main",
+        pin="none",
+        rounds=2,
+        expected_queries=None,
+        clickbench_data_dir=cb_dir,
+        clickbench_rounds=2,
+        clickbench_queries="0,32",
+    )
+    assert builds == ["base", "head"]
+    assert cb_calls == [("base", True), ("head", True), ("head", True), ("base", True)]
+    assert res.status == "slower"
+    assert res.clickbench is not None
+    assert res.clickbench.status == "slower"
+    assert res.clickbench.regressed_queries == ["Q32"]
+    assert res.clickbench.max_spilled_bytes == 2 * 1024 * 1024
+    md = pr_smoke.render_comment(res)
+    assert "### PR smoke (TPC-H SF 100 + ClickBench, 16t): slower" in md
+    assert "#### TPC-H (SF 100, 2 interleaved rounds)" in md
+    assert "#### ClickBench (partitioned-100, 2 interleaved rounds)" in md
+    assert "2 MiB spill" in md
+    assert "<details><summary>All 2 ClickBench queries</summary>" in md
+
+    # 2. ClickBench failure on head raises from _run_clickbench_once -> PR-attributable failure
+    # showing TPC-H metrics + ClickBench failure detail.
+    def fake_cb_head_fail(wt: Path, *args: Any, **kwargs: Any) -> tuple[dict[str, Any], float]:
+        if wt.name == "base":
+            return _cb_report({"Q00": 100.0}), 0.02
+        raise RuntimeError("clickbench failed query validation (Q00: wrong result) (exit 1)")
+
+    monkeypatch.setattr(pr_smoke, "_run_clickbench_once", fake_cb_head_fail)
+    res_fail = pr_smoke.run_paired_comparison(
+        tmp_path,
+        tmp_path / "work",
+        tpch_dir,
+        base_sha="b" * 40,
+        head_sha="a" * 40,
+        pin="none",
+        rounds=2,
+        expected_queries=None,
+        clickbench_data_dir=cb_dir,
+        clickbench_rounds=2,
+        clickbench_queries="0",
+    )
+    assert res_fail.status == "failed" and pr_smoke._is_pr_attributable_failure(res_fail) is True
+    md_fail = pr_smoke.render_comment(res_fail)
+    assert "#### TPC-H" in md_fail and "#### ClickBench" in md_fail and "wrong result" in md_fail
+
+    # 3. ClickBench failure on base raises from _run_clickbench_once -> infra failure (NOT PR-attributable).
+    def fake_cb_base_fail(wt: Path, *args: Any, **kwargs: Any) -> tuple[dict[str, Any], float]:
+        if wt.name == "base":
+            raise RuntimeError("clickbench failed query validation (Q00: wrong result) (exit 1)")
+        return _cb_report({"Q00": 100.0}), 0.02
+
+    monkeypatch.setattr(pr_smoke, "_run_clickbench_once", fake_cb_base_fail)
+    res_base_fail = pr_smoke.run_paired_comparison(
+        tmp_path,
+        tmp_path / "work",
+        tpch_dir,
+        base_sha="b" * 40,
+        head_sha="a" * 40,
+        pin="none",
+        rounds=2,
+        expected_queries=None,
+        clickbench_data_dir=cb_dir,
+        clickbench_rounds=2,
+        clickbench_queries="0",
+    )
+    assert res_base_fail.status == "failed" and pr_smoke._is_pr_attributable_failure(res_base_fail) is False
+
+    # 4. Overlapping --clickbench-queries selections are deduplicated before execution so a
+    # single-round spike on an overlapping query cannot bypass the multi-round consistency gate.
+    overlap_specs: list[str | None] = []
+    head_round = [0]
+
+    def fake_cb_overlap(wt: Path, *args: Any, **kwargs: Any) -> tuple[dict[str, Any], float]:
+        qspec = kwargs.get("queries")
+        overlap_specs.append(qspec)
+        qids = [int(x) for x in str(qspec).split(",")]
+        if wt.name == "base":
+            return _cb_report({f"Q{q:02d}": 1000.0 for q in qids}), 0.02
+        idx = head_round[0]
+        head_round[0] += 1
+        # Round 0 slows Q01 by +40%; Round 1 is slightly faster -> must NOT trigger a regression.
+        timings = {f"Q{q:02d}": (1400.0 if (q == 1 and idx == 0) else 990.0 if q == 1 else 1000.0) for q in qids}
+        return _cb_report(timings), 0.02
+
+    monkeypatch.setattr(pr_smoke, "_run_clickbench_once", fake_cb_overlap)
+    res_overlap = pr_smoke.run_paired_comparison(
+        tmp_path,
+        tmp_path / "work",
+        tpch_dir,
+        base_sha="b" * 40,
+        head_sha="a" * 40,
+        pin="none",
+        rounds=2,
+        expected_queries=None,
+        clickbench_data_dir=cb_dir,
+        clickbench_rounds=2,
+        clickbench_queries="0-2,1-3,Q01",
+    )
+    assert overlap_specs == ["0,1,2,3"] * 4
+    assert res_overlap.status == "no_regression"
+    assert res_overlap.clickbench is not None
+    assert res_overlap.clickbench.status == "no_regression"
+    assert res_overlap.clickbench.regressed_queries == []
+
+    # 5. Noisy ClickBench round aborts immediately with status="inconclusive".
+    cb_noisy_calls: list[str] = []
+
+    def fake_cb_noisy(wt: Path, *args: Any, **kwargs: Any) -> tuple[dict[str, Any], float]:
+        cb_noisy_calls.append(wt.name)
+        return _cb_report({"Q00": 100.0}), 0.9
+
+    monkeypatch.setattr(pr_smoke, "_run_clickbench_once", fake_cb_noisy)
+    res_cb_noisy = pr_smoke.run_paired_comparison(
+        tmp_path,
+        tmp_path / "work",
+        tpch_dir,
+        base_sha="b" * 40,
+        head_sha="a" * 40,
+        pin="none",
+        rounds=2,
+        max_other_cpus=0.5,
+        expected_queries=None,
+        clickbench_data_dir=cb_dir,
+        clickbench_rounds=2,
+        clickbench_queries="0",
+    )
+    assert res_cb_noisy.status == "inconclusive" and cb_noisy_calls == ["base"]
+    assert pr_smoke._parse_clickbench_query_count(None) == 43
+    assert pr_smoke._parse_clickbench_query_count("0-9,Q28") == 11
+    assert pr_smoke._parse_clickbench_query_count("0-2,1-3,Q01") == 4
+    assert pr_smoke.touches_clickbench_harness(["benchmarks/clickbench/spec.py"]) is True
+    assert pr_smoke.touches_clickbench_harness(["benchmarks/tpch/queries.py"]) is False
 
 
 def test_run_paired_comparison_pin_physical_fails_without_numactl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
