@@ -1294,6 +1294,139 @@ void StringFlushWriters() {
   CHECK(std::filesystem::remove(path));
 }
 
+void ParallelSpillPublishRetryPreservesSource() {
+  using namespace quixote::detail;
+  const auto path = MakeTestDirectory("quixote-parallel-spill-publish-retry");
+  constexpr size_t limit = 20 << 20;
+  constexpr size_t kTotalKeys = 40'000;
+  constexpr size_t kWideKeys = 3'200;
+  constexpr size_t kWideLen = 4096;
+  const Schema schema{{{"k", Type::Int64, false}, {"v", Type::Utf8, false}}};
+  auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
+  const std::string wide_pad(kWideLen, 'W');
+  const std::string tiny_pad = "tiny";
+  std::vector<Batch> batches;
+  constexpr size_t kBatches = 4;
+  constexpr size_t kRowsPerBatch = kTotalKeys / kBatches;
+  for (size_t b = 0; b < kBatches; ++b) {
+    auto k_buf = MutableBuffer::Allocate(storage, kRowsPerBatch * sizeof(int64_t));
+    std::vector<std::string> vals;
+    vals.reserve(kRowsPerBatch);
+    for (size_t r = 0; r < kRowsPerBatch; ++r) {
+      const int64_t key = static_cast<int64_t>(b * kRowsPerBatch + r);
+      std::memcpy(k_buf.data() + r * sizeof(int64_t), &key, sizeof(key));
+      vals.push_back(static_cast<size_t>(key) < kWideKeys
+          ? std::to_string(key) + ":" + wide_pad
+          : std::to_string(key) + ":" + tiny_pad);
+    }
+    std::vector<Column> cols{
+        Column(std::move(k_buf).Freeze()),
+        MakeStrings(storage, kRowsPerBatch, 4, [&](size_t r) -> StringValue { return vals[r]; }),
+    };
+    batches.push_back(MakeBatch(storage, schema, kRowsPerBatch, cols));
+  }
+  auto input = std::make_shared<Input>(Table::FromBatches(schema, std::move(batches)));
+  auto plan = std::make_shared<BoundPlan>(
+      BindGroupBy(BindInput(schema), {Col("k")}, {Col("v").AnyValue().Alias("av")}));
+  auto output = std::make_shared<OutputState>();
+  output->ordered_output = true;
+  output->max_buffered = 4;
+  auto invoke = MakePipeline(input, plan, output, false, 4, limit).invoke;
+  auto runtime = MakeTestRuntime({4, 2, limit + (2 << 20), path});
+  Session session(runtime, limit);
+
+  std::mutex consumer_mutex;
+  std::vector<uint8_t> seen(kTotalKeys, 0);
+  size_t seen_count = 0;
+  size_t batches_seen = 0;
+  MutableBuffer pressure;
+
+  auto query = RuntimeAccess::Start(session,
+      [invoke = std::move(invoke), output, &consumer_mutex, &seen, &seen_count,
+       &batches_seen, &pressure, &wide_pad, &tiny_pad](QueryState& state, size_t index) {
+        const auto res = invoke(state, index);
+        if (index == 0) {
+          while (true) {
+            std::optional<Batch> taken;
+            bool wake = false;
+            bool done = false;
+            {
+              std::lock_guard lock(output->mutex);
+              taken = output->TakeBatch(&wake);
+              done = !taken && output->finished;
+            }
+            if (wake) state.Wake();
+            if (!taken) {
+              if (done) {
+                std::lock_guard lock(consumer_mutex);
+                pressure = {};
+                state.Wake();
+                return InvokeResult::Finished;
+              }
+              break;
+            }
+            std::lock_guard lock(consumer_mutex);
+            ++batches_seen;
+            const auto cols = Columns(*taken);
+            for (uint64_t r = 0; r < taken->num_rows(); ++r) {
+              int64_t key = 0;
+              std::memcpy(&key, cols[0].values.data() + (cols[0].offset + r) * sizeof(key), sizeof(key));
+              CHECK(key >= 0 && static_cast<size_t>(key) < kTotalKeys);
+              CHECK(seen[static_cast<size_t>(key)] == 0);
+              seen[static_cast<size_t>(key)] = 1;
+              ++seen_count;
+              const auto val = StringAt(cols[1], r);
+              CHECK(val.has_value());
+              const auto expected = std::to_string(key) + ":" +
+                  (static_cast<size_t>(key) < kWideKeys ? wide_pad : tiny_pad);
+              CHECK(*val == expected);
+            }
+            taken.reset();
+            // Once parallel publish begins, inject allocation pressure so a
+            // wide-string slice must hit ResourceLimit, retry smaller batches,
+            // and requeue its remainder while sibling workers finish other
+            // slices of the same replay partition concurrently.
+            if (batches_seen == 1 || batches_seen == 8) {
+              pressure = {};
+              const auto& st = *state.budget()->state();
+              size_t free_bytes = 0;
+              {
+                std::lock_guard guard(st.ledger->mutex);
+                free_bytes = st.limit > st.used ? st.limit - st.used : 0;
+              }
+              if (free_bytes > (384 << 10)) {
+                try {
+                  pressure = MutableBuffer::Allocate(state.budget(), free_bytes - (256 << 10));
+                } catch (const EngineError& error) {
+                  if (error.code() != ErrorCode::ResourceLimit) throw;
+                }
+              }
+            } else if (batches_seen == 6 || batches_seen == 14) {
+              pressure = {};
+            }
+            state.Wake();
+          }
+        }
+        {
+          std::lock_guard lock(output->mutex);
+          if (!output->batch && output->finished) {
+            if (index == 0) state.Wake();
+            return InvokeResult::Finished;
+          }
+        }
+        return res;
+      }, {}, {}, 4);
+  query->Wait();
+  pressure = {};
+  CHECK(seen_count == kTotalKeys);
+  const auto stats = runtime->stats();
+  CHECK(stats.total_spilled_bytes > 0 && stats.peak_working_bytes <= limit);
+  CHECK(stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0 && stats.spilled_bytes == 0);
+  CHECK(stats.held_bytes == 0);
+  CHECK(std::filesystem::is_empty(path));
+  CHECK(std::filesystem::remove(path));
+}
+
 void AggregateStages() {
   const Schema schema{{{"key", Type::Int64, true, {}}, {"value", Type::Int64, true, {}}}, {}};
   auto runtime = MakeTestRuntime({1, 1, 16 << 20}); Session session(runtime, 8 << 20);
@@ -2405,6 +2538,7 @@ int main() {
     BooleanLogicAndCheckedErrors();
     AggregateStages();
     StringFlushWriters();
+    ParallelSpillPublishRetryPreservesSource();
     OrderedLimits();
     LimitDrainsAcceptedSourceIO(0);
     LimitDrainsAcceptedSourceIO(1);

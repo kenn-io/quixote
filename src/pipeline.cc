@@ -213,6 +213,7 @@ struct GroupSpill {
     explicit Replay(std::pmr::memory_resource* resource) : frames(resource) {}
     SpillReader reader;
     std::pmr::vector<Batch> frames;
+    size_t remaining_rows = 0;
     bool read_pending = false, eof = false, done = false, limited = false;
   };
   struct Tail {
@@ -1951,11 +1952,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (parallel_input && spill_->parallel_flush &&
         !spill_->oversized_keys.load(std::memory_order_relaxed)) {
       // A single dominant context still needs full vector-doubling headroom
-      // before flushing. Only relax the aggregate threshold when this context
-      // holds a small share of the remaining headroom.
+      // before flushing, and wide fixed-width aggregate tables or small worker
+      // counts can triple concurrently if every worker doubles in lockstep.
       const auto self_limit = has_variable_groups_ ? free / 4 : free / 3;
       if (context_bytes >= self_limit) return true;
-      return used >= (free / 4) * 3;
+      if (groups_.size() >= 8 && plan_->values.size() <= 4) return used >= (free / 4) * 3;
+      return used >= free / 2;
     }
     // Variable-width arenas may need to serialize an oversized key before release.
     if (has_variable_groups_) return used >= free / 3;
@@ -2019,7 +2021,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (group_slices_.empty()) {
       bool any_active = false;
       for (size_t i = 0; i < spill_->replays.size(); ++i) {
-        if (groups_[i].readers || groups_[i].releasing) {
+        if (groups_[i].readers || groups_[i].releasing || spill_->replays[i].remaining_rows) {
           any_active = true;
           break;
         }
@@ -2049,15 +2051,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     auto& slice = group_slices_.back();
     const size_t slice_source = slice.source;
     auto& source = groups_[slice_source];
+    auto& replay = spill_->replays[slice_source];
     const auto begin = slice.begin;
     const auto count = SpillPublishBatchRows(*source.state, begin, slice.end,
                                              SpillPublishRows(groups_.size()), groups_.size());
     slice.begin += count;
-    const bool claimed_last = slice.begin == slice.end && slice.last;
-    if (slice.begin == slice.end) {
-      source.last_slice_claimed = slice.last;
-      group_slices_.pop_back();
-    }
+    if (slice.begin == slice.end) group_slices_.pop_back();
     ++source.readers;
     ordered_.Reserve(index, next_ordinal_++, 1);
     lock.unlock();
@@ -2077,13 +2076,13 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
     }
     lock.lock();
+    replay.remaining_rows -= reduced;
     if (reduced < count) {
-      if (claimed_last) source.last_slice_claimed = false;
-      group_slices_.push_back({slice_source, begin + reduced, begin + count, claimed_last});
+      group_slices_.push_back({slice_source, begin + reduced, begin + count, false});
     }
     ordered_.Publish(index, std::move(batch));
     DrainOrdered();
-    if (!--source.readers && source.last_slice_claimed) {
+    if (!--source.readers && replay.remaining_rows == 0) {
       source.releasing = true;
       lock.unlock();
       source.Reset();
@@ -2242,8 +2241,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
             groups_[i].readers = 0;
             groups_[i].last_slice_claimed = false;
             groups_[i].releasing = false;
-            if (groups_[i].state && groups_[i].state->size())
-              group_slices_.push_back({i, 0, groups_[i].state->size(), true});
+            const size_t rows = groups_[i].state ? groups_[i].state->size() : 0;
+            spill.replays[i].remaining_rows = rows;
+            if (rows)
+              group_slices_.push_back({i, 0, rows, true});
             else
               groups_[i].Reset();
           }

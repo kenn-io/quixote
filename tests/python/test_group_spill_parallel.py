@@ -544,3 +544,46 @@ def test_interleaved_filtered_compact_decimal_sums_spill_within_budget(tmp_path,
         assert stats["active_reserved_bytes"] == 0
         assert stats["peak_working_bytes"] <= limit_bytes
     assert list(spill_path.iterdir()) == []
+
+
+def test_even_workers_wide_fixed_aggregates_double_and_spill_safely(spill_path):
+    # Four evenly loaded workers with 16 fixed-width aggregates cross power-of-2
+    # vector doubling boundaries together; GroupMemoryPressure must leave enough
+    # headroom for concurrent doubling without hitting ResourceLimitError.
+    rows_per_batch = 10_000
+    num_aggs = 16
+    batches = []
+    for b in range(4):
+        base = b * rows_per_batch
+        cols = {"k": pa.array(range(base, base + rows_per_batch), pa.int64())}
+        for j in range(num_aggs):
+            cols[f"v{j}"] = pa.array([((base + i + j) % 23) + 1 for i in range(rows_per_batch)], pa.int64())
+        batches.append(pa.record_batch(cols))
+    table = pa.Table.from_batches(batches)
+
+    aggs = [qe.col(f"v{j}").sum().alias(f"s{j}") for j in range(num_aggs)]
+    limit_bytes = 16 << 20
+    with qe.Runtime(cpu_threads=4, io_threads=2, spill_directory=spill_path) as rt, qe.Session(rt) as s:
+        q = s.from_arrow(table).group_by("k").agg(*aggs)
+        row_count = 0
+        samples = {}
+        sample_keys = {0, rows_per_batch, 4 * rows_per_batch - 1}
+        with q.stream(memory_limit="16 MiB", max_contexts=4) as stream:
+            for batch in stream:
+                rb = pa.record_batch(batch)
+                ks = rb["k"].to_pylist()
+                row_count += len(ks)
+                for pos, k in enumerate(ks):
+                    if k in sample_keys:
+                        samples[k] = [rb[f"s{j}"][pos].as_py() for j in range(num_aggs)]
+                del rb, batch
+        assert row_count == 4 * rows_per_batch
+        for k in sample_keys:
+            assert samples[k] == [((k + j) % 23) + 1 for j in range(num_aggs)]
+        stats = rt.stats()
+        assert stats["total_spilled_bytes"] > 0
+        assert stats["spilled_bytes"] == 0
+        assert stats["working_live_bytes"] == 0
+        assert stats["active_reserved_bytes"] == 0
+        assert stats["peak_working_bytes"] <= limit_bytes
+    assert list(spill_path.iterdir()) == []
