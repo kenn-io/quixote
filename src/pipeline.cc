@@ -225,7 +225,8 @@ struct GroupSpill {
       : frame_schema(GroupState::SpillSchema(plan)), memory(resource), context_memory(resource),
         partitions(fanout, resource), prefixes(fanout, resource),
         runs(resource), replays(resource), max_replay_width(contexts), tails(contexts, resource), flush_offsets(contexts, resource),
-        deferred_bitmaps(contexts, resource), nested_winners(resource), input_bytes(limit / contexts / 16) {
+        deferred_bitmaps(contexts, resource), nested_winners(resource), input_bytes(limit / contexts / 16),
+        read_bytes(std::min<uint64_t>(64 * 1024, input_bytes / 4)), frames(resource) {
     for (size_t i = 0; i < contexts; ++i) context_memory.emplace_back(&memory);
     for (const auto& value : plan.values)
       if (value->op == Op::AnyValue && value->type.is_nested()) nested_winners.push_back(value->left.get());
@@ -369,11 +370,21 @@ struct GroupSpill {
   std::pmr::vector<std::shared_ptr<GroupState>> deferred_bitmaps;
   std::pmr::vector<const BoundExpr*> nested_winners;
   const uint64_t input_bytes;
+  // A replay read fetches consecutive frames up to this many file bytes, so
+  // the CPU and I/O threads trade places once per read, not once per frame.
+  // Small budgets write frames of a few KiB; the frames held between reads
+  // stay within a quarter of one morsel's input bound. A read stores its
+  // frames last first: taking one from the back releases it.
+  const uint64_t read_bytes;
   std::optional<BoundPlan> float_rows;
   Buffer ordinals;
   size_t input_columns = 0;
   SpillReader reader;
-  std::optional<Batch> frame;
+  std::pmr::vector<Batch> frames;
+  // Frames read ahead share the budget with the merge. A partition whose
+  // merge runs short of memory beside them starts again with one frame per
+  // read, as it was replayed before; only that replay may split it or fail.
+  bool one_frame = false;
   size_t source = 0, position = 0;
   size_t input_rows = 32768;
   bool coordinating = false, spilled = false, counting_prefixes = false, splitting = false;
@@ -2339,7 +2350,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         std::lock_guard lock(output_->mutex);
         if (!ordered_.empty() || output_->batch) return output_->BlockProducer();
       }
-      if (!group.state && !spill.splitting && !spill.frame) {
+      if (!group.state && !spill.splitting && !spill.one_frame) {
         const auto width = ReplayWidth();
         if (width > 1) {
           spill.replays.reserve(width);
@@ -2353,17 +2364,20 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       ProfileScope read(output_->op, "GroupBy.Spill");
       query.StartIO(0, [&spill, budget = budget_] {
         auto& file = spill.runs.back().file;
-        spill.frame = spill.reader.Next(*file, spill.frame_schema, budget);
-        if (!spill.frame) file.reset();
+        spill.reader.Next(*file, spill.frame_schema, budget, spill.one_frame ? 0 : spill.read_bytes, spill.frames);
+        if (spill.frames.empty()) file.reset();
+        std::ranges::reverse(spill.frames);
       });
       return InvokeResult::Ready;
     }
 
     if (spill.phase == Phase::Consume) {
       const unsigned level = spill.runs.back().level;
-      if (spill.frame) {
-        auto frame = std::move(*spill.frame);
-        spill.frame.reset();
+      if (!spill.frames.empty()) {
+        const auto frame = spill.frames.back();
+        spill.frames.pop_back();
+        // Later frames of the same read still hold part of the budget.
+        const bool read_ahead = !spill.frames.empty();
         if (spill.splitting) {
           ProfileScope split_frame(output_->op, "GroupBy.Spill");
           spill.Write(query, budget_, spill.partitions, frame, level, resource_.get());
@@ -2378,23 +2392,28 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           } catch (const EngineError& error) {
             // An oversized row can exhaust the budget before the pressure
             // check. A single row in an empty table cannot be split further.
-            if (error.code() != ErrorCode::ResourceLimit || !can_split || level >= 16) throw;
+            if (error.code() != ErrorCode::ResourceLimit || (!read_ahead && (!can_split || level >= 16))) throw;
             split = true;
           }
           if (split) {
-            if (level >= 16)
+            if (!read_ahead && level >= 16)
               throw EngineError(ErrorCode::ResourceLimit, "group partition exceeds working memory");
-            // Replay the parent from its first frame. This avoids serializing
-            // the growing merge table while memory is tight.
+            // Replay the parent from its first frame, one frame per read. This
+            // avoids serializing the growing merge table while memory is
+            // tight. A merge that ran short beside frames read ahead is first
+            // tried again without them; only that replay splits the partition.
             group.Reset();
             spill.reader = SpillReader{};
-            spill.splitting = true;
+            spill.frames.clear();
+            spill.one_frame = true;
+            spill.splitting = !read_ahead;
           }
         }
-        spill.phase = Phase::Read;
+        if (spill.frames.empty()) spill.phase = Phase::Read;
       } else {
         spill.reader = SpillReader{};
         spill.runs.pop_back();
+        spill.one_frame = false;
         if (spill.splitting) {
           spill.Push(spill.partitions, level + 1);
           spill.splitting = false;

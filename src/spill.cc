@@ -303,14 +303,50 @@ void SpillWriter::Write(SpillFile& file, const Batch& batch, const std::shared_p
   throw;
 }
 
+// One staged read can hold several small frames; consecutive frames share it.
+struct SpillReader::Staging {
+  Staging(const SpillFile& file, uint64_t offset, const std::shared_ptr<QueryBudget>& budget)
+      : capacity(std::min<uint64_t>({16 * 1024, file.size() - offset, budget->state()->limit / 32 + 1})),
+        bytes(MutableBuffer::Allocate(budget, capacity)), buffered_end(offset) {}
+  uint64_t capacity;
+  MutableBuffer bytes;
+  uint64_t buffered_end;
+  size_t buffered_size = 0;
+};
+
 std::optional<Batch> SpillReader::Next(const SpillFile& file, const Schema& schema,
                                        const std::shared_ptr<QueryBudget>& budget) {
   if (offset_ == file.size()) return {};
+  Staging staging(file, offset_, budget);
+  return Read(file, schema, budget, staging);
+}
+
+void SpillReader::Next(const SpillFile& file, const Schema& schema, const std::shared_ptr<QueryBudget>& budget,
+                       uint64_t target, std::pmr::vector<Batch>& frames) {
+  if (offset_ == file.size()) return;
+  Staging staging(file, offset_, budget);
+  const auto begin = offset_;
+  const auto first = frames.size();
+  while (offset_ != file.size() && (frames.size() == first || offset_ - begin < target)) {
+    const auto frame_begin = offset_;
+    try {
+      frames.push_back(*Read(file, schema, budget, staging));
+    } catch (const EngineError& error) {
+      offset_ = frame_begin;
+      if (error.code() != ErrorCode::ResourceLimit || frames.size() == first) throw;
+      return;
+    }
+  }
+}
+
+std::optional<Batch> SpillReader::Read(const SpillFile& file, const Schema& schema,
+                                       const std::shared_ptr<QueryBudget>& budget, Staging& stage) {
+  if (offset_ == file.size()) return {};
   FrameHash hash;
-  const auto capacity = std::min<uint64_t>({16 * 1024, file.size() - offset_, budget->state()->limit / 32 + 1});
-  auto staging = MutableBuffer::Allocate(budget, capacity);
-  uint64_t buffered_end = offset_;
-  size_t buffered_size = 0;
+  const auto capacity = stage.capacity;
+  auto& staging = stage.bytes;
+  auto& buffered_end = stage.buffered_end;
+  auto& buffered_size = stage.buffered_size;
   auto take = [&](std::span<std::byte> bytes) {
     if (bytes.empty()) return;
     if (bytes.size() > file.size() - offset_) throw EngineError(ErrorCode::IO, "truncated spill frame");

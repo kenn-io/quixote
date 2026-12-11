@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdlib>
 #include <iostream>
+#include <vector>
 #include "test_platform.h"
 
 using namespace quixote;
@@ -40,6 +41,71 @@ void CheckFixedWidths(const std::shared_ptr<MemoryLedger>& ledger,
     CHECK((uint8_t(column.validity.data()[0]) & 7) == 3);
   }
 }
+// One call returns the consecutive frames that cover the target, in order.
+void CheckFrameBatches(const std::shared_ptr<MemoryLedger>& ledger) {
+  const Schema schema{{{"x", Type::Int64, false}}};
+  auto frame = [&](const std::shared_ptr<QueryBudget>& budget, int64_t first, size_t rows) {
+    std::vector<int64_t> values(rows);
+    for (size_t i = 0; i < rows; ++i) values[i] = first + int64_t(i);
+    std::array columns{Column{Buffer::Copy(budget, std::as_bytes(std::span(values)))}};
+    return MakeSinkBatch(budget, schema, rows, columns);
+  };
+  auto first_value = [](const Batch& batch) {
+    int64_t value;
+    std::memcpy(&value, Columns(batch)[0].values.data(), sizeof(value));
+    return value;
+  };
+  {
+    auto budget = std::make_shared<QueryBudget>(ledger, 64 * 1024);
+    SpillFile file(ledger);
+    constexpr size_t count = 50, rows = 16;
+    for (size_t i = 0; i < count; ++i) SpillWriter::Write(file, frame(budget, int64_t(i * rows), rows), budget);
+    const auto frame_bytes = file.size() / count;
+    for (const uint64_t target : {uint64_t{1}, 4 * frame_bytes, 2 * file.size()}) {
+      SpillReader reader;
+      std::pmr::vector<Batch> frames;
+      size_t calls = 0, seen = 0;
+      for (;;) {
+        frames.clear();
+        reader.Next(file, schema, budget, target, frames);
+        if (frames.empty()) break;
+        ++calls;
+        // Every call but the last covers the target.
+        CHECK(frames.size() * frame_bytes >= target || seen + frames.size() == count);
+        for (const auto& batch : frames) {
+          CHECK(batch.num_rows() == rows && first_value(batch) == int64_t(seen * rows));
+          ++seen;
+        }
+      }
+      CHECK(seen == count);
+      CHECK(calls == (target == 1 ? count : target == 4 * frame_bytes ? (count + 3) / 4 : 1));
+    }
+  }
+  {
+    // Two frames fit the budget and the third does not. The third is left for
+    // the next call; a first frame that does not fit still fails.
+    constexpr size_t rows = 3000;
+    auto writer = std::make_shared<QueryBudget>(ledger, 1024 * 1024);
+    SpillFile file(ledger);
+    for (size_t i = 0; i < 3; ++i) SpillWriter::Write(file, frame(writer, int64_t(i * rows), rows), writer);
+    auto budget = std::make_shared<QueryBudget>(ledger, 64 * 1024);
+    SpillReader reader;
+    std::pmr::vector<Batch> frames;
+    reader.Next(file, schema, budget, file.size(), frames);
+    CHECK(frames.size() == 2 && first_value(frames[1]) == int64_t(rows));
+    try {
+      std::pmr::vector<Batch> more;
+      reader.Next(file, schema, budget, file.size(), more);
+      CHECK(false);
+    } catch (const EngineError& error) { CHECK(error.code() == ErrorCode::ResourceLimit); }
+    frames.clear();
+    reader.Next(file, schema, budget, file.size(), frames);
+    CHECK(frames.size() == 1 && frames[0].num_rows() == rows && first_value(frames[0]) == int64_t(2 * rows));
+    frames.clear();
+    reader.Next(file, schema, budget, file.size(), frames);
+    CHECK(frames.empty());
+  }
+}
 }  // namespace
 
 int main() {
@@ -51,6 +117,7 @@ int main() {
     ledger->spill = std::make_shared<SpillDirectory>(name);
     auto budget = std::make_shared<QueryBudget>(ledger, 64 * 1024);
     CheckFixedWidths(ledger, budget);
+    CheckFrameBatches(ledger);
     Schema schema{{{"flag", Type::Boolean}, {"payload", Type::Binary()}}};
     const std::array bits{std::byte{0xa6}, std::byte{0x01}};
     auto flags = Buffer::Copy(budget, bits);

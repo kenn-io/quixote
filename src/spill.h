@@ -59,7 +59,16 @@ class SpillReader {
   std::optional<Batch> Next(const SpillFile& file, const Schema& schema,
                             const std::shared_ptr<QueryBudget>& budget);
   uint64_t offset() const noexcept { return offset_; }
+  // Appends consecutive frames until they cover `target` file bytes or the
+  // file ends, so one I/O task serves many small frames. Appends nothing only
+  // at the end of the file. A frame that does not fit the budget is left for
+  // the next call; only the first one fails the call.
+  void Next(const SpillFile& file, const Schema& schema, const std::shared_ptr<QueryBudget>& budget,
+            uint64_t target, std::pmr::vector<Batch>& frames);
  private:
+  struct Staging;
+  std::optional<Batch> Read(const SpillFile& file, const Schema& schema,
+                            const std::shared_ptr<QueryBudget>& budget, Staging& staging);
   uint64_t offset_ = 0;
 };
 
