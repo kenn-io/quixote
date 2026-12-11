@@ -313,7 +313,12 @@ void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& righ
     Int128 v = 0;
     bool ok = true;
     if (e.op == Op::Cast) {
-      ok = ConvertNumeric(a, type, e.type, v, e.value != 0);
+      ok = ConvertNumeric(a, type, e.type, v, (e.value & 1) != 0);
+      if (!ok && (e.value & 2)) {
+        ok = true;
+        v = 0;
+        if (validity) bits::SetBitTo(validity, i, false);
+      }
     } else if (e.op == Op::Modulo) {
       if (type == Type::Float32)
         v = std::bit_cast<int32_t>(std::fmod(Float32Value(a), Float32Value(b)));

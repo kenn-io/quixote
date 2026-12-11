@@ -181,7 +181,7 @@ bool TryExtractConstDate(const PlannerState& st, const std::vector<ColumnRef>& c
       return true;
     }
   }
-  if (ast.kind == ExprKind::Cast && ast.args.size() == 1) {
+  if (ast.kind == ExprKind::Cast && !ast.flag && ast.args.size() == 1) {
     const auto tn = detail::FoldAscii(ast.text);
     if ((tn == "date" || tn == "date32") && ast.args[0].kind == ExprKind::String) {
       out = ParseIsoDate(ast.args[0].text, ast.args[0].pos);
@@ -242,7 +242,7 @@ bool TryExtractConstTimestamp(const PlannerState& st, const std::vector<ColumnRe
     out = ConstTimestamp{TimestampValue{st.statement_time_us, true}};
     return true;
   }
-  if (ast.kind == ExprKind::Cast && (ast.args.size() == 1 || ast.args.size() == 2) && !ast.resolved_type) {
+  if (ast.kind == ExprKind::Cast && !ast.flag && (ast.args.size() == 1 || ast.args.size() == 2) && !ast.resolved_type) {
     const auto tn = detail::FoldAscii(ast.text);
     if ((tn == "timestamp" || tn == "timestamptz" || tn == "timestamp with time zone" || tn == "datetime") &&
         ast.args[0].kind == ExprKind::String) {
@@ -1029,7 +1029,7 @@ bool IsPureUntypedNullExpr(const Expr& expr) {
   return IsPureUntypedNullNode(detail::ExprAccess::Get(expr));
 }
 
-BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos) {
+BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast) {
   RecordParamType(st, val, target);
   if (val.is_untyped_null) {
     return FoldConstantVal(
@@ -1039,7 +1039,7 @@ BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos) {
   // The converted value no longer equals the source literal (e.g. '1.25' -> DECIMAL(3,0)),
   // so later casts must start from the converted expression.
   return FoldConstantVal(
-      st, {SqlCast(std::move(val.expr), val.type, target, pos, val.literal_ast), target, false, nullptr, {},
+      st, {SqlCast(std::move(val.expr), val.type, target, pos, val.literal_ast, try_cast), target, false, nullptr, {},
            val.has_param});
 }
 
@@ -1744,7 +1744,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
                    (dt.type.unit() == TimeUnit::Second || dt.type.unit() == TimeUnit::Milli)) {
           out_type = Type::Timestamp(TimeUnit::Micro, dt.type.timezone());
         }
-        return {dt.expr.DateAddInterval(unit, Lit(cnt)), out_type, false, nullptr};
+        return {dt.expr.DateAddInterval(unit, Lit(cnt)), out_type, false, nullptr, {}, dt.has_param};
       }
       // Check folded constant DATE/TIMESTAMP +/- INTERVAL even if nested
       if (op == "+" || op == "-") {
@@ -2164,7 +2164,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
     case ExprKind::Cast: {
       const Type target = ParseSqlType(ast);
       auto inner = BindExpr(st, ast.args[0], cols, group_env, windows, target);
-      auto out = CoerceTo(st, std::move(inner), target, ast.pos);
+      auto out = CoerceTo(st, std::move(inner), target, ast.pos, ast.flag);
       // An explicit CAST fixes the value's SQL type, even when it matches the literal's
       // default type (e.g. CAST(1 AS BIGINT) or CAST('1' AS VARCHAR)).
       out.literal_ast = nullptr;

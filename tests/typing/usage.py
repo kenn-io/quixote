@@ -16,6 +16,7 @@ def inspect_query(input: object, output: Path) -> None:
             assert_type(qe.lit_uint64(2**64 - 1) + qe.col("i").cast(qe.uint64), qe.Expr)
             assert_type(qe.lit_float32(1.5) + qe.col("i").cast(qe.float32), qe.Expr)
             assert_type(qe.col("i").cast(qe.Type.float64).min(), qe.Expr)
+            assert_type(qe.col("i").try_cast(qe.Type.int8), qe.Expr)
             assert_type(qe.lit("text").max(), qe.Expr)
             assert_type(qe.lit(datetime.now(UTC)).cast(qe.Type.timestamp("us", tz="UTC")), qe.Expr)
             assert_type(qe.Type.date64().id, qe.TypeId)

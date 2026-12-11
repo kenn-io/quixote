@@ -262,7 +262,7 @@ Relation PlanQuery(PlannerState& st, const QueryAst& ast,
                    const std::vector<ColumnRef>* outer_cols = nullptr);
 
 // Helper to coerce BoundVal to target type (handling untyped NULL and string/date literals).
-BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos);
+BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast = false);
 
 // Helper to resolve common type of two BoundVals (handling untyped NULL).
 std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b, Position pos);

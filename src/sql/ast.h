@@ -63,7 +63,7 @@ struct ExprAst {
   std::string qualifier;      // table qualifier for Column / Star
   std::string extra;          // ESCAPE char for LIKE, or param name
   std::string_view spelling;  // original source slice for default output labels
-  bool flag = false;          // negated (IsNull/Between/Like/In/Exists), distinct (Call), non-integer (Number), bool val
+  bool flag = false;          // negated (IsNull/Between/Like/In/Exists), distinct (Call), non-integer (Number), try (Cast), bool val
   bool flag2 = false;         // symmetric (Between), ilike (Like), expected_bool (IsBool), fixed-point decimal (Number)
   int64_t param_index = 0;    // 1-based parameter index for Param
   std::vector<ExprAst> args;

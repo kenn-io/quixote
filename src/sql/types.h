@@ -43,7 +43,8 @@ std::optional<Type> IntegerAsDecimal(Type t);
 bool DecimalCommonFits(Type a, Type b);
 
 // Casts an expression to target type, handling SQL literal conversions (e.g. '1998-09-02' -> Date32).
-Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const ExprAst* literal_ast = nullptr);
+Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const ExprAst* literal_ast = nullptr,
+             bool try_cast = false);
 
 // Evaluates a constant expression to a literal (or nullopt if NULL) using Quixote kernels.
 std::optional<Expr> FoldConstant(const Session& session, Expr expr, Type target_type);

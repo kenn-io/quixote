@@ -54,7 +54,8 @@ by a scalar key to carry nested data through a query.
 
 LargeUtf8 and LargeBinary use signed 64-bit byte offsets. Cast between offset
 widths within either type. A cast to Utf8 or Binary fails if the output array
-would exceed 2,147,483,647 bytes.
+would exceed 2,147,483,647 bytes; `try_cast` nulls individual values over that
+limit, while a cumulative output array over 2,147,483,647 bytes still fails.
 
 Integer arithmetic uses the wider operand type when signedness matches. For mixed
 signedness it uses the smallest signed type that can hold both ranges. Combining
@@ -70,7 +71,9 @@ division. Combining Float32 with another numeric type uses Float64. All other
 divisions, floating-point sums and averages return Float64. Decimal sum uses precision 38 and keeps
 the input scale. Decimal arithmetic raises an error if the exact result of an
 addition, subtraction or multiplication overflows. Use `cast(type)` to convert
-between numeric types. Reducing a decimal's scale truncates toward zero.
+between numeric types; reducing a decimal's scale truncates toward zero. Use
+`try_cast(type)` to return null instead of raising when a conversion or
+overflow fails; errors from the input expression still propagate.
 
 Arithmetic and comparisons with a null return null. Filters keep only true,
 non-null values.

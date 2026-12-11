@@ -1577,11 +1577,14 @@ class Parser {
       FinalizeExpr(e, !e.flag ? static_cast<uint32_t>(arms) : 0);
       return e;
     }
-    if (MatchKw("cast")) {
+    if (const bool is_try = AtKw("try_cast") && Peek(1).kind == TokKind::Symbol && Peek(1).text == "(";
+        MatchKw("cast") || is_try) {
+      if (is_try) Advance();
       ExpectSym("(");
       auto arg = ParseExpr();
       ExpectKw("as");
       auto cast = ParseTypeRef(p, std::move(arg));
+      cast.flag = is_try;
       ExpectSym(")");
       return cast;
     }

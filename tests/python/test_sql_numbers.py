@@ -285,3 +285,144 @@ def test_sql_greatest_least_null_helpers_and_typeof():
         ]:
             with pytest.raises((ValueError, TypeError)):
                 session.sql(bad_sql).collect()
+
+
+
+def test_sql_try_cast_matches_duckdb():
+    import duckdb
+
+    nonnull_schema = pa.schema([
+        pa.field("i64", pa.int64(), nullable=False),
+        pa.field("s_int", pa.string(), nullable=False),
+    ])
+    nonnull = pa.table([
+        pa.array([10, 1000, -1, -129, 127], pa.int64()),
+        pa.array(["42", "abc", "", "999", "-5"], pa.string()),
+    ], schema=nonnull_schema)
+    mixed = pa.table({
+        "i64": pa.array([10, 1000, -1, None, 255], pa.int64()),
+        "d": pa.array([3.7, 127.5, float("nan"), float("inf"), None], pa.float64()),
+        "dec": pa.array([Decimal("12.34"), Decimal("999.99"), Decimal("-5.00"), None, Decimal("0.00")], pa.decimal128(6, 2)),
+        "s": pa.array(["123", "2.5", "999", "-0.4", None], pa.string()),
+        "sf": pa.array(["1.5", "bad", "-2.25", "", None], pa.string()),
+        "ls": pa.array(["7", "nope", "200", "-128", None], pa.large_string()),
+        "sdt": pa.array(["2024-02-29", "2024-02-30", "2020-01-01", "bad", None], pa.string()),
+        "sts": pa.array(["2024-01-01 12:30:00", "bad", "2024-02-29 00:00:00", "", None], pa.string()),
+        "stm": pa.array(["12:30:00", "25:00:00", "00:00:00", "bad", None], pa.string()),
+    })
+    sliced = mixed.slice(1)
+    empty = pa.table({
+        "i": pa.array([], pa.int64()),
+        "s": pa.array([], pa.string()),
+    })
+
+    queries = [
+        # Runtime column conversions (non-nullable, nullable, and sliced sources).
+        "SELECT TRY_CAST(i64 AS TINYINT) AS a, TRY_CAST(i64 AS UTINYINT) AS b, TRY_CAST(s_int AS TINYINT) AS c, TRY_CAST(s_int AS INTEGER) AS d FROM nonnull",
+        "SELECT TRY_CAST(i64 AS TINYINT) AS a, TRY_CAST(i64 AS UTINYINT) AS b, TRY_CAST(d AS BIGINT) AS c, TRY_CAST(d AS TINYINT) AS t, TRY_CAST(d AS DECIMAL(10,2)) AS e FROM mixed",
+        "SELECT TRY_CAST(dec AS DECIMAL(4,1)) AS a, TRY_CAST(dec AS TINYINT) AS b, TRY_CAST(dec AS UTINYINT) AS c FROM mixed",
+        "SELECT TRY_CAST(s AS TINYINT) AS a, TRY_CAST(s AS INTEGER) AS b, TRY_CAST(s AS UTINYINT) AS u, TRY_CAST(sf AS FLOAT) AS c, TRY_CAST(ls AS TINYINT) AS d FROM mixed",
+        "SELECT TRY_CAST(sdt AS DATE) AS a, TRY_CAST(sts AS TIMESTAMP) AS b, TRY_CAST(stm AS TIME) AS c FROM mixed",
+        "SELECT TRY_CAST(i64 AS TINYINT) AS a, TRY_CAST(d AS TINYINT) AS b, TRY_CAST(s AS INTEGER) AS c FROM sliced",
+        # Same-type and NULL inputs.
+        "SELECT TRY_CAST(i64 AS BIGINT) AS a, TRY_CAST(NULL AS INTEGER) AS b, TRY_CAST(NULL::VARCHAR AS DATE) AS c FROM mixed",
+        # Literal / folded conversions including rounding + try interactions matching DuckDB.
+        "SELECT TRY_CAST(1000 AS TINYINT) AS a, TRY_CAST(-1 AS UTINYINT) AS b, TRY_CAST(999.99::DECIMAL(5,2) AS DECIMAL(4,1)) AS c, TRY_CAST(127.5::DOUBLE AS TINYINT) AS d, TRY_CAST(3.7::DOUBLE AS INTEGER) AS e",
+        "SELECT TRY_CAST('2.5' AS INTEGER) AS a, TRY_CAST('-0.4' AS UTINYINT) AS b, TRY_CAST('abc' AS INTEGER) AS c, TRY_CAST('abc' AS FLOAT) AS d, TRY_CAST('1.5' AS DOUBLE) AS e, TRY_CAST('abc' AS DOUBLE) AS f",
+        "SELECT TRY_CAST('true' AS BOOLEAN) AS a, TRY_CAST('not-a-bool' AS BOOLEAN) AS b, TRY_CAST('12.34' AS DECIMAL(6,2)) AS c, TRY_CAST('abc' AS DECIMAL(6,2)) AS d, TRY_CAST('999.99' AS DECIMAL(4,1)) AS e",
+        "SELECT TRY_CAST('2024-02-29' AS DATE) AS a, TRY_CAST('2024-02-30' AS DATE) AS b, TRY_CAST('not-a-date' AS DATE) AS c",
+        "SELECT TRY_CAST('2024-01-01 12:30:00' AS TIMESTAMP) AS a, TRY_CAST('bad' AS TIMESTAMP) AS b, TRY_CAST('12:30:00' AS TIME) AS c, TRY_CAST('25:00:00' AS TIME) AS d",
+        "SELECT TRY_CAST('2024-01-01 12:30:00' AS TIMESTAMP) + INTERVAL 1 DAY AS a, TRY_CAST('bad' AS TIMESTAMP) + INTERVAL 1 DAY AS b, TRY_CAST('2024-01-01 12:30:00' AS TIMESTAMP) - INTERVAL 2 HOURS AS c",
+        # Empty input preserves target types and defers inner expression errors.
+        "SELECT TRY_CAST(i AS TINYINT) AS a, TRY_CAST(s AS INTEGER) AS b, TRY_CAST(1 % 0 AS TINYINT) AS c FROM empty",
+    ]
+
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        for name, tbl in [("nonnull", nonnull), ("mixed", mixed), ("sliced", sliced), ("empty", empty)]:
+            session.register(name, tbl)
+            db.register(name, tbl)
+
+        for sql in queries:
+            got = pa.table(session.sql(sql).collect())
+            want = db.sql(sql).to_arrow_table()
+            assert got.schema.types == want.schema.types, sql
+            assert got.to_pylist() == want.to_pylist(), sql
+
+        # Constant DATE / TIMESTAMP TRY_CAST with INTERVAL (valid and failed, including MONTH/YEAR/chained/precision).
+        import datetime as _dt
+        dt_intv = pa.table(session.sql(
+            "SELECT TRY_CAST('2024-02-30' AS DATE) + INTERVAL 1 DAY AS d1, "
+            "TRY_CAST('2024-01-15' AS DATE) + INTERVAL 1 MONTH AS d2, "
+            "TRY_CAST('2024-02-30' AS DATE) + INTERVAL 1 MONTH AS d3, "
+            "INTERVAL 1 YEAR + TRY_CAST('2024-01-15' AS DATE) AS d4, "
+            "TRY_CAST('2024-01-15' AS DATE) + INTERVAL 1 MONTH + INTERVAL 2 DAYS AS d5, "
+            "TRY_CAST('2024-01-01 12:30:00.123' AS TIMESTAMP(3)) + INTERVAL 1 DAY AS ts3, "
+            "TRY_CAST('bad' AS TIMESTAMP(3)) + INTERVAL 1 DAY AS ts3_null, "
+            "TRY_CAST('2024-01-01 12:30:00.123456789' AS TIMESTAMP(9)) + INTERVAL 1 DAY AS ts9, "
+            "TRY_CAST('2024-01-01 12:30:00Z' AS TIMESTAMPTZ) + INTERVAL 1 DAY AS tstz, "
+            "TRY_CAST('bad' AS TIMESTAMPTZ) + INTERVAL 1 DAY AS tstz_null"
+        ).collect())
+        assert dt_intv.drop(["ts9"]).to_pydict() == {
+            "d1": [None],
+            "d2": [_dt.date(2024, 2, 15)],
+            "d3": [None],
+            "d4": [_dt.date(2025, 1, 15)],
+            "d5": [_dt.date(2024, 2, 17)],
+            "ts3": [_dt.datetime(2024, 1, 2, 12, 30, 0, 123000)],
+            "ts3_null": [None],
+            "tstz": [_dt.datetime(2024, 1, 2, 12, 30, tzinfo=_dt.timezone.utc)],
+            "tstz_null": [None],
+        }
+        assert dt_intv.schema.field("ts3").type == pa.timestamp("ms")
+        assert dt_intv.schema.field("ts3_null").type == pa.timestamp("ms")
+        assert dt_intv.schema.field("ts9").type == pa.timestamp("ns")
+        assert dt_intv["ts9"][0].value == (
+            pa.scalar(_dt.datetime(2024, 1, 2, 12, 30, 0, 123456), type=pa.timestamp("ns")).value + 789
+        )
+        assert dt_intv.schema.field("tstz_null").type == pa.timestamp("us", tz="UTC")
+        # INT64_MIN nanosecond timestamp with 0, +1 day, and +1 month intervals avoids signed overflow.
+        min_ns = pa.table(session.sql(
+            "SELECT TRY_CAST('1677-09-21 00:12:43.145224192' AS TIMESTAMP(9)) + INTERVAL 0 DAY AS a, "
+            "TRY_CAST('1677-09-21 00:12:43.145224192' AS TIMESTAMP(9)) + INTERVAL 1 DAY AS b, "
+            "TRY_CAST('1677-09-21 00:12:43.145224192' AS TIMESTAMP(9)) + INTERVAL 1 MONTH AS c"
+        ).collect())
+        assert min_ns["a"][0].value == -(1 << 63)
+        assert min_ns["b"][0].value == -(1 << 63) + 86400 * 10**9
+        assert min_ns["c"][0].value == -(1 << 63) + 30 * 86400 * 10**9
+        # Sub-day INTERVAL on DATE TRY_CAST promotes to TIMESTAMP(us), preserving NULL on cast failure.
+        subday = pa.table(session.sql(
+            "SELECT TRY_CAST('2024-01-15' AS DATE) + INTERVAL 1 HOUR AS ok, "
+            "TRY_CAST('2024-02-30' AS DATE) + INTERVAL 1 HOUR AS bad"
+        ).collect())
+        assert subday.schema.types == [pa.timestamp("us"), pa.timestamp("us")]
+        assert subday.to_pydict() == {"ok": [_dt.datetime(2024, 1, 15, 1, 0)], "bad": [None]}
+        # TRY_CAST composes with current_date and current_timestamp.
+        cur_dt = pa.table(session.sql(
+            "SELECT TRY_CAST(current_date AS TIMESTAMP) AS ts, TRY_CAST(current_timestamp AS DATE) AS d"
+        ).collect())
+        assert cur_dt.schema.types == [pa.timestamp("us"), pa.date32()]
+        assert cur_dt["ts"][0].as_py() is not None and cur_dt["d"][0].as_py() is not None
+        # Invalid interval unit or arithmetic overflow still raises even with TRY_CAST.
+        with pytest.raises(ValueError):
+            session.sql("SELECT TRY_CAST('2024-02-30' AS DATE) + INTERVAL 1 FORTNIGHT").collect()
+        with pytest.raises(ValueError):
+            session.sql("SELECT TRY_CAST('2024-01-01' AS DATE) + INTERVAL 100000000000 DAYS").collect()
+        with pytest.raises(ValueError):
+            session.sql("SELECT TRY_CAST('1677-09-21 00:12:43.145224192' AS TIMESTAMP(9)) - INTERVAL 1 DAY").collect()
+
+        # TRY_CAST(1e300::DOUBLE AS FLOAT) returns NULL where CAST raises overflow.
+        f32_ovf = pa.table(session.sql("SELECT TRY_CAST(1e300::DOUBLE AS FLOAT) AS f").collect())
+        assert f32_ovf.to_pydict() == {"f": [None]}
+
+        # Column named try_cast still works when not followed by '('.
+        session.register("kw", pa.table({"try_cast": [1, 2]}))
+        assert pa.table(session.sql("SELECT try_cast FROM kw").collect()).to_pydict() == {"try_cast": [1, 2]}
+
+        # Inner expression errors still raise (only the cast failure becomes NULL).
+        for bad_sql in [
+            "SELECT TRY_CAST(1 % 0 AS TINYINT)",
+            "SELECT TRY_CAST(CAST('abc' AS INTEGER) AS BIGINT)",
+            "SELECT TRY_CAST(i64 % 0 AS TINYINT) FROM mixed",
+        ]:
+            with pytest.raises((ValueError, ZeroDivisionError)):
+                session.sql(bad_sql).collect()

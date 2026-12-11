@@ -347,6 +347,55 @@ def test_python_greatest_and_least():
             nested_q.select(qe.greatest(qe.col("x"), qe.col("y"))).collect()
 
 
+def test_python_try_cast():
+    schema = pa.schema([
+        pa.field("i", pa.int64(), nullable=False),
+        pa.field("d", pa.float64(), nullable=True),
+        pa.field("dec", pa.decimal128(6, 2), nullable=True),
+        pa.field("s", pa.string(), nullable=True),
+        pa.field("ls", pa.large_string(), nullable=True),
+    ])
+    batch = pa.record_batch([
+        pa.array([10, 1000, -1, 127], pa.int64()),
+        pa.array([3.7, float("nan"), float("inf"), 1e300], pa.float64()),
+        pa.array([Decimal("12.34"), Decimal("999.99"), Decimal("-5.00"), None], pa.decimal128(6, 2)),
+        pa.array(["42", "2.5", "999", None], pa.string()),
+        pa.array(["1.5", "bad", "1e100", None], pa.large_string()),
+    ], schema=schema)
+    with make_runtime() as rt, qe.Session(rt) as s:
+        q = s.from_arrow(batch)
+        res = pa.table(q.select(
+            qe.col("i").try_cast(qe.Type.int8).alias("i_i8"),
+            qe.col("i").try_cast(qe.Type.uint8).alias("i_u8"),
+            qe.col("d").try_cast(qe.Type.int64).alias("d_i64"),
+            qe.col("d").try_cast(qe.Type.float32).alias("d_f32"),
+            qe.col("dec").try_cast(qe.Type.decimal128(4, 2)).alias("dec_narrow"),
+            qe.col("s").try_cast(qe.Type.int8).alias("s_i8"),
+            qe.col("ls").try_cast(qe.Type.float32).alias("ls_f32"),
+        ).collect())
+        assert res.schema.field("i_i8").nullable
+        d = res.to_pydict()
+        assert d["i_i8"] == [10, None, -1, 127]
+        assert d["i_u8"] == [10, None, None, 127]
+        # Python try_cast keeps truncating (3.7 -> 3) and rejects decimal text ("2.5" -> None).
+        assert d["d_i64"] == [3, None, None, None]
+        assert abs(d["d_f32"][0] - 3.7) < 1e-6 and math.isnan(d["d_f32"][1]) and math.isinf(d["d_f32"][2]) and d["d_f32"][3] is None
+        assert d["dec_narrow"] == [Decimal("12.34"), None, Decimal("-5.00"), None]
+        assert d["s_i8"] == [42, None, None, None]
+        assert d["ls_f32"] == [1.5, None, None, None]
+
+        # Sliced batch with offset > 0 preserves validity alignment.
+        sliced = pa.table(s.from_arrow(batch.slice(1)).select(
+            qe.col("i").try_cast(qe.Type.int8).alias("i_i8"),
+            qe.col("s").try_cast(qe.Type.int8).alias("s_i8"),
+        ).collect()).to_pydict()
+        assert sliced == {"i_i8": [None, -1, 127], "s_i8": [None, None, None]}
+
+        # Inner expression errors propagate through try_cast.
+        with pytest.raises(ValueError):
+            q.select((qe.col("i") % 0).try_cast(qe.Type.int8)).collect()
+
+
 @pytest.mark.parametrize("digits", [309, 314, 323])
 def test_round_subnormal_float64(digits):
     # Construct each input directly from decimal text, including subnormals.

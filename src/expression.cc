@@ -148,8 +148,9 @@ Expr Expr::IntDivide(Expr other) const {
 Expr Expr::Greater(Expr other) const { return other.Less(*this); }
 Expr Expr::GreaterEqual(Expr other) const { return other.LessEqual(*this); }
 Expr Expr::Cast(Type type) const { return detail::ExprAccess::Make({detail::Op::Cast, {}, 0, type, node_}); }
-Expr detail::ExprAccess::RoundingCast(Expr expr, Type type) {
-  return Make({detail::Op::Cast, {}, 1, type, std::move(expr.node_)});
+Expr Expr::TryCast(Type type) const { return detail::ExprAccess::Make({detail::Op::Cast, {}, 2, type, node_}); }
+Expr detail::ExprAccess::RoundingCast(Expr expr, Type type, bool try_cast) {
+  return Make({detail::Op::Cast, {}, try_cast ? 3 : 1, type, std::move(expr.node_)});
 }
 Expr Expr::Negate() const { return detail::ExprAccess::Make({detail::Op::Negate, {}, 0, Type::Int64, node_}); }
 Expr Expr::Avg() const { return detail::ExprAccess::Make({detail::Op::Avg, {}, 0, Type::Int64, node_}); }
@@ -1228,18 +1229,19 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     const bool offset_cast = (from.is_text() && to.is_text()) || (from.is_binary() && to.is_binary());
     if (!scalar_cast && !temporal_text_cast && !timestamp_cast && !(node.op == Op::Cast && (date_cast || offset_cast)) && (!Numeric(left.field.type) || (node.op == Op::Cast && !Numeric(node.type))))
       throw EngineError(ErrorCode::Type, "numeric operand required");
+    const bool try_cast = node.op == Op::Cast && (node.value & 2) != 0;
     if (node.op == Op::Cast && left.expr->op == Op::TypedNull) {
       result->op = Op::TypedNull;
       result->type = binding.field.type = node.type;
       result->nullable = binding.field.nullable = true;
-      binding.field.name = "cast(" + left.field.name + ")";
+      binding.field.name = (try_cast ? "try_cast(" : "cast(") + left.field.name + ")";
       return binding;
     }
     result->left = left.expr;
     result->value = node.op == Op::Cast ? node.value : 0;
     result->type = binding.field.type = node.op == Op::Cast ? node.type : left.field.type;
-    result->nullable = binding.field.nullable = left.field.nullable;
-    binding.field.name = (node.op == Op::Cast ? "cast(" : "negate(") + left.field.name + ")";
+    result->nullable = binding.field.nullable = left.field.nullable || try_cast;
+    binding.field.name = (node.op == Op::Cast ? (try_cast ? "try_cast(" : "cast(") : "negate(") + left.field.name + ")";
     return binding;
   }
   if (node.op == Op::Not || node.op == Op::IsNull || node.op == Op::IsNotNull) {

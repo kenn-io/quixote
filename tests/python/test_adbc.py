@@ -535,6 +535,54 @@ def test_parameter_inference_with_folded_constants_and_case_unions(conn):
                 cur.fetchall()
 
 
+def test_adbc_try_cast_parameters(conn):
+    from datetime import date
+    from decimal import Decimal
+
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT TRY_CAST($1 AS INT) AS i, TRY_CAST($2 AS DATE) AS d, TRY_CAST($3 AS DECIMAL(4,2)) AS dec",
+            pa.record_batch([pa.array(["42"]), pa.array(["2024-02-29"]), pa.array(["12.34"])], names=["a", "b", "c"]),
+        )
+        assert cur.fetchall() == [(42, date(2024, 2, 29), Decimal("12.34"))]
+
+        cur.execute(
+            "SELECT TRY_CAST($1 AS INT) AS i, TRY_CAST($2 AS DATE) AS d, TRY_CAST($3 AS DECIMAL(4,2)) AS dec",
+            pa.record_batch([pa.array(["abc"]), pa.array(["2024-02-30"]), pa.array(["999.99"])], names=["a", "b", "c"]),
+        )
+        assert cur.fetchall() == [(None, None, None)]
+
+        # Bound parameters in TRY_CAST(...) + INTERVAL fold cleanly for valid, failing, and NULL inputs.
+        from datetime import datetime
+
+        assert cur.adbc_prepare("SELECT TRY_CAST(? AS DATE) + INTERVAL 1 MONTH").field(0).type == pa.date32()
+        cur.execute(
+            "SELECT TRY_CAST(? AS DATE) + INTERVAL 1 MONTH",
+            pa.record_batch([pa.array(["2024-01-15"])], names=["p"]),
+        )
+        assert cur.fetchall() == [(date(2024, 2, 15),)]
+        cur.execute(
+            "SELECT TRY_CAST(? AS DATE) + INTERVAL 1 MONTH",
+            pa.record_batch([pa.array(["2024-02-30"])], names=["p"]),
+        )
+        assert cur.fetchall() == [(None,)]
+        cur.execute(
+            "SELECT TRY_CAST(? AS DATE) + INTERVAL 1 MONTH",
+            pa.record_batch([pa.nulls(1)], names=["p"]),
+        )
+        assert cur.fetchall() == [(None,)]
+        cur.execute(
+            "SELECT TRY_CAST(? AS TIMESTAMP) + INTERVAL 1 DAY",
+            pa.record_batch([pa.array(["2024-01-01 12:30:00"])], names=["p"]),
+        )
+        assert cur.fetchall() == [(datetime(2024, 1, 2, 12, 30),)]
+        cur.execute(
+            "SELECT TRY_CAST(? AS TIMESTAMP) + INTERVAL 1 DAY",
+            pa.record_batch([pa.array(["not-a-ts"])], names=["p"]),
+        )
+        assert cur.fetchall() == [(None,)]
+
+
 @pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="Parquet component not selected")
 def test_read_parquet_parameters_and_globs(conn, tmp_path):
     import pyarrow.parquet as pq

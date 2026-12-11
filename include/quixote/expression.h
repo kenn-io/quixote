@@ -32,6 +32,7 @@ class QUIXOTE_EXPORT Expr {
   Expr Modulo(Expr other) const;
   Expr Negate() const;
   Expr Cast(Type type) const;
+  Expr TryCast(Type type) const;
   Expr Min() const;
   Expr Max() const;
   Expr Avg() const;

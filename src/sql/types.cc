@@ -389,7 +389,7 @@ Type CommonSqlType(Type a, Type b, Position pos) {
   return Type::Decimal128(20, 0);
 }
 
-Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const ExprAst* literal_ast) {
+Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const ExprAst* literal_ast, bool try_cast) {
   if (source_type == target_type) return expr;
   if (detail::ExprAccess::Get(expr).op == detail::Op::TypedNull) return LitNull(target_type);
   // A constant string that is not a SQL literal (e.g. a bound parameter or a
@@ -405,37 +405,47 @@ Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const 
     literal_ast = &constant;
   }
   if (literal_ast && literal_ast->kind == ExprKind::String) {
-    if (target_type == Type::Date32) return Lit(ParseIsoDate(literal_ast->text, literal_ast->pos));
-    if (target_type == Type::Date64()) {
-      const auto days = ParseIsoDate(literal_ast->text, literal_ast->pos).time_since_epoch().count();
-      return Lit(std::chrono::sys_days{std::chrono::days{days}}).Cast(Type::Date64());
-    }
-    if (target_type.id() == TypeId::Timestamp)
-      return LitTicks(ParseTimestampTicks(literal_ast->text, target_type.unit(), literal_ast->pos,
-                                          !target_type.timezone().empty()),
-                      target_type);
-    if (target_type.is_time()) {
-      int64_t ticks = 0;
-      if (detail::ParseTemporal(literal_ast->text, target_type, ticks)) return LitTicks(ticks, target_type);
-      return LitTicks(ParseTimeTicks(literal_ast->text, target_type.unit(), literal_ast->pos), target_type);
-    }
-    if (target_type.id() == TypeId::Decimal128) {
-      // As in DuckDB, a quoted number rounds half away from zero to the target scale.
-      return detail::ExprAccess::RoundingCast(LitDecimal(literal_ast->text), target_type);
-    }
-    if (target_type == Type::Float64) return Lit(ParseSqlDouble(literal_ast->text, literal_ast->pos));
-    if (target_type == Type::Float32) return LitFloat32(static_cast<float>(ParseSqlDouble(literal_ast->text, literal_ast->pos)));
-    if (target_type == Type::Boolean) {
-      const auto f = detail::FoldAscii(literal_ast->text);
-      if (f == "true" || f == "t" || f == "1") return Lit(true);
-      if (f == "false" || f == "f" || f == "0") return Lit(false);
-      Fail(literal_ast->pos, "invalid boolean literal: " + literal_ast->text);
+    try {
+      if (target_type == Type::Date32) return Lit(ParseIsoDate(literal_ast->text, literal_ast->pos));
+      if (target_type == Type::Date64()) {
+        const auto days = ParseIsoDate(literal_ast->text, literal_ast->pos).time_since_epoch().count();
+        return Lit(std::chrono::sys_days{std::chrono::days{days}}).Cast(Type::Date64());
+      }
+      if (target_type.id() == TypeId::Timestamp)
+        return LitTicks(ParseTimestampTicks(literal_ast->text, target_type.unit(), literal_ast->pos,
+                                            !target_type.timezone().empty()),
+                        target_type);
+      if (target_type.is_time()) {
+        int64_t ticks = 0;
+        if (detail::ParseTemporal(literal_ast->text, target_type, ticks)) return LitTicks(ticks, target_type);
+        return LitTicks(ParseTimeTicks(literal_ast->text, target_type.unit(), literal_ast->pos), target_type);
+      }
+      if (target_type.id() == TypeId::Decimal128) {
+        // As in DuckDB, a quoted number rounds half away from zero to the target scale.
+        return detail::ExprAccess::RoundingCast(LitDecimal(literal_ast->text), target_type, try_cast);
+      }
+      if (target_type == Type::Float64) return Lit(ParseSqlDouble(literal_ast->text, literal_ast->pos));
+      if (target_type == Type::Float32) return LitFloat32(static_cast<float>(ParseSqlDouble(literal_ast->text, literal_ast->pos)));
+      if (target_type == Type::Boolean) {
+        const auto f = detail::FoldAscii(literal_ast->text);
+        if (f == "true" || f == "t" || f == "1") return Lit(true);
+        if (f == "false" || f == "f" || f == "0") return Lit(false);
+        Fail(literal_ast->pos, "invalid boolean literal: " + literal_ast->text);
+      }
+    } catch (const EngineError&) {
+      if (try_cast) return LitNull(target_type);
+      throw;
     }
   }
   if (literal_ast && literal_ast->kind == ExprKind::Number && target_type.id() == TypeId::Decimal128 && !literal_ast->flag) {
-    return detail::ExprAccess::RoundingCast(LitDecimal(literal_ast->text), target_type);
+    try {
+      return detail::ExprAccess::RoundingCast(LitDecimal(literal_ast->text), target_type, try_cast);
+    } catch (const EngineError&) {
+      if (try_cast) return LitNull(target_type);
+      throw;
+    }
   }
-  return detail::ExprAccess::RoundingCast(std::move(expr), target_type);
+  return detail::ExprAccess::RoundingCast(std::move(expr), target_type, try_cast);
 }
 
 namespace {

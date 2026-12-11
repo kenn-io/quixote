@@ -447,14 +447,39 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
     // A conditional can discard an oversized value. Carry the failure on its
     // lane until the parent selects a value or materializes the output.
     auto result = left;
-    auto& errors = scratch.slots[slot].errors;
+    const bool try_cast = (expr.value & 2) != 0;
+    auto& out = scratch.slots[slot];
+    auto& errors = out.errors;
     errors.assign((count + 7) / 8, 0);
+    bool nulled = false;
     for (size_t i = 0; i < (selection ? selection->size() : count); ++i) {
       const auto row = selection ? (*selection)[i] : i;
-      if (HasError(left, row) || (IsValid(left, row) && ReadString(left, row)->size() > INT32_MAX)) {
+      if (HasError(left, row)) {
         bits::SetBitTo(errors.data(), row, true);
         result.errors = errors.data();
+      } else if (IsValid(left, row) && ReadString(left, row)->size() > INT32_MAX) {
+        if (try_cast) {
+          nulled = true;
+        } else {
+          bits::SetBitTo(errors.data(), row, true);
+          result.errors = errors.data();
+        }
       }
+    }
+    if (nulled) {
+      out.strings.assign(count, std::string_view{});
+      out.validity.assign((count + 7) / 8, 0);
+      for (size_t i = 0; i < (selection ? selection->size() : count); ++i) {
+        const auto row = selection ? (*selection)[i] : i;
+        const bool child_err = HasError(left, row);
+        const bool ok = IsValid(left, row) && !child_err && ReadString(left, row)->size() <= INT32_MAX;
+        if (ok) out.strings[row] = *ReadString(left, row);
+        bits::SetBitTo(out.validity.data(), row, ok || child_err);
+      }
+      result.string_column = nullptr;
+      result.strings = out.strings.data();
+      result.validity = out.validity.data();
+      result.offset = 0;
     }
     return result;
   }
@@ -481,7 +506,7 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
   }
   const bool null_test = expr.op == Op::IsNull || expr.op == Op::IsNotNull;
   uint8_t* validity = nullptr;
-  if (!null_test && (left.validity || right.validity)) {
+  if (!null_test && (left.validity || right.validity || (expr.op == Op::Cast && (expr.value & 2)))) {
     output.validity.resize((count + 7) / 8);
     validity = output.validity.data();
   }

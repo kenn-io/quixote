@@ -707,6 +707,7 @@ void Bind(nb::module_& module) {
     .def("__rmod__", [](const Expr& self, nb::handle other) { return Expression(other).Modulo(self); }, nb::is_operator())
     .def("__neg__", &Expr::Negate, nb::is_operator())
     .def("cast", &Expr::Cast, "type"_a)
+    .def("try_cast", &Expr::TryCast, "type"_a)
     .def("abs", &Expr::Abs)
     .def("floor", &Expr::Floor)
     .def("ceil", &Expr::Ceil)

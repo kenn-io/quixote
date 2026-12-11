@@ -332,6 +332,49 @@ void GreatestLeastTests() {
   CHECK(threw);
 }
 
+void TryCastTests() {
+  using namespace quixote::detail;
+  auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
+  Session session(runtime, 16ULL << 20);
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 4 << 20);
+
+  // Non-nullable Int64 -> Int8, nullable Int64 -> Int8, and Utf8 -> Int8 (truncating / strict integer text).
+  Schema schema{{{"n", Type::Int64, false}, {"m", Type::Int64, true}, {"s", Type::Utf8, true}}};
+  const std::array<int64_t, 4> n_vals{10, 1000, -129, -128};
+  const std::array<int64_t, 4> m_vals{5, 0, 200, -1};
+  const std::array<std::byte, 1> m_valid{std::byte{0b1101}};  // row 1 is null
+  const std::array<StringValue, 4> s_vals{"42", "2.5", "bad", "999"};
+  std::vector<Column> cols{
+      Column{Buffer::Copy(budget, std::as_bytes(std::span(n_vals)))},
+      Column{Buffer::Copy(budget, std::as_bytes(std::span(m_vals))),
+             Buffer::Copy(budget, std::as_bytes(std::span(m_valid)))},
+      MakeStrings(budget, 4, 4, [&](size_t i) { return s_vals[i]; }),
+  };
+  auto batch = MakeBatch(budget, schema, 4, cols);
+  auto q = session.FromTable(Table::FromBatches(schema, {batch}));
+  auto res = q.Select({
+      Col("n").TryCast(Type::Int8).Cast(Type::Int64).Alias("c_n"),
+      Col("m").TryCast(Type::Int8).Cast(Type::Int64).Alias("c_m"),
+      Col("s").TryCast(Type::Int8).Cast(Type::Int64).Alias("c_s"),
+  }).Collect();
+  CHECK(res.schema().fields[0].nullable);
+  CHECK(res.schema().fields[1].nullable);
+  CHECK(res.schema().fields[2].nullable);
+  CHECK(Values(res, 0) == (std::vector<Cell>{10, {}, {}, -128}));
+  CHECK(Values(res, 1) == (std::vector<Cell>{5, {}, {}, -1}));
+  CHECK(Values(res, 2) == (std::vector<Cell>{42, {}, {}, {}}));
+
+  // Inner expression errors still propagate through TryCast.
+  bool threw = false;
+  try {
+    (void)q.Select({Col("n").Modulo(Lit(int64_t{0})).TryCast(Type::Int8)}).Collect();
+  } catch (const EngineError&) {
+    threw = true;
+  }
+  CHECK(threw);
+}
+
 void DecimalQueries() {
   using namespace std::chrono;
   const auto decimal = Type::Decimal128(15, 2);
@@ -2597,6 +2640,7 @@ int main() {
     DecimalQueries();
     MathKernelTests();
     GreatestLeastTests();
+    TryCastTests();
     SubtractionAndInequality();
     BooleanLogicAndCheckedErrors();
     AggregateStages();

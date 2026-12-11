@@ -669,7 +669,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           break;
         }
         case Op::ParseInteger: {
-          if (expr.value != 0) {
+          if (expr.value & 1) {
             Int128 n = 0;
             failed = !ParseSqlInteger(text_at(row), expr.type, n);
             if (!failed) out.values[row] = static_cast<int64_t>(n);
@@ -687,6 +687,10 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
               if (!failed) out.values[row] = static_cast<int64_t>(n);
             }
           }
+          if (failed && (expr.value & 2)) {
+            failed = false;
+            valid = false;
+          }
           break;
         }
         case Op::FormatFloat32: {
@@ -699,6 +703,10 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           float value{};
           failed = !ParseFloat32(text_at(row), out.building, value);
           out.values[row] = std::bit_cast<int32_t>(value);
+          if (failed && (expr.value & 2)) {
+            failed = false;
+            valid = false;
+          }
           break;
         }
         case Op::FormatTemporal: {
@@ -711,6 +719,10 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           int64_t val = 0;
           failed = !ParseTemporal(text_at(row), expr.type, val);
           if (!failed) out.values[row] = val;
+          if (failed && (expr.value & 2)) {
+            failed = false;
+            valid = false;
+          }
           break;
         }
         case Op::Year: case Op::Month: case Op::Day: {
