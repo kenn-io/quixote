@@ -496,15 +496,12 @@ def _execute_query(
     io_threads: int,
     memory_limit: str,
     query_memory_limit: str,
-    spill_dir: Path,
 ):
     with (
         qe.Runtime(
             cpu_threads=cpu_threads,
             io_threads=io_threads,
             memory_limit=memory_limit,
-            spill_directory=spill_dir,
-            max_spill_bytes=0,
         ) as runtime,
         qe.Session(runtime, query_memory_limit=query_memory_limit) as session,
     ):
@@ -517,9 +514,11 @@ def _execute_query(
         wall_s = time.perf_counter() - t0
         del result
         stats = runtime.stats()
-        if stats["spilled_bytes"]:
+        if stats["spilled_bytes"] or stats["total_spilled_bytes"]:
             raise RuntimeError(
-                f"live spill files after collect: {stats['spilled_bytes']} bytes"
+                "disk spill observed during zero-spill benchmark: "
+                f"spilled_bytes={stats['spilled_bytes']} "
+                f"total_spilled_bytes={stats['total_spilled_bytes']}"
             )
         if stats["active_reserved_bytes"] != 0 or stats["working_live_bytes"] != 0:
             raise RuntimeError(
@@ -618,7 +617,6 @@ def cmd_run(args: argparse.Namespace) -> None:
     build_out = (args.build_out or _env_path("KENN_BUILD_OUT")).resolve()
     corpus_dir = (args.corpus_dir or _env_path("KENN_CORPUS_DIR")).resolve()
     results_dir = (args.results_dir or _env_path("KENN_RESULTS_DIR")).resolve()
-    scratch_dir = (args.scratch_dir or _env_path("KENN_SCRATCH_DIR")).resolve()
 
     pinned = _pin_cpus(os.environ.get("KENN_CPU_LIST", ""))
     cpu_threads = args.threads
@@ -645,8 +643,6 @@ def cmd_run(args: argparse.Namespace) -> None:
     if not scales:
         raise ValueError("at least one scale slot is required")
 
-    spill_dir = scratch_dir / "spill"
-    spill_dir.mkdir(parents=True, exist_ok=True)
     results_dir.mkdir(parents=True, exist_ok=True)
 
     records: list[dict] = []
@@ -677,7 +673,6 @@ def cmd_run(args: argparse.Namespace) -> None:
                 io_threads=args.io_threads,
                 memory_limit=memory_limit,
                 query_memory_limit=query_memory_limit,
-                spill_dir=spill_dir,
             )
             cmp = compare_tables(table, goldens[qid], spec)
             if not cmp.ok:
@@ -699,7 +694,6 @@ def cmd_run(args: argparse.Namespace) -> None:
                     io_threads=args.io_threads,
                     memory_limit=memory_limit,
                     query_memory_limit=query_memory_limit,
-                    spill_dir=spill_dir,
                 )
                 cmp = compare_tables(table, goldens[qid], spec)
                 if not cmp.ok:

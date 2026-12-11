@@ -143,3 +143,64 @@ def test_audited_context_rejects_unverified_scans_and_from_arrow(tmp_path: Path)
 
     handle = audited.scan_parquet(allowed_file)
     assert resolve(handle).explain().startswith("parquet ->")
+
+
+def test_execute_query_disables_spilling_and_rejects_transient_spill(tmp_path: Path) -> None:
+    table_file = tmp_path / "lineitem.parquet"
+    table_file.write_bytes(b"")
+    runtime_kwargs: list[dict] = []
+
+    class _FakeQuery:
+        def explain(self) -> str:
+            return f"parquet -> {table_file}"
+
+        def collect(self):
+            return {"ok": True}
+
+    class _FakeSession:
+        def __init__(self, runtime, *, query_memory_limit: str) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc) -> None:
+            pass
+
+        def scan_parquet(self, path, *, columns=None):
+            return _FakeQuery()
+
+    class _FakeRuntime:
+        def __init__(self, **kwargs) -> None:
+            runtime_kwargs.append(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc) -> None:
+            pass
+
+        def stats(self) -> dict[str, int]:
+            return {
+                "spilled_bytes": 0,
+                "total_spilled_bytes": 4096,
+                "active_reserved_bytes": 0,
+                "working_live_bytes": 0,
+            }
+
+    fake_qe = types.SimpleNamespace(Runtime=_FakeRuntime, Session=_FakeSession)
+    fake_pa = types.SimpleNamespace(table=lambda result: result)
+
+    with pytest.raises(RuntimeError, match="total_spilled_bytes=4096"):
+        kenn_bench._execute_query(
+            fake_qe,
+            fake_pa,
+            lambda session, tables_dir: session.scan_parquet(tables_dir / "lineitem.parquet"),
+            tmp_path,
+            {table_file.resolve()},
+            cpu_threads=1,
+            io_threads=1,
+            memory_limit="2 GiB",
+            query_memory_limit="1 GiB",
+        )
+    assert runtime_kwargs == [{"cpu_threads": 1, "io_threads": 1, "memory_limit": "2 GiB"}]
