@@ -554,13 +554,7 @@ class WindowState {
   bool CanEmit() const {
     if (sealed_) return position_ < rows_;
     if (position_ >= rows_ || batches_.empty()) return false;
-    const size_t ready = ReadyRows();
-    if (ready <= position_) return false;
-    if (next_cell_ > 0 || !columns_.empty()) return true;
-    const size_t b = RangeIndex(starts_, position_);
-    const size_t batch_end = starts_[b] + batches_[b].num_rows();
-    const size_t emit_end = std::min(position_ + quantum, batch_end);
-    return ready >= emit_end;
+    return emit_count_ > 0 || ReadyRows() > position_;
   }
 
   // All indexes use sorted global row ordinals. A partition starts at a peer boundary.
@@ -973,9 +967,12 @@ class WindowState {
     const size_t b = RangeIndex(starts_, position_);
     const auto& batch = batches_[b];
     const auto offset = position_ - starts_[b];
-    const auto count = std::min(quantum, size_t(batch.num_rows() - offset));
+    if (emit_count_ == 0) {
+      emit_count_ = std::min({quantum, size_t(batch.num_rows() - offset), ReadyRows() - position_});
+    }
+    const auto count = emit_count_;
     const size_t original = plan_.schema.fields.size() - spec_.functions.size();
-    if (columns_.empty()) {
+    if (columns_.empty() && next_cell_ == 0) {
       if (spec_.pass_through.empty()) {
         auto source = Columns(batch).first(original);
         columns_.assign(source.begin(), source.end());
@@ -1026,6 +1023,7 @@ class WindowState {
     if (columns_.size() < plan_.schema.fields.size()) return {};
     auto result = MakeSinkBatch(budget_, plan_.schema, count, columns_);
     columns_.clear();
+    emit_count_ = 0;
     position_ += count;
     RetireConsumed();
     return result;
@@ -1046,7 +1044,7 @@ class WindowState {
   std::pmr::vector<AggregateState> aggregates_;
   PendingColumn pending_;
   std::pmr::vector<Column> columns_;
-  size_t rows_ = 0, position_ = 0, next_cell_ = 0;
+  size_t rows_ = 0, position_ = 0, next_cell_ = 0, emit_count_ = 0;
   bool sealed_ = false;
 };
 }  // namespace

@@ -1527,8 +1527,6 @@ void WindowTypedNarrowDecimalsAndEdgeValues() {
   auto runtime = MakeTestRuntime({1, 1, 32 << 20});
   Session session(runtime, 16 << 20);
 
-  auto src_ledger = std::make_shared<MemoryLedger>();
-  auto src_budget = std::make_shared<QueryBudget>(src_ledger, 16 << 20);
   constexpr size_t kPad = 5;
   constexpr size_t kRows = 6;
   const int64_t ks[kRows] = {1, 1, 1, 2, 2, 3};
@@ -1538,36 +1536,36 @@ void WindowTypedNarrowDecimalsAndEdgeValues() {
   const float nan32 = std::numeric_limits<float>::quiet_NaN();
   const std::optional<float> f32s[kRows] = {-0.0f, 1.5f, nan32, std::nullopt, std::nullopt, -2.5f};
 
-  auto make_fixed = [&]<class T>(const std::optional<T>* vals, uint8_t width) -> Column {
-    auto buf = MutableBuffer::Allocate(src_budget, (kPad + kRows) * sizeof(T));
-    auto val = MutableBuffer::Allocate(src_budget, (kPad + kRows + 7) / 8);
-    std::memset(buf.data(), 0, buf.size());
-    std::memset(val.data(), 0, val.size());
-    for (size_t i = 0; i < kRows; ++i) {
-      if (!vals[i]) continue;
-      const size_t idx = kPad + i;
-      val.data()[idx / 8] |= std::byte(1u << (idx % 8));
-      std::memcpy(buf.data() + idx * sizeof(T), &*vals[i], sizeof(T));
-    }
-    return {std::move(buf).Freeze(), std::move(val).Freeze(), kPad, width};
-  };
-  auto kbuf = MutableBuffer::Allocate(src_budget, (kPad + kRows) * sizeof(int64_t));
-  std::memset(kbuf.data(), 0, kbuf.size());
-  for (size_t i = 0; i < kRows; ++i)
-    std::memcpy(kbuf.data() + (kPad + i) * sizeof(int64_t), &ks[i], sizeof(int64_t));
+  auto make_padded_batch = [&](const std::shared_ptr<QueryBudget>& budget) {
+    auto make_fixed = [&]<class T>(const std::optional<T>* vals, uint8_t width) -> Column {
+      auto buf = MutableBuffer::Allocate(budget, (kPad + kRows) * sizeof(T));
+      auto val = MutableBuffer::Allocate(budget, (kPad + kRows + 7) / 8);
+      std::memset(buf.data(), 0, buf.size());
+      std::memset(val.data(), 0, val.size());
+      for (size_t i = 0; i < kRows; ++i) {
+        if (!vals[i]) continue;
+        const size_t idx = kPad + i;
+        val.data()[idx / 8] |= std::byte(1u << (idx % 8));
+        std::memcpy(buf.data() + idx * sizeof(T), &*vals[i], sizeof(T));
+      }
+      return {std::move(buf).Freeze(), std::move(val).Freeze(), kPad, width};
+    };
+    auto kbuf = MutableBuffer::Allocate(budget, (kPad + kRows) * sizeof(int64_t));
+    std::memset(kbuf.data(), 0, kbuf.size());
+    for (size_t i = 0; i < kRows; ++i)
+      std::memcpy(kbuf.data() + (kPad + i) * sizeof(int64_t), &ks[i], sizeof(int64_t));
 
-  std::vector<Column> cols{
-      Column{std::move(kbuf).Freeze(), Buffer{}, kPad},
-      make_fixed(d4s, 4),
-      make_fixed(d8s, 8),
-      make_fixed(u64s, 0),
-      make_fixed(f32s, 0),
+    std::vector<Column> cols{
+        Column{std::move(kbuf).Freeze(), Buffer{}, kPad},
+        make_fixed(d4s, 4),
+        make_fixed(d8s, 8),
+        make_fixed(u64s, 0),
+        make_fixed(f32s, 0),
+    };
+    return MakeSinkBatch(budget, schema, kRows, cols);
   };
-  auto batch = MakeSinkBatch(src_budget, schema, kRows, cols);
 
   auto channel = std::make_shared<OutputState>();
-  channel->batch = batch;
-  channel->finished = true;
   auto win_plan = BindWindow(
       BindInput(schema), {"k"}, {},
       {
@@ -1587,39 +1585,67 @@ void WindowTypedNarrowDecimalsAndEdgeValues() {
   auto output = std::make_shared<OutputState>();
   auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, channel), win_plan, output);
   std::vector<Batch> out_batches;
+  bool seeded = false;
   auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+    if (!seeded) {
+      seeded = true;
+      // Allocate from the query's own budget and drop local setup references so
+      // OwnSharedBuffers keeps the buffers in place with non-zero starting offsets.
+      channel->batch = make_padded_batch(state.budget());
+      channel->finished = true;
+    }
     const auto res = invoke(state, index);
     if (output->batch) {
-      out_batches.push_back(*output->batch);
+      out_batches.push_back(std::move(*output->batch));
       output->batch.reset();
     }
     return res;
   });
   query->Wait();
-  CHECK(out_batches.size() == 1 && out_batches[0].num_rows() == kRows);
-  const auto out_cols = Columns(out_batches[0]);
+  size_t total_out_rows = 0;
+  for (const auto& ob : out_batches) {
+    const auto cols = Columns(ob);
+    for (size_t c = 0; c < 5; ++c) CHECK(cols[c].offset == kPad + total_out_rows);
+    CHECK(cols[1].value_width == 4 && cols[2].value_width == 8);
+    total_out_rows += ob.num_rows();
+  }
+  CHECK(total_out_rows == kRows);
+  auto locate = [&](size_t global_r) -> std::pair<std::span<const Column>, size_t> {
+    size_t base = 0;
+    for (const auto& ob : out_batches) {
+      if (global_r < base + ob.num_rows()) return {Columns(ob), global_r - base};
+      base += ob.num_rows();
+    }
+    CHECK(false);
+    return {{}, 0};
+  };
   auto is_valid = [&](size_t c, size_t r) {
+    const auto [out_cols, lr] = locate(r);
     return !out_cols[c].validity.size() ||
-        bits::GetBit(reinterpret_cast<const uint8_t*>(out_cols[c].validity.data()), out_cols[c].offset + r);
+        bits::GetBit(reinterpret_cast<const uint8_t*>(out_cols[c].validity.data()), out_cols[c].offset + lr);
   };
   auto dec128 = [&](size_t c, size_t r) {
+    const auto [out_cols, lr] = locate(r);
     Int128 v = 0;
-    std::memcpy(&v, out_cols[c].values.data() + (out_cols[c].offset + r) * sizeof(Int128), sizeof(Int128));
+    std::memcpy(&v, out_cols[c].values.data() + (out_cols[c].offset + lr) * sizeof(Int128), sizeof(Int128));
     return v;
   };
   auto u64_at = [&](size_t c, size_t r) {
+    const auto [out_cols, lr] = locate(r);
     uint64_t v = 0;
-    std::memcpy(&v, out_cols[c].values.data() + (out_cols[c].offset + r) * sizeof(uint64_t), sizeof(uint64_t));
+    std::memcpy(&v, out_cols[c].values.data() + (out_cols[c].offset + lr) * sizeof(uint64_t), sizeof(uint64_t));
     return v;
   };
   auto f32_at = [&](size_t c, size_t r) {
+    const auto [out_cols, lr] = locate(r);
     float v = 0;
-    std::memcpy(&v, out_cols[c].values.data() + (out_cols[c].offset + r) * sizeof(float), sizeof(float));
+    std::memcpy(&v, out_cols[c].values.data() + (out_cols[c].offset + lr) * sizeof(float), sizeof(float));
     return v;
   };
   auto f64_at = [&](size_t c, size_t r) {
+    const auto [out_cols, lr] = locate(r);
     double v = 0;
-    std::memcpy(&v, out_cols[c].values.data() + (out_cols[c].offset + r) * sizeof(double), sizeof(double));
+    std::memcpy(&v, out_cols[c].values.data() + (out_cols[c].offset + lr) * sizeof(double), sizeof(double));
     return v;
   };
 
@@ -1663,6 +1689,109 @@ void WindowTypedNarrowDecimalsAndEdgeValues() {
   CHECK(runtime->stats().active_reserved_bytes == 0);
 }
 
+void WindowStreamingRetiresMidBatchPartitions() {
+  using namespace quixote::detail;
+  // Multi-batch partitions ending mid-batch (2,000-row batches, 15,000-row wide
+  // partitions => ~7.7 MiB each) under a 12 MiB query budget that fits one
+  // partition at a time but cannot hold two adjacent partitions together.
+  const Schema schema{{
+      {"k", Type::Int64, false, {}},
+      {"v", Type::Int64, false, {}},
+      {"s", Type::Utf8, false, {}},
+  }, {}};
+  constexpr size_t kBatchRows = 2000;
+  constexpr size_t kPartRows = 15000;
+  constexpr size_t kParts = 3;
+  constexpr size_t kTotal = kPartRows * kParts;
+  constexpr size_t kBatches = (kTotal + kBatchRows - 1) / kBatchRows;
+  constexpr size_t kPayloadBytes = 512;
+
+  auto make_payload = [&](size_t row) {
+    const size_t part = row / kPartRows;
+    const size_t pos = row % kPartRows;
+    char head[32];
+    const int n = std::snprintf(head, sizeof(head), "p%zu-%05zu-", part, pos);
+    std::string out(head, static_cast<size_t>(n));
+    out.append(kPayloadBytes - out.size(), static_cast<char>('a' + (part % 26)));
+    return out;
+  };
+  auto make_input_batch = [&](const std::shared_ptr<QueryBudget>& budget, size_t b) {
+    const size_t start = b * kBatchRows;
+    const size_t rows = std::min(kBatchRows, kTotal - start);
+    auto kbuf = MutableBuffer::Allocate(budget, rows * sizeof(int64_t));
+    auto vbuf = MutableBuffer::Allocate(budget, rows * sizeof(int64_t));
+    std::vector<std::string> payloads;
+    payloads.reserve(rows);
+    for (size_t i = 0; i < rows; ++i) {
+      const size_t row = start + i;
+      const int64_t k = static_cast<int64_t>(row / kPartRows);
+      const int64_t v = static_cast<int64_t>((row % kPartRows) % 100);
+      std::memcpy(kbuf.data() + i * sizeof(int64_t), &k, sizeof(int64_t));
+      std::memcpy(vbuf.data() + i * sizeof(int64_t), &v, sizeof(int64_t));
+      payloads.push_back(make_payload(row));
+    }
+    auto scol = MakeStrings(budget, rows, 4, [&](size_t i) -> StringValue { return payloads[i]; });
+    std::vector<Column> cols{
+        Column{std::move(kbuf).Freeze(), Buffer{}},
+        Column{std::move(vbuf).Freeze(), Buffer{}},
+        std::move(scol),
+    };
+    return MakeSinkBatch(budget, schema, rows, cols);
+  };
+
+  auto runtime = MakeTestRuntime({1, 1, 32 << 20});
+  Session session(runtime, 12 << 20);
+  auto channel = std::make_shared<OutputState>();
+  auto output = std::make_shared<OutputState>();
+  auto win_plan = BindWindow(
+      BindInput(schema), {"k"}, {},
+      {
+          RowNumber().Alias("rn"),
+          Col("v").Sum().Alias("sv"),
+          Col("v").Lag(1, Lit(int64_t{-1})).Alias("lagv"),
+          Col("s").Min().Alias("mins"),
+      }).upstream;
+  auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, channel), win_plan, output);
+
+  const Int128 expected_part_sum = static_cast<Int128>(kPartRows / 100) * (100 * 99 / 2);
+  size_t next_batch = 0;
+  size_t verified = 0;
+  bool saw_partial_slice = false;
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+    if (!channel->batch && next_batch < kBatches) {
+      channel->batch = make_input_batch(state.budget(), next_batch++);
+      if (next_batch == kBatches) channel->finished = true;
+    }
+    const auto res = invoke(state, index);
+    if (output->batch) {
+      Batch out = std::move(*output->batch);
+      output->batch.reset();
+      if (out.num_rows() == 1000 && verified < kTotal - kBatchRows) saw_partial_slice = true;
+      const auto cols = Columns(out);
+      for (uint64_t r = 0; r < out.num_rows(); ++r, ++verified) {
+        const size_t part = verified / kPartRows;
+        const size_t pos = verified % kPartRows;
+        int64_t rn = 0, lagv = 0;
+        Int128 sv = 0;
+        std::memcpy(&rn, cols[3].values.data() + (cols[3].offset + r) * sizeof(int64_t), sizeof(int64_t));
+        std::memcpy(&sv, cols[4].values.data() + (cols[4].offset + r) * sizeof(Int128), sizeof(Int128));
+        std::memcpy(&lagv, cols[5].values.data() + (cols[5].offset + r) * sizeof(int64_t), sizeof(int64_t));
+        CHECK(rn == static_cast<int64_t>(pos + 1));
+        CHECK(sv == expected_part_sum);
+        CHECK(lagv == (pos == 0 ? int64_t{-1} : static_cast<int64_t>((pos - 1) % 100)));
+        const auto got_min = StringAt(cols[6], r);
+        CHECK(got_min && *got_min == make_payload(part * kPartRows));
+      }
+    }
+    return res;
+  });
+  query->Wait();
+  CHECK(verified == kTotal);
+  CHECK(saw_partial_slice);
+  CHECK(runtime->stats().working_live_bytes == 0);
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+}
+
 int main() {
   ParallelTopKTests();
   ParallelTopKWideRowBudgetTests();
@@ -1673,6 +1802,7 @@ int main() {
   WindowPeersAcrossBatches();
   WindowLargeLiteralDefaults();
   WindowStreamingPartitionsBoundedMemory();
+  WindowStreamingRetiresMidBatchPartitions();
   WindowTypedNarrowDecimalsAndEdgeValues();
   SortBatchesAndCompose(1);
   SortBatchesAndCompose(4);
