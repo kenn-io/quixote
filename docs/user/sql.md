@@ -259,6 +259,9 @@ specification under `QUALIFY`.
   selected.
 - `bool_and(x)` and `bool_or(x)` are supported without PostgreSQL's `every(x)`
   alias, following DuckDB 2.0.1.
+- `SELECT DISTINCT ON (keys) ...` follows DuckDB: `ORDER BY` need not start with
+  the `DISTINCT ON` keys, and omitting `ORDER BY` keeps one arbitrary row per
+  key.
 
 Not supported yet: `first()` (use `any_value()`).
 

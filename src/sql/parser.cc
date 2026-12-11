@@ -758,8 +758,18 @@ class Parser {
     SelectAst sel;
     sel.pos = Peek().pos;
     ExpectKw("select");
-    if (MatchKw("distinct")) sel.distinct = true;
-    else MatchKw("all");
+    if (MatchKw("distinct")) {
+      if (MatchKw("on")) {
+        ExpectSym("(");
+        if (AtSym(")")) Fail(Peek().pos, "DISTINCT ON requires at least one expression");
+        do { sel.distinct_on.push_back(ParseExpr()); } while (MatchSym(","));
+        ExpectSym(")");
+      } else {
+        sel.distinct = true;
+      }
+    } else {
+      MatchKw("all");
+    }
     do {
       SelectItemAst item;
       const size_t start = Peek().begin;

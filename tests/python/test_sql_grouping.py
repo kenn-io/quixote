@@ -366,3 +366,135 @@ def test_sum_avg_distinct_matches_duckdb():
                 session.sql(bad).collect()
         with pytest.raises(ValueError):
             session.sql("SELECT sum(DISTINCT x, y) FROM t").collect()
+
+
+def test_distinct_on_matches_duckdb():
+    import duckdb
+    table = pa.table({
+        "k": pa.array([1, 1, 2, 2, None, None], pa.int64()),
+        "v": pa.array([10, 20, 5, 5, 1, 2], pa.int64()),
+        "label": pa.array(["a", "b", "c", "d", "n1", "n2"], pa.string()),
+    })
+    floats = pa.table({
+        "f": pa.array([-0.0, 0.0, float("nan"), float("nan"), 1.5, 1.5], pa.float64()),
+        "v": pa.array([1, 2, 10, 20, 3, 4], pa.int64()),
+    })
+    decs = pa.table({
+        "d": pa.array([Decimal("1.50"), Decimal("1.50"), Decimal("2.25"), None, None], pa.decimal128(10, 2)),
+        "v": pa.array([10, 30, 5, 1, 2], pa.int64()),
+    })
+    queries = [
+        "SELECT DISTINCT ON (k) k, v, label FROM d ORDER BY k NULLS LAST, v DESC, label DESC",
+        "SELECT DISTINCT ON (k) k, v, label FROM d ORDER BY k NULLS LAST, v ASC, label ASC",
+        "SELECT DISTINCT ON (k) k, v, label FROM d ORDER BY k DESC NULLS LAST, v ASC, label DESC",
+        "SELECT DISTINCT ON (k) k, v, label FROM d ORDER BY k NULLS FIRST, v DESC, label ASC",
+        # DISTINCT ON key omitted from SELECT
+        "SELECT DISTINCT ON (k) v, label FROM d ORDER BY k NULLS LAST, v DESC, label ASC",
+        # DuckDB-style ORDER BY not starting with DISTINCT ON key
+        "SELECT DISTINCT ON (k) k, v, label FROM d ORDER BY v DESC, k NULLS LAST, label ASC",
+        # Composite and duplicate DISTINCT ON keys
+        "SELECT DISTINCT ON (k, v) k, v, label FROM d ORDER BY k NULLS LAST, v, label DESC",
+        "SELECT DISTINCT ON (k, k) k, v FROM d ORDER BY k NULLS LAST, v DESC",
+        # Positional integer and output alias
+        "SELECT DISTINCT ON (1) k, v FROM d ORDER BY 1 NULLS LAST, v DESC",
+        "SELECT DISTINCT ON (1) k + 1 AS k1, v FROM d ORDER BY 1 NULLS LAST, v DESC",
+        "SELECT DISTINCT ON (kk) k AS kk, v FROM d ORDER BY kk NULLS LAST, v DESC",
+        # Expression in DISTINCT ON (not in SELECT, and not in ORDER BY so it exercises the __don fallback)
+        "SELECT DISTINCT ON (k % 2) k, v FROM d ORDER BY k % 2 NULLS LAST, v DESC, k NULLS LAST",
+        "SELECT DISTINCT ON (k % 2) v FROM d ORDER BY v DESC, label ASC",
+        "SELECT DISTINCT ON (k + 1) k, v FROM d ORDER BY k + 1 NULLS LAST, v DESC",
+        # Output alias takes precedence over input column name
+        "SELECT DISTINCT ON (k) v AS k FROM d ORDER BY k DESC",
+        # SELECT *, LIMIT/OFFSET, empty input
+        "SELECT DISTINCT ON (k) * FROM d ORDER BY k NULLS LAST, v DESC, label ASC",
+        "SELECT DISTINCT ON (k) k, v FROM d ORDER BY k NULLS LAST, v DESC LIMIT 2 OFFSET 1",
+        "SELECT DISTINCT ON (k) k, v FROM d WHERE false ORDER BY k NULLS LAST, v DESC",
+        # Window function in SELECT runs before DISTINCT ON, and QUALIFY filters before DISTINCT ON
+        "SELECT DISTINCT ON (k) k, v, sum(v) OVER () AS tot FROM d ORDER BY k NULLS LAST, v DESC, label ASC",
+        "SELECT DISTINCT ON (k) k, v, label FROM d "
+        "QUALIFY row_number() OVER (PARTITION BY k ORDER BY v DESC, label ASC) > 1 "
+        "ORDER BY k NULLS LAST, v DESC, label ASC",
+        "SELECT DISTINCT ON (k) k, v, row_number() OVER (PARTITION BY k ORDER BY v DESC, label ASC) AS rn "
+        "FROM d QUALIFY rn > 1 ORDER BY k NULLS LAST, v DESC, label ASC",
+        "SELECT DISTINCT ON (k) k, v, row_number() OVER w AS rn "
+        "FROM d WINDOW w AS (PARTITION BY k ORDER BY v ASC, label ASC) "
+        "ORDER BY k NULLS LAST, v ASC, label ASC",
+        "SELECT DISTINCT ON (k) k, v, row_number() OVER w AS rn "
+        "FROM d WINDOW w AS (PARTITION BY k ORDER BY v DESC, label ASC) "
+        "QUALIFY rn > 1 ORDER BY k NULLS LAST, v DESC, label ASC",
+        # GROUP BY + HAVING + colliding aggregate key in DISTINCT ON (all 3 groups have count=2)
+        "SELECT DISTINCT ON (k) k, v, count(*) AS n FROM d GROUP BY k, v HAVING count(*) >= 1 "
+        "ORDER BY k NULLS LAST, v DESC",
+        "SELECT DISTINCT ON (count(*)) k, count(*) AS n FROM d GROUP BY k ORDER BY count(*), k NULLS LAST",
+        # Positional DISTINCT ON with grouped constant matching the ordinal value
+        "SELECT DISTINCT ON (2) 2 AS c, k FROM d GROUP BY 1, k ORDER BY k NULLS LAST",
+        "SELECT DISTINCT ON (1) k, 1 AS c FROM d GROUP BY k, 2 ORDER BY k NULLS LAST",
+        # Uncorrelated subqueries whose DISTINCT ON key is an output alias sharing an outer column name
+        "SELECT (SELECT DISTINCT ON (k) v AS k FROM (VALUES (1), (1)) i(v)) AS r FROM (VALUES (10)) o(k)",
+        "SELECT (SELECT DISTINCT ON (k) 1 AS k) AS r FROM (VALUES (9)) o(k)",
+        "SELECT o.k FROM (VALUES (10)) o(k) WHERE 1 IN (SELECT DISTINCT ON (k) v AS k FROM (VALUES (1), (1)) i(v))",
+        "SELECT o.k FROM (VALUES (10)) o(k) WHERE EXISTS (SELECT DISTINCT ON (k) v AS k FROM (VALUES (1), (1)) i(v))",
+        # CTE / subquery
+        "WITH top_per_k AS (SELECT DISTINCT ON (k) k, v FROM d ORDER BY k NULLS LAST, v DESC) "
+        "SELECT k, v FROM top_per_k ORDER BY k NULLS LAST",
+        # Decimal keys
+        "SELECT DISTINCT ON (d) d, v FROM decs ORDER BY d NULLS LAST, v DESC",
+    ]
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        for name, tbl in [("d", table), ("floats", floats), ("decs", decs)]:
+            db.register(name, tbl)
+            session.register(name, tbl)
+        for sql in queries:
+            got = pa.table(session.sql(sql).collect())
+            want = db.sql(sql).to_arrow_table()
+            assert got.to_pylist() == want.to_pylist(), sql
+            # Skip DuckDB HUGEINT sum() and int32 literal schema differences; check exact types on all other queries.
+            if "sum(" not in sql and "AS c" not in sql and "VALUES" not in sql:
+                assert got.schema.types == want.schema.types, sql
+
+        # Float keys: -0.0 and 0.0 group together; NaNs group together.
+        got_f = pa.table(session.sql(
+            "SELECT DISTINCT ON (f) f, v FROM floats ORDER BY f NULLS LAST, v DESC"
+        ).collect())
+        assert got_f.num_rows == 3
+        assert got_f.column("v").to_pylist() == [2, 4, 20]
+
+        # Without ORDER BY: picks one row per distinct key (including NULL), order unspecified.
+        no_ord = pa.table(session.sql("SELECT DISTINCT ON (k) k, v, label FROM d").collect())
+        assert no_ord.schema.types == table.schema.types
+        by_k = {r["k"]: (r["v"], r["label"]) for r in no_ord.to_pylist()}
+        assert len(by_k) == no_ord.num_rows == 3
+        assert by_k[1] in {(10, "a"), (20, "b")}
+        assert by_k[2] in {(5, "c"), (5, "d")}
+        assert by_k[None] in {(1, "n1"), (2, "n2")}
+
+        # Error cases
+        with pytest.raises(ValueError, match="at least one"):
+            session.sql("SELECT DISTINCT ON () k FROM d").collect()
+        for bad_pos in [
+            "SELECT DISTINCT ON (0) k FROM d ORDER BY k",
+            "SELECT DISTINCT ON (-1) k FROM d ORDER BY k",
+            "SELECT DISTINCT ON (-1) -1 AS c, k FROM d GROUP BY 1, k ORDER BY k",
+            "SELECT DISTINCT ON (99) k FROM d ORDER BY k",
+        ]:
+            with pytest.raises(ValueError, match="out of range"):
+                session.sql(bad_pos).collect()
+        for bad_lit in [
+            "SELECT DISTINCT ON ('k') k, v FROM d ORDER BY v DESC",
+            "SELECT DISTINCT ON ('k') 'k' AS c, k FROM d GROUP BY 1, k ORDER BY k",
+            "SELECT DISTINCT ON (NULL) k, v FROM d ORDER BY v DESC",
+            "SELECT DISTINCT ON (1.5) k, v FROM d ORDER BY v DESC",
+        ]:
+            with pytest.raises(ValueError, match="non-integer literal"):
+                session.sql(bad_lit).collect()
+        for bad_corr in [
+            "SELECT k, (SELECT DISTINCT ON (i.k) i.v FROM d i WHERE i.k = o.k ORDER BY i.k, i.v DESC) FROM d o",
+            "SELECT k, v FROM d o WHERE v NOT IN (SELECT DISTINCT ON (i.k) i.v FROM d i WHERE i.label = o.label ORDER BY i.k, i.v DESC)",
+            "SELECT k FROM d o WHERE EXISTS (SELECT DISTINCT ON (i.v) 1 FROM d i WHERE i.k = o.k)",
+            "SELECT k FROM d o WHERE v = ANY (SELECT DISTINCT ON (i.k) i.v FROM d i WHERE i.label = o.label ORDER BY i.k, i.v DESC)",
+            "SELECT k FROM d o WHERE (k, v) IN (SELECT DISTINCT ON (i.k) i.k, i.v FROM d i WHERE i.label = o.label ORDER BY i.k, i.v DESC)",
+            "SELECT k FROM d o WHERE (k, v) NOT IN (SELECT DISTINCT ON (i.k) i.k, i.v FROM d i WHERE i.label = o.label ORDER BY i.k, i.v DESC)",
+            "SELECT (SELECT DISTINCT ON (k) o.k AS k FROM (VALUES (1)) i(v)) FROM (VALUES (10)) o(k)",
+        ]:
+            with pytest.raises(NotImplementedError):
+                session.sql(bad_corr).collect()

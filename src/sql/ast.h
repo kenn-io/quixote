@@ -139,6 +139,7 @@ enum class SetOpKind : uint8_t { Union, UnionAll, Intersect, IntersectAll, Excep
 struct SelectAst {
   Position pos{};
   bool distinct = false;
+  std::vector<ExprAst> distinct_on;
   std::vector<SelectItemAst> items;
   std::shared_ptr<TableRefAst> from;  // nullptr for SELECT without FROM
   std::optional<ExprAst> where;
