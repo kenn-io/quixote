@@ -123,7 +123,11 @@ class RadixGroupState {
   static std::optional<std::pair<size_t, size_t>> ChooseConfig(
       const BoundPlan& plan, size_t contexts, uint64_t headroom_bytes);
 
+  // Whether the worker has handed over all the groups it held when the
+  // partitions were made, and how many groups of its current state it has
+  // handed over so far.
   bool WorkerLocalFlushed(size_t worker) const { return workers_[worker].local_flushed; }
+  size_t LocalFlushPosition(size_t worker) const { return workers_[worker].flush_pos; }
 
   // Encodes a context's own GroupState into partition partial batches and
   // resets it: the groups it held when the partitions were made, and at end

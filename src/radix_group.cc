@@ -196,9 +196,9 @@ RadixGroupState::RadixGroupState(std::pmr::memory_resource* table_resource,
 
 bool RadixGroupState::FlushLocalGroupState(size_t worker, GroupContext& local_ctx, size_t max_rows) {
   auto& w = workers_[worker];
-  w.local_flushed = true;
   if (!local_ctx.state || local_ctx.state->size() == 0) {
     local_ctx.Reset();
+    w.local_flushed = true;
     return true;
   }
   auto& state = *local_ctx.state;
@@ -234,6 +234,7 @@ bool RadixGroupState::FlushLocalGroupState(size_t worker, GroupContext& local_ct
   w.flush_pos = 0;
   GroupState::Buckets(table_resource_).swap(w.flush_buckets);
   local_ctx.Reset();
+  w.local_flushed = true;
   return true;
 }
 

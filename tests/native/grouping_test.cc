@@ -1426,6 +1426,57 @@ void PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext() {
   CHECK(radix.queued_bytes() == 0);
 }
 
+// A spill can begin while a context has handed over only some of its groups.
+// The partitions hold those, and the spill writes them from there, so it must
+// write the context's other groups only: every group reaches the disk once.
+void WorkerHalfHandedOverSpillsTheRest() {
+  using namespace quixote::detail;
+  const Schema schema{{{"s", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  const Schema numbers{{{"v", Type::Int64, false, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("s")}, {Col("v").Sum(), CountRows()});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
+  BudgetResource resource(budget);
+  constexpr size_t partitions = 16, rows = 4096, handed = 1500;
+  RadixGroupState radix(&resource, &resource, budget, plan, 1, partitions, 64, 64 << 10);
+  KernelScratch scratch(&resource);
+  GroupContext own;
+  own.Init(&resource, plan);
+  std::map<std::string, std::pair<int64_t, int64_t>> expected;
+  for (size_t batch = 0; batch < 2; ++batch) {
+    std::vector<Cell> values;
+    std::vector<std::string> keys;
+    for (size_t i = batch * rows; i < (batch + 1) * rows; ++i) {
+      keys.push_back("key-" + std::to_string(i % 6000));
+      values.push_back(int64_t(i % 5));
+      auto& total = expected[keys.back()];
+      total.first += int64_t(i % 5);
+      ++total.second;
+    }
+    const auto fixed = FixtureBatch(numbers, {values});
+    const auto text = MakeStrings(budget, rows, 4, [&](size_t i) -> StringValue { return keys[i]; });
+    std::array columns{text, Columns(fixed)[0]};
+    AccumulateGroups(scratch, plan, columns, 0, rows, {}, *own.state);
+  }
+  CHECK(!radix.FlushLocalGroupState(0, own, handed));
+  CHECK(!radix.WorkerLocalFlushed(0) && radix.LocalFlushPosition(0) == handed);
+  // What the spill writes: the context's groups from that position on, and
+  // the partial batches queued for each partition.
+  GroupState written(&resource, plan, &resource);
+  const auto& frame = GroupState::SpillSchema(plan);
+  for (size_t position = radix.LocalFlushPosition(0); position < own.state->SpillExtent();)
+    written.MergePartials(own.state->EncodePartials(budget, frame, position, 1000, 1 << 20));
+  for (size_t p = 0; p < partitions; ++p) {
+    while (auto batch = radix.PopSpillPartialBatch(p)) written.MergePartials(*batch);
+  }
+  CHECK(written.size() == expected.size());
+  for (size_t id = 0; id < written.size(); ++id) {
+    const auto found = expected.find(std::string(written.strings.Get(written.Key(id)[0])));
+    CHECK(found != expected.end());
+    CHECK(written.accumulators()[id * 2].sum == static_cast<uint64_t>(found->second.first));
+    CHECK(written.accumulators()[id * 2 + 1].count == static_cast<uint64_t>(found->second.second));
+  }
+}
+
 // Integer keys that repeat go through a cache in each context, and what the
 // cache gives up is queued apart from the chunks. A context that cannot drain
 // must take a partition back on that way too.
@@ -1966,6 +2017,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string_view(argv[1]) == "partitions") {
       PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext();
       CachedKeysAlsoLeaveAQueueThatDoesNotDrain();
+      WorkerHalfHandedOverSpillsTheRest();
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-limits") {

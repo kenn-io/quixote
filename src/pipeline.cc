@@ -689,6 +689,25 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (result == InvokeResult::Ready) remaining = 0;
         return result;
       }
+      // A context writes the groups it held when the partitions were made to
+      // the partitions before it takes more input: one range a call, since it
+      // can hold millions of them. It counts as an active invocation, so
+      // neither a spill nor the end of input reads its groups between steps.
+      if (!finished_ && !eof_ && radix_active_.load(std::memory_order_acquire) &&
+          !radix_->WorkerLocalFlushed(index)) {
+        auto radix = radix_;
+        ++active_;
+        lock.unlock();
+        {
+          ProfileScope build(output_->op, "GroupBy.RadixBuild", ProfilePhase::Build);
+          radix->FlushLocalGroupState(index, groups_[index], 32768);
+        }
+        lock.lock();
+        if (!--active_ && (eof_ || (spillable && spill_->phase == GroupSpill::Phase::Flush)))
+          wake_after_lock = true;
+        remaining = 0;
+        return InvokeResult::Ready;
+      }
       if (!finished_ && eof_ && !active_ && !groups_.empty() && !merge_target_) {
         ProfileScope phase(output_->op);
         PrepareMerge<spillable>();
@@ -976,10 +995,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     std::optional<Batch> result;
     if (!reduced) {
       if (!groups_.empty()) {
-        if (radix_active_.load(std::memory_order_acquire)) {
+        // A context that took this batch before the partitions were made
+        // still adds it to its own groups, which it has not handed over.
+        if (radix_active_.load(std::memory_order_acquire) && radix_->WorkerLocalFlushed(index)) {
           ProfileScope build(output_->op, "GroupBy.RadixBuild", ProfilePhase::Build);
           auto& radix = *radix_;
-          if (!radix.WorkerLocalFlushed(index)) radix.FlushLocalGroupState(index, groups_[index]);
           const size_t rows = selection ? selection->size() : count;
           const auto own_rows = radix.ScatterBatch(index, local.scratch, columns, begin, count, selection, 4 * rows);
           if (!own_rows.empty()) {
@@ -2101,11 +2121,16 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (claim == SIZE_MAX && (claim = radix->ClaimEofWorker()) == SIZE_MAX) return InvokeResult::Waiting;
       const size_t w = claim;
       lock.unlock();
-      if (auto& bitmap = spill.deferred_bitmaps[w]) {
-        if (cursor.offset < bitmap->SpillExtent())
-          return write(bitmap->EncodePartials(budget_, spill.frame_schema, cursor.offset, frame_rows, frame_bytes));
-        bitmap.reset();
-        cursor.offset = 0;
+      if (cursor.stage == 0) {
+        if (auto& bitmap = spill.deferred_bitmaps[w]) {
+          if (cursor.offset < bitmap->SpillExtent())
+            return write(bitmap->EncodePartials(budget_, spill.frame_schema, cursor.offset, frame_rows, frame_bytes));
+          bitmap.reset();
+        }
+        // The partitions already hold the groups a worker handed over before
+        // the spill began.
+        cursor.offset = radix->LocalFlushPosition(w);
+        cursor.stage = 1;
       }
       if (groups_[w].state) {
         auto& state = *groups_[w].state;
