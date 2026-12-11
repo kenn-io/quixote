@@ -289,6 +289,27 @@ Voluntary context switches rose in most partitioned queries: from 800–900 to
 for `o_comment`, and from 1,900–2,100 to 8,000–13,200 for the skewed integer
 key. They fell for `l_partkey, l_suppkey`, from 3,600–4,400 to 2,400–3,200.
 
+The pull request's smoke run, 16 pinned cores, measured the whole change
+against main on `5503692`: the 43 ClickBench queries took 43.65 s before and
+38.42 s after (12.0% faster), and the 22 TPC-H queries at SF 100 took 32.35 s
+before and 31.02 s after (4.1% faster). Q18, Q33 and Q34 of ClickBench went
+from 3.62, 3.72 and 4.16 s to 2.09, 2.84 and 3.02 s.
+
+Four ClickBench queries are slower, and that is accepted for this change:
+
+- **Q04, Q15 and Q28**, whose keys repeat often: one integer key in Q04 and
+  Q15, and in Q28 a computed string with few groups for its rows. A context's
+  own table absorbs the repeats; the partitions get every row. The smoke run
+  measured 0.49 to 0.69 s, 0.55 to 0.68 s and 4.52 to 4.91 s. On a quiet dual
+  64-core EPYC 7763 host with 16 pinned cores the same queries were 6% slower,
+  9% faster and 4% slower, each at about half the peak memory, so the size of
+  the loss depends on the host.
+- **Q39**, 233–264 ms before and 326–362 ms after on that host. Its first
+  context passes the threshold when the scan is nearly done, so the query
+  pays to hand the groups over and gains nothing. Four of its 16 contexts
+  hold all the groups and each hands over its own, where the merge it
+  replaces used every thread.
+
 Limitations: measured on Linux x86-64 only, on a busy host. Apple Silicon is
 not measured, which the [group lookup](design/group-index.md) decision
 requires before the SwissTable replaces the original lookup everywhere. The
