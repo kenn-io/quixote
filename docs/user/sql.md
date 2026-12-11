@@ -240,8 +240,12 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 
 - `ORDER BY` puts nulls last for both `ASC` and `DESC` unless you write
   `NULLS FIRST`.
+- `QUALIFY` requires a boolean predicate and rejects ambiguous `SELECT` aliases
+  (whereas DuckDB implicitly casts integers and picks the last duplicate alias).
 
-Not supported yet: custom window frames.
+Not supported yet: custom window frames, correlated subqueries that use
+`QUALIFY`, and subqueries inside a window function or its specification under
+`QUALIFY`.
 
 ### Grouping and aggregates
 

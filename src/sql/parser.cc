@@ -791,6 +791,7 @@ class Parser {
       }
     }
     if (MatchKw("having")) sel.having = ParseExpr();
+    if (MatchKw("qualify")) sel.qualify = ParseExpr();
     QueryAst q;
     q.pos = sel.pos;
     q.body = std::move(sel);

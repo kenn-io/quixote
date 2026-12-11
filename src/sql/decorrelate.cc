@@ -588,6 +588,7 @@ SelectAst AnnotateSelect(const SelectAst& sel, const std::vector<ColumnRef>& inn
   if (out.where) BindOuterRefsToPhysical(*out.where, inner_cols, outer_cols);
   for (auto& g : out.group_by) BindOuterRefsToPhysical(g, inner_cols, outer_cols);
   if (out.having) BindOuterRefsToPhysical(*out.having, inner_cols, outer_cols);
+  if (out.qualify) BindOuterRefsToPhysical(*out.qualify, inner_cols, outer_cols);
   return out;
 }
 
@@ -1450,7 +1451,17 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     for (const auto& a : group_env->aggs) sc.fields.push_back({a.physical, a.result_type, !a.is_count, {}});
   }
   result_type = detail::BindWindow(detail::BindInput(sc), {}, {}, {aliased}).schema.fields.back().type;
-  windows.push_back({phys, std::move(aliased), result_type, ast.window});
+  ExprAst key = ast;
+  key.extra.clear();
+  if (!defer_type) {
+    for (const auto& existing : windows) {
+      if (!existing.untyped_null && existing.result_type == result_type &&
+          AstStructurallyEqual(existing.key_ast, key)) {
+        return {Col(existing.physical), existing.result_type, false, nullptr};
+      }
+    }
+  }
+  windows.push_back({std::move(key), phys, std::move(aliased), result_type, ast.window, defer_type});
   return {Col(phys), result_type, defer_type, nullptr, std::move(untyped_params)};
 }
 
@@ -2968,6 +2979,7 @@ bool SelectReferencesOuter(const SelectAst& s, const std::vector<ColumnRef>& out
     if (ReferencesOuter(g, inner_cols, outer_cols)) return true;
   }
   if (s.having && ReferencesOuter(*s.having, inner_cols, outer_cols)) return true;
+  if (s.qualify && ReferencesOuter(*s.qualify, inner_cols, outer_cols)) return true;
   return false;
 }
 
@@ -3107,7 +3119,8 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     bool pure_ungrouped_agg = false;
     if (std::holds_alternative<SelectAst>(sub.body) && !sub.limit && sub.offset == 0) {
       const auto& sel = std::get<SelectAst>(sub.body);
-      if (sel.group_by.empty() && !sel.group_by_all && !sel.having && sel.items.size() == 1 && ContainsAggregate(sel.items[0].expr)) {
+      if (sel.group_by.empty() && !sel.group_by_all && !sel.having && !sel.qualify &&
+          sel.items.size() == 1 && ContainsAggregate(sel.items[0].expr)) {
         pure_ungrouped_agg = true;
       }
     }
@@ -3133,6 +3146,9 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
   const SelectAst sel = AnnotateSelect(std::get<SelectAst>(sub.body), inner_from->columns, rel.columns);
   if (sel.items.size() != 1 || sel.items[0].expr.kind == ExprKind::Star) {
     Fail(sq_ast.pos, "scalar subquery must return exactly 1 column");
+  }
+  if (sel.qualify) {
+    Fail(sq_ast.pos, "correlated scalar subquery with QUALIFY is not supported", ErrorCode::NotImplemented);
   }
   Relation inner = std::move(*inner_from);
 
@@ -3399,8 +3415,8 @@ std::optional<ExprAst> DecorrelateExists(PlannerState& st, Relation& rel, const 
   }
   // Outer references are bound once, here; every later step binds them by physical name.
   const SelectAst sel = AnnotateSelect(std::get<SelectAst>(sub.body), inner_from->columns, rel.columns);
-  if (!sel.group_by.empty() || sel.group_by_all || sel.having) {
-    Fail(ex_ast.pos, "correlated EXISTS with GROUP BY/HAVING is not supported", ErrorCode::NotImplemented);
+  if (!sel.group_by.empty() || sel.group_by_all || sel.having || sel.qualify) {
+    Fail(ex_ast.pos, "correlated EXISTS with GROUP BY/HAVING/QUALIFY is not supported", ErrorCode::NotImplemented);
   }
   // As in ordinary SELECT, an aggregate in the select list or ORDER BY makes one global group.
   bool ungrouped_aggregate = false;
@@ -3945,8 +3961,8 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
       // The scalar form needs exactly one row per outer row: HAVING can remove it (and
       // NOT IN over no rows is true even for a NULL probe), and a non-equality
       // correlation would have to filter before aggregating.
-      if (raw.having) {
-        Fail(in_ast.pos, "correlated IN over an aggregate with HAVING is not supported", ErrorCode::NotImplemented);
+      if (raw.having || raw.qualify) {
+        Fail(in_ast.pos, "correlated IN over an aggregate with HAVING/QUALIFY is not supported", ErrorCode::NotImplemented);
       }
       if (raw.where) {
         const auto annotated = AnnotateSelect(raw, inner_from->columns, rel.columns);
@@ -3969,8 +3985,8 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
   }
   // Outer references are bound once, here; every later step binds them by physical name.
   const SelectAst sel = AnnotateSelect(std::get<SelectAst>(sub.body), inner_from->columns, rel.columns);
-  if (!sel.group_by.empty() || sel.group_by_all || sel.having || sel.items.size() != 1 || sel.items[0].expr.kind == ExprKind::Star) {
-    Fail(in_ast.pos, "correlated IN subquery must select 1 column without GROUP BY/HAVING", ErrorCode::NotImplemented);
+  if (!sel.group_by.empty() || sel.group_by_all || sel.having || sel.qualify || sel.items.size() != 1 || sel.items[0].expr.kind == ExprKind::Star) {
+    Fail(in_ast.pos, "correlated IN subquery must select 1 column without GROUP BY/HAVING/QUALIFY", ErrorCode::NotImplemented);
   }
   Relation inner = std::move(*inner_from);
   CorrSplit split;
@@ -4105,8 +4121,8 @@ ExprAst DecorrelateExistsMark(PlannerState& st, Relation& rel, const ExprAst& ex
     Fail(ex_ast.pos, "correlated EXISTS with LIMIT/OFFSET is not supported", ErrorCode::NotImplemented);
   }
   const SelectAst sel = AnnotateSelect(std::get<SelectAst>(sub.body), inner_from->columns, rel.columns);
-  if (!sel.group_by.empty() || sel.having) {
-    Fail(ex_ast.pos, "correlated EXISTS with GROUP BY/HAVING is not supported", ErrorCode::NotImplemented);
+  if (!sel.group_by.empty() || sel.having || sel.qualify) {
+    Fail(ex_ast.pos, "correlated EXISTS with GROUP BY/HAVING/QUALIFY is not supported", ErrorCode::NotImplemented);
   }
   bool ungrouped_aggregate = false;
   for (const auto& it : sel.items) ungrouped_aggregate = ungrouped_aggregate || ContainsAggregate(it.expr);
@@ -4305,8 +4321,8 @@ ExprAst DecorrelateInMark(PlannerState& st, Relation& rel, const ExprAst& in_ast
     for (const auto& it : raw.items) global_aggregate = global_aggregate || (raw.group_by.empty() && ContainsAggregate(it.expr));
     for (const auto& o : sub.order_by) global_aggregate = global_aggregate || (raw.group_by.empty() && ContainsAggregate(o.expr));
     if (global_aggregate) {
-      if (raw.having) {
-        Fail(in_ast.pos, "correlated IN over an aggregate with HAVING is not supported", ErrorCode::NotImplemented);
+      if (raw.having || raw.qualify) {
+        Fail(in_ast.pos, "correlated IN over an aggregate with HAVING/QUALIFY is not supported", ErrorCode::NotImplemented);
       }
       if (raw.where) {
         const auto annotated = AnnotateSelect(raw, inner_from->columns, rel.columns);
@@ -4329,8 +4345,8 @@ ExprAst DecorrelateInMark(PlannerState& st, Relation& rel, const ExprAst& in_ast
   }
 
   const SelectAst sel = AnnotateSelect(std::get<SelectAst>(sub.body), inner_from->columns, rel.columns);
-  if (!sel.group_by.empty() || sel.having || sel.items.size() != 1 || sel.items[0].expr.kind == ExprKind::Star) {
-    Fail(in_ast.pos, "correlated IN subquery must select 1 column without GROUP BY/HAVING", ErrorCode::NotImplemented);
+  if (!sel.group_by.empty() || sel.having || sel.qualify || sel.items.size() != 1 || sel.items[0].expr.kind == ExprKind::Star) {
+    Fail(in_ast.pos, "correlated IN subquery must select 1 column without GROUP BY/HAVING/QUALIFY", ErrorCode::NotImplemented);
   }
   Relation inner = std::move(*inner_from);
   CorrSplit split;

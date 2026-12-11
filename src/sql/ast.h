@@ -137,6 +137,7 @@ struct SelectAst {
   std::vector<ExprAst> group_by;
   bool group_by_all = false;
   std::optional<ExprAst> having;
+  std::optional<ExprAst> qualify;
 };
 
 struct SetOpAst {
