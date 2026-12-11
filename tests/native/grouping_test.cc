@@ -1394,6 +1394,7 @@ void PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext() {
   // The rows not yet grouped are the queued ones and those this context has
   // staged for the partitions.
   CHECK(radix.PendingBytes() > radix.queued_bytes());
+  CHECK(radix.PendingRows() > 0 && radix.PendingRows() <= 20 * batch_rows);
   // End of input goes in steps, as the pipeline takes them between returns
   // to the scheduler.
   for (size_t worker = 0; worker < 2; ++worker) {
@@ -1426,7 +1427,7 @@ void PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext() {
   }
   CHECK(expected.empty());
   CHECK(drain_steps > partitions);
-  CHECK(radix.queued_bytes() == 0 && radix.PendingBytes() == 0);
+  CHECK(radix.queued_bytes() == 0 && radix.PendingBytes() == 0 && radix.PendingRows() == 0);
 }
 
 // A spill can begin while a context has handed over only some of its groups.
@@ -1478,6 +1479,48 @@ void WorkerHalfHandedOverSpillsTheRest() {
     CHECK(written.accumulators()[id * 2].sum == static_cast<uint64_t>(found->second.first));
     CHECK(written.accumulators()[id * 2 + 1].count == static_cast<uint64_t>(found->second.second));
   }
+}
+
+// A partial repeats every string of its group. With long keys the groups of
+// one step would take far more memory encoded than a step may use, so a step
+// that is given a byte limit hands over fewer groups.
+void HandoverStepsAreBoundedByBytes() {
+  using namespace quixote::detail;
+  const Schema schema{{{"s", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  const Schema numbers{{{"v", Type::Int64, false, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("s")}, {Col("v").Sum(), CountRows()});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
+  BudgetResource resource(budget);
+  constexpr size_t partitions = 16, rows = 2048, key_bytes = 4096, step_bytes = 256 << 10;
+  RadixGroupState radix(&resource, &resource, budget, plan, 1, partitions, 64, 64 << 10);
+  KernelScratch scratch(&resource);
+  GroupContext own;
+  own.Init(&resource, plan);
+  std::vector<Cell> values(rows, Cell{1});
+  std::vector<std::string> keys;
+  for (size_t i = 0; i < rows; ++i) keys.push_back(std::string(key_bytes, 'k') + std::to_string(i));
+  const auto fixed = FixtureBatch(numbers, {values});
+  const auto text = MakeStrings(budget, rows, 4, [&](size_t i) -> StringValue { return keys[i]; });
+  std::array columns{text, Columns(fixed)[0]};
+  AccumulateGroups(scratch, plan, columns, 0, rows, {}, *own.state);
+  // All 2,048 groups are within the row limit and encode to over 8 MiB.
+  size_t steps = 0, handed = 0, largest_step = 0;
+  for (bool done = false; !done; ++steps) {
+    done = radix.FlushLocalGroupState(0, own, 32768, step_bytes);
+    size_t step = 0, encoded = 0;
+    for (size_t p = 0; p < partitions; ++p) {
+      while (auto batch = radix.PopSpillPartialBatch(p)) {
+        step += batch->num_rows();
+        encoded += Columns(*batch)[0].values.size();
+      }
+    }
+    // The first step is a few groups, taken before any size is known.
+    CHECK(encoded <= step_bytes + key_bytes + 64);
+    largest_step = std::max(largest_step, step);
+    handed += step;
+  }
+  CHECK(handed == rows);
+  CHECK(steps > rows * key_bytes / step_bytes && largest_step >= step_bytes / (key_bytes + 64) - 1);
 }
 
 // Integer keys that repeat go through a cache in each context, and what the
@@ -1782,6 +1825,12 @@ void PartitionedNullableKeysAcrossActivation() {
          CountRows().Alias("cr")});
   };
   const auto ref = SortedTextRows(make_q().Collect({.max_contexts = 1}));
+  // An ordinary build does not partition: the same query merges its contexts' groups.
+  PartitionedGroupingEnabled() = false;
+  const auto merged_table = make_q().Collect({.max_contexts = 4, .profile = true});
+  PartitionedGroupingEnabled() = true;
+  CHECK(!HasSpan(merged_table.profile(), "GroupBy.RadixBuild"));
+  CHECK(SortedTextRows(merged_table) == ref);
   const auto par_table = make_q().Collect({.max_contexts = 4, .profile = true});
   CHECK(!kPartitionedGrouping || HasSpan(par_table.profile(), "GroupBy.RadixBuild"));
   CHECK(!kPartitionedGrouping || HasSpan(par_table.profile(), "GroupBy.RadixDrain"));
@@ -2024,27 +2073,33 @@ int main(int argc, char** argv) {
       PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext();
       CachedKeysAlsoLeaveAQueueThatDoesNotDrain();
       WorkerHalfHandedOverSpillsTheRest();
+      HandoverStepsAreBoundedByBytes();
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-limits") {
+      quixote::detail::PartitionedGroupingEnabled() = true;
       PartitionLeftHalfGroupedIsNotUsedAgain();
       PartitionedGroupingReportsTheMemoryLimit();
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-keys") {
+      quixote::detail::PartitionedGroupingEnabled() = true;
       PartitionedNullableKeysAcrossActivation();
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-floats") {
+      quixote::detail::PartitionedGroupingEnabled() = true;
       PartitionedHotKeyCache();
       PartitionedWideDecimalAndFloatKeys();
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-spill") {
+      quixote::detail::PartitionedGroupingEnabled() = true;
       PartitionedGroupsHandedToSpill(false);
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-spill-serial") {
+      quixote::detail::PartitionedGroupingEnabled() = true;
       PartitionedGroupsHandedToSpill(true);
       return 0;
     }

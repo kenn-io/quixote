@@ -32,6 +32,7 @@ option(QUIXOTE_BUILD_ADBC "Build the ADBC 1.1 driver" ON)
 option(QUIXOTE_TEST_ARROW_REFERENCE "Build tests using official Arrow/Parquet reference libraries" OFF)
 option(QUIXOTE_TASK_TRACE "Build benchmark-only scheduler instrumentation" OFF)
 option(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING "Use Acero's batched SwissTable for grouped queries" OFF)
+option(QUIXOTE_EXPERIMENTAL_PARTITIONED_GROUPING "Partition groupings with many groups by hash, on SwissTable lookups" OFF)
 mark_as_advanced(QUIXOTE_TASK_TRACE)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 # Portable-kernel tests turn off auto-vectorization; clang-cl takes Clang flags via /clang:.
@@ -121,6 +122,9 @@ target_include_directories(quixote_core
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 if(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   target_compile_definitions(quixote_core PUBLIC $<BUILD_INTERFACE:QUIXOTE_EXPERIMENTAL_ACERO_GROUPING=1>)
+endif()
+if(QUIXOTE_EXPERIMENTAL_PARTITIONED_GROUPING)
+  target_compile_definitions(quixote_core PUBLIC $<BUILD_INTERFACE:QUIXOTE_EXPERIMENTAL_PARTITIONED_GROUPING=1>)
 endif()
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
    CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

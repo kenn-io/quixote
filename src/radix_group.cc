@@ -130,8 +130,18 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan) {
   return layout;
 }
 
+std::atomic<bool>& PartitionedGroupingEnabled() {
+#if defined(QUIXOTE_EXPERIMENTAL_PARTITIONED_GROUPING)
+  static std::atomic<bool> enabled{true};
+#else
+  static std::atomic<bool> enabled{false};
+#endif
+  return enabled;
+}
+
 bool RadixGroupState::Eligible(const BoundPlan& plan, size_t contexts, bool has_prefix, bool has_sum_filter) {
-  return contexts >= 2 && !has_prefix && !has_sum_filter && RadixGroupLayout::Supports(plan);
+  return PartitionedGroupingEnabled().load(std::memory_order_relaxed) && contexts >= 2 && !has_prefix &&
+      !has_sum_filter && RadixGroupLayout::Supports(plan);
 }
 
 std::optional<std::pair<size_t, size_t>> RadixGroupState::ChooseConfig(
@@ -194,7 +204,8 @@ RadixGroupState::RadixGroupState(std::pmr::memory_resource* table_resource,
   }
 }
 
-bool RadixGroupState::FlushLocalGroupState(size_t worker, GroupContext& local_ctx, size_t max_rows) {
+bool RadixGroupState::FlushLocalGroupState(size_t worker, GroupContext& local_ctx, size_t max_rows,
+                                           size_t max_bytes) {
   auto& w = workers_[worker];
   if (!local_ctx.state || local_ctx.state->size() == 0) {
     local_ctx.Reset();
@@ -211,7 +222,12 @@ bool RadixGroupState::FlushLocalGroupState(size_t worker, GroupContext& local_ct
   // Hash and encode one range of the groups a call, so that the hashing is
   // within the call's limit as well as the encoding.
   const size_t n = state.size();
+  if (max_bytes != SIZE_MAX) {
+    max_rows = w.flush_group_bytes ? std::clamp<size_t>(max_bytes / w.flush_group_bytes, 1, max_rows)
+                                   : std::min(max_rows, kFirstHandoverRows);
+  }
   const size_t end = n - w.flush_pos > max_rows ? w.flush_pos + max_rows : n;
+  size_t encoded = 0;
   if (w.flush_buckets.empty()) w.flush_buckets.resize(num_partitions_);
   for (size_t id = w.flush_pos; id < end; ++id) {
     w.flush_buckets[state.RadixKeyHash(id) >> part_shift_].push_back(static_cast<uint32_t>(id));
@@ -221,6 +237,7 @@ bool RadixGroupState::FlushLocalGroupState(size_t worker, GroupContext& local_ct
     auto& ids = w.flush_buckets[p];
     if (ids.empty()) continue;
     auto batch = state.EncodeSelectedPartials(budget_, frame_schema, ids);
+    encoded += Columns(batch)[0].values.size();
     auto& part = partitions_[p];
     {
       std::lock_guard lock(part.mu);
@@ -229,9 +246,11 @@ bool RadixGroupState::FlushLocalGroupState(size_t worker, GroupContext& local_ct
     }
     ids.clear();
   }
+  w.flush_group_bytes = std::max<size_t>(1, encoded / (end - w.flush_pos));
   w.flush_pos = end;
   if (end < n) return false;
   w.flush_pos = 0;
+  w.flush_group_bytes = 0;
   GroupState::Buckets(table_resource_).swap(w.flush_buckets);
   local_ctx.Reset();
   w.local_flushed = true;
@@ -827,6 +846,17 @@ void RadixGroupState::FinishWorkerFlush(size_t worker) {
   std::pmr::vector<uint8_t>(table_resource_).swap(w.own_part);
 }
 
+size_t RadixGroupState::PendingRows() const {
+  size_t rows = 0;
+  for (const auto& part : partitions_) rows += part.queued_rows.load(std::memory_order_relaxed);
+  for (const auto& w : workers_) {
+    for (const auto& st : w.staging) rows += st.count;
+    for (const auto& staged : w.hot_staging) rows += staged.size();
+    for (const auto& slot : w.hot) rows += slot.occupied;
+  }
+  return rows;
+}
+
 size_t RadixGroupState::PendingBytes() const {
   size_t bytes = queued_bytes_.load(std::memory_order_relaxed);
   for (const auto& w : workers_) {
@@ -1212,6 +1242,7 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows) {
   {
     std::lock_guard lock(part.mu);
     if (!part.partial_batches.empty() || !part.hot_queue.empty() || !part.queue.empty()) return false;
+    part.queued_rows.store(0, std::memory_order_relaxed);
   }
   DropPartitionLookup(p);
   return true;

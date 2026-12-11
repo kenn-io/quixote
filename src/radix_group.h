@@ -55,6 +55,15 @@ struct RadixGroupLayout {
   static RadixGroupLayout Build(const BoundPlan& plan);
 };
 
+// Whether a grouping may become partitioned. Off in an ordinary build: the
+// partitions look groups up with the Acero SwissTable, which replaces the
+// original lookup only after whole-query measurements on Linux and on Apple
+// Silicon (docs/design/group-index.md). A build with
+// QUIXOTE_EXPERIMENTAL_PARTITIONED_GROUPING starts with it on. Tests turn it
+// on for the queries that exercise the path, so that it is tested in every
+// build. Set it only while no query runs.
+std::atomic<bool>& PartitionedGroupingEnabled();
+
 // High-cardinality hash-partitioned grouping state.
 //
 // Contexts start in ordinary local GroupStates; once any context exceeds
@@ -81,6 +90,7 @@ class RadixGroupState {
   static constexpr size_t kHotCacheSlots = 2048;
   static constexpr size_t kDrainThresholdRows = 4096;
   static constexpr size_t kMaxQueuedRows = 65536;
+  static constexpr size_t kFirstHandoverRows = 64;
   static constexpr size_t kChunkTextBytes = 64 << 10;
   static constexpr size_t kMaxRecycledChunks = 32;
   static constexpr size_t kMaxRecycledHotChunks = 8;
@@ -134,7 +144,14 @@ class RadixGroupState {
   // of input the groups of the partitions it took back. A call encodes at most
   // `max_rows` groups and returns false while groups remain; the next call
   // for the worker goes on from there, and the state must not change between.
-  bool FlushLocalGroupState(size_t worker, GroupContext& local_ctx, size_t max_rows = SIZE_MAX);
+  //
+  // With `max_bytes` a call also aims to encode no more than that many bytes.
+  // A partial repeats every string of its group, also one that many groups
+  // share and the table stores once, so the groups of a call can take far
+  // more memory encoded than in the table. The first call encodes a few
+  // groups; each later call takes as many as fit by the size of the last.
+  bool FlushLocalGroupState(size_t worker, GroupContext& local_ctx, size_t max_rows = SIZE_MAX,
+                            size_t max_bytes = SIZE_MAX);
 
   // Evaluates keys and aggregate inputs in L1-friendly 1,024-row tiles,
   // scatters rows into per-partition staged chunks, and triggers non-blocking
@@ -208,9 +225,10 @@ class RadixGroupState {
   // Set under the pipeline's lock by the first context that starts to spill.
   bool spill_started = false;
 
-  // The bytes of rows that no partition has grouped yet: the queued chunks
-  // and what the workers hold for the partitions. Each of these rows can
-  // become a group at end of input. Call only while no context runs a batch.
+  // The rows that no partition has grouped yet, and their bytes: the queued
+  // chunks and what the workers hold for the partitions. Each of these rows
+  // can become a group at end of input. Call only while no context runs a batch.
+  size_t PendingRows() const;
   size_t PendingBytes() const;
   // Set under the pipeline's lock by the first context at end of input.
   bool finalize_started = false;
@@ -263,6 +281,8 @@ class RadixGroupState {
     // range for each partition.
     GroupState::Buckets flush_buckets;
     size_t flush_pos = 0;
+    // The encoded bytes of a group in the last range, or 0 before the first.
+    size_t flush_group_bytes = 0;
     size_t final_claim = SIZE_MAX;
     SpillPosition spill_cursor;
     size_t batches_seen = 0;

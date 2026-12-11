@@ -700,7 +700,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         lock.unlock();
         {
           ProfileScope build(output_->op, "GroupBy.RadixBuild", ProfilePhase::Build);
-          radix->FlushLocalGroupState(index, groups_[index], 32768);
+          radix->FlushLocalGroupState(index, groups_[index], 32768, kHandoverBytes);
         }
         lock.lock();
         // The partials a step queues are a second copy of its groups, with
@@ -1860,8 +1860,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       // memory limit: a group for each row that no partition has grouped
       // yet, and the groups the contexts kept, which are held twice while
       // they are handed over. Where that may not fit, write the grouping to
-      // disk now, while no context has begun. A group takes up to about
-      // three times the bytes of its row.
+      // disk now, while no context has begun. A new group takes its keys,
+      // accumulators, decimal sums and moments, in storage that can be twice
+      // as large as it needs after it grows, and the text of its row.
       size_t kept = 0;
       for (const auto& memory : spill_->context_memory) kept += memory.size();
       const auto& state = *budget_->state();
@@ -1870,7 +1871,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         std::lock_guard guard(state.ledger->mutex);
         free = state.limit > state.used ? state.limit - state.used : 0;
       }
-      if (free < 3 * radix->PendingBytes() + kept) {
+      if (free < 2 * radix->PendingRows() * GroupRowBytes() + radix->PendingBytes() + kept) {
         spill_->spilled = true;
         spill_->phase = GroupSpill::Phase::Flush;
         query.Wake();
@@ -1883,7 +1884,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       const size_t w = claim;
       ProfileScope phase(output_->op, "GroupBy.RadixBuild", ProfilePhase::Build);
       lock.unlock();
-      if (!radix->FlushLocalGroupState(w, groups_[w], step_rows)) return InvokeResult::Ready;
+      if (!radix->FlushLocalGroupState(w, groups_[w], step_rows, kHandoverBytes)) return InvokeResult::Ready;
       radix->FinishWorkerFlush(w);
       claim = SIZE_MAX;
       if (radix->MarkWorkerFlushedEof()) query.Wake();
@@ -2058,13 +2059,22 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return peak.bytes() >= ceiling;
   }
 
+  // The storage of one group without its text: lookup, keys, accumulators,
+  // moments and decimal sums.
+  size_t GroupRowBytes() const {
+    return 32 + moment_bytes_per_group_ + 9 * plan_->keys.size() + sizeof(Accumulator) * plan_->values.size() +
+        (has_decimal_sums_ ? sizeof(DecimalSum) * plan_->values.size() : 0);
+  }
+
   bool MergeWouldExceedShare(size_t rows) const {
     const auto& state = *budget_->state();
-    const size_t row_bytes = 32 + moment_bytes_per_group_ + 9 * plan_->keys.size() + sizeof(Accumulator) * plan_->values.size() +
-        (has_decimal_sums_ ? sizeof(DecimalSum) * plan_->values.size() : 0);
+    const size_t row_bytes = GroupRowBytes();
     std::lock_guard guard(state.ledger->mutex);
     return rows > (state.limit - state.used) / 2 / row_bytes;
   }
+
+  // The encoded bytes a context hands to the partitions in one step.
+  static constexpr size_t kHandoverBytes = 8 << 20;
 
   bool GroupMemoryPressure([[maybe_unused]] const GroupState& group,
                            bool parallel_input = false,
