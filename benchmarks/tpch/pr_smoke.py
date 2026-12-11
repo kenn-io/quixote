@@ -6,8 +6,8 @@
 
 Two subcommands:
   compare  Build and run paired interleaved TPC-H measurements for base vs head.
-  poll     Poll GitHub for settled same-repo PRs, run compare, and upsert a
-           sticky PR comment.
+  poll     Poll GitHub for settled same-repo PRs, run compare, and post a
+           fresh PR comment for each benchmarked commit.
 
 Run via `uv run benchmarks/tpch/pr_smoke.py ...`. Inline script metadata keeps
 the poller isolated from the project environment while child worktrees use `uv`
@@ -153,9 +153,7 @@ class GitHubAPI(Protocol):
     def list_open_prs(self, repo: str) -> list[PullRequest]: ...
     def list_pr_files(self, repo: str, number: int) -> list[str]: ...
     def get_branch_sha(self, repo: str, branch: str) -> str | None: ...
-    def upsert_sticky_comment(
-        self, repo: str, number: int, body: str, *, comment_id: int | None = None, marker: str = COMMENT_MARKER
-    ) -> int: ...
+    def create_comment(self, repo: str, number: int, body: str) -> int: ...
 
 
 def _extract_rate_limit_reset(status: int, headers: dict[str, str], now: float) -> float | None:
@@ -172,13 +170,6 @@ def _extract_rate_limit_reset(status: int, headers: dict[str, str], now: float) 
         except ValueError:
             pass
     return None
-
-
-def _is_bot_comment(comment: dict[str, Any]) -> bool:
-    if comment.get("performed_via_github_app"):
-        return True
-    user = comment.get("user") or {}
-    return user.get("type") == "Bot" or str(user.get("login") or "").endswith("[bot]")
 
 
 class GitHubClient:
@@ -201,7 +192,6 @@ class GitHubClient:
         self._installation_id = installation_id.strip() if installation_id else None
         self._timeout = timeout
         self._cached_tokens: dict[str, tuple[str, float]] = {}
-        self._authenticated_login: str | None = None
 
         if not self._static_token and not (self._app_id and self._private_key_path):
             raise ValueError("configure either a GitHub App (app_id + private_key_path) or a bearer token")
@@ -335,71 +325,9 @@ class GitHubClient:
         obj = ref_data.get("object") if isinstance(ref_data, dict) else None
         return str(obj["sha"]) if isinstance(obj, dict) and obj.get("sha") else None
 
-    def _get_authenticated_login(self, repo: str) -> str | None:
-        if self._authenticated_login is not None:
-            return self._authenticated_login
-        token = self.get_token(repo)
-        try:
-            user, _ = self._raw_request("GET", f"{self.api_base}/user", bearer=token)
-        except GitHubAPIError:
-            return None
-        login = (user or {}).get("login") if isinstance(user, dict) else None
-        if login:
-            self._authenticated_login = str(login).lower()
-        return self._authenticated_login
-
-    def find_sticky_comment(self, repo: str, number: int, marker: str = COMMENT_MARKER) -> int | None:
-        owner, repo_name = _split_repo(repo)
-        comments = self._paginated_get(repo, f"/repos/{owner}/{repo_name}/issues/{number}/comments?per_page=100")
-        auth_login = None if self._app_id is not None else self._get_authenticated_login(repo)
-        for comment in comments:
-            body = str(comment.get("body") or "")
-            if not body.lstrip().startswith(marker):
-                continue
-            if self._app_id is not None:
-                app_info = comment.get("performed_via_github_app") or {}
-                if app_info.get("id") is not None and str(app_info["id"]) != self._app_id:
-                    continue
-                if _is_bot_comment(comment):
-                    return int(comment["id"])
-            else:
-                login = str((comment.get("user") or {}).get("login") or "").lower()
-                if _is_bot_comment(comment) or (auth_login is not None and login == auth_login):
-                    return int(comment["id"])
-        return None
-
-    def upsert_sticky_comment(
-        self,
-        repo: str,
-        number: int,
-        body: str,
-        *,
-        comment_id: int | None = None,
-        marker: str = COMMENT_MARKER,
-    ) -> int:
+    def create_comment(self, repo: str, number: int, body: str) -> int:
         owner, repo_name = _split_repo(repo)
         token = self.get_token(repo)
-        if comment_id is not None:
-            try:
-                updated, _ = self._raw_request(
-                    "PATCH",
-                    f"{self.api_base}/repos/{owner}/{repo_name}/issues/comments/{comment_id}",
-                    bearer=token,
-                    body={"body": body},
-                )
-                return int(updated["id"])
-            except GitHubAPIError as exc:
-                if exc.status != 404:
-                    raise
-        existing_id = self.find_sticky_comment(repo, number, marker=marker)
-        if existing_id is not None:
-            updated, _ = self._raw_request(
-                "PATCH",
-                f"{self.api_base}/repos/{owner}/{repo_name}/issues/comments/{existing_id}",
-                bearer=token,
-                body={"body": body},
-            )
-            return int(updated["id"])
         created, _ = self._raw_request(
             "POST",
             f"{self.api_base}/repos/{owner}/{repo_name}/issues/{number}/comments",
@@ -550,13 +478,13 @@ def evaluate_pr_eligibility(
             last_seen_at=now,
         )
     elif record.last_seen_sha != pr.head_sha or record.last_seen_base_ref != pr.base_ref:
+        # New commit or retarget resets per-SHA cooldown and retry counters;
+        # settle_seconds still debounces rapid pushes.
         rec = PRRecord(
             last_seen_sha=pr.head_sha,
             sha_first_seen_at=now,
             last_seen_base_ref=pr.base_ref,
             last_seen_at=now,
-            last_attempt_at=record.last_attempt_at,
-            last_run_at=record.last_run_at,
             last_benchmarked_sha=record.last_benchmarked_sha,
             last_benchmarked_base_ref=record.last_benchmarked_base_ref,
             last_skipped_sha=record.last_skipped_sha,
@@ -1416,6 +1344,13 @@ def prepare_worktree_and_build(
 
     jobs = build_jobs if build_jobs is not None else min(DEFAULT_THREADS, os.cpu_count() or 4)
     env = _sandboxed_env({"CMAKE_BUILD_PARALLEL_LEVEL": str(max(1, jobs))})
+    has_ccache = bool(shutil.which("ccache", path=env.get("PATH")))
+    if has_ccache:
+        # Normalize paths to the worktree root so base and head worktrees share ccache hits.
+        env["CCACHE_BASEDIR"] = str(worktree_dir.resolve())
+        env["CCACHE_NOHASHDIR"] = "1"
+        env["CCACHE_COMPILERCHECK"] = "content"
+        env.setdefault("CCACHE_MAXSIZE", "8GiB")
 
     try:
         _run_checked(
@@ -1449,7 +1384,7 @@ def prepare_worktree_and_build(
         "-C",
         f"cmake.define.CMAKE_C_FLAGS_RELEASE={OPT_FLAGS}",
     ]
-    if shutil.which("ccache"):
+    if has_ccache:
         install_cmd.extend([
             "-C",
             "cmake.define.CMAKE_C_COMPILER_LAUNCHER=ccache",
@@ -1485,6 +1420,7 @@ def _run_eval_once(
     numa_node: int,
     eval_timeout: float,
     queries: str | None = None,
+    no_warmup: bool = False,
 ) -> tuple[dict[str, Any], float | None]:
     watched = tpch_cpus.monitored_cpus(pinned_cpus)
     venv_dir = (worktree_dir / ".venv").resolve()
@@ -1520,6 +1456,8 @@ def _run_eval_once(
     ]
     if queries:
         cmd.extend(["--queries", queries])
+    if no_warmup:
+        cmd.append("--no-warmup")
     if pinned_cpus:
         cpu_str = ",".join(str(c) for c in pinned_cpus)
         cmd = ["numactl", f"--physcpubind={cpu_str}", f"--membind={numa_node}", *cmd]
@@ -1606,6 +1544,7 @@ def run_paired_comparison(
     query_regression_ms: float = DEFAULT_QUERY_REGRESSION_MS,
     preheat_queries: str | None = None,
     preheat_runs: int = DEFAULT_PREHEAT_RUNS,
+    per_round_warmup: bool = False,
 ) -> SmokeResult:
     """Build base and head in worktrees and run interleaved TPC-H rounds."""
     host = host_label or default_host_label()
@@ -1773,6 +1712,7 @@ def run_paired_comparison(
                         pinned_cpus=pinned_cpus,
                         numa_node=numa_node,
                         eval_timeout=1800.0,
+                        no_warmup=not per_round_warmup,
                     )
                 except BuildPhaseError as exc:
                     return _tag(
@@ -1904,6 +1844,7 @@ def poll_once(
     mover_pct: float = DEFAULT_MOVER_PCT,
     preheat_queries: str | None = None,
     preheat_runs: int = DEFAULT_PREHEAT_RUNS,
+    per_round_warmup: bool = False,
     now_fn: Any = time.time,
     compare_fn: Any = run_paired_comparison,
     fetch_fn: Any = fetch_pr_commits,
@@ -1977,7 +1918,24 @@ def poll_once(
             eligible.append((pr, updated))
 
     state.save(state_path)
-    eligible.sort(key=lambda pair: (pair[1].sha_first_seen_at, pair[0].number))
+
+    def _eligible_sort_key(pair: tuple[PullRequest, PRRecord]) -> tuple[int, int, float, int]:
+        pr, rec = pair
+        has_pending = bool(
+            rec.pending_comment_file
+            and rec.pending_comment_sha == pr.head_sha
+            and rec.pending_comment_base_ref == pr.base_ref
+            and Path(rec.pending_comment_file).is_file()
+        )
+        # Flush pending comments first, then PRs targeting main ahead of stacked feature-branch PRs.
+        return (
+            0 if has_pending else 1,
+            0 if pr.base_ref == "main" else 1,
+            rec.sha_first_seen_at,
+            pr.number,
+        )
+
+    eligible.sort(key=_eligible_sort_key)
 
     outcomes: list[dict[str, Any]] = []
     repo_dir = work_dir / "repo"
@@ -2000,9 +1958,7 @@ def poll_once(
                     outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "dry_run_pending_comment"})
                     continue
                 comment_body = Path(rec.pending_comment_file).read_text(encoding="utf-8")
-                comment_id = client.upsert_sticky_comment(
-                    repo, pr.number, comment_body, comment_id=rec.comment_id
-                )
+                comment_id = client.create_comment(repo, pr.number, comment_body)
                 rec.last_benchmarked_sha = pr.head_sha
                 rec.last_benchmarked_base_ref = pr.base_ref
                 rec.comment_id = comment_id
@@ -2080,6 +2036,7 @@ def poll_once(
                 query_regression_ms=query_regression_ms,
                 preheat_queries=preheat_queries,
                 preheat_runs=preheat_runs,
+                per_round_warmup=per_round_warmup,
             )
             if touches_tpch_harness(files) and not result.harness_modified_note:
                 result = replace(result, harness_modified_note=True)
@@ -2152,9 +2109,7 @@ def poll_once(
             state.prs[key] = rec
             state.save(state_path)
 
-            comment_id = client.upsert_sticky_comment(
-                repo, pr.number, comment_body, comment_id=rec.comment_id
-            )
+            comment_id = client.create_comment(repo, pr.number, comment_body)
             rec.last_benchmarked_sha = pr.head_sha
             rec.last_benchmarked_base_ref = pr.base_ref
             rec.comment_id = comment_id
@@ -2265,6 +2220,11 @@ def _add_bench_args(parser: argparse.ArgumentParser) -> None:
         help="Optional comma-separated query numbers to run untimed on base before Round 0 to settle CPU thermals (e.g. 8,9,21)",
     )
     parser.add_argument("--preheat-runs", type=int, default=DEFAULT_PREHEAT_RUNS)
+    parser.add_argument(
+        "--per-round-warmup",
+        action="store_true",
+        help="Run an extra untimed full-suite warmup inside each eval round",
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2280,7 +2240,7 @@ def main(argv: list[str] | None = None) -> int:
     p_cmp.add_argument("--json-out", type=Path, default=None)
     p_cmp.add_argument("--markdown-out", type=Path, default=None)
 
-    p_poll = sub.add_parser("poll", help="Poll open PRs and post sticky TPC-H smoke comments")
+    p_poll = sub.add_parser("poll", help="Poll open PRs and post TPC-H smoke comments")
     _add_bench_args(p_poll)
     p_poll.add_argument("--repo", required=True, help="GitHub repository (owner/name)")
     p_poll.add_argument("--state-file", type=Path, default=None, help="Default: <work-dir>/state.json")
@@ -2356,6 +2316,7 @@ def main(argv: list[str] | None = None) -> int:
                     query_regression_ms=args.query_regression_ms,
                     preheat_queries=args.preheat_queries,
                     preheat_runs=args.preheat_runs,
+                    per_round_warmup=args.per_round_warmup,
                 )
                 markdown = render_comment(
                     result, mover_pct=args.mover_pct, redact_paths=[work_dir, data_dir, repo_dir, REPO_ROOT]
@@ -2399,6 +2360,7 @@ def main(argv: list[str] | None = None) -> int:
                 mover_pct=args.mover_pct,
                 preheat_queries=args.preheat_queries,
                 preheat_runs=args.preheat_runs,
+                per_round_warmup=args.per_round_warmup,
             )
     finally:
         signal.signal(signal.SIGTERM, prev_sigterm)

@@ -351,6 +351,7 @@ def run_eval(
     threads: int = 4,
     io_threads: int = 2,
     runs: int = 3,
+    warmup: bool = True,
     memory_limit: str = "2 GiB",
     query_memory_limit: str = "1 GiB",
     spill_dir: Path | None = None,
@@ -362,6 +363,8 @@ def run_eval(
 ) -> dict:
     if frontend not in ("plans", "sql"):
         raise ValueError(f"unknown frontend {frontend!r}; expected 'plans' or 'sql'")
+    if mode == "benchmark" and runs < 1:
+        raise ValueError(f"runs must be >= 1 in benchmark mode, got {runs}")
     data_dir = data_dir.resolve()
     selected = query_ids if query_ids is not None else sorted(TPCH_SPECS)
     required_tables = tuple(sorted({t for qid in selected for t in TPCH_SPECS[qid].tables}))
@@ -453,8 +456,12 @@ def run_eval(
 
             samples = [sample]
             if mode == "benchmark":
-                samples = []
-                for _ in range(runs):
+                if warmup:
+                    samples = []
+                    extra_runs = runs
+                else:
+                    extra_runs = max(0, runs - 1)
+                for _ in range(extra_runs):
                     t_res, sample = _run_once(threads, io_threads)
                     c_chk = _compare(t_res)
                     del t_res
@@ -590,6 +597,11 @@ def main() -> None:
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--io-threads", type=int, default=2)
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument(
+        "--no-warmup",
+        action="store_true",
+        help="Count the initial correctness run as the first timed run in benchmark mode",
+    )
     parser.add_argument("--memory-limit", default="2 GiB", help="Quixote runtime memory limit")
     parser.add_argument("--query-memory-limit", default="1 GiB", help="Working memory budget per query")
     parser.add_argument("--spill-dir", type=Path, help="Directory for temporary files")
@@ -612,6 +624,7 @@ def main() -> None:
         threads=args.threads,
         io_threads=args.io_threads,
         runs=args.runs,
+        warmup=not args.no_warmup,
         memory_limit=args.memory_limit,
         query_memory_limit=args.query_memory_limit,
         build_dir=args.build_dir,

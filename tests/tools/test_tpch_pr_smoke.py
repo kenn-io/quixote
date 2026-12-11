@@ -144,19 +144,18 @@ def test_sign_jwt_rs256_rejects_missing_key_and_empty_app_id(tmp_path: Path) -> 
         pr_smoke.sign_jwt_rs256("42", tmp_path / "missing.pem")
 
 
-def test_github_client_app_auth_fork_bot_comment_and_errors(tmp_path: Path) -> None:
+def test_github_client_app_auth_fork_comment_and_errors(tmp_path: Path) -> None:
     priv = tmp_path / "app.pem"
     subprocess.run(["openssl", "genrsa", "-out", str(priv), "2048"], check=True, capture_output=True)
 
     recorded: list[tuple[str, str, str, Any]] = []
-    # Pre-seed a human comment quoting the marker: App client must ignore it and create its own bot comment.
     comments: list[dict[str, Any]] = [
         {"id": 100, "body": f"quoting {pr_smoke.COMMENT_MARKER}", "user": {"login": "alice", "type": "User"}}
     ]
     next_comment_id = [500]
     token_mint_count = [0]
     server_port = [0]
-    fail_patch_500 = [False]
+    fail_post_500 = [False]
 
     class FakeGitHub(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -236,6 +235,9 @@ def test_github_client_app_auth_fork_bot_comment_and_errors(tmp_path: Path) -> N
                 self._send(201, {"token": f"ghs_test_token_{token_mint_count[0]}", "expires_at": "2099-01-01T00:00:00Z"})
                 return
             if self.path == "/repos/acme/quixote/issues/10/comments":
+                if fail_post_500[0]:
+                    self._send(500, {"message": "server error"})
+                    return
                 cid = next_comment_id[0]
                 next_comment_id[0] += 1
                 rec = {"id": cid, "body": body["body"], "user": {"login": "quixote-smoke[bot]", "type": "Bot"}}
@@ -243,20 +245,6 @@ def test_github_client_app_auth_fork_bot_comment_and_errors(tmp_path: Path) -> N
                 self._send(201, rec)
                 return
             self._send(404, {"message": f"unexpected POST {self.path}"})
-
-        def do_PATCH(self) -> None:  # noqa: N802
-            auth = self.headers.get("Authorization", "")
-            body = self._read_body()
-            recorded.append(("PATCH", self.path, auth, body))
-            if fail_patch_500[0]:
-                self._send(500, {"message": "server error"})
-                return
-            for rec in comments:
-                if self.path == f"/repos/acme/quixote/issues/comments/{rec['id']}":
-                    rec["body"] = body["body"]
-                    self._send(200, rec)
-                    return
-            self._send(404, {"message": "comment deleted"})
 
     server = HTTPServer(("127.0.0.1", 0), FakeGitHub)
     server_port[0] = server.server_port
@@ -273,24 +261,21 @@ def test_github_client_app_auth_fork_bot_comment_and_errors(tmp_path: Path) -> N
         assert client.get_branch_sha("acme/quixote", "main") == "5169a2bb" * 5
         assert client.get_branch_sha("acme/quixote", "missing") is None
 
-        # First upsert ignores human comment 100 and creates bot comment 500.
-        cid1 = client.upsert_sticky_comment("acme/quixote", 10, f"{pr_smoke.COMMENT_MARKER}\nv1")
-        assert cid1 == 500
-        # Second upsert patches comment 500 in place.
-        cid2 = client.upsert_sticky_comment("acme/quixote", 10, f"{pr_smoke.COMMENT_MARKER}\nv2", comment_id=cid1)
-        assert cid2 == 500
-        # Stale comment_id (404) falls back to marker lookup and patches bot comment 500 (not human comment 100).
-        cid3 = client.upsert_sticky_comment("acme/quixote", 10, f"{pr_smoke.COMMENT_MARKER}\nv3", comment_id=99999)
-        assert cid3 == 500
+        # Each create_comment call posts a fresh comment without touching earlier ones.
+        cid1 = client.create_comment("acme/quixote", 10, f"{pr_smoke.COMMENT_MARKER}\nv1")
+        cid2 = client.create_comment("acme/quixote", 10, f"{pr_smoke.COMMENT_MARKER}\nv2")
+        assert (cid1, cid2) == (500, 501)
+        assert [c["id"] for c in comments] == [100, 500, 501]
         assert comments[0]["body"] == f"quoting {pr_smoke.COMMENT_MARKER}"
-        assert comments[1]["body"].endswith("v3")
+        assert comments[1]["body"].endswith("v1")
+        assert comments[2]["body"].endswith("v2")
 
-        # Non-404 PATCH failure propagates instead of creating a duplicate comment.
-        fail_patch_500[0] = True
+        # Server errors propagate to the caller.
+        fail_post_500[0] = True
         with pytest.raises(pr_smoke.GitHubAPIError) as exc_500:
-            client.upsert_sticky_comment("acme/quixote", 10, f"{pr_smoke.COMMENT_MARKER}\nv4", comment_id=500)
+            client.create_comment("acme/quixote", 10, f"{pr_smoke.COMMENT_MARKER}\nv3")
         assert exc_500.value.status == 500
-        fail_patch_500[0] = False
+        fail_post_500[0] = False
 
         # Secondary rate limit (429 + Retry-After) exposes rate_limit_reset.
         with pytest.raises(pr_smoke.GitHubAPIError) as exc_429:
@@ -324,13 +309,7 @@ def test_is_docs_only_and_harness_touch_classification() -> None:
     assert pr_smoke.touches_tpch_harness(["src/engine/scan.cc"]) is False
 
 
-def test_list_pr_files_preserves_rename_origin_and_bearer_sticky_comment_identity() -> None:
-    comments = [
-        {"id": 10, "body": f"{pr_smoke.COMMENT_MARKER}\nspoofed", "user": {"login": "bob", "type": "User"}},
-        {"id": 11, "body": f"discussion quoting {pr_smoke.COMMENT_MARKER}", "user": {"login": "alice", "type": "User"}},
-        {"id": 12, "body": f"{pr_smoke.COMMENT_MARKER}\n### TPC-H smoke", "user": {"login": "alice", "type": "User"}},
-    ]
-
+def test_list_pr_files_preserves_rename_origin() -> None:
     class FakeServer(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             pass
@@ -344,11 +323,7 @@ def test_list_pr_files_preserves_rename_origin_and_bearer_sticky_comment_identit
             self.wfile.write(raw)
 
         def do_GET(self) -> None:  # noqa: N802
-            if self.path == "/user":
-                self._send(200, {"login": "alice"})
-            elif self.path == "/repos/acme/quixote/issues/5/comments?per_page=100":
-                self._send(200, comments)
-            elif self.path == "/repos/acme/quixote/pulls/5/files?per_page=100":
+            if self.path == "/repos/acme/quixote/pulls/5/files?per_page=100":
                 self._send(200, [{"filename": "docs/moved.md", "previous_filename": "src/engine/scan.cc"}])
             elif self.path == "/repos/acme/quixote/pulls/6/files?per_page=100":
                 self._send(200, [{"filename": "docs/new.md", "previous_filename": "docs/old.md"}])
@@ -365,12 +340,6 @@ def test_list_pr_files_preserves_rename_origin_and_bearer_sticky_comment_identit
         assert pr_smoke.is_docs_only(files_moved_src) is False
         files_moved_docs = client.list_pr_files("acme/quixote", 6)
         assert pr_smoke.is_docs_only(files_moved_docs) is True
-
-        # Bearer token lookup ignores bob's leading-marker comment (10) and alice's mid-body quote (11), matching only 12.
-        assert client.find_sticky_comment("acme/quixote", 5) == 12
-        # If alice's genuine comment 12 is removed, no discussion comment is overwritten.
-        comments.pop()
-        assert client.find_sticky_comment("acme/quixote", 5) is None
     finally:
         server.shutdown()
         server.server_close()
@@ -390,13 +359,11 @@ def test_eligibility_invalidates_cached_decision_when_base_ref_changes() -> None
     ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr_main, rec, now=2000.0, settle_seconds=300, cooldown_seconds=1800)
     assert (ok, reason) == (False, "already_benchmarked")
 
-    # Retargeting PR to release-0.2 invalidates cached decision, starts settling, and still honors cooldown.
+    # Retargeting PR to release-0.2 invalidates cached decision, resets cooldown, and only waits settle_seconds.
     pr_rel = _make_pr(head_sha="sha1", base_ref="release-0.2")
     ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr_rel, rec, now=2000.0, settle_seconds=300, cooldown_seconds=1800)
     assert (ok, reason) == (False, "settling")
-    ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr_rel, rec, now=2400.0, settle_seconds=300, cooldown_seconds=1800)
-    assert (ok, reason) == (False, "cooldown")
-    ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr_rel, rec, now=3400.0, settle_seconds=300, cooldown_seconds=1800)
+    ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr_rel, rec, now=2300.0, settle_seconds=300, cooldown_seconds=1800)
     assert (ok, reason) == (True, "eligible")
 
     # Docs-only skip is also invalidated when base_ref changes.
@@ -431,9 +398,7 @@ def test_head_eval_timeout_comments_as_pr_failure_while_base_eval_timeout_is_inf
         def get_branch_sha(self, repo: str, branch: str) -> str | None:
             return None
 
-        def upsert_sticky_comment(
-            self, repo: str, number: int, body: str, *, comment_id: int | None = None, marker: str = pr_smoke.COMMENT_MARKER
-        ) -> int:
+        def create_comment(self, repo: str, number: int, body: str) -> int:
             posted.append((number, body))
             return 900 + number
 
@@ -583,7 +548,7 @@ def test_eligibility_settle_cooldown_attempt_backoff_fork_and_draft() -> None:
     ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr, rec, now=3200.0, settle_seconds=300, cooldown_seconds=1800)
     assert (ok, reason) == (True, "eligible")
 
-    # Completing sha1 marks it benchmarked; pushing sha2 resets settle & retry counters, still respects cooldown.
+    # Completing sha1 marks it benchmarked; pushing sha2 resets settle, cooldown, & retry counters.
     assert rec is not None
     rec.last_run_at = 3300.0
     rec.last_benchmarked_sha = "sha1"
@@ -591,10 +556,8 @@ def test_eligibility_settle_cooldown_attempt_backoff_fork_and_draft() -> None:
     pr2 = _make_pr(head_sha="sha2")
     ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr2, rec, now=3400.0, settle_seconds=300, cooldown_seconds=1800)
     assert (ok, reason) == (False, "settling")
-    assert rec is not None and rec.infra_failures == 0
-    ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr2, rec, now=3800.0, settle_seconds=300, cooldown_seconds=1800)
-    assert (ok, reason) == (False, "cooldown")
-    ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr2, rec, now=5100.0, settle_seconds=300, cooldown_seconds=1800)
+    assert rec is not None and rec.infra_failures == 0 and rec.last_run_at is None and rec.last_attempt_at is None
+    ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr2, rec, now=3700.0, settle_seconds=300, cooldown_seconds=1800)
     assert (ok, reason) == (True, "eligible")
 
 
@@ -726,13 +689,13 @@ def test_run_paired_comparison_interleaving_early_abort_and_busy(tmp_path: Path,
     busy_md = pr_smoke.render_comment(res_busy)
     assert "deferred (busy host)" in busy_md and "0/0 golden answers" not in busy_md
 
-    # 2. Quiet host: verify optional preheat runs first on base, followed by AB, BA interleave order.
+    # 2. Quiet host: verify optional preheat runs first on base (with warmup), followed by AB, BA interleave with no_warmup=True.
     monkeypatch.setattr(pr_smoke.tpch_cpus, "wait_until_quiet", lambda *a, **kw: 0.01)
     monkeypatch.setattr(pr_smoke, "prepare_worktree_and_build", lambda *a, **kw: None)
-    call_order: list[tuple[str, str | None]] = []
+    call_order: list[tuple[str, str | None, bool]] = []
 
     def fake_eval(wt: Path, *args: Any, **kwargs: Any) -> tuple[dict[str, Any], float]:
-        call_order.append((wt.name, kwargs.get("queries")))
+        call_order.append((wt.name, kwargs.get("queries"), bool(kwargs.get("no_warmup", False))))
         return _eval_report({"Q01": 100.0}), 0.02
 
     monkeypatch.setattr(pr_smoke, "_run_eval_once", fake_eval)
@@ -742,11 +705,11 @@ def test_run_paired_comparison_interleaving_early_abort_and_busy(tmp_path: Path,
     )
     assert res_ok.status == "no_regression"
     assert call_order == [
-        ("base", "8,9,21"),
-        ("base", None),
-        ("head", None),
-        ("head", None),
-        ("base", None),
+        ("base", "8,9,21", False),
+        ("base", None, True),
+        ("head", None, True),
+        ("head", None, True),
+        ("base", None, True),
     ]
     assert len(res_ok.base_round_totals_ms) == 2 and len(res_ok.head_round_totals_ms) == 2
 
@@ -819,9 +782,7 @@ def test_poll_once_counts_infra_failures_toward_max_runs(tmp_path: Path) -> None
         def get_branch_sha(self, repo: str, branch: str) -> str | None:
             return None
 
-        def upsert_sticky_comment(
-            self, repo: str, number: int, body: str, *, comment_id: int | None = None, marker: str = pr_smoke.COMMENT_MARKER
-        ) -> int:
+        def create_comment(self, repo: str, number: int, body: str) -> int:
             raise AssertionError("infra failure should not comment")
 
     def fake_compare(repo_dir: Path, wdir: Path, ddir: Path, *, base_sha: str, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
@@ -866,9 +827,7 @@ def test_poll_once_caps_runs_on_publish_error_and_retries_pending_comment_withou
         def get_branch_sha(self, repo: str, branch: str) -> str | None:
             return None
 
-        def upsert_sticky_comment(
-            self, repo: str, number: int, body: str, *, comment_id: int | None = None, marker: str = pr_smoke.COMMENT_MARKER
-        ) -> int:
+        def create_comment(self, repo: str, number: int, body: str) -> int:
             if fail_publish[0]:
                 raise pr_smoke.GitHubAPIError(500, "transient publish error")
             posted.append((number, body))
@@ -1046,11 +1005,9 @@ def test_poll_once_busy_and_head_moved_do_not_trigger_cooldown(tmp_path: Path) -
             branch_sha_calls.append(branch)
             return branch_tip[0]
 
-        def upsert_sticky_comment(
-            self, repo: str, number: int, body: str, *, comment_id: int | None = None, marker: str = pr_smoke.COMMENT_MARKER
-        ) -> int:
+        def create_comment(self, repo: str, number: int, body: str) -> int:
             posted.append((number, body))
-            return 950
+            return 950 + len(posted)
 
     def fake_fetch(*args: Any, **kwargs: Any) -> tuple[str, str]:
         if mode[0] == "moved":
@@ -1165,6 +1122,101 @@ def test_poll_once_busy_and_head_moved_do_not_trigger_cooldown(tmp_path: Path) -
     assert branch_sha_calls == ["main", "main"]
 
 
+def test_poll_once_prioritizes_main_prs_over_stacked_and_posts_fresh_comments(tmp_path: Path) -> None:
+    open_prs = [
+        _make_pr(10, "sha_stacked", base_ref="feature/parent"),
+        _make_pr(20, "sha_main_1", base_ref="main"),
+    ]
+    posted: list[tuple[int, str, int]] = []
+    compared: list[str] = []
+
+    class StubClient:
+        def get_token(self, repo: str) -> str:
+            return "ghs_stub"
+
+        def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
+            return list(open_prs)
+
+        def list_pr_files(self, repo: str, number: int) -> list[str]:
+            return ["src/a.cc"]
+
+        def get_branch_sha(self, repo: str, branch: str) -> str | None:
+            return None
+
+        def create_comment(self, repo: str, number: int, body: str) -> int:
+            cid = 1000 + len(posted)
+            posted.append((number, body, cid))
+            return cid
+
+    def fake_compare(repo_dir: Path, wdir: Path, ddir: Path, *, base_sha: str, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
+        compared.append(head_sha)
+        return pr_smoke.SmokeResult(
+            status="no_regression", base_sha=base_sha, head_sha=head_sha, scale="100",
+            host="linux-x86_64", threads=16, rounds=4, pinned=True, max_other_cpus=0.05,
+            base_total_ms=32000.0, head_total_ms=31900.0, total_delta_ms=-100.0, total_delta_pct=-0.31,
+            base_peak_bytes=1024**3, head_peak_bytes=1024**3, passed_count=22, total_count=22,
+        )
+
+    state_path = tmp_path / "state.json"
+    # Seed stacked PR #10 as seen EARLIER than main-targeted PR #20.
+    pr_smoke.PollerState(
+        prs={
+            "10": pr_smoke.PRRecord(
+                last_seen_sha="sha_stacked",
+                sha_first_seen_at=100.0,
+                last_seen_base_ref="feature/parent",
+                last_seen_at=100.0,
+            ),
+            "20": pr_smoke.PRRecord(
+                last_seen_sha="sha_main_1",
+                sha_first_seen_at=200.0,
+                last_seen_base_ref="main",
+                last_seen_at=200.0,
+            ),
+        }
+    ).save(state_path)
+
+    # Tick 1 (max_runs=1): main-targeted PR #20 runs ahead of earlier stacked PR #10.
+    out1 = pr_smoke.poll_once(
+        StubClient(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=1,
+        now_fn=lambda: 1000.0, compare_fn=fake_compare,
+        fetch_fn=lambda *a, **kw: ("base_sha", kw["expected_head_sha"]), ensure_clone_fn=lambda *a, **kw: None,
+    )
+    assert compared == ["sha_main_1"]
+    assert [(o["pr"], o["comment_id"]) for o in out1] == [(20, 1000)]
+
+    # Tick 2: no main PR waiting -> stacked PR #10 runs next.
+    out2 = pr_smoke.poll_once(
+        StubClient(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=1,
+        now_fn=lambda: 1100.0, compare_fn=fake_compare,
+        fetch_fn=lambda *a, **kw: ("parent_sha", kw["expected_head_sha"]), ensure_clone_fn=lambda *a, **kw: None,
+    )
+    assert compared == ["sha_main_1", "sha_stacked"]
+    assert [(o["pr"], o["comment_id"]) for o in out2] == [(10, 1001)]
+
+    # Push sha_main_2 to PR #20 right after Tick 1 (well inside 1800s cooldown):
+    # settles at t=1150, becomes eligible at t=1450 (only 300s settle, not 1800s cooldown), and posts a FRESH comment.
+    open_prs[1] = _make_pr(20, "sha_main_2", base_ref="main")
+    out3 = pr_smoke.poll_once(
+        StubClient(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=1,
+        now_fn=lambda: 1150.0, compare_fn=fake_compare,
+        fetch_fn=lambda *a, **kw: ("base_sha", kw["expected_head_sha"]), ensure_clone_fn=lambda *a, **kw: None,
+    )
+    assert out3 == []
+    out4 = pr_smoke.poll_once(
+        StubClient(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=1,
+        now_fn=lambda: 1450.0, compare_fn=fake_compare,
+        fetch_fn=lambda *a, **kw: ("base_sha", kw["expected_head_sha"]), ensure_clone_fn=lambda *a, **kw: None,
+    )
+    assert compared == ["sha_main_1", "sha_stacked", "sha_main_2"]
+    assert [(o["pr"], o["comment_id"]) for o in out4] == [(20, 1002)]
+    assert [p[2] for p in posted if p[0] == 20] == [1000, 1002]
+
+
 def test_sandboxed_env_strips_secrets_and_outer_venv(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_secret")
     monkeypatch.setenv("QUIXOTE_BENCH_GITHUB_APP_PRIVATE_KEY_FILE", "/secret/key.pem")
@@ -1241,7 +1293,7 @@ def test_poll_once_isolates_failures_caps_noisy_retries_and_persists_before_comm
         _make_pr(3, "sha_noisy"),
         _make_pr(4, "sha_good"),
     ]
-    posted: list[tuple[int, str, int | None]] = []
+    posted: list[tuple[int, str]] = []
     fail_comment_on_4 = [False]
     work_dir = tmp_path / "work"
     state_path = tmp_path / "state.json"
@@ -1259,16 +1311,14 @@ def test_poll_once_isolates_failures_caps_noisy_retries_and_persists_before_comm
         def get_branch_sha(self, repo: str, branch: str) -> str | None:
             return None
 
-        def upsert_sticky_comment(
-            self, repo: str, number: int, body: str, *, comment_id: int | None = None, marker: str = pr_smoke.COMMENT_MARKER
-        ) -> int:
+        def create_comment(self, repo: str, number: int, body: str) -> int:
             # Verify result JSON was already written before posting.
             sha = next(p.head_sha for p in open_prs if p.number == number)
             assert (work_dir / "runs" / f"pr-{number}-{sha[:8]}.json").exists()
             if number == 4 and fail_comment_on_4[0]:
                 raise pr_smoke.GitHubAPIError(500, "boom")
-            posted.append((number, body, comment_id))
-            return comment_id or (700 + number)
+            posted.append((number, body))
+            return 700 + len(posted)
 
     def fake_fetch(repo_dir: Path, *, pr_number: int, expected_head_sha: str, **kwargs: Any) -> tuple[str, str]:
         if pr_number == 1:
