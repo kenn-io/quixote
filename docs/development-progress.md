@@ -460,6 +460,38 @@ when a short run of rows filled the queue. Groupings with a nested key,
 a distinct prefix or a filter on their sums do not use partitioning. A
 grouping that spills writes the partitions to disk and continues as before.
 
+### Smaller spill records for numeric groups
+
+Partition handoffs and spill files now use four bytes per count and four more
+per integer or decimal total for groups made up of `COUNT`, `SUM` and
+`AVG`. If any count or total does not fit, or a sum or average uses
+floating point, the whole group keeps its full accumulators. The same
+key bytes partition both forms together. An average keeps its sum and
+non-null count until the final division.
+
+ClickBench Q32 on 99,997,497 rows wrote 3.91 GiB against 9.50 GiB at
+`606ad17d` (59% less). With spill space capped at 5 GiB the earlier build
+hit the limit and the new build matched DuckDB. Both used 16 threads
+and a 16 GiB query memory limit on Linux x86-64. The memory pressure
+threshold and hash table are unchanged.
+
+On eight pinned cores Q32 took 12.30 s against 15.29 s (19.6% less),
+and CPU time fell from 94.0 s to 79.3 s. Peak working memory was
+7.77–7.90 GiB against 7.59–7.77 GiB. Voluntary context switches for
+the benchmark process fell from 26,905–27,500 to 21,190–22,014.
+These are two pairs, one in each order, on a Threadripper PRO 5995WX
+with `-O2`. One further pair exceeded the 0.5-CPU background limit.
+All 43 queries matched DuckDB on 16 cores, but the full runs were
+too busy for a timing comparison.
+
+All 22 TPC-H SF10 queries passed without spilling. The sum of medians
+was 2.520 s against 2.536 s on 16 cores and 7.77 s against 8.16 s on
+four cores, two quiet pairs each. The regression check flagged no query,
+but Q13 took 171 ms against 147 ms on 16 cores. In two further pairs
+with a warmup and five timed runs per side it took 168 ms against 151 ms.
+Profiles of Q13 on both builds showed neither partition handoff nor
+spill. Apple Silicon and larger scale factors have not been measured.
+
 ### Parallel join builds and unordered scans
 
 At 64 cores, single-threaded hash-join build work stalled upstream scans and left

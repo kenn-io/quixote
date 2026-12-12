@@ -1954,6 +1954,65 @@ void PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext() {
   CHECK(radix.queued_bytes() == 0 && radix.PendingBytes() == 0 && radix.PendingRows() == 0);
 }
 
+// Short and full partials for the same key can arrive in either order, in
+// both the handover to a partition and the replay of a spilled partition.
+void MixedNumericPartials() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, true, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")},
+      {CountRows(), Col("v").Sum().Alias("s"), Col("v").Avg().Alias("a")});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 8 << 20);
+  BudgetResource resource(budget);
+  KernelScratch scratch(&resource);
+  GroupState source(&resource, plan, &resource);
+  const auto input = FixtureBatch(schema, {{1, 2, 3, 1}, {INT32_MIN, {}, INT32_MAX, {}}});
+  AccumulateGroups(scratch, plan, Columns(input), 0, input.num_rows(), {}, source);
+  const auto& frame = GroupState::SpillSchema(plan);
+  size_t pos = 0;
+  const auto small = source.EncodePartials(budget, frame, pos, 3, 96);
+  CHECK(small.num_rows() == 3 && pos == 3);
+  // A count above 32 bits, an ordinary sum out of range, and a wide total
+  // with the same low bits as a small one all need the full representation.
+  for (size_t id = 0; id < source.size(); ++id) {
+    const auto key = source.Key(id)[0];
+    if (key == 1) source.accumulators()[id * 3].count = uint64_t{1} << 32;
+    if (key == 2) source.accumulators()[id * 3 + 1] = {.sum = uint64_t{1} << 32, .count = 1};
+    if (key == 3) source.Decimal(id, 2).high = 1;
+  }
+  const auto full = source.EncodeSelectedPartials(budget, frame, std::array<uint32_t, 3>{2, 0, 1});
+  for (bool partition : {false, true}) {
+    GroupState target(&resource, plan, &resource);
+    if (partition) {
+      SwissTable table(&resource);
+      swiss_util::TempVectorStack stack(&resource, 8 * SwissTable::kMiniBatchLength);
+      target.MergePartialsWithSwiss(full, table, stack);
+      target.MergePartialsWithSwiss(small, table, stack);
+    } else {
+      target.MergePartials(small);
+      target.MergePartials(full);
+    }
+    CHECK(target.size() == 3);
+    for (size_t id = 0; id < target.size(); ++id) {
+      const auto key = target.Key(id)[0];
+      const auto acc = target.accumulators().subspan(id * 3, 3);
+      const auto& total = target.Decimal(id, 2);
+      if (key == 1) {
+        CHECK(acc[0].count == (uint64_t{1} << 32) + 2);
+        CHECK(acc[1].count == 2 && int64_t(acc[1].sum) == 2LL * INT32_MIN);
+        CHECK(acc[2].count == 2 && total.low == UInt128(2LL * INT32_MIN) && total.high == ~UInt128{0});
+      } else if (key == 2) {
+        CHECK(acc[0].count == 2);
+        CHECK(acc[1].count == 1 && acc[1].sum == (uint64_t{1} << 32));
+        CHECK(acc[2].count == 0 && total.low == 0 && total.high == 0);
+      } else {
+        CHECK(key == 3 && acc[0].count == 2);
+        CHECK(acc[1].count == 2 && acc[1].sum == 2ULL * INT32_MAX);
+        CHECK(acc[2].count == 2 && total.low == 2ULL * INT32_MAX && total.high == 1);
+      }
+    }
+  }
+}
+
 // A spill can begin while a context has handed over only some of its groups.
 // The partitions hold those, and the spill writes them from there, so it must
 // write the context's other groups only: every group reaches the disk once.
@@ -2713,6 +2772,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string_view(argv[1]) == "partitions") {
       PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext();
       CachedKeysAlsoLeaveAQueueThatDoesNotDrain();
+      MixedNumericPartials();
       WorkerHalfHandedOverSpillsTheRest();
       HandoverStepsAreBoundedByBytes();
       return 0;
