@@ -64,6 +64,13 @@ struct RadixGroupLayout {
 // build. Set it only while no query runs.
 std::atomic<bool>& PartitionedGroupingEnabled();
 
+// The number of groups in a context at which a grouping becomes partitioned,
+// in place of kActivateGroups and kTightActivateGroups. Zero, the default,
+// keeps those. Tests set a small count, so that an input of a few thousand
+// rows goes through the handover and the partitions. Set it only while no
+// query runs.
+std::atomic<size_t>& PartitionedGroupingActivationGroups();
+
 // High-cardinality hash-partitioned grouping state.
 //
 // Contexts start in ordinary local GroupStates; once any context exceeds

@@ -139,6 +139,11 @@ std::atomic<bool>& PartitionedGroupingEnabled() {
   return enabled;
 }
 
+std::atomic<size_t>& PartitionedGroupingActivationGroups() {
+  static std::atomic<size_t> groups{0};
+  return groups;
+}
+
 bool RadixGroupState::Eligible(const BoundPlan& plan, size_t contexts, bool has_prefix, bool has_sum_filter) {
   return PartitionedGroupingEnabled().load(std::memory_order_relaxed) && contexts >= 2 && !has_prefix &&
       !has_sum_filter && RadixGroupLayout::Supports(plan);

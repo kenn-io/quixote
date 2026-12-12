@@ -1125,9 +1125,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           groups_[index].state) {
         const auto batches = ++groups_[index].batches;
         const auto& g = *groups_[index].state;
-        const size_t threshold = (budget_->state()->limit / groups_.size() < (64ULL << 20))
+        size_t threshold = (budget_->state()->limit / groups_.size() < (64ULL << 20))
             ? RadixGroupState::kTightActivateGroups
             : RadixGroupState::kActivateGroups;
+        if (const size_t set = PartitionedGroupingActivationGroups().load(std::memory_order_relaxed))
+          threshold = set;
         if (!g.compact_sums() && g.KeyRanges().empty() && g.OrderedKeys().empty() &&
             ((batches >= 2 && g.size() > threshold) || g.size() > threshold * 2) &&
             std::ranges::none_of(groups_, [](const GroupContext& context) { return context.bitmap; })) {

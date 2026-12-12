@@ -1701,6 +1701,11 @@ constexpr bool kPartitionedGrouping = false;
 constexpr bool kPartitionedGrouping = true;
 #endif
 
+// The pipeline tests below make a grouping partitioned at this many groups in a context, so
+// that a few thousand rows go through the handover and the partitions. The spill tests keep
+// the ordinary thresholds.
+constexpr size_t kTestActivationGroups = 512;
+
 std::vector<std::vector<std::string>> SortedTextRows(const Table& table) {
   using namespace quixote::detail;
   std::vector<std::vector<std::string>> rows(table.num_rows());
@@ -1736,14 +1741,33 @@ std::vector<std::vector<std::string>> SortedTextRows(const Table& table) {
   return rows;
 }
 
+// Gives a query the batches of a table one at a time. A table of a few thousand rows is
+// read by one context, and a grouping needs two to become partitioned; a source is read by
+// as many contexts as the query asks for.
+class BatchesSource : public BatchSource {
+ public:
+  explicit BatchesSource(const Table& table)
+      : schema_(table.schema()), batches_(table.batches().begin(), table.batches().end()) {}
+  const Schema& schema() const override { return schema_; }
+  std::optional<Batch> Next() override {
+    if (next_ == batches_.size()) return {};
+    return batches_[next_++];
+  }
+  void RequestCancel() noexcept override {}
+ private:
+  Schema schema_;
+  std::vector<Batch> batches_;
+  size_t next_ = 0;
+};
+
 bool HasSpan(const std::optional<QueryProfile>& profile, std::string_view name) {
   if (!profile) return false;
   return std::ranges::any_of(profile->spans, [&](const TraceSpan& s) { return s.name == name; });
 }
 
-// High-cardinality multi-key (nullable Int64 strided by 256 + nullable Utf8)
-//    crossing L_max=16,384 across 4 contexts, with duplicate keys spanning
-//    pre-activation local GroupState and post-activation radix batches.
+// Two nullable keys (Int64 strided by 256, and Utf8) across four contexts. The keys pass
+//    the activation threshold, and the rows after them repeat keys that the contexts
+//    grouped before the partitions were made.
 void PartitionedNullableKeysAcrossActivation() {
   using namespace quixote::detail;
   const Schema schema{{
@@ -1753,11 +1777,10 @@ void PartitionedNullableKeysAcrossActivation() {
       {"d", Type::Decimal128(12, 2), true, {}},
       {"s", Type::Utf8, true, {}},
   }, {}};
-  constexpr size_t kBatches = 40, kPerBatch = 3000;
-  // 90,000 unique keys across 4 contexts guarantees at least one context exceeds
-  // kTightActivateGroups (16,384) regardless of scheduling (90,000 / 4 = 22,500),
-  // while the remaining 30,000 rows revisit earlier keys across the transition.
-  constexpr size_t kDistinct = 90000;
+  constexpr size_t kBatches = 40, kPerBatch = 300;
+  // 9,000 keys across 4 contexts put at least one context past the threshold however the
+  // batches are scheduled (9,000 / 4 = 2,250), and the other 3,000 rows meet earlier keys.
+  constexpr size_t kDistinct = 9000;
   auto src_ledger = std::make_shared<MemoryLedger>();
   auto src_budget = std::make_shared<QueryBudget>(src_ledger, 128 << 20);
   std::vector<Batch> batches;
@@ -1817,7 +1840,7 @@ void PartitionedNullableKeysAcrossActivation() {
   auto runtime = MakeTestRuntime({4, 1, 256 << 20});
   Session session(runtime, 192 << 20);
   auto make_q = [&] {
-    return session.FromTable(table).GroupBy(
+    return session.FromSource(std::make_shared<BatchesSource>(table)).GroupBy(
         {Col("k0"), Col("k1")},
         {Col("v").Sum().Alias("sv"), Col("v").Count().Alias("cv"),
          Col("d").Sum().Alias("sd"), Col("d").Avg().Alias("ad"),
@@ -1851,9 +1874,10 @@ void PartitionedNullableKeysAcrossActivation() {
 void PartitionedFilteredAndComputedInputs() {
   const Schema schema{{{"k", Type::Int64, true, {}}, {"m", Type::Int64, false, {}},
                         {"v", Type::Int64, true, {}}, {"z", Type::Int64, false, {}}}, {}};
-  constexpr int64_t kBatches = 96, kPerBatch = 5003, kDistinct = 90000;
-  // 120,072 rows pass the filter. Their 90,000 keys put one of four contexts past 16,384
-  // groups, and the other 30,072 rows meet a key again after the partitions are made.
+  constexpr int64_t kBatches = 8, kPerBatch = 5003, kDistinct = 7000;
+  // 10,006 rows pass the filter, 1,251 a batch: one full tile and a short one. A context
+  // passes the threshold in its first batch, and the last 3,006 rows meet a key again
+  // after the partitions are made.
   auto make_table = [&](bool zero_divisor) {
     std::vector<Batch> batches;
     for (int64_t b = 0; b < kBatches; ++b) {
@@ -1863,8 +1887,8 @@ void PartitionedFilteredAndComputedInputs() {
         columns[0].push_back(g % 97 == 0 ? Cell{} : Cell{g * 256});
         columns[1].push_back(m);
         columns[2].push_back(m % 7 == 0 ? Cell{} : Cell{m % 101 - 50});
-        // A zero divisor in a kept row of each batch in the last quarter of the input.
-        columns[3].push_back(zero_divisor && b >= kBatches * 3 / 4 && r == 4001 ? 0 : 3);
+        // A zero divisor in one kept row of each batch in the last quarter of the input.
+        columns[3].push_back(zero_divisor && b >= kBatches * 3 / 4 && r / 4 == 1000 && m % 4 == 1 ? 0 : 3);
       }
       batches.push_back(FixtureBatch(schema, columns, 5, true));
     }
@@ -1873,7 +1897,7 @@ void PartitionedFilteredAndComputedInputs() {
   auto runtime = MakeTestRuntime({4, 1, 256 << 20});
   Session session(runtime, 192 << 20);
   auto make_q = [&](const Table& table) {
-    return session.FromTable(table)
+    return session.FromSource(std::make_shared<BatchesSource>(table))
         .Filter(Col("m").Modulo(Lit(int64_t{4})).Equal(Lit(int64_t{1})))
         .GroupBy({Col("k").Add(Lit(int64_t{7})).Alias("x"), Col("k").Modulo(Lit(int64_t{5})).Alias("y")},
                  {Col("v").Add(Col("m")).Sum().Alias("s"), Col("v").Modulo(Col("z")).Count().Alias("n"),
@@ -1896,12 +1920,12 @@ void PartitionedFilteredAndComputedInputs() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
-// Heavy skew (90% hot key + 98,304 cold distinct keys) exercising adaptive HotCache.
+// Heavy skew: 4,096 cold keys, then 90% of the rows on one key, for the cache of repeated keys.
 void PartitionedHotKeyCache() {
   using namespace quixote::detail;
   const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
-  constexpr size_t kColdBatches = 24, kBatches = 48, kPerBatch = 4096;
-  constexpr size_t kColdDistinct = kColdBatches * kPerBatch;  // 98,304 / 4 = 24,576 > 16,384
+  constexpr size_t kColdBatches = 8, kBatches = 48, kPerBatch = 512;
+  constexpr size_t kColdDistinct = kColdBatches * kPerBatch;  // 4,096 / 4 = 1,024 a context
   auto src_ledger = std::make_shared<MemoryLedger>();
   auto src_budget = std::make_shared<QueryBudget>(src_ledger, 64 << 20);
   std::vector<Batch> batches;
@@ -1910,8 +1934,9 @@ void PartitionedHotKeyCache() {
     auto vbuf = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
     for (size_t r = 0; r < kPerBatch; ++r) {
       const size_t idx = b * kPerBatch + r;
-      // First 24 batches push at least one context past 16,384 distinct keys by pigeonhole;
-      // remaining 24 batches are 90% hot key 42 (activating HotCache) and 10% cold revisits.
+      // The first 8 batches put at least one context past the threshold. A context looks
+      // for repeats in one of its first batches after that, so the other 40 batches are
+      // 90% key 42 and 10% cold keys again.
       int64_t k = (b < kColdBatches || idx % 10 == 0)
           ? static_cast<int64_t>((idx % kColdDistinct) * 17 + 100)
           : int64_t{42};
@@ -1926,7 +1951,7 @@ void PartitionedHotKeyCache() {
   auto runtime = MakeTestRuntime({4, 1, 256 << 20});
   Session session(runtime, 192 << 20);
   auto make_q = [&] {
-    return session.FromTable(table).GroupBy(
+    return session.FromSource(std::make_shared<BatchesSource>(table)).GroupBy(
         {Col("k")}, {Col("v").Sum().Alias("s"), Col("v").Avg().Alias("a"), CountRows().Alias("c")});
   };
   const auto ref = SortedRows(make_q().Collect({.max_contexts = 1}));
@@ -1939,7 +1964,7 @@ void PartitionedHotKeyCache() {
 }
 
 // Wide Decimal128(25, 2) + Float64 (-0.0/+0.0/NaN) keys and VarSamp/AnyValue aggregates
-//    across 4 contexts (80,000 distinct keys => at least one context > 16,384 by pigeonhole).
+//    across 4 contexts (8,000 distinct keys, so at least one context passes the threshold).
 void PartitionedWideDecimalAndFloatKeys() {
   using namespace quixote::detail;
   const Schema schema{{
@@ -1948,7 +1973,7 @@ void PartitionedWideDecimalAndFloatKeys() {
       {"x", Type::Float64, true, {}},
       {"lbl", Type::Utf8, true, {}},
   }, {}};
-  constexpr size_t kBatches = 40, kPerBatch = 3000, kDistinct = 80000;
+  constexpr size_t kBatches = 40, kPerBatch = 300, kDistinct = 8000;
   auto src_ledger = std::make_shared<MemoryLedger>();
   auto src_budget = std::make_shared<QueryBudget>(src_ledger, 64 << 20);
   std::vector<Batch> batches;
@@ -1979,7 +2004,7 @@ void PartitionedWideDecimalAndFloatKeys() {
       }
       if (g % 41 != 0) {
         double fv = g == 1 ? nan64 : static_cast<double>(g % 7);
-        // Every seventh key is zero, and the first 40,000 keys arrive twice.
+        // Every seventh key is zero, and the first 4,000 keys arrive twice.
         // The zero changes sign between the two arrivals, which the making
         // of the partitions separates, and from one such key to the next.
         if (g % 7 == 0 && ((idx / kDistinct + g / 7) & 1)) fv = -0.0;
@@ -2009,7 +2034,7 @@ void PartitionedWideDecimalAndFloatKeys() {
   auto runtime = MakeTestRuntime({4, 1, 256 << 20});
   Session session(runtime, 192 << 20);
   auto make_q = [&] {
-    return session.FromTable(table).GroupBy(
+    return session.FromSource(std::make_shared<BatchesSource>(table)).GroupBy(
         {Col("kd"), Col("kf")},
         {Col("x").Sum().Alias("sx"), Col("x").VarSamp().Alias("vx"),
          Col("lbl").AnyValue().Alias("al"), CountRows().Alias("cr")});
@@ -2135,16 +2160,19 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-keys") {
       quixote::detail::PartitionedGroupingEnabled() = true;
+      quixote::detail::PartitionedGroupingActivationGroups() = kTestActivationGroups;
       PartitionedNullableKeysAcrossActivation();
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-inputs") {
       quixote::detail::PartitionedGroupingEnabled() = true;
+      quixote::detail::PartitionedGroupingActivationGroups() = kTestActivationGroups;
       PartitionedFilteredAndComputedInputs();
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-floats") {
       quixote::detail::PartitionedGroupingEnabled() = true;
+      quixote::detail::PartitionedGroupingActivationGroups() = kTestActivationGroups;
       PartitionedHotKeyCache();
       PartitionedWideDecimalAndFloatKeys();
       return 0;
