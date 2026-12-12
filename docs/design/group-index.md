@@ -5,23 +5,24 @@
 Use Acero's batched SwissTable algorithms for the next implementation. The
 fingerprint experiment below regresses common queries and is not adopted.
 `main` keeps the original linear lookup while the Acero candidate is
-qualified, with one exception that is in every build. A grouping that passes
-131,072 groups in a context becomes hash-partitioned, with the SwissTable
-lookup in each partition's table; every other grouping, and each context
-before that point, keeps the original lookup.
+qualified, with one exception that is in every build. Eligible groupings
+switch to hash partitions and SwissTable lookup once a context passes
+131,072 groups, or 16,384 with less than 64 MiB per context. Other
+groupings and the initial per-context tables keep the original lookup.
 Its [measurements](../development-progress.md#hash-partitioned-grouping-for-many-groups)
 cover whole queries on Linux x86-64 and on an Apple M5 Max. The largest groupings
 (`l_partkey, l_suppkey` and 6.0 million string keys) are two to four times
-faster on both. On the M5 Max a grouping by one integer key did not get faster with
-threads, and was up to 130% slower at 18, because every allocation took one
-mutex in the query's memory resource. With #257, which removes that lock, the
-partitioned grouping is faster there on every partitioned query except a
-skewed integer key, 17% slower at 18 threads. That loss, four slower
+faster on both. The contexts share a `BudgetResource`. Its normal allocation
+and deallocation paths use atomic counters (#257), so handing groups to
+partitions does not serialize on the resource mutex. Export still takes the
+mutex to transfer live bytes from working to held memory. With this change
+the skewed integer key was 17% slower at 18 threads on the M5 Max, compared
+with 130% slower when every allocation took the mutex. That loss, four slower
 ClickBench queries and slower string-key groupings that spill are accepted.
-The experimental
-`group_index.{h,cc}` compiles only into its standalone test, never into the
-installed core archive. Its source and tests preserve the investigation;
-the public query benchmark remains useful for the Acero port.
+
+The experimental `group_index.{h,cc}` compiles only into its standalone test.
+Its source and tests preserve the investigation. The public query benchmark
+remains useful for the Acero port.
 
 The November 16 decision supersedes the earlier choice to avoid SwissTable
 in [numeric grouping](slice4-grouping.md). Reuse the lookup algorithms while
@@ -79,7 +80,8 @@ PMR vectors replace Arrow buffers, exceptions replace Status, and memcpy-based
 loads avoid aliasing typed PMR storage through a different integer type.
 
 The portable port landed as a standalone test in PR #9. Ordinary SDK and
-wheel builds use the original linear lookup. Configure with
+wheel builds use SwissTable in hash partitions and keep the original
+linear lookup for the other grouping tables. Configure with
 `-DQUIXOTE_EXPERIMENTAL_ACERO_GROUPING=ON` to select Acero for both ingestion
 and context merging. The standalone SwissTable test runs in either build.
 See the [benchmark and qualification commands](../../benchmarks/experiments/group_index/README.md).

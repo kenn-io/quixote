@@ -49,6 +49,44 @@ Q02 is still slower at 64 threads than at 8. It makes about 1.3 million
 voluntary context switches, from many join and publication wakes that each
 wake about one context. That is the next contention case to study.
 
+### Allocation through a query's memory resource
+
+Every allocation and deallocation through a `BudgetResource` took that
+resource's mutex, and the contexts of a query share one resource. A path that
+allocates often from many contexts then waits for the lock. The experimental
+hash-partitioned grouping of #248 is such a path. On an Apple M5 Max at 18
+threads a sampling profile put about 60% of its busy thread time in mutex wait
+and wake under that resource, and a grouping by one integer key took the same
+time at 6, 12 and 18 threads.
+
+Those calls now count themselves in and out with atomics and take no lock.
+`Export()` keeps the mutex, and a call that meets an export or follows one
+takes it as before.
+
+M5 Max, TPC-H SF 10 and a 40-million-row table with 6.0 million keys, `-O2`
+builds of #248's head with that grouping on, 18 threads. A sample is the
+better of two runs after a warm-up in a fresh process, and the table gives the
+median of three. The two columns come from two runs twenty minutes apart:
+
+| Query | Before | After |
+| --- | ---: | ---: |
+| `GROUP BY o_custkey` | 141 ms | 73 ms |
+| 6.0 M integer keys, 85% of rows on one | 175 ms | 88 ms |
+| `GROUP BY o_comment` | 366 ms | 295 ms |
+| 6.0 M string keys, 85% of rows on one | 266 ms | 197 ms |
+| `GROUP BY l_partkey, l_suppkey` | 370 ms | 306 ms |
+
+In one run that alternated the two builds, the first two queries went from
+140 to 73 ms and from 164 to 81 ms, and the second from 2.5 to 1.3 s of CPU
+time.
+
+The ordinary grouping, which `main` runs, does not change. With the
+partitioned grouping off, builds with and without this change alternated over
+14 grouping queries at 6, 12 and 18 threads: the sums of the medians differ by
+0.3% to 2.5%. The largest single difference was a 57 ms query whose three
+samples with the change ran from 55 to 75 ms. Not measured on Linux or on the
+TPC-H queries.
+
 ## Scaling past 32 cores (`ecad311`)
 
 At SF 100 the 22 TPC-H queries took as long on 64 cores as on 32, and kept
@@ -367,15 +405,17 @@ all: the skewed key takes 165, 173 and 175 ms at 6, 12 and 18 threads, against
 faster at 6 threads to 17% slower at 18. `GROUP BY o_comment` goes from 16%
 faster to 6% slower.
 
-The cause is a lock outside this change. Every allocation and deallocation
-through a query's memory resource took one mutex, and the partitioned grouping
-allocates often from every context: the rows that the cache of repeated keys
-gives up, the encoded groups of each handover step, and the group state of
-each merged partial. A sampling profile of the skewed integer key at 18
-threads put about 60% of the busy thread time in mutex wait and wake under
-that resource. #257 takes the lock out of those calls. With it, on the same
-machine, builds with the option off and on alternated over three rounds,
-median sample, off and then on, in milliseconds:
+Those builds took the query's memory resource mutex on every allocation
+and deallocation. Each context allocates for evicted cache entries, encoded
+groups during handover and the group state of each merged partial. At 18
+threads, a sampling profile of the skewed integer key put about 60% of busy
+thread time in mutex wait and wake under that resource.
+
+The default implementation includes the
+[allocator change](#allocation-through-a-querys-memory-resource) from #257.
+With that change, builds with the option off and on alternated on the same
+machine over three rounds. The table gives median times in milliseconds,
+off and then on.
 
 | Query | 6 threads | 12 threads | 18 threads |
 | --- | ---: | ---: | ---: |
@@ -397,19 +437,28 @@ same as the build with #257 and the option off, so the ordinary grouping does
 not change. The queries with a spill directory and the 22 TPC-H queries were
 not run on that machine.
 
-Limitations: these losses come with the gains above and are accepted.
-Without #257 the groupings by one integer key are up to 130% slower on the M5
-Max at 18 threads, so that change belongs with this one. With it the skewed
-integer key is still up to 17% slower there, and 11% to 16% slower on Linux
-at half the memory. Four ClickBench queries are slower, as listed above, and a
-grouping with string keys that has to spill either way is 13% to 24% slower.
-The Linux measurements are from a busy host and were not repeated with #257.
-The
-context switches are not attributed to call sites. A context takes a
-partition back for the rest of the query, also when the rows that filled it
-were a short run. None of this applies to a nested key, to a grouping with a
-distinct prefix or a filter on its sums, or once the grouping spills: it then
-writes the partitions to disk and continues as before.
+At 18 threads on the M5 Max, the skewed integer key was 130% slower with
+the old allocator and 17% slower with the new one. The Linux timings above
+used the old allocator on a busy host. There the skewed integer key was
+11% to 16% slower at half the memory. Four ClickBench queries were slower
+and a string-key grouping that spilled in both builds was 13% to 24% slower.
+The context switches in those runs were not attributed to call sites.
+
+A separate Linux x86-64 check compared `b53a89c` with the same code plus
+`2f00c2a`. Eight threads counted two million rows by integer key under a
+256 MiB query limit. One key held 85% of the rows and the other 300,000
+keys appeared once each. Both builds partitioned and returned every count
+correctly. In three alternating pairs, collection recorded 1,700–2,062
+voluntary context switches before and 460–480 after. Separate `perf`
+traces, one per build, recorded 537 switches waiting on the resource mutex
+in `do_allocate` and 274 in `do_deallocate` before, and zero in either
+after. These counts exclude waits inside the system allocator. This check
+did not measure elapsed time or repeat the Apple Silicon runs.
+
+A context keeps a partition it takes back for the rest of the query, even
+when a short run of rows filled the queue. Groupings with a nested key,
+a distinct prefix or a filter on their sums do not use partitioning. A
+grouping that spills writes the partitions to disk and continues as before.
 
 ### Parallel join builds and unordered scans
 
