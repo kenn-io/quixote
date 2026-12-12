@@ -148,10 +148,14 @@ class BudgetResource : public std::pmr::memory_resource {
   std::shared_ptr<BudgetState> state_;
   std::shared_ptr<std::pmr::memory_resource> upstream_;
   MetadataCharge metadata_;
+  // Contexts allocate and free through one resource at the same time, so those calls take no
+  // lock. Each counts itself in, then reads closing_. Export() sets closing_, then reads the
+  // counts. One of the two always sees the other. A call that meets an Export() takes mutex_.
   std::mutex mutex_;
-  uint64_t live_bytes_ = 0;
-  std::size_t allocating_ = 0;
-  bool exported_ = false;
+  std::atomic<uint64_t> live_bytes_{0};
+  std::atomic<uint32_t> allocating_{0}, releasing_{0};
+  std::atomic<bool> closing_{false};
+  bool exported_ = false;  // under mutex_
 };
 
 // allocate_shared keeps a copy of this allocator until its control block is freed.

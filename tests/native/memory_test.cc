@@ -196,6 +196,66 @@ void CloseDuringAllocation() {
   CHECK(ledger->stats().metadata_logical_bytes == 0);
 }
 
+// The contexts of a query allocate and free through one resource at the same time. Every
+// byte is counted once: what the threads still hold is the live count, and the export moves it.
+void ContextsShareOneResource() {
+  constexpr int kThreads = 8, kRounds = 4000;
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 1 << 20);
+  BudgetResource resource(budget);
+  uint64_t kept_bytes = 0;
+  {
+    std::vector<std::pmr::vector<int64_t>> kept;
+    for (int t = 0; t < kThreads; ++t) kept.emplace_back(&resource);
+    std::barrier start(kThreads);
+    std::vector<std::jthread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+      threads.emplace_back([&, t] {
+        start.arrive_and_wait();
+        for (int r = 0; r < kRounds; ++r) {
+          std::pmr::vector<int64_t> scratch(&resource);
+          scratch.resize(1 + (r + t) % 16, r);
+        }
+        kept[t].resize(t + 1, t);
+      });
+    }
+    threads.clear();
+    for (const auto& values : kept) kept_bytes += values.capacity() * sizeof(int64_t);
+    CHECK(ledger->stats().working_live_bytes == kept_bytes);
+    resource.Export();
+    CHECK(ledger->stats().working_live_bytes == 0 && ledger->stats().held_bytes == kept_bytes);
+  }
+  CHECK(ledger->stats().held_bytes == 0);
+}
+
+// A result is exported while other threads free blocks of its resource. A block freed before
+// the export leaves the working count and one freed after it leaves the held count. A block
+// counted in both, or in neither, leaves one of the two counts wrong at the end.
+void ExportWhileOtherThreadsFree() {
+  constexpr int kThreads = 4, kBlocks = 64, kBytes = 64;
+  for (int round = 0; round < 200; ++round) {
+    auto ledger = std::make_shared<MemoryLedger>();
+    auto budget = std::make_shared<QueryBudget>(ledger, kThreads * kBlocks * kBytes);
+    BudgetResource resource(budget);
+    std::array<std::array<void*, kBlocks>, kThreads> blocks;
+    for (auto& mine : blocks)
+      for (auto& block : mine) block = resource.allocate(kBytes, alignof(int64_t));
+    std::barrier start(kThreads + 1);
+    std::vector<std::jthread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+      threads.emplace_back([&, t] {
+        start.arrive_and_wait();
+        for (void* block : blocks[t]) resource.deallocate(block, kBytes, alignof(int64_t));
+      });
+    }
+    start.arrive_and_wait();
+    resource.Export();
+    threads.clear();
+    const auto stats = ledger->stats();
+    CHECK(stats.working_live_bytes == 0 && stats.held_bytes == 0);
+  }
+}
+
 void VectorFailureAndRollback() {
   auto ledger = std::make_shared<MemoryLedger>();
   auto upstream = std::make_shared<FailingResource>();
@@ -641,6 +701,8 @@ int main() {
     TableInputLeaseOwnsOriginalBuffers();
     IndependentAllocationsWhileLedgerIsBusy();
     ConcurrentWorkingCeilings();
+    ContextsShareOneResource();
+    ExportWhileOtherThreadsFree();
     ClaimsThatFitSucceedBesideClaimsThatDoNot();
     CloseDuringAllocation();
     return 0;

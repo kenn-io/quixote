@@ -49,6 +49,44 @@ Q02 is still slower at 64 threads than at 8. It makes about 1.3 million
 voluntary context switches, from many join and publication wakes that each
 wake about one context. That is the next contention case to study.
 
+### Allocation through a query's memory resource
+
+Every allocation and deallocation through a `BudgetResource` took that
+resource's mutex, and the contexts of a query share one resource. A path that
+allocates often from many contexts then waits for the lock. The experimental
+hash-partitioned grouping of #248 is such a path. On an Apple M5 Max at 18
+threads a sampling profile put about 60% of its busy thread time in mutex wait
+and wake under that resource, and a grouping by one integer key took the same
+time at 6, 12 and 18 threads.
+
+Those calls now count themselves in and out with atomics and take no lock.
+`Export()` keeps the mutex, and a call that meets an export or follows one
+takes it as before.
+
+M5 Max, TPC-H SF 10 and a 40-million-row table with 6.0 million keys, `-O2`
+builds of #248's head with that grouping on, 18 threads. A sample is the
+better of two runs after a warm-up in a fresh process, and the table gives the
+median of three. The two columns come from two runs twenty minutes apart:
+
+| Query | Before | After |
+| --- | ---: | ---: |
+| `GROUP BY o_custkey` | 141 ms | 73 ms |
+| 6.0 M integer keys, 85% of rows on one | 175 ms | 88 ms |
+| `GROUP BY o_comment` | 366 ms | 295 ms |
+| 6.0 M string keys, 85% of rows on one | 266 ms | 197 ms |
+| `GROUP BY l_partkey, l_suppkey` | 370 ms | 306 ms |
+
+In one run that alternated the two builds, the first two queries went from
+140 to 73 ms and from 164 to 81 ms, and the second from 2.5 to 1.3 s of CPU
+time.
+
+The ordinary grouping, which `main` runs, does not change. With the
+partitioned grouping off, builds with and without this change alternated over
+14 grouping queries at 6, 12 and 18 threads: the sums of the medians differ by
+0.3% to 2.5%. The largest single difference was a 57 ms query whose three
+samples with the change ran from 55 to 75 ms. Not measured on Linux or on the
+TPC-H queries.
+
 ## Scaling past 32 cores (`ecad311`)
 
 At SF 100 the 22 TPC-H queries took as long on 64 cores as on 32, and kept

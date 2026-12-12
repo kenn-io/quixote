@@ -363,23 +363,25 @@ BudgetResource::BudgetResource(const std::shared_ptr<QueryBudget>& budget,
 
 void* BudgetResource::do_allocate(std::size_t bytes, std::size_t alignment) {
   CheckAlignment(alignment);
-  {
+  for (;;) {
+    allocating_.fetch_add(1, std::memory_order_seq_cst);
+    if (!closing_.load(std::memory_order_seq_cst)) break;
+    allocating_.fetch_sub(1, std::memory_order_seq_cst);
+    // Wait for the Export() to end. It may have failed, and then this call tries again.
     std::lock_guard lock(mutex_);
     if (exported_) throw EngineError(ErrorCode::Invalid, "cannot allocate through an exported resource");
-    state_->Reserve(bytes);
-    live_bytes_ += bytes;
-    ++allocating_;
   }
+  struct Leave {
+    std::atomic<uint32_t>& count;
+    ~Leave() { count.fetch_sub(1, std::memory_order_seq_cst); }
+  } leave{allocating_};
+  state_->Reserve(bytes);
+  live_bytes_.fetch_add(bytes, std::memory_order_relaxed);
   try {
-    void* ptr = upstream_->allocate(bytes, alignment);
-    std::lock_guard lock(mutex_);
-    --allocating_;
-    return ptr;
+    return upstream_->allocate(bytes, alignment);
   } catch (...) {
-    std::lock_guard lock(mutex_);
     state_->ReleaseWorking(bytes);
-    live_bytes_ -= bytes;
-    --allocating_;
+    live_bytes_.fetch_sub(bytes, std::memory_order_relaxed);
     throw;
   }
 }
@@ -387,6 +389,14 @@ void* BudgetResource::do_allocate(std::size_t bytes, std::size_t alignment) {
 void BudgetResource::do_deallocate(void* ptr, std::size_t bytes, std::size_t alignment) {
   upstream_->deallocate(ptr, bytes, alignment);
   if (state_->ledger->IsForkedChild()) return;
+  releasing_.fetch_add(1, std::memory_order_seq_cst);
+  if (!closing_.load(std::memory_order_seq_cst)) {
+    state_->ReleaseWorking(bytes);
+    live_bytes_.fetch_sub(bytes, std::memory_order_relaxed);
+    releasing_.fetch_sub(1, std::memory_order_seq_cst);
+    return;
+  }
+  releasing_.fetch_sub(1, std::memory_order_seq_cst);
   bool notify;
   {
     std::lock_guard lock(mutex_);
@@ -394,7 +404,7 @@ void BudgetResource::do_deallocate(void* ptr, std::size_t bytes, std::size_t ali
       std::lock_guard ledger_lock(state_->ledger->mutex);
       state_->ledger->counters.held_bytes -= bytes;
     } else state_->ReleaseWorking(bytes);
-    live_bytes_ -= bytes;
+    live_bytes_.fetch_sub(bytes, std::memory_order_relaxed);
     notify = exported_;
   }
   if (notify) state_->ledger->NotifyRelease();
@@ -407,9 +417,15 @@ bool BudgetResource::do_is_equal(const std::pmr::memory_resource& other) const n
 void BudgetResource::Export() {
   std::lock_guard lock(mutex_);
   if (exported_) return;
-  if (allocating_ != 0) throw EngineError(ErrorCode::Invalid, "resource allocation is in progress");
+  closing_.store(true, std::memory_order_seq_cst);
+  if (allocating_.load(std::memory_order_seq_cst) != 0) {
+    closing_.store(false, std::memory_order_seq_cst);
+    throw EngineError(ErrorCode::Invalid, "resource allocation is in progress");
+  }
+  // A deallocation that began before closing_ was set finishes its count first.
+  while (releasing_.load(std::memory_order_seq_cst) != 0) std::this_thread::yield();
   std::lock_guard ledger_lock(state_->ledger->mutex);
-  ExportLocked(*state_, live_bytes_);
+  ExportLocked(*state_, live_bytes_.load(std::memory_order_relaxed));
   exported_ = true;
 }
 
