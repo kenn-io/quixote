@@ -1468,20 +1468,24 @@ Still open at 64 cores:
   split by hash into 16 to 128 partitions: contexts stage rows in chunks of
   64 to 256, queue full chunks on the partition under its mutex, and the
   context that finds a partition free inserts what is queued. No row is
-  handled under a lock. At the end each partition is reduced and freed in
-  turn: its tuples are counted, and their values are added as a plain sum
-  or average would add them. With keys the result by group is merged into
-  the group states before their merge. Under a spill directory the sets are
-  written out by hash and read back a partition at a time. The kernels skip
-  a distinct aggregate while rows arrive. After that the pipeline holds it
-  as its plain reduction, so merging, spilled partials and output are the
-  code every sum, average and count uses. Distinct aggregates of one operand
+  handled under a lock. At end of input a context keeps its partition
+  while it merges, reduces and folds the results into its group state.
+  Each step handles at most 8,192 tuples or groups before the scheduler
+  can run another query or act on cancellation. A single context reduces
+  its own set in place. With spilling enabled, replay keeps the input file
+  until the per-group totals fit. If they exceed the budget, replay drops
+  the unfinished totals and splits the file before emitting any partials.
+  The kernels skip distinct aggregates while rows arrive. After that,
+  merging, spilled partials and output use the same code as ordinary
+  sums, averages and counts. Distinct aggregates of one operand
   with nothing beside them keep the plan that deduplicates and then reduces.
   Binding no longer builds a second plan, and `RunWithLessMemory`, the
-  mark-distinct stage and its kernel are removed. SF 10 Parquet on a shared
-  128-CPU host, 16 threads under a CPU quota, `1e8a4a4` against this change,
-  three alternating rounds of best-of-3 in a fresh runtime, load averages of
-  7 to 20 over the runs; DuckDB 2.0.1 once on the same threads:
+  mark-distinct stage and its kernel are removed. The following timings
+  predate the bounded finalization steps and spill retry. The SF 10
+  Parquet runs compared `1e8a4a4` with native distinct aggregates on a
+  shared 128-CPU host at 16 threads under a CPU quota. Each of three
+  alternating rounds took the best of three in a fresh runtime. Load
+  averages ranged from 7 to 20. DuckDB 2.0.1 ran once on the same threads.
 
   | Query | Before | After | Peak before | Peak after | DuckDB |
   | --- | ---: | ---: | ---: | ---: | ---: |
@@ -1510,7 +1514,19 @@ Still open at 64 cores:
   37–44 ms, a lone `count(DISTINCT l_suppkey)` 55–56 ms both ways,
   `sum(o_totalprice)` by `o_custkey` 263–275 ms and 261–288 ms. The smallest
   Parquet sink query needs 8,171 bytes of working memory where it needed
-  8,191. Limitations:
+  8,191.
+
+  On Linux x86-64, one context streamed 16,384 and 64,000 unique
+  groups at 512 KiB with `COUNT`, `SUM` and `AVG` of the same distinct
+  integer beside `count(*)`. Both queries previously exhausted the budget.
+  Collecting a distinct sum and row count over 100,000 integers on one
+  worker recorded two voluntary context switches before and one after.
+  Separate futex traces including startup and shutdown found eight waits
+  in the thread pool and two joins in both runs. `Collection::WaitFor`
+  waited twice before and three times after. One observation per build
+  cannot establish a performance change.
+
+  Limitations:
     - A distinct operand that is a dense integer costs more CPU than before
       at the same time: the sixth row's 1.7–1.9 s became 2.9–3.1 s.
       Grouping twice gave such a key the array path; the tuple sets have

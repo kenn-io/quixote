@@ -341,7 +341,7 @@ struct GroupSpill {
   // A replayed set's reductions by group, and the groups of it that are being written out
   // as partials. A group's partial has a slot for every aggregate of the plan, so the
   // groups are taken `distinct_summary_step` at a time: that many fit the budget.
-  std::optional<GroupDistinctSummary> distinct_summary;
+  DistinctReducer distinct_reducer;
   size_t distinct_summary_next = 0, distinct_summary_step = 0;
   std::optional<GroupContext> distinct_summary_group;
   size_t distinct_summary_pos = 0;
@@ -1948,44 +1948,28 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 
   InvokeResult DistinctFinalizeStep(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
     auto distinct = distinct_;
+    auto& claim = distinct->FinalClaim(index);
     if (!distinct->AllEofWorkersFlushed()) {
-      const size_t w = distinct->ClaimEofWorker();
-      if (w == SIZE_MAX) return InvokeResult::Waiting;
+      if (claim == SIZE_MAX && (claim = distinct->ClaimEofWorker()) == SIZE_MAX) return InvokeResult::Waiting;
       ProfileScope phase(output_->op, "Distinct.Build", ProfilePhase::Build);
       lock.unlock();
-      distinct->FinishWorkerFlush(w);
+      if (!distinct->FinishWorkerFlush(claim)) return InvokeResult::Ready;
+      claim = SIZE_MAX;
       if (distinct->MarkWorkerFlushedEof()) {
-        lock.lock();
         distinct->PrepareFinalTasks();
-        lock.unlock();
         query.Wake();
       }
       return InvokeResult::Ready;
     }
-    if (!distinct->AllFinalTasksDone()) {
-      const size_t t = distinct->ClaimFinalTask();
-      if (t == SIZE_MAX) return InvokeResult::Waiting;
-      ProfileScope phase(output_->op, "Distinct.Drain", ProfilePhase::Probe);
-      lock.unlock();
-      // With no keys the task adds to this context's scalar state, which no
-      // other context reads before the merge at the end.
-      auto& local = locals_[index];
-      if (groups_.empty()) SizeScalarState(local);
-      distinct->RunFinalTask(t, local.accumulators, local.decimals);
-      if (distinct->MarkFinalTaskDone()) {
-        lock.lock();
-        if (groups_.empty() || distinct->num_summaries() == 0) distinct_.reset();
-        lock.unlock();
-        query.Wake();
-      }
-      return InvokeResult::Ready;
-    }
-    const size_t s = distinct->ClaimSummaryTask();
-    if (s == SIZE_MAX) return InvokeResult::Waiting;
+    if (claim == SIZE_MAX && (claim = distinct->ClaimFinalTask()) == SIZE_MAX) return InvokeResult::Waiting;
     ProfileScope phase(output_->op, "Distinct.Drain", ProfilePhase::Probe);
     lock.unlock();
-    distinct->FoldSummaryInto(s, *groups_[index].state);
-    if (distinct->MarkSummaryDone()) {
+    auto& local = locals_[index];
+    if (groups_.empty()) SizeScalarState(local);
+    auto* target = groups_.empty() ? nullptr : &*groups_[index].state;
+    if (!distinct->RunFinalStep(index, target, local.accumulators, local.decimals)) return InvokeResult::Ready;
+    claim = SIZE_MAX;
+    if (distinct->MarkFinalTaskDone()) {
       lock.lock();
       distinct_.reset();
       lock.unlock();
@@ -2771,82 +2755,87 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       spill.phase = Phase::DistinctConsume;
       ProfileScope read(output_->op, "GroupBy.Spill");
       query.StartIO(0, [&spill, d, budget = budget_] {
-        auto& file = spill.distinct_runs[d].back().file;
+        // Keep the file through reduction. A set can fit even when the
+        // running totals of its groups need another split.
+        const auto& file = spill.distinct_runs[d].back().file;
         spill.distinct_frame = spill.reader.Next(*file, spill.frame_schema, budget);
-        if (!spill.distinct_frame) file.reset();
       });
       return InvokeResult::Ready;
     }
 
     if (spill.phase == Phase::DistinctConsume) {
       const size_t d = spill.distinct_replay_op;
-      const unsigned level = spill.distinct_runs[d].back().level;
-      if (spill.distinct_frame) {
-        auto frame = std::move(*spill.distinct_frame);
-        spill.distinct_frame.reset();
-        if (spill.splitting) {
+      auto& runs = spill.distinct_runs[d];
+      const unsigned level = runs.back().level;
+      auto frame = std::exchange(spill.distinct_frame, std::nullopt);
+      if (spill.splitting) {
+        if (frame) {
           ProfileScope split_frame(output_->op, "GroupBy.Spill");
-          spill.Write(query, budget_, spill.distinct_files[d], frame, level, resource_.get());
+          spill.Write(query, budget_, spill.distinct_files[d], *frame, level, resource_.get());
         } else {
-          bool split = false;
-          const bool can_split = spill.distinct_table->size() || frame.num_rows() > 1;
-          try {
-            ProfileScope merge(output_->op, "Distinct.Drain", ProfilePhase::Probe);
-            spill.distinct_table->MergeKeyFrame(frame);
-            if (output_->op) merge.rows = frame.num_rows();
-            split = DistinctMemoryPressure() && spill.distinct_table->size() > 1;
-          } catch (const EngineError& error) {
-            if (error.code() != ErrorCode::ResourceLimit || !can_split || level >= 16) throw;
-            split = true;
-          }
-          if (split) {
-            if (level >= 16)
-              throw EngineError(ErrorCode::ResourceLimit, "distinct partition exceeds working memory");
-            spill.distinct_table.reset();
-            spill.reader = SpillReader{};
-            spill.splitting = true;
-          }
+          spill.reader = SpillReader{};
+          runs.pop_back();
+          GroupSpill::PushTo(spill.distinct_files[d], runs, level + 1);
+          spill.splitting = false;
         }
         spill.phase = Phase::DistinctRead;
-      } else {
-        spill.reader = SpillReader{};
-        spill.distinct_runs[d].pop_back();
-        if (spill.splitting) {
-          GroupSpill::PushTo(spill.distinct_files[d], spill.distinct_runs[d], level + 1);
-          spill.splitting = false;
-          spill.phase = Phase::DistinctRead;
-        } else if (groups_.empty()) {
-          if (spill.distinct_table) {
-            SizeScalarState(locals_[0]);
-            AddDistinctValues(*spill.distinct_table, distinct_plan_->operands[d].reductions,
-                              locals_[0].accumulators, locals_[0].decimals);
-            spill.distinct_table.reset();
-          }
-          spill.phase = Phase::DistinctRead;
-        } else if (spill.distinct_table && !spill.distinct_table->empty()) {
-          spill.distinct_table->DropLookup();
-          spill.distinct_summary.emplace(SummarizeDistinctTable(&spill.memory, *spill.distinct_table,
-                                                                distinct_plan_->operands[d].reductions));
-          spill.distinct_table.reset();
-          spill.distinct_summary_next = 0;
-          {
-            // Storage that grows holds its old and its new copy for a moment, so a step
-            // may take an eighth of what is free.
-            const auto& state = *budget_->state();
-            std::lock_guard guard(state.ledger->mutex);
-            spill.distinct_summary_step =
-                std::clamp<uint64_t>((state.limit - state.used) / 8 / GroupRowBytes(), 1, 16384);
-          }
-          spill.phase = Phase::DistinctEmit;
+        return InvokeResult::Ready;
+      }
+
+      auto& table = *spill.distinct_table;
+      auto& reducer = spill.distinct_reducer;
+      const bool can_split = frame ? !table.empty() || frame->num_rows() > 1
+                                   : !groups_.empty() && table.size() > 1;
+      bool split = false;
+      try {
+        ProfileScope drain(output_->op, "Distinct.Drain", ProfilePhase::Probe);
+        if (frame) {
+          table.MergeKeyFrame(*frame);
+          drain.rows = frame->num_rows();
+          split = table.size() > 1 && DistinctMemoryPressure();
         } else {
-          spill.distinct_table.reset();
-          spill.phase = Phase::DistinctRead;
+          // Stay in DistinctConsume at EOF until all tuples have contributed.
+          // No partial may reach the group files while we can still retry.
+          auto& local = locals_[0];
+          if (groups_.empty()) SizeScalarState(local);
+          const bool done = reducer.Step(&spill.memory, table, distinct_plan_->operands[d].reductions,
+                                         local.accumulators, local.decimals, DistinctReducer::kStepRows);
+          split = reducer.summary && reducer.summary->size() > 1 && DistinctMemoryPressure();
+          if (!split && !done) return InvokeResult::Ready;
+        }
+      } catch (const EngineError& error) {
+        if (error.code() != ErrorCode::ResourceLimit || !can_split || level >= 16) throw;
+        split = true;
+      }
+
+      spill.phase = Phase::DistinctRead;
+      if (split) {
+        if (level >= 16)
+          throw EngineError(ErrorCode::ResourceLimit, "distinct partition exceeds working memory");
+        spill.distinct_table.reset();
+        reducer.summary.reset();
+        reducer.next = 0;
+        spill.reader = SpillReader{};
+        spill.splitting = true;
+      } else if (!frame) {
+        spill.reader = SpillReader{};
+        runs.pop_back();
+        spill.distinct_table.reset();
+        if (reducer.summary) {
+          spill.distinct_summary_next = 0;
+          // Storage that grows holds its old and new copies for a moment.
+          const auto& state = *budget_->state();
+          std::lock_guard guard(state.ledger->mutex);
+          spill.distinct_summary_step =
+              std::clamp<uint64_t>((state.limit - state.used) / 8 / GroupRowBytes(), 1, DistinctReducer::kStepRows);
+          spill.phase = Phase::DistinctEmit;
         }
       }
       return InvokeResult::Ready;
     }
 
     if (spill.phase == Phase::DistinctEmit) {
+      auto& summary = spill.distinct_reducer.summary;
       if (spill.distinct_summary_group) {
         auto& sg = *spill.distinct_summary_group->state;
         if (spill.distinct_summary_pos < sg.SpillExtent()) {
@@ -2858,16 +2847,16 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         spill.distinct_summary_group.reset();
         spill.distinct_summary_pos = 0;
       }
-      if (spill.distinct_summary_next < spill.distinct_summary->size()) {
+      if (spill.distinct_summary_next < summary->size()) {
         const size_t end = spill.distinct_summary_next + spill.distinct_summary_step;
         spill.distinct_summary_group.emplace();
         spill.distinct_summary_group->Init(&spill.memory, *plan_);
-        spill.distinct_summary_group->state->AddDistinct(*spill.distinct_summary, spill.distinct_summary_next, end);
+        spill.distinct_summary_group->state->AddDistinct(*summary, spill.distinct_summary_next, end);
         spill.distinct_summary_group->state->DropLookup();
         spill.distinct_summary_next = end;
         return InvokeResult::Ready;
       }
-      spill.distinct_summary.reset();
+      summary.reset();
       spill.phase = Phase::DistinctRead;
       return InvokeResult::Ready;
     }

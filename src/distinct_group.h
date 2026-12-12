@@ -63,8 +63,7 @@ class DistinctTable {
                    std::span<const uint8_t> valid,
                    std::span<const uint32_t> hashes);
 
-  // Merges all tuples from another DistinctTable of the same schema into this one.
-  void MergeFrom(const DistinctTable& other);
+  void MergeFrom(const DistinctTable& other, size_t begin, size_t count);
 
   // Encodes deduplicated tuples [offset, ...) into a key-only binary spill frame
   // compatible with GroupState::PartitionPartials. Advances offset.
@@ -129,12 +128,6 @@ struct DistinctOperand {
 };
 std::vector<DistinctOperand> DistinctOperands(const BoundPlan& plan, const BoundPlan& storage);
 
-// Adds every tuple of `table` to the scalar state of a plan with no keys:
-// `accumulators` and `decimals` have one entry for each of the plan's
-// aggregates, and each reduction adds to the entry of its slot.
-void AddDistinctValues(const DistinctTable& table, std::span<const DistinctReduction> reductions,
-                       std::span<Accumulator> accumulators, std::span<DecimalSum> decimals);
-
 // The reductions of one operand's distinct values by group, taken from a
 // finalized DistinctTable so the table can be freed before the groups are
 // added to the GroupStates.
@@ -149,20 +142,28 @@ struct GroupDistinctSummary {
   std::pmr::vector<Accumulator> accumulators;
   std::pmr::vector<DecimalSum> decimals;
   StringPool strings;
+  std::optional<SwissTable> lookup;
 
   GroupDistinctSummary(std::pmr::memory_resource* r, std::span<const DistinctReduction> reductions, size_t kcount)
       : key_count(kcount), reductions(reductions), keys(r), valid(r), counts(r), accumulators(r), decimals(r),
-        strings(r, r) {}
+        strings(r, r), lookup(std::in_place, r) {}
 
   size_t size() const noexcept { return counts.size(); }
   bool empty() const noexcept { return counts.empty(); }
 };
 
-// Summarizes a finalized DistinctTable (with group_key_count >= 1) into one
-// entry per distinct group key k.
-GroupDistinctSummary SummarizeDistinctTable(std::pmr::memory_resource* resource,
-                                            const DistinctTable& table,
-                                            std::span<const DistinctReduction> reductions);
+// A single owner reduces one deduplicated set, in memory or on replay.
+// Scalar reductions go straight to the owner's slots. With keys the summary
+// stays private until the last tuple, so a spill can retry the whole set.
+struct DistinctReducer {
+  static constexpr size_t kStepRows = 8192;
+  size_t next = 0;
+  std::optional<GroupDistinctSummary> summary;
+
+  bool Step(std::pmr::memory_resource* resource, DistinctTable& table,
+            std::span<const DistinctReduction> reductions,
+            std::span<Accumulator> accumulators, std::span<DecimalSum> decimals, size_t max_rows);
+};
 
 // Native parallel COUNT(DISTINCT) execution state inside a single GroupBy/Reduce
 // Pipeline stage. Supports 1..D distinct operands alongside any regular aggregates
@@ -215,7 +216,7 @@ class DistinctState {
     const size_t w = next_eof_worker_.fetch_add(1, std::memory_order_relaxed);
     return w < workers_.size() ? w : SIZE_MAX;
   }
-  void FinishWorkerFlush(size_t worker);
+  bool FinishWorkerFlush(size_t worker);
   bool MarkWorkerFlushedEof() {
     return eof_workers_flushed_.fetch_add(1, std::memory_order_acq_rel) + 1 == workers_.size();
   }
@@ -233,32 +234,15 @@ class DistinctState {
     const size_t t = next_final_task_.fetch_add(1, std::memory_order_relaxed);
     return t < TotalFinalTasks() ? t : SIZE_MAX;
   }
-  // Runs one finalization task (partition drain or local merge) and frees its
-  // DistinctTable. With keys it leaves a summary for FoldSummaryInto. With none
-  // it adds the table's reductions to `accumulators` and `decimals`, the
-  // caller's scalar state, which has one entry for each of the plan's aggregates.
-  void RunFinalTask(size_t task_id, std::span<Accumulator> accumulators, std::span<DecimalSum> decimals);
+  // The execution context keeps its claim across scheduler turns. A task
+  // finishes only after its last group has been added to that context.
+  size_t& FinalClaim(size_t context) { return workers_[context].claim; }
+  bool RunFinalStep(size_t context, GroupState* groups,
+                    std::span<Accumulator> accumulators, std::span<DecimalSum> decimals,
+                    size_t max_rows = DistinctReducer::kStepRows);
   bool MarkFinalTaskDone() {
     return final_tasks_done_.fetch_add(1, std::memory_order_acq_rel) + 1 == TotalFinalTasks();
   }
-  bool AllFinalTasksDone() const {
-    return final_tasks_prepared_.load(std::memory_order_acquire) &&
-           final_tasks_done_.load(std::memory_order_acquire) == TotalFinalTasks();
-  }
-
-  // Phase 3 (only when K >= 1): fold summaries into per-context GroupStates.
-  size_t ClaimSummaryTask() {
-    const size_t s = next_summary_task_.fetch_add(1, std::memory_order_relaxed);
-    return s < summaries_.size() ? s : SIZE_MAX;
-  }
-  void FoldSummaryInto(size_t summary_id, GroupState& target);
-  bool MarkSummaryDone() {
-    return summaries_done_.fetch_add(1, std::memory_order_acq_rel) + 1 == summaries_.size();
-  }
-  bool AllSummariesDone() const {
-    return summaries_done_.load(std::memory_order_acquire) == summaries_.size();
-  }
-  size_t num_summaries() const noexcept { return summaries_.size(); }
 
   // Spill-flush helpers (called by context 0 with no active input workers).
   // Encodes up to max_rows/max_bytes from operand d into a key-only spill frame,
@@ -356,6 +340,13 @@ class DistinctState {
         : staging(r), seen_filter(r) {}
   };
 
+  struct FinalCursor {
+    enum class Phase { Merge, Reduce, Fold };
+    Phase phase = Phase::Merge;
+    size_t source = 0, offset = 0;
+    DistinctReducer reducer;
+  };
+
   struct alignas(64) WorkerState {
     std::pmr::deque<WorkerOperandState> ops;
     // Shared per-tile key evaluation buffers (evaluated once across all D operands).
@@ -377,7 +368,9 @@ class DistinctState {
     std::pmr::vector<uint8_t> local_vbuf;
     std::pmr::vector<uint32_t> local_hbuf;
     std::pmr::vector<std::byte> row_scratch;
-    bool eof_flushed = false;
+    size_t eof_operand = 0, eof_row = 0;
+    size_t claim = SIZE_MAX;
+    FinalCursor cursor;
 
     explicit WorkerState(std::pmr::memory_resource* r)
         : ops(r), tile_keys(r), tile_key_valid(r), tile_key_hash(r), tile_wide_keys(r),
@@ -393,15 +386,15 @@ class DistinctState {
   };
 
   void TryActivatePartitioned(size_t d);
-  void FlushWorkerLocalToPartitions(size_t worker, size_t d);
+  bool FlushWorkerLocalToPartitions(size_t worker, size_t d, bool at_eof = false);
   void FlushChunkToPartition(size_t d, WorkerOperandState& wo, size_t p, bool allow_drain);
   void DrainPartitionTry(size_t d, size_t p);
-  void DrainPartitionLoop(size_t d, size_t p, bool recycle);
+  void DrainPartitionLoop(size_t d, size_t p);
+  bool MergeFinalStep(const FinalTask& task, FinalCursor& cursor, size_t max_rows);
   void IngestStagedChunk(size_t d, size_t p, const StagedChunk& chunk,
                          std::pmr::vector<int64_t>& kbuf,
                          std::pmr::vector<uint8_t>& vbuf,
                          std::pmr::vector<uint32_t>& hbuf);
-  void EmitSummary(GroupDistinctSummary&& summary);
 
   std::pmr::memory_resource* table_resource_;
   std::shared_ptr<QueryBudget> budget_;
@@ -421,11 +414,6 @@ class DistinctState {
   std::pmr::vector<FinalTask> final_tasks_;
   std::atomic<size_t> next_final_task_{0};
   std::atomic<size_t> final_tasks_done_{0};
-
-  std::mutex summaries_mu_;
-  std::pmr::vector<std::optional<GroupDistinctSummary>> summaries_;
-  std::atomic<size_t> next_summary_task_{0};
-  std::atomic<size_t> summaries_done_{0};
 };
 
 }  // namespace quixote::detail

@@ -234,13 +234,12 @@ uint64_t DistinctTable::TupleHash64(size_t row) const noexcept {
   return MixDistinctHash64(h);
 }
 
-void DistinctTable::MergeFrom(const DistinctTable& other) {
-  const size_t total = other.size();
-  if (!total) return;
+void DistinctTable::MergeFrom(const DistinctTable& other, size_t begin, size_t count) {
+  const size_t total = begin + count;
   std::pmr::vector<int64_t> kbuf(resource_);
   std::pmr::vector<uint8_t> vbuf(resource_);
   std::pmr::vector<uint32_t> hbuf(resource_);
-  for (size_t begin = 0; begin < total; begin += SwissTable::kMiniBatchLength) {
+  for (; begin < total; begin += SwissTable::kMiniBatchLength) {
     const size_t n = std::min<size_t>(SwissTable::kMiniBatchLength, total - begin);
     kbuf.resize(n * width_);
     vbuf.resize(n * width_);
@@ -456,10 +455,10 @@ void AddDistinctValuesTo(const DistinctTable& table, std::span<const DistinctRed
     }
   }
 }
-}  // namespace
 
 void AddDistinctValues(const DistinctTable& table, std::span<const DistinctReduction> reductions,
-                       std::span<Accumulator> accumulators, std::span<DecimalSum> decimals) {
+                       std::span<Accumulator> accumulators, std::span<DecimalSum> decimals,
+                       size_t begin, size_t count) {
   struct Scalar {
     std::span<const DistinctReduction> reductions;
     std::span<Accumulator> accumulators;
@@ -468,17 +467,14 @@ void AddDistinctValues(const DistinctTable& table, std::span<const DistinctReduc
     DecimalSum& decimal(size_t, size_t j) const { return decimals[reductions[j].slot]; }
   };
   for (const auto& reduction : reductions)
-    if (reduction.reduction->op == Op::Count) accumulators[reduction.slot].count += table.size();
-  AddDistinctValuesTo(table, reductions, 0, table.size(), Scalar{reductions, accumulators, decimals});
+    if (reduction.reduction->op == Op::Count) accumulators[reduction.slot].count += count;
+  AddDistinctValuesTo(table, reductions, begin, count, Scalar{reductions, accumulators, decimals});
 }
 
-// --- SummarizeDistinctTable ---
-
-GroupDistinctSummary SummarizeDistinctTable(std::pmr::memory_resource* resource,
-                                            const DistinctTable& table,
-                                            std::span<const DistinctReduction> reductions) {
+void SummarizeDistinctTable(std::pmr::memory_resource* resource, const DistinctTable& table,
+                            GroupDistinctSummary& out, size_t begin, size_t count) {
   const size_t K = table.group_key_count();
-  GroupDistinctSummary out(resource, reductions, K);
+  const auto reductions = out.reductions;
   const size_t stride = reductions.size();
   const bool sums = std::ranges::any_of(reductions, [](const auto& r) { return r.reduction->op != Op::Count; });
   const bool wide = std::ranges::any_of(reductions, [](const auto& r) { return WideAggregate(*r.reduction); });
@@ -489,15 +485,13 @@ GroupDistinctSummary SummarizeDistinctTable(std::pmr::memory_resource* resource,
     Accumulator& accumulator(size_t i, size_t j) const { return summary.accumulators[ids[i] * stride + j]; }
     DecimalSum& decimal(size_t i, size_t j) const { return summary.decimals[ids[i] * stride + j]; }
   };
-  const size_t total = table.size();
-  if (!total || !K) return out;
-
+  const size_t total = begin + count;
   const size_t width = table.width();
   const auto types = table.tuple_types();
   const auto src_keys = table.keys();
   const auto src_valid = table.valid();
 
-  SwissTable swiss(resource);
+  auto& swiss = *out.lookup;
   swiss_util::TempVectorStack temp(resource, 8 * SwissTable::kMiniBatchLength);
 
   struct Input {
@@ -571,12 +565,7 @@ GroupDistinctSummary SummarizeDistinctTable(std::pmr::memory_resource* resource,
   std::array<uint16_t, SwissTable::kMiniBatchLength> missing;
   std::array<uint32_t, SwissTable::kMiniBatchLength> ids;
 
-  // Map source string IDs lazily if any group key is interned so out.strings is self-contained.
-  std::pmr::vector<int64_t> remap_ids(resource);
-  const bool any_interned_key = std::ranges::any_of(types.first(K), InternedGroupKey);
-  if (any_interned_key) remap_ids.assign(table.strings().size(), -1);
-
-  for (size_t begin = 0; begin < total; begin += SwissTable::kMiniBatchLength) {
+  for (; begin < total; begin += SwissTable::kMiniBatchLength) {
     const size_t cnt = std::min<size_t>(SwissTable::kMiniBatchLength, total - begin);
     kbuf.resize(cnt * K);
     vbuf.resize(cnt * K);
@@ -593,14 +582,10 @@ GroupDistinctSummary SummarizeDistinctTable(std::pmr::memory_resource* resource,
           kbuf[dbase + c] = 0;
         } else if (InternedGroupKey(types[c])) {
           const int64_t sid = src_keys[sbase + c];
-          int64_t nid = remap_ids[static_cast<size_t>(sid)];
-          const auto sv = table.GetText(sid);
-          lane = HashText(sv);
-          if (nid < 0) {
-            nid = out.strings.Intern(sv, lane);
-            remap_ids[static_cast<size_t>(sid)] = nid;
-          }
-          kbuf[dbase + c] = nid;
+          // Reuse the pool's hash without initializing a remap for every
+          // string in the set, including strings that are only operands.
+          lane = table.strings().HashOf(sid);
+          kbuf[dbase + c] = out.strings.Intern(table.GetText(sid), lane);
         } else {
           const int64_t v = src_keys[sbase + c];
           kbuf[dbase + c] = v;
@@ -633,8 +618,26 @@ GroupDistinctSummary SummarizeDistinctTable(std::pmr::memory_resource* resource,
       AddDistinctValuesTo(table, reductions, begin, cnt, ByGroup{out, ids.data(), stride});
     }
   }
-  swiss.cleanup();
-  return out;
+}
+}  // namespace
+
+bool DistinctReducer::Step(std::pmr::memory_resource* resource, DistinctTable& table,
+                           std::span<const DistinctReduction> reductions,
+                           std::span<Accumulator> accumulators, std::span<DecimalSum> decimals, size_t max_rows) {
+  if (!next) table.DropLookup();
+  const size_t count = std::min(max_rows, table.size() - next);
+  if (!count) return true;
+  if (table.group_key_count()) {
+    if (!summary) summary.emplace(resource, reductions, table.group_key_count());
+    SummarizeDistinctTable(resource, table, *summary, next, count);
+  } else {
+    AddDistinctValues(table, reductions, accumulators, decimals, next, count);
+  }
+  next += count;
+  if (next < table.size()) return false;
+  if (summary) summary->lookup.reset();
+  next = 0;
+  return true;
 }
 
 // --- DistinctState ---
@@ -657,8 +660,7 @@ DistinctState::DistinctState(std::pmr::memory_resource* table_resource,
       key_count_(plan.keys.size()),
       operands_(table_resource),
       workers_(table_resource),
-      final_tasks_(table_resource),
-      summaries_(table_resource) {
+      final_tasks_(table_resource) {
   key_kinds_.reserve(key_count_);
   bool all_fixed_keys = true;
   for (const auto& k : plan_.keys) {
@@ -798,7 +800,7 @@ void DistinctState::FlushChunkToPartition(size_t d, WorkerOperandState& wo, size
   }
 }
 
-void DistinctState::FlushWorkerLocalToPartitions(size_t worker, size_t d) {
+bool DistinctState::FlushWorkerLocalToPartitions(size_t worker, size_t d, bool at_eof) {
   auto& ws = workers_[worker];
   auto& wo = ws.ops[d];
   auto& op = operands_[d];
@@ -806,22 +808,22 @@ void DistinctState::FlushWorkerLocalToPartitions(size_t worker, size_t d) {
     wo.staging.reserve(op.num_partitions);
     for (size_t p = 0; p < op.num_partitions; ++p) wo.staging.emplace_back(table_resource_);
   }
-  if (wo.local_flushed) return;
-  wo.local_flushed = true;
+  if (wo.local_flushed) return true;
   if (!wo.local || wo.local->empty()) {
     wo.local.reset();
-    return;
+    wo.local_flushed = true;
+    return true;
   }
 
   const auto& tbl = *wo.local;
-  const size_t n = tbl.size();
+  const size_t n = at_eof ? std::min(tbl.size(), ws.eof_row + DistinctReducer::kStepRows) : tbl.size();
   const size_t width = tbl.width();
   const size_t stride = op.layout.row_stride;
   const auto src_keys = tbl.keys();
   const auto src_valid = tbl.valid();
   ws.row_scratch.resize(stride);
 
-  for (size_t r = 0; r < n; ++r) {
+  for (size_t r = ws.eof_row; r < n; ++r) {
     const uint64_t h64 = tbl.TupleHash64(r);
     const uint32_t h32 = static_cast<uint32_t>(h64);
     const size_t p = static_cast<size_t>(h64 >> op.part_shift);
@@ -835,7 +837,7 @@ void DistinctState::FlushWorkerLocalToPartitions(size_t worker, size_t d) {
       }
       if (st.count > 0 && (st.text.size() + row_text >= kChunkTextBytes ||
                            st.text.size() > UINT32_MAX - row_text)) {
-        FlushChunkToPartition(d, wo, p, true);
+        FlushChunkToPartition(d, wo, p, !at_eof);
       }
     }
     if (st.rows.empty()) st.rows.resize(op.chunk_rows * stride);
@@ -863,10 +865,17 @@ void DistinctState::FlushWorkerLocalToPartitions(size_t worker, size_t d) {
       }
     }
     if (++st.count == op.chunk_rows || (op.layout.has_text && st.text.size() >= kChunkTextBytes)) {
-      FlushChunkToPartition(d, wo, p, true);
+      FlushChunkToPartition(d, wo, p, !at_eof);
     }
   }
+  if (n < tbl.size()) {
+    ws.eof_row = n;
+    return false;
+  }
+  ws.eof_row = 0;
   wo.local.reset();
+  wo.local_flushed = true;
+  return true;
 }
 
 void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
@@ -1461,7 +1470,7 @@ void DistinctState::IngestStagedChunk(size_t d, size_t p, const StagedChunk& chu
   tbl.InsertBatch(kbuf, vbuf, hbuf);
 }
 
-void DistinctState::DrainPartitionLoop(size_t d, size_t p, bool recycle) {
+void DistinctState::DrainPartitionLoop(size_t d, size_t p) {
   auto& op = operands_[d];
   auto& part = op.partitions[p];
   auto& kbuf = part.drain_kbuf;
@@ -1487,7 +1496,7 @@ void DistinctState::DrainPartitionLoop(size_t d, size_t p, bool recycle) {
       ch.queued_bytes = 0;
       ch.text.clear();
     }
-    if (recycle && !chunks.empty()) {
+    if (!chunks.empty()) {
       std::lock_guard lock(part.mu);
       for (auto& ch : chunks) {
         if (part.free_chunks.size() < op.max_recycled_chunks && ch.text.capacity() <= kChunkTextBytes * 2) {
@@ -1506,26 +1515,22 @@ void DistinctState::DrainPartitionTry(size_t d, size_t p) {
     std::atomic<bool>& flag;
     ~Guard() { flag.store(false, std::memory_order_release); }
   } guard{part.draining};
-  DrainPartitionLoop(d, p, true);
+  DrainPartitionLoop(d, p);
 }
 
-void DistinctState::FinishWorkerFlush(size_t worker) {
+bool DistinctState::FinishWorkerFlush(size_t worker) {
   auto& w = workers_[worker];
-  if (w.eof_flushed) return;
-  w.eof_flushed = true;
-  for (size_t d = 0; d < operands_.size(); ++d) {
+  if (w.eof_operand < operands_.size()) {
+    const size_t d = w.eof_operand;
     auto& op = operands_[d];
     auto& wo = w.ops[d];
     if (op.partitioned.load(std::memory_order_acquire)) {
-      if (!wo.local_flushed) FlushWorkerLocalToPartitions(worker, d);
-      for (size_t p = 0; p < wo.staging.size(); ++p) {
-        FlushChunkToPartition(d, wo, p, false);
-        std::pmr::vector<std::byte>(table_resource_).swap(wo.staging[p].rows);
-        std::pmr::vector<char>(table_resource_).swap(wo.staging[p].text);
-      }
+      if (!wo.local_flushed && !FlushWorkerLocalToPartitions(worker, d, true)) return false;
+      for (size_t p = 0; p < wo.staging.size(); ++p) FlushChunkToPartition(d, wo, p, false);
       std::pmr::vector<StagedChunk>(table_resource_).swap(wo.staging);
     }
     std::pmr::vector<SeenSlot>(table_resource_).swap(wo.seen_filter);
+    if (++w.eof_operand < operands_.size()) return false;
   }
   std::pmr::vector<int64_t>(table_resource_).swap(w.tile_keys);
   std::pmr::vector<uint8_t>(table_resource_).swap(w.tile_key_valid);
@@ -1544,6 +1549,7 @@ void DistinctState::FinishWorkerFlush(size_t worker) {
   std::pmr::vector<uint8_t>(table_resource_).swap(w.local_vbuf);
   std::pmr::vector<uint32_t>(table_resource_).swap(w.local_hbuf);
   std::pmr::vector<std::byte>(table_resource_).swap(w.row_scratch);
+  return true;
 }
 
 void DistinctState::PrepareFinalTasks() {
@@ -1561,73 +1567,85 @@ void DistinctState::PrepareFinalTasks() {
   final_tasks_prepared_.store(true, std::memory_order_release);
 }
 
-void DistinctState::EmitSummary(GroupDistinctSummary&& summary) {
-  if (summary.empty()) return;
-  std::lock_guard lock(summaries_mu_);
-  summaries_.emplace_back(std::move(summary));
-}
-
-void DistinctState::RunFinalTask(size_t task_id, std::span<Accumulator> accumulators,
-                                 std::span<DecimalSum> decimals) {
-  const auto task = final_tasks_[task_id];
+bool DistinctState::MergeFinalStep(const FinalTask& task, FinalCursor& cursor, size_t max_rows) {
   auto& op = operands_[task.operand];
   if (task.partitioned) {
-    const size_t p = task.partition;
-    DrainPartitionLoop(task.operand, p, false);
-    auto& part = op.partitions[p];
+    // All producers have finished. Only the claimant reads this queue.
+    auto& part = op.partitions[task.partition];
+    size_t rows = 0;
+    while (cursor.source < part.queue.size()) {
+      auto& chunk = part.queue[cursor.source];
+      if (rows && rows + chunk.count > max_rows) return false;
+      IngestStagedChunk(task.operand, task.partition, chunk, part.drain_kbuf, part.drain_vbuf, part.drain_hbuf);
+      rows += chunk.count;
+      chunk = StagedChunk(table_resource_);
+      ++cursor.source;
+    }
+    std::pmr::vector<StagedChunk>(table_resource_).swap(part.queue);
     std::pmr::vector<StagedChunk>(table_resource_).swap(part.free_chunks);
     std::pmr::vector<int64_t>(table_resource_).swap(part.drain_kbuf);
     std::pmr::vector<uint8_t>(table_resource_).swap(part.drain_vbuf);
     std::pmr::vector<uint32_t>(table_resource_).swap(part.drain_hbuf);
     std::pmr::vector<StagedChunk>(table_resource_).swap(part.drain_chunks);
-    if (part.table) {
-      part.table->DropLookup();
-      if (key_count_ == 0) {
-        AddDistinctValues(*part.table, op.layout.reductions, accumulators, decimals);
-      } else {
-        auto summary = SummarizeDistinctTable(table_resource_, *part.table, op.layout.reductions);
-        part.table.reset();
-        EmitSummary(std::move(summary));
-        return;
-      }
-      part.table.reset();
-    }
-  } else {
-    // Merge tiny Tier 1 local tables across all workers into one DistinctTable.
-    std::optional<DistinctTable> merged;
-    for (size_t w = 0; w < contexts_; ++w) {
-      auto& local = workers_[w].ops[task.operand].local;
-      if (!local || local->empty()) {
-        local.reset();
-        continue;
-      }
-      if (!merged) {
-        merged.emplace(table_resource_, op.layout.tuple_types, key_count_);
-        merged->MergeFrom(*local);
-      } else {
-        merged->MergeFrom(*local);
-      }
-      local.reset();
-    }
-    if (merged) {
-      merged->DropLookup();
-      if (key_count_ == 0) {
-        AddDistinctValues(*merged, op.layout.reductions, accumulators, decimals);
-      } else {
-        auto summary = SummarizeDistinctTable(table_resource_, *merged, op.layout.reductions);
-        merged.reset();
-        EmitSummary(std::move(summary));
-      }
-    }
+    return true;
   }
+
+  // Worker zero already has a deduplicated set. A single context never
+  // needs to copy it, however large it gets.
+  auto& table = workers_[0].ops[task.operand].local;
+  if (!cursor.source) cursor.source = 1;
+  while (cursor.source < contexts_) {
+    auto& local = workers_[cursor.source].ops[task.operand].local;
+    if (local && !local->empty()) {
+      if (!table) table.emplace(table_resource_, op.layout.tuple_types, key_count_);
+      const auto n = std::min(max_rows, local->size() - cursor.offset);
+      table->MergeFrom(*local, cursor.offset, n);
+      cursor.offset += n;
+      max_rows -= n;
+      if (cursor.offset < local->size()) return false;
+    }
+    local.reset();
+    cursor.offset = 0;
+    ++cursor.source;
+    if (!max_rows) break;
+  }
+  return cursor.source == contexts_;
 }
 
-void DistinctState::FoldSummaryInto(size_t summary_id, GroupState& target) {
-  auto& opt = summaries_[summary_id];
-  if (!opt) return;
-  const auto& s = *opt;
-  target.AddDistinct(s);
-  opt.reset();
+bool DistinctState::RunFinalStep(size_t context, GroupState* groups,
+                                 std::span<Accumulator> accumulators, std::span<DecimalSum> decimals,
+                                 size_t max_rows) {
+  using Phase = FinalCursor::Phase;
+  auto& cursor = workers_[context].cursor;
+  const auto& task = final_tasks_[workers_[context].claim];
+  auto& op = operands_[task.operand];
+  auto& table = task.partitioned ? op.partitions[task.partition].table : workers_[0].ops[task.operand].local;
+  if (cursor.phase == Phase::Merge) {
+    if (!MergeFinalStep(task, cursor, max_rows)) return false;
+    cursor.source = 0;
+    if (!table) return true;
+    cursor.phase = Phase::Reduce;
+    if (contexts_ > 1) return false;
+  }
+  auto& reducer = cursor.reducer;
+  if (cursor.phase == Phase::Reduce) {
+    if (!reducer.Step(table_resource_, *table, op.layout.reductions, accumulators, decimals, max_rows))
+      return false;
+    table.reset();
+    if (reducer.summary) {
+      cursor.phase = Phase::Fold;
+      return false;
+    }
+  } else {
+    const size_t end = cursor.offset + max_rows;
+    groups->AddDistinct(*reducer.summary, cursor.offset, end);
+    cursor.offset = end;
+    if (end < reducer.summary->size()) return false;
+    reducer.summary.reset();
+    cursor.offset = 0;
+  }
+  cursor.phase = Phase::Merge;
+  return true;
 }
 
 std::optional<Batch> DistinctState::PopSpillKeyFrame(size_t d, const Schema& frame_schema,
@@ -1724,7 +1742,6 @@ void DistinctState::ResetAfterSpill() {
   }
   for (size_t w = 0; w < contexts_; ++w) {
     auto& ws = workers_[w];
-    ws.eof_flushed = false;
     for (auto& wo : ws.ops) {
       wo.local.reset();
       wo.staging.clear();
