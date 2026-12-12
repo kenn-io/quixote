@@ -838,6 +838,28 @@ Still open at 64 cores:
       ms of filter CPU. Ordering conditions by cost is not done.
     - Measured on Linux x86-64 only, on a host too busy to resolve
       differences under about 5%.
+- **Parquet scans search strings before copying them.** A literal substring
+  filter on PLAIN pages keeps the byte offset of each surviving value until
+  the scan needs its contents. For a single literal without nulls the scan
+  searches up to 64 values at once and rejects matches in length fields or
+  across rows. Dictionary entries use the same literal search as expressions.
+  Patterns with `_` still use the general `LIKE` matcher.
+
+  On the 100-partition ClickBench input, Q20–Q23 together took 1.87 s
+  against 2.27 s at `606ad17d` (17.9% faster). CPU time fell from 33.1 s
+  to 26.7 s. All four queries improved, by 12% to 25%. These are sums
+  of per-query medians from four alternating pairs of two runs per side
+  on 16 pinned cores (Linux x86-64, Threadripper PRO 5995WX, `-O2`).
+  All 43 queries matched DuckDB on 99,997,497 rows. The full suite took
+  34.56 s against 35.02 s in two quiet pairs, one in each order. Q32
+  took 0.35 s longer. Two other pairs exceeded the 0.5-CPU background
+  limit and were excluded.
+
+  All 22 TPC-H SF10 queries passed in four quiet pairs, taking 2.474 s
+  against 2.480 s. Q13 took 172 ms against 155 ms despite lower CPU use.
+  A separate quiet pair with five timed runs after warmup went the other
+  way (154 ms against 198 ms). Q13 latency remains uncertain. Apple
+  Silicon and larger scale factors are unmeasured.
 - **Dictionary strings of one width are expanded by ID:** the Parquet
   reader copied each dictionary-encoded string through its general path:
   two dictionary offsets read per row, a start position kept per row in
