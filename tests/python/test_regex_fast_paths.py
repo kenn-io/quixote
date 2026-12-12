@@ -54,6 +54,29 @@ def test_url_host_extraction_matches_duckdb_including_utf8_and_newlines():
     _check_against_duckdb(values, pattern, r"[\1]")
 
 
+@pytest.mark.parametrize(
+    "pattern, values",
+    [
+        # A preferred optional prefix may match only partly, or consume the
+        # entire field and leave no character for the required capture.
+        (
+            r"^id:(?:pre-)?([^;]+);(.*)$",
+            ["id:pre-abc;x", "id:pre-;y", "id:pr;z", "id:é🙂;α", "id:ñ;x\ny"],
+        ),
+        # Greedy repetitions sometimes have to give back a whole code point.
+        (r"^x(.*)é(.*)$", ["xé", "xéé", "x中é😀", "xéa\n", "xno delimiter"]),
+        # The first alternative wins on success, even for a partial match.
+        (r"^x(a|ab)([^;]*)", ["xab;", "xaa", "xa💚;\n", "xa", "x"]),
+        # The preferred branch can skip a capture after a row that set it.
+        (r"^x(?:a(b))?([^,]*),", ["xab,", "xb,", "x,", "xé,\x00", "xa"]),
+        # A lazy repeat of an empty match must terminate even if 'b' fails.
+        (r"^x(?:a?)*?b(.)(.*)$", ["x", "xa", "xabca", "xb🙂", "xaabx"]),
+    ],
+)
+def test_anchored_capture_priority_and_fallback(pattern, values):
+    _check_against_duckdb([None, "", *values], pattern, r"<\1>[\2]")
+
+
 def test_anchored_vs_multiline_and_self_loop_boundaries_match_duckdb():
     values = [
         None,

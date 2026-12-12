@@ -98,6 +98,19 @@ struct SymbolSet {
   bool matches_ascii(unsigned char c) const noexcept {
     return (ascii[c >> 6] >> (c & 63)) & 1;
   }
+  bool Consume(std::string_view text, size_t& pos) const {
+    if (pos == text.size()) return false;
+    const auto byte = static_cast<unsigned char>(text[pos]);
+    if (byte < 128) {
+      if (!matches_ascii(byte)) return false;
+      ++pos;
+    } else {
+      const auto [c, width] = Decode(text, pos);
+      if (!Contains(ranges, c)) return false;
+      pos += width;
+    }
+    return true;
+  }
 };
 SymbolSet MakeSymbolSet(Ranges ranges) {
   SymbolSet set;
@@ -425,6 +438,51 @@ std::string_view Capture(std::string_view text, const std::array<size_t,20>& slo
   auto lo = slots[2*group], hi = slots[2*group+1];
   return lo == missing || hi == missing ? std::string_view{} : text.substr(lo, hi-lo);
 }
+
+// Try the highest-priority path after an anchored literal prefix. At a split
+// we may skip the first branch only if its first symbol cannot match. If a
+// later instruction fails, let the ordered NFA reconsider all alternatives.
+bool MatchPreferred(const RegexProgram& program, std::string_view text,
+                    std::array<size_t, 20>& slots) {
+  size_t pos = program.anchored_prefix.size();
+  int pc = program.prefix_pc;
+  std::fill_n(slots.data(), program.num_slots, missing);
+  slots[0] = 0;
+  for (;;) {
+    const auto inst = program.code[pc];
+    switch (inst.code) {
+      case Code::Accept:
+        slots[1] = pos;
+        return true;
+      case Code::Save:
+        slots[inst.arg] = pos;
+        break;
+      case Code::Begin:
+      case Code::End:
+        if (!AtAnchor(inst, text, pos)) return false;
+        break;
+      case Code::Consume:
+        if (!program.symbols[inst.arg].Consume(text, pos)) return false;
+        break;
+      case Code::Split: {
+        const auto take = program.code[inst.out];
+        // The compiler emits continuations first. Require every edge that
+        // consumes nothing to move to a lower pc so nullable loops terminate.
+        if (take.code != Code::Consume || inst.arg >= pc) return false;
+        const auto& symbol = program.symbols[take.arg];
+        if (take.out == pc) {
+          // Keep the captures in place across the entire repetition.
+          while (symbol.Consume(text, pos)) {}
+          pc = inst.arg;
+        } else {
+          pc = symbol.Consume(text, pos) ? take.out : inst.arg;
+        }
+        continue;
+      }
+    }
+    pc = inst.out;
+  }
+}
 constexpr size_t stride = 128;
 }
 
@@ -532,6 +590,11 @@ bool RegexMatcher::Find(std::string_view text, size_t pos, bool existence_only) 
   if (program_.anchored_begin && !program_.anchored_prefix.empty()) {
     // Only jump past the literal prefix when no Save precedes Begin(0).
     if (program_.code[program_.start].code == Code::Begin) {
+      // Existence checks can stop at any match, even before a greedy run ends.
+      if (!existence_only && MatchPreferred(program_, text, match_)) {
+        scanned_ = match_[1];
+        return true;
+      }
       if (nslots) initial_slots[0] = 0;
       pos = program_.anchored_prefix.size();
       Add(current_, program_.prefix_pc, initial_slots, text, pos, nslots);

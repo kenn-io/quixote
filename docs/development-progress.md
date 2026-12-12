@@ -1242,6 +1242,31 @@ Still open at 64 cores:
     - String columns are copied as before: about 2.4 s for two of them over
       15M rows.
     - Measured on Linux x86-64 only.
+- **Anchored regular expressions can keep captures in place.** ClickBench Q28
+  uses `regexp_replace` to extract the host from a referrer. After an anchored
+  literal prefix, extraction and replacement try the highest-priority path
+  through the compiled pattern. A successful run avoids copying captures for
+  every alternative at each character. If the path fails, the ordered matcher
+  retries from the prefix, so ambiguous patterns can scan the same text twice.
+
+  Against `e37d73d8` on Linux x86-64 (Threadripper PRO 5995WX, `-O2`), all 43
+  ClickBench queries matched DuckDB on 100 partitions (99,997,497 rows).
+  In two alternating pairs on 16 pinned cores, the sum of query medians
+  fell 6.0%, from 50.03 s to 47.04 s. Q28 went from 5.15 s to 2.47 s.
+  Q35 was 85 ms slower overall, losing time in one of the two pairs. In
+  four more pairs on its own the difference was 2.5 ms (0.2% slower).
+  Four pairs on eight cores cut Q28 from 9.93 s to 4.66 s and its CPU time
+  from 76.7 s to 35.2 s.
+
+  All 22 TPC-H SF 10 queries passed in four pairs at each core count. The
+  sum of query medians went from 7.48 s to 7.40 s on four cores and from
+  2.42 s to 2.41 s on 16. Neither crossed a smoke regression threshold.
+  At 16 cores Q13 went from 136 to 173 ms. Repeating Q13 alone with five
+  timed runs per side gave 171.8 and 172.5 ms across four quiet pairs.
+  Two further pairs exceeded the background limit and were excluded.
+  An earlier four-core run with competing work was 7% slower and flagged Q9.
+  The effect did not recur below the 0.5-CPU background limit. Apple Silicon
+  remains unmeasured.
 - **Functions that build a string no longer allocate one for every row:**
   `upper(c_comment)` over 1.5M customers took about 400 ms on one thread,
   630 ms on four and about 1,000 ms on sixteen, and its CPU time rose from
