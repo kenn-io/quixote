@@ -331,17 +331,48 @@ Under a 16 GiB limit, over three rounds, CPU time and peak memory were:
 | 6.0 M integer keys, 85% of rows on one | 1.42–1.49 s | 1.28–1.32 s | 0.9 GiB | 0.5 GiB |
 
 The four queries that never make partitions used the same CPU time and memory
-before and after. Wall time was not measured there: other users' virtual
-machines held five to six of the ten cores and the load average ran from 9 to
-49, so the two builds' times differed more by the order they ran in than by
-the build. The queries with a spill directory and the 22 TPC-H queries were
-not run on that machine.
+before and after. Wall time could not be measured on that machine: other
+users' virtual machines held five to six of its ten cores.
 
-Limitations: the option is off in ordinary builds until whole-query wall
-times are measured on Apple Silicon, which the
-[group lookup](design/group-index.md) decision requires before the
-SwissTable replaces the original lookup. The Linux measurements are from a
-busy host. The
+Wall times on Apple Silicon are from an Apple M5 Max (18 cores, 128 GB), with
+`-O2` builds of `7465e02` that differ only in the option, the same data and a
+16 GiB limit. The partition tests passed five repeated runs there. A sample is
+the better of two runs after a warm-up, in a fresh process. The two builds
+alternated over three rounds and the table gives the median sample, off and
+then on, in milliseconds. The three samples of a build were within 17% of each
+other. Other processes used less than one core at the median and at most four.
+
+| Query | 6 threads | 12 threads | 18 threads | Peak at 12, GiB |
+| --- | ---: | ---: | ---: | ---: |
+| `GROUP BY l_partkey, l_suppkey` | 1,707 → 590 | 1,272 → 419 | 1,058 → 370 | 6.0 → 0.8 |
+| 6.0 M string keys, even | 1,528 → 727 | 966 → 477 | 662 → 390 | 4.5 → 1.4 |
+| `count(DISTINCT o_custkey), avg` by `o_orderpriority` | 633 → 276 | 436 → 233 | 328 → 217 | 2.7 → 0.8 |
+| `GROUP BY o_comment` | 755 → 637 | 487 → 449 | 344 → 366 | 4.5 → 2.5 |
+| 6.0 M string keys, 85% of rows on one | 470 → 355 | 327 → 298 | 261 → 266 | 1.9 → 1.6 |
+| `GROUP BY o_custkey` | 155 → 111 | 123 → 135 | 121 → 141 | 1.0 → 0.3 |
+| 6.0 M integer keys, 85% of rows on one | 160 → 165 | 96 → 173 | 76 → 175 | 0.8 → 0.5 |
+| `GROUP BY l_orderkey` (never partitioned) | 184 → 184 | 122 → 129 | 94 → 93 | 2.3 → 2.3 |
+
+At 12 threads only: `count(DISTINCT l_partkey), avg, sum` by `l_returnflag`
+went from 1,820 to 596 ms and from 7.9 to 1.1 GiB, the skewed string key with
+a second key from 383 to 337 ms, and `count(DISTINCT o_custkey), avg` from 138
+to 142 ms. `GROUP BY o_clerk, o_orderstatus`, `l_returnflag, l_linestatus` and
+`l_suppkey` did not change (77 and 79, 37 and 37, 139 and 136 ms).
+
+The partitioned grouping gains less from each added thread than the ordinary
+one does there. The two-key grouping stays about 65% faster at every thread
+count. The two groupings by one integer key do not get faster with threads at
+all: the skewed key takes 165, 173 and 175 ms at 6, 12 and 18 threads, against
+160, 96 and 76 ms without the option, and `GROUP BY o_custkey` goes from 28%
+faster at 6 threads to 17% slower at 18. `GROUP BY o_comment` goes from 16%
+faster to 6% slower. The cause is not investigated. The queries with a spill
+directory and the 22 TPC-H queries were not run on that machine.
+
+Limitations: the option stays off in ordinary builds. The
+[group lookup](design/group-index.md) decision keeps the original lookup
+until a replacement passes whole-query measurements on Linux and Apple
+Silicon, and on the M5 Max the groupings by one integer key are up to 130%
+slower at 18 threads. The Linux measurements are from a busy host. There the
 skewed integer key is 11% to 16% slower than before, at half the memory. The
 context switches are not attributed to call sites. A context takes a
 partition back for the rest of the query, also when the rows that filled it

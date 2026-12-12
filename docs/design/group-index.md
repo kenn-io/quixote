@@ -11,9 +11,11 @@ qualified. A second experimental option,
 lookup in each partition's table; every other grouping, and each context
 before that point, keeps the original lookup. It is off in ordinary builds.
 Its [measurements](../development-progress.md#hash-partitioned-grouping-for-many-groups)
-on Linux x86-64 are whole queries. On an Apple M4 its tests pass and its CPU
-time and memory were measured, but not its wall time: the machine was shared
-and busy. The option stays off until that is measured.
+cover whole queries on Linux x86-64 and on an Apple M5 Max. The largest groupings
+(`l_partkey, l_suppkey` and 6.0 million string keys) are two to four times
+faster on both. On the M5 Max a grouping by one integer key does not get faster with
+threads: it is even at 6 threads and up to 130% slower at 18. The option stays
+off until that is fixed.
 The experimental
 `group_index.{h,cc}` compiles only into its standalone test, never into the
 installed core archive. Its source and tests preserve the investigation;
