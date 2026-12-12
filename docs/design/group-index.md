@@ -13,9 +13,12 @@ before that point, keeps the original lookup. It is off in ordinary builds.
 Its [measurements](../development-progress.md#hash-partitioned-grouping-for-many-groups)
 cover whole queries on Linux x86-64 and on an Apple M5 Max. The largest groupings
 (`l_partkey, l_suppkey` and 6.0 million string keys) are two to four times
-faster on both. On the M5 Max a grouping by one integer key does not get faster with
-threads: it is even at 6 threads and up to 130% slower at 18. The option stays
-off until that is fixed.
+faster on both. On the M5 Max a grouping by one integer key did not get faster with
+threads, and was up to 130% slower at 18, because every allocation took one
+mutex in the query's memory resource. With #257, which removes that lock, the
+option is faster there on every partitioned query except a skewed integer
+key, 17% slower at 18 threads. The option stays off until #257 is merged and
+the remaining losses are accepted or fixed.
 The experimental
 `group_index.{h,cc}` compiles only into its standalone test, never into the
 installed core archive. Its source and tests preserve the investigation;

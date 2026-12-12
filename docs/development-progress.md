@@ -365,15 +365,45 @@ count. The two groupings by one integer key do not get faster with threads at
 all: the skewed key takes 165, 173 and 175 ms at 6, 12 and 18 threads, against
 160, 96 and 76 ms without the option, and `GROUP BY o_custkey` goes from 28%
 faster at 6 threads to 17% slower at 18. `GROUP BY o_comment` goes from 16%
-faster to 6% slower. The cause is not investigated. The queries with a spill
-directory and the 22 TPC-H queries were not run on that machine.
+faster to 6% slower.
+
+The cause is a lock outside this change. Every allocation and deallocation
+through a query's memory resource took one mutex, and the partitioned grouping
+allocates often from every context: the rows that the cache of repeated keys
+gives up, the encoded groups of each handover step, and the group state of
+each merged partial. A sampling profile of the skewed integer key at 18
+threads put about 60% of the busy thread time in mutex wait and wake under
+that resource. #257 takes the lock out of those calls. With it, on the same
+machine, builds with the option off and on alternated over three rounds,
+median sample, off and then on, in milliseconds:
+
+| Query | 6 threads | 12 threads | 18 threads |
+| --- | ---: | ---: | ---: |
+| `GROUP BY l_partkey, l_suppkey` | 1,673 → 564 | 1,224 → 365 | 969 → 306 |
+| 6.0 M string keys, even | 1,477 → 753 | 978 → 445 | 711 → 333 |
+| `count(DISTINCT o_custkey), avg` by `o_orderpriority` | 646 → 267 | 432 → 184 | 335 → 154 |
+| `GROUP BY o_comment` | 763 → 636 | 480 → 389 | 335 → 295 |
+| 6.0 M string keys, 85% of rows on one | 456 → 358 | 308 → 230 | 238 → 197 |
+| `GROUP BY o_custkey` | 155 → 105 | 118 → 78 | 108 → 73 |
+| 6.0 M integer keys, 85% of rows on one | 146 → 135 | 93 → 97 | 75 → 88 |
+| `GROUP BY l_orderkey` (never partitioned) | 184 → 178 | 108 → 112 | 80 → 84 |
+
+With #257 every partitioned query is faster with the option at every thread
+count, except the skewed integer key, which is 4% slower at 12 threads and
+17% slower at 18. At 12 and 18 threads `count(DISTINCT l_partkey), avg, sum`
+by `l_returnflag` went from 1,651 to 498 ms and from 1,408 to 417 ms. A third
+build in the same rounds, without #257 and with the option off, measured the
+same as the build with #257 and the option off, so the ordinary grouping does
+not change. The queries with a spill directory and the 22 TPC-H queries were
+not run on that machine.
 
 Limitations: the option stays off in ordinary builds. The
 [group lookup](design/group-index.md) decision keeps the original lookup
 until a replacement passes whole-query measurements on Linux and Apple
-Silicon, and on the M5 Max the groupings by one integer key are up to 130%
-slower at 18 threads. The Linux measurements are from a busy host. There the
-skewed integer key is 11% to 16% slower than before, at half the memory. The
+Silicon. Without #257 the groupings by one integer key are up to 130% slower
+on the M5 Max at 18 threads. With it the skewed integer key is still up to 17%
+slower there, and 11% to 16% slower on Linux at half the memory. The Linux
+measurements are from a busy host and were not repeated with #257. The
 context switches are not attributed to call sites. A context takes a
 partition back for the rest of the query, also when the rows that filled it
 were a short run. None of this applies to a nested key, to a grouping with a
