@@ -3258,7 +3258,7 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
   };
   auto collect = [&](const Query& q, ExecutionOptions opts) -> Table {
     check_cancelled();
-    auto running = detail::QueryAccess::StartCollect(q, opts, cancelled);
+    auto running = detail::QueryAccess::StartCollect(q, opts);
     if (cancelled && cancelled()) {
       running.Cancel();
       (void)running.Finish();

@@ -128,6 +128,8 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
   std::size_t col_cache_size = 0;
   for (std::size_t c = 0; c < plan.values.size(); ++c) {
     const auto& expr = *plan.values[c];
+    // The values of a distinct aggregate are reduced once its operand's set is complete.
+    if (IsDistinctAggregate(expr.op)) continue;
     if (expr.op == Op::CountRows) { state[c].count += rows; continue; }
     std::size_t col_idx = 0;
     Type col_type = Type::Int64;

@@ -19,7 +19,7 @@ bool RightOnly(JoinType type) {
 
 bool IsNonThrowingAggregate(const BoundExpr& expr) {
   if (expr.op == Op::CountRows) return true;
-  if (expr.op == Op::Count || expr.op == Op::Min || expr.op == Op::Max || expr.op == Op::AnyValue)
+  if (expr.op == Op::Count || expr.op == Op::CountDistinct || expr.op == Op::Min || expr.op == Op::Max || expr.op == Op::AnyValue)
     return expr.left && IsNonThrowingScanExpr(*expr.left);
   return false;
 }
@@ -28,10 +28,9 @@ bool WindowFunctionHasInput(Op op) {
   return op != Op::RowNumber && op != Op::Rank && op != Op::DenseRank && op != Op::CountRows;
 }
 
-enum class StageKind { Mark, SingleRow, Window, Sort, Limit, Aggregate, Project };
+enum class StageKind { SingleRow, Window, Sort, Limit, Aggregate, Project };
 
 StageKind Classify(const BoundPlan& stage) {
-  if (stage.distinct == BoundPlan::Distinct::Mark) return StageKind::Mark;
   if (stage.single_row) return StageKind::SingleRow;
   if (stage.window) return StageKind::Window;
   if (!stage.order.empty()) return StageKind::Sort;
@@ -41,7 +40,7 @@ StageKind Classify(const BoundPlan& stage) {
 }
 
 bool IsPositionalPassThrough(StageKind kind) {
-  return kind == StageKind::Mark || kind == StageKind::SingleRow ||
+  return kind == StageKind::SingleRow ||
          kind == StageKind::Sort || kind == StageKind::Limit;
 }
 
@@ -91,7 +90,6 @@ StageRequirement RequireForStage(const BoundPlan& stage, size_t in_width, const 
   ColMask kept = out_needed;
   ColMask in(in_width, 0);
   switch (kind) {
-    case StageKind::Mark:
     case StageKind::Sort:
       for (const auto& k : stage.order) kept[k.column] = 1;
       in = kept;

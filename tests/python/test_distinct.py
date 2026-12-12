@@ -1,4 +1,5 @@
 from decimal import Decimal
+import os
 
 import duckdb
 import pyarrow as pa
@@ -138,14 +139,17 @@ def test_count_distinct_cancel_with_live_spill(tmp_path):
 
 def test_mixed_counts_across_sorted_spill_runs(tmp_path):
     n = 120_003
-    source = pa.record_batch({"k": [i % 3 for i in range(n)], "a": [i % 1009 for i in range(n)],
-                              "b": [(i // 3) % 11 if i % 3 else None for i in range(n)]})
+    source = pa.record_batch({
+        "k": [i % 3 for i in range(n)],
+        "a": [f"distinct-spill-key-payload-{i % 40001:05d}" for i in range(n)],
+        "b": [(i // 3) % 11 if i % 3 else None for i in range(n)],
+    })
     with make_runtime(cpu_threads=2, spill_directory=tmp_path.resolve()) as runtime, qe.Session(runtime) as session:
         q = session.from_arrow(source).group_by("k").agg(qe.col("a").count_distinct().alias("a"),
                                                         qe.col("b").count_distinct().alias("b"),
                                                         qe.count_rows().alias("n"))
-        result = pa.table(q.collect(memory_limit="8 MiB")).sort_by("k")
-        assert result.to_pydict() == {"k": [0, 1, 2], "a": [1009] * 3, "b": [0, 11, 11], "n": [40001] * 3}
+        result = pa.table(q.collect(memory_limit="6 MiB")).sort_by("k")
+        assert result.to_pydict() == {"k": [0, 1, 2], "a": [40001] * 3, "b": [0, 11, 11], "n": [40001] * 3}
         assert runtime.stats()["spilled_bytes"] == 0 < runtime.stats()["total_spilled_bytes"]
         assert list(tmp_path.iterdir()) == []
 
@@ -171,11 +175,11 @@ def test_wide_decimal_keys_merge_and_spill(tmp_path):
         assert not list(tmp_path.iterdir())
 
 
-# One COUNT(DISTINCT) beside sums, counts and extremes is answered by grouping twice:
-# first by the keys and the distinct value, then by the keys. The plan used to sort the
-# whole input. Checked against DuckDB with and without keys, nulls and an empty input.
+# COUNT(DISTINCT) beside sums, counts and extremes is answered in the pass that computes
+# them, without sorting the input. Checked against DuckDB with and without keys, nulls
+# and an empty input.
 @pytest.mark.parametrize("threads", [1, 4])
-def test_one_distinct_count_beside_other_aggregates_groups_twice(threads):
+def test_distinct_counts_beside_other_aggregates(threads):
     n = 20000
     table = pa.table({
         "k": pa.array([None if i % 13 == 5 else i % 7 for i in range(n)], pa.int32()),
@@ -196,10 +200,10 @@ def test_one_distinct_count_beside_other_aggregates_groups_twice(threads):
                 sql = f"SELECT {select}{group}"
                 query = session.sql(sql)
                 plan = query.explain()
-                assert "mark distinct" not in plan and "sort" not in plan.split("reduce")[0].split("group")[0], plan
+                assert "sort" not in plan.split("reduce")[0].split("group")[0], plan
                 assert pa.table(query.collect()).to_pylist() == db.sql(sql).to_arrow_table().to_pylist(), sql
-        # The sum of each distinct value could overflow where the total does not, so a sum of
-        # decimals with over 18 digits is still made in one step.
+        # A sum of decimals with over 18 digits beside a distinct count: the partial sums
+        # here pass 38 digits in either direction and the total does not.
         big = Decimal("5" + "0" * 37)
         wide = pa.table({"k": [1, 1, 1, 1], "v": [7, 7, 8, 8],
                          "w": pa.array([big, big, -big, -big], pa.decimal128(38, 0))})
@@ -208,15 +212,16 @@ def test_one_distinct_count_beside_other_aggregates_groups_twice(threads):
                           ("SELECT k, count(DISTINCT v) AS dv, sum(w) AS t FROM wide GROUP BY k",
                            [{"k": 1, "dv": 2, "t": Decimal(0)}])):
             assert pa.table(session.sql(sql).collect()).to_pylist() == want, sql
-        # A second distinct column still takes the sorting plan, and is right.
+        # Several distinct operands in one query are counted without sorting.
         sql = "SELECT count(DISTINCT v) AS dv, count(DISTINCT x) AS dx, count(*) AS n FROM t"
         query = session.sql(sql)
-        assert "mark distinct" in query.explain()
+        plan = query.explain()
+        assert "sort" not in plan, plan
         assert pa.table(query.collect()).to_pylist() == db.sql(sql).to_arrow_table().to_pylist(), sql
 
 
 @pytest.mark.parametrize("threads", [1, 4])
-def test_an_average_beside_one_distinct_count_groups_twice(threads):
+def test_an_average_beside_one_distinct_count(threads):
     import math
     n = 20000
     top = 2**63 - 1
@@ -243,7 +248,7 @@ def test_an_average_beside_one_distinct_count_groups_twice(threads):
                 prefix = f"{keys}, " if keys else ""
                 query = session.sql(f"SELECT {prefix}count(DISTINCT v) AS dv, count(*) AS n, {averages} FROM t{where}{group}")
                 plan = query.explain()
-                assert "mark distinct" not in plan and "sort" not in plan.split("reduce")[0].split("group")[0], plan
+                assert "sort" not in plan.split("reduce")[0].split("group")[0], plan
                 got = pa.table(query.collect())
                 # The engine's own average of the same rows, with no distinct count beside it.
                 want = pa.table(session.sql(f"SELECT {prefix}count(*) AS n, {averages} FROM t{where}{group}").collect())
@@ -257,19 +262,135 @@ def test_an_average_beside_one_distinct_count_groups_twice(threads):
                             assert (a is None and b is None) or math.isclose(a, b, rel_tol=1e-12), (column, where, keys)
                     else:
                         assert got[column].to_pylist() == want[column].to_pylist(), (column, where, keys)
-        # A decimal of more than 18 digits keeps the single sum of the sorting plan.
+        # An average of decimals with over 18 digits beside a distinct count does not sort.
         wide = pa.table({"v": [7, 7, 8, 8], "w": pa.array([Decimal(10) ** 30] * 4, pa.decimal128(38, 0))})
         session.register("wide", wide)
         query = session.sql("SELECT count(DISTINCT v) AS dv, avg(w) AS a FROM wide")
-        assert "mark distinct" in query.explain()
+        plan = query.explain()
+        assert "sort" not in plan, plan
         assert pa.table(query.collect()).to_pylist() == [{"dv": 2, "a": 1e30}]
 
 
-def test_a_distinct_count_that_outgrows_its_memory_runs_again_sorted():
-    # Every row is its own (k, x) group, so grouping twice holds a group for each row. Sorting holds
-    # each row once, which is less. The groups of 200,000 rows take about 100 bytes each before any
-    # table has room to spare, which is 19 MiB, and the sorted rows take two index entries of 16
-    # bytes each. A limit of 12 MiB lies between the two on every platform.
+# A query that reads only the distinct aggregate has its other aggregates pruned, and the plan
+# is left with that one. The values still go through its set: on one integer key without
+# nulls, and for a sum of decimals that a Parquet file stores as integers, every row counted
+# before.
+def test_a_distinct_aggregate_whose_companions_the_query_does_not_read(tmp_path):
+    rows = {"k": [1, 1, 1, 2, 2], "x": [10, 10, 20, 7, 7], "v": [1, 2, 3, 4, 5],
+            "d": [Decimal("1.50"), Decimal("1.50"), Decimal("2.25"), Decimal("1.00"), Decimal("1.00")]}
+    schema = pa.schema([pa.field("k", pa.int64(), nullable=False), pa.field("x", pa.int64(), nullable=False),
+                        pa.field("v", pa.int64(), nullable=False), pa.field("d", pa.decimal128(9, 2), nullable=False)])
+    table = pa.table(rows, schema=schema)
+    queries = {
+        "count(DISTINCT x)": [2, 1],
+        "sum(DISTINCT x)": [30, 7],
+        "sum(DISTINCT d)": [Decimal("3.75"), Decimal("1.00")],
+        "avg(DISTINCT d)": [1.875, 1.0],
+        "count(DISTINCT d)": [2, 1],
+    }
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        session.register("t", table)
+        sources = ["t"]
+        if os.environ.get("QUIXOTE_TEST_PARQUET"):
+            import pyarrow.parquet as pq
+            path = tmp_path / "narrow.parquet"
+            pq.write_table(table, path, store_decimal_as_integer=True)
+            session.register("p", path)
+            sources.append("p")
+        for source in sources:
+            for aggregate, want in queries.items():
+                for companion in ("min(v)", "count(v)"):
+                    inner = f"SELECT k, {aggregate} AS a, {companion} AS m FROM {source} GROUP BY k"
+                    got = pa.table(session.sql(f"SELECT k, a FROM ({inner}) q ORDER BY k").collect())
+                    assert got["a"].to_pylist() == want, (source, aggregate, companion)
+                    # The same aggregate with its companion read.
+                    both = pa.table(session.sql(f"SELECT k, a, m FROM ({inner}) q ORDER BY k").collect())
+                    assert both["a"].to_pylist() == want, (source, aggregate, companion)
+
+
+# SUM and AVG of distinct values are reduced from the sets that the counts use. Tens of
+# thousands of distinct values split the sets across contexts on four threads, and a tight
+# limit with a spill directory writes them out and reads them back. Checked against DuckDB
+# with keys and without. The floats here are multiples of 1/8 and add up exactly in any order;
+# the test after this one checks the order of a plain float sum.
+@pytest.mark.parametrize(("threads", "limit"), [(1, None), (4, None), (2, "6 MiB")])
+def test_sums_and_averages_of_distinct_values_in_split_and_spilled_sets(tmp_path, threads, limit):
+    import math
+    n = 90_000
+    table = pa.table({
+        "k": pa.array([None if i % 11 == 3 else i % 5 for i in range(n)], pa.int32()),
+        "x": pa.array([None if i % 7 == 1 else (i * 7919) % 30_011 - 15_000 for i in range(n)], pa.int64()),
+        "u": pa.array([2**64 - 1 - (i * 31) % 20_011 for i in range(n)], pa.uint64()),
+        # Multiples of 1/8 add up exactly in any order.
+        "f": pa.array([None if i % 9 == 4 else ((i * 13) % 20_021) / 8 for i in range(n)], pa.float64()),
+        "d": pa.array([None if i % 6 == 2 else Decimal((i * 17) % 10_007 - 5_000) / 100 for i in range(n)],
+                      pa.decimal128(12, 2)),
+        "w": pa.array([Decimal(10) ** 25 + (i * 19) % 9_973 for i in range(n)], pa.decimal128(30, 0)),
+        "y": pa.array([i % 100 for i in range(n)], pa.int64()),
+    })
+    aggregates = ("count(DISTINCT x) AS cx, sum(DISTINCT x) AS sx, avg(DISTINCT x) AS ax, "
+                  "sum(DISTINCT u) AS su, avg(DISTINCT u) AS au, sum(DISTINCT f) AS sf, avg(DISTINCT f) AS af, "
+                  "sum(DISTINCT d) AS sd, avg(DISTINCT d) AS ad, sum(DISTINCT w) AS sw, avg(DISTINCT w) AS aw, "
+                  "sum(y) AS sy, sum(f) AS plain_f, count(*) AS n")
+    options = {"memory_limit": limit} if limit else {}
+    spill = {"spill_directory": tmp_path.resolve()} if limit else {}
+    with make_runtime(cpu_threads=threads, **spill) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        db.register("t", table)
+        session.register("t", table)
+        for sql in (f"SELECT {aggregates} FROM t",
+                    f"SELECT k, {aggregates} FROM t GROUP BY k ORDER BY k NULLS LAST"):
+            query = session.sql(sql)
+            assert "sort" not in query.explain().lower().split("group")[0].split("reduce")[0], sql
+            got = pa.table(query.collect(**options)).to_pylist()
+            want = db.sql(sql).to_arrow_table().to_pylist()
+            assert len(got) == len(want), sql
+            for have, expected in zip(got, want):
+                for name, value in expected.items():
+                    if name == "su":
+                        # The engine's unsigned sum wraps at 64 bits, as its plain sum does.
+                        assert have[name] == value % 2**64, (sql, name)
+                    elif isinstance(value, float):
+                        assert math.isclose(have[name], value, rel_tol=1e-12), (sql, name, have[name], value)
+                    else:
+                        assert have[name] == value, (sql, name, have[name], value)
+        if limit:
+            assert runtime.stats()["spilled_bytes"] == 0 < runtime.stats()["total_spilled_bytes"]
+            assert not list(tmp_path.iterdir())
+        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+
+
+# A plain float sum beside distinct aggregates keeps its rows in order when the sets are
+# written out in the middle of the input. One group has 1e16 in its first row and -1e16 and
+# 1 in its last two: they add up to 1 in that order, and to 0 if the rows after a flush are
+# added among themselves first. One context reads the rows in order.
+def test_a_plain_float_sum_keeps_row_order_when_distinct_sets_spill(tmp_path):
+    n = 60_000
+    plain = [0.0] * n
+    plain[0], plain[-2], plain[-1] = 1e16, -1e16, 1.0
+    table = pa.table({"k": pa.array([0] * n, pa.int64()),
+                      # Every row has its own value, so the set outgrows the limit.
+                      "x": pa.array(list(range(n)), pa.int64()),
+                      # Multiples of 1/8: the distinct sum is exact in any order.
+                      "f": pa.array([(i % 4_001) / 8 for i in range(n)], pa.float64()),
+                      "p": pa.array(plain, pa.float64())})
+    table = pa.Table.from_batches(table.to_batches(max_chunksize=4096))
+    sql = "SELECT k, count(DISTINCT x) AS cx, sum(DISTINCT f) AS sf, sum(p) AS sp FROM t GROUP BY k"
+    want = [{"k": 0, "cx": n, "sf": sum(range(4_001)) / 8, "sp": 1.0}]
+    with make_runtime(spill_directory=tmp_path.resolve()) as runtime, qe.Session(runtime) as session:
+        session.register("t", table)
+        assert pa.table(session.sql(sql).collect(max_contexts=1)).to_pylist() == want
+        assert runtime.stats()["total_spilled_bytes"] == 0
+        assert pa.table(session.sql(sql).collect(max_contexts=1, memory_limit="3 MiB")).to_pylist() == want
+        assert runtime.stats()["spilled_bytes"] == 0 < runtime.stats()["total_spilled_bytes"]
+        assert not list(tmp_path.iterdir())
+        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+
+
+def test_a_distinct_count_fits_tight_memory_in_a_single_pass():
+    # Native partitioned SwissTable distinct sets store only deduplicated (k, x) keys
+    # without duplicating aggregate accumulators across distinct values, so 200,000
+    # unique (k, x) rows fit inside 12 MiB in a single pass with no sort or retry
+    # (including on a non-replayable Arrow stream).
     n = 200_000
     table = pa.table({"k": pa.array([i % 50 for i in range(n)], pa.int64()), "x": pa.array(list(range(n)), pa.int64()),
                       "d": pa.array([Decimal(i % 3000) / 100 for i in range(n)], pa.decimal128(12, 2)),
@@ -280,7 +401,6 @@ def test_a_distinct_count_that_outgrows_its_memory_runs_again_sorted():
     ordered = lambda rows: sorted(rows, key=lambda row: str(next(iter(row.values()))))
 
     def run(query, **options):
-        # The rows in key order, and the operators of the run that produced them.
         result = query.collect(profile=True, **options)
         return ordered(pa.table(result).to_pylist()), [op["name"] for op in result.profile.to_dict()["operators"]]
 
@@ -289,36 +409,28 @@ def test_a_distinct_count_that_outgrows_its_memory_runs_again_sorted():
             roomy.register("t", table)
             roomy.register("o", other)
             want, operators = run(roomy.sql(sql))
-            assert "Sort" not in operators and operators.count("GroupBy") == 2
+            assert "Sort" not in operators and operators.count("GroupBy") == 1
             assert [row["dx"] for row in want] == [n // 50] * 50
             want_joined, operators = run(roomy.sql(joined))
             assert "Sort" not in operators
-            # One execution with less memory than the groups need gives the same rows, sorted.
             rows, operators = run(roomy.sql(sql), memory_limit="12 MiB")
-            assert rows == want and "Sort" in operators
-            # So does a join of tables, which can be read again. Its sorted rows take 12 MiB and its
-            # groups 18 MiB at the least.
+            assert rows == want and "Sort" not in operators
             rows, operators = run(roomy.sql(joined), memory_limit="15 MiB")
-            assert rows == want_joined and "Sort" in operators
+            assert rows == want_joined and "Sort" not in operators
         with qe.Session(runtime, query_memory_limit="12 MiB") as tight:
             tight.register("t", table)
             rows, operators = run(tight.sql(sql))
-            assert rows == want and "Sort" in operators
-            # A stream of results runs again too, before it has delivered anything.
+            assert rows == want and "Sort" not in operators
             with tight.sql(sql).stream() as stream:
                 assert ordered(pa.Table.from_batches([pa.record_batch(b) for b in stream]).to_pylist()) == want
-            # An Arrow stream is spent by its first reader, so it has no second run.
-            spent = tight.from_arrow(table).group_by("k").agg(
+            # Even a one-shot Arrow stream succeeds in one pass under 12 MiB.
+            one_shot = tight.from_arrow(table).group_by("k").agg(
                 qe.col("x").count_distinct().alias("dx"), qe.col("d").sum().alias("td"), qe.count_rows().alias("n"))
-            with pytest.raises(qe.ResourceLimitError):
-                spent.collect()
-        # Ten distinct values need ten groups a key, where the sorted rows would not fit. Grouping
-        # twice is still what runs.
+            assert ordered(pa.table(one_shot.collect()).to_pylist()) == want
         with qe.Session(runtime, query_memory_limit="6 MiB") as small:
             small.register("t", table)
             rows, operators = run(small.sql("SELECT k, count(DISTINCT few) AS dx, count(*) AS n FROM t GROUP BY k"))
             assert "Sort" not in operators and [row["dx"] for row in rows] == [1] * 50
-        # Where neither plan fits, the query fails as it did: the sort's index alone is 3 MiB.
         with qe.Session(runtime, query_memory_limit="2 MiB") as tiny:
             tiny.register("t", table)
             with pytest.raises(qe.ResourceLimitError):

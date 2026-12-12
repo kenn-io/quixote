@@ -47,8 +47,8 @@ struct QueryAccess {
   static std::function<void()> CancelHandle(const ResultStream&);
   static bool BelongsTo(const Session& session, const Query& query);
   static Query Make(const Session&, std::shared_ptr<Input>);
-  static Collection StartCollect(const Query&, ExecutionOptions = {}, std::function<bool()> cancelled = {});
-  static ResultStream StartStream(const Query&, ExecutionOptions = {}, std::function<bool()> cancelled = {});
+  static Collection StartCollect(const Query&, ExecutionOptions = {});
+  static ResultStream StartStream(const Query&, ExecutionOptions = {});
   static const Schema& OutputSchema(const Query&);
   static const struct QueryData& Data(const Query&);
   static SinkExecution StartSink(const Query&, SinkFactory, std::size_t preparations, ExecutionOptions = {},

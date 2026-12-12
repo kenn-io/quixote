@@ -76,6 +76,7 @@ struct GroupScratch {
 // Only the owning execution context mutates this state until final merging.
 struct Vector;
 struct SumFilter;
+struct GroupDistinctSummary;
 class GroupState {
  public:
   GroupState(std::pmr::memory_resource*, const BoundPlan& plan,
@@ -154,7 +155,9 @@ class GroupState {
   uint32_t AppendGroup(std::span<const int64_t> key, std::span<const uint8_t> valid, uint64_t hash);
 #endif
   static constexpr size_t small_groups = 16;
-  bool ReuseDecimalColumn(size_t aggregate);
+  // `accumulating` is the plan whose rows are being added. It differs from
+  // `plan` where it has distinct aggregates, which read no rows.
+  bool ReuseDecimalColumn(const BoundPlan& accumulating, size_t aggregate);
   void AddDecimals(size_t aggregate, const Vector&, std::span<const uint32_t> ids);
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   // A nonempty, index-free integer state has strictly increasing, non-null keys.
@@ -209,6 +212,9 @@ class GroupState {
                                std::span<const uint32_t> rows) const;
   static void PartitionPartials(const Batch&, unsigned level, Buckets&);
   void MergePartials(const Batch&);
+  // Adds one operand's reductions of its distinct values, by group, to the
+  // aggregates of their slots: the summary's groups from `begin` to `end`.
+  void AddDistinct(const GroupDistinctSummary&, size_t begin = 0, size_t end = SIZE_MAX);
   void MergePartialsWithSwiss(const Batch&, SwissTable&, swiss_util::TempVectorStack&);
   void MapKeysWithSwiss(SwissTable&, swiss_util::TempVectorStack&, std::span<const int64_t> keys,
                         std::span<const uint8_t> valid, std::span<const uint32_t> hashes,

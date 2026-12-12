@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "grouping.h"
+#include "distinct_group.h"
 #include "text_hash.h"
 #include "group_probe.h"
 #include "string_ops_view.h"
@@ -1110,11 +1111,11 @@ uint32_t GroupState::Append(std::span<const int64_t> key, std::span<const uint8_
 #endif
 
 // Decimal SUM and AVG keep exactly the same wide sum and non-null count.
-bool GroupState::ReuseDecimalColumn(size_t aggregate) {
-  const auto& input = *plan.values[aggregate]->left;
+bool GroupState::ReuseDecimalColumn(const BoundPlan& accumulating, size_t aggregate) {
+  const auto& input = *accumulating.values[aggregate]->left;
   if (input.op != Op::Column) return false;
   for (size_t c = 0; c < aggregate; ++c) {
-    const auto& other = *plan.values[c];
+    const auto& other = *accumulating.values[c];
     if ((other.op != Op::Sum && other.op != Op::Avg) ||
         other.left->op != Op::Column || other.left->column != input.column) continue;
     for (size_t group = 0; group < size(); ++group) {
@@ -1511,7 +1512,10 @@ std::string_view TakeText(std::string_view& record, uint8_t width) {
 
 const Schema& GroupState::SpillSchema(const BoundPlan& plan) {
   static const Schema wide{{{"partial", Type::LargeBinary(), false, {}}}, {}};
-  const auto large = [](const auto& e) { return e->type.offset_width() == 8 || e->type.is_nested(); };
+  const auto large = [](const auto& e) {
+    return e->type.offset_width() == 8 || e->type.is_nested() ||
+           (IsDistinctAggregate(e->op) && e->left->type.offset_width() == 8);
+  };
   if (std::ranges::any_of(plan.keys, large) || std::ranges::any_of(plan.values, large)) return wide;
   static const Schema schema{{{"partial", Type::Binary(), false, {}}}, {}};
   return schema;
@@ -2064,6 +2068,90 @@ void GroupState::MergePartials(const Batch& batch) {
     }
     if (!key.empty() || !record.empty()) throw EngineError(ErrorCode::IO, "invalid grouped spill record");
     MergeRow(id, partial, 0);
+  }
+}
+
+void GroupState::AddDistinct(const GroupDistinctSummary& summary, size_t begin, size_t end) {
+  const auto& keys = summary.keys;
+  const auto& valid = summary.valid;
+  const auto& counts = summary.counts;
+  const auto reductions = summary.reductions;
+  if (counts.empty()) return;
+  scratch.keys.resize(key_count_);
+  scratch.valid.resize(key_count_);
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  // Match MapFixedKeys's 32-bit hash function whenever MapFixedKeys owns this table's hashes_.
+  const bool fixed_int_hash = key_count_ <= 2 && std::ranges::all_of(plan.keys, [](const auto& key) {
+    return key->op == Op::Column &&
+           (key->type == Type::Int32 || key->type == Type::Int64 || key->type == Type::Date32);
+  });
+#endif
+  end = std::min(end, counts.size());
+  for (size_t r = begin; r < end; ++r) {
+    const size_t base = r * key_count_;
+    GroupHash hash = 0;
+    for (size_t c = 0; c < key_count_; ++c) {
+      const bool present = valid[base + c] != 0;
+      int64_t value = 0;
+      if (present) {
+        if (InternedGroupKey(plan.keys[c]->type)) {
+          const auto sv = summary.strings.Get(keys[base + c]);
+#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+          value = strings.Intern(sv);
+#else
+          value = InternKey(sv);
+#endif
+        } else {
+          value = keys[base + c];
+        }
+      }
+      scratch.keys[c] = value;
+      scratch.valid[c] = present;
+#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+      const auto part = HashNumericGroupKey(value, present);
+      hash = c ? CombineGroupHashes(hash, part) : part;
+#else
+      if (!fixed_int_hash) hash = HashGroupKey(hash, value, present);
+#endif
+    }
+#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    uint32_t id = 0;
+    Map(scratch.keys, scratch.valid, {&hash, 1}, {&id, 1});
+#else
+    if (fixed_int_hash) {
+      const uint32_t h0 = HashNumericGroupKey(scratch.keys[0], scratch.valid[0] != 0);
+      if (key_count_ == 2) {
+        const uint32_t h1 = HashNumericGroupKey(scratch.keys[1], scratch.valid[1] != 0);
+        hash = static_cast<uint32_t>(h0 ^ (h1 + 0x9e3779b9u + (h0 << 6) + (h0 >> 2)));
+      } else {
+        hash = h0;
+      }
+    }
+    const auto id = FindOrInsert(scratch.keys, scratch.valid, hash);
+#endif
+    for (size_t j = 0; j < reductions.size(); ++j) {
+      const auto& reduction = *reductions[j].reduction;
+      const size_t slot = reductions[j].slot;
+      auto& target = accumulators_[static_cast<size_t>(id) * aggregate_count_ + slot];
+      if (reduction.op == Op::Count) {
+        target.count += counts[r];
+        continue;
+      }
+      const auto& partial = summary.accumulators[r * reductions.size() + j];
+      const auto* wide = WideAggregate(reduction) ? &summary.decimals[r * reductions.size() + j] : nullptr;
+      if (ExtendedAggregate(reduction)) {
+        MergeExtended(reduction, target, wide ? &Decimal(id, slot) : nullptr, aggregate_storage, partial, wide,
+                      aggregate_storage);
+      } else if (wide) {
+        if (partial.count > UINT64_MAX - target.count)
+          throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
+        target.count += partial.count;
+        Decimal(id, slot).Merge(*wide);
+      } else {
+        target.count += partial.count;
+        target.sum += partial.sum;
+      }
+    }
   }
 }
 

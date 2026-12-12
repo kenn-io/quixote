@@ -737,7 +737,7 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, EstimateMemo&
       continue;
     }
 
-    if (stage.window || !stage.order.empty() || stage.distinct == BoundPlan::Distinct::Mark) {
+    if (stage.window || !stage.order.empty()) {
       if (stage.window) {
         stats.col_ndv.resize(stage.schema.fields.size());
       }

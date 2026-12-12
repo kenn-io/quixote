@@ -11,11 +11,13 @@
 #include "query.h"
 #include "kernels_ext.h"
 #include "grouping.h"
+#include "distinct_group.h"
 #include "radix_group.h"
 #include "text_hash.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -203,14 +205,10 @@ void DistinctPrefixStreamClosedEarly() {
   CHECK(groups > 0);
 }
 
-// A distinct count beside a sum groups twice, which holds a group for each distinct (key, value):
-// here one a row. Sorting the rows needs less. Under a limit the groups outgrow, a collected query
-// and a stream both give the result of a second run that sorts, and a larger limit never sorts.
-//
-// The groups of 200,000 rows take 84 bytes each before any table has room to spare, which is 16 MiB,
-// and the sorted rows take two index entries of 16 bytes each. A limit of 10 MiB lies between the
-// two whatever the platform's containers add.
-void DistinctCountRunsAgainSortedWhenItsGroupsOutgrowMemory() {
+// A distinct count beside a sum keeps each distinct (key, value) once: here one a row, 200,000 in
+// all. They fit a limit of 10 MiB in one run, collected or streamed, and never sort. Grouping by
+// (key, value) with an accumulator for each group took 16 MiB for the same rows.
+void DistinctCountBesideSumFitsTightMemoryInOneRun() {
   auto runtime = MakeTestRuntime({2, 1, 1 << 30});
   Session session(runtime, 512 << 20);
   const Schema schema{{{"k", Type::Int64, true, {}}, {"x", Type::Int64, true, {}}}, {}};
@@ -245,15 +243,14 @@ void DistinctCountRunsAgainSortedWhenItsGroupsOutgrowMemory() {
   check(query.Collect({.memory_limit = tight, .max_contexts = 2}));
   {
     auto stream = query.Stream({.memory_limit = tight, .max_contexts = 2});
-    // A caller may keep the stream's schema from before the second run takes the first one's place.
+    // A caller may keep the stream's schema while it reads the stream.
     const Schema& kept = stream.schema();
     const auto result = drain(stream);
     CHECK(kept.fields.size() == 4 && kept.fields[1].name == "dx" && kept.fields[3].name == "n");
     check(result);
   }
   {
-    // One wait with time to spare lasts through the second run: it ends when there is a result, and
-    // does not report that its time ran out because the first run failed.
+    // A wait with time to spare ends when there is a result.
     auto stream = query.Stream({.memory_limit = tight, .max_contexts = 2});
     CHECK(stream.WaitFor(std::chrono::hours{1}));
     check(drain(stream));
@@ -262,48 +259,17 @@ void DistinctCountRunsAgainSortedWhenItsGroupsOutgrowMemory() {
     check(collection.Finish());
   }
   {
-    // A request to cancel reaches the query whichever run it is on. The first run ends by itself at the
-    // limit, and the second starts only when the caller waits, so this request falls between the two.
-    auto stream = query.Stream({.memory_limit = tight, .max_contexts = 2});
-    const auto cancel = detail::QueryAccess::CancelHandle(stream);
-    while (runtime->stats().active_reserved_bytes != 0) std::this_thread::yield();
-    cancel();
-    bool delivered = false;
-    try {
-      while (stream.Next()) delivered = true;
-      CHECK(false);
-    } catch (const EngineError&) {
-    }
-    CHECK(!delivered);
-  }
-  {
-    // A persistent connection-level cancellation predicate passed to StartStream stops
-    // RunWithLessMemory even after the first run leaves the runtime registry.
-    std::atomic<bool> cancel_flag{false};
-    auto stream = detail::QueryAccess::StartStream(
-        query, {.memory_limit = tight, .max_contexts = 2}, [&] { return cancel_flag.load(); });
-    while (runtime->stats().active_reserved_bytes != 0) std::this_thread::yield();
-    cancel_flag.store(true);
-    bool delivered = false;
-    try {
-      while (stream.Next()) delivered = true;
-      CHECK(false);
-    } catch (const EngineError& error) {
-      CHECK(error.code() == ErrorCode::Cancelled);
-    }
-    CHECK(!delivered);
-  }
-  {
-    // The failed run gives everything back before the second is admitted, its profile included: here the
-    // query's limit is all the runtime has.
+    // The single-pass native distinct plan fits inside the entire runtime budget without sorting.
     auto small = MakeTestRuntime({2, 1, tight});
     Session all(small, tight);
-    check(grouped(all, table).Collect({.max_contexts = 2, .profile = true}));
+    const auto res = grouped(all, table).Collect({.max_contexts = 2, .profile = true});
+    check(res);
+    CHECK(res.profile().has_value());
+    CHECK(std::ranges::none_of(res.profile()->operators, [](const auto& op) { return op.name == "Sort"; }));
     CHECK(small->stats().working_live_bytes == 0 && small->stats().active_reserved_bytes == 0);
   }
   {
-    // A stream keeps what it needs to run again only while it might. Its input here is a result the
-    // runtime holds for no one else, and is given back when the stream is closed, not when it is destroyed.
+    // A stream releases its input table on Close, not waiting for destruction.
     auto input = session.FromTable(table).Select({Col("k"), Col("x")}).Collect();
     const auto held = runtime->stats().held_bytes;
     CHECK(held > 0);
@@ -313,7 +279,7 @@ void DistinctCountRunsAgainSortedWhenItsGroupsOutgrowMemory() {
     stream.Close();
     CHECK(runtime->stats().held_bytes < held);
   }
-  // Neither plan fits one megabyte, and the failure is still the memory limit.
+  // A budget too small for the distinct table still reports ResourceLimit.
   try {
     (void)query.Collect({.memory_limit = 1 << 20, .max_contexts = 2});
     CHECK(false);
@@ -321,6 +287,355 @@ void DistinctCountRunsAgainSortedWhenItsGroupsOutgrowMemory() {
     CHECK(error.code() == ErrorCode::ResourceLimit);
   }
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+void NativePartitionedCountDistinct() {
+  using namespace quixote::detail;
+  auto has_span = [](const std::optional<QueryProfile>& profile, std::string_view name) {
+    if (!profile) return false;
+    return std::ranges::any_of(profile->spans, [&](const TraceSpan& s) { return s.name == name; });
+  };
+  auto has_op = [](const std::optional<QueryProfile>& profile, std::string_view name) {
+    if (!profile) return false;
+    return std::ranges::any_of(profile->operators, [&](const OperatorProfile& o) { return o.name == name; });
+  };
+
+  // 1. Multi-operand high-cardinality COUNT(DISTINCT) (global and grouped),
+  //    covering partitioned SwissTable transition (> 8,192 per context by pigeonhole),
+  //    L1 duplicate filtering on skewed values, nullable keys/values, strings, and
+  //    regular aggregates (Sum, Avg, VarSamp, AnyValue).
+  {
+    const Schema schema{{
+        {"k", Type::Int64, true, {}},
+        {"a", Type::Int64, true, {}},
+        {"b", Type::Utf8, true, {}},
+        {"v", Type::Float64, true, {}},
+    }, {}};
+    // 50,000 distinct values across 4 contexts guarantees at least one context > 8,192 (50,000 / 4 = 12,500).
+    constexpr size_t kBatches = 30, kPerBatch = 4096, kDistinctA = 50000, kDistinctB = 45000;
+    auto src_ledger = std::make_shared<MemoryLedger>();
+    auto src_budget = std::make_shared<QueryBudget>(src_ledger, 128 << 20);
+    std::vector<Batch> batches;
+    batches.reserve(kBatches);
+    for (size_t b = 0; b < kBatches; ++b) {
+      auto kbuf = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
+      auto kval = MutableBuffer::Allocate(src_budget, (kPerBatch + 7) / 8);
+      auto abuf = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
+      auto aval = MutableBuffer::Allocate(src_budget, (kPerBatch + 7) / 8);
+      auto vbuf = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
+      auto vval = MutableBuffer::Allocate(src_budget, (kPerBatch + 7) / 8);
+      std::memset(kbuf.data(), 0, kbuf.size());
+      std::memset(kval.data(), 0, kval.size());
+      std::memset(abuf.data(), 0, abuf.size());
+      std::memset(aval.data(), 0, aval.size());
+      std::memset(vbuf.data(), 0, vbuf.size());
+      std::memset(vval.data(), 0, vval.size());
+      std::vector<std::optional<std::string>> bs(kPerBatch);
+      for (size_t r = 0; r < kPerBatch; ++r) {
+        const size_t idx = b * kPerBatch + r;
+        const size_t grp = idx % 6;  // 0..4 non-null, 5 = NULL; grp==4 has all-null `a`
+        if (grp != 5) {
+          const int64_t kv = static_cast<int64_t>(grp);
+          std::memcpy(kbuf.data() + r * 8, &kv, 8);
+          kval.data()[r / 8] |= std::byte(1u << (r % 8));
+        }
+        if (grp != 4 && idx % 11 != 0) {
+          // Last 10 batches are heavily skewed to trigger L1 duplicate filter.
+          const int64_t av = (b >= 20 && idx % 5 != 0)
+              ? int64_t{777}
+              : static_cast<int64_t>((idx * 100003ULL) % kDistinctA);
+          std::memcpy(abuf.data() + r * 8, &av, 8);
+          aval.data()[r / 8] |= std::byte(1u << (r % 8));
+        }
+        if (idx % 13 != 0) {
+          bs[r] = "str-" + std::to_string((idx * 65537ULL) % kDistinctB);
+        }
+        if (idx % 7 != 0) {
+          const double vv = static_cast<double>(static_cast<int64_t>(idx % 23) - 11) * 0.25;
+          std::memcpy(vbuf.data() + r * 8, &vv, 8);
+          vval.data()[r / 8] |= std::byte(1u << (r % 8));
+        }
+      }
+      auto bcol = MakeStrings(src_budget, kPerBatch, 4, [&](size_t r) -> StringValue {
+        return bs[r] ? StringValue(*bs[r]) : std::nullopt;
+      });
+      std::vector<Column> cols{
+          {std::move(kbuf).Freeze(), std::move(kval).Freeze()},
+          {std::move(abuf).Freeze(), std::move(aval).Freeze()},
+          std::move(bcol),
+          {std::move(vbuf).Freeze(), std::move(vval).Freeze()},
+      };
+      batches.push_back(MakeBatch(src_budget, schema, kPerBatch, cols));
+    }
+    auto table = Table::FromBatches(schema, std::move(batches));
+    auto runtime = MakeTestRuntime({4, 1, 256 << 20});
+    Session session(runtime, 192 << 20);
+
+    // Global multi-distinct (K == 0)
+    auto make_global = [&] {
+      return session.FromTable(table).GroupBy({}, {
+          Col("a").CountDistinct().Alias("da"),
+          Col("b").CountDistinct().Alias("db"),
+          Col("v").Avg().Alias("av"),
+          Col("v").VarSamp().Alias("vv"),
+          CountRows().Alias("n"),
+      });
+    };
+    const auto g_ref = make_global().Collect({.max_contexts = 1});
+    const auto g_par = make_global().Collect({.max_contexts = 4, .profile = true});
+    CHECK(has_span(g_par.profile(), "Distinct.Build"));
+    CHECK(has_span(g_par.profile(), "Distinct.Drain"));
+    CHECK(!has_op(g_par.profile(), "Sort"));
+    CHECK(Values(g_par, 0) == Values(g_ref, 0));
+    CHECK(Values(g_par, 1) == Values(g_ref, 1));
+    CHECK(Values(g_par, 4) == Values(g_ref, 4));
+
+    // Grouped multi-distinct (K == 1, including NULL key and all-null distinct group)
+    auto make_grouped = [&] {
+      return session.FromTable(table).GroupBy({Col("k")}, {
+          Col("a").CountDistinct().Alias("da"),
+          Col("b").CountDistinct().Alias("db"),
+          Col("v").Sum().Alias("sv"),
+          Col("v").VarSamp().Alias("vv"),
+          CountRows().Alias("n"),
+      });
+    };
+    const auto ref = make_grouped().Collect({.max_contexts = 1});
+    const auto par = make_grouped().Collect({.max_contexts = 4, .profile = true});
+    CHECK(has_span(par.profile(), "Distinct.Build"));
+    CHECK(has_span(par.profile(), "Distinct.Drain"));
+    CHECK(!has_op(par.profile(), "Sort"));
+    CHECK(par.num_rows() == 6 && ref.num_rows() == 6);
+    auto by_key = [](const Table& t) {
+      std::map<std::optional<int64_t>, std::tuple<int64_t, int64_t, int64_t>> m;
+      const auto ks = Values(t, 0), das = Values(t, 1), dbs = Values(t, 2), ns = Values(t, 5);
+      for (size_t i = 0; i < ks.size(); ++i) m[ks[i]] = {*das[i], *dbs[i], *ns[i]};
+      return m;
+    };
+    const auto par_map = by_key(par);
+    CHECK(par_map == by_key(ref));
+    CHECK(std::get<0>(par_map.at(int64_t{4})) == 0);  // all-null `a` group has count_distinct = 0
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  }
+
+  // 2. Single-run disk spill for BOTH global (K == 0) and grouped (K == 1) multi-COUNT(DISTINCT).
+  {
+    const auto spill_dir = MakeTestDirectory("quixote-distinct-spill");
+    const Schema schema{{
+        {"k", Type::Int64, false, {}},
+        {"s1", Type::Utf8, false, {}},
+        {"s2", Type::Utf8, false, {}},
+        {"v", Type::Int64, false, {}},
+    }, {}};
+    constexpr size_t kBatches = 32, kPerBatch = 4096, kDistinct1 = 80000, kDistinct2 = 40000;
+    auto src_ledger = std::make_shared<MemoryLedger>();
+    auto src_budget = std::make_shared<QueryBudget>(src_ledger, 128 << 20);
+    std::vector<Batch> batches;
+    batches.reserve(kBatches);
+    for (size_t b = 0; b < kBatches; ++b) {
+      auto kbuf = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
+      auto vbuf = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
+      std::vector<std::string> s1s(kPerBatch), s2s(kPerBatch);
+      for (size_t r = 0; r < kPerBatch; ++r) {
+        const size_t idx = b * kPerBatch + r;
+        const int64_t kv = static_cast<int64_t>(idx % 4);
+        const int64_t vv = static_cast<int64_t>(idx % 19);
+        std::memcpy(kbuf.data() + r * 8, &kv, 8);
+        std::memcpy(vbuf.data() + r * 8, &vv, 8);
+        s1s[r] = "distinct-spill-primary-value-" + std::to_string((idx * 100003ULL) % kDistinct1);
+        s2s[r] = "distinct-spill-second-value-" + std::to_string((idx * 65537ULL) % kDistinct2);
+      }
+      auto c1 = MakeStrings(src_budget, kPerBatch, 4, [&](size_t r) -> StringValue { return s1s[r]; });
+      auto c2 = MakeStrings(src_budget, kPerBatch, 4, [&](size_t r) -> StringValue { return s2s[r]; });
+      std::vector<Column> cols{{std::move(kbuf).Freeze()}, std::move(c1), std::move(c2), {std::move(vbuf).Freeze()}};
+      batches.push_back(MakeBatch(src_budget, schema, kPerBatch, cols));
+    }
+    auto table = Table::FromBatches(schema, std::move(batches));
+    auto runtime = MakeTestRuntime({2, 1, 128 << 20, spill_dir});
+    Session session(runtime, 96 << 20);
+
+    // Global spill (K == 0)
+    auto make_global = [&] {
+      return session.FromTable(table).GroupBy({}, {
+          Col("s1").CountDistinct().Alias("d1"),
+          Col("s2").CountDistinct().Alias("d2"),
+          Col("v").Sum().Alias("sv"),
+          CountRows().Alias("n"),
+      });
+    };
+    const auto g_ref = make_global().Collect({.memory_limit = 96 << 20, .max_contexts = 1});
+    const auto g_spilled = make_global().Collect({.memory_limit = 10 << 20, .max_contexts = 2, .profile = true});
+    CHECK(g_spilled.profile() && g_spilled.profile()->total_spilled_bytes > 0);
+    CHECK(Values(g_spilled, 0) == Values(g_ref, 0));
+    CHECK(Values(g_spilled, 1) == Values(g_ref, 1));
+    CHECK(Values(g_spilled, 2) == Values(g_ref, 2));
+    CHECK(Values(g_spilled, 3) == Values(g_ref, 3));
+    CHECK(runtime->stats().spilled_bytes == 0 && std::filesystem::is_empty(spill_dir));
+
+    // Grouped spill (K == 1)
+    auto make_grouped = [&] {
+      return session.FromTable(table).GroupBy({Col("k")}, {
+          Col("s1").CountDistinct().Alias("d1"),
+          Col("s2").CountDistinct().Alias("d2"),
+          Col("v").Sum().Alias("sv"),
+          CountRows().Alias("n"),
+      });
+    };
+    const auto ref = make_grouped().Collect({.memory_limit = 96 << 20, .max_contexts = 1});
+    const auto spilled = make_grouped().Collect({.memory_limit = 12 << 20, .max_contexts = 2, .profile = true});
+    CHECK(spilled.profile() && spilled.profile()->total_spilled_bytes > 0);
+    CHECK(SortedRows(spilled) == SortedRows(ref));
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+    CHECK(runtime->stats().spilled_bytes == 0 && std::filesystem::is_empty(spill_dir));
+    std::filesystem::remove_all(spill_dir);
+  }
+}
+
+// SUM and AVG of distinct values are reduced from the sets the counts use. Every group
+// sees each of 20,011 values twice, so the results have closed forms. The sets are split
+// across four contexts in one run and spilled under a tight limit in another, with keys
+// and without. The float operand is an expression, and a decimal of 30 digits is kept by
+// reference in the sets.
+void DistinctSumsAndAveragesSplitAndSpilled() {
+  using namespace quixote::detail;
+  constexpr int64_t distinct = 20011, keys = 4, rows = 2 * keys * distinct;
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"x", Type::Int64, true, {}},
+                       {"w", Type::Decimal128(30, 0), true, {}}}, {}};
+  std::vector<Batch> batches;
+  for (int64_t first = 0; first < rows; first += distinct) {
+    std::vector<Cell> k, x, w;
+    for (int64_t i = first; i < first + distinct; ++i) {
+      const int64_t value = i % distinct;
+      k.push_back(i % keys);
+      x.push_back(value);
+      w.push_back(value);
+    }
+    batches.push_back(FixtureBatch(schema, {k, x, w}));
+  }
+  const auto table = Table::FromBatches(schema, std::move(batches));
+  const std::vector<Expr> aggregates{
+      ExprAccess::SumDistinct(Col("x")).Alias("sx"), ExprAccess::AvgDistinct(Col("x")).Alias("ax"),
+      Col("x").CountDistinct().Alias("cx"),
+      ExprAccess::SumDistinct(Col("x").Cast(Type::Float64)).Alias("sf"),
+      ExprAccess::AvgDistinct(Col("x").Cast(Type::Float64)).Alias("af"),
+      ExprAccess::SumDistinct(Col("w")).Alias("sw"), ExprAccess::AvgDistinct(Col("w")).Alias("aw"),
+      Col("x").Sum().Alias("plain"), CountRows().Alias("n")};
+  constexpr int64_t total = distinct * (distinct - 1) / 2;
+  // The fixture reads a float column as its bits.
+  const auto bits = [](double value) { return Cell{std::bit_cast<int64_t>(value)}; };
+  const auto check = [&](const Table& result, size_t groups, const Table& reference) {
+    CHECK(result.num_rows() == groups);
+    const size_t first = groups == 1 ? 0 : 1;
+    const int64_t copies = groups == 1 ? 2 * keys : 2;
+    for (size_t r = 0; r < groups; ++r) {
+      CHECK(Values(result, first)[r] == Cell{total});
+      CHECK(Values(result, first + 1)[r] == bits(static_cast<double>(distinct - 1) / 2));
+      CHECK(Values(result, first + 2)[r] == Cell{distinct});
+      CHECK(Values(result, first + 3)[r] == bits(static_cast<double>(total)));
+      CHECK(Values(result, first + 4)[r] == bits(static_cast<double>(distinct - 1) / 2));
+      CHECK(Values(result, first + 6)[r] == bits(static_cast<double>(distinct - 1) / 2));
+      CHECK(Values(result, first + 7)[r] == Cell{copies * total});
+      CHECK(Values(result, first + 8)[r] == Cell{copies * distinct});
+    }
+    // The wide decimal sum has the same value in every group and in every run.
+    CHECK(Values(result, first + 5) == std::vector<Cell>(groups, Values(reference, first + 5)[0]));
+  };
+  const auto spill_dir = MakeTestDirectory("quixote-distinct-sums-spill");
+  {
+    auto runtime = MakeTestRuntime({4, 1, 256 << 20, spill_dir});
+    Session session(runtime, 128 << 20);
+    for (const bool grouped : {false, true}) {
+      const auto query = session.FromTable(table).GroupBy(grouped ? std::vector<Expr>{Col("k")} : std::vector<Expr>{},
+                                                          aggregates);
+      const size_t groups = grouped ? keys : 1;
+      const auto reference = query.Collect({.max_contexts = 1});
+      check(reference, groups, reference);
+      check(query.Collect({.max_contexts = 4}), groups, reference);
+      const auto spilled = query.Collect({.memory_limit = 6 << 20, .max_contexts = 2, .profile = true});
+      CHECK(spilled.profile() && spilled.profile()->total_spilled_bytes > 0);
+      check(spilled, groups, reference);
+      CHECK(runtime->stats().spilled_bytes == 0 && std::filesystem::is_empty(spill_dir));
+    }
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  }
+  std::filesystem::remove_all(spill_dir);
+}
+
+// A set that was written out is reduced by group when it is read back, and each group goes
+// to the group partitions as a partial with a slot for every aggregate of the plan. With
+// 64 other aggregates those partials are many times the size of the set, so they are made
+// a number of groups at a time. Made all at once, they did not fit the limit that the same
+// query without the distinct count runs in.
+void DistinctSetsReadBackBesideManyAggregates(const std::filesystem::path& spill_dir) {
+  constexpr int64_t keys = 4000, rows = 2 * keys, pairs = 32;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"x", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  std::vector<Batch> batches;
+  for (int64_t first = 0; first < rows; first += 4000) {
+    std::vector<Cell> k, x, v;
+    for (int64_t i = first; i < first + 4000; ++i) {
+      k.push_back(i % keys);
+      x.push_back(i / 2);  // the two rows of a key have two values
+      v.push_back(i % 1000);
+    }
+    batches.push_back(FixtureBatch(schema, {k, x, v}));
+  }
+  const auto table = Table::FromBatches(schema, std::move(batches));
+  std::vector<Expr> aggregates{Col("x").CountDistinct().Alias("dx")};
+  for (int64_t j = 0; j < pairs; ++j) {
+    aggregates.push_back(Col("v").Add(Lit(j)).Sum().Alias("s" + std::to_string(j)));
+    aggregates.push_back(Col("v").Add(Lit(j)).Avg().Alias("a" + std::to_string(j)));
+  }
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20, spill_dir});
+  Session session(runtime, 32 << 20);
+  const auto query = session.FromTable(table).GroupBy({Col("k")}, aggregates);
+  auto stream = query.Stream({.memory_limit = 2 << 20, .max_contexts = 1});
+  std::vector<Batch> out;
+  while (auto batch = stream.Next()) out.push_back(std::move(*batch));
+  stream.Close();
+  const auto result = Table::FromBatches(query.schema(), std::move(out));
+  CHECK(result.num_rows() == keys);
+  const auto key = Values(result, 0), distinct = Values(result, 1);
+  // The two rows of key k have v = k % 1000.
+  for (const int64_t j : {int64_t{0}, pairs - 1}) {
+    const auto sum = Values(result, 2 + 2 * j), average = Values(result, 3 + 2 * j);
+    for (size_t r = 0; r < key.size(); ++r) {
+      const int64_t value = *key[r] % 1000 + j;
+      CHECK(distinct[r] == Cell{2} && sum[r] == Cell{2 * value});
+      CHECK(average[r] == Cell{std::bit_cast<int64_t>(static_cast<double>(value))});
+    }
+  }
+  const auto stats = runtime->stats();
+  CHECK(stats.total_spilled_bytes > 0 && stats.spilled_bytes == 0);
+  CHECK(stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0);
+  CHECK(std::filesystem::is_empty(spill_dir));
+}
+
+// A context can ask for a finalization task after the last context flushed its
+// rows and before that context has listed the tasks. Such a request must not
+// use up a task: the query would wait for a task that no context runs.
+void DistinctFinalTaskRequestedBeforeTasksAreListed() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"x", Type::Int64, true, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {Col("x").CountDistinct(), CountRows()});
+  // The binder may put the grouping stage below a projection of its results.
+  std::shared_ptr<const BoundPlan> group = std::make_shared<BoundPlan>(plan);
+  while (group && !DistinctState::HasDistinct(*group)) group = group->upstream;
+  CHECK(group);
+  const auto storage = DistinctStoragePlan(group);
+  const auto operands = DistinctOperands(*group, *storage);
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 16 << 20);
+  DistinctState distinct(std::pmr::new_delete_resource(), budget, *group, operands, 2);
+  for (auto worker = distinct.ClaimEofWorker(); worker != SIZE_MAX; worker = distinct.ClaimEofWorker()) {
+    distinct.FinishWorkerFlush(worker);
+    distinct.MarkWorkerFlushedEof();
+  }
+  CHECK(distinct.AllEofWorkersFlushed());
+  CHECK(distinct.ClaimFinalTask() == SIZE_MAX);
+  distinct.PrepareFinalTasks();
+  const auto tasks = distinct.TotalFinalTasks();
+  CHECK(tasks > 0);
+  for (size_t task = 0; task < tasks; ++task) CHECK(distinct.ClaimFinalTask() == task);
+  CHECK(distinct.ClaimFinalTask() == SIZE_MAX);
 }
 
 // The inputs of the merge are freed before the first group is emitted, also
@@ -511,6 +826,102 @@ void FailureAndCancellation() {
     stream.Close();
     CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
   }
+}
+
+// A query with distinct aggregates that fails or is cancelled while its input is open gives
+// up its sets and its groups. With a spill directory the sets allocate from the spill's
+// memory, so they must go before it: a sanitizer run reports the sets freed after it.
+void DistinctFailureAndCancellation(const std::filesystem::path& spill_dir) {
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"x", Type::Int64, false, {}}}, {}};
+  for (const bool spill : {false, true}) {
+    auto runtime = spill ? MakeTestRuntime({1, 1, 8 << 20, spill_dir}) : MakeTestRuntime({1, 1, 8 << 20});
+    for (const bool keys : {false, true}) {
+      for (const bool fail : {false, true}) {
+        Session session(runtime, 4 << 20);
+        auto source = std::make_shared<PausedSource>(FixtureBatch(schema, {{1, 1, 2}, {10, 10, 20}}), fail);
+        auto stream = session.FromSource(source)
+            .GroupBy(keys ? std::vector<Expr>{Col("k")} : std::vector<Expr>{},
+                     {Col("x").CountDistinct().Alias("dx"), detail::ExprAccess::SumDistinct(Col("x")).Alias("sx"),
+                      Col("x").Sum().Alias("total")})
+            .Stream({.max_contexts = 1});
+        // The first batch has been grouped when the source is asked for the second.
+        if (!fail) { source->entered.wait(); session.Cancel(); }
+        bool failed = false;
+        try { stream.Next(); }
+        catch (const EngineError& e) {
+          CHECK(e.code() == (fail ? ErrorCode::IO : ErrorCode::Cancelled)); failed = true;
+        }
+        CHECK(failed);
+        stream.Close();
+        const auto stats = runtime->stats();
+        CHECK(stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0 && stats.spilled_bytes == 0);
+      }
+    }
+    CHECK(!spill || std::filesystem::is_empty(spill_dir));
+  }
+}
+
+// Without keys, a context keeps the strings and the moments of its aggregates beside its
+// accumulators. A distinct count beside them writes its sets to disk in the middle of the
+// input, and the other aggregates must still hold what they had when more rows arrive.
+void ScalarAggregatesKeepTheirStorageWhenDistinctSetsSpill(const std::filesystem::path& spill_dir) {
+  using namespace quixote::detail;
+  const Schema numbers{{{"x", Type::Int64, false, {}}, {"m", Type::Int64, false, {}}}, {}};
+  const Schema schema{{{"x", Type::Int64, false, {}}, {"m", Type::Int64, false, {}}, {"s", Type::Utf8, false, {}}}, {}};
+  constexpr int64_t kBatches = 24, kPerBatch = 4096, kRows = kBatches * kPerBatch;
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 64 << 20);
+  const auto name = [](int64_t i) {
+    auto digits = std::to_string((i * 31) % 997);
+    return "name-" + std::string(4 - digits.size(), '0') + digits;
+  };
+  std::vector<Batch> batches;
+  double sum = 0, squares = 0;
+  for (int64_t b = 0; b < kBatches; ++b) {
+    std::vector<Cell> x, m;
+    for (int64_t i = b * kPerBatch; i < (b + 1) * kPerBatch; ++i) {
+      x.push_back(i);  // every row has its own value: the set is what outgrows the limit
+      m.push_back(i % 101);
+      sum += static_cast<double>(i % 101);
+      squares += static_cast<double>((i % 101) * (i % 101));
+    }
+    const auto fixed = FixtureBatch(numbers, {x, m});
+    const auto text = MakeStrings(budget, kPerBatch, 4, [&](size_t r) -> StringValue {
+      static thread_local std::string held;
+      held = name(b * kPerBatch + static_cast<int64_t>(r));
+      return StringValue(held);
+    });
+    std::vector<Column> columns{Columns(fixed)[0], Columns(fixed)[1], text};
+    batches.push_back(MakeBatch(budget, schema, kPerBatch, columns));
+  }
+  const auto table = Table::FromBatches(schema, std::move(batches));
+  const double variance = (squares - sum * sum / kRows) / (kRows - 1);
+  auto runtime = MakeTestRuntime({2, 1, 256 << 20, spill_dir});
+  Session session(runtime, 128 << 20);
+  const auto query = session.FromTable(table).GroupBy({},
+      {Col("x").CountDistinct().Alias("dx"), Col("m").Cast(Type::Float64).VarSamp().Alias("var"),
+       Col("s").Min().Alias("lo"), Col("s").Max().Alias("hi"), Col("s").AnyValue().Alias("any"),
+       CountRows().Alias("n")});
+  const auto check = [&](const Table& result) {
+    CHECK(result.num_rows() == 1);
+    CHECK(Values(result, 0) == std::vector<Cell>{kRows} && Values(result, 5) == std::vector<Cell>{kRows});
+    const double var = std::bit_cast<double>(*Values(result, 1)[0]);
+    CHECK(std::abs(var - variance) <= 1e-9 * variance);
+    const auto& columns = Columns(result.batches()[0]);
+    CHECK(StringAt(columns[2], 0) == StringValue("name-0000"));
+    CHECK(StringAt(columns[3], 0) == StringValue("name-0996"));
+    const auto any = StringAt(columns[4], 0);
+    CHECK(any && any->size() == 9 && any->starts_with("name-"));
+  };
+  check(query.Collect({.max_contexts = 1}));
+  for (const size_t contexts : {1, 2}) {
+    const auto spilled = query.Collect({.memory_limit = 3 << 20, .max_contexts = contexts, .profile = true});
+    CHECK(spilled.profile() && spilled.profile()->total_spilled_bytes > 0);
+    check(spilled);
+  }
+  const auto stats = runtime->stats();
+  CHECK(stats.spilled_bytes == 0 && stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0);
+  CHECK(std::filesystem::is_empty(spill_dir));
 }
 
 // Two contexts scan the same keys. Additional contexts have no input rows.
@@ -1868,6 +2279,35 @@ void PartitionedNullableKeysAcrossActivation() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// A plan with distinct aggregates keeps its contexts' tables past the threshold. The
+// partitions group rows by the stored plan, where a distinct count is a plain count, and
+// would count every row.
+void DistinctAggregatesStayOffThePartitions() {
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"x", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  constexpr int64_t keys = 4000, rows = 3 * keys;
+  std::vector<Batch> batches;
+  for (int64_t first = 0; first < rows; first += 1000) {
+    std::vector<Cell> k, x, v;
+    for (int64_t i = first; i < first + 1000; ++i) {
+      k.push_back(i % keys);
+      x.push_back(i / keys == 2);  // a key's three rows have two values
+      v.push_back(1);
+    }
+    batches.push_back(FixtureBatch(schema, {k, x, v}));
+  }
+  const auto table = Table::FromBatches(schema, std::move(batches));
+  auto runtime = MakeTestRuntime({4, 1, 256 << 20});
+  Session session(runtime, 192 << 20);
+  const auto result = session.FromSource(std::make_shared<BatchesSource>(table))
+      .GroupBy({Col("k")}, {Col("x").CountDistinct().Alias("dx"), Col("v").Sum().Alias("s"), CountRows().Alias("n")})
+      .Collect({.max_contexts = 4, .profile = true});
+  CHECK(!HasSpan(result.profile(), "GroupBy.RadixBuild"));
+  CHECK(result.num_rows() == keys);
+  CHECK(Values(result, 1) == std::vector<Cell>(keys, 2));
+  CHECK(Values(result, 2) == std::vector<Cell>(keys, 3) && Values(result, 3) == std::vector<Cell>(keys, 3));
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
 // A filter keeps one row in four, every batch starts at a column offset and ends in a short
 // tile, and the keys and the aggregate inputs are computed. The partitions must group those
 // rows as one context does, and a failing expression must end the query.
@@ -2139,6 +2579,23 @@ void PartitionedGroupsHandedToSpill(bool text_aggregate) {
 int main(int argc, char** argv) {
   try {
     // Registered separately so the sanitizer run keeps each test within its timeout.
+    if (argc > 1 && std::string_view(argv[1]) == "distinct-failures") {
+      const auto path = MakeTestDirectory("quixote-distinct-failures");
+      DistinctFailureAndCancellation(path);
+      ScalarAggregatesKeepTheirStorageWhenDistinctSetsSpill(path);
+      DistinctSetsReadBackBesideManyAggregates(path);
+      std::filesystem::remove_all(path);
+      return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "distinct-sets") {
+      NativePartitionedCountDistinct();
+      DistinctFinalTaskRequestedBeforeTasksAreListed();
+      return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "distinct-sums") {
+      DistinctSumsAndAveragesSplitAndSpilled();
+      return 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "decimal") {
       const auto path = MakeTestDirectory("quixote-grouping");
       Decimal128GroupingKeysAndAggregates(path);
@@ -2162,6 +2619,7 @@ int main(int argc, char** argv) {
       quixote::detail::PartitionedGroupingEnabled() = true;
       quixote::detail::PartitionedGroupingActivationGroups() = kTestActivationGroups;
       PartitionedNullableKeysAcrossActivation();
+      DistinctAggregatesStayOffThePartitions();
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-inputs") {
@@ -2208,7 +2666,7 @@ int main(int argc, char** argv) {
     LargeIntegerGroupsWithNulls();
 #endif
     GrowthStreamingAndBudget(); FailureAndCancellation();
-    DistinctCountRunsAgainSortedWhenItsGroupsOutgrowMemory();
+    DistinctCountBesideSumFitsTightMemoryInOneRun();
     AnyValueStringsAreShared();
     StringPoolKeepsStringsInPlace();
     HashText64BoundariesAndDiffusion();

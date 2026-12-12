@@ -12,21 +12,18 @@ Query QueryAccess::Make(const Session& session, std::shared_ptr<Input> input) {
   return Query(std::make_shared<QueryData>(RuntimeAccess::Bind(session), std::move(input), std::move(plan)));
 }
 
-// What a request to cancel acts on: the run a stream is on now, whichever that is. A request made
-// between two runs is kept, so that no second run starts after it.
+// What a request to cancel acts on: the stream's run, while there is one.
 struct CancelTarget {
   void Cancel() {
     std::shared_ptr<QueryState> live;
     {
       std::lock_guard lock(mutex);
-      requested = true;
       live = query.lock();
     }
     if (live) live->Cancel();
   }
   std::mutex mutex;
   std::weak_ptr<QueryState> query;
-  bool requested = false;
 };
 
 struct StreamData {
@@ -46,7 +43,6 @@ struct StreamData {
   }
   ~StreamData() { try { Close(); } catch (...) {} }
   void Close() {
-    again.reset();
     if (closed || !query) return;
     if (query->IsForkedChild()) {
       // A forked child has none of the parent's worker threads; abandon the
@@ -67,14 +63,6 @@ struct StreamData {
   Schema schema;
   bool closed = false, eof = false;
   std::shared_ptr<CancelTarget> cancel = std::make_shared<CancelTarget>();
-  // Set where the query has a plan that needs less memory and can be run again: what to run, and
-  // how. It keeps the query's inputs alive, so it is dropped as soon as no second run can follow:
-  // when rows are delivered, at the end, on a failure that is not the memory limit, and on close.
-  // `delivered` says the caller already holds some of this run's result.
-  std::shared_ptr<const QueryData> again;
-  ExecutionOptions options;
-  std::function<bool()> cancelled;
-  bool collect = false, delivered = false, cancel_triggered = false;
 };
 
 std::size_t InputContexts(const QueryData& data, ExecutionOptions options) {
@@ -88,7 +76,7 @@ std::size_t InputContexts(const QueryData& data, ExecutionOptions options) {
 }
 
 std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData>& source, ExecutionOptions options,
-                                           bool collect, bool least_memory = false) {
+                                           bool collect) {
   const auto& data = *source;
   RuntimeAccess::CheckProcess(data.binding);
   const auto contexts = InputContexts(data, options);
@@ -99,12 +87,7 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
   if (options.profile) execution->StartProfile(data.binding);
   auto output = execution->output;
   auto pipeline = PrepareQuery(data, output, collect, contexts,
-                              RuntimeAccess::MemoryLimit(data.binding, options.memory_limit), least_memory);
-  if (pipeline.can_use_less_memory) {
-    execution->again = source;
-    execution->options = options;
-    execution->collect = collect;
-  }
+                               RuntimeAccess::MemoryLimit(data.binding, options.memory_limit));
   auto cancel = [output, sources = std::move(pipeline.cancel_sources)] {
     output->Fail();
     if (sources) sources();
@@ -113,60 +96,6 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
       options.memory_limit, std::move(cancel), contexts, pipeline.reservation, pipeline.serial_start, execution->profiler);
   execution->cancel->query = execution->query;
   return execution;
-}
-
-// Where `error` is the memory limit, met before the caller got anything from a query that has a
-// plan needing less memory, starts that plan in place of the failed run and returns true.
-//
-// The stream object stays: a caller may hold its schema, its profile's place and a way to cancel
-// it. Only the run inside is replaced, and the failed run gives back all it holds first, so the
-// second is admitted even where the query's limit is all the runtime has.
-bool RunWithLessMemory(StreamData& data, const std::exception_ptr& error) {
-  // Whatever happens next, this run's inputs are no longer kept for another.
-  const auto again = std::exchange(data.again, nullptr);
-  if (!again || data.delivered) return false;
-  try {
-    std::rethrow_exception(error);
-  } catch (const EngineError& failure) {
-    if (failure.code() != ErrorCode::ResourceLimit) return false;
-  } catch (...) {
-    return false;
-  }
-  {
-    // A caller that asked to cancel gets the first run's failure and no second run.
-    std::lock_guard lock(data.cancel->mutex);
-    if (data.cancel->requested) return false;
-  }
-  if (data.cancelled && data.cancelled()) {
-    data.closed = true;
-    throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
-  }
-  data.profiler.reset();
-  data.query.reset();
-  data.output.reset();
-  std::unique_ptr<StreamData> fresh;
-  try {
-    fresh = StartExecution(again, data.options, data.collect, true);
-  } catch (...) {
-    data.closed = true;  // nothing is left to wait for
-    throw;
-  }
-  data.query = std::move(fresh->query);
-  data.output = std::move(fresh->output);
-  data.profiler = std::move(fresh->profiler);
-  // A cursor made from the stream may hold the place its profile will be published; keep that one.
-  if (!data.completion) data.completion = std::move(fresh->completion);
-  bool cancelled;
-  {
-    std::lock_guard lock(data.cancel->mutex);
-    data.cancel->query = data.query;
-    cancelled = data.cancel->requested;
-  }
-  if (cancelled || (data.cancelled && data.cancelled())) {
-    data.cancel_triggered = true;
-    data.query->Cancel();
-  }
-  return true;
 }
 }  // namespace quixote::detail
 
@@ -304,10 +233,6 @@ std::string ExplainPlan(const detail::Input& input, const detail::BoundPlan& pla
       result += " -> single row";
       continue;
     }
-    if (stage.distinct == detail::BoundPlan::Distinct::Mark) {
-      result += " -> mark distinct";
-      continue;
-    }
     if (!stage.order.empty()) {
       result += " -> sort [";
       for (std::size_t i = 0; i < stage.order.size(); ++i) {
@@ -360,41 +285,23 @@ const Schema& ResultStream::schema() const {
   return data_->schema;
 }
 bool ResultStream::WaitFor(std::chrono::milliseconds duration) {
+  if (!data_ || data_->closed || data_->eof) return true;
+  (void)data_->query->WaitFor(std::chrono::milliseconds{0});
   const auto deadline = std::chrono::steady_clock::now() + duration;
-  for (;;) {
-    if (!data_ || data_->closed || data_->eof) return true;
-    (void)data_->query->WaitFor(std::chrono::milliseconds{0});
-    auto& output = *data_->output;
-    std::unique_lock lock(output.mutex);
-    if (!output.changed.wait_until(lock, deadline, [&] {
-      return output.failed || output.finished || output.batch.has_value();
-    })) return false;
-    if (!output.failed && output.batch) return true;
-    // Terminal pulls drain accepted work. Keep that wait inside the deadline so
-    // callers can continue checking signals while a cancelled producer settles.
-    lock.unlock();
-    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
-    if (!data_->query->WaitFor(std::max(remaining, std::chrono::milliseconds{0}))) return false;
-    // A run that met the memory limit may have another plan to run. The wait goes on for that
-    // run's result, within the time the caller gave.
-    try {
-      data_->query->Wait();
-    } catch (...) {
-      if (detail::RunWithLessMemory(*data_, std::current_exception())) continue;
-    }
-    return true;
-  }
+  auto& output = *data_->output;
+  std::unique_lock lock(output.mutex);
+  if (!output.changed.wait_until(lock, deadline, [&] {
+    return output.failed || output.finished || output.batch.has_value();
+  })) return false;
+  if (!output.failed && output.batch) return true;
+  // Terminal pulls drain accepted work. Keep that wait inside the deadline so
+  // callers can continue checking signals while a cancelled producer settles.
+  lock.unlock();
+  const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+  return data_->query->WaitFor(std::max(remaining, std::chrono::milliseconds{0}));
 }
 std::optional<Batch> ResultStream::Next() {
   if (!data_ || data_->closed || data_->eof) return {};
-  // Waiting is where a run that met the memory limit gives way to the plan that needs less.
-  while (!WaitFor(std::chrono::seconds{1})) {}
-  if (data_->cancel_triggered) {
-    data_->eof = true;
-    data_->again.reset();
-    data_->query->Wait();
-    throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
-  }
   (void)data_->query->WaitFor(std::chrono::milliseconds{0});
   std::optional<Batch> result;
   try {
@@ -409,14 +316,10 @@ std::optional<Batch> ResultStream::Next() {
       }
     }
     if (result) {
-      // A run that has delivered rows cannot be replaced, so nothing is kept for another.
-      data_->delivered = true;
-      data_->again.reset();
       data_->query->Wake();
     } else {
       data_->query->Wait();
       data_->eof = true;
-      data_->again.reset();
       data_->FinishProfile();
     }
   } catch (...) {
@@ -438,16 +341,12 @@ void ResultStream::Close() { if (data_) data_->Close(); }
 }  // namespace quixote
 
 namespace quixote::detail {
-Collection QueryAccess::StartCollect(const Query& query, ExecutionOptions options, std::function<bool()> cancelled) {
+Collection QueryAccess::StartCollect(const Query& query, ExecutionOptions options) {
   RuntimeAccess::CheckExternal(query.data_->binding);
-  auto execution = StartExecution(query.data_, options, true);
-  execution->cancelled = std::move(cancelled);
-  return Collection(std::move(execution));
+  return Collection(StartExecution(query.data_, options, true));
 }
-ResultStream QueryAccess::StartStream(const Query& query, ExecutionOptions options, std::function<bool()> cancelled) {
-  auto execution = StartExecution(query.data_, options, false);
-  execution->cancelled = std::move(cancelled);
-  return ResultStream(std::move(execution));
+ResultStream QueryAccess::StartStream(const Query& query, ExecutionOptions options) {
+  return ResultStream(StartExecution(query.data_, options, false));
 }
 const Schema& QueryAccess::OutputSchema(const Query& query) { return query.data_->plan->schema; }
 const QueryData& QueryAccess::Data(const Query& query) { return *query.data_; }
@@ -552,31 +451,19 @@ void Collection::Cancel() {
 }
 void Collection::Close() { if (data_) data_->Close(); }
 bool Collection::WaitFor(std::chrono::milliseconds duration) {
+  if (!data_ || data_->closed || data_->eof) return true;
+  (void)data_->query->WaitFor(std::chrono::milliseconds{0});
   const auto deadline = std::chrono::steady_clock::now() + duration;
-  for (;;) {
-    if (!data_ || data_->closed || data_->eof) return true;
-    (void)data_->query->WaitFor(std::chrono::milliseconds{0});
-    auto& output = *data_->output;
-    std::unique_lock lock(output.mutex);
-    if (!output.changed.wait_until(lock, deadline, [&] { return output.failed || output.table.has_value(); })) return false;
-    if (!output.failed) return true;
-    lock.unlock();
-    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
-    if (!data_->query->WaitFor(std::max(remaining, std::chrono::milliseconds{0}))) return false;
-    // A run that met the memory limit may have another plan to run. The wait goes on for that
-    // run's result, within the time the caller gave.
-    try {
-      data_->query->Wait();
-    } catch (...) {
-      if (RunWithLessMemory(*data_, std::current_exception())) continue;
-    }
-    return true;
-  }
+  auto& output = *data_->output;
+  std::unique_lock lock(output.mutex);
+  if (!output.changed.wait_until(lock, deadline, [&] { return output.failed || output.table.has_value(); })) return false;
+  if (!output.failed) return true;
+  lock.unlock();
+  const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+  return data_->query->WaitFor(std::max(remaining, std::chrono::milliseconds{0}));
 }
 Table Collection::Finish() {
   if (!data_ || data_->closed || data_->eof) throw EngineError(ErrorCode::Invalid, "collection is closed or consumed");
-  // Waiting is where a run that met the memory limit gives way to the plan that needs less.
-  while (!WaitFor(std::chrono::seconds{1})) {}
   (void)data_->query->WaitFor(std::chrono::milliseconds{0});
   std::optional<Table> result;
   try {
@@ -600,9 +487,7 @@ Table Collection::Finish() {
   // Wait drains accepted work before reporting the first error. Either outcome
   // consumes this handle; destruction need not cancel and drain it again.
   data_->eof = true;
-  data_->again.reset();
   data_->query->Wait();
-  if (data_->cancel_triggered) throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
   if (!result) throw EngineError(ErrorCode::Internal, "query finished without a collected result");
   data_->FinishProfile();
   if (data_->completion) AttachProfile(*result, data_->completion->Get());

@@ -292,9 +292,6 @@ struct PreparedPipeline {
   // Admit only context zero until shared initialization wakes its peers.
   bool serial_start = false;
   std::function<void()> cancel_sources;
-  // The query has a plan that needs less memory where this one's groups are many, and its inputs can
-  // be read again to run it.
-  bool can_use_less_memory = false;
 };
 PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,

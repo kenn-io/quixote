@@ -39,46 +39,6 @@ void VisitGroupKey(GroupState& groups, KernelScratch& scratch, const BoundExpr& 
 }
 }  // namespace
 
-Column MarkDistinctRuns(const std::shared_ptr<QueryBudget>& budget, const Batch& batch,
-                        const std::optional<Batch>& previous, std::span<const BoundPlan::OrderKey> keys) {
-  const size_t rows = batch.num_rows();
-  auto flags = MutableBuffer::Allocate(budget, (rows + 7) / 8);
-  std::memset(flags.data(), 0, flags.size());
-  auto* starts = reinterpret_cast<uint8_t*>(flags.data());
-  if (!previous) bits::SetBitTo(starts, 0, true);
-  const auto columns = Columns(batch);
-  for (const auto& key : keys) {
-    const auto c = key.column;
-    const Type type = batch.schema().fields[c].type;
-    const auto current = ColumnVector(type, columns[c]);
-    const auto prior = previous ? ColumnVector(type, Columns(*previous)[c]) : current;
-    for (size_t row = 0; row < rows; ++row) {
-      if (bits::GetBit(starts, row)) continue;
-      const auto& other = row ? current : prior;
-      const auto j = row ? row - 1 : previous->num_rows() - 1;
-      const bool a = IsValid(current, row), b = IsValid(other, j);
-      bool different = a != b;
-      if (a && b) {
-        if (type.has_byte_offsets()) different = ReadString(current, row) != ReadString(other, j);
-        else if (type.is_floating()) {
-          different = FloatCompare(FloatValue(ReadLane(current, row), type), FloatValue(ReadLane(other, j), type)) != 0;
-        } else different = ReadLane(current, row) != ReadLane(other, j);
-      }
-      bits::SetBitTo(starts, row, different);
-    }
-  }
-  const auto arg = keys.back().column;
-  const auto value = ColumnVector(batch.schema().fields[arg].type, columns[arg]);
-  if (value.validity) {
-    for (size_t row = 0; row < rows; ++row)
-      if (!IsValid(value, row)) bits::SetBitTo(starts, row, false);
-  }
-  // COUNT reads the validity bits. The same bits encode a true Boolean for
-  // each present value so the intermediate column is a valid Arrow bitmap.
-  auto marked = std::move(flags).Freeze();
-  return {marked, marked};
-}
-
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
 namespace {
 // Maps one batch for a state that appends groups: see GroupState::AllowAppending.
@@ -304,9 +264,11 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
   const auto* ids = work.ids.data();
   for (std::size_t c = 0; c < aggregates; ++c) {
     const auto& expr = *plan.values[c];
+    // The values of a distinct aggregate are reduced once its operand's set is complete.
+    if (IsDistinctAggregate(expr.op)) continue;
     if (!selection && groups.size() <= GroupState::small_groups &&
         (expr.op == Op::Sum || expr.op == Op::Avg) && expr.left->type.id() == TypeId::Decimal128) {
-      if (groups.ReuseDecimalColumn(c)) continue;
+      if (groups.ReuseDecimalColumn(plan, c)) continue;
       // Evaluate and consume cache-sized blocks. Wide or nullable values keep their exact semantics.
       for (uint64_t first = 0; first < count; first += 512) {
         const auto n = std::min<uint64_t>(512, count - first);

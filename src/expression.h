@@ -135,6 +135,18 @@ enum class Op {
   MapGet,
 };
 
+inline bool IsDistinctAggregate(Op op) {
+  return op == Op::CountDistinct || op == Op::SumDistinct || op == Op::AvgDistinct;
+}
+// The reduction that a distinct aggregate applies to each distinct value.
+inline Op BaseAggregateOp(Op op) {
+  switch (op) {
+    case Op::CountDistinct: return Op::Count;
+    case Op::SumDistinct: return Op::Sum;
+    case Op::AvgDistinct: return Op::Avg;
+    default: return op;
+  }
+}
 inline bool IsVariance(Op op) {
   return op == Op::StddevSamp || op == Op::StddevPop || op == Op::VarSamp || op == Op::VarPop;
 }
@@ -262,7 +274,7 @@ struct BoundPlan {
   Schema schema;
   std::vector<std::shared_ptr<const BoundExpr>> values, predicates;
   bool aggregate = false;
-  enum class Distinct { None, Rows, Mark };
+  enum class Distinct { None, Rows };
   Distinct distinct = Distinct::None;
   std::vector<std::shared_ptr<const BoundExpr>> keys;
   std::shared_ptr<const BoundPlan> upstream;
@@ -274,16 +286,18 @@ struct BoundPlan {
   std::shared_ptr<const WindowPlan> window;
   // Append a trailing UInt64 source-position column to each projected scan batch.
   bool emit_row_position = false;
-  // Another plan with this one's result, which sorts where this one groups. This one is faster and
-  // holds a group for each distinct value; the other holds each row once. Neither always needs less
-  // memory, so a query that runs out of it on this plan can be run again on the other.
-  std::shared_ptr<const BoundPlan> sorted;
 };
-// The chain with every plan that has a sorted alternative replaced by it, or `plan` itself where none has.
-std::shared_ptr<const BoundPlan> TakeSortedPlans(std::shared_ptr<const BoundPlan> plan);
 BoundPlan BindInput(const Schema& schema);
 BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate);
 BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions);
+// Whether two bound expressions compute the same value. Membership lists and
+// regular expressions compare by identity, so equal ones can compare unequal.
+bool BoundExprEqual(const std::shared_ptr<const BoundExpr>&, const std::shared_ptr<const BoundExpr>&);
+// A plan that counts, sums or averages distinct values keeps those aggregates as
+// CountDistinct, SumDistinct and AvgDistinct. This is the same plan with each
+// one as its base reduction, which is how its result is stored, merged and
+// emitted once the distinct values have been reduced.
+std::shared_ptr<const BoundPlan> DistinctStoragePlan(const std::shared_ptr<const BoundPlan>&);
 BoundPlan BindDistinct(const BoundPlan&);
 BoundPlan BindLimit(const BoundPlan& input, uint64_t rows, uint64_t offset = 0);
 BoundPlan BindSingleRow(const BoundPlan& input);

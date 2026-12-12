@@ -1239,8 +1239,8 @@ void ReviewRegressionTests() {
       CHECK(s.Unregister("failing_ctas_src"));
     }
 
-    // Cancellation propagates across Collection::WaitFor lower-memory distinct-count retries
-    // (both before and right after the fallback query registers), while non-cancelled queries still retry.
+    // Tight-budget distinct-count queries succeed in a single native pass without retry,
+    // and pre-execution cancellation still stops the statement cleanly.
     {
       auto retry_rt = MakeTestRuntime({2, 1, 1 << 30});
       Session retry_s(retry_rt, 512 << 20);
@@ -1259,23 +1259,14 @@ void ReviewRegressionTests() {
           "SELECT k, COUNT(DISTINCT x) AS dx, SUM(x) AS total FROM distinct_retry_tbl GROUP BY k");
       const ExecutionOptions tight_opts{.memory_limit = tight, .max_contexts = 2};
 
-      // Without cancellation, the lower-memory sorted fallback succeeds.
       auto ok_res = sql::ExecuteStatement(retry_s, stmt_distinct, {}, tight_opts, {}, [] { return false; });
       CHECK(ok_res.table && ok_res.table->num_rows() == keys);
 
-      // 4th check runs inside RunWithLessMemory before the fallback starts.
       calls = 0;
       ExpectThrows([&] {
-        (void)sql::ExecuteStatement(retry_s, stmt_distinct, {}, tight_opts, {}, [&] { return ++calls >= 4; });
+        (void)sql::ExecuteStatement(retry_s, stmt_distinct, {}, tight_opts, {}, [&] { return ++calls >= 2; });
       }, ErrorCode::Cancelled);
-      CHECK(calls == 4);
-
-      // 5th check runs inside RunWithLessMemory right after the fallback registers.
-      calls = 0;
-      ExpectThrows([&] {
-        (void)sql::ExecuteStatement(retry_s, stmt_distinct, {}, tight_opts, {}, [&] { return ++calls >= 5; });
-      }, ErrorCode::Cancelled);
-      CHECK(calls == 5);
+      CHECK(calls == 2);
     }
 
     // Cancel after Collect, under catalog lock inside PutObject (4th check)

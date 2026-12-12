@@ -175,8 +175,6 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
     std::span<Accumulator> state, std::span<DecimalSum> decimals);
 Batch Reduce(const std::shared_ptr<QueryBudget>& budget,
     const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const AggregateStorage& aggregate_storage);
-Column MarkDistinctRuns(const std::shared_ptr<QueryBudget>&, const Batch&,
-                        const std::optional<Batch>& previous, std::span<const BoundPlan::OrderKey> keys);
 void AccumulateGroups(KernelScratch&, const BoundPlan&, std::span<const Column>,
     uint64_t begin, uint64_t count, Selection, GroupState&);
 Batch ReduceGroups(const std::shared_ptr<QueryBudget>&, BudgetResource*,

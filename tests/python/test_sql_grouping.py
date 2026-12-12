@@ -220,7 +220,7 @@ def test_sum_avg_distinct_matches_duckdb():
         "SELECT k, sum(DISTINCT x) AS sx, avg(DISTINCT x) AS ax FROM t WHERE false GROUP BY k",
         "SELECT sum(DISTINCT x) AS sx, avg(DISTINCT x) AS ax FROM t WHERE k = 2",
         "SELECT sum(DISTINCT NULL) AS sx, avg(DISTINCT NULL) AS ax",
-        # GroupTwice path (one distinct column beside non-distinct aggs)
+        # One distinct column beside non-distinct aggregates
         "SELECT sum(DISTINCT x) AS sx, avg(DISTINCT x) AS ax, sum(y) AS sy, avg(y) AS ay, count(*) AS n FROM t",
         "SELECT k, sum(DISTINCT x) AS sx, avg(DISTINCT x) AS ax, sum(y) AS sy, avg(y) AS ay, "
         "min(y) AS mny, max(y) AS mxy, count(*) AS n FROM t GROUP BY k ORDER BY k NULLS LAST",
@@ -228,7 +228,7 @@ def test_sum_avg_distinct_matches_duckdb():
         # Same column distinct and non-distinct together
         "SELECT k, sum(DISTINCT x) AS sdx, sum(x) AS sx, avg(DISTINCT x) AS adx, avg(x) AS ax "
         "FROM t GROUP BY k ORDER BY k NULLS LAST",
-        # Sorting (MarkDistinct) path: two distinct operands + count(DISTINCT) on one of them + non-distinct agg
+        # Two distinct operands, each with sum, avg and count, beside a non-distinct aggregate
         "SELECT sum(DISTINCT x) AS sx, avg(DISTINCT x) AS ax, count(DISTINCT x) AS cx, "
         "sum(DISTINCT y) AS sy, avg(DISTINCT y) AS ay, count(DISTINCT y) AS cy, count(*) AS n FROM t",
         "SELECT k, sum(DISTINCT x) AS sx, avg(DISTINCT x) AS ax, count(DISTINCT x) AS cx, "
@@ -264,30 +264,23 @@ def test_sum_avg_distinct_matches_duckdb():
                         continue
                     assert gv == wv, (sql, col_name, gv, wv)
 
-        # Verify plan selection: single distinct operand (including shared expressions/FILTER)
-        # uses BindDistinct or GroupTwice without MarkDistinct; two distinct operands use MarkDistinct.
-        assert "mark distinct" not in session.sql(
-            "SELECT k, sum(DISTINCT x), avg(DISTINCT x) FROM t GROUP BY k"
-        ).explain().lower()
-        assert "mark distinct" not in session.sql(
-            "SELECT k, sum(DISTINCT x + 1), avg(DISTINCT x + 1) FROM t GROUP BY k"
-        ).explain().lower()
-        assert "mark distinct" not in session.sql(
-            "SELECT k, sum(DISTINCT x) FILTER (WHERE y > 1), avg(DISTINCT x) FILTER (WHERE y > 1) FROM t GROUP BY k"
-        ).explain().lower()
-        assert "mark distinct" not in session.sql(
-            "SELECT k, sum(DISTINCT x), avg(DISTINCT x), sum(y), count(*) FROM t GROUP BY k"
-        ).explain().lower()
-        assert "mark distinct" in session.sql(
-            "SELECT k, sum(DISTINCT x), avg(DISTINCT y) FROM t GROUP BY k"
-        ).explain().lower()
+        # No plan sorts its input: distinct aggregates of one operand deduplicate it, and
+        # any other mix reduces the distinct values in the grouping pass.
+        for sql in [
+            "SELECT k, sum(DISTINCT x), avg(DISTINCT x) FROM t GROUP BY k",
+            "SELECT k, sum(DISTINCT x + 1), avg(DISTINCT x + 1) FROM t GROUP BY k",
+            "SELECT k, sum(DISTINCT x) FILTER (WHERE y > 1), avg(DISTINCT x) FILTER (WHERE y > 1) FROM t GROUP BY k",
+            "SELECT k, sum(DISTINCT x), avg(DISTINCT x), sum(y), count(*) FROM t GROUP BY k",
+            "SELECT k, sum(DISTINCT x), avg(DISTINCT y) FROM t GROUP BY k",
+        ]:
+            assert "sort" not in session.sql(sql).explain().lower(), sql
 
         # Default column names match DuckDB.
         unaliased_sql = "SELECT sum(DISTINCT x), avg(DISTINCT x) FROM t"
         assert pa.table(session.sql(unaliased_sql).collect()).schema.names == db.sql(unaliased_sql).to_arrow_table().schema.names
 
-        # Result types and overflow match plain sum/avg across all numeric types, in both
-        # single-operand and multi-distinct (MarkDistinct sort) plans.
+        # Result types and overflow match plain sum/avg across all numeric types, with one
+        # distinct operand and with two.
         typed_cases = [
             (pa.int8(), [10, 10, 20, None], pa.int64()),
             (pa.int16(), [100, 100, -50, None], pa.int64()),
@@ -300,7 +293,7 @@ def test_sum_avg_distinct_matches_duckdb():
             (pa.float32(), [1.5, 1.5, 2.5, None], pa.float64()),
             (pa.float64(), [1.5, 1.5, 2.5, None], pa.float64()),
             (pa.decimal128(10, 2), [Decimal("1.25"), Decimal("1.25"), Decimal("2.50"), None], pa.decimal128(38, 2)),
-            # Wide decimal (>18 digits) forces sorting plan when paired with plain sum.
+            # A decimal of more than 18 digits.
             (pa.decimal128(25, 2), [Decimal("12345678901234567890.12"), Decimal("12345678901234567890.12"), Decimal("1.00"), None],
              pa.decimal128(38, 2)),
         ]
@@ -320,20 +313,21 @@ def test_sum_avg_distinct_matches_duckdb():
             assert got.schema.field("ad").type == pa.float64(), arrow_type
             assert got.schema == want.schema, arrow_type
             assert got.to_pylist() == want.to_pylist(), arrow_type
-            # Second distinct operand forces the MarkDistinct sort plan for every type.
-            sort_q = session.sql(
-                "SELECT k, sum(DISTINCT v) AS sd, avg(DISTINCT v) AS ad, count(DISTINCT k2) AS c2 "
-                "FROM typed GROUP BY k"
-            )
-            assert "mark distinct" in sort_q.explain().lower(), arrow_type
-            got_sort = pa.table(sort_q.collect())
-            assert got_sort.schema.field("sd").type == expected_sum_type, arrow_type
-            assert got_sort.schema.field("ad").type == pa.float64(), arrow_type
-            assert got_sort.column("sd").to_pylist() == want.column("sd").to_pylist(), arrow_type
-            assert got_sort.column("ad").to_pylist() == want.column("ad").to_pylist(), arrow_type
+            # A second distinct operand reduces both in the grouping pass, with keys and without.
+            for keys in ("k, ", ""):
+                two = pa.table(session.sql(
+                    f"SELECT {keys}sum(DISTINCT v) AS sd, avg(DISTINCT v) AS ad, count(DISTINCT k2) AS c2 "
+                    f"FROM typed{' GROUP BY k' if keys else ''}"
+                ).collect())
+                assert two.schema.field("sd").type == expected_sum_type, arrow_type
+                assert two.schema.field("ad").type == pa.float64(), arrow_type
+                assert two.column("sd").to_pylist() == want.column("sd").to_pylist(), arrow_type
+                assert two.column("ad").to_pylist() == want.column("ad").to_pylist(), arrow_type
+                assert two.column("c2").to_pylist() == [len(vals)], arrow_type
 
         # Decimal overflow: duplicates that fit when deduplicated succeed even if plain sum overflows;
-        # distinct sum past 38 digits raises the same overflow error in all three plans.
+        # a distinct sum past 38 digits raises the same overflow error alone, beside a count and
+        # beside a second distinct operand.
         big = Decimal("9" * 37)
         session.register("dec_fit", pa.table({"v": pa.array([big] * 12 + [Decimal(1)], pa.decimal128(38, 0))}))
         assert pa.table(session.sql("SELECT sum(DISTINCT v) AS s FROM dec_fit").collect()).to_pydict() == {
