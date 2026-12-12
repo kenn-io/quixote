@@ -1848,12 +1848,6 @@ void PartitionedNullableKeysAcrossActivation() {
          CountRows().Alias("cr")});
   };
   const auto ref = SortedTextRows(make_q().Collect({.max_contexts = 1}));
-  // An ordinary build does not partition: the same query merges its contexts' groups.
-  PartitionedGroupingEnabled() = false;
-  const auto merged_table = make_q().Collect({.max_contexts = 4, .profile = true});
-  PartitionedGroupingEnabled() = true;
-  CHECK(!HasSpan(merged_table.profile(), "GroupBy.RadixBuild"));
-  CHECK(SortedTextRows(merged_table) == ref);
   const auto par_table = make_q().Collect({.max_contexts = 4, .profile = true});
   CHECK(!kPartitionedGrouping || HasSpan(par_table.profile(), "GroupBy.RadixBuild"));
   CHECK(!kPartitionedGrouping || HasSpan(par_table.profile(), "GroupBy.RadixDrain"));
@@ -2153,37 +2147,31 @@ int main(int argc, char** argv) {
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-limits") {
-      quixote::detail::PartitionedGroupingEnabled() = true;
       PartitionLeftHalfGroupedIsNotUsedAgain();
       PartitionedGroupingReportsTheMemoryLimit();
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-keys") {
-      quixote::detail::PartitionedGroupingEnabled() = true;
       quixote::detail::PartitionedGroupingActivationGroups() = kTestActivationGroups;
       PartitionedNullableKeysAcrossActivation();
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-inputs") {
-      quixote::detail::PartitionedGroupingEnabled() = true;
       quixote::detail::PartitionedGroupingActivationGroups() = kTestActivationGroups;
       PartitionedFilteredAndComputedInputs();
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-floats") {
-      quixote::detail::PartitionedGroupingEnabled() = true;
       quixote::detail::PartitionedGroupingActivationGroups() = kTestActivationGroups;
       PartitionedHotKeyCache();
       PartitionedWideDecimalAndFloatKeys();
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-spill") {
-      quixote::detail::PartitionedGroupingEnabled() = true;
       PartitionedGroupsHandedToSpill(false);
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-spill-serial") {
-      quixote::detail::PartitionedGroupingEnabled() = true;
       PartitionedGroupsHandedToSpill(true);
       return 0;
     }

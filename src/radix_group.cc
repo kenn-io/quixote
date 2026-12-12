@@ -130,23 +130,13 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan) {
   return layout;
 }
 
-std::atomic<bool>& PartitionedGroupingEnabled() {
-#if defined(QUIXOTE_EXPERIMENTAL_PARTITIONED_GROUPING)
-  static std::atomic<bool> enabled{true};
-#else
-  static std::atomic<bool> enabled{false};
-#endif
-  return enabled;
-}
-
 std::atomic<size_t>& PartitionedGroupingActivationGroups() {
   static std::atomic<size_t> groups{0};
   return groups;
 }
 
 bool RadixGroupState::Eligible(const BoundPlan& plan, size_t contexts, bool has_prefix, bool has_sum_filter) {
-  return PartitionedGroupingEnabled().load(std::memory_order_relaxed) && contexts >= 2 && !has_prefix &&
-      !has_sum_filter && RadixGroupLayout::Supports(plan);
+  return contexts >= 2 && !has_prefix && !has_sum_filter && RadixGroupLayout::Supports(plan);
 }
 
 std::optional<std::pair<size_t, size_t>> RadixGroupState::ChooseConfig(

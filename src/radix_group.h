@@ -55,15 +55,6 @@ struct RadixGroupLayout {
   static RadixGroupLayout Build(const BoundPlan& plan);
 };
 
-// Whether a grouping may become partitioned. Off in an ordinary build: the
-// partitions look groups up with the Acero SwissTable, which replaces the
-// original lookup only after whole-query measurements on Linux and on Apple
-// Silicon (docs/design/group-index.md). A build with
-// QUIXOTE_EXPERIMENTAL_PARTITIONED_GROUPING starts with it on. Tests turn it
-// on for the queries that exercise the path, so that it is tested in every
-// build. Set it only while no query runs.
-std::atomic<bool>& PartitionedGroupingEnabled();
-
 // The number of groups in a context at which a grouping becomes partitioned,
 // in place of kActivateGroups and kTightActivateGroups. Zero, the default,
 // keeps those. Tests set a small count, so that an input of a few thousand

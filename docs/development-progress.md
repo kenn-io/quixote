@@ -213,11 +213,11 @@ A `GROUP BY` kept one table of groups in each context and merged them when the
 input ended. With many groups every context held most of them, so memory grew
 with the number of contexts, and the merge ran after all rows had arrived.
 
-A build with `-DQUIXOTE_EXPERIMENTAL_PARTITIONED_GROUPING=ON` partitions such
-a grouping. The option is off in ordinary builds, which behave as before, and
-every result below was measured with it on. With it, a context that passes
-131,072 groups makes the grouping partitioned, or 16,384 groups when each
-context has less than 64 MiB. Each context writes its
+Such a grouping is now partitioned. It was first behind a build option,
+`QUIXOTE_EXPERIMENTAL_PARTITIONED_GROUPING`, which is removed: every build
+partitions, and "the option" below means this grouping, on or off. A context
+that passes 131,072 groups makes the grouping partitioned, or 16,384 groups
+when each context has less than 64 MiB. Each context writes its
 groups to 16 to 128 partitions by hash, once, and sends later rows to those
 partitions in chunks. One context at a time groups a partition's queued chunks
 into that partition's table, which uses the Acero SwissTable lookup
@@ -397,13 +397,14 @@ same as the build with #257 and the option off, so the ordinary grouping does
 not change. The queries with a spill directory and the 22 TPC-H queries were
 not run on that machine.
 
-Limitations: the option stays off in ordinary builds. The
-[group lookup](design/group-index.md) decision keeps the original lookup
-until a replacement passes whole-query measurements on Linux and Apple
-Silicon. Without #257 the groupings by one integer key are up to 130% slower
-on the M5 Max at 18 threads. With it the skewed integer key is still up to 17%
-slower there, and 11% to 16% slower on Linux at half the memory. The Linux
-measurements are from a busy host and were not repeated with #257. The
+Limitations: these losses come with the gains above and are accepted.
+Without #257 the groupings by one integer key are up to 130% slower on the M5
+Max at 18 threads, so that change belongs with this one. With it the skewed
+integer key is still up to 17% slower there, and 11% to 16% slower on Linux
+at half the memory. Four ClickBench queries are slower, as listed above, and a
+grouping with string keys that has to spill either way is 13% to 24% slower.
+The Linux measurements are from a busy host and were not repeated with #257.
+The
 context switches are not attributed to call sites. A context takes a
 partition back for the rest of the query, also when the rows that filled it
 were a short run. None of this applies to a nested key, to a grouping with a
