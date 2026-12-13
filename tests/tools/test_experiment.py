@@ -86,11 +86,12 @@ def test_prepared_measurements_run_without_rearchiving(experiment):
 
 def test_check_reserves_storage_before_launch(experiment):
     work, _, paths = experiment
+    budget = (8 if os.environ.get('GITHUB_ACTIONS') == 'true' else 80) * 1024 ** 3
     plan = work / 'reserved.toml'
-    plan.write_text('''[[check]]
+    plan.write_text(f'''[[check]]
 name="capture"
 cwd="$work"
-reserve_bytes=85899345920
+reserve_bytes={budget}
 argv=["touch","$work/called"]
 ''')
     result = invoke('check', plan, '--paths', paths, '--output', work / 'checks')

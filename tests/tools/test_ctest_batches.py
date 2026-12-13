@@ -1,6 +1,7 @@
 """Keep real CTest runs recoverable without retaining every executable."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -237,7 +238,8 @@ def test_ctest_refuses_incomplete_registration_before_building(batches):
 
 def test_ctest_reserves_storage_before_linking(batches):
     work, recipe, paths = batches
-    recipe.write_text(recipe.read_text().replace("1048576", str(80 * 1024 ** 3)))
+    budget = (8 if os.environ.get("GITHUB_ACTIONS") == "true" else 80) * 1024 ** 3
+    recipe.write_text(recipe.read_text().replace("1048576", str(budget)))
     result = invoke(recipe, paths, work / "no-room")
     assert result.returncode != 0 and "build budget exceeded" in result.stderr
     assert not (work / "built").exists()
