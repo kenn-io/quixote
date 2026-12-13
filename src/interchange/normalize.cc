@@ -270,10 +270,11 @@ bool IsByteString(ArrowType type) {
   }
 }
 
-// Copies string or binary views into the reserved offset and data buffers of
-// `built`, which holds only its first offset. The data buffer has 12 bytes of
-// padding past the values. `nulls` counts null rows.
-void AppendViews(const Source& values, int64_t rows, int64_t nulls, ArrowArray* built, const auto& check_cancelled) {
+// The sizing pass checked every reference and reserved the full output.
+// StartAppending wrote the first offset. Null rows repeat the previous end.
+template <class Offset, bool PaddedViews = false>
+void AppendBytes(const Source& values, int64_t rows, int64_t nulls, ArrowArray* built,
+                 const auto& value_index, const auto& check_cancelled) {
   uint8_t* validity = nullptr;
   if (nulls) {
     ArrowBitmap* bitmap = ArrowArrayValidityBitmap(built);
@@ -287,16 +288,17 @@ void AppendViews(const Source& values, int64_t rows, int64_t nulls, ArrowArray* 
   ArrowBuffer* data = ArrowArrayBuffer(built, 2);
   auto* out_offsets = offsets->data + offsets->size_bytes;
   uint8_t* out = data->data;
-  int32_t end = 0;
+  Offset end = 0;
   for (int64_t row = 0; row < rows; ++row) {
     check_cancelled(row);
-    if (!values.IsNull(row)) {
-      const auto view = values.View(row);
-      // An inline value lies within its 16-byte view; copy a fixed 12 bytes
-      // into the padded buffer rather than calling memcpy per value.
-      if (view.size_bytes <= 12) std::memcpy(out + end, view.data.data, 12);
-      else std::memcpy(out + end, view.data.data, static_cast<size_t>(view.size_bytes));
-      end += static_cast<int32_t>(view.size_bytes);
+    bool null;
+    const int64_t j = value_index(row, null);
+    if (!null) {
+      const auto view = PaddedViews ? values.View(j) : values.Bytes(j);
+      // Only direct views have 12 readable inline bytes and a padded destination.
+      if (PaddedViews && view.size_bytes <= 12) std::memcpy(out + end, view.data.data, 12);
+      else if (view.size_bytes) std::memcpy(out + end, view.data.data, static_cast<size_t>(view.size_bytes));
+      end += static_cast<Offset>(view.size_bytes);
       if (validity) validity[row / 8] |= static_cast<uint8_t>(1u << (row % 8));
     }
     std::memcpy(out_offsets + static_cast<size_t>(row) * sizeof(end), &end, sizeof(end));
@@ -337,7 +339,10 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
 
   // Size the output before allocating it, with checked arithmetic.
   const bool bytes = IsByteString(values.Type());
-  const bool views = values.Type() == NANOARROW_TYPE_STRING_VIEW || values.Type() == NANOARROW_TYPE_BINARY_VIEW;
+  const bool direct_views = !indexes && (values.Type() == NANOARROW_TYPE_STRING_VIEW ||
+                                         values.Type() == NANOARROW_TYPE_BINARY_VIEW);
+  const std::string_view target_format = target->format;
+  const bool large = target_format == "U" || target_format == "Z";
   uint64_t output = 0;
   uint64_t data_bytes = 0;
   int64_t nulls = 0;
@@ -353,10 +358,8 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
   };
   charge(static_cast<uint64_t>(rows) / 8 + 1);
   if (bytes) {
-    const std::string_view target_format = target->format;
-    const uint64_t offset_width = target_format == "U" || target_format == "Z" ? 8 : 4;
-    charge(product(static_cast<uint64_t>(rows) + 1, offset_width));
-    if (views && !indexes) {
+    charge(product(static_cast<uint64_t>(rows) + 1, large ? 8 : 4));
+    if (direct_views) {
       for (int64_t row = 0; row < rows; ++row) {
         check_cancelled(row);
         if (values.IsNull(row)) {
@@ -373,11 +376,21 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
         check_cancelled(row);
         bool null;
         const int64_t j = value_index(row, null);
-        if (null) continue;
+        if (null) {
+          ++nulls;
+          continue;
+        }
         const auto size = static_cast<uint64_t>(values.Bytes(j).size_bytes);
         charge(size);
         data_bytes += size;
       }
+    }
+    const uint64_t max_offset = large ? std::numeric_limits<int64_t>::max() : std::numeric_limits<int32_t>::max();
+    if (data_bytes > max_offset)
+      throw EngineError(ErrorCode::Invalid, "cannot convert Arrow value (byte offsets overflow)");
+    if (direct_views) {
+      charge(12);
+      data_bytes += 12;
     }
   } else {
     charge(product(static_cast<uint64_t>(rows), 16));  // at most a Decimal128 per row
@@ -389,18 +402,14 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
   CheckCode(ArrowArrayStartAppending(&built.value), "array");
   // Reserve exactly what was charged, so appending never grows a buffer past it.
   CheckCode(ArrowArrayReserve(&built.value, rows), "array");
-  if (views && !indexes) {
-    // Views convert to 32-bit offsets.
-    if (data_bytes > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()))
-      throw EngineError(ErrorCode::Invalid, "cannot convert Arrow value (a column over 2 GiB of bytes?)");
-    charge(12);
-    CheckCode(ArrowBufferReserve(ArrowArrayBuffer(&built.value, 2), static_cast<int64_t>(data_bytes + 12)), "array");
-  } else if (bytes && data_bytes > 0) {
+  if (bytes) {
     CheckCode(ArrowBufferReserve(ArrowArrayBuffer(&built.value, 2), static_cast<int64_t>(data_bytes)), "array");
-  }
-  if (views && !indexes) {
-    // Offsets and data were reserved exactly, and the sizing pass checked every view.
-    AppendViews(values, rows, nulls, &built.value, check_cancelled);
+    if (direct_views)
+      AppendBytes<int32_t, true>(values, rows, nulls, &built.value, value_index, check_cancelled);
+    else if (large)
+      AppendBytes<int64_t>(values, rows, nulls, &built.value, value_index, check_cancelled);
+    else
+      AppendBytes<int32_t>(values, rows, nulls, &built.value, value_index, check_cancelled);
     Check(ArrowArrayFinishBuildingDefault(&built.value, &error), error);
     built.MoveTo(out);
     return output;
@@ -434,10 +443,8 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
         break;
       }
       default:
-        if (!bytes)
-          throw EngineError(ErrorCode::NotImplemented,
-                            std::string("unsupported dictionary value type: ") + ArrowTypeString(values.Type()));
-        CheckCode(ArrowArrayAppendBytes(&built.value, values.Bytes(j)), "value (a column over 2 GiB of bytes?)");
+        throw EngineError(ErrorCode::NotImplemented,
+                          std::string("unsupported dictionary value type: ") + ArrowTypeString(values.Type()));
     }
   }
   Check(ArrowArrayFinishBuildingDefault(&built.value, &error), error);

@@ -228,6 +228,25 @@ void ValidateRequired(const Field& f, const Column& c, uint64_t first, uint64_t 
   children(begin, end);
 }
 
+// Resolve the buffer and offset width once per column. Foreign offsets may
+// be unaligned, and only the selected slice (including its end) is readable.
+int64_t ValidateOffsets(const Column& column, uint64_t end, bool list) {
+  const auto* offsets = column.offsets.data();
+  auto validate = [&]<class Offset>() {
+    auto previous = LoadOffset<Offset>(offsets, column.offset);
+    if (previous < 0)
+      throw EngineError(ErrorCode::Invalid, list ? "negative list offset" : "negative UTF-8 offset");
+    for (auto i = column.offset; i < end; ++i) {
+      const auto next = LoadOffset<Offset>(offsets, i + 1);
+      if (next < previous)
+        throw EngineError(ErrorCode::Invalid, list ? "descending list offsets" : "descending UTF-8 offsets");
+      previous = next;
+    }
+    return previous;
+  };
+  return column.offset_width == 8 ? validate.operator()<int64_t>() : validate.operator()<int32_t>();
+}
+
 void ValidateColumn(const Field& field, uint64_t rows, const Column& column, bool sink, bool check_nulls = true) {
   if (column.value_width && (!sink || field.type.id() != TypeId::Decimal128 ||
       field.type.precision() > 18 || (column.value_width != 4 && column.value_width != 8)))
@@ -250,14 +269,7 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
         if (column.offset_width != field.type.offset_width() ||
             column.offsets.size() < CheckedSize(Add(end, 1), column.offset_width))
           throw EngineError(ErrorCode::Invalid, "truncated list offsets");
-        auto previous = StringOffset(column, column.offset);
-        if (previous < 0) throw EngineError(ErrorCode::Invalid, "negative list offset");
-        for (auto i = column.offset; i < end; ++i) {
-          auto next = StringOffset(column, i+1);
-          if (next < previous) throw EngineError(ErrorCode::Invalid, "descending list offsets");
-          previous = next;
-        }
-        if (uint64_t(previous) > column.children->length)
+        if (uint64_t(ValidateOffsets(column, end, true)) > column.children->length)
           throw EngineError(ErrorCode::Invalid, "list offset exceeds child length");
       }
       break;
@@ -284,14 +296,7 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
       if (!rows && !end && !column.offsets.size()) break;
       if (column.offsets.size() < CheckedSize(Add(end, 1), column.offset_width))
         throw EngineError(ErrorCode::Invalid, "truncated UTF-8 offsets");
-      auto previous = StringOffset(column, column.offset);
-      if (previous < 0) throw EngineError(ErrorCode::Invalid, "negative UTF-8 offset");
-      for (auto i = column.offset; i < end; ++i) {
-        auto next = StringOffset(column, i+1);
-        if (next < previous) throw EngineError(ErrorCode::Invalid, "descending UTF-8 offsets");
-        previous = next;
-      }
-      bytes = previous;
+      bytes = ValidateOffsets(column, end, false);
       break;
     }
     case TypeId::Int8: case TypeId::UInt8: bytes = end; break;
