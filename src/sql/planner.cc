@@ -1666,28 +1666,97 @@ bool HasColumnRef(const ExprAst& ast) {
   return false;
 }
 
-// Match the bound inputs, including every join key and scan predicate.
 // Subqueries can use different aliases, even for two reads of one table.
+bool MatchScan(const Relation& a, const Relation& b, std::map<std::string, std::string>& names) {
+  if (!a.source || !b.source || a.source->object != b.source->object || a.columns.size() != b.columns.size())
+    return false;
+  const auto* left = FilteredScan(a.query);
+  const auto* right = FilteredScan(b.query);
+  if (!left || !right || !std::ranges::equal(left->values, right->values, detail::BoundExprEqual) ||
+      !std::ranges::equal(left->predicates, right->predicates, detail::BoundExprEqual)) return false;
+  for (size_t i = 0; i < a.columns.size(); ++i) names.emplace(a.columns[i].physical, b.columns[i].physical);
+  return true;
+}
+
+// Match the bound inputs, including every join key and scan predicate.
 bool MatchKeyJoin(const KeyJoin& inner, const KeyJoin& outer, std::map<std::string, std::string>& names) {
   auto match_input = [&](const Relation& a, const Relation& b) {
     if (a.key_join && b.key_join) {
       return SameQuery(a.query, a.key_join->joined) && SameQuery(b.query, b.key_join->joined) &&
              MatchKeyJoin(*a.key_join, *b.key_join, names);
     }
-    if (!a.source || !b.source || a.source->object != b.source->object || a.columns.size() != b.columns.size())
-      return false;
-    const auto* left = FilteredScan(a.query);
-    const auto* right = FilteredScan(b.query);
-    if (!left || !right || !std::ranges::equal(left->values, right->values, detail::BoundExprEqual) ||
-        !std::ranges::equal(left->predicates, right->predicates, detail::BoundExprEqual)) return false;
-    for (size_t i = 0; i < a.columns.size(); ++i) names.emplace(a.columns[i].physical, b.columns[i].physical);
-    return true;
+    return MatchScan(a, b, names);
   };
   return match_input(inner.fact, outer.fact) && match_input(inner.dim, outer.dim) &&
          std::ranges::equal(inner.on, outer.on, [&](const auto& a, const auto& b) {
            return names.at(a.first) == b.first && names.at(a.second) == b.second;
          });
 }
+
+// An extra lookup can change the join order. Compare the leaves and
+// equalities independently, declining ambiguous matches in self joins.
+bool LookupLeaves(const Relation& rel, std::map<uint64_t, const Relation*>& leaves) {
+  if (rel.key_join) {
+    return SameQuery(rel.query, rel.key_join->joined) &&
+           LookupLeaves(rel.key_join->fact, leaves) && LookupLeaves(rel.key_join->dim, leaves);
+  }
+  return rel.source && leaves.emplace(rel.source->object, &rel).second;
+}
+
+}  // namespace
+
+std::optional<LookupInput> MatchLookupInput(const Relation& inner, const Relation& outer, const GroupEnv& group) {
+  if (!outer.key_join || !SameQuery(outer.query, outer.key_join->joined)) return std::nullopt;
+  LookupInput input;
+  const auto& join = *outer.key_join;
+  if (ReadsWholeSource(inner) && ReadsWholeSource(join.fact) &&
+      inner.source->object == join.fact.source->object && inner.columns.size() == join.fact.columns.size()) {
+    for (size_t i = 0; i < inner.columns.size(); ++i)
+      input.names.emplace(inner.columns[i].physical, join.fact.columns[i].physical);
+    for (const auto& pair : join.on) input.keys.insert(pair.first);
+    return input;
+  }
+
+  // Reordered joins can present rows in a different order. Keep checked
+  // sums, computed inputs and order-sensitive reductions on their own path.
+  for (const auto& agg : group.aggs) {
+    const auto id = IdentifyAggregate(agg, inner.columns);
+    if (!id || id->first == detail::Op::Sum) return std::nullopt;
+  }
+  std::map<uint64_t, const Relation*> inside, outside;
+  if (!LookupLeaves(inner, inside) || !LookupLeaves(outer, outside) || outside.size() != inside.size() + 1)
+    return std::nullopt;
+  for (const auto& [object, leaf] : inside) {
+    auto found = outside.find(object);
+    if (found == outside.end() || !MatchScan(*leaf, *found->second, input.names)) return std::nullopt;
+    outside.erase(found);
+  }
+
+  const auto& extra = *outside.begin()->second;
+  if (!FilteredScan(extra.query)) return std::nullopt;
+  auto belongs_to_extra = [&](const std::string& name) {
+    return std::ranges::find(extra.columns, name, &ColumnRef::physical) != extra.columns.end();
+  };
+  std::set<std::pair<std::string, std::string>> expected, actual;
+  for (const auto& [a, b] : inner.equal)
+    expected.insert(std::minmax(input.names.at(a), input.names.at(b)));
+  std::set<std::string> lookup;
+  for (const auto& [a, b] : outer.equal) {
+    if (belongs_to_extra(a)) {
+      lookup.insert(a);
+      input.keys.insert(b);
+    } else if (belongs_to_extra(b)) {
+      lookup.insert(b);
+      input.keys.insert(a);
+    } else {
+      actual.insert(std::minmax(a, b));
+    }
+  }
+  if (expected != actual || !OneRowPerGroup(extra, lookup)) return std::nullopt;
+  return input;
+}
+
+namespace {
 
 // A grouped aggregate and a scalar aggregate over the same filtered
 // lookup can consume one join. Keep both reductions intact, including

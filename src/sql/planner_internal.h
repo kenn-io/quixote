@@ -276,6 +276,15 @@ bool SameQuery(const Query& a, const Query& b);
 // join or added column has been applied since it was read.
 bool ReadsWholeSource(const Relation& rel);
 
+// The outer relation holds the subquery's rows after one extra key lookup.
+// Names map each inner column to its outer copy. Keys are the columns of
+// those rows used to look up the extra input.
+struct LookupInput {
+  std::map<std::string, std::string> names;
+  std::set<std::string> keys;
+};
+std::optional<LookupInput> MatchLookupInput(const Relation& inner, const Relation& outer, const GroupEnv& group);
+
 // Query planner (implemented in planner.cc):
 Relation PlanQuery(PlannerState& st, const QueryAst& ast, const Relation* aggregate_parent = nullptr);
 

@@ -3254,53 +3254,25 @@ struct OuterRows {
   std::vector<std::string> keys;     // for each correlation, the outer copy of the subquery's column
 };
 
-// A subquery such as `(SELECT avg(l2.qty) FROM lines l2 WHERE l2.part = p.id)` reads,
-// for one outer row, every row of `lines` with that row's part. When the outer
-// relation is `lines` itself looked up in `part` by the same column, those are
-// exactly the outer rows with that part, and the subquery can be answered by
-// grouping the outer rows: no second read of `lines` is needed.
-//
-// That holds when:
-//   - the subquery reads one whole table, filtered by nothing but its
-//     correlation equalities, each between a plain column and an outer column;
-//   - the outer relation is an inner join on plain column equalities alone, of
-//     one whole read of that same table to an input in which no two rows share
-//     the join's columns. Each row of the table is then in the outer relation
-//     once or not at all;
-//   - each correlation's outer column equals, on every outer row, the outer
-//     relation's copy of the subquery's column;
-//   - those copies are the columns the join is on, all of them and no others.
-//     Rows that agree on them then meet the same row or none, so the outer
-//     relation holds all of a key's rows or none of them. And the join has
-//     dropped the rows in which one is null, which the subquery never reads:
-//     a correlation on another column could be null in an outer row, and
-//     grouping would then read a row that matches nothing.
-// A key with no outer row is never asked for.
-std::optional<OuterRows> OuterRowsOfSubquery(const Relation& rel, const Relation& inner, const CorrSplit& split) {
-  if (!rel.key_join || !SameQuery(rel.query, rel.key_join->joined)) return std::nullopt;
-  const Relation& rows = rel.key_join->fact;
-  if (!ReadsWholeSource(inner) || !ReadsWholeSource(rows) || inner.source->object != rows.source->object ||
-      inner.columns.size() != rows.columns.size()) {
-    return std::nullopt;
-  }
+// A lookup of a unique row keeps all rows with a given lookup key or
+// none, and drops null keys. If those are exactly the correlation keys,
+// each demanded group is present in full, including duplicate rows.
+// An additional nullable correlation could group rows that match nothing.
+std::optional<OuterRows> OuterRowsOfSubquery(const Relation& rel, const Relation& inner,
+                                             const CorrSplit& split, const GroupEnv& group) {
+  auto input = MatchLookupInput(inner, rel, group);
+  if (!input) return std::nullopt;
   OuterRows found;
   for (const auto& [outer_ast, inner_ast] : split.corr_eqs) {
     const ColumnRef* outer = PlainColumn(rel, outer_ast);
     const ColumnRef* own = PlainColumn(inner, inner_ast);
     if (!outer || !own) return std::nullopt;
-    const auto& copy = rows.columns[static_cast<size_t>(own - inner.columns.data())];
-    if (!EqualOnEveryRow(rel, outer->physical, copy.physical)) return std::nullopt;
-    if (std::ranges::find(rel.key_join->on, copy.physical, &std::pair<std::string, std::string>::first) ==
-        rel.key_join->on.end()) {
-      return std::nullopt;
-    }
-    found.keys.push_back(copy.physical);
+    const auto& copy = input->names.at(own->physical);
+    if (!EqualOnEveryRow(rel, outer->physical, copy)) return std::nullopt;
+    found.keys.push_back(copy);
   }
-  for (const auto& [row_column, looked_up] : rel.key_join->on) {
-    (void)looked_up;
-    if (std::ranges::find(found.keys, row_column) == found.keys.end()) return std::nullopt;
-  }
-  for (const auto& column : rows.columns) found.columns.push_back(column.physical);
+  if (std::set<std::string>(found.keys.begin(), found.keys.end()) != input->keys) return std::nullopt;
+  for (const auto& c : inner.columns) found.columns.push_back(input->names.at(c.physical));
   return found;
 }
 
@@ -3422,12 +3394,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
         (sel.having && AggregateReadsOuter(*sel.having, inner.columns, rel.columns))) {
       Fail(sq_ast.pos, "an aggregate in a correlated subquery cannot use outer columns", ErrorCode::NotImplemented);
     }
-    const auto outer_rows = OuterRowsOfSubquery(rel, inner, split);
-    // 1. Project correlation keys on inner & outer.
-    auto outer_key_names = AppendProjectedCols(st, rel, outer_key_exprs);
-    auto inner_key_names = AppendProjectedCols(st, inner, inner_key_exprs);
-
-    // 2. Collect raw aggregates from sel.items[0].expr and optional HAVING.
+    // 1. Collect raw aggregates from the select item and optional HAVING.
     GroupEnv genv;
     genv.active = true;
     genv.collect_aggs = true;
@@ -3451,6 +3418,11 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     genv.allow_bare_cols = true;
     (void)BindExpr(st, post_expr_ast, combined_collect, &genv);
     if (post_having_ast) (void)BindExpr(st, *post_having_ast, combined_collect, &genv, nullptr, Type::Boolean);
+
+    // 2. Match the inputs before projecting correlation keys on each side.
+    const auto outer_rows = OuterRowsOfSubquery(rel, inner, split, genv);
+    auto outer_key_names = AppendProjectedCols(st, rel, outer_key_exprs);
+    auto inner_key_names = AppendProjectedCols(st, inner, inner_key_exprs);
 
     // 3. Group inner by correlation keys, computing raw aggregates.
     std::vector<Expr> gb_keys;
@@ -3996,6 +3968,13 @@ ExprAst DecorrelateTupleInMark(PlannerState& st, Relation& rel, const ExprAst& i
   return finish_mark(negated ? in_val.Not() : std::move(in_val));
 }
 
+// The last projected key on each side is the IN value after coercion.
+// With two required values, NOT IN is an anti join even for an empty
+// group. Null correlation keys simply find no group.
+bool NonNullInValues(const Relation& outer, const Relation& inner) {
+  return !outer.query.schema().fields.back().nullable && !inner.query.schema().fields.back().nullable;
+}
+
 // Decorrelate top-level IN / NOT IN subquery conjunct with exact 3VL semantics.
 std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, const ExprAst& in_ast) {
   const bool negated = in_ast.flag;
@@ -4151,12 +4130,14 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
     auto outer_k = AppendProjectedCols(st, rel, {{std::move(pu.expr), pu.type}});
     auto inner_k = AppendProjectedCols(st, inner, {{std::move(yu.expr), yu.type}});
 
-    if (!negated) {
-      const bool flip = !st.inferred_params &&
-                        EstimateCardinality(rel.query) < EstimateCardinality(inner.query);
-      rel.query = flip
-          ? inner.query.Join(rel.query, inner_k, outer_k, JoinType::RightSemi)
-          : rel.query.Join(inner.query, outer_k, inner_k, JoinType::LeftSemi);
+    const bool flip = !st.inferred_params &&
+                      EstimateCardinality(rel.query) < EstimateCardinality(inner.query);
+    const JoinType type = negated ? JoinType::LeftAnti : JoinType::LeftSemi;
+    const bool needs_counts = negated && !NonNullInValues(rel, inner);
+    rel.query = flip
+        ? inner.query.Join(rel.query, inner_k, outer_k, FlipJoinType(type))
+        : rel.query.Join(inner.query, outer_k, inner_k, type);
+    if (!needs_counts) {
       RestoreRelationCols(rel);
       return std::nullopt;
     }
@@ -4167,11 +4148,6 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
     const std::string cnt_p = st.FreshCol("__nic");
     const std::string nn_p = st.FreshCol("__ninn");
     Query stats = inner.query.Select({CountRows().Alias(cnt_p), Col(inner_k[0]).Count().Alias(nn_p)});
-    const bool flip = !st.inferred_params &&
-                      EstimateCardinality(rel.query) < EstimateCardinality(inner.query);
-    rel.query = flip
-        ? inner.query.Join(rel.query, inner_k, outer_k, JoinType::RightAnti)
-        : rel.query.Join(inner.query, outer_k, inner_k, JoinType::LeftAnti);
     rel.query = rel.query.Join(stats, {}, {}, JoinType::Cross);
     Expr keep = Col(cnt_p).Equal(Lit(int64_t{0})).Or(
         Col(cnt_p).Equal(Col(nn_p)).And(Col(outer_k[0]).IsNotNull()));
@@ -4269,12 +4245,7 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
   inner_corr_exprs.emplace_back(std::move(yu.expr), yu.type);
   auto all_outer_keys = AppendProjectedCols(st, rel, std::move(outer_corr_exprs));
   auto all_inner_keys = AppendProjectedCols(st, inner, std::move(inner_corr_exprs));
-  std::vector<std::string> outer_corr_names(all_outer_keys.begin(), all_outer_keys.end() - 1);
-  std::vector<std::string> inner_corr_names(all_inner_keys.begin(), all_inner_keys.end() - 1);
-  const std::string outer_probe_name = all_outer_keys.back();
-  const std::string inner_val_name = all_inner_keys.back();
-
-  if (!negated) {
+  if (!negated || NonNullInValues(rel, inner)) {
     std::optional<Expr> residual;
     if (auto res_ast = CombineConjuncts(split.corr_other)) {
       std::vector<ColumnRef> combined = CombinedScope(inner.columns, rel.columns);
@@ -4289,12 +4260,18 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
     const bool flip = !st.inferred_params &&
                       (!residual || IsNonThrowingBound(combined_scope, *residual)) &&
                       EstimateCardinality(rel.query) < EstimateCardinality(inner.query);
+    const JoinType type = negated ? JoinType::LeftAnti : JoinType::LeftSemi;
     rel.query = flip
-        ? inner.query.Join(rel.query, all_inner_keys, all_outer_keys, JoinType::RightSemi, residual)
-        : rel.query.Join(inner.query, all_outer_keys, all_inner_keys, JoinType::LeftSemi, residual);
+        ? inner.query.Join(rel.query, all_inner_keys, all_outer_keys, FlipJoinType(type), residual)
+        : rel.query.Join(inner.query, all_outer_keys, all_inner_keys, type, residual);
     RestoreRelationCols(rel);
     return std::nullopt;
   }
+
+  std::vector<std::string> outer_corr_names(all_outer_keys.begin(), all_outer_keys.end() - 1);
+  std::vector<std::string> inner_corr_names(all_inner_keys.begin(), all_inner_keys.end() - 1);
+  const std::string outer_probe_name = all_outer_keys.back();
+  const std::string inner_val_name = all_inner_keys.back();
 
   // Correlated NOT IN with exact per-group 3VL:
   const std::string cnt_p = st.FreshCol("__nic");
