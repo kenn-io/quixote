@@ -10,7 +10,7 @@ C++20, and you can call it from Python or C++. Build a query by chaining
 methods such as `filter`, `join` and `group_by`, or by writing SQL. Quixote
 runs it on as many threads as you give it, and also ships an ADBC driver.
 
-Quixote is an alpha release (`0.3.0`), and its APIs will change.
+Quixote is an alpha release (`0.4.0`), and its APIs will change.
 Documentation is at [quixote.sh](https://quixote.sh/).
 
 ## Built by coding agents, and open to yours
@@ -25,7 +25,7 @@ The open question is how far that process can go. You can help answer it by
 pointing your own coding agent at one of the
 [open problems](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready)
 and spending your tokens on it. Current priorities are closing the remaining
-1.35x gap between the SQL planner and hand-written TPC-H plans
+1.25x gap between the SQL planner and hand-written TPC-H plans
 ([#119](https://github.com/kenn-io/quixote/issues/119),
 [#148](https://github.com/kenn-io/quixote/issues/148)) and improving scaling
 above 32 cores ([#120](https://github.com/kenn-io/quixote/issues/120),
@@ -39,12 +39,12 @@ DataFusion, and chDB (embedded ClickHouse) take unmodified SQL and plan every
 query themselves from scratch. **Quixote (plans)** runs hand-written physical
 plans, and Polars runs hand-written `LazyFrame` queries through its lazy
 optimizer. Both Quixote rows pass all 22 queries inside the same 8 GiB
-per-query memory budget (peaking at 2.7 GiB for SQL and 2.5 GiB for plans).
+per-query memory budget (peaking at 2.4 GiB for both SQL and plans).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://quixote.sh/assets/tpch-sf100-64c-summary-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="https://quixote.sh/assets/tpch-sf100-64c-summary-light.svg">
-  <img alt="TPC-H SF 100 total time at 64 cores: Quixote SQL (16.15 s), DuckDB 2.0.1 (30.15 s), DataFusion 55.0 (52.11 s), chDB 4.5.1 (54.04 s) on SQL; Quixote plans (11.97 s), Polars 2.2.0 plans (15.92 s) on hand-written plans" src="https://quixote.sh/assets/tpch-sf100-64c-summary-light.svg" width="760">
+  <img alt="TPC-H SF 100 total time at 64 cores: Quixote SQL (13.69 s), DuckDB 2.0.1 (30.15 s), DataFusion 55.0 (52.11 s), chDB 4.5.1 (54.04 s) on SQL; Quixote plans (10.93 s), Polars 2.2.0 plans (15.92 s) on hand-written plans" src="https://quixote.sh/assets/tpch-sf100-64c-summary-light.svg" width="760">
 </picture>
 
 <picture>
@@ -65,17 +65,17 @@ answer checked against reference results (`other_cpu <= 0.25%`).
 
 | Cores | Quixote (plans) | Quixote (SQL) | Polars 2.2.0 (plans) | DuckDB 2.0.1 (SQL) | DataFusion 55.0 (SQL) | chDB 4.5.1 (SQL) |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 64 | 11.97 s | 16.15 s | 15.92 s | 30.15 s | 52.11 s | 54.04 s |
-| 32 | 16.10 s | 20.26 s | 22.83 s | 37.69 s | 57.26 s | 68.97 s |
-| 16 | 28.14 s | 32.95 s | 41.58 s | 58.30 s | 91.49 s | 109.00 s |
-| 8 | 50.19 s | 58.11 s | 78.21 s | 98.98 s | 160.86 s | 192.93 s |
-| 4 | 97.52 s | 109.97 s | 147.45 s | 179.84 s | 283.60 s | 366.17 s |
-| 2 | 191.76 s | 213.84 s | 282.10 s | 343.63 s | timed out (90 min) | 700.87 s |
-| 1 | 382.37 s | 422.42 s | 543.98 s | 648.16 s | not run | timed out (90 min) |
+| 64 | 10.93 s | 13.69 s | 15.92 s | 30.15 s | 52.11 s | 54.04 s |
+| 32 | 15.09 s | 17.80 s | 22.83 s | 37.69 s | 57.26 s | 68.97 s |
+| 16 | 26.84 s | 29.38 s | 41.58 s | 58.30 s | 91.49 s | 109.00 s |
+| 8 | 48.60 s | 52.88 s | 78.21 s | 98.98 s | 160.86 s | 192.93 s |
+| 4 | 94.65 s | 101.93 s | 147.45 s | 179.84 s | 283.60 s | 366.17 s |
+| 2 | 186.54 s | 199.45 s | 282.10 s | 343.63 s | timed out (90 min) | 700.87 s |
+| 1 | 370.30 s | 395.97 s | 543.98 s | 648.16 s | not run | timed out (90 min) |
 
 The [benchmarks page](https://quixote.sh/benchmarks/) includes the per-query
 [hand-written plans vs. SQL comparison](https://quixote.sh/benchmarks/#hand-written-plans-vs-sql-sf-100-64-cores),
-8-thread Linux workstation and Apple M4 laptop numbers (SF 1 through SF 100),
+ClickBench (100M rows, 43 queries) and Apple M5 Max / Linux mini-PC results,
 and how to run the same comparison on your own machine.
 
 ## Quickstart

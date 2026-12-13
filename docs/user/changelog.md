@@ -10,33 +10,66 @@ published to PyPI.
 
 ## Unreleased
 
-- `ORDER BY` on two or more integer, date or timestamp columns is faster:
-  sorting 15 million orders by customer and then date takes about 2.0
-  seconds where it took about 2.8, and a window partitioned by one such
-  column and ordered by another finishes about a second sooner.
-- Added opt-in `python_tables=True` to `qe.sql()`, `qe.execute()`,
-  `Session.sql()` and `Session.execute()` (when `tables=` is omitted) to resolve
-  missing unqualified table names from the caller's Python locals and globals.
-  All SQL entry points stay catalog-and-`tables=`-only by default, and
-  `CREATE VIEW` still reads only catalog objects. With `python_tables=True`, any
-  Polars `DataFrame`/`Series`, Arrow PyCapsule producer or Quixote
-  `Query`/`Result`/`Batch` works directly in `FROM` without calling `register()`
-  first. Added `qe.from_polars()` / `Session.from_polars()`, an actionable error
-  when a `polars.LazyFrame` is passed without `.collect()`, and recursive Arrow
-  normalization so nested Polars columns such as `list[str]`, structs with
-  strings, `list[Categorical]` and maps with string views or dictionary keys
-  import cleanly.
-- `ORDER BY` and window functions over a Parquet table are faster when the
-  rows carry a decimal column of up to 18 digits: sorting 15 million orders
-  with their total price takes about 1.8 seconds where it took about 3.2.
-- String hashing on Windows now uses a word-at-a-time 64-bit hash across
-  grouping, joins, string deduplication, and spill files, and spill staging
-  buffers scale to match sort frame sizes to cut spill I/O system calls.
-- Vortex scans that read string columns let Vortex evaluate simple filters on
-  its compressed data and return only the matching rows. Comparisons, string
-  equality, `IN`, `BETWEEN` and null tests qualify. On eight threads TPC-H Q19
-  over Vortex files runs about 4 times as fast, and Q12 and Q10 about twice as
-  fast.
+## 0.4.0
+
+<small>2026-12-13</small>
+
+Broad SQL dialect expansion, opt-in direct querying of local Polars and Arrow
+tables, ClickBench 43-query support, parallel radix sorting and window
+partitioning, radix-partitioned SwissTable grouping, and Parquet/Vortex/Arrow
+performance and memory improvements across 118 merged pull requests since 0.3.0.
+The Python, C++, and SQL interfaces remain experimental and will change.
+
+- **Direct Polars & Arrow SQL querying.** Added opt-in `python_tables=True` to
+  `qe.sql()`, `qe.execute()`, `Session.sql()` and `Session.execute()` (when
+  `tables=` is omitted) to resolve missing unqualified table names from the
+  caller's Python locals and globals (catalog objects and `tables=` remain the
+  default, and `CREATE VIEW` reads only catalog objects). Added
+  `qe.from_polars()` / `Session.from_polars()`, an actionable error when a
+  `polars.LazyFrame` is passed without `.collect()`, and recursive Arrow
+  normalization for nested Polars columns (`list[str]`, structs with strings,
+  `list[Categorical]`, and maps with string views or dictionary keys).
+- **Broader SQL dialect & functions.** Added `ROLLUP`, `CUBE`, `GROUPING SETS`
+  and `GROUPING()`, `QUALIFY`, `GROUP BY ALL`, `SELECT DISTINCT ON`, named
+  `WINDOW` clauses, `percent_rank()`, `cume_dist()`, `ntile(n)`, `bool_and` and
+  `bool_or` aggregates and windows, `sum(DISTINCT)` and `avg(DISTINCT)`,
+  `TRY_CAST` (with C++ `Expr::TryCast` and Python `expr.try_cast`), `SIMILAR TO`
+  and regex operators (`~`, `!~`, `~*`, `!~*`), non-literal `LIKE`/`ILIKE` with
+  `ESCAPE`, quantified `ANY`/`SOME`/`ALL` and tuple `IN`/`NOT IN` subqueries,
+  `IN`/`EXISTS` in `OR`/`NOT`/`CASE`/`SELECT`/`HAVING`, runtime interval
+  arithmetic and multi-unit `date_diff`, `extract` (`dow`, `doy`, `week`,
+  `quarter`, `epoch`), `date_trunc` (`week`, `quarter`), statement-consistent
+  `current_date`, `current_timestamp`, `now()` and `today()`, date/time/string
+  casts with DuckDB-aligned rounding, string functions (`left`, `right`, `lpad`,
+  `rpad`, `repeat`, `reverse`, `initcap`, `ascii`, `chr`, `translate`, `strpos`,
+  `instr`, `position`), `greatest`, `least`, `ifnull`, `nvl`, `iff`, `typeof`,
+  scalar math functions and `//` integer division, and aggregates inside window
+  `PARTITION BY` and `ORDER BY`.
+- **Parallel sorting, windows & grouping.** Parallelized stable radix ordering
+  for full sorts and windows, halved 64-bit sort index entries and skipped
+  already-ordered radix passes, parallelized sort output materialization and
+  independent window partitions, and added typed window accumulation with
+  streaming partition retirement. Enabled radix-partitioned grouping on
+  SwissTable with interned string IDs, lock-free query memory allocation,
+  transparent huge page hints on Linux, lower peak memory on high-cardinality
+  `GROUP BY` and `COUNT(DISTINCT)`, faster string/binary hash joins, and faster
+  regex NFA execution, `REPLACE` and `SPLIT_PART`.
+- **SQL planner improvements.** Added selective `HAVING` join sizing, reused
+  joined rows for correlated aggregates, simplified non-nullable `NOT IN`,
+  deferred wide lookup columns until after ranking grouped results, skipped
+  redundant `GROUP BY` keys, and shrunk inner join builds with broader filter
+  pushdown. On 64-core AMD EPYC 7763 TPC-H SF 100, unmodified SQL dropped from
+  16.15 s (`2.7 GiB` peak) to 13.69 s (`2.4 GiB` peak), and hand-written plans
+  dropped from 11.97 s to 10.93 s.
+- **Parquet, Vortex, Arrow & Windows.** Reduced Parquet writer CPU time and
+  peak working memory, added AVX2 unpacking for 1-to-24-bit Parquet dictionary
+  indices, decoded narrow dictionary integers directly into output buffers,
+  cut scratch memory on filtered Parquet string and dictionary reads, and reused
+  matching Parquet schemas across files. Added compressed string filter pushdown
+  and join-key pre-filtering on Vortex scans plus Vortex profile attribution,
+  faster Arrow string/binary/list imports and Python profile exports, 64-bit
+  word-at-a-time string hashing on Windows, and cancellation race fixes in ADBC
+  scripts and SQL startup.
 
 ## 0.3.0
 
