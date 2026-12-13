@@ -4226,7 +4226,7 @@ bool SafeGroupProjection(const BoundExpr& e) {
 std::optional<GroupTopK> BindGroupTopK(const BoundPlan& group, auto next, auto end) {
   if (group.keys.empty() || next == end) return {};
   const BoundPlan* projection = nullptr;
-  std::optional<GroupTopK::CountFilter> having;
+  GroupTopK::CountFilter having{};
   if ((*next)->order.empty()) {
     projection = next->get();
     if (projection->aggregate || projection->window || projection->single_row || projection->row_limit ||
@@ -4246,7 +4246,8 @@ std::optional<GroupTopK> BindGroupTopK(const BoundPlan& group, auto next, auto e
       const size_t index = col.column - group.keys.size();
       const auto op = BaseAggregateOp(group.values[index]->op);
       if (op != Op::Count && op != Op::CountRows) return {};
-      having = GroupTopK::CountFilter{index, lit.value, swapped, pred.op == Op::LessEqual};
+      if (index >= UINT32_MAX) return {};
+      having = GroupTopK::CountFilter{lit.value, static_cast<uint32_t>(index), swapped, pred.op == Op::LessEqual};
     }
     ++next;
   }
@@ -4263,8 +4264,10 @@ std::optional<GroupTopK> BindGroupTopK(const BoundPlan& group, auto next, auto e
     if (expr.op != Op::Column) return {};
     column = expr.column;
   }
-  if (std::ranges::any_of(group.schema.fields, [](const auto& f) { return f.type.is_nested(); })) return {};
-  return GroupTopK{column, size_t(rows + offset), key.descending, key.nulls_first, keep_ties, having};
+  if (column > UINT32_MAX ||
+      std::ranges::any_of(group.schema.fields, [](const auto& f) { return f.type.is_nested(); })) return {};
+  return GroupTopK{static_cast<uint32_t>(column), static_cast<uint16_t>(rows + offset),
+                   key.descending, key.nulls_first, keep_ties, having};
 }
 
 void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,

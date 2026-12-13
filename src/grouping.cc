@@ -2437,8 +2437,8 @@ bool GroupState::KeepTopK(const GroupTopK& top, size_t step_rows) {
     // the original filter downstream still removes the extra rows.
     if (top.having) {
       auto passes = [&](size_t row) {
-        return top.having->Accepts(std::bit_cast<int64_t>(
-            accumulators_[row * aggregate_count_ + top.having->aggregate].count));
+        return top.having.Accepts(std::bit_cast<int64_t>(
+            accumulators_[row * aggregate_count_ + top.having.aggregate].count));
       };
       const bool a = passes(i), b = passes(j);
       if (!a || !b) return a;

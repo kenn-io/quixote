@@ -122,17 +122,19 @@ struct SumFilter;
 struct GroupDistinctSummary;
 struct GroupTopK {
   static constexpr size_t max_rows = 128;
-  size_t column, rows;
-  bool descending, nulls_first, keep_ties = false;
   struct CountFilter {
-    size_t aggregate;
-    int64_t constant;
-    bool swapped, inclusive;
+    int64_t constant = 0;
+    uint32_t aggregate = UINT32_MAX;
+    bool swapped = false, inclusive = false;
+    explicit operator bool() const { return aggregate != UINT32_MAX; }
     bool Accepts(int64_t count) const {
       return count == constant ? inclusive : (count < constant) != swapped;
     }
   };
-  std::optional<CountFilter> having;
+  uint32_t column;
+  uint16_t rows;
+  bool descending, nulls_first, keep_ties = false;
+  CountFilter having{};
 };
 
 // Dense payloads are independent of SwissTable slot order.
@@ -395,6 +397,7 @@ struct SumFilter {
   std::optional<Batch> Reduce(const std::shared_ptr<QueryBudget>&, BudgetResource*,
                               const GroupState&, size_t begin, size_t count) const;
 };
+static_assert(sizeof(GroupTopK) <= sizeof(SumFilter));
 
 // Pool small interned strings and map nodes. An oversized key must not set
 // the arena's next chunk size when the map then allocates a small node.
