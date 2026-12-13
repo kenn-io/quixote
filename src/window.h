@@ -18,5 +18,5 @@ struct WindowPlan {
   std::vector<size_t> pass_through;
 };
 Invocation MakeWindowPipeline(std::shared_ptr<Input>, std::shared_ptr<const BoundPlan>,
-                              std::shared_ptr<OutputState>);
+                              std::shared_ptr<OutputState>, size_t contexts = 1);
 }  // namespace quixote::detail

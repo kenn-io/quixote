@@ -1900,6 +1900,47 @@ Still open at 64 cores:
 
 ## Sort and window throughput
 
+- **Parallel partitioned windows (#197).** Summing order prices by customer
+  with `OVER` took 33–36% less time. The same window with `ORDER BY`
+  on the order date took 50–56% less time. All three queries below ran
+  faster in all 14 pairs and matched DuckDB by row count and digest.
+
+  A and B are independent series of seven randomized pairs against
+  `f2a4f7cb`. Percentages are medians of paired changes. These
+  were SQL collections of 15M rows from SF 10 Parquet on shared Linux
+  x86-64 (`-O2`, 16 pinned CPU threads, two I/O threads, 4 GiB per query).
+
+  | Window by customer | Wall time A / B | CPU time A / B | Peak working memory before → after |
+  | --- | ---: | ---: | ---: |
+  | Sum prices | −35.7% / −32.5% | −22.1% / −20.2% | 690 → 699 MiB |
+  | Sum prices in date order | −56.2% / −49.7% | −22.8% / −17.4% | 752 → 766 MiB |
+  | Number rows in date order | −32.3% / −23.5% | −20.1% / −17.3% | 632 → 632 MiB |
+
+  Each context evaluates one range of complete partitions at a time.
+  The last partition in a sorted batch travels with the next range.
+  Completed ranges wait their turn to publish, which costs some memory.
+  Short batches, a partition spanning an entire batch or insufficient
+  room for the pending results switch the remaining input to one reader.
+  Unpartitioned windows, variable-width or nested columns, spill-enabled
+  runtimes and budgets below 64 MiB per context keep the serial evaluator.
+
+  Under heavy load the sum without `ORDER BY` fell from 988 to 661 ms
+  and from 867 to 595 ms. Voluntary context switches fell 76% and 81%.
+  In seven more pairs under lighter load the same sum fell from 495 to
+  259 ms, with 18% less CPU and 48% fewer voluntary switches. A profile
+  showed all 16 workers evaluating partitions. In separate traces, worker
+  condition waits fell from 80,012 to 16,782 and mutex waits in
+  `ThreadPool::Submit` from 11,817 to 5,470. Stacks left 14,053 and
+  8,270 switches unclassified.
+
+  In five control pairs, the 12,503-row sum took 4.1% longer (medians
+  5.67 and 5.72 ms). A single partition took 0.6% less time but used
+  4.2% more CPU. Unpartitioned rank took 6.1% less time. The customer
+  sum on one thread took 4.7% less time in three pairs. All 22 TPC-H
+  queries and the SIMD audit passed in four runs. Suite totals varied
+  with load (3.93 to 3.78 s and 3.75 to 3.07 s). Quiet-host and Apple
+  Silicon measurements remain open.
+
 - **Less serial work in radix sorts (#197).** The 15M-row date and key
   sort took 40% and 48% less time in two series of seven randomized
   pairs against `a1a29ba1`. It won 13 of 14 pairs. The table gives median

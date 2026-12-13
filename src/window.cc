@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "window.h"
 #include "nested.h"
+#include "sort.h"
 
 #include "kernels_ext.h"
 #include "vendor/arrow/bit_util.h"
@@ -486,9 +487,7 @@ class WindowState {
         return InvokeResult::Ready;
       }
       if (!eof) return InvokeResult::Waiting;
-      sealed_ = true;
-      partitions_.push_back(peer_base_ + peers_.size());
-      peers_.push_back(rows_);
+      Seal();
     }
     {
       std::lock_guard lock(output.mutex);
@@ -510,14 +509,26 @@ class WindowState {
     std::lock_guard lock(output.mutex);
     if (output.failed) return InvokeResult::Cancelled;
     if (output.stopped) return InvokeResult::Finished;
-    output.CountOutput(batch->num_rows());
-    if (output.max_buffered > 1) output.PushBatch(std::move(*batch));
-    else output.batch = std::move(batch);
-    output.Notify();
+    Publish(output, std::move(*batch));
     return InvokeResult::Ready;
   }
 
  private:
+  friend class PartitionWindows;
+
+  static void Publish(OutputState& output, Batch batch) {
+    output.CountOutput(batch.num_rows());
+    if (output.max_buffered > 1) output.PushBatch(std::move(batch));
+    else output.batch = std::move(batch);
+    output.Notify();
+  }
+
+  void Seal() {
+    sealed_ = true;
+    partitions_.push_back(peer_base_ + peers_.size());
+    peers_.push_back(rows_);
+  }
+
   struct PendingColumn {
     MutableBuffer values;
     MutableBuffer validity;
@@ -1047,22 +1058,209 @@ class WindowState {
   size_t rows_ = 0, position_ = 0, next_cell_ = 0, emit_count_ = 0;
   bool sealed_ = false;
 };
+
+// A sorted batch can end partway through a partition. Keep that suffix
+// for the next range. Every other partition in the range is complete, so
+// the usual evaluator can run independently, even for lag and lead.
+class PartitionWindows {
+ public:
+  PartitionWindows(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
+                   const Input& input, const BoundPlan& plan, size_t contexts, size_t chunk)
+      : resource_(std::move(resource)), budget_(std::move(budget)), input_(input), plan_(plan),
+        chunk_(chunk), jobs_(resource_.get()) {
+    // Leave room for each context to retain two input chunks and their
+    // results, plus growing peer and partition indexes. In particular a
+    // narrow sort input can feed many wide window columns.
+    WorkingBound range(budget_->state()->limit);
+    for (const auto* schema : {&input.schema, &plan.schema}) {
+      for (const auto& field : schema->fields) {
+        range.Add(chunk_, 2 * (ValueBitWidth(field.type) / 8 + 1));
+        range.Add(2 * (chunk_ / WindowState::quantum + 2), sizeof(Column));
+      }
+    }
+    range.Add(chunk_, 2 * (8 * sizeof(size_t) + 1));
+    range.Add(plan.window->functions.size(), sizeof(AggregateState));
+    range_bytes_ = std::max<uint64_t>(32U << 20, range.bytes());
+    jobs_.reserve(contexts);
+    for (size_t i = 0; i < contexts; ++i) jobs_.emplace_back(resource_.get());
+  }
+
+  InvokeResult Invoke(QueryState& query, OutputState& output, size_t index) {
+    if (output.stopped) return InvokeResult::Finished;
+    auto& job = jobs_[index];
+    if (!job.state && !job.serial) return Claim(query, output, job);
+    const bool head = job.ordinal == publish_.load(std::memory_order_acquire);
+    if (job.serial) {
+      if (!head) return InvokeResult::Waiting;
+      if (!job.state) {
+        ProfileScope work(output.op);
+        job.state.emplace(resource_, budget_, input_, plan_);
+        if (tail_) job.state->Append(query, std::move(*tail_));
+        if (remainder_ && remainder_->num_rows()) job.state->Append(query, std::move(*remainder_));
+        tail_.reset();
+        remainder_.reset();
+        return InvokeResult::Ready;
+      }
+      const auto result = job.state->Invoke(query, output);
+      if (result == InvokeResult::Finished) {
+        job.state.reset();
+        job.serial = false;
+      }
+      return result;
+    }
+
+    auto& state = *job.state;
+    if (state.CanEmit()) {
+      ProfileScope work(output.op, "Window.Partition");
+      if (auto batch = state.Emit()) job.ready.push_back(std::move(*batch));
+      if (state.CanEmit()) return InvokeResult::Ready;
+    }
+    if (!head) return InvokeResult::Waiting;
+    {
+      std::lock_guard lock(output.mutex);
+      if (output.failed) return InvokeResult::Cancelled;
+      if (output.stopped) return InvokeResult::Finished;
+      if (output.Full()) return output.BlockProducer();
+      WindowState::Publish(output, std::move(job.ready[job.next++]));
+    }
+    if (job.next == job.ready.size()) {
+      job.ready.clear();
+      job.next = 0;
+      job.state.reset();
+      publish_.store(job.ordinal + 1, std::memory_order_release);
+      query.Wake();
+    }
+    return InvokeResult::Ready;
+  }
+
+ private:
+  // At most one range per context. Only its owner touches the state and
+  // pending output. A later range yields until all earlier output is visible.
+  struct Job {
+    explicit Job(BudgetResource* resource) : ready(resource) {}
+    std::optional<WindowState> state;
+    std::pmr::vector<Batch> ready;
+    size_t ordinal = 0, next = 0;
+    bool serial = false;
+  };
+
+  size_t LastPartition(const Batch& batch) const {
+    const auto columns = Columns(batch);
+    const auto& spec = *plan_.window;
+    const size_t last = batch.num_rows() - 1;
+    size_t low = 0, high = last;
+    while (low < high) {
+      const size_t mid = low + (high - low) / 2;
+      bool equal = true;
+      for (size_t k = 0; k < spec.partition_keys; ++k) {
+        const auto c = spec.keys[k].column;
+        const auto type = input_.schema.fields[c].type;
+        if (Compare(type, Read(type, columns[c], mid), Read(type, columns[c], last))) {
+          equal = false;
+          break;
+        }
+      }
+      if (equal) high = mid;
+      else low = mid + 1;
+    }
+    return low;
+  }
+
+  InvokeResult Claim(QueryState& query, OutputState& output, Job& job) {
+    auto& source = *input_.channel;
+    if (source.internal_sink && !source.has_batch.load(std::memory_order_acquire) && !source.finished)
+      return InvokeResult::Waiting;
+    std::optional<Batch> batch;
+    bool wake = false;
+    {
+      std::lock_guard lock(source.mutex);
+      if (splitting_ || closed_) return InvokeResult::Waiting;
+      batch = source.TakeBatch(&wake);
+      if (!batch && !source.finished) return InvokeResult::Waiting;
+      splitting_ = true;
+    }
+    ProfileScope work(output.op);
+    if (batch && output.op) output.op->Input(batch->num_rows());
+    // A short tail, a partition covering a whole batch or pressure from
+    // another stage hands the suffix and all remaining input to one reader.
+    const auto& budget = *budget_->state();
+    const auto used = budget.used.load(std::memory_order_relaxed);
+    const auto room = budget.limit - std::min(budget.limit, used);
+    const auto split = batch && batch->num_rows() == chunk_ && room / jobs_.size() >= range_bytes_
+        ? LastPartition(*batch) : 0;
+    std::optional<Batch> previous;
+    if (split) {
+      previous = std::move(tail_);
+      const auto columns = Columns(*batch);
+      auto prefix = MakeSinkBatch(budget_, input_.schema, split, columns);
+      std::pmr::vector<Column> suffix(columns.begin(), columns.end(), resource_.get());
+      for (auto& col : suffix) col.offset += split;
+      tail_ = MakeSinkBatch(budget_, input_.schema, batch->num_rows() - split, suffix);
+      batch.emplace(std::move(prefix));
+    } else remainder_ = std::move(batch);
+    job.ordinal = issued_++;
+    job.serial = !split;
+    {
+      std::lock_guard lock(source.mutex);
+      closed_ = job.serial;
+      splitting_ = false;
+      wake |= !closed_ && (source.batch.has_value() || source.finished);
+    }
+    if (wake) query.Wake();
+    if (job.serial) return InvokeResult::Ready;
+    job.state.emplace(resource_, budget_, input_, plan_);
+    if (previous) job.state->Append(query, std::move(*previous));
+    job.state->Append(query, std::move(*batch));
+    job.state->Seal();
+    return InvokeResult::Ready;
+  }
+
+  std::shared_ptr<BudgetResource> resource_;
+  std::shared_ptr<QueryBudget> budget_;
+  const Input& input_;
+  const BoundPlan& plan_;
+  const size_t chunk_;
+  uint64_t range_bytes_;
+  std::pmr::vector<Job> jobs_;
+  std::atomic<size_t> publish_{0};
+  // The input channel's mutex protects these flags. Only the context
+  // that claimed the splitter accesses the unfinished partition.
+  bool splitting_ = false, closed_ = false;
+  std::optional<Batch> tail_, remainder_;
+  size_t issued_ = 0;
+};
 }  // namespace
 
 Invocation MakeWindowPipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
-                              std::shared_ptr<OutputState> output) {
+                              std::shared_ptr<OutputState> output, size_t contexts) {
+  const auto fixed = [](const Field& f) { return !f.type.is_nested() && !f.type.has_byte_offsets(); };
+  const bool eligible = contexts > 1 && plan->window->partition_keys &&
+      std::ranges::all_of(input->schema.fields, fixed) && std::ranges::all_of(plan->schema.fields, fixed);
+  struct Lazy {
+    std::once_flag init;
+    std::shared_ptr<PartitionWindows> parallel;
+    std::shared_ptr<WindowState> serial;
+  };
   return [input = std::move(input), plan = std::move(plan), output = std::move(output),
-          state = std::shared_ptr<WindowState>{}](QueryState& query, size_t index) mutable {
-    if (index) return InvokeResult::Waiting;
+          contexts, eligible, chunk = sort_step_rows.output,
+          lazy = std::make_shared<Lazy>()](QueryState& query, size_t index) {
+    if (!eligible && index) return InvokeResult::Waiting;
     if (query.IsTerminal()) return InvokeResult::Cancelled;
-    if (!state) {
+    std::call_once(lazy->init, [&] {
       ProfileScope init(output->op);
-      auto resource = std::make_shared<BudgetResource>(query.budget());
-      state = std::allocate_shared<WindowState>(ResourceAllocator<WindowState>(resource),
-          resource, query.budget(), *input, *plan);
-    }
-    const auto result = state->Invoke(query, *output);
-    if (result == InvokeResult::Finished) state.reset();
+      auto budget = query.budget();
+      auto resource = std::make_shared<BudgetResource>(budget);
+      if (eligible && budget->state()->limit / contexts >= (64U << 20) && !resource->ledger()->spill)
+        lazy->parallel = std::allocate_shared<PartitionWindows>(ResourceAllocator<PartitionWindows>(resource),
+            resource, budget, *input, *plan, contexts, chunk);
+      else
+        lazy->serial = std::allocate_shared<WindowState>(ResourceAllocator<WindowState>(resource),
+            resource, budget, *input, *plan);
+    });
+    if (lazy->parallel) return lazy->parallel->Invoke(query, *output, index);
+    if (index || !lazy->serial) return InvokeResult::Waiting;
+    const auto result = lazy->serial->Invoke(query, *output);
+    if (result == InvokeResult::Finished) lazy->serial.reset();
     return result;
   };
 }

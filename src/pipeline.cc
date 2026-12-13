@@ -3485,7 +3485,7 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
     bool restrict_memory, std::shared_ptr<JoinFilters> filters = {}, GroupOutput group_output = {}) {
   auto* op = output->op;
   if (plan->single_row) return {Timed(op, MakeSingleRowPipeline(std::move(input), std::move(plan), std::move(output), collect)), limit};
-  if (plan->window) return {MakeWindowPipeline(input, plan, output), limit};
+  if (plan->window) return {MakeWindowPipeline(input, plan, output, contexts), limit};
   if (!plan->order.empty())
     return {MakeSortPipeline(std::move(input), std::move(plan), std::move(output), collect, contexts), limit};
   if (collect && !output->internal_sink && input->table && !plan->predicates.empty() &&
@@ -4457,8 +4457,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     if (input->channel) {
       input->channel->consumer = stages.size();
       if (stage->window && contexts > 1 && limit / contexts >= (64U << 20)) {
-        // Window is single-context; a small double-buffer overlaps upstream Sort
-        // without retaining 8 batches while Sort still holds its input.
+        // Overlap sorted input with window evaluation while Sort retains its index.
         input->channel->max_buffered = 2;
         input->channel->max_buffered_rows = 2 * 32768;
       } else if (!stage->window && !stage->single_row &&

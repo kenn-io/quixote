@@ -693,6 +693,115 @@ void WindowPeersAcrossBatches() {
   CHECK(Values(result, 5) == (std::vector<Cell>{{}, 1, 1, 2, 2}));
 }
 
+// The first two sort chunks end inside different partitions. A long final
+// partition then covers two whole chunks before the short tail arrives.
+void PartitionedWindowsAcrossSortChunks() {
+  ScopedSortSteps steps({.output = 5});
+  const Schema schema{{{"a", Type::Int64, false, {}}, {"k", Type::Int64, true, {}},
+                       {"v", Type::Int64, false, {}}}, {}};
+  std::vector<Cell> groups, keys, values, sums, previous, numbers;
+  for (int64_t k : {1, 2, 3, 4, 5, 6}) {
+    const int64_t n = k == 5 ? 17 : 4;
+    for (int64_t i = 1; i <= n; ++i) {
+      groups.push_back((k - 1) / 3);
+      keys.push_back(k == 6 ? Cell{} : Cell{(k - 1) % 3});
+      values.push_back(i);
+      sums.push_back(n * (n + 1) / 2);
+      previous.push_back(i == 1 ? Cell{} : Cell{i - 1});
+      numbers.push_back(i);
+    }
+  }
+  const auto input = Table::FromBatches(schema, {FixtureBatch(schema, {groups, keys, values}, 3, true)});
+  auto runtime = MakeTestRuntime({4, 1, 512 << 20});
+  Session session(runtime, 384 << 20);
+  for (bool collect : {false, true}) {
+    auto query = session.FromSource(std::make_shared<BatchesSource>(input))
+        .Window({"a", "k"}, {}, {Col("v").Sum().Alias("s"), Col("v").Lag().Alias("prev"),
+                                  RowNumber().Alias("rn")});
+    std::optional<QueryProfile> profile;
+    auto result = collect ? query.Collect({.profile = true}) : [&] {
+      auto stream = query.Stream({.profile = true});
+      std::vector<Batch> batches;
+      while (auto batch = stream.Next()) batches.push_back(std::move(*batch));
+      profile = stream.profile();
+      return Table::FromBatches(query.schema(), std::move(batches));
+    }();
+    if (collect) profile = result.profile();
+    CHECK(Values(result, 0) == groups);
+    CHECK(Values(result, 1) == keys);
+    CHECK(Values(result, 2) == values);
+    CHECK(Values(result, 3) == sums);
+    CHECK(Values(result, 4) == previous);
+    CHECK(Values(result, 5) == numbers);
+    CHECK(profile && std::ranges::any_of(profile->spans, [](const TraceSpan& span) {
+      return span.name == "Window.Partition";
+    }));
+  }
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+// Drive two contexts on one worker. Finish the second range before allowing
+// the first to emit, with a peer group straddling the input boundary.
+void WindowRangesFinishOutOfOrder(bool cancel) {
+  using namespace quixote::detail;
+  ScopedSortSteps steps({.output = 5});
+  auto runtime = MakeTestRuntime({1, 1, 256 << 20});
+  Session session(runtime, 192 << 20);
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};
+  auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+  input->internal_sink = true;
+  input->max_buffered = 3;
+  input->PushBatch(FixtureBatch(schema, {{0, 0, 1, 1, 1}, {1, 2, 1, 2, 2}}, 3, true));
+  input->PushBatch(FixtureBatch(schema, {{1, 1, 2, 2, 2}, {2, 3, 1, 1, 2}}, 5, true));
+  input->PushBatch(FixtureBatch(schema, {{2, {}, {}}, {3, 1, 2}}, 1, true));
+  input->finished = true;
+  input->Notify();
+  auto plan = BindWindow(BindInput(schema), {"k"}, {{"v"}},
+      {Col("v").Sum().Alias("s"), Rank().Alias("r"), Col("v").Lead().Alias("next")}).upstream;
+  auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, 2);
+  std::vector<Batch> batches;
+  bool second_ready = false;
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t) {
+    if (!second_ready) {
+      CHECK(invoke(state, 0) == InvokeResult::Ready);
+      CHECK(invoke(state, 1) == InvokeResult::Ready);
+      CHECK(input->Count() == 1);
+      auto result = invoke(state, 1);
+      CHECK(result == InvokeResult::Ready);
+      while (result == InvokeResult::Ready) result = invoke(state, 1);
+      CHECK(result == InvokeResult::Waiting);
+      CHECK(!output->batch && !output->finished);
+      second_ready = true;
+      if (cancel) {
+        session.Cancel();
+        CHECK(invoke(state, 1) == InvokeResult::Cancelled);
+        return InvokeResult::Cancelled;
+      }
+    }
+    const auto later = invoke(state, 1);
+    const auto earlier = invoke(state, 0);
+    if (auto batch = output->TakeBatch()) batches.push_back(std::move(*batch));
+    if (output->finished) return InvokeResult::Finished;
+    CHECK(later == InvokeResult::Ready || earlier == InvokeResult::Ready);
+    return InvokeResult::Ready;
+  });
+  bool cancelled = false;
+  try { query->Wait(); }
+  catch (const EngineError& e) {
+    CHECK(cancel && e.code() == ErrorCode::Cancelled);
+    cancelled = true;
+  }
+  CHECK(cancelled == cancel && second_ready);
+  if (!cancel) {
+    auto result = Table::FromBatches(plan->schema, std::move(batches));
+    CHECK(Values(result, 2) == (std::vector<Cell>{1, 3, 1, 7, 7, 7, 10, 2, 2, 4, 7, 1, 3}));
+    CHECK(Values(result, 3) == (std::vector<Cell>{1, 2, 1, 2, 2, 2, 5, 1, 1, 3, 4, 1, 2}));
+    CHECK(Values(result, 4) == (std::vector<Cell>{2, {}, 2, 2, 2, 3, {}, 1, 2, 3, {}, 2, {}}));
+  }
+  invoke = {};
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
 void ShortQueryRunsDuringWindowReduction(bool ordered) {
   using namespace quixote::detail;
   auto runtime = MakeTestRuntime({1, 1, 16 << 20});
@@ -2827,6 +2936,9 @@ int main() {
   ShortQueryRunsDuringWindowReduction(false);
   ShortQueryRunsDuringWindowReduction(true);
   WindowPeersAcrossBatches();
+  PartitionedWindowsAcrossSortChunks();
+  WindowRangesFinishOutOfOrder(false);
+  WindowRangesFinishOutOfOrder(true);
   WindowLargeLiteralDefaults();
   WindowStreamingPartitionsBoundedMemory();
   WindowStreamingRetiresMidBatchPartitions();
