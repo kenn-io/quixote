@@ -146,6 +146,45 @@ std::vector<const BoundPlan*> FlattenStages(const BoundPlan& top) {
   return stages;
 }
 
+// SQL projects a temporary join key beside the original column. Both names
+// refer to the same input slot, even when only the original is selected.
+bool IsKeyAlias(const BoundPlan& plan, size_t column, size_t key) {
+  if (column == key) return true;
+  if (Classify(plan) != StageKind::Project) return false;
+  const auto& value = *plan.values[column];
+  const auto& match = *plan.values[key];
+  return value.op == Op::Column && match.op == Op::Column && value.column == match.column;
+}
+
+// An inner join emits only matched pairs. Gather a key once from the probe
+// and let the next stage read that slot under either name. This also lets a
+// later join's runtime filter reach the probe scan through a build key.
+// Floating-point equality does not imply identical bits (e.g. signed zero).
+std::vector<std::pair<size_t, size_t>> FoldJoinKeys(const JoinPlan& join, const BoundPlan& consumer,
+                                                   ColMask& needed) {
+  std::vector<std::pair<size_t, size_t>> aliases;
+  const auto kind = Classify(consumer);
+  if (join.type != JoinType::Inner || (kind != StageKind::Project && kind != StageKind::Aggregate))
+    return aliases;
+  const auto nleft = join.left.plan->schema.fields.size();
+  for (size_t k = 0; k < join.left_keys.size(); ++k) {
+    const auto key = join.left_keys[k];
+    if (join.schema.fields[key].type.is_floating()) continue;
+    // Prefer a probe alias already in the output over a temporary key.
+    size_t probe = key;
+    for (size_t i = 0; i < nleft && !needed[probe]; ++i) {
+      if (needed[i] && IsKeyAlias(*join.left.plan, i, key)) probe = i;
+    }
+    for (size_t c = nleft; c < needed.size(); ++c) {
+      if (!needed[c] || !IsKeyAlias(*join.right.plan, c - nleft, join.right_keys[k])) continue;
+      needed[probe] = 1;
+      needed[c] = 0;
+      aliases.emplace_back(c, probe);
+    }
+  }
+  return aliases;
+}
+
 void JoinInputNeeds(const JoinPlan& join, const ColMask& out_needed, ColMask& need_left, ColMask& need_right) {
   const size_t nleft = join.left.plan->schema.fields.size();
   const size_t nright = join.right.plan->schema.fields.size();
@@ -202,6 +241,7 @@ ColMask AnalyzeChild(const JoinChild& child, const ColMask& out_needed,
     input_kept = cur;
   } else if (child.input->join) {
     ColMask need_left, need_right;
+    FoldJoinKeys(*child.input->join, *stages.front(), cur);
     JoinInputNeeds(*child.input->join, cur, need_left, need_right);
     (void)AnalyzeChild(child.input->join->left, need_left, shared_needed);
     (void)AnalyzeChild(child.input->join->right, need_right, shared_needed);
@@ -383,6 +423,7 @@ PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed,
   } else if (child.input->join) {
     const auto& join = *child.input->join;
     const size_t old_nleft = join.left.plan->schema.fields.size();
+    const auto aliases = FoldJoinKeys(join, *stages.front(), cur);
     ColMask need_left, need_right;
     JoinInputNeeds(join, cur, need_left, need_right);
     auto pl = PruneChild(join.left, need_left, shared_remap);
@@ -417,6 +458,7 @@ PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed,
 
     input_kept = cur;
     input_map = BuildSlots(input_kept);
+    for (auto [column, probe] : aliases) input_map.slots[column] = input_map.slots[probe];
     new_join->schema = SelectSchema(join.schema, input_map.cols);
     const size_t unproj = LeftOnly(join.type) ? new_nleft
                         : RightOnly(join.type) ? new_nright

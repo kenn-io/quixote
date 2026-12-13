@@ -165,10 +165,18 @@ struct EquivMember {
   std::optional<double> ndv;
 };
 
+struct LookupFilter {
+  Query query;
+  std::string key;
+  size_t leaf;
+  double rows;
+};
+
 struct EquivClass {
   std::vector<EquivMember> members;  // at most 1 canonical member per leaf
   uint32_t leaf_mask = 0;            // valid when leaves.size() <= 32
   Position pos{};
+  std::optional<LookupFilter> lookup;
 };
 
 struct DirectEq {
@@ -193,6 +201,7 @@ struct JoinTreeNode {
   double base_rows = 0.0;
   double cost = 0.0;
   bool has_parquet_probe = false;
+  bool repeatable = false;
   std::set<size_t> leaf_set;
 };
 
@@ -615,6 +624,13 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
     node.base_rows = leaf_stats[leaf_idx].base_rows;
     node.cost = 0.0;
     node.has_parquet_probe = leaf_stats[leaf_idx].has_parquet_probe;
+    // A streaming limit can disable shared materialization. Only reuse
+    // non-throwing filters and projections on repeatable inputs.
+    const auto& data = detail::QueryAccess::Data(leaves[leaf_idx].query);
+    const auto& plan = *data.plan;
+    node.repeatable = leaf_filter_safe[leaf_idx] && (data.input->table || data.input->scan) &&
+                      !plan.upstream && !plan.aggregate && !plan.window && !plan.row_limit &&
+                      !plan.single_row && plan.order.empty();
     node.leaf_set.insert(leaf_idx);
     tree_nodes.push_back(std::move(node));
     return id;
@@ -1101,7 +1117,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
   for (size_t i = 0; i < n; ++i) saved_leaf_cols[i] = leaves[i].columns;
 
   auto materialize = [&](auto&& self, int node_id) -> Relation {
-    const auto& node = tree_nodes[node_id];
+    auto& node = tree_nodes[node_id];
     if (node.is_leaf) return std::move(leaves[node.leaf_idx]);
 
     Relation left_rel = self(self, node.left);
@@ -1119,7 +1135,10 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
     };
 
     // Emit one join key per equivalence class spanning both sides.
-    for (const auto& ec : equiv_classes) {
+    const auto& build = tree_nodes[node.right];
+    const LookupFilter* reduction = nullptr;
+    std::string build_key;
+    for (auto& ec : equiv_classes) {
       const EquivMember* m1 = nullptr;
       const EquivMember* m2 = nullptr;
       for (const auto& m : ec.members) {
@@ -1130,10 +1149,30 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         push_unique_eq(
             MakePhysicalColAst(saved_leaf_cols[m1->leaf][m1->col_idx], ec.pos),
             MakePhysicalColAst(saved_leaf_cols[m2->leaf][m2->col_idx], ec.pos));
+
+        // When several tables look up the same filtered key, the original
+        // join already restricts the probe. Restrict the other build too,
+        // so its remaining join keys can filter the probe scan earlier.
+        if (!build.repeatable || ec.members.size() < 3) continue;
+        const auto& key = saved_leaf_cols[m2->leaf][m2->col_idx].physical;
+        // Halving the build saves two probe costs per row. Spend at most
+        // one on the smaller index and one probing it from the build.
+        if (ec.lookup && s1.count(ec.lookup->leaf) && build.is_leaf &&
+            kBuildCost * ec.lookup->rows <= kProbeCost * build.rows &&
+            (!reduction || ec.lookup->rows < reduction->rows)) {
+          reduction = &*ec.lookup;
+          build_key = key;
+        } else if (!ec.lookup && build.rows <= build.base_rows / 2 &&
+                   std::ranges::any_of(right_rel.keys, [&](const auto& dep) {
+                     return dep.unique && dep.key.size() == 1 && dep.key.front() == key;
+                   })) {
+          ec.lookup = LookupFilter{right_rel.query, key, m2->leaf, build.rows};
+        }
       }
     }
 
     // Consume direct equalities connecting s1 and s2.
+    const auto plain_keys = eqs.size();
     std::vector<ExprAst> join_residuals;
     for (size_t i = 0; i < multi.size(); ++i) {
       auto& pi = multi[i];
@@ -1158,6 +1197,12 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       }
     }
 
+    if (reduction && eqs.size() > 1) {
+      right_rel.query = right_rel.query.Join(reduction->query, {build_key}, {reduction->key}, JoinType::LeftSemi);
+    } else {
+      node.repeatable = tree_nodes[node.left].repeatable && build.repeatable && plain_keys > 0 &&
+                        plain_keys == eqs.size() && join_residuals.empty();
+    }
     return ExecuteInnerJoinPair(st, std::move(left_rel), std::move(right_rel), eqs, join_residuals);
   };
 
