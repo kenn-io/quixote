@@ -8,6 +8,19 @@ import quixote as qe
 from runtime_factory import make_runtime
 
 
+def _register_source(session, name, table, workers, *, max_chunksize=None):
+    # Small tables run on one context; Arrow streams keep parallel Top-K active.
+    if workers > 1:
+        batches = table.to_batches(max_chunksize=max_chunksize)
+        session.register(name, session.from_arrow(pa.RecordBatchReader.from_batches(table.schema, batches)))
+    else:
+        session.register(name, table)
+
+
+def _has_parallel_merge(result):
+    return any(span["name"] == "TopK.Merge" for span in result.profile.spans)
+
+
 @pytest.mark.parametrize("workers", [1, 4])
 @pytest.mark.parametrize("dtype", [pa.string(), pa.large_string()])
 @pytest.mark.parametrize("order, expected", [
@@ -22,9 +35,11 @@ def test_string_cutoff_in_sliced_batch(workers, dtype, order, expected):
             None, "", "\0", prefix + "a", prefix]
     table = pa.table({"k": pa.array(["skip", *keys], dtype), "id": range(-1, 12)}).slice(1)
     with make_runtime(cpu_threads=workers) as rt, qe.Session(rt) as session:
-        session.register("t", table)
+        _register_source(session, "t", table, workers)
         query = session.sql(f"SELECT id FROM t ORDER BY k {order} LIMIT 4 OFFSET 1")
-        assert pa.table(query.collect(max_contexts=workers))["id"].to_pylist() == expected
+        result = query.collect(max_contexts=workers, profile=True)
+        assert _has_parallel_merge(result) == (workers > 1)
+        assert pa.table(result)["id"].to_pylist() == expected
 
 
 @pytest.mark.parametrize("workers", [1, 4])
@@ -37,9 +52,11 @@ def test_binary_cutoff_uses_unsigned_bytes_then_secondary_key(workers, dtype):
         "id": range(len(keys)),
     })
     with make_runtime(cpu_threads=workers) as rt, qe.Session(rt) as session:
-        session.register("t", table)
+        _register_source(session, "t", table, workers, max_chunksize=4)
         query = session.sql("SELECT id FROM t ORDER BY k DESC NULLS LAST, score LIMIT 2 OFFSET 1")
-        assert pa.table(query.collect(max_contexts=workers))["id"].to_pylist() == [7, 2]
+        result = query.collect(max_contexts=workers, profile=True)
+        assert _has_parallel_merge(result) == (workers > 1)
+        assert pa.table(result)["id"].to_pylist() == [7, 2]
 
 
 @pytest.mark.parametrize("dtype, low, high", [
@@ -55,9 +72,11 @@ def test_dense_integer_cutoff_with_secondary_key(dtype, low, high):
         "id": range(8),
     })
     with make_runtime(cpu_threads=4) as rt, qe.Session(rt) as session:
-        session.register("t", table)
+        _register_source(session, "t", table, 4, max_chunksize=4)
         query = session.sql("SELECT id FROM t ORDER BY k DESC, s LIMIT 2 OFFSET 1")
-        assert pa.table(query.collect(max_contexts=4))["id"].to_pylist() == [3, 7]
+        result = query.collect(max_contexts=4, profile=True)
+        assert _has_parallel_merge(result)
+        assert pa.table(result)["id"].to_pylist() == [3, 7]
 
 
 @pytest.mark.parametrize("workers", [1, 4])
@@ -70,9 +89,11 @@ def test_float_cutoff_and_stable_zero(workers, dtype, order, expected):
     keys = [2.0, -0.0, float("nan"), 0.0, -1.0, float("nan"), None, -0.0]
     table = pa.table({"k": pa.array(keys, dtype), "id": range(len(keys))})
     with make_runtime(cpu_threads=workers) as rt, qe.Session(rt) as session:
-        session.register("t", table)
+        _register_source(session, "t", table, workers, max_chunksize=4)
         query = session.sql(f"SELECT id FROM t ORDER BY k {order} LIMIT 4 OFFSET 1")
-        assert pa.table(query.collect(max_contexts=workers))["id"].to_pylist() == expected
+        result = query.collect(max_contexts=workers, profile=True)
+        assert _has_parallel_merge(result) == (workers > 1)
+        assert pa.table(result)["id"].to_pylist() == expected
 
 
 @pytest.mark.parametrize("order, expected", [
@@ -85,13 +106,19 @@ def test_parallel_cutoff_keeps_wide_rows_across_batches(order, expected):
         "phrase": ["a", "b", None, "", "z", "z", "a", None, "z", "z"],
         **{f"v{i}": [100 * i + row for row in range(10)] for i in range(103)},
     })
-    batches = pa.Table.from_batches(table.to_batches(max_chunksize=5))
     with make_runtime(cpu_threads=4) as rt, qe.Session(rt) as session:
-        session.register("t", batches)
+        _register_source(session, "t", table, 4, max_chunksize=5)
         query = session.sql(f"SELECT * FROM t ORDER BY {order} LIMIT 3 OFFSET 1")
         assert pa.table(query.stream(max_contexts=4)).equals(table.take(expected))
+        _register_source(session, "t", table, 4, max_chunksize=5)
+        collected = session.sql(f"SELECT * FROM t ORDER BY {order} LIMIT 3 OFFSET 1").collect(
+            max_contexts=4, profile=True
+        )
+        assert _has_parallel_merge(collected)
+        assert pa.table(collected).equals(table.take(expected))
+        _register_source(session, "t", table, 4, max_chunksize=5)
         empty = session.sql(f"SELECT * FROM t ORDER BY {order} LIMIT 0 OFFSET 1")
-        assert pa.table(empty.collect()).equals(table.slice(0, 0))
+        assert pa.table(empty.collect(max_contexts=4)).equals(table.slice(0, 0))
 
 
 def test_string_cutoff_spills_across_tied_runs(tmp_path):
