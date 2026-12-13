@@ -156,10 +156,16 @@ def test_empty_groups(session):
 
 
 def test_distinct_precedes_limit(session):
-    table = pa.table(session.sql("""
+    base = """
         SELECT DISTINCT city, code, count(*) AS n FROM shops JOIN sales ON id = shop
-        GROUP BY id, city, code ORDER BY n LIMIT 3
-    """).collect())
+        GROUP BY id, city, code ORDER BY n
+    """
+    table = pa.table(session.sql(base + " LIMIT 3").collect())
     assert table.sort_by([("city", "ascending"), ("code", "ascending")]).to_pydict() == {
         "city": ["east", "east", "west"], "code": ["1", "bad", "1"], "n": [2, 2, 2],
     }
+    # Only three distinct rows exist; skipping three must return none even
+    # though 512 groups satisfy the late-lookup threshold before deduplication.
+    past_end = pa.table(session.sql(base + " LIMIT 3 OFFSET 3").collect())
+    assert past_end.num_rows == 0
+    assert past_end.schema == table.schema
