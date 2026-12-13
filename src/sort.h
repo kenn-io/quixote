@@ -89,14 +89,14 @@ class RowOrder {
 // value, with a bit for null. Rows that tie on the first of them are then
 // ordered by the rest in the same passes, without going back to the columns.
 //
-// Every pass is stable and the rows start in source order, so rows equal on
-// every key keep that order. Runs are ordered one at a time, so the working
-// memory is two index entries a row however many rows tie. One step does at
-// most `quantum` visits of a row or a batch.
+// Every pass is stable, so rows equal on every key keep their source order.
+// The sort uses two index entries per row and, for the parallel first word,
+// a histogram per slice. Later runs reuse the indexes one run at a time.
+// Each step or slice visits at most `quantum` rows or batches.
 class KeyOrder {
  public:
   struct Key { std::size_t column; Type type; bool descending, nulls_first; };
-  enum class Status : uint8_t { Working, Sorted, TooLarge };
+  enum class Status : uint8_t { Working, Parallel, Sorted, TooLarge };
   // Whether every key has a type this sorts.
   static bool Supports(std::span<const Key> keys);
   // `batch_numbers` orders the batches: the source order is by batch number, then row.
@@ -105,11 +105,14 @@ class KeyOrder {
   ~KeyOrder();
   KeyOrder(const KeyOrder&) = delete;
   KeyOrder& operator=(const KeyOrder&) = delete;
-  // `rows` holds one entry for each row of the batches, in any order. TooLarge
-  // says a batch or the batch count is beyond a 32-bit number, and leaves
-  // `rows` alone. Otherwise the storage of `rows` is released once the batches
-  // have been looked over, and Sorted returns it in key order.
-  Status Step(std::pmr::vector<SortRow>& rows);
+  // TooLarge leaves any existing prefix of the input index alone for the
+  // comparison sort. Otherwise release it after inspecting the batches,
+  // and return every row in key order on Sorted.
+  // On Parallel, run each slice exactly once, in any order, before the
+  // next Step. Each slice visits at most quantum rows.
+  Status Step(std::pmr::vector<SortRow>& rows, bool parallel = false);
+  std::size_t slices() const { return count_ ? 1 + (count_ - 1) / quantum_ : 0; }
+  void RunSlice(std::size_t slice);
 
  private:
   struct Entry { uint64_t word; uint32_t batch, row; };
@@ -139,8 +142,17 @@ class KeyOrder {
   bool Advance(uint32_t& key, uint32_t& part, uint64_t word) const;
   void Begin(const Range& range);
   void SortSmall();
-  void BeginPass();
+  void BeginPass(bool pad = true);
   Entry* Side(bool scratch) const;
+
+  struct Slice {
+    std::array<std::size_t, 256> offsets;
+    uint64_t differing, low, high;
+  };
+  Status AdvanceSlices();
+  Slice* slices_ = nullptr;
+  std::size_t digit_ = 0, prefix_ = 0;
+  uint64_t word_base_ = 0;
 
   std::pmr::memory_resource* resource_;
   std::pmr::vector<KeyState> keys_;

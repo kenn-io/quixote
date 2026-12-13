@@ -379,6 +379,7 @@ class SortState {
     if (mode == EmitMode::Done) return collect_ ? InvokeResult::Waiting : InvokeResult::Finished;
     if (mode == EmitMode::ParallelCollect) return ParallelCollectStep(query, index);
     if (mode == EmitMode::ParallelStream) return ParallelStreamStep(query, index);
+    if (order_remaining_.load(std::memory_order_acquire)) return OrderSlice(query);
     if (index != 0) return InvokeResult::Waiting;
     if (external_ && external_->merge_count) return MergeStep(query);
     if (external_ && external_->flush && sorted_) return WriteRun(query);
@@ -476,7 +477,13 @@ class SortState {
         batches_.push_back(*batch);
         batch_numbers_.push_back(batch_ordinal);
         if (ranks_ && !ranks_->Append(*plan_, *batch)) ranks_.reset();
-        for (uint64_t row = 0; row < batch->num_rows(); ++row) order_.rows.push_back({index, row});
+        // KeyOrder builds its index in source order from the batches.
+        // Only the heap transition, spill thresholds and dictionary sort
+        // need an index during input. A dictionary can give up mid-batch.
+        if (external_ || plan_->row_limit || ranks_) {
+          for (uint64_t row = 0; row < batch->num_rows(); ++row) order_.rows.push_back({index, row});
+          indexed_batches_ = batches_.size();
+        }
         MaybeFlush();
         query.Wake();
         return InvokeResult::Ready;
@@ -507,12 +514,31 @@ class SortState {
         if (sorted_) ranks_.reset();
       } else if (keys_ || (!compared_ && KeyOrder::Supports(order_keys_))) {
         if (!keys_) keys_.emplace(resource_.get(), order_keys_, batches_, batch_numbers_);
-        const auto status = keys_->Step(order_.rows);
+        const bool parallel = contexts_ > 1 && input_finished_ && (!external_ || !external_->flush);
+        const auto status = keys_->Step(order_.rows, parallel);
+        if (status == KeyOrder::Status::Parallel) {
+          order_remaining_.store(keys_->slices(), std::memory_order_relaxed);
+          order_available_.store(keys_->slices(), std::memory_order_release);
+          query.Wake();
+          return InvokeResult::Ready;
+        }
         if (status != KeyOrder::Status::Working) keys_.reset();
         sorted_ = status == KeyOrder::Status::Sorted;
         compared_ = status == KeyOrder::Status::TooLarge;
       } else {
         compared_ = true;
+        // A batch or batch count beyond 32 bits needs the comparison
+        // sort. Complete any missing part of its index in bounded steps.
+        if (indexed_batches_ < batches_.size()) {
+          const auto count = batches_[indexed_batches_].num_rows();
+          const auto end = next_row_ + std::min<uint64_t>(count - next_row_, kEmitChunkRows);
+          for (; next_row_ < end; ++next_row_) order_.rows.push_back({indexed_batches_, next_row_});
+          if (next_row_ == count) {
+            ++indexed_batches_;
+            next_row_ = 0;
+          }
+          return InvokeResult::Ready;
+        }
         std::size_t comparisons = 0;
         sorted_ = order_.Step([&](const SortRow& left, const SortRow& right) {
           if (++comparisons % 4096 == 0 && query.IsTerminal())
@@ -594,6 +620,22 @@ class SortState {
  private:
   static constexpr std::size_t kEmitChunkRows = 32768;
   enum class EmitMode : uint8_t { Pending, Serial, ParallelCollect, ParallelStream, Done };
+
+  InvokeResult OrderSlice(QueryState& query) {
+    // Acquire a slice before touching keys_. A late caller may find
+    // the pass finished, or claim a slice of the next published pass.
+    auto available = order_available_.load(std::memory_order_relaxed);
+    do {
+      if (!available) return InvokeResult::Waiting;
+    } while (!order_available_.compare_exchange_weak(available, available - 1,
+                  std::memory_order_acquire, std::memory_order_relaxed));
+    ProfileScope phase(output_->op, "Sort.Radix");
+    keys_->RunSlice(available - 1);
+    // Context zero can resume Step once all writes are visible.
+    if (order_remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) query.Wake();
+    return InvokeResult::Ready;
+  }
+
   struct EmitSlot {
     std::optional<Batch> batch;
     std::size_t begin = 0, count = 0;
@@ -1337,6 +1379,7 @@ class SortState {
     ext.destination.reset();
     ext.flush = false;
     order_ = RowOrder(resource_.get());
+    indexed_batches_ = 0;
     compared_ = false;
     std::pmr::vector<Batch>(resource_.get()).swap(batches_);
     std::pmr::vector<uint64_t>(resource_.get()).swap(batch_numbers_);
@@ -1592,12 +1635,14 @@ class SortState {
   std::size_t contexts_ = 1;
   std::pmr::vector<Batch> batches_;
   RowOrder order_;
+  std::size_t indexed_batches_ = 0;
   std::shared_ptr<ExternalSort> external_;
   std::optional<SortRanks> ranks_;
   // The keys for `keys_`, which orders the rows unless a key's type or a batch's
   // size is beyond it. `compared_` says this run fell back to comparing rows.
   std::vector<KeyOrder::Key> order_keys_;
   std::optional<KeyOrder> keys_;
+  std::atomic<std::size_t> order_available_{0}, order_remaining_{0};
   bool compared_ = false;
   std::pmr::vector<uint64_t> batch_numbers_;
   std::pmr::vector<Batch> buffered_;
@@ -2546,6 +2591,7 @@ void KeyOrder::Pack() {
 
 KeyOrder::~KeyOrder() {
   std::pmr::polymorphic_allocator<Entry> allocator(resource_);
+  if (slices_) std::pmr::polymorphic_allocator<Slice>(resource_).deallocate(slices_, slices());
   if (entries_) allocator.deallocate(entries_, count_);
   if (scratch_) allocator.deallocate(scratch_, count_);
   if (batch_order_) allocator.deallocate(batch_order_, batches_.size());
@@ -2652,16 +2698,16 @@ void KeyOrder::SortSmall() {
   }
 }
 
-// Chooses the bytes that differ within the range, lowest first. An odd count
-// takes one more pass on a byte that does not, so the rows end where they began.
-void KeyOrder::BeginPass() {
+// A subrange must end on its original side. A pass over the whole row
+// index can instead exchange the two buffers.
+void KeyOrder::BeginPass(bool pad) {
   pass_count_ = 0;
   uint8_t same = 8;
   for (uint8_t byte = 0; byte < 8; ++byte) {
     if ((differing_ >> (8 * byte)) & 0xFF) passes_[pass_count_++] = byte;
     else same = byte;
   }
-  if (pass_count_ % 2) passes_[pass_count_++] = same;
+  if (pad && pass_count_ % 2) passes_[pass_count_++] = same;
   pass_ = 0;
   in_scratch_ = false;
   position_ = range_.begin;
@@ -2675,7 +2721,93 @@ KeyOrder::Entry* KeyOrder::Side(bool scratch) const {
   return scratch ? scratch_ : entries_;
 }
 
-KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& rows) {
+// Only the first word spans the whole index. Later words of tied runs
+// keep the depth-first traversal and reuse the same scratch buffer.
+void KeyOrder::RunSlice(std::size_t slice) {
+  auto& local = slices_[slice];
+  const auto begin = slice * quantum_;
+  const auto end = begin + std::min(quantum_, count_ - begin);
+  if (phase_ == Phase::Fill) {
+    uint64_t differing = 0, low = UINT64_MAX, high = 0;
+    for (auto i = begin; i < end; ++i) {
+      auto& entry = entries_[i];
+      entry.word = Word(entry, 0, 0);
+      differing |= entry.word ^ first_word_;
+      low = std::min(low, entry.word);
+      high = std::max(high, entry.word);
+    }
+    local.differing = differing;
+    local.low = low;
+    local.high = high;
+    return;
+  }
+  const auto shift = 8 * passes_[pass_];
+  const auto digit = [&](const Entry& e) { return ((e.word - word_base_) >> shift) & 0xFF; };
+  auto& offsets = local.offsets;
+  if (phase_ == Phase::Count) {
+    offsets.fill(0);
+    for (auto i = begin; i < end; ++i) ++offsets[digit(entries_[i])];
+  } else {
+    for (auto i = begin; i < end; ++i) scratch_[offsets[digit(entries_[i])]++] = entries_[i];
+  }
+}
+
+KeyOrder::Status KeyOrder::AdvanceSlices() {
+  auto budget = quantum_;
+  if (phase_ == Phase::Fill) {
+    auto& total = slices_[0];
+    for (; position_ < slices() && budget; --budget) {
+      const auto& slice = slices_[position_++];
+      differing_ |= slice.differing;
+      total.low = std::min(total.low, slice.low);
+      total.high = std::max(total.high, slice.high);
+    }
+    if (position_ < slices()) return Status::Working;
+    BeginPass(false);
+    // A small signed range crossing zero can differ in all eight bytes.
+    // Subtract the minimum only for digit selection, preserving the
+    // original word for ties, null flags and text continuations.
+    const auto bytes = (std::bit_width(total.high - total.low) + 7) / 8;
+    if (bytes < pass_count_) {
+      word_base_ = total.low;
+      pass_count_ = bytes;
+      for (uint8_t i = 0; i < bytes; ++i) passes_[i] = i;
+    }
+  } else if (phase_ == Phase::Count) {
+    // All earlier slices of a digit precede this one, irrespective of who
+    // finishes first. All earlier digits precede every slice of this digit.
+    for (; digit_ < 256; ++digit_) {
+      for (; position_ < slices(); ++position_) {
+        if (!budget) return Status::Working;
+        prefix_ += std::exchange(slices_[position_].offsets[digit_], prefix_);
+        --budget;
+      }
+      position_ = 0;
+    }
+    phase_ = Phase::Scatter;
+    return Status::Parallel;
+  } else {
+    std::swap(entries_, scratch_);
+    ++pass_;
+  }
+  if (pass_ < pass_count_) {
+    digit_ = prefix_ = 0;
+    phase_ = Phase::Count;
+    return Status::Parallel;
+  }
+  std::pmr::polymorphic_allocator<Slice>(resource_).deallocate(std::exchange(slices_, nullptr), slices());
+  position_ = run_begin_ = 0;
+  // If this word contains every key, stability has already resolved
+  // every tie. Text and wide decimals can have further words.
+  const auto& first = keys_.front();
+  const bool complete = first.packed == keys_.size() ||
+      (keys_.size() == 1 && !first.has_nulls && first.kind != Kind::Text && first.kind != Kind::WideDecimal);
+  phase_ = complete ? Phase::Next : Phase::Runs;
+  return Status::Working;
+}
+
+KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& rows, bool parallel) {
+  if (slices_) return AdvanceSlices();
   std::pmr::polymorphic_allocator<Entry> allocator(resource_);
   auto budget = quantum_;
   // Visits up to the budget of rows from `position_`, and returns where it stopped.
@@ -2712,7 +2844,6 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& rows) {
           budget -= std::min(budget, keys_.size());
         }
         if (position_ < batches_.size()) break;
-        if (rows.size() != count_) throw EngineError(ErrorCode::Internal, "sort index does not match its batches");
         std::pmr::vector<SortRow>(rows.get_allocator()).swap(rows);
         if (!count_) {
           phase_ = Phase::Done;
@@ -2794,6 +2925,20 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& rows) {
         if (build_batch_ == batches_.size()) {
           if (batch_order_) allocator.deallocate(std::exchange(batch_order_, nullptr), batches_.size());
           Begin({0, count_, 0, 0});
+          if (parallel && phase_ == Phase::Fill && count_ > quantum_) {
+            // Reserve both row buffers before the optional histograms.
+            // With little headroom keep the serial pass and its fixed offsets.
+            try {
+              scratch_ = allocator.allocate(count_);
+              slices_ = std::pmr::polymorphic_allocator<Slice>(resource_).allocate(slices());
+            } catch (const EngineError& error) {
+              if (error.code() != ErrorCode::ResourceLimit) throw;
+            }
+            if (slices_) {
+              first_word_ = Word(entries_[0], 0, 0);
+              return Status::Parallel;
+            }
+          }
         }
         break;
       }

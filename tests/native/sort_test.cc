@@ -208,7 +208,8 @@ void EofWakeCanRunCancellationHook() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
-void IndependentQueryRunsDuringSorting(bool cancel = false, std::size_t after_steps = 4) {
+void IndependentQueryRunsDuringSorting(bool cancel = false, std::size_t after_steps = 4,
+                                       bool between_slices = false) {
   using namespace quixote::detail;
   auto runtime = MakeTestRuntime({1, 1, 64 << 20});
   Session large(runtime, 32 << 20), small(runtime, 1 << 20);
@@ -218,7 +219,8 @@ void IndependentQueryRunsDuringSorting(bool cancel = false, std::size_t after_st
   const auto batch = FixtureBatch(schema, {values});
   auto channel = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
   auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"x"}}));
-  auto invoke = MakeSortPipeline(std::make_shared<Input>(schema, channel), plan, output, false);
+  auto invoke = MakeSortPipeline(std::make_shared<Input>(schema, channel), plan, output, false,
+                                 between_slices ? 2 : 1);
   std::shared_ptr<QueryState> independent;
   std::size_t supplied = 0, sorting_steps = 0;
   uint64_t delivered = 0;
@@ -238,7 +240,10 @@ void IndependentQueryRunsDuringSorting(bool cancel = false, std::size_t after_st
     }
     // Admit a separate query after EOF, while a bounded sort of eight full
     // batches must still be unfinished. One CPU worker must rotate queries.
-    if (sorting_steps == after_steps) {
+    // Drive a second context on this same worker. It first accepts work
+    // when the sort publishes the first set of radix slices.
+    if (!independent && (between_slices ? invoke(state, 1) == InvokeResult::Ready
+                                        : sorting_steps == after_steps)) {
       independent = RuntimeAccess::Start(small, [&](QueryState&, std::size_t) {
         ran_before_output = !saw_output;
         if (cancel) large.Cancel();
@@ -301,6 +306,29 @@ void SortStepsBoundComparisonsAndPreserveRows() {
   CHECK(ledger->stats().working_live_bytes == 0);
 }
 
+// Finish slices in reverse order. Ties must still follow the source,
+// including those that need another word to break them.
+std::size_t FinishKeyOrder(quixote::detail::KeyOrder& order, std::pmr::vector<quixote::detail::SortRow>& rows,
+                           std::size_t count, bool parallel) {
+  using Status = quixote::detail::KeyOrder::Status;
+  std::size_t steps = 1;
+  bool ran_slices = false;
+  while (true) {
+    const auto status = order.Step(rows, parallel);
+    if (status == Status::Sorted) break;
+    CHECK(status != Status::TooLarge);
+    CHECK(++steps < 100 * count);
+    if (status == Status::Parallel) {
+      CHECK(order.slices() > 1);
+      for (std::size_t i = order.slices(); i-- > 0;) order.RunSlice(i);
+      ran_slices = true;
+    }
+  }
+  CHECK(ran_slices == parallel);
+  CHECK(rows.size() == count);
+  return steps;
+}
+
 // Sorts shuffled batches of nullable integer, date and wide decimal keys in every
 // direction and null placement, and checks each result against a stable
 // comparison sort of the same rows. A small quantum makes every pass resume.
@@ -313,7 +341,7 @@ void KeyOrderMatchesStableComparisonSort() {
   std::vector<std::vector<std::vector<Cell>>> cells;
   uint64_t state = 88172645463325252ULL;
   const auto next = [&] { state ^= state << 13; state ^= state >> 7; state ^= state << 17; return state; };
-  for (std::size_t rows : {1, 0, 2000, 257, 3000, 65}) {
+  for (std::size_t rows : {1, 0, 509, 129, 513, 65}) {
     std::vector<std::vector<Cell>> columns(3);
     for (std::size_t r = 0; r < rows; ++r) {
       columns[0].push_back(next() % 11 == 0 ? Cell{} : Cell{int64_t(next() % 7) - 3});
@@ -337,6 +365,9 @@ void KeyOrderMatchesStableComparisonSort() {
     std::vector<KeyOrder::Key> keys;
     const std::size_t first = variant % 3, count = 1 + variant / 3 % 3;
     const unsigned flags = variant / 9;
+    // Skip duplicate cases that differ only in flags for absent keys.
+    const unsigned mask = (1u << count) - 1;
+    if (flags & ~(mask | (mask << 3))) continue;
     for (std::size_t k = 0; k < count; ++k) {
       const auto column = (first + k) % 3;
       keys.push_back({column, schema.fields[column].type, bool(flags >> k & 1), bool(flags >> (3 + k) & 1)});
@@ -350,21 +381,69 @@ void KeyOrderMatchesStableComparisonSort() {
       }
       return false;
     });
-    for (std::size_t quantum : {std::size_t{97}, std::size_t{1} << 16}) {
+    for (const auto& [quantum, parallel] : {std::pair{53u, false}, {53u, true}, {65536u, false}}) {
       std::pmr::vector<SortRow> rows(&resource);
-      for (std::size_t b = 0; b < batches.size(); ++b)
-        for (uint64_t r = 0; r < batches[b].num_rows(); ++r) rows.push_back({b, r});
+      if (!parallel) {
+        for (std::size_t b = 0; b < batches.size(); ++b)
+          for (uint64_t r = 0; r < batches[b].num_rows(); ++r) rows.push_back({b, r});
+      }
       CHECK(KeyOrder::Supports(keys));
       KeyOrder order(&resource, keys, batches, numbers, quantum);
-      std::size_t steps = 1;
-      while (order.Step(rows) != KeyOrder::Status::Sorted) CHECK(++steps < 100 * expected.size());
-      CHECK((steps > 100) == (quantum == 97));
-      CHECK(rows.size() == expected.size());
+      const auto steps = FinishKeyOrder(order, rows, expected.size(), parallel);
+      CHECK((steps > 100) == (quantum == 53));
       for (std::size_t i = 0; i < rows.size(); ++i)
         CHECK(rows[i].batch == expected[i].batch && rows[i].row == expected[i].row);
     }
   }
   CHECK(ledger->stats().working_live_bytes == 0);
+}
+
+// Crossing zero changes the high bytes of every signed word. These values
+// span three bytes after subtracting the minimum, with ties across slices.
+void SignedKeysAcrossSlices() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  std::vector<Cell> values;
+  for (int i = 0; i < 23; ++i) values.insert(values.end(), {0, -1, 65535, -65536});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  const auto input = FixtureBatch(schema, {values}, 3);
+  std::array columns{Columns(input).front()};
+  // A validity bitmap would pack the key with its null flag and subtract
+  // the minimum before the parallel radix pass sees the signed values.
+  columns.front().validity = {};
+  const std::array batches{MakeBatch(budget, schema, input.num_rows(), columns)};
+  const std::array<uint64_t, 1> numbers{0};
+  const std::array keys{KeyOrder::Key{0, Type::Int64, true, false}};
+  BudgetResource resource(budget);
+  // More slices than the step budget forces the min/max reduction and
+  // the prefix of each digit to resume mid-way.
+  KeyOrder order(&resource, keys, batches, numbers, 7);
+  std::pmr::vector<SortRow> rows(&resource);
+  FinishKeyOrder(order, rows, values.size(), true);
+  std::size_t next = 0;
+  for (std::size_t first : {2, 0, 1, 3})
+    for (std::size_t i = first; i < values.size(); i += 4) CHECK(rows[next++].row == i);
+}
+
+void TextContinuationsAcrossSlices() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Utf8, false, {}}}, {}};
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  BudgetResource resource(budget);
+  constexpr std::array<std::string_view, 4> words{"abcdefgzz", "abcdefg", "abcdefga", "abcdefgaa"};
+  constexpr std::size_t count = 100;
+  const std::array columns{MakeStrings(budget, count, 4, [&](std::size_t i) -> StringValue {
+    return words[i % words.size()];
+  })};
+  const std::array batches{MakeBatch(budget, schema, count, columns)};
+  const std::array<uint64_t, 1> numbers{0};
+  const std::array keys{KeyOrder::Key{0, Type::Utf8, false, false}};
+  KeyOrder order(&resource, keys, batches, numbers, 19);
+  std::pmr::vector<SortRow> rows(&resource);
+  FinishKeyOrder(order, rows, count, true);
+  std::size_t next = 0;
+  for (std::size_t first : {1, 2, 3, 0})
+    for (std::size_t i = first; i < count; i += words.size()) CHECK(rows[next++].row == i);
 }
 
 // Half a million tied pairs once queued one range each, which took a third
@@ -387,10 +466,11 @@ void KeyOrderOrdersTiedRunsWithinTheIndexMemory() {
   BudgetResource resource(budget);
   {
     std::pmr::vector<SortRow> rows(&resource);
-    rows.reserve(count);
-    for (uint64_t r = 0; r < count; ++r) rows.push_back({0, r});
-    KeyOrder order(&resource, keys, batches, numbers);
-    while (order.Step(rows) != KeyOrder::Status::Sorted) {}
+    // Two row buffers fit, but 64 separate histograms do not. The same
+    // key order must finish with its serial passes and no input index.
+    KeyOrder order(&resource, keys, batches, numbers, 1024);
+    for (auto status = order.Step(rows, true); status != KeyOrder::Status::Sorted; status = order.Step(rows, true))
+      CHECK(status == KeyOrder::Status::Working);
     CHECK(rows.size() == count);
     // The pairs descend through the source and so does x within each pair: the order is the source reversed.
     for (uint64_t i = 0; i < count; ++i) CHECK(rows[i].row == count - 1 - i);
@@ -1992,13 +2072,19 @@ void ParallelSortMaterializeCollectAndStream() {
     Session session(runtime, 192 << 20);
     auto query = session.FromTable(input_table).Sort({{"k", false, false}});
     for (bool collect : {true, false}) {
-      Table result = collect ? query.Collect() : [&] {
+      Table result = collect ? query.Collect({.profile = true}) : [&] {
         std::vector<Batch> out;
         auto stream = query.Stream();
         while (auto b = stream.Next()) out.push_back(std::move(*b));
         return Table::FromBatches(schema, std::move(out));
       }();
       CHECK(result.num_rows() == kTotal);
+      if (collect) {
+        CHECK(result.profile());
+        CHECK(std::ranges::any_of(result.profile()->spans, [](const TraceSpan& span) {
+          return span.name == "Sort.Radix";
+        }));
+      }
       size_t pos = 0;
       for (const auto& batch : result.batches()) {
         const auto cols = Columns(batch);
@@ -2663,8 +2749,11 @@ int main() {
   IndependentQueryRunsDuringSorting(true);
   // Late in the ordering: eight batches take about thirty steps.
   IndependentQueryRunsDuringSorting(true, 24);
+  IndependentQueryRunsDuringSorting(true, 0, true);
   SortStepsBoundComparisonsAndPreserveRows();
   KeyOrderMatchesStableComparisonSort();
+  SignedKeysAcrossSlices();
+  TextContinuationsAcrossSlices();
   KeyOrderOrdersTiedRunsWithinTheIndexMemory();
   KeyOrderSpreadsBatchWorkOverSteps();
   SortedRowsCopyWithoutRoomForTheBatchTable();

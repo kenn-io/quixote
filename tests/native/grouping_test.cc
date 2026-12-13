@@ -1105,6 +1105,57 @@ struct MergeInput : quixote::detail::ScanPlan {
   }
 };
 
+// Hold the input distribution fixed and take memory away only after both
+// contexts finish scanning. The first spill frame must still fit.
+void SpillAtGroupMerge() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  constexpr int64_t sums = 8;
+  std::vector<Expr> aggregates;
+  for (int64_t j = 0; j < sums; ++j)
+    aggregates.push_back(Col("k").Add(Lit(j)).Sum().Alias("s" + std::to_string(j)));
+  std::vector<Cell> keys;
+  Rows expected;
+  // Just over a power of two, so the projected merge needs another doubling.
+  for (int64_t i = 0; i < 257; ++i) {
+    const auto key = i << 20;
+    keys.emplace_back(key);
+    expected.push_back({key});
+    for (int64_t j = 0; j < sums; ++j) expected.back().push_back(2 * (key + j));
+  }
+  const auto path = MakeTestDirectory("quixote-group-merge");
+  constexpr size_t limit = 1 << 20, headroom = 96 << 10;
+  for (bool pressure : {false, true}) {
+    // One worker runs both contexts, so only one invocation can see the transition.
+    auto runtime = MakeTestRuntime({1, 1, 8 << 20, path});
+    Session session(runtime, limit);
+    auto input = std::make_shared<MergeInput>(FixtureBatch(schema, {keys}));
+    auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, aggregates));
+    auto output = std::make_shared<OutputState>();
+    auto invoke = MakePipeline(std::make_shared<Input>(input), plan, output, true, 2, limit).invoke;
+    bool merging = false;
+    auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+      MutableBuffer held;
+      if (!merging && input->finished == 2) {
+        merging = true;
+        CHECK(runtime->stats().total_spilled_bytes == 0);
+        if (pressure) {
+          const auto used = state.budget()->state()->used.load();
+          CHECK(used + headroom < limit);
+          held = MutableBuffer::Allocate(state.budget(), limit - used - headroom);
+        }
+      }
+      const auto result = invoke(state, index);
+      return output->table ? InvokeResult::Finished : result;
+    }, {}, [output] { output->Fail(); }, 2);
+    query->Wait();
+    CHECK(merging && output->table && SortedRows(*output->table) == expected);
+    CHECK((runtime->stats().total_spilled_bytes > 0) == pressure);
+    CHECK(runtime->stats().spilled_bytes == 0 && std::filesystem::is_empty(path));
+  }
+  CHECK(std::filesystem::remove(path));
+}
+
 void MergeYieldsAndCancels(bool cancel) {
   using namespace quixote::detail;
   const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
@@ -3236,6 +3287,7 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string_view(argv[1]) == "merge") {
       MergeAcrossManyContexts();
+      SpillAtGroupMerge();
       DistinctPrefixStreamClosedEarly();
       MergeInputsFreedBeforeOutput();
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)

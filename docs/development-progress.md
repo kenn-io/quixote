@@ -1900,6 +1900,51 @@ Still open at 64 cores:
 
 ## Sort and window throughput
 
+- **Parallel radix ordering (#197).** On SF 10 Parquet, the full `orders`
+  sort and both window queries finished faster in all 14 pairs. The table
+  gives median wall times in milliseconds and median **paired** CPU changes
+  for two independent series of seven randomized pairs against `c9f224bc`.
+  Both used SQL collection on shared Linux x86-64, `-O2`, 16 pinned CPU
+  threads, two I/O threads and a 4 GiB query budget. Every result matched
+  the DuckDB reference by row count and digest.
+
+  | Query | Series A (ms) | Series B (ms) | CPU A / B |
+  | --- | ---: | ---: | ---: |
+  | `o_orderkey` ordered by date and key, 15M rows | 1,828 → 892 | 1,859 → 745 | −0.6% / −4.5% |
+  | `sum(o_totalprice) OVER (PARTITION BY o_custkey)`, 15M rows | 1,636 → 947 | 1,606 → 947 | +4.6% / +0.2% |
+  | `rank() OVER (ORDER BY c_acctbal DESC)`, 1.5M rows | 149 → 90 | 147 → 83 | +0.9% / −0.8% |
+
+  The full sort uses about 0.46 MiB more peak working memory (632 MiB
+  total). Median voluntary context switches fell from 20,550 to 4,014
+  and from 21,698 to 4,538. In a separate pair of context-switch traces,
+  worker condition waits fell from 13,818 to 1,717 and mutex waits in
+  `ThreadPool::Submit` from 2,575 to 305. Stacks left 2,689 and 1,398
+  switches unclassified. Individual sort times ranged from 670 to 1,300 ms.
+
+  On one thread the full sort fell from 2,089 to 1,863 ms (three pairs).
+  At 16 threads sorting by customer alone fell from 1,251 to 485 ms
+  (seven pairs). A 12,503-row sort immediately afterwards slowed from
+  2.86 to 4.01 ms in those pairs. In isolation its medians went from
+  4.29 to 4.24 and 4.36 to 4.02 ms. In three separate profiles after
+  the large query the small sort ordered its keys serially. Median minor
+  page faults rose from 29 to 609 and scan CPU from 1.39 to 1.89 ms. With glibc's
+  mmap threshold fixed at 32 MiB both builds took about 4.3 ms. The
+  cause is unresolved. The engine leaves allocator settings unchanged.
+
+  All 22 TPC-H queries and the SIMD audit passed in each guard run. Suite
+  totals moved in opposite directions under load (4.00 to 3.07 s, 3.59
+  to 4.06 s). These are Linux screening results. Apple Silicon and
+  quiet-host measurements remain open.
+
+  Unlimited in-memory sorts skip the input index that `KeyOrder` would
+  discard unless dictionary sorting needs it. Contexts process the first
+  key word in slices of up to 65,536 rows. Prefix sums in source order
+  preserve ties. If the histograms do
+  not fit, ordering continues serially. Subtracting the minimum for digit
+  selection reduced the balance sort from eight passes to three. Without
+  it, `rank()` used 37–42% more CPU in two earlier series. Later words of
+  tied runs, spill runs and the window calculations still run serially.
+
 - Parallel sort materialization (`feature/parallel-sort-materialize`): `SortState`
   now materializes sorted 32,768-row output chunks in parallel across all
   available contexts (direct indexed slots for collection and a bounded ordered
@@ -1930,8 +1975,8 @@ Still open at 64 cores:
     peak working memory 90 to 82 MiB.
   - TPC-H Q01-Q22 SF 10 (SQL, 16 threads): 22/22 passed, SIMD audit pass,
     total 2,612 to 2,622 ms (+0.38%).
-  Remaining gap: sort ingest and `KeyOrder` ordering still run on one context
-  (about 1.2 s of the 1.49 s remaining on `orders`), and `Window` still runs on
+  At that point sort ingest and `KeyOrder` ordering still ran on one context
+  (about 1.2 s of the 1.49 s remaining on `orders`), and `Window` still ran on
   one context with `Cell`/`Pack`. Linux x86-64 screen only; no Apple Silicon or
   seven-block series run yet.
 
