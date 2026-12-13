@@ -31,13 +31,43 @@ uint32_t PlainLength(const uint8_t* data) {
   return size;
 }
 
-std::string_view TakePlainString(std::span<const uint8_t>& data) {
+inline std::string_view TakePlainString(std::span<const uint8_t>& data) {
   if (data.size() < 4) Invalid("invalid PLAIN string length");
   const auto size = PlainLength(data.data());
   if (size > data.size() - 4) Invalid("truncated PLAIN string");
   std::string_view value(reinterpret_cast<const char*>(data.data() + 4), size);
   data = data.subspan(4 + size);
   return value;
+}
+
+// The first pass records checked length-prefix positions in the output
+// offsets. Replace them with byte offsets as we copy. A negative position
+// skips a null row or a dictionary entry rejected by a predicate.
+template<class Offset>
+Column CopyPlainStrings(const std::shared_ptr<QueryBudget>& budget, const uint8_t* input,
+                        MutableBuffer offsets, size_t rows, size_t bytes, bool nullable) {
+  auto values = MutableBuffer::Allocate(budget, bytes);
+  auto* ends = reinterpret_cast<Offset*>(offsets.data());
+  auto* out = values.data();
+  MutableBuffer validity;
+  if (nullable) {
+    validity = MutableBuffer::Allocate(budget, (rows + 7) / 8);
+    std::memset(validity.data(), 0, validity.size());
+  }
+  auto* valid = validity.data();
+  Offset written = 0;
+  for (size_t i = 0; i < rows; ++i) {
+    const auto start = ends[i];
+    ends[i] = written;
+    if (start < 0) continue;
+    if (valid) valid[i / 8] |= std::byte(1U << (i % 8));
+    const auto length = PlainLength(input + start);
+    if (length) std::memcpy(out + written, input + start + 4, length);
+    written += length;
+  }
+  ends[rows] = written;
+  return {std::move(values).Freeze(), std::move(validity).Freeze(), 0, 0,
+          std::move(offsets).Freeze(), sizeof(Offset)};
 }
 
 // Dictionary entries and dense PLAIN rows both have a four-byte length
@@ -559,23 +589,38 @@ void ColumnReader::FinishPage(Page page) {
 
 template <class Word>
 void ColumnReader::ReadValues(Word* out, int count) {
-  if constexpr (sizeof(Word) < 4) {
-    // Gather straight into the narrow output. An unused dictionary entry
-    // may exceed the annotated width, so check each referenced INT32.
+  auto gather = [&](auto decode) {
     const auto* dictionary = dictionary_.data();
+    const size_t width = sizeof(Word) < 4 ? sizeof(int32_t) : encoding_.bytes;
     std::array<uint32_t, 1024> indices;
     while (count) {
       const auto n = std::min<int>(count, indices.size());
-      ReadIndices(std::span(indices).first(n));
-      for (int i = 0; i < n; ++i) {
-        int32_t value;
-        std::memcpy(&value, dictionary + size_t(indices[i]) * 4, 4);
-        if (!std::in_range<Word>(value)) Invalid("Parquet integer exceeds annotated width");
-        out[i] = static_cast<Word>(value);
+      if (const auto id = indices_.ReadRepeated(n)) {
+        if (*id >= dictionary_size_) Invalid("Parquet dictionary index out of bounds");
+        std::fill_n(out, n, decode(dictionary + *id * width));
+      } else {
+        ReadIndices(std::span(indices).first(n));
+#if defined(QUIXOTE_HAS_RLE_AVX2)
+        if (!encoding_.big_endian && sizeof(Word) == width &&
+            (sizeof(Word) == 4 || sizeof(Word) == 8) && __builtin_cpu_supports("avx2"))
+          GatherAvx2(dictionary, indices.data(), reinterpret_cast<std::byte*>(out), n, sizeof(Word));
+        else
+#endif
+          for (int i = 0; i < n; ++i) out[i] = decode(dictionary + indices[i] * width);
       }
       out += n;
       count -= n;
     }
+  };
+  if constexpr (sizeof(Word) < 4) {
+    // An unused dictionary entry may exceed the annotated width, so check
+    // each referenced INT32 before writing the narrow result.
+    gather([](const std::byte* data) {
+      int32_t value;
+      std::memcpy(&value, data, 4);
+      if (!std::in_range<Word>(value)) Invalid("Parquet integer exceeds annotated width");
+      return static_cast<Word>(value);
+    });
   } else if (delta_active_) {
     if constexpr (sizeof(Word) <= 8) delta_.Read({out, std::size_t(count)});
     else Invalid("Parquet delta encoding requires integer storage");
@@ -589,24 +634,7 @@ void ColumnReader::ReadValues(Word* out, int count) {
     });
     plain_ += bytes;
     plain_bytes_ -= bytes;
-  } else {
-    const auto* dictionary = dictionary_.data();
-    std::array<uint32_t, 1024> indices;
-    VisitDecoder<Word>(encoding_, [&](auto decode) {
-      while (count) {
-        const auto n = std::min<int>(count, indices.size());
-        ReadIndices(std::span(indices).first(n));
-#if defined(QUIXOTE_HAS_RLE_AVX2)
-        if (!encoding_.big_endian && sizeof(Word) == encoding_.bytes &&
-            (sizeof(Word) == 4 || sizeof(Word) == 8) && __builtin_cpu_supports("avx2"))
-          GatherAvx2(dictionary, indices.data(), reinterpret_cast<std::byte*>(out), n, sizeof(Word));
-        else
-#endif
-          for (int i = 0; i < n; ++i) out[i] = decode(dictionary + std::size_t(indices[i]) * encoding_.bytes);
-        out += n; count -= n;
-      }
-    });
-  }
+  } else VisitDecoder<Word>(encoding_, gather);
 }
 
 void ColumnReader::ReadIndices(std::span<uint32_t> out) {
@@ -1036,29 +1064,14 @@ void ColumnReader::FilterDictionary(std::span<const uint8_t> entries) {
   }
   if (!entries.empty()) Invalid("trailing PLAIN string data");
   dictionary_matches_ = std::move(bits).Freeze();
-  if (!ends) return;
-
-  // Keep the original ID space. Replace each checked source position with
-  // its output offset as we copy, leaving rejected entries zero bytes long.
-  auto values = MutableBuffer::Allocate(budget_, bytes);
-  auto* out = values.data();
-  int32_t written = 0;
-  for (uint32_t i = 0; i < dictionary_size_; ++i) {
-    const auto start = ends[i];
-    ends[i] = written;
-    if (start < 0) continue;
-    const auto length = PlainLength(input + start);
-    if (length) std::memcpy(out + written, input + start + 4, length);
-    written += length;
-  }
-  ends[dictionary_size_] = written;
-  string_dictionary_ = {std::move(values).Freeze(), {}, 0, 0, std::move(offsets).Freeze()};
+  if (ends) string_dictionary_ = CopyPlainStrings<int32_t>(
+      budget_, input, std::move(offsets), dictionary_size_, bytes, false);
 }
 
 Column ColumnReader::FilterStrings(uint32_t rows, std::pmr::vector<int16_t>& levels, std::span<uint64_t> matches) {
   const uint32_t present = ReadLevels(rows, levels);
   MutableBuffer values;
-  if (project_strings_ || dictionary_indices_)
+  if (project_strings_ || (dictionary_indices_ && present != rows))
     values = MutableBuffer::Allocate(budget_, rows * sizeof(uint32_t));
   auto* ids = reinterpret_cast<uint32_t*>(values.data());
   if (plain_strings_) {
@@ -1115,17 +1128,26 @@ Column ColumnReader::FilterStrings(uint32_t rows, std::pmr::vector<int16_t>& lev
     rows_left_ -= rows;
     return {std::move(values).Freeze()};
   }
-  ReadIndices({ids, present});
-  if (present != rows) {
-    auto packed = present;
-    for (auto i = rows; i-- > 0;) ids[i] = levels[i] ? ids[--packed] : UINT32_MAX;
-  }
   std::span members(reinterpret_cast<const uint32_t*>(dictionary_matches_.data()),
                     dictionary_matches_.size() / sizeof(uint32_t));
-  const auto* indices = values.data();
-  for (uint32_t i = 0; i < rows; i += 64)
-    if (matches[i / 64])
-      matches[i / 64] &= DictionaryMask(indices + 4*i, std::min(64u, rows - i), members);
+  // A filter-only column with no nulls can discard each block of IDs
+  // once its mask is complete. Validate even when earlier predicates failed.
+  std::array<uint32_t, 1024> scratch;
+  for (uint32_t begin = 0; begin < rows;) {
+    const auto n = ids ? rows : std::min<uint32_t>(rows - begin, scratch.size());
+    auto* block = ids ? ids : scratch.data();
+    ReadIndices({block, ids ? present : n});
+    if (present != rows) {
+      auto packed = present;
+      for (auto i = rows; i-- > 0;) block[i] = levels[i] ? block[--packed] : UINT32_MAX;
+    }
+    const auto* indices = reinterpret_cast<const std::byte*>(block);
+    for (uint32_t i = 0; i < n; i += 64) {
+      auto& word = matches[(begin + i) / 64];
+      if (word) word &= DictionaryMask(indices + 4*i, std::min(64u, n - i), members);
+    }
+    begin += n;
+  }
   page_left_ -= rows;
   rows_left_ -= rows;
   return project_strings_ ? Column{std::move(values).Freeze()} : Column{};
@@ -1134,12 +1156,20 @@ Column ColumnReader::FilterStrings(uint32_t rows, std::pmr::vector<int16_t>& lev
 Column ColumnReader::GatherStrings(const Column& column, std::span<const uint32_t> selected) {
   const auto* ids = reinterpret_cast<const uint32_t*>(column.values.data()) + column.offset;
   if (plain_strings_) {
-    // FilterStrings already checked each length and its payload against this page.
+    // FilterStrings checked every length. The selected rows are distinct,
+    // so their combined payload fits in this signed 32-bit page.
     const auto* page = reinterpret_cast<const uint8_t*>(page_.data());
-    return MakeStrings(budget_, selected.size(), type_.offset_width(), [&](size_t i) -> StringValue {
-      const auto* data = page + ids[selected[i]];
-      return std::string_view(reinterpret_cast<const char*>(data + 4), PlainLength(data));
-    });
+    auto gather = [&]<class Offset>() {
+      auto offsets = MutableBuffer::Allocate(budget_, (selected.size() + 1) * sizeof(Offset));
+      auto* starts = reinterpret_cast<Offset*>(offsets.data());
+      size_t bytes = 0;
+      for (size_t i = 0; i < selected.size(); ++i) {
+        starts[i] = ids[selected[i]];
+        bytes += PlainLength(page + starts[i]);
+      }
+      return CopyPlainStrings<Offset>(budget_, page, std::move(offsets), selected.size(), bytes, false);
+    };
+    return type_.offset_width() == 8 ? gather.template operator()<int64_t>() : gather.template operator()<int32_t>();
   }
   if (type_.offset_width() == 8)
     return MakeStrings(budget_, selected.size(), 8, [&](size_t i) { return StringAt(string_dictionary_, ids[selected[i]]); });
@@ -1179,17 +1209,32 @@ Column ColumnReader::ReadStrings(uint32_t count, std::pmr::vector<int16_t>& leve
     return result;
   }
   if (plain_strings_) {
-    std::pmr::vector<StringValue> values(rows, &scratch);
-    size_t selected = 0;
-    for (uint32_t row = 0; row < count; ++row) {
-      StringValue value;
-      if (!has_nulls || levels[row]) value = TakePlainString(*plain_strings_);
-      if (selected < rows && (!selection || (*selection)[selected] == row)) values[selected++] = value;
-    }
-    if (count == page_left_ && !plain_strings_->empty()) Invalid("trailing PLAIN string data");
+    auto decode = [&]<class Offset>() {
+      auto offsets = MutableBuffer::Allocate(budget_, (rows + 1) * sizeof(Offset));
+      auto* starts = reinterpret_cast<Offset*>(offsets.data());
+      const auto input = *plain_strings_;
+      auto data = input;
+      size_t selected = 0, bytes = 0;
+      bool nullable = false;
+      for (uint32_t row = 0; row < count; ++row) {
+        const auto start = input.size() - data.size();
+        const bool valid = !has_nulls || levels[row];
+        const auto length = valid ? TakePlainString(data).size() : 0;
+        if (selection && (selected == rows || (*selection)[selected] != row)) continue;
+        starts[selected++] = valid ? static_cast<Offset>(start) : -1;
+        nullable |= !valid;
+        bytes += length;
+      }
+      if (selected != rows) Invalid("invalid Parquet string selection");
+      if (count == page_left_ && !data.empty()) Invalid("trailing PLAIN string data");
+      plain_strings_ = data;
+      return CopyPlainStrings<Offset>(budget_, input.data(), std::move(offsets), rows, bytes, nullable);
+    };
+    auto result = type_.offset_width() == 8 ? decode.template operator()<int64_t>()
+                                           : decode.template operator()<int32_t>();
     rows_left_ -= count;
     page_left_ -= count;
-    return MakeStrings(budget_, rows, type_.offset_width(), [&](size_t i) { return values[i]; });
+    return result;
   }
   std::pmr::vector<uint32_t> indices(&scratch);
   if (dictionary_indices_) {
@@ -1243,18 +1288,22 @@ Column ColumnReader::ReadStrings(uint32_t count, std::pmr::vector<int16_t>& leve
       std::memcpy(out + i * width, source_bytes + size_t{indices[row]} * width, width);
     }
   } else {
-    // Resolve the packed position just once per survivor. Cache the byte
-    // offset so copying need not revisit levels or dictionary IDs.
-    std::pmr::vector<uint32_t> starts(rows, &scratch);
+    // Cache each source byte offset. With no nulls the selected positions
+    // strictly increase, so each offset can replace an already consumed ID.
+    std::pmr::vector<uint32_t> scratch_starts(&scratch);
+    const bool reuse_ids = dictionary_indices_ && !has_nulls;
+    if (!reuse_ids) scratch_starts.resize(rows);
+    auto* starts = reuse_ids ? indices.data() : scratch_starts.data();
     if (has_nulls && rows) {
       validity = MutableBuffer::Allocate(budget_, (rows + 7) / 8);
       std::memset(validity.data(), 0, validity.size());
     }
     auto* valid = validity.data();
     uint32_t next = 0, row = 0;
+    int32_t total = 0;
     for (size_t i = 0; i < rows; ++i) {
       const auto wanted = selection ? (*selection)[i] : i;
-      ends[i + 1] = ends[i];
+      ends[i] = total;
       if (has_nulls) {
         while (row < wanted) next += levels[row++];
         if (!levels[row++]) continue;
@@ -1262,13 +1311,15 @@ Column ColumnReader::ReadStrings(uint32_t count, std::pmr::vector<int16_t>& leve
       } else next = wanted;
       auto slot = dictionary_indices_ ? indices[next] : string_index_ + next;
       ++next;
-      starts[i] = source_offsets[slot];
-      auto length = source_offsets[slot + 1] - source_offsets[slot];
-      if (length > INT32_MAX - ends[i])
+      const auto start = source_offsets[slot];
+      const auto length = source_offsets[slot + 1] - start;
+      if (length > INT32_MAX - total)
         throw EngineError(ErrorCode::ResourceLimit, "UTF-8 data exceeds 32-bit offsets");
-      ends[i + 1] += length;
+      starts[i] = start;
+      total += length;
     }
-    bytes = MutableBuffer::Allocate(budget_, ends[rows]);
+    ends[rows] = total;
+    bytes = MutableBuffer::Allocate(budget_, total);
     auto* out = bytes.data();
     for (size_t i = 0; i < rows; ++i) {
       auto length = ends[i + 1] - ends[i];

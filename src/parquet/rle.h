@@ -2,6 +2,7 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
 
 namespace quixote::detail::parquet_scan {
@@ -20,6 +21,8 @@ class RleDecoder {
   // No encoded run may follow this padding.
   bool FinishedLevels() const { return finished() || (input_.empty() && packed_ && remaining_ < 256); }
   unsigned width() const { return width_; }
+  // Consume a whole block only if one repeated value covers it.
+  std::optional<uint32_t> ReadRepeated(uint32_t count);
   bool ConsumeRepeated(uint32_t value, uint32_t count);
  private:
   void NextRun();

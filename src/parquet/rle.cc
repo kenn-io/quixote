@@ -169,13 +169,29 @@ void RleDecoder::NextRun() {
   } else {
     const auto bytes = (width_ + 7) / 8;
     if (bytes > input_.size()) Invalid("truncated Parquet repeated value");
-    repeated_ = 0;
-    if (bytes) std::memcpy(&repeated_, input_.data(), bytes);
-    if (width_ < 32 && (repeated_ >> width_)) Invalid("invalid Parquet repeated value");
+    // A repeated value occupies zero to four bytes. Keep short, unaligned
+    // reads in registers without reading into the next run or page.
+    uint32_t value = 0;
+    switch (bytes) {
+      case 1: value = input_[0]; break;
+      case 2: std::memcpy(&value, input_.data(), 2); break;
+      case 3: std::memcpy(&value, input_.data(), 3); break;
+      case 4: std::memcpy(&value, input_.data(), 4); break;
+    }
+    if (width_ < 32 && (value >> width_)) Invalid("invalid Parquet repeated value");
+    repeated_ = value;
     input_ = input_.subspan(bytes);
     packed_ = nullptr;
     remaining_ = count;
   }
+}
+
+std::optional<uint32_t> RleDecoder::ReadRepeated(uint32_t count) {
+  if (!count) return {};
+  if (!remaining_) NextRun();
+  if (packed_ || remaining_ < count) return {};
+  remaining_ -= count;
+  return repeated_;
 }
 
 bool RleDecoder::ConsumeRepeated(uint32_t value, uint32_t count) {

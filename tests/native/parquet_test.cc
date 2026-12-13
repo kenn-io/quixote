@@ -22,6 +22,7 @@
 #include "decimal.h"
 #include "parquet/file.h"
 #include "parquet/column.h"
+#include "utf8.h"
 #include "vendor/parquet/parquet_types.h"
 #include "vendor/thrift/protocol/TCompactProtocol.h"
 #include "vendor/thrift/transport/TBufferTransports.h"
@@ -1123,6 +1124,44 @@ void MalformedFlatPages() {
   }
 }
 
+void RepeatedDictionaryIds() {
+  for (unsigned width = 0; width <= 32; ++width) {
+    const auto bytes = (width + 7) / 8;
+    const auto id = 0xfedcba97u & uint32_t((uint64_t{1} << width) - 1);
+    // Two consecutive runs. Leave no padding after the second value.
+    std::vector<uint8_t> wire{6};
+    wire.resize(1 + bytes);
+    wire.push_back(8);
+    for (unsigned i = 0; i < bytes; ++i) wire.push_back(id >> (8 * i));
+    parquet_scan::RleDecoder decoder;
+    decoder.Reset(wire, width);
+    CHECK(!decoder.ReadRepeated(4));
+    CHECK(decoder.ReadRepeated(2) == 0);
+    std::array<uint32_t, 5> ids;
+    decoder.Read(ids);
+    CHECK((ids == std::array<uint32_t, 5>{0, id, id, id, id}));
+    CHECK(decoder.finished());
+    decoder.Reset(wire, width);
+    decoder.Skip(3);
+    CHECK(decoder.ReadRepeated(4) == id);
+    CHECK(decoder.finished());
+    if (!bytes) continue;
+    auto reject = [&] {
+      decoder.Reset(wire, width);
+      bool rejected = false;
+      try { decoder.Skip(7); }
+      catch (const EngineError& e) { rejected = e.code() == ErrorCode::Invalid; }
+      CHECK(rejected);
+    };
+    if (width % 8) {
+      wire.back() |= 0x80;
+      reject();
+    }
+    wire.pop_back();
+    reject();
+  }
+}
+
 void FlatLevelFraming() {
   auto schema = parquet::schema::GroupNode::Make("schema", parquet::Repetition::REQUIRED, {
       parquet::schema::PrimitiveNode::Make("x", parquet::Repetition::OPTIONAL, parquet::Type::INT64)});
@@ -1572,6 +1611,47 @@ void CompressedPageLeases() {
     }
 }
 
+void SelectedPlainStringBudget() {
+  auto schema = parquet::schema::GroupNode::Make("schema", parquet::Repetition::REQUIRED, {
+      parquet::schema::PrimitiveNode::Make("s", parquet::Repetition::OPTIONAL, parquet::Type::BYTE_ARRAY)});
+  parquet::SchemaDescriptor descriptor;
+  descriptor.Init(schema);
+  // One packed group of levels, followed by "x", null, "", "ab", null, "z".
+  const uint8_t data[]{3, 0x2d, 1,0,0,0,'x', 0,0,0,0, 2,0,0,0,'a','b', 1,0,0,0,'z'};
+  auto payload = std::make_shared<arrow::Buffer>(data, sizeof(data));
+  auto output = arrow::io::BufferOutputStream::Create().ValueOrDie();
+  auto metadata = parquet::ColumnChunkMetaDataBuilder::Make(
+      parquet::default_writer_properties(), descriptor.Column(0));
+  auto writer = parquet::PageWriter::Open(output, parquet::Compression::UNCOMPRESSED, metadata.get());
+  parquet::DataPageV2 page(payload, 6, 2, 6, parquet::Encoding::PLAIN, 2, 0, sizeof(data));
+  writer->WriteDataPage(page);
+  writer->Close(false, false);
+  auto bytes = output->Finish().ValueOrDie();
+  for (auto type : {Type::Utf8, Type::LargeUtf8()}) {
+    auto ledger = std::make_shared<MemoryLedger>();
+    auto input_budget = std::make_shared<QueryBudget>(ledger, 4096);
+    parquet_scan::PageInput input(input_budget, 0, bytes->size());
+    // The reader has room for five offsets, three bytes and one validity byte.
+    auto budget = std::make_shared<QueryBudget>(ledger, 5 * type.offset_width() + 4);
+    parquet_scan::ZstdDecoder decoder(budget);
+    parquet_scan::ColumnReader reader(budget, decoder, type, true, 6,
+                                      parquet_scan::Codec::Uncompressed, {0, false});
+    size_t quantum = SIZE_MAX;
+    while (!reader.Prepare(input, quantum)) {
+      auto dest = input.read_buffer();
+      std::memcpy(dest.data(), bytes->data() + input.read_offset(), dest.size());
+      input.CompleteRead();
+    }
+    std::pmr::vector<int16_t> levels;
+    std::pmr::vector<uint32_t> indices;
+    auto result = reader.ReadSelected(6, std::array<uint32_t, 4>{1, 2, 3, 5}, levels, indices);
+    CHECK(!StringAt(result, 0));
+    CHECK(StringAt(result, 1) == "");
+    CHECK(StringAt(result, 2) == "ab");
+    CHECK(StringAt(result, 3) == "z");
+  }
+}
+
 void NullableReadPayloadBudget() {
   constexpr uint32_t rows = 1031, missing = 14;
   auto schema = parquet::schema::GroupNode::Make("schema", parquet::Repetition::REQUIRED, {
@@ -1887,6 +1967,7 @@ int main() {
   InitialScanAdmission();
   ZstdDecodeBudget();
   CompressedPageLeases();
+  SelectedPlainStringBudget();
   NullableReadPayloadBudget();
   CachedReads();
   NonminimalPageHeader();
@@ -1912,6 +1993,7 @@ int main() {
   SparseHydrationBudget();
   BorrowedRequiredPages();
   MalformedFlatPages();
+  RepeatedDictionaryIds();
   FlatLevelFraming();
   PageFramingBoundaries();
   auto output = arrow::io::BufferOutputStream::Create().ValueOrDie();
