@@ -34,6 +34,9 @@ bool KeepUnmatchedLeft(JoinType type) {
 bool KeepUnmatchedRight(JoinType type) {
   return type == JoinType::Right || type == JoinType::Full;
 }
+bool TrackMatchedLeft(JoinType type) {
+  return KeepUnmatchedLeft(type) || LeftOnly(type);
+}
 bool TrackMatchedRight(JoinType type) {
   return KeepUnmatchedRight(type) || RightOnly(type);
 }
@@ -152,6 +155,10 @@ uint64_t Mix(uint64_t word) {
   return word ^ (word >> 31);
 }
 
+uint64_t MixKey(uint64_t hash, uint64_t value) {
+  return Mix(hash + UINT64_C(0x9e3779b97f4a7c15) + value);
+}
+
 uint64_t JoinHash(std::span<const Column> columns, const Schema& schema,
                   const std::vector<size_t>& keys, uint32_t row, uint8_t& valid) {
   uint64_t hash = 0;
@@ -163,7 +170,7 @@ uint64_t JoinHash(std::span<const Column> columns, const Schema& schema,
     const UInt128 value = type.has_byte_offsets()
         ? HashText(*StringAt(col, row))
         : static_cast<UInt128>(KeyValue(type, col, row));
-    hash = Mix(hash + UINT64_C(0x9e3779b97f4a7c15) + static_cast<uint64_t>(value));
+    hash = MixKey(hash, static_cast<uint64_t>(value));
     if (type.id() == TypeId::Decimal128)
       hash = Mix(hash + static_cast<uint64_t>(value >> 64));
   }
@@ -1175,17 +1182,27 @@ class IntegerIndex {
   std::atomic<size_t> populated_{0};
 };
 
-// Raw views borrow the buffers owned by batches_. Resolve a row's buffers
-// once per column instead of calling Buffer::data for each value and bit.
+// Borrow the buffers from the input batch or retained build columns. Resolve
+// them once per column instead of calling Buffer::data for each value and bit.
 struct PayloadView {
   explicit PayloadView(const Column& col)
-      : data(col.values.data()), valid(reinterpret_cast<const uint8_t*>(col.validity.data())),
-        offsets(col.offsets.data()), offset(col.offset), narrow(col.value_width) {}
+      : data(col.values.data()),
+        valid(col.validity.size() ? reinterpret_cast<const uint8_t*>(col.validity.data()) : nullptr),
+        offsets(col.offsets.data()), offset(col.offset), narrow(col.value_width),
+        offset_width(col.offset_width) {}
+  bool Valid(uint32_t row) const { return !valid || bits::GetBit(valid, offset + row); }
+  std::string_view NonNullString(uint32_t row) const {
+    const auto start = StringOffset(offsets, offset + row, offset_width);
+    const auto end = StringOffset(offsets, offset + row + 1, offset_width);
+    if (start == end) return {};
+    return {reinterpret_cast<const char*>(data) + start, static_cast<size_t>(end - start)};
+  }
   const std::byte* data;
   const uint8_t* valid;
   const std::byte* offsets;
   uint64_t offset;
   uint8_t narrow;
+  uint8_t offset_width;
 };
 
 // A non-null string run occupies one byte span, including for sliced inputs.
@@ -1270,6 +1287,7 @@ class BuildStore {
     if (!owned.empty()) batch = MakeSinkBatch(budget, batch.schema(), batch.num_rows(), owned);
     if (keys_only) {
       for (auto key : plan_.right_keys) key_columns_.push_back(Columns(batch)[key]);
+      if (SingleStringKey()) views_.emplace_back(key_columns_.back());
     } else {
       batches_.push_back(batch);
       const auto cols = Columns(batch);
@@ -1863,6 +1881,11 @@ class BuildStore {
     }
   }
 
+  bool SingleStringKey() const {
+    return plan_.right_keys.size() == 1 &&
+        plan_.right.plan->schema.fields[plan_.right_keys.front()].type.has_byte_offsets();
+  }
+
   struct KeyBatch {
     const BuildStore& store;
     const Batch& input;
@@ -1874,9 +1897,25 @@ class BuildStore {
                       uint32_t* mismatches, uint16_t* out, void* opaque) {
     const auto& keys = *static_cast<KeyBatch*>(opaque);
     const auto& store = keys.store;
+    *mismatches = 0;
+    if (store.SingleStringKey()) {
+      // Every indexed key is non-null. A membership build retains just
+      // that column, while other joins retain the whole build batch.
+      const PayloadView probe(Columns(keys.input)[keys.keys.front()]);
+      const auto width = store.key_columns_.empty() ? store.plan_.right.plan->schema.fields.size() : 1;
+      const auto key = store.key_columns_.empty() ? store.plan_.right_keys.front() : 0;
+      for (int i = 0; i < n; ++i) {
+        const uint16_t lane = selection ? selection[i] : i;
+        const auto row = keys.start + lane;
+        const auto ref = store.rows_[store.chains_[groups[lane]].first];
+        const auto& build = store.views_[size_t(ref.batch) * width + key];
+        if (!probe.Valid(row) || probe.NonNullString(row) != build.NonNullString(ref.offset))
+          out[(*mismatches)++] = lane;
+      }
+      return;
+    }
     const auto columns = Columns(keys.input);
     const auto& fields = keys.input.schema().fields;
-    *mismatches = 0;
     for (int i = 0; i < n; ++i) {
       const uint16_t lane = selection ? selection[i] : i;
       const auto& ref = store.rows_[store.chains_[groups[lane]].first];
@@ -1900,9 +1939,17 @@ class BuildStore {
     const auto columns = Columns(input.input);
     const auto& schema = input.input.schema();
     const auto start = input.start;
-    for (uint32_t i = 0; i < count; ++i) {
-      const auto hash = JoinHash(columns, schema, input.keys, start + i, s.valid[i]);
-      s.hashes[i] = static_cast<uint32_t>(hash);
+    if (SingleStringKey()) {
+      const PayloadView key(columns[input.keys.front()]);
+      for (uint32_t i = 0; i < count; ++i) {
+        s.valid[i] = key.Valid(start + i);
+        s.hashes[i] = s.valid[i] ? static_cast<uint32_t>(MixKey(0, HashText(key.NonNullString(start + i)))) : 0;
+      }
+    } else {
+      for (uint32_t i = 0; i < count; ++i) {
+        const auto hash = JoinHash(columns, schema, input.keys, start + i, s.valid[i]);
+        s.hashes[i] = static_cast<uint32_t>(hash);
+      }
     }
     index_.prefetch_blocks(count, s.hashes.data());
     index_.early_filter(count, s.hashes.data(), s.matches.data(), s.slots.data());
@@ -2124,7 +2171,7 @@ class GraceJoin {
     if (probe_frame_) {
       // Publish outer and membership rows only after all matches for this
       // frame, and only once all build chunks have contributed their hits.
-      if (!part.build_rows && (KeepUnmatchedLeft(plan_.type) || LeftOnly(plan_.type))) {
+      if (!part.build_rows && TrackMatchedLeft(plan_.type)) {
         p.result.clear();
         while (unmatched_ < left_hits_.size() && p.result.size() < max_pairs_) {
           const auto row = unmatched_++;
@@ -2375,6 +2422,17 @@ class GraceJoin {
     auto values = MutableBuffer::Allocate(budget_, bytes ? rows.size() * bytes : bitmap);
     auto gather = [&]<size_t N>() {
       auto* out = values.data();
+      // A single source frame has a uniform physical width. Its values
+      // can be gathered directly, including narrow decimal payloads.
+      if (inputs.size() == 1) {
+        const auto& col = *inputs.front();
+        const auto* base = col.values.data() + col.offset * N;
+        for (auto ref : rows) {
+          std::memcpy(out, base + size_t(ref.row) * N, N);
+          out += N;
+        }
+        return;
+      }
       for (auto [f, row] : rows) {
         const auto& col = *inputs[f];
         if constexpr (N == 16) {
@@ -2483,7 +2541,7 @@ class GraceJoin {
     else building_ = count;
     if (building_) q.Wake();
     if (TrackMatchedRight(plan_.type)) right_hits_.assign(chunk_->row_count(), false);
-    if (part.build_rows && (KeepUnmatchedLeft(plan_.type) || LeftOnly(plan_.type)))
+    if (part.build_rows && TrackMatchedLeft(plan_.type))
       next_hits_.emplace(r_->ledger());
     chunk_rows_ = 0;
     chunk_ready_ = true;
@@ -2494,6 +2552,7 @@ class GraceJoin {
     return IO(q, index, [this, &part] {
       read_frame_ = probe_reader_.Next(*part.probe, plan_.left.plan->schema, budget_);
       if (!read_frame_) { probe_done_ = true; return; }
+      if (!TrackMatchedLeft(plan_.type)) return;
       read_hits_.assign(read_frame_->num_rows(), std::byte{});
       if (previous_hits_) previous_hits_->Read(hit_offset_, read_hits_);
       hit_offset_ += read_hits_.size();
@@ -2559,7 +2618,8 @@ class GraceJoin {
       for (auto i : selected) p.result.push_back(pairs[i]);
       pairs = p.result;
     }
-    for (auto pair : pairs) left_hits_[pair.left] = std::byte{1};
+    if (!left_hits_.empty())
+      for (auto pair : pairs) left_hits_[pair.left] = std::byte{1};
     if (!pairs.empty() && !LeftOnly(plan_.type) && !RightOnly(plan_.type))
       p.pending = chunk_->Gather(budget_, *r_, plan_.schema, *p.left, pairs);
     if (!right_hits_.empty()) {
