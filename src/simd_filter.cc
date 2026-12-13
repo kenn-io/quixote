@@ -9,8 +9,57 @@
 
 namespace quixote::detail {
 #if defined(QUIXOTE_HAS_RANGE_AVX2)
+uint64_t IntegerMaskAvx2(const IntegerRange&, size_t) noexcept;
 uint64_t RangeMaskAvx2(const RangeColumn&, const std::byte*, unsigned) noexcept;
 #endif
+
+namespace {
+template <class Fn>
+auto VisitRange(const IntegerRange& range, Fn fn) {
+  auto visit = [&]<class T>() {
+    const auto lower = static_cast<T>(range.lower), extent = static_cast<T>(range.extent);
+    return fn([&](size_t i) {
+      T value;
+      std::memcpy(&value, range.data + i * sizeof(T), sizeof(T));
+      return static_cast<T>(value - lower) <= extent;
+    });
+  };
+  switch (range.width) {
+    case 1: return visit.template operator()<uint8_t>();
+    case 2: return visit.template operator()<uint16_t>();
+    case 4: return visit.template operator()<uint32_t>();
+    default: return visit.template operator()<uint64_t>();
+  }
+}
+}
+
+uint64_t IntegerRange::Mask(size_t row, unsigned count) const noexcept {
+  if (!width) return 0;
+  uint64_t mask;
+#if defined(QUIXOTE_HAS_RANGE_AVX2) && !defined(QUIXOTE_MASKS_PORTABLE)
+  if (count == 64 && __builtin_cpu_supports("avx2")) mask = IntegerMaskAvx2(*this, row);
+  else
+#endif
+    mask = VisitRange(*this, [&](auto matches) {
+      uint64_t word = 0;
+      for (unsigned i = 0; i < count; ++i) word |= uint64_t(matches(row + i)) << i;
+      return word;
+    });
+  return validity ? mask & ValidityMask(validity, offset + row, count) : mask;
+}
+
+size_t IntegerRange::Refine(std::span<uint32_t> rows) const noexcept {
+  if (!width) return 0;
+  return VisitRange(*this, [&](auto matches) {
+    size_t selected = 0;
+    for (auto row : rows) {
+      rows[selected] = row;
+      const auto bit = offset + row;
+      selected += (!validity || ((validity[bit / 8] >> (bit % 8)) & 1)) && matches(row);
+    }
+    return selected;
+  });
+}
 
 uint64_t RangeMask(const RangeColumn& col, uint64_t row, unsigned count) noexcept {
   if (!count) return 0;
@@ -147,26 +196,11 @@ uint64_t DictionaryMask(const std::byte* ids, unsigned n, std::span<const uint32
 
 uint64_t SelectRanges(std::span<const RangeColumn> columns, uint64_t count,
                       std::byte* output) noexcept {
-  uint64_t selected = 0;
-  for (uint64_t row = 0; row < count; row += 64) {
-    const auto n = static_cast<unsigned>(std::min<uint64_t>(64, count - row));
+  return CompactMasks(count, output, [&](uint64_t row, unsigned n) {
     uint64_t mask = RangeMask(columns.front(), row, n);
     for (size_t c = 1; c < columns.size() && mask; ++c) mask &= RangeMask(columns[c], row, n);
-    if (mask == UINT64_MAX) {
-      for (uint32_t i = 0; i < 64; ++i) {
-        const uint32_t index = row + i;
-        std::memcpy(output + 4 * (selected + i), &index, 4);
-      }
-      selected += 64;
-      continue;
-    }
-    while (mask) {
-      const uint32_t index = row + std::countr_zero(mask);
-      std::memcpy(output + 4 * selected++, &index, 4);
-      mask &= mask - 1;
-    }
-  }
-  return selected;
+    return mask;
+  });
 }
 
 #if defined(QUIXOTE_HAS_RANGE_AVX2)

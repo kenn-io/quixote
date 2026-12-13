@@ -258,6 +258,18 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
       continue;
     }
     auto& accumulator = state[c];
+    // A dense batch already has both factors. Use the same checked reduction
+    // as a filtered scan without materializing an intermediate decimal column.
+    if (!selection && expr.type.id() == TypeId::Decimal128) {
+      if (auto product = BindDecimalProduct(expr)) {
+        const auto& a = input[product->left_column];
+        const auto& b = input[product->right_column];
+        if (a.value_width && b.value_width) {
+          product->Accumulate<false>({}, a, b, begin, count, decimals[c], accumulator);
+          continue;
+        }
+      }
+    }
     if (ExtendedAggregate(expr)) {
       scratch.next = 0;
       auto v = Evaluate(scratch, *expr.left, input, begin, count, selection);

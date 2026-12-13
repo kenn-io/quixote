@@ -4,6 +4,8 @@
 #include "kernels_output.h"
 #include "profile.h"
 #include "range_selection.h"
+#include <array>
+#include <numeric>
 
 namespace quixote::detail {
 namespace {
@@ -35,6 +37,89 @@ bool DecidedByArm(const BoundExpr& e) {
   return CannotFail(e);
 }
 
+// Bind literal comparisons left over after the leading scan ranges. Keep
+// bounds wide until the intersection with the physical column is known.
+std::optional<IntegerRange> BindIntegerRange(const BoundExpr& expr, std::span<const Column> input,
+                                             uint64_t begin) {
+  if (expr.op != Op::Less && expr.op != Op::LessEqual && expr.op != Op::Equal &&
+      expr.op != Op::NotEqual && expr.op != Op::Between) return {};
+  const auto* field = expr.left.get();
+  const auto* literal = expr.right.get();
+  const bool reversed = field->op == Op::Literal && expr.op != Op::Between;
+  if (reversed) std::swap(field, literal);
+  if (literal->op != Op::Literal || (expr.op == Op::Between && expr.otherwise->op != Op::Literal))
+    return {};
+  // Only remove a cast that is exact for every input value.
+  if (field->op == Op::Cast && field->left->type.integer_bits() &&
+      field->type.integer_bits() > field->left->type.integer_bits() &&
+      (!field->type.is_unsigned_integer() || field->left->type.is_unsigned_integer()))
+    field = field->left.get();
+  if (field->op != Op::Column) return {};
+  const auto& col = input[field->column];
+  const auto& type = field->type;
+  unsigned width = type.integer_bits() / 8;
+  if (type.is_date() || type.is_time() || type.id() == TypeId::Timestamp) width = ValueBitWidth(type) / 8;
+  if (type.id() == TypeId::Decimal128 && type.scale() == literal->type.scale() &&
+      (expr.op != Op::Between || type.scale() == expr.otherwise->type.scale()))
+    width = col.value_width;
+  if (!width) return {};
+  const Int128 size = Int128{1} << (8 * width);
+  const Int128 minimum = type.is_unsigned_integer() ? 0 : -size / 2;
+  const Int128 maximum = minimum + size - 1;
+  const Int128 value = LiteralNumber(*literal);
+  Int128 low = minimum, high = maximum;
+  if (expr.op == Op::Between) {
+    low = value;
+    high = LiteralNumber(*expr.otherwise);
+    if (expr.value && low > high) std::swap(low, high);
+  } else if (expr.op == Op::NotEqual) {
+    // The complement of one value is a single wrapping unsigned interval.
+    if (minimum <= value && value <= maximum) {
+      low = value + 1;
+      high = low + size - 2;
+    }
+  } else if (expr.op == Op::Equal) low = high = value;
+  else if (reversed) low = value + (expr.op == Op::Less);
+  else high = value - (expr.op == Op::Less);
+  if (expr.op != Op::NotEqual) {
+    low = std::max(low, minimum);
+    high = std::min(high, maximum);
+    if (low > high) return IntegerRange{};
+  }
+  const auto offset = col.offset + begin;
+  const auto* valid = col.validity.size() ? reinterpret_cast<const uint8_t*>(col.validity.data()) : nullptr;
+  return IntegerRange{col.values.data() + offset * width, valid, offset, width,
+                      static_cast<uint64_t>(low), static_cast<uint64_t>(high - low)};
+}
+
+// Only true lanes survive a filter, so AND and OR combine the true bits even
+// when the other operand is null. All leaves must bind before writing any rows.
+std::optional<size_t> SelectCompound(const BoundExpr& expr, std::span<const Column> input,
+                                     uint64_t begin, uint64_t count, uint32_t* rows) {
+  // Keep small trees on the stack. Larger ones use the existing arm-by-arm path.
+  std::array<IntegerRange, 8> leaves;
+  size_t used = 0;
+  auto bind = [&](auto&& self, const BoundExpr& e) -> bool {
+    if (e.op == Op::And || e.op == Op::Or) return self(self, *e.left) && self(self, *e.right);
+    if (used == leaves.size()) return false;
+    const auto range = BindIntegerRange(e, input, begin);
+    if (!range) return false;
+    leaves[used++] = *range;
+    return true;
+  };
+  if (!bind(bind, expr)) return {};
+  return CompactMasks(count, reinterpret_cast<std::byte*>(rows), [&](size_t row, unsigned n) {
+    size_t next = 0;
+    auto mask = [&](auto&& self, const BoundExpr& e) -> uint64_t {
+      if (e.op != Op::And && e.op != Op::Or) return leaves[next++].Mask(row, n);
+      const auto left = self(self, *e.left);
+      const auto right = self(self, *e.right);
+      return e.op == Op::And ? left & right : left | right;
+    };
+    return mask(mask, expr);
+  });
+}
+
 // Narrows `rows[0, active)`, ascending row numbers, to those where `predicate`
 // is true, in place, and returns how many remain. With `all` the input is
 // every row of the batch: `rows` holds nothing yet and `active` is `count`.
@@ -45,27 +130,6 @@ uint64_t Narrow(KernelScratch& scratch, const BoundExpr& predicate, std::span<co
     auto* field = predicate.left.get();
     auto* literal = predicate.right.get();
     if (field->op == Op::Literal) std::swap(field, literal);
-    // Same-type integer equality compares the stored bits directly. Compact
-    // the row numbers in place without building a Boolean expression vector.
-    if (field->op == Op::Column && literal->op == Op::Literal && field->type == literal->type) {
-      const auto select = [&]<class T>() {
-        const auto column = ColumnVector(field->type, input[field->column], begin);
-        const auto value = static_cast<T>(literal->value);
-        const bool equal = predicate.op == Op::Equal;
-        uint64_t selected = 0;
-        for (uint64_t j = 0; j < active; ++j) {
-          const auto row = all ? static_cast<uint32_t>(j) : rows[j];
-          rows[selected] = row;
-          selected += IsValid(column, row) && ((LoadLane<T>(column, row) == value) == equal);
-        }
-        return selected;
-      };
-      switch (field->type.integer_bits()) {
-        case 8: return select.template operator()<uint8_t>();
-        case 16: return select.template operator()<uint16_t>();
-        case 32: return select.template operator()<uint32_t>();
-      }
-    }
     // Equality with an empty string needs only the two offsets and validity.
     if (field->op == Op::Column && field->type.has_byte_offsets() &&
         literal->op == Op::Literal && literal->text.empty()) {
@@ -96,6 +160,38 @@ uint64_t Narrow(KernelScratch& scratch, const BoundExpr& predicate, std::span<co
                        reinterpret_cast<std::byte*>(rows), column.validity.size() ?
                            reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr,
                        column.offset + begin);
+  }
+  if (auto range = BindIntegerRange(predicate, input, begin)) {
+    if (!all) return range->Refine({rows, active});
+    return CompactMasks(count, reinterpret_cast<std::byte*>(rows),
+                        [&](size_t row, unsigned n) { return range->Mask(row, n); });
+  }
+  if (all && (predicate.op == Op::And || predicate.op == Op::Or)) {
+    if (auto matched = SelectCompound(predicate, input, begin, count, rows)) return *matched;
+  }
+  if ((predicate.op == Op::IsNull || predicate.op == Op::IsNotNull) &&
+      predicate.left->op == Op::Column) {
+    const auto& col = input[predicate.left->column];
+    const bool present = predicate.op == Op::IsNotNull;
+    if (!col.validity.size()) {
+      if (!present) return 0;
+      if (all) std::iota(rows, rows + active, uint32_t{0});
+      return active;
+    }
+    const auto* validity = reinterpret_cast<const uint8_t*>(col.validity.data());
+    const auto offset = col.offset + begin;
+    if (all) {
+      return CompactMasks(count, reinterpret_cast<std::byte*>(rows), [&](size_t row, unsigned n) {
+        const auto valid = ValidityMask(validity, offset + row, n);
+        return (present ? valid : ~valid) & (UINT64_MAX >> (64 - n));
+      });
+    }
+    uint64_t selected = 0;
+    for (const auto row : std::span(rows, active)) {
+      rows[selected] = row;
+      selected += bits::GetBit(validity, offset + row) == present;
+    }
+    return selected;
   }
   if (predicate.op == Op::And && DecidedByArm(predicate)) {
     active = Narrow(scratch, *predicate.left, input, begin, count, rows, active, all);

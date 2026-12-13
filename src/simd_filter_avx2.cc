@@ -1,8 +1,52 @@
 // SPDX-License-Identifier: MIT
 #include "simd_filter.h"
+#include <bit>
+#include <cstring>
 #include <immintrin.h>
 
 namespace quixote::detail {
+namespace {
+template <class T>
+uint64_t IntegerMask(const IntegerRange& range, size_t row) {
+  using Lanes [[gnu::vector_size(32)]] = T;
+  const auto lower = static_cast<T>(range.lower), extent = static_cast<T>(range.extent);
+  auto compare = [&](size_t i) {
+    Lanes values;
+    std::memcpy(&values, range.data + i * sizeof(T), sizeof(values));
+    return std::bit_cast<__m256i>((values - lower) <= extent);
+  };
+  auto mask32 = [&](size_t i) -> uint32_t {
+    if constexpr (sizeof(T) == 1) {
+      return _mm256_movemask_epi8(compare(i));
+    } else if constexpr (sizeof(T) == 2) {
+      // Packing works independently on each 128-bit half. Restore row order.
+      const auto packed = _mm256_packs_epi16(compare(i), compare(i + 16));
+      return _mm256_movemask_epi8(_mm256_permute4x64_epi64(packed, 0xd8));
+    } else {
+      uint32_t mask = 0;
+      for (unsigned j = 0; j < 32; j += 32 / sizeof(T)) {
+        const auto v = compare(i + j);
+        if constexpr (sizeof(T) == 4)
+          mask |= uint32_t(_mm256_movemask_ps(_mm256_castsi256_ps(v))) << j;
+        else
+          mask |= uint32_t(_mm256_movemask_pd(_mm256_castsi256_pd(v))) << j;
+      }
+      return mask;
+    }
+  };
+  return mask32(row) | (uint64_t(mask32(row + 32)) << 32);
+}
+}
+
+uint64_t IntegerMaskAvx2(const IntegerRange& range, size_t row) noexcept {
+  switch (range.width) {
+    case 1: return IntegerMask<uint8_t>(range, row);
+    case 2: return IntegerMask<uint16_t>(range, row);
+    case 4: return IntegerMask<uint32_t>(range, row);
+    default: return IntegerMask<uint64_t>(range, row);
+  }
+}
+
 uint64_t RangeMaskAvx2(const RangeColumn& col, const std::byte* data, unsigned count) noexcept {
   uint64_t mask = 0;
   if (col.width == 4) {

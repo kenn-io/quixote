@@ -10,7 +10,10 @@
 namespace quixote::detail {
 std::optional<DecimalProduct> BindDecimalProduct(const BoundPlan& plan) {
   if (!plan.keys.empty() || plan.predicates.empty() || plan.values.size() != 1) return {};
-  const auto& sum = *plan.values.front();
+  return BindDecimalProduct(*plan.values.front());
+}
+
+std::optional<DecimalProduct> BindDecimalProduct(const BoundExpr& sum) {
   if (sum.op != Op::Sum || sum.type.id() != TypeId::Decimal128) return {};
   const auto& product = *sum.left;
   if (product.op != Op::Multiply || product.left->op != Op::Column) return {};
@@ -49,8 +52,11 @@ uint64_t DecimalProduct::Accumulate(const FilterRanges& ranges, const Column& a,
   uint64_t valid = 0, matched = 0;
   for (uint64_t row = 0; row < count; row += 64) {
     const auto n = static_cast<unsigned>(std::min<uint64_t>(64, count - row));
-    uint64_t mask = RangeMask(ranges.columns[0], row, n);
-    for (size_t c = 1; c < ranges.size && mask; ++c) mask &= RangeMask(ranges.columns[c], row, n);
+    uint64_t mask = UINT64_MAX >> (64 - n);
+    for (const auto& range : ranges.view()) {
+      mask &= RangeMask(range, row, n);
+      if (!mask) break;
+    }
     if constexpr (count_matches) matched += std::popcount(mask);
     while (mask) {
       const auto lane = std::countr_zero(mask);

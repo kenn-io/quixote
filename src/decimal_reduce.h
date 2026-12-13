@@ -13,6 +13,7 @@ struct DecimalProduct {
   uint64_t Accumulate(const FilterRanges&, const Column& left, const Column& right,
                   uint64_t begin, uint64_t count, DecimalSum&, Accumulator&) const;
 };
+std::optional<DecimalProduct> BindDecimalProduct(const BoundExpr& sum);
 std::optional<DecimalProduct> BindDecimalProduct(const BoundPlan&);
 
 struct Vector;
