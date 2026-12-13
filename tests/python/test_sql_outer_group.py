@@ -48,13 +48,17 @@ def test_repeated_and_null_join_keys(session):
 def test_composite_key_and_filtered_matches(session):
     session.register("bins", pa.table({"site": [1, 1, 2], "slot": [1, 2, 1]}), primary_key=["site", "slot"])
     session.register("parts", pa.table({
-        "s": [1, 1, 1, 1, 2, 2], "k": [1, 1, 2, 2, 1, None], "ok": [True, True, False, True, None, True],
+        "s": [1, 1, 1, 1, 1, 2, 2],
+        "k": [1, 1, 1, 2, 2, 1, None],
+        "ok": [True, True, True, False, True, None, True],
     }))
     query = session.sql("""
         SELECT site, slot, count(s) AS n FROM bins LEFT JOIN parts ON site = s AND slot = k AND ok
         GROUP BY site, slot ORDER BY site, slot
     """)
-    assert pa.table(query.collect()).to_pydict() == {"site": [1, 1, 2], "slot": [1, 2, 1], "n": [2, 1, 0]}
+    result = query.collect(profile=True)
+    assert pa.table(result).to_pydict() == {"site": [1, 1, 2], "slot": [1, 2, 1], "n": [3, 1, 0]}
+    assert [op["rows_out"] for op in result.profile.operators if op["name"] == "HashJoin"] == [3]
 
 
 @pytest.mark.parametrize(("predicate", "ids"), [
