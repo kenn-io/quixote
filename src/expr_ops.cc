@@ -525,12 +525,6 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     }
     return result;
   }
-  if (expr.nullable) {
-    out.validity.assign((count + 7) / 8, 0);
-    result.validity = out.validity.data();
-  }
-  if (decimal || CanFailOnARow(expr.op) || left.errors || right.errors || other.errors)
-    out.errors.assign((count + 7) / 8, 0);
   // Borrow physical string buffers once. Arrow inputs can have unaligned
   // offsets and sliced validity. Call this only after checking the lane.
   const auto* offsets = left.string_column ? left.string_column->offsets.data() : nullptr;
@@ -543,6 +537,24 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     if (bounds[0] == bounds[1]) return {};
     return {reinterpret_cast<const char*>(bytes) + bounds[0], size_t(bounds[1] - bounds[0])};
   };
+  // A column outlives this evaluation. Computed strings may be recycled
+  // as soon as a sibling expression starts using the same scratch slots.
+  if (expr.op == Op::RegexpReplace && left.string_column && !left.validity && !left.errors &&
+      left.string_column->offset_width <= expr.type.offset_width()) {
+    if (auto rewrite = BorrowedRewrite(*expr.regex)) {
+      for (size_t j = 0; j < (selection ? selection->size() : count); ++j) {
+        const auto row = selection ? (*selection)[j] : j;
+        out.strings[row] = rewrite(*expr.regex, text_at(row));
+      }
+      return result;
+    }
+  }
+  if (expr.nullable) {
+    out.validity.assign((count + 7) / 8, 0);
+    result.validity = out.validity.data();
+  }
+  if (decimal || CanFailOnARow(expr.op) || left.errors || right.errors || other.errors)
+    out.errors.assign((count + 7) / 8, 0);
   std::optional<RegexMatcher> regex;
   if (expr.regex) regex.emplace(*expr.regex, out.values.get_allocator().resource());
   const ShortStringSet short_set(expr);

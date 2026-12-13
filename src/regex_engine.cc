@@ -4,6 +4,9 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 namespace quixote::detail {
 namespace {
@@ -92,6 +95,7 @@ struct SymbolSet {
   std::array<uint64_t, 2> ascii{0, 0};
   Ranges ranges;
   int excluded_ascii = -1;
+  bool all_non_ascii = false;
   bool matches(int c) const noexcept {
     if (static_cast<unsigned>(c) < 128)
       return (ascii[c >> 6] >> (c & 63)) & 1;
@@ -108,7 +112,7 @@ struct SymbolSet {
       ++pos;
     } else {
       const auto [c, width] = Decode(text, pos);
-      if (!Contains(ranges, c)) return false;
+      if (c < 0 || (!all_non_ascii && !Contains(ranges, c))) return false;
       pos += width;
     }
     return true;
@@ -117,6 +121,20 @@ struct SymbolSet {
     if (excluded_ascii >= 0 && std::endian::native == std::endian::little) {
       // For a class like [^/] or dot, skip whole words until a delimiter
       // or a high bit. Decode non-ASCII input normally, including bad UTF-8.
+#if defined(__SSE2__)
+      const auto needle = _mm_set1_epi8(static_cast<char>(excluded_ascii));
+      while (text.size() - pos >= 16) {
+        const auto block = _mm_loadu_si128(reinterpret_cast<const __m128i*>(text.data() + pos));
+        const auto stops = static_cast<unsigned>(_mm_movemask_epi8(_mm_or_si128(
+            block, _mm_cmpeq_epi8(block, needle))));
+        if (!stops) { pos += 16; continue; }
+        pos += std::countr_zero(stops);
+        if (text[pos] == excluded_ascii) return;
+        do {
+          if (!Consume(text, pos)) return;
+        } while (pos < text.size() && static_cast<unsigned char>(text[pos]) >= 128);
+      }
+#endif
       constexpr uint64_t ones = 0x0101010101010101;
       const uint64_t delimiter = ones * excluded_ascii;
       while (text.size() - pos >= 8) {
@@ -136,6 +154,8 @@ struct SymbolSet {
 SymbolSet MakeSymbolSet(Ranges ranges) {
   SymbolSet set;
   set.ranges = std::move(ranges);
+  set.all_non_ascii = !set.ranges.empty() && set.ranges.back().lo <= 128 &&
+                      set.ranges.back().hi == end_rune - 1;
   for (auto [lo, hi] : set.ranges) {
     if (lo >= 128) break;
     const int stop = std::min(hi, 127);
@@ -146,6 +166,16 @@ SymbolSet MakeSymbolSet(Ranges ranges) {
                                                    : std::countr_one(set.ascii[0]);
   return set;
 }
+
+// An anchored sequence of literals, one nonempty delimited field and a
+// repeated character class up to the end of the input.
+struct DelimitedCapture {
+  struct Prefix { std::string optional, required; };
+  std::vector<Prefix> prefixes;
+  std::string field_prefix;
+  int field, tail;
+  char delimiter;
+};
 }
 
 struct RegexProgram {
@@ -155,6 +185,7 @@ struct RegexProgram {
   bool anchored_begin = false;
   std::string anchored_prefix;
   std::optional<unsigned char> first_byte;
+  std::optional<DelimitedCapture> delimited;
   std::vector<Inst> code;
   std::vector<SymbolSet> symbols;
   // >= 0: disjoint ASCII exit Consume pc; -1: End(0) tail loop; -2: not a fast loop.
@@ -180,12 +211,7 @@ class Compiler {
     if (program_.code[pc].code == Code::Begin && program_.code[pc].arg == 0) {
       program_.anchored_begin = true;
       int p = program_.code[pc].out;
-      while (program_.code[p].code == Code::Consume) {
-        const auto& ranges = program_.symbols[program_.code[p].arg].ranges;
-        if (ranges.size() != 1 || ranges[0].lo != ranges[0].hi || ranges[0].lo >= 128) break;
-        program_.anchored_prefix.push_back(static_cast<char>(ranges[0].lo));
-        p = program_.code[p].out;
-      }
+      program_.anchored_prefix = LiteralRun(p);
       if (!program_.anchored_prefix.empty()) program_.prefix_pc = p;
     }
     while (program_.code[pc].code == Code::Save || program_.code[pc].code == Code::Begin)
@@ -224,6 +250,8 @@ class Compiler {
                          b.ranges.empty() || b.ranges.back().hi < 128;
       }
     }
+    if (!program_.anchored_prefix.empty() && program_.code[program_.start].code == Code::Begin)
+      program_.delimited = CompileDelimited();
     if (replacement) {
       Rewrite(*replacement);
       program_.epsilon_parents.resize(program_.code.size());
@@ -236,6 +264,63 @@ class Compiler {
     }
   }
  private:
+  std::string LiteralRun(int& pc, int stop = -1) const {
+    std::string text;
+    while (pc != stop && program_.code[pc].code == Code::Consume) {
+      const auto& ranges = program_.symbols[program_.code[pc].arg].ranges;
+      if (ranges.size() != 1 || ranges[0].lo != ranges[0].hi || ranges[0].lo >= 128) break;
+      text.push_back(static_cast<char>(ranges[0].lo));
+      pc = program_.code[pc].out;
+    }
+    return text;
+  }
+
+  std::optional<DelimitedCapture> CompileDelimited() const {
+    const auto& code = program_.code;
+    const auto& symbols = program_.symbols;
+    DelimitedCapture plan;
+    int pc = program_.prefix_pc;
+    while (code[pc].code == Code::Split) {
+      const auto split = code[pc];
+      int take = split.out;
+      auto optional = LiteralRun(take, split.arg);
+      if (optional.empty() || take != split.arg || split.arg >= pc) return {};
+      pc = split.arg;
+      if (code[pc].code == Code::Save) {
+        plan.field_prefix = std::move(optional);
+        break;
+      }
+      // A following literal must rule out taking and skipping at the same byte.
+      if (!split.disjoint) return {};
+      auto required = LiteralRun(pc);
+      if (required.empty()) return {};
+      plan.prefixes.push_back({std::move(optional), std::move(required)});
+    }
+    // ([^d]+)d: the capture ends at the first delimiter. A final optional
+    // literal cannot change that boundary, only the start of the capture.
+    if (code[pc].code != Code::Save || code[pc].arg != 2) return {};
+    const int field = code[pc].out;
+    if (code[field].code != Code::Consume) return {};
+    const auto loop = code[code[field].out];
+    if (loop.code != Code::Split || loop.out != field) return {};
+    const auto close = code[loop.arg];
+    if (close.code != Code::Save || close.arg != 3) return {};
+    pc = close.out;
+    auto delimiter = LiteralRun(pc);
+    plan.field = code[field].arg;
+    if (delimiter.size() != 1 || symbols[plan.field].excluded_ascii != delimiter[0] ||
+        plan.field_prefix.find(delimiter[0]) != missing) return {};
+    plan.delimiter = delimiter[0];
+    // A single symbol repeated zero or more times, then a strict end anchor.
+    const auto tail = code[pc];
+    if (tail.code != Code::Split || code[tail.out].code != Code::Consume ||
+        code[tail.out].out != pc) return {};
+    const auto end = code[tail.arg];
+    if (end.code != Code::End || end.arg || code[end.out].code != Code::Accept) return {};
+    plan.tail = code[tail.out].arg;
+    return plan;
+  }
+
   bool Eat(char c) {
     if (!s_.starts_with(c)) return false;
     s_.remove_prefix(1);
@@ -466,6 +551,28 @@ std::string_view Capture(std::string_view text, const std::array<size_t,20>& slo
   return lo == missing || hi == missing ? std::string_view{} : text.substr(lo, hi-lo);
 }
 
+// The field must be nonempty, so an empty view unambiguously signals a miss.
+std::string_view MatchDelimited(const RegexProgram& program, std::string_view text) {
+  const auto& plan = *program.delimited;
+  if (!text.starts_with(program.anchored_prefix)) return {};
+  size_t pos = program.anchored_prefix.size();
+  for (const auto& part : plan.prefixes) {
+    if (text.substr(pos).starts_with(part.optional)) pos += part.optional.size();
+    if (!text.substr(pos).starts_with(part.required)) return {};
+    pos += part.required.size();
+  }
+  size_t begin = pos;
+  program.symbols[plan.field].ConsumeRun(text, pos);
+  if (pos == begin || pos == text.size() || text[pos] != plan.delimiter) return {};
+  const size_t end = pos++;
+  program.symbols[plan.tail].ConsumeRun(text, pos);
+  if (pos != text.size()) return {};
+  // A greedy optional prefix must leave at least one character for the field.
+  if (end - begin > plan.field_prefix.size() && text.substr(begin).starts_with(plan.field_prefix))
+    begin += plan.field_prefix.size();
+  return text.substr(begin, end - begin);
+}
+
 // A failure is final unless a split left another possible match. Only
 // then does the ordered NFA need to reconsider the alternatives.
 enum class Preferred { Match, Miss, Retry };
@@ -521,6 +628,15 @@ std::shared_ptr<const RegexProgram> CompileRegex(std::string_view pattern,
   auto program = std::make_shared<RegexProgram>();
   Compiler(pattern, *program).Run(replacement);
   return program;
+}
+
+RegexViewRewrite BorrowedRewrite(const RegexProgram& program) {
+  if (!program.delimited || program.rewrite.size() != 1 || program.rewrite[0].group != 1)
+    return nullptr;
+  return [](const RegexProgram& regex, std::string_view text) {
+    const auto field = MatchDelimited(regex, text);
+    return field.empty() ? text : field;
+  };
 }
 
 RegexMatcher::RegexMatcher(const RegexProgram& program, std::pmr::memory_resource* r)
@@ -599,6 +715,16 @@ void RegexMatcher::Add(Queue& queue, int pc, const std::array<size_t, 20>& src_s
 bool RegexMatcher::Find(std::string_view text, size_t pos, bool existence_only) {
   if (program_.anchored_begin) {
     if (pos > 0) { scanned_ = pos; return false; }
+    if (program_.delimited) {
+      scanned_ = text.size();
+      const auto field = MatchDelimited(program_, text);
+      if (field.empty()) return false;
+      match_[0] = 0;
+      match_[1] = text.size();
+      match_[2] = field.data() - text.data();
+      match_[3] = match_[2] + field.size();
+      return true;
+    }
     if (!program_.anchored_prefix.empty()) {
       if (!text.starts_with(program_.anchored_prefix)) {
         scanned_ = 0;

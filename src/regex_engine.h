@@ -13,6 +13,10 @@ struct RegexProgram;
 std::shared_ptr<const RegexProgram> CompileRegex(std::string_view pattern,
     std::optional<std::string_view> replacement = std::nullopt);
 
+// When available, every result is a slice of the input, even for global replacement.
+using RegexViewRewrite = std::string_view (*)(const RegexProgram&, std::string_view);
+RegexViewRewrite BorrowedRewrite(const RegexProgram& program);
+
 // One evaluator per batch. The immutable program can be shared by concurrent queries.
 class RegexMatcher {
  public:

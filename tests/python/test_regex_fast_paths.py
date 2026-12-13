@@ -68,7 +68,9 @@ def test_delimited_capture_boundaries(flags):
 
 def test_malformed_utf8_stops_greedy_runs():
     field = b"a" * 33
-    raw = [b"id:" + field + bad + b";end" for bad in (b"\x80", b"\xc0\x80", b"\xed\xa0\x80")]
+    invalid = (b"\x80", b"\xc0\x80", b"\xed\xa0\x80", b"\xc2a", b"\xf4\x90\x80\x80")
+    raw = [b"id:" + field + bad + b";end" for bad in invalid]
+    raw.append(b"id:ok;" + b"\xd0\xb0" * 8 + b"\xd0!" + field)
     raw.extend([b"id:ok;" + field + b"\xf0\x9f", b"id:ok;" + field])
     values = pa.array(raw, pa.binary()).view(pa.string())
     pattern = r"^id:([^;]+);.*$"
@@ -76,8 +78,67 @@ def test_malformed_utf8_stops_greedy_runs():
         q = session.from_arrow(pa.table({"s": values}))
         s = qe.col("s")
         result = pa.table(q.select(s.regexp_extract(pattern, 1), s.regexp_replace(pattern, r"\1")).collect())
-        assert result[0].to_pylist() == ["", "", "", "", "ok"]
+        assert result[0].to_pylist() == [""] * (len(raw) - 1) + ["ok"]
         assert result[1].cast(pa.binary()).to_pylist() == [*raw[:-1], b"ok"]
+
+
+@pytest.mark.parametrize("dtype", [pa.string(), pa.large_string()])
+def test_sliced_capture_rewrite_keeps_original_and_captured_bytes(dtype):
+    pattern = r"^k(?:ey)?:(?:pre-)?([^;]+);.*$"
+    rows = ["discard", "k:pre-雪;x", "", "key:pre-;y", "key:pr;z", "k:no delimiter", "key:ok;\n"]
+    batch = pa.record_batch({"s": pa.array(rows, dtype)}).slice(1)
+    s = qe.col("s")
+    with qe.Runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        q = session.from_arrow(batch).filter(s != "")
+        result = pa.table(q.select(s.regexp_replace(pattern, r"\1", replace_all=True)).collect())
+    del batch, q
+    assert result[0].type == dtype
+    assert result[0].to_pylist() == ["雪", "pre-", "pr", "k:no delimiter", "key:ok;\n"]
+
+
+@pytest.mark.parametrize("dtype", [pa.string(), pa.large_string()])
+def test_delimited_replacement_on_selected_sliced_strings(dtype):
+    pattern = r"^key(?:ed)?:(?:pre-)?([^;]+);.*$"
+    values = [None, "", "keyed:pre-雪😀;尾", "key:pre-;tail", "key:pr;tail",
+              "keyed:pre-;bad\nline", "key:;tail", "key:pre-é", "key:a\nb;"]
+    batch = pa.record_batch({
+        "s": pa.array(["skip", *values[:3], "discard", *values[3:]], dtype),
+    }).slice(1)
+    s = qe.col("s")
+    with qe.Runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        q = session.from_arrow(batch).filter(s.is_null() | (s != "discard"))
+        result = pa.table(q.select(
+            s.regexp_replace(pattern, r"\1").alias("field"),
+            s.regexp_replace(pattern, r"\0", replace_all=True).alias("whole"),
+            s.regexp_replace(pattern, "literal").alias("label"),
+            s.regexp_extract(pattern, 2).alias("missing"),
+        ).collect())
+    assert result["field"].to_pylist() == [
+        None, "", "雪😀", "pre-", "pr", "keyed:pre-;bad\nline", "key:;tail", "key:pre-é", "a\nb"
+    ]
+    assert result["whole"].to_pylist() == values
+    assert result["label"].to_pylist() == [
+        None, "", "literal", "literal", "literal", "keyed:pre-;bad\nline", "key:;tail", "key:pre-é", "literal"
+    ]
+    assert result["missing"].to_pylist() == [None] + [""] * (len(values) - 1)
+
+
+@pytest.mark.parametrize("pattern", [
+    r"^k(?:ey)?:(?:pre-)?([^;]+);.*$",
+    r"^k(?:ey)?:(?:v1)?=(?:pre-)?([^;]+);.*$",
+    r"^k(?:ey)?ey:(?:pre-)?([^;]+);.*$",
+    r"^key:(?:pre-;)?([^;]+);.*$",
+    r"^key:(?:pre-)??([^;]+);.*$",
+    r"^key:(?:pre-)?([^;雪]+);.*$",
+    r"^key:(?:pre-)?([^;]+);[^!]*$",
+    r"^key:(?:pre-)?([^;]+);(?m:.*$)",
+    r"(?i)^key:(?:pre-)?([^;]+);.*$",
+])
+def test_delimited_capture_prefix_and_suffix_priority(pattern):
+    values = [None, "", "k:x;", "key:x;", "keyey:xx;z", "KEY:PRE-A;!", "key:pre-雪;a",
+              "key:v1=pre-a;é", "k:=x;π", "key:é雪" + "a" * 17 + ";",
+              "key:pre-;x;y", "key:pre-;!", "key:pre-;x\nz", "key:x;雪\nz", "key:pre-abc;!"]
+    _check_against_duckdb(values, pattern, r"\1")
 
 
 @pytest.mark.parametrize(
