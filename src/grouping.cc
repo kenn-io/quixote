@@ -12,6 +12,7 @@
 #include <bit>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <utility>
 
 namespace quixote::detail {
@@ -1604,6 +1605,19 @@ size_t SingleRowBytes(const BoundPlan& plan) {
   return n;
 }
 
+size_t NumericFrameBytes(const BoundPlan& plan, size_t rows) {
+  // PutInteger always fits a signed 32-bit key or a smaller integer
+  // in five bytes. A UInt32 can need the full signed 64-bit encoding.
+  size_t key_bytes = 4;
+  for (const auto& key : plan.keys)
+    key_bytes += key->type.integer_bits() == 64 || key->type == Type::UInt32 ? 9 : 5;
+  // Even a short frame must admit one full partial from an initial table.
+  const size_t full = key_bytes + plan.values.size() * sizeof(Accumulator) +
+      std::ranges::count_if(plan.values, [](const auto& e) { return WideAggregate(*e); }) * sizeof(DecimalSum);
+  const auto bytes = std::max(full, rows * (key_bytes + SingleRowBytes(plan)));
+  return (bytes + 3) & ~size_t{3};  // the int32 offsets follow the records
+}
+
 Int128 TakeOperand(std::string_view& record, Type type) {
   if (type == Type::UInt64) return Take<uint64_t>(record);
   if (type == Type::Int64) return Take<int64_t>(record);
@@ -1656,7 +1670,7 @@ NumericPartitions::NumericPartitions(std::pmr::memory_resource* resource, std::s
         const size_t override_rows = NumericPartitionHooks().max_rows.load(std::memory_order_relaxed);
         return override_rows ? override_rows : default_max_rows;
       }()),
-      capacity_(max_rows_ * (4 + 9 * plan.keys.size() + SingleRowBytes(plan))) {
+      capacity_(NumericFrameBytes(plan, max_rows_)) {
   if (!count || !Supports(plan)) throw EngineError(ErrorCode::Internal, "invalid numeric partition layout");
   partitions.reserve(count);
   for (size_t i = 0; i < count; ++i) partitions.emplace_back(resource);
@@ -2355,6 +2369,61 @@ void GroupState::AddDistinct(const GroupDistinctSummary& summary, size_t begin, 
       }
     }
   }
+}
+
+bool GroupState::KeepTopK(const GroupTopK& top, size_t step_rows) {
+  const size_t end = size();
+  if (end <= top.rows || accumulators_.empty()) return true;
+
+  // A row beaten by K rows in its own partition cannot reach the global
+  // page. Work backwards so the winners of the last step are the tail of
+  // the next one, with no cursor or heap to retain between invocations.
+  const size_t begin = end - top.rows - std::min(step_rows, end - top.rows);
+  const auto& expr = *plan.values[top.aggregate];
+  const bool sum = expr.op == Op::Sum;
+  const bool is_unsigned = expr.type == Type::UInt64;
+  const auto* values = accumulators_.data() + top.aggregate;
+  auto before = [&](size_t i, size_t j) {
+    const auto& a = values[i * aggregate_count_];
+    const auto& b = values[j * aggregate_count_];
+    if (sum && (!a.count || !b.count)) {
+      if (a.count == b.count) return i < j;
+      return top.nulls_first ? !a.count : !b.count;
+    }
+    const auto left = sum ? a.sum : a.count;
+    const auto right = sum ? b.sum : b.count;
+    if (left == right) return i < j;
+    const bool less = is_unsigned ? left < right :
+        std::bit_cast<int64_t>(left) < std::bit_cast<int64_t>(right);
+    return less != top.descending;
+  };
+  std::array<size_t, GroupTopK::max_rows> ids;
+  const auto stop = ids.begin() + top.rows;
+  std::iota(ids.begin(), stop, begin);
+  std::make_heap(ids.begin(), stop, before);
+  for (size_t i = begin + top.rows; i < end; ++i) {
+    if (!before(i, ids.front())) continue;
+    std::pop_heap(ids.begin(), stop, before);
+    ids[top.rows - 1] = i;
+    std::push_heap(ids.begin(), stop, before);
+  }
+
+  // Keep source order for stable ties and copy only towards lower IDs.
+  // String IDs and aggregate payload references stay in their original pools.
+  std::sort(ids.begin(), stop);
+  auto compact = [&](auto& data, size_t width) {
+    if (!width) return;
+    size_t out = begin;
+    for (auto it = ids.begin(); it != stop; ++it, ++out)
+      if (*it != out) std::copy_n(data.data() + *it * width, width, data.data() + out * width);
+    data.resize(out * width);
+  };
+  compact(keys_, key_count_);
+  compact(valid_, key_count_);
+  compact(accumulators_, aggregate_count_);
+  compact(decimal_sums_, decimal_count_);
+  if (!hashes_.empty()) compact(hashes_, 1);
+  return begin == 0;
 }
 
 void GroupState::DropLookup() {

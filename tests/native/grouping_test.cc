@@ -72,6 +72,27 @@ void NullableTuplesAndExpressions() {
         (Rows{{1, 80008}}));
 }
 
+void GroupTopKTiesAcrossSteps() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64}, {"v", Type::Int64}}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {CountRows(), Col("v").Sum()});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  BudgetResource resource(budget);
+  KernelScratch scratch(&resource);
+  GroupState groups(&resource, plan, &resource);
+  auto input = FixtureBatch(schema, {{4, 1, 3, 6, 5, 2, 1, 3, 2, 2}, {0, 10, 9, 0, 0, 1, 11, 9, -1, 2}});
+  AccumulateGroups(scratch, plan, Columns(input), 0, input.num_rows(), {}, groups);
+  groups.DropLookup();
+  // Key 2 wins in the tail. Key 1 then displaces key 3 on the earlier tie.
+  const GroupTopK top{0, 2, true, false};
+  CHECK(!groups.KeepTopK(top, 2));
+  CHECK(groups.KeepTopK(top, 2));
+  auto result = Table::FromBatches(plan.schema, {ReduceGroups(budget, &resource, plan, groups, 0, groups.size())});
+  CHECK(Values(result, 0) == (std::vector<Cell>{1, 2}));
+  CHECK(Values(result, 1) == (std::vector<Cell>{2, 3}));
+  CHECK(Values(result, 2) == (std::vector<Cell>{21, 2}));
+}
+
 void NullEmptyOverflowAndBinding() {
   const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, true, {}}}, {}};
   auto runtime = MakeTestRuntime();
@@ -2847,7 +2868,7 @@ int main(int argc, char** argv) {
     NarrowDecimalBoundaries();
     DecimalGroupPartials<int32_t>();
     DecimalGroupPartials<int64_t>();
-    NullableTuplesAndExpressions(); NullEmptyOverflowAndBinding();
+    NullableTuplesAndExpressions(); GroupTopKTiesAcrossSteps(); NullEmptyOverflowAndBinding();
     GroupJoinedLabelsAndDecimalPartials();
     FilteredMinibatchTail(); SingleKeyGroupingFitsSmallBudget();
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)

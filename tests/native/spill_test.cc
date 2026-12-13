@@ -148,6 +148,49 @@ void CheckBufferedReplay(const std::filesystem::path& directory) {
   CHECK(runtime->stats().total_spilled_bytes == 0 && runtime->stats().working_live_bytes == 0);
 }
 
+void CheckPartitionTopK(const std::filesystem::path& directory) {
+  struct Source : BatchSource {
+    const Schema& schema() const override { return first.schema(); }
+    std::optional<Batch> Next() override {
+      if (++calls == 1) return first;
+      if (calls == 2) return last;
+      return {};
+    }
+    void RequestCancel() noexcept override {}
+    size_t calls = 0;
+    // More keys than partitions, with the winner split across batches.
+    // The first sum needs a full partial even in a single-row frame.
+    Batch first = FixtureBatch(Schema{{{"k", Type::Int64}, {"v", Type::Int64}}},
+        {{5, 2, 1, 6, 4, 0, 3, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+         {INT64_MAX, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17}});
+    Batch last = FixtureBatch(first.schema(), {{2, 2, 7}, {{}, 6, 10}});
+  };
+  enum class Path { Radix, Buffered, Disk };
+  for (const auto path : {Path::Radix, Path::Buffered, Path::Disk}) {
+    NumericPartitionTestGuard guard(1, path == Path::Radix ? 0 : 1, 1, 0, path == Path::Disk ? 1 : 0);
+    auto runtime = Runtime::Make({2, 1, 32 << 20, directory, 16 << 20});
+    Session session(runtime, 16 << 20);
+    auto result = session.FromSource(std::make_shared<Source>())
+        .GroupBy({Col("k")}, {CountRows().Alias("n"), Col("v").Sum().Alias("s"), Col("v").Avg().Alias("m")})
+        .Sort({{"n", true}}).Limit(1).Collect({.max_contexts = 2, .profile = true});
+    CHECK(SortedRows(result) == (std::vector<std::vector<Cell>>{{2, 3, 8, std::bit_cast<int64_t>(4.0)}}));
+    CHECK(result.profile() && std::ranges::any_of(result.profile()->operators, [&](const auto& op) {
+      return op.name == "TopK" && op.rows_in <= (path == Path::Buffered ? 2u : 16u);
+    }));
+    if (path == Path::Radix) {
+      CHECK(std::ranges::any_of(result.profile()->spans, [](const auto& span) {
+        return span.name == "GroupBy.RadixDrain";
+      }));
+    } else {
+      CHECK(NumericPartitionHooks().numeric_activations.load() == 1);
+    }
+    const auto stats = runtime->stats();
+    CHECK((stats.total_spilled_bytes != 0) == (path == Path::Disk));
+    CHECK(stats.spilled_bytes == 0 && stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0);
+    CHECK(std::filesystem::is_empty(directory));
+  }
+}
+
 void CheckNumericPartitionDiskTransitions(const std::filesystem::path& directory) {
   const Schema schema{{{"a", Type::Int64}, {"b", Type::Int64}, {"v", Type::Int64}}};
   struct VectorSource : BatchSource {
@@ -422,6 +465,7 @@ int main() {
     CheckNumericPartitions(ledger);
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     CheckBufferedReplay(name);
+    CheckPartitionTopK(name);
     CheckNumericPartitionDiskTransitions(name);
 #endif
     CheckGroupReplay(ledger);

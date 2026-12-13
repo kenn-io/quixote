@@ -116,11 +116,17 @@ struct NumericPartitionTestHooks {
 };
 NumericPartitionTestHooks& NumericPartitionHooks();
 
-// Dense payloads are independent of SwissTable slot order.
-// Only the owning execution context mutates this state until final merging.
 struct Vector;
 struct SumFilter;
 struct GroupDistinctSummary;
+struct GroupTopK {
+  static constexpr size_t max_rows = 128;
+  size_t aggregate, rows;
+  bool descending, nulls_first;
+};
+
+// Dense payloads are independent of SwissTable slot order.
+// Only the owning execution context mutates this state until final merging.
 class GroupState {
  public:
   GroupState(std::pmr::memory_resource*, const BoundPlan& plan,
@@ -255,7 +261,8 @@ class GroupState {
   Batch EncodeSelectedPartials(const std::shared_ptr<QueryBudget>&, const Schema& frame_schema,
                                std::span<const uint32_t> rows) const;
   static void PartitionPartials(const Batch&, unsigned level, Buckets&);
-  // On a fresh replay table, reserve only if every partial fits as a separate group.
+  // With an empty lookup, reserve only if every partial and any retained
+  // winners of disjoint partitions fit as separate groups.
   void ReserveReplay(uint64_t rows, uint64_t bytes);
   void MergePartials(const Batch&);
   // Adds one operand's reductions of its distinct values, by group, to the
@@ -271,6 +278,9 @@ class GroupState {
   void MergeRow(size_t destination, const GroupState& source, size_t row);
   void Reset();
   void DropLookup();
+  // After DropLookup, while this context still owns the entire partition.
+  // Returns false if another step is needed before publication.
+  bool KeepTopK(const GroupTopK&, size_t step_rows = 32768);
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   std::size_t size() const { return keys_.size() / key_count_; }
 #else

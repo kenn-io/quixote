@@ -24,6 +24,7 @@
 #include <unordered_map>
 #include <numeric>
 #include <ranges>
+#include <variant>
 #include "batch.h"
 #include "quixote/error.h"
 
@@ -179,7 +180,9 @@ struct GroupSpill {
     SpillReader reader;
     std::pmr::vector<Batch> frames;
     size_t remaining_rows = 0, next_frame = 0;
-    bool read_pending = false, eof = false, done = false, limited = false;
+    size_t run = 0, end = 0;
+    uint64_t reserve_rows = 0;
+    bool read_pending = false, eof = false, done = false, limited = false, pruning = false;
   };
   struct Tail {
     std::span<const Column> columns;
@@ -508,6 +511,14 @@ bool AllSampledGroupsOverlap(const ScanPlan& scan, size_t column, const RuntimeF
   return true;
 }
 
+// A post-group filter and a direct TopK are mutually exclusive. Keep
+// their storage shared so unrelated pipelines still fit small grants.
+using GroupPruning = std::variant<std::monostate, SumFilter, GroupTopK>;
+struct GroupOutput {
+  std::shared_ptr<const BoundPlan> prefix;
+  GroupPruning pruning;
+};
+
 class Pipeline : public std::enable_shared_from_this<Pipeline> {
  public:
   // The rebound allocate_shared object must fit this checked envelope.
@@ -527,11 +538,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   Pipeline(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
       std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
       std::shared_ptr<OutputState> output, bool collect, std::size_t contexts,
-      ScanProjection& projection, const JoinFilters* filters, std::optional<SumFilter> sum_filter,
-      std::shared_ptr<const BoundPlan> prefix, std::optional<Table> replay)
+      ScanProjection& projection, const JoinFilters* filters, const GroupOutput& group_output,
+      std::optional<Table> replay)
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(std::move(input)),
         plan_(DistinctState::HasDistinct(*plan) ? DistinctStoragePlan(plan) : plan),
-        output_(std::move(output)), collect_(collect), sum_filter_(sum_filter), prefix_(std::move(prefix)),
+        output_(std::move(output)), collect_(collect), pruning_(group_output.pruning),
+        prefix_(group_output.prefix),
         locals_(resource_.get()), groups_(plan_->keys.empty() ? 0 : contexts, resource_.get()),
         runtime_filters_(resource_.get()), payload_filters_(resource_.get()),
         scan_ahead_(contexts > 1 && input_->scan &&
@@ -618,7 +630,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     // A state that appended groups can only be merged into new states. The
     // spill, prefix-count and filtered-range paths read a context's state as
     // one group per key, so they keep their lookups.
-    if (!spill_ && !prefix_ && !sum_filter_ && !has_distinct_)
+    if (!spill_ && !prefix_ && !SumPredicate() && !has_distinct_)
       for (auto& group : groups_) group.state->AllowAppending();
 #endif
     for (auto group = filters; group && !eof_; group = group->downstream.get()) {
@@ -649,7 +661,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
     }
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-    if (sum_filter_ && input_->scan && !projection.filtering && !filters &&
+    if (SumPredicate() && input_->scan && !projection.filtering && !filters &&
         plan_->keys.front()->op == Op::Column)
       prune_ranges_ = input_->scan->HasDisjointKeyInteriors(projection.outputs[plan_->keys.front()->column]);
 #endif
@@ -831,7 +843,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
           else if (dense_merge_) result = MergeDenseRange(query, lock);
 #endif
-          else result = FinishGroups();
+          else result = FinishGroups(lock);
           // Only progress consumes the invocation and wakes the scan contexts.
           if (result == InvokeResult::Ready) remaining = 0;
           if (finished_) query.Wake();
@@ -1139,11 +1151,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
             if (has_distinct_ ||
                 (!(prefix_ && group.BufferDistinct(columns, begin, count, selection,
                      budget_->state()->limit / groups_.size() / 32)) &&
-                 (selection || !group.AccumulateNarrowSum(columns, begin, count, sum_filter_.has_value()))))
+                 (selection || !group.AccumulateNarrowSum(columns, begin, count, SumPredicate() != nullptr))))
               AccumulateGroups(local.scratch, InputPlan(), columns, begin, count, selection, group);
           }
           if (end_of_range && groups_[index].range_begin) {
-            group.PruneOrderedRange(*groups_[index].range_begin, *sum_filter_);
+            group.PruneOrderedRange(*groups_[index].range_begin, *SumPredicate());
             groups_[index].range_begin.reset();
           }
 #else
@@ -1238,7 +1250,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           // The partitions group rows by the stored plan, which shows a distinct aggregate
           // as its plain reduction, so a plan with distinct aggregates keeps its contexts.
           !has_distinct_ &&
-          RadixGroupState::Eligible(*plan_, groups_.size(), prefix_ != nullptr, sum_filter_.has_value()) &&
+          RadixGroupState::Eligible(*plan_, groups_.size(), prefix_ != nullptr, SumPredicate() != nullptr) &&
           groups_[index].state) {
         groups_[index].input_rows += selection ? selection->size() : count;
         const auto batches = ++groups_[index].batches;
@@ -1266,6 +1278,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           const uint64_t numeric_headroom = headroom_override ? headroom_override : (128ULL << 20);
           if (spillable && spill_->parallel_flush && headroom / groups_.size() >= numeric_headroom &&
               g.size() >= seen - seen / 16 && NumericPartitions::Supports(*plan_)) {
+            // With one reusable table per context, smaller partitions bound
+            // the live group payload without adding publication rounds.
+            if (GroupLimit()) {
+              const auto partitions = std::min(GroupSpill::max_fanout, 8 * std::bit_ceil(groups_.size()));
+              if (partitions > spill_->partitions.size()) spill_->partitions.resize(partitions);
+            }
             spill_->numeric.reserve(groups_.size());
             for (size_t i = 0; i < groups_.size(); ++i)
               spill_->numeric.emplace_back(resource_.get(), budget_, *plan_, spill_->partitions.size());
@@ -1467,7 +1485,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     std::pmr::vector<uint32_t> selection, payload_rows;
     std::pmr::vector<Accumulator> accumulators;
     std::pmr::vector<DecimalSum> decimals;
-    bool finished = false;
+    bool finished = false, pruning = false;
   };
   Column MakePositionColumn(uint64_t slice_ordinal, uint64_t count,
                             std::optional<std::span<const uint32_t>> source_rows,
@@ -1934,9 +1952,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     const auto partition = merge.next_partition[index];
     if (partition >= merge.targets.size()) return InvokeResult::Waiting;
     lock.unlock();
-    merge.Merge(partition, groups_);
+    if (merge.cursors[partition].source != groups_.size()) merge.Merge(partition, groups_);
+    const bool done = merge.cursors[partition].source == groups_.size() &&
+        (!GroupLimit() || merge.targets[partition].state->KeepTopK(*GroupLimit()));
     lock.lock();
-    if (merge.cursors[partition].source != groups_.size()) return InvokeResult::Ready;
+    if (!done) return InvokeResult::Ready;
     merge.next_partition[index] += groups_.size();
     if (++merge.targets_done == merge.targets.size()) {
       groups_.swap(merge.targets);
@@ -2067,7 +2087,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     const size_t p = claim;
     ProfileScope drain(output_->op, "GroupBy.RadixDrain", ProfilePhase::Probe);
     lock.unlock();
-    if (!radix->DrainPartitionFinal(p, step_rows)) return InvokeResult::Ready;
+    auto& pruning = locals_[index].pruning;
+    if (!pruning && !radix->DrainPartitionFinal(p, step_rows)) return InvokeResult::Ready;
+    auto& target = radix->targets()[p].state;
+    if (GroupLimit() && target && !target->KeepTopK(*GroupLimit())) {
+      pruning = true;
+      return InvokeResult::Ready;
+    }
+    pruning = false;
     claim = SIZE_MAX;
     lock.lock();
     if (radix->MarkFinalPartitionDone()) {
@@ -2181,7 +2208,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (keys.num_rows()) batch = std::move(keys);
     } else
 #endif
-    if (count) batch = sum_filter_ ? sum_filter_->Reduce(budget_, resource_.get(), target, begin, count) :
+    if (count) batch = SumPredicate() ? SumPredicate()->Reduce(budget_, resource_.get(), target, begin, count) :
         std::optional(ReduceGroups(budget_, resource_.get(), target.plan, target, begin, count));
     lock.lock();
     ordered_.Publish(index, std::move(batch));
@@ -2502,7 +2529,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (reduced) {
       while (true) {
         try {
-          batch = sum_filter_ ? sum_filter_->Reduce(budget_, resource_.get(), target, begin, reduced) :
+          batch = SumPredicate() ? SumPredicate()->Reduce(budget_, resource_.get(), target, begin, reduced) :
               std::optional(ReduceGroups(budget_, resource_.get(), target.plan, target, begin, reduced));
           break;
         } catch (const EngineError& error) {
@@ -2609,12 +2636,15 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   // Size a window of disjoint partitions from the remaining query budget.
   // Buffered integer rows have a known upper bound per group. For files
   // estimate the expansion from their byte sizes and adapt after a retry.
-  size_t ReplayWidth() const {
-    const auto& spill = *spill_;
-    if (spill.max_replay_width <= 1 || groups_.size() < 2) return 0;
+  bool StartReplays() {
+    auto& spill = *spill_;
+    if (spill.max_replay_width <= 1 || groups_.size() < 2) return false;
     const auto& state = *budget_->state();
-    std::lock_guard guard(state.ledger->mutex);
-    auto ram_budget = ((state.limit - state.used) / 3) * 2;
+    uint64_t ram_budget;
+    {
+      std::lock_guard guard(state.ledger->mutex);
+      ram_budget = ((state.limit - state.used) / 3) * 2;
+    }
     if (const uint64_t cap = NumericPartitionHooks().replay_budget_cap.load(std::memory_order_relaxed))
       ram_budget = std::min(ram_budget, cap);
     auto available = ram_budget;
@@ -2628,7 +2658,34 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       available -= units * cost;
       ++width;
     }
-    return width;
+    if (!width || (width == 1 && !spill.runs.back().buffered)) return false;
+
+    // For disjoint numeric runs we can append to the K survivors with an
+    // empty lookup. Give each context consecutive runs so ties still arrive
+    // in publication order. Keep the normal window on a tight budget or retry.
+    size_t runs = width;
+    uint64_t reserve_rows = 0;
+    if (GroupLimit() && width == groups_.size() && width < spill.runs.size() && spill.runs.back().buffered) {
+      const auto capacity = std::min<uint64_t>(UINT32_MAX, ram_budget / width / GroupRowBytes());
+      uint64_t largest = 0;
+      for (const auto& run : spill.runs) {
+        if (!run.buffered || run.file || run.level != 1) { largest = capacity; break; }
+        largest = std::max(largest, run.buffered->rows);
+      }
+      if (largest < capacity && GroupLimit()->rows <= capacity - largest) {
+        runs = spill.runs.size();
+        reserve_rows = largest + GroupLimit()->rows;
+      }
+    }
+    spill.replays.reserve(width);
+    for (size_t i = 0; i < width; ++i) {
+      auto& replay = spill.replays.emplace_back(resource_.get());
+      replay.run = i * runs / width;
+      replay.end = (i + 1) * runs / width;
+      replay.reserve_rows = reserve_rows;
+    }
+    spill.phase = GroupSpill::Phase::ParallelRead;
+    return true;
   }
 
   InvokeResult ReplayContext(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
@@ -2636,9 +2693,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (index >= spill.replays.size() || spill.replays[index].done) return InvokeResult::Waiting;
     auto& replay = spill.replays[index];
     auto& group = groups_[index];
-    const auto& run = spill.runs[spill.runs.size() - 1 - index];
+    const auto& run = spill.runs[spill.runs.size() - 1 - replay.run];
     const auto& plan = spill.counting_prefixes ? *prefix_ : *plan_;
-    if (!spill.replay_limited && !replay.limited) {
+    if (!spill.replay_limited && !replay.limited && !replay.pruning) {
       if (!run.buffered && !replay.read_pending) {
         const auto& file = *run.file;
         replay.read_pending = true;
@@ -2673,14 +2730,16 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         lock.unlock();
         try {
           ProfileScope merge(output_->op, "GroupBy.Merge", ProfilePhase::Probe);
+          // The buffered frames are already charged. A disk read still
+          // needs half its allowance for frames and other allocations.
           if (!group.state) {
             group.Init(&spill.memory, plan);
-            // The buffered frames are already charged. A disk read still
-            // needs half its allowance for frames and other allocations.
-            if (run.buffered)
-              group.state->ReserveReplay(run.buffered->rows, run.buffered->rows * GroupRowBytes());
-            else
+            if (!run.buffered)
               group.state->ReserveReplay(run.file->rows(), run.file->size() * spill.replay_expansion / 2);
+          }
+          if (run.buffered && !replay.next_frame) {
+            const auto rows = replay.reserve_rows ? replay.reserve_rows : run.buffered->rows;
+            group.state->ReserveReplay(rows, rows * GroupRowBytes());
           }
           // Keep buffered sources intact until the whole window succeeds.
           const auto frames = run.buffered ? std::span(run.buffered->frames).subspan(replay.next_frame)
@@ -2709,6 +2768,18 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         group.state->DropLookup();
       }
     }
+    if (GroupLimit() && !spill.replay_limited && !replay.limited && group.state) {
+      replay.pruning = true;
+      lock.unlock();
+      if (!group.state->KeepTopK(*GroupLimit())) return InvokeResult::Ready;
+      if (replay.run + 1 < replay.end) {
+        ++replay.run;
+        replay.next_frame = 0;
+        replay.pruning = replay.eof = false;
+        return InvokeResult::Ready;
+      }
+      lock.lock();
+    }
     spill.replay_limited |= replay.limited;
     replay.done = true;
     if (++spill.completed_replays == spill.replays.size()) {
@@ -2724,7 +2795,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         spill.replays.clear();
         spill.phase = GroupSpill::Phase::Read;
       } else {
-        spill.runs.resize(spill.runs.size() - spill.replays.size());
+        spill.runs.resize(spill.runs.size() - spill.replays.back().end);
         spill.publish_replay = 0;
         if (CanParallelPublishReplays()) {
           for (size_t i = spill.replays.size(); i-- > 0;) {
@@ -2997,13 +3068,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       if (!group.state && !spill.splitting && !spill.one_frame) {
         auto& run = spill.runs.back();
-        const auto width = run.file && run.buffered ? 0 : ReplayWidth();
-        if (width > 1 || (width == 1 && run.buffered)) {
-          spill.replays.reserve(width);
-          for (size_t i = 0; i < width; ++i) spill.replays.emplace_back(resource_.get());
-          spill.phase = Phase::ParallelRead;
-          return InvokeResult::Ready;
-        }
+        if (!(run.file && run.buffered) && StartReplays()) return InvokeResult::Ready;
         if (run.buffered) {
           // Even a single partition may be too large (e.g. skew). Give it
           // to the ordinary disk replay, which can repartition recursively.
@@ -3091,6 +3156,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     }
 
     auto& target = *group.state;
+    if (GroupLimit() && position == 0 && !target.KeepTopK(*GroupLimit())) return InvokeResult::Ready;
     if (position == target.size()) {
       DrainOrdered();
       if (!ordered_.empty()) {
@@ -3124,7 +3190,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       std::optional<Batch> batch;
       while (true) {
         try {
-          batch = sum_filter_ ? sum_filter_->Reduce(budget_, resource_.get(), target, position, n) :
+          batch = SumPredicate() ? SumPredicate()->Reduce(budget_, resource_.get(), target, position, n) :
               std::optional(ReduceGroups(budget_, resource_.get(), plan, target, position, n));
           break;
         } catch (const EngineError& error) {
@@ -3142,7 +3208,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return InvokeResult::Ready;
   }
 
-  InvokeResult FinishGroups() {
+  InvokeResult FinishGroups(std::unique_lock<std::mutex>& lock) {
     auto& target = *groups_[*merge_target_].state;
     if (!merged_) {
       std::size_t remaining = 32768;
@@ -3179,6 +3245,13 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       merged_ = true;
       return InvokeResult::Ready;
     }
+    if (!group_output_ && GroupLimit() && target.size() > GroupState::small_groups) {
+      // Only context zero owns this final table.
+      lock.unlock();
+      const bool done = target.KeepTopK(*GroupLimit());
+      lock.lock();
+      if (!done) return InvokeResult::Ready;
+    }
     std::lock_guard output_lock(output_->mutex);
     if (output_->failed) return InvokeResult::Cancelled;
     if (output_->batch) return output_->BlockProducer();
@@ -3198,7 +3271,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 #endif
     if (group_output_ < end) {
       const auto count = GroupBatchRows(target, group_output_, end);
-      auto batch = sum_filter_ ? sum_filter_->Reduce(budget_, resource_.get(), target, group_output_, count) :
+      auto batch = SumPredicate() ? SumPredicate()->Reduce(budget_, resource_.get(), target, group_output_, count) :
           std::optional(ReduceGroups(budget_, resource_.get(), target.plan, target, group_output_, count));
       group_output_ += count;
       if (batch) {
@@ -3271,8 +3344,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   bool collect_;
   size_t moment_bytes_per_group_ = 0;
   bool has_variable_groups_ = false, prune_ranges_ = false;
-  std::optional<SumFilter> sum_filter_;
+  GroupPruning pruning_;
   std::shared_ptr<const BoundPlan> prefix_;
+  const SumFilter* SumPredicate() const { return std::get_if<SumFilter>(&pruning_); }
+  const GroupTopK* GroupLimit() const { return std::get_if<GroupTopK>(&pruning_); }
   bool masked_reduction_ = false;
   std::optional<DecimalProduct> decimal_product_;
   bool has_decimal_sums_ = false;
@@ -3430,8 +3505,7 @@ static Invocation MakeSingleRowPipeline(std::shared_ptr<Input> input, std::share
 
 static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
-    bool restrict_memory, std::shared_ptr<JoinFilters> filters = {}, std::optional<SumFilter> sum_filter = {},
-    std::shared_ptr<const BoundPlan> prefix = {}) {
+    bool restrict_memory, std::shared_ptr<JoinFilters> filters = {}, GroupOutput group_output = {}) {
   auto* op = output->op;
   if (plan->single_row) return {Timed(op, MakeSingleRowPipeline(std::move(input), std::move(plan), std::move(output), collect)), limit};
   if (plan->window) return {MakeWindowPipeline(input, plan, output), limit};
@@ -3500,7 +3574,8 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
   const auto reservation = restrict_memory ?
       Pipeline::InitialWorkingBytes(*input, *plan, lazy->projection, contexts, limit) : limit;
   return {[input = std::move(input), plan = std::move(plan), output = std::move(output),
-          collect, contexts, lazy = std::move(lazy), restrict_memory, sum_filter, prefix = std::move(prefix), filters = std::move(filters)](QueryState& query, std::size_t index) {
+          collect, contexts, lazy = std::move(lazy), restrict_memory, group_output = std::move(group_output),
+          filters = std::move(filters)](QueryState& query, std::size_t index) {
     std::shared_ptr<Pipeline> pipeline;
     {
       QUIXOTE_TRACE(task_trace::InitializationScope initialization(
@@ -3523,7 +3598,7 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
         auto created = std::allocate_shared<Pipeline>(
             ResourceAllocator<Pipeline, Pipeline::AllocationBytes()>(resource),
             resource, std::move(budget), input, plan, output, collect, contexts, lazy->projection,
-            filters.get(), sum_filter, prefix, std::move(replay));
+            filters.get(), group_output, std::move(replay));
         QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::initialization_constructed);)
         if (restrict_memory && input->scan) query.RestrictWorkingMemory(created->ReductionWorkingBytes());
         if (input->source) {
@@ -3554,8 +3629,7 @@ void Connect(ProfileSlot* child, ProfileSlot* parent) {
 }
 PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
-    bool restrict_memory, std::shared_ptr<JoinFilters> filters = {}, std::optional<SumFilter> sum_filter = {},
-    std::shared_ptr<const BoundPlan> prefix = {}) {
+    bool restrict_memory, std::shared_ptr<JoinFilters> filters = {}, GroupOutput group_output = {}) {
   if (auto* profiler = output->profiler) {
     ProfileSlot* previous = nullptr;
     if (input->channel) previous = input->channel->op;
@@ -3583,7 +3657,7 @@ PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr
     Connect(previous, output->op);
   }
   return PrepareStage(std::move(input), std::move(plan), std::move(output), collect, contexts, limit,
-                      restrict_memory, std::move(filters), sum_filter, std::move(prefix));
+                      restrict_memory, std::move(filters), std::move(group_output));
 }
 struct UnionWork {
   std::vector<Invocation> invocations;
@@ -4167,6 +4241,44 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
   return true;
 }
 
+// Keep the full sort and limit downstream. Only look through a projection
+// that cannot filter groups or raise an error for a discarded row.
+std::optional<GroupTopK> BindGroupTopK(const BoundPlan& group, auto next, auto end) {
+  if (group.keys.empty() || next == end) return {};
+  const BoundPlan* projection = nullptr;
+  if ((*next)->order.empty()) {
+    projection = next->get();
+    if (projection->aggregate || projection->window || projection->single_row || projection->row_limit ||
+        projection->distinct != BoundPlan::Distinct::None || !projection->predicates.empty() ||
+        std::ranges::any_of(projection->values, [](const auto& e) {
+          return e->op != Op::Column && e->op != Op::Literal;
+        })) return {};
+    ++next;
+  }
+  if (next == end || (*next)->order.size() != 1) return {};
+  const auto& key = (*next)->order.front();
+  if (++next == end) return {};
+  const auto rows = (*next)->row_limit.value_or(0);
+  const auto offset = (*next)->row_offset;
+  if (!rows || rows > GroupTopK::max_rows || offset > GroupTopK::max_rows - rows) return {};
+  auto column = key.column;
+  if (projection) {
+    const auto& expr = *projection->values[column];
+    if (expr.op != Op::Column) return {};
+    column = expr.column;
+  }
+  if (column < group.keys.size()) return {};
+  const auto aggregate = column - group.keys.size();
+  const auto& value = *group.values[aggregate];
+  if (value.op != Op::Count && value.op != Op::CountRows &&
+      !(value.op == Op::Sum && value.type.integer_bits())) return {};
+  // In particular a discarded decimal sum must still report overflow.
+  if (DistinctState::HasDistinct(group) || std::ranges::any_of(group.values, [](const auto& e) {
+        return e->type.id() == TypeId::Decimal128 || e->type.is_nested();
+      })) return {};
+  return GroupTopK{aggregate, size_t(rows + offset), key.descending, key.nulls_first};
+}
+
 void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     std::shared_ptr<const BoundPlan> plan, std::shared_ptr<OutputState> output,
     bool collect, std::size_t contexts, uint64_t limit, std::shared_ptr<JoinFilters> filters = {},
@@ -4364,9 +4476,13 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     if (input->shared) ++input->shared->readers;
     // One execution-local cursor for each logical use of a one-shot source.
     if (input->source) input = std::make_shared<Input>(*input);
+    GroupOutput groups{prefix, {}};
+    if (auto filter = SumFilter::Bind(*stage, next == plans.rend() ? nullptr : next->get()))
+      groups.pruning = *filter;
+    else if (auto top = BindGroupTopK(*stage, next, plans.rend()))
+      groups.pruning = *top;
     auto prepared = MakeStagePipeline(input, stage, destination, last && collect,
-                                      contexts, limit, false, filters,
-                                      SumFilter::Bind(*stage, next == plans.rend() ? nullptr : next->get()), prefix);
+                                      contexts, limit, false, filters, std::move(groups));
     stages.push_back({std::move(prepared.invoke), destination, begin, input->source ? input : nullptr});
     input = std::make_shared<Input>((*it)->schema, destination);
   }
