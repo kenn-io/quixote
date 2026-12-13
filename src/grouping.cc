@@ -1505,8 +1505,11 @@ struct Record {
     Append(std::as_bytes(std::span(text)));
   }
 };
+[[noreturn]] void ShortRecord() {
+  throw EngineError(ErrorCode::IO, "short grouped spill record");
+}
 template<class T> T Take(std::string_view& record) {
-  if (record.size() < sizeof(T)) throw EngineError(ErrorCode::IO, "short grouped spill record");
+  if (record.size() < sizeof(T)) [[unlikely]] ShortRecord();
   T value;
   std::memcpy(&value, record.data(), sizeof(T));
   record.remove_prefix(sizeof(T));
@@ -1595,13 +1598,17 @@ void PutPartial(Record& record, const GroupState& group, size_t row, bool try_sh
   }
 }
 
-// A single row has an odd payload length. Both the short and full forms
-// of these integer reductions occupy a multiple of four bytes.
+// Preserve an odd payload length even for byte operands. Both partial
+// encodings occupy a multiple of four bytes.
+size_t OperandBytes(Type type) {
+  return std::max<size_t>(2, type.integer_bits() / 8);
+}
+
 size_t SingleRowBytes(const BoundPlan& plan) {
   if (!NumericPartitions::Supports(plan)) return 0;
   size_t n = 1;
   for (const auto& expr : plan.values)
-    if (expr->op == Op::Sum || expr->op == Op::Avg) n += expr->left->type.integer_bits() == 64 ? 8 : 4;
+    if (expr->op == Op::Sum || expr->op == Op::Avg) n += OperandBytes(expr->left->type);
   return n;
 }
 
@@ -1621,8 +1628,10 @@ size_t NumericFrameBytes(const BoundPlan& plan, size_t rows) {
 Int128 TakeOperand(std::string_view& record, Type type) {
   if (type == Type::UInt64) return Take<uint64_t>(record);
   if (type == Type::Int64) return Take<int64_t>(record);
-  if (type.is_unsigned_integer()) return Take<uint32_t>(record);
-  return Take<int32_t>(record);
+  if (type == Type::UInt32) return Take<uint32_t>(record);
+  if (type == Type::Int32) return Take<int32_t>(record);
+  if (type.is_unsigned_integer()) return Take<uint16_t>(record);
+  return Take<int16_t>(record);
 }
 
 template<bool single = false>
@@ -1681,6 +1690,7 @@ void NumericPartitions::Seal(Partition& part) {
   const auto storage = std::move(part.storage).Freeze();
   Column column{storage.Slice(0, part.bytes), {}, 0, 0, storage.Slice(capacity_, (part.rows + 1) * sizeof(int32_t))};
   part.frames.push_back(MakeSinkBatch(budget_, GroupState::SpillSchema(plan_), part.rows, {&column, 1}));
+  part.data = nullptr;
   part.bytes = part.rows = 0;
 }
 
@@ -1689,9 +1699,11 @@ void NumericPartitions::Add(std::string_view key, std::span<const std::byte> rec
   auto& part = partitions[HashText(key) % partitions.size()];
   if (record.size() > capacity_) throw EngineError(ErrorCode::Internal, "oversized numeric partial");
   if (part.bytes + record.size() > capacity_ || part.rows == max_rows_) Seal(part);
-  if (!part.rows)
+  if (!part.rows) {
     part.storage = MutableBuffer::Allocate(budget_, capacity_ + (max_rows_ + 1) * sizeof(int32_t));
-  auto* data = part.storage.data();
+    part.data = part.storage.data();
+  }
+  auto* data = part.data;
   auto* offsets = reinterpret_cast<int32_t*>(data + capacity_);
   if (!part.rows) offsets[0] = 0;
   std::memcpy(data + part.bytes, record.data(), record.size());
@@ -1713,13 +1725,18 @@ void NumericPartitions::Append(std::span<const Column> input, uint64_t begin, ui
   if (!rows) return;
   std::array<Vector, max_keys> keys;
   std::array<Vector, max_values> values;
+  std::array<size_t, max_values> widths{};
   auto column = [&](const BoundExpr& expr) { return ColumnVector(expr.type, input[expr.column], begin); };
   for (size_t c = 0; c < plan_.keys.size(); ++c) keys[c] = column(*plan_.keys[c]);
-  for (size_t c = 0; c < plan_.values.size(); ++c)
-    if (plan_.values[c]->op != Op::CountRows) values[c] = column(*plan_.values[c]->left);
+  for (size_t c = 0; c < plan_.values.size(); ++c) {
+    const auto& expr = *plan_.values[c];
+    if (expr.op == Op::CountRows) continue;
+    values[c] = column(*expr.left);
+    if (expr.op != Op::Count) widths[c] = OperandBytes(expr.left->type);
+  }
 
   // One bit per reduction is its non-null count. Sums are just the
-  // original operands, sign- or zero-extended to at least four bytes.
+  // original operands, sign- or zero-extended to at least two bytes.
   std::byte bytes[4 + max_keys * 9 + 1 + max_values * 8];
   for (size_t i = 0; i < rows; ++i) {
     const auto row = selection ? (*selection)[i] : i;
@@ -1733,13 +1750,14 @@ void NumericPartitions::Append(std::span<const Column> input, uint64_t begin, ui
     uint8_t counts = 0;
     const auto mask = record.size++;
     for (size_t c = 0; c < plan_.values.size(); ++c) {
-      const auto& expr = *plan_.values[c];
       const bool valid = IsValid(values[c], row);
       counts |= uint8_t(valid) << c;
-      if (expr.op == Op::CountRows || expr.op == Op::Count) continue;
+      const auto width = widths[c];
+      if (!width) continue;
       const auto value = valid ? ReadLane(values[c], row) : 0;
-      if (expr.left->type.integer_bits() == 64) record.Put(static_cast<uint64_t>(value));
-      else record.Put(static_cast<uint32_t>(value));
+      if (width == 8) record.Put(static_cast<uint64_t>(value));
+      else if (width == 4) record.Put(static_cast<uint32_t>(value));
+      else record.Put(static_cast<uint16_t>(value));
     }
     bytes[mask] = std::byte{counts};
     Add({reinterpret_cast<const char*>(bytes + 4), length}, {bytes, record.size});
@@ -2164,9 +2182,7 @@ void GroupState::ReserveReplay(uint64_t rows, uint64_t bytes) {
 void GroupState::MergePartials(const Batch& batch) {
   const auto single_bytes = SingleRowBytes(plan);
   const auto short_bytes = ShortPartialBytes(plan);
-  GroupState partial(resource_, plan, resource_);
-  partial.accumulators_.resize(aggregate_count_);
-  partial.decimal_sums_.resize(decimal_count_);
+  std::optional<GroupState> full;
   const auto width = Columns(batch)[0].offset_width;
   const StringColumnView records(Columns(batch)[0]);
   auto decode = [&](size_t r, std::span<int64_t> keys, std::span<uint8_t> valid, GroupHash& hash) {
@@ -2208,6 +2224,12 @@ void GroupState::MergePartials(const Batch& batch) {
       MergeShortPartial(*this, id, record);
       return;
     }
+    if (!full) {
+      auto& state = full.emplace(resource_, plan, resource_);
+      state.accumulators_.resize(aggregate_count_);
+      state.decimal_sums_.resize(decimal_count_);
+    }
+    auto& partial = *full;
     partial.aggregate_storage.moments.clear();
     for (size_t c = 0; c < aggregate_count_; ++c) {
       const auto& expr = *plan.values[c];
@@ -2372,61 +2394,150 @@ void GroupState::AddDistinct(const GroupDistinctSummary& summary, size_t begin, 
 }
 
 bool GroupState::KeepTopK(const GroupTopK& top, size_t step_rows) {
-  const size_t end = size();
-  if (end <= top.rows || accumulators_.empty()) return true;
-
-  // A row beaten by K rows in its own partition cannot reach the global
-  // page. Work backwards so the winners of the last step are the tail of
-  // the next one, with no cursor or heap to retain between invocations.
-  const size_t begin = end - top.rows - std::min(step_rows, end - top.rows);
-  const auto& expr = *plan.values[top.aggregate];
-  const bool sum = expr.op == Op::Sum;
-  const bool is_unsigned = expr.type == Type::UInt64;
-  const auto* values = accumulators_.data() + top.aggregate;
-  auto before = [&](size_t i, size_t j) {
-    const auto& a = values[i * aggregate_count_];
-    const auto& b = values[j * aggregate_count_];
-    if (sum && (!a.count || !b.count)) {
-      if (a.count == b.count) return i < j;
-      return top.nulls_first ? !a.count : !b.count;
-    }
-    const auto left = sum ? a.sum : a.count;
-    const auto right = sum ? b.sum : b.count;
-    if (left == right) return i < j;
-    const bool less = is_unsigned ? left < right :
-        std::bit_cast<int64_t>(left) < std::bit_cast<int64_t>(right);
-    return less != top.descending;
+  const size_t n = size();
+  // Dense bitmaps and compact ordered sums publish through their own layouts.
+  if (n <= top.rows || top_cursor_ >= n || valid_.size() != n * key_count_) return true;
+  const bool key = top.column < key_count_;
+  const size_t column = key ? top.column : top.column - key_count_;
+  const auto& expr = *(key ? plan.keys[column] : plan.values[column]);
+  const auto type = expr.type;
+  const bool count = !key && (expr.op == Op::Count || expr.op == Op::CountRows);
+  auto acc = [&](size_t i) -> const Accumulator& { return accumulators_[i * aggregate_count_ + column]; };
+  auto valid = [&](size_t i) {
+    return key ? valid_[i * key_count_ + column] != 0 : AggregateValid(expr.op, acc(i));
   };
-  std::array<size_t, GroupTopK::max_rows> ids;
-  const auto stop = ids.begin() + top.rows;
-  std::iota(ids.begin(), stop, begin);
-  std::make_heap(ids.begin(), stop, before);
-  for (size_t i = begin + top.rows; i < end; ++i) {
-    if (!before(i, ids.front())) continue;
-    std::pop_heap(ids.begin(), stop, before);
-    ids[top.rows - 1] = i;
-    std::push_heap(ids.begin(), stop, before);
+  auto text = [&](size_t i) -> std::string_view {
+    if (key) return strings.Get(Key(i)[column]);
+    return aggregate_storage.strings[acc(i).sum];
+  };
+  auto value = [&](size_t i) -> Int128 {
+    if (key) {
+      const auto lane = Key(i)[column];
+      if (type.id() == TypeId::Decimal128 && InternedGroupKey(type)) {
+        Int128 decimal;
+        std::memcpy(&decimal, strings.Get(lane).data(), sizeof(decimal));
+        return decimal;
+      }
+      if (type == Type::UInt64) return static_cast<uint64_t>(lane);
+      return lane;
+    }
+    if (ExtendedAggregate(expr))
+      return FinishExtended(expr, acc(i), WideAggregate(expr) ? &Decimal(i, column) : nullptr,
+                            aggregate_storage.moments);
+    if (type.id() == TypeId::Decimal128) return std::bit_cast<Int128>(Decimal(i, column).low);
+    if (type == Type::UInt64) return acc(i).sum;
+    return std::bit_cast<int64_t>(acc(i).sum);
+  };
+  auto better_count = [&](size_t i, size_t j) {
+    const auto a = std::bit_cast<int64_t>(acc(i).count), b = std::bit_cast<int64_t>(acc(j).count);
+    return top.descending ? a > b : a < b;
+  };
+  auto better = [&](size_t i, size_t j) {
+    // Rank qualifying rows ahead of all others. If fewer than K qualify,
+    // the original filter downstream still removes the extra rows.
+    if (top.having) {
+      auto passes = [&](size_t row) {
+        return top.having->Accepts(std::bit_cast<int64_t>(
+            accumulators_[row * aggregate_count_ + top.having->aggregate].count));
+      };
+      const bool a = passes(i), b = passes(j);
+      if (!a || !b) return a;
+    }
+    if (count) return better_count(i, j);
+    const bool a = valid(i), b = valid(j);
+    if (a != b) return top.nulls_first ? !a : a;
+    if (!a) return false;
+    if (top.descending) std::swap(i, j);
+    if (type.has_byte_offsets()) return text(i) < text(j);
+    if (type.is_floating()) return FloatCompare(FloatValue(value(i), type), FloatValue(value(j), type)) < 0;
+    return value(i) < value(j);
+  };
+
+  // For a single sort key the last K survivors form the tail of the next
+  // step. With secondary keys keep the heap across steps instead, since the
+  // number of groups tied with its root is unbounded.
+  const size_t begin = top.keep_ties ? top_cursor_ : n - top.rows - std::min(step_rows, n - top.rows);
+  const size_t end = top.keep_ties ? std::min(n, begin + step_rows + (begin ? 0 : top.rows)) : n;
+  std::array<uint32_t, GroupTopK::max_rows> local;
+  if (top.keep_ties && !begin && top_output_ == SIZE_MAX) scratch.ids.resize(top.rows);
+  auto* ids = top.keep_ties ? scratch.ids.data() : local.data();
+  auto* stop = ids + top.rows;
+  if (top_output_ == SIZE_MAX) {
+    // ReduceGroups checks every decimal sum, including non-ordering columns.
+    // Validate before discarding a row, even if HAVING would also reject it.
+    for (size_t c = 0; c < aggregate_count_; ++c) {
+      const auto& e = *plan.values[c];
+      if (e.op != Op::Sum || e.type.id() != TypeId::Decimal128) continue;
+      Int128 checked;
+      for (size_t i = begin; i < end; ++i)
+        if (!Decimal(i, c).Get(e.type, checked)) throw EngineError(ErrorCode::Invalid, "decimal sum overflow");
+    }
+    auto before = [&](size_t i, size_t j) {
+      return better(i, j) || (!top.keep_ties && i < j && !better(j, i));
+    };
+    size_t start = begin;
+    if (!top.keep_ties || !begin) {
+      std::iota(ids, stop, begin);
+      std::make_heap(ids, stop, before);
+      start += top.rows;
+    }
+    auto scan = [&](auto ahead) {
+      for (size_t i = start; i < end; ++i) {
+        if (!ahead(i, ids[0])) continue;  // Later ties cannot improve the heap.
+        std::pop_heap(ids, stop, before);
+        ids[top.rows - 1] = static_cast<uint32_t>(i);
+        std::push_heap(ids, stop, before);
+      }
+    };
+    // A plain count is always valid and needs no aggregate finalization.
+    if (count && !top.having) scan(better_count);
+    else scan(better);
+    if (top.keep_ties) {
+      top_cursor_ = end;
+      if (end != n) return false;
+      top_cursor_ = top_output_ = 0;
+      return false;
+    }
+    std::sort(ids, stop);
   }
 
-  // Keep source order for stable ties and copy only towards lower IDs.
-  // String IDs and aggregate payload references stay in their original pools.
-  std::sort(ids.begin(), stop);
-  auto compact = [&](auto& data, size_t width) {
-    if (!width) return;
-    size_t out = begin;
-    for (auto it = ids.begin(); it != stop; ++it, ++out)
-      if (*it != out) std::copy_n(data.data() + *it * width, width, data.data() + out * width);
-    data.resize(out * width);
+  // Copy only towards lower IDs. Pooled strings and extended aggregate
+  // payloads remain in place, referenced by the original IDs.
+  auto move = [&](size_t from, size_t to) {
+    if (from == to) return;
+    auto copy = [&](auto& data, size_t width) {
+      if (width) std::copy_n(data.data() + from * width, width, data.data() + to * width);
+    };
+    copy(keys_, key_count_);
+    copy(valid_, key_count_);
+    copy(accumulators_, aggregate_count_);
+    copy(decimal_sums_, decimal_count_);
+    if (!hashes_.empty()) hashes_[to] = hashes_[from];
   };
-  compact(keys_, key_count_);
-  compact(valid_, key_count_);
-  compact(accumulators_, aggregate_count_);
-  compact(decimal_sums_, decimal_count_);
-  if (!hashes_.empty()) compact(hashes_, 1);
-  return begin == 0;
+  size_t out = begin;
+  if (top.keep_ties) {
+    for (; top_cursor_ < end; ++top_cursor_) {
+      if (better(ids[0], top_cursor_)) continue;
+      move(top_cursor_, top_output_);
+      if (ids[0] == top_cursor_) ids[0] = static_cast<uint32_t>(top_output_);
+      ++top_output_;
+    }
+    if (end != n) return false;
+    out = top_output_;
+  } else {
+    for (auto* it = ids; it != stop; ++it) move(*it, out++);
+  }
+  keys_.resize(out * key_count_);
+  valid_.resize(out * key_count_);
+  accumulators_.resize(out * aggregate_count_);
+  decimal_sums_.resize(out * decimal_count_);
+  if (!hashes_.empty()) hashes_.resize(out);
+  return top.keep_ties || begin == 0;
 }
 
 void GroupState::DropLookup() {
+  top_cursor_ = 0;
+  top_output_ = SIZE_MAX;
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   lookup_.reset();
   std::pmr::vector<GroupHash>(resource_).swap(hashes_);

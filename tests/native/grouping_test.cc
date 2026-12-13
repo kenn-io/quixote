@@ -84,13 +84,22 @@ void GroupTopKTiesAcrossSteps() {
   AccumulateGroups(scratch, plan, Columns(input), 0, input.num_rows(), {}, groups);
   groups.DropLookup();
   // Key 2 wins in the tail. Key 1 then displaces key 3 on the earlier tie.
-  const GroupTopK top{0, 2, true, false};
+  const GroupTopK top{1, 2, true, false};
   CHECK(!groups.KeepTopK(top, 2));
   CHECK(groups.KeepTopK(top, 2));
   auto result = Table::FromBatches(plan.schema, {ReduceGroups(budget, &resource, plan, groups, 0, groups.size())});
   CHECK(Values(result, 0) == (std::vector<Cell>{1, 2}));
   CHECK(Values(result, 1) == (std::vector<Cell>{2, 3}));
   CHECK(Values(result, 2) == (std::vector<Cell>{21, 2}));
+
+  groups.Reset();
+  AccumulateGroups(scratch, plan, Columns(input), 0, input.num_rows(), {}, groups);
+  groups.DropLookup();
+  const GroupTopK tied{1, 2, true, false, true};
+  while (!groups.KeepTopK(tied, 2)) {}
+  auto candidates = Table::FromBatches(plan.schema, {ReduceGroups(budget, &resource, plan, groups, 0, groups.size())});
+  CHECK(Values(candidates, 0) == (std::vector<Cell>{1, 3, 2}));
+  CHECK(Values(candidates, 2) == (std::vector<Cell>{21, 18, 2}));
 }
 
 void NullEmptyOverflowAndBinding() {

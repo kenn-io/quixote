@@ -19,6 +19,32 @@ using namespace quixote;
 using namespace quixote::detail;
 
 namespace {
+void CheckNarrowOperands(const std::shared_ptr<MemoryLedger>& ledger) {
+  const Schema schema{{{"k", Type::Int64}, {"s", Type::Int16}, {"u", Type::UInt16}}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")},
+      {Col("s").Sum(), Col("u").Sum(), Col("s").Avg(), Col("u").Avg()});
+  auto budget = std::make_shared<QueryBudget>(ledger, 1 << 20);
+  BudgetResource resource(budget);
+  const int64_t keys[] = {5, 5, 1};
+  const int16_t signed_values[] = {INT16_MIN, -2, INT16_MAX};
+  const uint16_t unsigned_values[] = {UINT16_MAX, 1, 0};
+  const Column columns[] = {{Buffer::Copy(budget, std::as_bytes(std::span(keys)))},
+                            {Buffer::Copy(budget, std::as_bytes(std::span(signed_values)))},
+                            {Buffer::Copy(budget, std::as_bytes(std::span(unsigned_values)))}};
+  NumericPartitions rows(&resource, budget, plan, 1);
+  rows.Append(columns, 0, 3, {});
+  rows.Finish();
+  GroupState groups(&resource, plan, &resource);
+  groups.ReserveReplay(3, 4096);
+  for (const auto& frame : rows.partitions.front().frames) groups.MergePartials(frame);
+  auto result = Table::FromBatches(plan.schema, {ReduceGroups(budget, &resource, plan, groups, 0, groups.size())});
+  CHECK(Values(result, 0) == (std::vector<Cell>{5, 1}));
+  CHECK(Values(result, 1) == (std::vector<Cell>{-32770, 32767}));
+  CHECK(Values(result, 2) == (std::vector<Cell>{65536, 0}));
+  CHECK(Values(result, 3)[0] == std::bit_cast<int64_t>(-16385.0));
+  CHECK(Values(result, 4)[0] == std::bit_cast<int64_t>(32768.0));
+}
+
 void CheckNumericPartitions(const std::shared_ptr<MemoryLedger>& ledger) {
   const Schema schema{{{"k", Type::Int64}, {"b", Type::Int64}, {"v", Type::Int64}}};
   const auto plan = BindGroupBy(BindInput(schema), {Col("k"), Col("b")},
@@ -187,6 +213,19 @@ void CheckPartitionTopK(const std::filesystem::path& directory) {
     const auto stats = runtime->stats();
     CHECK((stats.total_spilled_bytes != 0) == (path == Path::Disk));
     CHECK(stats.spilled_bytes == 0 && stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0);
+    CHECK(std::filesystem::is_empty(directory));
+
+    // The offset skips the one group of three. The last page slot is
+    // decided by the second sort key among the fifteen singletons.
+    auto page = session.FromSource(std::make_shared<Source>())
+        .GroupBy({Col("k")}, {CountRows().Alias("n"), Col("v").Sum().Alias("s")})
+        .Sort({{"n", true}, {"k", true}}).Limit(2, 1).Collect({.max_contexts = 2});
+    CHECK(Values(page, 0) == (std::vector<Cell>{7, 16}));
+    CHECK(Values(page, 1) == (std::vector<Cell>{2, 1}));
+    CHECK(Values(page, 2) == (std::vector<Cell>{18, 17}));
+    const auto after = runtime->stats();
+    CHECK((after.total_spilled_bytes > stats.total_spilled_bytes) == (path == Path::Disk));
+    CHECK(after.working_live_bytes == 0 && after.active_reserved_bytes == 0);
     CHECK(std::filesystem::is_empty(directory));
   }
 }
@@ -462,6 +501,7 @@ int main() {
     ledger->spill = std::make_shared<SpillDirectory>(name);
     auto budget = std::make_shared<QueryBudget>(ledger, 64 * 1024);
     CheckFixedWidths(ledger, budget);
+    CheckNarrowOperands(ledger);
     CheckNumericPartitions(ledger);
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     CheckBufferedReplay(name);

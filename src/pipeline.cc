@@ -1263,12 +1263,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (!g.compact_sums() && g.KeyRanges().empty() && g.OrderedKeys().empty() &&
             ((batches >= 2 && g.size() > threshold) || g.size() > threshold * 2) &&
             std::ranges::none_of(groups_, [](const GroupContext& context) { return context.bitmap; })) {
-          uint64_t headroom = 0;
-          {
-            const auto& bstate = *budget_->state();
-            std::lock_guard bguard(bstate.ledger->mutex);
-            headroom = bstate.limit > bstate.used ? bstate.limit - bstate.used : 0;
-          }
+          const auto headroom = GroupHeadroom();
           // If almost every row starts a group, the initial table buys
           // little reduction before a spill. Partition single contributions
           // directly. Tight budgets retain the bounded radix queues.
@@ -1280,7 +1275,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
               g.size() >= seen - seen / 16 && NumericPartitions::Supports(*plan_)) {
             // With one reusable table per context, smaller partitions bound
             // the live group payload without adding publication rounds.
-            if (GroupLimit()) {
+            if (GroupLimit() && !GroupLimit()->keep_ties) {
               const auto partitions = std::min(GroupSpill::max_fanout, 8 * std::bit_ceil(groups_.size()));
               if (partitions > spill_->partitions.size()) spill_->partitions.resize(partitions);
             }
@@ -2000,10 +1995,17 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return InvokeResult::Ready;
   }
 
-  bool DistinctMemoryPressure() const {
+  // These are estimates for choosing a spill strategy. Claims and releases
+  // update used without the ledger mutex. Actual allocations still check
+  // the grant through QueryBudget.
+  uint64_t GroupHeadroom() const {
     const auto& state = *budget_->state();
-    std::lock_guard guard(state.ledger->mutex);
-    const auto free = state.limit - state.used;
+    const auto used = state.used.load(std::memory_order_relaxed);
+    return state.limit > used ? state.limit - used : 0;
+  }
+
+  bool DistinctMemoryPressure() const {
+    const auto free = GroupHeadroom();
     const auto used = spill_->memory.size();
     return has_variable_groups_ ? used >= free / 3 : used >= free / 2;
   }
@@ -2058,12 +2060,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       // as large as it needs after it grows, and the text of its row.
       size_t kept = 0;
       for (const auto& memory : spill_->context_memory) kept += memory.size();
-      const auto& state = *budget_->state();
-      uint64_t free = 0;
-      {
-        std::lock_guard guard(state.ledger->mutex);
-        free = state.limit > state.used ? state.limit - state.used : 0;
-      }
+      const auto free = GroupHeadroom();
       if (free < 2 * radix->PendingRows() * GroupRowBytes() + radix->PendingBytes() + kept) {
         spill_->spilled = true;
         spill_->phase = GroupSpill::Phase::Flush;
@@ -2222,9 +2219,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 
   bool MergeExceedsHeadroom(size_t total_rows, bool parallel, size_t largest_index,
                             uint64_t extra_bytes = 0) const {
-    const auto& state = *budget_->state();
-    std::lock_guard guard(state.ledger->mutex);
-    const uint64_t free = state.limit > state.used ? state.limit - state.used : 0;
+    const auto free = GroupHeadroom();
     if (extra_bytes >= free) return true;
     const uint64_t used_groups = spill_->memory.size();
     const uint64_t key_vec = plan_->keys.size() * sizeof(int64_t);
@@ -2267,10 +2262,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   }
 
   bool MergeWouldExceedShare(size_t rows) const {
-    const auto& state = *budget_->state();
-    const size_t row_bytes = GroupRowBytes();
-    std::lock_guard guard(state.ledger->mutex);
-    return rows > (state.limit - state.used) / 2 / row_bytes;
+    return rows > GroupHeadroom() / 2 / GroupRowBytes();
   }
 
   // The encoded bytes a context hands to the partitions in one step.
@@ -2280,12 +2272,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
                            bool parallel_input = false,
                            bool parallel_replay = false,
                            size_t context_bytes = 0) const {
-    const auto& state = *budget_->state();
-    std::lock_guard guard(state.ledger->mutex);
     // Other stages (notably join builds and collected output) can stay live
     // across the entire disk pass. Repartition only when the table itself
     // consumes its share of the remaining space.
-    const auto free = state.limit - state.used;
+    const auto free = GroupHeadroom();
     const auto used = spill_->memory.size();
     if (parallel_replay) {
       // Completed replay partitions drop their lookups and publish directly
@@ -2314,9 +2304,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   }
 
   bool RadixMemoryPressure() const {
-    const auto& state = *budget_->state();
-    std::lock_guard guard(state.ledger->mutex);
-    const auto free = state.limit - state.used;
+    const auto free = GroupHeadroom();
     const auto used = spill_->memory.size();
     if (spill_->parallel_flush && !spill_->oversized_keys.load(std::memory_order_relaxed)) {
       // The same room as GroupMemoryPressure leaves contexts that flush in
@@ -2429,9 +2417,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   }
 
   size_t SpillPublishRows(size_t publishers) const {
-    const auto& state = *budget_->state();
-    std::lock_guard guard(state.ledger->mutex);
-    const auto free = state.limit > state.used ? state.limit - state.used : 0;
+    const auto free = GroupHeadroom();
     const size_t row_bytes = has_variable_groups_ ? 512 : 64;
     return std::clamp<size_t>(free / (publishers * 8) / row_bytes, 1024, 32768);
   }
@@ -2445,12 +2431,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
                                size_t max_rows, size_t publishers) const {
     const size_t count = GroupBatchRows(groups, begin, end, max_rows);
     if (!has_variable_groups_ || count <= 1) return count;
-    const auto& state = *budget_->state();
-    uint64_t free = 0;
-    {
-      std::lock_guard guard(state.ledger->mutex);
-      free = state.limit > state.used ? state.limit - state.used : 0;
-    }
+    const auto free = GroupHeadroom();
     const uint64_t byte_target = std::max<uint64_t>(1u << 20, free / (publishers * 8));
     struct ByteCol { size_t column; bool wide; uint64_t bytes; };
     std::array<ByteCol, 16> byte_keys;
@@ -2560,13 +2541,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   // once: large, since each frame is a round trip to an I/O thread, within
   // what the contexts can hold together.
   size_t ParallelFlushFrameBytes() const {
-    const auto& st = *budget_->state();
-    uint64_t free_bytes = 0;
-    {
-      std::lock_guard guard(st.ledger->mutex);
-      free_bytes = st.limit > st.used ? st.limit - st.used : 0;
-    }
-    const auto per_context = st.limit / groups_.size();
+    const auto free_bytes = GroupHeadroom();
+    const auto per_context = budget_->state()->limit / groups_.size();
     const uint64_t target = per_context >= (128u << 20)
         ? std::min<uint64_t>(16 << 20, per_context / 16)
         : std::min<uint64_t>(8 << 20, per_context / 64);
@@ -2639,12 +2615,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   bool StartReplays() {
     auto& spill = *spill_;
     if (spill.max_replay_width <= 1 || groups_.size() < 2) return false;
-    const auto& state = *budget_->state();
-    uint64_t ram_budget;
-    {
-      std::lock_guard guard(state.ledger->mutex);
-      ram_budget = ((state.limit - state.used) / 3) * 2;
-    }
+    uint64_t ram_budget = (GroupHeadroom() / 3) * 2;
     if (const uint64_t cap = NumericPartitionHooks().replay_budget_cap.load(std::memory_order_relaxed))
       ram_budget = std::min(ram_budget, cap);
     auto available = ram_budget;
@@ -2665,7 +2636,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     // in publication order. Keep the normal window on a tight budget or retry.
     size_t runs = width;
     uint64_t reserve_rows = 0;
-    if (GroupLimit() && width == groups_.size() && width < spill.runs.size() && spill.runs.back().buffered) {
+    if (GroupLimit() && !GroupLimit()->keep_ties && width == groups_.size() &&
+        width < spill.runs.size() && spill.runs.back().buffered) {
       const auto capacity = std::min<uint64_t>(UINT32_MAX, ram_budget / width / GroupRowBytes());
       uint64_t largest = 0;
       for (const auto& run : spill.runs) {
@@ -2730,12 +2702,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         lock.unlock();
         try {
           ProfileScope merge(output_->op, "GroupBy.Merge", ProfilePhase::Probe);
-          // The buffered frames are already charged. A disk read still
-          // needs half its allowance for frames and other allocations.
           if (!group.state) {
             group.Init(&spill.memory, plan);
-            if (!run.buffered)
-              group.state->ReserveReplay(run.file->rows(), run.file->size() * spill.replay_expansion / 2);
+            if (!run.buffered) {
+              // Narrow spill records still expand to full accumulators.
+              // Leave a third of this run's share for frames and scratch.
+              const auto allowance = run.file->size() * spill.replay_expansion;
+              group.state->ReserveReplay(run.file->rows(), allowance - allowance / 3);
+            }
           }
           if (run.buffered && !replay.next_frame) {
             const auto rows = replay.reserve_rows ? replay.reserve_rows : run.buffered->rows;
@@ -2984,10 +2958,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (reducer.summary) {
           spill.distinct_summary_next = 0;
           // Storage that grows holds its old and new copies for a moment.
-          const auto& state = *budget_->state();
-          std::lock_guard guard(state.ledger->mutex);
           spill.distinct_summary_step =
-              std::clamp<uint64_t>((state.limit - state.used) / 8 / GroupRowBytes(), 1, DistinctReducer::kStepRows);
+              std::clamp<uint64_t>(GroupHeadroom() / 8 / GroupRowBytes(), 1, DistinctReducer::kStepRows);
           spill.phase = Phase::DistinctEmit;
         }
       }
@@ -3411,7 +3383,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 };
 struct LazyPipeline {
   std::mutex mutex;
-  QUIXOTE_TRACE(std::atomic<bool> trace_ready{false};)
+  std::atomic<bool> ready{false};
   std::shared_ptr<Pipeline> value;
   ScanProjection projection{};
 };
@@ -3576,10 +3548,10 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
   return {[input = std::move(input), plan = std::move(plan), output = std::move(output),
           collect, contexts, lazy = std::move(lazy), restrict_memory, group_output = std::move(group_output),
           filters = std::move(filters)](QueryState& query, std::size_t index) {
-    std::shared_ptr<Pipeline> pipeline;
-    {
-      QUIXOTE_TRACE(task_trace::InitializationScope initialization(
-          !lazy->trace_ready.load(std::memory_order_relaxed));)
+    // The invocation owns lazy throughout Invoke. Publish its immutable
+    // owning pointer once so later batches need neither a lock nor a copy.
+    if (!lazy->ready.load(std::memory_order_acquire)) {
+      QUIXOTE_TRACE(task_trace::InitializationScope initialization(true);)
       std::lock_guard lock(lazy->mutex);
       if (!lazy->value) {
         QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::initialization_owner);)
@@ -3611,15 +3583,14 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
           if (--shared->readers == 0) shared->output->table.reset();
         }
         lazy->value = std::move(created);
-        QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::initialization_built);
-          lazy->trace_ready.store(true, std::memory_order_relaxed);)
+        QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::initialization_built);)
+        lazy->ready.store(true, std::memory_order_release);
       }
-      pipeline = lazy->value;
     }
     // Internal output slots are not the public cancellation target. Recheck
     // after lazy initialization before starting any source I/O.
     if (output->internal_sink && query.IsTerminal()) return InvokeResult::Cancelled;
-    return pipeline->Invoke(query, index);
+    return lazy->value->Invoke(query, index);
   }, reservation};
 }
 
@@ -4241,21 +4212,46 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
   return true;
 }
 
-// Keep the full sort and limit downstream. Only look through a projection
-// that cannot filter groups or raise an error for a discarded row.
+// Integer addition, subtraction and multiplication wrap at the lane width.
+// A cast or other operation inside them must itself be safe to skip.
+bool SafeGroupProjection(const BoundExpr& e) {
+  if (e.type.has_byte_offsets() || e.type.is_nested()) return e.op == Op::Column || e.op == Op::Literal;
+  if (e.type.integer_bits() && (e.op == Op::Add || e.op == Op::Subtract || e.op == Op::Multiply))
+    return SafeGroupProjection(*e.left) && SafeGroupProjection(*e.right);
+  return IsNonThrowingScanExpr(e);
+}
+
+// Leave the actual filter, projection and TopK in place. A filter must
+// participate in ranking, or the first K groups might all be filtered out.
 std::optional<GroupTopK> BindGroupTopK(const BoundPlan& group, auto next, auto end) {
   if (group.keys.empty() || next == end) return {};
   const BoundPlan* projection = nullptr;
+  std::optional<GroupTopK::CountFilter> having;
   if ((*next)->order.empty()) {
     projection = next->get();
     if (projection->aggregate || projection->window || projection->single_row || projection->row_limit ||
-        projection->distinct != BoundPlan::Distinct::None || !projection->predicates.empty() ||
+        projection->distinct != BoundPlan::Distinct::None ||
         std::ranges::any_of(projection->values, [](const auto& e) {
-          return e->op != Op::Column && e->op != Op::Literal;
+          return !SafeGroupProjection(*e);
         })) return {};
+    if (!projection->predicates.empty()) {
+      if (projection->predicates.size() != 1) return {};
+      const auto& pred = *projection->predicates.front();
+      if (pred.op != Op::Less && pred.op != Op::LessEqual) return {};
+      const bool swapped = pred.left->op == Op::Literal;
+      const auto& col = swapped ? *pred.right : *pred.left;
+      const auto& lit = swapped ? *pred.left : *pred.right;
+      if (lit.op != Op::Literal || lit.type != Type::Int64 ||
+          col.op != Op::Column || col.column < group.keys.size()) return {};
+      const size_t index = col.column - group.keys.size();
+      const auto op = BaseAggregateOp(group.values[index]->op);
+      if (op != Op::Count && op != Op::CountRows) return {};
+      having = GroupTopK::CountFilter{index, lit.value, swapped, pred.op == Op::LessEqual};
+    }
     ++next;
   }
-  if (next == end || (*next)->order.size() != 1) return {};
+  if (next == end || (*next)->order.empty()) return {};
+  const bool keep_ties = (*next)->order.size() > 1;
   const auto& key = (*next)->order.front();
   if (++next == end) return {};
   const auto rows = (*next)->row_limit.value_or(0);
@@ -4267,16 +4263,8 @@ std::optional<GroupTopK> BindGroupTopK(const BoundPlan& group, auto next, auto e
     if (expr.op != Op::Column) return {};
     column = expr.column;
   }
-  if (column < group.keys.size()) return {};
-  const auto aggregate = column - group.keys.size();
-  const auto& value = *group.values[aggregate];
-  if (value.op != Op::Count && value.op != Op::CountRows &&
-      !(value.op == Op::Sum && value.type.integer_bits())) return {};
-  // In particular a discarded decimal sum must still report overflow.
-  if (DistinctState::HasDistinct(group) || std::ranges::any_of(group.values, [](const auto& e) {
-        return e->type.id() == TypeId::Decimal128 || e->type.is_nested();
-      })) return {};
-  return GroupTopK{aggregate, size_t(rows + offset), key.descending, key.nulls_first};
+  if (std::ranges::any_of(group.schema.fields, [](const auto& f) { return f.type.is_nested(); })) return {};
+  return GroupTopK{column, size_t(rows + offset), key.descending, key.nulls_first, keep_ties, having};
 }
 
 void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
