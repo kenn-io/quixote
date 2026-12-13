@@ -12,6 +12,13 @@
 namespace quixote::detail {
 struct SortRow { std::size_t batch; uint64_t row; };
 
+// MakeSortPipeline snapshots these sizes on the submitting thread. Tests can
+// shrink the steps for one submission without changing any worker's state.
+struct SortStepRows {
+  std::size_t order = 65536, output = 32768;
+};
+inline thread_local SortStepRows sort_step_rows;
+
 Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
                       const Schema& schema, std::span<const Batch> batches,
                       std::span<const SortRow> rows, bool preserve_narrow_decimals = false);
@@ -101,7 +108,7 @@ class KeyOrder {
   static bool Supports(std::span<const Key> keys);
   // `batch_numbers` orders the batches: the source order is by batch number, then row.
   KeyOrder(std::pmr::memory_resource* resource, std::span<const Key> keys, std::span<const Batch> batches,
-           std::span<const uint64_t> batch_numbers, std::size_t quantum = std::size_t{1} << 16);
+           std::span<const uint64_t> batch_numbers, std::size_t quantum = SortStepRows{}.order);
   ~KeyOrder();
   KeyOrder(const KeyOrder&) = delete;
   KeyOrder& operator=(const KeyOrder&) = delete;

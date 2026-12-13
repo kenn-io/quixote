@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "array_fixture.h"
+#include "batches_source.h"
 #include "quixote/query.h"
 #include "runtime_factory.h"
 #include "kernels_ext.h"
@@ -16,6 +17,7 @@
 #include <future>
 #include <latch>
 #include <thread>
+#include <utility>
 
 using namespace quixote;
 
@@ -208,14 +210,24 @@ void EofWakeCanRunCancellationHook() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+struct ScopedSortSteps {
+  quixote::detail::SortStepRows saved;
+  explicit ScopedSortSteps(quixote::detail::SortStepRows rows)
+      : saved(std::exchange(quixote::detail::sort_step_rows, rows)) {}
+  ~ScopedSortSteps() { quixote::detail::sort_step_rows = saved; }
+};
+
 void IndependentQueryRunsDuringSorting(bool cancel = false, std::size_t after_steps = 4,
                                        bool between_slices = false) {
   using namespace quixote::detail;
+  // Four radix slices, but a single output batch. Only ordering can give
+  // context one work before the independent query cancels the sort.
+  ScopedSortSteps steps({.order = 20});
   auto runtime = MakeTestRuntime({1, 1, 64 << 20});
   Session large(runtime, 32 << 20), small(runtime, 1 << 20);
   const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
   std::vector<Cell> values;
-  for (int i = 32768; i > 0; --i) values.push_back(i);
+  for (int i = 10; i > 0; --i) values.push_back(257 * i);
   const auto batch = FixtureBatch(schema, {values});
   auto channel = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
   auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"x"}}));
@@ -238,8 +250,7 @@ void IndependentQueryRunsDuringSorting(bool cancel = false, std::size_t after_st
       delivered += output->batch->num_rows();
       output->batch.reset();
     }
-    // Admit a separate query after EOF, while a bounded sort of eight full
-    // batches must still be unfinished. One CPU worker must rotate queries.
+    // Admit a separate query after EOF. One CPU worker must rotate queries.
     // Drive a second context on this same worker. It first accepts work
     // when the sort publishes the first set of radix slices.
     if (!independent && (between_slices ? invoke(state, 1) == InvokeResult::Ready
@@ -262,7 +273,7 @@ void IndependentQueryRunsDuringSorting(bool cancel = false, std::size_t after_st
   CHECK(independent);
   independent->Wait();
   invoke = {};
-  CHECK(delivered == (cancel ? 0 : 8 * 32768));
+  CHECK(delivered == (cancel ? 0 : 8 * values.size()));
   CHECK(ran_before_output);
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
@@ -2001,11 +2012,11 @@ void ParallelSortMaterializeCollectAndStream() {
       {"s", Type::Utf8, true, {}},
       {"ls", Type::LargeUtf8(), true, {}},
   }, {}};
-  // 70,000 rows spans 3 output batches (32,768 rows each) across 5 input batches
-  // with non-zero batch offsets, empty strings, embedded NULs, long strings, and ties.
-  // Running with 4 contexts exercises both active workers (0..2) and idle peers (>= emit_workers_).
+  // Five input batches cross two radix slices. Three output chunks leave
+  // one of the four contexts idle and the last chunk short.
+  ScopedSortSteps steps({.order = 64, .output = 32});
   constexpr size_t kBatches = 5;
-  constexpr size_t kRowsPerBatch = 14000;
+  constexpr size_t kRowsPerBatch = 15;
   constexpr size_t kTotal = kBatches * kRowsPerBatch;
 
   auto ledger = std::make_shared<MemoryLedger>();
@@ -2015,8 +2026,8 @@ void ParallelSortMaterializeCollectAndStream() {
     if (id % 11 == 0) all_strings[id] = std::nullopt;
     else if (id % 7 == 0) all_strings[id] = std::string{};
     else if (id % 13 == 0) all_strings[id] = std::string("a\0b", 3) + std::to_string(id);
-    else if (id % 997 == 0) all_strings[id] = std::string(4500, static_cast<char>('a' + (id % 26)));
-    else all_strings[id] = "row-" + std::to_string(id % 1009) + "-é";
+    else if (id % 19 == 0) all_strings[id] = std::string(4500, static_cast<char>('a' + (id % 26)));
+    else all_strings[id] = "row-" + std::to_string(id) + "-é";
   }
 
   std::vector<Batch> input_batches;
@@ -2032,7 +2043,7 @@ void ParallelSortMaterializeCollectAndStream() {
       const size_t gid = b * kRowsPerBatch + r;
       const size_t idx = pad + r;
       if (gid % 17 != 0) {
-        const int64_t kv = static_cast<int64_t>((gid * 2654435761ULL) % 5003) - 2500;
+        const int64_t kv = (static_cast<int64_t>((gid * 7) % 19) - 9) * 257;
         all_keys[gid] = kv;
         std::memcpy(k_buf.data() + idx * sizeof(int64_t), &kv, sizeof(kv));
         k_val.data()[idx / 8] |= std::byte(1u << (idx % 8));
@@ -2070,26 +2081,32 @@ void ParallelSortMaterializeCollectAndStream() {
   {
     auto runtime = MakeTestRuntime({4, 1, 256 << 20});
     Session session(runtime, 192 << 20);
-    auto query = session.FromTable(input_table).Sort({{"k", false, false}});
     for (bool collect : {true, false}) {
+      auto query = session.FromSource(std::make_shared<BatchesSource>(input_table)).Sort({{"k", false, false}});
+      std::optional<QueryProfile> profile;
       Table result = collect ? query.Collect({.profile = true}) : [&] {
         std::vector<Batch> out;
-        auto stream = query.Stream();
+        auto stream = query.Stream({.profile = true});
         while (auto b = stream.Next()) out.push_back(std::move(*b));
+        profile = stream.profile();
         return Table::FromBatches(schema, std::move(out));
       }();
       CHECK(result.num_rows() == kTotal);
-      if (collect) {
-        CHECK(result.profile());
-        CHECK(std::ranges::any_of(result.profile()->spans, [](const TraceSpan& span) {
-          return span.name == "Sort.Radix";
-        }));
-      }
+      CHECK(result.batches().size() == 3);
+      CHECK(result.batches()[0].num_rows() == 32 && result.batches()[1].num_rows() == 32);
+      CHECK(result.batches()[2].num_rows() == 11);
+      if (collect) profile = result.profile();
+      CHECK(profile);
+      CHECK(std::ranges::any_of(profile->spans, [](const TraceSpan& span) {
+        return span.name == "Sort.Radix";
+      }));
+      const auto keys = Values(result, 0);
       size_t pos = 0;
       for (const auto& batch : result.batches()) {
         const auto cols = Columns(batch);
         for (uint64_t r = 0; r < batch.num_rows(); ++r, ++pos) {
           const size_t gid = expected[pos];
+          CHECK(keys[pos] == all_keys[gid]);
           int64_t actual_id = 0;
           std::memcpy(&actual_id, cols[1].values.data() + (cols[1].offset + r) * sizeof(int64_t), sizeof(int64_t));
           CHECK(actual_id == static_cast<int64_t>(gid));
@@ -2747,7 +2764,7 @@ int main() {
   EofWakeCanRunCancellationHook();
   IndependentQueryRunsDuringSorting();
   IndependentQueryRunsDuringSorting(true);
-  // Late in the ordering: eight batches take about thirty steps.
+  // Cancel again after the sort has advanced into the radix passes.
   IndependentQueryRunsDuringSorting(true, 24);
   IndependentQueryRunsDuringSorting(true, 0, true);
   SortStepsBoundComparisonsAndPreserveRows();

@@ -333,13 +333,13 @@ class SortState {
  public:
   SortState(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
       std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
-      std::shared_ptr<OutputState> output, bool collect, std::size_t contexts = 1,
+      std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, SortStepRows steps,
       bool track_row_ordinals = false, uint64_t next_row_ordinal = 0)
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(std::move(input)),
         plan_(std::move(plan)), output_(std::move(output)), collect_(collect),
         unordered_input_(input_->channel && !input_->channel->ordered_output),
         spill_ordinals_(unordered_input_ || track_row_ordinals),
-        contexts_(std::max<std::size_t>(1, contexts)),
+        contexts_(std::max<std::size_t>(1, contexts)), order_rows_(steps.order),
         batches_(resource_.get()), order_(resource_.get()), batch_numbers_(resource_.get()),
         buffered_(resource_.get()), buffered_ordinals_(resource_.get()),
         next_row_ordinal_(next_row_ordinal),
@@ -347,7 +347,7 @@ class SortState {
         collected_(collected_resource_.get()),
         emit_collected_(collected_resource_.get()),
         emit_ring_(resource_.get()),
-        emit_resources_(resource_.get()) {
+        emit_resources_(resource_.get()), emit_chunk_rows_(std::max<std::size_t>(1, steps.output)) {
     if (!input_->channel) throw EngineError(ErrorCode::Internal, "sort requires a stage channel");
     heap_ = plan_->row_limit && *plan_->row_limit <= RowOrder::run_rows;
     if (heap_) position_ = plan_->row_offset;
@@ -513,7 +513,7 @@ class SortState {
         sorted_ = ranks_->Step(order_.rows);
         if (sorted_) ranks_.reset();
       } else if (keys_ || (!compared_ && KeyOrder::Supports(order_keys_))) {
-        if (!keys_) keys_.emplace(resource_.get(), order_keys_, batches_, batch_numbers_);
+        if (!keys_) keys_.emplace(resource_.get(), order_keys_, batches_, batch_numbers_, order_rows_);
         const bool parallel = contexts_ > 1 && input_finished_ && (!external_ || !external_->flush);
         const auto status = keys_->Step(order_.rows, parallel);
         if (status == KeyOrder::Status::Parallel) {
@@ -531,7 +531,7 @@ class SortState {
         // sort. Complete any missing part of its index in bounded steps.
         if (indexed_batches_ < batches_.size()) {
           const auto count = batches_[indexed_batches_].num_rows();
-          const auto end = next_row_ + std::min<uint64_t>(count - next_row_, kEmitChunkRows);
+          const auto end = next_row_ + std::min<uint64_t>(count - next_row_, emit_chunk_rows_);
           for (; next_row_ < end; ++next_row_) order_.rows.push_back({indexed_batches_, next_row_});
           if (next_row_ == count) {
             ++indexed_batches_;
@@ -568,7 +568,7 @@ class SortState {
     ProfileScope publish(output_->op, "Sort.Materialize");
     const size_t output_rows = std::min<uint64_t>(plan_->row_limit.value_or(UINT64_MAX), order_.rows.size());
     if (position_ < output_rows) {
-      const auto chunk = external_ ? external_->output_chunk_rows : kEmitChunkRows;
+      const auto chunk = external_ ? external_->output_chunk_rows : emit_chunk_rows_;
       const auto count = std::min(chunk, output_rows - position_);
       std::optional<Batch> batch;
       try {
@@ -618,7 +618,6 @@ class SortState {
   }
 
  private:
-  static constexpr std::size_t kEmitChunkRows = 32768;
   enum class EmitMode : uint8_t { Pending, Serial, ParallelCollect, ParallelStream, Done };
 
   InvokeResult OrderSlice(QueryState& query) {
@@ -689,7 +688,7 @@ class SortState {
   EmitMode StartEmit(QueryState& query) {
     emit_output_rows_ = std::min<uint64_t>(plan_->row_limit.value_or(UINT64_MAX), order_.rows.size());
     const std::size_t remaining = emit_output_rows_ > position_ ? emit_output_rows_ - position_ : 0;
-    const std::size_t chunk = external_ ? external_->output_chunk_rows : kEmitChunkRows;
+    const std::size_t chunk = external_ ? external_->output_chunk_rows : emit_chunk_rows_;
     if (contexts_ <= 1 || remaining <= chunk || (external_ && external_->final_merge)) {
       emit_mode_.store(EmitMode::Serial, std::memory_order_release);
       return EmitMode::Serial;
@@ -1632,7 +1631,7 @@ class SortState {
   std::shared_ptr<const BoundPlan> plan_;
   std::shared_ptr<OutputState> output_;
   bool collect_, unordered_input_, spill_ordinals_, input_finished_ = false, sorted_ = false, published_ = false;
-  std::size_t contexts_ = 1;
+  const std::size_t contexts_, order_rows_;
   std::pmr::vector<Batch> batches_;
   RowOrder order_;
   std::size_t indexed_batches_ = 0;
@@ -1661,7 +1660,7 @@ class SortState {
   std::pmr::vector<std::optional<Batch>> emit_collected_;
   std::pmr::vector<EmitSlot> emit_ring_;
   std::pmr::vector<std::shared_ptr<BudgetResource>> emit_resources_;
-  std::size_t emit_workers_ = 0, emit_chunk_rows_ = kEmitChunkRows;
+  std::size_t emit_workers_ = 0, emit_chunk_rows_;
   std::size_t emit_start_pos_ = 0, emit_output_rows_ = 0, emit_total_chunks_ = 0;
   std::size_t emit_next_chunk_ = 0, emit_done_chunks_ = 0, emit_rewind_chunk_ = SIZE_MAX;
   std::size_t emit_next_pos_ = 0, emit_rewind_pos_ = 0, emit_in_flight_ = 0;
@@ -2404,7 +2403,7 @@ class ParallelTopKState {
       serial_ = std::allocate_shared<SortState>(
           ResourceAllocator<SortState>(resource_),
           resource_, budget_, input_, plan_, output_, collect_,
-          /*contexts=*/1, /*track_row_ordinals=*/true, next_row_ordinal_);
+          /*contexts=*/1, SortStepRows{}, /*track_row_ordinals=*/true, next_row_ordinal_);
       spill_local_idx_ = 0;
       spill_row_pos_ = 0;
       spill_heap_size_ = 0;
@@ -3555,6 +3554,7 @@ Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const 
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts) {
   struct Lazy {
     std::once_flag init;
+    const SortStepRows steps = sort_step_rows;
     std::shared_ptr<ParallelTopKState> parallel;
     std::shared_ptr<SortState> serial;
   };
@@ -3621,7 +3621,7 @@ Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const 
             resource, query.budget(), input, plan, output, collect, workers);
       } else {
         lazy->serial = std::allocate_shared<SortState>(ResourceAllocator<SortState>(resource),
-            resource, query.budget(), input, plan, output, collect, contexts);
+            resource, query.budget(), input, plan, output, collect, contexts, lazy->steps);
       }
     });
     if (lazy->parallel) return lazy->parallel->Invoke(query, index);

@@ -3,6 +3,7 @@
 #include <map>
 #include <set>
 #include "array_fixture.h"
+#include "batches_source.h"
 #include "utf8.h"
 #include "runtime_factory.h"
 #include "quixote/query.h"
@@ -2578,25 +2579,6 @@ std::vector<std::vector<std::string>> SortedTextRows(const Table& table) {
   std::sort(rows.begin(), rows.end());
   return rows;
 }
-
-// Gives a query the batches of a table one at a time. A table of a few thousand rows is
-// read by one context, and a grouping needs two to become partitioned; a source is read by
-// as many contexts as the query asks for.
-class BatchesSource : public BatchSource {
- public:
-  explicit BatchesSource(const Table& table)
-      : schema_(table.schema()), batches_(table.batches().begin(), table.batches().end()) {}
-  const Schema& schema() const override { return schema_; }
-  std::optional<Batch> Next() override {
-    if (next_ == batches_.size()) return {};
-    return batches_[next_++];
-  }
-  void RequestCancel() noexcept override {}
- private:
-  Schema schema_;
-  std::vector<Batch> batches_;
-  size_t next_ = 0;
-};
 
 bool HasSpan(const std::optional<QueryProfile>& profile, std::string_view name) {
   if (!profile) return false;
