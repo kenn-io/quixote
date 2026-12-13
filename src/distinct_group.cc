@@ -878,6 +878,65 @@ bool DistinctState::FlushWorkerLocalToPartitions(size_t worker, size_t d, bool a
   return true;
 }
 
+// The filter handles fixed-width values with at most one group key. A hit
+// means this worker already sent the exact tuple to its partition.
+bool DistinctState::StageFiltered(size_t d, WorkerOperandState& wo, uint64_t hash,
+                                  int64_t key, uint8_t valid, int64_t value) {
+  auto& slot = wo.seen_filter[hash & (kSeenFilterSlots - 1)];
+  if (slot.occupied && slot.val == value && slot.k0_valid == valid && slot.k0 == key) return true;
+  slot = {key, value, valid, 1};
+
+  const auto& op = operands_[d];
+  const size_t p = hash >> op.part_shift;
+  auto& st = wo.staging[p];
+  const size_t stride = op.layout.row_stride;
+  if (st.rows.empty()) st.rows.resize(op.chunk_rows * stride);
+  std::byte* dst = st.rows.data() + st.count * stride;
+  const uint32_t h32 = static_cast<uint32_t>(hash);
+  std::memcpy(dst, &h32, sizeof(h32));
+  if (key_count_) {
+    dst[4] = static_cast<std::byte>(valid);
+    std::memcpy(dst + op.layout.col_offsets[0], &key, sizeof(key));
+  }
+  std::memcpy(dst + op.layout.col_offsets[key_count_], &value, sizeof(value));
+  if (++st.count == op.chunk_rows) FlushChunkToPartition(d, wo, p, true);
+  return false;
+}
+
+// With one group column and one operand, compare adjacent integer pairs
+// before hashing. The filter still catches repeats across runs and tiles.
+std::optional<size_t> DistinctState::StageIntegerPairs(WorkerOperandState& wo, std::span<const Column> input,
+                                                       uint64_t begin, size_t count) {
+  const auto& op = operands_[0];
+  const auto& key = *plan_.keys[0];
+  const auto& value = *op.layout.expr;
+  if (key.op != Op::Column || value.op != Op::Column ||
+      (key.type != Type::Int32 && key.type != Type::Int64) || value.type != Type::Int64)
+    return std::nullopt;
+  const auto keys = ColumnVector(key.type, input[key.column], begin);
+  const auto values = ColumnVector(value.type, input[value.column], begin);
+  if (keys.validity || values.validity) return std::nullopt;
+
+  size_t hits = 0;
+  VisitValues(keys, [&](auto key_at) {
+    int64_t last_key = 0, last_value = 0;
+    for (size_t r = 0; r < count; ++r) {
+      const int64_t k = key_at(r);
+      const int64_t v = LoadLane<int64_t>(values, r);
+      if (r && k == last_key && v == last_value) {
+        ++hits;
+        continue;
+      }
+      last_key = k;
+      last_value = v;
+      const auto kh = DistinctStepHash(0, DistinctNumericLaneHash(k, true));
+      const auto hash = MixDistinctHash64(DistinctStepHash(kh, DistinctNumericLaneHash(v, true)));
+      hits += StageFiltered(0, wo, hash, k, 1, v);
+    }
+  });
+  return hits;
+}
+
 void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
                                 std::span<const Column> input, uint64_t begin,
                                 uint64_t count, Selection selection) {
@@ -923,6 +982,14 @@ void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
     Selection tile_sel;
     if (selection) tile_sel = selection->subspan(tile_start, n);
     auto row_at = [&](size_t r) -> uint64_t { return tile_sel ? (*tile_sel)[r] : r; };
+
+    if (K == 1 && D == 1 && !selection && w.ops[0].filter_enabled) {
+      if (auto hits = StageIntegerPairs(w.ops[0], input, eval_begin, n)) {
+        filter_rows[0] += n;
+        filter_hits[0] += *hits;
+        continue;
+      }
+    }
 
     // 1. Evaluate shared group keys once for the tile.
     if (K) {
@@ -1282,35 +1349,11 @@ void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
       const unsigned shift = op.part_shift;
 
       if (op.layout.filter_eligible && wo.filter_enabled) {
-        constexpr size_t kMask = kSeenFilterSlots - 1;
-        SeenSlot* flt = wo.seen_filter.data();
-        const size_t k0_off = op.layout.col_offsets[0];
-        const size_t v_off = op.layout.col_offsets[K];
         filter_rows[d] += valid_count;
         for (size_t r = 0; r < n; ++r) {
           if (!w.tile_val_valid[r]) continue;
-          const uint32_t h32 = w.tile_h32[r];
-          const int64_t val = w.tile_val64[r];
-          const int64_t k0 = K ? w.tile_keys[r] : 0;
-          const uint8_t kv = K ? w.tile_key_valid[r] : 1;
-          auto& slot = flt[h32 & kMask];
-          if (slot.occupied && slot.val == val && (!K || (slot.k0_valid == kv && slot.k0 == k0))) {
-            ++filter_hits[d];
-            continue;
-          }
-          slot = {k0, val, kv, 1};
-          const size_t p = static_cast<size_t>(w.tile_h64[r] >> shift);
-          auto& st = wo.staging[p];
-          if (st.rows.empty()) st.rows.resize(op.chunk_rows * stride);
-          std::byte* dst = st.rows.data() + static_cast<size_t>(st.count) * stride;
-          std::memset(dst, 0, stride);
-          std::memcpy(dst, &h32, sizeof(uint32_t));
-          if (K) {
-            if (kv) SetValidBit(dst, 0);
-            std::memcpy(dst + k0_off, &k0, sizeof(int64_t));
-          }
-          std::memcpy(dst + v_off, &val, sizeof(int64_t));
-          if (++st.count == op.chunk_rows) FlushChunkToPartition(d, wo, p, true);
+          filter_hits[d] += StageFiltered(d, wo, w.tile_h64[r], K ? w.tile_keys[r] : 0,
+                                          K ? w.tile_key_valid[r] : 1, w.tile_val64[r]);
         }
       } else if (!op.layout.has_text) {
         for (size_t r = 0; r < n; ++r) {

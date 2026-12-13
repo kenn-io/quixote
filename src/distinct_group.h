@@ -386,6 +386,9 @@ class DistinctState {
   };
 
   void TryActivatePartitioned(size_t d);
+  bool StageFiltered(size_t d, WorkerOperandState& wo, uint64_t hash, int64_t key, uint8_t valid, int64_t value);
+  std::optional<size_t> StageIntegerPairs(WorkerOperandState& wo, std::span<const Column> input,
+                                          uint64_t begin, size_t count);
   bool FlushWorkerLocalToPartitions(size_t worker, size_t d, bool at_eof = false);
   void FlushChunkToPartition(size_t d, WorkerOperandState& wo, size_t p, bool allow_drain);
   void DrainPartitionTry(size_t d, size_t p);

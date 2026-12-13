@@ -154,6 +154,35 @@ def test_mixed_counts_across_sorted_spill_runs(tmp_path):
         assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.parametrize(("key_type", "key", "limit"), [
+    (pa.int32(), -1, None), (pa.int64(), -(1 << 40), None), (pa.int32(), -1, "4 MiB"),
+])
+def test_distinct_integer_runs_across_batches_and_groups(tmp_path, key_type, key, limit):
+    # At each run boundary just the key or just the value changes. Slices
+    # revisit pairs after partitioning, with nonzero Arrow offsets.
+    n = 18_002
+    keys = pa.array([key, key, 0, 0, 0, 0, key, key] * (n // 2), key_type)
+    values = pa.array([i for i in range(n) for _ in range(4)], pa.int64())
+    batch = pa.record_batch({"k": keys, "x": values})
+    tail = pa.record_batch([[None, None, 0, key, None], [0, 0, None, n, None]], schema=batch.schema)
+    table = pa.Table.from_batches([batch, batch.slice(1), tail, batch.slice(3)])
+    with make_runtime(cpu_threads=2, spill_directory=tmp_path.resolve()) as runtime, qe.Session(runtime) as session:
+        session.register("t", table)
+        sql = ("SELECT k, count(*) AS rows, count(DISTINCT x) AS c, sum(DISTINCT x) AS s, "
+               "avg(DISTINCT x) AS a FROM t GROUP BY k ORDER BY k NULLS LAST")
+        options = {"memory_limit": limit} if limit else {}
+        result = pa.table(session.sql(sql).collect(**options))
+        assert result.to_pydict() == {
+            "k": [key, 0, None], "rows": [6 * n - 2, 6 * n, 3], "c": [n + 1, n, 1],
+            "s": [n * (n + 1) // 2, n * (n - 1) // 2, 0], "a": [n / 2, (n - 1) / 2, 0.0],
+        }
+        totals = session.sql("SELECT count(DISTINCT k) AS groups, count(DISTINCT x) AS vals FROM t")
+        assert pa.table(totals.collect(**options)).to_pydict() == {"groups": [2], "vals": [n + 1]}
+        if limit:
+            assert runtime.stats()["spilled_bytes"] == 0 < runtime.stats()["total_spilled_bytes"]
+            assert not list(tmp_path.iterdir())
+
+
 def test_wide_decimal_keys_merge_and_spill(tmp_path):
     # All values have the same low 64 bits. Independent input batches assign
     # different dictionary IDs when their rows arrive in reverse order.
