@@ -1532,6 +1532,49 @@ std::optional<Query> ReuseGroups(const KeyJoin& join, const std::set<std::string
   return keys.groups.Select(std::move(out));
 }
 
+// A group that has already matched a unique row can fetch that row's
+// descriptions again by key. Names on the two sides are planner aliases.
+struct GroupLookup {
+  Query groups, table;
+  std::vector<std::string> group_keys, table_keys;
+  std::map<std::string, std::string> payload;
+};
+
+// Keep the original joins before ranking so missing keys cannot take a
+// place on the page. Column pruning drops the deferred fields from them.
+std::optional<Query> FetchRankedGroups(PlannerState& st, const GroupLookup& lookup,
+                                       const std::vector<Expr>& projection, std::vector<SortKey> order,
+                                       uint64_t limit, uint64_t offset) {
+  std::map<std::string, std::string> columns;
+  for (const auto& expr : projection) {
+    const auto& alias = detail::ExprAccess::Get(expr);
+    // Moving even one checked expression past LIMIT can hide an error.
+    if (alias.op != detail::Op::Alias || alias.left->op != detail::Op::Column) return std::nullopt;
+    columns.emplace(alias.name, alias.left->name);
+  }
+  for (auto& key : order) key.name = columns.at(key.name);
+  auto payload = lookup.payload;
+  for (const auto& key : order) payload.erase(key.name);
+  // The second scan has to read every key again. Require more distinct
+  // variable-width columns saved than integer keys reread.
+  std::set<std::string> deferred;
+  for (const auto& [_, name] : columns) {
+    if (auto field = payload.find(name); field != payload.end()) deferred.insert(field->second);
+  }
+  if (deferred.size() <= lookup.table_keys.size()) return std::nullopt;
+  std::vector<Expr> output;
+  for (const auto& field : lookup.groups.schema().fields) {
+    const auto found = payload.find(field.name);
+    output.push_back(found == payload.end() ? Col(field.name) : Col(found->second).Alias(field.name));
+  }
+  // Build on the page and restore its exact order, even across ties or
+  // several ranked groups that refer to the same row.
+  const auto rank = st.FreshCol("__rank");
+  auto page = lookup.groups.Sort(std::move(order)).Limit(limit, offset).Window({}, {}, {RowNumber().Alias(rank)});
+  return lookup.table.Join(page, lookup.table_keys, lookup.group_keys, JoinType::Inner)
+      .Sort({{rank}}).Select(std::move(output));
+}
+
 // Groups below the joins that only look up what describes a group, and joins
 // those tables to the groups afterwards. `SELECT c.id, c.name, sum(o.amount)
 // FROM orders o JOIN customer c ON o.cust = c.id GROUP BY c.id, c.name` then
@@ -1555,7 +1598,7 @@ std::optional<Query> ReuseGroups(const KeyJoin& join, const std::set<std::string
 // groups. And nothing moves when the keys hold a key that is still unique:
 // each group is then one row.
 std::optional<Query> GroupBelowKeyJoins(PlannerState& st, const Relation& rel, const std::vector<ExprAst>& group_by,
-                                        const GroupEnv& genv) {
+                                        const GroupEnv& genv, uint64_t limit, std::optional<GroupLookup>& late) {
   if (st.inferred_params || !rel.key_join || group_by.empty()) return std::nullopt;
   std::vector<std::string> physical;
   for (const auto& g : group_by) {
@@ -1641,7 +1684,37 @@ std::optional<Query> GroupBelowKeyJoins(PlannerState& st, const Relation& rel, c
   std::vector<Expr> out;
   for (size_t i = 0; i < physical.size(); ++i) out.push_back(Col(physical[i]).Alias(genv.keys[i].physical));
   for (const auto& aggregate : genv.aggs) out.push_back(Col(aggregate.physical));
-  return grouped->Select(std::move(out));
+  auto result = grouped->Select(std::move(out));
+  // As for late materialization of a scan, require a small page relative
+  // to both inputs. If the groups are already very selective, a runtime
+  // filter can spare the first lookup most of its payload reads.
+  constexpr double page_ratio = 64;
+  if (!limit) return result;
+  const double group_rows = EstimateCardinality(result);
+  if (group_rows < page_ratio * limit) return result;
+  for (const auto& lookup : lookups) {
+    const auto& dim = lookup.join.dim;
+    if (!ReadsWholeSource(dim) || dim.keys.empty() || !dim.keys.front().unique || !FilteredScan(dim.query) ||
+        dim.query.schema().metadata != result.schema().metadata) continue;
+    const double rows = EstimateCardinality(dim.query);
+    if (rows < page_ratio * limit || rows > page_ratio * group_rows) continue;
+    GroupLookup candidate{result, dim.query, {}, dim.keys.front().key, {}};
+    for (const auto& key : candidate.table_keys) {
+      const auto it = std::ranges::find(physical, key);
+      if (it == physical.end() || !genv.keys[it - physical.begin()].type.integer_bits()) break;
+      candidate.group_keys.push_back(genv.keys[it - physical.begin()].physical);
+    }
+    if (candidate.group_keys.size() != candidate.table_keys.size()) continue;
+    for (size_t i = 0; i < physical.size(); ++i) {
+      const auto* c = column(dim, physical[i]);
+      if (c && c->type.has_byte_offsets()) candidate.payload.emplace(genv.keys[i].physical, c->physical);
+    }
+    if (candidate.payload.size() > candidate.table_keys.size()) {
+      late = std::move(candidate);
+      break;
+    }
+  }
+  return result;
 }
 
 bool HasColumnRef(const ExprAst& ast) {
@@ -2082,6 +2155,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   // 4. Grouping & HAVING stage
   GroupEnv genv;
   std::shared_ptr<const GroupedKeys> grouped_keys;
+  std::optional<GroupLookup> late_lookup;
   struct GroupingCallBinding {
     std::vector<ExprAst> asts;
     std::string physical;
@@ -2342,7 +2416,8 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       rel.query = std::move(*combined);
     } else if (auto below = GroupBelowOuterJoin(rel, genv)) {
       rel.query = std::move(*below);
-    } else if (auto below = GroupBelowKeyJoins(st, rel, resolved_group_by, genv)) {
+    } else if (auto below = GroupBelowKeyJoins(st, rel, resolved_group_by, genv,
+                                               order_by.empty() ? 0 : limit.value_or(0), late_lookup)) {
       rel.query = std::move(*below);
     } else if (gb_keys.empty() && !has_distinct_agg) {
       // Global aggregation (including implicit grouping for SELECT 1 FROM t HAVING ... without aggregates!).
@@ -2845,6 +2920,15 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     auto qb = CoerceTo(st, BindExpr(st, *qualify_ast, rel.columns, nullptr, nullptr, Type::Boolean),
                        Type::Boolean, qualify_ast->pos);
     rel.query = rel.query.Filter(std::move(qb.expr));
+  }
+  if (late_lookup && limit && !sort_keys.empty() && !sel.distinct && distinct_on_cols.empty() &&
+      SameQuery(rel.query, late_lookup->groups)) {
+    if (auto page = FetchRankedGroups(st, *late_lookup, proj_exprs, sort_keys, *limit, offset)) {
+      rel.query = std::move(*page);
+      sort_keys.clear();
+      limit.reset();
+      offset = 0;
+    }
   }
   Query q = rel.query.Select(std::move(proj_exprs));
   if (!distinct_on_cols.empty()) {
