@@ -10,6 +10,7 @@
 #include "runtime.h"
 #include "runtime_factory.h"
 #include "vortex_fixture.h"
+#include <algorithm>
 #include <iostream>
 #include <thread>
 
@@ -311,6 +312,31 @@ void AdaptivePushdownMixesGranules(const Session& s, const TempDir& dir) {
   }
 }
 
+void ProfileAdaptivePushdown(const Session& s, const TempDir& dir) {
+  const auto path = dir.File("profile.vortex");
+  Write(Ids(s, 20).Select({Col("id"), Col("id").Cast(Type::Utf8).Alias("text")}), path);
+  // Vortex drops id 0 from the first 16 rows. After four pushed scans,
+  // Quixote filters the remaining four rows and keeps only id 16.
+  const auto result = Scan(s, {path}, 1).Filter(Col("id").Greater(Lit(int64_t{0})))
+                          .Filter(Col("id").Less(Lit(int64_t{17})))
+                          .Collect({.max_contexts = 1, .profile = true});
+  CHECK(Int64s(result, 0) == Range(1, 17));
+  const auto profile = result.profile();
+  CHECK(profile.has_value());
+  const auto scan = std::ranges::find(profile->operators, "VortexScan", &OperatorProfile::name);
+  CHECK(scan != profile->operators.end() && scan->rows_in == 20 && scan->rows_out == 20);
+  CHECK(scan->io_reads == 0 && scan->io_bytes == 0);
+  const auto filter = std::ranges::find(profile->operators, "Filter", &OperatorProfile::name);
+  CHECK(filter != profile->operators.end() && filter->rows_in == 20 && filter->rows_out == 16);
+  uint64_t pushed = 0, plain = 0;
+  for (const auto& span : profile->spans) {
+    if (span.operator_id != scan->id) continue;
+    if (span.name == "VortexScan.PushedRead") pushed += span.rows;
+    if (span.name == "VortexScan.Read") plain += span.rows;
+  }
+  CHECK(pushed == 15 && plain == 4);
+}
+
 void Repeatable(const Session& s, const TempDir& dir) {
   const auto path = dir.File("repeat.vortex");
   Write(Ids(s, 5000), path);
@@ -553,6 +579,7 @@ int main() {
   FilterAndProject(session, dir);
   PushdownMatchesQuixote(session, dir);
   AdaptivePushdownMixesGranules(session, dir);
+  ProfileAdaptivePushdown(session, dir);
   Repeatable(session, dir);
   CancelDuringPull(dir);
   SmallBudgetFailsCleanly(dir);

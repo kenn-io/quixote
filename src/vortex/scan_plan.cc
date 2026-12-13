@@ -11,6 +11,7 @@
 #include "kernels.h"
 #include "kernels_output.h"
 #include "pipeline.h"
+#include "profile.h"
 #include "query.h"
 #include "quixote/vortex.h"
 #include "runtime.h"
@@ -193,7 +194,7 @@ class State final : public ScanState {
     PlanPushdown(projection);
   }
 
-  ScanResult Next(QueryState& query, std::size_t index, uint64_t max_rows, ScanWork&) override {
+  ScanResult Next(QueryState& query, std::size_t index, uint64_t max_rows, ScanWork& work) override {
     auto& c = *contexts_[index];
     c.compacted.clear();
     for (;;) {
@@ -242,7 +243,7 @@ class State final : public ScanState {
       // Vortex decodes on the thread that calls it, so read here on the CPU
       // context rather than on an I/O worker. Vortex reads the file on its
       // own blocking threads.
-      auto batch = Read(c);
+      auto batch = Read(c, work.scan_profile);
       if (batch) {
         // Keep Vortex's buffers, charged to the budget, and copy only what
         // later operators keep: filters read them in place.
@@ -450,7 +451,10 @@ class State final : public ScanState {
             rows, ordinal};
   }
 
-  std::optional<Batch> Read(Context& c) {
+  std::optional<Batch> Read(Context& c, ProfileSlot* profile) {
+    // A pull includes decoding and Arrow conversion. Vortex owns the file I/O,
+    // so this interval is scan work, not a physical read request.
+    ProfileScope pull(profile, c.pushed ? "VortexScan.PushedRead" : "VortexScan.Read");
     if (!c.reader) {
       const auto& granule = *c.granule;
       if (granule.positions) {
@@ -485,7 +489,9 @@ class State final : public ScanState {
       BudgetState::Exact exact(state);
       available = state.remaining.load(std::memory_order_relaxed);
     }
-    return c.reader->Next(available);
+    auto batch = c.reader->Next(available);
+    if (batch) pull.rows = batch->num_rows();
+    return batch;
   }
 
   std::shared_ptr<const Files> files_;
@@ -526,6 +532,7 @@ class Plan final : public ScanPlan {
       : files_(std::move(files)), granules_(std::move(granules)),
         total_rows_(total_rows), is_position_fetch_(true) {}
   const Schema& schema() const override { return files_->schema; }
+  const char* ProfileName() const override { return "VortexScan"; }
   bool CanFetchPositions() const override { return !is_position_fetch_; }
   bool IsPositionFetch() const override { return is_position_fetch_; }
   std::optional<uint64_t> EstimatedRows() const override { return total_rows_; }

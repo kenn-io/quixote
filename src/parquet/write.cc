@@ -1070,7 +1070,7 @@ SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
   }, schema.fields.size(), execution, {schema.fields.size() * 2, uint64_t(options.row_group_rows) * 2,
       [&schema, options](const SinkProducerBound& input, size_t workers, uint64_t limit) {
         return WriterWorkingBytes(schema, options, input, workers, limit);
-      }, codecs[static_cast<size_t>(options.compression)]});
+      }, "ParquetWrite", codecs[static_cast<size_t>(options.compression)]});
 }
 }  // namespace quixote::detail::parquet_write
 

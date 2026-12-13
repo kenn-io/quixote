@@ -70,11 +70,14 @@ def test_sql_read_vortex_and_copy(session, tmp_path):
 def test_overwrite_rule(session, tmp_path):
     path = tmp_path / "once.vortex"
     # A collected Result can feed several executions; an imported table cannot.
-    query = session.from_arrow(session.from_arrow(sample()).collect())
+    source = sample()
+    query = session.from_arrow(session.from_arrow(source).collect())
     query.sink_vortex(path)
     with pytest.raises(OSError, match="already exists"):
         query.sink_vortex(path)
-    query.select(qe.col("id")).write_vortex(path, overwrite=True)
+    profile = query.select(qe.col("id")).write_vortex(path, overwrite=True, profile=True)
+    writer, = [op for op in profile.operators if op["name"] == "VortexWrite"]
+    assert writer["rows_in"] == writer["rows_out"] == source.num_rows
     assert [field.name for field in session.scan_vortex(path).schema.fields] == ["id"]
 
 
@@ -131,5 +134,5 @@ def test_late_topk_vortex(tmp_path):
                 f"SELECT id, payload FROM read_vortex(['{p0}', '{p1}']) ORDER BY k DESC NULLS LAST, id DESC LIMIT 15"
             ).collect(max_contexts=threads, profile=True)
             names = {op["name"] for op in res.profile.operators}
-            assert {"TopK", "Fetch", "RankGather"} <= names
+            assert {"VortexScan", "TopK", "Fetch", "RankGather"} <= names
             assert pa.table(res).equals(ref)

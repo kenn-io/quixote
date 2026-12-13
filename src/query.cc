@@ -378,7 +378,7 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
   auto pipeline = PrepareQuery(data, output, false, producers, limit);
   ProfileSlot* writer = nullptr;
   if (execution->profiler) {
-    writer = execution->profiler->Operator("ParquetWrite", overlap.profile_detail);
+    writer = execution->profiler->Operator(overlap.profile_name, overlap.profile_detail);
     output->op->Parent(writer);
   }
   if (output->producer_bound) {

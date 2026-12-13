@@ -10,6 +10,7 @@
 #include "batch.h"
 #include "kernels.h"
 #include "pipeline.h"
+#include "profile.h"
 #include "query.h"
 #include "quixote/vortex.h"
 #include "sink.h"
@@ -62,6 +63,7 @@ class Writer final : public QuerySink {
       }
     }
     if (taken) {
+      if (auto* op = ProfileScope::Current()) op->Input(taken->num_rows());
       auto ready = Publishable(budget_, scratch_.get(), std::move(*taken));
       std::lock_guard lock(mutex_);
       pending_ = std::move(ready);
@@ -78,6 +80,7 @@ class Writer final : public QuerySink {
       query.StartIO(index, [this, &query, batch = std::move(*pending_)] {
         if (IsCancelled()) throw EngineError(ErrorCode::Cancelled, "Vortex write cancelled");
         sink_.Push(batch);
+        if (auto* op = ProfileScope::Current()) op->Output(batch.num_rows());
         Done(query);
       });
       pending_.reset();
@@ -154,7 +157,7 @@ SinkExecution StartWrite(const Query& query, const std::string& path, VortexWrit
   return QueryAccess::StartSink(query, [writer](const Schema&, std::shared_ptr<QueryBudget> budget, std::size_t) {
     writer->Bind(std::move(budget));
     return writer;
-  }, 1, execution);
+  }, 1, execution, {.profile_name = "VortexWrite"});
 }
 }  // namespace quixote::detail::vortex
 

@@ -1792,7 +1792,7 @@ Still open at 64 cores:
   yet read or write non-microsecond timestamps, zones other than UTC or
   time-of-day types.
 
-## Vortex scan and writer (on `feature/vortex-scan`)
+## Vortex scan and writer
 
 - Optional `Quixote::vortex` component (`QUIXOTE_BUILD_VORTEX`, off by default)
   wraps Vortex 0.93.0's C FFI (commit `c1439e6`, Rust 1.99.1). C++ `ScanVortex`,
@@ -1800,7 +1800,23 @@ Still open at 64 cores:
   `sink_vortex`; SQL `read_vortex` and `COPY ... (FORMAT VORTEX)`. Not in the
   default wheel or ADBC. Design and research plan:
   [docs/design/vortex.md](design/vortex.md); reference: [docs/vortex.md](vortex.md).
-- Verified on Linux x86-64 only: 57 native tests (5 Vortex), 1,818 Python tests
+- **SQL parity and query profiles.** On Linux x86-64 at SF 1, all 22 Python
+  plans and all 22 SQL queries matched between Parquet and Quixote-written
+  Vortex files. Both sets of SQL answers also matched the DuckDB 2.0.1
+  reference results. The [parity command](vortex.md#compare-tpc-h-results-and-profiles)
+  saved 88 profiles with eight CPU and four I/O threads. All identified the
+  correct format and none dropped spans. The SF 0.01 SQL tests check both
+  formats against DuckDB with and without declared primary keys when Vortex
+  is enabled.
+- Runtime join filters removed rows in 18 of the 22 SQL queries on Parquet.
+  Vortex does not yet use them. Q17 built its first hash join from 204 rows
+  on both formats. Vortex sent all 6,001,215 `lineitem` rows to that join,
+  while Parquet sent 6,088. Both joins produced 6,088 rows. In Q19, Vortex
+  evaluated the scan predicates and sent 128,371 rows to the join. Parquet
+  also applied a runtime join filter and sent 323. Both joins produced 121
+  rows. These counts come from a correctness run on Linux. Query speed and
+  Apple Silicon remain unmeasured for this change.
+- Initial qualification on Linux x86-64 only: 57 native tests (5 Vortex), 1,818 Python tests
   with Vortex and Parquet enabled, the GCC ASan/UBSan runner over all 5 Vortex
   targets (`benchmarks/experiments/vortex_baseline/sanitize.toml`; Rust code not
   instrumented), installed-SDK consumers (`lib` and `lib/x86_64-linux-gnu`), a
@@ -1811,16 +1827,15 @@ Still open at 64 cores:
 - Sizes from the RelWithDebInfo development build: `libquixote_vortex.a` 8.3 MB,
   Rust `libquixote_vortex_ffi.a` 155 MB (no Rust debug info), a linked test
   executable about 149 MB. SF 1 tables: 253 MB as Vortex, 221 MB as Parquet.
-  No timing has been measured; the first scan pushes down only column selection.
+  The initial scan pushed down only column selection.
 - Found while qualifying: Vortex 0.93 never fully frees a session that has run a
   scan (about 90 KB, RSS +91 KB per scan over 2,000 scans with one session each).
   Queries now share one session that rotates only when a scanned file is
   replaced; RSS then stayed flat over 2,000 scan queries. Vortex also reads
   paths as globs, so Quixote resolves paths and rejects glob characters.
   Neither is reported upstream yet.
-- Not yet supported: nested columns with string or binary values (the writer
-  refuses them; Arrow import converts views only at the top level), and
-  profiles label Vortex operations `ParquetScan`/`ParquetWrite`.
+- The writer still rejects nested columns with string or binary values.
+  Arrow import converts views only at the top level.
 - Scan threads (`feature/vortex-scan-scaling`): Vortex decodes on the thread
   that calls it, and the scan used to call it from I/O workers, so decoding
   never used more threads than `io_threads` (default 1). The scan context now

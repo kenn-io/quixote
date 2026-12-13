@@ -272,21 +272,6 @@ def _execute_query(
                               stats["peak_spilled_bytes"], stats["total_spilled_bytes"])
 
 
-def _load_tpch_sql_queries() -> dict[int, str]:
-    import duckdb
-
-    with duckdb.connect(":memory:", config={"threads": "1"}) as con:
-        try:
-            con.load_extension("tpch")
-        except duckdb.Error:
-            con.install_extension("tpch")
-            con.load_extension("tpch")
-        queries = dict(con.execute("SELECT query_nr, query FROM tpch_queries() ORDER BY query_nr").fetchall())
-    if set(queries) != set(range(1, 23)):
-        raise RuntimeError(f"expected 22 TPC-H SQL queries from DuckDB, got {sorted(queries)}")
-    return queries
-
-
 def _execute_sql_query(
     sql_text: str,
     table_names: tuple[str, ...],
@@ -375,7 +360,7 @@ def run_eval(
     )
     tables_dir = data_dir / "tables"
     duckdb_threads = manifest.get("threads")
-    sql_queries = _load_tpch_sql_queries() if frontend == "sql" else {}
+    sql_queries = harness.load_tpch_sql_queries() if frontend == "sql" else {}
 
     records: list[QueryEvalRecord] = []
     for qid in selected:

@@ -449,6 +449,7 @@ class Plan final : public ScanPlan {
     return observed;
   }
   const Schema& schema() const override { return metadata.schema; }
+  const char* ProfileName() const override { return "ParquetScan"; }
   std::optional<SinkProducerBound> SinkBound(const ScanProjection& projection, size_t contexts,
                                             uint64_t retained_rows, uint64_t cap) const override {
     if (positions || projection.filtering || coverage || reuse || std::ranges::any_of(projection.outputs,

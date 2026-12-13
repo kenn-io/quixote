@@ -24,6 +24,21 @@ from benchmarks.tpch.spec import TPCH_SPECS
 Normalizer = Callable[[pa.Table, pa.Table], pa.Table]
 
 
+def load_tpch_sql_queries() -> dict[int, str]:
+    import duckdb
+
+    with duckdb.connect(":memory:", config={"threads": "1"}) as con:
+        try:
+            con.load_extension("tpch")
+        except duckdb.Error:
+            con.install_extension("tpch")
+            con.load_extension("tpch")
+        queries = dict(con.execute("SELECT query_nr, query FROM tpch_queries() ORDER BY query_nr").fetchall())
+    if set(queries) != set(range(1, 23)):
+        raise RuntimeError(f"expected 22 TPC-H SQL queries from DuckDB, got {sorted(queries)}")
+    return queries
+
+
 def normalize_sql_result(actual: pa.Table, expected: pa.Table) -> pa.Table:
     """Align SQL engine output types and generated aggregate names with the golden file.
 

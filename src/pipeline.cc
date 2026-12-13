@@ -3613,7 +3613,7 @@ PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr
     else {
       previous = output->scan_op = profiler->Operator(
           input->scan && input->scan->IsPositionFetch() ? "Fetch" :
-          input->scan ? "ParquetScan" :
+          input->scan ? input->scan->ProfileName() :
           input->table ? "TableScan" : "StreamScan");
     }
     if (!plan->predicates.empty()) {

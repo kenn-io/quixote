@@ -77,6 +77,44 @@ decimal of up to 38 digits as 16-byte `Decimal128`. A decimal of at most 18
 digits is kept in eight bytes, as a Parquet scan does, so comparisons,
 arithmetic and sums on it take the narrow paths.
 
+## Compare TPC-H results and profiles
+
+With both formats enabled, start from the Parquet tables written by
+[`generate.py`](../benchmarks/tpch/generate.py). This example checks three
+queries through both Python plans and SQL, then compares the SQL profiles for Q19.
+
+```sh
+uv run --no-sync python -m benchmarks.tpch.vortex_parity \
+  --parquet-dir build/tpch-data/sf1.0/tables --out-dir build/vortex-tpch-sf1 \
+  --frontend both --queries 6,12,19 --profile-dir build/vortex-profiles
+uv run --no-sync python benchmarks/tpch/profile.py --compare \
+  build/vortex-profiles/sql/Q19/parquet build/vortex-profiles/sql/Q19/vortex
+```
+
+Omit `--queries` to run all 22 queries. The command replaces the selected
+tables in `--out-dir` unless you pass `--skip-convert`. Use a new directory for
+each profile run or omit `--profile-dir` to run without profiling. The defaults
+are eight CPU threads and four I/O threads (`--threads` and `--io-threads`).
+
+The default `--frontend plans` compares Python plan results exactly.
+`--frontend sql` runs DuckDB's TPC-H SQL in Quixote with the benchmark's
+declared primary keys. It checks column names and types, allows ties in the
+sort order and uses the benchmark's tolerance for floating-point results.
+Both modes compare Vortex with Parquet and exit nonzero on differences or
+query errors. To check both readers against DuckDB independently, run
+
+```sh
+QUIXOTE_TEST_VORTEX=1 QUIXOTE_TEST_PARQUET=1 uv run --no-sync pytest tests/tools/test_tpch_sql.py
+```
+
+In a filtered profile, `VortexScan` counts source rows and `Filter` reports
+how many passed, including predicates evaluated by Vortex. The trace spans
+`VortexScan.PushedRead` and `VortexScan.Read` count the rows Vortex returned
+with and without filter pushdown. They include decoding and Arrow conversion.
+Vortex handles file I/O internally, so Quixote cannot report physical requests
+or bytes for those calls. `VortexWrite` reports how many batches and rows
+arrived and how many the writer accepted. Late materialization still uses `Fetch`.
+
 ## Known gaps
 
 - Vortex 0.93 never fully frees a session that has run a scan (about 90 KB).
@@ -88,7 +126,6 @@ arithmetic and sums on it take the narrow paths.
   remaining bytes but not charged. A pushed filter's columns are decoded inside
   Vortex, one range at a time per context, and are not charged either.
 - Nested columns with string or binary values (see Contracts).
-- Profiles label Vortex scans and writes as `ParquetScan` and `ParquetWrite`.
 - Vortex performs its own file reads, so they bypass Quixote's I/O scheduling.
   A CPU thread waits while Vortex reads, so cold storage can leave it idle.
 - Scans that read only fixed-width columns keep their filters in Quixote.

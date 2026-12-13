@@ -10,6 +10,7 @@
 #endif
 #include "runtime_factory.h"
 #include "vortex_fixture.h"
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -238,25 +239,16 @@ void CancelledOverwriteKeepsOriginal() {
   }
   CHECK(failures > 0);
 
-  // Closing an unfinished write, as Python does after an interrupt, cancels it.
-  for (int attempt = 0; attempt < 60; ++attempt) {
-    Session session(runtime, 32 << 20);
-    auto operation = detail::vortex::StartWrite(Ids(session, 16000), path, {.overwrite = true}, {});
-    for (;;) {
-      bool temporary = false;
-      for (const auto& entry : std::filesystem::directory_iterator(dir.path()))
-        temporary |= entry.path().filename().string().starts_with("keep.vortex.quixote-");
-      if (temporary || operation.WaitFor(std::chrono::milliseconds(0))) break;
-    }
-    for (volatile int spin = 0; spin < attempt * 5000; ++spin) {}
-    const bool finished = operation.WaitFor(std::chrono::milliseconds(0));
-    operation.Close();
-    if (!finished) CHECK(FileBytes(path) == original);
-    else {
-      Session restore(runtime, 32 << 20);
-      WriteVortex(Ids(restore, 1, 7), path, {.overwrite = true});
-    }
-  }
+  // Hold the input open until Close cancels it. A write can already have
+  // published its file while WaitFor still waits for the workers to drain.
+  Session session(runtime, 32 << 20);
+  auto source = std::make_shared<PausingSource>(Ids(session, 10).Collect());
+  auto operation = detail::vortex::StartWrite(session.FromSource(source), path,
+                                               {.overwrite = true}, {.profile = true});
+  source->WaitPaused();
+  operation.Close();
+  CHECK(FileBytes(path) == original);
+  CHECK(OnlyFile(dir, "keep.vortex"));
 }
 
 void SmallBudget() {
@@ -277,7 +269,12 @@ void ParquetDecimalsToVortex(const Session& s) {
   const auto source = Ids(s, 2000).Select({
       Col("id"), NullEveryTenth(Col("id").Cast(Type::Decimal128(12, 2)), Type::Decimal128(12, 2)).Alias("price")});
   WriteParquet(source, parquet);
-  WriteVortex(ScanParquet(s, parquet), vortex);
+  const auto profile = WriteVortexWithProfile(ScanParquet(s, parquet), vortex);
+  const auto scan = std::ranges::find(profile.operators, "ParquetScan", &OperatorProfile::name);
+  CHECK(scan != profile.operators.end() && scan->rows_out == 2000);
+  const auto write = std::ranges::find(profile.operators, "VortexWrite", &OperatorProfile::name);
+  CHECK(write != profile.operators.end() && write->rows_in == 2000 && write->rows_out == 2000);
+  CHECK(write->batches_in > 0 && write->batches_in == write->batches_out);
   const auto read = ScanVortex(s, vortex);
   CHECK(read.schema().fields[1].type == Type::Decimal128(12, 2));
   CHECK(SameRows(read, source));

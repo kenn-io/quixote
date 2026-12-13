@@ -1,11 +1,11 @@
 """DuckDB's unmodified TPC-H Q01-Q22 SQL through Session.sql matches DuckDB's own answers.
 
 The fixture generates SF 0.01 with DuckDB's tpch extension, writes Parquet, and
-asks DuckDB for Arrow results over those same files. Quixote reads the files
-through Session.register and must return the same column names, Arrow types,
-decimal scales, rows and sort order (ties may permute; float columns use a
-tolerance). The one documented type difference is SUM over integers: Quixote
-returns int64 where DuckDB returns decimal(38, 0) (Q12).
+asks DuckDB for Arrow results over those same files. Quixote reads the Parquet
+files and, when enabled, Vortex copies through Session.register. Both must
+return the same column names, Arrow types, decimal scales, rows and sort order
+(ties may permute and float columns use a tolerance). For SUM over integers
+in Q12, Quixote returns int64 where DuckDB returns decimal(38, 0).
 """
 from decimal import Decimal
 import os
@@ -89,10 +89,23 @@ def _primary_keys():
     return TPCH_PRIMARY_KEYS
 
 
-def _register_tpch(session, data, *, keys=False):
+def _register_tpch(session, data, *, keys=False, source="parquet"):
     declared = _primary_keys() if keys else {}
     for table in TPCH_TABLES:
-        session.register(table, data / f"{table}.parquet", primary_key=declared.get(table))
+        session.register(table, data / f"{table}.{source}", primary_key=declared.get(table))
+
+
+@pytest.fixture(scope="module", params=["parquet", "vortex"] if os.getenv("QUIXOTE_TEST_VORTEX") else ["parquet"])
+def tpch_source(request, tpch):
+    if request.param == "vortex":
+        import quixote as qe
+
+        data, _, _ = tpch
+        with qe.Runtime(cpu_threads=2, io_threads=2, memory_limit="1 GiB") as runtime, \
+                qe.Session(runtime, query_memory_limit="512 MiB") as writer:
+            for table in TPCH_TABLES:
+                writer.scan_parquet(data / f"{table}.parquet").sink_vortex(data / f"{table}.vortex")
+    return request.param
 
 
 def _check_types(actual, expected, qid):
@@ -108,12 +121,12 @@ def _check_types(actual, expected, qid):
 
 @pytest.mark.parametrize("keys", [False, True], ids=["plain", "declared keys"])
 @pytest.mark.parametrize("qid", range(1, 23))
-def test_tpch_sql_matches_duckdb(tpch, tpch_modules, session, qid, keys):
+def test_tpch_sql_matches_duckdb(tpch, tpch_modules, tpch_source, session, qid, keys):
     import pyarrow as pa
 
     compare_tables, specs = tpch_modules
     data, queries, expected = tpch
-    _register_tpch(session, data, keys=keys)
+    _register_tpch(session, data, keys=keys, source=tpch_source)
     actual = pa.table(session.sql(queries[qid]).collect())
     _check_types(actual, expected[qid], qid)
     result = compare_tables(actual, expected[qid], specs[qid])
