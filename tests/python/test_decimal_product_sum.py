@@ -1,5 +1,6 @@
 """Checked decimal products on dense batches and masked rows."""
 from decimal import Decimal
+import os
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -7,6 +8,11 @@ import pytest
 
 import quixote as qe
 from runtime_factory import make_runtime
+
+pytestmark = pytest.mark.skipif(
+    not os.environ.get("QUIXOTE_TEST_PARQUET"),
+    reason="requires the optional Parquet component",
+)
 
 
 @pytest.mark.parametrize("nullable", [False, True])

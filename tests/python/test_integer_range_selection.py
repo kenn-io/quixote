@@ -1,8 +1,8 @@
 """Filtered row positions, including slices with unaligned validity bits."""
 from decimal import Decimal
+import os
 
 import pyarrow as pa
-import pyarrow.parquet as pq
 import pytest
 
 import quixote as qe
@@ -55,7 +55,13 @@ def test_integer_range_positions(session, dtype):
         assert actual[0].to_pylist() == expected, predicate
 
 
+@pytest.mark.skipif(
+    not os.environ.get("QUIXOTE_TEST_PARQUET"),
+    reason="requires the optional Parquet component",
+)
 def test_decimal_ranges_match_full_width_arrow(session, tmp_path):
+    import pyarrow.parquet as pq
+
     # Private scan columns use 32 and 64 bits. Arrow supplies the same
     # coefficients in 128 bits and takes the general comparison path.
     x = [None, -2, 0, 1, 2, 3, Decimal("1.01"), None] * 9
