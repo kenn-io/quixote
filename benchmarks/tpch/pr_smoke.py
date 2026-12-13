@@ -48,7 +48,7 @@ OPT_FLAGS = "-O2 -g0 -DNDEBUG"
 
 DEFAULT_THREADS = 16
 DEFAULT_IO_THREADS = 8
-DEFAULT_ROUNDS = 4
+DEFAULT_ROUNDS = 3
 DEFAULT_RUNS_PER_ROUND = 1
 DEFAULT_MEMORY_LIMIT = "16 GiB"
 DEFAULT_QUERY_MEMORY_LIMIT = "8 GiB"
@@ -67,8 +67,10 @@ DEFAULT_MOVER_PCT = 5.0
 DEFAULT_MOVER_MS = 50.0
 DEFAULT_MAX_OTHER_CPUS = 0.5
 DEFAULT_PREHEAT_RUNS = 3
+DEFAULT_CONFIRM_ROUNDS = 3
+DEFAULT_MAX_CONFIRM_QUERIES = 6
 EXPECTED_TPCH_QUERIES = 22
-DEFAULT_CLICKBENCH_ROUNDS = 2
+DEFAULT_CLICKBENCH_ROUNDS = 3
 DEFAULT_CLICKBENCH_MEMORY_LIMIT = "64GiB"
 DEFAULT_CLICKBENCH_QUERY_MEMORY_LIMIT = "16GiB"
 DEFAULT_CLICKBENCH_MAX_SPILL_BYTES = "64GiB"
@@ -76,6 +78,15 @@ EXPECTED_CLICKBENCH_QUERIES = 43
 
 _DOCS_ONLY_FILES = frozenset({"LICENSE", "NOTICE", ".gitignore", ".gitattributes"})
 _DOCS_ONLY_PREFIXES = ("docs/", ".github/")
+_NON_ENGINE_PREFIXES = (
+    *_DOCS_ONLY_PREFIXES,
+    "tests/",
+    "examples/",
+    "scripts/",
+    "benchmarks/tpch/",
+    "benchmarks/clickbench/",
+)
+_QUERY_NUM_RE = re.compile(r"^[Qq](\d+)$")
 _NEXT_LINK_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
 _MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.-])@([A-Za-z0-9-]+)")
 _ALLOWED_ENV_EXACT = frozenset({"HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR"})
@@ -365,6 +376,37 @@ def is_docs_only(filenames: list[str]) -> bool:
     return True
 
 
+def is_non_engine_only(filenames: list[str]) -> bool:
+    """True when no changed file can affect the compiled engine or Python bindings."""
+    if not filenames:
+        return False
+    for name in filenames:
+        normalized = name.removeprefix("./")
+        if normalized.startswith(_NON_ENGINE_PREFIXES):
+            continue
+        if normalized.lower().endswith(".md"):
+            continue
+        if normalized in _DOCS_ONLY_FILES:
+            continue
+        return False
+    return True
+
+
+def _query_names_to_csv(names: list[str]) -> str | None:
+    """Convert query names like ['Q03', 'Q18'] to a deduplicated numeric CSV '3,18'."""
+    nums: list[str] = []
+    seen: set[int] = set()
+    for name in names:
+        match = _QUERY_NUM_RE.match(name.strip())
+        if not match:
+            return None
+        num = int(match.group(1))
+        if num not in seen:
+            seen.add(num)
+            nums.append(str(num))
+    return ",".join(nums) if nums else None
+
+
 def touches_tpch_harness(filenames: list[str]) -> bool:
     return any(name.removeprefix("./").startswith("benchmarks/tpch/") for name in filenames)
 
@@ -580,6 +622,7 @@ class QueryComparison:
     base_peak_bytes: int
     head_peak_bytes: int
     slower_rounds: int = 0
+    faster_rounds: int = 0
     total_rounds: int = 1
 
 
@@ -601,7 +644,7 @@ class SmokeResult:
     total_delta_ms: float | None = None
     total_delta_pct: float | None = None
     # Whether the total alone moved past its threshold in enough rounds: "slower", "faster" or None.
-    # `status` is also "slower" when single queries regressed and the total did not.
+    # `status` is also "slower" or "faster" when single queries move consistently and the total did not.
     total_status: str | None = None
     base_peak_bytes: int | None = None
     head_peak_bytes: int | None = None
@@ -609,6 +652,9 @@ class SmokeResult:
     head_round_totals_ms: list[float] = field(default_factory=list)
     queries: list[QueryComparison] = field(default_factory=list)
     regressed_queries: list[str] = field(default_factory=list)
+    improved_queries: list[str] = field(default_factory=list)
+    unconfirmed_regressed_queries: list[str] = field(default_factory=list)
+    confirm_rounds: int = 0
     failure_side: str | None = None
     failure_phase: str | None = None  # "build" | "eval" | "env" | "timeout" | "infra"
     failure_detail: str | None = None
@@ -802,6 +848,7 @@ def compare_round_reports(
     min_slower_rounds = rounds if rounds <= 2 else (rounds // 2) + 1
     comparisons: list[QueryComparison] = []
     regressed: list[str] = []
+    improved: list[str] = []
     base_peak = 0
     head_peak = 0
     max_spilled = 0
@@ -818,6 +865,7 @@ def compare_round_reports(
         base_peak = max(base_peak, b_mem)
         head_peak = max(head_peak, h_mem)
         slower_rounds = sum(1 for b, h in zip(b_list, h_list) if float(h["median_ms"]) > float(b["median_ms"]))
+        faster_rounds = sum(1 for b, h in zip(b_list, h_list) if float(h["median_ms"]) < float(b["median_ms"]))
         comparisons.append(
             QueryComparison(
                 query=qname,
@@ -828,11 +876,14 @@ def compare_round_reports(
                 base_peak_bytes=b_mem,
                 head_peak_bytes=h_mem,
                 slower_rounds=slower_rounds,
+                faster_rounds=faster_rounds,
                 total_rounds=rounds,
             )
         )
         if d_pct > query_regression_pct and d_ms > query_regression_ms and slower_rounds >= min_slower_rounds:
             regressed.append(qname)
+        elif d_pct < -query_regression_pct and d_ms < -query_regression_ms and faster_rounds >= min_slower_rounds:
+            improved.append(qname)
 
     base_round_totals = [round(sum(float(q["median_ms"]) for q in rep["queries"]), 3) for rep in base_rounds]
     head_round_totals = [round(sum(float(q["median_ms"]) for q in rep["queries"]), 3) for rep in head_rounds]
@@ -853,7 +904,7 @@ def compare_round_reports(
         status = "inconclusive"
     elif total_status == "slower" or regressed:
         status = "slower"
-    elif total_status == "faster":
+    elif total_status == "faster" or improved:
         status = "faster"
     else:
         status = "no_regression"
@@ -880,6 +931,7 @@ def compare_round_reports(
         head_round_totals_ms=head_round_totals,
         queries=comparisons,
         regressed_queries=regressed,
+        improved_queries=improved,
         passed_count=int(head_summary.get("passed") or len(comparisons)),
         total_count=int(head_summary.get("total") or len(comparisons)),
         simd_ok=True if not check_simd else bool(head_summary.get("simd_ok", True)),
@@ -957,22 +1009,27 @@ def _fmt_headline(result: SmokeResult) -> str:
     """
     cb = result.clickbench
     suites = [("TPC-H", result)] + ([("ClickBench", cb)] if cb is not None else [])
-    measured = [(name, s) for name, s in suites if s.total_delta_pct is not None]
-    flagged = sum(len(s.regressed_queries) for _, s in measured)
+    measured = [(name, s, s.total_delta_pct) for name, s in suites if s.total_delta_pct is not None]
+    flagged_slower = sum(len(s.regressed_queries) for _, s, _ in measured)
+    flagged_faster = sum(len(s.improved_queries) for _, s, _ in measured)
     # Only a suite's own total counts here. In a combined result the TPC-H `status` is the
     # verdict of both suites, so it says nothing about the TPC-H total.
-    if any(s.total_status == "slower" for _, s in measured):
+    if any(s.total_status == "slower" for _, s, _ in measured):
         verdict = "slower"
-    elif flagged:
-        verdict = f"{flagged} quer{'y' if flagged == 1 else 'ies'} slower"
+    elif flagged_slower:
+        verdict = f"{flagged_slower} quer{'y' if flagged_slower == 1 else 'ies'} slower"
+    elif any(s.total_status == "faster" for _, s, _ in measured):
+        verdict = "faster"
+    elif flagged_faster:
+        verdict = f"{flagged_faster} quer{'y' if flagged_faster == 1 else 'ies'} faster"
     elif result.status == "faster":
         verdict = "faster"
     else:
         verdict = "no regression"
     if cb is None:
-        totals = [f"total {_fmt_change(s.total_delta_pct)}" for _, s in measured]
+        totals = [f"total {_fmt_change(pct)}" for _, _, pct in measured]
     else:
-        totals = [f"{name} total {_fmt_change(s.total_delta_pct)}" for name, s in measured]
+        totals = [f"{name} total {_fmt_change(pct)}" for name, _, pct in measured]
     return f"{verdict} ({', '.join(totals)})" if totals else verdict
 
 
@@ -1056,7 +1113,19 @@ def _render_suite_metrics(
             f"SIMD audit {'pass' if suite.simd_ok else 'fail'}, {suite.max_spilled_bytes} spill"
         )
     if suite.regressed_queries:
-        lines.append(f"- **Queries flagged slower:** {', '.join(suite.regressed_queries)}")
+        suffix = (
+            f" (confirmed on {suite.confirm_rounds}-round retest)"
+            if suite.confirm_rounds > 0
+            else ""
+        )
+        lines.append(f"- **Queries flagged slower:** {', '.join(suite.regressed_queries)}{suffix}")
+    if suite.unconfirmed_regressed_queries:
+        lines.append(
+            f"- **Retest cleared:** {', '.join(suite.unconfirmed_regressed_queries)} "
+            f"(did not reproduce on {suite.confirm_rounds}-round retest)"
+        )
+    if suite.improved_queries:
+        lines.append(f"- **Queries flagged faster:** {', '.join(suite.improved_queries)}")
 
     movers = [
         q for q in suite.queries if abs(q.delta_pct) >= mover_pct and abs(q.delta_ms) >= mover_ms
@@ -1844,6 +1913,156 @@ def default_host_label() -> str:
     return f"{sys.platform}-{platform.machine()}"
 
 
+def _confirm_regressed_queries(
+    result: SmokeResult,
+    *,
+    confirm_rounds: int,
+    max_confirm_queries: int,
+    run_once_fn: Any,
+    max_other_cpus: float | None,
+    query_regression_pct: float,
+    query_regression_ms: float,
+    total_regression_pct: float,
+    check_simd: bool = True,
+    allow_spill: bool = False,
+) -> SmokeResult:
+    """Retest individual flagged-slower queries before letting them flip the verdict to slower."""
+    if (
+        confirm_rounds <= 0
+        or result.status != "slower"
+        or result.total_status == "slower"
+        or not result.regressed_queries
+        or len(result.regressed_queries) > max_confirm_queries
+    ):
+        return result
+    queries_csv = _query_names_to_csv(result.regressed_queries)
+    if not queries_csv:
+        return result
+
+    confirm_base: list[dict[str, Any]] = []
+    confirm_head: list[dict[str, Any]] = []
+    confirm_other: list[float] = []
+    expected = len(result.regressed_queries)
+    for idx in range(confirm_rounds):
+        pair = ("base", "head") if idx % 2 == 0 else ("head", "base")
+        for side_name in pair:
+            try:
+                report, other_avg = run_once_fn(side_name, idx, queries_csv)
+            except BuildPhaseError as exc:
+                all_other = [x for x in (result.max_other_cpus, *confirm_other) if x is not None]
+                return _failed_result(
+                    base_sha=result.base_sha,
+                    head_sha=result.head_sha,
+                    scale=result.scale,
+                    host=result.host,
+                    threads=result.threads,
+                    rounds=result.rounds,
+                    pinned=result.pinned,
+                    side=side_name,
+                    phase=exc.phase,
+                    detail=str(exc),
+                    max_other_cpus=round(max(all_other), 2) if all_other else None,
+                )
+            except Exception as exc:
+                all_other = [x for x in (result.max_other_cpus, *confirm_other) if x is not None]
+                return _failed_result(
+                    base_sha=result.base_sha,
+                    head_sha=result.head_sha,
+                    scale=result.scale,
+                    host=result.host,
+                    threads=result.threads,
+                    rounds=result.rounds,
+                    pinned=result.pinned,
+                    side=side_name,
+                    phase="eval",
+                    detail=str(exc),
+                    max_other_cpus=round(max(all_other), 2) if all_other else None,
+                )
+            if other_avg is not None:
+                confirm_other.append(other_avg)
+                if max_other_cpus is not None and other_avg > max_other_cpus:
+                    all_other = [x for x in (result.max_other_cpus, *confirm_other) if x is not None]
+                    return SmokeResult(
+                        status="inconclusive",
+                        base_sha=result.base_sha,
+                        head_sha=result.head_sha,
+                        scale=result.scale,
+                        host=result.host,
+                        threads=result.threads,
+                        rounds=result.rounds,
+                        pinned=result.pinned,
+                        max_other_cpus=round(max(all_other), 2) if all_other else None,
+                    )
+            err = _validate_eval_report(
+                report,
+                side_name,
+                expected_queries=expected,
+                check_simd=check_simd,
+                allow_spill=allow_spill,
+            )
+            if err is not None:
+                all_other = [x for x in (result.max_other_cpus, *confirm_other) if x is not None]
+                return _failed_result(
+                    base_sha=result.base_sha,
+                    head_sha=result.head_sha,
+                    scale=result.scale,
+                    host=result.host,
+                    threads=result.threads,
+                    rounds=result.rounds,
+                    pinned=result.pinned,
+                    side=side_name,
+                    phase="eval",
+                    detail=err,
+                    max_other_cpus=round(max(all_other), 2) if all_other else None,
+                    simd_ok=True if not check_simd else bool((report.get("summary") or {}).get("simd_ok")),
+                )
+            if side_name == "base":
+                confirm_base.append(report)
+            else:
+                confirm_head.append(report)
+
+    confirm_cmp = compare_round_reports(
+        confirm_base,
+        confirm_head,
+        base_sha=result.base_sha,
+        head_sha=result.head_sha,
+        host=result.host,
+        threads=result.threads,
+        pinned=result.pinned,
+        other_cpus_samples=confirm_other if max_other_cpus is not None else None,
+        expected_queries=expected,
+        total_regression_pct=total_regression_pct,
+        query_regression_pct=query_regression_pct,
+        query_regression_ms=query_regression_ms,
+        faster_pct=-abs(total_regression_pct),
+        max_other_cpus=DEFAULT_MAX_OTHER_CPUS if max_other_cpus is None else max_other_cpus,
+        already_validated=True,
+        check_simd=check_simd,
+        allow_spill=allow_spill,
+    )
+    if confirm_cmp.status in ("failed", "inconclusive"):
+        return confirm_cmp
+
+    confirmed = [q for q in result.regressed_queries if q in confirm_cmp.regressed_queries]
+    unconfirmed = [q for q in result.regressed_queries if q not in confirm_cmp.regressed_queries]
+    all_other = [x for x in (result.max_other_cpus, confirm_cmp.max_other_cpus) if x is not None]
+    merged_max_other = round(max(all_other), 2) if all_other else None
+    if confirmed:
+        new_status = "slower"
+    elif result.total_status == "faster" or result.improved_queries:
+        new_status = "faster"
+    else:
+        new_status = "no_regression"
+    return replace(
+        result,
+        status=new_status,
+        regressed_queries=confirmed,
+        unconfirmed_regressed_queries=unconfirmed,
+        confirm_rounds=confirm_rounds,
+        max_other_cpus=merged_max_other,
+    )
+
+
 def run_paired_comparison(
     repo_dir: Path,
     work_dir: Path,
@@ -1873,6 +2092,8 @@ def run_paired_comparison(
     preheat_queries: str | None = None,
     preheat_runs: int = DEFAULT_PREHEAT_RUNS,
     per_round_warmup: bool = False,
+    confirm_rounds: int = DEFAULT_CONFIRM_ROUNDS,
+    max_confirm_queries: int = DEFAULT_MAX_CONFIRM_QUERIES,
     clickbench_data_dir: Path | None = None,
     clickbench_rounds: int | None = None,
     clickbench_queries: str | None = None,
@@ -2142,6 +2363,48 @@ def run_paired_comparison(
         max_other_cpus=DEFAULT_MAX_OTHER_CPUS if max_other_cpus is None else max_other_cpus,
         already_validated=True,
     )
+    if (
+        confirm_rounds > 0
+        and tpch_result.status == "slower"
+        and tpch_result.total_status != "slower"
+        and 0 < len(tpch_result.regressed_queries) <= max_confirm_queries
+    ):
+        with tempfile.TemporaryDirectory(prefix="quixote-smoke-confirm-") as confirm_tmp:
+            confirm_tmp_path = Path(confirm_tmp)
+
+            def _run_tpch_confirm(side_name: str, idx: int, queries_csv: str) -> tuple[dict[str, Any], float | None]:
+                wt = wt_base if side_name == "base" else wt_head
+                bld = bld_base if side_name == "base" else bld_head
+                return _run_eval_once(
+                    wt,
+                    bld,
+                    data_dir,
+                    confirm_tmp_path / f"confirm-r{idx}-{side_name}.json",
+                    trusted_eval_script=trusted_eval,
+                    threads=threads,
+                    io_threads=io_threads,
+                    runs_per_round=runs_per_round,
+                    memory_limit=memory_limit,
+                    query_memory_limit=query_memory_limit,
+                    pinned_cpus=pinned_cpus,
+                    numa_node=numa_node,
+                    eval_timeout=1800.0,
+                    queries=queries_csv,
+                    no_warmup=not per_round_warmup,
+                )
+
+            tpch_result = _confirm_regressed_queries(
+                tpch_result,
+                confirm_rounds=confirm_rounds,
+                max_confirm_queries=max_confirm_queries,
+                run_once_fn=_run_tpch_confirm,
+                max_other_cpus=max_other_cpus,
+                query_regression_pct=query_regression_pct,
+                query_regression_ms=query_regression_ms,
+                total_regression_pct=total_regression_pct,
+                check_simd=True,
+                allow_spill=False,
+            )
     if clickbench_data_dir is None or tpch_result.status in ("failed", "busy", "inconclusive"):
         return _tag(tpch_result)
 
@@ -2269,6 +2532,47 @@ def run_paired_comparison(
         check_simd=False,
         allow_spill=True,
     )
+    if (
+        confirm_rounds > 0
+        and cb_result.status == "slower"
+        and cb_result.total_status != "slower"
+        and 0 < len(cb_result.regressed_queries) <= max_confirm_queries
+    ):
+        with tempfile.TemporaryDirectory(prefix="quixote-smoke-cb-confirm-") as cb_confirm_tmp:
+            cb_confirm_path = Path(cb_confirm_tmp)
+
+            def _run_cb_confirm(side_name: str, idx: int, queries_csv: str) -> tuple[dict[str, Any], float | None]:
+                wt = wt_base if side_name == "base" else wt_head
+                return _run_clickbench_once(
+                    wt,
+                    clickbench_data_dir,
+                    cb_confirm_path / f"cb-confirm-r{idx}-{side_name}.json",
+                    trusted_clickbench_script=trusted_cb,
+                    threads=threads,
+                    io_threads=io_threads,
+                    runs_per_round=runs_per_round,
+                    memory_limit=clickbench_memory_limit,
+                    query_memory_limit=clickbench_query_memory_limit,
+                    max_spill_bytes=clickbench_max_spill_bytes,
+                    pinned_cpus=pinned_cpus,
+                    numa_node=numa_node,
+                    eval_timeout=1800.0,
+                    queries=queries_csv,
+                    no_warmup=not per_round_warmup,
+                )
+
+            cb_result = _confirm_regressed_queries(
+                cb_result,
+                confirm_rounds=confirm_rounds,
+                max_confirm_queries=max_confirm_queries,
+                run_once_fn=_run_cb_confirm,
+                max_other_cpus=max_other_cpus,
+                query_regression_pct=query_regression_pct,
+                query_regression_ms=query_regression_ms,
+                total_regression_pct=total_regression_pct,
+                check_simd=False,
+                allow_spill=True,
+            )
     return _tag(_combine_suite_results(tpch_result, cb_result))
 
 
@@ -2312,6 +2616,7 @@ def poll_once(
     preheat_queries: str | None = None,
     preheat_runs: int = DEFAULT_PREHEAT_RUNS,
     per_round_warmup: bool = False,
+    confirm_rounds: int = DEFAULT_CONFIRM_ROUNDS,
     clickbench_data_dir: Path | None = None,
     clickbench_rounds: int | None = None,
     clickbench_queries: str | None = None,
@@ -2454,13 +2759,16 @@ def poll_once(
                 continue
 
             files = client.list_pr_files(repo, pr.number)
-            if is_docs_only(files):
+            if is_non_engine_only(files):
+                docs_only = is_docs_only(files)
                 rec.last_skipped_sha = pr.head_sha
                 rec.last_skipped_base_ref = pr.base_ref
                 state.prs[key] = rec
                 state.save(state_path)
-                print(f"PR #{pr.number} ({pr.head_sha[:8]}): skipped (docs only)", flush=True)
-                outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": "skipped_docs_only"})
+                reason_text = "docs only" if docs_only else "non-engine only"
+                action = "skipped_docs_only" if docs_only else "skipped_non_engine"
+                print(f"PR #{pr.number} ({pr.head_sha[:8]}): skipped ({reason_text})", flush=True)
+                outcomes.append({"pr": pr.number, "head_sha": pr.head_sha, "action": action})
                 continue
 
             if dry_run:
@@ -2512,6 +2820,7 @@ def poll_once(
                 preheat_queries=preheat_queries,
                 preheat_runs=preheat_runs,
                 per_round_warmup=per_round_warmup,
+                confirm_rounds=confirm_rounds,
                 clickbench_data_dir=clickbench_data_dir,
                 clickbench_rounds=clickbench_rounds,
                 clickbench_queries=clickbench_queries,
@@ -2683,7 +2992,7 @@ def _add_bench_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--work-dir", type=Path, required=True, help="Persistent workspace for clone/worktrees/builds")
     parser.add_argument("--threads", type=int, default=DEFAULT_THREADS)
     parser.add_argument("--io-threads", type=int, default=DEFAULT_IO_THREADS)
-    parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS, help="Interleaved base/head rounds (prefer even)")
+    parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS, help="Interleaved base/head rounds (default: 3)")
     parser.add_argument("--runs-per-round", type=int, default=DEFAULT_RUNS_PER_ROUND)
     parser.add_argument("--memory-limit", default=DEFAULT_MEMORY_LIMIT)
     parser.add_argument("--query-memory-limit", default=DEFAULT_QUERY_MEMORY_LIMIT)
@@ -2711,6 +3020,12 @@ def _add_bench_args(parser: argparse.ArgumentParser) -> None:
         "--per-round-warmup",
         action="store_true",
         help="Run an extra untimed full-suite warmup inside each eval round",
+    )
+    parser.add_argument(
+        "--confirm-rounds",
+        type=int,
+        default=DEFAULT_CONFIRM_ROUNDS,
+        help="Extra interleaved confirmation rounds for flagged single-query regressions (0 disables)",
     )
     parser.add_argument(
         "--clickbench-data-dir",
@@ -2825,6 +3140,7 @@ def main(argv: list[str] | None = None) -> int:
                     preheat_queries=args.preheat_queries,
                     preheat_runs=args.preheat_runs,
                     per_round_warmup=args.per_round_warmup,
+                    confirm_rounds=args.confirm_rounds,
                     clickbench_data_dir=cb_data_dir,
                     clickbench_rounds=args.clickbench_rounds,
                     clickbench_queries=args.clickbench_queries,
@@ -2876,6 +3192,7 @@ def main(argv: list[str] | None = None) -> int:
                 preheat_queries=args.preheat_queries,
                 preheat_runs=args.preheat_runs,
                 per_round_warmup=args.per_round_warmup,
+                confirm_rounds=args.confirm_rounds,
                 clickbench_data_dir=args.clickbench_data_dir.resolve() if args.clickbench_data_dir else None,
                 clickbench_rounds=args.clickbench_rounds,
                 clickbench_queries=args.clickbench_queries,

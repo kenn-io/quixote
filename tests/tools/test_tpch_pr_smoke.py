@@ -305,6 +305,13 @@ def test_is_docs_only_and_harness_touch_classification() -> None:
     assert pr_smoke.is_docs_only([]) is False
     assert pr_smoke.is_docs_only(["docs/user/sql.md", "src/engine/scan.cc"]) is False
     assert pr_smoke.is_docs_only(["benchmarks/tpch/queries.py"]) is False
+    assert pr_smoke.is_non_engine_only(["docs/user/sql.md", "tests/tools/test_foo.py"]) is True
+    assert pr_smoke.is_non_engine_only(["benchmarks/clickbench/kenn_bench.py", "tests/tools/test_clickbench_kenn_bench.py"]) is True
+    assert pr_smoke.is_non_engine_only(["benchmarks/tpch/pr_smoke.py", "examples/basic.py", "scripts/workspace.py"]) is True
+    assert pr_smoke.is_non_engine_only([]) is False
+    assert pr_smoke.is_non_engine_only(["tests/python/test_sql.py", "src/sql/planner.cc"]) is False
+    assert pr_smoke.is_non_engine_only(["CMakeLists.txt"]) is False
+    assert pr_smoke.is_non_engine_only(["benchmarks/experiments/writer_compose/native-port.cmake"]) is False
     assert pr_smoke.touches_tpch_harness(["benchmarks/tpch/queries.py"]) is True
     assert pr_smoke.touches_tpch_harness(["src/engine/scan.cc"]) is False
 
@@ -572,11 +579,13 @@ def test_comment_says_faster_or_slower_in_words() -> None:
     # poller, but the comment must not put that word in front of the faster total.
     mixed = compare({"Q01": 4000.0, "Q02": 500.0}, {"Q01": 3000.0, "Q02": 620.0})
     assert mixed.status == "slower" and mixed.total_status == "faster" and mixed.regressed_queries == ["Q02"]
+    assert mixed.improved_queries == ["Q01"]
     md = pr_smoke.render_comment(mixed)
     assert "### TPC-H smoke (SF 100, 16t): 1 query slower (total 19.6% faster)\n" in md
     assert "- **Total median:** 4.50 s -> 3.62 s (**880 ms / 19.6% faster**)" in md
     assert "- **Peak working memory:** 512 MiB -> 512 MiB (no change)" in md
     assert "- **Queries flagged slower:** Q02" in md
+    assert "- **Queries flagged faster:** Q01" in md
     assert "| Q02 | 0.50 s | 0.62 s | 24.0% slower (120 ms) |" in md
     assert "| Q01 | 4.00 s | 3.00 s | 25.0% faster (1.00 s) |" in md
 
@@ -609,6 +618,22 @@ def test_comment_says_faster_or_slower_in_words() -> None:
         "### PR smoke (TPC-H SF 100 + ClickBench, 16t): 1 query slower "
         "(TPC-H total 2.0% faster, ClickBench total 19.6% faster)\n"
     ) in pr_smoke.render_comment(both)
+
+    # Targeted query speedups whose suite total moves < 5% still report "N queries faster".
+    cb_targeted = compare(
+        {"Q16": 1550.0, "Q22": 1250.0, "Q32": 15000.0},
+        {"Q16": 1260.0, "Q22": 1090.0, "Q32": 15000.0},
+    )
+    assert cb_targeted.status == "faster" and cb_targeted.total_status is None
+    assert cb_targeted.improved_queries == ["Q16", "Q22"]
+    combined_targeted = pr_smoke._combine_suite_results(slightly_faster, cb_targeted)
+    assert combined_targeted.status == "faster"
+    targeted_md = pr_smoke.render_comment(combined_targeted)
+    assert (
+        "### PR smoke (TPC-H SF 100 + ClickBench, 16t): 2 queries faster "
+        "(TPC-H total 2.0% faster, ClickBench total 2.5% faster)\n"
+    ) in targeted_md
+    assert "- **Queries flagged faster:** Q16, Q22" in targeted_md
 
 
 def test_compare_round_reports_paired_consistency_and_validation() -> None:
@@ -1008,6 +1033,193 @@ def test_run_paired_comparison_with_clickbench_reuses_build_combines_verdict_and
     assert pr_smoke._parse_clickbench_query_count("0-2,1-3,Q01") == 4
     assert pr_smoke.touches_clickbench_harness(["benchmarks/clickbench/spec.py"]) is True
     assert pr_smoke.touches_clickbench_harness(["benchmarks/tpch/queries.py"]) is False
+
+
+def test_confirm_retest_clears_transient_regression_and_confirms_real_regression(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tpch_dir = tmp_path / "tpch"
+    tpch_dir.mkdir()
+    (tpch_dir / "manifest.json").write_text(json.dumps({"scale": "100"}), encoding="utf-8")
+    cb_dir = tmp_path / "clickbench"
+    cb_dir.mkdir()
+    (cb_dir / "manifest.json").write_text(json.dumps({"dataset": "partitioned-100", "rows": 1000}), encoding="utf-8")
+
+    monkeypatch.setattr(pr_smoke.tpch_cpus, "busy_cpu_seconds", lambda cpus: 0.0)
+    monkeypatch.setattr(pr_smoke.tpch_cpus, "wait_until_quiet", lambda *a, **kw: 0.01)
+    monkeypatch.setattr(pr_smoke, "prepare_worktree_and_build", lambda *a, **kw: None)
+
+    def _cb_report(timings: dict[str, float]) -> dict[str, Any]:
+        return {
+            "benchmark": "clickbench",
+            "dataset": "partitioned-100",
+            "summary": {"passed": len(timings), "failed": 0, "total": len(timings)},
+            "queries": [
+                {
+                    "query": q,
+                    "status": "pass",
+                    "rows": 10,
+                    "median_ms": ms,
+                    "min_ms": ms,
+                    "cpu_ms": ms,
+                    "peak_working_bytes": 512 * 1024 * 1024,
+                    "peak_spilled_bytes": 0,
+                    "total_spilled_bytes": 0,
+                }
+                for q, ms in timings.items()
+            ],
+        }
+
+    # Case A: TPC-H Q03 spikes during initial pass while Q01 improves and total stays within 5%.
+    # Confirmation retest runs ONLY Q03 and finds it flat -> clears Q03 and verdict becomes "1 query faster".
+    tpch_calls: list[tuple[str, str | None]] = []
+
+    def fake_tpch_transient(wt: Path, *args: Any, **kwargs: Any) -> tuple[dict[str, Any], float]:
+        q_arg = kwargs.get("queries")
+        tpch_calls.append((wt.name, q_arg))
+        if q_arg == "3":
+            return _eval_report({"Q03": 1000.0}), 0.02
+        if wt.name == "base":
+            return _eval_report({"Q01": 1500.0, "Q03": 1000.0, "Q09": 10000.0}), 0.02
+        return _eval_report({"Q01": 1200.0, "Q03": 1150.0, "Q09": 10000.0}), 0.02
+
+    monkeypatch.setattr(pr_smoke, "_run_eval_once", fake_tpch_transient)
+    res_cleared = pr_smoke.run_paired_comparison(
+        tmp_path,
+        tmp_path / "work",
+        tpch_dir,
+        base_sha="b" * 40,
+        head_sha="a" * 40,
+        pin="none",
+        rounds=3,
+        confirm_rounds=3,
+        expected_queries=None,
+    )
+    assert [q for _, q in tpch_calls if q == "3"] == ["3"] * 6
+    assert res_cleared.status == "faster"
+    assert res_cleared.regressed_queries == []
+    assert res_cleared.unconfirmed_regressed_queries == ["Q03"]
+    assert res_cleared.improved_queries == ["Q01"]
+    assert res_cleared.confirm_rounds == 3
+    md_cleared = pr_smoke.render_comment(res_cleared)
+    assert "### TPC-H smoke (SF 100, 16t): 1 query faster (total 1.2% faster)\n" in md_cleared
+    assert "- **Retest cleared:** Q03 (did not reproduce on 3-round retest)" in md_cleared
+    assert "- **Queries flagged faster:** Q01" in md_cleared
+
+    # Case B: ClickBench Q16 genuinely regresses (total < 5%); retest confirms Q16 and keeps verdict "1 query slower".
+    monkeypatch.setattr(pr_smoke, "_run_eval_once", lambda *a, **kw: (_eval_report({"Q01": 1000.0}), 0.02))
+    cb_calls: list[tuple[str, str | None]] = []
+
+    def fake_cb_real_regression(wt: Path, *args: Any, **kwargs: Any) -> tuple[dict[str, Any], float]:
+        q_arg = kwargs.get("queries")
+        cb_calls.append((wt.name, q_arg))
+        if q_arg == "16":
+            return _cb_report({"Q16": 1000.0 if wt.name == "base" else 1200.0}), 0.03
+        if wt.name == "base":
+            return _cb_report({"Q16": 1000.0, "Q32": 10000.0}), 0.02
+        return _cb_report({"Q16": 1200.0, "Q32": 10000.0}), 0.02
+
+    monkeypatch.setattr(pr_smoke, "_run_clickbench_once", fake_cb_real_regression)
+    res_confirmed = pr_smoke.run_paired_comparison(
+        tmp_path,
+        tmp_path / "work",
+        tpch_dir,
+        base_sha="b" * 40,
+        head_sha="a" * 40,
+        pin="none",
+        rounds=2,
+        confirm_rounds=3,
+        expected_queries=None,
+        clickbench_data_dir=cb_dir,
+        clickbench_rounds=2,
+        clickbench_queries="16,32",
+    )
+    assert [q for _, q in cb_calls if q == "16"] == ["16"] * 6
+    assert res_confirmed.status == "slower"
+    assert res_confirmed.clickbench is not None
+    assert res_confirmed.clickbench.regressed_queries == ["Q16"]
+    assert res_confirmed.clickbench.unconfirmed_regressed_queries == []
+    assert res_confirmed.clickbench.confirm_rounds == 3
+    md_confirmed = pr_smoke.render_comment(res_confirmed)
+    assert "1 query slower (TPC-H total no change, ClickBench total 1.8% slower)" in md_confirmed
+    assert "- **Queries flagged slower:** Q16 (confirmed on 3-round retest)" in md_confirmed
+
+    # Case C: confirm_rounds=0 disables confirmation retest.
+    cb_calls.clear()
+    res_no_confirm = pr_smoke.run_paired_comparison(
+        tmp_path,
+        tmp_path / "work",
+        tpch_dir,
+        base_sha="b" * 40,
+        head_sha="a" * 40,
+        pin="none",
+        rounds=2,
+        confirm_rounds=0,
+        expected_queries=None,
+        clickbench_data_dir=cb_dir,
+        clickbench_rounds=2,
+        clickbench_queries="16,32",
+    )
+    assert [q for _, q in cb_calls if q == "16"] == []
+    assert res_no_confirm.clickbench is not None
+    assert res_no_confirm.clickbench.confirm_rounds == 0
+    assert res_no_confirm.status == "slower"
+
+
+def test_poll_once_skips_non_engine_prs_without_benchmarking(tmp_path: Path) -> None:
+    work_dir = tmp_path / "work"
+    state_path = work_dir / "state.json"
+    prs = [
+        pr_smoke.PullRequest(
+            number=255, head_sha="aaa11111" * 5, base_ref="main",
+            draft=False, is_fork=False,
+        ),
+        pr_smoke.PullRequest(
+            number=256, head_sha="bbb22222" * 5, base_ref="main",
+            draft=False, is_fork=False,
+        ),
+    ]
+    compare_called: list[int] = []
+
+    class _Client:
+        def get_token(self, repo: str) -> str:
+            return "tok"
+
+        def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
+            return list(prs)
+
+        def list_pr_files(self, repo: str, number: int) -> list[str]:
+            if number == 255:
+                return ["benchmarks/clickbench/kenn_bench.py", "tests/tools/test_clickbench_kenn_bench.py"]
+            return ["docs/user/sql.md"]
+
+        def get_branch_sha(self, repo: str, branch: str) -> str | None:
+            return None
+
+        def create_comment(self, repo: str, number: int, body: str) -> int:
+            raise AssertionError("skipped PRs must not post comments")
+
+    def _fail_compare(*args: Any, **kwargs: Any) -> pr_smoke.SmokeResult:
+        compare_called.append(1)
+        raise AssertionError("skipped PRs must not invoke compare_fn")
+
+    clock = [1000.0]
+    pr_smoke.poll_once(
+        _Client(), repo="acme/quixote", work_dir=work_dir, data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=5,
+        now_fn=lambda: clock[0], compare_fn=_fail_compare,
+        fetch_fn=lambda *a, **kw: ("base", "head"), ensure_clone_fn=lambda *a, **kw: None,
+    )
+    clock[0] = 1400.0
+    out = pr_smoke.poll_once(
+        _Client(), repo="acme/quixote", work_dir=work_dir, data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=5,
+        now_fn=lambda: clock[0], compare_fn=_fail_compare,
+        fetch_fn=lambda *a, **kw: ("base", "head"), ensure_clone_fn=lambda *a, **kw: None,
+    )
+    assert compare_called == []
+    actions = {o["pr"]: o["action"] for o in out}
+    assert actions == {255: "skipped_non_engine", 256: "skipped_docs_only"}
 
 
 def test_run_paired_comparison_pin_physical_fails_without_numactl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1587,7 +1799,7 @@ def test_poll_once_isolates_failures_caps_noisy_retries_and_persists_before_comm
             return list(open_prs)
 
         def list_pr_files(self, repo: str, number: int) -> list[str]:
-            return ["benchmarks/tpch/queries.py"] if number == 4 else ["src/a.cc"]
+            return ["src/a.cc", "benchmarks/tpch/queries.py"] if number == 4 else ["src/a.cc"]
 
         def get_branch_sha(self, repo: str, branch: str) -> str | None:
             return None
