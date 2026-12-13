@@ -148,7 +148,8 @@ int SpillDirectory::Create() const {
 SpillFile::SpillFile(std::shared_ptr<MemoryLedger> ledger)
     : ledger_(std::move(ledger)), fd_(ledger_->spill->Create()), profile_(ProfileScope::Current()) {}
 SpillFile::SpillFile(SpillFile&& other) noexcept
-    : ledger_(std::move(other.ledger_)), fd_(std::exchange(other.fd_, -1)), profile_(other.profile_), size_(std::exchange(other.size_, 0)) {}
+    : ledger_(std::move(other.ledger_)), fd_(std::exchange(other.fd_, -1)), profile_(other.profile_),
+      size_(std::exchange(other.size_, 0)), rows_(std::exchange(other.rows_, 0)) {}
 SpillFile::~SpillFile() { Discard(); }
 void SpillFile::Discard() noexcept {
   if (fd_ >= 0) {
@@ -158,6 +159,7 @@ void SpillFile::Discard() noexcept {
     close(std::exchange(fd_, -1));
 #endif
     ledger_->ReleaseSpill(std::exchange(size_, 0), profile_);
+    rows_ = 0;
   }
 }
 
@@ -298,6 +300,7 @@ void SpillWriter::Write(SpillFile& file, const Batch& batch, const std::shared_p
   const auto checksum = hash.value;
   put(std::as_bytes(std::span(&checksum, 1)));
   flush();
+  file.rows_ += rows;
 } catch (...) {
   file.Discard();
   throw;

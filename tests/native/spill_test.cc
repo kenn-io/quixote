@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: MIT
 #include "spill.h"
+#include "array_fixture.h"
+#include "grouping.h"
 #include "utf8.h"
 #include "check.h"
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdlib>
 #include <iostream>
 #include <vector>
@@ -13,6 +17,56 @@ using namespace quixote;
 using namespace quixote::detail;
 
 namespace {
+void CheckGroupReplay(const std::shared_ptr<MemoryLedger>& ledger) {
+  const Schema schema{{{"a", Type::Int64}, {"b", Type::Int64}, {"v", Type::Int64}}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("a"), Col("b")},
+      {CountRows(), Col("v").Sum().Alias("s"), Col("v").Avg().Alias("a_mean")});
+  auto budget = std::make_shared<QueryBudget>(ledger, 1 << 20);
+  BudgetResource resource(budget);
+  KernelScratch scratch(&resource);
+  const auto& frame = GroupState::SpillSchema(plan);
+  SpillFile output(ledger);
+  // Null is distinct from zero in either lane. The repeated pair crosses
+  // frames, first with a short total and then with a full accumulator.
+  for (const auto& input : {
+           FixtureBatch(schema, {{{}, 0, INT64_MIN, 0}, {0, {}, 7, 0}, {1, {}, 1, -3}}, 2, true),
+           FixtureBatch(schema, {{INT64_MIN, {}, 0}, {7, 0, {}}, {INT64_MAX, -2, {}}})}) {
+    GroupState groups(&resource, plan, &resource);
+    AccumulateGroups(scratch, plan, Columns(input), 0, input.num_rows(), {}, groups);
+    size_t pos = 0;
+    while (pos < groups.size()) {
+      auto batch = groups.EncodePartials(budget, frame, pos, 4, 80);
+      CHECK(batch.num_rows() > 0);
+      SpillWriter::Write(output, batch, budget);
+    }
+  }
+  SpillFile file(std::move(output));
+  CHECK(file.rows() == 7);
+  // The integer sum wraps, but the average divides the wide total.
+  // Values reads a floating-point column as its bits.
+  const std::vector<std::vector<Cell>> expected{
+      {{}, 0, 2, -1, std::bit_cast<int64_t>(-0.5)},
+      {INT64_MIN, 7, 2, INT64_MIN, std::bit_cast<int64_t>(0x1p62)},
+      {0, {}, 2, {}, {}},
+      {0, 0, 1, -3, std::bit_cast<int64_t>(-3.0)}};
+  // A tight allowance leaves the table to grow as keys arrive.
+  for (auto allowance : {64, 4096}) {
+    GroupState merged(&resource, plan, &resource);
+    merged.ReserveReplay(file.rows(), allowance);
+    SpillReader reader;
+    while (auto batch = reader.Next(file, frame, budget)) merged.MergePartials(*batch);
+    merged.DropLookup();
+    auto result = Table::FromBatches(plan.schema, {ReduceGroups(budget, &resource, plan, merged, 0, merged.size())});
+    std::vector<std::vector<Cell>> rows(result.num_rows());
+    for (size_t c = 0; c < plan.schema.fields.size(); ++c) {
+      auto values = Values(result, c);
+      for (size_t r = 0; r < rows.size(); ++r) rows[r].push_back(values[r]);
+    }
+    std::sort(rows.begin(), rows.end());
+    CHECK(rows == expected);
+  }
+}
+
 void CheckFixedWidths(const std::shared_ptr<MemoryLedger>& ledger,
                       const std::shared_ptr<QueryBudget>& budget) {
   const auto decimal = Type::Decimal128(16, 2);
@@ -80,6 +134,14 @@ void CheckFrameBatches(const std::shared_ptr<MemoryLedger>& ledger) {
       CHECK(seen == count);
       CHECK(calls == (target == 1 ? count : target == 4 * frame_bytes ? (count + 3) / 4 : 1));
     }
+    // A failed frame discards the entire run, including its replay bound.
+    ledger->max_spill_bytes = file.size() + frame_bytes - 1;
+    try {
+      SpillWriter::Write(file, frame(budget, 0, rows), budget);
+      CHECK(false);
+    } catch (const EngineError& error) { CHECK(error.code() == ErrorCode::ResourceLimit); }
+    CHECK(!file.rows() && !file.size() && !ledger->stats().spilled_bytes);
+    ledger->max_spill_bytes = 0;
   }
   {
     // Two frames fit the budget and the third does not. The third is left for
@@ -117,6 +179,8 @@ int main() {
     ledger->spill = std::make_shared<SpillDirectory>(name);
     auto budget = std::make_shared<QueryBudget>(ledger, 64 * 1024);
     CheckFixedWidths(ledger, budget);
+    CheckGroupReplay(ledger);
+    CHECK(ledger->stats().spilled_bytes == 0 && ledger->stats().working_live_bytes == 0);
     CheckFrameBatches(ledger);
     Schema schema{{{"flag", Type::Boolean}, {"payload", Type::Binary()}}};
     const std::array bits{std::byte{0xa6}, std::byte{0x01}};

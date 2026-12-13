@@ -36,6 +36,7 @@ class SpillFile {
   ~SpillFile();
   SpillFile(const SpillFile&) = delete;
   uint64_t size() const { return size_; }
+  uint64_t rows() const { return rows_; }
   void Append(std::span<const std::byte> bytes);
   void Read(uint64_t offset, std::span<std::byte> bytes) const;
  private:
@@ -45,6 +46,7 @@ class SpillFile {
   SpillHandle fd_;
   struct ProfileSlot* profile_;
   uint64_t size_ = 0;
+  uint64_t rows_ = 0;
 };
 
 // Frames are private to a query. The caller supplies its bound schema on read.

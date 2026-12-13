@@ -211,6 +211,8 @@ class GroupState {
   Batch EncodeSelectedPartials(const std::shared_ptr<QueryBudget>&, const Schema& frame_schema,
                                std::span<const uint32_t> rows) const;
   static void PartitionPartials(const Batch&, unsigned level, Buckets&);
+  // On a fresh replay table, reserve only if every partial fits as a separate group.
+  void ReserveReplay(uint64_t rows, uint64_t bytes);
   void MergePartials(const Batch&);
   // Adds one operand's reductions of its distinct values, by group, to the
   // aggregates of their slots: the summary's groups from `begin` to `end`.

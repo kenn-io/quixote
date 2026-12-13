@@ -2004,6 +2004,30 @@ void GroupState::PartitionPartials(const Batch& batch, unsigned level, Buckets& 
   }
 }
 
+// A file has at most one group per partial. For numeric groups this bound
+// includes every payload array, so a replay can avoid copying the growing
+// table without spending more than its share of the replay window.
+void GroupState::ReserveReplay(uint64_t rows, uint64_t bytes) {
+  if (!rows || rows > UINT32_MAX || !ShortPartialBytes(plan) ||
+      std::ranges::any_of(plan.keys, [](const auto& key) { return InternedGroupKey(key->type); })) return;
+  const size_t row_bytes = key_count_ * (sizeof(int64_t) + sizeof(uint8_t)) +
+      aggregate_count_ * sizeof(Accumulator) + decimal_count_ * sizeof(DecimalSum);
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  const auto slots = std::bit_ceil(rows * 2);  // Grow keeps the table at most half full.
+  if (slots > bytes / sizeof(uint32_t)) return;
+  bytes -= slots * sizeof(uint32_t);
+  if (rows > bytes / (row_bytes + sizeof(GroupHash))) return;
+  slots_.resize(slots);
+  hashes_.reserve(rows);
+#else
+  if (rows > bytes / row_bytes) return;
+#endif
+  keys_.reserve(rows * key_count_);
+  valid_.reserve(rows * key_count_);
+  accumulators_.reserve(rows * aggregate_count_);
+  decimal_sums_.reserve(rows * decimal_count_);
+}
+
 void GroupState::MergePartials(const Batch& batch) {
   const auto short_bytes = ShortPartialBytes(plan);
   GroupState partial(resource_, plan, resource_);
@@ -2011,17 +2035,15 @@ void GroupState::MergePartials(const Batch& batch) {
   partial.decimal_sums_.resize(decimal_count_);
   const auto width = Columns(batch)[0].offset_width;
   const StringColumnView records(Columns(batch)[0]);
-  scratch.keys.resize(key_count_);
-  scratch.valid.resize(key_count_);
-  for (size_t r = 0; r < batch.num_rows(); ++r) {
+  auto decode = [&](size_t r, std::span<int64_t> keys, std::span<uint8_t> valid, GroupHash& hash) {
     auto record = records.Get(r).value();
     auto key = TakeText(record, width);
-    GroupHash hash = 0;
+    hash = 0;
     for (size_t c = 0; c < key_count_; ++c) {
       const auto tag = Take<uint8_t>(key);
-      const bool valid = tag != 0;
+      const bool present = tag != 0;
       int64_t value = 0;
-      if (valid && InternedGroupKey(plan.keys[c]->type)) {
+      if (present && InternedGroupKey(plan.keys[c]->type)) {
         if (tag != 1) throw EngineError(ErrorCode::IO, "invalid grouped spill string tag");
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
         value = strings.Intern(TakeText(key, width));
@@ -2030,25 +2052,23 @@ void GroupState::MergePartials(const Batch& batch) {
 #endif
       } else if (tag == 1) value = Take<int32_t>(key);
       else if (tag == 2) value = Take<int64_t>(key);
-      else if (valid) throw EngineError(ErrorCode::IO, "invalid grouped spill integer tag");
-      scratch.keys[c] = value;
-      scratch.valid[c] = valid;
+      else if (present) throw EngineError(ErrorCode::IO, "invalid grouped spill integer tag");
+      keys[c] = value;
+      valid[c] = present;
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-      const auto part = HashNumericGroupKey(value, valid);
+      const auto part = HashNumericGroupKey(value, present);
       hash = c ? CombineGroupHashes(hash, part) : part;
 #else
-      hash = HashGroupKey(hash, value, valid);
+      hash = HashGroupKey(hash, value, present);
 #endif
     }
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-    uint32_t id;
-    Map(scratch.keys, scratch.valid, {&hash, 1}, {&id, 1});
-#else
-    const auto id = FindOrInsert(scratch.keys, scratch.valid, hash);
-#endif
-    if (short_bytes && key.empty() && record.size() == short_bytes) {
+    if (!key.empty()) throw EngineError(ErrorCode::IO, "invalid grouped spill record");
+    return record;
+  };
+  auto merge = [&](size_t id, std::string_view record) {
+    if (short_bytes && record.size() == short_bytes) {
       MergeShortPartial(*this, id, record);
-      continue;
+      return;
     }
     partial.aggregate_storage.moments.clear();
     for (size_t c = 0; c < aggregate_count_; ++c) {
@@ -2079,8 +2099,53 @@ void GroupState::MergePartials(const Batch& batch) {
       }
       if (WideAggregate(expr)) partial.Decimal(0, c) = Take<DecimalSum>(record);
     }
-    if (!key.empty() || !record.empty()) throw EngineError(ErrorCode::IO, "invalid grouped spill record");
+    if (!record.empty()) throw EngineError(ErrorCode::IO, "invalid grouped spill record");
     MergeRow(id, partial, 0);
+  };
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  // Prefetch the initial probes together. They are hints only: collisions,
+  // duplicate keys in this tile and table growth still use the current slots.
+  if (short_bytes && key_count_ <= 2 && !slots_.empty() &&
+      std::ranges::none_of(plan.keys, [](const auto& k) { return InternedGroupKey(k->type); })) {
+    constexpr size_t tile = 64;
+    std::array<int64_t, 2> keys[tile];
+    std::array<uint8_t, 2> valid[tile];
+    GroupHash hashes[tile];
+    std::string_view payloads[tile];
+    for (size_t first = 0; first < batch.num_rows(); first += tile) {
+      const size_t n = std::min<size_t>(tile, batch.num_rows() - first);
+      for (size_t i = 0; i < n; ++i) {
+        payloads[i] = decode(first + i, keys[i], valid[i], hashes[i]);
+        __builtin_prefetch(&slots_[hashes[i] & (slots_.size() - 1)], 1, 1);
+      }
+      for (size_t i = 0; i < n; ++i) {
+        const auto slot = slots_[hashes[i] & (slots_.size() - 1)];
+        if (slot) {
+          if (key_count_ == 1) __builtin_prefetch(&keys_[slot - 1], 0, 1);
+          else __builtin_prefetch(&hashes_[slot - 1], 0, 1);
+        }
+      }
+      for (size_t i = 0; i < n; ++i) {
+        const auto id = FindOrInsert(std::span(keys[i]).first(key_count_),
+                                     std::span(valid[i]).first(key_count_), hashes[i]);
+        merge(id, payloads[i]);
+      }
+    }
+    return;
+  }
+#endif
+  scratch.keys.resize(key_count_);
+  scratch.valid.resize(key_count_);
+  for (size_t r = 0; r < batch.num_rows(); ++r) {
+    GroupHash hash;
+    auto record = decode(r, scratch.keys, scratch.valid, hash);
+#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    uint32_t id;
+    Map(scratch.keys, scratch.valid, {&hash, 1}, {&id, 1});
+#else
+    const auto id = FindOrInsert(scratch.keys, scratch.valid, hash);
+#endif
+    merge(id, record);
   }
 }
 

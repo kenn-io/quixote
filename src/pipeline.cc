@@ -2600,7 +2600,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         lock.unlock();
         try {
           ProfileScope merge(output_->op, "GroupBy.Merge", ProfilePhase::Probe);
-          if (!group.state) group.Init(&spill.memory, plan);
+          if (!group.state) {
+            group.Init(&spill.memory, plan);
+            // Leave half the file's ReplayWidth allowance for frames and
+            // other allocations. Repeated partials may need far fewer groups.
+            group.state->ReserveReplay(file.rows(), file.size() * spill.replay_expansion / 2);
+          }
           for (const auto& frame : replay.frames) {
             group.state->MergePartials(frame);
             merge.rows += frame.num_rows();
