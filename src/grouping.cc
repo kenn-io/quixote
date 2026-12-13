@@ -4,7 +4,7 @@
 #include "text_hash.h"
 #include "group_probe.h"
 #include "string_ops_view.h"
-#include "kernels_ext.h"
+#include "kernels_visit.h"
 #include "vendor/arrow/bit_util.h"
 #include "quixote/error.h"
 #include <algorithm>
@@ -1488,6 +1488,16 @@ struct Record {
     size += bytes.size();
   }
   template<class T> void Put(const T& value) { Append(std::as_bytes(std::span(&value, 1))); }
+  void PutInteger(bool valid, int64_t value) {
+    if (!valid) Put(uint8_t{0});
+    else if (std::in_range<int32_t>(value)) {
+      Put(uint8_t{1});
+      Put(static_cast<int32_t>(value));
+    } else {
+      Put(uint8_t{2});
+      Put(value);
+    }
+  }
   void PutText(std::string_view text) {
     if (offset_width == 8) Put(static_cast<uint64_t>(text.size()));
     else Put(static_cast<uint32_t>(text.size()));
@@ -1584,24 +1594,138 @@ void PutPartial(Record& record, const GroupState& group, size_t row, bool try_sh
   }
 }
 
+// A single row has an odd payload length. Both the short and full forms
+// of these integer reductions occupy a multiple of four bytes.
+size_t SingleRowBytes(const BoundPlan& plan) {
+  if (!NumericPartitions::Supports(plan)) return 0;
+  size_t n = 1;
+  for (const auto& expr : plan.values)
+    if (expr->op == Op::Sum || expr->op == Op::Avg) n += expr->left->type.integer_bits() == 64 ? 8 : 4;
+  return n;
+}
+
+Int128 TakeOperand(std::string_view& record, Type type) {
+  if (type == Type::UInt64) return Take<uint64_t>(record);
+  if (type == Type::Int64) return Take<int64_t>(record);
+  if (type.is_unsigned_integer()) return Take<uint32_t>(record);
+  return Take<int32_t>(record);
+}
+
+template<bool single = false>
 void MergeShortPartial(GroupState& group, size_t id, std::string_view record) {
   const auto& values = group.plan.values;
   auto accs = group.accumulators().subspan(id * values.size(), values.size());
+  const auto counts = single ? Take<uint8_t>(record) : 0;
   for (size_t c = 0; c < values.size(); ++c) {
     auto& acc = accs[c];
-    const auto count = Take<uint32_t>(record);
+    const auto count = single ? (counts >> c) & 1u : Take<uint32_t>(record);
     const auto& expr = *values[c];
-    if (WideAggregate(expr)) {
-      if (expr.op == Op::Sum && count > UINT64_MAX - acc.count)
-        throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
-      group.Decimal(id, c).Add(Take<int32_t>(record));
-    } else if (expr.op == Op::Sum) {
-      acc.sum += static_cast<uint64_t>(Take<int32_t>(record));
+    if (expr.op == Op::Sum || expr.op == Op::Avg) {
+      const auto value = single ? TakeOperand(record, expr.left->type) : Take<int32_t>(record);
+      if (WideAggregate(expr)) {
+        if (expr.op == Op::Sum && count > UINT64_MAX - acc.count)
+          throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
+        group.Decimal(id, c).Add(value);
+      } else {
+        acc.sum += static_cast<uint64_t>(value);
+      }
     }
     acc.count += count;
   }
 }
 }  // namespace
+
+bool NumericPartitions::Supports(const BoundPlan& plan) {
+  if (plan.keys.empty() || plan.keys.size() > max_keys || plan.values.size() > max_values ||
+      !ShortPartialBytes(plan)) return false;
+  auto integer = [](const auto& column) { return column->op == Op::Column && column->type.integer_bits(); };
+  return std::ranges::all_of(plan.keys, integer) && std::ranges::all_of(plan.values, [&](const auto& expr) {
+    return expr->op == Op::CountRows || integer(expr->left);
+  });
+}
+
+NumericPartitions::NumericPartitions(std::pmr::memory_resource* resource, std::shared_ptr<QueryBudget> budget,
+                                     const BoundPlan& plan, size_t count)
+    : partitions(resource), budget_(std::move(budget)), plan_(plan),
+      capacity_(max_rows * (4 + 9 * plan.keys.size() + SingleRowBytes(plan))) {
+  if (!count || !Supports(plan)) throw EngineError(ErrorCode::Internal, "invalid numeric partition layout");
+  partitions.reserve(count);
+  for (size_t i = 0; i < count; ++i) partitions.emplace_back(resource);
+}
+
+void NumericPartitions::Seal(Partition& part) {
+  if (!part.rows) return;
+  const auto storage = std::move(part.storage).Freeze();
+  Column column{storage.Slice(0, part.bytes), {}, 0, 0, storage.Slice(capacity_, (part.rows + 1) * sizeof(int32_t))};
+  part.frames.push_back(MakeSinkBatch(budget_, GroupState::SpillSchema(plan_), part.rows, {&column, 1}));
+  part.bytes = part.rows = 0;
+}
+
+void NumericPartitions::Add(std::string_view key, std::span<const std::byte> record) {
+  // Match PartitionPartials at level zero, including null and narrow keys.
+  auto& part = partitions[HashText(key) % partitions.size()];
+  if (record.size() > capacity_) throw EngineError(ErrorCode::Internal, "oversized numeric partial");
+  if (part.bytes + record.size() > capacity_ || part.rows == max_rows) Seal(part);
+  if (!part.rows)
+    part.storage = MutableBuffer::Allocate(budget_, capacity_ + (max_rows + 1) * sizeof(int32_t));
+  auto* data = part.storage.data();
+  auto* offsets = reinterpret_cast<int32_t*>(data + capacity_);
+  if (!part.rows) offsets[0] = 0;
+  std::memcpy(data + part.bytes, record.data(), record.size());
+  part.bytes += record.size();
+  offsets[++part.rows] = static_cast<int32_t>(part.bytes);
+}
+
+void NumericPartitions::Append(const Batch& partials) {
+  const StringColumnView records(Columns(partials)[0]);
+  for (size_t i = 0; i < partials.num_rows(); ++i) {
+    auto record = records.Get(i).value();
+    const auto bytes = std::as_bytes(std::span(record));
+    Add(TakeText(record, 4), bytes);
+  }
+}
+
+void NumericPartitions::Append(std::span<const Column> input, uint64_t begin, uint64_t count, Selection selection) {
+  const size_t rows = selection ? selection->size() : count;
+  if (!rows) return;
+  std::array<Vector, max_keys> keys;
+  std::array<Vector, max_values> values;
+  auto column = [&](const BoundExpr& expr) { return ColumnVector(expr.type, input[expr.column], begin); };
+  for (size_t c = 0; c < plan_.keys.size(); ++c) keys[c] = column(*plan_.keys[c]);
+  for (size_t c = 0; c < plan_.values.size(); ++c)
+    if (plan_.values[c]->op != Op::CountRows) values[c] = column(*plan_.values[c]->left);
+
+  // One bit per reduction is its non-null count. Sums are just the
+  // original operands, sign- or zero-extended to at least four bytes.
+  std::byte bytes[4 + max_keys * 9 + 1 + max_values * 8];
+  for (size_t i = 0; i < rows; ++i) {
+    const auto row = selection ? (*selection)[i] : i;
+    Record record{bytes, 4, 4};
+    for (size_t c = 0; c < plan_.keys.size(); ++c) {
+      const bool valid = IsValid(keys[c], row);
+      record.PutInteger(valid, valid ? static_cast<int64_t>(ReadLane(keys[c], row)) : 0);
+    }
+    const auto length = static_cast<uint32_t>(record.size - 4);
+    std::memcpy(bytes, &length, 4);
+    uint8_t counts = 0;
+    const auto mask = record.size++;
+    for (size_t c = 0; c < plan_.values.size(); ++c) {
+      const auto& expr = *plan_.values[c];
+      const bool valid = IsValid(values[c], row);
+      counts |= uint8_t(valid) << c;
+      if (expr.op == Op::CountRows || expr.op == Op::Count) continue;
+      const auto value = valid ? ReadLane(values[c], row) : 0;
+      if (expr.left->type.integer_bits() == 64) record.Put(static_cast<uint64_t>(value));
+      else record.Put(static_cast<uint32_t>(value));
+    }
+    bytes[mask] = std::byte{counts};
+    Add({reinterpret_cast<const char*>(bytes + 4), length}, {bytes, record.size});
+  }
+}
+
+void NumericPartitions::Finish() {
+  for (auto& part : partitions) Seal(part);
+}
 
 const Schema& GroupState::SpillSchema(const BoundPlan& plan) {
   static const Schema wide{{{"partial", Type::LargeBinary(), false, {}}}, {}};
@@ -1655,18 +1779,11 @@ Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, con
     if (width == 8) record.Put(uint64_t{0});
     else record.Put(uint32_t{0});
     for (size_t c = 0; c < (prefix ? prefix : key_count_); ++c) {
-      if (!valid.empty() && !valid[c]) {
-        record.Put(uint8_t{0});
-      } else if (InternedGroupKey(plan.keys[c]->type)) {
+      const bool present = valid.empty() || valid[c];
+      if (present && InternedGroupKey(plan.keys[c]->type)) {
         record.Put(uint8_t{1});
         record.PutText(strings.Get(keys[c]));
-      } else if (std::in_range<int32_t>(keys[c])) {
-        record.Put(uint8_t{1});
-        record.Put(static_cast<int32_t>(keys[c]));
-      } else {
-        record.Put(uint8_t{2});
-        record.Put(keys[c]);
-      }
+      } else record.PutInteger(present, keys[c]);
     }
     if (destination) {
       Record header{destination, width};
@@ -1732,18 +1849,11 @@ Batch GroupState::EncodeSelectedPartials(const std::shared_ptr<QueryBudget>& bud
     if (width == 8) record.Put(uint64_t{0});
     else record.Put(uint32_t{0});
     for (size_t c = 0; c < key_count_; ++c) {
-      if (!valid.empty() && !valid[c]) {
-        record.Put(uint8_t{0});
-      } else if (InternedGroupKey(plan.keys[c]->type)) {
+      const bool present = valid.empty() || valid[c];
+      if (present && InternedGroupKey(plan.keys[c]->type)) {
         record.Put(uint8_t{1});
         record.PutText(strings.Get(keys[c]));
-      } else if (std::in_range<int32_t>(keys[c])) {
-        record.Put(uint8_t{1});
-        record.Put(static_cast<int32_t>(keys[c]));
-      } else {
-        record.Put(uint8_t{2});
-        record.Put(keys[c]);
-      }
+      } else record.PutInteger(present, keys[c]);
     }
     if (destination) {
       Record header{destination, width};
@@ -2029,6 +2139,7 @@ void GroupState::ReserveReplay(uint64_t rows, uint64_t bytes) {
 }
 
 void GroupState::MergePartials(const Batch& batch) {
+  const auto single_bytes = SingleRowBytes(plan);
   const auto short_bytes = ShortPartialBytes(plan);
   GroupState partial(resource_, plan, resource_);
   partial.accumulators_.resize(aggregate_count_);
@@ -2066,6 +2177,10 @@ void GroupState::MergePartials(const Batch& batch) {
     return record;
   };
   auto merge = [&](size_t id, std::string_view record) {
+    if (single_bytes && record.size() == single_bytes) {
+      MergeShortPartial<true>(*this, id, record);
+      return;
+    }
     if (short_bytes && record.size() == short_bytes) {
       MergeShortPartial(*this, id, record);
       return;

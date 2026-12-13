@@ -161,9 +161,15 @@ struct GroupSpill {
   static constexpr size_t fanout = 16;
   static constexpr size_t max_fanout = 128;
   using Files = std::pmr::vector<std::optional<SpillFile>>;
+  struct BufferedRun {
+    explicit BufferedRun(std::pmr::memory_resource* resource) : frames(resource) {}
+    std::pmr::vector<Batch> frames;
+    uint64_t rows = 0;
+  };
   struct Run {
     std::optional<SpillFile> file;
     unsigned level;
+    std::shared_ptr<BufferedRun> buffered{};
   };
   enum class Phase {
     Input, Flush, DistinctRead, DistinctConsume, DistinctEmit, Read, Consume, ParallelRead, ParallelPublish, Publish
@@ -172,7 +178,7 @@ struct GroupSpill {
     explicit Replay(std::pmr::memory_resource* resource) : frames(resource) {}
     SpillReader reader;
     std::pmr::vector<Batch> frames;
-    size_t remaining_rows = 0;
+    size_t remaining_rows = 0, next_frame = 0;
     bool read_pending = false, eof = false, done = false, limited = false;
   };
   struct Tail {
@@ -184,7 +190,7 @@ struct GroupSpill {
              size_t distinct_operands = 0)
       : frame_schema(GroupState::SpillSchema(plan)), memory(resource), context_memory(resource),
         partitions(fanout, resource), prefixes(fanout, resource),
-        runs(resource), distinct_files(resource), distinct_runs(resource),
+        runs(resource), numeric(resource), distinct_files(resource), distinct_runs(resource),
         replays(resource), max_replay_width(contexts), tails(contexts, resource), flush_offsets(contexts, resource),
         deferred_bitmaps(contexts, resource), nested_winners(resource), input_bytes(limit / contexts / 16),
         read_bytes(std::min<uint64_t>(64 * 1024, input_bytes / 4)), frames(resource) {
@@ -312,6 +318,11 @@ struct GroupSpill {
       const auto column = GatherColumn(budget, frame_schema.fields[0], Columns(frame)[0], buckets[p]);
       parts.emplace_back(p, MakeSinkBatch(budget, frame_schema, buckets[p].size(), {&column, 1}));
     }
+    WriteParts(query, budget, files, context, std::move(parts));
+  }
+
+  void WriteParts(QueryState& query, const std::shared_ptr<QueryBudget>& budget, Files& files,
+                  size_t context, std::pmr::vector<std::pair<size_t, Batch>> parts) {
     query.StartIO(context, [this, &files, budget, context, parts = std::move(parts)] {
       const size_t n = parts.size();
       const size_t start = n ? context % n : 0;
@@ -330,6 +341,7 @@ struct GroupSpill {
   std::pmr::deque<GroupMemory> context_memory;
   Files partitions, prefixes;
   std::pmr::vector<Run> runs;
+  std::pmr::vector<NumericPartitions> numeric;
   std::pmr::vector<Files> distinct_files;
   std::pmr::vector<std::pmr::vector<Run>> distinct_runs;
   size_t distinct_flush_op = 0;
@@ -345,7 +357,7 @@ struct GroupSpill {
   size_t distinct_summary_next = 0, distinct_summary_step = 0;
   std::optional<GroupContext> distinct_summary_group;
   size_t distinct_summary_pos = 0;
-  // The disk runs remain intact until the entire window fits in memory.
+  // The runs remain intact until the entire window fits in memory.
   std::pmr::vector<Replay> replays;
   size_t completed_replays = 0, publish_replay = 0;
   size_t max_replay_width = 0, replay_expansion = 6;
@@ -705,6 +717,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     bool hydrated_compacted = false;
     uint64_t begin = 0, count = 0, slice_ordinal = 0;
     bool end_of_range = false;
+    NumericPartitions* numeric = nullptr;
     bool wake_after_lock = false;
     struct WakeGuard {
       QueryState& query;
@@ -722,7 +735,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         wake_after_lock = true;
       }
       if (spillable && !finished_) {
-        if (eof_ && spill_->spilled && spill_->phase == GroupSpill::Phase::Input)
+        // A batch already in flight when partitioning starts still goes into
+        // its local table. Both sources are flushed after all batches settle.
+        if (!spill_->numeric.empty()) numeric = &spill_->numeric[index];
+        if (eof_ && (spill_->spilled || numeric) && spill_->phase == GroupSpill::Phase::Input)
           spill_->phase = GroupSpill::Phase::Flush;
         if (spill_->phase != GroupSpill::Phase::Input) {
           scan_work.read_bytes = 0;
@@ -1075,7 +1091,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (!groups_.empty()) {
         // A context that took this batch before the partitions were made
         // still adds it to its own groups, which it has not handed over.
-        if (radix_active_.load(std::memory_order_acquire) && radix_->WorkerLocalFlushed(index)) {
+        if (numeric) {
+          ProfileScope build(output_->op, "GroupBy.Partition", ProfilePhase::Build);
+          numeric->Append(columns, begin, count, selection);
+        } else if (radix_active_.load(std::memory_order_acquire) && radix_->WorkerLocalFlushed(index)) {
           ProfileScope build(output_->op, "GroupBy.RadixBuild", ProfilePhase::Build);
           auto& radix = *radix_;
           const size_t rows = selection ? selection->size() : count;
@@ -1177,7 +1196,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 #endif
       if (spillable) {
         bool pressure = false;
-        if (has_distinct_ && DistinctMemoryPressure()) {
+        if (!spill_->numeric.empty()) {
+          // Keep room to encode the initial tables and build replay tables.
+          const auto& state = *budget_->state();
+          pressure = state.used.load(std::memory_order_relaxed) >= state.limit / 3;
+        } else if (has_distinct_ && DistinctMemoryPressure()) {
           pressure = true;
         } else if (radix_) {
           pressure = spill_->deferred_bitmaps[index] || RadixMemoryPressure();
@@ -1205,13 +1228,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       // A context in its first batch has not said yet which form it holds, so
       // it can expand that one batch.
       if (!groups_.empty() && !radix_ &&
-          (!spillable || (!spill_->spilled && spill_->phase == GroupSpill::Phase::Input &&
+          (!spillable || (!spill_->spilled && spill_->numeric.empty() && spill_->phase == GroupSpill::Phase::Input &&
                           std::ranges::none_of(spill_->deferred_bitmaps, [](const auto& b) { return b != nullptr; }))) &&
           // The partitions group rows by the stored plan, which shows a distinct aggregate
           // as its plain reduction, so a plan with distinct aggregates keeps its contexts.
           !has_distinct_ &&
           RadixGroupState::Eligible(*plan_, groups_.size(), prefix_ != nullptr, sum_filter_.has_value()) &&
           groups_[index].state) {
+        groups_[index].input_rows += selection ? selection->size() : count;
         const auto batches = ++groups_[index].batches;
         const auto& g = *groups_[index].state;
         size_t threshold = (budget_->state()->limit / groups_.size() < (64ULL << 20))
@@ -1228,7 +1252,16 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
             std::lock_guard bguard(bstate.ledger->mutex);
             headroom = bstate.limit > bstate.used ? bstate.limit - bstate.used : 0;
           }
-          if (const auto cfg = RadixGroupState::ChooseConfig(*plan_, groups_.size(), headroom)) {
+          // If almost every row starts a group, the initial table buys
+          // little reduction before a spill. Partition single contributions
+          // directly. Tight budgets retain the bounded radix queues.
+          const auto seen = groups_[index].input_rows;
+          if (spillable && spill_->parallel_flush && headroom / groups_.size() >= (128ULL << 20) &&
+              g.size() >= seen - seen / 16 && NumericPartitions::Supports(*plan_)) {
+            spill_->numeric.reserve(groups_.size());
+            for (size_t i = 0; i < groups_.size(); ++i)
+              spill_->numeric.emplace_back(resource_.get(), budget_, *plan_, spill_->partitions.size());
+          } else if (const auto cfg = RadixGroupState::ChooseConfig(*plan_, groups_.size(), headroom)) {
             std::pmr::memory_resource* table_mem = spillable
                 ? static_cast<std::pmr::memory_resource*>(&spill_->memory)
                 : static_cast<std::pmr::memory_resource*>(resource_.get());
@@ -2506,8 +2539,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   }
 
   InvokeResult FlushContext(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
-    ProfileScope phase(output_->op, "GroupBy.Spill");
     auto& spill = *spill_;
+    ProfileScope phase(output_->op, spill.spilled ? "GroupBy.Spill" : "GroupBy.Partition");
     auto& position = spill.flush_offsets[index];
     if (position == SIZE_MAX) return InvokeResult::Waiting;
     auto& group = groups_[index];
@@ -2518,8 +2551,29 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       const size_t bytes = ParallelFlushFrameBytes();
       lock.unlock();
       auto batch = state.EncodePartials(budget_, spill.frame_schema, position, std::max<size_t>(16384, bytes / 32), bytes);
-      spill.Write(query, budget_, spill.partitions, batch, 0, resource_.get(), index);
+      if (!spill.numeric.empty() && !spill.spilled) spill.numeric[index].Append(batch);
+      else spill.Write(query, budget_, spill.partitions, batch, 0, resource_.get(), index);
       return InvokeResult::Ready;
+    }
+    if (!spill.numeric.empty()) {
+      lock.unlock();
+      auto& numeric = spill.numeric[index];
+      numeric.Finish();
+      if (spill.spilled) {
+        // Under pressure, drain one frame per partition per I/O task.
+        std::pmr::vector<std::pair<size_t, Batch>> parts(resource_.get());
+        for (size_t p = 0; p < numeric.partitions.size(); ++p) {
+          auto& frames = numeric.partitions[p].frames;
+          if (frames.empty()) continue;
+          parts.emplace_back(p, frames.back());
+          frames.pop_back();
+        }
+        if (!parts.empty()) {
+          spill.WriteParts(query, budget_, spill.partitions, index, std::move(parts));
+          return InvokeResult::Ready;
+        }
+      }
+      lock.lock();
     }
     if (bitmap) {
       bitmap.reset();
@@ -2532,6 +2586,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (++spill.flushed_sources == groups_.size()) {
       std::ranges::fill(spill.flush_offsets, 0);
       spill.flushed_sources = 0;
+      if (spill.spilled) spill.numeric.clear();
       spill.phase = eof_ ? GroupSpill::Phase::Read : GroupSpill::Phase::Input;
       if (eof_) spill.Push(spill.partitions, 1);
       query.Wake();
@@ -2539,21 +2594,24 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return InvokeResult::Ready;
   }
 
-  // Reduce disjoint disk partitions on independent contexts. Size the window
-  // from the actual files, remaining query budget and adaptive RAM-to-disk
-  // expansion estimate. Allocation and pressure checks still apply per frame.
+  // Size a window of disjoint partitions from the remaining query budget.
+  // Buffered integer rows have a known upper bound per group. For files
+  // estimate the expansion from their byte sizes and adapt after a retry.
   size_t ReplayWidth() const {
     const auto& spill = *spill_;
-    if (spill.max_replay_width <= 1 || groups_.size() < 2 || spill.runs.size() < 2) return 0;
+    if (spill.max_replay_width <= 1 || groups_.size() < 2) return 0;
     const auto& state = *budget_->state();
     std::lock_guard guard(state.ledger->mutex);
     const auto ram_budget = ((state.limit - state.used) / 3) * 2;
-    auto available = ram_budget / spill.replay_expansion;
+    auto available = ram_budget;
     const auto limit = std::min(groups_.size(), spill.max_replay_width);
     size_t width = 0;
     for (auto run = spill.runs.rbegin(); run != spill.runs.rend() && width < limit; ++run) {
-      if (run->level != 1 || run->file->size() > available) break;
-      available -= run->file->size();
+      if (run->level != 1) break;
+      const auto units = run->buffered ? run->buffered->rows : run->file->size();
+      const auto cost = run->buffered ? GroupRowBytes() : spill.replay_expansion;
+      if (units > available / cost) break;
+      available -= units * cost;
       ++width;
     }
     return width;
@@ -2564,10 +2622,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (index >= spill.replays.size() || spill.replays[index].done) return InvokeResult::Waiting;
     auto& replay = spill.replays[index];
     auto& group = groups_[index];
-    const auto& file = *spill.runs[spill.runs.size() - 1 - index].file;
+    const auto& run = spill.runs[spill.runs.size() - 1 - index];
     const auto& plan = spill.counting_prefixes ? *prefix_ : *plan_;
     if (!spill.replay_limited && !replay.limited) {
-      if (!replay.read_pending) {
+      if (!run.buffered && !replay.read_pending) {
+        const auto& file = *run.file;
         replay.read_pending = true;
         const size_t read_byte_target = std::clamp<size_t>(
             budget_->state()->limit / (spill.replays.size() * 32), 64 << 10, 4 << 20);
@@ -2596,22 +2655,33 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         });
         return InvokeResult::Ready;
       }
-      if (!replay.frames.empty()) {
+      if (run.buffered || !replay.frames.empty()) {
         lock.unlock();
         try {
           ProfileScope merge(output_->op, "GroupBy.Merge", ProfilePhase::Probe);
           if (!group.state) {
             group.Init(&spill.memory, plan);
-            // Leave half the file's ReplayWidth allowance for frames and
-            // other allocations. Repeated partials may need far fewer groups.
-            group.state->ReserveReplay(file.rows(), file.size() * spill.replay_expansion / 2);
+            // The buffered frames are already charged. A disk read still
+            // needs half its allowance for frames and other allocations.
+            if (run.buffered)
+              group.state->ReserveReplay(run.buffered->rows, run.buffered->rows * GroupRowBytes());
+            else
+              group.state->ReserveReplay(run.file->rows(), run.file->size() * spill.replay_expansion / 2);
           }
-          for (const auto& frame : replay.frames) {
+          // Keep buffered sources intact until the whole window succeeds.
+          const auto frames = run.buffered ? std::span(run.buffered->frames).subspan(replay.next_frame)
+                                           : std::span(replay.frames);
+          for (const auto& frame : frames) {
             group.state->MergePartials(frame);
             merge.rows += frame.num_rows();
             replay.limited = GroupMemoryPressure(*group.state, false, true);
             if (replay.limited) break;
+            if (run.buffered) {
+              ++replay.next_frame;
+              if (merge.rows >= 32768) break;
+            }
           }
+          if (run.buffered) replay.eof = replay.next_frame == run.buffered->frames.size();
         } catch (const EngineError& error) {
           if (error.code() != ErrorCode::ResourceLimit) throw;
           replay.limited = true;
@@ -2868,6 +2938,21 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 
     auto& group = groups_[spill.replays.empty() ? 0 : spill.publish_replay];
     if (spill.phase == Phase::Read) {
+      if (!spill.numeric.empty()) {
+        // Join one partition's frame lists across contexts without copying
+        // the payloads. The coordinator runs outside the pipeline lock.
+        auto run = std::allocate_shared<GroupSpill::BufferedRun>(
+            ResourceAllocator<GroupSpill::BufferedRun>(resource_), resource_.get());
+        for (auto& source : spill.numeric) {
+          auto& frames = source.partitions.back().frames;
+          for (const auto& frame : frames) run->rows += frame.num_rows();
+          run->frames.insert(run->frames.end(), frames.begin(), frames.end());
+          source.partitions.pop_back();
+        }
+        if (run->rows) spill.runs.push_back({{}, 1, std::move(run)});
+        if (spill.numeric.front().partitions.empty()) spill.numeric.clear();
+        return InvokeResult::Ready;
+      }
       if (spill.runs.empty() && prefix_ && !spill.counting_prefixes) {
         spill.counting_prefixes = true;
         spill.Push(spill.prefixes, 1);
@@ -2897,11 +2982,28 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (!ordered_.empty() || output_->batch) return output_->BlockProducer();
       }
       if (!group.state && !spill.splitting && !spill.one_frame) {
-        const auto width = ReplayWidth();
-        if (width > 1) {
+        auto& run = spill.runs.back();
+        const auto width = run.file && run.buffered ? 0 : ReplayWidth();
+        if (width > 1 || (width == 1 && run.buffered)) {
           spill.replays.reserve(width);
           for (size_t i = 0; i < width; ++i) spill.replays.emplace_back(resource_.get());
           spill.phase = Phase::ParallelRead;
+          return InvokeResult::Ready;
+        }
+        if (run.buffered) {
+          // Even a single partition may be too large (e.g. skew). Give it
+          // to the ordinary disk replay, which can repartition recursively.
+          query.StartIO(0, [&run, budget = budget_] {
+            if (!run.file) run.file.emplace(budget->state()->ledger);
+            auto& frames = run.buffered->frames;
+            size_t rows = 0;
+            while (!frames.empty() && rows < 32768) {
+              SpillWriter::Write(*run.file, frames.back(), budget);
+              rows += frames.back().num_rows();
+              frames.pop_back();
+            }
+            if (frames.empty()) run.buffered.reset();
+          });
           return InvokeResult::Ready;
         }
       }

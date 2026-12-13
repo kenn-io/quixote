@@ -72,6 +72,34 @@ struct GroupScratch {
   std::pmr::vector<uint32_t> ids;
 };
 
+// A context can defer grouping high-cardinality integer rows until replay.
+// Its partitions hold ordinary spill frames, so the groups already accumulated
+// and the rows that follow them share the same merge and disk fallback.
+class NumericPartitions {
+ public:
+  static bool Supports(const BoundPlan&);
+  NumericPartitions(std::pmr::memory_resource*, std::shared_ptr<QueryBudget>, const BoundPlan&, size_t count);
+  void Append(std::span<const Column>, uint64_t begin, uint64_t count, Selection);
+  void Append(const Batch& partials);
+  void Finish();
+
+  struct Partition {
+    explicit Partition(std::pmr::memory_resource* resource) : frames(resource) {}
+    std::pmr::vector<Batch> frames;
+    MutableBuffer storage;
+    size_t bytes = 0, rows = 0;
+  };
+  std::pmr::vector<Partition> partitions;
+
+ private:
+  void Add(std::string_view key, std::span<const std::byte> record);
+  void Seal(Partition&);
+  static constexpr size_t max_keys = 2, max_values = 4, max_rows = 8192;
+  const std::shared_ptr<QueryBudget> budget_;
+  const BoundPlan& plan_;
+  const size_t capacity_;
+};
+
 // Dense payloads are independent of SwissTable slot order.
 // Only the owning execution context mutates this state until final merging.
 struct Vector;
@@ -364,6 +392,7 @@ struct GroupContext {
   // under the pipeline's lock; the state itself belongs to its context.
   uint32_t settled = 0;
   uint32_t batches = 0;
+  uint64_t input_rows = 0;
   // Whether the state held its groups as a bitmap after this context's last
   // batch: one bit and a small count for each, where the ordinary form has a
   // full entry. Read by other contexts under the pipeline's lock, like `settled`.
@@ -377,6 +406,7 @@ struct GroupContext {
     state.reset();
     key_storage.reset();
     batches = 0;
+    input_rows = 0;
     bitmap = false;
   }
 };
