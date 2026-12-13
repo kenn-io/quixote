@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: MIT
+import os
+import struct
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import quixote as qe
+from runtime_factory import make_runtime
+
+pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
+                                reason="requires the optional Parquet component")
+
+
+@pytest.mark.parametrize("version", ["1.0", "2.0"])
+@pytest.mark.parametrize("dtype,low,high", [
+    (pa.int8(), -128, 127), (pa.uint8(), 0, 255),
+    (pa.int16(), -32768, 32767), (pa.uint16(), 0, 65535),
+])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_narrow_pages_and_selected_rows(tmp_path, version, dtype, low, high, fallback):
+    path = tmp_path / "numbers.parquet"
+    # Two rows per page. The second page has one survivor, the third none.
+    # A small dictionary forces a switch to PLAIN after the first page.
+    table = pa.table({"keep": [1, 1, 1, 0, 0, 0, 1, 1],
+                      "n": pa.array([low, high, None, high, 2, 1, high, None], dtype)})
+    pq.write_table(table, path, data_page_version=version, compression="zstd",
+                   write_statistics=False, use_dictionary=["n"], max_rows_per_page=2,
+                   dictionary_pagesize_limit=1 if fallback else 1024, write_batch_size=2)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(path)
+        assert pa.table(scan.select("n").collect()).equals(table.select(["n"]))
+        for threshold, rows in [(2, []), (1, [0, 1, 2, 6, 7]), (0, list(range(8)))]:
+            result = scan.filter(qe.col("keep") >= threshold).select("n").collect(profile=True)
+            assert pa.table(result).equals(table.select(["n"]).take(pa.array(rows, pa.int32())))
+            if threshold == 1:
+                op = next(op for op in result.profile.operators if op["name"] == "ParquetScan")
+                assert op["pages_pruned"] == 1
+        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+
+
+@pytest.mark.parametrize("damage", ["corrupt", "truncated", "id"])
+def test_narrow_dictionary_rejects_bad_input(tmp_path, damage):
+    path = tmp_path / "broken.parquet"
+    pq.write_table(pa.table({"n": pa.array([1, 2, 3, 1], pa.int16())}), path,
+                   compression="NONE" if damage == "id" else "zstd", write_statistics=False)
+    chunk = pq.read_metadata(path).row_group(0).column(0)
+    data = bytearray(path.read_bytes())
+    if damage == "id":
+        end = chunk.dictionary_page_offset + chunk.total_compressed_size
+        data[end - 2] |= 3  # Two bits per ID, only entries 0 through 2 exist.
+        error = "dictionary index out of bounds"
+    else:
+        frame = data.index(b"\x28\xb5\x2f\xfd", chunk.dictionary_page_offset, chunk.data_page_offset)
+        if damage == "truncated":
+            # The single-segment frame has a one-byte size and one final
+            # block. Clear its last-block bit to promise a missing block.
+            assert data[frame + 4:frame + 6] == b"\x20\x0c"
+            data[frame + 6] &= 0xfe
+            error = "truncated Zstd page"
+        else:
+            data[frame] = 0
+            error = "Unknown frame descriptor"
+    path.write_bytes(data)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        with pytest.raises(ValueError, match=error):
+            session.scan_parquet(path).collect()
+        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+
+
+@pytest.mark.parametrize("dtype,bad", [
+    (pa.int8(), -129), (pa.uint8(), -1), (pa.int16(), 32768), (pa.uint16(), 65536),
+])
+def test_narrow_dictionary_checks_only_referenced_values(tmp_path, dtype, bad):
+    path = tmp_path / "range.parquet"
+    # Read the first page in full and only the first row of the second
+    # page. Both use the same dictionary, whose last entry is invalid.
+    pq.write_table(pa.table({"keep": [1, 1, 1, 0], "n": pa.array([1, 1, 1, 2], dtype)}), path,
+                   compression="NONE", write_statistics=False, use_dictionary=["n"],
+                   max_rows_per_page=2, write_batch_size=2)
+    chunk = pq.read_metadata(path).row_group(0).column(1)
+    data = bytearray(path.read_bytes())
+    # Dictionary entries are physical INT32 values, even for a byte column.
+    struct.pack_into("<i", data, chunk.data_page_offset - 4, bad)
+    path.write_bytes(data)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(path)
+        with pytest.raises(ValueError, match="exceeds annotated width"):
+            scan.select("n").collect()
+        keep = scan.filter(qe.col("keep") == 1).select("n")
+        assert pa.table(keep.collect())["n"].to_pylist() == [1, 1, 1]
+        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0

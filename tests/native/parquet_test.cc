@@ -1334,14 +1334,18 @@ void CompressedPageYieldsToShortQuery() {
   bool ran_before_output = false;
   auto short_query = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
     ran_before_output = source->ready_rows == 0;
+    // This query owns the only worker. Cancel while the page decoder is
+    // suspended, before it can resume and finish the scan.
+    long_query->Cancel();
     return InvokeResult::Finished;
   }, 64 << 10);
   file->release.count_down();
   short_query->Wait();
-  long_query->Cancel();
-  try { long_query->Wait(); } catch (const EngineError& error) { CHECK(error.code() == ErrorCode::Cancelled); }
+  bool cancelled = false;
+  try { long_query->Wait(); }
+  catch (const EngineError& error) { cancelled = error.code() == ErrorCode::Cancelled; }
+  CHECK(cancelled && ran_before_output);
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
-  CHECK(ran_before_output);
 }
 
 void SuspendedDecoderOwnership() {

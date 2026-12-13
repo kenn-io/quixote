@@ -17,6 +17,7 @@
 #define ZSTD_STATIC_LINKING_ONLY
 #include <zstd.h>
 #include <cstring>
+#include <utility>
 #include "quixote/error.h"
 
 namespace quixote::detail::parquet_scan {
@@ -558,7 +559,24 @@ void ColumnReader::FinishPage(Page page) {
 
 template <class Word>
 void ColumnReader::ReadValues(Word* out, int count) {
-  if (delta_active_) {
+  if constexpr (sizeof(Word) < 4) {
+    // Gather straight into the narrow output. An unused dictionary entry
+    // may exceed the annotated width, so check each referenced INT32.
+    const auto* dictionary = dictionary_.data();
+    std::array<uint32_t, 1024> indices;
+    while (count) {
+      const auto n = std::min<int>(count, indices.size());
+      ReadIndices(std::span(indices).first(n));
+      for (int i = 0; i < n; ++i) {
+        int32_t value;
+        std::memcpy(&value, dictionary + size_t(indices[i]) * 4, 4);
+        if (!std::in_range<Word>(value)) Invalid("Parquet integer exceeds annotated width");
+        out[i] = static_cast<Word>(value);
+      }
+      out += n;
+      count -= n;
+    }
+  } else if (delta_active_) {
     if constexpr (sizeof(Word) <= 8) delta_.Read({out, std::size_t(count)});
     else Invalid("Parquet delta encoding requires integer storage");
   } else if (plain_) {
@@ -682,9 +700,19 @@ Column ColumnReader::Read(uint32_t count, std::pmr::vector<int16_t>& levels, Rea
   if (type_.has_byte_offsets()) return ReadStrings(count, levels);
   switch (StorageWidth()) {
     case 4: {
-      auto result = ReadTyped<int32_t>(count, levels, buffers);
-      if (type_.integer_bits() && type_.integer_bits() < 32) return PackNarrow(std::move(result), count);
-      return result;
+      if (!type_.integer_bits() || type_.integer_bits() >= 32)
+        return ReadTyped<int32_t>(count, levels, buffers);
+      if (dictionary_indices_ && encoding_.bytes == 4 && !encoding_.big_endian &&
+          std::endian::native == std::endian::little) {
+        switch (type_.id()) {
+          case TypeId::Int8: return ReadTyped<int8_t>(count, levels, buffers);
+          case TypeId::UInt8: return ReadTyped<uint8_t>(count, levels, buffers);
+          case TypeId::Int16: return ReadTyped<int16_t>(count, levels, buffers);
+          case TypeId::UInt16: return ReadTyped<uint16_t>(count, levels, buffers);
+          default: break;
+        }
+      }
+      return PackNarrow(ReadTyped<int32_t>(count, levels, buffers), count);
     }
     case 8: return ReadTyped<int64_t>(count, levels, buffers);
     default: return ReadTyped<Int128>(count, levels, buffers);
@@ -696,14 +724,16 @@ Column ColumnReader::PackNarrow(Column physical, size_t rows) const {
   const int minimum = type_.is_unsigned_integer() ? 0 : -(1 << (bits - 1));
   const int maximum = minimum + (1 << bits) - 1;
   auto values = MutableBuffer::Allocate(budget_, rows * (bits / 8));
+  const auto* input = physical.values.data();
+  auto* out = values.data();
   for (size_t i = 0; i < rows; ++i) {
     int32_t v;
-    std::memcpy(&v, physical.values.data() + 4 * i, 4);
+    std::memcpy(&v, input + 4 * i, 4);
     if (v < minimum || v > maximum) Invalid("Parquet integer exceeds annotated width");
-    if (bits == 8) values.data()[i] = std::byte(static_cast<uint8_t>(v));
+    if (bits == 8) out[i] = std::byte(static_cast<uint8_t>(v));
     else {
       const auto narrow = static_cast<uint16_t>(v);
-      std::memcpy(values.data() + 2 * i, &narrow, 2);
+      std::memcpy(out + 2 * i, &narrow, 2);
     }
   }
   return {std::move(values).Freeze(), std::move(physical.validity)};
