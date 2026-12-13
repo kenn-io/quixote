@@ -320,9 +320,6 @@ class State final : public ScanState {
   std::optional<RuntimeFilter> integer_membership_;
   size_t membership_column_ = 0;
   std::pmr::vector<std::span<const StringPredicate>> column_terms_;
-  bool EncodedFilter(const Context& ctx, size_t c) const {
-    return ctx.columns[c].reader.CanFilterStrings(column_terms_[c]);
-  }
   std::pmr::vector<Context> contexts_;
   SelectedRows* saving_ = nullptr;
   const SelectedRows* replay_ = nullptr;
@@ -1152,6 +1149,11 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
           ColumnReader(budget_, context.decoder, layout.schema.fields[c].type,
               layout.schema.fields[c].nullable,
               group.rows, column.codec, layout.encodings[c], cache, cache && plan_.save_pages)});
+      const auto slot = context.columns.size() - 1;
+      if (work.filter_plan && slot < column_terms_.size() && !column_terms_[slot].empty()) {
+        const bool projected = std::ranges::find(output_columns_, slot) != output_columns_.end();
+        context.columns.back().reader.SetStringFilter(column_terms_[slot], projected);
+      }
     }
     context.active = true;
     if (plan_.positions && !context.dense_positions && !nested_selected_ && !group.indexes.empty() &&
@@ -1347,7 +1349,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     std::optional<SelectedPrefix> prefix;
     context.encoded_filter = late_search_ || (deferred &&
         std::ranges::any_of(string_filters_, [&](const auto& p) {
-          return EncodedFilter(context, p.column);
+          return context.columns[p.column].reader.CanFilterStrings();
         }));
     if (context.encoded_filter) {
       context.mask.assign((count + 63) / 64, UINT64_MAX);
@@ -1355,9 +1357,9 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     }
     for (size_t i = 0; i < filters.size(); ++i) {
       auto& reader = filters[i].reader;
-      if (context.encoded_filter && EncodedFilter(context, i)) {
+      if (context.encoded_filter && reader.CanFilterStrings()) {
         ProfileScope filter(work.filter_profile);
-        context.filters.push_back(reader.FilterStrings(count, column_terms_[i], context.levels, context.mask));
+        context.filters.push_back(reader.FilterStrings(count, context.levels, context.mask));
       } else context.filters.push_back(reader.Read(count, context.levels));
     }
     if (context.encoded_filter || !work.runtime_filters.empty() ||
@@ -1466,14 +1468,14 @@ void State::FilterSearch(Context& context, uint32_t count) {
   context.filters.resize(eager_columns_);
   auto& values = context.filters[c];
   values = {};
-  const bool encoded = EncodedFilter(context, c);
+  const bool encoded = reader.CanFilterStrings();
   if (encoded) {
     context.mask.assign((count + 63) / 64, 0);
     for (auto index : selected) {
       const auto row = index - context.filter_offset;
       context.mask[row / 64] |= uint64_t{1} << (row % 64);
     }
-    values = reader.FilterStrings(count, column_terms_[c], context.levels, context.mask);
+    values = reader.FilterStrings(count, context.levels, context.mask);
   } else {
     values = reader.Read(count, context.levels);
   }
@@ -1500,7 +1502,7 @@ SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork&
   const std::span<const StringPredicate> strings = context.encoded_filter
       ? std::span(string_filters_).first(string_filters_.size() - late_search_) : std::span<StringPredicate>{};
   for (const auto& p : strings) {
-    if (EncodedFilter(context, p.column)) continue;
+    if (context.columns[p.column].reader.CanFilterStrings()) continue;
     const auto& values = context.filters[p.column];
     for (size_t i = 0; i < context.mask.size(); ++i) {
       auto word = context.mask[i];
@@ -1818,7 +1820,7 @@ ScanOutput State::Hydrate(std::size_t index, uint32_t rows,
   }
   if (context.encoded_filter) compact = true;
   for (auto c : output_columns_) {
-    if (context.encoded_filter && c < eager_columns_ && EncodedFilter(context, c)) {
+    if (context.encoded_filter && c < eager_columns_ && context.columns[c].reader.CanFilterStrings()) {
       output.push_back(context.columns[c].reader.GatherStrings(context.filters[c], selection));
     } else if (c < eager_columns_) {
       output.push_back(!compact || selection.size() == rows ? context.filters[c] :

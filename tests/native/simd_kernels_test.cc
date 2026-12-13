@@ -59,6 +59,17 @@ void CheckUtf8Length() {
 void CheckLiteralSearch() {
   GuardPage page;
   const auto search = NativeLiteralSearch();
+  // A PLAIN search can encounter zero bytes in lengths and in the literal.
+  // Compare the dispatched search with scalar find right up to the page end.
+  const std::string_view binary("x\0\xc3\xa9", 4);
+  for (size_t prefix = 0; prefix <= 65; ++prefix) {
+    auto* begin = reinterpret_cast<char*>(page.end) - prefix - binary.size();
+    std::memset(begin, 'x', prefix);
+    std::memcpy(begin + prefix, binary.data(), binary.size());
+    const std::string_view text(begin, prefix + binary.size());
+    CHECK(search(text, binary) == text.find(binary));
+    CHECK(search(text, binary.substr(1)) == text.find(binary.substr(1)));
+  }
   for (size_t length = 0; length <= 98; ++length) {
     auto* begin = reinterpret_cast<char*>(page.end) - length;
     std::string_view text(begin, length);

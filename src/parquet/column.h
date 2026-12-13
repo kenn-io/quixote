@@ -76,9 +76,14 @@ class ColumnReader {
   Column Read(uint32_t count, std::pmr::vector<int16_t>& levels, ReadBuffers buffers = {});
   Column ReadSelected(uint32_t count, std::span<const uint32_t> selection,
                       std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
-  bool CanFilterStrings(std::span<const StringPredicate>) const;
-  Column FilterStrings(uint32_t rows, std::span<const StringPredicate>, std::pmr::vector<int16_t>& levels,
-                       std::span<uint64_t> matches);
+  // Set before Prepare. The terms belong to the scan and apply to this
+  // column for the whole row group, including dictionary-to-PLAIN changes.
+  void SetStringFilter(std::span<const StringPredicate> predicates, bool projected) {
+    string_filters_ = predicates;
+    project_strings_ = projected;
+  }
+  bool CanFilterStrings() const { return !string_filters_.empty() && (dictionary_indices_ || plain_strings_); }
+  Column FilterStrings(uint32_t rows, std::pmr::vector<int16_t>& levels, std::span<uint64_t> matches);
   Column GatherStrings(const Column& ids, std::span<const uint32_t> selected);
   void SkipFilterRows(uint32_t rows, std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
   void Skip(uint32_t rows, std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
@@ -109,6 +114,9 @@ class ColumnReader {
   Column ReadStrings(uint32_t count, std::pmr::vector<int16_t>& levels,
                      std::optional<std::span<const uint32_t>> selection = {});
   Column DecodeStringPage(std::span<const uint8_t> data, uint32_t rows, int encoding);
+  void FilterDictionary(std::span<const uint8_t> entries);
+  std::span<const StringPredicate> string_filters_;
+  bool project_strings_ = false;
   Column strings_, string_dictionary_;
   Buffer dictionary_matches_;
   std::optional<std::span<const uint8_t>> plain_strings_;
