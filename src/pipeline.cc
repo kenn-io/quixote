@@ -1196,7 +1196,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 #endif
       if (spillable) {
         bool pressure = false;
-        if (!spill_->numeric.empty()) {
+        const uint64_t flush_override =
+            NumericPartitionHooks().flush_bytes.load(std::memory_order_relaxed);
+        if (flush_override && (!spill_->numeric.empty() || spill_->spilled)) {
+          const auto& state = *budget_->state();
+          pressure = state.used.load(std::memory_order_relaxed) >= flush_override;
+        } else if (!spill_->numeric.empty()) {
           // Keep room to encode the initial tables and build replay tables.
           const auto& state = *budget_->state();
           pressure = state.used.load(std::memory_order_relaxed) >= state.limit / 3;
@@ -1257,13 +1262,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           // directly. Tight budgets retain the bounded radix queues.
           const auto seen = groups_[index].input_rows;
           const uint64_t headroom_override =
-              NumericPartitionHeadroomPerContext().load(std::memory_order_relaxed);
+              NumericPartitionHooks().headroom_per_context.load(std::memory_order_relaxed);
           const uint64_t numeric_headroom = headroom_override ? headroom_override : (128ULL << 20);
           if (spillable && spill_->parallel_flush && headroom / groups_.size() >= numeric_headroom &&
               g.size() >= seen - seen / 16 && NumericPartitions::Supports(*plan_)) {
             spill_->numeric.reserve(groups_.size());
             for (size_t i = 0; i < groups_.size(); ++i)
               spill_->numeric.emplace_back(resource_.get(), budget_, *plan_, spill_->partitions.size());
+            NumericPartitionHooks().numeric_activations.fetch_add(1, std::memory_order_relaxed);
           } else if (const auto cfg = RadixGroupState::ChooseConfig(*plan_, groups_.size(), headroom)) {
             std::pmr::memory_resource* table_mem = spillable
                 ? static_cast<std::pmr::memory_resource*>(&spill_->memory)
@@ -2589,7 +2595,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (++spill.flushed_sources == groups_.size()) {
       std::ranges::fill(spill.flush_offsets, 0);
       spill.flushed_sources = 0;
-      if (spill.spilled) spill.numeric.clear();
+      if (spill.spilled) {
+        if (!eof_) NumericPartitionHooks().input_flushes.fetch_add(1, std::memory_order_relaxed);
+        spill.numeric.clear();
+      }
       spill.phase = eof_ ? GroupSpill::Phase::Read : GroupSpill::Phase::Input;
       if (eof_) spill.Push(spill.partitions, 1);
       query.Wake();
@@ -2605,7 +2614,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (spill.max_replay_width <= 1 || groups_.size() < 2) return 0;
     const auto& state = *budget_->state();
     std::lock_guard guard(state.ledger->mutex);
-    const auto ram_budget = ((state.limit - state.used) / 3) * 2;
+    auto ram_budget = ((state.limit - state.used) / 3) * 2;
+    if (const uint64_t cap = NumericPartitionHooks().replay_budget_cap.load(std::memory_order_relaxed))
+      ram_budget = std::min(ram_budget, cap);
     auto available = ram_budget;
     const auto limit = std::min(groups_.size(), spill.max_replay_width);
     size_t width = 0;
@@ -2996,6 +3007,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (run.buffered) {
           // Even a single partition may be too large (e.g. skew). Give it
           // to the ordinary disk replay, which can repartition recursively.
+          if (!run.file)
+            NumericPartitionHooks().buffered_disk_fallbacks.fetch_add(1, std::memory_order_relaxed);
           query.StartIO(0, [&run, budget = budget_] {
             if (!run.file) run.file.emplace(budget->state()->ledger);
             auto& frames = run.buffered->frames;

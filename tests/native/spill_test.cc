@@ -95,12 +95,26 @@ std::vector<std::vector<Cell>> SortedRows(const Table& table) {
 struct NumericPartitionTestGuard {
   size_t prev_groups;
   uint64_t prev_headroom;
-  NumericPartitionTestGuard(size_t groups, uint64_t headroom)
+  size_t prev_max_rows;
+  uint64_t prev_flush_bytes;
+  uint64_t prev_replay_cap;
+  NumericPartitionTestGuard(size_t groups, uint64_t headroom, size_t max_rows = 0,
+                            uint64_t flush_bytes = 0, uint64_t replay_cap = 0)
       : prev_groups(PartitionedGroupingActivationGroups().exchange(groups)),
-        prev_headroom(NumericPartitionHeadroomPerContext().exchange(headroom)) {}
+        prev_headroom(NumericPartitionHooks().headroom_per_context.exchange(headroom)),
+        prev_max_rows(NumericPartitionHooks().max_rows.exchange(max_rows)),
+        prev_flush_bytes(NumericPartitionHooks().flush_bytes.exchange(flush_bytes)),
+        prev_replay_cap(NumericPartitionHooks().replay_budget_cap.exchange(replay_cap)) {
+    NumericPartitionHooks().numeric_activations.store(0);
+    NumericPartitionHooks().input_flushes.store(0);
+    NumericPartitionHooks().buffered_disk_fallbacks.store(0);
+  }
   ~NumericPartitionTestGuard() {
     PartitionedGroupingActivationGroups().store(prev_groups);
-    NumericPartitionHeadroomPerContext().store(prev_headroom);
+    NumericPartitionHooks().headroom_per_context.store(prev_headroom);
+    NumericPartitionHooks().max_rows.store(prev_max_rows);
+    NumericPartitionHooks().flush_bytes.store(prev_flush_bytes);
+    NumericPartitionHooks().replay_budget_cap.store(prev_replay_cap);
   }
 };
 
@@ -154,46 +168,46 @@ void CheckNumericPartitionDiskTransitions(const std::filesystem::path& directory
     for (size_t i = 0; i < rows; ++i) fn(i, a[i], b[i], v[i]);
     return FixtureBatch(schema, {std::move(a), std::move(b), std::move(v)});
   };
-  auto run_baseline = [&](const std::vector<Batch>& batches) {
-    auto rt = Runtime::Make({1, 1, 128 << 20});
-    Session session(rt, 128 << 20);
-    return session.FromSource(std::make_shared<VectorSource>(batches))
-        .GroupBy({Col("a"), Col("b")}, {CountRows(), Col("v").Sum().Alias("s")})
+  auto run_baseline = [&](const std::vector<Batch>& batches, bool with_avg) {
+    auto rt = Runtime::Make({1, 1, 32 << 20});
+    Session session(rt, 32 << 20);
+    auto source = session.FromSource(std::make_shared<VectorSource>(batches));
+    if (with_avg) {
+      return source.GroupBy({Col("a"), Col("b")},
+                            {CountRows(), Col("v").Sum().Alias("s"), Col("v").Avg().Alias("m")})
+          .Collect({.max_contexts = 1});
+    }
+    return source.GroupBy({Col("a"), Col("b")}, {CountRows(), Col("v").Sum().Alias("s")})
         .Collect({.max_contexts = 1});
   };
-  auto count_span = [](const Table& table, std::string_view name) {
-    size_t n = 0;
-    if (!table.profile()) return n;
-    for (const auto& span : table.profile()->spans) n += (span.name == name);
-    return n;
-  };
 
-  // Case 1: Activate direct integer partitioning under a 16 MiB budget, force
-  // repeated input flushes to disk even if one context pulls most batches, and
-  // follow unique keys with repeats across every flush boundary.
+  // Case 1: Activate direct integer partitioning with small buffers and flush
+  // threshold, force repeated input flushes to disk, and follow unique keys
+  // with repeats across flush boundaries.
   {
     std::vector<Batch> batches;
-    constexpr size_t kBatchRows = 4096;
-    constexpr size_t kUniqueBatches = 16;
-    for (size_t b = 0; b < 144; ++b) {
+    constexpr size_t kBatchRows = 128;
+    constexpr size_t kUniqueBatches = 4;
+    for (size_t b = 0; b < 16; ++b) {
       batches.push_back(make_batch(kBatchRows, [&](size_t i, Cell& a, Cell& bcol, Cell& v) {
         const int64_t seq = static_cast<int64_t>(b * kBatchRows + i);
         const int64_t key = static_cast<int64_t>((b % kUniqueBatches) * kBatchRows + i);
-        a = (key % 1024 == 0) ? Cell{} : Cell{key};
-        bcol = (key % 2048 == 1) ? Cell{} : Cell{key % 7};
+        a = (key % 64 == 0) ? Cell{} : Cell{key};
+        bcol = (key % 96 == 1) ? Cell{} : Cell{key % 7};
         v = (seq % 13 == 0) ? Cell{} : Cell{(seq % 29) - 14};
       }));
     }
-    const auto expected = SortedRows(run_baseline(batches));
-    auto rt = Runtime::Make({2, 2, 32 << 20, directory, 128 << 20});
-    Session session(rt, 16 << 20);
+    const auto expected = SortedRows(run_baseline(batches, false));
+    auto rt = Runtime::Make({2, 2, 16 << 20, directory, 32 << 20});
+    Session session(rt, 8 << 20);
     const auto actual = [&] {
-      NumericPartitionTestGuard guard(1, 1);
+      NumericPartitionTestGuard guard(1, 1, 16, 16 << 10, 0);
       return session.FromSource(std::make_shared<VectorSource>(batches))
           .GroupBy({Col("a"), Col("b")}, {CountRows(), Col("v").Sum().Alias("s")})
-          .Collect({.max_contexts = 2, .profile = true});
+          .Collect({.max_contexts = 2});
     }();
-    CHECK(count_span(actual, "GroupBy.Spill") >= 2);
+    CHECK(NumericPartitionHooks().numeric_activations.load() == 1);
+    CHECK(NumericPartitionHooks().input_flushes.load() >= 2);
     CHECK(rt->stats().total_spilled_bytes > 0);
     CHECK(SortedRows(actual) == expected);
     CHECK(rt->stats().spilled_bytes == 0 && rt->stats().working_live_bytes == 0 &&
@@ -202,50 +216,38 @@ void CheckNumericPartitionDiskTransitions(const std::filesystem::path& directory
   }
 
   // Case 2: Keep input inside memory with direct integer partitioning, then
-  // skew one partition so buffered replay falls back to disk at EOF.
+  // cap replay budget so buffered partitions fall back to disk at EOF.
   {
     std::vector<Batch> batches;
     for (size_t b = 0; b < 2; ++b) {
-      batches.push_back(make_batch(3, [&](size_t i, Cell& a, Cell& bcol, Cell& v) {
-        const int64_t key = static_cast<int64_t>(b * 3 + i);
-        a = key;
+      batches.push_back(make_batch(32, [&](size_t i, Cell& a, Cell& bcol, Cell& v) {
+        const int64_t key = static_cast<int64_t>(b * 32 + i);
+        a = (key % 16 == 0) ? Cell{} : Cell{key};
         bcol = key & 3;
         v = key - 50;
       }));
     }
-    for (size_t b = 0; b < 36; ++b) {
-      batches.push_back(make_batch(4096, [&](size_t i, Cell& a, Cell& bcol, Cell& v) {
-        if (i < 6) {
-          const int64_t key = static_cast<int64_t>(i);
-          a = key;
-          bcol = key & 3;
-        } else {
-          a = 0;
-          bcol = 0;
-        }
+    for (size_t b = 0; b < 8; ++b) {
+      batches.push_back(make_batch(64, [&](size_t i, Cell& a, Cell& bcol, Cell& v) {
+        const int64_t key = static_cast<int64_t>(i < 32 ? i : 0);
+        a = (key % 16 == 0) ? Cell{} : Cell{key};
+        bcol = key & 3;
         v = ((b + i) % 11 == 0) ? Cell{} : Cell{static_cast<int64_t>((i % 17) - 8)};
       }));
     }
-    auto run_avg_baseline = [&] {
-      auto rt = Runtime::Make({1, 1, 128 << 20});
-      Session session(rt, 128 << 20);
-      return session.FromSource(std::make_shared<VectorSource>(batches))
-          .GroupBy({Col("a"), Col("b")},
-                   {CountRows(), Col("v").Sum().Alias("s"), Col("v").Avg().Alias("m")})
-          .Collect({.max_contexts = 1});
-    };
-    const auto expected = SortedRows(run_avg_baseline());
-    auto rt = Runtime::Make({2, 2, 32 << 20, directory, 64 << 20});
-    Session session(rt, 24 << 20);
+    const auto expected = SortedRows(run_baseline(batches, true));
+    auto rt = Runtime::Make({2, 2, 16 << 20, directory, 32 << 20});
+    Session session(rt, 8 << 20);
     const auto actual = [&] {
-      NumericPartitionTestGuard guard(1, 1);
+      NumericPartitionTestGuard guard(1, 1, 16, 0, 512);
       return session.FromSource(std::make_shared<VectorSource>(batches))
           .GroupBy({Col("a"), Col("b")},
                    {CountRows(), Col("v").Sum().Alias("s"), Col("v").Avg().Alias("m")})
-          .Collect({.max_contexts = 2, .profile = true});
+          .Collect({.max_contexts = 2});
     }();
-    CHECK(count_span(actual, "GroupBy.Partition") >= 1);
-    CHECK(count_span(actual, "GroupBy.Spill") >= 1);
+    CHECK(NumericPartitionHooks().numeric_activations.load() == 1);
+    CHECK(NumericPartitionHooks().input_flushes.load() == 0);
+    CHECK(NumericPartitionHooks().buffered_disk_fallbacks.load() >= 1);
     CHECK(rt->stats().total_spilled_bytes > 0);
     CHECK(SortedRows(actual) == expected);
     CHECK(rt->stats().spilled_bytes == 0 && rt->stats().working_live_bytes == 0 &&

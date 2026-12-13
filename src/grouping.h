@@ -95,15 +95,26 @@ class NumericPartitions {
  private:
   void Add(std::string_view key, std::span<const std::byte> record);
   void Seal(Partition&);
-  static constexpr size_t max_keys = 2, max_values = 4, max_rows = 8192;
+  static constexpr size_t max_keys = 2, max_values = 4, default_max_rows = 8192;
   const std::shared_ptr<QueryBudget> budget_;
   const BoundPlan& plan_;
+  const size_t max_rows_;
   const size_t capacity_;
 };
 
-// Optional test override for the per-context headroom required to start
-// direct integer partitioning. Zero keeps the default 128 MiB threshold.
-std::atomic<uint64_t>& NumericPartitionHeadroomPerContext();
+// Optional test overrides and counters for exercising direct integer
+// partitioning and disk transitions deterministically on small fixtures.
+// All overrides default to zero (production thresholds).
+struct NumericPartitionTestHooks {
+  std::atomic<uint64_t> headroom_per_context{0};
+  std::atomic<size_t> max_rows{0};
+  std::atomic<uint64_t> flush_bytes{0};
+  std::atomic<uint64_t> replay_budget_cap{0};
+  std::atomic<size_t> numeric_activations{0};
+  std::atomic<size_t> input_flushes{0};
+  std::atomic<size_t> buffered_disk_fallbacks{0};
+};
+NumericPartitionTestHooks& NumericPartitionHooks();
 
 // Dense payloads are independent of SwissTable slot order.
 // Only the owning execution context mutates this state until final merging.

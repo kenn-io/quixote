@@ -1635,9 +1635,9 @@ void MergeShortPartial(GroupState& group, size_t id, std::string_view record) {
 }
 }  // namespace
 
-std::atomic<uint64_t>& NumericPartitionHeadroomPerContext() {
-  static std::atomic<uint64_t> bytes{0};
-  return bytes;
+NumericPartitionTestHooks& NumericPartitionHooks() {
+  static NumericPartitionTestHooks hooks;
+  return hooks;
 }
 
 bool NumericPartitions::Supports(const BoundPlan& plan) {
@@ -1652,7 +1652,11 @@ bool NumericPartitions::Supports(const BoundPlan& plan) {
 NumericPartitions::NumericPartitions(std::pmr::memory_resource* resource, std::shared_ptr<QueryBudget> budget,
                                      const BoundPlan& plan, size_t count)
     : partitions(resource), budget_(std::move(budget)), plan_(plan),
-      capacity_(max_rows * (4 + 9 * plan.keys.size() + SingleRowBytes(plan))) {
+      max_rows_([] {
+        const size_t override_rows = NumericPartitionHooks().max_rows.load(std::memory_order_relaxed);
+        return override_rows ? override_rows : default_max_rows;
+      }()),
+      capacity_(max_rows_ * (4 + 9 * plan.keys.size() + SingleRowBytes(plan))) {
   if (!count || !Supports(plan)) throw EngineError(ErrorCode::Internal, "invalid numeric partition layout");
   partitions.reserve(count);
   for (size_t i = 0; i < count; ++i) partitions.emplace_back(resource);
@@ -1670,9 +1674,9 @@ void NumericPartitions::Add(std::string_view key, std::span<const std::byte> rec
   // Match PartitionPartials at level zero, including null and narrow keys.
   auto& part = partitions[HashText(key) % partitions.size()];
   if (record.size() > capacity_) throw EngineError(ErrorCode::Internal, "oversized numeric partial");
-  if (part.bytes + record.size() > capacity_ || part.rows == max_rows) Seal(part);
+  if (part.bytes + record.size() > capacity_ || part.rows == max_rows_) Seal(part);
   if (!part.rows)
-    part.storage = MutableBuffer::Allocate(budget_, capacity_ + (max_rows + 1) * sizeof(int32_t));
+    part.storage = MutableBuffer::Allocate(budget_, capacity_ + (max_rows_ + 1) * sizeof(int32_t));
   auto* data = part.storage.data();
   auto* offsets = reinterpret_cast<int32_t*>(data + capacity_);
   if (!part.rows) offsets[0] = 0;
