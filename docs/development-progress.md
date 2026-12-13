@@ -245,6 +245,48 @@ Limitations: measured on Linux x86-64 only. The second
 The merge still costs about 1.3 µs for each partial group of Q10's seven keys
 (#148). None of this applies to a `GROUP BY` that spilled to disk.
 
+### String keys in hash partitions
+
+ClickBench Q33 (count by URL) finished twice with a 6,300 MiB query
+limit and spilling off. Both runs of `9efa0062` hit the limit. A partition
+now looks up each incoming text key directly in its string pool. The
+extra cache of string IDs could grow to 4 MiB per partition, or 512 MiB
+across 128 partitions. Contexts still use the cache before partitioning.
+
+ClickBench on 99,997,497 rows of Parquet, 16 CPU and 8 I/O threads,
+16 GiB query limit, `-O2` on shared Linux x86-64. Each row gives the
+median change within randomized blocks and the two median memory peaks.
+Q33 and Q16 each ran in two series of seven blocks. The others ran in
+three pairs each.
+
+| Query | Wall time | CPU time | Peak working MiB | Voluntary switches |
+| --- | ---: | ---: | ---: | ---: |
+| Q33, first | −7.7% | −11.1% | 6,512 → 5,992 | +9.7% |
+| Q33, second | −6.0% | −2.9% | 6,522 → 5,999 | +3.1% |
+| Q16, first | −10.7% | −7.6% | 3,175 → 2,664 | −2.9% |
+| Q16, second | −14.0% | −11.4% | 3,173 → 2,663 | −4.6% |
+| Q34 | −7.6% | −4.2% | 6,797 → 6,292 | +6.0% |
+| Q17 | −8.5% | −3.6% | 3,175 → 2,667 | +5.4% |
+| Q18 | −7.2% | −4.1% | 5,771 → 5,252 | +14.8% |
+
+A third build carried the string hash in each queued row to avoid hashing
+the key again. It took eight more bytes per text key and the Q33 wall
+time advantage reversed between series. The row layout stays unchanged.
+
+Separate Q33 traces showed more context switches in condition waits
+(4,880 → 5,756 and 4,288 → 4,690). Most of the new build's stacks ended
+in libc, so we cannot assign that increase to a caller. Q34 wrote small
+amounts to spill files in both builds (median 5,530 → 11,664 bytes).
+
+All 43 ClickBench queries and all 22 TPC-H SF 10 queries matched their
+references. TPC-H totals varied with run order on the shared host. For
+SQL, two pairs took 20% longer and two in the opposite order took 19%
+less time. The mean totals were 3.92 → 3.88 s wall and 41.0 → 42.0 s CPU.
+A breakpoint in the text lookup fired on Q33 and never fired in a full
+TPC-H SQL run. Hand-written plans took 4% less time across two pairs
+with nearly unchanged CPU. These runs leave TPC-H performance uncertain.
+Apple Silicon has yet to be measured.
+
 ### Hash-partitioned grouping for many groups
 
 A `GROUP BY` kept one table of groups in each context and merged them when the

@@ -2289,6 +2289,31 @@ bool HasSpan(const std::optional<QueryProfile>& profile, std::string_view name) 
   return std::ranges::any_of(profile->spans, [&](const TraceSpan& s) { return s.name == name; });
 }
 
+// The same text keys reach a partition first as groups and then as rows.
+// The column, computed key and aggregate each have their own text in a row.
+void PartitionedTextKeysAcrossHandover() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Utf8, true, {}}, {"v", Type::Utf8, true, {}}}, {}};
+  const std::array<StringValue, 6> keys{"a long key that spans several words", "", {}, "x", "x", "x"};
+  const std::array<StringValue, 6> tags{"A", "B", "", "C", "c", {}};
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
+  const auto key = MakeStrings(budget, keys.size(), 4, [&](size_t i) { return keys[i]; });
+  const auto tag = MakeStrings(budget, tags.size(), 4, [&](size_t i) { return tags[i]; });
+  const auto batch = MakeBatch(budget, schema, keys.size(), std::array{key, tag});
+  const auto table = Table::FromBatches(schema, {batch, batch, batch, batch});
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 48 << 20);
+  const auto result = session.FromSource(std::make_shared<BatchesSource>(table))
+      .GroupBy({Col("k"), Col("v").Lower().Alias("tag")}, {Col("v").Min().Alias("min_tag"), CountRows()})
+      .Collect({.max_contexts = 2, .profile = true});
+  CHECK(!kPartitionedGrouping || HasSpan(result.profile(), "GroupBy.RadixBuild"));
+  CHECK(!kPartitionedGrouping || HasSpan(result.profile(), "GroupBy.RadixDrain"));
+  CHECK(SortedTextRows(result) == (std::vector<std::vector<std::string>>{
+      {"<NULL>", "S:", "S:", "I:4"}, {"S:", "S:b", "S:B", "I:4"},
+      {"S:a long key that spans several words", "S:a", "S:A", "I:4"},
+      {"S:x", "<NULL>", "<NULL>", "I:4"}, {"S:x", "S:c", "S:C", "I:8"}}));
+}
+
 // Two nullable keys (Int64 strided by 256, and Utf8) across four contexts. The keys pass
 //    the activation threshold, and the rows after them repeat keys that the contexts
 //    grouped before the partitions were made.
@@ -2731,6 +2756,8 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string_view(argv[1]) == "partition-inputs") {
       quixote::detail::PartitionedGroupingActivationGroups() = kTestActivationGroups;
       PartitionedFilteredAndComputedInputs();
+      quixote::detail::PartitionedGroupingActivationGroups() = 1;
+      PartitionedTextKeysAcrossHandover();
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-floats") {

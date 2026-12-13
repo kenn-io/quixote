@@ -907,11 +907,9 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
         RadixGroupLayout::StrRef ref;
         std::memcpy(&ref, src + ks.offset, sizeof(ref));
         const std::string_view sv(chunk.text.data() + ref.offset, ref.length);
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-        kbuf[r * K + c] = state.InternKey(sv);
-#else
+        // Each partition already has its own string pool. A second cache
+        // can cost 4 MiB per partition even when most keys are new.
         kbuf[r * K + c] = state.strings.Intern(sv);
-#endif
       } else {
         const std::string_view bytes(reinterpret_cast<const char*>(src + ks.offset), sizeof(Int128));
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
