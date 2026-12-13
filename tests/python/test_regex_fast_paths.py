@@ -66,11 +66,24 @@ def test_delimited_capture_boundaries(flags):
                           flags + r"^id:([^|]+)\|.*$", r"\1")
 
 
+@pytest.mark.parametrize("anchor", ["^", ""])
+def test_utf8_across_run_boundaries(anchor):
+    values = [None, "", "id:π;\0", "id:α;β\nγ"]
+    for n in (15, 16, 17, 31, 32, 33):
+        prefix = "x" * n
+        values.extend([f"id:{prefix}é;{prefix}é", f"prefix id:{prefix}雪;{prefix}😀",
+                       f"id:{prefix}π;{prefix}\n", f"id:{prefix};{prefix}π\n",
+                       f"id:{prefix}π;{prefix}é\0", f"id:{prefix}é;{prefix}é\n"])
+    _check_against_duckdb(values, anchor + r"id:([^;]+);.*$", r"\1")
+
+
 def test_malformed_utf8_stops_greedy_runs():
     field = b"a" * 33
-    invalid = (b"\x80", b"\xc0\x80", b"\xed\xa0\x80", b"\xc2a", b"\xf4\x90\x80\x80")
+    invalid = (b"\x80", b"\xc0\x80", b"\xed\xa0\x80", b"\xc2a", b"\xf4\x90\x80\x80",
+               b"\xc1\xbf", b"\xdf\x7f", b"\xc2\xc0")
     raw = [b"id:" + field + bad + b";end" for bad in invalid]
     raw.append(b"id:ok;" + b"\xd0\xb0" * 8 + b"\xd0!" + field)
+    raw.extend(b"id:ok;" + field + bad for bad in (b"\xc2", b"\xdf", b"\xc2\xff"))
     raw.extend([b"id:ok;" + field + b"\xf0\x9f", b"id:ok;" + field])
     values = pa.array(raw, pa.binary()).view(pa.string())
     pattern = r"^id:([^;]+);.*$"

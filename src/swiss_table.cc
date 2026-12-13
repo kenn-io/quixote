@@ -255,15 +255,15 @@ void SwissTable::early_filter_imp(const int num_keys, const uint32_t* hashes,
 // How many groups we can keep in the hash table without the need for resizing.
 // When we reach this limit, we need to break processing of any further rows and resize.
 //
-int64_t SwissTable::num_groups_for_resize() const {
+int64_t SwissTable::num_groups_for_resize(int log_blocks) {
   // Consider N = 9 (aka 2 ^ 9 = 512 blocks) as small.
   // When N = 9, a slot id takes N + 3 = 12 bits, rounded up to 16 bits. This is also the
   // number of bits needed for a key id. Since each slot stores a status byte and a key
   // id, then a slot takes 1 byte + 16 bits = 3 bytes. Therefore a block of 8 slots takes
   // 24 bytes. The threshold of a small hash table ends up being 24 bytes * 512 = 12 KB.
   constexpr int log_blocks_small_ = 9;
-  int64_t num_slots = num_slots_from_log_blocks(log_blocks_);
-  if (log_blocks_ <= log_blocks_small_) {
+  int64_t num_slots = num_slots_from_log_blocks(log_blocks);
+  if (log_blocks <= log_blocks_small_) {
     // Resize small hash tables when 50% full.
     return num_slots / 2;
   } else {
@@ -558,7 +558,7 @@ void SwissTable::map_new_keys_helper(
     bool* out_need_resize, uint32_t* out_group_ids, uint32_t* inout_next_slot_ids,
     swiss_util::TempVectorStack* temp_stack, const EqualImpl& equal_impl,
     const AppendImpl& append_impl, void* callback_ctx) {
-  auto num_groups_limit = num_groups_for_resize();
+  auto num_groups_limit = num_groups_for_resize(log_blocks_);
   assert(num_inserted_ < num_groups_limit);
 
   // Temporary arrays are of limited size.
@@ -577,18 +577,21 @@ void SwissTable::map_new_keys_helper(
 
   uint32_t num_inserted_new = 0;
   uint32_t num_processed;
+  const int stride = num_block_bytes_from_num_groupid_bits(num_groupid_bits_from_log_blocks(log_blocks_));
   for (num_processed = 0; num_processed < *inout_num_selected; ++num_processed) {
     // row id in original batch
     int id = inout_selection[num_processed];
-    bool match_found =
-        find_next_stamp_match(hashes[id], inout_next_slot_ids[id],
-                              &inout_next_slot_ids[id], &out_group_ids[id]);
-    if (!match_found) {
+    // The initial pass already found an empty slot. Only probe again
+    // if an earlier row took it, or we're retrying a stamp collision.
+    auto& slot = inout_next_slot_ids[id];
+    const auto* block = block_data(slot >> kLogSlotsPerBlock, stride);
+    if (block[kMaxLocalSlot - (slot & kLocalSlotMask)] == 0x80 ||
+        !find_next_stamp_match(hashes[id], slot, &slot, &out_group_ids[id])) {
       // If we reach the empty slot we insert key for new group
       //
       out_group_ids[id] = num_inserted_ + num_inserted_new;
-      insert_into_empty_slot(inout_next_slot_ids[id], hashes[id], out_group_ids[id]);
-      this->hashes()[inout_next_slot_ids[id]] = hashes[id];
+      insert_into_empty_slot(slot, hashes[id], out_group_ids[id]);
+      hashes_[out_group_ids[id]] = hashes[id];
       swiss_util::ClearBit(match_bitvector, num_processed);
       ++num_inserted_new;
 
@@ -692,123 +695,30 @@ void SwissTable::map_new_keys(uint32_t num_ids, uint16_t* ids, const uint32_t* h
 void SwissTable::grow_double() {
   if (log_blocks_ == 29)
     throw EngineError(ErrorCode::ResourceLimit, "too many groups");
-  // Before and after metadata
-  int num_group_id_bits_before = num_groupid_bits_from_log_blocks(log_blocks_);
-  int num_group_id_bits_after = num_groupid_bits_from_log_blocks(log_blocks_ + 1);
-  uint32_t group_id_mask_before =
-      group_id_mask_from_num_groupid_bits(num_group_id_bits_before);
-  int log_blocks_after = log_blocks_ + 1;
-  int bits_shift_for_block_and_stamp_after =
-      ComputeBitsShiftForBlockAndStamp(log_blocks_after);
-  int bits_shift_for_block_after = ComputeBitsShiftForBlock(log_blocks_after);
-  int block_size_before = num_block_bytes_from_num_groupid_bits(num_group_id_bits_before);
-  int block_size_after = num_block_bytes_from_num_groupid_bits(num_group_id_bits_after);
-  int64_t block_size_total_after =
-      num_bytes_total_blocks(block_size_after, log_blocks_after);
-  int64_t hashes_size_total_after =
-      (bits_hash_ / 8 * num_slots_from_log_blocks(log_blocks_after)) + padding_;
-  constexpr uint32_t stamp_mask = (1 << bits_stamp_) - 1;
+  const int next = log_blocks_ + 1;
+  const int stride = num_block_bytes_from_num_groupid_bits(num_groupid_bits_from_log_blocks(next));
+  const uint32_t block_count = 1u << next;
+  std::pmr::vector<uint64_t> blocks(num_bytes_total_blocks(stride, next) / 8, 0, blocks_.get_allocator());
+  const size_t words = stride / sizeof(uint64_t);
+  for (uint32_t i = 0; i < block_count; ++i) blocks[i * words] = kHighBitOfEachByte;
 
-  // Allocate both replacements before publishing either one.
-  auto* resource = blocks_.get_allocator().resource();
-  std::pmr::vector<uint64_t> blocks_new(block_size_total_after / 8, 0, resource);
-  std::pmr::vector<uint32_t> hashes_new_buffer(hashes_size_total_after / 4, resource);
-  auto* hashes_new = hashes_new_buffer.data();
-
-  // First pass over all old blocks.
-  // Reinsert entries that were not in the overflow block
-  // (block other than selected by hash bits corresponding to the entry).
-  for (int i = 0; i < (1 << log_blocks_); ++i) {
-    // How many full slots in this block
-    const uint8_t* block_base = block_data(i, block_size_before);
-    uint8_t* double_block_base_new =
-        mutable_block_data(reinterpret_cast<uint8_t*>(blocks_new.data()), 2 * i, block_size_after);
-    uint64_t block = *reinterpret_cast<const uint64_t*>(block_base);
-
-    uint32_t full_slots = std::countl_zero(block & kHighBitOfEachByte) >> 3;
-    uint32_t full_slots_new[2];
-    full_slots_new[0] = full_slots_new[1] = 0;
-    swiss_util::SafeStore(double_block_base_new, kHighBitOfEachByte);
-    swiss_util::SafeStore(double_block_base_new + block_size_after, kHighBitOfEachByte);
-
-    for (uint32_t j = 0; j < full_slots; ++j) {
-      uint32_t slot_id = global_slot_id(i, j);
-      uint32_t hash = hashes()[slot_id];
-      uint32_t block_id_new = block_id_from_hash(hash, log_blocks_after);
-      bool is_overflow_entry = ((block_id_new >> 1) != static_cast<uint64_t>(i));
-      if (is_overflow_entry) {
-        continue;
-      }
-
-      uint32_t ihalf = block_id_new & 1;
-      uint8_t stamp_new = (hash >> bits_shift_for_block_and_stamp_after) & stamp_mask;
-      uint32_t group_id =
-          extract_group_id(block_base, j, num_group_id_bits_before, group_id_mask_before);
-      uint32_t slot_id_new = global_slot_id(i * 2 + ihalf, full_slots_new[ihalf]);
-      hashes_new[slot_id_new] = hash;
-      uint8_t* block_base_new = double_block_base_new + ihalf * block_size_after;
-      block_base_new[kMaxLocalSlot - full_slots_new[ihalf]] = stamp_new;
-      int group_id_bit_offs_new = full_slots_new[ihalf] * num_group_id_bits_after;
-      uint64_t* ptr = reinterpret_cast<uint64_t*>(
-          block_base_new + bytes_status_in_block_ + (group_id_bit_offs_new >> 3));
-      swiss_util::SafeStore(ptr, swiss_util::SafeLoad(ptr) | (static_cast<uint64_t>(group_id)
-                                                  << (group_id_bit_offs_new & 7)));
-      full_slots_new[ihalf]++;
+  // Finish both allocations before changing the lookup. Rebuild from the
+  // group IDs, including any that overflowed their original home block.
+  hashes_.resize(num_groups_for_resize(next));
+  blocks_.swap(blocks);
+  log_blocks_ = next;
+  bits_shift_for_block_and_stamp_ = ComputeBitsShiftForBlockAndStamp(next);
+  bits_shift_for_block_ = ComputeBitsShiftForBlock(next);
+  for (uint32_t id = 0; id < num_inserted_; ++id) {
+    const uint32_t hash = hashes_[id];
+    uint32_t block = block_id_from_hash(hash, next);
+    auto empty = blocks_[block * words] & kHighBitOfEachByte;
+    while (!empty) {
+      block = (block + 1) & (block_count - 1);
+      empty = blocks_[block * words] & kHighBitOfEachByte;
     }
+    insert_into_empty_slot(global_slot_id(block, std::countl_zero(empty) / 8), hash, id);
   }
-
-  // Second pass over all old blocks.
-  // Reinsert entries that were in an overflow block.
-  for (int i = 0; i < (1 << log_blocks_); ++i) {
-    // How many full slots in this block
-    const uint8_t* block_base = block_data(i, block_size_before);
-    uint64_t block = swiss_util::SafeLoadAs<uint64_t>(block_base);
-    uint32_t full_slots = std::countl_zero(block & kHighBitOfEachByte) >> 3;
-
-    for (uint32_t j = 0; j < full_slots; ++j) {
-      uint32_t slot_id = global_slot_id(i, j);
-      uint32_t hash = hashes()[slot_id];
-      uint32_t block_id_new = block_id_from_hash(hash, log_blocks_after);
-      bool is_overflow_entry = ((block_id_new >> 1) != static_cast<uint64_t>(i));
-      if (!is_overflow_entry) {
-        continue;
-      }
-
-      uint32_t group_id =
-          extract_group_id(block_base, j, num_group_id_bits_before, group_id_mask_before);
-      uint8_t stamp_new = (hash >> bits_shift_for_block_and_stamp_after) & stamp_mask;
-
-      uint8_t* block_base_new =
-          mutable_block_data(reinterpret_cast<uint8_t*>(blocks_new.data()), block_id_new, block_size_after);
-      uint64_t block_new = swiss_util::SafeLoadAs<uint64_t>(block_base_new);
-      int full_slots_new =
-          static_cast<int>(std::countl_zero(block_new & kHighBitOfEachByte) >> 3);
-      while (full_slots_new == kSlotsPerBlock) {
-        block_id_new = (block_id_new + 1) & ((1 << log_blocks_after) - 1);
-        block_base_new = mutable_block_data(reinterpret_cast<uint8_t*>(blocks_new.data()), block_id_new,
-                                            block_size_after);
-        block_new = swiss_util::SafeLoadAs<uint64_t>(block_base_new);
-        full_slots_new =
-            static_cast<int>(std::countl_zero(block_new & kHighBitOfEachByte) >> 3);
-      }
-
-      hashes_new[block_id_new * kSlotsPerBlock + full_slots_new] = hash;
-      block_base_new[kMaxLocalSlot - full_slots_new] = stamp_new;
-      int group_id_bit_offs_new = full_slots_new * num_group_id_bits_after;
-      uint64_t* ptr = reinterpret_cast<uint64_t*>(
-          block_base_new + bytes_status_in_block_ + (group_id_bit_offs_new >> 3));
-      swiss_util::SafeStore(ptr, swiss_util::SafeLoad(ptr) | (static_cast<uint64_t>(group_id)
-                                                  << (group_id_bit_offs_new & 7)));
-    }
-  }
-
-  blocks_ = std::move(blocks_new);
-  hashes_ = std::move(hashes_new_buffer);
-  log_blocks_ = log_blocks_after;
-  bits_shift_for_block_and_stamp_ = bits_shift_for_block_and_stamp_after;
-  bits_shift_for_block_ = bits_shift_for_block_after;
-
-  return;
 }
 
 void SwissTable::init() {
@@ -820,7 +730,7 @@ void SwissTable::init() {
       num_groupid_bits_from_log_blocks(log_blocks_));
   blocks_.assign(num_bytes_total_blocks(block_bytes, log_blocks_) / 8, 0);
   swiss_util::SafeStore(reinterpret_cast<uint8_t*>(blocks_.data()), kHighBitOfEachByte);
-  hashes_.resize((sizeof(uint32_t) * num_slots_from_log_blocks(log_blocks_) + padding_) / 4);
+  hashes_.resize(num_groups_for_resize(log_blocks_));
 }
 
 void SwissTable::cleanup() {

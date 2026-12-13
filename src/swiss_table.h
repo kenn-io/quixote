@@ -79,10 +79,6 @@ class SwissTable {
 
   void num_inserted(uint32_t i) { num_inserted_ = i; }
 
-  uint32_t* hashes() const {
-    return const_cast<uint32_t*>(hashes_.data());
-  }
-
   /// \brief Extract group id for a given slot in a given block using aligned 32-bit read
   /// regardless of the number of group id bits.
   /// Note that group_id_mask should be derived from num_group_id_bits. This function
@@ -200,7 +196,7 @@ class SwissTable {
     return (static_cast<int64_t>(num_block_bytes) << log_blocks) + padding_;
   }
 
-  inline int64_t num_groups_for_resize() const;
+  static int64_t num_groups_for_resize(int log_blocks);
 
   inline uint32_t wrap_global_slot_id(uint32_t global_slot_id) const;
 
@@ -297,9 +293,8 @@ class SwissTable {
   //
   std::pmr::vector<uint64_t> blocks_;
 
-  // Array of hashes of values inserted into slots.
-  // Undefined if the corresponding slot is empty.
-  // There is 64B padding at the end.
+  // Only growth needs the full hashes. Keep them in dense group ID order
+  // so inserts write sequentially and empty slots need no hash storage.
   std::pmr::vector<uint32_t> hashes_;
 
 };

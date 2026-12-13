@@ -1810,6 +1810,25 @@ void StringPoolWidensIdsAcrossTagBoundary() {
   BudgetResource resource(budget);
   constexpr uint32_t kSmallTagMask = 0xfffffff0u;  // 4-bit IDs (1..15), 28-bit tags.
 
+  // Force the same probe chain through a full block, an oversized key and
+  // ID widening. The last byte and length both distinguish colliding keys.
+  {
+    auto pool = StringPool::WithTagMaskForTest(&resource, &resource, kSmallTagMask);
+    const std::string prefix(65534, 'x');
+    const std::vector<std::string> keys{
+        "", prefix, "a", "b", prefix + 'a', prefix + 'b', prefix + "aa", prefix + "ab",
+        std::string("a\0b", 3), "雪", "c", "d", "e", "f", "g", std::string((1 << 20) + 1, 'z'), "h"};
+    std::vector<std::string_view> views;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      CHECK(pool.Intern(keys[i], 123) == static_cast<int64_t>(i));
+      views.push_back(pool.Get(i));
+    }
+    for (size_t i = 0; i < keys.size(); ++i) {
+      CHECK(pool.Intern(keys[i], 123) == static_cast<int64_t>(i));
+      CHECK(pool.Get(i) == keys[i] && views[i] == keys[i]);
+    }
+  }
+
   // Scenario 1: cross the boundary directly via Intern(), including colliding
   // hashes (same slot & same tag, and same slot & different tag) and later Grow().
   {
@@ -1879,11 +1898,11 @@ void StringPoolWidensIdsAcrossTagBoundary() {
 
   // Scenario 2: cross the boundary via Append() while indexed entries exist,
   // both between grows (mask 0xfffffff0, 4 indexed) and coinciding with Grow()
-  // (mask 0xffffffe0, 16 indexed filling slots_.size() == 32 to half load).
+  // (mask 0xffffffe0, 20 indexed filling the initial 32 slots to 5/8).
   for (const auto [mask, initial_indexed, target_size] :
        std::initializer_list<std::tuple<uint32_t, size_t, size_t>>{
            {kSmallTagMask, 4, 20},
-           {0xffffffe0u, 16, 36},
+           {0xffffffe0u, 20, 36},
        }) {
     auto pool = StringPool::WithTagMaskForTest(&resource, &resource, mask);
     std::vector<std::pair<std::string, int64_t>> indexed;
@@ -2487,8 +2506,8 @@ bool HasSpan(const std::optional<QueryProfile>& profile, std::string_view name) 
 void PartitionedTextKeysAcrossHandover() {
   using namespace quixote::detail;
   const Schema schema{{{"k", Type::Utf8, true, {}}, {"v", Type::Utf8, true, {}}}, {}};
-  const std::array<StringValue, 6> keys{"a long key that spans several words", "", {}, "x", "x", "x"};
-  const std::array<StringValue, 6> tags{"A", "B", "", "C", "c", {}};
+  const std::array<StringValue, 8> keys{"a long key that spans several words", "", {}, "x", "x", "x", "", ""};
+  const std::array<StringValue, 8> tags{"A", "B", "", "C", "c", {}, "B", {}};
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
   const auto key = MakeStrings(budget, keys.size(), 4, [&](size_t i) { return keys[i]; });
   const auto tag = MakeStrings(budget, tags.size(), 4, [&](size_t i) { return tags[i]; });
@@ -2502,9 +2521,17 @@ void PartitionedTextKeysAcrossHandover() {
   CHECK(!kPartitionedGrouping || HasSpan(result.profile(), "GroupBy.RadixBuild"));
   CHECK(!kPartitionedGrouping || HasSpan(result.profile(), "GroupBy.RadixDrain"));
   CHECK(SortedTextRows(result) == (std::vector<std::vector<std::string>>{
-      {"<NULL>", "S:", "S:", "I:4"}, {"S:", "S:b", "S:B", "I:4"},
+      {"<NULL>", "S:", "S:", "I:4"}, {"S:", "<NULL>", "<NULL>", "I:4"}, {"S:", "S:b", "S:B", "I:8"},
       {"S:a long key that spans several words", "S:a", "S:A", "I:4"},
       {"S:x", "<NULL>", "<NULL>", "I:4"}, {"S:x", "S:c", "S:C", "I:8"}}));
+
+  const auto mixed = session.FromSource(std::make_shared<BatchesSource>(table))
+      .GroupBy({Col("v").ByteLength().Alias("n"), Col("k")}, {CountRows()})
+      .Collect({.max_contexts = 2, .profile = true});
+  CHECK(!kPartitionedGrouping || HasSpan(mixed.profile(), "GroupBy.RadixDrain"));
+  CHECK(SortedTextRows(mixed) == (std::vector<std::vector<std::string>>{
+      {"<NULL>", "S:", "I:4"}, {"<NULL>", "S:x", "I:4"}, {"I:0", "<NULL>", "I:4"}, {"I:1", "S:", "I:8"},
+      {"I:1", "S:a long key that spans several words", "I:4"}, {"I:1", "S:x", "I:8"}}));
 }
 
 // Single-text-key partitioned grouping across handover and disk spill using a
@@ -2538,7 +2565,8 @@ void PartitionedSingleTextKeyHandoverAndSpill() {
     const std::string nul_key("a\0b", 3);
     const std::string big64k(65537, 'x');
     const std::string big1m((size_t{1} << 20) + 1, 'x');
-    std::vector<StringValue> late = {second, std::string_view(""), {}, "late-11", nul_key, "a"};
+    const std::string boundary(65535, 'x');
+    std::vector<StringValue> late = {second, std::string_view(""), {}, "late-11", nul_key, "a", boundary};
     if (!spill) {
       late.push_back(big64k);
       late.push_back(big1m);

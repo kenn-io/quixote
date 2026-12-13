@@ -50,8 +50,7 @@ class StringPool {
         if ((packed ^ hash) & tag_mask_) continue;
         const auto id = (packed & ~tag_mask_) - 1;
         const auto& entry = At(id);
-        if (entry.hash == hash && entry.size == text.size() &&
-            (text.empty() || std::memcmp(entry.data, text.data(), text.size()) == 0)) return id;
+        if (entry.hash == hash && View(entry) == text) return id;
       }
     }
     return Insert(text, hash, slot);
@@ -65,31 +64,42 @@ class StringPool {
   void PrefetchSlot(size_t hash) const {
     if (!slots_.empty()) __builtin_prefetch(slots_.data() + (hash & (slots_.size() - 1)), 0, 1);
   }
-  void PrefetchCandidate(size_t hash) const {
-    if (slots_.empty()) return;
+  // Return the candidate's stable ID plus one for a later byte prefetch.
+  uint32_t PrefetchCandidate(size_t hash) const {
+    if (slots_.empty()) return 0;
     const auto slot = slots_[hash & (slots_.size() - 1)];
-    if (slot && !((slot ^ hash) & tag_mask_)) PrefetchEntry((slot & ~tag_mask_) - 1);
+    if (!slot || ((slot ^ hash) & tag_mask_)) return 0;
+    const auto id = slot & ~tag_mask_;
+    PrefetchEntry(id - 1);
+    return id;
   }
   void PrefetchIntern(const StringPool& other, size_t id) const {
     const auto& entry = other.At(id);
-    __builtin_prefetch(entry.data, 0, 1);
+    __builtin_prefetch(other.View(entry).data(), 0, 1);
     PrefetchSlot(entry.hash);
   }
-  std::string_view Get(size_t id) const { return {At(id).data, At(id).size}; }
+  std::string_view Get(size_t id) const { return View(At(id)); }
   size_t size() const { return size_; }
   size_t HashOf(size_t id) const { return At(id).hash; }
  private:
   struct Entry {
-    const char* data;
-    size_t size, hash;
+    size_t hash;
+    uint32_t block;
+    uint16_t offset, length;
   };
+  // A length of UINT16_MAX refers to an entire block. This keeps even
+  // very long strings in the same index without narrowing their length.
+  std::string_view View(const Entry& entry) const {
+    if (!entry.length) return "";
+    const auto& block = blocks_[entry.block];
+    return {block.data() + entry.offset, entry.length == UINT16_MAX ? block.size() : entry.length};
+  }
   // Grow metadata in pages. A large pool can add keys without copying all
   // its entries or keeping room for twice as many distinct strings.
   static constexpr size_t kPageSize = 4096;
   const Entry& At(size_t id) const { return pages_[id / kPageSize][id % kPageSize]; }
-  // Blocks double from the first size to the last; a longer string gets a block to itself.
-  static constexpr size_t kFirstBlock = 1024, kLastBlock = size_t{1} << 20;
-  const char* Copy(std::string_view text);
+  static constexpr size_t kFirstBlock = 1024, kLastBlock = size_t{1} << 16;
+  Entry Copy(std::string_view text, size_t hash);
   int64_t Insert(std::string_view text, size_t hash, size_t slot);
   void Grow();
 

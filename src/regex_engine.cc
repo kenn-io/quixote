@@ -110,6 +110,10 @@ struct SymbolSet {
     if (byte < 128) {
       if (!matches_ascii(byte)) return false;
       ++pos;
+    } else if (all_non_ascii && byte >= 0xc2 && byte <= 0xdf) {
+      // A two-byte rune needs only a valid lead and one continuation.
+      if (pos + 1 == text.size() || (text[pos + 1] & 0xc0) != 0x80) return false;
+      pos += 2;
     } else {
       const auto [c, width] = Decode(text, pos);
       if (c < 0 || (!all_non_ascii && !Contains(ranges, c))) return false;
@@ -117,22 +121,36 @@ struct SymbolSet {
     }
     return true;
   }
-  void ConsumeRun(std::string_view text, size_t& pos) const {
+  size_t ConsumeRun(std::string_view text, size_t pos) const {
     if (excluded_ascii >= 0 && std::endian::native == std::endian::little) {
       // For a class like [^/] or dot, skip whole words until a delimiter
       // or a high bit. Decode non-ASCII input normally, including bad UTF-8.
 #if defined(__SSE2__)
-      const auto needle = _mm_set1_epi8(static_cast<char>(excluded_ascii));
-      while (text.size() - pos >= 16) {
-        const auto block = _mm_loadu_si128(reinterpret_cast<const __m128i*>(text.data() + pos));
-        const auto stops = static_cast<unsigned>(_mm_movemask_epi8(_mm_or_si128(
-            block, _mm_cmpeq_epi8(block, needle))));
-        if (!stops) { pos += 16; continue; }
-        pos += std::countr_zero(stops);
-        if (text[pos] == excluded_ascii) return;
-        do {
-          if (!Consume(text, pos)) return;
-        } while (pos < text.size() && static_cast<unsigned char>(text[pos]) >= 128);
+      if (text.size() >= 16) {
+        const auto needle = _mm_set1_epi8(static_cast<char>(excluded_ascii));
+        const auto stops = [&](size_t at) {
+          const auto block = _mm_loadu_si128(reinterpret_cast<const __m128i*>(text.data() + at));
+          return static_cast<unsigned>(_mm_movemask_epi8(_mm_or_si128(block, _mm_cmpeq_epi8(block, needle))));
+        };
+        const size_t last = text.size() - 16;
+        while (pos < text.size()) {
+          unsigned mask;
+          if (pos <= last) {
+            mask = stops(pos);
+            if (!mask) { pos += 16; continue; }
+          } else {
+            // The last load can overlap a prior match or the prefix.
+            // Ignore all bytes before the current rune.
+            mask = stops(last) >> (pos - last);
+            if (!mask) return text.size();
+          }
+          pos += std::countr_zero(mask);
+          if (text[pos] == excluded_ascii) return pos;
+          do {
+            if (!Consume(text, pos)) return pos;
+          } while (pos < text.size() && static_cast<unsigned char>(text[pos]) >= 128);
+        }
+        return pos;
       }
 #endif
       constexpr uint64_t ones = 0x0101010101010101;
@@ -145,10 +163,11 @@ struct SymbolSet {
         // can set later bits, so use only the first stop in memory order.
         const auto stops = (word | ((diff - ones) & ~diff)) & (ones << 7);
         pos += std::countr_zero(stops) / 8;
-        if (stops && !Consume(text, pos)) return;
+        if (stops && !Consume(text, pos)) return pos;
       }
     }
     while (Consume(text, pos)) {}
+    return pos;
   }
 };
 SymbolSet MakeSymbolSet(Ranges ranges) {
@@ -562,10 +581,10 @@ std::string_view MatchDelimited(const RegexProgram& program, std::string_view te
     pos += part.required.size();
   }
   size_t begin = pos;
-  program.symbols[plan.field].ConsumeRun(text, pos);
+  pos = program.symbols[plan.field].ConsumeRun(text, pos);
   if (pos == begin || pos == text.size() || text[pos] != plan.delimiter) return {};
   const size_t end = pos++;
-  program.symbols[plan.tail].ConsumeRun(text, pos);
+  pos = program.symbols[plan.tail].ConsumeRun(text, pos);
   if (pos != text.size()) return {};
   // A greedy optional prefix must leave at least one character for the field.
   if (end - begin > plan.field_prefix.size() && text.substr(begin).starts_with(plan.field_prefix))
@@ -607,7 +626,7 @@ Preferred MatchPreferred(const RegexProgram& program, std::string_view text,
         const auto& symbol = program.symbols[take.arg];
         if (take.out == pc) {
           // Keep the captures in place across the entire repetition.
-          symbol.ConsumeRun(text, pos);
+          pos = symbol.ConsumeRun(text, pos);
           if (!inst.disjoint) failure = Preferred::Retry;
           pc = inst.arg;
         } else if (symbol.Consume(text, pos)) {

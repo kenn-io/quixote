@@ -985,17 +985,21 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
     std::memcpy(&offset, rows + r * stride + kTextOffset, sizeof(offset));
     return offset;
   };
-  // Start the independent slot loads together, then fetch likely entries
-  // ahead of Intern. A growing pool can make the hints stale, so Intern
-  // always probes the current table and checks the complete key.
+  // Start the slot loads together, then fetch likely entries and their
+  // bytes. Group IDs aren't needed yet, so reuse their buffer for the
+  // candidates. Intern always probes the current table and checks the key.
   if (text_key != SIZE_MAX) {
     for (size_t r = 0; r < n; ++r) state.strings.PrefetchSlot(text_hash(r));
+    for (size_t r = 0; r < n; ++r) gids[r] = state.strings.PrefetchCandidate(text_hash(r));
   }
+  int64_t empty_id = -1;
   for (size_t r = 0; r < n; ++r) {
     const std::byte* src = rows + r * stride;
-    constexpr size_t kEntryLookahead = 12;
-    if (text_key != SIZE_MAX && r + kEntryLookahead < n)
-      state.strings.PrefetchCandidate(text_hash(r + kEntryLookahead));
+    constexpr size_t kByteLookahead = 12;
+    if (text_key != SIZE_MAX && r + kByteLookahead < n) {
+      if (const auto candidate = gids[r + kByteLookahead])
+        __builtin_prefetch(state.strings.Get(candidate - 1).data(), 0, 1);
+    }
     std::memcpy(&hbuf[r], src, sizeof(uint32_t));
     for (size_t c = 0; c < K; ++c) {
       const bool present = GetValidBit(src, c);
@@ -1010,7 +1014,14 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
       } else if (c == text_key) {
         const size_t off = text_offset(r);
         const std::string_view sv(chunk.text.data() + off, text_offset(r + 1) - off);
-        kbuf[r * K + c] = state.strings.Intern(sv, text_hash(r));
+        // The offsets alone identify an empty string. NULL was handled
+        // above, and every present empty key in this chunk has the same ID.
+        if (sv.empty()) {
+          if (empty_id < 0) empty_id = state.strings.Intern(sv, text_hash(r));
+          kbuf[r * K + c] = empty_id;
+        } else {
+          kbuf[r * K + c] = state.strings.Intern(sv, text_hash(r));
+        }
       } else if (ks.kind == RadixGroupLayout::KeyKind::Text) {
         RadixGroupLayout::StrRef ref;
         std::memcpy(&ref, src + ks.offset, sizeof(ref));

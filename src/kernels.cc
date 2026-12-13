@@ -30,17 +30,26 @@ Vector ColumnVector(const Type& type, const Column& column, uint64_t begin) {
           column.offset + begin, 0, nullptr, 0, type.has_byte_offsets() ? &column : nullptr};
 }
 
-const char* StringPool::Copy(std::string_view text) {
-  if (text.empty()) return "";
-  if (blocks_.empty() || blocks_.back().capacity() - blocks_.back().size() < text.size()) {
-    const auto doubled = blocks_.empty() ? kFirstBlock : std::min(kLastBlock, 2 * blocks_.back().capacity());
-    blocks_.emplace_back().reserve(std::max(doubled, text.size()));
+StringPool::Entry StringPool::Copy(std::string_view text, size_t hash) {
+  if (text.empty()) return {hash, 0, 0, 0};
+  if (blocks_.empty() || text.size() >= UINT16_MAX || blocks_.back().size() >= UINT16_MAX ||
+      blocks_.back().capacity() - blocks_.back().size() < text.size()) {
+    if (blocks_.size() > UINT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "too many string blocks");
+    // A key larger than half a block cannot share it with another of
+    // its size. Reserve just its own bytes in that case.
+    size_t capacity = text.size();
+    if (capacity <= kLastBlock / 2) {
+      const auto doubled = blocks_.empty() ? kFirstBlock : std::min(kLastBlock, 2 * blocks_.back().capacity());
+      capacity = std::max(capacity, doubled);
+    }
+    blocks_.emplace_back().reserve(capacity);
   }
   // The block has room, so appending does not move it.
   auto& block = blocks_.back();
-  const auto* copy = block.data() + block.size();
+  const auto offset = static_cast<uint16_t>(block.size());
   block.insert(block.end(), text.begin(), text.end());
-  return copy;
+  return {hash, static_cast<uint32_t>(blocks_.size() - 1), offset,
+          static_cast<uint16_t>(std::min<size_t>(UINT16_MAX, text.size()))};
 }
 
 int64_t StringPool::Append(std::string_view text, size_t hash) {
@@ -49,7 +58,7 @@ int64_t StringPool::Append(std::string_view text, size_t hash) {
     // Let the first page grow on demand for small pools.
     if (size_) page.reserve(kPageSize);
   }
-  pages_.back().push_back({Copy(text), text.size(), hash});
+  pages_.back().push_back(Copy(text, hash));
   return static_cast<int64_t>(size_++);
 }
 
@@ -61,7 +70,9 @@ int64_t StringPool::Insert(std::string_view text, size_t hash, size_t slot) {
     for (auto& packed : slots_) packed &= ~tag_mask_;
     tag_mask_ = 0;
   }
-  if ((indexed_ + 1) * 2 > slots_.size()) {
+  // The tag filters most collisions before touching the entries, so
+  // leave three slots in eight free for linear probing.
+  if (indexed_ >= slots_.size() / 8 * 5) {
     Grow();
     const auto mask = slots_.size() - 1;
     slot = hash & mask;

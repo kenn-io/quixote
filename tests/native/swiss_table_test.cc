@@ -73,6 +73,25 @@ void DuplicatesNullsAndStampCollisions() {
   CHECK(ledger->stats().working_live_bytes == 0);
 }
 
+void MixedHomeBlocksAfterOverflow() {
+  auto* resource = std::pmr::new_delete_resource();
+  SwissTable table(resource);
+  swiss_util::TempVectorStack scratch(resource, 64 * 1024);
+  Keys keys(resource);
+  // Start at the last block and overflow into the first. Some hashes that
+  // collide on entry split into different blocks as the table grows.
+  const std::array<Key, 20> values{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, {}, 10, 11, 12, 13, 14, 15, 16, 17, 18};
+  const std::array<uint32_t, 20> hashes{
+      0xf0000000, 0xf1000000, 0xf2000000, 0xf3000000, 0xf4000000,
+      0xf5000000, 0xf6000000, 0xf7000000, 0xf8000000, 0xf9000000,
+      0, 1, 2, 0xc0000000, 0xc1000000, 0xc2000000, 0, 1, 2, 3};
+  std::array<uint32_t, 20> first, again;
+  keys.Map(table, scratch, values, hashes, first);
+  keys.Map(table, scratch, values, hashes, again);
+  CHECK(first == again && keys.stored.size() == values.size());
+  for (size_t i = 0; i < values.size(); ++i) CHECK(keys.stored[again[i]] == values[i]);
+}
+
 void OverflowWrapAndCompactIdGrowth() {
   auto ledger = std::make_shared<MemoryLedger>();
   auto budget = std::make_shared<QueryBudget>(ledger, 32 << 20);
@@ -186,6 +205,7 @@ void EarlyFilterBitmapAndSlots() {
 int main() {
   EarlyFilterBitmapAndSlots();
   DuplicatesNullsAndStampCollisions();
+  MixedHomeBlocksAfterOverflow();
   OverflowWrapAndCompactIdGrowth();
   AllocationAndCallbackFailuresUnwind();
 }
