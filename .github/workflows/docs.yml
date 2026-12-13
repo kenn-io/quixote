@@ -38,4 +38,5 @@ jobs:
           name: quixote-user-docs
           path: build/docs/site
           if-no-files-found: error
+          overwrite: true
           retention-days: 7

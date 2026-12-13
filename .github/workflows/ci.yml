@@ -1,0 +1,115 @@
+name: CI
+
+on:
+  workflow_dispatch:
+  pull_request:
+  # Builds on main leave a compiler cache that new pull requests start from.
+  push:
+    branches: [main]
+
+concurrency:
+  # A new push to a pull request replaces its unfinished run.
+  # Serialize main runs so the next run starts from the previous run's cache;
+  # a newer push replaces any older queued main run.
+  group: ci-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main') || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  UV_PYTHON_INSTALL_DIR: ${{ github.workspace }}/prefix/python
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/prefix/ccache-store
+      CCACHE_MAXSIZE: 2GiB
+      CMAKE_BUILD_PARALLEL_LEVEL: "4"
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: "0.13.0"
+          enable-cache: true
+      - name: Restore matching compiler cache
+        # Pull requests and main reuse earlier objects; manual runs compile
+        # from source. Check the header/build-config hash across both the
+        # current branch and main before falling back so a stale PR cache
+        # cannot shadow a newer matching cache on main.
+        id: ccache-restore
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: prefix/ccache-store
+          key: ccache-linux-ci-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'pyproject.toml', 'cmake/**', 'include/**', 'src/**/*.h', 'src/**/*.hpp', 'python/bindings/**/*.h', 'third_party/**/*.h', 'tests/support/**/*.h') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-linux-ci-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'pyproject.toml', 'cmake/**', 'include/**', 'src/**/*.h', 'src/**/*.hpp', 'python/bindings/**/*.h', 'third_party/**/*.h', 'tests/support/**/*.h') }}-
+      - name: Restore fallback compiler cache
+        if: (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && steps.ccache-restore.outputs.cache-matched-key == ''
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: prefix/ccache-store
+          key: ccache-linux-ci-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-linux-ci-
+      - name: Prepare workspace-local tools
+        run: |
+          mkdir -p prefix/ccache prefix/mold
+          curl -fL https://github.com/ccache/ccache/releases/download/v4.14.2/ccache-4.14.2-linux-x86_64-glibc.tar.xz -o prefix/ccache/archive
+          printf '%s  %s\n' bd1313f5316f594443dcb4113a4191c666ac6450e0cf016ff8cb8b080f46c160 prefix/ccache/archive | sha256sum --check
+          tar -xf prefix/ccache/archive -C prefix/ccache --strip-components=1
+          rm prefix/ccache/archive
+          curl -fL https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz -o prefix/mold/archive
+          printf '%s  %s\n' 6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189 prefix/mold/archive | sha256sum --check
+          tar -xf prefix/mold/archive -C prefix/mold --strip-components=1
+          rm prefix/mold/archive
+          uv python install --no-bin 3.14.4
+          uv venv prefix/tools --python 3.14.4
+          uv pip install --python prefix/tools cmake==4.4.5 ninja==1.13.2
+          uv sync --locked --no-install-project --group dev --group interop --group release --group docs
+          for dir in prefix/ccache prefix/mold/bin prefix/tools/bin; do echo "$PWD/$dir" >> "$GITHUB_PATH"; done
+          # The restored cache carries earlier runs' counts; report this run's.
+          prefix/ccache/ccache --zero-stats
+      - name: Build and run native tests
+        run: |
+          uv run --no-sync python scripts/workspace.py check
+          cmake --preset parquet
+          cmake --build --preset parquet
+          ctest --preset parquet --no-tests=error -j 4
+      - name: Audit native SIMD instruction emission
+        run: |
+          uv run --no-sync python -m benchmarks.tpch.simd_audit \
+            --repo-root . \
+            --build-dir build/parquet
+      - name: Run Python and tool tests
+        env:
+          QUIXOTE_TEST_PARQUET: "1"
+        run: |
+          uv pip install --no-build-isolation --no-deps \
+            -C build-dir=build/parquet \
+            -C cmake.build-type=RelWithDebInfo \
+            -C cmake.define.CMAKE_C_COMPILER=gcc \
+            -C cmake.define.CMAKE_CXX_COMPILER=g++ \
+            -C cmake.define.QUIXOTE_DEVELOPER_MODE=true \
+            -C cmake.define.BUILD_TESTING=true \
+            -e .
+          QUIXOTE_TEST_EXTENSION_DIR="$PWD/build/parquet" \
+            uv run --no-sync pytest tests/python tests/tools -q -rfEs
+      - name: Run the ADBC validation suite
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          driver="$PWD/build/parquet/libquixote_adbc.so"
+          test -f "$driver"
+          uv sync --project validation --locked --python 3.14.4
+          cd validation
+          QUIXOTE_ADBC_DRIVER="$driver" uv run --no-sync pytest -q -rfEsxX tests/
+      - name: Compiler cache statistics
+        if: always()
+        run: prefix/ccache/ccache --show-stats --verbose || true
+      - name: Save compiler cache
+        if: (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && steps.ccache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: prefix/ccache-store
+          key: ${{ steps.ccache-restore.outputs.cache-primary-key }}

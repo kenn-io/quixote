@@ -3,6 +3,7 @@ name: Windows
 on:
   workflow_dispatch:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   # Builds on main leave a compiler cache that new pull requests start from.
   push:
     branches: [main]
@@ -11,7 +12,7 @@ concurrency:
   # A new push to a pull request replaces its unfinished run.
   # Serialize main runs so the next run starts from the previous run's cache;
   # a newer push replaces any older queued main run.
-  group: windows-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main') || github.run_id }}
+  group: windows-${{ (github.event_name == 'pull_request' && !((github.event.action != 'labeled' && (contains(github.event.pull_request.labels.*.name, 'run-windows') || contains(github.event.pull_request.labels.*.name, 'run-wheels'))) || (github.event.action == 'labeled' && (github.event.label.name == 'run-windows' || github.event.label.name == 'run-wheels'))) && format('skip-{0}', github.run_id)) || github.event.pull_request.number || (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main') || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -22,6 +23,10 @@ env:
 
 jobs:
   tests:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action != 'labeled' && (contains(github.event.pull_request.labels.*.name, 'run-windows') || contains(github.event.pull_request.labels.*.name, 'run-wheels'))) ||
+      (github.event.action == 'labeled' && (github.event.label.name == 'run-windows' || github.event.label.name == 'run-wheels'))
     runs-on: windows-2025
     env:
       CCACHE_DIR: ${{ github.workspace }}/prefix/ccache-store

@@ -542,15 +542,21 @@ For final candidate identity, qualification and eventual publication, follow
 
 ## Workspace upkeep
 
+The [CI workflow](../.github/workflows/ci.yml) runs on every pull request and
+every push to `main`: it builds the Linux Parquet preset with `ccache` and
+`mold`, runs CTest, audits SIMD emission, runs Python and tool tests, and runs
+the ADBC validation suite.
+
 The [wheel candidate workflow](../.github/workflows/wheels.yml) builds one sdist,
-then four repaired/tested cells on each of Linux and native Apple. It uses the
-existing release entry point, workspace-local uv interpreters and pinned local
-ccache/mold downloads. A final job runs `scripts/wheel_manifest.py` to reject
+then four repaired/tested cells on each of Linux, macOS, and Windows plus Linux
+and macOS standalone SDKs. A final job runs `scripts/wheel_manifest.py` to reject
 missing/extra cells, wrong source identities, failed receipts, changed module
 payloads and inconsistent metadata/tags/notices. Source, candidate and manifest
-artifacts are retained for seven days. There is no PyPI upload step. The workflow
-runs for pull requests or manual dispatch once available on the remote branch;
-current execution status is in [the development ledger](development-progress.md).
+artifacts are retained for seven days. There is no PyPI upload step. Both
+`wheels.yml` and the [Windows workflow](../.github/workflows/windows.yml) run
+automatically on pushes to `main` and manual dispatch; on pull requests they are
+opt-in via the `run-wheels` and `run-windows` labels (`run-wheels` enables both).
+Current execution status is in [the development ledger](development-progress.md).
 
 Disposable GitHub Actions jobs select an 8 GiB build budget, 4 GiB minimum free
 space and 2 GiB ccache through `GITHUB_ACTIONS=true`, including inside the Linux
