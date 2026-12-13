@@ -73,29 +73,32 @@ AI 9 HX 370 mini-PC with 28 GiB of RAM.
 === "ClickBench"
 
     <div class="qx-chart" markdown>
-    ![ClickBench total time across AMD EPYC 7763 (64 cores), Apple M5 Max (18 cores), and AMD Ryzen AI 9 HX 370 (12 cores) for Quixote SQL, DuckDB 2.0.1, and DataFusion 55.0](assets/clickbench-summary-light.svg#only-light)
-    ![ClickBench total time across AMD EPYC 7763 (64 cores), Apple M5 Max (18 cores), and AMD Ryzen AI 9 HX 370 (12 cores) for Quixote SQL, DuckDB 2.0.1, and DataFusion 55.0](assets/clickbench-summary-dark.svg#only-dark)
+    ![ClickBench total time across AMD EPYC 7763 (64 cores), Apple M5 Max (18 cores), and AMD Ryzen AI 9 HX 370 (12 cores) for Quixote SQL, DuckDB 2.0.1, DataFusion 55.0, and chDB 4.5.1](assets/clickbench-summary-light.svg#only-light)
+    ![ClickBench total time across AMD EPYC 7763 (64 cores), Apple M5 Max (18 cores), and AMD Ryzen AI 9 HX 370 (12 cores) for Quixote SQL, DuckDB 2.0.1, DataFusion 55.0, and chDB 4.5.1](assets/clickbench-summary-dark.svg#only-dark)
 
     <p class="qx-chart-note">
     All 43 ClickBench queries on the 100M-row <code>hits</code> dataset
-    (12 GiB of Zstd Parquet, unmodified SQL). Quixote SQL leads on Apple M5 Max
-    (<strong>8.54 s</strong> vs. DataFusion 10.40 s and DuckDB 10.65 s), on the
-    12-core Linux mini-PC (<strong>26.64 s</strong> vs. DuckDB 29.53 s), and on
-    EPYC at 8 and 16 cores; at 64 EPYC cores DuckDB leads (9.65 s vs. 11.54 s).
+    (12 GiB of Zstd Parquet). Quixote SQL leads on Apple M5 Max
+    (<strong>8.54 s</strong> vs. DataFusion 10.40 s, DuckDB 10.65 s, and chDB
+    17.83 s) and on the 12-core Linux mini-PC (<strong>26.64 s</strong> vs.
+    DuckDB 29.53 s, chDB 30.72 s, and DataFusion 52.94 s); on 64 EPYC cores
+    chDB leads (8.10 s) ahead of DuckDB (9.65 s), Quixote SQL (11.54 s), and
+    DataFusion (12.74 s).
     </p>
     </div>
 
 === "ClickBench scaling"
 
     <div class="qx-chart" markdown>
-    ![ClickBench total time from 8 to 64 cores on AMD EPYC 7763 for Quixote SQL, DuckDB 2.0.1, and DataFusion 55.0](assets/clickbench-scaling-light.svg#only-light)
-    ![ClickBench total time from 8 to 64 cores on AMD EPYC 7763 for Quixote SQL, DuckDB 2.0.1, and DataFusion 55.0](assets/clickbench-scaling-dark.svg#only-dark)
+    ![ClickBench total time from 8 to 64 cores on AMD EPYC 7763 for Quixote SQL, DuckDB 2.0.1, DataFusion 55.0, and chDB 4.5.1](assets/clickbench-scaling-light.svg#only-light)
+    ![ClickBench total time from 8 to 64 cores on AMD EPYC 7763 for Quixote SQL, DuckDB 2.0.1, DataFusion 55.0, and chDB 4.5.1](assets/clickbench-scaling-dark.svg#only-dark)
 
     <p class="qx-chart-note">
     ClickBench total time across 8 to 64 pinned physical cores on AMD EPYC 7763.
-    Quixote SQL leads at 8 cores (31.20 s) and 16 cores (19.06 s) and nearly
-    matches DuckDB at 32 cores (13.08 s vs. 12.57 s); high-cardinality string
-    <code>GROUP BY</code> scaling past 32 cores is an active focus area.
+    chDB leads at every thread count (8.10 s at 64 cores), while Quixote SQL
+    beats DuckDB and DataFusion at 8 cores (31.20 s) and 16 cores (19.06 s) and
+    nearly matches DuckDB at 32 cores (13.08 s vs. 12.57 s); high-cardinality
+    string <code>GROUP BY</code> scaling past 32 cores is an active focus area.
     </p>
     </div>
 
@@ -104,9 +107,9 @@ AI 9 HX 370 mini-PC with 28 GiB of RAM.
 | TPC-H SF 100 | EPYC 7763 (64c) | **10.93 s** | **13.69 s** | 15.92 s | 30.15 s | 52.11 s | 54.04 s |
 | TPC-H SF 100 | M5 Max (18c) | **16.25 s** | **17.51 s** | 21.85 s | 27.15 s | 41.49 s | 53.32 s |
 | TPC-H SF 100 | Ryzen AI 9 (12c) | **30.00 s** | **32.18 s** | 56.30 s | 69.95 s | 190.53 s | 385.07 s |
-| ClickBench | M5 Max (18c) | - | **8.54 s** | - | 10.65 s | 10.40 s | - |
-| ClickBench | EPYC 7763 (64c) | - | 11.54 s | - | **9.65 s** | 12.74 s | - |
-| ClickBench | Ryzen AI 9 (12c) | - | **26.64 s** | - | 29.53 s | 52.94 s | - |
+| ClickBench | M5 Max (18c) | - | **8.54 s** | - | 10.65 s | 10.40 s | 17.83 s |
+| ClickBench | EPYC 7763 (64c) | - | 11.54 s | - | 9.65 s | 12.74 s | **8.10 s** |
+| ClickBench | Ryzen AI 9 (12c) | - | **26.64 s** | - | 29.53 s | 52.94 s | 30.72 s |
 
 <div class="qx-actions" markdown>
 [Full benchmarks & per-query charts](benchmarks.md){ .md-button }

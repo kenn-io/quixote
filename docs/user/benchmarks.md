@@ -13,12 +13,13 @@ queries in **13.69 s** (2.4 GiB peak memory inside an 8 GiB per-query budget):
 hand-written plans (15.92 s). Hand-written Quixote plans finish the same 22
 queries in **10.93 s** (2.4 GiB peak memory).
 
-On ClickBench (100M rows, 100 Parquet files, 43 queries of unmodified SQL),
-Quixote SQL finishes in **8.54 s** on an 18-core Apple M5 Max (beating
-DataFusion at 10.40 s and DuckDB at 10.65 s), **26.64 s** on a 12-core AMD
-Ryzen AI 9 HX 370 mini-PC (beating DuckDB at 29.53 s and DataFusion at 52.94 s),
-and **11.54 s** on 64 EPYC cores (beating DataFusion at 12.74 s, behind DuckDB
-at 9.65 s; Quixote leads both at 8 and 16 cores).
+On ClickBench (100M rows, 100 Parquet files, 43 queries), Quixote SQL finishes
+in **8.54 s** on an 18-core Apple M5 Max (beating DataFusion at 10.40 s, DuckDB
+at 10.65 s, and chDB at 17.83 s), **26.64 s** on a 12-core AMD Ryzen AI 9 HX 370
+mini-PC (beating DuckDB at 29.53 s, chDB at 30.72 s, and DataFusion at 52.94 s),
+and **11.54 s** on 64 EPYC cores (beating DataFusion at 12.74 s, behind chDB at
+8.10 s and DuckDB at 9.65 s; Quixote beats DuckDB and DataFusion at 8 and 16
+cores, while chDB leads on EPYC at every thread count).
 
 ## TPC-H SF 100 at a glance (64 cores)
 
@@ -152,86 +153,87 @@ unmodified SQL and is verified on all 43 queries (`Q00` to `Q42`) against
 DuckDB reference answers before timing.
 
 <div class="qx-chart" markdown>
-![ClickBench total time across AMD EPYC 7763 (64 cores), Apple M5 Max (18 cores), and AMD Ryzen AI 9 HX 370 (12 cores) for Quixote SQL, DuckDB 2.0.1, and DataFusion 55.0](assets/clickbench-summary-light.svg#only-light)
-![ClickBench total time across AMD EPYC 7763 (64 cores), Apple M5 Max (18 cores), and AMD Ryzen AI 9 HX 370 (12 cores) for Quixote SQL, DuckDB 2.0.1, and DataFusion 55.0](assets/clickbench-summary-dark.svg#only-dark)
+![ClickBench total time across AMD EPYC 7763 (64 cores), Apple M5 Max (18 cores), and AMD Ryzen AI 9 HX 370 (12 cores) for Quixote SQL, DuckDB 2.0.1, DataFusion 55.0, and chDB 4.5.1](assets/clickbench-summary-light.svg#only-light)
+![ClickBench total time across AMD EPYC 7763 (64 cores), Apple M5 Max (18 cores), and AMD Ryzen AI 9 HX 370 (12 cores) for Quixote SQL, DuckDB 2.0.1, DataFusion 55.0, and chDB 4.5.1](assets/clickbench-summary-dark.svg#only-dark)
 </div>
 
-| Machine | Threads | Quixote SQL | DuckDB 2.0.1 | DataFusion 55.0 | Quixote peak |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| **Apple M5 Max** (18 cores, 128 GiB) | 18 | **8.54 s** | 10.65 s | 10.40 s | 4.6 GiB |
-| **Apple M5 Max** (18 cores, 128 GiB) | 8 | **14.85 s** | 18.09 s | 18.76 s | 4.5 GiB |
-| **Linux server** (AMD EPYC 7763, 64 cores) | 64 | 11.54 s | **9.65 s** | 12.74 s | 8.4 GiB |
-| **Linux server** (AMD EPYC 7763, 64 cores) | 32 | 13.08 s | **12.57 s** | 16.39 s | 5.7 GiB |
-| **Linux server** (AMD EPYC 7763, 64 cores) | 16 | **19.06 s** | 21.41 s | 25.89 s | 4.6 GiB |
-| **Linux server** (AMD EPYC 7763, 64 cores) | 8 | **31.20 s** | 40.79 s | 47.77 s | 4.5 GiB |
-| **Linux mini-PC** (Ryzen AI 9 HX 370, 12 cores) | 12 | **26.64 s** | 29.53 s | 52.94 s | 4.5 GiB |
-| **Linux mini-PC** (Ryzen AI 9 HX 370, 12 cores) | 8 | **28.39 s** | 32.77 s | 54.72 s | 4.5 GiB |
+| Machine | Threads | Quixote SQL | DuckDB 2.0.1 | DataFusion 55.0 | chDB 4.5.1 | Quixote peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Apple M5 Max** (18 cores, 128 GiB) | 18 | **8.54 s** | 10.65 s | 10.40 s | 17.83 s | 4.6 GiB |
+| **Apple M5 Max** (18 cores, 128 GiB) | 8 | **14.85 s** | 18.09 s | 18.76 s | 17.19 s | 4.5 GiB |
+| **Linux server** (AMD EPYC 7763, 64 cores) | 64 | 11.54 s | 9.65 s | 12.74 s | **8.10 s** | 8.4 GiB |
+| **Linux server** (AMD EPYC 7763, 64 cores) | 32 | 13.08 s | 12.57 s | 16.39 s | **9.45 s** | 5.7 GiB |
+| **Linux server** (AMD EPYC 7763, 64 cores) | 16 | 19.06 s | 21.41 s | 25.89 s | **14.67 s** | 4.6 GiB |
+| **Linux server** (AMD EPYC 7763, 64 cores) | 8 | 31.20 s | 40.79 s | 47.77 s | **26.06 s** | 4.5 GiB |
+| **Linux mini-PC** (Ryzen AI 9 HX 370, 12 cores) | 12 | **26.64 s** | 29.53 s | 52.94 s | 30.72 s | 4.5 GiB |
+| **Linux mini-PC** (Ryzen AI 9 HX 370, 12 cores) | 8 | **28.39 s** | 32.77 s | 54.72 s | 30.62 s | 4.5 GiB |
 
 <div class="qx-chart" markdown>
-![ClickBench total time from 8 to 64 cores on AMD EPYC 7763 for Quixote SQL, DuckDB 2.0.1, and DataFusion 55.0](assets/clickbench-scaling-light.svg#only-light)
-![ClickBench total time from 8 to 64 cores on AMD EPYC 7763 for Quixote SQL, DuckDB 2.0.1, and DataFusion 55.0](assets/clickbench-scaling-dark.svg#only-dark)
+![ClickBench total time from 8 to 64 cores on AMD EPYC 7763 for Quixote SQL, DuckDB 2.0.1, DataFusion 55.0, and chDB 4.5.1](assets/clickbench-scaling-light.svg#only-light)
+![ClickBench total time from 8 to 64 cores on AMD EPYC 7763 for Quixote SQL, DuckDB 2.0.1, DataFusion 55.0, and chDB 4.5.1](assets/clickbench-scaling-dark.svg#only-dark)
 </div>
 
-On Apple M5 Max (18 and 8 threads), the 12-core Linux mini-PC (12 and 8 cores),
-and EPYC at 8 and 16 cores, Quixote SQL finishes faster than both DuckDB and
-DataFusion with zero disk spilling inside its 16 GiB per-query budget. At 32
-EPYC cores Quixote nearly matches DuckDB (13.08 s vs. 12.57 s), and at 64 cores
-DuckDB pulls ahead (9.65 s vs. 11.54 s) because Quixote's high-cardinality
-string `GROUP BY` and `COUNT(DISTINCT)` queries (`Q12` to `Q18`, `Q32` to `Q34`)
-flatten past 32 cores. chDB 4.5.1 is omitted from ClickBench because it fails
-`Q03` verification (`AVG(UserID)` overflows signed 64-bit integer summation).
+On Apple M5 Max (18 and 8 threads) and the 12-core Linux mini-PC (12 and 8
+cores), Quixote SQL finishes faster than DuckDB, DataFusion, and chDB with zero
+disk spilling inside its 16 GiB per-query budget. On Apple M5 Max at 18 threads,
+Quixote SQL leads chDB on 25 of 43 queries (and chDB spends 7.47 s on `Q28`'s
+regular expression on Arm, compared to 0.90 s in Quixote and 0.67 s in chDB on
+x86-64). On the 64-core EPYC server, chDB leads at every thread count (8.10 s at
+64 cores and 9.45 s at 32 cores), Quixote SQL beats DuckDB and DataFusion at 8
+and 16 cores, and high-cardinality string `GROUP BY` and `COUNT(DISTINCT)`
+queries (`Q12` to `Q18`, `Q32` to `Q34`) flatten past 32 cores in Quixote.
 
 <details markdown="1">
 <summary>Per-query ClickBench breakdown (Q00 to Q42, EPYC 64 cores and Apple M5 Max 18 cores)</summary>
 
 Median time per query across 3 runs (43/43 verified).
 
-| Query | EPYC Qx SQL | EPYC DuckDB | EPYC DataFusion | EPYC Qx peak | M5 Max Qx SQL | M5 Max DuckDB | M5 Max DataFusion |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Q00 | 18 ms | 47 ms | 2 ms | 0 MiB | 9 ms | 15 ms | 2 ms |
-| Q01 | 24 ms | 45 ms | 37 ms | 13 MiB | 17 ms | 15 ms | 8 ms |
-| Q02 | 33 ms | 45 ms | 39 ms | 15 MiB | 26 ms | 31 ms | 19 ms |
-| Q03 | 39 ms | 40 ms | 35 ms | 79 MiB | 38 ms | 34 ms | 20 ms |
-| Q04 | 125 ms | 99 ms | 149 ms | 563 MiB | 86 ms | 102 ms | 138 ms |
-| Q05 | 337 ms | 142 ms | 186 ms | 1.1 GiB | 239 ms | 154 ms | 147 ms |
-| Q06 | 27 ms | 37 ms | 3 ms | 10 MiB | 19 ms | 17 ms | 1 ms |
-| Q07 | 28 ms | 47 ms | 41 ms | 13 MiB | 18 ms | 15 ms | 8 ms |
-| Q08 | 167 ms | 130 ms | 188 ms | 870 MiB | 119 ms | 139 ms | 196 ms |
-| Q09 | 196 ms | 169 ms | 362 ms | 876 MiB | 172 ms | 202 ms | 240 ms |
-| Q10 | 70 ms | 60 ms | 63 ms | 146 MiB | 69 ms | 48 ms | 37 ms |
-| Q11 | 73 ms | 66 ms | 65 ms | 179 MiB | 79 ms | 58 ms | 43 ms |
-| Q12 | 420 ms | 147 ms | 200 ms | 1.4 GiB | 181 ms | 155 ms | 147 ms |
-| Q13 | 709 ms | 247 ms | 317 ms | 1.7 GiB | 312 ms | 267 ms | 222 ms |
-| Q14 | 377 ms | 156 ms | 203 ms | 1.5 GiB | 186 ms | 178 ms | 150 ms |
-| Q15 | 328 ms | 129 ms | 164 ms | 1.3 GiB | 184 ms | 142 ms | 162 ms |
-| Q16 | 502 ms | 276 ms | 366 ms | 2.3 GiB | 405 ms | 354 ms | 344 ms |
-| Q17 | 623 ms | 297 ms | 348 ms | 2.3 GiB | 397 ms | 282 ms | 351 ms |
-| Q18 | 946 ms | 486 ms | 757 ms | 4.4 GiB | 597 ms | 585 ms | 722 ms |
-| Q19 | 30 ms | 37 ms | 35 ms | 78 MiB | 35 ms | 14 ms | 14 ms |
-| Q20 | 184 ms | 325 ms | 357 ms | 106 MiB | 236 ms | 449 ms | 310 ms |
-| Q21 | 201 ms | 311 ms | 356 ms | 184 MiB | 268 ms | 413 ms | 302 ms |
-| Q22 | 209 ms | 447 ms | 700 ms | 382 MiB | 320 ms | 631 ms | 531 ms |
-| Q23 | 237 ms | 219 ms | 2.17 s | 182 MiB | 276 ms | 152 ms | 1.74 s |
-| Q24 | 72 ms | 64 ms | 67 ms | 259 MiB | 114 ms | 42 ms | 22 ms |
-| Q25 | 66 ms | 88 ms | 105 ms | 238 MiB | 66 ms | 95 ms | 61 ms |
-| Q26 | 75 ms | 65 ms | 64 ms | 253 MiB | 115 ms | 46 ms | 22 ms |
-| Q27 | 241 ms | 292 ms | 359 ms | 209 MiB | 314 ms | 369 ms | 293 ms |
-| Q28 | 571 ms | 2.00 s | 993 ms | 3.6 GiB | 895 ms | 2.84 s | 1.25 s |
-| Q29 | 32 ms | 62 ms | 56 ms | 14 MiB | 24 ms | 30 ms | 22 ms |
-| Q30 | 357 ms | 161 ms | 197 ms | 1.4 GiB | 170 ms | 196 ms | 148 ms |
-| Q31 | 339 ms | 237 ms | 265 ms | 2.9 GiB | 169 ms | 231 ms | 155 ms |
-| Q32 | 949 ms | 588 ms | 817 ms | 8.4 GiB | 467 ms | 512 ms | 595 ms |
-| Q33 | 1.08 s | 671 ms | 870 ms | 4.7 GiB | 775 ms | 746 ms | 829 ms |
-| Q34 | 1.02 s | 676 ms | 908 ms | 4.7 GiB | 777 ms | 799 ms | 811 ms |
-| Q35 | 256 ms | 109 ms | 147 ms | 913 MiB | 159 ms | 127 ms | 146 ms |
-| Q36 | 95 ms | 93 ms | 146 ms | 124 MiB | 34 ms | 35 ms | 42 ms |
-| Q37 | 60 ms | 93 ms | 105 ms | 19 MiB | 20 ms | 20 ms | 17 ms |
-| Q38 | 58 ms | 90 ms | 109 ms | 14 MiB | 20 ms | 20 ms | 26 ms |
-| Q39 | 285 ms | 179 ms | 233 ms | 185 MiB | 94 ms | 57 ms | 82 ms |
-| Q40 | 28 ms | 65 ms | 55 ms | 17 MiB | 12 ms | 10 ms | 8 ms |
-| Q41 | 26 ms | 60 ms | 53 ms | 12 MiB | 12 ms | 11 ms | 8 ms |
-| Q42 | 27 ms | 54 ms | 50 ms | 8 MiB | 12 ms | 11 ms | 7 ms |
-| **Total** | **11.54 s** | **9.65 s** | **12.74 s** | **8.4 GiB** | **8.54 s** | **10.65 s** | **10.40 s** |
+| Query | EPYC Qx SQL | EPYC DuckDB | EPYC DataFusion | EPYC chDB | EPYC Qx peak | M5 Max Qx SQL | M5 Max DuckDB | M5 Max DataFusion | M5 Max chDB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q00 | 18 ms | 47 ms | 2 ms | 33 ms | 0 MiB | 9 ms | 15 ms | 2 ms | 36 ms |
+| Q01 | 24 ms | 45 ms | 37 ms | 34 ms | 13 MiB | 17 ms | 15 ms | 8 ms | 20 ms |
+| Q02 | 33 ms | 45 ms | 39 ms | 41 ms | 15 MiB | 26 ms | 31 ms | 19 ms | 33 ms |
+| Q03 | 39 ms | 40 ms | 35 ms | 51 ms | 79 MiB | 38 ms | 34 ms | 20 ms | 34 ms |
+| Q04 | 125 ms | 99 ms | 149 ms | 56 ms | 563 MiB | 86 ms | 102 ms | 138 ms | 58 ms |
+| Q05 | 337 ms | 142 ms | 186 ms | 104 ms | 1.1 GiB | 239 ms | 154 ms | 147 ms | 141 ms |
+| Q06 | 27 ms | 37 ms | 3 ms | 9 ms | 10 MiB | 19 ms | 17 ms | 1 ms | 8 ms |
+| Q07 | 28 ms | 47 ms | 41 ms | 36 ms | 13 MiB | 18 ms | 15 ms | 8 ms | 28 ms |
+| Q08 | 167 ms | 130 ms | 188 ms | 177 ms | 870 MiB | 119 ms | 139 ms | 196 ms | 268 ms |
+| Q09 | 196 ms | 169 ms | 362 ms | 206 ms | 876 MiB | 172 ms | 202 ms | 240 ms | 372 ms |
+| Q10 | 70 ms | 60 ms | 63 ms | 64 ms | 146 MiB | 69 ms | 48 ms | 37 ms | 77 ms |
+| Q11 | 73 ms | 66 ms | 65 ms | 67 ms | 179 MiB | 79 ms | 58 ms | 43 ms | 78 ms |
+| Q12 | 420 ms | 147 ms | 200 ms | 187 ms | 1.4 GiB | 181 ms | 155 ms | 147 ms | 219 ms |
+| Q13 | 709 ms | 247 ms | 317 ms | 258 ms | 1.7 GiB | 312 ms | 267 ms | 222 ms | 318 ms |
+| Q14 | 377 ms | 156 ms | 203 ms | 178 ms | 1.5 GiB | 186 ms | 178 ms | 150 ms | 239 ms |
+| Q15 | 328 ms | 129 ms | 164 ms | 116 ms | 1.3 GiB | 184 ms | 142 ms | 162 ms | 164 ms |
+| Q16 | 502 ms | 276 ms | 366 ms | 290 ms | 2.3 GiB | 405 ms | 354 ms | 344 ms | 481 ms |
+| Q17 | 623 ms | 297 ms | 348 ms | 107 ms | 2.3 GiB | 397 ms | 282 ms | 351 ms | 236 ms |
+| Q18 | 946 ms | 486 ms | 757 ms | 454 ms | 4.4 GiB | 597 ms | 585 ms | 722 ms | 740 ms |
+| Q19 | 30 ms | 37 ms | 35 ms | 14 ms | 78 MiB | 35 ms | 14 ms | 14 ms | 9 ms |
+| Q20 | 184 ms | 325 ms | 357 ms | 265 ms | 106 MiB | 236 ms | 449 ms | 310 ms | 473 ms |
+| Q21 | 201 ms | 311 ms | 356 ms | 169 ms | 184 MiB | 268 ms | 413 ms | 302 ms | 224 ms |
+| Q22 | 209 ms | 447 ms | 700 ms | 352 ms | 382 MiB | 320 ms | 631 ms | 531 ms | 544 ms |
+| Q23 | 237 ms | 219 ms | 2.17 s | 150 ms | 182 MiB | 276 ms | 152 ms | 1.74 s | 52 ms |
+| Q24 | 72 ms | 64 ms | 67 ms | 28 ms | 259 MiB | 114 ms | 42 ms | 22 ms | 13 ms |
+| Q25 | 66 ms | 88 ms | 105 ms | 131 ms | 238 MiB | 66 ms | 95 ms | 61 ms | 171 ms |
+| Q26 | 75 ms | 65 ms | 64 ms | 27 ms | 253 MiB | 115 ms | 46 ms | 22 ms | 12 ms |
+| Q27 | 241 ms | 292 ms | 359 ms | 540 ms | 209 MiB | 314 ms | 369 ms | 293 ms | 446 ms |
+| Q28 | 571 ms | 2.00 s | 993 ms | 668 ms | 3.6 GiB | 895 ms | 2.84 s | 1.25 s | 7.47 s |
+| Q29 | 32 ms | 62 ms | 56 ms | 58 ms | 14 MiB | 24 ms | 30 ms | 22 ms | 53 ms |
+| Q30 | 357 ms | 161 ms | 197 ms | 166 ms | 1.4 GiB | 170 ms | 196 ms | 148 ms | 344 ms |
+| Q31 | 339 ms | 237 ms | 265 ms | 198 ms | 2.9 GiB | 169 ms | 231 ms | 155 ms | 284 ms |
+| Q32 | 949 ms | 588 ms | 817 ms | 537 ms | 8.4 GiB | 467 ms | 512 ms | 595 ms | 919 ms |
+| Q33 | 1.08 s | 671 ms | 870 ms | 875 ms | 4.7 GiB | 775 ms | 746 ms | 829 ms | 1.82 s |
+| Q34 | 1.02 s | 676 ms | 908 ms | 850 ms | 4.7 GiB | 777 ms | 799 ms | 811 ms | 1.18 s |
+| Q35 | 256 ms | 109 ms | 147 ms | 93 ms | 913 MiB | 159 ms | 127 ms | 146 ms | 114 ms |
+| Q36 | 95 ms | 93 ms | 146 ms | 82 ms | 124 MiB | 34 ms | 35 ms | 42 ms | 33 ms |
+| Q37 | 60 ms | 93 ms | 105 ms | 59 ms | 19 MiB | 20 ms | 20 ms | 17 ms | 17 ms |
+| Q38 | 58 ms | 90 ms | 109 ms | 76 ms | 14 MiB | 20 ms | 20 ms | 26 ms | 22 ms |
+| Q39 | 285 ms | 179 ms | 233 ms | 152 ms | 185 MiB | 94 ms | 57 ms | 82 ms | 53 ms |
+| Q40 | 28 ms | 65 ms | 55 ms | 54 ms | 17 MiB | 12 ms | 10 ms | 8 ms | 13 ms |
+| Q41 | 26 ms | 60 ms | 53 ms | 45 ms | 12 MiB | 12 ms | 11 ms | 8 ms | 11 ms |
+| Q42 | 27 ms | 54 ms | 50 ms | 38 ms | 8 MiB | 12 ms | 11 ms | 7 ms | 8 ms |
+| **Total** | **11.54 s** | **9.65 s** | **12.74 s** | **8.10 s** | **8.4 GiB** | **8.54 s** | **10.65 s** | **10.40 s** | **17.83 s** |
 
 </details>
 
@@ -340,12 +342,16 @@ keys without checking. DuckDB, DataFusion, and chDB read the same Parquet files
 without declared keys. ClickBench uses a single flat `hits` table with no
 declared keys.
 
-**chDB SQL notes (TPC-H).** chDB runs embedded ClickHouse over the same local
-Parquet files with stock analyzer and Parquet reader defaults. The TPC-H runner
-enables `join_use_nulls=1` so Q13's `LEFT OUTER JOIN` keeps SQL `NULL`
-semantics for unmatched orders, and casts the final 2-row denominator in Q08
+**chDB SQL notes.** chDB runs embedded ClickHouse over the same local Parquet
+files with stock analyzer and Parquet reader defaults. The TPC-H runner enables
+`join_use_nulls=1` so Q13's `LEFT OUTER JOIN` keeps SQL `NULL` semantics for
+unmatched orders, and casts the final 2-row denominator in Q08
 (`CAST(sum(volume) AS DOUBLE)`) so ClickHouse's `Decimal(38,4)` division does
-not truncate `mkt_share` to 4 decimal places.
+not truncate `mkt_share` to 4 decimal places. On ClickBench, `bench_chdb.py`
+casts `UserID` to `Float64` in Q03 (ClickHouse accumulates `AVG(Int64)` into a
+64-bit integer sum that wraps on 100M 64-bit IDs) and uses ClickHouse string
+escaping (`\\.` and `\\1`) with `[^\\n]*` in Q28 so RE2 matches standard
+non-newline `.` semantics without disabling ClickHouse's fast regex path.
 
 **Threads and pinning.** On Linux, "N cores" means the engine is set to N
 threads and pinned with `numactl` to N physical cores and local memory on one
@@ -386,7 +392,7 @@ hashes) are archived on the
 - EPYC 7763 TPC-H SF 100 Quixote plans and SQL (`1` to `64` cores, commit `95e5d5f`): `tpch/sf100-scaling/2026-12-13-95e5d5f` (overlaid onto same-host, same-dataset baselines `2026-12-06-polars-2.2.0`, `2026-12-08-chdb-4.5.1`, and `2026-12-05-755d70a`)
 - Apple M5 Max TPC-H SF 1, SF 10, and SF 100 (`18` and `8` threads): `tpch/m5max/2026-12-13-95e5d5f` overlaid onto same-host six-engine baselines `tpch/m5max/2026-12-13-f263f51`
 - Linux mini-PC TPC-H SF 1, SF 10, and SF 100 (`12` and `8` cores): `tpch/ryzen-ai-9-hx-370/2026-12-13-95e5d5f` overlaid onto same-host six-engine baselines `tpch/ryzen-ai-9-hx-370/2026-12-13-f263f51`
-- ClickBench partitioned-100 (`43` queries, `Q00` to `Q42`): `clickbench/epyc-7763/2026-12-13-95e5d5f`, `clickbench/m5max/2026-12-13-95e5d5f`, and `clickbench/ryzen-ai-9-hx-370/2026-12-13-95e5d5f` overlaid onto their matching `2026-12-13-f263f51` baselines
+- ClickBench partitioned-100 (`43` queries, `Q00` to `Q42`): `clickbench/epyc-7763/2026-12-13-95e5d5f`, `clickbench/m5max/2026-12-13-95e5d5f`, and `clickbench/ryzen-ai-9-hx-370/2026-12-13-95e5d5f` overlaid onto their matching `2026-12-13-f263f51` and `2026-12-13-chdb-d9751f2` baselines
 
 `scripts/render_benchmark_charts.py` regenerates every light and dark SVG on
 this page directly from a checkout of `benchmark-data`.
