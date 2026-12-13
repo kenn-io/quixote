@@ -330,12 +330,12 @@ class RawArray {
     data_[size_++] = value;
   }
 
- private:
   void Release() noexcept {
     if (data_) resource_->deallocate(data_, capacity_ * sizeof(T), alignof(T));
     data_ = nullptr;
     size_ = capacity_ = 0;
   }
+ private:
   std::pmr::memory_resource* resource_;
   T* data_ = nullptr;
   size_t size_ = 0, capacity_ = 0;
@@ -456,6 +456,20 @@ class IntegerIndex {
     return row + 1 < first_.size() && first_[row] == first_[row + 1] ? row + 1 : missing;
   }
   bool ordered() const { return ordered_; }
+
+  // Once filters have consumed the staged keys, a direct lookup only needs
+  // its slots (or sequence bounds). Paired slots still compare the second key.
+  void FinishBuild(RawArray<uint32_t>& next) {
+    std::pmr::vector<Chunk>(first_.resource()).swap(chunks_);
+    if (!consecutive_ && slots_.empty()) return;
+    if (!paired_) {
+      // Partition writers reserve links before they know about duplicates.
+      if (slots_need_next_ && populated_.load(std::memory_order_relaxed) == first_.size())
+        next.Release();
+      if (!consecutive_) std::pmr::vector<uint32_t>(first_.resource()).swap(payload_);
+    }
+    first_.Release();
+  }
 
   void Append(const Batch& batch, const std::vector<std::size_t>& keys, uint32_t base,
               Lookup& s, QueryState& query) {
@@ -994,7 +1008,7 @@ class IntegerIndex {
       const auto slots = std::span(slots_).first(slots_.size() - size_t(paired_));
       LookupJoinSlots(slots, range_.low, std::span(lanes.first).first(count), s.groups.data());
       if (paired_) {
-        if (first_.size() >= kPrefetchRows) {
+        if (second_.size() >= kPrefetchRows) {
           for (const auto row : std::span(s.groups).first(count)) {
             if (row == missing) continue;
             __builtin_prefetch(second_.data() + row, 0, 1);
@@ -1303,7 +1317,8 @@ class BuildStore {
   // Returns the empty bitmap for that test, or null when the join needs its
   // index. With defer_zero the caller clears the words before inserting.
   std::shared_ptr<RuntimeFilter> MakeMembershipBitmap(const JoinFilters* filters,
-      const std::shared_ptr<BudgetResource>& resource, QueryState& query, bool defer_zero) const {
+      const std::shared_ptr<BudgetResource>& resource, QueryState& query, bool defer_zero,
+      bool from_batches = false) const {
     if (!filters || filters->probe_gate || !plan_.left.input->scan || plan_.filter ||
         !integer_.enabled || plan_.right_keys.size() != 1) return {};
     const bool inner = plan_.type == JoinType::Inner;
@@ -1311,18 +1326,34 @@ class BuildStore {
       if (!plan_.schema.fields.empty() &&
           (plan_.output_columns.empty() || plan_.output_columns.back() >= plan_.left.plan->schema.fields.size()))
         return {};
-    } else if (plan_.type != JoinType::LeftSemi) return {};
-    const auto range = integer_.range();
-    const auto values = integer_.Values(0);
-    if (values.empty()) return {};
-    const auto cap = FilterCapacity(values.size(), query);
+    } else if (from_batches || plan_.type != JoinType::LeftSemi) return {};
+    auto range = integer_.range();
+    const auto count = from_batches ? rows_.size() : integer_.Values(0).size();
+    if (!count) return {};
+    if (from_batches) {
+      // Small builds also supply the scan with a sorted list of keys.
+      if (count <= RuntimeFilter::kMaxPruningKeys) return {};
+      // A projected inner join can often fill the map straight from the
+      // retained batches. Endpoints only size the attempt. A missed interior
+      // extreme fails the same distinct-count check as a duplicate.
+      const auto key = plan_.right_keys.front();
+      const auto type = plan_.right.plan->schema.fields[key].type;
+      for (const auto& batch : batches_) {
+        const auto& col = Columns(batch)[key];
+        if (col.validity.size() || query.IsTerminal()) return {};
+        range.Include(static_cast<int64_t>(KeyValue(type, col, 0)));
+        range.Include(static_cast<int64_t>(KeyValue(type, col, batch.num_rows() - 1)));
+      }
+      if (Int128(range.high) - range.low + 1 < count) return {};
+    }
+    const auto cap = FilterCapacity(count, query);
     const auto words = (uint64_t(range.high) - uint64_t(range.low)) / 64 + 1;
     if (words > std::bit_floor(cap / 8)) return {};
     std::shared_ptr<RuntimeFilter> bitmap;
     try {
       // The exact bitmap can replace both the lookup index and the gather.
       bitmap = std::allocate_shared<RuntimeFilter>(ResourceAllocator<RuntimeFilter>(resource),
-          range.low, range.high, values.size(), cap, resource.get(), inner && words <= (1 << 19), defer_zero);
+          range.low, range.high, count, cap, resource.get(), inner && words <= (1 << 19), defer_zero);
     } catch (const EngineError& error) {
       if (error.code() == ErrorCode::ResourceLimit) return {};
       throw;
@@ -1336,7 +1367,8 @@ class BuildStore {
   // or a scan that the filter would not reduce.
   bool PublishMembership(JoinFilters& filters, std::shared_ptr<RuntimeFilter> bitmap) const {
     const auto values = integer_.Values(0);
-    if (plan_.type == JoinType::Inner && bitmap->distinct_keys() != values.size()) return false;
+    const auto count = values.empty() ? rows_.size() : values.size();
+    if (plan_.type == JoinType::Inner && bitmap->distinct_keys() != count) return false;
     auto& binding = filters.keys.front();
     bitmap->SetPruningKeys(values);
     if (!filters.scan->NeedsRuntimeFilter(binding.source_column, *bitmap)) return false;
@@ -1346,6 +1378,10 @@ class BuildStore {
 
   bool TryScanMembership(JoinFilters* filters, const std::shared_ptr<BudgetResource>& resource,
                          QueryState& query) {
+    // Retry a failed direct build only when extraction found a wider range.
+    // The corrected bitmap can fit a budget too small for a lookup index.
+    const auto range = integer_.range();
+    if (range.low == attempted_range_.low && range.high == attempted_range_.high) return false;
     auto bitmap = MakeMembershipBitmap(filters, resource, query, false);
     if (!bitmap) return false;
     const auto values = integer_.Values(0);
@@ -1361,14 +1397,16 @@ class BuildStore {
   // settles it. Returns the task counts, or nothing when the join needs its
   // index.
   std::optional<std::pair<size_t, size_t>> PrepareScanMembership(JoinFilters* filters,
-      const std::shared_ptr<BudgetResource>& resource, size_t contexts, QueryState& query) {
-    auto bitmap = MakeMembershipBitmap(filters, resource, query, true);
+      const std::shared_ptr<BudgetResource>& resource, size_t contexts, QueryState& query,
+      bool from_batches) {
+    auto bitmap = MakeMembershipBitmap(filters, resource, query, true, from_batches);
     if (!bitmap) return {};
+    if (from_batches) attempted_range_ = {bitmap->low, bitmap->high};
     parallel_filters_.clear();
     filter_zero_tasks_.clear();
     filter_insert_tasks_.clear();
     parallel_filters_.push_back(ParallelFilter{0, 0, bitmap, false});
-    AddFilterTasks(0, *bitmap, integer_.Values(0).size(), contexts);
+    AddFilterTasks(0, *bitmap, from_batches ? rows_.size() : integer_.Values(0).size(), contexts);
     filter_insert_distinct_.assign(filter_insert_tasks_.size(), 0);
     return std::pair{filter_zero_tasks_.size(), filter_insert_tasks_.size()};
   }
@@ -1508,6 +1546,22 @@ class BuildStore {
     auto& pf = parallel_filters_[t.pf_index];
     const auto values = integer_.Values(pf.key);
     uint64_t added = 0;
+    if (values.empty()) {
+      std::array<int64_t, kLookup> keys;
+      const auto key = plan_.right_keys[pf.key];
+      const auto type = plan_.right.plan->schema.fields[key].type;
+      for (size_t pos = t.key_begin; pos < t.key_end;) {
+        if (query.IsTerminal()) return;
+        const auto row = rows_[pos];
+        const auto& batch = batches_[row.batch];
+        const auto n = std::min<size_t>({kLookup, t.key_end - pos, batch.num_rows() - row.offset});
+        LoadKey(Columns(batch)[key], type, row.offset, n, keys.data());
+        added += pf.filter->InsertRangeAtomic(std::span(keys).first(n));
+        pos += n;
+      }
+      filter_insert_distinct_[task] = added;
+      return;
+    }
     for (size_t pos = t.key_begin; pos < t.key_end; pos += 32768) {
       if (query.IsTerminal()) return;
       const size_t n = std::min<size_t>(32768, t.key_end - pos);
@@ -1540,6 +1594,7 @@ class BuildStore {
     integer_.Extract(task, batches_, plan_.right_keys, rows_, s, query);
   }
   void FinishExtract() { integer_.FinishExtract(); }
+  void FinishBuild() { integer_.FinishBuild(next_); }
 
   size_t Prepare(size_t contexts, const JoinFilters* filters, QueryState& query) {
     const auto partitions = integer_.Prepare(contexts, filters, query, next_);
@@ -1839,6 +1894,7 @@ class BuildStore {
   RawArray<uint32_t> next_;
   std::pmr::vector<Chain> chains_;
   SwissTable index_;
+  KeyRange attempted_range_;
   std::pmr::vector<ParallelFilter> parallel_filters_;
   std::pmr::vector<FilterZeroTask> filter_zero_tasks_;
   std::pmr::vector<FilterInsertTask> filter_insert_tasks_;
@@ -2535,6 +2591,7 @@ class JoinState {
       // index may consume them.
       auto complete_publish = [&] {
         if (!query.IsTerminal()) {
+          store_->FinishBuild();
           built = true;
           if (filters && filters->probe_gate) *filters->probe_gate = true;
         }
@@ -2582,19 +2639,29 @@ class JoinState {
         }
         return InvokeResult::Ready;
       };
+      auto start_membership = [&](bool from_batches) {
+        const auto tasks = store_->PrepareScanMembership(filters, resource_, locals_.size(), query, from_batches);
+        if (!tasks) return false;
+        membership_zero_tasks_.store(tasks->first, std::memory_order_release);
+        membership_insert_tasks_.store(tasks->second, std::memory_order_release);
+        build_phase_.store(tasks->first ? BuildPhase::MembershipZero : BuildPhase::MembershipInsert,
+                           std::memory_order_release);
+        return true;
+      };
+      auto start_extract = [&] {
+        deferred_keys_ = false;
+        const auto tasks = store_->PrepareExtract(locals_.size(), query);
+        if (!tasks) return false;
+        extract_tasks_.store(tasks, std::memory_order_release);
+        build_phase_.store(BuildPhase::Extract, std::memory_order_release);
+        return true;
+      };
       auto finalize_index = [&]() -> InvokeResult {
         if (TrackMatchedRight(plan_.type)) matched_build_.Resize(store_->row_count());
-        if (store_->CanParallelMakeFilters(locals_.size())) {
-          // A large build fills the membership bitmap on every context.
-          const auto tasks = store_->PrepareScanMembership(filters, resource_, locals_.size(), query);
-          if (query.IsTerminal()) return InvokeResult::Cancelled;
-          if (tasks) {
-            membership_zero_tasks_.store(tasks->first, std::memory_order_release);
-            membership_insert_tasks_.store(tasks->second, std::memory_order_release);
-            build_phase_.store(tasks->first ? BuildPhase::MembershipZero : BuildPhase::MembershipInsert,
-                               std::memory_order_release);
-            return InvokeResult::Ready;
-          }
+        // Each parallel phase has one set of task counters. A retry after
+        // extraction uses the serial path.
+        if (!membership_insert_tasks_ && store_->CanParallelMakeFilters(locals_.size())) {
+          if (start_membership(false)) return InvokeResult::Ready;
         } else {
           filter_only_ = store_->TryScanMembership(filters, resource_, query);
         }
@@ -2688,14 +2755,11 @@ class JoinState {
               sequence_.reset();
             }
             if (deferred_keys_ && store_->row_count()) {
-              const auto tasks = store_->PrepareExtract(locals_.size(), query);
-              if (query.IsTerminal()) return InvokeResult::Cancelled;
-              if (tasks) {
-                extract_tasks_.store(tasks, std::memory_order_release);
-                build_phase_.store(BuildPhase::Extract, std::memory_order_release);
+              if (start_membership(true) || start_extract()) {
                 wake = true;
                 break;
               }
+              if (query.IsTerminal()) return InvokeResult::Cancelled;
             }
             const auto result = finalize_index();
             if (result == InvokeResult::Cancelled) return result;
@@ -2749,8 +2813,10 @@ class JoinState {
         if (completed_membership_insert_.fetch_add(1, std::memory_order_acq_rel) + 1 == total) {
           if (query.IsTerminal()) return InvokeResult::Cancelled;
           filter_only_ = store_->FinishScanMembership(*filters);
-          const auto result = finish_index();
-          if (result == InvokeResult::Cancelled) return result;
+          if (filter_only_ || !deferred_keys_ || !start_extract()) {
+            const auto result = finish_index();
+            if (result == InvokeResult::Cancelled) return result;
+          }
           wake = true;
         }
       } else if (phase_state == BuildPhase::FilterZero) {

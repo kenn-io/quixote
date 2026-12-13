@@ -23,8 +23,11 @@ class RuntimeFilter {
   ~RuntimeFilter() { ReleaseWords(); }
   void ClearRange(size_t begin, size_t end);
   void Insert(int64_t key);
+  // Exact maps count newly inserted keys in [low, high]. A caller using
+  // sampled bounds must check that count before publishing the map.
   uint64_t InsertRangeAtomic(std::span<const int64_t> keys);
   void AddDistinct(uint64_t count) { distinct_ += count; }
+  static constexpr size_t kMaxPruningKeys = 64;
   void SetPruningKeys(std::span<const int64_t> complete_keys);
   bool MayMatchRange(int64_t first, int64_t last) const;
   bool Contains(int64_t key) const;

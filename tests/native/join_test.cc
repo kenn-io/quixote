@@ -12,6 +12,7 @@
 #include "query.h"
 #include "quixote/error.h"
 #include "runtime_factory.h"
+#include "runtime_filter.h"
 #include "quixote/query.h"
 #include "string_ops.h"
 
@@ -69,6 +70,34 @@ void ConsecutiveBuildWithinBudget() {
       {FixtureBatch(schema, {{49999, -50000, 0, 50000}})}));
   auto result = probe.Join(build, {"k"}, {"k"}, JoinType::Left).Collect();
   CHECK(Values(result, 1) == (std::vector<Cell>{49999, -50000, 0, {}}));
+}
+
+void OverlappingFilterWords() {
+  // Both inserts cross word boundaries and revisit bits set by the other.
+  const std::array<int64_t, 9> keys{-73, -72, -72, -10, -9, 54, 55, -10, 56};
+  RuntimeFilter filter(-73, 56, keys.size(), 64, std::pmr::new_delete_resource());
+  const auto first = filter.InsertRangeAtomic(std::span(keys).first(6));
+  const auto second = filter.InsertRangeAtomic(std::span(keys).subspan(4));
+  CHECK(first == 5 && second == 2);
+  CHECK(filter.InsertRangeAtomic(keys) == 0);
+  CHECK(filter.InsertRangeAtomic({}) == 0);
+  const std::array<int64_t, 4> outside{INT64_MIN, -74, 57, INT64_MAX};
+  CHECK(filter.InsertRangeAtomic(outside) == 0);
+  filter.AddDistinct(first + second);
+  CHECK(!filter.covers(-73, 56));
+  auto check = [&]<class T>() {
+    std::array<T, 65> values{};
+    for (size_t i = 1; i < values.size(); ++i)
+      values[i] = std::array<T, 8>{-74, -73, -71, -10, -9, 53, 56, 57}[(i - 1) % 8];
+    const auto* data = std::as_bytes(std::span(values).subspan(1)).data();
+    for (unsigned n = 1; n <= 64; ++n) {
+      const auto expected = UINT64_C(0x5a5a5a5a5a5a5a5a) & (UINT64_MAX >> (64 - n));
+      CHECK(RuntimeMaskScalar(filter, data, sizeof(T), n) == expected);
+      CHECK(filter.Mask(data, sizeof(T), n) == expected);
+    }
+  };
+  check.operator()<int32_t>();
+  check.operator()<int64_t>();
 }
 
 void CollidingIntegerKeys() {
@@ -951,6 +980,7 @@ void ColumnPruningTests() {
 }  // namespace
 
 int main() {
+  OverlappingFilterWords();
   CollidingIntegerKeys();
   GatherAcrossBuildBatchBoundaries();
   ConsecutiveBuildWithinBudget();

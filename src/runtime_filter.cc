@@ -78,15 +78,37 @@ void RuntimeFilter::Insert(int64_t key) {
 
 uint64_t RuntimeFilter::InsertRangeAtomic(std::span<const int64_t> keys) {
   if (!word_count_) return 0;
-  uint64_t added = 0;
+  if (dense_) {
+    // Clustered keys often set several bits in one word. Count only bits
+    // that this writer added, even if another task overlaps the same run.
+    const auto last = uint64_t(high) - uint64_t(low);
+    uint64_t added = 0;
+    size_t i = 0;
+    while (i < keys.size()) {
+      const auto delta = uint64_t(keys[i++]) - uint64_t(low);
+      if (delta > last) continue;
+      const auto word = delta >> 6;
+      uint64_t bits = UINT64_C(1) << (delta & 63);
+      while (i < keys.size()) {
+        const auto next = uint64_t(keys[i]) - uint64_t(low);
+        if ((next >> 6) != word || next > last) break;
+        bits |= UINT64_C(1) << (next & 63);
+        ++i;
+      }
+      std::atomic_ref<uint64_t> slot(words_[word]);
+      if ((slot.load(std::memory_order_relaxed) & bits) == bits) continue;
+      const auto prev = slot.fetch_or(bits, std::memory_order_relaxed);
+      added += std::popcount(bits & ~prev);
+    }
+    return added;
+  }
   for (int64_t key : keys) {
     const auto [word, bits] = Locate(*this, key);
     std::atomic_ref<uint64_t> slot(words_[word]);
     if ((slot.load(std::memory_order_relaxed) & bits) == bits) continue;
-    const auto prev = slot.fetch_or(bits, std::memory_order_relaxed);
-    added += dense_ && !(prev & bits);
+    slot.fetch_or(bits, std::memory_order_relaxed);
   }
-  return added;
+  return 0;
 }
 
 bool RuntimeFilter::Contains(int64_t key) const {
@@ -99,7 +121,7 @@ bool RuntimeFilter::Contains(int64_t key) const {
 void RuntimeFilter::SetPruningKeys(std::span<const int64_t> complete_keys) {
   // For small builds, file and page bounds can also prune gaps inside [low, high].
   // Bound the extra index to 512 bytes. Contiguous domains only need the endpoints.
-  if (complete_keys.size() < 2 || complete_keys.size() > 64 ||
+  if (complete_keys.size() < 2 || complete_keys.size() > kMaxPruningKeys ||
       uint64_t(high) - uint64_t(low) <= 1) return;
   pruning_keys_.assign(complete_keys.begin(), complete_keys.end());
   std::ranges::sort(pruning_keys_);
