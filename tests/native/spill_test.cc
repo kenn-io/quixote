@@ -169,22 +169,18 @@ void CheckNumericPartitionDiskTransitions(const std::filesystem::path& directory
   };
 
   // Case 1: Activate direct integer partitioning under a 16 MiB budget, force
-  // repeated input flushes to disk, and follow unique keys with repeats.
+  // repeated input flushes to disk even if one context pulls most batches, and
+  // follow unique keys with repeats across every flush boundary.
   {
     std::vector<Batch> batches;
     constexpr size_t kBatchRows = 4096;
-    for (size_t b = 0; b < 80; ++b) {
+    constexpr size_t kUniqueBatches = 16;
+    for (size_t b = 0; b < 144; ++b) {
       batches.push_back(make_batch(kBatchRows, [&](size_t i, Cell& a, Cell& bcol, Cell& v) {
         const int64_t seq = static_cast<int64_t>(b * kBatchRows + i);
-        if (b < 56) {
-          a = (seq % 1024 == 0) ? Cell{} : Cell{seq};
-          bcol = (seq % 2048 == 1) ? Cell{} : Cell{seq % 7};
-        } else {
-          // Revisit early unique keys from pre-partition tables and flushed runs.
-          const int64_t key = static_cast<int64_t>(((b - 56) * kBatchRows + i) % (56 * kBatchRows));
-          a = (key % 1024 == 0) ? Cell{} : Cell{key};
-          bcol = (key % 2048 == 1) ? Cell{} : Cell{key % 7};
-        }
+        const int64_t key = static_cast<int64_t>((b % kUniqueBatches) * kBatchRows + i);
+        a = (key % 1024 == 0) ? Cell{} : Cell{key};
+        bcol = (key % 2048 == 1) ? Cell{} : Cell{key % 7};
         v = (seq % 13 == 0) ? Cell{} : Cell{(seq % 29) - 14};
       }));
     }
