@@ -622,6 +622,72 @@ html {
   margin-top: 0.6rem;
 }
 
+.qx-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.7rem;
+  margin: 0.25rem 0 1.5rem;
+}
+
+@media screen and (max-width: 44.9844em) {
+  .qx-stats {
+    grid-template-columns: 1fr;
+  }
+}
+
+.qx-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  padding: 0.85rem 0.95rem;
+  border: 1px solid var(--qx-border);
+  border-radius: 10px;
+  background-color: var(--qx-surface);
+  text-decoration: none !important;
+  color: inherit !important;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+a.qx-stat:hover {
+  border-color: var(--qx-accent-ring);
+  background-color: var(--qx-surface-2);
+}
+
+.qx-stat__label {
+  font-size: 0.64rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--qx-subtle);
+}
+
+.qx-stat__value {
+  font-size: 1.28rem;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.2;
+  color: var(--qx-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.qx-stat__value em {
+  font-style: normal;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--qx-accent);
+  margin-left: 0.25rem;
+}
+
+.qx-stat__detail {
+  font-size: 0.71rem;
+  line-height: 1.45;
+  color: var(--qx-muted);
+}
+
+.md-typeset .tabbed-content .qx-chart {
+  margin: 0.4rem 0 0.5rem;
+}
+
 /* ==========================================================================
    Footer — Fumadocs-style Prev / Next bordered navigation cards
    ========================================================================== */
