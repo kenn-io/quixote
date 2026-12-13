@@ -28,6 +28,17 @@ class StringPool {
  public:
   StringPool(std::pmr::memory_resource* key_storage, std::pmr::memory_resource* resource)
       : blocks_(key_storage), slots_(key_storage), pages_(resource) {}
+  static StringPool WithTagMaskForTest(std::pmr::memory_resource* key_storage,
+                                       std::pmr::memory_resource* resource,
+                                       uint32_t tag_mask) {
+    if (tag_mask != 0 && ((~tag_mask) & ((~tag_mask) + 1)) != 0) {
+      throw EngineError(ErrorCode::Invalid, "StringPool tag mask must reserve contiguous low ID bits");
+    }
+    StringPool pool(key_storage, resource);
+    pool.tag_mask_ = tag_mask;
+    return pool;
+  }
+  uint32_t tag_mask_for_test() const { return tag_mask_; }
   int64_t Intern(std::string_view text) { return Intern(text, HashText(text)); }
   // `hash` is HashText(text), already computed by the caller.
   int64_t Intern(std::string_view text, size_t hash) {

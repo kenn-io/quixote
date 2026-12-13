@@ -55,16 +55,17 @@ int64_t StringPool::Append(std::string_view text, size_t hash) {
 
 int64_t StringPool::Insert(std::string_view text, size_t hash, size_t slot) {
   if (size_ >= UINT32_MAX - 1) throw EngineError(ErrorCode::ResourceLimit, "too many distinct strings");
+  // Appended strings also consume IDs, so widening can happen between grows
+  // or alongside a grow. Strip tags before growing while slots_ is smaller.
+  if (size_ >= ~tag_mask_) {
+    for (auto& packed : slots_) packed &= ~tag_mask_;
+    tag_mask_ = 0;
+  }
   if ((indexed_ + 1) * 2 > slots_.size()) {
     Grow();
     const auto mask = slots_.size() - 1;
     slot = hash & mask;
     while (slots_[slot]) slot = (slot + 1) & mask;
-  }
-  // Appended strings also consume IDs, so this can happen between grows.
-  if (size_ >= ~tag_mask_) {
-    for (auto& packed : slots_) packed &= ~tag_mask_;
-    tag_mask_ = 0;
   }
   const auto id = Append(text, hash);
   slots_[slot] = static_cast<uint32_t>(id + 1) | (hash & tag_mask_);
