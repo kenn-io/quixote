@@ -1900,6 +1900,60 @@ Still open at 64 cores:
 
 ## Sort and window throughput
 
+- **Fit the parallel sort index in one word per row (#197).** Sorting
+  15M order keys by date and key took 12–17% less time and 13% less
+  CPU. Peak working memory fell from 632 to 404 MiB. The sorter already
+  measures the value ranges to combine the two keys. They take 38 bits
+  here, leaving room for a 25-bit batch and row position. Each of the
+  two buffers now uses eight bytes per row when the entire key and
+  position fit. Only the key bits participate in the stable passes.
+  At a 512 MiB query limit, the previous sort hit the limit and the
+  compact sort returned all 15M rows without spilling.
+
+  A and B show median paired changes in two independent series of seven
+  randomized pairs against `9aceec5d` on shared Linux x86-64 (SF 10
+  Parquet, SQL collection, `-O2`, 16 pinned CPU threads, two I/O threads,
+  4 GiB per query). All row counts and result digests matched DuckDB.
+
+  | Orders query | Wall time A / B | CPU time A / B | Peak working memory |
+  | --- | ---: | ---: | ---: |
+  | Date, order key | −12.2% / −17.4% | −13.5% / −13.2% | 632 → 404 MiB |
+  | Date, order key descending | −19.9% / −24.5% | −20.8% / −23.2% | 632 → 404 MiB |
+  | Date, customer | −16.3% / −18.3% | −17.0% / −20.7% | 746 → 522 MiB |
+  | Row number by customer ordered by date | −13.0% / −16.5% | −16.5% / −18.2% | 632 → 418 MiB |
+
+  The date and key sort was faster in 12 of 14 pairs. The other three
+  queries were faster in every pair. Customer and order key needed 72
+  bits with the position and kept the wide index. Wall times for that
+  query, the already sorted order key, the partitioned sum and global
+  rank changed by at most 3% in either series. In three one-thread
+  pairs the date sort took 2.7% less time and a 12,503-row sort
+  stayed at 2.85 ms.
+
+  Measuring a single dense integer key just to fit the position cost
+  27% on the already sorted input and 5% on the partitioned sum in four
+  pairs. The sorter keeps the existing range measurement policy.
+
+  Radix pass counts were unchanged for all eight queries. On the
+  date and key sort, voluntary context switches rose 2.8% and 5.8%.
+  One pair of separate traces recorded 1,649 → 2,415 worker condition
+  waits and 390 → 591 mutex waits in `ThreadPool::Submit`, with 2,018
+  and 2,304 switches unclassified. Removing the unconditional
+  wake after each input batch in a separate four-pair experiment cut
+  voluntary switches by 30–47% on three full sorts, but they took 3–6%
+  longer. The wake stays in place.
+
+  In two more series of seven randomized pairs, each engine ran the
+  date and order key query through Arrow table collection at 16 threads.
+  Quixote finished faster in 12 of 14 pairs (medians of 176 and 178 ms
+  against 201 and 191 ms for DuckDB 2.0.1). It used 33–34% less CPU
+  and 11–12% less peak process memory (496–499 versus 564–566 MiB),
+  with about five times as many voluntary switches.
+
+  All 22 TPC-H queries and the SIMD audit passed in four runs. Totals
+  were 3.09 → 2.89 s and 3.01 → 2.86 s. Suite CPU time changed by
+  less than 1%. Quiet-host and Apple Silicon measurements remain open.
+
 - **Skip radix passes for keys already in order (#197).** Sorting 15M
   order keys by date and key used 21% less CPU in both series and ran
   faster in 12 of 14 pairs. All results matched DuckDB by row count

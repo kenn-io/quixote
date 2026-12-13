@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <memory_resource>
+#include <ranges>
 #include <span>
 #include <vector>
 #include "batch.h"
@@ -98,7 +99,9 @@ class RowOrder {
 //
 // Every pass is stable, so rows equal on every key keep their source order.
 // The sort uses two index entries per row and, for the parallel first word,
-// a histogram per slice. Later runs reuse the indexes one run at a time.
+// a histogram per slice. When the entire key and source position fit in
+// 64 bits, both parallel buffers move a single word per row. Later runs
+// of wider keys reuse the indexes one run at a time.
 // Each step or slice visits at most `quantum` rows or batches.
 class KeyOrder {
  public:
@@ -115,13 +118,22 @@ class KeyOrder {
   KeyOrder& operator=(const KeyOrder&) = delete;
   // TooLarge leaves any existing prefix of the input index alone for the
   // comparison sort. Otherwise release it after inspecting the batches,
-  // and expose the ordered index through rows() on Sorted.
+  // and expose the ordered index on Sorted.
   // On Parallel, run each slice exactly once, in any order, before the
   // next Step. Each slice visits at most quantum rows.
   Status Step(std::pmr::vector<SortRow>& input_index, bool parallel = false);
   // Valid from Sorted until destruction. Only batch and row are meaningful
   // for output, since different runs may have finished on different words.
-  std::span<const Entry> rows() const { return {entries_, count_}; }
+  std::size_t size() const { return count_; }
+  Entry operator[](std::size_t i) const { return compact_ ? Decode(compact_[i]) : entries_[i]; }
+  // Select the representation once per output chunk. Spill runs are
+  // always serial and use the wide index.
+  bool compact() const { return compact_ != nullptr; }
+  std::span<const Entry> wide_rows() const { return {entries_, count_}; }
+  auto compact_rows(std::size_t begin, std::size_t count) const {
+    return std::span<const uint64_t>(compact_ + begin, count) |
+           std::views::transform([this](uint64_t value) { return Decode(value); });
+  }
   std::size_t slices() const { return count_ ? 1 + (count_ - 1) / quantum_ : 0; }
   void RunSlice(std::size_t slice);
 
@@ -162,6 +174,20 @@ class KeyOrder {
     bool ordered, suffix_ordered;
   };
   Status AdvanceSlices();
+  void AllocateIndex(bool parallel);
+  template <class T>
+  void RunSlice(std::size_t slice, T* entries, T* scratch);
+  // The position occupies the low bits and never participates in ordering.
+  uint64_t Encode(Entry e) const {
+    return (e.word << position_bits_) | (uint64_t{e.batch} << row_bits_) | e.row;
+  }
+  Entry Decode(uint64_t value) const {
+    return {value >> position_bits_, uint32_t((value & ((uint64_t{1} << position_bits_) - 1)) >> row_bits_),
+            uint32_t(value & ((uint64_t{1} << row_bits_) - 1))};
+  }
+  uint8_t row_bits_ = 0, position_bits_ = 0;
+  uint64_t* compact_ = nullptr;
+  uint64_t* compact_scratch_ = nullptr;
   Slice* slices_ = nullptr;
   std::size_t digit_ = 0, prefix_ = 0;
   uint64_t word_base_ = 0, suffix_mask_ = 0;

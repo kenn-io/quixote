@@ -15,6 +15,7 @@
 #include <cstring>
 #include <mutex>
 #include <tuple>
+#include <type_traits>
 #include <variant>
 #include "vendor/arrow/bit_util.h"
 
@@ -332,10 +333,10 @@ bool BatchHasBorrowedBuffers(const Batch& batch, const QueryBudget& budget) {
 
 // Gather directly from either the radix index or the comparison sort's
 // wider row positions. Choose the layout once per output chunk.
-template <class Row>
+template <class Rows>
 Batch GatherRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
                  const Schema& schema, std::span<const Batch> batches,
-                 std::span<const Row> rows, bool preserve_narrow_decimals);
+                 const Rows& rows, bool preserve_narrow_decimals);
 
 class SortState {
  public:
@@ -391,7 +392,7 @@ class SortState {
     if (index != 0) return InvokeResult::Waiting;
     if (external_ && external_->merge_count) return MergeStep(query);
     if (external_ && external_->flush && sorted_) {
-      if (keys_) return WriteRun(query, keys_->rows());
+      if (keys_) return WriteRun(query, keys_->wide_rows());
       return WriteRun(query, std::span<const SortRow>(order_.rows));
     }
     if ((!external_ || !external_->flush) && !pending_ && !buffered_.empty()) {
@@ -693,7 +694,7 @@ class SortState {
   }
 
   EmitMode StartEmit(QueryState& query) {
-    const auto rows = keys_ ? keys_->rows().size() : order_.rows.size();
+    const auto rows = keys_ ? keys_->size() : order_.rows.size();
     emit_output_rows_ = std::min<uint64_t>(plan_->row_limit.value_or(UINT64_MAX), rows);
     const std::size_t remaining = emit_output_rows_ > position_ ? emit_output_rows_ - position_ : 0;
     const std::size_t chunk = external_ ? external_->output_chunk_rows : emit_chunk_rows_;
@@ -789,8 +790,13 @@ class SortState {
 
   Batch MaterializeRange(std::pmr::memory_resource* resource, std::size_t begin, std::size_t count) {
     const bool preserve_narrow = output_->internal_sink && !collect_;
-    if (keys_)
-      return GatherRows(budget_, resource, plan_->schema, batches_, keys_->rows().subspan(begin, count), preserve_narrow);
+    if (keys_) {
+      const auto gather = [&](const auto& rows) {
+        return GatherRows(budget_, resource, plan_->schema, batches_, rows, preserve_narrow);
+      };
+      if (keys_->compact()) return gather(keys_->compact_rows(begin, count));
+      return gather(keys_->wide_rows().subspan(begin, count));
+    }
     return MaterializeRows(budget_, resource, plan_->schema, batches_,
                            std::span(order_.rows).subspan(begin, count), preserve_narrow);
   }
@@ -2636,6 +2642,8 @@ void KeyOrder::Pack() {
 KeyOrder::~KeyOrder() {
   std::pmr::polymorphic_allocator<Entry> allocator(resource_);
   if (slices_) std::pmr::polymorphic_allocator<Slice>(resource_).deallocate(slices_, slices());
+  if (compact_) std::pmr::polymorphic_allocator<uint64_t>(resource_).deallocate(compact_, count_);
+  if (compact_scratch_) std::pmr::polymorphic_allocator<uint64_t>(resource_).deallocate(compact_scratch_, count_);
   if (entries_) allocator.deallocate(entries_, count_);
   if (scratch_) allocator.deallocate(scratch_, count_);
   if (batch_order_) allocator.deallocate(batch_order_, batches_.size());
@@ -2767,25 +2775,66 @@ KeyOrder::Entry* KeyOrder::Side(bool scratch) const {
   return scratch ? scratch_ : entries_;
 }
 
+void KeyOrder::AllocateIndex(bool parallel) {
+  const bool split = parallel && count_ > kInsertionRows && count_ > quantum_;
+  const auto& first = keys_.front();
+  position_bits_ = row_bits_ + std::bit_width(batches_.size() - 1);
+  const auto key_bits = first.bits + first.has_nulls + first.shift;
+  // Build temporarily stores a fragment length in the key field. No
+  // later pass may need another word or a depth-first traversal.
+  const bool compact = split && first.packed == keys_.size() && position_bits_ + key_bits <= 64 &&
+                       position_bits_ + std::bit_width(quantum_) <= 64;
+  std::pmr::polymorphic_allocator<Entry> wide(resource_);
+  std::pmr::polymorphic_allocator<uint64_t> narrow(resource_);
+  if (!compact) entries_ = wide.allocate(count_);
+  if (!split) return;
+  try {
+    if (compact) {
+      compact_ = narrow.allocate(count_);
+      compact_scratch_ = narrow.allocate(count_);
+    } else {
+      scratch_ = wide.allocate(count_);
+    }
+    slices_ = std::pmr::polymorphic_allocator<Slice>(resource_).allocate(slices());
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+    // Without histograms keep the serial passes and their fixed offsets.
+    if (compact_) narrow.deallocate(std::exchange(compact_, nullptr), count_);
+    if (compact_scratch_) narrow.deallocate(std::exchange(compact_scratch_, nullptr), count_);
+    if (!entries_) entries_ = wide.allocate(count_);
+  }
+}
+
 // Only the first word spans the whole index. Later words of tied runs
 // keep the depth-first traversal and reuse the same scratch buffer.
 void KeyOrder::RunSlice(std::size_t slice) {
+  if (compact_) RunSlice(slice, compact_, compact_scratch_);
+  else RunSlice(slice, entries_, scratch_);
+}
+
+template <class T>
+void KeyOrder::RunSlice(std::size_t slice, T* entries, T* scratch) {
   auto& local = slices_[slice];
   const auto begin = slice * quantum_;
   const auto end = begin + std::min(quantum_, count_ - begin);
+  const auto word = [&](const T& item) {
+    if constexpr (std::is_same_v<T, Entry>) return item.word;
+    else return item >> position_bits_;
+  };
   if (phase_ == Phase::Fill) {
     uint64_t differing = 0, low = UINT64_MAX, high = 0;
     for (auto i = begin; i < end;) {
       // Build left the source position and length of each batch fragment
       // in its first slot. Read it before replacing that slot with a key.
-      const auto [length, batch, row] = entries_[i];
+      const auto [length, batch, row] = (*this)[i];
       for (uint32_t j = 0; j < length; ++j) {
         Entry entry{0, batch, row + j};
         entry.word = Word(entry, 0, 0);
         differing |= entry.word ^ first_word_;
         low = std::min(low, entry.word);
         high = std::max(high, entry.word);
-        entries_[i++] = entry;
+        if constexpr (std::is_same_v<T, Entry>) entries[i++] = entry;
+        else entries[i++] = Encode(entry);
       }
     }
     local.differing = differing;
@@ -2793,21 +2842,21 @@ void KeyOrder::RunSlice(std::size_t slice) {
     local.high = high;
     // Check the encoded words, so descending keys and null placement are
     // already accounted for. Unordered slices usually fail in a few rows.
-    const std::span<const Entry> rows(entries_ + begin, end - begin);
-    local.ordered = std::ranges::is_sorted(rows, {}, &Entry::word);
-    local.suffix_ordered = suffix_mask_ && std::ranges::is_sorted(rows, {}, [&](const Entry& e) {
-      return e.word & suffix_mask_;
+    const std::span<const T> rows(entries + begin, end - begin);
+    local.ordered = std::ranges::is_sorted(rows, {}, word);
+    local.suffix_ordered = suffix_mask_ && std::ranges::is_sorted(rows, {}, [&](const T& e) {
+      return word(e) & suffix_mask_;
     });
     return;
   }
   const auto shift = passes_[pass_];
-  const auto digit = [&](const Entry& e) { return ((e.word - word_base_) >> shift) & 0xFF; };
+  const auto digit = [&](const T& e) { return ((word(e) - word_base_) >> shift) & 0xFF; };
   auto& offsets = local.offsets;
   if (phase_ == Phase::Count) {
     offsets.fill(0);
-    for (auto i = begin; i < end; ++i) ++offsets[digit(entries_[i])];
+    for (auto i = begin; i < end; ++i) ++offsets[digit(entries[i])];
   } else {
-    for (auto i = begin; i < end; ++i) scratch_[offsets[digit(entries_[i])]++] = entries_[i];
+    for (auto i = begin; i < end; ++i) scratch[offsets[digit(entries[i])]++] = entries[i];
   }
 }
 
@@ -2823,7 +2872,7 @@ KeyOrder::Status KeyOrder::AdvanceSlices() {
       if (position_) {
         // Only now are both sides of every slice boundary available.
         const auto i = position_ * quantum_;
-        const auto before = entries_[i - 1].word, after = entries_[i].word;
+        const auto before = (*this)[i - 1].word, after = (*this)[i].word;
         total.ordered &= slice.ordered && before <= after;
         total.suffix_ordered &= slice.suffix_ordered && (before & suffix_mask_) <= (after & suffix_mask_);
       }
@@ -2857,6 +2906,7 @@ KeyOrder::Status KeyOrder::AdvanceSlices() {
     return Status::Parallel;
   } else {
     std::swap(entries_, scratch_);
+    std::swap(compact_, compact_scratch_);
     ++pass_;
   }
   if (pass_ < pass_count_) {
@@ -2888,7 +2938,6 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& input_index, bool par
   // Starts the index of rows, after putting the batches in source order if they did not arrive in it.
   const auto index_rows = [&] {
     if (in_order_) {
-      entries_ = allocator.allocate(count_);
       phase_ = Phase::Build;
     } else {
       batch_order_ = allocator.allocate(batches_.size());
@@ -2902,6 +2951,7 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& input_index, bool par
         for (; budget && position_ < batches_.size(); ++position_) {
           const auto& batch = batches_[position_];
           if (batch.num_rows() > UINT32_MAX) return Status::TooLarge;
+          if (batch.num_rows()) row_bits_ = std::max(row_bits_, uint8_t(std::bit_width(batch.num_rows() - 1)));
           in_order_ &= !position_ || batch_numbers_[position_ - 1] <= batch_numbers_[position_];
           count_ += batch.num_rows();
           for (auto& state : keys_) {
@@ -2972,16 +3022,7 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& input_index, bool par
         break;
       }
       case Phase::Build: {
-        if (parallel && !build_batch_ && !position_ && count_ > kInsertionRows && count_ > quantum_) {
-          // Reserve both row buffers before the optional histograms.
-          // With little headroom keep the serial pass and its fixed offsets.
-          try {
-            scratch_ = allocator.allocate(count_);
-            slices_ = std::pmr::polymorphic_allocator<Slice>(resource_).allocate(slices());
-          } catch (const EngineError& error) {
-            if (error.code() != ErrorCode::ResourceLimit) throw;
-          }
-        }
+        if (!build_batch_ && !position_) AllocateIndex(parallel);
         while (budget && build_batch_ < batches_.size()) {
           const auto batch = batch_order_ ? batch_order_[build_batch_].batch : uint32_t(build_batch_);
           const auto batch_rows = batches_[batch].num_rows();
@@ -2990,7 +3031,9 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& input_index, bool par
           if (slices_ && take) {
             // Split at both batch and slice boundaries. Each worker can
             // build its own entries while computing the first key word.
-            entries_[position_] = {take, batch, uint32_t(run_begin_)};
+            const Entry fragment{take, batch, uint32_t(run_begin_)};
+            if (compact_) compact_[position_] = Encode(fragment);
+            else entries_[position_] = fragment;
             --budget;
           } else {
             for (uint64_t i = 0; i < take; ++i)
@@ -3013,7 +3056,7 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& input_index, bool par
             // word. A 64-bit suffix is covered by the whole-word check.
             const auto shift = keys_.front().shift;
             if (shift < 64) suffix_mask_ = (uint64_t{1} << shift) - 1;
-            first_word_ = Word(entries_[0], 0, 0);
+            first_word_ = Word((*this)[0], 0, 0);
             return Status::Parallel;
           }
         }
@@ -3022,6 +3065,8 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& input_index, bool par
       case Phase::Next:
         if (unfinished_.empty()) {
           if (scratch_) allocator.deallocate(std::exchange(scratch_, nullptr), count_);
+          if (compact_scratch_)
+            std::pmr::polymorphic_allocator<uint64_t>(resource_).deallocate(std::exchange(compact_scratch_, nullptr), count_);
           std::pmr::vector<Range>(resource_).swap(unfinished_);
           std::pmr::vector<KeyState>(resource_).swap(keys_);
           phase_ = Phase::Done;
@@ -3083,7 +3128,6 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& input_index, bool par
         } else if (ordering_batches_) {
           ordering_batches_ = false;
           allocator.deallocate(std::exchange(batch_scratch_, nullptr), batches_.size());
-          entries_ = allocator.allocate(count_);
           phase_ = Phase::Build;
         } else {
           phase_ = Phase::Runs;
@@ -3154,8 +3198,8 @@ constexpr std::size_t kGatherPrefetchTile = 32;
 // Copies column `c` of each row into `out`, setting `valid` bits when nullable.
 // A null row receives zeroes in `out`. Uses a stack prefetch tile to hide
 // random cross-batch cache misses.
-template <std::size_t Width, class Row>
-void GatherWidth(std::span<const GatherSource> sources, std::span<const Row> rows, bool any_nulls,
+template <std::size_t Width, class Rows>
+void GatherWidth(std::span<const GatherSource> sources, const Rows& rows, bool any_nulls,
                  std::byte* out, uint8_t* valid) {
   if (!any_nulls) {
     if (rows.size() >= kGatherPrefetchTile * 2) {
@@ -3219,8 +3263,8 @@ void GatherWidth(std::span<const GatherSource> sources, std::span<const Row> row
 }
 
 // The same for a decimal column that some batches store in 4 or 8 bytes. Every value is written in 16.
-template <class Row>
-void GatherDecimals(std::span<const GatherSource> sources, std::span<const Row> rows, bool any_nulls,
+template <class Rows>
+void GatherDecimals(std::span<const GatherSource> sources, const Rows& rows, bool any_nulls,
                     std::byte* out, uint8_t* valid) {
   auto widen = [](const std::byte* ptr, uint8_t narrow) -> Int128 {
     if (narrow == 8) {
@@ -3284,8 +3328,8 @@ void GatherDecimals(std::span<const GatherSource> sources, std::span<const Row> 
 }
 
 // Gathers a decimal column whose batches store values in 4 or 8 bytes into an 8-byte sink column.
-template <class Row>
-void GatherDecimalsTo8(std::span<const GatherSource> sources, std::span<const Row> rows, bool any_nulls,
+template <class Rows>
+void GatherDecimalsTo8(std::span<const GatherSource> sources, const Rows& rows, bool any_nulls,
                        std::byte* out, uint8_t* valid) {
   if (rows.size() >= kGatherPrefetchTile * 2) {
     std::array<const std::byte*, kGatherPrefetchTile> addrs;
@@ -3345,11 +3389,11 @@ void GatherDecimalsTo8(std::span<const GatherSource> sources, std::span<const Ro
   }
 }
 
-template <class Row>
+template <class Rows>
 std::optional<Column> TryGatherFixedColumn(const std::shared_ptr<QueryBudget>& budget,
                                            std::pmr::memory_resource* resource,
                                            const Field& field, std::span<const Batch> batches,
-                                           std::span<const Row> rows, std::size_t c,
+                                           const Rows& rows, std::size_t c,
                                            bool preserve_narrow_decimals) {
   if (field.type == Type::Boolean || batches.size() > rows.size()) return std::nullopt;
   // Release both temporary source table and any partial output buffers on
@@ -3420,11 +3464,11 @@ std::optional<Column> TryGatherFixedColumn(const std::shared_ptr<QueryBudget>& b
 // validity bitmaps are visited only once instead of twice, and prefetches both
 // offsets and string payloads in 32-row tiles. Falls back to MakeStrings if
 // scratch plus output buffers cannot coexist within the working budget.
-template <class Offset, class Row>
+template <class Offset, class Rows>
 std::optional<Column> TryGatherStrings(const std::shared_ptr<QueryBudget>& budget,
                                        std::pmr::memory_resource* resource,
                                        std::span<const Batch> batches,
-                                       std::span<const Row> rows, std::size_t c) {
+                                       const Rows& rows, std::size_t c) {
   const auto count = rows.size();
   if (!count || batches.size() > count) return std::nullopt;
   bool offset_overflow = false;
@@ -3544,10 +3588,10 @@ std::optional<Column> TryGatherStrings(const std::shared_ptr<QueryBudget>& budge
   }
 }
 
-template <class Row>
+template <class Rows>
 Batch GatherRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
                  const Schema& schema, std::span<const Batch> batches,
-                 std::span<const Row> rows, bool preserve_narrow_decimals) {
+                 const Rows& rows, bool preserve_narrow_decimals) {
   const auto count = rows.size();
   std::pmr::vector<Column> columns(resource);
   columns.reserve(schema.fields.size());

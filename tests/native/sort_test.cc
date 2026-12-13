@@ -338,7 +338,7 @@ std::size_t FinishKeyOrder(quixote::detail::KeyOrder& order, std::pmr::vector<qu
   }
   CHECK(ran_slices == parallel);
   CHECK(rows.empty());
-  CHECK(order.rows().size() == count);
+  CHECK(order.size() == count);
   return steps;
 }
 
@@ -404,9 +404,8 @@ void KeyOrderMatchesStableComparisonSort() {
       KeyOrder order(&resource, keys, batches, numbers, quantum);
       const auto steps = FinishKeyOrder(order, rows, expected.size(), parallel);
       CHECK((steps > 100) == (quantum == 53));
-      const auto sorted = order.rows();
-      for (std::size_t i = 0; i < sorted.size(); ++i)
-        CHECK(sorted[i].batch == expected[i].batch && sorted[i].row == expected[i].row);
+      for (std::size_t i = 0; i < order.size(); ++i)
+        CHECK(order[i].batch == expected[i].batch && order[i].row == expected[i].row);
     }
   }
   CHECK(ledger->stats().working_live_bytes == 0);
@@ -436,7 +435,7 @@ void SignedKeysAcrossSlices() {
   FinishKeyOrder(order, rows, values.size(), true);
   std::size_t next = 0;
   for (std::size_t first : {2, 0, 1, 3})
-    for (std::size_t i = first; i < values.size(); i += 4) CHECK(order.rows()[next++].row == i);
+    for (std::size_t i = first; i < values.size(); i += 4) CHECK(order[next++].row == i);
 }
 
 void TextContinuationsAcrossSlices() {
@@ -457,7 +456,7 @@ void TextContinuationsAcrossSlices() {
   FinishKeyOrder(order, rows, count, true);
   std::size_t next = 0;
   for (std::size_t first : {1, 2, 3, 0})
-    for (std::size_t i = first; i < count; i += words.size()) CHECK(order.rows()[next++].row == i);
+    for (std::size_t i = first; i < count; i += words.size()) CHECK(order[next++].row == i);
 }
 
 // Split a single batch across more slices than a step can prepare. Other
@@ -479,7 +478,7 @@ void RadixSlicesResumeAcrossBatchBoundaries() {
   std::size_t i = 0;
   for (std::size_t b : {4, 7, 2, 5, 0}) {
     for (uint64_t r = 0; r < batches[b].num_rows(); ++r) {
-      const auto& entry = order.rows()[i++];
+      const auto& entry = order[i++];
       CHECK(entry.batch == b && entry.row == r);
     }
   }
@@ -506,9 +505,8 @@ void DenseKeyRangesAcrossSteps() {
     KeyOrder order(&resource, keys, batches, numbers, 17);
     std::pmr::vector<SortRow> rows(&resource);
     FinishKeyOrder(order, rows, days.size(), parallel);
-    const auto sorted = order.rows();
-    CHECK(sorted[0].row == 68 && sorted[1].row == 69 && sorted.back().row == 70);
-    for (std::size_t i = 0; i < 68; ++i) CHECK(sorted[i + 2].row == i);
+    CHECK(order[0].row == 68 && order[1].row == 69 && order[order.size() - 1].row == 70);
+    for (std::size_t i = 0; i < 68; ++i) CHECK(order[i + 2].row == i);
   }
 }
 
@@ -541,10 +539,47 @@ void OrderedRadixSuffix() {
       std::pmr::vector<SortRow> rows(&resource);
       size_t rounds = 0;
       FinishKeyOrder(order, rows, count, true, &rounds);
-      for (size_t i = 0; i < count; ++i) CHECK(order.rows()[i].row == sorted[i]);
+      for (size_t i = 0; i < count; ++i) CHECK(order[i].row == sorted[i]);
       // Fill, then count and scatter only if there is a primary key.
       if (!swap_at) CHECK(rounds == (single ? 1 : 3));
     }
+  }
+}
+
+// Eleven row bits and two batch bits leave 51 for the keys, including
+// both null flags. The exact fit must sort with room for only one wide
+// index. Truncating a 65-bit entry would lose the first null flag.
+void SortIndexAtWordBoundary() {
+  using namespace quixote::detail;
+  const Schema schema{{{"a", Type::Int64, true, {}}, {"b", Type::Int64, true, {}}}, {}};
+  const std::array keys{KeyOrder::Key{0, Type::Int64, false, true}, KeyOrder::Key{1, Type::Int64, true, false}};
+  const std::array<uint64_t, 3> numbers{20, 10, 0};
+  for (int extra : {0, 1}) {
+    const auto high = int64_t{1} << (45 + extra);
+    std::vector<Cell> a, b;
+    for (int64_t i = 0; i < 2048; ++i) {
+      a.push_back(i % 7 ? Cell{i % 3 == 0 ? high : 0} : Cell{});
+      b.push_back(i % 5 ? Cell{i % 8 - 4} : Cell{});
+    }
+    const auto batch = FixtureBatch(schema, {a, b}, 3, true);
+    const std::array batches{batch, FixtureBatch(schema, {{}, {}}), batch};
+    std::vector<SortRow> expected;
+    for (size_t source : {2, 0})
+      for (size_t i = 0; i < a.size(); ++i) expected.push_back({source, i});
+    std::stable_sort(expected.begin(), expected.end(), [&](SortRow x, SortRow y) {
+      return a[x.row] != a[y.row] ? a[x.row] < a[y.row] : b[x.row] > b[y.row];
+    });
+    auto ledger = std::make_shared<MemoryLedger>();
+    auto budget = std::make_shared<QueryBudget>(ledger, (extra ? 160 : 96) << 10);
+    BudgetResource resource(budget);
+    {
+      KeyOrder order(&resource, keys, batches, numbers, 997);
+      std::pmr::vector<SortRow> rows(&resource);
+      FinishKeyOrder(order, rows, expected.size(), true);
+      for (size_t i = 0; i < expected.size(); ++i)
+        CHECK(order[i].batch == expected[i].batch && order[i].row == expected[i].row);
+    }
+    CHECK(ledger->stats().working_live_bytes == 0);
   }
 }
 
@@ -560,11 +595,18 @@ void ConstantKeyFitsOneIndex() {
   auto ledger = std::make_shared<MemoryLedger>();
   auto budget = std::make_shared<QueryBudget>(ledger, count * sizeof(KeyOrder::Entry) + 512);
   BudgetResource resource(budget);
-  {
+  for (bool parallel : {false, true}) {
     KeyOrder order(&resource, keys, batches, numbers, 31);
     std::pmr::vector<SortRow> rows(&resource);
-    FinishKeyOrder(order, rows, count, false);
-    for (std::size_t i = 0; i < count; ++i) CHECK(order.rows()[i].row == i);
+    // Both compact buffers fit, but the histograms do not. Give the
+    // space back to the serial sort, which needs just one wide index.
+    for (size_t step = 0;; ++step) {
+      const auto status = order.Step(rows, parallel);
+      if (status == KeyOrder::Status::Sorted) break;
+      CHECK(step < 100 * count && status == KeyOrder::Status::Working);
+    }
+    CHECK(order.size() == count);
+    for (std::size_t i = 0; i < count; ++i) CHECK(order[i].row == i);
   }
   CHECK(ledger->stats().working_live_bytes == 0);
 }
@@ -579,7 +621,7 @@ void KeyOrderOrdersTiedRunsWithinTheIndexMemory() {
   std::vector<std::vector<Cell>> columns(2);
   for (int64_t i = 0; i < count; ++i) {
     columns[0].push_back((count - 1 - i) / 2);
-    columns[1].push_back(1 - i % 2);
+    columns[1].push_back((1 - i % 2) << 54);  // Keep the two keys in separate words.
   }
   const std::vector<Batch> batches{FixtureBatch(schema, columns)};
   const std::vector<uint64_t> numbers{0};
@@ -594,9 +636,9 @@ void KeyOrderOrdersTiedRunsWithinTheIndexMemory() {
     KeyOrder order(&resource, keys, batches, numbers, 1024);
     for (auto status = order.Step(rows, true); status != KeyOrder::Status::Sorted; status = order.Step(rows, true))
       CHECK(status == KeyOrder::Status::Working);
-    CHECK(order.rows().size() == count);
+    CHECK(order.size() == count);
     // The pairs descend through the source and so does x within each pair: the order is the source reversed.
-    for (uint64_t i = 0; i < count; ++i) CHECK(order.rows()[i].row == count - 1 - i);
+    for (uint64_t i = 0; i < count; ++i) CHECK(order[i].row == count - 1 - i);
   }
   CHECK(ledger->stats().working_live_bytes == 0);
 }
@@ -623,11 +665,10 @@ void KeyOrderSpreadsBatchWorkOverSteps() {
     KeyOrder order(&resource, keys, batches, numbers, quantum);
     std::size_t steps = 1;
     while (order.Step(rows) != KeyOrder::Status::Sorted) CHECK(++steps < 100 * count);
-    const auto sorted = order.rows();
-    CHECK(sorted.size() == count);
+    CHECK(order.size() == count);
     if (batches.size() > 1) {
-      for (std::size_t i = 0; i < count; ++i) CHECK(sorted[i].row == 0);
-      for (std::size_t i = 1; i < count; ++i) CHECK(numbers[sorted[i - 1].batch] < numbers[sorted[i].batch]);
+      for (std::size_t i = 0; i < count; ++i) CHECK(order[i].row == 0);
+      for (std::size_t i = 1; i < count; ++i) CHECK(numbers[order[i - 1].batch] < numbers[order[i].batch]);
     }
     return steps;
   };
@@ -2999,6 +3040,7 @@ int main() {
   RadixSlicesResumeAcrossBatchBoundaries();
   DenseKeyRangesAcrossSteps();
   OrderedRadixSuffix();
+  SortIndexAtWordBoundary();
   ConstantKeyFitsOneIndex();
   KeyOrderOrdersTiedRunsWithinTheIndexMemory();
   KeyOrderSpreadsBatchWorkOverSteps();
