@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -519,6 +520,38 @@ void ApplyPredicates(double& rows,
   }
 }
 
+// Each row can contribute at most one to COUNT, or the scan maximum to
+// SUM. A large lower bound on either requires a group with many rows.
+Int128 RequiredGroupSize(const BoundExpr& predicate, const BoundPlan& group,
+                         std::span<const ScanColumnStats> columns) {
+  if (predicate.op == Op::And) {
+    return std::max(RequiredGroupSize(*predicate.left, group, columns),
+                    RequiredGroupSize(*predicate.right, group, columns));
+  }
+  if (predicate.op != Op::Less && predicate.op != Op::LessEqual && predicate.op != Op::Equal)
+    return 1;
+  const auto* literal = predicate.left.get();
+  const auto* column = predicate.right.get();
+  if (predicate.op == Op::Equal && literal->op == Op::Column) std::swap(column, literal);
+  if (literal->op != Op::Literal || column->op != Op::Column || column->column < group.keys.size())
+    return 1;
+
+  const auto& agg = *group.values[column->column - group.keys.size()];
+  Type type = agg.type;
+  int64_t maximum = 1;
+  if (agg.op == Op::Sum && agg.left && agg.left->op == Op::Column) {
+    const auto c = agg.left->column;
+    if (c >= columns.size() || !columns[c].has_int_bounds || columns[c].max_int <= 0) return 1;
+    maximum = columns[c].max_int;
+    type = agg.left->type;
+  } else if (agg.op != Op::Count && agg.op != Op::CountRows && agg.op != Op::CountDistinct) {
+    return 1;
+  }
+  const auto bound = LiteralAsColumnBound(*literal, type, BoundDir::Lower, predicate.op == Op::Less);
+  if (!bound || bound->value <= 0) return 1;
+  return CeilDiv128(Int128{bound->value} + bound->open, maximum);
+}
+
 struct PlanMemoKey {
   const Input* input = nullptr;
   const BoundPlan* plan = nullptr;
@@ -540,14 +573,11 @@ struct EstimateMemo {
 
 QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, EstimateMemo& memo);
 
-QueryStats EstimateInput(const Input& input,
-                         const std::vector<std::shared_ptr<const BoundExpr>>& bottom_preds,
-                         bool& bottom_preds_consumed,
+QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFilterEstimate>& scan,
                          EstimateMemo& memo) {
   QueryStats stats;
   const size_t ncols = input.schema.fields.size();
   stats.col_ndv.resize(ncols);
-  bottom_preds_consumed = false;
 
   if (input.table) {
     stats.rows = static_cast<double>(input.table->num_rows());
@@ -557,18 +587,16 @@ QueryStats EstimateInput(const Input& input,
 
   if (input.scan) {
     stats.has_parquet_probe = true;
-    if (auto est = input.scan->EstimateScan(bottom_preds)) {
-      stats.base_rows = static_cast<double>(est->total_rows);
-      stats.rows = static_cast<double>(est->surviving_rows);
-      for (size_t c = 0; c < ncols && c < est->columns.size(); ++c) {
-        const auto& cs = est->columns[c];
+    if (scan) {
+      stats.base_rows = static_cast<double>(scan->total_rows);
+      stats.rows = static_cast<double>(scan->surviving_rows);
+      for (size_t c = 0; c < ncols && c < scan->columns.size(); ++c) {
+        const auto& cs = scan->columns[c];
         if (cs.has_total_bounds && stats.base_rows > 0.0) {
           const double span = static_cast<double>(cs.total_max_int) - static_cast<double>(cs.total_min_int) + 1.0;
           stats.col_ndv[c] = std::min(stats.base_rows, std::max(1.0, span));
         }
       }
-      ApplyPredicates(stats.rows, bottom_preds, est->columns);
-      bottom_preds_consumed = true;
       return stats;
     }
     if (auto est_rows = input.scan->EstimatedRows()) {
@@ -711,15 +739,20 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, EstimateMemo&
   }
 
   const BoundPlan* bottom = stages.back();
-  bool bottom_preds_consumed = false;
-  QueryStats stats = EstimateInput(input, bottom->predicates, bottom_preds_consumed, memo);
+  const auto scan = input.scan ? input.scan->EstimateScan(bottom->predicates) : std::nullopt;
+  QueryStats stats = EstimateInput(input, scan, memo);
+  const std::vector<ScanColumnStats> unknown;
+  std::optional<double> having_cap;
 
   for (size_t rev = stages.size(); rev-- > 0;) {
     const BoundPlan& stage = *stages[rev];
     const bool is_bottom = (rev == stages.size() - 1);
 
-    if (!(is_bottom && bottom_preds_consumed)) {
-      ApplyPredicates(stats.rows, stage.predicates, {});
+    const auto& columns = is_bottom && scan ? scan->columns : unknown;
+    ApplyPredicates(stats.rows, stage.predicates, columns);
+    if (having_cap) {
+      stats.rows = std::min(stats.rows, *having_cap);
+      having_cap.reset();
     }
 
     if (stage.single_row) {
@@ -772,6 +805,18 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, EstimateMemo&
         const double default_groups = ClampPositive(stats.rows * cap, stats.rows);
         group_rows = all_known ? std::min(default_groups, key_prod) : default_groups;
         group_rows = ClampPositive(group_rows, stats.rows);
+      }
+      if (rev > 0 && group_rows > 0.0) {
+        Int128 required = 1;
+        for (const auto& pred : stages[rev - 1]->predicates)
+          required = std::max(required, RequiredGroupSize(*pred, stage, columns));
+        if (required > 1) {
+          // Model positive group sizes as geometric with mean input_rows / groups.
+          // The fraction reaching k rows is (1 - 1/mean)^(k-1). Cap the next
+          // stage's estimate so we don't count the same restriction twice.
+          const double fraction = std::pow(1.0 - group_rows / stats.rows, static_cast<double>(required - 1));
+          having_cap = ClampPositive(group_rows * fraction, group_rows);
+        }
       }
       std::vector<std::optional<double>> next_ndv(stage.schema.fields.size(), std::nullopt);
       for (size_t i = 0; i < stage.keys.size() && i < next_ndv.size(); ++i) {
