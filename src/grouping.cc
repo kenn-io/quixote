@@ -1508,6 +1508,99 @@ std::string_view TakeText(std::string_view& record, uint8_t width) {
   record.remove_prefix(n);
   return result;
 }
+
+// A group with few input rows usually needs only a small count and a
+// signed total per reduction. The key is unchanged, so short and full
+// records partition together. Every full accumulator takes at least 16
+// bytes, so the payload length unambiguously identifies the short form.
+size_t ShortPartialBytes(const BoundPlan& plan) {
+  size_t bytes = 0;
+  for (const auto& expr : plan.values) {
+    if (expr->op == Op::Count || expr->op == Op::CountRows) {
+      bytes += sizeof(uint32_t);
+    } else if ((expr->op == Op::Sum || expr->op == Op::Avg) && !expr->left->type.is_floating()) {
+      bytes += sizeof(uint32_t) + sizeof(int32_t);
+    } else {
+      return 0;
+    }
+  }
+  return bytes;
+}
+
+// Try the whole payload. If any lane is too large the caller writes the
+// longer form from the same position, overwriting any fields already put.
+bool PutShortPartial(Record& record, const GroupState& group, size_t row, std::span<const Accumulator> accs) {
+  auto out = record;
+  for (size_t c = 0; c < accs.size(); ++c) {
+    const auto& acc = accs[c];
+    if (acc.count > UINT32_MAX) return false;
+    out.Put(static_cast<uint32_t>(acc.count));
+    const auto& expr = *group.plan.values[c];
+    if (expr.op == Op::Count || expr.op == Op::CountRows) continue;
+    bool wide = WideAggregate(expr);
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    if (group.compact_sums()) wide = false;
+#endif
+    if (wide) {
+      const auto& sum = group.Decimal(row, c);
+      const auto value = static_cast<int32_t>(sum.low);
+      if (sum.low != static_cast<UInt128>(value) || sum.high != (value < 0 ? ~UInt128{0} : 0)) return false;
+      out.Put(value);
+    } else {
+      const auto value = static_cast<int32_t>(acc.sum);
+      if (acc.sum != static_cast<uint64_t>(value)) return false;
+      out.Put(value);
+    }
+  }
+  record = out;
+  return true;
+}
+
+void PutPartial(Record& record, const GroupState& group, size_t row, bool try_short, Accumulator dense = {}) {
+  const auto n = group.plan.values.size();
+  if (!n) return;
+  // A dense bitmap supplies its single count without an accumulator array.
+  const auto accs = group.accumulators().empty() ? std::span<const Accumulator>(&dense, 1)
+                                                 : group.accumulators().subspan(row * n, n);
+  if (try_short && PutShortPartial(record, group, row, accs)) return;
+  for (size_t c = 0; c < accs.size(); ++c) {
+    const auto& acc = accs[c];
+    const auto& expr = *group.plan.values[c];
+    record.Put(acc);
+    if (IsVariance(expr.op) && acc.count) record.Put(group.aggregate_storage.moments[acc.sum]);
+    if ((expr.type.has_byte_offsets() || expr.type.is_nested()) && acc.count)
+      record.PutText(group.aggregate_storage.strings[acc.sum]);
+    if (WideAggregate(expr)) {
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+      if (group.compact_sums()) {
+        DecimalSum sum;
+        sum.Add(group.OrderedSum(row));
+        record.Put(sum);
+        continue;
+      }
+#endif
+      record.Put(group.Decimal(row, c));
+    }
+  }
+}
+
+void MergeShortPartial(GroupState& group, size_t id, std::string_view record) {
+  const auto& values = group.plan.values;
+  auto accs = group.accumulators().subspan(id * values.size(), values.size());
+  for (size_t c = 0; c < values.size(); ++c) {
+    auto& acc = accs[c];
+    const auto count = Take<uint32_t>(record);
+    const auto& expr = *values[c];
+    if (WideAggregate(expr)) {
+      if (expr.op == Op::Sum && count > UINT64_MAX - acc.count)
+        throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
+      group.Decimal(id, c).Add(Take<int32_t>(record));
+    } else if (expr.op == Op::Sum) {
+      acc.sum += static_cast<uint64_t>(Take<int32_t>(record));
+    }
+    acc.count += count;
+  }
+}
 }  // namespace
 
 const Schema& GroupState::SpillSchema(const BoundPlan& plan) {
@@ -1530,8 +1623,7 @@ size_t GroupState::SpillExtent() const {
 
 Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, const Schema& frame_schema, size_t& position,
                                  size_t max_rows, size_t byte_target, size_t prefix) const {
-  const bool single_count = aggregate_count_ == 1 &&
-      (plan.values[0]->op == Op::Count || plan.values[0]->op == Op::CountRows);
+  const auto short_bytes = ShortPartialBytes(plan);
   const auto width = frame_schema.fields.front().type.offset_width();
   auto encode = [&](size_t row, std::byte* destination) -> size_t {
     Record record{destination, width};
@@ -1582,34 +1674,7 @@ Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, con
       else header.Put(static_cast<uint32_t>(record.size - width));
     }
     if (prefix && !aggregate_count_) record.Put(Accumulator{.count = 1});
-    else for (size_t c = 0; c < aggregate_count_; ++c) {
-      auto acc = accumulators_.empty() ? dense : accumulators_[row * aggregate_count_ + c];
-      const auto& expr = *plan.values[c];
-      if (single_count && acc.count <= UINT32_MAX) {
-        record.Put(static_cast<uint32_t>(acc.count));
-        continue;
-      }
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-      if (compact_sums_ && acc.count <= UINT32_MAX && std::in_range<int32_t>(OrderedSum(row))) {
-        record.Put(static_cast<uint32_t>(acc.count));
-        record.Put(static_cast<int32_t>(OrderedSum(row)));
-        continue;
-      }
-#endif
-      record.Put(acc);
-      if (IsVariance(expr.op) && acc.count) record.Put(aggregate_storage.moments[acc.sum]);
-      if ((expr.type.has_byte_offsets() || expr.type.is_nested()) && acc.count) record.PutText(aggregate_storage.strings[acc.sum]);
-      if (WideAggregate(expr)) {
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-        if (compact_sums_) {
-          DecimalSum sum;
-          sum.Add(OrderedSum(row));
-          record.Put(sum);
-        } else
-#endif
-        record.Put(Decimal(row, c));
-      }
-    }
+    else PutPartial(record, *this, row, short_bytes != 0, dense);
     return record.size;
   };
 
@@ -1641,8 +1706,7 @@ Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, con
 
 Batch GroupState::EncodeSelectedPartials(const std::shared_ptr<QueryBudget>& budget, const Schema& frame_schema,
                                          std::span<const uint32_t> rows) const {
-  const bool single_count = aggregate_count_ == 1 &&
-      (plan.values[0]->op == Op::Count || plan.values[0]->op == Op::CountRows);
+  const auto short_bytes = ShortPartialBytes(plan);
   const auto width = frame_schema.fields.front().type.offset_width();
   auto encode = [&](size_t row, std::byte* destination) -> size_t {
     Record record{destination, width};
@@ -1686,35 +1750,7 @@ Batch GroupState::EncodeSelectedPartials(const std::shared_ptr<QueryBudget>& bud
       if (width == 8) header.Put(static_cast<uint64_t>(record.size - width));
       else header.Put(static_cast<uint32_t>(record.size - width));
     }
-    for (size_t c = 0; c < aggregate_count_; ++c) {
-      auto acc = accumulators_[row * aggregate_count_ + c];
-      const auto& expr = *plan.values[c];
-      if (single_count && acc.count <= UINT32_MAX) {
-        record.Put(static_cast<uint32_t>(acc.count));
-        continue;
-      }
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-      if (compact_sums_ && acc.count <= UINT32_MAX && std::in_range<int32_t>(OrderedSum(row))) {
-        record.Put(static_cast<uint32_t>(acc.count));
-        record.Put(static_cast<int32_t>(OrderedSum(row)));
-        continue;
-      }
-#endif
-      record.Put(acc);
-      if (IsVariance(expr.op) && acc.count) record.Put(aggregate_storage.moments[acc.sum]);
-      if ((expr.type.has_byte_offsets() || expr.type.is_nested()) && acc.count)
-        record.PutText(aggregate_storage.strings[acc.sum]);
-      if (WideAggregate(expr)) {
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-        if (compact_sums_) {
-          DecimalSum sum;
-          sum.Add(OrderedSum(row));
-          record.Put(sum);
-        } else
-#endif
-        record.Put(Decimal(row, c));
-      }
-    }
+    PutPartial(record, *this, row, short_bytes != 0);
     return record.size;
   };
   auto frame = [&]<class Offset>() {
@@ -1877,6 +1913,7 @@ void GroupState::MapKeysWithSwiss(SwissTable& table, swiss_util::TempVectorStack
 
 void GroupState::MergePartialsWithSwiss(const Batch& batch, SwissTable& table,
                                         swiss_util::TempVectorStack& temp) {
+  const auto short_bytes = ShortPartialBytes(plan);
   GroupState partial(resource_, plan, resource_);
   partial.accumulators_.resize(aggregate_count_);
   partial.decimal_sums_.resize(decimal_count_);
@@ -1884,9 +1921,6 @@ void GroupState::MergePartialsWithSwiss(const Batch& batch, SwissTable& table,
   const StringColumnView records(Columns(batch)[0]);
   scratch.keys.resize(key_count_);
   scratch.valid.resize(key_count_);
-  const bool single_count = aggregate_count_ == 1 &&
-      (plan.values[0]->op == Op::Count || plan.values[0]->op == Op::CountRows);
-  const bool decimal_sum = aggregate_count_ == 1 && plan.values[0]->op == Op::Sum && decimal_count_;
   for (size_t r = 0; r < batch.num_rows(); ++r) {
     auto record = records.Get(r).value();
     auto key = TakeText(record, width);
@@ -1917,16 +1951,8 @@ void GroupState::MergePartialsWithSwiss(const Batch& batch, SwissTable& table,
     const uint32_t h32 = static_cast<uint32_t>(MixRadixHash64(h64));
     uint32_t id = 0;
     MapKeysWithSwiss(table, temp, scratch.keys, scratch.valid, {&h32, 1}, {&id, 1});
-    if (key.empty() && single_count && record.size() == sizeof(uint32_t)) {
-      accumulators_[id].count += Take<uint32_t>(record);
-      continue;
-    }
-    if (key.empty() && decimal_sum && record.size() == sizeof(uint32_t) + sizeof(int32_t)) {
-      const auto count = Take<uint32_t>(record);
-      if (count > UINT64_MAX - accumulators_[id].count)
-        throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
-      accumulators_[id].count += count;
-      Decimal(id, 0).Add(Take<int32_t>(record));
+    if (short_bytes && key.empty() && record.size() == short_bytes) {
+      MergeShortPartial(*this, id, record);
       continue;
     }
     partial.aggregate_storage.moments.clear();
@@ -1979,6 +2005,7 @@ void GroupState::PartitionPartials(const Batch& batch, unsigned level, Buckets& 
 }
 
 void GroupState::MergePartials(const Batch& batch) {
+  const auto short_bytes = ShortPartialBytes(plan);
   GroupState partial(resource_, plan, resource_);
   partial.accumulators_.resize(aggregate_count_);
   partial.decimal_sums_.resize(decimal_count_);
@@ -1986,9 +2013,6 @@ void GroupState::MergePartials(const Batch& batch) {
   const StringColumnView records(Columns(batch)[0]);
   scratch.keys.resize(key_count_);
   scratch.valid.resize(key_count_);
-  const bool single_count = aggregate_count_ == 1 &&
-      (plan.values[0]->op == Op::Count || plan.values[0]->op == Op::CountRows);
-  const bool decimal_sum = aggregate_count_ == 1 && plan.values[0]->op == Op::Sum && decimal_count_;
   for (size_t r = 0; r < batch.num_rows(); ++r) {
     auto record = records.Get(r).value();
     auto key = TakeText(record, width);
@@ -2022,19 +2046,8 @@ void GroupState::MergePartials(const Batch& batch) {
 #else
     const auto id = FindOrInsert(scratch.keys, scratch.valid, hash);
 #endif
-    // The fixed-size payload distinguishes a narrow partial from an
-    // Accumulator followed by its full decimal limbs. Keys use the same
-    // encoding in both forms so they partition together after promotion.
-    if (key.empty() && single_count && record.size() == sizeof(uint32_t)) {
-      accumulators_[id].count += Take<uint32_t>(record);
-      continue;
-    }
-    if (key.empty() && decimal_sum && record.size() == sizeof(uint32_t) + sizeof(int32_t)) {
-      const auto count = Take<uint32_t>(record);
-      if (count > UINT64_MAX - accumulators_[id].count)
-        throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
-      accumulators_[id].count += count;
-      Decimal(id, 0).Add(Take<int32_t>(record));
+    if (short_bytes && key.empty() && record.size() == short_bytes) {
+      MergeShortPartial(*this, id, record);
       continue;
     }
     partial.aggregate_storage.moments.clear();

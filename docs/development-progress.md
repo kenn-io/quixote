@@ -496,6 +496,38 @@ and 16% less time. With uniform keys, wall time changed by −2.8% and
 +0.2% but CPU time rose 7.9% and 6.0%. These runs do not establish
 whether the earlier loss on Apple Silicon remains.
 
+### Smaller spill records for numeric groups
+
+Partition handoffs and spill files now use four bytes per count and four more
+per integer or decimal total for groups made up of `COUNT`, `SUM` and
+`AVG`. If any count or total does not fit, or a sum or average uses
+floating point, the whole group keeps its full accumulators. The same
+key bytes partition both forms together. An average keeps its sum and
+non-null count until the final division.
+
+ClickBench Q32 on 99,997,497 rows wrote 3.91 GiB against 9.50 GiB at
+`606ad17d` (59% less). With spill space capped at 5 GiB the earlier build
+hit the limit and the new build matched DuckDB. Both used 16 threads
+and a 16 GiB query memory limit on Linux x86-64. The memory pressure
+threshold and hash table are unchanged.
+
+On eight pinned cores Q32 took 12.30 s against 15.29 s (19.6% less),
+and CPU time fell from 94.0 s to 79.3 s. Peak working memory was
+7.77–7.90 GiB against 7.59–7.77 GiB. Voluntary context switches for
+the benchmark process fell from 26,905–27,500 to 21,190–22,014.
+These are two pairs, one in each order, on a Threadripper PRO 5995WX
+with `-O2`. One further pair exceeded the 0.5-CPU background limit.
+All 43 queries matched DuckDB on 16 cores, but the full runs were
+too busy for a timing comparison.
+
+All 22 TPC-H SF10 queries passed without spilling. The sum of medians
+was 2.520 s against 2.536 s on 16 cores and 7.77 s against 8.16 s on
+four cores, two quiet pairs each. The regression check flagged no query,
+but Q13 took 171 ms against 147 ms on 16 cores. In two further pairs
+with a warmup and five timed runs per side it took 168 ms against 151 ms.
+Profiles of Q13 on both builds showed neither partition handoff nor
+spill. Apple Silicon and larger scale factors have not been measured.
+
 ### Parallel join builds and unordered scans
 
 At 64 cores, single-threaded hash-join build work stalled upstream scans and left
@@ -874,6 +906,28 @@ Still open at 64 cores:
       ms of filter CPU. Ordering conditions by cost is not done.
     - Measured on Linux x86-64 only, on a host too busy to resolve
       differences under about 5%.
+- **Parquet scans search strings before copying them.** A literal substring
+  filter on PLAIN pages keeps the byte offset of each surviving value until
+  the scan needs its contents. For a single literal without nulls the scan
+  searches up to 64 values at once and rejects matches in length fields or
+  across rows. Dictionary entries use the same literal search as expressions.
+  Patterns with `_` still use the general `LIKE` matcher.
+
+  On the 100-partition ClickBench input, Q20–Q23 together took 1.87 s
+  against 2.27 s at `606ad17d` (17.9% faster). CPU time fell from 33.1 s
+  to 26.7 s. All four queries improved, by 12% to 25%. These are sums
+  of per-query medians from four alternating pairs of two runs per side
+  on 16 pinned cores (Linux x86-64, Threadripper PRO 5995WX, `-O2`).
+  All 43 queries matched DuckDB on 99,997,497 rows. The full suite took
+  34.56 s against 35.02 s in two quiet pairs, one in each order. Q32
+  took 0.35 s longer. Two other pairs exceeded the 0.5-CPU background
+  limit and were excluded.
+
+  All 22 TPC-H SF10 queries passed in four quiet pairs, taking 2.474 s
+  against 2.480 s. Q13 took 172 ms against 155 ms despite lower CPU use.
+  A separate quiet pair with five timed runs after warmup went the other
+  way (154 ms against 198 ms). Q13 latency remains uncertain. Apple
+  Silicon and larger scale factors are unmeasured.
 - **Dictionary strings of one width are expanded by ID:** the Parquet
   reader copied each dictionary-encoded string through its general path:
   two dictionary offsets read per row, a start position kept per row in

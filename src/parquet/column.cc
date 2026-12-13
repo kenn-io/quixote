@@ -34,6 +34,29 @@ std::string_view TakePlainString(std::span<const uint8_t>& data) {
   data = data.subspan(size);
   return value;
 }
+
+// Search up to 64 PLAIN values together. Offsets point at the four-byte
+// lengths and the view ends at the last value. Always resume at a value
+// boundary so a hit in a length cannot hide a real match in that value.
+uint64_t PlainLiteralMask(std::string_view page, std::span<const uint32_t> offsets,
+                          const StringPredicate& predicate) {
+  const auto needle = predicate.literals.first;
+  uint64_t word = 0;
+  size_t row = 0;
+  while (row < offsets.size()) {
+    const auto begin = offsets[row] + 4;
+    const auto pos = predicate.search(page.substr(begin), needle);
+    if (pos == page.npos) break;
+    const auto hit = begin + pos;
+    while (row + 1 < offsets.size() && offsets[row + 1] <= hit) ++row;
+    if (hit < offsets[row] + 4) continue;
+    const auto end = row + 1 < offsets.size() ? offsets[row + 1] : page.size();
+    if (hit + needle.size() <= end) word |= uint64_t{1} << row;
+    ++row;
+  }
+  return predicate.negate ? ~word & (UINT64_MAX >> (64 - offsets.size())) : word;
+}
+
 // Choose physical decoding once per batch, including selected hydration. Page
 // leases may be unaligned and FIXED_LEN_BYTE_ARRAY values are signed big-endian.
 template <class Word, class Fn>
@@ -927,11 +950,54 @@ Column ColumnReader::DecodeStringPage(std::span<const uint8_t> data, uint32_t ro
   return type_.offset_width() == 8 ? decode.template operator()<int64_t>() : decode.template operator()<int32_t>();
 }
 
-Column ColumnReader::FilterDictionary(uint32_t rows, std::span<const StringPredicate> predicates,
+bool ColumnReader::CanFilterStrings(std::span<const StringPredicate> predicates) const {
+  return !predicates.empty() && (dictionary_indices_ ||
+      (plain_strings_ && std::ranges::any_of(predicates, &StringPredicate::search)));
+}
+
+Column ColumnReader::FilterStrings(uint32_t rows, std::span<const StringPredicate> predicates,
     std::pmr::vector<int16_t>& levels, std::span<uint64_t> matches) {
   const uint32_t present = ReadLevels(rows, levels);
   auto values = MutableBuffer::Allocate(budget_, rows * sizeof(uint32_t));
   auto* ids = reinterpret_cast<uint32_t*>(values.data());
+  if (plain_strings_) {
+    // Like dictionary IDs, page offsets stay valid until the filter batch is
+    // exhausted, even if fetching the payload suspends or splits the batch.
+    auto& data = *plain_strings_;
+    const auto& first = predicates.front();
+    const bool single = present == rows && predicates.size() == 1 && first.search &&
+                        first.literals.rest.find_first_not_of('%') == std::string_view::npos;
+    for (uint32_t i = 0; i < rows; i += 64) {
+      const auto lanes = std::min(64u, rows - i);
+      if (single) {
+        for (uint32_t row = i; row < i + lanes; ++row) {
+          ids[row] = static_cast<uint32_t>(page_.size() - data.size());
+          TakePlainString(data);
+        }
+        const std::string_view page(reinterpret_cast<const char*>(page_.data()), page_.size() - data.size());
+        matches[i / 64] &= PlainLiteralMask(page, {ids + i, lanes}, first);
+        continue;
+      }
+      uint64_t word = 0;
+      for (uint32_t lane = 0; lane < lanes; ++lane) {
+        const auto row = i + lane;
+        if (present != rows && !levels[row]) continue;
+        const auto offset = page_.size() - data.size();
+        const auto text = TakePlainString(data);
+        const auto bit = uint64_t{1} << lane;
+        if ((matches[i / 64] & bit) &&
+            std::ranges::all_of(predicates, [text](const auto& p) { return p.Matches(text); })) {
+          ids[row] = static_cast<uint32_t>(offset);
+          word |= bit;
+        }
+      }
+      matches[i / 64] = word;
+    }
+    if (rows == page_left_ && !data.empty()) Invalid("trailing PLAIN string data");
+    page_left_ -= rows;
+    rows_left_ -= rows;
+    return {std::move(values).Freeze()};
+  }
   ReadIndices({ids, present});
   if (present != rows) {
     auto packed = present;
@@ -958,8 +1024,15 @@ Column ColumnReader::FilterDictionary(uint32_t rows, std::span<const StringPredi
   return {std::move(values).Freeze()};
 }
 
-Column ColumnReader::GatherDictionary(const Column& column, std::span<const uint32_t> selected) {
+Column ColumnReader::GatherStrings(const Column& column, std::span<const uint32_t> selected) {
   const auto* ids = reinterpret_cast<const uint32_t*>(column.values.data()) + column.offset;
+  if (plain_strings_) {
+    const std::span page(reinterpret_cast<const uint8_t*>(page_.data()), page_.size());
+    return MakeStrings(budget_, selected.size(), type_.offset_width(), [&](size_t i) -> StringValue {
+      auto data = page.subspan(ids[selected[i]]);
+      return TakePlainString(data);
+    });
+  }
   if (type_.offset_width() == 8)
     return MakeStrings(budget_, selected.size(), 8, [&](size_t i) { return StringAt(string_dictionary_, ids[selected[i]]); });
   // Every survivor has a valid ID. Use dictionary offsets directly in both

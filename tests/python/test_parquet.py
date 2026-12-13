@@ -714,6 +714,67 @@ def test_scan_string_conjuncts(tmp_path, dictionary):
                 "mode": [mode[i] for i in chosen], "flag": [flag[i] for i in chosen], "id": chosen}
 
 
+def test_plain_search_does_not_match_encoded_lengths(tmp_path):
+    path = tmp_path / "boundaries.parquet"
+    # The length between 'a' and 'b' makes the needle appear across two
+    # encoded rows. Only occurrences entirely inside a value count.
+    needle = "a\x01\x00\x00\x00b"
+    values = ["a", "b", needle, "a", "b", "ab", "", "ab" * 64 + "雪"] * 19
+    pq.write_table(pa.table({"s": values}), path, compression="NONE",
+                   use_dictionary=False, write_statistics=False)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(path)
+        s = qe.col("s")
+        for part in [needle, "b", "\x00", "ab", "a", "bb", "b雪"]:
+            for match in [s.contains(part), s.like(f"%%{part}%%")]:
+                for negate in [False, True]:
+                    result = scan.filter(~match if negate else match).select("s").collect()
+                    assert pa.table(result)["s"].to_pylist() == [v for v in values if (part in v) != negate]
+
+
+def test_plain_search_validates_nonmatching_values(tmp_path):
+    path = tmp_path / "invalid.parquet"
+    pq.write_table(pa.table({"s": ["ok", "damaged"]}), path, compression="NONE",
+                   use_dictionary=False, write_statistics=False)
+    data = bytearray(path.read_bytes())
+    pos = data.index(b"damaged")
+    data[pos - 4:pos] = b"\xff" * 4
+    path.write_bytes(data)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        query = session.scan_parquet(path).filter(qe.col("s").like("%missing%"))
+        with pytest.raises(ValueError, match="truncated PLAIN string"):
+            query.collect()
+
+
+@pytest.mark.parametrize("dictionary", [False, ["flag"], ["s", "flag"]])
+@pytest.mark.parametrize("version", ["1.0", "2.0"])
+def test_literal_search_across_plain_and_dictionary_pages(tmp_path, dictionary, version):
+    # The payload's short pages split a filter batch across several gathers.
+    # The small dictionary limit also switches the high-cardinality column to PLAIN.
+    path = tmp_path / "literal.parquet"
+    values = [None, "", "αxxβ", "βα", "α\x00β", "xxαβ", "α", "β", "ααβ"]
+    strings = [None if s is None else f"{i}-{s}" for i, s in enumerate(values * 86)]
+    flags = [None if i % 11 == 0 else "skip" if i % 5 == 0 else "ok" for i in range(len(strings))]
+    payload = [f"{i}-" + "p" * 127 for i in range(len(strings))]
+    table = pa.table({"s": strings, "flag": flags, "payload": payload})
+    pq.write_table(table, path, row_group_size=389, write_batch_size=17, data_page_size=1024,
+                   use_dictionary=dictionary, dictionary_pagesize_limit=256, compression="zstd",
+                   data_page_version=version, write_statistics=False)
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(path)
+        s = qe.col("s")
+        for predicate, match in [
+            (s.like("%%α%%β%"), lambda v: "α" in v and "β" in v.split("α", 1)[1]),
+            (~s.like("%α%"), lambda v: "α" not in v),
+            (s.contains("α") & ~s.ends_with("α"), lambda v: "α" in v and not v.endswith("α")),
+        ]:
+            rows = [i for i, v in enumerate(strings) if v is not None and match(v) and flags[i] == "ok"]
+            query = scan.filter(predicate & (qe.col("flag") == "ok"))
+            expected = table.take(rows)
+            assert pa.table(query.select("s", "flag", "payload").collect()).equals(expected)
+            assert pa.table(query.select("payload").collect()).equals(expected.select(["payload"]))
+
+
 @pytest.mark.parametrize("dictionary", [True, ["s"]])
 def test_dictionary_conjunction_fits_without_expanding_strings(tmp_path, dictionary):
     path = tmp_path / "long-dictionary.parquet"
