@@ -13,6 +13,9 @@ std::make_signed_t<Word> DifferenceBlock(const std::byte* previous, Word* deltas
 template<unsigned Count, class Word>
 Word ResidualBlock(Word* data, Word minimum);
 
+// Pack one Parquet hybrid run, padding the last group to eight values.
+void PackIds(std::span<const uint32_t> ids, unsigned width, std::span<std::byte> output);
+
 // Native, possibly unaligned INT32/INT64 words, with nulls already removed.
 // Input must not alias output. The caller owns the output's memory resource.
 void EncodeDelta(std::span<const std::byte> values, unsigned width,

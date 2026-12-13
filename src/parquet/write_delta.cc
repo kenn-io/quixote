@@ -175,6 +175,11 @@ bool EncodeStream(std::size_t count, void* context, DeltaRead read, Bytes& outpu
   return Encode<true, Word>(count, source, output);
 }
 }
+void PackIds(std::span<const uint32_t> ids, unsigned width, std::span<std::byte> output) {
+  if (!width) return;
+  static constexpr auto packers = Packers<uint32_t>(std::make_index_sequence<32>{});
+  packers[width - 1](ids.data(), output.data(), ids.size());
+}
 void EncodeDelta(std::span<const std::byte> values, unsigned width, Bytes& output) {
   if ((width != 32 && width != 64) || values.size() % (width / 8))
     throw EngineError(ErrorCode::Internal, "invalid Parquet delta integer input");

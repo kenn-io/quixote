@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "profile.h"
 #include "write_file.h"
+#include "write_metadata.h"
 #include "quixote/error.h"
 #include <array>
 #include <atomic>
@@ -15,6 +16,7 @@
 #else
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/uio.h>
 #endif
 
 namespace quixote::detail::parquet_write {
@@ -141,6 +143,38 @@ class LocalWriteFile final : public WriteFile {
     }
     CheckCancelled();
   }
+  void WriteMany(std::span<const ByteBuffer> parts) override {
+    if (parts.size() == 1) return Write(parts.front().view());
+    ProfileScope io(ProfileScope::Current(), "ParquetWrite.IO", ProfilePhase::Write);
+    Open();
+    // POSIX guarantees space for at least 16 entries. A short write can
+    // finish in the middle of any page, including its header.
+    std::array<iovec, 16> vectors;
+    while (!parts.empty()) {
+      const auto n = std::min(parts.size(), vectors.size());
+      for (size_t i = 0; i < n; ++i) {
+        const auto bytes = parts[i].view();
+        vectors[i] = {const_cast<std::byte*>(bytes.data()), bytes.size()};
+      }
+      size_t first = 0;
+      while (first < n) {
+        CheckCancelled();
+        const auto written = ::writev(fd_, vectors.data() + first, static_cast<int>(n - first));
+        if (written < 0) { if (errno == EINTR) continue; IOError("write Parquet file"); }
+        if (!written) throw EngineError(ErrorCode::IO, "Parquet write made no progress");
+        io.bytes += written;
+        auto consumed = static_cast<size_t>(written);
+        while (first < n && consumed >= vectors[first].iov_len) consumed -= vectors[first++].iov_len;
+        if (consumed) {
+          auto& part = vectors[first];
+          part.iov_base = static_cast<std::byte*>(part.iov_base) + consumed;
+          part.iov_len -= consumed;
+        }
+      }
+      parts = parts.subspan(n);
+    }
+    CheckCancelled();
+  }
   void Finish() override {
     Open();
     finished_ = true;
@@ -177,6 +211,9 @@ class LocalWriteFile final : public WriteFile {
   std::function<bool()> cancel_check_;
 };
 #endif
+}
+void WriteFile::WriteMany(std::span<const ByteBuffer> parts) {
+  for (const auto& part : parts) Write(part.view());
 }
 void IndexSpool::Append(std::span<const std::byte> bytes) {
   if (!file_) {

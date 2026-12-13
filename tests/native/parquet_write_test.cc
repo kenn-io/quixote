@@ -60,6 +60,24 @@ void EncodedByteOwnership() {
   }
   CHECK(ledger->stats().working_live_bytes == 0);
 }
+void WriteSegments(const std::filesystem::path& dir) {
+  const auto path = dir / "segments";
+  auto file = OpenWriteFile(path.string(), false);
+  std::pmr::vector<ByteBuffer> parts;
+  for (char c : std::string_view("first group followed by another")) {
+    auto& part = parts.emplace_back(parts.get_allocator().resource());
+    part.Push(std::byte(c));
+  }
+  file->WriteMany(parts);
+  CHECK(!std::filesystem::exists(path));
+  file->Finish();
+  std::ifstream input(path);
+  std::string contents;
+  std::getline(input, contents);
+  CHECK(contents == "first group followed by another");
+  input.close();
+  std::filesystem::remove(path);
+}
 void DeltaEncoding() {
   Bytes encoded;
   const int32_t progression[]{1, 2, 3, 4, 5};
@@ -235,6 +253,35 @@ void AdaptiveEncoding(const std::filesystem::path& dir) {
       std::filesystem::remove(path);
     }
   }
+}
+void DictionaryFallback(const std::filesystem::path& dir) {
+  const Schema schema{{{"x", Type::UInt16, false, {}}}};
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  const uint16_t keys[]{7, 7, 7, 7, 7, 7, 65535, 7, 7, 7, 7, 7};
+  auto data = MutableBuffer::Allocate(budget, sizeof(keys));
+  std::memcpy(data.data(), keys, sizeof(keys));
+  const std::array<Column, 1> columns{Column(std::move(data).Freeze())};
+  auto table = Table::FromBatches(schema, {MakeBatch(budget, schema, std::size(keys), columns)});
+  auto runtime = MakeTestRuntime({2, 1, 8 << 20});
+  Session session(runtime, 2 << 20);
+  const auto path = dir / "fallback.parquet";
+  WriteParquet(session.FromTable(table), path.string(),
+               {.compression=ParquetCompression::Uncompressed, .page_rows=4});
+  {
+    auto file = parquet::ParquetFileReader::OpenFile(path.string());
+    auto pages = file->RowGroup(0)->GetColumnPageReader(0);
+    CHECK(pages->NextPage()->type() == parquet::PageType::DICTIONARY_PAGE);
+    // A single key needs zero ID bits. A miss must still be detected,
+    // and the next page can use the original dictionary again.
+    for (auto expected : {parquet::Encoding::RLE_DICTIONARY, parquet::Encoding::PLAIN,
+                          parquet::Encoding::RLE_DICTIONARY}) {
+      auto page = pages->NextPage();
+      CHECK(page && page->type() == parquet::PageType::DATA_PAGE_V2);
+      CHECK(static_cast<const parquet::DataPageV2&>(*page).encoding() == expected);
+    }
+    CHECK(!pages->NextPage());
+  }
+  std::filesystem::remove(path);
 }
 void ByteArraySizeStatistics(const std::filesystem::path& dir) {
   const Schema schema{{{"text", Type::Utf8}, {"raw", Type::Binary()}, {"number", Type::Int64}}};
@@ -977,6 +1024,8 @@ int main() {
   char pattern[] = "quixote-parquet-write-XXXXXX"; CHECK(mkdtemp(pattern));
   const std::filesystem::path dir(pattern);
   struct Cleanup { std::filesystem::path p; ~Cleanup() { std::filesystem::remove_all(p); } } cleanup{dir};
+  WriteSegments(dir);
+  DictionaryFallback(dir);
   ByteArraySizeStatistics(dir);
   FilteredSourceBackpressure(dir);
   EncodeAcrossBlockedWrite(dir);
