@@ -4,9 +4,13 @@
 #include "profile.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <limits>
 #include <utility>
+#if defined(__linux__) && defined(__x86_64__)
+#include <sys/mman.h>
+#endif
 #ifndef _WIN32
 #include <pthread.h>
 #endif
@@ -378,7 +382,22 @@ void* BudgetResource::do_allocate(std::size_t bytes, std::size_t alignment) {
   state_->Reserve(bytes);
   live_bytes_.fetch_add(bytes, std::memory_order_relaxed);
   try {
-    return upstream_->allocate(bytes, alignment);
+    auto* ptr = upstream_->allocate(bytes, alignment);
+#if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
+    // Large working arrays can fault once per 2 MiB instead of once per 4 KiB.
+    // Leave smaller allocations alone. Rounding both ends inward excludes at
+    // most two pages and keeps the hint inside the charged capacity.
+    constexpr uintptr_t kHugePage = 2 * 1024 * 1024;
+    if (bytes >= 16 * kHugePage && upstream_.get() == std::pmr::new_delete_resource()) {
+      const auto base = reinterpret_cast<uintptr_t>(ptr);
+      const auto first = (base + kHugePage - 1) & ~(kHugePage - 1);
+      const auto last = (base + bytes) & ~(kHugePage - 1);
+      const int saved_errno = errno;
+      (void)madvise(reinterpret_cast<void*>(first), last - first, MADV_HUGEPAGE);
+      errno = saved_errno;
+    }
+#endif
+    return ptr;
   } catch (...) {
     state_->ReleaseWorking(bytes);
     live_bytes_.fetch_sub(bytes, std::memory_order_relaxed);

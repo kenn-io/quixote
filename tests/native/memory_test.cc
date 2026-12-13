@@ -10,6 +10,10 @@
 #include <latch>
 #include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include "batch.h"
 #include "check.h"
@@ -421,6 +425,41 @@ void ResourceHandoff() {
   CHECK(ledger->stats().held_bytes == 0);
 }
 
+void LargeResourceHandoff() {
+  // Exercise a partial page at the limit without populating the whole allocation.
+  constexpr std::size_t bytes = (32U << 20) + 1;
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, bytes);
+  BudgetResource resource(budget);
+  auto* data = static_cast<std::byte*>(resource.allocate(bytes, 64));
+  data[bytes / 2] = std::byte{29};
+  data[bytes - 1] = std::byte{37};
+  bool limited = false;
+  try { (void)resource.allocate(1); }
+  catch (const EngineError& error) { limited = error.code() == ErrorCode::ResourceLimit; }
+  CHECK(limited && ledger->stats().working_live_bytes == bytes);
+  resource.Export();
+  budget.reset();
+  const auto stats = ledger->stats();
+  CHECK(stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0);
+  CHECK(stats.peak_working_bytes == bytes && stats.held_bytes == bytes);
+#ifndef _WIN32
+  // A child can free its copy without entering the inherited ledger.
+  auto child = fork();
+  CHECK(child >= 0);
+  if (!child) {
+    resource.deallocate(data, bytes, 64);
+    _exit(ledger->counters.held_bytes == bytes ? 0 : 1);
+  }
+  int status;
+  CHECK(waitpid(child, &status, 0) == child);
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+#endif
+  CHECK(data[bytes / 2] == std::byte{29} && data[bytes - 1] == std::byte{37});
+  resource.deallocate(data, bytes, 64);
+  CHECK(ledger->stats().held_bytes == 0);
+}
+
 void ExternalOwnership() {
   auto ledger = std::make_shared<MemoryLedger>();
   int releases = 0;
@@ -690,6 +729,7 @@ int main() {
     ReclaimExclusiveAllocation();
     CopyMutableScratch();
     ResourceHandoff();
+    LargeResourceHandoff();
     ExternalOwnership();
     ConcurrentAliasExport();
     InvalidRequests();
