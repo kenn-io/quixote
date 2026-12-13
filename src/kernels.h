@@ -27,60 +27,69 @@ namespace quixote::detail {
 class StringPool {
  public:
   StringPool(std::pmr::memory_resource* key_storage, std::pmr::memory_resource* resource)
-      : blocks_(key_storage), slots_(key_storage), entries_(resource) {}
+      : blocks_(key_storage), slots_(key_storage), pages_(resource) {}
   int64_t Intern(std::string_view text) { return Intern(text, HashText(text)); }
   // `hash` is HashText(text), already computed by the caller.
   int64_t Intern(std::string_view text, size_t hash) {
+    size_t slot = 0;
     if (!slots_.empty()) {
       const auto mask = slots_.size() - 1;
-      for (auto slot = hash & mask; slots_[slot]; slot = (slot + 1) & mask) {
-        const auto& entry = entries_[slots_[slot] - 1];
+      for (slot = hash & mask; slots_[slot]; slot = (slot + 1) & mask) {
+        const auto packed = slots_[slot];
+        if ((packed ^ hash) & tag_mask_) continue;
+        const auto id = (packed & ~tag_mask_) - 1;
+        const auto& entry = At(id);
         if (entry.hash == hash && entry.size == text.size() &&
-            (text.empty() || std::memcmp(entry.data, text.data(), text.size()) == 0)) return slots_[slot] - 1;
+            (text.empty() || std::memcmp(entry.data, text.data(), text.size()) == 0)) return id;
       }
     }
-    return Insert(text, hash);
+    return Insert(text, hash, slot);
   }
-  int64_t Append(std::string_view text, size_t hash) {
-    entries_.push_back({Copy(text), text.size(), hash});
-    return static_cast<int64_t>(entries_.size() - 1);
-  }
+  int64_t Append(std::string_view text, size_t hash);
   int64_t Intern(const StringPool& other, size_t id) { return Intern(other.Get(id), other.HashOf(id)); }
   // Interning a string of another pool misses the cache three times: on the
   // other pool's entry, on the string's bytes and on the slot here. A caller
   // that knows the IDs ahead starts those loads early, the entry first.
-  void PrefetchEntry(size_t id) const { __builtin_prefetch(entries_.data() + id, 0, 1); }
+  void PrefetchEntry(size_t id) const { __builtin_prefetch(&At(id), 0, 1); }
   void PrefetchSlot(size_t hash) const {
     if (!slots_.empty()) __builtin_prefetch(slots_.data() + (hash & (slots_.size() - 1)), 0, 1);
   }
   void PrefetchCandidate(size_t hash) const {
     if (slots_.empty()) return;
     const auto slot = slots_[hash & (slots_.size() - 1)];
-    if (slot) PrefetchEntry(slot - 1);
+    if (slot && !((slot ^ hash) & tag_mask_)) PrefetchEntry((slot & ~tag_mask_) - 1);
   }
   void PrefetchIntern(const StringPool& other, size_t id) const {
-    const auto& entry = other.entries_[id];
+    const auto& entry = other.At(id);
     __builtin_prefetch(entry.data, 0, 1);
     PrefetchSlot(entry.hash);
   }
-  std::string_view Get(size_t id) const { return {entries_[id].data, entries_[id].size}; }
-  size_t size() const { return entries_.size(); }
-  size_t HashOf(size_t id) const { return entries_[id].hash; }
+  std::string_view Get(size_t id) const { return {At(id).data, At(id).size}; }
+  size_t size() const { return size_; }
+  size_t HashOf(size_t id) const { return At(id).hash; }
  private:
   struct Entry {
     const char* data;
     size_t size, hash;
   };
+  // Grow metadata in pages. A large pool can add keys without copying all
+  // its entries or keeping room for twice as many distinct strings.
+  static constexpr size_t kPageSize = 4096;
+  const Entry& At(size_t id) const { return pages_[id / kPageSize][id % kPageSize]; }
   // Blocks double from the first size to the last; a longer string gets a block to itself.
   static constexpr size_t kFirstBlock = 1024, kLastBlock = size_t{1} << 20;
   const char* Copy(std::string_view text);
-  int64_t Insert(std::string_view text, size_t hash);
+  int64_t Insert(std::string_view text, size_t hash, size_t slot);
   void Grow();
 
   std::pmr::vector<std::pmr::vector<char>> blocks_;
-  // One more than the ID of the string in each slot, or zero. Appended strings have no slot.
+  // One more than the ID, or zero. Keep a hash byte in the high bits until
+  // the IDs need them. A mismatch saves a load of the entry on collisions.
+  // Appended strings have no slot.
+  uint32_t tag_mask_ = 0xff000000u;
   std::pmr::vector<uint32_t> slots_;
-  std::pmr::vector<Entry> entries_;
+  std::pmr::vector<std::pmr::vector<Entry>> pages_;
+  size_t size_ = 0;
   size_t indexed_ = 0;
 };
 struct Moments { double mean, m2; };

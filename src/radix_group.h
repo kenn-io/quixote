@@ -75,7 +75,8 @@ std::atomic<size_t>& PartitionedGroupingActivationGroups();
 // then scatters incoming rows into P hash-disjoint partitions using compact
 // fixed-stride staged chunks (and an adaptive 2,048-slot direct-mapped hot-key
 // cache). Partitions drain incrementally via non-blocking try_claim into
-// per-partition GroupStates indexed by Acero's batched SwissTable, keeping
+// per-partition GroupStates indexed by the string pool for a single text
+// key or by Acero's batched SwissTable for other keys, keeping
 // live memory O(distinct groups) with zero merge phase.
 //
 // One context at a time drains a partition, in one pass over what is queued.
@@ -309,6 +310,7 @@ class RadixGroupState {
     std::pmr::vector<HotChunk> free_hot_chunks;
     std::atomic<size_t> queued_rows{0};
     std::atomic<bool> draining{false};
+    uint32_t null_group = UINT32_MAX;
     std::optional<SwissTable> swiss;
     std::optional<swiss_util::TempVectorStack> temp;
     // Reusable drain scratch (owned exclusively while draining == true or at EOF/spill).
@@ -333,6 +335,7 @@ class RadixGroupState {
   size_t DrainPartitionPass(size_t p, size_t max_rows);
   void DrainOrTakeBack(WorkerState& w, size_t p, size_t p_rows, size_t total_q);
   void EnsurePartitionInitialized(size_t p);
+  void MergePartitionPartials(size_t p, const Batch& batch);
   void IngestStagedChunk(size_t p, const StagedChunk& chunk,
                          std::pmr::vector<int64_t>& kbuf,
                          std::pmr::vector<uint8_t>& vbuf,

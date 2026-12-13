@@ -898,13 +898,58 @@ size_t RadixGroupState::PendingBytes() const {
   return bytes;
 }
 
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+namespace {
+
+// A partition with one text key interns exactly once per non-null group.
+// Only NULL has no pool entry. Leave a gap at its position in group order
+// so strings interned before and after it keep their IDs for the whole drain.
+uint32_t TextGroup(GroupState& state, uint32_t& null_group, int64_t key, uint8_t valid) {
+  if (!valid) {
+    if (null_group != UINT32_MAX) return null_group;
+    null_group = static_cast<uint32_t>(state.size());
+  }
+  const auto id = valid ? static_cast<uint32_t>(key) + (key >= null_group) : null_group;
+  if (id < state.size()) return id;
+  return state.AppendGroup({&key, 1}, {&valid, 1}, HashGroupKey(0, key, valid));
+}
+
+}  // namespace
+#endif
+
 void RadixGroupState::EnsurePartitionInitialized(size_t p) {
   auto& part = partitions_[p];
   if (!targets_[p].state) targets_[p].Init(table_resource_, plan_);
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  if (layout_.keys.size() == 1 && layout_.keys.front().kind == RadixGroupLayout::KeyKind::Text) return;
+#endif
   if (!part.swiss) {
     part.swiss.emplace(table_resource_);
     part.temp.emplace(table_resource_, 8 * SwissTable::kMiniBatchLength);
   }
+}
+
+void RadixGroupState::MergePartitionPartials(size_t p, const Batch& batch) {
+  auto& part = partitions_[p];
+  auto& state = *targets_[p].state;
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  if (!part.swiss) {
+    // Worker groups can arrive after staged rows. Decode just this handover
+    // batch, then translate its local IDs through the same pool as those rows.
+    // All temporary columns die together. Charge the query for arena blocks
+    // instead of updating the shared budget for every vector growth.
+    std::pmr::monotonic_buffer_resource scratch(table_resource_);
+    GroupState partial(&scratch, plan_, &scratch);
+    partial.MergePartials(batch);
+    for (size_t r = 0; r < partial.size(); ++r) {
+      const auto valid = partial.Valid(r)[0];
+      const auto key = valid ? state.strings.Intern(partial.strings, partial.Key(r)[0]) : 0;
+      state.MergeRow(TextGroup(state, part.null_group, key, valid), partial, r);
+    }
+    return;
+  }
+#endif
+  state.MergePartialsWithSwiss(batch, *part.swiss, *part.temp);
 }
 
 void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
@@ -984,7 +1029,15 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
     }
   }
 
-  state.MapKeysWithSwiss(*part.swiss, *part.temp, kbuf, vbuf, hbuf, gids);
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  if (!part.swiss) {
+    for (size_t r = 0; r < n; ++r)
+      gids[r] = TextGroup(state, part.null_group, kbuf[r], vbuf[r]);
+  } else
+#endif
+  {
+    state.MapKeysWithSwiss(*part.swiss, *part.temp, kbuf, vbuf, hbuf, gids);
+  }
 
   auto* accs = state.accumulators().data();
   for (size_t a = 0; a < A; ++a) {
@@ -1185,10 +1238,7 @@ size_t RadixGroupState::DrainPartitionPass(size_t p, size_t max_rows) {
   if (popped_bytes) queued_bytes_.fetch_sub(popped_bytes, std::memory_order_relaxed);
 
   EnsurePartitionInitialized(p);
-  auto& state = *targets_[p].state;
-  for (const auto& batch : partials) {
-    state.MergePartialsWithSwiss(batch, *part.swiss, *part.temp);
-  }
+  for (const auto& batch : partials) MergePartitionPartials(p, batch);
   partials.clear();
   for (auto& hc : hot_chunks) {
     for (size_t off = 0; off < hc.rows.size(); off += SwissTable::kMiniBatchLength) {
@@ -1243,6 +1293,7 @@ void RadixGroupState::DropPartitionLookup(size_t p) {
     part.swiss.reset();
   }
   part.temp.reset();
+  part.null_group = UINT32_MAX;
   std::pmr::vector<StagedChunk>(table_resource_).swap(part.free_chunks);
   std::pmr::vector<HotChunk>(table_resource_).swap(part.free_hot_chunks);
   std::pmr::vector<int64_t>(table_resource_).swap(part.drain_kbuf);
@@ -1279,7 +1330,7 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows) {
     }
     EnsurePartitionInitialized(p);
     if (partial) {
-      targets_[p].state->MergePartialsWithSwiss(*partial, *part.swiss, *part.temp);
+      MergePartitionPartials(p, *partial);
       rows += partial->num_rows();
     } else if (hot) {
       queued_bytes_.fetch_sub(hot->queued_bytes, std::memory_order_relaxed);

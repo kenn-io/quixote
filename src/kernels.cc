@@ -43,14 +43,31 @@ const char* StringPool::Copy(std::string_view text) {
   return copy;
 }
 
-int64_t StringPool::Insert(std::string_view text, size_t hash) {
-  if (entries_.size() >= UINT32_MAX - 1) throw EngineError(ErrorCode::ResourceLimit, "too many distinct strings");
-  if ((indexed_ + 1) * 2 > slots_.size()) Grow();
-  const auto mask = slots_.size() - 1;
-  auto slot = hash & mask;
-  while (slots_[slot]) slot = (slot + 1) & mask;
+int64_t StringPool::Append(std::string_view text, size_t hash) {
+  if (pages_.empty() || pages_.back().size() == kPageSize) {
+    auto& page = pages_.emplace_back();
+    // Let the first page grow on demand for small pools.
+    if (size_) page.reserve(kPageSize);
+  }
+  pages_.back().push_back({Copy(text), text.size(), hash});
+  return static_cast<int64_t>(size_++);
+}
+
+int64_t StringPool::Insert(std::string_view text, size_t hash, size_t slot) {
+  if (size_ >= UINT32_MAX - 1) throw EngineError(ErrorCode::ResourceLimit, "too many distinct strings");
+  if ((indexed_ + 1) * 2 > slots_.size()) {
+    Grow();
+    const auto mask = slots_.size() - 1;
+    slot = hash & mask;
+    while (slots_[slot]) slot = (slot + 1) & mask;
+  }
+  // Appended strings also consume IDs, so this can happen between grows.
+  if (size_ >= ~tag_mask_) {
+    for (auto& packed : slots_) packed &= ~tag_mask_;
+    tag_mask_ = 0;
+  }
   const auto id = Append(text, hash);
-  slots_[slot] = static_cast<uint32_t>(id + 1);
+  slots_[slot] = static_cast<uint32_t>(id + 1) | (hash & tag_mask_);
   ++indexed_;
   return id;
 }
@@ -58,11 +75,23 @@ int64_t StringPool::Insert(std::string_view text, size_t hash) {
 void StringPool::Grow() {
   std::pmr::vector<uint32_t> slots(slots_.empty() ? 32 : CheckedSize(slots_.size(), 2), slots_.get_allocator());
   const auto mask = slots.size() - 1;
-  for (const auto id : slots_) {
-    if (!id) continue;
-    auto slot = entries_[id - 1].hash & mask;
+  auto place = [&](uint32_t id, size_t hash) {
+    auto slot = hash & mask;
     while (slots[slot]) slot = (slot + 1) & mask;
-    slots[slot] = id;
+    slots[slot] = id | (hash & tag_mask_);
+  };
+  if (indexed_ == size_) {
+    // All entries have slots. Read their hashes in insertion order.
+    uint32_t id = 0;
+    for (const auto& page : pages_) {
+      for (const auto& entry : page) place(++id, entry.hash);
+    }
+  } else {
+    // Appended strings must stay out of the index.
+    for (const auto packed : slots_) {
+      const auto id = packed & ~tag_mask_;
+      if (id) place(id, At(id - 1).hash);
+    }
   }
   slots_.swap(slots);
 }
