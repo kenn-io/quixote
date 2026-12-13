@@ -1635,6 +1635,11 @@ void MergeShortPartial(GroupState& group, size_t id, std::string_view record) {
 }
 }  // namespace
 
+std::atomic<uint64_t>& NumericPartitionHeadroomPerContext() {
+  static std::atomic<uint64_t> bytes{0};
+  return bytes;
+}
+
 bool NumericPartitions::Supports(const BoundPlan& plan) {
   if (plan.keys.empty() || plan.keys.size() > max_keys || plan.values.size() > max_values ||
       !ShortPartialBytes(plan)) return false;

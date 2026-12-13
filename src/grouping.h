@@ -17,6 +17,7 @@
 #pragma once
 #include "kernels.h"
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <memory_resource>
 #include <optional>
@@ -99,6 +100,10 @@ class NumericPartitions {
   const BoundPlan& plan_;
   const size_t capacity_;
 };
+
+// Optional test override for the per-context headroom required to start
+// direct integer partitioning. Zero keeps the default 128 MiB threshold.
+std::atomic<uint64_t>& NumericPartitionHeadroomPerContext();
 
 // Dense payloads are independent of SwissTable slot order.
 // Only the owning execution context mutates this state until final merging.

@@ -1256,7 +1256,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           // little reduction before a spill. Partition single contributions
           // directly. Tight budgets retain the bounded radix queues.
           const auto seen = groups_[index].input_rows;
-          if (spillable && spill_->parallel_flush && headroom / groups_.size() >= (128ULL << 20) &&
+          const uint64_t headroom_override =
+              NumericPartitionHeadroomPerContext().load(std::memory_order_relaxed);
+          const uint64_t numeric_headroom = headroom_override ? headroom_override : (128ULL << 20);
+          if (spillable && spill_->parallel_flush && headroom / groups_.size() >= numeric_headroom &&
               g.size() >= seen - seen / 16 && NumericPartitions::Supports(*plan_)) {
             spill_->numeric.reserve(groups_.size());
             for (size_t i = 0; i < groups_.size(); ++i)

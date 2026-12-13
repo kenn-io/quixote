@@ -82,6 +82,28 @@ void CheckNumericPartitions(const std::shared_ptr<MemoryLedger>& ledger) {
 }
 
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+std::vector<std::vector<Cell>> SortedRows(const Table& table) {
+  std::vector<std::vector<Cell>> rows(table.num_rows());
+  for (size_t c = 0; c < table.schema().fields.size(); ++c) {
+    auto values = Values(table, c);
+    for (size_t r = 0; r < rows.size(); ++r) rows[r].push_back(values[r]);
+  }
+  std::sort(rows.begin(), rows.end());
+  return rows;
+}
+
+struct NumericPartitionTestGuard {
+  size_t prev_groups;
+  uint64_t prev_headroom;
+  NumericPartitionTestGuard(size_t groups, uint64_t headroom)
+      : prev_groups(PartitionedGroupingActivationGroups().exchange(groups)),
+        prev_headroom(NumericPartitionHeadroomPerContext().exchange(headroom)) {}
+  ~NumericPartitionTestGuard() {
+    PartitionedGroupingActivationGroups().store(prev_groups);
+    NumericPartitionHeadroomPerContext().store(prev_headroom);
+  }
+};
+
 void CheckBufferedReplay(const std::filesystem::path& directory) {
   struct Source : BatchSource {
     const Schema& schema() const override { return batch.schema(); }
@@ -100,18 +122,140 @@ void CheckBufferedReplay(const std::filesystem::path& directory) {
   Session session(runtime, 512 << 20);
   auto query = session.FromSource(std::make_shared<Source>()).GroupBy(
       {Col("a"), Col("b")}, {CountRows(), Col("v").Sum().Alias("s")});
-  const auto previous = PartitionedGroupingActivationGroups().exchange(1);
-  auto result = query.Collect({.max_contexts = 2, .profile = true});
-  PartitionedGroupingActivationGroups().store(previous);
+  const auto result = [&] {
+    NumericPartitionTestGuard guard(1, 0);
+    return query.Collect({.max_contexts = 2, .profile = true});
+  }();
   CHECK(result.profile() && std::ranges::any_of(result.profile()->spans, [](const auto& span) {
     return span.name == "GroupBy.Partition";
   }));
-  CHECK(result.num_rows() == 3);
-  CHECK(Values(result, 2) == (std::vector<Cell>{4, 4, 4}));
-  auto sums = Values(result, 3);
-  std::sort(sums.begin(), sums.end());
-  CHECK(sums == (std::vector<Cell>{{}, -4, 12}));
+  CHECK(SortedRows(result) == (std::vector<std::vector<Cell>>{
+      {{}, 0, 4, 12}, {0, {}, 4, -4}, {0, 0, 4, {}}}));
   CHECK(runtime->stats().total_spilled_bytes == 0 && runtime->stats().working_live_bytes == 0);
+}
+
+void CheckNumericPartitionDiskTransitions(const std::filesystem::path& directory) {
+  const Schema schema{{{"a", Type::Int64}, {"b", Type::Int64}, {"v", Type::Int64}}};
+  struct VectorSource : BatchSource {
+    explicit VectorSource(std::vector<Batch> input) : batches(std::move(input)) {}
+    const Schema& schema() const override { return batches.front().schema(); }
+    std::optional<Batch> Next() override {
+      std::lock_guard lock(mu);
+      if (next >= batches.size()) return {};
+      return batches[next++];
+    }
+    void RequestCancel() noexcept override {}
+    std::mutex mu;
+    std::vector<Batch> batches;
+    size_t next = 0;
+  };
+  auto make_batch = [&](size_t rows, auto fn) {
+    std::vector<Cell> a(rows), b(rows), v(rows);
+    for (size_t i = 0; i < rows; ++i) fn(i, a[i], b[i], v[i]);
+    return FixtureBatch(schema, {std::move(a), std::move(b), std::move(v)});
+  };
+  auto run_baseline = [&](const std::vector<Batch>& batches) {
+    auto rt = Runtime::Make({1, 1, 128 << 20});
+    Session session(rt, 128 << 20);
+    return session.FromSource(std::make_shared<VectorSource>(batches))
+        .GroupBy({Col("a"), Col("b")}, {CountRows(), Col("v").Sum().Alias("s")})
+        .Collect({.max_contexts = 1});
+  };
+  auto count_span = [](const Table& table, std::string_view name) {
+    size_t n = 0;
+    if (!table.profile()) return n;
+    for (const auto& span : table.profile()->spans) n += (span.name == name);
+    return n;
+  };
+
+  // Case 1: Activate direct integer partitioning under a 16 MiB budget, force
+  // repeated input flushes to disk, and follow unique keys with repeats.
+  {
+    std::vector<Batch> batches;
+    constexpr size_t kBatchRows = 4096;
+    for (size_t b = 0; b < 80; ++b) {
+      batches.push_back(make_batch(kBatchRows, [&](size_t i, Cell& a, Cell& bcol, Cell& v) {
+        const int64_t seq = static_cast<int64_t>(b * kBatchRows + i);
+        if (b < 56) {
+          a = (seq % 1024 == 0) ? Cell{} : Cell{seq};
+          bcol = (seq % 2048 == 1) ? Cell{} : Cell{seq % 7};
+        } else {
+          // Revisit early unique keys from pre-partition tables and flushed runs.
+          const int64_t key = static_cast<int64_t>(((b - 56) * kBatchRows + i) % (56 * kBatchRows));
+          a = (key % 1024 == 0) ? Cell{} : Cell{key};
+          bcol = (key % 2048 == 1) ? Cell{} : Cell{key % 7};
+        }
+        v = (seq % 13 == 0) ? Cell{} : Cell{(seq % 29) - 14};
+      }));
+    }
+    const auto expected = SortedRows(run_baseline(batches));
+    auto rt = Runtime::Make({2, 2, 32 << 20, directory, 128 << 20});
+    Session session(rt, 16 << 20);
+    const auto actual = [&] {
+      NumericPartitionTestGuard guard(1, 1);
+      return session.FromSource(std::make_shared<VectorSource>(batches))
+          .GroupBy({Col("a"), Col("b")}, {CountRows(), Col("v").Sum().Alias("s")})
+          .Collect({.max_contexts = 2, .profile = true});
+    }();
+    CHECK(count_span(actual, "GroupBy.Spill") >= 2);
+    CHECK(rt->stats().total_spilled_bytes > 0);
+    CHECK(SortedRows(actual) == expected);
+    CHECK(rt->stats().spilled_bytes == 0 && rt->stats().working_live_bytes == 0 &&
+          rt->stats().active_reserved_bytes == 0);
+    CHECK(std::filesystem::is_empty(directory));
+  }
+
+  // Case 2: Keep input inside memory with direct integer partitioning, then
+  // skew one partition so buffered replay falls back to disk at EOF.
+  {
+    std::vector<Batch> batches;
+    for (size_t b = 0; b < 2; ++b) {
+      batches.push_back(make_batch(3, [&](size_t i, Cell& a, Cell& bcol, Cell& v) {
+        const int64_t key = static_cast<int64_t>(b * 3 + i);
+        a = key;
+        bcol = key & 3;
+        v = key - 50;
+      }));
+    }
+    for (size_t b = 0; b < 36; ++b) {
+      batches.push_back(make_batch(4096, [&](size_t i, Cell& a, Cell& bcol, Cell& v) {
+        if (i < 6) {
+          const int64_t key = static_cast<int64_t>(i);
+          a = key;
+          bcol = key & 3;
+        } else {
+          a = 0;
+          bcol = 0;
+        }
+        v = ((b + i) % 11 == 0) ? Cell{} : Cell{static_cast<int64_t>((i % 17) - 8)};
+      }));
+    }
+    auto run_avg_baseline = [&] {
+      auto rt = Runtime::Make({1, 1, 128 << 20});
+      Session session(rt, 128 << 20);
+      return session.FromSource(std::make_shared<VectorSource>(batches))
+          .GroupBy({Col("a"), Col("b")},
+                   {CountRows(), Col("v").Sum().Alias("s"), Col("v").Avg().Alias("m")})
+          .Collect({.max_contexts = 1});
+    };
+    const auto expected = SortedRows(run_avg_baseline());
+    auto rt = Runtime::Make({2, 2, 32 << 20, directory, 64 << 20});
+    Session session(rt, 24 << 20);
+    const auto actual = [&] {
+      NumericPartitionTestGuard guard(1, 1);
+      return session.FromSource(std::make_shared<VectorSource>(batches))
+          .GroupBy({Col("a"), Col("b")},
+                   {CountRows(), Col("v").Sum().Alias("s"), Col("v").Avg().Alias("m")})
+          .Collect({.max_contexts = 2, .profile = true});
+    }();
+    CHECK(count_span(actual, "GroupBy.Partition") >= 1);
+    CHECK(count_span(actual, "GroupBy.Spill") >= 1);
+    CHECK(rt->stats().total_spilled_bytes > 0);
+    CHECK(SortedRows(actual) == expected);
+    CHECK(rt->stats().spilled_bytes == 0 && rt->stats().working_live_bytes == 0 &&
+          rt->stats().active_reserved_bytes == 0);
+    CHECK(std::filesystem::is_empty(directory));
+  }
 }
 #endif
 
@@ -280,6 +424,7 @@ int main() {
     CheckNumericPartitions(ledger);
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     CheckBufferedReplay(name);
+    CheckNumericPartitionDiskTransitions(name);
 #endif
     CheckGroupReplay(ledger);
     CHECK(ledger->stats().spilled_bytes == 0 && ledger->stats().working_live_bytes == 0);
