@@ -5270,6 +5270,12 @@ bool TryApplyUncorrelatedPositiveIn(PlannerState& st, Relation& rel, const ExprA
   if (!IsNonThrowingScalarBound(rel.columns, pu.expr)) {
     return false;
   }
+  const Query before = rel.query;
+  std::string probe;
+  if (inner.grouped_keys && detail::ExprAccess::Get(pu.expr).op == detail::Op::Column &&
+      detail::ExprAccess::Get(yu.expr).op == detail::Op::Column) {
+    probe = detail::ExprAccess::Get(pu.expr).name;
+  }
   auto outer_k = AppendProjectedCols(st, rel, {{std::move(pu.expr), pu.type}});
   auto inner_k = AppendProjectedCols(st, inner, {{std::move(yu.expr), yu.type}});
   const bool flip = !st.inferred_params &&
@@ -5278,6 +5284,10 @@ bool TryApplyUncorrelatedPositiveIn(PlannerState& st, Relation& rel, const ExprA
       ? inner.query.Join(rel.query, inner_k, outer_k, JoinType::RightSemi)
       : rel.query.Join(inner.query, outer_k, inner_k, JoinType::LeftSemi);
   RestoreRelationCols(rel);
+  if (!probe.empty()) {
+    rel.group_filter = std::make_shared<const GroupFilter>(
+        GroupFilter{std::move(probe), inner.grouped_keys, before, rel.query});
+  }
   return true;
 }
 

@@ -46,6 +46,8 @@ struct KeyDependency {
 
 struct KeyJoin;
 struct SourceRead;
+struct GroupedKeys;
+struct GroupFilter;
 
 struct Relation {
   Query query;
@@ -64,14 +66,26 @@ struct Relation {
   // The table or registered query this relation reads, when it was built by
   // reading one. Use `ReadsWholeSource` to ask whether it is still only that.
   std::shared_ptr<const SourceRead> source;
+  // A query returning its grouping key, or a relation filtered by IN
+  // over such a query. Keep the groups available for a later GROUP BY.
+  std::shared_ptr<const GroupedKeys> grouped_keys;
+  std::shared_ptr<const GroupFilter> group_filter;
 };
 
 // One read of a catalog object: `query` gives every row of it once, with its
 // columns in schema order. Two reads of one `object` in a statement give the
 // same rows.
 struct SourceRead {
-  std::string object;
+  uint64_t object;
   Query query;
+};
+
+// A positive IN filter. If its groups supply the outer aggregates, the
+// inner join to them can replace this semi join.
+struct GroupFilter {
+  std::string probe;
+  std::shared_ptr<const GroupedKeys> keys;
+  Query before, after;
 };
 
 // An inner join on plain column equalities alone, in which every row of `fact`
