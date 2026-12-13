@@ -19,24 +19,6 @@ rules, and we want more people pointing their agents at the C++ problems left.
 
 </div>
 
-<div class="qx-stats">
-<a class="qx-stat" href="benchmarks/#hand-written-plans-vs-sql-sf-100-64-cores">
-  <span class="qx-stat__label">TPC-H SF 100 · 64 cores</span>
-  <span class="qx-stat__value">13.69 s <em>SQL</em></span>
-  <span class="qx-stat__detail">10.93 s plans · 2.20x faster than DuckDB · 2.4 GiB peak</span>
-</a>
-<a class="qx-stat" href="benchmarks/#clickbench-100m-rows-43-queries">
-  <span class="qx-stat__label">ClickBench 100M · M5 Max</span>
-  <span class="qx-stat__value">8.54 s <em>SQL</em></span>
-  <span class="qx-stat__detail">18 cores · ahead of DataFusion (10.40 s) &amp; DuckDB (10.65 s)</span>
-</a>
-<a class="qx-stat" href="benchmarks/#apple-m5-max-and-linux-mini-pc-tpc-h">
-  <span class="qx-stat__label">3 machines · 65 queries</span>
-  <span class="qx-stat__value">22 + 43 <em>verified</em></span>
-  <span class="qx-stat__detail">EPYC 64c · Apple M5 Max 18c · Ryzen AI 9 12c (28 GiB)</span>
-</a>
-</div>
-
 ## Benchmarks
 
 Every query in both suites runs on local Parquet files and is verified against
