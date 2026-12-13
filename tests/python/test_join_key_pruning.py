@@ -1,5 +1,6 @@
 """Reuse matched key values without changing the rows or the output fields."""
 import math
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -26,6 +27,7 @@ def test_inner_key_aliases_share_storage_after_residual_and_duplicate_matches():
         assert batch.column(0).buffers()[1].address == batch.column(1).buffers()[1].address
 
 
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires the optional Parquet component")
 def test_filter_through_build_key_alias_prunes_original_probe(tmp_path):
     import pyarrow.parquet as pq
 
