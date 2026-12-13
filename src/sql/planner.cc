@@ -8,6 +8,7 @@
 #include "query.h"
 #include "runtime.h"
 #include "scan_predicate.h"
+#include "shared_subplan.h"
 #include "quixote/error.h"
 #include <algorithm>
 #include <cstring>
@@ -27,6 +28,14 @@ struct GroupedKeys {
   std::string key;
   std::map<SourceAggregate, std::string> values;
   Query groups;
+};
+
+// Keep both inputs with their projected join keys, after any one-sided
+// ON filters. Only the preserved input supplies rows with no match.
+struct OuterJoin {
+  Relation preserved, matches;
+  std::vector<std::string> preserved_keys, match_keys;
+  Query joined;
 };
 
 // ============================================================================
@@ -835,6 +844,19 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
                                    has_throwing_multi || st.inferred_params != nullptr);
 }
 
+// Restrict join rewrites to scans of plain columns with non-throwing
+// filters. A registered query can itself contain limits or reductions.
+const detail::BoundPlan* FilteredScan(const Query& query) {
+  const auto& data = detail::QueryAccess::Data(query);
+  const auto& plan = *data.plan;
+  if ((!data.input->table && !data.input->scan) || plan.upstream || plan.aggregate || plan.row_limit ||
+      plan.window || plan.single_row || !plan.order.empty() || plan.distinct != detail::BoundPlan::Distinct::None ||
+      !std::ranges::all_of(plan.values, [](const auto& v) { return v->op == detail::Op::Column; }) ||
+      !std::ranges::all_of(plan.predicates, [](const auto& p) { return detail::IsNonThrowingScanExpr(*p); }))
+    return nullptr;
+  return &plan;
+}
+
 // Plan an explicit outer join (LEFT / RIGHT / FULL) or USING join.
 Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
   Relation left = PlanSingleTableRef(st, *ref.left);
@@ -975,10 +997,13 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
   std::vector<Expr> lproj, rproj;
   for (const auto& c : left.columns) lproj.push_back(Col(c.physical));
   for (const auto& c : right.columns) rproj.push_back(Col(c.physical));
+  bool plain_keys = true;
   for (const auto& [la, ra] : eqs) {
     auto lb = BindExpr(st, la, left.columns);
     auto rb = BindExpr(st, ra, right.columns);
     auto [lu, ru] = UnifyPair(st, std::move(lb), std::move(rb), la.pos);
+    if (lu.type.is_floating() || lu.type.is_nested() || detail::ExprAccess::Get(lu.expr).op != detail::Op::Column ||
+        detail::ExprAccess::Get(ru.expr).op != detail::Op::Column) plain_keys = false;
     std::string lk = st.FreshCol("__jk");
     std::string rk = st.FreshCol("__jk");
     lproj.push_back(std::move(lu.expr).Alias(lk));
@@ -1017,7 +1042,19 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
   std::vector<Expr> clean;
   clean.reserve(combined.size());
   for (const auto& c : combined) clean.push_back(Col(c.physical));
-  return {joined.Select(std::move(clean)), std::move(combined)};
+  Relation out{joined.Select(std::move(clean)), std::move(combined)};
+  if (!st.inferred_params && plain_keys && !res_expr &&
+      (ref.join_type == JoinType::Left || ref.join_type == JoinType::Right)) {
+    if (ref.join_type == JoinType::Right) {
+      std::swap(left, right);
+      std::swap(lkeys, rkeys);
+    }
+    if (!left.keys.empty() && FilteredScan(right.query)) {
+      out.outer_join = std::make_shared<const OuterJoin>(
+          OuterJoin{std::move(left), std::move(right), std::move(lkeys), std::move(rkeys), out.query});
+    }
+  }
+  return out;
 }
 
 Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
@@ -1422,6 +1459,52 @@ std::optional<SourceAggregate> IdentifyAggregate(const AggBinding& agg, const st
   return SourceAggregate{value.op, col - columns.begin()};
 }
 
+// When each group identifies one preserved row, its aggregate inputs
+// are exactly the matches for that row's join keys, or one all-null row.
+// Several preserved rows may look up the same group of matches.
+std::optional<Query> GroupBelowOuterJoin(const Relation& rel, const GroupEnv& group) {
+  if (!rel.outer_join || group.aggs.empty()) return std::nullopt;
+  const auto& join = *rel.outer_join;
+  if (!SameQuery(rel.query, join.joined)) return std::nullopt;
+
+  std::set<std::string> keys;
+  std::vector<Expr> output;
+  for (const auto& key : group.keys) {
+    const auto* col = GroupKeyColumn(rel, *key.ast);
+    if (!col || col->type.is_floating() || col->type.is_nested() ||
+        std::ranges::find(join.preserved.columns, col->physical, &ColumnRef::physical) == join.preserved.columns.end())
+      return std::nullopt;
+    keys.insert(col->physical);
+    output.push_back(Col(col->physical).Alias(key.physical));
+  }
+  if (!OneRowPerGroup(join.preserved, keys)) return std::nullopt;
+
+  std::vector<Expr> aggregates;
+  for (const auto& agg : group.aggs) {
+    // Even keys with no preserved row will be reduced. A checked SUM
+    // or an expression could fail on a row the join would have dropped.
+    const auto id = IdentifyAggregate(agg, join.matches.columns);
+    if (!id || id->first == detail::Op::Sum) return std::nullopt;
+    aggregates.push_back(agg.agg_expr);
+    Expr value = Col(agg.physical);
+    if (agg.is_count) {
+      const int64_t unmatched = id->first == detail::Op::CountRows ? 1 : 0;
+      value = Coalesce({value, Lit(unmatched)});
+    }
+    output.push_back(value.Alias(agg.physical));
+  }
+
+  // Only replace a larger probe with a build of at most the original size.
+  const double preserved = EstimateCardinality(join.preserved.query);
+  if (EstimateCardinality(join.matches.query) <= preserved) return std::nullopt;
+  std::vector<Expr> match_keys;
+  for (const auto& name : join.match_keys) match_keys.push_back(Col(name));
+  const auto grouped = join.matches.query.GroupBy(std::move(match_keys), std::move(aggregates));
+  if (EstimateCardinality(grouped) > preserved) return std::nullopt;
+  return join.preserved.query.Join(grouped, join.preserved_keys, join.match_keys, JoinType::Left)
+      .Select(std::move(output));
+}
+
 // The lookup keeps only keys selected by a grouped IN. If those groups
 // cover exactly the fact rows we need, join them directly to the lookup
 // input before IN. Each key matches at most one row, and the inner join
@@ -1583,9 +1666,48 @@ bool HasColumnRef(const ExprAst& ast) {
   return false;
 }
 
+// Match the bound inputs, including every join key and scan predicate.
+// Subqueries can use different aliases, even for two reads of one table.
+bool MatchKeyJoin(const KeyJoin& inner, const KeyJoin& outer, std::map<std::string, std::string>& names) {
+  auto match_input = [&](const Relation& a, const Relation& b) {
+    if (a.key_join && b.key_join) {
+      return SameQuery(a.query, a.key_join->joined) && SameQuery(b.query, b.key_join->joined) &&
+             MatchKeyJoin(*a.key_join, *b.key_join, names);
+    }
+    if (!a.source || !b.source || a.source->object != b.source->object || a.columns.size() != b.columns.size())
+      return false;
+    const auto* left = FilteredScan(a.query);
+    const auto* right = FilteredScan(b.query);
+    if (!left || !right || !std::ranges::equal(left->values, right->values, detail::BoundExprEqual) ||
+        !std::ranges::equal(left->predicates, right->predicates, detail::BoundExprEqual)) return false;
+    for (size_t i = 0; i < a.columns.size(); ++i) names.emplace(a.columns[i].physical, b.columns[i].physical);
+    return true;
+  };
+  return match_input(inner.fact, outer.fact) && match_input(inner.dim, outer.dim) &&
+         std::ranges::equal(inner.on, outer.on, [&](const auto& a, const auto& b) {
+           return names.at(a.first) == b.first && names.at(a.second) == b.second;
+         });
+}
+
+// A grouped aggregate and a scalar aggregate over the same filtered
+// lookup can consume one join. Keep both reductions intact, including
+// their null handling and overflow checks. Avoid buffering a full lookup.
+void ShareAggregateInput(Relation& inner, const Relation& outer) {
+  if (!inner.key_join || !outer.key_join || !SameQuery(inner.query, inner.key_join->joined)) return;
+  const auto& grouped = detail::QueryAccess::Data(outer.query);
+  const auto& input = *outer.key_join;
+  if (!grouped.plan->aggregate || grouped.left.get() != &detail::QueryAccess::Data(input.joined) ||
+      KeepsItsRows(input.dim)) return;
+  std::map<std::string, std::string> names;
+  if (!MatchKeyJoin(*inner.key_join, input, names)) return;
+  std::vector<Expr> columns;
+  for (const auto& c : inner.columns) columns.push_back(Col(names.at(c.physical)).Alias(c.physical));
+  inner.query = input.joined.Select(std::move(columns));
+}
+
 Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
                          const std::vector<OrderAst>& order_by,
-                         std::optional<uint64_t> limit, uint64_t offset) {
+                         std::optional<uint64_t> limit, uint64_t offset, const Relation* aggregate_parent) {
   // 1. Plan FROM, pushing non-subquery WHERE conjuncts into contiguous inner/comma join regions ONLY.
   Relation rel = [&]() {
     if (sel.from && sel.where && IsContiguousInnerJoinTree(*sel.from)) {
@@ -1605,6 +1727,8 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     }
     return r;
   }();
+
+  if (aggregate_parent && !st.inferred_params) ShareAggregateInput(rel, *aggregate_parent);
 
   // 2. Expand SELECT * / t.*
   auto items = ExpandSelectStars(sel.items, rel.columns);
@@ -2147,6 +2271,8 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
         combined = combined ? combined->UnionAll(std::move(branch)) : std::move(branch);
       }
       rel.query = std::move(*combined);
+    } else if (auto below = GroupBelowOuterJoin(rel, genv)) {
+      rel.query = std::move(*below);
     } else if (auto below = GroupBelowKeyJoins(st, rel, resolved_group_by, genv)) {
       rel.query = std::move(*below);
     } else if (gb_keys.empty() && !has_distinct_agg) {
@@ -2745,7 +2871,7 @@ Relation PlanSetOp(PlannerState& st, const SetOpAst& op,
 
 }  // namespace
 
-Relation PlanQuery(PlannerState& st, const QueryAst& ast, const std::vector<ColumnRef>*) {
+Relation PlanQuery(PlannerState& st, const QueryAst& ast, const Relation* aggregate_parent) {
   // Bind CTEs once and push onto CTE scope stack (so multiple references share the same Query node!).
   std::vector<CteEntry> frame;
   if (!ast.ctes.empty()) {
@@ -2782,7 +2908,7 @@ Relation PlanQuery(PlannerState& st, const QueryAst& ast, const std::vector<Colu
   } guard{st, !ast.ctes.empty()};
 
   if (const auto* sel = std::get_if<SelectAst>(&ast.body)) {
-    return PlanSelectQuery(st, *sel, ast.order_by, ast.limit, ast.offset);
+    return PlanSelectQuery(st, *sel, ast.order_by, ast.limit, ast.offset, aggregate_parent);
   }
   if (const auto* setop = std::get_if<SetOpAst>(&ast.body)) {
     return PlanSetOp(st, *setop, ast.order_by, ast.limit, ast.offset);

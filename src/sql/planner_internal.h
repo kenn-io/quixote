@@ -45,6 +45,7 @@ struct KeyDependency {
 };
 
 struct KeyJoin;
+struct OuterJoin;
 struct SourceRead;
 struct GroupedKeys;
 struct GroupFilter;
@@ -63,6 +64,8 @@ struct Relation {
   // up by a key of the other. Whoever reads it must check `query` is still that
   // join's output: a filter or a column added afterwards is not part of it.
   std::shared_ptr<const KeyJoin> key_join;
+  // A left or right equijoin whose preserved input has a declared key.
+  std::shared_ptr<const OuterJoin> outer_join;
   // The table or registered query this relation reads, when it was built by
   // reading one. Use `ReadsWholeSource` to ask whether it is still only that.
   std::shared_ptr<const SourceRead> source;
@@ -274,8 +277,7 @@ bool SameQuery(const Query& a, const Query& b);
 bool ReadsWholeSource(const Relation& rel);
 
 // Query planner (implemented in planner.cc):
-Relation PlanQuery(PlannerState& st, const QueryAst& ast,
-                   const std::vector<ColumnRef>* outer_cols = nullptr);
+Relation PlanQuery(PlannerState& st, const QueryAst& ast, const Relation* aggregate_parent = nullptr);
 
 // Helper to coerce BoundVal to target type (handling untyped NULL and string/date literals).
 BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast = false);

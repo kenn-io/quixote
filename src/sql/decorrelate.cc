@@ -3337,10 +3337,6 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
   const bool correlated = IsInnerCorrelated(st, sub, rel.columns, inner_from);
 
   if (!correlated) {
-    Relation inner = PlanQuery(st, sub);
-    if (inner.columns.size() != 1) {
-      Fail(sq_ast.pos, "scalar subquery must return exactly 1 column, got " + std::to_string(inner.columns.size()));
-    }
     bool pure_ungrouped_agg = false;
     if (std::holds_alternative<SelectAst>(sub.body) && !sub.limit && sub.offset == 0) {
       const auto& sel = std::get<SelectAst>(sub.body);
@@ -3348,6 +3344,10 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
           sel.items.size() == 1 && ContainsAggregate(sel.items[0].expr)) {
         pure_ungrouped_agg = true;
       }
+    }
+    Relation inner = PlanQuery(st, sub, pure_ungrouped_agg ? &rel : nullptr);
+    if (inner.columns.size() != 1) {
+      Fail(sq_ast.pos, "scalar subquery must return exactly 1 column, got " + std::to_string(inner.columns.size()));
     }
     Query sq_q = pure_ungrouped_agg ? inner.query : detail::QueryAccess::SingleRow(inner.query);
     const std::string phys = st.FreshCol("__sq");
