@@ -2744,12 +2744,14 @@ void KeyOrder::SortSmall() {
 
 // A subrange must end on its original side. A pass over the whole row
 // index can instead exchange the two buffers.
-void KeyOrder::BeginPass(bool pad) {
+void KeyOrder::BeginPass(bool pad, uint8_t skip_bits) {
   pass_count_ = 0;
-  uint8_t same = 8;
-  for (uint8_t byte = 0; byte < 8; ++byte) {
-    if ((differing_ >> (8 * byte)) & 0xFF) passes_[pass_count_++] = byte;
-    else same = byte;
+  // Start the first digit immediately above any ordered suffix. Its
+  // boundary need not be byte aligned.
+  uint8_t same = 0;
+  for (uint8_t shift = skip_bits; shift < 64; shift += 8) {
+    if ((differing_ >> shift) & 0xFF) passes_[pass_count_++] = shift;
+    else same = shift;
   }
   if (pad && pass_count_ % 2) passes_[pass_count_++] = same;
   pass_ = 0;
@@ -2789,9 +2791,16 @@ void KeyOrder::RunSlice(std::size_t slice) {
     local.differing = differing;
     local.low = low;
     local.high = high;
+    // Check the encoded words, so descending keys and null placement are
+    // already accounted for. Unordered slices usually fail in a few rows.
+    const std::span<const Entry> rows(entries_ + begin, end - begin);
+    local.ordered = std::ranges::is_sorted(rows, {}, &Entry::word);
+    local.suffix_ordered = suffix_mask_ && std::ranges::is_sorted(rows, {}, [&](const Entry& e) {
+      return e.word & suffix_mask_;
+    });
     return;
   }
-  const auto shift = 8 * passes_[pass_];
+  const auto shift = passes_[pass_];
   const auto digit = [&](const Entry& e) { return ((e.word - word_base_) >> shift) & 0xFF; };
   auto& offsets = local.offsets;
   if (phase_ == Phase::Count) {
@@ -2806,14 +2815,24 @@ KeyOrder::Status KeyOrder::AdvanceSlices() {
   auto budget = quantum_;
   if (phase_ == Phase::Fill) {
     auto& total = slices_[0];
-    for (; position_ < slices() && budget; --budget) {
-      const auto& slice = slices_[position_++];
+    for (; position_ < slices() && budget; ++position_, --budget) {
+      const auto& slice = slices_[position_];
       differing_ |= slice.differing;
       total.low = std::min(total.low, slice.low);
       total.high = std::max(total.high, slice.high);
+      if (position_) {
+        // Only now are both sides of every slice boundary available.
+        const auto i = position_ * quantum_;
+        const auto before = entries_[i - 1].word, after = entries_[i].word;
+        total.ordered &= slice.ordered && before <= after;
+        total.suffix_ordered &= slice.suffix_ordered && (before & suffix_mask_) <= (after & suffix_mask_);
+      }
     }
     if (position_ < slices()) return Status::Working;
-    BeginPass(false);
+    // Stable passes on the leading key preserve an already ordered suffix
+    // within each tie. Keep the original words for any later tie breaking.
+    const auto skip = total.suffix_ordered ? keys_.front().shift : 0;
+    BeginPass(false, total.ordered ? 64 : skip);
     // A small signed range crossing zero can differ in all eight bytes.
     // Subtract the minimum only for digit selection, preserving the
     // original word for ties, null flags and text continuations.
@@ -2821,7 +2840,7 @@ KeyOrder::Status KeyOrder::AdvanceSlices() {
     if (bytes < pass_count_) {
       word_base_ = total.low;
       pass_count_ = bytes;
-      for (uint8_t i = 0; i < bytes; ++i) passes_[i] = i;
+      for (uint8_t i = 0; i < bytes; ++i) passes_[i] = 8 * i;
     }
   } else if (phase_ == Phase::Count) {
     // All earlier slices of a digit precede this one, irrespective of who
@@ -2990,6 +3009,10 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& input_index, bool par
           if (batch_order_) allocator.deallocate(std::exchange(batch_order_, nullptr), batches_.size());
           Begin({0, count_, 0, 0});
           if (slices_) {
+            // The first packed key sits above all the other keys in the
+            // word. A 64-bit suffix is covered by the whole-word check.
+            const auto shift = keys_.front().shift;
+            if (shift < 64) suffix_mask_ = (uint64_t{1} << shift) - 1;
             first_word_ = Word(entries_[0], 0, 0);
             return Status::Parallel;
           }
@@ -3035,7 +3058,7 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& input_index, bool par
       }
       case Phase::Count: {
         const auto* source = Side(in_scratch_);
-        const auto shift = 8 * passes_[pass_];
+        const auto shift = passes_[pass_];
         for (const auto to = stop(range_.end); position_ < to; ++position_)
           ++offsets_[(source[position_].word >> shift) & 0xFF];
         if (position_ < range_.end) break;
@@ -3048,7 +3071,7 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& input_index, bool par
       case Phase::Scatter: {
         const auto* source = Side(in_scratch_);
         auto* target = Side(!in_scratch_);
-        const auto shift = 8 * passes_[pass_];
+        const auto shift = passes_[pass_];
         for (const auto to = stop(range_.end); position_ < to; ++position_)
           target[offsets_[(source[position_].word >> shift) & 0xFF]++] = source[position_];
         if (position_ < range_.end) break;

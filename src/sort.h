@@ -153,17 +153,18 @@ class KeyOrder {
   bool Advance(uint32_t& key, uint32_t& part, uint64_t word) const;
   void Begin(const Range& range);
   void SortSmall();
-  void BeginPass(bool pad = true);
+  void BeginPass(bool pad = true, uint8_t skip_bits = 0);
   Entry* Side(bool scratch) const;
 
   struct Slice {
     std::array<std::size_t, 256> offsets;
     uint64_t differing, low, high;
+    bool ordered, suffix_ordered;
   };
   Status AdvanceSlices();
   Slice* slices_ = nullptr;
   std::size_t digit_ = 0, prefix_ = 0;
-  uint64_t word_base_ = 0;
+  uint64_t word_base_ = 0, suffix_mask_ = 0;
 
   std::pmr::memory_resource* resource_;
   std::pmr::vector<KeyState> keys_;

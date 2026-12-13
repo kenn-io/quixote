@@ -320,7 +320,7 @@ void SortStepsBoundComparisonsAndPreserveRows() {
 // Finish slices in reverse order. Ties must still follow the source,
 // including those that need another word to break them.
 std::size_t FinishKeyOrder(quixote::detail::KeyOrder& order, std::pmr::vector<quixote::detail::SortRow>& rows,
-                           std::size_t count, bool parallel) {
+                           std::size_t count, bool parallel, std::size_t* rounds = nullptr) {
   using Status = quixote::detail::KeyOrder::Status;
   std::size_t steps = 1;
   bool ran_slices = false;
@@ -330,6 +330,7 @@ std::size_t FinishKeyOrder(quixote::detail::KeyOrder& order, std::pmr::vector<qu
     CHECK(status != Status::TooLarge);
     CHECK(++steps < 100 * count);
     if (status == Status::Parallel) {
+      if (rounds) ++*rounds;
       CHECK(order.slices() > 1);
       for (std::size_t i = order.slices(); i-- > 0;) order.RunSlice(i);
       ran_slices = true;
@@ -508,6 +509,42 @@ void DenseKeyRangesAcrossSteps() {
     const auto sorted = order.rows();
     CHECK(sorted[0].row == 68 && sorted[1].row == 69 && sorted.back().row == 70);
     for (std::size_t i = 0; i < 68; ++i) CHECK(sorted[i + 2].row == i);
+  }
+}
+
+// The 8-bit primary key starts at bit 17 above a descending key and
+// its null flag. Break the order at a slice boundary or inside a slice.
+void OrderedRadixSuffix() {
+  using namespace quixote::detail;
+  const Schema schema{{{"a", Type::Int64, false, {}}, {"b", Type::Int64, true, {}}}, {}};
+  const std::array keys{KeyOrder::Key{0, Type::Int64, false, false}, KeyOrder::Key{1, Type::Int64, true, false}};
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  BudgetResource resource(budget);
+  constexpr size_t count = 85, quantum = 7;
+  for (size_t swap_at : {0, 14, 18}) {
+    std::vector<Cell> a, b;
+    std::vector<size_t> expected;
+    for (size_t i = 0; i < count; ++i) {
+      a.push_back(100 * (i / 4 % 3));
+      b.push_back(i >= count - 2 ? Cell{} : Cell{-1025 * int64_t(i / 2)});
+      expected.push_back(i);
+    }
+    if (swap_at) std::swap(b[swap_at - 1], b[swap_at]);
+    const std::array batches{FixtureBatch(schema, {a, b}, 3, true)};
+    const std::array<uint64_t, 1> numbers{0};
+    for (bool single : {false, true}) {
+      auto sorted = expected;
+      std::stable_sort(sorted.begin(), sorted.end(), [&](size_t x, size_t y) {
+        return !single && a[x] != a[y] ? a[x] < a[y] : b[x] > b[y];
+      });
+      KeyOrder order(&resource, std::span(keys).subspan(single ? 1 : 0), batches, numbers, quantum);
+      std::pmr::vector<SortRow> rows(&resource);
+      size_t rounds = 0;
+      FinishKeyOrder(order, rows, count, true, &rounds);
+      for (size_t i = 0; i < count; ++i) CHECK(order.rows()[i].row == sorted[i]);
+      // Fill, then count and scatter only if there is a primary key.
+      if (!swap_at) CHECK(rounds == (single ? 1 : 3));
+    }
   }
 }
 
@@ -2961,6 +2998,7 @@ int main() {
   TextContinuationsAcrossSlices();
   RadixSlicesResumeAcrossBatchBoundaries();
   DenseKeyRangesAcrossSteps();
+  OrderedRadixSuffix();
   ConstantKeyFitsOneIndex();
   KeyOrderOrdersTiedRunsWithinTheIndexMemory();
   KeyOrderSpreadsBatchWorkOverSteps();

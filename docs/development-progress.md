@@ -1900,6 +1900,57 @@ Still open at 64 cores:
 
 ## Sort and window throughput
 
+- **Skip radix passes for keys already in order (#197).** Sorting 15M
+  order keys by date and key used 21% less CPU in both series and ran
+  faster in 12 of 14 pairs. All results matched DuckDB by row count
+  and digest. A and B are median paired changes in independent series
+  of seven randomized pairs against `1fc4cb09` on shared Linux x86-64
+  (SF 10 Parquet, SQL collection, `-O2`, 16 pinned CPU threads, two I/O
+  threads, 4 GiB per query). Peak working memory changed by less than 1 MiB.
+
+  | Order by | Radix passes | Wall time A / B | CPU time A / B |
+  | --- | ---: | ---: | ---: |
+  | Date, order key | 5 → 2 | −28.7% / −10.3% | −20.8% / −21.1% |
+  | Customer, order key | 6 → 3 | −10.9% / +0.7% | −19.8% / −17.3% |
+  | Order key | 4 → 0 | −32.2% / −41.7% | −54.9% / −48.2% |
+  | Date, customer | 5 → 5 | +8.2% / −2.4% | −2.4% / −3.2% |
+  | Date, order key descending | 5 → 5 | −1.9% / −3.9% | +0.4% / −1.1% |
+
+  Order keys increase in source order in these files. Workers check
+  the encoded words and the bits after the leading key within each
+  slice. Once every slice is ready, the coordinator checks the boundaries
+  in source order. A stable sort on the leading key preserves an ordered
+  suffix within ties. The first remaining digit can start partway through
+  a byte. Equal words still need any later keys or string continuations.
+
+  Median time for date and key fell from 538 to 375 ms and from 384 to
+  351 ms. Voluntary switches rose 18% and 1%. In one pair of traces,
+  worker condition waits fell from 1,379 to 1,122 and mutex waits in
+  `ThreadPool::Submit` rose from 155 to 166. Stacks left 2,643 and 2,947
+  switches unclassified.
+
+  In seven more pairs on a different CPU set, date and order key fell
+  from 231 to 179 ms. Date and customer took 0.7% longer and customer
+  and order key took 10.4% less time.
+
+  In two separate series of seven randomized pairs, Quixote and
+  DuckDB 2.0.1 each won seven date and key sorts. Both timed SQL
+  through Arrow table collection with 16 CPU threads. Median times
+  were 218 and 208 ms for Quixote and 196 and 224 ms for DuckDB.
+  Quixote used 29–32% less CPU but 24% more peak process RSS (700 MiB
+  versus 564–566 MiB) and had roughly five times the voluntary switches.
+
+  The partitioned sum and global rank kept their original pass counts.
+  On one thread the date and key sort took 10.5% longer in three pairs
+  and 2.3% less time in seven more on a different CPU set. All 22 TPC-H
+  queries and the SIMD audit passed in four runs (7.39 to 7.19 s and
+  8.56 to 7.44 s). Load varied widely. Quiet-host and Apple Silicon
+  measurements remain open.
+
+  An 11-bit prototype added 3.1 MiB to the date sort. In three pairs
+  it took 19.5% less time on that query but 4.6–6.9% more on the date and
+  customer sort, partitioned sum and rank. The sorter keeps 8-bit digits.
+
 - **Parallel partitioned windows (#197).** Summing order prices by customer
   with `OVER` took 33–36% less time. The same window with `ORDER BY`
   on the order date took 50–56% less time. All three queries below ran
