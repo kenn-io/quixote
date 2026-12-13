@@ -15,6 +15,12 @@ namespace {
 
 constexpr size_t kScatterTileRows = 1024;
 
+// The first four bytes hold the SwissTable hash. When validity fits
+// in two bytes, the last two bytes of the header can address chunk text.
+constexpr size_t kTextOffset = 6;
+static_assert(RadixGroupState::kChunkTextBytes <= UINT16_MAX + 1u);
+static_assert(sizeof(RadixGroupLayout::StrRef) == sizeof(uint64_t));
+
 inline size_t AlignUp8(size_t n) noexcept { return (n + 7) & ~size_t{7}; }
 
 inline void SetValidBit(std::byte* row, size_t bit_index) noexcept {
@@ -123,6 +129,11 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan) {
         layout.aggs.push_back({AggKind::ExtendedScalar64, off, false});
         off += sizeof(int64_t);
       }
+    }
+  }
+  if (layout.text_slot_count == 1 && 4 + layout.valid_bytes <= kTextOffset) {
+    for (size_t c = 0; c < K; ++c) {
+      if (layout.keys[c].kind == KeyKind::Text) layout.hashed_text_key = c;
     }
   }
   layout.row_stride = AlignUp8(off);
@@ -260,7 +271,7 @@ void RadixGroupState::FlushChunkToPartition(WorkerState& w, size_t p) {
   full.text.swap(st.text);
   full.count = st.count;
   st.count = 0;
-  full.queued_bytes = full.rows.capacity() + full.text.capacity();
+  full.queued_bytes = full.rows.capacity() + (layout_.has_text ? full.text.capacity() + 1 : 0);
   const size_t added_rows = full.count;
   const size_t total_q = queued_bytes_.fetch_add(full.queued_bytes, std::memory_order_relaxed) + full.queued_bytes;
   auto& part = partitions_[p];
@@ -409,6 +420,8 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
             if (sv) {
               SetValidBit(rows_base + r * stride, c);
               lane = HashText(*sv);
+              if (layout_.hashed_text_key == c)
+                std::memcpy(rows_base + r * stride + slot.offset, &lane, sizeof(lane));
               if (sv->size() > UINT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "string key exceeds 4 GiB");
               tile_strs[r * layout_.text_slot_count + ts] = {sv->data(), 0, static_cast<uint32_t>(sv->size())};
             }
@@ -426,6 +439,8 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
               const auto sv = *ReadString(v, ri);
               SetValidBit(rows_base + r * stride, c);
               lane = HashText(sv);
+              if (layout_.hashed_text_key == c)
+                std::memcpy(rows_base + r * stride + slot.offset, &lane, sizeof(lane));
               if (sv.size() > UINT32_MAX || w.tile_text_copy.size() > UINT32_MAX - sv.size())
                 throw EngineError(ErrorCode::ResourceLimit, "string key exceeds tile arena");
               const uint32_t off = static_cast<uint32_t>(w.tile_text_copy.size());
@@ -726,6 +741,27 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
         std::memcpy(st.rows.data() + static_cast<size_t>(st.count) * stride, rows_base + r * stride, stride);
         if (++st.count == chunk_rows_) FlushChunkToPartition(w, p);
       }
+    } else if (layout_.hashed_text_key != SIZE_MAX) {
+      // Every string starts below 64 KiB. A longer string has a chunk
+      // to itself, so its start still fits and its end is the chunk size.
+      for (size_t r = 0; r < n; ++r) {
+        const size_t p = parts_out[r];
+        if (w.own_part[p]) {
+          w.own_rows.push_back(batch_row(r));
+          continue;
+        }
+        auto& st = w.staging[p];
+        const auto text = tile_strs[r].Resolve(w.tile_text_copy);
+        if (st.count && st.text.size() + text.size() >= kChunkTextBytes) FlushChunkToPartition(w, p);
+        if (st.rows.empty()) st.rows.resize(chunk_rows_ * stride);
+        auto* dst = st.rows.data() + static_cast<size_t>(st.count) * stride;
+        std::memcpy(dst, rows_base + r * stride, stride);
+        const auto offset = static_cast<uint16_t>(st.text.size());
+        std::memcpy(dst + kTextOffset, &offset, sizeof(offset));
+        if (st.text.capacity() < 4096) st.text.reserve(4096);
+        if (!text.empty()) st.text.append(text);
+        if (++st.count == chunk_rows_ || st.text.size() >= kChunkTextBytes) FlushChunkToPartition(w, p);
+      }
     } else {
       for (size_t r = 0; r < n; ++r) {
         const size_t p = parts_out[r];
@@ -745,7 +781,7 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
           FlushChunkToPartition(w, p);
         }
         if (st.rows.empty()) st.rows.resize(chunk_rows_ * stride);
-        if (st.text.capacity() == 0) st.text.reserve(4096);
+        if (st.text.capacity() < 4096) st.text.reserve(4096);
         std::byte* dst = st.rows.data() + static_cast<size_t>(st.count) * stride;
         std::memcpy(dst, rows_base + r * stride, stride);
         size_t ts = 0;
@@ -756,7 +792,7 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
             const auto sv = tstr.Resolve(w.tile_text_copy);
             const RadixGroupLayout::StrRef ref{static_cast<uint32_t>(st.text.size()),
                                                static_cast<uint32_t>(sv.size())};
-            st.text.insert(st.text.end(), sv.begin(), sv.end());
+            st.text.append(sv);
             std::memcpy(dst + layout_.keys[c].offset, &ref, sizeof(ref));
           }
         }
@@ -767,7 +803,7 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
             const auto sv = tstr.Resolve(w.tile_text_copy);
             const RadixGroupLayout::StrRef ref{static_cast<uint32_t>(st.text.size()),
                                                static_cast<uint32_t>(sv.size())};
-            st.text.insert(st.text.end(), sv.begin(), sv.end());
+            st.text.append(sv);
             std::memcpy(dst + layout_.aggs[a].offset, &ref, sizeof(ref));
           }
         }
@@ -820,7 +856,7 @@ void RadixGroupState::FinishWorkerFlush(size_t worker) {
       rem.text.swap(st.text);
       rem.count = st.count;
       st.count = 0;
-      rem.queued_bytes = rem.rows.capacity() + rem.text.capacity();
+      rem.queued_bytes = rem.rows.capacity() + (layout_.has_text ? rem.text.capacity() + 1 : 0);
       queued_bytes_.fetch_add(rem.queued_bytes, std::memory_order_relaxed);
       auto& part = partitions_[p];
       std::lock_guard lock(part.mu);
@@ -828,7 +864,7 @@ void RadixGroupState::FinishWorkerFlush(size_t worker) {
       part.queued_rows.fetch_add(rem.count, std::memory_order_relaxed);
     } else {
       std::pmr::vector<std::byte>(table_resource_).swap(st.rows);
-      std::pmr::vector<char>(table_resource_).swap(st.text);
+      std::pmr::string(table_resource_).swap(st.text);
     }
   }
   std::pmr::vector<HotSlot>(table_resource_).swap(w.hot);
@@ -890,8 +926,31 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
   hbuf.resize(n);
   gids.resize(n);
 
+  // With one text key and no text aggregate, the next start offset
+  // also gives the end of this row's string, including empty and null rows.
+  const size_t text_key = layout_.hashed_text_key;
+  auto text_hash = [&](size_t r) {
+    uint64_t hash;
+    std::memcpy(&hash, rows + r * stride + layout_.keys[text_key].offset, sizeof(hash));
+    return hash;
+  };
+  auto text_offset = [&](size_t r) -> size_t {
+    if (r == n) return chunk.text.size();
+    uint16_t offset;
+    std::memcpy(&offset, rows + r * stride + kTextOffset, sizeof(offset));
+    return offset;
+  };
+  // Start the independent slot loads together, then fetch likely entries
+  // ahead of Intern. A growing pool can make the hints stale, so Intern
+  // always probes the current table and checks the complete key.
+  if (text_key != SIZE_MAX) {
+    for (size_t r = 0; r < n; ++r) state.strings.PrefetchSlot(text_hash(r));
+  }
   for (size_t r = 0; r < n; ++r) {
     const std::byte* src = rows + r * stride;
+    constexpr size_t kEntryLookahead = 12;
+    if (text_key != SIZE_MAX && r + kEntryLookahead < n)
+      state.strings.PrefetchCandidate(text_hash(r + kEntryLookahead));
     std::memcpy(&hbuf[r], src, sizeof(uint32_t));
     for (size_t c = 0; c < K; ++c) {
       const bool present = GetValidBit(src, c);
@@ -903,6 +962,10 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
       const auto& ks = layout_.keys[c];
       if (ks.kind == RadixGroupLayout::KeyKind::Fixed64) {
         std::memcpy(&kbuf[r * K + c], src + ks.offset, sizeof(int64_t));
+      } else if (c == text_key) {
+        const size_t off = text_offset(r);
+        const std::string_view sv(chunk.text.data() + off, text_offset(r + 1) - off);
+        kbuf[r * K + c] = state.strings.Intern(sv, text_hash(r));
       } else if (ks.kind == RadixGroupLayout::KeyKind::Text) {
         RadixGroupLayout::StrRef ref;
         std::memcpy(&ref, src + ks.offset, sizeof(ref));

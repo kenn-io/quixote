@@ -449,6 +449,40 @@ def test_string_keys_with_few_values_stay_interned(tmp_path):
         assert pa.table(result).num_rows == n and _appended_batches(result.profile) == 0
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+def test_partitioned_text_keys_across_handover(mixed):
+    # The first two keys share a partition and the full 32-bit SwissTable
+    # hash on 64-bit libstdc++. Repeat the first batches after handover.
+    special = ["key-0394710", "key-0521948", "", None, "a\0b", "a"]
+    keys = special + [f"item-{i}" for i in range(40000)]
+    tail = ["x" * size for size in (65535, 65536, (1 << 20) + 1)]
+    values = keys + tail + keys + tail + special
+    nums = [i % 3 if i % 5 else None for i in range(len(values))]
+    data = pa.table({"s": [s.upper() if s else s for s in values] if mixed else values, "n": nums})
+    data = pa.Table.from_batches(data.to_batches(max_chunksize=2048))
+    with make_runtime(cpu_threads=2, memory_limit="256 MiB") as rt, qe.Session(rt) as session:
+        fields = ["n", qe.col("s").lower().alias("folded")] if mixed else ["s"]
+        query = session.from_arrow(data).group_by(*fields).agg(qe.count_rows().alias("c"))
+        result = query.collect(memory_limit="96 MiB", max_contexts=2, profile=True)
+        assert any(span["name"] == "GroupBy.RadixBuild" for span in result.profile.spans)
+        counts = Counter(zip(nums, values)) if mixed else Counter((s,) for s in values)
+        assert rows(pa.table(result)) == Counter((*key, count) for key, count in counts.items())
+        assert rt.stats()["working_live_bytes"] == rt.stats()["active_reserved_bytes"] == 0
+
+
+def test_partitioned_string_counts_spill(spill_path):
+    keys = [f"prefix-{i:06d}" for i in range(80000)] + [None, "", "prefix-000000"]
+    table = pa.table({"s": keys + keys})
+    table = pa.Table.from_batches(table.to_batches(max_chunksize=2048))
+    with make_runtime(cpu_threads=2, spill_directory=spill_path) as rt, qe.Session(rt) as session:
+        query = session.from_arrow(table).group_by("s").agg(qe.count_rows().alias("c"))
+        stream = query.stream(memory_limit="32 MiB", max_contexts=2, profile=True)
+        assert rows(pa.table(stream)) == Counter((s, 2 * n) for s, n in Counter(keys).items())
+        assert any(span["name"] == "GroupBy.RadixBuild" for span in stream.profile.spans)
+        assert rt.stats()["spilled_bytes"] == 0 < rt.stats()["total_spilled_bytes"]
+        assert list(spill_path.iterdir()) == []
+
+
 @pytest.mark.parametrize("contexts", [1, 4])
 def test_string_aggregates_over_many_groups(contexts):
     # MIN, MAX and ANY_VALUE of a string keep one value per group in the

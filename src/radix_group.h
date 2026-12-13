@@ -11,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace quixote::detail {
@@ -48,6 +49,9 @@ struct RadixGroupLayout {
   size_t valid_bytes = 0;
   size_t row_stride = 0;
   size_t text_slot_count = 0;
+  // A single text key can use two spare header bytes for its start
+  // offset. Its StrRef then holds the already computed text hash.
+  size_t hashed_text_key = SIZE_MAX;
   bool has_text = false;
   bool hot_cache_eligible = false;
 
@@ -95,7 +99,7 @@ class RadixGroupState {
 
   struct StagedChunk {
     std::pmr::vector<std::byte> rows;
-    std::pmr::vector<char> text;
+    std::pmr::string text;
     uint32_t count = 0;
     size_t queued_bytes = 0;
 

@@ -50,10 +50,18 @@ class StringPool {
   // other pool's entry, on the string's bytes and on the slot here. A caller
   // that knows the IDs ahead starts those loads early, the entry first.
   void PrefetchEntry(size_t id) const { __builtin_prefetch(entries_.data() + id, 0, 1); }
+  void PrefetchSlot(size_t hash) const {
+    if (!slots_.empty()) __builtin_prefetch(slots_.data() + (hash & (slots_.size() - 1)), 0, 1);
+  }
+  void PrefetchCandidate(size_t hash) const {
+    if (slots_.empty()) return;
+    const auto slot = slots_[hash & (slots_.size() - 1)];
+    if (slot) PrefetchEntry(slot - 1);
+  }
   void PrefetchIntern(const StringPool& other, size_t id) const {
     const auto& entry = other.entries_[id];
     __builtin_prefetch(entry.data, 0, 1);
-    if (!slots_.empty()) __builtin_prefetch(slots_.data() + (entry.hash & (slots_.size() - 1)), 0, 1);
+    PrefetchSlot(entry.hash);
   }
   std::string_view Get(size_t id) const { return {entries_[id].data, entries_[id].size}; }
   size_t size() const { return entries_.size(); }
