@@ -72,13 +72,18 @@ void AddMaskedInt64Avx2(const std::byte* left, const std::byte* right, uint64_t 
     }
     const auto count = std::min(uint64_t{64}, rows - base);
     uint64_t lane = 0;
-    for (; lane + 4 <= count && selected - out >= 4; lane += 4) {
-      const auto nibble = (mask >> lane) & 15;
-      if (!nibble) continue;
-      const auto order = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(compact[nibble].data()));
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(output + out * 8),
-                          _mm256_permutevar8x32_epi32(add(base + lane), order));
-      out += std::popcount(nibble);
+    // Sparse words are cheaper to walk by set bit. For denser words an
+    // empty nibble can store four disposable lanes without advancing out.
+    if (std::popcount(mask) > 8) {
+      // At most one output per input, even if all remaining lanes match.
+      const auto limit = std::min(count, selected - out);
+      for (; lane + 4 <= limit; lane += 4) {
+        const auto nibble = (mask >> lane) & 15;
+        const auto order = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(compact[nibble].data()));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(output + out * 8),
+                            _mm256_permutevar8x32_epi32(add(base + lane), order));
+        out += std::popcount(nibble);
+      }
     }
     auto tail = lane < 64 ? mask >> lane : 0;
     while (tail) {

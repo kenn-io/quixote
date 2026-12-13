@@ -290,6 +290,21 @@ std::string_view SplitPart(std::string_view text, std::string_view delimiter, in
   return text.substr(0, text.find(delimiter));
 }
 
+static size_t AdvanceCharacters(std::string_view text, size_t pos, uint64_t count) {
+  if (count >= text.size() - pos) return text.size();
+  // NextCharacter inspects the bytes *after* the current one. Eight ASCII
+  // bytes there guarantee eight one-byte steps, even on malformed input.
+  while (count >= 8 && text.size() - pos > 8) {
+    uint64_t next;
+    std::memcpy(&next, text.data() + pos + 1, sizeof(next));
+    if (next & 0x8080808080808080ULL) break;
+    pos += 8;
+    count -= 8;
+  }
+  while (pos < text.size() && count-- > 0) pos = NextCharacter(text, pos);
+  return pos;
+}
+
 std::string_view Substring(std::string_view text, int64_t start, int64_t length) {
   // SQL intersects the requested one-based interval with the string.
   if (start <= 0) {
@@ -297,11 +312,8 @@ std::string_view Substring(std::string_view text, int64_t start, int64_t length)
     length -= 1 - start;
     start = 1;
   }
-  size_t pos = 0;
-  while (pos < text.size() && --start > 0) pos = NextCharacter(text, pos);
-  const auto begin = pos;
-  while (pos < text.size() && length-- > 0) pos = NextCharacter(text, pos);
-  return text.substr(begin, pos - begin);
+  const auto begin = AdvanceCharacters(text, 0, start - 1);
+  return text.substr(begin, AdvanceCharacters(text, begin, length) - begin);
 }
 
 static size_t PrevCharacter(std::string_view text, size_t pos) {
@@ -384,14 +396,12 @@ size_t PrefixBytes(std::string_view text, uint64_t chars, size_t* actual_chars) 
   return pos;
 }
 
-int64_t StrposString(std::string_view text, std::string_view needle) {
+int64_t StrposString(std::string_view text, std::string_view needle,
+                     LiteralSearch search, Utf8Counter count) {
   if (needle.empty()) return 1;
-  const size_t byte_pos = text.find(needle);
+  const size_t byte_pos = needle.size() == 1 ? text.find(needle.front()) : search(text, needle);
   if (byte_pos == std::string_view::npos) return 0;
-  int64_t chars = 1;
-  for (size_t i = 0; i < byte_pos; ++i)
-    chars += (static_cast<unsigned char>(text[i]) & 0xc0) != 0x80;
-  return chars;
+  return byte_pos == 0 ? 1 : 1 + count(text.substr(0, byte_pos));
 }
 
 void InitCapString(std::string_view text, char* dst) {

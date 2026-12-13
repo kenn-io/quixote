@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstddef>
+#include <cstring>
 #include <string_view>
 
 namespace quixote::detail {
@@ -15,10 +16,11 @@ inline size_t FindLiteralBlocks(std::string_view text, std::string_view needle, 
   if (starts < Width) return text.find(needle);
   const size_t last = starts - Width;
   for (size_t i = 0;; i = std::min(i + Width, last)) {
-    unsigned candidates = mask(text.data() + i, text.data() + i + (needle.size() - 1));
+    auto candidates = mask(text.data() + i, text.data() + i + (needle.size() - 1));
     while (candidates) {
       const auto pos = i + std::countr_zero(candidates);
-      if (text.substr(pos).starts_with(needle)) return pos;
+      if (needle.size() <= 2 || std::memcmp(text.data() + pos, needle.data(), needle.size()) == 0)
+        return pos;
       candidates &= candidates - 1;
     }
     if (i == last) return text.npos;

@@ -37,13 +37,19 @@ size_t FindByteAvx2(std::string_view text, char byte) {
 
 size_t FindLiteralAvx2(std::string_view text, std::string_view needle) {
   if (needle.empty()) return 0;
+  if (text.size() < needle.size()) return text.npos;
+  const auto starts = text.size() - needle.size() + 1;
   const auto first = _mm256_set1_epi8(needle.front());
   const auto last = _mm256_set1_epi8(needle.back());
-  return FindLiteralBlocks<32>(text, needle, [&](const char* a, const char* b) {
+  const auto mask = [&](const char* a, const char* b) {
     const auto x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a));
     const auto y = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b));
-    return _mm256_movemask_epi8(_mm256_and_si256(_mm256_cmpeq_epi8(x, first),
-                                                 _mm256_cmpeq_epi8(y, last)));
+    const auto hits = _mm256_and_si256(_mm256_cmpeq_epi8(x, first), _mm256_cmpeq_epi8(y, last));
+    return static_cast<unsigned>(_mm256_movemask_epi8(hits));
+  };
+  if (starts < 64) return FindLiteralBlocks<32>(text, needle, mask);
+  return FindLiteralBlocks<64>(text, needle, [&](const char* a, const char* b) {
+    return mask(a, b) | (uint64_t{mask(a + 32, b + 32)} << 32);
   });
 }
 }

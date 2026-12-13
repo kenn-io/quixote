@@ -38,7 +38,7 @@ size_t CountUtf8StartsScalar(std::string_view text);
 size_t CountUtf8StartsAvx2(std::string_view text);
 size_t CountCharacters(std::string_view text);
 size_t PrefixBytes(std::string_view text, uint64_t chars, size_t* actual_chars = nullptr);
-int64_t StrposString(std::string_view text, std::string_view needle);
+int64_t StrposString(std::string_view text, std::string_view needle, LiteralSearch search, Utf8Counter count);
 void InitCapString(std::string_view text, char* dst);
 int32_t AsciiCodePoint(std::string_view text);
 size_t EncodeUtf8(uint32_t cp, char out[4]);

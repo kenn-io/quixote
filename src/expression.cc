@@ -1087,7 +1087,23 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       case Op::StartsWith: name = "starts_with"; break;
       case Op::EndsWith: name = "ends_with"; break;
       case Op::Contains: name = "contains"; break;
-      case Op::Like: name = "like"; break;
+      case Op::Like: {
+        name = "like";
+        // Keep the original pattern in the field name. A single wildcard
+        // at either end only needs the corresponding byte comparison.
+        const auto wildcard = node.name.find_first_of("%_");
+        if (wildcard != std::string::npos && node.name[wildcard] == '%') {
+          if (wildcard + 1 == node.name.size()) {
+            result->op = Op::StartsWith;
+            result->text.pop_back();
+          } else if (wildcard == 0 && (static_cast<unsigned char>(node.name[1]) & 0xc0) != 0x80 &&
+                     node.name.find_first_of("%_", 1) == std::string::npos) {
+            result->op = Op::EndsWith;
+            result->text.erase(0, 1);
+          }
+        }
+        break;
+      }
       case Op::RegexpLike: name = "regexp_like"; break;
       case Op::RegexpExtract: name = "regexp_extract"; break;
       case Op::RegexpReplace: name = "regexp_replace"; break;
@@ -1265,9 +1281,10 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     Widen(right, Type::Float64);
   } else Promote(left, right, !arithmetic);
   const bool decimals = left.field.type.id() == TypeId::Decimal128 && right.field.type.id() == TypeId::Decimal128;
-  // A decimal literal compared with a decimal of a larger scale is rescaled
-  // here, once. Left alone, the comparison rescales every row to match them.
-  if (decimals && !arithmetic) {
+  // Align literals once for operations that use the larger scale. Increasing
+  // precision by the same amount preserves the number of integer digits and
+  // hence the result type of addition and subtraction.
+  if (decimals && (!arithmetic || node.op == Op::Add || node.op == Op::Subtract)) {
     auto rescale = [](Binding& literal, int scale) {
       const auto& e = *literal.expr;
       const int delta = scale - e.type.scale();

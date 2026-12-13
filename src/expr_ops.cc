@@ -142,6 +142,22 @@ bool ParseSqlInteger(std::string_view text, Type target, Int128& result) {
   return FitsInteger(result, target);
 }
 
+void ChangeAsciiCase(std::string_view text, char* dst, bool lower) {
+  const unsigned char first = lower ? 'A' : 'a';
+  auto change = [first](unsigned char c) {
+    return static_cast<unsigned char>(c ^ (static_cast<unsigned char>(c - first) < 26 ? 32 : 0));
+  };
+  // Fixed-size blocks let the compiler vectorize without assuming alignment.
+  size_t i = 0;
+  for (; text.size() - i >= 16; i += 16) {
+    unsigned char bytes[16];
+    std::memcpy(bytes, text.data() + i, sizeof(bytes));
+    for (auto& byte : bytes) byte = change(byte);
+    std::memcpy(dst + i, bytes, sizeof(bytes));
+  }
+  for (; i < text.size(); ++i) dst[i] = static_cast<char>(change(text[i]));
+}
+
 // For four to eight bytes two (possibly overlapping) loads cover the value.
 uint64_t ShortWord(std::string_view text) {
   uint32_t head, tail;
@@ -153,10 +169,25 @@ uint64_t ShortWord(std::string_view text) {
 struct ShortStringSet {
   std::array<uint64_t, 4> words{};
   std::array<unsigned, 4> lengths{};
+  std::array<uint32_t, 8> small{};
+
+  // The leading one keeps empty strings and leading zero bytes distinct,
+  // and leaves zero free for unused entries.
+  static uint32_t Pack(std::string_view text) {
+    uint32_t key = 1;
+    for (unsigned char byte : text) key = (key << 8) | byte;
+    return key;
+  }
 
   explicit ShortStringSet(const BoundExpr& expr) {
     if (expr.op != Op::IsIn || !expr.left->type.has_byte_offsets()) return;
     const auto& strings = expr.membership->strings;
+    if (strings.size() <= small.size() && std::ranges::all_of(strings, [](const auto& s) {
+          return s.size() <= 3;
+        })) {
+      std::ranges::transform(strings, small.begin(), Pack);
+      return;
+    }
     if (strings.size() > words.size() || !std::ranges::all_of(strings, [](const auto& s) {
           return s.size() >= 4 && s.size() <= 8;
         })) return;
@@ -166,7 +197,15 @@ struct ShortStringSet {
     }
   }
 
-  bool Contains(std::string_view text) const {
+  bool Contains(std::string_view text, const InList& list) const {
+    if (small[0]) {
+      if (text.size() > 3) return false;
+      const auto key = Pack(text);
+      unsigned match = 0;
+      for (auto word : small) match |= key == word;
+      return match != 0;
+    }
+    if (!lengths[0]) return std::ranges::binary_search(list.strings, text);
     if (text.size() < 4 || text.size() > 8) return false;
     const auto word = ShortWord(text);
     for (size_t i = 0; i < words.size(); ++i)
@@ -502,6 +541,9 @@ Float FloatMath(Op op, Float x, int64_t digits, double factor) {
 
 Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& right,
                       const Vector& other, uint64_t count, Selection selection, KernelScratch::Slot& out) {
+  // A non-null input column wins every row and outlives this expression.
+  // Computed vectors may point into slots reused by the next sibling.
+  if (expr.op == Op::Coalesce && expr.left->op == Op::Column && !left.validity) return left;
   const bool decimal = expr.type.id() == TypeId::Decimal128;
   const bool string = expr.type.has_byte_offsets();
   Vector result;
@@ -523,6 +565,21 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
       !left.errors && !selection) {
     ExtractYears(left, out.values);
     return result;
+  }
+  if (expr.op == Op::IfElse && !string && !decimal && !selection &&
+      left.kind == Vector::Integers && !left.validity && !left.errors &&
+      !right.validity && !right.errors && !other.validity && !other.errors) {
+    if (right.kind == Vector::Scalar && other.kind == Vector::Scalar) {
+      for (size_t row = 0; row < count; ++row)
+        out.values[row] = LoadLane<int64_t>(left, row) ? right.scalar : other.scalar;
+      return result;
+    }
+    if (right.kind == Vector::Integers && other.kind == Vector::Integers) {
+      for (size_t row = 0; row < count; ++row)
+        out.values[row] = LoadLane<int64_t>(left, row) ? LoadLane<int64_t>(right, row)
+                                                       : LoadLane<int64_t>(other, row);
+      return result;
+    }
   }
   if ((expr.op == Op::Hour || expr.op == Op::Minute || expr.op == Op::Second) &&
       left.kind == Vector::Integers && !left.validity && !left.errors && !selection) {
@@ -575,10 +632,21 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
   std::optional<RegexMatcher> regex;
   if (expr.regex) regex.emplace(*expr.regex, out.values.get_allocator().resource());
   const ShortStringSet short_set(expr);
+  // Keep the origin and differences wide enough for both signed and unsigned
+  // 64-bit keys. Only the final bit index is restricted to the word.
+  Int128 first_integer = 0;
+  uint64_t integer_mask = 0;
+  if (expr.op == Op::IsIn && !expr.membership->integers.empty()) {
+    const auto& integers = expr.membership->integers;
+    first_integer = integers.front();
+    if (integers.size() <= 64 && integers.back() - first_integer < 64) {
+      for (auto n : integers) integer_mask |= uint64_t{1} << (n - first_integer);
+    }
+  }
   const auto search = NativeByteSearch();
-  const auto count_utf8 = expr.op == Op::Length ? NativeUtf8Counter() : nullptr;
+  const auto count_utf8 = expr.op == Op::Length || expr.op == Op::Strpos ? NativeUtf8Counter() : nullptr;
   const auto literals = expr.op == Op::Like ? LikeLiterals::Parse(expr.text) : LikeLiterals{};
-  const auto literal_search = literals.first.empty() ? nullptr : NativeLiteralSearch();
+  const auto literal_search = !literals.first.empty() || expr.op == Op::Strpos ? NativeLiteralSearch() : nullptr;
   // Powers through 10^22 are exactly representable in binary64.
   const double factor = expr.op == Op::Round && expr.type == Type::Float64 &&
                         expr.value > 0 && expr.value <= 22
@@ -919,13 +987,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         case Op::Lower: case Op::Upper: {
           const auto text = text_at(row);
           auto* value = out.built.Allocate(text.size());
-          // An ASCII letter of the other case is 32 away; every other byte is kept.
-          const char first = expr.op == Op::Lower ? 'A' : 'a';
-          const char shift = expr.op == Op::Lower ? 'a' - 'A' : 'A' - 'a';
-          for (size_t k = 0; k < text.size(); ++k) {
-            const char c = text[k];
-            value[k] = static_cast<unsigned char>(c - first) < 26 ? static_cast<char>(c + shift) : c;
-          }
+          ChangeAsciiCase(text, value, expr.op == Op::Lower);
           out.strings[row] = {value, text.size()};
           break;
         }
@@ -933,9 +995,10 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           const auto& list = *expr.membership;
           bool match;
           if (expr.left->type.has_byte_offsets()) {
-            const auto text = text_at(row);
-            match = short_set.lengths[0] ? short_set.Contains(text)
-                                         : std::ranges::binary_search(list.strings, text);
+            match = short_set.Contains(text_at(row), list);
+          } else if (integer_mask) {
+            const auto bit = static_cast<UInt128>(ReadLane(left, row) - first_integer);
+            match = bit < 64 && ((integer_mask >> bit) & 1);
           } else {
             match = std::ranges::binary_search(list.integers, ReadLane(left, row));
           }
@@ -1095,7 +1158,9 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           out.strings[row] = {dst, total};
           break;
         }
-        case Op::Strpos: out.values[row] = StrposString(text_at(row), *ReadString(right, row)); break;
+        case Op::Strpos:
+          out.values[row] = StrposString(text_at(row), *ReadString(right, row), literal_search, count_utf8);
+          break;
         case Op::LikeExpr: {
           const char esc = expr.text.empty() ? '\0' : expr.text[0];
           bool valid_pattern = true;
