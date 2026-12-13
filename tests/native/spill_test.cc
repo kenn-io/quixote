@@ -2,8 +2,10 @@
 #include "spill.h"
 #include "array_fixture.h"
 #include "grouping.h"
+#include "pipeline.h"
 #include "quixote/query.h"
 #include "radix_group.h"
+#include "runtime.h"
 #include "utf8.h"
 #include "check.h"
 
@@ -337,6 +339,197 @@ void CheckNumericPartitionDiskTransitions(const std::filesystem::path& directory
     CHECK(std::filesystem::is_empty(directory));
   }
 }
+
+void CheckPrepareMergeHeadroomSpill(const std::filesystem::path& directory) {
+  struct RadixThresholdGuard {
+    size_t previous;
+    explicit RadixThresholdGuard(size_t value)
+        : previous(PartitionedGroupingActivationGroups().exchange(value, std::memory_order_relaxed)) {}
+    ~RadixThresholdGuard() { PartitionedGroupingActivationGroups().store(previous, std::memory_order_relaxed); }
+  };
+
+  struct Case {
+    size_t contexts, total_rows, batch_rows, num_keys, num_aggs;
+    uint64_t limit;
+    bool expect_parallel_merge;
+  };
+  // Both cases keep input below GroupMemoryPressure (8 contexts, 4 fixed-width
+  // aggregates, parallel_flush active at 4 MiB/context -> 3/7 * limit = 13.71 MiB)
+  // while exceeding MergeExceedsHeadroom at PrepareMerge across both 2x and 1.5x
+  // vector growth:
+  // - Serial merge (to_merge < 32,768): 32,776 rows in 372-row batches gives 7
+  //   contexts 4,092 rows (<= 4,096) and 1 context 4,132 rows, then crosses
+  //   32,768 -> 65,536 destination slots (~26.1 MiB peak vs <= 24.0 MiB ceiling).
+  // - Parallel merge (to_merge >= 32,768): 96,000 rows in 800-row batches gives
+  //   each context 12,000 rows (~24.5 MiB peak vs <= 23.0 MiB ceiling).
+  const std::array cases{
+      Case{8, 32776, 372, 26, 4, 32ULL << 20, false},
+      Case{8, 96000, 800, 2, 4, 32ULL << 20, true},
+  };
+
+  for (const auto& tc : cases) {
+    std::vector<Field> fields;
+    std::vector<Expr> key_exprs;
+    std::vector<Expr> agg_exprs;
+    fields.reserve(tc.num_keys + tc.num_aggs);
+    key_exprs.reserve(tc.num_keys);
+    agg_exprs.reserve(tc.num_aggs);
+    for (size_t k = 0; k < tc.num_keys; ++k) {
+      const auto name = "k" + std::to_string(k);
+      fields.push_back({name, Type::Int64, false, {}});
+      key_exprs.push_back(Col(name));
+    }
+    for (size_t a = 0; a < tc.num_aggs; ++a) {
+      const auto name = "v" + std::to_string(a);
+      fields.push_back({name, Type::Int64, false, {}});
+      agg_exprs.push_back(Col(name).Sum().Alias("s" + std::to_string(a)));
+    }
+    const Schema schema{std::move(fields)};
+    const auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), key_exprs, agg_exprs));
+
+    // Build small morsel-sized batches with hashed non-monotonic keys so
+    // ordered merge shortcuts do not bypass MergeExceedsHeadroom and in-flight
+    // ImportBatch charges stay tiny. Using Input(Table) makes input acquisition
+    // completely synchronous (no I/O thread completion race during round-robin).
+    auto build_ledger = std::make_shared<MemoryLedger>();
+    auto build_budget = std::make_shared<QueryBudget>(build_ledger, 128ULL << 20);
+    std::vector<Batch> batches;
+    for (size_t row_cursor = 0; row_cursor < tc.total_rows;) {
+      const size_t n = std::min(tc.batch_rows, tc.total_rows - row_cursor);
+      std::vector<Column> cols;
+      cols.reserve(tc.num_keys + tc.num_aggs);
+      for (size_t k = 0; k < tc.num_keys; ++k) {
+        auto buf = MutableBuffer::Allocate(build_budget, n * sizeof(int64_t));
+        auto* out = reinterpret_cast<int64_t*>(buf.data());
+        for (size_t i = 0; i < n; ++i) {
+          const uint64_t id = static_cast<uint64_t>(row_cursor + i);
+          out[i] = static_cast<int64_t>(((id * 2654435761ULL) ^ (k * 1000003ULL)) & 0xFFFFFFFFULL);
+        }
+        cols.push_back({std::move(buf).Freeze(), {}});
+      }
+      for (size_t a = 0; a < tc.num_aggs; ++a) {
+        auto buf = MutableBuffer::Allocate(build_budget, n * sizeof(int64_t));
+        auto* out = reinterpret_cast<int64_t*>(buf.data());
+        for (size_t i = 0; i < n; ++i) {
+          out[i] = static_cast<int64_t>(((row_cursor + i + a) % 19) + 1);
+        }
+        cols.push_back({std::move(buf).Freeze(), {}});
+      }
+      batches.push_back(MakeBatch(build_budget, schema, n, cols));
+      row_cursor += n;
+    }
+
+    const size_t batch_count = batches.size();
+    auto runtime = Runtime::Make({1, 2, tc.limit + (4ULL << 20), directory});
+    Session session(runtime, tc.limit);
+
+    auto input = std::make_shared<Input>(Table::FromBatches(schema, std::move(batches)));
+    auto output = std::make_shared<OutputState>();
+    output->ordered_output = false;
+    output->max_buffered = 4;
+
+    const size_t serial_before = PrepareMergeHooks().serial_headroom_spills.load(std::memory_order_relaxed);
+    const size_t parallel_before = PrepareMergeHooks().parallel_headroom_spills.load(std::memory_order_relaxed);
+    RadixThresholdGuard disable_radix(SIZE_MAX / 2);
+    auto invoke = MakePipeline(input, plan, output, false, tc.contexts, tc.limit).invoke;
+
+    // Runtime::Make({1, ...}) runs one CPU invocation at a time, so these plain
+    // variables are accessed sequentially on the single CPU worker thread.
+    bool round_robin = true;
+    size_t morsels_fed = 0;
+    size_t expected_ctx = 0;
+    uint64_t spilled_after_input = UINT64_MAX;
+    size_t rows_out = 0;
+    uint64_t k0_xor = 0;
+    std::vector<int64_t> total_sums(tc.num_aggs, 0);
+    const auto query = RuntimeAccess::Start(
+        session,
+        [invoke = std::move(invoke), output, runtime, contexts = tc.contexts, batch_count,
+         num_keys = tc.num_keys, num_aggs = tc.num_aggs, &round_robin, &morsels_fed, &expected_ctx,
+         &spilled_after_input, &rows_out, &k0_xor, &total_sums](QueryState& state, size_t index) {
+          if (round_robin && index != expected_ctx) return InvokeResult::Waiting;
+          const auto res = invoke(state, index);
+          if (round_robin) {
+            ++morsels_fed;
+            if (res != InvokeResult::Ready || morsels_fed == batch_count) {
+              if (morsels_fed == batch_count) {
+                spilled_after_input = runtime->stats().total_spilled_bytes;
+              }
+              round_robin = false;
+              state.Wake();
+            } else {
+              expected_ctx = (expected_ctx + 1) % contexts;
+              state.Wake();
+            }
+          }
+          while (true) {
+            std::optional<Batch> taken;
+            bool wake = false;
+            bool done = false;
+            {
+              std::lock_guard lock(output->mutex);
+              taken = output->TakeBatch(&wake);
+              done = !taken && output->finished;
+            }
+            if (wake) state.Wake();
+            if (!taken) {
+              if (done) {
+                state.Wake();
+                return InvokeResult::Finished;
+              }
+              break;
+            }
+            rows_out += taken->num_rows();
+            const auto cols = Columns(*taken);
+            const auto& k0 = cols[0];
+            for (uint64_t r = 0; r < taken->num_rows(); ++r) {
+              int64_t key = 0;
+              std::memcpy(&key, k0.values.data() + (k0.offset + r) * sizeof(key), sizeof(key));
+              k0_xor ^= static_cast<uint64_t>(key);
+            }
+            for (size_t a = 0; a < num_aggs; ++a) {
+              const auto& col = cols[num_keys + a];
+              for (uint64_t r = 0; r < taken->num_rows(); ++r) {
+                int64_t v = 0;
+                std::memcpy(&v, col.values.data() + (col.offset + r) * sizeof(v), sizeof(v));
+                total_sums[a] += v;
+              }
+            }
+          }
+          return res;
+        },
+        {}, {}, tc.contexts);
+    query->Wait();
+
+    uint64_t expected_k0_xor = 0;
+    std::vector<int64_t> expected_sums(tc.num_aggs, 0);
+    for (size_t i = 0; i < tc.total_rows; ++i) {
+      expected_k0_xor ^= (static_cast<uint64_t>(i) * 2654435761ULL) & 0xFFFFFFFFULL;
+      for (size_t a = 0; a < tc.num_aggs; ++a) {
+        expected_sums[a] += static_cast<int64_t>(((i + a) % 19) + 1);
+      }
+    }
+    CHECK(rows_out == tc.total_rows);
+    CHECK(k0_xor == expected_k0_xor);
+    CHECK(total_sums == expected_sums);
+    // Input must finish without spilling; PrepareMerge's MergeExceedsHeadroom
+    // check must then trigger the serial or parallel headroom spill within budget.
+    CHECK(morsels_fed == batch_count);
+    CHECK(spilled_after_input == 0);
+    const size_t serial_delta =
+        PrepareMergeHooks().serial_headroom_spills.load(std::memory_order_relaxed) - serial_before;
+    const size_t parallel_delta =
+        PrepareMergeHooks().parallel_headroom_spills.load(std::memory_order_relaxed) - parallel_before;
+    CHECK(serial_delta == (tc.expect_parallel_merge ? 0u : 1u));
+    CHECK(parallel_delta == (tc.expect_parallel_merge ? 1u : 0u));
+    const auto stats = runtime->stats();
+    CHECK(stats.total_spilled_bytes > 0);
+    CHECK(stats.peak_working_bytes <= tc.limit);
+    CHECK(stats.spilled_bytes == 0 && stats.working_live_bytes == 0 &&
+          stats.active_reserved_bytes == 0 && stats.held_bytes == 0);
+    CHECK(std::filesystem::is_empty(directory));
+  }
+}
 #endif
 
 void CheckGroupReplay(const std::shared_ptr<MemoryLedger>& ledger) {
@@ -507,6 +700,7 @@ int main() {
     CheckBufferedReplay(name);
     CheckPartitionTopK(name);
     CheckNumericPartitionDiskTransitions(name);
+    CheckPrepareMergeHeadroomSpill(name);
 #endif
     CheckGroupReplay(ledger);
     CHECK(ledger->stats().spilled_bytes == 0 && ledger->stats().working_live_bytes == 0);

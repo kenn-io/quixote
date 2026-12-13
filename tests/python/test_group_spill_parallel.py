@@ -357,25 +357,23 @@ def test_single_dominant_context_many_aggregates_spills_within_budget(spill_path
 @pytest.mark.parametrize(
     "rows_per_batch,num_aggs,limit",
     [
-        # Serial merge candidate (to_merge < 32,768) with 16 wide aggregates and
-        # composite (int64, string) keys across 4 balanced workers: finishes
-        # input under ~42% of budget, then PrepareMerge must spill rather than
-        # overflow during capacity doubling.
-        (2_600, 16, "18 MiB"),
-        # Parallel merge candidate (to_merge >= 32,768) with 4 wide aggregates
-        # and composite (int64, string) keys across 4 balanced workers: finishes
-        # input below pressure (~11 MiB / 32 MiB), then PrepareMerge must spill
-        # rather than overflow destination capacity + overlapping growth.
-        (11_000, 4, "32 MiB"),
+        # 16 wide aggregates and composite (int64, string) keys across 4 workers:
+        # 8 MiB is below both the in-memory footprint and the input-pressure
+        # floor regardless of vector growth factor or worker skew.
+        (2_600, 16, "8 MiB"),
+        # 4 wide aggregates and composite (int64, string) keys across 4 workers:
+        # 16 MiB is below both the in-memory footprint and the input-pressure
+        # floor regardless of vector growth factor or worker skew.
+        (11_000, 4, "16 MiB"),
     ],
 )
-def test_balanced_workers_wide_aggregates_prepare_merge_within_budget(
+def test_balanced_workers_wide_aggregates_spill_within_budget(
     spill_path, rows_per_batch, num_aggs, limit
 ):
-    # Balanced workers can finish input below the per-worker spill threshold
-    # while holding ~35-40% of the budget in wide aggregate rows. PrepareMerge
-    # must account for power-of-2 capacity rounding and overlapping doubling
-    # allocations, spilling when the merge peak would exceed free headroom.
+    # Four workers grouping composite (int64, string) keys with wide aggregate
+    # payloads must spill and replay cleanly within tight budgets without
+    # exceeding peak working memory or leaking spill state. Deterministic
+    # PrepareMerge headroom spill checks live in tests/native/spill_test.cc.
     batches = []
     for b in range(4):
         base = b * rows_per_batch
