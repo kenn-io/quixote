@@ -175,19 +175,21 @@ void PageReuseChecksTheSecondRead() {
 void BlockCodecs() {
   using namespace quixote::detail;
   using enum ParquetCompression;
-  auto decode = [](ParquetCompression codec, std::span<const std::byte> wire, size_t size) {
+  auto decode = [](ParquetCompression codec, std::span<const std::byte> wire, size_t size, size_t step = 1) {
     std::string output(size, '?');
     parquet_block::Decoder decoder;
     decoder.Begin(codec, wire, std::as_writable_bytes(std::span(output)));
     size_t quantum = 0;
-    while (!decoder.Advance(quantum)) quantum = 1;
+    while (!decoder.Advance(quantum)) quantum = step;
     return output;
   };
   // All three Snappy copy tags, including overlapping copies.
   const std::vector<uint8_t> snappy{13, 0, 'a', 1, 1, 14, 1, 0, 15, 1, 0, 0, 0};
   const std::vector<uint8_t> lz4{0x13, 'a', 1, 0, 0x50, '1', '2', '3', '4', '5'};
-  CHECK(decode(Snappy, std::as_bytes(std::span(snappy)), 13) == "aaaaaaaaaaaaa");
-  CHECK(decode(Lz4Raw, std::as_bytes(std::span(lz4)), 13) == "aaaaaaaa12345");
+  for (size_t step : {1, 3, 13}) {
+    CHECK(decode(Snappy, std::as_bytes(std::span(snappy)), 13, step) == "aaaaaaaaaaaaa");
+    CHECK(decode(Lz4Raw, std::as_bytes(std::span(lz4)), 13, step) == "aaaaaaaa12345");
+  }
   // A four-byte Snappy offset may refer farther back than an LZ4 match.
   std::vector<uint8_t> distant{0x82, 0x80, 0x04, 0xf8, 0, 0, 1};  // 65538 out, 65537 literals.
   distant.push_back('z');
@@ -464,6 +466,10 @@ int main() {
   std::array<int16_t, 8> levels;
   decoder.Read(levels);
   CHECK((levels == std::array<int16_t, 8>{}));
+  const uint8_t single[]{2, 7};
+  decoder.Reset(single, 3);
+  decoder.Read(std::span(actual).first(1));
+  CHECK(actual[0] == 7 && decoder.finished());
   const uint8_t nullable[] = {3, 0x95};
   decoder.Reset(nullable, 1);
   decoder.Read(std::span(levels).first(3));
@@ -501,6 +507,31 @@ int main() {
     decoder.Read(std::span(values).subspan(177, 3));
     decoder.Read(std::span(values).subspan(180));
     CHECK(values == expected);
+
+    // End each packed run at the allocation boundary. Short runs exercise
+    // bounded loads even when the first group is also the last one.
+    constexpr unsigned first = 200;  // Eight-aligned and in the non-constant part of the fixture.
+    for (unsigned groups = 1; groups <= 16; ++groups) {
+      const auto size = 1 + groups * width;
+      auto bytes = std::make_unique<uint8_t[]>(size);
+      bytes[0] = 2 * groups + 1;
+      std::memcpy(bytes.get() + 1, encoded.data() + 2 + (first / 8) * width, size - 1);
+      for (unsigned skip = 0; skip < 8; ++skip) {
+        decoder.Reset({bytes.get(), size}, width);
+        decoder.Skip(skip);
+        const auto count = groups * 8 - skip;
+        auto out = std::make_unique<uint32_t[]>(count + 1);
+        out[0] = 0xfeedbeef;
+        decoder.Read({out.get() + 1, count});
+        CHECK(out[0] == 0xfeedbeef && decoder.finished());
+        CHECK(std::equal(out.get() + 1, out.get() + 1 + count, expected.begin() + first + skip));
+      }
+      decoder.Reset({bytes.get(), size - 1}, width);
+      bool truncated = false;
+      try { decoder.Read(std::span(values).first(1)); }
+      catch (const EngineError& e) { truncated = e.code() == ErrorCode::Invalid; }
+      CHECK(truncated);
+    }
   }
 
   // Byte-aligned dictionary widths: exact allocation ends, deliberately offset

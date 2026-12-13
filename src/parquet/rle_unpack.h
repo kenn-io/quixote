@@ -7,7 +7,7 @@
 namespace quixote::detail::parquet_scan {
 // Shuffle the bytes of eight packed indices into eight little-endian words.
 // 0xff selects zero in both AVX2 PSHUFB and ARM64 TBL.
-template<unsigned Width>
+template<unsigned Width, unsigned UpperOffset = 0>
 struct PackedIndexLanes {
   static constexpr auto bytes = [] {
     std::array<uint8_t, 32> result;
@@ -15,7 +15,7 @@ struct PackedIndexLanes {
     for (unsigned lane = 0; lane < 8; ++lane) {
       const auto bit = lane * Width;
       for (unsigned j = 0; j < ((bit % 8 + Width + 7) / 8); ++j)
-        result[4 * lane + j] = bit / 8 + j;
+        result[4 * lane + j] = bit / 8 + j - (lane < 4 ? 0 : UpperOffset);
     }
     return result;
   }();

@@ -113,7 +113,7 @@ template<class T>
 void UnpackGroups(const uint8_t* data, T* out, std::size_t groups, unsigned width) {
 #if defined(QUIXOTE_HAS_RLE_AVX2) && !defined(QUIXOTE_MASKS_PORTABLE)
   if constexpr (std::is_same_v<T, uint32_t>) {
-    if ((width == 4 || width == 6 || width == 8 || width == 12 || width == 16) && __builtin_cpu_supports("avx2")) {
+    if (width && width <= kMaxAvx2IndexWidth && __builtin_cpu_supports("avx2")) {
       UnpackIndicesAvx2(data, out, groups, width);
       return;
     }
