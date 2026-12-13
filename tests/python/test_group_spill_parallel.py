@@ -355,31 +355,27 @@ def test_single_dominant_context_many_aggregates_spills_within_budget(spill_path
 
 
 @pytest.mark.parametrize(
-    "num_batches,rows_per_batch,num_aggs,limit",
+    "rows_per_batch,num_aggs,limit",
     [
-        # Serial merge candidate (to_merge < 32,768) with 16 wide aggregates and
-        # composite (int64, string) keys across 4 balanced workers: finishes
-        # input well under budget, then PrepareMerge must spill rather than
-        # overflow during capacity doubling. Splitting across 16 batches keeps
-        # work distributed across workers even on 2-core CI runners.
-        (16, 650, 16, "15 MiB"),
-        # Parallel merge candidate (to_merge >= 32,768) with 4 wide aggregates
-        # and composite (int64, string) keys across 4 balanced workers: finishes
-        # input below pressure (~10 MiB / 32 MiB), then PrepareMerge must spill
-        # rather than overflow destination capacity + overlapping growth even
-        # when only 2 workers claim batches on a 2-core runner.
-        (16, 4_250, 4, "32 MiB"),
+        # 16 wide aggregates and composite (int64, string) keys across 4 workers:
+        # 8 MiB is below both the in-memory footprint and the input-pressure
+        # floor regardless of vector growth factor or worker skew.
+        (2_600, 16, "8 MiB"),
+        # 4 wide aggregates and composite (int64, string) keys across 4 workers:
+        # 16 MiB is below both the in-memory footprint and the input-pressure
+        # floor regardless of vector growth factor or worker skew.
+        (11_000, 4, "16 MiB"),
     ],
 )
-def test_balanced_workers_wide_aggregates_prepare_merge_within_budget(
-    spill_path, num_batches, rows_per_batch, num_aggs, limit
+def test_balanced_workers_wide_aggregates_spill_within_budget(
+    spill_path, rows_per_batch, num_aggs, limit
 ):
-    # Balanced workers can finish input below the per-worker spill threshold
-    # while holding ~30-35% of the budget in wide aggregate rows. PrepareMerge
-    # must account for power-of-2 capacity rounding and overlapping doubling
-    # allocations, spilling when the merge peak would exceed free headroom.
+    # Four workers grouping composite (int64, string) keys with wide aggregate
+    # payloads must spill and replay cleanly within tight budgets without
+    # exceeding peak working memory or leaking spill state. Deterministic
+    # PrepareMerge headroom spill checks live in tests/native/spill_test.cc.
     batches = []
-    for b in range(num_batches):
+    for b in range(4):
         base = b * rows_per_batch
         cols = {
             "k": pa.array(range(base, base + rows_per_batch), pa.int64()),
@@ -391,7 +387,7 @@ def test_balanced_workers_wide_aggregates_prepare_merge_within_budget(
     table = pa.Table.from_batches(batches)
 
     aggs = [qe.col(f"v{j}").sum().alias(f"s{j}") for j in range(num_aggs)]
-    total_expected = num_batches * rows_per_batch
+    total_expected = 4 * rows_per_batch
     limit_bytes = int(limit.split()[0]) * (1 << 20)
     with qe.Runtime(cpu_threads=4, io_threads=2, spill_directory=spill_path) as rt, qe.Session(rt) as s:
         q = s.from_arrow(table).group_by("k", "s").agg(*aggs)

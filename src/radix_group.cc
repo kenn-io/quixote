@@ -658,6 +658,12 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
     }
 
     // 3. Scatter tile rows into per-partition staging chunks (or adaptive HotCache).
+    auto stage_fixed = [&](size_t p, const std::byte* src) {
+      auto& st = w.staging[p];
+      if (st.rows.empty()) st.rows.resize(chunk_rows_ * stride);
+      std::memcpy(st.rows.data() + static_cast<size_t>(st.count) * stride, src, stride);
+      if (++st.count == chunk_rows_) FlushChunkToPartition(w, p);
+    };
     if (use_hot) {
       constexpr size_t kHotMask = kHotCacheSlots - 1;
       HotSlot* hot = w.hot.data();
@@ -692,6 +698,15 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
               }
             }
           }
+          continue;
+        }
+        // A frequent key can share this slot with many one-off keys. Send
+        // the first miss as a compact row. Only a repeated miss gets a
+        // partial. A hash collision can admit a key early, but only the
+        // full key comparison above can combine rows.
+        if (hs.last_miss != h32) {
+          hs.last_miss = h32;
+          stage_fixed(parts_out[r], src);
           continue;
         }
         if (hs.occupied) {
@@ -734,10 +749,7 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
           w.own_rows.push_back(batch_row(r));
           continue;
         }
-        auto& st = w.staging[p];
-        if (st.rows.empty()) st.rows.resize(chunk_rows_ * stride);
-        std::memcpy(st.rows.data() + static_cast<size_t>(st.count) * stride, rows_base + r * stride, stride);
-        if (++st.count == chunk_rows_) FlushChunkToPartition(w, p);
+        stage_fixed(p, rows_base + r * stride);
       }
     } else if (layout_.hashed_text_key != SIZE_MAX && text_count == 1) {
       // Every string starts below 64 KiB. A longer string has a chunk

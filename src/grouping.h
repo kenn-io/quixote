@@ -117,6 +117,13 @@ struct NumericPartitionTestHooks {
 };
 NumericPartitionTestHooks& NumericPartitionHooks();
 
+// Test counters for observing PrepareMerge headroom-triggered spills.
+struct PrepareMergeTestHooks {
+  std::atomic<size_t> serial_headroom_spills{0};
+  std::atomic<size_t> parallel_headroom_spills{0};
+};
+PrepareMergeTestHooks& PrepareMergeHooks();
+
 struct Vector;
 struct SumFilter;
 struct GroupDistinctSummary;

@@ -2289,64 +2289,85 @@ void HandoverStepsAreBoundedByBytes() {
   CHECK(steps > rows * key_bytes / step_bytes && largest_step >= step_bytes / (key_bytes + 64) - 1);
 }
 
-// Integer keys that repeat go through a cache in each context, and what the
-// cache gives up is queued apart from the chunks. A context that cannot drain
-// must take a partition back on that way too.
+// Single occurrences travel as input rows even when other keys repeat.
+// 1713 and 2177 collide with 42 in the cache. They must not evict its
+// partial until a competing key repeats.
+void ColdKeysBesideACachedGroup() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, true, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")},
+                                {Col("v").Sum(), Col("v").Count(), CountRows()});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
+  BudgetResource resource(budget);
+  RadixGroupState radix(&resource, &resource, budget, plan, 1, 16, 64, 64 << 10);
+  KernelScratch scratch(&resource);
+  const auto input = FixtureBatch(schema, {{7, 42, 42, 42, 1713, 42, 2177, 42, {}, 12},
+                                          {2,  1,  2, {},    4,  5,   {},  7,  8,  9}});
+  CHECK(radix.ScatterBatch(0, scratch, Columns(input), 0, 1, {}, 0).empty());
+  CHECK(radix.ScatterBatch(0, scratch, Columns(input), 1, 9, {}, 0).empty());
+  // At most the first row of each key and one partial for the repeats.
+  CHECK(radix.PendingRows() <= 7);
+  CHECK(radix.PendingBytes() <= 6 * radix.layout().row_stride + sizeof(RadixGroupState::HotEvictedRow));
+  const auto later = FixtureBatch(schema, {{1713, 1713, 1713, 1713}, {1, 2, 3, 4}});
+  CHECK(radix.ScatterBatch(0, scratch, Columns(later), 0, 4, {}, 0).empty());
+  // 1713 now takes the slot. Its last two rows join its partial.
+  CHECK(radix.PendingRows() <= 9);
+  radix.FinishWorkerFlush(0);
+  std::vector<Batch> out;
+  for (size_t p = 0; p < radix.num_partitions(); ++p) {
+    while (!radix.DrainPartitionFinal(p, 1)) {}
+    auto& groups = radix.targets()[p].state;
+    if (groups) out.push_back(ReduceGroups(budget, &resource, plan, *groups, 0, groups->size()));
+  }
+  CHECK(SortedRows(Table::FromBatches(plan.schema, std::move(out))) ==
+        (Rows{{{}, 8, 1, 1}, {7, 2, 1, 1}, {12, 9, 1, 1}, {42, 15, 4, 5},
+              {1713, 14, 5, 5}, {2177, {}, 0, 1}}));
+}
+
+// A context that cannot drain a queue of evicted groups must take the
+// partition back even when ordinary input rows stay below the limit.
 void CachedKeysAlsoLeaveAQueueThatDoesNotDrain() {
   using namespace quixote::detail;
   const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
   const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {Col("v").Sum(), CountRows()});
-  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
   BudgetResource resource(budget);
-  constexpr size_t partitions = 16, chunk_rows = 64, queue_bytes = 64 << 10, rows = 4096;
-  RadixGroupState radix(&resource, &resource, budget, plan, 1, partitions, chunk_rows, queue_bytes);
+  constexpr size_t chunk_rows = 1, queue_bytes = 96;
+  RadixGroupState radix(&resource, &resource, budget, plan, 1, 16, chunk_rows, queue_bytes);
   KernelScratch scratch(&resource);
+
+  // The first batch lets the next one probe for repeats. Keys 42 and
+  // 1713 share a cache slot but belong to different partitions.
+  const auto input = FixtureBatch(schema, {{7, 42, 42, 42, 1713, 1713, 1713}, {1, 2, 3, 4, 5, 6, 7}});
+  CHECK(radix.ScatterBatch(0, scratch, Columns(input), 0, 1, {}, 0).empty());
+  CHECK(radix.ScatterBatch(0, scratch, Columns(input), 1, 4, {}, 0).empty());
+  CHECK(radix.queued_bytes() < queue_bytes);
+
+  // The second 1713 evicts 42. Its partial alone pushes the three
+  // compact rows past twice the target, with no drain allowance.
+  CHECK(radix.ScatterBatch(0, scratch, Columns(input), 5, 2, {}, 0).empty());
+  const size_t queued = radix.queued_bytes();
+  CHECK(queued >= 2 * queue_bytes);
+  CHECK(queued <= 2 * queue_bytes + sizeof(RadixGroupState::HotEvictedRow));
+
+  const auto later = FixtureBatch(schema, {{42, 1713, 42}, {8, 9, 11}});
+  const auto own_rows = radix.ScatterBatch(0, scratch, Columns(later), 0, 3, {}, 0);
+  CHECK(own_rows.size() == 2 && own_rows[0] == 0 && own_rows[1] == 2);
+  CHECK(radix.queued_bytes() == queued);
+
   GroupContext own;
-  std::map<int64_t, std::pair<int64_t, int64_t>> expected;
-  size_t kept = 0;
-  for (int64_t batch = 0; batch < 24; ++batch) {
-    // Every second row has one of 64 keys, in every partition, which keeps
-    // the cache in use. The other rows are new keys, and each puts an earlier
-    // key out of the cache and into a queue.
-    std::vector<Cell> keys, values;
-    for (int64_t i = batch * int64_t(rows); i < (batch + 1) * int64_t(rows); ++i) {
-      const int64_t key = i % 2 ? (i / 2 % 64) * 1000003 + 5 : (i << 20) + 1;
-      keys.push_back(key);
-      values.push_back(i % 5);
-      auto& total = expected[key];
-      total.first += i % 5;
-      ++total.second;
-    }
-    const auto input = FixtureBatch(schema, {keys, values});
-    const auto own_rows = radix.ScatterBatch(0, scratch, Columns(input), 0, rows, {}, 0);
-    kept = own_rows.size();
-    if (kept) {
-      if (!own.state) own.Init(&resource, plan);
-      AccumulateGroups(scratch, plan, Columns(input), 0, rows, own_rows, *own.state);
-    }
-    // Twice the target, two chunks for each partition, and what the cache
-    // holds when the context turns it off. Queued without limit, these
-    // batches would hold about 6 MiB.
-    CHECK(radix.queued_bytes() <= 2 * queue_bytes +
-          (2 * partitions * chunk_rows + RadixGroupState::kHotCacheSlots) * sizeof(RadixGroupState::HotEvictedRow));
-  }
-  // By now the context keeps the rows of every partition.
-  CHECK(kept == rows);
-  while (!radix.FlushLocalGroupState(0, own, 1000)) {}
+  own.Init(&resource, plan);
+  AccumulateGroups(scratch, plan, Columns(later), 0, 3, own_rows, *own.state);
+  CHECK(radix.FlushLocalGroupState(0, own));
   radix.FinishWorkerFlush(0);
-  for (size_t p = 0; p < partitions; ++p) {
-    while (!radix.DrainPartitionFinal(p, 1000)) {}
-    if (!radix.targets()[p].state) continue;
-    const auto& groups = *radix.targets()[p].state;
-    for (size_t id = 0; id < groups.size(); ++id) {
-      const auto found = expected.find(groups.Key(id)[0]);
-      CHECK(found != expected.end());
-      CHECK(groups.accumulators()[id * 2].sum == static_cast<uint64_t>(found->second.first));
-      CHECK(groups.accumulators()[id * 2 + 1].count == static_cast<uint64_t>(found->second.second));
-      expected.erase(found);
-    }
+  std::vector<Batch> out;
+  for (size_t p = 0; p < radix.num_partitions(); ++p) {
+    while (!radix.DrainPartitionFinal(p, 1)) {}
+    auto& groups = radix.targets()[p].state;
+    if (groups) out.push_back(ReduceGroups(budget, &resource, plan, *groups, 0, groups->size()));
   }
-  CHECK(expected.empty());
+  CHECK(SortedRows(Table::FromBatches(plan.schema, std::move(out))) ==
+        (Rows{{7, 1, 1}, {42, 28, 5}, {1713, 27, 4}}));
   CHECK(radix.queued_bytes() == 0);
 }
 
@@ -3172,6 +3193,7 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string_view(argv[1]) == "partitions") {
       PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext();
+      ColdKeysBesideACachedGroup();
       CachedKeysAlsoLeaveAQueueThatDoesNotDrain();
       MixedNumericPartials();
       WorkerHalfHandedOverSpillsTheRest();

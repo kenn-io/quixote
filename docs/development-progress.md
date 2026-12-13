@@ -502,6 +502,42 @@ when a short run of rows filled the queue. Groupings with a nested key,
 a distinct prefix or a filter on their sums do not use partitioning. A
 grouping that spills writes the partitions to disk and continues as before.
 
+#### Repeated keys in partitioned grouping
+
+When a sample finds many repeats, each context caches partial aggregates
+for fixed-width keys. A key seen once used to evict a partial and take its
+place. Now a miss goes to the partition as an input row unless the same
+hash missed last in that slot. For one integer key and `count(*)` this
+sends 16 bytes per singleton in place of a 128-byte partial on Linux x86-64.
+The cache still compares the keys and their validity before combining rows.
+
+Two series of seven randomized pairs compared this change with `606ad17d`
+on a shared Linux x86-64 machine, 16 threads, `-O2`. Each process counted
+rows by integer key from Arrow batches three times after a warm-up. The
+table gives the median paired change in each series and the median peak
+working memory across processes. In the first two cases the frequent keys
+share 85% of the rows and every other key occurs once.
+
+| Input | Wall time | CPU time | Peak MiB |
+| --- | ---: | ---: | ---: |
+| 40 M rows, one frequent key | −6.1%, −4.2% | −6.2%, −3.7% | 348 → 281 |
+| 8 M rows, 256 frequent keys | −18.8%, −21.6% | −19.6%, −18.5% | 147 → 71 |
+| 4 M rows, adjacent pairs | −4.7%, −6.3% | −1.8%, +0.5% | 157 → 134 |
+| 4 M rows, runs of four | −2.1%, −4.1% | +1.3%, +0.3% | 87 → 87 |
+| 4 M rows, 600,000 evenly used keys | +1.8%, +2.2% | −1.7%, +3.0% | 63 → 61 |
+
+The 40 M row case used a 4 GiB query limit and the others used 512 MiB.
+Voluntary context switches rose 6.5% and 2.8% with one frequent key.
+Separate `perf` traces of a warm-up and one query per build recorded
+8 → 79 mutex waits in group handover, 0 → 14 in chunk flushes and
+1,748 → 1,638 in `RunCpuLoop`. Most waits lacked a caller and a second
+trace with deeper stacks lost samples, so the cause remains open.
+
+In a separate native probe of `sum` and `count`, the skewed case took 4%
+and 16% less time. With uniform keys, wall time changed by −2.8% and
++0.2% but CPU time rose 7.9% and 6.0%. These runs do not establish
+whether the earlier loss on Apple Silicon remains.
+
 ### Smaller spill records for numeric groups
 
 Partition handoffs and spill files now use four bytes per count and four more

@@ -260,6 +260,7 @@ class RadixGroupState {
     uint64_t counts[4]{};
     Int128 sums[4]{};
     uint32_t h32 = 0;
+    uint32_t last_miss = 0;
     uint8_t key_valid = 0;
     uint8_t part = 0;
     uint8_t occupied = 0;

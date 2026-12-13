@@ -1885,6 +1885,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       const bool parallel_merge = to_merge >= 32768 || appended;
       if (parallel_merge || to_merge > 0 || compact_expand_bytes > 0) {
         if (MergeExceedsHeadroom(total_rows, parallel_merge, largest, compact_expand_bytes)) {
+          auto& hooks = PrepareMergeHooks();
+          (parallel_merge ? hooks.parallel_headroom_spills : hooks.serial_headroom_spills)
+              .fetch_add(1, std::memory_order_relaxed);
           merge_target_.reset();
           spill_->spilled = true;
           spill_->phase = GroupSpill::Phase::Flush;
@@ -1905,6 +1908,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     } else if (to_merge >= 32768 || appended) {
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
       if (spillable && MergeExceedsHeadroom(to_merge + groups_[largest].state->size(), true, largest)) {
+        PrepareMergeHooks().parallel_headroom_spills.fetch_add(1, std::memory_order_relaxed);
         merge_target_.reset();
         spill_->spilled = true;
         spill_->phase = GroupSpill::Phase::Flush;
@@ -1919,6 +1923,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     else if (spillable && to_merge > 0 &&
              MergeExceedsHeadroom(to_merge + groups_[largest].state->size(), false, largest)) {
+      PrepareMergeHooks().serial_headroom_spills.fetch_add(1, std::memory_order_relaxed);
       merge_target_.reset();
       spill_->spilled = true;
       spill_->phase = GroupSpill::Phase::Flush;

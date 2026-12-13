@@ -1663,6 +1663,11 @@ NumericPartitionTestHooks& NumericPartitionHooks() {
   return hooks;
 }
 
+PrepareMergeTestHooks& PrepareMergeHooks() {
+  static PrepareMergeTestHooks hooks;
+  return hooks;
+}
+
 bool NumericPartitions::Supports(const BoundPlan& plan) {
   if (plan.keys.empty() || plan.keys.size() > max_keys || plan.values.size() > max_values ||
       !ShortPartialBytes(plan)) return false;
