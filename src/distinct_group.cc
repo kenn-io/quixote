@@ -17,7 +17,6 @@ namespace quixote::detail {
 namespace {
 
 constexpr size_t kTileRows = 1024;
-constexpr size_t kInternCacheSlots = 1024;
 
 inline size_t AlignUp8(size_t n) noexcept { return (n + 7) & ~size_t{7}; }
 
@@ -84,11 +83,10 @@ DistinctTable::DistinctTable(std::pmr::memory_resource* resource,
       tuple_types_(tuple_types.begin(), tuple_types.end(), resource),
       group_key_count_(group_key_count),
       width_(tuple_types.size()),
-      has_interned_(std::ranges::any_of(tuple_types, InternedGroupKey)),
+      pool_only_(width_ == 1 && InternedGroupKey(tuple_types.front())),
       keys_(resource),
       valid_(resource),
-      strings_(resource, resource),
-      intern_cache_(resource) {}
+      strings_(resource, resource) {}
 
 void DistinctTable::EnsureLookup() {
   if (!swiss_) {
@@ -97,30 +95,11 @@ void DistinctTable::EnsureLookup() {
   }
 }
 
-int64_t DistinctTable::InternKey(std::string_view text) {
-  const uint64_t h = HashText(text);
-  if (text.size() <= InternCacheSlot::kMaxInline) {
-    if (intern_cache_.empty()) intern_cache_.resize(kInternCacheSlots);
-    auto& slot = intern_cache_[h & (kInternCacheSlots - 1)];
-    if (slot.occupied && slot.hash == h && slot.length == text.size() &&
-        (text.empty() || std::memcmp(slot.bytes, text.data(), text.size()) == 0)) {
-      return slot.id;
-    }
-    const int64_t id = strings_.Intern(text, h);
-    slot.hash = h;
-    slot.id = id;
-    slot.length = static_cast<uint32_t>(text.size());
-    slot.occupied = 1;
-    if (!text.empty()) std::memcpy(slot.bytes, text.data(), text.size());
-    return id;
-  }
-  return strings_.Intern(text, h);
-}
-
 void DistinctTable::InsertBatch(std::span<const int64_t> keys,
                                 std::span<const uint8_t> valid,
                                 std::span<const uint32_t> hashes) {
-  if (hashes.empty()) return;
+  // For a single interned operand the pool already holds the distinct set.
+  if (pool_only_ || hashes.empty()) return;
   EnsureLookup();
 
   struct Input {
@@ -223,11 +202,11 @@ uint64_t DistinctTable::TupleHash64(size_t row) const noexcept {
   const size_t base = row * width_;
   uint64_t h = 0;
   for (size_t c = 0; c < width_; ++c) {
-    const bool present = valid_[base + c] != 0;
+    const bool present = ValidAt(base + c);
     uint64_t lane = 0x9e3779b97f4a7c15ULL;
     if (present) {
-      if (InternedGroupKey(tuple_types_[c])) lane = HashText(strings_.Get(keys_[base + c]));
-      else lane = DistinctNumericLaneHash(keys_[base + c], true);
+      if (InternedGroupKey(tuple_types_[c])) lane = strings_.HashOf(KeyAt(base + c));
+      else lane = DistinctNumericLaneHash(KeyAt(base + c), true);
     }
     h = DistinctStepHash(h, lane);
   }
@@ -236,6 +215,10 @@ uint64_t DistinctTable::TupleHash64(size_t row) const noexcept {
 
 void DistinctTable::MergeFrom(const DistinctTable& other, size_t begin, size_t count) {
   const size_t total = begin + count;
+  if (pool_only_) {
+    for (size_t i = begin; i < total; ++i) strings_.Intern(other.strings_, i);
+    return;
+  }
   std::pmr::vector<int64_t> kbuf(resource_);
   std::pmr::vector<uint8_t> vbuf(resource_);
   std::pmr::vector<uint32_t> hbuf(resource_);
@@ -255,9 +238,9 @@ void DistinctTable::MergeFrom(const DistinctTable& other, size_t begin, size_t c
         if (!present) {
           kbuf[dst + c] = 0;
         } else if (InternedGroupKey(tuple_types_[c])) {
-          const auto sv = other.strings_.Get(other.keys_[src + c]);
-          lane = HashText(sv);
-          kbuf[dst + c] = InternKey(sv);
+          const auto id = other.keys_[src + c];
+          lane = other.strings_.HashOf(id);
+          kbuf[dst + c] = strings_.Intern(other.strings_, id);
         } else {
           const int64_t val = other.keys_[src + c];
           kbuf[dst + c] = val;
@@ -283,17 +266,17 @@ Batch DistinctTable::EncodeKeyFrame(const std::shared_ptr<QueryBudget>& budget,
     else rec.Put(uint32_t{0});
     const size_t base = row * width_;
     for (size_t c = 0; c < width_; ++c) {
-      if (!valid_[base + c]) {
+      if (!ValidAt(base + c)) {
         rec.Put(uint8_t{0});
       } else if (InternedGroupKey(tuple_types_[c])) {
         rec.Put(uint8_t{1});
-        rec.PutText(strings_.Get(keys_[base + c]));
-      } else if (std::in_range<int32_t>(keys_[base + c])) {
+        rec.PutText(strings_.Get(KeyAt(base + c)));
+      } else if (std::in_range<int32_t>(KeyAt(base + c))) {
         rec.Put(uint8_t{1});
-        rec.Put(static_cast<int32_t>(keys_[base + c]));
+        rec.Put(static_cast<int32_t>(KeyAt(base + c)));
       } else {
         rec.Put(uint8_t{2});
-        rec.Put(keys_[base + c]);
+        rec.Put(KeyAt(base + c));
       }
     }
     if (destination) {
@@ -356,7 +339,7 @@ void DistinctTable::MergeKeyFrame(const Batch& frame) {
           if (tag != 1) throw EngineError(ErrorCode::IO, "invalid distinct spill string tag");
           const auto text = TakeTextSlice(key, width);
           lane = HashText(text);
-          value = InternKey(text);
+          value = strings_.Intern(text, lane);
         } else if (tag == 1) {
           value = TakeValue<int32_t>(key);
           lane = DistinctNumericLaneHash(value, true);
@@ -383,7 +366,6 @@ void DistinctTable::DropLookup() {
     swiss_.reset();
   }
   temp_.reset();
-  std::pmr::vector<InternCacheSlot>(resource_).swap(intern_cache_);
 }
 
 void DistinctTable::Clear() {
@@ -419,10 +401,11 @@ void AddDistinctValuesTo(const DistinctTable& table, std::span<const DistinctRed
                          size_t begin, size_t count, const Target& target) {
   const size_t width = table.width();
   const Type type = table.tuple_types().back();
-  const int64_t* lanes = table.keys().data() + begin * width + (width - 1);
+  const size_t first = begin * width + (width - 1);
+  const auto lane_at = [&](size_t i) { return table.KeyAt(first + i * width); };
   const bool interned = InternedGroupKey(type);
   const auto value = [&](size_t i) -> Int128 {
-    const int64_t lane = lanes[i * width];
+    const int64_t lane = lane_at(i);
     if (interned) {
       Int128 wide;
       std::memcpy(&wide, table.GetText(lane).data(), sizeof(wide));
@@ -436,7 +419,7 @@ void AddDistinctValuesTo(const DistinctTable& table, std::span<const DistinctRed
     if (type.is_floating()) {
       for (size_t i = 0; i < count; ++i) {
         auto& a = target.accumulator(i, j);
-        a.sum = std::bit_cast<uint64_t>(std::bit_cast<double>(a.sum) + FloatValue(lanes[i * width], type));
+        a.sum = std::bit_cast<uint64_t>(std::bit_cast<double>(a.sum) + FloatValue(lane_at(i), type));
         ++a.count;
       }
     } else if (reduction.op == Op::Avg || reduction.type.id() == TypeId::Decimal128) {
@@ -450,7 +433,7 @@ void AddDistinctValuesTo(const DistinctTable& table, std::span<const DistinctRed
       for (size_t i = 0; i < count; ++i) {
         auto& a = target.accumulator(i, j);
         ++a.count;
-        a.sum += static_cast<uint64_t>(lanes[i * width]);
+        a.sum += static_cast<uint64_t>(lane_at(i));
       }
     }
   }
@@ -471,7 +454,7 @@ void AddDistinctValues(const DistinctTable& table, std::span<const DistinctReduc
   AddDistinctValuesTo(table, reductions, begin, count, Scalar{reductions, accumulators, decimals});
 }
 
-void SummarizeDistinctTable(std::pmr::memory_resource* resource, const DistinctTable& table,
+void SummarizeDistinctTable(std::pmr::memory_resource* resource, DistinctTable& table,
                             GroupDistinctSummary& out, size_t begin, size_t count) {
   const size_t K = table.group_key_count();
   const auto reductions = out.reductions;
@@ -490,7 +473,52 @@ void SummarizeDistinctTable(std::pmr::memory_resource* resource, const DistinctT
   const auto types = table.tuple_types();
   const auto src_keys = table.keys();
   const auto src_valid = table.valid();
+  std::array<uint32_t, SwissTable::kMiniBatchLength> ids;
+  auto reduce = [&](size_t cnt) {
+    for (size_t r = 0; r < cnt; ++r) ++out.counts[ids[r]];
+    if (sums) {
+      out.accumulators.resize(CheckedSize(out.counts.size(), stride));
+      if (wide) out.decimals.resize(out.accumulators.size());
+      AddDistinctValuesTo(table, reductions, begin, cnt, ByGroup{out, ids.data(), stride});
+    }
+  };
 
+  // With a single interned key and a fixed-width operand, every pool ID
+  // names one group. Make room for NULL where it first appears, shifting
+  // only IDs we have yet to assign. No second dictionary or index is needed.
+  if (K == 1 && InternedGroupKey(types[0]) && !InternedGroupKey(types[1])) {
+    if (!begin) {
+      const size_t capacity = table.strings().size() + 1;
+      out.counts.reserve(capacity);
+      out.keys.reserve(capacity);
+      out.valid.reserve(capacity);
+    }
+    for (; begin < total; begin += SwissTable::kMiniBatchLength) {
+      const size_t cnt = std::min<size_t>(SwissTable::kMiniBatchLength, total - begin);
+      size_t groups = out.size();
+      for (size_t r = 0; r < cnt; ++r) {
+        const size_t i = (begin + r) * 2;
+        if (!src_valid[i]) {
+          if (out.null_id == UINT32_MAX) out.null_id = static_cast<uint32_t>(groups);
+          ids[r] = out.null_id;
+        } else {
+          const auto id = static_cast<uint32_t>(src_keys[i]);
+          ids[r] = id + (id >= out.null_id);
+        }
+        groups = std::max(groups, size_t{ids[r]} + 1);
+      }
+      for (size_t i = out.size(); i < groups; ++i) {
+        out.keys.push_back(i == out.null_id ? 0 : i - (i > out.null_id));
+        out.valid.push_back(i != out.null_id);
+      }
+      out.counts.resize(groups);
+      reduce(cnt);
+    }
+    if (total == table.size()) out.strings = table.TakeStrings();
+    return;
+  }
+
+  if (!out.lookup) out.lookup.emplace(resource);
   auto& swiss = *out.lookup;
   swiss_util::TempVectorStack temp(resource, 8 * SwissTable::kMiniBatchLength);
 
@@ -563,8 +591,6 @@ void SummarizeDistinctTable(std::pmr::memory_resource* resource, const DistinctT
   std::array<uint8_t, SwissTable::kMiniBatchLength / 8> matches;
   std::array<uint8_t, SwissTable::kMiniBatchLength> slots;
   std::array<uint16_t, SwissTable::kMiniBatchLength> missing;
-  std::array<uint32_t, SwissTable::kMiniBatchLength> ids;
-
   for (; begin < total; begin += SwissTable::kMiniBatchLength) {
     const size_t cnt = std::min<size_t>(SwissTable::kMiniBatchLength, total - begin);
     kbuf.resize(cnt * K);
@@ -611,12 +637,7 @@ void SummarizeDistinctTable(std::pmr::memory_resource* resource, const DistinctT
       swiss.map_new_keys(static_cast<uint32_t>(num_missing), missing.data(), hbuf.data(),
                          ids.data(), &temp, equal, append, &input);
     }
-    for (size_t r = 0; r < cnt; ++r) ++out.counts[ids[r]];
-    if (sums) {
-      out.accumulators.resize(CheckedSize(out.counts.size(), stride));
-      if (wide) out.decimals.resize(out.accumulators.size());
-      AddDistinctValuesTo(table, reductions, begin, cnt, ByGroup{out, ids.data(), stride});
-    }
+    reduce(cnt);
   }
 }
 }  // namespace
@@ -819,8 +840,6 @@ bool DistinctState::FlushWorkerLocalToPartitions(size_t worker, size_t d, bool a
   const size_t n = at_eof ? std::min(tbl.size(), ws.eof_row + DistinctReducer::kStepRows) : tbl.size();
   const size_t width = tbl.width();
   const size_t stride = op.layout.row_stride;
-  const auto src_keys = tbl.keys();
-  const auto src_valid = tbl.valid();
   ws.row_scratch.resize(stride);
 
   for (size_t r = ws.eof_row; r < n; ++r) {
@@ -832,8 +851,8 @@ bool DistinctState::FlushWorkerLocalToPartitions(size_t worker, size_t d, bool a
     size_t row_text = 0;
     if (op.layout.has_text) {
       for (size_t c = 0; c < width; ++c) {
-        if (src_valid[r * width + c] && op.layout.tuple_types[c].has_byte_offsets())
-          row_text += tbl.GetText(src_keys[r * width + c]).size();
+        if (tbl.ValidAt(r * width + c) && op.layout.tuple_types[c].has_byte_offsets())
+          row_text += tbl.GetText(tbl.KeyAt(r * width + c)).size();
       }
       if (st.count > 0 && (st.text.size() + row_text >= kChunkTextBytes ||
                            st.text.size() > UINT32_MAX - row_text)) {
@@ -846,21 +865,21 @@ bool DistinctState::FlushWorkerLocalToPartitions(size_t worker, size_t d, bool a
     std::memset(dst, 0, stride);
     std::memcpy(dst, &h32, sizeof(uint32_t));
     for (size_t c = 0; c < width; ++c) {
-      const bool present = src_valid[r * width + c] != 0;
+      const bool present = tbl.ValidAt(r * width + c);
       if (c < key_count_ && present) SetValidBit(dst, c);
       if (!present) continue;
       const Type t = op.layout.tuple_types[c];
       const size_t off = op.layout.col_offsets[c];
       if (t.has_byte_offsets()) {
-        const auto sv = tbl.GetText(src_keys[r * width + c]);
+        const auto sv = tbl.GetText(tbl.KeyAt(r * width + c));
         const StrRef ref{static_cast<uint32_t>(st.text.size()), static_cast<uint32_t>(sv.size())};
         st.text.insert(st.text.end(), sv.begin(), sv.end());
         std::memcpy(dst + off, &ref, sizeof(ref));
       } else if (t.id() == TypeId::Decimal128 && t.precision() > 18) {
-        const auto sv = tbl.GetText(src_keys[r * width + c]);
+        const auto sv = tbl.GetText(tbl.KeyAt(r * width + c));
         std::memcpy(dst + off, sv.data(), sizeof(Int128));
       } else {
-        const int64_t val = src_keys[r * width + c];
+        const int64_t val = tbl.KeyAt(r * width + c);
         std::memcpy(dst + off, &val, sizeof(int64_t));
       }
     }
@@ -903,22 +922,17 @@ bool DistinctState::StageFiltered(size_t d, WorkerOperandState& wo, uint64_t has
   return false;
 }
 
-// With one group column and one operand, compare adjacent integer pairs
-// before hashing. The filter still catches repeats across runs and tiles.
-std::optional<size_t> DistinctState::StageIntegerPairs(WorkerOperandState& wo, std::span<const Column> input,
-                                                       uint64_t begin, size_t count) {
-  const auto& op = operands_[0];
-  const auto& key = *plan_.keys[0];
-  const auto& value = *op.layout.expr;
-  if (key.op != Op::Column || value.op != Op::Column ||
-      (key.type != Type::Int32 && key.type != Type::Int64) || value.type != Type::Int64)
-    return std::nullopt;
-  const auto keys = ColumnVector(key.type, input[key.column], begin);
+// Compare adjacent integers before hashing. The filter still catches
+// repeats across runs and tiles.
+std::optional<size_t> DistinctState::StageIntegerRuns(WorkerOperandState& wo, std::span<const Column> input,
+                                                      uint64_t begin, size_t count) {
+  const auto& value = *operands_[0].layout.expr;
+  if (value.op != Op::Column || value.type != Type::Int64) return std::nullopt;
   const auto values = ColumnVector(value.type, input[value.column], begin);
-  if (keys.validity || values.validity) return std::nullopt;
+  if (values.validity) return std::nullopt;
 
   size_t hits = 0;
-  VisitValues(keys, [&](auto key_at) {
+  auto stage = [&]<bool Grouped>(auto key_at) {
     int64_t last_key = 0, last_value = 0;
     for (size_t r = 0; r < count; ++r) {
       const int64_t k = key_at(r);
@@ -929,12 +943,52 @@ std::optional<size_t> DistinctState::StageIntegerPairs(WorkerOperandState& wo, s
       }
       last_key = k;
       last_value = v;
-      const auto kh = DistinctStepHash(0, DistinctNumericLaneHash(k, true));
+      const auto kh = Grouped ? DistinctStepHash(0, DistinctNumericLaneHash(k, true)) : 0;
       const auto hash = MixDistinctHash64(DistinctStepHash(kh, DistinctNumericLaneHash(v, true)));
       hits += StageFiltered(0, wo, hash, k, 1, v);
     }
-  });
+  };
+  if (key_count_) {
+    const auto& key = *plan_.keys[0];
+    if (key.op != Op::Column || (key.type != Type::Int32 && key.type != Type::Int64)) return std::nullopt;
+    const auto keys = ColumnVector(key.type, input[key.column], begin);
+    if (keys.validity) return std::nullopt;
+    VisitValues(keys, [&](auto key_at) { stage.template operator()<true>(key_at); });
+  } else {
+    stage.template operator()<false>([](size_t) { return int64_t{0}; });
+  }
   return hits;
+}
+
+// Both rows have non-null operands. A matching hash only selects a
+// candidate: compare the actual values while the tile still owns the text.
+bool DistinctState::SameTextTuple(const WorkerState& w, LaneKind value_kind, size_t a, size_t b) const {
+  if (value_kind == LaneKind::Text) {
+    if (w.tile_val_strs[a].Resolve(w.tile_val_text_copy) != w.tile_val_strs[b].Resolve(w.tile_val_text_copy))
+      return false;
+  } else if (value_kind == LaneKind::WideDecimal128) {
+    if (w.tile_val128[a] != w.tile_val128[b]) return false;
+  } else if (w.tile_val64[a] != w.tile_val64[b]) {
+    return false;
+  }
+  size_t text = 0, wide = 0;
+  for (size_t c = 0; c < key_count_; ++c) {
+    const size_t i = a * key_count_ + c, j = b * key_count_ + c;
+    if (w.tile_key_valid[i] != w.tile_key_valid[j]) return false;
+    if (key_kinds_[c] == LaneKind::Text) {
+      if (w.tile_key_valid[i] &&
+          w.tile_key_strs[a * key_text_count_ + text].Resolve(w.tile_key_text_copy) !=
+          w.tile_key_strs[b * key_text_count_ + text].Resolve(w.tile_key_text_copy)) return false;
+      ++text;
+    } else if (key_kinds_[c] == LaneKind::WideDecimal128) {
+      if (w.tile_key_valid[i] &&
+          w.tile_wide_keys[a * key_wide_count_ + wide] != w.tile_wide_keys[b * key_wide_count_ + wide]) return false;
+      ++wide;
+    } else if (w.tile_keys[i] != w.tile_keys[j]) {
+      return false;
+    }
+  }
+  return true;
 }
 
 void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
@@ -983,8 +1037,8 @@ void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
     if (selection) tile_sel = selection->subspan(tile_start, n);
     auto row_at = [&](size_t r) -> uint64_t { return tile_sel ? (*tile_sel)[r] : r; };
 
-    if (K == 1 && D == 1 && !selection && w.ops[0].filter_enabled) {
-      if (auto hits = StageIntegerPairs(w.ops[0], input, eval_begin, n)) {
+    if (K <= 1 && D == 1 && !selection && w.ops[0].filter_enabled) {
+      if (auto hits = StageIntegerRuns(w.ops[0], input, eval_begin, n)) {
         filter_rows[0] += n;
         filter_hits[0] += *hits;
         continue;
@@ -1272,6 +1326,24 @@ void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
       }
 
       if (!valid_count) continue;
+
+      // Remember row numbers so repeated text needs no copy or pool
+      // lookup. After partitioning, a hot tuple can otherwise fill one
+      // queue faster than its single consumer drains it.
+      if (op.layout.has_text) {
+        std::array<uint16_t, kTileRows> seen{};
+        for (size_t r = 0; r < n; ++r) {
+          if (!w.tile_val_valid[r]) continue;
+          const auto hash = w.tile_h64[r];
+          auto& slot = seen[hash % seen.size()];
+          if (slot && w.tile_h64[slot - 1] == hash && SameTextTuple(w, vkind, slot - 1, r)) {
+            w.tile_val_valid[r] = 0;
+            --valid_count;
+          } else {
+            slot = static_cast<uint16_t>(r + 1);
+          }
+        }
+      }
 
       if (!op.partitioned.load(std::memory_order_acquire)) {
         // Tier 1: Local per-context SwissTable.

@@ -11,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace quixote::detail {
@@ -48,14 +49,18 @@ class DistinctTable {
   DistinctTable(const DistinctTable&) = delete;
   DistinctTable& operator=(const DistinctTable&) = delete;
 
-  size_t size() const noexcept { return width_ ? keys_.size() / width_ : 0; }
+  size_t size() const noexcept {
+    if (pool_only_) return strings_.size();
+    return width_ ? keys_.size() / width_ : 0;
+  }
   bool empty() const noexcept { return size() == 0; }
   size_t width() const noexcept { return width_; }
   size_t group_key_count() const noexcept { return group_key_count_; }
 
-  int64_t InternKey(std::string_view text);
+  int64_t InternKey(std::string_view text) { return strings_.Intern(text); }
   std::string_view GetText(int64_t id) const noexcept { return strings_.Get(id); }
   const StringPool& strings() const noexcept { return strings_; }
+  StringPool TakeStrings() { return std::move(strings_); }
 
   // Inserts a batch of tuples (width_ keys and width_ validity bytes per row;
   // for the distinct column at index group_key_count_, validity is always 1).
@@ -82,32 +87,26 @@ class DistinctTable {
   // Releases all storage.
   void Clear();
 
+  // Without group keys the pool already enumerates every distinct non-null
+  // string or wide decimal. Its IDs are the implicit rows [0, size()).
+  int64_t KeyAt(size_t i) const noexcept { return pool_only_ ? static_cast<int64_t>(i) : keys_[i]; }
+  bool ValidAt(size_t i) const noexcept { return pool_only_ || valid_[i]; }
   std::span<const int64_t> keys() const noexcept { return keys_; }
   std::span<const uint8_t> valid() const noexcept { return valid_; }
   std::span<const Type> tuple_types() const noexcept { return tuple_types_; }
   uint64_t TupleHash64(size_t row) const noexcept;
 
  private:
-  struct InternCacheSlot {
-    static constexpr size_t kMaxInline = 24;
-    uint64_t hash = 0;
-    int64_t id = 0;
-    uint32_t length = 0;
-    uint8_t occupied = 0;
-    char bytes[kMaxInline]{};
-  };
-
   void EnsureLookup();
 
   std::pmr::memory_resource* resource_;
   std::pmr::vector<Type> tuple_types_;
   size_t group_key_count_ = 0;
   size_t width_ = 0;
-  bool has_interned_ = false;
+  bool pool_only_ = false;
   std::pmr::vector<int64_t> keys_;
   std::pmr::vector<uint8_t> valid_;
   StringPool strings_;
-  std::pmr::vector<InternCacheSlot> intern_cache_;
   std::optional<SwissTable> swiss_;
   std::optional<swiss_util::TempVectorStack> temp_;
 };
@@ -142,11 +141,12 @@ struct GroupDistinctSummary {
   std::pmr::vector<Accumulator> accumulators;
   std::pmr::vector<DecimalSum> decimals;
   StringPool strings;
+  uint32_t null_id = UINT32_MAX;
   std::optional<SwissTable> lookup;
 
   GroupDistinctSummary(std::pmr::memory_resource* r, std::span<const DistinctReduction> reductions, size_t kcount)
       : key_count(kcount), reductions(reductions), keys(r), valid(r), counts(r), accumulators(r), decimals(r),
-        strings(r, r), lookup(std::in_place, r) {}
+        strings(r, r) {}
 
   size_t size() const noexcept { return counts.size(); }
   bool empty() const noexcept { return counts.empty(); }
@@ -387,8 +387,9 @@ class DistinctState {
 
   void TryActivatePartitioned(size_t d);
   bool StageFiltered(size_t d, WorkerOperandState& wo, uint64_t hash, int64_t key, uint8_t valid, int64_t value);
-  std::optional<size_t> StageIntegerPairs(WorkerOperandState& wo, std::span<const Column> input,
-                                          uint64_t begin, size_t count);
+  std::optional<size_t> StageIntegerRuns(WorkerOperandState& wo, std::span<const Column> input,
+                                         uint64_t begin, size_t count);
+  bool SameTextTuple(const WorkerState& w, LaneKind value_kind, size_t a, size_t b) const;
   bool FlushWorkerLocalToPartitions(size_t worker, size_t d, bool at_eof = false);
   void FlushChunkToPartition(size_t d, WorkerOperandState& wo, size_t p, bool allow_drain);
   void DrainPartitionTry(size_t d, size_t p);

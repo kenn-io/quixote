@@ -137,6 +137,51 @@ def test_count_distinct_cancel_with_live_spill(tmp_path):
         assert list(tmp_path.iterdir()) == []
 
 
+def test_distinct_text_runs_with_nulls_and_empty_strings():
+    # Equal strings can belong to different pairs. A null group is distinct
+    # from an empty string, and a null operand contributes to neither set.
+    batch = pa.record_batch({
+        "k": ["skip", "", "", None, None, "", "Ab", "ab", "Ab", "ab", "none"],
+        "x": [99, 0, 0, 0, 2, 3, -1, -1, -1, 5, None],
+    }).slice(1)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        session.register("t", pa.Table.from_batches([batch, batch.slice(2)]))
+        totals = session.sql("SELECT count(*) AS n, count(DISTINCT k) AS texts, count(DISTINCT lower(k)) AS folded, "
+                             "sum(DISTINCT x) AS s, avg(DISTINCT x) AS a FROM t")
+        assert pa.table(totals.collect()).to_pydict() == {
+            "n": [18], "texts": [4], "folded": [3], "s": [9], "a": [1.8],
+        }
+        pairs = session.sql("SELECT k, count(*) AS n, count(DISTINCT x) AS c, sum(DISTINCT x) AS s, avg(DISTINCT x) AS a "
+                            "FROM t GROUP BY k ORDER BY k NULLS LAST")
+        assert pa.table(pairs.collect()).to_pydict() == {
+            "k": ["", "Ab", "ab", "none", None], "n": [4, 4, 4, 2, 4], "c": [2, 1, 2, 0, 2],
+            "s": [3, -1, 4, None, 2], "a": [1.5, -1.0, 2.0, None, 1.0],
+        }
+
+
+def test_distinct_text_and_wide_decimals_share_a_tile():
+    # The wide values have identical low words. The first two tuples
+    # repeat across a null, and two groups have the same folded text.
+    big = Decimal(1 << 64)
+    table = pa.table({
+        "k": ["AA", "aa", None, "AA", "aa", "aa", "AA", None],
+        "d": pa.array([big, 0, big, big, 0, big, None, big], pa.decimal128(30, 0)),
+        "x": ["", "", None, "", "", "x", "x", None],
+    })
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        session.register("t", table)
+        by_text = session.sql("SELECT lower(k) AS g, count(DISTINCT d) AS c, sum(DISTINCT d) AS s, "
+                              "count(DISTINCT x) AS texts FROM t GROUP BY g ORDER BY g NULLS LAST")
+        assert pa.table(by_text.collect()).to_pydict() == {
+            "g": ["aa", None], "c": [2, 1], "s": [big, big], "texts": [2, 0],
+        }
+        by_both = session.sql("SELECT lower(k) AS g, d, count(DISTINCT x) AS c, count(*) AS n "
+                              "FROM t GROUP BY g, d ORDER BY g NULLS LAST, d NULLS LAST")
+        assert pa.table(by_both.collect()).to_pydict() == {
+            "g": ["aa", "aa", "aa", None], "d": [0, big, None, big], "c": [1, 2, 1, 0], "n": [2, 3, 1, 2],
+        }
+
+
 def test_mixed_counts_across_sorted_spill_runs(tmp_path):
     n = 120_003
     source = pa.record_batch({
@@ -151,6 +196,16 @@ def test_mixed_counts_across_sorted_spill_runs(tmp_path):
         result = pa.table(q.collect(memory_limit="6 MiB")).sort_by("k")
         assert result.to_pydict() == {"k": [0, 1, 2], "a": [40001] * 3, "b": [0, 11, 11], "n": [40001] * 3}
         assert runtime.stats()["spilled_bytes"] == 0 < runtime.stats()["total_spilled_bytes"]
+        session.register("t", source)
+        totals = session.sql("SELECT count(DISTINCT a) AS texts, count(DISTINCT b) AS nums, count(*) AS n FROM t")
+        for limit in ["64 MiB", "4 MiB"]:
+            before = runtime.stats()["total_spilled_bytes"]
+            assert pa.table(totals.collect(memory_limit=limit)).to_pydict() == {
+                "texts": [40001], "nums": [11], "n": [n],
+            }
+            if limit == "4 MiB":
+                assert runtime.stats()["total_spilled_bytes"] > before
+            assert runtime.stats()["spilled_bytes"] == runtime.stats()["working_live_bytes"] == 0
         assert list(tmp_path.iterdir()) == []
 
 
@@ -178,6 +233,17 @@ def test_distinct_integer_runs_across_batches_and_groups(tmp_path, key_type, key
         }
         totals = session.sql("SELECT count(DISTINCT k) AS groups, count(DISTINCT x) AS vals FROM t")
         assert pa.table(totals.collect(**options)).to_pydict() == {"groups": [2], "vals": [n + 1]}
+        runs = session.sql("SELECT count(*) AS rows, count(DISTINCT x) AS c, sum(DISTINCT x) AS s, "
+                           "avg(DISTINCT x) AS a FROM t")
+        assert pa.table(runs.collect(**options)).to_pydict() == {
+            "rows": [12 * n + 1], "c": [n + 1], "s": [n * (n + 1) // 2], "a": [n / 2],
+        }
+        text = session.sql("SELECT CAST(k AS VARCHAR) AS g, count(*) AS rows, count(DISTINCT x) AS c, "
+                           "sum(DISTINCT x) AS s, avg(DISTINCT x) AS a FROM t GROUP BY g ORDER BY g NULLS LAST")
+        assert pa.table(text.collect(**options)).to_pydict() == {
+            "g": [str(key), "0", None], "rows": [6 * n - 2, 6 * n, 3], "c": [n + 1, n, 1],
+            "s": [n * (n + 1) // 2, n * (n - 1) // 2, 0], "a": [n / 2, (n - 1) / 2, 0.0],
+        }
         if limit:
             assert runtime.stats()["spilled_bytes"] == 0 < runtime.stats()["total_spilled_bytes"]
             assert not list(tmp_path.iterdir())
