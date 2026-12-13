@@ -276,18 +276,21 @@ std::string_view SplitPart(std::string_view text, std::string_view delimiter, in
     }
     return Substring(text, part, 1);
   }
+  auto find = [&](size_t from = 0) {
+    return delimiter.size() == 1 ? text.find(delimiter.front(), from) : text.find(delimiter, from);
+  };
   if (part < 0) {
     // Count left-to-right: a reverse search would split overlapping delimiters differently.
     ++part;
-    for (size_t pos = 0; (pos = text.find(delimiter, pos)) != text.npos; pos += delimiter.size()) ++part;
+    for (size_t pos = 0; (pos = find(pos)) != text.npos; pos += delimiter.size()) ++part;
     if (++part <= 0) return {};
   }
   while (--part) {
-    const auto pos = text.find(delimiter);
+    const auto pos = find();
     if (pos == text.npos) return {};
     text.remove_prefix(pos + delimiter.size());
   }
-  return text.substr(0, text.find(delimiter));
+  return text.substr(0, find());
 }
 
 static size_t AdvanceCharacters(std::string_view text, size_t pos, uint64_t count) {

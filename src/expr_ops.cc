@@ -158,6 +158,56 @@ void ChangeAsciiCase(std::string_view text, char* dst, bool lower) {
   for (; i < text.size(); ++i) dst[i] = static_cast<char>(change(text[i]));
 }
 
+std::string_view ReplaceText(std::string_view text, std::string_view needle, std::string_view replacement,
+                             bool stable_input, size_t max_bytes, LiteralSearch search, KernelScratch::Slot& out) {
+  auto find = [&](std::string_view input) {
+    if (input.size() < needle.size()) return input.npos;
+    return needle.size() == 1 ? input.find(needle.front()) : search(input, needle);
+  };
+  auto check_size = [&](size_t size, size_t extra) {
+    if (size > max_bytes || extra > max_bytes - size)
+      throw EngineError(ErrorCode::ResourceLimit, "replacement text exceeds the output offset limit");
+  };
+  const auto pos = needle.empty() ? text.npos : find(text);
+  if (pos == text.npos) {
+    check_size(text.size(), 0);
+    // A sibling can reuse a computed child's scratch, but columns and literals stay live.
+    return stable_input ? text : out.built.Copy(text);
+  }
+
+  auto tail = text.substr(pos + needle.size());
+  auto next = find(tail);
+  if (next == text.npos) {
+    // One match gives the exact output size without a temporary string.
+    const size_t kept = text.size() - needle.size();
+    check_size(kept, replacement.size());
+    const size_t size = kept + replacement.size();
+    if (!size) return {};
+    auto* dst = out.built.Allocate(size);
+    if (pos) std::memcpy(dst, text.data(), pos);
+    if (!replacement.empty()) std::memcpy(dst + pos, replacement.data(), replacement.size());
+    if (!tail.empty()) std::memcpy(dst + pos + replacement.size(), tail.data(), tail.size());
+    return {dst, size};
+  }
+
+  auto& value = out.building;
+  value.clear();
+  auto append = [&](std::string_view bytes) {
+    check_size(value.size(), bytes.size());
+    value.append(bytes);
+  };
+  append(text.substr(0, pos));
+  append(replacement);
+  do {
+    append(tail.substr(0, next));
+    append(replacement);
+    tail.remove_prefix(next + needle.size());
+    next = find(tail);
+  } while (next != tail.npos);
+  append(tail);
+  return out.built.Copy(value);
+}
+
 // For four to eight bytes two (possibly overlapping) loads cover the value.
 uint64_t ShortWord(std::string_view text) {
   uint32_t head, tail;
@@ -646,7 +696,8 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
   const auto search = NativeByteSearch();
   const auto count_utf8 = expr.op == Op::Length || expr.op == Op::Strpos ? NativeUtf8Counter() : nullptr;
   const auto literals = expr.op == Op::Like ? LikeLiterals::Parse(expr.text) : LikeLiterals{};
-  const auto literal_search = !literals.first.empty() || expr.op == Op::Strpos ? NativeLiteralSearch() : nullptr;
+  const auto literal_search = !literals.first.empty() || expr.op == Op::Strpos || expr.op == Op::Replace
+                                  ? NativeLiteralSearch() : nullptr;
   // Powers through 10^22 are exactly representable in binary64.
   const double factor = expr.op == Op::Round && expr.type == Type::Float64 &&
                         expr.value > 0 && expr.value <= 22
@@ -1032,27 +1083,10 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           }
           break;
         }
-        case Op::Replace: {
-          auto text = text_at(row);
-          const auto replacement = *ReadString(right, row);
-          auto& value = out.building;
-          value.clear();
-          auto append = [&](std::string_view bytes) {
-            if (bytes.size() > max_bytes - value.size())
-              throw EngineError(ErrorCode::ResourceLimit, "replacement text exceeds the output offset limit");
-            value.append(bytes);
-          };
-          if (!expr.text.empty()) {
-            for (auto pos = text.find(expr.text); pos != text.npos; pos = text.find(expr.text)) {
-              append(text.substr(0, pos));
-              append(replacement);
-              text.remove_prefix(pos + expr.text.size());
-            }
-          }
-          append(text);
-          out.strings[row] = out.built.Copy(value);
+        case Op::Replace:
+          out.strings[row] = ReplaceText(text_at(row), expr.text, *ReadString(right, row),
+                                         !left.strings, max_bytes, literal_search, out);
           break;
-        }
         case Op::SplitPart: out.strings[row] = SplitPart(text_at(row), expr.text, expr.value); break;
         case Op::Substr: out.strings[row] = Substring(text_at(row), expr.value, expr.length); break;
         case Op::Left: {
