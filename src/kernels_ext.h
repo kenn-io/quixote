@@ -93,7 +93,8 @@ inline StringValue ReadString(const Vector& v, uint64_t i) {
                            StringValue(v.string_literal);
 }
 inline bool WideAggregate(const BoundExpr& e) {
-  return e.type.id() == TypeId::Decimal128 || e.op == Op::Avg;
+  // Floating-point averages keep their sum in the accumulator, just like SUM.
+  return e.type.id() == TypeId::Decimal128 || (e.op == Op::Avg && !e.left->type.is_floating());
 }
 inline bool ExtendedAggregate(const BoundExpr& e) {
   return IsVariance(e.op) || e.op == Op::AnyValue || e.op == Op::Avg || e.op == Op::Min || e.op == Op::Max ||
