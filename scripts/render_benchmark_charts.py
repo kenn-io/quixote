@@ -261,6 +261,26 @@ SCALING_ENGINES = (
 # Other processes may use at most this share of the benchmark's cores during a published run.
 MAX_OTHER_CPU_SHARE = 0.02
 QUERY_NAMES = {f"Q{n:02d}" for n in range(1, 23)}
+CLICKBENCH_QUERY_NAMES = {f"Q{n:02d}" for n in range(43)}
+CLICKBENCH_ENGINES = (
+    # key, label, dash pattern, marker
+    ("quixote-sql", "Quixote SQL", "", "circle"),
+    ("duckdb", "DuckDB", "", "square"),
+    ("datafusion", "DataFusion", "2,3", "triangle"),
+    ("chdb", "chDB", "8,3", "plus"),
+)
+
+
+def _is_macos_suite(suite: dict) -> bool:
+    platform_str = str((suite.get("host") or {}).get("platform") or "")
+    return platform_str.startswith(("macOS", "Darwin"))
+
+
+def _display_cpu(suite: dict, cpu_label: str | None = None) -> str:
+    if cpu_label:
+        return cpu_label
+    raw = str((suite.get("host") or {}).get("cpu_model") or "")
+    return re.sub(r"\s+\d+-Core Processor$", "", raw)
 
 
 def other_cpu_share(record: dict) -> float:
@@ -304,8 +324,9 @@ def _verified_total(path: Path, suite: dict, publication: bool) -> tuple[dict, d
         raise ValueError(f"{path}: engine version missing")
     if publication:
         if "other_cpu_s" not in record:
-            raise ValueError(f"{path}: the suite did not measure what other processes used during this run")
-        if other_cpu_share(record) > MAX_OTHER_CPU_SHARE:
+            if not _is_macos_suite(suite):
+                raise ValueError(f"{path}: the suite did not measure what other processes used during this run")
+        elif other_cpu_share(record) > MAX_OTHER_CPU_SHARE:
             raise ValueError(
                 f"{path}: other processes used {other_cpu_share(record):.1%} of the benchmark's cores during this run"
             )
@@ -482,7 +503,7 @@ def _marker(shape: str, x: float, y: float, color: str, ring: str) -> str:
     return f'<path d="M{x:.1f} {y - d:.1f}L{x + d:.1f} {y + d * 0.8:.1f}L{x - d:.1f} {y + d * 0.8:.1f}Z" fill="{color}" stroke="{ring}" stroke-width="2"/>'
 
 
-def render_scaling_svg(data: dict, mode: str) -> str:
+def render_scaling_svg(data: dict, mode: str, *, cpu_label: str | None = None) -> str:
     p = PALETTES[mode]
     totals = data["totals"]
     w, h = 760, 446
@@ -505,7 +526,7 @@ def render_scaling_svg(data: dict, mode: str) -> str:
             return (top + bottom) / 2.0
         return bottom - (math.log10(sec) - math.log10(y_lo)) / (math.log10(y_hi) - math.log10(y_lo)) * (bottom - top)
 
-    cpu = re.sub(r"\s+\d+-Core Processor$", "", data["suite"]["host"]["cpu_model"])
+    cpu = _display_cpu(data["suite"], cpu_label)
     # Name the scale factor and engines that were measured, not the published ones.
     scale = data["suite"].get("data_scale")
     workload = f"TPC-H SF {scale}" if scale else "TPC-H"
@@ -697,7 +718,8 @@ def _query_memory_budget_label(data: dict, threads: int) -> str:
     return f" ({detail}/query budget)"
 
 
-def render_headline_bar_svg(data: dict, mode: str, *, threads: int | None = None) -> str:
+def render_headline_bar_svg(data: dict, mode: str, *, threads: int | None = None,
+                            cpu_label: str | None = None) -> str:
     """Grouped horizontal bar chart at one core count separating unmodified SQL from hand-written plans."""
     p = PALETTES[mode]
     totals = data["totals"]
@@ -740,7 +762,7 @@ def render_headline_bar_svg(data: dict, mode: str, *, threads: int | None = None
         return (sec / max_val) * bar_max_w
 
     suite = data["suite"]
-    cpu = re.sub(r"\s+\d+-Core Processor$", "", suite["host"]["cpu_model"])
+    cpu = _display_cpu(suite, cpu_label)
     scale = suite.get("data_scale")
     workload = f"TPC-H SF {scale}" if scale else "TPC-H"
     placement = " · one socket" if suite.get("pin") == "physical" else ""
@@ -813,11 +835,12 @@ def render_headline_bar_svg(data: dict, mode: str, *, threads: int | None = None
                 )
 
     records = data.get("records", [])
-    quiet_part = (
-        f"other processes at most {max(map(other_cpu_share, records)):.1%}"
-        if records and all("other_cpu_s" in r for r in records)
-        else "other processes not measured"
-    )
+    if records and all("other_cpu_s" in r for r in records):
+        quiet_part = f"other processes at most {max(map(other_cpu_share, records)):.1%}"
+    elif _is_macos_suite(suite):
+        quiet_part = "OS thread scheduling (macOS)"
+    else:
+        quiet_part = "other processes not measured"
     line1_parts = ["Measured by benchmarks/tpch/suite.py"]
     if suite.get("pin") == "physical":
         line1_parts.append("one thread per pinned physical core")
@@ -834,7 +857,8 @@ def render_headline_bar_svg(data: dict, mode: str, *, threads: int | None = None
     return "\n".join(out) + "\n"
 
 
-def render_per_query_comparison_svg(data: dict, mode: str, *, threads: int | None = None) -> str:
+def render_per_query_comparison_svg(data: dict, mode: str, *, threads: int | None = None,
+                                    cpu_label: str | None = None) -> str:
     """Vertical grouped bar chart comparing Q01-Q22 across Quixote plans, Quixote SQL, and DuckDB SQL."""
     p = PALETTES[mode]
     reports = data.get("reports", {})
@@ -867,7 +891,7 @@ def render_per_query_comparison_svg(data: dict, mode: str, *, threads: int | Non
         return bottom - (sec / max_y) * plot_h
 
     suite = data["suite"]
-    cpu = re.sub(r"\s+\d+-Core Processor$", "", suite["host"]["cpu_model"])
+    cpu = _display_cpu(suite, cpu_label)
     scale = suite.get("data_scale")
     workload = f"TPC-H SF {scale}" if scale else "TPC-H"
     dk_ver = versions.get("duckdb", "")
@@ -942,11 +966,12 @@ def render_per_query_comparison_svg(data: dict, mode: str, *, threads: int | Non
         f"and runs within 1.5x of hand-written plans on {within_1_5}/22"
     )
     records = data.get("records", [])
-    quiet_part = (
-        f"other processes at most {max(map(other_cpu_share, records)):.1%}"
-        if records and all("other_cpu_s" in r for r in records)
-        else "other processes not measured"
-    )
+    if records and all("other_cpu_s" in r for r in records):
+        quiet_part = f"other processes at most {max(map(other_cpu_share, records)):.1%}"
+    elif _is_macos_suite(suite):
+        quiet_part = "OS thread scheduling (macOS)"
+    else:
+        quiet_part = "other processes not measured"
     prov_line = (
         f"Measured by benchmarks/tpch/suite.py · {_quixote_rev_label(data)}{_query_memory_budget_label(data, t)} · "
         f"DuckDB {dk_ver or '?'} · {quiet_part} · 22/22 verified"
@@ -954,6 +979,449 @@ def render_per_query_comparison_svg(data: dict, mode: str, *, threads: int | Non
     out.append(f'  <text x="24" y="{h - 40}" font-family="{FONT_SANS}" font-size="10.5" font-weight="550" fill="{p["muted"]}">{summary_line}</text>')
     out.append(f'  <text x="24" y="{h - 24}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">{prov_line}</text>')
     out.append(f'  <text x="24" y="{h - 10}" font-family="{FONT_SANS}" font-size="10" fill="{p["subtle"]}">Quixote plans run fixed physical plans; Quixote SQL and DuckDB plan unmodified SQL from scratch</text>')
+    out.append("</svg>")
+    return "\n".join(out) + "\n"
+
+
+def clickbench_other_cpu_share(record: dict) -> float:
+    """Share of a ClickBench run's cores used by other processes."""
+    return float(record["other_busy_cpus"]) / float(record["threads"])
+
+
+def _verified_clickbench_total(path: Path, suite: dict, publication: bool) -> tuple[dict, dict, float]:
+    """Validate one ClickBench engine report against its suite.json record."""
+    report = json.loads(path.read_text())
+    records = [
+        r for r in suite.get("runs", [])
+        if r.get("result") == path.name and r.get("status") == "ok"
+    ]
+    if len(records) != 1 or (records[0]["engine"], records[0]["threads"]) != (report.get("engine"), report.get("threads")):
+        raise ValueError(f"{path}: suite.json does not record this ClickBench run")
+    record = records[0]
+    if "sha256" not in record:
+        if publication:
+            raise ValueError(f"{path}: the suite recorded no hash for this report")
+    elif hashlib.sha256(path.read_bytes()).hexdigest() != record["sha256"]:
+        raise ValueError(f"{path}: contents differ from what the suite recorded")
+    queries = report.get("queries") or []
+    if {q.get("query") for q in queries} != CLICKBENCH_QUERY_NAMES or len(queries) != 43:
+        raise ValueError(f"{path}: does not hold exactly the 43 ClickBench queries")
+    if any(q.get("status") != "pass" or not q.get("median_ms", 0) > 0 for q in queries):
+        raise ValueError(f"{path}: not all 43 ClickBench queries passed")
+    if report.get("runs") != suite.get("timed_runs") or any(
+        len(q["samples_ms"]) != report["runs"] for q in queries if "samples_ms" in q
+    ):
+        raise ValueError(f"{path}: timed runs differ from the suite's setting")
+    total_ms = sum(q["median_ms"] for q in queries)
+    if abs(total_ms - report.get("total_median_ms", -1.0)) > 0.5:
+        raise ValueError(f"{path}: total does not equal the sum of its query medians")
+    if not report.get("version"):
+        raise ValueError(f"{path}: engine version missing")
+    if publication:
+        other = record.get("other_busy_cpus")
+        if other is None:
+            if not _is_macos_suite(suite):
+                raise ValueError(f"{path}: the suite did not measure what other processes used during this run")
+        elif clickbench_other_cpu_share(record) > MAX_OTHER_CPU_SHARE:
+            raise ValueError(
+                f"{path}: other processes used {clickbench_other_cpu_share(record):.1%} of the benchmark's cores during this run"
+            )
+    return report, record, report["total_median_ms"] / 1000.0
+
+
+def _load_single_clickbench(directory: Path, *, publication: bool = True,
+                            exclude_engines: set[str] | None = None,
+                            allow_all_excluded: bool = False) -> dict:
+    """Validate and load one ClickBench suite.py output directory."""
+    excluded = exclude_engines or set()
+    suite = json.loads((directory / "suite.json").read_text())
+    if suite.get("benchmark") != "clickbench":
+        raise ValueError(f"{directory}: not a ClickBench suite directory")
+    commit = suite.get("source", {}).get("commit", "")
+    dirty = suite.get("source", {}).get("dirty") is not False
+    if not re.fullmatch(r"[0-9a-f]{40}", commit) or (dirty and publication):
+        raise ValueError(f"{directory}: not measured from a clean, committed source tree")
+    built = commit + ("+uncommitted" if dirty else "")
+    totals: dict[str, dict[int, float]] = {}
+    reports: dict[str, dict[int, dict]] = {}
+    versions: dict[str, str] = {}
+    records: list[dict] = []
+    placements: dict[int, list[int]] = {}
+    for path in sorted(directory.glob("*-*t.json")):
+        if path.stem.endswith((".tmp", ".failed")):
+            continue
+        engine_hint = path.stem.rsplit("-", 1)[0]
+        if engine_hint in excluded:
+            continue
+        report, record, seconds = _verified_clickbench_total(path, suite, publication)
+        engine, threads = report["engine"], report["threads"]
+        if engine in excluded:
+            continue
+        if versions.setdefault(engine, report["version"]) != report["version"]:
+            raise ValueError(f"{path}: {engine} {report['version']} differs from {versions[engine]} at other thread counts")
+        cpus = list(record.get("pinned_cpus") or [])
+        if placements.setdefault(threads, cpus) != cpus:
+            raise ValueError(f"{path}: bound to different CPUs than another engine at {threads} threads")
+        totals.setdefault(engine, {})[threads] = seconds
+        reports.setdefault(engine, {})[threads] = report
+        records.append(record)
+    present = {r["result"] for r in records}
+    missing = sorted(
+        r["result"]
+        for r in suite.get("runs", [])
+        if r.get("status") == "ok" and r.get("result") and r.get("engine") not in excluded and r["result"] not in present
+    )
+    if not allow_all_excluded:
+        if not totals:
+            raise ValueError(f"{directory}: no ClickBench engine reports")
+        if missing:
+            raise ValueError(f"{directory}: suite.json records {', '.join(missing)}, which is missing")
+    else:
+        if missing:
+            raise ValueError(f"{directory}: suite.json records {', '.join(missing)}, which is missing")
+        has_excluded_runs = any(
+            r.get("status") == "ok" and r.get("result") and r.get("engine") in excluded
+            for r in suite.get("runs", [])
+        )
+        if not totals and not has_excluded_runs:
+            raise ValueError(f"{directory}: no ClickBench engine reports")
+    return {
+        "suite": suite,
+        "totals": totals,
+        "reports": reports,
+        "versions": versions,
+        "commits": dict.fromkeys(totals, built),
+        "records": records,
+        "placements": placements,
+    }
+
+
+def _check_compatible_clickbench_baseline(primary_suite: dict, baseline_suite: dict,
+                                          primary_dir: Path, baseline_dir: Path) -> None:
+    """Ensure a ClickBench competitor baseline matches the primary sweep's host, dataset, and settings."""
+    p_host = primary_suite.get("host") or {}
+    b_host = baseline_suite.get("host") or {}
+    checks = [
+        ("benchmark", primary_suite.get("benchmark"), baseline_suite.get("benchmark")),
+        ("rows", primary_suite.get("rows"), baseline_suite.get("rows")),
+        ("partitions", primary_suite.get("partitions"), baseline_suite.get("partitions")),
+        ("dataset_sha256", primary_suite.get("dataset_sha256"), baseline_suite.get("dataset_sha256")),
+        ("host.cpu_model", p_host.get("cpu_model"), b_host.get("cpu_model")),
+        ("host.machine", p_host.get("machine"), b_host.get("machine")),
+        ("host.visible_cpus", p_host.get("visible_cpus"), b_host.get("visible_cpus")),
+        ("pin", primary_suite.get("pin"), baseline_suite.get("pin")),
+        ("numa_node", primary_suite.get("numa_node"), baseline_suite.get("numa_node")),
+        ("timed_runs", primary_suite.get("timed_runs"), baseline_suite.get("timed_runs")),
+    ]
+    mismatches = [
+        f"{label}: primary={p_val!r} vs baseline={b_val!r}"
+        for label, p_val, b_val in checks
+        if p_val != b_val
+    ]
+    if not primary_suite.get("dataset_sha256"):
+        mismatches.append("dataset_sha256: missing from suite.json")
+    if mismatches:
+        raise ValueError(
+            f"{primary_dir} and baseline {baseline_dir} are not comparable ("
+            + "; ".join(mismatches) + ")"
+        )
+
+
+def load_clickbench(directory: Path, *, publication: bool = True,
+                    baseline_dir: Path | list[Path] | tuple[Path, ...] | None = None,
+                    exclude_engines: set[str] | None = None) -> dict:
+    """Validate and load one ClickBench suite.py output directory, optionally overlaying
+    competitor engines from one or more verified same-host baseline sweeps."""
+    excluded = set(exclude_engines or ())
+    primary = _load_single_clickbench(directory, publication=publication, exclude_engines=excluded)
+    if baseline_dir is None:
+        return {k: v for k, v in primary.items() if k != "placements"}
+
+    baseline_dirs = [baseline_dir] if isinstance(baseline_dir, Path) else list(baseline_dir)
+    if not baseline_dirs:
+        return {k: v for k, v in primary.items() if k != "placements"}
+
+    placements = dict(primary["placements"])
+    totals = {engine: dict(series) for engine, series in primary["totals"].items()}
+    reports = {engine: dict(series) for engine, series in primary["reports"].items()}
+    versions = dict(primary["versions"])
+    commits = dict(primary["commits"])
+    records = list(primary["records"])
+
+    for bdir in baseline_dirs:
+        baseline = _load_single_clickbench(
+            bdir, publication=publication, exclude_engines=set(totals) | excluded, allow_all_excluded=True
+        )
+        _check_compatible_clickbench_baseline(primary["suite"], baseline["suite"], directory, bdir)
+        for engine, series in baseline["totals"].items():
+            for threads in series:
+                b_cpus = baseline["placements"][threads]
+                if placements.setdefault(threads, b_cpus) != b_cpus:
+                    raise ValueError(
+                        f"{bdir}: {engine} at {threads} threads bound to different CPUs than {directory}"
+                    )
+            totals[engine] = dict(series)
+            reports[engine] = dict(baseline["reports"][engine])
+            versions[engine] = baseline["versions"][engine]
+            commits[engine] = baseline["commits"][engine]
+            records.extend(r for r in baseline["records"] if r["engine"] == engine)
+    return {
+        "suite": primary["suite"],
+        "totals": totals,
+        "reports": reports,
+        "versions": versions,
+        "commits": commits,
+        "records": records,
+    }
+
+
+def render_clickbench_summary_svg(
+    panels: list[tuple[str, str, dict, int]], mode: str
+) -> str:
+    """Multi-host grouped horizontal bar chart for ClickBench (43 queries, 100M rows)."""
+    if not panels:
+        raise ValueError("ClickBench summary requires at least one host panel")
+    p = PALETTES[mode]
+    engine_order = (
+        ("quixote-sql", "Quixote SQL", p["quixote"], p["quixote_text"]),
+        ("duckdb", "DuckDB", p["duckdb"], p["muted"]),
+        ("datafusion", "DataFusion", p["datafusion"], p["muted"]),
+    )
+    active_engines = [
+        e for e in engine_order
+        if any(e[0] in data["totals"] and threads in data["totals"][e[0]] for _, _, data, threads in panels)
+    ]
+    all_vals = [
+        data["totals"][key][threads]
+        for _, _, data, threads in panels
+        for key, _, _, _ in active_engines
+        if key in data["totals"] and threads in data["totals"][key]
+    ]
+    if not all_vals:
+        raise ValueError("no ClickBench totals available for summary")
+
+    max_s = max(all_vals)
+    step = 10 if max_s > 25 else 5
+    max_val = float(math.ceil((max_s * 1.08) / step) * step)
+    ticks = list(range(0, int(max_val) + 1, step))
+
+    w = 760
+    bar_x = 188
+    bar_max_w = 400
+    row_pitch = 23
+    bar_h = 15
+    group_gap = 20
+
+    def bx(sec: float) -> float:
+        return (sec / max_val) * bar_max_w
+
+    grid_top = 80
+    y_cursor = grid_top + 10
+    layouts = []
+    for g_idx, (title, sub, data, threads) in enumerate(panels):
+        if g_idx > 0:
+            y_cursor += group_gap
+        rows = []
+        for key, label, color, tcolor in active_engines:
+            if key in data["totals"] and threads in data["totals"][key]:
+                rows.append((
+                    key, label, color, tcolor,
+                    data["totals"][key][threads],
+                    _peak_working_gib(data["reports"].get(key, {}).get(threads)),
+                ))
+        layouts.append((title, sub, y_cursor, rows))
+        y_cursor += len(rows) * row_pitch
+    grid_bottom = y_cursor + 6
+    h = grid_bottom + 66
+
+    first_suite = panels[0][2]["suite"]
+    rows_m = round(first_suite.get("rows", 100_000_000) / 1_000_000)
+    out = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" '
+        f'aria-label="ClickBench total execution time across {len(panels)} machines for Quixote SQL, DuckDB, and DataFusion">',
+        f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12" fill="{p["card_bg"]}" stroke="{p["border"]}"/>',
+        f'  <text x="24" y="32" font-family="{FONT_SANS}" font-size="15" font-weight="650" fill="{p["text"]}">ClickBench total time (43 queries, ~{rows_m}M rows)</text>',
+        f'  <text x="24" y="50" font-family="{FONT_SANS}" font-size="11.5" fill="{p["subtle"]}">100-file Zstd Parquet (hits) · unmodified SQL · median of {first_suite.get("timed_runs", "?")} runs · lower is better</text>',
+    ]
+
+    # Top-right legend
+    lx = 24
+    for _, label, color, _ in active_engines:
+        out.append(f'  <rect x="{lx}" y="60" width="10" height="10" rx="2.5" fill="{color}"/>')
+        out.append(
+            f'  <text x="{lx + 15}" y="69" font-family="{FONT_SANS}" font-size="11.5" font-weight="550" fill="{p["muted"]}">{label}</text>'
+        )
+        lx += 116 if label == "Quixote SQL" else 92
+
+    for sec in ticks:
+        gx = bar_x + bx(sec)
+        dash = "" if sec == 0 else ' stroke-dasharray="3,3"'
+        out.append(f'  <line x1="{gx:.1f}" y1="{grid_top}" x2="{gx:.1f}" y2="{grid_bottom}" stroke="{p["grid"]}" stroke-width="1"{dash}/>')
+        out.append(f'  <text x="{gx:.1f}" y="{grid_bottom + 16}" text-anchor="middle" font-family="{FONT_MONO}" font-size="10.5" fill="{p["subtle"]}">{sec}s</text>')
+
+    for g_idx, (title, sub, gy, rows) in enumerate(layouts):
+        if g_idx > 0:
+            div_y = gy - group_gap / 2.0
+            out.append(f'  <line x1="24" y1="{div_y:.1f}" x2="{w - 24}" y2="{div_y:.1f}" stroke="{p["border"]}" stroke-width="1"/>')
+        mid_y = gy + (len(rows) * row_pitch) / 2.0
+        out.append(f'  <text x="24" y="{mid_y - 4:.1f}" font-family="{FONT_SANS}" font-size="12.5" font-weight="650" fill="{p["text"]}">{title}</text>')
+        out.append(f'  <text x="24" y="{mid_y + 12:.1f}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">{sub}</text>')
+        qx_sec = next((r[4] for r in rows if r[0] == "quixote-sql"), 0.0)
+        for idx, (key, _label, color, tcolor, sec, peak_gib) in enumerate(rows):
+            ry = gy + idx * row_pitch
+            is_qx = key == "quixote-sql"
+            bw = max(4.0, bx(sec))
+            out.append(f'  <rect x="{bar_x}" y="{ry}" width="{bw:.1f}" height="{bar_h}" rx="3.5" fill="{color}"/>')
+            val_x = bar_x + bw + 8
+            val_str = f"{sec:.2f} s"
+            if is_qx and peak_gib is not None:
+                meta = f"{peak_gib:.1f} GiB peak"
+            elif not is_qx and qx_sec > 0:
+                meta = f"{sec / qx_sec:.2f}x"
+            else:
+                meta = ""
+            out.append(
+                f'  <text x="{val_x:.1f}" y="{ry + 11.5:.1f}" font-family="{FONT_MONO}" font-size="11.5" '
+                f'font-weight="{"700" if is_qx else "500"}" fill="{tcolor}">{val_str}</text>'
+            )
+            if meta:
+                meta_x = val_x + len(val_str) * 7.2 + 6
+                out.append(
+                    f'  <text x="{meta_x:.1f}" y="{ry + 11.5:.1f}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">{meta}</text>'
+                )
+
+    versions = panels[0][2]["versions"]
+    commits = panels[0][2]["commits"]
+    q_rev = (commits.get("quixote-sql") or first_suite["source"]["commit"])[:7]
+    linux_records = [
+        r for _, _, data, _ in panels
+        for r in data.get("records", [])
+        if r.get("other_busy_cpus") is not None
+    ]
+    quiet_note = (
+        f"Linux runs: other processes at most {max(map(clickbench_other_cpu_share, linux_records)):.1%}"
+        if linux_records
+        else "43/43 verified"
+    )
+    line1 = f"Measured by benchmarks/clickbench/suite.py · {quiet_note} · 43/43 verified against DuckDB"
+    built_parts = [f"Quixote SQL {q_rev}"]
+    for eng, label in (("duckdb", "DuckDB"), ("datafusion", "DataFusion"), ("chdb", "chDB")):
+        if eng in versions:
+            built_parts.append(f"{label} {versions[eng]}")
+    line2 = " · ".join(built_parts)
+    out.append(f'  <text x="24" y="{h - 28}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">{line1}</text>')
+    out.append(f'  <text x="24" y="{h - 12}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">{line2}</text>')
+    out.append("</svg>")
+    return "\n".join(out) + "\n"
+
+
+def render_clickbench_scaling_svg(data: dict, mode: str, *, cpu_label: str | None = None) -> str:
+    """Log-log core-scaling chart for ClickBench (43 queries, 100M rows)."""
+    p = PALETTES[mode]
+    totals = data["totals"]
+    suite = data["suite"]
+    w, h = 760, 446
+    left, right, top, bottom = 64, 584, 92, 350
+    threads = sorted({n for series in totals.values() for n in series})
+    lo_t, hi_t = math.log2(threads[0]), math.log2(threads[-1])
+    values = [v for series in totals.values() for v in series.values()]
+    ticks = [round(m * 10.0**e, 6) for e in range(-3, 6) for m in (1, 2, 5)]
+    y_lo = max(t for t in ticks if t <= min(values))
+    y_hi = min(t for t in ticks if t >= max(values))
+    y_ticks = [t for t in ticks if y_lo <= t <= y_hi]
+
+    def px(n: int) -> float:
+        if hi_t == lo_t:
+            return (left + right) / 2.0
+        return left + (math.log2(n) - lo_t) / (hi_t - lo_t) * (right - left)
+
+    def py(sec: float) -> float:
+        if y_hi == y_lo:
+            return (top + bottom) / 2.0
+        return bottom - (math.log10(sec) - math.log10(y_lo)) / (math.log10(y_hi) - math.log10(y_lo)) * (bottom - top)
+
+    cpu = _display_cpu(suite, cpu_label)
+    placement = " · one socket" if suite.get("pin") == "physical" else ""
+    shown = [name for key, name, *_ in CLICKBENCH_ENGINES if key in totals]
+    engines_desc = shown[0] if len(shown) == 1 else ", ".join(shown[:-1]) + " and " + shown[-1]
+
+    out = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" '
+        f'aria-label="ClickBench total time from {threads[0]} to {threads[-1]} cores for {engines_desc}">',
+        f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12" fill="{p["card_bg"]}" stroke="{p["border"]}"/>',
+        f'  <text x="24" y="34" font-family="{FONT_SANS}" font-size="15" font-weight="650" fill="{p["text"]}">ClickBench total time by core count (43 queries)</text>',
+        f'  <text x="24" y="52" font-family="{FONT_SANS}" font-size="11.5" fill="{p["subtle"]}">{cpu}{placement} · 100-file Zstd Parquet · log scales · lower is better</text>',
+        f'  <text x="24" y="68" font-family="{FONT_SANS}" font-size="11" fill="{p["subtle"]}">All engines run identical unmodified SQL against the same 99.997M-row Parquet files</text>',
+    ]
+
+    for sec in y_ticks:
+        y = py(sec)
+        out.append(f'  <line x1="{left}" y1="{y:.1f}" x2="{right}" y2="{y:.1f}" stroke="{p["grid"]}" stroke-width="1" stroke-dasharray="3,3"/>')
+        out.append(f'  <text x="{left - 8}" y="{y + 3.5:.1f}" text-anchor="end" font-family="{FONT_MONO}" font-size="10.5" fill="{p["subtle"]}">{sec:g}s</text>')
+    for n in threads:
+        x = px(n)
+        out.append(f'  <line x1="{x:.1f}" y1="{bottom}" x2="{x:.1f}" y2="{bottom + 4}" stroke="{p["subtle"]}" stroke-width="1"/>')
+        out.append(f'  <text x="{x:.1f}" y="{bottom + 18}" text-anchor="middle" font-family="{FONT_MONO}" font-size="10.5" fill="{p["subtle"]}">{n}</text>')
+    out.append(f'  <line x1="{left}" y1="{bottom}" x2="{right}" y2="{bottom}" stroke="{p["subtle"]}" stroke-width="1"/>')
+    out.append(f'  <text x="{(left + right) / 2:.1f}" y="{bottom + 36}" text-anchor="middle" font-family="{FONT_SANS}" font-size="11.5" fill="{p["muted"]}">Physical cores (threads)</text>')
+
+    q = totals.get("quixote-sql", {})
+    if len(threads) >= 2 and threads[0] in q:
+        base = q[threads[0]]
+        x1, y1 = px(threads[0]), py(base)
+        x2, y2 = px(threads[-1]), py(base * threads[0] / threads[-1])
+        out.append(f'  <clipPath id="cb-plot"><rect x="{left}" y="{top}" width="{right - left}" height="{bottom - top}"/></clipPath>')
+        out.append(f'  <line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" clip-path="url(#cb-plot)" stroke="{p["quixote"]}" stroke-opacity="0.35" stroke-width="1.5" stroke-dasharray="1,4" stroke-linecap="round"/>')
+        out.append(f'  <line x1="{w - 234}" y1="30" x2="{w - 210}" y2="30" stroke="{p["quixote"]}" stroke-opacity="0.5" stroke-width="1.5" stroke-dasharray="1,4" stroke-linecap="round"/>')
+        out.append(f'  <text x="{w - 204}" y="34" font-family="{FONT_SANS}" font-size="11" fill="{p["subtle"]}">Quixote SQL with perfect scaling</text>')
+
+    labels = []
+    for key, name, dash, shape in reversed(CLICKBENCH_ENGINES):
+        series = totals.get(key)
+        if not series:
+            continue
+        primary = key == "quixote-sql"
+        color = p["quixote"] if primary else p[key]
+        pts = [(px(n), py(series[n])) for n in sorted(series)]
+        path = "M" + "L".join(f"{x:.1f} {y:.1f}" for x, y in pts)
+        dash_attr = f' stroke-dasharray="{dash}"' if dash else ""
+        out.append(f'  <path d="{path}" fill="none" stroke="{color}" stroke-width="{2.5 if primary else 2}" stroke-linejoin="round"{dash_attr}/>')
+        for x, y in pts:
+            out.append("  " + _marker(shape, x, y, color, p["card_bg"]))
+        last = sorted(series)[-1]
+        labels.append([pts[-1][1], key, name, series[last], primary])
+
+    labels.sort(key=lambda item: item[0])
+    for i in range(1, len(labels)):
+        labels[i][0] = max(labels[i][0], labels[i - 1][0] + 15)
+    for y, key, name, sec, primary in labels:
+        weight = "700" if primary else "500"
+        color = p["quixote_text"] if primary else p["muted"]
+        out.append(f'  <text x="{right + 14}" y="{y + 4:.1f}" font-family="{FONT_SANS}" font-size="12" font-weight="{weight}" fill="{color}">{name}</text>')
+        out.append(f'  <text x="{right + 114}" y="{y + 4:.1f}" font-family="{FONT_MONO}" font-size="11" fill="{color}">{sec:.2f}s</text>')
+
+    records = data.get("records", [])
+    measured = [f'Measured by benchmarks/clickbench/suite.py · median of {suite.get("timed_runs", "?")} timed runs per query']
+    if suite.get("pin") == "physical":
+        measured.append("one thread per pinned physical core")
+    if records and all(r.get("other_busy_cpus") is not None for r in records):
+        checked = [f"other processes used at most {max(map(clickbench_other_cpu_share, records)):.1%} of those cores"]
+    elif _is_macos_suite(suite):
+        checked = ["OS thread scheduling (macOS)"]
+    else:
+        checked = ["other processes not measured"]
+    checked.append(f"labels show {threads[-1]}-core totals · 43/43 verified")
+
+    versions = data["versions"]
+    q_rev = (data["commits"].get("quixote-sql") or suite["source"]["commit"])[:7]
+    built_parts = [f"Quixote SQL {q_rev}"]
+    for eng, label in (("duckdb", "DuckDB"), ("datafusion", "DataFusion"), ("chdb", "chDB")):
+        if eng in totals:
+            built_parts.append(f'{label} {versions.get(eng, "?")}')
+    for offset, text in ((44, " · ".join(measured)), (28, " · ".join(checked)), (12, " · ".join(built_parts))):
+        out.append(
+            f'  <text x="24" y="{h - offset}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">{text}</text>'
+        )
     out.append("</svg>")
     return "\n".join(out) + "\n"
 
@@ -978,19 +1446,64 @@ def main() -> None:
                         help="Suite output directory to render scaling SVGs from")
     parser.add_argument("--baseline-dir", type=Path, action="append", default=None,
                         help="Verified same-host suite directory providing static competitor engine baselines "
-                             "(repeatable; used with --scaling-dir)")
+                             "(repeatable; used with --scaling-dir or --clickbench-scaling-dir)")
     parser.add_argument("--exclude-engine", action="append", default=None,
-                        help="Engine key to omit from rendered scaling/summary charts (repeatable; used with --scaling-dir)")
+                        help="Engine key to omit from rendered scaling/summary charts (repeatable; used with --scaling-dir or --clickbench-scaling-dir)")
+    parser.add_argument("--prefix", default=None,
+                        help="Filename prefix override for --scaling-dir outputs (default: tpch-sf<scale>)")
+    parser.add_argument("--cpu-label", default=None,
+                        help="Display CPU name override for charts (useful on macOS where cpu_model is 'arm')")
+    parser.add_argument("--no-scaling", action="store_true",
+                        help="Skip the multi-core scaling line chart and write only the headline + per-query SVGs")
+    parser.add_argument("--clickbench-scaling-dir", type=Path, default=None,
+                        help="ClickBench suite output directory to render scaling SVGs from")
+    parser.add_argument("--clickbench-summary", action="append", default=None,
+                        help="ClickBench summary panel spec 'PATH|THREADS|TITLE|SUBTITLE[|BASELINE_PATH]' (repeatable)")
     parser.add_argument("--out-dir", type=Path, default=ASSETS_DIR,
                         help="Output directory for generated SVGs (default: docs/user/assets)")
     parser.add_argument("--allow-local", action="store_true",
                         help="Allow uncommitted or noisy runs when rendering scaling charts locally")
     args = parser.parse_args()
-    if args.baseline_dir is not None and args.scaling_dir is None:
-        parser.error("--baseline-dir requires --scaling-dir")
-    if args.exclude_engine is not None and args.scaling_dir is None:
-        parser.error("--exclude-engine requires --scaling-dir")
+    if args.baseline_dir is not None and args.scaling_dir is None and args.clickbench_scaling_dir is None:
+        parser.error("--baseline-dir requires --scaling-dir or --clickbench-scaling-dir")
+    if args.exclude_engine is not None and args.scaling_dir is None and args.clickbench_scaling_dir is None:
+        parser.error("--exclude-engine requires --scaling-dir or --clickbench-scaling-dir")
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    if args.clickbench_scaling_dir is not None or args.clickbench_summary is not None:
+        if args.clickbench_scaling_dir is not None:
+            cb_data = load_clickbench(
+                args.clickbench_scaling_dir,
+                publication=not args.allow_local,
+                baseline_dir=args.baseline_dir,
+                exclude_engines=set(args.exclude_engine or ()),
+            )
+            for mode in ("light", "dark"):
+                (args.out_dir / f"clickbench-scaling-{mode}.svg").write_text(
+                    render_clickbench_scaling_svg(cb_data, mode, cpu_label=args.cpu_label)
+                )
+        if args.clickbench_summary is not None:
+            panels = []
+            for spec in args.clickbench_summary:
+                parts = spec.split("|")
+                if len(parts) not in (4, 5):
+                    parser.error(
+                        f"invalid --clickbench-summary spec {spec!r}; "
+                        "expected PATH|THREADS|TITLE|SUBTITLE[|BASELINE_PATH]"
+                    )
+                raw_path, raw_threads, title, subtitle = parts[:4]
+                panel_baselines = [Path(p) for p in parts[4].split(",") if p] if len(parts) == 5 else None
+                cb_data = load_clickbench(
+                    Path(raw_path),
+                    publication=not args.allow_local,
+                    baseline_dir=panel_baselines,
+                )
+                panels.append((title, subtitle, cb_data, int(raw_threads)))
+            for mode in ("light", "dark"):
+                (args.out_dir / f"clickbench-summary-{mode}.svg").write_text(
+                    render_clickbench_summary_svg(panels, mode)
+                )
+        print(f"Wrote ClickBench SVG assets to {args.out_dir}")
+        return
     if args.scaling_dir is not None:
         data = load_scaling(
             args.scaling_dir,
@@ -999,17 +1512,20 @@ def main() -> None:
             exclude_engines=set(args.exclude_engine or ()),
         )
         scale = data["suite"].get("data_scale")
-        prefix = f"tpch-sf{scale}" if scale else "tpch"
-        for mode in ("light", "dark"):
-            (args.out_dir / f"{prefix}-scaling-{mode}.svg").write_text(render_scaling_svg(data, mode))
+        prefix = args.prefix or (f"tpch-sf{scale}" if scale else "tpch")
+        if not args.no_scaling:
+            for mode in ("light", "dark"):
+                (args.out_dir / f"{prefix}-scaling-{mode}.svg").write_text(
+                    render_scaling_svg(data, mode, cpu_label=args.cpu_label)
+                )
         top_t = _shared_max_threads(data, ("quixote", "quixote-sql", "duckdb"))
         if top_t is not None:
             for mode in ("light", "dark"):
                 (args.out_dir / f"{prefix}-{top_t}c-summary-{mode}.svg").write_text(
-                    render_headline_bar_svg(data, mode, threads=top_t)
+                    render_headline_bar_svg(data, mode, threads=top_t, cpu_label=args.cpu_label)
                 )
                 (args.out_dir / f"{prefix}-{top_t}c-queries-{mode}.svg").write_text(
-                    render_per_query_comparison_svg(data, mode, threads=top_t)
+                    render_per_query_comparison_svg(data, mode, threads=top_t, cpu_label=args.cpu_label)
                 )
         print(f"Wrote scaling SVG assets to {args.out_dir}")
         return

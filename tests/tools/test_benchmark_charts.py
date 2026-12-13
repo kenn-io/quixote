@@ -1,0 +1,280 @@
+"""Tests for ClickBench and macOS chart validation and SVG rendering."""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import sys
+import xml.etree.ElementTree as ET
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+import render_benchmark_charts as charts
+
+
+def _write_clickbench_suite(
+    directory: Path,
+    *,
+    platform: str = "Linux-7.0.0-x86_64",
+    cpu_model: str = "AMD EPYC 7763 64-Core Processor",
+    pin: str = "physical",
+    other_busy: float | None = 0.05,
+    dirty: bool = False,
+    threads_list: tuple[int, ...] = (64, 16),
+    engines: tuple[tuple[str, str, float], ...] = (
+        ("quixote-sql", "0.3.0", 250.0),
+        ("duckdb", "2.0.1", 230.0),
+        ("datafusion", "55.0.0", 300.0),
+    ),
+    commit: str = "f" * 40,
+    dataset_sha256: str = "a" * 64,
+    cpu_offset: int = 0,
+) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    runs = []
+    for engine, version, base_ms in engines:
+        for threads in threads_list:
+            scale = 64.0 / threads
+            queries = []
+            for qid in range(43):
+                ms = round(base_ms * scale * (1.0 + qid * 0.01), 3)
+                q = {
+                    "query": f"Q{qid:02d}",
+                    "status": "pass",
+                    "median_ms": ms,
+                    "samples_ms": [ms, ms, ms],
+                }
+                if engine == "quixote-sql":
+                    q["peak_working_bytes"] = int(4.5 * (1024 ** 3))
+                queries.append(q)
+            report = {
+                "engine": engine,
+                "version": version,
+                "threads": threads,
+                "runs": 3,
+                "dataset": "partitioned-100",
+                "rows": 99997497,
+                "total_median_ms": round(sum(q["median_ms"] for q in queries), 3),
+                "summary": {"passed": 43, "failed": 0, "total": 43},
+                "queries": queries,
+            }
+            fname = f"{engine}-{threads}t.json"
+            raw = (json.dumps(report, indent=2) + "\n").encode()
+            (directory / fname).write_bytes(raw)
+            runs.append({
+                "engine": engine,
+                "threads": threads,
+                "status": "ok",
+                "elapsed_s": 50.0,
+                "other_busy_cpus": other_busy,
+                "pinned_cpus": list(range(cpu_offset, cpu_offset + threads)) if pin == "physical" else None,
+                "result": fname,
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            })
+    suite = {
+        "benchmark": "clickbench",
+        "dataset": "partitioned-100",
+        "rows": 99997497,
+        "partitions": 100,
+        "dataset_sha256": dataset_sha256,
+        "source": {"commit": commit, "dirty": dirty},
+        "queries": [f"Q{qid:02d}" for qid in range(43)],
+        "pin": pin,
+        "numa_node": 0 if pin == "physical" else None,
+        "timed_runs": 3,
+        "host": {
+            "platform": platform,
+            "machine": "arm64" if platform.startswith("macOS") else "x86_64",
+            "cpu_model": cpu_model,
+            "visible_cpus": 18 if platform.startswith("macOS") else 256,
+            "python": "3.14.4",
+        },
+        "runs": runs,
+    }
+    (directory / "suite.json").write_text(json.dumps(suite, indent=2) + "\n")
+    return directory
+
+
+def test_load_clickbench_rejects_noisy_linux_and_tampered_report(tmp_path):
+    noisy = _write_clickbench_suite(tmp_path / "noisy", other_busy=5.0, threads_list=(64,))
+    with pytest.raises(ValueError, match="other processes used"):
+        charts.load_clickbench(noisy, publication=True)
+
+    valid = _write_clickbench_suite(tmp_path / "valid", other_busy=0.05, threads_list=(64,))
+    data = charts.load_clickbench(valid, publication=True)
+    assert set(data["totals"]) == {"quixote-sql", "duckdb", "datafusion"}
+
+    target = valid / "duckdb-64t.json"
+    target.write_text(target.read_text() + " ")
+    with pytest.raises(ValueError, match="contents differ"):
+        charts.load_clickbench(valid, publication=True)
+
+
+def test_clickbench_macos_and_svg_rendering(tmp_path):
+    epyc = _write_clickbench_suite(tmp_path / "epyc", other_busy=0.05, threads_list=(64, 16))
+    macos = _write_clickbench_suite(
+        tmp_path / "m5max",
+        platform="macOS-27.2.1-arm64",
+        cpu_model="arm",
+        pin="none",
+        other_busy=None,
+        threads_list=(18,),
+    )
+    epyc_data = charts.load_clickbench(epyc, publication=True)
+    m5_data = charts.load_clickbench(macos, publication=True)
+
+    for mode in ("light", "dark"):
+        summary_svg = charts.render_clickbench_summary_svg(
+            [
+                ("Linux server", "AMD EPYC 7763 · 64 cores", epyc_data, 64),
+                ("Apple M5 Max", "18 cores · macOS", m5_data, 18),
+            ],
+            mode,
+        )
+        ET.fromstring(summary_svg)
+        assert "ClickBench total time (43 queries, ~100M rows)" in summary_svg
+        assert "AMD EPYC 7763" in summary_svg
+        assert "Apple M5 Max" in summary_svg
+        assert "4.5 GiB peak" in summary_svg
+
+        scaling_svg = charts.render_clickbench_scaling_svg(epyc_data, mode)
+        ET.fromstring(scaling_svg)
+        assert "ClickBench total time by core count (43 queries)" in scaling_svg
+        assert "AMD EPYC 7763" in scaling_svg
+        assert "43/43 verified" in scaling_svg
+
+
+def test_tpch_macos_allows_missing_other_cpu_and_supports_cpu_label(tmp_path, monkeypatch):
+    suite_dir = tmp_path / "m5max-tpch"
+    suite_dir.mkdir()
+    runs = []
+    for engine, version, base_ms in (
+        ("quixote", "0.3.0", 700.0),
+        ("quixote-sql", "0.3.0", 780.0),
+        ("duckdb", "2.0.1", 1200.0),
+    ):
+        queries = [
+            {
+                "query": f"Q{i:02d}",
+                "status": "pass",
+                "median_ms": base_ms,
+                "samples_ms": [base_ms, base_ms, base_ms],
+                **({"peak_working_bytes": int(1.5 * (1024 ** 3))} if engine.startswith("quixote") else {}),
+            }
+            for i in range(1, 23)
+        ]
+        report = {
+            "engine": engine,
+            "version": version,
+            "threads": 18,
+            "runs": 3,
+            "total_median_ms": round(sum(q["median_ms"] for q in queries), 3),
+            "query_memory_limit": "8 GiB" if engine.startswith("quixote") else None,
+            "queries": queries,
+        }
+        fname = f"{engine}-18t.json"
+        raw = (json.dumps(report, indent=2) + "\n").encode()
+        (suite_dir / fname).write_bytes(raw)
+        runs.append({
+            "engine": engine,
+            "threads": 18,
+            "cpus": [],
+            "wall_s": 50.0,
+            "result": fname,
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        })
+    suite = {
+        "data_scale": "100",
+        "dataset_sha256": "b" * 64,
+        "source": {"commit": "e" * 40, "dirty": False},
+        "pin": "none",
+        "numa_node": None,
+        "timed_runs": 3,
+        "host": {
+            "platform": "macOS-27.2.1-arm64",
+            "machine": "arm64",
+            "cpu_model": "arm",
+            "visible_cpus": 18,
+            "python": "3.14.4",
+        },
+        "runs": runs,
+    }
+    (suite_dir / "suite.json").write_text(json.dumps(suite, indent=2) + "\n")
+
+    out_dir = tmp_path / "assets"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "render_benchmark_charts.py",
+            "--scaling-dir", str(suite_dir),
+            "--prefix", "tpch-sf100-m5max",
+            "--cpu-label", "Apple M5 Max",
+            "--no-scaling",
+            "--out-dir", str(out_dir),
+        ],
+    )
+    charts.main()
+    assert not (out_dir / "tpch-sf100-m5max-scaling-light.svg").exists()
+    summary = (out_dir / "tpch-sf100-m5max-18c-summary-light.svg").read_text()
+    queries_svg = (out_dir / "tpch-sf100-m5max-18c-queries-light.svg").read_text()
+    ET.fromstring(summary)
+    ET.fromstring(queries_svg)
+    assert "Apple M5 Max" in summary
+    assert "OS thread scheduling (macOS)" in summary
+    assert "Apple M5 Max" in queries_svg
+
+
+def test_load_clickbench_baseline_overlay_and_mismatches(tmp_path, monkeypatch):
+    baseline = _write_clickbench_suite(
+        tmp_path / "base",
+        commit="a" * 40,
+        threads_list=(64, 16),
+    )
+    primary = _write_clickbench_suite(
+        tmp_path / "new",
+        commit="9" * 40,
+        threads_list=(64, 16),
+        engines=(("quixote-sql", "0.3.0", 200.0),),
+    )
+    merged = charts.load_clickbench(primary, publication=True, baseline_dir=baseline)
+    assert set(merged["totals"]) == {"quixote-sql", "duckdb", "datafusion"}
+    assert merged["commits"]["quixote-sql"] == "9" * 40
+    assert merged["commits"]["duckdb"] == "a" * 40
+    assert merged["totals"]["quixote-sql"][64] < charts.load_clickbench(baseline)["totals"]["quixote-sql"][64]
+
+    bad_hash = _write_clickbench_suite(tmp_path / "bad-hash", dataset_sha256="b" * 64, threads_list=(64, 16))
+    with pytest.raises(ValueError, match="dataset_sha256"):
+        charts.load_clickbench(primary, publication=True, baseline_dir=bad_hash)
+
+    bad_cpu = _write_clickbench_suite(tmp_path / "bad-cpu", cpu_model="Other CPU", threads_list=(64, 16))
+    with pytest.raises(ValueError, match="host.cpu_model"):
+        charts.load_clickbench(primary, publication=True, baseline_dir=bad_cpu)
+
+    bad_pin = _write_clickbench_suite(tmp_path / "bad-pin", cpu_offset=64, threads_list=(64, 16))
+    with pytest.raises(ValueError, match="bound to different CPUs"):
+        charts.load_clickbench(primary, publication=True, baseline_dir=bad_pin)
+
+    out_dir = tmp_path / "cb-assets"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "render_benchmark_charts.py",
+            "--clickbench-scaling-dir", str(primary),
+            "--baseline-dir", str(baseline),
+            "--clickbench-summary", f"{primary}|64|Linux server|EPYC 7763 · 64 cores|{baseline}",
+            "--out-dir", str(out_dir),
+        ],
+    )
+    charts.main()
+    scaling_svg = (out_dir / "clickbench-scaling-dark.svg").read_text()
+    summary_svg = (out_dir / "clickbench-summary-dark.svg").read_text()
+    ET.fromstring(scaling_svg)
+    ET.fromstring(summary_svg)
+    assert "Quixote SQL 9999999" in scaling_svg
+    assert "Quixote SQL 9999999" in summary_svg
+    assert "DuckDB 2.0.1" in summary_svg
+    assert "DataFusion 55.0.0" in summary_svg

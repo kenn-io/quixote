@@ -19,11 +19,11 @@ Each one says what is wrong, how it was measured and what counts as done.
 
 Two main tracks are open right now. First, the
 [SQL frontend](sql.md#query-optimizer) finishes all 22 unmodified TPC-H SF 100
-queries inside an 8 GiB per-query budget in 16.15 s at 64 cores (2.7 GiB peak),
-compared with 11.97 s (2.5 GiB peak) for the hand-written plans on the
-[benchmarks](benchmarks.md) page. Closing that remaining 1.35x gap focuses on
+queries inside an 8 GiB per-query budget in 13.69 s at 64 cores (2.4 GiB peak),
+compared with 10.93 s (2.4 GiB peak) for the hand-written plans on the
+[benchmarks](benchmarks.md) page. Closing that remaining 1.25x gap focuses on
 Q18, Q21, Q17, and Q20. Second, scaling past 32 cores still leaves room on Q13,
-Q21, and worker blocking waits.
+Q21, and high-cardinality ClickBench `GROUP BY` queries.
 
 ## How to start
 

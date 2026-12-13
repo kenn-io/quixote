@@ -25,13 +25,13 @@ rules, and we want more people pointing their agents at the C++ problems left.
 
 <p class="qx-chart-note">
 All 22 TPC-H queries on 23 GiB of Parquet across 1 to 64 pinned physical cores
-on one AMD EPYC 7763 socket. <strong>Quixote SQL</strong> (16.15 s at 64 cores,
-2.7 GiB peak inside an 8 GiB budget), DuckDB (30.15 s), DataFusion (52.11 s),
+on one AMD EPYC 7763 socket. <strong>Quixote SQL</strong> (13.69 s at 64 cores,
+2.4 GiB peak inside an 8 GiB budget), DuckDB (30.15 s), DataFusion (52.11 s),
 and chDB (54.04 s) plan unmodified SQL from scratch.
-<strong>Quixote plans</strong> (11.97 s, 2.5 GiB peak) run hand-written
+<strong>Quixote plans</strong> (10.93 s, 2.4 GiB peak) run hand-written
 physical plans, and <strong>Polars plans</strong> (15.92 s) run hand-written
 <code>LazyFrame</code> queries through Polars' lazy optimizer.
-<a href="benchmarks/#hand-written-plans-vs-sql-sf-100-64-cores">See the 64-core grouped bar charts and full methodology</a>.
+<a href="benchmarks/">See ClickBench, Apple M5 Max, 64-core per-query charts, and full methodology</a>.
 </p>
 </div>
 
@@ -119,7 +119,7 @@ and the verification harness:
 - `benchmarks/tpch/profile.py` exports Perfetto timelines and diffs operator
   CPU and memory between before and after.
 
-Right now the main open work is closing the remaining 1.35x gap between SQL and
+Right now the main open work is closing the remaining 1.21x gap between SQL and
 hand-written plans, speeding up multi-key and string `GROUP BY`, and scaling
 past 32 cores. Open issues labeled
 [`agent-ready`](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready)
