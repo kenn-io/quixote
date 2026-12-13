@@ -1237,7 +1237,7 @@ def render_clickbench_summary_svg(
 
     first_suite = panels[0][2]["suite"]
     first_versions = panels[0][2]["versions"]
-    first_q_rev = (panels[0][2]["commits"].get("quixote-sql") or first_suite["source"]["commit"])[:7]
+    first_q_label = _quixote_rev_label(panels[0][2])
     for title, _sub, data, _threads in panels[1:]:
         s = data["suite"]
         if (s.get("rows"), s.get("partitions"), s.get("timed_runs")) != (
@@ -1247,11 +1247,11 @@ def render_clickbench_summary_svg(
                 f"ClickBench summary panel {title!r} has incompatible dataset or run count "
                 f"(rows={s.get('rows')}, partitions={s.get('partitions')}, timed_runs={s.get('timed_runs')})"
             )
-        q_rev = (data["commits"].get("quixote-sql") or s["source"]["commit"])[:7]
-        if q_rev != first_q_rev:
+        q_label = _quixote_rev_label(data)
+        if q_label != first_q_label:
             raise ValueError(
-                f"ClickBench summary panel {title!r} uses Quixote SQL {q_rev}, "
-                f"which differs from {first_q_rev} in the first panel"
+                f"ClickBench summary panel {title!r} uses {q_label}, "
+                f"which differs from {first_q_label} in the first panel"
             )
         for eng, ver in data["versions"].items():
             if eng in first_versions and first_versions[eng] != ver:
@@ -1320,8 +1320,6 @@ def render_clickbench_summary_svg(
                 )
 
     versions = panels[0][2]["versions"]
-    commits = panels[0][2]["commits"]
-    q_rev = (commits.get("quixote-sql") or first_suite["source"]["commit"])[:7]
     linux_records = [
         r for _, _, data, _ in panels
         for r in data.get("records", [])
@@ -1333,7 +1331,7 @@ def render_clickbench_summary_svg(
         else "43/43 verified"
     )
     line1 = f"Measured by benchmarks/clickbench/suite.py · {quiet_note} · 43/43 verified against DuckDB"
-    built_parts = [f"Quixote SQL {q_rev}"]
+    built_parts = [first_q_label]
     for eng, label in (("duckdb", "DuckDB"), ("datafusion", "DataFusion"), ("chdb", "chDB")):
         if eng in versions:
             built_parts.append(f"{label} {versions[eng]}")
@@ -1423,16 +1421,18 @@ def render_clickbench_scaling_svg(data: dict, mode: str, *, cpu_label: str | Non
         for x, y in pts:
             out.append("  " + _marker(shape, x, y, color, p["card_bg"]))
         last = sorted(series)[-1]
-        labels.append([pts[-1][1], key, name, series[last], primary])
+        labels.append([pts[-1][1], key, name, series[last], primary, last])
 
     labels.sort(key=lambda item: item[0])
     for i in range(1, len(labels)):
         labels[i][0] = max(labels[i][0], labels[i - 1][0] + 15)
-    for y, key, name, sec, primary in labels:
+    all_at_top = all(item[5] == threads[-1] for item in labels)
+    for y, key, name, sec, primary, last in labels:
         weight = "700" if primary else "500"
         color = p["quixote_text"] if primary else p["muted"]
+        sec_str = f"{sec:.2f}s" if all_at_top else f"{sec:.2f}s ({last}c)"
         out.append(f'  <text x="{right + 14}" y="{y + 4:.1f}" font-family="{FONT_SANS}" font-size="12" font-weight="{weight}" fill="{color}">{name}</text>')
-        out.append(f'  <text x="{right + 114}" y="{y + 4:.1f}" font-family="{FONT_MONO}" font-size="11" fill="{color}">{sec:.2f}s</text>')
+        out.append(f'  <text x="{right + 114}" y="{y + 4:.1f}" font-family="{FONT_MONO}" font-size="11" fill="{color}">{sec_str}</text>')
 
     records = data.get("records", [])
     measured = [f'Measured by benchmarks/clickbench/suite.py · median of {suite.get("timed_runs", "?")} timed runs per query']
@@ -1444,11 +1444,13 @@ def render_clickbench_scaling_svg(data: dict, mode: str, *, cpu_label: str | Non
         checked = ["OS thread scheduling (macOS)"]
     else:
         checked = ["other processes not measured"]
-    checked.append(f"labels show {threads[-1]}-core totals · 43/43 verified")
+    if all_at_top:
+        checked.append(f"labels show {threads[-1]}-core totals · 43/43 verified")
+    else:
+        checked.append("labels show highest measured core totals · 43/43 verified")
 
     versions = data["versions"]
-    q_rev = (data["commits"].get("quixote-sql") or suite["source"]["commit"])[:7]
-    built_parts = [f"Quixote SQL {q_rev}"]
+    built_parts = [_quixote_rev_label(data)]
     for eng, label in (("duckdb", "DuckDB"), ("datafusion", "DataFusion"), ("chdb", "chDB")):
         if eng in totals:
             built_parts.append(f'{label} {versions.get(eng, "?")}')

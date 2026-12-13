@@ -417,7 +417,7 @@ For ClickBench, install the project environment and Parquet-enabled build once
 run `suite.py`:
 
 ```sh
-uv sync --no-install-project
+uv sync --group interop --no-install-project
 uv pip install --no-build-isolation --no-deps \
   -C cmake.build-type=Release \
   -C cmake.define.CMAKE_C_FLAGS_RELEASE="-O2 -g0 -DNDEBUG" \

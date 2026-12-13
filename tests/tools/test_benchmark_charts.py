@@ -320,3 +320,29 @@ def test_clickbench_xml_escaping_dynamic_size_and_panel_consistency(tmp_path):
             [("Host A", "16c", synth_data, 16), ("Host B", "16c", other_data, 16)],
             "dark",
         )
+
+
+def test_clickbench_dirty_annotation_and_uneven_max_threads(tmp_path):
+    dirty = _write_clickbench_suite(
+        tmp_path / "dirty",
+        commit="3" * 40,
+        dirty=True,
+        threads_list=(64, 16),
+        engines=(("quixote-sql", "0.3.0", 200.0),),
+    )
+    partial_base = _write_clickbench_suite(
+        tmp_path / "base16",
+        commit="4" * 40,
+        dirty=False,
+        threads_list=(16,),
+        engines=(("duckdb", "2.0.1", 230.0),),
+    )
+    merged = charts.load_clickbench(dirty, publication=False, baseline_dir=partial_base)
+    scaling_svg = charts.render_clickbench_scaling_svg(merged, "dark")
+    summary_svg = charts.render_clickbench_summary_svg([("Dirty", "16c", merged, 16)], "dark")
+    ET.fromstring(scaling_svg)
+    ET.fromstring(summary_svg)
+    assert "3333333 with uncommitted changes" in scaling_svg
+    assert "3333333 with uncommitted changes" in summary_svg
+    assert "labels show highest measured core totals" in scaling_svg
+    assert "(64c)" in scaling_svg and "(16c)" in scaling_svg
