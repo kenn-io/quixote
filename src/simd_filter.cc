@@ -152,6 +152,14 @@ uint64_t SelectRanges(std::span<const RangeColumn> columns, uint64_t count,
     const auto n = static_cast<unsigned>(std::min<uint64_t>(64, count - row));
     uint64_t mask = RangeMask(columns.front(), row, n);
     for (size_t c = 1; c < columns.size() && mask; ++c) mask &= RangeMask(columns[c], row, n);
+    if (mask == UINT64_MAX) {
+      for (uint32_t i = 0; i < 64; ++i) {
+        const uint32_t index = row + i;
+        std::memcpy(output + 4 * (selected + i), &index, 4);
+      }
+      selected += 64;
+      continue;
+    }
     while (mask) {
       const uint32_t index = row + std::countr_zero(mask);
       std::memcpy(output + 4 * selected++, &index, 4);

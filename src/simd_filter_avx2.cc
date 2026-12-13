@@ -7,11 +7,19 @@ uint64_t RangeMaskAvx2(const RangeColumn& col, const std::byte* data, unsigned c
   uint64_t mask = 0;
   if (col.width == 4) {
     const auto lo = _mm256_set1_epi32(col.lower), hi = _mm256_set1_epi32(col.upper);
-    for (unsigned i = 0; i + 8 <= count; i += 8) {
+    auto outside = [&](unsigned i) -> uint64_t {
       const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i * 4));
-      const auto outside = _mm256_or_si256(_mm256_cmpgt_epi32(lo, v), _mm256_cmpgt_epi32(v, hi));
-      mask |= uint64_t(255 ^ _mm256_movemask_ps(_mm256_castsi256_ps(outside))) << i;
+      const auto out = _mm256_or_si256(_mm256_cmpgt_epi32(lo, v), _mm256_cmpgt_epi32(v, hi));
+      return _mm256_movemask_ps(_mm256_castsi256_ps(out));
+    };
+    if (count == 64) {
+      // Use constant shifts and invert once for a complete mask word.
+      auto half = [&](unsigned i) {
+        return outside(i) | outside(i + 8) << 8 | outside(i + 16) << 16 | outside(i + 24) << 24;
+      };
+      return ~(half(0) | half(32) << 32);
     }
+    for (unsigned i = 0; i + 8 <= count; i += 8) mask |= (255 ^ outside(i)) << i;
   } else {
     const auto lo = _mm256_set1_epi64x(col.lower), hi = _mm256_set1_epi64x(col.upper);
     for (unsigned i = 0; i + 4 <= count; i += 4) {

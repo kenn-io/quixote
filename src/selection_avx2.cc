@@ -33,6 +33,20 @@ uint64_t Compact(const std::byte* data, uint64_t count, int64_t value,
   if constexpr (Nullable)
     for (; row < count && (offset + row) % 4; ++row) scalar_lane();
   const auto scalar = _mm256_set1_epi64x(value);
+  if constexpr (!Less) {
+    // An absent key needs no validity reads, index lookups or stores.
+    // Resume ordinary compaction at the first possible match so mixed
+    // batches keep the branch-free loop.
+    auto equal = [&](uint64_t i) {
+      return _mm256_cmpeq_epi64(scalar,
+          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i * 8)));
+    };
+    for (; row + 16 <= count; row += 16) {
+      const auto a = _mm256_or_si256(equal(row), equal(row + 4));
+      const auto b = _mm256_or_si256(equal(row + 8), equal(row + 12));
+      if (_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_or_si256(a, b)))) break;
+    }
+  }
   for (; row + 4 <= count; row += 4) {
     const auto values = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + row * 8));
     const auto flags = Less ? _mm256_cmpgt_epi64(scalar, values)

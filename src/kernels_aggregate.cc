@@ -3,8 +3,13 @@
 #include "nested.h"
 #include "kernels_output.h"
 #include "decimal_reduce.h"
+#include "masked_reduce.h"
+#include "simd_filter.h"
 
+#include <algorithm>
 #include <array>
+#include <limits>
+#include <tuple>
 
 namespace quixote::detail {
 namespace {
@@ -27,11 +32,19 @@ bool UnwrapIntColumn(const BoundExpr& expr, std::size_t& col_idx, Type& col_type
   return false;
 }
 
-bool ExtractLinearIntSum(const BoundExpr& expr, std::size_t& col_idx, Type& col_type,
-                         int64_t& sign, uint64_t& offset) noexcept {
-  if (expr.op != Op::Sum || expr.type != Type::Int64 || ExtendedAggregate(expr) || !expr.left)
-    return false;
+bool ExtractIntegerTotal(const BoundExpr& expr, uint64_t rows, std::size_t& col_idx,
+                         Type& col_type, int64_t& sign, uint64_t& offset) noexcept {
+  // For at most UINT32_MAX narrow values a 64-bit subtotal is exact.
+  // Wider averages must not use the wrapping SUM cache.
   const auto& arg = *expr.left;
+  if (expr.op == Op::Avg || (expr.op == Op::Sum && expr.type == Type::UInt64)) {
+    if (arg.op != Op::Column || !arg.type.integer_bits()) return false;
+    if (expr.op == Op::Avg && (arg.type.integer_bits() == 64 || rows > UINT32_MAX)) return false;
+    col_idx = arg.column;
+    col_type = arg.type;
+    return true;
+  }
+  if (expr.op != Op::Sum || expr.type != Type::Int64) return false;
   if (UnwrapIntColumn(arg, col_idx, col_type)) {
     sign = 1;
     offset = 0;
@@ -73,7 +86,10 @@ void SumTypedColumn(const Column& col, uint64_t begin, uint64_t count, Selection
   };
   if (!selection) {
     if (!valid) {
-      for (uint64_t i = 0; i < count; ++i) sum += load(i);
+      if (std::is_same_v<T, int16_t> && count <= UINT32_MAX)
+        sum = SumInt16(raw, count);
+      else
+        for (uint64_t i = 0; i < count; ++i) sum += load(i);
       valid_count = count;
     } else {
       for (uint64_t i = 0; i < count; ++i) {
@@ -99,15 +115,62 @@ void SumTypedColumn(const Column& col, uint64_t begin, uint64_t count, Selection
   count_out = valid_count;
 }
 
-void SumIntegerColumn(const Column& col, Type col_type, uint64_t begin, uint64_t count,
-                      Selection selection, uint64_t& sum_out, uint64_t& count_out) noexcept {
-  if (col_type == Type::Int8) SumTypedColumn<int8_t>(col, begin, count, selection, sum_out, count_out);
-  else if (col_type == Type::Int16) SumTypedColumn<int16_t>(col, begin, count, selection, sum_out, count_out);
-  else if (col_type == Type::Int32) SumTypedColumn<int32_t>(col, begin, count, selection, sum_out, count_out);
-  else if (col_type == Type::Int64) SumTypedColumn<int64_t>(col, begin, count, selection, sum_out, count_out);
-  else if (col_type == Type::UInt8) SumTypedColumn<uint8_t>(col, begin, count, selection, sum_out, count_out);
-  else if (col_type == Type::UInt16) SumTypedColumn<uint16_t>(col, begin, count, selection, sum_out, count_out);
-  else SumTypedColumn<uint32_t>(col, begin, count, selection, sum_out, count_out);
+template <class Fn>
+void VisitIntegerType(TypeId type, Fn fn) {
+  switch (type) {
+    case TypeId::Int8: return fn.template operator()<int8_t>();
+    case TypeId::Int16: return fn.template operator()<int16_t>();
+    case TypeId::Int32: case TypeId::Date32: case TypeId::kTime32:
+      return fn.template operator()<int32_t>();
+    case TypeId::UInt8: return fn.template operator()<uint8_t>();
+    case TypeId::UInt16: return fn.template operator()<uint16_t>();
+    case TypeId::UInt32: return fn.template operator()<uint32_t>();
+    case TypeId::UInt64: return fn.template operator()<uint64_t>();
+    default: return fn.template operator()<int64_t>();
+  }
+}
+
+// Adjacent MIN and MAX expressions can share the same pass. Comparisons
+// on floats (including ties and NaNs) stay in AccumulateExtended.
+template <class T>
+void Extremes(const Column& col, uint64_t begin, uint32_t count, Accumulator* minimum,
+              Accumulator* maximum) {
+  const auto* data = col.values.data() + (col.offset + begin) * sizeof(T);
+  T low = std::numeric_limits<T>::max(), high = std::numeric_limits<T>::lowest();
+  if constexpr (std::is_same_v<T, int32_t>) {
+    std::tie(low, high) = MinMaxInt32(data, count);
+  } else {
+    for (size_t i = 0; i < count; ++i) {
+      T value;
+      std::memcpy(&value, data + i * sizeof(T), sizeof(T));
+      low = std::min(low, value);
+      high = std::max(high, value);
+    }
+  }
+  if (minimum) {
+    if (!minimum->count || low < static_cast<T>(minimum->sum)) minimum->sum = low;
+    minimum->count += count;
+  }
+  if (maximum) {
+    if (!maximum->count || high > static_cast<T>(maximum->sum)) maximum->sum = high;
+    maximum->count += count;
+  }
+}
+
+uint64_t CountColumn(const Column& col, uint64_t begin, uint64_t count, Selection selection) {
+  if (!col.validity.size()) return selection ? selection->size() : count;
+  const auto* valid = reinterpret_cast<const uint8_t*>(col.validity.data());
+  const auto offset = col.offset + begin;
+  uint64_t total = 0;
+  if (selection) {
+    for (auto row : *selection) total += bits::GetBit(valid, offset + row);
+  } else {
+    for (uint64_t i = 0; i < count; i += 64) {
+      const auto n = static_cast<unsigned>(std::min<uint64_t>(64, count - i));
+      total += std::popcount(ValidityMask(valid, offset + i, n) & (UINT64_MAX >> (64 - n)));
+    }
+  }
+  return total;
 }
 }  // namespace
 
@@ -131,11 +194,43 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
     // The values of a distinct aggregate are reduced once its operand's set is complete.
     if (IsDistinctAggregate(expr.op)) continue;
     if (expr.op == Op::CountRows) { state[c].count += rows; continue; }
+    if (expr.left->op == Op::Column) {
+      const auto& col = input[expr.left->column];
+      const auto& type = expr.left->type;
+      if (expr.op == Op::Count) {
+        state[c].count += CountColumn(col, begin, count, selection);
+        continue;
+      }
+      if (!selection && !col.validity.size() && count <= UINT32_MAX) {
+        if (expr.op == Op::Avg && type.integer_bits() == 64) {
+          decimals[c].Add(SumInt64(col.values.data() + (col.offset + begin) * 8,
+                                   count, type.is_unsigned_integer()));
+          state[c].count += count;
+          continue;
+        }
+        if ((expr.op == Op::Min || expr.op == Op::Max) &&
+            (type.integer_bits() || type.is_date() || type.is_time() || type.id() == TypeId::Timestamp)) {
+          auto* minimum = &state[c];
+          Accumulator* maximum = nullptr;
+          if (c + 1 < plan.values.size()) {
+            const auto& next = *plan.values[c + 1];
+            if (next.op == (expr.op == Op::Min ? Op::Max : Op::Min) && next.left->op == Op::Column &&
+                next.left->column == expr.left->column)
+              maximum = &state[++c];
+          }
+          if (expr.op == Op::Max) std::swap(minimum, maximum);
+          VisitIntegerType(type.id(), [&]<class T> {
+            Extremes<T>(col, begin, count, minimum, maximum);
+          });
+          continue;
+        }
+      }
+    }
     std::size_t col_idx = 0;
     Type col_type = Type::Int64;
     int64_t sign = 1;
     uint64_t offset = 0;
-    if (ExtractLinearIntSum(expr, col_idx, col_type, sign, offset)) {
+    if (ExtractIntegerTotal(expr, rows, col_idx, col_type, sign, offset)) {
       uint64_t col_sum = 0, col_count = 0;
       bool hit = false;
       for (std::size_t k = 0; k < col_cache_size; ++k) {
@@ -147,12 +242,18 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
         }
       }
       if (!hit) {
-        SumIntegerColumn(input[col_idx], col_type, begin, count, selection, col_sum, col_count);
+        VisitIntegerType(col_type.id(), [&]<class T> {
+          SumTypedColumn<T>(input[col_idx], begin, count, selection, col_sum, col_count);
+        });
         if (col_cache_size < col_cache.size())
           col_cache[col_cache_size++] = {col_idx, col_sum, col_count};
       }
-      const uint64_t signed_sum = (sign >= 0) ? col_sum : (uint64_t{0} - col_sum);
-      state[c].sum += signed_sum + offset * col_count;
+      if (expr.op == Op::Avg) {
+        decimals[c].Add(col_type.is_unsigned_integer() ? Int128(col_sum) : Int128(std::bit_cast<int64_t>(col_sum)));
+      } else {
+        const uint64_t signed_sum = (sign >= 0) ? col_sum : (uint64_t{0} - col_sum);
+        state[c].sum += signed_sum + offset * col_count;
+      }
       state[c].count += col_count;
       continue;
     }

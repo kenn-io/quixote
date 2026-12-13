@@ -8,9 +8,65 @@
 
 namespace quixote::detail {
 #if defined(QUIXOTE_HAS_MASKED_REDUCE_AVX2) && !defined(QUIXOTE_MASKS_PORTABLE)
+int64_t SumInt16Avx2(const std::byte*, uint32_t) noexcept;
+Int128 SumInt64Avx2(const std::byte*, uint32_t, bool) noexcept;
+std::pair<int32_t, int32_t> MinMaxInt32Avx2(const std::byte*, uint32_t) noexcept;
 Accumulator FilterSumInt64Avx2(const std::byte*, const std::byte*, const std::byte*,
     uint64_t, int64_t, bool) noexcept;
 #endif
+
+int64_t SumInt16(const std::byte* data, uint32_t rows) noexcept {
+  int64_t sum = 0;
+  uint32_t i = 0;
+#if defined(QUIXOTE_HAS_MASKED_REDUCE_AVX2) && !defined(QUIXOTE_MASKS_PORTABLE)
+  if (rows >= 16 && __builtin_cpu_supports("avx2")) {
+    i = rows - rows % 16;
+    sum = SumInt16Avx2(data, i);
+  }
+#endif
+  for (; i < rows; ++i) {
+    int16_t value;
+    std::memcpy(&value, data + size_t(i) * 2, 2);
+    sum += value;
+  }
+  return sum;
+}
+
+Int128 SumInt64(const std::byte* data, uint32_t rows, bool unsigned_values) noexcept {
+  Int128 sum = 0;
+  uint32_t i = 0;
+#if defined(QUIXOTE_HAS_MASKED_REDUCE_AVX2) && !defined(QUIXOTE_MASKS_PORTABLE)
+  if (rows >= 4 && __builtin_cpu_supports("avx2")) {
+    i = rows - rows % 4;
+    sum = SumInt64Avx2(data, i, unsigned_values);
+  }
+#endif
+  for (; i < rows; ++i) {
+    uint64_t value;
+    std::memcpy(&value, data + size_t(i) * 8, 8);
+    sum += unsigned_values ? Int128(value) : Int128(std::bit_cast<int64_t>(value));
+  }
+  return sum;
+}
+
+std::pair<int32_t, int32_t> MinMaxInt32(const std::byte* data, uint32_t rows) noexcept {
+  std::pair<int32_t, int32_t> result{INT32_MAX, INT32_MIN};
+  uint32_t i = 0;
+#if defined(QUIXOTE_HAS_MASKED_REDUCE_AVX2) && !defined(QUIXOTE_MASKS_PORTABLE)
+  if (rows >= 8 && __builtin_cpu_supports("avx2")) {
+    i = rows - rows % 8;
+    result = MinMaxInt32Avx2(data, i);
+  }
+#endif
+  for (; i < rows; ++i) {
+    int32_t value;
+    std::memcpy(&value, data + size_t(i) * 4, 4);
+    result.first = std::min(result.first, value);
+    result.second = std::max(result.second, value);
+  }
+  return result;
+}
+
 namespace {
 template <bool Less>
 Accumulator Reduce(const std::byte* predicate, const std::byte* left,

@@ -48,6 +48,49 @@ Accumulator Reduce(const std::byte* predicate, const std::byte* left,
   return result;
 }
 }
+
+// Dispatch leaves each incomplete vector to the portable loop.
+int64_t SumInt16Avx2(const std::byte* data, uint32_t rows) noexcept {
+  auto total = _mm256_setzero_si256();
+  const auto ones = _mm256_set1_epi16(1);
+  for (size_t i = 0; i < rows; i += 16) {
+    const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i * 2));
+    const auto pairs = _mm256_madd_epi16(v, ones);
+    const auto lo = _mm256_cvtepi32_epi64(_mm256_castsi256_si128(pairs));
+    const auto hi = _mm256_cvtepi32_epi64(_mm256_extracti128_si256(pairs, 1));
+    total = _mm256_add_epi64(total, _mm256_add_epi64(lo, hi));
+  }
+  return std::bit_cast<int64_t>(Horizontal(total));
+}
+
+Int128 SumInt64Avx2(const std::byte* data, uint32_t rows, bool unsigned_values) noexcept {
+  // Bias signed lanes into [0, 2^64). Each 32-bit half sums exactly into
+  // 64 bits across the batch. Recombine and remove the bias in 128 bits.
+  const auto bias = _mm256_set1_epi64x(unsigned_values ? 0 : INT64_MIN);
+  const auto mask = _mm256_set1_epi64x(UINT32_MAX);
+  auto lo = _mm256_setzero_si256(), hi = _mm256_setzero_si256();
+  for (size_t i = 0; i < rows; i += 4) {
+    const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i * 8));
+    lo = _mm256_add_epi64(lo, _mm256_and_si256(v, mask));
+    hi = _mm256_add_epi64(hi, _mm256_srli_epi64(_mm256_xor_si256(v, bias), 32));
+  }
+  const Int128 sum = (Int128(Horizontal(hi)) << 32) + Horizontal(lo);
+  return unsigned_values ? sum : sum - (Int128(rows) << 63);
+}
+
+std::pair<int32_t, int32_t> MinMaxInt32Avx2(const std::byte* data, uint32_t rows) noexcept {
+  auto low = _mm256_set1_epi32(INT32_MAX), high = _mm256_set1_epi32(INT32_MIN);
+  for (size_t i = 0; i < rows; i += 8) {
+    const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i * 4));
+    low = _mm256_min_epi32(low, v);
+    high = _mm256_max_epi32(high, v);
+  }
+  int32_t mins[8], maxes[8];
+  std::memcpy(mins, &low, sizeof(low));
+  std::memcpy(maxes, &high, sizeof(high));
+  return {*std::min_element(mins, mins + 8), *std::max_element(maxes, maxes + 8)};
+}
+
 Accumulator FilterSumInt64Avx2(const std::byte* predicate, const std::byte* left,
     const std::byte* right, uint64_t rows, int64_t value, bool less) noexcept {
   return less ? Reduce<true>(predicate, left, right, rows, value)
