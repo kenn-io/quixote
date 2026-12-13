@@ -94,7 +94,11 @@ jobs:
             -C cmake.define.BUILD_TESTING=true \
             -e .
           QUIXOTE_TEST_EXTENSION_DIR="$PWD/build/parquet" \
-            uv run --no-sync pytest tests/python tests/tools -q -rfEs
+            uv run --no-sync pytest tests/python -q -rfEs --junitxml=build/parquet/python-checks.xml
+          uv run --no-sync python scripts/wheel_manifest.py \
+            --validate-checks build/parquet/python-checks.xml --platform linux
+          QUIXOTE_TEST_EXTENSION_DIR="$PWD/build/parquet" \
+            uv run --no-sync pytest tests/tools -q -rfEs
       - name: Run the ADBC validation suite
         env:
           PYTHONUTF8: "1"

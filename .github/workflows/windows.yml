@@ -94,7 +94,10 @@ jobs:
           QUIXOTE_TEST_PARQUET: "1"
         run: |
           uv pip install --no-build-isolation --no-deps -e .
-          QUIXOTE_TEST_EXTENSION_DIR="$(cygpath -w "$PWD/build/windows")" uv run --no-sync pytest tests/python -q -rfEs
+          QUIXOTE_TEST_EXTENSION_DIR="$(cygpath -w "$PWD/build/windows")" \
+            uv run --no-sync pytest tests/python -q -rfEs --junitxml=build/windows/python-checks.xml
+          uv run --no-sync python scripts/wheel_manifest.py \
+            --validate-checks build/windows/python-checks.xml --platform windows
       - name: Run the ADBC validation suite
         env:
           # The suite reads its query files with the locale encoding otherwise.

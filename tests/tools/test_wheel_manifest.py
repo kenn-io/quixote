@@ -1,23 +1,34 @@
 """Release collection verifies real wheel bytes against execution receipts."""
+import ast
 import hashlib
 import importlib.util
 import io
+import itertools
 import json
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tarfile
+from xml.sax.saxutils import quoteattr
 import zipfile
 
 import pytest
 
+ROOT = Path(__file__).resolve().parents[2]
 
-@pytest.fixture
-def manifest_tool():
-    script = Path(__file__).resolve().parents[2] / "scripts/wheel_manifest.py"
+
+def _load_manifest_tool():
+    script = ROOT / "scripts/wheel_manifest.py"
     spec = importlib.util.spec_from_file_location("wheel_manifest", script)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.fixture
+def manifest_tool():
+    return _load_manifest_tool()
 
 
 @pytest.fixture
@@ -102,53 +113,18 @@ def test_retirement_replaces_a_read_only_container_receipt(capture_case, manifes
     assert wheel.is_file()
 
 
-def wheel_junit(platform):
-    cases = '<testcase classname="test_query" name="test_collect"/>'
-    skipped = 0
-    for name in (
-        "test_round_trip_pyarrow_table",
-        "test_columns_and_filter",
-        "test_sql_read_vortex_and_copy",
-        "test_overwrite_rule",
-        "test_pathlike_and_list",
-        "test_sql_tables_accept_vortex_directories",
-        "test_late_topk_vortex",
-    ):
+def wheel_junit(platform, *, classname_prefix="", extra_skips=(), drop_skips=()):
+    expected = _load_manifest_tool().EXPECTED_SKIPS[platform]
+    skips = [entry for entry in sorted(expected) if entry not in set(drop_skips)]
+    skips.extend(extra_skips)
+    cases = f'<testcase classname="{classname_prefix}test_query" name="test_collect"/>'
+    for module_name, case_name, reason in skips:
         cases += (
-            f'<testcase classname="test_vortex" name="{name}">'
-            '<skipped message="requires the optional Vortex component"/></testcase>'
+            f'<testcase classname={quoteattr(classname_prefix + module_name)} '
+            f'name={quoteattr(case_name)}>'
+            f'<skipped message={quoteattr(reason)}/></testcase>'
         )
-        skipped += 1
-    if platform in {"darwin", "windows"}:
-        cases += (
-            '<testcase classname="test_paths" name="test_pathlike_surrogateescaped_filename">'
-            '<skipped message="Linux filesystem byte-name support"/></testcase>'
-        )
-        for workers in [1, 4]:
-            cases += (
-                f'<testcase classname="test_parquet" name="test_grouped_semi_join_reads_shared_columns_once[{workers}]">'
-                '<skipped message="Linux read accounting"/></testcase>'
-            )
-        skipped += 3
-    if platform == "windows":
-        cases += (
-            '<testcase classname="test_parquet" name="test_grouped_semi_join_reads_each_file_projection[True]">'
-            '<skipped message="os.replace cannot replace a file another handle has open on Windows"/></testcase>'
-            '<testcase classname="test_parquet" name="test_multi_file_descriptor_lifetime">'
-            '<skipped message="requires a file descriptor directory"/></testcase>'
-            '<testcase classname="test_ergonomics" name="test_fork_after_default_session_runs_cleanly_in_child">'
-            '<skipped message="requires POSIX fork"/></testcase>'
-        )
-        skipped += 3
-        for contexts in (1, 4):
-            for cancel_first in (False, True):
-                for operation in ("collect", "next", "sink"):
-                    cases += (
-                        f'<testcase classname="test_cancellation" '
-                        f'name="test_sigint_while_python_producer_needs_gil[{contexts}-{cancel_first}-{operation}]">'
-                        '<skipped message="sends SIGINT and polls pipes with select(), which are POSIX-only"/></testcase>'
-                    )
-                    skipped += 1
+    skipped = len(skips)
     return (f'<testsuites><testsuite tests="{1 + skipped}" errors="0" failures="0" skipped="{skipped}">'
             f'{cases}</testsuite></testsuites>').encode()
 
@@ -161,9 +137,242 @@ def wheel_junit(platform):
 ])
 def test_wheel_checks_reject_unexpected_skips(manifest_tool, tmp_path, platform, original, substitution):
     path = tmp_path / "checks.xml"
-    path.write_bytes(wheel_junit(platform).replace(original, substitution))
+    baseline = wheel_junit(platform)
+    mutated = baseline.replace(original, substitution)
+    assert mutated != baseline
+    path.write_bytes(mutated)
     with pytest.raises(ValueError, match="unexpected JUnit skips"):
         manifest_tool.validate_checks(path, platform=platform)
+
+
+def test_wheel_checks_reject_extra_and_missing_vortex_skips(manifest_tool, tmp_path):
+    extra = ("test_vortex", "test_unlisted_vortex_case", "requires the optional Vortex component")
+    extra_path = tmp_path / "extra.xml"
+    extra_path.write_bytes(wheel_junit("linux", extra_skips=[extra]))
+    with pytest.raises(ValueError, match="unexpected JUnit skips.*test_unlisted_vortex_case"):
+        manifest_tool.validate_checks(extra_path, platform="linux")
+
+    dropped = ("test_vortex", "test_late_topk_vortex", "requires the optional Vortex component")
+    missing_path = tmp_path / "missing.xml"
+    missing_path.write_bytes(wheel_junit("linux", drop_skips=[dropped]))
+    with pytest.raises(ValueError, match="unexpected JUnit skips.*test_late_topk_vortex"):
+        manifest_tool.validate_checks(missing_path, platform="linux")
+
+
+def test_cli_validate_checks(tmp_path):
+    script = ROOT / "scripts/wheel_manifest.py"
+    valid = tmp_path / "valid.xml"
+    valid.write_bytes(wheel_junit("linux", classname_prefix="tests.python."))
+    ok = subprocess.run(
+        [sys.executable, str(script), "--validate-checks", str(valid), "--platform", "linux"],
+        capture_output=True, text=True, check=False,
+    )
+    assert ok.returncode == 0, ok.stderr
+
+    extra = ("test_vortex", "test_unlisted_vortex_case", "requires the optional Vortex component")
+    invalid = tmp_path / "invalid.xml"
+    invalid.write_bytes(wheel_junit("linux", classname_prefix="tests.python.", extra_skips=[extra]))
+    bad = subprocess.run(
+        [sys.executable, str(script), "--validate-checks", str(invalid), "--platform", "linux"],
+        capture_output=True, text=True, check=False,
+    )
+    assert bad.returncode == 2
+    assert "unexpected JUnit skips" in bad.stderr
+    assert "test_unlisted_vortex_case" in bad.stderr
+
+
+def _extract_skipif_call(node):
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "skipif":
+        assert len(node.args) == 1 and not isinstance(node.args[0], ast.Starred), (
+            f"skipif call must take one positional condition: {ast.unparse(node)}"
+        )
+        reason = None
+        for keyword in node.keywords:
+            assert keyword.arg == "reason", f"unsupported skipif keyword {keyword.arg!r}: {ast.unparse(node)}"
+            assert isinstance(keyword.value, ast.Constant), f"non-literal skipif reason: {ast.unparse(node)}"
+            reason = keyword.value.value
+        assert isinstance(reason, str) and reason, f"skipif call without literal reason: {ast.unparse(node)}"
+        return node.args[0], reason
+    return None
+
+
+def _extract_marks(expr, aliases, seen_calls):
+    marks = []
+    if isinstance(expr, (ast.List, ast.Tuple)):
+        for element in expr.elts:
+            marks.extend(_extract_marks(element, aliases, seen_calls))
+        return marks
+    if isinstance(expr, ast.Name) and expr.id in aliases:
+        alias_call, extracted = aliases[expr.id]
+        seen_calls.add(alias_call)
+        return [extracted]
+    extracted = _extract_skipif_call(expr)
+    if extracted is not None:
+        seen_calls.add(expr)
+        return [extracted]
+    return marks
+
+
+_SKIPIF_PLATFORMS = {
+    "not os.environ.get('QUIXOTE_TEST_PARQUET')": set(),
+    "not os.getenv('QUIXOTE_TEST_PARQUET')": set(),
+    "os.environ.get('QUIXOTE_TEST_PARQUET') != '1'": set(),
+    "bool(os.environ.get('QUIXOTE_TEST_VORTEX'))": set(),
+    "not os.environ.get('QUIXOTE_TEST_VORTEX')": {"linux", "darwin", "windows"},
+    "sys.platform != 'linux'": {"darwin", "windows"},
+    "not os.path.exists('/proc/self/io')": {"darwin", "windows"},
+    "sys.platform == 'win32'": {"windows"},
+    "not hasattr(os, 'fork')": {"windows"},
+    "not (os.path.isdir('/proc/self/fd') or os.path.isdir('/dev/fd'))": {"windows"},
+}
+
+
+def _platforms_for_skipif(condition):
+    src = ast.unparse(condition)
+    if src not in _SKIPIF_PLATFORMS:
+        raise AssertionError(f"unclassified skipif condition in tests/python: {src}")
+    return _SKIPIF_PLATFORMS[src]
+
+
+def _extract_parametrize(dec, aliases, seen_calls):
+    if not (
+        isinstance(dec, ast.Call)
+        and isinstance(dec.func, ast.Attribute)
+        and dec.func.attr == "parametrize"
+    ):
+        return None
+    assert (
+        len(dec.args) == 2
+        and not any(isinstance(arg, ast.Starred) for arg in dec.args)
+        and isinstance(dec.args[1], (ast.List, ast.Tuple))
+    ), f"unsupported parametrize expression: {ast.unparse(dec)}"
+    explicit_ids = None
+    for keyword in dec.keywords:
+        if keyword.arg == "ids":
+            explicit_ids = ast.literal_eval(keyword.value)
+            assert explicit_ids is None or (
+                isinstance(explicit_ids, (list, tuple))
+                and len(explicit_ids) == len(dec.args[1].elts)
+                and all(isinstance(item, str) for item in explicit_ids)
+            ), f"unsupported parametrize ids: {ast.unparse(dec)}"
+        elif keyword.arg not in {"argnames", "argvalues"}:
+            raise AssertionError(f"unsupported parametrize keyword {keyword.arg!r}: {ast.unparse(dec)}")
+    items = []
+    for index, element in enumerate(dec.args[1].elts):
+        if (
+            isinstance(element, ast.Call)
+            and isinstance(element.func, ast.Attribute)
+            and element.func.attr == "param"
+        ):
+            assert not any(isinstance(arg, ast.Starred) for arg in element.args), (
+                f"unsupported pytest.param args: {ast.unparse(element)}"
+            )
+            values = [ast.literal_eval(arg) for arg in element.args]
+            marks = []
+            custom_id = None
+            for keyword in element.keywords:
+                if keyword.arg == "marks":
+                    marks.extend(_extract_marks(keyword.value, aliases, seen_calls))
+                elif keyword.arg == "id":
+                    assert isinstance(keyword.value, ast.Constant) and (
+                        keyword.value.value is None or isinstance(keyword.value.value, str)
+                    ), f"unsupported pytest.param id: {ast.unparse(element)}"
+                    custom_id = keyword.value.value
+                else:
+                    raise AssertionError(f"unsupported pytest.param keyword {keyword.arg!r}")
+            if custom_id is not None:
+                param_id = custom_id
+            elif explicit_ids is not None:
+                param_id = explicit_ids[index]
+            else:
+                param_id = "-".join(map(str, values))
+            items.append((param_id, marks))
+        else:
+            value = ast.literal_eval(element)
+            if explicit_ids is not None:
+                param_id = explicit_ids[index]
+            else:
+                param_id = "-".join(map(str, value)) if isinstance(value, tuple) else str(value)
+            items.append((param_id, []))
+    return items
+
+
+def _collect_python_test_skipifs():
+    by_platform = {"linux": set(), "darwin": set(), "windows": set()}
+    for path in sorted((ROOT / "tests/python").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        module_name = path.stem
+        all_skipifs = {
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "skipif"
+        }
+        seen_calls = set()
+        aliases = {}
+        module_skipifs = []
+        for node in tree.body:
+            if not isinstance(node, ast.Assign):
+                continue
+            for target in node.targets:
+                if not isinstance(target, ast.Name):
+                    continue
+                if target.id == "pytestmark":
+                    module_skipifs.extend(_extract_marks(node.value, aliases, seen_calls))
+                else:
+                    extracted = _extract_skipif_call(node.value)
+                    if extracted is not None:
+                        aliases[target.id] = (node.value, extracted)
+
+        for node in tree.body:
+            if not (isinstance(node, ast.FunctionDef) and node.name.startswith("test_")):
+                continue
+            fn_skipifs = list(module_skipifs)
+            param_dims = []
+            for dec in node.decorator_list:
+                fn_skipifs.extend(_extract_marks(dec, aliases, seen_calls))
+            has_active_skipif = any(_platforms_for_skipif(cond) for cond, _ in fn_skipifs)
+            param_marks_present = any(
+                sub in all_skipifs or (isinstance(sub, ast.Name) and sub.id in aliases)
+                for dec in node.decorator_list
+                for sub in ast.walk(dec)
+                if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute) and dec.func.attr == "parametrize"
+            )
+            if has_active_skipif or param_marks_present:
+                for dec in reversed(node.decorator_list):
+                    extracted_dim = _extract_parametrize(dec, aliases, seen_calls)
+                    if extracted_dim is not None:
+                        param_dims.append(extracted_dim)
+            else:
+                for dec in node.decorator_list:
+                    for sub in ast.walk(dec):
+                        if sub in all_skipifs:
+                            seen_calls.add(sub)
+                        elif isinstance(sub, ast.Name) and sub.id in aliases:
+                            seen_calls.add(aliases[sub.id][0])
+
+            combos = itertools.product(*param_dims) if param_dims else [()]
+            for combo in combos:
+                ids = [param_id for param_id, _ in combo]
+                case_name = f"{node.name}[{'-'.join(ids)}]" if ids else node.name
+                marks = list(fn_skipifs)
+                for _, item_marks in combo:
+                    marks.extend(item_marks)
+                for condition, reason in marks:
+                    for platform in _platforms_for_skipif(condition):
+                        by_platform[platform].add((module_name, case_name, reason))
+
+        unseen = all_skipifs - seen_calls
+        assert not unseen, (
+            f"unhandled skipif call(s) in {path.name}: {[ast.unparse(call) for call in unseen]}"
+        )
+    return by_platform
+
+
+def test_expected_skips_match_python_test_skipifs(manifest_tool):
+    source_skips = _collect_python_test_skipifs()
+    for platform, expected in source_skips.items():
+        assert manifest_tool.EXPECTED_SKIPS[platform] == expected, (
+            f"{platform} EXPECTED_SKIPS drifted from tests/python"
+        )
 
 
 def test_windows_pyd_images_retire_against_canonical_wheel(candidates, manifest_tool, tmp_path):
@@ -216,13 +425,14 @@ def candidates(tmp_path, request):
     wheels = tmp_path / "wheels"
     wheels.mkdir()
     records = []
+    expected_skips = _load_manifest_tool().EXPECTED_SKIPS
     for platform in ["manylinux_2_28_x86_64", "macosx_15_0_arm64", "win_amd64"]:
         platform_os = (
             "darwin" if platform.startswith("macosx")
             else "windows" if platform.startswith("win_")
             else "linux"
         )
-        skipped_count = {"linux": 7, "darwin": 10, "windows": 25}[platform_os]
+        skipped_count = len(expected_skips[platform_os])
         for minor in range(11, 15):
             abi = f"cp3{minor}"
             payload = f"native fixture {platform} {abi}".encode()
@@ -338,7 +548,13 @@ def test_manifest_rejects_incomplete_or_unqualified_collection(candidates, tmp_p
         elif fault == "flags":
             (directory / "CMakeCache.txt").write_bytes(b"different flags")
         else:
-            data = (directory / "checks.xml").read_bytes().replace(b'tests="8"', b'tests="11"')
+            expected_tests = 1 + len(module.EXPECTED_SKIPS["linux"])
+            original = (directory / "checks.xml").read_bytes()
+            data = original.replace(
+                f'tests="{expected_tests}"'.encode(),
+                f'tests="{expected_tests + 3}"'.encode(),
+            )
+            assert data != original
             (directory / "checks.xml").write_bytes(data)
             record["reports"]["checks.xml"] = hashlib.sha256(data).hexdigest()
             path.write_text(json.dumps(record))

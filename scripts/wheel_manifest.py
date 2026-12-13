@@ -85,6 +85,9 @@ VORTEX_SKIPS = {
         "test_round_trip_pyarrow_table",
         "test_columns_and_filter",
         "test_sql_read_vortex_and_copy",
+        "test_sql_join_filters_probe_and_keeps_duplicate_matches",
+        "test_composite_join_checks_pairs_and_preserves_anti_rows",
+        "test_join_with_only_key_bounds_leaves_filtering_to_join",
         "test_overwrite_rule",
         "test_pathlike_and_list",
         "test_sql_tables_accept_vortex_directories",
@@ -135,8 +138,17 @@ def validate_checks(path, *, platform=None, macos=None):
     expected = EXPECTED_SKIPS[platform]
     require(counts["failures"] == counts["errors"] == 0 and counts["tests"] > counts["skipped"],
             "JUnit contains failed checks or no passing tests")
-    require(counts["skipped"] == len(skips) == len(expected) and set(skips) == expected,
-            f"unexpected JUnit skips: {skips}")
+    if not (counts["skipped"] == len(skips) == len(expected) and set(skips) == expected):
+        extra = sorted(set(skips) - expected, key=str)
+        missing = sorted(expected - set(skips), key=str)
+        details = []
+        if extra:
+            details.append(f"extra={extra}")
+        if missing:
+            details.append(f"missing={missing}")
+        if not details:
+            details.append(f"actual={skips}")
+        raise ValueError("unexpected JUnit skips: " + ", ".join(details))
     return counts
 
 
@@ -294,18 +306,24 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--source", type=Path)
     mode.add_argument("--capture-built", type=Path)
-    parser.add_argument("--artifacts", type=Path, required=True)
+    mode.add_argument("--validate-checks", type=Path)
+    parser.add_argument("--artifacts", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--build-dir", type=Path)
+    parser.add_argument("--platform", choices=sorted(EXPECTED_SKIPS))
     args = parser.parse_args()
     try:
-        if args.capture_built:
-            if args.build_dir is None:
-                parser.error("--capture-built requires --build-dir")
+        if args.validate_checks:
+            if args.platform is None:
+                parser.error("--validate-checks requires --platform")
+            validate_checks(args.validate_checks, platform=args.platform)
+        elif args.capture_built:
+            if args.artifacts is None or args.build_dir is None:
+                parser.error("--capture-built requires --artifacts and --build-dir")
             capture_artifacts(args.artifacts, args.capture_built, args.build_dir, outcome="built")
         else:
-            if args.output is None:
-                parser.error("--source requires --output")
+            if args.artifacts is None or args.output is None:
+                parser.error("--source requires --artifacts and --output")
             write_manifest(args.source, args.artifacts, args.output)
     except ValueError as error:
         parser.error(str(error))
