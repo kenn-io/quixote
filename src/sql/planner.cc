@@ -1328,6 +1328,28 @@ bool CanProjectGroupKey(const detail::BoundExpr& e, const std::map<size_t, size_
   }
 }
 
+// DistinctState can skip adjacent equal (key, value) pairs for these
+// integer columns. Text tuples are cheaper to deduplicate separately.
+bool PreferSingleStageDistinctCount(const Query& input, const GroupEnv& group) {
+  using detail::Op;
+  if (group.aggs.size() != 1 || group.keys.size() > 1) return false;
+  const auto& count = detail::ExprAccess::Get(group.aggs.front().agg_expr).left;  // beneath Alias
+  if (!count || count->op != Op::CountDistinct || count->left->op != Op::Column) return false;
+  const auto& fields = input.schema().fields;
+  const auto value = std::ranges::find(fields, count->left->name, &Field::name);
+  if (value == fields.end() || value->type != Type::Int64) return false;
+  if (!group.keys.empty()) {
+    const auto& key = group.keys.front();
+    return key.ast->kind == ExprKind::Column && (key.type == Type::Int32 || key.type == Type::Int64);
+  }
+
+  // A global DISTINCT can use one bit per value for dense integers. Keep
+  // that plan when the column's range is smaller than the input row count.
+  const auto stats = EstimateQueryStats(input);
+  const size_t column = value - fields.begin();
+  return column >= stats.col_ndv.size() || !stats.col_ndv[column] || *stats.col_ndv[column] >= stats.base_rows;
+}
+
 // Compare only the keys that can split a group. Give bare columns their input
 // names through the grouping so the original expressions can run unchanged in
 // the projection, then restore every logical key under its planner alias.
@@ -2067,6 +2089,12 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       }
       rel.query = rel.query.Select(std::move(gb_aggs));
     } else {
+      // GroupBy binds a lone distinct aggregate in two stages. A companion
+      // row count selects its native distinct plan. No projection reads the
+      // count, so column pruning drops it before execution.
+      if (gb_aggs.size() == 1 && PreferSingleStageDistinctCount(rel.query, genv)) {
+        gb_aggs.push_back(CountRows().Alias(st.FreshCol("__gcnt")));
+      }
       rel.query = GroupByKeys(rel.query, std::move(gb_keys), std::move(gb_aggs));
     }
     // Keep pre-agg column list in `pre_cols` for matching column-based GROUP BY keys,

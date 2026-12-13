@@ -5,6 +5,7 @@
 #include "sql/cardinality.h"
 #include "sql/join_order.h"
 #include "expression.h"
+#include "kernels_ext.h"
 #include "query.h"
 #include "regex_engine.h"
 #include "quixote/error.h"
@@ -934,6 +935,27 @@ bool IsSqlIntegerLiteral(const ExprAst* ast) {
   if (ast->kind == ExprKind::Number && !ast->flag) return true;
   return ast->kind == ExprKind::Unary && ast->text == "-" && ast->args.size() == 1 &&
          ast->args[0].kind == ExprKind::Number && !ast->args[0].flag;
+}
+
+// Compare at the probe's width only if every integer literal fits. A mixed
+// list or an out-of-range bound still goes through normal type resolution.
+void NarrowComparisonLiterals(const BoundVal& probe, std::span<BoundVal> items) {
+  const auto type = probe.type;
+  if (!type.integer_bits() || type == Type::Int64 || probe.is_untyped_null || probe.has_param) return;
+  for (const auto& item : items) {
+    // An unbound parameter must still infer its type from all the operands.
+    if (item.has_param) return;
+    if (item.type == type || item.is_untyped_null) continue;
+    const auto& node = detail::ExprAccess::Get(item.expr);
+    if (!IsSqlIntegerLiteral(item.literal_ast) || node.op != detail::Op::Literal ||
+        !detail::FitsInteger(node.value, type)) return;
+  }
+  for (auto& item : items) {
+    if (item.type == type || item.is_untyped_null) continue;
+    const auto value = detail::ExprAccess::Get(item.expr).value;
+    item.expr = detail::ExprAccess::Make({detail::Op::Literal, {}, value, type});
+    item.type = type;
+  }
 }
 
 // Decimal precision for an integer operand meeting a Decimal128 operand.
@@ -2030,6 +2052,8 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (op == "%") return {lu.expr.Modulo(ru.expr), lu.type, false, nullptr};
       }
       // Comparisons
+      if (IsSqlIntegerLiteral(l.literal_ast)) NarrowComparisonLiterals(r, {&l, 1});
+      else NarrowComparisonLiterals(l, {&r, 1});
       auto [lu, ru] = UnifyForCompare(st, std::move(l), std::move(r), ast.pos);
       if (op == "=") return {lu.expr.Equal(ru.expr), Type::Boolean, false, nullptr};
       if (op == "!=") return {lu.expr.NotEqual(ru.expr), Type::Boolean, false, nullptr};
@@ -2057,6 +2081,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       std::array<BoundVal, 3> ops{BindExpr(st, ast.args[0], cols, group_env, windows),
                                   BindExpr(st, ast.args[1], cols, group_env, windows),
                                   BindExpr(st, ast.args[2], cols, group_env, windows)};
+      NarrowComparisonLiterals(ops[0], std::span(ops).subspan(1));
       // As in DuckDB, a quoted bound takes the common type of the other typed operands:
       // 0::DECIMAL(4,0) BETWEEN -1.1 AND '-0.1' reads '-0.1' as DECIMAL(5,1).
       auto quoted = [](const BoundVal& v) {
@@ -2191,6 +2216,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       for (size_t i = 1; i < ast.args.size(); ++i) {
         items.push_back(BindExpr(st, ast.args[i], cols, group_env, windows, hint));
       }
+      NarrowComparisonLiterals(probe, items);
       const std::optional<Type> unified = UnifyComparisonList(st, probe, items, ast.pos);
       if (!unified) {
         std::vector<Expr> exprs;
