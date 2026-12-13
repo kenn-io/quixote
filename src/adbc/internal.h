@@ -72,7 +72,7 @@ struct ObjectFilter {
   std::optional<std::string> catalog, db_schema, table_name, column_name;
   std::optional<std::vector<std::string>> table_types;
 };
-void GetObjects(const std::vector<CatalogEntry>& entries, const ObjectFilter& filter, ArrowArrayStream* out);
+void GetObjects(const Session& session, const ObjectFilter& filter, ArrowArrayStream* out);
 // SQL LIKE-style pattern match used by GetObjects filters (% and _ wildcards).
 bool MatchPattern(std::string_view pattern, std::string_view value);
 

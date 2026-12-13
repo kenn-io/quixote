@@ -4,9 +4,9 @@
 #include "adbc/internal.h"
 
 #include <algorithm>
-#include <set>
 
 #include "nanoarrow/nanoarrow.h"
+#include "sql/catalog.h"
 
 #ifndef QUIXOTE_ADBC_VERSION
 #define QUIXOTE_ADBC_VERSION "unknown"
@@ -208,9 +208,10 @@ void AppendColumn(ArrowArray* column, const quixote::Field& field, int32_t ordin
   Finish(column);
 }
 
-void AppendTable(ArrowArray* table, const CatalogEntry& entry, const ObjectFilter& filter) {
+void AppendTable(ArrowArray* table, const detail::StoredCatalogObject& entry, const Schema& schema,
+                 const ObjectFilter& filter) {
   AppendString(table->children[0], entry.name);
-  AppendString(table->children[1], KindName(entry.kind));
+  AppendString(table->children[1], KindName(entry.kind()));
   auto* columns = table->children[2];
   auto* constraints = table->children[3];
   if (filter.depth == ADBC_OBJECT_DEPTH_TABLES) {
@@ -218,7 +219,7 @@ void AppendTable(ArrowArray* table, const CatalogEntry& entry, const ObjectFilte
     AppendNull(constraints);
   } else {
     int32_t ordinal = 0;
-    for (const auto& field : entry.table_schema.fields) {
+    for (const auto& field : schema.fields) {
       ++ordinal;
       if (Matches(filter.column_name, field.name)) AppendColumn(columns->children[0], field, ordinal);
     }
@@ -246,6 +247,7 @@ std::vector<std::string_view> Characters(std::string_view text) {
 }  // namespace
 
 bool MatchPattern(std::string_view pattern_text, std::string_view value_text) {
+  if (pattern_text.find_first_of("%_") == std::string_view::npos) return pattern_text == value_text;
   // LIKE matching with backtracking on the last %. Wildcards are tested before
   // literal equality, so a pattern % also matches a literal % in the value.
   const auto pattern = Characters(pattern_text);
@@ -328,10 +330,25 @@ void ExportCount(std::optional<int64_t> count, ArrowArrayStream* out) {
   Publish(schema, array, out);
 }
 
-void GetObjects(const std::vector<CatalogEntry>& entries, const ObjectFilter& filter, ArrowArrayStream* out) {
-  // Catalogs and schemas exist even when empty.
-  std::map<std::string, std::set<std::string>> schemas{{"quixote", {"main", "temp"}}};
-  for (const auto& e : entries) schemas[e.catalog].insert(e.schema);
+void GetObjects(const Session& session, const ObjectFilter& filter, ArrowArrayStream* out) {
+  // The snapshot owns the names and schemas until the Arrow result is built.
+  const auto snapshot = detail::CatalogAccess::Get(session)->Snapshot();
+  struct Object {
+    const detail::StoredCatalogObject& entry;
+    bool is_temp;
+  };
+  std::map<std::string_view, std::map<std::string_view, std::vector<Object>>> schemas;
+  schemas["quixote"]["main"];
+  schemas["quixote"]["temp"];
+  auto index = [&](const detail::DatabaseCatalog::Version& version, bool is_temp) {
+    for (const auto& [_, entry] : *version) {
+      auto& tables = schemas[entry.catalog][entry.schema];
+      if (filter.depth == ADBC_OBJECT_DEPTH_TABLES || filter.depth == ADBC_OBJECT_DEPTH_ALL)
+        tables.push_back({entry, is_temp});
+    }
+  };
+  index(snapshot.main, false);
+  index(snapshot.temp, true);
 
   SchemaOwner schema;
   ObjectsSchema(&schema.value);
@@ -348,7 +365,7 @@ void GetObjects(const std::vector<CatalogEntry>& entries, const ObjectFilter& fi
       continue;
     }
     auto* schema_item = schema_list->children[0];
-    for (const auto& db_schema : db_schemas) {
+    for (const auto& [db_schema, tables] : db_schemas) {
       if (!Matches(filter.db_schema, db_schema)) continue;
       AppendString(schema_item->children[0], db_schema);
       auto* table_list = schema_item->children[1];
@@ -357,15 +374,22 @@ void GetObjects(const std::vector<CatalogEntry>& entries, const ObjectFilter& fi
         Finish(schema_item);
         continue;
       }
-      for (const auto& entry : entries) {
-        if (entry.catalog != catalog || entry.schema != db_schema) continue;
+      for (const auto& [entry, is_temp] : tables) {
         if (!Matches(filter.table_name, entry.name)) continue;
         if (filter.table_types) {
-          const auto kind = KindName(entry.kind);
+          const auto kind = KindName(entry.kind());
           if (std::none_of(filter.table_types->begin(), filter.table_types->end(),
                            [&](const std::string& t) { return t == kind; })) continue;
         }
-        AppendTable(table_list->children[0], entry, filter);
+        std::optional<Schema> resolved;
+        if (filter.depth == ADBC_OBJECT_DEPTH_ALL && entry.kind() == CatalogObjectKind::View) {
+          try {
+            resolved = sql::ResolveCatalogObjectSchema(session, snapshot, entry, is_temp);
+          } catch (const EngineError&) {
+            // Like Session::ListTables, retain the stored schema for a broken view.
+          }
+        }
+        AppendTable(table_list->children[0], entry, resolved ? *resolved : entry.table_schema(), filter);
       }
       Finish(table_list);
       Finish(schema_item);

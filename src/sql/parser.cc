@@ -8,6 +8,7 @@
 #include <charconv>
 #include <limits>
 #include <unordered_set>
+#include <utility>
 
 namespace quixote::sql {
 namespace {
@@ -205,6 +206,13 @@ std::vector<Token> Tokenize(std::string_view input) {
   }
   tokens.push_back({TokKind::Eof, {}, {}, {line, col}, input.size(), input.size()});
   return tokens;
+}
+
+// An initializer_list holds const elements, so assigning it to args copies
+// every subtree. Move each operand once, even in a long left-associative chain.
+void SetArgs(ExprAst& expr, auto&&... operands) {
+  expr.args.reserve(sizeof...(operands));
+  (expr.args.push_back(std::forward<decltype(operands)>(operands)), ...);
 }
 
 class Parser {
@@ -1218,7 +1226,7 @@ class Parser {
         both.kind = ExprKind::Binary;
         both.pos = p;
         both.text = "and";
-        both.args = {self(self, lo, mid), self(self, mid, hi)};
+        SetArgs(both, self(self, lo, mid), self(self, mid, hi));
         FinalizeExpr(both);
         return both;
       };
@@ -1228,7 +1236,7 @@ class Parser {
     eq.kind = ExprKind::Binary;
     eq.pos = p;
     eq.text = "=";
-    eq.args = {std::move(lhs), std::move(rhs)};
+    SetArgs(eq, std::move(lhs), std::move(rhs));
     FinalizeExpr(eq);
     return eq;
   }
@@ -1246,7 +1254,7 @@ class Parser {
       e.kind = ExprKind::Binary;
       e.pos = p;
       e.text = "or";
-      e.args = {std::move(left), ParseAnd()};
+      SetArgs(e, std::move(left), ParseAnd());
       FinalizeExpr(e);
       left = std::move(e);
     }
@@ -1263,7 +1271,7 @@ class Parser {
       e.kind = ExprKind::Binary;
       e.pos = p;
       e.text = "and";
-      e.args = {std::move(left), ParseNot()};
+      SetArgs(e, std::move(left), ParseNot());
       FinalizeExpr(e);
       left = std::move(e);
     }
@@ -1284,7 +1292,7 @@ class Parser {
       e.kind = ExprKind::Unary;
       e.pos = p;
       e.text = "not";
-      e.args = {ParseNot()};
+      SetArgs(e, ParseNot());
       FinalizeExpr(e);
       return e;
     }
@@ -1304,7 +1312,7 @@ class Parser {
           e.kind = ExprKind::IsNull;
           e.pos = p;
           e.flag = neg;
-          e.args = {std::move(left)};
+          SetArgs(e, std::move(left));
           FinalizeExpr(e);
           left = std::move(e);
           continue;
@@ -1316,7 +1324,7 @@ class Parser {
           e.pos = p;
           e.flag = neg;
           e.flag2 = expected;
-          e.args = {std::move(left)};
+          SetArgs(e, std::move(left));
           FinalizeExpr(e);
           left = std::move(e);
           continue;
@@ -1327,7 +1335,7 @@ class Parser {
           e.kind = ExprKind::Binary;
           e.pos = p;
           e.text = neg ? "is_not_distinct_from" : "is_distinct_from";
-          e.args = {std::move(left), ParsePattern()};
+          SetArgs(e, std::move(left), ParsePattern());
           FinalizeExpr(e);
           left = std::move(e);
           continue;
@@ -1349,7 +1357,7 @@ class Parser {
         e.pos = p;
         e.flag = negated;
         e.flag2 = sym;
-        e.args = {std::move(left), std::move(low), std::move(high)};
+        SetArgs(e, std::move(left), std::move(low), std::move(high));
         FinalizeExpr(e);
         left = std::move(e);
         continue;
@@ -1368,7 +1376,7 @@ class Parser {
         e.flag = negated;
         e.flag2 = ilike;
         e.extra = std::move(esc);
-        e.args = {std::move(left), std::move(pat)};
+        SetArgs(e, std::move(left), std::move(pat));
         FinalizeExpr(e);
         left = std::move(e);
         continue;
@@ -1383,7 +1391,7 @@ class Parser {
           e.kind = ExprKind::InSubquery;
           e.pos = p;
           e.flag = negated;
-          e.args = {std::move(left)};
+          SetArgs(e, std::move(left));
           e.subquery = std::move(sub);
           FinalizeExpr(e);
           left = std::move(e);
@@ -1418,7 +1426,7 @@ class Parser {
             e.pos = p;
             e.text = std::move(op);
             e.flag = is_all;
-            e.args = {std::move(left)};
+            SetArgs(e, std::move(left));
             e.subquery = std::move(sub);
             FinalizeExpr(e);
             left = std::move(e);
@@ -1436,7 +1444,7 @@ class Parser {
             neg_ast.kind = ExprKind::Unary;
             neg_ast.pos = p;
             neg_ast.text = "not";
-            neg_ast.args = {std::move(conj)};
+            SetArgs(neg_ast, std::move(conj));
             FinalizeExpr(neg_ast);
             conj = std::move(neg_ast);
           }
@@ -1447,7 +1455,7 @@ class Parser {
         e.kind = ExprKind::Binary;
         e.pos = p;
         e.text = std::move(op);
-        e.args = {std::move(left), std::move(rhs)};
+        SetArgs(e, std::move(left), std::move(rhs));
         FinalizeExpr(e);
         left = std::move(e);
         continue;
@@ -1477,7 +1485,7 @@ class Parser {
         e.kind = ExprKind::Binary;
         e.pos = p;
         e.text = negated ? "not_similar_to" : "similar_to";
-        e.args = {std::move(left), std::move(pat)};
+        SetArgs(e, std::move(left), std::move(pat));
         FinalizeExpr(e);
         left = std::move(e);
         continue;
@@ -1488,7 +1496,7 @@ class Parser {
         e.kind = ExprKind::Binary;
         e.pos = p;
         e.text = std::move(op);
-        e.args = {std::move(left), ParseConcat()};
+        SetArgs(e, std::move(left), ParseConcat());
         FinalizeExpr(e);
         left = std::move(e);
         continue;
@@ -1508,7 +1516,7 @@ class Parser {
       e.kind = ExprKind::Binary;
       e.pos = p;
       e.text = "||";
-      e.args = {std::move(left), ParseAdd()};
+      SetArgs(e, std::move(left), ParseAdd());
       FinalizeExpr(e);
       left = std::move(e);
     }
@@ -1526,7 +1534,7 @@ class Parser {
       e.kind = ExprKind::Binary;
       e.pos = p;
       e.text = std::move(op);
-      e.args = {std::move(left), ParseMul()};
+      SetArgs(e, std::move(left), ParseMul());
       FinalizeExpr(e);
       left = std::move(e);
     }
@@ -1544,7 +1552,7 @@ class Parser {
       e.kind = ExprKind::Binary;
       e.pos = p;
       e.text = std::move(op);
-      e.args = {std::move(left), ParseUnary()};
+      SetArgs(e, std::move(left), ParseUnary());
       FinalizeExpr(e);
       left = std::move(e);
     }
@@ -1562,7 +1570,7 @@ class Parser {
       e.kind = ExprKind::Unary;
       e.pos = p;
       e.text = "-";
-      e.args = {std::move(arg)};
+      SetArgs(e, std::move(arg));
       FinalizeExpr(e);
       return e;
     }
@@ -1617,7 +1625,7 @@ class Parser {
         ExprAst sub;
         sub.kind = ExprKind::Subscript;
         sub.pos = p;
-        sub.args = {std::move(expr), std::move(idx)};
+        SetArgs(sub, std::move(expr), std::move(idx));
         FinalizeExpr(sub);
         expr = std::move(sub);
       } else {
@@ -1826,14 +1834,14 @@ class Parser {
           canonical == "minute" || canonical == "second" || canonical == "dayofweek" ||
           canonical == "isodow" || canonical == "dayofyear" || canonical == "epoch") {
         call.text = std::move(canonical);
-        call.args = {std::move(arg)};
+        SetArgs(call, std::move(arg));
       } else {
         ExprAst unit;
         unit.kind = ExprKind::String;
         unit.pos = p;
         unit.text = field;
         call.text = "date_part";
-        call.args = {std::move(unit), std::move(arg)};
+        SetArgs(call, std::move(unit), std::move(arg));
       }
       FinalizeExpr(call);
       return call;
@@ -1970,7 +1978,7 @@ class Parser {
           fname.kind = ExprKind::String;
           fname.pos = p;
           fname.text = std::move(field);
-          access.args = {std::move(col), std::move(fname)};
+          SetArgs(access, std::move(col), std::move(fname));
           FinalizeExpr(access);
           col = std::move(access);
         }

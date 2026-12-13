@@ -3,6 +3,7 @@
 // the C boundary and converts exceptions to ADBC status codes.
 #include "adbc/internal.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -907,15 +908,14 @@ bool ProducesRows(const sql::StatementAst& stmt) {
 
 const Table& ToTable(BoundData& bound) {
   if (!bound.table) {
-    const Schema schema = detail::interop::ReadSchema(&bound.schema);
+    Schema schema = detail::interop::ReadSchema(&bound.schema);
     bound.converted.reserve(bound.batches.size());
     for (size_t i = bound.converted.size(); i < bound.batches.size(); ++i) {
-      detail::interop::Owned<ArrowSchema> copy;
-      if (ArrowSchemaDeepCopy(&bound.schema, &copy.value) != NANOARROW_OK) Fail(ADBC_STATUS_INTERNAL, "out of memory");
-      bound.converted.push_back(ImportArray(&copy.value, &bound.batches[i]));  // consumes both on success; push_back cannot throw after reserve
+      // ReadArray borrows the binding's schema and takes only the array on
+      // success. The reserved slot keeps that batch available for retries.
+      bound.converted.push_back(detail::interop::ReadArray(&bound.schema, &bound.batches[i]));
     }
-    std::vector<Batch> batches = bound.converted;
-    bound.table = Table::FromBatches(schema, std::move(batches));
+    bound.table = Table::FromBatches(std::move(schema), bound.converted);
     bound.converted.clear();
   }
   return *bound.table;
@@ -1418,7 +1418,7 @@ AdbcStatusCode QxConnectionGetObjects(AdbcConnection* connection, int depth, con
       filter.table_types.emplace();
       for (auto** t = table_type; *t; ++t) filter.table_types->emplace_back(*t);
     }
-    GetObjects(conn->session->ListTables(), filter, out);
+    GetObjects(*conn->session, filter, out);
   });
 }
 
@@ -1430,25 +1430,25 @@ AdbcStatusCode QxConnectionGetTableSchema(AdbcConnection* connection, const char
     if (!schema) Fail(ADBC_STATUS_INVALID_ARGUMENT, "output schema is null");
     auto cat = detail::CatalogAccess::Get(*conn->session);
     const auto snapshot = cat->Snapshot();
-    auto resolve = [&](const detail::StoredCatalogObject& obj, bool is_temp) {
-      Schema resolved = sql::ResolveCatalogObjectSchema(*conn->session, snapshot, obj, is_temp);
-      detail::interop::WriteSchema(resolved, schema);
-    };
-    if (!catalog && !db_schema) {
-      // The table SQL would read: a temporary name shadows a main one.
-      if (auto temp = snapshot.FindTemp(name)) { resolve(*temp, true); return; }
-      if (auto main = snapshot.FindMain("", name)) { resolve(*main, false); return; }
-      Fail(ADBC_STATUS_NOT_FOUND, "table not found: " + std::string(name));
-    }
-    const auto check_version = [&](const detail::DatabaseCatalog::Version& ver, bool is_temp) -> bool {
-      for (const auto& [_, obj] : *ver) {
-        if (catalog && detail::FoldAscii(obj.catalog) != detail::FoldAscii(catalog)) continue;
-        if (db_schema && detail::FoldAscii(obj.schema) != detail::FoldAscii(db_schema)) continue;
-        if (detail::FoldAscii(obj.name) != detail::FoldAscii(name)) continue;
-        resolve(obj, is_temp);
-        return true;
+    const auto folded_name = detail::FoldAscii(name);
+    const auto folded_catalog = catalog ? detail::FoldAscii(catalog) : std::string{};
+    const auto check_version = [&](const detail::DatabaseCatalog::Version& ver, bool is_temp) {
+      const auto& db = is_temp ? snapshot.temp_catalog : snapshot.main_catalog;
+      if (catalog && detail::FoldAscii(db->default_catalog()) != folded_catalog) return false;
+      auto it = ver->end();
+      if (catalog && !db_schema) {
+        // A catalog alone can match a table in any of its schemas.
+        it = std::ranges::find_if(*ver, [&](const auto& entry) { return entry.first.second == folded_name; });
+      } else {
+        it = ver->find({detail::FoldAscii(db_schema ? db_schema : db->default_schema()), folded_name});
       }
-      return false;
+      if (it == ver->end()) return false;
+      const auto& obj = it->second;
+      if (obj.kind() == CatalogObjectKind::View)
+        detail::interop::WriteSchema(sql::ResolveCatalogObjectSchema(*conn->session, snapshot, obj, is_temp), schema);
+      else
+        detail::interop::WriteSchema(obj.table_schema(), schema);
+      return true;
     };
     if (check_version(snapshot.temp, true) || check_version(snapshot.main, false)) return;
     Fail(ADBC_STATUS_NOT_FOUND, "table not found: " + std::string(name));
