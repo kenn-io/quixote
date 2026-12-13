@@ -16,6 +16,9 @@ struct DecimalProduct {
 std::optional<DecimalProduct> BindDecimalProduct(const BoundExpr& sum);
 std::optional<DecimalProduct> BindDecimalProduct(const BoundPlan&);
 
+bool AccumulateDecimalChain(const BoundExpr& product, std::span<const Column>, uint64_t begin,
+                            uint64_t count, Selection, DecimalSum&, Accumulator&);
+
 struct Vector;
 using EvaluateOperand = Vector (*)(KernelScratch&, const BoundExpr&, std::span<const Column>,
                                    uint64_t, uint64_t, Selection, bool);

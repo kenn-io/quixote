@@ -37,87 +37,28 @@ bool DecidedByArm(const BoundExpr& e) {
   return CannotFail(e);
 }
 
-// Bind literal comparisons left over after the leading scan ranges. Keep
-// bounds wide until the intersection with the physical column is known.
-std::optional<IntegerRange> BindIntegerRange(const BoundExpr& expr, std::span<const Column> input,
-                                             uint64_t begin) {
-  if (expr.op != Op::Less && expr.op != Op::LessEqual && expr.op != Op::Equal &&
-      expr.op != Op::NotEqual && expr.op != Op::Between) return {};
-  const auto* field = expr.left.get();
-  const auto* literal = expr.right.get();
-  const bool reversed = field->op == Op::Literal && expr.op != Op::Between;
-  if (reversed) std::swap(field, literal);
-  if (literal->op != Op::Literal || (expr.op == Op::Between && expr.otherwise->op != Op::Literal))
-    return {};
-  // Only remove a cast that is exact for every input value.
-  if (field->op == Op::Cast && field->left->type.integer_bits() &&
-      field->type.integer_bits() > field->left->type.integer_bits() &&
-      (!field->type.is_unsigned_integer() || field->left->type.is_unsigned_integer()))
-    field = field->left.get();
-  if (field->op != Op::Column) return {};
-  const auto& col = input[field->column];
-  const auto& type = field->type;
-  unsigned width = type.integer_bits() / 8;
-  if (type.is_date() || type.is_time() || type.id() == TypeId::Timestamp) width = ValueBitWidth(type) / 8;
-  if (type.id() == TypeId::Decimal128 && type.scale() == literal->type.scale() &&
-      (expr.op != Op::Between || type.scale() == expr.otherwise->type.scale()))
-    width = col.value_width;
-  if (!width) return {};
-  const Int128 size = Int128{1} << (8 * width);
-  const Int128 minimum = type.is_unsigned_integer() ? 0 : -size / 2;
-  const Int128 maximum = minimum + size - 1;
-  const Int128 value = LiteralNumber(*literal);
-  Int128 low = minimum, high = maximum;
-  if (expr.op == Op::Between) {
-    low = value;
-    high = LiteralNumber(*expr.otherwise);
-    if (expr.value && low > high) std::swap(low, high);
-  } else if (expr.op == Op::NotEqual) {
-    // The complement of one value is a single wrapping unsigned interval.
-    if (minimum <= value && value <= maximum) {
-      low = value + 1;
-      high = low + size - 2;
-    }
-  } else if (expr.op == Op::Equal) low = high = value;
-  else if (reversed) low = value + (expr.op == Op::Less);
-  else high = value - (expr.op == Op::Less);
-  if (expr.op != Op::NotEqual) {
-    low = std::max(low, minimum);
-    high = std::min(high, maximum);
-    if (low > high) return IntegerRange{};
-  }
-  const auto offset = col.offset + begin;
-  const auto* valid = col.validity.size() ? reinterpret_cast<const uint8_t*>(col.validity.data()) : nullptr;
-  return IntegerRange{col.values.data() + offset * width, valid, offset, width,
-                      static_cast<uint64_t>(low), static_cast<uint64_t>(high - low)};
-}
-
-// Only true lanes survive a filter, so AND and OR combine the true bits even
-// when the other operand is null. All leaves must bind before writing any rows.
 std::optional<size_t> SelectCompound(const BoundExpr& expr, std::span<const Column> input,
-                                     uint64_t begin, uint64_t count, uint32_t* rows) {
-  // Keep small trees on the stack. Larger ones use the existing arm-by-arm path.
-  std::array<IntegerRange, 8> leaves;
-  size_t used = 0;
-  auto bind = [&](auto&& self, const BoundExpr& e) -> bool {
-    if (e.op == Op::And || e.op == Op::Or) return self(self, *e.left) && self(self, *e.right);
-    if (used == leaves.size()) return false;
-    const auto range = BindIntegerRange(e, input, begin);
-    if (!range) return false;
-    leaves[used++] = *range;
-    return true;
-  };
-  if (!bind(bind, expr)) return {};
-  return CompactMasks(count, reinterpret_cast<std::byte*>(rows), [&](size_t row, unsigned n) {
-    size_t next = 0;
-    auto mask = [&](auto&& self, const BoundExpr& e) -> uint64_t {
-      if (e.op != Op::And && e.op != Op::Or) return leaves[next++].Mask(row, n);
-      const auto left = self(self, *e.left);
-      const auto right = self(self, *e.right);
-      return e.op == Op::And ? left & right : left | right;
-    };
-    return mask(mask, expr);
-  });
+                                     uint64_t begin, uint64_t count, std::span<uint32_t> rows,
+                                     bool all) {
+  PredicateMask predicate;
+  if (!predicate.Bind(expr, input, begin)) return {};
+  if (all || rows.size() == count) {
+    return CompactMasks(count, reinterpret_cast<std::byte*>(rows.data()),
+                        [&](size_t row, unsigned n) { return predicate.Mask(row, n); });
+  }
+  // Visit only words containing survivors. Each test consumes its input
+  // position before the in-place write can reach it.
+  size_t selected = 0;
+  for (size_t i = 0; i < rows.size();) {
+    const uint64_t base = rows[i] & ~uint32_t{63};
+    auto mask = predicate.Mask(base, std::min<uint64_t>(64, count - base));
+    do {
+      const uint32_t row = rows[i++];
+      rows[selected] = row;
+      selected += (mask >> (row - base)) & 1;
+    } while (i < rows.size() && rows[i] < base + 64);
+  }
+  return selected;
 }
 
 // Narrows `rows[0, active)`, ascending row numbers, to those where `predicate`
@@ -125,7 +66,6 @@ std::optional<size_t> SelectCompound(const BoundExpr& expr, std::span<const Colu
 // every row of the batch: `rows` holds nothing yet and `active` is `count`.
 uint64_t Narrow(KernelScratch& scratch, const BoundExpr& predicate, std::span<const Column> input,
                 uint64_t begin, uint64_t count, uint32_t* rows, uint64_t active, bool all) {
-  if (auto matched = SelectColumnPairs(predicate, input, begin, count, std::span(rows, active), all)) return *matched;
   if (predicate.op == Op::Equal || predicate.op == Op::NotEqual) {
     auto* field = predicate.left.get();
     auto* literal = predicate.right.get();
@@ -166,8 +106,12 @@ uint64_t Narrow(KernelScratch& scratch, const BoundExpr& predicate, std::span<co
     return CompactMasks(count, reinterpret_cast<std::byte*>(rows),
                         [&](size_t row, unsigned n) { return range->Mask(row, n); });
   }
-  if (all && (predicate.op == Op::And || predicate.op == Op::Or)) {
-    if (auto matched = SelectCompound(predicate, input, begin, count, rows)) return *matched;
+  const bool pair = predicate.left && predicate.right &&
+      predicate.left->op == Op::Column && predicate.right->op == Op::Column;
+  if (pair || predicate.op == Op::And || predicate.op == Op::Or ||
+      predicate.op == Op::Not || predicate.op == Op::IsIn) {
+    if (auto matched = SelectCompound(predicate, input, begin, count, {rows, active}, all))
+      return *matched;
   }
   if ((predicate.op == Op::IsNull || predicate.op == Op::IsNotNull) &&
       predicate.left->op == Op::Column) {
@@ -270,30 +214,43 @@ Column GatherColumn(const std::shared_ptr<QueryBudget>& budget, const Field& fie
   if (field.type.has_byte_offsets())
     return GatherStrings(budget, column, selection);
   if (selection.empty()) return {};
-  if (preserve_storage && column.value_width && field.type.precision() <= 18) {
-    const auto width = column.value_width;
-    OutputColumn output(budget, field, selection.size(), width);
+  // Nullability belongs to the schema. A batch with no nulls needs no
+  // output bitmap, even when another batch of the same field has nulls.
+  const Field storage{"", field.type, field.nullable && column.validity.size(), {}};
+  const bool narrow = preserve_storage && column.value_width && field.type.precision() <= 18;
+  if (field.type != Type::Boolean && (!column.value_width || narrow)) {
+    // A gather that preserves the representation only needs the physical
+    // width. In particular, narrow integers need no per-row type switch.
+    OutputColumn output(budget, storage, selection.size(), column.value_width);
     const auto* validity = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
-    const auto* values = column.values.data();
-    // Fixed widths let each copy compile to one load and store.
     const auto gather = [&]<std::size_t W>() {
-      for (std::size_t row = 0; row < selection.size(); ++row) {
-        const auto index = column.offset + selection[row];
-        const bool valid = !validity || bits::GetBit(validity, index);
-        std::byte value[W] = {};
-        if (valid) std::memcpy(value, values + index * W, W);
-        std::memcpy(output.data + row * W, value, W);
+      const auto* values = column.values.data() + column.offset * W;
+      if (!validity) {
+        for (size_t row = 0; row < selection.size(); ++row)
+          std::memcpy(output.data + row * W, values + selection[row] * W, W);
+        return;
+      }
+      for (size_t row = 0; row < selection.size(); ++row) {
+        const auto index = selection[row];
+        const bool valid = bits::GetBit(validity, column.offset + index);
+        if (valid) std::memcpy(output.data + row * W, values + index * W, W);
+        else std::memset(output.data + row * W, 0, W);
         if (output.valid) bits::SetBitTo(output.valid, row, valid);
       }
     };
-    if (width == 8) gather.template operator()<8>();
-    else if (width == 4) gather.template operator()<4>();
-    else throw EngineError(ErrorCode::Internal, "unsupported private decimal width");
+    switch (narrow ? column.value_width : ValueBitWidth(field.type) / 8) {
+      case 1: gather.template operator()<1>(); break;
+      case 2: gather.template operator()<2>(); break;
+      case 4: gather.template operator()<4>(); break;
+      case 8: gather.template operator()<8>(); break;
+      case 16: gather.template operator()<16>(); break;
+      default: throw EngineError(ErrorCode::Internal, "unsupported gather width");
+    }
     auto result = output.Finish();
-    result.value_width = width;
+    result.value_width = column.value_width;
     return result;
   }
-  OutputColumn output(budget, field, selection.size());
+  OutputColumn output(budget, storage, selection.size());
   const auto vector = ColumnVector(field.type, column);
   VisitTypedValues(field.type, vector, [&](auto get) {
     VisitValidity(vector, [&](auto valid) {

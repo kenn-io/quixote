@@ -77,6 +77,16 @@ uint64_t RangeMaskAvx2(const RangeColumn& col, const std::byte* data, unsigned c
 
 uint64_t PairMaskAvx2(const std::byte* a, const std::byte* b, unsigned width, unsigned n, bool less) noexcept {
   uint64_t mask = 0;
+  if (width == 4 && n == 64) {
+    auto compare = [&](unsigned i) -> uint64_t {
+      auto x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + 4*i));
+      auto y = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 4*i));
+      auto bits = less ? _mm256_cmpgt_epi32(y, x) : _mm256_cmpeq_epi32(x, y);
+      return _mm256_movemask_ps(_mm256_castsi256_ps(bits));
+    };
+    return compare(0) | compare(8) << 8 | compare(16) << 16 | compare(24) << 24 |
+        compare(32) << 32 | compare(40) << 40 | compare(48) << 48 | compare(56) << 56;
+  }
   unsigned lanes = 32 / width;
   for (unsigned i = 0; i + lanes <= n; i += lanes) {
     auto x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + width*i));

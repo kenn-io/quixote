@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "scan_predicate.h"
+#include "kernels_ext.h"
 #include <algorithm>
 #include <bit>
 #include <cstring>
@@ -278,86 +279,175 @@ void SplitScanConjunctions(BoundPlan& plan) {
   if (positive && negative != terms.end()) std::rotate(negative, negative + 1, terms.end());
 }
 
-std::optional<size_t> SelectColumnPairs(const BoundExpr& expr, std::span<const Column> input,
-    uint64_t begin, uint64_t count, std::span<uint32_t> output, bool all_rows) {
-  // A comparison with an integer literal often widens a small flag column.
-  // Compare in the promoted type without materializing the cast or narrowing
-  // an out-of-range literal. Earlier range filters can leave sparse positions.
-  if (expr.op == Op::Equal || expr.op == Op::NotEqual) {
-    auto* field = expr.left.get();
-    auto* literal = expr.right.get();
-    if (field->op == Op::Literal) std::swap(field, literal);
-    if (field->op == Op::Cast && (field->type == Type::Int32 || field->type == Type::Int64) &&
-        field->left->op == Op::Column && literal->op == Op::Literal && literal->type == field->type &&
-        (field->left->type == Type::Int8 || field->left->type == Type::Int16)) {
-      const auto& column = input[field->left->column];
-      const auto* valid = column.validity.size() ?
-          reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
-      auto select = [&]<class T>() {
-        size_t used = 0;
-        for (size_t i = 0; i < output.size(); ++i) {
-          const auto row = all_rows ? static_cast<uint32_t>(i) : output[i];
-          const auto index = column.offset + begin + row;
-          if (valid && !bits::GetBit(valid, index)) continue;
-          T value;
-          std::memcpy(&value, column.values.data() + index * sizeof(T), sizeof(T));
-          output[used] = row;
-          used += (value == literal->value) == (expr.op == Op::Equal);
-        }
-        return used;
-      };
-      return field->left->type == Type::Int8 ? select.template operator()<int8_t>() :
-                                             select.template operator()<int16_t>();
+namespace {
+const BoundExpr* PhysicalColumn(const BoundExpr* field) {
+  // Only remove a cast that is exact for every input value.
+  if (field->op == Op::Cast && field->left->type.integer_bits() &&
+      field->type.integer_bits() > field->left->type.integer_bits() &&
+      (!field->type.is_unsigned_integer() || field->left->type.is_unsigned_integer()))
+    field = field->left.get();
+  return field;
+}
+
+const uint8_t* Validity(const Column& column) {
+  return column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+}
+}
+
+// Bind literal comparisons left over after the leading scan ranges. Keep
+// bounds wide until the intersection with the physical column is known.
+std::optional<IntegerRange> BindIntegerRange(const BoundExpr& expr, std::span<const Column> input,
+                                             uint64_t begin) {
+  if (expr.op != Op::Less && expr.op != Op::LessEqual && expr.op != Op::Equal &&
+      expr.op != Op::NotEqual && expr.op != Op::Between) return {};
+  const auto* field = expr.left.get();
+  const auto* literal = expr.right.get();
+  const bool reversed = field->op == Op::Literal && expr.op != Op::Between;
+  if (reversed) std::swap(field, literal);
+  if (literal->op != Op::Literal || (expr.op == Op::Between && expr.otherwise->op != Op::Literal))
+    return {};
+  field = PhysicalColumn(field);
+  if (field->op != Op::Column) return {};
+  const auto& col = input[field->column];
+  const auto& type = field->type;
+  unsigned width = type.integer_bits() / 8;
+  if (type.is_date() || type.is_time() || type.id() == TypeId::Timestamp) width = ValueBitWidth(type) / 8;
+  if (type.id() == TypeId::Decimal128 && type.scale() == literal->type.scale() &&
+      (expr.op != Op::Between || type.scale() == expr.otherwise->type.scale()))
+    width = col.value_width;
+  if (!width) return {};
+  const auto offset = col.offset + begin;
+  const Int128 size = Int128{1} << (8 * width);
+  const Int128 minimum = type.is_unsigned_integer() ? 0 : -size / 2;
+  const Int128 maximum = minimum + size - 1;
+  const Int128 value = LiteralNumber(*literal);
+  Int128 low = minimum, high = maximum;
+  if (expr.op == Op::Between) {
+    low = value;
+    high = LiteralNumber(*expr.otherwise);
+    if (expr.value && low > high) std::swap(low, high);
+  } else if (expr.op == Op::NotEqual) {
+    // The complement of one value is a single wrapping unsigned interval.
+    if (minimum <= value && value <= maximum) {
+      low = value + 1;
+      high = low + size - 2;
     }
+  } else if (expr.op == Op::Equal) low = high = value;
+  else if (reversed) low = value + (expr.op == Op::Less);
+  else high = value - (expr.op == Op::Less);
+  if (expr.op != Op::NotEqual) {
+    low = std::max(low, minimum);
+    high = std::min(high, maximum);
+    if (low > high) return IntegerRange{nullptr, Validity(col), offset, 0, 0, 0};
   }
-  struct Pair {
-    const Column *a, *b;
-    unsigned width;
-    bool less, invert;
-  };
-  std::array<Pair, 4> pairs;
+  return IntegerRange{col.values.data() + offset * width, Validity(col), offset, width,
+                      static_cast<uint64_t>(low), static_cast<uint64_t>(high - low)};
+}
+
+bool PredicateMask::Bind(const BoundExpr& expr, std::span<const Column> input, uint64_t begin) {
+  size_ = 0;
+  begin_ = begin;
   size_t size = 0;
-  auto bind = [&](auto&& self, const BoundExpr& e) -> bool {
-    if (e.op == Op::And) return self(self, *e.left) && self(self, *e.right);
-    if (size == pairs.size() || (e.op != Op::Less && e.op != Op::LessEqual &&
-        e.op != Op::Equal && e.op != Op::NotEqual)) return false;
-    if (e.left->op != Op::Column || e.right->op != Op::Column) return false;
-    auto type = e.left->type;
-    if (type != Type::Int32 && type != Type::Date32 && type != Type::Int64) return false;
-    const auto* a = &input[e.left->column];
-    const auto* b = &input[e.right->column];
-    if (e.op == Op::LessEqual) std::swap(a,b);
-    pairs[size++] = {a, b, type == Type::Int64 ? 8u : 4u, e.op == Op::Less || e.op == Op::LessEqual,
-                     e.op == Op::NotEqual || e.op == Op::LessEqual};
+  auto bind = [&](auto&& self, const BoundExpr& e, bool invert) -> bool {
+    // Push NOT through AND/OR. At a leaf, complement only the known
+    // values: a null comparison is neither true nor false.
+    if (e.op == Op::Not) return self(self, *e.left, !invert);
+    if (e.op == Op::And || e.op == Op::Or) {
+      if (!self(self, *e.left, invert) || !self(self, *e.right, invert)) return false;
+      steps_[size_++] = (e.op == Op::And) != invert ? Step::And : Step::Or;
+      return true;
+    }
+    if (size == leaves_.size()) return false;
+    auto& leaf = leaves_[size++];
+    steps_[size_++] = Step::Leaf;
+    leaf.invert = invert;
+    if (auto range = BindIntegerRange(e, input, begin)) {
+      leaf.op = Op::Between;
+      leaf.range = *range;
+      return true;
+    }
+    if (!e.left) return false;
+    auto* field = PhysicalColumn(e.left.get());
+    if (field->op != Op::Column) return false;
+    const auto& column = input[field->column];
+    auto offset = column.offset + begin;
+    leaf.op = e.op;
+    if (e.op == Op::IsNull || e.op == Op::IsNotNull) {
+      leaf.range = {nullptr, Validity(column), offset, 0, 0, 0};
+      return true;
+    }
+    const auto& type = field->type;
+    unsigned width = type.integer_bits() / 8;
+    if (e.op == Op::IsIn) {
+      if (!width || e.membership->integers.size() > 8) return false;
+      // Membership values are sorted. Discard unrepresentable literals
+      // before comparing in the physical width, including widened probes.
+      leaf.members = e.membership->integers;
+      while (!leaf.members.empty() && !FitsInteger(leaf.members.front(), type))
+        leaf.members = leaf.members.subspan(1);
+      while (!leaf.members.empty() && !FitsInteger(leaf.members.back(), type))
+        leaf.members = leaf.members.first(leaf.members.size() - 1);
+      if (invert && e.membership->has_null) {
+        // A miss is unknown and a hit is false under NOT IN.
+        leaf.members = {};
+        leaf.invert = false;
+      }
+    } else {
+      if ((e.op != Op::Less && e.op != Op::LessEqual && e.op != Op::Equal && e.op != Op::NotEqual) ||
+          e.left->op != Op::Column || e.right->op != Op::Column || e.right->type != type ||
+          (type != Type::Int32 && type != Type::Date32 && type != Type::Int64)) return false;
+      width = type == Type::Int64 ? 8 : 4;
+      leaf.other = &input[e.right->column];
+      leaf.invert ^= e.op == Op::LessEqual || e.op == Op::NotEqual;
+    }
+    leaf.range = {column.values.data() + offset * width, Validity(column), offset, width, 0, 0};
     return true;
   };
-  if (!bind(bind, expr)) return {};
-  size_t used = 0, read = 0;
-  for (uint64_t row = 0; row < count; row += 64) {
-    unsigned n = std::min<uint64_t>(64, count - row);
-    uint64_t mask = UINT64_MAX >> (64 - n);
-    if (!all_rows) {
-      mask = 0;
-      while (read < output.size() && output[read] < row + n)
-        mask |= uint64_t{1} << (output[read++] - row);
+  return bind(bind, expr, false);
+}
+
+uint64_t PredicateMask::Leaf::Mask(uint64_t begin, size_t row, unsigned count) const noexcept {
+  uint64_t valid = UINT64_MAX >> (64 - count);
+  if (range.validity) valid &= ValidityMask(range.validity, range.offset + row, count);
+  if (op == Op::IsNull || op == Op::IsNotNull)
+    return (op == Op::IsNotNull) != invert ? valid : ~valid & (UINT64_MAX >> (64 - count));
+  uint64_t matches = 0;
+  if (op == Op::Between || op == Op::IsIn) {
+    auto test = range;
+    test.validity = nullptr;
+    if (op == Op::Between) {
+      matches = test.Mask(row, count);
+    } else {
+      for (auto value : members) {
+        test.lower = static_cast<uint64_t>(value);
+        matches |= test.Mask(row, count);
+      }
     }
-    for (const auto& pair : std::span(pairs).first(size)) {
-      if (!mask) break;
-      auto a = pair.a->offset + begin + row, b = pair.b->offset + begin + row;
-      uint64_t bits = PairMask(pair.a->values.data() + a * pair.width,
-          pair.b->values.data() + b * pair.width, pair.width, n, pair.less);
-      mask &= pair.invert ? ~bits : bits;
-      if (pair.a->validity.size())
-        mask &= ValidityMask(reinterpret_cast<const uint8_t*>(pair.a->validity.data()), a, n);
-      if (pair.b->validity.size())
-        mask &= ValidityMask(reinterpret_cast<const uint8_t*>(pair.b->validity.data()), b, n);
-    }
-    while (mask) {
-      output[used++] = row + std::countr_zero(mask);
-      mask &= mask - 1;
+  } else {
+    const auto offset = other->offset + begin + row;
+    if (auto* bitmap = Validity(*other)) valid &= ValidityMask(bitmap, offset, count);
+    auto* x = range.data + row * range.width;
+    auto* y = other->values.data() + offset * range.width;
+    if (op == Op::LessEqual) std::swap(x, y);
+    matches = PairMask(x, y, range.width, count, op == Op::Less || op == Op::LessEqual);
+  }
+  return valid & (invert ? ~matches : matches);
+}
+
+uint64_t PredicateMask::Mask(size_t row, unsigned count) const noexcept {
+  if (!count) return 0;
+  if (size_ == 1) return leaves_[0].Mask(begin_, row, count);
+  uint64_t stack[kMaxLeaves];
+  size_t depth = 0, next = 0;
+  for (size_t i = 0; i < size_; ++i) {
+    if (steps_[i] == Step::Leaf) stack[depth++] = leaves_[next++].Mask(begin_, row, count);
+    else {
+      const auto right = stack[--depth];
+      if (steps_[i] == Step::And) stack[depth - 1] &= right;
+      else stack[depth - 1] |= right;
     }
   }
-  return used;
+  return stack[0];
 }
 
 FilterRanges BindScanRanges(std::span<const std::shared_ptr<const BoundExpr>> predicates,

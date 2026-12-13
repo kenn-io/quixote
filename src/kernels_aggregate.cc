@@ -130,31 +130,103 @@ void VisitIntegerType(TypeId type, Fn fn) {
   }
 }
 
-// Adjacent MIN and MAX expressions can share the same pass. Comparisons
-// on floats (including ties and NaNs) stay in AccumulateExtended.
+// Preserve row order, including the first of tied extrema and each floating
+// addition. Choose the row source and validity check once per batch.
+template <class Fn>
+uint64_t VisitPresent(const Vector& values, uint64_t count, Selection selection, Fn fn) {
+  const auto rows = selection ? selection->size() : count;
+  uint64_t present = 0;
+  VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
+    VisitValidity(values, [&](auto valid) {
+      for (uint64_t i = 0; i < rows; ++i) {
+        const auto row = index(i);
+        if (valid(row)) {
+          fn(row);
+          ++present;
+        }
+      }
+    });
+  });
+  return present;
+}
+
+// Adjacent MIN and MAX expressions can share the same pass.
 template <class T>
-void Extremes(const Column& col, uint64_t begin, uint32_t count, Accumulator* minimum,
+void Extremes(const Vector& values, uint64_t count, Selection selection, Accumulator* minimum,
               Accumulator* maximum) {
-  const auto* data = col.values.data() + (col.offset + begin) * sizeof(T);
   T low = std::numeric_limits<T>::max(), high = std::numeric_limits<T>::lowest();
-  if constexpr (std::is_same_v<T, int32_t>) {
-    std::tie(low, high) = MinMaxInt32(data, count);
+  uint64_t present = count;
+  if (std::is_same_v<T, int32_t> && !selection && !values.validity && count <= UINT32_MAX) {
+    std::tie(low, high) = MinMaxInt32(values.values + values.offset * 4, count);
   } else {
-    for (size_t i = 0; i < count; ++i) {
-      T value;
-      std::memcpy(&value, data + i * sizeof(T), sizeof(T));
+    present = VisitPresent(values, count, selection, [&](uint64_t row) {
+      const auto value = LoadLane<T>(values, row);
       low = std::min(low, value);
       high = std::max(high, value);
-    }
+    });
   }
+  if (!present) return;
   if (minimum) {
     if (!minimum->count || low < static_cast<T>(minimum->sum)) minimum->sum = low;
-    minimum->count += count;
+    minimum->count += present;
   }
   if (maximum) {
     if (!maximum->count || high > static_cast<T>(maximum->sum)) maximum->sum = high;
-    maximum->count += count;
+    maximum->count += present;
   }
+}
+
+template <class T>
+void ReduceFloat(const Vector& values, uint64_t count, Selection selection, Op op, Accumulator& state) {
+  if (op == Op::Sum || op == Op::Avg) {
+    double sum = std::bit_cast<double>(state.sum);
+    state.count += VisitPresent(values, count, selection, [&](uint64_t row) {
+      sum += LoadLane<T>(values, row);
+    });
+    state.sum = std::bit_cast<uint64_t>(sum);
+  } else {
+    using Bits = std::conditional_t<sizeof(T) == 4, int32_t, int64_t>;
+    T best = std::bit_cast<T>(static_cast<Bits>(state.sum));
+    bool have = state.count != 0;
+    const int better = op == Op::Min ? -1 : 1;
+    state.count += VisitPresent(values, count, selection, [&](uint64_t row) {
+      const auto value = LoadLane<T>(values, row);
+      if (!have || FloatCompare(value, best) == better) best = value;
+      have = true;
+    });
+    state.sum = std::bit_cast<Bits>(best);
+  }
+}
+
+bool ConditionalSum(const BoundExpr& branch, std::span<const Column> input,
+                    uint64_t begin, uint64_t count, Accumulator& state) {
+  if (branch.op != Op::IfElse || branch.otherwise->op != Op::Literal ||
+      branch.otherwise->value != 0) return false;
+  size_t index;
+  Type type;
+  if (!UnwrapIntColumn(*branch.right, index, type)) return false;
+  PredicateMask predicate;
+  if (!predicate.Bind(*branch.left, input, begin)) return false;
+  const auto values = ColumnVector(type, input[index], begin);
+  uint64_t sum = 0, present = count;
+  for (uint64_t base = 0; base < count; base += 64) {
+    const auto n = static_cast<unsigned>(std::min<uint64_t>(64, count - base));
+    auto mask = predicate.Mask(base, n);
+    // A false or unknown test contributes zero. Only a selected null
+    // value is absent from the sum.
+    if (values.validity) {
+      const auto valid = ValidityMask(values.validity, values.offset + base, n);
+      present -= std::popcount(mask & ~valid);
+      mask &= valid;
+    }
+    while (mask) {
+      sum += static_cast<uint64_t>(ReadLane(values, base + std::countr_zero(mask)));
+      mask &= mask - 1;
+    }
+  }
+  state.sum += sum;
+  state.count += present;
+  return true;
 }
 
 uint64_t CountColumn(const Column& col, uint64_t begin, uint64_t count, Selection selection) {
@@ -201,31 +273,49 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
         state[c].count += CountColumn(col, begin, count, selection);
         continue;
       }
-      if (!selection && !col.validity.size() && count <= UINT32_MAX) {
-        if (expr.op == Op::Avg && type.integer_bits() == 64) {
+      if (expr.op == Op::Avg && type.integer_bits() == 64 && rows <= UINT32_MAX) {
+        if (!selection && !col.validity.size()) {
           decimals[c].Add(SumInt64(col.values.data() + (col.offset + begin) * 8,
                                    count, type.is_unsigned_integer()));
           state[c].count += count;
-          continue;
-        }
-        if ((expr.op == Op::Min || expr.op == Op::Max) &&
-            (type.integer_bits() || type.is_date() || type.is_time() || type.id() == TypeId::Timestamp)) {
-          auto* minimum = &state[c];
-          Accumulator* maximum = nullptr;
-          if (c + 1 < plan.values.size()) {
-            const auto& next = *plan.values[c + 1];
-            if (next.op == (expr.op == Op::Min ? Op::Max : Op::Min) && next.left->op == Op::Column &&
-                next.left->column == expr.left->column)
-              maximum = &state[++c];
-          }
-          if (expr.op == Op::Max) std::swap(minimum, maximum);
-          VisitIntegerType(type.id(), [&]<class T> {
-            Extremes<T>(col, begin, count, minimum, maximum);
+        } else {
+          const auto values = ColumnVector(type, col, begin);
+          Int128 total = 0;
+          state[c].count += VisitPresent(values, count, selection, [&](uint64_t row) {
+            const auto bits = LoadLane<uint64_t>(values, row);
+            total += type.is_unsigned_integer() ? Int128(bits) : Int128(std::bit_cast<int64_t>(bits));
           });
-          continue;
+          decimals[c].Add(total);
         }
+        continue;
+      }
+      if (type.is_floating() && (expr.op == Op::Sum || expr.op == Op::Avg ||
+                                 expr.op == Op::Min || expr.op == Op::Max)) {
+        const auto values = ColumnVector(type, col, begin);
+        if (type == Type::Float32) ReduceFloat<float>(values, count, selection, expr.op, state[c]);
+        else ReduceFloat<double>(values, count, selection, expr.op, state[c]);
+        continue;
+      }
+      if ((expr.op == Op::Min || expr.op == Op::Max) &&
+          (type.integer_bits() || type.is_date() || type.is_time() || type.id() == TypeId::Timestamp)) {
+        auto* minimum = &state[c];
+        Accumulator* maximum = nullptr;
+        if (c + 1 < plan.values.size()) {
+          const auto& next = *plan.values[c + 1];
+          if (next.op == (expr.op == Op::Min ? Op::Max : Op::Min) && next.left->op == Op::Column &&
+              next.left->column == expr.left->column)
+            maximum = &state[++c];
+        }
+        if (expr.op == Op::Max) std::swap(minimum, maximum);
+        const auto values = ColumnVector(type, col, begin);
+        VisitIntegerType(type.id(), [&]<class T> {
+          Extremes<T>(values, count, selection, minimum, maximum);
+        });
+        continue;
       }
     }
+    if (!selection && expr.op == Op::Sum && expr.type == Type::Int64 &&
+        ConditionalSum(*expr.left, input, begin, count, state[c])) continue;
     std::size_t col_idx = 0;
     Type col_type = Type::Int64;
     int64_t sign = 1;
@@ -258,6 +348,9 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
       continue;
     }
     auto& accumulator = state[c];
+    if (expr.op == Op::Sum && expr.type.id() == TypeId::Decimal128 &&
+        AccumulateDecimalChain(*expr.left, input, begin, count, selection, decimals[c], accumulator))
+      continue;
     // A dense batch already has both factors. Use the same checked reduction
     // as a filtered scan without materializing an intermediate decimal column.
     if (!selection && expr.type.id() == TypeId::Decimal128) {

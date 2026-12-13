@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "simd_filter.h"
+#include "array_fixture.h"
+#include "range_selection.h"
 #include "check.h"
 #include "kernels_ext.h"
 #include "decimal_lanes.h"
@@ -135,6 +137,48 @@ template <class T> void CheckFilters() {
     }
   }
 }
+void CheckCompoundMask() {
+  using namespace quixote;
+  const Schema schema{{{"x", Type::Int64}, {"y", Type::Int64}}};
+  std::vector<Cell> x(70, 2), y(70, 1);
+  x[1] = {}; y[2] = {}; x[3] = 3; x[64] = 1;
+  x[65] = -1; x[67] = {}; y[68] = {};
+  const auto input = FixtureBatch(schema, {x, y}, 5, true);
+  const auto expr = Col("x").LessEqual(Col("y")).Or(Col("x").IsIn({int64_t{-1}, int64_t{3}}))
+      .Not().Or(Col("y").IsNull());
+  const auto plan = BindFilter(BindInput(schema), expr);
+  PredicateMask predicate;
+  CHECK(predicate.Bind(*plan.predicates[0], Columns(input), 1));
+  CHECK(predicate.Mask(0, 0) == 0);
+  CHECK(predicate.Mask(0, 64) == UINT64_C(0x7ffffffffffffffa));
+  CHECK(predicate.Mask(64, 5) == 0b11010);
+}
+
+void CheckCompaction() {
+  GuardPage page;
+  for (unsigned n = 0; n <= 129; ++n) {
+    auto* output = page.end - n * sizeof(uint32_t);
+    // Every byte pattern in every lane. The first word can leave a gap
+    // between the input position and the next output position.
+    for (unsigned pattern = 0; pattern < 256; ++pattern) {
+      const uint64_t word = pattern * UINT64_C(0x0101010101010101);
+      auto count = CompactMasks(n, output, [&](size_t row, unsigned lanes) {
+        return (row ? ~word : word) & (UINT64_MAX >> (64 - lanes));
+      });
+      size_t expected = 0;
+      for (unsigned i = 0; i < n; ++i) {
+        if (((pattern >> (i % 8)) & 1) == (i >= 64)) continue;
+        CHECK(expected < count);
+        uint32_t value;
+        std::memcpy(&value, output + expected * 4, 4);
+        CHECK(value == i);
+        ++expected;
+      }
+      CHECK(count == expected);
+    }
+  }
+}
+
 template<class T> void CheckPairMasks() {
   GuardPage a, b;
   for (unsigned n = 0; n <= 64; ++n) {
@@ -385,6 +429,8 @@ int main() {
   CheckGroupHashes();
   CheckFilters<int32_t>();
   CheckFilters<int64_t>();
+  CheckCompoundMask();
+  CheckCompaction();
   CheckPairMasks<int32_t>();
   CheckPairMasks<int64_t>();
   CheckProducts();

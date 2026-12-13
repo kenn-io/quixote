@@ -95,6 +95,76 @@ template uint64_t DecimalProduct::Accumulate<true>(const FilterRanges&, const Co
     uint64_t, uint64_t, DecimalSum&, Accumulator&) const;
 
 namespace {
+// A narrow coefficient, optionally shifted by a literal at the same scale.
+// The literal and coefficient both fit int64, so the shift is exact in Int128.
+struct DecimalFactor {
+  Vector values;
+  Int128 offset;
+  bool negate;
+  Type type;
+
+  bool Read(uint64_t row, Int128& result) const {
+    const auto value = ReadLane(values, row);
+    result = negate ? offset - value : offset + value;
+    return FitsDecimal(result, type);
+  }
+};
+
+std::optional<DecimalFactor> BindFactor(const BoundExpr& expr, std::span<const Column> input,
+                                        uint64_t begin) {
+  auto* field = &expr;
+  Int128 offset = 0;
+  bool negate = false;
+  if (expr.op == Op::Add || expr.op == Op::Subtract) {
+    field = expr.left.get();
+    auto* literal = expr.right.get();
+    if (field->op == Op::Literal) {
+      std::swap(field, literal);
+      negate = expr.op == Op::Subtract;
+    }
+    if (literal->op != Op::Literal || expr.type.scale() != field->type.scale() ||
+        __builtin_mul_overflow(literal->decimal,
+            DecimalPower(expr.type.scale() - literal->type.scale()), &offset) ||
+        offset < INT64_MIN || offset > INT64_MAX) return {};
+    if (expr.op == Op::Subtract && !negate) offset = -offset;
+  }
+  if (field->op != Op::Column || !input[field->column].value_width) return {};
+  return DecimalFactor{ColumnVector(field->type, input[field->column], begin), offset, negate, expr.type};
+}
+}
+
+bool AccumulateDecimalChain(const BoundExpr& product, std::span<const Column> input, uint64_t begin,
+                            uint64_t count, Selection selection, DecimalSum& sum, Accumulator& state) {
+  if (product.op != Op::Multiply) return false;
+  auto* pair = product.left.get();
+  auto* factor = product.right.get();
+  if (pair->op != Op::Multiply) std::swap(pair, factor);
+  if (pair->op != Op::Multiply) return false;
+  const auto a = BindFactor(*pair->left, input, begin);
+  const auto b = BindFactor(*pair->right, input, begin);
+  const auto c = BindFactor(*factor, input, begin);
+  if (!a || !b || !c) return false;
+
+  uint64_t valid = 0;
+  const auto rows = selection ? selection->size() : count;
+  for (uint64_t i = 0; i < rows; ++i) {
+    const auto row = selection ? (*selection)[i] : i;
+    // All operations are strict. A null anywhere suppresses errors from
+    // that row, but a zero factor cannot hide an overflowing inner product.
+    if (!IsValid(a->values, row) || !IsValid(b->values, row) || !IsValid(c->values, row)) continue;
+    Int128 x, y, z, partial, result;
+    if (!a->Read(row, x) || !b->Read(row, y) || !c->Read(row, z) ||
+        !MultiplyDecimal(x, y, pair->type, partial) || !MultiplyDecimal(partial, z, product.type, result))
+      throw EngineError(ErrorCode::Invalid, "decimal arithmetic overflow");
+    sum.Add(result);
+    ++valid;
+  }
+  if (valid > UINT64_MAX - state.count) throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
+  state.count += valid;
+  return true;
+}
+
+namespace {
 // Bind() can produce distinct nodes for the same operand of two aggregates.
 bool SameDecimalOperand(const BoundExpr& a, const BoundExpr& b) {
   if (&a == &b) return true;

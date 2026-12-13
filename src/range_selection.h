@@ -14,8 +14,32 @@ struct FilterRanges {
   size_t predicates = 0;
   std::span<const RangeColumn> view() const { return {columns.data(), size}; }
 };
-// Refine an existing ascending selection, or fill it from all rows.
-std::optional<size_t> SelectColumnPairs(const BoundExpr&, std::span<const Column>, uint64_t begin,
-    uint64_t count, std::span<uint32_t> output, bool all_rows);
+std::optional<IntegerRange> BindIntegerRange(const BoundExpr&, std::span<const Column>, uint64_t begin);
+
+// A small, non-throwing predicate. Bind the whole tree before consuming any
+// rows, so a checked operand always sees its original input on fallback.
+class PredicateMask {
+ public:
+  bool Bind(const BoundExpr&, std::span<const Column>, uint64_t begin);
+  uint64_t Mask(size_t row, unsigned count) const noexcept;
+
+ private:
+  struct Leaf {
+    IntegerRange range;
+    const Column* other;
+    std::span<const Int128> members;
+    Op op;
+    bool invert;
+
+    uint64_t Mask(uint64_t begin, size_t row, unsigned count) const noexcept;
+  };
+  // Postfix order lets evaluation combine words without revisiting the expression.
+  static constexpr size_t kMaxLeaves = 8;
+  enum class Step { Leaf, And, Or };
+  std::array<Leaf, kMaxLeaves> leaves_;
+  std::array<Step, 2 * kMaxLeaves - 1> steps_;
+  size_t size_;
+  uint64_t begin_;
+};
 FilterRanges BindRanges(const BoundPlan&, std::span<const Column>, uint64_t begin);
 }
