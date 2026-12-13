@@ -41,11 +41,32 @@ bool DecidedByArm(const BoundExpr& e) {
 uint64_t Narrow(KernelScratch& scratch, const BoundExpr& predicate, std::span<const Column> input,
                 uint64_t begin, uint64_t count, uint32_t* rows, uint64_t active, bool all) {
   if (auto matched = SelectColumnPairs(predicate, input, begin, count, std::span(rows, active), all)) return *matched;
-  // Equality with an empty string needs only the two offsets and validity.
   if (predicate.op == Op::Equal || predicate.op == Op::NotEqual) {
     auto* field = predicate.left.get();
     auto* literal = predicate.right.get();
     if (field->op == Op::Literal) std::swap(field, literal);
+    // Same-type integer equality compares the stored bits directly. Compact
+    // the row numbers in place without building a Boolean expression vector.
+    if (field->op == Op::Column && literal->op == Op::Literal && field->type == literal->type) {
+      const auto select = [&]<class T>() {
+        const auto column = ColumnVector(field->type, input[field->column], begin);
+        const auto value = static_cast<T>(literal->value);
+        const bool equal = predicate.op == Op::Equal;
+        uint64_t selected = 0;
+        for (uint64_t j = 0; j < active; ++j) {
+          const auto row = all ? static_cast<uint32_t>(j) : rows[j];
+          rows[selected] = row;
+          selected += IsValid(column, row) && ((LoadLane<T>(column, row) == value) == equal);
+        }
+        return selected;
+      };
+      switch (field->type.integer_bits()) {
+        case 8: return select.template operator()<uint8_t>();
+        case 16: return select.template operator()<uint16_t>();
+        case 32: return select.template operator()<uint32_t>();
+      }
+    }
+    // Equality with an empty string needs only the two offsets and validity.
     if (field->op == Op::Column && field->type.has_byte_offsets() &&
         literal->op == Op::Literal && literal->text.empty()) {
       const auto& column = input[field->column];

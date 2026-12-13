@@ -10,6 +10,9 @@ bool AddDecimalScaled(Int128 left, int left_scale, Int128 right, int right_scale
   if (left_scale < right_scale) { std::swap(left, right); std::swap(left_scale, right_scale); }
   const auto power = DecimalPower(left_scale - right_scale);
   Int128 whole, scaled;
+  // Most operands can be aligned directly, avoiding a 128-bit division.
+  if (!__builtin_mul_overflow(right, power, &scaled))
+    return !__builtin_add_overflow(left, scaled, &out) && FitsDecimal(out, result);
   // Combine whole units before scaling so opposite operands can cancel. The
   // remainder is smaller than power, which divides the result's precision bound.
   // If scaling whole overflows int128, the remainder cannot bring the result

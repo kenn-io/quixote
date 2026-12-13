@@ -217,6 +217,15 @@ int64_t TicksPerDay(const Type& type) {
   return type == Type::Date64() ? day_us / 1000 : 1;
 }
 
+// Count complete units since the epoch, then wrap into the clock field.
+// Flooring first also handles partial units before 1970 and INT64_MIN.
+int64_t ClockPart(int64_t ticks, Op op, int64_t second) {
+  const auto width = op == Op::Hour ? 3600 * second : op == Op::Minute ? 60 * second : second;
+  const auto units = FloorQuotient(ticks, width);
+  const auto part = op == Op::Hour ? units % 24 : units % 60;
+  return part < 0 ? part + (op == Op::Hour ? 24 : 60) : part;
+}
+
 int64_t DayOfYearOf(int64_t year, int64_t month, int64_t day) {
   constexpr int starts[]{0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
   const bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
@@ -515,6 +524,14 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     ExtractYears(left, out.values);
     return result;
   }
+  if ((expr.op == Op::Hour || expr.op == Op::Minute || expr.op == Op::Second) &&
+      left.kind == Vector::Integers && !left.validity && !left.errors && !selection) {
+    const auto second = TicksPerSecond(expr.left->type.unit());
+    const auto op = expr.op;
+    for (size_t row = 0; row < count; ++row)
+      out.values[row] = ClockPart(LoadLane<int64_t>(left, row), op, second);
+    return result;
+  }
   if (expr.op == Op::ByteLength && left.string_column && !left.validity && !left.errors) {
     const auto* offsets = left.string_column->offsets.data();
     const auto width = left.string_column->offset_width;
@@ -778,14 +795,9 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           }
           break;
         }
-        case Op::Hour: case Op::Minute: case Op::Second: {
-          const int64_t second = TicksPerSecond(expr.left->type.unit()), day = 86400 * second;
-          auto time = static_cast<int64_t>(ReadLane(left, row)) % day;
-          if (time < 0) time += day;
-          out.values[row] = expr.op == Op::Hour ? time / (3600 * second) :
-                            expr.op == Op::Minute ? time / (60 * second) % 60 : time / second % 60;
+        case Op::Hour: case Op::Minute: case Op::Second:
+          out.values[row] = ClockPart(ReadLane(left, row), expr.op, TicksPerSecond(expr.left->type.unit()));
           break;
-        }
         case Op::DateTrunc:
           failed = !TruncateDate(ReadLane(left, row), expr.type, static_cast<DateUnit>(expr.value), out.values[row]);
           break;
