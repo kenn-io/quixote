@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "bindings.h"
 #include "path_text.h"
+#include "profile.h"
 #include "quixote/error.h"
 #include "quixote/sql.h"
 #include "sql/ast.h"
@@ -432,6 +433,33 @@ std::string FormatSchemaSummary(const Schema& schema) {
     out += ", ... (" + std::to_string(schema.fields.size()) + " total)";
   }
   return out + "]";
+}
+template<class T> nb::dict ProfileMetrics(const T& record) {
+  nb::dict out;
+  if (!out.is_valid()) throw nb::python_error();
+  detail::VisitProfileMetrics(record, [&](const auto& key, uint64_t value) { out[key] = value; });
+  return out;
+}
+nb::list ProfileOperators(const QueryProfile& profile) {
+  nb::list_builder rows(profile.operators.size());
+  for (const auto& op : profile.operators) {
+    auto row = ProfileMetrics(op);
+    row["id"] = op.id;
+    row["parent_id"] = op.parent_id;
+    row["name"] = op.name;
+    row["detail"] = op.detail;
+    rows.put(std::move(row));
+  }
+  return rows.commit();
+}
+nb::list ProfileSpans(const QueryProfile& profile) {
+  nb::list_builder rows(profile.spans.size());
+  for (const auto& span : profile.spans) {
+    auto row = ProfileMetrics(span);
+    row["name"] = span.name;
+    rows.put(std::move(row));
+  }
+  return rows.commit();
 }
 // Keep translator payloads in interpreter-owned state, so deleting a module
 // reference cannot invalidate a translator registered with nanobind.
@@ -1119,17 +1147,22 @@ void Bind(nb::module_& module) {
       for (nb::handle expression : expressions) aggregates.push_back(Expression(expression));
       return std::make_unique<PyQuery>(self.query.value->GroupBy(self.keys, std::move(aggregates)), self.query.session);
     }, "Aggregate sum/count/count_rows expressions. No arguments returns distinct keys.");
-  auto dict = [](const QueryProfile& p) { return nb::module_::import_("json").attr("loads")(p.ToJson()); };
   nb::class_<QueryProfile>(module, "QueryProfile")
     .def("summary", &QueryProfile::Summary)
-    .def("to_dict", dict)
+    .def("to_dict", [](const QueryProfile& p) {
+      auto out = ProfileMetrics(p);
+      out["trace_id"] = p.trace_id;
+      out["operators"] = ProfileOperators(p);
+      out["spans"] = ProfileSpans(p);
+      return out;
+    })
     .def("to_json", &QueryProfile::ToJson)
     .def("to_otel_json", &QueryProfile::ToOtelJson)
     .def("to_chrome_trace_json", &QueryProfile::ToChromeTraceJson)
     .def_prop_ro("total_wall_ms", [](const QueryProfile& p) { return p.total_wall_ns / 1e6; })
     .def_prop_ro("total_cpu_ms", [](const QueryProfile& p) { return p.total_cpu_ns / 1e6; })
-    .def_prop_ro("operators", [dict](const QueryProfile& p) { return nb::object(dict(p)["operators"]); })
-    .def_prop_ro("spans", [dict](const QueryProfile& p) { return nb::object(dict(p)["spans"]); })
+    .def_prop_ro("operators", ProfileOperators)
+    .def_prop_ro("spans", ProfileSpans)
     .def_ro("peak_working_bytes", &QueryProfile::peak_working_bytes)
     .def_ro("peak_spilled_bytes", &QueryProfile::peak_spilled_bytes)
     .def_ro("total_spilled_bytes", &QueryProfile::total_spilled_bytes)

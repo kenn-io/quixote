@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-#include "quixote/profile.h"
+#include "profile.h"
 #include <algorithm>
 #include <iomanip>
 #include <locale>
@@ -31,23 +31,6 @@ std::string Hex(uint64_t id) {
   out << std::hex << std::setw(16) << std::setfill('0') << id;
   return out.str();
 }
-template<class F> void Metrics(const OperatorProfile& p, F emit) {
-#define FIELD(x) emit(#x, p.x)
-  FIELD(rows_in); FIELD(rows_out); FIELD(batches_in); FIELD(batches_out);
-  FIELD(wall_ns); FIELD(cpu_ns); FIELD(io_reads); FIELD(io_bytes); FIELD(io_ns);
-  FIELD(row_groups_total); FIELD(row_groups_pruned); FIELD(pages_total); FIELD(pages_pruned);
-  FIELD(runtime_filter_rows_in); FIELD(runtime_filter_rows_pruned);
-  FIELD(build_rows); FIELD(probe_rows); FIELD(build_ns); FIELD(probe_ns); FIELD(spill_bytes_written); FIELD(spill_bytes_read);
-  FIELD(spill_ns); FIELD(peak_working_bytes); FIELD(start_ns); FIELD(end_ns);
-#undef FIELD
-}
-template<class F> void Totals(const QueryProfile& p, F emit) {
-#define FIELD(x) emit(#x, p.x)
-  FIELD(total_wall_ns); FIELD(total_cpu_ns); FIELD(start_unix_ns); FIELD(peak_working_bytes);
-  FIELD(peak_reserved_bytes); FIELD(peak_spilled_bytes); FIELD(total_spilled_bytes);
-  FIELD(cpu_threads); FIELD(io_threads); FIELD(spans_dropped);
-#undef FIELD
-}
 struct Separator {
   bool first = true;
   const char* Next() { if (first) { first = false; return ""; } return ","; }
@@ -61,8 +44,8 @@ template<class Emit> void VisitTrace(const QueryProfile& p, Emit emit) {
   }
 }
 template<class F> void Attributes(const QueryProfile& p, const TraceSpan& span, const OperatorProfile* op, F emit) {
-  if (op) { emit("operator_id", op->id); Metrics(*op, emit); }
-  else if (!span.parent_span_id) Totals(p, emit);
+  if (op) { emit("operator_id", op->id); detail::VisitProfileMetrics(*op, emit); }
+  else if (!span.parent_span_id) detail::VisitProfileMetrics(p, emit);
   else {
     emit("operator_id", span.operator_id); emit("thread_id", span.thread_id);
     emit("cpu_ns", span.cpu_ns); emit("rows", span.rows); emit("bytes", span.bytes);
@@ -78,12 +61,12 @@ std::string QueryProfile::ToJson() const {
   auto s = StreamOut();
   s << "{";
   auto field = [&](const char* key, uint64_t value) { s << Quote(key) << ':' << value << ','; };
-  Totals(*this, field);
+  detail::VisitProfileMetrics(*this, field);
   s << "\"trace_id\":" << Quote(trace_id) << ",\"operators\":[";
   Separator ops;
   for (const auto& op : operators) {
     s << ops.Next() << '{';
-    Metrics(op, field);
+    detail::VisitProfileMetrics(op, field);
     s << "\"id\":" << op.id << ",\"parent_id\":" << (op.parent_id ? std::to_string(*op.parent_id) : "null")
       << ",\"name\":" << Quote(op.name) << ",\"detail\":" << Quote(op.detail) << '}';
   }
@@ -91,10 +74,7 @@ std::string QueryProfile::ToJson() const {
   Separator events;
   for (const auto& t : spans) {
     s << events.Next() << '{';
-    field("span_id", t.span_id); field("parent_span_id", t.parent_span_id);
-    field("operator_id", t.operator_id); field("thread_id", t.thread_id);
-    field("start_ns", t.start_ns); field("end_ns", t.end_ns); field("cpu_ns", t.cpu_ns);
-    field("rows", t.rows); field("bytes", t.bytes);
+    detail::VisitProfileMetrics(t, field);
     s << "\"name\":" << Quote(t.name) << '}';
   }
   s << "]}";
