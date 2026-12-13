@@ -714,6 +714,46 @@ def test_scan_string_conjuncts(tmp_path, dictionary):
                 "mode": [mode[i] for i in chosen], "flag": [flag[i] for i in chosen], "id": chosen}
 
 
+@pytest.mark.parametrize("version", ["1.0", "2.0"])
+@pytest.mark.parametrize("dictionary", [False, True])
+@pytest.mark.parametrize("string_type", [pa.string(), pa.large_string()])
+def test_empty_string_filters_across_pages(tmp_path, version, dictionary, string_type):
+    path = tmp_path / "empty.parquet"
+    strings = ["", "a", None, "雪", "", "\x00", "ab", None, "", "b"]
+    table = pa.table({"s": pa.array(strings, string_type), "id": range(10)})
+    # A tiny dictionary forces a switch to PLAIN within each row group.
+    pq.write_table(table, path, use_dictionary=["s"] if dictionary else False,
+                   dictionary_pagesize_limit=1, write_batch_size=2, max_rows_per_page=3,
+                   row_group_size=5, compression="zstd", data_page_version=version,
+                   write_statistics=False)
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(path)
+        s = qe.col("s")
+        for predicate, rows in [
+            (s != "", [1, 3, 5, 6, 9]),
+            (qe.lit("") == s, [0, 4, 8]),
+            (~(s != ""), [0, 4, 8]),
+            (~(qe.lit("") == s) & s.ends_with("b"), [6, 9]),
+        ]:
+            selected = scan.filter(predicate)
+            assert pa.table(selected.select("s", "id").collect()).equals(table.take(rows))
+            assert pa.table(selected.select("id").collect())["id"].to_pylist() == rows
+
+
+def test_plain_empty_filter_intersects_literal_mask(tmp_path):
+    # Exercise an empty mask word, a hit at the high bit, and a partial word.
+    path = tmp_path / "masks.parquet"
+    table = pa.table({"a": ["-"] * 64 + ["hit"] * 65,
+                      "s": ["x"] * 64 + [""] * 63 + ["雪", "last"], "id": range(129)})
+    pq.write_table(table, path, use_dictionary=False, write_statistics=False)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(path)
+        match = qe.col("a").contains("hit") & (qe.col("s") != "")
+        assert pa.table(scan.filter(match).collect()).equals(table.take([127, 128]))
+        match = (qe.col("s") == "") & ~qe.col("a").contains("-")
+        assert pa.table(scan.filter(match).select("id").collect())["id"].to_pylist() == list(range(64, 127))
+
+
 def test_plain_search_does_not_match_encoded_lengths(tmp_path):
     path = tmp_path / "boundaries.parquet"
     # The length between 'a' and 'b' makes the needle appear across two
@@ -732,18 +772,20 @@ def test_plain_search_does_not_match_encoded_lengths(tmp_path):
                     assert pa.table(result)["s"].to_pylist() == [v for v in values if (part in v) != negate]
 
 
-def test_plain_search_validates_nonmatching_values(tmp_path):
+@pytest.mark.parametrize("dictionary", [False, True])
+@pytest.mark.parametrize("length,error", [(0xffffffff, "truncated PLAIN string"), (6, "trailing PLAIN string data")])
+def test_plain_search_validates_nonmatching_values(tmp_path, dictionary, length, error):
     path = tmp_path / "invalid.parquet"
     pq.write_table(pa.table({"s": ["ok", "damaged"]}), path, compression="NONE",
-                   use_dictionary=False, write_statistics=False)
+                   use_dictionary=dictionary, write_statistics=False)
     data = bytearray(path.read_bytes())
     pos = data.index(b"damaged")
-    data[pos - 4:pos] = b"\xff" * 4
+    data[pos - 4:pos] = length.to_bytes(4, "little")
     path.write_bytes(data)
     with make_runtime() as runtime, qe.Session(runtime) as session:
-        query = session.scan_parquet(path).filter(qe.col("s").like("%missing%"))
-        with pytest.raises(ValueError, match="truncated PLAIN string"):
-            query.collect()
+        for predicate in [qe.col("s").like("%missing%"), qe.col("s") == ""]:
+            with pytest.raises(ValueError, match=error):
+                session.scan_parquet(path).filter(predicate).collect()
 
 
 @pytest.mark.parametrize("dictionary", [False, ["flag"], ["s", "flag"]])

@@ -115,18 +115,20 @@ std::optional<StringPredicate> StringPredicate::Bind(const BoundExpr& predicate)
   }
   if (!e->left) return {};
   auto* column = e->left.get();
+  StringPredicate result{e, 0, negate};
   switch (e->op) {
     case Op::Equal: case Op::NotEqual: {
       auto* literal = e->right.get();
       if (column->op == Op::Literal) std::swap(column, literal);
       if (literal->op != Op::Literal) return {};
+      if (literal->text.empty()) result.require_empty = (e->op == Op::Equal) != negate;
       break;
     }
     case Op::IsIn: case Op::StartsWith: case Op::EndsWith: case Op::Contains: case Op::Like: break;
     default: return {};
   }
   if (column->op != Op::Column || !column->type.is_text()) return {};
-  StringPredicate result{e, column->column, negate};
+  result.column = column->column;
   if (e->op == Op::Like) result.literals = LikeLiterals::Parse(e->text);
   if (e->op == Op::Contains) result.literals.first = e->text;
   if (!result.literals.first.empty()) result.search = NativeLiteralSearch();

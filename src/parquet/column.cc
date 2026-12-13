@@ -23,16 +23,43 @@ namespace quixote::detail::parquet_scan {
 namespace {
 namespace format = parquet_format;
 [[noreturn]] void Invalid(const char* message) { throw EngineError(ErrorCode::Invalid, message); }
+uint32_t PlainLength(const uint8_t* data) {
+  uint32_t size;
+  std::memcpy(&size, data, 4);
+  if constexpr (std::endian::native == std::endian::big) size = __builtin_bswap32(size);
+  return size;
+}
+
 std::string_view TakePlainString(std::span<const uint8_t>& data) {
   if (data.size() < 4) Invalid("invalid PLAIN string length");
-  uint32_t size;
-  std::memcpy(&size, data.data(), 4);
-  if constexpr (std::endian::native == std::endian::big) size = __builtin_bswap32(size);
-  data = data.subspan(4);
-  if (size > data.size()) Invalid("truncated PLAIN string");
-  std::string_view value(reinterpret_cast<const char*>(data.data()), size);
-  data = data.subspan(size);
+  const auto size = PlainLength(data.data());
+  if (size > data.size() - 4) Invalid("truncated PLAIN string");
+  std::string_view value(reinterpret_cast<const char*>(data.data() + 4), size);
+  data = data.subspan(4 + size);
   return value;
+}
+
+// Dictionary entries and dense PLAIN rows both have a four-byte length
+// between values. The output offsets also locate the input for the copy.
+Column DecodeDenseStrings(const std::shared_ptr<QueryBudget>& budget,
+                          std::span<const uint8_t>& data, size_t rows, bool last) {
+  if (rows > data.size() / 4) Invalid("invalid PLAIN string count");
+  const auto* input = data.data();
+  auto offsets = MutableBuffer::Allocate(budget, (rows + 1) * sizeof(int32_t));
+  auto* ends = reinterpret_cast<int32_t*>(offsets.data());
+  ends[0] = 0;
+  for (size_t i = 0; i < rows; ++i) {
+    // The entire uncompressed page already fits in an int32_t.
+    ends[i + 1] = ends[i] + static_cast<int32_t>(TakePlainString(data).size());
+  }
+  if (last && !data.empty()) Invalid("trailing PLAIN string data");
+  auto bytes = MutableBuffer::Allocate(budget, ends[rows]);
+  auto* out = bytes.data();
+  for (size_t i = 0; i < rows; ++i) {
+    const auto length = ends[i + 1] - ends[i];
+    if (length) std::memcpy(out + ends[i], input + 4 * (i + 1) + ends[i], length);
+  }
+  return {std::move(bytes).Freeze(), {}, 0, 0, std::move(offsets).Freeze()};
 }
 
 // Search up to 64 PLAIN values together. Offsets point at the four-byte
@@ -360,9 +387,8 @@ void ColumnReader::FinishPage(Page page) {
   const auto bytes = static_cast<int32_t>(page_.size());
   if (dictionary) {
     if (type_.has_byte_offsets()) {
-      string_dictionary_ =
-          DecodeStringPage({data, page_.size()}, page.num_values, format::Encoding::PLAIN);
-      if (string_count_ != uint32_t(page.num_values)) Invalid("string dictionary length mismatch");
+      std::span entries(data, page_.size());
+      string_dictionary_ = DecodeDenseStrings(budget_, entries, page.num_values, true);
       dictionary_size_ = page.num_values;
       dictionary_string_width_ = dictionary_size_ && StringOffset(string_dictionary_, 0) == 0
           ? StringOffset(string_dictionary_, 1) : 0;
@@ -897,15 +923,6 @@ Column ColumnReader::ReadSelectedTyped(uint32_t count, std::span<const uint32_t>
 namespace quixote::detail::parquet_scan {
 Column ColumnReader::DecodeStringPage(std::span<const uint8_t> data, uint32_t rows, int encoding) {
   BudgetResource scratch(budget_);
-  if (encoding == format::Encoding::PLAIN) {
-    std::pmr::vector<StringValue> values(&scratch);
-    while (!data.empty()) {
-      if (values.size() == rows) Invalid("invalid PLAIN string count");
-      values.emplace_back(TakePlainString(data));
-    }
-    string_count_ = values.size();
-    return MakeStrings(budget_, values.size(), 4, [&](size_t i) { return values[i]; });
-  }
   if (encoding != format::Encoding::DELTA_LENGTH_BYTE_ARRAY &&
       encoding != format::Encoding::DELTA_BYTE_ARRAY)
     throw EngineError(ErrorCode::NotImplemented, "unsupported Parquet string encoding");
@@ -952,7 +969,9 @@ Column ColumnReader::DecodeStringPage(std::span<const uint8_t> data, uint32_t ro
 
 bool ColumnReader::CanFilterStrings(std::span<const StringPredicate> predicates) const {
   return !predicates.empty() && (dictionary_indices_ ||
-      (plain_strings_ && std::ranges::any_of(predicates, &StringPredicate::search)));
+      (plain_strings_ && std::ranges::any_of(predicates, [](const auto& p) {
+        return p.search || p.require_empty.has_value();
+      })));
 }
 
 Column ColumnReader::FilterStrings(uint32_t rows, std::span<const StringPredicate> predicates,
@@ -960,20 +979,31 @@ Column ColumnReader::FilterStrings(uint32_t rows, std::span<const StringPredicat
   const uint32_t present = ReadLevels(rows, levels);
   auto values = MutableBuffer::Allocate(budget_, rows * sizeof(uint32_t));
   auto* ids = reinterpret_cast<uint32_t*>(values.data());
+  const auto& first = predicates.front();
+  const auto require_empty = predicates.size() == 1 ? first.require_empty : std::nullopt;
   if (plain_strings_) {
     // Like dictionary IDs, page offsets stay valid until the filter batch is
     // exhausted, even if fetching the payload suspends or splits the batch.
-    auto& data = *plain_strings_;
-    const auto& first = predicates.front();
-    const bool single = present == rows && predicates.size() == 1 && first.search &&
-                        first.literals.rest.find_first_not_of('%') == std::string_view::npos;
+    auto data = *plain_strings_;
+    const bool literal = present == rows && predicates.size() == 1 && first.search &&
+                         first.literals.rest.find_first_not_of('%') == std::string_view::npos;
     for (uint32_t i = 0; i < rows; i += 64) {
       const auto lanes = std::min(64u, rows - i);
-      if (single) {
+      if (present == rows && require_empty) {
+        uint64_t word = 0;
+        for (uint32_t lane = 0; lane < lanes; ++lane) {
+          ids[i + lane] = static_cast<uint32_t>(page_.size() - data.size());
+          word |= uint64_t(TakePlainString(data).empty() == *require_empty) << lane;
+        }
+        matches[i / 64] &= word;
+        continue;
+      }
+      if (literal) {
         for (uint32_t row = i; row < i + lanes; ++row) {
           ids[row] = static_cast<uint32_t>(page_.size() - data.size());
           TakePlainString(data);
         }
+        if (!matches[i / 64]) continue;
         const std::string_view page(reinterpret_cast<const char*>(page_.data()), page_.size() - data.size());
         matches[i / 64] &= PlainLiteralMask(page, {ids + i, lanes}, first);
         continue;
@@ -994,6 +1024,7 @@ Column ColumnReader::FilterStrings(uint32_t rows, std::span<const StringPredicat
       matches[i / 64] = word;
     }
     if (rows == page_left_ && !data.empty()) Invalid("trailing PLAIN string data");
+    plain_strings_ = data;
     page_left_ -= rows;
     rows_left_ -= rows;
     return {std::move(values).Freeze()};
@@ -1009,16 +1040,24 @@ Column ColumnReader::FilterStrings(uint32_t rows, std::span<const StringPredicat
     auto bits = MutableBuffer::Allocate(budget_, words * sizeof(uint32_t));
     auto* set = reinterpret_cast<uint32_t*>(bits.data());
     std::fill_n(set, words, 0);
-    for (uint32_t i = 0; i < dictionary_size_; ++i) {
-      const auto text = *StringAt(string_dictionary_, i);
-      if (std::ranges::all_of(predicates, [text](const auto& p) { return p.Matches(text); }))
-        set[i >> 5] |= 1u << (i & 31);
+    if (require_empty) {
+      const auto* offsets = reinterpret_cast<const int32_t*>(string_dictionary_.offsets.data());
+      for (uint32_t i = 0; i < dictionary_size_; ++i) {
+        if ((offsets[i] == offsets[i + 1]) == *require_empty) set[i >> 5] |= 1u << (i & 31);
+      }
+    } else {
+      for (uint32_t i = 0; i < dictionary_size_; ++i) {
+        const auto text = *StringAt(string_dictionary_, i);
+        if (std::ranges::all_of(predicates, [text](const auto& p) { return p.Matches(text); }))
+          set[i >> 5] |= 1u << (i & 31);
+      }
     }
     dictionary_matches_ = std::move(bits).Freeze();
   }
   std::span members(reinterpret_cast<const uint32_t*>(dictionary_matches_.data()), words);
   for (uint32_t i = 0; i < rows; i += 64)
-    matches[i / 64] &= DictionaryMask(values.data() + 4*i, std::min(64u, rows - i), members);
+    if (matches[i / 64])
+      matches[i / 64] &= DictionaryMask(values.data() + 4*i, std::min(64u, rows - i), members);
   page_left_ -= rows;
   rows_left_ -= rows;
   return {std::move(values).Freeze()};
@@ -1027,10 +1066,11 @@ Column ColumnReader::FilterStrings(uint32_t rows, std::span<const StringPredicat
 Column ColumnReader::GatherStrings(const Column& column, std::span<const uint32_t> selected) {
   const auto* ids = reinterpret_cast<const uint32_t*>(column.values.data()) + column.offset;
   if (plain_strings_) {
-    const std::span page(reinterpret_cast<const uint8_t*>(page_.data()), page_.size());
+    // FilterStrings already checked each length and its payload against this page.
+    const auto* page = reinterpret_cast<const uint8_t*>(page_.data());
     return MakeStrings(budget_, selected.size(), type_.offset_width(), [&](size_t i) -> StringValue {
-      auto data = page.subspan(ids[selected[i]]);
-      return TakePlainString(data);
+      const auto* data = page + ids[selected[i]];
+      return std::string_view(reinterpret_cast<const char*>(data + 4), PlainLength(data));
     });
   }
   if (type_.offset_width() == 8)
@@ -1065,27 +1105,10 @@ Column ColumnReader::ReadStrings(uint32_t count, std::pmr::vector<int16_t>& leve
   BudgetResource scratch(budget_);
   const size_t rows = selection ? selection->size() : count;
   if (plain_strings_ && !has_nulls && !selection && type_.offset_width() == 4) {
-    // For dense PLAIN rows the only bytes between strings are the four-byte
-    // lengths. Output offsets therefore also locate the input for the copy.
-    const auto* input = plain_strings_->data();
-    auto offsets = MutableBuffer::Allocate(budget_, (rows + 1) * sizeof(int32_t));
-    auto* ends = reinterpret_cast<int32_t*>(offsets.data());
-    ends[0] = 0;
-    for (size_t i = 0; i < rows; ++i) {
-      const auto value = TakePlainString(*plain_strings_);
-      // The entire uncompressed page already fits in an int32_t.
-      ends[i + 1] = ends[i] + static_cast<int32_t>(value.size());
-    }
-    if (count == page_left_ && !plain_strings_->empty()) Invalid("trailing PLAIN string data");
-    auto bytes = MutableBuffer::Allocate(budget_, ends[rows]);
-    auto* out = bytes.data();
-    for (size_t i = 0; i < rows; ++i) {
-      const auto length = ends[i + 1] - ends[i];
-      if (length) std::memcpy(out + ends[i], input + 4 * (i + 1) + ends[i], length);
-    }
+    auto result = DecodeDenseStrings(budget_, *plain_strings_, rows, count == page_left_);
     rows_left_ -= count;
     page_left_ -= count;
-    return {std::move(bytes).Freeze(), {}, 0, 0, std::move(offsets).Freeze()};
+    return result;
   }
   if (plain_strings_) {
     std::pmr::vector<StringValue> values(rows, &scratch);

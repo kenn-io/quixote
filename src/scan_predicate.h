@@ -10,6 +10,8 @@ struct StringPredicate {
   bool negate = false;
   LikeLiterals literals{};
   LiteralSearch search = nullptr;
+  // For comparisons with '', the length alone decides whether a value matches.
+  std::optional<bool> require_empty{};
   static std::optional<StringPredicate> Bind(const BoundExpr&);
   bool Matches(std::string_view) const;
 };
