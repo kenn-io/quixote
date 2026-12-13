@@ -114,7 +114,7 @@ template<class T> T Read(const Column& col, uint32_t row) {
   std::memcpy(&result, col.values.data() + (col.offset + row) * sizeof(T), sizeof(T));
   return result;
 }
-Int128 KeyValue(Type type, const Column& col, uint32_t row) {
+Int128 KeyValue(const Type& type, const Column& col, uint32_t row) {
   switch (type.id()) {
     case TypeId::Boolean: return bits::GetBit(
         reinterpret_cast<const uint8_t*>(col.values.data()), col.offset + row);
@@ -152,13 +152,14 @@ uint64_t Mix(uint64_t word) {
   return word ^ (word >> 31);
 }
 
-uint64_t JoinHash(const Batch& batch, const std::vector<size_t>& keys, uint32_t row, uint8_t& valid) {
+uint64_t JoinHash(std::span<const Column> columns, const Schema& schema,
+                  const std::vector<size_t>& keys, uint32_t row, uint8_t& valid) {
   uint64_t hash = 0;
   valid = true;
   for (auto key : keys) {
-    const auto& col = Columns(batch)[key];
+    const auto& col = columns[key];
     if (!Valid(col, row)) { valid = false; break; }
-    const auto type = batch.schema().fields[key].type;
+    const auto& type = schema.fields[key].type;
     const UInt128 value = type.has_byte_offsets()
         ? HashText(*StringAt(col, row))
         : static_cast<UInt128>(KeyValue(type, col, row));
@@ -1187,6 +1188,26 @@ struct PayloadView {
   uint8_t narrow;
 };
 
+// A non-null string run occupies one byte span, including for sliced inputs.
+// Rebase the visible offsets so a retained key never pins its source batch.
+Column CopyStringRun(const std::shared_ptr<QueryBudget>& budget, const Column& col,
+                     size_t first, size_t count) {
+  const auto start = col.offset + first;
+  const auto begin = StringOffset(col, start);
+  const auto end = StringOffset(col, start + count);
+  auto offsets = MutableBuffer::Allocate(budget, CheckedSize(count + 1, col.offset_width));
+  auto rebase = [&]<class Offset>() {
+    auto* dest = reinterpret_cast<Offset*>(offsets.data());
+    const auto* src = col.offsets.data() + start * sizeof(Offset);
+    for (size_t i = 0; i <= count; ++i)
+      dest[i] = LoadOffset<Offset>(src, i) - static_cast<Offset>(begin);
+  };
+  if (col.offset_width == 8) rebase.template operator()<int64_t>();
+  else rebase.template operator()<int32_t>();
+  auto bytes = std::span(col.values.data(), col.values.size()).subspan(begin, end - begin);
+  return {Buffer::Copy(budget, bytes), {}, 0, 0, std::move(offsets).Freeze(), col.offset_width};
+}
+
 class BuildStore {
  public:
   BuildStore(const JoinPlan& plan, std::pmr::memory_resource* r)
@@ -1203,7 +1224,7 @@ class BuildStore {
             return Columns(batch)[k].validity.size();
           })) valid_rows += batch.num_rows();
     }
-    if (!integer_.enabled && plan_.type != JoinType::Cross) next_.reserve(rows);
+    if (!integer_.enabled && !integer_.membership() && plan_.type != JoinType::Cross) next_.reserve(rows);
     if (integer_.enabled) {
       if (rows == valid_rows && integer_.UseStagedSequence(staged, plan_.right_keys.front(), rows, query))
         return;
@@ -1242,7 +1263,9 @@ class BuildStore {
       if (col.values.ChargedTo(*budget) && col.offsets.ChargedTo(*budget) &&
           col.validity.ChargedTo(*budget)) continue;
       if (owned.empty()) owned.assign(Columns(batch).begin(), Columns(batch).end());
-      owned[key] = MakeStrings(budget, batch.num_rows(), col.offset_width, [&](size_t row) { return StringAt(col, row); });
+      owned[key] = col.validity.size()
+          ? MakeStrings(budget, batch.num_rows(), col.offset_width, [&](size_t row) { return StringAt(col, row); })
+          : CopyStringRun(budget, col, 0, batch.num_rows());
     }
     if (!owned.empty()) batch = MakeSinkBatch(budget, batch.schema(), batch.num_rows(), owned);
     if (keys_only) {
@@ -1260,7 +1283,7 @@ class BuildStore {
     }
     rows_.Append(static_cast<uint32_t>(batch.num_rows()));
     if (integer_.enabled || plan_.type == JoinType::Cross) return;
-    next_.resize(rows_.size(), missing);
+    if (!keys_only) next_.resize(rows_.size(), missing);
     for (uint64_t offset = 0; offset < batch.num_rows(); offset += kLookup) {
       const auto start = static_cast<uint32_t>(offset);
       if (query.IsTerminal()) return;
@@ -1277,6 +1300,9 @@ class BuildStore {
             for (int j = 0; j < n; ++j)
               keys.new_groups->push_back({keys.base + selection[j], missing});
           }, &keys);
+      // The first row already identifies a complete key for a membership
+      // test. Only joins that enumerate matches need duplicate links.
+      if (keys_only) continue;
       for (uint32_t i = 0; i < count; ++i) {
         if (!scratch.valid[i]) continue;
         auto& chain = chains_[scratch.groups[i]];
@@ -1310,6 +1336,14 @@ class BuildStore {
   static uint64_t FilterCapacity(size_t rows, QueryState& query) {
     return std::min(query.budget()->state()->limit / 64,
                     std::max<uint64_t>(1 << 20, std::bit_ceil(uint64_t(rows) * 16)));
+  }
+
+  // A sparse build can still reject many rows on a large scan. Prefer a
+  // bit per key when the domain fits in one bit per estimated probe row.
+  // The normal filter capacity still limits the allocation.
+  static bool PreferExact(const ScanPlan& scan, KeyRange range) {
+    const auto words = (uint64_t(range.high) - uint64_t(range.low)) / 64 + 1;
+    return std::bit_ceil(words) <= scan.EstimatedRows().value_or(0) / 64;
   }
 
   // A single exact membership test settles a semi join, or a projected inner
@@ -1353,7 +1387,8 @@ class BuildStore {
     try {
       // The exact bitmap can replace both the lookup index and the gather.
       bitmap = std::allocate_shared<RuntimeFilter>(ResourceAllocator<RuntimeFilter>(resource),
-          range.low, range.high, count, cap, resource.get(), inner && words <= (1 << 19), defer_zero);
+          range.low, range.high, count, cap, resource.get(),
+          (inner && words <= (1 << 19)) || PreferExact(*filters->scan, range), defer_zero);
     } catch (const EngineError& error) {
       if (error.code() == ErrorCode::ResourceLimit) return {};
       throw;
@@ -1461,7 +1496,8 @@ class BuildStore {
       const bool range_only = integer_.FullRange() ||
           integer_.SampleMatches(*filters.scan, binding.source_column, scratch);
       auto filter = std::allocate_shared<RuntimeFilter>(ResourceAllocator<RuntimeFilter>(resource),
-          range.low, range.high, count, range_only ? 0 : cap, resource.get(), integer_.ordered());
+          range.low, range.high, count, range_only ? 0 : cap, resource.get(),
+          integer_.ordered() || (!range_only && PreferExact(*filters.scan, range)));
       if (!filter->words().empty()) visit([&](int64_t v) { filter->Insert(v); });
       if (integer_.enabled && !range_only) filter->SetPruningKeys(integer_.Values(key));
       // A sparse first key already avoids hydrating most rows. Keep a
@@ -1504,7 +1540,8 @@ class BuildStore {
       const bool range_only = integer_.FullRange() ||
           integer_.SampleMatches(*filters.scan, binding.source_column, scratch);
       auto filter = std::allocate_shared<RuntimeFilter>(ResourceAllocator<RuntimeFilter>(resource),
-          range.low, range.high, count, range_only ? 0 : cap, resource.get(), integer_.ordered(), true);
+          range.low, range.high, count, range_only ? 0 : cap, resource.get(),
+          integer_.ordered() || (!range_only && PreferExact(*filters.scan, range)), true);
       const size_t pf_idx = parallel_filters_.size();
       parallel_filters_.push_back(ParallelFilter{b, key, filter, range_only});
       AddFilterTasks(pf_idx, *filter, values.size(), contexts);
@@ -1690,8 +1727,8 @@ class BuildStore {
   // Join output stays private until the consumer projects its public result.
   static Column GatherRows(const std::shared_ptr<QueryBudget>& budget, const Field& field, const Column& col,
                            std::span<const uint32_t> offsets, bool contiguous) {
-    if (contiguous && !col.validity.size() &&
-        field.type != Type::Boolean && !field.type.has_byte_offsets() && !field.type.is_nested()) {
+    if (contiguous && !col.validity.size() && field.type != Type::Boolean && !field.type.is_nested()) {
+      if (field.type.has_byte_offsets()) return CopyStringRun(budget, col, offsets.front(), offsets.size());
       const auto width = col.value_width ? col.value_width : ValueBitWidth(field.type) / 8;
       const auto* data = col.values.data() + (col.offset + offsets.front()) * width;
       return Column{Buffer::Copy(budget, {data, offsets.size() * width}), {}, 0, col.value_width};
@@ -1837,17 +1874,19 @@ class BuildStore {
                       uint32_t* mismatches, uint16_t* out, void* opaque) {
     const auto& keys = *static_cast<KeyBatch*>(opaque);
     const auto& store = keys.store;
+    const auto columns = Columns(keys.input);
+    const auto& fields = keys.input.schema().fields;
     *mismatches = 0;
     for (int i = 0; i < n; ++i) {
       const uint16_t lane = selection ? selection[i] : i;
       const auto& ref = store.rows_[store.chains_[groups[lane]].first];
       for (std::size_t k = 0; k < keys.keys.size(); ++k) {
         const auto c = keys.keys[k];
-        const auto& a = Columns(keys.input)[c];
+        const auto& a = columns[c];
         const auto& b = store.key_columns_.empty() ?
             Columns(store.batches_[ref.batch])[store.plan_.right_keys[k]] :
             store.key_columns_[size_t(ref.batch) * keys.keys.size() + k];
-        const auto type = keys.input.schema().fields[c].type;
+        const auto& type = fields[c].type;
         if (!Valid(a, keys.start + lane) ||
             (type.has_byte_offsets() ? StringAt(a, keys.start + lane) != StringAt(b, ref.offset) :
              KeyValue(type, a, keys.start + lane) != KeyValue(type, b, ref.offset))) {
@@ -1858,12 +1897,14 @@ class BuildStore {
     }
   }
   void Find(KeyBatch& input, uint32_t count, Lookup& s) const {
-    const auto& batch = input.input;
+    const auto columns = Columns(input.input);
+    const auto& schema = input.input.schema();
     const auto start = input.start;
     for (uint32_t i = 0; i < count; ++i) {
-      const auto hash = JoinHash(batch, input.keys, start + i, s.valid[i]);
+      const auto hash = JoinHash(columns, schema, input.keys, start + i, s.valid[i]);
       s.hashes[i] = static_cast<uint32_t>(hash);
     }
+    index_.prefetch_blocks(count, s.hashes.data());
     index_.early_filter(count, s.hashes.data(), s.matches.data(), s.slots.data());
     index_.find(count, s.hashes.data(), s.matches.data(), s.slots.data(), s.groups.data(),
                 &s.workspace, Compare, &input);
@@ -2266,8 +2307,9 @@ class GraceJoin {
         buffer_.buckets.back().push_back({frame, i});
       }
     };
-    const auto type = slice.schema().fields[keys.front()].type;
-    const auto& key = Columns(slice)[keys.front()];
+    const auto& schema = slice.schema();
+    const auto& type = schema.fields[keys.front()].type;
+    const auto& key = columns[keys.front()];
     if (keys.size() == 1 && (type == Type::Int32 || type == Type::Int64)) {
       const auto hash = [&]<class T>() {
         const auto* values = key.values.data() + key.offset * sizeof(T);
@@ -2283,7 +2325,7 @@ class GraceJoin {
     } else {
       for (uint32_t i = 0; i < n; ++i) {
         uint8_t valid;
-        const auto hash = JoinHash(slice, keys, i, valid);
+        const auto hash = JoinHash(columns, schema, keys, i, valid);
         add(i, hash, valid);
       }
     }

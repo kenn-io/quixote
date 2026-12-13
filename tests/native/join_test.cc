@@ -318,6 +318,42 @@ void RepeatedSubplanEvaluatedOnce(size_t threads) {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+void SparseBuildRejectsBloomCollision() {
+  // Model a file containing a long run of 561. A one-word Bloom filter
+  // for 0 and 524287 admits that key, forcing the scan to read the run.
+  struct ConstantScan final : ScanPlan {
+    const Schema fields{{{"k", Type::Int64, false, {}}}, {}};
+    const Schema& schema() const override { return fields; }
+    std::optional<uint64_t> EstimatedRows() const override { return 1 << 20; }
+    bool NeedsRuntimeFilter(size_t, const RuntimeFilter&) const override { return true; }
+    struct Pruned : ScanState {
+      ScanResult Next(QueryState&, size_t, uint64_t, ScanWork&) override {
+        return {ScanStatus::Finished, {}, 0};
+      }
+      std::optional<std::span<const Column>> BorrowOutput(size_t, uint32_t) override { return {}; }
+      ScanOutput Hydrate(size_t, uint32_t, std::span<const uint32_t>) override {
+        throw std::logic_error("hydrated a pruned group");
+      }
+    };
+    std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget>, const ScanProjection&,
+                                   size_t, std::span<const ScanKeyFilter> filters) const override {
+      CHECK(filters.size() == 1);
+      const auto& filter = *filters.front().filter;
+      CHECK(filter.Contains(0) && filter.Contains(524287));
+      CHECK(!filter.Contains(561));
+      return std::make_unique<Pruned>();
+    }
+  };
+  auto runtime = MakeTestRuntime({2, 1, 16 << 20});
+  Session session(runtime, 8 << 20);
+  auto scan = std::make_shared<ConstantScan>();
+  auto probe = QueryAccess::Make(session, std::make_shared<Input>(scan));
+  auto build = session.FromTable(Table::FromBatches(scan->schema(),
+      {FixtureBatch(scan->schema(), {{0, 524287}})}));
+  for (auto type : {JoinType::Inner, JoinType::LeftSemi})
+    CHECK(probe.Join(build, {"k"}, {"k"}, type).Collect().num_rows() == 0);
+}
+
 // As in Q21, two probe branches refer to the same raw scan. Each empty
 // build must suppress its own file reads, even with a filter on one probe.
 void SharedLeafKeepsProbeFilters() {
@@ -987,6 +1023,7 @@ int main() {
   RepeatedStringOffsets();
   CancelDuringBuild();
   ConcurrentNestedBuilds();
+  SparseBuildRejectsBloomCollision();
   SharedLeafKeepsProbeFilters();
   SharedInput(1);
   SharedInput(8);
