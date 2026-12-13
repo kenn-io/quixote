@@ -342,18 +342,15 @@ struct BoundMetadata {
   BoundMetadata(const std::vector<std::string>& paths, std::shared_ptr<MemoryLedger> ledger,
                 std::optional<std::vector<std::string>> columns)
       : data{}, charge(ledger, 0) {
-    const bool select_all = !columns;
+    DatasetMetadataReader reader(std::move(columns));
+    parts.reserve(paths.size());
     uint64_t ordinal = 0;
     for (const auto& path : paths) {
       auto absolute = PathText(std::filesystem::absolute(PathFromText(path)));
       LocalFile input(absolute);
-      auto part = ReadMetadata(input, columns, select_all);
+      auto part = reader.Read(input);
       if (parts.empty()) {
         data.schema = part.schema;
-        if (select_all) {
-          columns.emplace();
-          for (const auto& field : data.schema.fields) columns->push_back(field.name);
-        }
       } else {
         for (size_t c = 0; c < data.schema.fields.size(); ++c) {
           auto& field = data.schema.fields[c];

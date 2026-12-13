@@ -53,6 +53,17 @@ struct FileMetadata : FileLayout {
   std::vector<RowGroup> groups;
   uint32_t footer_bytes;
 };
+// One projection for a sequence of files. The first file sets the column
+// order when no projection is supplied.
+class DatasetMetadataReader {
+ public:
+  explicit DatasetMetadataReader(std::optional<std::vector<std::string>> columns);
+  ~DatasetMetadataReader();
+  FileMetadata Read(const File&);
+ private:
+  struct State;
+  std::unique_ptr<State> state_;
+};
 struct PageSelection {
   explicit PageSelection(std::pmr::memory_resource* resource) : ranges(resource), locations(resource) {}
   // Half-open candidate intervals in source-row order.

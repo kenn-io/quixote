@@ -863,11 +863,12 @@ std::unique_ptr<LeafPlan> MakeLeafPlan(std::vector<format::SchemaElement> schema
 // What a scan uses from one ColumnChunk and its ColumnMetaData.
 struct ChunkStatistics {
   std::optional<int64_t> null_count, nan_count;
-  std::optional<std::string> max, min, max_value, min_value;
+  // The footer outlives group conversion. Copy only the usable pair of bounds.
+  std::optional<std::string_view> max, min, max_value, min_value;
   std::optional<bool> max_exact, min_exact;
 };
 struct Chunk {
-  bool has_meta_data = false, encrypted = false, external = false;
+  bool encrypted = false, external = false;
   bool supported_encodings = true, literal_strings = false;
   int32_t type = 0, codec = 0;
   int64_t num_values = 0, uncompressed_bytes = 0, compressed_bytes = 0, data_page_offset = 0;
@@ -882,11 +883,11 @@ struct ChunkCheck {
   int32_t type = 0;
   bool has_meta_data = false, encrypted = false, path_matches = false;
 };
-struct DecodedGroups {
-  std::vector<int64_t> rows;
-  std::vector<ChunkCheck> checks;  // One per group and schema leaf.
-  std::vector<Chunk> selected;     // One per group and selected leaf.
+struct DecodedGroup {
+  int64_t rows = 0;
+  std::vector<Chunk> selected;
 };
+using DecodedGroups = std::vector<DecodedGroup>;
 
 // A file with many row groups has a footer of many megabytes, almost all of
 // it row groups, and planning a scan reads it on one thread. The generated
@@ -903,7 +904,7 @@ class GroupDecoder {
   DecodedGroups Read(CompactReader& in) {
     DecodedGroups out;
     const auto groups = in.Sequence();
-    for (uint32_t i = 0; i < groups.count; ++i) ReadGroup(in, out);
+    for (uint32_t i = 0; i < groups.count; ++i) ReadGroup(in, out.emplace_back());
     return out;
   }
 
@@ -912,12 +913,9 @@ class GroupDecoder {
   // types on the wire, which Read and the generated readers ignore.
   static void Skip(CompactReader& in) {
     GroupDecoder decoder;
-    DecodedGroups unused;
+    DecodedGroup unused;
     const auto groups = in.Sequence();
-    for (uint32_t i = 0; i < groups.count; ++i) {
-      unused.rows.clear();
-      decoder.ReadGroup(in, unused);
-    }
+    for (uint32_t i = 0; i < groups.count; ++i) decoder.ReadGroup(in, unused);
   }
 
  private:
@@ -926,10 +924,9 @@ class GroupDecoder {
 
   GroupDecoder() = default;
 
-  void ReadGroup(In& in, DecodedGroups& out) {
+  void ReadGroup(In& in, DecodedGroup& out) {
     const auto leaves = plan_ ? plan_->leaves.size() : 0;
-    const auto group = out.rows.size();
-    out.rows.push_back(0);
+    const char* error = nullptr;
     bool has_columns = false, has_bytes = false, has_rows = false, fits = false;
     int16_t id = 0;
     for (auto type = in.Field(id); type != In::Stop; type = in.Field(id)) {
@@ -939,25 +936,26 @@ class GroupDecoder {
         // A footer with many groups of the wrong width must not make this
         // allocate schema width times group count before it is rejected.
         fits = plan_ && chunks.count == leaves;
-        if (fits) {
-          // Shrinking first resets a group whose column list is repeated.
-          out.checks.resize(group * leaves);
-          out.checks.resize(CheckedSize(group + 1, leaves));
-          out.selected.resize(group * plan_->slot_count);
-          out.selected.resize(CheckedSize(group + 1, plan_->slot_count));
-        }
+        // A repeated list replaces both the chunks and their schema checks.
+        error = nullptr;
+        out.selected.clear();
+        if (fits) out.selected.resize(plan_->slot_count);
         for (uint32_t i = 0; i < chunks.count; ++i) {
           const auto slot = fits ? plan_->slots[i] : SIZE_MAX;
-          ChunkCheck unused;
-          ReadChunk(in, slot == SIZE_MAX ? nullptr : &out.selected[group * plan_->slot_count + slot],
-                    fits ? out.checks[group * leaves + i] : unused, fits ? &plan_->paths[i] : nullptr);
+          ChunkCheck check;
+          ReadChunk(in, slot == SIZE_MAX ? nullptr : &out.selected[slot], check,
+                    fits ? &plan_->paths[i] : nullptr);
+          if (!fits || check.encrypted || error) continue;
+          if (!check.has_meta_data) error = "missing Parquet column metadata";
+          else if (check.type != plan_->schema[plan_->leaves[i]].type || !check.path_matches)
+            error = "Parquet column disagrees with schema";
         }
         has_columns = true;
       } else if (id == 2 && type == In::I64) {
         in.Int64();
         has_bytes = true;
       } else if (id == 3 && type == In::I64) {
-        out.rows[group] = in.Int64();
+        out.rows = in.Int64();
         has_rows = true;
       } else if (id == 4 && type == In::List) {
         in.SkipStructs();
@@ -967,6 +965,7 @@ class GroupDecoder {
     }
     if (!has_columns || !has_bytes || !has_rows) Missing();
     if (plan_ && !fits) Invalid("Parquet column count disagrees with schema");
+    if (error) Invalid(error);
   }
 
   // `chunk` is null for a column the scan does not read. Its fields are
@@ -981,7 +980,6 @@ class GroupDecoder {
         case 3:
           ReadColumn(in, chunk, check, path);
           check.has_meta_data = true;
-          if (chunk) chunk->has_meta_data = true;
           break;
         case 4: { const auto v = in.Int64(); if (chunk) chunk->offset_index_offset = v; break; }
         case 5: { const auto v = in.Int32(); if (chunk) chunk->offset_index_length = v; break; }
@@ -1008,7 +1006,10 @@ class GroupDecoder {
         case 2: {
           const auto elements = in.Sequence();
           encodings_.clear();
-          for (uint32_t i = 0; i < elements.count; ++i) encodings_.push_back(in.Int32());
+          for (uint32_t i = 0; i < elements.count; ++i) {
+            const auto encoding = in.Int32();
+            if (chunk) encodings_.push_back(encoding);
+          }
           required |= 2;
           break;
         }
@@ -1131,28 +1132,38 @@ format::FileMetaData ParseFileMetaData(const uint8_t* data, size_t size) {
 void CheckVersion(const format::FileMetaData& parsed) {
   if (parsed.version != 1 && parsed.version != 2) Unsupported("unsupported Parquet metadata version");
 }
-}
-FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std::string>>& columns,
-                          bool require_all) {
-  const auto size = file.size();
-  if (size < 12) Invalid("Parquet file is too short");
-  std::array<std::byte, 4> header;
-  std::array<std::byte, 8> trailer;
-  file.Read(0, header); file.Read(size - 8, trailer);
-  if (!std::memcmp(trailer.data() + 4, "PARE", 4)) Unsupported("encrypted Parquet is unsupported");
-  if (std::memcmp(header.data(), "PAR1", 4) || std::memcmp(trailer.data() + 4, "PAR1", 4))
-    Invalid("invalid Parquet magic");
-  uint32_t length = 0;
-  for (int i = 0; i < 4; ++i) length |= uint32_t(trailer[i]) << (8 * i);
-  if (!length || length > size - 12) Invalid("invalid Parquet footer length");
-  FileMetadata result;
-  result.footer_start = size - 8 - length;
-  result.footer_bytes = length;
-  const auto bytes = std::make_unique_for_overwrite<std::byte[]>(length);
-  file.Read(result.footer_start, std::span(bytes.get(), length));
-  const auto* begin = reinterpret_cast<const uint8_t*>(bytes.get());
-  const auto* end = begin + length;
 
+// Within one projection, reuse a resolved schema only when the fields
+// before the row count and after the row groups match byte for byte. This
+// includes column orders and Arrow hints, which can change the logical type.
+struct FooterSchema {
+  struct Leaf { size_t slot, owner; bool type_order; };
+  std::unique_ptr<LeafPlan> plan;
+  std::vector<Leaf> leaves;
+  FileLayout layout{};
+  std::vector<uint8_t> rest;
+  size_t prefix = 0, suffix = 0;
+  int64_t rows = 0;
+};
+
+DecodedGroups DecodeFooter(const uint8_t* begin, const uint8_t* end,
+    const std::optional<std::vector<std::string>>& columns, bool require_all, FooterSchema& schema) {
+  if (schema.prefix && size_t(end - begin) >= schema.prefix + schema.suffix &&
+      std::equal(schema.rest.begin(), schema.rest.begin() + schema.prefix, begin) &&
+      std::equal(schema.rest.end() - schema.suffix, schema.rest.end(), end - schema.suffix)) {
+    CompactReader in(begin + schema.prefix, end);
+    try {
+      schema.rows = in.Int64();
+      int16_t id = 3;
+      if (in.Field(id) == CompactReader::List && id == 4) {
+        auto decoded = GroupDecoder(*schema.plan).Read(in);
+        if (in.remaining() == schema.suffix) return decoded;
+      }
+    } catch (const EngineError&) {
+      // Fields between the groups and the matching suffix may replace the schema.
+    }
+  }
+  schema = {};
   // Row groups are field 4 of FileMetaData and nearly all of a large footer.
   // The generated reader parses the footer with an empty row group list in
   // their place, and the row groups are decoded in place against the schema
@@ -1164,6 +1175,7 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
   // the row groups are, and they are decoded once the whole footer is parsed.
   std::unique_ptr<LeafPlan> plan;
   std::optional<DecodedGroups> decoded;
+  const uint8_t* rows_begin = nullptr;
   const uint8_t* groups_begin = nullptr;
   const uint8_t* groups_end = nullptr;
   constexpr uint8_t empty_struct_list = 0x0c;
@@ -1178,6 +1190,7 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
       if (type == CompactReader::Stop) break;
       const bool list = type == CompactReader::List;
       ascending &= id > previous;
+      if (id == 3 && type == CompactReader::I64) rows_begin = in.position();
       if (id == 4 && list) {
         if (groups_begin) Invalid("Parquet metadata repeats its row groups");
         groups_begin = in.position();
@@ -1222,7 +1235,7 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
   }
   std::vector<uint8_t> rest;
   if (groups_begin) {
-    rest.reserve(length - (groups_end - groups_begin) + 1);
+    rest.reserve((groups_begin - begin) + (end - groups_end) + 1);
     rest.assign(begin, groups_begin);
     rest.push_back(empty_struct_list);
     rest.insert(rest.end(), groups_end, end);
@@ -1232,12 +1245,14 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
   auto parsed = ParseFileMetaData(rest.data(), rest.size());
   CheckVersion(parsed);
   if (parsed.__isset.encryption_algorithm) Unsupported("encrypted Parquet is unsupported");
+  const bool ascending = plan != nullptr;
   if (!plan) {
     plan = MakeLeafPlan(std::move(parsed.schema), columns, require_all);
     CompactReader groups(groups_begin, groups_end);
     decoded = GroupDecoder(*plan).Read(groups);
     if (groups.remaining()) Invalid("invalid Parquet row group metadata");
   }
+  auto& result = schema.layout;
   const auto& roots = plan->roots;
   const auto& leaves = plan->leaves;
   const auto& selected = plan->selected;
@@ -1246,7 +1261,7 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
     if (kv.key == "ARROW:schema" && kv.__isset.value) hints = ReadArrowHints(kv.value);
   std::unordered_map<std::string_view, const ArrowFieldHint*> hints_by_name;
   for (const auto& hint : hints) hints_by_name.emplace(hint.name, &hint);
-  std::vector<size_t> selected_leaves, owners;
+  schema.leaves.reserve(plan->slot_count);
   for (auto index : selected) {
     const auto hint = hints_by_name.find(roots[index].field.name);
     std::vector<ValueEncoding> encodings;
@@ -1261,31 +1276,63 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
         nested.push_back({std::move(layout.leaves[l]), encodings[l]});
     }
     for (size_t l = 0; l < encodings.size(); ++l) {
-      selected_leaves.push_back(roots[index].first_leaf + l);
-      owners.push_back(owner);
+      const auto leaf = roots[index].first_leaf + l;
+      if (leaf >= leaves.size() || plan->slots[leaf] == SIZE_MAX)
+        throw EngineError(ErrorCode::Internal, "Parquet field does not match its schema");
+      const bool type_order = parsed.column_orders.size() == leaves.size() &&
+          parsed.column_orders[leaf].__isset.TYPE_ORDER &&
+          !parsed.column_orders[leaf].__isset.IEEE_754_TOTAL_ORDER &&
+          !parsed.column_orders[leaf].__isset.INT96_TIMESTAMP_ORDER;
+      schema.leaves.push_back({plan->slots[leaf], owner, type_order});
     }
   }
-  for (auto leaf : selected_leaves)
-    if (leaf >= leaves.size() || plan->slots[leaf] == SIZE_MAX)
-      throw EngineError(ErrorCode::Internal, "Parquet field does not match its schema");
+  if (ascending) {
+    schema.prefix = rows_begin - begin;
+    schema.suffix = end - groups_end;
+    schema.rest = std::move(rest);
+  }
+  schema.rows = parsed.num_rows;
+  schema.plan = std::move(plan);
+  return std::move(*decoded);
+}
+
+FileMetadata ReadFile(const File& file, const std::optional<std::vector<std::string>>& columns,
+                      bool require_all, FooterSchema* previous) {
+  const auto size = file.size();
+  if (size < 12) Invalid("Parquet file is too short");
+  std::array<std::byte, 4> header;
+  std::array<std::byte, 8> trailer;
+  file.Read(0, header); file.Read(size - 8, trailer);
+  if (!std::memcmp(trailer.data() + 4, "PARE", 4)) Unsupported("encrypted Parquet is unsupported");
+  if (std::memcmp(header.data(), "PAR1", 4) || std::memcmp(trailer.data() + 4, "PAR1", 4))
+    Invalid("invalid Parquet magic");
+  uint32_t length = 0;
+  for (int i = 0; i < 4; ++i) length |= uint32_t(trailer[i]) << (8 * i);
+  if (!length || length > size - 12) Invalid("invalid Parquet footer length");
+  const auto footer_start = size - 8 - length;
+  const auto bytes = std::make_unique_for_overwrite<std::byte[]>(length);
+  file.Read(footer_start, std::span(bytes.get(), length));
+  const auto* begin = reinterpret_cast<const uint8_t*>(bytes.get());
+  const auto* end = begin + length;
+
+  FooterSchema local;
+  auto& schema = previous ? *previous : local;
+  const auto decoded = DecodeFooter(begin, end, columns, require_all, schema);
+  FileMetadata result{previous ? schema.layout : std::move(schema.layout), {}, length};
+  result.footer_start = footer_start;
+  const auto width = result.schema.fields.size();
+  const bool nested = std::ranges::any_of(result.leaves, [](const auto& l) { return !l.empty(); });
   int64_t rows = 0;
-  result.groups.reserve(decoded->rows.size());
-  for (size_t g = 0; g < decoded->rows.size(); ++g) {
-    const auto group_rows = decoded->rows[g];
+  result.groups.reserve(decoded.size());
+  for (const auto& group : decoded) {
+    const auto group_rows = group.rows;
     if (group_rows < 0 || group_rows > std::numeric_limits<int64_t>::max() - rows)
       Invalid("invalid Parquet row count");
     RowGroup out{group_rows, static_cast<uint64_t>(rows), {}};
-    out.columns.resize(selected.size());
-    if (std::ranges::any_of(result.leaves, [](const auto& l) { return !l.empty(); })) out.nested.resize(selected.size());
-    for (std::size_t i = 0; i < leaves.size(); ++i) {
-      const auto& check = decoded->checks[g * leaves.size() + i];
-      if (!check.has_meta_data && !check.encrypted) Invalid("missing Parquet column metadata");
-      const auto& field = plan->schema[leaves[i]];
-      if (!check.encrypted && (check.type != field.type || !check.path_matches)) Invalid("Parquet column disagrees with schema");
-    }
-    for (size_t leaf = 0; leaf < selected_leaves.size(); ++leaf) {
-      const auto index = selected_leaves[leaf], owner = owners[leaf];
-      auto& chunk = decoded->selected[g * plan->slot_count + plan->slots[index]];
+    out.columns.resize(width);
+    if (nested) out.nested.resize(width);
+    for (const auto& [slot, owner, type_order] : schema.leaves) {
+      const auto& chunk = group.selected[slot];
       const bool encrypted = chunk.encrypted;
       int64_t offset = chunk.data_page_offset;
       if (chunk.dictionary_page_offset) offset = std::min(offset, *chunk.dictionary_page_offset);
@@ -1298,12 +1345,8 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
         continue;
       }
       auto& range = out.columns[owner] = std::move(range_data);
-      const bool type_order = parsed.column_orders.size() == leaves.size() &&
-          parsed.column_orders[index].__isset.TYPE_ORDER &&
-          !parsed.column_orders[index].__isset.IEEE_754_TOTAL_ORDER &&
-          !parsed.column_orders[index].__isset.INT96_TIMESTAMP_ORDER;
       if (chunk.offset_index_offset && chunk.offset_index_length) {
-        if (out.indexes.empty()) out.indexes.resize(selected.size());
+        if (out.indexes.empty()) out.indexes.resize(width);
         auto& indexes = out.indexes[owner];
         indexes.data_offset = chunk.data_page_offset;
         indexes.offsets = {*chunk.offset_index_offset, *chunk.offset_index_length};
@@ -1314,7 +1357,7 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
       if (chunk.string_bytes) range.logical_string_bytes = *chunk.string_bytes;
       else if (chunk.literal_strings) range.logical_string_bytes = chunk.uncompressed_bytes;
       if (encrypted || !chunk.statistics || chunk.num_values != group_rows) continue;
-      auto& stats = *chunk.statistics;
+      const auto& stats = *chunk.statistics;
       if (stats.null_count && *stats.null_count >= 0 && *stats.null_count <= group_rows)
         range.null_count = *stats.null_count;
       // Legacy signed order agrees with Boolean (0/1) and signed integer storage.
@@ -1325,13 +1368,13 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
           *stats.nan_count >= 0 && *stats.nan_count <= group_rows - std::max<int64_t>(range.null_count, 0))
         range.nan_count = *stats.nan_count;
       if (type_order && (stats.min_value || stats.max_value)) {
-        range.lower = std::move(stats.min_value);
-        range.upper = std::move(stats.max_value);
+        range.lower = stats.min_value;
+        range.upper = stats.max_value;
         range.exact_bounds = range.lower && range.upper &&
             stats.min_exact.value_or(false) && stats.max_exact.value_or(false);
       } else if (legacy) {
-        range.lower = std::move(stats.min);
-        range.upper = std::move(stats.max);
+        range.lower = stats.min;
+        range.upper = stats.max;
       }
       if (chunk.type == format::Type::BOOLEAN) {
         auto valid = [](const std::optional<std::string>& bound) {
@@ -1347,7 +1390,35 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
     rows += group_rows;
     result.groups.push_back(std::move(out));
   }
-  if (rows != parsed.num_rows) Invalid("Parquet row counts disagree");
+  if (rows != schema.rows) Invalid("Parquet row counts disagree");
   return result;
+}
+}  // namespace
+
+FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std::string>>& columns,
+                          bool require_all) {
+  return ReadFile(file, columns, require_all, nullptr);
+}
+
+struct DatasetMetadataReader::State {
+  std::optional<std::vector<std::string>> columns;
+  bool require_all;
+  FooterSchema schema;
+};
+
+DatasetMetadataReader::DatasetMetadataReader(std::optional<std::vector<std::string>> columns)
+    : state_(std::make_unique<State>()) {
+  state_->require_all = !columns;
+  state_->columns = std::move(columns);
+}
+DatasetMetadataReader::~DatasetMetadataReader() = default;
+
+FileMetadata DatasetMetadataReader::Read(const File& file) {
+  auto part = ReadFile(file, state_->columns, state_->require_all, &state_->schema);
+  if (!state_->columns) {
+    state_->columns.emplace();
+    for (const auto& field : part.schema.fields) state_->columns->push_back(field.name);
+  }
+  return part;
 }
 }  // namespace quixote::detail::parquet_scan
