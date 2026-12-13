@@ -73,6 +73,32 @@ void DuplicatesNullsAndStampCollisions() {
   CHECK(ledger->stats().working_live_bytes == 0);
 }
 
+// A resize can interrupt a batch with both new rows and unresolved matches.
+// Compare vector-sized probes and scalar tails after more inserts and retries.
+void MixedRetriesAcrossGrowth() {
+  auto* resource = std::pmr::new_delete_resource();
+  SwissTable table(resource);
+  swiss_util::TempVectorStack scratch(resource, 8192);
+  Keys keys(resource);
+  const std::array<Key, 19> values{0, 1, {}, 1, 0, 2, 3, 2, 4, {}, 5, 6, 7, 8, 9, 6, 10, 11, 12};
+  std::array<uint32_t, values.size()> hashes, groups;
+  hashes.fill(UINT32_MAX);
+  keys.Map(table, scratch, values, hashes, groups);
+  CHECK(keys.stored.size() == 14);
+  std::array<uint8_t, values.size()> slots{};
+  std::array<uint8_t, 3> matches{};
+  table.early_filter(values.size(), hashes.data(), matches.data(), slots.data());
+  for (size_t i = 0; i < values.size(); ++i) {
+    CHECK(keys.stored.at(groups[i]) == values[i]);
+    uint8_t match, slot;
+    table.early_filter(1, &hashes[i], &match, &slot);
+    CHECK(match == 1 && ((matches[i / 8] >> (i % 8)) & 1) == match && slots[i] == slot);
+    uint32_t again;
+    keys.Map(table, scratch, {&values[i], 1}, {&hashes[i], 1}, {&again, 1});
+    CHECK(again == groups[i]);
+  }
+}
+
 void MixedHomeBlocksAfterOverflow() {
   auto* resource = std::pmr::new_delete_resource();
   SwissTable table(resource);
@@ -100,9 +126,12 @@ void OverflowWrapAndCompactIdGrowth() {
     SwissTable table(&resource);
     swiss_util::TempVectorStack scratch(&resource, 64 * 1024);
     Keys keys(&resource);
-    // Mixed hashes exercise 8-, 16- and 32-bit group IDs; equal hashes force
-    // overflow from the final block back to the first through several grows.
+    // Mixed hashes exercise 8-, 16- and 24-bit IDs. Make the highest IDs
+    // overflow from the last block into the first, including a scalar tail.
     const uint32_t total = collide ? 257 : 70003;
+    auto hash = [&](uint32_t value) {
+      return collide || value >= total - 17 ? UINT32_MAX : value * 2654435761u;
+    };
     std::array<Key, 1024> values;
     std::array<uint32_t, 1024> hashes, groups;
     std::vector<uint32_t> expected(total);
@@ -110,7 +139,7 @@ void OverflowWrapAndCompactIdGrowth() {
       const auto n = std::min(1024u, total - start);
       for (uint32_t i = 0; i < n; ++i) {
         values[i] = start + i;
-        hashes[i] = collide ? UINT32_MAX : (start + i) * 2654435761u;
+        hashes[i] = hash(start + i);
       }
       keys.Map(table, scratch, std::span(values).first(n), std::span(hashes).first(n),
                std::span(groups).first(n));
@@ -133,7 +162,7 @@ void OverflowWrapAndCompactIdGrowth() {
         const auto value = total - 1 - start - i;
         raw[i] = value;
         values[i] = value;
-        hashes[i] = collide ? UINT32_MAX : value * 2654435761u;
+        hashes[i] = hash(value);
       }
       keys.Map(table, scratch, std::span(values).first(n), std::span(hashes).first(n),
                std::span(groups).first(n));
@@ -205,6 +234,7 @@ void EarlyFilterBitmapAndSlots() {
 int main() {
   EarlyFilterBitmapAndSlots();
   DuplicatesNullsAndStampCollisions();
+  MixedRetriesAcrossGrowth();
   MixedHomeBlocksAfterOverflow();
   OverflowWrapAndCompactIdGrowth();
   AllocationAndCallbackFailuresUnwind();

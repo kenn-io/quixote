@@ -79,20 +79,13 @@ class SwissTable {
 
   void num_inserted(uint32_t i) { num_inserted_ = i; }
 
-  /// \brief Extract group id for a given slot in a given block using aligned 32-bit read
-  /// regardless of the number of group id bits.
-  /// Note that group_id_mask should be derived from num_group_id_bits. This function
-  /// accepts both and does debug checking for performance sake.
-  ///
+  // Padding after the final block allows a full load even for the
+  // last compact ID. The mask discards bytes from the following slot.
   static uint32_t extract_group_id(const uint8_t* block_ptr, int local_slot,
                                    int num_group_id_bits, uint32_t group_id_mask) {
     assert(group_id_mask_from_num_groupid_bits(num_group_id_bits) == group_id_mask);
-    int slot_bit_offset = local_slot * num_group_id_bits;
-    const uint32_t* group_id_ptr32 =
-        reinterpret_cast<const uint32_t*>(block_ptr + bytes_status_in_block_) +
-        (slot_bit_offset >> 5);
-    uint32_t group_id = (swiss_util::SafeLoad(group_id_ptr32) >> (slot_bit_offset & 31)) & group_id_mask;
-    return group_id;
+    const auto* id = block_ptr + bytes_status_in_block_ + local_slot * (num_group_id_bits / 8);
+    return swiss_util::SafeLoadAs<uint32_t>(id) & group_id_mask;
   }
 
   inline void insert_into_empty_slot(uint32_t global_slot_id, uint32_t hash,
@@ -110,7 +103,8 @@ class SwissTable {
     assert(log_blocks >= 0);
     int required_bits = log_blocks + kLogSlotsPerBlock;
     assert(required_bits <= 32);
-    return required_bits <= 8 ? 8 : required_bits <= 16 ? 16 : 32;
+    // Eight 24-bit IDs and the control word fit in 32 bytes.
+    return ((required_bits + 7) / 8) * 8;
   }
 
   static int num_block_bytes_from_num_groupid_bits(int num_groupid_bits) {
@@ -179,11 +173,6 @@ class SwissTable {
                          const uint32_t* hashes, const uint8_t* local_slots,
                          uint32_t* out_group_ids) const;
 
-  template <typename T, bool use_selection>
-  void extract_group_ids_imp(const int num_keys, const uint16_t* selection,
-                             const uint32_t* hashes, const uint8_t* local_slots,
-                             uint32_t* out_group_ids) const;
-
   static constexpr int kLogSlotsPerBlock = 3;
   static constexpr int kMaxLocalSlot = kSlotsPerBlock - 1;
   static constexpr uint32_t kLocalSlotMask = (1U << kLogSlotsPerBlock) - 1U;
@@ -237,8 +226,6 @@ class SwissTable {
                              const EqualImpl& equal_impl, const AppendImpl& append_impl,
                              void* callback_ctx);
 
-  // Resize small hash tables when 50% full (up to 8KB).
-  // Resize large hash tables when 75% full.
   void grow_double();
 
   // When log_blocks is greater than 25, there will be overlapping bits between block id
@@ -294,19 +281,15 @@ class SwissTable {
   std::pmr::vector<uint64_t> blocks_;
 
   // Only growth needs the full hashes. Keep them in dense group ID order
-  // so inserts write sequentially and empty slots need no hash storage.
-  std::pmr::vector<uint32_t> hashes_;
+  // so growing the lookup need not copy or overallocate the hashes.
+  static constexpr size_t kHashesPerPage = 16384;
+  std::pmr::vector<std::pmr::vector<uint32_t>> hashes_;
 
 };
 
 void SwissTable::insert_into_empty_slot(uint32_t global_slot_id, uint32_t hash,
                                         uint32_t group_id) {
   const int num_groupid_bits = num_groupid_bits_from_log_blocks(log_blocks_);
-
-  // We assume here that the number of bits is rounded up to 8, 16, 32 or 64.
-  // In that case we can insert group id value using aligned 64-bit word access.
-  assert(num_groupid_bits == 8 || num_groupid_bits == 16 || num_groupid_bits == 32 ||
-         num_groupid_bits == 64);
 
   const int num_block_bytes = num_block_bytes_from_num_groupid_bits(num_groupid_bits);
   constexpr uint32_t stamp_mask = 0x7f;
@@ -317,13 +300,16 @@ void SwissTable::insert_into_empty_slot(uint32_t global_slot_id, uint32_t hash,
   uint8_t* blockbase = mutable_block_data(block_id, num_block_bytes);
 
   blockbase[kMaxLocalSlot - start_slot] = static_cast<uint8_t>(stamp);
-  int groupid_bit_offset = start_slot * num_groupid_bits;
-
-  // Block status bytes should start at an address aligned to 8 bytes
-  assert((reinterpret_cast<uint64_t>(blockbase) & 7) == 0);
-  uint64_t* ptr = reinterpret_cast<uint64_t*>(blockbase + bytes_status_in_block_) +
-                  (groupid_bit_offset >> 6);
-  *ptr |= (static_cast<uint64_t>(group_id) << (groupid_bit_offset & 63));
+  // Store exactly this ID. In particular the eighth three-byte ID
+  // ends immediately before the next block's control word.
+  auto* dst = blockbase + bytes_status_in_block_ + start_slot * (num_groupid_bits / 8);
+  switch (num_groupid_bits) {
+    case 8: *dst = static_cast<uint8_t>(group_id); break;
+    case 16: swiss_util::SafeStore(dst, static_cast<uint16_t>(group_id)); break;
+    case 24: std::memcpy(dst, &group_id, 3); break;
+    case 32: swiss_util::SafeStore(dst, group_id); break;
+    default: assert(false);
+  }
 }
 
 }  // namespace quixote::detail

@@ -48,11 +48,10 @@ struct RadixGroupLayout {
   std::vector<AggSlot> aggs;
   size_t valid_bytes = 0;
   size_t row_stride = 0;
-  size_t text_slot_count = 0;
-  // A single text key can use two spare header bytes for its start
+  std::vector<size_t> text_offsets;
+  // The first text key can use two spare header bytes for its start
   // offset. Its StrRef then holds the already computed text hash.
   size_t hashed_text_key = SIZE_MAX;
-  bool has_text = false;
   bool hot_cache_eligible = false;
 
   static bool Supports(const BoundPlan& plan);
@@ -94,7 +93,8 @@ class RadixGroupState {
   static constexpr size_t kDrainThresholdRows = 4096;
   static constexpr size_t kMaxQueuedRows = 65536;
   static constexpr size_t kFirstHandoverRows = 64;
-  static constexpr size_t kChunkTextBytes = 64 << 10;
+  // Each worker keeps a chunk per partition. Oversized rows travel alone.
+  static constexpr size_t kChunkTextBytes = 32 << 10;
   static constexpr size_t kMaxRecycledChunks = 32;
   static constexpr size_t kMaxRecycledHotChunks = 8;
 
@@ -242,7 +242,7 @@ class RadixGroupState {
     uint32_t offset = 0;
     uint32_t length = 0;
 
-    std::string_view Resolve(const std::pmr::vector<char>& copy_buf) const noexcept {
+    std::string_view Resolve(std::string_view copy_buf) const noexcept {
       if (!length) return {};
       return direct ? std::string_view(direct, length) : std::string_view(copy_buf.data() + offset, length);
     }
@@ -273,7 +273,7 @@ class RadixGroupState {
     std::pmr::vector<uint64_t> tile_h64;
     std::pmr::vector<uint8_t> tile_part;
     std::pmr::vector<TileStr> tile_strs;
-    std::pmr::vector<char> tile_text_copy;
+    std::pmr::string tile_text_copy;
     // Partitions whose rows this context groups itself, and those rows of the
     // current batch.
     std::pmr::vector<uint8_t> own_part;

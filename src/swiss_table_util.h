@@ -78,13 +78,6 @@ inline void bits_to_indexes(int value, int count, const uint8_t* bits,
   VisitIndexes(value, count, bits, [&](int row) { indexes[n++] = row; });
   *num_indexes = n;
 }
-inline void bits_filter_indexes(int value, int count, const uint8_t* bits,
-                                const uint16_t* input, int* num_indexes,
-                                uint16_t* indexes) {
-  int n = 0;
-  VisitIndexes(value, count, bits, [&](int row) { indexes[n++] = input[row]; });
-  *num_indexes = n;
-}
 }  // namespace bit_util
 
 // Arrow's padded LIFO temporary-vector stack, with PMR storage and exceptions.

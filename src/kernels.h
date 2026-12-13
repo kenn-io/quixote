@@ -104,6 +104,7 @@ class StringPool {
   void Grow();
 
   std::pmr::vector<std::pmr::vector<char>> blocks_;
+  size_t block_used_ = 0;  // Bytes written in the last block.
   // One more than the ID, or zero. Keep a hash byte in the high bits until
   // the IDs need them. A mismatch saves a load of the entry on collisions.
   // Appended strings have no slot.

@@ -570,14 +570,28 @@ std::string_view Capture(std::string_view text, const std::array<size_t,20>& slo
   return lo == missing || hi == missing ? std::string_view{} : text.substr(lo, hi-lo);
 }
 
+// Compare short literal runs in registers. The overlapping loads for
+// lengths between word sizes stay inside both views.
+inline bool StartsWithLiteral(std::string_view text, std::string_view literal) {
+  const auto n = literal.size();
+  if (text.size() < n) return false;
+  if (n >= 8) return text.starts_with(literal);
+  if (n >= 4) {
+    return std::memcmp(text.data(), literal.data(), 4) == 0 &&
+           std::memcmp(text.data() + n - 4, literal.data() + n - 4, 4) == 0;
+  }
+  if (n >= 2) return std::memcmp(text.data(), literal.data(), 2) == 0 && text[n - 1] == literal[n - 1];
+  return !n || text.front() == literal.front();
+}
+
 // The field must be nonempty, so an empty view unambiguously signals a miss.
 std::string_view MatchDelimited(const RegexProgram& program, std::string_view text) {
   const auto& plan = *program.delimited;
-  if (!text.starts_with(program.anchored_prefix)) return {};
+  if (!StartsWithLiteral(text, program.anchored_prefix)) return {};
   size_t pos = program.anchored_prefix.size();
   for (const auto& part : plan.prefixes) {
-    if (text.substr(pos).starts_with(part.optional)) pos += part.optional.size();
-    if (!text.substr(pos).starts_with(part.required)) return {};
+    if (StartsWithLiteral(text.substr(pos), part.optional)) pos += part.optional.size();
+    if (!StartsWithLiteral(text.substr(pos), part.required)) return {};
     pos += part.required.size();
   }
   size_t begin = pos;
@@ -587,7 +601,7 @@ std::string_view MatchDelimited(const RegexProgram& program, std::string_view te
   pos = program.symbols[plan.tail].ConsumeRun(text, pos);
   if (pos != text.size()) return {};
   // A greedy optional prefix must leave at least one character for the field.
-  if (end - begin > plan.field_prefix.size() && text.substr(begin).starts_with(plan.field_prefix))
+  if (end - begin > plan.field_prefix.size() && StartsWithLiteral(text.substr(begin), plan.field_prefix))
     begin += plan.field_prefix.size();
   return text.substr(begin, end - begin);
 }
@@ -745,7 +759,7 @@ bool RegexMatcher::Find(std::string_view text, size_t pos, bool existence_only) 
       return true;
     }
     if (!program_.anchored_prefix.empty()) {
-      if (!text.starts_with(program_.anchored_prefix)) {
+      if (!StartsWithLiteral(text, program_.anchored_prefix)) {
         scanned_ = 0;
         return false;
       }

@@ -89,71 +89,21 @@ inline void SwissTable::search_block(uint64_t block, int stamp, int start_slot,
   *out_slot = static_cast<int>(std::countl_zero(matches | block_high_bits) >> 3);
 }
 
-template <typename T, bool use_selection>
-void SwissTable::extract_group_ids_imp(const int num_keys, const uint16_t* selection,
-                                       const uint32_t* hashes, const uint8_t* local_slots,
-                                       uint32_t* out_group_ids) const {
-  const auto* slots = reinterpret_cast<const uint8_t*>(blocks_.data()) + bytes_status_in_block_;
-  if (log_blocks_ == 0) {
-    assert(sizeof(T) == sizeof(uint8_t));
-    for (int i = 0; i < num_keys; ++i) {
-      uint32_t id = use_selection ? selection[i] : i;
-      out_group_ids[id] = slots[local_slots[id]];
-    }
-  } else {
-    const auto shift = bits_hash_ - log_blocks_;
-    constexpr int block_bytes = bytes_status_in_block_ + kSlotsPerBlock * sizeof(T);
-    assert(sizeof(T) * 8 == num_groupid_bits_from_log_blocks(log_blocks_));
-    for (int i = 0; i < num_keys; ++i) {
-      uint32_t id = use_selection ? selection[i] : i;
-      const auto block = hashes[id] >> shift;
-      out_group_ids[id] = swiss_util::SafeLoadAs<T>(
-          slots + uint64_t{block} * block_bytes + sizeof(T) * local_slots[id]);
-    }
-  }
-}
-
 void SwissTable::extract_group_ids(const int num_keys, const uint16_t* optional_selection,
                                    const uint32_t* hashes, const uint8_t* local_slots,
                                    uint32_t* out_group_ids) const {
-  int num_processed = 0;
-  // Optimistically use simplified lookup involving only a start block to find
-  // a single group id candidate for every input.
-  int num_groupid_bits = num_groupid_bits_from_log_blocks(log_blocks_);
-  switch (num_groupid_bits) {
-    case 8:
-      if (optional_selection) {
-        extract_group_ids_imp<uint8_t, true>(num_keys, optional_selection, hashes,
-                                             local_slots, out_group_ids);
-      } else {
-        extract_group_ids_imp<uint8_t, false>(
-            num_keys - num_processed, nullptr, hashes + num_processed,
-            local_slots + num_processed, out_group_ids + num_processed);
-      }
-      break;
-    case 16:
-      if (optional_selection) {
-        extract_group_ids_imp<uint16_t, true>(num_keys, optional_selection, hashes,
-                                              local_slots, out_group_ids);
-      } else {
-        extract_group_ids_imp<uint16_t, false>(
-            num_keys - num_processed, nullptr, hashes + num_processed,
-            local_slots + num_processed, out_group_ids + num_processed);
-      }
-      break;
-    case 32:
-      if (optional_selection) {
-        extract_group_ids_imp<uint32_t, true>(num_keys, optional_selection, hashes,
-                                              local_slots, out_group_ids);
-      } else {
-        extract_group_ids_imp<uint32_t, false>(
-            num_keys - num_processed, nullptr, hashes + num_processed,
-            local_slots + num_processed, out_group_ids + num_processed);
-      }
-      break;
-    default:
-      assert(false);
-  }
+  const auto width = num_groupid_bits_from_log_blocks(log_blocks_);
+  const auto stride = num_block_bytes_from_num_groupid_bits(width);
+  const auto mask = group_id_mask_from_num_groupid_bits(width);
+  auto extract = [&]<bool Selected>() {
+    for (int i = 0; i < num_keys; ++i) {
+      const int row = Selected ? optional_selection[i] : i;
+      const auto block = (hashes[row] >> bits_shift_for_block_and_stamp_) >> bits_shift_for_block_;
+      out_group_ids[row] = extract_group_id(block_data(block, stride), local_slots[row], width, mask);
+    }
+  };
+  if (optional_selection) extract.template operator()<true>();
+  else extract.template operator()<false>();
 }
 
 void SwissTable::init_slot_ids(const int num_keys, const uint16_t* selection,
@@ -263,13 +213,11 @@ int64_t SwissTable::num_groups_for_resize(int log_blocks) {
   // 24 bytes. The threshold of a small hash table ends up being 24 bytes * 512 = 12 KB.
   constexpr int log_blocks_small_ = 9;
   int64_t num_slots = num_slots_from_log_blocks(log_blocks);
-  if (log_blocks <= log_blocks_small_) {
-    // Resize small hash tables when 50% full.
-    return num_slots / 2;
-  } else {
-    // Resize large hash tables when 75% full.
-    return num_slots * 3 / 4;
-  }
+  if (log_blocks <= log_blocks_small_) return num_slots / 2;
+  // Once IDs exceed two bytes, leave one empty slot per block on
+  // average to avoid doubling large tables that are still growing.
+  if (num_groupid_bits_from_log_blocks(log_blocks) > 16) return num_slots * 7 / 8;
+  return num_slots * 3 / 4;
 }
 
 uint32_t SwissTable::wrap_global_slot_id(uint32_t global_slot_id) const {
@@ -566,15 +514,11 @@ void SwissTable::map_new_keys_helper(
   //
   assert(*inout_num_selected <= kMiniBatchLength);
 
-  size_t num_bytes_for_bits = (*inout_num_selected + 7) / 8 + bytes_status_in_block_;
-  auto match_bitvector_buf = swiss_util::TempVectorHolder<uint8_t>(
-      temp_stack, static_cast<uint32_t>(num_bytes_for_bits));
-  uint8_t* match_bitvector = match_bitvector_buf.mutable_data();
-  memset(match_bitvector, 0xff, num_bytes_for_bits);
-
-  // Check the alignment of the input selection vector
-  assert((reinterpret_cast<uint64_t>(inout_selection) & 1) == 0);
-
+  // Collect inserts for the append callback and compact possible
+  // matches in the input selection. Both lists retain input order.
+  auto inserted_buf = swiss_util::TempVectorHolder<uint16_t>(temp_stack, *inout_num_selected);
+  auto* inserted = inserted_buf.mutable_data();
+  int candidates = 0;
   uint32_t num_inserted_new = 0;
   uint32_t num_processed;
   const int stride = num_block_bytes_from_num_groupid_bits(num_groupid_bits_from_log_blocks(log_blocks_));
@@ -591,9 +535,7 @@ void SwissTable::map_new_keys_helper(
       //
       out_group_ids[id] = num_inserted_ + num_inserted_new;
       insert_into_empty_slot(slot, hashes[id], out_group_ids[id]);
-      hashes_[out_group_ids[id]] = hashes[id];
-      swiss_util::ClearBit(match_bitvector, num_processed);
-      ++num_inserted_new;
+      inserted[num_inserted_new++] = id;
 
       // We need to break processing and have the caller of this function resize hash
       // table if we reach the limit of the number of groups present.
@@ -602,38 +544,34 @@ void SwissTable::map_new_keys_helper(
         ++num_processed;
         break;
       }
+    } else {
+      inout_selection[candidates++] = id;
     }
   }
 
-  auto temp_ids_buffer =
-      swiss_util::TempVectorHolder<uint16_t>(temp_stack, *inout_num_selected);
-  uint16_t* temp_ids = temp_ids_buffer.mutable_data();
-  int num_temp_ids = 0;
-
-  // Copy keys for newly inserted rows using callback
-  //
-  swiss_util::bit_util::bits_filter_indexes(0, num_processed, match_bitvector,
-                                      inout_selection, &num_temp_ids, temp_ids);
-  assert(static_cast<int>(num_inserted_new) == num_temp_ids);
-  append_impl(num_inserted_new, temp_ids, callback_ctx);
+  // Only materialize hashes for new groups. Let the first page grow
+  // with small tables, then allocate whole pages for large ones.
+  for (uint32_t first = 0; first < num_inserted_new;) {
+    if (hashes_.empty() || hashes_.back().size() == kHashesPerPage) {
+      auto& page = hashes_.emplace_back();
+      if (hashes_.size() > 1) page.reserve(kHashesPerPage);
+    }
+    auto& page = hashes_.back();
+    const auto count = std::min<size_t>(num_inserted_new - first, kHashesPerPage - page.size());
+    for (size_t i = 0; i < count; ++i) page.push_back(hashes[inserted[first++]]);
+  }
+  append_impl(num_inserted_new, inserted, callback_ctx);
   num_inserted_ += num_inserted_new;
-
-  // Evaluate comparisons and append ids of rows that failed it to the non-match set.
-  swiss_util::bit_util::bits_filter_indexes(1, num_processed, match_bitvector,
-                                      inout_selection, &num_temp_ids, temp_ids);
-  run_comparisons(num_temp_ids, temp_ids, out_group_ids, &num_temp_ids, temp_ids,
+  run_comparisons(candidates, inout_selection, out_group_ids, &candidates, inout_selection,
                   equal_impl, callback_ctx);
 
-  if (num_temp_ids > 0) {
-    memcpy(inout_selection, temp_ids, sizeof(uint16_t) * num_temp_ids);
-  }
   // Append ids of any unprocessed entries if we aborted processing due to the need
   // to resize.
   if (num_processed < *inout_num_selected) {
-    memmove(inout_selection + num_temp_ids, inout_selection + num_processed,
+    memmove(inout_selection + candidates, inout_selection + num_processed,
             sizeof(uint16_t) * (*inout_num_selected - num_processed));
   }
-  *inout_num_selected = num_temp_ids + (*inout_num_selected - num_processed);
+  *inout_num_selected = candidates + (*inout_num_selected - num_processed);
 
   *out_need_resize = (num_inserted_ == num_groups_limit);
   return;
@@ -702,23 +640,31 @@ void SwissTable::grow_double() {
   const size_t words = stride / sizeof(uint64_t);
   for (uint32_t i = 0; i < block_count; ++i) blocks[i * words] = kHighBitOfEachByte;
 
-  // Finish both allocations before changing the lookup. Rebuild from the
-  // group IDs, including any that overflowed their original home block.
-  hashes_.resize(num_groups_for_resize(next));
   blocks_.swap(blocks);
   log_blocks_ = next;
   bits_shift_for_block_and_stamp_ = ComputeBitsShiftForBlockAndStamp(next);
   bits_shift_for_block_ = ComputeBitsShiftForBlock(next);
-  for (uint32_t id = 0; id < num_inserted_; ++id) {
-    const uint32_t hash = hashes_[id];
-    uint32_t block = block_id_from_hash(hash, next);
-    auto empty = blocks_[block * words] & kHighBitOfEachByte;
-    while (!empty) {
-      block = (block + 1) & (block_count - 1);
-      empty = blocks_[block * words] & kHighBitOfEachByte;
+  uint32_t id = 0;
+  for (const auto& page : hashes_) {
+    for (size_t i = 0; i < page.size(); ++i) {
+      // Start the random reads of the destination controls ahead of
+      // reinsertion. Overflow still probes from the home block.
+      constexpr size_t lookahead = 32;
+      if (i + lookahead < page.size()) {
+        const auto home = block_id_from_hash(page[i + lookahead], next);
+        __builtin_prefetch(&blocks_[home * words], 1, 1);
+      }
+      const uint32_t hash = page[i];
+      uint32_t block = block_id_from_hash(hash, next);
+      auto empty = blocks_[block * words] & kHighBitOfEachByte;
+      while (!empty) {
+        block = (block + 1) & (block_count - 1);
+        empty = blocks_[block * words] & kHighBitOfEachByte;
+      }
+      insert_into_empty_slot(global_slot_id(block, std::countl_zero(empty) / 8), hash, id++);
     }
-    insert_into_empty_slot(global_slot_id(block, std::countl_zero(empty) / 8), hash, id);
   }
+  assert(id == num_inserted_);
 }
 
 void SwissTable::init() {
@@ -730,12 +676,12 @@ void SwissTable::init() {
       num_groupid_bits_from_log_blocks(log_blocks_));
   blocks_.assign(num_bytes_total_blocks(block_bytes, log_blocks_) / 8, 0);
   swiss_util::SafeStore(reinterpret_cast<uint8_t*>(blocks_.data()), kHighBitOfEachByte);
-  hashes_.resize(num_groups_for_resize(log_blocks_));
+  hashes_.clear();
 }
 
 void SwissTable::cleanup() {
   std::pmr::vector<uint64_t>(blocks_.get_allocator().resource()).swap(blocks_);
-  std::pmr::vector<uint32_t>(hashes_.get_allocator().resource()).swap(hashes_);
+  decltype(hashes_)(hashes_.get_allocator()).swap(hashes_);
   num_inserted_ = 0;
 }
 

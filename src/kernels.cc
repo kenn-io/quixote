@@ -32,22 +32,23 @@ Vector ColumnVector(const Type& type, const Column& column, uint64_t begin) {
 
 StringPool::Entry StringPool::Copy(std::string_view text, size_t hash) {
   if (text.empty()) return {hash, 0, 0, 0};
-  if (blocks_.empty() || text.size() >= UINT16_MAX || blocks_.back().size() >= UINT16_MAX ||
-      blocks_.back().capacity() - blocks_.back().size() < text.size()) {
+  if (blocks_.empty() || text.size() >= UINT16_MAX || blocks_.back().size() - block_used_ < text.size()) {
     if (blocks_.size() > UINT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "too many string blocks");
     // A key larger than half a block cannot share it with another of
     // its size. Reserve just its own bytes in that case.
     size_t capacity = text.size();
     if (capacity <= kLastBlock / 2) {
-      const auto doubled = blocks_.empty() ? kFirstBlock : std::min(kLastBlock, 2 * blocks_.back().capacity());
+      const auto doubled = blocks_.empty() ? kFirstBlock : std::min(kLastBlock, 2 * blocks_.back().size());
       capacity = std::max(capacity, doubled);
     }
-    blocks_.emplace_back().reserve(capacity);
+    blocks_.emplace_back(capacity);
+    block_used_ = 0;
   }
-  // The block has room, so appending does not move it.
-  auto& block = blocks_.back();
-  const auto offset = static_cast<uint16_t>(block.size());
-  block.insert(block.end(), text.begin(), text.end());
+  // Keep the block at its final size. Inserting through a polymorphic
+  // allocator can otherwise construct each byte separately.
+  const auto offset = static_cast<uint16_t>(block_used_);
+  std::memcpy(blocks_.back().data() + block_used_, text.data(), text.size());
+  block_used_ += text.size();
   return {hash, static_cast<uint32_t>(blocks_.size() - 1), offset,
           static_cast<uint16_t>(std::min<size_t>(UINT16_MAX, text.size()))};
 }
