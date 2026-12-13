@@ -337,6 +337,40 @@ void ProfileAdaptivePushdown(const Session& s, const TempDir& dir) {
   CHECK(pushed == 15 && plain == 4);
 }
 
+void RuntimeJoinFilters(const Session& s, const TempDir& dir) {
+  const auto path = dir.File("join.vortex");
+  const auto id = Col("id");
+  Write(Ids(s, 145).Select({id, NullEveryTenth(Day(id), Type::Date32).Alias("k"),
+                            id.Cast(Type::Utf8).Alias("text")}), path);
+  // Zero is a build key. A null probe must fail even if its value buffer contains zero.
+  const Schema schema{{{"b", Type::Date32, false, {}}}, {}};
+  const auto build = s.FromTable(Table::FromBatches(schema, {
+      FixtureBatch(schema, {{0, 1, 63, 64, 128, 129, 140}})}));
+  ForContexts([&](ExecutionOptions options) {
+    options.profile = true;
+    for (auto push : {vx::Pushdown::Always, vx::Pushdown::Never, vx::Pushdown::Adaptive}) {
+      // With one context, adaptive pushdown stops after four groups of 32.
+      // The last group must still reject id 129 on the Quixote path.
+      const auto result = Scan(s, {path}, push == vx::Pushdown::Adaptive ? 8 : 145, std::nullopt, push)
+                              .Filter(id.Less(Lit(int64_t{129})))
+                              .Select({Col("text"), Col("k")})
+                              .Join(build, {"k"}, {"b"}, JoinType::LeftSemi)
+                              .Select({Col("text")})
+                              .Collect(options);
+      CHECK(Strings(result, 0) == (std::vector<std::optional<std::string>>{"1", "63", "64", "128"}));
+      const auto profile = result.profile();
+      CHECK(profile.has_value());
+      const auto scan = std::ranges::find(profile->operators, "VortexScan", &OperatorProfile::name);
+      CHECK(scan != profile->operators.end());
+      if (push == vx::Pushdown::Always) {
+        CHECK(scan->runtime_filter_rows_in == 129 && scan->runtime_filter_rows_pruned == 125);
+      } else if (push == vx::Pushdown::Never || options.max_contexts == 1) {
+        CHECK(scan->runtime_filter_rows_in == 145 && scan->runtime_filter_rows_pruned == 140);
+      }
+    }
+  });
+}
+
 void Repeatable(const Session& s, const TempDir& dir) {
   const auto path = dir.File("repeat.vortex");
   Write(Ids(s, 5000), path);
@@ -580,6 +614,7 @@ int main() {
   PushdownMatchesQuixote(session, dir);
   AdaptivePushdownMixesGranules(session, dir);
   ProfileAdaptivePushdown(session, dir);
+  RuntimeJoinFilters(session, dir);
   Repeatable(session, dir);
   CancelDuringPull(dir);
   SmallBudgetFailsCleanly(dir);

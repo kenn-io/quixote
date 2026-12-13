@@ -15,6 +15,8 @@
 #include "query.h"
 #include "quixote/vortex.h"
 #include "runtime.h"
+#include "runtime_filter.h"
+#include "simd_filter.h"
 #include "sql/catalog.h"
 #include "vortex/pushdown.h"
 #include "vortex/source.h"
@@ -174,7 +176,7 @@ class State final : public ScanState {
  public:
   State(std::shared_ptr<const Files> files, const std::vector<Granule>& granules,
         std::shared_ptr<QueryBudget> budget, const ScanProjection& projection, std::size_t contexts,
-        Pushdown pushdown)
+        Pushdown pushdown, std::span<const ScanKeyFilter> runtime_filters)
       : files_(std::move(files)), granules_(granules), budget_(std::move(budget)),
         resource_(std::make_shared<BudgetResource>(budget_)), filtering_(projection.filtering),
         pushdown_(pushdown) {
@@ -190,6 +192,11 @@ class State final : public ScanState {
     };
     for (const auto column : projection.filters) filter_positions_.push_back(position(column));
     for (const auto column : projection.outputs) output_positions_.push_back(position(column));
+    for (const auto& binding : runtime_filters) {
+      const auto column = projection.filters[binding.column];
+      keys_.push_back({filter_positions_[binding.column], 0,
+                       ValueBitWidth(files_->schema.fields[column].type) / 8, binding.filter});
+    }
     for (std::size_t i = 0; i < contexts; ++i) contexts_.push_back(std::make_unique<Context>(resource_.get()));
     PlanPushdown(projection);
   }
@@ -198,7 +205,7 @@ class State final : public ScanState {
     auto& c = *contexts_[index];
     c.compacted.clear();
     for (;;) {
-      if (c.held && c.held_position < c.held->num_rows()) return Slice(c, max_rows);
+      if (c.held && c.held_position < c.held->num_rows()) return Slice(c, max_rows, work);
       c.filter.clear();
       c.output.clear();
       c.slice.clear();
@@ -290,14 +297,12 @@ class State final : public ScanState {
     auto& c = *contexts_[index];
     const bool all = selection.size() == rows;
     c.compacted.clear();
-    if (c.pushed) {
-      // Vortex already removed the failing rows; Next selected every row.
-      if (!all) throw EngineError(ErrorCode::Internal, "pushed Vortex slice was filtered again");
+    if (c.pushed && all) {
       OwnOutputs(c, rows);
       c.compacted = c.output;
       return {c.compacted, true};
     }
-    for (const auto position : output_positions_) {
+    for (const auto position : c.pushed ? pushed_output_positions_ : output_positions_) {
       const auto& field = FieldAt(c, position);
       const auto& column = c.slice[position];
       if (c.owned[position]) {
@@ -312,6 +317,11 @@ class State final : public ScanState {
   }
 
  private:
+  struct JoinKey {
+    std::size_t position, pushed_position, width;
+    const RuntimeFilter* filter;
+  };
+
   struct Context {
     std::optional<Granule> granule;
     uint64_t delivered = 0;  // Rows of this granule already returned.
@@ -371,13 +381,17 @@ class State final : public ScanState {
       if (!filter) return decline("a predicate has no exact Vortex form");
       filters_.push_back(std::move(filter));
     }
-    // A pushed granule reads only the output columns.
+    // Vortex handles the scan predicates. Quixote still needs the join keys.
     std::vector<std::size_t> wanted(projection.outputs.begin(), projection.outputs.end());
+    for (const auto& key : keys_) wanted.push_back(read_columns_[key.position]);
     std::sort(wanted.begin(), wanted.end());
     wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
     for (const auto column : wanted) pushed_names_.push_back(files_->schema.fields[column].name);
-    for (const auto column : projection.outputs)
-      pushed_output_positions_.push_back(std::lower_bound(wanted.begin(), wanted.end(), column) - wanted.begin());
+    auto position = [&](std::size_t column) {
+      return std::size_t(std::lower_bound(wanted.begin(), wanted.end(), column) - wanted.begin());
+    };
+    for (const auto column : projection.outputs) pushed_output_positions_.push_back(position(column));
+    for (auto& key : keys_) key.pushed_position = position(read_columns_[key.position]);
     pushed_columns_ = std::move(wanted);
     pushing_.store(true, std::memory_order_relaxed);
   }
@@ -421,7 +435,39 @@ class State final : public ScanState {
     return c.granule->ordinal_base + c.delivered;
   }
 
-  ScanResult Slice(Context& c, uint64_t max_rows) {
+  // Test keys on the borrowed buffers before copying any payload. An exact
+  // membership filter can replace a semi join, so nulls must never pass.
+  std::span<const uint32_t> SelectProbeRows(const Context& c, uint64_t rows, ScanWork& work) const {
+    auto& selection = *work.selection;
+    if (selection.size() < rows) {
+      selection.clear();
+      selection.reserve(rows);
+      selection.resize(rows);
+    }
+    const auto matches = CompactMasks(rows, reinterpret_cast<std::byte*>(selection.data()),
+        [&](uint64_t row, unsigned lanes) {
+          uint64_t mask = UINT64_MAX >> (64 - lanes);
+          for (const auto& key : keys_) {
+            const auto& column = c.slice[c.pushed ? key.pushed_position : key.position];
+            const auto offset = column.offset + row;
+            mask &= key.filter->Mask(column.values.data() + offset * key.width, key.width, lanes);
+            if (column.validity.size())
+              mask &= ValidityMask(reinterpret_cast<const uint8_t*>(column.validity.data()), offset, lanes);
+            if (!mask) break;
+          }
+          return mask;
+        });
+    if (auto* scan = work.scan_profile) {
+      ProfileSlot::Add(scan->op.runtime_filter_rows_in, rows);
+      ProfileSlot::Add(scan->op.runtime_filter_rows_pruned, rows - matches);
+    }
+    if (!c.pushed && !work.filter_plan->predicates.empty())
+      return SelectRows(*work.scratch, *work.filter_plan, c.filter, 0, rows, selection,
+                        work.filter_profile, SelectedPrefix{0, matches});
+    return std::span<const uint32_t>(selection).first(matches);
+  }
+
+  ScanResult Slice(Context& c, uint64_t max_rows, ScanWork& work) {
     const uint64_t rows = std::min(max_rows, c.held->num_rows() - c.held_position);
     const auto columns = Columns(*c.held);
     c.slice.assign(columns.begin(), columns.end());
@@ -429,24 +475,23 @@ class State final : public ScanState {
     c.owned.assign(c.slice.size(), false);
     c.filter.clear();
     c.output.clear();
-    if (c.pushed) {
-      // Every row passed inside Vortex; Hydrate copies the outputs.
-      Iota(c, rows);
-      const uint64_t ordinal = Ordinal(c);
-      c.delivered += rows;
-      c.held_position += rows;
-      return {ScanStatus::Ready, {}, rows, ordinal, std::span<const uint32_t>(c.rows).first(rows)};
-    }
-    // Filters read Vortex's buffers in place, except that small decimals are
-    // narrowed first so comparisons take the eight-byte paths.
-    for (const auto position : filter_positions_) {
-      if (Narrowable(FieldAt(c, position), c.slice[position])) Own(c, position, rows);
-      c.filter.push_back(c.slice[position]);
-    }
-    if (!filtering_) OwnOutputs(c, rows);
     const uint64_t ordinal = Ordinal(c);
     c.delivered += rows;
     c.held_position += rows;
+    if (!c.pushed) {
+      // Filters read Vortex's buffers in place, except that small decimals are
+      // narrowed first so comparisons take the eight-byte paths.
+      for (const auto position : filter_positions_) {
+        if (Narrowable(FieldAt(c, position), c.slice[position])) Own(c, position, rows);
+        c.filter.push_back(c.slice[position]);
+      }
+      if (!filtering_) OwnOutputs(c, rows);
+    }
+    if (!keys_.empty()) return {ScanStatus::Ready, {}, rows, ordinal, SelectProbeRows(c, rows, work)};
+    if (c.pushed) {
+      Iota(c, rows);
+      return {ScanStatus::Ready, {}, rows, ordinal, std::span<const uint32_t>(c.rows).first(rows)};
+    }
     return {ScanStatus::Ready, filtering_ ? std::span<const Column>(c.filter) : std::span<const Column>(c.output),
             rows, ordinal};
   }
@@ -502,7 +547,8 @@ class State final : public ScanState {
   const Pushdown pushdown_;
   std::vector<std::string> read_names_;
   std::vector<std::size_t> read_columns_, filter_positions_, output_positions_;
-  // Pushdown: one filter per file, and the output columns a pushed granule reads.
+  std::vector<JoinKey> keys_;
+  // One filter per file and the output and join columns a pushed granule reads.
   std::vector<ExpressionHandle> filters_;
   std::vector<std::string> pushed_names_;
   std::vector<std::size_t> pushed_columns_, pushed_output_positions_;
@@ -533,6 +579,11 @@ class Plan final : public ScanPlan {
         total_rows_(total_rows), is_position_fetch_(true) {}
   const Schema& schema() const override { return files_->schema; }
   const char* ProfileName() const override { return "VortexScan"; }
+  bool NeedsRuntimeFilter(std::size_t, const RuntimeFilter& filter) const override {
+    // Bounds alone cannot skip Vortex reads. Testing them on decoded rows
+    // slowed joins against a full key range, where almost every row passes.
+    return !is_position_fetch_ && !filter.words().empty();
+  }
   bool CanFetchPositions() const override { return !is_position_fetch_; }
   bool IsPositionFetch() const override { return is_position_fetch_; }
   std::optional<uint64_t> EstimatedRows() const override { return total_rows_; }
@@ -565,8 +616,9 @@ class Plan final : public ScanPlan {
     return std::make_shared<Plan>(files_, std::move(granules), requested->size());
   }
   std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget> budget, const ScanProjection& projection,
-                                  std::size_t contexts, std::span<const ScanKeyFilter>) const override {
-    return std::make_unique<State>(files_, granules_, std::move(budget), projection, contexts, pushdown_);
+                                  std::size_t contexts, std::span<const ScanKeyFilter> runtime_filters) const override {
+    return std::make_unique<State>(files_, granules_, std::move(budget), projection, contexts,
+                                   pushdown_, runtime_filters);
   }
 
  private:

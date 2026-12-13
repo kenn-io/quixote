@@ -1808,14 +1808,22 @@ Still open at 64 cores:
   correct format and none dropped spans. The SF 0.01 SQL tests check both
   formats against DuckDB with and without declared primary keys when Vortex
   is enabled.
-- Runtime join filters removed rows in 18 of the 22 SQL queries on Parquet.
-  Vortex does not yet use them. Q17 built its first hash join from 204 rows
-  on both formats. Vortex sent all 6,001,215 `lineitem` rows to that join,
-  while Parquet sent 6,088. Both joins produced 6,088 rows. In Q19, Vortex
-  evaluated the scan predicates and sent 128,371 rows to the join. Parquet
-  also applied a runtime join filter and sent 323. Both joins produced 121
-  rows. These counts come from a correctness run on Linux. Query speed and
-  Apple Silicon remain unmeasured for this change.
+- **Runtime join filters.** Quixote checks keys in decoded Vortex buffers
+  before copying payload columns. At SF 1, join filters removed rows in 17
+  of 22 SQL queries on Vortex and 18 on Parquet. Q17's first join received
+  6,088 of 6,001,215 `lineitem` rows. In Q19, Vortex returned 128,371 rows
+  after predicate pushdown. Quixote sent 323 to the join, which produced
+  121 rows. Both probe counts now match Parquet. The scan still pays for
+  Vortex decoding. Checking bounds alone rejected no rows in Q14 and cost
+  11% more wall time in three pilot pairs, so the scan skips those checks.
+- On shared Linux x86-64, two series of seven randomized pairs against
+  `1a6d953b` measured SF 1 SQL through Arrow export, with eight CPU and four
+  I/O threads, one warmup and four timed runs per process. All answers matched
+  DuckDB 2.0.1. Median paired wall time fell 57% and 50% on Q17, 27% and 25%
+  on Q3, and 23% and 14% on Q7. Q17 used 52% and 45% less peak working
+  memory. Q19 used 45% and 44% less, with mixed wall times (+3% and −2%).
+  The two queries without runtime filtering varied as well (Q6 −1% and −7%,
+  Q14 +0.3% and −8%). Quiet-host and Apple Silicon timings remain open.
 - Initial qualification on Linux x86-64 only: 57 native tests (5 Vortex), 1,818 Python tests
   with Vortex and Parquet enabled, the GCC ASan/UBSan runner over all 5 Vortex
   targets (`benchmarks/experiments/vortex_baseline/sanitize.toml`; Rust code not

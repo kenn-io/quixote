@@ -67,6 +67,51 @@ def test_sql_read_vortex_and_copy(session, tmp_path):
 
 
 @requires_vortex
+def test_sql_join_filters_probe_and_keeps_duplicate_matches(session, tmp_path):
+    path = tmp_path / "probe.vortex"
+    probe = pa.table({"k": [None, -7, 0, 1, 2, 93, 94], "payload": list("abcdefg")})
+    session.from_arrow(probe).sink_vortex(path)
+    session.register("probe", path)
+    session.register("build", pa.table({"k": [-7, 93, 93], "v": [10, 20, 30]}))
+    result = session.sql("""
+        SELECT p.payload, b.v FROM probe p JOIN build b ON p.k = b.k ORDER BY b.v
+    """).collect(profile=True)
+    assert pa.table(result).to_pydict() == {"payload": ["b", "f", "f"], "v": [10, 20, 30]}
+    scan, = [op for op in result.profile.operators if op["name"] == "VortexScan"]
+    assert (scan["rows_in"], scan["rows_out"]) == (7, 2)
+    assert (scan["runtime_filter_rows_in"], scan["runtime_filter_rows_pruned"]) == (7, 5)
+    join, = [op for op in result.profile.operators if op["name"] == "HashJoin"]
+    assert (join["probe_rows"], join["rows_out"]) == (2, 3)
+
+
+@requires_vortex
+def test_composite_join_checks_pairs_and_preserves_anti_rows(session, tmp_path):
+    path = tmp_path / "pairs.vortex"
+    probe = pa.table({"a": [1, 1, 101, 101, None, 9], "b": pa.array([2, 102, 102, 7, 2, 2], pa.int32()),
+                      "id": range(6)})
+    build = pa.table({"a": [1, 101], "b": pa.array([2, 102], pa.int32())})
+    session.from_arrow(probe).sink_vortex(path)
+    for how, expected in [("semi", [0, 2]), ("anti", [1, 3, 4, 5])]:
+        query = session.scan_vortex(path).join(session.from_arrow(build), on=["a", "b"], how=how)
+        result = query.select(qe.col("id")).collect(profile=True)
+        assert pa.table(result)["id"].to_pylist() == expected
+        scan, = [op for op in result.profile.operators if op["name"] == "VortexScan"]
+        # (1, 102) passes both independent filters but fails the pair lookup.
+        assert scan["runtime_filter_rows_pruned"] == (3 if how == "semi" else 0)
+
+
+@requires_vortex
+def test_join_with_only_key_bounds_leaves_filtering_to_join(session, tmp_path):
+    path = tmp_path / "bounds.vortex"
+    session.from_arrow(pa.table({"k": [None, 0, 1, 2, 3, 4]})).sink_vortex(path)
+    build = session.from_arrow(pa.table({"k": [1, 2, 3], "v": [10, 20, 30]}))
+    result = session.scan_vortex(path).join(build, on="k").select(qe.col("v")).collect(profile=True)
+    assert pa.table(result)["v"].to_pylist() == [10, 20, 30]
+    scan, = [op for op in result.profile.operators if op["name"] == "VortexScan"]
+    assert scan["runtime_filter_rows_in"] == 0
+
+
+@requires_vortex
 def test_overwrite_rule(session, tmp_path):
     path = tmp_path / "once.vortex"
     # A collected Result can feed several executions; an imported table cannot.

@@ -77,6 +77,14 @@ decimal of up to 38 digits as 16-byte `Decimal128`. A decimal of at most 18
 digits is kept in eight bytes, as a Parquet scan does, so comparisons,
 arithmetic and sums on it take the narrow paths.
 
+For eligible joins, Quixote tests the build side's key bitmap or Bloom filter
+on the rows Vortex returns. It checks `Int32`, `Int64` and `Date32` keys before
+copying the other columns. Null keys fail the test. The join still checks
+candidate pairs for composite keys and preserves duplicate matches. When
+the build supplies only minimum and maximum keys, the scan skips this step.
+These checks reduce copying and join work. Vortex still reads and decodes
+the selected columns.
+
 ## Compare TPC-H results and profiles
 
 With both formats enabled, start from the Parquet tables written by
@@ -111,6 +119,10 @@ In a filtered profile, `VortexScan` counts source rows and `Filter` reports
 how many passed, including predicates evaluated by Vortex. The trace spans
 `VortexScan.PushedRead` and `VortexScan.Read` count the rows Vortex returned
 with and without filter pushdown. They include decoding and Arrow conversion.
+On `VortexScan`, `runtime_filter_rows_in` counts rows tested by join filters
+and `runtime_filter_rows_pruned` counts the rows they rejected. A later join
+can test surviving rows again, so the first counter can exceed the source
+row count. With no separate `Filter`, `VortexScan.rows_out` counts survivors.
 Vortex handles file I/O internally, so Quixote cannot report physical requests
 or bytes for those calls. `VortexWrite` reports how many batches and rows
 arrived and how many the writer accepted. Late materialization still uses `Fetch`.
