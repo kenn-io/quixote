@@ -1187,6 +1187,7 @@ def render_clickbench_summary_svg(
         ("quixote-sql", "Quixote SQL", p["quixote"], p["quixote_text"]),
         ("duckdb", "DuckDB", p["duckdb"], p["muted"]),
         ("datafusion", "DataFusion", p["datafusion"], p["muted"]),
+        ("chdb", "chDB", p["chdb"], p["muted"]),
     )
     active_engines = [
         e for e in engine_order
@@ -1263,9 +1264,14 @@ def render_clickbench_summary_svg(
     rows_label = f"~{round(rows_count / 1_000_000)}M rows" if rows_count >= 1_000_000 else f"{rows_count:,} rows"
     partitions = int(first_suite.get("partitions") or 1)
     file_label = f"{partitions}-file" if partitions != 1 else "1-file"
+    shown_labels = [label for _, label, _, _ in active_engines]
+    engines_desc = (
+        shown_labels[0] if len(shown_labels) == 1
+        else ", ".join(shown_labels[:-1]) + ", and " + shown_labels[-1]
+    )
     out = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" '
-        f'aria-label="ClickBench total execution time across {len(panels)} machines for Quixote SQL, DuckDB, and DataFusion">',
+        f'aria-label="ClickBench total execution time across {len(panels)} machines for {engines_desc}">',
         f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12" fill="{p["card_bg"]}" stroke="{p["border"]}"/>',
         f'  <text x="24" y="32" font-family="{FONT_SANS}" font-size="15" font-weight="650" fill="{p["text"]}">ClickBench total time (43 queries, {rows_label})</text>',
         f'  <text x="24" y="50" font-family="{FONT_SANS}" font-size="11.5" fill="{p["subtle"]}">{file_label} Zstd Parquet (hits) · unmodified SQL · median of {first_suite.get("timed_runs", "?")} runs · lower is better</text>',

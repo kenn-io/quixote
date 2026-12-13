@@ -31,6 +31,27 @@ from benchmarks.clickbench import harness
 from benchmarks.clickbench.spec import query_sql
 
 
+def chdb_query_sql(qid: int) -> str:
+    """Adapt standard ClickBench SQL for two ClickHouse dialect differences.
+
+    - Q03: ClickHouse accumulates `AVG(Int64)` into a 64-bit integer sum that
+      silently wraps across 100M 64-bit `UserID` values; cast to `Float64`.
+    - Q28: ClickHouse parses backslash escapes inside single-quoted literals
+      (requiring `\\.` and `\\1`) and enables RE2 `dot_nl=true` by default;
+      `[^\\n]*` matches standard non-newline `.` semantics without disabling
+      ClickHouse's fast regex path.
+    """
+    sql = query_sql(qid)
+    if qid == 3:
+        return sql.replace('AVG("UserID")', 'AVG(CAST("UserID" AS Float64))')
+    if qid == 28:
+        return sql.replace(
+            r"""'^https?://(?:www\.)?([^/]+)/.*$', '\1'""",
+            r"""'^https?://(?:www\\.)?([^/]+)/[^\\n]*$', '\\1'""",
+        )
+    return sql
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data-dir", type=Path, required=True)
@@ -50,7 +71,7 @@ def main() -> None:
         sess.query(f"CREATE VIEW hits AS SELECT * FROM file('{hits_glob}', 'Parquet')")
 
         def execute(qid: int) -> pa.Table:
-            return sess.query(f"{query_sql(qid)} SETTINGS {settings}", "ArrowTable")
+            return sess.query(f"{chdb_query_sql(qid)} SETTINGS {settings}", "ArrowTable")
 
         records = harness.time_queries(
             data_dir,
