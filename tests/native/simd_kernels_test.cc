@@ -34,6 +34,28 @@ class GuardPage {
   size_t size_;
 };
 
+void CheckUtf8Length() {
+  GuardPage page;
+  const auto count = NativeUtf8Counter();
+  for (size_t length = 0; length <= 98; ++length) {
+    auto* begin = reinterpret_cast<char*>(page.end) - length;
+    std::string_view text(begin, length);
+    std::memset(begin, 'a', length);
+    CHECK(count(text) == length);
+    // LENGTH counts non-continuation bytes even in malformed input.
+    for (size_t i = 0; i < length; ++i) {
+      begin[i] = static_cast<char>(i % 2 ? 0xbf : 0x80);
+      CHECK(count(text) == length - i - 1);
+      CHECK(CountUtf8StartsScalar(text) == length - i - 1);
+    }
+    for (size_t i = 0; i < length; ++i) {
+      begin[i] = static_cast<char>(i % 2 ? 0xc0 : 0xff);
+      CHECK(count(text) == i + 1);
+      CHECK(CountUtf8StartsScalar(text) == i + 1);
+    }
+  }
+}
+
 void CheckLiteralSearch() {
   GuardPage page;
   const auto search = NativeLiteralSearch();
@@ -341,6 +363,7 @@ int main() {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
   CheckWideProductPrefix();
 #endif
+  CheckUtf8Length();
   CheckLiteralSearch();
 #if defined(QUIXOTE_TEST_SIMD_PARQUET)
   CheckPackedIndices();

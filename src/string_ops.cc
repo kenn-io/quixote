@@ -343,6 +343,28 @@ void ReverseString(std::string_view text, char* dst) {
   }
 }
 
+// LENGTH counts bytes other than 10xxxxxx, including on malformed input.
+size_t CountUtf8StartsScalar(std::string_view text) {
+  return std::ranges::count_if(text, [](unsigned char c) { return (c & 0xc0) != 0x80; });
+}
+
+Utf8Counter NativeUtf8Counter() {
+#if defined(QUIXOTE_HAS_STRING_AVX2)
+  if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt")) return CountUtf8StartsAvx2;
+#elif defined(__aarch64__)
+  return [](std::string_view text) {
+    size_t count = 0;
+    while (text.size() >= 16) {
+      const auto bytes = vld1q_s8(reinterpret_cast<const int8_t*>(text.data()));
+      count += vaddvq_u8(vshrq_n_u8(vcgeq_s8(bytes, vdupq_n_s8(-64)), 7));
+      text.remove_prefix(16);
+    }
+    return count + CountUtf8StartsScalar(text);
+  };
+#endif
+  return CountUtf8StartsScalar;
+}
+
 size_t CountCharacters(std::string_view text) {
   size_t pos = 0, count = 0;
   while (pos < text.size()) {

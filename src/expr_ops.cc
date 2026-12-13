@@ -515,6 +515,16 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     ExtractYears(left, out.values);
     return result;
   }
+  if (expr.op == Op::ByteLength && left.string_column && !left.validity && !left.errors) {
+    const auto* offsets = left.string_column->offsets.data();
+    const auto width = left.string_column->offset_width;
+    for (size_t j = 0; j < (selection ? selection->size() : count); ++j) {
+      const auto row = selection ? (*selection)[j] : j;
+      const auto i = left.offset + row;
+      out.values[row] = StringOffset(offsets, i + 1, width) - StringOffset(offsets, i, width);
+    }
+    return result;
+  }
   if (expr.nullable) {
     out.validity.assign((count + 7) / 8, 0);
     result.validity = out.validity.data();
@@ -537,6 +547,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
   if (expr.regex) regex.emplace(*expr.regex, out.values.get_allocator().resource());
   const ShortStringSet short_set(expr);
   const auto search = NativeByteSearch();
+  const auto count_utf8 = expr.op == Op::Length ? NativeUtf8Counter() : nullptr;
   const auto literals = expr.op == Op::Like ? LikeLiterals::Parse(expr.text) : LikeLiterals{};
   const auto literal_search = literals.first.empty() ? nullptr : NativeLiteralSearch();
   // Powers through 10^22 are exactly representable in binary64.
@@ -865,11 +876,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           out.values[row] = days(left, expr.left->type) - days(right, expr.right->type);
           break;
         }
-        case Op::Length:
-          out.values[row] = std::ranges::count_if(text_at(row), [](unsigned char c) {
-            return (c & 0xc0) != 0x80;
-          });
-          break;
+        case Op::Length: out.values[row] = count_utf8(text_at(row)); break;
         case Op::ByteLength: out.values[row] = text_at(row).size(); break;
         case Op::Trim: case Op::LTrim: case Op::RTrim:
           out.strings[row] = TrimSpaces(text_at(row), expr.op != Op::RTrim, expr.op != Op::LTrim);

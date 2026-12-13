@@ -41,6 +41,31 @@ bool DecidedByArm(const BoundExpr& e) {
 uint64_t Narrow(KernelScratch& scratch, const BoundExpr& predicate, std::span<const Column> input,
                 uint64_t begin, uint64_t count, uint32_t* rows, uint64_t active, bool all) {
   if (auto matched = SelectColumnPairs(predicate, input, begin, count, std::span(rows, active), all)) return *matched;
+  // Equality with an empty string needs only the two offsets and validity.
+  if (predicate.op == Op::Equal || predicate.op == Op::NotEqual) {
+    auto* field = predicate.left.get();
+    auto* literal = predicate.right.get();
+    if (field->op == Op::Literal) std::swap(field, literal);
+    if (field->op == Op::Column && field->type.has_byte_offsets() &&
+        literal->op == Op::Literal && literal->text.empty()) {
+      const auto& column = input[field->column];
+      const auto* offsets = column.offsets.data();
+      const auto* validity = column.validity.size() ?
+          reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+      const auto width = column.offset_width;
+      const bool want_empty = predicate.op == Op::Equal;
+      uint64_t selected = 0;
+      for (uint64_t j = 0; j < active; ++j) {
+        const auto row = all ? static_cast<uint32_t>(j) : rows[j];
+        const auto i = column.offset + begin + row;
+        rows[selected] = row;
+        if (validity && !bits::GetBit(validity, i)) continue;
+        const bool empty = StringOffset(offsets, i, width) == StringOffset(offsets, i + 1, width);
+        selected += empty == want_empty;
+      }
+      return selected;
+    }
+  }
   if (all && (predicate.op == Op::Less || predicate.op == Op::Equal) &&
       predicate.left->op == Op::Column && predicate.left->type == Type::Int64 &&
       predicate.right->op == Op::Literal) {

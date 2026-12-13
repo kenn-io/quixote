@@ -2,6 +2,7 @@
 #include "regex_engine.h"
 #include "quixote/error.h"
 #include <algorithm>
+#include <bit>
 #include <cstring>
 
 namespace quixote::detail {
@@ -77,7 +78,7 @@ void Fold(Ranges& set) {
 }
 
 enum class Code { Consume, Split, Save, Begin, End, Accept };
-struct Inst { Code code; int out, arg; };
+struct Inst { Code code; int out, arg; bool disjoint = false; };
 struct Piece { int group; std::string literal; };
 enum class Kind { Symbol, Begin, End, Seq, Alt, Group, Repeat };
 struct Node {
@@ -90,6 +91,7 @@ struct Flags { bool fold = false, dotall = false, multiline = false; };
 struct SymbolSet {
   std::array<uint64_t, 2> ascii{0, 0};
   Ranges ranges;
+  int excluded_ascii = -1;
   bool matches(int c) const noexcept {
     if (static_cast<unsigned>(c) < 128)
       return (ascii[c >> 6] >> (c & 63)) & 1;
@@ -111,6 +113,25 @@ struct SymbolSet {
     }
     return true;
   }
+  void ConsumeRun(std::string_view text, size_t& pos) const {
+    if (excluded_ascii >= 0 && std::endian::native == std::endian::little) {
+      // For a class like [^/] or dot, skip whole words until a delimiter
+      // or a high bit. Decode non-ASCII input normally, including bad UTF-8.
+      constexpr uint64_t ones = 0x0101010101010101;
+      const uint64_t delimiter = ones * excluded_ascii;
+      while (text.size() - pos >= 8) {
+        uint64_t word;
+        std::memcpy(&word, text.data() + pos, sizeof(word));
+        const auto diff = word ^ delimiter;
+        // Subtracting one flags the first zero byte in the XOR. A borrow
+        // can set later bits, so use only the first stop in memory order.
+        const auto stops = (word | ((diff - ones) & ~diff)) & (ones << 7);
+        pos += std::countr_zero(stops) / 8;
+        if (stops && !Consume(text, pos)) return;
+      }
+    }
+    while (Consume(text, pos)) {}
+  }
 };
 SymbolSet MakeSymbolSet(Ranges ranges) {
   SymbolSet set;
@@ -120,6 +141,9 @@ SymbolSet MakeSymbolSet(Ranges ranges) {
     const int stop = std::min(hi, 127);
     for (int c = lo; c <= stop; ++c) set.ascii[c >> 6] |= uint64_t{1} << (c & 63);
   }
+  if (std::popcount(set.ascii[0]) + std::popcount(set.ascii[1]) == 127)
+    set.excluded_ascii = set.ascii[0] == UINT64_MAX ? 64 + std::countr_one(set.ascii[1])
+                                                   : std::countr_one(set.ascii[0]);
   return set;
 }
 }
@@ -175,36 +199,39 @@ class Compiler {
                               c < 0x10000 ? 0xe0 | (c >> 12) : 0xf0 | (c >> 18);
       }
     }
-    // Annotate greedy single-symbol self-loops whose exit branch cannot match
-    // any ASCII byte accepted by the loop symbol (either non-multiline `$` or a
-    // disjoint ASCII Consume), enabling tight ASCII scanning inside Find().
+    // A preferred branch can commit when the alternative cannot consume
+    // the same character. The ordered matcher can also skip ASCII-only
+    // runs when the alternatives overlap outside ASCII.
     program_.ascii_loop_exit.assign(program_.code.size(), -2);
     for (int i = 0; i < static_cast<int>(program_.code.size()); ++i) {
-      const auto loop_inst = program_.code[i];
-      if (loop_inst.code != Code::Consume) continue;
-      const auto split = program_.code[loop_inst.out];
-      if (split.code != Code::Split || split.out != i) continue;
+      auto& split = program_.code[i];
+      if (split.code != Code::Split) continue;
+      const auto take = program_.code[split.out];
+      if (take.code != Code::Consume) continue;
       int exit = split.arg;
-      int steps = 0;
-      while (program_.code[exit].code == Code::Save && ++steps <= 20)
+      while (program_.code[exit].code == Code::Save)
         exit = program_.code[exit].out;
       const auto exit_inst = program_.code[exit];
       if (exit_inst.code == Code::End && exit_inst.arg == 0) {
-        program_.ascii_loop_exit[i] = -1;
+        split.disjoint = true;
+        if (take.out == i) program_.ascii_loop_exit[split.out] = -1;
       } else if (exit_inst.code == Code::Consume) {
-        const auto& a = program_.symbols[loop_inst.arg].ascii;
-        const auto& b = program_.symbols[exit_inst.arg].ascii;
-        if ((a[0] & b[0]) == 0 && (a[1] & b[1]) == 0) program_.ascii_loop_exit[i] = exit;
+        const auto& a = program_.symbols[take.arg];
+        const auto& b = program_.symbols[exit_inst.arg];
+        if ((a.ascii[0] & b.ascii[0]) || (a.ascii[1] & b.ascii[1])) continue;
+        if (take.out == i) program_.ascii_loop_exit[split.out] = exit;
+        split.disjoint = a.ranges.empty() || a.ranges.back().hi < 128 ||
+                         b.ranges.empty() || b.ranges.back().hi < 128;
       }
     }
     if (replacement) {
       Rewrite(*replacement);
       program_.epsilon_parents.resize(program_.code.size());
       for (int i = 0; i < static_cast<int>(program_.code.size()); ++i) {
-        auto [op, out, arg] = program_.code[i];
-        if (op == Code::Consume || op == Code::Accept) continue;
-        program_.epsilon_parents[out].push_back(i);
-        if (op == Code::Split) program_.epsilon_parents[arg].push_back(i);
+        const auto inst = program_.code[i];
+        if (inst.code == Code::Consume || inst.code == Code::Accept) continue;
+        program_.epsilon_parents[inst.out].push_back(i);
+        if (inst.code == Code::Split) program_.epsilon_parents[inst.arg].push_back(i);
       }
     }
   }
@@ -439,13 +466,14 @@ std::string_view Capture(std::string_view text, const std::array<size_t,20>& slo
   return lo == missing || hi == missing ? std::string_view{} : text.substr(lo, hi-lo);
 }
 
-// Try the highest-priority path after an anchored literal prefix. At a split
-// we may skip the first branch only if its first symbol cannot match. If a
-// later instruction fails, let the ordered NFA reconsider all alternatives.
-bool MatchPreferred(const RegexProgram& program, std::string_view text,
-                    std::array<size_t, 20>& slots) {
+// A failure is final unless a split left another possible match. Only
+// then does the ordered NFA need to reconsider the alternatives.
+enum class Preferred { Match, Miss, Retry };
+Preferred MatchPreferred(const RegexProgram& program, std::string_view text,
+                         std::array<size_t, 20>& slots) {
   size_t pos = program.anchored_prefix.size();
   int pc = program.prefix_pc;
+  auto failure = Preferred::Miss;
   std::fill_n(slots.data(), program.num_slots, missing);
   slots[0] = 0;
   for (;;) {
@@ -453,30 +481,32 @@ bool MatchPreferred(const RegexProgram& program, std::string_view text,
     switch (inst.code) {
       case Code::Accept:
         slots[1] = pos;
-        return true;
+        return Preferred::Match;
       case Code::Save:
         slots[inst.arg] = pos;
         break;
       case Code::Begin:
       case Code::End:
-        if (!AtAnchor(inst, text, pos)) return false;
+        if (!AtAnchor(inst, text, pos)) return failure;
         break;
       case Code::Consume:
-        if (!program.symbols[inst.arg].Consume(text, pos)) return false;
+        if (!program.symbols[inst.arg].Consume(text, pos)) return failure;
         break;
       case Code::Split: {
         const auto take = program.code[inst.out];
         // The compiler emits continuations first. Require every edge that
         // consumes nothing to move to a lower pc so nullable loops terminate.
-        if (take.code != Code::Consume || inst.arg >= pc) return false;
+        if (take.code != Code::Consume || inst.arg >= pc) return Preferred::Retry;
         const auto& symbol = program.symbols[take.arg];
         if (take.out == pc) {
           // Keep the captures in place across the entire repetition.
-          while (symbol.Consume(text, pos)) {}
+          symbol.ConsumeRun(text, pos);
+          if (!inst.disjoint) failure = Preferred::Retry;
           pc = inst.arg;
-        } else {
-          pc = symbol.Consume(text, pos) ? take.out : inst.arg;
-        }
+        } else if (symbol.Consume(text, pos)) {
+          if (!inst.disjoint) failure = Preferred::Retry;
+          pc = take.out;
+        } else pc = inst.arg;
         continue;
       }
     }
@@ -591,9 +621,12 @@ bool RegexMatcher::Find(std::string_view text, size_t pos, bool existence_only) 
     // Only jump past the literal prefix when no Save precedes Begin(0).
     if (program_.code[program_.start].code == Code::Begin) {
       // Existence checks can stop at any match, even before a greedy run ends.
-      if (!existence_only && MatchPreferred(program_, text, match_)) {
-        scanned_ = match_[1];
-        return true;
+      if (!existence_only) {
+        switch (MatchPreferred(program_, text, match_)) {
+          case Preferred::Match: scanned_ = match_[1]; return true;
+          case Preferred::Miss: scanned_ = text.size(); return false;
+          case Preferred::Retry: break;
+        }
       }
       if (nslots) initial_slots[0] = 0;
       pos = program_.anchored_prefix.size();

@@ -54,9 +54,39 @@ def test_url_host_extraction_matches_duckdb_including_utf8_and_newlines():
     _check_against_duckdb(values, pattern, r"[\1]")
 
 
+@pytest.mark.parametrize("flags", ["", "(?s)", "(?i)", "(?m)"])
+def test_delimited_capture_boundaries(flags):
+    values = [None, "", "id:;", "ID:WORD;", "id:ab\ncd;tail", "id:a;end\nnext"]
+    for n in (7, 8, 15, 16, 31, 32, 63, 64):
+        field = "a" * n
+        values.extend(["id:" + field, f"id:{field};{field}\n", f"id:{field}雪;{field}😀",
+                       f"id:{field}\0;{field}", f"id:pre-{field};{field}"])
+    _check_against_duckdb(values, flags + r"^id:(?:pre-)?([^;]+);.*$", r"\1")
+    _check_against_duckdb([v and v.replace(";", "|") for v in values],
+                          flags + r"^id:([^|]+)\|.*$", r"\1")
+
+
+def test_malformed_utf8_stops_greedy_runs():
+    field = b"a" * 33
+    raw = [b"id:" + field + bad + b";end" for bad in (b"\x80", b"\xc0\x80", b"\xed\xa0\x80")]
+    raw.extend([b"id:ok;" + field + b"\xf0\x9f", b"id:ok;" + field])
+    values = pa.array(raw, pa.binary()).view(pa.string())
+    pattern = r"^id:([^;]+);.*$"
+    with qe.Runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        q = session.from_arrow(pa.table({"s": values}))
+        s = qe.col("s")
+        result = pa.table(q.select(s.regexp_extract(pattern, 1), s.regexp_replace(pattern, r"\1")).collect())
+        assert result[0].to_pylist() == ["", "", "", "", "ok"]
+        assert result[1].cast(pa.binary()).to_pylist() == [*raw[:-1], b"ok"]
+
+
 @pytest.mark.parametrize(
     "pattern, values",
     [
+        (r"^x(a?)(ab)$", ["xab", "xaab", "xaa", "xb"]),
+        (r"^x([^,]*)(雪.*)$", ["x雪", "xé雪a", "x,雪", "x雪雪"]),
+        (r"^x([éa]*)([é;])$", ["xé", "xaé", "xé;", "xab"]),
+        (r"^x(?sm:(.*)($))\nz", ["xabc\nz", "xabc\nz\nz", "xabc"]),
         # A preferred optional prefix may match only partly, or consume the
         # entire field and leave no character for the required capture.
         (

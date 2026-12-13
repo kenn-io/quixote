@@ -32,6 +32,10 @@ std::string_view Substring(std::string_view text, int64_t start, int64_t length)
 std::string_view LeftString(std::string_view text, uint64_t count, bool negative);
 std::string_view RightString(std::string_view text, uint64_t count, bool negative);
 void ReverseString(std::string_view text, char* dst);
+using Utf8Counter = size_t (*)(std::string_view);
+Utf8Counter NativeUtf8Counter();
+size_t CountUtf8StartsScalar(std::string_view text);
+size_t CountUtf8StartsAvx2(std::string_view text);
 size_t CountCharacters(std::string_view text);
 size_t PrefixBytes(std::string_view text, uint64_t chars, size_t* actual_chars = nullptr);
 int64_t StrposString(std::string_view text, std::string_view needle);
