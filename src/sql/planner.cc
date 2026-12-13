@@ -7,6 +7,7 @@
 #include "memory.h"
 #include "query.h"
 #include "runtime.h"
+#include "scan_predicate.h"
 #include "quixote/error.h"
 #include <algorithm>
 #include <cstring>
@@ -1304,6 +1305,69 @@ std::vector<bool> DeterminedGroupKeys(const Relation& rel, const std::vector<Exp
   return DeterminedColumns(rel, physical);
 }
 
+// Integer addition, subtraction and multiplication wrap at the result width.
+// Checked operations must still run on every input, even for a key that HAVING
+// discards. Floating-point keys also stay put: grouping canonicalizes zeros and
+// NaNs, which need not survive evaluating the expression on a grouped value.
+bool CanProjectGroupKey(const detail::BoundExpr& e, const std::map<size_t, size_t>& columns) {
+  using detail::Op;
+  switch (e.op) {
+    case Op::Literal:
+    case Op::TypedNull:
+      return !e.type.is_floating() && !e.type.is_nested();
+    case Op::Column:
+      return e.type.integer_bits() && columns.contains(e.column);
+    case Op::Cast:
+      return e.type.integer_bits() && detail::IsNonThrowingScanExpr(e) && CanProjectGroupKey(*e.left, columns);
+    case Op::Add:
+    case Op::Subtract:
+    case Op::Multiply:
+      return e.type.integer_bits() && CanProjectGroupKey(*e.left, columns) && CanProjectGroupKey(*e.right, columns);
+    default:
+      return false;
+  }
+}
+
+// Compare only the keys that can split a group. Give bare columns their input
+// names through the grouping so the original expressions can run unchanged in
+// the projection, then restore every logical key under its planner alias.
+Query GroupByKeys(const Query& input, std::vector<Expr> keys, std::vector<Expr> aggregates) {
+  using detail::Op;
+  if (keys.size() < 2) return input.GroupBy(std::move(keys), std::move(aggregates));
+  // Bind against the input schema alone, so a column produced by an earlier
+  // projection still has its own identity here.
+  const auto bound = detail::BindSelect(detail::BindInput(input.schema()), keys);
+  std::map<size_t, size_t> columns;
+  for (size_t i = 0; i < keys.size(); ++i) {
+    const auto& key = *bound.values[i];
+    if (key.op == Op::Column) columns.try_emplace(key.column, i);
+  }
+  if (columns.size() == keys.size()) return input.GroupBy(std::move(keys), std::move(aggregates));
+
+  std::vector<Expr> compared, output;
+  for (size_t i = 0; i < keys.size(); ++i) {
+    const auto& key = *bound.values[i];
+    const auto& name = bound.schema.fields[i].name;
+    if (key.op == Op::Column) {
+      const auto& column = input.schema().fields[key.column].name;
+      if (columns.at(key.column) == i) compared.push_back(Col(column));
+      output.push_back(Col(column).Alias(name));
+    } else if ((!compared.empty() || i + 1 < keys.size()) && CanProjectGroupKey(key, columns)) {
+      // Keep one key even for a list of constants: no input means no groups.
+      output.push_back(keys[i]);
+    } else {
+      compared.push_back(keys[i]);
+      output.push_back(Col(name));
+    }
+  }
+  if (compared.size() == keys.size()) return input.GroupBy(std::move(keys), std::move(aggregates));
+  const auto key_count = compared.size();
+  const auto grouped = input.GroupBy(std::move(compared), std::move(aggregates));
+  const auto& fields = grouped.schema().fields;
+  for (size_t i = key_count; i < fields.size(); ++i) output.push_back(Col(fields[i].name));
+  return grouped.Select(std::move(output));
+}
+
 void CollectColumns(const detail::ExprNode& node, std::set<std::string>& names) {
   if (node.op == detail::Op::Column) names.insert(node.name);
   if (node.left) CollectColumns(*node.left, names);
@@ -2003,7 +2067,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       }
       rel.query = rel.query.Select(std::move(gb_aggs));
     } else {
-      rel.query = rel.query.GroupBy(std::move(gb_keys), std::move(gb_aggs));
+      rel.query = GroupByKeys(rel.query, std::move(gb_keys), std::move(gb_aggs));
     }
     // Keep pre-agg column list in `pre_cols` for matching column-based GROUP BY keys,
     // while `rel.columns` now reflects the post-aggregate relation!
@@ -2168,6 +2232,8 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       if (!it.alias.empty()) aliases.insert(detail::FoldAscii(it.alias));
     }
     for (auto& o : eff_order_by) {
+      // An ordinal names a SELECT output even when a group key has the same literal value.
+      if (o.expr.kind == ExprKind::Number && !o.expr.flag) continue;
       const bool alias_ref = o.expr.kind == ExprKind::Column && o.expr.qualifier.empty() &&
                              o.expr.physical.empty() && aliases.count(detail::FoldAscii(o.expr.text));
       if (!alias_ref) o.expr = rewrite_post_agg(rewrite_post_agg, o.expr);
