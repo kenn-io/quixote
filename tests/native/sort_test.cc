@@ -336,7 +336,8 @@ std::size_t FinishKeyOrder(quixote::detail::KeyOrder& order, std::pmr::vector<qu
     }
   }
   CHECK(ran_slices == parallel);
-  CHECK(rows.size() == count);
+  CHECK(rows.empty());
+  CHECK(order.rows().size() == count);
   return steps;
 }
 
@@ -402,8 +403,9 @@ void KeyOrderMatchesStableComparisonSort() {
       KeyOrder order(&resource, keys, batches, numbers, quantum);
       const auto steps = FinishKeyOrder(order, rows, expected.size(), parallel);
       CHECK((steps > 100) == (quantum == 53));
-      for (std::size_t i = 0; i < rows.size(); ++i)
-        CHECK(rows[i].batch == expected[i].batch && rows[i].row == expected[i].row);
+      const auto sorted = order.rows();
+      for (std::size_t i = 0; i < sorted.size(); ++i)
+        CHECK(sorted[i].batch == expected[i].batch && sorted[i].row == expected[i].row);
     }
   }
   CHECK(ledger->stats().working_live_bytes == 0);
@@ -433,7 +435,7 @@ void SignedKeysAcrossSlices() {
   FinishKeyOrder(order, rows, values.size(), true);
   std::size_t next = 0;
   for (std::size_t first : {2, 0, 1, 3})
-    for (std::size_t i = first; i < values.size(); i += 4) CHECK(rows[next++].row == i);
+    for (std::size_t i = first; i < values.size(); i += 4) CHECK(order.rows()[next++].row == i);
 }
 
 void TextContinuationsAcrossSlices() {
@@ -454,7 +456,80 @@ void TextContinuationsAcrossSlices() {
   FinishKeyOrder(order, rows, count, true);
   std::size_t next = 0;
   for (std::size_t first : {1, 2, 3, 0})
-    for (std::size_t i = first; i < count; i += words.size()) CHECK(rows[next++].row == i);
+    for (std::size_t i = first; i < count; i += words.size()) CHECK(order.rows()[next++].row == i);
+}
+
+// Split a single batch across more slices than a step can prepare. Other
+// slices cross several batches, including empty batches between equal keys.
+void RadixSlicesResumeAcrossBatchBoundaries() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 1 << 20);
+  BudgetResource resource(budget);
+  std::vector<Batch> batches;
+  for (std::size_t size : {1, 0, 2, 0, 70, 3, 0, 1})
+    batches.push_back(FixtureBatch(schema, {std::vector<Cell>(size, Cell{int64_t{7}})}));
+  const std::array<uint64_t, 8> numbers{7, 3, 4, 1, 0, 6, 5, 2};
+  const std::array keys{KeyOrder::Key{0, Type::Int64, false, false}};
+  KeyOrder order(&resource, keys, batches, numbers, 5);
+  std::pmr::vector<SortRow> rows(&resource);
+  FinishKeyOrder(order, rows, 77, true);
+  std::size_t i = 0;
+  for (std::size_t b : {4, 7, 2, 5, 0}) {
+    for (uint64_t r = 0; r < batches[b].num_rows(); ++r) {
+      const auto& entry = order.rows()[i++];
+      CHECK(entry.batch == b && entry.row == r);
+    }
+  }
+}
+
+// Both packed key ranges expand in the tail of an unaligned input. The
+// 64-bit values differ above the low 32 bits and the dates cross zero.
+void DenseKeyRangesAcrossSteps() {
+  using namespace quixote::detail;
+  const Schema schema{{{"d", Type::Date32, false, {}}, {"x", Type::Int64, false, {}}}, {}};
+  std::vector<Cell> days(71, 1), values(71, 0);
+  days[68] = -10;
+  values[69] = int64_t{1} << 40;
+  values[70] = -(int64_t{1} << 40);
+  const auto input = FixtureBatch(schema, {days, values}, 3, true);
+  std::array columns{Columns(input)[0], Columns(input)[1]};
+  for (auto& column : columns) column.validity = {};
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  const std::array batches{MakeBatch(budget, schema, days.size(), columns)};
+  const std::array<uint64_t, 1> numbers{0};
+  const std::array keys{KeyOrder::Key{0, Type::Date32, false, false}, KeyOrder::Key{1, Type::Int64, true, false}};
+  BudgetResource resource(budget);
+  for (bool parallel : {false, true}) {
+    KeyOrder order(&resource, keys, batches, numbers, 17);
+    std::pmr::vector<SortRow> rows(&resource);
+    FinishKeyOrder(order, rows, days.size(), parallel);
+    const auto sorted = order.rows();
+    CHECK(sorted[0].row == 68 && sorted[1].row == 69 && sorted.back().row == 70);
+    for (std::size_t i = 0; i < 68; ++i) CHECK(sorted[i + 2].row == i);
+  }
+}
+
+// A constant key needs no scatter. Its sorted index should be enough to
+// return every row, even when a second copy cannot fit in the query budget.
+void ConstantKeyFitsOneIndex() {
+  using namespace quixote::detail;
+  constexpr std::size_t count = 256;
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  const std::array batches{FixtureBatch(schema, {std::vector<Cell>(count, Cell{int64_t{7}})})};
+  const std::array<uint64_t, 1> numbers{0};
+  const std::array keys{KeyOrder::Key{0, Type::Int64, false, false}};
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, count * sizeof(KeyOrder::Entry) + 512);
+  BudgetResource resource(budget);
+  {
+    KeyOrder order(&resource, keys, batches, numbers, 31);
+    std::pmr::vector<SortRow> rows(&resource);
+    FinishKeyOrder(order, rows, count, false);
+    for (std::size_t i = 0; i < count; ++i) CHECK(order.rows()[i].row == i);
+  }
+  CHECK(ledger->stats().working_live_bytes == 0);
 }
 
 // Half a million tied pairs once queued one range each, which took a third
@@ -482,9 +557,9 @@ void KeyOrderOrdersTiedRunsWithinTheIndexMemory() {
     KeyOrder order(&resource, keys, batches, numbers, 1024);
     for (auto status = order.Step(rows, true); status != KeyOrder::Status::Sorted; status = order.Step(rows, true))
       CHECK(status == KeyOrder::Status::Working);
-    CHECK(rows.size() == count);
+    CHECK(order.rows().size() == count);
     // The pairs descend through the source and so does x within each pair: the order is the source reversed.
-    for (uint64_t i = 0; i < count; ++i) CHECK(rows[i].row == count - 1 - i);
+    for (uint64_t i = 0; i < count; ++i) CHECK(order.rows()[i].row == count - 1 - i);
   }
   CHECK(ledger->stats().working_live_bytes == 0);
 }
@@ -511,10 +586,11 @@ void KeyOrderSpreadsBatchWorkOverSteps() {
     KeyOrder order(&resource, keys, batches, numbers, quantum);
     std::size_t steps = 1;
     while (order.Step(rows) != KeyOrder::Status::Sorted) CHECK(++steps < 100 * count);
-    CHECK(rows.size() == count);
+    const auto sorted = order.rows();
+    CHECK(sorted.size() == count);
     if (batches.size() > 1) {
-      for (std::size_t i = 0; i < count; ++i) CHECK(rows[i].row == 0);
-      for (std::size_t i = 1; i < count; ++i) CHECK(numbers[rows[i - 1].batch] < numbers[rows[i].batch]);
+      for (std::size_t i = 0; i < count; ++i) CHECK(sorted[i].row == 0);
+      for (std::size_t i = 1; i < count; ++i) CHECK(numbers[sorted[i - 1].batch] < numbers[sorted[i].batch]);
     }
     return steps;
   };
@@ -2771,6 +2847,9 @@ int main() {
   KeyOrderMatchesStableComparisonSort();
   SignedKeysAcrossSlices();
   TextContinuationsAcrossSlices();
+  RadixSlicesResumeAcrossBatchBoundaries();
+  DenseKeyRangesAcrossSteps();
+  ConstantKeyFitsOneIndex();
   KeyOrderOrdersTiedRunsWithinTheIndexMemory();
   KeyOrderSpreadsBatchWorkOverSteps();
   SortedRowsCopyWithoutRoomForTheBatchTable();

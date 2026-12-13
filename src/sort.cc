@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "pipeline.h"
 #include "sort.h"
+#include "masked_reduce.h"
 #include "nested.h"
 #include "spill.h"
 #include "string_ops_view.h"
@@ -329,6 +330,13 @@ bool BatchHasBorrowedBuffers(const Batch& batch, const QueryBudget& budget) {
   return false;
 }
 
+// Gather directly from either the radix index or the comparison sort's
+// wider row positions. Choose the layout once per output chunk.
+template <class Row>
+Batch GatherRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
+                 const Schema& schema, std::span<const Batch> batches,
+                 std::span<const Row> rows, bool preserve_narrow_decimals);
+
 class SortState {
  public:
   SortState(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
@@ -382,7 +390,10 @@ class SortState {
     if (order_remaining_.load(std::memory_order_acquire)) return OrderSlice(query);
     if (index != 0) return InvokeResult::Waiting;
     if (external_ && external_->merge_count) return MergeStep(query);
-    if (external_ && external_->flush && sorted_) return WriteRun(query);
+    if (external_ && external_->flush && sorted_) {
+      if (keys_) return WriteRun(query, keys_->rows());
+      return WriteRun(query, std::span<const SortRow>(order_.rows));
+    }
     if ((!external_ || !external_->flush) && !pending_ && !buffered_.empty()) {
       batch_number_ = buffered_ordinals_[buffered_index_];
       pending_.emplace(buffered_[buffered_index_++]);
@@ -522,9 +533,9 @@ class SortState {
           query.Wake();
           return InvokeResult::Ready;
         }
-        if (status != KeyOrder::Status::Working) keys_.reset();
         sorted_ = status == KeyOrder::Status::Sorted;
         compared_ = status == KeyOrder::Status::TooLarge;
+        if (compared_) keys_.reset();
       } else {
         compared_ = true;
         // A batch or batch count beyond 32 bits needs the comparison
@@ -566,13 +577,12 @@ class SortState {
       if (!collect_ && full) return output_->BlockProducer();
     }
     ProfileScope publish(output_->op, "Sort.Materialize");
-    const size_t output_rows = std::min<uint64_t>(plan_->row_limit.value_or(UINT64_MAX), order_.rows.size());
-    if (position_ < output_rows) {
+    if (position_ < emit_output_rows_) {
       const auto chunk = external_ ? external_->output_chunk_rows : emit_chunk_rows_;
-      const auto count = std::min(chunk, output_rows - position_);
+      const auto count = std::min(chunk, emit_output_rows_ - position_);
       std::optional<Batch> batch;
       try {
-        batch.emplace(Materialize(std::span(order_.rows).subspan(position_, count)));
+        batch.emplace(MaterializeRange(resource_.get(), position_, count));
       } catch (const EngineError& error) {
         // A wide imported column can fit in the row index but exceed the
         // working budget when copied into one output batch.
@@ -590,10 +600,7 @@ class SortState {
     }
     // Foreign release callbacks and exported-buffer accounting can synchronously
     // pump cancellation, whose hook needs output_->mutex.
-    std::pmr::vector<uint64_t>(resource_.get()).swap(batch_numbers_);
-    batches_.clear();
-    std::pmr::vector<Batch>(resource_.get()).swap(batches_);
-    std::pmr::vector<SortRow>(resource_.get()).swap(order_.rows);
+    ReleaseEmitInputs();
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     if (collect_) {
       if (published_) return InvokeResult::Waiting;
@@ -686,7 +693,8 @@ class SortState {
   }
 
   EmitMode StartEmit(QueryState& query) {
-    emit_output_rows_ = std::min<uint64_t>(plan_->row_limit.value_or(UINT64_MAX), order_.rows.size());
+    const auto rows = keys_ ? keys_->rows().size() : order_.rows.size();
+    emit_output_rows_ = std::min<uint64_t>(plan_->row_limit.value_or(UINT64_MAX), rows);
     const std::size_t remaining = emit_output_rows_ > position_ ? emit_output_rows_ - position_ : 0;
     const std::size_t chunk = external_ ? external_->output_chunk_rows : emit_chunk_rows_;
     if (contexts_ <= 1 || remaining <= chunk || (external_ && external_->final_merge)) {
@@ -752,6 +760,7 @@ class SortState {
   }
 
   void ReleaseEmitInputs() {
+    keys_.reset();
     std::pmr::vector<std::optional<Batch>>(collected_resource_.get()).swap(emit_collected_);
     std::pmr::vector<EmitSlot>(resource_.get()).swap(emit_ring_);
     std::pmr::vector<std::shared_ptr<BudgetResource>>(resource_.get()).swap(emit_resources_);
@@ -778,9 +787,11 @@ class SortState {
     return InvokeResult::Finished;
   }
 
-  Batch MaterializeRange(std::size_t worker, std::size_t begin, std::size_t count) {
+  Batch MaterializeRange(std::pmr::memory_resource* resource, std::size_t begin, std::size_t count) {
     const bool preserve_narrow = output_->internal_sink && !collect_;
-    return MaterializeRows(budget_, emit_resources_[worker].get(), plan_->schema, batches_,
+    if (keys_)
+      return GatherRows(budget_, resource, plan_->schema, batches_, keys_->rows().subspan(begin, count), preserve_narrow);
+    return MaterializeRows(budget_, resource, plan_->schema, batches_,
                            std::span(order_.rows).subspan(begin, count), preserve_narrow);
   }
 
@@ -831,7 +842,7 @@ class SortState {
     {
       ProfileScope phase(output_->op, "Sort.Materialize");
       try {
-        batch.emplace(MaterializeRange(index, begin, count));
+        batch.emplace(MaterializeRange(emit_resources_[index].get(), begin, count));
       } catch (const EngineError& error) {
         if (error.code() != ErrorCode::ResourceLimit) throw;
         hit_limit = true;
@@ -1145,7 +1156,7 @@ class SortState {
     {
       ProfileScope phase(output_->op, "Sort.Materialize");
       try {
-        batch.emplace(MaterializeRange(index, begin, count));
+        batch.emplace(MaterializeRange(emit_resources_[index].get(), begin, count));
       } catch (const EngineError& error) {
         if (error.code() != ErrorCode::ResourceLimit) throw;
         hit_limit = true;
@@ -1355,21 +1366,22 @@ class SortState {
     return InvokeResult::Ready;
   }
 
-  InvokeResult WriteRun(QueryState& query) {
+  template <class Row>
+  InvokeResult WriteRun(QueryState& query, std::span<const Row> rows) {
     ProfileScope phase(output_->op, "Sort.SpillRun");
     auto& ext = *external_;
-    const auto end = std::min<uint64_t>(order_.rows.size(), plan_->row_limit.value_or(UINT64_MAX));
+    const auto end = std::min<uint64_t>(rows.size(), plan_->row_limit.value_or(UINT64_MAX));
     if (ext.run_position < end) {
       size_t count = 0;
       uint64_t bytes = 0;
       while (ext.run_position + count < end && count < ExternalSort::max_frame_rows) {
-        const auto row = order_.rows[ext.run_position + count];
+        const auto row = rows[ext.run_position + count];
         const auto size = RowBytes(batches_[row.batch], row.row);
         if (count && bytes + size > FrameBudget()) break;
         bytes += size;
         ++count;
       }
-      auto batch = Materialize(std::span(order_.rows).subspan(ext.run_position, count),
+      auto batch = Materialize(rows.subspan(ext.run_position, count),
                                spill_ordinals_ ? MaterializeMode::SpillFromInput : MaterializeMode::Public);
       ext.run_position += count;
       return WriteFrame(query, std::move(batch));
@@ -1377,6 +1389,7 @@ class SortState {
     ext.runs.push_back({std::move(*ext.destination), 0, {}});
     ext.destination.reset();
     ext.flush = false;
+    keys_.reset();
     order_ = RowOrder(resource_.get());
     indexed_batches_ = 0;
     compared_ = false;
@@ -1457,7 +1470,7 @@ class SortState {
         std::push_heap(heap.begin(), end, later);
       }
       if (!order_.rows.empty()) {
-        auto rows = std::span(order_.rows);
+        auto rows = std::span<const SortRow>(order_.rows);
         // Intermediate runs keep the whole candidate prefix. Only a final
         // merge knows which ranks belong before the requested page.
         if (ext.final_merge && ext.emitted < plan_->row_offset)
@@ -1605,12 +1618,12 @@ class SortState {
 
   enum class MaterializeMode { Public, SpillFromInput, SpillFromRuns };
 
-  Batch Materialize(std::span<const SortRow> rows, MaterializeMode mode = MaterializeMode::Public) {
+  template <class Row>
+  Batch Materialize(std::span<const Row> rows, MaterializeMode mode) {
     if (mode == MaterializeMode::Public)
-      return MaterializeRows(budget_, resource_.get(), plan_->schema, batches_, rows,
-                             output_->internal_sink && !collect_);
+      return GatherRows(budget_, resource_.get(), plan_->schema, batches_, rows, output_->internal_sink && !collect_);
     const auto count = rows.size();
-    auto base = MaterializeRows(budget_, resource_.get(), plan_->schema, batches_, rows, false);
+    auto base = GatherRows(budget_, resource_.get(), plan_->schema, batches_, rows, false);
     const auto base_cols = Columns(base);
     std::pmr::vector<Column> columns(base_cols.begin(), base_cols.end(), resource_.get());
     auto ordinals = MutableBuffer::Allocate(budget_, CheckedSize(count, sizeof(uint64_t)));
@@ -2563,6 +2576,38 @@ uint64_t KeyOrder::IntegerWord(const KeyState& state, const Column& column, uint
   return uint64_t(int64_t(Value(state.key.type, column, row))) ^ kSignBit;
 }
 
+// Dense signed columns can reduce the stored values before converting
+// just the two bounds to the unsigned words used by Pack.
+void KeyOrder::Measure(KeyState& state, const Column& column, uint64_t begin, uint64_t end) {
+  if (begin == end) return;
+  const auto type = state.key.type.id();
+  if (!column.validity.size() && (type == TypeId::Int32 || type == TypeId::Date32 || type == TypeId::kTime32)) {
+    const auto* data = column.values.data() + (column.offset + begin) * sizeof(int32_t);
+    const auto [low, high] = MinMaxInt32(data, uint32_t(end - begin));
+    state.low = std::min(state.low, uint64_t(low) ^ kSignBit);
+    state.high = std::max(state.high, uint64_t(high) ^ kSignBit);
+    return;
+  }
+  if (!column.validity.size() && (type == TypeId::Int64 || type == TypeId::kDate64 ||
+                                  type == TypeId::Timestamp || type == TypeId::kTime64)) {
+    int64_t low = INT64_MAX, high = INT64_MIN;
+    for (auto row = begin; row < end; ++row) {
+      const auto value = Load<int64_t>(column, row);
+      low = std::min(low, value);
+      high = std::max(high, value);
+    }
+    state.low = std::min(state.low, uint64_t(low) ^ kSignBit);
+    state.high = std::max(state.high, uint64_t(high) ^ kSignBit);
+    return;
+  }
+  for (auto row = begin; row < end; ++row) {
+    if (!Valid(column, row)) continue;
+    const auto word = IntegerWord(state, column, row);
+    state.low = std::min(state.low, word);
+    state.high = std::max(state.high, word);
+  }
+}
+
 // Puts integer keys that follow one another in one word, as many as fit. A key alone keeps its own word
 // unless it has nulls, whose flag then shares the word with the value.
 void KeyOrder::Pack() {
@@ -2728,12 +2773,18 @@ void KeyOrder::RunSlice(std::size_t slice) {
   const auto end = begin + std::min(quantum_, count_ - begin);
   if (phase_ == Phase::Fill) {
     uint64_t differing = 0, low = UINT64_MAX, high = 0;
-    for (auto i = begin; i < end; ++i) {
-      auto& entry = entries_[i];
-      entry.word = Word(entry, 0, 0);
-      differing |= entry.word ^ first_word_;
-      low = std::min(low, entry.word);
-      high = std::max(high, entry.word);
+    for (auto i = begin; i < end;) {
+      // Build left the source position and length of each batch fragment
+      // in its first slot. Read it before replacing that slot with a key.
+      const auto [length, batch, row] = entries_[i];
+      for (uint32_t j = 0; j < length; ++j) {
+        Entry entry{0, batch, row + j};
+        entry.word = Word(entry, 0, 0);
+        differing |= entry.word ^ first_word_;
+        low = std::min(low, entry.word);
+        high = std::max(high, entry.word);
+        entries_[i++] = entry;
+      }
     }
     local.differing = differing;
     local.low = low;
@@ -2805,8 +2856,8 @@ KeyOrder::Status KeyOrder::AdvanceSlices() {
   return Status::Working;
 }
 
-KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& rows, bool parallel) {
-  if (slices_) return AdvanceSlices();
+KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& input_index, bool parallel) {
+  if (slices_ && phase_ != Phase::Build) return AdvanceSlices();
   std::pmr::polymorphic_allocator<Entry> allocator(resource_);
   auto budget = quantum_;
   // Visits up to the budget of rows from `position_`, and returns where it stopped.
@@ -2843,7 +2894,7 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& rows, bool parallel) 
           budget -= std::min(budget, keys_.size());
         }
         if (position_ < batches_.size()) break;
-        std::pmr::vector<SortRow>(rows.get_allocator()).swap(rows);
+        std::pmr::vector<SortRow>(input_index.get_allocator()).swap(input_index);
         if (!count_) {
           phase_ = Phase::Done;
           return Status::Sorted;
@@ -2871,12 +2922,8 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& rows, bool parallel) 
             const auto& column = Columns(batch)[state.key.column];
             const auto to = run_begin_ + std::min<uint64_t>(budget, batch.num_rows() - run_begin_);
             budget -= to - run_begin_;
-            for (; run_begin_ < to; ++run_begin_) {
-              if (!Valid(column, run_begin_)) continue;
-              const auto word = IntegerWord(state, column, run_begin_);
-              state.low = std::min(state.low, word);
-              state.high = std::max(state.high, word);
-            }
+            Measure(state, column, run_begin_, to);
+            run_begin_ = to;
             if (run_begin_ < batch.num_rows()) break;
           }
           run_begin_ = 0;
@@ -2906,15 +2953,33 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& rows, bool parallel) 
         break;
       }
       case Phase::Build: {
+        if (parallel && !build_batch_ && !position_ && count_ > kInsertionRows && count_ > quantum_) {
+          // Reserve both row buffers before the optional histograms.
+          // With little headroom keep the serial pass and its fixed offsets.
+          try {
+            scratch_ = allocator.allocate(count_);
+            slices_ = std::pmr::polymorphic_allocator<Slice>(resource_).allocate(slices());
+          } catch (const EngineError& error) {
+            if (error.code() != ErrorCode::ResourceLimit) throw;
+          }
+        }
         while (budget && build_batch_ < batches_.size()) {
           const auto batch = batch_order_ ? batch_order_[build_batch_].batch : uint32_t(build_batch_);
           const auto batch_rows = batches_[batch].num_rows();
-          const auto take = std::min<uint64_t>(budget, batch_rows - run_begin_);
-          for (uint64_t i = 0; i < take; ++i)
-            entries_[position_ + i] = {0, batch, uint32_t(run_begin_ + i)};
+          const auto limit = slices_ ? quantum_ - position_ % quantum_ : budget;
+          const auto take = std::min<uint64_t>(limit, batch_rows - run_begin_);
+          if (slices_ && take) {
+            // Split at both batch and slice boundaries. Each worker can
+            // build its own entries while computing the first key word.
+            entries_[position_] = {take, batch, uint32_t(run_begin_)};
+            --budget;
+          } else {
+            for (uint64_t i = 0; i < take; ++i)
+              entries_[position_ + i] = {0, batch, uint32_t(run_begin_ + i)};
+            budget -= take;
+          }
           position_ += take;
           run_begin_ += take;
-          budget -= take;
           if (run_begin_ == batch_rows) {
             ++build_batch_;
             run_begin_ = 0;
@@ -2924,19 +2989,9 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& rows, bool parallel) 
         if (build_batch_ == batches_.size()) {
           if (batch_order_) allocator.deallocate(std::exchange(batch_order_, nullptr), batches_.size());
           Begin({0, count_, 0, 0});
-          if (parallel && phase_ == Phase::Fill && count_ > quantum_) {
-            // Reserve both row buffers before the optional histograms.
-            // With little headroom keep the serial pass and its fixed offsets.
-            try {
-              scratch_ = allocator.allocate(count_);
-              slices_ = std::pmr::polymorphic_allocator<Slice>(resource_).allocate(slices());
-            } catch (const EngineError& error) {
-              if (error.code() != ErrorCode::ResourceLimit) throw;
-            }
-            if (slices_) {
-              first_word_ = Word(entries_[0], 0, 0);
-              return Status::Parallel;
-            }
+          if (slices_) {
+            first_word_ = Word(entries_[0], 0, 0);
+            return Status::Parallel;
           }
         }
         break;
@@ -2944,10 +2999,10 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& rows, bool parallel) 
       case Phase::Next:
         if (unfinished_.empty()) {
           if (scratch_) allocator.deallocate(std::exchange(scratch_, nullptr), count_);
-          rows.reserve(count_);
-          position_ = 0;
-          phase_ = Phase::Emit;
-          break;
+          std::pmr::vector<Range>(resource_).swap(unfinished_);
+          std::pmr::vector<KeyState>(resource_).swap(keys_);
+          phase_ = Phase::Done;
+          return Status::Sorted;
         }
         range_ = unfinished_.back();
         unfinished_.pop_back();
@@ -3042,14 +3097,6 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& rows, bool parallel) 
         Begin(run);
         break;
       }
-      case Phase::Emit: {
-        for (const auto to = stop(count_); position_ < to; ++position_)
-          rows.push_back({entries_[position_].batch, entries_[position_].row});
-        if (position_ < count_) break;
-        allocator.deallocate(std::exchange(entries_, nullptr), count_);
-        phase_ = Phase::Done;
-        return Status::Sorted;
-      }
       case Phase::Done:
         return Status::Sorted;
     }
@@ -3084,8 +3131,8 @@ constexpr std::size_t kGatherPrefetchTile = 32;
 // Copies column `c` of each row into `out`, setting `valid` bits when nullable.
 // A null row receives zeroes in `out`. Uses a stack prefetch tile to hide
 // random cross-batch cache misses.
-template <std::size_t Width>
-void GatherWidth(std::span<const GatherSource> sources, std::span<const SortRow> rows, bool any_nulls,
+template <std::size_t Width, class Row>
+void GatherWidth(std::span<const GatherSource> sources, std::span<const Row> rows, bool any_nulls,
                  std::byte* out, uint8_t* valid) {
   if (!any_nulls) {
     if (rows.size() >= kGatherPrefetchTile * 2) {
@@ -3149,7 +3196,8 @@ void GatherWidth(std::span<const GatherSource> sources, std::span<const SortRow>
 }
 
 // The same for a decimal column that some batches store in 4 or 8 bytes. Every value is written in 16.
-void GatherDecimals(std::span<const GatherSource> sources, std::span<const SortRow> rows, bool any_nulls,
+template <class Row>
+void GatherDecimals(std::span<const GatherSource> sources, std::span<const Row> rows, bool any_nulls,
                     std::byte* out, uint8_t* valid) {
   auto widen = [](const std::byte* ptr, uint8_t narrow) -> Int128 {
     if (narrow == 8) {
@@ -3213,7 +3261,8 @@ void GatherDecimals(std::span<const GatherSource> sources, std::span<const SortR
 }
 
 // Gathers a decimal column whose batches store values in 4 or 8 bytes into an 8-byte sink column.
-void GatherDecimalsTo8(std::span<const GatherSource> sources, std::span<const SortRow> rows, bool any_nulls,
+template <class Row>
+void GatherDecimalsTo8(std::span<const GatherSource> sources, std::span<const Row> rows, bool any_nulls,
                        std::byte* out, uint8_t* valid) {
   if (rows.size() >= kGatherPrefetchTile * 2) {
     std::array<const std::byte*, kGatherPrefetchTile> addrs;
@@ -3273,10 +3322,11 @@ void GatherDecimalsTo8(std::span<const GatherSource> sources, std::span<const So
   }
 }
 
+template <class Row>
 std::optional<Column> TryGatherFixedColumn(const std::shared_ptr<QueryBudget>& budget,
                                            std::pmr::memory_resource* resource,
                                            const Field& field, std::span<const Batch> batches,
-                                           std::span<const SortRow> rows, std::size_t c,
+                                           std::span<const Row> rows, std::size_t c,
                                            bool preserve_narrow_decimals) {
   if (field.type == Type::Boolean || batches.size() > rows.size()) return std::nullopt;
   // Release both temporary source table and any partial output buffers on
@@ -3347,11 +3397,11 @@ std::optional<Column> TryGatherFixedColumn(const std::shared_ptr<QueryBudget>& b
 // validity bitmaps are visited only once instead of twice, and prefetches both
 // offsets and string payloads in 32-row tiles. Falls back to MakeStrings if
 // scratch plus output buffers cannot coexist within the working budget.
-template <class Offset>
+template <class Offset, class Row>
 std::optional<Column> TryGatherStrings(const std::shared_ptr<QueryBudget>& budget,
                                        std::pmr::memory_resource* resource,
                                        std::span<const Batch> batches,
-                                       std::span<const SortRow> rows, std::size_t c) {
+                                       std::span<const Row> rows, std::size_t c) {
   const auto count = rows.size();
   if (!count || batches.size() > count) return std::nullopt;
   bool offset_overflow = false;
@@ -3470,11 +3520,11 @@ std::optional<Column> TryGatherStrings(const std::shared_ptr<QueryBudget>& budge
     return std::nullopt;
   }
 }
-}  // namespace
 
-Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
-                      const Schema& schema, std::span<const Batch> batches,
-                      std::span<const SortRow> rows, bool preserve_narrow_decimals) {
+template <class Row>
+Batch GatherRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
+                 const Schema& schema, std::span<const Batch> batches,
+                 std::span<const Row> rows, bool preserve_narrow_decimals) {
   const auto count = rows.size();
   std::pmr::vector<Column> columns(resource);
   columns.reserve(schema.fields.size());
@@ -3548,6 +3598,14 @@ Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memo
   }
   return preserve_narrow_decimals ? MakeSinkBatch(budget, schema, count, columns)
                                   : MakeBatch(budget, schema, count, columns);
+}
+
+}  // namespace
+
+Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
+                      const Schema& schema, std::span<const Batch> batches,
+                      std::span<const SortRow> rows, bool preserve_narrow_decimals) {
+  return GatherRows(budget, resource, schema, batches, rows, preserve_narrow_decimals);
 }
 
 Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,

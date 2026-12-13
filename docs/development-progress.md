@@ -1900,6 +1900,44 @@ Still open at 64 cores:
 
 ## Sort and window throughput
 
+- **Less serial work in radix sorts (#197).** The 15M-row date and key
+  sort took 40% and 48% less time in two series of seven randomized
+  pairs against `a1a29ba1`. It won 13 of 14 pairs. The table gives median
+  paired changes for SQL collection from SF 10 Parquet on shared Linux
+  x86-64 (`-O2`, 16 pinned CPU threads, two I/O threads, 4 GiB per query).
+  All results matched DuckDB by row count and digest.
+
+  | Query | Wall time A / B | CPU time A / B | Peak working memory |
+  | --- | ---: | ---: | ---: |
+  | Order keys by date and key, 15M rows | −40.0% / −47.6% | −14.6% / −10.6% | 632 MiB |
+  | Sum prices by customer with `OVER`, 15M rows | −14.4% / −6.7% | −1.9% / +2.3% | 690 MiB |
+  | Rank customers by descending balance, 1.5M rows | −21.6% / −25.9% | −1.7% / −2.7% | 59 MiB |
+
+  Workers build row positions as they encode the first word. The first
+  slot of each batch fragment holds its source position and length until
+  the worker fills it. Output and spill writers read the index directly.
+  This avoids a serial 240 MB copy for 15M rows. Peak memory barely
+  changed because the radix passes still need two buffers.
+
+  Those two changes alone gave mixed results on the date and key sort
+  (−6.2% and +2.9%). Finding the two key ranges still took most of the
+  serial ordering time. Dense signed 32-bit and 64-bit columns now take
+  their minimum and maximum in batches. The 32-bit path reuses the
+  aggregate kernel. Columns with validity bitmaps keep the per-row check.
+  In three separate profiles per build, median CPU in `Sort.Order` fell
+  from 262 to 49 ms. Voluntary switches varied (+18% and −19% in the two
+  unprofiled series). In one pair of traces, worker condition waits fell
+  from 1,527 to 1,252 and mutex waits in `ThreadPool::Submit` from 218 to
+  128. Stacks left 3,108 and 2,694 switches unclassified.
+
+  The date and key sort took 11% less time on one thread (three pairs).
+  At 16 threads, sorting by customer alone took 18% less time (seven
+  pairs). A 12,503-row sort immediately afterwards took 3.54 and 3.50 ms.
+  In isolation its paired time changed by −2.5% and +3.0%, while CPU
+  rose 3–5%. All 22 TPC-H queries and the SIMD audit passed in four runs.
+  Suite totals were inconclusive under load (6.21 to 8.33 s and 7.52 to
+  6.88 s). Quiet-host and Apple Silicon measurements remain open.
+
 - **Parallel radix ordering (#197).** On SF 10 Parquet, the full `orders`
   sort and both window queries finished faster in all 14 pairs. The table
   gives median wall times in milliseconds and median **paired** CPU changes

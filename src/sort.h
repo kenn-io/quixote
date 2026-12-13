@@ -103,6 +103,7 @@ class RowOrder {
 class KeyOrder {
  public:
   struct Key { std::size_t column; Type type; bool descending, nulls_first; };
+  struct Entry { uint64_t word; uint32_t batch, row; };
   enum class Status : uint8_t { Working, Parallel, Sorted, TooLarge };
   // Whether every key has a type this sorts.
   static bool Supports(std::span<const Key> keys);
@@ -114,15 +115,17 @@ class KeyOrder {
   KeyOrder& operator=(const KeyOrder&) = delete;
   // TooLarge leaves any existing prefix of the input index alone for the
   // comparison sort. Otherwise release it after inspecting the batches,
-  // and return every row in key order on Sorted.
+  // and expose the ordered index through rows() on Sorted.
   // On Parallel, run each slice exactly once, in any order, before the
   // next Step. Each slice visits at most quantum rows.
-  Status Step(std::pmr::vector<SortRow>& rows, bool parallel = false);
+  Status Step(std::pmr::vector<SortRow>& input_index, bool parallel = false);
+  // Valid from Sorted until destruction. Only batch and row are meaningful
+  // for output, since different runs may have finished on different words.
+  std::span<const Entry> rows() const { return {entries_, count_}; }
   std::size_t slices() const { return count_ ? 1 + (count_ - 1) / quantum_ : 0; }
   void RunSlice(std::size_t slice);
 
  private:
-  struct Entry { uint64_t word; uint32_t batch, row; };
   // Rows to order by word `part` of `key`. On `unfinished_`, the rest of a
   // range already in that order, whose runs are still to be found.
   struct Range { std::size_t begin, end; uint32_t key, part; };
@@ -139,9 +142,10 @@ class KeyOrder {
     // On the first key of a shared word, the number of keys in it. For each of them, where its bits start.
     uint8_t packed = 0, shift = 0;
   };
-  enum class Phase : uint8_t { Inspect, Measure, Number, Build, Next, Small, Fill, Count, Scatter, Runs, Emit, Done };
+  enum class Phase : uint8_t { Inspect, Measure, Number, Build, Next, Small, Fill, Count, Scatter, Runs, Done };
 
   static uint64_t IntegerWord(const KeyState& state, const Column& column, uint64_t row);
+  static void Measure(KeyState& state, const Column& column, uint64_t begin, uint64_t end);
   void Pack();
 
   uint64_t Word(const Entry& entry, uint32_t key, uint32_t part) const;
