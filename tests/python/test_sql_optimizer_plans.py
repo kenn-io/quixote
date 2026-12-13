@@ -1,5 +1,4 @@
 """Reuse of aggregates already computed by a grouped IN subquery."""
-import re
 from decimal import Decimal
 
 import pyarrow as pa
@@ -168,13 +167,11 @@ def test_same_columns_from_another_table_are_not_the_same_rows(session):
     assert pa.table(query.collect()).to_pydict() == {"id": [1], "total": [10]}
 
 
-def test_grouped_lookup_joins_on_the_group_key(session):
+def test_in_on_a_different_lookup_column(session):
+    session.register("branches", pa.table({"id": [1, 2, 3, 4], "parent": [4, 1, 2, 3]}), primary_key=["id"])
     query = session.sql("""
-        SELECT id, label, count(*) AS n FROM shops JOIN sales ON id = shop
-        GROUP BY id, label ORDER BY id
+        SELECT id, sum(units) AS total FROM branches JOIN sales ON id = shop
+        WHERE parent IN (SELECT shop FROM sales GROUP BY shop HAVING sum(units) >= 10)
+        GROUP BY id ORDER BY id
     """)
-    assert pa.table(query.collect()).to_pydict() == {
-        "id": [1, 2, 3], "label": ["a", "a", "b"], "n": [3, 2, 1],
-    }
-    # The group feeds the join directly, with no extra key projection.
-    assert re.search(r"group \[[^\]]+\][,)]", query.explain())
+    assert pa.table(query.collect()).to_pydict() == {"id": [2, 3], "total": [15, None]}

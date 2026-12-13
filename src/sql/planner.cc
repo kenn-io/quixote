@@ -1506,22 +1506,19 @@ std::optional<Query> GroupBelowKeyJoins(PlannerState& st, const Relation& rel, c
           return looked_up && (looked_up->type.is_floating() || looked_up->type.is_nested());
         })) break;
     grouped = ReuseGroups(join, needed, genv);
-    if (grouped) {
-      lookups.push_back({join, join.dim.group_filter->before});
-      break;
-    }
-    if (!KeepsItsRows(join.dim)) break;
+    if (!grouped && !KeepsItsRows(join.dim)) break;
     std::erase_if(needed, [&](const auto& name) { return column(join.fact, name) == nullptr; });
     for (const auto& pair : join.on) needed.insert(pair.first);
-    lookups.push_back({join, join.dim.query});
+    lookups.push_back({join, grouped ? join.dim.group_filter->before : join.dim.query});
+    if (grouped) break;
     rows = &join.fact;
   }
   if (lookups.empty()) return std::nullopt;
 
   // Group the rows that are left by the columns still needed from them.
+  const std::vector<std::string> keys(needed.begin(), needed.end());
   if (!grouped) {
     const Relation& rows = lookups.back().join.fact;
-    const std::vector<std::string> keys(needed.begin(), needed.end());
     const auto determined = DeterminedColumns(rows, keys);
     std::vector<Expr> compared, values;
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -1531,20 +1528,32 @@ std::optional<Query> GroupBelowKeyJoins(PlannerState& st, const Relation& rel, c
     for (const auto& aggregate : genv.aggs) values.push_back(aggregate.agg_expr);
     grouped = rows.query.GroupBy(std::move(compared), std::move(values));
   }
+  std::vector<std::string> columns = keys;
+  for (const auto& aggregate : genv.aggs) columns.push_back(aggregate.physical);
 
-  // Each lookup compares plain columns of the same type. Their physical
-  // names are already unique, so use them directly as the join keys.
+  // Look the tables up again, the innermost first: a later lookup can be by a column of an earlier one.
   for (size_t i = lookups.size(); i-- > 0;) {
-    const auto& [join, table] = lookups[i];
+    const auto& [join, lookup] = lookups[i];
+    std::vector<Expr> left, right;
     std::vector<std::string> left_keys, right_keys;
+    for (const auto& name : columns) left.push_back(Col(name));
+    for (const auto& c : join.dim.columns) right.push_back(Col(c.physical));
     for (const auto& [ours, theirs] : join.on) {
-      left_keys.push_back(ours);
-      right_keys.push_back(theirs);
+      left_keys.push_back(st.FreshCol("__jk"));
+      right_keys.push_back(st.FreshCol("__jk"));
+      left.push_back(Col(ours).Alias(left_keys.back()));
+      right.push_back(Col(theirs).Alias(right_keys.back()));
     }
+    const Query groups = grouped->Select(std::move(left));
+    const Query table = lookup.Select(std::move(right));
     // The smaller input is the one to build the join's table from.
-    grouped = EstimateCardinality(*grouped) < EstimateCardinality(table)
-                  ? table.Join(*grouped, right_keys, left_keys, JoinType::Inner)
-                  : grouped->Join(table, left_keys, right_keys, JoinType::Inner);
+    grouped = EstimateCardinality(groups) < EstimateCardinality(table)
+                  ? table.Join(groups, right_keys, left_keys, JoinType::Inner)
+                  : groups.Join(table, left_keys, right_keys, JoinType::Inner);
+    for (const auto& c : join.dim.columns) columns.push_back(c.physical);
+    std::vector<Expr> clean;
+    for (const auto& name : columns) clean.push_back(Col(name));
+    grouped = grouped->Select(std::move(clean));
   }
   std::vector<Expr> out;
   for (size_t i = 0; i < physical.size(); ++i) out.push_back(Col(physical[i]).Alias(genv.keys[i].physical));
