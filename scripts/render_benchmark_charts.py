@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import html
 import json
 import math
 import re
@@ -278,9 +279,9 @@ def _is_macos_suite(suite: dict) -> bool:
 
 def _display_cpu(suite: dict, cpu_label: str | None = None) -> str:
     if cpu_label:
-        return cpu_label
+        return html.escape(cpu_label, quote=False)
     raw = str((suite.get("host") or {}).get("cpu_model") or "")
-    return re.sub(r"\s+\d+-Core Processor$", "", raw)
+    return html.escape(re.sub(r"\s+\d+-Core Processor$", "", raw), quote=False)
 
 
 def other_cpu_share(record: dict) -> float:
@@ -1235,13 +1236,39 @@ def render_clickbench_summary_svg(
     h = grid_bottom + 66
 
     first_suite = panels[0][2]["suite"]
-    rows_m = round(first_suite.get("rows", 100_000_000) / 1_000_000)
+    first_versions = panels[0][2]["versions"]
+    first_q_rev = (panels[0][2]["commits"].get("quixote-sql") or first_suite["source"]["commit"])[:7]
+    for title, _sub, data, _threads in panels[1:]:
+        s = data["suite"]
+        if (s.get("rows"), s.get("partitions"), s.get("timed_runs")) != (
+            first_suite.get("rows"), first_suite.get("partitions"), first_suite.get("timed_runs")
+        ):
+            raise ValueError(
+                f"ClickBench summary panel {title!r} has incompatible dataset or run count "
+                f"(rows={s.get('rows')}, partitions={s.get('partitions')}, timed_runs={s.get('timed_runs')})"
+            )
+        q_rev = (data["commits"].get("quixote-sql") or s["source"]["commit"])[:7]
+        if q_rev != first_q_rev:
+            raise ValueError(
+                f"ClickBench summary panel {title!r} uses Quixote SQL {q_rev}, "
+                f"which differs from {first_q_rev} in the first panel"
+            )
+        for eng, ver in data["versions"].items():
+            if eng in first_versions and first_versions[eng] != ver:
+                raise ValueError(
+                    f"ClickBench summary panel {title!r} uses {eng} {ver}, "
+                    f"which differs from {first_versions[eng]} in the first panel"
+                )
+    rows_count = int(first_suite.get("rows") or 0)
+    rows_label = f"~{round(rows_count / 1_000_000)}M rows" if rows_count >= 1_000_000 else f"{rows_count:,} rows"
+    partitions = int(first_suite.get("partitions") or 1)
+    file_label = f"{partitions}-file" if partitions != 1 else "1-file"
     out = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" '
         f'aria-label="ClickBench total execution time across {len(panels)} machines for Quixote SQL, DuckDB, and DataFusion">',
         f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12" fill="{p["card_bg"]}" stroke="{p["border"]}"/>',
-        f'  <text x="24" y="32" font-family="{FONT_SANS}" font-size="15" font-weight="650" fill="{p["text"]}">ClickBench total time (43 queries, ~{rows_m}M rows)</text>',
-        f'  <text x="24" y="50" font-family="{FONT_SANS}" font-size="11.5" fill="{p["subtle"]}">100-file Zstd Parquet (hits) · unmodified SQL · median of {first_suite.get("timed_runs", "?")} runs · lower is better</text>',
+        f'  <text x="24" y="32" font-family="{FONT_SANS}" font-size="15" font-weight="650" fill="{p["text"]}">ClickBench total time (43 queries, {rows_label})</text>',
+        f'  <text x="24" y="50" font-family="{FONT_SANS}" font-size="11.5" fill="{p["subtle"]}">{file_label} Zstd Parquet (hits) · unmodified SQL · median of {first_suite.get("timed_runs", "?")} runs · lower is better</text>',
     ]
 
     # Top-right legend
@@ -1264,8 +1291,10 @@ def render_clickbench_summary_svg(
             div_y = gy - group_gap / 2.0
             out.append(f'  <line x1="24" y1="{div_y:.1f}" x2="{w - 24}" y2="{div_y:.1f}" stroke="{p["border"]}" stroke-width="1"/>')
         mid_y = gy + (len(rows) * row_pitch) / 2.0
-        out.append(f'  <text x="24" y="{mid_y - 4:.1f}" font-family="{FONT_SANS}" font-size="12.5" font-weight="650" fill="{p["text"]}">{title}</text>')
-        out.append(f'  <text x="24" y="{mid_y + 12:.1f}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">{sub}</text>')
+        esc_title = html.escape(title, quote=False)
+        esc_sub = html.escape(sub, quote=False)
+        out.append(f'  <text x="24" y="{mid_y - 4:.1f}" font-family="{FONT_SANS}" font-size="12.5" font-weight="650" fill="{p["text"]}">{esc_title}</text>')
+        out.append(f'  <text x="24" y="{mid_y + 12:.1f}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">{esc_sub}</text>')
         qx_sec = next((r[4] for r in rows if r[0] == "quixote-sql"), 0.0)
         for idx, (key, _label, color, tcolor, sec, peak_gib) in enumerate(rows):
             ry = gy + idx * row_pitch
@@ -1345,13 +1374,18 @@ def render_clickbench_scaling_svg(data: dict, mode: str, *, cpu_label: str | Non
     shown = [name for key, name, *_ in CLICKBENCH_ENGINES if key in totals]
     engines_desc = shown[0] if len(shown) == 1 else ", ".join(shown[:-1]) + " and " + shown[-1]
 
+    rows_count = int(suite.get("rows") or 0)
+    rows_str = f"{rows_count / 1_000_000:.3f}M-row" if rows_count >= 1_000_000 else f"{rows_count:,}-row"
+    partitions = int(suite.get("partitions") or 1)
+    file_label = f"{partitions}-file" if partitions != 1 else "1-file"
+
     out = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" '
         f'aria-label="ClickBench total time from {threads[0]} to {threads[-1]} cores for {engines_desc}">',
         f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12" fill="{p["card_bg"]}" stroke="{p["border"]}"/>',
         f'  <text x="24" y="34" font-family="{FONT_SANS}" font-size="15" font-weight="650" fill="{p["text"]}">ClickBench total time by core count (43 queries)</text>',
-        f'  <text x="24" y="52" font-family="{FONT_SANS}" font-size="11.5" fill="{p["subtle"]}">{cpu}{placement} · 100-file Zstd Parquet · log scales · lower is better</text>',
-        f'  <text x="24" y="68" font-family="{FONT_SANS}" font-size="11" fill="{p["subtle"]}">All engines run identical unmodified SQL against the same 99.997M-row Parquet files</text>',
+        f'  <text x="24" y="52" font-family="{FONT_SANS}" font-size="11.5" fill="{p["subtle"]}">{cpu}{placement} · {file_label} Zstd Parquet · log scales · lower is better</text>',
+        f'  <text x="24" y="68" font-family="{FONT_SANS}" font-size="11" fill="{p["subtle"]}">All engines run identical unmodified SQL against the same {rows_str} Parquet files</text>',
     ]
 
     for sec in y_ticks:

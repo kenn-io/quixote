@@ -31,6 +31,8 @@ def _write_clickbench_suite(
     commit: str = "f" * 40,
     dataset_sha256: str = "a" * 64,
     cpu_offset: int = 0,
+    rows: int = 99997497,
+    partitions: int = 100,
 ) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     runs = []
@@ -75,9 +77,9 @@ def _write_clickbench_suite(
             })
     suite = {
         "benchmark": "clickbench",
-        "dataset": "partitioned-100",
-        "rows": 99997497,
-        "partitions": 100,
+        "dataset": f"partitioned-{partitions}",
+        "rows": rows,
+        "partitions": partitions,
         "dataset_sha256": dataset_sha256,
         "source": {"commit": commit, "dirty": dirty},
         "queries": [f"Q{qid:02d}" for qid in range(43)],
@@ -278,3 +280,43 @@ def test_load_clickbench_baseline_overlay_and_mismatches(tmp_path, monkeypatch):
     assert "Quixote SQL 9999999" in summary_svg
     assert "DuckDB 2.0.1" in summary_svg
     assert "DataFusion 55.0.0" in summary_svg
+
+
+def test_clickbench_xml_escaping_dynamic_size_and_panel_consistency(tmp_path):
+    synth = _write_clickbench_suite(
+        tmp_path / "synth",
+        commit="1" * 40,
+        threads_list=(16, 8),
+        rows=4000,
+        partitions=4,
+    )
+    other_rev = _write_clickbench_suite(
+        tmp_path / "other-rev",
+        commit="2" * 40,
+        threads_list=(16, 8),
+        rows=4000,
+        partitions=4,
+    )
+    synth_data = charts.load_clickbench(synth, publication=True)
+    other_data = charts.load_clickbench(other_rev, publication=True)
+
+    summary_svg = charts.render_clickbench_summary_svg(
+        [("R&D <Lab>", "x86 & NEON", synth_data, 16)],
+        "dark",
+    )
+    ET.fromstring(summary_svg)
+    assert "4,000 rows" in summary_svg
+    assert "4-file Zstd Parquet" in summary_svg
+    assert "R&amp;D &lt;Lab&gt;" in summary_svg
+
+    scaling_svg = charts.render_clickbench_scaling_svg(synth_data, "dark", cpu_label="R&D <CPU>")
+    ET.fromstring(scaling_svg)
+    assert "4,000-row Parquet files" in scaling_svg
+    assert "4-file Zstd Parquet" in scaling_svg
+    assert "R&amp;D &lt;CPU&gt;" in scaling_svg
+
+    with pytest.raises(ValueError, match="differs from"):
+        charts.render_clickbench_summary_svg(
+            [("Host A", "16c", synth_data, 16), ("Host B", "16c", other_data, 16)],
+            "dark",
+        )

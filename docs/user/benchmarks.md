@@ -412,9 +412,17 @@ Start with `--scale 1` for a quick check (a few minutes). SF 10 needs about
 `--threads 8` for a single thread count, or
 `--engines quixote,quixote-sql,polars,duckdb` at any scale.
 
-For ClickBench, prepare the 100-file Parquet dataset and run `suite.py`:
+For ClickBench, install the project environment and Parquet-enabled build once
+(or run the TPC-H command above first), then prepare the 100-file dataset and
+run `suite.py`:
 
 ```sh
+uv sync --no-install-project
+uv pip install --no-build-isolation --no-deps \
+  -C cmake.build-type=Release \
+  -C cmake.define.CMAKE_C_FLAGS_RELEASE="-O2 -g0 -DNDEBUG" \
+  -C cmake.define.CMAKE_CXX_FLAGS_RELEASE="-O2 -g0 -DNDEBUG" \
+  -C cmake.define.QUIXOTE_BUILD_PARQUET=true -e .
 uv run --no-project benchmarks/clickbench/prepare.py build/clickbench-data/partitioned --download --threads 8
 uv run --no-sync python benchmarks/clickbench/suite.py \
   --data-dir build/clickbench-data/partitioned \
