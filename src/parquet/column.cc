@@ -925,28 +925,46 @@ Column ColumnReader::ReadSelectedTyped(uint32_t count, std::span<const uint32_t>
     valid_bits = validity.data();
     std::memset(valid_bits, 0, validity.size());
   }
-  std::size_t selected = 0;
   const std::byte* dictionary = nullptr;
   if (plain_) {
     if (int64_t(present) * encoding_.bytes > plain_bytes_)
       Invalid("truncated Parquet PLAIN values");
   } else if (!delta_active_) {
     dictionary = dictionary_.data();
-    indices.resize(present);
-    ReadIndices(indices);
+    if (has_nulls) {
+      indices.resize(present);
+      ReadIndices(indices);
+    }
   }
   uint32_t consumed = 0;
-  VisitDecoder<Word>(encoding_, [&](auto decode) {
+  const auto encoding = encoding_;
+  VisitDecoder<Word>(encoding, [&](auto decode) {
     if (!has_nulls && !delta_active_) {
-      const auto width = encoding_.bytes;
+      const auto width = encoding.big_endian ? encoding.bytes : sizeof(Word);
+      auto* out = decoded;
       if (plain_) {
         const auto* base = reinterpret_cast<const std::byte*>(plain_);
-        for (auto row : selection) decoded[selected++] = decode(base + size_t(row) * width);
+        for (auto row : selection) *out++ = decode(base + size_t(row) * width);
       } else {
-        for (auto row : selection) decoded[selected++] = decode(dictionary + size_t(indices[row]) * width);
+        // Without nulls each row maps directly to an ID. Consume the sorted
+        // selection a block at a time, checking IDs even after the last match.
+        indices.resize(std::min(count, 1024u));
+        auto remaining = selection;
+        for (uint32_t begin = 0; begin < count;) {
+          const auto n = std::min<uint32_t>(count - begin, indices.size());
+          auto block = std::span(indices).first(n);
+          ReadIndices(block);
+          while (!remaining.empty() && remaining.front() < begin + n) {
+            const auto id = block[remaining.front() - begin];
+            *out++ = decode(dictionary + size_t(id) * width);
+            remaining = remaining.subspan(1);
+          }
+          begin += n;
+        }
       }
       return;
     }
+    std::size_t selected = 0;
     auto gather = [&](uint32_t row, int packed, bool valid) {
       if (selected == selection.size() || selection[selected] != row) return;
       Word value = 0;

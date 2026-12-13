@@ -172,6 +172,51 @@ void PageReuseChecksTheSecondRead() {
   CHECK(ledger->stats().working_live_bytes == 0);
 }
 
+void SparseDictionaryRead() {
+  using namespace quixote::detail;
+  using namespace quixote::detail::parquet_scan;
+  for (bool corrupt : {false, true}) {
+    uint8_t bytes[]{
+        // Uncompressed INT32 dictionary with entries 7, 13 and 29.
+        0x15, 4, 0x15, 24, 0x15, 24, 0x4c, 0x15, 6, 0x15, 0, 0, 0,
+        7, 0, 0, 0, 13, 0, 0, 0, 29, 0, 0, 0,
+        // 2,051 rows. Repeat ID 1 2,048 times, then pack 2, 0, 1 and padding.
+        0x15, 0, 0x15, 14, 0x15, 14, 0x2c, 0x15, 0x86, 0x20, 0x15, 16, 0x15, 6, 0x15, 6, 0, 0,
+        2, 0x80, 0x20, 1, 3, 0xd2, 0xff};
+    if (corrupt) bytes[sizeof(bytes) - 2] |= 0x30;  // The unselected last ID becomes 3.
+    auto ledger = std::make_shared<MemoryLedger>();
+    bool rejected = false;
+    try {
+      // The wire data and selected values fit, but a full array of IDs does not.
+      auto budget = std::make_shared<QueryBudget>(ledger, 5 << 10);
+      BudgetResource resource(budget);
+      std::pmr::vector<int16_t> levels(&resource);
+      std::pmr::vector<uint32_t> indices(&resource);
+      ZstdDecoder decoder(budget);
+      ColumnReader reader(budget, decoder, Type::Int32, false, 2051, Codec::Uncompressed, {4, false});
+      PageInput input(budget, 0, sizeof(bytes));
+      size_t quantum = SIZE_MAX;
+      while (!reader.Prepare(input, quantum)) {
+        auto dest = input.read_buffer();
+        std::memcpy(dest.data(), bytes + input.read_offset(), dest.size());
+        input.CompleteRead();
+      }
+      const uint32_t selection[]{0, 1023, 1024, 2048, 2049};
+      // A malformed tail still matters when its entire block was rejected.
+      auto keep = std::span(selection).first(corrupt ? 3 : 5);
+      auto result = reader.ReadSelected(2051, keep, levels, indices);
+      const int32_t expected[]{13, 13, 13, 29, 7};
+      CHECK(result.values.size() == sizeof(expected));
+      CHECK(std::memcmp(result.values.data(), expected, sizeof(expected)) == 0);
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::Invalid) throw;
+      rejected = true;
+    }
+    CHECK(rejected == corrupt);
+    CHECK(ledger->stats().working_live_bytes == 0);
+  }
+}
+
 void BlockCodecs() {
   using namespace quixote::detail;
   using enum ParquetCompression;
@@ -437,6 +482,7 @@ int main() {
   GzipPages();
   AttachOffsetsAfterReadingAPage();
   PageReuseChecksTheSecondRead();
+  SparseDictionaryRead();
   DeltaInputs();
   // Published Parquet example: 0..7 at width 3, then three repeated fives.
   const uint8_t wire[] = {3, 0x88, 0xc6, 0xfa, 6, 5};
