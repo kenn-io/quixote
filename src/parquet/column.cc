@@ -803,6 +803,14 @@ Column ColumnReader::ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels
   return {std::move(values).Freeze(), std::move(validity).Freeze(), 0, PrivateWidth()};
 }
 
+void ColumnReader::SkipFilterRows(uint32_t count, std::pmr::vector<int16_t>& levels,
+                                  std::pmr::vector<uint32_t>& indices) {
+  // Only a whole excluded page is opaque. Validate lengths and dictionary
+  // IDs even in rejected portions of a page we needed for a predicate.
+  if (skipped_page_) Skip(count, levels, indices);
+  else ReadSelected(count, {}, levels, indices);
+}
+
 void ColumnReader::Skip(uint32_t count, std::pmr::vector<int16_t>& levels,
                         std::pmr::vector<uint32_t>& indices) {
   if (assembled_) { (void)Read(count, levels); return; }

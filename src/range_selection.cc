@@ -2,8 +2,10 @@
 #include "scan_predicate.h"
 #include <algorithm>
 #include <bit>
+#include <cstring>
 #include <utility>
 #include "string_ops.h"
+#include "vendor/arrow/bit_util.h"
 #include "quixote/error.h"
 
 namespace quixote::detail {
@@ -226,9 +228,8 @@ std::shared_ptr<const BoundExpr> CommonStringKeys(const BoundExpr& disjunction) 
   filter->membership = std::make_shared<InList>(std::move(list));
   return filter;
 }
-}
 
-void SplitScanConjunctions(BoundPlan& plan) {
+void SplitBooleanPredicates(BoundPlan& plan) {
   auto split = [](const auto& expr) {
     return (expr->op == Op::And || expr->op == Op::Or) && IsNonThrowingScanExpr(*expr);
   };
@@ -257,9 +258,58 @@ void SplitScanConjunctions(BoundPlan& plan) {
         [](const auto& term) { return StringPredicate::Bind(*term).has_value(); });
   }
 }
+}
+
+void SplitScanConjunctions(BoundPlan& plan) {
+  SplitBooleanPredicates(plan);
+  // SQL can already have split the conjunction. Put a negated search last
+  // before assigning filter slots so a positive search can exclude its pages.
+  // Only reorder simple string terms that cannot raise evaluation errors.
+  auto& terms = plan.predicates;
+  if (terms.size() < 2) return;
+  auto negative = terms.end();
+  bool positive = false;
+  for (auto it = terms.begin(); it != terms.end(); ++it) {
+    auto p = StringPredicate::Bind(**it);
+    if (!p) return;
+    if (p->search && p->negate) negative = it;
+    if (p->search && !p->negate) positive = true;
+  }
+  if (positive && negative != terms.end()) std::rotate(negative, negative + 1, terms.end());
+}
 
 std::optional<size_t> SelectColumnPairs(const BoundExpr& expr, std::span<const Column> input,
     uint64_t begin, uint64_t count, std::span<uint32_t> output, bool all_rows) {
+  // A comparison with an integer literal often widens a small flag column.
+  // Compare in the promoted type without materializing the cast or narrowing
+  // an out-of-range literal. Earlier range filters can leave sparse positions.
+  if (expr.op == Op::Equal || expr.op == Op::NotEqual) {
+    auto* field = expr.left.get();
+    auto* literal = expr.right.get();
+    if (field->op == Op::Literal) std::swap(field, literal);
+    if (field->op == Op::Cast && (field->type == Type::Int32 || field->type == Type::Int64) &&
+        field->left->op == Op::Column && literal->op == Op::Literal && literal->type == field->type &&
+        (field->left->type == Type::Int8 || field->left->type == Type::Int16)) {
+      const auto& column = input[field->left->column];
+      const auto* valid = column.validity.size() ?
+          reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+      auto select = [&]<class T>() {
+        size_t used = 0;
+        for (size_t i = 0; i < output.size(); ++i) {
+          const auto row = all_rows ? static_cast<uint32_t>(i) : output[i];
+          const auto index = column.offset + begin + row;
+          if (valid && !bits::GetBit(valid, index)) continue;
+          T value;
+          std::memcpy(&value, column.values.data() + index * sizeof(T), sizeof(T));
+          output[used] = row;
+          used += (value == literal->value) == (expr.op == Op::Equal);
+        }
+        return used;
+      };
+      return field->left->type == Type::Int8 ? select.template operator()<int8_t>() :
+                                             select.template operator()<int16_t>();
+    }
+  }
   struct Pair {
     const Column *a, *b;
     unsigned width;
