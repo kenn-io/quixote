@@ -11,6 +11,7 @@
 #include <bit>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 #include <utility>
 
 namespace quixote::detail {
@@ -102,6 +103,14 @@ void DistinctTable::InsertBatch(std::span<const int64_t> keys,
   if (pool_only_ || hashes.empty()) return;
   EnsureLookup();
 
+  // The one-lane SwissTable probe reads validity unconditionally. For a
+  // grouped set we compare the tuples ourselves. Until the first null key
+  // arrives, every stored lane and every incoming lane is present.
+  if (width_ > 1 && valid_.empty()) {
+    if (std::memchr(valid.data(), 0, valid.size())) valid_.resize(keys_.size(), 1);
+    else valid = {};
+  }
+
   struct Input {
     DistinctTable& table;
     std::span<const int64_t> keys;
@@ -136,14 +145,14 @@ void DistinctTable::InsertBatch(std::span<const int64_t> keys,
         const size_t r2 = static_cast<size_t>(row) * 2;
         const size_t i2 = static_cast<size_t>(id) * 2;
         return stored_keys[i2] == kdata[r2] && stored_keys[i2 + 1] == kdata[r2 + 1] &&
-               stored_valid[i2] == vdata[r2] && stored_valid[i2 + 1] == vdata[r2 + 1];
+               (in.valid.empty() || stored_valid[i2] == vdata[r2]);
       });
     } else {
       compare_rows([&](int row, uint32_t id) {
         const size_t roff = static_cast<size_t>(row) * width;
         const size_t ioff = static_cast<size_t>(id) * width;
         return std::equal(kdata + roff, kdata + roff + width, stored_keys + ioff) &&
-               std::equal(vdata + roff, vdata + roff + width, stored_valid + ioff);
+               (in.valid.empty() || std::equal(vdata + roff, vdata + roff + width, stored_valid + ioff));
       });
     }
     *mismatches = out;
@@ -158,14 +167,23 @@ void DistinctTable::InsertBatch(std::span<const int64_t> keys,
     if (new_n > std::numeric_limits<uint32_t>::max())
       throw EngineError(ErrorCode::ResourceLimit, "too many distinct values");
     tbl.keys_.resize(CheckedSize(new_n, width));
-    tbl.valid_.resize(CheckedSize(new_n, width));
-    for (int i = 0; i < count; ++i) {
-      const size_t row = selected[i];
-      const size_t dst = (old_n + static_cast<size_t>(i)) * width;
-      const size_t src = row * width;
-      std::memcpy(tbl.keys_.data() + dst, in.keys.data() + src, width * sizeof(int64_t));
-      std::memcpy(tbl.valid_.data() + dst, in.valid.data() + src, width * sizeof(uint8_t));
+    if (width == 1) {
+      tbl.valid_.resize(new_n, 1);
+      for (int i = 0; i < count; ++i) tbl.keys_[old_n + i] = in.keys[selected[i]];
+      return;
     }
+    if (width == 2) {
+      for (int i = 0; i < count; ++i)
+        std::memcpy(tbl.keys_.data() + (old_n + i) * 2, in.keys.data() + selected[i] * 2, 2 * sizeof(int64_t));
+    } else {
+      for (int i = 0; i < count; ++i)
+        std::memcpy(tbl.keys_.data() + (old_n + i) * width, in.keys.data() + selected[i] * width,
+                    width * sizeof(int64_t));
+    }
+    if (in.valid.empty()) return;
+    tbl.valid_.resize(tbl.keys_.size());
+    for (int i = 0; i < count; ++i)
+      std::memcpy(tbl.valid_.data() + (old_n + i) * width, in.valid.data() + selected[i] * width, width);
   };
 
   std::array<uint8_t, SwissTable::kMiniBatchLength / 8> matches;
@@ -176,7 +194,7 @@ void DistinctTable::InsertBatch(std::span<const int64_t> keys,
   for (size_t begin = 0; begin < hashes.size();) {
     const size_t cnt = std::min<size_t>(SwissTable::kMiniBatchLength, hashes.size() - begin);
     const auto ksub = keys.subspan(begin * width_, cnt * width_);
-    const auto vsub = valid.subspan(begin * width_, cnt * width_);
+    const auto vsub = valid.empty() ? valid : valid.subspan(begin * width_, cnt * width_);
     const auto hsub = hashes.subspan(begin, cnt);
     Input input{*this, ksub, vsub};
     const int n = static_cast<int>(cnt);
@@ -232,7 +250,7 @@ void DistinctTable::MergeFrom(const DistinctTable& other, size_t begin, size_t c
       const size_t dst = r * width_;
       uint64_t h = 0;
       for (size_t c = 0; c < width_; ++c) {
-        const bool present = other.valid_[src + c] != 0;
+        const bool present = other.ValidAt(src + c);
         vbuf[dst + c] = present;
         uint64_t lane = 0x9e3779b97f4a7c15ULL;
         if (!present) {
@@ -254,61 +272,84 @@ void DistinctTable::MergeFrom(const DistinctTable& other, size_t begin, size_t c
   }
 }
 
+namespace {
+size_t EncodeKey(const DistinctTable& table, size_t row, uint8_t width, std::byte* destination) {
+  KeyRecord rec{destination, width};
+  if (width == 8) rec.Put(uint64_t{0});
+  else rec.Put(uint32_t{0});
+  const size_t base = row * table.width();
+  for (size_t c = 0; c < table.width(); ++c) {
+    if (!table.ValidAt(base + c)) {
+      rec.Put(uint8_t{0});
+    } else if (InternedGroupKey(table.tuple_types()[c])) {
+      rec.Put(uint8_t{1});
+      rec.PutText(table.GetText(table.KeyAt(base + c)));
+    } else if (std::in_range<int32_t>(table.KeyAt(base + c))) {
+      rec.Put(uint8_t{1});
+      rec.Put(static_cast<int32_t>(table.KeyAt(base + c)));
+    } else {
+      rec.Put(uint8_t{2});
+      rec.Put(table.KeyAt(base + c));
+    }
+  }
+  if (destination) {
+    KeyRecord header{destination, width};
+    if (width == 8) header.Put(static_cast<uint64_t>(rec.size - width));
+    else header.Put(static_cast<uint32_t>(rec.size - width));
+  }
+  return rec.size;
+}
+
+// Each nonempty disk bucket needs its own read on replay. Fill a frame
+// across small tables before splitting it into buckets. Encode each range
+// before advancing so the next call can release the previous table.
+template <class Next>
+Batch BuildKeyFrame(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
+                    const Schema& schema, const DistinctTable* table, size_t& offset,
+                    size_t max_rows, size_t max_bytes, Next next) {
+  const auto width = schema.fields.front().type.offset_width();
+  auto frame = [&]<class Offset>() {
+    std::pmr::vector<Offset> offsets(1, 0, resource);
+    MutableBuffer data;
+    do {
+      const size_t first = offset;
+      const size_t start = offsets.back();
+      while (offset < table->size() && offsets.size() <= max_rows) {
+        const size_t bytes = EncodeKey(*table, offset, width, nullptr);
+        const size_t used = offsets.back();
+        if (used && bytes > max_bytes - used) break;
+        if (bytes > std::numeric_limits<Offset>::max() - used)
+          throw EngineError(ErrorCode::ResourceLimit, "distinct spill record exceeds binary offset range");
+        offsets.push_back(static_cast<Offset>(used + bytes));
+        ++offset;
+        if (used + bytes >= max_bytes) break;
+      }
+      const size_t end = offsets.back();
+      const bool full = offset < table->size() || offsets.size() > max_rows || end >= max_bytes;
+      if (!start) {
+        const size_t capacity = full || std::is_null_pointer_v<Next> ? end : max_bytes;
+        data = MutableBuffer::Allocate(budget, capacity);
+      }
+      for (size_t row = first, pos = start; row < offset; ++row)
+        pos += EncodeKey(*table, row, width, data.data() + pos);
+      if (full) break;
+      if constexpr (std::is_null_pointer_v<Next>) break;
+      else table = next();
+    } while (table);
+    Column col{std::move(data).Freeze().Slice(0, offsets.back()), {}, 0, 0,
+               Buffer::Copy(budget, std::as_bytes(std::span(offsets))), width};
+    return MakeSinkBatch(budget, schema, offsets.size() - 1, {&col, 1});
+  };
+  return width == 8 ? frame.template operator()<int64_t>() : frame.template operator()<int32_t>();
+}
+}  // namespace
+
 Batch DistinctTable::EncodeKeyFrame(const std::shared_ptr<QueryBudget>& budget,
                                     const Schema& frame_schema,
                                     size_t& offset,
                                     size_t max_rows,
                                     size_t max_bytes) const {
-  const auto width = frame_schema.fields.front().type.offset_width();
-  auto encode = [&](size_t row, std::byte* destination) -> size_t {
-    KeyRecord rec{destination, width};
-    if (width == 8) rec.Put(uint64_t{0});
-    else rec.Put(uint32_t{0});
-    const size_t base = row * width_;
-    for (size_t c = 0; c < width_; ++c) {
-      if (!ValidAt(base + c)) {
-        rec.Put(uint8_t{0});
-      } else if (InternedGroupKey(tuple_types_[c])) {
-        rec.Put(uint8_t{1});
-        rec.PutText(strings_.Get(KeyAt(base + c)));
-      } else if (std::in_range<int32_t>(KeyAt(base + c))) {
-        rec.Put(uint8_t{1});
-        rec.Put(static_cast<int32_t>(KeyAt(base + c)));
-      } else {
-        rec.Put(uint8_t{2});
-        rec.Put(KeyAt(base + c));
-      }
-    }
-    if (destination) {
-      KeyRecord header{destination, width};
-      if (width == 8) header.Put(static_cast<uint64_t>(rec.size - width));
-      else header.Put(static_cast<uint32_t>(rec.size - width));
-    }
-    return rec.size;
-  };
-  const size_t total = size();
-  auto frame = [&]<class Offset>() {
-    std::pmr::vector<Offset> offsets(1, 0, resource_);
-    std::pmr::vector<size_t> selected(resource_);
-    selected.reserve(std::min(max_rows, total - offset));
-    while (offset < total && selected.size() < max_rows) {
-      const size_t bytes = encode(offset, nullptr);
-      const size_t used = offsets.back();
-      if (!selected.empty() && used + bytes > max_bytes) break;
-      if (bytes > std::numeric_limits<Offset>::max() - used)
-        throw EngineError(ErrorCode::ResourceLimit, "distinct spill record exceeds binary offset range");
-      offsets.push_back(static_cast<Offset>(used + bytes));
-      selected.push_back(offset++);
-    }
-    auto data = MutableBuffer::Allocate(budget, offsets.back());
-    if (data.size()) {
-      auto* out = data.data();
-      for (size_t row : selected) out += encode(row, out);
-    }
-    Column col{std::move(data).Freeze(), {}, 0, 0, Buffer::Copy(budget, std::as_bytes(std::span(offsets))), width};
-    return MakeSinkBatch(budget, frame_schema, selected.size(), {&col, 1});
-  };
-  return width == 8 ? frame.template operator()<int64_t>() : frame.template operator()<int32_t>();
+  return BuildKeyFrame(budget, resource_, frame_schema, this, offset, max_rows, max_bytes, nullptr);
 }
 
 void DistinctTable::MergeKeyFrame(const Batch& frame) {
@@ -472,7 +513,6 @@ void SummarizeDistinctTable(std::pmr::memory_resource* resource, DistinctTable& 
   const size_t width = table.width();
   const auto types = table.tuple_types();
   const auto src_keys = table.keys();
-  const auto src_valid = table.valid();
   std::array<uint32_t, SwissTable::kMiniBatchLength> ids;
   auto reduce = [&](size_t cnt) {
     for (size_t r = 0; r < cnt; ++r) ++out.counts[ids[r]];
@@ -498,7 +538,7 @@ void SummarizeDistinctTable(std::pmr::memory_resource* resource, DistinctTable& 
       size_t groups = out.size();
       for (size_t r = 0; r < cnt; ++r) {
         const size_t i = (begin + r) * 2;
-        if (!src_valid[i]) {
+        if (!table.ValidAt(i)) {
           if (out.null_id == UINT32_MAX) out.null_id = static_cast<uint32_t>(groups);
           ids[r] = out.null_id;
         } else {
@@ -601,7 +641,7 @@ void SummarizeDistinctTable(std::pmr::memory_resource* resource, DistinctTable& 
       const size_t dbase = r * K;
       uint64_t h = 0;
       for (size_t c = 0; c < K; ++c) {
-        const bool present = src_valid[sbase + c] != 0;
+        const bool present = table.ValidAt(sbase + c);
         vbuf[dbase + c] = present;
         uint64_t lane = 0x9e3779b97f4a7c15ULL;
         if (!present) {
@@ -863,7 +903,12 @@ bool DistinctState::FlushWorkerLocalToPartitions(size_t worker, size_t d, bool a
     if (op.layout.has_text && st.text.capacity() == 0) st.text.reserve(4096);
     std::byte* dst = st.rows.data() + static_cast<size_t>(st.count) * stride;
     std::memset(dst, 0, stride);
-    std::memcpy(dst, &h32, sizeof(uint32_t));
+    if (!key_count_ && op.layout.val_kind == LaneKind::Text) {
+      const uint64_t hash = tbl.strings().HashOf(r);
+      std::memcpy(dst, &hash, sizeof(hash));
+    } else {
+      std::memcpy(dst, &h32, sizeof(h32));
+    }
     for (size_t c = 0; c < width; ++c) {
       const bool present = tbl.ValidAt(r * width + c);
       if (c < key_count_ && present) SetValidBit(dst, c);
@@ -899,11 +944,14 @@ bool DistinctState::FlushWorkerLocalToPartitions(size_t worker, size_t d, bool a
 
 // The filter handles fixed-width values with at most one group key. A hit
 // means this worker already sent the exact tuple to its partition.
-bool DistinctState::StageFiltered(size_t d, WorkerOperandState& wo, uint64_t hash,
-                                  int64_t key, uint8_t valid, int64_t value) {
-  auto& slot = wo.seen_filter[hash & (kSeenFilterSlots - 1)];
-  if (slot.occupied && slot.val == value && slot.k0_valid == valid && slot.k0 == key) return true;
-  slot = {key, value, valid, 1};
+template <bool Filter>
+bool DistinctState::StageFixed(size_t d, WorkerOperandState& wo, uint64_t hash,
+                               int64_t key, uint8_t valid, int64_t value) {
+  if constexpr (Filter) {
+    auto& slot = wo.seen_filter[hash & (kSeenFilterSlots - 1)];
+    if (slot.occupied && slot.val == value && slot.k0_valid == valid && slot.k0 == key) return true;
+    slot = {key, value, valid, 1};
+  }
 
   const auto& op = operands_[d];
   const size_t p = hash >> op.part_shift;
@@ -945,7 +993,7 @@ std::optional<size_t> DistinctState::StageIntegerRuns(WorkerOperandState& wo, st
       last_value = v;
       const auto kh = Grouped ? DistinctStepHash(0, DistinctNumericLaneHash(k, true)) : 0;
       const auto hash = MixDistinctHash64(DistinctStepHash(kh, DistinctNumericLaneHash(v, true)));
-      hits += StageFiltered(0, wo, hash, k, 1, v);
+      hits += StageFixed<true>(0, wo, hash, k, 1, v);
     }
   };
   if (key_count_) {
@@ -1198,7 +1246,9 @@ void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
               if (sv->size() > UINT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "distinct string exceeds 4 GiB");
               w.tile_val_strs[r] = {sv->data(), 0, static_cast<uint32_t>(sv->size())};
               const uint64_t base_h = K ? w.tile_key_hash[r] : 0;
-              const uint64_t h = MixDistinctHash64(DistinctStepHash(base_h, HashText(*sv)));
+              const uint64_t hash = HashText(*sv);
+              if (!K) w.tile_val64[r] = static_cast<int64_t>(hash);
+              const uint64_t h = MixDistinctHash64(DistinctStepHash(base_h, hash));
               w.tile_h64[r] = h;
               w.tile_h32[r] = static_cast<uint32_t>(h);
             }
@@ -1221,7 +1271,9 @@ void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
               w.tile_val_text_copy.insert(w.tile_val_text_copy.end(), sv.begin(), sv.end());
               w.tile_val_strs[r] = {nullptr, off, static_cast<uint32_t>(sv.size())};
               const uint64_t base_h = K ? w.tile_key_hash[r] : 0;
-              const uint64_t h = MixDistinctHash64(DistinctStepHash(base_h, HashText(sv)));
+              const uint64_t hash = HashText(sv);
+              if (!K) w.tile_val64[r] = static_cast<int64_t>(hash);
+              const uint64_t h = MixDistinctHash64(DistinctStepHash(base_h, hash));
               w.tile_h64[r] = h;
               w.tile_h32[r] = static_cast<uint32_t>(h);
             }
@@ -1420,12 +1472,21 @@ void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
       const size_t stride = op.layout.row_stride;
       const unsigned shift = op.part_shift;
 
-      if (op.layout.filter_eligible && wo.filter_enabled) {
-        filter_rows[d] += valid_count;
-        for (size_t r = 0; r < n; ++r) {
-          if (!w.tile_val_valid[r]) continue;
-          filter_hits[d] += StageFiltered(d, wo, w.tile_h64[r], K ? w.tile_keys[r] : 0,
-                                          K ? w.tile_key_valid[r] : 1, w.tile_val64[r]);
+      if (op.layout.filter_eligible) {
+        auto stage = [&]<bool Filter>() {
+          size_t hits = 0;
+          for (size_t r = 0; r < n; ++r) {
+            if (!w.tile_val_valid[r]) continue;
+            hits += StageFixed<Filter>(d, wo, w.tile_h64[r], K ? w.tile_keys[r] : 0,
+                                       K ? w.tile_key_valid[r] : 1, w.tile_val64[r]);
+          }
+          return hits;
+        };
+        if (wo.filter_enabled) {
+          filter_rows[d] += valid_count;
+          filter_hits[d] += stage.template operator()<true>();
+        } else {
+          stage.template operator()<false>();
         }
       } else if (!op.layout.has_text) {
         for (size_t r = 0; r < n; ++r) {
@@ -1471,8 +1532,14 @@ void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
           if (st.rows.empty()) st.rows.resize(op.chunk_rows * stride);
           if (st.text.capacity() == 0) st.text.reserve(4096);
           std::byte* dst = st.rows.data() + static_cast<size_t>(st.count) * stride;
-          std::memset(dst, 0, stride);
-          std::memcpy(dst, &w.tile_h32[r], sizeof(uint32_t));
+          if (!K) {
+            // No validity bits or tuple index. Keep the pool hash in the
+            // eight-byte header to avoid hashing these bytes on drain.
+            std::memcpy(dst, &w.tile_val64[r], sizeof(uint64_t));
+          } else {
+            std::memcpy(dst, &w.tile_h32[r], sizeof(uint32_t));
+            std::memset(dst + 4, 0, op.layout.valid_bytes);
+          }
           size_t ts = 0;
           size_t ws = 0;
           for (size_t c = 0; c < K; ++c) {
@@ -1543,9 +1610,43 @@ void DistinctState::IngestStagedChunk(size_t d, size_t p, const StagedChunk& chu
   const std::byte* rows = chunk.rows.data();
   const auto vkind = op.layout.val_kind;
 
+  if (!K && vkind == LaneKind::Text) {
+    for (size_t r = 0; r < n; ++r) {
+      const auto* src = rows + r * stride;
+      uint64_t hash;
+      StrRef ref;
+      std::memcpy(&hash, src, sizeof(hash));
+      std::memcpy(&ref, src + op.layout.col_offsets[0], sizeof(ref));
+      tbl.InternKey({chunk.text.data() + ref.offset, ref.length}, hash);
+    }
+    return;
+  }
+
   kbuf.resize(n * width);
   vbuf.resize(n * width);
   hbuf.resize(n);
+
+  if (op.layout.filter_eligible) {
+    // Fixed lanes are adjacent after the hash and validity header. Null
+    // keys are staged as zero. The distinct operand is always present.
+    std::memset(vbuf.data(), 1, vbuf.size());
+    if (K) {
+      for (size_t r = 0; r < n; ++r) {
+        const auto* src = rows + r * stride;
+        std::memcpy(&hbuf[r], src, sizeof(uint32_t));
+        vbuf[2 * r] = GetValidBit(src, 0);
+        std::memcpy(&kbuf[2 * r], src + op.layout.col_offsets[0], 2 * sizeof(int64_t));
+      }
+    } else {
+      for (size_t r = 0; r < n; ++r) {
+        const auto* src = rows + r * stride;
+        std::memcpy(&hbuf[r], src, sizeof(uint32_t));
+        std::memcpy(&kbuf[r], src + op.layout.col_offsets[0], sizeof(int64_t));
+      }
+    }
+    tbl.InsertBatch(kbuf, vbuf, hbuf);
+    return;
+  }
 
   for (size_t r = 0; r < n; ++r) {
     const std::byte* src = rows + r * stride;
@@ -1765,43 +1866,31 @@ bool DistinctState::RunFinalStep(size_t context, GroupState* groups,
 
 std::optional<Batch> DistinctState::PopSpillKeyFrame(size_t d, const Schema& frame_schema,
                                                      size_t max_rows, size_t max_bytes) {
-  auto& op = operands_[d];
-  if (!op.partitioned.load(std::memory_order_acquire)) {
-    while (op.spill_worker < contexts_) {
-      auto& wo = workers_[op.spill_worker].ops[d];
-      if (wo.local && op.spill_offset < wo.local->size()) {
-        wo.local->DropLookup();
-        return wo.local->EncodeKeyFrame(budget_, frame_schema, op.spill_offset, max_rows, max_bytes);
-      }
-      wo.local.reset();
-      ++op.spill_worker;
-      op.spill_offset = 0;
-    }
-    return std::nullopt;
-  }
+  // Limit queued input as well as output. Many chunks can collapse to
+  // just a few tuples, but the scheduler still needs a turn between drains.
+  size_t drain_rows = max_rows;
+  auto next = [&] { return drain_rows ? NextSpillTable(d, drain_rows) : nullptr; };
+  auto* table = next();
+  if (!table) return std::nullopt;
+  return BuildKeyFrame(budget_, table_resource_, frame_schema, table, operands_[d].spill_offset,
+                       max_rows, max_bytes, next);
+}
 
-  // Partitioned operand: first spill any un-flushed worker local tables directly and move partial chunks.
-  if (!op.spill_workers_flushed) {
-    while (op.spill_worker < contexts_) {
-      const size_t w = op.spill_worker;
-      auto& wo = workers_[w].ops[d];
-      if (!wo.local_flushed && wo.local && op.spill_offset < wo.local->size()) {
-        wo.local->DropLookup();
-        return wo.local->EncodeKeyFrame(budget_, frame_schema, op.spill_offset, max_rows, max_bytes);
-      }
-      wo.local.reset();
-      wo.local_flushed = true;
-      for (size_t p = 0; p < wo.staging.size(); ++p) {
-        FlushChunkToPartition(d, wo, p, false);
-        std::pmr::vector<std::byte>(table_resource_).swap(wo.staging[p].rows);
-        std::pmr::vector<char>(table_resource_).swap(wo.staging[p].text);
-      }
-      std::pmr::vector<StagedChunk>(table_resource_).swap(wo.staging);
-      std::pmr::vector<SeenSlot>(table_resource_).swap(wo.seen_filter);
-      ++op.spill_worker;
-      op.spill_offset = 0;
+DistinctTable* DistinctState::NextSpillTable(size_t d, size_t& drain_rows) {
+  auto& op = operands_[d];
+  while (op.spill_worker < contexts_) {
+    auto& wo = workers_[op.spill_worker].ops[d];
+    if (wo.local && op.spill_offset < wo.local->size()) {
+      wo.local->DropLookup();
+      return &*wo.local;
     }
-    op.spill_workers_flushed = true;
+    wo.local.reset();
+    wo.local_flushed = true;
+    for (size_t p = 0; p < wo.staging.size(); ++p) FlushChunkToPartition(d, wo, p, false);
+    std::pmr::vector<StagedChunk>(table_resource_).swap(wo.staging);
+    std::pmr::vector<SeenSlot>(table_resource_).swap(wo.seen_filter);
+    ++op.spill_worker;
+    op.spill_offset = 0;
   }
 
   while (op.spill_part < op.num_partitions) {
@@ -1814,7 +1903,7 @@ std::optional<Batch> DistinctState::PopSpillKeyFrame(size_t d, const Schema& fra
     std::pmr::vector<StagedChunk>(table_resource_).swap(part.drain_chunks);
     if (part.table && op.spill_offset < part.table->size()) {
       part.table->DropLookup();
-      return part.table->EncodeKeyFrame(budget_, frame_schema, op.spill_offset, max_rows, max_bytes);
+      return &*part.table;
     }
     part.table.reset();
     op.spill_offset = 0;
@@ -1822,22 +1911,20 @@ std::optional<Batch> DistinctState::PopSpillKeyFrame(size_t d, const Schema& fra
       std::pmr::vector<int64_t> kbuf(table_resource_);
       std::pmr::vector<uint8_t> vbuf(table_resource_);
       std::pmr::vector<uint32_t> hbuf(table_resource_);
-      size_t drained = 0;
-      while (!part.queue.empty() && (drained == 0 || drained < max_rows)) {
+      while (!part.queue.empty() && drain_rows) {
         StagedChunk ch = std::move(part.queue.back());
         part.queue.pop_back();
         if (ch.queued_bytes) op.queued_bytes.fetch_sub(ch.queued_bytes, std::memory_order_relaxed);
         IngestStagedChunk(d, p, ch, kbuf, vbuf, hbuf);
-        drained += ch.count;
+        drain_rows -= std::min<size_t>(drain_rows, ch.count);
       }
       part.queued_rows.store(0, std::memory_order_relaxed);
-      if (part.table) part.table->DropLookup();
       continue;
     }
     ++op.spill_part;
     op.spill_offset = 0;
   }
-  return std::nullopt;
+  return nullptr;
 }
 
 void DistinctState::ResetAfterSpill() {
@@ -1853,7 +1940,6 @@ void DistinctState::ResetAfterSpill() {
     op.spill_worker = 0;
     op.spill_part = 0;
     op.spill_offset = 0;
-    op.spill_workers_flushed = false;
   }
   for (size_t w = 0; w < contexts_; ++w) {
     auto& ws = workers_[w];

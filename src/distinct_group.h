@@ -58,6 +58,7 @@ class DistinctTable {
   size_t group_key_count() const noexcept { return group_key_count_; }
 
   int64_t InternKey(std::string_view text) { return strings_.Intern(text); }
+  int64_t InternKey(std::string_view text, size_t hash) { return strings_.Intern(text, hash); }
   std::string_view GetText(int64_t id) const noexcept { return strings_.Get(id); }
   const StringPool& strings() const noexcept { return strings_; }
   StringPool TakeStrings() { return std::move(strings_); }
@@ -90,9 +91,8 @@ class DistinctTable {
   // Without group keys the pool already enumerates every distinct non-null
   // string or wide decimal. Its IDs are the implicit rows [0, size()).
   int64_t KeyAt(size_t i) const noexcept { return pool_only_ ? static_cast<int64_t>(i) : keys_[i]; }
-  bool ValidAt(size_t i) const noexcept { return pool_only_ || valid_[i]; }
+  bool ValidAt(size_t i) const noexcept { return valid_.empty() || valid_[i]; }
   std::span<const int64_t> keys() const noexcept { return keys_; }
-  std::span<const uint8_t> valid() const noexcept { return valid_; }
   std::span<const Type> tuple_types() const noexcept { return tuple_types_; }
   uint64_t TupleHash64(size_t row) const noexcept;
 
@@ -321,7 +321,6 @@ class DistinctState {
     size_t spill_worker = 0;
     size_t spill_part = 0;
     size_t spill_offset = 0;
-    bool spill_workers_flushed = false;
 
     explicit Operand(std::pmr::memory_resource* r) : partitions(r) {}
   };
@@ -385,8 +384,10 @@ class DistinctState {
     bool partitioned = false;
   };
 
+  DistinctTable* NextSpillTable(size_t d, size_t& drain_rows);
   void TryActivatePartitioned(size_t d);
-  bool StageFiltered(size_t d, WorkerOperandState& wo, uint64_t hash, int64_t key, uint8_t valid, int64_t value);
+  template <bool Filter>
+  bool StageFixed(size_t d, WorkerOperandState& wo, uint64_t hash, int64_t key, uint8_t valid, int64_t value);
   std::optional<size_t> StageIntegerRuns(WorkerOperandState& wo, std::span<const Column> input,
                                          uint64_t begin, size_t count);
   bool SameTextTuple(const WorkerState& w, LaneKind value_kind, size_t a, size_t b) const;
