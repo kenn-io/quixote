@@ -271,6 +271,38 @@ bool BeforeRows(const BoundPlan& plan, std::span<const Column> a, uint64_t left,
   return earlier_ordinal;
 }
 
+// Both heaps keep the root batch alive until they replace its entry. Borrow
+// its string once and scan the incoming offsets without reopening either
+// column for each comparison. Equal keys still use the source order.
+uint64_t NextTopKString(const BoundPlan& plan, std::span<const Column> columns,
+                        uint64_t row, uint64_t end, std::span<const Column> worst,
+                        uint64_t worst_row, bool earlier) {
+  const auto& key = plan.order.front();
+  const StringColumnView values(columns[key.column]);
+  const auto threshold = StringAt(worst[key.column], worst_row);
+  for (; row < end; ++row) {
+    const auto value = values.Get(row);
+    if (value.has_value() != threshold.has_value()) {
+      if (key.nulls_first != value.has_value()) break;
+      continue;
+    }
+    if (value) {
+      // Avoid a full comparison when the first unsigned bytes differ.
+      int cmp = 0;
+      if (!value->empty() && !threshold->empty())
+        cmp = static_cast<uint8_t>(value->front()) - static_cast<uint8_t>(threshold->front());
+      if (!cmp) cmp = value->compare(*threshold);
+      if (cmp) {
+        if (key.descending ? cmp > 0 : cmp < 0) break;
+        continue;
+      }
+    }
+    if (plan.order.size() == 1 ? earlier :
+        BeforeRows(plan, columns, row, worst, worst_row, earlier)) break;
+  }
+  return row;
+}
+
 uint64_t SortRowBytes(const Schema& schema, const Batch& batch, uint64_t row) {
   uint64_t bytes = sizeof(SortRow);
   const auto columns = Columns(batch);
@@ -1514,7 +1546,10 @@ class SortState {
           const auto worst = heap.front();
           const auto cutoff = Columns(batches_[worst.batch]);
           const bool earlier_batch = unordered_input_ && batch_number_ < batch_numbers_[worst.batch];
-          while (row < end && !Before(columns, row, cutoff, worst.row, earlier_batch)) ++row;
+          if (type.has_byte_offsets())
+            row = NextTopKString(*plan_, columns, row, end, cutoff, worst.row, earlier_batch);
+          else
+            while (row < end && !Before(columns, row, cutoff, worst.row, earlier_batch)) ++row;
           if (row < end) replace();
         }
       }
@@ -1874,7 +1909,10 @@ struct LocalTopKHeap {
           const auto worst = heap.front();
           const auto cutoff = Columns(batches[worst.batch]);
           const bool earlier = pending_ordinal + row < worst.ordinal;
-          while (row < end && !BeforeRows(plan, columns, row, cutoff, worst.row, earlier)) ++row;
+          if (type.has_byte_offsets())
+            row = NextTopKString(plan, columns, row, end, cutoff, worst.row, earlier);
+          else
+            while (row < end && !BeforeRows(plan, columns, row, cutoff, worst.row, earlier)) ++row;
           if (row < end) replace();
         }
       }
