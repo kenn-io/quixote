@@ -2564,6 +2564,70 @@ void PartitionedTextKeysAcrossHandover() {
       {"I:1", "S:a long key that spans several words", "I:4"}, {"I:1", "S:x", "I:8"}}));
 }
 
+// Drain one row at a time before handing over a worker's groups. A NULL
+// between two new strings must keep its own group through spill and replay.
+void TextPartitionWithLatePartials(size_t counts, const std::shared_ptr<quixote::detail::QueryBudget>& budget,
+                                   size_t fail_at) {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Utf8, true, {}}}, {}};
+  std::vector<Expr> aggregates;
+  for (size_t i = 0; i < counts; ++i) aggregates.push_back(CountRows().Alias("n" + std::to_string(i)));
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, aggregates);
+  BudgetResource resource(budget);
+  const std::array<StringValue, 12> keys{"skip", "a", {}, "", "b", "a", "", {}, "c", "c", {}, "skip"};
+  const auto text = MakeStrings(budget, keys.size(), 4, [&](size_t i) { return keys[i]; });
+  const std::array columns{text};
+  KernelScratch scratch(&resource);
+  FailingResource storage(&resource);
+  RadixGroupState radix(&storage, &resource, budget, plan, 2, 2, 1, 1);
+  storage.allocations = 0;
+  storage.fail_at = fail_at;
+  CHECK(radix.ScatterBatch(0, scratch, columns, 1, 5, {}, 5).empty());
+  CHECK(radix.PendingRows() == 0);
+  GroupContext worker;
+  worker.Init(&resource, plan);
+  AccumulateGroups(scratch, plan, columns, 6, 5, {}, *worker.state);
+  while (!radix.FlushLocalGroupState(1, worker, 1)) {}
+  radix.FinishWorkerFlush(0);
+  radix.FinishWorkerFlush(1);
+  GroupState replay(&resource, plan, &resource);
+  const auto& schema_out = GroupState::SpillSchema(plan);
+  std::vector<Batch> batches;
+  for (size_t p = 0; p < radix.num_partitions(); ++p) {
+    while (!radix.DrainPartitionFinal(p, 1)) {}
+    const auto& state = radix.targets()[p].state;
+    if (!state) continue;
+    for (size_t pos = 0; pos < state->SpillExtent();)
+      replay.MergePartials(state->EncodePartials(budget, schema_out, pos, 1, 1024));
+    batches.push_back(ReduceGroups(budget, &resource, plan, *state, 0, state->size()));
+  }
+  std::vector<std::vector<std::string>> expected{
+      {"<NULL>", "I:3"}, {"S:", "I:2"}, {"S:a", "I:2"}, {"S:b", "I:1"}, {"S:c", "I:2"}};
+  for (auto& row : expected) row.resize(counts + 1, row.back());
+  CHECK(SortedTextRows(Table::FromBatches(plan.schema, std::move(batches))) == expected);
+  const auto result = ReduceGroups(budget, &resource, plan, replay, 0, replay.size());
+  CHECK(SortedTextRows(Table::FromBatches(plan.schema, {result})) == expected);
+}
+
+void TextPartitionReleasesStorage() {
+  using namespace quixote::detail;
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 4 << 20);
+  // Fail each partition allocation, including growth between a key and its accumulator.
+  for (size_t fail_at = 1;; ++fail_at) {
+    try {
+      TextPartitionWithLatePartials(1, budget, fail_at);
+      break;
+    } catch (const EngineError& error) {
+      CHECK(error.code() == ErrorCode::ResourceLimit);
+      CHECK(ledger->working_live == 0);
+    }
+  }
+  // With 17 validity bits the row stores a string reference in place of the hash.
+  TextPartitionWithLatePartials(16, budget, SIZE_MAX);
+  CHECK(ledger->working_live == 0);
+}
+
 // Single-text-key partitioned grouping across handover and disk spill using a
 // low activation threshold so default test runs stay small and fast while still
 // covering colliding hashes, NULL/empty/NUL-byte/large strings, all aggregate
@@ -3130,6 +3194,7 @@ int main(int argc, char** argv) {
       PartitionedFilteredAndComputedInputs();
       quixote::detail::PartitionedGroupingActivationGroups() = 1;
       PartitionedTextKeysAcrossHandover();
+      TextPartitionReleasesStorage();
       PartitionedSingleTextKeyHandoverAndSpill();
       return 0;
     }

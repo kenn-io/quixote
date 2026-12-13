@@ -1805,7 +1805,7 @@ Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, con
       if (!dense_counts_.empty()) dense.count = DenseCount(row);
     } else if (compact_sums_) {
       keys = Key(row);
-    } else if (!swiss_indexed_ && row >= hashes_.size()) {
+    } else if (!partition_indexed_ && row >= hashes_.size()) {
       auto k = std::span(decoded).first(key_count_);
       auto v = std::span(presence).first(key_count_);
       PackedLayout(key_count_).Decode(packed_rows_[row - hashes_.size()], k, v);
@@ -1875,7 +1875,7 @@ Batch GroupState::EncodeSelectedPartials(const std::shared_ptr<QueryBudget>& bud
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     if (compact_sums_) {
       keys = Key(row);
-    } else if (!swiss_indexed_ && row >= hashes_.size()) {
+    } else if (!partition_indexed_ && row >= hashes_.size()) {
       auto k = std::span(decoded).first(key_count_);
       auto v = std::span(presence).first(key_count_);
       PackedLayout(key_count_).Decode(packed_rows_[row - hashes_.size()], k, v);
@@ -1931,7 +1931,7 @@ uint64_t GroupState::RadixKeyHash(size_t id) const {
   std::span<const int64_t> key;
   std::span<const uint8_t> valid;
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-  if (!swiss_indexed_ && !compact_sums_ && id >= hashes_.size()) {
+  if (!partition_indexed_ && !compact_sums_ && id >= hashes_.size()) {
     auto k = std::span(decoded).first(key_count_);
     auto v = std::span(presence).first(key_count_);
     PackedLayout(key_count_).Decode(packed_rows_[id - hashes_.size()], k, v);
@@ -1948,7 +1948,7 @@ uint64_t GroupState::RadixKeyHash(size_t id) const {
     const bool present = valid.empty() || valid[c] != 0;
     uint64_t lane = 0x9e3779b97f4a7c15ULL;
     if (present) {
-      if (InternedGroupKey(plan.keys[c]->type)) lane = HashText(strings.Get(key[c]));
+      if (InternedGroupKey(plan.keys[c]->type)) lane = strings.HashOf(key[c]);
       else lane = RadixNumericLaneHash(key[c], true);
     }
     h = RadixStepHash(h, lane);
@@ -1961,7 +1961,7 @@ void GroupState::MapKeysWithSwiss(SwissTable& table, swiss_util::TempVectorStack
                                   std::span<const uint32_t> hashes, std::span<uint32_t> ids) {
   if (hashes.empty()) return;
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-  swiss_indexed_ = true;
+  partition_indexed_ = true;
 #endif
   struct Input {
     GroupState& groups;
@@ -2573,7 +2573,7 @@ void GroupState::Reset() {
   distinct_count_ = 0;
   std::pmr::vector<uint64_t>(resource_).swap(packed_rows_);
   compact_sums_ = false;
-  swiss_indexed_ = false;
+  partition_indexed_ = false;
 #endif
   DropLookup();
 }

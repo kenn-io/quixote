@@ -259,6 +259,7 @@ class GroupState {
   size_t MergeDistinctRange(const GroupState& other, size_t begin, size_t count, DenseCarries& carries);
   void FinishDistinctRange(size_t added, const DenseCarries& carries);
   int64_t InternKey(std::string_view text);
+  uint32_t MapTextKey(uint32_t& null_group, int64_t key, uint8_t valid);
   struct KeyRange { int64_t low, high; size_t begin, end; };
   std::span<const KeyRange> KeyRanges() const { return ranges_; }
   bool MapFixedKeys(std::span<const Column>, uint64_t begin, uint64_t count, Selection);
@@ -297,7 +298,7 @@ class GroupState {
   std::size_t size() const { return keys_.size() / key_count_; }
 #else
   std::size_t size() const {
-    return swiss_indexed_ ? (key_count_ ? keys_.size() / key_count_ : 0)
+    return partition_indexed_ ? (key_count_ ? keys_.size() / key_count_ : 0)
          : compact_sums_ ? keys_.size()
          : distinct_bits_.empty() ? hashes_.size() + packed_rows_.size()
          : distinct_count_;
@@ -374,7 +375,9 @@ class GroupState {
   std::pmr::vector<uint8_t> append_text_;
   std::pmr::vector<uint32_t> text_added_;
   uint32_t sample_runs_ = 0, window_runs_ = 0;
-  bool swiss_indexed_ = false;
+  // The partition's SwissTable or string pool supplies group IDs.
+  // These dense payloads have neither per-group hashes nor packed rows.
+  bool partition_indexed_ = false;
 #endif
   std::pmr::vector<std::size_t> decimal_indices_;
   std::pmr::vector<DecimalSum> decimal_sums_;

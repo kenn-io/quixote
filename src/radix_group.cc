@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cassert>
 #include <cstring>
 
 namespace quixote::detail {
@@ -886,22 +887,21 @@ size_t RadixGroupState::PendingBytes() const {
 }
 
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-namespace {
-
-// A partition with one text key interns exactly once per non-null group.
-// Only NULL has no pool entry. Leave a gap at its position in group order
-// so strings interned before and after it keep their IDs for the whole drain.
-uint32_t TextGroup(GroupState& state, uint32_t& null_group, int64_t key, uint8_t valid) {
-  if (!valid) {
-    if (null_group != UINT32_MAX) return null_group;
-    null_group = static_cast<uint32_t>(state.size());
-  }
+// Single-text-key partitions intern each non-null key exactly once. The
+// first NULL leaves a gap in pool order. Both staged rows and worker
+// partials reach this method in the order their keys were interned.
+uint32_t GroupState::MapTextKey(uint32_t& null_group, int64_t key, uint8_t valid) {
+  if (!valid && null_group == UINT32_MAX) null_group = static_cast<uint32_t>(keys_.size());
   const auto id = valid ? static_cast<uint32_t>(key) + (key >= null_group) : null_group;
-  if (id < state.size()) return id;
-  return state.AppendGroup({&key, 1}, {&valid, 1}, HashGroupKey(0, key, valid));
+  if (id < keys_.size()) return id;
+  assert(id == keys_.size());
+  partition_indexed_ = true;
+  keys_.push_back(key);
+  valid_.push_back(valid);
+  if (aggregate_count_) accumulators_.resize(CheckedSize(keys_.size(), aggregate_count_));
+  if (decimal_count_) decimal_sums_.resize(CheckedSize(keys_.size(), decimal_count_));
+  return id;
 }
-
-}  // namespace
 #endif
 
 void RadixGroupState::EnsurePartitionInitialized(size_t p) {
@@ -931,7 +931,7 @@ void RadixGroupState::MergePartitionPartials(size_t p, const Batch& batch) {
     for (size_t r = 0; r < partial.size(); ++r) {
       const auto valid = partial.Valid(r)[0];
       const auto key = valid ? state.strings.Intern(partial.strings, partial.Key(r)[0]) : 0;
-      state.MergeRow(TextGroup(state, part.null_group, key, valid), partial, r);
+      state.MergeRow(state.MapTextKey(part.null_group, key, valid), partial, r);
     }
     return;
   }
@@ -1045,7 +1045,7 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   if (!part.swiss) {
     for (size_t r = 0; r < n; ++r)
-      gids[r] = TextGroup(state, part.null_group, kbuf[r], vbuf[r]);
+      gids[r] = state.MapTextKey(part.null_group, kbuf[r], vbuf[r]);
   } else
 #endif
   {
