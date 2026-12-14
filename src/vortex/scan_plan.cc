@@ -61,7 +61,10 @@ bool Narrowable(const Field& field, const Column& column) {
 // decimal scans to, so expressions and sums take the narrow paths.
 Column NarrowDecimal(const std::shared_ptr<QueryBudget>& budget, const Field& field, const Column& column,
                      uint64_t rows) {
-  OutputColumn output(budget, field, rows, 8);
+  // A nullable field can have an all-valid batch. Keep it bitmap-free so
+  // grouped sums can use the same compact representation as the key.
+  const Field storage{"", field.type, column.validity.size() != 0, {}};
+  OutputColumn output(budget, storage, rows, 8);
   const auto* values = column.values.data() + column.offset * 16;
   const auto* validity = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
   for (uint64_t row = 0; row < rows; ++row) {
@@ -125,6 +128,38 @@ class HeldCharge {
  private:
   std::shared_ptr<BudgetState> state_;
   uint64_t bytes_ = 0;
+};
+
+// Vortex 0.93 exposes no per-range key bounds. Check the projected key on
+// the same immutable sources before any context may discard a partial sum.
+// Each granule has one writer. The last one checks the boundaries in file
+// order, including across empty files. Equal endpoints remain mergeable.
+struct KeyOrder {
+  struct Bounds {
+    int64_t first, last;
+
+    template <class T>
+    bool Append(const Column& column, uint64_t rows, bool initial) {
+      const auto* values = column.values.data() + column.offset * sizeof(T);
+      for (uint64_t i = 0; i < rows; ++i) {
+        T key;
+        std::memcpy(&key, values + i * sizeof(T), sizeof(key));
+        if (!i && initial) first = key;
+        else if (key < last) return false;
+        last = key;
+      }
+      return true;
+    }
+  };
+  enum class Status { Checking, Ordered, Unordered };
+
+  KeyOrder(const Field& key, size_t count, std::pmr::memory_resource* resource)
+      : field(key), bounds(count, resource) {}
+
+  const Field& field;
+  std::pmr::vector<Bounds> bounds;
+  std::atomic<size_t> next{0}, completed{0};
+  std::atomic<Status> status{Status::Checking};
 };
 
 std::shared_ptr<const Files> OpenFiles(const std::vector<std::string>& paths,
@@ -201,7 +236,17 @@ class State final : public ScanState {
     PlanPushdown(projection);
   }
 
+  bool EnableKeyOrderCheck(size_t column) override {
+    if (filtering_ || granules_.size() < 2 || granules_.front().positions) return false;
+    const auto& key = files_->schema.fields[column];
+    if (key.type != Type::Int32 && key.type != Type::Int64) return false;
+    order_.emplace(key, granules_.size(), resource_.get());
+    return true;
+  }
+
   ScanResult Next(QueryState& query, std::size_t index, uint64_t max_rows, ScanWork& work) override {
+    if (order_ && order_->status.load(std::memory_order_acquire) == KeyOrder::Status::Checking)
+      return CheckKeyOrder(query, work.scan_profile);
     auto& c = *contexts_[index];
     c.compacted.clear();
     for (;;) {
@@ -492,8 +537,47 @@ class State final : public ScanState {
       Iota(c, rows);
       return {ScanStatus::Ready, {}, rows, ordinal, std::span<const uint32_t>(c.rows).first(rows)};
     }
+    const bool ordered = order_ && order_->status.load(std::memory_order_acquire) == KeyOrder::Status::Ordered;
     return {ScanStatus::Ready, filtering_ ? std::span<const Column>(c.filter) : std::span<const Column>(c.output),
-            rows, ordinal};
+            rows, ordinal, {}, ordered && c.delivered == rows,
+            ordered && c.delivered == c.granule->end - c.granule->begin};
+  }
+
+  ScanResult CheckKeyOrder(QueryState& query, ProfileSlot* profile) {
+    auto& order = *order_;
+    const size_t index = order.next.fetch_add(1, std::memory_order_relaxed);
+    if (index >= granules_.size()) return {ScanStatus::Waiting, {}, 0};
+    ProfileScope check(profile, "VortexScan.CheckKeyOrder");
+    const auto& granule = granules_[index];
+    RangeReader reader(*files_->session, files_->sources[granule.file], {&order.field.name, 1},
+                       granule.begin, granule.end);
+    auto& bounds = order.bounds[index];
+    uint64_t seen = 0;
+    while (auto batch = reader.Next(Available())) {
+      const auto& column = Columns(*batch).front();
+      HeldCharge charge;
+      charge.Charge(budget_->state(), ColumnBytes(column));
+      const auto rows = batch->num_rows();
+      const bool sorted = !column.validity.size() && (order.field.type == Type::Int64
+          ? bounds.Append<int64_t>(column, rows, !seen)
+          : bounds.Append<int32_t>(column, rows, !seen));
+      seen += rows;
+      check.rows = seen;
+      if (!sorted || query.IsTerminal()) {
+        if (order.status.exchange(KeyOrder::Status::Unordered) == KeyOrder::Status::Checking) query.Wake();
+        return {ScanStatus::Yield, {}, 0};
+      }
+    }
+    if (seen != granule.end - granule.begin)
+      throw EngineError(ErrorCode::Internal, "unexpected row count checking Vortex key order");
+    if (order.completed.fetch_add(1, std::memory_order_acq_rel) + 1 == order.bounds.size()) {
+      const bool sorted = std::adjacent_find(order.bounds.begin(), order.bounds.end(),
+          [](const auto& a, const auto& b) { return a.last > b.first; }) == order.bounds.end();
+      order.status.store(sorted ? KeyOrder::Status::Ordered : KeyOrder::Status::Unordered,
+                         std::memory_order_release);
+      query.Wake();
+    }
+    return {ScanStatus::Yield, {}, 0};
   }
 
   std::optional<Batch> Read(Context& c, ProfileSlot* profile) {
@@ -524,25 +608,26 @@ class State final : public ScanState {
                          granule.begin, granule.end);
       }
     }
+    auto batch = c.reader->Next(Available());
+    if (batch) pull.rows = batch->num_rows();
+    return batch;
+  }
+
+  uint64_t Available() const {
     // Conversion storage is not charged to the budget; read the settled
     // remaining balance under the ledger mutex so concurrent overdraw claims
     // cannot expose a wrapped uint64_t.
-    uint64_t available = 0;
-    {
-      auto& state = *budget_->state();
-      std::lock_guard lock(state.ledger->mutex);
-      BudgetState::Exact exact(state);
-      available = state.remaining.load(std::memory_order_relaxed);
-    }
-    auto batch = c.reader->Next(available);
-    if (batch) pull.rows = batch->num_rows();
-    return batch;
+    auto& state = *budget_->state();
+    std::lock_guard lock(state.ledger->mutex);
+    BudgetState::Exact exact(state);
+    return state.remaining.load(std::memory_order_relaxed);
   }
 
   std::shared_ptr<const Files> files_;
   const std::vector<Granule> granules_;
   std::shared_ptr<QueryBudget> budget_;
   std::shared_ptr<BudgetResource> resource_;
+  std::optional<KeyOrder> order_;
   const bool filtering_;
   const Pushdown pushdown_;
   std::vector<std::string> read_names_;

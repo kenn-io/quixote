@@ -75,6 +75,54 @@ void GranuleBoundaries(const Session& s, const TempDir& dir) {
   }
 }
 
+void GroupedSums(const Session& s, const TempDir& dir) {
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Decimal128(12, 2), true, {}}}, {}};
+  auto write = [&](std::string name, std::vector<Cell> keys, std::vector<Cell> amounts) {
+    const auto path = dir.File(name + ".vortex");
+    Write(s.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {keys, amounts})})), path);
+    return path;
+  };
+  const auto a = write("head", {-2, -1, 0, 1, 1, 2, 3, 4}, {100, 200, 301, 100, 201, 300, 100, 50});
+  const auto b = write("tail", {4, 4, 4, 4, 4, 5, 6, 7}, {50, 50, 50, 50, 51, 400, 0, 300});
+  const auto empty = write("empty_sum", {}, {});
+  const auto missing = write("missing", {4, 4, 5, 6}, {{}, 251, {}, 301});
+  const auto overlap = write("overlap", {-1, 0, 2, 3}, {101, -1, 1, 200});
+  const auto hidden = write("hidden", {4, 5, -1, 6}, {0, 0, 101, 0});
+  const auto interleaved = write("interleaved", {1, 2, 3, 4, 2, 3, 4, 5}, {0, 200, 302, 10, 101, -2, 290, 300});
+  const auto nulls = write("nulls", {{}, -1, 0, {}, 1, 2, {}, 3}, {100, {}, {}, 100, -1, {}, 101, 201});
+  auto check = [&](std::vector<std::string> paths, std::vector<Cell> keys, std::vector<Cell> sums) {
+    auto query = Scan(s, paths, 4, std::vector<std::string>{"v", "k"})
+        .GroupBy({Col("k")}, {Col("v").Sum().Alias("total")})
+        .Filter(Col("total").Greater(LitDecimal("3.00"))).Sort({{"k"}});
+    ForContexts([&](ExecutionOptions options) {
+      const auto result = query.Collect(options);
+      CHECK(Int64s(result, 0) == keys);
+      CHECK(Values(result, 1) == sums);
+    });
+  };
+  // A tie spans a file boundary and three granules. Only its complete sum passes.
+  check({a, empty, b}, {0, 1, 4, 5}, {301, 301, 301, 400});
+  check({a, missing}, {0, 1, 4, 6}, {301, 301, 301, 301});
+  // A later file can rescue a rejected interior or cancel a passing one.
+  check({a, overlap}, {-1, 1, 2}, {301, 301, 301});
+  check({interleaved}, {2}, {301});
+  // Even ordered endpoints can hide an earlier key inside a granule.
+  check({a, hidden}, {-1, 0, 1}, {301, 301, 301});
+  check({a, nulls}, {0, 3, {}}, {301, 301, 301});
+
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  // The budget fits one range and the retained endpoints, but not all
+  // 4096 groups. Only the last group survives HAVING.
+  const auto path = dir.File("ordered_sum.vortex");
+  Write(Ids(s, 4096).Select({Col("id").Cast(Type::Int32).Alias("k"),
+                             Col("id").Cast(Type::Decimal128(9, 2)).Alias("v")}), path);
+  auto query = Scan(s, {path}, 128).GroupBy({Col("k")}, {Col("v").Sum().Alias("total")})
+      .Filter(Col("total").Greater(LitDecimal("4094.00")));
+  const auto result = query.Collect({.memory_limit = 64 << 10, .max_contexts = 1});
+  CHECK(Values(result, 1) == (std::vector<Cell>{409500}));
+#endif
+}
+
 void BatchesLargerThanMaxRows(const Session& s, const TempDir& dir) {
   // The pipeline asks for at most 32768 rows per call; one granule holds more.
   const auto path = dir.File("large-batches.vortex");
@@ -603,6 +651,7 @@ int main() {
   TempDir dir;
   OrderedEqualsSource(session, dir);
   GranuleBoundaries(session, dir);
+  GroupedSums(session, dir);
   BatchesLargerThanMaxRows(session, dir);
   EmptyFilesInList(session, dir);
   MultiFileTypeMismatch(session, dir);

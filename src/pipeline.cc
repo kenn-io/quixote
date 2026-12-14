@@ -660,14 +660,18 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (pos == projection.filters.end()) projection.filters.push_back(binding.source_column);
       }
     }
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-    if (SumPredicate() && input_->scan && !projection.filtering && !filters &&
-        plan_->keys.front()->op == Op::Column)
-      prune_ranges_ = input_->scan->HasDisjointKeyInteriors(projection.outputs[plan_->keys.front()->column]);
-#endif
     if (input_->scan && !eof_) {
       ProfileScope open(output_->scan_op);
       scan_ = input_->scan->Open(budget_, projection, contexts, runtime_filters_);
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+      if (SumPredicate() && !projection.filtering && !filters && plan_->keys.front()->op == Op::Column) {
+        const auto key = projection.outputs[plan_->keys.front()->column];
+        const auto& value = *plan_->values.front()->left;
+        prune_ranges_ = input_->scan->HasDisjointKeyInteriors(key) ||
+            (value.op == Op::Column && value.type.id() == TypeId::Decimal128 && value.type.precision() <= 18 &&
+             scan_->EnableKeyOrderCheck(key));
+      }
+#endif
     }
     decimal_product_ = has_distinct_ ? std::nullopt : BindDecimalProduct(*plan_);
     masked_reduction_ = !has_distinct_ && SupportsMaskedReduction(*plan_);

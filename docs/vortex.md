@@ -128,6 +128,13 @@ Vortex handles file I/O internally, so Quixote cannot report physical requests
 or bytes for those calls. `VortexWrite` reports how many batches and rows
 arrived and how many the writer accepted. Late materialization still uses `Fetch`.
 
+For an unfiltered scan grouped by one integer key with `HAVING` on a narrow
+decimal sum, `VortexScan.CheckKeyOrder` reports an extra read of the key.
+Quixote checks the order within each range and across ranges and files.
+If keys are nondecreasing and have no validity bitmap, the engine can drop
+failing groups inside each range. It keeps both endpoints because equal keys
+can cross a boundary. An inversion or a key bitmap disables early pruning.
+
 ## Compare SQL speed on Parquet and Vortex
 
 Start with a clean checkout and a [build with both readers](development.md#optional-vortex-scan-and-writer).
