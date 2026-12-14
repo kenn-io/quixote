@@ -230,6 +230,9 @@ struct Partition {
   MetadataCharge charge;
 };
 
+// Each extra ticket starts another range in the preceding ticket's group.
+struct RangeBoundary { size_t ticket; int64_t row; };
+
 struct ColumnCursor {
   PageInput input;
   ColumnReader reader;
@@ -257,6 +260,8 @@ struct Context {
   std::pmr::vector<uint64_t> mask;
   std::pmr::vector<Column> filters, output;
   std::size_t group = 0;
+  int64_t begin = 0, end = 0;
+  bool split = false;
   int64_t row = 0, search_row = 0, payload_row = 0;
   uint32_t filter_rows = 0, filter_offset = 0, advance = 0;
   std::span<uint32_t> matches;
@@ -296,6 +301,8 @@ class State final : public ScanState {
   }
 #endif
  private:
+  void PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys);
+  bool ClaimRange(Context&);
   bool StartPayloadIndex(QueryState&, size_t, Context&, std::span<ColumnCursor>, uint64_t skip_rows);
   void ReadPending(Context&);
   bool TryReadPair(Context&, size_t, size_t, bool allow_gap);
@@ -328,7 +335,8 @@ class State final : public ScanState {
   bool nested_selected_ = false;
   bool preserve_storage_;
   bool search_page_bounds_ = false;
-  std::atomic<std::size_t> next_group_{0};
+  std::pmr::vector<RangeBoundary> boundaries_{&resource_};
+  std::atomic<std::size_t> next_ticket_{0};
 #if defined(__APPLE__)
   bool adaptive_io_ = false;
   std::atomic<bool> prefer_range_{false};
@@ -455,6 +463,8 @@ class Plan final : public ScanPlan {
     if (positions || projection.filtering || coverage || reuse || std::ranges::any_of(projection.outputs,
         [&](auto c) { return schema().fields[c].type.is_nested(); })) return {};
     uint64_t largest = 0, rows = 0, largest_pages = 0, smallest_group = UINT64_MAX;
+    const bool may_split = metadata.groups.size() <= contexts / 2 &&
+        std::ranges::any_of(metadata.groups, [&](const auto& g) { return g.rows > range_rows; });
     WorkingBound variable(cap);
     for (const auto& group : metadata.groups) {
       if (!group.rows) continue;
@@ -470,6 +480,10 @@ class Plan final : public ScanPlan {
         // can coexist. A published batch can also lease its entire input page.
         pages.Add(column.length, 4);
         pages.Add(column.uncompressed_bytes, 4);
+        if (may_split && !group.indexes.empty()) {
+          const auto& offsets = group.indexes[i].offsets;
+          if (offsets.valid(Layout(group).footer_start)) pages.Add(offsets.length, 40);
+        }
         if (metadata.schema.fields[i].type.has_byte_offsets()) {
           if (column.logical_string_bytes < 0) return {};
           variable.Add(column.logical_string_bytes);
@@ -497,7 +511,13 @@ class Plan final : public ScanPlan {
     total.Add(contexts + 1, largest);
     // An ordered projection can straddle a partial group at either end.
     // Count complete page backings even when the sink retains just one row.
-    total.Add(std::min<uint64_t>(metadata.groups.size(), retained_rows / smallest_group + 2), largest_pages);
+    if (may_split) {
+      // Adjacent ranges can lease separate copies of a shared boundary page.
+      total.Add(contexts, largest_pages);
+      total.Add(contexts, sizeof(RangeBoundary));
+    } else {
+      total.Add(std::min<uint64_t>(metadata.groups.size(), retained_rows / smallest_group + 2), largest_pages);
+    }
     if (total.bytes() == cap || variable.bytes() == cap) return {};
     return SinkProducerBound{total.bytes(), rows, variable.bytes()};
   }
@@ -511,7 +531,7 @@ class Plan final : public ScanPlan {
     WorkingBound total(cap);
     total.Add(parquet_scan::ReductionWorkingBytes(*this, selected, eager.size(),
                                                 projection.outputs.size(), contexts, cap));
-    total.Add(contexts, sizeof(Context));
+    total.Add(contexts, sizeof(Context) + sizeof(RangeBoundary));
     total.Add(selected.size(), 3 * sizeof(std::size_t));
     total.Add(projection.outputs.size(), 3 * sizeof(std::size_t));
     return total.bytes();
@@ -708,6 +728,7 @@ class Plan final : public ScanPlan {
     return std::make_unique<State>(*this, std::move(budget), projection, contexts, keys);
   }
   std::shared_ptr<File> file;
+  uint32_t range_rows = kRangeRows;
   std::shared_ptr<const BoundMetadata> bound;
   const FileMetadata& metadata;
   std::shared_ptr<PageReuse> reuse;
@@ -831,10 +852,13 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
   };
   search_page_bounds_ = std::ranges::any_of(predicates_, [&](const auto& e) { return uses_bounds(uses_bounds, *e); });
   if ((plan.positions && plan.positions->empty()) || ContradictoryRanges(projection))
-    next_group_ = plan.metadata.groups.size();
+    next_ticket_ = plan.metadata.groups.size();
+  else if (contexts > 1 && !selected_.empty() && !nested_selected_ && !plan.positions &&
+           !plan.coverage && !plan.reuse && budget_->state()->limit / contexts >= (8U << 20))
+    PlanRanges(contexts, keys);
   if (auto* op = ProfileScope::Current()) {
     ProfileSlot::Add(op->op.row_groups_total, plan.metadata.groups.size());
-    ProfileSlot::Add(op->op.row_groups_pruned, next_group_.load());
+    ProfileSlot::Add(op->op.row_groups_pruned, next_ticket_.load());
   }
   contexts_.reserve(contexts);
   const auto* vectored = dynamic_cast<const VectoredFile*>(plan.file.get());
@@ -844,6 +868,63 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     context.vectored = vectored;
     context.layout = &plan.metadata;
   }
+}
+
+bool MatchesKeys(const FileLayout& layout, const RowGroup& group, std::span<const size_t> selected,
+                 std::span<const ScanKeyFilter> keys) {
+  for (const auto& binding : keys) {
+    const auto c = selected[binding.column];
+    const auto& stats = group.columns[c];
+    const auto bounds = IntegerBounds(stats, layout.encodings[c]);
+    if (stats.null_count == group.rows ||
+        (bounds && !binding.filter->MayMatchRange(bounds->first, bounds->second))) return false;
+  }
+  return true;
+}
+
+void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys) {
+  const auto& groups = plan_.metadata.groups;
+  if (groups.size() > contexts / 2 && predicates_.empty() && keys.empty()) return;
+  auto survives = [&](const RowGroup& group) {
+    const auto& layout = plan_.Layout(group);
+    return group.rows && MayMatch(layout, group, selected_, predicates_) &&
+           MatchesKeys(layout, group, selected_, keys);
+  };
+  // Split only when every survivor can get at least two readers. Keep the
+  // original tickets for pruned groups so they still advance source order.
+  size_t survivors = 0;
+  for (const auto& group : groups)
+    if (survives(group) && ++survivors > contexts / 2) return;
+  if (!survivors) return;
+  for (size_t g = 0; g < groups.size(); ++g) {
+    const auto& group = groups[g];
+    if (group.rows <= plan_.range_rows || !survives(group)) continue;
+    // Without an offset index every reader must walk earlier headers. Bound
+    // repeated header reads even for a single very large row group.
+    auto readers = contexts / survivors;
+    if (group.indexes.empty()) readers = std::min<size_t>(readers, 8);
+    const auto count = std::min<uint64_t>(1 + (group.rows - 1) / plan_.range_rows, readers);
+    if (boundaries_.empty()) boundaries_.reserve(contexts - survivors);
+    const auto step = group.rows / count, extra = group.rows % count;
+    for (uint64_t i = 1; i < count; ++i)
+      boundaries_.push_back({g + boundaries_.size() + 1, static_cast<int64_t>(step * i + std::min(extra, i))});
+  }
+}
+
+bool State::ClaimRange(Context& context) {
+  const auto ticket = next_ticket_.fetch_add(1, std::memory_order_relaxed);
+  if (ticket >= plan_.metadata.groups.size() + boundaries_.size()) return false;
+  context.group = ticket;
+  context.begin = context.end = 0;
+  if (!boundaries_.empty()) {
+    const auto next = std::ranges::upper_bound(boundaries_, ticket, {}, &RangeBoundary::ticket);
+    context.group -= next - boundaries_.begin();
+    if (next != boundaries_.begin() && (next - 1)->ticket == ticket) context.begin = (next - 1)->row;
+    if (next != boundaries_.end() && next->ticket == ticket + 1) context.end = next->row;
+  }
+  context.split = context.begin || context.end;
+  if (!context.end) context.end = plan_.metadata.groups[context.group].rows;
+  return true;
 }
 
 uint64_t State::ReductionWorkingBytes(uint64_t cap) const {
@@ -1033,7 +1114,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
   }
   if (!context.filter_rows) context.filters.clear();
   context.output.clear();
-  if (context.active && context.row == plan_.metadata.groups[context.group].rows) {
+  if (context.active && context.row == context.end) {
     if (late_search_) {
       // No later survivor will advance this partially consumed filter page.
       auto& reader = context.columns[EarlyColumns()].reader;
@@ -1044,12 +1125,13 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     }
     if (auto* op = work.scan_profile) {
       size_t unread = 0;
-      for (const auto& column : context.columns) unread += column.input.indexed_pages_left();
+      for (const auto& column : context.columns) unread += column.input.indexed_pages_left(context.begin);
       if (unread) {
         ProfileSlot::Add(op->op.pages_total, unread);
         ProfileSlot::Add(op->op.pages_pruned, unread);
       }
-      op->owner.Span("ParquetScan.RowGroup", op->op.id, context.profile_start, op->owner.Now(), 0, context.row, 0);
+      op->owner.Span(context.split ? "ParquetScan.RowRange" : "ParquetScan.RowGroup", op->op.id,
+                     context.profile_start, op->owner.Now(), 0, context.row - context.begin, 0);
     }
     context.columns.clear();
     context.selection.reset();
@@ -1057,9 +1139,8 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
   }
   if (!context.active) {
     do {
-      context.group = next_group_.fetch_add(1);
-      if (context.group >= plan_.metadata.groups.size()) return {ScanStatus::Finished, {}, 0};
-    } while (plan_.metadata.groups[context.group].rows == 0);
+      if (!ClaimRange(context)) return {ScanStatus::Finished, {}, 0};
+    } while (!context.end);
     const auto& group = plan_.metadata.groups[context.group];
     const auto& layout = plan_.Layout(group);
     if (auto* op = ProfileScope::Current()) context.profile_start = op->owner.Now();
@@ -1086,19 +1167,13 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
       if (auto* op = ProfileScope::Current()) ProfileSlot::Add(op->op.row_groups_pruned, 1);
       return {ScanStatus::Skipped, {}, static_cast<uint64_t>(group.rows), group.ordinal};
     }
-    for (const auto& binding : work.runtime_filters) {
-      const auto c = selected_[binding.column];
-      const auto& stats = group.columns[c];
-      const auto bounds = IntegerBounds(stats, layout.encodings[c]);
-      if (stats.null_count == group.rows ||
-          (bounds && !binding.filter->MayMatchRange(bounds->first, bounds->second))) {
-        if (auto* op = ProfileScope::Current()) {
-          ProfileSlot::Add(op->op.row_groups_pruned, 1);
-          ProfileSlot::Add(op->op.runtime_filter_rows_in, group.rows);
-          ProfileSlot::Add(op->op.runtime_filter_rows_pruned, group.rows);
-        }
-        return {ScanStatus::Skipped, {}, static_cast<uint64_t>(group.rows), group.ordinal};
+    if (!MatchesKeys(layout, group, selected_, work.runtime_filters)) {
+      if (auto* op = ProfileScope::Current()) {
+        ProfileSlot::Add(op->op.row_groups_pruned, 1);
+        ProfileSlot::Add(op->op.runtime_filter_rows_in, group.rows);
+        ProfileSlot::Add(op->op.runtime_filter_rows_pruned, group.rows);
       }
+      return {ScanStatus::Skipped, {}, static_cast<uint64_t>(group.rows), group.ordinal};
     }
     // Each active context holds at most one partition descriptor. Pruned groups
     // and metadata-only projections need no page reads.
@@ -1111,7 +1186,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     context.observe_keys = plan_.coverage != nullptr;
     context.checked_payload_index = nested_selected_ || group.indexes.empty() || context.dense_positions;
     context.slice = 0;
-    context.row = context.search_row = context.payload_row = 0;
+    context.row = context.search_row = context.payload_row = context.begin;
 #if defined(__APPLE__)
     context.group_bytes = 0;
     context.initial_prepare = true;
@@ -1147,6 +1222,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
           ColumnReader(budget_, context.decoder, layout.schema.fields[c].type,
               layout.schema.fields[c].nullable,
               group.rows, column.codec, layout.encodings[c], cache, cache && plan_.save_pages)});
+      if (context.begin) context.columns.back().reader.StartAt(context.begin);
       const auto slot = context.columns.size() - 1;
       if (work.filter_plan && slot < column_terms_.size() && !column_terms_[slot].empty()) {
         const bool projected = std::ranges::find(output_columns_, slot) != output_columns_.end();
@@ -1154,24 +1230,34 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
       }
     }
     context.active = true;
-    if (plan_.positions && !context.dense_positions && !nested_selected_ && !group.indexes.empty() &&
-        std::ranges::any_of(selected_, [&](size_t c) {
+    const bool use_bounds = !nested_selected_ && !group.indexes.empty() &&
+        (search_page_bounds_ || !work.runtime_filters.empty()) && !replay_ && !context.observe_keys &&
+        std::ranges::any_of(std::span(selected_).first(eager_columns_), [&](size_t c) {
+          const auto& indexes = group.indexes[c];
+          return indexes.bounds.valid(layout.footer_start) && indexes.offsets.valid(layout.footer_start);
+        });
+    const bool seek = (context.split || (plan_.positions && !context.dense_positions && !nested_selected_)) &&
+        !group.indexes.empty() && std::ranges::any_of(selected_, [&](size_t c) {
           return group.indexes[c].offsets.valid(layout.footer_start);
-        })) {
+        });
+    if (use_bounds || seek) {
       context.interval = 0;
-      context.checked_payload_index = true;
-      query.StartIO(index, [this, &context, &layout, &group] {
+      context.checked_payload_index = seek;
+      const auto keys = work.runtime_filters;
+      query.StartIO(index, [this, &context, &layout, &group, keys, use_bounds, seek] {
         context.OpenForRead();
         auto& selection = context.selection.emplace(&resource_);
-        bool indexed = false;
         try {
-          selection.ranges.emplace_back(0, group.rows);
-          selection.locations.resize(selected_.size());
-          for (size_t i = 0; i < selected_.size(); ++i) {
-            const auto c = selected_[i];
-            if (ReadLocations(*context.file, group.columns[c], group.indexes[c],
-                              layout.footer_start, group.rows, selection.locations[i])) {
-              indexed = true;
+          if (use_bounds)
+            SelectPages(*context.file, layout, group, selected_, eager_columns_, predicates_, keys, selection,
+                        context.begin, context.end);
+          if (seek && selection.locations.empty()) {
+            selection.ranges.emplace_back(context.begin, context.end);
+            selection.locations.resize(selected_.size());
+            for (size_t i = 0; i < selected_.size(); ++i) {
+              const auto c = selected_[i];
+              ReadLocations(*context.file, group.columns[c], group.indexes[c],
+                            layout.footer_start, group.rows, selection.locations[i]);
             }
           }
         } catch (const EngineError& e) {
@@ -1179,44 +1265,24 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
           context.selection.reset();
           return;
         }
-        if (!indexed) {
+        if (selection.locations.empty()) {
           context.selection.reset();
           return;
         }
         for (size_t i = 0; i < selected_.size(); ++i) {
-          if (!selection.locations[i].empty())
-            context.columns[i].input.UseLocations(selection.locations[i]);
+          auto& cursor = context.columns[i];
+          const auto& pages = selection.locations[i];
+          if (pages.empty()) continue;
+          if (context.split)
+            cursor.reader.StartAt(context.begin, cursor.input.UseRange(pages, context.begin, context.end));
+          else cursor.input.UseLocations(pages);
         }
-      });
-      return {ScanStatus::Waiting, {}, 0};
-    }
-    if (!nested_selected_ && !group.indexes.empty() && (search_page_bounds_ || !work.runtime_filters.empty()) && !replay_ && !context.observe_keys &&
-        std::ranges::any_of(std::span(selected_).first(eager_columns_), [&](size_t c) {
-          const auto& indexes = group.indexes[c];
-          return indexes.bounds.valid(layout.footer_start) && indexes.offsets.valid(layout.footer_start);
-        })) {
-      context.interval = 0;
-      const auto keys = work.runtime_filters;
-      query.StartIO(index, [this, &context, &layout, &group, keys] {
-        context.OpenForRead();
-        auto& selection = context.selection.emplace(&resource_);
-        try {
-          SelectPages(*context.file, layout, group, selected_, eager_columns_, predicates_, keys, selection);
-        } catch (const EngineError& e) {
-          if (e.code() != ErrorCode::ResourceLimit) throw;
-          context.selection.reset();
-          return;
-        }
-        if (selection.locations.empty()) context.selection.reset();
-        else
-          for (size_t i = 0; i < selected_.size(); ++i)
-            context.columns[i].input.UseLocations(selection.locations[i]);
       });
       return {ScanStatus::Waiting, {}, 0};
     }
 #if defined(__APPLE__)
     context.group_bytes = 0;
-    if (!work.filter_plan && !plan_.positions) PlanReadGroup(context);
+    if (!work.filter_plan && !plan_.positions && !context.split) PlanReadGroup(context);
     if (context.group_bytes && prefer_range_.load(std::memory_order_relaxed)) {
       StartRead(query, index);
       return {ScanStatus::Waiting, {}, 0};
@@ -1276,8 +1342,8 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
       ++context.interval;
     if (context.interval == ranges.size()) {
       const auto begin = context.row;
-      context.row = group.rows;
-      return {ScanStatus::Skipped, {}, static_cast<uint64_t>(group.rows - begin), group.ordinal + begin};
+      context.row = context.end;
+      return {ScanStatus::Skipped, {}, static_cast<uint64_t>(context.end - begin), group.ordinal + begin};
     }
     const auto [start, end] = ranges[context.interval];
     if (context.row < start) {
@@ -1342,7 +1408,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     auto eager = deferred ? filters : cursors;
     auto status = Prepare(query, context, index, eager, work);
     if (status != ScanStatus::Ready) return {status, {}, 0};
-    const auto count = page_rows(eager, std::min<uint64_t>(max_rows, group.rows - context.row));
+    const auto count = page_rows(eager, std::min<uint64_t>(max_rows, context.end - context.row));
     context.filters.reserve(eager_columns_);
     std::optional<SelectedPrefix> prefix;
     context.encoded_filter = late_search_ || (deferred &&
@@ -1367,8 +1433,9 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     }
     if (!deferred) {
       context.row += count;
+      // Only whole groups certify disjoint interiors for grouped sums.
       return {ScanStatus::Ready, context.filters, count, group.ordinal + context.row - count, {},
-              context.row == count, context.row == group.rows};
+              !context.split && context.row == count, !context.split && context.row == group.rows};
     }
     if (work.fused_reduction && !context.encoded_filter)
       first_match = FirstRangeMatch(work, context.filters, count);
@@ -1739,6 +1806,12 @@ ScanStatus State::Prepare(QueryState& query, Context& context, std::size_t index
         if (query.ShouldYield()) return ScanStatus::Yield;
         work.decode_bytes = ScanWork::decode_quantum_bytes;
       }
+      // Each column can start in a different page. Skip complete pages by
+      // offset or header, then advance the decoder inside the boundary page.
+      if (context.begin && column.reader.PageRowsLeft() && !column.reader.SkipPrefix(context.levels, context.indices)) {
+        ready = false;
+        if (query.ShouldYield()) return ScanStatus::Yield;
+      }
     }
     if (ready) break;
   }
@@ -1838,8 +1911,11 @@ std::shared_ptr<File> OpenFile(const std::string& path) {
   return std::make_shared<LocalFile>(path);
 }
 std::shared_ptr<ScanPlan> MakeScan(std::shared_ptr<File> file, std::shared_ptr<MemoryLedger> ledger,
-    std::optional<std::vector<std::string>> columns) {
-  return std::make_shared<Plan>(std::move(file), std::move(ledger), columns);
+    std::optional<std::vector<std::string>> columns, uint32_t range_rows) {
+  auto plan = std::make_shared<Plan>(std::move(file), std::move(ledger), columns);
+  if (!range_rows) throw EngineError(ErrorCode::Invalid, "Parquet range size must be positive");
+  plan->range_rows = range_rows;
+  return plan;
 }
 }  // namespace quixote::detail::parquet_scan
 

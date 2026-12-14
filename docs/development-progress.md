@@ -122,6 +122,42 @@ measured with the same script. No query is more than 2% slower at 64 or 32
 cores. These are not the published benchmark numbers: they come from a
 diagnostic script, not `benchmarks/tpch/suite.py`.
 
+### Parquet scans with few surviving row groups
+
+ClickBench Q39 prunes 396 of 400 row groups on the 100-file, 100M-row
+dataset. Only four workers could decode the remaining groups. When at least
+two contexts are available per surviving group, flat scans can now divide
+large groups into contiguous row ranges. Each reader seeks by offset index
+or walks the page headers. Source row ordinals preserve output order across
+range boundaries. Nested scans, position fetches, covering key checks and
+scans that share selected rows or decoded pages keep whole groups.
+
+Warm SQL medians against `c9653b65` on Linux (Threadripper PRO 5995WX,
+four I/O threads). Two series of seven alternating pairs started in opposite
+orders. Times include planning, collection and Arrow conversion. The Q36–42
+rows use the median of each run's total.
+
+| ClickBench | Physical cores | Before | After |
+| --- | ---: | ---: | ---: |
+| Q39 | 8 | 238.2 ms | 136.8 ms |
+| Q39 | 16 | 176.7 ms | 108.3 ms |
+| Q39 | 64 | 186.7 ms | 84.5 ms |
+| Q36–42 | 8 | 424.0 ms | 291.4 ms |
+| Q36–42 | 64 | 405.7 ms | 245.1 ms |
+
+A separate Q39 trace at 64 cores showed 16 ranges across four groups.
+Readers can repeat header reads and decode the same dictionary or boundary
+page. On these unindexed files Q39 read 49.3 MB, up from 33.1 MB. Median
+user CPU rose from 565 to 787 ms. Median peak working memory rose from 185
+to 278 MiB at eight cores and from 176 to 282 MiB at 16 cores.
+
+At 64 cores Q20–29 retained all 400 groups. Seven pairs put their combined
+median at 1,746 ms, down from 1,758 ms. TPC-H SF100 Q01/Q06/Q09 together
+rose from 2,053 to 2,088 ms. In a separate 14-pair comparison the Q06 median
+rose from 210 to 216 ms. Both builds scanned 9,148 whole groups and issued
+45,740 reads for Q06. These diagnostic runs leave a possible regression on
+many-group scans. Apple Silicon remains unmeasured.
+
 ### Q13's count merge
 
 Q13 counts orders per customer. Each context counts into its own array over

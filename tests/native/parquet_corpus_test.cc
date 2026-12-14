@@ -7,6 +7,7 @@
 #include "parquet/file_metadata.h"
 #include "parquet/page.h"
 #include "parquet/column.h"
+#include <atomic>
 #include <random>
 #include <thread>
 #include "utf8.h"
@@ -48,7 +49,7 @@ class CancelAfterReadFile final : public quixote::detail::parquet_scan::File {
     if (armed && ++reads == 1) session_.Cancel();
   }
   bool armed = false;
-  mutable int reads = 0;
+  mutable std::atomic<int> reads{0};
  private:
   std::shared_ptr<quixote::detail::parquet_scan::File> file_;
   quixote::Session& session_;
@@ -227,6 +228,104 @@ void SparseBuildPrunesInteriorPages() {
   auto profile = result.profile();
   const auto scan = std::ranges::find(profile->operators, "ParquetScan", &OperatorProfile::name);
   CHECK(scan != profile->operators.end() && scan->pages_total == 8 && scan->pages_pruned == 6);
+}
+
+void ParallelRowRanges(const std::filesystem::path& root) {
+  auto runtime = MakeTestRuntime({4, 2, 128 << 20});
+  Session session(runtime, 64 << 20);
+  auto scan = [&](const std::filesystem::path& path) {
+    // Small ranges deliberately cut through the three-row pages.
+    auto plan = MakeScan(OpenFile(path.string()), RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, 2);
+    return QueryAccess::Make(session, std::make_shared<Input>(plan));
+  };
+  const auto dir = MakeTestDirectory("quixote-row-ranges");
+  struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{dir};
+  const auto path = dir / "ranges.parquet";
+  Schema schema{{{"id", Type::Int64}, {"flag", Type::Boolean}}, {}};
+  const std::vector<Cell> ids{0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+  const std::vector<Cell> flags{0, 1, {}, 1, 1, 0, {}, 1, 0, 1};
+  const auto numbers = FixtureBatch(schema, {ids, flags});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  const StringValue words[]{"x", "hit", {}, "hit", "hit", "", "hit", "hit", "x", "hit"};
+  const StringValue bytes[]{"a", "b", "c", "d", {}, "f", "g", "h", "i", "j"};
+  schema.fields.push_back({"word", Type::Utf8});
+  schema.fields.push_back({"payload", Type::Binary()});
+  std::array columns{Columns(numbers)[0], Columns(numbers)[1],
+      MakeStrings(budget, ids.size(), 4, [&](size_t i) { return words[i]; }),
+      MakeStrings(budget, ids.size(), 4, [&](size_t i) { return bytes[i]; })};
+  auto input = session.FromTable(Table::FromBatches(schema, {MakeBatch(budget, schema, ids.size(), columns)}));
+  WriteParquet(input, path.string(), {.row_group_rows=10, .page_rows=3});
+  auto query = scan(path);
+  auto result = query.Collect({.profile=true});
+  CHECK(Values(result) == ids && Values(result, 1) == flags);
+  const auto profile = result.profile();
+  size_t ranges = 0, rows = 0;
+  for (const auto& span : profile->spans) if (span.name == "ParquetScan.RowRange") {
+    ++ranges;
+    rows += span.rows;
+  }
+  CHECK(ranges > 1 && rows == ids.size());
+  auto filtered = query.Filter(Col("id").Greater(Lit(int64_t{2})).And(Col("word").Contains("hit")))
+      .Select({Col("id"), Col("payload")});
+  auto selected = filtered.Collect({.profile=true});
+  CHECK(Values(selected) == (std::vector<Cell>{3, 4, 6, 7, 9}));
+  std::vector<StringValue> payload;
+  for (const auto& batch : selected.batches())
+    for (size_t i = 0; i < batch.num_rows(); ++i) payload.push_back(StringAt(Columns(batch)[1], i));
+  CHECK(payload == (std::vector<StringValue>{"d", {}, "g", "h", "j"}));
+  auto pruned = query.Filter(Col("id").Greater(Lit(int64_t{5}))).Select({Col("id")}).Collect({.profile=true});
+  CHECK(Values(pruned) == (std::vector<Cell>{6, 7, 8, 9}));
+  const auto stats = pruned.profile();
+  const auto op = std::ranges::find(stats->operators, "ParquetScan", &OperatorProfile::name);
+  CHECK(op != stats->operators.end() && op->row_groups_total == 1 && op->pages_pruned == 2);
+  CHECK(Values(filtered.Limit(3, 1).Collect()) == (std::vector<Cell>{4, 6, 7}));
+  auto build = session.FromTable(Table::FromBatches(numbers.schema(), {FixtureBatch(numbers.schema(),
+      {{1, 9}, {1, 1}})}));
+  CHECK(Values(query.Join(build, {"id"}, {"id"}, JoinType::LeftSemi).Collect()) == (std::vector<Cell>{1, 9}));
+
+  // The limit crosses from one split group to the next.
+  const auto few_path = dir / "few.parquet";
+  WriteParquet(input, few_path.string(), {.row_group_rows=5, .page_rows=2});
+  auto few = scan(few_path).Filter(Col("id").GreaterEqual(Lit(int64_t{3})))
+      .Filter(Col("id").Less(Lit(int64_t{9})));
+  auto middle_groups = few.Collect({.profile=true});
+  CHECK(Values(middle_groups) == (std::vector<Cell>{3, 4, 5, 6, 7, 8}));
+  const auto few_stats = middle_groups.profile();
+  CHECK(std::ranges::count(few_stats->spans, "ParquetScan.RowRange", &TraceSpan::name) == 4);
+  CHECK(Values(few.Limit(3, 1).Collect()) == (std::vector<Cell>{4, 5, 6}));
+  std::filesystem::resize_file(few_path, 4);
+  bool truncated = false;
+  try { few.Collect(); }
+  catch (const EngineError& e) { truncated = e.code() == ErrorCode::IO; }
+  CHECK(truncated && runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+
+  // The middle group survives, with no offset index. Cross a range
+  // boundary after switching from dictionary IDs to PLAIN values.
+  for (const auto name : {"arrow-v1-plain-fallback.parquet", "arrow-v2-zstd.parquet"}) {
+    auto middle = scan(root / name).Filter(Col("x").GreaterEqual(Lit(int64_t{3070})))
+        .Filter(Col("x").Less(Lit(int64_t{3076}))).Collect({.profile=true});
+    CHECK(Values(middle) == (std::vector<Cell>{3070, 3071, 3072, 3073, 3074, 3075}));
+    CHECK(Values(middle, 1) == (std::vector<Cell>{-4, -3, -2, {}, 0, 1}));
+    const auto trace = middle.profile();
+    CHECK(std::ranges::count(trace->spans, "ParquetScan.RowRange", &TraceSpan::name) > 1);
+    const auto reader = std::ranges::find(trace->operators, "ParquetScan", &OperatorProfile::name);
+    CHECK(reader != trace->operators.end() && reader->row_groups_pruned == 2);
+  }
+  auto delta = scan(root / "duckdb-v2-delta.parquet");
+  CHECK(Values(delta.Limit(4, 48).Collect()) == (std::vector<Cell>{48, 49, 50, 51}));
+  auto file = std::make_shared<CancelAfterReadFile>(path.string(), session, false);
+  auto plan = MakeScan(file, RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, 2);
+  auto interrupted = QueryAccess::Make(session, std::make_shared<Input>(plan));
+  file->armed = true;
+  bool cancelled = false;
+  try { interrupted.Collect(); }
+  catch (const EngineError& e) { cancelled = e.code() == ErrorCode::Cancelled; }
+  CHECK(cancelled && file->reads > 0);
+  bool limited = false;
+  try { query.Collect({.memory_limit=1024}); }
+  catch (const EngineError& e) { limited = e.code() == ErrorCode::ResourceLimit; }
+  CHECK(limited && runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  CHECK(Values(query.Collect()) == ids);
 }
 
 void IndexedPageReads() {
@@ -990,6 +1089,7 @@ int main(int argc, char** argv) {
   FusedDecimalProfile();
   SparseIntegerJoinPayloads();
   SparseBuildPrunesInteriorPages();
+  ParallelRowRanges(root);
   IndexedPageReads();
   FilteredReadPairs();
   RepeatedLeafAcrossPages();

@@ -66,6 +66,18 @@ class ColumnReader {
       Codec, ValueEncoding, DecodedPages* pages = nullptr, bool save_pages = false);
   // False means codec suspension when decoding(), otherwise a pending input read.
   bool Prepare(PageInput&, std::size_t& decode_bytes, uint64_t skip_rows = 0);
+  void StartAt(int64_t row, int64_t page_start = 0) {
+    rows_left_ -= page_start;
+    prefix_ = row - page_start;
+  }
+  bool SkipPrefix(std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices) {
+    if (prefix_) {
+      const auto count = std::min<int64_t>(prefix_, BatchSize());
+      Skip(count, levels, indices);
+      prefix_ -= count;
+    }
+    return !prefix_ && page_left_;
+  }
   void SetPageLevels(PageLevels& levels) { page_levels_ = &levels; }
   bool decoding() const;
   bool owns_zstd_decoder() const;
@@ -150,7 +162,7 @@ class ColumnReader {
   uint32_t legacy_offset_ = 0;
   const uint8_t* plain_ = nullptr;
   int32_t plain_bytes_ = 0, page_left_ = 0;
-  int64_t rows_left_;
+  int64_t rows_left_, prefix_ = 0;
   bool skipped_page_ = false;
   bool nullable_, seen_data_ = false, seen_dictionary_ = false, borrowed_ = false, delta_active_ = false;
 };

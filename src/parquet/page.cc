@@ -87,12 +87,21 @@ void PageInput::AdvanceRead(std::size_t bytes) {
   if (prefix_bytes_ == read_bytes_) CompleteRead();
 }
 
+int64_t PageInput::UseRange(std::span<const PageLocation> pages, int64_t begin, int64_t end) {
+  const auto first = std::ranges::upper_bound(pages, begin, {}, &PageLocation::first_row) - 1;
+  const auto last = std::ranges::lower_bound(pages, end, {}, &PageLocation::first_row);
+  locations_ = {first, last};
+  first_data_ = pages.front().offset;
+  return first->first_row;
+}
+
 bool PageInput::Prepare(uint64_t skip_rows) {
   if (locations_.empty()) return PreparePage(skip_rows);
   const auto& loc = locations_.front();
+  if (first_data_ && offset_ == first_data_) offset_ = loc.offset;
   const bool data = offset_ == loc.offset;
   // Bound every read (including lookahead) to the current indexed page.
-  remaining_ = data ? loc.size : loc.offset - offset_;
+  remaining_ = data ? loc.size : (first_data_ ? first_data_ : loc.offset) - offset_;
   if (remaining_ <= 0) Invalid("Parquet page index disagrees with data offset");
   if (data && skip_rows >= uint64_t(loc.rows)) {
     page_ = {};

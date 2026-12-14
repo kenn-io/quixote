@@ -49,8 +49,13 @@ class PageInput {
   PageInput(std::shared_ptr<QueryBudget> budget, int64_t offset, Buffer column)
       : PageInput(std::move(budget), offset, column.size()) { window_ = std::move(column); }
 #endif
-  size_t indexed_pages_left() const { return locations_.size(); }
+  size_t indexed_pages_left(int64_t begin = 0) const {
+    return locations_.size() - (!locations_.empty() && locations_.front().first_row < begin);
+  }
   void UseLocations(std::span<const PageLocation> pages) { locations_ = pages; }
+  // Return the first row of the data page containing begin. A dictionary
+  // before the data pages is still read at the original chunk offset.
+  int64_t UseRange(std::span<const PageLocation> pages, int64_t begin, int64_t end);
   void UseRemainingLocations(std::span<const PageLocation> pages, int64_t row) {
     auto next = std::ranges::lower_bound(pages, offset_, {}, &PageLocation::offset);
     // A gap before the first indexed page is the dictionary. A disagreement
@@ -80,6 +85,7 @@ class PageInput {
   void Request(std::size_t bytes);
   std::shared_ptr<QueryBudget> budget_;
   int64_t offset_, remaining_;
+  int64_t first_data_ = 0;
   std::span<const PageLocation> locations_;
   Buffer window_;
   size_t backing_bytes_ = 0;

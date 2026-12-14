@@ -260,11 +260,11 @@ bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t
     page_ = {};
     plain_ = nullptr;
     borrowed_ = false;
-    if (!input.Prepare(skip_rows)) return false;
+    if (!input.Prepare(skip_rows + prefix_)) return false;
     page_offset_ = input.page_offset();
     auto page = input.Take();
     skipped_page_ = page.skipped;
-    if (auto* op = ProfileScope::Current(); op &&
+    if (auto* op = ProfileScope::Current(); op && !prefix_ &&
         (page.skipped || page.type == format::PageType::DATA_PAGE || page.type == format::PageType::DATA_PAGE_V2)) {
       ProfileSlot::Add(op->op.pages_total, 1);
       if (page.skipped) ProfileSlot::Add(op->op.pages_pruned, 1);

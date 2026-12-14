@@ -567,7 +567,7 @@ bool ReadBounds(const File& file, const ColumnRange& chunk, IndexBlock bounds, i
 void SelectPages(const File& file, const FileLayout& layout, const RowGroup& group,
                  std::span<const size_t> selected, size_t eager,
                  std::span<const std::shared_ptr<const BoundExpr>> predicates,
-                 std::span<const ScanKeyFilter> keys, PageSelection& out) {
+                 std::span<const ScanKeyFilter> keys, PageSelection& out, int64_t begin, int64_t limit) {
   auto* resource = out.ranges.get_allocator().resource();
   std::pmr::vector<FilterIndex> filters(resource);
   filters.reserve(eager);
@@ -590,13 +590,13 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
   // filter column. A null count is exact on a subinterval only for all/none.
   const auto stats_at = [&](size_t slot) -> const PageStats& { return filters[slot].segment; };
   uint64_t runtime_pruned = 0;
-  for (int64_t start = 0; start < group.rows;) {
-    int64_t end = group.rows;
+  for (int64_t start = begin; start < limit;) {
+    int64_t end = limit;
     for (size_t i = 0; i < eager; ++i) {
       auto& f = filters[i];
       if (f.stats.empty()) continue;
       const auto& pages = out.locations[i];
-      if (f.page + 1 < pages.size() && pages[f.page + 1].first_row == start) ++f.page;
+      while (f.page + 1 < pages.size() && pages[f.page + 1].first_row <= start) ++f.page;
       const auto& page = pages[f.page];
       end = std::min(end, page.first_row + page.rows);
     }

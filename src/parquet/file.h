@@ -15,6 +15,7 @@ class File {
   virtual void Read(int64_t offset, std::span<std::byte>) const = 0;
 };
 std::shared_ptr<File> OpenFile(const std::string& path);
+inline constexpr uint32_t kRangeRows = 65536;
 std::shared_ptr<ScanPlan> MakeScan(std::shared_ptr<File>, std::shared_ptr<MemoryLedger>,
-    std::optional<std::vector<std::string>> columns = std::nullopt);
+    std::optional<std::vector<std::string>> columns = std::nullopt, uint32_t range_rows = kRangeRows);
 }  // namespace quixote::detail::parquet_scan
