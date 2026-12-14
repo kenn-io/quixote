@@ -53,6 +53,7 @@ class ArrowFilter {
   // Exclude raw strings from the struct passed to ordinary Arrow import.
   void Project(ArrowSchema& schema, ArrowArray& array);
   bool empty() const { return strings_.empty(); }
+  size_t width() const { return strings_.size(); }
   uint64_t bytes() const { return bytes_; }
   void Slice(std::vector<Column>& out, std::span<const Column> imported, uint64_t begin) const;
   const ArrowStrings* At(size_t position) const {

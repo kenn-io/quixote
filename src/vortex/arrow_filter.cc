@@ -207,19 +207,25 @@ size_t ArrowMatches::Refine(uint64_t begin, std::span<uint32_t> rows, bool all) 
       const auto search = predicate_.search;
       const bool negate = predicate_.negate;
       if (literals.rest.empty() || literals.rest == "%") {
-        // Vortex expands dictionary codes into views that often reference
-        // the same bytes. Reuse a search only for the exact address and length
-        // in this slice. A collision simply replaces the previous result.
-        struct Hit { const char* data; int32_t size; bool found; };
+        // Expanded dictionary entries repeat the same buffer, offset and
+        // length. Only a miss needs to validate and resolve that reference.
+        struct Hit { uint64_t reference; int32_t size; bool found; };
         std::array<Hit, 512> recent{};
         return refine([&](int64_t row) {
           if (values.IsNull(row)) return false;
-          const auto view = values.View(row);
-          const auto* data = reinterpret_cast<const char*>(view.data.data);
-          auto& hit = recent[(reinterpret_cast<uintptr_t>(data) >> 5) % recent.size()];
-          if (hit.data != data || hit.size != view.size_bytes) {
-            const std::string_view text(data, view.size_bytes);
-            hit = {data, int32_t(view.size_bytes), search(text, literals.first) != text.npos};
+          const auto* entry = values.ViewEntry(row);
+          const auto size = Load<int32_t>(entry, 0);
+          if (size <= 12) {
+            const auto view = values.View(row);
+            const std::string_view text(reinterpret_cast<const char*>(view.data.data), view.size_bytes);
+            return (text.size() >= literals.first.size() && search(text, literals.first) != text.npos) != negate;
+          }
+          const auto reference = Load<uint64_t>(entry, 1);
+          auto& hit = recent[(Load<uint32_t>(entry, 3) >> 5) % recent.size()];
+          if (hit.reference != reference || hit.size != size) {
+            const auto view = values.View(row);
+            const std::string_view text(reinterpret_cast<const char*>(view.data.data), size);
+            hit = {reference, size, search(text, literals.first) != text.npos};
           }
           return hit.found != negate;
         });

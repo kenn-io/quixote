@@ -179,15 +179,14 @@ class State final : public ScanState {
     filter_strings_ = !length_columns_.empty() || (filtering_ && std::ranges::any_of(wanted, [&](size_t i) {
       return files_->schema.fields[i].type == Type::Utf8;
     }));
-    const bool fixed_scalar = projection.scalar_reduction && !filtering_ && runtime_filters.empty() &&
-        !wanted.empty() && !granules_.empty() && !granules_.front().positions &&
-        std::ranges::all_of(wanted, [&](std::size_t i) {
+    const bool fixed_reduction = reduction_ && !filtering_ && runtime_filters.empty() && !wanted.empty() &&
+        !granules_.empty() && !granules_.front().positions && std::ranges::all_of(wanted, [&](std::size_t i) {
           const auto& type = files_->schema.fields[i].type;
           return !type.is_nested() && !type.has_byte_offsets() && type.id() != TypeId::Decimal128;
         });
     // Leave at least one range per context. Allow for validity and keep
     // half the per-context budget for the reduction and its intermediates.
-    if (fixed_scalar && granules_.size() / kGranulesPerScan >= contexts) {
+    if (fixed_reduction && granules_.size() / kGranulesPerScan >= contexts) {
       uint64_t width = 0;
       for (const auto i : wanted) width += ValueBitWidth(files_->schema.fields[i].type) / 8 + 1;
       combine_rows_ = budget_->state()->limit / contexts / 2 / width;
@@ -316,7 +315,7 @@ class State final : public ScanState {
 
   std::optional<std::span<const Column>> BorrowOutput(std::size_t index, uint32_t rows) override {
     auto& c = *contexts_[index];
-    ProjectOutputs(c, rows, false);
+    PrepareOutputs(c, rows, reduction_);
     return std::span<const Column>(c.output);
   }
 
@@ -331,7 +330,7 @@ class State final : public ScanState {
     // borrow the charged slice in that case.
     const bool dense = !all && !compact_decimals_ && selection.size() >= rows - rows / 8;
     if (dense || all) {
-      ProjectOutputs(c, rows, dense || reduction_);
+      PrepareOutputs(c, rows, dense || reduction_);
       return {c.output, all};
     }
     for (const auto position : c.pushed ? pushed_output_positions_ : output_positions_) {
@@ -467,11 +466,17 @@ class State final : public ScanState {
     if (pushdown_ != Pushdown::Adaptive || projection.require_positions || !length_columns_.empty() ||
         granules_.empty() || granules_.front().positions) return;
     auto& plan = deferred_;
-    // Keep partial pushdown ahead of residuals. For a complete predicate
-    // and a runtime bitmap, test the key first and evaluate the predicate
-    // on the survivors. Dense ranges can fall back to ordinary pushdown.
+    // Keep partial pushdown ahead of residuals. Dense ranges can fall
+    // back to ordinary pushdown.
     plan.pushed = !filters_.empty() && !residual_.predicates.empty();
     if (!keys_.empty()) {
+      // If exact pushdown removes all variable-width columns, test the
+      // join keys on the surviving fixed-width rows. A key-first take
+      // would export the strings just to evaluate the same predicate.
+      if (!filters_.empty() && !plan.pushed && std::ranges::all_of(pushed_columns_, [&](size_t i) {
+            const auto& type = files_->schema.fields[i].type;
+            return !type.has_byte_offsets() && !type.is_nested();
+          })) return;
       for (const auto& key : keys_) plan.early.push_back(plan.pushed ? key.pushed_position : key.position);
     } else if (!plan.pushed || !plan.SplitSearch(residual_, pushed_filter_positions_)) {
       return;
@@ -506,26 +511,44 @@ class State final : public ScanState {
     ProfileScope read(work.scan_profile, c.pushed ? "VortexScan.PushedRead" : "VortexScan.Read");
     RangeReader reader(*files_->session, source, deferred_.early_names, range.begin, range.end,
                        c.pushed ? std::optional<std::span<const uint64_t>>(candidates) : std::nullopt);
-    while (auto batch = reader.Next(Available())) {
+    for (;;) {
+      HeldCharge charge;
+      ArrowFilter strings;
+      auto batch = reader.Next(Available(), keys_.empty() ? &strings : nullptr);
+      if (!batch) break;
       if (query.IsTerminal()) return false;
       const auto columns = Columns(*batch);
       const auto n = batch->num_rows();
-      if (columns.size() != deferred_.early.size() || n > expected - seen || n > UINT32_MAX)
+      // SplitSearch probes just the first string. It can stay in Arrow
+      // form until the matching rows need to survive the second read.
+      const auto* text = strings.empty() ? nullptr : strings.At(0);
+      const auto width = strings.empty() ? columns.size() : strings.width();
+      if (width != deferred_.early.size() || n > expected - seen || n > UINT32_MAX)
         throw EngineError(ErrorCode::Internal, "unexpected Vortex probe batch");
-      HeldCharge charge;
-      charge.Charge(budget_->state(), BatchBytes(columns));
-      c.slice.resize(deferred_.width());
-      for (size_t i = 0; i < columns.size(); ++i) c.slice[deferred_.early[i]] = columns[i];
-      const auto selected = keys_.empty()
-          ? SelectRows(*work.scratch, deferred_.search, columns, 0, n, *work.selection, work.filter_profile)
-          : SelectKeys(c, n, work);
+      charge.Charge(budget_->state(), text ? strings.bytes() : BatchBytes(columns));
+      std::span<const uint32_t> selected;
+      if (text) {
+        constexpr size_t position[]{0};
+        strings.Slice(c.slice, columns, 0);
+        selected = strings.Select(budget_, deferred_.search, position, c.slice, 0, n, work, {});
+      } else {
+        c.slice.resize(deferred_.width());
+        for (size_t i = 0; i < columns.size(); ++i) c.slice[deferred_.early[i]] = columns[i];
+        selected = keys_.empty()
+            ? SelectRows(*work.scratch, deferred_.search, columns, 0, n, *work.selection, work.filter_profile)
+            : SelectKeys(c, n, work);
+      }
       if (!selected.empty()) {
         for (auto row : selected) {
           const auto index = seen + row;
           output.positions.push_back(c.pushed ? candidates[index] : range.begin + index);
         }
-        for (auto pos : deferred_.early)
-          output.columns.push_back(GatherColumn(budget_, FieldAt(c, pos), c.slice[pos], selected, true));
+        if (text) {
+          output.columns.push_back(text->Gather(budget_, c.slice[0].offset, selected));
+        } else {
+          for (auto pos : deferred_.early)
+            output.columns.push_back(GatherColumn(budget_, FieldAt(c, pos), c.slice[pos], selected, true));
+        }
         output.ends.push_back(output.positions.size());
       }
       c.slice.clear();
@@ -569,10 +592,9 @@ class State final : public ScanState {
     c.owned[position] = true;
   }
 
-  // Reductions consume the slice while the batch is still charged. Only
-  // raw strings and narrow decimals need a new representation. A projection
-  // can publish its output and must own any column that could escape.
-  void ProjectOutputs(Context& c, uint64_t rows, bool borrow) {
+  // Reductions consume the slice before Next releases its charge. Even
+  // when borrowing, raw string views and narrow decimals need conversion.
+  void PrepareOutputs(Context& c, uint64_t rows, bool borrow) {
     c.output.clear();
     for (const auto position : c.pushed ? pushed_output_positions_ : output_positions_) {
       if (!borrow || (c.strings && c.strings->At(position)) || Narrowable(FieldAt(c, position), c.slice[position]))
@@ -641,7 +663,7 @@ class State final : public ScanState {
         Own(c, position, rows);
       c.filter.push_back(c.slice[position]);
     }
-    if (!filtering_) ProjectOutputs(c, rows, reduction_);
+    if (!filtering_) PrepareOutputs(c, rows, reduction_);
     if (!keys_.empty() || c.pushed || c.deferred || (filtering_ && c.strings && work.filter_plan)) {
       const BoundPlan* plan = c.deferred && keys_.empty() ? &deferred_.remaining :
           c.pushed ? &residual_ : work.filter_plan;

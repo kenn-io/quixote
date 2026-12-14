@@ -203,6 +203,38 @@ void ArrowDictionaryFilters() {
   }
 }
 
+void SearchViewReferences() {
+  const char a[] = "not a match here", b[] = "contains-needle!";
+  const int64_t sizes[]{16, 16};
+  const uint8_t valid = 0b10111111;
+  uint8_t slots[8][16]{};
+  for (int i : {1, 2, 3, 6, 7}) {
+    const int32_t entry[]{16, 0, i == 6 ? -1 : i % 2, 0};
+    std::memcpy(slots[i], entry, 16);
+    std::memcpy(slots[i] + 4, i % 2 ? b : a, 4);
+  }
+  slots[4][0] = 6;
+  slots[5][0] = 5;
+  for (int i : {4, 5}) std::memcpy(slots[i] + 4, "needle", 6);
+  const void* buffers[]{&valid, slots, a, b, sizes};
+  ArrowSchema type{.format = "vu", .release = [](ArrowSchema* s) { s->release = nullptr; }};
+  ArrowArray array{.length = 7, .null_count = 1, .offset = 1, .n_buffers = 5, .buffers = buffers,
+                   .release = [](ArrowArray* a) { a->release = nullptr; }};
+  ArrowStrings column(type, array);
+  auto plan = detail::BindFilter(detail::BindInput(Schema{{{"s", Type::Utf8, true, {}}}, {}}),
+                                 Col("s").Like("%needle%"));
+  auto predicate = *detail::StringPredicate::Bind(*plan.predicates.front());
+  ArrowMatches search(column, predicate, std::pmr::get_default_resource());
+  uint32_t rows[7]{};
+  CHECK(search.Refine(0, rows, true) == 4);
+  CHECK(rows[0] == 0 && rows[1] == 2 && rows[2] == 3 && rows[3] == 6);
+  predicate.negate = true;
+  ArrowMatches exclude(column, predicate, std::pmr::get_default_resource());
+  uint32_t selected[]{0, 2, 3, 4, 5};
+  CHECK(exclude.Refine(1, selected, false) == 2);
+  CHECK(selected[0] == 0 && selected[1] == 3);
+}
+
 void CorruptFileFailsCleanly(Session& s) {
   TempDir dir;
   const auto path = dir.File("corrupt.vortex");
@@ -265,6 +297,7 @@ int main(int argc, char** argv) {
   ColumnSubsetAndZeroColumns(session);
   ImportNormalizesDictionaryAndViews(session);
   ArrowDictionaryFilters();
+  SearchViewReferences();
   CorruptFileFailsCleanly(session);
   ReadsUpstreamFixture(fixtures);
   UnsupportedDtypeNamesColumn(session, fixtures);

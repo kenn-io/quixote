@@ -76,6 +76,48 @@ void ReduceAcrossFiles(const Session& s, const TempDir& dir) {
   });
 }
 
+void ReductionSlices(Session& s, const TempDir& dir) {
+  const auto path = dir.File("reduction-slices.vortex");
+  const auto id = Col("id"), key = Col("key");
+  Write(Ids(s, 12).Select({NullEveryTenth(id, Type::Int64).Alias("id"),
+      IfElse(id.Modulo(Lit(int64_t{2})).Equal(Lit(int64_t{0})), LitUtf8("even"),
+             LitUtf8("a longer odd key")).Alias("key")}), path);
+  // Pull several slices from one Arrow batch. Both columns keep the original
+  // origin while the slice advances, including the nullable integer bitmap.
+  auto plan = vx::MakeVortexScan({path}, std::nullopt, 12);
+  auto query = detail::RuntimeAccess::Start(s, [&](detail::QueryState& state, size_t index) {
+    auto input = detail::BindInput(plan->schema());
+    auto bound = detail::BindGroupBy(input, {key}, {id.CountDistinct(), CountRows()});
+    auto scan = plan->Open(state.budget(), detail::PruneInput(bound), 1, {});
+    detail::ScanWork work;
+    for (uint64_t begin : {0, 5, 10}) {
+      const auto next = scan->Next(state, index, 5, work);
+      CHECK(next.status == detail::ScanStatus::Ready && next.ordinal == begin);
+      CHECK(next.columns.size() == 2 && next.rows == (begin == 10 ? 2 : 5));
+      CHECK(next.columns[0].offset == begin && next.columns[1].offset == begin);
+      CHECK(IsValid(next.columns[0], next.columns[0].offset) == (begin == 5));
+      CHECK(detail::StringAt(next.columns[1], 0) == (begin == 5 ? "a longer odd key" : "even"));
+    }
+    CHECK(scan->Next(state, index, 5, work).status == detail::ScanStatus::Finished);
+    return detail::InvokeResult::Finished;
+  }, 64 << 10);
+  query->Wait();
+
+  // The grouping and distinct tables must own their entries across pulls.
+  const auto scan = Scan(s, {path, path}, 3);
+  ForContexts([&](ExecutionOptions options) {
+    const auto counts = scan.GroupBy({}, {id.CountDistinct().Alias("ids"), key.CountDistinct().Alias("keys")})
+                            .Collect(options);
+    CHECK(Int64s(counts, 0) == (std::vector<Cell>{10}));
+    CHECK(Int64s(counts, 1) == (std::vector<Cell>{2}));
+    const auto groups = scan.GroupBy({key}, {id.CountDistinct().Alias("ids"), CountRows().Alias("n")})
+                            .Sort({{"key"}}).Collect(options);
+    CHECK(Strings(groups, 0) == (std::vector<std::optional<std::string>>{"a longer odd key", "even"}));
+    CHECK(Int64s(groups, 1) == (std::vector<Cell>{6, 4}));
+    CHECK(Int64s(groups, 2) == (std::vector<Cell>{12, 12}));
+  });
+}
+
 void GranuleBoundaries(const Session& s, const TempDir& dir) {
   const auto path = dir.File("granules.vortex");
   Write(Ids(s, 10001), path);
@@ -525,7 +567,7 @@ void StringFilters(const Session& s, const TempDir& dir) {
   const auto path = dir.File("search.vortex");
   const auto id = Col("id"), text = Col("text");
   const auto long_value = LitUtf8(std::string(512, 'x'));
-  Write(Ids(s, 4096).Select({id,
+  Write(Ids(s, 4096).Select({id, id.Cast(Type::Utf8).Alias("label"),
       IfElse(id.Equal(Lit(int64_t{13})), LitUtf8("a-long-needle"),
              IfElse(id.Equal(Lit(int64_t{12})), LitUtf8("123456789012"), long_value)).Alias("text")}), path);
   // The repeated 512-byte value shares storage in the exported views. The
@@ -541,6 +583,12 @@ void StringFilters(const Session& s, const TempDir& dir) {
   CHECK(Int64s(lengths, 0) == (std::vector<Cell>{4094 * 512 + 12 + 13}));
   const auto selected = scan.Filter(text.Contains("long")).Select({id});
   CHECK(Int64s(selected.Collect(tight), 0) == (std::vector<Cell>{13}));
+  // The first search in a deferred read also fits without expanding text.
+  const auto deferred = Scan(s, {path}, 4096)
+      .Filter(text.Like("%needle%").And(Col("label").Like("%3%")).And(id.Less(Lit(int64_t{4000}))))
+      .Select({id, text}).Collect(tight);
+  CHECK(Int64s(deferred, 0) == (std::vector<Cell>{13}));
+  CHECK(Strings(deferred, 1).front() == "a-long-needle");
   CHECK(Int64s(scan.Filter(text.NotEqual(LitUtf8("")).And(text.Equal(LitUtf8("123456789012"))))
                    .Select({id}).Collect(tight), 0) == (std::vector<Cell>{12}));
   CHECK(scan.Filter(text.IsIn({std::string("a-long-needle"), std::monostate{}}).Not())
@@ -704,6 +752,16 @@ void RuntimeJoinFilters(const Session& s, const TempDir& dir) {
     const auto probe = std::ranges::find(partial_profile->operators, "VortexScan", &OperatorProfile::name);
     CHECK(probe != partial_profile->operators.end());
     CHECK(probe->runtime_filter_rows_in == 65 && probe->runtime_filter_rows_pruned == 62);
+    // An exact text predicate removes the only variable-width column.
+    // Only its three survivors need a bitmap probe.
+    const auto exact = Scan(s, {path}, 145)
+        .Filter(Col("text").IsIn({std::string("13"), std::string("63"), std::string("64")}))
+        .Join(build, {"k"}, {"b"}, JoinType::LeftSemi).Select({id}).Collect(options);
+    CHECK(Int64s(exact, 0) == (std::vector<Cell>{63, 64}));
+    const auto exact_profile = exact.profile();
+    CHECK(exact_profile && std::ranges::any_of(exact_profile->operators, [](const auto& op) {
+      return op.name == "VortexScan" && op.runtime_filter_rows_in == 3 && op.runtime_filter_rows_pruned == 1;
+    }));
     for (auto push : {vx::Pushdown::Always, vx::Pushdown::Never, vx::Pushdown::Adaptive}) {
       // Adaptive scans test the key first. The Quixote predicate still
       // has to reject id 129 after the position fetch.
@@ -1093,6 +1151,7 @@ int main() {
   TempDir dir;
   OrderedEqualsSource(session, dir);
   ReduceAcrossFiles(session, dir);
+  ReductionSlices(session, dir);
   GranuleBoundaries(session, dir);
   GroupedSums(session, dir);
   BatchesLargerThanMaxRows(session, dir);

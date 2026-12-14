@@ -940,6 +940,39 @@ void InlineViews() {
   CHECK(rejected && array.release);
 }
 
+void OneByteViewTail() {
+  // The last length decides whether a sliced, unaligned flag column can
+  // use consecutive offsets. It may also be a reference or malformed.
+  uint8_t storage[1 + 34 * 16]{};
+  auto* views = storage + 1;
+  const char payload[] = "external tail";
+  const int64_t size = 13;
+  const void* buffers[]{nullptr, views, payload, &size};
+  std::vector<std::string> expected;
+  for (int i = 1; i <= 33; ++i) {
+    views[i * 16] = 1;
+    views[i * 16 + 4] = 'A' + i % 26;
+    expected.emplace_back(1, views[i * 16 + 4]);
+  }
+  for (int32_t length : {1, 0, 13, 257}) {
+    auto* tail = views + 33 * 16;
+    std::memcpy(tail, &length, 4);
+    if (length >= 13) std::memcpy(tail + 4, payload, 4);
+    ArrowSchema schema{"vu", "v", nullptr, 0, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+    ArrowArray array{33, 0, 1, 4, 0, buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+    if (length == 257) {
+      bool rejected = false;
+      try { (void)ImportArray(&schema, &array); }
+      catch (const EngineError& error) { rejected = error.code() == ErrorCode::Invalid; }
+      CHECK(rejected && array.release);
+    } else {
+      if (!length) expected.back().clear();
+      if (length == 13) expected.back() = payload;
+      CHECK(Strings(ImportArray(&schema, &array)) == expected);
+    }
+  }
+}
+
 void ImportsAndRejects() {
   // string_view: one inline value, one referencing a 20-byte data buffer.
   static const char payload[] = "twenty bytes of text";
@@ -1242,6 +1275,7 @@ void MapDictionaryKeyNullability() {
 
 int main() {
   converted::InlineViews();
+  converted::OneByteViewTail();
   converted::ImportsAndRejects();
   converted::ConvertedSourcesReleaseEarly();
   converted::NestedNormalizationAndRollback();

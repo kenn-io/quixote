@@ -1808,6 +1808,46 @@ Still open at 64 cores:
   correct format and none dropped spans. The SF 0.01 SQL tests check both
   formats against DuckDB with and without declared primary keys when Vortex
   is enabled.
+- **Vortex reduction inputs and string filters.** Unfiltered groups and
+  distinct aggregates read the charged batch until the next pull. At
+  99,997,497 ClickBench rows, Q21's nonempty phrase test left 13,172,392
+  URLs to search. Q22 searched the same number of titles and requested
+  the remaining columns for 7,128 positions. Q23 searched every URL and
+  fetched ten complete rows after sorting by event time. Its search and
+  URL decoding cost much more CPU than the final fetch.
+- At SF 100, Q10's join bitmap kept 28,042,863 of 600,037,902 line items.
+  That 4.7% pass rate never reached the 20% cutoff for deferred reads.
+  Pushing the exact return flag predicate first avoids exporting the
+  flag and leaves only fixed-width inputs. Q12 still fetches order
+  priorities after filtering the order keys.
+- In separate 16-core operator profiles at SF 100, scan CPU fell from
+  18.12 to 15.91 seconds for Q1 and 7.19 to 5.04 seconds for Q10's
+  line items. Q1 grouping changed little (6.19 → 6.13 seconds). Reading
+  each one-byte flag and checking its length in one pass reduced the
+  share of sampled user cycles in Arrow normalization from 15.7% to
+  10.2%. Vortex decimal export and AVX2 narrowing still accounted for
+  about a third of samples. On full ClickBench, Q23 filter CPU fell
+  from 1.34 to 1.21 seconds but scan CPU rose from 3.65 to 4.56 seconds.
+- On shared Linux x86-64, two series of seven randomized pairs compared
+  SQL through Arrow export with `a5f789cf` on 16 physical cores and eight
+  I/O threads. Each process ran one warmup and one measured query per
+  case. Across the first eight ClickBench files, median paired process
+  CPU for Q4, Q5, Q20–23 and Q33–34 together fell 6.7% and 11.0%. Wall
+  time fell 2.6% and 0.9%. Parquet CPU fell 2.3% and 8.5%. Vortex Q33
+  and Q34 each used at least 10% less CPU in both series. Q21 varied
+  from 7.6% less CPU to 1.1% more.
+- At SF 10, the paired CPU changes for Q1 were −4.1% and −1.9%, for
+  Q10 −5.4% and −6.3%, and for Q12 +2.1% in both series. The combined
+  wall time changed by −1.9% and +25.2%. Parquet CPU for the three
+  queries together changed by less than 1.2% in each series. All 22
+  SQL and 22 Python plans matched Parquet at SF 1.
+- In two full-size pairs with reversed order, the eight ClickBench
+  queries matched their golden results and the three SF 100 queries
+  agreed across builds and formats. Q12 used 7% more CPU at SF 100.
+  A separate repeat with six timed runs per build gave median Vortex
+  CPU of 10.84 → 10.81 seconds and Parquet CPU of 9.05 → 8.25 seconds.
+  Other jobs shared the host. These comparisons cannot rule out small
+  regressions or establish parity in speed. Apple Silicon remains untested.
 - **Decimal and fixed-width Vortex scans.** At SF 1, the four Q1 decimals
   arrived without validity buffers. Narrowing added all-valid bitmaps because
   the fields allowed nulls. Omitting them let decimal arithmetic use dense

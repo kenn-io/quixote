@@ -150,9 +150,13 @@ class Source {
     }
   }
 
+  const uint8_t* ViewEntry(int64_t i) const {
+    return static_cast<const uint8_t*>(array_->buffers[1]) + static_cast<size_t>(array_->offset + i) * 16;
+  }
+
   // Bytes of a string or binary view, range-checked.
   [[gnu::always_inline]] ArrowBufferView View(int64_t i) const {
-    const auto* entry = static_cast<const uint8_t*>(array_->buffers[1]) + static_cast<size_t>(array_->offset + i) * 16;
+    const auto* entry = ViewEntry(i);
     const int32_t size = Load<int32_t>(entry, 0);
     ArrowBufferView out{};
     if (size < 0) Malformed("negative view length");
