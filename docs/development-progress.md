@@ -124,9 +124,9 @@ diagnostic script, not `benchmarks/tpch/suite.py`.
 
 ### Q13's count merge
 
-Q13 counts orders per customer. Each context counts into its own array over
-the customer key range, 30 MB each, and the arrays are added together when
-the scan ends. One context added all of them, 32,768 keys per invocation, and
+Q13 counts orders per customer. Each context originally counted into its
+own array over the customer key range, about 30 MB each. At the end of the
+scan one context added all the arrays, 32,768 keys per invocation, and
 then freed them: 1.2 s on one thread with 64 contexts, while the scan itself
 took 0.7 s. That is why Q13 was slower on 64 cores than on 32. The earlier
 note here blamed the 8-partition group merge, which Q13 does not use.
@@ -143,6 +143,68 @@ same host and script as above:
 Q22 also got faster, from 428 ms to 336 ms at 64 cores. Four
 queries measured 3% to 12% slower in that sweep (Q16, Q18, Q17, Q05). Seven
 more runs of each build, alternated twice, put them within 3% of each other.
+
+### Dense counts in Q13
+
+With 64 contexts at SF100, most customers that a context sees appear just
+once. The membership bitmap records that first order. Each block of 65,536
+keys stores repeats as 16-bit offsets. A block switches to direct counters
+for a new null-only group, after 16,384 repeats or when it receives counts
+from another context. Empty ranges cost no counters. Hot keys still use
+the overflow map. Scans with at most 16 contexts or a domain of at most
+65,536 keys keep flat counters.
+
+Q13 on SF100 Parquet, Linux x86-64, Threadripper PRO 5995WX, one thread per
+physical core, GCC 15.2 at `-O2`. A is `c9653b65` and B is `e6d672c4`.
+
+| Metric | 64 cores A | 64 cores B | 8 cores A | 8 cores B |
+| --- | ---: | ---: | ---: | ---: |
+| Wall time (ms) | 571.27 | 436.85 | 2,163.75 | 2,154.06 |
+| Peak working memory (MiB) | 2,481.8 | 484.6 | 312.3 | 312.3 |
+| Peak process RSS (MiB) | 2,653.6 | 879.6 | 452.6 | 456.4 |
+| Minor faults | 146,886 | 147,305 | 42,610 | 45,055 |
+| User CPU (ms) | 27,622 | 21,831 | 16,678 | 16,569 |
+| System CPU (ms) | 2,894 | 1,269 | 477 | 502 |
+| Voluntary context switches | 18,616 | 16,154 | 1,150 | 1,068 |
+
+Two series of seven pairs alternated A/B and B/A, starting in opposite
+orders. Each process warmed up once and ran twice. The table shows medians
+over the 14 process medians, with the high-water mark per process for RSS.
+Paired wall time fell 23.8% and 22.6% at 64 cores (14 wins) and 0.40% and
+0.19% at eight (10 wins). Eight-core wall time was effectively unchanged,
+with more minor faults and slightly higher system CPU time.
+
+Linux used transparent huge pages on request (`madvise`). The old 32 MiB
+arrays qualified for that hint. At 64 cores minor faults barely changed
+and the host recorded no direct compaction stalls during the comparison.
+With transparent huge pages disabled only for the benchmark processes,
+another 14 pairs showed the effect on ordinary pages. A incurred 667,446
+minor faults and took 803 ms. B incurred 181,422 and took 464 ms.
+
+In seven separately profiled 64-core pairs the median span from the first
+to last customer count merge event fell from 20.54 to 6.15 ms. Separate
+context-switch traces of two executions per build found fewer switches
+in futex waits under `Pipeline::InvokeBatch` (20,600 to 16,942),
+`ThreadPool::Run` (7,978 to 5,965) and `JoinState::Invoke` (3,647 to 3,303).
+These counts cover resolved user stacks only.
+
+In an eight-core check, 33,552,384 of 33,554,432 rows had the same key.
+Skipping empty ranges cut median time from 44.9 to 35.3 ms for keys
+0, 1 and 12,000,000. With keys 0, 1 and 7 it stayed near 21.5 ms.
+
+The driver called `_execute_query` in `benchmarks/tpch/eval.py` and checked
+each result against DuckDB 2.0.1. Wall time includes planning through Arrow
+conversion. CPU, faults and switches use `getrusage` deltas around the call,
+including runtime setup and teardown. The equivalent query command is
+
+```sh
+for n in 64 8; do
+  taskset -c "0-$((n-1))" uv run --no-sync python benchmarks/tpch/eval.py \
+    --data-dir "$SF100" --build-dir build/profile --threads "$n" --io-threads 4 \
+    --mode benchmark --queries 13 --runs 2 --memory-limit '8 GiB' \
+    --query-memory-limit '8 GiB' --require-all
+done
+```
 
 ### Group merge on more than eight contexts
 
@@ -603,10 +665,9 @@ published `benchmarks/tpch/suite.py` sweep):
 Representative 8-core checks on the same host also improved or stayed flat
 (Q03 1.08x, Q05 1.03x, Q09 1.10x, Q13 1.05x, Q15 1.00x, Q21 1.26x).
 
-Still open at 64 cores:
+### Follow-up from the 64-core sweep
 
-- Q13 still allocates 64 × 30 MiB per-context dense count arrays (1.92 GiB,
-  ~693k minor page faults, ~187 ms merge), saturating L3/DRAM during the
+- [Q13](#dense-counts-in-q13) now avoids 64 full count arrays during the
   `orders` scan.
 - Q21's late `SharedResult` replay into the final semi-join runs near 1 core
   for ~150 ms across 6,645 small batches.
