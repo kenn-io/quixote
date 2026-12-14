@@ -108,13 +108,32 @@ as well as its own output. All 22 TPC-H queries at scale factor 1 returned
 matching results on [Parquet](parquet.md) and Vortex through both SQL and
 Python query plans. The SQL answers also matched DuckDB 2.0.1.
 
-Which format runs faster depends on the query and the number of cores.
-In two runs of the same 22 SQL queries at scale factor 10 on an AMD EPYC
-7763 with a warm file cache, Vortex took less time overall at 8 and 32
-cores. Parquet took less time at 64 cores. At all three settings, Vortex
-was quicker on Q11, Q20 and Q22, and Parquet was quicker on Q1, Q12 and Q18.
+## Parquet and Vortex on 16 cores
 
-See the [Vortex reference](https://github.com/kenn-io/quixote/blob/main/docs/vortex.md)
-for supported filters and the comparison command, and the
+Parquet finished both workloads sooner overall. Vortex took less time on
+13 of 22 TPC-H queries and 14 of 43 ClickBench queries.
+
+<div class="qx-chart" markdown>
+![Quixote SQL on 16 cores. TPC-H SF 100 took 29.57 s on Parquet and 31.32 s on Vortex. ClickBench took 19.16 s on Parquet and 20.48 s on Vortex.](assets/parquet-vortex-light.svg#only-light)
+![Quixote SQL on 16 cores. TPC-H SF 100 took 29.57 s on Parquet and 31.32 s on Vortex. ClickBench took 19.16 s on Parquet and 20.48 s on Vortex.](assets/parquet-vortex-dark.svg#only-dark)
+</div>
+
+- **[TPC-H SF 100](https://github.com/kenn-io/quixote/tree/benchmark-data/tpch/sf100-scaling/2026-12-14-d016077-formats).**
+  Q19 took 0.75 seconds on Vortex and 1.39 on Parquet. Q18 took 4.67 seconds
+  on Vortex and 1.32 on Parquet. That 3.35-second gap was larger than
+  Parquet's 1.75-second lead across all 22 queries.
+- **[ClickBench](https://github.com/kenn-io/quixote/tree/benchmark-data/clickbench/epyc-7763/2026-12-14-d016077-formats).**
+  Vortex saved 0.30 seconds on Q18 and took 0.82 seconds longer on Q22.
+
+Both formats used the same Quixote build, SQL, warm file cache and 64 GiB
+query limit. An earlier run hit the default 8 GiB limit on TPC-H Q18
+with Vortex. The upstream Vortex 0.93.0 writer converted each Parquet file
+separately before timing. All 65 queries matched DuckDB on both formats.
+The totals include SQL planning and Arrow export. They exclude file
+conversion and table registration.
+
+The [Vortex reference](https://github.com/kenn-io/quixote/blob/main/docs/vortex.md)
+lists supported filters and shows [how to repeat the comparison](https://github.com/kenn-io/quixote/blob/main/docs/vortex.md#compare-sql-speed-on-parquet-and-vortex).
+See the
 [development results](https://github.com/kenn-io/quixote/blob/main/docs/development-progress.md#vortex-scan-and-writer)
 for measurements and limitations.

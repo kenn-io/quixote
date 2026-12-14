@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 346" width="640" height="346" role="img" aria-label="Parquet and Vortex on 16 cores">
+<rect x=".5" y=".5" width="639" height="345" rx="12" fill="#fafafa" stroke="#e4e4e7"/>
+<g font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" fill="#09090b">
+<text x="24" y="33" font-size="20" font-weight="650">Parquet and Vortex on 16 cores</text>
+<text x="24" y="55" font-size="14" fill="#52525b">Quixote SQL · AMD EPYC 7763 · Lower times are better</text>
+<text x="24" y="90" font-size="16" font-weight="650">TPC-H SF 100</text>
+<text x="616" y="90" text-anchor="end" font-size="14" fill="#52525b">22 queries</text>
+<text x="24" y="118" font-size="15">Parquet</text>
+<rect x="102" y="102" width="399.40" height="21" rx="3" fill="#0284c7"/>
+<text x="616" y="118" font-size="15" font-weight="600" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">29.57 s</text>
+<text x="24" y="149" font-size="15">Vortex</text>
+<rect x="102" y="133" width="423.00" height="21" rx="3" fill="#7c3aed"/>
+<text x="616" y="149" font-size="15" font-weight="600" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">31.32 s</text>
+<text x="24" y="205" font-size="16" font-weight="650">ClickBench · 99,997,497 rows</text>
+<text x="616" y="205" text-anchor="end" font-size="14" fill="#52525b">43 queries</text>
+<text x="24" y="233" font-size="15">Parquet</text>
+<rect x="102" y="217" width="258.78" height="21" rx="3" fill="#0284c7"/>
+<text x="616" y="233" font-size="15" font-weight="600" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">19.16 s</text>
+<text x="24" y="264" font-size="15">Vortex</text>
+<rect x="102" y="248" width="276.64" height="21" rx="3" fill="#7c3aed"/>
+<text x="616" y="264" font-size="15" font-weight="600" text-anchor="end" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">20.48 s</text>
+<path d="M24 179H616 M24 295H616" stroke="#e4e4e7"/>
+<text x="24" y="324" font-size="13" fill="#52525b">Sum of query medians · 3 runs · 64 GiB query limit · Quixote d016077</text>
+</g></svg>

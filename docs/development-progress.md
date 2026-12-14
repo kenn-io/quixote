@@ -1824,6 +1824,23 @@ Still open at 64 cores:
   memory. Q19 used 45% and 44% less, with mixed wall times (+3% and −2%).
   The two queries without runtime filtering varied as well (Q6 −1% and −7%,
   Q14 +0.3% and −8%). Quiet-host and Apple Silicon timings remain open.
+- **Parquet and Vortex on 16 physical cores.** Quixote SQL (`d0160778`)
+  ran both formats on the same AMD EPYC 7763 cores with a warm page cache,
+  eight I/O threads, a 96 GiB runtime limit and a 64 GiB query limit.
+  Vortex 0.93.0 converted each source file separately. All 22 TPC-H SF 100
+  and 43 ClickBench queries matched DuckDB 2.0.1 on both formats. Other
+  processes used at most 0.33% of the pinned cores. Summing query medians
+  over three runs after one warmup, Parquet and Vortex took 29.57 and
+  31.32 seconds on TPC-H and 19.16 and 20.48 seconds on ClickBench.
+  Vortex led on 13 and 14 queries respectively. The [raw results](https://github.com/kenn-io/quixote/commit/afb55d7d)
+  include all samples. See the [reproduction commands](vortex.md#compare-sql-speed-on-parquet-and-vortex).
+- **TPC-H Q18 memory.** The first SF 100 Vortex run exceeded the default
+  8 GiB query limit on Q18. With the higher limit, Q18 took 4.67 seconds
+  and peaked at 33.4 GiB of working memory on Vortex, versus 1.32 seconds
+  and 44 MiB on Parquet. In a separate profile, the Vortex memory peak
+  occurred during the first `GroupBy` over 600,037,902 `lineitem` rows.
+  The plans also differed in join order. The cause of the memory gap is
+  still open. These figures exclude Vortex's internal allocations.
 - **Parquet and Vortex at SF 10.** A Linux pilot used the same Quixote
   0.4.1 build (`1bdaf51d`) for all 22 TPC-H SQL queries with declared primary
   keys, a warm page cache, eight I/O threads and one AMD EPYC 7763 socket.

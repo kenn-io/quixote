@@ -33,6 +33,7 @@ PALETTES = {
         "quixote": "#0f766e",
         "quixote_text": "#0f766e",
         "quixote-sql": "#0284c7",
+        "vortex": "#7c3aed",
         "quixote_sql_text": "#0369a1",
         "polars": "#7c3aed",
         "duckdb": "#52525b",
@@ -53,6 +54,7 @@ PALETTES = {
         "quixote": "#2dd4bf",
         "quixote_text": "#5eead4",
         "quixote-sql": "#38bdf8",
+        "vortex": "#a78bfa",
         "quixote_sql_text": "#7dd3fc",
         "polars": "#a78bfa",
         "duckdb": "#a1a1aa",
@@ -1468,6 +1470,85 @@ def render_clickbench_scaling_svg(data: dict, mode: str, *, cpu_label: str | Non
     return "\n".join(out) + "\n"
 
 
+def format_comparison_threads(tpch: dict, clickbench: dict) -> int:
+    """Choose the largest common core count for two paired SQL sweeps."""
+    engines = ("quixote-sql", "quixote-sql-vortex")
+    sweeps = (tpch, clickbench)
+    common = set.intersection(*(set(data["reports"].get(engine, {})) for data in sweeps for engine in engines))
+    if not common:
+        raise ValueError("Both suites need Parquet and Vortex SQL reports at a shared core count")
+    threads = max(common)
+    for data in sweeps:
+        suite = data["suite"]
+        if not re.fullmatch(r"[0-9a-f]{64}", suite.get("vortex_sha256", "")):
+            raise ValueError("Missing Vortex dataset fingerprint")
+        for key in ("source", "timed_runs", "numa_node", "io_threads", "memory_limit", "query_memory_limit"):
+            if suite.get(key) != tpch["suite"].get(key):
+                raise ValueError(f"Format comparisons require the same {key}")
+        cpus = data["placements"][threads]
+        if (suite["pin"] != "physical" or len(set(cpus)) != threads or cpus != tpch["placements"][threads]
+                or suite["host"]["cpu_model"] != tpch["suite"]["host"]["cpu_model"]):
+            raise ValueError("Format comparisons require the same pinned physical cores")
+        parquet, vortex = (data["reports"][engine][threads] for engine in engines)
+        if parquet.get("settings") != vortex.get("settings"):
+            raise ValueError("Parquet and Vortex used different query settings")
+        if any(report["version"] != tpch["versions"]["quixote-sql"] for report in (parquet, vortex)):
+            raise ValueError("Format comparisons require the same Quixote version")
+    for engine, source in zip(engines, ("parquet", "vortex"), strict=True):
+        report = tpch["reports"][engine][threads]
+        if report.get("frontend") != "sql" or report.get("file_format") != source:
+            raise ValueError(f"Expected a TPC-H SQL report for {source}")
+        if report["summary"].get("simd_ok") is not True:
+            raise ValueError("The TPC-H SIMD audit did not pass")
+    return threads
+
+
+def render_format_comparison_svg(tpch: dict, clickbench: dict, mode: str) -> str:
+    """Compare total SQL time on a single linear scale across both workloads."""
+    threads = format_comparison_threads(tpch, clickbench)
+    suite = tpch["suite"]
+    p = PALETTES[mode]
+    panels = (
+        (f'TPC-H SF {html.escape(str(suite["data_scale"]))}', tpch),
+        (f'ClickBench · {clickbench["suite"]["rows"]:,} rows', clickbench),
+    )
+    formats = (("Parquet", "quixote-sql", p["quixote-sql"]), ("Vortex", "quixote-sql-vortex", p["vortex"]))
+    longest = max(data["totals"][key][threads] for _, data in panels for _, key, _ in formats)
+    title = f"Parquet and Vortex on {threads} cores"
+    out = [
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 346" width="640" height="346" '
+        f'role="img" aria-label="{title}">',
+        f'<rect x=".5" y=".5" width="639" height="345" rx="12" fill="{p["card_bg"]}" stroke="{p["border"]}"/>',
+        f'<g font-family="{FONT_SANS}" fill="{p["text"]}">',
+        f'<text x="24" y="33" font-size="20" font-weight="650">{title}</text>',
+        f'<text x="24" y="55" font-size="14" fill="{p["muted"]}">Quixote SQL · {_display_cpu(suite)} · Lower times are better</text>',
+    ]
+    for i, (label, data) in enumerate(panels):
+        y = 90 + i * 115
+        queries = data["reports"]["quixote-sql"][threads]["queries"]
+        out.append(f'<text x="24" y="{y}" font-size="16" font-weight="650">{label}</text>')
+        out.append(f'<text x="616" y="{y}" text-anchor="end" font-size="14" fill="{p["muted"]}">'
+                   f'{len(queries)} queries</text>')
+        for j, (name, key, color) in enumerate(formats):
+            seconds = data["totals"][key][threads]
+            width = 423 * seconds / longest
+            by = y + 12 + j * 31
+            out.extend([
+                f'<text x="24" y="{by + 16}" font-size="15">{name}</text>',
+                f'<rect x="102" y="{by}" width="{width:.2f}" height="21" rx="3" fill="{color}"/>',
+                f'<text x="616" y="{by + 16}" font-size="15" font-weight="600" text-anchor="end" '
+                f'font-family="{FONT_MONO}">{seconds:.2f} s</text>',
+            ])
+    out.extend([
+        f'<path d="M24 179H616 M24 295H616" stroke="{p["border"]}"/>',
+        f'<text x="24" y="324" font-size="13" fill="{p["muted"]}">Sum of query medians · '
+        f'{suite["timed_runs"]} runs · {html.escape(suite["query_memory_limit"])} query limit · '
+        f'Quixote {suite["source"]["commit"][:7]}</text>',
+        '</g></svg>',
+    ])
+    return "\n".join(out) + "\n"
+
+
 def render_logo_svg() -> str:
     """Minimal geometric Q + columnar bars mark for navbar and favicon."""
     return """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" fill="none">
@@ -1499,6 +1580,8 @@ def main() -> None:
                         help="Skip the multi-core scaling line chart and write only the headline + per-query SVGs")
     parser.add_argument("--clickbench-scaling-dir", type=Path, default=None,
                         help="ClickBench suite output directory to render scaling SVGs from")
+    parser.add_argument("--format-comparison", nargs=2, type=Path, metavar=("TPCH_DIR", "CLICKBENCH_DIR"),
+                        help="Compare paired Quixote SQL Parquet and Vortex sweeps")
     parser.add_argument("--clickbench-summary", action="append", default=None,
                         help="ClickBench summary panel spec 'PATH|THREADS|TITLE|SUBTITLE[|BASELINE_PATH]' (repeatable)")
     parser.add_argument("--out-dir", type=Path, default=ASSETS_DIR,
@@ -1511,6 +1594,13 @@ def main() -> None:
     if args.exclude_engine is not None and args.scaling_dir is None and args.clickbench_scaling_dir is None:
         parser.error("--exclude-engine requires --scaling-dir or --clickbench-scaling-dir")
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    if args.format_comparison:
+        tpch = _load_single_scaling(args.format_comparison[0])
+        clickbench = _load_single_clickbench(args.format_comparison[1])
+        for mode in ("light", "dark"):
+            svg = render_format_comparison_svg(tpch, clickbench, mode)
+            (args.out_dir / f"parquet-vortex-{mode}.svg").write_text(svg)
+        return
     if args.clickbench_scaling_dir is not None or args.clickbench_summary is not None:
         if args.clickbench_scaling_dir is not None:
             cb_data = load_clickbench(

@@ -114,6 +114,25 @@ def test_load_clickbench_rejects_noisy_linux_and_tampered_report(tmp_path):
         charts.load_clickbench(valid, publication=True)
 
 
+def test_format_comparison_requires_matching_verified_runs(tmp_path):
+    sweep = _write_clickbench_suite(tmp_path / "sweep", threads_list=(16,), engines=(
+        ("quixote-sql", "0.4.1", 220.0), ("quixote-sql-vortex", "0.4.1", 215.0),
+    ))
+    data = charts._load_single_clickbench(sweep)
+    with pytest.raises(ValueError, match="Vortex"):
+        charts.format_comparison_threads(data, data)
+    data["suite"]["vortex_sha256"] = "d" * 64
+    other = charts._load_single_clickbench(sweep)
+    other["suite"]["vortex_sha256"] = "e" * 64
+    other["suite"]["source"]["commit"] = "a" * 40
+    with pytest.raises(ValueError, match="source"):
+        charts.format_comparison_threads(data, other)
+    other["suite"]["source"] = data["suite"]["source"]
+    other["placements"][16] = list(range(16, 32))
+    with pytest.raises(ValueError, match="cores"):
+        charts.format_comparison_threads(data, other)
+
+
 def test_clickbench_macos_and_svg_rendering(tmp_path):
     epyc = _write_clickbench_suite(tmp_path / "epyc", other_busy=0.05, threads_list=(64, 16))
     macos = _write_clickbench_suite(

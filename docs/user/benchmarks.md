@@ -5,7 +5,10 @@ DataFusion, and chDB (embedded ClickHouse): all 22 TPC-H queries and all 43
 ClickBench queries. Before timing any query, the harness checks each engine's
 answer against a DuckDB reference result.
 
-All Quixote runs below were measured at commit `95e5d5f` (`-O2 -g0 -DNDEBUG`).
+For a comparison of file formats within Quixote, see
+[Parquet and Vortex on 16 cores](vortex.md#parquet-and-vortex-on-16-cores).
+
+The engine comparisons below use Quixote at commit `95e5d5f` (`-O2 -g0 -DNDEBUG`).
 On 64 cores of an AMD EPYC 7763 server, Quixote SQL finishes all 22 TPC-H SF 100
 queries in **13.69 s** (2.4 GiB peak memory inside an 8 GiB per-query budget):
 2.20x faster than DuckDB 2.0.1 (30.15 s), 3.81x faster than DataFusion 55.0

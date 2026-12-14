@@ -63,7 +63,10 @@ def test_tpch_uses_converted_table_and_checks_its_source(tmp_path):
     prepare_vortex.convert(tmp_path)
     with pytest.raises(ValueError, match="SQL"):
         run_eval(tmp_path, file_format="vortex", query_ids=[6])
-    report = run_eval(tmp_path, frontend="sql", file_format="vortex", query_ids=[6], threads=2)
+    # With the source file offline, a fallback to the Parquet reader would fail.
+    (tmp_path / lineitem["file"]).unlink()
+    report = run_eval(tmp_path, frontend="sql", file_format="vortex", query_ids=[6], threads=2,
+                      skip_hash_check=True)
     assert report["queries"][0]["status"] == "pass", report["queries"]
     lineitem["sha256"] = "0" * 64
     (tmp_path / "manifest.json").write_text(json.dumps(manifest))

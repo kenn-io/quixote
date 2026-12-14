@@ -128,6 +128,56 @@ Vortex handles file I/O internally, so Quixote cannot report physical requests
 or bytes for those calls. `VortexWrite` reports how many batches and rows
 arrived and how many the writer accepted. Late materialization still uses `Fetch`.
 
+## Compare SQL speed on Parquet and Vortex
+
+Start with a clean checkout and a [build with both readers](development.md#optional-vortex-scan-and-writer).
+Use the same installed Quixote package for both formats. The TPC-H runner
+also needs the matching CMake build directory for its SIMD check. Pass
+`--build-dir` if the runner cannot find it under `build/wheel` or `build/dev`.
+
+Generate the [benchmark datasets](user/benchmarks.md#run-it-yourself) once.
+Skip the first two commands if you already have them. The converter uses
+the upstream Vortex 0.93.0 writer in an isolated environment. It preserves
+the rows and file boundaries, records hashes and writes to a new `vortex/`
+directory beside each dataset's `tables/` directory.
+
+```sh
+uv run --no-project benchmarks/tpch/generate.py build/tpch-data/sf100 --scale 100 --threads 16
+uv run --no-project benchmarks/clickbench/prepare.py build/clickbench-data/partitioned --download --threads 16
+uv run --no-project benchmarks/prepare_vortex.py --data-dir build/tpch-data/sf100
+uv run --no-project benchmarks/prepare_vortex.py --data-dir build/clickbench-data/partitioned
+```
+
+On Linux with `numactl`, run each suite on the same 16 physical cores.
+The suites check the file hashes before timing and reject a changed
+dataset when resuming. Each query gets one checked warmup and three
+timed runs. The timer starts after table registration and covers SQL
+planning through Arrow export. Both readers get the same 64 GiB query
+budget because TPC-H Q18 on Vortex exceeded the default 8 GiB at SF 100.
+
+```sh
+uv run --no-sync python benchmarks/tpch/suite.py \
+  --data-dir build/tpch-data/sf100 --out-dir build/tpch-results/formats \
+  --engines quixote-sql,quixote-sql-vortex --threads 16 --runs 3 \
+  --memory-limit "96 GiB" --query-memory-limit "64 GiB" \
+  --io-threads 8 --pin physical --numa-node 0 --max-background-cpus 0.1
+uv run --no-sync python benchmarks/clickbench/suite.py \
+  --data-dir build/clickbench-data/partitioned --out-dir build/clickbench-results/formats \
+  --engines quixote-sql-vortex,quixote-sql --threads 16 --runs 3 \
+  --memory-limit "96 GiB" --query-memory-limit "64 GiB" \
+  --io-threads 8 --pin physical --numa-node 0 --max-background-cpus 0.1
+```
+
+To redraw the published chart, use a checkout of the `benchmark-data`
+branch at `build/benchmark-data`. The renderer checks the report hashes,
+query results, CPU placement and background CPU use.
+
+```sh
+uv run --no-sync python scripts/render_benchmark_charts.py --format-comparison \
+  build/benchmark-data/tpch/sf100-scaling/2026-12-14-d016077-formats \
+  build/benchmark-data/clickbench/epyc-7763/2026-12-14-d016077-formats
+```
+
 ## Known gaps
 
 - Vortex 0.93 never fully frees a session that has run a scan (about 90 KB).
