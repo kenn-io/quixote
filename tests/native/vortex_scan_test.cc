@@ -2,6 +2,7 @@
 // ScanVortex through the real pipeline: ordered output across granules and
 // files, column selection, filters, repeatability, cancellation and budgets.
 #include "quixote/vortex.h"
+#include "vortex/narrow_decimal.h"
 #include "vortex/scan_plan.h"
 #include "vortex/file_sink.h"
 #include "expression.h"
@@ -54,6 +55,23 @@ void OrderedEqualsSource(const Session& s, const TempDir& dir) {
     CHECK(Int64s(table, 0) == Range(0, 20000));
     const auto text = Strings(table, 1);
     CHECK(text[0] == std::optional<std::string>{"0"} && text[19999] == std::optional<std::string>{"19999"});
+  });
+}
+
+void ReduceAcrossFiles(const Session& s, const TempDir& dir) {
+  const auto a = dir.File("reduce-a.vortex"), b = dir.File("reduce-b.vortex");
+  const auto values = NullEveryTenth(Col("id"), Type::Int64).Alias("v");
+  Write(Ids(s, 5, -2).Select({values}), a);
+  Write(Ids(s, 6, 8).Select({values}), b);
+  // The second file starts in the middle of a four-granule claim.
+  const auto query = Scan(s, {a, b}, 1).Select({Col("v").Min().Alias("lo"),
+      Col("v").Max().Alias("hi"), Col("v").Sum().Alias("total"), Col("v").Count().Alias("n")});
+  ForContexts([&](ExecutionOptions options) {
+    const auto table = query.Collect(options);
+    CHECK(Int64s(table, 0) == (std::vector<Cell>{-2}));
+    CHECK(Int64s(table, 1) == (std::vector<Cell>{13}));
+    CHECK(Int64s(table, 2) == (std::vector<Cell>{53}));
+    CHECK(Int64s(table, 3) == (std::vector<Cell>{9}));
   });
 }
 
@@ -171,6 +189,47 @@ void CountRowsWithoutColumns(const Session& s, const TempDir& dir) {
     const auto table = query.Select({quixote::CountRows().Alias("n")}).Collect(options);
     CHECK(Int64s(table, 0) == (std::vector<Cell>{12345}));
   });
+}
+
+void DecimalSlices() {
+  const Field amount{"amount", Type::Decimal128(18, 2), true, {}};
+  const std::vector<Cell> values{-999999999999999999, 2, -3, 0, 5, 6, 70000000000, -8, 9, 10, -11};
+  auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), 4096);
+  enum Validity { Absent, AllValid, SomeNulls };
+  for (const auto validity : {Absent, AllValid, SomeNulls}) {
+    auto expected = values;
+    if (validity == SomeNulls) expected[1] = expected[8] = std::nullopt;
+    for (size_t offset : {0, 1, 7}) {
+      auto batch = FixtureBatch({{amount}, {}}, {expected}, offset, true);
+      auto input = detail::Columns(batch)[0];
+      if (validity == Absent) input.validity = {};
+      const uint32_t identity[]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+      for (size_t n = 1; n <= values.size(); ++n) {
+        const auto dense = vx::NarrowDecimal(budget, amount, input, n);
+        const auto scalar = vx::NarrowDecimal(budget, amount, input, n, std::span(identity).first(n));
+        for (const auto* result : {&dense, &scalar}) {
+          CHECK(result->value_width == 8);
+          if (validity != SomeNulls || n == 1) CHECK(!result->validity.size());
+          for (size_t i = 0; i < n; ++i) {
+            int64_t value;
+            std::memcpy(&value, result->values.data() + i * 8, 8);
+            CHECK(IsValid(*result, i) == expected[i].has_value());
+            CHECK(value == expected[i].value_or(0));
+          }
+        }
+      }
+      const uint32_t present[]{0, 2, 9};
+      CHECK(!vx::NarrowDecimal(budget, amount, input, std::size(present), present).validity.size());
+      const uint32_t selected[]{0, 1, 4, 6, 8, 10};
+      const auto sparse = vx::NarrowDecimal(budget, amount, input, std::size(selected), selected);
+      for (size_t i = 0; i < std::size(selected); ++i) {
+        int64_t value;
+        std::memcpy(&value, sparse.values.data() + i * 8, 8);
+        CHECK(IsValid(sparse, i) == expected[selected[i]].has_value());
+        CHECK(value == expected[selected[i]].value_or(0));
+      }
+    }
+  }
 }
 
 void FilterAndProject(const Session& s, const TempDir& dir) {
@@ -388,7 +447,8 @@ void CancelDuringPull(const TempDir& dir) {
   }
   Session session(runtime, 32 << 20);
   auto stream = Scan(session, {path}, 4096).Stream({.max_contexts = 2});
-  CHECK(stream.Next().has_value());
+  auto first = stream.Next();
+  CHECK(first && first->num_rows() == 4096);
   session.Cancel();
   bool cancelled = false;
   try {
@@ -401,6 +461,9 @@ void CancelDuringPull(const TempDir& dir) {
   // Accepted pulls drained and every scan allocation was returned.
   CHECK(runtime->stats().active_reserved_bytes == 0);
   CHECK(runtime->stats().working_live_bytes == 0);
+  CHECK(Int64s(Table::FromBatches(first->schema(), {*first}), 0) == Range(0, 4096));
+  first.reset();
+  CHECK(runtime->stats().held_bytes == 0);
 }
 
 void SmallBudgetFailsCleanly(const TempDir& dir) {
@@ -430,13 +493,22 @@ void RetainedBatchDoesNotBlock(const TempDir& dir) {
   auto runtime = MakeTestRuntime({2, 1, 64 << 20});
   Session session(runtime, 8 << 20);
   const auto path = dir.File("retain.vortex");
-  Write(Ids(session, 60000), path);
-  auto stream = Scan(session, {path}, 8192).Stream({.max_contexts = 1});
-  auto first = stream.Next();
-  CHECK(first.has_value());
-  uint64_t rows = first->num_rows();
-  while (auto batch = stream.Next()) rows += batch->num_rows();
-  CHECK(rows == 60000);
+  Write(Ids(session, 13).Select({Col("id"), Col("id").Cast(Type::Utf8).Alias("text")}), path);
+  {
+    auto stream = Scan(session, {path}, 5).Stream({.memory_limit = 64 << 10, .max_contexts = 1});
+    auto first = stream.Next();
+    CHECK(first && first->num_rows() == 5);
+    uint64_t rows = first->num_rows();
+    while (auto batch = stream.Next()) rows += batch->num_rows();
+    CHECK(rows == 13);
+    stream.Close();
+    CHECK(runtime->stats().working_live_bytes == 0);
+    CHECK(runtime->stats().held_bytes > 0);
+    const auto retained = Table::FromBatches(first->schema(), {*first});
+    CHECK(Int64s(retained, 0) == Range(0, 5));
+    CHECK(Strings(retained, 1) == (std::vector<std::optional<std::string>>{"0", "1", "2", "3", "4"}));
+  }
+  CHECK(runtime->stats().held_bytes == 0);
 }
 
 // When a filter discards every row of batch 1, State::Next must release the
@@ -602,6 +674,7 @@ int main() {
   Session session(runtime, 256 << 20);
   TempDir dir;
   OrderedEqualsSource(session, dir);
+  ReduceAcrossFiles(session, dir);
   GranuleBoundaries(session, dir);
   BatchesLargerThanMaxRows(session, dir);
   EmptyFilesInList(session, dir);
@@ -610,6 +683,7 @@ int main() {
   MissingColumnAndFile(session, dir);
   PathsAreLiteral(session, dir);
   CountRowsWithoutColumns(session, dir);
+  DecimalSlices();
   FilterAndProject(session, dir);
   PushdownMatchesQuixote(session, dir);
   AdaptivePushdownMixesGranules(session, dir);

@@ -312,6 +312,9 @@ struct ScanProjection {
   bool preserve_storage = false;
   // Require exact source row positions in ScanResult::ordinal + selection.
   bool require_positions = false;
+  // A scalar reduction finishes reading each slice before requesting the next.
+  // Its input buffers cannot escape through a projection or a group.
+  bool scalar_reduction = false;
   std::span<const std::shared_ptr<const BoundExpr>> predicates{};
 };
 // Predicates and values are remapped to their respective input column lists.

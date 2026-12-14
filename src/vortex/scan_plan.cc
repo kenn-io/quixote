@@ -3,13 +3,11 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cstring>
 #include <numeric>
 #include <mutex>
 
 #include "batch.h"
 #include "kernels.h"
-#include "kernels_output.h"
 #include "pipeline.h"
 #include "profile.h"
 #include "query.h"
@@ -18,6 +16,7 @@
 #include "runtime_filter.h"
 #include "simd_filter.h"
 #include "sql/catalog.h"
+#include "vortex/narrow_decimal.h"
 #include "vortex/pushdown.h"
 #include "vortex/source.h"
 #include "vortex/write.h"
@@ -48,52 +47,11 @@ std::string Quoted(const std::string& path) { return "'" + path + "'"; }
 // the same as filtering its output when nearly every row passes, and copies the
 // passing rows once more.
 constexpr uint64_t kPushdownSampleScans = 4;
-// A pushing context claims this many granules at once and reads those of one
-// file as a single Vortex scan.
-constexpr std::size_t kPushedGranules = 4;
+// Combine adjacent granules of the same file to amortize scan setup.
+constexpr std::size_t kGranulesPerScan = 4;
 
 bool Narrowable(const Field& field, const Column& column) {
   return field.type.id() == TypeId::Decimal128 && field.type.precision() <= 18 && !column.value_width;
-}
-
-// Vortex exports every decimal of up to 38 digits as 16-byte Decimal128. One of
-// at most 18 digits fits the low eight bytes, the storage a Parquet INT64
-// decimal scans to, so expressions and sums take the narrow paths.
-Column NarrowDecimal(const std::shared_ptr<QueryBudget>& budget, const Field& field, const Column& column,
-                     uint64_t rows) {
-  OutputColumn output(budget, field, rows, 8);
-  const auto* values = column.values.data() + column.offset * 16;
-  const auto* validity = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
-  for (uint64_t row = 0; row < rows; ++row) {
-    const bool valid = !validity || bits::GetBit(validity, column.offset + row);
-    int64_t value = 0;
-    if (valid) std::memcpy(&value, values + row * 16, sizeof(value));
-    std::memcpy(output.data + row * 8, &value, sizeof(value));
-    if (output.valid) bits::SetBitTo(output.valid, row, valid);
-  }
-  auto result = output.Finish();
-  result.value_width = 8;
-  return result;
-}
-
-// Gathers selected rows of a Decimal128 column of at most 18 digits into eight
-// bytes, so the passing rows are copied once and narrowed on the way.
-Column NarrowGather(const std::shared_ptr<QueryBudget>& budget, const Field& field, const Column& column,
-                    std::span<const uint32_t> selection) {
-  OutputColumn output(budget, field, selection.size(), 8);
-  const auto* values = column.values.data() + column.offset * 16;
-  const auto* validity = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
-  for (std::size_t i = 0; i < selection.size(); ++i) {
-    const uint32_t row = selection[i];
-    const bool valid = !validity || bits::GetBit(validity, column.offset + row);
-    int64_t value = 0;
-    if (valid) std::memcpy(&value, values + std::size_t(row) * 16, sizeof(value));
-    std::memcpy(output.data + i * 8, &value, sizeof(value));
-    if (output.valid) bits::SetBitTo(output.valid, i, valid);
-  }
-  auto result = output.Finish();
-  result.value_width = 8;
-  return result;
 }
 
 uint64_t ColumnBytes(const Column& column) {
@@ -187,6 +145,20 @@ class State final : public ScanState {
     wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
     for (const auto column : wanted) read_names_.push_back(files_->schema.fields[column].name);
     read_columns_ = wanted;
+    // A fixed-width reduction can consume the charged batch directly. A
+    // projection could keep it alive after the scan releases its charge.
+    borrow_ = projection.scalar_reduction && !filtering_ && runtime_filters.empty() && !wanted.empty() &&
+        !granules_.empty() && !granules_.front().positions && std::ranges::all_of(wanted, [&](std::size_t i) {
+          const auto& type = files_->schema.fields[i].type;
+          return !type.is_nested() && !type.has_byte_offsets() && type.id() != TypeId::Decimal128;
+        });
+    // Leave at least one range per context. Allow for validity and keep
+    // half the per-context budget for the reduction and its intermediates.
+    if (borrow_ && granules_.size() / kGranulesPerScan >= contexts) {
+      uint64_t width = 0;
+      for (const auto i : wanted) width += ValueBitWidth(files_->schema.fields[i].type) / 8 + 1;
+      combine_rows_ = budget_->state()->limit / contexts / 2 / width;
+    }
     auto position = [&](std::size_t column) {
       return std::size_t(std::lower_bound(wanted.begin(), wanted.end(), column) - wanted.begin());
     };
@@ -214,7 +186,7 @@ class State final : public ScanState {
       if (!c.granule) {
         const bool push = !filters_.empty() && pushing_.load(std::memory_order_relaxed);
         if (c.claimed == c.claimed_end) {
-          const std::size_t count = push ? kPushedGranules : 1;
+          const std::size_t count = push || combine_rows_ ? kGranulesPerScan : 1;
           const auto next = next_granule_.fetch_add(count, std::memory_order_relaxed);
           if (next >= granules_.size()) return {ScanStatus::Finished, {}, 0};
           c.claimed = next;
@@ -224,13 +196,9 @@ class State final : public ScanState {
         c.delivered = 0;
         c.passed = 0;
         c.pushed = push;
-        // One Vortex scan covers the claimed granules of this file. Each pushed
-        // scan waits inside Vortex, and at 32 threads that wait outweighed the
-        // decoding pushdown saved on 65,536-row granules.
-        if (push) {
-          while (c.claimed < c.claimed_end && granules_[c.claimed].file == c.granule->file)
-            c.granule->end = granules_[c.claimed++].end;
-        }
+        while (c.claimed < c.claimed_end && granules_[c.claimed].file == c.granule->file &&
+               (push || granules_[c.claimed].end - c.granule->begin <= combine_rows_))
+          c.granule->end = granules_[c.claimed++].end;
       }
       const uint64_t granule_rows = c.granule->positions ? c.granule->pos_count
                                                          : (c.granule->end - c.granule->begin);
@@ -297,18 +265,15 @@ class State final : public ScanState {
     auto& c = *contexts_[index];
     const bool all = selection.size() == rows;
     c.compacted.clear();
-    if (c.pushed && all) {
+    if (all) {
       OwnOutputs(c, rows);
-      c.compacted = c.output;
-      return {c.compacted, true};
+      return {c.output, true};
     }
     for (const auto position : c.pushed ? pushed_output_positions_ : output_positions_) {
       const auto& field = FieldAt(c, position);
       const auto& column = c.slice[position];
-      if (c.owned[position]) {
-        c.compacted.push_back(all ? column : GatherColumn(budget_, field, column, selection, true));
-      } else if (Narrowable(field, column)) {
-        c.compacted.push_back(NarrowGather(budget_, field, column, selection));
+      if (Narrowable(field, column)) {
+        c.compacted.push_back(NarrowDecimal(budget_, field, column, selection.size(), selection));
       } else {
         c.compacted.push_back(GatherColumn(budget_, field, column, selection, true));
       }
@@ -416,6 +381,10 @@ class State final : public ScanState {
     auto& column = c.slice[position];
     if (Narrowable(field, column)) {
       column = NarrowDecimal(budget_, field, column, rows);
+    } else if (!column.validity.size() && !field.type.is_nested() && !field.type.has_byte_offsets() &&
+               field.type != Type::Boolean) {
+      const auto width = ValueBitWidth(field.type) / 8;
+      column = Column(Buffer::Copy(budget_, {column.values.data() + column.offset * width, rows * width}));
     } else {
       Iota(c, rows);
       column = GatherColumn(budget_, field, column, std::span<const uint32_t>(c.rows).first(rows), true);
@@ -485,7 +454,11 @@ class State final : public ScanState {
         if (Narrowable(FieldAt(c, position), c.slice[position])) Own(c, position, rows);
         c.filter.push_back(c.slice[position]);
       }
-      if (!filtering_) OwnOutputs(c, rows);
+      if (borrow_) {
+        for (const auto position : output_positions_) c.output.push_back(c.slice[position]);
+      } else if (!filtering_) {
+        OwnOutputs(c, rows);
+      }
     }
     if (!keys_.empty()) return {ScanStatus::Ready, {}, rows, ordinal, SelectProbeRows(c, rows, work)};
     if (c.pushed) {
@@ -544,6 +517,8 @@ class State final : public ScanState {
   std::shared_ptr<QueryBudget> budget_;
   std::shared_ptr<BudgetResource> resource_;
   const bool filtering_;
+  bool borrow_ = false;
+  uint64_t combine_rows_ = 0;
   const Pushdown pushdown_;
   std::vector<std::string> read_names_;
   std::vector<std::size_t> read_columns_, filter_positions_, output_positions_;

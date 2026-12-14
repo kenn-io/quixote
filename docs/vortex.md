@@ -52,14 +52,18 @@ files. ADBC connections do not support Vortex.
 
 ## How the scan runs
 
-Each file is split into row ranges of 65,536 rows. Scan contexts claim ranges in
-order, and each range is one Vortex scan with the selected columns. The scan
-context calls Vortex itself, so Vortex decodes on Quixote's CPU threads and uses
-as many of them as the query does. Vortex reads the file on its own threads while
-the context waits. Each Arrow batch it returns counts against the query's memory
-budget while the context holds it. Quixote evaluates filters on Vortex's
-buffers in place, and only the rows that pass are copied, into dense columns in
-the budget, as in a Parquet scan; without a filter every row is copied.
+Scan contexts claim 65,536-row ranges in order. Vortex decodes the selected
+columns on Quixote's CPU threads and reads files on its own threads. Each
+Arrow batch counts against the query's memory budget while the context holds
+it. Quixote can evaluate filters on those buffers and copy just the passing
+rows into dense columns. Output that can outlive a scan batch gets its own
+budgeted storage.
+
+An unfiltered aggregate such as `SELECT AVG(id) FROM events` can read
+fixed-width columns directly from the batch. This requires a single result
+group, no distinct aggregates and no decimal inputs. When the input is large
+enough to keep the contexts busy and the query budget allows it, each such
+scan reads up to four adjacent ranges of one file at a time.
 
 Vortex evaluates a scan's filter itself when every predicate has an exact Vortex
 form and the scan reads a string or binary column. Vortex then compares values
@@ -75,8 +79,9 @@ waits there. The scan stops pushing once more than half the rows of its first
 four pushed scans pass, since filtering inside Vortex then saves little. A scan
 that must report source row positions does not push. Vortex 0.93 exports every
 decimal of up to 38 digits as 16-byte `Decimal128`. A decimal of at most 18
-digits is kept in eight bytes, as a Parquet scan does, so comparisons,
-arithmetic and sums on it take the narrow paths.
+digits is kept in eight bytes. When all the selected decimals are valid,
+Quixote omits the validity bitmap even for a nullable column. This lets
+arithmetic and sums process batches without checking each value for nulls.
 
 For eligible joins, Quixote tests the build side's key bitmap or Bloom filter
 on the rows Vortex returns. It checks `Int32`, `Int64` and `Date32` keys before

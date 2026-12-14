@@ -910,6 +910,26 @@ void ConvertedSourcesReleaseEarly() {
   normalized_schema.release(&normalized_schema);
 }
 
+void InlineViews() {
+  // An unaligned, sliced array. Unused bytes in each view are not payload.
+  uint8_t storage[1 + 5 * 16];
+  std::memset(storage, 0xff, sizeof(storage));
+  auto* views = storage + 1;
+  const void* buffers[]{nullptr, views, nullptr};
+  for (const auto& strings : {std::vector<std::string>{"F", "A", "N", "Z"},
+                              std::vector<std::string>{"F", "", "twelve bytes", "Z"}}) {
+    for (size_t i = 0; i < strings.size(); ++i) {
+      const int32_t size = strings[i].size();
+      auto* entry = views + (i + 1) * 16;
+      std::memcpy(entry, &size, 4);
+      std::memcpy(entry + 4, strings[i].data(), size);
+    }
+    ArrowSchema schema{"vu", "v", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+    ArrowArray array{4, 0, 1, 3, 0, buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+    CHECK(Strings(ImportArray(&schema, &array)) == strings);
+  }
+}
+
 void ImportsAndRejects() {
   // string_view: one inline value, one referencing a 20-byte data buffer.
   static const char payload[] = "twenty bytes of text";
@@ -1211,6 +1231,7 @@ void MapDictionaryKeyNullability() {
 }  // namespace converted
 
 int main() {
+  converted::InlineViews();
   converted::ImportsAndRejects();
   converted::ConvertedSourcesReleaseEarly();
   converted::NestedNormalizationAndRollback();

@@ -346,6 +346,7 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
   uint64_t output = 0;
   uint64_t data_bytes = 0;
   int64_t nulls = 0;
+  const uint8_t* inline_views = nullptr;
   const auto charge = [&](uint64_t amount) {
     if (__builtin_add_overflow(output, amount, &output) || output > limits.max_bytes)
       throw EngineError(ErrorCode::ResourceLimit, "converted Arrow column exceeds the memory limit");
@@ -359,7 +360,22 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
   charge(static_cast<uint64_t>(rows) / 8 + 1);
   if (bytes) {
     charge(product(static_cast<uint64_t>(rows) + 1, large ? 8 : 4));
-    if (direct_views) {
+    // Short non-null views need only the length and the twelve inline bytes.
+    // Check every length before taking this path. A negative length, like a
+    // reference to another buffer, goes through the full validation below.
+    if (direct_views && rows && !array->buffers[0] && !limits.cancelled) {
+      inline_views = static_cast<const uint8_t*>(array->buffers[1]) + array->offset * 16;
+      for (int64_t row = 0; row < rows; ++row) {
+        const auto size = Load<uint32_t>(inline_views + row * 16, 0);
+        if (size > 12) {
+          inline_views = nullptr;
+          data_bytes = 0;
+          break;
+        }
+        data_bytes += size;  // Source checked the larger 16-byte input extent.
+      }
+    }
+    if (direct_views && !inline_views) {
       for (int64_t row = 0; row < rows; ++row) {
         check_cancelled(row);
         if (values.IsNull(row)) {
@@ -370,6 +386,8 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
         if (__builtin_add_overflow(data_bytes, size, &data_bytes))
           throw EngineError(ErrorCode::ResourceLimit, "converted Arrow column exceeds the memory limit");
       }
+    }
+    if (direct_views) {
       charge(data_bytes);
     } else {
       for (int64_t row = 0; row < rows; ++row) {
@@ -404,7 +422,21 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
   CheckCode(ArrowArrayReserve(&built.value, rows), "array");
   if (bytes) {
     CheckCode(ArrowBufferReserve(ArrowArrayBuffer(&built.value, 2), static_cast<int64_t>(data_bytes)), "array");
-    if (direct_views)
+    if (inline_views) {
+      auto* offsets = ArrowArrayBuffer(&built.value, 1);
+      auto* data = ArrowArrayBuffer(&built.value, 2);
+      int32_t end = 0;
+      for (int64_t row = 0; row < rows; ++row) {
+        const auto* entry = inline_views + row * 16;
+        std::memcpy(data->data + end, entry + 4, 12);
+        end += Load<int32_t>(entry, 0);
+        std::memcpy(offsets->data + (row + 1) * 4, &end, 4);
+      }
+      offsets->size_bytes += rows * 4;
+      data->size_bytes = end;
+      built.value.length = rows;
+      built.value.null_count = 0;
+    } else if (direct_views)
       AppendBytes<int32_t, true>(values, rows, nulls, &built.value, value_index, check_cancelled);
     else if (large)
       AppendBytes<int64_t>(values, rows, nulls, &built.value, value_index, check_cancelled);

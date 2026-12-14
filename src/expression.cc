@@ -1791,6 +1791,8 @@ BoundPlan BindSort(const BoundPlan& input, const std::vector<SortKey>& keys) {
 
 ScanProjection PruneInput(BoundPlan& plan) {
   ScanProjection projection{!plan.predicates.empty()};
+  projection.scalar_reduction = plan.aggregate && plan.keys.empty() &&
+      std::ranges::none_of(plan.values, [](const auto& value) { return IsDistinctAggregate(value->op); });
   auto remap = [](const auto& expr, std::vector<std::size_t>& columns) {
     return RemapColumns(expr, [&](size_t column) {
       const auto it = std::ranges::find(columns, column);

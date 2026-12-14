@@ -1808,6 +1808,29 @@ Still open at 64 cores:
   correct format and none dropped spans. The SF 0.01 SQL tests check both
   formats against DuckDB with and without declared primary keys when Vortex
   is enabled.
+- **Decimal and fixed-width Vortex scans.** At SF 1, the four Q1 decimals
+  arrived without validity buffers. Narrowing added all-valid bitmaps because
+  the fields allowed nulls. Omitting them let decimal arithmetic use dense
+  batches. Expression evaluation fell from 51% to 6% of sampled CPU. Both
+  flags arrived as UTF-8 views with inline values. Separate thread CPU timers
+  put normalization at 52 ms per query before and 48 ms after. The ledger
+  check took under 0.2 ms with 8, 16 and 32 threads.
+- On shared Linux x86-64, two series of seven randomized pairs against
+  `1bdaf51d` measured SQL through Arrow export with 16 CPU and four I/O
+  threads, one warmup and five timed runs per process. Median paired wall
+  time fell 43% and 42% for Q1 and 17% and 11% for Q6. Q12 took 2% and 3%
+  longer. Across all 14 process medians, Q1 fell from 65.0 to 36.7 ms,
+  still above Parquet's 15.1 ms. All 22 SQL and 22 Python plans matched
+  Parquet. The eight-file ClickBench sample used the same eight million
+  rows in both formats, with just the four referenced columns converted to
+  Vortex. Reading fixed-width inputs directly and combining adjacent ranges
+  cut scan starts from 128 to 32. Paired wall time fell 51% in both Q2
+  series, 15% and 25% for Q3, 44% and 49% for Q6, and 28% and 25% for Q29.
+  Parquet Q12 took 10% and 6% longer. In a Parquet-only repeat it was
+  3% faster and 13% slower, while two copies of the same control differed
+  by −6% and +13%. With 19 timed runs per process, Parquet Q12 was 1%
+  slower in both series. These shared-host runs cannot resolve small
+  regressions. SF 100, full ClickBench and Apple Silicon remain unmeasured.
 - **Runtime join filters.** Quixote checks keys in decoded Vortex buffers
   before copying payload columns. At SF 1, join filters removed rows in 17
   of 22 SQL queries on Vortex and 18 on Parquet. Q17's first join received

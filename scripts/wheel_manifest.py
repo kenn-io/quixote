@@ -85,6 +85,7 @@ VORTEX_SKIPS = {
         "test_round_trip_pyarrow_table",
         "test_columns_and_filter",
         "test_sql_read_vortex_and_copy",
+        "test_decimal_reductions_across_files",
         "test_sql_join_filters_probe_and_keeps_duplicate_matches",
         "test_composite_join_checks_pairs_and_preserves_anti_rows",
         "test_join_with_only_key_bounds_leaves_filtering_to_join",

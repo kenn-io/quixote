@@ -67,6 +67,34 @@ def test_sql_read_vortex_and_copy(session, tmp_path):
 
 
 @requires_vortex
+def test_decimal_reductions_across_files(tmp_path):
+    files = [tmp_path / "a.vortex", tmp_path / "b.vortex"]
+    data = pa.table({
+        "id": [1, 2, 3, 4, 5, 6, 7],
+        "price": pa.array([Decimal(v) if v else None for v in
+                           ("-1.25", "2.50", None, "4.50", "3.75", "-2.25", "1.50")], pa.decimal128(15, 2)),
+        "rate": pa.array([Decimal(v) if v else None for v in
+                          ("0.20", "0.40", "0.50", None, "0.80", "0.40", "0.60")], pa.decimal128(12, 2)),
+    })
+    with make_runtime(cpu_threads=2, io_threads=1, memory_limit="16 MiB") as runtime:
+        with qe.Session(runtime, query_memory_limit="1 MiB") as session:
+            for path, part in zip(files, [data.slice(0, 4), data.slice(4)]):
+                session.from_arrow(part).sink_vortex(path)
+            session.register("items", files)
+            query = session.sql("SELECT sum(price * rate) AS total FROM items WHERE rate >= 0.40 AND id < 7")
+            assert pa.table(query.collect())["total"].to_pylist() == [Decimal("3.1000")]
+            with query.stream(max_contexts=1) as stream:
+                assert pa.table(stream)["total"].to_pylist() == [Decimal("3.1000")]
+            with session.scan_vortex(files).stream(max_contexts=1) as stream:
+                batches = list(stream)
+            assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+            assert runtime.stats()["held_bytes"] > 0
+    assert pa.Table.from_batches([pa.record_batch(batch) for batch in batches]).equals(data)
+    del batches
+    assert runtime.stats()["held_bytes"] == 0
+
+
+@requires_vortex
 def test_sql_join_filters_probe_and_keeps_duplicate_matches(session, tmp_path):
     path = tmp_path / "probe.vortex"
     probe = pa.table({"k": [None, -7, 0, 1, 2, 93, 94], "payload": list("abcdefg")})
