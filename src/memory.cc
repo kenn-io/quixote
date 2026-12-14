@@ -225,6 +225,23 @@ BudgetState::Exact::Exact(BudgetState& state) noexcept : state_(state) {
 }
 BudgetState::Exact::~Exact() { state_.settling.store(false, std::memory_order_seq_cst); }
 
+namespace {
+constexpr uint64_t kLargestFastClaim = uint64_t{1} << 40;
+constexpr uint64_t kLargestBalance = UINT64_MAX - (uint64_t{1} << 57);
+}  // namespace
+
+uint64_t BudgetState::Available() noexcept {
+  // Fast lock-free read: any in-flight overdraw in Claim() wraps `remaining`
+  // above kLargestBalance until the subtraction is undone. Any non-wrapped
+  // value is at most the settled remaining balance, so only a wrapped read
+  // needs to settle under the ledger mutex.
+  const auto free = remaining.load(std::memory_order_acquire);
+  if (free <= kLargestBalance) return free;
+  std::lock_guard lock(ledger->mutex);
+  Exact exact(*this);
+  return remaining.load(std::memory_order_acquire);
+}
+
 bool BudgetState::Claim(uint64_t bytes, bool optional, uint64_t& usage) {
   if (!active.load(std::memory_order_acquire))
     throw EngineError(ErrorCode::Invalid, "query budget is closed");
@@ -233,8 +250,6 @@ bool BudgetState::Claim(uint64_t bytes, bool optional, uint64_t& usage) {
   // once instead. A subtraction that overdraws wraps far above any real
   // balance until it is undone, so a claim that reads such a value, or too
   // few bytes, settles under the ledger mutex.
-  constexpr uint64_t kLargestFastClaim = uint64_t{1} << 40;
-  constexpr uint64_t kLargestBalance = UINT64_MAX - (uint64_t{1} << 57);
   bool claimed = false;
   if (bytes <= kLargestFastClaim) {
     claiming.fetch_add(1, std::memory_order_seq_cst);

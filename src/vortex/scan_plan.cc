@@ -756,13 +756,9 @@ class State final : public ScanState {
   }
 
   uint64_t Available() const {
-    // Conversion storage is not charged to the budget; read the settled
-    // remaining balance under the ledger mutex so concurrent overdraw claims
-    // cannot expose a wrapped uint64_t.
-    auto& state = *budget_->state();
-    std::lock_guard lock(state.ledger->mutex);
-    BudgetState::Exact exact(state);
-    return state.remaining.load(std::memory_order_relaxed);
+    // Conversion storage is not charged to the budget; read a non-wrapped
+    // balance lock-free so Vortex pulls do not stall concurrent allocations.
+    return budget_->state()->Available();
   }
 
   std::shared_ptr<const Files> files_;

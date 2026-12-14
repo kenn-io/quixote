@@ -152,6 +152,48 @@ void ClaimsThatFitSucceedBesideClaimsThatDoNot() {
   CHECK(ledger->stats().working_live_bytes == 0);
 }
 
+void AvailableNeverExposesWrappedOverdraw() {
+  constexpr uint64_t limit = 4096, chunk = 512;
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, limit);
+  const auto state = budget->state();
+  CHECK(state->Available() == limit);
+  CHECK(state->Reserve(chunk, true));
+  CHECK(state->Available() == limit - chunk);
+  state->ReleaseWorking(chunk);
+  CHECK(state->Available() == limit);
+
+  std::atomic<bool> stop{false};
+  std::atomic<int> overflowed{0}, oversized{0};
+  std::vector<std::thread> workers;
+  for (int i = 0; i < 6; ++i) workers.emplace_back([&, i] {
+    while (!stop.load(std::memory_order_relaxed)) {
+      if (state->Reserve(limit + 1024 + i, true)) overflowed.fetch_add(1);
+      oversized.fetch_add(1, std::memory_order_relaxed);
+    }
+  });
+  for (int i = 0; i < 2; ++i) workers.emplace_back([&] {
+    while (!stop.load(std::memory_order_relaxed)) {
+      if (state->Reserve(chunk, true)) state->ReleaseWorking(chunk);
+    }
+  });
+  auto read_available = [&] {
+    for (int i = 0; i < 50000; ++i) {
+      if (state->Available() > limit) overflowed.fetch_add(1);
+    }
+  };
+  std::thread reader_a(read_available), reader_b(read_available);
+  reader_a.join();
+  reader_b.join();
+  stop = true;
+  for (auto& worker : workers) worker.join();
+  CHECK(oversized.load() > 0 && overflowed.load() == 0);
+  CHECK(state->Available() == limit);
+  CHECK(budget->RestrictRemaining(1024));
+  CHECK(state->Available() == 1024);
+  CHECK(ledger->stats().working_live_bytes == 0);
+}
+
 void CloseDuringAllocation() {
   struct BlockingResource : std::pmr::memory_resource {
     std::latch entered{1}, release{1};
@@ -744,6 +786,7 @@ int main() {
     ContextsShareOneResource();
     ExportWhileOtherThreadsFree();
     ClaimsThatFitSucceedBesideClaimsThatDoNot();
+    AvailableNeverExposesWrappedOverdraw();
     CloseDuringAllocation();
     return 0;
   } catch (const std::exception& error) {

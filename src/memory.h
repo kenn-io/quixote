@@ -76,6 +76,7 @@ struct BudgetState {
   virtual ~BudgetState() = default;
   virtual bool Reserve(uint64_t bytes, bool optional = false);
   bool Claim(uint64_t bytes, bool optional, uint64_t& usage);
+  uint64_t Available() noexcept;
   void ReleaseWorking(uint64_t bytes) noexcept;
   BudgetState(std::shared_ptr<MemoryLedger> ledger, uint64_t limit, uint64_t reservation);
   std::shared_ptr<MemoryLedger> ledger;
