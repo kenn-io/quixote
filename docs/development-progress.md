@@ -608,8 +608,21 @@ Still open at 64 cores:
 - Q13 still allocates 64 × 30 MiB per-context dense count arrays (1.92 GiB,
   ~693k minor page faults, ~187 ms merge), saturating L3/DRAM during the
   `orders` scan.
-- Q21's late `SharedResult` replay into the final semi-join runs near 1 core
-  for ~150 ms across 6,645 small batches.
+
+### Shared replay into Q21's final semi-join
+
+Workers combine small fixed-width batches once in source order before either
+reader starts. In 64-core SF 100 Parquet profiles, each reader took 228 batches
+instead of 6,647. The unordered semi-join kept those batches together through
+the probe and passed the same 396,100 rows to the supplier join. Queries with
+at most eight contexts or too little spare memory keep the original batches.
+
+On one Linux x86-64 host, the hand-written Q21 plan at `691dd601` took
+867 ms at 64 physical cores, down from 936 ms at `c9653b65`. Voluntary context
+switches fell from 174,477 to 95,368. At eight cores, wall time was flat
+(3,179 to 3,170 ms). These are medians across two series of seven alternating
+pairs with four I/O threads and two timed runs after warmup per block.
+All results matched DuckDB. These diagnostics cover only this host and plan.
 
 ## SQL frontend and ADBC (shipped in `0.2.0`, planner work in progress)
 

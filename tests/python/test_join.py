@@ -459,17 +459,14 @@ def test_compact_integer_build_with_holes_and_duplicates(workers):
         assert runtime.stats()["active_reserved_bytes"] == 0
 
 
-@pytest.mark.parametrize(("contexts", "spill", "batches_in"), [(8, False, 6), (16, False, 2), (16, True, 2)])
-def test_shared_join_replays_small_batches_in_order(tmp_path, contexts, spill, batches_in):
+@pytest.mark.parametrize(("contexts", "batches_in"), [(8, 6), (16, 2)])
+def test_shared_join_replays_small_batches_in_order(contexts, batches_in):
     schema = pa.schema([("k", pa.int64()), ("v", pa.int32()), ("flag", pa.bool_())])
     data = pa.record_batch([[9, 1, 3, None, 3, 5, 1], [0, 10, None, 20, 30, 50, 11],
                             [False, True, None, False, False, True, False]], schema=schema)
     batches = [data.slice(1, 2), data.slice(3, 0), data.slice(3, 2), data.slice(5)]
     reader = pa.RecordBatchReader.from_batches(schema, batches)
-    with (
-        make_runtime(cpu_threads=4, spill_directory=tmp_path if spill else None) as runtime,
-        qe.Session(runtime) as session,
-    ):
+    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
         shared = session.from_arrow(reader)
         result = shared.join(shared, "k", how="semi").collect(profile=True, max_contexts=contexts)
         join, = [op for op in result.profile.operators if op["name"] == "HashJoin"]
@@ -480,6 +477,27 @@ def test_shared_join_replays_small_batches_in_order(tmp_path, contexts, spill, b
     assert pa.table(result).to_pydict() == {
         "k": [1, 3, 3, 5, 1], "v": [10, None, 30, 50, 11], "flag": [True, None, False, True, False],
     }
+
+
+@pytest.mark.parametrize(("limit", "spills"), [("32 MiB", False), ("4 MiB", True)])
+def test_shared_replay_with_spillable_probe(tmp_path, limit, spills):
+    batches = [pa.record_batch({"k": keys}) for keys in ([5, None, 1], [20, 6, 4], [100, 3, 9])]
+    reader = pa.RecordBatchReader.from_batches(batches[0].schema, batches)
+    build = pa.record_batch({"k": range(4096)})
+    with make_runtime(cpu_threads=4, spill_directory=tmp_path) as runtime, qe.Session(runtime) as session:
+        shared = session.from_arrow(reader)
+        right = session.from_arrow(pa.Table.from_batches([build] * 16))
+        probe = shared.join(right, "k", how="semi")
+        result = probe.join(shared, "k", how="semi").sort("k").collect(
+            max_contexts=16, memory_limit=limit, profile=True
+        )
+        # The first join takes 16 build batches and one combined probe batch.
+        join = next(op for op in result.profile.operators if op["name"] == "HashJoin")
+        assert join["batches_in"] == 17
+        assert (join["spill_bytes_written"] > 0) == spills
+        assert pa.table(result)["k"].to_pylist() == [1, 3, 4, 5, 6, 9, 20, 100]
+        assert runtime.stats()["spilled_bytes"] == runtime.stats()["working_live_bytes"] == 0
+        assert not list(tmp_path.iterdir())
 
 
 def test_shared_semi_join_keeps_replay_batch_through_unordered_probe():
