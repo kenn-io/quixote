@@ -90,6 +90,7 @@ VORTEX_SKIPS = {
         "test_decimal_reductions_across_files",
         "test_sql_join_filters_probe_and_keeps_duplicate_matches",
         "test_composite_join_checks_pairs_and_preserves_anti_rows",
+        "test_deferred_composite_join_aligns_payload_across_files",
         "test_join_with_only_key_bounds_leaves_filtering_to_join",
         "test_overwrite_rule",
         "test_pathlike_and_list",

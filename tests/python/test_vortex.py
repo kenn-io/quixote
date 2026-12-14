@@ -176,6 +176,23 @@ def test_composite_join_checks_pairs_and_preserves_anti_rows(session, tmp_path):
 
 
 @requires_vortex
+def test_deferred_composite_join_aligns_payload_across_files(session, tmp_path):
+    paths = [tmp_path / f"probe-{n}.vortex" for n in range(3)]
+    for path, keys, values in zip(paths, [[None, 9, 8], [1, 9, 7], [1, 101, 101]],
+                                  [["a", "b", "c"], ["d", "e", "f"], ["g", None, "i"]]):
+        session.from_arrow(pa.table({"payload": values, "b": pa.array([2, 2, 102], pa.int32()),
+                                     "a": keys})).sink_vortex(path)
+    build = pa.table({"a": [1, 1, 101], "b": pa.array([2, 2, 102], pa.int32()), "v": [1, 2, 3]})
+    result = (session.scan_vortex(paths).join(session.from_arrow(build), on=["a", "b"])
+              .select(qe.col("a"), qe.col("payload"), qe.col("v")).collect(profile=True))
+    assert pa.table(result).to_pydict() == {"a": [1, 1, 1, 1, 101], "payload": ["d", "d", "g", "g", "i"],
+                                           "v": [1, 2, 1, 2, 3]}
+    scan, = [op for op in result.profile.operators if op["name"] == "VortexScan"]
+    assert (scan["runtime_filter_rows_in"], scan["runtime_filter_rows_pruned"]) == (9, 5)
+    assert sum(span["rows"] for span in result.profile.spans if span["name"] == "VortexScan.DeferredPayload") == 4
+
+
+@requires_vortex
 def test_join_with_only_key_bounds_leaves_filtering_to_join(session, tmp_path):
     path = tmp_path / "bounds.vortex"
     session.from_arrow(pa.table({"k": [None, 0, 1, 2, 3, 4]})).sink_vortex(path)

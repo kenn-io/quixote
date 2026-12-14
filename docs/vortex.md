@@ -105,13 +105,23 @@ decimals are valid, Quixote omits the validity bitmap even for a nullable
 column. This lets arithmetic and sums process batches without checking each
 value for nulls.
 
-For eligible joins, Quixote tests the build side's key bitmap or Bloom filter
-on the rows Vortex returns. It checks `Int32`, `Int64` and `Date32` keys before
-copying the other columns. Null keys fail the test. The join still checks
-candidate pairs for composite keys and preserves duplicate matches. When
+For eligible joins, Quixote reads the `Int32`, `Int64` or `Date32` keys first
+and tests the build side's bitmap or Bloom filter. Null keys fail the test.
+The join still checks composite keys and preserves duplicate matches. When
 the build supplies only minimum and maximum keys, the scan skips this step.
-These checks reduce copying and join work. Vortex still reads and decodes
-the selected columns.
+
+The scan requests the other columns only at the surviving file positions.
+It skips that read entirely if no key passes. A filter with a pushed condition
+and two literal searches on different columns can also defer the second
+column. For example, after testing `phrase <> ''`, Quixote can test
+`title LIKE '%term%'` before requesting `url` for `url NOT LIKE '%site%'`.
+It gets the pushed condition as a Boolean column to preserve file positions.
+
+These scans usually combine two ranges, or up to four for joins with enough
+work and memory. Once four such reads finish, Quixote returns to a single
+pass for subsequent reads if more than one fifth of source rows have needed
+the other columns. Scans that need source positions or already fetch by
+position skip this optimization.
 
 ## Compare TPC-H results and profiles
 
@@ -147,7 +157,11 @@ In a filtered profile, `VortexScan` counts source rows and `Filter` reports
 how many passed, including predicates evaluated by Vortex. The trace spans
 `VortexScan.PushedRead` and `VortexScan.Read` count the rows Vortex returned
 with and without filter pushdown, before Quixote applies any remaining
-predicates. They include decoding and Arrow conversion.
+predicates. They include decoding and Arrow conversion. When the scan
+defers columns, these spans cover the first columns and the selection.
+`VortexScan.Predicate` counts rows evaluated for a Boolean column, and
+`VortexScan.DeferredPayload` counts rows returned for the other columns.
+These counts do not measure how many compressed blocks Vortex decoded.
 On `VortexScan`, `runtime_filter_rows_in` counts rows tested by join filters
 and `runtime_filter_rows_pruned` counts the rows they rejected. A later join
 can test surviving rows again, so the first counter can exceed the source

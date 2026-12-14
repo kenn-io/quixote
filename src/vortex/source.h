@@ -26,6 +26,7 @@ class FileSource {
   const Field& Select(const std::string& name) const;
   // Every column; throws for the first unsupported one.
   Schema schema() const;
+  PartitionHandle Scan(const vx_scan_options& options) const;
   uint64_t rows() const noexcept { return rows_; }
   const std::string& path() const noexcept { return path_; }
   const vx_data_source* get() const noexcept { return source_.get(); }

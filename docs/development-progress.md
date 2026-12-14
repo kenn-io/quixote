@@ -1853,14 +1853,32 @@ Still open at 64 cores:
   Q2, Q6 and Q27. Shared-host timing cannot rule out small regressions.
   All 44 SF 1 SQL and Python results matched Parquet. SF 100, full
   ClickBench and Apple Silicon remain unmeasured for this change.
+- **Deferred Vortex columns.** A scan can now request the remaining columns
+  by file position after testing join keys or the first of two string searches.
+  With Vortex 0.93.0 at SF 1, Q17 requested payload for 6,088 of 6,001,215
+  rows and Q12 for 48,896 of 1,500,000 orders. Q12 already pushed the full
+  `lineitem` predicate and exported 30,988 rows. On eight million ClickBench
+  rows, Q22 read 1,323,519 titles and requested URLs for 1,052 rows.
+  The counts measure rows returned by Vortex. Compressed blocks can contain
+  additional rows.
+- On shared Linux x86-64 with 16 CPU and four I/O threads, median wall
+  time against `87ca91f8` fell from 11.1 to 8.1 ms on Q17, 17.2 to 15.7 ms
+  on Q12 and 120.6 to 64.8 ms on Q22. Q4 changed little (11.9 to 11.7 ms)
+  and took longer at 32 threads (11.7 to 12.8 ms). At eight threads Q21,
+  which kept the original scan, rose from 74.9 to 81.2 ms.
+  Each median covers two series of seven pairs, one warmup and three timed
+  runs per process, through Arrow export. With 19 timed runs per process
+  the Q21 loss did not repeat (72.3 to 70.9 ms). SF 1 results matched
+  Parquet on all 22 SQL queries and all 22 Python plans. SF 100, full
+  ClickBench and Apple Silicon still need measurement.
 - **Runtime join filters.** Quixote checks keys in decoded Vortex buffers
-  before copying payload columns. At SF 1, join filters removed rows in 17
-  of 22 SQL queries on Vortex and 18 on Parquet. Q17's first join received
+  before copying payload columns. In the earlier SF 1 study, filters removed rows
+  in 17 of 22 SQL queries on Vortex and 18 on Parquet. Q17's first join received
   6,088 of 6,001,215 `lineitem` rows. In Q19, Vortex returned 128,371 rows
   after predicate pushdown. Quixote sent 323 to the join, which produced
-  121 rows. Both probe counts now match Parquet. The scan still pays for
-  Vortex decoding. Checking bounds alone rejected no rows in Q14 and cost
-  11% more wall time in three pilot pairs, so the scan skips those checks.
+  121 rows. Both probe counts matched Parquet. Checking bounds alone
+  rejected no rows in Q14 and cost 11% more wall time in three pilot pairs,
+  so the scan skips those checks.
 - On shared Linux x86-64, two series of seven randomized pairs against
   `1a6d953b` measured SF 1 SQL through Arrow export, with eight CPU and four
   I/O threads, one warmup and four timed runs per process. All answers matched
