@@ -600,6 +600,74 @@ and 16% less time. With uniform keys, wall time changed by −2.8% and
 +0.2% but CPU time rose 7.9% and 6.0%. These runs do not establish
 whether the earlier loss on Apple Silicon remains.
 
+### Narrow integer averages
+
+`AVG` of signed and unsigned 8-, 16- and 32-bit integers keeps its total
+in the existing 64-bit accumulator beside the non-null count. This saves
+32 bytes per live group per average. Through 2³² values the total fits
+when read with the input's signedness. Longer groups store a 128-bit
+total separately. Partial merges and spill records preserve that total
+until the final division. Decimal and 64-bit integer averages keep their
+wide sums.
+
+ClickBench Q32 groups 99,997,497 rows by `WatchID` and `ClientIP` and
+averages the 16-bit `ResolutionWidth`. With spill enabled the engine
+reuses partition tables, so the peak saving depends on how many groups
+are live at once. Medians compare `c2cf57fc` → `ea730003` on a Linux
+x86-64 Threadripper PRO 5995WX.
+
+| Q32 | 64 cores | 16 cores | 8 cores |
+| --- | ---: | ---: | ---: |
+| Wall ms | 1,414 → 861 | 1,331 → 1,185 | 1,941 → 1,801 |
+| Paired wall change by series | −39.9%, −40.4% | −14.3%, −13.1% | −4.6%, −7.9% |
+| Peak working MiB | 8,570 → 7,500 | 4,234 → 3,848 | 4,047 → 3,666 |
+| Peak RSS MiB | 8,454 → 6,945 | 4,220 → 3,839 | 4,180 → 3,798 |
+| Minor faults | 2,444,649.5 → 1,379,437.5 | 1,037,622.5 → 916,471.5 | 947,384 → 919,857.5 |
+| User CPU ms | 17,043 → 15,514 | 12,642 → 11,676 | 12,147 → 11,247 |
+| System CPU ms | 11,740 → 6,143 | 2,596 → 2,281 | 2,173 → 2,060 |
+| Voluntary switches | 57,000 → 37,611.5 | 6,843 → 6,727.5 | 3,517.5 → 3,264.5 |
+
+Each series warmed both builds, then alternated order over seven pairs.
+The second series reversed the starting order. Each process used
+`taskset` on CPUs 0–63, 0–15 or 0–7, one thread per physical core,
+four I/O threads, a 16 GiB query limit and a 16 GiB spill limit.
+Both builds used the Parquet profile preset with GCC 15.2 and `-O2`.
+The new build won 40 of 42 pairs. It lost one pair each at 16 and
+eight cores by 1.2% and 2.5%. One 64-core control spilled 39,312 bytes.
+Background load at 64 cores ranged up to 7.7 CPUs including SMT siblings.
+
+Without a spill directory, Q32 used radix grouping. One profiled run
+per build with a 32 GiB query limit used 13,142 → 9,443 MiB at 64 cores,
+13,343 → 9,349 MiB at 16 and 13,393 → 9,391 MiB at eight.
+
+Separate spill-enabled `perf` profiles showed group lookup and numeric
+partition replay dominating the work. Across all three core counts just
+one candidate CPU sample included `AccumulateExtended`. At 64 cores,
+switches with recognizable wait frames fell from 22,384 to 5,263,
+including 3,591 → 29 in `ThreadPool::Submit` and 1,731 → 34 in
+`RuntimeState::Complete`. Such switches rose from 1,540 to 1,640 at
+16 cores and 1,280 to 1,359 at eight. Kernel symbols were unavailable.
+The counts do not measure blocked time or establish a cause.
+
+Two warm pairs in opposite orders also covered ClickBench Q12, Q13,
+Q18, Q33 and Q34 and TPC-H SF100 Q01, Q06 and Q13 at each core count.
+In seven more pairs at 64 cores the initial slowdowns on ClickBench
+Q12, Q33, Q34 and TPC-H Q06 reversed. ClickBench Q18 still took 2.45%
+longer (1,171 → 1,191 ms). At 16 cores TPC-H Q06 took 2.11% longer
+in seven more pairs, ranging from −7.7% to +40.6%. Neither query uses
+`AVG`. The cause remains open.
+
+Casting Q32's average input to `INTEGER` separately exercised the 32-bit
+case. Both 64-core pairs spilled about 4.2 GB per run. Wall time fell
+15.3% and 21.1% and median peak RSS fell from 8,311 to 7,170 MiB.
+Peak working memory rose in one pair and fell in the other.
+
+All 43 ClickBench queries passed at zero tolerance, including checks
+against the reference rows tied at the Q32 limit. All 22 TPC-H SF100
+queries passed. Only Q01 needed tolerance. Both builds produced the
+same decimal discount average, one floating-point step below DuckDB
+for one group. Apple Silicon was not measured.
+
 ### Smaller spill records for numeric groups
 
 Partition handoffs and spill files now use four bytes per count and four more
