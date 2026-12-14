@@ -2,6 +2,7 @@
 #include "shared_subplan.h"
 #include "column_pruning.h"
 #include "scan_predicate.h"
+#include "sort.h"
 #include <algorithm>
 #include <numeric>
 #include <unordered_map>
@@ -32,6 +33,99 @@ Batch OwnSharedBuffers(const std::shared_ptr<QueryBudget>& budget, BudgetResourc
   }
   if (owned.empty()) return batch;
   return MakeSinkBatch(budget, batch.schema(), batch.num_rows(), owned);
+}
+
+namespace {
+bool CanPackReplay(const Table& table, uint64_t available) {
+  // The join probes up to 4096 rows at a time. Avoid copying full batches
+  // or variable-width rows whose payloads have no fixed bound.
+  const auto batches = table.batches().size();
+  if (batches < 2 || !table.num_rows() || table.num_rows() / batches >= 4096) return false;
+  // The sealed input stays alive until every copy finishes. Allow for the
+  // new table and gather indices even if all ranges run concurrently.
+  const auto allowance = available / 4;
+  WorkingBound bytes(allowance);
+  bytes.Add(batches, sizeof(Batch));
+  bytes.Add(table.num_rows(), sizeof(SortRow));
+  for (const auto& field : table.schema().fields) {
+    if (field.type.has_byte_offsets() || field.type.is_nested()) return false;
+    bytes.Add(batches, sizeof(Column));
+    bytes.Add(table.num_rows(), (ValueBitWidth(field.type) + 7) / 8 + field.nullable);
+  }
+  return bytes.bytes() < allowance;
+}
+
+Batch PackReplay(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
+                 std::span<const Batch> run, uint64_t count) {
+  std::pmr::vector<SortRow> rows(resource);
+  rows.reserve(count);
+  for (size_t b = 0; b < run.size(); ++b)
+    for (size_t row = 0; row < run[b].num_rows(); ++row) rows.push_back({b, row});
+  return MaterializeRows(budget, resource, run.front().schema(), run, rows, true);
+}
+}  // namespace
+
+InvokeResult SharedResult::Publish(QueryState& query, InvokeResult result) {
+  std::optional<Table> retired;
+  std::unique_lock lock(output->mutex);
+  if (!output->table || output->finished || query.IsTerminal()) return result;
+  const auto& table = *output->table;
+  const auto batches = table.batches();
+  if (coalesce && !packed) {
+    auto budget = query.budget();
+    coalesce = CanPackReplay(table, budget->state()->Available());
+    if (coalesce) {
+      resource = std::make_shared<BudgetResource>(budget);
+      packed.emplace(resource.get());
+      try {
+        packed->reserve(batches.size());
+      } catch (const EngineError& e) {
+        if (e.code() != ErrorCode::ResourceLimit) throw;
+        coalesce = false;
+      }
+    }
+  }
+  if (coalesce) {
+    if (next == batches.size()) return InvokeResult::Waiting;
+    // Reserve a slot in source order before dropping the lock. Workers copy
+    // disjoint runs once, regardless of how many readers replay the table.
+    const auto slot = packed->size();
+    const auto begin = next;
+    packed->push_back(batches[next]);
+    uint64_t count = batches[next++].num_rows();
+    while (next < batches.size() && next - begin < 32 && count < kReplayRows &&
+           batches[next].num_rows() <= kReplayRows - count)
+      count += batches[next++].num_rows();
+    const auto run = batches.subspan(begin, next - begin);
+    if (run.size() > 1 && count) {
+      ++active;
+      lock.unlock();
+      std::optional<Batch> batch;
+      try {
+        ProfileScope phase(output->op);
+        batch = PackReplay(query.budget(), resource.get(), run, count);
+      } catch (const EngineError& e) {
+        // Another pipeline may have used the spare budget. The original
+        // table remains intact until every copy succeeds.
+        if (e.code() != ErrorCode::ResourceLimit) throw;
+      }
+      lock.lock();
+      --active;
+      if (batch) (*packed)[slot] = std::move(*batch);
+      else coalesce = false;
+    }
+    if (coalesce && next < batches.size()) return InvokeResult::Ready;
+  }
+  if (active) return InvokeResult::Waiting;
+  if (coalesce) {
+    auto combined = MakeTable(table.schema(), resource, std::move(*packed));
+    retired.swap(output->table);
+    output->table.emplace(std::move(combined));
+  }
+  packed.reset();
+  output->finished = true;
+  output->Notify();
+  return result;
 }
 
 size_t SourceReplay::AddReader(std::shared_ptr<OutputState> output) {
@@ -272,7 +366,7 @@ class SharedPlanner {
   // evaluation could differ must be shared: its readers then see the same rows, and so
   // does every unshared node above it. A stream that feeds a union is the exception. Its
   // readers replay it batch by batch, which also serves an unbounded stream under a LIMIT.
-  JoinChild Build(bool optional) {
+  JoinChild Build(bool optional, size_t contexts) {
     // Visit consumers first. A materialized producer reads each input once,
     // while a fused node passes all of its readers through to its inputs.
     uses_.at(order_.back()).readers = 1;
@@ -322,6 +416,9 @@ class SharedPlanner {
       if (use.share) {
         auto shared = std::make_shared<SharedResult>();
         shared->output->internal_sink = true;
+        // At low concurrency the copy costs as much as the channel traffic
+        // it saves. Keep streaming limits on their original batch boundaries.
+        shared->coalesce = optional && contexts > 8;
         producers.push_back({result.input, result.plan, shared});
         result = {std::make_shared<Input>(plan.schema, shared),
                   std::make_shared<BoundPlan>(BindInput(plan.schema))};
@@ -355,7 +452,7 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
     SharedPlanner planner;
     planner.Visit(data);
     if (planner.has_repeated_node) {
-      auto built = planner.Build(data.input->join && !planner.streaming_limit);
+      auto built = planner.Build(data.input->join && !planner.streaming_limit, contexts);
       if (!planner.producers.empty()) {
         root = std::move(built);
         producers = std::move(planner.producers);

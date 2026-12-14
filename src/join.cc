@@ -3103,7 +3103,13 @@ class JoinState {
       } else {
         local.left = current_;
         local.begin = position_;
-        const auto quantum = plan_.filter ? kLookup : kPairs;
+        // A semi/anti probe keeps at most one copy of each input row.
+        // Keep a shared replay batch together through the membership test
+        // when the channel has room and no ordered window has to retain it.
+        auto quantum = plan_.filter ? kLookup : kPairs;
+        if (!plan_.filter && LeftOnly(plan_.type) && !ordered && left.max_buffered > 1 &&
+            plan_.left.input->shared && plan_.left.input->shared->coalesce)
+          quantum = SharedResult::kReplayRows;
         local.count = std::min<uint64_t>(quantum, current_->num_rows() - position_);
         position_ += local.count;
         if (position_ == current_->num_rows()) current_.reset();

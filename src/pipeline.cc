@@ -4567,15 +4567,9 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         continue;
       }
       const auto& invoke = active.empty() ? stage.invoke : active.back()->invocations[stage.branch_offset];
-      const auto result = invoke(query, index);
+      auto result = invoke(query, index);
       flush_deferred();
-      if (stage.producer) {
-        std::lock_guard lock(stage.output->mutex);
-        if (stage.output->table && !stage.output->finished) {
-          stage.output->finished = true;
-          stage.output->Notify();
-        }
-      }
+      if (stage.producer) result = stage.producer->Publish(query, result);
       if (stage.output->limit_reached.exchange(false)) {
         for (auto j = stage.begin; j < i; ++j) {
           auto& previous = (*stages)[j];

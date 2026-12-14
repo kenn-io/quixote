@@ -131,6 +131,15 @@ struct SharedResult {
   std::shared_ptr<OutputState> output = std::make_shared<OutputState>();
   std::atomic<bool> requested{false};
   size_t readers = 0;
+  static constexpr uint32_t kReplayRows = 32768;
+  // Set during planning, finalized before any reader acquires the table.
+  bool coalesce = false;
+  InvokeResult Publish(QueryState& query, InvokeResult result);
+
+ private:
+  std::shared_ptr<BudgetResource> resource;
+  std::optional<std::pmr::vector<Batch>> packed;
+  size_t next = 0, active = 0;
 };
 Batch OwnSharedBuffers(const std::shared_ptr<QueryBudget>&, BudgetResource*, Batch, bool copy_all = false);
 struct SharedProducer {

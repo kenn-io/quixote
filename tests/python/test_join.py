@@ -459,6 +459,80 @@ def test_compact_integer_build_with_holes_and_duplicates(workers):
         assert runtime.stats()["active_reserved_bytes"] == 0
 
 
+@pytest.mark.parametrize(("contexts", "spill", "batches_in"), [(8, False, 6), (16, False, 2), (16, True, 2)])
+def test_shared_join_replays_small_batches_in_order(tmp_path, contexts, spill, batches_in):
+    schema = pa.schema([("k", pa.int64()), ("v", pa.int32()), ("flag", pa.bool_())])
+    data = pa.record_batch([[9, 1, 3, None, 3, 5, 1], [0, 10, None, 20, 30, 50, 11],
+                            [False, True, None, False, False, True, False]], schema=schema)
+    batches = [data.slice(1, 2), data.slice(3, 0), data.slice(3, 2), data.slice(5)]
+    reader = pa.RecordBatchReader.from_batches(schema, batches)
+    with (
+        make_runtime(cpu_threads=4, spill_directory=tmp_path if spill else None) as runtime,
+        qe.Session(runtime) as session,
+    ):
+        shared = session.from_arrow(reader)
+        result = shared.join(shared, "k", how="semi").collect(profile=True, max_contexts=contexts)
+        join, = [op for op in result.profile.operators if op["name"] == "HashJoin"]
+        assert join["build_rows"] == join["probe_rows"] == 6
+        # Each reader gets either the three nonempty batches or one combined batch.
+        assert join["batches_in"] == batches_in
+        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+    assert pa.table(result).to_pydict() == {
+        "k": [1, 3, 3, 5, 1], "v": [10, None, 30, 50, 11], "flag": [True, None, False, True, False],
+    }
+
+
+def test_shared_semi_join_keeps_replay_batch_through_unordered_probe():
+    # A reduction allows unordered output. The replay spans several lookup
+    # blocks and exceeds a normal 4096-row join output range.
+    batch = pa.record_batch({"k": list(range(2048))})
+    reader = pa.RecordBatchReader.from_batches(batch.schema, [batch] * 3)
+    with make_runtime(cpu_threads=4, memory_limit="2 GiB") as runtime, qe.Session(runtime) as session:
+        shared = session.from_arrow(reader)
+        count = shared.join(shared, "k", how="semi").select(qe.col("k").count().alias("n"))
+        result = count.collect(profile=True, max_contexts=16, memory_limit="2 GiB")
+        join, = [op for op in result.profile.operators if op["name"] == "HashJoin"]
+        assert join["batches_out"] == 1
+        assert pa.table(result).to_pydict() == {"n": [6144]}
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_shared_replay_retains_order_across_runs(cancel):
+    # One full run of small batches and a short tail. Keep the first output
+    # alive while the other run drains or the query is cancelled.
+    expected = list(reversed(range(35)))
+    batches = [pa.record_batch({"k": [i]}) for i in expected]
+    reader = pa.RecordBatchReader.from_batches(batches[0].schema, batches)
+    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
+        shared = session.from_arrow(reader)
+        with shared.join(shared, "k", how="semi").stream(max_contexts=16) as stream:
+            first = next(stream)
+            assert 1 < first.num_rows < len(batches)
+            if cancel:
+                session.cancel()
+                with pytest.raises(qe.CancelledError):
+                    next(stream)
+            else:
+                tail = [pa.record_batch(b) for b in stream]
+        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+    keys = pa.record_batch(first)["k"].to_pylist()
+    assert keys == expected[:first.num_rows]
+    if not cancel:
+        assert keys + pa.Table.from_batches(tail)["k"].to_pylist() == expected
+
+
+def test_shared_join_replay_expression_error_drains():
+    schema = pa.schema([("k", pa.int64())])
+    batches = [pa.record_batch([[key]], schema=schema) for key in (5, 2, 128)]
+    reader = pa.RecordBatchReader.from_batches(schema, batches)
+    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
+        shared = session.from_arrow(reader)
+        probe = shared.select("k", qe.col("k").cast(qe.Type.int8).alias("v"))
+        with pytest.raises(ValueError, match="overflow"):
+            probe.join(shared, "k", how="semi").collect(max_contexts=16)
+        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+
+
 def test_shared_projection_keeps_unused_expressions_lazy():
     from decimal import Decimal
 
@@ -501,7 +575,7 @@ def test_shared_projection_preserves_validity_only_count():
     assert result.to_pydict() == {"a": [2], "b": [2]}
 
 
-@pytest.mark.parametrize("workers", [1, 8])
+@pytest.mark.parametrize("workers", [1, 8, 16])
 def test_nested_shared_stream_retains_arrow_results(workers):
     batches = [pa.record_batch({"k": [i, None], "v": [f"row-{i}", None]}) for i in range(64)]
     with make_runtime(cpu_threads=workers) as runtime, qe.Session(runtime) as session:
