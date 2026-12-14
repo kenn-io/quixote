@@ -115,14 +115,21 @@ class StringPool {
   size_t indexed_ = 0;
 };
 struct Moments { double mean, m2; };
-// A nonempty string or statistical accumulator indexes its own arena in sum.
-// Ordinary sums and counts keep their two-word group layout.
+// The operation and count determine which value sum indexes. Sharing the
+// numeric arena keeps a rare large average from growing every scan's scratch.
 struct AggregateStorage {
-  explicit AggregateStorage(std::pmr::memory_resource* resource)
-      : strings(resource), moments(resource), large_averages(resource) {}
+  union Numeric {
+    Moments moments;
+    Int128 total;
+  };
+  explicit AggregateStorage(std::pmr::memory_resource* resource) : strings(resource), numbers(resource) {}
   std::pmr::vector<std::pmr::string> strings;
-  std::pmr::vector<Moments> moments;
-  std::pmr::vector<Int128> large_averages;
+  std::pmr::vector<Numeric> numbers;
+
+  size_t Keep(Numeric value) {
+    numbers.push_back(value);
+    return numbers.size() - 1;
+  }
 };
 
 // ANY_VALUE never changes the string it keeps, so groups that keep the same

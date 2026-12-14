@@ -1676,9 +1676,9 @@ void PutPartial(Record& record, const GroupState& group, size_t row, bool try_sh
     const auto& acc = accs[c];
     const auto& expr = *group.plan.values[c];
     record.Put(acc);
-    if (IsVariance(expr.op) && acc.count) record.Put(group.aggregate_storage.moments[acc.sum]);
+    if (IsVariance(expr.op) && acc.count) record.Put(group.aggregate_storage.numbers[acc.sum].moments);
     if (acc.count > kInlineAverageRows && NarrowAverage(expr))
-      record.Put(group.aggregate_storage.large_averages[acc.sum]);
+      record.Put(group.aggregate_storage.numbers[acc.sum].total);
     if ((expr.type.has_byte_offsets() || expr.type.is_nested()) && acc.count)
       record.PutText(group.aggregate_storage.strings[acc.sum]);
     if (WideAggregate(expr)) {
@@ -2192,20 +2192,15 @@ void GroupState::MergePartialPayload(size_t id, std::string_view record, uint8_t
     state.decimal_sums_.resize(decimal_count_);
   }
   auto& partial = *full;
-  partial.aggregate_storage.moments.clear();
-  partial.aggregate_storage.large_averages.clear();
+  partial.aggregate_storage.numbers.clear();
   for (size_t c = 0; c < aggregate_count_; ++c) {
     const auto& expr = *plan.values[c];
     auto& acc = partial.accumulators_[c];
     acc = Take<Accumulator>(record);
-    if (acc.count > kInlineAverageRows && NarrowAverage(expr)) {
-      acc.sum = partial.aggregate_storage.large_averages.size();
-      partial.aggregate_storage.large_averages.push_back(Take<Int128>(record));
-    }
-    if (IsVariance(expr.op) && acc.count) {
-      acc.sum = partial.aggregate_storage.moments.size();
-      partial.aggregate_storage.moments.push_back(Take<Moments>(record));
-    }
+    if (acc.count > kInlineAverageRows && NarrowAverage(expr))
+      acc.sum = partial.aggregate_storage.Keep({.total = Take<Int128>(record)});
+    if (IsVariance(expr.op) && acc.count)
+      acc.sum = partial.aggregate_storage.Keep({.moments = Take<Moments>(record)});
     if ((expr.type.has_byte_offsets() || expr.type.is_nested()) && acc.count) {
       auto& target = accumulators_[id * aggregate_count_ + c];
       auto bytes = TakeText(record, width);
