@@ -1791,9 +1791,8 @@ BoundPlan BindSort(const BoundPlan& input, const std::vector<SortKey>& keys) {
 
 ScanProjection PruneInput(BoundPlan& plan) {
   ScanProjection projection{!plan.predicates.empty()};
-  if (plan.aggregate && std::ranges::none_of(plan.values, [](const auto& value) {
-        return IsDistinctAggregate(value->op);
-      })) {
+  const auto distinct = [](const auto& value) { return IsDistinctAggregate(value->op); };
+  if (plan.aggregate && (!projection.filtering || std::ranges::none_of(plan.values, distinct))) {
     projection.scalar_reduction = plan.keys.empty();
     projection.grouped_reduction = !plan.keys.empty();
   }

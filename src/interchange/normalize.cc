@@ -6,7 +6,7 @@
 //
 // Converted columns come from foreign producers, so their buffers are read through
 // byte copies (no alignment is assumed) and every offset, view reference and
-// dictionary index is range-checked before any bytes are copied.
+// dictionary index is range-checked before following it.
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -137,6 +137,21 @@ void AppendBytes(const Source& values, int64_t rows, int64_t nulls, ArrowArray* 
   built->null_count = nulls;
 }
 
+// Check flag lengths and extract their bytes in one pass over the views.
+// A mismatch discards the tentative bytes before the general sizing pass.
+bool CopyFlags(const uint8_t* views, int64_t rows, ArrowBuffer* data) {
+  if (Load<uint32_t>(views, 0) != 1) return false;
+  CheckCode(ArrowBufferReserve(data, rows), "array");
+  uint32_t different = 0;
+  auto* out = data->data;
+  for (int64_t i = 0; i < rows; ++i) {
+    different |= Load<uint32_t>(views + i * 16, 0) ^ 1;
+    out[i] = views[i * 16 + 4];
+  }
+  if (different) ArrowBufferReset(data);
+  return !different;
+}
+
 // Appends every value of `array` (described by `field`) to a new array of `target`.
 uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const ArrowSchema* target, ArrowArray* out,
                        const NormalizeLimits& limits) {
@@ -165,7 +180,7 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
       throw EngineError(ErrorCode::Cancelled, "conversion was cancelled");
   };
 
-  // Size the output before allocating it, with checked arithmetic.
+  // Bound each allocation with checked arithmetic.
   const bool bytes = IsByteString(values.Type());
   const bool direct_views = !indexes && (values.Type() == NANOARROW_TYPE_STRING_VIEW ||
                                          values.Type() == NANOARROW_TYPE_BINARY_VIEW);
@@ -176,7 +191,7 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
   uint64_t padding = 0;
   int64_t nulls = 0;
   const uint8_t* inline_views = nullptr;
-  bool single_byte = true;
+  bool single_byte = false;
   const auto charge = [&](uint64_t amount) {
     if (__builtin_add_overflow(output, amount, &output) || output > limits.max_bytes)
       throw EngineError(ErrorCode::ResourceLimit, "converted Arrow column exceeds the memory limit");
@@ -187,6 +202,10 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
       throw EngineError(ErrorCode::ResourceLimit, "converted Arrow column exceeds the memory limit");
     return total;
   };
+  ArrowError error{};
+  Owned<ArrowArray> built;
+  Check(ArrowArrayInitFromSchema(&built.value, target, &error), error);
+  CheckCode(ArrowArrayStartAppending(&built.value), "array");
   charge(static_cast<uint64_t>(rows) / 8 + 1);
   if (bytes) {
     charge(product(static_cast<uint64_t>(rows) + 1, large ? 8 : 4));
@@ -194,16 +213,21 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
     // Check every length before taking this path. A negative length, like a
     // reference to another buffer, goes through the full validation below.
     if (direct_views && rows && !array->buffers[0] && !limits.cancelled) {
-      inline_views = static_cast<const uint8_t*>(array->buffers[1]) + array->offset * 16;
-      for (int64_t row = 0; row < rows; ++row) {
-        const auto size = Load<uint32_t>(inline_views + row * 16, 0);
-        if (size > 12) {
-          inline_views = nullptr;
-          data_bytes = 0;
-          break;
+      inline_views = values.ViewEntry(0);
+      single_byte = rows <= INT32_MAX && static_cast<uint64_t>(rows) <= limits.max_bytes - output &&
+          CopyFlags(inline_views, rows, ArrowArrayBuffer(&built.value, 2));
+      if (single_byte) {
+        data_bytes = rows;
+      } else {
+        for (int64_t row = 0; row < rows; ++row) {
+          const auto size = Load<uint32_t>(inline_views + row * 16, 0);
+          if (size > 12) {
+            inline_views = nullptr;
+            data_bytes = 0;
+            break;
+          }
+          data_bytes += size;  // Source checked the larger 16-byte input extent.
         }
-        single_byte &= size == 1;
-        data_bytes += size;  // Source checked the larger 16-byte input extent.
       }
     }
     if (direct_views && !inline_views) {
@@ -237,7 +261,7 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
     const uint64_t max_offset = large ? std::numeric_limits<int64_t>::max() : std::numeric_limits<int32_t>::max();
     if (data_bytes > max_offset)
       throw EngineError(ErrorCode::Invalid, "cannot convert Arrow value (byte offsets overflow)");
-    if (direct_views && !(inline_views && single_byte)) {
+    if (direct_views && !single_byte) {
       padding = 12;  // The last inline store can extend beyond the logical end.
       charge(padding);
     }
@@ -245,10 +269,6 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
     charge(product(static_cast<uint64_t>(rows), 16));  // at most a Decimal128 per row
   }
 
-  ArrowError error{};
-  Owned<ArrowArray> built;
-  Check(ArrowArrayInitFromSchema(&built.value, target, &error), error);
-  CheckCode(ArrowArrayStartAppending(&built.value), "array");
   // Reserve exactly what was charged, so appending never grows a buffer past it.
   CheckCode(ArrowArrayReserve(&built.value, rows), "array");
   if (bytes) {
@@ -257,9 +277,8 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
       auto* offsets = ArrowArrayBuffer(&built.value, 1);
       auto* data = ArrowArrayBuffer(&built.value, 2);
       if (single_byte) {
-        // Flag columns have consecutive offsets and no overlapping stores.
+        // CopyFlags already filled the payload.
         for (int64_t row = 0; row < rows; ++row) {
-          data->data[row] = inline_views[row * 16 + 4];
           const int32_t end = static_cast<int32_t>(row + 1);
           std::memcpy(offsets->data + (row + 1) * 4, &end, 4);
         }

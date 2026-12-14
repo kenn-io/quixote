@@ -62,11 +62,12 @@ contiguous for vectorized arithmetic. When every row passes, a reduction
 without distinct aggregates can read the slice directly. Output that can
 outlive a scan batch gets its own budgeted storage.
 
-An unfiltered aggregate such as `SELECT AVG(id) FROM events` can read
-fixed-width columns directly from the batch. This requires a single result
-group, no distinct aggregates and no decimal inputs. When the input is large
-enough to keep the contexts busy and the query budget allows it, each such
-scan reads up to four adjacent ranges of one file at a time.
+Unfiltered aggregates, including `COUNT(DISTINCT id)` and grouped queries,
+read fixed-width values and normalized strings directly from the batch.
+Group and distinct tables copy the values they keep. Small decimals still
+need narrowing. For fixed-width inputs without decimals, each scan can read
+up to four adjacent ranges of one file when the budget allows it and there
+are enough ranges to keep all contexts busy.
 
 Vortex evaluates the parts of an `AND` filter it can translate exactly and
 exports only the passing rows. With `phrase <> '' AND url LIKE '%term%'`,
@@ -77,7 +78,9 @@ comparisons of integer, date and decimal columns with literals or with a column
 of the same type, equality and `IN` on strings, `BETWEEN`, null tests, and
 `AND`, `OR` and `NOT` of these. Literals must convert to the column's type
 without rounding. Floats, string ordering, `LIKE` and computed expressions stay
-in Quixote.
+in Quixote. For a literal substring search, repeated Arrow views with the
+same buffer, offset and length can reuse a match within a slice. Short
+strings stored inside the view are searched directly.
 
 After at least four pushed scans, Quixote stops pushing if Vortex has
 returned more than half the rows read so far, or more than one eighth for
@@ -109,9 +112,12 @@ For eligible joins, Quixote reads the `Int32`, `Int64` or `Date32` keys first
 and tests the build side's bitmap or Bloom filter. Null keys fail the test.
 The join still checks composite keys and preserves duplicate matches. When
 the build supplies only minimum and maximum keys, the scan skips this step.
+If Vortex can evaluate a predicate in full and doing so removes all
+variable-width columns from the scan output, Quixote tests the join keys
+on those filtered rows instead.
 
-The scan requests the other columns only at the surviving file positions.
-It skips that read entirely if no key passes. A filter with a pushed condition
+Key-first scans request the other columns only at the surviving file positions.
+They skip that read entirely if no key passes. A filter with a pushed condition
 and two literal searches on different columns can also defer the second
 column. For example, after testing `phrase <> ''`, Quixote can test
 `title LIKE '%term%'` before requesting `url` for `url NOT LIKE '%site%'`.
