@@ -940,6 +940,9 @@ void GroupState::MergeDistinctWords(const GroupState& other, size_t begin, size_
 }
 
 void GroupState::MergeCountBlock(const GroupState& other, size_t begin, size_t words, DenseCarries& carries) {
+  // A gap in a sparse domain needs neither counters nor a merge pass.
+  const auto bits = std::span(other.distinct_bits_).subspan(begin, words);
+  if (std::ranges::none_of(bits, [](uint64_t word) { return word != 0; })) return;
   const auto index = begin / kDenseBlockWords;
   const auto first = begin * 64;
   const auto local = first % kBlockKeys;
@@ -953,7 +956,7 @@ void GroupState::MergeCountBlock(const GroupState& other, size_t begin, size_t w
     auto increment = [&](size_t i) {
       if (++out[i] == 0) carries.emplace_back(first + i, uint64_t{1} << 16);
     };
-    VisitDistinct(std::span(other.distinct_bits_).subspan(begin, words), 0, increment);
+    VisitDistinct(bits, 0, increment);
     for (size_t key : source)
       if (key >= local && key < local + n) increment(key - local);
     return;
@@ -961,8 +964,9 @@ void GroupState::MergeCountBlock(const GroupState& other, size_t begin, size_t w
   const auto* in = source.data() + (blocks.size() == 1 ? first : local);
   bool carried = false;
   for (size_t i = 0; i < n; ++i) {
-    out[i] += in[i];
-    carried |= out[i] < in[i];
+    const auto addend = in[i];
+    out[i] += addend;
+    carried |= out[i] < addend;
   }
   // Collect sparse high parts separately so the common loop can vectorize.
   if (carried)

@@ -858,7 +858,7 @@ void DenseCountsUnderBudget() {
   using namespace quixote::detail;
   const Schema schema{{{"k", Type::Int64, false}}};
   const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()});
-  auto input = FixtureBatch(schema, {{0, 1, 2, 3, 65535, 65536, 65537, 120000}}, 3, true);
+  auto input = FixtureBatch(schema, {{0, 1, 2, 3, 4, 65535, 131072, 131073, 131074}}, 3, true);
   auto keys = Columns(input)[0];
   keys.validity = {};
   auto ledger = std::make_shared<MemoryLedger>();
@@ -867,9 +867,13 @@ void DenseCountsUnderBudget() {
   {
     GroupState groups(&resource, plan, &resource);
     CHECK(groups.AccumulateDense({&keys, 1}, 0, input.num_rows(), {}, 1 << 20, 64));
+    // The middle block has no keys. Merging it must not allocate counters.
+    GroupState peer(&resource, plan, &resource);
+    CHECK(peer.AccumulateDense({&keys, 1}, 0, input.num_rows(), {}, 1 << 20, 64));
+    groups.MergeDistinctWords(peer, GroupState::kDenseBlockWords, GroupState::kDenseBlockWords);
     const auto batch = groups.EmitDistinct(budget, 0, groups.DistinctWords());
     CHECK(SortedRows(Table::FromBatches(batch.schema(), {batch})) ==
-          (Rows{{0, 1}, {1, 1}, {2, 1}, {3, 1}, {65535, 1}, {65536, 1}, {65537, 1}, {120000, 1}}));
+          (Rows{{0, 1}, {1, 1}, {2, 1}, {3, 1}, {4, 1}, {65535, 1}, {131072, 1}, {131073, 1}, {131074, 1}}));
     // A repeat must still respect the budget if another operator has
     // claimed the remaining space since the first batch.
     std::pmr::vector<std::byte> held(budget->state()->Available(), &resource);
