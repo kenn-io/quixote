@@ -1993,6 +1993,42 @@ Still open at 64 cores:
   slower at 32 threads, so that version kept fixed-width filters in Quixote.
   Vortex decodes pushed filter columns outside the query budget. No
   seven-block series or Apple Silicon run.
+- **Filtering Arrow strings from Vortex.** Vortex 0.93 returned plain
+  `Utf8View` for URL, Title and SearchPhrase in the first batch sampled
+  from each of 16 ClickBench files and for o_comment in TPC-H SF 1.
+  Many views reused bytes. In the first file, 20,639 external URL views
+  used 4,863 distinct addresses. The scan now searches views directly,
+  reuses substring results for identical addresses and lengths in a slice,
+  and tests each dictionary entry once when the producer supplies codes.
+  It copies only selected output strings. A projection or aggregate that
+  needs only `OCTET_LENGTH` can use the lengths in the views.
+
+  On shared Linux x86-64, two seven-block series compared `87ca91f8` and
+  this change at `-O2`, with 16 physical cores and four I/O workers. Each
+  build ran first in seven blocks. Each process ran one warmup and three
+  timed executions per query from SQL planning through Arrow export.
+  On ClickBench partitions 00–14 and 57 (16 million rows, all columns),
+  medians of the 14 process medians in ms went from 107 to 77 for Q20,
+  106 to 94 for Q21, 204 to 207 for Q22, 123 to 92 for Q23 and 127 to 67
+  for Q27. Summed CPU time fell from 6,707 to 4,868 ms. Q22 used 11% and
+  8% less CPU in the two paired series, but wall time rose 4% in one and
+  fell 4% in the other. A repeat with five runs and reversed build order
+  put Q22 about 1.5% faster in each series. Its wall-time result remains
+  inconclusive. Parquet wall medians for the five queries summed to 420
+  and 422 ms in the original series. Small regressions remain possible
+  on a shared host.
+
+  In separate profiles, Q20 scan and filter CPU fell from 763 and 304 ms
+  to 442 and 228 ms. Q27 scan CPU fell from 1,139 to 475 ms while its
+  filter rose from 15 to 24 ms. Median voluntary context switches on Q20
+  rose from 1,128 to 1,204. Across the five queries their sum fell from
+  11,459 to 10,991.
+
+  The formats agreed on all 53 Q21 groups and 871 Q22 groups. Ties at
+  the tenth row allow different top tens. Q20, Q23, Q27 and TPC-H SF 1
+  Q13 matched exactly. All 44 SF 1 SQL and expression cases passed the
+  Parquet comparison. Vortex Q13 fell from 23.6 to 17.8 ms.
+  Full ClickBench, SF 100 and Apple Silicon remain unmeasured here.
 - **Selective Vortex filters.** On ClickBench partitions 00–14 and 57,
   Vortex returned 2,064,514 of 16 million rows for Q21 and Q22 after
   rejecting empty search phrases. Quixote's remaining filters kept 94 and

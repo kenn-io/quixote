@@ -3500,6 +3500,7 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
     auto bound = std::make_shared<BoundPlan>(*plan);
     SplitScanConjunctions(*bound);
     lazy->projection = PruneInput(*bound);
+    input->scan->ProjectByteLengths(*bound, lazy->projection);
     lazy->projection.predicates = bound->predicates;
     lazy->projection.preserve_storage = output->internal_sink;
     lazy->projection.require_positions = bound->emit_row_position;

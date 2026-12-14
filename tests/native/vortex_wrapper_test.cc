@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Wrapper-level reads and writes: schema mapping, exact row ranges, column
 // projection and import of the Arrow representations Vortex produces.
+#include "vortex/arrow_filter.h"
 #include "vortex/file_sink.h"
 #include "vortex/source.h"
 #include "quixote/vortex.h"
@@ -138,6 +139,70 @@ void ImportNormalizesDictionaryAndViews(Session& s) {
   CHECK(colors[19997] == std::optional<std::string>{"blue"});   // 19997 % 3 == 2
 }
 
+// The Vortex writer may choose plain views even for repeated values. Feed
+// both dictionary layouts to the scan with sliced indices and sliced values.
+void ArrowDictionaryFilters() {
+  const auto release_array = [](ArrowArray* array) { array->release = nullptr; };
+  const auto release_schema = [](ArrowSchema* schema) { schema->release = nullptr; };
+  const uint8_t valid = 0b1101111;  // Index 4 is null and its value is garbage.
+  int8_t codes[] = {0, 1, 0, 2, -1, 1, 0};
+  const void* indices[] = {&valid, codes};
+  const uint8_t present = 0b0111;  // Dictionary entry at physical position 3 is null.
+  const char bytes[] = "skip123456789012longer-needle";
+  const int32_t offsets[] = {0, 4, 16, 29, 29};
+  const void* strings[] = {&present, offsets, bytes};
+  uint8_t slots[4][16]{};
+  const int32_t external[] = {13, 0, 1, 16};
+  slots[1][0] = 12;
+  std::memcpy(slots[1] + 4, bytes + 4, 12);
+  std::memcpy(slots[2], external, 16);
+  std::memcpy(slots[2] + 4, bytes + 16, 4);
+  int64_t sizes[] = {0, 29};
+  const void* views[] = {&present, slots, nullptr, bytes, sizes};
+  auto ledger = std::make_shared<detail::MemoryLedger>();
+  auto budget = std::make_shared<detail::QueryBudget>(ledger, 1 << 20);
+  detail::BudgetResource resource(budget);
+  for (bool view : {false, true}) {
+    ArrowSchema type{.format = view ? "vu" : "u", .flags = ARROW_FLAG_NULLABLE, .release = release_schema};
+    ArrowSchema field{.format = "c", .flags = ARROW_FLAG_NULLABLE, .dictionary = &type, .release = release_schema};
+    ArrowArray values{.length = 3, .null_count = 1, .offset = 1, .n_buffers = view ? 5 : 3,
+                      .buffers = view ? views : strings, .release = release_array};
+    ArrowArray array{.length = 6, .null_count = 1, .offset = 1, .n_buffers = 2,
+                     .buffers = indices, .dictionary = &values, .release = release_array};
+    ArrowStrings column(field, array);
+    auto plan = detail::BindFilter(detail::BindInput(Schema{{{"s", Type::Utf8, true, {}}}, {}}),
+                                   Col("s").Like("%needle%"));
+    auto predicate = *detail::StringPredicate::Bind(*plan.predicates.front());
+    ArrowMatches matches(column, predicate, &resource);
+    uint32_t selected[4]{};
+    CHECK(matches.Refine(0, selected, true) == 1 && selected[0] == 0);
+    CHECK(matches.Refine(3, std::span(selected).first(3), true) == 1 && selected[0] == 1);
+    const uint32_t rows[] = {1, 2, 3, 4};
+    const auto result = column.Gather(budget, 0, rows);
+    CHECK(detail::StringAt(result, 0) == "123456789012");
+    CHECK(!detail::StringAt(result, 1) && !detail::StringAt(result, 2));
+    CHECK(detail::StringAt(result, 3) == "longer-needle");
+    codes[1] = 3;
+    ExpectThrows([&] { matches.Refine(0, selected, true); }, ErrorCode::Invalid, "dictionary index");
+    codes[1] = 1;
+    if (view) {
+      // Two views can start at the same address but only the longer view
+      // includes the needle. The search cache must compare both lengths.
+      for (int i : {1, 2}) {
+        const int32_t entry[] = {i == 1 ? 13 : 29, 0, 1, 0};
+        std::memcpy(slots[i], entry, 16);
+        std::memcpy(slots[i] + 4, bytes, 4);
+      }
+      ArrowStrings direct(type, values);
+      ArrowMatches search(direct, predicate, &resource);
+      auto slice = std::span(selected).first(3);
+      CHECK(search.Refine(0, slice, true) == 1 && selected[0] == 1);
+      sizes[1] = 28;
+      ExpectThrows([&] { search.Refine(0, slice, true); }, ErrorCode::Invalid, "view reference");
+    }
+  }
+}
+
 void CorruptFileFailsCleanly(Session& s) {
   TempDir dir;
   const auto path = dir.File("corrupt.vortex");
@@ -199,6 +264,7 @@ int main(int argc, char** argv) {
   RangeReadsExactRows(session);
   ColumnSubsetAndZeroColumns(session);
   ImportNormalizesDictionaryAndViews(session);
+  ArrowDictionaryFilters();
   CorruptFileFailsCleanly(session);
   ReadsUpstreamFixture(fixtures);
   UnsupportedDtypeNamesColumn(session, fixtures);

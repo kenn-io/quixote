@@ -55,6 +55,48 @@ def test_columns_and_filter(session, tmp_path):
 
 
 @requires_vortex
+def test_string_view_predicates(session, tmp_path):
+    paths = [tmp_path / "a.vortex", tmp_path / "b.vortex"]
+    data = pa.table({
+        "id": range(9),
+        "s": [None, "", "é%", "é_", "a_long_needle", "123456789012", "aXlongYneedle",
+              "special and requests", "requests before special"],
+        "tag": ["a", "b", "b", "a", None, "a", "a", "a", "b"],
+    })
+    for path, part in zip(paths, [data.slice(0, 4), data.slice(4)]):
+        session.from_arrow(part).sink_vortex(path)
+    session.register("strings", paths)
+
+    def rows(predicate):
+        query = session.sql(f"SELECT id, s FROM strings WHERE {predicate} ORDER BY id")
+        with query.stream(max_contexts=2) as stream:
+            return pa.table(stream).to_pydict()
+
+    assert rows("s LIKE '_!%' ESCAPE '!' OR s LIKE '_!_' ESCAPE '!'") == {
+        "id": [2, 3], "s": ["é%", "é_"],
+    }
+    assert rows("s IS NULL OR (s LIKE 'a_long_needle' AND tag IS NOT NULL)") == {
+        "id": [0, 6], "s": [None, "aXlongYneedle"],
+    }
+    assert rows("NOT (s LIKE '%special%requests%' OR tag IN ('a', NULL))")["id"] == []
+    assert rows("s NOT LIKE '%special%requests%' AND (s LIKE '%special%' OR s = '')") == {
+        "id": [1, 8], "s": ["", "requests before special"],
+    }
+    assert rows("s LIKE '%needle%' AND tag IS NULL")["id"] == [4]
+    assert rows("s LIKE '%needle%' AND id >= 5")["id"] == [6]
+
+    lengths = session.sql("""
+        SELECT id, OCTET_LENGTH(s) AS n FROM strings
+        WHERE s IS NULL OR s NOT LIKE '%needle%' ORDER BY id
+    """)
+    assert pa.table(lengths.collect())["n"].to_pylist() == [None, 0, 3, 3, 12, 20, 23]
+    mixed = session.sql("""
+        SELECT s, OCTET_LENGTH(s) AS n FROM strings WHERE s LIKE 'é%' ORDER BY id
+    """)
+    assert pa.table(mixed.collect()).to_pydict() == {"s": ["é%", "é_"], "n": [3, 3]}
+
+
+@requires_vortex
 def test_partial_pushdown_preserves_nulls_and_counts(session, tmp_path):
     first, second = tmp_path / "first.vortex", tmp_path / "second.vortex"
     session.from_arrow(pa.table({"id": [0, 1, 2], "phrase": ["", "x", None],

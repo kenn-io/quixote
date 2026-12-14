@@ -16,6 +16,7 @@
 #include "runtime_filter.h"
 #include "simd_filter.h"
 #include "sql/catalog.h"
+#include "vortex/arrow_filter.h"
 #include "vortex/narrow_decimal.h"
 #include "vortex/pushdown.h"
 #include "vortex/source.h"
@@ -178,6 +179,10 @@ class State final : public ScanState {
     wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
     for (const auto column : wanted) read_names_.push_back(files_->schema.fields[column].name);
     read_columns_ = wanted;
+    length_columns_ = projection.byte_lengths;
+    filter_strings_ = !length_columns_.empty() || (filtering_ && std::ranges::any_of(wanted, [&](size_t i) {
+      return files_->schema.fields[i].type == Type::Utf8;
+    }));
     // A fixed-width reduction can consume the charged batch directly. A
     // projection could keep it alive after the scan releases its charge.
     borrow_ = projection.scalar_reduction && !filtering_ && runtime_filters.empty() && !wanted.empty() &&
@@ -225,6 +230,7 @@ class State final : public ScanState {
       c.output.clear();
       c.slice.clear();
       c.held.reset();
+      c.strings.reset();
       c.charge.Release();
       if (!c.granule) {
         const bool push = !filters_.empty() && pushing_.load(std::memory_order_relaxed);
@@ -265,8 +271,10 @@ class State final : public ScanState {
       if (batch) {
         // Keep Vortex's buffers, charged to the budget, and copy only what
         // later operators keep: filters read them in place.
-        uint64_t bytes = 0;
-        for (const auto& column : Columns(*batch)) bytes += ColumnBytes(column);
+        uint64_t bytes = c.strings ? c.strings->bytes() : 0;
+        for (const auto& column : Columns(*batch))
+          if (__builtin_add_overflow(bytes, ColumnBytes(column), &bytes))
+            throw EngineError(ErrorCode::ResourceLimit, "Vortex batch size overflow");
         c.charge.Charge(budget_->state(), bytes);
         c.held = std::move(batch);
         c.held_position = 0;
@@ -315,7 +323,9 @@ class State final : public ScanState {
     for (const auto position : c.pushed ? pushed_output_positions_ : output_positions_) {
       const auto& field = FieldAt(c, position);
       const auto& column = c.slice[position];
-      if (Narrowable(field, column)) {
+      if (const auto* strings = c.strings ? c.strings->At(position) : nullptr) {
+        c.compacted.push_back(GatherText(c, position, *strings, selection));
+      } else if (Narrowable(field, column)) {
         c.compacted.push_back(NarrowDecimal(budget_, field, column, selection.size(), selection));
       } else {
         c.compacted.push_back(GatherColumn(budget_, field, column, selection, true));
@@ -337,6 +347,7 @@ class State final : public ScanState {
     std::size_t claimed = 0, claimed_end = 0;  // Claimed granules not yet started.
     uint64_t passed = 0;     // Rows Vortex returned for a pushed granule.
     std::optional<RangeReader> reader;
+    std::optional<ArrowFilter> strings;
     std::optional<Batch> held;  // Vortex's buffers, charged while held.
     HeldCharge charge;
     uint64_t held_position = 0;
@@ -430,12 +441,24 @@ class State final : public ScanState {
       pushing_.store(false, std::memory_order_relaxed);
   }
 
+  Column GatherText(const Context& c, size_t position, const ArrowStrings& strings,
+                    std::span<const uint32_t> selection) const {
+    const auto column = (c.pushed ? pushed_columns_ : read_columns_)[position];
+    const auto begin = c.slice[position].offset;
+    if (std::ranges::find(length_columns_, column) != length_columns_.end())
+      return strings.Lengths(budget_, begin, selection);
+    return strings.Gather(budget_, begin, selection);
+  }
+
   // Copies a slice column into the budget, narrowing a small decimal.
   void Own(Context& c, std::size_t position, uint64_t rows) {
     if (c.owned[position]) return;
     const auto& field = FieldAt(c, position);
     auto& column = c.slice[position];
-    if (Narrowable(field, column)) {
+    if (const auto* strings = c.strings ? c.strings->At(position) : nullptr) {
+      Iota(c, rows);
+      column = GatherText(c, position, *strings, std::span(c.rows).first(rows));
+    } else if (Narrowable(field, column)) {
       column = NarrowDecimal(budget_, field, column, rows);
     } else if (!column.validity.size() && !field.type.is_nested() && !field.type.has_byte_offsets() &&
                field.type != Type::Boolean) {
@@ -462,7 +485,7 @@ class State final : public ScanState {
 
   // Test keys on the borrowed buffers before copying any payload. An exact
   // membership filter can replace a semi join, so nulls must never pass.
-  std::span<const uint32_t> SelectProbeRows(const Context& c, uint64_t rows, ScanWork& work) const {
+  size_t SelectProbeRows(const Context& c, uint64_t rows, ScanWork& work) const {
     auto& selection = *work.selection;
     if (selection.size() < rows) {
       selection.clear();
@@ -486,18 +509,17 @@ class State final : public ScanState {
       ProfileSlot::Add(scan->op.runtime_filter_rows_in, rows);
       ProfileSlot::Add(scan->op.runtime_filter_rows_pruned, rows - matches);
     }
-    const auto& plan = c.pushed ? residual_ : *work.filter_plan;
-    if (!plan.predicates.empty())
-      return SelectRows(*work.scratch, plan, c.filter, 0, rows, selection,
-                        work.filter_profile, SelectedPrefix{0, matches});
-    return std::span<const uint32_t>(selection).first(matches);
+    return matches;
   }
 
   ScanResult Slice(Context& c, uint64_t max_rows, ScanWork& work) {
     const uint64_t rows = std::min(max_rows, c.held->num_rows() - c.held_position);
     const auto columns = Columns(*c.held);
-    c.slice.assign(columns.begin(), columns.end());
-    for (auto& column : c.slice) column.offset += c.held_position;
+    if (c.strings) c.strings->Slice(c.slice, columns, c.held_position);
+    else {
+      c.slice.assign(columns.begin(), columns.end());
+      for (auto& column : c.slice) column.offset += c.held_position;
+    }
     c.owned.assign(c.slice.size(), false);
     c.filter.clear();
     c.output.clear();
@@ -506,7 +528,8 @@ class State final : public ScanState {
     c.held_position += rows;
     // Filters read Vortex's buffers in place, except that small decimals are
     // narrowed first so comparisons take the eight-byte paths.
-    for (const auto position : c.pushed ? pushed_filter_positions_ : filter_positions_) {
+    const auto& positions = c.pushed ? pushed_filter_positions_ : filter_positions_;
+    for (const auto position : positions) {
       if (Narrowable(FieldAt(c, position), c.slice[position])) Own(c, position, rows);
       c.filter.push_back(c.slice[position]);
     }
@@ -517,11 +540,20 @@ class State final : public ScanState {
         OwnOutputs(c, rows);
       }
     }
-    if (!keys_.empty()) return {ScanStatus::Ready, {}, rows, ordinal, SelectProbeRows(c, rows, work)};
-    if (c.pushed) {
-      if (!residual_.predicates.empty())
+    std::optional<size_t> active;
+    if (!keys_.empty()) active = SelectProbeRows(c, rows, work);
+    if (c.pushed || active || (filtering_ && c.strings)) {
+      const auto& plan = c.pushed ? residual_ : *work.filter_plan;
+      if (c.strings && !plan.predicates.empty())
         return {ScanStatus::Ready, {}, rows, ordinal,
-                SelectRows(*work.scratch, residual_, c.filter, 0, rows, *work.selection, work.filter_profile)};
+                c.strings->Select(budget_, plan, positions, c.filter, c.held_position - rows, rows, work, active)};
+      if (!plan.predicates.empty()) {
+        std::optional<SelectedPrefix> prefix;
+        if (active) prefix = SelectedPrefix{0, *active};
+        return {ScanStatus::Ready, {}, rows, ordinal,
+                SelectRows(*work.scratch, plan, c.filter, 0, rows, *work.selection, work.filter_profile, prefix)};
+      }
+      if (active) return {ScanStatus::Ready, {}, rows, ordinal, std::span(*work.selection).first(*active)};
       Iota(c, rows);
       return {ScanStatus::Ready, {}, rows, ordinal, std::span<const uint32_t>(c.rows).first(rows)};
     }
@@ -596,7 +628,8 @@ class State final : public ScanState {
                          granule.begin, granule.end);
       }
     }
-    auto batch = c.reader->Next(Available());
+    auto batch = c.reader->Next(Available(), filter_strings_ ? &c.strings.emplace() : nullptr);
+    if (c.strings && c.strings->empty()) c.strings.reset();
     if (batch) pull.rows = batch->num_rows();
     return batch;
   }
@@ -617,6 +650,8 @@ class State final : public ScanState {
   std::shared_ptr<BudgetResource> resource_;
   std::optional<KeyOrder> order_;
   const bool filtering_;
+  bool filter_strings_ = false;
+  std::vector<size_t> length_columns_;
   bool borrow_ = false;
   uint64_t combine_rows_ = 0;
   const Pushdown pushdown_;
@@ -661,6 +696,9 @@ class Plan final : public ScanPlan {
     // Bounds alone cannot skip Vortex reads. Testing them on decoded rows
     // slowed joins against a full key range, where almost every row passes.
     return !is_position_fetch_ && !filter.words().empty();
+  }
+  void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection) const override {
+    ProjectLengths(plan, projection);
   }
   bool CanFetchPositions() const override { return !is_position_fetch_; }
   bool IsPositionFetch() const override { return is_position_fetch_; }

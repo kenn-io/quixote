@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Vortex 0.93 exports scans as Arrow streams. Strings arrive as views and
-// low-cardinality columns can arrive as dictionaries; interop normalizes both
-// before import, as for any other foreign Arrow input.
+// low-cardinality columns can arrive as dictionaries. Filtered scans can
+// retain these representations until the output rows are known.
 #include "vortex/source.h"
 
 #include "interchange/internal.h"
+#include "vortex/arrow_filter.h"
 
 namespace quixote::detail::vortex {
 namespace {
@@ -163,7 +164,7 @@ RangeReader::~RangeReader() {
   interop::Release(&stream_);
 }
 
-std::optional<Batch> RangeReader::Next(uint64_t max_converted_bytes) {
+std::optional<Batch> RangeReader::Next(uint64_t max_converted_bytes, ArrowFilter* strings) {
   while (stream_.release) {
     interop::Owned<ArrowArray> array;
     if (const int code = stream_.get_next(&stream_, &array.value); code != 0) {
@@ -179,12 +180,14 @@ std::optional<Batch> RangeReader::Next(uint64_t max_converted_bytes) {
       return std::nullopt;
     }
     if (array.value.length == 0) continue;
-    if (!interop::NeedsNormalize(&schema_)) return interop::ReadArray(&schema_, &array.value);
+    auto schema = schema_;
+    if (strings) strings->Project(schema, array.value);
+    if (!interop::NeedsNormalize(&schema)) return interop::ReadArray(&schema, &array.value);
     interop::Owned<ArrowSchema> normalized_schema;
-    interop::NormalizeSchema(&schema_, &normalized_schema.value);
+    interop::NormalizeSchema(&schema, &normalized_schema.value);
     ArrowArray normalized{};
     // Takes ownership of the array only on success.
-    interop::NormalizeArray(&schema_, &normalized_schema.value, &array.value, &normalized,
+    interop::NormalizeArray(&schema, &normalized_schema.value, &array.value, &normalized,
                             {.max_bytes = max_converted_bytes});
     // The scan holds the batch and charges its buffers; Vortex's views and
     // dictionaries for converted columns would otherwise stay alive uncharged.

@@ -136,6 +136,9 @@ class ScanPlan {
                                          uint64_t cap) const { return cap; }
   // Whether this scan can fetch an arbitrary sorted set of rows by global source position.
   virtual bool CanFetchPositions() const { return false; }
+  // A scan that can supply lengths directly may replace exclusive uses of
+  // ByteLength(column) with an Int64 output slot after input pruning.
+  virtual void ProjectByteLengths(BoundPlan&, ScanProjection&) const {}
   // True for a scan plan produced by FetchPositions (or a deferred proxy for one).
   virtual bool IsPositionFetch() const { return false; }
   // Total row count from metadata when known without reading data.

@@ -21,6 +21,42 @@ def _write(root, filename, table):
     return {"file": filename, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "rows": len(table)}
 
 
+def test_string_queries_match_parquet(tmp_path):
+    import quixote as qe
+    import vortex as vx
+    from benchmarks.clickbench.spec import query_sql
+    from benchmarks.tpch.harness import load_tpch_sql_queries
+
+    tables = {
+        "hits": pa.table({
+            "URL": ["google", "a.google.com/long", "google/path", None, "", "other", "long/path/to/google"],
+            "Title": ["Google", "Google", "Google", "Google", "Google", None, "Google"],
+            "SearchPhrase": ["a", "a", "a", "b", "", "b", "b"],
+            "CounterID": [1, 1, 1, 2, 2, 2, 2], "UserID": [1, 2, 1, 3, 4, 5, 6],
+            "EventTime": [5, 4, 3, 2, 1, 6, 7],
+        }),
+        "customer": pa.table({"c_custkey": [1, 2, 3]}),
+        "orders": pa.table({
+            "o_orderkey": [1, 2, 3, 4], "o_custkey": [1, 1, 2, 2],
+            "o_comment": ["special requests", "requests then special", None, "specialrequests"],
+        }),
+    }
+    queries = [query_sql(n) for n in (20, 21, 22, 23)]
+    # Lower Q27's group threshold so the small fixture produces output.
+    queries.extend([query_sql(27).replace("100000", "1"), load_tpch_sql_queries()[13]])
+    with qe.Runtime(cpu_threads=2, io_threads=1, memory_limit="256 MiB") as runtime:
+        with qe.Session(runtime) as parquet, qe.Session(runtime) as vortex:
+            for name, table in tables.items():
+                source, target = tmp_path / f"{name}.parquet", tmp_path / f"{name}.vortex"
+                pq.write_table(table, source)
+                vx.io.write(vx.array(table), str(target))
+                parquet.register(name, source)
+                vortex.register(name, target)
+            for sql in queries:
+                expected = pa.table(parquet.sql(sql).collect())
+                assert expected.num_rows and pa.table(vortex.sql(sql).collect()).equals(expected), sql
+
+
 def test_clickbench_uses_all_converted_partitions_and_rejects_changes(tmp_path):
     from benchmarks import prepare_vortex
     from benchmarks.clickbench.bench_quixote import run_benchmark

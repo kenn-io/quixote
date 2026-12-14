@@ -65,7 +65,7 @@ set(BUILD_SHARED_LIBS OFF)
 add_subdirectory("${QUIXOTE_VORTEX_SOURCE}/vortex-ffi" "${CMAKE_BINARY_DIR}/vortex-ffi" EXCLUDE_FROM_ALL SYSTEM)
 set(BUILD_SHARED_LIBS ${_quixote_saved_shared})
 
-add_library(quixote_vortex STATIC src/vortex/ffi.cc src/vortex/source.cc src/vortex/file_sink.cc
+add_library(quixote_vortex STATIC src/vortex/ffi.cc src/vortex/arrow_filter.cc src/vortex/source.cc src/vortex/file_sink.cc
   src/vortex/scan_plan.cc src/vortex/pushdown.cc src/vortex/publish.cc src/vortex/write.cc)
 add_library(Quixote::vortex ALIAS quixote_vortex)
 set_target_properties(quixote_vortex PROPERTIES EXPORT_NAME vortex POSITION_INDEPENDENT_CODE ON)

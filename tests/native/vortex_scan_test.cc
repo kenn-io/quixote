@@ -400,6 +400,34 @@ void PushdownMatchesQuixote(const Session& s, const TempDir& dir) {
   }
 }
 
+void StringFilters(const Session& s, const TempDir& dir) {
+  const auto path = dir.File("search.vortex");
+  const auto id = Col("id"), text = Col("text");
+  const auto long_value = LitUtf8(std::string(512, 'x'));
+  Write(Ids(s, 4096).Select({id,
+      IfElse(id.Equal(Lit(int64_t{13})), LitUtf8("a-long-needle"),
+             IfElse(id.Equal(Lit(int64_t{12})), LitUtf8("123456789012"), long_value)).Alias("text")}), path);
+  // The repeated 512-byte value shares storage in the exported views. The
+  // budget fits the views and the winners, but not a 2 MiB flat column.
+  const auto scan = Scan(s, {path}, 4096, std::nullopt, vx::Pushdown::Never);
+  const ExecutionOptions tight{.memory_limit = 512 << 10, .max_contexts = 1};
+  const auto match = text.StartsWith("123").Or(text.EndsWith("needle"));
+  const auto result = scan.Filter(match).Select({text, id}).Collect(tight);
+  CHECK(Int64s(result, 1) == (std::vector<Cell>{12, 13}));
+  CHECK(Strings(result, 0) == (std::vector<std::optional<std::string>>{"123456789012", "a-long-needle"}));
+  const auto lengths = scan.Filter(text.NotEqual(LitUtf8("")))
+      .Select({text.ByteLength().Sum().Alias("bytes")}).Collect(tight);
+  CHECK(Int64s(lengths, 0) == (std::vector<Cell>{4094 * 512 + 12 + 13}));
+  const auto selected = scan.Filter(text.Contains("long")).Select({id});
+  CHECK(Int64s(selected.Collect(tight), 0) == (std::vector<Cell>{13}));
+  CHECK(Int64s(scan.Filter(text.NotEqual(LitUtf8("")).And(text.Equal(LitUtf8("123456789012"))))
+                   .Select({id}).Collect(tight), 0) == (std::vector<Cell>{12}));
+  CHECK(scan.Filter(text.IsIn({std::string("a-long-needle"), std::monostate{}}).Not())
+            .Select({id}).Collect(tight).num_rows() == 0);
+  ExpectThrows([&] { (void)selected.Collect({.memory_limit = 32 << 10, .max_contexts = 1}); },
+               ErrorCode::ResourceLimit);
+}
+
 void PartialPushdown(const Session& s, const TempDir& dir) {
   const auto a = dir.File("partial-a.vortex"), b = dir.File("partial-b.vortex");
   const auto id = Col("id"), text = Col("text"), gate = Col("gate");
@@ -784,6 +812,7 @@ void LateMaterializedTopK(const Session& session, const TempDir& dir) {
   // Rank order opposite to source order within each tied `k`.
   check_case({{"k", true, false}, {"id", true}}, 40, 0, std::nullopt, true);
   check_case({{"k", true, false}}, 15, 0, Col("id").Greater(Lit(int64_t{3500})), true);
+  check_case({{"k", true, false}, {"id", true}}, 15, 3, Col("payload").Like("%23%"), true);
   // Filter removing all rows: still rewrites and returns 0 rows cleanly.
   check_case({{"k", true, false}}, 10, 0, Col("id").Less(Lit(int64_t{0})), true);
   // Declined: K > total / 64 (12000 / 64 = 187).
@@ -815,6 +844,7 @@ int main() {
   DecimalSlices();
   FilterAndProject(session, dir);
   PushdownMatchesQuixote(session, dir);
+  StringFilters(session, dir);
   PartialPushdown(session, dir);
   AdaptivePushdownMixesGranules(session, dir);
   ProfileAdaptivePushdown(session, dir);

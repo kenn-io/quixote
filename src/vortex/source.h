@@ -9,6 +9,8 @@
 #include "vortex/ffi.h"
 
 namespace quixote::detail::vortex {
+class ArrowFilter;
+
 // One local Vortex file: its columns and exact row count, read at open.
 class FileSource {
  public:
@@ -53,7 +55,9 @@ class RangeReader {
   ~RangeReader();
   // Converting string views and dictionaries allocates; max_converted_bytes
   // bounds that storage, failing with ResourceLimit beyond it.
-  std::optional<Batch> Next(uint64_t max_converted_bytes = UINT64_MAX);
+  // With strings, the returned batch borrows the other columns and must
+  // be released before the caller destroys that ArrowFilter.
+  std::optional<Batch> Next(uint64_t max_converted_bytes = UINT64_MAX, ArrowFilter* strings = nullptr);
 
  private:
   std::string path_;

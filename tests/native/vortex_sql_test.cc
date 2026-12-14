@@ -202,6 +202,10 @@ void SqlDecimalsAndStringsMatchTable(Session& s, const TempDir& dir) {
            "SELECT g, sum(small) AS s, sum(big) AS b, sum(wide) AS w, sum(small * (1 - small)) AS p, "
            "count(text) AS n, min(text) AS t FROM {} WHERE id % 3 <> 0 GROUP BY g",
            "SELECT id, small, big, wide, text FROM {} WHERE id % 5 = 1",
+           "SELECT g, avg(octet_length(text)) AS n, count(*) AS c FROM {} WHERE text <> '' GROUP BY g",
+           "SELECT text, max(octet_length(text)) AS n FROM {} WHERE text LIKE '1%2' GROUP BY text",
+           "SELECT id, octet_length(text) AS n FROM {}",
+           "SELECT id, text FROM {} WHERE text LIKE '%2%' AND (text IS NULL OR lower(text) <> '2')",
            "SELECT sum(small * big) AS p, max(big) AS m FROM {} WHERE small > 0",
            "SELECT small, big, text FROM {}",
        }) {
