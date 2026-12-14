@@ -449,3 +449,105 @@ def test_clickbench_43_queries_match_duckdb_on_synthetic_parquet(tmp_path: Path)
         assert rec["peak_working_bytes"] >= 0
         golden = pq.read_table(data_dir / "golden" / f"{rec['query'].lower()}.parquet")
         assert rec["rows"] == golden.num_rows
+
+
+def test_chdb_q03_and_q28_adaptations_match_duckdb(tmp_path: Path) -> None:
+    """Verify pinned chDB 4.5.1 matches DuckDB on Q03 64-bit sum overflow and Q28 URL extraction."""
+    import shutil
+
+    duckdb = pytest.importorskip("duckdb")
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("requires uv to run pinned chdb==4.5.1")
+
+    from benchmarks.clickbench.bench_chdb import chdb_query_sql
+
+    # Four signed 64-bit UserIDs whose sum (> 2**64) overflows signed Int64,
+    # plus Referer URLs exercising www. stripping, http/https, empty strings,
+    # and an embedded newline where ClickHouse's default RE2 dot_nl=true diverges.
+    fixture = pa.table({
+        "UserID": pa.array(
+            [(1 << 62) + 10, (1 << 62) + 20, (1 << 62) + 30, (1 << 62) + 40,
+             (1 << 62) + 50, (1 << 62) + 60, (1 << 62) + 70],
+            type=pa.int64(),
+        ),
+        "Referer": pa.array(
+            [
+                "https://www.example.com/a/b",
+                "http://example.com/c",
+                "https://www.example.com/with\nnewline",
+                "http://www.sub.example.org/path?x=1",
+                "https://sub.example.org/other",
+                "not-a-url",
+                "",
+            ],
+            type=pa.string(),
+        ),
+    })
+    parquet_path = tmp_path / "hits.parquet"
+    pq.write_table(fixture, parquet_path)
+
+    q03_duck = query_sql(3)
+    q28_duck = query_sql(28, byte_length_fn="STRLEN").replace(
+        "HAVING COUNT(*) > 100000", "HAVING COUNT(*) >= 1"
+    )
+    q03_chdb = chdb_query_sql(3)
+    q28_chdb = chdb_query_sql(28).replace(
+        "HAVING COUNT(*) > 100000", "HAVING COUNT(*) >= 1"
+    )
+
+    con = duckdb.connect()
+    try:
+        con.execute(f"CREATE VIEW hits AS SELECT * FROM read_parquet('{parquet_path.as_posix()}')")
+        exp_q03 = con.sql(q03_duck).to_arrow_table()
+        exp_q28 = con.sql(q28_duck).to_arrow_table()
+    finally:
+        con.close()
+
+    q03_out = tmp_path / "chdb_q03.parquet"
+    q03_raw_out = tmp_path / "chdb_q03_raw.parquet"
+    q28_out = tmp_path / "chdb_q28.parquet"
+    q28_dotall_out = tmp_path / "chdb_q28_dotall.parquet"
+    q28_dotall = q28_chdb.replace(r"[^\\n]*", ".*")
+    runner = (
+        "import sys, pyarrow.parquet as pq; "
+        "from chdb import session as chdb_session; "
+        "pq_path, q03, q03_raw, q28, q28_dot, o3, o3r, o28, o28d = sys.argv[1:10]; "
+        "s = chdb_session.Session(); "
+        "s.query(f\"CREATE VIEW hits AS SELECT * FROM file('{pq_path}', 'Parquet')\"); "
+        "pq.write_table(s.query(q03, 'ArrowTable'), o3); "
+        "pq.write_table(s.query(q03_raw, 'ArrowTable'), o3r); "
+        "pq.write_table(s.query(q28, 'ArrowTable'), o28); "
+        "pq.write_table(s.query(q28_dot, 'ArrowTable'), o28d); "
+        "s.close()"
+    )
+    subprocess.run(
+        [
+            uv, "run", "--no-project", "--with", "chdb==4.5.1", "--with", "pyarrow==26.0.0",
+            "python", "-c", runner,
+            parquet_path.as_posix().replace("'", "''"),
+            q03_chdb, q03_duck, q28_chdb, q28_dotall,
+            str(q03_out), str(q03_raw_out), str(q28_out), str(q28_dotall_out),
+        ],
+        cwd=REPO_ROOT,
+        check=True,
+    )
+
+    act_q03 = harness.normalize_sql_result(pq.read_table(q03_out), exp_q03)
+    act_q03_raw = harness.normalize_sql_result(pq.read_table(q03_raw_out), exp_q03)
+    act_q28 = harness.normalize_sql_result(pq.read_table(q28_out), exp_q28)
+    act_q28_dotall = harness.normalize_sql_result(pq.read_table(q28_dotall_out), exp_q28)
+
+    # Confirm the fixture triggers both ClickHouse divergences (Int64 sum overflow
+    # in unadapted Q03 and dot_nl=true matching across '\n' in Q28), and that
+    # chdb_query_sql() matches DuckDB on both.
+    assert not compare_tables(act_q03_raw, exp_q03, CLICKBENCH_SPECS[3]).ok
+    assert not compare_tables(act_q28_dotall, exp_q28, CLICKBENCH_SPECS[28]).ok
+    assert compare_tables(act_q03, exp_q03, CLICKBENCH_SPECS[3]).ok
+    assert compare_tables(act_q28, exp_q28, CLICKBENCH_SPECS[28]).ok
+    # Confirm www. stripping merged example.com (2 non-newline rows) while leaving
+    # the embedded-newline URL unmatched rather than merging it into example.com.
+    by_key = {row["k"]: row["c"] for row in act_q28.to_pylist()}
+    assert by_key["example.com"] == 2
+    assert by_key["sub.example.org"] == 2
+    assert by_key["https://www.example.com/with\nnewline"] == 1

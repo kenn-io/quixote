@@ -19,8 +19,6 @@ import importlib.metadata
 from pathlib import Path
 import sys
 
-import chdb
-from chdb import session as chdb_session
 import pyarrow as pa
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -43,16 +41,25 @@ def chdb_query_sql(qid: int) -> str:
     """
     sql = query_sql(qid)
     if qid == 3:
-        return sql.replace('AVG("UserID")', 'AVG(CAST("UserID" AS Float64))')
+        adapted = sql.replace('AVG("UserID")', 'AVG(CAST("UserID" AS Float64))', 1)
+        if adapted == sql:
+            raise ValueError(f"expected AVG(\"UserID\") in ClickBench Q03: {sql}")
+        return adapted
     if qid == 28:
-        return sql.replace(
+        adapted = sql.replace(
             r"""'^https?://(?:www\.)?([^/]+)/.*$', '\1'""",
             r"""'^https?://(?:www\\.)?([^/]+)/[^\\n]*$', '\\1'""",
+            1,
         )
+        if adapted == sql:
+            raise ValueError(f"expected Referer REGEXP_REPLACE pattern in ClickBench Q28: {sql}")
+        return adapted
     return sql
 
 
 def main() -> None:
+    import chdb
+    from chdb import session as chdb_session
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--threads", type=int, default=8)
