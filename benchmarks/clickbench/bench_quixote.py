@@ -101,7 +101,10 @@ def run_benchmark(
     manifest = harness.load_manifest(data_dir)
     if file_format == "vortex":
         prepare_vortex.verify(data_dir)
-        hits = sorted((data_dir / "vortex" / "hits").glob("*.vortex"))
+        hits = [
+            data_dir / "vortex" / Path(item["file"]).relative_to("tables").with_suffix(".vortex")
+            for item in manifest["tables"]["hits"]["files"]
+        ]
     elif file_format == "parquet":
         hits = harness.hits_parquet_glob(data_dir)
     else:

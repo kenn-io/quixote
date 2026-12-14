@@ -49,6 +49,23 @@ def test_clickbench_uses_all_converted_partitions_and_rejects_changes(tmp_path):
         prepare_vortex.verify(tmp_path)
 
 
+def test_clickbench_supports_single_file_vortex_layout(tmp_path):
+    from benchmarks import prepare_vortex
+    from benchmarks.clickbench.bench_quixote import run_benchmark
+
+    single = _write(tmp_path, "tables/hits.parquet", pa.table({"WatchID": [1, 2, 3]}))
+    golden = _write(tmp_path, "golden/q00.parquet", pa.table({"count_star()": [3]}))
+    manifest = {"tables": {"hits": {"files": [single]}}, "queries": {"Q00": golden},
+                "dataset": "tiny", "partitions": 1, "rows": 3}
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    prepare_vortex.convert(tmp_path)
+    assert (tmp_path / "vortex/hits.vortex").is_file()
+    (tmp_path / "tables").rename(tmp_path / "original")
+    result = run_benchmark(tmp_path, query_ids=[0], threads=2, runs=1, file_format="vortex")
+    assert result["engine"] == "quixote-sql-vortex"
+    assert result["summary"]["passed"] == 1
+
+
 def test_tpch_uses_converted_table_and_checks_its_source(tmp_path):
     from decimal import Decimal
     from benchmarks import prepare_vortex
