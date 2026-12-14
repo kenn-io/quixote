@@ -27,8 +27,9 @@ files. ADBC connections do not support Vortex.
   A multi-file scan requires the same type for each selected column in every
   file; selecting all columns also requires every file to have the same column
   set. An empty column list counts rows from metadata without reading data.
-- Output keeps file order, and files are read in the given order. Directories
-  expand to their `.vortex` files sorted by name.
+- `scan_vortex` and `ScanVortex` read files in the given order. SQL
+  `read_vortex` and table registration also accept directories and expand
+  them to their `.vortex` files sorted by name.
 - Files must stay unchanged while a scan or a query derived from it exists.
   Queries share one Vortex session. When a path names a different file than
   before (device, inode, size, modification or change time), later plans use a
@@ -132,11 +133,11 @@ arrived and how many the writer accepted. Late materialization still uses `Fetch
 - Vortex 0.93 never fully frees a session that has run a scan (about 90 KB).
   The shared session avoids this per query; each file replacement that forces a
   new session still retains one. Not yet reported upstream.
-- Memory Vortex allocates internally (decode scratch, read-ahead) is not charged
-  to the query budget. Only the copied batches are. Converting string views and
-  dictionaries also allocates before that copy; it is capped at the budget's
-  remaining bytes but not charged. A pushed filter's columns are decoded inside
-  Vortex, one range at a time per context, and are not charged either.
+- Quixote charges copied batches and the Vortex buffers it holds to the
+  query budget. Vortex's internal allocations for decoding, reading ahead
+  and evaluating pushed filters fall outside that budget. Quixote caps
+  temporary storage for converting string views and dictionaries at the
+  budget's remaining bytes but does not charge it to the budget.
 - Nested columns with string or binary values (see Contracts).
 - Vortex performs its own file reads, so they bypass Quixote's I/O scheduling.
   A CPU thread waits while Vortex reads, so cold storage can leave it idle.

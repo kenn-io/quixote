@@ -230,6 +230,9 @@ need no `libarrow` or `libparquet`. Scans skip row groups and pages using
 statistics, page indexes, dictionary filtering, and runtime join filters. The
 writer supports Zstd, Snappy, LZ4, and Gzip.
 
+**Reads and writes [Vortex files](vortex.md).** Build Quixote with the
+optional Vortex component to use local files in Python, SQL or C++.
+
 **Plans SQL and speaks ADBC.** Write PostgreSQL-style queries, views, tables,
 and `COPY ... TO` Parquet with the [SQL frontend](sql.md), or connect from
 external tools through the bundled [ADBC 1.1 driver](adbc.md). The

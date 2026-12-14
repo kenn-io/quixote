@@ -1824,6 +1824,18 @@ Still open at 64 cores:
   memory. Q19 used 45% and 44% less, with mixed wall times (+3% and −2%).
   The two queries without runtime filtering varied as well (Q6 −1% and −7%,
   Q14 +0.3% and −8%). Quiet-host and Apple Silicon timings remain open.
+- **Parquet and Vortex at SF 10.** A Linux pilot used the same Quixote
+  0.4.1 build (`1bdaf51d`) for all 22 TPC-H SQL queries with declared primary
+  keys, a warm page cache, eight I/O threads and one AMD EPYC 7763 socket.
+  Two passes ran the format and core combinations in opposite orders. Each
+  query had one warmup and three timed runs per pass, from SQL planning
+  through Arrow export. All 1,056 results matched DuckDB 2.0.1.
+  Summing each query's median over six timed runs, Parquet and Vortex took
+  5.70 and 4.05 seconds at 8 physical cores, 2.28 and 2.19 at 32, and
+  1.85 and 2.25 at 64. In both passes at every core count, Vortex took less
+  time on Q11, Q20 and Q22, and Parquet on Q1, Q12 and Q18. Q17 favored
+  Vortex at 8 and 32 cores but changed winners at 64. This pilot used
+  `scripts/experiment.py` and covers neither cold reads nor larger datasets.
 - Initial qualification on Linux x86-64 only: 57 native tests (5 Vortex), 1,818 Python tests
   with Vortex and Parquet enabled, the GCC ASan/UBSan runner over all 5 Vortex
   targets (`benchmarks/experiments/vortex_baseline/sanitize.toml`; Rust code not

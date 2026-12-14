@@ -15,7 +15,8 @@ Run `examples/sql.py` to register an Arrow table, create a view and group it.
 `qe.register(name, source)` and `session.register(name, source)` accept a
 `Query`, a `Result`, a `Batch`, an Arrow table or stream (anything with
 `__arrow_c_stream__` or `__arrow_c_array__`), or a Parquet file, directory,
-glob pattern or list of them. Arrow streams are read once when you register
+glob pattern or list of them. A [Vortex build](vortex.md) also accepts
+`.vortex` files and directories. Arrow streams are read once when you register
 them, so the name can be queried many times. Registering a name again replaces
 it. `unregister(name)` removes it and `tables()` lists the names. Use
 `with qe.Session() as session:` when you want an isolated catalog without
@@ -65,6 +66,13 @@ Both `FROM 'path'` and `read_parquet(...)` accept:
 `DESCRIBE 'sales/*.parquet'` inspects the schema of a Parquet file, directory or
 glob. Glob matches are read in sorted path order, and all matched files must
 have the same schema.
+
+## Query Vortex files
+
+Use `FROM read_vortex('sales.vortex')` to read a file or
+`COPY (SELECT * FROM sales) TO 'sales.vortex' (FORMAT VORTEX)` to write one.
+Both require [Vortex support](vortex.md) in Python or C++. The ADBC driver
+cannot read or write Vortex files.
 
 ## Scripts, views and tables
 

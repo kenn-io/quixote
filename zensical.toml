@@ -20,6 +20,7 @@ nav = [
     { "ADBC" = "adbc.md" },
     { "C++" = "cpp.md" },
     { "Parquet" = "parquet.md" },
+    { "Vortex" = "vortex.md" },
     { "Profiling" = "profiling.md" },
   ]},
   { "Reference" = [
@@ -93,5 +94,5 @@ full_output = "llms-full.txt"
 
 [project.plugins.llmstxt.sections]
 Start = ["index.md", "installation.md", "contribute.md"]
-Queries = ["python.md", "sql.md", "adbc.md", "cpp.md", "parquet.md", "profiling.md"]
+Queries = ["python.md", "sql.md", "adbc.md", "cpp.md", "parquet.md", "vortex.md", "profiling.md"]
 Reference = ["benchmarks.md", "semantics.md", "changelog.md"]

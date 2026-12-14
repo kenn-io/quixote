@@ -30,6 +30,9 @@ uv pip install --python .venv/bin/python . pyarrow
 uv run --no-project --python .venv/bin/python python -I examples/getting_started.py
 ```
 
+The standard wheel and the source build above omit Vortex. To work with
+[Vortex files](vortex.md), build Quixote with the optional Vortex component.
+
 ## C++20 SDK
 
 Requires CMake 3.28 or later and a C++20 toolchain. Standalone SDKs are qualified for Linux and macOS (the Windows SDK is not yet qualified). The SDK installs static libraries and its C++ ABI may change between revisions.
@@ -48,6 +51,7 @@ Pass the installed prefix with `-DCMAKE_PREFIX_PATH=...` when building `examples
 | Build option | CMake component | Link target | Use |
 | --- | --- | --- | --- |
 | `QUIXOTE_BUILD_PARQUET=ON` | `parquet` | `Quixote::parquet` | Read and write local Parquet files |
+| `QUIXOTE_BUILD_VORTEX=ON` | `vortex` | `Quixote::vortex` | Read and write local [Vortex files](vortex.md) |
 | `QUIXOTE_BUILD_TBB=ON` | `tbb` | `Quixote::tbb` | Use shared oneTBB in place of the default thread pool |
 | `QUIXOTE_BUILD_ARROW_ADAPTER=ON` | `arrow_adapter` | `Quixote::arrow` | Use Apache Arrow C++ `RecordBatch` and reader objects |
 

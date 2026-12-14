@@ -12,8 +12,10 @@ save `profile.to_chrome_trace_json()` to open a timeline in Perfetto, or send
 
 For streamed results, read `stream.profile` after EOF or `close()`.
 `query.sink_parquet(path, profile=True)` returns the writer and query profile.
-A scan records reads during execution. Footer reads used to construct the query
-occur before profiling starts. `FilterAggregate` measures a fused predicate and
+A Parquet scan records reads during execution. Footer reads used to construct
+the query occur before profiling starts. [Vortex](vortex.md) handles file I/O
+internally, so its scan reports zero physical reads and bytes.
+`FilterAggregate` measures a fused predicate and
 partial sum. Its output row count is the number of rows that passed the predicate.
 
 Trace storage grows within the query memory budget. The timeline retains up to

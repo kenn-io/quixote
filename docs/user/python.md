@@ -14,6 +14,7 @@ Top-level helpers (`qe.from_arrow`, `qe.from_polars`, `qe.scan_parquet`,
 `qe.tables`) run on a lazily created default session and runtime that use all
 available CPU cores. To write queries in SQL instead of chaining Python methods,
 see [SQL](sql.md), or connect through [ADBC](adbc.md).
+Build with [Vortex support](vortex.md) to use `scan_vortex` and `sink_vortex`.
 
 ## Group and sort
 
