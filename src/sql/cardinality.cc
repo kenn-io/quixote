@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "expression.h"
+#include "grouping.h"
 #include "join.h"
 #include "query.h"
 #include "scan.h"
@@ -30,6 +31,7 @@ constexpr double kDefaultUnknownRows = 10000.0;
 constexpr double kMaxEstimate = 1e300;
 constexpr double kDefaultEqSel = 0.1;
 constexpr double kDefaultRangeSel = 0.33;
+constexpr double kDefaultHavingSumSel = 0.05;
 constexpr double kDefaultBetweenSel = 0.25;
 constexpr double kDefaultLikeSel = 0.1;
 constexpr double kDefaultNullSel = 0.05;
@@ -816,6 +818,14 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, EstimateMemo&
           // stage's estimate so we don't count the same restriction twice.
           const double fraction = std::pow(1.0 - group_rows / stats.rows, static_cast<double>(required - 1));
           having_cap = ClampPositive(group_rows * fraction, group_rows);
+        } else if (is_bottom && input.scan && !scan) {
+          // A row-count-only scan (Vortex) cannot tell us how much one row
+          // contributes. Give a positive SUM threshold its own selectivity:
+          // the usual range estimate budgets a third of all keys for the
+          // next join. Low thresholds or skew can admit many more groups.
+          const auto sum = detail::SumFilter::Bind(stage, stages[rev - 1]);
+          if (sum && sum->constant > 0 && !sum->Accepts(0))
+            having_cap = ClampPositive(group_rows * kDefaultHavingSumSel, group_rows);
         }
       }
       std::vector<std::optional<double>> next_ndv(stage.schema.fields.size(), std::nullopt);

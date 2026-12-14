@@ -1862,8 +1862,29 @@ Still open at 64 cores:
   and peaked at 33.4 GiB of working memory on Vortex, versus 1.32 seconds
   and 44 MiB on Parquet. In a separate profile, the Vortex memory peak
   occurred during the first `GroupBy` over 600,037,902 `lineitem` rows.
-  The plans also differed in join order. The cause of the memory gap is
-  still open. These figures exclude Vortex's internal allocations.
+  These figures exclude Vortex's internal allocations. Without disjoint key
+  bounds the grouping contexts kept every order until the merge. A validity
+  bitmap on all-valid quantities also forced wide decimal accumulators.
+- **Q18 on ordered Vortex data.** A key-only pass now checks integer order
+  across every range and file before the engine drops any failing interior
+  sums. It keeps tied endpoints for the merge. Vortex 0.93 exposes no column
+  maximum for estimating how many rows a sum needs to pass `HAVING`. For a
+  positive lower bound on a grouped decimal sum without scan statistics,
+  the planner estimates 5% of groups pass. Low thresholds can pass many
+  more. This estimate affects planning only.
+- On shared Linux x86-64, two series of seven paired runs compared SQL
+  planning through Arrow export against `1bdaf51d` at SF 1 with 16 CPU and
+  eight I/O threads, an 8 GiB query limit, one warmup and two timed runs
+  per query. Vortex Q18 built on 57 qualifying orders instead of 150,000
+  customers. Median wall time fell from 30.9 to 25.0 ms, CPU time from
+  281.5 to 195.3 ms and peak working memory from 168 to 34 MiB. It also ran
+  under 64 MiB. All 22 SQL results matched exactly across formats and
+  matched DuckDB 2.0.1 under the benchmark rules. All Parquet plans stayed
+  the same. The sum of Parquet query medians went from 448 to 445 ms.
+  Parquet Q18 varied (+8.7% and −3.0% median paired wall time). In 14
+  more pairs running only Parquet Q18 with eight timed runs per process,
+  the median went from 23.0 to 22.4 ms. Quiet-host, SF 100 and Apple Silicon
+  checks remain open.
 - **Parquet and Vortex at SF 10.** A Linux pilot used the same Quixote
   0.4.1 build (`1bdaf51d`) for all 22 TPC-H SQL queries with declared primary
   keys, a warm page cache, eight I/O threads and one AMD EPYC 7763 socket.
@@ -1969,9 +1990,33 @@ Still open at 64 cores:
   contexts while CPU fell, consistent with every scan sharing one Vortex
   executor. Pushing scans of fixed-width columns too (with merged granules)
   made Q6 1.6x faster at 8 threads and 5.5x at one, but Q3 21% and Q7 13%
-  slower at 32 threads, so it is not enabled. Pushed filter columns are
-  decoded inside Vortex and not charged to the budget. No seven-block series
-  or Apple Silicon run.
+  slower at 32 threads, so that version kept fixed-width filters in Quixote.
+  Vortex decodes pushed filter columns outside the query budget. No
+  seven-block series or Apple Silicon run.
+- **Selective Vortex filters.** On ClickBench partitions 00–14 and 57,
+  Vortex returned 2,064,514 of 16 million rows for Q21 and Q22 after
+  rejecting empty search phrases. Quixote's remaining filters kept 94 and
+  1,317 rows. On Q40, Q41 and Q42, Vortex returned 89,914, 102,676 and
+  671,519 rows. The C API exposes no counts of regions skipped by statistics.
+  On TPC-H SF 1, all 22 queries matched Parquet through both SQL and Python.
+  On a shared Linux host, two seven-block series compared the engine from
+  `1bdaf51d` with this change at `-O2`. Each build went first in seven
+  blocks. Each query had one warmup and three timed runs per block, from
+  SQL planning through Arrow export. At 16 physical cores and four
+  I/O workers, medians of the 14 block medians fell from 122 to 99 ms for
+  Q21 and 241 to 171 ms for Q22. Q40, Q41 and Q42 went from 26, 25 and
+  19 ms to 12, 12 and 15 ms. Q7 rose from 8.5 to 9.0 ms despite using
+  16% less CPU. Q19 found no matches in this sample.
+  On SF 1, Q6 went from 22.2 to 8.6 ms at 8 threads, 10.4 to 7.3 at
+  16 and 10.4 to 9.6 at 32. Grouping four ranges at 32 threads left
+  only 23 scans for Q14 and slowed it from 11.9 to 14.0 ms in an earlier
+  run. With two ranges, 46 scans shared the work and Q14 took 12.0 ms
+  against 12.6 for the control.
+  Q3 at 16 threads rose from 16.6 to 17.5 ms after the ClickBench queries.
+  With just Q3 and Q7 in seven paired blocks of seven runs, Q3 took 19.7
+  and 19.5 ms. At 32 threads their median paired changes were +1.3% and
+  −4.9%. Both kept the join filters first. These runs leave full-scale,
+  quiet-host and Apple Silicon performance open.
 
 ## Sort and window throughput
 

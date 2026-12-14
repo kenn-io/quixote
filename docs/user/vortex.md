@@ -66,12 +66,12 @@ or `RegisterVortex` to register a file or directory as a table.
 ## What the scan can skip
 
 Quixote splits files into ranges of 65,536 rows and decodes them in parallel.
-When a scan reads text or binary data, Vortex can apply some filters to
-encoded values before returning rows. For example, it can check a string
-once per distinct value in a dictionary. Quixote evaluates the filters
-itself if Vortex cannot express every condition exactly, or if the scan
-needs the original row positions. If more than half the rows pass during
-the first few reads, Quixote can take over filtering for the rest of the scan.
+Vortex can apply filters to encoded values before returning rows. For
+example, given `phrase <> '' AND url LIKE '%term%'`, Vortex can discard
+rows with empty phrases before Quixote searches the remaining URLs.
+Quixote takes over filtering when too many rows pass. It keeps the whole
+filter when it needs original row positions or can use a join filter first
+on fixed-width columns.
 
 For eligible joins on `Int32`, `Int64` or `Date32` keys, Quixote checks
 decoded keys before copying the other columns. This saves copies for rows
@@ -85,7 +85,8 @@ Pass `profile=True` to `collect()`, `stream()` or `sink_vortex()`.
 In a [query profile](profiling.md), `VortexScan` counts source rows and
 `Filter` reports how many passed. Without a separate `Filter`,
 `VortexScan.rows_out` counts survivors. In the trace, `VortexScan.PushedRead`
-means Vortex applied the filter. `VortexScan.Read` means it read the range
+counts rows that passed Vortex's part of the filter. Quixote can still
+reject some of these rows. `VortexScan.Read` means Vortex read the range
 without filtering it. `VortexWrite` reports how many rows the writer accepted.
 
 On the scan, `runtime_filter_rows_in` counts the rows that join filters

@@ -5,6 +5,7 @@
 #include "quixote/vortex.h"
 #include "runtime_factory.h"
 #include "vortex_fixture.h"
+#include <algorithm>
 #include <iostream>
 
 namespace {
@@ -22,6 +23,35 @@ void ReadVortexFileAndList(Session& s, const TempDir& dir) {
   CHECK(Int64s(one, 1) == (std::vector<Cell>{6}));
   const auto both = s.Sql("SELECT id FROM read_vortex([" + Quote(a) + ", " + Quote(b) + "]) ORDER BY id").Collect();
   CHECK(Int64s(both, 0) == (std::vector<Cell>{0, 1, 2, 3, 10, 11, 12}));
+}
+
+void SelectiveFilters(Session& s, const TempDir& dir) {
+  const auto path = dir.File("selective.vortex");
+  const auto id = Col("id");
+  // Each row after the first fails just one term. Pushing only some terms
+  // would return extra rows to the engine even if the final answer matched.
+  auto value = [&](int64_t row, int64_t good, int64_t bad) {
+    return IfElse(id.Equal(Lit(row)), Lit(bad), Lit(good));
+  };
+  WriteVortex(Ids(s, 8).Select({
+      id, value(1, 2, 3).Cast(Type::Int32).Alias("counter"), Day(value(2, 2, 5)).Alias("event_day"),
+      value(3, -1, 0).Cast(Type::Int16).Alias("source"), value(4, 1, 0).Cast(Type::UInt32).Alias("flag"),
+      value(5, 3594120000172545465, 3594120000172545466).Alias("hash_value"),
+      value(6, 0, 1).Cast(Type::Int8).Alias("refresh"), value(7, 0, 1).Cast(Type::UInt8).Alias("hidden"),
+  }), path);
+  const auto result = s.Sql("SELECT id FROM read_vortex(" + Quote(path) + ") "
+      "WHERE counter = 2 AND event_day BETWEEN DATE '1970-01-02' AND DATE '1970-01-05' "
+      "AND source IN (-1, 6) AND flag <> 0 AND hash_value = 3594120000172545465 "
+      "AND refresh = 0 AND hidden = 0")
+      .Collect({.profile = true});
+  CHECK(Int64s(result, 0) == (std::vector<Cell>{0}));
+  const auto profile = result.profile();
+  CHECK(profile.has_value());
+  const auto filter = std::ranges::find(profile->operators, "Filter", &OperatorProfile::name);
+  CHECK(filter != profile->operators.end() && filter->rows_in == 8 && filter->rows_out == 1);
+  CHECK(std::ranges::any_of(profile->spans, [](const auto& span) {
+    return span.name == "VortexScan.PushedRead" && span.rows == 1;
+  }));
 }
 
 void ReadVortexDirectorySorted(Session& s, const TempDir& dir) {
@@ -81,6 +111,42 @@ void PathWithSpacesAndUnicode(Session& s, const TempDir& dir) {
   WriteVortex(Ids(s, 2, 7), path);
   const auto rows = s.Sql("SELECT id FROM read_vortex(" + Quote(path) + ")").Collect();
   CHECK(Int64s(rows, 0) == (std::vector<Cell>{7, 8}));
+}
+
+void JoinAfterGroupedMembership(Session& s, const TempDir& dir) {
+  auto table = [&](std::string name, const Query& query) {
+    const auto path = dir.File(name + ".vortex");
+    WriteVortex(query, path);
+    RegisterVortex(s, name, path);
+  };
+  const auto id = Col("id");
+  table("clients", Ids(s, 2).Select({id.Alias("client")}));
+  table("purchases", Ids(s, 20).Select({id.Alias("purchase"), id.Modulo(Lit(int64_t{2})).Alias("buyer")}));
+  table("items", Ids(s, 23).Select({
+      IfElse(id.Less(Lit(int64_t{4})), Lit(int64_t{0}), id.Subtract(Lit(int64_t{3}))).Alias("ref"),
+      LitDecimal("10.50").Alias("qty")}));
+  auto run = [&](std::string from, std::string predicate) {
+    return s.Sql("SELECT client, purchase FROM " + from + " WHERE client = buyer AND purchase IN "
+                 "(SELECT ref FROM items GROUP BY ref HAVING sum(qty) " + predicate + ") ORDER BY purchase")
+        .Collect({.profile = true});
+  };
+  auto builds = [](const Table& table) {
+    const auto profile = table.profile();
+    CHECK(profile.has_value());
+    std::vector<uint64_t> rows;
+    for (const auto& op : profile->operators)
+      if (op.name == "HashJoin") rows.push_back(op.build_rows);
+    return rows;
+  };
+  for (auto from : {"clients, purchases", "purchases, clients"}) {
+    const auto selective = run(from, "> 40");
+    CHECK(Int64s(selective, 0) == (std::vector<Cell>{0}));
+    CHECK(Int64s(selective, 1) == (std::vector<Cell>{0}));
+    CHECK(builds(selective) == (std::vector<uint64_t>{1, 1}));
+  }
+  const auto all = run("clients, purchases", "> 0");
+  CHECK(all.num_rows() == 20);
+  CHECK(builds(all) == (std::vector<uint64_t>{20, 2}));
 }
 
 void SqlLateTopK(Session& s, const TempDir& dir) {
@@ -157,11 +223,13 @@ int main() {
   EnableVortexSql(session);
   TempDir dir;
   ReadVortexFileAndList(session, dir);
+  SelectiveFilters(session, dir);
   ReadVortexDirectorySorted(session, dir);
   CopyFormatVortexRoundTrip(session, dir);
   RegisterVortexTable(session, dir);
   NotEnabledMessage(runtime, dir);
   PathWithSpacesAndUnicode(session, dir);
+  JoinAfterGroupedMembership(session, dir);
   SqlLateTopK(session, dir);
   SqlDecimalsAndStringsMatchTable(session, dir);
   std::cout << "vortex sql tests passed\n";

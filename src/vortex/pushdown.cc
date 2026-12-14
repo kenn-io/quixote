@@ -9,6 +9,8 @@
 #include <optional>
 #include <vector>
 
+#include "scan_predicate.h"
+
 namespace quixote::detail::vortex {
 namespace {
 using ScalarHandle = Handle<vx_scalar, vx_scalar_free>;
@@ -269,17 +271,25 @@ class Translator {
 };
 }  // namespace
 
-ExpressionHandle TranslateFilter(const FileSource& source,
+TranslatedFilter TranslateFilter(const FileSource& source,
                                  std::span<const std::shared_ptr<const BoundExpr>> predicates,
                                  std::span<const std::string> columns) {
-  if (predicates.empty()) return {};
   Translator translator(source, columns);
   std::vector<ExpressionHandle> terms;
+  TranslatedFilter result;
+  // SplitScanConjunctions already flattened safe ANDs. Keep OR, NOT and
+  // checked expressions intact. A later filter cannot move ahead of a
+  // residual that could raise an error on a row the filter would discard.
+  bool blocked = false;
   for (const auto& predicate : predicates) {
-    auto term = translator.Predicate(*predicate);
-    if (!term) return {};
-    terms.push_back(std::move(term));
+    if (auto term = blocked ? ExpressionHandle{} : translator.Predicate(*predicate)) {
+      terms.push_back(std::move(term));
+    } else {
+      result.residual.push_back(predicate);
+      blocked = blocked || !IsNonThrowingScanExpr(*predicate);
+    }
   }
-  return Combine(vx_expression_and, terms);
+  result.pushed = Combine(vx_expression_and, terms);
+  return result;
 }
 }  // namespace quixote::detail::vortex

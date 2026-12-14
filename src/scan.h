@@ -53,6 +53,10 @@ struct ScanOutput {
 class ScanState {
  public:
   virtual ~ScanState() = default;
+  // Called before the first pull. A scan without metadata bounds may check
+  // the key during execution. Only mark groups in Next if their interiors
+  // are proven disjoint from all other groups, including other files.
+  virtual bool EnableKeyOrderCheck(size_t /*column*/) { return false; }
   virtual ScanResult Next(QueryState&, std::size_t context, uint64_t max_rows,
                           ScanWork&) = 0;
   // Consume all rows and borrow immutable source-positioned output, or miss

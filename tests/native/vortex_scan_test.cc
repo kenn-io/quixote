@@ -93,6 +93,54 @@ void GranuleBoundaries(const Session& s, const TempDir& dir) {
   }
 }
 
+void GroupedSums(const Session& s, const TempDir& dir) {
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Decimal128(12, 2), true, {}}}, {}};
+  auto write = [&](std::string name, std::vector<Cell> keys, std::vector<Cell> amounts) {
+    const auto path = dir.File(name + ".vortex");
+    Write(s.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {keys, amounts})})), path);
+    return path;
+  };
+  const auto a = write("head", {-2, -1, 0, 1, 1, 2, 3, 4}, {100, 200, 301, 100, 201, 300, 100, 50});
+  const auto b = write("tail", {4, 4, 4, 4, 4, 5, 6, 7}, {50, 50, 50, 50, 51, 400, 0, 300});
+  const auto empty = write("empty_sum", {}, {});
+  const auto missing = write("missing", {4, 4, 5, 6}, {{}, 251, {}, 301});
+  const auto overlap = write("overlap", {-1, 0, 2, 3}, {101, -1, 1, 200});
+  const auto hidden = write("hidden", {4, 5, -1, 6}, {0, 0, 101, 0});
+  const auto interleaved = write("interleaved", {1, 2, 3, 4, 2, 3, 4, 5}, {0, 200, 302, 10, 101, -2, 290, 300});
+  const auto nulls = write("nulls", {{}, -1, 0, {}, 1, 2, {}, 3}, {100, {}, {}, 100, -1, {}, 101, 201});
+  auto check = [&](std::vector<std::string> paths, std::vector<Cell> keys, std::vector<Cell> sums) {
+    auto query = Scan(s, paths, 4, std::vector<std::string>{"v", "k"})
+        .GroupBy({Col("k")}, {Col("v").Sum().Alias("total")})
+        .Filter(Col("total").Greater(LitDecimal("3.00"))).Sort({{"k"}});
+    ForContexts([&](ExecutionOptions options) {
+      const auto result = query.Collect(options);
+      CHECK(Int64s(result, 0) == keys);
+      CHECK(Values(result, 1) == sums);
+    });
+  };
+  // A tie spans a file boundary and three granules. Only its complete sum passes.
+  check({a, empty, b}, {0, 1, 4, 5}, {301, 301, 301, 400});
+  check({a, missing}, {0, 1, 4, 6}, {301, 301, 301, 301});
+  // A later file can rescue a rejected interior or cancel a passing one.
+  check({a, overlap}, {-1, 1, 2}, {301, 301, 301});
+  check({interleaved}, {2}, {301});
+  // Even ordered endpoints can hide an earlier key inside a granule.
+  check({a, hidden}, {-1, 0, 1}, {301, 301, 301});
+  check({a, nulls}, {0, 3, {}}, {301, 301, 301});
+
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  // The budget fits one range and the retained endpoints, but not all
+  // 4096 groups. Only the last group survives HAVING.
+  const auto path = dir.File("ordered_sum.vortex");
+  Write(Ids(s, 4096).Select({Col("id").Cast(Type::Int32).Alias("k"),
+                             Col("id").Cast(Type::Decimal128(9, 2)).Alias("v")}), path);
+  auto query = Scan(s, {path}, 128).GroupBy({Col("k")}, {Col("v").Sum().Alias("total")})
+      .Filter(Col("total").Greater(LitDecimal("4094.00")));
+  const auto result = query.Collect({.memory_limit = 64 << 10, .max_contexts = 1});
+  CHECK(Values(result, 1) == (std::vector<Cell>{409500}));
+#endif
+}
+
 void BatchesLargerThanMaxRows(const Session& s, const TempDir& dir) {
   // The pipeline asks for at most 32768 rows per call; one granule holds more.
   const auto path = dir.File("large-batches.vortex");
@@ -352,9 +400,61 @@ void PushdownMatchesQuixote(const Session& s, const TempDir& dir) {
   }
 }
 
+void PartialPushdown(const Session& s, const TempDir& dir) {
+  const auto a = dir.File("partial-a.vortex"), b = dir.File("partial-b.vortex");
+  const auto id = Col("id"), text = Col("text"), gate = Col("gate");
+  for (int first : {0, 6}) {
+    Write(Ids(s, 6, first).Select({
+        NullEveryTenth(id.Cast(Type::Utf8), Type::Utf8).Alias("text"),
+        id, id.Modulo(Lit(int64_t{2})).Alias("gate")}), first ? b : a);
+  }
+  // The output, the pushed-only column and the residual have different slots.
+  const auto even = gate.Equal(Lit(int64_t{0}));
+  const auto mixed = text.Like("%2%").And(even.And(id.Less(Lit(int64_t{11}))));
+  ForContexts([&](ExecutionOptions options) {
+    options.profile = true;
+    const auto scan = Scan(s, {a, b}, 2);
+    const auto result = scan.Filter(mixed).Select({id}).Collect(options);
+    CHECK(Int64s(result, 0) == (std::vector<Cell>{2}));
+    const auto profile = result.profile();
+    CHECK(profile.has_value());
+    const auto filter = std::ranges::find(profile->operators, "Filter", &OperatorProfile::name);
+    CHECK(filter != profile->operators.end() && filter->rows_in == 12 && filter->rows_out == 1);
+    uint64_t pushed = 0;
+    for (const auto& span : profile->spans)
+      if (span.name == "VortexScan.PushedRead") pushed += span.rows;
+    CHECK(pushed == 6);
+    CHECK(CountRows(scan.Filter(even).Filter(text.Like("absent%"))) == 0);
+    CHECK(CountRows(scan.Filter(id.Less(Lit(int64_t{0}))).Filter(text.Like("%"))) == 0);
+    const auto either = even.Or(text.Like("1%"));
+    CHECK(Int64s(scan.Filter(either).Select({id}).Collect(options), 0) ==
+          (std::vector<Cell>{0, 1, 2, 4, 6, 8, 10, 11}));
+    CHECK(Int64s(scan.Filter(either.Not()).Select({id}).Collect(options), 0) ==
+          (std::vector<Cell>{3, 5, 7, 9}));
+  });
+  ExpectThrows([&] {
+    (void)Scan(s, {a}, 2, std::nullopt, vx::Pushdown::Always).Filter(mixed).Collect();
+  }, ErrorCode::NotImplemented, "Vortex cannot evaluate");
+
+  // An AND evaluates both arms, but separate filters run in order. Moving a
+  // later condition past checked arithmetic would hide the error on id 0.
+  const auto positive = id.Greater(Lit(int64_t{0}));
+  const auto checked = Lit(int64_t{4}).IntDivide(id).Greater(Lit(int64_t{1}));
+  const auto scan = Scan(s, {a}, 2);
+  ExpectThrows([&] { (void)scan.Filter(positive.And(checked)).Collect(); }, ErrorCode::Invalid, "division by zero");
+  ExpectThrows([&] { (void)scan.Filter(checked).Filter(positive).Collect(); }, ErrorCode::Invalid, "division by zero");
+  const auto computed = scan.Filter(positive).Filter(checked).Select({id}).Collect({.profile = true});
+  CHECK(Int64s(computed, 0) == (std::vector<Cell>{1, 2}));
+  const auto profile = computed.profile();
+  CHECK(profile.has_value());
+  uint64_t pushed = 0;
+  for (const auto& span : profile->spans)
+    if (span.name == "VortexScan.PushedRead") pushed += span.rows;
+  CHECK(pushed == 5);
+}
+
 // Adaptive pushdown stops after its sample granules when most rows pass, so a
 // scan mixes pushed and unpushed granules; output order and rows are unchanged.
-// The string column makes the scan eligible.
 void AdaptivePushdownMixesGranules(const Session& s, const TempDir& dir) {
   const auto path = dir.File("adaptive.vortex");
   Write(Ids(s, 20000).Select({Col("id"), Col("id").Multiply(Lit(int64_t{2})).Alias("y"),
@@ -394,6 +494,23 @@ void ProfileAdaptivePushdown(const Session& s, const TempDir& dir) {
     if (span.name == "VortexScan.Read") plain += span.rows;
   }
   CHECK(pushed == 15 && plain == 4);
+
+  // Four of the first sixteen pass in Vortex. The residual rejects all
+  // four, but pushdown still backs off and Quixote must apply both tests.
+  const auto id = Col("id");
+  const auto fixed = Scan(s, {path}, 1).Filter(id.IsIn({int64_t{1}, int64_t{5}, int64_t{9},
+                                                        int64_t{13}, int64_t{18}}))
+                         .Filter(id.Modulo(Lit(int64_t{2})).Equal(Lit(int64_t{0})))
+                         .Select({id}).Collect({.max_contexts = 1, .profile = true});
+  CHECK(Int64s(fixed, 0) == (std::vector<Cell>{18}));
+  const auto fixed_profile = fixed.profile();
+  CHECK(fixed_profile.has_value());
+  pushed = plain = 0;
+  for (const auto& span : fixed_profile->spans) {
+    if (span.name == "VortexScan.PushedRead") pushed += span.rows;
+    if (span.name == "VortexScan.Read") plain += span.rows;
+  }
+  CHECK(pushed == 4 && plain == 4);
 }
 
 void RuntimeJoinFilters(const Session& s, const TempDir& dir) {
@@ -407,6 +524,17 @@ void RuntimeJoinFilters(const Session& s, const TempDir& dir) {
       FixtureBatch(schema, {{0, 1, 63, 64, 128, 129, 140}})}));
   ForContexts([&](ExecutionOptions options) {
     options.profile = true;
+    const auto partial = Scan(s, {path}, 145)
+                             .Filter(Col("text").Like("6%").And(id.Less(Lit(int64_t{65}))))
+                             .Join(build, {"k"}, {"b"}, JoinType::LeftSemi)
+                             .Select({id})
+                             .Collect(options);
+    CHECK(Int64s(partial, 0) == (std::vector<Cell>{63, 64}));
+    const auto partial_profile = partial.profile();
+    CHECK(partial_profile.has_value());
+    const auto probe = std::ranges::find(partial_profile->operators, "VortexScan", &OperatorProfile::name);
+    CHECK(probe != partial_profile->operators.end());
+    CHECK(probe->runtime_filter_rows_in == 65 && probe->runtime_filter_rows_pruned == 62);
     for (auto push : {vx::Pushdown::Always, vx::Pushdown::Never, vx::Pushdown::Adaptive}) {
       // With one context, adaptive pushdown stops after four groups of 32.
       // The last group must still reject id 129 on the Quixote path.
@@ -676,6 +804,7 @@ int main() {
   OrderedEqualsSource(session, dir);
   ReduceAcrossFiles(session, dir);
   GranuleBoundaries(session, dir);
+  GroupedSums(session, dir);
   BatchesLargerThanMaxRows(session, dir);
   EmptyFilesInList(session, dir);
   MultiFileTypeMismatch(session, dir);
@@ -686,6 +815,7 @@ int main() {
   DecimalSlices();
   FilterAndProject(session, dir);
   PushdownMatchesQuixote(session, dir);
+  PartialPushdown(session, dir);
   AdaptivePushdownMixesGranules(session, dir);
   ProfileAdaptivePushdown(session, dir);
   RuntimeJoinFilters(session, dir);

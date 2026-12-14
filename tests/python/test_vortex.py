@@ -55,6 +55,23 @@ def test_columns_and_filter(session, tmp_path):
 
 
 @requires_vortex
+def test_partial_pushdown_preserves_nulls_and_counts(session, tmp_path):
+    first, second = tmp_path / "first.vortex", tmp_path / "second.vortex"
+    session.from_arrow(pa.table({"id": [0, 1, 2], "phrase": ["", "x", None],
+                                 "url": ["match", "match", "match"]})).sink_vortex(first)
+    session.from_arrow(pa.table({"id": [3, 4, 5], "phrase": ["y", "z", "w"],
+                                 "url": [None, "no", "a match"]})).sink_vortex(second)
+    session.register("hits", [first, second])
+    result = session.sql("""
+        SELECT id FROM hits WHERE url LIKE '%match%' AND phrase <> ''
+    """).collect(profile=True)
+    assert pa.table(result)["id"].to_pylist() == [1, 5]
+    assert sum(span["rows"] for span in result.profile.spans if span["name"] == "VortexScan.PushedRead") == 4
+    filtered, = [op for op in result.profile.operators if op["name"] == "Filter"]
+    assert (filtered["rows_in"], filtered["rows_out"]) == (6, 2)
+
+
+@requires_vortex
 def test_sql_read_vortex_and_copy(session, tmp_path):
     path = tmp_path / "copied.vortex"
     session.register("src", sample())
