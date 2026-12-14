@@ -613,54 +613,57 @@ wide sums.
 ClickBench Q32 groups 99,997,497 rows by `WatchID` and `ClientIP` and
 averages the 16-bit `ResolutionWidth`. With spill enabled the engine
 reuses partition tables, so the peak saving depends on how many groups
-are live at once. Medians compare `c2cf57fc` → `ea730003` on a Linux
+are live at once. Medians compare `c2cf57fc` → `c377b848` on a Linux
 x86-64 Threadripper PRO 5995WX.
 
 | Q32 | 64 cores | 16 cores | 8 cores |
 | --- | ---: | ---: | ---: |
-| Wall ms | 1,414 → 861 | 1,331 → 1,185 | 1,941 → 1,801 |
-| Paired wall change by series | −39.9%, −40.4% | −14.3%, −13.1% | −4.6%, −7.9% |
-| Peak working MiB | 8,570 → 7,500 | 4,234 → 3,848 | 4,047 → 3,666 |
-| Peak RSS MiB | 8,454 → 6,945 | 4,220 → 3,839 | 4,180 → 3,798 |
-| Minor faults | 2,444,649.5 → 1,379,437.5 | 1,037,622.5 → 916,471.5 | 947,384 → 919,857.5 |
-| User CPU ms | 17,043 → 15,514 | 12,642 → 11,676 | 12,147 → 11,247 |
-| System CPU ms | 11,740 → 6,143 | 2,596 → 2,281 | 2,173 → 2,060 |
-| Voluntary switches | 57,000 → 37,611.5 | 6,843 → 6,727.5 | 3,517.5 → 3,264.5 |
+| Wall ms | 1,392 → 860 | 1,332 → 1,200 | 1,932 → 1,820 |
+| Paired wall change by series | −39.6%, −37.9% | −8.9%, −10.5% | −5.5%, −5.1% |
+| Peak working MiB | 8,570 → 7,514 | 4,211 → 3,847 | 4,046 → 3,664 |
+| Peak RSS MiB | 8,460 → 6,940 | 4,219 → 3,833 | 4,178 → 3,799 |
+| Minor faults | 2,441,316.5 → 1,383,588.5 | 1,017,982 → 912,633 | 941,208 → 919,297.5 |
+| User CPU ms | 16,776 → 15,600 | 12,637 → 11,679 | 12,115 → 11,384 |
+| System CPU ms | 11,099 → 6,297 | 2,494 → 2,255 | 2,130 → 2,074 |
+| Voluntary switches | 55,069.5 → 38,447 | 7,183 → 6,453.5 | 3,448.5 → 3,208 |
 
 Each series warmed both builds, then alternated order over seven pairs.
 The second series reversed the starting order. Each process used
 `taskset` on CPUs 0–63, 0–15 or 0–7, one thread per physical core,
 four I/O threads, a 16 GiB query limit and a 16 GiB spill limit.
 Both builds used the Parquet profile preset with GCC 15.2 and `-O2`.
-The new build won 40 of 42 pairs. It lost one pair each at 16 and
-eight cores by 1.2% and 2.5%. One 64-core control spilled 39,312 bytes.
-Background load at 64 cores ranged up to 7.7 CPUs including SMT siblings.
+The candidate won 38 of 42 pairs. It lost one pair at 16 cores
+by 7.85% and three at eight cores by 1.3–7.0%. Neither build spilled
+in the timed pairs. Estimated background load reached 1.6 CPUs at
+64 cores including SMT siblings.
 
 Without a spill directory, Q32 used radix grouping. One profiled run
-per build with a 32 GiB query limit used 13,142 → 9,443 MiB at 64 cores,
-13,343 → 9,349 MiB at 16 and 13,393 → 9,391 MiB at eight.
+per build with a 32 GiB query limit used 13,057 → 9,503 MiB at 64 cores,
+13,364 → 9,184 MiB at 16 and 13,376 → 9,520 MiB at eight.
 
 Separate spill-enabled `perf` profiles showed group lookup and numeric
-partition replay dominating the work. Across all three core counts just
-one candidate CPU sample included `AccumulateExtended`. At 64 cores,
-switches with recognizable wait frames fell from 22,384 to 5,263,
-including 3,591 → 29 in `ThreadPool::Submit` and 1,731 → 34 in
-`RuntimeState::Complete`. Such switches rose from 1,540 to 1,640 at
-16 cores and 1,280 to 1,359 at eight. Kernel symbols were unavailable.
-The counts do not measure blocked time or establish a cause.
+partition replay dominating the work. Only two of 7,469 candidate CPU
+samples included `AccumulateExtended`. At 64 cores, context switches
+with recognizable wait frames fell from 15,151 to 4,050, including
+2,038 → 31 in `ThreadPool::Submit` and 854 → 79 in
+`RuntimeState::Complete`. Total switches with wait frames fell from
+1,884 to 1,812 at 16 cores and 1,322 to 1,281 at eight. Kernel symbols
+were unavailable. The counts do not measure blocked time or establish
+a cause.
 
 Two warm pairs in opposite orders also covered ClickBench Q12, Q13,
 Q18, Q33 and Q34 and TPC-H SF100 Q01, Q06 and Q13 at each core count.
-In seven more pairs at 64 cores the initial slowdowns on ClickBench
-Q12, Q33, Q34 and TPC-H Q06 reversed. ClickBench Q18 still took 2.45%
-longer (1,171 → 1,191 ms). At 16 cores TPC-H Q06 took 2.11% longer
-in seven more pairs, ranging from −7.7% to +40.6%. Neither query uses
-`AVG`. The cause remains open.
+None uses the new average storage. TPC-H Q06 took 15.0% longer at
+16 cores in those pairs but 0.6% less time over seven more pairs.
+At 64 cores seven more pairs gave median changes of −3.0%, −3.5%,
++0.3%, −3.7% and −0.2% on ClickBench Q12, Q18, Q33, Q34 and TPC-H
+Q06 respectively. Individual pairs varied widely, including −8.5%
+to +14.4% on Q33.
 
 Casting Q32's average input to `INTEGER` separately exercised the 32-bit
 case. Both 64-core pairs spilled about 4.2 GB per run. Wall time fell
-15.3% and 21.1% and median peak RSS fell from 8,311 to 7,170 MiB.
-Peak working memory rose in one pair and fell in the other.
+16.8% and 20.6%. Median peak working memory fell from 12,757 to
+9,999 MiB and median peak RSS from 8,459 to 7,220 MiB.
 
 All 43 ClickBench queries passed at zero tolerance, including checks
 against the reference rows tied at the Q32 limit. All 22 TPC-H SF100
