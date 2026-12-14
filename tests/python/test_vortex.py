@@ -55,6 +55,36 @@ def test_columns_and_filter(session, tmp_path):
 
 
 @requires_vortex
+def test_dense_filtered_batches_outlive_scan(tmp_path):
+    files = [tmp_path / "a.vortex", tmp_path / "b.vortex"]
+    with make_runtime(cpu_threads=2, io_threads=1, memory_limit="16 MiB") as runtime:
+        with qe.Session(runtime, query_memory_limit="1 MiB") as session:
+            for start, path in zip((0, 8), files):
+                session.from_arrow(pa.table({
+                    "id": range(start, start + 8),
+                    "flag": ["F", "A", None, "X", "N", "", "A", "R"],
+                    "price": pa.array([Decimal(i) if i else None for i in range(start, start + 8)],
+                                      pa.decimal128(15, 2)),
+                })).sink_vortex(path)
+            session.register("items", files)
+            # The first file has a gap. Every row passes in the second.
+            query = session.sql("SELECT flag, price, id FROM items WHERE id % 16 <> 3")
+            with query.stream(max_contexts=1) as stream:
+                batches = [pa.record_batch(batch) for batch in stream]
+            assert [batch.num_rows for batch in batches] == [7, 8]
+            assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+            assert runtime.stats()["held_bytes"] > 0
+    ids = [0, 1, 2, *range(4, 16)]
+    assert pa.Table.from_batches(batches).to_pydict() == {
+        "id": ids,
+        "flag": ["F", "A", None, "N", "", "A", "R", "F", "A", None, "X", "N", "", "A", "R"],
+        "price": [None] + [Decimal(i) for i in ids[1:]],
+    }
+    del batches
+    assert runtime.stats()["held_bytes"] == 0
+
+
+@requires_vortex
 def test_partial_pushdown_preserves_nulls_and_counts(session, tmp_path):
     first, second = tmp_path / "first.vortex", tmp_path / "second.vortex"
     session.from_arrow(pa.table({"id": [0, 1, 2], "phrase": ["", "x", None],

@@ -25,6 +25,27 @@ void ReadVortexFileAndList(Session& s, const TempDir& dir) {
   CHECK(Int64s(both, 0) == (std::vector<Cell>{0, 1, 2, 3, 10, 11, 12}));
 }
 
+void DenseGroups(Session& s, const TempDir& dir) {
+  const auto a = dir.File("dense-a.vortex"), b = dir.File("dense-b.vortex");
+  const auto id = Col("id");
+  for (int64_t start : {0, 8}) {
+    WriteVortex(Ids(s, 8, start).Select({
+        id, IfElse(id.Modulo(Lit(int64_t{2})).Equal(Lit(int64_t{0})), LitUtf8("E"), LitUtf8("O")).Alias("flag"),
+        NullEveryTenth(id, Type::Int64).Cast(Type::Decimal128(15, 2)).Alias("price")}), start ? b : a);
+  }
+  RegisterVortex(s, "dense_items", std::vector<std::string>{a, b});
+  // Drop 3 and 11. Only the even group has null prices (0 and 10).
+  for (const std::string filter : {"id % 8 <> 3", "id <> 3 AND id <> 11"}) {
+    const auto result = s.Sql("SELECT flag, count(*), count(price), sum(price), sum(price * 0.25) "
+                              "FROM dense_items WHERE " + filter + " GROUP BY flag ORDER BY flag").Collect();
+    CHECK(Strings(result, 0) == (std::vector<std::optional<std::string>>{"E", "O"}));
+    CHECK(Int64s(result, 1) == (std::vector<Cell>{8, 6}));
+    CHECK(Int64s(result, 2) == (std::vector<Cell>{6, 6}));
+    CHECK(Values(result, 3) == (std::vector<Cell>{4600, 5000}));
+    CHECK(Values(result, 4) == (std::vector<Cell>{115000, 125000}));
+  }
+}
+
 void SelectiveFilters(Session& s, const TempDir& dir) {
   const auto path = dir.File("selective.vortex");
   const auto id = Col("id");
@@ -223,6 +244,7 @@ int main() {
   EnableVortexSql(session);
   TempDir dir;
   ReadVortexFileAndList(session, dir);
+  DenseGroups(session, dir);
   SelectiveFilters(session, dir);
   ReadVortexDirectorySorted(session, dir);
   CopyFormatVortexRoundTrip(session, dir);

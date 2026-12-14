@@ -170,7 +170,7 @@ class State final : public ScanState {
         Pushdown pushdown, std::span<const ScanKeyFilter> runtime_filters)
       : files_(std::move(files)), granules_(granules), budget_(std::move(budget)),
         resource_(std::make_shared<BudgetResource>(budget_)), filtering_(projection.filtering),
-        pushdown_(pushdown) {
+        reduction_(projection.scalar_reduction || projection.grouped_reduction), pushdown_(pushdown) {
     // Read the union of predicate and output columns once, in schema order.
     std::vector<std::size_t> wanted(projection.filters.begin(), projection.filters.end());
     wanted.insert(wanted.end(), projection.outputs.begin(), projection.outputs.end());
@@ -197,6 +197,11 @@ class State final : public ScanState {
     };
     for (const auto column : projection.filters) filter_positions_.push_back(position(column));
     for (const auto column : projection.outputs) output_positions_.push_back(position(column));
+    // Decimal sums and products have dense kernels. Carrying even a short
+    // list of gaps through grouping would disable those kernels.
+    compact_decimals_ = reduction_ && std::ranges::any_of(projection.outputs, [&](std::size_t i) {
+      return files_->schema.fields[i].type.id() == TypeId::Decimal128;
+    });
     for (const auto& binding : runtime_filters) {
       const auto column = projection.filters[binding.column];
       keys_.push_back({filter_positions_[binding.column], 0,
@@ -301,13 +306,22 @@ class State final : public ScanState {
     return std::span<const Column>(c.output);
   }
 
-  // Gathers the passing rows, as a Parquet scan does, so later operators see
-  // dense rows rather than a selection. Each output value is copied once, from
-  // Vortex's buffers or from a column the filter already narrowed.
   ScanOutput Hydrate(std::size_t index, uint32_t rows, std::span<const uint32_t> selection) override {
     auto& c = *contexts_[index];
     const bool all = selection.size() == rows;
     c.compacted.clear();
+    // A partial selection makes Project gather into its own budget. With
+    // all rows it can publish a column directly, so only reductions can
+    // borrow the charged slice in that case.
+    const bool dense = !all && !compact_decimals_ && selection.size() >= rows - rows / 8;
+    if (dense || (all && reduction_)) {
+      c.output.clear();
+      for (const auto position : c.pushed ? pushed_output_positions_ : output_positions_) {
+        if (Narrowable(FieldAt(c, position), c.slice[position])) Own(c, position, rows);
+        c.output.push_back(c.slice[position]);
+      }
+      return {c.output, all};
+    }
     if (all) {
       OwnOutputs(c, rows);
       return {c.output, true};
@@ -394,11 +408,23 @@ class State final : public ScanState {
     // PruneInput remaps each residual expression to its own dense column
     // list. Its input slots still refer to the original filter projection.
     const auto residual = PruneInput(residual_);
+    // An exact filter gives decimal groups contiguous values and lets them
+    // read normalized strings in place. Switching back after a broad sample
+    // would require gathering both. Amortize the reader over longer ranges
+    // when there is enough work for the available contexts.
+    const bool dense_groups = projection.grouped_reduction && compact_decimals_ && keys_.empty() &&
+        residual_.predicates.empty() && std::ranges::any_of(projection.outputs, [&](std::size_t i) {
+          return files_->schema.fields[i].type.has_byte_offsets();
+        });
     // Use smaller claims for uneven string searches and when merging four
     // fixed-width ranges would leave contexts idle. With enough large files,
     // amortize opening the reader across more ranges of each file.
     const auto files = files_->sources.size();
-    if (fixed ? granules_.size() / kPushedGranules < contexts_.size() : !residual_.predicates.empty()) {
+    if (dense_groups) {
+      pushdown_ = Pushdown::Always;
+      const auto ranges = (granules_.size() + contexts_.size() - 1) / contexts_.size();
+      pushed_granules_ = std::clamp(ranges, std::size_t{1}, kFileGranules);
+    } else if (fixed ? granules_.size() / kPushedGranules < contexts_.size() : !residual_.predicates.empty()) {
       pushed_granules_ = 2;
     } else if (fixed && files > 1 && files >= contexts_.size() && granules_.size() / files >= kFileGranules) {
       pushed_granules_ = kFileGranules;
@@ -423,9 +449,10 @@ class State final : public ScanState {
   // update. The balance is positive when Vortex returned more than the
   // allowed fraction, before residual predicates or join filters ran.
   void RecordPushed(uint64_t rows, uint64_t passed) {
+    if (pushdown_ != Pushdown::Adaptive) return;
     pushed_balance_.fetch_add(int64_t(pass_divisor_ * passed) - int64_t(rows), std::memory_order_relaxed);
     const uint64_t scans = pushed_scans_.fetch_add(1, std::memory_order_acq_rel) + 1;
-    if (pushdown_ == Pushdown::Adaptive && scans >= kPushdownSampleScans &&
+    if (scans >= kPushdownSampleScans &&
         pushed_balance_.load(std::memory_order_relaxed) > 0)
       pushing_.store(false, std::memory_order_relaxed);
   }
@@ -617,9 +644,11 @@ class State final : public ScanState {
   std::shared_ptr<BudgetResource> resource_;
   std::optional<KeyOrder> order_;
   const bool filtering_;
+  const bool reduction_;
+  bool compact_decimals_ = false;
   bool borrow_ = false;
   uint64_t combine_rows_ = 0;
-  const Pushdown pushdown_;
+  Pushdown pushdown_;
   std::vector<std::string> read_names_;
   std::vector<std::size_t> read_columns_, filter_positions_, output_positions_;
   std::vector<JoinKey> keys_;

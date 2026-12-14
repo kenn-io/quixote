@@ -55,8 +55,11 @@ files. ADBC connections do not support Vortex.
 Scan contexts claim 65,536-row ranges in order and can read consecutive ranges
 together. Vortex decodes the selected columns on Quixote's CPU threads and
 reads files on its own threads. Each Arrow batch counts against the query's
-memory budget while the context holds it. Quixote can evaluate filters on those
-buffers and copy just the passing rows into dense columns. Output that can
+memory budget while the context holds it. If a filter keeps at least seven
+of every eight rows in a slice, Quixote can pass the source columns and
+row indices to the next operator. Decimal reductions keep their inputs
+contiguous for vectorized arithmetic. When every row passes, a reduction
+without distinct aggregates can read the slice directly. Output that can
 outlive a scan batch gets its own budgeted storage.
 
 An unfiltered aggregate such as `SELECT AVG(id) FROM events` can read
@@ -82,6 +85,13 @@ fixed-width scans. This counts rows before Quixote evaluates the remaining
 conditions. Fixed-width scans with a runtime join filter keep all predicates
 in Quixote so the join can reject rows first. Scans that need source row
 positions also keep all predicates in Quixote.
+
+For a grouped reduction that reads both decimal and string or binary
+columns, Quixote keeps the filter in Vortex when Vortex can evaluate it
+in full and there are no runtime join filters or distinct aggregates.
+This lets the reduction narrow consecutive decimals and reuse the
+normalized strings. Each reader takes up to sixteen ranges, scaled to
+the number of scan contexts.
 
 A pushed scan usually reads up to four consecutive ranges of a file. It
 reads up to two for a residual filter on a scan with string or binary

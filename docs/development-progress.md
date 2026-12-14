@@ -1831,6 +1831,28 @@ Still open at 64 cores:
   by −6% and +13%. With 19 timed runs per process, Parquet Q12 was 1%
   slower in both series. These shared-host runs cannot resolve small
   regressions. SF 100, full ClickBench and Apple Silicon remain unmeasured.
+- **Dense filtered Vortex scans.** Q1 kept 5,916,591 of 6,001,215 rows
+  from SF 1 Parquet converted by `benchmarks/prepare_vortex.py` with
+  `vortex-data` 0.93.0. The adaptive scan at `87ca91f8` pushed the date
+  filter for the first 4,980,736 rows. Keeping it in Vortex throughout
+  let grouping read normalized flags directly and narrow all four decimals
+  in contiguous slices. Seven instrumented runs averaged 298 → 251 ms of
+  scan worker CPU, including 153 → 139 ms in Arrow `get_next`, 52 → 47 ms
+  normalizing views, 48 → 47 ms narrowing decimals and 24 → 0 ms gathering
+  flags. Parquet scan CPU averaged 127 → 130 ms.
+- On shared Linux x86-64 with 16 CPU and four I/O threads, two series of
+  seven randomized pairs measured SQL through Arrow export, one warmup
+  and five timed runs per process. Median Q1 wall time fell from 39.4
+  to 35.1 ms. The paired wall changes were +4% and −21%, while process
+  CPU fell 18% and 22%. With the same file registered eight times and
+  three timed runs, 43 million rows reached the old plain scan. Q1 fell
+  from 271 to 184 ms (−33% and −27% paired). This repeats cached data.
+  ClickBench Q27 on the first eight million rows fell from 63.1 to
+  49.6 ms. In a Parquet-only repeat with 19 timed runs, process CPU
+  medians changed by at most 1.1% on TPC-H Q1, Q6 and Q13 and ClickBench
+  Q2, Q6 and Q27. Shared-host timing cannot rule out small regressions.
+  All 44 SF 1 SQL and Python results matched Parquet. SF 100, full
+  ClickBench and Apple Silicon remain unmeasured for this change.
 - **Runtime join filters.** Quixote checks keys in decoded Vortex buffers
   before copying payload columns. At SF 1, join filters removed rows in 17
   of 22 SQL queries on Vortex and 18 on Parquet. Q17's first join received

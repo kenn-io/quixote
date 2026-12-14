@@ -268,6 +268,19 @@ void DecimalSlices() {
       }
       const uint32_t present[]{0, 2, 9};
       CHECK(!vx::NarrowDecimal(budget, amount, input, std::size(present), present).validity.size());
+      // A gap between two complete vectors, then a tail. Move the gap
+      // through each lane so a gather must not read the skipped value.
+      for (size_t skip = 0; skip < values.size(); ++skip) {
+        std::vector<uint32_t> rows(std::begin(identity), std::end(identity));
+        rows.erase(rows.begin() + skip);
+        const auto result = vx::NarrowDecimal(budget, amount, input, rows.size(), rows);
+        for (size_t i = 0; i < rows.size(); ++i) {
+          int64_t value;
+          std::memcpy(&value, result.values.data() + i * 8, 8);
+          CHECK(IsValid(result, i) == expected[rows[i]].has_value());
+          CHECK(value == expected[rows[i]].value_or(0));
+        }
+      }
       const uint32_t selected[]{0, 1, 4, 6, 8, 10};
       const auto sparse = vx::NarrowDecimal(budget, amount, input, std::size(selected), selected);
       for (size_t i = 0; i < std::size(selected); ++i) {
@@ -278,6 +291,37 @@ void DecimalSlices() {
       }
     }
   }
+}
+
+void DenseSelection(Session& s, const TempDir& dir) {
+  const auto path = dir.File("dense.vortex");
+  const auto id = Col("id");
+  Write(Ids(s, 16).Select({id, NullEveryTenth(id.Cast(Type::Utf8), Type::Utf8).Alias("text"),
+                           id.Cast(Type::Decimal128(15, 2)).Alias("amount")}), path);
+  auto plan = vx::MakeVortexScan({path}, std::nullopt, 16, vx::Pushdown::Never);
+  auto query = detail::RuntimeAccess::Start(s, [&](detail::QueryState& state, size_t index) {
+    auto budget = state.budget();
+    auto scan = plan->Open(budget, {.filtering = true, .filters = {0}, .outputs = {1, 2, 0}}, 1, {});
+    detail::ScanWork work;
+    const uint32_t selected[]{0, 1, 2, 4, 5, 6, 7};
+    for (uint64_t begin : {0, 8}) {
+      const auto next = scan->Next(state, index, 8, work);
+      CHECK(next.status == detail::ScanStatus::Ready && next.rows == 8 && next.ordinal == begin);
+      const auto output = scan->Hydrate(index, 8, selected);
+      CHECK(!output.compacted && output.columns.size() == 3);
+      CHECK(!detail::StringAt(output.columns[0], begin ? 2 : 0));
+      CHECK(detail::StringAt(output.columns[0], 7) == (begin ? "15" : "7"));
+      const auto& amount = output.columns[1];
+      CHECK(amount.value_width == 8 && amount.values.ChargedTo(*budget));
+      int64_t last;
+      std::memcpy(&last, amount.values.data() + 7 * 8, 8);
+      CHECK(last == (begin ? 1500 : 700));
+      CHECK(output.columns[2].values.data() == next.columns[0].values.data());
+    }
+    CHECK(scan->Next(state, index, 8, work).status == detail::ScanStatus::Finished);
+    return detail::InvokeResult::Finished;
+  }, 64 << 10);
+  query->Wait();
 }
 
 void FilterAndProject(const Session& s, const TempDir& dir) {
@@ -513,6 +557,26 @@ void ProfileAdaptivePushdown(const Session& s, const TempDir& dir) {
   CHECK(pushed == 4 && plain == 4);
 }
 
+void DenseDecimalGroups(const Session& s, const TempDir& dir) {
+  // More than four scan ranges, so the last range exercises the decision
+  // after a broad sample. The same group spans both files.
+  const auto a = dir.File("group-a.vortex"), b = dir.File("group-b.vortex");
+  for (int64_t start : {0, 12}) {
+    Write(Ids(s, 12, start).Select({Col("id"), LitUtf8("A").Alias("flag"),
+                                    Col("id").Cast(Type::Decimal128(15, 2)).Alias("amount")}), start ? b : a);
+  }
+  const auto result = Scan(s, {a, b, a, b, a, b}, 1).Filter(Col("id").NotEqual(Lit(int64_t{3})))
+      .GroupBy({Col("flag")}, {Col("amount").Sum().Alias("total")})
+      .Collect({.max_contexts = 1, .profile = true});
+  CHECK(Values(result, 1) == (std::vector<Cell>{81900}));
+  const auto profile = result.profile();
+  CHECK(profile.has_value());
+  uint64_t pushed = 0;
+  for (const auto& span : profile->spans)
+    if (span.name == "VortexScan.PushedRead") pushed += span.rows;
+  CHECK(pushed == 69);
+}
+
 void RuntimeJoinFilters(const Session& s, const TempDir& dir) {
   const auto path = dir.File("join.vortex");
   const auto id = Col("id");
@@ -601,6 +665,11 @@ void SmallBudgetFailsCleanly(const TempDir& dir) {
   Write(Ids(writer, 100000).Select({Col("id"), Col("id").Cast(Type::Utf8).Alias("text")}), path);
   Session tight(runtime, 64 << 10);
   ExpectThrows([&] { (void)Scan(tight, {path}, 100000).Collect(); }, ErrorCode::ResourceLimit);
+  ExpectThrows([&] {
+    (void)Scan(tight, {path}, 100000, std::nullopt, vx::Pushdown::Never)
+        .Filter(Col("id").NotEqual(Lit(int64_t{3}))).Collect();
+  }, ErrorCode::ResourceLimit);
+  CHECK(runtime->stats().working_live_bytes == 0);
   // A filter Quixote evaluates reads Vortex's buffers without copying them;
   // they count against the budget while held, even when no row passes. Eight
   // columns of 65,536 rows hold 4 MiB; the filter needs far less than 1 MiB.
@@ -813,11 +882,13 @@ int main() {
   PathsAreLiteral(session, dir);
   CountRowsWithoutColumns(session, dir);
   DecimalSlices();
+  DenseSelection(session, dir);
   FilterAndProject(session, dir);
   PushdownMatchesQuixote(session, dir);
   PartialPushdown(session, dir);
   AdaptivePushdownMixesGranules(session, dir);
   ProfileAdaptivePushdown(session, dir);
+  DenseDecimalGroups(session, dir);
   RuntimeJoinFilters(session, dir);
   Repeatable(session, dir);
   CancelDuringPull(dir);

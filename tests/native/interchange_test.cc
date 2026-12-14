@@ -917,6 +917,7 @@ void InlineViews() {
   auto* views = storage + 1;
   const void* buffers[]{nullptr, views, nullptr};
   for (const auto& strings : {std::vector<std::string>{"F", "A", "N", "Z"},
+                              std::vector<std::string>{"F", "", "AB", "Z"},
                               std::vector<std::string>{"F", "", "twelve bytes", "Z"}}) {
     for (size_t i = 0; i < strings.size(); ++i) {
       const int32_t size = strings[i].size();
@@ -928,6 +929,15 @@ void InlineViews() {
     ArrowArray array{4, 0, 1, 3, 0, buffers, nullptr, nullptr, NoArrayRelease, nullptr};
     CHECK(Strings(ImportArray(&schema, &array)) == strings);
   }
+  // A truncated length check would mistake the last view for one byte.
+  const int32_t invalid = -255;
+  std::memcpy(views + 4 * 16, &invalid, 4);
+  ArrowSchema schema{"vu", "v", nullptr, 0, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+  ArrowArray array{1, 0, 4, 3, 0, buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+  bool rejected = false;
+  try { (void)ImportArray(&schema, &array); }
+  catch (const EngineError& error) { rejected = error.code() == ErrorCode::Invalid; }
+  CHECK(rejected && array.release);
 }
 
 void ImportsAndRejects() {

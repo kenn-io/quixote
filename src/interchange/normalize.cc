@@ -345,8 +345,10 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
   const bool large = target_format == "U" || target_format == "Z";
   uint64_t output = 0;
   uint64_t data_bytes = 0;
+  uint64_t padding = 0;
   int64_t nulls = 0;
   const uint8_t* inline_views = nullptr;
+  bool single_byte = true;
   const auto charge = [&](uint64_t amount) {
     if (__builtin_add_overflow(output, amount, &output) || output > limits.max_bytes)
       throw EngineError(ErrorCode::ResourceLimit, "converted Arrow column exceeds the memory limit");
@@ -372,6 +374,7 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
           data_bytes = 0;
           break;
         }
+        single_byte &= size == 1;
         data_bytes += size;  // Source checked the larger 16-byte input extent.
       }
     }
@@ -406,9 +409,9 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
     const uint64_t max_offset = large ? std::numeric_limits<int64_t>::max() : std::numeric_limits<int32_t>::max();
     if (data_bytes > max_offset)
       throw EngineError(ErrorCode::Invalid, "cannot convert Arrow value (byte offsets overflow)");
-    if (direct_views) {
-      charge(12);
-      data_bytes += 12;
+    if (direct_views && !(inline_views && single_byte)) {
+      padding = 12;  // The last inline store can extend beyond the logical end.
+      charge(padding);
     }
   } else {
     charge(product(static_cast<uint64_t>(rows), 16));  // at most a Decimal128 per row
@@ -421,19 +424,28 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
   // Reserve exactly what was charged, so appending never grows a buffer past it.
   CheckCode(ArrowArrayReserve(&built.value, rows), "array");
   if (bytes) {
-    CheckCode(ArrowBufferReserve(ArrowArrayBuffer(&built.value, 2), static_cast<int64_t>(data_bytes)), "array");
+    CheckCode(ArrowBufferReserve(ArrowArrayBuffer(&built.value, 2), static_cast<int64_t>(data_bytes + padding)), "array");
     if (inline_views) {
       auto* offsets = ArrowArrayBuffer(&built.value, 1);
       auto* data = ArrowArrayBuffer(&built.value, 2);
-      int32_t end = 0;
-      for (int64_t row = 0; row < rows; ++row) {
-        const auto* entry = inline_views + row * 16;
-        std::memcpy(data->data + end, entry + 4, 12);
-        end += Load<int32_t>(entry, 0);
-        std::memcpy(offsets->data + (row + 1) * 4, &end, 4);
+      if (single_byte) {
+        // Flag columns have consecutive offsets and no overlapping stores.
+        for (int64_t row = 0; row < rows; ++row) {
+          data->data[row] = inline_views[row * 16 + 4];
+          const int32_t end = static_cast<int32_t>(row + 1);
+          std::memcpy(offsets->data + (row + 1) * 4, &end, 4);
+        }
+      } else {
+        int32_t end = 0;
+        for (int64_t row = 0; row < rows; ++row) {
+          const auto* entry = inline_views + row * 16;
+          std::memcpy(data->data + end, entry + 4, 12);
+          end += Load<int32_t>(entry, 0);
+          std::memcpy(offsets->data + (row + 1) * 4, &end, 4);
+        }
       }
       offsets->size_bytes += rows * 4;
-      data->size_bytes = end;
+      data->size_bytes = static_cast<int64_t>(data_bytes);
       built.value.length = rows;
       built.value.null_count = 0;
     } else if (direct_views)
