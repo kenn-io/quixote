@@ -2352,7 +2352,7 @@ void DirectTextKeyHandoverMergesNullAndExtendedAggregates() {
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
   BudgetResource resource(budget);
   constexpr size_t partitions = 16;
-  RadixGroupState radix(&resource, &resource, budget, plan, 2, partitions, 64, 1 << 20);
+  RadixGroupState radix(&resource, &resource, budget, plan, 2, partitions, 1, 1);
   KernelScratch scratch(&resource);
 
   auto make_input = [&](std::span<const std::optional<std::string_view>> keys,
@@ -2377,6 +2377,11 @@ void DirectTextKeyHandoverMergesNullAndExtendedAggregates() {
   const auto staged_batch = make_input(staged_k, staged_v, staged_s);
   CHECK(radix.ScatterBatch(0, scratch, Columns(staged_batch), 0, 4, {}, 1024).empty());
   radix.FinishWorkerFlush(0);
+  size_t staged_groups = 0;
+  for (size_t p = 0; p < partitions; ++p) {
+    if (radix.targets()[p].state) staged_groups += radix.targets()[p].state->size();
+  }
+  CHECK(staged_groups == 3);
 
   GroupContext own;
   own.Init(&resource, plan);
