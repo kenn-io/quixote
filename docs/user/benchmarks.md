@@ -5,8 +5,10 @@ DataFusion, and chDB (embedded ClickHouse): all 22 TPC-H queries and all 43
 ClickBench queries. Before timing any query, the harness checks each engine's
 answer against a DuckDB reference result.
 
-For a comparison of file formats within Quixote, see
-[Parquet and Vortex on 16 cores](vortex.md#parquet-and-vortex-on-16-cores).
+For a comparison of file formats within Quixote at commit `c9653b6`, see
+[Parquet and Vortex](vortex.md#parquet-and-vortex). On 64 EPYC cores, Quixote
+SQL finishes TPC-H SF 100 in **13.27 s** on Parquet and **12.13 s** on Vortex,
+and ClickBench in **10.79 s** on Parquet and **10.16 s** on Vortex.
 
 The engine comparisons below use Quixote at commit `95e5d5f` (`-O2 -g0 -DNDEBUG`).
 On 64 cores of an AMD EPYC 7763 server, Quixote SQL finishes all 22 TPC-H SF 100

@@ -1470,14 +1470,15 @@ def render_clickbench_scaling_svg(data: dict, mode: str, *, cpu_label: str | Non
     return "\n".join(out) + "\n"
 
 
-def format_comparison_threads(tpch: dict, clickbench: dict) -> int:
-    """Choose the largest common core count for two paired SQL sweeps."""
+def format_comparison_common_threads(tpch: dict, clickbench: dict) -> list[int]:
+    """Validate and return all shared core counts for two paired SQL sweeps."""
     engines = ("quixote-sql", "quixote-sql-vortex")
     sweeps = (tpch, clickbench)
-    common = set.intersection(*(set(data["reports"].get(engine, {})) for data in sweeps for engine in engines))
+    common = sorted(
+        set.intersection(*(set(data["reports"].get(engine, {})) for data in sweeps for engine in engines))
+    )
     if not common:
         raise ValueError("Both suites need Parquet and Vortex SQL reports at a shared core count")
-    threads = max(common)
     for data in sweeps:
         suite = data["suite"]
         if not re.fullmatch(r"[0-9a-f]{64}", suite.get("vortex_sha256", "")):
@@ -1485,22 +1486,30 @@ def format_comparison_threads(tpch: dict, clickbench: dict) -> int:
         for key in ("source", "timed_runs", "numa_node", "io_threads", "memory_limit", "query_memory_limit"):
             if suite.get(key) != tpch["suite"].get(key):
                 raise ValueError(f"Format comparisons require the same {key}")
-        cpus = data["placements"][threads]
-        if (suite["pin"] != "physical" or len(set(cpus)) != threads or cpus != tpch["placements"][threads]
-                or suite["host"]["cpu_model"] != tpch["suite"]["host"]["cpu_model"]):
+        if suite["host"]["cpu_model"] != tpch["suite"]["host"]["cpu_model"]:
             raise ValueError("Format comparisons require the same pinned physical cores")
-        parquet, vortex = (data["reports"][engine][threads] for engine in engines)
-        if parquet.get("settings") != vortex.get("settings"):
-            raise ValueError("Parquet and Vortex used different query settings")
-        if any(report["version"] != tpch["versions"]["quixote-sql"] for report in (parquet, vortex)):
-            raise ValueError("Format comparisons require the same Quixote version")
-    for engine, source in zip(engines, ("parquet", "vortex"), strict=True):
-        report = tpch["reports"][engine][threads]
-        if report.get("frontend") != "sql" or report.get("file_format") != source:
-            raise ValueError(f"Expected a TPC-H SQL report for {source}")
-        if report["summary"].get("simd_ok") is not True:
-            raise ValueError("The TPC-H SIMD audit did not pass")
-    return threads
+        for threads in common:
+            cpus = data["placements"][threads]
+            if suite["pin"] != "physical" or len(set(cpus)) != threads or cpus != tpch["placements"][threads]:
+                raise ValueError("Format comparisons require the same pinned physical cores")
+            parquet, vortex = (data["reports"][engine][threads] for engine in engines)
+            if parquet.get("settings") != vortex.get("settings"):
+                raise ValueError("Parquet and Vortex used different query settings")
+            if any(report["version"] != tpch["versions"]["quixote-sql"] for report in (parquet, vortex)):
+                raise ValueError("Format comparisons require the same Quixote version")
+    for threads in common:
+        for engine, source in zip(engines, ("parquet", "vortex"), strict=True):
+            report = tpch["reports"][engine][threads]
+            if report.get("frontend") != "sql" or report.get("file_format") != source:
+                raise ValueError(f"Expected a TPC-H SQL report for {source}")
+            if report["summary"].get("simd_ok") is not True:
+                raise ValueError("The TPC-H SIMD audit did not pass")
+    return common
+
+
+def format_comparison_threads(tpch: dict, clickbench: dict) -> int:
+    """Choose the largest common core count for two paired SQL sweeps."""
+    return format_comparison_common_threads(tpch, clickbench)[-1]
 
 
 def render_format_comparison_svg(tpch: dict, clickbench: dict, mode: str) -> str:
@@ -1542,6 +1551,87 @@ def render_format_comparison_svg(tpch: dict, clickbench: dict, mode: str) -> str
     out.extend([
         f'<path d="M24 179H616 M24 295H616" stroke="{p["border"]}"/>',
         f'<text x="24" y="324" font-size="13" fill="{p["muted"]}">Sum of query medians · '
+        f'{suite["timed_runs"]} runs · {html.escape(suite["query_memory_limit"])} query limit · '
+        f'Quixote {suite["source"]["commit"][:7]}</text>',
+        '</g></svg>',
+    ])
+    return "\n".join(out) + "\n"
+
+
+def render_format_scaling_svg(tpch: dict, clickbench: dict, mode: str) -> str:
+    """Compare paired Parquet and Vortex SQL totals across shared core counts."""
+    counts = format_comparison_common_threads(tpch, clickbench)
+    if len(counts) < 2:
+        raise ValueError("Format scaling chart requires at least two shared core counts")
+    suite = tpch["suite"]
+    p = PALETTES[mode]
+    w, h = 800, 356
+    panels = (
+        (f'TPC-H SF {html.escape(str(suite["data_scale"]))}', "22 queries", tpch, 28, 372),
+        (f'ClickBench · {clickbench["suite"]["rows"]:,} rows', "43 queries", clickbench, 428, 772),
+    )
+    title = f"Parquet and Vortex from {counts[0]} to {counts[-1]} cores"
+    out = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" '
+        f'role="img" aria-label="{title}">',
+        f'<rect x=".5" y=".5" width="{w - 1}" height="{h - 1}" rx="12" fill="{p["card_bg"]}" stroke="{p["border"]}"/>',
+        f'<g font-family="{FONT_SANS}" fill="{p["text"]}">',
+        f'<text x="24" y="32" font-size="18" font-weight="650">{title}</text>',
+        f'<text x="24" y="52" font-size="13" fill="{p["muted"]}">Quixote SQL · {_display_cpu(suite)} · Lower times are better</text>',
+        f'<rect x="614" y="21" width="12" height="12" rx="2.5" fill="{p["quixote-sql"]}"/>',
+        f'<text x="632" y="31" font-size="12.5" fill="{p["muted"]}">Parquet</text>',
+        f'<rect x="700" y="21" width="12" height="12" rx="2.5" fill="{p["vortex"]}"/>',
+        f'<text x="718" y="31" font-size="12.5" fill="{p["muted"]}">Vortex</text>',
+        f'<line x1="400" y1="74" x2="400" y2="306" stroke="{p["border"]}"/>',
+    ]
+    plot_top = 114
+    plot_bottom = 264
+    plot_h = plot_bottom - plot_top
+    for label, sub, data, x0, x1 in panels:
+        panel_w = x1 - x0
+        out.append(f'<text x="{x0}" y="86" font-size="14.5" font-weight="650">{label}</text>')
+        out.append(f'<text x="{x1}" y="86" text-anchor="end" font-size="12.5" fill="{p["muted"]}">{sub}</text>')
+        ymax = max(
+            data["totals"][key][t]
+            for key in ("quixote-sql", "quixote-sql-vortex")
+            for t in counts
+        )
+        step = 10.0 if ymax > 35 else 5.0
+        ceil = math.ceil((ymax * 1.15) / step) * step
+        for frac in (0.0, 0.5, 1.0):
+            gy = plot_bottom - frac * plot_h
+            out.append(f'<line x1="{x0}" y1="{gy:.1f}" x2="{x1}" y2="{gy:.1f}" stroke="{p["grid"]}"/>')
+        group_w = panel_w / len(counts)
+        bar_w = min(28.0, group_w * 0.34)
+        gap = 8.0
+        for idx, t in enumerate(counts):
+            cx = x0 + (idx + 0.5) * group_w
+            p_sec = data["totals"]["quixote-sql"][t]
+            v_sec = data["totals"]["quixote-sql-vortex"][t]
+            p_h = plot_h * (p_sec / ceil)
+            v_h = plot_h * (v_sec / ceil)
+            px = cx - gap / 2 - bar_w
+            vx = cx + gap / 2
+            py = plot_bottom - p_h
+            vy = plot_bottom - v_h
+            out.extend([
+                f'<rect x="{px:.1f}" y="{py:.1f}" width="{bar_w:.1f}" height="{p_h:.1f}" rx="3" fill="{p["quixote-sql"]}"/>',
+                f'<text x="{px + bar_w / 2:.1f}" y="{py - 5:.1f}" text-anchor="middle" font-size="9.8" '
+                f'font-family="{FONT_MONO}" fill="{p["muted"]}">{p_sec:.1f}s</text>',
+                f'<rect x="{vx:.1f}" y="{vy:.1f}" width="{bar_w:.1f}" height="{v_h:.1f}" rx="3" fill="{p["vortex"]}"/>',
+                f'<text x="{vx + bar_w / 2:.1f}" y="{vy - 5:.1f}" text-anchor="middle" font-size="9.8" font-weight="600" '
+                f'font-family="{FONT_MONO}" fill="{p["text"]}">{v_sec:.1f}s</text>',
+                f'<text x="{cx:.1f}" y="{plot_bottom + 18}" text-anchor="middle" font-size="12" font-weight="600">{t}c</text>',
+            ])
+            delta_pct = round((v_sec / p_sec - 1.0) * 100.0)
+            delta_str = f"−{abs(delta_pct)}%" if delta_pct < 0 else f"+{delta_pct}%"
+            out.append(
+                f'<text x="{cx:.1f}" y="{plot_bottom + 33}" text-anchor="middle" font-size="10.5" '
+                f'font-family="{FONT_MONO}" fill="{p["subtle"]}">{delta_str}</text>'
+            )
+    out.extend([
+        f'<line x1="24" y1="316" x2="{w - 24}" y2="316" stroke="{p["border"]}"/>',
+        f'<text x="24" y="338" font-size="12" fill="{p["muted"]}">Sum of query medians · '
         f'{suite["timed_runs"]} runs · {html.escape(suite["query_memory_limit"])} query limit · '
         f'Quixote {suite["source"]["commit"][:7]}</text>',
         '</g></svg>',
@@ -1597,9 +1687,13 @@ def main() -> None:
     if args.format_comparison:
         tpch = _load_single_scaling(args.format_comparison[0])
         clickbench = _load_single_clickbench(args.format_comparison[1])
+        common = format_comparison_common_threads(tpch, clickbench)
         for mode in ("light", "dark"):
             svg = render_format_comparison_svg(tpch, clickbench, mode)
             (args.out_dir / f"parquet-vortex-{mode}.svg").write_text(svg)
+            if len(common) >= 2:
+                scaling_svg = render_format_scaling_svg(tpch, clickbench, mode)
+                (args.out_dir / f"parquet-vortex-scaling-{mode}.svg").write_text(scaling_svg)
         return
     if args.clickbench_scaling_dir is not None or args.clickbench_summary is not None:
         if args.clickbench_scaling_dir is not None:

@@ -133,6 +133,41 @@ def test_format_comparison_requires_matching_verified_runs(tmp_path):
         charts.format_comparison_threads(data, other)
 
 
+def test_format_scaling_svg_renders_shared_counts(tmp_path):
+    tpch_sweep = _write_clickbench_suite(
+        tmp_path / "tpch_like",
+        threads_list=(64, 16),
+        engines=(("quixote-sql", "0.4.1", 310.0), ("quixote-sql-vortex", "0.4.1", 280.0)),
+    )
+    cb_sweep = _write_clickbench_suite(
+        tmp_path / "cb_like",
+        threads_list=(64, 16),
+        engines=(("quixote-sql", "0.4.1", 260.0), ("quixote-sql-vortex", "0.4.1", 240.0)),
+    )
+    tpch = charts._load_single_clickbench(tpch_sweep)
+    cb = charts._load_single_clickbench(cb_sweep)
+    tpch["suite"]["data_scale"] = "100"
+    for data in (tpch, cb):
+        data["suite"]["vortex_sha256"] = "d" * 64
+        data["suite"]["timed_runs"] = 3
+        data["suite"]["numa_node"] = 0
+        data["suite"]["io_threads"] = 8
+        data["suite"]["memory_limit"] = "96 GiB"
+        data["suite"]["query_memory_limit"] = "16 GiB"
+    for threads in (16, 64):
+        for engine, fmt in (("quixote-sql", "parquet"), ("quixote-sql-vortex", "vortex")):
+            rep = tpch["reports"][engine][threads]
+            rep["frontend"] = "sql"
+            rep["file_format"] = fmt
+            rep["summary"] = {"simd_ok": True}
+    assert charts.format_comparison_common_threads(tpch, cb) == [16, 64]
+    svg = charts.render_format_scaling_svg(tpch, cb, "light")
+    assert "Parquet and Vortex from 16 to 64 cores" in svg
+    assert ">16c<" in svg and ">64c<" in svg
+    assert "TPC-H SF 100" in svg and "ClickBench" in svg
+    ET.fromstring(svg)
+
+
 def test_clickbench_macos_and_svg_rendering(tmp_path):
     epyc = _write_clickbench_suite(tmp_path / "epyc", other_busy=0.05, threads_list=(64, 16))
     macos = _write_clickbench_suite(

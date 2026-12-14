@@ -203,34 +203,34 @@ uv run --no-project benchmarks/prepare_vortex.py --data-dir build/tpch-data/sf10
 uv run --no-project benchmarks/prepare_vortex.py --data-dir build/clickbench-data/partitioned
 ```
 
-On Linux with `numactl`, run each suite on the same 16 physical cores.
+On Linux with `numactl`, run each suite on the same pinned physical cores.
 The suites check the file hashes before timing and reject a changed
 dataset when resuming. Each query gets one checked warmup and three
 timed runs. The timer starts after table registration and covers SQL
-planning through Arrow export. Both readers get the same 64 GiB query
-budget because TPC-H Q18 on Vortex exceeded the default 8 GiB at SF 100.
+planning through Arrow export. Both readers get the same 16 GiB query
+budget so every query in both suites runs without spilling.
 
 ```sh
 uv run --no-sync python benchmarks/tpch/suite.py \
   --data-dir build/tpch-data/sf100 --out-dir build/tpch-results/formats \
-  --engines quixote-sql,quixote-sql-vortex --threads 16 --runs 3 \
-  --memory-limit "96 GiB" --query-memory-limit "64 GiB" \
+  --engines quixote-sql,quixote-sql-vortex --threads 64,32,16,8 --runs 3 \
+  --memory-limit "96 GiB" --query-memory-limit "16 GiB" \
   --io-threads 8 --pin physical --numa-node 0 --max-background-cpus 0.1
 uv run --no-sync python benchmarks/clickbench/suite.py \
   --data-dir build/clickbench-data/partitioned --out-dir build/clickbench-results/formats \
-  --engines quixote-sql-vortex,quixote-sql --threads 16 --runs 3 \
-  --memory-limit "96 GiB" --query-memory-limit "64 GiB" \
+  --engines quixote-sql,quixote-sql-vortex --threads 64,32,16,8 --runs 3 \
+  --memory-limit "96 GiB" --query-memory-limit "16 GiB" --max-spill-bytes 64GiB \
   --io-threads 8 --pin physical --numa-node 0 --max-background-cpus 0.1
 ```
 
-To redraw the published chart, use a checkout of the `benchmark-data`
+To redraw the published charts, use a checkout of the `benchmark-data`
 branch at `build/benchmark-data`. The renderer checks the report hashes,
 query results, CPU placement and background CPU use.
 
 ```sh
 uv run --no-sync python scripts/render_benchmark_charts.py --format-comparison \
-  build/benchmark-data/tpch/sf100-scaling/2026-12-14-d016077-formats \
-  build/benchmark-data/clickbench/epyc-7763/2026-12-14-d016077-formats
+  build/benchmark-data/tpch/sf100-scaling/2026-12-14-c9653b65-formats \
+  build/benchmark-data/clickbench/epyc-7763/2026-12-14-c9653b65-formats
 ```
 
 ## Known gaps
