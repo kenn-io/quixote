@@ -16,6 +16,7 @@
 #include "runtime_filter.h"
 #include "simd_filter.h"
 #include "sql/catalog.h"
+#include "vortex/deferred_payload.h"
 #include "vortex/narrow_decimal.h"
 #include "vortex/pushdown.h"
 #include "vortex/source.h"
@@ -42,9 +43,20 @@ struct Granule {
 
 std::string Quoted(const std::string& path) { return "'" + path + "'"; }
 
-// Sample whole scans. Fixed-width values cost less to export than strings,
-// so require a larger fraction of rejected rows to keep pushing.
-constexpr uint64_t kPushdownSampleScans = 4;
+// Sample complete ranges. Commit each range's entire contribution before
+// counting it, since a switch to a single pass is permanent.
+struct AdaptiveRead {
+  std::atomic<bool> enabled{false};
+  std::atomic<int64_t> balance{0};
+  std::atomic<uint64_t> scans{0};
+
+  void Record(uint64_t rows, uint64_t passed, uint64_t divisor) {
+    balance.fetch_add(int64_t(divisor * passed) - int64_t(rows), std::memory_order_relaxed);
+    if (scans.fetch_add(1, std::memory_order_acq_rel) + 1 >= 4 && balance.load(std::memory_order_relaxed) > 0)
+      enabled.store(false, std::memory_order_relaxed);
+  }
+};
+
 // Combine adjacent granules of the same file to amortize scan setup.
 constexpr std::size_t kGranulesPerScan = 4;
 constexpr std::size_t kPushedGranules = 4;
@@ -62,29 +74,11 @@ uint64_t ColumnBytes(const Column& column) {
   return bytes;
 }
 
-// Charges a held Vortex batch's buffers to the query budget until released.
-class HeldCharge {
- public:
-  HeldCharge() = default;
-  HeldCharge(const HeldCharge&) = delete;
-  HeldCharge& operator=(const HeldCharge&) = delete;
-  ~HeldCharge() { Release(); }
-  void Charge(const std::shared_ptr<BudgetState>& state, uint64_t bytes) {
-    Release();
-    state->Reserve(bytes);
-    state_ = state;
-    bytes_ = bytes;
-  }
-  void Release() noexcept {
-    if (bytes_) state_->ReleaseWorking(bytes_);
-    bytes_ = 0;
-    state_.reset();
-  }
-
- private:
-  std::shared_ptr<BudgetState> state_;
-  uint64_t bytes_ = 0;
-};
+uint64_t BatchBytes(std::span<const Column> columns) {
+  uint64_t bytes = 0;
+  for (const auto& column : columns) bytes += ColumnBytes(column);
+  return bytes;
+}
 
 // Vortex 0.93 exposes no per-range key bounds. Check the projected key on
 // the same immutable sources before any context may discard a partial sum.
@@ -204,6 +198,7 @@ class State final : public ScanState {
     }
     for (std::size_t i = 0; i < contexts; ++i) contexts_.push_back(std::make_unique<Context>(resource_.get()));
     PlanPushdown(projection);
+    PlanDeferred(projection);
   }
 
   bool EnableKeyOrderCheck(size_t column) override {
@@ -227,9 +222,11 @@ class State final : public ScanState {
       c.held.reset();
       c.charge.Release();
       if (!c.granule) {
-        const bool push = !filters_.empty() && pushing_.load(std::memory_order_relaxed);
+        const bool defer = defer_.enabled.load(std::memory_order_relaxed);
+        const bool push = defer ? deferred_.pushed : push_.enabled.load(std::memory_order_relaxed);
         if (c.claimed == c.claimed_end) {
-          const std::size_t count = push ? pushed_granules_ : (combine_rows_ ? kGranulesPerScan : 1);
+          const std::size_t count = defer ? deferred_granules_ :
+              push ? pushed_granules_ : (combine_rows_ ? kGranulesPerScan : 1);
           const auto next = next_granule_.fetch_add(count, std::memory_order_relaxed);
           if (next >= granules_.size()) return {ScanStatus::Finished, {}, 0};
           c.claimed = next;
@@ -237,11 +234,15 @@ class State final : public ScanState {
         }
         c.granule = granules_[c.claimed++];
         c.delivered = 0;
-        c.passed = 0;
         c.pushed = push;
+        const auto limit = defer ? deferred_rows_ : push ? UINT64_MAX : combine_rows_;
         while (c.claimed < c.claimed_end && granules_[c.claimed].file == c.granule->file &&
-               (push || granules_[c.claimed].end - c.granule->begin <= combine_rows_))
+               granules_[c.claimed].end - c.granule->begin <= limit)
           c.granule->end = granules_[c.claimed++].end;
+        if (defer) {
+          c.deferred.emplace(resource_.get());
+          if (!PreparePayload(query, c, work)) return {ScanStatus::Yield, {}, 0};
+        }
       }
       const uint64_t granule_rows = c.granule->positions ? c.granule->pos_count
                                                          : (c.granule->end - c.granule->begin);
@@ -265,15 +266,14 @@ class State final : public ScanState {
       if (batch) {
         // Keep Vortex's buffers, charged to the budget, and copy only what
         // later operators keep: filters read them in place.
-        uint64_t bytes = 0;
-        for (const auto& column : Columns(*batch)) bytes += ColumnBytes(column);
-        c.charge.Charge(budget_->state(), bytes);
+        c.charge.Charge(budget_->state(), BatchBytes(Columns(*batch)));
         c.held = std::move(batch);
         c.held_position = 0;
-        if (c.pushed) c.passed += c.held->num_rows();
         continue;
       }
-      if (c.pushed) {
+      if (c.deferred && c.delivered != c.deferred->size())
+        throw EngineError(ErrorCode::Internal, "short Vortex payload read");
+      if (c.pushed || c.deferred) {
         // Vortex returned only the passing rows, each delivered as one source
         // row. Skipping the rest keeps source order and row counts exact.
         if (c.delivered > granule_rows)
@@ -281,7 +281,9 @@ class State final : public ScanState {
               Quoted(files_->sources[c.granule->file].path()));
         const uint64_t skipped = granule_rows - c.delivered;
         const uint64_t ordinal = Ordinal(c);
-        RecordPushed(granule_rows, c.passed);
+        if (!c.deferred && pushdown_ == Pushdown::Adaptive)
+          push_.Record(granule_rows, c.delivered, pass_divisor_);
+        c.deferred.reset();
         c.reader.reset();
         c.granule.reset();
         if (skipped) return {ScanStatus::Skipped, {}, skipped, ordinal};
@@ -302,8 +304,7 @@ class State final : public ScanState {
   }
 
   // Gathers the passing rows, as a Parquet scan does, so later operators see
-  // dense rows rather than a selection. Each output value is copied once, from
-  // Vortex's buffers or from a column the filter already narrowed.
+  // dense rows. Outputs can come from either pass of a deferred read.
   ScanOutput Hydrate(std::size_t index, uint32_t rows, std::span<const uint32_t> selection) override {
     auto& c = *contexts_[index];
     const bool all = selection.size() == rows;
@@ -335,7 +336,7 @@ class State final : public ScanState {
     uint64_t delivered = 0;  // Rows of this granule already returned.
     bool pushed = false;     // Vortex evaluates this granule's predicates.
     std::size_t claimed = 0, claimed_end = 0;  // Claimed granules not yet started.
-    uint64_t passed = 0;     // Rows Vortex returned for a pushed granule.
+    std::optional<DeferredRows> deferred;
     std::optional<RangeReader> reader;
     std::optional<Batch> held;  // Vortex's buffers, charged while held.
     HeldCharge charge;
@@ -416,18 +417,83 @@ class State final : public ScanState {
     for (const auto slot : residual.filters) pushed_filter_positions_.push_back(position(projection.filters[slot]));
     for (auto& key : keys_) key.pushed_position = position(read_columns_[key.position]);
     pushed_columns_ = std::move(wanted);
-    pushing_.store(true, std::memory_order_relaxed);
+    push_.enabled.store(true, std::memory_order_relaxed);
   }
 
-  // Stopping is permanent, so the check must never see half of another scan's
-  // update. The balance is positive when Vortex returned more than the
-  // allowed fraction, before residual predicates or join filters ran.
-  void RecordPushed(uint64_t rows, uint64_t passed) {
-    pushed_balance_.fetch_add(int64_t(pass_divisor_ * passed) - int64_t(rows), std::memory_order_relaxed);
-    const uint64_t scans = pushed_scans_.fetch_add(1, std::memory_order_acq_rel) + 1;
-    if (pushdown_ == Pushdown::Adaptive && scans >= kPushdownSampleScans &&
-        pushed_balance_.load(std::memory_order_relaxed) > 0)
-      pushing_.store(false, std::memory_order_relaxed);
+  void PlanDeferred(const ScanProjection& projection) {
+    if (pushdown_ != Pushdown::Adaptive || projection.require_positions || granules_.empty() ||
+        granules_.front().positions) return;
+    auto& plan = deferred_;
+    // Keep partial pushdown ahead of residuals. For a complete predicate
+    // and a runtime bitmap, test the key first and evaluate the predicate
+    // on the survivors. Dense ranges can fall back to ordinary pushdown.
+    plan.pushed = !filters_.empty() && !residual_.predicates.empty();
+    if (!keys_.empty()) {
+      for (const auto& key : keys_) plan.early.push_back(plan.pushed ? key.pushed_position : key.position);
+    } else if (!plan.pushed || !plan.SplitSearch(residual_, pushed_filter_positions_)) {
+      return;
+    }
+    plan.Split(plan.pushed ? pushed_names_ : read_names_);
+    if (plan.late.empty()) return;
+    // Leave two claims per worker when grouping four ranges. Use shorter
+    // claims for uneven string searches. On tight budgets avoid combining
+    // ranges if the position lists alone could occupy half a context.
+    const auto contexts = contexts_.size();
+    deferred_granules_ = !plan.pushed && granules_.size() / kGranulesPerScan >= 2 * contexts
+        ? kGranulesPerScan : 2;
+    const auto position_bytes = sizeof(uint64_t) * (plan.pushed ? 2 : 1);
+    deferred_rows_ = budget_->state()->limit / contexts / 2 / position_bytes;
+    defer_.enabled.store(true, std::memory_order_relaxed);
+  }
+
+  bool PreparePayload(QueryState& query, Context& c, ScanWork& work) {
+    const auto& range = *c.granule;
+    const auto& source = files_->sources[range.file];
+    auto& output = *c.deferred;
+    std::pmr::vector<uint64_t> candidates(resource_.get());
+    const auto rows = range.end - range.begin;
+    if (c.pushed) {
+      ProfileScope mask(work.scan_profile, "VortexScan.Predicate");
+      if (!PredicatePositions(query, budget_->state(), *files_->session, source, filters_[range.file].get(),
+                              range.begin, range.end, candidates)) return false;
+      mask.rows = rows;
+    }
+    const auto expected = c.pushed ? candidates.size() : rows;
+    uint64_t seen = 0;
+    ProfileScope read(work.scan_profile, c.pushed ? "VortexScan.PushedRead" : "VortexScan.Read");
+    RangeReader reader(*files_->session, source, deferred_.early_names, range.begin, range.end,
+                       c.pushed ? std::optional<std::span<const uint64_t>>(candidates) : std::nullopt);
+    while (auto batch = reader.Next(Available())) {
+      if (query.IsTerminal()) return false;
+      const auto columns = Columns(*batch);
+      const auto n = batch->num_rows();
+      if (columns.size() != deferred_.early.size() || n > expected - seen || n > UINT32_MAX)
+        throw EngineError(ErrorCode::Internal, "unexpected Vortex probe batch");
+      HeldCharge charge;
+      charge.Charge(budget_->state(), BatchBytes(columns));
+      c.slice.resize(deferred_.width());
+      for (size_t i = 0; i < columns.size(); ++i) c.slice[deferred_.early[i]] = columns[i];
+      const auto selected = keys_.empty()
+          ? SelectRows(*work.scratch, deferred_.search, columns, 0, n, *work.selection, work.filter_profile)
+          : SelectKeys(c, n, work);
+      if (!selected.empty()) {
+        for (auto row : selected) {
+          const auto index = seen + row;
+          output.positions.push_back(c.pushed ? candidates[index] : range.begin + index);
+        }
+        for (auto pos : deferred_.early)
+          output.columns.push_back(GatherColumn(budget_, FieldAt(c, pos), c.slice[pos], selected, true));
+        output.ends.push_back(output.positions.size());
+      }
+      c.slice.clear();
+      seen += n;
+      read.rows = seen;
+      if (query.IsTerminal()) return false;
+    }
+    if (seen != expected) throw EngineError(ErrorCode::Internal, "short Vortex probe read");
+    // Stay below the observed crossover near one in four passing rows.
+    defer_.Record(rows, output.size(), 5);
+    return !query.IsTerminal();
   }
 
   // Copies a slice column into the budget, narrowing a small decimal.
@@ -462,7 +528,7 @@ class State final : public ScanState {
 
   // Test keys on the borrowed buffers before copying any payload. An exact
   // membership filter can replace a semi join, so nulls must never pass.
-  std::span<const uint32_t> SelectProbeRows(const Context& c, uint64_t rows, ScanWork& work) const {
+  std::span<const uint32_t> SelectKeys(const Context& c, uint64_t rows, ScanWork& work) const {
     auto& selection = *work.selection;
     if (selection.size() < rows) {
       selection.clear();
@@ -486,18 +552,19 @@ class State final : public ScanState {
       ProfileSlot::Add(scan->op.runtime_filter_rows_in, rows);
       ProfileSlot::Add(scan->op.runtime_filter_rows_pruned, rows - matches);
     }
-    const auto& plan = c.pushed ? residual_ : *work.filter_plan;
-    if (!plan.predicates.empty())
-      return SelectRows(*work.scratch, plan, c.filter, 0, rows, selection,
-                        work.filter_profile, SelectedPrefix{0, matches});
     return std::span<const uint32_t>(selection).first(matches);
   }
 
   ScanResult Slice(Context& c, uint64_t max_rows, ScanWork& work) {
-    const uint64_t rows = std::min(max_rows, c.held->num_rows() - c.held_position);
+    uint64_t rows = std::min(max_rows, c.held->num_rows() - c.held_position);
     const auto columns = Columns(*c.held);
-    c.slice.assign(columns.begin(), columns.end());
-    for (auto& column : c.slice) column.offset += c.held_position;
+    if (c.deferred) {
+      c.slice.resize(deferred_.width());
+      rows = c.deferred->Slice(deferred_, c.delivered, columns, c.held_position, rows, c.slice);
+    } else {
+      c.slice.assign(columns.begin(), columns.end());
+      for (auto& column : c.slice) column.offset += c.held_position;
+    }
     c.owned.assign(c.slice.size(), false);
     c.filter.clear();
     c.output.clear();
@@ -517,11 +584,18 @@ class State final : public ScanState {
         OwnOutputs(c, rows);
       }
     }
-    if (!keys_.empty()) return {ScanStatus::Ready, {}, rows, ordinal, SelectProbeRows(c, rows, work)};
-    if (c.pushed) {
-      if (!residual_.predicates.empty())
+    if (!keys_.empty() || c.pushed || c.deferred) {
+      const auto& plan = c.deferred && keys_.empty() ? deferred_.remaining :
+          c.pushed ? residual_ : *work.filter_plan;
+      std::optional<SelectedPrefix> prefix;
+      if (!keys_.empty() && !c.deferred) {
+        auto selected = SelectKeys(c, rows, work);
+        if (plan.predicates.empty()) return {ScanStatus::Ready, {}, rows, ordinal, selected};
+        prefix = SelectedPrefix{0, selected.size()};
+      }
+      if (!plan.predicates.empty())
         return {ScanStatus::Ready, {}, rows, ordinal,
-                SelectRows(*work.scratch, residual_, c.filter, 0, rows, *work.selection, work.filter_profile)};
+                SelectRows(*work.scratch, plan, c.filter, 0, rows, *work.selection, work.filter_profile, prefix)};
       Iota(c, rows);
       return {ScanStatus::Ready, {}, rows, ordinal, std::span<const uint32_t>(c.rows).first(rows)};
     }
@@ -571,10 +645,17 @@ class State final : public ScanState {
   std::optional<Batch> Read(Context& c, ProfileSlot* profile) {
     // A pull includes decoding and Arrow conversion. Vortex owns the file I/O,
     // so this interval is scan work, not a physical read request.
-    ProfileScope pull(profile, c.pushed ? "VortexScan.PushedRead" : "VortexScan.Read");
+    if (c.deferred && !c.deferred->size()) return {};
+    ProfileScope pull(profile, c.deferred ? "VortexScan.DeferredPayload" :
+                       c.pushed ? "VortexScan.PushedRead" : "VortexScan.Read");
     if (!c.reader) {
       const auto& granule = *c.granule;
-      if (granule.positions) {
+      if (c.deferred) {
+        // vx_data_source_scan copies the file-local positions.
+        c.reader.emplace(*files_->session, files_->sources[granule.file], deferred_.late_names,
+                         granule.begin, granule.end, c.deferred->positions);
+        std::pmr::vector<uint64_t>(resource_.get()).swap(c.deferred->positions);
+      } else if (granule.positions) {
         const uint64_t base = files_->base[granule.file];
         const auto global =
             std::span<const uint64_t>(*granule.positions).subspan(granule.pos_offset, granule.pos_count);
@@ -623,6 +704,10 @@ class State final : public ScanState {
   std::vector<std::string> read_names_;
   std::vector<std::size_t> read_columns_, filter_positions_, output_positions_;
   std::vector<JoinKey> keys_;
+  DeferredPayload deferred_;
+  size_t deferred_granules_ = 1;
+  uint64_t deferred_rows_ = 0;
+  AdaptiveRead defer_;
   // All files share one residual plan and projection.
   std::vector<ExpressionHandle> filters_;
   BoundPlan residual_;
@@ -630,9 +715,7 @@ class State final : public ScanState {
   std::vector<std::size_t> pushed_columns_, pushed_output_positions_, pushed_filter_positions_;
   std::size_t pushed_granules_ = kPushedGranules;
   uint64_t pass_divisor_ = 2;
-  std::atomic<bool> pushing_{false};
-  std::atomic<int64_t> pushed_balance_{0};
-  std::atomic<uint64_t> pushed_scans_{0};
+  AdaptiveRead push_;
   std::vector<std::unique_ptr<Context>> contexts_;
   std::atomic<std::size_t> next_granule_{0};
 };

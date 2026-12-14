@@ -54,6 +54,31 @@ void SelectiveFilters(Session& s, const TempDir& dir) {
   }));
 }
 
+void DeferredStringSearch(Session& s, const TempDir& dir) {
+  const auto path = dir.File("search.vortex");
+  const auto data = s.Sql(
+      "SELECT * FROM (VALUES (1, 'x', 'find it', 'ok'), (2, '', 'find', 'ok'), "
+      "(3, NULL, 'find', 'ok'), (4, 'y', NULL, 'ok'), (5, 'y', 'absent', 'ok'), "
+      "(6, 'y', 'find', 'skip'), (7, 'z', 'find', NULL), (8, 'z', 'find', 'yes')) "
+      "AS t(id, phrase, title, url)");
+  WriteVortex(data, path);
+  const auto result = s.Sql("SELECT CAST(id AS BIGINT), url, title, phrase FROM read_vortex(" + Quote(path) + ") "
+      "WHERE title LIKE '%find%' AND url NOT LIKE '%skip%' AND phrase <> ''").Collect({.profile = true});
+  CHECK(Int64s(result, 0) == (std::vector<Cell>{1, 8}));
+  CHECK(Strings(result, 1) == (std::vector<std::optional<std::string>>{"ok", "yes"}));
+  CHECK(Strings(result, 2) == (std::vector<std::optional<std::string>>{"find it", "find"}));
+  CHECK(Strings(result, 3) == (std::vector<std::optional<std::string>>{"x", "z"}));
+  const auto profile = result.profile();
+  CHECK(profile.has_value());
+  uint64_t input = 0, titles = 0, payload = 0;
+  for (const auto& span : profile->spans) {
+    if (span.name == "VortexScan.Predicate") input += span.rows;
+    if (span.name == "VortexScan.PushedRead") titles += span.rows;
+    if (span.name == "VortexScan.DeferredPayload") payload += span.rows;
+  }
+  CHECK(input == 8 && titles == 6 && payload == 4);
+}
+
 void ReadVortexDirectorySorted(Session& s, const TempDir& dir) {
   const auto folder = dir.path() / "folder";
   std::filesystem::create_directories(folder);
@@ -224,6 +249,7 @@ int main() {
   TempDir dir;
   ReadVortexFileAndList(session, dir);
   SelectiveFilters(session, dir);
+  DeferredStringSearch(session, dir);
   ReadVortexDirectorySorted(session, dir);
   CopyFormatVortexRoundTrip(session, dir);
   RegisterVortexTable(session, dir);
