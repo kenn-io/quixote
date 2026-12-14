@@ -28,6 +28,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import quixote as qe
+from benchmarks import prepare_vortex
 from benchmarks.tpch import harness
 from benchmarks.tpch.compare import compare_tables
 from benchmarks.tpch.queries import TPCH_QUERIES
@@ -51,6 +52,7 @@ class QueryEvalRecord:
     status: str  # "pass" | "fail" | "unimplemented"
     rows: int | None = None
     median_ms: float | None = None
+    samples_ms: list[float] | None = None
     min_ms: float | None = None
     cpu_ms: float | None = None
     peak_working_bytes: int | None = None
@@ -110,7 +112,7 @@ def _verified_table_paths(data_dir: Path, manifest: dict, table_names: tuple[str
 
 
 def _make_audited_context(
-    inner_session: qe.Session, allowed_paths: frozenset[Path]
+    inner_session: qe.Session, allowed_paths: set[Path]
 ):
     """Build an unforgeable session/query capability pair backed by closure state.
 
@@ -278,6 +280,7 @@ def _execute_sql_query(
     tables_dir: Path,
     allowed_paths: set[Path],
     *,
+    file_format: str,
     cpu_threads: int,
     io_threads: int,
     memory_limit: str,
@@ -297,7 +300,7 @@ def _execute_sql_query(
         qe.Session(runtime, query_memory_limit=query_memory_limit) as session,
     ):
         for name in table_names:
-            resolved = (tables_dir / f"{name}.parquet").resolve()
+            resolved = (tables_dir / f"{name}.{file_format}").resolve()
             if resolved not in allowed_paths:
                 raise PermissionError(
                     f"disallowed table path {resolved}; expected one of "
@@ -314,7 +317,7 @@ def _execute_sql_query(
         del result
         plan_text = query.explain()
         if "stream ->" in plan_text or "table ->" in plan_text:
-            raise PermissionError(f"query plan contains non-Parquet source: {plan_text!r}")
+            raise PermissionError(f"query plan contains non-file source: {plan_text!r}")
         stats = runtime.stats()
         if stats["spilled_bytes"]:
             raise RuntimeError(f"live spill files after collect: {stats['spilled_bytes']} bytes")
@@ -332,6 +335,7 @@ def run_eval(
     *,
     mode: str = "correctness",
     frontend: str = "plans",
+    file_format: str = "parquet",
     query_ids: list[int] | None = None,
     threads: int = 4,
     io_threads: int = 2,
@@ -348,6 +352,8 @@ def run_eval(
 ) -> dict:
     if frontend not in ("plans", "sql"):
         raise ValueError(f"unknown frontend {frontend!r}; expected 'plans' or 'sql'")
+    if file_format not in ("parquet", "vortex") or (file_format == "vortex" and frontend != "sql"):
+        raise ValueError("expected Parquet or, for the SQL frontend, Vortex")
     if mode == "benchmark" and runs < 1:
         raise ValueError(f"runs must be >= 1 in benchmark mode, got {runs}")
     data_dir = data_dir.resolve()
@@ -358,7 +364,9 @@ def run_eval(
         if skip_hash_check
         else verify_manifest(data_dir, required_tables=required_tables)
     )
-    tables_dir = data_dir / "tables"
+    tables_dir = data_dir / ("vortex" if file_format == "vortex" else "tables")
+    if file_format == "vortex":
+        prepare_vortex.verify(data_dir)
     duckdb_threads = manifest.get("threads")
     sql_queries = harness.load_tpch_sql_queries() if frontend == "sql" else {}
 
@@ -371,6 +379,8 @@ def run_eval(
         golden_table = pq.read_table(data_dir / golden_info["file"])
         duckdb_ms = golden_info.get("duckdb_median_ms")
         allowed_paths = _verified_table_paths(data_dir, manifest, spec.tables)
+        if file_format == "vortex":
+            allowed_paths = {(tables_dir / f"{path.stem}.vortex").resolve() for path in allowed_paths}
 
         def _run_once(run_threads: int, run_io_threads: int) -> tuple[pa.Table, QuerySample]:
             if frontend == "sql":
@@ -379,6 +389,7 @@ def run_eval(
                     spec.tables,
                     tables_dir,
                     allowed_paths,
+                    file_format=file_format,
                     cpu_threads=run_threads,
                     io_threads=run_io_threads,
                     memory_limit=memory_limit,
@@ -470,6 +481,7 @@ def run_eval(
                     status="pass",
                     rows=cmp_res.rows,
                     median_ms=med_ms,
+                    samples_ms=[round(ms, 3) for ms in wall_samples],
                     min_ms=min_ms,
                     cpu_ms=med_cpu,
                     peak_working_bytes=max(s.peak_working_bytes for s in samples),
@@ -510,6 +522,7 @@ def run_eval(
         "scale": manifest["scale"],
         "mode": mode,
         "frontend": frontend,
+        "file_format": file_format,
         "profile": profile,
         "memory_limit": memory_limit,
         "query_memory_limit": query_memory_limit,
@@ -578,6 +591,7 @@ def main() -> None:
     parser.add_argument("--mode", choices=("correctness", "benchmark"), default="correctness")
     parser.add_argument("--frontend", choices=("plans", "sql"), default="plans",
                         help="Run hand-written physical plans or DuckDB's unmodified TPC-H SQL")
+    parser.add_argument("--format", choices=("parquet", "vortex"), default="parquet")
     parser.add_argument("--queries", type=str, default="", help="Comma-separated query numbers, e.g. 1,6")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--io-threads", type=int, default=2)
@@ -605,6 +619,7 @@ def main() -> None:
         args.data_dir,
         mode=args.mode,
         frontend=args.frontend,
+        file_format=args.format,
         query_ids=qids,
         threads=args.threads,
         io_threads=args.io_threads,

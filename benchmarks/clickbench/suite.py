@@ -31,6 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from benchmarks import prepare_vortex
 from benchmarks.clickbench import harness
 from benchmarks.clickbench.spec import CLICKBENCH_SPECS
 from benchmarks.tpch.cpus import (
@@ -42,9 +43,12 @@ from benchmarks.tpch.cpus import (
 )
 from benchmarks.tpch.suite import host_environment, source_revision
 
-ALL_ENGINES = ("quixote-sql", "duckdb", "datafusion", "chdb")
+DEFAULT_ENGINES = ("quixote-sql", "duckdb", "datafusion", "chdb")
+QUIXOTE_ENGINES = ("quixote-sql", "quixote-sql-vortex")
+ALL_ENGINES = (*QUIXOTE_ENGINES, "duckdb", "datafusion", "chdb")
 NAMES = {
     "quixote-sql": "Quixote (SQL)",
+    "quixote-sql-vortex": "Quixote (SQL, Vortex)",
     "duckdb": "DuckDB",
     "datafusion": "DataFusion",
     "chdb": "chDB",
@@ -64,7 +68,7 @@ def engine_command(engine: str, args: argparse.Namespace, threads: int, out: Pat
     if args.allow_failures:
         common.append("--allow-failures")
     env: dict[str, str] = {}
-    if engine == "quixote-sql":
+    if engine in QUIXOTE_ENGINES:
         cmd = [
             "uv", "run", "--no-sync", "python", "benchmarks/clickbench/bench_quixote.py",
             *common,
@@ -73,6 +77,8 @@ def engine_command(engine: str, args: argparse.Namespace, threads: int, out: Pat
             "--query-memory-limit", args.query_memory_limit,
             "--max-spill-bytes", args.max_spill_bytes,
         ]
+        if engine == "quixote-sql-vortex":
+            cmd.extend(["--format", "vortex"])
     elif engine == "duckdb":
         cmd = ["uv", "run", "--no-project", "benchmarks/clickbench/bench_duckdb.py", *common]
     elif engine == "datafusion":
@@ -112,6 +118,7 @@ PROVENANCE_KEYS = (
     "rows",
     "partitions",
     "dataset_sha256",
+    "vortex_sha256",
     "source",
     "queries",
     "pin",
@@ -267,7 +274,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
-    parser.add_argument("--engines", default=",".join(ALL_ENGINES))
+    parser.add_argument("--engines", default=",".join(DEFAULT_ENGINES))
     parser.add_argument("--threads", default="8", help="Comma-separated thread counts")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--queries", help="Optional subset of queries, e.g. 0-42")
@@ -302,7 +309,7 @@ def main() -> None:
 
     data_manifest = harness.load_manifest(args.data_dir)
     manifest_path = args.out_dir / "suite.json"
-    expected_config = {
+    expected_config: dict = {
         "benchmark": "clickbench",
         "dataset": data_manifest["dataset"],
         "rows": data_manifest["rows"],
@@ -318,6 +325,9 @@ def main() -> None:
         "query_memory_limit": args.query_memory_limit,
         "max_spill_bytes": args.max_spill_bytes,
     }
+    if "quixote-sql-vortex" in engines:
+        expected_config["vortex_sha256"] = prepare_vortex.verify(args.data_dir, check_parquet=True)
+    manifest: dict
     if manifest_path.exists():
         existing = json.loads(manifest_path.read_text())
         mismatches = incompatible_provenance(existing, expected_config)
@@ -356,7 +366,7 @@ def main() -> None:
                 expected_runs=args.runs,
                 expected_dataset=data_manifest["dataset"],
                 expected_rows=data_manifest["rows"],
-                expected_settings=quixote_settings if engine == "quixote-sql" else None,
+                expected_settings=quixote_settings if engine in QUIXOTE_ENGINES else None,
                 manifest_runs=manifest.get("runs") or [],
                 allow_failures=args.allow_failures,
             ):

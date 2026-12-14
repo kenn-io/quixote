@@ -144,6 +144,7 @@ def test_suite_validate_resume_manifest_rejects_mixed_provenance():
     for field, new_val in [
         ("source", {"commit": "bbbb", "dirty": False}),
         ("data_scale", "10"),
+        ("vortex_sha256", "c" * 64),
         ("dataset_sha256", suite.dataset_fingerprint({"scale": "100", "tables": {"lineitem": {"sha256": "222"}}})),
         ("io_threads", 2),
         ("memory_limit", "32 GiB"),

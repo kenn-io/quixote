@@ -1,4 +1,4 @@
-"""Benchmark Quixote SQL on prepared ClickBench Parquet datasets.
+"""Benchmark Quixote SQL on prepared ClickBench Parquet or Vortex datasets.
 
 Usage:
   uv run --no-sync python benchmarks/clickbench/bench_quixote.py \\
@@ -6,7 +6,7 @@ Usage:
     --out quixote-sql-64t.json
 
 Runs all 43 unmodified ClickBench SQL queries through Quixote's SQL frontend
-over the dataset's Parquet files, checks the warmup result against DuckDB's
+over the dataset's files, checks the warmup result against DuckDB's
 golden output, enforces clean memory accounting after every run, and records
 wall time, CPU time, peak working memory, and spill volume per query.
 """
@@ -26,12 +26,13 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import quixote as qe
+from benchmarks import prepare_vortex
 from benchmarks.clickbench import harness
 from benchmarks.clickbench.spec import CLICKBENCH_SPECS, query_sql
 
 
 def _run_once(
-    hits_path: str,
+    hits_path: str | list[Path],
     sql_text: str,
     *,
     cpu_threads: int,
@@ -81,6 +82,7 @@ def _run_once(
 def run_benchmark(
     data_dir: Path,
     *,
+    file_format: str = "parquet",
     query_ids: list[int] | None = None,
     threads: int = 8,
     io_threads: int = 4,
@@ -97,7 +99,13 @@ def run_benchmark(
 
     data_dir = data_dir.resolve()
     manifest = harness.load_manifest(data_dir)
-    hits_glob = harness.hits_parquet_glob(data_dir)
+    if file_format == "vortex":
+        prepare_vortex.verify(data_dir)
+        hits = sorted((data_dir / "vortex" / "hits").glob("*.vortex"))
+    elif file_format == "parquet":
+        hits = harness.hits_parquet_glob(data_dir)
+    else:
+        raise ValueError(f"unknown file format {file_format!r}")
     qids = query_ids if query_ids is not None else sorted(CLICKBENCH_SPECS)
 
     records: list[dict] = []
@@ -109,7 +117,7 @@ def run_benchmark(
             sql_text = query_sql(qid)
             try:
                 warm, first_sample = _run_once(
-                    hits_glob,
+                    hits,
                     sql_text,
                     cpu_threads=threads,
                     io_threads=io_threads,
@@ -134,7 +142,7 @@ def run_benchmark(
                     extra_runs = max(0, runs - 1)
                 for _ in range(extra_runs):
                     _, s = _run_once(
-                        hits_glob,
+                        hits,
                         sql_text,
                         cpu_threads=threads,
                         io_threads=io_threads,
@@ -182,7 +190,7 @@ def run_benchmark(
                 print(f"{qname}: FAIL ({type(exc).__name__}: {exc})", flush=True)
 
     return harness.build_report(
-        engine="quixote-sql",
+        engine="quixote-sql-vortex" if file_format == "vortex" else "quixote-sql",
         version=qe.__version__,
         data_dir=data_dir,
         threads=threads,
@@ -201,6 +209,7 @@ def run_benchmark(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data-dir", type=Path, required=True)
+    parser.add_argument("--format", choices=("parquet", "vortex"), default="parquet")
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--io-threads", type=int, default=4)
     parser.add_argument("--runs", type=int, default=3)
@@ -222,6 +231,7 @@ def main() -> None:
     qids = harness.parse_queries(args.queries)
     report = run_benchmark(
         args.data_dir,
+        file_format=args.format,
         query_ids=qids,
         threads=args.threads,
         io_threads=args.io_threads,

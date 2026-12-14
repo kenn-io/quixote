@@ -36,6 +36,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from benchmarks import prepare_vortex
 from benchmarks.tpch import harness
 from benchmarks.tpch.cpus import (
     allowed_cpus,
@@ -49,8 +50,8 @@ from benchmarks.tpch.cpus import (
 )
 
 ENGINES = ("quixote", "polars", "duckdb", "acero", "datafusion")
-ALL_ENGINES = ("quixote", "quixote-sql", "polars", "duckdb", "chdb", "acero", "datafusion")
-QUIXOTE_ENGINES = ("quixote", "quixote-sql")
+QUIXOTE_ENGINES = ("quixote", "quixote-sql", "quixote-sql-vortex")
+ALL_ENGINES = (*QUIXOTE_ENGINES, "polars", "duckdb", "chdb", "acero", "datafusion")
 
 
 def _shown(path: Path) -> str:
@@ -71,8 +72,10 @@ def engine_command(engine: str, args: argparse.Namespace, threads: int, out: Pat
             "--memory-limit", args.memory_limit, "--query-memory-limit", args.query_memory_limit,
             "--build-dir", _shown(args.build_dir), "--json-out", _shown(out),
         ]
-        if engine == "quixote-sql":
+        if engine != "quixote":
             cmd.extend(["--frontend", "sql"])
+        if engine == "quixote-sql-vortex":
+            cmd.extend(["--format", "vortex"])
     elif engine == "polars":
         cmd = ["uv", "run", "--no-project", "benchmarks/tpch/bench_polars.py", *common]
         env["POLARS_MAX_THREADS"] = str(threads)
@@ -153,6 +156,8 @@ def is_complete_report(path: Path, engine: str, threads: int) -> bool:
         or not report.get("version")
     ):
         return False
+    if engine == "quixote-sql-vortex" and (report.get("frontend"), report.get("file_format")) != ("sql", "vortex"):
+        return False
     if engine in QUIXOTE_ENGINES and summary.get("simd_ok") is not True:
         return False
     return True
@@ -176,6 +181,7 @@ def validate_resume_manifest(existing: dict, expected: dict) -> None:
     checks = [
         ("data_scale", existing.get("data_scale"), expected["data_scale"]),
         ("dataset_sha256", existing.get("dataset_sha256"), expected["dataset_sha256"]),
+        ("vortex_sha256", existing.get("vortex_sha256"), expected.get("vortex_sha256")),
         ("source", existing.get("source"), expected["source"]),
         ("host.cpu_model", (existing.get("host") or {}).get("cpu_model"), expected["host"].get("cpu_model")),
         ("pin", existing.get("pin"), expected["pin"]),
@@ -287,7 +293,7 @@ def main() -> None:
 
     data_manifest = harness.load_manifest(args.data_dir)
     manifest_path = args.out_dir / "suite.json"
-    manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {"runs": []}
+    manifest: dict = json.loads(manifest_path.read_text()) if manifest_path.exists() else {"runs": []}
     expected = {
         "data_scale": data_manifest["scale"],
         "dataset_sha256": dataset_fingerprint(data_manifest),
@@ -300,6 +306,8 @@ def main() -> None:
         "memory_limit": args.memory_limit,
         "query_memory_limit": args.query_memory_limit,
     }
+    if "quixote-sql-vortex" in engines:
+        expected["vortex_sha256"] = prepare_vortex.verify(args.data_dir, check_parquet=True)
     try:
         validate_resume_manifest(manifest, expected)
     except ValueError as exc:
@@ -386,10 +394,11 @@ def main() -> None:
                 loadavg_before=[round(x, 2) for x in load_before],
                 loadavg_after=[round(x, 2) for x in os.getloadavg()],
             )
-            if busy_before is not None:
+            busy_after = busy_cpu_seconds(watched)
+            if busy_before is not None and busy_after is not None:
                 # CPU time on the monitored CPUs that the benchmark's own processes did not use.
                 own = children_cpu_seconds() - own_before
-                busy = busy_cpu_seconds(watched) - busy_before
+                busy = busy_after - busy_before
                 record.update(benchmark_cpu_s=round(own, 1), other_cpu_s=round(max(0.0, busy - own), 1))
             manifest["runs"].append(record)
             save_manifest()
