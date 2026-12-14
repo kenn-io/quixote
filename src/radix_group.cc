@@ -103,7 +103,10 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan) {
       }
     } else if (agg->op == Op::Avg) {
       const Type in_type = agg->left->type;
-      if (in_type.is_floating()) {
+      if (NarrowAverage(*agg)) {
+        layout.aggs.push_back({AggKind::AvgInt, off, false});
+        off += sizeof(int64_t);
+      } else if (in_type.is_floating()) {
         layout.aggs.push_back({AggKind::ExtendedScalar64, off, false});
         off += sizeof(int64_t);
         all_hot_aggs = false;
@@ -1080,6 +1083,16 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
           target.sum += static_cast<uint64_t>(val);
         }
         break;
+      case RadixGroupLayout::AggKind::AvgInt:
+        for (size_t r = 0; r < n; ++r) {
+          const std::byte* src = rows + r * stride;
+          if (!GetValidBit(src, bit_idx)) continue;
+          int64_t val;
+          std::memcpy(&val, src + as.offset, sizeof(int64_t));
+          auto& target = accs[static_cast<size_t>(gids[r]) * A + a];
+          AddNarrowAverage(target, state.aggregate_storage, expr.left->type, val, 1);
+        }
+        break;
       case RadixGroupLayout::AggKind::SumDecimal64:
       case RadixGroupLayout::AggKind::AvgDecimal64: {
         bool overflow = false;
@@ -1194,6 +1207,12 @@ void RadixGroupState::IngestHotRows(size_t p, std::span<const HotEvictedRow> row
         auto& target = accs[static_cast<size_t>(gids[r]) * A + a];
         target.count += rows[r].counts[a];
         target.sum += static_cast<uint64_t>(rows[r].sums[a]);
+      }
+    } else if (kind == RadixGroupLayout::AggKind::AvgInt) {
+      for (size_t r = 0; r < n; ++r) {
+        auto& target = accs[static_cast<size_t>(gids[r]) * A + a];
+        AddNarrowAverage(target, state.aggregate_storage, plan_.values[a]->left->type,
+                         rows[r].sums[a], rows[r].counts[a]);
       }
     } else {
       bool overflow = false;

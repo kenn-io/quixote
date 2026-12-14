@@ -121,8 +121,10 @@ uint64_t ReductionWorkingBytes(const BoundPlan& plan, uint64_t scan_bytes,
   const auto has_decimals = std::any_of(plan.values.begin(), plan.values.end(),
       [](const auto& value) { return WideAggregate(*value); });
   const auto moments = std::ranges::count_if(plan.values, [](const auto& e) { return IsVariance(e->op); });
+  const auto averages = std::ranges::count_if(plan.values, [](const auto& e) { return NarrowAverage(*e); });
   WorkingBound per_context(limit);
   per_context.Add(moments, 3 * sizeof(Moments));
+  per_context.Add(averages, 3 * sizeof(Int128));
   per_context.Add(slots, slot_bytes);
   if (!plan.predicates.empty()) per_context.Add(rows, 3 * sizeof(uint32_t));
   per_context.Add(plan.values.size(), 3 * sizeof(Accumulator));
@@ -133,6 +135,7 @@ uint64_t ReductionWorkingBytes(const BoundPlan& plan, uint64_t scan_bytes,
       6 * sizeof(Column) + sizeof(Int128) + 1);
   if (has_decimals) total.Add(plan.values.size(), 3 * sizeof(DecimalSum));
   total.Add(moments, 3 * sizeof(Moments));
+  total.Add(averages, 3 * sizeof(Int128));
   total.Add(3, sizeof(Batch));
   return total.bytes();
 }

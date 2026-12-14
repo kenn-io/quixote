@@ -2500,7 +2500,7 @@ void ColdKeysBesideACachedGroup() {
   using namespace quixote::detail;
   const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, true, {}}}, {}};
   const auto plan = BindGroupBy(BindInput(schema), {Col("k")},
-                                {Col("v").Sum(), Col("v").Count(), CountRows()});
+                                {Col("v").Sum(), Col("v").Count(), CountRows(), Col("v").Cast(Type::Int16).Avg()});
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
   BudgetResource resource(budget);
   RadixGroupState radix(&resource, &resource, budget, plan, 1, 16, 64, 64 << 10);
@@ -2524,8 +2524,9 @@ void ColdKeysBesideACachedGroup() {
     if (groups) out.push_back(ReduceGroups(budget, &resource, plan, *groups, 0, groups->size()));
   }
   CHECK(SortedRows(Table::FromBatches(plan.schema, std::move(out))) ==
-        (Rows{{{}, 8, 1, 1}, {7, 2, 1, 1}, {12, 9, 1, 1}, {42, 15, 4, 5},
-              {1713, 14, 5, 5}, {2177, {}, 0, 1}}));
+        (Rows{{{}, 8, 1, 1, std::bit_cast<int64_t>(8.0)}, {7, 2, 1, 1, std::bit_cast<int64_t>(2.0)},
+              {12, 9, 1, 1, std::bit_cast<int64_t>(9.0)}, {42, 15, 4, 5, std::bit_cast<int64_t>(3.75)},
+              {1713, 14, 5, 5, std::bit_cast<int64_t>(2.8)}, {2177, {}, 0, 1, {}}}));
 }
 
 // A context that cannot drain a queue of evicted groups must take the
@@ -2916,6 +2917,7 @@ void PartitionedSingleTextKeyHandoverAndSpill() {
       return session.FromSource(std::make_shared<BatchesSource>(table)).GroupBy(
           {Col("k")},
           {CountRows().Alias("rows"), v.Count().Alias("n"), v.Sum().Alias("total"), v.Avg().Alias("mean"),
+           v.Cast(Type::Int16).Avg().Alias("narrow_mean"),
            v.Min().Alias("lo"), v.Max().Alias("hi"), Col("s").Min().Alias("first"), Col("s").Max().Alias("last"),
            Col("tag").AnyValue().Alias("tag")});
     };

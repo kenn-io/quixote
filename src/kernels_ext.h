@@ -92,9 +92,27 @@ inline StringValue ReadString(const Vector& v, uint64_t i) {
   return v.string_column ? StringAt(*v.string_column, v.offset - v.string_column->offset + i) :
                            StringValue(v.string_literal);
 }
+inline bool NarrowAverage(const BoundExpr& e) {
+  if (e.op != Op::Avg) return false;
+  const auto bits = e.left->type.integer_bits();
+  return bits && bits <= 32;
+}
 inline bool WideAggregate(const BoundExpr& e) {
-  // Floating-point averages keep their sum in the accumulator, just like SUM.
-  return e.type.id() == TypeId::Decimal128 || (e.op == Op::Avg && !e.left->type.is_floating());
+  return e.type.id() == TypeId::Decimal128 ||
+         (e.op == Op::Avg && !e.left->type.is_floating() && !NarrowAverage(e));
+}
+
+// Up to 2^32 signed or unsigned 32-bit values fit in a matching 64-bit
+// total. Above that count, sum indexes an exact 128-bit total in the arena.
+inline constexpr uint64_t kInlineAverageRows = uint64_t{1} << 32;
+void AddLargeAverage(Accumulator&, AggregateStorage&, const Type&, Int128 sum, uint64_t count);
+inline void AddNarrowAverage(Accumulator& a, AggregateStorage& storage, const Type& input, Int128 sum, uint64_t count) {
+  if (count <= kInlineAverageRows && a.count <= kInlineAverageRows - count) {
+    a.sum += static_cast<uint64_t>(sum);
+    a.count += count;
+  } else {
+    AddLargeAverage(a, storage, input, sum, count);
+  }
 }
 inline bool ExtendedAggregate(const BoundExpr& e) {
   return IsVariance(e.op) || e.op == Op::AnyValue || e.op == Op::Avg || e.op == Op::Min || e.op == Op::Max ||
@@ -108,5 +126,5 @@ void MergeExtended(const BoundExpr&, Accumulator&, DecimalSum*, AggregateStorage
 inline bool AggregateValid(Op op, const Accumulator& a) {
   return a.count > static_cast<uint64_t>(op == Op::VarSamp || op == Op::StddevSamp);
 }
-Int128 FinishExtended(const BoundExpr&, const Accumulator&, const DecimalSum*, std::span<const Moments>);
+Int128 FinishExtended(const BoundExpr&, const Accumulator&, const DecimalSum*, const AggregateStorage*);
 }

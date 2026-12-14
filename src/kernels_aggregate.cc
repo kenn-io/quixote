@@ -339,7 +339,9 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
           col_cache[col_cache_size++] = {col_idx, col_sum, col_count};
       }
       if (expr.op == Op::Avg) {
-        decimals[c].Add(col_type.is_unsigned_integer() ? Int128(col_sum) : Int128(std::bit_cast<int64_t>(col_sum)));
+        const auto total = col_type.is_unsigned_integer() ? Int128(col_sum) : Int128(std::bit_cast<int64_t>(col_sum));
+        AddNarrowAverage(state[c], scratch.aggregate_storage, col_type, total, col_count);
+        continue;
       } else {
         const uint64_t signed_sum = (sign >= 0) ? col_sum : (uint64_t{0} - col_sum);
         state[c].sum += signed_sum + offset * col_count;
@@ -421,7 +423,7 @@ Batch Reduce(const std::shared_ptr<QueryBudget>& budget,
     }
     OutputColumn output(budget, plan.schema.fields[c], 1);
     if (ExtendedAggregate(expr)) {
-      auto result = FinishExtended(expr,state[c],WideAggregate(expr) ? &decimals[c] : nullptr, aggregate_storage.moments);
+      auto result = FinishExtended(expr, state[c], WideAggregate(expr) ? &decimals[c] : nullptr, &aggregate_storage);
       Write(output,expr.type,1,[](auto r){return r;},[&](auto){return result;},[&](auto){return AggregateValid(expr.op, state[c]);});
       return output.Finish();
     }

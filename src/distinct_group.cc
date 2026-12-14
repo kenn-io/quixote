@@ -433,10 +433,8 @@ std::vector<DistinctOperand> DistinctOperands(const BoundPlan& plan, const Bound
 }
 
 namespace {
-// Adds one value as the reduction stores it: a sum or an average of floats in
-// the accumulator as a double, as AccumulateExtended does, an average or a
-// decimal sum of anything else in the wide sum, and an integer sum in the
-// accumulator.
+// A narrow integer has at most 2^32 distinct values, so even the complete
+// set fits in an average's inline total.
 template <class Target>
 void AddDistinctValuesTo(const DistinctTable& table, std::span<const DistinctReduction> reductions,
                          size_t begin, size_t count, const Target& target) {
@@ -463,7 +461,7 @@ void AddDistinctValuesTo(const DistinctTable& table, std::span<const DistinctRed
         a.sum = std::bit_cast<uint64_t>(std::bit_cast<double>(a.sum) + FloatValue(lane_at(i), type));
         ++a.count;
       }
-    } else if (reduction.op == Op::Avg || reduction.type.id() == TypeId::Decimal128) {
+    } else if (WideAggregate(reduction)) {
       bool failed = false;
       for (size_t i = 0; i < count; ++i) {
         failed |= ++target.accumulator(i, j).count == 0;

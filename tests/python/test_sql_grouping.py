@@ -193,6 +193,32 @@ def test_bool_and_bool_or_matches_duckdb():
             session.sql("SELECT bool_and(b, b) FROM t").collect()
 
 
+@pytest.mark.parametrize("dtype,low,high,mean", [
+    (pa.int8(), -128, 127, -0.5),
+    (pa.uint8(), 0, 255, 127.5),
+    (pa.int16(), -32768, 32767, -0.5),
+    (pa.uint16(), 0, 65535, 32767.5),
+    (pa.int32(), -(2**31), 2**31 - 1, -0.5),
+    (pa.uint32(), 0, 2**32 - 1, 2147483647.5),
+    (pa.int64(), -(2**63), 2**63 - 1, -0.5),
+    (pa.uint64(), 0, 2**64 - 1, 2.0**63),
+    (pa.decimal128(20, 2), Decimal("-1.25"), Decimal("0.75"), -0.25),
+])
+def test_avg_extremes_across_batches(dtype, low, high, mean):
+    values = pa.chunked_array([[high, None, None, high], [low, high, None, None]], type=dtype)
+    table = pa.table({"k": [1, 1, 2, 3, 1, 3, 2, 3], "v": values})
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        session.register("t", table)
+        for avg in ("avg(v)", "avg(DISTINCT v)"):
+            result = pa.table(session.sql(f"SELECT {avg} FROM t WHERE k = 1").collect())
+            assert result.column(0).type == pa.float64()
+            assert result.column(0).to_pylist() == [mean]
+            groups = pa.table(session.sql(f"SELECT k, {avg} FROM t GROUP BY k ORDER BY k").collect())
+            assert groups.column(1).to_pylist() == [mean, None, float(high)]
+        assert pa.table(session.sql("SELECT avg(v) FROM t WHERE k = 3").collect()).column(0).to_pylist() == [float(high)]
+        assert pa.table(session.sql("SELECT avg(v) FROM t WHERE false").collect()).column(0).to_pylist() == [None]
+
+
 def test_sum_avg_distinct_matches_duckdb():
     import duckdb
     table = pa.table({

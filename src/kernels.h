@@ -118,9 +118,11 @@ struct Moments { double mean, m2; };
 // A nonempty string or statistical accumulator indexes its own arena in sum.
 // Ordinary sums and counts keep their two-word group layout.
 struct AggregateStorage {
-  explicit AggregateStorage(std::pmr::memory_resource* resource) : strings(resource), moments(resource) {}
+  explicit AggregateStorage(std::pmr::memory_resource* resource)
+      : strings(resource), moments(resource), large_averages(resource) {}
   std::pmr::vector<std::pmr::string> strings;
   std::pmr::vector<Moments> moments;
+  std::pmr::vector<Int128> large_averages;
 };
 
 // ANY_VALUE never changes the string it keeps, so groups that keep the same

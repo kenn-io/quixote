@@ -39,12 +39,50 @@ void CheckNarrowOperands(const std::shared_ptr<MemoryLedger>& ledger) {
   GroupState groups(&resource, plan, &resource);
   groups.ReserveReplay(3, 4096);
   for (const auto& frame : rows.partitions.front().frames) groups.MergePartials(frame);
+  // Both averages keep their signed or zero-extended total in the group itself.
+  CHECK(std::bit_cast<int64_t>(groups.accumulators()[2].sum) == -32770);
+  CHECK(groups.accumulators()[3].sum == 65536);
   auto result = Table::FromBatches(plan.schema, {ReduceGroups(budget, &resource, plan, groups, 0, groups.size())});
   CHECK(Values(result, 0) == (std::vector<Cell>{5, 1}));
   CHECK(Values(result, 1) == (std::vector<Cell>{-32770, 32767}));
   CHECK(Values(result, 2) == (std::vector<Cell>{65536, 0}));
   CHECK(Values(result, 3)[0] == std::bit_cast<int64_t>(-16385.0));
   CHECK(Values(result, 4)[0] == std::bit_cast<int64_t>(32768.0));
+}
+
+void CheckLargeAveragePartials(const std::shared_ptr<MemoryLedger>& ledger) {
+  const Schema schema{{{"k", Type::Int64}, {"s", Type::Int32}, {"u", Type::UInt32}}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {Col("s").Avg(), Col("u").Avg()});
+  auto budget = std::make_shared<QueryBudget>(ledger, 1 << 20);
+  BudgetResource resource(budget);
+  const int64_t keys[] = {1, 2};
+  const int32_t signed_values[] = {INT32_MIN, INT32_MAX};
+  const uint32_t unsigned_values[] = {UINT32_MAX, UINT32_MAX};
+  const Column columns[] = {{Buffer::Copy(budget, std::as_bytes(std::span(keys)))},
+                            {Buffer::Copy(budget, std::as_bytes(std::span(signed_values)))},
+                            {Buffer::Copy(budget, std::as_bytes(std::span(unsigned_values)))}};
+  NumericPartitions rows(&resource, budget, plan, 1);
+  rows.Append(columns, 0, 2, {});
+  rows.Finish();
+  GroupState groups(&resource, plan, &resource);
+  for (const auto& frame : rows.partitions.front().frames) groups.MergePartials(frame);
+  // Double two partials through the signed and unsigned 64-bit limits.
+  const auto& schema_out = GroupState::SpillSchema(plan);
+  const std::array<uint32_t, 2> ids{0, 1};
+  for (int i = 0; i < 34; ++i) groups.MergePartials(groups.EncodeSelectedPartials(budget, schema_out, ids));
+  SpillFile file(ledger);
+  SpillWriter::Write(file, groups.EncodeSelectedPartials(budget, schema_out, ids), budget);
+  groups.Reset();
+  SpillReader reader;
+  SwissTable table(&resource);
+  swiss_util::TempVectorStack stack(&resource, 8 * SwissTable::kMiniBatchLength);
+  while (auto frame = reader.Next(file, schema_out, budget))
+    groups.MergePartialsWithSwiss(*frame, table, stack);
+  CHECK(groups.size() == 2 && groups.accumulators()[0].count == (uint64_t{1} << 34));
+  const auto result = Table::FromBatches(plan.schema, {ReduceGroups(budget, &resource, plan, groups, 0, 2)});
+  CHECK(Values(result, 1) == (std::vector<Cell>{std::bit_cast<int64_t>(-2147483648.0),
+                                                std::bit_cast<int64_t>(2147483647.0)}));
+  CHECK(Values(result, 2) == std::vector<Cell>(2, std::bit_cast<int64_t>(4294967295.0)));
 }
 
 void CheckNumericPartitions(const std::shared_ptr<MemoryLedger>& ledger) {
@@ -695,6 +733,7 @@ int main() {
     auto budget = std::make_shared<QueryBudget>(ledger, 64 * 1024);
     CheckFixedWidths(ledger, budget);
     CheckNarrowOperands(ledger);
+    CheckLargeAveragePartials(ledger);
     CheckNumericPartitions(ledger);
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     CheckBufferedReplay(name);

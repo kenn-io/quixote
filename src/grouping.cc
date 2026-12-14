@@ -1677,6 +1677,8 @@ void PutPartial(Record& record, const GroupState& group, size_t row, bool try_sh
     const auto& expr = *group.plan.values[c];
     record.Put(acc);
     if (IsVariance(expr.op) && acc.count) record.Put(group.aggregate_storage.moments[acc.sum]);
+    if (acc.count > kInlineAverageRows && NarrowAverage(expr))
+      record.Put(group.aggregate_storage.large_averages[acc.sum]);
     if ((expr.type.has_byte_offsets() || expr.type.is_nested()) && acc.count)
       record.PutText(group.aggregate_storage.strings[acc.sum]);
     if (WideAggregate(expr)) {
@@ -1714,8 +1716,11 @@ size_t NumericFrameBytes(const BoundPlan& plan, size_t rows) {
   for (const auto& key : plan.keys)
     key_bytes += key->type.integer_bits() == 64 || key->type == Type::UInt32 ? 9 : 5;
   // Even a short frame must admit one full partial from an initial table.
-  const size_t full = key_bytes + plan.values.size() * sizeof(Accumulator) +
-      std::ranges::count_if(plan.values, [](const auto& e) { return WideAggregate(*e); }) * sizeof(DecimalSum);
+  size_t full = key_bytes + plan.values.size() * sizeof(Accumulator);
+  for (const auto& expr : plan.values) {
+    if (WideAggregate(*expr)) full += sizeof(DecimalSum);
+    if (NarrowAverage(*expr)) full += sizeof(Int128);
+  }
   const auto bytes = std::max(full, rows * (key_bytes + SingleRowBytes(plan)));
   return (bytes + 3) & ~size_t{3};  // the int32 offsets follow the records
 }
@@ -1744,6 +1749,9 @@ void MergeShortPartial(GroupState& group, size_t id, std::string_view record) {
         if (expr.op == Op::Sum && count > UINT64_MAX - acc.count)
           throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
         group.Decimal(id, c).Add(value);
+      } else if (expr.op == Op::Avg) {
+        AddNarrowAverage(acc, group.aggregate_storage, expr.left->type, value, count);
+        continue;
       } else {
         acc.sum += static_cast<uint64_t>(value);
       }
@@ -2185,10 +2193,15 @@ void GroupState::MergePartialPayload(size_t id, std::string_view record, uint8_t
   }
   auto& partial = *full;
   partial.aggregate_storage.moments.clear();
+  partial.aggregate_storage.large_averages.clear();
   for (size_t c = 0; c < aggregate_count_; ++c) {
     const auto& expr = *plan.values[c];
     auto& acc = partial.accumulators_[c];
     acc = Take<Accumulator>(record);
+    if (acc.count > kInlineAverageRows && NarrowAverage(expr)) {
+      acc.sum = partial.aggregate_storage.large_averages.size();
+      partial.aggregate_storage.large_averages.push_back(Take<Int128>(record));
+    }
     if (IsVariance(expr.op) && acc.count) {
       acc.sum = partial.aggregate_storage.moments.size();
       partial.aggregate_storage.moments.push_back(Take<Moments>(record));
@@ -2361,53 +2374,6 @@ void GroupState::MergePartials(const Batch& batch) {
     if (!key.empty()) throw EngineError(ErrorCode::IO, "invalid grouped spill record");
     return record;
   };
-  auto merge = [&](size_t id, std::string_view record) {
-    if (single_bytes && record.size() == single_bytes) {
-      MergeShortPartial<true>(*this, id, record);
-      return;
-    }
-    if (short_bytes && record.size() == short_bytes) {
-      MergeShortPartial(*this, id, record);
-      return;
-    }
-    if (!full) {
-      auto& state = full.emplace(resource_, plan, resource_);
-      state.accumulators_.resize(aggregate_count_);
-      state.decimal_sums_.resize(decimal_count_);
-    }
-    auto& partial = *full;
-    partial.aggregate_storage.moments.clear();
-    for (size_t c = 0; c < aggregate_count_; ++c) {
-      const auto& expr = *plan.values[c];
-      auto& acc = partial.accumulators_[c];
-      acc = Take<Accumulator>(record);
-      if (IsVariance(expr.op) && acc.count) {
-        acc.sum = partial.aggregate_storage.moments.size();
-        partial.aggregate_storage.moments.push_back(Take<Moments>(record));
-      }
-      if ((expr.type.has_byte_offsets() || expr.type.is_nested()) && acc.count) {
-        // Compare the frame's bytes directly with the current winner. Only
-        // the winning value needs owned storage while the frame is live.
-        auto& target = accumulators_[id * aggregate_count_ + c];
-        auto bytes = TakeText(record, width);
-        if (expr.type.is_nested()) {
-          if (!target.count) {
-            target.sum = aggregate_storage.strings.size();
-            aggregate_storage.strings.emplace_back(bytes);
-          }
-          target.count += acc.count;
-        } else {
-          AccumulateExtended(expr, Vector{.string_literal = bytes}, 0, target, nullptr, aggregate_storage,
-                             &kept_strings);
-          target.count += acc.count - 1;
-        }
-        acc.count = 0;  // Already merged, including the other contributing rows.
-      }
-      if (WideAggregate(expr)) partial.Decimal(0, c) = Take<DecimalSum>(record);
-    }
-    if (!record.empty()) throw EngineError(ErrorCode::IO, "invalid grouped spill record");
-    MergeRow(id, partial, 0);
-  };
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   // Prefetch the initial probes together. They are hints only: collisions,
   // duplicate keys in this tile and table growth still use the current slots.
@@ -2434,7 +2400,7 @@ void GroupState::MergePartials(const Batch& batch) {
       for (size_t i = 0; i < n; ++i) {
         const auto id = FindOrInsert(std::span(keys[i]).first(key_count_),
                                      std::span(valid[i]).first(key_count_), hashes[i]);
-        merge(id, payloads[i]);
+        MergePartialPayload(id, payloads[i], width, single_bytes, short_bytes, full);
       }
     }
     return;
@@ -2451,7 +2417,7 @@ void GroupState::MergePartials(const Batch& batch) {
 #else
     const auto id = FindOrInsert(scratch.keys, scratch.valid, hash);
 #endif
-    merge(id, record);
+    MergePartialPayload(id, record, width, single_bytes, short_bytes, full);
   }
 }
 
@@ -2569,7 +2535,7 @@ bool GroupState::KeepTopK(const GroupTopK& top, size_t step_rows) {
     }
     if (ExtendedAggregate(expr))
       return FinishExtended(expr, acc(i), WideAggregate(expr) ? &Decimal(i, column) : nullptr,
-                            aggregate_storage.moments);
+                            &aggregate_storage);
     if (type.id() == TypeId::Decimal128) return std::bit_cast<Int128>(Decimal(i, column).low);
     if (type == Type::UInt64) return acc(i).sum;
     return std::bit_cast<int64_t>(acc(i).sum);

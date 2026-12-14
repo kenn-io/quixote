@@ -384,7 +384,7 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
       const bool wide = WideAggregate(expr);
       Write(output,field.type,count,[](auto r){return r;},[&](auto r){
         return FinishExtended(expr, state[r * aggregates], wide ? &groups.Decimal(begin + r, c) : nullptr,
-                              groups.aggregate_storage.moments);
+                              &groups.aggregate_storage);
       },[&](auto r){return AggregateValid(expr.op, state[r*aggregates]);});
     } else if (field.type.id() == TypeId::Decimal128) {
       bool failed = false;

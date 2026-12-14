@@ -22,6 +22,7 @@ struct RadixGroupLayout {
     CountRows,
     Count,
     SumInt,
+    AvgInt,
     SumDecimal64,
     SumDecimal128,
     AvgDecimal64,
