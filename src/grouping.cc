@@ -1910,22 +1910,24 @@ Batch GroupState::EncodeSelectedPartials(const std::shared_ptr<QueryBudget>& bud
     return record.size;
   };
   auto frame = [&]<class Offset>() {
-    std::pmr::vector<Offset> offsets(1, 0, resource_);
-    offsets.reserve(rows.size() + 1);
-    for (uint32_t row : rows) {
-      const auto bytes = encode(row, nullptr);
-      const size_t used = offsets.back();
+    auto offsets_buf = MutableBuffer::Allocate(budget, CheckedSize(rows.size() + 1, sizeof(Offset)));
+    auto* offsets = reinterpret_cast<Offset*>(offsets_buf.data());
+    offsets[0] = 0;
+    size_t used = 0;
+    for (size_t i = 0; i < rows.size(); ++i) {
+      const auto bytes = encode(rows[i], nullptr);
       if (bytes > std::numeric_limits<Offset>::max() - used)
         throw EngineError(ErrorCode::ResourceLimit, "group partial record exceeds binary offset range");
-      offsets.push_back(static_cast<Offset>(used + bytes));
+      used += bytes;
+      offsets[i + 1] = static_cast<Offset>(used);
     }
-    auto data = MutableBuffer::Allocate(budget, offsets.back());
+    auto data = MutableBuffer::Allocate(budget, used);
     if (data.size()) {
       auto* out = data.data();
       for (uint32_t row : rows) out += encode(row, out);
     }
-    Column column{std::move(data).Freeze(), {}, 0, 0, Buffer::Copy(budget, std::as_bytes(std::span(offsets))), width};
-    return MakeSinkBatch(budget, frame_schema, offsets.size() - 1, {&column, 1});
+    Column column{std::move(data).Freeze(), {}, 0, 0, std::move(offsets_buf).Freeze(), width};
+    return MakeSinkBatch(budget, frame_schema, rows.size(), {&column, 1});
   };
   return width == 8 ? frame.template operator()<int64_t>() : frame.template operator()<int32_t>();
 }
@@ -2067,12 +2069,59 @@ void GroupState::MapKeysWithSwiss(SwissTable& table, swiss_util::TempVectorStack
   }
 }
 
+void GroupState::MergePartialPayload(size_t id, std::string_view record, uint8_t width,
+                                     size_t single_bytes, size_t short_bytes,
+                                     std::optional<GroupState>& full) {
+  if (single_bytes && record.size() == single_bytes) {
+    MergeShortPartial<true>(*this, id, record);
+    return;
+  }
+  if (short_bytes && record.size() == short_bytes) {
+    MergeShortPartial(*this, id, record);
+    return;
+  }
+  if (!full) {
+    auto& state = full.emplace(resource_, plan, resource_);
+    state.accumulators_.resize(aggregate_count_);
+    state.decimal_sums_.resize(decimal_count_);
+  }
+  auto& partial = *full;
+  partial.aggregate_storage.moments.clear();
+  for (size_t c = 0; c < aggregate_count_; ++c) {
+    const auto& expr = *plan.values[c];
+    auto& acc = partial.accumulators_[c];
+    acc = Take<Accumulator>(record);
+    if (IsVariance(expr.op) && acc.count) {
+      acc.sum = partial.aggregate_storage.moments.size();
+      partial.aggregate_storage.moments.push_back(Take<Moments>(record));
+    }
+    if ((expr.type.has_byte_offsets() || expr.type.is_nested()) && acc.count) {
+      auto& target = accumulators_[id * aggregate_count_ + c];
+      auto bytes = TakeText(record, width);
+      if (expr.type.is_nested()) {
+        if (!target.count) {
+          target.sum = aggregate_storage.strings.size();
+          aggregate_storage.strings.emplace_back(bytes);
+        }
+        target.count += acc.count;
+      } else {
+        AccumulateExtended(expr, Vector{.string_literal = bytes}, 0, target, nullptr, aggregate_storage,
+                           &kept_strings);
+        target.count += acc.count - 1;
+      }
+      acc.count = 0;
+    }
+    if (WideAggregate(expr)) partial.Decimal(0, c) = Take<DecimalSum>(record);
+  }
+  if (!record.empty()) throw EngineError(ErrorCode::IO, "invalid grouped spill record");
+  MergeRow(id, partial, 0);
+}
+
 void GroupState::MergePartialsWithSwiss(const Batch& batch, SwissTable& table,
                                         swiss_util::TempVectorStack& temp) {
+  const auto single_bytes = SingleRowBytes(plan);
   const auto short_bytes = ShortPartialBytes(plan);
-  GroupState partial(resource_, plan, resource_);
-  partial.accumulators_.resize(aggregate_count_);
-  partial.decimal_sums_.resize(decimal_count_);
+  std::optional<GroupState> full;
   const auto width = Columns(batch)[0].offset_width;
   const StringColumnView records(Columns(batch)[0]);
   scratch.keys.resize(key_count_);
@@ -2104,44 +2153,38 @@ void GroupState::MergePartialsWithSwiss(const Batch& batch, SwissTable& table,
       scratch.valid[c] = valid;
       h64 = RadixStepHash(h64, lane);
     }
+    if (!key.empty()) throw EngineError(ErrorCode::IO, "invalid grouped spill record");
     const uint32_t h32 = static_cast<uint32_t>(MixRadixHash64(h64));
     uint32_t id = 0;
     MapKeysWithSwiss(table, temp, scratch.keys, scratch.valid, {&h32, 1}, {&id, 1});
-    if (short_bytes && key.empty() && record.size() == short_bytes) {
-      MergeShortPartial(*this, id, record);
-      continue;
-    }
-    partial.aggregate_storage.moments.clear();
-    for (size_t c = 0; c < aggregate_count_; ++c) {
-      const auto& expr = *plan.values[c];
-      auto& acc = partial.accumulators_[c];
-      acc = Take<Accumulator>(record);
-      if (IsVariance(expr.op) && acc.count) {
-        acc.sum = partial.aggregate_storage.moments.size();
-        partial.aggregate_storage.moments.push_back(Take<Moments>(record));
-      }
-      if ((expr.type.has_byte_offsets() || expr.type.is_nested()) && acc.count) {
-        auto& target = accumulators_[id * aggregate_count_ + c];
-        auto bytes = TakeText(record, width);
-        if (expr.type.is_nested()) {
-          if (!target.count) {
-            target.sum = aggregate_storage.strings.size();
-            aggregate_storage.strings.emplace_back(bytes);
-          }
-          target.count += acc.count;
-        } else {
-          AccumulateExtended(expr, Vector{.string_literal = bytes}, 0, target, nullptr, aggregate_storage,
-                             &kept_strings);
-          target.count += acc.count - 1;
-        }
-        acc.count = 0;
-      }
-      if (WideAggregate(expr)) partial.Decimal(0, c) = Take<DecimalSum>(record);
-    }
-    if (!key.empty() || !record.empty()) throw EngineError(ErrorCode::IO, "invalid grouped spill record");
-    MergeRow(id, partial, 0);
+    MergePartialPayload(id, record, width, single_bytes, short_bytes, full);
   }
 }
+
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+void GroupState::MergePartialsTextKey(const Batch& batch, uint32_t& null_group) {
+  const auto single_bytes = SingleRowBytes(plan);
+  const auto short_bytes = ShortPartialBytes(plan);
+  std::optional<GroupState> full;
+  const auto width = Columns(batch)[0].offset_width;
+  const StringColumnView records(Columns(batch)[0]);
+  for (size_t r = 0; r < batch.num_rows(); ++r) {
+    auto record = records.Get(r).value();
+    auto key = TakeText(record, width);
+    const auto tag = Take<uint8_t>(key);
+    const bool valid = tag != 0;
+    int64_t value = 0;
+    if (valid) {
+      if (tag != 1) throw EngineError(ErrorCode::IO, "invalid grouped spill string tag");
+      const auto text = TakeText(key, width);
+      value = strings.Intern(text, HashText(text));
+    }
+    if (!key.empty()) throw EngineError(ErrorCode::IO, "invalid grouped spill record");
+    const uint32_t id = MapTextKey(null_group, value, valid);
+    MergePartialPayload(id, record, width, single_bytes, short_bytes, full);
+  }
+}
+#endif
 
 void GroupState::PartitionPartials(const Batch& batch, unsigned level, Buckets& buckets) {
   std::pmr::string seeded(buckets.get_allocator().resource());

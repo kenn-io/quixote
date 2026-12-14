@@ -2341,6 +2341,82 @@ void HandoverStepsAreBoundedByBytes() {
   CHECK(steps > rows * key_bytes / step_bytes && largest_step >= step_bytes / (key_bytes + 64) - 1);
 }
 
+// Single-text-key handover merges directly into the partition without building
+// a temporary GroupState, preserving null keys, staged overlaps, and extended
+// aggregates (MIN(string), AVG).
+void DirectTextKeyHandoverMergesNullAndExtendedAggregates() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Utf8, true, {}}, {"v", Type::Int64, true, {}}, {"s", Type::Utf8, true, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")},
+                                {CountRows(), Col("v").Sum(), Col("v").Avg(), Col("s").Min()});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
+  BudgetResource resource(budget);
+  constexpr size_t partitions = 16;
+  RadixGroupState radix(&resource, &resource, budget, plan, 2, partitions, 64, 1 << 20);
+  KernelScratch scratch(&resource);
+
+  auto make_input = [&](std::span<const std::optional<std::string_view>> keys,
+                        std::span<const Cell> vals,
+                        std::span<const std::optional<std::string_view>> strs) {
+    const Schema numbers{{{"v", Type::Int64, true, {}}}, {}};
+    const auto fixed = FixtureBatch(numbers, {{vals.begin(), vals.end()}});
+    auto make_str = [&](std::span<const std::optional<std::string_view>> items) {
+      return MakeStrings(budget, items.size(), 4, [&](size_t i) -> StringValue {
+        return items[i] ? StringValue(*items[i]) : StringValue{};
+      });
+    };
+    std::array cols{make_str(keys), Columns(fixed)[0], make_str(strs)};
+    return MakeSinkBatch(budget, schema, keys.size(), cols);
+  };
+
+  // Worker 0 stages rows first (so partitions already hold keys including null),
+  // then worker 1 hands over local groups overlapping those keys plus new ones.
+  const std::array<std::optional<std::string_view>, 4> staged_k{std::nullopt, "alpha", "beta", "alpha"};
+  const std::array<Cell, 4> staged_v{Cell{10}, Cell{20}, Cell{30}, Cell{40}};
+  const std::array<std::optional<std::string_view>, 4> staged_s{"z", "m", "q", "b"};
+  const auto staged_batch = make_input(staged_k, staged_v, staged_s);
+  CHECK(radix.ScatterBatch(0, scratch, Columns(staged_batch), 0, 4, {}, 1024).empty());
+  radix.FinishWorkerFlush(0);
+
+  GroupContext own;
+  own.Init(&resource, plan);
+  const std::array<std::optional<std::string_view>, 4> local_k{std::nullopt, "alpha", "gamma", "gamma"};
+  const std::array<Cell, 4> local_v{Cell{5}, Cell{60}, Cell{7}, Cell{9}};
+  const std::array<std::optional<std::string_view>, 4> local_s{"a", "d", "k", "c"};
+  const auto local_batch = make_input(local_k, local_v, local_s);
+  AccumulateGroups(scratch, plan, Columns(local_batch), 0, 4, {}, *own.state);
+  while (!radix.FlushLocalGroupState(1, own, 32768)) {}
+  radix.FinishWorkerFlush(1);
+
+  for (size_t p = 0; p < partitions; ++p) {
+    while (!radix.DrainPartitionFinal(p, 1024)) {}
+  }
+
+  struct Expected { uint64_t count; int64_t sum; std::string min_s; };
+  std::map<std::optional<std::string>, Expected> observed;
+  for (size_t p = 0; p < partitions; ++p) {
+    const auto& ctx = radix.targets()[p];
+    if (!ctx.state) continue;
+    const auto& st = *ctx.state;
+    for (size_t id = 0; id < st.size(); ++id) {
+      std::optional<std::string> key;
+      if (st.Valid(id)[0]) key = std::string(st.strings.Get(st.Key(id)[0]));
+      const auto* acc = st.accumulators().data() + id * 4;
+      Int128 avg_sum = 0;
+      CHECK(st.Decimal(id, 2).Get(Type::Decimal128(38, 0), avg_sum));
+      CHECK(acc[2].count == acc[0].count);
+      CHECK(static_cast<int64_t>(avg_sum) == static_cast<int64_t>(acc[1].sum));
+      const std::string min_s(st.aggregate_storage.strings[acc[3].sum]);
+      CHECK(observed.emplace(std::move(key), Expected{acc[0].count, static_cast<int64_t>(acc[1].sum), min_s}).second);
+    }
+  }
+  CHECK(observed.size() == 4);
+  CHECK(observed.at(std::nullopt).count == 2 && observed.at(std::nullopt).sum == 15 && observed.at(std::nullopt).min_s == "a");
+  CHECK(observed.at("alpha").count == 3 && observed.at("alpha").sum == 120 && observed.at("alpha").min_s == "b");
+  CHECK(observed.at("beta").count == 1 && observed.at("beta").sum == 30 && observed.at("beta").min_s == "q");
+  CHECK(observed.at("gamma").count == 2 && observed.at("gamma").sum == 16 && observed.at("gamma").min_s == "c");
+}
+
 // Single occurrences travel as input rows even when other keys repeat.
 // 1713 and 2177 collide with 42 in the cache. They must not evict its
 // partial until a competing key repeats.
@@ -3231,6 +3307,7 @@ int main(int argc, char** argv) {
       MixedNumericPartials();
       WorkerHalfHandedOverSpillsTheRest();
       HandoverStepsAreBoundedByBytes();
+      DirectTextKeyHandoverMergesNullAndExtendedAggregates();
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-limits") {

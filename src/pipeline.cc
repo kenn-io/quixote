@@ -731,7 +731,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     Selection selection;
     std::optional<std::span<const uint32_t>> source_rows;
     bool hydrated_compacted = false;
-    uint64_t begin = 0, count = 0, slice_ordinal = 0;
+    uint64_t begin = 0, count = 0, slice_ordinal = 0, slice_extent = 0;
     bool end_of_range = false;
     NumericPartitions* numeric = nullptr;
     bool wake_after_lock = false;
@@ -875,7 +875,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         // still being read. Let each context hold as many extra rows as one
         // unfiltered batch, in however many small batches that takes.
         slot = ordered_.FreeSlot(index, scan_ahead_ ? locals_.size() * uint64_t{32768} : 0);
-        if (slot == SIZE_MAX || ordered_.full(output_->Count())) {
+        const std::size_t in_flight = (scan_ || (replay_ && !spillable)) ? active_ : 0;
+        if (slot == SIZE_MAX || ordered_.full(output_->Count() + in_flight)) {
           ordered_waiting_ = true;
           if (output_->batch) return output_->BlockProducer();
           return InvokeResult::Waiting;
@@ -923,10 +924,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       const auto& batch = batches[ordinal];
       work.emplace(Work{batch, 0, batch.num_rows()});
-      if (!plan_->aggregate) {
-        std::lock_guard lock(mutex_);
-        ordered_.Reserve(slot, ordinal, 1);
-      }
+      slice_ordinal = ordinal;
+      slice_extent = 1;
     }
 
     auto& local = locals_[index];
@@ -1012,11 +1011,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       count = filter_input = next.rows;
       slice_ordinal = next.ordinal;
+      slice_extent = count;
       columns = next.columns;
-      if (!plan_->aggregate) {
-        std::lock_guard lock(mutex_);
-        ordered_.Reserve(slot, next.ordinal, count);
-      }
       remaining -= count;
       bool borrowed_output = false;
       if (!next.selection && decimal_product_) {
@@ -1259,9 +1255,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         groups_[index].input_rows += selection ? selection->size() : count;
         const auto batches = ++groups_[index].batches;
         const auto& g = *groups_[index].state;
+        const size_t scaled_activate = std::clamp<size_t>(
+            (RadixGroupState::kActivateGroups * 8) / std::max<size_t>(1, groups_.size()),
+            RadixGroupState::kTightActivateGroups, RadixGroupState::kActivateGroups);
         size_t threshold = (budget_->state()->limit / groups_.size() < (64ULL << 20))
             ? RadixGroupState::kTightActivateGroups
-            : RadixGroupState::kActivateGroups;
+            : scaled_activate;
         if (const size_t set = PartitionedGroupingActivationGroups().load(std::memory_order_relaxed))
           threshold = set;
         if (!g.compact_sums() && g.KeyRanges().empty() && g.OrderedKeys().empty() &&
@@ -1301,6 +1300,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
 #endif
       if (!plan_->aggregate) {
+        if (scan_ || replay) ordered_.Reserve(slot, slice_ordinal, slice_extent);
         ordered_.Publish(slot, std::move(result));
         if (scan_ && !plan_->row_limit && DrainOrdered() && ordered_waiting_) {
           ordered_waiting_ = false;

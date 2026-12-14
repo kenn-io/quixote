@@ -289,6 +289,9 @@ class GroupState {
   // aggregates of their slots: the summary's groups from `begin` to `end`.
   void AddDistinct(const GroupDistinctSummary&, size_t begin = 0, size_t end = SIZE_MAX);
   void MergePartialsWithSwiss(const Batch&, SwissTable&, swiss_util::TempVectorStack&);
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  void MergePartialsTextKey(const Batch&, uint32_t& null_group);
+#endif
   void MapKeysWithSwiss(SwissTable&, swiss_util::TempVectorStack&, std::span<const int64_t> keys,
                         std::span<const uint8_t> valid, std::span<const uint32_t> hashes,
                         std::span<uint32_t> ids);
@@ -343,6 +346,8 @@ class GroupState {
   uint32_t Append(std::span<const int64_t>, std::span<const uint8_t>, uint64_t hash);
   void Grow();
 #endif
+  void MergePartialPayload(size_t id, std::string_view record, uint8_t width, size_t single_bytes,
+                           size_t short_bytes, std::optional<GroupState>& full);
   std::pmr::memory_resource* resource_;
   std::size_t key_count_, aggregate_count_;
   std::pmr::vector<int64_t> keys_;

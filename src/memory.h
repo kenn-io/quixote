@@ -53,7 +53,8 @@ struct MemoryLedger {
   void NotifyRelease() noexcept;
   mutable std::mutex mutex;
   MemoryStats counters;
-  alignas(64) std::atomic<uint64_t> working_live{0}, peak_working{0};
+  alignas(64) std::atomic<uint64_t> working_live{0};
+  alignas(64) std::atomic<uint64_t> peak_working{0};
   alignas(64) std::atomic<uint64_t> metadata_logical{0};
   std::weak_ptr<MemoryObserver> observer;
 };
@@ -86,7 +87,8 @@ struct BudgetState {
   alignas(64) std::atomic<uint64_t> remaining, used{0};
   // Claims between their subtraction and its result, and a request that new ones wait.
   std::atomic<uint32_t> claiming{0};
-  std::atomic<bool> settling{false};
+  alignas(64) std::atomic<bool> settling{false};
+  std::atomic<bool> active{true};
   // Makes `remaining` exact for its holder: no claim is in flight and none
   // starts. Releases still add to it. Hold the ledger mutex first.
   class Exact {
@@ -99,7 +101,6 @@ struct BudgetState {
     BudgetState& state_;
   };
   uint64_t reservation;
-  std::atomic<bool> active{true};
   MetadataCharge metadata;
 };
 
@@ -152,9 +153,9 @@ class BudgetResource : public std::pmr::memory_resource {
   // lock. Each counts itself in, then reads closing_. Export() sets closing_, then reads the
   // counts. One of the two always sees the other. A call that meets an Export() takes mutex_.
   std::mutex mutex_;
-  std::atomic<uint64_t> live_bytes_{0};
+  alignas(64) std::atomic<uint64_t> live_bytes_{0};
   std::atomic<uint32_t> allocating_{0}, releasing_{0};
-  std::atomic<bool> closing_{false};
+  alignas(64) std::atomic<bool> closing_{false};
   bool exported_ = false;  // under mutex_
 };
 

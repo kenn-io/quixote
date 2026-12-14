@@ -933,18 +933,9 @@ void RadixGroupState::MergePartitionPartials(size_t p, const Batch& batch) {
   auto& state = *targets_[p].state;
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   if (!part.swiss) {
-    // Worker groups can arrive after staged rows. Decode just this handover
-    // batch, then translate its local IDs through the same pool as those rows.
-    // All temporary columns die together. Charge the query for arena blocks
-    // instead of updating the shared budget for every vector growth.
-    std::pmr::monotonic_buffer_resource scratch(table_resource_);
-    GroupState partial(&scratch, plan_, &scratch);
-    partial.MergePartials(batch);
-    for (size_t r = 0; r < partial.size(); ++r) {
-      const auto valid = partial.Valid(r)[0];
-      const auto key = valid ? state.strings.Intern(partial.strings, partial.Key(r)[0]) : 0;
-      state.MergeRow(state.MapTextKey(part.null_group, key, valid), partial, r);
-    }
+    // Decode single-text-key handover records directly into the partition's
+    // string pool and accumulators without building a temporary GroupState.
+    state.MergePartialsTextKey(batch, part.null_group);
     return;
   }
 #endif

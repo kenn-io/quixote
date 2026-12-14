@@ -264,7 +264,12 @@ bool BudgetState::Claim(uint64_t bytes, bool optional, uint64_t& usage) {
   try {
     if (!active.load(std::memory_order_acquire))
       throw EngineError(ErrorCode::Invalid, "query budget is closed");
-    const auto live = Add(ledger->working_live, bytes);
+    // Every admitted query's reservation fits within uint64_t without overflow,
+    // so claimed working bytes cannot wrap on the fast path; use a single
+    // atomic fetch_add instead of a CAS retry loop across all workers.
+    const auto live = bytes <= kLargestFastClaim
+        ? ledger->working_live.fetch_add(bytes, std::memory_order_relaxed) + bytes
+        : Add(ledger->working_live, bytes);
     RecordPeak(ledger->peak_working, live);
   } catch (...) {
     remaining.fetch_add(bytes, std::memory_order_release);
