@@ -311,11 +311,49 @@ bool GroupState::BufferDistinct(std::span<const Column> input, uint64_t begin, u
   return false;
 }
 
-// A compact integer domain needs one membership bit per key and, for COUNT,
-// one counter. Reject a sparse first batch and cap each context's share of the
-// query budget before allocating either array.
+namespace {
+template<class Emit>
+void VisitDistinct(std::span<const uint64_t> words, int64_t base, Emit emit) {
+  for (auto word : words) {
+    while (word) {
+      emit(static_cast<int64_t>(uint64_t(base) + std::countr_zero(word)));
+      word &= word - 1;
+    }
+    base = static_cast<int64_t>(uint64_t(base) + 64);
+  }
+}
+}  // namespace
+
+void GroupState::ExpandBlock(size_t index) {
+  auto& repeats = dense_counts_[index];
+  CountBlock counts(kBlockKeys, resource_);
+  const auto bits = std::span(distinct_bits_).subspan(index * kDenseBlockWords, kDenseBlockWords);
+  VisitDistinct(bits, 0, [&](size_t key) { counts[key] = 1; });
+  for (auto key : repeats) ++counts[key];
+  counts.swap(repeats);
+}
+
+// A spill or a late out-of-range key may read a block before it was merged.
+// Only present keys reach Get, so the first contribution is implicit.
+uint64_t GroupState::CountReader::Get(size_t offset) {
+  if (group.dense_counts_.size() == 1)
+    return group.WithCarries(offset, group.dense_counts_.front()[offset]);
+  const auto index = offset / kBlockKeys;
+  const auto& block = group.dense_counts_[index];
+  if (block.size() == kBlockKeys) return group.WithCarries(offset, block[offset % kBlockKeys]);
+  if (block.empty()) return 1;
+  if (index != cached) {
+    counts.assign(kBlockKeys, 1);
+    for (auto key : block) ++counts[key];
+    cached = index;
+  }
+  return counts[offset % kBlockKeys];
+}
+
+// Budget for a membership bit and, for COUNT, a full counter per key even
+// when the context can start with just the membership bitmap.
 bool GroupState::AccumulateDense(std::span<const Column> input, uint64_t begin, uint64_t count,
-                                 Selection selection, uint64_t byte_limit) {
+                                 Selection selection, uint64_t byte_limit, size_t contexts) {
   if (key_count_ != 1 || aggregate_count_ > 1 || (size() && distinct_bits_.empty())) return false;
   const auto& expr = *plan.keys[0];
   if (expr.op != Op::Column || (expr.type != Type::Int32 && expr.type != Type::Date32 &&
@@ -349,30 +387,69 @@ bool GroupState::AccumulateDense(std::span<const Column> input, uint64_t begin, 
       if (words > byte_limit / (8 + (aggregate_count_ ? 64 * sizeof(uint16_t) : 0))) return false;
       distinct_base_ = low >= 0 && uint64_t(high) / 64 < words ? 0 : base;
       distinct_bits_.resize(words);
-      if (aggregate_count_) dense_counts_.resize(words * 64);
+      if (aggregate_count_) {
+        // With fewer contexts each sees more repeats, often enough to
+        // expand every block. Keep direct counters for those scans.
+        if (contexts > 16 && words > kDenseBlockWords)
+          dense_counts_.resize(words / kDenseBlockWords);
+        else
+          dense_counts_.emplace_back(words * 64);
+      }
     }
     if (low < distinct_base_ || (uint64_t(high) - uint64_t(distinct_base_)) / 64 >= distinct_bits_.size())
       return false;
-    auto insert = [&]<bool counts, bool nullable>() {
+    const auto* validity = operand && operand->validity.size()
+        ? reinterpret_cast<const uint8_t*>(operand->validity.data()) : nullptr;
+    auto* const counters = dense_counts_.size() == 1 ? dense_counts_.front().data() : nullptr;
+    enum class Layout { Keys, Flat, Blocks };
+    auto insert = [&]<Layout layout, bool nullable>() {
       for (size_t i = 0; i < rows; ++i) {
+        if constexpr (layout == Layout::Flat) {
+          // The flat arrays can exceed the last-level cache even with a
+          // few contexts. The range check above covers the prefetched row.
+          constexpr size_t ahead = 32;
+          if (distinct_bits_.size() > kDenseBlockWords && i + ahead < rows) {
+            const auto next = uint64_t(lanes.Read<T>(row(i + ahead))) - uint64_t(distinct_base_);
+            __builtin_prefetch(counters + next, 1, 1);
+            __builtin_prefetch(distinct_bits_.data() + next / 64, 1, 1);
+          }
+        }
         const auto r = row(i);
         const auto offset = uint64_t(lanes.Read<T>(r)) - uint64_t(distinct_base_);
         auto& word = distinct_bits_[offset / 64];
         const auto bit = uint64_t{1} << (offset % 64);
-        distinct_count_ += (word & bit) == 0;
-        word |= bit;
-        if constexpr (counts) {
-          if constexpr (nullable) {
-            if (!bits::GetBit(reinterpret_cast<const uint8_t*>(operand->validity.data()),
-                              operand->offset + begin + r)) continue;
+        const bool present = word & bit;
+        const bool valid = !nullable || bits::GetBit(validity, operand->offset + begin + r);
+        if constexpr (layout == Layout::Blocks) {
+          const auto index = offset / kBlockKeys;
+          auto& block = dense_counts_[index];
+          // Expand before recording a new null-only group: its bit must
+          // not contribute one. Bound the list well below a counter wrap.
+          if (block.size() != kBlockKeys && ((!present && !valid) || block.size() == kBlockKeys / 4))
+            ExpandBlock(index);
+          if (valid && block.size() == kBlockKeys) {
+            if (++block[offset % kBlockKeys] == 0) count_carries_[offset] += uint64_t{1} << 16;
+          } else if (valid && present) {
+            // Reserve a page on the first repeat to avoid a series of
+            // small allocations in every active block.
+            if (block.empty()) block.reserve(4096 / sizeof(uint16_t));
+            block.push_back(static_cast<uint16_t>(offset));
           }
-          if (++dense_counts_[offset] == 0) count_carries_[offset] += uint64_t{1} << 16;
+        } else if constexpr (layout == Layout::Flat) {
+          if (valid && ++counters[offset] == 0) count_carries_[offset] += uint64_t{1} << 16;
         }
+        distinct_count_ += !present;
+        word |= bit;
       }
     };
-    if (!aggregate_count_) insert.template operator()<false, false>();
-    else if (operand && operand->validity.size()) insert.template operator()<true, true>();
-    else insert.template operator()<true, false>();
+    if (!aggregate_count_) insert.template operator()<Layout::Keys, false>();
+    else if (counters) {
+      if (validity) insert.template operator()<Layout::Flat, true>();
+      else insert.template operator()<Layout::Flat, false>();
+    } else {
+      if (validity) insert.template operator()<Layout::Blocks, true>();
+      else insert.template operator()<Layout::Blocks, false>();
+    }
     return true;
   };
   auto visit = [&]<class T>() {
@@ -862,20 +939,45 @@ void GroupState::MergeDistinctWords(const GroupState& other, size_t begin, size_
   FinishDistinctRange(added, carries);
 }
 
+void GroupState::MergeCountBlock(const GroupState& other, size_t begin, size_t words, DenseCarries& carries) {
+  const auto index = begin / kDenseBlockWords;
+  const auto first = begin * 64;
+  const auto local = first % kBlockKeys;
+  const auto n = words * 64;
+  auto& target = dense_counts_[dense_counts_.size() == 1 ? 0 : index];
+  if (dense_counts_.size() > 1 && target.size() != kBlockKeys) ExpandBlock(index);
+  auto* out = target.data() + (dense_counts_.size() == 1 ? first : local);
+  const auto& blocks = other.dense_counts_;
+  const auto& source = blocks[blocks.size() == 1 ? 0 : index];
+  if (blocks.size() > 1 && source.size() != kBlockKeys) {
+    auto increment = [&](size_t i) {
+      if (++out[i] == 0) carries.emplace_back(first + i, uint64_t{1} << 16);
+    };
+    VisitDistinct(std::span(other.distinct_bits_).subspan(begin, words), 0, increment);
+    for (size_t key : source)
+      if (key >= local && key < local + n) increment(key - local);
+    return;
+  }
+  const auto* in = source.data() + (blocks.size() == 1 ? first : local);
+  bool carried = false;
+  for (size_t i = 0; i < n; ++i) {
+    out[i] += in[i];
+    carried |= out[i] < in[i];
+  }
+  // Collect sparse high parts separately so the common loop can vectorize.
+  if (carried)
+    for (size_t i = 0; i < n; ++i)
+      if (out[i] < in[i]) carries.emplace_back(first + i, uint64_t{1} << 16);
+}
+
 size_t GroupState::MergeDistinctRange(const GroupState& other, size_t begin, size_t count, DenseCarries& carries) {
   if (!dense_counts_.empty()) {
-    const auto end = (begin + count) * 64;
-    bool carried = false;
-    for (size_t i = begin * 64; i < end; ++i) {
-      const auto addend = other.dense_counts_[i];
-      dense_counts_[i] += addend;
-      carried |= dense_counts_[i] < addend;
+    for (size_t w = begin; w < begin + count;) {
+      const auto words = std::min(begin + count - w, kDenseBlockWords - w % kDenseBlockWords);
+      MergeCountBlock(other, w, words, carries);
+      w += words;
     }
-    // Most ranges fit entirely in the low lanes. Collect the sparse high
-    // parts in a second pass so that the common merge can vectorize.
-    if (carried)
-      for (size_t i = begin * 64; i < end; ++i)
-        if (dense_counts_[i] < other.dense_counts_[i]) carries.emplace_back(i, uint64_t{1} << 16);
+    const auto end = (begin + count) * 64;
     for (auto it = other.count_carries_.lower_bound(begin * 64);
          it != other.count_carries_.end() && it->first < end; ++it)
       carries.emplace_back(it->first, it->second);
@@ -893,19 +995,6 @@ void GroupState::FinishDistinctRange(size_t added, const DenseCarries& carries) 
   for (const auto& [offset, amount] : carries) count_carries_[offset] += amount;
 }
 
-namespace {
-template<class Emit>
-void VisitDistinct(std::span<const uint64_t> words, int64_t base, Emit emit) {
-  for (auto word : words) {
-    while (word) {
-      emit(static_cast<int64_t>(uint64_t(base) + std::countr_zero(word)));
-      word &= word - 1;
-    }
-    base = static_cast<int64_t>(uint64_t(base) + 64);
-  }
-}
-}  // namespace
-
 void GroupState::MoveBitmapTo(GroupState& empty) {
   empty.distinct_bits_.swap(distinct_bits_);
   empty.dense_counts_.swap(dense_counts_);
@@ -919,13 +1008,14 @@ void GroupState::MaterializeDistinct() {
   keys_.reserve(distinct_count_);
   hashes_.reserve(distinct_count_);
   if (!dense_counts_.empty()) accumulators_.reserve(distinct_count_);
+  CountReader reader(*this);
   VisitDistinct(distinct_bits_, distinct_base_, [&](int64_t value) {
     keys_.push_back(value);
     hashes_.push_back(HashNumericGroupKey(value, true));
     if (!dense_counts_.empty())
-      accumulators_.push_back({.count = DenseCount(uint64_t(value) - uint64_t(distinct_base_))});
+      accumulators_.push_back({.count = reader.Get(uint64_t(value) - uint64_t(distinct_base_))});
   });
-  std::pmr::vector<uint16_t>(resource_).swap(dense_counts_);
+  std::pmr::vector<CountBlock>(resource_).swap(dense_counts_);
   count_carries_.clear();
   valid_.resize(distinct_count_, 1);
   std::pmr::vector<uint64_t>(resource_).swap(distinct_bits_);
@@ -941,6 +1031,7 @@ Batch GroupState::EmitDistinct(const std::shared_ptr<QueryBudget>& budget, size_
   MutableBuffer counts;
   if (aggregate_count_) counts = MutableBuffer::Allocate(budget, rows * sizeof(uint64_t));
   size_t offset = 0, index = 0;
+  CountReader reader(*this);
   VisitDistinct(words, static_cast<int64_t>(uint64_t(distinct_base_) + begin * 64), [&](int64_t value) {
     if (width == 8) std::memcpy(values.data() + offset, &value, 8);
     else {
@@ -948,7 +1039,7 @@ Batch GroupState::EmitDistinct(const std::shared_ptr<QueryBudget>& budget, size_
       std::memcpy(values.data() + offset, &narrow, 4);
     }
     if (aggregate_count_) {
-      const auto n = DenseCount(uint64_t(value) - uint64_t(distinct_base_));
+      const auto n = reader.Get(uint64_t(value) - uint64_t(distinct_base_));
       std::memcpy(counts.data() + index++ * sizeof(n), &n, sizeof(n));
     }
     offset += width;
@@ -1793,6 +1884,9 @@ size_t GroupState::SpillExtent() const {
 
 Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, const Schema& frame_schema, size_t& position,
                                  size_t max_rows, size_t byte_target, size_t prefix) const {
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  CountReader reader(*this);
+#endif
   const auto short_bytes = ShortPartialBytes(plan);
   const auto width = frame_schema.fields.front().type.offset_width();
   auto encode = [&](size_t row, std::byte* destination) -> size_t {
@@ -1807,7 +1901,7 @@ Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, con
       if (!(distinct_bits_[row / 64] & (uint64_t{1} << (row % 64)))) return 0;
       decoded[0] = static_cast<int64_t>(uint64_t(distinct_base_) + row);
       keys = std::span(decoded).first(1);
-      if (!dense_counts_.empty()) dense.count = DenseCount(row);
+      if (!dense_counts_.empty()) dense.count = reader.Get(row);
     } else if (compact_sums_) {
       keys = Key(row);
     } else if (!partition_indexed_ && row >= hashes_.size()) {
@@ -2616,7 +2710,7 @@ void GroupState::Reset() {
   std::pmr::vector<DecimalSum>(resource_).swap(decimal_sums_);
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   std::pmr::vector<GroupHash>(resource_).swap(hashes_);
-  std::pmr::vector<uint16_t>(resource_).swap(dense_counts_);
+  std::pmr::vector<CountBlock>(resource_).swap(dense_counts_);
   count_carries_.clear();
   distinct_count_ = 0;
   std::pmr::vector<uint64_t>(resource_).swap(packed_rows_);

@@ -1138,7 +1138,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           // shortcuts below read that plan and would add every row, where only the
           // sets may add: they are for a plan without distinct aggregates.
           if (has_distinct_ ||
-              !group.AccumulateDense(columns, begin, count, selection, budget_->state()->limit / groups_.size() / 3)) {
+              !group.AccumulateDense(columns, begin, count, selection,
+                                     budget_->state()->limit / groups_.size() / 3, groups_.size())) {
             // An out-of-domain key can expand one membership bit into a full
             // hash entry. Keep the bitmap for the disk writer before that jump.
             if (spillable && group.DistinctWords() && MergeWouldExceedShare(group.size())) {
@@ -1858,10 +1859,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     appended = std::ranges::any_of(groups_, [](const auto& g) { return g.state->HasAppended(); });
     const auto& destination = *groups_[largest].state;
     if (!prefix_ && std::ranges::all_of(groups_, [&](const auto& g) { return destination.CoversDistinct(*g.state); })) {
-      // Every context counted into its own array over the same key range.
-      // Adding them is independent per key, so split a wide range between
-      // the contexts instead of leaving one of them to add every array.
-      dense_merge_ = locals_.size() > 1 && groups_.size() > 1 && destination.DistinctWords() > kDenseMergeWords;
+      // Merge disjoint blocks of the shared key domain in parallel.
+      dense_merge_ = locals_.size() > 1 && groups_.size() > 1 &&
+                     destination.DistinctWords() > GroupState::kDenseBlockWords;
       return;
     }
     if (spillable && (prefix_ || std::ranges::any_of(groups_, [](const auto& g) {
@@ -2134,7 +2134,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     const auto words = target.DistinctWords();
     if (merge_offset_ == words) return InvokeResult::Waiting;
     const auto begin = merge_offset_;
-    const auto count = std::min(kDenseMergeWords, words - begin);
+    const auto count = std::min(GroupState::kDenseBlockWords, words - begin);
     merge_offset_ += count;
     ++dense_merging_;
     GroupState::DenseCarries carries(resource_.get());
@@ -3360,8 +3360,6 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::size_t merge_source_ = 0, merge_offset_ = 0, group_output_ = 0;
   std::optional<ParallelGroupMerge> parallel_merge_;
   std::shared_ptr<RadixGroupState> radix_;
-  // Bitmap words that one context adds per claim in a merge of dense counts.
-  static constexpr size_t kDenseMergeWords = 1024;
   // dense_merge_: contexts are adding ranges of dense counts to the merge
   // target. dense_merging_ counts those still adding a claimed range. They sit
   // here, in existing padding, because a sink must still fit an 8 KiB grant.

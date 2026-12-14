@@ -251,18 +251,21 @@ class GroupState {
   void PruneOrderedRange(size_t begin, const SumFilter&);
   bool compact_sums() const { return compact_sums_; }
   int64_t OrderedSum(size_t id) const { return static_cast<int64_t>(accumulators_[id].sum); }
-  bool AccumulateDense(std::span<const Column>, uint64_t begin, uint64_t count, Selection, uint64_t byte_limit);
+  bool AccumulateDense(std::span<const Column>, uint64_t begin, uint64_t count, Selection, uint64_t byte_limit,
+                       size_t contexts);
   void MoveBitmapTo(GroupState& empty);
   void MaterializeDistinct();
   Batch EmitDistinct(const std::shared_ptr<QueryBudget>&, size_t begin, size_t words) const;
   size_t DistinctWords() const { return distinct_bits_.size(); }
+  // A merge claim covers one block of 16-bit key offsets.
+  static constexpr size_t kDenseBlockWords = (size_t{1} << 16) / 64;
   void MergeDistinctWords(const GroupState&, size_t begin, size_t count);
   // Counter overflow found while merging a range: key offset and amount.
   using DenseCarries = std::pmr::vector<std::pair<size_t, uint64_t>>;
-  // Merges `count` bitmap words of `other` from `begin`. It writes only that
-  // range, so threads may merge disjoint ranges at once. Returns how many keys
-  // became present and appends the overflow; pass both to FinishDistinctRange
-  // while no other thread uses this state.
+  // Merge `count` bitmap words of `other` from `begin`. A worker can expand
+  // a whole target block, so parallel claims must own disjoint blocks.
+  // Returns how many keys became present and appends the overflow. Pass
+  // both to FinishDistinctRange while no other thread uses this state.
   size_t MergeDistinctRange(const GroupState& other, size_t begin, size_t count, DenseCarries& carries);
   void FinishDistinctRange(size_t added, const DenseCarries& carries);
   int64_t InternKey(std::string_view text);
@@ -359,11 +362,25 @@ class GroupState {
   // Appended groups that are not in slots_. While any exist, slots_ is not empty.
   uint32_t unindexed_ = 0;
   std::pmr::vector<uint64_t> distinct_bits_;
-  std::pmr::vector<uint16_t> dense_counts_;
+  // A single vector holds direct counters for the whole domain. With many
+  // contexts, split a wide domain into blocks. Each starts as a list of
+  // repeats beyond the first contribution in distinct_bits_. A full-sized
+  // block holds direct counters, including zeros for null-only groups.
+  static constexpr size_t kBlockKeys = kDenseBlockWords * 64;
+  using CountBlock = std::pmr::vector<uint16_t>;
+  std::pmr::vector<CountBlock> dense_counts_;
+  void ExpandBlock(size_t index);
+  void MergeCountBlock(const GroupState&, size_t begin, size_t words, DenseCarries&);
+  struct CountReader {
+    explicit CountReader(const GroupState& group) : group(group), counts(group.resource_) {}
+    uint64_t Get(size_t offset);
+    const GroupState& group;
+    CountBlock counts;
+    size_t cached = SIZE_MAX;
+  };
   // Only keys reaching 65536 contributions need a high part.
   std::pmr::map<size_t, uint64_t> count_carries_;
-  uint64_t DenseCount(size_t offset) const {
-    const uint64_t low = dense_counts_[offset];
+  uint64_t WithCarries(size_t offset, uint64_t low) const {
     if (count_carries_.empty()) return low;
     const auto it = count_carries_.find(offset);
     return it == count_carries_.end() ? low : low + it->second;

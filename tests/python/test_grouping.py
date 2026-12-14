@@ -1005,6 +1005,36 @@ def test_external_float_sum_keeps_single_context_addition_order(spill_path, scan
             assert (rt.stats()["total_spilled_bytes"] > 0) == (directory is not None)
 
 
+@pytest.mark.parametrize("contexts", [1, 32])
+def test_dense_counts_across_ranges_and_widths(contexts):
+    # Keep the null-only group separate from the hot key. The last batch
+    # forces a switch to general grouping after the counts cross 65,535.
+    keys = [0, 1, 2, 3, 65535, 65536, 65537, 131071] + [1] * 255 + [3] * 14
+    batch = pa.record_batch({"k": keys, "v": [None if k == 65536 else 1 for k in keys]})
+    tail = pa.record_batch({"k": [None, -1, 1, 65537], "v": [1, None, 1, 1]})
+    n = qe.col("v").count().alias("n")
+    with make_runtime(cpu_threads=contexts) as rt, qe.Session(rt) as s:
+        for batches in ([batch.slice(0, 0)], [batch] * 257, [batch] * 257 + [tail]):
+            table = pa.Table.from_batches(batches)
+            # A second aggregate forces the general grouping path.
+            general = s.from_arrow(table).group_by("k").agg(n, qe.count_rows().alias("rows"))
+            expected = pa.table(general.collect(max_contexts=1)).select(["k", "n"])
+            query = s.from_arrow(table).group_by("k").agg(n)
+            actual = pa.table(query.collect(max_contexts=contexts))
+            assert rows(actual) == rows(expected)
+            assert rt.stats()["working_live_bytes"] == 0
+            assert rt.stats()["active_reserved_bytes"] == 0
+
+        def cancel_at_eof():
+            yield from [batch] * 257
+            s.cancel()
+
+        reader = pa.RecordBatchReader.from_batches(batch.schema, cancel_at_eof())
+        with pytest.raises(qe.CancelledError):
+            s.from_arrow(reader).group_by("k").agg(n).collect(max_contexts=contexts)
+        assert rt.stats()["working_live_bytes"] == rt.stats()["active_reserved_bytes"] == 0
+
+
 @pytest.mark.parametrize("contexts", [1, 4])
 def test_dense_counter_carry_with_nulls(contexts):
     n = 100_000

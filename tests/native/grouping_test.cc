@@ -853,6 +853,73 @@ void SingleKeyGroupingFitsSmallBudget() {
   CHECK(runtime->stats().working_live_bytes == 0);
 }
 
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+void DenseCountsUnderBudget() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false}}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()});
+  auto input = FixtureBatch(schema, {{0, 1, 2, 3, 65535, 65536, 65537, 120000}}, 3, true);
+  auto keys = Columns(input)[0];
+  keys.validity = {};
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 128 << 10);
+  BudgetResource resource(budget);
+  {
+    GroupState groups(&resource, plan, &resource);
+    CHECK(groups.AccumulateDense({&keys, 1}, 0, input.num_rows(), {}, 1 << 20, 64));
+    const auto batch = groups.EmitDistinct(budget, 0, groups.DistinctWords());
+    CHECK(SortedRows(Table::FromBatches(batch.schema(), {batch})) ==
+          (Rows{{0, 1}, {1, 1}, {2, 1}, {3, 1}, {65535, 1}, {65536, 1}, {65537, 1}, {120000, 1}}));
+    // A repeat must still respect the budget if another operator has
+    // claimed the remaining space since the first batch.
+    std::pmr::vector<std::byte> held(budget->state()->Available(), &resource);
+    bool failed = false;
+    try { groups.AccumulateDense({&keys, 1}, 1, 5, {}, 1 << 20, 64); }
+    catch (const EngineError& e) { CHECK(e.code() == ErrorCode::ResourceLimit); failed = true; }
+    CHECK(failed);
+  }
+  CHECK(ledger->stats().working_live_bytes == 0);
+}
+
+void DenseCountPartials() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false}}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
+  BudgetResource resource(budget);
+  GroupState a(&resource, plan, &resource), b(&resource, plan, &resource);
+  auto batch = FixtureBatch(schema, {{0, 1, 65535, 65536, 65537, 120000, 65535, 65536}});
+  auto keys = Columns(batch)[0];
+  keys.validity = {};
+  CHECK(a.AccumulateDense({&keys, 1}, 0, batch.num_rows(), {}, 1 << 20, 64));
+  CHECK(b.AccumulateDense({&keys, 1}, 0, batch.num_rows(), {}, 1 << 20, 64));
+  // One block switches to counters during input. Its neighbor still has
+  // repeats when the writer and the range merge read it.
+  auto hot = FixtureBatch(schema, {std::vector<Cell>(256, 1)});
+  auto key = Columns(hot)[0];
+  key.validity = {};
+  for (size_t i = 0; i < 256; ++i)
+    CHECK(a.AccumulateDense({&key, 1}, 0, hot.num_rows(), {}, 1 << 20, 64));
+
+  const auto& frame = GroupState::SpillSchema(plan);
+  GroupState replay(&resource, plan, &resource);
+  size_t position = 0;
+  while (position < a.SpillExtent())
+    replay.MergePartials(a.EncodePartials(budget, frame, position, 32768, 4096));
+  auto rows = ReduceGroups(budget, &resource, plan, replay, 0, replay.size());
+  CHECK(SortedRows(Table::FromBatches(rows.schema(), {rows})) ==
+        (Rows{{0, 1}, {1, 65537}, {65535, 2}, {65536, 2}, {65537, 1}, {120000, 1}}));
+
+  // Split through the middle of each block. No repeat belongs to two claims.
+  b.MergeDistinctWords(a, 0, 512);
+  b.MergeDistinctWords(a, 512, 1024);
+  b.MergeDistinctWords(a, 1536, 512);
+  auto result = b.EmitDistinct(budget, 0, b.DistinctWords());
+  CHECK(SortedRows(Table::FromBatches(result.schema(), {result})) ==
+        (Rows{{0, 2}, {1, 65538}, {65535, 4}, {65536, 4}, {65537, 2}, {120000, 2}}));
+}
+#endif
+
 void DenseDistinctAcrossWideBatches() {
   using namespace quixote::detail;
   const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
@@ -3367,6 +3434,8 @@ int main(int argc, char** argv) {
     GroupJoinedLabelsAndDecimalPartials();
     FilteredMinibatchTail(); SingleKeyGroupingFitsSmallBudget();
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    DenseCountsUnderBudget();
+    DenseCountPartials();
     DenseDistinctAcrossWideBatches();
     LargeIntegerGroupsWithNulls();
 #endif
