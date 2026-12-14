@@ -2,6 +2,7 @@
 // ScanVortex through the real pipeline: ordered output across granules and
 // files, column selection, filters, repeatability, cancellation and budgets.
 #include "quixote/vortex.h"
+#include "vortex/deferred_payload.h"
 #include "vortex/narrow_decimal.h"
 #include "vortex/scan_plan.h"
 #include "vortex/file_sink.h"
@@ -268,6 +269,19 @@ void DecimalSlices() {
       }
       const uint32_t present[]{0, 2, 9};
       CHECK(!vx::NarrowDecimal(budget, amount, input, std::size(present), present).validity.size());
+      // A gap between two complete vectors, then a tail. Move the gap
+      // through each lane so a gather must not read the skipped value.
+      for (size_t skip = 0; skip < values.size(); ++skip) {
+        std::vector<uint32_t> rows(std::begin(identity), std::end(identity));
+        rows.erase(rows.begin() + skip);
+        const auto result = vx::NarrowDecimal(budget, amount, input, rows.size(), rows);
+        for (size_t i = 0; i < rows.size(); ++i) {
+          int64_t value;
+          std::memcpy(&value, result.values.data() + i * 8, 8);
+          CHECK(IsValid(result, i) == expected[rows[i]].has_value());
+          CHECK(value == expected[rows[i]].value_or(0));
+        }
+      }
       const uint32_t selected[]{0, 1, 4, 6, 8, 10};
       const auto sparse = vx::NarrowDecimal(budget, amount, input, std::size(selected), selected);
       for (size_t i = 0; i < std::size(selected); ++i) {
@@ -278,6 +292,37 @@ void DecimalSlices() {
       }
     }
   }
+}
+
+void DenseSelection(Session& s, const TempDir& dir) {
+  const auto path = dir.File("dense.vortex");
+  const auto id = Col("id");
+  Write(Ids(s, 16).Select({id, NullEveryTenth(id.Cast(Type::Utf8), Type::Utf8).Alias("text"),
+                           id.Cast(Type::Decimal128(15, 2)).Alias("amount")}), path);
+  auto plan = vx::MakeVortexScan({path}, std::nullopt, 16, vx::Pushdown::Never);
+  auto query = detail::RuntimeAccess::Start(s, [&](detail::QueryState& state, size_t index) {
+    auto budget = state.budget();
+    auto scan = plan->Open(budget, {.filtering = true, .filters = {0}, .outputs = {1, 2, 0}}, 1, {});
+    detail::ScanWork work;
+    const uint32_t selected[]{0, 1, 2, 4, 5, 6, 7};
+    for (uint64_t begin : {0, 8}) {
+      const auto next = scan->Next(state, index, 8, work);
+      CHECK(next.status == detail::ScanStatus::Ready && next.rows == 8 && next.ordinal == begin);
+      const auto output = scan->Hydrate(index, 8, selected);
+      CHECK(!output.compacted && output.columns.size() == 3);
+      CHECK(!detail::StringAt(output.columns[0], begin ? 2 : 0));
+      CHECK(detail::StringAt(output.columns[0], 7) == (begin ? "15" : "7"));
+      const auto& amount = output.columns[1];
+      CHECK(amount.value_width == 8 && amount.values.ChargedTo(*budget));
+      int64_t last;
+      std::memcpy(&last, amount.values.data() + 7 * 8, 8);
+      CHECK(last == (begin ? 1500 : 700));
+      CHECK(output.columns[2].values.data() == next.columns[0].values.data());
+    }
+    CHECK(scan->Next(state, index, 8, work).status == detail::ScanStatus::Finished);
+    return detail::InvokeResult::Finished;
+  }, 64 << 10);
+  query->Wait();
 }
 
 void FilterAndProject(const Session& s, const TempDir& dir) {
@@ -541,6 +586,26 @@ void ProfileAdaptivePushdown(const Session& s, const TempDir& dir) {
   CHECK(pushed == 4 && plain == 4);
 }
 
+void DenseDecimalGroups(const Session& s, const TempDir& dir) {
+  // More than four scan ranges, so the last range exercises the decision
+  // after a broad sample. The same group spans both files.
+  const auto a = dir.File("group-a.vortex"), b = dir.File("group-b.vortex");
+  for (int64_t start : {0, 12}) {
+    Write(Ids(s, 12, start).Select({Col("id"), LitUtf8("A").Alias("flag"),
+                                    Col("id").Cast(Type::Decimal128(15, 2)).Alias("amount")}), start ? b : a);
+  }
+  const auto result = Scan(s, {a, b, a, b, a, b}, 1).Filter(Col("id").NotEqual(Lit(int64_t{3})))
+      .GroupBy({Col("flag")}, {Col("amount").Sum().Alias("total")})
+      .Collect({.max_contexts = 1, .profile = true});
+  CHECK(Values(result, 1) == (std::vector<Cell>{81900}));
+  const auto profile = result.profile();
+  CHECK(profile.has_value());
+  uint64_t pushed = 0;
+  for (const auto& span : profile->spans)
+    if (span.name == "VortexScan.PushedRead") pushed += span.rows;
+  CHECK(pushed == 69);
+}
+
 void RuntimeJoinFilters(const Session& s, const TempDir& dir) {
   const auto path = dir.File("join.vortex");
   const auto id = Col("id");
@@ -564,8 +629,8 @@ void RuntimeJoinFilters(const Session& s, const TempDir& dir) {
     CHECK(probe != partial_profile->operators.end());
     CHECK(probe->runtime_filter_rows_in == 65 && probe->runtime_filter_rows_pruned == 62);
     for (auto push : {vx::Pushdown::Always, vx::Pushdown::Never, vx::Pushdown::Adaptive}) {
-      // With one context, adaptive pushdown stops after four groups of 32.
-      // The last group must still reject id 129 on the Quixote path.
+      // Adaptive scans test the key first. The Quixote predicate still
+      // has to reject id 129 after the position fetch.
       const auto result = Scan(s, {path}, push == vx::Pushdown::Adaptive ? 8 : 145, std::nullopt, push)
                               .Filter(id.Less(Lit(int64_t{129})))
                               .Select({Col("text"), Col("k")})
@@ -579,11 +644,115 @@ void RuntimeJoinFilters(const Session& s, const TempDir& dir) {
       CHECK(scan != profile->operators.end());
       if (push == vx::Pushdown::Always) {
         CHECK(scan->runtime_filter_rows_in == 129 && scan->runtime_filter_rows_pruned == 125);
-      } else if (push == vx::Pushdown::Never || options.max_contexts == 1) {
+      } else {
         CHECK(scan->runtime_filter_rows_in == 145 && scan->runtime_filter_rows_pruned == 140);
       }
     }
   });
+}
+
+void DeferredJoin(const Session& s, const TempDir& dir) {
+  const auto a = dir.File("no-match.vortex"), b = dir.File("probe.vortex"), blank = dir.File("blank.vortex");
+  const auto id = Col("id");
+  auto write = [&](const std::string& path, int64_t first, int64_t rows) {
+    Write(Ids(s, rows, first).Select({id.Cast(Type::Utf8).Alias("text"),
+        NullEveryTenth(id, Type::Int64).Alias("k"), id}), path);
+  };
+  write(a, 0, 5);
+  write(blank, 0, 0);
+  write(b, 5, 19);
+  const Schema schema{{{"b", Type::Int64, false, {}}}, {}};
+  const auto build = s.FromTable(Table::FromBatches(schema, {
+      FixtureBatch(schema, {{0, 5, 10, 16, 100}})}));
+  ForContexts([&](ExecutionOptions options) {
+    options.profile = true;
+    const auto result = Scan(s, {a, blank, b, b}, 4)
+        .Filter(Col("text").Like("5%"))
+        .Join(build, {"k"}, {"b"}, JoinType::LeftSemi)
+        .Select({Col("text"), Col("k")}).Collect(options);
+    CHECK(Strings(result, 0) == (std::vector<std::optional<std::string>>{"5", "5"}));
+    CHECK(Int64s(result, 1) == (std::vector<Cell>{5, 5}));
+    const auto profile = result.profile();
+    CHECK(profile.has_value());
+    const auto scan = std::ranges::find(profile->operators, "VortexScan", &OperatorProfile::name);
+    CHECK(scan != profile->operators.end() && scan->rows_in == 43);
+    CHECK(scan->runtime_filter_rows_in == 43 && scan->runtime_filter_rows_pruned == 39);
+    uint64_t payload = 0;
+    for (const auto& span : profile->spans)
+      if (span.name == "VortexScan.DeferredPayload") payload += span.rows;
+    CHECK(payload == 4);
+    const auto empty = Scan(s, {a}, 2).Join(build, {"k"}, {"b"}, JoinType::LeftSemi).Collect(options);
+    CHECK(empty.num_rows() == 0);
+    const auto no_match = empty.profile();
+    CHECK(no_match && std::ranges::any_of(no_match->operators, [](const auto& op) {
+      return op.name == "VortexScan" && op.runtime_filter_rows_in == 5 && op.runtime_filter_rows_pruned == 5;
+    }));
+    CHECK(std::ranges::none_of(no_match->spans, [](const auto& span) {
+      return span.name == "VortexScan.DeferredPayload";
+    }));
+  });
+
+  // A sparse build bitmap can match every probe key. Subsequent ranges
+  // should use one read, even when a later range is sparse again.
+  const auto dense = dir.File("dense.vortex");
+  Write(Ids(s, 12).Select({id.Cast(Type::Utf8).Alias("text"), Lit(int64_t{5}).Alias("k"), id}), dense);
+  const auto mixed = Scan(s, {dense, dense, dense, b}, 2)
+      .Join(build, {"k"}, {"b"}, JoinType::LeftSemi).Select({id}).Collect({.max_contexts = 1, .profile = true});
+  CHECK(mixed.num_rows() == 38 && Int64s(mixed, 0).back() == 16);
+  const auto profile = mixed.profile();
+  CHECK(profile.has_value());
+  uint64_t payload = 0;
+  for (const auto& span : profile->spans)
+    if (span.name == "VortexScan.DeferredPayload") payload += span.rows;
+  CHECK(payload > 0 && payload < 36);
+
+  auto runtime = MakeTestRuntime({1, 1, 16 << 20});
+  Session reader(runtime, 8 << 20);
+  auto keys = reader.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{5, 16}})}));
+  auto stream = Scan(reader, {b, b, b, b}, 2).Join(keys, {"k"}, {"b"}, JoinType::LeftSemi)
+      .Select({Col("text")}).Stream({.max_contexts = 1});
+  auto first = stream.Next();
+  CHECK(first.has_value());
+  reader.Cancel();
+  stream.Close();
+  CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
+  CHECK(Strings(Table::FromBatches(first->schema(), {*first}), 0).front() == "5");
+  first.reset();
+  CHECK(runtime->stats().held_bytes == 0);
+}
+
+void DeferredBatchBoundaries() {
+  // The two readers can return different Arrow batch sizes, even when
+  // they cover exactly the same rows. Intersect runs of 2+3 with 1+3+1.
+  auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), 64 << 10);
+  detail::BudgetResource resource(budget);
+  const Field key{"k", Type::Int64, false, {}}, value{"v", Type::Int64, true, {}};
+  const Schema output{{value, key}, {}};
+  vx::DeferredPayload plan;
+  plan.early = {1};
+  plan.Split(std::vector<std::string>{"v", "k"});
+  vx::DeferredRows runs(&resource);
+  for (auto keys : {std::vector<Cell>{1, 1}, std::vector<Cell>{3, 4, 5}}) {
+    const auto batch = FixtureBatch({{key}, {}}, {keys}, 2);
+    runs.columns.push_back(detail::Columns(batch)[0]);
+    runs.ends.push_back(runs.size() + batch.num_rows());
+  }
+  std::vector<Batch> batches;
+  uint64_t delivered = 0;
+  std::vector<detail::Column> slice(2);
+  for (auto values : {std::vector<Cell>{10}, std::vector<Cell>{11, std::nullopt, 40}, std::vector<Cell>{50}}) {
+    const auto payload = FixtureBatch({{value}, {}}, {values}, 1);
+    for (uint64_t start = 0; start < payload.num_rows();) {
+      const auto n = runs.Slice(plan, delivered, detail::Columns(payload), start, payload.num_rows() - start, slice);
+      CHECK(n > 0);
+      batches.push_back(detail::MakeBatch(budget, output, n, slice));
+      delivered += n;
+      start += n;
+    }
+  }
+  const auto result = Table::FromBatches(output, std::move(batches));
+  CHECK(Int64s(result, 0) == (std::vector<Cell>{10, 11, std::nullopt, 40, 50}));
+  CHECK(Int64s(result, 1) == (std::vector<Cell>{1, 1, 3, 4, 5}));
 }
 
 void Repeatable(const Session& s, const TempDir& dir) {
@@ -629,6 +798,11 @@ void SmallBudgetFailsCleanly(const TempDir& dir) {
   Write(Ids(writer, 100000).Select({Col("id"), Col("id").Cast(Type::Utf8).Alias("text")}), path);
   Session tight(runtime, 64 << 10);
   ExpectThrows([&] { (void)Scan(tight, {path}, 100000).Collect(); }, ErrorCode::ResourceLimit);
+  ExpectThrows([&] {
+    (void)Scan(tight, {path}, 100000, std::nullopt, vx::Pushdown::Never)
+        .Filter(Col("id").NotEqual(Lit(int64_t{3}))).Collect();
+  }, ErrorCode::ResourceLimit);
+  CHECK(runtime->stats().working_live_bytes == 0);
   // A filter Quixote evaluates reads Vortex's buffers without copying them;
   // they count against the budget while held, even when no row passes. Eight
   // columns of 65,536 rows hold 4 MiB; the filter needs far less than 1 MiB.
@@ -642,6 +816,17 @@ void SmallBudgetFailsCleanly(const TempDir& dir) {
         .Filter(Col("id").Less(Lit(int64_t{-1})))
         .Collect();
   }, ErrorCode::ResourceLimit);
+  // With a runtime bitmap the key and selected payload fit separately.
+  // The same wide batch cannot fit if the scan reads it before probing.
+  Session sparse(runtime, 2 << 20);
+  auto join = [&](Session& session) {
+    const Schema keys{{{"k", Type::Int64, false, {}}}, {}};
+    auto build = session.FromTable(Table::FromBatches(keys, {FixtureBatch(keys, {{1, 65535}})}));
+    return Scan(session, {wide}, 65536).Join(build, {"id"}, {"k"}, JoinType::LeftSemi);
+  };
+  ExpectThrows([&] { (void)join(tight).Collect({.max_contexts = 1}); }, ErrorCode::ResourceLimit);
+  CHECK(runtime->stats().working_live_bytes == 0);
+  CHECK(Int64s(join(sparse).Collect({.max_contexts = 1}), 7) == (std::vector<Cell>{1, 65535}));
   CHECK(runtime->stats().working_live_bytes == 0);
 }
 
@@ -842,13 +1027,17 @@ int main() {
   PathsAreLiteral(session, dir);
   CountRowsWithoutColumns(session, dir);
   DecimalSlices();
+  DenseSelection(session, dir);
   FilterAndProject(session, dir);
   PushdownMatchesQuixote(session, dir);
   StringFilters(session, dir);
   PartialPushdown(session, dir);
   AdaptivePushdownMixesGranules(session, dir);
   ProfileAdaptivePushdown(session, dir);
+  DenseDecimalGroups(session, dir);
   RuntimeJoinFilters(session, dir);
+  DeferredJoin(session, dir);
+  DeferredBatchBoundaries();
   Repeatable(session, dir);
   CancelDuringPull(dir);
   SmallBudgetFailsCleanly(dir);

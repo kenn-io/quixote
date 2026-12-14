@@ -31,7 +31,8 @@ inline float HalfToFloat(uint16_t half) {
 template <class T>
 T Load(const void* base, int64_t index) {
   T value;
-  std::memcpy(&value, static_cast<const uint8_t*>(base) + static_cast<size_t>(index) * sizeof(T), sizeof(T));
+  const size_t byte_offset = static_cast<size_t>(index) * sizeof(T);
+  std::memcpy(&value, static_cast<const char*>(base) + byte_offset, sizeof(T));
   return value;
 }
 

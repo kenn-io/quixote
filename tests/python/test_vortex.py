@@ -97,6 +97,36 @@ def test_string_view_predicates(session, tmp_path):
 
 
 @requires_vortex
+def test_dense_filtered_batches_outlive_scan(tmp_path):
+    files = [tmp_path / "a.vortex", tmp_path / "b.vortex"]
+    with make_runtime(cpu_threads=2, io_threads=1, memory_limit="16 MiB") as runtime:
+        with qe.Session(runtime, query_memory_limit="1 MiB") as session:
+            for start, path in zip((0, 8), files):
+                session.from_arrow(pa.table({
+                    "id": range(start, start + 8),
+                    "flag": ["F", "A", None, "X", "N", "", "A", "R"],
+                    "price": pa.array([Decimal(i) if i else None for i in range(start, start + 8)],
+                                      pa.decimal128(15, 2)),
+                })).sink_vortex(path)
+            session.register("items", files)
+            # The first file has a gap. Every row passes in the second.
+            query = session.sql("SELECT flag, price, id FROM items WHERE id % 16 <> 3")
+            with query.stream(max_contexts=1) as stream:
+                batches = [pa.record_batch(batch) for batch in stream]
+            assert [batch.num_rows for batch in batches] == [7, 8]
+            assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+            assert runtime.stats()["held_bytes"] > 0
+    ids = [0, 1, 2, *range(4, 16)]
+    assert pa.Table.from_batches(batches).to_pydict() == {
+        "id": ids,
+        "flag": ["F", "A", None, "N", "", "A", "R", "F", "A", None, "X", "N", "", "A", "R"],
+        "price": [None] + [Decimal(i) for i in ids[1:]],
+    }
+    del batches
+    assert runtime.stats()["held_bytes"] == 0
+
+
+@requires_vortex
 def test_partial_pushdown_preserves_nulls_and_counts(session, tmp_path):
     first, second = tmp_path / "first.vortex", tmp_path / "second.vortex"
     session.from_arrow(pa.table({"id": [0, 1, 2], "phrase": ["", "x", None],
@@ -185,6 +215,23 @@ def test_composite_join_checks_pairs_and_preserves_anti_rows(session, tmp_path):
         scan, = [op for op in result.profile.operators if op["name"] == "VortexScan"]
         # (1, 102) passes both independent filters but fails the pair lookup.
         assert scan["runtime_filter_rows_pruned"] == (3 if how == "semi" else 0)
+
+
+@requires_vortex
+def test_deferred_composite_join_aligns_payload_across_files(session, tmp_path):
+    paths = [tmp_path / f"probe-{n}.vortex" for n in range(3)]
+    for path, keys, values in zip(paths, [[None, 9, 8], [1, 9, 7], [1, 101, 101]],
+                                  [["a", "b", "c"], ["d", "e", "f"], ["g", None, "i"]]):
+        session.from_arrow(pa.table({"payload": values, "b": pa.array([2, 2, 102], pa.int32()),
+                                     "a": keys})).sink_vortex(path)
+    build = pa.table({"a": [1, 1, 101], "b": pa.array([2, 2, 102], pa.int32()), "v": [1, 2, 3]})
+    result = (session.scan_vortex(paths).join(session.from_arrow(build), on=["a", "b"])
+              .select(qe.col("a"), qe.col("payload"), qe.col("v")).collect(profile=True))
+    assert pa.table(result).to_pydict() == {"a": [1, 1, 1, 1, 101], "payload": ["d", "d", "g", "g", "i"],
+                                           "v": [1, 2, 1, 2, 3]}
+    scan, = [op for op in result.profile.operators if op["name"] == "VortexScan"]
+    assert (scan["runtime_filter_rows_in"], scan["runtime_filter_rows_pruned"]) == (9, 5)
+    assert sum(span["rows"] for span in result.profile.spans if span["name"] == "VortexScan.DeferredPayload") == 4
 
 
 @requires_vortex

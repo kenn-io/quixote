@@ -1831,14 +1831,54 @@ Still open at 64 cores:
   by −6% and +13%. With 19 timed runs per process, Parquet Q12 was 1%
   slower in both series. These shared-host runs cannot resolve small
   regressions. SF 100, full ClickBench and Apple Silicon remain unmeasured.
+- **Dense filtered Vortex scans.** Q1 kept 5,916,591 of 6,001,215 rows
+  from SF 1 Parquet converted by `benchmarks/prepare_vortex.py` with
+  `vortex-data` 0.93.0. The adaptive scan at `87ca91f8` pushed the date
+  filter for the first 4,980,736 rows. Keeping it in Vortex throughout
+  let grouping read normalized flags directly and narrow all four decimals
+  in contiguous slices. Seven instrumented runs averaged 298 → 251 ms of
+  scan worker CPU, including 153 → 139 ms in Arrow `get_next`, 52 → 47 ms
+  normalizing views, 48 → 47 ms narrowing decimals and 24 → 0 ms gathering
+  flags. Parquet scan CPU averaged 127 → 130 ms.
+- On shared Linux x86-64 with 16 CPU and four I/O threads, two series of
+  seven randomized pairs measured SQL through Arrow export, one warmup
+  and five timed runs per process. Median Q1 wall time fell from 39.4
+  to 35.1 ms. The paired wall changes were +4% and −21%, while process
+  CPU fell 18% and 22%. With the same file registered eight times and
+  three timed runs, 43 million rows reached the old plain scan. Q1 fell
+  from 271 to 184 ms (−33% and −27% paired). This repeats cached data.
+  ClickBench Q27 on the first eight million rows fell from 63.1 to
+  49.6 ms. In a Parquet-only repeat with 19 timed runs, process CPU
+  medians changed by at most 1.1% on TPC-H Q1, Q6 and Q13 and ClickBench
+  Q2, Q6 and Q27. Shared-host timing cannot rule out small regressions.
+  All 44 SF 1 SQL and Python results matched Parquet. SF 100, full
+  ClickBench and Apple Silicon remain unmeasured for this change.
+- **Deferred Vortex columns.** A scan can now request the remaining columns
+  by file position after testing join keys or the first of two string searches.
+  With Vortex 0.93.0 at SF 1, Q17 requested payload for 6,088 of 6,001,215
+  rows and Q12 for 48,896 of 1,500,000 orders. Q12 already pushed the full
+  `lineitem` predicate and exported 30,988 rows. On eight million ClickBench
+  rows, Q22 read 1,323,519 titles and requested URLs for 1,052 rows.
+  The counts measure rows returned by Vortex. Compressed blocks can contain
+  additional rows.
+- On shared Linux x86-64 with 16 CPU and four I/O threads, median wall
+  time against `87ca91f8` fell from 11.1 to 8.1 ms on Q17, 17.2 to 15.7 ms
+  on Q12 and 120.6 to 64.8 ms on Q22. Q4 changed little (11.9 to 11.7 ms)
+  and took longer at 32 threads (11.7 to 12.8 ms). At eight threads Q21,
+  which kept the original scan, rose from 74.9 to 81.2 ms.
+  Each median covers two series of seven pairs, one warmup and three timed
+  runs per process, through Arrow export. With 19 timed runs per process
+  the Q21 loss did not repeat (72.3 to 70.9 ms). SF 1 results matched
+  Parquet on all 22 SQL queries and all 22 Python plans. SF 100, full
+  ClickBench and Apple Silicon still need measurement.
 - **Runtime join filters.** Quixote checks keys in decoded Vortex buffers
-  before copying payload columns. At SF 1, join filters removed rows in 17
-  of 22 SQL queries on Vortex and 18 on Parquet. Q17's first join received
+  before copying payload columns. In the earlier SF 1 study, filters removed rows
+  in 17 of 22 SQL queries on Vortex and 18 on Parquet. Q17's first join received
   6,088 of 6,001,215 `lineitem` rows. In Q19, Vortex returned 128,371 rows
   after predicate pushdown. Quixote sent 323 to the join, which produced
-  121 rows. Both probe counts now match Parquet. The scan still pays for
-  Vortex decoding. Checking bounds alone rejected no rows in Q14 and cost
-  11% more wall time in three pilot pairs, so the scan skips those checks.
+  121 rows. Both probe counts matched Parquet. Checking bounds alone
+  rejected no rows in Q14 and cost 11% more wall time in three pilot pairs,
+  so the scan skips those checks.
 - On shared Linux x86-64, two series of seven randomized pairs against
   `1a6d953b` measured SF 1 SQL through Arrow export, with eight CPU and four
   I/O threads, one warmup and four timed runs per process. All answers matched

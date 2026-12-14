@@ -90,6 +90,19 @@ FileSource FileSource::Open(const SessionHandle& session, const std::string& pat
   return FileSource(std::move(source), path, std::move(columns), rows.estimate);
 }
 
+PartitionHandle FileSource::Scan(const vx_scan_options& options) const {
+  ErrorSlot error;
+  ScanHandle scan(vx_data_source_scan(get(), &options, nullptr, error.out()));
+  error.Check("scan Vortex file " + Quoted(path_), ErrorCode::IO);
+  PartitionHandle partition(vx_scan_next_partition(scan.get(), error.out()));
+  error.Check("scan Vortex file " + Quoted(path_), ErrorCode::IO);
+  if (!partition) return {};
+  PartitionHandle extra(vx_scan_next_partition(scan.get(), error.out()));
+  error.Check("scan Vortex file " + Quoted(path_), ErrorCode::IO);
+  if (extra) throw EngineError(ErrorCode::Internal, "Vortex returned several partitions for " + Quoted(path_));
+  return partition;
+}
+
 RangeReader::RangeReader(const SessionHandle& session, const FileSource& source,
                          std::span<const std::string> columns, uint64_t begin, uint64_t end,
                          std::optional<std::span<const uint64_t>> rows, const vx_expression* filter)
@@ -115,25 +128,16 @@ RangeReader::RangeReader(const SessionHandle& session, const FileSource& source,
   options.projection = projection.get();
   options.filter = filter;
   options.ordered = true;
-  if (rows) {
-    // Absolute file-local positions over the whole file so selection does not
-    // depend on how Vortex offsets indices within a row range.
-    options.selection = {rows->data(), rows->size(), VX_SELECTION_INCLUDE_RANGE};
-  } else {
-    options.row_range_begin = begin;
-    options.row_range_end = end;
-  }
-  ErrorSlot error;
+  // Vortex 0.93 uses file-local indices even inside a bounded range.
+  // Restrict split planning to the range that produced those positions.
+  options.row_range_begin = begin;
+  options.row_range_end = end;
+  if (rows) options.selection = {rows->data(), rows->size(), VX_SELECTION_INCLUDE_RANGE};
   // Row range [0, 0) means "no limit" to Vortex; an empty range reads nothing.
   if (begin == end) return;
-  ScanHandle scan(vx_data_source_scan(source.get(), &options, nullptr, error.out()));
-  error.Check("scan Vortex file " + Quoted(path_), ErrorCode::IO);
-  PartitionHandle partition(vx_scan_next_partition(scan.get(), error.out()));
-  error.Check("scan Vortex file " + Quoted(path_), ErrorCode::IO);
+  auto partition = source.Scan(options);
   if (!partition) return;
-  PartitionHandle extra(vx_scan_next_partition(scan.get(), error.out()));
-  error.Check("scan Vortex file " + Quoted(path_), ErrorCode::IO);
-  if (extra) throw EngineError(ErrorCode::Internal, "Vortex returned several partitions for " + Quoted(path_));
+  ErrorSlot error;
   // Consumes the partition, including on failure.
   if (vx_partition_scan_arrow(session.get(), partition.release(), &stream_, error.out()) != 0)
     error.Check("read Vortex file " + Quoted(path_), ErrorCode::IO);
