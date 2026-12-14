@@ -132,11 +132,22 @@ def _runtime_prefix(explicit: Path | None = None) -> Path | None:
     raw = os.environ.get("BENCHDB_RUNTIME_DIR", "").strip()
     if raw:
         return Path(raw).resolve()
-    exe_prefix = Path(sys.executable).resolve().parents[1]
-    if (exe_prefix / "share" / "duckdb" / "extensions").is_dir() or (
-        exe_prefix / "bin" / "cmake"
-    ).is_file():
-        return exe_prefix
+    candidates: list[Path] = []
+    for candidate in (
+        Path(sys.prefix),
+        Path(sys.executable).parent.parent,
+        Path(sys.executable).resolve().parents[1],
+    ):
+        resolved = candidate.resolve()
+        if resolved not in candidates:
+            candidates.append(resolved)
+    for prefix in candidates:
+        if (
+            (prefix / "share" / "duckdb" / "extensions").is_dir()
+            or (prefix / "bin" / "cmake").is_file()
+            or (prefix / "bin" / "ninja").is_file()
+        ):
+            return prefix
     return None
 
 
@@ -149,9 +160,13 @@ def _duckdb_extension_dir(scratch: Path, runtime_dir: Path | None = None) -> Pat
     return scratch / "extensions"
 
 
-def _duckdb_config(scratch: Path, memory_limit: str | None) -> dict[str, str]:
+def _duckdb_config(
+    scratch: Path,
+    memory_limit: str | None,
+    runtime_dir: Path | None = None,
+) -> dict[str, str]:
     config = {
-        "extension_directory": str(_duckdb_extension_dir(scratch)),
+        "extension_directory": str(_duckdb_extension_dir(scratch, runtime_dir)),
         "temp_directory": str(scratch / "spill"),
         "autoload_known_extensions": "false",
         "autoinstall_known_extensions": "false",
@@ -177,6 +192,7 @@ def _generate_scale(
     scale_text: str,
     *,
     memory_limit: str | None,
+    runtime_dir: Path | None = None,
 ) -> dict:
     import duckdb
 
@@ -197,7 +213,7 @@ def _generate_scale(
         scratch = Path(scratch_str)
         # Keep DuckDB strictly single-threaded across dbgen, Parquet table writes,
         # and golden reference queries so every generated file is byte-deterministic.
-        config = _duckdb_config(scratch, memory_limit)
+        config = _duckdb_config(scratch, memory_limit, runtime_dir)
         with duckdb.connect(":memory:", config=config) as con:
             _load_tpch_extension(con)
             con.execute("CALL dbgen(sf=?)", [float(scale)])
@@ -268,6 +284,7 @@ def cmd_corpus(args: argparse.Namespace) -> None:
     specs = _parse_scale_specs(args.scales)
     memory_limit = args.memory_limit.strip() or None
 
+    runtime_dir = getattr(args, "runtime_dir", None)
     generated_by_scale: dict[str, Path] = {}
     for slot, scale_text in specs:
         slot_dir = output_root / slot
@@ -278,6 +295,7 @@ def cmd_corpus(args: argparse.Namespace) -> None:
             slot_dir,
             scale_text,
             memory_limit=memory_limit,
+            runtime_dir=runtime_dir,
         )
         generated_by_scale[scale_text] = slot_dir
 
@@ -752,6 +770,7 @@ def main(argv: list[str] | None = None) -> None:
 
     corpus_parser = subparsers.add_parser("corpus", help="Phase A: generate TPC-H corpus")
     corpus_parser.add_argument("--output", type=Path, default=None)
+    corpus_parser.add_argument("--runtime-dir", type=Path, default=None)
     corpus_parser.add_argument("--scales", default=DEFAULT_CORPUS_SCALES)
     corpus_parser.add_argument("--memory-limit", default="")
     corpus_parser.set_defaults(func=cmd_corpus)

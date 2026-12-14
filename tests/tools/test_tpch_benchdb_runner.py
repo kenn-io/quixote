@@ -204,3 +204,63 @@ def test_execute_query_disables_spilling_and_rejects_transient_spill(tmp_path: P
             query_memory_limit="1 GiB",
         )
     assert runtime_kwargs == [{"cpu_threads": 1, "io_threads": 1, "memory_limit": "2 GiB"}]
+
+
+def test_runtime_prefix_discovers_symlinked_venv_and_honors_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_prefix = tmp_path / "base-python"
+    (base_prefix / "bin").mkdir(parents=True)
+    base_python = base_prefix / "bin" / "python3"
+    base_python.write_text("#!/bin/sh\n", encoding="utf-8")
+    base_python.chmod(0o755)
+
+    venv_prefix = tmp_path / "runtime-venv"
+    (venv_prefix / "bin").mkdir(parents=True)
+    venv_python = venv_prefix / "bin" / "python3"
+    venv_python.symlink_to(base_python)
+    for tool in ("cmake", "ninja"):
+        tool_path = venv_prefix / "bin" / tool
+        tool_path.write_text("#!/bin/sh\n", encoding="utf-8")
+        tool_path.chmod(0o755)
+    venv_ext = venv_prefix / "share" / "duckdb" / "extensions"
+    venv_ext.mkdir(parents=True)
+
+    env_override = tmp_path / "env-override"
+    (env_override / "bin").mkdir(parents=True)
+    (env_override / "bin" / "cmake").write_text("#!/bin/sh\n", encoding="utf-8")
+    (env_override / "bin" / "cmake").chmod(0o755)
+    env_ext = env_override / "share" / "duckdb" / "extensions"
+    env_ext.mkdir(parents=True)
+
+    explicit_override = tmp_path / "explicit-override"
+    (explicit_override / "bin").mkdir(parents=True)
+    (explicit_override / "bin" / "cmake").write_text("#!/bin/sh\n", encoding="utf-8")
+    (explicit_override / "bin" / "cmake").chmod(0o755)
+    explicit_ext = explicit_override / "share" / "duckdb" / "extensions"
+    explicit_ext.mkdir(parents=True)
+
+    scratch = tmp_path / "scratch"
+    monkeypatch.delenv("BENCHDB_RUNTIME_DIR", raising=False)
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr(sys, "prefix", str(venv_prefix))
+    monkeypatch.setattr(sys, "executable", str(venv_python))
+
+    # Auto-discovery picks the active symlinked virtualenv prefix, not the base interpreter.
+    assert benchdb_runner._runtime_prefix() == venv_prefix.resolve()
+    assert benchdb_runner._resolve_tool("cmake") == str((venv_prefix / "bin" / "cmake").resolve())
+    assert benchdb_runner._resolve_tool("ninja") == str((venv_prefix / "bin" / "ninja").resolve())
+    assert benchdb_runner._duckdb_extension_dir(scratch) == venv_ext.resolve()
+
+    # BENCHDB_RUNTIME_DIR overrides auto-discovery.
+    monkeypatch.setenv("BENCHDB_RUNTIME_DIR", str(env_override))
+    assert benchdb_runner._runtime_prefix() == env_override.resolve()
+    assert benchdb_runner._resolve_tool("cmake") == str((env_override / "bin" / "cmake").resolve())
+    assert benchdb_runner._duckdb_extension_dir(scratch) == env_ext.resolve()
+
+    # Explicit --runtime-dir overrides both BENCHDB_RUNTIME_DIR and auto-discovery.
+    assert benchdb_runner._runtime_prefix(explicit_override) == explicit_override.resolve()
+    assert benchdb_runner._resolve_tool("cmake", explicit_override) == str(
+        (explicit_override / "bin" / "cmake").resolve()
+    )
+    assert benchdb_runner._duckdb_extension_dir(scratch, explicit_override) == explicit_ext.resolve()
