@@ -464,8 +464,8 @@ class State final : public ScanState {
   }
 
   void PlanDeferred(const ScanProjection& projection) {
-    if (pushdown_ != Pushdown::Adaptive || projection.require_positions || granules_.empty() ||
-        granules_.front().positions) return;
+    if (pushdown_ != Pushdown::Adaptive || projection.require_positions || !length_columns_.empty() ||
+        granules_.empty() || granules_.front().positions) return;
     auto& plan = deferred_;
     // Keep partial pushdown ahead of residuals. For a complete predicate
     // and a runtime bitmap, test the key first and evaluate the predicate
@@ -743,7 +743,13 @@ class State final : public ScanState {
                          granule.begin, granule.end);
       }
     }
-    auto batch = c.reader->Next(Available(), !c.deferred && filter_strings_ ? &c.strings.emplace() : nullptr);
+    // Capture raw Arrow strings when filtering, computing byte lengths, or
+    // copying outputs into the budget. A fully pushed reduction with no
+    // residuals, runtime keys, or byte-length projections borrows the
+    // normalized column directly, keeping NormalizeArray's short-view paths.
+    const bool capture_strings = !c.deferred && filter_strings_ &&
+        (!c.pushed || !residual_.predicates.empty() || !keys_.empty() || !length_columns_.empty() || !reduction_);
+    auto batch = c.reader->Next(Available(), capture_strings ? &c.strings.emplace() : nullptr);
     if (c.strings && c.strings->empty()) c.strings.reset();
     if (batch) pull.rows = batch->num_rows();
     return batch;

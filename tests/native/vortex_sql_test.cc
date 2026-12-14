@@ -100,6 +100,51 @@ void DeferredStringSearch(Session& s, const TempDir& dir) {
   CHECK(input == 8 && titles == 6 && payload == 4);
 }
 
+void DeferredSearchCandidatesWithByteLengths(Session& s, const TempDir& dir) {
+  const auto path = dir.File("search_lengths.vortex");
+  const auto id = Col("id");
+  const auto source = Ids(s, 200).Select({
+      id,
+      IfElse(id.Modulo(Lit(int64_t{20})).Equal(Lit(int64_t{0})), LitUtf8(""),
+             IfElse(id.Modulo(Lit(int64_t{2})).Equal(Lit(int64_t{0})), LitUtf8("g0"), LitUtf8("g1")))
+          .Alias("tag"),
+      IfElse(id.Modulo(Lit(int64_t{10})).Equal(Lit(int64_t{0})), LitUtf8("miss"), LitUtf8("find_me"))
+          .Alias("title"),
+      IfElse(id.Modulo(Lit(int64_t{15})).Equal(Lit(int64_t{0})), LitUtf8("skip_this"), LitUtf8("ok_url"))
+          .Alias("url"),
+      NullEveryTenth(
+          IfElse(id.Modulo(Lit(int64_t{3})).Equal(Lit(int64_t{0})), LitUtf8("x"),
+                 IfElse(id.Modulo(Lit(int64_t{3})).Equal(Lit(int64_t{1})), LitUtf8("ab"), LitUtf8("caf\xC3\xA9"))),
+          Type::Utf8)
+          .Alias("payload"),
+  });
+  WriteVortex(source, path);
+  s.RegisterTable("search_lengths_ref", source.Collect());
+  const auto table = "read_vortex(" + Quote(path) + ")";
+  for (const std::string& query : {
+           "SELECT id, octet_length(payload) AS n FROM {} "
+           "WHERE tag <> '' AND title LIKE '%find%' AND url NOT LIKE '%skip%'",
+           "SELECT tag, avg(octet_length(payload)) AS avg_n, sum(octet_length(payload)) AS sum_n, count(*) AS c "
+           "FROM {} WHERE tag <> '' AND title LIKE '%find%' AND url NOT LIKE '%skip%' GROUP BY tag",
+           "SELECT tag, sum(octet_length(title)) AS sum_n, count(*) AS c FROM {} "
+           "WHERE tag = 'g1' AND title LIKE '%find%' AND url NOT LIKE '%skip%' GROUP BY tag",
+       }) {
+    auto with = [&](const std::string& name) {
+      auto sql = query;
+      sql.replace(sql.find("{}"), 2, name);
+      return s.Sql(sql).Collect({.profile = true});
+    };
+    const auto got = with(table), ref = with("search_lengths_ref");
+    CHECK(got.num_rows() == ref.num_rows() && got.num_rows() > 0);
+    CHECK(SameRows(s.FromTable(got), s.FromTable(ref)));
+    const auto profile = got.profile();
+    CHECK(profile.has_value());
+    CHECK(std::ranges::none_of(profile->spans, [](const auto& span) {
+      return span.name == "VortexScan.DeferredPayload";
+    }));
+  }
+}
+
 void ReadVortexDirectorySorted(Session& s, const TempDir& dir) {
   const auto folder = dir.path() / "folder";
   std::filesystem::create_directories(folder);
@@ -276,6 +321,7 @@ int main() {
   DenseGroups(session, dir);
   SelectiveFilters(session, dir);
   DeferredStringSearch(session, dir);
+  DeferredSearchCandidatesWithByteLengths(session, dir);
   ReadVortexDirectorySorted(session, dir);
   CopyFormatVortexRoundTrip(session, dir);
   RegisterVortexTable(session, dir);
