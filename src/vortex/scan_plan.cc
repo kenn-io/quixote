@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <atomic>
 #include <numeric>
-#include <mutex>
 
 #include "batch.h"
 #include "kernels.h"
@@ -63,10 +62,13 @@ constexpr std::size_t kGranulesPerScan = 4;
 constexpr std::size_t kPushedGranules = 4;
 constexpr std::size_t kFileGranules = 16;
 
-bool Narrowable(const Field& field, const Column& column) {
-  return field.type.id() == TypeId::Decimal128 && field.type.precision() <= 18 && !column.value_width;
+bool SmallDecimal(const Field& field) {
+  return field.type.id() == TypeId::Decimal128 && field.type.precision() <= 18;
 }
 
+bool Narrowable(const Field& field, const Column& column) {
+  return SmallDecimal(field) && !column.value_width;
+}
 
 uint64_t ColumnBytes(const Column& column) {
   uint64_t bytes = column.values.size() + column.validity.size() + column.offsets.size();
@@ -177,16 +179,15 @@ class State final : public ScanState {
     filter_strings_ = !length_columns_.empty() || (filtering_ && std::ranges::any_of(wanted, [&](size_t i) {
       return files_->schema.fields[i].type == Type::Utf8;
     }));
-    // A fixed-width reduction can consume the charged batch directly. A
-    // projection could keep it alive after the scan releases its charge.
-    borrow_ = projection.scalar_reduction && !filtering_ && runtime_filters.empty() && !wanted.empty() &&
-        !granules_.empty() && !granules_.front().positions && std::ranges::all_of(wanted, [&](std::size_t i) {
+    const bool fixed_scalar = projection.scalar_reduction && !filtering_ && runtime_filters.empty() &&
+        !wanted.empty() && !granules_.empty() && !granules_.front().positions &&
+        std::ranges::all_of(wanted, [&](std::size_t i) {
           const auto& type = files_->schema.fields[i].type;
           return !type.is_nested() && !type.has_byte_offsets() && type.id() != TypeId::Decimal128;
         });
     // Leave at least one range per context. Allow for validity and keep
     // half the per-context budget for the reduction and its intermediates.
-    if (borrow_ && granules_.size() / kGranulesPerScan >= contexts) {
+    if (fixed_scalar && granules_.size() / kGranulesPerScan >= contexts) {
       uint64_t width = 0;
       for (const auto i : wanted) width += ValueBitWidth(files_->schema.fields[i].type) / 8 + 1;
       combine_rows_ = budget_->state()->limit / contexts / 2 / width;
@@ -206,8 +207,8 @@ class State final : public ScanState {
       keys_.push_back({filter_positions_[binding.column], 0,
                        ValueBitWidth(files_->schema.fields[column].type) / 8, binding.filter});
     }
+    PlanPushdown(projection, contexts);
     for (std::size_t i = 0; i < contexts; ++i) contexts_.push_back(std::make_unique<Context>(resource_.get()));
-    PlanPushdown(projection);
     PlanDeferred(projection);
   }
 
@@ -220,6 +221,7 @@ class State final : public ScanState {
   }
 
   ScanResult Next(QueryState& query, std::size_t index, uint64_t max_rows, ScanWork& work) override {
+    if (index >= contexts_.size()) return {ScanStatus::Finished, {}, 0};
     if (order_ && order_->status.load(std::memory_order_acquire) == KeyOrder::Status::Checking)
       return CheckKeyOrder(query, work.scan_profile);
     auto& c = *contexts_[index];
@@ -314,7 +316,7 @@ class State final : public ScanState {
 
   std::optional<std::span<const Column>> BorrowOutput(std::size_t index, uint32_t rows) override {
     auto& c = *contexts_[index];
-    OwnOutputs(c, rows);
+    ProjectOutputs(c, rows, false);
     return std::span<const Column>(c.output);
   }
 
@@ -328,18 +330,9 @@ class State final : public ScanState {
     // all rows it can publish a column directly, so only reductions can
     // borrow the charged slice in that case.
     const bool dense = !all && !compact_decimals_ && selection.size() >= rows - rows / 8;
-    if (dense || (all && reduction_)) {
-      c.output.clear();
-      for (const auto position : c.pushed ? pushed_output_positions_ : output_positions_) {
-        if ((c.strings && c.strings->At(position)) || Narrowable(FieldAt(c, position), c.slice[position]))
-          Own(c, position, rows);
-        c.output.push_back(c.slice[position]);
-      }
+    if (dense || all) {
+      ProjectOutputs(c, rows, dense || reduction_);
       return {c.output, all};
-    }
-    if (all) {
-      OwnOutputs(c, rows);
-      return {c.output, true};
     }
     for (const auto position : c.pushed ? pushed_output_positions_ : output_positions_) {
       const auto& field = FieldAt(c, position);
@@ -394,7 +387,7 @@ class State final : public ScanState {
 
   // A pushed scan exports only outputs, residual inputs and join keys.
   // Keep the original projection for ranges claimed after adaptive fallback.
-  void PlanPushdown(const ScanProjection& projection) {
+  void PlanPushdown(const ScanProjection& projection, std::size_t& contexts) {
     if (pushdown_ == Pushdown::Never || !filtering_) return;
     auto decline = [&](const char* reason) {
       filters_.clear();
@@ -440,11 +433,18 @@ class State final : public ScanState {
     const auto files = files_->sources.size();
     if (dense_groups) {
       pushdown_ = Pushdown::Always;
-      const auto ranges = (granules_.size() + contexts_.size() - 1) / contexts_.size();
+      // Vortex expands small decimals to 16 bytes for Arrow. Grouping
+      // reads them again to narrow them. On a 64-core host these passes
+      // saturated at 32 readers. Wider decimals skip the narrowing pass.
+      const bool narrow = std::ranges::any_of(projection.outputs, [&](std::size_t i) {
+        return SmallDecimal(files_->schema.fields[i]);
+      });
+      if (narrow) contexts = std::min(contexts, std::size_t{32});
+      const auto ranges = (granules_.size() + contexts - 1) / contexts;
       pushed_granules_ = std::clamp(ranges, std::size_t{1}, kFileGranules);
-    } else if (fixed ? granules_.size() / kPushedGranules < contexts_.size() : !residual_.predicates.empty()) {
+    } else if (fixed ? granules_.size() / kPushedGranules < contexts : !residual_.predicates.empty()) {
       pushed_granules_ = 2;
-    } else if (fixed && files > 1 && files >= contexts_.size() && granules_.size() / files >= kFileGranules) {
+    } else if (fixed && files > 1 && files >= contexts && granules_.size() / files >= kFileGranules) {
       pushed_granules_ = kFileGranules;
     }
     std::vector<std::size_t> wanted(projection.outputs.begin(), projection.outputs.end());
@@ -569,10 +569,14 @@ class State final : public ScanState {
     c.owned[position] = true;
   }
 
-  void OwnOutputs(Context& c, uint64_t rows) {
+  // Reductions consume the slice while the batch is still charged. Only
+  // raw strings and narrow decimals need a new representation. A projection
+  // can publish its output and must own any column that could escape.
+  void ProjectOutputs(Context& c, uint64_t rows, bool borrow) {
     c.output.clear();
     for (const auto position : c.pushed ? pushed_output_positions_ : output_positions_) {
-      Own(c, position, rows);
+      if (!borrow || (c.strings && c.strings->At(position)) || Narrowable(FieldAt(c, position), c.slice[position]))
+        Own(c, position, rows);
       c.output.push_back(c.slice[position]);
     }
   }
@@ -637,13 +641,7 @@ class State final : public ScanState {
         Own(c, position, rows);
       c.filter.push_back(c.slice[position]);
     }
-    if (!filtering_) {
-      if (borrow_) {
-        for (const auto position : output_positions_) c.output.push_back(c.slice[position]);
-      } else {
-        OwnOutputs(c, rows);
-      }
-    }
+    if (!filtering_) ProjectOutputs(c, rows, reduction_);
     if (!keys_.empty() || c.pushed || c.deferred || (filtering_ && c.strings && work.filter_plan)) {
       const BoundPlan* plan = c.deferred && keys_.empty() ? &deferred_.remaining :
           c.pushed ? &residual_ : work.filter_plan;
@@ -771,7 +769,6 @@ class State final : public ScanState {
   std::vector<size_t> length_columns_;
   const bool reduction_;
   bool compact_decimals_ = false;
-  bool borrow_ = false;
   uint64_t combine_rows_ = 0;
   Pushdown pushdown_;
   std::vector<std::string> read_names_;

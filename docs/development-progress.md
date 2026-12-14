@@ -2033,6 +2033,60 @@ Still open at 64 cores:
   slower at 32 threads, so that version kept fixed-width filters in Quixote.
   Vortex decodes pushed filter columns outside the query budget. No
   seven-block series or Apple Silicon run.
+- **Vortex scans for grouped reductions on many cores.** On Linux x86-64,
+  an SF 10 TPC-H Q1 profile of `86e0236e` attributed 14.3 billion user
+  cycles at 16 cores and 31.2 billion at 64 cores to two conversions.
+  Vortex expands small decimals for Arrow in `to_arrow_decimal`. Quixote
+  reads the 16-byte values again in `NarrowAvx2` to get eight-byte
+  coefficients. The group sum itself used 4.5 and 4.2 billion cycles.
+  These are estimates from five executions per profile, including warmup.
+  With 64 cores the two conversions fell to 21.8 billion cycles when the
+  scan used at most 32 readers. This limit applies to grouped reductions
+  with string and small decimal outputs when Vortex evaluates the entire
+  filter and there are no runtime keys. It leaves the worker pool alone.
+
+  Unfiltered reductions also read normalized strings from the charged
+  batch. Each reduction consumes the slice before the next pull and owns
+  the values it keeps. A projection still copies any output that can
+  outlive the batch.
+
+  Scan threads waited in `parking::Inner::park` under
+  Vortex's Arrow `RecordBatchIteratorAdapter`. At 64 cores on Q1, matched
+  non-preempted switch pairs there fell from 3,179 to 2,543 and summed
+  off-CPU time fell from 9.9 to 8.3 seconds. The control spent only 33 ms
+  off CPU under `async_executor::State::active`. On SF 10 Q21, reader
+  parks fell from 17,959 to 15,470 but summed off-CPU time rose from 16.4
+  to 38.1 seconds. These totals include wakeup delay, contention from other
+  jobs and profiler overhead. They overlap time spent in `pread` on
+  Vortex's blocking pool. On ClickBench Q21, readers also waited on
+  `OnceLock` while Vortex decoded shared dictionaries. OnPair decoding
+  accounted for 23% of user cycles in the 64-core control.
+
+  Two seven-block series alternated `86e0236e` and this change at 64
+  physical cores and four I/O workers on shared Linux x86-64. Each build
+  went first seven times. Each process warmed up once per query and then
+  timed one execution from SQL planning through Arrow export without a
+  profiler. These are medians of the 14 runs per build. The percentages
+  are medians of the 14 within-block wall-time changes.
+
+  | Query | Wall ms | Paired change | User CPU s | System CPU s | Voluntary switches | Involuntary switches |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | TPC-H SF 100 Q1 | 1,045 → 969 | −8.8% | 47.11 → 25.75 | 6.08 → 3.58 | 35,338 → 36,964 | 11,397 → 2,525 |
+  | ClickBench 100M Q21 | 474 → 447 | −5.1% | 6.69 → 6.60 | 2.61 → 2.64 | 34,876 → 36,722 | 4,134 → 3,418 |
+  | ClickBench 100M Q33 | 1,260 → 1,154 | −8.2% | 45.83 → 39.02 | 3.64 → 3.42 | 29,108 → 32,207 | 6,410 → 6,026 |
+
+  Q1 wall time fell 15.2% and 7.4% in the two series. Q33 fell 8.6%
+  and 7.7%. Q21 on ClickBench still spends much of its time waiting.
+  That filtered query does not use either new path, so its change gives
+  a sense of the variation. In a separate three-run comparison, SF 100
+  Q21 at 64 cores rose from 2,149 to 2,207 ms. The sum of the four
+  Vortex query medians at 32 cores rose 28.5%, then fell 3.0% in a
+  single run with the builds reversed. At 16 cores it fell 8.0%, then
+  rose 2.5%. The corresponding Parquet sums fell 4.5% and 4.4% at
+  16 cores and 6.7% and 0.4% at 64 cores. Individual controls moved in
+  both directions. These runs leave small regressions, full-suite scaling
+  and Apple Silicon performance open. All 44 SF 1 SQL and Python plan
+  results matched Parquet.
 - **Filtering Arrow strings from Vortex.** Vortex 0.93 returned plain
   `Utf8View` for URL, Title and SearchPhrase in the first batch sampled
   from each of 16 ClickBench files and for o_comment in TPC-H SF 1.

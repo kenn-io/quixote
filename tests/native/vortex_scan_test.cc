@@ -294,6 +294,82 @@ void DecimalSlices() {
   }
 }
 
+void DenseGroupReaders(Session& s, const TempDir& dir) {
+  const auto path = dir.File("dense_groups.vortex");
+  const auto id = Col("id");
+  Write(Ids(s, 128).Select({id, id.Cast(Type::Utf8).Alias("key"),
+                            id.Cast(Type::Decimal128(15, 2)).Alias("amount")}), path);
+  auto plan = vx::MakeVortexScan({path}, std::nullopt, 1);
+  auto bound = detail::BindGroupBy(detail::BindFilter(detail::BindInput(plan->schema()),
+      id.Greater(Lit(int64_t{0}))), {Col("key")}, {Col("amount").Sum()});
+  auto projection = detail::PruneInput(bound);
+  projection.predicates = bound.predicates;
+  auto query = detail::RuntimeAccess::Start(s, [&](detail::QueryState& state, size_t) {
+    // Exercise a wide scan without starting a large pool. Give each context
+    // one pull before draining the rest of its ranges.
+    constexpr size_t contexts = 64;
+    auto scan = plan->Open(state.budget(), projection, contexts, {});
+    detail::ScanWork work;
+    std::vector<int64_t> ids;
+    uint64_t skipped = 0;
+    auto pull = [&](size_t index) {
+      const auto batch = scan->Next(state, index, 1, work);
+      if (batch.status == detail::ScanStatus::Finished) return false;
+      if (batch.status == detail::ScanStatus::Skipped) skipped += batch.rows;
+      else {
+        CHECK(batch.status == detail::ScanStatus::Ready && batch.selection && batch.selection->size() == 1);
+        const auto output = scan->Hydrate(index, batch.rows, *batch.selection);
+        CHECK(output.compacted && output.columns.size() == 2);
+        const auto& amount = output.columns[0];
+        CHECK(amount.value_width == 8);
+        int64_t cents;
+        std::memcpy(&cents, amount.values.data(), 8);
+        ids.push_back(cents / 100);
+        CHECK(detail::StringAt(output.columns[1], 0) == std::to_string(ids.back()));
+      }
+      return true;
+    };
+    size_t active = 0;
+    for (size_t i = 0; i < contexts; ++i) active += pull(i);
+    CHECK(active > 1 && active < contexts);
+    for (size_t i = 0; i < contexts; ++i)
+      while (pull(i)) {}
+    std::ranges::sort(ids);
+    CHECK(skipped == 1 && ids.size() == 127);
+    for (int64_t i = 1; i < 128; ++i) CHECK(ids[i - 1] == i);
+    return detail::InvokeResult::Finished;
+  }, 1 << 20);
+  query->Wait();
+}
+
+void GroupedSlices(Session& s, const TempDir& dir) {
+  const auto path = dir.File("grouped_slices.vortex");
+  const auto id = Col("id");
+  Write(Ids(s, 16).Select({NullEveryTenth(id.Cast(Type::Utf8), Type::Utf8).Alias("key"),
+                           id.Cast(Type::Decimal128(15, 2)).Alias("amount")}), path);
+  auto plan = vx::MakeVortexScan({path}, std::nullopt, 16);
+  auto query = detail::RuntimeAccess::Start(s, [&](detail::QueryState& state, size_t index) {
+    auto budget = state.budget();
+    auto scan = plan->Open(budget, {.outputs = {0, 1}, .grouped_reduction = true}, 1, {});
+    detail::ScanWork work;
+    for (uint64_t begin : {0, 8}) {
+      const auto next = scan->Next(state, index, 8, work);
+      CHECK(next.status == detail::ScanStatus::Ready && next.rows == 8 && next.ordinal == begin);
+      const auto& key = next.columns[0];
+      CHECK(!detail::StringAt(key, begin ? 2 : 0));
+      CHECK(detail::StringAt(key, 7) == (begin ? "15" : "7"));
+      // The held batch already accounts for the key. Only the narrowed
+      // decimal needs its own allocation for this slice.
+      CHECK(!key.values.ChargedTo(*budget));
+      const auto& amount = next.columns[1];
+      CHECK(amount.value_width == 8 && amount.values.ChargedTo(*budget));
+    }
+    CHECK(scan->Next(state, index, 8, work).status == detail::ScanStatus::Finished);
+    return detail::InvokeResult::Finished;
+  }, 64 << 10);
+  query->Wait();
+}
+
 void DenseSelection(Session& s, const TempDir& dir) {
   const auto path = dir.File("dense.vortex");
   const auto id = Col("id");
@@ -1027,6 +1103,8 @@ int main() {
   PathsAreLiteral(session, dir);
   CountRowsWithoutColumns(session, dir);
   DecimalSlices();
+  GroupedSlices(session, dir);
+  DenseGroupReaders(session, dir);
   DenseSelection(session, dir);
   FilterAndProject(session, dir);
   PushdownMatchesQuixote(session, dir);
