@@ -53,7 +53,7 @@ files. ADBC connections do not support Vortex.
 ## How the scan runs
 
 Each file is split into row ranges of 65,536 rows. Scan contexts claim ranges in
-order, and each range is one Vortex scan with the selected columns. The scan
+order and can read consecutive ranges together. The scan
 context calls Vortex itself, so Vortex decodes on Quixote's CPU threads and uses
 as many of them as the query does. Vortex reads the file on its own threads while
 the context waits. Each Arrow batch it returns counts against the query's memory
@@ -61,20 +61,32 @@ budget while the context holds it. Quixote evaluates filters on Vortex's
 buffers in place, and only the rows that pass are copied, into dense columns in
 the budget, as in a Parquet scan; without a filter every row is copied.
 
-Vortex evaluates a scan's filter itself when every predicate has an exact Vortex
-form and the scan reads a string or binary column. Vortex then compares values
-while they are still encoded, for example a string against a dictionary once
-per distinct value, and exports only the passing rows. The forms are
+Vortex evaluates the parts of an `AND` filter it can translate exactly and
+exports only the passing rows. With `phrase <> '' AND url LIKE '%term%'`,
+Quixote tests `LIKE` only on rows with a nonempty phrase. An
+`OR` or `NOT` must translate in full. Quixote keeps expressions together
+when splitting or reordering them could hide an error. Vortex can evaluate
 comparisons of integer, date and decimal columns with literals or with a column
 of the same type, equality and `IN` on strings, `BETWEEN`, null tests, and
 `AND`, `OR` and `NOT` of these. Literals must convert to the column's type
 without rounding. Floats, string ordering, `LIKE` and computed expressions stay
-in Quixote. A context that pushes reads four consecutive ranges of a file as one
-Vortex scan, since every Vortex scan in the process shares one executor and
-waits there. The scan stops pushing once more than half the rows of its first
-four pushed scans pass, since filtering inside Vortex then saves little. A scan
-that must report source row positions does not push. Vortex 0.93 exports every
-decimal of up to 38 digits as 16-byte `Decimal128`. A decimal of at most 18
+in Quixote.
+
+After at least four pushed scans, Quixote stops pushing if Vortex has
+returned more than half the rows read so far, or more than one eighth for
+fixed-width scans. This counts rows before Quixote evaluates the remaining
+conditions. Fixed-width scans with a runtime join filter keep all predicates
+in Quixote so the join can reject rows first. Scans that need source row
+positions also keep all predicates in Quixote.
+
+A pushed scan usually reads up to four consecutive ranges of a file. It
+reads up to two for a residual filter on a scan with string or binary
+columns. A fixed-width scan also uses two when grouping four would leave
+contexts idle. It can read up to sixteen when several large files supply
+enough work for all contexts.
+
+Vortex 0.93 exports every decimal of up to 38 digits as 16-byte
+`Decimal128`. A decimal of at most 18
 digits is kept in eight bytes, as a Parquet scan does, so comparisons,
 arithmetic and sums on it take the narrow paths.
 
@@ -119,7 +131,8 @@ QUIXOTE_TEST_VORTEX=1 QUIXOTE_TEST_PARQUET=1 uv run --no-sync pytest tests/tools
 In a filtered profile, `VortexScan` counts source rows and `Filter` reports
 how many passed, including predicates evaluated by Vortex. The trace spans
 `VortexScan.PushedRead` and `VortexScan.Read` count the rows Vortex returned
-with and without filter pushdown. They include decoding and Arrow conversion.
+with and without filter pushdown, before Quixote applies any remaining
+predicates. They include decoding and Arrow conversion.
 On `VortexScan`, `runtime_filter_rows_in` counts rows tested by join filters
 and `runtime_filter_rows_pruned` counts the rows they rejected. A later join
 can test surviving rows again, so the first counter can exceed the source
@@ -191,9 +204,5 @@ uv run --no-sync python scripts/render_benchmark_charts.py --format-comparison \
 - Nested columns with string or binary values (see Contracts).
 - Vortex performs its own file reads, so they bypass Quixote's I/O scheduling.
   A CPU thread waits while Vortex reads, so cold storage can leave it idle.
-- Scans that read only fixed-width columns keep their filters in Quixote.
-  Pushing them made TPC-H Q6 1.6 times faster on eight threads, but made Q3
-  21% and Q7 13% slower on 32 threads, where about a third to a half of the
-  rows pass and feed a join. They need a better rule before they are pushed.
 - No statistics pruning beyond what Vortex does for a pushed filter.
 - The Vortex code is not covered by the sanitizer builds; only the C++ wrapper is.

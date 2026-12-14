@@ -293,9 +293,61 @@ void PushdownMatchesQuixote(const Session& s, const TempDir& dir) {
   }
 }
 
+void PartialPushdown(const Session& s, const TempDir& dir) {
+  const auto a = dir.File("partial-a.vortex"), b = dir.File("partial-b.vortex");
+  const auto id = Col("id"), text = Col("text"), gate = Col("gate");
+  for (int first : {0, 6}) {
+    Write(Ids(s, 6, first).Select({
+        NullEveryTenth(id.Cast(Type::Utf8), Type::Utf8).Alias("text"),
+        id, id.Modulo(Lit(int64_t{2})).Alias("gate")}), first ? b : a);
+  }
+  // The output, the pushed-only column and the residual have different slots.
+  const auto even = gate.Equal(Lit(int64_t{0}));
+  const auto mixed = text.Like("%2%").And(even.And(id.Less(Lit(int64_t{11}))));
+  ForContexts([&](ExecutionOptions options) {
+    options.profile = true;
+    const auto scan = Scan(s, {a, b}, 2);
+    const auto result = scan.Filter(mixed).Select({id}).Collect(options);
+    CHECK(Int64s(result, 0) == (std::vector<Cell>{2}));
+    const auto profile = result.profile();
+    CHECK(profile.has_value());
+    const auto filter = std::ranges::find(profile->operators, "Filter", &OperatorProfile::name);
+    CHECK(filter != profile->operators.end() && filter->rows_in == 12 && filter->rows_out == 1);
+    uint64_t pushed = 0;
+    for (const auto& span : profile->spans)
+      if (span.name == "VortexScan.PushedRead") pushed += span.rows;
+    CHECK(pushed == 6);
+    CHECK(CountRows(scan.Filter(even).Filter(text.Like("absent%"))) == 0);
+    CHECK(CountRows(scan.Filter(id.Less(Lit(int64_t{0}))).Filter(text.Like("%"))) == 0);
+    const auto either = even.Or(text.Like("1%"));
+    CHECK(Int64s(scan.Filter(either).Select({id}).Collect(options), 0) ==
+          (std::vector<Cell>{0, 1, 2, 4, 6, 8, 10, 11}));
+    CHECK(Int64s(scan.Filter(either.Not()).Select({id}).Collect(options), 0) ==
+          (std::vector<Cell>{3, 5, 7, 9}));
+  });
+  ExpectThrows([&] {
+    (void)Scan(s, {a}, 2, std::nullopt, vx::Pushdown::Always).Filter(mixed).Collect();
+  }, ErrorCode::NotImplemented, "Vortex cannot evaluate");
+
+  // An AND evaluates both arms, but separate filters run in order. Moving a
+  // later condition past checked arithmetic would hide the error on id 0.
+  const auto positive = id.Greater(Lit(int64_t{0}));
+  const auto checked = Lit(int64_t{4}).IntDivide(id).Greater(Lit(int64_t{1}));
+  const auto scan = Scan(s, {a}, 2);
+  ExpectThrows([&] { (void)scan.Filter(positive.And(checked)).Collect(); }, ErrorCode::Invalid, "division by zero");
+  ExpectThrows([&] { (void)scan.Filter(checked).Filter(positive).Collect(); }, ErrorCode::Invalid, "division by zero");
+  const auto computed = scan.Filter(positive).Filter(checked).Select({id}).Collect({.profile = true});
+  CHECK(Int64s(computed, 0) == (std::vector<Cell>{1, 2}));
+  const auto profile = computed.profile();
+  CHECK(profile.has_value());
+  uint64_t pushed = 0;
+  for (const auto& span : profile->spans)
+    if (span.name == "VortexScan.PushedRead") pushed += span.rows;
+  CHECK(pushed == 5);
+}
+
 // Adaptive pushdown stops after its sample granules when most rows pass, so a
 // scan mixes pushed and unpushed granules; output order and rows are unchanged.
-// The string column makes the scan eligible.
 void AdaptivePushdownMixesGranules(const Session& s, const TempDir& dir) {
   const auto path = dir.File("adaptive.vortex");
   Write(Ids(s, 20000).Select({Col("id"), Col("id").Multiply(Lit(int64_t{2})).Alias("y"),
@@ -335,6 +387,23 @@ void ProfileAdaptivePushdown(const Session& s, const TempDir& dir) {
     if (span.name == "VortexScan.Read") plain += span.rows;
   }
   CHECK(pushed == 15 && plain == 4);
+
+  // Four of the first sixteen pass in Vortex. The residual rejects all
+  // four, but pushdown still backs off and Quixote must apply both tests.
+  const auto id = Col("id");
+  const auto fixed = Scan(s, {path}, 1).Filter(id.IsIn({int64_t{1}, int64_t{5}, int64_t{9},
+                                                        int64_t{13}, int64_t{18}}))
+                         .Filter(id.Modulo(Lit(int64_t{2})).Equal(Lit(int64_t{0})))
+                         .Select({id}).Collect({.max_contexts = 1, .profile = true});
+  CHECK(Int64s(fixed, 0) == (std::vector<Cell>{18}));
+  const auto fixed_profile = fixed.profile();
+  CHECK(fixed_profile.has_value());
+  pushed = plain = 0;
+  for (const auto& span : fixed_profile->spans) {
+    if (span.name == "VortexScan.PushedRead") pushed += span.rows;
+    if (span.name == "VortexScan.Read") plain += span.rows;
+  }
+  CHECK(pushed == 4 && plain == 4);
 }
 
 void RuntimeJoinFilters(const Session& s, const TempDir& dir) {
@@ -348,6 +417,17 @@ void RuntimeJoinFilters(const Session& s, const TempDir& dir) {
       FixtureBatch(schema, {{0, 1, 63, 64, 128, 129, 140}})}));
   ForContexts([&](ExecutionOptions options) {
     options.profile = true;
+    const auto partial = Scan(s, {path}, 145)
+                             .Filter(Col("text").Like("6%").And(id.Less(Lit(int64_t{65}))))
+                             .Join(build, {"k"}, {"b"}, JoinType::LeftSemi)
+                             .Select({id})
+                             .Collect(options);
+    CHECK(Int64s(partial, 0) == (std::vector<Cell>{63, 64}));
+    const auto partial_profile = partial.profile();
+    CHECK(partial_profile.has_value());
+    const auto probe = std::ranges::find(partial_profile->operators, "VortexScan", &OperatorProfile::name);
+    CHECK(probe != partial_profile->operators.end());
+    CHECK(probe->runtime_filter_rows_in == 65 && probe->runtime_filter_rows_pruned == 62);
     for (auto push : {vx::Pushdown::Always, vx::Pushdown::Never, vx::Pushdown::Adaptive}) {
       // With one context, adaptive pushdown stops after four groups of 32.
       // The last group must still reject id 129 on the Quixote path.
@@ -612,6 +692,7 @@ int main() {
   CountRowsWithoutColumns(session, dir);
   FilterAndProject(session, dir);
   PushdownMatchesQuixote(session, dir);
+  PartialPushdown(session, dir);
   AdaptivePushdownMixesGranules(session, dir);
   ProfileAdaptivePushdown(session, dir);
   RuntimeJoinFilters(session, dir);

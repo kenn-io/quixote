@@ -1946,9 +1946,33 @@ Still open at 64 cores:
   contexts while CPU fell, consistent with every scan sharing one Vortex
   executor. Pushing scans of fixed-width columns too (with merged granules)
   made Q6 1.6x faster at 8 threads and 5.5x at one, but Q3 21% and Q7 13%
-  slower at 32 threads, so it is not enabled. Pushed filter columns are
-  decoded inside Vortex and not charged to the budget. No seven-block series
-  or Apple Silicon run.
+  slower at 32 threads, so that version kept fixed-width filters in Quixote.
+  Vortex decodes pushed filter columns outside the query budget. No
+  seven-block series or Apple Silicon run.
+- **Selective Vortex filters.** On ClickBench partitions 00–14 and 57,
+  Vortex returned 2,064,514 of 16 million rows for Q21 and Q22 after
+  rejecting empty search phrases. Quixote's remaining filters kept 94 and
+  1,317 rows. On Q40, Q41 and Q42, Vortex returned 89,914, 102,676 and
+  671,519 rows. The C API exposes no counts of regions skipped by statistics.
+  On TPC-H SF 1, all 22 queries matched Parquet through both SQL and Python.
+  On a shared Linux host, two seven-block series compared the engine from
+  `1bdaf51d` with this change at `-O2`. Each build went first in seven
+  blocks. Each query had one warmup and three timed runs per block, from
+  SQL planning through Arrow export. At 16 physical cores and four
+  I/O workers, medians of the 14 block medians fell from 122 to 99 ms for
+  Q21 and 241 to 171 ms for Q22. Q40, Q41 and Q42 went from 26, 25 and
+  19 ms to 12, 12 and 15 ms. Q7 rose from 8.5 to 9.0 ms despite using
+  16% less CPU. Q19 found no matches in this sample.
+  On SF 1, Q6 went from 22.2 to 8.6 ms at 8 threads, 10.4 to 7.3 at
+  16 and 10.4 to 9.6 at 32. Grouping four ranges at 32 threads left
+  only 23 scans for Q14 and slowed it from 11.9 to 14.0 ms in an earlier
+  run. With two ranges, 46 scans shared the work and Q14 took 12.0 ms
+  against 12.6 for the control.
+  Q3 at 16 threads rose from 16.6 to 17.5 ms after the ClickBench queries.
+  With just Q3 and Q7 in seven paired blocks of seven runs, Q3 took 19.7
+  and 19.5 ms. At 32 threads their median paired changes were +1.3% and
+  −4.9%. Both kept the join filters first. These runs leave full-scale,
+  quiet-host and Apple Silicon performance open.
 
 ## Sort and window throughput
 
