@@ -6,8 +6,9 @@
 
 Two subcommands:
   compare  Build and run paired interleaved TPC-H measurements for base vs head.
-  poll     Poll GitHub for settled same-repo PRs, run compare, and post a
-           fresh PR comment for each benchmarked commit.
+  poll     Poll GitHub for settled trusted PRs (same-repo PRs from users with
+           live write, maintain, or admin permission by default), run compare,
+           and post a fresh PR comment for each benchmarked commit.
 
 Run via `uv run benchmarks/tpch/pr_smoke.py ...`. Inline script metadata keeps
 the poller isolated from the project environment while child worktrees use `uv`
@@ -90,6 +91,7 @@ _QUERY_NUM_RE = re.compile(r"^[Qq](\d+)$")
 _NEXT_LINK_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
 _MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.-])@([A-Za-z0-9-]+)")
 _ALLOWED_ENV_EXACT = frozenset({"HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR"})
+TRUSTED_COLLABORATOR_PERMISSIONS = frozenset({"admin", "maintain", "write"})
 
 
 def _b64url(data: bytes) -> str:
@@ -162,6 +164,12 @@ class PullRequest:
     base_ref: str
     draft: bool
     is_fork: bool
+    author: str = ""
+    author_type: str = ""
+    head_repo: str | None = None
+    base_repo: str | None = None
+    head_repo_owner: str | None = None
+    head_repo_owner_type: str | None = None
 
 
 class GitHubAPI(Protocol):
@@ -169,6 +177,7 @@ class GitHubAPI(Protocol):
     def list_open_prs(self, repo: str) -> list[PullRequest]: ...
     def list_pr_files(self, repo: str, number: int) -> list[str]: ...
     def get_branch_sha(self, repo: str, branch: str) -> str | None: ...
+    def get_collaborator_permission(self, repo: str, username: str) -> str | None: ...
     def create_comment(self, repo: str, number: int, body: str) -> int: ...
 
 
@@ -293,15 +302,29 @@ class GitHubClient:
 
     def list_open_prs(self, repo: str) -> list[PullRequest]:
         owner, repo_name = _split_repo(repo)
+        expected_repo = f"{owner}/{repo_name}".lower()
         raw_prs = self._paginated_get(repo, f"/repos/{owner}/{repo_name}/pulls?state=open&per_page=100")
         result: list[PullRequest] = []
         for raw in raw_prs:
             head = raw.get("head") or {}
             base = raw.get("base") or {}
-            head_repo = (head.get("repo") or {}).get("full_name")
-            base_repo = (base.get("repo") or {}).get("full_name")
-            # Fail closed: treat missing head/base repo metadata as a fork.
-            is_fork = not head_repo or not base_repo or head_repo.lower() != base_repo.lower()
+            head_repo_obj = head.get("repo") or {}
+            base_repo_obj = base.get("repo") or {}
+            head_repo = head_repo_obj.get("full_name")
+            base_repo = base_repo_obj.get("full_name")
+            head_owner_obj = head_repo_obj.get("owner") or {}
+            head_repo_owner = head_owner_obj.get("login")
+            head_repo_owner_type = head_owner_obj.get("type")
+            user = raw.get("user") or {}
+            author = str(user.get("login") or "").strip()
+            author_type = str(user.get("type") or "").strip()
+            # Fail closed: treat missing head/base repo metadata or repo mismatch as a fork.
+            is_fork = (
+                not head_repo
+                or not base_repo
+                or str(head_repo).lower() != expected_repo
+                or str(base_repo).lower() != expected_repo
+            )
             result.append(
                 PullRequest(
                     number=int(raw["number"]),
@@ -309,6 +332,12 @@ class GitHubClient:
                     base_ref=str(base.get("ref") or "main"),
                     draft=bool(raw.get("draft")),
                     is_fork=is_fork,
+                    author=author,
+                    author_type=author_type,
+                    head_repo=str(head_repo) if head_repo else None,
+                    base_repo=str(base_repo) if base_repo else None,
+                    head_repo_owner=str(head_repo_owner) if head_repo_owner else None,
+                    head_repo_owner_type=str(head_repo_owner_type) if head_repo_owner_type else None,
                 )
             )
         return result
@@ -340,6 +369,28 @@ class GitHubClient:
             raise
         obj = ref_data.get("object") if isinstance(ref_data, dict) else None
         return str(obj["sha"]) if isinstance(obj, dict) and obj.get("sha") else None
+
+    def get_collaborator_permission(self, repo: str, username: str) -> str | None:
+        login = username.strip()
+        if not login or login in (".", "..") or "/" in login or "\\" in login:
+            return "none"
+        owner, repo_name = _split_repo(repo)
+        encoded = urllib.parse.quote(login, safe="")
+        token = self.get_token(repo)
+        try:
+            data, _ = self._raw_request(
+                "GET",
+                f"{self.api_base}/repos/{owner}/{repo_name}/collaborators/{encoded}/permission",
+                bearer=token,
+            )
+        except GitHubAPIError as exc:
+            if exc.status == 404:
+                return "none"
+            raise
+        if not isinstance(data, dict):
+            return "none"
+        permission = data.get("permission")
+        return str(permission).strip().lower() if isinstance(permission, str) and permission.strip() else "none"
 
     def create_comment(self, repo: str, number: int, body: str) -> int:
         owner, repo_name = _split_repo(repo)
@@ -530,6 +581,65 @@ class PollerState:
         tmp.replace(path)
 
 
+def _check_pr_static_trust(
+    pr: PullRequest,
+    *,
+    repo: str,
+    allow_collaborator_forks: bool = False,
+) -> tuple[bool, str]:
+    """Check PR repository and author metadata before making permission API calls.
+
+    Fails closed on missing repo metadata, mismatched base repo, disallowed forks,
+    and missing or non-User PR authors (such as bots).
+    """
+    owner, repo_name = _split_repo(repo)
+    expected_repo = f"{owner}/{repo_name}".lower()
+
+    if not pr.base_repo or pr.base_repo.lower() != expected_repo:
+        return False, "untrusted_base_repo"
+    if not pr.head_repo:
+        return False, "fork_pr"
+
+    is_fork = pr.is_fork or pr.head_repo.lower() != expected_repo
+    if is_fork:
+        if not allow_collaborator_forks:
+            return False, "fork_pr"
+        if not pr.author or pr.author_type != "User":
+            return False, "untrusted_author"
+        if (
+            not pr.head_repo_owner
+            or pr.head_repo_owner_type != "User"
+            or pr.head_repo_owner.lower() != pr.author.lower()
+        ):
+            return False, "untrusted_fork_owner"
+    elif not pr.author or pr.author_type != "User":
+        return False, "untrusted_author"
+
+    return True, "static_ok"
+
+
+def evaluate_pr_trust(
+    pr: PullRequest,
+    *,
+    repo: str,
+    author_permission: str | None,
+    allow_collaborator_forks: bool = False,
+) -> tuple[bool, str]:
+    """Return `(trusted, reason)` after verifying repo metadata and live collaborator permission."""
+    static_ok, reason = _check_pr_static_trust(
+        pr,
+        repo=repo,
+        allow_collaborator_forks=allow_collaborator_forks,
+    )
+    if not static_ok:
+        return False, reason
+    if author_permission is None:
+        return False, "permission_check_failed"
+    if author_permission.strip().lower() not in TRUSTED_COLLABORATOR_PERMISSIONS:
+        return False, "untrusted_author"
+    return True, "trusted"
+
+
 def evaluate_pr_eligibility(
     pr: PullRequest,
     record: PRRecord | None,
@@ -538,15 +648,16 @@ def evaluate_pr_eligibility(
     settle_seconds: float = DEFAULT_SETTLE_SECONDS,
     cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS,
     include_drafts: bool = False,
+    allow_collaborator_forks: bool = False,
     max_infra_failures: int = DEFAULT_MAX_INFRA_FAILURES,
     current_base_sha: str | None = None,
 ) -> tuple[bool, str, PRRecord | None]:
     """Decide whether a PR should be benchmarked on this tick.
 
-    Returns `(eligible, reason, updated_record)`. Fork PRs are rejected before
-    creating or mutating tracking state.
+    Returns `(eligible, reason, updated_record)`. Disallowed fork PRs are
+    rejected before creating or mutating tracking state.
     """
-    if pr.is_fork:
+    if pr.is_fork and not allow_collaborator_forks:
         return False, "fork_pr", record
     if pr.draft and not include_drafts:
         return False, "draft", record
@@ -2602,6 +2713,7 @@ def poll_once(
     settle_seconds: float = DEFAULT_SETTLE_SECONDS,
     cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS,
     include_drafts: bool = False,
+    allow_collaborator_forks: bool = False,
     max_runs: int = 1,
     max_other_cpus: float | None = DEFAULT_MAX_OTHER_CPUS,
     max_inconclusive_attempts: int = DEFAULT_MAX_INCONCLUSIVE_ATTEMPTS,
@@ -2649,14 +2761,58 @@ def poll_once(
 
     eligible: list[tuple[PullRequest, PRRecord]] = []
     branch_tips: dict[str, str | None] = {}
+    author_permissions: dict[str, str | None] = {}
     for pr in open_prs:
         key = str(pr.number)
         existing = state.prs.get(key)
+        static_ok, static_reason = _check_pr_static_trust(
+            pr,
+            repo=repo,
+            allow_collaborator_forks=allow_collaborator_forks,
+        )
+        if not static_ok:
+            print(f"PR #{pr.number} ({pr.head_sha[:8]}): {static_reason}", flush=True)
+            continue
+        if pr.draft and not include_drafts:
+            print(f"PR #{pr.number} ({pr.head_sha[:8]}): draft", flush=True)
+            continue
+
+        author_key = pr.author.lower()
+        if author_key not in author_permissions:
+            try:
+                author_permissions[author_key] = client.get_collaborator_permission(repo, pr.author)
+            except GitHubAPIError as exc:
+                if exc.rate_limit_reset is not None:
+                    state.rate_limit_until = exc.rate_limit_reset
+                    state.save(state_path)
+                    raise
+                print(
+                    f"PR #{pr.number} ({pr.head_sha[:8]}): permission check failed for {pr.author!r} ({exc}); failing closed",
+                    flush=True,
+                )
+                author_permissions[author_key] = None
+            except Exception as exc:
+                print(
+                    f"PR #{pr.number} ({pr.head_sha[:8]}): permission check failed for {pr.author!r} ({exc}); failing closed",
+                    flush=True,
+                )
+                author_permissions[author_key] = None
+
+        trusted, trust_reason = evaluate_pr_trust(
+            pr,
+            repo=repo,
+            author_permission=author_permissions[author_key],
+            allow_collaborator_forks=allow_collaborator_forks,
+        )
+        if not trusted:
+            print(f"PR #{pr.number} ({pr.head_sha[:8]}): {trust_reason}", flush=True)
+            continue
+
         current_base_sha: str | None = None
         if (
             existing is not None
             and not (pr.draft and not include_drafts)
-            and not pr.is_fork
+            and (not pr.is_fork or allow_collaborator_forks)
             and not (
                 existing.last_benchmarked_sha == pr.head_sha
                 and existing.last_benchmarked_base_ref == pr.base_ref
@@ -2686,6 +2842,7 @@ def poll_once(
             settle_seconds=settle_seconds,
             cooldown_seconds=cooldown_seconds,
             include_drafts=include_drafts,
+            allow_collaborator_forks=allow_collaborator_forks,
             max_infra_failures=max_infra_failures,
             current_base_sha=current_base_sha,
         )
@@ -3070,6 +3227,11 @@ def main(argv: list[str] | None = None) -> int:
     p_poll.add_argument("--settle-seconds", type=float, default=DEFAULT_SETTLE_SECONDS)
     p_poll.add_argument("--cooldown-seconds", type=float, default=DEFAULT_COOLDOWN_SECONDS)
     p_poll.add_argument("--include-drafts", action="store_true")
+    p_poll.add_argument(
+        "--allow-collaborator-forks",
+        action="store_true",
+        help="Also benchmark personal forks owned by a GitHub User with live write, maintain, or admin permission",
+    )
     p_poll.add_argument("--max-runs", type=int, default=1, help="Max PRs benchmarked per tick")
     p_poll.add_argument("--dry-run", action="store_true", help="Evaluate PRs without building or commenting")
     p_poll.add_argument("--github-api-base", default="https://api.github.com")
@@ -3180,6 +3342,7 @@ def main(argv: list[str] | None = None) -> int:
                 settle_seconds=args.settle_seconds,
                 cooldown_seconds=args.cooldown_seconds,
                 include_drafts=args.include_drafts,
+                allow_collaborator_forks=args.allow_collaborator_forks,
                 max_runs=args.max_runs,
                 max_other_cpus=None if args.no_noise_limit else args.max_other_cpus,
                 dry_run=args.dry_run,

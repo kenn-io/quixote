@@ -90,13 +90,30 @@ def _make_pr(
     draft: bool = False,
     is_fork: bool = False,
     base_ref: str = "main",
+    author: str = "alice",
+    author_type: str = "User",
+    head_repo: str | None = None,
+    base_repo: str | None = "acme/quixote",
+    head_repo_owner: str | None = None,
+    head_repo_owner_type: str | None = None,
 ) -> pr_smoke.PullRequest:
+    resolved_head_repo = head_repo if head_repo is not None else ("outsider/quixote" if is_fork else "acme/quixote")
+    resolved_head_owner = head_repo_owner if head_repo_owner is not None else ("outsider" if is_fork else "acme")
+    resolved_head_owner_type = (
+        head_repo_owner_type if head_repo_owner_type is not None else ("User" if is_fork else "Organization")
+    )
     return pr_smoke.PullRequest(
         number=number,
         head_sha=head_sha,
         base_ref=base_ref,
         draft=draft,
         is_fork=is_fork,
+        author=author,
+        author_type=author_type,
+        head_repo=resolved_head_repo,
+        base_repo=base_repo,
+        head_repo_owner=resolved_head_owner,
+        head_repo_owner_type=resolved_head_owner_type,
     )
 
 
@@ -189,7 +206,11 @@ def test_github_client_app_auth_fork_comment_and_errors(tmp_path: Path) -> None:
                         {
                             "number": 10,
                             "draft": False,
-                            "head": {"sha": "1111" * 10, "repo": {"full_name": "acme/quixote"}},
+                            "user": {"login": "alice", "type": "User"},
+                            "head": {
+                                "sha": "1111" * 10,
+                                "repo": {"full_name": "acme/quixote", "owner": {"login": "acme", "type": "Organization"}},
+                            },
                             "base": {"ref": "main", "repo": {"full_name": "acme/quixote"}},
                         }
                     ],
@@ -203,17 +224,37 @@ def test_github_client_app_auth_fork_comment_and_errors(tmp_path: Path) -> None:
                         {
                             "number": 11,
                             "draft": False,
-                            "head": {"sha": "2222" * 10, "repo": {"full_name": "outsider/quixote"}},
+                            "user": {"login": "outsider", "type": "User"},
+                            "head": {
+                                "sha": "2222" * 10,
+                                "repo": {"full_name": "outsider/quixote", "owner": {"login": "outsider", "type": "User"}},
+                            },
                             "base": {"ref": "main", "repo": {"full_name": "acme/quixote"}},
                         },
                         {
                             "number": 12,
                             "draft": False,
+                            "user": {"login": "ghost", "type": "User"},
                             "head": {"sha": "3333" * 10, "repo": None},
                             "base": {"ref": "main", "repo": {"full_name": "acme/quixote"}},
                         },
                     ],
                 )
+                return
+            if self.path == "/repos/acme/quixote/collaborators/alice/permission":
+                self._send(200, {"permission": "write", "role_name": "write"})
+                return
+            if self.path == "/repos/acme/quixote/collaborators/outsider/permission":
+                self._send(200, {"permission": "read", "role_name": "read"})
+                return
+            if self.path == "/repos/acme/quixote/collaborators/dependabot%5Bbot%5D/permission":
+                self._send(200, {"permission": "none", "role_name": ""})
+                return
+            if self.path == "/repos/acme/quixote/collaborators/missing-user/permission":
+                self._send(404, {"message": "Not Found"})
+                return
+            if self.path == "/repos/acme/quixote/collaborators/error-user/permission":
+                self._send(500, {"message": "server error"})
                 return
             if self.path == "/repos/acme/quixote/issues/10/comments?per_page=100":
                 self._send(200, comments)
@@ -257,7 +298,21 @@ def test_github_client_app_auth_fork_comment_and_errors(tmp_path: Path) -> None:
             private_key_path=priv,
         )
         prs = client.list_open_prs("acme/quixote")
-        assert [(p.number, p.is_fork) for p in prs] == [(10, False), (11, True), (12, True)]
+        assert [(p.number, p.is_fork, p.author, p.author_type, p.head_repo, p.head_repo_owner) for p in prs] == [
+            (10, False, "alice", "User", "acme/quixote", "acme"),
+            (11, True, "outsider", "User", "outsider/quixote", "outsider"),
+            (12, True, "ghost", "User", None, None),
+        ]
+        assert client.get_collaborator_permission("acme/quixote", "alice") == "write"
+        assert client.get_collaborator_permission("acme/quixote", "outsider") == "read"
+        assert client.get_collaborator_permission("acme/quixote", "dependabot[bot]") == "none"
+        assert client.get_collaborator_permission("acme/quixote", "missing-user") == "none"
+        assert client.get_collaborator_permission("acme/quixote", "  ") == "none"
+        assert client.get_collaborator_permission("acme/quixote", "..") == "none"
+        assert client.get_collaborator_permission("acme/quixote", "../admin") == "none"
+        with pytest.raises(pr_smoke.GitHubAPIError) as exc_perm_500:
+            client.get_collaborator_permission("acme/quixote", "error-user")
+        assert exc_perm_500.value.status == 500
         assert client.get_branch_sha("acme/quixote", "main") == "5169a2bb" * 5
         assert client.get_branch_sha("acme/quixote", "missing") is None
 
@@ -404,6 +459,9 @@ def test_head_eval_timeout_comments_as_pr_failure_while_base_eval_timeout_is_inf
 
         def get_branch_sha(self, repo: str, branch: str) -> str | None:
             return None
+
+        def get_collaborator_permission(self, repo: str, username: str) -> str | None:
+            return "write"
 
         def create_comment(self, repo: str, number: int, body: str) -> int:
             posted.append((number, body))
@@ -566,6 +624,175 @@ def test_eligibility_settle_cooldown_attempt_backoff_fork_and_draft() -> None:
     assert rec is not None and rec.infra_failures == 0 and rec.last_run_at is None and rec.last_attempt_at is None
     ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr2, rec, now=3700.0, settle_seconds=300, cooldown_seconds=1800)
     assert (ok, reason) == (True, "eligible")
+
+
+def test_poll_once_trust_gate_blocks_untrusted_prs_and_allows_write_collaborators(tmp_path: Path) -> None:
+    """Exercise allow and deny trust paths end-to-end through poll_once."""
+    open_prs = [
+        _make_pr(1, "sha_admin", author="org_admin"),
+        _make_pr(2, "sha_collab", author="collab_writer"),
+        _make_pr(3, "sha_maint", author="maintainer"),
+        _make_pr(4, "sha_outsider_fork", is_fork=True, author="outsider", head_repo="outsider/quixote", head_repo_owner="outsider"),
+        _make_pr(5, "sha_collab_fork", is_fork=True, author="collab_writer", head_repo="collab_writer/quixote", head_repo_owner="collab_writer", head_repo_owner_type="User"),
+        _make_pr(6, "sha_collab_other_fork", is_fork=True, author="collab_writer", head_repo="outsider/quixote", head_repo_owner="outsider", head_repo_owner_type="User"),
+        _make_pr(7, "sha_collab_org_fork", is_fork=True, author="collab_writer", head_repo="other-org/quixote", head_repo_owner="other-org", head_repo_owner_type="Organization"),
+        _make_pr(8, "sha_bot_same_repo", is_fork=False, author="dependabot[bot]", author_type="Bot"),
+        _make_pr(9, "sha_triage_same_repo", is_fork=False, author="triage_user"),
+        _make_pr(10, "sha_read_same_repo", is_fork=False, author="revoked_user"),
+        _make_pr(11, "sha_missing_author", is_fork=False, author=""),
+        _make_pr(12, "sha_wrong_base", is_fork=False, author="org_admin", base_repo="other/quixote"),
+        _make_pr(13, "sha_perm_error", is_fork=False, author="flaky_api_user"),
+    ]
+    permissions: dict[str, str] = {
+        "org_admin": "admin",
+        "collab_writer": "write",
+        "maintainer": "maintain",
+        "outsider": "read",
+        "triage_user": "triage",
+        "revoked_user": "read",
+    }
+    perm_calls: list[str] = []
+    file_calls: list[int] = []
+    branch_calls: list[str] = []
+    fetched: list[int] = []
+    compared: list[str] = []
+    posted: list[int] = []
+
+    class TrustClient:
+        def get_token(self, repo: str) -> str:
+            return "ghs_stub"
+
+        def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
+            return list(open_prs)
+
+        def list_pr_files(self, repo: str, number: int) -> list[str]:
+            file_calls.append(number)
+            return ["src/exec.cc"]
+
+        def get_branch_sha(self, repo: str, branch: str) -> str | None:
+            branch_calls.append(branch)
+            return "base_tip"
+
+        def get_collaborator_permission(self, repo: str, username: str) -> str | None:
+            perm_calls.append(username)
+            if username == "flaky_api_user":
+                raise pr_smoke.GitHubAPIError(500, "backend error")
+            return permissions.get(username, "none")
+
+        def create_comment(self, repo: str, number: int, body: str) -> int:
+            posted.append(number)
+            return 700 + number
+
+    def fake_fetch(repo_dir: Path, *, pr_number: int, expected_head_sha: str, **kwargs: Any) -> tuple[str, str]:
+        fetched.append(pr_number)
+        return "base_sha", expected_head_sha
+
+    def fake_compare(repo_dir: Path, wdir: Path, ddir: Path, *, base_sha: str, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
+        compared.append(head_sha)
+        return pr_smoke.SmokeResult(
+            status="no_regression", base_sha=base_sha, head_sha=head_sha, scale="100",
+            host="linux-x86_64", threads=16, rounds=2, pinned=True, max_other_cpus=0.05,
+            base_total_ms=32000.0, head_total_ms=32000.0, total_delta_ms=0.0, total_delta_pct=0.0,
+            base_peak_bytes=1024**3, head_peak_bytes=1024**3, passed_count=22, total_count=22,
+        )
+
+    work_dir = tmp_path / "work"
+    state_path = work_dir / "state.json"
+
+    # Seed a pending comment on PR #10 (now revoked_user with "read" permission) and verify
+    # revocation blocks both benchmarking and flushing any pending comment.
+    pending_file = work_dir / "runs" / "pr-10-sha_read.md"
+    pending_file.parent.mkdir(parents=True, exist_ok=True)
+    pending_file.write_text(f"{pr_smoke.COMMENT_MARKER}\nstale pending", encoding="utf-8")
+    pr_smoke.PollerState(
+        prs={
+            "10": pr_smoke.PRRecord(
+                last_seen_sha="sha_read_same_repo",
+                sha_first_seen_at=100.0,
+                last_seen_base_ref="main",
+                last_seen_at=100.0,
+                pending_comment_sha="sha_read_same_repo",
+                pending_comment_base_ref="main",
+                pending_comment_file=str(pending_file),
+            ),
+        }
+    ).save(state_path)
+
+    # Default mode (allow_collaborator_forks=False): only same-repo PRs #1, #2, #3 are allowed.
+    out_default = pr_smoke.poll_once(
+        TrustClient(),
+        repo="acme/quixote",
+        work_dir=work_dir,
+        data_dir=tmp_path / "data",
+        state_path=state_path,
+        settle_seconds=0,
+        max_runs=20,
+        now_fn=lambda: 1000.0,
+        compare_fn=fake_compare,
+        fetch_fn=fake_fetch,
+        ensure_clone_fn=lambda *a, **kw: None,
+    )
+    assert {o["pr"] for o in out_default} == {1, 2, 3}
+    assert set(fetched) == {1, 2, 3}
+    assert set(file_calls) == {1, 2, 3}
+    assert set(posted) == {1, 2, 3}
+    assert branch_calls == []
+    # Fork PRs (#4-#7) and bots (#8) must not even spend permission API calls by default.
+    assert "outsider" not in perm_calls
+    assert "dependabot[bot]" not in perm_calls
+    # Untrusted PRs never enter state.json (PR #10 stays untouched at its pre-revocation record).
+    st = pr_smoke.PollerState.load(state_path)
+    assert set(st.prs.keys()) == {"1", "2", "3", "10"}
+
+    # Opt-in mode (allow_collaborator_forks=True): personal fork PR #5 by write collaborator
+    # now runs, while third-party fork #4, collaborator-on-outsider-fork #6, and org-fork #7 stay blocked.
+    fetched.clear()
+    file_calls.clear()
+    posted.clear()
+    out_forks = pr_smoke.poll_once(
+        TrustClient(),
+        repo="acme/quixote",
+        work_dir=work_dir,
+        data_dir=tmp_path / "data",
+        state_path=state_path,
+        settle_seconds=0,
+        allow_collaborator_forks=True,
+        max_runs=20,
+        now_fn=lambda: 2000.0,
+        compare_fn=fake_compare,
+        fetch_fn=fake_fetch,
+        ensure_clone_fn=lambda *a, **kw: None,
+    )
+    assert [o["pr"] for o in out_forks] == [5]
+    assert fetched == [5]
+    assert file_calls == [5]
+    assert posted == [5]
+    st_after = pr_smoke.PollerState.load(state_path)
+    assert set(st_after.prs.keys()) == {"1", "2", "3", "5", "10"}
+
+    # Rate limit during permission check persists rate_limit_until and raises cleanly.
+    class RateLimitedPermClient(TrustClient):
+        def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
+            return [_make_pr(99, "sha_99", author="alice")]
+
+        def get_collaborator_permission(self, repo: str, username: str) -> str | None:
+            raise pr_smoke.GitHubAPIError(429, "rate limited", rate_limit_reset=5555.0)
+
+    with pytest.raises(pr_smoke.GitHubAPIError) as exc_rl:
+        pr_smoke.poll_once(
+            RateLimitedPermClient(),
+            repo="acme/quixote",
+            work_dir=work_dir,
+            data_dir=tmp_path / "data",
+            state_path=state_path,
+            settle_seconds=0,
+            now_fn=lambda: 3000.0,
+            compare_fn=fake_compare,
+            fetch_fn=fake_fetch,
+            ensure_clone_fn=lambda *a, **kw: None,
+        )
+    assert exc_rl.value.status == 429
+    assert pr_smoke.PollerState.load(state_path).rate_limit_until == 5555.0
 
 
 def test_comment_says_faster_or_slower_in_words() -> None:
@@ -1170,14 +1397,8 @@ def test_poll_once_skips_non_engine_prs_without_benchmarking(tmp_path: Path) -> 
     work_dir = tmp_path / "work"
     state_path = work_dir / "state.json"
     prs = [
-        pr_smoke.PullRequest(
-            number=255, head_sha="aaa11111" * 5, base_ref="main",
-            draft=False, is_fork=False,
-        ),
-        pr_smoke.PullRequest(
-            number=256, head_sha="bbb22222" * 5, base_ref="main",
-            draft=False, is_fork=False,
-        ),
+        _make_pr(255, "aaa11111" * 5),
+        _make_pr(256, "bbb22222" * 5),
     ]
     compare_called: list[int] = []
 
@@ -1195,6 +1416,9 @@ def test_poll_once_skips_non_engine_prs_without_benchmarking(tmp_path: Path) -> 
 
         def get_branch_sha(self, repo: str, branch: str) -> str | None:
             return None
+
+        def get_collaborator_permission(self, repo: str, username: str) -> str | None:
+            return "write"
 
         def create_comment(self, repo: str, number: int, body: str) -> int:
             raise AssertionError("skipped PRs must not post comments")
@@ -1275,6 +1499,9 @@ def test_poll_once_counts_infra_failures_toward_max_runs(tmp_path: Path) -> None
         def get_branch_sha(self, repo: str, branch: str) -> str | None:
             return None
 
+        def get_collaborator_permission(self, repo: str, username: str) -> str | None:
+            return "write"
+
         def create_comment(self, repo: str, number: int, body: str) -> int:
             raise AssertionError("infra failure should not comment")
 
@@ -1319,6 +1546,9 @@ def test_poll_once_caps_runs_on_publish_error_and_retries_pending_comment_withou
 
         def get_branch_sha(self, repo: str, branch: str) -> str | None:
             return None
+
+        def get_collaborator_permission(self, repo: str, username: str) -> str | None:
+            return "write"
 
         def create_comment(self, repo: str, number: int, body: str) -> int:
             if fail_publish[0]:
@@ -1498,6 +1728,9 @@ def test_poll_once_busy_and_head_moved_do_not_trigger_cooldown(tmp_path: Path) -
             branch_sha_calls.append(branch)
             return branch_tip[0]
 
+        def get_collaborator_permission(self, repo: str, username: str) -> str | None:
+            return "write"
+
         def create_comment(self, repo: str, number: int, body: str) -> int:
             posted.append((number, body))
             return 950 + len(posted)
@@ -1635,6 +1868,9 @@ def test_poll_once_prioritizes_main_prs_over_stacked_and_posts_fresh_comments(tm
 
         def get_branch_sha(self, repo: str, branch: str) -> str | None:
             return None
+
+        def get_collaborator_permission(self, repo: str, username: str) -> str | None:
+            return "write"
 
         def create_comment(self, repo: str, number: int, body: str) -> int:
             cid = 1000 + len(posted)
@@ -1803,6 +2039,9 @@ def test_poll_once_isolates_failures_caps_noisy_retries_and_persists_before_comm
 
         def get_branch_sha(self, repo: str, branch: str) -> str | None:
             return None
+
+        def get_collaborator_permission(self, repo: str, username: str) -> str | None:
+            return "write"
 
         def create_comment(self, repo: str, number: int, body: str) -> int:
             # Verify result JSON was already written before posting.
