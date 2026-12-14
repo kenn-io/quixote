@@ -1,4 +1,4 @@
-"""Tests for the three-phase kenn-bench (`kind = "command"`) ClickBench driver."""
+"""Tests for the three-phase BenchDB ClickBench runner."""
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -15,7 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from benchmarks.clickbench import kenn_bench
+from benchmarks.clickbench import benchdb_runner
 
 
 def test_prepare_download_sends_explicit_user_agent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -81,7 +81,7 @@ def test_corpus_phase_and_sha256_verification_rejects_tampering_and_stray_files(
     pytest.importorskip("pyarrow")
 
     corpus_dir = tmp_path / "corpus"
-    kenn_bench.main([
+    benchdb_runner.main([
         "corpus",
         "--output", str(corpus_dir),
         "--synthetic-rows", "200",
@@ -89,7 +89,7 @@ def test_corpus_phase_and_sha256_verification_rejects_tampering_and_stray_files(
         "--threads", "2",
     ])
     manifest = json.loads((corpus_dir / "manifest.json").read_text(encoding="utf-8"))
-    hits_glob = kenn_bench._verify_clickbench_corpus(corpus_dir, manifest)
+    hits_glob = benchdb_runner._verify_clickbench_corpus(corpus_dir, manifest)
     assert hits_glob.endswith("tables/hits/*.parquet")
 
     # Tampering with a partition breaks SHA-256 verification.
@@ -97,21 +97,21 @@ def test_corpus_phase_and_sha256_verification_rejects_tampering_and_stray_files(
     orig_part = part0.read_bytes()
     part0.write_bytes(orig_part + b"tampered")
     with pytest.raises(ValueError, match="partition hits_00.parquet sha256 mismatch"):
-        kenn_bench._verify_clickbench_corpus(corpus_dir, manifest)
+        benchdb_runner._verify_clickbench_corpus(corpus_dir, manifest)
     part0.write_bytes(orig_part)
 
     # Extra unverified parquet file under tables/hits is rejected.
     stray = corpus_dir / "tables" / "hits" / "hits_99.parquet"
     stray.write_bytes(b"extra")
     with pytest.raises(ValueError, match="unexpected unverified parquet files"):
-        kenn_bench._verify_clickbench_corpus(corpus_dir, manifest)
+        benchdb_runner._verify_clickbench_corpus(corpus_dir, manifest)
     stray.unlink()
 
     # Unlisted symlink pointing to a listed partition is also rejected so the scan cannot double-read it.
     alias = corpus_dir / "tables" / "hits" / "hits_alias.parquet"
     alias.symlink_to(part0)
     with pytest.raises(ValueError, match="unexpected unverified parquet files"):
-        kenn_bench._verify_clickbench_corpus(corpus_dir, manifest)
+        benchdb_runner._verify_clickbench_corpus(corpus_dir, manifest)
     alias.unlink()
 
     # Tampering with a golden file breaks verification.
@@ -119,7 +119,7 @@ def test_corpus_phase_and_sha256_verification_rejects_tampering_and_stray_files(
     orig_q00 = q00.read_bytes()
     q00.write_bytes(orig_q00 + b"tampered")
     with pytest.raises(ValueError, match="golden Q00 sha256 mismatch"):
-        kenn_bench._verify_clickbench_corpus(corpus_dir, manifest)
+        benchdb_runner._verify_clickbench_corpus(corpus_dir, manifest)
     q00.write_bytes(orig_q00)
 
     # Tampering with a tie-group reference file (Q24) breaks verification.
@@ -128,7 +128,7 @@ def test_corpus_phase_and_sha256_verification_rejects_tampering_and_stray_files(
     orig_ref = ref_file.read_bytes()
     ref_file.write_bytes(orig_ref + b"tampered")
     with pytest.raises(ValueError, match="reference Q24 sha256 mismatch"):
-        kenn_bench._verify_clickbench_corpus(corpus_dir, manifest)
+        benchdb_runner._verify_clickbench_corpus(corpus_dir, manifest)
     ref_file.write_bytes(orig_ref)
 
 
@@ -181,7 +181,7 @@ def test_execute_sql_query_allows_completed_spill_and_rejects_leaks_and_non_parq
         "parquet -> hits/*.parquet",
         {"spilled_bytes": 0, "total_spilled_bytes": 8192, "active_reserved_bytes": 0, "working_live_bytes": 0},
     )
-    table, wall_s = kenn_bench._execute_sql_query(
+    table, wall_s = benchdb_runner._execute_sql_query(
         qe_ok, fake_pa, "/corpus/tables/hits/*.parquet", "SELECT count(*) FROM hits",
         cpu_threads=4, io_threads=2, memory_limit="48 GiB", query_memory_limit="16 GiB",
         spill_dir=tmp_path, max_spill_bytes="64 GiB",
@@ -196,7 +196,7 @@ def test_execute_sql_query_allows_completed_spill_and_rejects_leaks_and_non_parq
         {"spilled_bytes": 4096, "total_spilled_bytes": 4096, "active_reserved_bytes": 0, "working_live_bytes": 0},
     )
     with pytest.raises(RuntimeError, match="live spill files"):
-        kenn_bench._execute_sql_query(
+        benchdb_runner._execute_sql_query(
             qe_live_spill, fake_pa, "/corpus/tables/hits/*.parquet", "SELECT count(*) FROM hits",
             cpu_threads=4, io_threads=2, memory_limit="48 GiB", query_memory_limit="16 GiB",
             spill_dir=tmp_path, max_spill_bytes="64 GiB",
@@ -208,7 +208,7 @@ def test_execute_sql_query_allows_completed_spill_and_rejects_leaks_and_non_parq
         {"spilled_bytes": 0, "total_spilled_bytes": 0, "active_reserved_bytes": 0, "working_live_bytes": 0},
     )
     with pytest.raises(PermissionError, match="non-Parquet source"):
-        kenn_bench._execute_sql_query(
+        benchdb_runner._execute_sql_query(
             qe_cheat, fake_pa, "/corpus/tables/hits/*.parquet", "SELECT 1",
             cpu_threads=4, io_threads=2, memory_limit="48 GiB", query_memory_limit="16 GiB",
             spill_dir=tmp_path, max_spill_bytes="64 GiB",
@@ -227,15 +227,15 @@ def test_run_phase_writes_benchdb_records_with_verified_synthetic_corpus(
     corpus_dir = tmp_path / "corpus"
     results_dir = tmp_path / "results"
     scratch_dir = tmp_path / "scratch"
-    kenn_bench.main([
+    benchdb_runner.main([
         "corpus",
         "--output", str(corpus_dir),
         "--synthetic-rows", "200",
         "--partitions", "2",
         "--threads", "2",
     ])
-    monkeypatch.setattr(kenn_bench, "_import_staged_quixote", lambda _path: qe)
-    kenn_bench.main([
+    monkeypatch.setattr(benchdb_runner, "_import_staged_quixote", lambda _path: qe)
+    benchdb_runner.main([
         "run",
         "--build-out", str(tmp_path / "build"),
         "--corpus-dir", str(corpus_dir),
@@ -264,7 +264,7 @@ def test_run_phase_writes_benchdb_records_with_verified_synthetic_corpus(
 
     # Full 43-query runs emit clickbench-q00..q42 plus clickbench-total equal to their per-iteration sum.
     full_results_dir = tmp_path / "results-full"
-    kenn_bench.main([
+    benchdb_runner.main([
         "run",
         "--build-out", str(tmp_path / "build"),
         "--corpus-dir", str(corpus_dir),

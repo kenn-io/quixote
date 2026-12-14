@@ -1,14 +1,14 @@
-"""Three-phase `kenn-bench` (`kind = "command"`) driver for Quixote TPC-H.
+"""Three-phase BenchDB runner for Quixote TPC-H.
 
 Phases:
   corpus  Generate deterministic TPC-H Parquet tables and Q01-Q22 golden files
-          into $KENN_CORPUS_OUT.
+          into --output (or $BENCHDB_CORPUS_OUT).
   build   Configure and compile Quixote's C++20/nanobind extension with
           `-O2 -g0 -DNDEBUG`, verify SIMD emission, and stage the Python
-          package under $KENN_BUILD_OUT/python/quixote.
+          package under --build-out/python/quixote (or $BENCHDB_BUILD_OUT).
   run     Execute audited Q01-Q22 runs across configured scales against
-          $KENN_CORPUS_DIR and write BenchDB-compatible JSON results into
-          $KENN_RESULTS_DIR/tpch.json.
+          --corpus-dir (or $BENCHDB_CORPUS_DIR) and write BenchDB-compatible
+          JSON results into --results-dir/tpch.json (or $BENCHDB_RESULTS_DIR).
 """
 from __future__ import annotations
 
@@ -126,10 +126,24 @@ def _sql_string_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def _duckdb_extension_dir(scratch: Path) -> Path:
-    runtime_dir = os.environ.get("KENN_RUNTIME_DIR", "").strip()
-    if runtime_dir:
-        bundled = Path(runtime_dir) / "share" / "duckdb" / "extensions"
+def _runtime_prefix(explicit: Path | None = None) -> Path | None:
+    if explicit is not None:
+        return explicit.resolve()
+    raw = os.environ.get("BENCHDB_RUNTIME_DIR", "").strip()
+    if raw:
+        return Path(raw).resolve()
+    exe_prefix = Path(sys.executable).resolve().parents[1]
+    if (exe_prefix / "share" / "duckdb" / "extensions").is_dir() or (
+        exe_prefix / "bin" / "cmake"
+    ).is_file():
+        return exe_prefix
+    return None
+
+
+def _duckdb_extension_dir(scratch: Path, runtime_dir: Path | None = None) -> Path:
+    prefix = _runtime_prefix(runtime_dir)
+    if prefix is not None:
+        bundled = prefix / "share" / "duckdb" / "extensions"
         if bundled.is_dir():
             return bundled
     return scratch / "extensions"
@@ -249,7 +263,7 @@ def _generate_scale(
 
 
 def cmd_corpus(args: argparse.Namespace) -> None:
-    output_root = (args.output or _env_path("KENN_CORPUS_OUT")).resolve()
+    output_root = (args.output or _env_path("BENCHDB_CORPUS_OUT")).resolve()
     output_root.mkdir(parents=True, exist_ok=True)
     specs = _parse_scale_specs(args.scales)
     memory_limit = args.memory_limit.strip() or None
@@ -268,10 +282,10 @@ def cmd_corpus(args: argparse.Namespace) -> None:
         generated_by_scale[scale_text] = slot_dir
 
 
-def _resolve_tool(name: str) -> str:
-    runtime_dir = os.environ.get("KENN_RUNTIME_DIR", "").strip()
-    if runtime_dir:
-        candidate = Path(runtime_dir) / "bin" / name
+def _resolve_tool(name: str, runtime_dir: Path | None = None) -> str:
+    prefix = _runtime_prefix(runtime_dir)
+    if prefix is not None:
+        candidate = prefix / "bin" / name
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
     resolved = shutil.which(name)
@@ -298,12 +312,13 @@ def _find_native_module(build_dir: Path) -> Path:
 def cmd_build(args: argparse.Namespace) -> None:
     from benchmarks.tpch.simd_audit import audit_build_simd
 
-    worktree = (args.worktree or _env_path("KENN_WORKTREE", REPO_ROOT)).resolve()
-    build_out = (args.build_out or _env_path("KENN_BUILD_OUT")).resolve()
-    scratch_dir = (args.scratch_dir or _env_path("KENN_SCRATCH_DIR")).resolve()
+    worktree = (args.worktree or _env_path("BENCHDB_WORKTREE", REPO_ROOT)).resolve()
+    build_out = (args.build_out or _env_path("BENCHDB_BUILD_OUT")).resolve()
+    scratch_dir = (args.scratch_dir or _env_path("BENCHDB_SCRATCH_DIR")).resolve()
 
-    cmake_bin = _resolve_tool("cmake")
-    ninja_bin = _resolve_tool("ninja")
+    runtime_dir = getattr(args, "runtime_dir", None)
+    cmake_bin = _resolve_tool("cmake", runtime_dir)
+    ninja_bin = _resolve_tool("ninja", runtime_dir)
     cmake_dir = scratch_dir / "cmake-build"
     cmake_dir.mkdir(parents=True, exist_ok=True)
 
@@ -614,11 +629,12 @@ def _import_staged_quixote(staged_python: Path):
 
 
 def cmd_run(args: argparse.Namespace) -> None:
-    build_out = (args.build_out or _env_path("KENN_BUILD_OUT")).resolve()
-    corpus_dir = (args.corpus_dir or _env_path("KENN_CORPUS_DIR")).resolve()
-    results_dir = (args.results_dir or _env_path("KENN_RESULTS_DIR")).resolve()
+    build_out = (args.build_out or _env_path("BENCHDB_BUILD_OUT")).resolve()
+    corpus_dir = (args.corpus_dir or _env_path("BENCHDB_CORPUS_DIR")).resolve()
+    results_dir = (args.results_dir or _env_path("BENCHDB_RESULTS_DIR")).resolve()
 
-    pinned = _pin_cpus(os.environ.get("KENN_CPU_LIST", ""))
+    cpu_spec = getattr(args, "cpu_list", "") or os.environ.get("BENCHDB_CPU_LIST", "")
+    pinned = _pin_cpus(cpu_spec)
     cpu_threads = args.threads
     if cpu_threads <= 0:
         if pinned:
@@ -744,6 +760,7 @@ def main(argv: list[str] | None = None) -> None:
     build_parser.add_argument("--worktree", type=Path, default=None)
     build_parser.add_argument("--build-out", type=Path, default=None)
     build_parser.add_argument("--scratch-dir", type=Path, default=None)
+    build_parser.add_argument("--runtime-dir", type=Path, default=None)
     build_parser.add_argument("--jobs", type=int, default=0)
     build_parser.set_defaults(func=cmd_build)
 
@@ -752,6 +769,7 @@ def main(argv: list[str] | None = None) -> None:
     run_parser.add_argument("--corpus-dir", type=Path, default=None)
     run_parser.add_argument("--results-dir", type=Path, default=None)
     run_parser.add_argument("--scratch-dir", type=Path, default=None)
+    run_parser.add_argument("--cpu-list", default="")
     run_parser.add_argument("--scales", default=DEFAULT_RUN_SCALES)
     run_parser.add_argument("--iterations", type=int, default=3)
     run_parser.add_argument("--threads", type=int, default=0)

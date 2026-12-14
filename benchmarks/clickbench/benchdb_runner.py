@@ -1,14 +1,15 @@
-"""Three-phase `kenn-bench` (`kind = "command"`) driver for Quixote ClickBench.
+"""Three-phase BenchDB runner for Quixote ClickBench.
 
 Phases:
   corpus  Prepare typed ClickBench Parquet tables and DuckDB golden answers into
-          $KENN_CORPUS_OUT (synthetic fixture or from raw partitions).
+          --output (or $BENCHDB_CORPUS_OUT; synthetic fixture or raw partitions).
   build   Configure and compile Quixote's C++20/nanobind extension with
           `-O2 -g0 -DNDEBUG`, verify SIMD emission, and stage the Python
-          package under $KENN_BUILD_OUT/python/quixote.
+          package under --build-out/python/quixote (or $BENCHDB_BUILD_OUT).
   run     Verify corpus SHA-256 digests, run validated warmup + timed iterations
-          of ClickBench Q00-Q42 against $KENN_CORPUS_DIR, and write
-          BenchDB-compatible JSON results into $KENN_RESULTS_DIR/clickbench.json.
+          of ClickBench Q00-Q42 against --corpus-dir (or $BENCHDB_CORPUS_DIR),
+          and write BenchDB-compatible JSON results into
+          --results-dir/clickbench.json (or $BENCHDB_RESULTS_DIR).
 """
 from __future__ import annotations
 
@@ -25,7 +26,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from benchmarks.tpch.kenn_bench import (
+from benchmarks.tpch.benchdb_runner import (
     _env_path,
     _import_staged_quixote,
     _pin_cpus,
@@ -175,7 +176,7 @@ def _execute_sql_query(
 
 
 def cmd_corpus(args: argparse.Namespace) -> None:
-    output_root = (args.output or _env_path("KENN_CORPUS_OUT")).resolve()
+    output_root = (args.output or _env_path("BENCHDB_CORPUS_OUT")).resolve()
     prepare_script = REPO_ROOT / "benchmarks" / "clickbench" / "prepare.py"
     cmd = [
         sys.executable,
@@ -202,12 +203,13 @@ def cmd_run(args: argparse.Namespace) -> None:
     if args.iterations < 1:
         raise ValueError(f"iterations must be >= 1, got {args.iterations}")
 
-    build_out = (args.build_out or _env_path("KENN_BUILD_OUT")).resolve()
-    corpus_dir = (args.corpus_dir or _env_path("KENN_CORPUS_DIR")).resolve()
-    results_dir = (args.results_dir or _env_path("KENN_RESULTS_DIR")).resolve()
-    scratch_base = (args.scratch_dir or _env_path("KENN_SCRATCH_DIR", Path(tempfile.gettempdir()))).resolve()
+    build_out = (args.build_out or _env_path("BENCHDB_BUILD_OUT")).resolve()
+    corpus_dir = (args.corpus_dir or _env_path("BENCHDB_CORPUS_DIR")).resolve()
+    results_dir = (args.results_dir or _env_path("BENCHDB_RESULTS_DIR")).resolve()
+    scratch_base = (args.scratch_dir or _env_path("BENCHDB_SCRATCH_DIR", Path(tempfile.gettempdir()))).resolve()
 
-    pinned = _pin_cpus(os.environ.get("KENN_CPU_LIST", ""))
+    cpu_spec = getattr(args, "cpu_list", "") or os.environ.get("BENCHDB_CPU_LIST", "")
+    pinned = _pin_cpus(cpu_spec)
     cpu_threads = args.threads
     if cpu_threads <= 0:
         if pinned:
@@ -340,6 +342,7 @@ def main(argv: list[str] | None = None) -> None:
     build_parser.add_argument("--worktree", type=Path, default=None)
     build_parser.add_argument("--build-out", type=Path, default=None)
     build_parser.add_argument("--scratch-dir", type=Path, default=None)
+    build_parser.add_argument("--runtime-dir", type=Path, default=None)
     build_parser.add_argument("--jobs", type=int, default=0)
     build_parser.set_defaults(func=cmd_build)
 
@@ -348,6 +351,7 @@ def main(argv: list[str] | None = None) -> None:
     run_parser.add_argument("--corpus-dir", type=Path, default=None)
     run_parser.add_argument("--results-dir", type=Path, default=None)
     run_parser.add_argument("--scratch-dir", type=Path, default=None)
+    run_parser.add_argument("--cpu-list", default="")
     run_parser.add_argument("--queries", default=None)
     run_parser.add_argument("--iterations", type=int, default=3)
     run_parser.add_argument("--threads", type=int, default=0)

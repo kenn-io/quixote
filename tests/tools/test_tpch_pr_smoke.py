@@ -306,7 +306,7 @@ def test_is_docs_only_and_harness_touch_classification() -> None:
     assert pr_smoke.is_docs_only(["docs/user/sql.md", "src/engine/scan.cc"]) is False
     assert pr_smoke.is_docs_only(["benchmarks/tpch/queries.py"]) is False
     assert pr_smoke.is_non_engine_only(["docs/user/sql.md", "tests/tools/test_foo.py"]) is True
-    assert pr_smoke.is_non_engine_only(["benchmarks/clickbench/kenn_bench.py", "tests/tools/test_clickbench_kenn_bench.py"]) is True
+    assert pr_smoke.is_non_engine_only(["benchmarks/clickbench/benchdb_runner.py", "tests/tools/test_clickbench_benchdb_runner.py"]) is True
     assert pr_smoke.is_non_engine_only(["benchmarks/tpch/pr_smoke.py", "examples/basic.py", "scripts/workspace.py"]) is True
     assert pr_smoke.is_non_engine_only([]) is False
     assert pr_smoke.is_non_engine_only(["tests/python/test_sql.py", "src/sql/planner.cc"]) is False
@@ -1190,7 +1190,7 @@ def test_poll_once_skips_non_engine_prs_without_benchmarking(tmp_path: Path) -> 
 
         def list_pr_files(self, repo: str, number: int) -> list[str]:
             if number == 255:
-                return ["benchmarks/clickbench/kenn_bench.py", "tests/tools/test_clickbench_kenn_bench.py"]
+                return ["benchmarks/clickbench/benchdb_runner.py", "tests/tools/test_clickbench_benchdb_runner.py"]
             return ["docs/user/sql.md"]
 
         def get_branch_sha(self, repo: str, branch: str) -> str | None:
