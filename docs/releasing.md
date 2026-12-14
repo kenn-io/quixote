@@ -16,8 +16,8 @@ Before freezing an alpha, record these decisions in its release receipt:
 | --- | --- |
 | Distribution | `quixote-engine` for the local candidate |
 | Python import | `quixote`; incompatible with the unrelated Quixote web framework |
-| Python release version | `0.4.0`; package metadata and native `__version__` agree |
-| CMake version | Numeric release base agrees with Python (`0.4.0` here; `0.1.0` for `0.1.0a1`) |
+| Python release version | `0.4.1`; package metadata and native `__version__` agree |
+| CMake version | Numeric release base agrees with Python (`0.4.1` here; `0.1.0` for `0.1.0a1`) |
 | Source identity | Source archive filename and SHA256; Git revision and any patch identity |
 | Toolchain | Compiler, standard library, SDK, CMake/Ninja, uv, lockfile and build flags |
 | Platforms | CPython 3.11–3.14; Linux x86-64 manylinux 2.28; macOS arm64 target 15; Windows x86-64 |

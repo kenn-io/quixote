@@ -10,6 +10,23 @@ published to PyPI.
 
 ## Unreleased
 
+## 0.4.1
+
+<small>2026-12-14</small>
+
+Packaging qualification fix and benchmark/documentation updates following the
+unreleased `v0.4.0` tag.
+
+- **Wheel qualification fix.** Synced the optional Vortex test skip allowlist
+  in `scripts/wheel_manifest.py` with the three tests added in #319/#320 and
+  added PR CI skip-parity validation (#323) so all 12 Linux, macOS, and Windows
+  release wheels qualify for PyPI publication.
+- **Benchmarks & docs.** Added verified 43/43 chDB 4.5.1 ClickBench results
+  and charts across AMD EPYC 7763, Apple M5 Max, and AMD Ryzen AI 9 HX 370
+  (#325), promoted the tabbed TPC-H and ClickBench results onto the
+  documentation homepage (#324), and standardized the three-phase BenchDB
+  benchmark runners (`benchmarks/{tpch,clickbench}/benchdb_runner.py`, #326).
+
 ## 0.4.0
 
 <small>2026-12-13</small>
