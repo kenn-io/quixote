@@ -50,8 +50,14 @@ values back with `AdbcDatabaseGetOption` or `AdbcDatabaseGetOptionInt`.
 
 ## Other languages
 
-After `dbc install quixote`, the ADBC driver manager for your language loads the
-driver by the name `quixote`, without Python.
+Install the driver with [dbc](https://docs.columnar.tech/dbc/):
+
+```sh
+dbc install quixote
+```
+
+The ADBC driver manager for your language can then load it by the name
+`quixote`, without Python.
 [ADBC Quickstarts](https://github.com/columnar-tech/adbc-quickstarts) has short
 examples for C++, C#, Go, Java, JavaScript, Kotlin, R, Ruby, Rust and Scala.
 
