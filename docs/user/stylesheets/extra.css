@@ -103,6 +103,15 @@ html {
   padding-bottom: 0.15rem;
 }
 
+.md-header__button.md-logo {
+  padding: 0.25rem;
+}
+
+.md-header__button.md-logo img {
+  height: 1.55rem;
+  width: 1.55rem;
+}
+
 .md-header__title {
   font-weight: 650;
   letter-spacing: -0.02em;

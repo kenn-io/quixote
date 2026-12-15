@@ -32,7 +32,7 @@ nav = [
 
 [project.theme]
 logo = "assets/logo.svg"
-favicon = "assets/logo.svg"
+favicon = "assets/favicon.svg"
 features = [
   "content.action.copy",
   "content.code.copy",

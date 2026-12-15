@@ -1,4 +1,4 @@
-# Quixote
+# <img src="docs/user/assets/logo.svg" alt="" width="34" height="34" align="absmiddle">&nbsp;Quixote
 
 [![Docs](https://img.shields.io/badge/docs-quixote.sh-0f766e)](https://quixote.sh/)
 [![Python](https://img.shields.io/badge/python-3.11%E2%80%933.14-3776ab)](https://quixote.sh/installation/)
