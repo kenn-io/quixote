@@ -558,6 +558,21 @@ html {
    Hero, action buttons, and benchmark chart frames
    ========================================================================== */
 
+.md-typeset h1:has(+ .qx-hero) {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.36em;
+}
+
+.md-typeset h1:has(+ .qx-hero)::before {
+  content: "";
+  display: inline-block;
+  width: 1.08em;
+  height: 1.08em;
+  flex: 0 0 auto;
+  background: url("../assets/logo.svg") no-repeat center / contain;
+}
+
 .qx-hero {
   padding: 0.15rem 0 0.55rem;
 }
