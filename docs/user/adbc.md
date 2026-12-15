@@ -3,7 +3,7 @@
 Quixote ships an [ADBC](https://arrow.apache.org/adbc/) 1.1 driver, so programs and
 tools in many languages can run [SQL](sql.md) on Quixote and receive Arrow results.
 Install it from the ADBC driver registry with `dbc install quixote`, or use the copy
-inside the Python package. The driver is a standalone library; it does not load
+that comes with the Python package. The driver is a standalone library; it does not load
 Python, Arrow C++ or Parquet libraries.
 
 ## Python
@@ -72,8 +72,9 @@ databow --driver quixote --query "SELECT count(*) FROM read_parquet('data.parque
 databow --uri quixote://
 ```
 
-To use the driver inside the Python package instead, run
-`python -m quixote.adbc install`. It writes `quixote.toml` to your user ADBC
+If you installed the Python package rather than using dbc, run
+`python -m quixote.adbc install` so these tools can find the driver that comes
+with it. It writes `quixote.toml` to your user ADBC
 driver directory (`~/.config/adbc/drivers` on Linux,
 `~/Library/Application Support/ADBC/Drivers` on macOS, and
 `%LOCALAPPDATA%\ADBC\Drivers` on Windows), replacing the manifest that `dbc`
