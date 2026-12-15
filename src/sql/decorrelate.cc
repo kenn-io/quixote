@@ -2625,6 +2625,10 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (!ast.args.empty()) Fail(ast.pos, "PI takes no arguments");
         return {Lit(std::numbers::pi), Type::Float64, false, nullptr};
       }
+      if (fn == "version") {
+        if (!ast.args.empty()) Fail(ast.pos, "VERSION takes no arguments");
+        return {LitUtf8(QUIXOTE_VERSION), Type::Utf8, false, nullptr};
+      }
 
       // Date / time functions
       if (fn == "current_date" || fn == "today") {

@@ -89,6 +89,9 @@ add_library(quixote_core STATIC src/error.cc src/memory.cc src/batch.cc src/nest
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
   src/sql/decorrelate.cc src/sql/planner.cc)
 add_library(Quixote::core ALIAS quixote_core)
+# Only the SQL binder needs the release string; keep version bumps from rebuilding all of core.
+set_property(SOURCE src/sql/decorrelate.cc APPEND PROPERTY COMPILE_DEFINITIONS
+  QUIXOTE_VERSION="${quixote_python_version}")
 set_target_properties(quixote_core PROPERTIES EXPORT_NAME core)
 target_compile_features(quixote_core PUBLIC cxx_std_20)
 target_link_libraries(quixote_core PUBLIC Quixote::thread_pool Threads::Threads)

@@ -185,7 +185,8 @@ yet. An unsupported form raises `NotImplementedError` or `ValueError`.
 - `greatest(...)` and `least(...)` ignore nulls unless every argument is null,
   matching DuckDB and PostgreSQL. `ifnull(a, b)` and `nvl(a, b)` alias
   `coalesce(a, b)`, `iff(c, a, b)` aliases `if(c, a, b)`, and `typeof(x)`
-  returns the expression's SQL type name.
+  returns the expression's SQL type name. `version()` returns the Quixote
+  release as a `VARCHAR`, the same string as Python's `quixote.__version__`.
 - `TRY_CAST(x AS type)` supports the same source/target pairs as `CAST` and
   returns `NULL` wherever Quixote's `CAST` raises a conversion, overflow, or
   parse error, while keeping errors from `x` itself. Non-literal string columns
