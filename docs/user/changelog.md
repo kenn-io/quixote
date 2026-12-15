@@ -10,6 +10,34 @@ published to PyPI.
 
 ## Unreleased
 
+## 0.5.0
+
+<small>2026-12-14</small>
+
+32–64 core Parquet and execution scaling improvements, Vortex scan and
+aggregation optimizations across 8–64 cores, and public-repository PR benchmark
+hardening across 17 merged pull requests since 0.4.1.
+
+- **32–64 core Parquet & engine scaling.** Split large Parquet row groups across
+  workers when row-group pruning leaves cores idle (#343), reduced 64-core
+  contention in radix grouping, memory claims, and ordered pipelines (#339),
+  coalesced shared join inputs to shorten multi-way join replay (#340), cut peak
+  working memory for dense group counts across many worker contexts (#342), and
+  kept narrow integer `AVG` totals inline in group accumulators (#344).
+- **Vortex scan, filter & grouping performance.** Pushed selective filters
+  before row export (#332), deferred payload reads until selective filters pass
+  (#333), filtered Vortex string views before copying selected rows (#334),
+  reduced copying on high-pass scans (#335), switched non-wrapped budget balance
+  reads to lock-free checks (#336), sped up Vortex decimal scans, fixed-width
+  aggregates, grouping, and distinct counts (#331, #337, #338), reduced Vortex
+  memory use and fixed the customer join order in TPC-H Q18 (#330), and added
+  Vortex user documentation and 8–64 core format comparison charts (#329, #341).
+- **Benchmark poller hardening.** Updated `benchmarks/tpch/pr_smoke.py` to match
+  both head and base repositories against the configured target repository and
+  require live `admin`, `maintain`, or `write` collaborator permission for
+  GitHub `User` accounts before tracking, fetching, or running PR benchmarks
+  (#328).
+
 ## 0.4.1
 
 <small>2026-12-14</small>

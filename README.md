@@ -10,7 +10,7 @@ C++20, and you can call it from Python or C++. Build a query by chaining
 methods such as `filter`, `join` and `group_by`, or by writing SQL. Quixote
 runs it on as many threads as you give it, and also ships an ADBC driver.
 
-Quixote is an alpha release (`0.4.1`), and its APIs will change.
+Quixote is an alpha release (`0.5.0`), and its APIs will change.
 Documentation is at [quixote.sh](https://quixote.sh/).
 
 ## Built by coding agents, and open to yours
