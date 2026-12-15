@@ -22,7 +22,7 @@
   <line x1="64" y1="350" x2="584" y2="350" stroke="#71717a" stroke-width="1"/>
   <text x="324.0" y="386" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#52525b">Physical cores (threads)</text>
   <clipPath id="cb-plot"><rect x="64" y="92" width="520" height="258"/></clipPath>
-  <line x1="64.0" y1="144.9" x2="584.0" y2="377.9" clip-path="url(#cb-plot)" stroke="#0f766e" stroke-opacity="0.35" stroke-width="1.5" stroke-dasharray="1,4" stroke-linecap="round"/>
+  <line x1="64.0" y1="145.9" x2="584.0" y2="378.9" clip-path="url(#cb-plot)" stroke="#0f766e" stroke-opacity="0.35" stroke-width="1.5" stroke-dasharray="1,4" stroke-linecap="round"/>
   <line x1="526" y1="30" x2="550" y2="30" stroke="#0f766e" stroke-opacity="0.5" stroke-width="1.5" stroke-dasharray="1,4" stroke-linecap="round"/>
   <text x="556" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#71717a">Quixote SQL with perfect scaling</text>
   <path d="M64.0 165.0L237.3 229.4L410.7 278.6L584.0 296.0" fill="none" stroke="#d97706" stroke-width="2" stroke-linejoin="round" stroke-dasharray="8,3"/>
@@ -40,20 +40,20 @@
   <rect x="233.3" y="183.0" width="8.0" height="8.0" rx="1" fill="#52525b" stroke="#fafafa" stroke-width="2"/>
   <rect x="406.7" y="242.7" width="8.0" height="8.0" rx="1" fill="#52525b" stroke="#fafafa" stroke-width="2"/>
   <rect x="580.0" y="272.3" width="8.0" height="8.0" rx="1" fill="#52525b" stroke="#fafafa" stroke-width="2"/>
-  <path d="M64.0 144.9L237.3 200.0L410.7 242.3L584.0 256.3" fill="none" stroke="#0f766e" stroke-width="2.5" stroke-linejoin="round"/>
-  <circle cx="64.0" cy="144.9" r="4.0" fill="#0f766e" stroke="#fafafa" stroke-width="2"/>
-  <circle cx="237.3" cy="200.0" r="4.0" fill="#0f766e" stroke="#fafafa" stroke-width="2"/>
-  <circle cx="410.7" cy="242.3" r="4.0" fill="#0f766e" stroke="#fafafa" stroke-width="2"/>
-  <circle cx="584.0" cy="256.3" r="4.0" fill="#0f766e" stroke="#fafafa" stroke-width="2"/>
+  <path d="M64.0 145.9L237.3 205.0L410.7 252.0L584.0 276.4" fill="none" stroke="#0f766e" stroke-width="2.5" stroke-linejoin="round"/>
+  <circle cx="64.0" cy="145.9" r="4.0" fill="#0f766e" stroke="#fafafa" stroke-width="2"/>
+  <circle cx="237.3" cy="205.0" r="4.0" fill="#0f766e" stroke="#fafafa" stroke-width="2"/>
+  <circle cx="410.7" cy="252.0" r="4.0" fill="#0f766e" stroke="#fafafa" stroke-width="2"/>
+  <circle cx="584.0" cy="276.4" r="4.0" fill="#0f766e" stroke="#fafafa" stroke-width="2"/>
   <text x="598" y="249.2" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#52525b">DataFusion</text>
   <text x="698" y="249.2" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#52525b">12.74s</text>
-  <text x="598" y="264.2" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#0f766e">Quixote SQL</text>
-  <text x="698" y="264.2" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#0f766e">11.54s</text>
   <text x="598" y="280.3" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#52525b">DuckDB</text>
   <text x="698" y="280.3" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#52525b">9.65s</text>
-  <text x="598" y="300.0" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#52525b">chDB</text>
-  <text x="698" y="300.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#52525b">8.10s</text>
+  <text x="598" y="295.3" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#0f766e">Quixote SQL</text>
+  <text x="698" y="295.3" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#0f766e">9.64s</text>
+  <text x="598" y="310.3" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#52525b">chDB</text>
+  <text x="698" y="310.3" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#52525b">8.10s</text>
   <text x="24" y="402" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717a">Measured by benchmarks/clickbench/suite.py · median of 3 timed runs per query · one thread per pinned physical core</text>
   <text x="24" y="418" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717a">other processes used at most 0.2% of those cores · labels show 64-core totals · 43/43 verified</text>
-  <text x="24" y="434" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717a">Quixote SQL 95e5d5f · DuckDB 2.0.1 · DataFusion 55.0.0 · chDB 4.5.1</text>
+  <text x="24" y="434" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717a">Quixote SQL faa130c · DuckDB 2.0.1 · DataFusion 55.0.0 · chDB 4.5.1</text>
 </svg>

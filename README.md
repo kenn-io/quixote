@@ -39,12 +39,12 @@ DataFusion, and chDB (embedded ClickHouse) take unmodified SQL and plan every
 query themselves from scratch. **Quixote (plans)** runs hand-written physical
 plans, and Polars runs hand-written `LazyFrame` queries through its lazy
 optimizer. Both Quixote rows pass all 22 queries inside the same 8 GiB
-per-query memory budget (peaking at 2.4 GiB for both SQL and plans).
+per-query memory budget (peaking at 1.8 GiB for SQL and 1.4 GiB for plans).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://quixote.sh/assets/tpch-sf100-64c-summary-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="https://quixote.sh/assets/tpch-sf100-64c-summary-light.svg">
-  <img alt="TPC-H SF 100 total time at 64 cores: Quixote SQL (13.69 s), DuckDB 2.0.1 (30.15 s), DataFusion 55.0 (52.11 s), chDB 4.5.1 (54.04 s) on SQL; Quixote plans (10.93 s), Polars 2.2.0 plans (15.92 s) on hand-written plans" src="https://quixote.sh/assets/tpch-sf100-64c-summary-light.svg" width="760">
+  <img alt="TPC-H SF 100 total time at 64 cores: Quixote SQL (13.01 s), DuckDB 2.0.1 (30.15 s), DataFusion 55.0 (52.11 s), chDB 4.5.1 (54.04 s) on SQL; Quixote plans (10.71 s), Polars 2.2.0 plans (15.92 s) on hand-written plans" src="https://quixote.sh/assets/tpch-sf100-64c-summary-light.svg" width="760">
 </picture>
 
 <picture>
@@ -65,13 +65,13 @@ answer checked against reference results (`other_cpu <= 0.25%`).
 
 | Cores | Quixote (plans) | Quixote (SQL) | Polars 2.2.0 (plans) | DuckDB 2.0.1 (SQL) | DataFusion 55.0 (SQL) | chDB 4.5.1 (SQL) |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 64 | 10.93 s | 13.69 s | 15.92 s | 30.15 s | 52.11 s | 54.04 s |
-| 32 | 15.09 s | 17.80 s | 22.83 s | 37.69 s | 57.26 s | 68.97 s |
-| 16 | 26.84 s | 29.38 s | 41.58 s | 58.30 s | 91.49 s | 109.00 s |
-| 8 | 48.60 s | 52.88 s | 78.21 s | 98.98 s | 160.86 s | 192.93 s |
-| 4 | 94.65 s | 101.93 s | 147.45 s | 179.84 s | 283.60 s | 366.17 s |
-| 2 | 186.54 s | 199.45 s | 282.10 s | 343.63 s | timed out (90 min) | 700.87 s |
-| 1 | 370.30 s | 395.97 s | 543.98 s | 648.16 s | not run | timed out (90 min) |
+| 64 | 10.71 s | 13.01 s | 15.92 s | 30.15 s | 52.11 s | 54.04 s |
+| 32 | 14.99 s | 17.40 s | 22.83 s | 37.69 s | 57.26 s | 68.97 s |
+| 16 | 26.48 s | 29.12 s | 41.58 s | 58.30 s | 91.49 s | 109.00 s |
+| 8 | 48.45 s | 52.83 s | 78.21 s | 98.98 s | 160.86 s | 192.93 s |
+| 4 | 94.47 s | 101.62 s | 147.45 s | 179.84 s | 283.60 s | 366.17 s |
+| 2 | 186.16 s | 198.79 s | 282.10 s | 343.63 s | timed out (90 min) | 700.87 s |
+| 1 | 367.96 s | 393.61 s | 543.98 s | 648.16 s | not run | timed out (90 min) |
 
 The [benchmarks page](https://quixote.sh/benchmarks/) includes the per-query
 [hand-written plans vs. SQL comparison](https://quixote.sh/benchmarks/#hand-written-plans-vs-sql-sf-100-64-cores),

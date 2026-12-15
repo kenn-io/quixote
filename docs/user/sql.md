@@ -331,12 +331,12 @@ The SQL frontend runs six main optimization passes:
 - **Top-K fusion.** Fuses `ORDER BY ... LIMIT` into a bounded top-K operator
   even when sort keys are not selected.
 
-In the verified SF 100 `suite.py` sweep at commit `95e5d5f` (64 cores, default
-8 GiB per-query budget), unmodified SQL finishes all 22 TPC-H queries in
-**13.69 s** (2.4 GiB peak on Q13). That is 2.20x faster than DuckDB 2.0.1
-(30.15 s), 3.81x faster than DataFusion 55.0 (52.11 s), and 3.95x faster than
+In the verified SF 100 `suite.py` sweep at Quixote 0.5.0 (`faa130c`, 64 cores,
+default 8 GiB per-query budget), unmodified SQL finishes all 22 TPC-H queries
+in **13.01 s** (1.8 GiB peak on Q09). That is 2.32x faster than DuckDB 2.0.1
+(30.15 s), 4.00x faster than DataFusion 55.0 (52.11 s), and 4.15x faster than
 chDB 4.5.1 (54.04 s), beating all three on every query, with 20 of 22 queries
-within 1.5x of Quixote's hand-written plans (10.93 s, 2.4 GiB peak).
+within 1.5x of Quixote's hand-written plans (10.71 s, 1.4 GiB peak).
 
 <div class="qx-chart" markdown>
 ![TPC-H SF 100 per-query latency at 64 cores for Q01 through Q22 comparing Quixote hand-written plans, Quixote SQL, and DuckDB 2.0.1 SQL](assets/tpch-sf100-64c-queries-light.svg#only-light)
@@ -351,9 +351,9 @@ for the per-query numbers and 1 to 64 core scaling.
 - **Metadata-only cardinality estimates.** Cost-based join ordering currently
   uses Parquet row-group metadata without column histograms or distinct-value
   sketches.
-- **Remaining 1.25x gap to hand-written plans.** Twenty of 22 TPC-H queries run
+- **Remaining 1.21x gap to hand-written plans.** Twenty of 22 TPC-H queries run
   within 1.5x of hand-written plans at SF 100. The largest remaining gaps are
-  Q18 (2.2x, 0.70 s vs. 0.32 s) and Q21 (1.8x, 1.72 s vs. 0.97 s), tracked in
+  Q18 (2.0x, 0.67 s vs. 0.33 s) and Q21 (2.0x, 1.71 s vs. 0.87 s), tracked in
   [#119](https://github.com/kenn-io/quixote/issues/119) (see
   [Contribute with your agent](contribute.md)).
 - **Thread stack depth.** Deeply nested SQL queries need about 1.5 MiB of

@@ -229,8 +229,8 @@ query results, CPU placement and background CPU use.
 
 ```sh
 uv run --no-sync python scripts/render_benchmark_charts.py --format-comparison \
-  build/benchmark-data/tpch/sf100-scaling/2026-12-14-c9653b65-formats \
-  build/benchmark-data/clickbench/epyc-7763/2026-12-14-c9653b65-formats
+  build/benchmark-data/tpch/sf100-scaling/2026-12-14-faa130c-formats \
+  build/benchmark-data/clickbench/epyc-7763/2026-12-14-faa130c-formats
 ```
 
 ## Known gaps

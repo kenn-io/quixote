@@ -18,31 +18,31 @@
   <text x="590.0" y="294" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#71717a">60s</text>
   <text x="24" y="82" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="700" letter-spacing="0.06em" fill="#71717a">UNMODIFIED SQL</text>
   <text x="142" y="104" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#0369a1">Quixote SQL</text>
-  <rect x="152" y="92" width="127.8" height="16" rx="4" fill="#0284c7"/>
-  <text x="287.8" y="104" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#0369a1">17.51 s</text>
-  <text x="344.2" y="104" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717a">1.7 GiB peak</text>
+  <rect x="152" y="92" width="125.5" height="16" rx="4" fill="#0284c7"/>
+  <text x="285.5" y="104" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#0369a1">17.19 s</text>
+  <text x="341.9" y="104" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717a">1.7 GiB peak</text>
   <text x="142" y="130" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#09090b">DuckDB 2.0.1</text>
   <rect x="152" y="118" width="198.2" height="16" rx="4" fill="#52525b"/>
   <text x="358.2" y="130" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="500" fill="#52525b">27.15 s</text>
-  <text x="414.6" y="130" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717a">1.55x</text>
+  <text x="414.6" y="130" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717a">1.58x</text>
   <text x="142" y="156" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#09090b">DataFusion 55.0.0</text>
   <rect x="152" y="144" width="302.9" height="16" rx="4" fill="#a1a1aa"/>
   <text x="462.9" y="156" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="500" fill="#52525b">41.49 s</text>
-  <text x="519.3" y="156" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717a">2.37x</text>
+  <text x="519.3" y="156" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717a">2.41x</text>
   <text x="142" y="182" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#09090b">chDB 4.5.1</text>
   <rect x="152" y="170" width="389.2" height="16" rx="4" fill="#d97706"/>
   <text x="549.2" y="182" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="500" fill="#52525b">53.32 s</text>
-  <text x="605.6" y="182" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717a">3.05x</text>
+  <text x="605.6" y="182" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717a">3.10x</text>
   <line x1="24" y1="194" x2="736" y2="194" stroke="#e4e4e7" stroke-width="1"/>
   <text x="24" y="210" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="700" letter-spacing="0.06em" fill="#71717a">HAND-WRITTEN PLANS</text>
   <text x="142" y="232" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#0f766e">Quixote plans</text>
-  <rect x="152" y="220" width="118.6" height="16" rx="4" fill="#0f766e"/>
-  <text x="278.6" y="232" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#0f766e">16.25 s</text>
-  <text x="335.0" y="232" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717a">1.3 GiB peak</text>
+  <rect x="152" y="220" width="116.1" height="16" rx="4" fill="#0f766e"/>
+  <text x="276.1" y="232" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#0f766e">15.90 s</text>
+  <text x="332.5" y="232" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717a">1.3 GiB peak</text>
   <text x="142" y="258" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#09090b">Polars 2.2.0 plans</text>
   <rect x="152" y="246" width="159.5" height="16" rx="4" fill="#7c3aed"/>
   <text x="319.5" y="258" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="500" fill="#52525b">21.85 s</text>
-  <text x="375.9" y="258" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717a">1.34x</text>
+  <text x="375.9" y="258" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717a">1.37x</text>
   <text x="24" y="318" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717a">Measured by benchmarks/tpch/suite.py · OS thread scheduling (macOS) · 22/22 verified</text>
-  <text x="24" y="334" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717a">Quixote 95e5d5f (8 GiB/query budget) · Polars 2.2.0 · DuckDB 2.0.1 · chDB 4.5.1 · DataFusion 55.0.0</text>
+  <text x="24" y="334" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717a">Quixote faa130c (8 GiB/query budget) · Polars 2.2.0 · DuckDB 2.0.1 · chDB 4.5.1 · DataFusion 55.0.0</text>
 </svg>
