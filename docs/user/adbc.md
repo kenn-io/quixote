@@ -118,6 +118,11 @@ tables with `CREATE TABLE ... AS`. A statement that returns no rows reports a
 
 ## C and C++
 
-Link `Quixote::adbc` and pass `QuixoteAdbcDriverInit` to a driver manager, or
-load `libquixote_adbc` from the SDK's library directory. Include
-`<quixote/adbc.h>`; it includes the standard `<arrow-adbc/adbc.h>`.
+C and C++ programs can load the driver from `dbc install quixote` by name, like
+[other languages](#other-languages). To build the driver into your program
+instead of loading a shared library at run time, link the static
+`Quixote::adbc` target from the [C++ SDK](installation.md#c20-sdk) and pass
+`QuixoteAdbcDriverInit` to the driver manager with
+`AdbcDriverManagerDatabaseSetInitFunc`. Include `<quixote/adbc.h>`; it includes
+the standard `<arrow-adbc/adbc.h>`. The SDK also installs the shared library
+`libquixote_adbc` in its library directory, which you can load by path.
