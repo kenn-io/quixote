@@ -33,6 +33,19 @@ uv run --no-project --python .venv/bin/python python -I examples/getting_started
 The standard wheel and the source build above omit Vortex. To work with
 [Vortex files](vortex.md), build Quixote with the optional Vortex component.
 
+## ADBC driver
+
+To run SQL on Quixote from another language or an ADBC tool, install the
+standalone driver from the ADBC driver registry with
+[dbc](https://docs.columnar.tech/dbc/):
+
+```sh
+dbc install quixote
+```
+
+Any ADBC driver manager can then load it by the name `quixote`, without Python.
+See [ADBC](adbc.md) for examples. The Python wheel also includes the driver.
+
 ## C++20 SDK
 
 Requires CMake 3.28 or later and a C++20 toolchain. Standalone SDKs are qualified for Linux and macOS (the Windows SDK is not yet qualified). The SDK installs static libraries and its C++ ABI may change between revisions.

@@ -235,7 +235,8 @@ optional Vortex component to use local files in Python, SQL or C++.
 
 **Plans SQL and speaks ADBC.** Write PostgreSQL-style queries, views, tables,
 and `COPY ... TO` Parquet with the [SQL frontend](sql.md), or connect from
-external tools through the bundled [ADBC 1.1 driver](adbc.md). The
+other languages and tools through the [ADBC 1.1 driver](adbc.md), which installs
+with `dbc install quixote`. The
 [SQL optimizer](sql.md#query-optimizer) reorders joins from Parquet metadata,
 prunes columns top-down, scopes correlated subqueries, and pushes `BETWEEN` and
 `OR` predicates into Parquet scans.
