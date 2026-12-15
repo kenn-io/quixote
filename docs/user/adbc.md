@@ -58,8 +58,9 @@ dbc install quixote
 
 The ADBC driver manager for your language can then load it by the name
 `quixote`, without Python.
-[ADBC Quickstarts](https://github.com/columnar-tech/adbc-quickstarts) has short
-examples for C++, C#, Go, Java, JavaScript, Kotlin, R, Ruby, Rust and Scala.
+[ADBC Quickstarts](https://github.com/columnar-tech/adbc-quickstarts/tree/by-database/quixote)
+has short examples for C++, C#, Go, Java, JavaScript, Kotlin, R, Ruby, Rust and
+Scala.
 
 ## Other ADBC tools
 

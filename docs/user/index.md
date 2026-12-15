@@ -166,7 +166,7 @@ AI 9 HX 370 mini-PC with 28 GiB of RAM.
 
         Once installed with [dbc](https://docs.columnar.tech/dbc/), any ADBC
         driver manager can load `quixote` directly. See
-        [ADBC Quickstarts](https://github.com/columnar-tech/adbc-quickstarts)
+        [ADBC Quickstarts](https://github.com/columnar-tech/adbc-quickstarts/tree/by-database/quixote)
         to use it in 9+ other languages (C++, C#, Go, Java, JavaScript/TypeScript,
         Kotlin, R, Ruby, Rust, and Scala).
 
