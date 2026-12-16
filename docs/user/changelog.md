@@ -10,6 +10,25 @@ published to PyPI.
 
 ## Unreleased
 
+## 0.5.1
+
+<small>2026-12-16</small>
+
+Adds the SQL `version()` built-in, documents installing the standalone ADBC
+driver with `dbc`, publishes the `0.5.0` multi-host benchmark charts, and adds
+the Quixote logo and favicon across 5 merged pull requests since 0.5.0.
+
+- **SQL `version()` function.** Added a zero-argument, case-insensitive
+  `version()` scalar function returning the Quixote release string as `VARCHAR`,
+  matching `quixote.__version__` (#346).
+- **ADBC `dbc` installation guide.** Documented installing the standalone ADBC
+  driver with `dbc install quixote` and using it across languages via ADBC
+  Quickstarts, alongside a runnable `examples/adbc_dbc.py` example (#349).
+- **Published `0.5.0` benchmark charts and branding.** Refreshed the published
+  TPC-H SF 100 and ClickBench charts and documentation across AMD EPYC 7763,
+  Apple M5 Max, and AMD Ryzen AI 9 HX 370 for `0.5.0` (#347), and added the
+  slatted-windmill logo and favicon to the documentation site (#350, #351).
+
 ## 0.5.0
 
 <small>2026-12-14</small>
