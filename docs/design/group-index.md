@@ -2,7 +2,7 @@
 type: Explanation
 title: "Group lookup on x86 and Apple Silicon"
 description: "Evaluate group lookup algorithms for x86 and Apple Silicon."
-generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+generated: { by: codex/gpt-6.1-terra, at: "2026-12-19T08:30:48Z" }
 ---
 
 # Group lookup on x86 and Apple Silicon

@@ -2,7 +2,7 @@
 type: Explanation
 title: "Date32 query slice"
 description: "Design Date32 storage and execution for Arrow and Parquet queries."
-generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+generated: { by: codex/gpt-6.1-terra, at: "2026-12-19T08:30:48Z" }
 ---
 
 # Date32 query slice

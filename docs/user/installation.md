@@ -2,7 +2,7 @@
 type: Guide
 title: "Installation"
 description: "Install the Python package or C++ SDK and verify the installation."
-generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+generated: { by: codex/gpt-6.1-terra, at: "2026-12-19T08:30:48Z" }
 ---
 
 # Installation

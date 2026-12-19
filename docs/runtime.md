@@ -2,7 +2,7 @@
 type: Reference
 title: "Runtime and scheduling"
 description: "Describe runtime pools, sessions, scheduling and cancellation."
-generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+generated: { by: codex/gpt-6.1-terra, at: "2026-12-19T08:30:48Z" }
 ---
 
 # Runtime and scheduling

@@ -2,7 +2,7 @@
 type: Explanation
 title: "Vortex file support"
 description: "Propose Vortex file support for the query engine."
-generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+generated: { by: codex/gpt-6.1-terra, at: "2026-12-19T08:30:48Z" }
 ---
 
 # Vortex file support

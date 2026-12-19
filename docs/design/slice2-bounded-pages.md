@@ -2,7 +2,7 @@
 type: Explanation
 title: "Bounded Parquet input implementation plan"
 description: "Plan bounded Parquet input for the second engine slice."
-generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+generated: { by: codex/gpt-6.1-terra, at: "2026-12-19T08:30:48Z" }
 ---
 
 # Bounded Parquet input implementation plan

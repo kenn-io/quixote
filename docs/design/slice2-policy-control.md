@@ -2,7 +2,7 @@
 type: Explanation
 title: "Slice 2: page scheduler policy control"
 description: "Plan policy controls for the Parquet page scheduler."
-generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+generated: { by: codex/gpt-6.1-terra, at: "2026-12-19T08:30:48Z" }
 ---
 
 # Slice 2: page scheduler policy control

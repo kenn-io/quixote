@@ -2,7 +2,7 @@
 type: Explanation
 title: "Bounded Parquet query sink"
 description: "Describe the bounded Parquet query sink and its serial writer checkpoint."
-generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+generated: { by: codex/gpt-6.1-terra, at: "2026-12-19T08:30:48Z" }
 ---
 
 # Bounded Parquet query sink

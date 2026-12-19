@@ -2,7 +2,7 @@
 type: Explanation
 title: "Optional TBB executor"
 description: "Plan an optional TBB executor for the second engine slice."
-generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+generated: { by: codex/gpt-6.1-terra, at: "2026-12-19T08:30:48Z" }
 ---
 
 # Optional TBB executor

@@ -2,7 +2,7 @@
 type: Explanation
 title: "Late-materialized top-K"
 description: "Design late materialization for top-K queries to avoid reading unused payload columns."
-generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+generated: { by: codex/gpt-6.1-terra, at: "2026-12-19T08:30:48Z" }
 ---
 
 # Late-materialized top-K
