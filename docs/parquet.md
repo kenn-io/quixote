@@ -1,3 +1,10 @@
+---
+type: Reference
+title: "Parquet reads and writes"
+description: "Describe the optional Parquet reader and writer and their query interfaces."
+generated: { by: codex/gpt-6.2-astra, at: "2026-11-29T22:40:03Z" }
+---
+
 # Parquet reads and writes
 
 The optional component turns a local Parquet file into the normal query API:

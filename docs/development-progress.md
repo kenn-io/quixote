@@ -1,3 +1,10 @@
+---
+type: Reference
+title: "Development status"
+description: "Record development status and qualification progress for the query engine."
+generated: { by: codex/gpt-6.3-astra, at: "2026-12-15T00:49:40Z" }
+---
+
 # Development status
 
 Quixote is an experimental C++20 query engine for Apache Arrow data and local

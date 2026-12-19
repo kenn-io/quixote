@@ -1,3 +1,10 @@
+---
+type: Reference
+title: "Quixote development goal"
+description: "Describe the active development goal and delivery priorities for Quixote."
+generated: { by: human:wesm, at: "2026-12-03T19:14:11Z" }
+---
+
 # Quixote development goal
 
 Established 2026-10-22. Reoriented 2026-11-10; delivery queue refreshed
