@@ -2,7 +2,7 @@
 type: Guide
 title: "Python"
 description: "Run queries over PyArrow data using the Python API."
-generated: { by: unknown/unknown, at: "2026-12-14T15:30:12Z" }
+generated: { by: human:wesm, at: "2026-12-14T15:30:12Z" }
 ---
 
 # Python

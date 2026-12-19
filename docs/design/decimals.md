@@ -2,7 +2,7 @@
 type: Explanation
 title: "Exact decimal execution"
 description: "Design exact decimal execution for analytical queries over real data."
-generated: { by: unknown/unknown, at: "2026-11-11T15:12:29Z", x-time-estimated: true }
+generated: { by: human:wesm, at: "2026-11-11T15:12:29Z" }
 ---
 
 # Exact decimal execution

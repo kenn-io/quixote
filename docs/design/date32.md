@@ -2,7 +2,7 @@
 type: Explanation
 title: "Date32 query slice"
 description: "Design Date32 storage and execution for Arrow and Parquet queries."
-generated: { by: unknown/unknown, at: "2026-11-11T15:12:29Z", x-time-estimated: true }
+generated: { by: human:wesm, at: "2026-11-11T15:12:29Z" }
 ---
 
 # Date32 query slice

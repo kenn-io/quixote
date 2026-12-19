@@ -2,7 +2,7 @@
 type: Guide
 title: "C++"
 description: "Use the C++20 SDK to query Arrow data."
-generated: { by: unknown/unknown, at: "2026-12-06T02:59:40Z" }
+generated: { by: human:wesm, at: "2026-12-06T02:59:40Z" }
 ---
 
 # C++

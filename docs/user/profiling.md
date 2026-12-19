@@ -2,7 +2,7 @@
 type: Guide
 title: "Profile a query"
 description: "Profile query operators and inspect execution measurements."
-generated: { by: unknown/unknown, at: "2026-12-14T15:30:12Z" }
+generated: { by: human:wesm, at: "2026-12-14T15:30:12Z" }
 ---
 
 # Profile a query

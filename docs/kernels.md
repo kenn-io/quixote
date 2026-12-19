@@ -2,7 +2,7 @@
 type: Reference
 title: "Expression kernels"
 description: "Describe batch expression evaluation and supported kernel operations."
-generated: { by: unknown/unknown, at: "2026-11-11T15:12:29Z", x-time-estimated: true }
+generated: { by: human:wesm, at: "2026-11-11T15:12:29Z" }
 ---
 
 # Expression kernels

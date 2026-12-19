@@ -2,7 +2,7 @@
 type: Reference
 title: "Quixote development goal"
 description: "Describe the active development goal and delivery priorities for Quixote."
-generated: { by: unknown/unknown, at: "2026-12-03T19:14:11Z" }
+generated: { by: human:wesm, at: "2026-12-03T19:14:11Z" }
 ---
 
 # Quixote development goal

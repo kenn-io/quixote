@@ -2,7 +2,7 @@
 type: Explanation
 title: "Collection completion without a second worker handoff"
 description: "Reduce runtime handoff delays by completing collections without a second worker handoff."
-generated: { by: unknown/unknown, at: "2026-12-03T19:14:11Z" }
+generated: { by: human:wesm, at: "2026-12-03T19:14:11Z" }
 ---
 
 # Collection completion without a second worker handoff

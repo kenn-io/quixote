@@ -2,7 +2,7 @@
 type: Reference
 title: "Runtime and scheduling"
 description: "Describe runtime pools, sessions, scheduling and cancellation."
-generated: { by: unknown/unknown, at: "2026-11-11T15:12:29Z", x-time-estimated: true }
+generated: { by: human:wesm, at: "2026-11-11T15:12:29Z" }
 ---
 
 # Runtime and scheduling

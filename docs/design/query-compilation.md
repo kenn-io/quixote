@@ -2,7 +2,7 @@
 type: Explanation
 title: "Query compilation"
 description: "Describe optional ahead-of-time compilation of physical query plans."
-generated: { by: unknown/unknown, at: "2026-11-11T15:12:29Z", x-time-estimated: true }
+generated: { by: human:wesm, at: "2026-11-11T15:12:29Z" }
 ---
 
 # Query compilation
