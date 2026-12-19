@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Parallel resumable contexts"
+description: "Explains parallel resumable contexts in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Parallel resumable contexts
 
 Implementation scope 2026-10-18. Continue the approved

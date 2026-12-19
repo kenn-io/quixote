@@ -1,3 +1,10 @@
+---
+type: Guide
+title: "Installation"
+description: "Covers installation in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Installation
 
 Install `quixote-engine` in its own virtual environment and import it as `quixote`. An unrelated web framework uses the same import name.

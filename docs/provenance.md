@@ -1,3 +1,10 @@
+---
+type: Reference
+title: "Provenance and qualification"
+description: "Covers provenance and qualification in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Provenance and qualification
 
 Quixote implements its own runtime, budgeted ownership, bound expressions and

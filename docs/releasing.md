@@ -1,3 +1,10 @@
+---
+type: Guide
+title: "Alpha release preparation"
+description: "Covers alpha release preparation in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Alpha release preparation
 
 The release deliverable is one source distribution, twelve tested wheels, relocated

@@ -1,3 +1,10 @@
+---
+type: Guide
+title: "Profile a query"
+description: "Covers profile a query in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Profile a query
 
 Use `profile = query.collect(profile=True).profile`, then print

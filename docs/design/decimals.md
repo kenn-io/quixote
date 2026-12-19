@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Exact decimal execution"
+description: "Explains exact decimal execution in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Exact decimal execution
 
 The Q6 path uses real date and decimal columns from ordinary analytical files.

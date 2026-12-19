@@ -1,3 +1,10 @@
+---
+type: Reference
+title: "Arrow interchange"
+description: "Covers arrow interchange in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Arrow interchange
 
 Link `Quixote::interchange` and include `<quixote/interchange.h>`. The archive

@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Parallel Parquet preparation implementation plan"
+description: "Explains parallel parquet preparation implementation plan in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Parallel Parquet preparation implementation plan
 
 Execute inline with the executing-plans skill under #c2vs and `engine.md`.

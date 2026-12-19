@@ -1,3 +1,10 @@
+---
+type: Guide
+title: "SQL"
+description: "Covers sql in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # SQL
 
 `qe.sql(statement)` (or `session.sql(statement)` on an explicit `Session`) turns

@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Standalone numeric Parquet decoding"
+description: "Explains standalone numeric parquet decoding in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Standalone numeric Parquet decoding
 
 Execute inline under #ynrq. Keep the private-metadata snapshot as the control;

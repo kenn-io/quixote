@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Private numeric Parquet metadata"
+description: "Explains private numeric parquet metadata in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Private numeric Parquet metadata
 
 Execute inline under #ynrq. Preserve the bounded-reader checkpoint and its

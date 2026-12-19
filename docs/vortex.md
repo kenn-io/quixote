@@ -1,3 +1,10 @@
+---
+type: Reference
+title: "Vortex reads and writes"
+description: "Covers vortex reads and writes in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Vortex reads and writes
 
 The optional Vortex component reads and writes local

@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Date32 query slice"
+description: "Explains date32 query slice in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Date32 query slice
 
 Date32 is the next numeric workload increment toward Q6. It represents signed

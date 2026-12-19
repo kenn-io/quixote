@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Numeric grouped aggregation"
+description: "Explains numeric grouped aggregation in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Numeric grouped aggregation
 
 Execute inline under #fax2, using the existing C++20/PMR/exception contracts in

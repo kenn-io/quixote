@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Collection completion without a second worker handoff"
+description: "Explains collection completion without a second worker handoff in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Collection completion without a second worker handoff
 
 This private runtime change (#ympc) follows the measured #c2vs/#n7jr handoff delays.

@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Numeric Parquet corpus qualification"
+description: "Explains numeric parquet corpus qualification in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Numeric Parquet corpus qualification
 
 Continue #ynrq inline, using the standalone-decoder checkpoint as the control.

@@ -1,3 +1,10 @@
+---
+type: Reference
+title: "Queries"
+description: "Covers queries in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Queries
 
 Queries support flat nullable Int32, Int64, Float64, Utf8, Boolean, Date32 and Decimal128 columns, filtering, projection,

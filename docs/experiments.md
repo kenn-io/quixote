@@ -1,3 +1,10 @@
+---
+type: Reference
+title: "Experiments"
+description: "Covers experiments in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Experiments
 
 Run experiments with `uv run --no-sync python scripts/experiment.py`. Recipes

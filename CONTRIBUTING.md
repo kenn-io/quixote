@@ -1,3 +1,10 @@
+---
+type: Guide
+title: "Contribute with your coding agent"
+description: "Covers contribute with your coding agent in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Contribute with your coding agent
 
 Quixote is a research project as much as a query engine. It tests how far AI

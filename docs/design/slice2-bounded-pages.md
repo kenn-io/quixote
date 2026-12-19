@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Bounded Parquet input implementation plan"
+description: "Explains bounded parquet input implementation plan in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Bounded Parquet input implementation plan
 
 Execute inline under the repository instructions, including the commit policy.

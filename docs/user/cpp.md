@@ -1,3 +1,10 @@
+---
+type: Guide
+title: "C++"
+description: "Covers c++ in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # C++
 
 Use the installed SDK to query an Arrow array from a C++20 application.

@@ -1,3 +1,10 @@
+---
+type: Reference
+title: "Parquet reads and writes"
+description: "Covers parquet reads and writes in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Parquet reads and writes
 
 The optional component turns a local Parquet file into the normal query API:

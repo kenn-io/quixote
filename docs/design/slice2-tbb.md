@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Optional TBB executor"
+description: "Explains optional tbb executor in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Optional TBB executor
 
 Implementation scope 2026-10-18. This executes the approved

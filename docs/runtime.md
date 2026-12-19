@@ -1,3 +1,10 @@
+---
+type: Reference
+title: "Runtime and scheduling"
+description: "Covers runtime and scheduling in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Runtime and scheduling
 
 `Runtime::Make` creates fixed CPU and I/O pools. Sessions share those pools and

@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Query compilation"
+description: "Explains query compilation in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Query compilation
 
 Direction: Quixote should execute both interpreted and ahead-of-time (AOT)

@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Quixote Slice 1 Implementation Plan"
+description: "Explains quixote slice 1 implementation plan in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Quixote Slice 1 Implementation Plan
 
 > **For agentic workers:** Use `superpowers:executing-plans` inline. The user has

@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "SQL frontend and ADBC 1.1 API design"
+description: "Explains sql frontend and adbc 1.1 api design in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # SQL frontend and ADBC 1.1 API design
 
 Decision target: add a self-contained C++20 analytical SQL frontend and an

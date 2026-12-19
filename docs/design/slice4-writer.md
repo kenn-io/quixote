@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Bounded Parquet query sink"
+description: "Explains bounded parquet query sink in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Bounded Parquet query sink
 
 The initial serial writer described here is the preserved #fax2 checkpoint.

@@ -1,3 +1,10 @@
+---
+type: Reference
+title: "Quixote development goal"
+description: "Covers quixote development goal in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Quixote development goal
 
 Established 2026-10-22. Reoriented 2026-11-10; delivery queue refreshed

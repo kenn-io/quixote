@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Quixote: independent C++ query engine design"
+description: "Explains quixote: independent c++ query engine design in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Quixote: independent C++ query engine design
 
 Decision, 2026-10-16: Quixote is an independent, embeddable query

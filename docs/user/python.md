@@ -1,3 +1,10 @@
+---
+type: Guide
+title: "Python"
+description: "Covers python in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Python
 
 With Quixote and PyArrow installed, run `examples/getting_started.py`

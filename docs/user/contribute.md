@@ -1,3 +1,10 @@
+---
+type: Guide
+title: "Contribute with your agent"
+description: "Covers contribute with your agent in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Contribute with your agent
 
 AI coding agents wrote most of Quixote, working from the rules in the

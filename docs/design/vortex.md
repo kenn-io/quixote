@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Vortex file support"
+description: "Explains vortex file support in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Vortex file support
 
 Status: proposed 2026-12-05. Implementation and research project.

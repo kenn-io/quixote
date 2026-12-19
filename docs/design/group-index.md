@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Group lookup on x86 and Apple Silicon"
+description: "Explains group lookup on x86 and apple silicon in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Group lookup on x86 and Apple Silicon
 
 ## Current decision

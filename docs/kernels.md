@@ -1,3 +1,10 @@
+---
+type: Reference
+title: "Expression kernels"
+description: "Covers expression kernels in Quixote."
+generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
+---
+
 # Expression kernels
 
 The private evaluator handles bound int64, Boolean, Date32 and decimal expressions in
