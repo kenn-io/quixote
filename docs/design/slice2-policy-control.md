@@ -1,7 +1,7 @@
 ---
 type: Explanation
 title: "Slice 2: page scheduler policy control"
-description: "Explains slice 2: page scheduler policy control in Quixote."
+description: "Plan policy controls for the Parquet page scheduler."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

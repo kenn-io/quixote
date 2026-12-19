@@ -1,7 +1,7 @@
 ---
 type: Reference
 title: "Allocation and ownership"
-description: "Covers allocation and ownership in Quixote."
+description: "Explain query budgets, allocation ownership and memory accounting."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

@@ -1,7 +1,7 @@
 ---
 type: Reference
 title: "Experiments"
-description: "Covers experiments in Quixote."
+description: "Run and configure benchmark experiments with TOML recipes."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

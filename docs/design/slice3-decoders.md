@@ -1,7 +1,7 @@
 ---
 type: Explanation
 title: "Standalone numeric Parquet decoding"
-description: "Explains standalone numeric parquet decoding in Quixote."
+description: "Plan standalone decoding for numeric Parquet data."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

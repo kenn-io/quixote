@@ -1,7 +1,7 @@
 ---
 type: Guide
 title: "Behavior and limits"
-description: "Covers behavior and limits in Quixote."
+description: "Describe query behavior, null handling and supported limits."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

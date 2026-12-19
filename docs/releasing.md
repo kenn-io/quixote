@@ -1,7 +1,7 @@
 ---
 type: Guide
 title: "Alpha release preparation"
-description: "Covers alpha release preparation in Quixote."
+description: "Prepare and qualify source, wheel and SDK release artifacts."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

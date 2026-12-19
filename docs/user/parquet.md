@@ -1,7 +1,7 @@
 ---
 type: Guide
 title: "Parquet"
-description: "Covers parquet in Quixote."
+description: "Read and write Parquet data using the Python and C++ interfaces."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

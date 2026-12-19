@@ -1,7 +1,7 @@
 ---
 type: Explanation
 title: "Date32 query slice"
-description: "Explains date32 query slice in Quixote."
+description: "Design Date32 storage and execution for Arrow and Parquet queries."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

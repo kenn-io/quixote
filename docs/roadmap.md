@@ -1,7 +1,7 @@
 ---
 type: Reference
 title: "Installable alpha implementation plan"
-description: "Covers installable alpha implementation plan in Quixote."
+description: "Track the implementation plan and milestones for an installable alpha."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

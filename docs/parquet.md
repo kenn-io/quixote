@@ -1,7 +1,7 @@
 ---
 type: Reference
 title: "Parquet reads and writes"
-description: "Covers parquet reads and writes in Quixote."
+description: "Describe the optional Parquet reader and writer and their query interfaces."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

@@ -1,7 +1,7 @@
 ---
 type: Explanation
 title: "Vortex file support"
-description: "Explains vortex file support in Quixote."
+description: "Propose Vortex file support for the query engine."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

@@ -1,7 +1,7 @@
 ---
 type: Explanation
 title: "Bounded Parquet input implementation plan"
-description: "Explains bounded parquet input implementation plan in Quixote."
+description: "Plan bounded Parquet input for the second engine slice."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

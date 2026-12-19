@@ -1,7 +1,7 @@
 ---
 type: Guide
 title: "Vortex"
-description: "Covers vortex in Quixote."
+description: "Read and write Vortex files with a source build that enables Vortex."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

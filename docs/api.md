@@ -1,7 +1,7 @@
 ---
 type: Reference
 title: "Queries"
-description: "Covers queries in Quixote."
+description: "Query nullable columns with filters, projections and scalar or grouped aggregates."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

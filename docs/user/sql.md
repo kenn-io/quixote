@@ -1,7 +1,7 @@
 ---
 type: Guide
 title: "SQL"
-description: "Covers sql in Quixote."
+description: "Run lazy SQL queries through the Python API."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

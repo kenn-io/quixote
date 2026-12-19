@@ -1,7 +1,7 @@
 ---
 type: Guide
 title: "Contribute with your agent"
-description: "Covers contribute with your agent in Quixote."
+description: "Contribute to the project using coding agents and maintainer review."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

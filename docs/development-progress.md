@@ -1,7 +1,7 @@
 ---
 type: Reference
 title: "Development status"
-description: "Covers development status in Quixote."
+description: "Record development status and qualification progress for the query engine."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

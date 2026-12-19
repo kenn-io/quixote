@@ -1,7 +1,7 @@
 ---
 type: Explanation
 title: "SQL frontend and ADBC 1.1 API design"
-description: "Explains sql frontend and adbc 1.1 api design in Quixote."
+description: "Design an analytical SQL frontend and ADBC 1.1 driver for Quixote."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

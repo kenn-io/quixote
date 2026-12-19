@@ -1,7 +1,7 @@
 ---
 type: Guide
 title: "ADBC"
-description: "Covers adbc in Quixote."
+description: "Install and use the ADBC driver to run SQL and receive Arrow results."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

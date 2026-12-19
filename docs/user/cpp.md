@@ -1,7 +1,7 @@
 ---
 type: Guide
 title: "C++"
-description: "Covers c++ in Quixote."
+description: "Use the C++20 SDK to query Arrow data."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

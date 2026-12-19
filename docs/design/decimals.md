@@ -1,7 +1,7 @@
 ---
 type: Explanation
 title: "Exact decimal execution"
-description: "Explains exact decimal execution in Quixote."
+description: "Design exact decimal execution for analytical queries over real data."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

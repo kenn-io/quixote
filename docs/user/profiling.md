@@ -1,7 +1,7 @@
 ---
 type: Guide
 title: "Profile a query"
-description: "Covers profile a query in Quixote."
+description: "Profile query operators and inspect execution measurements."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

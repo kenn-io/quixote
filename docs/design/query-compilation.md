@@ -1,7 +1,7 @@
 ---
 type: Explanation
 title: "Query compilation"
-description: "Explains query compilation in Quixote."
+description: "Describe optional ahead-of-time compilation of physical query plans."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

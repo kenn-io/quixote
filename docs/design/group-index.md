@@ -1,7 +1,7 @@
 ---
 type: Explanation
 title: "Group lookup on x86 and Apple Silicon"
-description: "Explains group lookup on x86 and apple silicon in Quixote."
+description: "Evaluate group lookup algorithms for x86 and Apple Silicon."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

@@ -1,7 +1,7 @@
 ---
 type: Explanation
 title: "Collection completion without a second worker handoff"
-description: "Explains collection completion without a second worker handoff in Quixote."
+description: "Reduce runtime handoff delays by completing collections without a second worker handoff."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

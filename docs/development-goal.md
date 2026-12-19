@@ -1,7 +1,7 @@
 ---
 type: Reference
 title: "Quixote development goal"
-description: "Covers quixote development goal in Quixote."
+description: "Describe the active development goal and delivery priorities for Quixote."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

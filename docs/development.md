@@ -1,7 +1,7 @@
 ---
 type: Guide
 title: "Development"
-description: "Covers development in Quixote."
+description: "Set up development builds, dependencies and benchmarks."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

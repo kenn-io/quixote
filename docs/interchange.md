@@ -1,7 +1,7 @@
 ---
 type: Reference
 title: "Arrow interchange"
-description: "Covers arrow interchange in Quixote."
+description: "Use the Arrow interchange component and its C interfaces."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 

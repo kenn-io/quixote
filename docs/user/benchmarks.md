@@ -1,7 +1,7 @@
 ---
 type: Guide
 title: "Benchmarks"
-description: "Covers benchmarks in Quixote."
+description: "Compare analytical benchmark workloads and reproduce their measurements."
 generated: { by: codex/gpt-6, at: "2026-12-19T08:30:48Z" }
 ---
 
