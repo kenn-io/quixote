@@ -36,6 +36,18 @@ and ADBC APIs, installed-artifact checks and the short user guide in
   The old history is retained locally at `refs/archive/pre-baseline-20261111`;
   squashing it does not requalify code or alter frozen research evidence.
 
+## Check documentation before committing
+
+Follow [Kit's OKF profile](https://github.com/kenn-io/kit/blob/main/docs/adopting-docs.md).
+Keep existing site metadata and navigation. Update `generated.by` and advance
+`generated.at` in UTC for meaningful edits. Leave the release bundle README
+source and the hashed numeric Parquet fixture unchanged.
+
+Stage new and edited pages, then run `scripts/check-frontmatter.sh` from the
+repository root with Bash and Go 1.27.5. It checks staged Markdown against
+HEAD without building the engine. To run it as a local pre-commit hook, call
+`scripts/check-frontmatter.sh || exit 1` from your existing shell hook.
+
 ## Working rules
 
 - Work inline. No delegation or stacked PRs unless requested.
