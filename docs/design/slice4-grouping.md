@@ -2,7 +2,7 @@
 type: Explanation
 title: "Numeric grouped aggregation"
 description: "Plan numeric grouped aggregation within existing execution contracts."
-generated: { by: codex/gpt-6-astra, at: "2026-11-16T22:55:19Z", x-model-estimated: true }
+generated: { by: codex/gpt-6-astra, at: "2026-11-16T22:55:19Z" }
 ---
 
 # Numeric grouped aggregation
