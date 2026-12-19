@@ -2,7 +2,7 @@
 type: Guide
 title: "Profile a query"
 description: "Profile query operators and inspect execution measurements."
-generated: { by: codex/gpt-6.1-terra, at: "2026-12-19T08:30:48Z" }
+generated: { by: unknown/unknown, at: "2026-12-14T15:30:12Z" }
 ---
 
 # Profile a query

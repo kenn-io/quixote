@@ -2,7 +2,7 @@
 type: Guide
 title: "Contribute with your coding agent"
 description: "Contribute to Quixote using coding agents, tests and measurements."
-generated: { by: codex/gpt-6.1-terra, at: "2026-12-19T08:30:48Z" }
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-09T15:03:23Z" }
 ---
 
 # Contribute with your coding agent

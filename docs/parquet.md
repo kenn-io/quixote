@@ -2,7 +2,7 @@
 type: Reference
 title: "Parquet reads and writes"
 description: "Describe the optional Parquet reader and writer and their query interfaces."
-generated: { by: codex/gpt-6.1-terra, at: "2026-12-19T08:30:48Z" }
+generated: { by: codex/gpt-6.2-astra, at: "2026-11-29T22:40:03Z" }
 ---
 
 # Parquet reads and writes

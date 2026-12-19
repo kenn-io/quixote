@@ -2,7 +2,7 @@
 type: Reference
 title: "Installable alpha implementation plan"
 description: "Track the implementation plan and milestones for an installable alpha."
-generated: { by: codex/gpt-6.1-terra, at: "2026-12-19T08:30:48Z" }
+generated: { by: codex/gpt-6, at: "2026-11-30T18:02:13Z" }
 ---
 
 # Installable alpha implementation plan

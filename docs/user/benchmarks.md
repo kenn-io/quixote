@@ -2,7 +2,7 @@
 type: Guide
 title: "Benchmarks"
 description: "Compare analytical benchmark workloads and reproduce their measurements."
-generated: { by: codex/gpt-6.1-terra, at: "2026-12-19T08:30:48Z" }
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-16T14:12:57Z" }
 ---
 
 # Benchmarks

@@ -2,7 +2,7 @@
 type: Reference
 title: "Queries"
 description: "Query nullable columns with filters, projections and scalar or grouped aggregates."
-generated: { by: codex/gpt-6.1-terra, at: "2026-12-19T08:30:48Z" }
+generated: { by: claude-code/claude-opus-5-5, at: "2026-12-06T18:30:45Z" }
 ---
 
 # Queries

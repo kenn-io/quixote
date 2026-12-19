@@ -2,7 +2,7 @@
 type: Explanation
 title: "Query compilation"
 description: "Describe optional ahead-of-time compilation of physical query plans."
-generated: { by: codex/gpt-6.1-terra, at: "2026-12-19T08:30:48Z" }
+generated: { by: unknown/unknown, at: "2026-11-11T15:12:29Z", x-time-estimated: true }
 ---
 
 # Query compilation

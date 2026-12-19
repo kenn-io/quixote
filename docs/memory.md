@@ -2,7 +2,7 @@
 type: Reference
 title: "Allocation and ownership"
 description: "Explain query budgets, allocation ownership and memory accounting."
-generated: { by: codex/gpt-6.1-terra, at: "2026-12-19T08:30:48Z" }
+generated: { by: unknown/unknown, at: "2026-11-11T15:12:29Z", x-time-estimated: true }
 ---
 
 # Allocation and ownership

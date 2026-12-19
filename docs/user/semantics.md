@@ -2,7 +2,7 @@
 type: Guide
 title: "Behavior and limits"
 description: "Describe query behavior, null handling and supported limits."
-generated: { by: codex/gpt-6.1-terra, at: "2026-12-19T08:30:48Z" }
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-11T16:05:22Z" }
 ---
 
 # Behavior and limits

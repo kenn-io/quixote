@@ -2,7 +2,7 @@
 type: Guide
 title: "Alpha release preparation"
 description: "Prepare and qualify source, wheel and SDK release artifacts."
-generated: { by: codex/gpt-6.1-terra, at: "2026-12-19T08:30:48Z" }
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-16T14:29:54Z" }
 ---
 
 # Alpha release preparation
