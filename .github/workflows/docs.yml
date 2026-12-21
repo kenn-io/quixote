@@ -26,11 +26,15 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-go@v7.0.0
+        if: github.event_name == 'pull_request'
+        with:
+          go-version: "1.27.5"
+          cache: false
       - name: Check changed Markdown before building the site
-        if: github.event_name != 'workflow_dispatch'
+        if: github.event_name == 'pull_request'
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          GOTOOLCHAIN: go1.27.5
+          BASE: ${{ github.event.pull_request.base.sha }}
         run: scripts/check-frontmatter.sh "$BASE"
       - uses: astral-sh/setup-uv@v10.3.3
         with:
