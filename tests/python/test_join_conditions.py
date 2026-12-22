@@ -76,16 +76,14 @@ def test_more_pairs_than_one_output_batch():
         ]
 
 
-@pytest.mark.parametrize("how", ["left", "right", "full", "anti"])
-def test_filter_join_cancels_and_releases_its_memory(how):
-    # Four trillion pairs: the query can only end by being cancelled.
-    n = 2_000_000
+@pytest.mark.parametrize("how, matches", [("left", True), ("right", True), ("full", True), ("anti", False)])
+def test_filter_join_cancels_and_releases_its_memory(how, matches):
+    # One tiny input batch per probe row keeps the producer behind the stream.
+    rows = pa.table({"i": pa.array(range(64), pa.int64())})
     with make_runtime(cpu_threads=4) as rt, qe.Session(rt) as s:
-        numbers = s.from_arrow(pa.table({"i": pa.array(range(n), pa.int64())}))
-        other = s.from_arrow(pa.table({"j": pa.array(range(n), pa.int64())}))
-        # Only the first pair matches, so each kind emits a batch long before it is done.
-        joined = numbers.join(other, how=how, filter=(qe.col("i") + qe.col("j")) == 0)
-        with joined.stream() as stream:
+        left = s.from_arrow(pa.Table.from_batches(rows.to_batches(max_chunksize=1)))
+        right = s.from_arrow(rows.rename_columns(["j"]))
+        with left.join(right, how=how, filter=qe.lit(matches)).stream() as stream:
             assert next(stream).num_rows > 0
             s.cancel()
             with pytest.raises(qe.CancelledError):
@@ -105,6 +103,19 @@ def test_filter_join_fails_when_its_build_input_exceeds_the_budget(how, tmp_path
             joined.collect(memory_limit="1 MiB")
         assert rt.stats()["working_live_bytes"] == 0
         assert rt.stats()["active_reserved_bytes"] == 0
+
+
+@pytest.mark.parametrize("on", ["few.i < many.j", "few.i * 2 + 1 < many.j"])
+def test_sql_outer_join_keeps_the_smaller_table_in_memory(on):
+    # Without keys the build input, on the right in the plan, cannot spill.
+    with make_runtime() as rt, qe.Session(rt) as s:
+        s.register("few", pa.table({"i": pa.array(range(3), pa.int64())}))
+        s.register("many", pa.table({"j": pa.array(range(300), pa.int64())}))
+        for kind, swapped in (("LEFT", "right join"), ("RIGHT", "left join")):
+            swap = s.sql(f"SELECT i, j FROM few {kind} JOIN many ON {on}").explain()
+            keep = s.sql(f"SELECT i, j FROM many {kind} JOIN few ON {on}").explain()
+            assert swapped in swap
+            assert f"{kind.lower()} join" in keep
 
 
 T = pa.table({"id": pa.array(range(6), pa.int64()), "k": pa.array([1, 1, 2, 2, 3, None], pa.int64()),

@@ -386,15 +386,17 @@ column of the outer query, such as `sum(o2.amount * customer.rate)`.
 
 ### Joins and common table expressions
 
-- `ON` takes any condition for every kind of join. Without an equality between
+- `ON` takes any comparison for every kind of join. Without an equality between
   the two tables, a join tests every pair of rows, so its time grows with the
-  product of their row counts, and it keeps the table it estimates to be smaller
-  in memory.
-- `NATURAL JOIN` follows DuckDB. It joins on every column name the two tables
-  share and is an error when they share none, where PostgreSQL returns every
-  pair.
+  product of their row counts. It keeps one of the tables in memory and does not
+  spill. An outer join keeps the one it estimates to be smaller.
+- `NATURAL JOIN` joins on every column name the two tables share. When they share
+  none it is an error, as in DuckDB, where PostgreSQL returns every pair. `*` shows
+  the shared columns first, as `USING` does and as PostgreSQL does. DuckDB leaves
+  them in their place in the left table.
 
-Not supported yet: `WITH RECURSIVE`, `ASOF JOIN` and `POSITIONAL JOIN`.
+Not supported yet: `WITH RECURSIVE`, `ASOF JOIN`, `POSITIONAL JOIN`, a subquery in
+the `ON` of an outer join, and an equality between two lists or structs in `ON`.
 
 ## Query optimizer
 

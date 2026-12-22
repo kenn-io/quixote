@@ -1051,8 +1051,12 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
   }
   if (eqs.empty() && !res_expr) res_expr = Lit(true);
 
-  const bool flip = !st.inferred_params &&
-                    (!res_expr || IsNonThrowingBound(combined, *res_expr)) &&
+  // Without keys, an outer join tests each pair once in either order, so an error in the condition
+  // does not depend on it. The order matters more there: the input kept in memory cannot spill.
+  const bool semi = ref.join_type == JoinType::LeftSemi || ref.join_type == JoinType::LeftAnti ||
+                    ref.join_type == JoinType::RightSemi || ref.join_type == JoinType::RightAnti;
+  const bool any_order = (eqs.empty() && !semi) || !res_expr || IsNonThrowingBound(combined, *res_expr);
+  const bool flip = !st.inferred_params && any_order &&
                     EstimateCardinality(left.query) < EstimateCardinality(right.query);
   Query joined = flip
       ? right.query.Join(left.query, rkeys, lkeys, FlipJoinType(ref.join_type), res_expr)
