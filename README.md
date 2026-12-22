@@ -34,44 +34,33 @@ above 32 cores ([#120](https://github.com/kenn-io/quixote/issues/120),
 
 ## Benchmarks
 
-**Plan vs. SQL note.** Quixote has two rows below. **Quixote (SQL)**, DuckDB,
+**We withdrew our DuckDB times.** This page compared Quixote with DuckDB on
+TPC-H SF 100. Our script made DuckDB read the footer of every Parquet file twice
+per query. We also did not turn on or mention DuckDB's option to keep footers in
+memory. The DuckDB times were too high, so we removed them with their charts. We
+are measuring all engines again and checking the other scripts. The
+[benchmarks page](https://quixote.sh/benchmarks/) has the details.
+
+**Plan vs. SQL note.** Quixote has two columns below. **Quixote (SQL)**,
 DataFusion, and chDB (embedded ClickHouse) take unmodified SQL and plan every
 query themselves from scratch. **Quixote (plans)** runs hand-written physical
 plans, and Polars runs hand-written `LazyFrame` queries through its lazy
-optimizer. Both Quixote rows pass all 22 queries inside the same 8 GiB
+optimizer. Both Quixote columns pass all 22 queries inside the same 8 GiB
 per-query memory budget (peaking at 1.8 GiB for SQL and 1.4 GiB for plans).
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://quixote.sh/assets/tpch-sf100-64c-summary-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="https://quixote.sh/assets/tpch-sf100-64c-summary-light.svg">
-  <img alt="TPC-H SF 100 total time at 64 cores: Quixote SQL (13.01 s), DuckDB 2.0.1 (30.15 s), DataFusion 55.0 (52.11 s), chDB 4.5.1 (54.04 s) on SQL; Quixote plans (10.71 s), Polars 2.2.0 plans (15.92 s) on hand-written plans" src="https://quixote.sh/assets/tpch-sf100-64c-summary-light.svg" width="760">
-</picture>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://quixote.sh/assets/tpch-sf100-64c-queries-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="https://quixote.sh/assets/tpch-sf100-64c-queries-light.svg">
-  <img alt="TPC-H SF 100 per-query latency at 64 cores for Q01 through Q22: Quixote hand-written plans vs Quixote SQL vs DuckDB 2.0.1 SQL" src="https://quixote.sh/assets/tpch-sf100-64c-queries-light.svg" width="760">
-</picture>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://quixote.sh/assets/tpch-sf100-scaling-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="https://quixote.sh/assets/tpch-sf100-scaling-light.svg">
-  <img alt="TPC-H SF 100 total time from 1 to 64 cores: Quixote plans and Polars 2.2.0 plans vs Quixote SQL, DuckDB 2.0.1, DataFusion 55.0.0, and chDB 4.5.1 (SQL) on AMD EPYC 7763" src="https://quixote.sh/assets/tpch-sf100-scaling-light.svg" width="760">
-</picture>
 
 Total median time for all 22 TPC-H queries at SF 100 (23 GiB of Zstd Parquet),
 pinned to 1 through 64 physical cores on one AMD EPYC 7763 socket, with every
 answer checked against reference results (`other_cpu <= 0.25%`).
 
-| Cores | Quixote (plans) | Quixote (SQL) | Polars 2.2.0 (plans) | DuckDB 2.0.1 (SQL) | DataFusion 55.0 (SQL) | chDB 4.5.1 (SQL) |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 64 | 10.71 s | 13.01 s | 15.92 s | 30.15 s | 52.11 s | 54.04 s |
-| 32 | 14.99 s | 17.40 s | 22.83 s | 37.69 s | 57.26 s | 68.97 s |
-| 16 | 26.48 s | 29.12 s | 41.58 s | 58.30 s | 91.49 s | 109.00 s |
-| 8 | 48.45 s | 52.83 s | 78.21 s | 98.98 s | 160.86 s | 192.93 s |
-| 4 | 94.47 s | 101.62 s | 147.45 s | 179.84 s | 283.60 s | 366.17 s |
-| 2 | 186.16 s | 198.79 s | 282.10 s | 343.63 s | timed out (90 min) | 700.87 s |
-| 1 | 367.96 s | 393.61 s | 543.98 s | 648.16 s | not run | timed out (90 min) |
+| Cores | Quixote (plans) | Quixote (SQL) | Polars 2.2.0 (plans) | DataFusion 55.0 (SQL) | chDB 4.5.1 (SQL) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 10.71 s | 13.01 s | 15.92 s | 52.11 s | 54.04 s |
+| 32 | 14.99 s | 17.40 s | 22.83 s | 57.26 s | 68.97 s |
+| 16 | 26.48 s | 29.12 s | 41.58 s | 91.49 s | 109.00 s |
+| 8 | 48.45 s | 52.83 s | 78.21 s | 160.86 s | 192.93 s |
+| 4 | 94.47 s | 101.62 s | 147.45 s | 283.60 s | 366.17 s |
+| 2 | 186.16 s | 198.79 s | 282.10 s | timed out (90 min) | 700.87 s |
+| 1 | 367.96 s | 393.61 s | 543.98 s | not run | timed out (90 min) |
 
 The [benchmarks page](https://quixote.sh/benchmarks/) includes the per-query
 [hand-written plans vs. SQL comparison](https://quixote.sh/benchmarks/#hand-written-plans-vs-sql-sf-100-64-cores),

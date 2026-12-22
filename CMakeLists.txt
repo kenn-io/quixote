@@ -85,9 +85,10 @@ add_library(quixote_core STATIC src/error.cc src/memory.cc src/batch.cc src/nest
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc
   src/kernels_ext.cc src/expr_ops.cc src/regex_engine.cc src/string_ops.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
   src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
+  src/cast_text.cc
   src/filtered_collect.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
-  src/sql/select_names.cc src/sql/decorrelate.cc src/sql/planner.cc)
+  src/sql/select_names.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/unnest.cc)
 add_library(Quixote::core ALIAS quixote_core)
 # Only the SQL binder needs the release string; keep version bumps from rebuilding all of core.
 set_property(SOURCE src/sql/decorrelate.cc APPEND PROPERTY COMPILE_DEFINITIONS
@@ -307,6 +308,11 @@ if(QUIXOTE_BUILD_PARQUET)
     add_test(NAME parquet_footer COMMAND parquet_footer_test
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/parquet)
     set_tests_properties(parquet_footer PROPERTIES LABELS parquet TIMEOUT 60)
+    add_executable(parquet_strings_test tests/native/parquet_strings_test.cc)
+    target_include_directories(parquet_strings_test PRIVATE src tests/support)
+    target_link_libraries(parquet_strings_test PRIVATE Quixote::parquet)
+    add_test(NAME parquet_strings COMMAND parquet_strings_test)
+    set_tests_properties(parquet_strings PROPERTIES LABELS parquet TIMEOUT 10)
     foreach(backend plain tbb)
       if(backend STREQUAL "tbb" AND NOT QUIXOTE_BUILD_TBB)
         continue()

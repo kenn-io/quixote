@@ -679,39 +679,87 @@ grouping that spills writes the partitions to disk and continues as before.
 
 #### Repeated keys in partitioned grouping
 
-When a sample finds many repeats, each context caches partial aggregates
-for fixed-width keys. A key seen once used to evict a partial and take its
-place. Now a miss goes to the partition as an input row unless the same
-hash missed last in that slot. For one integer key and `count(*)` this
-sends 16 bytes per singleton in place of a 128-byte partial on Linux x86-64.
-The cache still compares the keys and their validity before combining rows.
+At 64 threads ClickBench Q15 took 1.9 times the CPU time that it took at 8.
+Counters on the EPYC host below show the same work at both: 244 and 246
+instructions per input row. User cycles rose from 157 to 259 per row and kernel
+cycles from 24 to 56. Loads from memory did not change. Loads from the cache of
+another group of eight cores rose from 0.001 to 0.21 per row. So the extra time
+is mostly the partitions, and the rows queued for them, moving between caches.
+A lower clock with all cores busy adds about 15%.
 
-Two series of seven randomized pairs compared this change with `606ad17d`
-on a shared Linux x86-64 machine, 16 threads, `-O2`. Each process counted
-rows by integer key from Arrow batches three times after a warm-up. The
-table gives the median paired change in each series and the median peak
-working memory across processes. In the first two cases the frequent keys
-share 85% of the rows and every other key occurs once.
+Most of those rows need not travel. In two of the ClickBench files 77 to 89% of
+the rows repeat the `UserID` of the row before, and 75 to 82% find their `URL`
+among the last few thousand keys. A context now looks for a row's key among the
+rows it has staged but not sent. A row with the same key, and with nulls in the
+same columns, adds its sums to that staged row and raises its repeat count. The
+count uses a header byte that was free, so a staged row keeps its size and
+stands for up to 256 input rows. This covers every key type, with up to eight
+keys and aggregates together, as long as each aggregate is a count or an exact
+sum or average.
 
-| Input | Wall time | CPU time | Peak MiB |
+It replaces a cache of 2,048 partial groups for one or two fixed-width keys,
+which took 128 bytes a group and filled half of a core's second-level cache.
+That cache did help: without it Q15 took 30% more user cycles.
+
+Three alternating rounds on one socket of a quiet dual 64-core EPYC 7763 host,
+`-O2` builds of `1c91c98` and this change, one thread per pinned core. Each
+value at 64 threads is the best of two runs after a warm-up, and at 8 threads
+one run. DuckDB is 2.0.1.
+
+| Query | 64 threads before | After | DuckDB | 8 threads before | After |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q15: `UserID` | 271–279 ms | 206–209 ms | 132 ms | 825 ms | 711 ms |
+| Q16: `UserID, SearchPhrase` | 476–482 ms | 384–415 ms | 270 ms | 1,751 ms | 1,469 ms |
+| Q18: `UserID`, minute, `SearchPhrase` | 862–872 ms | 794–823 ms | 494 ms | 2,757 ms | 2,584 ms |
+| Q33: `URL` | 956–1,038 ms | 836–871 ms | 668 ms | 3,141 ms | 2,984 ms |
+| Q34: `1, URL` | 979–1,039 ms | 865–887 ms | 681 ms | 3,177 ms | 2,820 ms |
+| Q35: `ClientIP` and three expressions | 188–203 ms | 143–150 ms | 108 ms | 644 ms | 568 ms |
+
+Q15 used 28% fewer user cycles, 25% fewer kernel cycles and less than half the
+loads from memory. Its peak working memory fell from 1,350 to 1,050 MiB. Q32,
+whose keys never repeat, did not change (758–813 and 751–789 ms), nor did a
+grouping by `WatchID, Title` on a workstation (54.5 and 54.6 billion cycles).
+
+All 43 ClickBench queries and the 22 TPC-H queries at SF 10 were also compared
+at 32 threads, in three alternating rounds with every answer checked. The sum
+of the medians went from 11.90 to 11.22 s for ClickBench and from 1,751 to
+1,747 ms for TPC-H. Q35 took 22% less time, Q15 17%, Q16 16%, Q34 15%, Q17 13%,
+Q33 10% and Q18 5%.
+
+Q10, which counts distinct users for each phone model, took longer: 87–95 ms
+against 78–87 ms. Six more rounds gave medians of 86 and 81 ms. Its CPU time
+fell by 6% and its peak memory from 136 to 104 MiB. A timeline shows the scan
+ending sooner and two to three times as much grouping left for after it. That
+part cannot start until the slowest context has finished its last row group.
+Q11, a similar query, did not change.
+
+Three cheaper changes did not help Q15 in the same counters: 64 partitions in
+place of 128, queues eight times as long with drains of 32,768 rows, and no
+early drain of small queues.
+
+What is left at 64 cores is mostly the kernel's work on memory. Q33 now takes
+less CPU time than DuckDB and more wall time, because it keeps 37 cores busy on
+average against 50. Its last partition is grouped after 582 ms of 886. The rest
+runs on about one core. Most of it returns 4.8 GiB to the kernel, which unmaps
+memory for one thread of a process at a time. An allocator that keeps freed
+memory in the process shows how much this costs. These are the same build and
+queries at 64 threads, three alternating rounds, with glibc's `mmap_max` at 0
+and its `trim_threshold` at 8 GiB:
+
+| Query | glibc defaults | Memory kept | System CPU time |
 | --- | ---: | ---: | ---: |
-| 40 M rows, one frequent key | −6.1%, −4.2% | −6.2%, −3.7% | 348 → 281 |
-| 8 M rows, 256 frequent keys | −18.8%, −21.6% | −19.6%, −18.5% | 147 → 71 |
-| 4 M rows, adjacent pairs | −4.7%, −6.3% | −1.8%, +0.5% | 157 → 134 |
-| 4 M rows, runs of four | −2.1%, −4.1% | +1.3%, +0.3% | 87 → 87 |
-| 4 M rows, 600,000 evenly used keys | +1.8%, +2.2% | −1.7%, +3.0% | 63 → 61 |
+| Q16 | 395–422 ms | 289–293 ms | 2.1 → 0.2 s |
+| Q18 | 779–827 ms | 513–530 ms | 4.9 → 0.5 s |
+| Q32 | 814–830 ms | 457–503 ms | 6.6 → 0.6 s |
+| Q33 | 807–864 ms | 750–776 ms | 4.3 → 1.4 s |
 
-The 40 M row case used a 4 GiB query limit and the others used 512 MiB.
-Voluntary context switches rose 6.5% and 2.8% with one frequent key.
-Separate `perf` traces of a warm-up and one query per build recorded
-8 → 79 mutex waits in group handover, 0 → 14 in chunk flushes and
-1,748 → 1,638 in `RunCpuLoop`. Most waits lacked a caller and a second
-trace with deeper stacks lost samples, so the cause remains open.
-
-In a separate native probe of `sum` and `count`, the skewed case took 4%
-and 16% less time. With uniform keys, wall time changed by −2.8% and
-+0.2% but CPU time rose 7.9% and 6.0%. These runs do not establish
-whether the earlier loss on Apple Silicon remains.
+Each value is the best of two runs after a warm-up in one process, so the kept
+memory is already mapped. The engine does not do this yet: memory that outlives
+a query needs a policy for how much to keep and for how long. Two smaller
+attempts did not work. Asking glibc for huge pages lowered page faults by 6 to
+15% but not reliably the total cycles. Releasing pages with `madvise` before
+freeing them, which can run in parallel, left the tail as long as it was.
+Apple Silicon was not measured.
 
 ### Narrow integer averages
 
@@ -783,6 +831,51 @@ against the reference rows tied at the Q32 limit. All 22 TPC-H SF100
 queries passed. Only Q01 needed tolerance. Both builds produced the
 same decimal discount average, one floating-point step below DuckDB
 for one group. Apple Silicon was not measured.
+
+### Early loads in a context's own table
+
+One thread never partitions a grouping, so its single table grows with the
+number of groups. For a string key or a tuple each lookup then waited for
+memory several times in a row: the slot of the string, its entry, its bytes,
+the slot of the group and its key. Lookups of single integer keys already
+started their loads ahead of time.
+
+String columns are now looked up 64 rows at a time, one step of the lookup
+for all of them before the next. Tuples load the slot 32 rows ahead and the
+group 16 rows ahead. Both start once a context holds 4,096 groups or strings.
+A row that repeats the key of the row before reuses its group without a hash
+or a probe. That alone cut instructions by 30% on Q16 and cycles by 6%, since
+a repeated key is already in the cache.
+
+Three alternating rounds with one thread, on one socket of a quiet dual 64-core
+EPYC 7763 host, `-O2` builds of `1c91c98` and this change. DuckDB is 2.0.1, one
+run:
+
+| Query | Before | After | DuckDB |
+| --- | ---: | ---: | ---: |
+| Q5: distinct `SearchPhrase` | 5.51–5.56 s | 4.39–4.40 s | 4.63 s |
+| Q12: `SearchPhrase` | 4.10–4.14 s | 2.99–3.00 s | |
+| Q15: `UserID` | 2.89–2.96 s | 2.94–2.95 s | 3.88 s |
+| Q16: `UserID, SearchPhrase` | 11.85–12.07 s | 7.95–8.75 s | 8.98 s |
+| Q18: `UserID`, minute, `SearchPhrase` | 40.2–40.4 s | 33.5–33.7 s | |
+| Q33: `URL` | 34.6–34.7 s | 30.4–30.6 s | 18.1 s |
+
+With more threads a grouping this large is soon partitioned, and the new code
+runs only until then. At 32 threads, three rounds of all 43 ClickBench queries
+and the 22 TPC-H queries at SF 10 gave sums of medians of 11.85 and 11.95 s,
+and 1,749 and 1,753 ms, with every answer checked. Q32 took 3 to 5% longer in
+two series there. Its CPU time did not change, and neither did the code that it
+spends its time in. Q33 looked 5 to 9% slower in the same two series and equal
+in six more rounds. Seven TPC-H queries on one thread stayed within 1%, but for
+Q10, which took 7% less.
+
+One thread still spills Q33 to disk with a 16 GiB query limit. The rule for
+string keys spills at a quarter of the limit, 4.8 GiB here, and the whole
+grouping needs 5.0 GiB. Without the spill, at a 40 GiB limit, Q33 took 37%
+fewer cycles before this change and 44% fewer after it. Partitions on one
+thread were also tried: they took 14 to 20% fewer cycles than the old lookups
+on Q16, Q18 and Q33 and 32% more on Q15, and have not been compared with this
+change. Apple Silicon was not measured.
 
 ### Smaller spill records for numeric groups
 
@@ -895,6 +988,12 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   mean what they do in DuckDB and the third raises an error. Each of the 502
   words in DuckDB 2.0.1's `duckdb_keywords()` was tried as a bare column and
   table alias; every other difference is a word that one engine rejects.
+- Text casts to `DECIMAL` and `BOOLEAN` in a column, and every number and
+  `BOOLEAN` casts to `VARCHAR`. A constant and a column go through one parser. The
+  integer parser was folded into it and gave the same result as before on
+  300,000 random texts for each of ten numeric types. `FLOAT` to text changed:
+  it printed `0` and `1e+05`, and now prints `0.0` and `100000.0` as DuckDB does.
+  For about 1% of random `FLOAT` values DuckDB prints more digits than are needed.
 - DuckDB's unmodified TPC-H Q01 through Q22 SQL matches DuckDB 2.0.1 names,
   Arrow types, decimal scales, rows and order at SF 0.01
   (`tests/tools/test_tpch_sql.py`) and was checked once at SF 1 on Linux x86-64.
@@ -995,6 +1094,16 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   error even if no row needs its value, as in DuckDB 2.0.1. 4,200 random
   statements gave no value that differs from DuckDB. The 65 TPC-H and ClickBench
   plans are unchanged.
+- **Correlated subqueries with any comparison, and `LATERAL`:** a `SELECT` that
+  equality joins cannot answer is planned once for the distinct outer values it
+  reads (`src/sql/unnest.cc`). A first version also took outer reads in `FROM`, set
+  operations, windows and nested subqueries. Two reviews found wrong answers in it,
+  because it settled names twice and kept outer columns beside the subquery's own.
+  Names are now settled once and outer columns are constants, and those forms are
+  refused. 79,000 random statements with colliding names gave no value that differs
+  from DuckDB 2.0.1, and nothing that `main` accepted changed. The 65 TPC-H and
+  ClickBench plans are unchanged. With no equality between the subquery and the
+  outer query, the join tests every pair of rows.
 - **Correlated aggregates read only demanded keys:** a correlated scalar
   aggregate is decorrelated into a `GROUP BY` over the subquery's correlation
   keys. When the outer relation is estimated to have fewer rows than that
@@ -2264,6 +2373,47 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   suite against candidate wheels on Linux, macOS and Windows. Parquet does not
   yet read or write non-microsecond timestamps, zones other than UTC or
   time-of-day types.
+
+## Parquet files with V2 encodings
+
+`benchmarks/prepare_parquet.py` rewrites the benchmark datasets with DuckDB's
+`PARQUET_VERSION V2`. Columns that do not fit a dictionary then use
+DELTA_BINARY_PACKED or DELTA_LENGTH_BYTE_ARRAY instead of PLAIN, and every
+column chunk is one page.
+
+### Strings in DELTA_LENGTH_BYTE_ARRAY
+
+The reader decoded such a page into new buffers and copied each batch out of
+them, and it could not filter on the page. It now decodes lengths batch by
+batch, copies each batch once and filters on the page.
+
+`69e9213d` against the same commit with only this change (`6b5d5514`), on one
+socket of a quiet dual 64-core EPYC 7763 host, `-O2`, warm page cache, all
+answers verified. Each round sums the
+per-query medians of three runs. The table gives the median of three alternating
+rounds, with the lowest and highest:
+
+| 32 threads | Files | Before | After |
+| --- | --- | ---: | ---: |
+| ClickBench, 43 queries | V2 | 18.51 s (18.38 to 18.67) | 14.93 s (14.78 to 15.00) |
+| ClickBench, 43 queries | current | 11.33 s (11.32 to 11.43) | 11.28 s (11.23 to 11.34) |
+| TPC-H SF 10, 22 queries | V2 | 1.82 s (1.80 to 1.84) | 1.77 s (1.77 to 1.78) |
+| TPC-H SF 10, 22 queries | current | 1.77 s (1.76 to 1.77) | 1.75 s (1.74 to 1.77) |
+
+Eight ClickBench queries scan all of `URL` or `Referer` (Q20 to Q23, Q27, Q28,
+Q33, Q34). On one thread they took 159.1 s on the V2 files and now take 132.8 s.
+On the current files they take 118.8 s with either build.
+
+Decoding was not the main cost at 64 threads. Before this change, the V2 files
+added 40 s of work to these queries on one thread, which 64 threads could share
+in under a second, but they added 5.2 s of wall time. Much of the difference is
+page faults. DuckDB writes one page for each row group, and each `URL` page of
+about 34 MB is unpacked into a fresh buffer. V1 files from DuckDB have the same
+problem, and this change does not solve it.
+
+Borrowing the bytes from the page measured the same as copying them once, and a
+`LIMIT 100` result would have kept the whole page. Not measured on Apple
+Silicon.
 
 ## Vortex scan and writer
 

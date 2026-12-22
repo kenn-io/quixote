@@ -856,6 +856,33 @@ void CompletedOutputDrainsAndPreservesFailure() {
   }
 }
 
+// A limit completes a query while other workers are still busy. One of them can notice and
+// give up with a cancellation, which is no failure. Any other error is.
+void WorkerGivesUpOnACompletedQuery() {
+  auto runtime = MakeTestRuntime({1, 1, 4 * MiB});
+  Session session(runtime, MiB);
+  for (const auto code : {ErrorCode::Cancelled, ErrorCode::Invalid, ErrorCode::ResourceLimit}) {
+    for (const bool cancel : {false, true}) {
+      ControlledCall worker;
+      bool over = false;
+      auto query = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t) -> InvokeResult {
+        worker();
+        over = state.IsTerminal();
+        throw EngineError(code, "stopped early");
+      });
+      worker.entered.wait();
+      if (cancel) query->Cancel();
+      else query->FinishOutput();
+      worker.release.count_down();
+      if (cancel) CHECK(Failed(query, ErrorCode::Cancelled));
+      else if (code != ErrorCode::Cancelled) CHECK(Failed(query, code));
+      else query->Wait();
+      CHECK(over);
+      CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
+    }
+  }
+}
+
 void CompetingCPUReadiness() {
   auto runtime = MakeTestRuntime({1, 1, 8 * MiB});
   Session session(runtime, 3 * MiB);
@@ -1384,6 +1411,7 @@ int main() {
     IOFailureAndRuntimeClose();
     ParallelQueriesNeverOverlapTheirOwnContext();
     CompletedOutputDrainsAndPreservesFailure();
+    WorkerGivesUpOnACompletedQuery();
     CompletedQueryReleasesMetadataBeforeWaitReturns();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

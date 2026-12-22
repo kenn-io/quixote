@@ -33,6 +33,18 @@ struct SessionState {
   std::shared_ptr<SessionCatalog> catalog;
 };
 
+namespace {
+bool IsCancellation(const std::exception_ptr& error) noexcept {
+  try {
+    std::rethrow_exception(error);
+  } catch (const EngineError& e) {
+    return e.code() == ErrorCode::Cancelled;
+  } catch (...) {
+    return false;
+  }
+}
+}  // namespace
+
 struct RuntimeState : MemoryObserver {
   struct ReadyQueue {
     using Link = QueryQueueLink QueryState::*;
@@ -472,7 +484,10 @@ struct RuntimeState : MemoryObserver {
       --query->pending_;
       if (cpu_task) { --cpu_inflight; --query->cpu_running_; }
       else { --io_inflight; context.io_running = false; }
-      if (error) FailLocked(*query, std::move(error));
+      // A worker can give up because the query is over. If the query was cancelled, its error is
+      // already there, and if its output is complete, as after a limit, nothing has failed.
+      if (error && !(query->phase_ == QueryState::Phase::Stopping && IsCancellation(error)))
+        FailLocked(*query, std::move(error));
       if (cpu_task) {
         if (query->phase_ == QueryState::Phase::Active) {
           switch (result) {
@@ -843,13 +858,7 @@ void QueryState::MarkPublished() noexcept {
   if (IsForkedChild()) return;
   std::lock_guard lock(runtime_->mutex);
   published_ = true;
-  if (error_) {
-    try {
-      std::rethrow_exception(error_);
-    } catch (const EngineError& e) {
-      if (e.code() == ErrorCode::Cancelled) error_ = nullptr;
-    } catch (...) {}
-  }
+  if (error_ && IsCancellation(error_)) error_ = nullptr;
 }
 
 void QueryState::FinishOutput() noexcept {
