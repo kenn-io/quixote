@@ -76,6 +76,12 @@ query memory limit. Reduce the row group size when writing very large values.
 | Data pages | V1 and V2 | V2 |
 | Compression | Uncompressed, Zstd, Snappy, LZ4_RAW, Gzip, Brotli | The same codecs except Brotli |
 
+A string column must hold valid UTF-8. The reader checks this for
+dictionary-encoded strings, also inside lists and structs. If it finds an invalid
+one, it raises an error that names the column, even if no row uses that
+dictionary entry. It does not check strings in pages without a dictionary, so
+invalid bytes there reach the result unchanged. Binary columns can hold any bytes.
+
 Parquet stores dates in whole days. Writing a non-midnight Date64 raises an
 error. To discard the time explicitly, cast the column to Date32 before writing.
 

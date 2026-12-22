@@ -83,7 +83,7 @@ endif()
 add_library(quixote_core STATIC src/error.cc src/memory.cc src/batch.cc src/nested.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
   src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/table_source.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/join_lookup.cc src/runtime_filter.cc src/swiss_table.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc
-  src/kernels_ext.cc src/expr_ops.cc src/regex_engine.cc src/string_ops.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
+  src/kernels_ext.cc src/expr_ops.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
   src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
   src/cast_text.cc
   src/filtered_collect.cc src/masked_projection.cc src/masked_reduce.cc
@@ -143,6 +143,9 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
   target_sources(quixote_core PRIVATE src/string_ops_avx2.cc)
   set_source_files_properties(src/string_ops_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2")
   set_source_files_properties(src/string_ops.cc PROPERTIES COMPILE_DEFINITIONS QUIXOTE_HAS_STRING_AVX2=1)
+  target_sources(quixote_core PRIVATE src/utf8_check_avx2.cc)
+  set_source_files_properties(src/utf8_check_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2")
+  set_source_files_properties(src/utf8_check.cc PROPERTIES COMPILE_DEFINITIONS QUIXOTE_HAS_UTF8_AVX2=1)
   target_sources(quixote_core PRIVATE src/selection_avx2.cc)
   set_source_files_properties(src/selection_avx2.cc PROPERTIES
     COMPILE_OPTIONS "-mavx2;-mpopcnt")
@@ -598,6 +601,16 @@ if(BUILD_TESTING)
   add_test(NAME masked_projection_portable COMMAND masked_projection_portable_test)
   set_tests_properties(masked_projection_portable PROPERTIES LABELS kernels TIMEOUT 20)
 
+  add_executable(utf8_check_test tests/native/utf8_check_test.cc)
+  target_include_directories(utf8_check_test PRIVATE src tests/support)
+  target_link_libraries(utf8_check_test PRIVATE Quixote::core)
+  get_source_file_property(utf8_avx2 src/utf8_check.cc COMPILE_DEFINITIONS)
+  if(utf8_avx2)
+    target_compile_definitions(utf8_check_test PRIVATE ${utf8_avx2})
+  endif()
+  add_test(NAME utf8_check COMMAND utf8_check_test)
+  set_tests_properties(utf8_check PROPERTIES LABELS kernels TIMEOUT 20)
+
   foreach(variant native portable)
     set(target simd_kernels_${variant}_test)
     add_executable(${target} tests/native/simd_kernels_test.cc)
@@ -735,6 +748,11 @@ if(BUILD_TESTING)
   target_link_libraries(table_source_test PRIVATE Quixote::interchange)
   add_test(NAME table_source COMMAND table_source_test)
   set_tests_properties(table_source PROPERTIES LABELS core TIMEOUT 20)
+  add_executable(catalog_function_test tests/native/catalog_function_test.cc tests/support/failing_new.cc)
+  target_include_directories(catalog_function_test PRIVATE src tests/support)
+  target_link_libraries(catalog_function_test PRIVATE Quixote::core)
+  add_test(NAME catalog_function COMMAND catalog_function_test)
+  set_tests_properties(catalog_function PROPERTIES LABELS core TIMEOUT 20)
   # Preserve the fingerprint experiment without linking it into the engine.
   add_executable(group_index_test tests/native/group_index_test.cc src/group_index.cc)
   target_include_directories(group_index_test PRIVATE src tests/support)
