@@ -2096,9 +2096,9 @@ class Parser {
               AtSym(":=", 1)) {
             std::string field_name = Advance().text;
             Advance();  // :=
-            auto val = ParseExpr();
-            val.extra = std::move(field_name);
-            call.args.push_back(std::move(val));
+            call.arg_names.resize(call.args.size());
+            call.arg_names.push_back(std::move(field_name));
+            call.args.push_back(ParseExpr());
           } else {
             call.args.push_back(ParseExpr());
           }

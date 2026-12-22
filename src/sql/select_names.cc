@@ -171,6 +171,11 @@ SelectAst ResolveSubqueryAliases(const SelectAst& sel, const std::vector<ColumnR
   if (std::ranges::all_of(sel.items, [](const auto& it) { return it.alias.empty(); })) return out;
   ResolveItemAliases(out.items, input);
   if (out.where) ResolveAliases(*out.where, out.items, input);
+  // DISTINCT ON takes a bare name as an output column, and GROUP BY takes an alias only as one.
+  for (auto& d : out.distinct_on) if (!IsUnqualifiedName(d)) ResolveAliases(d, out.items, input);
+  for (auto& g : out.group_by) if (IsUnqualifiedName(g)) ResolveAliases(g, out.items, input);
+  for (auto& set : out.grouping_sets)
+    for (auto& g : set) if (IsUnqualifiedName(g)) ResolveAliases(g, out.items, input);
   if (out.having) {
     std::vector<ExprAst> keys;
     auto add_key = [&](const ExprAst& g) {
@@ -180,7 +185,6 @@ SelectAst ResolveSubqueryAliases(const SelectAst& sel, const std::vector<ColumnR
         return;
       }
       keys.push_back(g);
-      ResolveAliases(keys.back(), out.items, input);
     };
     for (const auto& g : out.group_by) add_key(g);
     for (const auto& set : out.grouping_sets) for (const auto& g : set) add_key(g);

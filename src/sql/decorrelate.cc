@@ -98,6 +98,7 @@ std::string AstSignature(const ExprAst& a) {
   out << static_cast<int>(a.kind) << ":" << detail::FoldAscii(a.qualifier) << ":"
       << (a.kind == ExprKind::String ? a.text : detail::FoldAscii(a.text)) << ":"
       << a.physical << ":" << a.flag << ":" << a.flag2 << ":" << a.param_index << ":" << a.extra << "(";
+  for (const auto& name : a.arg_names) out << name.size() << ":" << name << ",";
   for (size_t i = 0; i < a.args.size(); ++i) {
     if (i) out << ",";
     out << AstSignature(a.args[i]);
@@ -497,7 +498,6 @@ void BindOuterRefsToPhysical(ExprAst& ast, const std::vector<ColumnRef>& inner_c
         access.kind = ExprKind::Call;
         access.pos = ast.pos;
         access.text = "struct_field";
-        access.extra = ast.extra;  // e.g. the field name of a struct_pack(name := ...) argument
         access.args = {std::move(column), std::move(field)};
         ast = std::move(access);
         return;
@@ -720,7 +720,8 @@ bool ContainsSubquery(const ExprAst& ast) {
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b) {
   const bool same_flag = a.kind == ExprKind::Column ? true : (a.flag == b.flag);
   if (a.kind != b.kind || !same_flag || a.flag2 != b.flag2 || a.param_index != b.param_index ||
-      a.args.size() != b.args.size() || a.physical != b.physical || a.extra != b.extra) {
+      a.args.size() != b.args.size() || a.physical != b.physical || a.extra != b.extra ||
+      a.arg_names != b.arg_names) {
     return false;
   }
   if (a.kind == ExprKind::String) {
@@ -1579,7 +1580,6 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
   }
   result_type = detail::BindWindow(detail::BindInput(sc), {}, {}, {aliased}).schema.fields.back().type;
   ExprAst key = ast;
-  key.extra.clear();
   if (!defer_type) {
     for (const auto& existing : windows) {
       if (!existing.untyped_null && existing.result_type == result_type &&
@@ -2987,7 +2987,8 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         std::vector<std::pair<std::string, Expr>> fields;
         std::vector<Field> type_fields;
         for (size_t i = 0; i < ast.args.size(); ++i) {
-          std::string fname = !ast.args[i].extra.empty() ? ast.args[i].extra : ("f" + std::to_string(i));
+          std::string fname = i < ast.arg_names.size() ? ast.arg_names[i] : "";
+          if (fname.empty()) fname = "f" + std::to_string(i);
           auto v = BindExpr(st, ast.args[i], cols, group_env, windows);
           if (v.is_untyped_null) v = DefaultUntypedNull(st, std::move(v), Type::Int32);
           type_fields.push_back({fname, v.type, true, {}});

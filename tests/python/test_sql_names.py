@@ -130,8 +130,24 @@ def test_sql_order_by_expression_uses_an_alias(session, duck, sql, want):
     ("SELECT v FROM t WHERE (SELECT count(*) AS v FROM u WHERE u.k = t.k HAVING v > 1) = 2 ORDER BY v",
      [(30,), (None,)]),
     ("SELECT max(b) FROM (SELECT k AS a, a + 1 AS b FROM u) z", [(6,)]),
+    ("SELECT v FROM t WHERE k IN (SELECT u.k AS v FROM u GROUP BY v) ORDER BY v", [(10,), (20,), (30,), (None,)]),
+    ("SELECT v FROM t WHERE k IN (SELECT DISTINCT ON (v + 0) u.k AS v FROM u) ORDER BY v",
+     [(10,), (20,), (30,), (None,)]),
+    ("SELECT v FROM t WHERE EXISTS (SELECT DISTINCT ON (v % 2) u.k AS v FROM u) AND k = 3", [(50,)]),
 ])
 def test_sql_alias_in_a_subquery(session, duck, sql, want):
+    check(session, duck, sql, want)
+
+
+@pytest.mark.parametrize("sql, want", [
+    ("SELECT k AS a, struct_pack(x := a, y := a + 1) FROM t WHERE k = 3", [(3, {"x": 3, "y": 4})]),
+    # The same names through a group key, an aggregate, a subquery and a pattern with ESCAPE.
+    ("SELECT struct_pack(x := k, y := sum(v)) FROM t WHERE k = 1 GROUP BY k", [({"x": 1, "y": 30},)]),
+    ("SELECT struct_pack(x := (SELECT max(w) FROM u)) FROM t WHERE k = 3", [({"x": 500},)]),
+    ("SELECT 'a%' LIKE 'a!%' ESCAPE '!' AS a, struct_pack(x := a)", [(True, {"x": True})]),
+    ("SELECT struct_extract(struct_pack(x := k), 'x') FROM t WHERE k = 1 GROUP BY k", [(1,)]),
+])
+def test_sql_struct_pack_keeps_its_field_names(session, duck, sql, want):
     check(session, duck, sql, want)
 
 
