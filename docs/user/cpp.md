@@ -1,3 +1,10 @@
+---
+type: Guide
+title: "C++"
+description: "Use the C++20 SDK to query Arrow data."
+generated: { by: human:wesm, at: "2026-12-06T02:59:40Z" }
+---
+
 # C++
 
 Use the installed SDK to query an Arrow array from a C++20 application.

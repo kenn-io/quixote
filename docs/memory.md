@@ -1,3 +1,10 @@
+---
+type: Reference
+title: "Allocation and ownership"
+description: "Explain query budgets, allocation ownership and memory accounting."
+generated: { by: human:wesm, at: "2026-11-11T15:12:29Z" }
+---
+
 # Allocation and ownership
 
 Each admitted execution owns a `QueryBudget`. Its reservation contributes

@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Late-materialized top-K"
+description: "Design late materialization for top-K queries to avoid reading unused payload columns."
+generated: { by: claude-code/claude-opus-5-5, at: "2026-12-07T04:02:44Z" }
+---
+
 # Late-materialized top-K
 
 ## Why

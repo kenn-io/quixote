@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Numeric Parquet corpus qualification"
+description: "Qualify a numeric Parquet corpus against the standalone decoder scope."
+generated: { by: human:wesm, at: "2026-12-03T19:14:11Z" }
+---
+
 # Numeric Parquet corpus qualification
 
 Continue #ynrq inline, using the standalone-decoder checkpoint as the control.

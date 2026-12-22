@@ -1,3 +1,10 @@
+---
+type: Guide
+title: "ADBC"
+description: "Install and use the ADBC driver to run SQL and receive Arrow results."
+generated: { by: claude-code/claude-opus-5-5, at: "2026-12-16T14:10:56Z" }
+---
+
 # ADBC
 
 Quixote ships an [ADBC](https://arrow.apache.org/adbc/) 1.1 driver, so programs and

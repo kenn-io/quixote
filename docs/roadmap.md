@@ -1,3 +1,10 @@
+---
+type: Reference
+title: "Installable alpha implementation plan"
+description: "Track the implementation plan and milestones for an installable alpha."
+generated: { by: codex/gpt-6, at: "2026-11-30T18:02:13Z" }
+---
+
 # Installable alpha implementation plan
 
 Updated 2026-11-13. Status: PR #2's reviewed 0.1.0a1 source passes hosted
