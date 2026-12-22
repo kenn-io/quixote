@@ -294,6 +294,10 @@ class Parser {
     if (e.window) {
       for (const auto& p : e.window->partition_by) child = std::max(child, p.ast_depth);
       for (const auto& o : e.window->order_by) child = std::max(child, o.expr.ast_depth);
+      if (const auto& frame = e.window->frame) {
+        for (const auto* bound : {&frame->start, &frame->end})
+          if (bound->offset) child = std::max(child, bound->offset->ast_depth);
+      }
     }
     const uint64_t next = static_cast<uint64_t>(child) + 1 + extra;
     if (next > kMaxAstDepth) Fail(e.pos, "SQL expression exceeds the depth limit");
@@ -2176,6 +2180,7 @@ class Parser {
     call.kind = ExprKind::Call;
     call.pos = p;
     call.text = std::move(fn);
+    std::optional<Position> nulls_pos;  // of IGNORE NULLS or RESPECT NULLS
     if (call.text == "substring" || call.text == "substr") {
       auto s = ParseExpr();
       call.args.push_back(std::move(s));
@@ -2231,6 +2236,11 @@ class Parser {
             call.args.push_back(ParseExpr());
           }
         } while (MatchSym(","));
+        if ((AtKw("ignore") || AtKw("respect")) && AtKw("nulls", 1)) {
+          nulls_pos = Peek().pos;
+          call.flag2 = Advance().folded == "ignore";
+          Advance();
+        }
       }
       ExpectSym(")");
     }
@@ -2254,6 +2264,7 @@ class Parser {
       }
       call.window = std::move(win);
     }
+    if (nulls_pos && !call.window) Fail(*nulls_pos, "IGNORE NULLS and RESPECT NULLS require an OVER clause");
     FinalizeExpr(call);
     return call;
   }
@@ -2266,6 +2277,7 @@ class Parser {
         !AtKw("rows") && !AtKw("range") && !AtKw("groups") &&
         (Peek().kind == TokKind::Ident || Peek().kind == TokKind::QuotedIdent)) {
       win.ref_name = ParseIdent();
+      win.extends_ref = true;
     }
     if (MatchKw("partition")) {
       ExpectKw("by");
@@ -2286,11 +2298,64 @@ class Parser {
         win.order_by.push_back(std::move(ord));
       } while (MatchSym(","));
     }
-    if (AtKw("rows") || AtKw("range") || AtKw("groups")) {
-      Fail(Peek().pos, "custom window frame clauses are not supported", ErrorCode::NotImplemented);
-    }
+    if (AtKw("rows") || AtKw("range") || AtKw("groups")) win.frame = ParseFrame();
     ExpectSym(")");
     return win;
+  }
+
+  FrameAst ParseFrame() {
+    FrameAst frame;
+    const auto unit = Advance().folded;
+    frame.unit = unit == "rows" ? WindowFrame::Unit::Rows
+               : unit == "groups" ? WindowFrame::Unit::Groups : WindowFrame::Unit::Range;
+    if (MatchKw("between")) {
+      frame.start = ParseFrameBound();
+      ExpectKw("and");
+      frame.end = ParseFrameBound();
+    } else {
+      frame.start = ParseFrameBound();
+      frame.end.pos = frame.start.pos;
+    }
+    using Bound = FrameBoundAst;
+    const auto start = frame.start.kind, end = frame.end.kind;
+    if (start == Bound::UnboundedFollowing) Fail(frame.start.pos, "frame start cannot be UNBOUNDED FOLLOWING");
+    if (end == Bound::UnboundedPreceding) Fail(frame.end.pos, "frame end cannot be UNBOUNDED PRECEDING");
+    if (start == Bound::CurrentRow && end == Bound::Preceding)
+      Fail(frame.end.pos, "frame starting from current row cannot have preceding rows");
+    if (start == Bound::Following && (end == Bound::Preceding || end == Bound::CurrentRow))
+      Fail(frame.end.pos, "frame starting from following row cannot end before it");
+    if (MatchKw("exclude")) {
+      if (MatchKw("current")) {
+        ExpectKw("row");
+        frame.exclude = WindowFrame::Exclude::CurrentRow;
+      } else if (MatchKw("group")) {
+        frame.exclude = WindowFrame::Exclude::Group;
+      } else if (MatchKw("ties")) {
+        frame.exclude = WindowFrame::Exclude::Ties;
+      } else {
+        ExpectKw("no");
+        ExpectKw("others");
+      }
+    }
+    return frame;
+  }
+
+  FrameBoundAst ParseFrameBound() {
+    FrameBoundAst bound;
+    bound.pos = Peek().pos;
+    if (AtKw("unbounded") && (AtKw("preceding", 1) || AtKw("following", 1))) {
+      Advance();
+      bound.kind = Advance().folded == "preceding" ? FrameBoundAst::UnboundedPreceding
+                                                   : FrameBoundAst::UnboundedFollowing;
+    } else if (AtKw("current") && AtKw("row", 1)) {
+      Advance();
+      Advance();
+    } else {
+      bound.offset = ParseExpr();
+      bound.kind = MatchKw("preceding") ? FrameBoundAst::Preceding : FrameBoundAst::Following;
+      if (bound.kind == FrameBoundAst::Following) ExpectKw("following");
+    }
+    return bound;
   }
 
   std::string_view source_;
