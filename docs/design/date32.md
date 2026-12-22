@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Date32 query slice"
+description: "Design Date32 storage and execution for Arrow and Parquet queries."
+generated: { by: human:wesm, at: "2026-11-11T15:12:29Z" }
+---
+
 # Date32 query slice
 
 Date32 is the next numeric workload increment toward Q6. It represents signed

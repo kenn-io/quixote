@@ -1,3 +1,10 @@
+---
+type: Reference
+title: "Development status"
+description: "Record development status and qualification progress for the query engine."
+generated: { by: codex/gpt-6.3-astra, at: "2026-12-15T00:49:40Z" }
+---
+
 # Development status
 
 Quixote is an experimental C++20 query engine for Apache Arrow data and local
@@ -801,6 +808,12 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   conversions to match DuckDB (ties to even from floating point to integer; ties
   away from zero for decimals, strings, and floating point to decimal), while
   Python and C++ `cast()` keep truncating toward zero.
+- Text that follows a value in SQL no longer turns into an alias by accident.
+  `1_000` read as `1 AS _000`, `k ISNULL` as `k AS isnull`, and `t ASOF JOIN u
+  USING (k)` as an equality join on a table named `asof`. The first two now
+  mean what they do in DuckDB and the third raises an error. Each of the 502
+  words in DuckDB 2.0.1's `duckdb_keywords()` was tried as a bare column and
+  table alias; every other difference is a word that one engine rejects.
 - DuckDB's unmodified TPC-H Q01 through Q22 SQL matches DuckDB 2.0.1 names,
   Arrow types, decimal scales, rows and order at SF 0.01
   (`tests/tools/test_tpch_sql.py`) and was checked once at SF 1 on Linux x86-64.

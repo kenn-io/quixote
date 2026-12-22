@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Bounded Parquet query sink"
+description: "Describe the bounded Parquet query sink and its serial writer checkpoint."
+generated: { by: human:wesm, at: "2026-12-03T19:14:11Z" }
+---
+
 # Bounded Parquet query sink
 
 The initial serial writer described here is the preserved #fax2 checkpoint.

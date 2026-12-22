@@ -1,3 +1,10 @@
+---
+type: Guide
+title: "Vortex"
+description: "Read and write Vortex files with a source build that enables Vortex."
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-16T14:12:57Z" }
+---
+
 # Vortex
 
 Quixote can read and write local [Vortex](https://github.com/vortex-data/vortex)

@@ -1,3 +1,10 @@
+---
+type: Guide
+title: "Parquet"
+description: "Read and write Parquet data using the Python and C++ interfaces."
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-09T18:33:46Z" }
+---
+
 # Parquet
 
 The standard Python build includes the standalone Parquet reader and writer.

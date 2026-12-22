@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Parallel Parquet preparation implementation plan"
+description: "Plan parallel Parquet preparation within existing query and memory contracts."
+generated: { by: human:wesm, at: "2026-12-03T19:14:11Z" }
+---
+
 # Parallel Parquet preparation implementation plan
 
 Execute inline with the executing-plans skill under #c2vs and `engine.md`.

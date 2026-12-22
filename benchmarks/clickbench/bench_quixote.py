@@ -113,7 +113,7 @@ def run_benchmark(
 
     records: list[dict] = []
     with tempfile.TemporaryDirectory(prefix="clickbench-quixote-spill-") as tmp_spill:
-        active_spill = spill_dir.resolve() if spill_dir else Path(tmp_spill)
+        active_spill = (spill_dir or Path(tmp_spill)).resolve()
         active_spill.mkdir(parents=True, exist_ok=True)
         for qid in qids:
             qname = f"Q{qid:02d}"

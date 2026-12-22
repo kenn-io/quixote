@@ -1,3 +1,10 @@
+---
+type: Guide
+title: "Profile a query"
+description: "Profile query operators and inspect execution measurements."
+generated: { by: human:wesm, at: "2026-12-14T15:30:12Z" }
+---
+
 # Profile a query
 
 Use `profile = query.collect(profile=True).profile`, then print

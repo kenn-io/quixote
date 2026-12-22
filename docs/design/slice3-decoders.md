@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Standalone numeric Parquet decoding"
+description: "Plan standalone decoding for numeric Parquet data."
+generated: { by: human:wesm, at: "2026-11-11T15:12:29Z" }
+---
+
 # Standalone numeric Parquet decoding
 
 Execute inline under #ynrq. Keep the private-metadata snapshot as the control;

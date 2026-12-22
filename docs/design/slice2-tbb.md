@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Optional TBB executor"
+description: "Plan an optional TBB executor for the second engine slice."
+generated: { by: human:wesm, at: "2026-12-03T19:14:11Z" }
+---
+
 # Optional TBB executor
 
 Implementation scope 2026-10-18. This executes the approved

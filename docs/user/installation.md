@@ -1,3 +1,10 @@
+---
+type: Guide
+title: "Installation"
+description: "Install the Python package or C++ SDK and verify the installation."
+generated: { by: claude-code/claude-opus-5-5, at: "2026-12-16T14:10:56Z" }
+---
+
 # Installation
 
 Install `quixote-engine` in its own virtual environment and import it as `quixote`. An unrelated web framework uses the same import name.

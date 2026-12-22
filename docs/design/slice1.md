@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Quixote Slice 1 Implementation Plan"
+description: "Plan the first working query engine path and its single-context execution."
+generated: { by: claude-code/claude-fable-5-2, at: "2026-12-04T19:01:17Z" }
+---
+
 # Quixote Slice 1 Implementation Plan
 
 > **For agentic workers:** Use `superpowers:executing-plans` inline. The user has

@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "SQL frontend and ADBC 1.1 API design"
+description: "Design an analytical SQL frontend and ADBC 1.1 driver for Quixote."
+generated: { by: claude-code/claude-fable-5-2, at: "2026-12-07T13:18:00Z" }
+---
+
 # SQL frontend and ADBC 1.1 API design
 
 Decision target: add a self-contained C++20 analytical SQL frontend and an
