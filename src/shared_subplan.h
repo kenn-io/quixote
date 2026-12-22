@@ -58,4 +58,11 @@ struct QueryData {
 
 PreparedPipeline PrepareQuery(const QueryData&, std::shared_ptr<OutputState>, bool collect,
                               size_t contexts, uint64_t limit);
+// What a recursion's step reads in one round: `rows` wherever the plan has `placeholder`.
+struct WorkingTable {
+  std::shared_ptr<Input> placeholder, rows;
+};
+// One round of a recursion, collected inside the query that runs it.
+PreparedPipeline PrepareRound(const QueryData&, std::shared_ptr<OutputState>, size_t contexts, uint64_t limit,
+                              std::span<const WorkingTable> working);
 }  // namespace quixote::detail

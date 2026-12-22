@@ -17,11 +17,14 @@
 namespace quixote::detail {
 struct JoinPlan;
 struct SetPlan;
+struct IteratePlan;
 struct SourceReplay;
 struct OutputState;
 struct SharedResult;
 size_t SetCountBatchRows(const GroupState& groups, size_t begin, size_t count, uint64_t byte_target);
 struct Input {
+  // The rows that a round of a recursion reads, before there are any.
+  explicit Input(Schema value) : schema(std::move(value)) {}
   explicit Input(Table value) : schema(value.schema()), table(std::move(value)) {}
   explicit Input(std::shared_ptr<BatchSource> value) : schema(value->schema()), source(std::move(value)) {}
   explicit Input(std::shared_ptr<ScanPlan> value) : schema(value->schema()), scan(std::move(value)) {}
@@ -35,6 +38,8 @@ struct Input {
       : schema(std::move(value)), shared(std::move(replay)) {}
   Input(Schema value, std::shared_ptr<const SetPlan> plan)
       : schema(std::move(value)), set_op(std::move(plan)) {}
+  Input(Schema value, std::shared_ptr<const IteratePlan> plan)
+      : schema(std::move(value)), iterate(std::move(plan)) {}
   std::shared_ptr<SharedResult> shared;
   std::shared_ptr<const JoinPlan> join;
   static bool Claim(BatchSource& value) { return !value.used_.exchange(true); }
@@ -47,6 +52,7 @@ struct Input {
   std::shared_ptr<ScanPlan> scan;
   std::shared_ptr<OutputState> channel;
   std::shared_ptr<const SetPlan> set_op;
+  std::shared_ptr<const IteratePlan> iterate;
   std::shared_ptr<SourceReplay> source_replay;
   size_t replay_reader = 0;
 };
@@ -316,7 +322,7 @@ struct PreparedPipeline {
 };
 PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
-    std::span<const SharedProducer> producers = {}, bool spill_enabled = false);
+    std::span<const SharedProducer> producers = {}, bool spill_enabled = false, bool round = false);
 Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts = 1);
 }  // namespace quixote::detail

@@ -28,6 +28,7 @@
 #include <ranges>
 #include <variant>
 #include "batch.h"
+#include "iterate.h"
 #include "quixote/error.h"
 
 namespace quixote::detail {
@@ -3946,6 +3947,7 @@ struct Stage {
   std::shared_ptr<SharedResult> producer;
   std::vector<std::weak_ptr<UnionWork>> branches;  // innermost first
   size_t branch_offset = 0;
+  std::weak_ptr<Iteration> iteration;
 };
 std::shared_ptr<OutputState> Channel(QueryProfiler* profiler) {
   auto channel = std::make_shared<OutputState>();
@@ -4709,6 +4711,23 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     }
     stages.push_back({Timed(channel->op, Concatenate(std::move(branches), schema, channel, quota)), channel, begin});
     input = std::make_shared<Input>(schema, channel);
+  } else if (input->iterate) {
+    // No round has to run for rows that a LIMIT right above does not need.
+    std::optional<uint64_t> quota;
+    const auto& first = *plans.back();
+    if (plans.size() > 1 && plans[plans.size() - 2]->row_limit && IsColumnProjection(first)) {
+      const auto& page = *plans[plans.size() - 2];
+      if (page.row_offset <= UINT64_MAX - *page.row_limit) quota = *page.row_limit + page.row_offset;
+    }
+    auto channel = Channel(output->profiler);
+    if (output->profiler)
+      channel->op = output->profiler->Operator("RecursiveUnion", input->iterate->distinct ? "distinct" : "all");
+    auto iteration = std::make_shared<Iteration>(input->iterate, channel, input->schema, contexts, limit, quota);
+    stages.push_back({Timed(channel->op, [iteration](QueryState& query, size_t index) {
+                        return iteration->Invoke(query, index);
+                      }), channel, begin});
+    stages.back().iteration = iteration;
+    input = std::make_shared<Input>(input->schema, channel);
   } else if (auto join = input->join) {
     // Internal identity projections can forward the join's own private batch.
     const bool forward = output->internal_sink && !collect && IsIdentityProjection(*plan, join->schema);
@@ -4845,8 +4864,9 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
 
 PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
-    std::span<const SharedProducer> producers, bool spill_enabled) {
-  if (producers.empty() && !plan->upstream && !input->join && !input->set_op) {
+    std::span<const SharedProducer> producers, bool spill_enabled, bool round) {
+  // A single stage sizes the memory reservation of its query. A round has none of its own.
+  if (!round && producers.empty() && !plan->upstream && !input->join && !input->set_op && !input->iterate) {
     auto pipeline = MakeStagePipeline(input, std::move(plan), output, collect, contexts, limit, true);
     if (input->source) pipeline.cancel_sources = [source = input->source, output] {
       if (output->source_claimed) source->RequestCancel();
@@ -4878,6 +4898,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     const auto stages = graph.lock();
     if (!stages) return;
     for (const auto& stage : *stages) {
+      if (auto iteration = stage.iteration.lock()) iteration->Cancel();
       if (!stage.source_input) continue;
       if (stage.source_input->source_replay) stage.source_input->source_replay->Cancel(*stage.source_input->source);
       else if (stage.output->source_claimed) stage.source_input->source->RequestCancel();

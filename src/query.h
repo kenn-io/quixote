@@ -42,6 +42,10 @@ class ProfileCompletion {
 struct QueryAccess {
   static std::shared_ptr<ProfileCompletion> Completion(const ResultStream&);
   static Query SetOperation(const Query& left, const Query& right, SetKind);
+  // The rows of `seed`, then those that `step` makes from the rows added last, again and again
+  // until it adds none. Columns have the seed's names and types. With `distinct`, a row that is
+  // there already is not added again.
+  static Query Iterate(const Query& seed, const std::function<Query(const Query& working)>& step, bool distinct);
   static Query SingleRow(const Query& query);
   // The same rows, marked as read whole by one of several readers (QueryData::read_whole).
   static Query ReadWhole(const Query& query);

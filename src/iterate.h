@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <vector>
+#include "grouping.h"
+#include "pipeline.h"
+#include "shared_subplan.h"
+
+namespace quixote::detail {
+// A recursion: the rows of `seed`, then those of `step`, which runs in rounds. Each round reads
+// the rows that the round before it added, and the first round to add none is the last.
+struct IteratePlan {
+  std::shared_ptr<const QueryData> seed, step;
+  // What `step` reads as the rows of the round before.
+  std::shared_ptr<Input> working;
+  // Leave out a row that is there already. Nulls are equal.
+  bool distinct;
+  // The rows that the recursions around this one are at, which its seed and step can read too.
+  std::vector<WorkingTable> outer;
+};
+
+// Runs a recursion as one stage of a query, on the contexts and the budget of that query. A round
+// is a pipeline of its own. It is over when it has all of its rows, no context is inside it and
+// none of its reads is in flight. One context at a time then does the work between two rounds.
+class Iteration {
+ public:
+  // `quota` is the number of rows that the consumer needs, if that is known.
+  Iteration(std::shared_ptr<const IteratePlan> plan, std::shared_ptr<OutputState> output, Schema schema,
+            size_t contexts, uint64_t limit, std::optional<uint64_t> quota);
+  InvokeResult Invoke(QueryState& query, size_t context);
+  // Reaches the sources of the round that runs. Any thread can call it.
+  void Cancel() const;
+
+ private:
+  struct Round {
+    std::shared_ptr<OutputState> output = std::make_shared<OutputState>();
+    PreparedPipeline pipeline;
+    // Each context runs its own copy, as in a query.
+    std::vector<Invocation> invocations;
+  };
+  enum class Phase { Open, Absorb, Reduce, Emit, Done };
+
+  bool Enter();
+  bool Leave();
+  void Open(QueryState& query, size_t context);
+  void Retire(QueryState& query);
+  void Absorb(QueryState& query);
+  void Reduce(QueryState& query);
+  InvokeResult Emit(QueryState& query);
+  void SetRows(std::pmr::vector<Batch> batches);
+  void Finish();
+
+  const std::shared_ptr<const IteratePlan> plan_;
+  const std::shared_ptr<OutputState> output_;
+  const Schema schema_;
+  const size_t contexts_;
+  const uint64_t limit_;
+  std::optional<uint64_t> quota_;
+
+  // The contexts inside the round, times two, and whether it is closed to others.
+  static constexpr uint64_t kClosed = 1, kInside = 2;
+  std::atomic<uint64_t> gate_{kClosed};
+  std::unique_ptr<Round> round_;
+  // Whether a context is still inside the round since its last call, because of a read.
+  struct alignas(64) Held { bool value = false; };
+  std::vector<Held> held_;
+
+  // True while the work between two rounds waits for a context. Whoever sets it to false owns
+  // everything below, up to the lock.
+  std::atomic<bool> between_{true};
+  Phase phase_ = Phase::Open;
+  std::shared_ptr<BudgetResource> resource_;
+  // The rows that the last round added, and before Absorb those that it gave.
+  std::optional<Table> rows_;
+  size_t next_batch_ = 0;
+  bool seeded_ = false;
+  // For `distinct`: every row so far, as groups in the order of their arrival.
+  BoundPlan set_plan_;
+  GroupContext set_;
+  std::optional<KernelScratch> scratch_;
+  std::optional<std::pmr::vector<Batch>> added_;
+  size_t reduced_ = 0;
+
+  mutable std::mutex mutex_;
+  std::function<void()> cancel_;  // of the round that runs
+};
+}  // namespace quixote::detail

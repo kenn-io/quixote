@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "shared_subplan.h"
 #include "column_pruning.h"
+#include "iterate.h"
 #include "scan_predicate.h"
 #include "sort.h"
 #include <algorithm>
@@ -274,7 +275,7 @@ std::shared_ptr<Input> ReuseGroupedProbePages(const std::shared_ptr<Input>& inpu
 }
 
 bool HasSharedWork(const QueryData& node) {
-  if (node.input->join || node.input->set_op) return true;
+  if (node.input->join || node.input->set_op || node.input->iterate) return true;
   for (auto stage = node.plan.get(); stage; stage = stage->upstream.get()) {
     if (stage->window || stage->single_row || stage->aggregate || !stage->predicates.empty() || !stage->order.empty() ||
         std::ranges::any_of(stage->values, [](const auto& e) { return e->op != Op::Column; }))
@@ -330,15 +331,16 @@ size_t OrderDependentStages(const BoundPlan& plan) {
 
 // Whether the node itself is where a second evaluation could differ: it reads a stream
 // source, which can be read once, or a host's table, whose rows may differ when it is
-// opened again, or it adds an order-dependent stage to its input.
-// Every other node repeats its rows when its inputs do.
+// opened again, or a recursion, which can contain either, or it adds an order-dependent
+// stage to its input. Every other node repeats its rows when its inputs do.
 bool EvaluatesOnce(const QueryData& node) {
-  if (!node.left) return node.input->source || node.input->open;
+  if (!node.left) return node.input->source || node.input->open || node.input->iterate;
   return !node.right && OrderDependentStages(*node.plan) > OrderDependentStages(*node.left->plan);
 }
 
 class SharedPlanner {
  public:
+  explicit SharedPlanner(std::span<const WorkingTable> working = {}) : working_(working) {}
   void Visit(const QueryData& node) {
     if (!uses_.try_emplace(&node).second) {
       has_repeated_node = true;
@@ -375,7 +377,7 @@ class SharedPlanner {
     for (auto it = order_.rbegin(); it != order_.rend(); ++it) {
       const auto& node = **it;
       auto& use = uses_.at(&node);
-      const bool required = use.once && !(!node.left && use.streams_to_union);
+      const bool required = use.once && !(!node.left && !node.input->iterate && use.streams_to_union);
       use.share = use.readers > 1 &&
           (required || (!use.probe && HasSharedWork(node) &&
                         (node.read_whole || (optional && !use.streams_to_union && use.needs_values))));
@@ -414,6 +416,8 @@ class SharedPlanner {
         result.input = parent.input;
         if (parent.plan != node->left->plan)
           result.plan = std::make_shared<BoundPlan>(node->bind(*parent.plan));
+      } else if (!working_.empty()) {
+        result.input = InRound(node->input);
       }
       const auto& plan = *node->plan;
       if (use.share) {
@@ -439,24 +443,33 @@ class SharedPlanner {
     bool once = false;
     JoinChild result;
   };
+  // A leaf of a recursion's step, as the round reads it.
+  std::shared_ptr<Input> InRound(const std::shared_ptr<Input>& leaf) const {
+    for (const auto& table : working_)
+      if (table.placeholder == leaf) return table.rows;
+    if (!leaf->iterate) return leaf;
+    auto inner = std::make_shared<IteratePlan>(*leaf->iterate);
+    inner->outer.assign(working_.begin(), working_.end());
+    return std::make_shared<Input>(leaf->schema, std::move(inner));
+  }
+  std::span<const WorkingTable> working_;
   std::unordered_map<const QueryData*, Use> uses_;
   std::vector<const QueryData*> order_;
 };
-}  // namespace
 
-PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState> output,
-                              bool collect, size_t contexts, uint64_t limit) {
+PreparedPipeline Prepare(const QueryData& data, std::shared_ptr<OutputState> output, bool collect, size_t contexts,
+                         uint64_t limit, bool round, std::span<const WorkingTable> working) {
   const bool spill_enabled = RuntimeAccess::Ledger(data.binding)->spill != nullptr;
   // A union drives one branch at a time. Its repeated one-shot inputs replay
   // on demand, including when the first branch is an unbounded stream.
   JoinChild root{data.input, data.plan};
   std::vector<SharedProducer> producers;
-  if (data.input->join || data.input->set_op) {
-    SharedPlanner planner;
+  if (data.input->join || data.input->set_op || !working.empty()) {
+    SharedPlanner planner(working);
     planner.Visit(data);
-    if (planner.has_repeated_node) {
+    if (planner.has_repeated_node || !working.empty()) {
       auto built = planner.Build(data.input->join && !planner.streaming_limit, contexts);
-      if (!planner.producers.empty()) {
+      if (!planner.producers.empty() || !working.empty()) {
         root = std::move(built);
         producers = std::move(planner.producers);
       }
@@ -464,6 +477,17 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
   }
   PruneColumns(root, producers);
   return MakePipeline(ReuseGroupedProbePages(root.input), root.plan, std::move(output), collect, contexts,
-                      limit, producers, spill_enabled);
+                      limit, producers, spill_enabled, round);
+}
+}  // namespace
+
+PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState> output,
+                              bool collect, size_t contexts, uint64_t limit) {
+  return Prepare(data, std::move(output), collect, contexts, limit, false, {});
+}
+
+PreparedPipeline PrepareRound(const QueryData& data, std::shared_ptr<OutputState> output, size_t contexts,
+                              uint64_t limit, std::span<const WorkingTable> working) {
+  return Prepare(data, std::move(output), true, contexts, limit, true, working);
 }
 }  // namespace quixote::detail

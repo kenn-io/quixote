@@ -81,7 +81,7 @@ if(QUIXOTE_TASK_TRACE)
 endif()
 
 add_library(quixote_core STATIC src/error.cc src/memory.cc src/batch.cc src/nested.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
-  src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/table_source.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/join_lookup.cc src/runtime_filter.cc src/swiss_table.cc
+  src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/table_source.cc src/shared_subplan.cc src/iterate.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/join_lookup.cc src/runtime_filter.cc src/swiss_table.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc
   src/kernels_ext.cc src/expr_ops.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
   src/digest.cc src/sql/text_functions.cc
@@ -336,6 +336,11 @@ if(QUIXOTE_BUILD_PARQUET)
     target_link_libraries(parquet_rejected_pages_test PRIVATE Quixote::parquet)
     add_test(NAME parquet_rejected_pages COMMAND parquet_rejected_pages_test)
     set_tests_properties(parquet_rejected_pages PROPERTIES LABELS parquet TIMEOUT 10)
+    add_executable(iterate_parquet_test tests/native/iterate_parquet_test.cc)
+    target_include_directories(iterate_parquet_test PRIVATE src tests/support)
+    target_link_libraries(iterate_parquet_test PRIVATE Quixote::parquet)
+    add_test(NAME iterate_parquet COMMAND iterate_parquet_test)
+    set_tests_properties(iterate_parquet PROPERTIES LABELS parquet TIMEOUT 60 PROCESSORS 4)
     foreach(backend plain tbb)
       if(backend STREQUAL "tbb" AND NOT QUIXOTE_BUILD_TBB)
         continue()
@@ -754,6 +759,11 @@ if(BUILD_TESTING)
   target_link_libraries(table_source_test PRIVATE Quixote::interchange)
   add_test(NAME table_source COMMAND table_source_test)
   set_tests_properties(table_source PROPERTIES LABELS core TIMEOUT 20)
+  add_executable(iterate_test tests/native/iterate_test.cc)
+  target_include_directories(iterate_test PRIVATE src tests/support)
+  target_link_libraries(iterate_test PRIVATE Quixote::core)
+  add_test(NAME iterate COMMAND iterate_test)
+  set_tests_properties(iterate PROPERTIES LABELS core TIMEOUT 60)
   add_executable(catalog_function_test tests/native/catalog_function_test.cc tests/support/failing_new.cc)
   target_include_directories(catalog_function_test PRIVATE src tests/support)
   target_link_libraries(catalog_function_test PRIVATE Quixote::core)

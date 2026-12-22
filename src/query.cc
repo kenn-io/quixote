@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "query.h"
+#include "iterate.h"
 #include "shared_subplan.h"
 #include "task_trace.h"
 #include "quixote/error.h"
@@ -195,6 +196,41 @@ Query detail::QueryAccess::SetOperation(const Query& left, const Query& other, S
                                                    data, other.data_));
 }
 
+namespace {
+// A stream can be read once, and a host's table can give other rows when it is opened again.
+bool ReadsStream(const detail::QueryData& data) {
+  if (data.left) return ReadsStream(*data.left) || (data.right && ReadsStream(*data.right));
+  if (const auto& plan = data.input->iterate) return ReadsStream(*plan->seed) || ReadsStream(*plan->step);
+  return data.input->source || data.input->open;
+}
+}  // namespace
+
+Query detail::QueryAccess::Iterate(const Query& seed, const std::function<Query(const Query&)>& step, bool distinct) {
+  const auto& data = seed.data_;
+  auto schema = seed.schema();
+  if (schema.fields.empty()) throw EngineError(ErrorCode::Invalid, "a recursive query needs a column");
+  for (auto& field : schema.fields) {
+    if (distinct && field.type.is_nested()) throw EngineError(ErrorCode::Type, "nested distinct keys are unsupported");
+    field.nullable = true;
+  }
+  auto plan = std::make_shared<const BoundPlan>(BindInput(schema));
+  auto working = std::make_shared<Input>(schema);
+  const auto next = step(Query(std::make_shared<QueryData>(data->binding, working, plan)));
+  if (data->binding.session != next.data_->binding.session)
+    throw EngineError(ErrorCode::Invalid, "the seed and the step of a recursive query must belong to the same session");
+  const auto& fields = next.schema().fields;
+  if (schema.fields.size() != fields.size())
+    throw EngineError(ErrorCode::Invalid, "the seed and the step of a recursive query must have the same column count");
+  for (size_t i = 0; i < fields.size(); ++i)
+    if (schema.fields[i].type != fields[i].type)
+      throw EngineError(ErrorCode::Invalid, "recursive query column type mismatch at " + schema.fields[i].name);
+  if (ReadsStream(*next.data_))
+    throw EngineError(ErrorCode::NotImplemented, "the step of a recursive query cannot read a stream");
+  auto iterate = std::make_shared<IteratePlan>(data, next.data_, std::move(working), distinct);
+  auto input = std::make_shared<Input>(std::move(schema), std::move(iterate));
+  return Query(std::make_shared<QueryData>(data->binding, std::move(input), std::move(plan)));
+}
+
 Query Query::Limit(uint64_t rows, uint64_t offset) const {
   return Query(detail::QueryData::Derive(data_, [rows, offset](const auto& plan) {
     return detail::BindLimit(plan, rows, offset);
@@ -229,8 +265,12 @@ std::string ExplainPlan(const detail::Input& input, const detail::BoundPlan& pla
     result = std::string(kinds[static_cast<unsigned>(join.type)]) + " join (";
     result += ExplainPlan(*join.left.input, *join.left.plan) + ", ";
     result += ExplainPlan(*join.right.input, *join.right.plan) + ")";
+  } else if (input.iterate) {
+    const auto& [seed, step, working, distinct, outer] = *input.iterate;
+    result = std::string(distinct ? "recursive union (" : "recursive union all (") +
+             ExplainPlan(*seed->input, *seed->plan) + ", " + ExplainPlan(*step->input, *step->plan) + ")";
   } else {
-    result = input.table ? "table" : (input.scan ? "scan" : "stream");
+    result = input.table ? "table" : input.scan ? "scan" : input.source || input.open ? "stream" : "working table";
   }
   std::vector<const detail::BoundPlan*> stages;
   for (auto stage = &plan; stage; stage = stage->upstream.get()) stages.push_back(stage);
