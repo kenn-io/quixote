@@ -279,6 +279,12 @@ class GroupState {
   void Partition(std::size_t begin, std::size_t count, Buckets&, size_t prefix = 0) const;
   static const Schema& SpillSchema(const BoundPlan&);
   size_t SpillExtent() const;
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  // The most that `rows` more groups can allocate at once, beside the text of
+  // their keys and beside what their aggregates store elsewhere. Nothing if
+  // the groups are not held one entry each.
+  std::optional<size_t> GrowthBytes(size_t rows) const;
+#endif
   Batch EncodePartials(const std::shared_ptr<QueryBudget>&, const Schema& frame_schema, size_t& position, size_t max_rows,
                        size_t byte_target, size_t prefix = 0) const;
   Batch EncodeSelectedPartials(const std::shared_ptr<QueryBudget>&, const Schema& frame_schema,

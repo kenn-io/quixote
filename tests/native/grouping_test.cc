@@ -2686,6 +2686,64 @@ void RepeatedTextKeysShareAStagedRow() {
         {"<NULL>", "I:2"}, {"S:", "I:2"}, {"S:a", "I:3"}, {"S:ab", "I:1"}, {"S:b", "I:2"}, {"S:" + large, "I:2"}}));
 }
 
+class PeakResource final : public std::pmr::memory_resource {
+ public:
+  size_t live = 0, peak = 0;
+
+ private:
+  void* do_allocate(size_t bytes, size_t alignment) override {
+    peak = std::max(peak, live += bytes);
+    return std::pmr::new_delete_resource()->allocate(bytes, alignment);
+  }
+  void do_deallocate(void* p, size_t bytes, size_t alignment) override {
+    live -= bytes;
+    std::pmr::new_delete_resource()->deallocate(p, bytes, alignment);
+  }
+  bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
+};
+
+// A query decides from this estimate whether its table can take another batch,
+// so no batch may allocate more. Every row here starts a group.
+void GrowthBytesCoverTheNextBatch() {
+  using namespace quixote::detail;
+  const Schema schema{{{"s", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}},
+                       {"d", Type::Decimal128(30, 2), false, {}}}, {}};
+  const Schema numbers{{schema.fields[1], schema.fields[2]}, {}};
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
+  constexpr size_t rows = 500, text_bytes = 100;
+  for (const auto& keys : {std::vector<Expr>{Col("v")}, {Col("s")}, {Col("s"), Col("v"), Col("s").Lower()}}) {
+    const auto plan = BindGroupBy(BindInput(schema), keys, {CountRows(), Col("d").Sum(), Col("v").Max()});
+    PeakResource resource;
+    KernelScratch scratch(std::pmr::new_delete_resource());
+    GroupContext groups;
+    groups.Init(&resource, plan);
+    size_t copies = 0;
+    for (size_t batch = 0; batch < 80; ++batch) {
+      std::vector<Cell> values;
+      std::vector<std::string> names;
+      for (size_t i = 0; i < rows; ++i) {
+        values.push_back(int64_t((batch * rows + i) * 7919 % 40'009));
+        names.push_back(std::to_string(*values.back()));
+        names.back().resize(text_bytes, 'x');
+      }
+      const auto fixed = FixtureBatch(numbers, {values, values});
+      const auto text = MakeStrings(budget, rows, 4, [&](size_t i) -> StringValue { return names[i]; });
+      const std::array columns{text, Columns(fixed)[0], Columns(fixed)[1]};
+      const auto growth = groups.state->GrowthBytes(rows);
+      CHECK(growth);
+      const auto before = resource.peak = resource.live;
+      AccumulateGroups(scratch, plan, columns, 0, rows, {}, *groups.state);
+      CHECK(groups.state->size() == (batch + 1) * rows);
+      // The first batch also allocates the arrays that every batch uses. A block
+      // of text holds 64 KiB.
+      const auto text_growth = keys.size() * ((rows * text_bytes >> 16) + 2) << 16;
+      if (batch) CHECK(resource.peak - before <= *growth + text_growth);
+      copies += resource.peak - before > rows * 200 + text_growth;
+    }
+    CHECK(copies > 3);
+  }
+}
+
 // Fails the allocation it is told to, as a query at its memory limit does.
 class FailingResource final : public std::pmr::memory_resource {
  public:
@@ -3514,6 +3572,7 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string_view(argv[1]) == "partitions") {
       PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext();
+      GrowthBytesCoverTheNextBatch();
       RepeatedKeysShareAStagedRow();
       StagedRowsCompareWholeKeys();
       RowsWithTwoValidityBytesAreNotMerged();

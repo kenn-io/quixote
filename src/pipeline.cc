@@ -214,7 +214,9 @@ struct GroupSpill {
 
   // Foreign Arrow buffers may exceed the query budget. Use physical offsets
   // to bound the bytes a morsel could copy into its group and extrema arenas.
-  size_t BoundRows(std::span<const Column> columns, size_t begin, size_t rows, Selection selection) {
+  // A row that is too long on its own waits for a flush, with no rows taken,
+  // if the table is `large`: a flush needs room for copies of its key.
+  size_t BoundRows(std::span<const Column> columns, size_t begin, size_t rows, Selection selection, bool large) {
     auto count = selection ? selection->size() : rows;
     while (count) {
       const auto first = begin + (selection ? selection->front() : 0);
@@ -233,6 +235,10 @@ struct GroupSpill {
         growth.Add(encoded.bytes(), 3);
       }
       const bool fits = growth.bytes() <= input_bytes;
+      if (!fits && count == 1 && large) {
+        flush_first = true;
+        return 0;
+      }
       if (fits || count == 1) {
         // An oversized single key must still have the budget to itself at flush.
         // Only scan individual row lengths when the whole morsel exceeds the
@@ -376,6 +382,8 @@ struct GroupSpill {
   bool parallel_flush = false;
   uint64_t parallel_key_bytes = 0;
   std::atomic<bool> oversized_keys{false};
+  // Set by BoundRows for the only context, which clears it before it goes on.
+  bool flush_first = false;
   std::pmr::vector<std::shared_ptr<GroupState>> deferred_bitmaps;
   std::pmr::vector<const BoundExpr*> nested_winners;
   const uint64_t input_bytes;
@@ -1103,7 +1111,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       } else if (survivors) output_->scan_op->Output(survivors);
     }
     if (scan_ && spillable) {
-      const auto n = spill_->BoundRows(columns, begin, count, selection);
+      const auto n = spill_->BoundRows(columns, begin, count, selection, LargeInputTable());
       if (n < (selection ? selection->size() : count)) {
         // Scan views and selection indices live until Next on this context.
         // Consume the tail after a flush without advancing the scan cursor.
@@ -1145,12 +1153,13 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (n) output_->op->Input(n);
     }
     std::optional<Batch> result;
+    const bool flush_first = spillable && groups_.size() == 1 && std::exchange(spill_->flush_first, false);
     if (choice_) {
       ProfileScope choose(output_->op, "GroupBy.Choose", ProfilePhase::Build);
       choose.rows = selection ? selection->size() : count;
       selection = choice_->Select(index, local.scratch, columns, begin, count, selection);
     }
-    if (!reduced && !(choice_ && selection && selection->empty())) {
+    if (!reduced && !flush_first && !(choice_ && selection && selection->empty())) {
       if (!groups_.empty()) {
         // A context that took this batch before the partitions were made
         // still adds it to its own groups, which it has not handed over.
@@ -1273,11 +1282,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           pressure = true;
         } else if (radix_) {
           pressure = spill_->deferred_bitmaps[index] || RadixMemoryPressure();
-        } else if (!groups_.empty() && (spill_->deferred_bitmaps[index] ||
+        } else if (!groups_.empty() && (flush_first || spill_->deferred_bitmaps[index] ||
             (groups_[index].state && groups_[index].state->size() &&
              (&groups_[index].state->plan != plan_.get() ||
-              GroupMemoryPressure(*groups_[index].state, groups_.size() > 1, false,
-                                  spill_->context_memory[index].size()))))) {
+              (groups_.size() > 1 ? GroupMemoryPressure(*groups_[index].state, true, false,
+                                                        spill_->context_memory[index].size())
+                                  : InputTableMustSpill()))))) {
           pressure = true;
         }
         if (pressure) {
@@ -1717,7 +1727,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     }
     if (eof_) return {};
     auto count = std::min<uint64_t>(spillable ? remaining : 32768, current_->num_rows() - position_);
-    if constexpr (spillable) count = spill_->BoundRows(Columns(*current_), position_, count, {});
+    if constexpr (spillable) count = spill_->BoundRows(Columns(*current_), position_, count, {}, LargeInputTable());
     Work work{*current_, position_, count};
     position_ += count;
     return work;
@@ -1952,9 +1962,13 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
                      destination.DistinctWords() > GroupState::kDenseBlockWords;
       return;
     }
-    if (spillable && (prefix_ || std::ranges::any_of(groups_, [](const auto& g) {
+    // One context can hold a table that leaves no room for a second copy of
+    // the groups. A consumer that keeps them all needs that room.
+    const bool no_room_for_result = spillable && !destination.DistinctWords() && !GroupLimit() &&
+        LargeInputTable() && GroupHeadroom() < spill_->memory.size();
+    if (no_room_for_result || (spillable && (prefix_ || std::ranges::any_of(groups_, [](const auto& g) {
           return g.state->DistinctWords() != 0;
-        })) && MergeWouldExceedShare(to_merge + destination.size())) {
+        })) && MergeWouldExceedShare(to_merge + destination.size()))) {
       merge_target_.reset();
       spill_->spilled = true;
       spill_->phase = GroupSpill::Phase::Flush;
@@ -2397,6 +2411,35 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (has_variable_groups_) return used >= free / 3;
     // Growing tables can hold an old vector and its double-sized replacement at once.
     return used >= free / 2;
+  }
+
+  // Whether the only context has a table that takes its share of the memory.
+  bool LargeInputTable() const {
+    return groups_.size() == 1 && groups_[0].state && groups_[0].state->size() && !radix_ &&
+           GroupMemoryPressure(*groups_[0].state);
+  }
+
+  // The share that GroupMemoryPressure allows leaves room to copy the whole
+  // table. Text never moves, and arrays are copied only when they are full, so
+  // a table can be larger while it takes input. It then needs room for the
+  // next batch, for the frames of a flush, and for the rest of the query,
+  // which can come to hold as much again as it does now.
+  bool InputTableMustSpill() const {
+    if (!LargeInputTable()) return false;
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    if (has_distinct_ || prefix_ || moment_bytes_per_group_ ||
+        std::ranges::any_of(plan_->values, [](const auto& expr) {
+          return expr->type.has_byte_offsets() || expr->type.is_nested();
+        })) return true;
+    const auto growth = groups_[0].state->GrowthBytes(spill_->input_rows);
+    if (!growth) return true;
+    const auto& state = *budget_->state();
+    const auto used = state.used.load(std::memory_order_relaxed), table = spill_->memory.size();
+    const auto reserve = std::max<uint64_t>({state.limit / 4, 16 << 20, used > table ? used - table : 0});
+    return GroupHeadroom() < *growth + reserve;
+#else
+    return true;
+#endif
   }
 
   bool RadixMemoryPressure() const {

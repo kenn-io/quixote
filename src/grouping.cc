@@ -1073,6 +1073,25 @@ void GroupState::Grow() {
   slots_.swap(slots);
 }
 
+std::optional<size_t> GroupState::GrowthBytes(size_t rows) const {
+  if (DistinctWords() || !packed_rows_.empty() || compact_sums_ || !ranges_.empty()) return {};
+  // A full array is copied to one that is twice as long.
+  size_t bytes = 0;
+  const auto add = [&](const auto& array, size_t more) {
+    if (array.capacity() - array.size() < more)
+      bytes += std::max(2 * array.capacity(), array.size() + more) * sizeof(array[0]);
+  };
+  add(keys_, rows * key_count_);
+  add(valid_, rows * key_count_);
+  add(hashes_, rows);
+  add(accumulators_, rows * aggregate_count_);
+  add(decimal_sums_, rows * decimal_count_);
+  if (size() + rows > slots_.size() / 2)
+    bytes += std::bit_ceil(2 * std::max(slots_.size(), size() + rows)) * sizeof(slots_[0]);
+  const auto texts = std::ranges::count_if(plan.keys, [](const auto& key) { return InternedGroupKey(key->type); });
+  return texts ? bytes + strings.GrowthBytes(rows * texts) : bytes;
+}
+
 void GroupState::AllowAppending() {
   size_t texts = 0;
   for (const auto& key : plan.keys) {
