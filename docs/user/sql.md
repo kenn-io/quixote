@@ -301,11 +301,10 @@ Not supported yet: `first()` (use `any_value()`), `GROUPING(...)` inside `IN (SE
   struct comparison on null fields.
 
 - A scalar subquery that finds no row is NULL, and one that finds two is an
-  error. Under `CASE`, `AND` or `OR`, only a row that uses the value raises that
-  error, as in PostgreSQL. `CASE` reads its branches and `AND` and `OR` their
-  sides from left to right. DuckDB raises it even if no row uses the value. Any
-  other error inside a subquery, such as a failed cast, can fail the query in
-  either case.
+  error. In a `CASE` branch or a later side of `AND` or `OR`, only a row that
+  reaches the subquery raises that error, as in PostgreSQL. DuckDB raises it for
+  any row. Another error inside a subquery, such as a failed cast, can fail the
+  query even if no row needs the value, as in DuckDB.
 
 Not supported yet: a correlated `IN` over an aggregate that uses `HAVING` or a
 non-equality correlation, and an aggregate in a correlated subquery that reads a

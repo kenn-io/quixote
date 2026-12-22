@@ -1114,7 +1114,17 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
 
 }  // namespace
 
-// Filters `rel` by WHERE conjuncts. Conjuncts without subqueries run first, so a
+// The operands of a top-level AND, or the predicate itself. One without subqueries stays whole.
+std::vector<ExprAst> Conjuncts(const ExprAst& pred) {
+  if (!ContainsSubquery(pred)) return {pred};
+  std::vector<const ExprAst*> list;
+  SplitConjuncts(pred, list);
+  std::vector<ExprAst> out;
+  for (const auto* p : list) out.push_back(*p);
+  return out;
+}
+
+// Filters `rel` by WHERE, HAVING or QUALIFY conjuncts. Conjuncts without subqueries run first, so a
 // decorrelated scalar subquery only sees (and checks cardinality for) surviving rows.
 void ApplyConjuncts(PlannerState& st, Relation& rel, std::vector<ExprAst> preds) {
   std::stable_partition(preds.begin(), preds.end(), [](const ExprAst& p) { return !ContainsSubquery(p); });
@@ -2241,11 +2251,17 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       }
       for (auto& a : ast.args) self(self, a);
       if (ast.filter) self(self, *ast.filter);
+      if (ast.window && ContainsSubquery(ast)) {
+        ast.window = std::make_shared<WindowAst>(*ast.window);
+        for (auto& p : ast.window->partition_by) self(self, p);
+        for (auto& o : ast.window->order_by) self(self, o.expr);
+      }
     };
     for (auto& it : items) decorrelate_agg_args(decorrelate_agg_args, it.expr);
     if (having_ast) decorrelate_agg_args(decorrelate_agg_args, *having_ast);
     if (qualify_ast) decorrelate_agg_args(decorrelate_agg_args, *qualify_ast);
     for (auto& o : eff_order_by) decorrelate_agg_args(decorrelate_agg_args, o.expr);
+    for (auto& d : eff_distinct_on) decorrelate_agg_args(decorrelate_agg_args, d);
     // Collect pure aggregates from SELECT, HAVING, and ORDER BY (without binding scalar subqueries yet).
     genv.active = true;
     genv.collect_aggs = true;
@@ -2578,9 +2594,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     if (having_ast) {
       ExprAst h_ast = rewrite_post_agg(rewrite_post_agg, *having_ast);
       check_no_ungrouped(check_no_ungrouped, h_ast);
-      h_ast = DecorrelatePredicate(st, rel, h_ast, true);
-      auto hb = CoerceTo(st, BindExpr(st, h_ast, rel.columns, nullptr, nullptr, Type::Boolean), Type::Boolean, h_ast.pos);
-      rel.query = rel.query.Filter(std::move(hb.expr));
+      ApplyConjuncts(st, rel, Conjuncts(h_ast));
     }
     if (source_key && items.front().expr.kind == ExprKind::Column &&
         items.front().expr.physical == genv.keys.front().physical) {
@@ -2910,10 +2924,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   if (qualify_expr) {
     rel.query = rel.query.Filter(std::move(*qualify_expr));
   } else if (qualify_ast) {
-    *qualify_ast = DecorrelatePredicate(st, rel, *qualify_ast, true);
-    auto qb = CoerceTo(st, BindExpr(st, *qualify_ast, rel.columns, nullptr, nullptr, Type::Boolean),
-                       Type::Boolean, qualify_ast->pos);
-    rel.query = rel.query.Filter(std::move(qb.expr));
+    ApplyConjuncts(st, rel, Conjuncts(*qualify_ast));
   }
   if (late_lookup && limit && !sort_keys.empty() && !sel.distinct && distinct_on_cols.empty() &&
       SameQuery(rel.query, late_lookup->groups)) {

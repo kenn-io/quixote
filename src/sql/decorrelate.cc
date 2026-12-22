@@ -13,6 +13,7 @@
 #include <cmath>
 #include <limits>
 #include <numbers>
+#include <ranges>
 #include <sstream>
 #include <unordered_set>
 
@@ -1619,13 +1620,6 @@ BoundVal BindGroupKeyRef(PlannerState& st, const GroupEnv::GroupKeyEntry& gk, st
   return {Col(gk.physical), gk.type, false, nullptr};
 }
 
-// The value of a scalar subquery that returned `count` rows, which is an error above one.
-Expr SingleRowOrFail(Expr value, Type type, Expr count) {
-  Expr guard = detail::ExprAccess::Assert(std::move(count).LessEqual(Lit(int64_t{1})),
-                                          "scalar subquery returned more than one row");
-  return IfElse(std::move(guard), std::move(value), LitNull(type));
-}
-
 BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
                       GroupEnv* group_env, std::vector<WindowBinding>* windows,
                       std::optional<Type> expected_type);
@@ -3077,13 +3071,6 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       Fail(ast.pos, "tuple expression is only supported with IN / NOT IN or equality comparison",
            ErrorCode::NotImplemented);
 
-    case ExprKind::SingleRowValue: {
-      auto value = BindExpr(st, ast.args[0], cols, group_env, windows);
-      auto count = BindExpr(st, ast.args[1], cols, group_env, windows);
-      count.expr = Coalesce({std::move(count.expr), Lit(int64_t{0})});
-      return {SingleRowOrFail(std::move(value.expr), value.type, std::move(count.expr)), value.type, false, nullptr};
-    }
-
     case ExprKind::Exists:
     case ExprKind::InSubquery:
     case ExprKind::QuantifiedSubquery:
@@ -3336,19 +3323,28 @@ ExprAst AddHiddenColumn(Relation& rel, const std::string& phys, Type type, bool 
   return col_ast;
 }
 
-ExprAst MakeSingleRowValue(ExprAst value, ExprAst count) {
-  ExprAst out;
-  out.kind = ExprKind::SingleRowValue;
-  out.pos = value.pos;
-  out.args = {std::move(value), std::move(count)};
-  return out;
+// The conditions, true or false and never NULL, under which a row reaches an expression: the
+// WHEN of a CASE branch and the earlier sides of AND and OR. A later one can fail for a row that
+// does not meet those before it.
+using Guards = std::vector<ExprAst>;
+
+// Fails for a row of `rel` that meets `guards` and has more than one value in a subquery, by the
+// row count in the column `count`. This is a filter of its own because an error inside the
+// expression that reads the value would be lost beside a NULL operand.
+void CheckSingleValue(PlannerState& st, Relation& rel, const std::string& count, const Guards& guards) {
+  Expr single = Coalesce({Col(count), Lit(int64_t{0})}).LessEqual(Lit(int64_t{1}));
+  for (const auto& guard : guards | std::views::reverse) {
+    single = IfElse(BindExpr(st, guard, rel.columns).expr, std::move(single), Lit(true));
+  }
+  rel.query = rel.query.Filter(detail::ExprAccess::Assert(std::move(single),
+                                                          "scalar subquery returned more than one row"));
 }
 
-// Decorrelate a single ScalarSubquery node, adding its result column to `rel`, and return the
-// expression that replaces it. When `guarded`, some rows may not use the value, because the
-// subquery is under OR, AND or CASE: a second row is then an error only for a row that does.
+// Decorrelate a single ScalarSubquery node, adding its result column to `rel`, and return
+// replacement Column AST. A second row is an error for every row of `rel`, or with `guards` only
+// for one that reaches the subquery.
 ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_ast,
-                             bool strict_null_rejecting_parent, bool guarded) {
+                             bool strict_null_rejecting_parent, const Guards& guards) {
   const auto& sub = *sq_ast.subquery;
   std::optional<Relation> inner_from;
   const bool correlated = IsInnerCorrelated(st, sub, rel.columns, inner_from);
@@ -3368,13 +3364,15 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     }
     const auto& value = inner.columns[0];
     const std::string phys = st.FreshCol("__sq");
-    if (guarded && !pure_ungrouped_agg && !value.untyped_null) {
+    if (!guards.empty() && !pure_ungrouped_agg) {
       const std::string cnt_phys = st.FreshCol("__scnt");
       // Read all rows: a LIMIT here would stop the whole query from sharing repeated inputs.
       Query counted = inner.query.Select({CountRows().Alias(cnt_phys), Col(value.physical).AnyValue().Alias(phys)});
       rel.query = rel.query.Join(counted, {}, {}, JoinType::Cross);
-      ExprAst count = AddHiddenColumn(rel, cnt_phys, Type::Int64, false, sq_ast.pos);
-      return MakeSingleRowValue(AddHiddenColumn(rel, phys, value.type, true, sq_ast.pos), std::move(count));
+      CheckSingleValue(st, rel, cnt_phys, guards);
+      ExprAst out = AddHiddenColumn(rel, phys, value.type, true, sq_ast.pos, value.untyped_null, value.untyped_params);
+      RestoreRelationCols(rel);
+      return out;
     }
     Query sq_q = pure_ungrouped_agg ? inner.query : detail::QueryAccess::SingleRow(inner.query);
     sq_q = sq_q.Select({Col(value.physical).Alias(phys)});
@@ -3602,19 +3600,21 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
   for (const auto& ik : inner_key_names) gb_keys.push_back(Col(ik));
   Query checked = inner.query.GroupBy(std::move(gb_keys),
                                       {CountRows().Alias(cnt_phys), Col(val_phys).AnyValue().Alias(any_phys)});
-  if (guarded && !val_untyped) {
-    // An outer row without a match has no count.
+  if (!guards.empty()) {
     rel.query = rel.query.Join(checked, outer_key_names, inner_key_names, JoinType::Left);
-    ExprAst count = AddHiddenColumn(rel, cnt_phys, Type::Int64, true, sq_ast.pos);
-    ExprAst value = AddHiddenColumn(rel, any_phys, val_bv.type, true, sq_ast.pos);
+    CheckSingleValue(st, rel, cnt_phys, guards);
+    ExprAst value = AddHiddenColumn(rel, any_phys, val_bv.type, true, sq_ast.pos, val_untyped,
+                                    std::move(val_untyped_params));
     RestoreRelationCols(rel);
-    return MakeSingleRowValue(std::move(value), std::move(count));
+    return value;
   }
   const std::string sq_phys = st.FreshCol("__sq");
   {
     std::vector<Expr> cproj;
     for (const auto& ik : inner_key_names) cproj.push_back(Col(ik));
-    cproj.push_back(SingleRowOrFail(Col(any_phys), val_bv.type, Col(cnt_phys)).Alias(sq_phys));
+    Expr guard = detail::ExprAccess::Assert(Col(cnt_phys).LessEqual(Lit(int64_t{1})),
+                                            "scalar subquery returned more than one row");
+    cproj.push_back(IfElse(std::move(guard), Col(any_phys), LitNull(val_bv.type)).Alias(sq_phys));
     checked = checked.Select(std::move(cproj));
   }
 
@@ -3720,15 +3720,15 @@ std::optional<ExprAst> DecorrelateExists(PlannerState& st, Relation& rel, const 
   return std::nullopt;
 }
 
-ExprAst DecorrelateInMark(PlannerState& st, Relation& rel, const ExprAst& in_ast);
+ExprAst DecorrelateInMark(PlannerState& st, Relation& rel, const ExprAst& in_ast, const Guards& guards);
 
 ExprAst RewriteScalarsInExpr(PlannerState& st, Relation& rel, const ExprAst& expr,
-                             const ExprAst* top_conjunct, bool guarded);
+                             const ExprAst* top_conjunct, const Guards& guards);
 
 // Decorrelate tuple (x1, ..., xk) IN / NOT IN (SELECT y1, ..., yk ...) into a nullable Boolean
 // mark column on `rel`, with exact SQL-standard partial-null three-valued logic (matching DuckDB
 // 2.0.1 for uncorrelated subqueries and PostgreSQL/SQL-standard 3VL for correlated subqueries).
-ExprAst DecorrelateTupleInMark(PlannerState& st, Relation& rel, const ExprAst& in_ast) {
+ExprAst DecorrelateTupleInMark(PlannerState& st, Relation& rel, const ExprAst& in_ast, const Guards& guards) {
   const bool negated = in_ast.flag;
   const auto& sub = *in_ast.subquery;
   const auto& raw_tuple = in_ast.args[0].args;
@@ -3736,7 +3736,7 @@ ExprAst DecorrelateTupleInMark(PlannerState& st, Relation& rel, const ExprAst& i
   std::vector<ExprAst> probe_elems;
   probe_elems.reserve(arity);
   for (const auto& elem : raw_tuple) {
-    probe_elems.push_back(RewriteScalarsInExpr(st, rel, elem, nullptr, false));
+    probe_elems.push_back(RewriteScalarsInExpr(st, rel, elem, nullptr, guards));
   }
 
   auto finish_mark = [&](Expr mark_expr) -> ExprAst {
@@ -4019,7 +4019,7 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
   const bool negated = in_ast.flag;
   const auto& sub = *in_ast.subquery;
   if (in_ast.args[0].kind == ExprKind::Tuple) {
-    if (negated) return DecorrelateTupleInMark(st, rel, in_ast);
+    if (negated) return DecorrelateTupleInMark(st, rel, in_ast, {});
     const auto& raw_tuple = in_ast.args[0].args;
     const size_t arity = raw_tuple.size();
     std::vector<ExprAst> probe_elems;
@@ -4232,7 +4232,7 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
       compare.kind = ExprKind::Binary;
       compare.pos = in_ast.pos;
       compare.text = negated ? "!=" : "=";
-      compare.args = {probe_ast, DecorrelateOneScalar(st, rel, scalar, false, false)};
+      compare.args = {probe_ast, DecorrelateOneScalar(st, rel, scalar, false, {})};
       return compare;
     }
   }
@@ -4252,7 +4252,7 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
   if (negated && !split.corr_other.empty()) {
     ExprAst mark_in = in_ast;
     mark_in.args[0] = std::move(probe_ast);
-    return DecorrelateInMark(st, rel, mark_in);
+    return DecorrelateInMark(st, rel, mark_in, {});
   }
   // Replan the inner FROM with its inner-only predicates so they become join keys
   // and scan filters instead of a filter over a cross product (TPC-H Q02).
@@ -4497,10 +4497,10 @@ ExprAst DecorrelateExistsMark(PlannerState& st, Relation& rel, const ExprAst& ex
 
 // Decorrelate IN / NOT IN subquery in expression context (OR / NOT / CASE / SELECT / HAVING)
 // with exact SQL three-valued logic by attaching a nullable Boolean mark column to `rel`.
-ExprAst DecorrelateInMark(PlannerState& st, Relation& rel, const ExprAst& in_ast) {
+ExprAst DecorrelateInMark(PlannerState& st, Relation& rel, const ExprAst& in_ast, const Guards& guards) {
   const bool negated = in_ast.flag;
   const auto& sub = *in_ast.subquery;
-  ExprAst probe_ast = RewriteScalarsInExpr(st, rel, in_ast.args[0], nullptr, false);
+  ExprAst probe_ast = RewriteScalarsInExpr(st, rel, in_ast.args[0], nullptr, guards);
   std::optional<Relation> cached_uncorr;
   for (auto it = st.cached_uncorr_in.begin(); it != st.cached_uncorr_in.end(); ++it) {
     if (it->first == in_ast.subquery.get()) {
@@ -4597,7 +4597,7 @@ ExprAst DecorrelateInMark(PlannerState& st, Relation& rel, const ExprAst& in_ast
       compare.kind = ExprKind::Binary;
       compare.pos = in_ast.pos;
       compare.text = negated ? "!=" : "=";
-      compare.args = {probe_ast, DecorrelateOneScalar(st, rel, scalar, false, false)};
+      compare.args = {probe_ast, DecorrelateOneScalar(st, rel, scalar, false, {})};
       return compare;
     }
   }
@@ -4828,7 +4828,7 @@ Expr BuildQuantifiedMinMaxMark(const Expr& probe, const Expr& cnt, const Expr& n
 
 // Decorrelate x <op> ANY/SOME/ALL (subquery) into a nullable Boolean mark column on `rel`,
 // with exact SQL three-valued logic matching DuckDB 2.0.1.
-ExprAst DecorrelateQuantifiedMark(PlannerState& st, Relation& rel, const ExprAst& q_ast) {
+ExprAst DecorrelateQuantifiedMark(PlannerState& st, Relation& rel, const ExprAst& q_ast, const Guards& guards) {
   const std::string& op = q_ast.text;
   const bool is_all = q_ast.flag;
   const bool is_in_equiv = (op == "=" && !is_all) || (op == "!=" && is_all);
@@ -4837,7 +4837,7 @@ ExprAst DecorrelateQuantifiedMark(PlannerState& st, Relation& rel, const ExprAst
   const bool need_max = !is_in_equiv &&
       (op == "=" || op == "!=" || (is_all ? (op == ">" || op == ">=") : (op == "<" || op == "<=")));
   const auto& sub = *q_ast.subquery;
-  ExprAst probe_ast = RewriteScalarsInExpr(st, rel, q_ast.args[0], nullptr, false);
+  ExprAst probe_ast = RewriteScalarsInExpr(st, rel, q_ast.args[0], nullptr, guards);
 
   auto finish_mark = [&](Expr mark_expr) -> ExprAst {
     const std::string mark_p = st.FreshCol("__mk");
@@ -4955,7 +4955,7 @@ ExprAst DecorrelateQuantifiedMark(PlannerState& st, Relation& rel, const ExprAst
       compare.kind = ExprKind::Binary;
       compare.pos = q_ast.pos;
       compare.text = op;
-      compare.args = {probe_ast, DecorrelateOneScalar(st, rel, scalar, false, false)};
+      compare.args = {probe_ast, DecorrelateOneScalar(st, rel, scalar, false, {})};
       return compare;
     }
   }
@@ -5155,105 +5155,86 @@ ExprAst DecorrelateQuantifiedMark(PlannerState& st, Relation& rel, const ExprAst
   return finish_mark(std::move(mark_expr));
 }
 
-// Replaces the subqueries in `expr` by columns joined onto `rel`. `guarded` is set where some
-// rows may not use the expression's value (see DecorrelateOneScalar). A mark's probe is read
-// for every row, so nothing in it is guarded.
+// `condition` IS [NOT] TRUE or IS [NOT] FALSE, or with `null` set, IS NULL.
+ExprAst MakeGuard(const ExprAst& condition, bool negated, bool value, bool null = false) {
+  ExprAst out;
+  out.kind = null ? ExprKind::IsNull : ExprKind::IsBool;
+  out.pos = condition.pos;
+  out.flag = negated;
+  out.flag2 = value;
+  out.args = {condition};
+  return out;
+}
+
+// Replaces the subqueries in `expr` by columns joined onto `rel`. A row uses the value of `expr`
+// if it meets `guards`.
 ExprAst RewriteScalarsInExpr(PlannerState& st, Relation& rel, const ExprAst& expr,
-                             const ExprAst* top_conjunct, bool guarded) {
+                             const ExprAst* top_conjunct, const Guards& guards) {
   if (expr.kind == ExprKind::ScalarSubquery) {
     const bool strict = top_conjunct && IsStrictNullRejectingConjunct(*top_conjunct, &expr);
-    return DecorrelateOneScalar(st, rel, expr, strict, guarded);
+    return DecorrelateOneScalar(st, rel, expr, strict, guards);
   }
   if (expr.kind == ExprKind::Exists) {
     return DecorrelateExistsMark(st, rel, expr);
   }
   if (expr.kind == ExprKind::InSubquery) {
     if (!expr.args.empty() && expr.args[0].kind == ExprKind::Tuple) {
-      return DecorrelateTupleInMark(st, rel, expr);
+      return DecorrelateTupleInMark(st, rel, expr, guards);
     }
-    return DecorrelateInMark(st, rel, expr);
+    return DecorrelateInMark(st, rel, expr, guards);
   }
   if (expr.kind == ExprKind::QuantifiedSubquery) {
-    return DecorrelateQuantifiedMark(st, rel, expr);
+    return DecorrelateQuantifiedMark(st, rel, expr, guards);
   }
   ExprAst out = expr;
-  const bool guards = expr.kind == ExprKind::Case ||
-                      (expr.kind == ExprKind::Binary && (expr.text == "or" || expr.text == "and"));
+  // Only pass top_conjunct when we are directly at the top conjunct level.
+  const ExprAst* pass_top = (top_conjunct == &expr) ? top_conjunct : nullptr;
+  Guards reached = guards;
+  // A window function has no value yet, so its condition cannot guard. Parameter inference
+  // plans a statement that never runs.
+  auto add_guard = [&](ExprAst guard) {
+    if (!st.inferred_params && !ContainsWindow(guard)) reached.push_back(std::move(guard));
+  };
+  const auto fn = expr.kind == ExprKind::Call ? detail::FoldAscii(expr.text) : std::string();
+  const bool is_or = expr.kind == ExprKind::Binary && expr.text == "or";
+  const bool is_and = expr.kind == ExprKind::Binary && expr.text == "and";
+  const bool is_coalesce = fn == "coalesce" || fn == "ifnull" || fn == "nvl";
+  const bool is_case = expr.kind == ExprKind::Case || fn == "if" || fn == "iff";
+  const size_t first_when = expr.kind == ExprKind::Case && expr.flag;  // after the operand of a simple CASE
   for (size_t i = 0; i < expr.args.size(); ++i) {
-    // Only pass top_conjunct when we are directly at the top conjunct level.
-    const ExprAst* pass_top = (top_conjunct == &expr) ? top_conjunct : nullptr;
-    out.args[i] = RewriteScalarsInExpr(st, rel, expr.args[i], pass_top, guarded || guards);
+    auto rewrite = [&] { out.args[i] = RewriteScalarsInExpr(st, rel, expr.args[i], pass_top, reached); };
+    if (is_case && i >= first_when && (i - first_when) % 2 == 0 && i + 1 < expr.args.size()) {
+      // A WHEN, or the condition of IF. Its THEN needs it true and what follows needs it not true.
+      rewrite();
+      ExprAst when = out.args[i];
+      if (first_when) {
+        when.kind = ExprKind::Binary;
+        when.text = "=";
+        when.args = {out.args[0], out.args[i]};
+        when.physical.clear();
+      }
+      const size_t before = reached.size();
+      add_guard(MakeGuard(when, false, true));
+      ++i;
+      rewrite();
+      reached.resize(before);
+      add_guard(MakeGuard(when, true, true));
+      continue;
+    }
+    rewrite();
+    if (is_or) add_guard(MakeGuard(out.args[i], true, true));
+    else if (is_and) add_guard(MakeGuard(out.args[i], true, false));
+    else if (is_coalesce) add_guard(MakeGuard(out.args[i], false, false, true));
   }
   if (expr.filter) {
-    out.filter = std::make_shared<ExprAst>(RewriteScalarsInExpr(st, rel, *expr.filter, nullptr, guarded));
+    out.filter = std::make_shared<ExprAst>(RewriteScalarsInExpr(st, rel, *expr.filter, nullptr, guards));
   }
   if (expr.window) {
     auto win = std::make_shared<WindowAst>(*expr.window);
-    for (auto& p : win->partition_by) p = RewriteScalarsInExpr(st, rel, p, nullptr, guarded);
-    for (auto& o : win->order_by) o.expr = RewriteScalarsInExpr(st, rel, o.expr, nullptr, guarded);
+    for (auto& p : win->partition_by) p = RewriteScalarsInExpr(st, rel, p, nullptr, guards);
+    for (auto& o : win->order_by) o.expr = RewriteScalarsInExpr(st, rel, o.expr, nullptr, guards);
     out.window = std::move(win);
   }
-  return out;
-}
-
-bool ContainsSingleRowValue(const ExprAst& ast) {
-  return ast.kind == ExprKind::SingleRowValue || std::ranges::any_of(ast.args, ContainsSingleRowValue);
-}
-
-// AND and OR evaluate both sides, so a side that can fail with "more than one row" would fail a
-// row whose answer an earlier side settles. Evaluates such a chain from the left instead:
-// `a OR b` becomes CASE WHEN a THEN true ELSE a OR b END, and `a AND b` becomes
-// CASE WHEN NOT a THEN false ELSE a AND b END. Both keep three-valued logic. Each nested chain
-// repeats its sides, so chains more than `levels` deep still evaluate every side.
-ExprAst SkipSettledRows(ExprAst ast, int levels = 6) {
-  if (!levels || !ContainsSingleRowValue(ast)) return ast;
-  const bool is_or = ast.kind == ExprKind::Binary && ast.text == "or";
-  const bool is_and = ast.kind == ExprKind::Binary && ast.text == "and";
-  if (!is_or && !is_and) {
-    for (auto& arg : ast.args) arg = SkipSettledRows(std::move(arg), levels);
-    return ast;
-  }
-  std::vector<const ExprAst*> chain;
-  if (is_or) SplitDisjuncts(ast, chain);
-  else SplitConjuncts(ast, chain);
-  std::vector<ExprAst> sides;
-  size_t last_checked = 0;
-  for (const ExprAst* side : chain) {
-    if (ContainsSingleRowValue(*side)) last_checked = sides.size();
-    sides.push_back(SkipSettledRows(*side, levels - 1));
-  }
-  auto join = [&](ExprAst left, ExprAst right) {
-    ExprAst both;
-    both.kind = ExprKind::Binary;
-    both.pos = ast.pos;
-    both.text = ast.text;
-    both.args = {std::move(left), std::move(right)};
-    return both;
-  };
-  ExprAst all = sides[0];
-  for (size_t i = 1; i < sides.size(); ++i) all = join(std::move(all), sides[i]);
-  if (last_checked == 0) return all;
-  ExprAst out;
-  out.kind = ExprKind::Case;
-  out.pos = ast.pos;
-  for (size_t i = 0; i < last_checked; ++i) {
-    ExprAst settled = std::move(sides[i]);
-    if (is_and) {
-      ExprAst negated;
-      negated.kind = ExprKind::Unary;
-      negated.pos = settled.pos;
-      negated.text = "not";
-      negated.args = {std::move(settled)};
-      settled = std::move(negated);
-    }
-    out.args.push_back(std::move(settled));
-    ExprAst answer;
-    answer.kind = ExprKind::Boolean;
-    answer.pos = ast.pos;
-    answer.flag = is_or;
-    out.args.push_back(std::move(answer));
-  }
-  out.args.push_back(std::move(all));
   return out;
 }
 
@@ -5261,7 +5242,7 @@ ExprAst SkipSettledRows(ExprAst ast, int levels = 6) {
 
 ExprAst DecorrelateScalarSubqueries(PlannerState& st, Relation& rel, const ExprAst& expr) {
   if (!ContainsSubquery(expr)) return expr;
-  return SkipSettledRows(RewriteScalarsInExpr(st, rel, expr, nullptr, false));
+  return RewriteScalarsInExpr(st, rel, expr, nullptr, {});
 }
 
 ExprAst DecorrelatePredicate(PlannerState& st, Relation& rel, const ExprAst& pred, bool is_top_level_filter) {
@@ -5292,7 +5273,7 @@ ExprAst DecorrelatePredicate(PlannerState& st, Relation& rel, const ExprAst& pre
         as_in.flag = false;
         if (auto r = DecorrelateInSubquery(st, rel, as_in)) remaining.push_back(std::move(*r));
       } else {
-        remaining.push_back(DecorrelateQuantifiedMark(st, rel, *c));
+        remaining.push_back(DecorrelateQuantifiedMark(st, rel, *c, {}));
       }
       continue;
     }
@@ -5309,7 +5290,7 @@ ExprAst DecorrelatePredicate(PlannerState& st, Relation& rel, const ExprAst& pre
       continue;
     }
     // Scalar subquery inside conjunct (e.g. a = (SELECT ...))
-    remaining.push_back(SkipSettledRows(RewriteScalarsInExpr(st, rel, *c, c, false)));
+    remaining.push_back(RewriteScalarsInExpr(st, rel, *c, c, {}));
   }
   if (remaining.empty()) {
     ExprAst tr;

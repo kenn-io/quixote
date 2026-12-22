@@ -20,7 +20,7 @@ def rows(result):
     return pa.table(result).to_pylist()
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def session():
     with make_runtime(cpu_threads=2, io_threads=1) as rt, qe.Session(rt) as s:
         for name, table in TABLES.items():
@@ -28,11 +28,11 @@ def session():
         yield s
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def db():
     import duckdb
 
-    with duckdb.connect() as con:
+    with duckdb.connect(config={"threads": 1}) as con:
         for name, table in TABLES.items():
             con.register(name, table)
         yield con
@@ -80,6 +80,13 @@ def db():
     "SELECT sum(v) FILTER (WHERE v > (SELECT avg(v) FROM t) OR k = 1) AS s FROM t",
     "SELECT bool_or(v > (SELECT avg(v) FROM t) OR k = 9) AS s FROM t",
     "SELECT t.id, u.w FROM t JOIN u ON t.k = u.k AND (t.v > (SELECT avg(v) FROM t) OR u.w = 15) ORDER BY t.id",
+    "SELECT DISTINCT ON (sum(CASE WHEN v > (SELECT avg(w) FROM u) THEN 1 ELSE 0 END)) k FROM t GROUP BY k ORDER BY 1, k",
+    "SELECT k, sum(sum(v)) OVER (ORDER BY sum(CASE WHEN v > (SELECT avg(w) FROM u) THEN 1 ELSE 0 END), k) AS s "
+    "FROM t GROUP BY k ORDER BY k",
+    # An earlier conjunct drops the rows for which the subquery has two.
+    "SELECT id FROM t WHERE k <> 2 AND v < (SELECT w FROM u WHERE u.k = t.k) ORDER BY id",
+    "SELECT k, sum(v) AS s FROM t GROUP BY k HAVING k <> 2 AND sum(v) > (SELECT w FROM u WHERE u.k = t.k) ORDER BY k",
+    "SELECT id FROM t QUALIFY k <> 2 AND row_number() OVER (ORDER BY id) < (SELECT w FROM u WHERE u.k = t.k) ORDER BY id",
 ])
 def test_scalar_subquery_in_expression_matches_duckdb(session, db, sql):
     assert rows(session.sql(sql).collect()) == db.sql(sql).to_arrow_table().to_pylist()
@@ -90,6 +97,12 @@ def test_scalar_subquery_in_expression_matches_duckdb(session, db, sql):
     "SELECT CASE WHEN id = 1 THEN (SELECT k FROM u) ELSE 0 END FROM t",
     "SELECT CASE WHEN k = 2 THEN (SELECT w FROM u WHERE u.k = t.k) ELSE 0 END FROM t",
     "SELECT id FROM t WHERE v = 0 OR v > (SELECT w FROM u WHERE u.k = t.k)",
+    # Row 4 has a NULL in v, which makes the result NULL whatever the subquery gives.
+    "SELECT CASE WHEN k = 2 THEN v + (SELECT w FROM u WHERE u.k = t.k) ELSE 0 END FROM t WHERE id = 4",
+    "SELECT id FROM t WHERE id = 4 AND (k = 9 OR (v > (SELECT w FROM u WHERE u.k = t.k)) IS NULL)",
+    "SELECT CASE k WHEN (SELECT k FROM u) THEN 1 ELSE 0 END FROM t WHERE id = 6",
+    "SELECT id FROM t WHERE id = 4 AND (k = 9 OR v BETWEEN (SELECT k FROM u) AND 100)",
+    "SELECT id FROM t WHERE id = 4 AND (k = 9 OR v IN (1, (SELECT k FROM u)))",
 ])
 def test_second_row_is_an_error_where_the_value_is_used(session, db, sql):
     import duckdb
@@ -112,12 +125,26 @@ def test_second_row_is_an_error_where_the_value_is_used(session, db, sql):
      [{"id": 1}, {"id": 2}, {"id": 3}, {"id": 4}]),
     ("SELECT id FROM t WHERE id = 6 OR (k <> 2 AND v > (SELECT w FROM u WHERE u.k = t.k)) ORDER BY id",
      [{"id": 2}, {"id": 6}]),
+    ("SELECT id, CASE k WHEN 1 THEN 0 WHEN 3 THEN 5 ELSE (SELECT w FROM u WHERE u.k = t.k) END AS c FROM t "
+     "WHERE k <> 2 ORDER BY id", [{"id": 1, "c": 0}, {"id": 2, "c": 0}, {"id": 5, "c": 5}]),
+    ("SELECT id, if(v > 1000, (SELECT k FROM u), 0) AS c FROM t WHERE id < 3 ORDER BY id",
+     [{"id": 1, "c": 0}, {"id": 2, "c": 0}]),
+    ("SELECT id, coalesce(v, (SELECT k FROM u)) AS c FROM t WHERE id < 3 ORDER BY id",
+     [{"id": 1, "c": 10}, {"id": 2, "c": 20}]),
+    ("SELECT id, CASE WHEN v > 1000 THEN (SELECT NULL FROM u) ELSE 0 END AS c FROM t WHERE id < 2", [{"id": 1, "c": 0}]),
+    # Inside a window specification and the left side of IN.
+    ("SELECT id, count(*) OVER (PARTITION BY (id > 0 OR k = (SELECT k FROM u))) AS n FROM t WHERE id < 3 ORDER BY id",
+     [{"id": 1, "n": 2}, {"id": 2, "n": 2}]),
+    ("SELECT id, CASE WHEN k = 1 THEN (SELECT w FROM u WHERE u.k = t.k) IN (SELECT w FROM u) ELSE false END AS c "
+     "FROM t WHERE id < 4 ORDER BY id", [{"id": 1, "c": True}, {"id": 2, "c": True}, {"id": 3, "c": False}]),
+    ("SELECT id FROM t WHERE (k = 2 OR v > (SELECT w FROM u WHERE u.k = t.k)) <> ANY (SELECT false) ORDER BY id",
+     [{"id": 2}, {"id": 3}, {"id": 4}]),
 ])
 def test_second_row_is_no_error_where_case_or_or_skips_the_value(session, sql, expected):
     assert rows(session.sql(sql).collect()) == expected
 
 
-def test_deeply_nested_and_or_over_scalar_subqueries_stays_small(session, db):
+def test_deeply_nested_and_or_over_scalar_subqueries(session, db):
     condition = "id = 0"
     for level in range(40):
         condition = f"({condition} {'AND' if level % 2 else 'OR'} v > (SELECT w FROM u WHERE u.k = {1 + 4 * (level % 2)}))"

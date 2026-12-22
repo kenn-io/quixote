@@ -852,10 +852,10 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
 - **Scalar subqueries anywhere in an expression:** `v > (SELECT avg(w) FROM u) OR
   k = 1` and the same under `NOT` and `CASE` join the value to the outer rows as
   a comparison in a `WHERE` conjunct does. A second row fails only a row that
-  uses the value. 2,800 random statements agreed with DuckDB 2.0.1. In four, only
-  DuckDB failed, on a branch that no row took. In one, only Quixote failed, where
-  DuckDB had filtered the failing row first. The 65 TPC-H and ClickBench plans
-  are unchanged.
+  reaches the subquery. The first version raised that error inside the
+  expression, where a NULL operand beside it hid it, so the check is a filter of
+  its own. 4,200 random statements gave no value that differs from DuckDB 2.0.1.
+  The 65 TPC-H and ClickBench plans are unchanged.
 - **Correlated aggregates read only demanded keys:** a correlated scalar
   aggregate is decorrelated into a `GROUP BY` over the subquery's correlation
   keys. When the outer relation is estimated to have fewer rows than that

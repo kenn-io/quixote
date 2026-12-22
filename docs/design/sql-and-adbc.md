@@ -260,13 +260,15 @@ The forms below apply to a top-level `WHERE` / `HAVING` conjunct. Anywhere else
 `ANY` / `ALL` add a Boolean column to the outer rows, and a scalar subquery adds
 its value.
 
-The subquery runs before the expression around it, so a check in its plan would
-fail a query for rows that never use the value. Under `CASE`, `AND` or `OR`, a
-scalar subquery that could return two rows therefore gives its value and its row
-count, and the expression checks the count (`ExprKind::SingleRowValue`). `CASE`
-drops an error from a branch it does not take. `AND` and `OR` evaluate both
-sides, so `SkipSettledRows` turns a chain with such a check into a `CASE` that
-stops at the first side to settle the answer.
+The subquery runs before the expression around it, so a check for a second row
+in its plan would fail rows that never reach it. In a `CASE` branch or a later
+side of `AND`, `OR` or `COALESCE`, a scalar subquery that could return two rows
+therefore joins its value and its row count to the outer rows, and a filter
+fails a row that has a count above one and meets the conditions in front of the
+subquery (`Guards`, `CheckSingleValue`). The check cannot be part of the
+expression: an operator with a NULL operand returns NULL and drops the error of
+its other operand. A condition that holds a window function has no value yet, so
+it does not guard and the check covers more rows.
 
 1. **Uncorrelated `EXISTS` / `NOT EXISTS`**: inner `LIMIT 1` -> `count(*)` ->
    `Cross` join -> `count > 0` (or `count == 0`).
