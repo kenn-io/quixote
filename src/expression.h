@@ -96,6 +96,19 @@ enum class Op {
   Log2,
   Exp,
   Sign,
+  MathFunction,
+  Atan2,
+  IsNan,
+  IsInfinite,
+  IsFinite,
+  Gcd,
+  Lcm,
+  BitwiseAnd,
+  BitwiseOr,
+  BitwiseXor,
+  BitwiseNot,
+  ShiftLeft,
+  ShiftRight,
   Hour,
   Minute,
   Second,
@@ -192,6 +205,9 @@ inline bool CanFailOnARow(Op op) {
     case Op::DateAddInterval:
     case Op::DateDiff:
     case Op::Abs:
+    case Op::Gcd:
+    case Op::Lcm:
+    case Op::ShiftLeft:
     case Op::RegexpReplace:
     case Op::LPad:
     case Op::RPad:
@@ -204,6 +220,11 @@ inline bool CanFailOnARow(Op op) {
       return false;
   }
 }
+// The `value` of a MathFunction node.
+enum class MathFunction {
+  Sin, Cos, Tan, Cot, Asin, Acos, Atan, Sinh, Cosh,
+  Tanh, Asinh, Acosh, Atanh, Cbrt, Degrees, Radians
+};
 enum class DateUnit { Year, Quarter, Month, Week, Day, Hour, Minute, Second };
 enum class IntervalUnit { Year, Quarter, Month, Week, Day, Hour, Minute, Second, Millisecond, Microsecond };
 struct InList {

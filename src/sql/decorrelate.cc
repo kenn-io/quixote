@@ -955,6 +955,19 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::Log2:
     case Op::Exp:
     case Op::Sign:
+    case Op::MathFunction:
+    case Op::Atan2:
+    case Op::IsNan:
+    case Op::IsInfinite:
+    case Op::IsFinite:
+    case Op::Gcd:
+    case Op::Lcm:
+    case Op::BitwiseAnd:
+    case Op::BitwiseOr:
+    case Op::BitwiseXor:
+    case Op::BitwiseNot:
+    case Op::ShiftLeft:
+    case Op::ShiftRight:
     case Op::ParseFloat32:
     case Op::FormatFloat32:
     case Op::ParseInteger:
@@ -984,12 +997,16 @@ BoundVal FoldConstantVal(PlannerState& st, BoundVal val) {
   return val;
 }
 
+}  // namespace
+
 bool IsSqlIntegerLiteral(const ExprAst* ast) {
   if (!ast) return false;
   if (ast->kind == ExprKind::Number && !ast->flag) return true;
   return ast->kind == ExprKind::Unary && ast->text == "-" && ast->args.size() == 1 &&
          ast->args[0].kind == ExprKind::Number && !ast->args[0].flag;
 }
+
+namespace {
 
 // Compare at the probe's width only if every integer literal fits. A mixed
 // list or an out-of-range bound still goes through normal type resolution.
@@ -1996,6 +2013,12 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         }
         return {v.expr.Negate(), v.type, false, nullptr};
       }
+      if (ast.text == "~") {
+        auto v = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Int64);
+        if (v.is_untyped_null) v = CoerceTo(st, std::move(v), Type::Int64, ast.pos);
+        if (!v.type.integer_bits()) Fail(ast.pos, "operator ~ requires an integer", ErrorCode::Type);
+        return {v.expr.BitwiseNot(), v.type, false, nullptr};
+      }
       Fail(ast.pos, "unsupported unary operator: " + ast.text);
     }
 
@@ -2126,6 +2149,13 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         return {detail::ExprAccess::IsDistinctFrom(std::move(lu.expr), std::move(ru.expr),
                                                    op == "is_not_distinct_from"),
                 Type::Boolean, false, nullptr};
+      }
+      if (op == "&" || op == "|" || op == "<<" || op == ">>")
+        return BindBitOperator(st, op, std::move(l), std::move(r), ast.pos);
+      if (op == "^") {
+        if (l.is_untyped_null) l = CoerceTo(st, std::move(l), Type::Float64, ast.pos);
+        if (r.is_untyped_null) r = CoerceTo(st, std::move(r), Type::Float64, ast.pos);
+        return {l.expr.Power(r.expr), Type::Float64, false, nullptr};
       }
       // Arithmetic on decimals: avoid pre-widening both to identical scale if multiplication would overflow scale,
       // and keep exact decimal precision/scale rules from Quixote's Bind().
@@ -2726,6 +2756,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }
 
       // Math functions
+      if (auto bound = BindMathFunction(st, fn, ast, cols, group_env, windows)) return std::move(*bound);
       if (fn == "abs" || fn == "floor" || fn == "ceil" || fn == "ceiling") {
         if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
         auto v = BindExpr(st, ast.args[0], cols, group_env, windows, expected_type);

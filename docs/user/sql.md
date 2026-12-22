@@ -205,6 +205,15 @@ correlated `EXISTS`.
 - One-argument `log(x)` is base 10; `log(base, x)` takes the base first.
   `sqrt`, `ln`, `log`, `log10`, `log2`, `exp`, `power`/`pow`, and `pi()` return
   `DOUBLE` with IEEE 754 `NaN`/`inf` at domain edges. `sign` returns `TINYINT`.
+  `cbrt`, `degrees`, `radians`, `sin`, `cos`, `tan`, `cot`, `atan2(y, x)` and the
+  inverse and hyperbolic functions `asin` to `atanh` also return `DOUBLE`. `isnan`, `isinf` and `isfinite` test a number.
+- `gcd(a, b)` and `lcm(a, b)` return `BIGINT`. `&`, `|`, `<<`, `>>`, `~` and
+  `xor(a, b)` work on integers. `<<` raises an error when it would lose a bit or
+  when the value or the count is negative; PostgreSQL drops the bits.
+- `x ^ y` and `x ** y` are powers and return `DOUBLE`. As in DuckDB and
+  PostgreSQL, `-3 ^ 2` is 9, `2 ^ 3 ^ 2` is 64, the operators `&`, `|`, `<<` and
+  `>>` have one precedence below `+`, so `1 | 2 & 3` is 3, and `~1 + 1` is
+  `~(1 + 1)`.
 - `SUM` of signed integers returns `int64`, not a decimal.
 - `CAST` and `::` round to match DuckDB: floating-point to integer rounds ties
   to even, while decimal, string, and floating-point-to-decimal casts round

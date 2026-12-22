@@ -308,6 +308,13 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
                   GroupEnv* group_env = nullptr,
                   std::vector<WindowBinding>* windows = nullptr,
                   std::optional<Type> expected_type = std::nullopt);
+// The functions of math_functions.cc, or nothing when `fn` is not one of them.
+std::optional<BoundVal> BindMathFunction(PlannerState& st, const std::string& fn, const ExprAst& ast,
+                                         const std::vector<ColumnRef>& cols, GroupEnv* group_env,
+                                         std::vector<WindowBinding>* windows);
+// One of &, |, <<, >> and xor on two integers.
+BoundVal BindBitOperator(PlannerState& st, std::string_view op, BoundVal l, BoundVal r, Position pos);
+bool IsSqlIntegerLiteral(const ExprAst* ast);
 BoundVal DefaultUntypedNull(PlannerState& st, BoundVal val, Type fallback);
 bool IsPureUntypedNullExpr(const Expr& expr);
 void AppendUniqueParam(std::vector<size_t>& out, size_t idx);

@@ -70,6 +70,38 @@ class QUIXOTE_EXPORT Expr {
   Expr Log2() const;
   Expr Exp() const;
   Expr Sign() const;
+  // Of any number, as a Float64. NaN outside the domain.
+  Expr Sin() const;
+  Expr Cos() const;
+  Expr Tan() const;
+  Expr Cot() const;
+  Expr Asin() const;
+  Expr Acos() const;
+  Expr Atan() const;
+  Expr Atan2(Expr x) const;
+  Expr Sinh() const;
+  Expr Cosh() const;
+  Expr Tanh() const;
+  Expr Asinh() const;
+  Expr Acosh() const;
+  Expr Atanh() const;
+  Expr Cbrt() const;
+  Expr Degrees() const;
+  Expr Radians() const;
+  Expr IsNan() const;
+  Expr IsInfinite() const;
+  Expr IsFinite() const;
+  // Of integers, as an Int64.
+  Expr Gcd(Expr other) const;
+  Expr Lcm(Expr other) const;
+  // Of integers, in their common type. ShiftLeft fails when bits are lost or the value or
+  // the count is negative. ShiftRight keeps the sign.
+  Expr BitwiseAnd(Expr other) const;
+  Expr BitwiseOr(Expr other) const;
+  Expr BitwiseXor(Expr other) const;
+  Expr BitwiseNot() const;
+  Expr ShiftLeft(Expr count) const;
+  Expr ShiftRight(Expr count) const;
   Expr Hour() const;
   Expr Minute() const;
   Expr Second() const;

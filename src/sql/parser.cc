@@ -202,7 +202,7 @@ std::vector<Token> Tokenize(std::string_view input) {
     }
     if (i + 1 < input.size()) {
       const std::string_view two = input.substr(i, 2);
-      if (two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "::" || two == ":=" ||
+      if (two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "::" || two == "<<" || two == ">>" || two == "**" || two == ":=" ||
           two == "!~" || two == "~*" ||
           (two == "//" && !(i + 2 < input.size() && input[i + 2] == '*'))) {
         advance(); advance();
@@ -210,7 +210,7 @@ std::vector<Token> Tokenize(std::string_view input) {
         continue;
       }
     }
-    if (std::string_view("+-*/%<>=~(),.;[]").find(static_cast<char>(c)) != std::string_view::npos) {
+    if (std::string_view("+-*/%<>=~(),.;[]&|^").find(static_cast<char>(c)) != std::string_view::npos) {
       advance();
       tokens.push_back({TokKind::Symbol, std::string(1, static_cast<char>(c)), {}, pos, start, i});
       continue;
@@ -1471,10 +1471,11 @@ class Parser {
     return ParseComparison();
   }
 
-  ExprAst ParseComparison() {
+  ExprAst ParseComparison(bool before_is = false) {
     auto left = ParsePattern();
     size_t links = 0;
     for (;;) {
+      if (before_is && (AtKw("is") || AtKw("isnull") || AtKw("notnull"))) break;
       CountChain(links, Peek().pos);
       const Position p = Peek().pos;
       if (MatchKw("isnull") || MatchKw("notnull")) {
@@ -1517,7 +1518,8 @@ class Parser {
           e.kind = ExprKind::Binary;
           e.pos = p;
           e.text = neg ? "is_not_distinct_from" : "is_distinct_from";
-          SetArgs(e, std::move(left), ParsePattern());
+          // The right side takes a comparison with it: a IS DISTINCT FROM (b = c).
+          SetArgs(e, std::move(left), ParseComparison(true));
           FinalizeExpr(e);
           left = std::move(e);
           continue;
@@ -1687,7 +1689,7 @@ class Parser {
   }
 
   ExprAst ParseConcat() {
-    auto left = ParseAdd();
+    auto left = ParseBits();
     size_t links = 0;
     while (MatchSym("||")) {
       CountChain(links, Peek().pos);
@@ -1696,11 +1698,34 @@ class Parser {
       e.kind = ExprKind::Binary;
       e.pos = p;
       e.text = "||";
-      SetArgs(e, std::move(left), ParseAdd());
+      SetArgs(e, std::move(left), ParseBits());
       FinalizeExpr(e);
       left = std::move(e);
     }
     return left;
+  }
+
+  // As in DuckDB and PostgreSQL, these bind alike, from the left, and weaker than +.
+  ExprAst ParseBits() {
+    auto left = ParseAdd();
+    size_t links = 0;
+    while (AtSym("&") || AtSym("|") || AtSym("<<") || AtSym(">>")) {
+      CountChain(links, Peek().pos);
+      const Position p = Peek().pos;
+      std::string op = Advance().text;
+      left = Operation(std::move(op), std::move(left), ParseAdd(), p);
+    }
+    return left;
+  }
+
+  ExprAst Operation(std::string op, ExprAst left, ExprAst right, Position p) {
+    ExprAst e;
+    e.kind = ExprKind::Binary;
+    e.pos = p;
+    e.text = std::move(op);
+    SetArgs(e, std::move(left), std::move(right));
+    FinalizeExpr(e);
+    return e;
   }
 
   ExprAst ParseAdd() {
@@ -1722,7 +1747,7 @@ class Parser {
   }
 
   ExprAst ParseMul() {
-    auto left = ParseUnary();
+    auto left = ParsePower();
     size_t links = 0;
     while (AtSym("*") || AtSym("/") || AtSym("//") || AtSym("%")) {
       CountChain(links, Peek().pos);
@@ -1732,14 +1757,39 @@ class Parser {
       e.kind = ExprKind::Binary;
       e.pos = p;
       e.text = std::move(op);
-      SetArgs(e, std::move(left), ParseUnary());
+      SetArgs(e, std::move(left), ParsePower());
       FinalizeExpr(e);
       left = std::move(e);
     }
     return left;
   }
 
+  // From the left, and weaker than a sign: -3 ^ 2 is 9 and 2 ^ 3 ^ 2 is 64.
+  ExprAst ParsePower() {
+    auto left = ParseUnary();
+    size_t links = 0;
+    while (AtSym("^") || AtSym("**")) {
+      CountChain(links, Peek().pos);
+      const Position p = Advance().pos;
+      left = Operation("^", std::move(left), ParseUnary(), p);
+    }
+    return left;
+  }
+
   ExprAst ParseUnary() {
+    if (AtSym("~")) {
+      // It applies to the whole sum after it: ~1 + 1 is ~(1 + 1).
+      const Position p = Advance().pos;
+      DepthGuard guard(depth_, p);
+      auto arg = ParseAdd();
+      ExprAst e;
+      e.kind = ExprKind::Unary;
+      e.pos = p;
+      e.text = "~";
+      SetArgs(e, std::move(arg));
+      FinalizeExpr(e);
+      return e;
+    }
     if (AtSym("+") || AtSym("-")) {
       const Position p = Peek().pos;
       std::string op = Advance().text;
