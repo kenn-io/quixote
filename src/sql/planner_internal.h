@@ -260,6 +260,20 @@ bool IsSubqueryCorrelated(PlannerState& st, const QueryAst& sub, const std::vect
 bool TryApplyUncorrelatedPositiveIn(PlannerState& st, Relation& rel, const ExprAst& probe_ast,
                                     Relation& inner, Position pos);
 
+// Names that only the SELECT list defines (implemented in select_names.cc). `input` is what
+// FROM provides. An input column wins over an alias of the same name; HAVING takes a group
+// key first, then an alias. Aliases inside nested subqueries are not resolved.
+void ResolveItemAliases(std::vector<SelectItemAst>& items, const std::vector<ColumnRef>& input);
+void ResolveAliases(ExprAst& expr, const std::vector<SelectItemAst>& items, const std::vector<ColumnRef>& input);
+void ResolveHavingAliases(ExprAst& having, const std::vector<SelectItemAst>& items,
+                          const std::vector<ColumnRef>& input, const std::vector<ExprAst>& group_keys);
+ExprAst ResolveWhereAliases(const SelectAst& sel, const std::vector<ColumnRef>& input);
+// All of them at once for a correlated subquery, whose names must be settled before the
+// remaining ones are looked up in the outer query.
+SelectAst ResolveSubqueryAliases(const SelectAst& sel, const std::vector<ColumnRef>& input);
+// ORDER BY ALL as one ordinal for each output column.
+std::vector<OrderAst> ExpandOrderByAll(const std::vector<OrderAst>& order_by, size_t outputs);
+
 // Decorrelator & Expression Binder (implemented in decorrelate.cc):
 BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
                   GroupEnv* group_env = nullptr,

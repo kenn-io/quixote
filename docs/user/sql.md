@@ -268,7 +268,7 @@ in a correlated `IN`, `ANY`, `ALL` or scalar subquery.
 - Subtracting two timestamps (`ts1 - ts2`) is not supported yet because the
   engine has no `INTERVAL` column type; use `date_diff(unit, start, end)`.
 
-Not supported yet: unquoted columns or aliases named `current_date` or
+Not supported yet: unquoted columns named `current_date` or
 `current_timestamp` in ambiguous joins, compound `ORDER BY` expressions, or
 post-aggregation scopes (quote them as `"current_date"` / `"current_timestamp"`
 so they never fall back to the clock); dates outside the microsecond timestamp
@@ -284,8 +284,25 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
   or `ESCAPE`), and `~` searches anywhere in the string. All five require a
   constant pattern and share the [regular expression limits](semantics.md#values-and-reductions).
 
+### Aliases
+
+- A `SELECT` item can use the alias of an earlier one, and `WHERE`, `HAVING`,
+  `QUALIFY` and expressions in `ORDER BY` or `DISTINCT ON` can use any of them:
+  `SELECT price * qty AS total, total * 0.2 AS tax FROM sales WHERE total > 10`.
+- As in DuckDB, an input column wins over an alias of the same name. Two places
+  differ. `ORDER BY name` or `DISTINCT ON (name)` alone means the output column,
+  and `HAVING` reads `name` as an alias unless it is one of the grouped columns.
+- An alias that two items share is an error in these clauses, where DuckDB takes
+  the last one. `ORDER BY name` or `DISTINCT ON (name)` alone takes the first.
+- An alias stands for its expression, so using it repeats the work.
+
+Not supported yet: an outer query's alias inside a subquery, as in
+`SELECT k AS a, (SELECT max(w) FROM u WHERE u.k = a) FROM t`.
+
 ### Sorting and windows
 
+- `ORDER BY ALL` sorts by every output column from left to right. `DESC` and
+  `NULLS FIRST` after it apply to each.
 - `ORDER BY` puts nulls last for both `ASC` and `DESC` unless you write
   `NULLS FIRST`.
 - `QUALIFY` requires a boolean predicate and rejects ambiguous `SELECT` aliases
