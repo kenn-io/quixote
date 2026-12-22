@@ -200,13 +200,16 @@ yet. An unsupported form raises `NotImplementedError` or `ValueError`.
   release as a `VARCHAR`, the same string as Python's `quixote.__version__`.
 - `TRY_CAST(x AS type)` supports the same source/target pairs as `CAST` and
   returns `NULL` wherever Quixote's `CAST` raises a conversion, overflow, or
-  parse error, while keeping errors from `x` itself. Non-literal string columns
-  currently cast to integer types, `FLOAT`, `DOUBLE`, `DATE`, `TIMESTAMP`, and
-  `TIME`; casting a non-literal string column to `BOOLEAN` or `DECIMAL` still
-  fails at bind time (constant strings and bound parameters convert to those
-  targets). Inputs accepted by DuckDB's looser parsers that Quixote's `CAST`
-  rejects — such as non-zero-padded dates, `HH:MM` times, `'yes'` booleans, or
-  `'0x10'`/`'1_000'` — return `NULL` under `TRY_CAST`.
+  parse error, while keeping errors from `x` itself. Inputs accepted by DuckDB's
+  looser parsers that Quixote's `CAST` rejects, such as non-zero-padded dates,
+  `HH:MM` times, or `'0x10'`/`'1_000'`, return `NULL` under `TRY_CAST`.
+- Text casts to `BOOLEAN` from `true`, `t`, `yes`, `y`, `1` and their opposites in
+  any case, as in DuckDB. PostgreSQL also takes `on` and `off`.
+- Every number and `BOOLEAN` casts to `VARCHAR`, so `price || ' EUR'` works. A
+  `FLOAT` or `DOUBLE` prints the shortest digits that read back as the same
+  number, such as `0.1`, `100000.0` or `1e+16`. A `DECIMAL` prints all its
+  decimal places and always a digit before the point; DuckDB prints
+  `DECIMAL(3,3)` as `.125`. Casts between `VARCHAR` and `BLOB` are not supported.
 
 ### Dates and times
 

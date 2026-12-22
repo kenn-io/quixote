@@ -825,6 +825,12 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   mean what they do in DuckDB and the third raises an error. Each of the 502
   words in DuckDB 2.0.1's `duckdb_keywords()` was tried as a bare column and
   table alias; every other difference is a word that one engine rejects.
+- Text casts to `DECIMAL` and `BOOLEAN` in a column, and every number and
+  `BOOLEAN` casts to `VARCHAR`. A constant and a column go through one parser. The
+  integer parser was folded into it and gave the same result as before on
+  300,000 random texts for each of ten numeric types. `FLOAT` to text changed:
+  it printed `0` and `1e+05`, and now prints `0.0` and `100000.0` as DuckDB does.
+  For about 1% of random `FLOAT` values DuckDB prints more digits than are needed.
 - DuckDB's unmodified TPC-H Q01 through Q22 SQL matches DuckDB 2.0.1 names,
   Arrow types, decimal scales, rows and order at SF 0.01
   (`tests/tools/test_tpch_sql.py`) and was checked once at SF 1 on Linux x86-64.

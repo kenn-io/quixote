@@ -909,6 +909,9 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::FormatInteger:
     case Op::ParseTemporal:
     case Op::FormatTemporal:
+    case Op::ParseDecimal:
+    case Op::FormatDecimal:
+    case Op::ParseBoolean:
       break;
     default:
       return false;
@@ -2346,6 +2349,11 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
     case ExprKind::Cast: {
       const Type target = ParseSqlType(ast);
       auto inner = BindExpr(st, ast.args[0], cols, group_env, windows, target);
+      // A bare NULL that a derived table passes on has a placeholder type until a cast.
+      if (const auto& node = detail::ExprAccess::Get(inner.expr); node.op == detail::Op::Column && !inner.is_untyped_null) {
+        const auto c = std::ranges::find(cols, node.name, &ColumnRef::physical);
+        if (c != cols.end() && c->untyped_null) inner = {LitNull(target), target, false, nullptr};
+      }
       auto out = CoerceTo(st, std::move(inner), target, ast.pos, ast.flag);
       // An explicit CAST fixes the value's SQL type, even when it matches the literal's
       // default type (e.g. CAST(1 AS BIGINT) or CAST('1' AS VARCHAR)).

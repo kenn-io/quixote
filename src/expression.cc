@@ -1209,6 +1209,20 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     if (node.op == Op::Negate && left.field.type.is_unsigned_integer())
       throw EngineError(ErrorCode::Type, "cannot negate an unsigned integer");
     if (node.op == Op::Cast && left.field.type == node.type) return left;
+    if (node.op == Op::Cast && left.expr->op != Op::TypedNull) {
+      // A Boolean is 0 or 1 to any other number, and a number is false only when it is zero.
+      const Type source = left.field.type;
+      ExprNode same{node.op, {}, node.value, node.type};
+      if (source == Type::Boolean && (node.type == Type::Float64 || node.type.id() == TypeId::Decimal128))
+        same.left = std::make_shared<ExprNode>(ExprNode{Op::Cast, {}, 0, Type::Int32, node.left});
+      else if (node.type == Type::Boolean && (source == Type::Float64 || source.id() == TypeId::Decimal128))
+        same = {Op::NotEqual, {}, 0, Type::Boolean, node.left, std::make_shared<ExprNode>(ExprNode{Op::Literal, {}, 0, source})};
+      if (same.left) {
+        auto bound = Bind(same, input, false, extract);
+        bound.field.name = ((node.value & 2) ? "try_cast(" : "cast(") + left.field.name + ")";
+        return bound;
+      }
+    }
     const auto time_storage = [](Type t) { return t == Type::Int64 || t.id() == TypeId::Timestamp; };
     // Int64 <-> Timestamp reinterprets ticks; between timestamps or times of day the unit converts.
     const bool timestamp_cast = node.op == Op::Cast && ((time_storage(left.field.type) && time_storage(node.type)) ||
@@ -1216,12 +1230,27 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     const auto text_or_bool_cast = [](Type a, Type b) {
       return (a == Type::Float32 || a.integer_bits()) && (b == Type::Boolean || b.is_text());
     };
+    const auto number_to_text = [&]() -> std::optional<Op> {
+      if (node.op != Op::Cast || !node.type.is_text()) return std::nullopt;
+      if (left.field.type == Type::Boolean) return Op::FormatInteger;
+      if (left.field.type == Type::Float64) return Op::FormatFloat32;
+      if (left.field.type.id() == TypeId::Decimal128) return Op::FormatDecimal;
+      return std::nullopt;
+    }();
+    const auto text_to_number = [&]() -> std::optional<Op> {
+      if (node.op != Op::Cast || !left.field.type.is_text()) return std::nullopt;
+      if (node.type == Type::Boolean) return Op::ParseBoolean;
+      if (node.type.id() == TypeId::Decimal128) return Op::ParseDecimal;
+      return std::nullopt;
+    }();
     const bool scalar_cast = node.op == Op::Cast &&
         (text_or_bool_cast(left.field.type, node.type) || text_or_bool_cast(node.type, left.field.type));
     const bool parse_float64 = node.op == Op::Cast && left.field.type.is_text() && node.type == Type::Float64;
     if (scalar_cast && node.type.is_text()) result->op = left.field.type.integer_bits() ? Op::FormatInteger : Op::FormatFloat32;
     if ((scalar_cast && left.field.type.is_text()) || parse_float64)
       result->op = node.type.integer_bits() ? Op::ParseInteger : Op::ParseFloat32;
+    if (number_to_text) result->op = *number_to_text;
+    if (text_to_number) result->op = *text_to_number;
     const auto from = left.field.type, to = node.type;
     const auto is_temporal = [](Type t) { return t.is_date() || t.id() == TypeId::Timestamp || t.is_time(); };
     const bool temporal_text_cast = node.op == Op::Cast &&
@@ -1232,7 +1261,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
                            (from == Type::Date32 && to.id() == TypeId::Timestamp) ||
                            (from.id() == TypeId::Timestamp && (to == Type::Date32 || to.is_time()));
     const bool offset_cast = (from.is_text() && to.is_text()) || (from.is_binary() && to.is_binary());
-    if (!scalar_cast && !parse_float64 && !temporal_text_cast && !timestamp_cast && !(node.op == Op::Cast && (date_cast || offset_cast)) && (!Numeric(left.field.type) || (node.op == Op::Cast && !Numeric(node.type))))
+    if (!scalar_cast && !parse_float64 && !number_to_text && !text_to_number && !temporal_text_cast && !timestamp_cast && !(node.op == Op::Cast && (date_cast || offset_cast)) && (!Numeric(left.field.type) || (node.op == Op::Cast && !Numeric(node.type))))
       throw EngineError(ErrorCode::Type, "numeric operand required");
     const bool try_cast = node.op == Op::Cast && (node.value & 2) != 0;
     if (node.op == Op::Cast && left.expr->op == Op::TypedNull) {
