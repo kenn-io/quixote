@@ -39,6 +39,8 @@ FORMS = {
                       "SELECT k FROM x x0 WHERE k IN ({sql})"),
     "ALL": ("SELECT k FROM x WHERE k < 3", "SELECT k FROM (SELECT k FROM x WHERE k >= ALL ({sql})) q",
             "SELECT k FROM x WHERE k >= ALL ({sql})"),
+    "ANY": ("SELECT k FROM x WHERE k > 1", "SELECT k FROM (SELECT k FROM x WHERE k < ANY ({sql}) OR k = 3) q",
+            "SELECT k FROM x WHERE k = ANY ({sql})"),
     "one value": ("SELECT max(k) FROM x", "SELECT max(q.k) FROM (SELECT k FROM x WHERE k <= ({sql})) q",
                   "SELECT k FROM x WHERE k = ({sql})"),
     "one value in SELECT": ("SELECT min(w) FROM x", "SELECT max(q.z) FROM (SELECT ({sql}) + 0 * k AS z FROM x) q",
