@@ -1,5 +1,7 @@
 arrow-v1-plain-fallback values
 arrow-v2-zstd values
+arrow-v1-brotli values
+arrow-v2-brotli values
 arrow-required-dictionary-payload values
 duckdb-uncompressed values
 duckdb-zstd values

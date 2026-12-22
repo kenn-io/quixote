@@ -62,8 +62,8 @@ def record(name, outcome="values", expected=None, source=None):
 rows = 4097
 expected = {"x": list(range(rows)), "y": [None if i % 7 == 0 else i % 11 - 5 for i in range(rows)]}
 table = pa.table(expected)
-for version, codec in (("1.0", "NONE"), ("2.0", "zstd")):
-    name = "arrow-v1-plain-fallback" if version == "1.0" else "arrow-v2-zstd"
+for name, version, codec in (("arrow-v1-plain-fallback", "1.0", "NONE"), ("arrow-v2-zstd", "2.0", "zstd"),
+                             ("arrow-v1-brotli", "1.0", "brotli"), ("arrow-v2-brotli", "2.0", "brotli")):
     pq.write_table(table, out / (name + ".parquet"), compression=codec,
                    data_page_version=version, row_group_size=2048, data_page_size=1024,
                    dictionary_pagesize_limit=128, write_batch_size=128)

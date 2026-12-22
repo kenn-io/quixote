@@ -35,6 +35,7 @@ Codec ReadCodec(format::CompressionCodec::type codec) {
   switch (codec) {
     case format::CompressionCodec::UNCOMPRESSED: return Codec::Uncompressed;
     case format::CompressionCodec::GZIP: return Codec::Gzip;
+    case format::CompressionCodec::BROTLI: return Codec::Brotli;
     case format::CompressionCodec::ZSTD: return Codec::Zstd;
     case format::CompressionCodec::SNAPPY: return Codec::Snappy;
     case format::CompressionCodec::LZ4_RAW: return Codec::Lz4Raw;
@@ -715,7 +716,9 @@ void ColumnRange::Validate(int64_t rows, int64_t footer_start) const {
   if (external) Unsupported("external Parquet column files are unsupported");
   if (encrypted) Unsupported("encrypted Parquet column is unsupported");
   if (values != rows) Invalid("Parquet column row counts disagree");
-  if (codec == Codec::Unsupported) Unsupported("unsupported Parquet compression codec");
+  if (codec == Codec::Unsupported)
+    throw EngineError(ErrorCode::NotImplemented, "unsupported Parquet compression codec " +
+        to_string(static_cast<format::CompressionCodec::type>(wire_codec)));
   if (!supported_encoding) Unsupported("unsupported Parquet encoding");
   if (offset < 4 || length <= 0 || offset > footer_start || length > footer_start - offset)
     Invalid("Parquet column range exceeds data region");
@@ -1340,6 +1343,7 @@ FileMetadata ReadFile(const File& file, const std::optional<std::vector<std::str
       const auto codec = ReadCodec(static_cast<format::CompressionCodec::type>(chunk.codec));
       ColumnRange range_data{offset, chunk.compressed_bytes, chunk.num_values, codec,
           chunk.external, encrypted, chunk.supported_encodings};
+      range_data.wire_codec = chunk.codec;
       if (!result.leaves[owner].empty()) {
         out.nested[owner].push_back(std::move(range_data));
         continue;
