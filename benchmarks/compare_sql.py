@@ -17,10 +17,10 @@ no lists or structs, so that it times the engine and not the client.
 Every engine, folder and round gets a process of its own, and the engines swap
 places from round to round. In it, one connection or Runtime runs all statements.
 Both engines keep Parquet footers between runs, and neither is told about keys.
-Apart from that, both have the settings that a program gets which sets nothing.
-So DuckDB can write temporary files and Quixote cannot. They go to build/tmp, or
-to TMPDIR where that is set, because /tmp is in memory on many systems. The script stops if two answers differ. It prints a
-Markdown table and writes every run to --out.
+All else is as in a program that sets nothing, so DuckDB can write temporary
+files and Quixote cannot. DuckDB's go to build/tmp, or to TMPDIR where that is
+set, because /tmp is in memory on many systems. The script stops if two answers
+differ. It prints a Markdown table and writes every run to --out.
 """
 from __future__ import annotations
 
