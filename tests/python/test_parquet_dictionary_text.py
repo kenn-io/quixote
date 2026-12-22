@@ -125,6 +125,33 @@ def test_an_entry_that_no_row_uses(tmp_path):
             session.sql("SELECT name FROM t").collect()
 
 
+def test_lengths_that_are_not_text(tmp_path):
+    # The bytes of a length such as 128 or 65,535 are no text themselves, also at
+    # the start of a block of 8,192 bytes, which these entries fill exactly.
+    sizes = [128, 255, 0, 8188, 8189, 8187, 128, 65_535, 8192, 200]
+    values = [chr(97 + i) * size for i, size in enumerate(sizes)] + ["é" * 4094, "b"]
+    path = _write(tmp_path / "t.parquet", [v.encode() for v in values])
+    with make_runtime() as rt, qe.Session(rt) as session:
+        assert pa.table(session.scan_parquet(path).select("name").collect())["name"].to_pylist() == values
+
+
+@pytest.mark.parametrize("sql", ["SELECT name FROM t", "SELECT count(*) FROM t WHERE name <> 'a'"])
+def test_a_wrong_count_is_still_reported_as_one(tmp_path, sql):
+    path = tmp_path / "t.parquet"
+    pq.write_table(pa.table({"name": ["aa", "bb", "aa"]}), path, compression="NONE", write_statistics=False)
+    data = path.read_bytes()
+    # The Thrift header ends with the entry count, the encoding and two stops.
+    count = data.index(b"\x4c\x15\x04\x15\x00") + 2
+    with make_runtime() as rt, qe.Session(rt) as session:
+        for entries, length, error in ((1, 2, "trailing PLAIN string data"), (3, 2, "invalid PLAIN string length"),
+                                       (2, 9, "truncated PLAIN string"), (4, 1, "invalid PLAIN string count")):
+            page = data[:count] + bytes([entries * 2]) + data[count + 1:]
+            path.write_bytes(page.replace(b"\x02\0\0\0bb", bytes([length]) + b"\0\0\0bb"))
+            session.register("t", str(path))
+            with pytest.raises(ValueError, match=error):
+                session.sql(sql).collect()
+
+
 def test_binary_columns_are_not_text(tmp_path):
     path = str(tmp_path / "t.parquet")
     values = [b"a", *INVALID.values(), b"a"]

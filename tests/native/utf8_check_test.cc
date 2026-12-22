@@ -17,7 +17,7 @@ bool Valid(std::string_view text) {
   const auto* data = reinterpret_cast<const uint8_t*>(text.data());
   const bool scalar = ValidUtf8Scalar(data, text.size());
   CHECK(ValidUtf8(data, text.size()) == scalar);
-#if defined(__x86_64__)
+#if defined(QUIXOTE_HAS_UTF8_AVX2)
   if (__builtin_cpu_supports("avx2")) CHECK(ValidUtf8Avx2(data, text.size()) == scalar);
 #endif
   return scalar;
@@ -50,6 +50,29 @@ int main() {
   }
   for (uint32_t c : {0x110000U, 0x13ffffU, 0x1fffffU}) CHECK(!Valid(Encode(c)));
 
+  // Every lead byte with bytes from both sides of each boundary, whole and cut
+  // short, across the ends of vectors and blocks, before nothing and before text.
+  const auto edges = {0x00, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xff};
+  size_t valid = 0, invalid = 0;
+  for (size_t start : {0, 13, 14, 15, 29, 30, 31, 61, 62, 63, 125, 126, 127}) {
+    for (int first = 0xc0; first < 0x100; ++first) {
+      for (int second : edges) {
+        for (int third : edges) {
+          for (int fourth : {0x41, 0x80, 0xbf, 0xc0}) {
+            std::string s(start, 'a');
+            for (int c : {first, second, third, fourth}) {
+              s += static_cast<char>(c);
+              ++(Valid(s) ? valid : invalid);
+            }
+            s += 'b';
+            ++(Valid(s) ? valid : invalid);
+          }
+        }
+      }
+    }
+  }
+  CHECK(valid > 10'000 && invalid > 1'000'000);
+
   // Damaged text at every position around the ends of vectors and blocks.
   using namespace std::string_view_literals;
   const auto wrong = {"\x80"sv, "\xbf"sv, "\xc0\x80"sv, "\xc1\xbf"sv, "\xc3"sv, "\xc3\x28"sv, "\xe0\x80\x80"sv, "\xe0\x9f\xbf"sv,
@@ -73,7 +96,7 @@ int main() {
   std::mt19937_64 random(11);
   for (int i = 0; i < 200'000; ++i) {
     std::string s;
-    for (size_t want = random() % 200; s.size() < want;) s += random() % 3 ? "abc" : Encode(random() % 0xd800);
+    for (size_t want = random() % 200; s.size() < want;) s += random() % 3 ? "abc" : Encode(random() % 2 ? random() % 0xd800 : 0x10000 + random() % 0x100000);
     if (!s.empty()) s[random() % s.size()] = static_cast<char>(random());
     Valid(s);
   }
