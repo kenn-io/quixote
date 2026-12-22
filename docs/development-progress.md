@@ -917,6 +917,71 @@ switches fell from 174,477 to 95,368. At eight cores, wall time was flat
 pairs with four I/O threads and two timed runs after warmup per block.
 All results matched DuckDB. These diagnostics cover only this host and plan.
 
+### Small batches from filtered scans
+
+A filter can leave a few rows of each Parquet page. At SF 100 with 64 threads,
+Q07's `lineitem` scan handed on 61 rows a batch and Q08's 13. Every batch took
+the lock of each join and grouping after the scan, and more than 90% of the
+voluntary context switches in Q05, Q07 and Q21 were waits for those locks
+(#151). A context now gathers its small batches into one of up to 4,096 rows,
+64 batches or 1 MiB. It hands the first one on at once and doubles the wait from
+there, so that a query that can stop early does not read much more than before.
+
+Ordered scans, scans that feed a sort, nested columns, one thread, and budgets
+below 64 MiB a context keep their batches. Build inputs are ordered, so they are
+not gathered either.
+
+Measured on one socket of a quiet dual 64-core EPYC 7763 host, one thread per
+physical core, `30b1a5f9` with and without the change, best run of each round,
+planning included, medians of the rounds:
+
+| Queries | Threads | Before | After | Rounds |
+| --- | ---: | ---: | ---: | ---: |
+| TPC-H SQL, SF 100, all 22 | 64 | 12.52 s | 12.06 s | 3 |
+| TPC-H SQL, SF 100, all 22 | 32 | 15.87 s | 15.78 s | 3 |
+| TPC-H SQL, SF 100, 12 of 22 | 8 | 35.89 s | 35.82 s | 3 |
+| TPC-H SQL, SF 10, all 22 | 1 | 38.2 s | 38.2 s | 2 |
+| ClickBench, all 43 | 64 | 8.02 s | 8.07 s | 3 |
+| ClickBench, all 43 | 8 | 26.2 s | 26.0 s | 2 |
+
+At 64 threads Q07 is 20% faster, Q05 13%, Q19 8%, Q04 5%, Q03 4% and Q10 3%, all
+of them in every round. At 32 threads only Q07 gains more than 2%. No query is more than
+2% slower in every round at any thread count. The highest peak memory does not
+change: 1.8 GiB for TPC-H at 64 threads and 7.3 GiB for ClickBench.
+
+Voluntary context switches a run at 64 threads, by the source line that waits,
+from `perf record -e context-switches -c 1`:
+
+| Waiting for | Q07 before | after | Q05 before | after | Q21 before | after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A join's lock (`JoinState::Invoke`) | 66,400 | 11,100 | 84,000 | 12,300 | 150,500 | 107,100 |
+| A stage's lock, to take a batch (`Pipeline::InvokeBatch`) | 33,600 | 16,400 | 49,500 | 19,100 | 102,600 | 105,900 |
+| A stage's lock, after a batch | 5,000 | 4,100 | 7,100 | 4,800 | 33,100 | 32,000 |
+| Work, parked in the thread pool | 3,200 | 3,000 | 3,100 | 3,700 | 12,800 | 13,200 |
+| All | 116,500 | 41,700 | 153,600 | 47,000 | 328,500 | 289,300 |
+
+Queries that can stop early take as long as before. Time to the first row at
+SF 100, `lineitem` joined to `part`, two medians of seven runs:
+
+| Query | Threads | Before | After |
+| --- | ---: | ---: | ---: |
+| `LIMIT 10`, few parts | 64 | 44–48 ms | 45–46 ms |
+| `LIMIT 10`, all parts | 64 | 208–240 ms | 214–239 ms |
+| `DISTINCT ... LIMIT 10`, few parts | 64 | 23–24 ms | 20–24 ms |
+| `DISTINCT ... LIMIT 10`, few parts | 8 | 63 ms | 62–63 ms |
+
+They read about as much of `lineitem` as before, 0.3 to 4 million of 600 million
+rows. Peak memory rises by at most 9 MiB, in a `GROUP BY ... LIMIT 10` at 64
+threads that used 118 MiB.
+
+Q21 gains little because its scans feed build inputs. Reading build inputs in
+any order was tried, so that they could be gathered too, and is not worth
+repeating. It removed more switches but made seven TPC-H queries 12% slower in
+total and Q09 33%, in three rounds. The rows then lie in the table in no order:
+Q09 had 22% more cache misses and more than twice the data TLB misses. Checking
+for an empty queue before taking the lock made no measurable difference. Not
+measured on Apple Silicon.
+
 ## SQL frontend and ADBC (shipped in `0.2.0`, planner work in progress)
 
 - `Session::Sql`/`Execute` and Python `session.sql`/`execute`/`register` lower
