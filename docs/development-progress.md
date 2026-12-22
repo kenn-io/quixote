@@ -886,6 +886,11 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   batch-by-batch replay, so that an unbounded stream still works under a
   `LIMIT`; two `Query` objects built separately over one stream are still two
   reads.
+- `* EXCLUDE`, `* REPLACE`, queries that start with `FROM`, `TABLE t` and
+  `UNION [ALL] BY NAME` are supported in SQL. All are rewritten to forms the
+  planner already had, so they add no operator. `exclude`, `replace`, `table`,
+  `by` and `name` stay usable as unquoted column and table names. A correlated
+  `IN` or scalar subquery still cannot select a star, modified or not.
 - **Recent planner and SQL improvements (`d4ea564`..`09f0c11`, #125, #127, #128, #112):**
   - Constant folding (`TryFoldConstant`) evaluates pure constant scalar
     expressions during binding while preserving deferred runtime errors, and

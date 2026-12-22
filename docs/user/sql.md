@@ -170,6 +170,20 @@ DuckDB's TPC-H queries Q01 through Q22 unchanged. The sections below say where
 Quixote differs from one of them, and which forms each area does not support
 yet. An unsupported form raises `NotImplementedError` or `ValueError`.
 
+### Short forms
+
+- `SELECT * EXCLUDE (a, b)` leaves columns out, and `SELECT * REPLACE (upper(name)
+  AS name)` changes one in place. Both work after `t.*` too, and `EXCLUDE` comes
+  first. `EXCLUDE (t.id)` removes the column of one table only.
+- `FROM t` selects every column, and `FROM t SELECT a WHERE b > 1` puts the
+  tables first. `TABLE t` is the PostgreSQL spelling of `FROM t`.
+- `UNION BY NAME` and `UNION ALL BY NAME` match columns by name. A column that
+  one side lacks is NULL there. Without `BY NAME`, columns match by position.
+- `REPLACE` is an error when its name fits several columns, such as the `id` of two
+  joined tables. DuckDB replaces the first and drops the others.
+
+Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
+
 ### Numbers and casts
 
 - `/` returns a floating-point result. `//` performs truncating integer division

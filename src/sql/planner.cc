@@ -1163,7 +1163,20 @@ std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& i
     if (it.expr.kind == ExprKind::Star) {
       const std::string fq = detail::FoldAscii(it.expr.qualifier);
       size_t added = 0;
+      std::vector<bool> excluded(it.exclude.size()), replaced(it.replace.size());
+      auto exclude = [&](const ColumnRef& c) {
+        bool hit = false;
+        for (size_t i = 0; i < it.exclude.size(); ++i) {
+          const auto& e = it.exclude[i];
+          if (detail::FoldAscii(e.text) != c.folded_name ||
+              (!e.qualifier.empty() && detail::FoldAscii(e.qualifier) != c.folded_qualifier))
+            continue;
+          excluded[i] = hit = true;
+        }
+        return hit;
+      };
       for (const auto& c : cols) {
+        if ((fq.empty() || c.folded_qualifier == fq) && exclude(c)) continue;
         // alias.* keeps that input's own columns, including USING keys that the
         // unqualified star shows once as merged columns.
         if (c.hidden && fq.empty()) continue;
@@ -1175,8 +1188,22 @@ std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& i
         expanded.expr.text = c.name;
         expanded.expr.physical = c.physical;
         expanded.alias = c.name;
+        for (size_t i = 0; i < it.replace.size(); ++i) {
+          if (detail::FoldAscii(it.replace[i]) != c.folded_name) continue;
+          if (replaced[i])
+            Fail(it.expr.args[i].pos, "column '" + it.replace[i] + "' in REPLACE names more than one column");
+          replaced[i] = true;
+          expanded.expr = it.expr.args[i];
+          expanded.alias = it.replace[i];
+        }
         out.push_back(std::move(expanded));
         ++added;
+      }
+      for (size_t i = 0; i < excluded.size(); ++i) {
+        if (!excluded[i]) Fail(it.exclude[i].pos, "no column '" + it.exclude[i].text + "' in EXCLUDE to remove");
+      }
+      for (size_t i = 0; i < replaced.size(); ++i) {
+        if (!replaced[i]) Fail(it.expr.args[i].pos, "no column '" + it.replace[i] + "' in REPLACE to replace");
       }
       if (added == 0) {
         Fail(it.expr.pos, it.expr.qualifier.empty() ? "SELECT * with no visible columns"
@@ -2765,7 +2792,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   }
 
   // 7. Compute output column display names (deterministic deduplication).
-  std::vector<std::string> out_names = UniqueOutputNames(std::move(raw_names));
+  std::vector<std::string> out_names = UniqueOutputNames(raw_names);
 
   // 8. Bind ORDER BY (resolving 1-based positions, output aliases, or input expressions).
   std::vector<Expr> proj_exprs;
@@ -2779,7 +2806,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     proj_names.insert(phys);
     proj_exprs.push_back(std::move(bound_items[i].expr).Alias(phys));
     out_cols.push_back({"", "", phys, detail::FoldAscii(phys), phys, bound_items[i].type, true, false,
-                        untyped_items[i], std::move(untyped_param_lists[i])});
+                        untyped_items[i], std::move(untyped_param_lists[i]), out_names[i] != raw_names[i]});
   }
 
   std::vector<SortKey> sort_keys;
@@ -2955,12 +2982,50 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   return out;
 }
 
+// Lines up the inputs of UNION BY NAME: the left columns in order, then those only the
+// right has. A column one input lacks becomes an untyped NULL there, which takes the
+// other's type and is never read from the input.
+void PairColumnsByName(Relation& left, Relation& right, Position pos) {
+  auto check_unique = [&](const Relation& rel) {
+    for (const auto& c : rel.columns) {
+      if (!c.renamed) continue;
+      const std::string name = c.name.substr(0, c.name.rfind('_'));
+      Fail(pos, "UNION BY NAME needs unique names, but '" + name + "' is selected more than once");
+    }
+  };
+  check_unique(left);
+  check_unique(right);
+  auto missing = [](const ColumnRef& other) {
+    ColumnRef c;
+    c.name = other.name;
+    c.folded_name = other.folded_name;
+    c.type = other.type;
+    c.untyped_null = true;
+    return c;
+  };
+  std::vector<ColumnRef> paired;
+  std::vector<bool> used(right.columns.size());
+  for (const auto& lc : left.columns) {
+    const auto it = std::ranges::find(right.columns, lc.folded_name, &ColumnRef::folded_name);
+    if (it != right.columns.end()) used[static_cast<size_t>(it - right.columns.begin())] = true;
+    paired.push_back(it == right.columns.end() ? missing(lc) : *it);
+  }
+  for (size_t i = 0; i < right.columns.size(); ++i) {
+    if (used[i]) continue;
+    left.columns.push_back(missing(right.columns[i]));
+    paired.push_back(right.columns[i]);
+  }
+  right.columns = std::move(paired);
+}
+
 Relation PlanSetOp(PlannerState& st, const SetOpAst& op,
                    const std::vector<OrderAst>& order_by,
                    std::optional<uint64_t> limit, uint64_t offset) {
   Relation left = PlanQuery(st, *op.left);
   Relation right = PlanQuery(st, *op.right);
-  if (left.columns.size() != right.columns.size()) {
+  if (op.by_name) {
+    PairColumnsByName(left, right, op.pos);
+  } else if (left.columns.size() != right.columns.size()) {
     Fail(op.pos, "set operation inputs must have the same number of columns (" +
                      std::to_string(left.columns.size()) + " vs " + std::to_string(right.columns.size()) + ")");
   }
@@ -2983,7 +3048,7 @@ Relation PlanSetOp(PlannerState& st, const SetOpAst& op,
     lproj.push_back((lc.untyped_null ? LitNull(target) : SqlCast(Col(lc.physical), lc.type, target, op.pos)).Alias(name));
     rproj.push_back((rc.untyped_null ? LitNull(target) : SqlCast(Col(rc.physical), rc.type, target, op.pos)).Alias(name));
     out_cols.push_back({"", "", name, detail::FoldAscii(name), name, target, true, false,
-                        lc.untyped_null && rc.untyped_null, std::move(out_untyped_params)});
+                        lc.untyped_null && rc.untyped_null, std::move(out_untyped_params), lc.renamed});
   }
   Query lq = left.query.Select(std::move(lproj));
   Query rq = right.query.Select(std::move(rproj));

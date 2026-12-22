@@ -30,6 +30,7 @@ struct ColumnRef {
   bool untyped_null = false;     // bare NULL select item; set operations give it the other arm's type
   // Parameter indices flowing through an unconstrained untyped-null column during inference.
   std::vector<size_t> untyped_params;
+  bool renamed = false;          // repeats an earlier output name, so `name` has a suffix
 };
 
 // A declared primary key of one table reference, by physical column name: rows
