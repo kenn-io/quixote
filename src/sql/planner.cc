@@ -427,11 +427,13 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
     }
   } guard{st, view_key, prev_pv, prev_temp, std::move(outer_ctes), std::move(outer_scopes)};
 
-  StatementAst parsed = ParseStatement(v.sql);
-  if (!std::holds_alternative<QueryAst>(parsed.body)) {
+  auto& parsed = st.parsed_views[{is_temp, detail::FoldAscii(obj.catalog), detail::FoldAscii(obj.schema),
+                                  detail::FoldAscii(obj.name)}];
+  if (!parsed) parsed = std::make_shared<const StatementAst>(ParseStatement(v.sql));
+  if (!std::holds_alternative<QueryAst>(parsed->body)) {
     Fail(pos, "view '" + obj.name + "' does not contain a query");
   }
-  Relation inner = PlanQuery(st, std::get<QueryAst>(parsed.body));
+  Relation inner = PlanQuery(st, std::get<QueryAst>(parsed->body));
   // Apply view's own column aliases first, then table-ref aliases if provided.
   const auto* eff_aliases = (col_aliases && !col_aliases->empty())
                                 ? col_aliases
@@ -441,6 +443,43 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
   for (size_t i = 0; i < cols.size() && i < inner.columns.size(); ++i) cols[i].untyped_null = inner.columns[i].untyped_null;
   return {std::move(q), std::move(cols)};
 }
+
+namespace {
+// The host tables that the current thread is looking up, the innermost first. A host may
+// plan SQL to answer, and that SQL may read its catalog again.
+struct ActiveLookup {
+  const Session* session;
+  const PlannerState::HostTables::key_type* key;
+  const ActiveLookup* outer;
+};
+thread_local const ActiveLookup* active_lookup = nullptr;
+
+// Asks the host for `ref`, once per statement. An error of the host reaches the caller as it is.
+const detail::StoredCatalogObject& LookUpHostTable(PlannerState& st, const TableRefAst& ref,
+                                                   const detail::CatalogFunction& function) {
+  const PlannerState::HostTables::key_type key{detail::FoldAscii(ref.catalog), detail::FoldAscii(ref.schema),
+                                               detail::FoldAscii(ref.name)};
+  if (const auto found = st.host_tables->find(key); found != st.host_tables->end()) return found->second;
+  const auto display = ref.catalog + "." + ref.schema + "." + ref.name;
+  for (auto* lookup = active_lookup; lookup; lookup = lookup->outer)
+    if (lookup->session == &st.session && *lookup->key == key) Fail(ref.pos, "cyclic catalog lookup: " + display);
+  struct Scope {
+    explicit Scope(const ActiveLookup& lookup) { active_lookup = &lookup; }
+    ~Scope() { active_lookup = active_lookup->outer; }
+  };
+  std::optional<Query> query;
+  {
+    const ActiveLookup lookup{&st.session, &key, active_lookup};
+    const Scope scope(lookup);
+    query = function(ref.schema, ref.name);
+  }
+  if (!query) Fail(ref.pos, "unknown table or view: " + display);
+  if (!detail::QueryAccess::BelongsTo(st.session, *query))
+    Fail(ref.pos, "table '" + display + "' does not belong to this session");
+  return st.host_tables->emplace(key, detail::StoredCatalogObject{ref.catalog, ref.schema, ref.name,
+                                                                  detail::QueryCatalogEntry{*query}}).first->second;
+}
+}  // namespace
 
 Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
   const std::string disp_qual = ref.alias.empty() ? ref.name : ref.alias;
@@ -520,7 +559,11 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
     Fail(ref.pos, "unknown temporary table or view: " + ref.name);
   }
   if (!folded_catalog.empty() && folded_catalog != detail::FoldAscii(main_catalog.default_catalog())) {
-    Fail(ref.pos, "unknown catalog: " + ref.catalog);
+    const auto host = st.catalog.FindHost(ref.catalog);
+    if (!host) Fail(ref.pos, "unknown catalog: " + ref.catalog);
+    if (!st.allow_temp_in_view)
+      Fail(ref.pos, "persistent view cannot reference catalog: " + ref.catalog + "; use CREATE TEMP VIEW");
+    return ExpandStoredObject(st, LookUpHostTable(st, ref, *host), true, disp_qual, aliases, ref.pos);
   }
   if (auto obj = st.catalog.FindMain(ref.schema, ref.name)) {
     return ExpandStoredObject(st, *obj, false, disp_qual, aliases, ref.pos);
@@ -856,7 +899,7 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
         std::set<size_t> deps;
         CollectLeafDeps(p.args[0], leaves, deps);
         if (deps.size() == 1 && CanSafelyPushFilterOntoLeaf(leaves[*deps.begin()].query) &&
-            !IsSubqueryCorrelated(st, *p.subquery, outer_names)) {
+            !IsSubqueryCorrelated(st, p.subquery, outer_names)) {
           const size_t idx = *deps.begin();
           const OuterScope scope(st, outer_names, *p.subquery);
           Relation inner = PlanQuery(st, *p.subquery);
@@ -3346,13 +3389,17 @@ struct DdlTarget {
   std::string schema;
   bool temporary;
 };
+
+[[noreturn]] void RefuseWrite(const detail::SessionCatalog& cat, const std::string& catalog, Position pos) {
+  Fail(pos, (cat.Snapshot().FindHost(catalog) ? "catalog is read-only: " : "unknown catalog: ") + catalog);
+}
+
 DdlTarget ResolveDdlTarget(const detail::SessionCatalog& cat, const std::string& catalog, const std::string& schema,
                            bool temporary, Position pos) {
   const auto folded_catalog = detail::FoldAscii(catalog);
   const auto folded_schema = detail::FoldAscii(schema);
-  if (!catalog.empty() && folded_catalog != detail::FoldAscii(cat.database->default_catalog())) {
-    Fail(pos, "unknown catalog: " + catalog);
-  }
+  if (!catalog.empty() && folded_catalog != detail::FoldAscii(cat.database->default_catalog()))
+    RefuseWrite(cat, catalog, pos);
   if (folded_schema == "temp") return {cat.temp, "temp", true};
   if (temporary) {
     if (!schema.empty()) Fail(pos, "temporary objects cannot name schema: " + schema);
@@ -3734,8 +3781,9 @@ PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st
     produced = select->items.size();
   } else {
     std::vector<std::vector<Type>>* inferred = std::exchange(st.inferred_params, nullptr);
-    PlannerState probe{st.session, st.per_call_tables, st.params};
+    PlannerState probe{st.session, st.per_call_tables, st.params, st.catalog};
     probe.table_resolver = st.table_resolver;
+    probe.host_tables = st.host_tables;
     std::vector<std::vector<Type>> discard(inferred ? inferred->size() : 0);
     if (inferred) {
       probe.inferred_params = &discard;
@@ -3826,9 +3874,8 @@ detail::SessionCatalog::Existing PutMode(bool or_replace, bool if_not_exists) {
 std::string VisibleSchema(const detail::SessionCatalog& cat, const std::string& catalog, const std::string& schema,
                           Position pos) {
   const auto folded_catalog = detail::FoldAscii(catalog);
-  if (!catalog.empty() && folded_catalog != detail::FoldAscii(cat.database->default_catalog())) {
-    Fail(pos, "unknown catalog: " + catalog);
-  }
+  if (!catalog.empty() && folded_catalog != detail::FoldAscii(cat.database->default_catalog()))
+    RefuseWrite(cat, catalog, pos);
   const auto folded_schema = detail::FoldAscii(schema);
   const bool temp_only = folded_schema == "temp";
   const bool main_only = !schema.empty() && !temp_only;

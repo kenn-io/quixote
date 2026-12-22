@@ -134,6 +134,14 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   unlocking. Every SQL statement plans against one snapshot of the temporary and
   main schemas taken under that lock, so all of its table and view references
   read the same versions. Registered `Query` objects are temporary entries.
+- **Host catalogs** (`Session::RegisterCatalog`): a session keeps functions by
+  case-folded catalog name, in the snapshot that each statement takes. A name
+  `catalog.schema.table` whose catalog is not the session's own goes to the function,
+  which returns a `Query` of the session or nothing. The planner keeps the answer for
+  the statement as a registered query with its own version, so all references read one
+  `Query`. `PlannerState::host_tables` is shared by every planner state of a statement.
+  Looking up a name that the thread is already looking up is an error, as a cyclic
+  view is. `ListTables` plans views without host catalogs, so it never calls a function.
 - **Name resolution order** for an unqualified table `t`:
   1. Statement-local CTEs (innermost scope first).
   2. Per-call `tables` map passed to `Session::Sql` / `Session::Execute` (only
@@ -160,6 +168,8 @@ Header split avoids circularity (`query.h` includes `runtime.h` and defines
   - `void RegisterTable(std::string name, Table table);`
   - `void RegisterQuery(std::string name, Query query);`
   - `bool Unregister(std::string_view name);`
+  - `void RegisterCatalog(std::string name, <function (schema, table) -> optional<Query>>);`
+  - `bool UnregisterCatalog(std::string_view name);`
   - `std::vector<CatalogEntry> ListTables() const;`
   - `Schema GetTableSchema(std::string_view name) const;`
   - `Query Sql(std::string_view statement, const SqlCatalog& tables = {}) const;`
@@ -397,9 +407,13 @@ correlated subquery is not checked for the rows they remove.
     joins `x`, and the result joins `t`. A condition that only reads the left tables
     applies before the subquery is planned for them. The names of both sides are
     known only afterwards, so `PlanLateralJoin` then checks it, and plans again
-    without it if it meant something else. `PlannerState::laterals` keeps that answer
-    and the column names of the subquery's `FROM` for the rest of the statement, so
-    a `LATERAL` inside others is not planned twice for each of them.
+    without it if it meant something else.
+
+    `PlannerState::subquery_facts` keeps that answer, and the column names of the
+    `FROM` of every subquery, for the rest of the statement. The names decide how a
+    subquery is planned, and finding them means planning its `FROM`. Doing that each
+    time would double the work with each level of nesting. The facts go by syntax
+    tree, so a view is parsed once for each statement.
 
     The rewrite reads the outer rows twice. Several subqueries in one expression
     list all take their domains from the rows as they were before the first of them

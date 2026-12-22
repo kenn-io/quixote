@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <array>
 #include <chrono>
 #include <concepts>
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <tuple>
 #include <string_view>
 #include <vector>
 
@@ -48,6 +50,7 @@ struct ColumnRef {
 // cannot read the tables written before them (`before`), nor name the ones that are joined later.
 struct OnScope {
   std::vector<ColumnRef> join, before;
+  std::shared_ptr<const QueryAst> parsed;  // the planner copies the subquery each time; this is the original
 };
 
 // A declared primary key of one table reference, by physical column name: rows
@@ -201,6 +204,11 @@ struct PlannerState {
   // Only the queries own a scan: this state outlives planning in CREATE TABLE AS, COPY,
   // INSERT, UPDATE and DELETE, which must not hold a file that the plan does not read.
   std::map<std::pair<std::string, std::vector<std::string>>, std::weak_ptr<detail::ScanPlan>> file_scans;
+  // What this statement has found in host catalogs, by case-folded catalog, schema and
+  // table. References to one table must read one query, so every planner state of a
+  // statement shares this.
+  using HostTables = std::map<std::array<std::string, 3>, detail::StoredCatalogObject>;
+  std::shared_ptr<HostTables> host_tables = std::make_shared<HostTables>();
   uint64_t next_col_id = 0;
   std::vector<std::vector<CteEntry>> cte_stack;
   // The columns of the queries around the one being planned, the nearest last. Nothing reads them
@@ -216,13 +224,19 @@ struct PlannerState {
   };
   std::vector<OuterColumns> outer_scopes;
   const PlannedSelect* select = nullptr;  // the innermost SELECT being planned
-  // What the planner learned about a LATERAL subquery the first time it planned it. Finding this out
-  // again would plan the LATERAL subqueries inside it twice, and so double the work with each level.
-  struct LateralFacts {
+  // What the planner learned about a subquery the first time it planned it. Finding this out again
+  // would plan the subqueries inside it twice, and so double the work with each level.
+  struct SubqueryFacts {
     std::optional<std::vector<ColumnRef>> from;  // the columns of its FROM; only their names and types hold
-    bool push_conditions = true;                 // whether conditions may move to the tables on its left
+    bool push_conditions = true;                 // for LATERAL: whether conditions may move to the tables on its left
   };
-  std::map<std::shared_ptr<const QueryAst>, LateralFacts> laterals;
+  std::map<std::shared_ptr<const QueryAst>, SubqueryFacts> subquery_facts;
+  SubqueryFacts& FactsOf(const std::shared_ptr<QueryAst>& sub) {
+    return subquery_facts[sub->on_scope ? sub->on_scope->parsed : sub];
+  }
+  // The views that this statement has parsed: temporary or not, catalog, schema and name. A view that
+  // is read again gives the same syntax tree, which `subquery_facts` goes by.
+  std::map<std::tuple<bool, std::string, std::string, std::string>, std::shared_ptr<const StatementAst>> parsed_views;
   std::set<std::string> active_views;
   size_t expansion_depth = 0;
   bool in_persistent_view = false;
@@ -324,7 +338,8 @@ void CollectLeafDeps(const ExprAst& ast, const std::vector<Relation>& leaves, st
 Relation ExecuteInnerJoinPair(PlannerState& st, Relation left, Relation right,
                               const std::vector<std::pair<ExprAst, ExprAst>>& eqs,
                               const std::vector<ExprAst>& residuals);
-bool IsSubqueryCorrelated(PlannerState& st, const QueryAst& sub, const std::vector<ColumnRef>& outer_cols);
+bool IsSubqueryCorrelated(PlannerState& st, const std::shared_ptr<QueryAst>& sub,
+                          const std::vector<ColumnRef>& outer_cols);
 bool TryApplyUncorrelatedPositiveIn(PlannerState& st, Relation& rel, const ExprAst& probe_ast,
                                     Relation& inner, Position pos);
 

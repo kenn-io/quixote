@@ -2031,7 +2031,7 @@ class GraceJoin {
   GraceJoin(const JoinPlan& plan, const std::shared_ptr<QueryBudget>& budget, BudgetResource* r, size_t contexts)
       : plan_(plan), budget_(budget), r_(r),
         contexts_(budget->state()->limit / contexts >= (2 << 20) ? contexts : 1), staged_(r),
-        buffer_(r), parts_(r), left_hits_(r), read_hits_(r), right_hits_(r) {}
+        buffer_(r), flush_(r), parts_(r), left_hits_(r), read_hits_(r), right_hits_(r) {}
 
   bool spilled() const { return spilled_; }
   void StartScanFilter(const JoinFilters& filters, const std::shared_ptr<BudgetResource>& resource) {
@@ -2056,6 +2056,7 @@ class GraceJoin {
   template<class Local>
   std::optional<InvokeResult> BuildInput(QueryState& q, size_t index, OutputState& right,
                                          BuildStore& store, Local local) {
+    if (JoinFlush(q, index)) return InvokeResult::Ready;
     if (io_ || (writing_ && (build_eof_ || !CanBufferDuringWrite()))) return InvokeResult::Waiting;
     if (flush_due_) return Flush(q, index, true);
     if (!staged_.empty() && (spilled_ || build_eof_)) {
@@ -2117,6 +2118,7 @@ class GraceJoin {
       return InvokeResult::Ready;
     }
     if (probing_) return ProbeRange(q, local(contexts_ == 1 ? 0 : index), out, lock);
+    if (JoinFlush(q, index)) return InvokeResult::Ready;
     if (io_ || (writing_ && (probe_eof_ || !CanBufferDuringWrite()))) return InvokeResult::Waiting;
     if (flush_due_) return Flush(q, index, false);
     auto& p = local(0);
@@ -2467,19 +2469,41 @@ class GraceJoin {
     flush_due_ = false;
     buffered_bytes_ = 0;
     writing_ = true;
-    SpillBuffer flush(r_);
-    flush.frames.swap(buffer_.frames);
-    flush.buckets.swap(buffer_.buckets);
-    q.StartIO(index, [this, build, &q, flush = std::move(flush)] {
-      const auto& frames = flush.frames;
-      const auto& schema = frames.front().schema();
-      std::pmr::vector<Column> gathered(r_);
-      for (size_t i = 0; i < flush.buckets.size(); ++i) {
-        const auto& rows = flush.buckets[i];
-        if (q.IsTerminal()) return;
-        if (rows.empty()) continue;
+    flush_.frames.swap(buffer_.frames);
+    flush_.buckets.swap(buffer_.buckets);
+    flushing_build_ = build;
+    // Leave a context to go on partitioning and an I/O thread for the scans. A
+    // tight budget has no room for several gathers at once.
+    flush_helpers_ = 0;
+    if (budget_->state()->limit >= (64 << 20) && q.io_threads() > 2 && contexts_ > 2)
+      flush_helpers_ = std::min<size_t>({contexts_ - 2, q.io_threads() - 2, 3});
+    unwritten_ = flush_.buckets.size();
+    next_bucket_ = 0;
+    q.StartIO(index, [this, &q] { WriteBuckets(q); });
+    if (flush_helpers_) q.Wake();
+    return InvokeResult::Ready;
+  }
+
+  // Each bucket has its own file, so several contexts can write one flush.
+  // Only one flush is live, which keeps the rows of every file in input order.
+  bool JoinFlush(QueryState& q, size_t index) {
+    if (!writing_ || !flush_helpers_ || next_bucket_ >= kPartitions + 1) return false;
+    --flush_helpers_;
+    q.StartIO(index, [this, &q] { WriteBuckets(q); });
+    return true;
+  }
+
+  void WriteBuckets(QueryState& q) {
+    std::pmr::vector<Column> gathered(r_);
+    // Claiming a bucket acquires the flush it belongs to. A task that starts
+    // late may serve the next flush instead.
+    for (size_t i; (i = next_bucket_.fetch_add(1)) < kPartitions + 1;) {
+      if (q.IsTerminal()) return;
+      const auto& frames = flush_.frames;
+      if (const auto& rows = flush_.buckets[i]; !rows.empty()) {
+        const auto& schema = frames.front().schema();
         auto& part = parts_[partition_base_ + kPartitions - i];
-        auto& file = build ? part.build : part.probe;
+        auto& file = flushing_build_ ? part.build : part.probe;
         if (!file) file.emplace(r_->ledger());
         if (frames.size() == 1 && rows.size() == frames.front().num_rows())
           SpillWriter::Write(*file, frames.front(), budget_);
@@ -2488,13 +2512,17 @@ class GraceJoin {
           for (size_t c = 0; c < schema.fields.size(); ++c)
             gathered.push_back(GatherSpillColumn(frames, c, rows));
           SpillWriter::Write(*file, MakeSinkBatch(budget_, schema, rows.size(), gathered), budget_);
+          gathered.clear();
         }
-        if (build) part.build_rows += rows.size();
+        if (flushing_build_) part.build_rows += rows.size();
       }
-      writing_ = false;
-      q.Wake();
-    });
-    return InvokeResult::Ready;
+      if (unwritten_.fetch_sub(1) == 1) {
+        flush_.frames.clear();
+        flush_.buckets.clear();
+        writing_ = false;
+        q.Wake();
+      }
+    }
   }
 
   static uint64_t MaxRowBytes(const Batch& batch) {
@@ -2659,7 +2687,11 @@ class GraceJoin {
   uint64_t probed_rows_ = 0, probed_pairs_ = 0;
   std::optional<Batch> probe_frame_, read_frame_;
   std::pmr::deque<Batch> staged_;
-  SpillBuffer buffer_;
+  // buffer_ collects rows under the lock. flush_ is read-only while writing_.
+  SpillBuffer buffer_, flush_;
+  bool flushing_build_ = false;
+  size_t flush_helpers_ = 0;
+  std::atomic<size_t> next_bucket_{0}, unwritten_{0};
   bool flush_due_ = false;
   std::atomic<bool> writing_{false};
   uint64_t buffered_bytes_ = 0;

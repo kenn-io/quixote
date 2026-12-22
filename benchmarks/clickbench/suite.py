@@ -4,7 +4,7 @@ Usage:
   uv run --no-sync python benchmarks/clickbench/suite.py \\
     --data-dir build/clickbench-data/partitioned \\
     --out-dir build/clickbench-results/partitioned \\
-    --engines quixote-sql,duckdb,datafusion,chdb \\
+    --engines quixote-sql,duckdb-metadata-cache,datafusion,chdb \\
     --threads 64,32,16,8 --runs 3
 
 Each engine runs in a fresh process for each thread count and writes JSON
@@ -34,22 +34,27 @@ if str(REPO_ROOT) not in sys.path:
 from benchmarks import prepare_vortex
 from benchmarks.clickbench import harness
 from benchmarks.clickbench.spec import CLICKBENCH_SPECS
+from benchmarks.engines import CONFIGURATIONS
 from benchmarks.tpch.cpus import (
     busy_cpu_seconds,
     children_cpu_seconds,
     monitored_cpus,
     physical_cores,
+    shared_machine,
+    stop_children_too,
+    turn_totals,
     wait_until_quiet,
 )
-from benchmarks.tpch.suite import host_environment, source_revision
+from benchmarks.tpch.harness import dataset_origin
+from benchmarks.tpch.suite import host_environment, runner_environment, source_revision
 
-DEFAULT_ENGINES = ("quixote-sql", "duckdb", "datafusion", "chdb")
+DEFAULT_ENGINES = ("quixote-sql", "duckdb-metadata-cache", "datafusion", "chdb")
 QUIXOTE_ENGINES = ("quixote-sql", "quixote-sql-vortex")
-ALL_ENGINES = (*QUIXOTE_ENGINES, "duckdb", "datafusion", "chdb")
+ALL_ENGINES = (*QUIXOTE_ENGINES, *CONFIGURATIONS, "datafusion", "chdb")
 NAMES = {
     "quixote-sql": "Quixote (SQL)",
     "quixote-sql-vortex": "Quixote (SQL, Vortex)",
-    "duckdb": "DuckDB",
+    **{name: config.label for name, config in CONFIGURATIONS.items()},
     "datafusion": "DataFusion",
     "chdb": "chDB",
 }
@@ -79,8 +84,9 @@ def engine_command(engine: str, args: argparse.Namespace, threads: int, out: Pat
         ]
         if engine == "quixote-sql-vortex":
             cmd.extend(["--format", "vortex"])
-    elif engine == "duckdb":
-        cmd = ["uv", "run", "--no-project", "benchmarks/clickbench/bench_duckdb.py", *common]
+    elif engine in CONFIGURATIONS:
+        config = CONFIGURATIONS[engine]
+        cmd = ["uv", "run", "--no-project", f"benchmarks/clickbench/bench_{config.engine}.py", *common, *config.flags]
     elif engine == "datafusion":
         cmd = ["uv", "run", "--no-project", "benchmarks/clickbench/bench_datafusion.py", *common]
         env["TOKIO_WORKER_THREADS"] = str(threads)
@@ -199,8 +205,8 @@ def select_monitored_cpus(pin: str, pinned: list[int] | None) -> list[int]:
     return monitored_cpus(pinned or []) if pin == "physical" else monitored_cpus([])
 
 
-def run_engine(cmd: list[str], env: dict, timeout: float | None) -> bool:
-    process = subprocess.Popen(cmd, cwd=REPO_ROOT, env=env, start_new_session=True)
+def run_engine(cmd: list[str], env: dict, timeout: float | None, pass_fds: tuple[int, ...] = ()) -> bool:
+    process = subprocess.Popen(cmd, cwd=REPO_ROOT, env=env, start_new_session=True, pass_fds=pass_fds)
     try:
         code = process.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -289,7 +295,13 @@ def main() -> None:
     parser.add_argument("--max-background-cpus", type=float, default=None)
     parser.add_argument("--settle-timeout", type=float, default=600.0)
     parser.add_argument("--run-timeout", type=float, default=None)
+    parser.add_argument("--lock", type=Path, default=None,
+                        help="Share the machine: hold this lock file only while queries run, and let other "
+                             "benchmarks that use it run between queries (not for the Quixote engines yet)")
     args = parser.parse_args()
+    stop_children_too()
+    if args.lock and args.run_timeout:
+        parser.error("--run-timeout would count the time spent waiting for --lock")
 
     if args.max_background_cpus is not None and busy_cpu_seconds([]) is None:
         parser.error("--max-background-cpus requires /proc/stat")
@@ -301,6 +313,8 @@ def main() -> None:
     qids = harness.parse_queries(args.queries)
     selected_qids = qids if qids is not None else sorted(CLICKBENCH_SPECS)
     expected_queries = [f"Q{qid:02d}" for qid in selected_qids]
+    if args.lock and (own := sorted(set(engines) & set(QUIXOTE_ENGINES))):
+        parser.error(f"--lock does not work with {', '.join(own)}")
     cores = physical_cores(args.numa_node) if args.pin == "physical" else []
     if args.pin == "physical" and not cores:
         parser.error(f"NUMA node {args.numa_node} has no allowed physical cores")
@@ -315,6 +329,7 @@ def main() -> None:
         "rows": data_manifest["rows"],
         "partitions": data_manifest["partitions"],
         "dataset_sha256": dataset_fingerprint(data_manifest),
+        **dataset_origin(args.data_dir),
         "source": source_revision(),
         "queries": expected_queries,
         "pin": args.pin,
@@ -382,16 +397,19 @@ def main() -> None:
                 pinned = None
             mon_cpus = select_monitored_cpus(args.pin, pinned)
 
-            if args.max_background_cpus is not None:
+            # With a lock, the runner waits for a quiet machine at the start of each turn.
+            if args.max_background_cpus is not None and not args.lock:
                 wait_until_quiet(mon_cpus, args.max_background_cpus, args.settle_timeout)
 
-            env = {**os.environ, **extra_env}
+            env = {**runner_environment(), **extra_env}
             env.pop("VIRTUAL_ENV", None)
             busy_before = busy_cpu_seconds(mon_cpus)
             child_before = children_cpu_seconds()
+            started_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             t0 = time.monotonic()
             print(f"\n==> {engine} {threads}t", flush=True)
-            completed = run_engine(cmd, env, args.run_timeout)
+            with shared_machine(args.lock, args.max_background_cpus, args.settle_timeout) as (turn_env, lock_fd):
+                completed = run_engine(cmd, {**env, **turn_env}, args.run_timeout, lock_fd)
             elapsed = time.monotonic() - t0
             busy_after = busy_cpu_seconds(mon_cpus)
             child_after = children_cpu_seconds()
@@ -406,12 +424,19 @@ def main() -> None:
                 "engine": engine,
                 "threads": threads,
                 "status": "ok" if completed else "timeout",
+                "started_utc": started_utc,
                 "elapsed_s": round(elapsed, 2),
                 "other_busy_cpus": other_cpu,
                 "pinned_cpus": pinned,
                 "host_env": host_environment(),
                 "command": cmd,
             }
+            if completed and args.lock:
+                # Between turns the machine belonged to others, so only the turns count.
+                turns = turn_totals(json.loads(out.read_text()))
+                entry.update(shared=True, elapsed_s=turns["wall_s"], total_elapsed_s=round(elapsed, 2))
+                if "other_cpu_s" in turns:
+                    entry["other_busy_cpus"] = round(turns["other_cpu_s"] / max(turns["wall_s"], 1e-3), 4)
             if completed and out.exists():
                 entry["result"] = out.name
                 entry["sha256"] = hashlib.sha256(out.read_bytes()).hexdigest()
