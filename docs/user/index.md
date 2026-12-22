@@ -228,7 +228,7 @@ LargeList, and Map columns.
 **Reads and writes Parquet on its own.** The Parquet V1/V2 reader and writer
 need no `libarrow` or `libparquet`. Scans skip row groups and pages using
 statistics, page indexes, dictionary filtering, and runtime join filters. The
-writer supports Zstd, Snappy, LZ4, and Gzip.
+writer supports Zstd, Snappy, LZ4, and Gzip. The reader also accepts Brotli.
 
 **Reads and writes [Vortex files](vortex.md).** Build Quixote with the
 optional Vortex component to use local files in Python, SQL or C++.
