@@ -714,6 +714,51 @@ queries passed. Only Q01 needed tolerance. Both builds produced the
 same decimal discount average, one floating-point step below DuckDB
 for one group. Apple Silicon was not measured.
 
+### Early loads in a context's own table
+
+One thread never partitions a grouping, so its single table grows with the
+number of groups. For a string key or a tuple each lookup then waited for
+memory several times in a row: the slot of the string, its entry, its bytes,
+the slot of the group and its key. Lookups of single integer keys already
+started their loads ahead of time.
+
+String columns are now looked up 64 rows at a time, one step of the lookup
+for all of them before the next. Tuples load the slot 32 rows ahead and the
+group 16 rows ahead. Both start once a context holds 4,096 groups or strings.
+A row that repeats the key of the row before reuses its group without a hash
+or a probe. That alone cut instructions by 30% on Q16 and cycles by 6%, since
+a repeated key is already in the cache.
+
+Three alternating rounds with one thread, on one socket of a quiet dual 64-core
+EPYC 7763 host, `-O2` builds of `1c91c98` and this change. DuckDB is 2.0.1, one
+run:
+
+| Query | Before | After | DuckDB |
+| --- | ---: | ---: | ---: |
+| Q5: distinct `SearchPhrase` | 5.51–5.56 s | 4.39–4.40 s | 4.63 s |
+| Q12: `SearchPhrase` | 4.10–4.14 s | 2.99–3.00 s | |
+| Q15: `UserID` | 2.89–2.96 s | 2.94–2.95 s | 3.88 s |
+| Q16: `UserID, SearchPhrase` | 11.85–12.07 s | 7.95–8.75 s | 8.98 s |
+| Q18: `UserID`, minute, `SearchPhrase` | 40.2–40.4 s | 33.5–33.7 s | |
+| Q33: `URL` | 34.6–34.7 s | 30.4–30.6 s | 18.1 s |
+
+With more threads a grouping this large is soon partitioned, and the new code
+runs only until then. At 32 threads, three rounds of all 43 ClickBench queries
+and the 22 TPC-H queries at SF 10 gave sums of medians of 11.85 and 11.95 s,
+and 1,749 and 1,753 ms, with every answer checked. Q32 took 3 to 5% longer in
+two series there. Its CPU time did not change, and neither did the code that it
+spends its time in. Q33 looked 5 to 9% slower in the same two series and equal
+in six more rounds. Seven TPC-H queries on one thread stayed within 1%, but for
+Q10, which took 7% less.
+
+One thread still spills Q33 to disk with a 16 GiB query limit. The rule for
+string keys spills at a quarter of the limit, 4.8 GiB here, and the whole
+grouping needs 5.0 GiB. Without the spill, at a 40 GiB limit, Q33 took 37%
+fewer cycles before this change and 44% fewer after it. Partitions on one
+thread were also tried: they took 14 to 20% fewer cycles than the old lookups
+on Q16, Q18 and Q33 and 32% more on Q15, and have not been compared with this
+change. Apple Silicon was not measured.
+
 ### Smaller spill records for numeric groups
 
 Partition handoffs and spill files now use four bytes per count and four more
