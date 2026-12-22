@@ -22,6 +22,10 @@ struct Position {
 
 [[noreturn]] void Fail(Position pos, std::string message, ErrorCode code = ErrorCode::Invalid);
 
+// The tallest expression tree the recursive binder accepts: 1000 chained operators,
+// DuckDB's default max_expression_depth, have height 1001.
+inline constexpr uint32_t kMaxAstDepth = 1001;
+
 struct ExprAst;
 struct QueryAst;
 struct WindowAst;
@@ -79,7 +83,7 @@ struct ExprAst {
 };
 
 struct OrderAst {
-  ExprAst expr;
+  ExprAst expr;  // a Star is ORDER BY ALL, always the only entry
   bool descending = false;
   bool nulls_first = false;  // Default NULLS LAST for both ASC and DESC (DuckDB/Quixote).
 };

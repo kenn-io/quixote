@@ -17,9 +17,9 @@ constexpr size_t kMaxParseDepth = 128;
 // Left-deep operator chains (a OR b OR ...) build ASTs as deep as the chain, which the
 // binder walks recursively. Matches DuckDB's default max_expression_depth.
 constexpr size_t kMaxChainLength = 1000;
-// Effective AST height cap (1000 chained links produce height 1001). Prevents composed
-// parenthesized chains from multiplying depth past stack limits during copy/bind/destroy.
-constexpr uint32_t kMaxAstDepth = static_cast<uint32_t>(kMaxChainLength + 1);
+// kMaxAstDepth also stops composed parenthesized chains from multiplying depth past
+// stack limits during copy/bind/destroy.
+static_assert(kMaxAstDepth == kMaxChainLength + 1);
 
 enum class TokKind : uint8_t {
   Eof,
@@ -982,9 +982,16 @@ class Parser {
   void ParseOrderLimitOffset(QueryAst& q) {
     if (MatchKw("order")) {
       ExpectKw("by");
+      const bool all = AtKw("all");
       do {
         OrderAst ord;
-        ord.expr = ParseExpr();
+        if (all || AtKw("all")) {
+          if (!q.order_by.empty()) Fail(Peek().pos, "ORDER BY ALL cannot be combined with other expressions");
+          ord.expr.kind = ExprKind::Star;
+          ord.expr.pos = Advance().pos;
+        } else {
+          ord.expr = ParseExpr();
+        }
         if (MatchKw("desc")) ord.descending = true;
         else MatchKw("asc");
         if (MatchKw("nulls")) {

@@ -586,6 +586,7 @@ void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const Sel
     return false;
   };
   for (const auto& o : sub.order_by) {
+    if (o.expr.kind == ExprKind::Star) continue;  // ORDER BY ALL
     if (o.expr.kind == ExprKind::Number && !o.expr.flag) {
       const int64_t position = ParseSqlInt64(o.expr.text, o.expr.pos);
       if (!star && (position < 1 || static_cast<size_t>(position) > sel.items.size())) {
@@ -604,7 +605,7 @@ void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const Sel
 // A correlated subquery's clauses with every outer reference bound once, up front.
 SelectAst AnnotateSelect(const SelectAst& sel, const std::vector<ColumnRef>& inner_cols,
                          const std::vector<ColumnRef>& outer_cols) {
-  SelectAst out = sel;
+  SelectAst out = ResolveSubqueryAliases(sel, inner_cols);
   for (auto& d : out.distinct_on) BindOuterRefsToPhysical(d, inner_cols, outer_cols);
   for (auto& it : out.items) BindOuterRefsToPhysical(it.expr, inner_cols, outer_cols);
   if (out.where) BindOuterRefsToPhysical(*out.where, inner_cols, outer_cols);
@@ -3147,8 +3148,9 @@ CorrSplit SplitCorrelatedWhere(const ExprAst& where_ast, const std::vector<Colum
 // Check if a QueryAst references any column of `outer_cols` (quick syntactic check after binding inner FROM).
 bool QueryReferencesOuter(const QueryAst& q, const std::vector<ColumnRef>& outer_cols);
 
-bool SelectReferencesOuter(const SelectAst& s, const std::vector<ColumnRef>& outer_cols,
+bool SelectReferencesOuter(const SelectAst& sel, const std::vector<ColumnRef>& outer_cols,
                            const std::vector<ColumnRef>& inner_cols) {
+  const SelectAst s = ResolveSubqueryAliases(sel, inner_cols);
   if (s.where && ReferencesOuter(*s.where, inner_cols, outer_cols)) return true;
   for (const auto& d : s.distinct_on) {
     // An unqualified DISTINCT ON name binds to a SELECT output alias before any outer column;

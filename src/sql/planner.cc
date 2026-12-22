@@ -1125,19 +1125,27 @@ void ApplyConjuncts(PlannerState& st, Relation& rel, std::vector<ExprAst> preds)
   }
 }
 
-Relation PlanFromWithPredicates(PlannerState& st, const TableRefAst& from, std::vector<ExprAst> preds) {
+// Plans FROM with the WHERE conjuncts that `where` returns for the columns FROM provides.
+template <typename Where>
+Relation PlanFromWhere(PlannerState& st, const TableRefAst& from, Where&& where) {
   if (!IsContiguousInnerJoinTree(from)) {
     Relation r = PlanSingleTableRef(st, from);
-    ApplyConjuncts(st, r, std::move(preds));
+    ApplyConjuncts(st, r, where(r.columns));
     return r;
   }
   std::vector<Relation> leaves;
   std::vector<ExprAst> region_preds, leftover;
   CollectInnerRegion(st, from, leaves, region_preds);
-  for (auto& p : preds) region_preds.push_back(std::move(p));
+  std::vector<ColumnRef> columns;
+  for (const auto& leaf : leaves) columns.insert(columns.end(), leaf.columns.begin(), leaf.columns.end());
+  for (auto& p : where(columns)) region_preds.push_back(std::move(p));
   Relation r = PlanInnerRegion(st, std::move(leaves), std::move(region_preds), leftover);
   ApplyConjuncts(st, r, std::move(leftover));
   return r;
+}
+
+Relation PlanFromWithPredicates(PlannerState& st, const TableRefAst& from, std::vector<ExprAst> preds) {
+  return PlanFromWhere(st, from, [&](const std::vector<ColumnRef>&) { return std::move(preds); });
 }
 
 Relation PlanFromClause(PlannerState& st, const TableRefAst* from) {
@@ -1852,21 +1860,17 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
                          std::optional<uint64_t> limit, uint64_t offset, const Relation* aggregate_parent) {
   // 1. Plan FROM, pushing non-subquery WHERE conjuncts into contiguous inner/comma join regions ONLY.
   Relation rel = [&]() {
-    if (sel.from && sel.where && IsContiguousInnerJoinTree(*sel.from)) {
+    auto where_conjuncts = [&](const std::vector<ColumnRef>& input) {
+      const ExprAst where = ResolveWhereAliases(sel, input);
       std::vector<const ExprAst*> wcs;
-      SplitConjuncts(*sel.where, wcs);
+      SplitConjuncts(where, wcs);
       std::vector<ExprAst> preds;
       for (const ExprAst* c : wcs) preds.push_back(*c);
-      return PlanFromWithPredicates(st, *sel.from, std::move(preds));
-    }
+      return preds;
+    };
+    if (sel.from && sel.where) return PlanFromWhere(st, *sel.from, where_conjuncts);
     Relation r = PlanFromClause(st, sel.from.get());
-    if (sel.where) {
-      std::vector<const ExprAst*> wcs;
-      SplitConjuncts(*sel.where, wcs);
-      std::vector<ExprAst> preds;
-      for (const ExprAst* c : wcs) preds.push_back(*c);
-      ApplyConjuncts(st, r, std::move(preds));
-    }
+    if (sel.where) ApplyConjuncts(st, r, where_conjuncts(r.columns));
     return r;
   }();
 
@@ -1884,7 +1888,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   }
 
   // 2b. Resolve named WINDOW definitions and expand OVER w / OVER (w ...) references.
-  std::vector<OrderAst> eff_order_by = order_by;
+  std::vector<OrderAst> eff_order_by = ExpandOrderByAll(order_by, items.size());
   std::vector<ExprAst> eff_distinct_on = sel.distinct_on;
   std::optional<ExprAst> qualify_ast = sel.qualify;
   {
@@ -1944,6 +1948,16 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     if (qualify_ast) *qualify_ast = resolve_window_refs(resolve_window_refs, *qualify_ast);
     for (auto& o : eff_order_by) o.expr = resolve_window_refs(resolve_window_refs, o.expr);
     for (auto& d : eff_distinct_on) d = resolve_window_refs(resolve_window_refs, d);
+  }
+
+  // An item may name an earlier one, and an ORDER BY or DISTINCT ON expression any of them.
+  // A bare name in those two clauses is matched to the output columns below.
+  ResolveItemAliases(items, rel.columns);
+  for (auto& o : eff_order_by) {
+    if (o.expr.kind != ExprKind::Column) ResolveAliases(o.expr, items, rel.columns);
+  }
+  for (auto& d : eff_distinct_on) {
+    if (d.kind != ExprKind::Column) ResolveAliases(d, items, rel.columns);
   }
 
   // 2c. Resolve SELECT aliases in QUALIFY (input columns take precedence, as in DuckDB and GROUP BY).
@@ -2167,6 +2181,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     // SELECT / HAVING / ORDER BY expressions (such as GROUP BY 1 or GROUP BY alias)
     // with the rewritten key so post-aggregate matching still finds them.
     std::optional<ExprAst> having_ast = sel.having;
+    if (having_ast) ResolveHavingAliases(*having_ast, items, rel.columns, resolved_group_by);
     auto replace_subexpr = [](auto& self, ExprAst& ast, const ExprAst& from, const ExprAst& to) -> void {
       if (AstStructurallyEqual(ast, from)) {
         ast = to;
@@ -3001,7 +3016,7 @@ Relation PlanSetOp(PlannerState& st, const SetOpAst& op,
 
   if (!order_by.empty()) {
     std::vector<SortKey> keys;
-    for (const auto& o : order_by) {
+    for (const auto& o : ExpandOrderByAll(order_by, out_cols.size())) {
       if (o.expr.kind == ExprKind::Number && !o.expr.flag) {
         const int64_t idx = ParseSqlInt64(o.expr.text, o.expr.pos);
         if (idx < 1 || static_cast<size_t>(idx) > out_cols.size()) {
@@ -3078,7 +3093,7 @@ Relation PlanQuery(PlannerState& st, const QueryAst& ast, const Relation* aggreg
   Query q = rel.query.Select(std::move(proj));
   if (!ast.order_by.empty()) {
     std::vector<SortKey> keys;
-    for (const auto& o : ast.order_by) {
+    for (const auto& o : ExpandOrderByAll(ast.order_by, rel.columns.size())) {
       if (o.expr.kind == ExprKind::Number && !o.expr.flag) {
         const int64_t idx = ParseSqlInt64(o.expr.text, o.expr.pos);
         if (idx < 1 || static_cast<size_t>(idx) > rel.columns.size()) Fail(o.expr.pos, "ORDER BY position out of range");
