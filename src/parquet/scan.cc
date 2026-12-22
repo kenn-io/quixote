@@ -1727,7 +1727,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
           if (prefix->predicates < entry.predicate)
             prefix->rows = SelectRows(*work.scratch, *work.filter_plan, context.filters, 0, count, *work.selection,
                                       work.filter_profile, prefix, entry.predicate).size();
-          prefix->rows = SelectEntries(context, i, prefix->rows, work);
+          if (prefix->rows) prefix->rows = SelectEntries(context, i, prefix->rows, work);
           prefix->predicates = entry.predicate + 1;
         }
       }
@@ -1937,10 +1937,11 @@ size_t State::SelectEntries(Context& context, size_t filter, size_t active, Scan
   if (answers.entries_known == entries && !answers.null && !answers.null_fails) {
     // With an answer for null as well, later batches need no row loop. A
     // failure here belongs to no row, so leave it to a row that is null.
-    try {
+    if (!plan_.schema().fields[selected_[entry.column]].nullable) answers.null = false;
+    else try {
       test_null();
     } catch (const EngineError& error) {
-      if (error.code() == ErrorCode::ResourceLimit || error.code() == ErrorCode::Cancelled) throw;
+      if (error.code() == ErrorCode::Cancelled) throw;
       answers.null_fails = true;
     }
   }

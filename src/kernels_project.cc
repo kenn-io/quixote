@@ -4,6 +4,7 @@
 #include "kernels_output.h"
 #include "profile.h"
 #include "range_selection.h"
+#include "scan_predicate.h"
 #include <array>
 #include <numeric>
 
@@ -192,13 +193,13 @@ std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& pl
   uint64_t active = prefix ? prefix->rows : count;
   if (!active) return {};
   bool first = !prefix;
-  const auto ranges = first ? BindRanges(plan, input, begin) : FilterRanges{};
+  const auto predicates = std::span(plan.predicates).first(std::min(end, plan.predicates.size()));
+  const auto ranges = first ? BindScanRanges(predicates, input, begin) : FilterRanges{};
   if (ranges.size) {
     active = SelectRanges(ranges.view(), count, reinterpret_cast<std::byte*>(selection.data()));
     if (!active) return {};
     first = false;
   }
-  const auto predicates = std::span(plan.predicates).first(std::min(end, plan.predicates.size()));
   for (const auto& predicate : predicates.subspan(prefix ? prefix->predicates : ranges.predicates)) {
     active = Narrow(scratch, *predicate, input, begin, count, selection.data(), first ? count : active, first);
     if (!active) break;
