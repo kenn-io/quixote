@@ -371,7 +371,11 @@ correlated subquery is not checked for the rows they remove.
     and in the text of an alias that `HAVING` or `QUALIFY` names. The last one gives
     a condition on another value than the output of that name. `RefuseHiddenAliases`
     refuses such a name in every `SELECT` inside a subquery, because the alias would
-    be a silent difference.
+    be a silent difference. The outer name can also be an alias of the outer `SELECT`
+    or a column that its `GROUP BY` removed, so a scope keeps that `SELECT`
+    (`PlannedSelect`). A derived table without `LATERAL` has no scope for the tables
+    beside it, although DuckDB reads those: two joined subqueries that each keep
+    `rn = 1` must filter on their own `rn`.
 
     A read from any other part of the subquery fails to bind. `RefuseOuterRead`
     then finds the name in a query further out and says which part is at fault.

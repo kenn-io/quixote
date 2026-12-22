@@ -1978,6 +1978,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
                          const std::vector<OrderAst>& order_by,
                          std::optional<uint64_t> limit, uint64_t offset, const Relation* aggregate_parent,
                          DomainRows* rows = nullptr) {
+  PlannedSelect planned(st, sel);
   // 1. Plan FROM, pushing non-subquery WHERE conjuncts into contiguous inner/comma join regions ONLY.
   Relation rel = [&]() {
     auto where_conjuncts = [&](const std::vector<ColumnRef>& input) {
@@ -1994,6 +1995,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     return r;
   }();
 
+  planned.from = rel.columns;
   RefuseHiddenAliases(st, sel, rel.columns);
   if (aggregate_parent && !st.inferred_params) ShareAggregateInput(rel, *aggregate_parent);
 

@@ -395,6 +395,9 @@ def test_subquery_that_joins_by_equality_or_reads_nothing(session, db, sql):
     ("SELECT u.w AS v, max(v + 1) AS b FROM u GROUP BY u.w HAVING b > 100", "both an alias"),
     ("SELECT u.w AS v, v + 1 AS b FROM u QUALIFY row_number() OVER (ORDER BY u.w) < 2 AND b > 20", "both an alias"),
     ("SELECT 1 FROM (SELECT u.w AS v, max(v + 1) AS b FROM u GROUP BY u.w HAVING b > 100) s", "both an alias"),
+    # HAVING also takes an alias before a column that is not grouped, here w.
+    ("SELECT u.k AS v, max(v + 1) AS w FROM u GROUP BY u.k HAVING w > 100", "both an alias"),
+    ("SELECT q.k AS v, * REPLACE (max(v + 1) AS w) FROM (SELECT k, w FROM u) q GROUP BY q.k HAVING w > 100", "both an alias"),
 ])
 def test_alias_that_hides_an_outer_column_is_refused(session, db, subquery, message):
     db.sql(f"SELECT id FROM t WHERE EXISTS ({subquery})").fetchall()
@@ -402,6 +405,38 @@ def test_alias_that_hides_an_outer_column_is_refused(session, db, subquery, mess
         session.sql(f"SELECT id FROM t WHERE EXISTS ({subquery})")
     # Without a column of that name around it, the alias is all that it can be.
     session.sql(f"SELECT k FROM x WHERE EXISTS ({subquery})").collect()
+
+
+# The name can also be an alias of the outer query, or a column that its GROUP BY has taken away.
+@pytest.mark.parametrize("sql", [
+    "SELECT v + 1 AS z, (SELECT count(*) FROM {having}) AS n FROM t",
+    "SELECT id, v + 1 AS z FROM t WHERE EXISTS (SELECT 1 FROM {having})",
+    "SELECT id, v + 1 AS z FROM t WHERE id IN (SELECT k FROM u WHERE u.k = t.k AND EXISTS (SELECT 1 FROM {having}))",
+    "SELECT id FROM t WHERE EXISTS (SELECT u.w AS z FROM u WHERE u.k = t.k AND EXISTS (SELECT 1 FROM {having}))",
+    "SELECT id, v + 1 AS z FROM t QUALIFY row_number() OVER () > (SELECT count(*) FROM {having})",
+    "SELECT id, v + 1 AS z FROM t ORDER BY (SELECT count(*) FROM {having}), id",
+    "SELECT k, max(v) AS z, (SELECT count(*) FROM {having}) AS n FROM t GROUP BY k",
+    "SELECT k, (SELECT count(*) FROM {having}) AS n FROM (SELECT k, v AS z FROM t) q GROUP BY ALL",
+])
+def test_alias_that_hides_a_name_of_the_outer_select_is_refused(session, db, sql):
+    sql = sql.format(having="(SELECT u.w AS z FROM u GROUP BY u.w HAVING max(z) > 100) s")
+    db.sql(sql).fetchall()
+    with pytest.raises(NotImplementedError, match="'z' is both an alias"):
+        session.sql(sql)
+
+
+# Both numbers are called rn in many queries. DuckDB does not read the outer one in the first two
+# statements. In the last it does: it takes a.rn for b, because it allows LATERAL to be left out.
+@pytest.mark.parametrize("sql, expected", [
+    ("SELECT id, row_number() OVER (ORDER BY id) AS rn FROM t WHERE k IN (SELECT k FROM {last})", [3, 4]),
+    ("SELECT id, max(v) AS rn FROM t WHERE k IN (SELECT k FROM {last}) GROUP BY id", [3, 4]),
+    ("SELECT id, l.rn AS rn FROM t, LATERAL (SELECT q.k, q.rn FROM {last} WHERE q.k = t.k) l", [3, 4]),
+    ("SELECT a.id FROM (SELECT id, k, row_number() OVER (ORDER BY id) AS rn FROM t QUALIFY rn < 5) a"
+     " JOIN {last} ON a.k = q.k", [3, 4]),
+])
+def test_row_number_of_a_subquery_beside_an_outer_one(session, sql, expected):
+    sql = sql.format(last="(SELECT k, row_number() OVER (ORDER BY w DESC NULLS LAST) AS rn FROM u WHERE k < 5 QUALIFY rn = 1) q")
+    assert sorted(pa.table(session.sql(sql).collect()).column(0).to_pylist()) == expected
 
 
 def test_name_that_only_the_statement_around_a_view_has_is_unknown_in_the_view(session):

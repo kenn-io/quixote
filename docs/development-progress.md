@@ -1074,9 +1074,9 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   outer query, the join tests every pair of rows.
 - **Aliases that are also outer columns:** in `QUALIFY` and in the aggregates of
   `HAVING`, DuckDB reads the outer column where 0.5.1 read the alias, with no
-  error. A subquery now reads it too or refuses the name. Of 6,000 random
-  statements with such names, 302 gave another answer than DuckDB 2.0.1 before
-  and none do now.
+  error. The same holds for an alias of the outer query. A subquery now reads the
+  outer value too or refuses the name. Of 9,000 random statements with such names,
+  401 gave another answer than DuckDB 2.0.1 before and none do now.
 - **Correlated aggregates read only demanded keys:** a correlated scalar
   aggregate is decorrelated into a `GROUP BY` over the subquery's correlation
   keys. When the outer relation is estimated to have fewer rows than that

@@ -226,30 +226,54 @@ SelectAst ResolveSubqueryAliases(const SelectAst& sel, const std::vector<ColumnR
   return out;
 }
 
+// Whether DuckDB finds `name` in a query around the SELECT being planned: a column, or an alias. It
+// passes over an alias of a window function, and in WHERE also over one of an aggregate.
+static bool NamedAround(const PlannerState& st, const ExprAst& name) {
+  return std::ranges::any_of(st.outer_scopes, [&](const auto& scope) {
+    if (ScopeHas(*scope.columns, name)) return true;
+    if (!scope.select) return false;
+    const auto& from = scope.select->from;
+    return ScopeHas(from, name) || std::ranges::any_of(scope.select->sel.items, [&](const auto& it) {
+      return detail::FoldAscii(it.alias) == detail::FoldAscii(name.text) && !ContainsWindow(it.expr) &&
+             (!from.empty() || !ContainsAggregate(it.expr));
+    });
+  });
+}
+
 void RefuseHiddenAliases(const PlannerState& st, const SelectAst& sel, const std::vector<ColumnRef>& own) {
   if (st.outer_scopes.empty()) return;
   enum class In { Having, Qualify, Aggregate };
+  std::vector<std::pair<const ExprAst*, In>> todo;
+  if (sel.having) todo.emplace_back(&*sel.having, In::Having);
+  if (sel.qualify) todo.emplace_back(&*sel.qualify, In::Qualify);
   // An alias can stand for others, so read each expression once for each place.
   std::set<std::pair<const void*, In>> seen;
-  auto visit = [&](auto& self, const ExprAst& e, In in) -> void {
-    if (IsUnqualifiedName(e)) {
-      const auto folded = detail::FoldAscii(e.text);
-      const auto same = [&](const ExprAst& g) { return IsUnqualifiedName(g) && detail::FoldAscii(g.text) == folded; };
-      const auto grouped = [&](const auto& set) { return std::ranges::any_of(set, same); };
-      if (ScopeHas(own, e)) return;
-      if (in == In::Qualify && (grouped(sel.group_by) || std::ranges::any_of(sel.grouping_sets, grouped))) return;
-      for (const auto& it : sel.items) {
-        if (detail::FoldAscii(it.alias) != folded) continue;
-        if (in != In::Having &&
-            std::ranges::any_of(st.outer_scopes, [&](const auto& scope) { return ScopeHas(*scope.columns, e); })) {
-          Fail(e.pos, "'" + e.text + "' is both an alias in this SELECT list and a column of a query around it, "
-                      "which HAVING and QUALIFY do not support here; use another alias",
-               ErrorCode::NotImplemented);
-        }
-        if (seen.emplace(&it.expr, in).second) self(self, it.expr, in);
+  const auto read_name = [&](const ExprAst& name, In in) {
+    const auto folded = detail::FoldAscii(name.text);
+    const auto same = [&](const ExprAst& g) {
+      return g.kind == ExprKind::Column && g.physical.empty() && detail::FoldAscii(g.text) == folded &&
+             (g.qualifier.empty() || in == In::Having);
+    };
+    const auto grouped = [&](const auto& set) { return std::ranges::any_of(set, same); };
+    // HAVING takes an alias before a column that is not grouped, and the others take the column.
+    if (in != In::Having && ScopeHas(own, name)) return;
+    if (in != In::Aggregate && (grouped(sel.group_by) || std::ranges::any_of(sel.grouping_sets, grouped))) return;
+    const auto read_alias = [&](const std::string& alias, const ExprAst& expr) {
+      if (detail::FoldAscii(alias) != folded) return;
+      if (in != In::Having && NamedAround(st, name)) {
+        Fail(name.pos, "'" + name.text + "' is both an alias in this SELECT list and a name in a query around it, "
+                       "which HAVING and QUALIFY do not support here; use another alias",
+             ErrorCode::NotImplemented);
       }
-      return;
+      if (seen.emplace(&expr, in).second) todo.emplace_back(&expr, in);
+    };
+    for (const auto& it : sel.items) {
+      read_alias(it.alias, it.expr);
+      for (size_t i = 0; i < it.replace.size(); ++i) read_alias(it.replace[i], it.expr.args[i]);
     }
+  };
+  const auto read = [&](auto& self, const ExprAst& e, In in) -> void {
+    if (IsUnqualifiedName(e)) return read_name(e, in);
     if (IsAggregateCall(e)) in = In::Aggregate;
     for (const auto& a : e.args) self(self, a, in);
     if (e.filter) self(self, *e.filter, in);
@@ -262,8 +286,11 @@ void RefuseHiddenAliases(const PlannerState& st, const SelectAst& sel, const std
       w = base == sel.windows.end() ? nullptr : &base->spec;
     }
   };
-  if (sel.having) visit(visit, *sel.having, In::Having);
-  if (sel.qualify) visit(visit, *sel.qualify, In::Qualify);
+  while (!todo.empty()) {
+    const auto [expr, in] = todo.back();
+    todo.pop_back();
+    read(read, *expr, in);
+  }
 }
 
 std::vector<OrderAst> ExpandOrderByAll(const std::vector<OrderAst>& order_by, size_t outputs) {

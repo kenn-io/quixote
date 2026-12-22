@@ -180,6 +180,8 @@ struct OuterContext {
   std::set<std::string> used_outer_physicals;  // physical columns of immediate outer referenced
 };
 
+struct PlannedSelect;
+
 struct PlannerState {
   const Session& session;
   const std::map<std::string, Query>& per_call_tables;
@@ -198,11 +200,14 @@ struct PlannerState {
   // The columns of the queries around the one being planned, the nearest last. Nothing reads them
   // here. They tell a column that is out of reach from one that does not exist. `reader` is the
   // part of the subquery being planned, such as "in FROM", or empty when that part cannot be at fault.
+  // `select` is the query around it, whose aliases it could name, or null.
   struct OuterColumns {
     const std::vector<ColumnRef>* columns;
     std::string_view reader;
+    const PlannedSelect* select = nullptr;
   };
   std::vector<OuterColumns> outer_scopes;
+  const PlannedSelect* select = nullptr;  // the innermost SELECT being planned
   std::set<std::string> active_views;
   size_t expansion_depth = 0;
   bool in_persistent_view = false;
@@ -249,6 +254,21 @@ struct PlannerState {
   std::string FreshCol(std::string_view prefix = "__c") {
     return std::string(prefix) + std::to_string(next_col_id++);
   }
+};
+
+// A SELECT while it is planned, for the subqueries in it.
+struct PlannedSelect {
+  PlannedSelect(PlannerState& st, const SelectAst& sel) : sel(sel), st_(st), before_(std::exchange(st.select, this)) {}
+  ~PlannedSelect() { st_.select = before_; }
+  PlannedSelect(const PlannedSelect&) = delete;
+  PlannedSelect& operator=(const PlannedSelect&) = delete;
+
+  const SelectAst& sel;
+  std::vector<ColumnRef> from;  // the columns of its FROM, once that and WHERE are planned
+
+ private:
+  PlannerState& st_;
+  const PlannedSelect* before_;
 };
 
 // Shared helper functions across planner.cc and decorrelate.cc:
@@ -392,7 +412,8 @@ class OuterScope {
   OuterScope(PlannerState& st, const std::vector<ColumnRef>& columns, std::string_view reader) : st_(st) {
     st.outer_scopes.push_back({&columns, reader});
   }
-  OuterScope(PlannerState& st, const std::vector<ColumnRef>& columns, const QueryAst& sub);
+  // For a subquery, which could also name an alias of the SELECT around it, except in LATERAL.
+  OuterScope(PlannerState& st, const std::vector<ColumnRef>& columns, const QueryAst& sub, bool lateral = false);
   ~OuterScope() { st_.outer_scopes.pop_back(); }
   OuterScope(const OuterScope&) = delete;
   OuterScope& operator=(const OuterScope&) = delete;
@@ -403,6 +424,7 @@ class OuterScope {
 
  private:
   PlannerState& st_;
+  std::optional<PlannedSelect> select_;  // the subquery
 };
 
 // Calls `f` for each column that an expression names. A subquery inside it is not entered, except

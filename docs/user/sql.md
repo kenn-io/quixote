@@ -294,10 +294,11 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 - As in DuckDB, an input column wins over an alias of the same name. Two places
   differ. `ORDER BY name` or `DISTINCT ON (name)` alone means the output column,
   and `HAVING` reads `name` as an alias unless it is one of the grouped columns.
-- In a subquery, an alias wins over a column of the outer query. In `QUALIFY`,
-  and inside an aggregate in `HAVING`, DuckDB reads the outer column instead.
-  Quixote does too for `HAVING` in a [correlated subquery](#subqueries), and
-  otherwise refuses the name. Give the output another alias.
+- In a subquery, an alias wins over a column of the outer query. `QUALIFY` and
+  the aggregates in `HAVING` differ: DuckDB reads the outer column or alias
+  there, unless `QUALIFY` names a `GROUP BY` alias. Quixote refuses such a name,
+  except where a [correlated subquery](#subqueries) has it in an aggregate in
+  `HAVING`. Give the output another alias.
 - An alias that two different outputs share is an error in all of these clauses
   and in `GROUP BY`. `ORDER BY name` and `DISTINCT ON (name)` alone also refuse a
   name that outputs have without an alias. Both `SELECT a AS x, b AS x FROM t
@@ -407,6 +408,9 @@ is refused too.
   which it finds nothing. The subquery can do what a correlated subquery can.
   Write `LATERAL`, as PostgreSQL requires. DuckDB also accepts such a subquery
   without the word.
+- Without `LATERAL`, a subquery in `FROM` reads only its own names. With two of
+  them joined, each with its own `rn`, `QUALIFY rn = 1` always filters on the `rn`
+  beside it. DuckDB 2.0.1 reads the first `rn` in the second subquery.
 
 Not supported yet: `WITH RECURSIVE`, `NATURAL JOIN`, `ASOF JOIN`,
 `POSITIONAL JOIN`, and outer joins without an equality condition. `LATERAL` cannot

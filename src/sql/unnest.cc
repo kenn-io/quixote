@@ -554,7 +554,7 @@ Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereC
     std::optional<KeyedTable> table;
     std::shared_ptr<TableRefAst> right;
     {
-      OuterScope scope(st, left_names, *lateral.subquery);
+      OuterScope scope(st, left_names, *lateral.subquery, true);
       table = PlanKeyedTable(st, lateral, left, scope);
       TableRefAst derived = lateral;
       derived.lateral = false;
@@ -584,10 +584,13 @@ Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereC
   Fail(join.pos, "internal error: a condition was applied below LATERAL", ErrorCode::Internal);
 }
 
-OuterScope::OuterScope(PlannerState& st, const std::vector<ColumnRef>& columns, const QueryAst& sub)
+OuterScope::OuterScope(PlannerState& st, const std::vector<ColumnRef>& columns, const QueryAst& sub, bool lateral)
     : OuterScope(st, columns, std::holds_alternative<SetOpAst>(sub.body)    ? "in a set operation"
                               : std::holds_alternative<ValuesAst>(sub.body) ? "in VALUES"
-                                                                            : "") {}
+                                                                            : "") {
+  if (!lateral) st.outer_scopes.back().select = st.select;
+  if (const auto* sel = std::get_if<SelectAst>(&sub.body)) select_.emplace(st, *sel);
+}
 
 CteScope OuterScope::PlanCtes(const QueryAst& sub) {
   struct Reader {
