@@ -488,7 +488,7 @@ void ColumnReader::FinishPage(Page page) {
     seen_dictionary_ = true;
     // Without an entry, or with more bytes than entries, the page is damaged or
     // the chunk has no values. Let the data pages show which.
-    entries_rejected_ = skip_rejected_ && dictionary_size_ && dictionary_bytes == page_.size() && !MayPassEntryFilter();
+    entries_rejected_ = skip_rejected_ && dictionary_size_ && dictionary_bytes == page_.size() && !MayPassDictionary();
     return;
   }
   seen_data_ = true;
@@ -1095,7 +1095,7 @@ Column ColumnReader::DecodeStringPage(std::span<const uint8_t> data, uint32_t ro
 }
 
 // False only if the filter is known to reject every entry of the dictionary.
-bool ColumnReader::MayPassEntryFilter() const {
+bool ColumnReader::MayPassDictionary() const {
   // The entries of a big-endian decimal are not in the layout of a column.
   if (std::endian::native != std::endian::little || physical_.big_endian || dictionary_size_ > max_entries_) return true;
   constexpr uint32_t batch = 4096;
@@ -1107,7 +1107,7 @@ bool ColumnReader::MayPassEntryFilter() const {
     KernelScratch scratch(&resource);
     std::pmr::vector<uint32_t> selection(&resource);
     for (uint32_t begin = 0; begin < dictionary_size_; begin += batch)
-      if (!SelectRows(scratch, *entry_filter_, {&entries, 1}, begin, std::min(batch, dictionary_size_ - begin),
+      if (!SelectRows(scratch, *dictionary_test_, {&entries, 1}, begin, std::min(batch, dictionary_size_ - begin),
                       selection, nullptr).empty()) return true;
   } catch (const EngineError& error) {
     // The entry that failed may belong to no selected row, so test the rows.

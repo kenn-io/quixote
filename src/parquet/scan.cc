@@ -361,13 +361,13 @@ class State final : public ScanState {
   std::pmr::vector<std::span<const StringPredicate>> column_terms_;
   // Per filter column, the predicates over it alone that reject null. A
   // dictionary without an entry that passes them rejects its data pages.
-  struct EntryFilter { BoundPlan plan; bool simple = true; };
-  std::vector<EntryFilter> entry_filters_;
-  void BindEntryFilters();
+  struct DictionaryTest { BoundPlan plan; bool simple = true; };
+  std::vector<DictionaryTest> dictionary_tests_;
+  void BindDictionaryTests();
   // The late search column and a sort key that is read first do not take part.
   bool SkipsRejectedPages(size_t slot) const {
-    return slot < EarlyColumns() && !entry_filters_.empty() && !(cutoff_ && key_filter_ && slot == KeySlot()) &&
-        (!entry_filters_[slot].plan.predicates.empty() || (!column_terms_.empty() && !column_terms_[slot].empty()));
+    return slot < EarlyColumns() && !dictionary_tests_.empty() && !(cutoff_ && key_filter_ && slot == KeySlot()) &&
+        (!dictionary_tests_[slot].plan.predicates.empty() || (!column_terms_.empty() && !column_terms_[slot].empty()));
   }
   std::pmr::vector<Context> contexts_;
   SelectedRows* saving_ = nullptr;
@@ -925,7 +925,7 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
         column_terms_.back().size() == 1 && string_filters_.back().search && string_filters_.back().negate &&
         std::ranges::any_of(string_filters_, [](const auto& p) { return p.search && !p.negate; });
   }
-  if (!plan.positions && !replay_ && !nested_selected_) BindEntryFilters();
+  if (!plan.positions && !replay_ && !nested_selected_) BindDictionaryTests();
   // A comparison between required columns has no literal bound or null
   // page to test. Preserve the normal coalesced reads for that scan.
   auto uses_bounds = [&](auto&& self, const BoundExpr& expr) -> bool {
@@ -981,9 +981,9 @@ bool ComparesLiterals(const BoundExpr& expr) {
   }
 }
 
-void State::BindEntryFilters() {
+void State::BindDictionaryTests() {
   if (predicates_.empty()) return;
-  entry_filters_.resize(eager_columns_);
+  dictionary_tests_.resize(eager_columns_);
   KernelScratch scratch(&resource_);
   std::pmr::vector<uint32_t> selection(&resource_);
   for (size_t i = 0; i < predicates_.size(); ++i) {
@@ -1011,7 +1011,7 @@ void State::BindEntryFilters() {
         continue;
       }
     }
-    auto& filter = entry_filters_[*column];
+    auto& filter = dictionary_tests_[*column];
     filter.simple &= ComparesLiterals(*predicate);
     filter.plan.predicates.push_back(std::move(test.predicates.front()));
   }
@@ -1461,7 +1461,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
       if (work.filter_plan && SkipsRejectedPages(slot))
         // A costly expression must save more on rows than it adds on entries.
         context.columns.back().reader.SkipRejectedPages(
-            &entry_filters_[slot].plan, entry_filters_[slot].simple ? group.rows : group.rows / 16);
+            &dictionary_tests_[slot].plan, dictionary_tests_[slot].simple ? group.rows : group.rows / 16);
     }
     context.active = true;
     const bool use_bounds = !nested_selected_ && !group.indexes.empty() &&

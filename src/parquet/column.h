@@ -98,11 +98,11 @@ class ColumnReader {
   }
   // Set before Prepare to skip dictionary-encoded pages if no entry of the
   // dictionary passes the string filter or, on another type, the predicates of
-  // entry_filter over this column alone. Those predicates must reject null and
+  // dictionary_test over this column alone. Those predicates must reject null and
   // are not tried on more than max_entries.
-  void SkipRejectedPages(const BoundPlan* entry_filter, int64_t max_entries) {
+  void SkipRejectedPages(const BoundPlan* dictionary_test, int64_t max_entries) {
     skip_rejected_ = true;
-    entry_filter_ = entry_filter;
+    dictionary_test_ = dictionary_test;
     max_entries_ = max_entries;
   }
   // Whether Skip needs nothing from the page: it was skipped, or ends there.
@@ -158,8 +158,8 @@ class ColumnReader {
   void FilterDeltaStrings(uint32_t rows, uint32_t present, std::span<const int16_t> levels,
                           std::span<uint64_t> matches, uint32_t* offsets);
   void FilterDictionary(std::span<const uint8_t> entries);
-  bool MayPassEntryFilter() const;
-  const BoundPlan* entry_filter_ = nullptr;
+  bool MayPassDictionary() const;
+  const BoundPlan* dictionary_test_ = nullptr;
   int64_t max_entries_ = 0;
   bool skip_rejected_ = false, entries_rejected_ = false, rejected_page_ = false;
   std::span<const StringPredicate> string_filters_;
