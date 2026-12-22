@@ -14,6 +14,10 @@
 #include "sql/catalog.h"
 #include "sql/types.h"
 
+namespace quixote::detail {
+class ScanPlan;
+}
+
 namespace quixote::sql {
 
 constexpr size_t kMaxExpansionDepth = 32;
@@ -175,6 +179,11 @@ struct PlannerState {
   // registration cannot make one reference see two versions of a name.
   detail::CatalogSnapshot catalog = detail::CatalogAccess::Get(session)->Snapshot();
   const TableResolver* table_resolver = nullptr;
+  // The scans this statement has opened, by format and paths. Opening a file parses its
+  // footer, so later references reuse the immutable scan and its version of the file.
+  // Only the queries own a scan: this state outlives planning in CREATE TABLE AS, COPY,
+  // INSERT, UPDATE and DELETE, which must not hold a file that the plan does not read.
+  std::map<std::pair<std::string, std::vector<std::string>>, std::weak_ptr<detail::ScanPlan>> file_scans;
   uint64_t next_col_id = 0;
   std::vector<std::vector<CteEntry>> cte_stack;
   std::set<std::string> active_views;

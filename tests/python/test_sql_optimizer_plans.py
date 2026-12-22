@@ -64,6 +64,52 @@ def test_reuse_decimal_after_lookup(session):
     assert query.explain().count("group [") == 1
 
 
+def register_places(session):
+    # Few enough rows that the planner joins the shops to them before the sales.
+    # No region has the code "b", so shop 3 is dropped.
+    session.register("regions", pa.table({"code": ["a", "c"], "area": [1, 9]}), primary_key=["code"])
+    session.register("areas", pa.table({"number": [1, 2], "place": ["east", "west"]}), primary_key=["number"])
+
+
+@pytest.mark.parametrize(("joins", "column"), [
+    ("JOIN regions ON label = code", "area"),
+    ("JOIN regions ON label = code JOIN areas ON area = number", "place"),
+])
+def test_reuse_when_the_filtered_table_is_joined_to_others_first(session, joins, column):
+    register_places(session)
+    query = session.sql(f"""
+        SELECT id, label, {column}, sum(units) AS total, count(*) AS n
+        FROM shops {joins} JOIN sales ON id = shop
+        WHERE id IN (SELECT shop FROM sales GROUP BY shop HAVING sum(units) >= 10 OR count(*) = 1)
+        GROUP BY id, label, {column} ORDER BY id
+    """)
+    result = query.collect(profile=True)
+    value = {"area": 1, "place": "east"}[column]
+    assert pa.table(result).to_pydict() == {
+        "id": [1, 2], "label": ["a", "a"], column: [value, value], "total": [10, 15], "n": [3, 2],
+    }
+    assert query.explain().count("group [") == 1
+    scans = sum(op["name"] == "TableScan" for op in result.profile.operators)
+    assert scans == 2 + joins.count("JOIN")
+
+
+@pytest.mark.parametrize(("select", "condition", "expected"), [
+    ("sum(units)", "area = 1", [10, 15]),
+    ("sum(units)", "area = 9", []),
+    ("sum(units)", "cost > 1", [5, 15]),
+    ("sum(units + area)", "true", [12, 17]),
+    ("sum(area)", "true", [3, 2]),
+])
+def test_filters_and_aggregates_over_the_other_tables_keep_their_values(session, select, condition, expected):
+    register_places(session)
+    query = session.sql(f"""
+        SELECT id, area, {select} AS total FROM shops JOIN regions ON label = code JOIN sales ON id = shop
+        WHERE {condition} AND id IN (SELECT shop FROM sales GROUP BY shop HAVING sum(units) >= 10)
+        GROUP BY id, area ORDER BY id
+    """)
+    assert pa.table(query.collect())["total"].to_pylist() == expected
+
+
 @pytest.mark.parametrize(("condition", "expected"), [
     ("id IN (SELECT shop FROM sales WHERE cost > 1 GROUP BY shop HAVING sum(units) > 6)", [15]),
     ("id IN (SELECT shop FROM sales GROUP BY shop HAVING sum(units) > 6) AND cost > 1", [5, 15]),
