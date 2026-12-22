@@ -123,9 +123,13 @@ const ColumnRef* ResolveColumn(const std::vector<ColumnRef>& cols, std::string_v
   const std::string fn = detail::FoldAscii(name);
   const ColumnRef* match = nullptr;
   size_t hits = 0;
+  uint32_t level = UINT32_MAX;
+  for (const auto& c : cols) {
+    if (c.folded_name == fn && (qualifier.empty() || c.folded_qualifier == fq)) level = std::min(level, c.level);
+  }
   if (!qualifier.empty()) {
     for (const auto& c : cols) {
-      if (c.folded_qualifier == fq && c.folded_name == fn) {
+      if (c.level == level && c.folded_qualifier == fq && c.folded_name == fn) {
         match = &c;
         ++hits;
       }
@@ -133,14 +137,14 @@ const ColumnRef* ResolveColumn(const std::vector<ColumnRef>& cols, std::string_v
   } else {
     // Prefer visible columns first (so USING merged column wins cleanly over hidden RHS duplicate).
     for (const auto& c : cols) {
-      if (!c.hidden && c.folded_name == fn) {
+      if (c.level == level && !c.hidden && c.folded_name == fn) {
         match = &c;
         ++hits;
       }
     }
     if (hits == 0) {
       for (const auto& c : cols) {
-        if (c.hidden && c.folded_name == fn) {
+        if (c.level == level && c.hidden && c.folded_name == fn) {
           match = &c;
           ++hits;
         }
@@ -521,7 +525,8 @@ struct LeafEntry {
 // still filter those leaves (above their outer joins) before the inner joins.
 bool IsContiguousInnerJoinTree(const TableRefAst& ref) {
   if (ref.kind != TableRefKind::Join) return true;
-  return (ref.join_type == JoinType::Inner || ref.join_type == JoinType::Cross) && ref.using_cols.empty();
+  return (ref.join_type == JoinType::Inner || ref.join_type == JoinType::Cross) && ref.using_cols.empty() &&
+         !ref.right->lateral;
 }
 
 Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref);
@@ -529,9 +534,7 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref);
 void CollectInnerRegion(PlannerState& st, const TableRefAst& ref,
                         std::vector<Relation>& leaves,
                         std::vector<ExprAst>& inner_preds) {
-  if (ref.kind == TableRefKind::Join &&
-      (ref.join_type == JoinType::Inner || ref.join_type == JoinType::Cross) &&
-      ref.using_cols.empty()) {
+  if (ref.kind == TableRefKind::Join && IsContiguousInnerJoinTree(ref)) {
     CollectInnerRegion(st, *ref.left, leaves, inner_preds);
     CollectInnerRegion(st, *ref.right, leaves, inner_preds);
     if (ref.on) {
@@ -562,9 +565,15 @@ void CollectLeafDeps(const ExprAst& ast, const std::vector<Relation>& leaves, st
     const auto fq = detail::FoldAscii(ast.qualifier);
     const auto fn = detail::FoldAscii(ast.text);
     const size_t before = deps.size();
+    uint32_t level = UINT32_MAX;
+    for (const auto& leaf : leaves) {
+      for (const auto& c : leaf.columns) {
+        if (c.folded_name == fn && (fq.empty() || c.folded_qualifier == fq)) level = std::min(level, c.level);
+      }
+    }
     for (size_t i = 0; i < leaves.size(); ++i) {
       for (const auto& c : leaves[i].columns) {
-        if (c.folded_name == fn && (fq.empty() || c.folded_qualifier == fq)) {
+        if (c.level == level && c.folded_name == fn && (fq.empty() || c.folded_qualifier == fq)) {
           deps.insert(i);
           break;
         }
@@ -1060,6 +1069,7 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
 Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
   switch (ref.kind) {
     case TableRefKind::Table: {
+      if (ref.planned) return *ref.planned;
       if (!ref.rewrite_source) return ResolveNamedTable(st, ref);
       if (!st.rewrite_source) throw EngineError(ErrorCode::Internal, "rewrite source is not set");
       std::vector<ColumnRef> cols;
@@ -1106,6 +1116,7 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
         }
         return rel;
       }
+      if (ref.right->lateral) return PlanLateralJoin(st, ref, {});
       return PlanOuterOrUsingJoin(st, ref);
     }
   }
@@ -1114,7 +1125,17 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
 
 }  // namespace
 
-// Filters `rel` by WHERE conjuncts. Conjuncts without subqueries run first, so a
+// The operands of a top-level AND, or the predicate itself. One without subqueries stays whole.
+std::vector<ExprAst> Conjuncts(const ExprAst& pred) {
+  if (!ContainsSubquery(pred)) return {pred};
+  std::vector<const ExprAst*> list;
+  SplitConjuncts(pred, list);
+  std::vector<ExprAst> out;
+  for (const auto* p : list) out.push_back(*p);
+  return out;
+}
+
+// Filters `rel` by WHERE, HAVING or QUALIFY conjuncts. Conjuncts without subqueries run first, so a
 // decorrelated scalar subquery only sees (and checks cardinality for) surviving rows.
 void ApplyConjuncts(PlannerState& st, Relation& rel, std::vector<ExprAst> preds) {
   std::stable_partition(preds.begin(), preds.end(), [](const ExprAst& p) { return !ContainsSubquery(p); });
@@ -1127,6 +1148,7 @@ void ApplyConjuncts(PlannerState& st, Relation& rel, std::vector<ExprAst> preds)
 
 Relation PlanFromWithPredicates(PlannerState& st, const TableRefAst& from, std::vector<ExprAst> preds) {
   if (!IsContiguousInnerJoinTree(from)) {
+    if (from.right->lateral) return PlanLateralJoin(st, from, std::move(preds));
     Relation r = PlanSingleTableRef(st, from);
     ApplyConjuncts(st, r, std::move(preds));
     return r;
@@ -1166,7 +1188,7 @@ std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& i
       for (const auto& c : cols) {
         // alias.* keeps that input's own columns, including USING keys that the
         // unqualified star shows once as merged columns.
-        if (c.hidden && fq.empty()) continue;
+        if (c.level || (c.hidden && fq.empty())) continue;
         if (!fq.empty() && c.folded_qualifier != fq) continue;
         SelectItemAst expanded;
         expanded.expr.kind = ExprKind::Column;
@@ -1852,7 +1874,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
                          std::optional<uint64_t> limit, uint64_t offset, const Relation* aggregate_parent) {
   // 1. Plan FROM, pushing non-subquery WHERE conjuncts into contiguous inner/comma join regions ONLY.
   Relation rel = [&]() {
-    if (sel.from && sel.where && IsContiguousInnerJoinTree(*sel.from)) {
+    if (sel.from && sel.where && (IsContiguousInnerJoinTree(*sel.from) || sel.from->right->lateral)) {
       std::vector<const ExprAst*> wcs;
       SplitConjuncts(*sel.where, wcs);
       std::vector<ExprAst> preds;
@@ -2074,7 +2096,8 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   auto resolve_select_alias = [&](const ExprAst& g) -> std::optional<ExprAst> {
     if (g.kind == ExprKind::Column && g.qualifier.empty() && g.physical.empty()) {
       // Input columns take precedence; otherwise resolve unambiguous SELECT alias.
-      if (!ResolveColumn(rel.columns, "", g.text, g.pos, true)) {
+      const auto* input = ResolveColumn(rel.columns, "", g.text, g.pos, true);
+      if (!input || input->level) {
         const auto fg = detail::FoldAscii(g.text);
         const SelectItemAst* alias_hit = nullptr;
         size_t alias_cnt = 0;
@@ -2219,12 +2242,14 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       genv.keys.push_back({&resolved_group_by[i], kphys, kb.type, key_untyped, key_untyped_params});
       // Preserve qualifier/name if the group key was a bare column so post-agg refs still work.
       std::string q, n = kphys;
+      uint32_t level = 0;
       if (const auto* orig = GroupKeyColumn(rel, resolved_group_by[i])) {
         q = orig->qualifier;
         n = orig->name;
+        level = orig->level;
       }
       post_cols.push_back({q, detail::FoldAscii(q), n, detail::FoldAscii(n), kphys, kb.type, true, false,
-                           key_untyped, std::move(key_untyped_params)});
+                           key_untyped, std::move(key_untyped_params), level});
     }
 
     // Decorrelate subqueries inside aggregate arguments or FILTER clauses before grouping.
@@ -3024,12 +3049,13 @@ Relation PlanSetOp(PlannerState& st, const SetOpAst& op,
 
 }  // namespace
 
-Relation PlanQuery(PlannerState& st, const QueryAst& ast, const Relation* aggregate_parent) {
-  // Bind CTEs once and push onto CTE scope stack (so multiple references share the same Query node!).
-  std::vector<CteEntry> frame;
-  if (!ast.ctes.empty()) {
-    st.cte_stack.push_back({});
-    for (const auto& cte : ast.ctes) {
+// Binds each expression once, so that several references share one Query node.
+CteScope::CteScope(PlannerState& st, const std::vector<CteAst>& ctes) : st_(st) {
+  if (ctes.empty()) return;
+  st.cte_stack.push_back({});
+  pushed_ = true;
+  try {
+    for (const auto& cte : ctes) {
       const std::string folded = detail::FoldAscii(cte.name);
       for (const auto& existing : st.cte_stack.back()) {
         if (existing.folded_name == folded) Fail(cte.pos, "duplicate CTE name: " + cte.name);
@@ -3053,12 +3079,18 @@ Relation PlanQuery(PlannerState& st, const QueryAst& ast, const Relation* aggreg
       st.cte_stack.back().push_back(
           {folded, std::move(r.query), std::move(names), std::move(untyped), std::move(untyped_param_lists)});
     }
+  } catch (...) {
+    st.cte_stack.pop_back();
+    throw;
   }
-  struct CteGuard {
-    PlannerState& s;
-    bool pushed;
-    ~CteGuard() { if (pushed) s.cte_stack.pop_back(); }
-  } guard{st, !ast.ctes.empty()};
+}
+
+CteScope::~CteScope() {
+  if (pushed_) st_.cte_stack.pop_back();
+}
+
+Relation PlanQuery(PlannerState& st, const QueryAst& ast, const Relation* aggregate_parent) {
+  const CteScope ctes(st, ast.ctes);
 
   if (const auto* sel = std::get_if<SelectAst>(&ast.body)) {
     return PlanSelectQuery(st, *sel, ast.order_by, ast.limit, ast.offset, aggregate_parent);

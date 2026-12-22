@@ -100,19 +100,6 @@ def test_group_by_all_matches_duckdb():
             session.sql("SELECT region, row_number() OVER (ORDER BY region) FROM sales GROUP BY ALL").collect()
         with pytest.raises(ValueError, match="window"):
             session.sql("SELECT region, sum(amt) OVER () FROM sales GROUP BY ALL").collect()
-        # Correlated subqueries with GROUP BY ALL fail cleanly rather than returning wrong rows.
-        with pytest.raises(NotImplementedError):
-            session.sql(
-                "SELECT region FROM sales o WHERE EXISTS (SELECT rep FROM sales i WHERE i.region = o.region GROUP BY ALL)"
-            ).collect()
-        with pytest.raises(NotImplementedError):
-            session.sql(
-                "SELECT region, (SELECT i.rep FROM sales i WHERE i.region = o.region GROUP BY ALL) FROM sales o"
-            ).collect()
-        with pytest.raises(NotImplementedError):
-            session.sql(
-                "SELECT region FROM sales o WHERE o.rep IN (SELECT i.rep FROM sales i WHERE i.region = o.region GROUP BY ALL)"
-            ).collect()
 
 
 def test_bool_and_bool_or_matches_duckdb():
@@ -507,17 +494,6 @@ def test_distinct_on_matches_duckdb():
         ]:
             with pytest.raises(ValueError, match="non-integer literal"):
                 session.sql(bad_lit).collect()
-        for bad_corr in [
-            "SELECT k, (SELECT DISTINCT ON (i.k) i.v FROM d i WHERE i.k = o.k ORDER BY i.k, i.v DESC) FROM d o",
-            "SELECT k, v FROM d o WHERE v NOT IN (SELECT DISTINCT ON (i.k) i.v FROM d i WHERE i.label = o.label ORDER BY i.k, i.v DESC)",
-            "SELECT k FROM d o WHERE EXISTS (SELECT DISTINCT ON (i.v) 1 FROM d i WHERE i.k = o.k)",
-            "SELECT k FROM d o WHERE v = ANY (SELECT DISTINCT ON (i.k) i.v FROM d i WHERE i.label = o.label ORDER BY i.k, i.v DESC)",
-            "SELECT k FROM d o WHERE (k, v) IN (SELECT DISTINCT ON (i.k) i.k, i.v FROM d i WHERE i.label = o.label ORDER BY i.k, i.v DESC)",
-            "SELECT k FROM d o WHERE (k, v) NOT IN (SELECT DISTINCT ON (i.k) i.k, i.v FROM d i WHERE i.label = o.label ORDER BY i.k, i.v DESC)",
-            "SELECT (SELECT DISTINCT ON (k) o.k AS k FROM (VALUES (1)) i(v)) FROM (VALUES (10)) o(k)",
-        ]:
-            with pytest.raises(NotImplementedError):
-                session.sql(bad_corr).collect()
 
 
 def test_grouping_sets_rollup_cube_matches_duckdb():

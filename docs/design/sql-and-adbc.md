@@ -263,7 +263,7 @@ otherwise it must resolve unambiguously in the outer scope, and it is bound to
 the outer physical column (an outer `struct.field` becomes `struct_field` on it).
 Later steps bind outer references by physical name only.
 
-All subqueries are decorrelated only in top-level `WHERE` / `HAVING` conjunct
+The forms 1 to 9 apply in top-level `WHERE` / `HAVING` conjunct
 positions (scalar subqueries also in `SELECT` expressions and comparison arms);
 subqueries inside `OR`, `NOT`, or `CASE` (other than `NOT EXISTS` / `NOT IN` as
 a top-level conjunct) fail cleanly with `ErrorCode::NotImplemented`.
@@ -328,6 +328,40 @@ a top-level conjunct) fail cleanly with `ErrorCode::NotImplemented`.
    - Group restricted inner by correlation keys computing `cnt = count(*)` and
      `val = any_value(expr)`, assert `cnt <= 1` via `Op::Assert`, then `Left`
      join with outer on correlation keys.
+
+10. **Any other correlation, and `LATERAL`** (`src/sql/unnest.cc`). `JoinsByEquality`
+    decides whether forms 4 to 9 can answer a subquery: it has an equality between
+    an inner and an outer expression, and no `GROUP BY`, `LIMIT`, window, common
+    table expression or deeper read of the outer query, and its aggregates read no
+    outer column. Otherwise:
+    - The *domain* is the distinct combinations of the outer columns that the
+      subquery reads (`FindOuterReads`). A row number stands in for them when one
+      is a list or struct, which cannot be a key.
+    - The domain joins the subquery's `FROM` as one more table. Its columns keep
+      their outer names one level out (`ColumnRef::level`), so an inner column of
+      the same name hides them and a subquery further in still finds them.
+    - `GROUP BY`, `DISTINCT ON`, `PARTITION BY` and both sides of a set operation
+      get the domain's keys. `LIMIT` and `OFFSET` become a filter on `row_number()`
+      for each domain row.
+    - An aggregate without `GROUP BY` is grouped by the domain, then joined to the
+      domain again, so a combination without input still has its row and `COUNT` is
+      0 there. `HAVING` and the `SELECT` list come after that join.
+    - The result joins back on the domain's keys. A nullable key becomes two, its
+      value with a placeholder for NULL and whether it is NULL, because NULL must
+      equal NULL here. The subquery is then of form 4, 6 or 9 with those keys, or
+      a plain left join when it has at most one row.
+
+    The rewrite reads the outer rows twice. Several subqueries in one expression
+    list all take their domains from the rows as they were before the first of them
+    (`Relation::added`), and the outer rows are marked as read whole
+    (`QueryData::read_whole`), so the engine evaluates them once even where a
+    `LIMIT` stops it from sharing other inputs. The work grows by the same amount
+    with each subquery. `explain()` prints a shared input once for each reader, so
+    its text can grow much faster in a chain of them.
+
+    Every step is an ordinary join, grouping, window or sort, so the memory limit,
+    spilling and cancellation of those operators apply. With no equality between
+    the domain and the subquery's tables, their join is a nested loop.
 
 ### 3.4 TPC-H Q01–Q22 verification contract
 

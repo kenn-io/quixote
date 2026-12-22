@@ -282,9 +282,8 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
   non-positive `ntile` counts fail at plan time even on empty input; dynamic
   non-positive counts fail at evaluation time on surviving rows.
 
-Not supported yet: custom window frames, correlated subqueries that use
-`QUALIFY` or `WINDOW`, and subqueries inside a window function or its
-specification under `QUALIFY`.
+Not supported yet: custom window frames, and subqueries inside a window function
+or its specification under `QUALIFY`.
 
 ### Grouping and aggregates
 
@@ -311,12 +310,28 @@ Not supported yet: `first()` (use `any_value()`), `GROUPING(...)` inside `IN (SE
   three-valued logic, matching `(a, b) IN (SELECT ...)`, rather than DuckDB's
   struct comparison on null fields.
 
-Not supported yet: scalar subqueries inside `OR`, `NOT` or `CASE`, a correlated
-`IN` over an aggregate that uses `HAVING` or a non-equality correlation, and an
-aggregate in a correlated subquery that reads a column of the outer query, such
-as `sum(o2.amount * customer.rate)`.
+- A subquery can read the outer query anywhere: in any comparison, in an
+  aggregate such as `sum(o2.amount * customer.rate)`, with `GROUP BY`, `DISTINCT`,
+  window functions or `ORDER BY ... LIMIT`, and from a subquery of its own.
+  Quixote does not run it once for each outer row. It joins on equalities, or it
+  answers each distinct combination of the outer values the subquery reads with
+  one join. Without an equality between the two queries that join tests every
+  pair of rows.
+- For the latest row of each key, write
+  `(SELECT o.amount FROM orders o WHERE o.cust = c.id ORDER BY o.day DESC LIMIT 1)`.
+  Use `LATERAL` for several columns or rows.
+
+Not supported yet: scalar subqueries inside `OR`, `NOT` or `CASE`, and in a
+correlated subquery an aggregate that reads only outer columns, `GROUPING SETS`,
+and an outer column in a common table expression or in the `ON` of a `RIGHT` or
+`FULL JOIN`.
 
 ### Joins and common table expressions
+
+- `FROM t, LATERAL (SELECT ...) l` evaluates the subquery for each row of the
+  tables to its left. `LEFT JOIN LATERAL (...) l ON true` also keeps a row for
+  which it finds nothing. Write `LATERAL`, as PostgreSQL requires. DuckDB also
+  accepts such a subquery without the word.
 
 Not supported yet: `WITH RECURSIVE`, `NATURAL JOIN`, `ASOF JOIN`,
 `POSITIONAL JOIN`, and outer joins without an equality condition.

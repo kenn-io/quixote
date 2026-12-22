@@ -362,7 +362,7 @@ class Parser {
     static const std::unordered_set<std::string_view> stops = {
         "from", "where", "group", "having", "order", "limit", "offset", "fetch",
         "union", "intersect", "except", "join", "inner", "left", "right", "full",
-        "cross", "semi", "anti", "natural", "on", "using", "into", "values", "set",
+        "cross", "semi", "anti", "natural", "lateral", "on", "using", "into", "values", "set",
         "when", "then", "else", "end", "and", "or", "window", "qualify", "as",
         "asc", "desc", "nulls", "over", "filter", "to", "format",
     };
@@ -1144,8 +1144,10 @@ class Parser {
   std::shared_ptr<TableRefAst> ParseTablePrimary() {
     DepthGuard guard(depth_, Peek().pos);
     const Position p = Peek().pos;
+    const bool lateral = AtKw("lateral") && AtSym("(", 1);
+    if (lateral) Advance();
     if (MatchSym("(")) {
-      if (AtKw("select") || AtKw("with") || AtKw("values") ||
+      if (lateral || AtKw("select") || AtKw("with") || AtKw("values") ||
           (AtSym("(") && LookaheadIsQuery())) {
         auto sub = std::make_shared<QueryAst>(ParseQuery());
         ExpectSym(")");
@@ -1153,6 +1155,7 @@ class Parser {
         ref->kind = TableRefKind::Subquery;
         ref->pos = p;
         ref->subquery = std::move(sub);
+        ref->lateral = lateral;
         ref->alias = ParseOptionalTableAlias();
         if (AtSym("(")) ref->column_aliases = ParseColumnAliasList();
         return ref;

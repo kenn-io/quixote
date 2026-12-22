@@ -30,6 +30,9 @@ struct ColumnRef {
   bool untyped_null = false;     // bare NULL select item; set operations give it the other arm's type
   // Parameter indices flowing through an unconstrained untyped-null column during inference.
   std::vector<size_t> untyped_params;
+  // How many queries out the column comes from. A name means the column of the nearest query
+  // that has one, and `*` only those of the query itself.
+  uint32_t level = 0;
 };
 
 // A declared primary key of one table reference, by physical column name: rows
@@ -73,6 +76,11 @@ struct Relation {
   // over such a query. Keep the groups available for a later GROUP BY.
   std::shared_ptr<const GroupedKeys> grouped_keys;
   std::shared_ptr<const GroupFilter> group_filter;
+  // Subqueries in an expression add columns to these rows one after another. While `query` is
+  // still `after`, `before` has the same rows without those columns, so that the next subquery
+  // can read its outer columns there and not from all the joins before it.
+  struct AddedColumns { Query before, after; };
+  std::optional<AddedColumns> added;
 };
 
 // One read of a catalog object: `query` gives every row of it once, with its
@@ -230,8 +238,14 @@ Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
 
 const ColumnRef* ResolveColumn(const std::vector<ColumnRef>& cols, std::string_view qualifier,
                                std::string_view name, Position pos, bool allow_missing = false);
+// True when a reference names something in `cols`: any column with that name (even an
+// ambiguous one) or, for qualifier.name, a struct column named by the qualifier. Such a
+// reference belongs to that scope; an ambiguous one is reported when it is bound there.
+bool ScopeHas(const std::vector<ColumnRef>& cols, const ExprAst& ast);
 
 // AST structural inspection helpers:
+bool IsAggregateCall(const ExprAst& ast);  // not one with OVER
+bool AggregateOfNoRowsIsZero(const ExprAst& call);  // for COUNT, where others are NULL
 bool ContainsAggregate(const ExprAst& ast);
 bool ContainsWindow(const ExprAst& ast);
 bool ContainsSubquery(const ExprAst& ast);
@@ -287,6 +301,52 @@ std::optional<LookupInput> MatchLookupInput(const Relation& inner, const Relatio
 
 // Query planner (implemented in planner.cc):
 Relation PlanQuery(PlannerState& st, const QueryAst& ast, const Relation* aggregate_parent = nullptr);
+Relation PlanFromClause(PlannerState& st, const TableRefAst* from);
+Relation PlanFromWithPredicates(PlannerState& st, const TableRefAst& from, std::vector<ExprAst> preds);
+void ApplyConjuncts(PlannerState& st, Relation& rel, std::vector<ExprAst> preds);
+std::vector<ExprAst> Conjuncts(const ExprAst& pred);
+
+// The common table expressions of a query, in scope until this object goes.
+class CteScope {
+ public:
+  CteScope(PlannerState& st, const std::vector<CteAst>& ctes);
+  ~CteScope();
+  CteScope(const CteScope&) = delete;
+  CteScope& operator=(const CteScope&) = delete;
+
+ private:
+  PlannerState& st_;
+  bool pushed_ = false;
+};
+
+// Correlated subqueries that equality joins cannot answer (implemented in unnest.cc).
+//
+// The columns of an outer query that a subquery reads. `nested` is set when it reads one outside
+// its own WHERE, SELECT, HAVING and ORDER BY: in FROM, in a subquery of its own or in one side of
+// a set operation. `scope` names the columns of its own FROM, without their types.
+struct OuterReads {
+  std::vector<size_t> columns;  // indices, in ascending order
+  bool nested = false;
+  std::vector<ColumnRef> scope;
+};
+OuterReads FindOuterReads(PlannerState& st, const QueryAst& sub, const std::vector<ColumnRef>& outer);
+
+// A subquery's rows for each distinct combination of the outer columns it reads. `query` selects
+// them by equality with columns added to the outer relation, a form that every kind of subquery
+// supports.
+struct Unnested {
+  QueryAst query;
+  bool single_row = false;  // at most one row for each outer row
+  std::shared_ptr<const Relation> rows;
+  std::vector<std::string> outer_keys, inner_keys;
+};
+// Notes that what is added to `rel` from here on is only columns, until its rows change.
+void KeepOuterRows(Relation& rel);
+Unnested UnnestSubquery(PlannerState& st, Relation& outer, const QueryAst& sub, const OuterReads& reads);
+// Joins the value of a subquery with at most one row to each outer row.
+ExprAst JoinSingleRow(PlannerState& st, Relation& outer, const Unnested& sub, Position pos);
+// Plans `left JOIN LATERAL (subquery)`, applying `preds` below the join where they only read `left`.
+Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, std::vector<ExprAst> preds);
 
 // Helper to coerce BoundVal to target type (handling untyped NULL and string/date literals).
 BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast = false);
