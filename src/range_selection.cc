@@ -187,6 +187,10 @@ bool IsNonThrowingScanExpr(const BoundExpr& e) {
     case Op::And: case Op::Or: case Op::Not: case Op::IsNull: case Op::IsNotNull:
     case Op::StartsWith: case Op::EndsWith: case Op::Contains: case Op::Like: case Op::IsIn:
       return IsNonThrowingScanExpr(*e.left) && (!e.right || IsNonThrowingScanExpr(*e.right));
+    // ShiftLeft, Gcd and Lcm are absent: a result can leave the type.
+    case Op::BitwiseAnd: case Op::BitwiseOr: case Op::BitwiseXor: case Op::BitwiseNot: case Op::ShiftRight:
+    case Op::MathFunction: case Op::Atan2: case Op::IsNan: case Op::IsInfinite: case Op::IsFinite:
+      return IsNonThrowingScanExpr(*e.left) && (!e.right || IsNonThrowingScanExpr(*e.right));
     case Op::Between:
       return IsNonThrowingScanExpr(*e.left) && IsNonThrowingScanExpr(*e.right) && IsNonThrowingScanExpr(*e.otherwise);
     // ConcatWs is absent, like Concat: a row whose result passes the offset width fails.

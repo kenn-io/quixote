@@ -425,6 +425,7 @@ bool IsAbsentGroupGuaranteedNull(const ExprAst& expr) {
         return expr.args.size() == 2 &&
                (IsAbsentGroupGuaranteedNull(expr.args[0]) || IsAbsentGroupGuaranteedNull(expr.args[1]));
       }
+      if (IsMathName(fn)) return std::ranges::any_of(expr.args, IsAbsentGroupGuaranteedNull);
       if (fn == "log") {
         if (expr.args.size() == 1) return IsAbsentGroupGuaranteedNull(expr.args[0]);
         if (expr.args.size() == 2) {
@@ -437,7 +438,8 @@ bool IsAbsentGroupGuaranteedNull(const ExprAst& expr) {
       return !expr.args.empty() && IsAbsentGroupGuaranteedNull(expr.args[0]);
     case ExprKind::Binary:
       if (expr.text == "+" || expr.text == "-" || expr.text == "*" || expr.text == "/" ||
-          expr.text == "//" || expr.text == "%") {
+          expr.text == "//" || expr.text == "%" || expr.text == "^" || expr.text == "&" || expr.text == "|" ||
+          expr.text == "<<" || expr.text == ">>") {
         return expr.args.size() == 2 &&
                (IsAbsentGroupGuaranteedNull(expr.args[0]) || IsAbsentGroupGuaranteedNull(expr.args[1]));
       }
@@ -2152,11 +2154,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }
       if (op == "&" || op == "|" || op == "<<" || op == ">>")
         return BindBitOperator(st, op, std::move(l), std::move(r), ast.pos);
-      if (op == "^") {
-        if (l.is_untyped_null) l = CoerceTo(st, std::move(l), Type::Float64, ast.pos);
-        if (r.is_untyped_null) r = CoerceTo(st, std::move(r), Type::Float64, ast.pos);
-        return {l.expr.Power(r.expr), Type::Float64, false, nullptr};
-      }
+      if (op == "^") return BindPower(st, "operator ^", std::move(l), std::move(r), ast.pos);
       // Arithmetic on decimals: avoid pre-widening both to identical scale if multiplication would overflow scale,
       // and keep exact decimal precision/scale rules from Quixote's Bind().
       if (op == "+" || op == "-" || op == "*" || op == "/" || op == "//" || op == "%") {
@@ -2827,9 +2825,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
         auto base = BindExpr(st, ast.args[0], cols, group_env, windows);
         auto exp = BindExpr(st, ast.args[1], cols, group_env, windows);
-        if (base.is_untyped_null) base = CoerceTo(st, std::move(base), Type::Float64, ast.pos);
-        if (exp.is_untyped_null) exp = CoerceTo(st, std::move(exp), Type::Float64, ast.pos);
-        return {base.expr.Power(exp.expr), Type::Float64, false, nullptr};
+        return BindPower(st, fn, std::move(base), std::move(exp), ast.pos);
       }
       if (fn == "mod") {
         if (ast.args.size() != 2) Fail(ast.pos, "MOD requires 2 arguments");

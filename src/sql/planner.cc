@@ -1446,6 +1446,10 @@ bool CanProjectGroupKey(const detail::BoundExpr& e, const std::map<size_t, size_
     case Op::Add:
     case Op::Subtract:
     case Op::Multiply:
+    case Op::BitwiseAnd:
+    case Op::BitwiseOr:
+    case Op::BitwiseXor:
+    case Op::ShiftRight:
       return e.type.integer_bits() && CanProjectGroupKey(*e.left, columns) && CanProjectGroupKey(*e.right, columns);
     default:
       return false;

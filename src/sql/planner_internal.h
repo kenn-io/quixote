@@ -314,6 +314,10 @@ std::optional<BoundVal> BindMathFunction(PlannerState& st, const std::string& fn
                                          std::vector<WindowBinding>* windows);
 // One of &, |, <<, >> and xor on two integers.
 BoundVal BindBitOperator(PlannerState& st, std::string_view op, BoundVal l, BoundVal r, Position pos);
+// `what` names the function or operator in an error.
+BoundVal BindPower(PlannerState& st, const std::string& what, BoundVal base, BoundVal exponent, Position pos);
+// Whether BindMathFunction binds this name. All of these functions give NULL for a NULL argument.
+bool IsMathName(std::string_view fn);
 bool IsSqlIntegerLiteral(const ExprAst* ast);
 BoundVal DefaultUntypedNull(PlannerState& st, BoundVal val, Type fallback);
 bool IsPureUntypedNullExpr(const Expr& expr);

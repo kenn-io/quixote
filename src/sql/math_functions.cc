@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SQL functions and operators on numbers and bits that are not plain arithmetic.
+#include <algorithm>
 #include <array>
 
 #include "expression.h"
@@ -26,7 +27,26 @@ bool IsNumber(const Type& type) {
   return type.integer_bits() || type.is_floating() || type.id() == TypeId::Decimal128;
 }
 
+// A number of any type, or NULL or a string literal as a DOUBLE.
+Expr Number(PlannerState& st, BoundVal v, const std::string& what, Position pos) {
+  if (v.is_untyped_null || (v.literal_ast && v.literal_ast->kind == ExprKind::String))
+    return CoerceTo(st, std::move(v), Type::Float64, pos).expr;
+  if (!IsNumber(v.type)) Fail(pos, what + " requires a number", ErrorCode::Type);
+  return std::move(v.expr);
+}
+
 }  // namespace
+
+bool IsMathName(std::string_view fn) {
+  const auto named = [&](const MathName& m) { return m.name == fn; };
+  return std::ranges::any_of(kDoubleFunctions, named) || std::ranges::any_of(kTests, named) || fn == "atan2" ||
+         fn == "gcd" || fn == "greatest_common_divisor" || fn == "lcm" || fn == "least_common_multiple" || fn == "xor";
+}
+
+BoundVal BindPower(PlannerState& st, const std::string& what, BoundVal base, BoundVal exponent, Position pos) {
+  auto x = Number(st, std::move(base), what, pos), y = Number(st, std::move(exponent), what, pos);
+  return Value(x.Power(std::move(y)), Type::Float64);
+}
 
 BoundVal BindBitOperator(PlannerState& st, std::string_view op, BoundVal l, BoundVal r, Position pos) {
   const std::string name = op == "xor" ? "xor" : "operator " + std::string(op);
@@ -56,11 +76,7 @@ std::optional<BoundVal> BindMathFunction(PlannerState& st, const std::string& fn
       Fail(ast.pos, fn + " requires " + std::to_string(count) + (count == 1 ? " argument" : " arguments"));
   };
   const auto number = [&](size_t i) {
-    auto v = BindExpr(st, ast.args[i], cols, group_env, windows, Type::Float64);
-    if (v.is_untyped_null || (v.literal_ast && v.literal_ast->kind == ExprKind::String))
-      return CoerceTo(st, std::move(v), Type::Float64, ast.args[i].pos).expr;
-    if (!IsNumber(v.type)) Fail(ast.args[i].pos, fn + " requires a number", ErrorCode::Type);
-    return std::move(v.expr);
+    return Number(st, BindExpr(st, ast.args[i], cols, group_env, windows, Type::Float64), fn, ast.args[i].pos);
   };
   for (const auto& [name, function] : kDoubleFunctions) {
     if (fn != name) continue;
@@ -77,11 +93,15 @@ std::optional<BoundVal> BindMathFunction(PlannerState& st, const std::string& fn
     auto y = number(0);
     return Value(y.Atan2(number(1)), Type::Float64);
   }
-  if (fn == "gcd" || fn == "greatest_common_divisor" || fn == "lcm" || fn == "least_common_multiple" || fn == "xor") {
+  if (fn == "xor") {
+    arguments(2);
+    auto l = BindExpr(st, ast.args[0], cols, group_env, windows);
+    return BindBitOperator(st, fn, std::move(l), BindExpr(st, ast.args[1], cols, group_env, windows), ast.pos);
+  }
+  if (fn == "gcd" || fn == "greatest_common_divisor" || fn == "lcm" || fn == "least_common_multiple") {
     arguments(2);
     auto l = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Int64);
     auto r = BindExpr(st, ast.args[1], cols, group_env, windows, Type::Int64);
-    if (fn == "xor") return BindBitOperator(st, "xor", std::move(l), std::move(r), ast.pos);
     if (l.is_untyped_null) l = CoerceTo(st, std::move(l), Type::Int64, ast.pos);
     if (r.is_untyped_null) r = CoerceTo(st, std::move(r), Type::Int64, ast.pos);
     if (!l.type.integer_bits() || !r.type.integer_bits()) Fail(ast.pos, fn + " requires integers", ErrorCode::Type);

@@ -1,5 +1,6 @@
 """SQL math functions, bit operators and their precedence, checked against DuckDB."""
 import math
+import os
 
 import duckdb
 import pyarrow as pa
@@ -27,7 +28,7 @@ def engines():
 
 
 def same(got, want):
-    if got is None or want is None or isinstance(got, bool):
+    if got is None or want is None or isinstance(got, bool) or isinstance(want, bool):
         return got is want
     if isinstance(got, float) or isinstance(want, float):
         return math.isnan(want) if math.isnan(got) else math.isclose(got, want, rel_tol=1e-14, abs_tol=1e-300)
@@ -47,8 +48,6 @@ def check(engines, expression):
 ])
 def test_function_of_one_number(engines, function):
     for argument in ("x", "f", "i", "NULL", "CAST(j AS DECIMAL(10,2)) / 100", "0.5"):
-        if function == "cot" and argument == "i":
-            argument = "j + 1"  # -0.0 and 0.0 give infinities of either sign
         check(engines, f"{function}({argument})")
 
 
@@ -58,7 +57,7 @@ def test_function_of_one_number(engines, function):
     "greatest_common_divisor(i, 6)", "least_common_multiple(j, 6)",
     "i & j", "i | j", "xor(i, j)", "~i", "~s", "~u", "s & s", "s | d", "u & 255", "255 & u", "u | 1", "xor(u, 1)", "u >> 63",
     "j << 2", "j << s % 5 + 3", "i >> j", "i >> 1", "s >> 1", "u >> j::UBIGINT", "i & NULL", "NULL | j", "0 << 64", "8 >> 64",
-    "8 >> -1", "-8 >> 1", "j ^ 2", "x ** 2", "f ^ 0.5", "2 ^ -1", "0 ^ 0", "10 ^ 400", "NULL ^ 2",
+    "8 >> -1", "-8 >> 1", "xor(NULL, u)", "xor(s, NULL)", "'2' ^ 3", "2 ** '0.5'", "power('2', '3')", "j ^ 2", "x ** 2", "f ^ 0.5", "2 ^ -1", "0 ^ 0", "10 ^ 400", "NULL ^ 2",
 ])
 def test_operators_and_functions_of_two_numbers(engines, expression):
     check(engines, expression)
@@ -72,7 +71,7 @@ def test_operators_and_functions_of_two_numbers(engines, expression):
     "1 | 2 = 3", "5 & 3 = 1", "1 & 1 < 2", "4 >> 1 > 1", "NOT 5 & 1 = 1", "1 | 2 IN (3)", "3 BETWEEN 1 | 1 AND 1 | 4",
     "1 | NULL IS NULL",
     # A power binds tighter than *, and looser than a sign or a cast.
-    "2 ^ 3 ^ 2", "-3 ^ 2", "2 * 3 ^ 2", "2 ^ 2 * 3", "10 - 2 ** 3", "7 % 4 ^ 2", "2 ^ 2 ::INTEGER",
+    "2 ^ 3 ^ 2", "-3 ^ 2", "2 * 3 ^ 2", "2 ^ 2 * 3", "10 - 2 ** 3", "7 % 4 ^ 2", "2 ^ -1 ::INTEGER", "2 ^ 0.5::INTEGER",
     # ~ takes the sum after it.
     "~1 + 1", "~5 & 3", "- ~1", "~ -1", "~ ~1", "2 * ~1 + 1", "~2 * 3 | 1",
     # IS DISTINCT FROM takes the comparison after it.
@@ -84,7 +83,7 @@ def test_precedence(engines, expression):
 
 
 @pytest.mark.parametrize("expression", [
-    "1 << 64", "1 << -1", "-1 << 1", "s << 7::TINYINT", "3 << 63", "CAST(255 AS UTINYINT) << CAST(1 AS UTINYINT)",
+    "1 << 63", "1::TINYINT << 7::TINYINT", "1 << 64", "1 << -1", "-1 << 1", "s << 7::TINYINT", "3 << 63", "CAST(255 AS UTINYINT) << CAST(1 AS UTINYINT)",
     "lcm(9223372036854775807, 2)", "gcd(CAST(-9223372036854775808 AS BIGINT), 0)",
 ])
 def test_out_of_range(engines, expression):
@@ -105,11 +104,42 @@ def test_shifts_reach_the_last_bit(engines):
 
 @pytest.mark.parametrize("sql", [
     "SELECT 5.0 & 3", "SELECT 'a' & 'b'", "SELECT TRUE & FALSE", "SELECT ~1.5", "SELECT xor(1.5, 2)", "SELECT gcd(1.5, 2)",
-    "SELECT sin('x'::BLOB)", "SELECT sin(DATE '2024-01-01')", "SELECT u & i FROM t",
+    "SELECT DATE '2024-01-01' ^ 2", "SELECT TRUE ** 2", "SELECT sin('x'::BLOB)", "SELECT sin(DATE '2024-01-01')", "SELECT u & i FROM t",
 ])
 def test_other_types_are_refused(engines, sql):
     with pytest.raises(TypeError):
         engines[0].sql(sql)
+
+
+def test_results_keep_the_narrow_type(engines):
+    for expression, kind in (("s & 1::TINYINT", pa.int8()), ("xor(s, NULL)", pa.int8()), ("xor(NULL, u)", pa.uint64()),
+                             ("d | 1::SMALLINT", pa.int32()), ("~s", pa.int8()), ("j ^ 2", pa.float64())):
+        table = pa.table(engines[0].sql(f"SELECT {expression} AS r FROM t").collect())
+        assert table.schema.field("r").type == kind, expression
+
+
+def test_plans_treat_them_like_other_expressions(engines):
+    session, _ = engines
+    # A key that another one determines is computed after the grouping.
+    assert "group [" in (plan := session.sql("SELECT j, j & 1, count(*) FROM t GROUP BY j, j & 1").explain())
+    assert plan.count("__gk") == 0, plan
+    # NULL for an outer row without matches never equals anything, so an inner join is enough.
+    for item in ("max(v.i) & 7", "max(v.i) ^ 2", "sin(max(v.i))", "gcd(max(v.i), 6)"):
+        plan = session.sql(f"SELECT j FROM t WHERE i = (SELECT {item} FROM t v WHERE v.j = t.j)").explain()
+        assert "inner join" in plan and "left join" not in plan, plan
+
+
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires the optional Parquet component")
+def test_a_scan_splits_a_condition_that_contains_them(tmp_path):
+    pq = pytest.importorskip("pyarrow.parquet")
+    path = tmp_path / "flags.parquet"
+    pq.write_table(pa.table({"k": range(2000), "flags": [i % 8 for i in range(2000)]}), path, row_group_size=1000)
+    k, flags = qe.col("k"), qe.col("flags")
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        for test in (flags.bitwise_and(1) == 1, flags.is_finite(), flags.sin() > -2.0, flags.shift_right(1) == 0):
+            result = session.scan_parquet(str(path)).filter((k == 1001) & test).select(k).collect(profile=True)
+            assert pa.table(result)["k"].to_pylist() == [1001]
+            assert sum(op["row_groups_pruned"] for op in result.profile.operators) == 1
 
 
 def test_wrong_number_of_arguments(engines):
@@ -128,3 +158,5 @@ def test_operators_filter_group_and_take_parameters(engines):
     with quixote.adbc.connect() as conn, conn.cursor() as cur:
         cur.execute("SELECT ? & 6, 1 << ?, ? ^ 2, sin(?), ~?", (5, 3, 3.0, 0.0, 0))
         assert cur.fetchall() == [(4, 8, 9.0, 0.0, -1)]
+        cur.execute("CREATE TABLE b (u UBIGINT, s TINYINT)")
+        assert cur.adbc_prepare("SELECT xor(?, u), xor(s, ?) FROM b").types == [pa.uint64(), pa.int8()]
