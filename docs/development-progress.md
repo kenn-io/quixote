@@ -2,7 +2,7 @@
 type: Reference
 title: "Development status"
 description: "Record development status and qualification progress for the query engine."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T11:40:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T15:04:00Z" }
 ---
 
 # Development status
@@ -969,8 +969,10 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   Design: [docs/design/sql-and-adbc.md](design/sql-and-adbc.md).
 - `Session::FromSource(schema, open)` registers a table that a C++ host opens
   again for each execution and that receives the needed columns. An execution
-  opens it at most once. Not included: filter hints to the source, row counts for
-  the planner, parallel or asynchronous sources, and Python. Its rows are
+  opens it at most once. The source also receives inclusive ranges for integer and
+  date columns that the filter compares with constants, and may skip rows outside
+  them. Not included: other filter hints, row counts for the planner, parallel or
+  asynchronous sources, and Python. Its rows are
   borrowed like other Arrow input, so a sort or join build can hold more than the
   query's memory limit.
 - A batch that failed its checks on entry to a query stayed visible to the other
@@ -1515,6 +1517,24 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   of two fixed-size moves for entries of up to 16 bytes, tried in place of
   `memcpy`, was slower than both in three rounds on another host that was
   not quiet at the time, and is not used.
+- **`OCTET_LENGTH` reads Parquet lengths without copying the text.**
+  ClickBench Q27 averages `OCTET_LENGTH(URL)` by site. The scan copied every
+  URL out of its page, and the expression then read back where each copy began
+  and ended. A PLAIN or delta-length page already stores each length and a
+  dictionary needs one length per entry, so the scan now returns an integer
+  column. The Vortex scan already did this, and both share the planner rewrite.
+  It applies when nothing else in the query reads the string. Filters on the
+  column still see the text.
+
+  Q27 took 6,861–6,883 ms on one thread against 7,871–8,042 ms, and 297–304 ms
+  on 32 threads against 349–361 ms (`191ebb1`, three alternating rounds on a
+  quiet dual 64-core EPYC 7763 host, `-O2`, ranges of round medians). An average
+  over `Title` with no filter or group used 25% fewer instructions. All 43
+  ClickBench and 22 TPC-H SF 10 answers verified in each round.
+
+  Q28 does not gain, because its `REGEXP_REPLACE` and `MIN` read the same
+  string. DELTA_BYTE_ARRAY pages still rebuild their text. Apple Silicon timings
+  are unmeasured.
 - **A decimal literal is rescaled once, when a comparison is bound:**
   `l_quantity <= 11` compares a `DECIMAL(15,2)` column with a `DECIMAL(2,0)`
   literal. The range path for a filter's leading conditions rescales such a
@@ -2356,6 +2376,37 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
 `PARQUET_VERSION V2`. Columns that do not fit a dictionary then use
 DELTA_BINARY_PACKED or DELTA_LENGTH_BYTE_ARRAY instead of PLAIN, and every
 column chunk is one page.
+
+### Integers in DELTA_BINARY_PACKED
+
+Reading one value at a time took half to two thirds of the CPU of scanning such
+a column. The decoder now unpacks eight values at a time, with AVX2 where the
+CPU has it, and adds the deltas in a second pass. A selective read decodes
+blocks of 1,024 values, because every delta before a value must be added anyway.
+
+`69e9213d` against the same commit with only this change (`f7335ffe`), on the
+same host and in the same way as the strings below. The change to the strings is
+in neither build:
+
+| | Files | Before | After |
+| --- | --- | ---: | ---: |
+| 32 threads: TPC-H SF 10, 22 queries | V2 | 1.82 s (1.80 to 1.84) | 1.25 s (1.25 to 1.25) |
+| 32 threads: TPC-H SF 10, 22 queries | current | 1.77 s (1.76 to 1.77) | 1.76 s (1.76 to 1.77) |
+| 32 threads: ClickBench, 43 queries | V2 | 18.51 s (18.38 to 18.67) | 18.07 s (18.03 to 18.08) |
+| 32 threads: ClickBench, 43 queries | current | 11.33 s (11.32 to 11.43) | 11.34 s (11.30 to 11.38) |
+| One thread: seven TPC-H queries | V2 | 14.17 s (14.14 to 14.22) | 6.58 s (6.56 to 6.59) |
+| One thread: seven TPC-H queries | current | 13.55 s (13.53 to 13.57) | 13.59 s (13.57 to 13.71) |
+| One thread: six ClickBench queries | V2 | 9.32 s (9.29 to 9.35) | 8.56 s (8.55 to 8.67) |
+| One thread: six ClickBench queries | current | 8.34 s (8.33 to 8.34) | 8.38 s (8.32 to 8.39) |
+
+The one-thread TPC-H queries are Q1, Q3, Q6, Q9, Q13, Q14 and Q18. The
+ClickBench ones are Q2, Q7, Q12, Q30, Q36 and Q38, counted from zero. Those
+rounds ran each query once. CPU time for all of TPC-H on the V2 files at 32
+threads fell from 45.4 to 23.0 s. ClickBench gains little because its V2 cost is
+in long strings.
+
+ARM64 unpacks with NEON and keeps a scalar running sum. Its speed is not
+measured on Apple Silicon.
 
 ### Strings in DELTA_LENGTH_BYTE_ARRAY
 

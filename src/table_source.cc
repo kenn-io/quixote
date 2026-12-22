@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "table_source.h"
 #include "pipeline.h"
+#include "scan_predicate.h"
 #include "quixote/error.h"
 #include <algorithm>
+#include <map>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -104,11 +106,59 @@ class OpenedSource final : public BatchSource {
 };
 }  // namespace
 
-std::shared_ptr<BatchSource> OpenOnFirstRead(const Schema& schema, std::vector<std::size_t> columns,
+std::vector<ScanRequest::Range> FilterHints(const Schema& schema, const BoundPlan& plan) {
+  struct Limits { int64_t low, high; };
+  const auto limits_of = [](Type type) {
+    const auto bits = type.is_date() ? ValueBitWidth(type) : type.integer_bits();
+    if (type.is_unsigned_integer()) return Limits{0, (int64_t{1} << bits) - 1};
+    const int64_t high = INT64_MAX >> (64 - bits);
+    return Limits{-high - 1, high};
+  };
+  std::map<std::size_t, Limits> limits;
+  // BindIntegerRange takes the width from the type of an integer or date column
+  // and only computes an address in its data, so columns without data will do.
+  const std::vector<Column> no_data(schema.fields.size());
+  auto add = [&](auto&& self, const BoundExpr& expr) -> void {
+    if (expr.op == Op::And) {
+      self(self, *expr.left);
+      self(self, *expr.right);
+      return;
+    }
+    if (expr.op == Op::NotEqual) return;  // Two ranges.
+    // A zero width says that no value of the type passes. Any range holds then.
+    const auto bound = BindIntegerRange(expr, no_data, 0);
+    if (!bound || !bound->width) return;
+    std::size_t column = 0;
+    VisitColumnRefs(expr, [&](std::size_t c) { column = c; });
+    const auto& type = schema.fields[column].type;
+    // Values of UInt64 need not fit the ends of a range.
+    if ((!type.integer_bits() && !type.is_date()) || type == Type::UInt64) return;
+    auto& limit = limits.try_emplace(column, limits_of(type)).first->second;
+    limit.low = std::max(limit.low, static_cast<int64_t>(bound->lower));
+    limit.high = std::min(limit.high, static_cast<int64_t>(bound->lower + bound->extent));
+  };
+  // A row reaches a filter once it has passed those before it.
+  for (const auto& predicate : plan.predicates) {
+    if (!IsNonThrowingScanExpr(*predicate)) break;
+    add(add, *predicate);
+  }
+  std::vector<ScanRequest::Range> ranges;
+  for (const auto& [column, limit] : limits) {
+    if (limit.low > limit.high) continue;
+    const auto type = limits_of(schema.fields[column].type);
+    ScanRequest::Range range{column, {}, {}};
+    if (limit.low > type.low) range.min = limit.low;
+    if (limit.high < type.high) range.max = limit.high;
+    if (range.min || range.max) ranges.push_back(range);
+  }
+  return ranges;
+}
+
+std::shared_ptr<BatchSource> OpenOnFirstRead(const Schema& schema, ScanRequest request,
                                              std::shared_ptr<const OpenSource> open) {
   Schema narrowed{{}, schema.metadata};
-  narrowed.fields.reserve(columns.size());
-  for (const auto column : columns) narrowed.fields.push_back(schema.fields[column]);
-  return std::make_shared<OpenedSource>(std::move(narrowed), ScanRequest{std::move(columns)}, std::move(open));
+  narrowed.fields.reserve(request.columns.size());
+  for (const auto column : request.columns) narrowed.fields.push_back(schema.fields[column]);
+  return std::make_shared<OpenedSource>(std::move(narrowed), std::move(request), std::move(open));
 }
 }  // namespace quixote::detail
