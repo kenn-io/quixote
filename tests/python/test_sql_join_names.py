@@ -101,14 +101,23 @@ def test_on_can_name_a_table_before_it(session, db, tables):
     "SELECT 1 FROM u WHERE u.z < v", "SELECT 1 FROM u WHERE u.k = t.w", "SELECT z AS v FROM u GROUP BY z HAVING max(v) > 1",
 ])
 def test_subquery_in_on_cannot_name_a_table_before_it(session, subquery):
-    with pytest.raises(NotImplementedError, match="in ON from a table before its join; move the condition to WHERE|both an alias"):
+    with pytest.raises(NotImplementedError, match="in ON from a table before its join; move the condition|both an alias"):
         session.sql(f"SELECT a.k FROM t, a JOIN b ON a.k = b.k AND EXISTS ({subquery}) WHERE t.k = a.k")
 
 
-def test_that_condition_works_in_where(session, db):
-    sql = "SELECT a.k FROM t, a JOIN b ON a.k = b.k WHERE t.k = a.k AND EXISTS (SELECT 1 FROM u WHERE u.k = t.w) ORDER BY 1"
-    rows = db.sql(sql).fetchall()
-    assert rows and pa.table(session.sql(sql).collect())["k"].to_pylist() == [r[0] for r in rows]
+# The two ways out that the error names. The second statement loses rows of u if WHERE has the condition.
+@pytest.mark.parametrize("before, after", [
+    ("t, a JOIN b ON a.k = b.k AND {on} WHERE t.k = a.k", "t, a JOIN b ON a.k = b.k WHERE t.k = a.k AND {on}"),
+    ("u LEFT JOIN (t JOIN (a JOIN b ON a.k = b.k AND {on}) ON t.k = a.k) ON u.k = b.k",
+     "u LEFT JOIN (t JOIN (a JOIN b ON a.k = b.k) ON t.k = a.k AND {on}) ON u.k = b.k"),
+])
+def test_where_that_condition_can_go(session, db, before, after):
+    on = "EXISTS (SELECT 1 FROM u x WHERE x.k + 1 = t.w)"
+    rows = sorted(db.sql(f"SELECT a.k, b.w FROM {before.format(on=on)}").fetchall(), key=str)
+    with pytest.raises(NotImplementedError, match="move the condition to the ON of the join with that table, or to WHERE after a comma"):
+        session.sql(f"SELECT a.k, b.w FROM {before.format(on=on)}")
+    ours = pa.table(session.sql(f"SELECT a.k, b.w FROM {after.format(on=on)}").collect()).to_pylist()
+    assert rows and sorted((tuple(r.values()) for r in ours), key=str) == rows
 
 
 # The table before the comma could be meant by another reading of the same name.
