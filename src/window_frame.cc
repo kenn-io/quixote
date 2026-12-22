@@ -264,7 +264,7 @@ class FrameBounds {
   }
   const BoundFrame* source() const { return source_.get(); }
 
-  const FrameRows& Compute(const SortedInput& input, size_t first, size_t count) {
+  const FrameRows& Compute(const SortedInput& input, size_t first, size_t count, const Interrupt& interrupt) {
     if (rows_.first == first) return rows_;
     rows_.first = first;
     rows_.partitions.clear();
@@ -293,7 +293,8 @@ class FrameBounds {
         const auto last = std::min(stop, group.end);
         RowRange shared;
         if (frame_.unit != WindowFrame::Unit::Rows)
-          shared = {Start(input, keys, all, groups, group, peer), End(input, keys, all, groups, group, peer)};
+          shared = {Start(input, keys, all, groups, group, peer, interrupt),
+                    End(input, keys, all, groups, group, peer, interrupt)};
         for (; row < last; ++row) Store(row - first, row, shared, all, group);
       }
     }
@@ -334,28 +335,28 @@ class FrameBounds {
   }
 
   size_t Start(const SortedInput& input, std::optional<ColumnCursor>& keys, RowRange all, RowRange groups,
-               RowRange group, size_t peer) {
+               RowRange group, size_t peer, const Interrupt& interrupt) {
     const auto& edge = frame_.start;
     if (edge.kind == FrameEdge::Unbounded) return all.begin;
     if (edge.kind == FrameEdge::CurrentRow) return group.begin;
     if (frame_.unit == WindowFrame::Unit::Groups) return input.peers[Shift(peer, edge.distance, groups)];
     return input.peer_base + peer - valued_.begin < valued_.end - valued_.begin
-        ? Reach(input, *keys, group.begin, edge, false, start_) : group.begin;
+        ? Reach(input, *keys, group.begin, edge, false, start_, interrupt) : group.begin;
   }
   size_t End(const SortedInput& input, std::optional<ColumnCursor>& keys, RowRange all, RowRange groups,
-             RowRange group, size_t peer) {
+             RowRange group, size_t peer, const Interrupt& interrupt) {
     const auto& edge = frame_.end;
     if (edge.kind == FrameEdge::Unbounded) return all.end;
     if (edge.kind == FrameEdge::CurrentRow) return group.end;
     if (frame_.unit == WindowFrame::Unit::Groups) return input.peers[ShiftPast(peer, edge.distance, groups)];
     return input.peer_base + peer - valued_.begin < valued_.end - valued_.begin
-        ? Reach(input, *keys, group.begin, edge, true, end_) : group.end;
+        ? Reach(input, *keys, group.begin, edge, true, end_, interrupt) : group.end;
   }
 
   // The first row whose key lies at the edge's distance from the key of `row`, or, for the
   // end of a frame, beyond it. `group` remembers the answer for the row before.
   size_t Reach(const SortedInput& input, ColumnCursor& keys, size_t row, const FrameEdge& edge, bool past,
-               size_t& group) const {
+               size_t& group, const Interrupt& interrupt) const {
     const int direction = key_->descending ? -1 : 1;
     const auto walk = [&](auto compare) {
       const auto before = [&](size_t candidate) {
@@ -363,7 +364,8 @@ class FrameBounds {
         return order < 0 || (past && order == 0);
       };
       while (group > valued_.begin && !before(group - 1)) --group;
-      while (group < valued_.end && before(group)) ++group;
+      for (size_t passed = 1; group < valued_.end && before(group); ++group, ++passed)
+        if (passed % kInterruptRows == 0) interrupt.Check();
       return input.peers[group - input.peer_base];
     };
     if (type_.is_floating()) {
@@ -1122,8 +1124,9 @@ class FramedFunctions {
   Column Evaluate(size_t function, Type output, const SortedInput& input, size_t first, size_t count,
                   const QueryState& query) {
     auto& slot = slots_[function];
-    const auto& frames = bounds_[slot.bounds]->Compute(input, first, count);
-    return slot.function->Evaluate({input, frames, first, count, output, {query}});
+    const Interrupt interrupt{query};
+    const auto& frames = bounds_[slot.bounds]->Compute(input, first, count, interrupt);
+    return slot.function->Evaluate({input, frames, first, count, output, interrupt});
   }
 
  private:

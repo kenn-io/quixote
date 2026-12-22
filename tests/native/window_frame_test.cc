@@ -7,6 +7,7 @@
 #include "sort.h"
 #include "window_frame.h"
 #include <algorithm>
+#include <numeric>
 #include <set>
 #include <utility>
 
@@ -182,22 +183,20 @@ void CancelledFrameStops() {
     for (int64_t i = 0; i < 4500; ++i) values.push_back(b * 4500 + i);
     batches.push_back(FixtureBatch(schema, {values}));
   }
-  const std::vector<size_t> starts{0, 4500}, peers{0, 9000}, partitions{0, 1};
+  const std::vector<size_t> starts{0, 4500};
   auto runtime = MakeTestRuntime({1, 1, 32 << 20});
   Session session(runtime, 16 << 20);
-  const auto v = Col("v");
-  for (const auto& function : {v.Count().Alias("o"), v.Sum().Alias("o"), v.Min().Alias("o"), v.CountDistinct().Alias("o"),
-                               v.FirstValue(true).Alias("o")}) {
-    const auto plan = BindWindow(BindInput(schema), {}, {}, {function}, {WindowFrame::Unit::Rows, -10000, 10000}).upstream;
+  const auto check = [&](const BoundPlan& plan, const std::vector<size_t>& peers) {
+    const std::vector<size_t> partitions{0, peers.size() - 1};
     for (const bool cancel : {false, true}) {
       std::optional<ErrorCode> error;
       std::optional<size_t> bytes;
       auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t) {
         auto resource = std::make_shared<BudgetResource>(state.budget());
-        WindowFrames frames(resource, state.budget(), schema, *plan->window, 12);
+        WindowFrames frames(resource, state.budget(), schema, *plan.window, 12);
         if (cancel) session.Cancel();
         try {
-          bytes = frames.Evaluate(0, plan->schema.fields.back().type, {batches, starts, peers, partitions, 0}, 0, 1, state)
+          bytes = frames.Evaluate(0, plan.schema.fields.back().type, {batches, starts, peers, partitions, 0}, 0, 1, state)
                       .values.size();
         } catch (const EngineError& e) {
           error = e.code();
@@ -208,7 +207,16 @@ void CancelledFrameStops() {
       CHECK(error == (cancel ? std::optional(ErrorCode::Cancelled) : std::nullopt));
       CHECK(bytes.has_value() == !error.has_value());
     }
-  }
+  };
+  const auto v = Col("v");
+  for (const auto& function : {v.Count().Alias("o"), v.Sum().Alias("o"), v.Min().Alias("o"), v.CountDistinct().Alias("o"),
+                               v.FirstValue(true).Alias("o")})
+    check(*BindWindow(BindInput(schema), {}, {}, {function}, {WindowFrame::Unit::Rows, -10000, 10000}).upstream, {0, 9000});
+  // The function reads one row, but the frame's end passes every key to find it.
+  std::vector<size_t> distinct(9001);
+  std::iota(distinct.begin(), distinct.end(), size_t(0));
+  check(*BindWindow(BindInput(schema), {}, {{"v"}}, {v.LastValue().Alias("o")}, {WindowFrame::Unit::Range, 0, 10000}).upstream,
+        distinct);
 }
 
 int main() {
