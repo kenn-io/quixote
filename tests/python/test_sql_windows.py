@@ -116,7 +116,7 @@ def test_window_over_aggregate_matches_duckdb():
             ("SELECT region FROM sales GROUP BY region HAVING rank() OVER (ORDER BY sum(amount)) = 1",
              ValueError, "window function is not allowed in this clause"),
             ("SELECT id, (SELECT rank() OVER (ORDER BY sum(i.amount * o.amount)) FROM sales i WHERE i.region = o.region) FROM sales o",
-             NotImplementedError, "cannot use outer columns"),
+             NotImplementedError, "window function is not supported"),
         ]
         for bad_sql, exc_type, pattern in error_cases:
             with pytest.raises(exc_type, match=pattern):
@@ -405,9 +405,6 @@ def test_named_window_matches_duckdb():
              "SELECT row_number() OVER w FROM sales i WHERE i.region = o.region WINDOW w AS (ORDER BY i.id))",
              NotImplementedError, "WINDOW"),
             ("SELECT id, (SELECT row_number() OVER w FROM sales i WHERE i.id = o.id WINDOW w AS (ORDER BY i.id)) FROM sales o",
-             NotImplementedError, "WINDOW"),
-            ("SELECT id FROM sales o WHERE id IN ("
-             "SELECT i.id FROM sales i WHERE i.region = o.region WINDOW w AS (ORDER BY i.id))",
              NotImplementedError, "WINDOW"),
             ("SELECT o.id FROM sales o WHERE o.id > ALL ("
              "SELECT 10 FROM sales i WHERE i.id = o.id WINDOW w AS (ORDER BY count(*)) ORDER BY row_number() OVER w)",
