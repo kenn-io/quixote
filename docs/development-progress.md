@@ -968,9 +968,15 @@ A filter can leave a few rows of each Parquet page. At SF 100 with 64 threads,
 Q07's `lineitem` scan handed on 61 rows a batch and Q08's 13. Every batch took
 the lock of each join and grouping after the scan, and more than 90% of the
 voluntary context switches in Q05, Q07 and Q21 were waits for those locks
-(#151). A context now gathers its small batches into one of up to 4,096 rows,
-64 batches or 1 MiB. It hands the first one on at once and doubles the wait from
-there, so that a query that can stop early does not read much more than before.
+(#151). A context now gathers batches of fewer than 2,048 rows and hands them on
+as one, once they have 4,096 rows or 1 MiB, or there are 64 of them. It hands the
+first one on at once and doubles the wait from there, so that a query that can
+stop early does not read much more than before.
+
+A batch that loses no row to the filter is a view of its page and keeps the whole
+page in memory, so it counts as the whole page. A first version counted only the
+rows in view. A query over files with 1 MiB pages, each ending in 100 matching
+rows, then went from 22 to 252 MiB. No TPC-H or ClickBench query showed that.
 
 Ordered scans, scans that feed a sort, nested columns, one thread, and budgets
 below 64 MiB a context keep their batches. Build inputs are ordered, so they are
@@ -982,17 +988,25 @@ planning included, medians of the rounds:
 
 | Queries | Threads | Before | After | Rounds |
 | --- | ---: | ---: | ---: | ---: |
-| TPC-H SQL, SF 100, all 22 | 64 | 12.52 s | 12.06 s | 3 |
+| TPC-H SQL, SF 100, all 22 | 64 | 12.50 s | 12.07 s | 3 |
 | TPC-H SQL, SF 100, all 22 | 32 | 15.87 s | 15.78 s | 3 |
+| TPC-H SQL, SF 100, all 22 | 8 | 51.5 s | 51.4 s | 1 |
 | TPC-H SQL, SF 100, 12 of 22 | 8 | 35.89 s | 35.82 s | 3 |
 | TPC-H SQL, SF 10, all 22 | 1 | 38.2 s | 38.2 s | 2 |
-| ClickBench, all 43 | 64 | 8.02 s | 8.07 s | 3 |
+| ClickBench, all 43 | 64 | 7.99 s | 7.97 s | 3 |
+| ClickBench, all 43 | 32 | 9.89 s | 9.83 s | 2 |
 | ClickBench, all 43 | 8 | 26.2 s | 26.0 s | 2 |
 
-At 64 threads Q07 is 20% faster, Q05 13%, Q19 8%, Q04 5%, Q03 4% and Q10 3%, all
-of them in every round. At 32 threads only Q07 gains more than 2%. No query is more than
-2% slower in every round at any thread count. The highest peak memory does not
-change: 1.8 GiB for TPC-H at 64 threads and 7.3 GiB for ClickBench.
+The rows for 64 threads, and for all 22 queries at 8 threads, are the final
+version. The others are the version before the change to how a view counts, which
+gathers the same batches in TPC-H.
+
+At 64 threads Q07 is 19% faster, Q05 13%, Q12 11%, Q19 8%, Q04 6%, Q03 5% and Q10
+5%, all of them in every round. At 32 threads only Q07 gains more than 2%. No
+TPC-H query is more than 2% slower in every round at any thread count. Some
+ClickBench queries of 20 to 120 ms looked slower in the two or three rounds of the
+table. Repeated in six to eight rounds of 15 runs, none was. The highest peak
+memory does not change: 1.8 GiB for TPC-H at 64 threads and 7.3 GiB for ClickBench.
 
 Voluntary context switches a run at 64 threads, by the source line that waits,
 from `perf record -e context-switches -c 1`:
@@ -1005,21 +1019,24 @@ from `perf record -e context-switches -c 1`:
 | Work, parked in the thread pool | 3,200 | 3,000 | 3,100 | 3,700 | 12,800 | 13,200 |
 | All | 116,500 | 41,700 | 153,600 | 47,000 | 328,500 | 289,300 |
 
-Queries that can stop early take as long as before. Time to the first row at
-SF 100, `lineitem` joined to `part`, two medians of seven runs:
+Queries that can stop early take as long as before. A `LIMIT` right above a join
+reads in order, so its scan never gathers. A `DISTINCT` or `GROUP BY` below the
+`LIMIT` reads in any order. Time to the first row at SF 100, `lineitem` joined to
+a few parts, two medians of seven runs:
 
 | Query | Threads | Before | After |
 | --- | ---: | ---: | ---: |
-| `LIMIT 10`, few parts | 64 | 44–48 ms | 45–46 ms |
-| `LIMIT 10`, all parts | 64 | 208–240 ms | 214–239 ms |
-| `DISTINCT ... LIMIT 10`, few parts | 64 | 23–24 ms | 20–24 ms |
-| `DISTINCT ... LIMIT 10`, few parts | 8 | 63 ms | 62–63 ms |
+| `DISTINCT ... LIMIT 10` | 64 | 23–24 ms | 20–24 ms |
+| `DISTINCT ... LIMIT 10` | 8 | 63 ms | 62–63 ms |
+| `GROUP BY ... LIMIT 10` | 64 | 359–360 ms | 350–354 ms |
+| `GROUP BY ... LIMIT 10` | 8 | 1.95–1.96 s | 1.95 s |
 
-They read about as much of `lineitem` as before, 0.3 to 4 million of 600 million
-rows. Peak memory rises by at most 9 MiB, in a `GROUP BY ... LIMIT 10` at 64
-threads that used 118 MiB.
+The `DISTINCT` stops after 0.3 to 1.8 million of the 600 million rows, before and
+after. Peak memory rises by at most 9 MiB, in the `GROUP BY` at 64 threads, which
+used 118 MiB.
 
-Q21 gains little because its scans feed build inputs. Reading build inputs in
+Q08 does not change and Q21 gains little, because their filtered scans feed build
+inputs. Reading build inputs in
 any order was tried, so that they could be gathered too, and is not worth
 repeating. It removed more switches but made seven TPC-H queries 12% slower in
 total and Q09 33%, in three rounds. The rows then lie in the table in no order:
