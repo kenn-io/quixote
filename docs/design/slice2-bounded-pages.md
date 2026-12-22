@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Bounded Parquet input implementation plan"
+description: "Plan bounded Parquet input for the second engine slice."
+generated: { by: human:wesm, at: "2026-11-11T15:12:29Z" }
+---
+
 # Bounded Parquet input implementation plan
 
 Execute inline under the repository instructions, including the commit policy.

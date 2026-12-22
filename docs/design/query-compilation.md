@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Query compilation"
+description: "Describe optional ahead-of-time compilation of physical query plans."
+generated: { by: human:wesm, at: "2026-11-11T15:12:29Z" }
+---
+
 # Query compilation
 
 Direction: Quixote should execute both interpreted and ahead-of-time (AOT)

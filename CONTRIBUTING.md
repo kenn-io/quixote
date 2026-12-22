@@ -1,3 +1,10 @@
+---
+type: Guide
+title: "Contribute with your coding agent"
+description: "Contribute to Quixote using coding agents, tests and measurements."
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-09T15:03:23Z" }
+---
+
 # Contribute with your coding agent
 
 Quixote is a research project as much as a query engine. It tests how far AI

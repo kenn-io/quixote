@@ -1,3 +1,10 @@
+---
+type: Reference
+title: "Runtime and scheduling"
+description: "Describe runtime pools, sessions, scheduling and cancellation."
+generated: { by: human:wesm, at: "2026-11-11T15:12:29Z" }
+---
+
 # Runtime and scheduling
 
 `Runtime::Make` creates fixed CPU and I/O pools. Sessions share those pools and

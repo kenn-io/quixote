@@ -1,3 +1,10 @@
+---
+type: Guide
+title: "Contribute with your agent"
+description: "Contribute to the project using coding agents and maintainer review."
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-16T14:12:57Z" }
+---
+
 # Contribute with your agent
 
 AI coding agents wrote most of Quixote, working from the rules in the

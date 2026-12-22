@@ -1,3 +1,10 @@
+---
+type: Reference
+title: "Queries"
+description: "Query nullable columns with filters, projections and scalar or grouped aggregates."
+generated: { by: claude-code/claude-opus-5-5, at: "2026-12-06T18:30:45Z" }
+---
+
 # Queries
 
 Queries support flat nullable Int32, Int64, Float64, Utf8, Boolean, Date32 and Decimal128 columns, filtering, projection,

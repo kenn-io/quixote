@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Exact decimal execution"
+description: "Design exact decimal execution for analytical queries over real data."
+generated: { by: human:wesm, at: "2026-11-11T15:12:29Z" }
+---
+
 # Exact decimal execution
 
 The Q6 path uses real date and decimal columns from ordinary analytical files.

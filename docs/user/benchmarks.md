@@ -1,3 +1,10 @@
+---
+type: Guide
+title: "Benchmarks"
+description: "Compare analytical benchmark workloads and reproduce their measurements."
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-16T14:12:57Z" }
+---
+
 # Benchmarks
 
 We time two local Parquet workloads across Quixote, Polars, DuckDB, Apache
