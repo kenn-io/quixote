@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -16,6 +17,7 @@ namespace quixote {
 class Table;
 class Query;
 class BatchSource;
+struct ScanRequest;
 struct Schema;
 struct ExecutionOptions;
 struct CatalogEntry;
@@ -72,6 +74,12 @@ class QUIXOTE_EXPORT Session {
   uint64_t query_memory_limit() const noexcept;
   Query FromTable(Table table) const;
   Query FromSource(std::shared_ptr<BatchSource> source) const;
+  // A table that can be read again and again. Each execution calls `open` at most
+  // once, on an I/O worker, and reads the new source it returns; planning never
+  // calls it. Executions can call it at the same time. The query applies its own
+  // filters to every row. `open` lives as long as the queries made from it.
+  Query FromSource(Schema schema,
+                   std::function<std::shared_ptr<BatchSource>(const ScanRequest&)> open) const;
   void RegisterTable(std::string name, Table table);
   void RegisterQuery(std::string name, Query query);
   // Declares that no two rows of a registered table share values in `columns`

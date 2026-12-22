@@ -14,6 +14,10 @@
 #include "sql/catalog.h"
 #include "sql/types.h"
 
+namespace quixote::detail {
+class ScanPlan;
+}
+
 namespace quixote::sql {
 
 constexpr size_t kMaxExpansionDepth = 32;
@@ -30,6 +34,10 @@ struct ColumnRef {
   bool untyped_null = false;     // bare NULL select item; set operations give it the other arm's type
   // Parameter indices flowing through an unconstrained untyped-null column during inference.
   std::vector<size_t> untyped_params;
+  bool renamed = false;          // repeats an earlier output name, so `name` has a suffix
+  // For a column that JOIN ... USING merged: the physical names of the columns behind it,
+  // which stay in the relation, hidden.
+  std::vector<std::string> merged_from;
 };
 
 // A declared primary key of one table reference, by physical column name: rows
@@ -171,6 +179,11 @@ struct PlannerState {
   // registration cannot make one reference see two versions of a name.
   detail::CatalogSnapshot catalog = detail::CatalogAccess::Get(session)->Snapshot();
   const TableResolver* table_resolver = nullptr;
+  // The scans this statement has opened, by format and paths. Opening a file parses its
+  // footer, so later references reuse the immutable scan and its version of the file.
+  // Only the queries own a scan: this state outlives planning in CREATE TABLE AS, COPY,
+  // INSERT, UPDATE and DELETE, which must not hold a file that the plan does not read.
+  std::map<std::pair<std::string, std::vector<std::string>>, std::weak_ptr<detail::ScanPlan>> file_scans;
   uint64_t next_col_id = 0;
   std::vector<std::vector<CteEntry>> cte_stack;
   std::set<std::string> active_views;
@@ -232,11 +245,18 @@ const ColumnRef* ResolveColumn(const std::vector<ColumnRef>& cols, std::string_v
                                std::string_view name, Position pos, bool allow_missing = false);
 
 // AST structural inspection helpers:
+bool IsAggregateCall(const ExprAst& ast);  // the call itself, not its arguments, and not one with OVER
 bool ContainsAggregate(const ExprAst& ast);
 bool ContainsWindow(const ExprAst& ast);
+// The frame of a window, or the default one. `order_type` is the type of its first order key.
+WindowFrame BindWindowFrame(PlannerState& st, const WindowAst& spec, const std::vector<ColumnRef>& cols,
+                            std::optional<Type> order_type);
 bool ContainsSubquery(const ExprAst& ast);
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b);
 std::string ExprDefaultName(const ExprAst& ast, const std::vector<ColumnRef>& cols);
+// Replaces each star with the columns it selects, after EXCLUDE and REPLACE.
+std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& items,
+                                             const std::vector<ColumnRef>& cols);
 
 // Split top-level AND conjuncts / OR disjuncts into flat lists.
 void SplitConjuncts(const ExprAst& ast, std::vector<const ExprAst*>& out);
@@ -252,6 +272,20 @@ Relation ExecuteInnerJoinPair(PlannerState& st, Relation left, Relation right,
 bool IsSubqueryCorrelated(PlannerState& st, const QueryAst& sub, const std::vector<ColumnRef>& outer_cols);
 bool TryApplyUncorrelatedPositiveIn(PlannerState& st, Relation& rel, const ExprAst& probe_ast,
                                     Relation& inner, Position pos);
+
+// Names that only the SELECT list defines (implemented in select_names.cc). `input` is what
+// FROM provides. An input column wins over an alias of the same name; HAVING takes a group
+// key first, then an alias. Aliases inside nested subqueries are not resolved.
+void ResolveItemAliases(std::vector<SelectItemAst>& items, const std::vector<ColumnRef>& input);
+void ResolveAliases(ExprAst& expr, const std::vector<SelectItemAst>& items, const std::vector<ColumnRef>& input);
+void ResolveHavingAliases(ExprAst& having, const std::vector<SelectItemAst>& items,
+                          const std::vector<ColumnRef>& input, const std::vector<ExprAst>& group_keys);
+ExprAst ResolveWhereAliases(const SelectAst& sel, const std::vector<ColumnRef>& input);
+// All of them at once for a correlated subquery, whose names must be settled before the
+// remaining ones are looked up in the outer query.
+SelectAst ResolveSubqueryAliases(const SelectAst& sel, const std::vector<ColumnRef>& input);
+// ORDER BY ALL as one ordinal for each output column.
+std::vector<OrderAst> ExpandOrderByAll(const std::vector<OrderAst>& order_by, size_t outputs);
 
 // Decorrelator & Expression Binder (implemented in decorrelate.cc):
 BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,

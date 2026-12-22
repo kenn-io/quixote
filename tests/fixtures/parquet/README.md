@@ -1,6 +1,6 @@
 # Offline Parquet reader corpus
 
-`cases.txt` drives native and Python query tests. Eleven valid files check ordered
+`cases.txt` drives native and Python query tests. Thirteen valid files check ordered
 values/nulls against literal CSV goldens, sparse filtering, collect, retained
 stream output and cleanup. Two malformed files check Invalid/ValueError.
 Stream failures also run through
@@ -8,7 +8,8 @@ the Arrow C Stream consumer. Native corpus binaries link no Arrow/Parquet SDK.
 
 Generated numeric data have 4,097 rows, three row groups, `x=0..4096`, and
 `y=null` every seventh row, otherwise `i%11-5`. Arrow 26.0.0 writes V1 dictionary
-fallback and V2 ZSTD. DuckDB 1.4.4 writes V1 PLAIN/dictionary with both codecs;
+fallback, V2 ZSTD, and both page versions with Brotli and dictionary fallback.
+DuckDB 1.4.4 writes V1 PLAIN/dictionary with both codecs;
 Polars 2.0.0 uses its native Rust writer with both codecs. The additional DuckDB
 V2 delta fixture contains one column with 100 rows (`x=0..99`). The four-row
 Arrow fixture has a plain predicate column without statistics and two
@@ -50,6 +51,7 @@ the extractor against an existing Parquet-enabled Quixote build, then use uv:
 c++ -std=c++20 -O2 -Isrc tests/fixtures/parquet/extract_column.cc \
   build/performance/libquixote_parquet.a build/performance/libquixote_core.a \
   build/performance/libquixote_thread_pool.a build/performance/libquixote_zstd.a \
+  build/performance/libquixote_brotli.a \
   -pthread -o build/parquet-corpus/extract_column
 uv run tests/fixtures/parquet/generate.py \
   --corpus build/parquet-corpus/parquet-testing-56653c437c8092f704a092d0d1d4e600124cd49f \

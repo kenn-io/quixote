@@ -241,7 +241,7 @@ def test_qualify_matches_duckdb():
             ("SELECT id FROM sales QUALIFY id > 3",
              ValueError, "at least one window function"),
             ("SELECT id AS x, amount AS x, row_number() OVER (ORDER BY id) AS rn FROM sales QUALIFY x = 1",
-             ValueError, "ambiguous QUALIFY alias"),
+             ValueError, "ambiguous alias"),
             ("SELECT id, row_number() OVER (ORDER BY id) AS rn FROM sales QUALIFY sum(rn) OVER () > 0",
              ValueError, "window function is not allowed"),
             ("SELECT region, sum(amount) AS s FROM sales GROUP BY region "
@@ -382,8 +382,6 @@ def test_named_window_matches_duckdb():
              ValueError, "cannot override ORDER BY"),
             ("SELECT id, (SELECT sum(amount) OVER w FROM sales LIMIT 1) FROM sales WINDOW w AS (ORDER BY id)",
              ValueError, "does not exist"),
-            ("SELECT id, sum(amount) OVER w FROM sales WINDOW w AS (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)",
-             NotImplementedError, "custom window frame"),
             ("SELECT id, sum(amount) OVER FROM sales",
              ValueError, "expected window name"),
             ("SELECT sum(amount) OVER w FROM sales WINDOW w AS (ORDER BY rank() OVER w)",

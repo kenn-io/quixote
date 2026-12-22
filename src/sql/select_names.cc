@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: MIT
+// Names that only the SELECT list defines, resolved the way DuckDB resolves them:
+// each is replaced by the expression it stands for before anything is bound.
+#include <algorithm>
+#include <functional>
+#include <span>
+
+#include "sql/planner_internal.h"
+
+namespace quixote::sql {
+namespace {
+
+// SELECT x + x AS a, a + a AS b, b + b AS c, ... doubles with every item.
+constexpr size_t kMaxAliasNodes = 100'000;
+// Each copy of a subquery is planned and joined on its own.
+constexpr size_t kSubqueryNodes = 1000;
+
+size_t CountNodes(const ExprAst& ast) {
+  size_t n = ast.subquery ? kSubqueryNodes : 1;
+  for (const auto& a : ast.args) n += CountNodes(a);
+  if (ast.filter) n += CountNodes(*ast.filter);
+  if (ast.window) {
+    for (const auto& p : ast.window->partition_by) n += CountNodes(p);
+    for (const auto& o : ast.window->order_by) n += CountNodes(o.expr);
+  }
+  return n;
+}
+
+uint32_t ChildDepth(const ExprAst& ast) {
+  uint32_t depth = 0;
+  for (const auto& a : ast.args) depth = std::max(depth, a.ast_depth);
+  if (ast.filter) depth = std::max(depth, ast.filter->ast_depth);
+  if (ast.window) {
+    for (const auto& p : ast.window->partition_by) depth = std::max(depth, p.ast_depth);
+    for (const auto& o : ast.window->order_by) depth = std::max(depth, o.expr.ast_depth);
+  }
+  return depth;
+}
+
+// Hidden columns are the planner's own, or repeat a visible one that USING merged.
+bool HasName(const std::vector<ColumnRef>& cols, std::string_view folded) {
+  return std::ranges::any_of(cols, [&](const ColumnRef& c) { return !c.hidden && c.folded_name == folded; });
+}
+
+bool IsUnqualifiedName(const ExprAst& ast) {
+  return ast.kind == ExprKind::Column && ast.qualifier.empty() && ast.physical.empty();
+}
+
+// The one item named `folded`, or null when there is none.
+const ExprAst* FindAlias(std::span<const SelectItemAst> items, std::string_view folded, const ExprAst& name) {
+  const ExprAst* found = nullptr;
+  for (const auto& it : items) {
+    if (it.alias.empty() || detail::FoldAscii(it.alias) != folded) continue;
+    if (found) Fail(name.pos, "ambiguous alias: " + name.text);
+    found = &it.expr;
+  }
+  return found;
+}
+
+struct AliasRewriter {
+  std::span<const SelectItemAst> items;
+  const std::vector<ColumnRef>& input;
+  // HAVING reads a group key before an alias, and an alias before a column that is
+  // not grouped. Null elsewhere, where every input column comes first.
+  std::function<bool(const ExprAst&)> grouped = {};
+  size_t nodes = 0;
+
+  // A nested subquery has its own scope and is not entered; its probe is.
+  bool Rewrite(ExprAst& ast, bool in_aggregate = false) {
+    if (IsUnqualifiedName(ast)) {
+      const auto folded = detail::FoldAscii(ast.text);
+      if (HasName(input, folded) && (in_aggregate || !grouped || grouped(ast))) return false;
+      const ExprAst* alias = FindAlias(items, folded, ast);
+      if (!alias) return false;
+      if ((nodes += CountNodes(*alias)) > kMaxAliasNodes)
+        Fail(ast.pos, "SELECT aliases expand to an expression that is too large");
+      ast = ExprAst(*alias);
+      return true;
+    }
+    // GROUPING names a key as GROUP BY spelled it, and resolves that itself.
+    if (ast.kind == ExprKind::Call && ast.text == "grouping") return false;
+    const uint32_t before = ChildDepth(ast);
+    in_aggregate = in_aggregate || IsAggregateCall(ast);
+    bool changed = false;
+    for (auto& a : ast.args) changed = Rewrite(a, in_aggregate) || changed;
+    if (ast.filter) {
+      ExprAst filter = *ast.filter;
+      if (Rewrite(filter, true)) {
+        ast.filter = std::make_shared<ExprAst>(std::move(filter));
+        changed = true;
+      }
+    }
+    if (ast.window) {
+      WindowAst window = *ast.window;
+      bool window_changed = false;
+      for (auto& p : window.partition_by) window_changed = Rewrite(p, in_aggregate) || window_changed;
+      for (auto& o : window.order_by) window_changed = Rewrite(o.expr, in_aggregate) || window_changed;
+      if (window_changed) {
+        ast.window = std::make_shared<WindowAst>(std::move(window));
+        changed = true;
+      }
+    }
+    if (changed) {
+      // A named window can be deeper than the depth recorded before it was merged in.
+      ast.ast_depth = (ast.ast_depth > before ? ast.ast_depth - before : 1) + ChildDepth(ast);
+      if (ast.ast_depth > kMaxAstDepth) Fail(ast.pos, "SQL expression exceeds the depth limit");
+    }
+    return changed;
+  }
+};
+
+bool MentionsAlias(const ExprAst& ast, const std::vector<SelectItemAst>& items) {
+  if (IsUnqualifiedName(ast)) {
+    const auto folded = detail::FoldAscii(ast.text);
+    return std::ranges::any_of(items, [&](const auto& it) { return detail::FoldAscii(it.alias) == folded; });
+  }
+  return std::ranges::any_of(ast.args, [&](const ExprAst& a) { return MentionsAlias(a, items); });
+}
+
+}  // namespace
+
+void ResolveItemAliases(std::vector<SelectItemAst>& items, const std::vector<ColumnRef>& input) {
+  size_t nodes = 0;
+  for (size_t i = 1; i < items.size(); ++i) {
+    AliasRewriter rewriter{std::span(items).first(i), input, {}, nodes};
+    rewriter.Rewrite(items[i].expr);
+    nodes = rewriter.nodes;
+  }
+}
+
+void ResolveAliases(ExprAst& expr, const std::vector<SelectItemAst>& items, const std::vector<ColumnRef>& input) {
+  AliasRewriter{items, input}.Rewrite(expr);
+}
+
+void ResolveHavingAliases(ExprAst& having, const std::vector<SelectItemAst>& items,
+                          const std::vector<ColumnRef>& input, const std::vector<ExprAst>& group_keys) {
+  auto resolve = [&](const ExprAst& c) -> const ColumnRef* {
+    if (c.kind != ExprKind::Column) return nullptr;
+    if (c.physical.empty()) return ResolveColumn(input, c.qualifier, c.text, c.pos, true);
+    const auto it = std::ranges::find(input, c.physical, &ColumnRef::physical);
+    return it == input.end() ? nullptr : &*it;
+  };
+  AliasRewriter rewriter{items, input, [&](const ExprAst& name) {
+    const ColumnRef* column = resolve(name);
+    if (!column) return true;  // ambiguous: leave it to be reported
+    return std::ranges::any_of(group_keys, [&](const ExprAst& key) {
+      if (key.kind == ExprKind::Star)  // GROUP BY ALL over a star that is not expanded yet
+        return key.qualifier.empty() || detail::FoldAscii(key.qualifier) == column->folded_qualifier;
+      return resolve(key) == column;
+    });
+  }};
+  rewriter.Rewrite(having);
+}
+
+ExprAst ResolveWhereAliases(const SelectAst& sel, const std::vector<ColumnRef>& input) {
+  ExprAst where = *sel.where;
+  if (!MentionsAlias(where, sel.items)) return where;
+  auto items = sel.items;
+  ResolveItemAliases(items, input);
+  ResolveAliases(where, items, input);
+  return where;
+}
+
+SelectAst ResolveSubqueryAliases(const SelectAst& sel, const std::vector<ColumnRef>& input) {
+  SelectAst out = sel;
+  if (std::ranges::all_of(sel.items, [](const auto& it) { return it.alias.empty(); })) return out;
+  ResolveItemAliases(out.items, input);
+  if (out.where) ResolveAliases(*out.where, out.items, input);
+  // DISTINCT ON takes a bare name as an output column, and GROUP BY takes an alias only as one.
+  for (auto& d : out.distinct_on) if (!IsUnqualifiedName(d)) ResolveAliases(d, out.items, input);
+  for (auto& g : out.group_by) if (IsUnqualifiedName(g)) ResolveAliases(g, out.items, input);
+  for (auto& set : out.grouping_sets)
+    for (auto& g : set) if (IsUnqualifiedName(g)) ResolveAliases(g, out.items, input);
+  for (auto& w : out.windows) {
+    for (auto& p : w.spec.partition_by) ResolveAliases(p, out.items, input);
+    for (auto& o : w.spec.order_by) ResolveAliases(o.expr, out.items, input);
+  }
+  if (out.having) {
+    std::vector<ExprAst> keys;
+    auto add_key = [&](const ExprAst& g) {
+      if (g.kind == ExprKind::Number && !g.flag) {
+        const int64_t at = ParseSqlInt64(g.text, g.pos);
+        if (at >= 1 && static_cast<size_t>(at) <= out.items.size()) keys.push_back(out.items[at - 1].expr);
+        return;
+      }
+      keys.push_back(g);
+    };
+    for (const auto& g : out.group_by) add_key(g);
+    for (const auto& set : out.grouping_sets) for (const auto& g : set) add_key(g);
+    if (out.group_by_all) for (const auto& it : out.items) keys.push_back(it.expr);
+    ResolveHavingAliases(*out.having, out.items, input, keys);
+  }
+  return out;
+}
+
+std::vector<OrderAst> ExpandOrderByAll(const std::vector<OrderAst>& order_by, size_t outputs) {
+  if (order_by.size() != 1 || order_by.front().expr.kind != ExprKind::Star) return order_by;
+  std::vector<OrderAst> out(outputs, order_by.front());
+  for (size_t i = 0; i < outputs; ++i) {
+    out[i].expr.kind = ExprKind::Number;
+    out[i].expr.text = std::to_string(i + 1);
+  }
+  return out;
+}
+
+}  // namespace quixote::sql

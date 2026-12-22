@@ -123,6 +123,10 @@ enum class Op {
   RowNumber,
   Rank,
   DenseRank,
+  // The ones from here on read a value. ExprNode::length is 1 where they pass over nulls.
+  FirstValue,
+  LastValue,
+  NthValue,
   Lag,
   Lead,
   StructPack,
@@ -303,9 +307,11 @@ BoundPlan BindLimit(const BoundPlan& input, uint64_t rows, uint64_t offset = 0);
 BoundPlan BindSingleRow(const BoundPlan& input);
 BoundPlan BindSort(const BoundPlan& input, const std::vector<SortKey>& keys);
 BoundPlan BindWindow(const BoundPlan&, const std::vector<std::string>& partitions,
-                     const std::vector<SortKey>& order, const std::vector<Expr>& expressions);
+                     const std::vector<SortKey>& order, const std::vector<Expr>& expressions,
+                     const WindowFrame& frame = {});
 BoundPlan BindGroupBy(const BoundPlan&, const std::vector<Expr>& keys,
                       const std::vector<Expr>& aggregates);
+class TopKCutoff;
 struct ScanProjection {
   bool filtering;
   std::vector<std::size_t> filters, outputs;
@@ -320,8 +326,12 @@ struct ScanProjection {
   // Physical columns whose output slots receive Int64 byte lengths. Filter
   // slots continue to see the original column.
   std::vector<size_t> byte_lengths;
+  // Set when a top-K consumes this scan directly. The scan may drop rows that
+  // sort after its bound and visit its ranges in any order.
+  const TopKCutoff* cutoff = nullptr;
 };
 // Predicates and values are remapped to their respective input column lists.
-ScanProjection PruneInput(BoundPlan& plan);
+// A column named as `first_filter` takes the first filter slot if a predicate reads it.
+ScanProjection PruneInput(BoundPlan& plan, std::optional<size_t> first_filter = {});
 
 }  // namespace quixote::detail
