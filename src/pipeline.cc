@@ -218,12 +218,12 @@ struct GroupSpill {
 
   static uint64_t LongestString(const Column& column, uint64_t begin, uint64_t end) {
     const auto longest = [&]<class Offset>(Offset) {
-      const auto* offsets = column.offsets.data() + (column.offset + begin) * sizeof(Offset);
-      Offset previous, next, most = 0;
-      std::memcpy(&previous, offsets, sizeof(Offset));
-      for (uint64_t row = begin; row < end; ++row, previous = next) {
-        std::memcpy(&next, offsets += sizeof(Offset), sizeof(Offset));
+      const auto* offsets = column.offsets.data();
+      Offset previous = LoadOffset<Offset>(offsets, column.offset + begin), most = 0;
+      for (uint64_t row = begin; row < end; ++row) {
+        const auto next = LoadOffset<Offset>(offsets, column.offset + row + 1);
         most = std::max<Offset>(most, next - previous);
+        previous = next;
       }
       return static_cast<uint64_t>(most);
     };
