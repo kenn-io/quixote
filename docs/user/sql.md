@@ -1,3 +1,10 @@
+---
+type: Guide
+title: "SQL"
+description: "Run lazy SQL queries through the Python API."
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-16T14:12:57Z" }
+---
+
 # SQL
 
 `qe.sql(statement)` (or `session.sql(statement)` on an explicit `Session`) turns

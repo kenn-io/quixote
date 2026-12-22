@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Slice 2: page scheduler policy control"
+description: "Plan policy controls for the Parquet page scheduler."
+generated: { by: human:wesm, at: "2026-12-03T19:14:11Z" }
+---
+
 # Slice 2: page scheduler policy control
 
 Use `superpowers:executing-plans` inline. Keep the development status;

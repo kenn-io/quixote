@@ -112,10 +112,26 @@ void DeltaInputs() {
     catch (const EngineError& error) { rejected = error.code() == ErrorCode::Invalid; }
     CHECK(rejected);
   }
+  // DuckDB 2.0 subtracts INT32 values in 64 bits. Literal INT32_MIN,
+  // INT32_MAX, INT32_MIN: min delta -(2^32-1), packed deltas 2^33-2 and 0.
+  std::vector<uint8_t> unwrapped{128, 1, 4, 3, 255, 255, 255, 255, 15, 253, 255, 255, 255, 31,
+                                 33, 0, 0, 0, 254, 255, 255, 255, 1};
+  unwrapped.resize(18 + 33 * 32 / 8, 0);
+  std::array<int32_t, 3> wrapped;
+  decoder.Reset(unwrapped, 32, 3); decoder.Read(wrapped);
+  CHECK((wrapped == std::array{INT32_MIN, INT32_MAX, INT32_MIN}));
+  decoder.Reset(unwrapped, 32, 3); decoder.Skip(2); decoder.Read(std::span(wrapped).first(1));
+  CHECK(wrapped[0] == INT32_MIN && decoder.remaining() == 0);
+  // It also writes a first UINT32 value above 2^31 without wrapping it.
+  const uint8_t unsigned_first[]{128, 1, 4, 1, 254, 255, 255, 255, 31};
+  decoder.Reset(unsigned_first, 32, 1); decoder.Read(std::span(wrapped).first(1));
+  CHECK(std::bit_cast<uint32_t>(wrapped[0]) == UINT32_MAX);
+  // No difference of two 32-bit values needs a 34th bit.
   for (std::vector<uint8_t> wire : {
-       std::vector<uint8_t>{128, 1, 4, 1, 255, 255, 255, 255, 16},
-       {128, 1, 4, 2, 0, 0, 33, 0, 0, 0}}) {
-    if (wire.size() == 10) wire.resize(142, 0);
+       std::vector<uint8_t>{128, 1, 4, 1, 255, 255, 255, 255, 32},
+       {128, 1, 4, 2, 0, 255, 255, 255, 255, 32, 0, 0, 0, 0},
+       {128, 1, 4, 2, 0, 0, 34, 0, 0, 0}}) {
+    if (wire.size() == 10) wire.resize(146, 0);
     bool rejected = false;
     try { decoder.Reset(wire, 32, 2); std::array<int32_t, 2> out; decoder.Read(std::span(out).first(decoder.remaining())); }
     catch (const EngineError& error) { rejected = error.code() == ErrorCode::Invalid; }

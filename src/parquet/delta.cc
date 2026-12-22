@@ -12,6 +12,10 @@ namespace quixote::detail::parquet_scan {
 namespace {
 [[noreturn]] void Invalid(const char* message) { throw EngineError(ErrorCode::Invalid, message); }
 uint64_t Unzigzag(uint64_t value) { return (value >> 1) ^ (uint64_t{0} - (value & 1)); }
+// The format wraps INT32 deltas in 32 bits. DuckDB 2.0 subtracts in 64 bits
+// instead, so a delta, a minimum or a first UINT32 value can need a 33rd bit.
+// Values are rebuilt modulo 2^32, which restores what DuckDB was given.
+unsigned WireBits(unsigned width) { return width == 32 ? 33 : 64; }
 }
 
 uint64_t DeltaDecoder::Varint(unsigned bits) {
@@ -45,14 +49,14 @@ void DeltaDecoder::Reset(std::span<const uint8_t> data, unsigned width, uint32_t
   if (!mini_values_ || mini_values_ % 32) Invalid("invalid Parquet delta miniblock size");
   remaining_ = Varint(32);
   if (remaining_ > maximum_values) Invalid("Parquet delta count exceeds page rows");
-  last_ = Unzigzag(Varint(width_));
+  last_ = Unzigzag(Varint(WireBits(width_)));
   mini_index_ = mini_count_;
   first_ = remaining_ != 0;
 }
 
 void DeltaDecoder::NextMiniBlock() {
   if (mini_index_ == mini_count_) {
-    minimum_ = Unzigzag(Varint(width_));
+    minimum_ = Unzigzag(Varint(WireBits(width_)));
     if (mini_count_ > input_.size()) Invalid("truncated Parquet delta widths");
     widths_ = input_.first(mini_count_); input_ = input_.subspan(mini_count_);
     mini_index_ = 0;
@@ -60,7 +64,7 @@ void DeltaDecoder::NextMiniBlock() {
   // Unused widths in the last block may have arbitrary values. Validate only
   // a miniblock actually needed by the declared value count.
   packed_width_ = widths_[mini_index_++];
-  if (packed_width_ > width_) Invalid("Parquet delta width exceeds integer width");
+  if (packed_width_ > WireBits(width_)) Invalid("Parquet delta width exceeds integer width");
   const auto bytes = uint64_t(mini_values_) * packed_width_ / 8;
   if (bytes > input_.size()) Invalid("truncated Parquet delta miniblock");
   packed_ = input_.first(bytes); input_ = input_.subspan(bytes);

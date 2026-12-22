@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Group lookup on x86 and Apple Silicon"
+description: "Evaluate group lookup algorithms for x86 and Apple Silicon."
+generated: { by: codex/gpt-6.3-astra, at: "2026-12-12T22:53:45Z" }
+---
+
 # Group lookup on x86 and Apple Silicon
 
 ## Current decision

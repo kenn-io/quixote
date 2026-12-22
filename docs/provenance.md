@@ -1,3 +1,10 @@
+---
+type: Reference
+title: "Provenance and qualification"
+description: "Record component provenance and qualification for the query engine."
+generated: { by: human:wesm, at: "2026-11-11T15:12:29Z" }
+---
+
 # Provenance and qualification
 
 Quixote implements its own runtime, budgeted ownership, bound expressions and
