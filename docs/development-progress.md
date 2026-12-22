@@ -378,17 +378,17 @@ is 2.0.1.
 
 | Query | Threads | Before | After | DuckDB |
 | --- | ---: | ---: | ---: | ---: |
-| Q17: `UserID, SearchPhrase`, `LIMIT 10` | 64 | 585–606 ms | 32–41 ms | 277 ms |
-| Q17 | 8 | 1,691 ms | 70 ms | 992 ms |
-| Q17 | 1 | 12,007 ms | 873 ms | |
-| `URL`, `LIMIT 10` | 64 | 1,209–1,259 ms | 277–283 ms | |
-| `UserID` with a sum, `LIMIT 10000` | 64 | 412–417 ms | 85 ms | |
-| `COUNT(DISTINCT UserID)` by `SearchPhrase`, `LIMIT 10` | 64 | 310 ms | 75 ms | |
-| `DISTINCT UserID`, `LIMIT 10` | 64 | 245 ms | 16 ms | |
-| `DISTINCT URL`, `LIMIT 1000` | 64 | 1,163 ms | 26 ms | |
+| Q17: `UserID, SearchPhrase`, `LIMIT 10` | 64 | 587–595 ms | 36–39 ms | 277 ms |
+| Q17 | 8 | 1,675 ms | 71 ms | 992 ms |
+| Q17 | 1 | 11,744 ms | 879 ms | |
+| `URL`, `LIMIT 10` | 64 | 1,191–1,197 ms | 275–282 ms | |
+| `UserID` with a sum, `LIMIT 10000` | 64 | 399–427 ms | 72–80 ms | |
+| `COUNT(DISTINCT UserID)` by `SearchPhrase`, `LIMIT 10` | 64 | 308–313 ms | 71–74 ms | |
+| `DISTINCT UserID`, `LIMIT 10` | 64 | 250–256 ms | 16–17 ms | |
+| `DISTINCT URL`, `LIMIT 1000` | 64 | 1,112–1,138 ms | 26 ms | |
 
 The runtime's peak working memory for Q17 at 64 threads fell from 2.3 GiB to
-74–96 MiB.
+81–92 MiB.
 
 At 32 threads the 43 ClickBench queries went from 12.09 to 11.34 s and the 22
 TPC-H SQL queries at SF 10 from 1,740 to 1,738 ms, as sums of the medians of
@@ -396,9 +396,10 @@ three alternating rounds. Only Q17 can use the rule. Its reference check counts
 rows only, so its ten groups were compared with a full grouping separately. The
 others matched their references and moved both ways without a cause we know:
 ClickBench Q3 took 12% less time and Q9 3% more, and TPC-H Q16 18% less and Q2
-6% more. Queries with fewer groups than their limit took the same time, except
-for a grouping by `RegionID` with a limit just below its number of groups:
-45–46 ms before and 48–52 ms after at 64 threads.
+6% more. Queries with fewer groups than their limit took the same time at 64
+threads. A grouping by `RegionID` with a limit just below its number of groups
+took 46 ms before and 46–49 ms after. The 32-thread runs used the build before
+the final test became exact; Q17 takes the same time on both.
 
 The rule is off where a dropped row or group could hide an error: an expression
 in a key, an aggregate or the `SELECT` list that can fail, such as a modulo or
