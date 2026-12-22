@@ -238,8 +238,7 @@ Parquet helpers in `include/quixote/parquet.h`:
     default peer-group frame; explicit custom frame bounds reject with
     `NotImplemented`.
   - `WITH RECURSIVE`, `NATURAL JOIN`, inequality-only outer joins (`LEFT/RIGHT/FULL`
-    with zero equi-join keys), and subqueries inside `OR`/`NOT`/`CASE` reject at
-    bind time with `ErrorCode::NotImplemented`.
+    with zero equi-join keys) reject at bind time with `ErrorCode::NotImplemented`.
 
 ### 3.2 Join ordering and outer-join pushdown boundaries
 
@@ -266,10 +265,18 @@ otherwise it must resolve unambiguously in the outer scope, and it is bound to
 the outer physical column (an outer `struct.field` becomes `struct_field` on it).
 Later steps bind outer references by physical name only.
 
-The forms 1 to 9 apply in top-level `WHERE` / `HAVING` conjunct
-positions (scalar subqueries also in `SELECT` expressions and comparison arms);
-subqueries inside `OR`, `NOT`, or `CASE` (other than `NOT EXISTS` / `NOT IN` as
-a top-level conjunct) fail cleanly with `ErrorCode::NotImplemented`.
+The forms 1 to 9 apply to a top-level `WHERE` / `HAVING` conjunct. Anywhere else
+(under `OR`, `NOT` or `CASE`, or in a `SELECT` item), `EXISTS`, `IN` and
+`ANY` / `ALL` add a Boolean column to the outer rows, and a scalar subquery adds
+its value.
+
+The subquery runs before the expression around it, and so does the check for a
+second row. It therefore also fails for a row whose `CASE` branch or `OR` side
+does not need the value, as DuckDB does. An attempt to check only the rows that
+need it was dropped: it had to repeat the conditions of the expression outside
+it, where window functions, `QUALIFY` and the common type of a `CASE` are not
+known yet. Conjuncts without a subquery run first (`ApplyConjuncts`), so a
+correlated subquery is not checked for the rows they remove.
 
 1. **Uncorrelated `EXISTS` / `NOT EXISTS`**: inner `LIMIT 1` -> `count(*)` ->
    `Cross` join -> `count > 0` (or `count == 0`).
@@ -332,26 +339,17 @@ a top-level conjunct) fail cleanly with `ErrorCode::NotImplemented`.
      `val = any_value(expr)`, assert `cnt <= 1` via `Op::Assert`, then `Left`
      join with outer on correlation keys.
 
-10. **Any other correlation, and `LATERAL`** (`src/sql/unnest.cc`). `JoinsByEquality`
+10. **Any other comparison, and `LATERAL`** (`src/sql/unnest.cc`). `JoinsByEquality`
     decides whether forms 4 to 9 can answer a subquery: it has an equality between
-    an inner and an outer expression, and no `GROUP BY`, `LIMIT`, window, common
-    table expression or deeper read of the outer query, and its aggregates read no
-    outer column. Otherwise:
+    an inner and an outer expression, no `GROUP BY`, `LIMIT` or common table
+    expression, and no aggregate that reads an outer column. Otherwise:
     - The *domain* is the distinct combinations of the outer columns that the
-      subquery reads (`FindOuterReads`). A row number stands in for them when one
-      cannot be a key: a list, a struct, or a nullable type without a value to
-      stand for NULL, such as `BLOB`.
-    - The domain joins the subquery's `FROM` as one more table. Its columns keep
-      their outer names one level out (`ColumnRef::level`), so an inner column of
-      the same name hides them and a subquery further in still finds them. A
-      `SELECT` alias also hides them, except in `QUALIFY`, as in DuckDB. A derived
-      table that reads the outer query without `LATERAL` does not see its
-      neighbors. It is planned for the domain alone and joined on the domain's keys.
-    - `PlanSelectQuery` adds the domain's keys (`DomainRows`) to `GROUP BY`,
-      `DISTINCT`, `DISTINCT ON` and `PARTITION BY` after it has resolved the names
-      and positions of the query. Adding them to the SQL text first would change
-      what `GROUP BY ALL`, `ORDER BY 2` or a named window means. `LIMIT` and
-      `OFFSET` become a filter on `row_number()` for each domain row.
+      subquery reads. A row number stands in for them when one cannot be a key: a
+      list, a struct, or a nullable type without a value to stand for NULL, such as
+      `BLOB`.
+    - The domain joins the subquery's `FROM` as one more table. `PlanSelectQuery`
+      adds the domain's keys (`DomainRows`) to `GROUP BY` and `DISTINCT`. `LIMIT`
+      and `OFFSET` become a filter on `row_number()` for each domain row.
     - An aggregate without `GROUP BY` is grouped by the domain, then joined to the
       domain again, so a combination without input still has its row and `COUNT` is
       0 there. `HAVING` and the `SELECT` list come after that join.
@@ -359,6 +357,25 @@ a top-level conjunct) fail cleanly with `ErrorCode::NotImplemented`.
       value with a placeholder for NULL and whether it is NULL, because NULL must
       equal NULL here. The subquery is then of form 4, 6 or 9 with those keys, or
       a plain left join when it has at most one row.
+
+    Two rules keep outer names apart from the subquery's own:
+    - `FindOuterReads` settles each name once, against the subquery's planned
+      tables. As in DuckDB, a name is the subquery's own column, then an alias of
+      its `SELECT` list, then an outer column. `QUALIFY` and an aggregate in
+      `HAVING` look for the outer column before the alias.
+    - After that an outer column has only a physical name. Outside `WHERE` it is an
+      `ExprKind::Outer`, a constant and not a column, so `GROUP BY ALL`, stars,
+      `USING` and the check for ungrouped columns do not see it.
+
+    A read from any other part of the subquery fails to bind. `RefuseOuterRead`
+    then finds the name in a query further out and says which part is at fault.
+
+    For `LATERAL` the outer rows are the tables to the left. In
+    `t, LATERAL (...) l LEFT JOIN x`, the comma binds last: `l` is planned for `t`,
+    joins `x`, and the result joins `t`. A condition that only reads the left tables
+    applies before the subquery is planned for them. The names of both sides are
+    known only afterwards, so `PlanLateralJoin` then checks it, and plans again
+    without it if it meant something else.
 
     The rewrite reads the outer rows twice. Several subqueries in one expression
     list all take their domains from the rows as they were before the first of them
@@ -371,12 +388,6 @@ a top-level conjunct) fail cleanly with `ErrorCode::NotImplemented`.
     Every step is an ordinary join, grouping, window or sort, so the memory limit,
     spilling and cancellation of those operators apply. With no equality between
     the domain and the subquery's tables, their join is a nested loop.
-
-    These fail with `NotImplemented`: `GROUPING SETS`; an outer column in a common
-    table expression, in a `RIGHT` or `FULL JOIN`, in a join in parentheses, or
-    under an outer join with `USING`; `LATERAL` with `USING`; a nested subquery that
-    names a `SELECT` alias of the query around it; and an aggregate that reads only
-    outer columns, which SQL evaluates in the outer query.
 
 ### 3.4 TPC-H Q01–Q22 verification contract
 

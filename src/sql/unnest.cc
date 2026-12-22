@@ -3,23 +3,24 @@
 // Correlated subqueries that equality joins cannot answer, and LATERAL.
 //
 // decorrelate.cc answers a subquery that compares its columns with outer columns by joining on
-// them. Any other use of an outer column goes through here: another comparison, an outer column
-// inside an aggregate, ORDER BY with LIMIT, GROUP BY, a window function, or a read from deeper
-// inside the subquery. Such a subquery is planned once for each distinct combination of the outer
-// columns it reads. Those combinations are its domain:
+// them. A SELECT that uses an outer column in another way goes through here: in another comparison,
+// in an aggregate, in its SELECT list, or together with GROUP BY or LIMIT. It is planned once for
+// each distinct combination of the outer columns it reads. Those combinations are its domain:
 //
 //   1. The domain is SELECT DISTINCT <the columns read> FROM <the outer rows>.
-//   2. The domain joins the FROM of the subquery, where its columns keep their outer names. The
-//      planner of a SELECT adds the domain's columns as keys to each GROUP BY, DISTINCT, window
-//      and LIMIT, after it has resolved the names and positions that the query wrote. So every
-//      combination has rows, groups and ranks of its own.
+//   2. The domain joins the FROM of the subquery. The planner of a SELECT adds the domain's keys to
+//      each GROUP BY, DISTINCT and LIMIT, so every combination has rows and groups of its own.
 //   3. The result joins back to the outer rows by equality on the domain's columns.
+//
+// Two rules keep a subquery's names apart from the outer ones. FindOuterReads settles every name
+// once, against the subquery's planned tables. After that an outer column has no name that a later
+// step could match, and outside WHERE it is an ExprKind::Outer, a constant and not a column.
 //
 // The rows that step 3 needs are ordinary rows of ordinary operators, so memory limits, spilling
 // and cancellation work as in any other join, grouping or sort.
 #include <algorithm>
 #include <limits>
-#include <set>
+#include <utility>
 
 #include "expression.h"
 #include "query.h"
@@ -50,326 +51,6 @@ std::shared_ptr<TableRefAst> PlannedTable(Relation rel, Position pos) {
   return out;
 }
 
-bool SameName(const std::string& a, const std::string& b) { return detail::FoldAscii(a) == detail::FoldAscii(b); }
-
-// ============================================================================
-// Which outer columns a subquery reads
-// ============================================================================
-
-// Calls `f` for every column reference in an expression or query, its subqueries included, until
-// one call returns true.
-template <class F>
-class AnyColumn {
- public:
-  explicit AnyColumn(F f) : f_(std::move(f)) {}
-  bool operator()(const ExprAst& e) {
-    if (e.kind == ExprKind::Column) return f_(e);
-    return In(e.args) || (e.filter && (*this)(*e.filter)) || (e.window && (*this)(*e.window)) ||
-           (e.subquery && (*this)(*e.subquery));
-  }
-  bool operator()(const QueryAst& q) {
-    if (In(q.order_by) || In(q.ctes)) return true;
-    if (const auto* s = std::get_if<SelectAst>(&q.body)) {
-      return In(s->items) || In(s->distinct_on) || (s->from && (*this)(*s->from)) || (s->where && (*this)(*s->where)) ||
-             In(s->group_by) || In(s->grouping_sets) || (s->having && (*this)(*s->having)) || In(s->windows) ||
-             (s->qualify && (*this)(*s->qualify));
-    }
-    if (const auto* op = std::get_if<SetOpAst>(&q.body)) return (*this)(*op->left) || (*this)(*op->right);
-    return In(std::get<ValuesAst>(q.body).rows);
-  }
-  bool operator()(const TableRefAst& ref) {
-    if (ref.kind == TableRefKind::Join) return (*this)(*ref.left) || (*this)(*ref.right) || (ref.on && (*this)(*ref.on));
-    return ref.subquery && (*this)(*ref.subquery);
-  }
-
- private:
-  bool operator()(const OrderAst& o) { return (*this)(o.expr); }
-  bool operator()(const SelectItemAst& it) { return (*this)(it.expr); }
-  bool operator()(const CteAst& c) { return (*this)(*c.query); }
-  bool operator()(const WindowAst& w) { return In(w.partition_by) || In(w.order_by); }
-  bool operator()(const NamedWindowAst& w) { return (*this)(w.spec); }
-  bool operator()(const std::vector<ExprAst>& list) { return In(list); }
-  template <class T>
-  bool In(const std::vector<T>& list) {
-    return std::ranges::any_of(list, [&](const T& x) { return (*this)(x); });
-  }
-  F f_;
-};
-
-class ReadsFinder {
- public:
-  ReadsFinder(PlannerState& st, const std::vector<ColumnRef>& outer) : st_(st), outer_(outer) {}
-
-  OuterReads Find(const QueryAst& q) {
-    OuterReads out;
-    // A cheap test by name alone. Most subqueries read nothing and stop here.
-    AnyColumn mentioned([&](const ExprAst& e) {
-      return e.physical.empty() ? ScopeHas(outer_, e)
-                                : std::ranges::find(outer_, e.physical, &ColumnRef::physical) != outer_.end();
-    });
-    if (!mentioned(q)) return out;
-    NoteQualifiers(q);
-    // Naming the tables of the subquery must not renumber the columns of the real plan.
-    const auto next_col_id = st_.next_col_id;
-    Visit(q);
-    st_.next_col_id = next_col_id;
-    out.columns.assign(used_.begin(), used_.end());
-    out.nested = nested_;
-    out.scope = std::move(top_scope_);
-    return out;
-  }
-
-  // Whether an expression over tables with the columns `scope` reads an outer column.
-  bool Reads(const ExprAst& expr, const std::vector<ColumnRef>& scope) {
-    scopes_.push_back({scope, {}});
-    used_.clear();
-    Visit(expr);
-    scopes_.pop_back();
-    return !used_.empty();
-  }
-
-  // Whether one of the common table expressions of `q` reads an outer column.
-  bool CtesRead(const QueryAst& q) {
-    NoteQualifiers(q);
-    used_.clear();
-    const auto next_col_id = st_.next_col_id;
-    const size_t names = PushCtes(q, true);
-    ctes_.resize(names);
-    st_.next_col_id = next_col_id;
-    return !used_.empty();
-  }
-
-  // Scope() needs the type of a subquery's column only where `name.field` in `q` could mean it.
-  void NoteQualifiers(const QueryAst& q) {
-    AnyColumn note([&](const ExprAst& e) {
-      if (!e.qualifier.empty()) qualifiers_.insert(detail::FoldAscii(e.qualifier));
-      return false;
-    });
-    (void)note(q);
-  }
-
-  // The columns of a FROM clause by name.
-  std::vector<ColumnRef> Scope(const TableRefAst* from) {
-    if (!from) return {};
-    if (from->planned) return from->planned->columns;
-    if (from->kind == TableRefKind::Join) {
-      return JoinScope(*from, Scope(from->left.get()), Scope(from->right.get()));
-    }
-    const Cte* cte = nullptr;
-    if (from->kind == TableRefKind::Table && from->catalog.empty() && from->schema.empty()) {
-      const auto found = std::ranges::find_if(ctes_.rbegin(), ctes_.rend(), [&](const Cte& c) { return SameName(c.name, from->name); });
-      if (found != ctes_.rend()) cte = &*found;
-    }
-    if (from->kind != TableRefKind::Subquery && !cte) return PlanFromClause(st_, from).columns;
-    auto names = !from->column_aliases.empty() ? from->column_aliases : cte ? cte->names : OutputNames(*from->subquery);
-    const std::string qualifier = from->alias.empty() ? from->name : from->alias;
-    std::vector<ColumnRef> out;
-    for (const auto& name : names) {
-      out.push_back({qualifier, detail::FoldAscii(qualifier), name, detail::FoldAscii(name), "", Type::Int64});
-    }
-    if (std::ranges::any_of(out, [&](const auto& c) { return qualifiers_.contains(c.folded_name); })) {
-      SetTypes(cte ? *cte->query : *from->subquery, out);
-    }
-    return out;
-  }
-
-  std::vector<std::string> OutputNames(const QueryAst& q) {
-    const size_t before = PushCtes(q, false);
-    std::vector<std::string> out;
-    if (const auto* s = std::get_if<SelectAst>(&q.body)) {
-      const auto scope = Scope(s->from.get());
-      for (const auto& it : s->items) {
-        if (it.expr.kind != ExprKind::Star) {
-          out.push_back(it.alias.empty() ? ExprDefaultName(it.expr, scope) : it.alias);
-          continue;
-        }
-        for (const auto& c : scope) {
-          const bool shown = it.expr.qualifier.empty() ? !c.hidden : SameName(c.qualifier, it.expr.qualifier);
-          const bool excluded = std::ranges::any_of(it.exclude, [&](const ExprAst& e) {
-            return SameName(e.text, c.name) && (e.qualifier.empty() || SameName(e.qualifier, c.qualifier));
-          });
-          if (!c.level && shown && !excluded) out.push_back(c.name);
-        }
-      }
-    } else if (const auto* op = std::get_if<SetOpAst>(&q.body)) {
-      out = OutputNames(*op->left);
-      if (op->by_name) {
-        for (auto& name : OutputNames(*op->right)) {
-          if (std::ranges::none_of(out, [&](const auto& other) { return SameName(name, other); })) {
-            out.push_back(std::move(name));
-          }
-        }
-      }
-    } else {
-      const auto& rows = std::get<ValuesAst>(q.body).rows;
-      for (size_t i = 0; !rows.empty() && i < rows[0].size(); ++i) out.push_back("col" + std::to_string(i + 1));
-    }
-    ctes_.resize(before);
-    return out;
-  }
-
- private:
-  // What the tables of a query provide, and the aliases of its SELECT list.
-  struct Names {
-    std::vector<ColumnRef> columns;
-    std::vector<std::string> aliases;
-  };
-  struct Cte {
-    std::string name;
-    std::vector<std::string> names;
-    const QueryAst* query;
-  };
-
-  static std::vector<ColumnRef> JoinScope(const TableRefAst& join, std::vector<ColumnRef> left,
-                                          std::vector<ColumnRef> right) {
-    const auto type = join.join_type;
-    if (type == JoinType::RightSemi || type == JoinType::RightAnti) return right;
-    if (type != JoinType::LeftSemi && type != JoinType::LeftAnti) std::ranges::move(right, std::back_inserter(left));
-    return left;
-  }
-
-  // Plans a subquery for the types of its columns. One that cannot be planned on its own reads
-  // the outer query itself, and its columns then count as structs, so that a name they could own
-  // is never taken for an outer column.
-  void SetTypes(const QueryAst& q, std::vector<ColumnRef>& columns) {
-    try {
-      const auto planned = PlanQuery(st_, q).columns;
-      for (size_t i = 0; i < columns.size() && i < planned.size(); ++i) columns[i].type = planned[i].type;
-    } catch (const EngineError&) {
-      for (auto& c : columns) c.type = Type::Struct({{"", Type::Int64, true, {}}});
-    }
-  }
-
-  size_t PushCtes(const QueryAst& q, bool visit) {
-    const size_t before = ctes_.size();
-    for (const auto& cte : q.ctes) {
-      if (visit) Nested([&] { Visit(*cte.query); });
-      ctes_.push_back({cte.name, cte.column_aliases.empty() ? OutputNames(*cte.query) : cte.column_aliases, cte.query.get()});
-    }
-    return before;
-  }
-
-  template <class V>
-  void Nested(V visit) {
-    ++depth_;
-    visit();
-    --depth_;
-  }
-
-  void Visit(const QueryAst& q) {
-    const size_t before = PushCtes(q, true);
-    if (const auto* s = std::get_if<SelectAst>(&q.body)) {
-      Visit(*s, q.order_by);
-    } else if (const auto* op = std::get_if<SetOpAst>(&q.body)) {
-      Nested([&] { Visit(*op->left); Visit(*op->right); });
-    } else {
-      Nested([&] { for (const auto& row : std::get<ValuesAst>(q.body).rows) for (const auto& e : row) Visit(e); });
-    }
-    ctes_.resize(before);
-  }
-
-  void Visit(const SelectAst& select, const std::vector<OrderAst>& order_by) {
-    std::vector<ColumnRef> scope;
-    if (select.from) Nested([&] { scope = VisitFrom(*select.from); });
-    if (!depth_) top_scope_ = scope;
-    // A name that the SELECT list defines is that before it is an outer column.
-    const SelectAst s = ResolveSubqueryAliases(select, scope);
-    scopes_.push_back({std::move(scope), {}});
-    for (const auto& it : s.items) scopes_.back().aliases.push_back(detail::FoldAscii(it.alias));
-    for (const auto& it : s.items) Visit(it.expr);
-    if (s.where) Visit(*s.where);
-    if (s.having) Visit(*s.having);
-    if (s.qualify) Visit(*s.qualify);
-    for (const auto& w : s.windows) Visit(w.spec);
-    // ResolveSubqueryAliases leaves a name on its own to the clause that has it.
-    auto visit_name = [&](const ExprAst& e) {
-      const bool alias = e.kind == ExprKind::Column && e.qualifier.empty() && e.physical.empty() &&
-                         std::ranges::any_of(s.items, [&](const auto& it) { return SameName(it.alias, e.text); });
-      if (!alias) Visit(e);
-    };
-    for (const auto& e : s.distinct_on) visit_name(e);
-    for (const auto& e : s.group_by) visit_name(e);
-    for (const auto& set : s.grouping_sets) for (const auto& e : set) visit_name(e);
-    for (const auto& o : order_by) {
-      if (o.expr.kind == ExprKind::Star) continue;  // ORDER BY ALL
-      ExprAst key = o.expr;
-      if (key.kind != ExprKind::Column) ResolveAliases(key, s.items, scopes_.back().columns);
-      visit_name(key);
-    }
-    scopes_.pop_back();
-  }
-
-  // Visits a FROM clause and returns its columns. ON sees both sides of its join, a LATERAL
-  // subquery the tables on its left, and any other subquery none of its neighbors.
-  std::vector<ColumnRef> VisitFrom(const TableRefAst& ref) {
-    if (ref.kind != TableRefKind::Join) {
-      if (ref.subquery) Visit(*ref.subquery);
-      return Scope(&ref);
-    }
-    auto left = VisitFrom(*ref.left);
-    std::vector<ColumnRef> right;
-    if (ref.right->lateral) {
-      scopes_.push_back({left, {}});
-      right = VisitFrom(*ref.right);
-      scopes_.pop_back();
-    } else {
-      right = VisitFrom(*ref.right);
-    }
-    if (ref.on) {
-      scopes_.push_back({left, {}});
-      scopes_.back().columns.insert(scopes_.back().columns.end(), right.begin(), right.end());
-      Visit(*ref.on);
-      scopes_.pop_back();
-    }
-    return JoinScope(ref, std::move(left), std::move(right));
-  }
-
-  void Visit(const WindowAst& w) {
-    for (const auto& p : w.partition_by) Visit(p);
-    for (const auto& o : w.order_by) Visit(o.expr);
-  }
-
-  void Visit(const ExprAst& e) {
-    if (e.kind == ExprKind::Column) return Reference(e);
-    for (const auto& a : e.args) Visit(a);
-    if (e.filter) Visit(*e.filter);
-    if (e.window) Visit(*e.window);
-    if (e.subquery) Nested([&] { Visit(*e.subquery); });
-  }
-
-  void Use(const ColumnRef* c) {
-    used_.insert(static_cast<size_t>(c - outer_.data()));
-    nested_ = nested_ || depth_ > 0;
-  }
-
-  void Reference(const ExprAst& e) {
-    if (!e.physical.empty()) {
-      const auto found = std::ranges::find(outer_, e.physical, &ColumnRef::physical);
-      if (found != outer_.end()) Use(&*found);
-      return;
-    }
-    if (std::ranges::any_of(scopes_, [&](const auto& scope) { return ScopeHas(scope.columns, e); })) return;
-    if (!ScopeHas(outer_, e)) return;
-    for (size_t i = 0; e.qualifier.empty() && i + 1 < scopes_.size(); ++i) {
-      if (std::ranges::find(scopes_[i].aliases, detail::FoldAscii(e.text)) != scopes_[i].aliases.end()) {
-        Fail(e.pos, "a subquery cannot use the alias '" + e.text + "' of the query around it", ErrorCode::NotImplemented);
-      }
-    }
-    if (const auto* c = FindColumn(outer_, e).column) return Use(c);
-    (void)ResolveColumn(outer_, e.qualifier, e.text, e.pos);  // ambiguous
-  }
-
-  PlannerState& st_;
-  const std::vector<ColumnRef>& outer_;
-  std::vector<Names> scopes_;
-  std::vector<Cte> ctes_;
-  std::vector<ColumnRef> top_scope_;
-  std::set<std::string> qualifiers_;
-  std::set<size_t> used_;
-  int depth_ = 0;
-  bool nested_ = false;
-};
-
 // ============================================================================
 // The domain, and the join back to the outer rows
 // ============================================================================
@@ -388,6 +69,14 @@ std::optional<Expr> NullPlaceholder(Type type) {
       return Lit(int64_t{0}).Cast(type);
     default: return std::nullopt;
   }
+}
+
+// A column that only its physical name can reach.
+ColumnRef Nameless(ColumnRef c) {
+  c.folded_name.clear();
+  c.folded_qualifier.clear();
+  c.hidden = true;
+  return c;
 }
 
 Domain MakeDomain(PlannerState& st, Relation& outer, const std::vector<size_t>& columns) {
@@ -413,6 +102,7 @@ Domain MakeDomain(PlannerState& st, Relation& outer, const std::vector<size_t>& 
   }
   std::vector<ColumnRef> read;
   std::vector<KeyColumn> keys;
+  std::map<std::string, std::string> names;
   std::vector<Expr> proj;
   if (!distinct) {
     // A list or struct cannot be a key. Number the outer rows and plan the subquery for each one.
@@ -420,8 +110,7 @@ Domain MakeDomain(PlannerState& st, Relation& outer, const std::vector<size_t>& 
     outer.query = source = outer.query.Window({}, {}, {RowNumber().Alias(row)});
     outer.columns.push_back(HiddenColumn(row, Type::Int64, false));
     proj.push_back(Col(row).Alias(inner));
-    read.push_back(HiddenColumn(inner, Type::Int64, false));
-    read.back().level = 1;
+    read.push_back(Nameless(HiddenColumn(inner, Type::Int64, false)));
     keys.push_back({row, inner, Type::Int64, false});
   }
   for (size_t i = 0; i < columns.size(); ++i) {
@@ -429,13 +118,13 @@ Domain MakeDomain(PlannerState& st, Relation& outer, const std::vector<size_t>& 
     const std::string inner = st.FreshCol("__dc");
     proj.push_back(Col(c.physical).Alias(inner));
     if (distinct) keys.push_back({c.physical, inner, c.type, nullable[i]});
+    names.emplace(c.physical, inner);
     c.physical = inner;
-    ++c.level;
-    read.push_back(std::move(c));
+    read.push_back(Nameless(std::move(c)));
   }
   Query rows = source.Select(std::move(proj));
   if (distinct) rows = rows.Distinct();
-  return {{detail::QueryAccess::ReadWhole(rows), std::move(read)}, std::move(keys)};
+  return {{detail::QueryAccess::ReadWhole(rows), std::move(read)}, std::move(names), std::move(keys)};
 }
 
 // The key columns in a form in which two NULLs are equal.
@@ -488,8 +177,6 @@ struct Rows {
   bool single = false;  // at most one for each row of the domain
 };
 
-Rows PlanRows(PlannerState& st, const QueryAst& q, const Domain& domain);
-
 ExprAst And(ExprAst a, ExprAst b) {
   ExprAst out;
   out.kind = ExprKind::Binary;
@@ -513,125 +200,83 @@ ExprAst KeysEqual(const std::vector<std::string>& left, const std::vector<std::s
   return *out;
 }
 
-// The rows of a subquery in FROM under the names of its alias, with the keys that join them to the
-// rows they were planned for. `outer` gets the same keys.
-struct KeyedTable {
-  Relation rel;
-  std::vector<std::string> outer_keys, keys;
-};
-KeyedTable PlanTableFor(PlannerState& st, const TableRefAst& ref, Relation& outer, const std::vector<size_t>& reads) {
-  const Domain domain = MakeDomain(st, outer, reads);
-  Rows rows = PlanRows(st, *ref.subquery, domain);
-  auto outer_keys = OuterKeys(st, outer, domain);
-  auto keys = AddColumns(st, rows.rel.query, JoinKeys(domain.keys, rows.keys));
-  const auto& aliases = ref.column_aliases;
-  if (!aliases.empty() && aliases.size() != rows.rel.columns.size()) {
-    Fail(ref.pos, "column alias list has " + std::to_string(aliases.size()) + " names, expected " +
-                      std::to_string(rows.rel.columns.size()));
+// An aggregate that reads only outer columns is one of the outer query, which SQL evaluates there.
+void RefuseOuterAggregates(const ExprAst& ast, const Domain& domain) {
+  if (!IsAggregateCall(ast)) {
+    for (const auto& a : ast.args) RefuseOuterAggregates(a, domain);
+    return;
   }
-  std::vector<Expr> proj;
-  std::vector<ColumnRef> columns;
-  for (size_t i = 0; i < rows.rel.columns.size(); ++i) {
-    ColumnRef c = rows.rel.columns[i];
-    const std::string physical = st.FreshCol("__c");
-    proj.push_back(Col(c.physical).Alias(physical));
-    c.physical = physical;
-    c.qualifier = ref.alias;
-    c.folded_qualifier = detail::FoldAscii(c.qualifier);
-    if (!aliases.empty()) c.name = aliases[i];
-    c.folded_name = detail::FoldAscii(c.name);
-    columns.push_back(std::move(c));
+  bool own = false, outer = false;
+  ForEachColumn(ast, [&](const ExprAst& c) { (domain.names.contains(c.physical) ? outer : own) = true; });
+  if (outer && !own) {
+    Fail(ast.pos, "an aggregate that reads only columns of the outer query belongs to the outer query, "
+                  "which is not supported", ErrorCode::NotImplemented);
   }
-  for (const auto& key : keys) proj.push_back(Col(key));
-  return {{rows.rel.query.Select(std::move(proj)), std::move(columns)}, std::move(outer_keys), std::move(keys)};
 }
 
-// Adds the domain to a FROM clause, on the left of everything that can read it.
-class DomainInFrom {
- public:
-  DomainInFrom(PlannerState& st, const Domain& domain, const QueryAst& q, SelectAst& sel)
-      : finder_(st, domain.rel.columns), st_(st), base_(domain.rel), sel_(sel), leaf_(std::make_shared<TableRefAst>()) {
-    finder_.NoteQualifiers(q);
-    leaf_->pos = sel.pos;
-    sel.from = Attach(sel.from.get());
-    leaf_->planned = std::make_shared<const Relation>(std::move(base_));
+void RefuseForms(const OuterReads& reads, const Domain& domain) {
+  const auto& s = reads.sel;
+  auto refuse = [&](const std::string& form) {
+    Fail(s.pos, form + " is not supported in this correlated subquery", ErrorCode::NotImplemented);
+  };
+  if (s.qualify) refuse("QUALIFY");
+  if (!s.windows.empty()) refuse("WINDOW");
+  if (!s.distinct_on.empty()) refuse("DISTINCT ON");
+  if (!s.grouping_sets.empty()) refuse("GROUPING SETS, ROLLUP or CUBE");
+  auto check = [&](const ExprAst& e) {
+    if (ContainsWindow(e)) refuse("a window function");
+    RefuseOuterAggregates(e, domain);
+  };
+  for (const auto& it : s.items) check(it.expr);
+  if (s.having) {
+    check(*s.having);
+    // DuckDB groups by such a column too, and then finds no group where there are no rows.
+    ForEachColumn(*s.having, [&](const ExprAst& c) {
+      if (s.group_by_all && domain.names.contains(c.physical)) refuse("GROUP BY ALL with an outer column in HAVING");
+    });
   }
+  for (const auto& o : reads.order_by) check(o.expr);
+}
 
- private:
-  std::shared_ptr<TableRefAst> Attach(const TableRefAst* from) {
-    if (!from) return leaf_;
-    if (from->kind != TableRefKind::Join) return Before(*from);
-    const auto type = from->join_type;
-    const bool inner = type == JoinType::Inner || type == JoinType::Cross;
-    if (!Reads(*from) && (!inner || !from->using_cols.empty())) return Before(*from);
-    if (!inner && type != JoinType::Left && type != JoinType::LeftSemi && type != JoinType::LeftAnti) {
-      Fail(from->pos, "a RIGHT or FULL JOIN in a correlated subquery cannot read the outer query",
-           ErrorCode::NotImplemented);
-    }
-    if (from->right->kind == TableRefKind::Join && Reads(*from->right)) {
-      Fail(from->right->pos, "a join in parentheses in a correlated subquery cannot read the outer query",
-           ErrorCode::NotImplemented);
-    }
-    auto out = std::make_shared<TableRefAst>(*from);
-    out->left = Attach(from->left.get());
-    JoinTable(*out, *from->right);
-    return out;
-  }
+Rows PlanRows(PlannerState& st, const QueryAst& q, const OuterReads& reads, const Domain& domain) {
+  RefuseForms(reads, domain);
+  SelectAst sel = reads.sel;
+  std::vector<OrderAst> order_by = reads.order_by;
+  std::map<std::string, std::string> texts;  // the outer columns as they were declared
+  for (const auto& c : domain.rel.columns) texts.emplace(c.physical, c.name);
+  const auto rename = [&](ExprAst& c, ExprKind kind) {
+    const auto found = domain.names.find(c.physical);
+    if (found == domain.names.end()) return;
+    c.physical = found->second;
+    c.text = texts.at(c.physical);
+    c.kind = kind;
+  };
+  const auto constant = [&](ExprAst& c) { rename(c, ExprKind::Outer); };
+  // WHERE joins the domain to the tables, so there it is a table like any other.
+  if (sel.where) ForEachColumn(*sel.where, [&](ExprAst& c) { rename(c, ExprKind::Column); });
+  for (auto& it : sel.items) ForEachColumn(it.expr, constant);
+  for (auto& g : sel.group_by) ForEachColumn(g, constant);
+  if (sel.having) ForEachColumn(*sel.having, constant);
+  for (auto& o : order_by) ForEachColumn(o.expr, constant);
 
-  // Whether an ON or a subquery of a FROM clause reads the outer query.
-  bool Reads(const TableRefAst& ref) {
-    if (ref.kind != TableRefKind::Join) return !TableReads(ref).empty();
-    return Reads(*ref.left) || Reads(*ref.right) || (ref.on && finder_.Reads(*ref.on, finder_.Scope(&ref)));
+  DomainRows rows{domain, {}, !sel.from};
+  for (const auto& key : domain.keys) rows.keys.push_back(key.inner);
+  auto leaf = PlannedTable(domain.rel, sel.pos);
+  if (sel.from) {
+    auto both = std::make_shared<TableRefAst>();
+    both->kind = TableRefKind::Join;
+    both->pos = sel.pos;
+    both->join_type = JoinType::Cross;
+    both->comma_join = true;
+    both->left = std::move(leaf);
+    both->right = std::move(sel.from);
+    sel.from = std::move(both);
+  } else {
+    sel.from = std::move(leaf);
   }
-  std::vector<size_t> TableReads(const TableRefAst& ref) {
-    if (!ref.subquery) return {};
-    return ReadsFinder(st_, base_.columns).Find(*ref.subquery).columns;
-  }
-
-  std::shared_ptr<TableRefAst> Before(const TableRefAst& ref) {
-    auto out = std::make_shared<TableRefAst>();
-    out->kind = TableRefKind::Join;
-    out->pos = ref.pos;
-    out->join_type = JoinType::Cross;
-    out->comma_join = true;
-    out->left = leaf_;
-    JoinTable(*out, ref);
-    return out;
-  }
-
-  // Sets the right side of `join`. A subquery that reads the outer query without LATERAL does not
-  // see the other tables, so it is planned for the domain alone and joins it on the domain's keys.
-  void JoinTable(TableRefAst& join, const TableRefAst& table) {
-    join.right = std::make_shared<TableRefAst>(table);
-    const auto reads = table.lateral || table.kind == TableRefKind::Join ? std::vector<size_t>{} : TableReads(table);
-    if (reads.empty()) return;
-    auto planned = PlanTableFor(st_, table, base_, reads);
-    for (const auto& key : planned.keys) {
-      const auto& fields = planned.rel.query.schema().fields;
-      planned.rel.columns.push_back(HiddenColumn(key, std::ranges::find(fields, key, &Field::name)->type, false));
-    }
-    join.right = PlannedTable(std::move(planned.rel), table.pos);
-    ExprAst on = KeysEqual(planned.keys, planned.outer_keys, table.pos);
-    const bool inner = join.join_type == JoinType::Inner || join.join_type == JoinType::Cross;
-    if (!join.using_cols.empty()) {
-      if (!inner) {
-        Fail(join.pos, "an outer join with USING in a correlated subquery cannot read the outer query",
-             ErrorCode::NotImplemented);
-      }
-      sel_.where = sel_.where ? And(std::move(on), std::move(*sel_.where)) : std::move(on);
-      return;
-    }
-    if (join.join_type == JoinType::Cross) join.join_type = JoinType::Inner;
-    join.comma_join = false;
-    join.on = join.on ? And(std::move(on), std::move(*join.on)) : std::move(on);
-  }
-
-  ReadsFinder finder_;
-  PlannerState& st_;
-  Relation base_;
-  SelectAst& sel_;
-  std::shared_ptr<TableRefAst> leaf_;
-};
+  Relation rel = PlanSelectForDomain(st, sel, order_by, q.limit, q.offset, rows);
+  return {std::move(rel), std::move(rows.keys), rows.single};
+}
 
 QueryAst SelectQuery(SelectAst select) {
   QueryAst out;
@@ -647,184 +292,24 @@ SelectItemAst Item(ExprAst expr, std::string alias) {
   return out;
 }
 
-// `SELECT *` from planned rows and their keys, to use as one side of a set operation. `names` are
-// the keys' names in it.
-std::shared_ptr<QueryAst> RowsQuery(Rows rows, const std::vector<std::string>& names, Position pos) {
-  for (size_t i = 0; i < names.size(); ++i) {
-    const auto& fields = rows.rel.query.schema().fields;
-    auto c = HiddenColumn(rows.keys[i], std::ranges::find(fields, rows.keys[i], &Field::name)->type, true);
-    c.hidden = false;
-    c.name = names[i];
-    c.folded_name = detail::FoldAscii(c.name);
-    rows.rel.columns.push_back(std::move(c));
-  }
-  SelectAst s;
-  s.pos = pos;
-  s.from = PlannedTable(std::move(rows.rel), pos);
-  ExprAst star;
-  star.kind = ExprKind::Star;
-  star.pos = pos;
-  s.items.push_back(Item(std::move(star), ""));
-  return std::make_shared<QueryAst>(SelectQuery(std::move(s)));
-}
-
-Rows PlanSetOpRows(PlannerState& st, const SetOpAst& op, const QueryAst& q, const Domain& domain) {
-  Rows left = PlanRows(st, *op.left, domain), right = PlanRows(st, *op.right, domain);
-  if (!op.by_name && left.rel.columns.size() != right.rel.columns.size()) {
-    Fail(op.pos, "set operation inputs must have the same number of columns (" +
-                     std::to_string(left.rel.columns.size()) + " vs " + std::to_string(right.rel.columns.size()) + ")");
-  }
-  std::vector<std::string> names;  // the same on both sides, for BY NAME
-  for (size_t i = 0; i < left.keys.size(); ++i) names.push_back(st.FreshCol("__dk"));
-  SetOpAst both = op;
-  both.left = RowsQuery(std::move(left), names, op.pos);
-  both.right = RowsQuery(std::move(right), names, op.pos);
-  QueryAst query;
-  query.pos = q.pos;
-  query.body = std::move(both);
-  Relation rel = PlanQuery(st, query);
-  std::vector<std::string> keys;
-  for (const auto& name : names) {
-    const auto key = std::ranges::find(rel.columns, name, &ColumnRef::name);
-    keys.push_back(key->physical);
-    rel.columns.erase(key);
-  }
-  const size_t own = rel.columns.size();
-  std::vector<SortKey> order;
-  for (const auto& o : ExpandOrderByAll(q.order_by, own)) {
-    const ColumnRef* c = nullptr;
-    if (o.expr.kind == ExprKind::Number && !o.expr.flag) {
-      const int64_t position = ParseSqlInt64(o.expr.text, o.expr.pos);
-      if (position < 1 || static_cast<size_t>(position) > own) Fail(o.expr.pos, "ORDER BY position out of range");
-      c = &rel.columns[static_cast<size_t>(position - 1)];
-    } else {
-      c = ResolveColumn(rel.columns, o.expr.qualifier, o.expr.text, o.expr.pos);
-    }
-    order.push_back({c->physical, o.descending, o.nulls_first});
-  }
-  if (q.limit || q.offset) rel.query = LimitForDomain(st, rel.query, keys, std::move(order), q.limit, q.offset);
-  return {{std::move(rel.query), std::move(rel.columns)}, std::move(keys), q.limit && *q.limit <= 1};
-}
-
-// VALUES as the UNION ALL of a SELECT for each row.
-QueryAst ValuesAsSelects(const ValuesAst& values) {
-  std::shared_ptr<QueryAst> out;
-  for (const auto& row : values.rows) {
-    if (row.size() != values.rows[0].size()) Fail(values.pos, "all VALUES rows must have the same number of columns");
-    SelectAst s;
-    s.pos = values.pos;
-    for (size_t i = 0; i < row.size(); ++i) s.items.push_back(Item(row[i], "col" + std::to_string(i + 1)));
-    auto next = std::make_shared<QueryAst>(SelectQuery(std::move(s)));
-    if (!out) {
-      out = std::move(next);
-      continue;
-    }
-    SetOpAst both;
-    both.pos = values.pos;
-    both.left = std::move(out);
-    both.right = std::move(next);
-    out = std::make_shared<QueryAst>();
-    out->pos = values.pos;
-    out->body = std::move(both);
-  }
-  if (!out) Fail(values.pos, "VALUES requires at least one row");
-  return *out;
-}
-
-Rows PlanRows(PlannerState& st, const QueryAst& q, const Domain& domain) {
-  if (!q.ctes.empty() && ReadsFinder(st, domain.rel.columns).CtesRead(q)) {
-    Fail(q.pos, "a common table expression in a correlated subquery cannot read the outer query",
-         ErrorCode::NotImplemented);
-  }
-  const CteScope ctes(st, q.ctes);
-  if (const auto* op = std::get_if<SetOpAst>(&q.body)) return PlanSetOpRows(st, *op, q, domain);
-  if (const auto* values = std::get_if<ValuesAst>(&q.body)) {
-    QueryAst selects = ValuesAsSelects(*values);
-    selects.order_by = q.order_by;
-    selects.limit = q.limit;
-    selects.offset = q.offset;
-    return PlanRows(st, selects, domain);
-  }
-  SelectAst sel = std::get<SelectAst>(q.body);
-  DomainRows rows{domain, {}, !sel.from};
-  for (const auto& key : domain.keys) rows.keys.push_back(key.inner);
-  DomainInFrom(st, domain, q, sel);
-  Relation rel = PlanSelectForDomain(st, sel, q, rows);
-  return {std::move(rel), std::move(rows.keys), rows.single};
-}
-
 }  // namespace
 
 void KeepOuterRows(Relation& rel) {
   if (!rel.added || !SameQuery(rel.query, rel.added->after)) rel.added = {rel.query, rel.query};
 }
 
-void PartitionByDomain(ExprAst& ast, const Domain& domain) {
-  for (auto& a : ast.args) PartitionByDomain(a, domain);
-  if (!ast.window) return;
-  ast.window = std::make_shared<WindowAst>(*ast.window);
-  for (const auto& key : domain.keys) ast.window->partition_by.push_back(PhysicalColumn(key.inner, ast.pos));
-}
-
-void RejectOuterAggregates(const ExprAst& ast, const std::vector<ColumnRef>& cols) {
-  if (!IsAggregateCall(ast)) {
-    for (const auto& a : ast.args) RejectOuterAggregates(a, cols);
-    if (ast.window) {
-      for (const auto& p : ast.window->partition_by) RejectOuterAggregates(p, cols);
-      for (const auto& o : ast.window->order_by) RejectOuterAggregates(o.expr, cols);
-    }
-    return;
-  }
-  bool own = false, outer = false;
-  AnyColumn note([&](const ExprAst& e) {
-    if (const auto* c = FindColumn(cols, e).column; c && e.physical.empty()) (c->level ? outer : own) = true;
-    return false;
-  });
-  (void)note(ast);
-  if (outer && !own) {
-    Fail(ast.pos, "an aggregate that reads only columns of the outer query belongs to the outer query, "
-                  "which is not supported", ErrorCode::NotImplemented);
-  }
-}
-
-void CheckGroupedReads(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& before,
-                       const GroupEnv& group) {
-  for (const auto& a : ast.args) CheckGroupedReads(st, a, before, group);
-  if (!ast.subquery) return;
-  for (const size_t i : FindOuterReads(st, *ast.subquery, before).columns) {
-    const auto& c = before[i];
-    const bool grouped = std::ranges::any_of(group.keys, [&](const auto& key) {
-      if (!key.ast || key.ast->kind != ExprKind::Column) return false;
-      const auto* column = key.ast->physical.empty() ? FindColumn(before, *key.ast).column : nullptr;
-      return column ? column->physical == c.physical : key.ast->physical == c.physical;
-    });
-    if (!c.level && !grouped) {
-      Fail(ast.pos, "column '" + c.name + "' must appear in the GROUP BY clause or be used in an aggregate function");
-    }
-  }
-}
-
 void RestoreEmptyGroups(PlannerState& st, Relation& rel, const DomainRows& rows, const GroupEnv& group) {
-  // The domain under the names that its columns have as group keys.
-  std::vector<Expr> proj;
-  std::set<std::string> from_domain;
-  for (const auto& c : rows.domain.rel.columns) {
-    for (const auto& key : group.keys) {
-      if (!key.ast || key.ast->physical != c.physical) continue;
-      proj.push_back(Col(c.physical).Alias(key.physical));
-      from_domain.insert(key.physical);
-      break;
-    }
-  }
-  Query left = rows.domain.rel.query.Select(std::move(proj));
+  Query left = rows.domain.rel.query;
   const auto left_keys = AddColumns(st, left, JoinKeys(rows.domain.keys, rows.keys));
   Query right = rel.query;
   const auto right_keys = AddColumns(st, right, JoinKeys(rows.domain.keys, rows.keys));
   std::vector<Expr> values, out;
   for (const auto& c : rel.columns) {
+    const bool outer = std::ranges::find(rows.domain.rel.columns, c.physical, &ColumnRef::physical) !=
+                       rows.domain.rel.columns.end();
     const auto agg = std::ranges::find(group.aggs, c.physical, &AggBinding::physical);
     const bool counts = agg != group.aggs.end() && agg->is_count;
-    if (!from_domain.contains(c.physical)) values.push_back(Col(c.physical));
+    if (!outer) values.push_back(Col(c.physical));
     out.push_back(counts ? Coalesce({Col(c.physical), Lit(int64_t{0})}).Alias(c.physical) : Col(c.physical));
   }
   for (const auto& key : right_keys) values.push_back(Col(key));
@@ -844,13 +329,9 @@ Query LimitForDomain(PlannerState& st, const Query& query, const std::vector<std
   return ranked;
 }
 
-OuterReads FindOuterReads(PlannerState& st, const QueryAst& sub, const std::vector<ColumnRef>& outer) {
-  return ReadsFinder(st, outer).Find(sub);
-}
-
 Unnested UnnestSubquery(PlannerState& st, Relation& outer, const QueryAst& sub, const OuterReads& reads) {
   const Domain domain = MakeDomain(st, outer, reads.columns);
-  Rows rows = PlanRows(st, sub, domain);
+  Rows rows = PlanRows(st, sub, reads, domain);
   Unnested out;
   out.single_row = rows.single;
   out.outer_keys = OuterKeys(st, outer, domain);
@@ -903,73 +384,217 @@ ExprAst JoinSingleRow(PlannerState& st, Relation& outer, const Unnested& sub, Po
   return PhysicalColumn(physical, pos);
 }
 
-Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereConjuncts& where) {
-  const auto type = join.join_type;
-  if (type != JoinType::Inner && type != JoinType::Cross && type != JoinType::Left) {
-    Fail(join.pos, "a LATERAL join must be INNER or LEFT");
-  }
-  if (!join.using_cols.empty()) Fail(join.pos, "a LATERAL join with USING is not supported", ErrorCode::NotImplemented);
-  // A condition on the left tables alone removes rows before the subquery is planned for them. A
-  // name that the subquery defines as well is its own, or ambiguous.
-  static const std::vector<ColumnRef> no_columns;
-  ReadsFinder finder(st, no_columns);
-  const auto next_col_id = st.next_col_id;
-  const auto left_names = finder.Scope(join.left.get());
-  auto defined = join.right->column_aliases;
-  if (defined.empty()) defined = finder.OutputNames(*join.right->subquery);
-  auto preds = where(finder.Scope(&join));
-  st.next_col_id = next_col_id;
-  std::vector<ExprAst> below, above;
-  for (auto& p : preds) {
-    bool named = false;
-    AnyColumn elsewhere([&](const ExprAst& e) {
-      named = true;
-      return !e.physical.empty() || !ScopeHas(left_names, e) || SameName(e.qualifier, join.right->alias) ||
-             std::ranges::any_of(defined, [&](const auto& name) {
-               return SameName(name, e.qualifier.empty() ? e.text : e.qualifier);
-             });
-    });
-    const bool left_only = !ContainsSubquery(p) && !elsewhere(p) && named;
-    (left_only ? below : above).push_back(std::move(p));
-  }
-  Relation left = PlanFromWithPredicates(st, *join.left, std::move(below));
-  const auto reads = FindOuterReads(st, *join.right->subquery, left.columns);
-  if (reads.columns.empty()) {
-    TableRefAst plain = join;
-    plain.left = PlannedTable(std::move(left), join.pos);
-    plain.right = std::make_shared<TableRefAst>(*join.right);
-    plain.right->lateral = false;
-    return PlanFromWithPredicates(st, plain, std::move(above));
-  }
+// ============================================================================
+// LATERAL
+// ============================================================================
 
-  std::vector<ColumnRef> columns = left.columns;
-  auto table = PlanTableFor(st, *join.right, left, reads.columns);
-  for (auto& c : table.rel.columns) {
-    c.nullable = c.nullable || type == JoinType::Left;
+namespace {
+
+const TableRefAst& FirstTable(const TableRefAst& ref) {
+  return ref.kind == TableRefKind::Join ? FirstTable(*ref.left) : ref;
+}
+
+// `ref` with its first table replaced.
+std::shared_ptr<TableRefAst> WithFirstTable(const TableRefAst& ref, std::shared_ptr<TableRefAst> table) {
+  if (ref.kind != TableRefKind::Join) return table;
+  auto out = std::make_shared<TableRefAst>(ref);
+  out->left = WithFirstTable(*ref.left, std::move(table));
+  return out;
+}
+
+// The column that `ast` names in `cols`, or the struct column it reads a field of. Null if there is
+// none or more than one.
+const ColumnRef* NamedColumn(const std::vector<ColumnRef>& cols, const ExprAst& ast) {
+  if (!ast.physical.empty()) {
+    const auto found = std::ranges::find(cols, ast.physical, &ColumnRef::physical);
+    return found == cols.end() ? nullptr : &*found;
+  }
+  if (const auto* c = ResolveColumn(cols, ast.qualifier, ast.text, ast.pos, true)) return c;
+  if (ast.qualifier.empty()) return nullptr;
+  const auto* c = ResolveColumn(cols, "", ast.qualifier, ast.pos, true);
+  return c && c->type.id() == TypeId::kStruct ? c : nullptr;
+}
+
+// The conditions of `where` that a relation with the columns `cols` can evaluate on its own. A name
+// that is not among them can be an alias here and a column of another table later, so a condition
+// that does not bind is only one to leave for later.
+std::vector<ExprAst> ConditionsOn(PlannerState& st, const std::vector<ColumnRef>& cols, const WhereConjuncts& where) {
+  std::vector<ExprAst> out;
+  if (st.inferred_params) return out;  // binding records the types of parameters
+  try {
+    for (auto& p : where(cols)) {
+      bool some = false, all = !ContainsSubquery(p);
+      ForEachColumn(p, [&](const ExprAst& c) {
+        some = true;
+        all = all && NamedColumn(cols, c);
+      });
+      if (!some || !all) continue;
+      (void)CoerceTo(st, BindExpr(st, p, cols, nullptr, nullptr, Type::Boolean), Type::Boolean, p.pos);
+      out.push_back(std::move(p));
+    }
+  } catch (const EngineError&) {
+  }
+  return out;
+}
+
+// The rows of a LATERAL subquery under the names of its alias, with the keys that join them to the
+// rows they were planned for. `left` gets the same keys. The keys are columns without a name. Null
+// if the subquery does not read `left`.
+struct KeyedTable {
+  Relation rel;
+  std::vector<std::string> outer_keys, keys;
+};
+std::optional<KeyedTable> PlanKeyedTable(PlannerState& st, const TableRefAst& ref, Relation& left, OuterScope& scope) {
+  const auto& sub = *ref.subquery;
+  if (!std::holds_alternative<SelectAst>(sub.body)) return std::nullopt;
+  const CteScope ctes = scope.PlanCtes(sub);
+  const auto reads = FindOuterReads(sub, scope.PlanFrom(sub).columns, left.columns);
+  if (reads.columns.empty()) return std::nullopt;
+  const Domain domain = MakeDomain(st, left, reads.columns);
+  Rows rows = PlanRows(st, sub, reads, domain);
+  auto outer_keys = OuterKeys(st, left, domain);
+  auto keys = AddColumns(st, rows.rel.query, JoinKeys(domain.keys, rows.keys));
+  const auto& aliases = ref.column_aliases;
+  if (!aliases.empty() && aliases.size() != rows.rel.columns.size()) {
+    Fail(ref.pos, "column alias list has " + std::to_string(aliases.size()) + " names, expected " +
+                      std::to_string(rows.rel.columns.size()));
+  }
+  std::vector<Expr> proj;
+  std::vector<ColumnRef> columns;
+  for (size_t i = 0; i < rows.rel.columns.size(); ++i) {
+    ColumnRef c = rows.rel.columns[i];
+    const std::string physical = st.FreshCol("__c");
+    proj.push_back(Col(c.physical).Alias(physical));
+    c.physical = physical;
+    c.qualifier = ref.alias;
+    c.folded_qualifier = detail::FoldAscii(c.qualifier);
+    if (!aliases.empty()) c.name = aliases[i];
+    c.folded_name = detail::FoldAscii(c.name);
     columns.push_back(std::move(c));
   }
-  const Query& right = table.rel.query;
+  for (size_t i = 0; i < keys.size(); ++i) {
+    proj.push_back(Col(keys[i]));
+    const auto& outer_key = left.columns[left.columns.size() - keys.size() + i];
+    columns.push_back(Nameless(HiddenColumn(keys[i], outer_key.type, false)));
+  }
+  return KeyedTable{{rows.rel.query.Select(std::move(proj)), std::move(columns)}, std::move(outer_keys), std::move(keys)};
+}
+
+// Joins the rows of `left` to `right`, which holds the rows of a LATERAL subquery planned for them.
+Relation JoinKeyedTable(PlannerState& st, const TableRefAst& join, const Relation& left, Relation right,
+                        const KeyedTable& table, std::vector<ExprAst>& above) {
+  const bool outer = join.join_type == JoinType::Left;
+  std::vector<ColumnRef> columns = left.columns;
+  for (auto& c : right.columns) {
+    if (std::ranges::find(table.keys, c.physical) != table.keys.end()) continue;
+    c.nullable = c.nullable || outer;
+    columns.push_back(std::move(c));
+  }
   std::optional<Expr> condition;
   if (join.on) {
     for (auto& p : Conjuncts(*join.on)) {
-      if (type != JoinType::Left) {
-        above.insert(above.begin(), std::move(p));
+      if (!outer) {
+        above.push_back(std::move(p));
         continue;
       }
       auto bound = CoerceTo(st, BindExpr(st, p, columns, nullptr, nullptr, Type::Boolean), Type::Boolean, p.pos);
       condition = condition ? condition->And(std::move(bound.expr)) : std::move(bound.expr);
     }
   }
-  const auto join_type = type == JoinType::Left ? JoinType::Left : JoinType::Inner;
+  const auto type = outer ? JoinType::Left : JoinType::Inner;
   const bool flip = !st.inferred_params && (!condition || IsNonThrowingBound(columns, *condition)) &&
-                    EstimateCardinality(left.query) < EstimateCardinality(right);
-  const Query joined = flip ? right.Join(left.query, table.keys, table.outer_keys, FlipJoinType(join_type), condition)
-                            : left.query.Join(right, table.outer_keys, table.keys, join_type, condition);
+                    EstimateCardinality(left.query) < EstimateCardinality(right.query);
+  const Query joined = flip ? right.query.Join(left.query, table.keys, table.outer_keys, FlipJoinType(type), condition)
+                            : left.query.Join(right.query, table.outer_keys, table.keys, type, condition);
   std::vector<Expr> clean;
   for (const auto& c : columns) clean.push_back(Col(c.physical));
-  Relation out{joined.Select(std::move(clean)), std::move(columns)};
-  ApplyConjuncts(st, out, std::move(above));
-  return out;
+  return {joined.Select(std::move(clean)), std::move(columns)};
+}
+
+}  // namespace
+
+bool HasLateral(const TableRefAst& ref) {
+  return ref.lateral || (ref.kind == TableRefKind::Join && (HasLateral(*ref.left) || HasLateral(*ref.right)));
+}
+
+bool IsLateralJoin(const TableRefAst& ref) {
+  return ref.kind == TableRefKind::Join && FirstTable(*ref.right).lateral;
+}
+
+Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereConjuncts& where) {
+  const auto type = join.join_type;
+  if (type != JoinType::Inner && type != JoinType::Cross && type != JoinType::Left) {
+    Fail(join.pos, "a LATERAL join must be INNER or LEFT");
+  }
+  if (!join.using_cols.empty()) Fail(join.pos, "a LATERAL join with USING is not supported", ErrorCode::NotImplemented);
+  // The joins behind the subquery see its rows for one row of `left` at a time. One that keeps the
+  // rows of its other side would keep them once for each row of `left`.
+  for (const auto* ref = join.right.get(); ref->kind == TableRefKind::Join; ref = ref->left.get()) {
+    if (ref->join_type == JoinType::Right || ref->join_type == JoinType::Full) {
+      Fail(ref->pos, "a RIGHT or FULL JOIN behind a comma and LATERAL is not supported", ErrorCode::NotImplemented);
+    }
+  }
+  const auto& lateral = FirstTable(*join.right);
+  // A condition on `left` alone removes rows before the subquery is planned for them. Whether it
+  // is one is certain only once the names of both sides are known. If it was not, plan again.
+  for (const bool push : {true, false}) {
+    std::vector<ExprAst> below;
+    Relation left = !push ? PlanFromClause(st, join.left.get())
+                          : PlanFromWhere(st, *join.left, [&](const std::vector<ColumnRef>& cols) {
+      return below = ConditionsOn(st, cols, where);
+    });
+    const auto left_names = left.columns;
+    std::vector<ExprAst> above;
+    Relation out = [&]() -> Relation {
+      OuterScope scope(st, left_names, *lateral.subquery);
+      const auto table = PlanKeyedTable(st, lateral, left, scope);
+      if (!table) {
+        auto derived = std::make_shared<TableRefAst>(lateral);
+        derived->lateral = false;
+        TableRefAst plain = join;
+        plain.left = PlannedTable(std::move(left), join.pos);
+        plain.right = WithFirstTable(*join.right, std::move(derived));
+        return PlanFromClause(st, &plain);
+      }
+      const auto right = WithFirstTable(*join.right, PlannedTable(table->rel, lateral.pos));
+      return JoinKeyedTable(st, join, left, PlanFromClause(st, right.get()), *table, above);
+    }();
+    for (auto& p : where(out.columns)) {
+      const auto pushed = std::ranges::find_if(below, [&](const ExprAst& q) { return AstStructurallyEqual(p, q); });
+      bool same = pushed != below.end();
+      ForEachColumn(p, [&](const ExprAst& c) {
+        const auto *a = NamedColumn(left_names, c), *b = NamedColumn(out.columns, c);
+        same = same && a && b && a->physical == b->physical;
+      });
+      if (same) below.erase(pushed);
+      else above.push_back(std::move(p));
+    }
+    if (!below.empty()) continue;
+    ApplyConjuncts(st, out, std::move(above));
+    return out;
+  }
+  Fail(join.pos, "internal error: a condition was applied below LATERAL", ErrorCode::Internal);
+}
+
+OuterScope::OuterScope(PlannerState& st, const std::vector<ColumnRef>& columns, const QueryAst& sub)
+    : OuterScope(st, columns, std::holds_alternative<SetOpAst>(sub.body)    ? "in a set operation"
+                              : std::holds_alternative<ValuesAst>(sub.body) ? "in VALUES"
+                                                                            : "") {}
+
+CteScope OuterScope::PlanCtes(const QueryAst& sub) {
+  struct Reader {
+    PlannerState& st;
+    std::string_view before = std::exchange(st.outer_scopes.back().reader, "in a common table expression");
+    ~Reader() { st.outer_scopes.back().reader = before; }
+  } reader{st_};
+  return CteScope(st_, sub.ctes);
+}
+
+Relation OuterScope::PlanFrom(const QueryAst& sub) {
+  st_.outer_scopes.back().reader = "in FROM";
+  Relation from = PlanFromClause(st_, std::get<SelectAst>(sub.body).from.get());
+  st_.outer_scopes.back().reader = "";
+  return from;
 }
 
 }  // namespace quixote::sql

@@ -314,9 +314,26 @@ Not supported yet: an outer query's alias inside a subquery, as in
 - `percent_rank()`, `cume_dist()`, and `ntile(n)` are supported in SQL. Constant
   non-positive `ntile` counts fail at plan time even on empty input; dynamic
   non-positive counts fail at evaluation time on surviving rows.
+- `ROWS`, `RANGE` and `GROUPS` frames take any bounds and `EXCLUDE`. A `RANGE`
+  distance is a number, or an `INTERVAL` for dates, timestamps and times. Integer
+  and decimal keys take only integer and decimal distances, so write `0.5` and
+  not `5e-1`. DuckDB compares those keys in floating point instead. As in
+  PostgreSQL, a distance may be larger than the key's type can hold, where DuckDB
+  raises an error, and `REAL` keys measure distances in `DOUBLE`.
+- Window aggregates accept `FILTER (WHERE ...)`, and `count`, `sum` and `avg`
+  accept `DISTINCT`. Write `IGNORE NULLS` inside the parentheses, as in
+  `last_value(price IGNORE NULLS)`.
 
-Not supported yet: custom window frames, and subqueries inside a window function
-or its specification under `QUALIFY`.
+Run `examples/sql_window_frames.py` for a moving average, a weekly total and a
+value carried forward over nulls:
+
+```python
+--8<-- "examples/sql_window_frames.py"
+```
+
+Not supported yet: frame offsets that vary by row, correlated subqueries that
+use `QUALIFY` or `WINDOW`, and subqueries inside a window function or its
+specification under `QUALIFY`.
 
 ### Grouping and aggregates
 
@@ -343,32 +360,42 @@ Not supported yet: `first()` (use `any_value()`), `GROUPING(...)` inside `IN (SE
   three-valued logic, matching `(a, b) IN (SELECT ...)`, rather than DuckDB's
   struct comparison on null fields.
 
-- A subquery can read the outer query anywhere: in any comparison, in an
-  aggregate such as `sum(o2.amount * customer.rate)`, with `GROUP BY`, `DISTINCT`,
-  window functions or `ORDER BY ... LIMIT`, and from a subquery of its own.
-  Quixote does not run it once for each outer row. It joins on equalities, or it
-  answers each distinct combination of the outer values the subquery reads with
-  one join. Without an equality between the two queries that join tests every
-  pair of rows.
+- A scalar subquery that finds no row is NULL, and one that finds two is an
+  error. As in DuckDB, that error does not depend on `CASE` or `OR`: it is raised
+  even if no row needs the value. PostgreSQL raises it only for a row that does.
+  Another `AND` condition in `WHERE`, `HAVING` or `QUALIFY` removes rows before a
+  correlated subquery is checked for them. Add `LIMIT 1` or use an aggregate to
+  read one row.
+- A subquery can compare its rows with the outer query in any way, not only with
+  `=`. It can also use outer columns in its `SELECT` list, in `HAVING`,
+  in `ORDER BY` and inside an aggregate, as in
+  `(SELECT sum(o.amount * c.rate) FROM orders o WHERE o.day < c.day)`.
 - For the latest row of each key, write
   `(SELECT o.amount FROM orders o WHERE o.cust = c.id ORDER BY o.day DESC LIMIT 1)`.
   Use `LATERAL` for several columns or rows.
+- Quixote does not run such a subquery once for each outer row. It joins on the
+  equalities, or it answers each distinct combination of the outer values with one
+  join. Without an equality between the two queries that join tests every pair of
+  rows.
 
-Not supported yet: scalar subqueries inside `OR`, `NOT` or `CASE`. A correlated
-subquery cannot use `GROUPING SETS` or an aggregate that reads only outer columns,
-and cannot read the outer query from a common table expression, from a `RIGHT` or
-`FULL JOIN`, from a join in parentheses, or from an outer join with `USING`.
+Not supported yet, each with an error that names the form: reading the outer query
+from `FROM`, `GROUP BY`, `VALUES`, a set operation, a common table expression or a
+subquery further in. A correlated subquery that is not a plain `EXISTS` on an
+equality also cannot use window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING
+SETS`. An aggregate that reads only outer columns belongs to the outer query, and
+is refused too.
 
 ### Joins and common table expressions
 
 - `FROM t, LATERAL (SELECT ...) l` evaluates the subquery for each row of the
   tables to its left. `LEFT JOIN LATERAL (...) l ON true` also keeps a row for
-  which it finds nothing. Write `LATERAL`, as PostgreSQL requires. DuckDB also
-  accepts such a subquery without the word.
+  which it finds nothing. The subquery can do what a correlated subquery can.
+  Write `LATERAL`, as PostgreSQL requires. DuckDB also accepts such a subquery
+  without the word.
 
 Not supported yet: `WITH RECURSIVE`, `NATURAL JOIN`, `ASOF JOIN`,
-`POSITIONAL JOIN`, `LATERAL` with `USING`, and outer joins without an equality
-condition.
+`POSITIONAL JOIN`, and outer joins without an equality condition. `LATERAL` cannot
+have `USING`, or a `RIGHT` or `FULL JOIN` behind it after a comma.
 
 ## Query optimizer
 

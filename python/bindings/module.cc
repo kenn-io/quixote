@@ -159,6 +159,27 @@ Expr Literal(nb::handle input) {
 Expr Expression(nb::handle input) {
   return nb::isinstance<Expr>(input) ? nb::cast<Expr>(input) : Literal(input);
 }
+FrameBound FrameEdge(nb::handle offset) {
+  if (offset.is_none()) return {};
+  if (PyTuple_Check(offset.ptr())) {
+    if (nb::len(offset) != 2) throw nb::type_error("an interval frame offset is a (count, unit) pair");
+    return {nb::cast<int64_t>(offset[0]), nb::cast<std::string>(offset[1])};
+  }
+  if (nb::isinstance(offset, nb::module_::import_("datetime").attr("timedelta"))) {
+    // Python's division of two timedeltas is exact.
+    auto micros = offset.attr("__floordiv__")(nb::module_::import_("datetime").attr("timedelta")(0, 0, 1));
+    return {nb::cast<int64_t>(micros), "microsecond"};
+  }
+  return Literal(offset);
+}
+WindowFrame::Exclude FrameExclusion(nb::handle exclude) {
+  if (exclude.is_none()) return WindowFrame::Exclude::None;
+  const auto name = nb::cast<std::string>(exclude);
+  if (name == "current_row") return WindowFrame::Exclude::CurrentRow;
+  if (name == "group") return WindowFrame::Exclude::Group;
+  if (name == "ties") return WindowFrame::Exclude::Ties;
+  throw nb::value_error("exclude must be 'current_row', 'group', 'ties' or None");
+}
 ExecutionOptions Options(nb::handle memory, nb::handle contexts, bool profile) {
   ExecutionOptions options;
   options.profile = profile;
@@ -904,12 +925,18 @@ void Bind(nb::module_& module) {
     .def("sum", &Expr::Sum, "Sum numeric values, ignoring nulls. Empty/all-null input returns null.")
     .def("count_distinct", &Expr::CountDistinct, "Count different non-null values in each group.")
     .def("count", &Expr::Count, "Count non-null values, including false booleans. Empty input returns zero.")
-    .def("lag", [](const Expr& e, int64_t offset, nb::handle value) {
-      return e.Lag(offset, value.is_none() ? std::nullopt : std::optional(Literal(value)));
-    }, "offset"_a = 1, "default"_a = nb::none())
-    .def("lead", [](const Expr& e, int64_t offset, nb::handle value) {
-      return e.Lead(offset, value.is_none() ? std::nullopt : std::optional(Literal(value)));
-    }, "offset"_a = 1, "default"_a = nb::none())
+    .def("first_value", &Expr::FirstValue, nb::kw_only(), "ignore_nulls"_a = false,
+         "Read the first row of the window frame.")
+    .def("last_value", &Expr::LastValue, nb::kw_only(), "ignore_nulls"_a = false,
+         "Read the last row of the window frame.")
+    .def("nth_value", &Expr::NthValue, "n"_a, nb::kw_only(), "ignore_nulls"_a = false,
+         "Read the nth row of the window frame, counted from one. A shorter frame returns null.")
+    .def("lag", [](const Expr& e, int64_t offset, nb::handle value, bool ignore_nulls) {
+      return e.Lag(offset, value.is_none() ? std::nullopt : std::optional(Literal(value)), ignore_nulls);
+    }, "offset"_a = 1, "default"_a = nb::none(), nb::kw_only(), "ignore_nulls"_a = false)
+    .def("lead", [](const Expr& e, int64_t offset, nb::handle value, bool ignore_nulls) {
+      return e.Lead(offset, value.is_none() ? std::nullopt : std::optional(Literal(value)), ignore_nulls);
+    }, "offset"_a = 1, "default"_a = nb::none(), nb::kw_only(), "ignore_nulls"_a = false)
     .def("alias", &Expr::Alias, "name"_a, "Name this output expression.");
   module.def("coalesce", [](nb::args args) {
     std::vector<Expr> expressions;
@@ -956,6 +983,23 @@ void Bind(nb::module_& module) {
   nb::class_<SortKey>(module, "SortKey")
     .def(nb::init<std::string, bool, bool>(), "name"_a, nb::kw_only(),
          "descending"_a = false, "nulls_first"_a = false);
+  nb::class_<WindowFrame>(module, "WindowFrame",
+      "The rows of its partition that a window function reads for each row. Create one with\n"
+      "rows_between, range_between or groups_between.");
+  const auto define_frame = [&](const char* name, WindowFrame::Unit unit, const char* doc) {
+    module.def(name, [unit](nb::handle start, nb::handle end, nb::handle exclude) {
+      return WindowFrame{unit, FrameEdge(start), FrameEdge(end), FrameExclusion(exclude)};
+    }, "start"_a.none(), "end"_a.none(), nb::kw_only(), "exclude"_a = nb::none(), doc);
+  };
+  define_frame("rows_between", WindowFrame::Unit::Rows,
+      "A frame between two row offsets from the current row. Negative offsets come before it.\n"
+      "None reaches the end of the partition. exclude is 'current_row', 'group' or 'ties'.");
+  define_frame("range_between", WindowFrame::Unit::Range,
+      "A frame between two distances from the current row's order key. Pass numbers, or a\n"
+      "timedelta or (count, unit) pair such as (-1, 'month') for dates and times. Zero includes\n"
+      "every row with an equal key.");
+  define_frame("groups_between", WindowFrame::Unit::Groups,
+      "A frame between two offsets counted in groups of rows with equal order keys.");
   module.def("count_rows", CountRows, "Count selected rows, including null values. Empty input returns zero.");
   nb::class_<PyQuery>(module, "Query", "Immutable bound query. Plan methods return new queries; collect/stream/sink execute them.\n\nArray inputs are reusable; imported stream inputs admit one execution. Inspect\nschema or explain without pulling source batches.")
     .def_prop_ro("schema", [](const PyQuery& self) -> Schema { return self.value->schema(); },
@@ -1021,7 +1065,8 @@ void Bind(nb::module_& module) {
     .def("limit", &Limit, "rows"_a, "offset"_a = 0,
          "Skip offset rows and keep at most rows in input order. Zero rows preserves the schema without pulling input.")
     .def("limit", &Limit, nb::kw_only(), "n"_a, "offset"_a = 0)
-    .def("window", [](const PyQuery& self, nb::args expressions, nb::object partition_by, nb::object order_by) {
+    .def("window", [](const PyQuery& self, nb::args expressions, nb::object partition_by, nb::object order_by,
+                      const WindowFrame* frame) {
       std::vector<Expr> functions;
       for (auto expr : expressions) functions.push_back(nb::cast<Expr>(expr));
       std::vector<SortKey> keys;
@@ -1033,9 +1078,10 @@ void Bind(nb::module_& module) {
       if (nb::isinstance<nb::str>(order_by) || nb::isinstance<SortKey>(order_by)) add_key(order_by);
       else if (!order_by.is_none()) for (auto key : nb::iter(order_by)) add_key(key);
       return std::make_unique<PyQuery>(self.value->Window(ColumnNames(partition_by),
-          std::move(keys), std::move(functions)), self.session);
+          std::move(keys), std::move(functions), frame ? *frame : WindowFrame{}), self.session);
     }, "expressions"_a, nb::kw_only(), "partition_by"_a = nb::none(), "order_by"_a = nb::none(),
-       "Append named window functions over a partition and optional ordering.")
+       "frame"_a = nb::none(),
+       "Append named window functions over a partition, optional ordering and frame.")
     .def("sort", [](const PyQuery& self, nb::args names, nb::object descending, bool nulls_first) {
       std::vector<SortKey> keys;
       for (nb::handle name : names) {

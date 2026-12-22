@@ -201,10 +201,10 @@ Query Query::Limit(uint64_t rows, uint64_t offset) const {
   }));
 }
 Query Query::Window(std::vector<std::string> partition_by, std::vector<SortKey> order_by,
-                    std::vector<Expr> expressions) const {
+                    std::vector<Expr> expressions, WindowFrame frame) const {
   return Query(detail::QueryData::Derive(data_, [partitions = std::move(partition_by),
-      order = std::move(order_by), values = std::move(expressions)](const auto& plan) {
-    return detail::BindWindow(plan, partitions, order, values);
+      order = std::move(order_by), values = std::move(expressions), frame = std::move(frame)](const auto& plan) {
+    return detail::BindWindow(plan, partitions, order, values, frame);
   }));
 }
 Query Query::Sort(std::vector<SortKey> keys) const {

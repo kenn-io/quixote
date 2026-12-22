@@ -37,12 +37,9 @@ uint32_t ChildDepth(const ExprAst& ast) {
   return depth;
 }
 
-// Hidden columns are the planner's own, or repeat a visible one that USING merged. A column of an
-// outer query wins over an alias only with `outer`.
-bool HasName(const std::vector<ColumnRef>& cols, std::string_view folded, bool outer) {
-  return std::ranges::any_of(cols, [&](const ColumnRef& c) {
-    return !c.hidden && (outer || !c.level) && c.folded_name == folded;
-  });
+// Hidden columns are the planner's own, or repeat a visible one that USING merged.
+bool HasName(const std::vector<ColumnRef>& cols, std::string_view folded) {
+  return std::ranges::any_of(cols, [&](const ColumnRef& c) { return !c.hidden && c.folded_name == folded; });
 }
 
 bool IsUnqualifiedName(const ExprAst& ast) {
@@ -67,13 +64,12 @@ struct AliasRewriter {
   // not grouped. Null elsewhere, where every input column comes first.
   std::function<bool(const ExprAst&)> grouped = {};
   size_t nodes = 0;
-  bool outer_first = false;
 
   // A nested subquery has its own scope and is not entered; its probe is.
   bool Rewrite(ExprAst& ast, bool in_aggregate = false) {
     if (IsUnqualifiedName(ast)) {
       const auto folded = detail::FoldAscii(ast.text);
-      if (HasName(input, folded, outer_first) && (in_aggregate || !grouped || grouped(ast))) return false;
+      if (HasName(input, folded) && (in_aggregate || !grouped || grouped(ast))) return false;
       const ExprAst* alias = FindAlias(items, folded, ast);
       if (!alias) return false;
       if ((nodes += CountNodes(*alias)) > kMaxAliasNodes)
@@ -134,13 +130,6 @@ void ResolveItemAliases(std::vector<SelectItemAst>& items, const std::vector<Col
 
 void ResolveAliases(ExprAst& expr, const std::vector<SelectItemAst>& items, const std::vector<ColumnRef>& input) {
   AliasRewriter{items, input}.Rewrite(expr);
-}
-
-void ResolveQualifyAliases(ExprAst& qualify, const std::vector<SelectItemAst>& items,
-                           const std::vector<ColumnRef>& input) {
-  AliasRewriter rewriter{items, input};
-  rewriter.outer_first = true;
-  rewriter.Rewrite(qualify);
 }
 
 void ResolveHavingAliases(ExprAst& having, const std::vector<SelectItemAst>& items,

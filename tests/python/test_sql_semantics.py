@@ -156,6 +156,12 @@ def test_output_names_keep_explicit_names(session):
     assert [f.name for f in session.sql("SELECT 1 AS x, 2 AS x, 3 AS X_1").schema.fields] == ["x", "x_2", "X_1"]
 
 
+# An outer column beside an aggregate is a constant of the subquery.
+def test_outer_column_beside_an_aggregate_in_a_correlated_subquery(session):
+    assert rows(session, "SELECT k, (SELECT sum(i.v) * o.val FROM i WHERE i.k = o.k) AS r FROM o ORDER BY k") == [
+        {"k": 1, "r": 70}, {"k": 2, "r": None}]
+
+
 @pytest.mark.parametrize(("sql", "error"), [
     ("SELECT 1 WHERE missing_identifier > 0", ValueError),
     ("SELECT first(v) FROM (VALUES (1)) t(v)", NotImplementedError),
