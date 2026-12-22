@@ -914,9 +914,9 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   the bound, constant-folded expression. The other 21 plans are unchanged.
 - **References to one file in a statement share its scan (#119):** each table
   reference opened the file and parsed its footer again, on one thread. One
-  `lineitem` reference costs about 40 ms at SF 100. Q21 paid for it five
-  times, partly for plans the planner builds and then drops. A statement now
-  opens each file once, and every reference gets its own query node over the
+  `lineitem` reference costs about 40 ms at SF 100. Planning opened that file
+  four times for Q21, three for Q18 and twice for Q4, Q17 and Q20. A statement
+  now opens each file once, and every reference gets its own query node over the
   shared metadata. All 66 SQL plans (22 queries at SF 1, 10 and 100) are
   unchanged.
 
