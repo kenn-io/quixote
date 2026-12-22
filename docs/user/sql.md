@@ -177,6 +177,22 @@ DuckDB's TPC-H queries Q01 through Q22 unchanged. The sections below say where
 Quixote differs from one of them, and which forms each area does not support
 yet. An unsupported form raises `NotImplementedError` or `ValueError`.
 
+### Short forms
+
+- `SELECT * EXCLUDE (a, b)` leaves columns out, and `SELECT * REPLACE (upper(name)
+  AS name)` changes one in place. Both work after `t.*` too, and `EXCLUDE` comes
+  first. `EXCLUDE (t.id)` removes the column of one table only.
+- `FROM t` selects every column, and `FROM t SELECT a WHERE b > 1` puts the
+  tables first. `TABLE t` is the PostgreSQL spelling of `FROM t`.
+- `UNION BY NAME` and `UNION ALL BY NAME` match columns by name. A column that
+  one side lacks is NULL there. Without `BY NAME`, columns match by position.
+- `REPLACE` is an error when its name fits several columns, such as the `id` of two
+  joined tables. DuckDB replaces the first and drops the others.
+
+Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE`, `COLUMNS(...)`, a star in a
+correlated `IN`, `ANY`, `ALL` or scalar subquery, and `EXCLUDE` or `REPLACE` in a
+correlated `EXISTS`.
+
 ### Numbers and casts
 
 - An underscore may separate two digits of a number: `1_000_000`. A name that
@@ -253,7 +269,7 @@ yet. An unsupported form raises `NotImplementedError` or `ValueError`.
 - Subtracting two timestamps (`ts1 - ts2`) is not supported yet because the
   engine has no `INTERVAL` column type; use `date_diff(unit, start, end)`.
 
-Not supported yet: unquoted columns or aliases named `current_date` or
+Not supported yet: unquoted columns named `current_date` or
 `current_timestamp` in ambiguous joins, compound `ORDER BY` expressions, or
 post-aggregation scopes (quote them as `"current_date"` / `"current_timestamp"`
 so they never fall back to the clock); dates outside the microsecond timestamp
@@ -269,8 +285,25 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
   or `ESCAPE`), and `~` searches anywhere in the string. All five require a
   constant pattern and share the [regular expression limits](semantics.md#values-and-reductions).
 
+### Aliases
+
+- A `SELECT` item can use the alias of an earlier one, and `WHERE`, `HAVING`,
+  `QUALIFY` and expressions in `ORDER BY` or `DISTINCT ON` can use any of them:
+  `SELECT price * qty AS total, total * 0.2 AS tax FROM sales WHERE total > 10`.
+- As in DuckDB, an input column wins over an alias of the same name. Two places
+  differ. `ORDER BY name` or `DISTINCT ON (name)` alone means the output column,
+  and `HAVING` reads `name` as an alias unless it is one of the grouped columns.
+- An alias that two items share is an error in these clauses, where DuckDB takes
+  the last one. `ORDER BY name` or `DISTINCT ON (name)` alone takes the first.
+- An alias stands for its expression, so using it repeats the work.
+
+Not supported yet: an outer query's alias inside a subquery, as in
+`SELECT k AS a, (SELECT max(w) FROM u WHERE u.k = a) FROM t`.
+
 ### Sorting and windows
 
+- `ORDER BY ALL` sorts by every output column from left to right. `DESC` and
+  `NULLS FIRST` after it apply to each.
 - `ORDER BY` puts nulls last for both `ASC` and `DESC` unless you write
   `NULLS FIRST`.
 - `QUALIFY` requires a boolean predicate and rejects ambiguous `SELECT` aliases

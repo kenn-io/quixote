@@ -2,7 +2,7 @@
 type: Explanation
 title: "Group lookup on x86 and Apple Silicon"
 description: "Evaluate group lookup algorithms for x86 and Apple Silicon."
-generated: { by: codex/gpt-6.3-astra, at: "2026-12-12T22:53:45Z" }
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T10:59:17Z" }
 ---
 
 # Group lookup on x86 and Apple Silicon
@@ -32,9 +32,11 @@ Its source and tests preserve the investigation. The public query benchmark
 remains useful for the Acero port.
 
 The November 16 decision supersedes the earlier choice to avoid SwissTable
-in [numeric grouping](slice4-grouping.md). Reuse the lookup algorithms while
-adapting their allocation and error handling to Quixote. This does not require
-Arrow's arrays, builders, compute registry or thread-indexed aggregate state.
+in the initial numeric grouping implementation (provenance in
+[slice4-grouping-provenance.json](slice4-grouping-provenance.json)). Reuse the
+lookup algorithms while adapting their allocation and error handling to Quixote.
+This does not require Arrow's arrays, builders, compute registry or
+thread-indexed aggregate state.
 
 ## Acero batch lookup
 

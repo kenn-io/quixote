@@ -2,7 +2,7 @@
 type: Reference
 title: "Parquet reads and writes"
 description: "Describe the optional Parquet reader and writer and their query interfaces."
-generated: { by: codex/gpt-6.2-astra, at: "2026-11-29T22:40:03Z" }
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T10:59:17Z" }
 ---
 
 # Parquet reads and writes
@@ -34,7 +34,8 @@ planning. Referenced columns must be included in the scan's column list.
 
 Supported selected types: flat required/optional signed int32/int64, float64, UTF-8, Date32 and decimal128, PLAIN/dictionary encoding
 including transitions, integer DELTA_BINARY_PACKED, data pages V1/V2,
-uncompressed and ZSTD pages. Delta encoding is supported for INT32/INT64 storage,
+uncompressed and compressed pages (Zstd, Snappy, LZ4_RAW, Gzip and Brotli; the
+writer offers all but Brotli). Delta encoding is supported for INT32/INT64 storage,
 including Date32 and integer-backed decimals. It uses bounded page views and can
 skip unselected values without materializing a decoded page. Block geometry,
 used widths, varints, padded body lengths and value/null counts are validated.
@@ -83,7 +84,10 @@ The next read copies any unconsumed prefix into a new allocation before filling
 its remainder on the I/O pool. Every allocation is charged before reading; a
 single large page can still exceed Q. CPU work parses each header once, validates
 column bounds, and decompresses the body. It uses pinned generated Thrift types,
-with unused statistics strings skipped without allocating their contents.
+with unused statistics strings skipped without allocating their contents. Page
+headers are capped at 16 MiB. Rejected page-window experiments (smaller
+lookahead, aggregate wake suppression, next-page prefetch, and a 256 KiB minimum
+window) did not improve mixed-workload throughput and were not retained.
 
 Required uncompressed PLAIN values become immutable buffer views. Slices stop
 at the earliest current page boundary across all selected columns. Page sizes
@@ -154,8 +158,15 @@ once per batch. The unpacker uses fixed-width word blocks and, on x86-64, SSE2
 widening for byte-aligned indices. Apple qualification remains separate.
 
 Zstandard 1.5.7 is linked statically. The reader's temporary codec
-workspace remains outside the budget ledger; page outputs stay budgeted. The
-minimal Thrift compact-protocol and memory-transport sources are compiled into
+workspace remains outside the budget ledger; page outputs stay budgeted.
+
+Brotli 1.2.1 is linked statically for reading. Its window, prefix-code tables
+and decoder state all come from the query's budget and are freed at the end of
+each page. A page must decode to exactly the size in its header and use all of its
+compressed bytes. The scan checks for cancellation about every 128 KiB of input or
+output, although the decoder can first fill a window of up to 16 MiB.
+
+The minimal Thrift compact-protocol and memory-transport sources are compiled into
 Quixote's Parquet archive, with private namespaces and no external Thrift or
 Boost dependency. Tests and reference benchmarks still use the official SDK.
 See [build instructions](development.md) for the static codec package and
@@ -194,7 +205,12 @@ the next group can start while its write runs. Page buffers, chunk storage,
 row-group summaries and compression contexts share the query budget. Increasing
 preparation concurrency can require a larger budget. Footer summaries grow with the number
 of row groups; exhausting Q raises ResourceLimitError. The sink consumes batches
-without moving their bytes into caller-held results.
+without moving their bytes into caller-held results. The writer's Zstd
+compression context uses custom PMR allocation callbacks that catch exceptions
+and rethrow at the batch boundary, without codec worker threads or Zstd
+dictionary training. Never call `QueryState::Wake` while holding the output or
+coordinator mutexes. A rejected 32K-row multi-page preparation variant did not
+improve compressed throughput and worsened scheduled short-query latency.
 
 Output uses an exclusive sibling temporary file. Successful close precedes atomic
 publication. The default refuses to replace an existing destination; overwrite=True

@@ -329,10 +329,11 @@ size_t OrderDependentStages(const BoundPlan& plan) {
 }
 
 // Whether the node itself is where a second evaluation could differ: it reads a stream
-// source, which can be read once, or it adds an order-dependent stage to its input.
+// source, which can be read once, or a host's table, whose rows may differ when it is
+// opened again, or it adds an order-dependent stage to its input.
 // Every other node repeats its rows when its inputs do.
 bool EvaluatesOnce(const QueryData& node) {
-  if (!node.left) return node.input->source != nullptr;
+  if (!node.left) return node.input->source || node.input->open;
   return !node.right && OrderDependentStages(*node.plan) > OrderDependentStages(*node.left->plan);
 }
 

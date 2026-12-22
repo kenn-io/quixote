@@ -30,6 +30,10 @@ struct ColumnRef {
   bool untyped_null = false;     // bare NULL select item; set operations give it the other arm's type
   // Parameter indices flowing through an unconstrained untyped-null column during inference.
   std::vector<size_t> untyped_params;
+  bool renamed = false;          // repeats an earlier output name, so `name` has a suffix
+  // For a column that JOIN ... USING merged: the physical names of the columns behind it,
+  // which stay in the relation, hidden.
+  std::vector<std::string> merged_from;
 };
 
 // A declared primary key of one table reference, by physical column name: rows
@@ -239,6 +243,9 @@ bool IsAggregateName(std::string_view fn);
 bool ContainsSubquery(const ExprAst& ast);
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b);
 std::string ExprDefaultName(const ExprAst& ast, const std::vector<ColumnRef>& cols);
+// Replaces each star with the columns it selects, after EXCLUDE and REPLACE.
+std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& items,
+                                             const std::vector<ColumnRef>& cols);
 
 // Split top-level AND conjuncts / OR disjuncts into flat lists.
 void SplitConjuncts(const ExprAst& ast, std::vector<const ExprAst*>& out);
@@ -254,6 +261,20 @@ Relation ExecuteInnerJoinPair(PlannerState& st, Relation left, Relation right,
 bool IsSubqueryCorrelated(PlannerState& st, const QueryAst& sub, const std::vector<ColumnRef>& outer_cols);
 bool TryApplyUncorrelatedPositiveIn(PlannerState& st, Relation& rel, const ExprAst& probe_ast,
                                     Relation& inner, Position pos);
+
+// Names that only the SELECT list defines (implemented in select_names.cc). `input` is what
+// FROM provides. An input column wins over an alias of the same name; HAVING takes a group
+// key first, then an alias. Aliases inside nested subqueries are not resolved.
+void ResolveItemAliases(std::vector<SelectItemAst>& items, const std::vector<ColumnRef>& input);
+void ResolveAliases(ExprAst& expr, const std::vector<SelectItemAst>& items, const std::vector<ColumnRef>& input);
+void ResolveHavingAliases(ExprAst& having, const std::vector<SelectItemAst>& items,
+                          const std::vector<ColumnRef>& input, const std::vector<ExprAst>& group_keys);
+ExprAst ResolveWhereAliases(const SelectAst& sel, const std::vector<ColumnRef>& input);
+// All of them at once for a correlated subquery, whose names must be settled before the
+// remaining ones are looked up in the outer query.
+SelectAst ResolveSubqueryAliases(const SelectAst& sel, const std::vector<ColumnRef>& input);
+// ORDER BY ALL as one ordinal for each output column.
+std::vector<OrderAst> ExpandOrderByAll(const std::vector<OrderAst>& order_by, size_t outputs);
 
 // Decorrelator & Expression Binder (implemented in decorrelate.cc):
 BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,

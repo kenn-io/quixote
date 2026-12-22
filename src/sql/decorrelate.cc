@@ -103,6 +103,7 @@ std::string AstSignature(const ExprAst& a) {
   out << static_cast<int>(a.kind) << ":" << detail::FoldAscii(a.qualifier) << ":"
       << (a.kind == ExprKind::String ? a.text : detail::FoldAscii(a.text)) << ":"
       << a.physical << ":" << a.flag << ":" << a.flag2 << ":" << a.param_index << ":" << a.extra << "(";
+  for (const auto& name : a.arg_names) out << name.size() << ":" << name << ",";
   for (size_t i = 0; i < a.args.size(); ++i) {
     if (i) out << ",";
     out << AstSignature(a.args[i]);
@@ -502,7 +503,6 @@ void BindOuterRefsToPhysical(ExprAst& ast, const std::vector<ColumnRef>& inner_c
         access.kind = ExprKind::Call;
         access.pos = ast.pos;
         access.text = "struct_field";
-        access.extra = ast.extra;  // e.g. the field name of a struct_pack(name := ...) argument
         access.args = {std::move(column), std::move(field)};
         ast = std::move(access);
         return;
@@ -572,8 +572,22 @@ void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const Sel
   };
   std::unordered_set<std::string> aliases;
   bool star = false;
+  if (check_items) {
+    for (const auto& it : sel.items) {
+      if (!it.exclude.empty() || !it.replace.empty())
+        Fail(it.expr.pos, "* EXCLUDE and REPLACE are not supported in a correlated EXISTS", ErrorCode::NotImplemented);
+    }
+  }
+  auto items = check_items ? ExpandSelectStars(sel.items, inner_cols) : sel.items;
+  // ORDER BY may use the names the query gives, not those a star brings along.
   for (const auto& it : sel.items) {
     if (!it.alias.empty()) aliases.insert(detail::FoldAscii(it.alias));
+  }
+  for (auto& it : items) {
+    // A star names its columns physically, which binding takes as already checked for a group.
+    if (aggregate && it.expr.kind == ExprKind::Column &&
+        std::ranges::find(inner_cols, it.expr.physical, &ColumnRef::physical) != inner_cols.end())
+      it.expr.physical.clear();
     star = star || it.expr.kind == ExprKind::Star;
     if (check_items) check_no_unresolved_window(check_no_unresolved_window, it.expr);
     if (!check_items || it.expr.kind == ExprKind::Star || ContainsSubquery(it.expr)) continue;
@@ -591,9 +605,10 @@ void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const Sel
     return false;
   };
   for (const auto& o : sub.order_by) {
+    if (o.expr.kind == ExprKind::Star) continue;  // ORDER BY ALL
     if (o.expr.kind == ExprKind::Number && !o.expr.flag) {
       const int64_t position = ParseSqlInt64(o.expr.text, o.expr.pos);
-      if (!star && (position < 1 || static_cast<size_t>(position) > sel.items.size())) {
+      if (!star && (position < 1 || static_cast<size_t>(position) > items.size())) {
         Fail(o.expr.pos, "ORDER BY position " + std::to_string(position) + " is out of range");
       }
       continue;
@@ -609,7 +624,7 @@ void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const Sel
 // A correlated subquery's clauses with every outer reference bound once, up front.
 SelectAst AnnotateSelect(const SelectAst& sel, const std::vector<ColumnRef>& inner_cols,
                          const std::vector<ColumnRef>& outer_cols) {
-  SelectAst out = sel;
+  SelectAst out = ResolveSubqueryAliases(sel, inner_cols);
   for (auto& d : out.distinct_on) BindOuterRefsToPhysical(d, inner_cols, outer_cols);
   for (auto& it : out.items) BindOuterRefsToPhysical(it.expr, inner_cols, outer_cols);
   if (out.where) BindOuterRefsToPhysical(*out.where, inner_cols, outer_cols);
@@ -724,7 +739,8 @@ bool ContainsSubquery(const ExprAst& ast) {
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b) {
   const bool same_flag = a.kind == ExprKind::Column ? true : (a.flag == b.flag);
   if (a.kind != b.kind || !same_flag || a.flag2 != b.flag2 || a.param_index != b.param_index ||
-      a.args.size() != b.args.size() || a.physical != b.physical || a.extra != b.extra) {
+      a.args.size() != b.args.size() || a.physical != b.physical || a.extra != b.extra ||
+      a.arg_names != b.arg_names) {
     return false;
   }
   if (a.kind == ExprKind::String) {
@@ -1597,7 +1613,6 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
   }
   result_type = detail::BindWindow(detail::BindInput(sc), {}, {}, {aliased}).schema.fields.back().type;
   ExprAst key = ast;
-  key.extra.clear();
   if (!defer_type) {
     for (const auto& existing : windows) {
       if (!existing.untyped_null && existing.result_type == result_type &&
@@ -3005,7 +3020,8 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         std::vector<std::pair<std::string, Expr>> fields;
         std::vector<Field> type_fields;
         for (size_t i = 0; i < ast.args.size(); ++i) {
-          std::string fname = !ast.args[i].extra.empty() ? ast.args[i].extra : ("f" + std::to_string(i));
+          std::string fname = i < ast.arg_names.size() ? ast.arg_names[i] : "";
+          if (fname.empty()) fname = "f" + std::to_string(i);
           auto v = BindExpr(st, ast.args[i], cols, group_env, windows);
           if (v.is_untyped_null) v = DefaultUntypedNull(st, std::move(v), Type::Int32);
           type_fields.push_back({fname, v.type, true, {}});
@@ -3166,8 +3182,9 @@ CorrSplit SplitCorrelatedWhere(const ExprAst& where_ast, const std::vector<Colum
 // Check if a QueryAst references any column of `outer_cols` (quick syntactic check after binding inner FROM).
 bool QueryReferencesOuter(const QueryAst& q, const std::vector<ColumnRef>& outer_cols);
 
-bool SelectReferencesOuter(const SelectAst& s, const std::vector<ColumnRef>& outer_cols,
+bool SelectReferencesOuter(const SelectAst& sel, const std::vector<ColumnRef>& outer_cols,
                            const std::vector<ColumnRef>& inner_cols) {
+  const SelectAst s = ResolveSubqueryAliases(sel, inner_cols);
   if (s.where && ReferencesOuter(*s.where, inner_cols, outer_cols)) return true;
   for (const auto& d : s.distinct_on) {
     // An unqualified DISTINCT ON name binds to a SELECT output alias before any outer column;

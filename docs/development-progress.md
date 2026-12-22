@@ -22,7 +22,7 @@ Parquet files with Python (`quixote-engine`) and C++20 APIs.
 - **Standalone Parquet I/O**: V1/V2 reader and V2 writer for flat and nested
   columns without linking `libarrow` or `libparquet`; supports uncompressed,
   Zstd, Snappy, LZ4_RAW, and Gzip compression, plus row-group and page-index
-  pruning.
+  pruning. The reader also accepts Brotli.
 - **Runtime, memory, and spilling**: work-stealing CPU thread pool with bounded
   fairness, lock-free memory accounting, optional disk spilling for sorts,
   Grace hash joins, grouped aggregates, and set operations, and `QueryProfile`
@@ -804,6 +804,17 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
 - `Session::Sql`/`Execute` and Python `session.sql`/`execute`/`register` lower
   PostgreSQL-style SQL with DuckDB analytical conventions into `Query` plans.
   Design: [docs/design/sql-and-adbc.md](design/sql-and-adbc.md).
+- `Session::FromSource(schema, open)` registers a table that a C++ host opens
+  again for each execution and that receives the needed columns. An execution
+  opens it at most once. Not included: filter hints to the source, row counts for
+  the planner, parallel or asynchronous sources, and Python. Its rows are
+  borrowed like other Arrow input, so a sort or join build can hold more than the
+  query's memory limit.
+- A batch that failed its checks on entry to a query stayed visible to the other
+  contexts until the query stopped, and one of them could read its rows. They now
+  stop reading input at that point and publish nothing without the batch. Batches
+  are checked when they are imported from Arrow, so this needed a producer that
+  changed its buffers afterwards. Any `BatchSource` could cause it.
 - SQL `CAST`, `::`, `INSERT`, and `UPDATE` round numeric and string-to-integer
   conversions to match DuckDB (ties to even from floating point to integer; ties
   away from zero for decimals, strings, and floating point to decimal), while
@@ -819,6 +830,16 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   (`tests/tools/test_tpch_sql.py`) and was checked once at SF 1 on Linux x86-64.
   The only type difference is `SUM(int)`: `int64` instead of `decimal(38, 0)`
   (Q12).
+- `SELECT` aliases work in later items, `WHERE`, `HAVING` and `ORDER BY`
+  expressions, and `ORDER BY ALL` is supported. The planner replaces the alias
+  with its expression before it binds anything. This also corrected a silent
+  difference: in `EXISTS (SELECT u.k AS v FROM u WHERE u.k = t.k AND v = 2)`, `v`
+  was read as a column of the outer query when it had one. Limitations: a
+  repeated alias is evaluated each time it is used; a `SELECT` list, and each
+  expression in another clause, may expand to 100,000 nodes (a chain of about
+  300 aliases, or 100 copies of a subquery); and a subquery cannot see the
+  aliases of the query around it. `ORDER BY name` still takes the first of two
+  outputs with that name, where DuckDB takes the last and PostgreSQL refuses.
 - **SF 100 through SQL (`37ed0f7`, 64 threads on the 64 cores of one socket
   of a dual EPYC 7763 host):** all 22 queries return the golden answers inside
   the suite's 8 GiB query budget (#118). The largest peak working memory is
@@ -899,6 +920,15 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   batch-by-batch replay, so that an unbounded stream still works under a
   `LIMIT`; two `Query` objects built separately over one stream are still two
   reads.
+- `* EXCLUDE`, `* REPLACE`, queries that start with `FROM`, `TABLE t` and
+  `UNION [ALL] BY NAME` are supported in SQL. All are rewritten to forms the
+  planner already had, so they add no operator. `exclude`, `replace`, `table`,
+  `from`, `by` and `name` stay usable as unquoted column names. A correlated
+  `IN`, `ANY`, `ALL` or scalar subquery still cannot select a star, and a
+  correlated `EXISTS` cannot select a modified one. That form took several
+  rounds of fixes and nobody needs it, so it was dropped. A correlated `EXISTS`
+  now checks the columns of a plain star: `EXISTS (SELECT *, count(*) ...)` was
+  true for every outer row, where DuckDB refuses it.
 - **Recent planner and SQL improvements (`d4ea564`..`09f0c11`, #125, #127, #128, #112):**
   - Constant folding (`TryFoldConstant`) evaluates pure constant scalar
     expressions during binding while preserving deferred runtime errors, and
