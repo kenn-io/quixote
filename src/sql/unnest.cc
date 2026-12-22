@@ -602,6 +602,10 @@ OuterScope::OuterScope(PlannerState& st, const std::vector<ColumnRef>& columns, 
                                                                             : "",
                  false) {
   if (!lateral) st.outer_scopes.back().select = st.select;
+  if (sub.on_scope) {
+    st.outer_scopes.insert(st.outer_scopes.end() - 1, {&sub.on_scope->before, "in ON from a table before its join"});
+    ++scopes_;
+  }
   if (const auto* sel = std::get_if<SelectAst>(&sub.body)) select_.emplace(st, *sel);
 }
 

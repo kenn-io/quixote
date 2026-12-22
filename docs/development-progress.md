@@ -1087,8 +1087,11 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
 - **Names in `ON`:** the planner collects a tree of inner joins before it looks up
   their conditions, so `ON` saw the tables of later joins. A name that a later
   table also has was called ambiguous, and one that only a later table has was
-  accepted. `SettleOnNames` now looks each name up at its own join. The plans of
-  3,761 random joins that worked before are unchanged.
+  accepted. `SettleOnNames` now looks each name up at its own join. Of 15,120
+  joins that combine every way to clash, 456 gave another answer than DuckDB 2.0.1
+  without an error and 2,420 valid ones failed. Now none and 440 do. Those 440 have
+  a subquery in `ON` that names a table before the join, which is an error. The
+  plans of 7,534 random joins that worked before are unchanged.
 - **Aliases that are also outer columns:** in `QUALIFY` and in the aggregates of
   `HAVING`, DuckDB reads the outer column where 0.5.1 read the alias, with no
   error. The same holds for an alias of the outer query. A subquery now reads the

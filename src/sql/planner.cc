@@ -547,12 +547,12 @@ bool IsContiguousInnerJoinTree(const TableRefAst& ref) {
 
 Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref);
 
+// `starts` is for SettleOnNames.
 void CollectInnerRegion(PlannerState& st, const TableRefAst& ref,
                         std::vector<Relation>& leaves,
-                        std::vector<ExprAst>& inner_preds) {
+                        std::vector<ExprAst>& inner_preds, const std::vector<size_t>& starts = {0}) {
   if (ref.kind == TableRefKind::Join && IsContiguousInnerJoinTree(ref)) {
-    const size_t first = leaves.size();
-    CollectInnerRegion(st, *ref.left, leaves, inner_preds);
+    CollectInnerRegion(st, *ref.left, leaves, inner_preds, starts);
     std::vector<ColumnRef> before;
     if (HasLateral(*ref.right)) {
       for (const auto& leaf : leaves) before.insert(before.end(), leaf.columns.begin(), leaf.columns.end());
@@ -561,14 +561,16 @@ void CollectInnerRegion(PlannerState& st, const TableRefAst& ref,
       const OuterScope scope(st, before, ref.comma_join
                                              ? "from a table before the comma; write CROSS JOIN instead of the comma"
                                              : "from a table outside the parentheses around it");
-      CollectInnerRegion(st, *ref.right, leaves, inner_preds);
+      auto right_starts = starts;
+      right_starts.push_back(leaves.size());
+      CollectInnerRegion(st, *ref.right, leaves, inner_preds, right_starts);
     }
     if (ref.on) {
       std::vector<const ExprAst*> cs;
       SplitConjuncts(*ref.on, cs);
       for (const ExprAst* c : cs) {
         inner_preds.push_back(*c);
-        SettleOnNames(st, inner_preds.back(), leaves, first);
+        SettleOnNames(st, inner_preds.back(), leaves, starts);
       }
     }
     return;
@@ -847,7 +849,7 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
     }
     bool deferred_prior_subquery = false;
     for (const auto& p : subquery_preds) {
-      const auto& outer_names = p.subquery && p.subquery->outer_names ? *p.subquery->outer_names : all_leaf_cols;
+      const auto& outer_names = p.subquery && p.subquery->on_scope ? p.subquery->on_scope->join : all_leaf_cols;
       if (!st.inferred_params && !has_throwing_multi && !deferred_prior_subquery &&
           p.kind == ExprKind::InSubquery && !p.flag && p.args.size() == 1 &&
           p.args[0].kind != ExprKind::Tuple && !ContainsSubquery(p.args[0])) {

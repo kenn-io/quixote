@@ -30,7 +30,7 @@ struct ExprAst;
 struct QueryAst;
 struct WindowAst;
 struct Relation;
-struct ColumnRef;
+struct OnScope;
 
 enum class ExprKind : uint8_t {
   Column,
@@ -211,8 +211,7 @@ struct QueryAst {
   std::optional<uint64_t> limit;
   uint64_t offset = 0;
   uint32_t ast_depth = 1;
-  // Set only by the planner, for a subquery in ON: the outer columns that it can name.
-  std::shared_ptr<const std::vector<ColumnRef>> outer_names;
+  std::shared_ptr<const OnScope> on_scope;  // set only by the planner, for a subquery in ON
 };
 
 struct ExplainAst {

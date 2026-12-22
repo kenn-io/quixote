@@ -83,13 +83,44 @@ def test_on_cannot_name_a_table_that_is_joined_later(session, tables, condition,
         session.sql(f"SELECT a.k FROM {tables.format(on=condition)}")
 
 
-# Only the table before the comma has v. PostgreSQL refuses this, and DuckDB takes it.
-@pytest.mark.parametrize("condition", [
-    "v > 6", "t.w > 1", "EXISTS (SELECT 1 FROM u WHERE u.z < v)", "EXISTS (SELECT 1 FROM u WHERE u.k = t.w)",
+# Only the table before the comma has v. PostgreSQL refuses this, and DuckDB takes it. With two such
+# tables, the nearest one counts.
+@pytest.mark.parametrize("tables", [
+    "t, a JOIN b ON a.k = b.k AND v > 6 WHERE t.k = a.k",
+    "t, a JOIN b ON a.k = b.k AND t.w > 1 WHERE t.k = a.k",
+    "t JOIN (b JOIN (a JOIN u ON a.k = u.k AND w = 6) ON b.k = a.k) ON t.k = a.k",
+    "t, b JOIN (a JOIN u ON a.k = u.k AND w = 6) ON b.k = a.k WHERE t.k = a.k",
 ])
-def test_on_can_name_a_table_before_it(session, db, condition):
-    sql = f"SELECT a.k FROM t, a JOIN b ON a.k = b.k AND {condition} WHERE t.k = a.k ORDER BY ALL"
-    assert pa.table(session.sql(sql).collect())["k"].to_pylist() == [r[0] for r in db.sql(sql).fetchall()]
+def test_on_can_name_a_table_before_it(session, db, tables):
+    sql = f"SELECT a.k FROM {tables} ORDER BY ALL"
+    rows = [r[0] for r in db.sql(sql).fetchall()]
+    assert rows and pa.table(session.sql(sql).collect())["k"].to_pylist() == rows
+
+
+@pytest.mark.parametrize("subquery", [
+    "SELECT 1 FROM u WHERE u.z < v", "SELECT 1 FROM u WHERE u.k = t.w", "SELECT z AS v FROM u GROUP BY z HAVING max(v) > 1",
+])
+def test_subquery_in_on_cannot_name_a_table_before_it(session, subquery):
+    with pytest.raises(NotImplementedError, match="in ON from a table before its join|both an alias"):
+        session.sql(f"SELECT a.k FROM t, a JOIN b ON a.k = b.k AND EXISTS ({subquery}) WHERE t.k = a.k")
+
+
+# The table before the comma could be meant by another reading of the same name.
+@pytest.mark.parametrize("before, condition", [
+    ("(SELECT k, z AS f FROM u) s", "EXISTS (SELECT 1 FROM u WHERE u.k = s.f)"),  # b.s has the field f
+    ("(SELECT k, 100 AS w FROM t) b2", "EXISTS (SELECT 1 FROM u WHERE u.z = w)"),
+    ("old", "EXISTS (SELECT 1 FROM u WHERE current_date > DATE '2000-01-01')"),
+])
+def test_subquery_in_on_reads_its_own_join(session, db, before, condition):
+    sql = f"SELECT a.k, b.w FROM {before}, a JOIN b ON a.k = b.k AND {condition} ORDER BY ALL"
+    rows = db.sql(sql).fetchall()
+    assert rows and [tuple(r.values()) for r in pa.table(session.sql(sql).collect()).to_pylist()] == rows
+
+
+# The types differ, so this equality is an expression and not a plain key.
+def test_condition_in_on_and_where_is_one_join_key(session):
+    one = "SELECT n.k FROM (SELECT CAST(k AS INTEGER) AS k FROM a) n JOIN b ON n.k = b.k"
+    assert session.sql(f"{one} WHERE n.k = b.k").explain() == session.sql(one).explain()
 
 
 def test_alias_in_a_subquery_in_on_is_not_hidden_by_a_later_table(session):
@@ -117,8 +148,13 @@ def test_current_date_in_on(session, db, tables, rows):
     assert pa.table(session.sql(sql).collect()).num_rows == len(db.sql(sql).fetchall()) == rows
 
 
-# One s is a struct with the field f, and the other is a number.
-@pytest.mark.parametrize("condition", ["s.f > 1", "EXISTS (SELECT 1 FROM u WHERE u.k < s.f)"])
-def test_field_of_an_ambiguous_column_is_refused(session, condition):
-    with pytest.raises(ValueError, match="s.f"):
-        session.sql(f"SELECT b.k FROM b JOIN (SELECT k, x AS s FROM a) n ON n.k = b.k AND {condition}")
+# Both tables of the join have a column s. At most one of the two has a field f.
+@pytest.mark.parametrize("tables", [
+    "b JOIN (SELECT k, x AS s FROM a) n ON n.k = b.k AND {on}",
+    "b, (SELECT k, z AS s FROM u) m JOIN (SELECT k, x AS s FROM a) n ON n.k = m.k AND {on}",
+])
+def test_field_of_an_ambiguous_column_is_refused(session, tables):
+    with pytest.raises(ValueError, match="ambiguous column reference: s"):
+        session.sql(f"SELECT n.k FROM {tables.format(on='s.f > 1')}")
+    with pytest.raises((ValueError, NotImplementedError), match="s.f"):
+        session.sql(f"SELECT n.k FROM {tables.format(on='EXISTS (SELECT 1 FROM u WHERE u.k < s.f)')}")

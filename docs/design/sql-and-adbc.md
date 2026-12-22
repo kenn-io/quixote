@@ -248,7 +248,9 @@ Parquet helpers in `include/quixote/parquet.h`:
   conjuncts extracted across all arms of a top-level `OR`, as in TPC-H Q19).
   `SettleOnNames` looks up the names of each `ON` as soon as the two sides of its
   join are collected, because the region also holds tables that are joined later. A
-  subquery in `ON` keeps the list of names it can use in `QueryAst::outer_names`.
+  subquery in `ON` is planned after the region is joined, so it keeps the columns of
+  its own join (`OnScope`). The tables before the join would need a second scope, so
+  it cannot name them.
 - Outer-join pushdown boundaries:
   - Never push `WHERE` conjuncts below an outer join (`LEFT`, `RIGHT`, `FULL`).
   - `A LEFT JOIN B ON eq AND P(B)`: RHS-only conjuncts `P(B)` may push to `B`

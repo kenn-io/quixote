@@ -1129,7 +1129,8 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
     std::vector<std::pair<ExprAst, ExprAst>> eqs;
     auto push_unique_eq = [&](ExprAst la, ExprAst ra) {
       for (const auto& [el, er] : eqs) {
-        if (AstStructurallyEqual(el, la) && AstStructurallyEqual(er, ra)) return;
+        // ON and WHERE can hold the same condition, one by physical name and the other as written.
+        if (AstStructurallyEqual(el, la, &left_rel.columns) && AstStructurallyEqual(er, ra, &right_rel.columns)) return;
       }
       eqs.emplace_back(std::move(la), std::move(ra));
     };
