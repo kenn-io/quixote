@@ -926,6 +926,15 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   batch-by-batch replay, so that an unbounded stream still works under a
   `LIMIT`; two `Query` objects built separately over one stream are still two
   reads.
+- `* EXCLUDE`, `* REPLACE`, queries that start with `FROM`, `TABLE t` and
+  `UNION [ALL] BY NAME` are supported in SQL. All are rewritten to forms the
+  planner already had, so they add no operator. `exclude`, `replace`, `table`,
+  `from`, `by` and `name` stay usable as unquoted column names. A correlated
+  `IN`, `ANY`, `ALL` or scalar subquery still cannot select a star, and a
+  correlated `EXISTS` cannot select a modified one. That form took several
+  rounds of fixes and nobody needs it, so it was dropped. A correlated `EXISTS`
+  now checks the columns of a plain star: `EXISTS (SELECT *, count(*) ...)` was
+  true for every outer row, where DuckDB refuses it.
 - **Recent planner and SQL improvements (`d4ea564`..`09f0c11`, #125, #127, #128, #112):**
   - Constant folding (`TryFoldConstant`) evaluates pure constant scalar
     expressions during binding while preserving deferred runtime errors, and
@@ -952,6 +961,38 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   `1 + 10`-style constants, and a syntactic check treated any arithmetic as
   able to fail, which disabled `OR` filter extraction; the check now runs on
   the bound, constant-folded expression. The other 21 plans are unchanged.
+- **References to one file in a statement share its scan (#119):** each table
+  reference opened the file and parsed its footer again, on one thread. One
+  `lineitem` reference costs about 40 ms at SF 100. Planning opened that file
+  four times for Q21, three for Q18 and twice for Q4, Q17 and Q20. A statement
+  now opens each file once, and every reference gets its own query node over the
+  shared metadata. All 66 SQL plans (22 queries at SF 1, 10 and 100) are
+  unchanged.
+
+  Planning time, Apple M1 Pro, `-O2`, `1c91c98` before and after, two series of
+  seven alternating pairs, medians of series 1 / series 2:
+
+  | SF 100 | Before | After |
+  | --- | ---: | ---: |
+  | Q04 | 94 / 92 ms | 52 / 50 ms |
+  | Q17 | 104 / 104 ms | 59 / 58 ms |
+  | Q18 | 153 / 152 ms | 67 / 66 ms |
+  | Q20 | 112 / 113 ms | 66 / 65 ms |
+  | Q21 | 195 / 194 ms | 71 / 69 ms |
+  | Q06, one reference | 41 / 41 ms | 40 / 40 ms |
+  | All 22 | 1,303 / 1,298 ms | 937 / 926 ms |
+
+  - At SF 10 all 22 fall from 124 / 116 to 90 / 88 ms.
+  - Whole-query timing was inconclusive. Other work on the desktop (load
+    averages of 4 to 18) moved the unchanged Q06 and Q12 by -43% to +51%
+    between pairs, and the total of seven queries was faster in 3 of 7 pairs
+    in both series.
+  - Only the plan holds a shared scan, so a file that planning reads and then
+    drops is closed before the statement runs. Q20 opens `partsupp` twice for
+    that reason: the first query over it is discarded.
+  - A second statement still parses the footer again. Sharing it between
+    statements needs a rule for files that change and for the memory held.
+  - Not measured on Linux.
 - **Right and full outer joins probe on every context (#149):** a join that
   keeps the unmatched rows of its build side records which build rows matched.
   Each probe context recorded its matches while holding the join's lock, so
@@ -1426,6 +1467,38 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
       Q17 (160 ms against 98 ms), Q21 (271 ms against 191 ms) and Q18 (96 ms
       against 75 ms) are the largest remaining gaps and are not addressed.
     - Measured on Linux x86-64 only.
+- **Q18 reuses its subquery's sums whatever the join order (#119):** since
+  #284 the planner joins `orders` straight to the groups of the `IN` subquery
+  and drops the second scan and grouping of `lineitem`. It only did so when
+  the filtered `orders` was itself an input of the join to `lineitem`. At
+  SF 10 it is. At SF 1 and SF 100 the row estimates put the join of `orders`
+  to `customer` first, the planner did not look below that join, and Q18 ran
+  its old plan. It now looks through such lookups to the filtered table, and
+  joins the other tables after the groups. Among the 22 SQL plans at SF 1, 10
+  and 100 only Q18's at SF 1 and SF 100 change. Measured on an Apple M1 Pro
+  (macOS 15, Apple clang 17, `-O2 -g0 -DNDEBUG`, 8 CPU and 4 I/O threads,
+  8 GiB query budget), `1c91c98` against this change in two series of seven
+  alternating pairs, each a fresh process with one warmup and the median of
+  two runs (five at SF 10). Medians of those:
+
+  | Q18 | Series | Wall before | Wall after | Hand-written | CPU before | CPU after |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | SF 100 | 1 | 2,274 ms | 1,572 ms | 1,435 ms | 16.4 s | 11.0 s |
+  | SF 100 | 2 | 2,344 ms | 1,650 ms | 1,488 ms | 16.9 s | 11.2 s |
+  | SF 10 (same plan) | 1 | 167 ms | 176 ms | | 1.12 s | 1.14 s |
+  | SF 10 (same plan) | 2 | 178 ms | 169 ms | | 1.15 s | 1.12 s |
+
+  All 14 SF 100 pairs were faster, by 28% to 34%. Peak working memory was
+  24 MiB in all of them. All 22 queries match the golden answers at SF 1 and
+  SF 10 through both frontends, and Q18 at SF 100. Limitations:
+    - The SF 10 control runs one plan on both sides and still moved by +6.9%
+      and −4.0% (median pair). The desktop was in use, so treat differences of
+      that size as noise.
+    - The 10% to 11% left to the hand-written plan at SF 100 is not diagnosed.
+    - It needs the declared keys. The other tables must keep nearly all their
+      rows: a filter on `customer` turns the reuse off for this join order.
+    - Not measured on Linux or above 8 threads, where the published gap was
+      largest (2.0 times at 64).
 - **A correlated aggregate over the outer query's own rows reads the table
   once:** Q17 keeps the lines of a few parts whose quantity is below a
   fraction of that part's average. The planner cut the subquery down to the
