@@ -102,6 +102,8 @@ def rewrite(data_dir: Path, out_dir: Path, *, version: str = "V2", threads: int 
     data_dir, out_dir = data_dir.resolve(), out_dir.resolve()
     if out_dir.exists():
         raise FileExistsError(f"{out_dir} already exists")
+    if out_dir.is_relative_to(data_dir):
+        raise ValueError("the output directory must be outside the dataset")
     raw = (data_dir / "manifest.json").read_bytes()
     manifest = json.loads(raw)
     size = manifest["row_group_size"]
@@ -143,6 +145,8 @@ def rewrite(data_dir: Path, out_dir: Path, *, version: str = "V2", threads: int 
             item["sha256"] = hashes[item["file"]]
             if "bytes" in item:
                 item["bytes"] = (stage / item["file"]).stat().st_size
+        if "compression" in manifest:
+            manifest["compression"] = "zstd"
         # Reference timings were measured on the original files.
         for query in manifest["queries"].values():
             for key in [k for k in query if k.startswith("duckdb_")]:

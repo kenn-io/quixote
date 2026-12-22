@@ -15,10 +15,10 @@ uv run --no-project benchmarks/tpch/bench_duckdb.py \
 ```
 
 The manifest of the new directory records each column's encodings and size
-before and after. Neither benchmark has floating-point columns, so V2 changes
-integers to `DELTA_BINARY_PACKED` and strings to `DELTA_LENGTH_BYTE_ARRAY`, and
-only where a column chunk does not fit a dictionary. Those sizes count column
-data. DuckDB 2.1 also writes larger bloom filters than 2.0, so whole files can
+before and after. V2 stores integers, dates, timestamps and decimals as
+`DELTA_BINARY_PACKED` and strings as `DELTA_LENGTH_BYTE_ARRAY`, but only where a
+column chunk does not fit a dictionary. Neither benchmark has floating-point
+columns. The recorded sizes count column data. DuckDB 2.1 also writes larger bloom filters than 2.0, so whole files can
 grow while their columns shrink.
 
 ClickBench files prepared by `clickbench/prepare.py` come from PyArrow. To see

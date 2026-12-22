@@ -15,10 +15,11 @@ from benchmarks import prepare_parquet  # noqa: E402
 from benchmarks.tpch import harness  # noqa: E402
 
 
-def _dataset(root, *, rows=7000, row_group_size=3000):
+def _dataset(root, *, rows=7000, row_group_size=2048):
     """One prepared table whose keys and text overflow a dictionary and whose flag does not.
 
-    Its row groups are larger than the configured size, as in generated TPC-H tables.
+    Its row groups are larger than the configured size, as in generated TPC-H
+    tables, so DuckDB moves their boundaries.
     """
     table = pa.table({
         "key": pa.array(range(0, 3 * rows, 3), pa.int64()),
@@ -29,7 +30,7 @@ def _dataset(root, *, rows=7000, row_group_size=3000):
     (root / "tables").mkdir(parents=True)
     (root / "golden").mkdir()
     path = root / "tables/orders.parquet"
-    pq.write_table(table, path, compression="zstd", row_group_size=row_group_size + 100)
+    pq.write_table(table, path, compression="zstd", row_group_size=row_group_size + 52)
     pq.write_table(pa.table({"n": [rows]}), root / "golden/q01.parquet")
     (root / "manifest.json").write_text(json.dumps({
         "scale": "tiny", "row_group_size": row_group_size,
@@ -49,12 +50,12 @@ def _encodings(path, column):
 def test_v2_keeps_rows_and_groups_and_replaces_plain(tmp_path):
     table = _dataset(tmp_path / "source")
     original = (tmp_path / "source/tables/orders.parquet").read_bytes()
-    prepare_parquet.rewrite(tmp_path / "source", tmp_path / "v2", threads=2)
+    prepare_parquet.rewrite(tmp_path / "source", tmp_path / "v2", threads=1)
 
     written = tmp_path / "v2/tables/orders.parquet"
     assert pq.read_table(written).cast(table.schema).equals(table)
     metadata = pq.read_metadata(written)
-    assert [metadata.row_group(g).num_rows for g in range(metadata.num_row_groups)] == [3100, 3100, 800]
+    assert [metadata.row_group(g).num_rows for g in range(metadata.num_row_groups)] == [2048, 2100, 2100, 752]
     assert metadata.row_group(0).column(0).compression == "ZSTD"
     assert _encodings(written, "key") == {"DELTA_BINARY_PACKED"}
     assert _encodings(written, "text") == {"DELTA_LENGTH_BYTE_ARRAY"}
@@ -72,9 +73,37 @@ def test_v2_keeps_rows_and_groups_and_replaces_plain(tmp_path):
     assert manifest["rewrite"]["columns"]["orders"]["key"]["after"]["encodings"] == ["DELTA_BINARY_PACKED"]
 
 
+def test_partitioned_dataset(tmp_path):
+    source = tmp_path / "source"
+    (source / "tables/hits").mkdir(parents=True)
+    (source / "golden").mkdir()
+    files, tables = [], {}
+    for name, start in (("hits_00", 0), ("hits_01", 5000)):
+        path = source / f"tables/hits/{name}.parquet"
+        tables[name] = pa.table({"WatchID": pa.array(range(start, start + 5000))})
+        pq.write_table(tables[name], path, compression="snappy", row_group_size=2048)
+        files.append({"file": f"tables/hits/{name}.parquet", "rows": 5000,
+                      "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
+    (source / "manifest.json").write_text(json.dumps({
+        "row_group_size": 2048, "compression": "snappy", "tables": {"hits": {"files": files}}, "queries": {}}))
+    prepare_parquet.rewrite(source, tmp_path / "v2", threads=1)
+
+    manifest = json.loads((tmp_path / "v2/manifest.json").read_text())
+    assert manifest["compression"] == "zstd"
+    size = 0
+    for item, name in zip(manifest["tables"]["hits"]["files"], tables, strict=True):
+        written = tmp_path / "v2" / item["file"]
+        assert pq.read_table(written)["WatchID"].equals(tables[name]["WatchID"])
+        assert item["sha256"] == hashlib.sha256(written.read_bytes()).hexdigest()
+        metadata = pq.read_metadata(written)
+        size += sum(metadata.row_group(g).column(0).total_compressed_size for g in range(metadata.num_row_groups))
+    assert manifest["rewrite"]["columns"]["hits"]["WatchID"]["after"] == {
+        "encodings": ["DELTA_BINARY_PACKED"], "bytes": size}
+
+
 def test_v1_control_uses_plain_from_the_same_writer(tmp_path):
     _dataset(tmp_path / "source")
-    prepare_parquet.rewrite(tmp_path / "source", tmp_path / "v1", version="V1", threads=2)
+    prepare_parquet.rewrite(tmp_path / "source", tmp_path / "v1", version="V1", threads=1)
     assert _encodings(tmp_path / "v1/tables/orders.parquet", "key") == {"PLAIN"}
 
 
@@ -83,6 +112,13 @@ def test_refuses_existing_output_and_unlisted_or_changed_inputs(tmp_path):
     (tmp_path / "taken").mkdir()
     with pytest.raises(FileExistsError):
         prepare_parquet.rewrite(tmp_path / "source", tmp_path / "taken")
+    with pytest.raises(ValueError, match="outside the dataset"):
+        prepare_parquet.rewrite(tmp_path / "source", tmp_path / "source/tables/v2")
+    extra = tmp_path / "source/tables/extra.parquet"
+    pq.write_table(pa.table({"key": [1]}), extra)
+    with pytest.raises(ValueError, match="Parquet files differ"):
+        prepare_parquet.rewrite(tmp_path / "source", tmp_path / "v2")
+    extra.unlink()
     path = tmp_path / "source/tables/orders.parquet"
     pq.write_table(pa.table({"key": [1]}), path)
     with pytest.raises(ValueError, match="corrupt Parquet input"):
@@ -90,19 +126,25 @@ def test_refuses_existing_output_and_unlisted_or_changed_inputs(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["source", "taken"]
 
 
-@pytest.mark.parametrize("damage", ["order", "groups"])
-def test_damaged_output_is_rejected_and_leaves_no_dataset(tmp_path, monkeypatch, damage):
+@pytest.mark.parametrize("swapped,group_size,message", [
+    (3000, 2090, "values changed rewriting rows 2090-4180"),
+    (None, 2000, "unexpected row groups"),
+    (None, 7000, "unexpected row groups"),
+])
+def test_damaged_output_is_rejected_and_leaves_no_dataset(tmp_path, monkeypatch, swapped, group_size, message):
     table = _dataset(tmp_path / "source")
     real = prepare_parquet._row_group_starts
 
     def damaged(path):
-        """Swap two rows, or move a group boundary, in the file DuckDB just wrote."""
+        """Replace the file DuckDB just wrote by one with two rows swapped, or with other groups."""
         if "source" not in path.parts:
-            rows = [1, 0, *range(2, len(table))] if damage == "order" else range(len(table))
-            pq.write_table(table.take(list(rows)), path, row_group_size=3000 if damage == "order" else 2900)
+            rows = list(range(len(table)))
+            if swapped:
+                rows[swapped], rows[swapped + 1] = rows[swapped + 1], rows[swapped]
+            pq.write_table(table.take(rows), path, row_group_size=group_size)
         return real(path)
 
     monkeypatch.setattr(prepare_parquet, "_row_group_starts", damaged)
-    with pytest.raises(ValueError, match="values changed.* 0-3000" if damage == "order" else "unexpected row groups"):
-        prepare_parquet.rewrite(tmp_path / "source", tmp_path / "v2", threads=2)
+    with pytest.raises(ValueError, match=message):
+        prepare_parquet.rewrite(tmp_path / "source", tmp_path / "v2", threads=1)
     assert [p.name for p in tmp_path.iterdir()] == ["source"]
