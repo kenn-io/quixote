@@ -1365,10 +1365,6 @@ class BuildStore {
     return std::bit_ceil(words) <= scan.EstimatedRows().value_or(0) / 64;
   }
 
-  // A single exact membership test settles a semi join, or a projected inner
-  // join with unique build keys. A covering filter may omit null rejection.
-  // Returns the empty bitmap for that test, or null when the join needs its
-  // index. With defer_zero the caller clears the words before inserting.
   // Whether an exact bitmap of the build keys can settle the join in the probe
   // scan, with no index and nothing of the build side in the output.
   bool MaySettleInScan(const JoinFilters* filters) const {
@@ -1379,6 +1375,10 @@ class BuildStore {
         plan_.output_columns.back() < plan_.left.plan->schema.fields.size()));
   }
 
+  // A single exact membership test settles a semi join, or a projected inner
+  // join with unique build keys. A covering filter may omit null rejection.
+  // Returns the empty bitmap for that test, or null when the join needs its
+  // index. With defer_zero the caller clears the words before inserting.
   std::shared_ptr<RuntimeFilter> MakeMembershipBitmap(const JoinFilters* filters,
       const std::shared_ptr<BudgetResource>& resource, QueryState& query, bool defer_zero,
       bool from_batches = false) const {
@@ -1405,12 +1405,16 @@ class BuildStore {
     return AllocateMembershipBitmap(*filters, resource, query, range, count, defer_zero);
   }
 
+  static bool MembershipFits(KeyRange range, uint64_t max_bytes) {
+    return (uint64_t(range.high) - uint64_t(range.low)) / 64 + 1 <= std::bit_floor(max_bytes / 8);
+  }
+
   std::shared_ptr<RuntimeFilter> AllocateMembershipBitmap(const JoinFilters& filters,
       const std::shared_ptr<BudgetResource>& resource, QueryState& query, KeyRange range, size_t count,
       bool defer_zero) const {
     const auto cap = FilterCapacity(count, query);
+    if (!MembershipFits(range, cap)) return {};
     const auto words = (uint64_t(range.high) - uint64_t(range.low)) / 64 + 1;
-    if (words > std::bit_floor(cap / 8)) return {};
     std::shared_ptr<RuntimeFilter> bitmap;
     try {
       // The exact bitmap can replace both the lookup index and the gather.
@@ -1443,38 +1447,38 @@ class BuildStore {
     return true;
   }
 
-  // Settles the join from rows that the store does not have. The bitmap is all
-  // that this allocates.
-  bool SettleInScan(const std::pmr::deque<Batch>& build, JoinFilters& filters,
-                    const std::shared_ptr<BudgetResource>& resource, QueryState& query) const {
+  // Calls consume with the keys of one build batch that are not null.
+  template<class Consume>
+  void VisitKeys(const Batch& batch, Consume consume) const {
     const auto key = plan_.right_keys.front();
     const auto type = plan_.right.plan->schema.fields[key].type;
-    const auto each = [&](auto consume) {
-      std::array<int64_t, kLookup> keys;
-      for (const auto& batch : build) {
-        const auto& col = Columns(batch)[key];
-        for (uint64_t start = 0; start < batch.num_rows(); start += kLookup) {
-          if (query.IsTerminal()) return;
-          auto n = static_cast<uint32_t>(std::min<uint64_t>(kLookup, batch.num_rows() - start));
-          LoadKey(col, type, static_cast<uint32_t>(start), n, keys.data());
-          if (col.validity.size()) {
-            uint32_t valid = 0;
-            for (uint32_t i = 0; i < n; ++i)
-              if (Valid(col, start + i)) keys[valid++] = keys[i];
-            n = valid;
-          }
-          for (const auto value : std::span(keys).first(n)) consume(value);
-        }
+    const auto& col = Columns(batch)[key];
+    std::array<int64_t, kLookup> keys;
+    for (uint64_t start = 0; start < batch.num_rows(); start += kLookup) {
+      auto n = static_cast<uint32_t>(std::min<uint64_t>(kLookup, batch.num_rows() - start));
+      LoadKey(col, type, static_cast<uint32_t>(start), n, keys.data());
+      if (col.validity.size()) {
+        uint32_t valid = 0;
+        for (uint32_t i = 0; i < n; ++i)
+          if (Valid(col, start + i)) keys[valid++] = keys[i];
+        n = valid;
       }
-    };
-    KeyRange range;
-    size_t count = 0;
-    each([&](int64_t value) { range.Include(value); ++count; });
-    if (!count || query.IsTerminal()) return false;
+      for (const auto value : std::span(keys).first(n)) consume(value);
+    }
+  }
+
+  // Settles the join from rows that the store does not have. The bitmap is all
+  // that this allocates.
+  bool SettleInScan(const std::pmr::deque<Batch>& build, KeyRange range, size_t count, JoinFilters& filters,
+                    const std::shared_ptr<BudgetResource>& resource, QueryState& query) const {
+    if (!count) return false;
     auto bitmap = AllocateMembershipBitmap(filters, resource, query, range, count, false);
     if (!bitmap) return false;
-    each([&](int64_t value) { bitmap->Insert(value); });
-    return !query.IsTerminal() && PublishMembership(filters, std::move(bitmap), count, {});
+    for (const auto& batch : build) {
+      if (query.IsTerminal()) return false;
+      VisitKeys(batch, [&](int64_t value) { bitmap->Insert(value); });
+    }
+    return PublishMembership(filters, std::move(bitmap), count, {});
   }
 
   bool TryScanMembership(JoinFilters* filters, const std::shared_ptr<BudgetResource>& resource,
@@ -2110,7 +2114,7 @@ class GraceJoin {
     if (flush_due_) return Flush(q, index, true);
     if (build_eof_ && may_settle_) {
       may_settle_ = false;
-      settled_ = store.SettleInScan(staged_, *filters, resource, q);
+      settled_ = store.SettleInScan(staged_, range_, keys_, *filters, resource, q);
       if (q.IsTerminal()) return InvokeResult::Cancelled;
       if (settled_) {
         staged_.clear();
@@ -2153,13 +2157,8 @@ class GraceJoin {
           owned_ &= col.ChargedTo(*budget_);
           staged_bytes_ += ColumnRangeBytes(batch->schema().fields[c].type, col, 0, batch->num_rows());
         }
-        // A bitmap in the probe scan can settle some joins without an index.
-        // The last row shows whether it does. Until then keep a build that is
-        // small beside the limit, because other operators need memory too. Rows
-        // borrowed from Arrow may keep far more memory alive than they show.
         if (may_settle_ || Pressure(index_bytes_)) {
-          may_settle_ = owned_ && staged_bytes_ <= budget_->state()->limit / 8 && !Pressure(0) &&
-                        store.MaySettleInScan(filters);
+          may_settle_ = MaySettleLater(store, filters);
           spilled_ = !may_settle_;
           if (spilled_) AddPartitions(0);
         }
@@ -2301,6 +2300,19 @@ class GraceJoin {
   }
 
  private:
+  // A bitmap in the probe scan can settle some joins without an index. The last
+  // row shows whether it does. Until then keep a build that is small beside the
+  // limit, because other operators need memory too. Rows borrowed from Arrow
+  // may keep far more memory alive than they show. Keys that are already too
+  // far apart for any bitmap decide at once.
+  bool MaySettleLater(const BuildStore& store, const JoinFilters* filters) {
+    const auto limit = budget_->state()->limit;
+    if (!owned_ || staged_bytes_ > limit / 8 || Pressure(0) || !store.MaySettleInScan(filters)) return false;
+    for (; ranged_ < staged_.size(); ++ranged_)
+      store.VisitKeys(staged_[ranged_], [&](int64_t value) { range_.Include(value); ++keys_; });
+    return !keys_ || BuildStore::MembershipFits(range_, limit / 64);
+  }
+
   void AddPartitions(uint8_t depth) {
     partition_base_ = parts_.size();
     parts_.resize(partition_base_ + kPartitions + 1);
@@ -2777,6 +2789,8 @@ class GraceJoin {
   bool spilled_ = false, build_eof_ = false, probe_eof_ = false;
   bool owned_ = true, may_settle_ = false, settled_ = false;
   uint64_t staged_bytes_ = 0;
+  KeyRange range_;  // of the first ranged_ staged batches, which have keys_ keys
+  size_t ranged_ = 0, keys_ = 0;
   uint64_t build_width_ = 0, max_pairs_ = kPairs;
   bool chunk_ready_ = false, probe_done_ = false;
   std::atomic<bool> io_{false};

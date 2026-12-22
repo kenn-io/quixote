@@ -63,9 +63,11 @@ def test_repeated_keys_settle_a_semi_join_only(tmp_path, workers):
 
 @pytest.mark.parametrize("workers", [1, 4])
 @pytest.mark.parametrize("how", ["inner", "semi"])
-def test_keys_too_far_apart_are_spilled_after_the_last_row(tmp_path, how, workers):
-    # One key far outside makes the bitmap larger than its share of the limit.
-    keys = [*KEYS, 10**12]
+@pytest.mark.parametrize("position", [0, ROWS // 2, ROWS])
+def test_keys_too_far_apart_are_spilled(tmp_path, how, workers, position):
+    # One key far outside makes the bitmap larger than its share of the limit. The join
+    # can learn that from its first rows, or only after it has kept all the others.
+    keys = [*KEYS[:position], 10**12, *KEYS[position:]]
     rows, spilled = run(tmp_path, keys, how, workers)
     assert rows == matches(keys)
     assert spilled > 0
