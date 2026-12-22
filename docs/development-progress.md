@@ -1884,6 +1884,13 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
       values. The test sums past 64 bits and the two agree there.
     - Two distinct operands in one query still sort.
     - Measured on Linux x86-64 only.
+- **`bit_and`, `bit_or`, `bit_xor` and `count_if`:** the bitwise aggregates keep
+  one 64-bit word in the accumulator that `sum` uses. `count_if` is a count of a
+  conditional value and has no engine code. Existing queries gained one test in
+  the kernel for `avg`, `min` and `max`. At one thread TPC-H at SF 1 took up to
+  0.03% more user instructions than `1c91c98`, and ClickBench over three of its
+  files 0.08%. `bit_xor(DISTINCT x)` and `OVER` are not supported.
+
 - **Distinct aggregates are reduced in the grouping pass (#184):** this
   replaces the three notes above. Grouping twice kept an accumulator for
   every distinct (keys, value) in every context, the sorting plan ran on one

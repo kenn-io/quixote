@@ -1227,6 +1227,19 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     filter_cond = std::move(fb.expr);
   }
 
+  // The one boolean argument, null where the filter excludes the row.
+  const auto bind_condition = [&]() -> Expr {
+    if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
+    auto v = bind_arg(ast.args[0], Type::Boolean);
+    const bool quoted_str = v.literal_ast && v.literal_ast->kind == ExprKind::String && v.type.is_text();
+    if (v.is_untyped_null || (v.type != Type::Boolean && quoted_str)) {
+      v = CoerceTo(st, std::move(v), Type::Boolean, ast.args[0].pos);
+    } else if (v.type != Type::Boolean) {
+      Fail(ast.args[0].pos, fn + " requires a boolean argument", ErrorCode::Type);
+    }
+    return filter_cond ? IfElse(*filter_cond, std::move(v.expr), LitNull(Type::Boolean)) : std::move(v.expr);
+  };
+
   Expr raw_agg = CountRows();
   Type result_type = Type::Int64;
   bool is_count = false;
@@ -1253,25 +1266,12 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     }
   } else if (IsCountIfName(fn)) {
     is_count = true;
-    if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
-    auto v = bind_arg(ast.args[0], Type::Boolean);
-    if (v.is_untyped_null) v = CoerceTo(st, std::move(v), Type::Boolean, ast.args[0].pos);
-    if (v.type != Type::Boolean) Fail(ast.args[0].pos, fn + " requires a boolean argument", ErrorCode::Type);
-    auto condition = filter_cond ? v.expr.And(*filter_cond) : v.expr;
     // The rows that count hold one distinct value.
-    const auto counted = IfElse(std::move(condition), Lit(int64_t{1}), LitNull(Type::Int64));
+    const auto counted = IfElse(bind_condition(), Lit(int64_t{1}), LitNull(Type::Int64));
     raw_agg = ast.flag ? counted.CountDistinct() : counted.Count();
   } else if (fn == "bool_and" || fn == "bool_or") {
     // Boolean min/max is idempotent, so DISTINCT produces the same result.
-    if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
-    auto v = bind_arg(ast.args[0], Type::Boolean);
-    const bool quoted_str = v.literal_ast && v.literal_ast->kind == ExprKind::String && v.type.is_text();
-    if (v.is_untyped_null || (v.type != Type::Boolean && quoted_str)) {
-      v = CoerceTo(st, std::move(v), Type::Boolean, ast.args[0].pos);
-    } else if (v.type != Type::Boolean) {
-      Fail(ast.args[0].pos, fn + " requires a boolean argument", ErrorCode::Type);
-    }
-    Expr inner = filter_cond ? IfElse(*filter_cond, std::move(v.expr), LitNull(Type::Boolean)) : std::move(v.expr);
+    const auto inner = bind_condition();
     raw_agg = (fn == "bool_and") ? inner.Min() : inner.Max();
     result_type = Type::Boolean;
   } else {
@@ -1284,8 +1284,8 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     if (v.is_untyped_null) {
       const bool numeric_agg = fn == "sum" || fn == "avg" || fn == "stddev" || fn == "stddev_samp" ||
                                fn == "stddev_pop" || fn == "var_samp" || fn == "variance" || fn == "var_pop";
-      if (numeric_agg) {
-        v = CoerceTo(st, std::move(v), Type::Float64, ast.args[0].pos);
+      if (numeric_agg || IsBitwiseName(fn)) {
+        v = CoerceTo(st, std::move(v), numeric_agg ? Type::Float64 : Type::Int64, ast.args[0].pos);
       } else {
         defer_type = st.inferred_params && st.params.empty();
         if (defer_type) CollectUntypedParams(v, untyped_params);

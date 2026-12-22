@@ -44,6 +44,7 @@ def test_bit_aggregates_match_duckdb(engines, column):
     assert {result.schema.field(name).type for name in "aox"} == {ROWS.schema.field(column).type}
     check(engines, f"SELECT {calls} FROM t")
     check(engines, f"SELECT {calls} FROM t WHERE g = 3")
+    check(engines, f"SELECT {calls} FROM t WHERE false")
 
 
 def test_filter_distinct_and_other_clauses_match_duckdb(engines):
@@ -54,8 +55,39 @@ def test_filter_distinct_and_other_clauses_match_duckdb(engines):
         "count_if(DISTINCT b) AS d, count_if(i32 IS NULL) AS e FROM t WHERE g <> 3 GROUP BY g ORDER BY g",
         "SELECT g FROM t GROUP BY g HAVING count_if(b) > 0 ORDER BY bit_or(i32)",
         "SELECT g, (SELECT count_if(o.b) FROM t o WHERE o.g = t.g) AS n FROM t WHERE g < 3 ORDER BY g",
+        "SELECT g, (SELECT bit_or(o.i32) FROM t o WHERE o.g = t.g + 1) AS n FROM t ORDER BY g, n",
+        "SELECT count_if('true') AS a, countif('false') AS b, count_if(b) FILTER (WHERE 'true') AS c FROM t",
     ]:
         check(engines, query)
+
+
+def test_count_if_of_an_absent_group_is_zero(engines):
+    """Groups 2 and 3 have no group two after them, and the null group matches none."""
+    result = pa.table(engines[0].sql("SELECT DISTINCT g, (SELECT count_if(o.i32 > 5) FROM t o WHERE o.g = t.g + 1) AS n "
+                                     "FROM t ORDER BY g").collect())
+    assert result.to_pydict() == {"g": [1, 2, 3, None], "n": [1, 0, 0, 0]}
+
+
+def test_a_row_the_filter_excludes_cannot_fail(engines):
+    """As for sum(). DuckDB evaluates every row first and raises an error."""
+    result = pa.table(engines[0].sql("SELECT count_if(10 // (i32 - 6) < 0) FILTER (WHERE i32 <> 6) AS a, "
+                                     "bit_or(10 // (i32 - 6)) FILTER (WHERE i32 <> 6 AND i32 > 0) AS b FROM t").collect())
+    # 10 // -7, 10 // -134, 10 // 121, 10 // -3 and 10 // -1
+    assert result.to_pydict() == {"a": [3], "b": [-1]}
+
+
+def test_a_parameter_is_an_integer():
+    adbc_dbapi = pytest.importorskip("adbc_driver_manager.dbapi")
+    import quixote.adbc as qadbc
+
+    with adbc_dbapi.connect(driver=str(qadbc.driver_path()), entrypoint="AdbcDriverInit") as conn, conn.cursor() as cur:
+        cur.adbc_ingest("t", pa.table({"v": [1, 2, 3]}))
+        for query in ("SELECT CAST(bit_and(?) AS VARCHAR) FROM t", "SELECT bit_xor(?) + 1.5 FROM t"):
+            assert [field.type for field in cur.adbc_prepare(query)] == [pa.int64()], query
+        cur.execute("SELECT CAST(bit_and(?) AS VARCHAR) FROM t", parameters=(6,))
+        assert cur.fetchall() == [("6",)]
+        with pytest.raises(adbc_dbapi.Error):
+            cur.adbc_prepare("SELECT bit_and(?) = true FROM t")
 
 
 def test_count_if_is_zero_when_no_condition_is_true(engines):
@@ -68,6 +100,7 @@ def test_count_if_is_zero_when_no_condition_is_true(engines):
 @pytest.mark.parametrize("call, error", [
     ("bit_and(x)", TypeError), ("bit_or(b)", TypeError), ("bit_xor(DISTINCT i32)", NotImplementedError),
     ("bit_and(i32, 1)", ValueError), ("count_if(i32)", TypeError), ("count_if()", ValueError),
+    ("bit_and(i32) OVER ()", NotImplementedError), ("count_if(b) OVER ()", NotImplementedError),
 ])
 def test_invalid_bit_aggregates_are_rejected(engines, call, error):
     with pytest.raises(error):
@@ -86,13 +119,17 @@ def test_python_bit_aggregates():
 
 def test_bit_aggregates_combine_partial_groups(tmp_path):
     """More groups than fit in memory spill, and each group's parts meet again."""
-    rows = 40000
-    t = pa.table({"g": [i % 9000 for i in range(rows)], "v": pa.array([(i * 7919) % 65521 - 30000 for i in range(rows)], pa.int32())})
-    query = "SELECT g, bit_and(v) AS a, bit_or(v) AS o, bit_xor(v) AS x, count_if(v > 0) AS n FROM t GROUP BY g ORDER BY g"
+    t = pa.table({"i": range(40000)})
+    columns = """i % 9000 AS g, ((i * 7919) % 251 - 125)::tinyint AS b, ((i * 7919) % 65521 - 30000)::integer AS v,
+        ((i * 7919) % 65521)::ubigint * 280000000000000 AS u"""
+    query = """SELECT g, bit_and(b) AS a, bit_or(v) AS o, bit_xor(v) AS x, bit_and(u) AS p, bit_or(u) AS q, bit_xor(u) AS r,
+        count_if(v > 0) AS n FROM t GROUP BY g ORDER BY g"""
     with duckdb.connect(config={"threads": 1}) as duck, make_runtime(cpu_threads=4, spill_directory=str(tmp_path)) as runtime, \
             qe.Session(runtime) as session:
-        duck.register("t", t)
-        session.register("t", t)
+        duck.register("rows", t)
+        values = duck.sql(f"SELECT {columns} FROM rows").to_arrow_table()
+        duck.register("t", values)
+        session.register("t", values)
         expected = duck.sql(query).fetchall()
         for limit in ("64 MiB", "2 MiB"):
             with session.sql(query).stream(memory_limit=limit) as stream:
