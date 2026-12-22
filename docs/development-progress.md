@@ -735,7 +735,10 @@ Q11, a similar query, did not change.
 
 Three cheaper changes did not help Q15 in the same counters: 64 partitions in
 place of 128, queues eight times as long with drains of 32,768 rows, and no
-early drain of small queues.
+early drain of small queues. Draining sooner was tried for Q10, at 1,024 queued
+rows in place of 4,096. Over four rounds at 32 threads Q10 stayed within its
+range (87–93 against 82–104 ms), and the medians of Q15, Q16 and Q35 rose by 4
+to 6%.
 
 What is left at 64 cores is mostly the kernel's work on memory. Q33 now takes
 less CPU time than DuckDB and more wall time, because it keeps 37 cores busy on
@@ -760,6 +763,62 @@ attempts did not work. Asking glibc for huge pages lowered page faults by 6 to
 15% but not reliably the total cycles. Releasing pages with `madvise` before
 freeing them, which can run in parallel, left the tail as long as it was.
 Apple Silicon was not measured.
+
+### When a grouping in one context goes to disk
+
+A grouping with string keys in one context went to disk once its table held a
+quarter of the memory limit. ClickBench Q33 on one thread, with a 16 GiB limit,
+did so at 16,779,036 groups, just after its arrays had doubled. The table held
+4.52 GiB of which 2.86 GiB was text. It needed 4.96 GiB in the end, and 11.5 GiB
+of the limit was free. It wrote 3.5 GiB to disk.
+
+The quarter left room for a second copy of the whole table. But the pool of
+strings keeps text and its entries in pages that never move. Only the arrays
+and the hash slots are copied, and only when they are full. The old share is
+now a first test. A table that passes it goes to disk only if the free memory
+does not cover the following, all at once:
+
+- the arrays that the next batch could fill, at twice their size;
+- a reserve for that batch's text, for the frames of a flush and for the rest of
+  the query. It is a quarter of the limit, 16 MiB, or what the rest of the query
+  holds now, whichever is most.
+
+With a small limit the reserve is most of it, so little changes there. The rule
+applies to one context whose aggregates have a fixed size. Groupings in more
+contexts, partitions and the replay of spilled files keep their shares.
+
+A table can now hold more than half of the limit, which needs two more rules. If
+the result might be kept whole and does not fit beside the table, the table goes
+to disk at the end of the input. A top-K keeps few groups and is exempt. And a
+key longer than a sixteenth of the limit waits until such a table has been
+written, because writing a group takes several copies of its key.
+
+Three alternating rounds on one thread with a 16 GiB limit, on one socket of a
+quiet dual 64-core EPYC 7763 host, `-O2` builds of `30b1a5f9` and this change:
+
+| Query | Before | After | Spilled before | Peak memory |
+| --- | ---: | ---: | ---: | ---: |
+| Q18: `UserID`, minute, `SearchPhrase` | 40.1–40.3 s | 18.8–18.9 s | 2.3 GiB | 4.3 → 4.3 GiB |
+| Q33: `URL` | 34.6–34.7 s | 21.6–21.8 s | 3.5 GiB | 4.6 → 4.8 GiB |
+| Q34: `1, URL` | 34.5–34.7 s | 21.7–21.8 s | 3.5 GiB | 4.6 → 4.8 GiB |
+
+None of them uses the disk now. In single runs on a workstation Q33 gained as
+much with an 8 GiB limit. With 6 and 3 GiB it does not fit, still spills, and
+takes as long as before.
+
+At 32 threads the rule does not apply. Three rounds of all 43 ClickBench queries
+and the 22 TPC-H queries at SF 10, with every answer checked, gave sums of
+medians of 10.36 and 10.30 s, and 1,735 and 1,734 ms.
+
+To check the limit, 2,160 combinations of keys, aggregates, sources, consumers
+and limits from 12 to 384 MiB ran on both builds. Every one that ran before
+still runs, with the same answer and with its peak within the limit. 212 of
+1,307 no longer use the disk.
+
+Partitions on one thread were tried again for string and multi-column keys, now
+against lookups that start their loads early. With 16 or 128 partitions Q5, Q12,
+Q16, Q18 and Q33 all took longer, by 7 to 42% in single runs without a spill, so
+one thread keeps one table.
 
 ### Narrow integer averages
 
