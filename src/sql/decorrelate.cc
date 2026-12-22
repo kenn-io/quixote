@@ -1684,7 +1684,8 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     else if (fn == "stddev_pop") raw_win = value.StddevPop();
     else if (fn == "var_pop") raw_win = value.VarPop();
     else if (fn == "variance" || fn == "var_samp") raw_win = value.VarSamp();
-    else raw_win = value.StddevSamp();
+    else if (fn == "stddev" || fn == "stddev_samp") raw_win = value.StddevSamp();
+    else Fail(ast.pos, "unsupported window function: " + fn, ErrorCode::NotImplemented);
   } else {
     Fail(ast.pos, "unsupported window function: " + fn, ErrorCode::NotImplemented);
   }

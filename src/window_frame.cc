@@ -1076,7 +1076,12 @@ std::unique_ptr<FrameFunction> MakeFunction(FunctionContext context) {
       if (type.has_byte_offsets()) return std::make_unique<DistinctInFrame<TextKey>>(std::move(context));
       if (type.id() == TypeId::Decimal128) return std::make_unique<DistinctInFrame<Int128>>(std::move(context));
       return std::make_unique<DistinctInFrame<int64_t>>(std::move(context));
-    default: return std::make_unique<ValueInFrame>(std::move(context));
+    case Op::Lag:
+    case Op::Lead:
+    case Op::FirstValue:
+    case Op::LastValue:
+    case Op::NthValue: return std::make_unique<ValueInFrame>(std::move(context));
+    default: throw EngineError(ErrorCode::Internal, "no such window function");
   }
 }
 }  // namespace

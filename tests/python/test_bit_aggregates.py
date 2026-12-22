@@ -113,6 +113,9 @@ def test_python_bit_aggregates():
     with make_runtime() as runtime, qe.Session(runtime) as session:
         query = session.from_arrow(batch).group_by("k").agg(v.bit_and(), v.bit_or().alias("o"), v.bit_xor().alias("x"))
         result = pa.table(query.sort("k").collect())
+        for frame in (None, qe.rows_between(-1, 0)):
+            with pytest.raises(NotImplementedError):
+                session.from_arrow(batch).window(v.bit_and().alias("a"), order_by="k", frame=frame)
     assert result.to_pydict() == {"k": [1, 2], "bit_and(v)": [8, 1], "o": [14, 1], "x": [6, 1]}
     assert result.schema.field("x").type == pa.uint8()
 
