@@ -3411,23 +3411,34 @@ void RejectCorrelatedWindowClauses(const QueryAst& sub, Position pos, std::strin
   }
 }
 
-// The distinct correlation keys the outer relation has, under fresh names.
-Query DemandedOuterKeys(PlannerState& st, const Relation& rel, const std::vector<std::string>& outer_key_names,
-                        std::vector<std::string>& demand_names) {
-  std::vector<Expr> demand_proj;
-  for (const auto& key : outer_key_names) {
-    demand_names.push_back(st.FreshCol("__dk"));
-    demand_proj.push_back(Col(key).Alias(demand_names.back()));
-  }
-  return rel.query.Select(std::move(demand_proj)).Distinct();
-}
-
 // The column a plain column reference names in `rel`, or null for anything else.
 const ColumnRef* PlainColumn(const Relation& rel, const ExprAst& ast) {
   if (ast.kind != ExprKind::Column) return nullptr;
   if (ast.physical.empty()) return ResolveColumn(rel.columns, ast.qualifier, ast.text, ast.pos, true);
   const auto found = std::ranges::find(rel.columns, ast.physical, &ColumnRef::physical);
   return found == rel.columns.end() ? nullptr : &*found;
+}
+
+// The correlation keys the outer relation has, under fresh names, to filter the
+// subquery's rows by. Repeats would only enlarge that filter. A declared key
+// among the correlated columns rules them out, and finding none costs as much
+// as removing them.
+Query DemandedOuterKeys(PlannerState& st, const Relation& rel, const CorrSplit& split,
+                        const std::vector<std::string>& outer_key_names, std::vector<std::string>& demand_names) {
+  std::vector<Expr> demand_proj;
+  for (const auto& key : outer_key_names) {
+    demand_names.push_back(st.FreshCol("__dk"));
+    demand_proj.push_back(Col(key).Alias(demand_names.back()));
+  }
+  Query keys = rel.query.Select(std::move(demand_proj));
+  std::set<std::string> correlated;
+  for (const auto& [outer, _] : split.corr_eqs) {
+    if (const auto* column = PlainColumn(rel, outer)) correlated.insert(column->physical);
+  }
+  const bool unique = std::ranges::any_of(rel.keys, [&](const KeyDependency& dependency) {
+    return dependency.unique && std::ranges::includes(correlated, std::set(dependency.key.begin(), dependency.key.end()));
+  });
+  return unique ? keys : keys.Distinct();
 }
 
 // Whether an inner join made `a` and `b` equal on every row of `rel`.
@@ -3645,7 +3656,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
         grouped_inner = rel.query.Select(std::move(as_table)).GroupBy(std::move(gb_keys), std::move(gb_aggs));
       } else {
         std::vector<std::string> demand_names;
-        Query demanded = DemandedOuterKeys(st, rel, outer_key_names, demand_names);
+        Query demanded = DemandedOuterKeys(st, rel, split, outer_key_names, demand_names);
         grouped_inner = inner.query.Join(demanded, inner_key_names, demand_names, JoinType::LeftSemi)
                             .GroupBy(std::move(gb_keys), std::move(gb_aggs));
       }
@@ -3722,7 +3733,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
   auto inner_key_names = AppendProjectedCols(st, inner, inner_key_exprs);
 
   std::vector<std::string> demand_names;
-  Query demanded = DemandedOuterKeys(st, rel, outer_key_names, demand_names);
+  Query demanded = DemandedOuterKeys(st, rel, split, outer_key_names, demand_names);
 
   // Filter inner to demanded keys only.
   inner.query = inner.query.Join(demanded, inner_key_names, demand_names, JoinType::LeftSemi);

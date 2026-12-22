@@ -957,6 +957,38 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   threads, `755d70a`) showed the same pattern as the SF 100 failures: Q01
   84 ms (hand-written 29 ms), Q03 183 ms (37 ms), Q07 860 ms (39 ms), Q18
   869 ms (21 ms), Q19 860 ms (32 ms).
+- **What SQL still loses to the hand-written plans at SF 100:** measured with
+  #363 and #364 on `1c91c98`, on one socket of a quiet dual 64-core EPYC 7763
+  host with one thread per core. All 22 queries take 12.5 s through SQL and
+  10.5 s by hand at 64 threads. Planning is 1.0 s of the difference.
+  - **Planning.** SQL decodes all 16 `lineitem` columns of the footer on one
+    thread, about 90 ms a query. The hand-written plans name four or five columns
+    and take 38 ms. Footers are 55% to 62% of the planning time of Q10, Q18, Q20
+    and Q21, and estimating the same scans again is 22% to 30%.
+  - **Locks.** Q05, Q07, Q08 and Q21 make 1.8 to 3.5 times as many voluntary
+    context switches as by hand and keep 46 to 53 cores busy instead of 54 to 58.
+    Filtered `lineitem` scans hand on 13 to 278 rows a batch, and every join and
+    grouping takes a shared lock for each batch. More than 90% of the switches in
+    Q05, Q07 and Q21 are waits for those locks (#151).
+  - **Names carried through joins.** Q05, Q07 and Q09 carry `n_name` through
+    joins of millions of rows and group by it. Rewritten by hand to group by the
+    nation's key and add the name afterwards, they run 8%, 14% and 4% faster, and
+    `orders` counted by nation name 64% faster. The same rewrite by `p_partkey`,
+    with 20 million keys, is 31% slower. A planner rule would need a small limit
+    on the number of keys. Not built.
+  - **Q21 reads `lineitem` three times.** Keeping the second scan's rows for the
+    third would hold about 34 million rows, 0.8 GB, where the cache of selected
+    rows stops at 128 MiB. `EXISTS` and `NOT EXISTS` both mark rows of the same
+    build, by the same key, from the same table. One probe could set two marks a
+    row and hold no input. From operator times that would save about 11 of 43 s
+    of CPU on one thread. Not built or measured.
+  - On one thread Parquet scans are 83% of the operator CPU of the 22 queries
+    (326 of 393 s). DuckDB 2.0.1 spends 511 of 632 s there on the same files.
+- **A spill directory makes Q21 six times slower (open):** at SF 100 with 64
+  threads and an 8 GiB query limit, Q21 through SQL takes 1.7 to 1.8 s without a
+  spill directory and 10.5 to 11.0 s with one. It writes 2.28 GB, although it
+  peaks at 0.96 GB without one. Q18 does not change. The TPC-H suite sets no
+  spill directory. The cause is not confirmed.
 - **Scalar subqueries anywhere in an expression:** `v > (SELECT avg(w) FROM u) OR
   k = 1` and the same under `NOT` and `CASE` join the value to the outer rows as
   a comparison in a `WHERE` conjunct does. A subquery with a second row is an
@@ -982,6 +1014,17 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   evaluated once and shared, which holds its rows in memory, or evaluated
   twice when a `LIMIT` without `ORDER BY` elsewhere in the query turns sharing
   off and a second read must give the same rows.
+- **Outer keys that are already unique are not made distinct again:** the keys
+  above come from the outer relation, and the planner removed repeats before it
+  filtered the subquery by them. In Q20 they are `partsupp`'s primary key, so it
+  hashed 868,888 rows and dropped none. A declared key among the correlated
+  columns now skips that step. The keys only filter the subquery, so a repeat
+  could never change an answer. At SF 100 and 64 threads Q20 runs in 502 ms
+  instead of 531 ms and uses 1.8 s less CPU (medians of four alternating rounds,
+  best of seven, without planning). On one thread at SF 1, two correlated
+  averages over `orders` and `lineitem` use 9% and 14% less CPU, and Q20 does
+  not change. Q20's plan is the only one of the 65 TPC-H and ClickBench plans
+  that changes. Measured on Linux x86-64 only.
 - **A relation read twice is evaluated once when a second read could differ
   (#146):** one query can read the same relation twice: a CTE named twice, a
   self-join of a `Query` object, or a planner rewrite that reads the outer
@@ -1066,7 +1109,10 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
     that reason: the first query over it is discarded.
   - A second statement still parses the footer again. Sharing it between
     statements needs a rule for files that change and for the memory held.
-  - Not measured on Linux.
+  - On one socket of a dual 64-core EPYC 7763 host at SF 100, planning all 22
+    queries falls from 2.12 to 1.76 s. The whole run falls from 12.97 to 12.56 s
+    at 64 threads and from 52.9 to 52.5 s at 8. Q04 is 14% faster at 64 threads,
+    planning included. Q21 holds 19 MB of file metadata instead of 53 MB.
 - **Right and full outer joins probe on every context (#149):** a join that
   keeps the unmatched rows of its build side records which build rows matched.
   Each probe context recorded its matches while holding the join's lock, so
@@ -1611,8 +1657,10 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
     - The 10% to 11% left to the hand-written plan at SF 100 is not diagnosed.
     - It needs the declared keys. The other tables must keep nearly all their
       rows: a filter on `customer` turns the reuse off for this join order.
-    - Not measured on Linux or above 8 threads, where the published gap was
-      largest (2.0 times at 64).
+    - On one socket of a dual 64-core EPYC 7763 host, execution without planning
+      falls from 451 to 286 ms at 64 threads (five rounds) and from 2,132 to
+      1,555 ms at 8 (three rounds). By hand it takes 271 and 1,554 ms. Planning
+      Q18 takes 10 to 20 ms longer.
 - **A correlated aggregate over the outer query's own rows reads the table
   once:** Q17 keeps the lines of a few parts whose quantity is below a
   fraction of that part's average. The planner cut the subquery down to the
