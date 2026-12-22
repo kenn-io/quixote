@@ -84,12 +84,15 @@ int main() {
   CHECK(excluded > 15'000 && kept > 15'000);
 
   // Readers see whole bounds only, and each is at least as tight as the last.
+  // Every string repeats one number, so a mix of two strings is recognized. Some
+  // fill the last byte that the bound holds and some are longer.
   for (const bool descending : {false, true}) {
     auto cutoff = Make(descending, true);
     auto text = [&](uint64_t i) {
       const auto digits = std::to_string(1'000'000 + (descending ? i : 999'999 - i));
       std::string s;
-      while (s.size() < i % 50 + 7) s += digits;  // Never longer than the bound holds.
+      while (s.size() < i % 80 + 7) s += digits;
+      s.resize(i % 80 + 7);
       return s;
     };
     std::vector<std::thread> threads;
@@ -102,8 +105,11 @@ int main() {
         while (last < 20'000) {
           cutoff.Refresh(view);
           if (!view.active()) continue;
-          CHECK(view.text() == text(view.bound.ordinal) && view.bound.ordinal >= last);
-          last = view.bound.ordinal;
+          const auto number = std::stoull(std::string(view.text().substr(0, 7))) - 1'000'000;
+          const auto i = descending ? number : 999'999 - number;
+          CHECK(i >= last && view.text_size == text(i).size() && view.text() == text(i).substr(0, TopKCutoff::text_bytes));
+          CHECK(view.bound.ordinal == (view.cut() ? UINT64_MAX : i));
+          last = i;
         }
       });
     for (auto& thread : threads) thread.join();

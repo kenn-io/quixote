@@ -220,16 +220,16 @@ def test_unfiltered_order_also_skips_row_groups(tmp_path):
     ("same, id DESC", 4095, 0),
     # Group 3 is all null.
     ("holes NULLS LAST", 0, 12), ("holes DESC NULLS LAST", 4095, 12), ("holes NULLS FIRST", 768, 0),
+    # Only the first group has strings.
+    ("mostly NULLS LAST", 0, 12), ("mostly DESC NULLS LAST", GROUP - 1, 12),
 ])
 def test_text_keys_skip_row_groups(tmp_path, order, first, pruned):
     path = tmp_path / "text.parquet"
-    # All strings begin with the same 70 bytes, more than the shared bound holds,
-    # in `long`. The others differ early.
     keys = [f"key {i:05d}" for i in range(16 * GROUP)]
     pq.write_table(pa.table({
         "id": pa.array(range(16 * GROUP), pa.int64()), "t": keys, "same": ["x"] * len(keys),
         "holes": [None if i // GROUP == 3 else k for i, k in enumerate(keys)],
-        "long": ["p" * 70 + k for k in keys],
+        "mostly": pa.array([k if i < GROUP else None for i, k in enumerate(keys)]),
     }), path, row_group_size=GROUP)
     with make_runtime(cpu_threads=1, io_threads=1) as rt, qe.Session(rt) as s:
         s.register("t", str(path))
@@ -237,9 +237,6 @@ def test_text_keys_skip_row_groups(tmp_path, order, first, pruned):
         assert pa.table(result)["id"][0].as_py() == first
         scan = _scan(result.profile)
         assert scan["row_groups_total"] == 16 and scan["row_groups_pruned"] >= pruned
-        for direction, ids in (("", [0, 1, 2]), ("DESC", [4095, 4094, 4093])):
-            result = s.sql(f"SELECT id FROM t ORDER BY long {direction} LIMIT 3").collect()
-            assert pa.table(result)["id"].to_pylist() == ids
 
 
 def _signed(text):
@@ -286,6 +283,11 @@ def _keys(shared):
     keys = [None if i % 11 == 0 else shared + letters[i // GROUP % 6] + f"{(i * 77) % GROUP + i // GROUP * 1000:05d}" + "é" * (i % 3)
             for i in range(16 * GROUP)]
     keys[5 * GROUP:6 * GROUP] = [None] * GROUP
+    # The best keys in either direction lie one to a group, the best one in the last.
+    for group in range(16):
+        if group != 5:
+            keys[group * GROUP + 100] = f"{shared}A{15 - group:02d}"
+            keys[group * GROUP + 101] = f"{shared}😀{group:02d}"
     return keys
 
 
@@ -373,14 +375,15 @@ def test_filter_pages_without_a_candidate_are_not_decoded(tmp_path):
 
 
 @pytest.mark.parametrize("workers", [1, 4])
-def test_equal_keys_keep_source_order_across_files(tmp_path, workers):
+@pytest.mark.parametrize("type", [pa.int32(), pa.string()], ids=str)
+def test_equal_keys_keep_source_order_across_files(tmp_path, type, workers):
     # The last file sorts first by its statistics but ties on the key that
     # decides the limit, where the earliest rows must win.
     n = 1024
     for i, low in enumerate((5, 5, 5, 4)):
         keys = [5] * n
         keys[-1] = low
-        pq.write_table(pa.table({"k": pa.array(keys, pa.int32()), "id": pa.array(range(i * n, (i + 1) * n))}),
+        pq.write_table(pa.table({"k": pa.array(keys, pa.int32()).cast(type), "id": pa.array(range(i * n, (i + 1) * n))}),
                        tmp_path / f"f{i}.parquet", row_group_size=128)
     with make_runtime(cpu_threads=workers, io_threads=2) as rt, qe.Session(rt) as s:
         s.register("t", str(tmp_path / "f*.parquet"))
@@ -421,6 +424,7 @@ def test_type_limits_and_groups_of_nulls(tmp_path, type, low, high, workers):
 @pytest.mark.parametrize("type, order, best", [
     (pa.uint64(), "ASC", 0), (pa.uint64(), "DESC", 2**64 - 1), (pa.int64(), "ASC", -2**63),
     (pa.int64(), "DESC", 2**63 - 1), (pa.int32(), "ASC", -2**31), (pa.uint8(), "DESC", 255),
+    (pa.string(), "ASC", ""), (pa.binary(), "ASC", b""),
 ])
 def test_later_nulls_beat_the_best_possible_value(tmp_path, type, order, best, statistics, workers):
     # The heap fills with the best value the type has before any null appears,
@@ -451,11 +455,12 @@ def test_equal_keys_after_the_last_winner_are_skipped(tmp_path):
     # The last row group, which a cutoff on k would never read, holds the zero.
     "SELECT k FROM t WHERE 100 % d >= 0 ORDER BY k LIMIT 2",
     "SELECT k, 100 % d AS m FROM t ORDER BY k LIMIT 2",
+    "SELECT s FROM t WHERE 100 % d >= 0 ORDER BY s LIMIT 2",
 ])
 def test_an_error_on_a_losing_row_is_still_raised(tmp_path, sql):
     n = 8 * GROUP
     path = tmp_path / "zero.parquet"
-    pq.write_table(pa.table({"k": pa.array(range(n)), "d": pa.array([1] * (n - 1) + [0])}), path,
+    pq.write_table(pa.table({"k": pa.array(range(n)), "s": [f"{i:05d}" for i in range(n)], "d": pa.array([1] * (n - 1) + [0])}), path,
                    row_group_size=GROUP)
     with make_runtime(cpu_threads=1, io_threads=1) as rt, qe.Session(rt) as s:
         s.register("t", str(path))
@@ -468,7 +473,8 @@ def test_an_error_on_a_losing_row_is_still_raised(tmp_path, sql):
     # From 64 MiB every context keeps its own winners until they spill together.
     (4, "64 MiB", 1024, 250, 2**16),
 ])
-def test_spilled_winners_survive_the_cutoff(tmp_path, workers, memory, n, limit, width):
+@pytest.mark.parametrize("key", ["k", "s"])  # The strings are in the order of the numbers.
+def test_spilled_winners_survive_the_cutoff(tmp_path, workers, memory, n, limit, width, key):
     # The winners exceed a third of the budget, so the top-K moves them to disk
     # while the scan keeps testing rows against its cutoff.
     keys = [(i * 1021) % n for i in range(n)]
@@ -479,7 +485,7 @@ def test_spilled_winners_survive_the_cutoff(tmp_path, workers, memory, n, limit,
     spill.mkdir()
     with qe.Runtime(cpu_threads=workers, io_threads=2, spill_directory=spill) as rt, qe.Session(rt) as s:
         s.register("t", str(path))
-        query = s.sql(f"SELECT k, s FROM t WHERE s <> '' ORDER BY k DESC LIMIT {limit}")
+        query = s.sql(f"SELECT k, s FROM t WHERE s <> '' ORDER BY {key} DESC LIMIT {limit}")
         got = []
         with query.stream(memory_limit=memory, max_contexts=workers) as reader:
             for batch in reader:
