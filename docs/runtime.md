@@ -2,7 +2,7 @@
 type: Reference
 title: "Runtime and scheduling"
 description: "Runtime pools, sessions, admission limits, scheduling, and cancellation contracts."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:46:10Z" }
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T10:59:17Z" }
 ---
 
 # Runtime and scheduling
@@ -42,8 +42,10 @@ wake nor starts two invocations of the same context. A context cannot resume
 while its I/O is pending or running.
 
 Invocation descriptors, I/O descriptors, and reusable scratch use budgeted PMR
-storage. All context descriptors must fit before any invocation starts. Later
-working allocations share Q and fail the requesting query on exhaustion.
+storage. All context descriptors must fit before any invocation starts. A
+one-shot source is claimed only after shared pipeline control storage succeeds,
+so an early capacity failure still permits a smaller retry. Later working
+allocations share Q and fail the requesting query on exhaustion.
 
 The default context limit equals CPU capacity. Tables also cap it by their
 32K-row morsel count, with at least one context. `ExecutionOptions.max_contexts`
@@ -135,6 +137,10 @@ A late task error or cancellation before finalization still takes precedence.
 Requesting success neither clears the first error nor releases the reservation
 before accepted work settles. Streaming keeps its existing pull and wake
 protocol.
+
+Rejected scheduler experiments: unconditional worker yield hurt serial
+preparation, and yielding only with queued work and another active worker raised
+Parquet short-query actual and scheduled p99 by about 17%.
 
 ## Metadata accounting
 

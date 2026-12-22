@@ -181,12 +181,26 @@ def test_declared_keys_shorten_group_by(tpch, session):
     # Q3: the line's order key equals the order's key, which determines its date and priority.
     # Q10: the customer's key determines six columns, one through the nation, so the lines are
     # grouped by their order's customer and the customer and nation are looked up afterwards.
-    # Q18: the order's key determines its date and, through its customer, the customer's key
-    # and name. The total is a decimal and stays.
-    assert declared == {3: 1, 10: 1, 18: 2}
+    # Q18: the subquery already grouped the lines by order, and its sums are the only grouping.
+    assert declared == {3: 1, 10: 1, 18: 1}
     q10 = session.sql(queries[10]).explain()
     grouping = q10.rindex("group [")
     assert q10.count("(", 0, grouping) - q10.count(")", 0, grouping) == 2
+
+
+def test_q18_reads_lineitem_once_with_declared_keys(tpch, session):
+    # The subquery sums the lines of each order, and the outer query wants the same sums. At this
+    # scale the planner joins the customer to the orders before the lines, as it does at SF 100.
+    data, queries, _ = tpch
+
+    def scans():
+        profile = session.sql(queries[18]).collect(profile=True).profile.to_dict()
+        return sum(op["name"] == "ParquetScan" for op in profile["operators"])
+
+    _register_tpch(session, data)
+    assert scans() == 4
+    _register_tpch(session, data, keys=True)
+    assert scans() == 3
 
 
 def test_q17_reads_lineitem_once_with_declared_keys(tpch, session):

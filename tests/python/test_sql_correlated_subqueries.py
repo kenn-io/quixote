@@ -186,6 +186,19 @@ def compare(session, db, sql):
     "AS a FROM t",
     "SELECT id, (SELECT w FROM u WHERE u.k <= t.k ORDER BY ALL LIMIT 1) AS a FROM t",
     "SELECT id, (SELECT w FROM u WHERE u.k <= t.k UNION ALL SELECT t.v ORDER BY ALL DESC LIMIT 1) AS a FROM t",
+    # Stars show the columns of the subquery alone. The short forms read the outer query too.
+    "SELECT id FROM t WHERE EXISTS (SELECT * EXCLUDE (n) FROM u WHERE u.k = t.k)",
+    "SELECT id FROM t WHERE k IN (SELECT * EXCLUDE (w, n) FROM u WHERE u.w > t.v)",
+    "SELECT id, (SELECT max(w) FROM (SELECT * REPLACE (w + t.v AS w) FROM u) q WHERE k <= t.k) AS a FROM t",
+    "SELECT id, (SELECT max(w + v) FROM (SELECT * EXCLUDE (n) FROM u) q) AS a FROM t",
+    "SELECT id, (FROM u SELECT count(*) WHERE u.w > t.v) AS a FROM t",
+    "SELECT id FROM t WHERE EXISTS (FROM u WHERE u.w > t.v * 10)",
+    "SELECT id, (SELECT sum(w * 10 + k) FROM (SELECT k, w FROM u WHERE u.k = t.k UNION ALL BY NAME SELECT t.v AS w, 1 AS k) q) "
+    "AS a FROM t",
+    "SELECT id, (SELECT count(m) * 10 + count(*) FROM (SELECT k FROM u WHERE u.k <= t.k UNION BY NAME SELECT m FROM x "
+    "WHERE x.m > t.v) q) AS a FROM t",
+    "SELECT id, (SELECT k FROM u WHERE u.k <= t.k UNION ALL BY NAME SELECT m AS k FROM x WHERE x.m > t.v ORDER BY k DESC LIMIT 1) "
+    "AS a FROM t",
     # EXISTS, IN and ANY.
     "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k > t.k AND u.w > 300)",
     "SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.w > t.v * 10)",
@@ -223,6 +236,7 @@ def test_correlated_subquery_matches_duckdb(session, db, sql):
     "SELECT id, z FROM t, LATERAL (VALUES (t.k), (t.v)) l(z)",
     "SELECT id, a, b FROM t, LATERAL (SELECT w, n FROM u WHERE u.k = t.k) l(a, b)",
     "SELECT * FROM t, LATERAL (SELECT w, n FROM u WHERE u.k = t.k) l",
+    "SELECT * EXCLUDE (s, k) FROM t, LATERAL (FROM u WHERE u.k = t.k) l",
     "SELECT id, l.w FROM t, LATERAL (SELECT w FROM u) l WHERE l.w < t.v",
     "SELECT t.id, x.m, l.w FROM t, x, LATERAL (SELECT w FROM u WHERE u.k = x.k AND u.w > t.v) l WHERE t.k = x.k AND t.id > 1",
     "SELECT t.id, l.w, x.m FROM t, LATERAL (SELECT w FROM u WHERE u.k = t.k) l, x WHERE x.k = t.k AND l.w > x.m",

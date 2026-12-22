@@ -184,13 +184,22 @@ class ReadsFinder {
           continue;
         }
         for (const auto& c : scope) {
-          if (!c.level && (it.expr.qualifier.empty() ? !c.hidden : SameName(c.qualifier, it.expr.qualifier))) {
-            out.push_back(c.name);
-          }
+          const bool shown = it.expr.qualifier.empty() ? !c.hidden : SameName(c.qualifier, it.expr.qualifier);
+          const bool excluded = std::ranges::any_of(it.exclude, [&](const ExprAst& e) {
+            return SameName(e.text, c.name) && (e.qualifier.empty() || SameName(e.qualifier, c.qualifier));
+          });
+          if (!c.level && shown && !excluded) out.push_back(c.name);
         }
       }
     } else if (const auto* op = std::get_if<SetOpAst>(&q.body)) {
       out = OutputNames(*op->left);
+      if (op->by_name) {
+        for (auto& name : OutputNames(*op->right)) {
+          if (std::ranges::none_of(out, [&](const auto& other) { return SameName(name, other); })) {
+            out.push_back(std::move(name));
+          }
+        }
+      }
     } else {
       const auto& rows = std::get<ValuesAst>(q.body).rows;
       for (size_t i = 0; !rows.empty() && i < rows[0].size(); ++i) out.push_back("col" + std::to_string(i + 1));
@@ -638,12 +647,15 @@ SelectItemAst Item(ExprAst expr, std::string alias) {
   return out;
 }
 
-// `SELECT *` from planned rows and their keys, to use as one side of a set operation.
-std::shared_ptr<QueryAst> RowsQuery(Rows rows, Position pos) {
-  for (const auto& key : rows.keys) {
+// `SELECT *` from planned rows and their keys, to use as one side of a set operation. `names` are
+// the keys' names in it.
+std::shared_ptr<QueryAst> RowsQuery(Rows rows, const std::vector<std::string>& names, Position pos) {
+  for (size_t i = 0; i < names.size(); ++i) {
     const auto& fields = rows.rel.query.schema().fields;
-    auto c = HiddenColumn(key, std::ranges::find(fields, key, &Field::name)->type, true);
+    auto c = HiddenColumn(rows.keys[i], std::ranges::find(fields, rows.keys[i], &Field::name)->type, true);
     c.hidden = false;
+    c.name = names[i];
+    c.folded_name = detail::FoldAscii(c.name);
     rows.rel.columns.push_back(std::move(c));
   }
   SelectAst s;
@@ -658,21 +670,26 @@ std::shared_ptr<QueryAst> RowsQuery(Rows rows, Position pos) {
 
 Rows PlanSetOpRows(PlannerState& st, const SetOpAst& op, const QueryAst& q, const Domain& domain) {
   Rows left = PlanRows(st, *op.left, domain), right = PlanRows(st, *op.right, domain);
-  const size_t own = left.rel.columns.size();
-  if (own != right.rel.columns.size()) {
-    Fail(op.pos, "set operation inputs must have the same number of columns (" + std::to_string(own) + " vs " +
-                     std::to_string(right.rel.columns.size()) + ")");
+  if (!op.by_name && left.rel.columns.size() != right.rel.columns.size()) {
+    Fail(op.pos, "set operation inputs must have the same number of columns (" +
+                     std::to_string(left.rel.columns.size()) + " vs " + std::to_string(right.rel.columns.size()) + ")");
   }
+  std::vector<std::string> names;  // the same on both sides, for BY NAME
+  for (size_t i = 0; i < left.keys.size(); ++i) names.push_back(st.FreshCol("__dk"));
   SetOpAst both = op;
-  both.left = RowsQuery(std::move(left), op.pos);
-  both.right = RowsQuery(std::move(right), op.pos);
+  both.left = RowsQuery(std::move(left), names, op.pos);
+  both.right = RowsQuery(std::move(right), names, op.pos);
   QueryAst query;
   query.pos = q.pos;
   query.body = std::move(both);
   Relation rel = PlanQuery(st, query);
   std::vector<std::string> keys;
-  for (size_t i = own; i < rel.columns.size(); ++i) keys.push_back(rel.columns[i].physical);
-  rel.columns.erase(rel.columns.begin() + own, rel.columns.end());
+  for (const auto& name : names) {
+    const auto key = std::ranges::find(rel.columns, name, &ColumnRef::name);
+    keys.push_back(key->physical);
+    rel.columns.erase(key);
+  }
+  const size_t own = rel.columns.size();
   std::vector<SortKey> order;
   for (const auto& o : ExpandOrderByAll(q.order_by, own)) {
     const ColumnRef* c = nullptr;
