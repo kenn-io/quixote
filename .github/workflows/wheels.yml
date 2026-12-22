@@ -230,9 +230,9 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           uv run --no-sync pytest tests/wheel/test_deployment.py -q
-          uv python install --no-bin 3.11.17 3.12.15 3.13.16 3.14.8
+          uv python install --no-bin 3.11.17 3.12.15 3.13.16 3.14.8 3.15.0
           args=()
-          for version in 3.11.17 3.12.15 3.13.16 3.14.8; do
+          for version in 3.11.17 3.12.15 3.13.16 3.14.8 3.15.0; do
             args+=(--python "$(uv python find --managed-python "$version")")
           done
           mkdir -p build/release/candidates/macos
@@ -245,9 +245,9 @@ jobs:
         run: |
           clang-cl --version
           uv run --no-sync pytest tests/tools/test_windows_wheels.py tests/tools/test_loaded_libraries.py -q
-          uv python install --no-bin 3.11.17 3.12.15 3.13.16 3.14.8
+          uv python install --no-bin 3.11.17 3.12.15 3.13.16 3.14.8 3.15.0
           args=()
-          for version in 3.11.17 3.12.15 3.13.16 3.14.8; do
+          for version in 3.11.17 3.12.15 3.13.16 3.14.8 3.15.0; do
             args+=(--python "$(uv python find --managed-python "$version")")
           done
           mkdir -p build/release/candidates/windows

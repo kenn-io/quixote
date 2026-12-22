@@ -13,7 +13,7 @@ unrelated web framework uses the same import name.
 
 ## Python wheel
 
-Prebuilt wheels cover CPython 3.11 through 3.14 on Linux x86-64
+Prebuilt wheels cover CPython 3.11 through 3.15 on Linux x86-64
 (`manylinux_2_28`), Apple Silicon with macOS 15 or later, and Windows x86-64.
 The wheel has no Python dependencies. Add `pyarrow` to run the examples, which
 pass PyArrow batches and tables.

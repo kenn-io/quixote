@@ -25,6 +25,7 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Topic :: Database",
   "Topic :: Scientific/Engineering :: Information Analysis",
 ]
@@ -97,7 +98,7 @@ cmake.define.CMAKE_LINKER_TYPE = "LLD"
 testpaths = ["tests/python", "tests/tools"]
 
 [tool.cibuildwheel]
-build = "cp3{11,12,13,14}-{manylinux_x86_64,macosx_arm64}"
+build = "cp3{11,12,13,14,15}-{manylinux_x86_64,macosx_arm64}"
 build-frontend = "uv"
 test-command = "python -I {project}/tests/wheel/run.py --wheel {wheel}"
 config-settings = { "build-dir" = "{project}/build/wheel/portable", "cmake.args" = "--fresh" }
