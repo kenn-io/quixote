@@ -131,21 +131,34 @@ std::vector<Token> Tokenize(std::string_view input) {
     }
     if (std::isdigit(c) || (c == '.' && i + 1 < input.size() && std::isdigit(static_cast<unsigned char>(input[i + 1])))) {
       bool has_dot = false, has_exp = false;
-      while (i < input.size() && std::isdigit(static_cast<unsigned char>(input[i]))) advance();
+      auto digit_at = [&](size_t at) {
+        return at < input.size() && std::isdigit(static_cast<unsigned char>(input[at]));
+      };
+      // One underscore may separate two digits: 1_000.
+      auto take_digits = [&]() {
+        while (digit_at(i)) {
+          advance();
+          if (i < input.size() && input[i] == '_' && digit_at(i + 1)) advance();
+        }
+      };
+      take_digits();
       if (i < input.size() && input[i] == '.') {
         has_dot = true;
         advance();
-        while (i < input.size() && std::isdigit(static_cast<unsigned char>(input[i]))) advance();
+        take_digits();
       }
+      // Without digits after it, the letter starts a word: THEN 3else 4end.
       if (i < input.size() && (input[i] == 'e' || input[i] == 'E')) {
-        has_exp = true;
-        advance();
-        if (i < input.size() && (input[i] == '+' || input[i] == '-')) advance();
-        const size_t digits_start = i;
-        while (i < input.size() && std::isdigit(static_cast<unsigned char>(input[i]))) advance();
-        if (i == digits_start) Fail(pos, "invalid scientific notation literal");
+        const bool has_sign = i + 1 < input.size() && (input[i + 1] == '+' || input[i + 1] == '-');
+        if (digit_at(i + (has_sign ? 2 : 1))) {
+          has_exp = true;
+          advance();
+          if (has_sign) advance();
+          take_digits();
+        }
       }
       std::string text(input.substr(start, i - start));
+      std::erase(text, '_');
       if (text.front() == '.') text.insert(text.begin(), '0');
       Token tok{TokKind::Number, std::move(text), {}, pos, start, i};
       tok.is_float = has_exp;
@@ -371,11 +384,28 @@ class Parser {
     const auto& t = Peek();
     if (t.kind == TokKind::QuotedIdent) { Advance(); return t.text; }
     if (t.kind == TokKind::Ident && !IsAliasStopKeyword(t.folded)) {
+      // DuckDB reads 0x10 as 0 AS x10. PostgreSQL rejects it or reads 16.
+      if (pos_ > 0) {
+        const auto& prev = tokens_[pos_ - 1];
+        if (prev.end == t.begin && (prev.kind == TokKind::Number || (prev.kind == TokKind::Param && prev.param_num > 0)))
+          Fail(prev.pos, "invalid " + std::string(prev.kind == TokKind::Number ? "number" : "parameter") + " '" +
+                             std::string(source_.substr(prev.begin, t.end - prev.begin)) + "'; to use '" + t.text +
+                             "' as an alias, put a space before it");
+      }
       Advance();
       return t.text;
     }
     return {};
   }
+
+  // The words name tables too, but not the one a join follows.
+  bool AtAsofOrPositionalJoin() const {
+    return (AtKw("asof") || AtKw("positional")) &&
+           (AtKw("join", 1) || AtKw("inner", 1) || AtKw("left", 1) || AtKw("right", 1) || AtKw("full", 1) ||
+            AtKw("semi", 1) || AtKw("anti", 1));
+  }
+
+  std::string ParseOptionalTableAlias() { return AtAsofOrPositionalJoin() ? std::string{} : ParseOptionalAlias(); }
 
   std::vector<std::string> ParseColumnAliasList() {
     std::vector<std::string> cols;
@@ -1058,6 +1088,8 @@ class Parser {
       const Position p = Peek().pos;
       std::optional<JoinType> jt;
       const bool natural = MatchKw("natural");
+      if (AtAsofOrPositionalJoin())
+        Fail(p, AtKw("asof") ? "ASOF JOIN is not supported" : "POSITIONAL JOIN is not supported", ErrorCode::NotImplemented);
       if (!natural && MatchKw("cross")) {
         ExpectKw("join");
         jt = JoinType::Cross;
@@ -1124,7 +1156,7 @@ class Parser {
         ref->kind = TableRefKind::Subquery;
         ref->pos = p;
         ref->subquery = std::move(sub);
-        ref->alias = ParseOptionalAlias();
+        ref->alias = ParseOptionalTableAlias();
         if (AtSym("(")) ref->column_aliases = ParseColumnAliasList();
         return ref;
       }
@@ -1144,7 +1176,7 @@ class Parser {
       arg.pos = p;
       arg.text = Advance().text;
       ref->func_args.push_back(std::move(arg));
-      ref->alias = ParseOptionalAlias();
+      ref->alias = ParseOptionalTableAlias();
       if (AtSym("(")) ref->column_aliases = ParseColumnAliasList();
       return ref;
     }
@@ -1161,7 +1193,7 @@ class Parser {
         do { ref->func_args.push_back(ParseExpr()); } while (MatchSym(","));
       }
       ExpectSym(")");
-      ref->alias = ParseOptionalAlias();
+      ref->alias = ParseOptionalTableAlias();
       if (AtSym("(")) ref->column_aliases = ParseColumnAliasList();
       return ref;
     }
@@ -1171,7 +1203,7 @@ class Parser {
     ref->catalog = std::move(c);
     ref->schema = std::move(s);
     ref->name = std::move(n);
-    ref->alias = ParseOptionalAlias();
+    ref->alias = ParseOptionalTableAlias();
     if (AtSym("(")) ref->column_aliases = ParseColumnAliasList();
     return ref;
   }
@@ -1308,6 +1340,16 @@ class Parser {
     for (;;) {
       CountChain(links, Peek().pos);
       const Position p = Peek().pos;
+      if (MatchKw("isnull") || MatchKw("notnull")) {
+        ExprAst e;
+        e.kind = ExprKind::IsNull;
+        e.pos = p;
+        e.flag = tokens_[pos_ - 1].folded == "notnull";
+        SetArgs(e, std::move(left));
+        FinalizeExpr(e);
+        left = std::move(e);
+        continue;
+      }
       if (MatchKw("is")) {
         const bool neg = MatchKw("not");
         if (MatchKw("null")) {

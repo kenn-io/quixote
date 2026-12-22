@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Parallel resumable contexts"
+description: "Design parallel resumable execution contexts for queries."
+generated: { by: human:wesm, at: "2026-12-03T19:14:11Z" }
+---
+
 # Parallel resumable contexts
 
 Implementation scope 2026-10-18. Continue the approved

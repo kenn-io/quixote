@@ -1,3 +1,10 @@
+---
+type: Guide
+title: "Alpha release preparation"
+description: "Prepare and qualify source, wheel and SDK release artifacts."
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-16T14:29:54Z" }
+---
+
 # Alpha release preparation
 
 The release deliverable is one source distribution, twelve tested wheels, relocated
