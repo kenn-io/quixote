@@ -1789,9 +1789,9 @@ NumericPartitionTestHooks& NumericPartitionHooks() {
   return hooks;
 }
 
-std::atomic<uint64_t>& LargeTableMinimumLimit() {
-  static std::atomic<uint64_t> limit{uint64_t{8} << 30};
-  return limit;
+std::atomic<uint64_t>& LargestTextBatch() {
+  static std::atomic<uint64_t> bytes{uint64_t{8} << 30};
+  return bytes;
 }
 
 PrepareMergeTestHooks& PrepareMergeHooks() {

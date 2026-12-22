@@ -777,8 +777,7 @@ strings keeps text and its entries in pages that never move. Only the arrays
 and the hash slots are copied, and only when they are full. So some groupings
 may now go past the quarter. Such a table goes to disk only if the free memory
 does not cover all of the arrays that the next batch can fill, at twice their
-size, and a reserve. The reserve is a quarter of the limit, or what the rest of
-the query holds if that is more.
+size, and a reserve for the rest of the query.
 
 The first version did this for every grouping by strings in one context. It was
 wrong: the quarter also protects the rest of the query, and review found six
@@ -795,14 +794,16 @@ only if the rest of the query has a bound:
 - the string keys are plain columns, no key, aggregate or filter builds strings,
   and the aggregates have a fixed size;
 - no string so far was longer than 16 KiB, or less with several string keys. A
-  large table is written out before a batch that has one is added;
-- the limit is at least 8 GiB, so the reserve is 2 GiB. A query gets that much
-  by default on a machine with 40 GiB of memory.
+  large table is written out before a batch that has one is added.
+
+The reserve is 8 GiB for each string column that the query reads, and a sixteenth
+of the limit. A batch of a string column has 32-bit offsets and so holds at most
+2 GiB, a Parquet page is no larger, and a scan holds up to four such copies at
+once. Columns with 64-bit offsets have no such bound and keep the old rule. The
+reserve is at least a quarter of the limit, or what the rest of the query holds.
 
 All other groupings keep the quarter. So a result that is not cut to a top-K
-still goes to disk early on one thread. One case remains where a query could
-fail that ran before: a batch of 32,768 rows that needs more than 2 GiB, in a
-file whose strings were all shorter than 16 KiB until then.
+still goes to disk early on one thread, and so does Q33 with a limit of 14 GiB.
 
 Three runs each on one thread with a 16 GiB limit, on one socket of a quiet dual
 64-core EPYC 7763 host, `-O2` builds of `451fb34e` and this change:
@@ -815,13 +816,12 @@ Three runs each on one thread with a 16 GiB limit, on one socket of a quiet dual
 
 None of them uses the disk now. With more threads the rule does not apply.
 
-A random search compared `main` with this change on 3,809 groupings that end in a
-top-K, with the 8 GiB minimum off so that limits of 32 to 96 MiB used the new
-rule. It varied key lengths up to 40% of the limit, key columns, sort keys, batch
-and page sizes, computed strings and the stage in front. Every grouping that ran
-on `main` ran here, with exact counts and its peak within the limit. An earlier
-form of the same search found 60 failures in 2,027 groupings with the first
-version.
+A random search compared `main` with this change on 5,937 groupings that end in a
+top-K, with a smaller reserve so that limits of 32 to 96 MiB used the new rule.
+It varied key lengths up to 40% of the limit, key columns, sort keys, batch and
+page sizes, computed strings and the stage in front. Every grouping that ran on
+`main` ran here, with exact counts and its peak within the limit. An earlier form
+of the same search found 60 failures in 2,027 groupings with the first version.
 
 Partitions on one thread were tried again for string and multi-column keys, now
 against lookups that start their loads early. With 16 or 128 partitions Q5, Q12,

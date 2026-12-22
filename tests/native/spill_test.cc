@@ -575,8 +575,7 @@ void CheckPrepareMergeHeadroomSpill(const std::filesystem::path& directory) {
 // top-K. These tables pass the quarter of the limit at which any other grouping
 // by strings goes to disk. Every query must finish within its limit.
 void CheckLargeTable(const std::filesystem::path& directory) {
-  constexpr size_t mib = 1 << 20, limit = 64 * mib, length = 15'000;
-  const Schema schema{{{"k", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  constexpr size_t mib = 1 << 20, limit = 64 * mib;
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 30);
   const auto name = [](size_t i, size_t bytes) {
     auto key = std::to_string(1'000'000 + i);
@@ -594,7 +593,9 @@ void CheckLargeTable(const std::filesystem::path& directory) {
     std::optional<Expr> filter{};
     bool stage_before = false;
     size_t rows = 5;
-    uint64_t minimum = 0;
+    uint64_t batch = 12 << 20;
+    uint8_t offset_width = 4;
+    size_t length = 15'000;
   };
   const std::vector<Expr> k{Col("k")};
   std::vector<Expr> copies;
@@ -620,10 +621,17 @@ void CheckLargeTable(const std::filesystem::path& directory) {
            Case{.mib = 30, .keys = k, .spills = true, .filter = Col("k").Lower().Length().NotEqual(Lit(int64_t{0}))},
            Case{.mib = 30, .keys = k, .spills = true, .stage_before = true},
            Case{.mib = 30, .keys = k, .spills = true, .rows = 200},
-           Case{.mib = 30, .keys = k, .spills = true, .minimum = limit + 1}}) {
-    const auto previous = LargeTableMinimumLimit().exchange(test.minimum);
+           // A second string column can take as much again, and wide offsets more.
+           Case{.mib = 30, .keys = k, .spills = true, .more = {Col("w").Length().Max().Alias("l")}},
+           Case{.mib = 30, .keys = k, .spills = true, .offset_width = 8},
+           // One constant can be copied into every group that comes out.
+           Case{.mib = 30, .keys = {Col("k"), LitBinary("c").Alias("c")}, .spills = true, .length = 7'000},
+           Case{.mib = 30, .keys = k, .spills = true, .batch = limit}}) {
+    const auto previous = LargestTextBatch().exchange(test.batch);
+    const Schema schema{{{"k", test.offset_width == 8 ? Type::LargeUtf8() : Type::Utf8, false, {}},
+                         {"v", Type::Int64, false, {}}, {"w", Type::Utf8, false, {}}}, {}};
     // Every key comes once, and then the first five come again, up to five times.
-    const size_t others = test.mib * mib / length;
+    const size_t length = test.length, others = test.mib * mib / length;
     std::vector<std::string> keys;
     for (size_t i = 0; i < others; ++i) {
       for (const auto& extra : test.extra) if (extra.before == i) keys.push_back(name(others + i, extra.bytes));
@@ -633,11 +641,12 @@ void CheckLargeTable(const std::filesystem::path& directory) {
     std::vector<Batch> batches;
     for (size_t first = 0; first < keys.size(); first += 64) {
       const auto rows = std::min<size_t>(64, keys.size() - first);
-      const auto text = MakeStrings(budget, rows, 4, [&](size_t i) -> StringValue { return keys[first + i]; });
+      const auto text = MakeStrings(budget, rows, test.offset_width, [&](size_t i) -> StringValue { return keys[first + i]; });
+      const auto word = MakeStrings(budget, rows, 4, [&](size_t) -> StringValue { return "word"; });
       std::vector<Cell> values;
       for (size_t i = 0; i < rows; ++i) values.push_back(int64_t(first + i));
       const auto numbers = FixtureBatch(Schema{{schema.fields[1]}, {}}, {values});
-      batches.push_back(MakeBatch(budget, schema, rows, std::array{text, Columns(numbers)[0]}));
+      batches.push_back(MakeBatch(budget, schema, rows, std::array{text, Columns(numbers)[0], word}));
     }
     auto runtime = Runtime::Make({1, 1, 2 * limit, directory, 1 << 30});
     {
@@ -656,7 +665,7 @@ void CheckLargeTable(const std::filesystem::path& directory) {
       for (const auto& batch : result.batches())
         for (size_t r = 0; r < batch.num_rows() && row < 5; ++r) CHECK(StringAt(Columns(batch)[0], r) == name(row++, length));
     }
-    LargeTableMinimumLimit().store(previous);
+    LargestTextBatch().store(previous);
     const auto stats = runtime->stats();
     CHECK((stats.total_spilled_bytes > 0) == test.spills);
     CHECK(stats.peak_working_bytes <= limit && stats.working_live_bytes == 0 && stats.spilled_bytes == 0);

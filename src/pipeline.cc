@@ -615,7 +615,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         spill_->long_key_bytes = std::min<uint64_t>(8 << 20, per_context / 64) / 2 /
             std::max<size_t>(1, variable_keys);
       }
-      BindLargeTable();
+      BindLargeTable(projection);
       spill_->parallel_flush = !has_distinct_ && contexts > 1 && (!has_variable_groups_ || spill_->long_key_bytes) &&
           per_context >= (4u << 20) &&
           std::ranges::none_of(plan_->values, [](const auto& expr) {
@@ -1113,7 +1113,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       } else if (survivors) output_->scan_op->Output(survivors);
     }
     if (scan_ && spillable) {
-      const auto n = spill_->BoundRows(columns, begin, count, selection, allow_large_table_ && LargeInputTable());
+      const auto n = spill_->BoundRows(columns, begin, count, selection, large_table_reserve_ && LargeInputTable());
       if (n < (selection ? selection->size() : count)) {
         // Scan views and selection indices live until Next on this context.
         // Consume the tail after a flush without advancing the scan cursor.
@@ -1732,7 +1732,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (eof_) return {};
     auto count = std::min<uint64_t>(spillable ? remaining : 32768, current_->num_rows() - position_);
     if constexpr (spillable) count = spill_->BoundRows(Columns(*current_), position_, count, {},
-                                                       allow_large_table_ && LargeInputTable());
+                                                       large_table_reserve_ && LargeInputTable());
     Work work{*current_, position_, count};
     position_ += count;
     return work;
@@ -2417,16 +2417,16 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   // The share that GroupMemoryPressure allows leaves room to copy the whole
   // table, and for whatever else the query may need. Text never moves, so a
   // table that is mostly text could hold far more. That is safe only if what
-  // else the query needs has a bound: the only context reads its input itself, a
-  // top-K without ties takes at most 128 groups at the end, no expression
-  // builds strings, and no string has been long. A batch of 32,768 rows then
-  // needs at most 512 MiB for a copy of a column, and far less as a rule.
-  void BindLargeTable() {
+  // else the query needs has a bound. The only context reads its input itself. A
+  // top-K without ties takes at most 128 groups at the end. No expression builds
+  // strings, and no string that is stored has been long. A batch of a column
+  // with 32-bit offsets holds at most 2 GiB, and so does a page of a file. A
+  // scan holds up to four such copies: a page and its decoded form or its
+  // dictionary, the column, and its selected rows.
+  void BindLargeTable(const ScanProjection& projection) {
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-    const auto limit = budget_->state()->limit;
-    if (groups_.size() != 1 || limit < LargeTableMinimumLimit().load(std::memory_order_relaxed) ||
-        !GroupLimit() || GroupLimit()->keep_ties || !(input_->scan || input_->source || input_->table) ||
-        has_distinct_ || prefix_ || moment_bytes_per_group_) return;
+    if (groups_.size() != 1 || !GroupLimit() || GroupLimit()->keep_ties ||
+        !(input_->scan || input_->source || input_->table) || has_distinct_ || prefix_ || moment_bytes_per_group_) return;
     const auto texts = std::ranges::count_if(plan_->keys, [](const auto& key) { return key->type.has_byte_offsets(); });
     const auto builds = [](const auto& self, const BoundExpr& e) -> bool {
       if (e.op != Op::Column && e.op != Op::Literal && (e.type.has_byte_offsets() || e.type.is_nested())) return true;
@@ -2434,9 +2434,31 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       return operand(e.left) || operand(e.right) || operand(e.otherwise) || std::ranges::any_of(e.fields, operand);
     };
     const auto simple = [&](const auto& e) { return !builds(builds, *e); };
-    if (!texts || !std::ranges::all_of(plan_->keys, simple) || !std::ranges::all_of(plan_->values, simple) ||
-        !std::ranges::all_of(plan_->predicates, simple)) return;
-    allow_large_table_ = true;
+    if (!texts || !std::ranges::all_of(plan_->values, simple) || !std::ranges::all_of(plan_->predicates, simple) ||
+        !std::ranges::all_of(plan_->keys, [&](const auto& key) {
+          return key->type.has_byte_offsets() ? key->op == Op::Column : simple(key);
+        })) return;
+    std::vector<bool> read(input_->schema.fields.size());
+    if (input_->scan) {
+      for (const auto c : projection.outputs) read[c] = true;
+      for (const auto c : projection.filters) read[c] = true;
+    } else {
+      for (const auto* list : {&plan_->keys, &plan_->values, &plan_->predicates})
+        for (const auto& e : *list) VisitColumnRefs(*e, [&](size_t c) { read[c] = true; });
+    }
+    uint64_t columns = 0;
+    for (size_t c = 0; c < read.size(); ++c) {
+      const auto type = input_->schema.fields[c].type;
+      if (!read[c] || (!type.has_byte_offsets() && !type.is_nested())) continue;
+      if (type.is_nested() || type.offset_width() != 4) return;
+      ++columns;
+    }
+    const auto limit = budget_->state()->limit;
+    WorkingBound reserve(limit);
+    reserve.Add(columns, LargestTextBatch().load(std::memory_order_relaxed));
+    reserve.Add(spill_->input_bytes);
+    if (reserve.bytes() >= limit) return;
+    large_table_reserve_ = std::max(reserve.bytes(), limit / 4);
     spill_->long_key_bytes = std::max<uint64_t>(1, std::min<uint64_t>(16 << 10, limit / 1024) / texts);
 #endif
   }
@@ -2449,14 +2471,13 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   bool InputTableMustSpill() const {
     if (!LargeInputTable()) return false;
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-    if (!allow_large_table_ || spill_->oversized_keys.load(std::memory_order_relaxed)) return true;
+    if (!large_table_reserve_ || spill_->oversized_keys.load(std::memory_order_relaxed)) return true;
     const auto growth = groups_[0].state->GrowthBytes(spill_->input_rows);
     if (!growth) return true;
-    // Beside full arrays, leave room for the text of a batch, the frames of a
-    // flush, the next pages of the scan and the groups of the top-K.
-    const auto& state = *budget_->state();
-    const uint64_t used = state.used.load(std::memory_order_relaxed), table = spill_->memory.size();
-    return GroupHeadroom() < *growth + std::max<uint64_t>(state.limit / 4, used > table ? used - table : 0);
+    // A flush and the groups of the top-K need far less than the reserve, and
+    // come when the scan holds no batch.
+    const uint64_t used = budget_->state()->used.load(std::memory_order_relaxed), table = spill_->memory.size();
+    return GroupHeadroom() < *growth + std::max<uint64_t>(large_table_reserve_, used > table ? used - table : 0);
 #else
     return true;
 #endif
@@ -3471,8 +3492,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::shared_ptr<OutputState> output_;
   bool collect_;
   size_t moment_bytes_per_group_ = 0;
+  // What must stay free beside a table that takes more than its share, or zero.
+  uint64_t large_table_reserve_ = 0;
   // Together, to save their padding: a sink must fit an 8 KiB grant.
-  bool has_variable_groups_ = false, allow_large_table_ = false, prune_ranges_ = false, masked_reduction_ = false;
+  bool has_variable_groups_ = false, prune_ranges_ = false, masked_reduction_ = false;
   bool has_decimal_sums_ = false, has_distinct_ = false;
   GroupPruning pruning_;
   std::shared_ptr<const BoundPlan> prefix_;
