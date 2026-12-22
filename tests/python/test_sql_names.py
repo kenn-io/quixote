@@ -280,6 +280,9 @@ def test_sql_qualify_grouping_takes_the_name_group_by_used(session, duck):
 
 def test_sql_alias_wins_over_a_name_the_planner_made_up(session, duck):
     check(session, duck, "SELECT 42 AS __one, __one + 1 WHERE __one = 42", [(42, 43)])
+    # The query around this subquery has no FROM.
+    check(session, duck, "SELECT (SELECT count(*) FROM (SELECT count(*) OVER () AS __one FROM t QUALIFY __one > 1) s) > 1",
+          [(True,)])
 
 
 def test_sql_alias_takes_a_parameter():

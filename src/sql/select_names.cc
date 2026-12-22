@@ -229,14 +229,13 @@ SelectAst ResolveSubqueryAliases(const SelectAst& sel, const std::vector<ColumnR
 // Whether DuckDB finds `name` in a query around the SELECT being planned: a column, or an alias. It
 // passes over an alias of a window function, and in WHERE also over one of an aggregate.
 static bool NamedAround(const PlannerState& st, const ExprAst& name) {
+  const auto folded = detail::FoldAscii(name.text);
   return std::ranges::any_of(st.outer_scopes, [&](const auto& scope) {
-    if (ScopeHas(*scope.columns, name)) return true;
+    if (HasName(*scope.columns, folded)) return true;
     if (!scope.select) return false;
     const auto& from = scope.select->from;
-    if (ScopeHas(from, name)) return true;
-    const auto named = [&](const SelectItemAst& it) {
-      return detail::FoldAscii(it.alias) == detail::FoldAscii(name.text);
-    };
+    if (HasName(from, folded)) return true;
+    const auto named = [&](const SelectItemAst& it) { return detail::FoldAscii(it.alias) == folded; };
     auto items = scope.select->sel.items;
     if (std::ranges::none_of(items, named)) return false;
     ResolveItemAliases(items, from.empty() ? *scope.columns : from);  // the item can name another alias
@@ -262,7 +261,7 @@ void RefuseHiddenAliases(const PlannerState& st, const SelectAst& sel, const std
     };
     const auto grouped = [&](const auto& set) { return std::ranges::any_of(set, same); };
     // HAVING takes an alias before a column that is not grouped, and the others take the column.
-    if (in != In::Having && ScopeHas(own, name)) return;
+    if (in != In::Having && HasName(own, folded)) return;
     if (in != In::Aggregate && (grouped(sel.group_by) || std::ranges::any_of(sel.grouping_sets, grouped))) return;
     const auto read_alias = [&](const std::string& alias, const ExprAst& expr) {
       if (detail::FoldAscii(alias) != folded) return;
