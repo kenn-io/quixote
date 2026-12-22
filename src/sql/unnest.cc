@@ -451,7 +451,11 @@ std::optional<KeyedTable> PlanKeyedTable(PlannerState& st, const TableRefAst& re
   const auto& sub = *ref.subquery;
   if (!std::holds_alternative<SelectAst>(sub.body)) return std::nullopt;
   const CteScope ctes = scope.PlanCtes(sub);
-  const auto reads = FindOuterReads(sub, scope.PlanFrom(sub).columns, left.columns, false);
+  if (!st.laterals[ref.subquery].from) {
+    auto from = scope.PlanFrom(sub);
+    st.laterals[ref.subquery].from = std::move(from.columns);
+  }
+  const auto reads = FindOuterReads(sub, *st.laterals[ref.subquery].from, left.columns, false);
   if (reads.columns.empty()) return std::nullopt;
   const Domain domain = MakeDomain(st, left, reads.columns);
   Rows rows = PlanRows(st, sub, reads, domain);
@@ -542,7 +546,9 @@ Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereC
   const auto& lateral = FirstTable(*join.right);
   // A condition on `left` alone removes rows before the subquery is planned for them. Whether it
   // is one is certain only once the names of both sides are known. If it was not, plan again.
-  for (const bool push : {true, false}) {
+  bool& may_push = st.laterals[lateral.subquery].push_conditions;
+  for (;;) {
+    const bool push = may_push;
     std::vector<ExprAst> below;
     Relation left = !push ? PlanFromClause(st, join.left.get())
                           : PlanFromWhere(st, *join.left, [&](const std::vector<ColumnRef>& cols) {
@@ -576,11 +582,12 @@ Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereC
       if (same) below.erase(pushed);
       else above.push_back(std::move(p));
     }
-    if (!below.empty()) continue;
-    ApplyConjuncts(st, out, std::move(above));
-    return out;
+    if (below.empty()) {
+      ApplyConjuncts(st, out, std::move(above));
+      return out;
+    }
+    may_push = false;
   }
-  Fail(join.pos, "internal error: a condition was applied below LATERAL", ErrorCode::Internal);
 }
 
 OuterScope::OuterScope(PlannerState& st, const std::vector<ColumnRef>& columns, const QueryAst& sub)
