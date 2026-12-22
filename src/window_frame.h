@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include "window.h"
+#include <array>
+
+namespace quixote::detail {
+// Null when `frame` selects the rows of the default frame. `order` holds the
+// types of the order keys.
+std::shared_ptr<const BoundFrame> BindFrame(const WindowFrame& frame, std::span<const Type> order);
+
+// Rows, peer groups and partitions are numbered through the whole sorted input.
+struct RowRange {
+  size_t begin = 0, end = 0;
+};
+struct SortedInput {
+  std::span<const Batch> batches;
+  std::span<const size_t> starts;      // The first row of each batch.
+  std::span<const size_t> peers;       // The first row of each peer group from `peer_base` on, then the end.
+  std::span<const size_t> partitions;  // The first peer group of each partition, then the end.
+  size_t peer_base = 0;
+};
+class FramedFunctions;
+
+// Evaluates the functions of a window that need more than a running aggregate:
+// those with a frame of their own, value functions, and distinct and variance
+// aggregates. A frame's ends move forward through a partition, apart from a short
+// step back where calendar months clamp to the end of a shorter one, so every
+// function follows them with a constant number of steps per row on average.
+class WindowFrames {
+ public:
+  WindowFrames(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
+               const Schema& input, const WindowPlan& window, unsigned block_bits);
+  WindowFrames(WindowFrames&&) noexcept;
+  ~WindowFrames();
+  static bool Handles(const WindowFunction& function);
+  // Adds the state that each context keeps, apart from what grows with a partition.
+  static void AddWorking(WorkingBound& bound, const WindowPlan& window);
+  // The results of one function for `count` rows from `first` on. Their partitions must be complete.
+  Column Evaluate(size_t function, Type output, const SortedInput& input, size_t first, size_t count,
+                  const QueryState& query);
+
+ private:
+  std::unique_ptr<FramedFunctions> functions_;
+};
+}  // namespace quixote::detail

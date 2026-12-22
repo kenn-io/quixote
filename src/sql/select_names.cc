@@ -57,15 +57,6 @@ const ExprAst* FindAlias(std::span<const SelectItemAst> items, std::string_view 
   return found;
 }
 
-// Whether `ast` itself calls an aggregate, whatever its arguments hold.
-bool IsAggregateCall(const ExprAst& ast) {
-  if (ast.kind != ExprKind::Call || ast.window) return false;
-  ExprAst bare;
-  bare.kind = ExprKind::Call;
-  bare.text = ast.text;
-  return ContainsAggregate(bare);
-}
-
 struct AliasRewriter {
   std::span<const SelectItemAst> items;
   const std::vector<ColumnRef>& input;

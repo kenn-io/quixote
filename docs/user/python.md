@@ -138,7 +138,10 @@ The two sales tied for first place both include the full tie in their total.
 ```
 
 Use `qe.col("amount").lag(default=0)` to read the preceding sale in the
-same region. Chain another `window()` to change the partition or ordering.
+same region. Pass `frame=qe.rows_between(-2, 0)` to total each sale with the two
+before it, or `frame=qe.range_between(-timedelta(days=7), 0)` to total the last
+week of a date key. See [window functions](semantics.md#window-functions) for
+all frames. Chain another `window()` to change the partition, ordering or frame.
 
 ## Disk spilling
 
