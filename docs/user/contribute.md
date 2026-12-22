@@ -2,7 +2,7 @@
 type: Guide
 title: "Contribute with your agent"
 description: "Pick an open issue and contribute code with a coding agent, tests, and measurements."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:36:27Z" }
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:42:53Z" }
 ---
 
 # Contribute with your agent
@@ -24,7 +24,7 @@ Each issue states what is wrong, how it was measured, and what counts as done.
 
 Two main tracks are open right now:
 
-- **SQL planner speed.** The [SQL frontend](sql.md#query-optimizer) finishes all
+- **SQL speed.** The [SQL frontend](sql.md#query-optimizer) finishes all
   22 unmodified TPC-H SF 100 queries inside an 8 GiB per-query budget in 13.01 s
   at 64 cores with 1.8 GiB peak memory, compared with 10.71 s and 1.4 GiB peak
   for the hand-written plans on the [benchmarks](benchmarks.md) page. Closing

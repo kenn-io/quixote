@@ -2,14 +2,14 @@
 type: Guide
 title: "Installation"
 description: "Install the Quixote Python package, ADBC driver, or C++20 SDK."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:36:27Z" }
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:42:53Z" }
 ---
 
 # Installation
 
 Install Quixote as a Python package, ADBC driver, or C++ SDK. Put
-`quixote-engine` in its own virtual environment and import it as `quixote`; an
-unrelated web framework shares that import name.
+`quixote-engine` in its own virtual environment and import it as `quixote`. An
+unrelated web framework uses the same import name.
 
 ## Python wheel
 
@@ -60,7 +60,7 @@ Any ADBC driver manager can then load `quixote` without Python. See
 ## C++20 SDK
 
 Requires CMake 3.28 or later and a C++20 toolchain. Standalone SDKs are
-qualified for Linux and macOS; the Windows SDK is not yet qualified. The SDK
+qualified for Linux and macOS. The Windows SDK is not yet qualified. The SDK
 installs static libraries, and its C++ ABI may change between revisions.
 
 ```sh
@@ -70,8 +70,9 @@ cmake --build build/sdk --parallel 4
 cmake --install build/sdk --prefix "$PWD/prefix" --component Development
 ```
 
-Pass `-DCMAKE_PREFIX_PATH=...` when building `examples/cpp`. Core and Arrow C
-interchange need no `libarrow` or Python; the Parquet target bundles its codecs.
+Pass the installed prefix with `-DCMAKE_PREFIX_PATH=...` when building
+`examples/cpp`. Core and Arrow C interchange need no `libarrow` or Python. The
+Parquet target bundles its codecs.
 
 ### Optional CMake components
 

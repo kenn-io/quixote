@@ -2,7 +2,7 @@
 type: Guide
 title: "Vortex"
 description: "Read and write Vortex files with a source build that enables Vortex."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:36:27Z" }
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:42:53Z" }
 ---
 
 # Vortex
@@ -16,12 +16,13 @@ wheels and the [ADBC driver](adbc.md) omit Vortex.
 Follow the [Vortex build instructions](https://github.com/kenn-io/quixote/blob/main/docs/development.md#optional-vortex-scan-and-writer)
 to install the local Rust 1.99.1 toolchain and check out Vortex 0.93.0. Configure
 CMake with `QUIXOTE_BUILD_VORTEX=ON` and set `QUIXOTE_VORTEX_SOURCE` to that
-checkout; pass both settings when installing the Python package too. If
+checkout. Pass both settings when installing the Python package too. If
 `scan_vortex` raises `NotImplementedError` with "Quixote was built without
 Vortex support", run `print(qe.__file__)` to check which package Python loaded.
 
-CMake accepts Linux x86-64 and macOS on Apple Silicon, and does not build on
-Windows. Quixote has verified Linux x86-64; Apple Silicon testing is still open.
+CMake accepts Linux x86-64 and macOS on Apple Silicon. The Vortex component does
+not build on Windows. Quixote has verified the Vortex component on Linux x86-64.
+Apple Silicon testing is still open.
 
 ## Read, query and write
 
@@ -53,7 +54,7 @@ with SQL, returning two rows: west with 200 and east with 120.
 ## File and type limits
 
 - **Paths and order.** File lists keep their order, and SQL expands directories
-  in sorted path order. Use literal paths; Quixote rejects `*?[]{}` anywhere in
+  in sorted path order. Use literal paths. Quixote rejects `*?[]{}` anywhere in
   the resolved path. Keep files unchanged while any query refers to them.
 - **Schemas.** Each selected column must have the same name and type in every
   file, and selecting all columns requires the same column set. If a file has an
@@ -66,7 +67,7 @@ with SQL, returning two rows: west with 200 and east with 120.
   write succeeds. To replace an existing file, pass `overwrite=True` to
   `sink_vortex` or its alias `write_vortex`. In SQL, use
   `COPY (SELECT * FROM sales) TO 'out.vortex' (FORMAT VORTEX, OVERWRITE true)`.
-  Vortex chooses its own encodings; `COPY` rejects a `COMPRESSION` option.
+  Vortex chooses its own encodings. `COPY` rejects a `COMPRESSION` option.
 
 ## What the scan can skip
 
@@ -101,7 +102,7 @@ Vortex execution in a [query profile](profiling.md):
 Vortex handles file reads internally, so zero physical reads and bytes do not
 mean the query avoided disk access. CPU workers wait on those reads, which can
 slow queries on cold files. Quixote counts copied batches and held Vortex
-buffers against the query memory limit; Vortex can use extra memory for decoding
+buffers against the query memory limit. Vortex can use extra memory for decoding
 and read-ahead. Vortex 0.93 also retains about 90 KB per session that has read a
 file. Quixote shares one session across queries, but replacing a file can cause
 the next scan to start a new session.

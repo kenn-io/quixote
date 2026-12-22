@@ -2,7 +2,7 @@
 type: Guide
 title: "Contribute with your coding agent"
 description: "Set up Quixote and contribute changes using coding agents, tests, and measurements."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:36:27Z" }
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:42:53Z" }
 ---
 
 # Contribute with your coding agent
@@ -11,10 +11,10 @@ Contribute to Quixote by pointing a coding agent at an open problem. You bring
 the agent and the tokens; this repository supplies the instructions, tests, and
 benchmark harness that keep the work honest.
 
-Coding agents wrote most of Quixote under the rules in [AGENTS.md](AGENTS.md),
-and a maintainer reviews and merges their work. The project also tests how far
-AI coding agents can take systems software when held to strict rules for testing
-and measurement.
+Quixote is a research project as much as a query engine. It tests how far AI
+coding agents can take systems software when held to strict rules for testing
+and measurement. Coding agents wrote most of the code under
+[AGENTS.md](AGENTS.md), and a maintainer reviews and merges their work.
 
 ## Pick a problem
 
@@ -76,10 +76,10 @@ made that mistake.
 
 - **One problem.** Put unrelated fixes in their own pull request.
 - **A test that failed before the change.** Speed changes must also keep
-  answers right; the TPC-H runners check every result against a reference.
+  answers right. The TPC-H runners check every result against a reference.
 - **Measurements you can repeat.** Name the machine, core count, command, and
-  commit for both sides of a comparison. Quick-script numbers are fine as a
-  diagnostic if you label them as one; published charts come only from
+  commit for both sides of a comparison. Numbers from a quick script are fine as
+  a diagnostic if you label them as one. Published charts come only from
   `benchmarks/tpch/suite.py`. Never estimate or invent a number.
 - **The limits.** Say what you did not check and what got slower. Keep adverse
   results; they are research findings too.

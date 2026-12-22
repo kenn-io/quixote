@@ -2,16 +2,16 @@
 type: Guide
 title: "ADBC"
 description: "Install and use the ADBC driver to run SQL and receive Arrow results."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:36:27Z" }
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:42:53Z" }
 ---
 
 # ADBC
 
 Use Quixote's [ADBC](https://arrow.apache.org/adbc/) 1.1 driver to run
-[SQL](sql.md) and receive Arrow results from any language or ADBC tool. Install
-the standalone driver from the ADBC driver registry with `dbc install quixote`,
-or use the copy in the Python package. The driver does not load Python, Arrow
-C++, or Parquet libraries.
+[SQL](sql.md) and receive Arrow results from many languages and ADBC tools.
+Install the standalone driver from the ADBC driver registry with
+`dbc install quixote`, or use the copy in the Python package. The driver does
+not load Python, Arrow C++, or Parquet libraries.
 
 ## Python
 
@@ -46,7 +46,7 @@ C++, or Parquet libraries.
 
 `quixote.adbc.connect()` opens a DB-API connection to a new in-memory database.
 `quixote.adbc.driver_path()` returns the driver library for other driver
-managers; its entry point is `AdbcDriverInit`.
+managers. Its entry point is `AdbcDriverInit`.
 
 By default, an ADBC database sizes its runtime to the host and Linux container
 cgroup limits. Pass overrides as strings with `connect(db_kwargs={...})`, and
@@ -84,7 +84,7 @@ databow --driver quixote --query "SELECT count(*) FROM read_parquet('data.parque
 databow --uri quixote://
 ```
 
-If you installed the Python package instead of `dbc`, run
+If you installed the Python package instead of using `dbc`, run
 `python -m quixote.adbc install` so ADBC tools find its driver. This writes
 `quixote.toml` to your user ADBC driver directory, replacing any manifest `dbc`
 wrote there:
@@ -105,9 +105,9 @@ tables with `CREATE TABLE ... AS`. A statement with no result rows reports a
 
 ## Behavior
 
-- Connections to one database share tables and views; temporary objects belong
+- Connections to one database share tables and views. Temporary objects belong
   to one connection.
-- Quixote runs in autocommit mode only; each statement takes effect when it
+- Quixote runs in autocommit mode only. Each statement takes effect when it
   finishes.
 - Bulk ingest (`adbc_ingest`) supports `create`, `append`, `replace`, and
   `create_append` modes. Quixote holds data bound as a stream in memory and
@@ -116,15 +116,15 @@ tables with `CREATE TABLE ... AS`. A statement with no result rows reports a
   `ALTER TABLE name ADD PRIMARY KEY (...) NOT ENFORCED` to
   [declare a table's primary key](sql.md#declare-a-primary-key). A later ingest
   or write removes the key.
-- Parameters are positional and use `?` or `$1`. Bind one value per placeholder;
+- Parameters are positional and use `?` or `$1`. Bind one value per placeholder.
   `None` is a typed null. Binding multiple rows runs the statement once per row:
   queries return results in row order, and other statements return the total
   affected row count. Zero rows run nothing. Multi-statement scripts and view
   definitions cannot use parameters.
-- Running, cancelling, or closing a statement ends the stream from its previous
-  run; batches already received stay valid. Cancelling stops only that
-  statement's query, except during DDL such as `CREATE TABLE AS`, which cancels
-  the connection's running queries.
+- Running a statement again, cancelling it, or closing it ends the stream from
+  its previous run. Batches you already received stay valid. Cancelling stops
+  only that statement's query, except during DDL such as `CREATE TABLE AS`,
+  which cancels the connection's running queries.
 - When you ingest or bind top-level string views, binary views, fixed-size
   binary, float16, or dictionary columns, Quixote stores them as strings,
   binary, float32, or the dictionary's value type. Those layouts are not
