@@ -2,6 +2,8 @@
 // Names that only the SELECT list defines, resolved the way DuckDB resolves them:
 // each is replaced by the expression it stands for before anything is bound.
 #include <algorithm>
+#include <functional>
+#include <unordered_map>
 
 #include "sql/planner_internal.h"
 
@@ -42,21 +44,6 @@ bool HasName(const std::vector<ColumnRef>& cols, std::string_view folded) {
 
 bool IsUnqualifiedName(const ExprAst& ast) {
   return ast.kind == ExprKind::Column && ast.qualifier.empty() && ast.physical.empty();
-}
-
-// `ast` with each column it can find in `input` named by what it reads, not how it is spelled.
-ExprAst ReadColumns(ExprAst ast, const std::vector<ColumnRef>& input) {
-  if (ast.kind == ExprKind::Column) {
-    if (ast.physical.empty()) {
-      if (const auto* c = ResolveColumn(input, ast.qualifier, ast.text, ast.pos, true)) ast.physical = c->physical;
-    }
-    if (!ast.physical.empty()) {
-      ast.qualifier.clear();
-      ast.text.clear();
-    }
-  }
-  for (auto& a : ast.args) a = ReadColumns(std::move(a), input);
-  return ast;
 }
 
 // Whether `ast` itself calls an aggregate, whatever its arguments hold.
@@ -130,25 +117,31 @@ bool MentionsAlias(const ExprAst& ast, const std::vector<SelectItemAst>& items) 
 
 }  // namespace
 
-// `k` and `t.k` are the same expression when both read one column, as in PostgreSQL.
-bool SameExpression(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>& input) {
-  return AstStructurallyEqual(a, b) || AstStructurallyEqual(ReadColumns(a, input), ReadColumns(b, input));
-}
-
 const ExprAst* FindAlias(std::span<const SelectItemAst> items, const ExprAst& name,
                          const std::vector<ColumnRef>& input) {
   const auto folded = detail::FoldAscii(name.text);
   const ExprAst* found = nullptr;
   for (const auto& it : items) {
     if (it.alias.empty() || detail::FoldAscii(it.alias) != folded) continue;
-    if (found && !SameExpression(*found, it.expr, input)) Fail(name.pos, "ambiguous alias: " + name.text);
+    if (found && !AstStructurallyEqual(*found, it.expr, &input)) Fail(name.pos, "ambiguous alias: " + name.text);
     if (!found) found = &it.expr;
   }
   return found;
 }
 
+std::vector<bool> RepeatedOutputs(const std::vector<std::string>& names, const std::vector<SelectItemAst>& items,
+                                  const std::vector<ColumnRef>& input) {
+  std::unordered_map<std::string, size_t> first;
+  std::vector<bool> repeats(names.size());
+  for (size_t i = 0; i < names.size(); ++i) {
+    const auto [it, added] = first.emplace(detail::FoldAscii(names[i]), i);
+    repeats[i] = !added && AstStructurallyEqual(items[it->second].expr, items[i].expr, &input);
+  }
+  return repeats;
+}
+
 void RequireOneOutput(const ExprAst& key, bool distinct_on, const std::vector<std::string>& names,
-                      const std::function<bool(size_t, size_t)>& same) {
+                      const std::vector<bool>& repeats) {
   if (!IsUnqualifiedName(key)) return;
   const auto folded = detail::FoldAscii(key.text);
   std::optional<size_t> first;
@@ -156,7 +149,7 @@ void RequireOneOutput(const ExprAst& key, bool distinct_on, const std::vector<st
     if (detail::FoldAscii(names[i]) != folded) continue;
     if (!first) {
       first = i;
-    } else if (!same(*first, i)) {
+    } else if (!repeats[i]) {
       const auto position = std::to_string(*first + 1);
       Fail(key.pos, "ambiguous alias: " + key.text + " is the name of outputs " + position + " and " +
                         std::to_string(i + 1) + "; use a position, as in " +

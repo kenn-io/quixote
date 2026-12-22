@@ -567,8 +567,22 @@ void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const Sel
   };
   std::unordered_set<std::string> aliases;
   bool star = false;
+  if (check_items) {
+    for (const auto& it : sel.items) {
+      if (!it.exclude.empty() || !it.replace.empty())
+        Fail(it.expr.pos, "* EXCLUDE and REPLACE are not supported in a correlated EXISTS", ErrorCode::NotImplemented);
+    }
+  }
+  auto items = check_items ? ExpandSelectStars(sel.items, inner_cols) : sel.items;
+  // ORDER BY may use the names the query gives, not those a star brings along.
   for (const auto& it : sel.items) {
     if (!it.alias.empty()) aliases.insert(detail::FoldAscii(it.alias));
+  }
+  for (auto& it : items) {
+    // A star names its columns physically, which binding takes as already checked for a group.
+    if (aggregate && it.expr.kind == ExprKind::Column &&
+        std::ranges::find(inner_cols, it.expr.physical, &ColumnRef::physical) != inner_cols.end())
+      it.expr.physical.clear();
     star = star || it.expr.kind == ExprKind::Star;
     if (check_items) check_no_unresolved_window(check_no_unresolved_window, it.expr);
     if (!check_items || it.expr.kind == ExprKind::Star || ContainsSubquery(it.expr)) continue;
@@ -589,7 +603,7 @@ void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const Sel
     if (o.expr.kind == ExprKind::Star) continue;  // ORDER BY ALL
     if (o.expr.kind == ExprKind::Number && !o.expr.flag) {
       const int64_t position = ParseSqlInt64(o.expr.text, o.expr.pos);
-      if (!star && (position < 1 || static_cast<size_t>(position) > sel.items.size())) {
+      if (!star && (position < 1 || static_cast<size_t>(position) > items.size())) {
         Fail(o.expr.pos, "ORDER BY position " + std::to_string(position) + " is out of range");
       }
       continue;
@@ -717,7 +731,15 @@ bool ContainsSubquery(const ExprAst& ast) {
   return false;
 }
 
-bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b) {
+bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols) {
+  if (cols && a.kind == ExprKind::Column && b.kind == ExprKind::Column) {
+    auto physical = [&](const ExprAst& c) {
+      if (!c.physical.empty()) return c.physical;
+      const auto* found = ResolveColumn(*cols, c.qualifier, c.text, c.pos, true);
+      return found ? found->physical : std::string();
+    };
+    if (const auto name = physical(a); !name.empty() && name == physical(b)) return true;
+  }
   const bool same_flag = a.kind == ExprKind::Column ? true : (a.flag == b.flag);
   if (a.kind != b.kind || !same_flag || a.flag2 != b.flag2 || a.param_index != b.param_index ||
       a.args.size() != b.args.size() || a.physical != b.physical || a.extra != b.extra ||
@@ -731,7 +753,7 @@ bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b) {
     if (detail::FoldAscii(a.qualifier) != detail::FoldAscii(b.qualifier)) return false;
   }
   if (static_cast<bool>(a.filter) != static_cast<bool>(b.filter)) return false;
-  if (a.filter && !AstStructurallyEqual(*a.filter, *b.filter)) return false;
+  if (a.filter && !AstStructurallyEqual(*a.filter, *b.filter, cols)) return false;
   // Subqueries are not compared structurally; only the same node is equal.
   if (a.subquery != b.subquery) return false;
   if (static_cast<bool>(a.window) != static_cast<bool>(b.window)) return false;
@@ -741,17 +763,17 @@ bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b) {
     if (detail::FoldAscii(wa.ref_name) != detail::FoldAscii(wb.ref_name)) return false;
     if (wa.partition_by.size() != wb.partition_by.size() || wa.order_by.size() != wb.order_by.size()) return false;
     for (size_t i = 0; i < wa.partition_by.size(); ++i) {
-      if (!AstStructurallyEqual(wa.partition_by[i], wb.partition_by[i])) return false;
+      if (!AstStructurallyEqual(wa.partition_by[i], wb.partition_by[i], cols)) return false;
     }
     for (size_t i = 0; i < wa.order_by.size(); ++i) {
       const auto& oa = wa.order_by[i];
       const auto& ob = wb.order_by[i];
       if (oa.descending != ob.descending || oa.nulls_first != ob.nulls_first) return false;
-      if (!AstStructurallyEqual(oa.expr, ob.expr)) return false;
+      if (!AstStructurallyEqual(oa.expr, ob.expr, cols)) return false;
     }
   }
   for (size_t i = 0; i < a.args.size(); ++i) {
-    if (!AstStructurallyEqual(a.args[i], b.args[i])) return false;
+    if (!AstStructurallyEqual(a.args[i], b.args[i], cols)) return false;
   }
   return true;
 }

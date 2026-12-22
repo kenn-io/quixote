@@ -136,6 +136,9 @@ def test_sql_order_by_expression_uses_an_alias(session, duck, sql, want):
     "SELECT k AS x, v AS x FROM t UNION SELECT 9, 8 EXCEPT SELECT 3, 50 ORDER BY x",
     "(SELECT k AS x, v AS x FROM t ORDER BY 2 LIMIT 3) ORDER BY x",
     "(SELECT k AS x, v AS x FROM t UNION ALL SELECT 9, 8 LIMIT 3) ORDER BY x",
+    "SELECT k AS x, k AS x FROM t UNION ALL SELECT 9, 8 ORDER BY x",
+    "(SELECT k AS x, k AS x, v AS x FROM t LIMIT 3) ORDER BY x",
+    "SELECT rank() OVER (ORDER BY k) AS x, rank() OVER (ORDER BY t.v) AS x FROM t ORDER BY x",
 ])
 def test_sql_ordering_refuses_a_name_two_outputs_share(session, sql):
     with pytest.raises(ValueError, match="ambiguous alias: (x|k)"):
@@ -161,6 +164,15 @@ def test_sql_ambiguous_output_error_names_the_positions(session):
     ("SELECT k AS x, k AS x FROM u ORDER BY -x LIMIT 1", [(5, 5)]),
     ("SELECT k AS x, k AS x, x + 1 FROM u WHERE x > 2", [(5, 5, 6)]),
     ("SELECT k AS x, k AS x, count(*) FROM u GROUP BY x HAVING x > 1 ORDER BY x", [(2, 2, 2), (5, 5, 1)]),
+    ("SELECT k + 1 AS x, u.k + 1 AS x, count(*) FROM u GROUP BY x ORDER BY x", [(2, 2, 1), (3, 3, 2), (6, 6, 1)]),
+    ("SELECT u.k + 1, count(*) FROM u GROUP BY k + 1 ORDER BY 1 LIMIT 1", [(2, 1)]),
+    ("SELECT count(*) FILTER (WHERE k > 1) AS x, count(*) FILTER (WHERE u.k > 1) AS x FROM u ORDER BY x", [(3, 3)]),
+    ("SELECT rank() OVER (PARTITION BY k ORDER BY w) AS x, rank() OVER (PARTITION BY u.k ORDER BY u.w) AS x "
+     "FROM u ORDER BY x DESC LIMIT 1", [(2, 2)]),
+    ("(SELECT k AS x, k AS x FROM u ORDER BY w LIMIT 2) ORDER BY x DESC", [(2, 2), (1, 1)]),
+    ("(SELECT k AS x, w AS y, u.k AS x FROM u ORDER BY w LIMIT 2) ORDER BY x DESC", [(2, 200, 2), (1, 100, 1)]),
+    ("(SELECT *, k FROM u ORDER BY w LIMIT 2) ORDER BY k * -1", [(2, 200, 2), (1, 100, 1)]),
+    ("(WITH c AS (SELECT * FROM u) SELECT k, c.k FROM c) ORDER BY k DESC LIMIT 1", [(5, 5)]),
 ])
 def test_sql_repeats_of_one_expression_share_a_name(session, duck, sql, want):
     check(session, duck, sql, want)
@@ -171,6 +183,7 @@ def test_sql_repeats_of_one_expression_share_a_name(session, duck, sql, want):
     ("SELECT k AS x, w AS x, -w AS y FROM u ORDER BY y LIMIT 1", [(5, 500, -500)]),
     ("SELECT 9 AS x, 8 AS y UNION ALL SELECT k AS x, w AS x FROM u ORDER BY x LIMIT 1", [(1, 100)]),
     ("SELECT k AS x, w AS x, w AS z FROM u UNION ALL SELECT 9, 8, 7 ORDER BY z LIMIT 1", [(9, 8, 7)]),
+    ("(SELECT k AS x, w AS x FROM u ORDER BY 2 DESC LIMIT 2) ORDER BY 2", [(2, 201), (5, 500)]),
     # A derived table gives its columns different names before the outer query reads them.
     ("SELECT * FROM (SELECT k AS x, -w AS x FROM u) z ORDER BY x LIMIT 1", [(1, -100)]),
 ])

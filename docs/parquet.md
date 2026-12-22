@@ -2,7 +2,7 @@
 type: Reference
 title: "Parquet reads and writes"
 description: "Describe the optional Parquet reader and writer and their query interfaces."
-generated: { by: codex/gpt-6.2-astra, at: "2026-11-29T22:40:03Z" }
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T10:59:17Z" }
 ---
 
 # Parquet reads and writes
@@ -84,7 +84,10 @@ The next read copies any unconsumed prefix into a new allocation before filling
 its remainder on the I/O pool. Every allocation is charged before reading; a
 single large page can still exceed Q. CPU work parses each header once, validates
 column bounds, and decompresses the body. It uses pinned generated Thrift types,
-with unused statistics strings skipped without allocating their contents.
+with unused statistics strings skipped without allocating their contents. Page
+headers are capped at 16 MiB. Rejected page-window experiments (smaller
+lookahead, aggregate wake suppression, next-page prefetch, and a 256 KiB minimum
+window) did not improve mixed-workload throughput and were not retained.
 
 Required uncompressed PLAIN values become immutable buffer views. Slices stop
 at the earliest current page boundary across all selected columns. Page sizes
@@ -202,7 +205,12 @@ the next group can start while its write runs. Page buffers, chunk storage,
 row-group summaries and compression contexts share the query budget. Increasing
 preparation concurrency can require a larger budget. Footer summaries grow with the number
 of row groups; exhausting Q raises ResourceLimitError. The sink consumes batches
-without moving their bytes into caller-held results.
+without moving their bytes into caller-held results. The writer's Zstd
+compression context uses custom PMR allocation callbacks that catch exceptions
+and rethrow at the batch boundary, without codec worker threads or Zstd
+dictionary training. Never call `QueryState::Wake` while holding the output or
+coordinator mutexes. A rejected 32K-row multi-page preparation variant did not
+improve compressed throughput and worsened scheduled short-query latency.
 
 Output uses an exclusive sibling temporary file. Successful close precedes atomic
 publication. The default refuses to replace an existing destination; overwrite=True
