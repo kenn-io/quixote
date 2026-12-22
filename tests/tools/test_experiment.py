@@ -251,6 +251,22 @@ argv = ["cat", "$output/first.json"]
     assert read["command"] == ["cat", str(output / "first.json")]
 
 
+def test_failed_step_keeps_output_that_is_not_utf8(experiment):
+    # A failing parser test can print the damaged bytes just before the sanitizer's report.
+    work, plan, paths = experiment
+    plan.write_text('''[[check]]
+name = "report"
+cwd = "$work"
+argv = ["sh", "-c", 'printf "\\377\\nERROR: AddressSanitizer\\n" >&2; exit 1']
+''')
+    output = work / "failed-check"
+    run = invoke("check", plan, "--paths", paths, "--output", output)
+    assert run.returncode != 0 and "unexpected result" in run.stderr
+    receipt = json.loads((output / "report.json").read_text())
+    assert receipt["returncode"] == 1
+    assert receipt["stderr"] == "\\xff\nERROR: AddressSanitizer\n"
+
+
 def test_measurement_reuses_cases_and_refuses_changed_source(experiment):
     work, plan, paths = experiment
     probe = work / "probe"

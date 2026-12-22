@@ -2738,6 +2738,30 @@ bool HasSpan(const std::optional<QueryProfile>& profile, std::string_view name) 
   return std::ranges::any_of(profile->spans, [&](const TraceSpan& s) { return s.name == name; });
 }
 
+// Narrow, signed and unsigned words merge between the partitions of two contexts.
+void PartitionedBitAggregates() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Utf8, true, {}}, {"v", Type::Int64, true, {}}}, {}};
+  const std::array<StringValue, 8> keys{"a", "b", "a", {}, "b", "c", "a", {}};
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
+  const auto key = MakeStrings(budget, keys.size(), 4, [&](size_t i) { return keys[i]; });
+  const auto values = FixtureBatch({{schema.fields[1]}, {}}, {{12, 7, 10, -1, {}, {}, 9, 5}});
+  const auto batch = MakeBatch(budget, schema, keys.size(), std::array{key, Columns(values)[0]});
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 48 << 20);
+  const auto v = Col("v");
+  const auto high = v.TryCast(Type::UInt64).Multiply(LitUInt64(uint64_t{1} << 60));
+  const auto result = session.FromSource(std::make_shared<BatchesSource>(Table::FromBatches(schema, {batch, batch, batch})))
+      .GroupBy({Col("k"), Col("k").Lower().Alias("again")},
+               {v.Cast(Type::Int8).BitAnd().Alias("a"), v.BitOr().Alias("o"), high.BitXor().Alias("x")})
+      .Collect({.max_contexts = 2, .profile = true});
+  CHECK(!kPartitionedGrouping || HasSpan(result.profile(), "GroupBy.RadixBuild"));
+  // Three equal batches leave the XOR of one. It is 15, 7 and 5 in the top four bits, and -1 has no unsigned value.
+  CHECK(SortedTextRows(result) == (std::vector<std::vector<std::string>>{
+      {"<NULL>", "<NULL>", "I:5", "I:-1", "I:5764607523034234880"}, {"S:a", "S:a", "I:8", "I:15", "I:-1152921504606846976"},
+      {"S:b", "S:b", "I:7", "I:7", "I:8070450532247928832"}, {"S:c", "S:c", "<NULL>", "<NULL>", "<NULL>"}}));
+}
+
 // The same text keys reach a partition first as groups and then as rows.
 // The column, computed key and aggregate each have their own text in a row.
 void PartitionedTextKeysAcrossHandover() {
@@ -3403,6 +3427,7 @@ int main(int argc, char** argv) {
       quixote::detail::PartitionedGroupingActivationGroups() = kTestActivationGroups;
       PartitionedFilteredAndComputedInputs();
       quixote::detail::PartitionedGroupingActivationGroups() = 1;
+      PartitionedBitAggregates();
       PartitionedTextKeysAcrossHandover();
       TextPartitionReleasesStorage();
       PartitionedSingleTextKeyHandoverAndSpill();

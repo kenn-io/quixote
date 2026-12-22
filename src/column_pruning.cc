@@ -19,7 +19,8 @@ bool RightOnly(JoinType type) {
 
 bool IsNonThrowingAggregate(const BoundExpr& expr) {
   if (expr.op == Op::CountRows) return true;
-  if (expr.op == Op::Count || expr.op == Op::CountDistinct || expr.op == Op::Min || expr.op == Op::Max || expr.op == Op::AnyValue)
+  if (expr.op == Op::Count || expr.op == Op::CountDistinct || expr.op == Op::Min || expr.op == Op::Max || expr.op == Op::AnyValue ||
+      IsBitwiseAggregate(expr.op))
     return expr.left && IsNonThrowingScanExpr(*expr.left);
   return false;
 }
@@ -104,7 +105,8 @@ StageRequirement RequireForStage(const BoundPlan& stage, size_t in_width, const 
       const size_t orig = stage.schema.fields.size() - nfns;
       bool any_fn = false;
       for (size_t f = 0; f < nfns; ++f) {
-        if (spec.functions[f].op == Op::Sum || spec.functions[f].op == Op::Avg) kept[orig + f] = 1;
+        const auto base = BaseAggregateOp(spec.functions[f].op);
+        if (base == Op::Sum || base == Op::Avg) kept[orig + f] = 1;
         any_fn |= kept[orig + f] != 0;
       }
       if (!any_fn && nfns) kept[orig] = 1;

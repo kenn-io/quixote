@@ -68,7 +68,7 @@ struct ExprAst {
   std::string extra;          // ESCAPE char for LIKE, or the count of an Interval
   std::string_view spelling;  // original source slice for default output labels
   bool flag = false;          // negated (IsNull/Between/Like/In/Exists), distinct (Call), non-integer (Number), try (Cast), bool val
-  bool flag2 = false;         // symmetric (Between), ilike (Like), expected_bool (IsBool), fixed-point decimal (Number)
+  bool flag2 = false;         // symmetric (Between), ilike (Like), expected_bool (IsBool), fixed-point decimal (Number), IGNORE NULLS (Call)
   int64_t param_index = 0;    // 1-based parameter index for Param
   std::vector<ExprAst> args;
   // struct_pack(name := value, ...): one entry for each of args, empty for an unnamed one.
@@ -91,11 +91,26 @@ struct OrderAst {
   bool nulls_first = false;  // Default NULLS LAST for both ASC and DESC (DuckDB/Quixote).
 };
 
+struct FrameBoundAst {
+  enum Kind : uint8_t { UnboundedPreceding, Preceding, CurrentRow, Following, UnboundedFollowing };
+  Position pos{};
+  Kind kind = CurrentRow;
+  std::optional<ExprAst> offset;  // for Preceding and Following
+};
+
+struct FrameAst {
+  WindowFrame::Unit unit = WindowFrame::Unit::Range;
+  FrameBoundAst start, end;
+  WindowFrame::Exclude exclude = WindowFrame::Exclude::None;
+};
+
 struct WindowAst {
   Position pos{};
   std::string ref_name;  // optional named window reference (OVER w or OVER (w ...))
+  bool extends_ref = false;  // OVER (w ...) starts a new definition; OVER w uses the named one as it is
   std::vector<ExprAst> partition_by;
   std::vector<OrderAst> order_by;
+  std::optional<FrameAst> frame;
 };
 
 struct NamedWindowAst {
@@ -124,6 +139,7 @@ struct TableRefAst {
   std::string alias;
   std::vector<std::string> column_aliases;
   std::shared_ptr<QueryAst> subquery;
+  bool parenthesized = false;  // (SELECT ...) LIMIT ...: the subquery is the query itself, not a table
   std::vector<std::vector<ExprAst>> values_rows;
   std::vector<ExprAst> func_args;
   // For Join:
