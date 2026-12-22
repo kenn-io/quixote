@@ -2,7 +2,7 @@
 type: Reference
 title: "Development status"
 description: "Record development status and qualification progress for the query engine."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T15:04:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T16:25:00Z" }
 ---
 
 # Development status
@@ -1429,6 +1429,23 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
       ms of filter CPU. Ordering conditions by cost is not done.
     - Measured on Linux x86-64 only, on a host too busy to resolve
       differences under about 5%.
+- **Parquet string dictionaries must be valid UTF-8.** A STRING column with the
+  bytes `ff fe` used to be read without an error, and the result was not valid
+  Arrow text. Every dictionary entry is now checked once, when its page is
+  decoded. The error names the column. Text in pages without a dictionary is not
+  checked, nor is text from Arrow or Vortex inputs.
+
+  The check copies about 8 KiB of entries at a time, puts zeros in place of the
+  lengths between them and runs a vector kernel over the block. The zeros also
+  separate a character that is split across two entries. On one core the kernel
+  checks ASCII at about 70 GB/s and Russian text at 16 GB/s.
+
+  Against `451fb34e` on a quiet dual 64-core EPYC 7763 host, `-O2`, one thread,
+  one round: queries that only scan ClickBench's `URL`, whose dictionaries are
+  large, take 2.4 to 3.9% longer (`"URL" <> ''` 5,278 and 5,484 ms, `max("URL")`
+  7,768 and 7,956 ms). Scans of other text columns move by -0.5 to +1.7%, and
+  TPC-H SF 10 takes 40.7 and 40.8 s. At 32 threads no scan changes by more than
+  2.5%. Apple Silicon timings are unmeasured.
 - **Parquet scans search strings before copying them.** A literal substring
   filter on PLAIN pages keeps the byte offset of each surviving value until
   the scan needs its contents. For a single literal without nulls the scan
