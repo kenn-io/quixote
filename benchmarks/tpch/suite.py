@@ -374,7 +374,7 @@ def check_clients(benchmark: str, engines: list[str], threads: int, args: argpar
                           "result": f"clients/{out.name}", "sha256": hashlib.sha256(raw).hexdigest()}
         save()
         print(f"{engine}: our script {checks[engine]['slower']:+.1%} against the client"
-              + (f"; {checks[engine]['explained']}" if "explained" in checks[engine] else ""), flush=True)
+              + "".join(f"; {checks[engine][note]}" for note in ("explained", "question") if note in checks[engine]), flush=True)
     return [engine for engine in engines if not checks.get(engine, {"ok": True})["ok"]]
 
 

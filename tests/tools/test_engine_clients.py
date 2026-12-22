@@ -133,17 +133,26 @@ def test_our_script_may_not_be_slower_than_the_client(ours: dict, ok: bool, slow
 ])
 def test_an_alarm_can_be_explained_for_one_version_and_suite(monkeypatch, benchmark: str, version: str, ours_ms: float, ok: bool, explained: bool):
     monkeypatch.setattr(bench_client, "EXPLAINED", {("clickbench", "datafusion", "1"): bench_client.Explanation(
-        0.07, script_s=1.06, client_s=1.0, plain_s=1.07, where="here")})
+        script_s=1.06, client_s=1.0, plain_s=1.07, where="here", why="", limit=0.07)})
     ours, client = ({**_report(engine, Q01=ms), "version": version} for engine, ms in (("datafusion", ours_ms), ("client", 1000.0)))
     result = bench_client.compare(benchmark, ours, client)
     assert (result["ok"], "plain package 1.07 s" in result.get("explained", "")) == (ok, explained)
 
 
+@pytest.mark.parametrize("ours_ms, known, asks", [(960.0, False, False), (900.0, False, True), (900.0, True, False)])
+def test_a_client_that_is_much_slower_raises_a_question_and_no_alarm(monkeypatch, ours_ms: float, known: bool, asks: bool):
+    monkeypatch.setattr(bench_client, "EXPLAINED", {("tpch", "datafusion", "1"): bench_client.Explanation(
+        script_s=0.9, client_s=1.0, plain_s=0.9, where="here", why="")} if known else {})
+    result = bench_client.compare("tpch", _report("datafusion", Q01=ours_ms), _report("client", Q01=1000.0))
+    assert result["ok"] and ("why is the client" in result.get("question", "")) == asks and ("explained" in result) == known
+
+
 def test_every_explanation_rests_on_a_run_without_our_script():
-    for (_, configuration, _), e in bench_client.EXPLAINED.items():
-        assert CONFIGURATIONS[configuration].engine in bench_client.PLAIN
-        # The package alone is as slow as our script, and the limit leaves little room above what we saw.
-        assert e.plain_s >= e.script_s * 0.98 and e.script_s / e.client_s - 1 < e.limit <= e.script_s / e.client_s - 1 + 0.02
+    for (_, engine, _), e in bench_client.EXPLAINED.items():
+        assert engine in bench_client.PLAIN
+        # The package alone takes as long as our script, and the limit leaves little room above what we saw.
+        assert abs(e.plain_s / e.script_s - 1) < 0.03 and e.script_s / e.client_s - 1 < e.limit
+        assert e.limit <= max(bench_client.TOTAL_MARGIN, e.script_s / e.client_s - 1 + 0.02)
 
 
 def test_a_suite_names_the_engines_that_our_scripts_slow_down(tmp_path: Path, monkeypatch):

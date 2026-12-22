@@ -30,16 +30,22 @@ refuses to compare different versions. The one that counts is inside the Python 
 `datafusion` 55.0.0 contained DataFusion 55.2.0, and 56.0.0 contains 56.0.0.
 
 ```sh
-cargo install datafusion-cli --version 56.0.0 --locked --root build/clients
+# The project's own releases are built with these two options, and `cargo install` alone is not.
+CARGO_PROFILE_RELEASE_LTO=true CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+  cargo install datafusion-cli --version 56.0.0 --locked --root build/clients
 ln -s bin/datafusion-cli build/clients/datafusion-cli
 ```
 
 If the check fails, find out whether our script is the cause. `bench_client.py --plain`
 runs the same queries through the engine's Python package with nothing of ours
-(`plain_datafusion.py`). If that takes as long as our script, the package is slower than
-the client by itself. Such an engine gets an entry in `EXPLAINED` in `bench_client.py`
-with the numbers and a limit of its own. The entry ends with the version. The usual
-limit stays, because an alarm is a reason to look.
+(`plain_datafusion.py`). If that takes as long as our script, the script is not the cause.
+The engine then gets an entry in `EXPLAINED` in `bench_client.py` with the numbers, the
+reason and a limit of its own. The entry ends with the version. The usual limit stays,
+because an alarm is a reason to look.
+
+A script that is more than 5% faster than the client raises a question in the output and
+in `suite.json`, unless an entry answers it. The client may run with other settings or
+contain other libraries, and then the check would not notice a slow script either.
 
 With `--count-reads` a suite also runs each engine once under `strace`, untimed,
 and records how often one query opens a file and reads its footer. That works for
