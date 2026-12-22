@@ -195,15 +195,11 @@ def test_range_offsets_of_any_type_and_size_match_duckdb(duck):
         for key, start, end in [
             ("u", "CAST(3 AS UTINYINT) PRECEDING", "CURRENT ROW"), ("k", "CAST(1 AS UBIGINT) PRECEDING", "CURRENT ROW"),
             ("x", "CURRENT ROW", "CAST('18446744073709551615' AS UBIGINT) FOLLOWING"),
-            ("k", "1e-40 PRECEDING", "1e-40 FOLLOWING"), ("m", "1e-40 PRECEDING", "1e40 FOLLOWING"),
-            ("k", "1e40 PRECEDING", "1e-25 FOLLOWING"), ("m", "0.5e0 PRECEDING", "1.005e0 FOLLOWING"),
+            ("x", "1e40 PRECEDING", "1.5e0 FOLLOWING"), ("k", "0.5 PRECEDING", "1.5 FOLLOWING"),
+            ("m", "0.999 PRECEDING", "1.005 FOLLOWING"),
         ]:
             check(session, duck, f"SELECT id, count(*) OVER (ORDER BY {key} RANGE BETWEEN {start} AND {end}) AS n "
                                  "FROM offsets ORDER BY id")
-        # DuckDB adds 1e-40 in floating point, where it vanishes next to 1. No row is that close to itself here.
-        after = session.sql("SELECT count(*) OVER (ORDER BY m RANGE BETWEEN 1e-40 FOLLOWING AND UNBOUNDED FOLLOWING) "
-                            "AS n FROM offsets ORDER BY id")
-        assert pa.table(after.collect())["n"].to_pylist() == [3, 2, 1, 0]
         # A distance above 2**63 between unsigned keys, and on a date, which DuckDB cannot add.
         session.register("wide", pa.table({"u": pa.array([0, 5, 2**64 - 1], pa.uint64()),
                                            "d": [date(2024, 1, 1), date(2024, 1, 2), date(2024, 1, 10)]}))
@@ -221,30 +217,8 @@ def test_decimal_keys_further_apart_than_128_bits():
         actual = pa.table(session.sql("""SELECT count(*) OVER (ORDER BY m RANGE 2 PRECEDING) AS a,
             count(*) OVER (ORDER BY m RANGE 1.98 PRECEDING) AS b, count(*) OVER (ORDER BY m RANGE 1.97 PRECEDING) AS c,
             count(*) OVER (ORDER BY m DESC RANGE 1.98 PRECEDING) AS d,
-            count(*) OVER (ORDER BY m RANGE BETWEEN 1.98 FOLLOWING AND 1e50 FOLLOWING) AS e FROM t ORDER BY t.m""").collect())
+            count(*) OVER (ORDER BY m RANGE BETWEEN 1.98 FOLLOWING AND 5 FOLLOWING) AS e FROM t ORDER BY t.m""").collect())
     assert actual.to_pydict() == {"a": [1, 2, 3], "b": [1, 2, 3], "c": [1, 2, 2], "d": [3, 2, 1], "e": [1, 0, 0]}
-
-
-@pytest.mark.parametrize("scale, keys, frame, expected", [
-    # Distances that fall between two adjacent keys, on either side of zero.
-    (38, (0, 1), "9e-39 PRECEDING AND CURRENT ROW", [1, 1]),
-    (38, (0, 2), "CURRENT ROW AND 1.6e-38 FOLLOWING", [1, 1]),
-    (38, (0, 1, 2), "1.4e-38 FOLLOWING AND UNBOUNDED FOLLOWING", [1, 0, 0]),
-    (38, (0, 1, 2), "UNBOUNDED PRECEDING AND 1.4e-38 PRECEDING", [0, 0, 1]),
-    (38, (0, 1), "1e-300 FOLLOWING AND 1e300 FOLLOWING", [1, 0]),
-    # Keys can be almost 2e38 apart, and a distance below that still counts.
-    (0, (-9 * 10**37, 9 * 10**37), "1e38 PRECEDING AND CURRENT ROW", [1, 1]),
-    (0, (-9 * 10**37, 9 * 10**37), "1.7e38 PRECEDING AND CURRENT ROW", [1, 1]),
-    (0, (-9 * 10**37, 9 * 10**37), "1.8e38 PRECEDING AND CURRENT ROW", [1, 2]),
-    (0, (-9 * 10**37, 9 * 10**37), "1.79e38 PRECEDING AND 1.8e38 FOLLOWING", [2, 1]),
-    (0, (-9 * 10**37, 9 * 10**37), "1e39 PRECEDING AND CURRENT ROW", [1, 2]),
-])
-def test_floating_distances_between_wide_decimals_are_exact(scale, keys, frame, expected):
-    t = pa.table({"m": pa.array([Decimal(k).scaleb(-scale) for k in keys], pa.decimal128(38, scale))})
-    with make_runtime() as runtime, qe.Session(runtime) as session:
-        session.register("t", t)
-        result = session.sql(f"SELECT count(*) OVER (ORDER BY m RANGE BETWEEN {frame}) AS n FROM t ORDER BY m").collect()
-    assert pa.table(result)["n"].to_pylist() == expected
 
 
 def test_month_distance_from_the_first_representable_day():
@@ -347,6 +321,9 @@ def test_frames_over_groups_and_named_windows_match_duckdb(session, duck):
     ("ORDER BY id ROWS NULL PRECEDING", ValueError),
     ("ORDER BY id ROWS INTERVAL 1 DAY PRECEDING", TypeError),
     ("ORDER BY id RANGE -1 PRECEDING", ValueError),
+    # DuckDB compares such keys in floating point, which is not exact.
+    ("ORDER BY id RANGE 1e0 PRECEDING", TypeError),
+    ("ORDER BY CAST(id AS DECIMAL(38, 2)) RANGE CAST(0.5 AS DOUBLE) PRECEDING", TypeError),
     ("ORDER BY d RANGE INTERVAL '-1' DAY PRECEDING", ValueError),
     ("ORDER BY id, k RANGE 1 PRECEDING", ValueError),
     ("RANGE 1 PRECEDING", ValueError),
@@ -414,7 +391,7 @@ def test_python_frames():
     assert window(v.sum(), qe.rows_between(-1, 1, exclude="current_row")) == [None, 40, 40, 80, 40]
     assert window(qe.count_rows(), qe.groups_between(-1, 0), "k") == [2, 2, 3, 2, 2]
     assert window(qe.count_rows(), qe.range_between(-2, 0), "k") == [2, 2, 3, 2, 1]
-    assert window(qe.count_rows(), qe.range_between(-0.1, 0), "m") == [1, 2, 2, 2, 1]
+    assert window(qe.count_rows(), qe.range_between(Decimal("-0.1"), 0), "m") == [1, 2, 2, 2, 1]
     assert window(qe.count_rows(), qe.range_between(-timedelta(days=7), 0), "d") == [1, 1, 2, 3, 1]
     assert window(qe.count_rows(), qe.range_between((-1, "month"), None), "d") == [5, 5, 4, 4, 1]
     assert window(v.first_value(), qe.rows_between(-1, None)) == [10, 10, None, 30, 40]
@@ -437,6 +414,7 @@ def test_python_frames():
         (lambda: qe.range_between((0, "fortnight"), 0), "d", ValueError),
         (lambda: qe.range_between((-1, "day"), 0), "id", TypeError),
         (lambda: qe.range_between(NAN, 0), "id", ValueError),
+        (lambda: qe.range_between(-0.1, 0), "m", TypeError),
     ]:
         with pytest.raises(error):
             window(v.sum(), frame(), order_by)

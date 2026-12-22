@@ -44,7 +44,7 @@ void FramesFromCpp() {
   CHECK(run(Col("v").Count(), {Unit::Rows, {}, {}}) == (std::vector<Cell>{4, 4, 4, 4, 4}));
   CHECK(run(CountRows(), {Unit::Rows, -1, 1, Exclude::CurrentRow}) == (std::vector<Cell>{1, 2, 2, 2, 1}));
   CHECK(run(CountRows(), {Unit::Groups, -1, 0}) == (std::vector<Cell>{1, 3, 3, 3, 2}));
-  CHECK(run(CountRows(), {Unit::Range, -1, Lit(3.5)}) == (std::vector<Cell>{3, 4, 4, 1, 1}));
+  CHECK(run(CountRows(), {Unit::Range, -1, LitDecimal("3.5")}) == (std::vector<Cell>{3, 4, 4, 1, 1}));
   CHECK(run(CountRows(), {Unit::Range, LitDecimal("0.5"), {}}) == (std::vector<Cell>{4, 2, 2, 1, 1}));
   CHECK(run(Col("v").FirstValue(), {Unit::Rows, 1, 2}) == (std::vector<Cell>{20, {}, 40, 50, {}}));
   CHECK(run(Col("v").FirstValue(true), {Unit::Rows, 1, 2}) == (std::vector<Cell>{20, 40, 40, 50, {}}));
@@ -74,6 +74,7 @@ void FramesFromCpp() {
   };
   CHECK(rejects(ErrorCode::Type, CountRows(), {{"k"}}, {Unit::Rows, Lit(-1.5), 0}));
   CHECK(rejects(ErrorCode::Type, CountRows(), {{"k"}}, {Unit::Range, {-1, "day"}, 0}));
+  CHECK(rejects(ErrorCode::Type, CountRows(), {{"k"}}, {Unit::Range, -1, Lit(3.5)}));
   CHECK(rejects(ErrorCode::Invalid, CountRows(), {{"k"}, {"v"}}, {Unit::Range, -1, 0}));
   CHECK(rejects(ErrorCode::Type, CountRows(), {{"k"}}, {Unit::Rows, Col("v"), 0}));
   CHECK(rejects(ErrorCode::Invalid, Col("v").NthValue(0), {{"k"}}, {}));

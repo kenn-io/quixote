@@ -4,7 +4,6 @@
 #include "temporal.h"
 
 #include <algorithm>
-#include <charconv>
 #include <cmath>
 #include <limits>
 
@@ -62,44 +61,17 @@ Int128 IntegerOffset(const ExprNode& literal) {
   return literal.type == Type::UInt64 ? Int128(static_cast<uint64_t>(literal.value)) : Int128(literal.value);
 }
 
-// A literal as digits * 10^-scale. A floating-point one stands for the shortest decimal
-// that names it, so 0.1 means a tenth, and its scale can be far from what a type allows.
-struct ExactOffset {
-  Int128 digits;
-  int scale;
-};
-ExactOffset DecimalDigits(const ExprNode& literal) {
-  if (literal.type.id() == TypeId::Decimal128) return {literal.decimal, literal.type.scale()};
-  if (!literal.type.is_floating()) return {IntegerOffset(literal), 0};
-  char text[32];
-  const auto number = FloatValue(literal.value, literal.type);
-  auto end = literal.type == Type::Float32
-      ? std::to_chars(text, std::end(text), static_cast<float>(number), std::chars_format::scientific).ptr
-      : std::to_chars(text, std::end(text), number, std::chars_format::scientific).ptr;
-  // -d.ddde-xx
-  auto* const mark = std::find(text, end, 'e');
-  int exponent = 0;
-  std::from_chars(mark[1] == '+' ? mark + 2 : mark + 1, end, exponent);
-  const auto* const point = std::find(text, mark, '.');
-  int64_t digits = 0;
-  std::from_chars(text, std::remove(text, mark, '.'), digits);
-  return {digits, (point == mark ? 0 : static_cast<int>(mark - point) - 1) - exponent};
-}
-
 // A distance between keys that are whole numbers of `key`'s units. The frame holds the
 // keys at least as far as its start and at most as far as its end, so a distance that
 // falls between two keys rounds up for a start and down for an end.
 FrameEdge ExactDistance(const ExprNode& literal, const Type& key, bool start) {
-  const auto [digits, scale] = DecimalDigits(literal);
-  const int shift = (key.id() == TypeId::Decimal128 ? key.scale() : 0) - scale;
-  const Int128 sign = (digits > 0) - (digits < 0);
-  // Past 38 places nothing is left of the digits but their sign, or no keys are that far apart.
-  if (shift < -38) return {FrameEdge::Offset, DivideRounding(sign, 2, start)};
-  if (shift < 0) return {FrameEdge::Offset, DivideRounding(digits, DecimalPower(-shift), start)};
-  if (shift > 38) return {FrameEdge::Offset, SaturatingMultiply(sign, kInt128Max), SaturatingMultiply(sign, kInt128Max)};
+  const bool decimal = literal.type.id() == TypeId::Decimal128;
+  const Int128 value = decimal ? literal.decimal : IntegerOffset(literal);
+  const int shift = (key.id() == TypeId::Decimal128 ? key.scale() : 0) - (decimal ? literal.type.scale() : 0);
+  if (shift < 0) return {FrameEdge::Offset, DivideRounding(value, DecimalPower(-shift), start)};
   const auto units = DecimalPower(shift);
-  if (Int128 distance; !__builtin_mul_overflow(digits, units, &distance)) return {FrameEdge::Offset, distance};
-  return {FrameEdge::Offset, SaturatingMultiply(digits / 2, units), SaturatingMultiply(digits - digits / 2, units)};
+  if (Int128 distance; !__builtin_mul_overflow(value, units, &distance)) return {FrameEdge::Offset, distance};
+  return {FrameEdge::Offset, SaturatingMultiply(value / 2, units), SaturatingMultiply(value - value / 2, units)};
 }
 
 FrameEdge BindEdge(const FrameBound& bound, WindowFrame::Unit unit, std::span<const Type> order, bool start) {
@@ -137,6 +109,9 @@ FrameEdge BindEdge(const FrameBound& bound, WindowFrame::Unit unit, std::span<co
   if (!key.integer_bits() && key.id() != TypeId::Decimal128)
     throw EngineError(ErrorCode::Type, "a RANGE frame offset of this type does not fit an order key of type " +
                                        key.ToString());
+  if (literal.type.is_floating())
+    throw EngineError(ErrorCode::Type, "an order key of type " + key.ToString() +
+                                       " requires an integer or decimal RANGE frame offset");
   return ExactDistance(literal, key, start);
 }
 }  // namespace

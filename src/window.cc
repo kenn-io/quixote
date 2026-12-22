@@ -636,7 +636,7 @@ class WindowState {
     }
   }
 
-  bool AccumulateFrame(const WindowFunction& fn, Type type, AggregateState& state,
+  [[gnu::always_inline]] bool AccumulateFrame(const WindowFunction& fn, Type type, AggregateState& state,
                        size_t start, size_t end, size_t& remaining,
                        size_t cur_batch, size_t cur_batch_start, size_t cur_batch_end,
                        const Column& cur_col, const Vector& cur_view) {

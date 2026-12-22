@@ -280,7 +280,8 @@ other rows. `rows_between(-2, 0)` takes the current row and the two before it.
 measures distance in the only order key, so `range_between(-10, 0)` takes the
 rows whose key is at most 10 less than the current one. For a descending key,
 rows before the current one have larger keys. `None` reaches the end of the
-partition. Dates, timestamps and times take a `timedelta` or a pair such as
+partition. An integer or decimal key takes an integer or `Decimal` distance, and
+only a floating-point key takes a float. Dates, timestamps and times take a `timedelta` or a pair such as
 `(-1, "month")`, which clamps to the end of a shorter month. A row with a null
 order key is at a distance only from other null keys. An empty frame counts
 zero and otherwise returns null. Pass `exclude="current_row"`, `"group"` or
