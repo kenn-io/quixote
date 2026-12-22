@@ -343,5 +343,8 @@ struct ScanProjection {
 // Predicates and values are remapped to their respective input column lists.
 // A column named as `first_filter` takes the first filter slot if a predicate reads it.
 ScanProjection PruneInput(BoundPlan& plan, std::optional<size_t> first_filter = {});
+// Turn each ByteLength of a string column that nothing else reads into an Int64
+// column, and list the columns whose output slots must then receive lengths.
+void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection);
 
 }  // namespace quixote::detail

@@ -57,36 +57,6 @@ std::optional<StringPredicate> BindLeaf(const BoundExpr& expr) {
 }
 }  // namespace
 
-void ProjectLengths(BoundPlan& plan, ScanProjection& projection) {
-  // Direct projections and aggregate operands can use the same length slot.
-  // Leave a slot alone if any key or other output needs the actual strings.
-  auto length = [&](const auto& expr) -> const BoundExpr* {
-    const auto* arg = plan.aggregate ? expr->left.get() : expr.get();
-    return arg && arg->op == Op::ByteLength && arg->left->op == Op::Column && arg->left->type == Type::Utf8
-        ? arg : nullptr;
-  };
-  if (std::ranges::none_of(plan.values, length)) return;
-  std::vector<bool> needs_bytes(projection.outputs.size());
-  auto keep = [&](size_t slot) { needs_bytes[slot] = true; };
-  for (const auto& key : plan.keys) VisitColumnRefs(*key, keep);
-  for (const auto& value : plan.values)
-    if (!length(value)) VisitColumnRefs(*value, keep);
-  for (auto& value : plan.values) {
-    const auto* arg = length(value);
-    if (!arg || needs_bytes[arg->left->column]) continue;
-    const auto slot = arg->left->column;
-    projection.byte_lengths.push_back(projection.outputs[slot]);
-    auto column = std::make_shared<BoundExpr>(BoundExpr{Op::Column, Type::Int64, arg->nullable, slot});
-    if (plan.aggregate) {
-      auto aggregate = std::make_shared<BoundExpr>(*value);
-      aggregate->left = std::move(column);
-      value = std::move(aggregate);
-    } else {
-      value = std::move(column);
-    }
-  }
-}
-
 ArrowStrings::ArrowStrings(const ArrowSchema& field, const ArrowArray& array)
     : values_(field.dictionary ? field.dictionary : &field, field.dictionary ? array.dictionary : &array) {
   if (bool(field.dictionary) != bool(array.dictionary)) Malformed("dictionary differs from schema");

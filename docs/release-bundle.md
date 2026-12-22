@@ -52,7 +52,7 @@ cmake --build build/cpp --parallel 4
 ./build/cpp/quixote_table_source
 ```
 
-Expected output: `total=36 rows=3`, then `events=5` and `latest=99`. On Apple
+Expected output: `total=36 rows=3`, then `events=5` and `largest=990`. On Apple
 Silicon, use `sdk/macos` instead.
 The SDK includes Parquet and its private static codecs. Request the CMake
 `parquet` component and link `Quixote::parquet` to read or write Parquet files.
