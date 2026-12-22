@@ -28,10 +28,10 @@ AI 9 HX 370 mini-PC with 28 GiB of RAM.
 
 !!! warning "We withdrew our DuckDB times"
 
-    Our script made DuckDB read the footer of every Parquet file twice per
-    query. We also did not turn on or mention DuckDB's option to keep footers in
-    memory. The published DuckDB times were too high, so we removed them. We are
-    measuring all engines again. [What went wrong](benchmarks.md#benchmarks)
+    Our script made DuckDB plan each query twice, which cost it a second read of
+    the TPC-H files' footers. We also did not turn on or mention DuckDB's option
+    to keep footers in memory. The published DuckDB times were too high, so we
+    removed them. We are measuring all engines again. [What went wrong](benchmarks.md#benchmarks)
 
 | Workload | Machine | Qx plans | Qx SQL | Polars | DataFusion | chDB |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |

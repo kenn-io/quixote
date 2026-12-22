@@ -68,8 +68,9 @@ def main() -> None:
                 con.execute(f"CREATE VIEW {table} AS SELECT * FROM read_parquet({path})")
 
             def execute(qid: int) -> pa.Table:
-                # con.sql() binds the query, and fetching from it binds it again, which reads
-                # every Parquet footer twice. The warning is about one extra copy of the result.
+                # con.sql() binds the query, and fetching from it binds it again, which
+                # reads the footer of every table twice. The warning is about one extra
+                # copy of the result.
                 return con.execute(sql[qid]).to_arrow_table()
 
             records = harness.time_queries(

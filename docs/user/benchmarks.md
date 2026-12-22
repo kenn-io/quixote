@@ -23,16 +23,19 @@ and ClickBench in **9.59 s** on Parquet and **9.68 s** on Vortex.
     TPC-H SF 100. That comparison was unfair to DuckDB. We removed it, along
     with every other DuckDB time and every chart that showed one.
 
-    Our script made DuckDB plan each query twice, so DuckDB read the footer of
-    every Parquet file twice per query. DuckDB can also keep footers in memory
-    between queries with its `parquet_metadata_cache` option. The option is off
-    by default, and we did not turn it on or mention it. The published DuckDB
-    times were therefore too high.
+    Our script made DuckDB plan each query twice. On TPC-H, that made it read
+    the footer of every Parquet file in the query twice. On ClickBench, it
+    re-read only the first of the 100 files.
 
-    On the same files and 64 cores, DuckDB 2.0.1 takes 24.2 s with the corrected
-    script and its default settings, and 18.7 s with `parquet_metadata_cache` on.
-    We had published 30.15 s. We measured each of the two new numbers in two
-    rounds, and all 22 answers matched the reference.
+    DuckDB can also keep footers in memory between queries with its
+    `parquet_metadata_cache` option. The option is off by default, and we did
+    not turn it on or mention it. This affects both benchmarks. The published
+    DuckDB times were therefore too high, most of all on TPC-H.
+
+    On the TPC-H files and 64 cores, we had published 30.15 s for DuckDB 2.0.1.
+    It takes 24.2 s with the corrected script and default settings. With
+    `parquet_metadata_cache` on, it takes 18.7 s even with the old script. We
+    measured both in two rounds, and all 22 answers matched the reference.
 
     We are measuring all engines again. The DataFusion, chDB, and Polars times
     below are the old ones, and we are checking their scripts too.
@@ -239,7 +242,7 @@ Median time per query across 3 runs (43/43 verified).
 ## Apple M5 Max and Linux mini-PC (TPC-H)
 
 To measure Quixote's Arm NEON kernels and smaller desktop hardware, we ran the
-full six-engine TPC-H suite on an 18-core Apple M5 Max (128 GiB unified memory,
+full TPC-H suite on an 18-core Apple M5 Max (128 GiB unified memory,
 macOS) and a 12-core AMD Ryzen AI 9 HX 370 mini-PC (28 GiB RAM, Ubuntu Linux).
 
 On Apple M5 Max at 18 threads, Quixote SQL finishes SF 100 in **17.19 s**
@@ -378,8 +381,8 @@ hashes) are archived on the
 - Linux mini-PC TPC-H SF 1, SF 10, and SF 100 (`12` and `8` cores): `tpch/ryzen-ai-9-hx-370/2026-12-14-faa130c` overlaid onto same-host six-engine baselines `tpch/ryzen-ai-9-hx-370/2026-12-13-f263f51`
 - ClickBench partitioned-100 (`43` queries, `Q00` to `Q42`): `clickbench/epyc-7763/2026-12-14-faa130c`, `clickbench/m5max/2026-12-14-faa130c`, and `clickbench/ryzen-ai-9-hx-370/2026-12-14-faa130c` overlaid onto their matching `2026-12-13-f263f51` and `2026-12-13-chdb-d9751f2` baselines
 
-`scripts/render_benchmark_charts.py` draws the light and dark SVG charts from a
-checkout of `benchmark-data`.
+`scripts/render_benchmark_charts.py` draws charts from a checkout of
+`benchmark-data`.
 
 ## Run it yourself
 
