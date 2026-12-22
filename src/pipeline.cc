@@ -1654,7 +1654,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       // A private channel already owns sealed storage on this query's budget;
       // importing it would reject narrow decimals and duplicate descriptors.
-      if (current_ && !input_->channel && !input_->source_replay && (!spillable || !replay_)) current_ = ImportBatch(budget_, resource_.get(), *current_);
+      if (current_ && !input_->channel && !input_->source_replay && (!spillable || !replay_)) {
+        // The import checks the batch. If it throws, another context can get here
+        // before the query stops, so leave it no rejected batch to read.
+        const auto received = std::exchange(current_, std::nullopt);
+        current_ = ImportBatch(budget_, resource_.get(), *received);
+      }
     }
     if (eof_) return {};
     auto count = std::min<uint64_t>(spillable ? remaining : 32768, current_->num_rows() - position_);
