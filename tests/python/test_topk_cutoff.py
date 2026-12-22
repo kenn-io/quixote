@@ -1,0 +1,344 @@
+# SPDX-License-Identifier: MIT
+"""A Parquet scan that feeds a top-K may skip rows the top-K would reject.
+
+Results are compared with the same query over an in-memory table, which has no
+scan to push a cutoff into, and with orders worked out by hand.
+"""
+import datetime as dt
+from decimal import Decimal
+import os
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+import quixote as qe
+from runtime_factory import make_runtime
+
+pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
+                                reason="requires the optional Parquet component")
+
+ROWS = 4096
+GROUP = 256
+
+
+def _scan(profile):
+    return next(op for op in profile.operators if op["name"] == "ParquetScan")
+
+
+def _mixed_table():
+    day, ts = dt.date(1999, 12, 1), dt.datetime(1969, 12, 31, 23, 0, 0)
+    # A multiplier coprime with ROWS visits every value once in a scattered order.
+    mix = [(i * 1237) % ROWS for i in range(ROWS)]
+    def nullable(values, every, type):
+        return pa.array([None if i % every == 0 else v for i, v in enumerate(values)], type)
+    return pa.table({
+        "id": pa.array(range(ROWS), pa.int64()),
+        "ties": nullable([m % 23 - 11 for m in mix], 19, pa.int64()),
+        "i8": nullable([m % 256 - 128 for m in mix], 29, pa.int8()),
+        "i16": nullable([m * 15 - 30000 for m in mix], 31, pa.int16()),
+        "i32": pa.array([m - 2000 for m in mix], pa.int32()),
+        "i64": nullable([(m - 2048) * 2**51 for m in mix], 37, pa.int64()),
+        "u8": nullable([m % 256 for m in mix], 41, pa.uint8()),
+        "u16": nullable([m * 15 for m in mix], 43, pa.uint16()),
+        # The upper half of each unsigned range is negative in Parquet's storage.
+        "u32": nullable([m * 2**20 for m in mix], 47, pa.uint32()),
+        "u64": nullable([m * 2**52 for m in mix], 53, pa.uint64()),
+        "day": nullable([day + dt.timedelta(days=m) for m in mix], 59, pa.date32()),
+        "ts": nullable([ts + dt.timedelta(seconds=m) for m in mix], 61, pa.timestamp("us")),
+        "dec9": nullable([Decimal(m - 2048).scaleb(-2) for m in mix], 67, pa.decimal128(9, 2)),
+        "dec18": nullable([Decimal((m - 2048) * 10**12).scaleb(-3) for m in mix], 71, pa.decimal128(18, 3)),
+        "dec30": nullable([Decimal((m - 2048) * 10**20).scaleb(-3) for m in mix], 73, pa.decimal128(30, 3)),
+        "f64": nullable([float("nan") if m % 97 == 0 else m / 7 - 200 for m in mix], 79, pa.float64()),
+        "word": nullable([f"w{m % 300:03d}" for m in mix], 83, pa.string()),
+        # Unique values fall back to PLAIN, repeated ones stay in a dictionary.
+        "url": pa.array([f"http://{'google' if m % 9 == 0 else 'example'}.test/{m}" for m in mix]),
+        "phrase": pa.array(["" if m % 3 else f"phrase {m % 40}" for m in mix]),
+    })
+
+
+KEYS = ["ties", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "day", "ts", "dec9", "dec18", "dec30",
+        "f64", "word"]
+ORDERS = ["ASC NULLS LAST", "ASC NULLS FIRST", "DESC NULLS LAST", "DESC NULLS FIRST"]
+
+
+@pytest.fixture(scope="module")
+def mixed(tmp_path_factory):
+    table = _mixed_table()
+    folder = tmp_path_factory.mktemp("cutoff")
+    # Whole pages of a few rows let a scan skip pages inside each row group.
+    options = dict(row_group_size=GROUP, data_page_size=256, write_batch_size=32, dictionary_pagesize_limit=2048)
+    pq.write_table(table, folder / "plain.parquet", write_page_index=False, **options)
+    pq.write_table(table, folder / "no_stats.parquet", write_statistics=False, **options)
+    pq.write_table(table, folder / "indexed.parquet", write_page_index=True, **options)
+    # PLAIN pages of 32 strings beside pages of 64 or 128 numbers.
+    pq.write_table(table, folder / "uneven.parquet", write_page_index=False, row_group_size=GROUP,
+                   data_page_size=512, write_batch_size=32, use_dictionary=False)
+    with make_runtime(cpu_threads=2) as rt, qe.Session(rt) as s:
+        s.from_arrow(table).write_parquet(str(folder / "own.parquet"), row_group_rows=GROUP, page_rows=32)
+    for i in range(4):
+        part = table.slice(i * ROWS // 4, ROWS // 4)
+        pq.write_table(part, folder / f"part{i}.parquet", write_page_index=False, **options)
+    return table, folder
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+@pytest.mark.parametrize("layout", ["plain", "uneven", "no_stats", "indexed", "own", "part*"])
+def test_every_key_type_and_direction_matches_a_table(mixed, layout, workers):
+    table, folder = mixed
+    shapes = [
+        # The key is read only for the order, by the filter too, or not selected.
+        "SELECT id, {k} FROM {t} WHERE url LIKE '%google%' ORDER BY {k} {o} LIMIT 7",
+        "SELECT id FROM {t} WHERE phrase <> '' AND {k} IS NOT NULL ORDER BY {k} {o} LIMIT 5 OFFSET 3",
+        "SELECT * FROM {t} WHERE phrase <> '' ORDER BY {k} {o}, id DESC LIMIT 9",
+        "SELECT id, url FROM {t} ORDER BY {k} {o} LIMIT 6",
+    ]
+    with make_runtime(cpu_threads=workers, io_threads=2) as rt, qe.Session(rt) as s:
+        s.register("ref", table)
+        s.register("pq", str(folder / f"{layout}.parquet"))
+        for key in KEYS:
+            for order in ORDERS:
+                for shape in shapes:
+                    sql = shape.format(k=key, o=order, t="{t}")
+                    expected = pa.table(s.sql(sql.format(t="ref")).collect(max_contexts=1))
+                    actual = pa.table(s.sql(sql.format(t="pq")).collect(max_contexts=workers))
+                    # Table equality treats NaN as unequal to itself.
+                    assert actual.to_pydict().__repr__() == expected.to_pydict().__repr__(), sql
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+@pytest.mark.parametrize("layout", ["plain", "uneven", "own"])
+@pytest.mark.parametrize("filter, order", [
+    # Mixed predicates: a range on another column, an OR over both, a negated
+    # search, and a filter that keeps fewer rows than the limit.
+    ("i32 BETWEEN -500 AND 900 AND url LIKE '%google%'", "ts, id"),
+    ("(i32 < -1500 OR url LIKE '%/77%') AND phrase <> ''", "day DESC, id"),
+    ("url LIKE '%google%' AND phrase NOT LIKE '%1%'", "i64"),
+    # Matches several pages of the key apart, too few to set a cutoff, and
+    # then just enough.
+    ("id IN (5, 900, 4000)", "ts DESC"),
+    ("id IN (200, 250, 1000, 1500, 1700, 2030, 2200, 2500, 3000, 3300, 3500, 3830, 4000, 4090)", "ts"),
+    ("id + 1 > 4090", "ts"),
+    ("ts > TIMESTAMP '1970-01-01 00:00:30' AND url LIKE '%google%'", "ts"),
+    ("ts IS NULL", "ts, id"),
+    ("url LIKE '%nothing%'", "ts"),
+])
+def test_filters_beside_the_key_match_a_table(mixed, layout, filter, order, workers):
+    table, folder = mixed
+    with make_runtime(cpu_threads=workers, io_threads=2) as rt, qe.Session(rt) as s:
+        s.register("ref", table)
+        s.register("pq", str(folder / f"{layout}.parquet"))
+        for columns in ("id, ts", "*"):
+            sql = f"SELECT {columns} FROM {{t}} WHERE {filter} ORDER BY {order} LIMIT 12"
+            expected = pa.table(s.sql(sql.format(t="ref")).collect(max_contexts=1)).to_pydict()
+            assert repr(pa.table(s.sql(sql.format(t="pq")).collect(max_contexts=workers)).to_pydict()) == repr(expected)
+
+
+def _clustered(path, groups=16, **options):
+    # Row group g holds keys g*1000 .. g*1000 + 255 in a scattered order.
+    n = groups * GROUP
+    keys = [i // GROUP * 1000 + (i * 77) % GROUP for i in range(n)]
+    pq.write_table(pa.table({
+        "k": pa.array(keys, pa.int64()),
+        "s": pa.array([f"value-{i}" if i % 2 else "" for i in range(n)]),
+        "p": pa.array([-i for i in range(n)], pa.int32()),
+    }), path, row_group_size=GROUP, write_page_index=False, **options)
+
+
+@pytest.mark.parametrize("columns", ["s", "k", "k, p", "*"])
+@pytest.mark.parametrize("order, keys", [("k DESC", [15255, 15253, 15251]), ("k", [1, 3, 5])])
+def test_reads_only_row_groups_that_can_hold_a_winner(tmp_path, order, keys, columns):
+    path = tmp_path / "clustered.parquet"
+    _clustered(path)
+    with make_runtime(cpu_threads=1, io_threads=1) as rt, qe.Session(rt) as s:
+        s.register("t", str(path))
+        result = s.sql(f"SELECT {columns} FROM t WHERE s <> '' ORDER BY {order} LIMIT 3").collect(profile=True)
+        got = pa.table(result)
+        # i * 77 % 256 is odd exactly when i is, so the odd keys survive the filter.
+        rows = [next(i for i in range(k // 1000 * GROUP, 16 * GROUP) if i * 77 % GROUP == k % 1000) for k in keys]
+        expected = {"k": keys, "s": [f"value-{i}" for i in rows], "p": [-i for i in rows]}
+        assert got.to_pydict() == {name: expected[name] for name in got.column_names}
+        assert got.num_rows == 3
+        # Reading p for the winners alone takes a second pass over the file.
+        assert ("Fetch" in [op["name"] for op in result.profile.operators]) == (columns in ("k, p", "*"))
+        scan = _scan(result.profile)
+        # The best group runs first. The channel holds a batch or two before
+        # the top-K reads the first, so a few more groups may start.
+        assert scan["row_groups_total"] == 16
+        assert scan["row_groups_pruned"] >= 12
+
+
+def test_split_row_groups_and_nested_payloads(tmp_path):
+    # Two groups are few enough for eight contexts to divide each into ranges.
+    n = 140_000
+    mix = [(i * 7919) % n for i in range(n)]
+    table = pa.table({
+        "k": pa.array([None if m % 50 == 0 else m // 40 for m in mix], pa.int32()),
+        "s": pa.array([f"word{m % 97}" for m in mix]),
+        "l": pa.array([[m, m + 1] if m % 3 else None for m in mix], pa.list_(pa.int64())),
+        "id": pa.array(range(n)),
+    })
+    path = tmp_path / "ranges.parquet"
+    pq.write_table(table, path, row_group_size=n // 2, data_page_size=8192)
+    with make_runtime(cpu_threads=8, io_threads=2) as rt, qe.Session(rt) as s:
+        s.register("ref", table)
+        s.register("pq", str(path))
+        for order in ("k", "k DESC", "k NULLS FIRST", "k, id DESC"):
+            for columns, limit in (("id", 40), ("id, l", 5000)):
+                sql = f"SELECT {columns} FROM {{t}} WHERE s LIKE '%7%' ORDER BY {order} LIMIT {limit}"
+                expected = pa.table(s.sql(sql.format(t="ref")).collect(max_contexts=1))
+                result = s.sql(sql.format(t="pq")).collect(max_contexts=8, profile=True)
+                assert pa.table(result).equals(expected), sql
+                spans = {span["name"] for span in result.profile.spans}
+                # Nested columns keep whole groups.
+                assert ("ParquetScan.RowRange" in spans) == (columns == "id")
+
+
+def test_unfiltered_order_also_skips_row_groups(tmp_path):
+    path = tmp_path / "clustered.parquet"
+    _clustered(path)
+    with make_runtime(cpu_threads=1, io_threads=1) as rt, qe.Session(rt) as s:
+        s.register("t", str(path))
+        result = s.sql("SELECT k FROM t ORDER BY k DESC LIMIT 2").collect(profile=True)
+        assert pa.table(result)["k"].to_pylist() == [15255, 15254]
+        assert _scan(result.profile)["row_groups_pruned"] >= 12
+
+
+def test_filter_pages_without_a_candidate_are_not_decoded(tmp_path):
+    # Every group holds a winner, so statistics exclude none. The small keys sit
+    # together in each group, on the last of its string pages.
+    groups, rows = 8, 2048
+    n = groups * rows
+    path = tmp_path / "pages.parquet"
+    pq.write_table(pa.table({
+        "k": pa.array([(rows - 1 - i % rows) * 10 + i // rows for i in range(n)], pa.int64()),
+        "s": pa.array([f"text {i:06d} " + "x" * 40 for i in range(n)]),
+    }), path, row_group_size=rows, data_page_size=4096, write_batch_size=64, use_dictionary=False,
+        write_page_index=False)
+    with make_runtime(cpu_threads=1, io_threads=1) as rt, qe.Session(rt) as s:
+        s.register("t", str(path))
+        result = s.sql("SELECT k FROM t WHERE s LIKE '%text%' ORDER BY k LIMIT 12").collect(profile=True)
+        assert pa.table(result)["k"].to_pylist() == [0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13]
+        scan = _scan(result.profile)
+        assert scan["row_groups_pruned"] == 0
+        assert scan["pages_pruned"] > scan["pages_total"] // 2
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_equal_keys_keep_source_order_across_files(tmp_path, workers):
+    # The last file sorts first by its statistics but ties on the key that
+    # decides the limit, where the earliest rows must win.
+    n = 1024
+    for i, low in enumerate((5, 5, 5, 4)):
+        keys = [5] * n
+        keys[-1] = low
+        pq.write_table(pa.table({"k": pa.array(keys, pa.int32()), "id": pa.array(range(i * n, (i + 1) * n))}),
+                       tmp_path / f"f{i}.parquet", row_group_size=128)
+    with make_runtime(cpu_threads=workers, io_threads=2) as rt, qe.Session(rt) as s:
+        s.register("t", str(tmp_path / "f*.parquet"))
+        for _ in range(5):
+            got = pa.table(s.sql("SELECT id FROM t WHERE id >= 100 ORDER BY k LIMIT 5").collect(max_contexts=workers))
+            assert got["id"].to_pylist() == [4095, 100, 101, 102, 103]
+            got = pa.table(s.sql("SELECT id FROM t ORDER BY k DESC LIMIT 3 OFFSET 1").collect(max_contexts=workers))
+            assert got["id"].to_pylist() == [1, 2, 3]
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+@pytest.mark.parametrize("type, low, high", [
+    (pa.int8(), -128, 127), (pa.int16(), -2**15, 2**15 - 1), (pa.int32(), -2**31, 2**31 - 1),
+    (pa.int64(), -2**63, 2**63 - 1), (pa.uint8(), 0, 255), (pa.uint16(), 0, 2**16 - 1),
+    (pa.uint32(), 0, 2**32 - 1), (pa.uint64(), 0, 2**64 - 1),
+])
+def test_type_limits_and_groups_of_nulls(tmp_path, type, low, high, workers):
+    # Five row groups: the middle of the range, all nulls, the lowest value
+    # twice, the highest value twice, and nulls beside the middle again.
+    mid = (low + high) // 2
+    groups = [[mid] * 4, [None] * 4, [low, mid, low, mid], [high, mid, high, mid], [None, mid, None, mid]]
+    path = tmp_path / "limits.parquet"
+    pq.write_table(pa.table({"k": pa.array(sum(groups, []), type), "id": pa.array(range(20))}), path, row_group_size=4)
+    expected = {
+        ("k NULLS LAST", 3): [8, 10, 0], ("k DESC NULLS LAST", 3): [12, 14, 0],
+        ("k NULLS FIRST", 7): [4, 5, 6, 7, 16, 18, 8], ("k DESC NULLS FIRST", 7): [4, 5, 6, 7, 16, 18, 12],
+        ("k NULLS FIRST", 2): [4, 5], ("k DESC NULLS LAST", 16): [12, 14, 0, 1, 2, 3, 9, 11, 13, 15, 17, 19, 8, 10, 4, 5],
+    }
+    with make_runtime(cpu_threads=workers, io_threads=2) as rt, qe.Session(rt) as s:
+        s.register("t", str(path))
+        for (order, limit), ids in expected.items():
+            sql = f"SELECT id FROM t WHERE id >= 0 ORDER BY {order} LIMIT {limit}"
+            assert pa.table(s.sql(sql).collect(max_contexts=workers))["id"].to_pylist() == ids, sql
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+@pytest.mark.parametrize("statistics", [True, False])
+@pytest.mark.parametrize("type, order, best", [
+    (pa.uint64(), "ASC", 0), (pa.uint64(), "DESC", 2**64 - 1), (pa.int64(), "ASC", -2**63),
+    (pa.int64(), "DESC", 2**63 - 1), (pa.int32(), "ASC", -2**31), (pa.uint8(), "DESC", 255),
+])
+def test_later_nulls_beat_the_best_possible_value(tmp_path, type, order, best, statistics, workers):
+    # The heap fills with the best value the type has before any null appears,
+    # in the next row group and further down the same one.
+    path = tmp_path / "nulls.parquet"
+    keys = [best] * 6 + [None] + [best] * 5 + [None] * 4
+    pq.write_table(pa.table({"k": pa.array(keys, type), "id": pa.array(range(16))}), path, row_group_size=8,
+                   write_batch_size=2, data_page_size=1, use_dictionary=False, write_statistics=statistics)
+    with make_runtime(cpu_threads=workers, io_threads=2) as rt, qe.Session(rt) as s:
+        s.register("t", str(path))
+        for limit, ids in ((2, [6, 12]), (4, [6, 12, 13, 14]), (7, [6, 12, 13, 14, 15, 0, 1])):
+            sql = f"SELECT id FROM t ORDER BY k {order} NULLS FIRST LIMIT {limit}"
+            assert pa.table(s.sql(sql).collect(max_contexts=workers))["id"].to_pylist() == ids, sql
+
+
+def test_equal_keys_after_the_last_winner_are_skipped(tmp_path):
+    n = 16 * GROUP
+    path = tmp_path / "constant.parquet"
+    pq.write_table(pa.table({"k": pa.array([7] * n), "id": pa.array(range(n))}), path, row_group_size=GROUP)
+    with make_runtime(cpu_threads=1, io_threads=1) as rt, qe.Session(rt) as s:
+        s.register("t", str(path))
+        result = s.sql("SELECT id FROM t WHERE id > 1 ORDER BY k LIMIT 3").collect(profile=True)
+        assert pa.table(result)["id"].to_pylist() == [2, 3, 4]
+        assert _scan(result.profile)["row_groups_pruned"] >= 12
+
+
+@pytest.mark.parametrize("sql", [
+    # The last row group, which a cutoff on k would never read, holds the zero.
+    "SELECT k FROM t WHERE 100 % d >= 0 ORDER BY k LIMIT 2",
+    "SELECT k, 100 % d AS m FROM t ORDER BY k LIMIT 2",
+])
+def test_an_error_on_a_losing_row_is_still_raised(tmp_path, sql):
+    n = 8 * GROUP
+    path = tmp_path / "zero.parquet"
+    pq.write_table(pa.table({"k": pa.array(range(n)), "d": pa.array([1] * (n - 1) + [0])}), path,
+                   row_group_size=GROUP)
+    with make_runtime(cpu_threads=1, io_threads=1) as rt, qe.Session(rt) as s:
+        s.register("t", str(path))
+        with pytest.raises(ValueError, match="modulo"):
+            s.sql(sql).collect()
+
+
+@pytest.mark.parametrize("workers, memory, n, limit, width", [
+    (1, "24 MiB", 1536, 300, 2**15), (4, "24 MiB", 1536, 300, 2**15),
+    # From 64 MiB every context keeps its own winners until they spill together.
+    (4, "64 MiB", 1024, 250, 2**16),
+])
+def test_spilled_winners_survive_the_cutoff(tmp_path, workers, memory, n, limit, width):
+    # The winners exceed a third of the budget, so the top-K moves them to disk
+    # while the scan keeps testing rows against its cutoff.
+    keys = [(i * 1021) % n for i in range(n)]
+    path = tmp_path / "wide.parquet"
+    pq.write_table(pa.table({"k": pa.array(keys), "s": pa.array([f"{k:05d}" + "y" * width for k in keys])}), path,
+                   row_group_size=64, compression="zstd")
+    spill = tmp_path / "spill"
+    spill.mkdir()
+    with qe.Runtime(cpu_threads=workers, io_threads=2, spill_directory=spill) as rt, qe.Session(rt) as s:
+        s.register("t", str(path))
+        query = s.sql(f"SELECT k, s FROM t WHERE s <> '' ORDER BY k DESC LIMIT {limit}")
+        got = []
+        with query.stream(memory_limit=memory, max_contexts=workers) as reader:
+            for batch in reader:
+                rows = pa.record_batch(batch)
+                got += [(k, s[:5]) for k, s in zip(rows["k"].to_pylist(), rows["s"].to_pylist())]
+                del rows, batch
+        assert got == [(k, f"{k:05d}") for k in range(n - 1, n - 1 - limit, -1)]
+        stats = rt.stats()
+        assert stats["total_spilled_bytes"] > 0
+        assert stats["working_live_bytes"] == 0

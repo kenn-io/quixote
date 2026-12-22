@@ -955,9 +955,9 @@ class DistinctInFrame : public FrameFunction {
       distinct_ += enter ? 1 : -1;
       if (function.op == Op::CountDistinct) return;
       if (floating) {
-        SetLeaf(id, enter ? column.Get<double>(row) : 0.);
+        SetLeaf(id, enter ? column.template Get<double>(row) : 0.);
       } else {
-        const auto value = column.Get<Int128>(row);
+        const auto value = column.template Get<Int128>(row);
         sum_.Add(enter ? value : -value);
       }
     };

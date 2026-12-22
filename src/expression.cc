@@ -1828,7 +1828,7 @@ BoundPlan BindSort(const BoundPlan& input, const std::vector<SortKey>& keys) {
   return plan;
 }
 
-ScanProjection PruneInput(BoundPlan& plan) {
+ScanProjection PruneInput(BoundPlan& plan, std::optional<size_t> first_filter) {
   ScanProjection projection{!plan.predicates.empty()};
   const auto distinct = [](const auto& value) { return IsDistinctAggregate(value->op); };
   if (plan.aggregate && (!projection.filtering || std::ranges::none_of(plan.values, distinct))) {
@@ -1843,6 +1843,11 @@ ScanProjection PruneInput(BoundPlan& plan) {
       return slot;
     });
   };
+  if (first_filter) {
+    bool used = false;
+    for (const auto& expr : plan.predicates) VisitColumnRefs(*expr, [&](size_t column) { used |= column == *first_filter; });
+    if (used) projection.filters.push_back(*first_filter);
+  }
   for (auto& expr : plan.predicates) expr = remap(expr, projection.filters);
   for (auto& expr : plan.values) expr = remap(expr, projection.outputs);
   for (auto& expr : plan.keys) expr = remap(expr, projection.outputs);
