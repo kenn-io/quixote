@@ -3386,23 +3386,36 @@ Silicon.
   stop inlining `AccumulateFrame`, which runs for every peer group, so that
   function is now always inline.
 
-  New forms took this long on a quiet dual 64-core EPYC 7763 host (SF 10 orders,
-  16 threads, best of three, one run before the review fixes):
+  Times of the new forms in milliseconds, on one socket of a quiet dual 64-core
+  EPYC 7763 host: SF 10 orders, 16 threads, `-O2` build of `61a84211`.
+  `benchmarks/compare_sql.py` timed both engines on the same files, with DuckDB's
+  metadata cache. A value is the median of three rounds with the lowest and
+  highest. DuckDB 2.0.1 wrote the v1 files, and a 2.1 development build rewrote
+  them as v2:
 
-  | Query | Quixote | DuckDB 2.0.1 |
-  | --- | ---: | ---: |
-  | `sum`, `ROWS 5 PRECEDING`, by customer | 478 ms | 442 ms |
-  | `avg` of `DOUBLE`, `ROWS 5 PRECEDING`, by customer | 407 ms | 440 ms |
-  | `min`, three rows either side, by customer | 434 ms | 445 ms |
-  | `sum`, `RANGE INTERVAL 30 DAY PRECEDING`, by customer | 365 ms | 493 ms |
-  | `first_value` by customer | 471 ms | 305 ms |
-  | `count(DISTINCT)` by customer | 313 ms | 223 ms |
-  | `sum`, `ROWS 100 PRECEDING`, no partition | 1,215 ms | 266 ms |
-  | `avg` of `DOUBLE`, `ROWS 1000 PRECEDING`, no partition | 1,199 ms | 312 ms |
+  | Statement | Quixote, v1 | DuckDB, v1 | Quixote, v2 | DuckDB, v2 |
+  | --- | ---: | ---: | ---: | ---: |
+  | `sum`, `ROWS 5 PRECEDING`, by customer | 419 (416–420) | 437 (437–439) | 399 (395–409) | 402 (398–403) |
+  | `avg` of `DOUBLE`, `ROWS 5 PRECEDING`, by customer | 391 (391–391) | 444 (442–445) | 388 (379–389) | 403 (403–405) |
+  | `min`, three rows either side, by customer | 410 (408–412) | 441 (440–443) | 395 (394–396) | 402 (402–403) |
+  | `sum`, `RANGE INTERVAL 30 DAY PRECEDING`, by customer | 350 (347–352) | 496 (489–499) | 335 (333–340) | 471 (470–474) |
+  | `first_value` by customer | 425 (422–430) | 307 (307–316) | 428 (427–450) | 267 (267–269) |
+  | `count(DISTINCT)` by customer | 311 (311–314) | 231 (223–234) | 309 (306–311) | 207 (203–207) |
+  | `sum`, `ROWS 100 PRECEDING`, no partition | 1,412 (1,401–1,447) | 260 (257–267) | 1,380 (1,330–1,422) | 237 (233–238) |
+  | `avg` of `DOUBLE`, `ROWS 1000 PRECEDING`, no partition | 1,277 (1,275–1,313) | 318 (308–319) | 1,341 (1,265–1,418) | 285 (275–321) |
 
-  A window without a partition still runs on one thread. That is the largest
-  gap left here. Frames could be split by rows, since a block's partial results
-  do not depend on the rows before it.
+  With frames by customer the two engines need about the same time, and the
+  differences come from single functions: `RANGE` over dates is quicker here,
+  `first_value` and `count(DISTINCT)` are quicker in DuckDB. A window without a
+  partition still runs on one thread, which is the largest gap left. Frames could
+  be split by rows, since a block's partial results do not depend on the rows
+  before it.
+
+  Two settings change this table a lot. With 32 threads DuckDB took 15% to 33%
+  less time, and six of the eight windows in Quixote took 19% to 52% more. The
+  cause is not known yet. With a spill directory, which is off by default, the
+  windows by customer run on one thread even if nothing is spilled, and took 3.3
+  to 6.4 times as long.
 
   An integer or decimal key refuses a floating-point `RANGE` distance. An
   earlier version turned the distance into an exact decimal, and three review
