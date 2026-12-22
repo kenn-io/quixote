@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Vortex file support"
+description: "Propose Vortex file support for the query engine."
+generated: { by: claude-code/claude-opus-5-5, at: "2026-12-09T23:24:00Z" }
+---
+
 # Vortex file support
 
 Status: proposed 2026-12-05. Implementation and research project.

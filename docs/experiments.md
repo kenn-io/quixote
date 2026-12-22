@@ -1,3 +1,10 @@
+---
+type: Reference
+title: "Experiments"
+description: "Run and configure benchmark experiments with TOML recipes."
+generated: { by: human:wesm, at: "2026-11-11T15:12:29Z" }
+---
+
 # Experiments
 
 Run experiments with `uv run --no-sync python scripts/experiment.py`. Recipes

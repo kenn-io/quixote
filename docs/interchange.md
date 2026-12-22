@@ -1,3 +1,10 @@
+---
+type: Reference
+title: "Arrow interchange"
+description: "Use the Arrow interchange component and its C interfaces."
+generated: { by: codex/gpt-6.2-astra, at: "2026-11-29T22:40:03Z" }
+---
+
 # Arrow interchange
 
 Link `Quixote::interchange` and include `<quixote/interchange.h>`. The archive

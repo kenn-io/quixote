@@ -1,3 +1,10 @@
+---
+type: Guide
+title: "Python"
+description: "Run queries over PyArrow data using the Python API."
+generated: { by: human:wesm, at: "2026-12-14T15:30:12Z" }
+---
+
 # Python
 
 With Quixote and PyArrow installed, run `examples/getting_started.py`

@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Numeric grouped aggregation"
+description: "Plan numeric grouped aggregation within existing execution contracts."
+generated: { by: codex/gpt-6-astra, at: "2026-11-16T22:55:19Z" }
+---
+
 # Numeric grouped aggregation
 
 Execute inline under #fax2, using the existing C++20/PMR/exception contracts in
