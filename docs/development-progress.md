@@ -804,7 +804,16 @@ still goes to disk early on one thread. One case remains where a query could
 fail that ran before: a batch of 32,768 rows that needs more than 2 GiB, in a
 file whose strings were all shorter than 16 KiB until then.
 
-The gains are in the table below.
+Three runs each on one thread with a 16 GiB limit, on one socket of a quiet dual
+64-core EPYC 7763 host, `-O2` builds of `451fb34e` and this change:
+
+| Query | Before | After | Spilled before | Peak memory |
+| --- | ---: | ---: | ---: | ---: |
+| Q18: `UserID`, minute, `SearchPhrase` | 32.8–33.2 s | 11.7–11.8 s | 2.3 GiB | 4.3 → 4.3 GiB |
+| Q33: `URL` | 30.2–30.5 s | 17.1–17.2 s | 3.5 GiB | 4.6 → 4.8 GiB |
+| Q34: `1, URL` | 30.4 s | 17.1–17.3 s | 3.5 GiB | 4.6 → 4.8 GiB |
+
+None of them uses the disk now. With more threads the rule does not apply.
 
 A random search compared `main` with this change on 3,809 groupings that end in a
 top-K, with the 8 GiB minimum off so that limits of 32 to 96 MiB used the new
