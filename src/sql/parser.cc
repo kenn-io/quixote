@@ -17,9 +17,9 @@ constexpr size_t kMaxParseDepth = 128;
 // Left-deep operator chains (a OR b OR ...) build ASTs as deep as the chain, which the
 // binder walks recursively. Matches DuckDB's default max_expression_depth.
 constexpr size_t kMaxChainLength = 1000;
-// Effective AST height cap (1000 chained links produce height 1001). Prevents composed
-// parenthesized chains from multiplying depth past stack limits during copy/bind/destroy.
-constexpr uint32_t kMaxAstDepth = static_cast<uint32_t>(kMaxChainLength + 1);
+// kMaxAstDepth also stops composed parenthesized chains from multiplying depth past
+// stack limits during copy/bind/destroy.
+static_assert(kMaxAstDepth == kMaxChainLength + 1);
 
 enum class TokKind : uint8_t {
   Eof,
@@ -1009,12 +1009,26 @@ class Parser {
     sel.grouping_sets = std::move(product);
   }
 
+  // ALL on its own, not a column of a table called "all" or an expression.
+  bool AtOrderByAll() const {
+    return AtKw("all") && (Peek(1).kind == TokKind::Eof || AtSym(")", 1) || AtSym(",", 1) || AtSym(";", 1) ||
+                           AtKw("asc", 1) || AtKw("desc", 1) || AtKw("nulls", 1) || AtKw("limit", 1) ||
+                           AtKw("offset", 1) || AtKw("fetch", 1));
+  }
+
   void ParseOrderLimitOffset(QueryAst& q) {
     if (MatchKw("order")) {
       ExpectKw("by");
+      const bool all = AtOrderByAll();
       do {
         OrderAst ord;
-        ord.expr = ParseExpr();
+        if (all || AtOrderByAll()) {
+          if (!q.order_by.empty()) Fail(Peek().pos, "ORDER BY ALL cannot be combined with other expressions");
+          ord.expr.kind = ExprKind::Star;
+          ord.expr.pos = Advance().pos;
+        } else {
+          ord.expr = ParseExpr();
+        }
         if (MatchKw("desc")) ord.descending = true;
         else MatchKw("asc");
         if (MatchKw("nulls")) {
@@ -1313,18 +1327,24 @@ class Parser {
   ExprAst ParseNot() {
     if (AtKw("not")) {
       const Position p = Advance().pos;
-      // Handle NOT EXISTS as a single Exists node with flag=true
+      ExprAst operand;
       if (AtKw("exists")) {
-        auto ex = ParsePrimary();
-        ex.flag = !ex.flag;
-        return ex;
+        operand = ParseComparison();
+        // NOT EXISTS is a single Exists node with flag=true, unless an operator follows the
+        // subquery: NOT EXISTS (...) IS NULL negates the IS NULL.
+        if (operand.kind == ExprKind::Exists) {
+          operand.flag = !operand.flag;
+          return operand;
+        }
+      } else {
+        DepthGuard guard(depth_, p);
+        operand = ParseNot();
       }
-      DepthGuard guard(depth_, p);
       ExprAst e;
       e.kind = ExprKind::Unary;
       e.pos = p;
       e.text = "not";
-      SetArgs(e, ParseNot());
+      SetArgs(e, std::move(operand));
       FinalizeExpr(e);
       return e;
     }
@@ -2089,9 +2109,9 @@ class Parser {
               AtSym(":=", 1)) {
             std::string field_name = Advance().text;
             Advance();  // :=
-            auto val = ParseExpr();
-            val.extra = std::move(field_name);
-            call.args.push_back(std::move(val));
+            call.arg_names.resize(call.args.size());
+            call.arg_names.push_back(std::move(field_name));
+            call.args.push_back(ParseExpr());
           } else {
             call.args.push_back(ParseExpr());
           }

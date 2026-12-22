@@ -11,6 +11,7 @@
 #include "kernels.h"
 #include "runtime.h"
 #include "scan.h"
+#include "table_source.h"
 #include "quixote/query.h"
 
 namespace quixote::detail {
@@ -24,6 +25,8 @@ struct Input {
   explicit Input(Table value) : schema(value.schema()), table(std::move(value)) {}
   explicit Input(std::shared_ptr<BatchSource> value) : schema(value->schema()), source(std::move(value)) {}
   explicit Input(std::shared_ptr<ScanPlan> value) : schema(value->schema()), scan(std::move(value)) {}
+  Input(Schema value, std::shared_ptr<const OpenSource> factory)
+      : schema(std::move(value)), open(std::move(factory)) {}
   Input(Schema value, std::shared_ptr<OutputState> previous)
       : schema(std::move(value)), channel(std::move(previous)) {}
   Input(Schema value, std::shared_ptr<const JoinPlan> plan)
@@ -34,10 +37,13 @@ struct Input {
       : schema(std::move(value)), set_op(std::move(plan)) {}
   std::shared_ptr<SharedResult> shared;
   std::shared_ptr<const JoinPlan> join;
-  bool ClaimSource() { return !source->used_.exchange(true); }
+  static bool Claim(BatchSource& value) { return !value.used_.exchange(true); }
+  bool ClaimSource() { return Claim(*source); }
   Schema schema;
   std::optional<Table> table;
   std::shared_ptr<BatchSource> source;
+  // A host's table. PruneColumns gives each execution a `source` in its place.
+  std::shared_ptr<const OpenSource> open;
   std::shared_ptr<ScanPlan> scan;
   std::shared_ptr<OutputState> channel;
   std::shared_ptr<const SetPlan> set_op;

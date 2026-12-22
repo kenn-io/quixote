@@ -81,13 +81,13 @@ if(QUIXOTE_TASK_TRACE)
 endif()
 
 add_library(quixote_core STATIC src/error.cc src/memory.cc src/batch.cc src/nested.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
-  src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/join.cc src/join_lookup.cc src/runtime_filter.cc src/swiss_table.cc
+  src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/table_source.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/join.cc src/join_lookup.cc src/runtime_filter.cc src/swiss_table.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc
   src/kernels_ext.cc src/expr_ops.cc src/regex_engine.cc src/string_ops.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/radix_group.cc
   src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
   src/filtered_collect.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
-  src/sql/decorrelate.cc src/sql/planner.cc)
+  src/sql/select_names.cc src/sql/decorrelate.cc src/sql/planner.cc)
 add_library(Quixote::core ALIAS quixote_core)
 # Only the SQL binder needs the release string; keep version bumps from rebuilding all of core.
 set_property(SOURCE src/sql/decorrelate.cc APPEND PROPERTY COMPILE_DEFINITIONS
@@ -222,9 +222,10 @@ install(FILES third_party/licenses/arrow-LICENSE.txt third_party/licenses/arrow-
 
 if(QUIXOTE_BUILD_PARQUET)
   include(cmake/Zstd.cmake)
+  include(cmake/Brotli.cmake)
   add_library(quixote_parquet STATIC src/parquet/scan.cc src/parquet/column.cc src/parquet/nested_reader.cc src/parquet/write_file.cc
     src/parquet/write.cc src/parquet/write_metadata.cc src/parquet/arrow_schema.cc
-    src/parquet/block_codec.cc src/parquet/gzip_codec.cc src/parquet/page.cc src/parquet/file_metadata.cc src/parquet/rle.cc src/parquet/delta.cc
+    src/parquet/block_codec.cc src/parquet/gzip_codec.cc src/parquet/brotli_codec.cc src/parquet/page.cc src/parquet/file_metadata.cc src/parquet/rle.cc src/parquet/delta.cc
     src/parquet/write_values.cc src/parquet/write_delta.cc src/vendor/parquet/parquet_types.cpp
     src/vendor/thrift/protocol/TProtocol.cpp
     src/vendor/thrift/transport/TTransportException.cpp
@@ -238,7 +239,7 @@ if(QUIXOTE_BUILD_PARQUET)
   add_library(Quixote::parquet ALIAS quixote_parquet)
   set_target_properties(quixote_parquet PROPERTIES EXPORT_NAME parquet)
   target_include_directories(quixote_parquet PRIVATE src third_party/arrow-ipc)
-  target_link_libraries(quixote_parquet PUBLIC Quixote::core)
+  target_link_libraries(quixote_parquet PUBLIC Quixote::core PRIVATE quixote_brotli)
   if(APPLE)
     # A host's earlier dylib can satisfy codec references before archive search.
     # Load our hidden definitions so those calls stay within the static codec.
@@ -271,10 +272,10 @@ if(QUIXOTE_BUILD_PARQUET)
       set(license_destination ${CMAKE_INSTALL_DATADIR}/quixote/licenses)
     endif()
     install(FILES third_party/licenses/thrift-LICENSE.txt third_party/licenses/thrift-NOTICE.txt
-      third_party/licenses/zstd-LICENSE.txt
+      third_party/licenses/zstd-LICENSE.txt third_party/licenses/brotli-LICENSE.txt
       DESTINATION ${license_destination} COMPONENT ${component})
   endforeach()
-  install(TARGETS quixote_parquet quixote_zstd EXPORT QuixoteParquetTargets
+  install(TARGETS quixote_parquet quixote_zstd quixote_brotli EXPORT QuixoteParquetTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT Development)
   install(EXPORT QuixoteParquetTargets NAMESPACE Quixote::
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Quixote COMPONENT Development)
@@ -294,6 +295,12 @@ if(QUIXOTE_BUILD_PARQUET)
     target_link_libraries(parquet_decode_test PRIVATE Quixote::parquet)
     add_test(NAME parquet_decode COMMAND parquet_decode_test)
     set_tests_properties(parquet_decode PROPERTIES LABELS parquet TIMEOUT 10)
+    add_executable(brotli_codec_test tests/native/brotli_codec_test.cc)
+    target_include_directories(brotli_codec_test PRIVATE src tests/support)
+    target_link_libraries(brotli_codec_test PRIVATE Quixote::parquet)
+    add_test(NAME brotli_codec COMMAND brotli_codec_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/parquet)
+    set_tests_properties(brotli_codec PROPERTIES LABELS parquet TIMEOUT 60)
     add_executable(parquet_footer_test tests/native/parquet_footer_test.cc)
     target_include_directories(parquet_footer_test PRIVATE src tests/support)
     target_link_libraries(parquet_footer_test PRIVATE Quixote::parquet)
@@ -699,6 +706,11 @@ if(BUILD_TESTING)
   target_link_libraries(interchange_test PRIVATE Quixote::interchange)
   add_test(NAME interchange COMMAND interchange_test)
   set_tests_properties(interchange PROPERTIES LABELS interchange TIMEOUT 20)
+  add_executable(table_source_test tests/native/table_source_test.cc)
+  target_include_directories(table_source_test PRIVATE src tests/support)
+  target_link_libraries(table_source_test PRIVATE Quixote::interchange)
+  add_test(NAME table_source COMMAND table_source_test)
+  set_tests_properties(table_source PROPERTIES LABELS core TIMEOUT 20)
   # Preserve the fingerprint experiment without linking it into the engine.
   add_executable(group_index_test tests/native/group_index_test.cc src/group_index.cc)
   target_include_directories(group_index_test PRIVATE src tests/support)
