@@ -554,7 +554,7 @@ void CancelDuringOpenIsNotLost() {
   // The source that the pipeline reads: the cancel arrives before there is a
   // host source to pass it to, so the host source must never be read.
   {
-    auto source = detail::OpenOnFirstRead(kEvents, {1}, open);
+    auto source = detail::OpenOnFirstRead(kEvents, {{1}, {}}, open);
     CHECK(source->schema() == Narrow(kEvents, {1}));
     std::optional<ErrorCode> code;
     std::thread reader([&] {
@@ -569,7 +569,7 @@ void CancelDuringOpenIsNotLost() {
     CHECK(log->opens == 1 && log->reads == 0 && log->sources == 0);
   }
   // Cancelled before the first read: the host is not called at all.
-  auto source = detail::OpenOnFirstRead(kEvents, {1}, open);
+  auto source = detail::OpenOnFirstRead(kEvents, {{1}, {}}, open);
   source->RequestCancel();
   Fails(ErrorCode::Cancelled, [&] { (void)source->Next(); });
   CHECK(log->opens == 1);
@@ -578,12 +578,12 @@ void CancelDuringOpenIsNotLost() {
 void ASourceHearsOneCancelAndNoneAfterItsEnd() {
   auto log = std::make_shared<Log>();
   const auto open = std::make_shared<const Open>(Table100(log));
-  auto stopped = detail::OpenOnFirstRead(kEvents, {1}, open);
+  auto stopped = detail::OpenOnFirstRead(kEvents, {{1}, {}}, open);
   CHECK(stopped->Next());
   stopped->RequestCancel();
   stopped->RequestCancel();
   CHECK(log->cancels == 1);
-  auto ended = detail::OpenOnFirstRead(kEvents, {1}, open);
+  auto ended = detail::OpenOnFirstRead(kEvents, {{1}, {}}, open);
   while (ended->Next()) {}
   ended->RequestCancel();
   CHECK(!ended->Next());
@@ -592,7 +592,7 @@ void ASourceHearsOneCancelAndNoneAfterItsEnd() {
 
 void AFailedReadEndsTheSourceAtOnce() {
   auto log = std::make_shared<Log>();
-  auto source = detail::OpenOnFirstRead(kEvents, {1}, std::make_shared<const Open>([log](const ScanRequest& request) {
+  auto source = detail::OpenOnFirstRead(kEvents, {{1}, {}}, std::make_shared<const Open>([log](const ScanRequest& request) {
     Record(*log, request);
     return std::make_shared<EventSource>(log, Narrow(kEvents, request.columns),
         [](int) -> std::optional<Batch> { throw EngineError(ErrorCode::IO, "worker went away"); });
@@ -631,7 +631,7 @@ void ACancelKeepsTheFactoryAliveUntilItReturns() {
   Race race;
   auto token = std::make_shared<int>(0);
   race.captured = token;
-  auto source = detail::OpenOnFirstRead(kEvents, {1}, std::make_shared<const Open>(
+  auto source = detail::OpenOnFirstRead(kEvents, {{1}, {}}, std::make_shared<const Open>(
       [&race, token = std::move(token)](const ScanRequest& request) {
         return std::make_shared<Racing>(Narrow(kEvents, request.columns), race);
       }));
@@ -795,6 +795,201 @@ void ResultsMatchAnInMemoryTable() {
   CHECK(counted.Select({Col("n")}).Collect().schema().metadata == schema.metadata);
 }
 
+// "2:3..8" is a range of the third column, "2:3.." one without an upper end.
+std::string Show(const std::vector<ScanRequest::Range>& ranges) {
+  std::string out;
+  for (const auto& r : ranges) {
+    if (!out.empty()) out += ' ';
+    out += std::to_string(r.column) + ':' + (r.min ? std::to_string(*r.min) : "") + ".." +
+           (r.max ? std::to_string(*r.max) : "");
+  }
+  return out;
+}
+
+// Which filters turn into ranges. The table is empty; only the request counts.
+void FiltersBecomeRanges() {
+  const Schema typed{{{"i8", Type::Int8}, {"i32", Type::Int32}, {"i64", Type::Int64}, {"u8", Type::UInt8},
+                      {"u64", Type::UInt64}, {"d32", Type::Date32}, {"d64", Type::Date64()}, {"f", Type::Float64},
+                      {"dec", Type::Decimal128(10, 2)}, {"ts", Type::TimestampUs()}, {"s", Type::Utf8},
+                      {"b", Type::Boolean}}, {}};
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 16 << 20);
+  std::string seen;
+  int opens = 0;
+  session.RegisterQuery("t", session.FromSource(typed, [&](const ScanRequest& request) {
+    ++opens;
+    seen = Show(request.ranges);
+    for (const auto& r : request.ranges) CHECK(std::ranges::count(request.columns, r.column) == 1);
+    return std::make_shared<EventSource>(std::make_shared<Log>(), Narrow(typed, request.columns),
+                                         [](int) -> std::optional<Batch> { return {}; });
+  }));
+  auto expect = [&](const std::string& sql, const std::string& ranges) {
+    opens = 0;
+    (void)session.Sql(sql).Collect();
+    if (opens != 1 || seen != ranges)
+      throw std::runtime_error(sql + ": expected '" + ranges + "', got '" + seen + "'");
+  };
+  const std::pair<const char*, const char*> filters[]{
+      {"i64 >= 95", "2:95.."},
+      {"i64 > 94", "2:95.."},
+      {"95 <= i64", "2:95.."},
+      {"i64 < 10", "2:..9"},
+      {"i64 <= -10", "2:..-10"},
+      {"i64 = 7", "2:7..7"},
+      {"i64 BETWEEN -5 AND 8", "2:-5..8"},
+      {"i64 >= 3 AND i8 = 1 AND i64 < 8", "0:1..1 2:3..7"},
+      {"i64 < 8 AND i64 >= 3 AND i64 < 20 AND i64 > 0", "2:3..7"},
+      {"i32 > 5", "1:6.."},
+      {"i64 BETWEEN 8 AND 3", ""},
+      {"i64 BETWEEN SYMMETRIC 8 AND 3", "2:3..8"},
+      {"i64 >= 10 AND i64 <> 10", "2:10.."},
+      {"u8 >= 250", "3:250.."},
+      {"CAST(i8 AS BIGINT) > 5", "0:6.."},
+      {"d32 >= DATE '1970-02-01'", "5:31.."},
+      {"d32 < DATE '1969-12-31'", "5:..-2"},
+      // Every value of the type passes, or none does. A host that narrows a bound
+      // to the column's type must not be handed one that does not fit.
+      {"i8 <= 1000", ""},
+      {"i8 >= 1000", ""},
+      {"i8 >= -128", ""},
+      {"i8 >= -127 AND i8 <= 126", "0:-127..126"},
+      {"i8 <= 127", ""},
+      {"u8 >= 0 AND u8 <= 255", ""},
+      {"i64 >= -9223372036854775807", "2:-9223372036854775807.."},
+      {"u8 >= -4", ""},
+      {"i64 > 9223372036854775807", ""},
+      {"i64 > 5 AND i64 < 3", ""},
+      // A host may read a hinted column as Int64. A UInt64 value need not fit.
+      {"u64 >= 5", ""},
+      // Not a single range, or not an integer or a date.
+      {"i64 <> 5", ""},
+      {"i64 IS NULL", ""},
+      {"i64 IS NULL OR i64 > 5", ""},
+      {"i64 IS NOT DISTINCT FROM 5", ""},
+      {"i64 > 5 OR i8 > 5", ""},
+      {"i64 + 1 > 5", ""},
+      {"CAST(i64 AS INTEGER) > 5", ""},
+      {"i64 NOT BETWEEN 3 AND 8", ""},
+      {"i64 > i32", ""},
+      {"f > 1", ""},
+      {"dec > 1", ""},
+      {"ts > TIMESTAMP '2020-01-01 00:00:00'", ""},
+      {"s = 'x'", ""},
+      {"b", ""},
+      // The first filter can fail for a row that the second would exclude.
+      {"i64 > 5 AND CAST(s AS INTEGER) = 3", "2:6.."},
+      {"CAST(s AS INTEGER) = 3 AND i64 > 5", ""},
+      {"s = 'x' AND i64 > 5", "2:6.."},
+  };
+  for (const auto& [filter, ranges] : filters)
+    expect(std::string("SELECT count(*) FROM t WHERE ") + filter, ranges);
+
+  expect("SELECT count(*) FROM (SELECT i64 AS x FROM t) WHERE x > 5", "2:6..");
+  expect("SELECT i64 FROM t WHERE i64 > 5 ORDER BY i8 LIMIT 3", "2:6..");
+  // These count or number rows that the outer filter drops.
+  expect("SELECT count(*) FROM (SELECT * FROM t LIMIT 5) WHERE i64 > 5", "");
+  expect("SELECT count(*) FROM (SELECT * FROM t OFFSET 2) WHERE i64 > 5", "");
+  expect("SELECT count(*) FROM (SELECT i64, row_number() OVER (ORDER BY i8) AS r FROM t) WHERE i64 > 5", "");
+  expect("SELECT i8 FROM t WHERE i64 > 5 GROUP BY i8 HAVING max(i32) < 3", "2:6..");
+  // The filter on the outer join sees rows without a match. The one in ON does not.
+  expect("SELECT count(*) FROM (SELECT 1 AS k) f LEFT JOIN t ON f.k = t.i64 WHERE t.i32 IS NULL OR t.i32 > 5", "");
+  expect("SELECT count(*) FROM (SELECT 1 AS k) f LEFT JOIN t ON f.k = t.i64 AND t.i8 > 3", "0:4..");
+  // A union gives each reader its own filter. A join shares the table unfiltered.
+  expect("SELECT i64 FROM t WHERE i64 > 5 UNION ALL SELECT i64 FROM t WHERE i64 < 3", "");
+  expect("SELECT count(*) FROM t a JOIN t b ON a.i64 = b.i64 WHERE a.i64 > 5", "");
+
+  // Filters that SQL splits or cannot write.
+  auto table = session.FromSource(typed, [&](const ScanRequest& request) {
+    ++opens;
+    seen = Show(request.ranges);
+    return std::make_shared<EventSource>(std::make_shared<Log>(), Narrow(typed, request.columns),
+                                         [](int) -> std::optional<Batch> { return {}; });
+  });
+  auto requested = [&](const Query& query) {
+    opens = 0;
+    (void)query.Collect();
+    CHECK(opens == 1);
+    return seen;
+  };
+  auto ranges = [&](const Expr& filter) { return requested(table.Filter(filter).Select({CountRows()})); };
+  const auto over_five = Col("i64").Greater(Lit(int64_t{5}));
+  CHECK(ranges(over_five.And(Col("i8").Equal(Lit(int64_t{3})))) == "0:3..3 2:6..");
+  // An And that can fail evaluates both sides for every row.
+  CHECK(ranges(over_five.And(Col("s").Cast(Type::Int64).Equal(Lit(int64_t{3})))).empty());
+  // Both readers use the same filter, so they drop the same rows.
+  const auto filtered = table.Filter(over_five);
+  CHECK(requested(filtered.UnionAll(filtered)) == "2:6..");
+  // Milliseconds, and the last one that is before the date.
+  const auto day = std::chrono::sys_days{std::chrono::year{1970} / 1 / 3};
+  CHECK(ranges(Col("d64").Less(Lit(day))) == "6:..172799999");
+}
+
+// A source may use all of a hint, part of it or nothing. The answer stays.
+void SkippingRowsKeepsTheAnswer() {
+  auto runtime = MakeTestRuntime({4, 2, 64 << 20});
+  auto rows = Rows(0, 100);
+  for (std::size_t i = 0; i < rows.size(); i += 5) rows[i].n = {};
+  for (std::size_t i = 0; i < 95; ++i) rows[i].name = "word";
+  for (std::size_t i = 95; i < 100; ++i) rows[i].name = "7";
+  Session memory(runtime, 8 << 20);
+  memory.RegisterTable("events", Table::FromBatches(kEvents, {HostBatch(rows, {0, 1, 2, 3})}));
+
+  enum class Use { Nothing, LowerEnd, Everything };
+  int64_t delivered = 0;
+  auto host = [&](Use use) {
+    return [&, use](const ScanRequest& request) {
+      auto value = [](const Event& e, std::size_t column) {
+        return column == 0 ? std::optional(e.id) : column == 1 ? e.n : std::optional(e.day);
+      };
+      std::vector<Event> kept;
+      for (const auto& row : rows) {
+        bool skip = false;
+        for (const auto& r : request.ranges) {
+          const auto v = value(row, r.column);
+          if (use == Use::Nothing) continue;
+          skip |= !v || (r.min && *v < *r.min) || (use == Use::Everything && r.max && *v > *r.max);
+        }
+        if (!skip) kept.push_back(row);
+      }
+      delivered = static_cast<int64_t>(kept.size());
+      return std::make_shared<EventSource>(std::make_shared<Log>(), Narrow(kEvents, request.columns),
+          [kept, columns = request.columns](int call) -> std::optional<Batch> {
+            if (call) return {};
+            return HostBatch(kept, columns);
+          });
+    };
+  };
+  Session sessions[]{Session(runtime, 8 << 20), Session(runtime, 8 << 20), Session(runtime, 8 << 20)};
+  for (const auto use : {Use::Nothing, Use::LowerEnd, Use::Everything}) {
+    auto& session = sessions[static_cast<int>(use)];
+    session.RegisterQuery("events", session.FromSource(kEvents, host(use)));
+    for (const std::string where : {
+             "n >= 95", "n < 7", "n BETWEEN 10 AND 20 AND day = 1", "n = 5", "n = 6", "id <> 3", "n IS NULL",
+             "n IS NULL OR n > 90", "n > 50 AND name = '7'", "id > 90 AND n IS NULL", "n > 98 OR id < 2",
+             "NOT (n < 90)", "n > 5 AND n < 3", "id >= 95 AND CAST(name AS INTEGER) = 7"}) {
+      for (const std::string rows_of : {"SELECT id FROM events WHERE " + where + " LIMIT 3",
+                                        "SELECT id FROM (SELECT * FROM events LIMIT 97) WHERE " + where}) {
+        if (Values(session.Sql(rows_of).Collect({.max_contexts = 1})) !=
+            Values(memory.Sql(rows_of).Collect({.max_contexts = 1})))
+          throw std::runtime_error("differs: " + rows_of);
+      }
+      const auto sql = "SELECT count(*) FROM events WHERE " + where;
+      if (Values(session.Sql(sql).Collect()) != Values(memory.Sql(sql).Collect()))
+        throw std::runtime_error("differs: " + sql);
+      const auto page = "SELECT id FROM events WHERE " + where + " ORDER BY id LIMIT 4 OFFSET 1";
+      if (Values(session.Sql(page).Collect()) != Values(memory.Sql(page).Collect()))
+        throw std::runtime_error("differs: " + page);
+    }
+    // Rows 0 to 94 have text that is no number. The filter on it comes first, so
+    // the query fails, however few rows the source would like to send.
+    Fails(ErrorCode::Invalid, [&] {
+      (void)session.Sql("SELECT count(*) FROM events WHERE CAST(name AS INTEGER) = 7 AND id >= 95").Collect();
+    });
+    (void)session.Sql("SELECT sum(n) FROM events WHERE n BETWEEN 11 AND 14").Collect();
+    CHECK(delivered == (use == Use::Nothing ? 100 : use == Use::LowerEnd ? 72 : 4));
+  }
+}
+
 void ReplayingMoreThanTheBudgetFails() {
   auto runtime = MakeTestRuntime({2, 1, 64 << 20});
   Session session(runtime, 256 << 10);
@@ -881,6 +1076,8 @@ int main() {
       {"early end", SourcesEndBeforeTheQueryDoes},
       {"cancel while opening", CancelDuringOpenEndsTheQuery},
       {"same results", ResultsMatchAnInMemoryTable},
+      {"ranges", FiltersBecomeRanges},
+      {"skipped rows", SkippingRowsKeepsTheAnswer},
       {"replay budget", ReplayingMoreThanTheBudgetFails},
       {"dropped stream", DroppingAStreamReleasesTheSourceButNotItsBatches},
       {"factory lifetime", TheFactoryLivesWithItsQueries},

@@ -30,6 +30,18 @@ struct ScanRequest {
   // its batches must hold exactly these columns in this order. Empty when only
   // the number of rows matters.
   std::vector<std::size_t> columns;
+
+  // Bounds on the values that can pass the query's filter, at most one range for
+  // each integer or date column, never for UInt64. Both ends are inclusive and fit
+  // the column's type, and min <= max. An absent end is open. Dates use their
+  // stored numbers: days for Date32, milliseconds for Date64.
+  struct Range {
+    std::size_t column;  // Position in the registered schema.
+    std::optional<int64_t> min, max;
+  };
+  // A source may skip rows outside any of these ranges or with a null in such a
+  // column, and no others. It may also ignore them: the query filters every row.
+  std::vector<Range> ranges;
 };
 struct ExecutionOptions {
   std::optional<uint64_t> memory_limit;
