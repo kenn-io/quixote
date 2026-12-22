@@ -39,6 +39,18 @@ def test_narrow_pages_and_selected_rows(tmp_path, version, dtype, low, high, fal
         assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
 
 
+@pytest.mark.parametrize("dtype", [pa.int8(), pa.uint16(), pa.int32(), pa.int64(), pa.float64()])
+def test_repeated_runs_of_every_short_length(tmp_path, dtype):
+    # Runs end before, on and after each whole block of 32 bytes. The first
+    # ends inside the previous batch, and long runs span several batches.
+    lengths = list(range(1, 72)) + [1023, 1024, 1025, 3000]
+    values = [n % 100 for n in lengths for _ in range(n)]
+    path = tmp_path / "runs.parquet"
+    pq.write_table(pa.table({"n": pa.array(values, dtype)}), path, write_statistics=False)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        assert pa.table(session.scan_parquet(path).collect())["n"].to_pylist() == values
+
+
 @pytest.mark.parametrize("damage", ["corrupt", "truncated", "id"])
 def test_narrow_dictionary_rejects_bad_input(tmp_path, damage):
     path = tmp_path / "broken.parquet"

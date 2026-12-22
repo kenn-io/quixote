@@ -154,6 +154,7 @@ class ColumnReader {
   Type type_;
   ValueEncoding physical_, encoding_;
   bool narrow_dictionary_ = false;
+  bool dictionary_fits_ = false;  // Every INT32 entry fits the column's narrower integer type.
   Buffer dictionary_;
   uint32_t dictionary_size_ = 0;
   RleDecoder definitions_, indices_;
