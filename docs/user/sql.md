@@ -81,6 +81,21 @@ Use `FROM read_vortex('sales.vortex')` to read a file or
 Both require [Vortex support](vortex.md) in Python or C++. The ADBC driver
 cannot read or write Vortex files.
 
+## Generate numbers
+
+`FROM range(stop)` counts from 0 up to, but not including, `stop`.
+`FROM range(start, stop, step)` starts and steps where you say, and the step may be
+negative. `generate_series` takes the same arguments and includes `stop`:
+
+```sql
+SELECT i FROM range(3) t(i);                    -- 0, 1, 2
+SELECT * FROM generate_series(10, 1, -4) AS n;  -- 10, 6, 2
+```
+
+The column is a `BIGINT` with the name of the function, or of the alias if you give
+one. The arguments must be constants or parameters, not columns of another table.
+Dates are not supported yet.
+
 ## Scripts, views and tables
 
 `session.execute(script)` runs one or more statements separated by semicolons

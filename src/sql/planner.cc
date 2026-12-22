@@ -1104,6 +1104,7 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
       return PlanValues(st, ref.values_rows, ref.pos, ref.alias, aliases);
     }
     case TableRefKind::TableFunc: {
+      if (auto series = PlanSeries(st, ref)) return std::move(*series);
       const auto fn = detail::FoldAscii(ref.name);
       const auto format = fn.starts_with("read_") ? fn.substr(5) : std::string();
       if (!KnownFileFormat(format)) Fail(ref.pos, "unknown table function: " + ref.name, ErrorCode::NotImplemented);
@@ -3997,8 +3998,6 @@ std::vector<std::optional<Type>> InferParameterTypes(
   return PlanForTypes(session, stmt, tables, {}, known_params);
 }
 
-namespace {
-
 bool IsStandaloneExpr(const ExprAst& ast) {
   if (ast.kind == ExprKind::Column || ast.kind == ExprKind::Star ||
       ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists ||
@@ -4012,6 +4011,8 @@ bool IsStandaloneExpr(const ExprAst& ast) {
   if (ast.filter && !IsStandaloneExpr(*ast.filter)) return false;
   return true;
 }
+
+namespace {
 
 bool ContainsParam(const ExprAst& ast) {
   if (ast.kind == ExprKind::Param) return true;
@@ -4075,6 +4076,8 @@ void CollectUnboundTableConstraints(PlannerState& st, const TableRefAst& ref) {
       const auto fn = detail::FoldAscii(ref.name);
       if (fn.starts_with("read_") && KnownFileFormat(fn.substr(5))) {
         for (const auto& arg : ref.func_args) RecordParquetParamExpr(st, arg);
+      } else {
+        for (const auto& arg : ref.func_args) CollectUnboundExprConstraints(st, arg, Type::Int64);
       }
       break;
     }

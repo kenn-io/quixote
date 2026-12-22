@@ -256,6 +256,8 @@ bool IsAggregateName(std::string_view fn);
 WindowFrame BindWindowFrame(PlannerState& st, const WindowAst& spec, const std::vector<ColumnRef>& cols,
                             std::optional<Type> order_type);
 bool ContainsSubquery(const ExprAst& ast);
+// Whether an expression has a value of its own, without columns, subqueries or aggregates.
+bool IsStandaloneExpr(const ExprAst& ast);
 // With `cols`, two spellings of one of those columns are equal, as `k` and `t.k` can be.
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols = nullptr);
 std::string ExprDefaultName(const ExprAst& ast, const std::vector<ColumnRef>& cols);
@@ -337,6 +339,9 @@ std::optional<LookupInput> MatchLookupInput(const Relation& inner, const Relatio
 
 // Query planner (implemented in planner.cc):
 Relation PlanQuery(PlannerState& st, const QueryAst& ast, const Relation* aggregate_parent = nullptr);
+
+// range and generate_series, or nullopt for another table function (series.cc).
+std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref);
 
 // Helper to coerce BoundVal to target type (handling untyped NULL and string/date literals).
 BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast = false);
