@@ -969,8 +969,10 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   Design: [docs/design/sql-and-adbc.md](design/sql-and-adbc.md).
 - `Session::FromSource(schema, open)` registers a table that a C++ host opens
   again for each execution and that receives the needed columns. An execution
-  opens it at most once. Not included: filter hints to the source, row counts for
-  the planner, parallel or asynchronous sources, and Python. Its rows are
+  opens it at most once. The source also receives inclusive ranges for integer and
+  date columns that the filter compares with constants, and may skip rows outside
+  them. Not included: other filter hints, row counts for the planner, parallel or
+  asynchronous sources, and Python. Its rows are
   borrowed like other Arrow input, so a sort or join build can hold more than the
   query's memory limit.
 - A batch that failed its checks on entry to a query stayed visible to the other
@@ -1554,6 +1556,24 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   of two fixed-size moves for entries of up to 16 bytes, tried in place of
   `memcpy`, was slower than both in three rounds on another host that was
   not quiet at the time, and is not used.
+- **`OCTET_LENGTH` reads Parquet lengths without copying the text.**
+  ClickBench Q27 averages `OCTET_LENGTH(URL)` by site. The scan copied every
+  URL out of its page, and the expression then read back where each copy began
+  and ended. A PLAIN or delta-length page already stores each length and a
+  dictionary needs one length per entry, so the scan now returns an integer
+  column. The Vortex scan already did this, and both share the planner rewrite.
+  It applies when nothing else in the query reads the string. Filters on the
+  column still see the text.
+
+  Q27 took 6,861–6,883 ms on one thread against 7,871–8,042 ms, and 297–304 ms
+  on 32 threads against 349–361 ms (`191ebb1`, three alternating rounds on a
+  quiet dual 64-core EPYC 7763 host, `-O2`, ranges of round medians). An average
+  over `Title` with no filter or group used 25% fewer instructions. All 43
+  ClickBench and 22 TPC-H SF 10 answers verified in each round.
+
+  Q28 does not gain, because its `REGEXP_REPLACE` and `MIN` read the same
+  string. DELTA_BYTE_ARRAY pages still rebuild their text. Apple Silicon timings
+  are unmeasured.
 - **A decimal literal is rescaled once, when a comparison is bound:**
   `l_quantity <= 11` compares a `DECIMAL(15,2)` column with a `DECIMAL(2,0)`
   literal. The range path for a filter's leading conditions rescales such a

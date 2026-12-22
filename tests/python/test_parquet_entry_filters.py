@@ -79,6 +79,8 @@ def test_filters_match_a_table(tmp_path, layout, version, workers):
         for where in FILTERS:
             for select in ("SELECT i FROM {t} WHERE {w} ORDER BY i", "SELECT i, s, u FROM {t} WHERE {w} ORDER BY i",
                            "SELECT count(*), min(s), sum(octet_length(s)) FROM {t} WHERE {w}",
+                           # The scan returns lengths and no text.
+                           "SELECT i, octet_length(s) AS n, octet_length(u) AS m FROM {t} WHERE {w} ORDER BY i",
                            "SELECT s, count(*) AS c FROM {t} WHERE {w} GROUP BY s ORDER BY s NULLS FIRST",
                            "SELECT s, i FROM {t} WHERE {w} ORDER BY i DESC LIMIT 6"):
                 sql = select.format(t="{t}", w=where)
