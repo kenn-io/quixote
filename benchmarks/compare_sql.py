@@ -11,8 +11,8 @@ A comment line names each statement, and braces mark its tables:
   SELECT max(m) FROM (SELECT median(o_totalprice) AS m FROM {orders} GROUP BY o_custkey) t;
 
 A folder of files holds each table as <table>.parquet or as Parquet files below
-<table>/, directly or in its tables/ folder. Let a statement return few rows, so
-that it times the engine and not the client.
+<table>/, directly or in its tables/ folder. Let a statement return few rows and
+no lists or structs, so that it times the engine and not the client.
 
 Every engine, folder and round gets a process of its own, and the engines swap
 places from round to round. In it, one connection or Runtime runs all statements.
@@ -49,7 +49,7 @@ if str(REPO_ROOT) not in sys.path:
 from benchmarks.engines import CONFIGURATIONS
 from benchmarks.tpch import harness
 from benchmarks.tpch.compare import compare_tables
-from benchmarks.tpch.cpus import monitored_cpus, physical_cores, shared_machine, wait_until_quiet
+from benchmarks.tpch.cpus import busy_cpu_seconds, monitored_cpus, physical_cores, shared_machine, wait_until_quiet
 from benchmarks.tpch.spec import QuerySpec
 
 DUCKDB = CONFIGURATIONS["duckdb-metadata-cache"]
@@ -104,10 +104,19 @@ def duckdb(tables: dict[str, str], threads: int, scratch: Path) -> Iterator[Call
         yield lambda sql: con.execute(sql).to_arrow_table()
 
 
-def binary_id(engine: str) -> str:
-    """Identifies the binary that ran, because an installed package can hide the one that was meant."""
-    module = importlib.import_module({"Quixote": "quixote._native", "DuckDB": "_duckdb"}[engine])
-    return hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest()[:12]
+def loaded_engine(engine: str) -> dict[str, str]:
+    """Version and hash of the binary that runs here. An installed package can hide the build that was meant."""
+    package, native = {"Quixote": ("quixote", "quixote._native"), "DuckDB": ("duckdb", "_duckdb")}[engine]
+    binary = Path(importlib.import_module(native).__file__).read_bytes()
+    return {"version": importlib.import_module(package).__version__, "binary": hashlib.sha256(binary).hexdigest()[:12]}
+
+
+def require_plain(name: str, answer: pa.Table) -> None:
+    """Raise if an answer holds nested values, which the comparison of answers cannot take."""
+    for field in answer.schema:
+        if pa.types.is_nested(field.type):
+            raise ValueError(f"{name}: column {field.name} is a {field.type}. Return numbers or text instead, "
+                             "such as the length of a list or one field of a struct")
 
 
 def bytes_from_disk() -> int:
@@ -123,12 +132,14 @@ def run_engine(job: dict, out: Path) -> None:
     report: dict[str, dict] = {}
     with {"Quixote": quixote, "DuckDB": duckdb}[job["engine"]](job["tables"], job["threads"], out) as execute:
         for i, (name, sql) in enumerate(job["statements"].items()):
-            pq.write_table(execute(sql), out / f"{i}.parquet")
+            answer = execute(sql)
+            require_plain(name, answer)
+            pq.write_table(answer, out / f"{i}.parquet")
             before = bytes_from_disk()
             report[name] = {"runs_ms": harness.time_runs(lambda: execute(sql), job["runs"]),
                             "read_from_disk": bytes_from_disk() - before}
-        binary = binary_id(job["engine"])
-    (out / "report.json").write_text(json.dumps({"binary": binary, "statements": report}))
+        loaded = loaded_engine(job["engine"])
+    (out / "report.json").write_text(json.dumps({**loaded, "statements": report}))
 
 
 def check_answer(name: str, actual: pa.Table, expected: pa.Table) -> None:
@@ -168,14 +179,15 @@ def markdown(record: dict) -> str:
             lines.append(f"| {name} | {files} | {cell(times['Quixote'])} | {cell(times['DuckDB'])} "
                          f"| {ratio(times['Quixote'], times['DuckDB'])} |")
     count = len({r["round"] for r in record["rounds"]})
-    binaries = {r["engine"]: r["binary"] for r in record["rounds"]}
+    ran = {r["engine"]: f"{r['engine']} {r['version']}, binary {r['binary']}" for r in record["rounds"]}
+    stated = f", stated to be {record['quixote_revision']}" if record["quixote_revision"] else ""
     lines += [
         "",
         f"Median over {count} rounds, with the lowest and highest round. A round is the median of {record['runs']} runs "
         "after one warm-up run. \"Equal\" means that the ranges overlap.",
         "",
-        f"- Quixote {record['versions']['Quixote']} (binary {binaries['Quixote']}), with open scans that keep footers, and no declared keys",
-        f"- DuckDB {record['versions']['DuckDB']}, with {DUCKDB.settings}",
+        f"- {ran['Quixote']}{stated}, with open scans that keep footers, and no declared keys",
+        f"- {ran['DuckDB']}, with {DUCKDB.settings}",
         f"- {record['threads']} threads on {len(record['cpus']) or 'unpinned'} cores of {record['host']['cpu_model']}",
         *(f"- {label}: {text}" for label, text in record["files"].items()),
     ]
@@ -197,16 +209,6 @@ def describe_files(folder: Path) -> str:
     return scale + written
 
 
-def versions(quixote_revision: str | None) -> dict[str, str]:
-    from importlib.metadata import version
-
-    if quixote_revision is None:
-        git = subprocess.run(["git", "-C", str(REPO_ROOT), "describe", "--always", "--dirty", "--exclude", "*"],
-                             capture_output=True, text=True)
-        quixote_revision = git.stdout.strip() or "of unknown revision"
-    return {"Quixote": quixote_revision, "DuckDB": version("duckdb")}
-
-
 def named_folder(text: str) -> tuple[str, Path]:
     label, _, folder = text.partition("=")
     if not folder or not Path(folder).is_dir():
@@ -224,13 +226,17 @@ def main() -> None:
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--numa-node", type=int, default=0, help="Pin to the first cores of this node (Linux)")
-    parser.add_argument("--quixote-revision", help="Default: the commit of this checkout")
+    parser.add_argument("--quixote-revision", help="What Quixote was built from. Reported as your statement, because "
+                        "the binary does not say")
     parser.add_argument("--max-background-cpus", type=float, help="Wait until other processes use at most this many")
     parser.add_argument("--lock", type=Path, help="Hold this file's lock during each round")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.rounds < 3 or args.runs < 1:
         parser.error("a comparison needs at least 3 rounds and 1 run")
+    if args.max_background_cpus is not None and busy_cpu_seconds([]) is None:
+        parser.error("--max-background-cpus needs /proc/stat to measure other processes, "
+                     "and this system has none; run without the limit")
 
     statements = read_statements(args.statements.read_text())
     tables = sorted({table for sql in statements.values() for table in re.findall(r"\{(\w+)\}", sql)})
@@ -242,7 +248,7 @@ def main() -> None:
     record = {
         "statements": statements, "files": {label: describe_files(folder) for label, folder in args.files},
         "threads": args.threads, "runs": args.runs, "cpus": cpus, "host": harness.host_info(),
-        "versions": versions(args.quixote_revision), "duckdb_settings": DUCKDB.settings, "rounds": [],
+        "quixote_revision": args.quixote_revision, "duckdb_settings": DUCKDB.settings, "rounds": [],
     }
     answers: dict[str, pa.Table] = {}
     temporary = Path(os.environ.get("TMPDIR") or REPO_ROOT / "build" / "tmp")
@@ -273,6 +279,8 @@ def main() -> None:
             for label, folder in args.files:
                 for engine in ENGINES if number % 2 else reversed(ENGINES):
                     record["rounds"].append({"round": number, "files": label, "engine": engine, **run(engine, folder)})
+                    if len({r["binary"] for r in record["rounds"] if r["engine"] == engine}) > 1:
+                        raise RuntimeError(f"the binary of {engine} changed during the comparison")
                     args.out.write_text(json.dumps(record, indent=1))
     print(markdown(record))
 

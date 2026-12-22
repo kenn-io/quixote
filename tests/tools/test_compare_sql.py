@@ -41,6 +41,23 @@ def test_answers_must_agree():
             compare_sql.check_answer("q", other, answer)
 
 
+def test_answers_with_nested_values_are_refused():
+    compare_sql.require_plain("q", pa.table({"g": [1], "s": ["a"]}))
+    for nested in ([[1, 2]], [{"a": 1}]):
+        with pytest.raises(ValueError, match="q: column n is a "):
+            compare_sql.require_plain("q", pa.table({"g": [1], "n": nested}))
+
+
+def test_a_limit_that_cannot_be_measured_is_refused(tmp_path, monkeypatch, capsys):
+    (tmp_path / "statements.sql").write_text("-- one\nSELECT 1\n")
+    monkeypatch.setattr(compare_sql, "busy_cpu_seconds", lambda cpus: None)  # As on macOS.
+    monkeypatch.setattr(sys, "argv", ["compare_sql.py", str(tmp_path / "statements.sql"), "--files", f"v1={tmp_path}",
+                                      "--threads", "1", "--max-background-cpus", "1", "--out", str(tmp_path / "out.json")])
+    with pytest.raises(SystemExit):
+        compare_sql.main()
+    assert "--max-background-cpus needs /proc/stat" in capsys.readouterr().err
+
+
 @pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="needs a build with Parquet")
 def test_engines_take_turns_on_every_folder(tmp_path):
     for folder, version in (("old", "1.0"), ("new", "2.6")):
@@ -66,3 +83,8 @@ def test_engines_take_turns_on_every_folder(tmp_path):
     rows = [line.split(" | ")[:2] for line in done.stdout.splitlines() if line.startswith("| ")][2:]
     assert rows == [["| median by region", "old"], ["| median by region", "new"], ["| rows", "old"], ["| rows", "new"]]
     assert "parquet_metadata_cache = true" in done.stdout
+    # The version and hash are those of the loaded binary. A revision is only what the caller says.
+    loaded = next(r for r in record["rounds"] if r["engine"] == "Quixote")
+    ran = f"- Quixote {loaded['version']}, binary {loaded['binary']}"
+    assert f"{ran}, stated to be test, with" in done.stdout
+    assert f"{ran}, with" in compare_sql.markdown({**record, "quixote_revision": None})
