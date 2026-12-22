@@ -2422,7 +2422,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   // strings, and no string that is stored has been long. A batch of a column
   // with 32-bit offsets holds at most 2 GiB, and so does a page of a file. A
   // scan holds up to four such copies: a page and its decoded form or its
-  // dictionary, the column, and its selected rows.
+  // dictionary, the column, and its selected rows. The decoder also keeps up to
+  // four numbers for each value of a page, which cannot span row groups.
   void BindLargeTable(const ScanProjection& projection) {
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     if (groups_.size() != 1 || !GroupLimit() || GroupLimit()->keep_ties ||
@@ -2453,9 +2454,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (type.is_nested() || type.offset_width() != 4) return;
       ++columns;
     }
+    const auto page_rows = input_->scan ? input_->scan->LargestGroupRows() : std::optional<uint64_t>(0);
+    if (!page_rows) return;
     const auto limit = budget_->state()->limit;
     WorkingBound reserve(limit);
     reserve.Add(columns, LargestTextBatch().load(std::memory_order_relaxed));
+    reserve.Add(*page_rows, 4 * sizeof(uint32_t) * columns);
     reserve.Add(spill_->input_bytes);
     if (reserve.bytes() >= limit) return;
     large_table_reserve_ = std::max(reserve.bytes(), limit / 4);

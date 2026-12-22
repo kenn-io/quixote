@@ -799,8 +799,11 @@ only if the rest of the query has a bound:
 The reserve is 8 GiB for each string column that the query reads, and a sixteenth
 of the limit. A batch of a string column has 32-bit offsets and so holds at most
 2 GiB, a Parquet page is no larger, and a scan holds up to four such copies at
-once. Columns with 64-bit offsets have no such bound and keep the old rule. The
-reserve is at least a quarter of the limit, or what the rest of the query holds.
+once. The decoder also keeps up to 16 bytes for each value of a page, so the
+reserve adds that for every row of the largest row group. Columns with 64-bit
+offsets have no such bound and keep the old rule, and so do Vortex files, which
+do not report their largest read. The reserve is at least a quarter of the limit,
+or what the rest of the query holds.
 
 All other groupings keep the quarter. So a result that is not cut to a top-K
 still goes to disk early on one thread, and so does Q33 with a limit of 14 GiB.

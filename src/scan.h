@@ -148,6 +148,8 @@ class ScanPlan {
   virtual bool IsPositionFetch() const { return false; }
   // Total row count from metadata when known without reading data.
   virtual std::optional<uint64_t> EstimatedRows() const { return {}; }
+  // The most rows that one page or one read can hold, if known.
+  virtual std::optional<uint64_t> LargestGroupRows() const { return {}; }
   // Metadata-only filter selectivity and surviving-group column bounds without data I/O.
   // Predicate column indices must be in scan schema coordinates.
   virtual std::optional<ScanFilterEstimate> EstimateScan(

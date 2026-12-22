@@ -620,6 +620,11 @@ class Plan final : public ScanPlan {
     }
     return result;
   }
+  std::optional<uint64_t> LargestGroupRows() const override {
+    uint64_t rows = 0;
+    for (const auto& group : metadata.groups) rows = std::max<uint64_t>(rows, group.rows);
+    return rows;
+  }
   bool CanFetchPositions() const override { return !positions && !coverage && !reuse; }
   void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection) const override {
     detail::ProjectByteLengths(plan, projection);
