@@ -1470,7 +1470,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       return InvokeResult::Finished;
     }
     std::optional<ProfileScope> work_phase;
-    if (!plan_->predicates.empty() || !runtime_filters_.empty() || output_->cutoff) {
+    if (!plan_->predicates.empty() || !runtime_filters_.empty() || (output_->cutoff && !output_->cutoff->is_text())) {
       scan_work.runtime_filters = runtime_filters_;
       scan_work.fused_reduction = false;
       scan_work.filter_plan = plan_.get();
@@ -3781,9 +3781,12 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
     auto bound = std::make_shared<BoundPlan>(*plan);
     SplitScanConjunctions(*bound);
     auto* cutoff = output->cutoff.get();
-    lazy->projection = PruneInput(*bound, cutoff ? std::optional(cutoff->column) : std::nullopt);
+    // The scan reads an integer key for the rows it can drop. A text key only
+    // decides which row groups it reads, and in which order.
+    const bool selects_rows = cutoff && !cutoff->is_text();
+    lazy->projection = PruneInput(*bound, selects_rows ? std::optional(cutoff->column) : std::nullopt);
     lazy->projection.cutoff = cutoff;
-    lazy->projection.filtering |= cutoff != nullptr;
+    lazy->projection.filtering |= selects_rows;
     input->scan->ProjectByteLengths(*bound, lazy->projection);
     lazy->projection.predicates = bound->predicates;
     lazy->projection.preserve_storage = output->internal_sink;

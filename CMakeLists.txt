@@ -607,6 +607,12 @@ if(BUILD_TESTING)
   add_test(NAME masked_projection_portable COMMAND masked_projection_portable_test)
   set_tests_properties(masked_projection_portable PROPERTIES LABELS kernels TIMEOUT 20)
 
+  add_executable(topk_cutoff_test tests/native/topk_cutoff_test.cc)
+  target_include_directories(topk_cutoff_test PRIVATE src tests/support)
+  target_link_libraries(topk_cutoff_test PRIVATE Quixote::core)
+  add_test(NAME topk_cutoff COMMAND topk_cutoff_test)
+  set_tests_properties(topk_cutoff PROPERTIES LABELS kernels TIMEOUT 20)
+
   add_executable(utf8_check_test tests/native/utf8_check_test.cc)
   target_include_directories(utf8_check_test PRIVATE src tests/support)
   target_link_libraries(utf8_check_test PRIVATE Quixote::core)

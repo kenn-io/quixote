@@ -64,7 +64,9 @@ Int128 Value(Type type, const Column& column, uint64_t row) {
 void PublishCutoff(TopKCutoff& cutoff, const BoundPlan& plan, std::span<const Column> columns, uint64_t row,
                    uint64_t ordinal) {
   const auto c = plan.order.front().column;
-  if (Valid(columns[c], row)) cutoff.Tighten(Value(plan.schema.fields[c].type, columns[c], row), ordinal);
+  if (!Valid(columns[c], row)) return;
+  if (cutoff.is_text()) cutoff.TightenText(*StringAt(columns[c], row), ordinal);
+  else cutoff.Tighten(Value(plan.schema.fields[c].type, columns[c], row), ordinal);
 }
 
 // Encode a low-cardinality compound ordering in one word. Batches retain the

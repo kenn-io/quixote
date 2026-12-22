@@ -54,11 +54,18 @@ def _mixed_table():
         # Unique values fall back to PLAIN, repeated ones stay in a dictionary.
         "url": pa.array([f"http://{'google' if m % 9 == 0 else 'example'}.test/{m}" for m in mix]),
         "phrase": pa.array(["" if m % 3 else f"phrase {m % 40}" for m in mix]),
+        # Most strings begin alike, for longer than a shared bound holds, and some
+        # are the start of others. Bytes from 80 on sort after ASCII.
+        "long": nullable(["p" * (m % 5 * 16) + ["", "é", "z", "\0"][m % 4] + str(m % 700) for m in mix], 89, pa.string()),
+        "large": nullable([f"é{m % 50}" if m % 2 else "" for m in mix], 7, pa.large_string()),
+        "raw": nullable([bytes([m % 256, 255, m % 7]) * (m % 30) for m in mix], 97, pa.binary()),
+        # Each row group has its own range, one of them only nulls.
+        "sorted": pa.array([None if i // GROUP == 5 else f"{'k' * 60}{i // 3:06d}" for i in range(ROWS)]),
     })
 
 
 KEYS = ["ties", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "day", "ts", "dec9", "dec18", "dec30",
-        "f64", "word"]
+        "f64", "word", "url", "phrase", "long", "large", "raw", "sorted"]
 ORDERS = ["ASC NULLS LAST", "ASC NULLS FIRST", "DESC NULLS LAST", "DESC NULLS FIRST"]
 
 
@@ -202,6 +209,36 @@ def test_unfiltered_order_also_skips_row_groups(tmp_path):
         result = s.sql("SELECT k FROM t ORDER BY k DESC LIMIT 2").collect(profile=True)
         assert pa.table(result)["k"].to_pylist() == [15255, 15254]
         assert _scan(result.profile)["row_groups_pruned"] >= 12
+
+
+@pytest.mark.parametrize("order, first, pruned", [
+    ("t", 0, 12), ("t DESC", 4095, 12), ("t DESC, id", 4095, 12),
+    # Equal strings: the first rows of the file win, so later groups cannot.
+    ("same", 0, 12), ("same DESC", 0, 12),
+    # Rows that tie on the first key may win by the second.
+    ("same, id DESC", 4095, 0),
+    # Group 3 is all null.
+    ("holes NULLS LAST", 0, 12), ("holes DESC NULLS LAST", 4095, 12), ("holes NULLS FIRST", 768, 0),
+])
+def test_text_keys_skip_row_groups(tmp_path, order, first, pruned):
+    path = tmp_path / "text.parquet"
+    # All strings begin with the same 70 bytes, more than the shared bound holds,
+    # in `long`. The others differ early.
+    keys = [f"key {i:05d}" for i in range(16 * GROUP)]
+    pq.write_table(pa.table({
+        "id": pa.array(range(16 * GROUP), pa.int64()), "t": keys, "same": ["x"] * len(keys),
+        "holes": [None if i // GROUP == 3 else k for i, k in enumerate(keys)],
+        "long": ["p" * 70 + k for k in keys],
+    }), path, row_group_size=GROUP)
+    with make_runtime(cpu_threads=1, io_threads=1) as rt, qe.Session(rt) as s:
+        s.register("t", str(path))
+        result = s.sql(f"SELECT id FROM t ORDER BY {order} LIMIT 3").collect(profile=True)
+        assert pa.table(result)["id"][0].as_py() == first
+        scan = _scan(result.profile)
+        assert scan["row_groups_total"] == 16 and scan["row_groups_pruned"] >= pruned
+        for direction, ids in (("", [0, 1, 2]), ("DESC", [4095, 4094, 4093])):
+            result = s.sql(f"SELECT id FROM t ORDER BY long {direction} LIMIT 3").collect()
+            assert pa.table(result)["id"].to_pylist() == ids
 
 
 def test_filter_pages_without_a_candidate_are_not_decoded(tmp_path):
