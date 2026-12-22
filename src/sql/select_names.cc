@@ -233,9 +233,15 @@ static bool NamedAround(const PlannerState& st, const ExprAst& name) {
     if (ScopeHas(*scope.columns, name)) return true;
     if (!scope.select) return false;
     const auto& from = scope.select->from;
-    return ScopeHas(from, name) || std::ranges::any_of(scope.select->sel.items, [&](const auto& it) {
-      return detail::FoldAscii(it.alias) == detail::FoldAscii(name.text) && !ContainsWindow(it.expr) &&
-             (!from.empty() || !ContainsAggregate(it.expr));
+    if (ScopeHas(from, name)) return true;
+    const auto named = [&](const SelectItemAst& it) {
+      return detail::FoldAscii(it.alias) == detail::FoldAscii(name.text);
+    };
+    auto items = scope.select->sel.items;
+    if (std::ranges::none_of(items, named)) return false;
+    ResolveItemAliases(items, from.empty() ? *scope.columns : from);  // the item can name another alias
+    return std::ranges::any_of(items, [&](const auto& it) {
+      return named(it) && !ContainsWindow(it.expr) && (!from.empty() || !ContainsAggregate(it.expr));
     });
   });
 }

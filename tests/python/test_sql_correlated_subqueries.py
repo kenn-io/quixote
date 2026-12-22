@@ -411,6 +411,7 @@ def test_alias_that_hides_an_outer_column_is_refused(session, db, subquery, mess
 @pytest.mark.parametrize("sql", [
     "SELECT v + 1 AS z, (SELECT count(*) FROM {having}) AS n FROM t",
     "SELECT id, v + 1 AS z FROM t WHERE EXISTS (SELECT 1 FROM {having})",
+    "SELECT id, row_number() OVER () AS v, v AS z FROM t WHERE EXISTS (SELECT 1 FROM {having})",
     "SELECT id, v + 1 AS z FROM t WHERE id IN (SELECT k FROM u WHERE u.k = t.k AND EXISTS (SELECT 1 FROM {having}))",
     "SELECT id FROM t WHERE EXISTS (SELECT u.w AS z FROM u WHERE u.k = t.k AND EXISTS (SELECT 1 FROM {having}))",
     "SELECT id, v + 1 AS z FROM t QUALIFY row_number() OVER () > (SELECT count(*) FROM {having})",
@@ -425,11 +426,13 @@ def test_alias_that_hides_a_name_of_the_outer_select_is_refused(session, db, sql
         session.sql(sql)
 
 
-# Both numbers are called rn in many queries. DuckDB does not read the outer one in the first two
-# statements. In the last it does: it takes a.rn for b, because it allows LATERAL to be left out.
+# Both numbers are called rn in many queries. DuckDB reads the outer one only in the last statement:
+# it takes a.rn for q, because it allows LATERAL to be left out.
 @pytest.mark.parametrize("sql, expected", [
     ("SELECT id, row_number() OVER (ORDER BY id) AS rn FROM t WHERE k IN (SELECT k FROM {last})", [3, 4]),
+    ("SELECT id, row_number() OVER (ORDER BY id) AS r, r + 1 AS p, p AS rn FROM t WHERE k IN (SELECT k FROM {last})", [3, 4]),
     ("SELECT id, max(v) AS rn FROM t WHERE k IN (SELECT k FROM {last}) GROUP BY id", [3, 4]),
+    ("SELECT id, max(v) AS m, m + 1 AS rn FROM t WHERE k IN (SELECT k FROM {last}) GROUP BY id", [3, 4]),
     ("SELECT id, l.rn AS rn FROM t, LATERAL (SELECT q.k, q.rn FROM {last} WHERE q.k = t.k) l", [3, 4]),
     ("SELECT a.id FROM (SELECT id, k, row_number() OVER (ORDER BY id) AS rn FROM t QUALIFY rn < 5) a"
      " JOIN {last} ON a.k = q.k", [3, 4]),
