@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "temporal.h"
 #include "cast_text.h"
+#include "collected.h"
 #include "kernels_ext.h"
 #include "regex_engine.h"
 #include "string_ops.h"
@@ -495,7 +496,8 @@ Float FloatMath(Op op, Float x, int64_t digits, double factor) {
 }
 
 Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& right,
-                      const Vector& other, uint64_t count, Selection selection, KernelScratch::Slot& out) {
+                      const Vector& other, uint64_t count, Selection selection, KernelScratch::Slot& out,
+                      const QueryState* query) {
   // A non-null input column wins every row and outlives this expression.
   // Computed vectors may point into slots reused by the next sibling.
   if (expr.op == Op::Coalesce && expr.left->op == Op::Column && !left.validity) return left;
@@ -581,6 +583,10 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
   if (expr.nullable) {
     out.validity.assign((count + 7) / 8, 0);
     result.validity = out.validity.data();
+  }
+  if (ReadsCollected(expr.op)) {
+    EvaluateCollected(expr, left, count, selection, out, query);
+    return result;
   }
   if (decimal || CanFailOnARow(expr.op) || left.errors || right.errors || other.errors)
     out.errors.assign((count + 7) / 8, 0);

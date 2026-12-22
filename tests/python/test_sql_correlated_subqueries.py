@@ -206,6 +206,14 @@ def test_correlated_subquery_matches_duckdb(session, db, sql):
     "SELECT t.id, l.w FROM t, LATERAL (SELECT u.k, u.w FROM u WHERE u.k <= t.k) l SEMI JOIN x ON x.k = l.k AND x.m < l.w",
     "SELECT t.id, l.w, z.c FROM t, LATERAL (SELECT u.k, u.w FROM u WHERE u.k <= t.k) l "
     "LEFT JOIN LATERAL (SELECT count(*) AS c FROM x WHERE x.m < l.w) z ON true WHERE t.v > 10",
+    # NATURAL, and outer joins without an equality, beside LATERAL and in a correlated subquery.
+    "SELECT t.id, l.w, x.m FROM t, LATERAL (SELECT u.k, u.w FROM u WHERE u.k <= t.k) l NATURAL JOIN x",
+    "SELECT t.id, l.w, x.m FROM t, LATERAL (SELECT u.k, u.w FROM u WHERE u.k <= t.k) l LEFT JOIN x ON x.m > l.w",
+    "SELECT id, l.w FROM t LEFT JOIN LATERAL (SELECT w FROM u WHERE w > 100) l ON true",
+    "SELECT id, l.w FROM t LEFT JOIN LATERAL (SELECT w FROM u WHERE w > 100) l ON l.w > t.v * 10",
+    "SELECT id, (SELECT count(x.m) FROM u LEFT JOIN x ON u.w > x.m WHERE u.k <= t.k) AS a FROM t",
+    "SELECT id, (SELECT sum(x.m + t.v) FROM u FULL JOIN x ON u.w < x.m) AS a FROM t",
+    "SELECT id, (SELECT sum(w * m) FROM u NATURAL JOIN x WHERE k <= t.k) AS a FROM t",
     # Conditions on either side of the subquery, and names that both sides or an alias have.
     "SELECT t.id FROM t, LATERAL (SELECT u.w AS a, u.k AS a FROM u WHERE u.k = t.k) l WHERE a_1 = 1",
     "SELECT t.id AS a_1 FROM t, LATERAL (SELECT u.w AS a, u.k AS a FROM u WHERE u.k = t.k) l WHERE a_1 = 1",
@@ -343,6 +351,7 @@ def test_invalid_correlated_query(session, db, sql, message):
     ("SELECT (SELECT count(*) FILTER (WHERE CAST('2020-01-01' AS DATE) + CAST(t.k AS INTEGER) < current_date) FROM u WHERE u.k = 1) "
      "FROM t", "belongs to the outer query"),
     ("SELECT id, l.n FROM t JOIN LATERAL (SELECT k, w AS n FROM u WHERE u.w > t.v) l USING (k)", "LATERAL join with USING"),
+    ("SELECT id, l.n FROM t NATURAL JOIN LATERAL (SELECT k, w AS n FROM u WHERE u.w > t.v) l", "USING or NATURAL"),
     ("SELECT id, x.m FROM t, LATERAL (SELECT u.k FROM u WHERE u.k < t.k) l FULL JOIN x ON x.k = l.k", "RIGHT or FULL JOIN"),
     ("SELECT x.m FROM t, LATERAL (SELECT u.k FROM u WHERE u.k < t.k) l RIGHT SEMI JOIN x ON x.k = l.k", "RIGHT or FULL JOIN"),
     ("SELECT a.id FROM t a CROSS JOIN (x b JOIN LATERAL (SELECT 1 FROM u WHERE u.k = a.k AND u.w > b.m) l ON true)",
@@ -366,6 +375,22 @@ def test_form_that_cannot_read_the_outer_query(session, sql, message):
 ])
 def test_subquery_that_joins_by_equality_or_reads_nothing(session, db, sql):
     compare(session, db, sql)
+
+
+# Planning a level more than once would double the work with each one: 2^24 steps here. In the second
+# form, z is an alias for the tables on the left, and a column of the LATERAL table once that has joined.
+@pytest.mark.parametrize("subquery, inner, outer, ids", [
+    ("{sql}", "x{i}.k = x{o}.k AND l.z > 1", "l.z > 1", [2, 3]),
+    ("{sql}", "z > 2", "z > 2", [1, 2, 3]),
+    ("WITH c AS ({sql}) SELECT z FROM c", "l.z > 2", "l.z > 2", [1, 2, 3]),
+    ("WITH c AS ({sql}) SELECT z FROM c WHERE z = x{i}.k", "l.z > 2", "l.z > 2", [3]),
+])
+def test_lateral_inside_lateral_plans_each_level_once(session, subquery, inner, outer, ids):
+    sql = "SELECT k AS z FROM x"
+    for i in range(24, 0, -1):
+        sql = f"SELECT x{i}.k AS z FROM x x{i}, LATERAL ({subquery.format(sql=sql, i=i)}) l WHERE {inner.format(i=i, o=i - 1)}"
+    rows = session.sql(f"SELECT x0.k AS id, x0.k AS z FROM x x0, LATERAL ({subquery.format(sql=sql, i=0)}) l WHERE {outer}").collect()
+    assert sorted(set(pa.table(rows)["id"].to_pylist())) == ids
 
 
 def test_name_that_only_the_statement_around_a_view_has_is_unknown_in_the_view(session):

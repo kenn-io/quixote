@@ -450,8 +450,15 @@ struct KeyedTable {
 std::optional<KeyedTable> PlanKeyedTable(PlannerState& st, const TableRefAst& ref, Relation& left, OuterScope& scope) {
   const auto& sub = *ref.subquery;
   if (!std::holds_alternative<SelectAst>(sub.body)) return std::nullopt;
+  auto& from = st.laterals[ref.subquery].from;
+  const auto find_reads = [&] { return FindOuterReads(sub, *from, left.columns, false); };
+  if (from && find_reads().columns.empty()) return std::nullopt;  // before its WITH is planned for nothing
   const CteScope ctes = scope.PlanCtes(sub);
-  const auto reads = FindOuterReads(sub, scope.PlanFrom(sub).columns, left.columns, false);
+  if (!from) {
+    auto planned = scope.PlanFrom(sub);
+    from = std::move(planned.columns);
+  }
+  const auto reads = find_reads();
   if (reads.columns.empty()) return std::nullopt;
   const Domain domain = MakeDomain(st, left, reads.columns);
   Rows rows = PlanRows(st, sub, reads, domain);
@@ -530,7 +537,9 @@ Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereC
   if (type != JoinType::Inner && type != JoinType::Cross && type != JoinType::Left) {
     Fail(join.pos, "a LATERAL join must be INNER or LEFT");
   }
-  if (!join.using_cols.empty()) Fail(join.pos, "a LATERAL join with USING is not supported", ErrorCode::NotImplemented);
+  if (!join.using_cols.empty() || join.natural) {
+    Fail(join.pos, "a LATERAL join with USING or NATURAL is not supported", ErrorCode::NotImplemented);
+  }
   // The joins behind the subquery see its rows for one row of `left` at a time. One that keeps the
   // rows of its other side would keep them once for each row of `left`.
   for (const auto* ref = join.right.get(); ref->kind == TableRefKind::Join; ref = ref->left.get()) {
@@ -542,7 +551,9 @@ Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereC
   const auto& lateral = FirstTable(*join.right);
   // A condition on `left` alone removes rows before the subquery is planned for them. Whether it
   // is one is certain only once the names of both sides are known. If it was not, plan again.
-  for (const bool push : {true, false}) {
+  bool& may_push = st.laterals[lateral.subquery].push_conditions;
+  for (;;) {
+    const bool push = may_push;
     std::vector<ExprAst> below;
     Relation left = !push ? PlanFromClause(st, join.left.get())
                           : PlanFromWhere(st, *join.left, [&](const std::vector<ColumnRef>& cols) {
@@ -576,11 +587,12 @@ Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereC
       if (same) below.erase(pushed);
       else above.push_back(std::move(p));
     }
-    if (!below.empty()) continue;
-    ApplyConjuncts(st, out, std::move(above));
-    return out;
+    if (below.empty()) {
+      ApplyConjuncts(st, out, std::move(above));
+      return out;
+    }
+    may_push = false;
   }
-  Fail(join.pos, "internal error: a condition was applied below LATERAL", ErrorCode::Internal);
 }
 
 OuterScope::OuterScope(PlannerState& st, const std::vector<ColumnRef>& columns, const QueryAst& sub)
