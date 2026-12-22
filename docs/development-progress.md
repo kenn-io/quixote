@@ -2,7 +2,7 @@
 type: Reference
 title: "Development status"
 description: "Record development status and qualification progress for the query engine."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T11:40:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T16:02:00Z" }
 ---
 
 # Development status
@@ -1449,6 +1449,45 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   A separate quiet pair with five timed runs after warmup went the other
   way (154 ms against 198 ms). Q13 latency remains uncertain. Apple
   Silicon and larger scale factors are unmeasured.
+- **Any filter on one text column runs once per dictionary entry:** the scan
+  tested equality, `IN` and `LIKE` on the entries of a Parquet dictionary. Any
+  other condition, such as `substr(s, 7, 3) = '000'`, first copied the text of
+  every row. A condition that reads one text column alone now runs on the
+  entries, when a selected row first uses them. So a value that no row needs
+  cannot raise an error, and a condition after a selective one stays cheap. Null
+  is not in a dictionary, so it is tested apart.
+
+  Best runs of one or two rounds against `8550e509` on a quiet dual 64-core EPYC
+  7763 host, `-O2`, SF 10 and ClickBench:
+
+  | Filter | 1 thread, ms | 32 threads, ms |
+  | --- | --- | --- |
+  | `lower(l_shipmode) = 'air'` | 2,577 to 174 | 88.5–90.9 to 13.1–13.4 |
+  | `substr(o_orderpriority, 1, 1) = '1'` | 740 to 233 | 27.6 to 9.8–10.1 |
+  | `o_clerk IS NULL OR o_clerk LIKE '%0009%'` | 851 to 256–257 | 31.5–31.7 to 12.3–12.7 |
+  | `substr(o_clerk, 7, 3) = '000'` | 674 to 231 | 25.6–26.0 to 14.3–15.3 |
+  | `upper(o_clerk) LIKE '%00095%'`, selected | 1,314 to 510 | 52.5–54.4 to 27.2–28.3 |
+  | `lower("SearchPhrase") LIKE '%google%'`, grouped | 4,518 to 2,374–2,377 | 184–185 to 120–122 |
+  | `length("SearchPhrase") > 20` | 2,627 to 1,773–1,779 | 111 to 84.9–85.8 |
+  | `substr("URL", 1, 12) = 'http://yandex'` | 9,399 to 8,629–8,644 | 354–358 to 342–346 |
+  | `length("Referer") > 100` | 7,344 to 7,359–7,367 | 274–277 to 273–274 |
+  | `substr(c_phone, 1, 2) IN (...)` | 93.0 to 93.7–93.9 | 6.3–6.5 to 6.3–7.0 |
+  | `length(o_comment) > 60` | 1,188 to 1,186–1,188 | 50.2–51.8 to 48.1–49.1 |
+
+  The last three have no useful dictionary and do not change. The benchmarks'
+  own queries hardly use such filters. The best runs of all ClickBench queries
+  add up to 10.08 and 10.02 s before and after on 32 threads (two rounds) and to
+  263.5 and 262.4 s on one (one round), and those of TPC-H SF 10 to 1.73 and
+  1.73 s, and 40.7 and 40.8 s. All answers verified.
+
+  Testing entries costs more than testing rows if few of them repeat. The scan
+  reads a chunk as text if its dictionary has more than three entries for four
+  rows, and pauses for a growing number of row groups after one in which most
+  entries served one row. A column of unique values that overflowed its
+  dictionary in every row group took up to 4% more cycles.
+
+  Limitations: a condition over two columns still reads both as text. Pages
+  without a dictionary are tested by row. Apple Silicon timings are unmeasured.
 - **A top-K tells its Parquet scan which rows cannot win.** ClickBench Q23
   searches `URL` for a word and keeps the ten earliest rows. It decompressed
   and searched every URL, although the ten rows it keeps rule out almost every
