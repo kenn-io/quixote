@@ -55,6 +55,11 @@ PLAIN pages. A batch does not borrow its bytes: DuckDB writes one page for each
 row group, and a few rows would keep tens of megabytes in memory. DELTA_BYTE_ARRAY
 values share prefixes, so that encoding still rebuilds the whole page first.
 
+A string dictionary must hold valid UTF-8. Its entries are checked once, when the
+page is decoded, with AVX2 or NEON where the CPU has it. An invalid entry is an
+error even if no row uses it, as in DuckDB. Strings in PLAIN,
+DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY pages are not checked.
+
 Nested
 schemas remain unsupported. Other flat types may be omitted, including strings
 and booleans; requesting them fails. External column files, encryption,

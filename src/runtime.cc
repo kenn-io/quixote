@@ -834,6 +834,8 @@ bool QueryState::HasOutstandingIO(std::size_t index) const {
   return word.load(std::memory_order_acquire) & (uint64_t{1} << (index % 64));
 }
 
+std::size_t QueryState::io_threads() const noexcept { return runtime_->options.io_threads; }
+
 bool QueryState::IsForkedChild() const noexcept { return runtime_->IsForkedChild(); }
 
 void QueryState::Cancel() noexcept {
@@ -1070,8 +1072,21 @@ void Session::DeclarePrimaryKey(std::string_view table, const std::vector<std::s
 
 bool Session::Unregister(std::string_view name) { return state_->catalog->Unregister(name); }
 
+void Session::RegisterCatalog(std::string name, detail::CatalogFunction resolve) {
+  if (name.empty()) throw EngineError(ErrorCode::Invalid, "catalog name must be nonempty");
+  if (!resolve) throw EngineError(ErrorCode::Invalid, "missing catalog function");
+  if (detail::FoldAscii(name) == detail::FoldAscii(state_->catalog->database->default_catalog()))
+    throw EngineError(ErrorCode::Invalid, "catalog name is taken by the session's own tables: " + name);
+  state_->catalog->RegisterHost(name, std::move(resolve));
+}
+
+bool Session::UnregisterCatalog(std::string_view name) { return state_->catalog->UnregisterHost(name); }
+
 std::vector<CatalogEntry> Session::ListTables() const {
-  const auto snapshot = state_->catalog->Snapshot();
+  auto snapshot = state_->catalog->Snapshot();
+  // Listing must not call the host. A view that reads a host catalog does not plan
+  // without it, and is listed with the columns from its creation.
+  snapshot.hosts = nullptr;
   std::vector<CatalogEntry> out;
   auto append = [&](const detail::DatabaseCatalog::Version& version, bool is_temp) {
     for (const auto& [_, obj] : *version) {

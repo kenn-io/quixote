@@ -134,6 +134,14 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   unlocking. Every SQL statement plans against one snapshot of the temporary and
   main schemas taken under that lock, so all of its table and view references
   read the same versions. Registered `Query` objects are temporary entries.
+- **Host catalogs** (`Session::RegisterCatalog`): a session keeps functions by
+  case-folded catalog name, in the snapshot that each statement takes. A name
+  `catalog.schema.table` whose catalog is not the session's own goes to the function,
+  which returns a `Query` of the session or nothing. The planner keeps the answer for
+  the statement as a registered query with its own version, so all references read one
+  `Query`. `PlannerState::host_tables` is shared by every planner state of a statement.
+  Looking up a name that the thread is already looking up is an error, as a cyclic
+  view is. `ListTables` plans views without host catalogs, so it never calls a function.
 - **Name resolution order** for an unqualified table `t`:
   1. Statement-local CTEs (innermost scope first).
   2. Per-call `tables` map passed to `Session::Sql` / `Session::Execute` (only
@@ -160,6 +168,8 @@ Header split avoids circularity (`query.h` includes `runtime.h` and defines
   - `void RegisterTable(std::string name, Table table);`
   - `void RegisterQuery(std::string name, Query query);`
   - `bool Unregister(std::string_view name);`
+  - `void RegisterCatalog(std::string name, <function (schema, table) -> optional<Query>>);`
+  - `bool UnregisterCatalog(std::string_view name);`
   - `std::vector<CatalogEntry> ListTables() const;`
   - `Schema GetTableSchema(std::string_view name) const;`
   - `Query Sql(std::string_view statement, const SqlCatalog& tables = {}) const;`
@@ -368,12 +378,21 @@ correlated subquery is not checked for the rows they remove.
     Two rules keep outer names apart from the subquery's own:
     - `FindOuterReads` settles each name once, against the subquery's planned
       tables. As in DuckDB, a name is the subquery's own column, then an alias of
-      its `SELECT` list, then an outer column. `QUALIFY` and an aggregate in
-      `HAVING` look for the outer column before the alias. A subquery that reads no
-      outer column anywhere else still takes the alias there, as it always has.
+      its `SELECT` list, then an outer column. An aggregate in `HAVING` looks for
+      the outer column before the alias.
     - After that an outer column has only a physical name. Outside `WHERE` it is an
       `ExprKind::Outer`, a constant and not a column, so `GROUP BY ALL`, stars,
       `USING` and the check for ungrouped columns do not see it.
+
+    DuckDB also puts the outer column first in `QUALIFY`, in the windows it uses,
+    and in the text of an alias that `HAVING` or `QUALIFY` names. The last one gives
+    a condition on another value than the output of that name. `RefuseHiddenAliases`
+    refuses such a name in every `SELECT` inside a subquery, because the alias would
+    be a silent difference. The outer name can also be an alias of the outer `SELECT`
+    or a column that its `GROUP BY` removed, so a scope keeps that `SELECT`
+    (`PlannedSelect`). A derived table without `LATERAL` has no scope for the tables
+    beside it, although DuckDB reads those: two joined subqueries that each keep
+    `rn = 1` must filter on their own `rn`.
 
     A read from any other part of the subquery fails to bind. `RefuseOuterRead`
     then finds the name in a query further out and says which part is at fault.

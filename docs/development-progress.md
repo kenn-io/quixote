@@ -2,7 +2,7 @@
 type: Reference
 title: "Development status"
 description: "Record development status and qualification progress for the query engine."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T15:04:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T16:25:00Z" }
 ---
 
 # Development status
@@ -975,6 +975,9 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   asynchronous sources, and Python. Its rows are
   borrowed like other Arrow input, so a sort or join build can hold more than the
   query's memory limit.
+- `Session::RegisterCatalog(name, resolve)` lets a C++ host answer for the tables of
+  a catalog when SQL names them, once per statement. Not included: listing the
+  host's tables, `ATTACH`, writes, two-part names, and Python.
 - A batch that failed its checks on entry to a query stayed visible to the other
   contexts until the query stopped, and one of them could read its rows. They now
   stop reading input at that point and publish nothing without the batch. Batches
@@ -1066,6 +1069,38 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   threads, `755d70a`) showed the same pattern as the SF 100 failures: Q01
   84 ms (hand-written 29 ms), Q03 183 ms (37 ms), Q07 860 ms (39 ms), Q18
   869 ms (21 ms), Q19 860 ms (32 ms).
+- **What SQL still loses to the hand-written plans at SF 100:** measured with
+  #363 and #364 on `1c91c98`, on one socket of a quiet dual 64-core EPYC 7763
+  host with one thread per core. All 22 queries take 12.5 s through SQL and
+  10.5 s by hand at 64 threads. Planning is 1.0 s of the difference.
+  - **Planning.** SQL decodes all 16 `lineitem` columns of the footer on one
+    thread, about 90 ms a query. The hand-written plans name four or five columns
+    and take 38 ms. Footers are 55% to 62% of the planning time of Q10, Q18, Q20
+    and Q21, and estimating the same scans again is 22% to 30%.
+  - **Locks.** Q05, Q07, Q08 and Q21 make 1.8 to 3.5 times as many voluntary
+    context switches as by hand and keep 46 to 53 cores busy instead of 54 to 58.
+    Filtered `lineitem` scans hand on 13 to 278 rows a batch, and every join and
+    grouping takes a shared lock for each batch. More than 90% of the switches in
+    Q05, Q07 and Q21 are waits for those locks (#151).
+  - **Names carried through joins.** Q05, Q07 and Q09 carry `n_name` through
+    joins of millions of rows and group by it. Rewritten by hand to group by the
+    nation's key and add the name afterwards, they run 8%, 14% and 4% faster, and
+    `orders` counted by nation name 64% faster. The same rewrite by `p_partkey`,
+    with 20 million keys, is 31% slower. A planner rule would need a small limit
+    on the number of keys. Not built.
+  - **Q21 reads `lineitem` three times.** Keeping the second scan's rows for the
+    third would hold about 34 million rows, 0.8 GB, where the cache of selected
+    rows stops at 128 MiB. `EXISTS` and `NOT EXISTS` both mark rows of the same
+    build, by the same key, from the same table. One probe could set two marks a
+    row and hold no input. From operator times that would save about 11 of 43 s
+    of CPU on one thread. Not built or measured.
+  - On one thread Parquet scans are 83% of the operator CPU of the 22 queries
+    (326 of 393 s).
+- **A spill directory makes Q21 six times slower (open):** at SF 100 with 64
+  threads and an 8 GiB query limit, Q21 through SQL takes 1.7 to 1.8 s without a
+  spill directory and 10.5 to 11.0 s with one. It writes 2.28 GB, although it
+  peaks at 0.96 GB without one. Q18 does not change. The TPC-H suite sets no
+  spill directory. The cause is not confirmed.
 - **Joins of any kind on any condition:** a join without an equality is a nested
   loop, the hash join with no keys and the condition as its filter. A range of
   probe rows now covers about a million pairs. It was 1,024 rows, so a smaller
@@ -1092,6 +1127,11 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   from DuckDB 2.0.1, and nothing that `main` accepted changed. The 65 TPC-H and
   ClickBench plans are unchanged. With no equality between the subquery and the
   outer query, the join tests every pair of rows.
+- **Aliases that are also outer columns:** in `QUALIFY` and in the aggregates of
+  `HAVING`, DuckDB reads the outer column where 0.5.1 read the alias, with no
+  error. The same holds for an alias of the outer query. A subquery now reads the
+  outer value too or refuses the name. Of 9,000 random statements with such names,
+  401 gave another answer than DuckDB 2.0.1 before and none do now.
 - **Correlated aggregates read only demanded keys:** a correlated scalar
   aggregate is decorrelated into a `GROUP BY` over the subquery's correlation
   keys. When the outer relation is estimated to have fewer rows than that
@@ -1111,6 +1151,27 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   evaluated once and shared, which holds its rows in memory, or evaluated
   twice when a `LIMIT` without `ORDER BY` elsewhere in the query turns sharing
   off and a second read must give the same rows.
+- **Outer keys that are already unique are not made distinct again:** the keys
+  above come from the outer relation, and the planner removed repeats before it
+  filtered the subquery by them. In Q20 they are `partsupp`'s primary key, so it
+  hashed 868,888 rows and dropped none. A declared key among the correlated
+  columns now skips that step, for subqueries with and without an aggregate. The
+  keys only filter the subquery, so a repeat could never change an answer.
+  - At SF 100 and 64 threads Q20's execution falls from 531 to 502 ms, against
+    457 ms by hand, and uses 1.8 s less CPU. These are medians of four
+    alternating rounds, best of seven, on one socket of a quiet dual 64-core EPYC
+    7763 host, `1c91c98` with #363 and #364 and an 8 GiB query limit. At 8 threads
+    Q20 does not change.
+  - On one thread at SF 1, two correlated averages over `orders` and `lineitem`
+    use 9% and 14% less CPU.
+  - Of the 65 TPC-H and ClickBench plans only Q20's changes.
+  - Without the step the planner took the groups for twice as many as before. In
+    a query outside TPC-H it then built the last join's table from the wide outer
+    rows, at up to 11 times the memory. When only demanded keys are grouped there
+    are never more groups than outer rows, so the join now always builds on the
+    groups.
+  - A conversion that maps several keys to one value still makes the filter larger
+    than it has to be. Measured on Linux x86-64 only.
 - **A relation read twice is evaluated once when a second read could differ
   (#146):** one query can read the same relation twice: a CTE named twice, a
   self-join of a `Query` object, or a planner rewrite that reads the outer
@@ -1195,7 +1256,11 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
     that reason: the first query over it is discarded.
   - A second statement still parses the footer again. Sharing it between
     statements needs a rule for files that change and for the memory held.
-  - Not measured on Linux.
+  - On one socket of a dual 64-core EPYC 7763 host at SF 100, `1c91c98` with and
+    without this change alone, planning all 22 queries falls from 2.12 to 1.76 s.
+    The whole run falls from 12.97 to 12.56 s at 64 threads (five rounds) and from
+    52.9 to 52.5 s at 8 (three rounds). Q04 is 14% faster at 64 threads,
+    planning included. Q21 holds 19 MB of file metadata instead of 53 MB.
 - **Spilled joins probe in ranges that fill a batch (#151):** a spilled join
   stopped getting faster after 4 threads. Its contexts took 1,024 probe rows
   at a time and published in order, so at 8 threads they mostly waited for
@@ -1271,6 +1336,36 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   the voluntary context switches per run rose from about 29,000 to about
   36,000, because 32 contexts now feed the consumer after the probe where one
   did; a join that spilled still emits these rows from one context.
+- **Several I/O threads write the partitions of a spilled join (#151):** one
+  I/O task gathered and wrote all 17 partitions of a flush in turn, 188 ms per
+  run of the inner join below. Up to four contexts now share a flush. Each
+  partition has its own file and only one flush is live, so rows keep their
+  order. Partitioning keeps a context and scans keep an I/O thread. With fewer
+  than three I/O threads, or a query limit below 64 MiB, one task writes as
+  before.
+
+  Apple M1 Pro, `-O2`, `8550e50` before and after, SF 10, 8 CPU and 4 I/O
+  threads, two series of seven alternating pairs, medians of series 1 /
+  series 2. `lineitem` with `l_quantity < 10` probes 15M `orders` rows, except
+  in the `partsupp` join:
+
+  | Join | Limit | Before | After |
+  | --- | ---: | ---: | ---: |
+  | Inner | 480 MiB | 713 / 713 ms | 652 / 656 ms |
+  | Right | 480 MiB | 837 / 840 ms | 780 / 784 ms |
+  | Inner | 64 MiB | 1,943 / 1,945 ms | 1,696 / 1,711 ms |
+  | Inner, `partsupp` build | 256 MiB | 635 / 630 ms | 602 / 596 ms |
+  | Inner, in memory (control) | 8 GiB | 162 / 163 ms | 161 / 162 ms |
+
+  - CPU time rises by 1% to 7%, or by 8% to 10% at the 64 MiB limit with the
+    default I/O threads. Peak memory rises by up to 6 MiB at the 480 MiB limit.
+  - With as many I/O threads as CPU threads, the default, the inner joins took
+    3% and 12% less time at 4 threads and 8% and 12% less at 8 (four pairs).
+  - A first version also shared a flush with one or two I/O threads. At 4 CPU
+    threads that made the inner join 1% and 4% slower, since the writers took
+    the I/O threads the scans needed.
+  - Rows are still assigned to partitions by one thread, under the join's
+    lock: 149 ms per run. Not measured on Linux or on a slow disk.
 - **A large build that becomes a scan filter is filled on every context:** a
   semi join, or an inner join that needs no column of its build side and has
   unique build keys, is settled by an exact bitmap of the build keys that the
@@ -1447,6 +1542,23 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
       ms of filter CPU. Ordering conditions by cost is not done.
     - Measured on Linux x86-64 only, on a host too busy to resolve
       differences under about 5%.
+- **Parquet string dictionaries must be valid UTF-8.** A STRING column with the
+  bytes `ff fe` used to be read without an error, and the result was not valid
+  Arrow text. Every dictionary entry is now checked once, when its page is
+  decoded. The error names the column. Text in pages without a dictionary is not
+  checked, nor is text from Arrow or Vortex inputs.
+
+  The check copies about 8 KiB of entries at a time, puts zeros in place of the
+  lengths between them and runs a vector kernel over the block. The zeros also
+  separate a character that is split across two entries. On one core the kernel
+  checks ASCII at about 70 GB/s and Russian text at 16 GB/s.
+
+  Against `451fb34e` on a quiet dual 64-core EPYC 7763 host, `-O2`, one thread,
+  one round: queries that only scan ClickBench's `URL`, whose dictionaries are
+  large, take 2.4 to 3.9% longer (`"URL" <> ''` 5,278 and 5,484 ms, `max("URL")`
+  7,768 and 7,956 ms). Scans of other text columns move by -0.5 to +1.7%, and
+  TPC-H SF 10 takes 40.7 and 40.8 s. At 32 threads no scan changes by more than
+  2.5%. Apple Silicon timings are unmeasured.
 - **Parquet scans search strings before copying them.** A literal substring
   filter on PLAIN pages keeps the byte offset of each surviving value until
   the scan needs its contents. For a single literal without nulls the scan
@@ -1469,6 +1581,45 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   A separate quiet pair with five timed runs after warmup went the other
   way (154 ms against 198 ms). Q13 latency remains uncertain. Apple
   Silicon and larger scale factors are unmeasured.
+- **Any filter on one text column runs once per dictionary entry:** the scan
+  tested equality, `IN` and `LIKE` on the entries of a Parquet dictionary. Any
+  other condition, such as `substr(s, 7, 3) = '000'`, first copied the text of
+  every row. A condition that reads one text column alone now runs on the
+  entries, when a selected row first uses them. So a value that no row needs
+  cannot raise an error, and a condition after a selective one stays cheap. Null
+  is not in a dictionary, so it is tested apart.
+
+  Best runs of one or two rounds against `8550e509` on a quiet dual 64-core EPYC
+  7763 host, `-O2`, SF 10 and ClickBench:
+
+  | Filter | 1 thread, ms | 32 threads, ms |
+  | --- | --- | --- |
+  | `lower(l_shipmode) = 'air'` | 2,577 to 174 | 88.5–90.9 to 13.1–13.4 |
+  | `substr(o_orderpriority, 1, 1) = '1'` | 740 to 233 | 27.6 to 9.8–10.1 |
+  | `o_clerk IS NULL OR o_clerk LIKE '%0009%'` | 851 to 256–257 | 31.5–31.7 to 12.3–12.7 |
+  | `substr(o_clerk, 7, 3) = '000'` | 674 to 231 | 25.6–26.0 to 14.3–15.3 |
+  | `upper(o_clerk) LIKE '%00095%'`, selected | 1,314 to 510 | 52.5–54.4 to 27.2–28.3 |
+  | `lower("SearchPhrase") LIKE '%google%'`, grouped | 4,518 to 2,374–2,377 | 184–185 to 120–122 |
+  | `length("SearchPhrase") > 20` | 2,627 to 1,773–1,779 | 111 to 84.9–85.8 |
+  | `substr("URL", 1, 12) = 'http://yandex'` | 9,399 to 8,629–8,644 | 354–358 to 342–346 |
+  | `length("Referer") > 100` | 7,344 to 7,359–7,367 | 274–277 to 273–274 |
+  | `substr(c_phone, 1, 2) IN (...)` | 93.0 to 93.7–93.9 | 6.3–6.5 to 6.3–7.0 |
+  | `length(o_comment) > 60` | 1,188 to 1,186–1,188 | 50.2–51.8 to 48.1–49.1 |
+
+  The last three have no useful dictionary and do not change. The benchmarks'
+  own queries hardly use such filters. The best runs of all ClickBench queries
+  add up to 10.08 and 10.02 s before and after on 32 threads (two rounds) and to
+  263.5 and 262.4 s on one (one round), and those of TPC-H SF 10 to 1.73 and
+  1.73 s, and 40.7 and 40.8 s. All answers verified.
+
+  Testing entries costs more than testing rows if few of them repeat. The scan
+  reads a chunk as text if its dictionary has more than three entries for four
+  rows, and pauses for a growing number of row groups after one in which most
+  entries served one row. A column of unique values that overflowed its
+  dictionary in every row group took up to 4% more cycles.
+
+  Limitations: a condition over two columns still reads both as text. Pages
+  without a dictionary are tested by row. Apple Silicon timings are unmeasured.
 - **A top-K tells its Parquet scan which rows cannot win.** ClickBench Q23
   searches `URL` for a word and keeps the ten earliest rows. It decompressed
   and searched every URL, although the ten rows it keeps rule out almost every
@@ -1509,6 +1660,33 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   Limitations: string and floating-point keys publish no bound, so Q25 does not
   gain. With 64 contexts the first 64 row groups start before a bound exists.
   The Vortex scan does not use one. Apple Silicon is unmeasured.
+- **Repeated and narrow dictionary values decode faster.** Most ClickBench
+  columns are 16-bit integers with long repeated runs. Counting or summing one
+  spent a quarter to a third of its time storing decoded values. GCC compiles
+  `std::fill_n` to one store per value at `-O2`, so the reader now stores runs in
+  32-byte blocks. It also checks a narrow column's dictionary once, where it used
+  to check every row. If an entry does not fit the column's type, the row check
+  stays, because an unused entry of that kind is legal.
+
+  Medians in milliseconds on one thread of a quiet dual 64-core EPYC 7763 host
+  (`191ebb1` against this change, `-O2`, three alternating rounds, ranges of
+  round medians):
+
+  | Query | Before | After |
+  | --- | ---: | ---: |
+  | Q01 | 87–90 | 70–72 |
+  | Q02 | 345–346 | 302–305 |
+  | Q06 | 53–54 | 45–46 |
+  | Q29 | 302–307 | 279–282 |
+
+  Q19 reads 64-bit values and stayed at 252–254 ms. At 32 threads other work
+  hides the gain. All 43 ClickBench and 22 TPC-H SF 10 answers verified in each
+  round.
+
+  The first version of the lookup loop ran 10% fewer instructions on Q02 and took
+  22% longer. It wrote through a captured pointer with `memcpy`, and the compiler
+  reloaded that pointer for every value. Instruction counts alone missed this.
+  The change adds no SIMD code. Apple Silicon timings are unmeasured.
 - **Dictionary strings of one width are expanded by ID:** the Parquet
   reader copied each dictionary-encoded string through its general path:
   two dictionary offsets read per row, a start position kept per row in
@@ -1785,15 +1963,16 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
 
   All 14 SF 100 pairs were faster, by 28% to 34%. Peak working memory was
   24 MiB in all of them. All 22 queries match the golden answers at SF 1 and
-  SF 10 through both frontends, and Q18 at SF 100. Limitations:
+  SF 10 through both frontends, and Q18 at SF 100. On one socket of a dual
+  64-core EPYC 7763 host, execution without planning falls from 451 to 286 ms at
+  64 threads (five rounds) and from 2,132 to 1,555 ms at 8 (three rounds). By
+  hand it takes 271 and 1,554 ms. Planning takes 10 to 20 ms longer. Limitations:
     - The SF 10 control runs one plan on both sides and still moved by +6.9%
       and −4.0% (median pair). The desktop was in use, so treat differences of
       that size as noise.
     - The 10% to 11% left to the hand-written plan at SF 100 is not diagnosed.
     - It needs the declared keys. The other tables must keep nearly all their
       rows: a filter on `customer` turns the reuse off for this join order.
-    - Not measured on Linux or above 8 threads, where the published gap was
-      largest (2.0 times at 64).
 - **A correlated aggregate over the outer query's own rows reads the table
   once:** Q17 keeps the lines of a few parts whose quantity is below a
   fraction of that part's average. The planner cut the subquery down to the

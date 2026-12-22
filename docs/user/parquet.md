@@ -76,6 +76,12 @@ query memory limit. Reduce the row group size when writing very large values.
 | Data pages | V1 and V2 | V2 |
 | Compression | Uncompressed, Zstd, Snappy, LZ4_RAW, Gzip, Brotli | The same codecs except Brotli |
 
+A string column must hold valid UTF-8. The reader checks this for
+dictionary-encoded strings, also inside lists and structs. If it finds an invalid
+one, it raises an error that names the column, even if no row uses that
+dictionary entry. It does not check strings in pages without a dictionary, so
+invalid bytes there reach the result unchanged. Binary columns can hold any bytes.
+
 Parquet stores dates in whole days. Writing a non-midnight Date64 raises an
 error. To discard the time explicitly, cast the column to Date32 before writing.
 
@@ -101,6 +107,8 @@ files are unsupported.
 - On dictionary-encoded Utf8 pages, the scan can test dictionary entries for
   equality, membership or a string pattern and filter rows by dictionary ID.
   It can still evaluate the predicate when a later page uses plain encoding.
+  Any other condition on one Utf8 column, such as `upper(name) LIKE 'A%'`, is
+  evaluated once for each dictionary entry that a selected row uses.
 - Inner and semi joins on Int32, Int64 or Date32 keys can pass a runtime
   filter from the right input to the left scan. The scan can skip groups
   outside the key range and discard rows before reading other columns.

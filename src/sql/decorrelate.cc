@@ -489,7 +489,8 @@ bool ScopeHas(const std::vector<ColumnRef>& cols, const ExprAst& ast) {
 void RefuseOuterRead(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own) {
   if (ast.kind != ExprKind::Column || ScopeHas(own, ast)) return;
   for (size_t i = st.outer_scopes.size(); i-- > 0;) {
-    const auto& [columns, reader] = st.outer_scopes[i];
+    const auto& columns = st.outer_scopes[i].columns;
+    const auto& reader = st.outer_scopes[i].reader;
     if (!ScopeHas(*columns, ast)) continue;
     // The clauses of the subquery itself are bound already, so this is another mistake.
     if (reader.empty() && i + 1 == st.outer_scopes.size()) return;
@@ -3492,23 +3493,34 @@ CorrSplit SplitCorrelatedWhere(const ExprAst& where_ast, const std::vector<Colum
   return split;
 }
 
-// The distinct correlation keys the outer relation has, under fresh names.
-Query DemandedOuterKeys(PlannerState& st, const Relation& rel, const std::vector<std::string>& outer_key_names,
-                        std::vector<std::string>& demand_names) {
-  std::vector<Expr> demand_proj;
-  for (const auto& key : outer_key_names) {
-    demand_names.push_back(st.FreshCol("__dk"));
-    demand_proj.push_back(Col(key).Alias(demand_names.back()));
-  }
-  return rel.query.Select(std::move(demand_proj)).Distinct();
-}
-
 // The column a plain column reference names in `rel`, or null for anything else.
 const ColumnRef* PlainColumn(const Relation& rel, const ExprAst& ast) {
   if (ast.kind != ExprKind::Column) return nullptr;
   if (ast.physical.empty()) return ResolveColumn(rel.columns, ast.qualifier, ast.text, ast.pos, true);
   const auto found = std::ranges::find(rel.columns, ast.physical, &ColumnRef::physical);
   return found == rel.columns.end() ? nullptr : &*found;
+}
+
+// The correlation keys the outer relation has, under fresh names, to filter the
+// subquery's rows by. Repeats would only enlarge that filter. A declared key
+// that is still unique rules them out when the correlated columns include it,
+// and finding none costs as much as removing them.
+Query DemandedOuterKeys(PlannerState& st, const Relation& rel, const CorrSplit& split,
+                        const std::vector<std::string>& outer_key_names, std::vector<std::string>& demand_names) {
+  std::vector<Expr> demand_proj;
+  for (const auto& key : outer_key_names) {
+    demand_names.push_back(st.FreshCol("__dk"));
+    demand_proj.push_back(Col(key).Alias(demand_names.back()));
+  }
+  Query keys = rel.query.Select(std::move(demand_proj));
+  std::set<std::string> correlated;
+  for (const auto& [outer, _] : split.corr_eqs) {
+    if (const auto* column = PlainColumn(rel, outer)) correlated.insert(column->physical);
+  }
+  const bool unique = std::ranges::any_of(rel.keys, [&](const KeyDependency& dependency) {
+    return dependency.unique && std::ranges::includes(correlated, std::set(dependency.key.begin(), dependency.key.end()));
+  });
+  return unique ? keys : keys.Distinct();
 }
 
 // Whether an inner join made `a` and `b` equal on every row of `rel`.
@@ -3591,11 +3603,9 @@ std::set<std::string> NamedWindows(const SelectAst& sel, const Find& each_use) {
 // alias of its SELECT list, or an outer column, in the order in which DuckDB looks. It happens
 // once, here. Everything later reads an outer column by its physical name.
 //
-// In QUALIFY and in the aggregates of HAVING, DuckDB looks for an outer column before an alias.
-// With `aliases_first`, a window that QUALIFY uses and those aggregates take the alias, as they
-// always have in a subquery that reads no outer column in any other place.
-OuterReads FindOuterReads(const QueryAst& sub, const std::vector<ColumnRef>& own, const std::vector<ColumnRef>& outer,
-                          bool aliases_first) {
+// In the aggregates of HAVING, DuckDB looks for an outer column before an alias.
+OuterReads FindOuterReads(const PlannerState& st, const QueryAst& sub, const std::vector<ColumnRef>& own,
+                          const std::vector<ColumnRef>& outer) {
   SelectAst raw = std::get<SelectAst>(sub.body);
   // A WINDOW that nothing uses is never evaluated, so it reads nothing.
   const auto used = NamedWindows(raw, [&](const auto& use) {
@@ -3605,26 +3615,19 @@ OuterReads FindOuterReads(const QueryAst& sub, const std::vector<ColumnRef>& own
     for (const auto& o : sub.order_by) use(o.expr);
   });
   const auto is_used = [&](const NamedWindowAst& w) { return used.contains(detail::FoldAscii(w.name)); };
-  if (!aliases_first) {
-    auto bind_aggregates = [&](auto& self, ExprAst& e) -> void {
-      if (IsAggregateCall(e)) return BindOuterRefsToPhysical(e, own, outer);
-      for (auto& a : e.args) self(self, a);
-    };
-    if (raw.having) bind_aggregates(bind_aggregates, *raw.having);
-    const auto in_qualify = NamedWindows(raw, [&](const auto& use) { if (raw.qualify) use(*raw.qualify); });
-    for (auto& w : raw.windows) {
-      if (!in_qualify.contains(detail::FoldAscii(w.name))) continue;
-      for (auto& p : w.spec.partition_by) BindOuterRefsToPhysical(p, own, outer);
-      for (auto& o : w.spec.order_by) BindOuterRefsToPhysical(o.expr, own, outer);
-    }
-  }
+  auto bind_aggregates = [&](auto& self, ExprAst& e) -> void {
+    if (IsAggregateCall(e)) return BindOuterRefsToPhysical(e, own, outer);
+    for (auto& a : e.args) self(self, a);
+  };
+  if (raw.having) bind_aggregates(bind_aggregates, *raw.having);
+  RefuseHiddenAliases(st, raw, own);
   OuterReads out{AnnotateSelect(raw, own, outer), sub.order_by, {}, own, std::ranges::any_of(raw.windows, is_used)};
   std::set<std::string> read;
   auto note = [&](const ExprAst& e) { read.insert(e.physical); };
   for (auto& o : out.order_by) {
     if (o.expr.kind == ExprKind::Star || NamesOutput(o.expr, raw)) continue;
     ForEachColumn(o.expr, [&](ExprAst& c) { if (!NamesOutput(c, raw)) BindOuterRefsToPhysical(c, own, outer); });
-    if (!aliases_first && o.expr.kind != ExprKind::Column) ResolveAliases(o.expr, out.sel.items, own);
+    if (o.expr.kind != ExprKind::Column) ResolveAliases(o.expr, out.sel.items, own);
     ForEachColumn(std::as_const(o.expr), note);
   }
   // An item that only names an earlier one keeps that name.
@@ -3709,13 +3712,13 @@ class JoinableSubquery {
     if (!std::holds_alternative<SelectAst>(sub.body)) return;
     const CteScope ctes = scope_.PlanCtes(sub);
     Relation from = scope_.PlanFrom(sub);
-    const OuterReads reads = FindOuterReads(sub, from.columns, rel.columns, true);
+    const OuterReads reads = FindOuterReads(st, sub, from.columns, rel.columns);
     if (reads.columns.empty()) return;
     if (JoinsByEquality(sub, reads.sel, from.columns, rel.columns, use)) {
       from_ = std::move(from);
       return;
     }
-    unnested_ = UnnestSubquery(st, rel, sub, FindOuterReads(sub, from.columns, rel.columns, false));
+    unnested_ = UnnestSubquery(st, rel, sub, reads);
     from_ = PlanFromClause(st, std::get<SelectAst>(unnested_->query.body).from.get());
   }
   const QueryAst& query() const { return unnested_ ? unnested_->query : sub_; }
@@ -3856,7 +3859,9 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     // average the quantity of every part to answer for the few parts of one brand).
     // This reads the outer relation a second time, for its keys. The engine evaluates a
     // relation that one query reads twice only once when a second read could differ.
-    if (!st.inferred_params && EstimateCardinality(rel.query) < EstimateCardinality(grouped_inner)) {
+    const bool only_demanded =
+        !st.inferred_params && EstimateCardinality(rel.query) < EstimateCardinality(grouped_inner);
+    if (only_demanded) {
       if (outer_rows) {
         // The outer rows are the rows the subquery reads: group them, under the
         // subquery's names for their columns.
@@ -3870,19 +3875,20 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
         grouped_inner = rel.query.Select(std::move(as_table)).GroupBy(std::move(gb_keys), std::move(gb_aggs));
       } else {
         std::vector<std::string> demand_names;
-        Query demanded = DemandedOuterKeys(st, rel, outer_key_names, demand_names);
+        Query demanded = DemandedOuterKeys(st, rel, split, outer_key_names, demand_names);
         grouped_inner = inner.query.Join(demanded, inner_key_names, demand_names, JoinType::LeftSemi)
                             .GroupBy(std::move(gb_keys), std::move(gb_aggs));
       }
     }
 
     // 4. Decide Left vs Inner join optimization (only when mathematically identical),
-    //    and flip build side to whichever input is smaller.
+    //    and flip build side to whichever input is smaller. Groups of demanded keys alone
+    //    never outnumber the outer rows, whatever the estimate says.
     const bool use_inner = strict_null_rejecting_parent && !sel.having &&
                            IsAbsentGroupGuaranteedNull(sel.items[0].expr);
     const JoinType jtype = use_inner ? JoinType::Inner : JoinType::Left;
     if (use_inner) rel.added.reset();
-    const bool flip = !st.inferred_params &&
+    const bool flip = !st.inferred_params && !only_demanded &&
                       EstimateCardinality(rel.query) < EstimateCardinality(grouped_inner);
     rel.query = flip
         ? grouped_inner.Join(rel.query, inner_key_names, outer_key_names, FlipJoinType(jtype))
@@ -3950,7 +3956,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
   // Rows planned for the outer rows have no other keys.
   if (!joinable.unnested()) {
     std::vector<std::string> demand_names;
-    Query demanded = DemandedOuterKeys(st, rel, outer_key_names, demand_names);
+    Query demanded = DemandedOuterKeys(st, rel, split, outer_key_names, demand_names);
     inner.query = inner.query.Join(demanded, inner_key_names, demand_names, JoinType::LeftSemi);
   }
 
@@ -5490,7 +5496,7 @@ bool IsSubqueryCorrelated(PlannerState& st, const QueryAst& sub, const std::vect
   if (!std::holds_alternative<SelectAst>(sub.body)) return false;
   OuterScope scope(st, outer_cols, sub);
   const CteScope ctes = scope.PlanCtes(sub);
-  return !FindOuterReads(sub, scope.PlanFrom(sub).columns, outer_cols, true).columns.empty();
+  return !FindOuterReads(st, sub, scope.PlanFrom(sub).columns, outer_cols).columns.empty();
 }
 
 bool TryApplyUncorrelatedPositiveIn(PlannerState& st, Relation& rel, const ExprAst& probe_ast,

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <array>
 #include <chrono>
 #include <concepts>
 #include <cstdint>
@@ -180,6 +181,8 @@ struct OuterContext {
   std::set<std::string> used_outer_physicals;  // physical columns of immediate outer referenced
 };
 
+struct PlannedSelect;
+
 struct PlannerState {
   const Session& session;
   const std::map<std::string, Query>& per_call_tables;
@@ -193,16 +196,26 @@ struct PlannerState {
   // Only the queries own a scan: this state outlives planning in CREATE TABLE AS, COPY,
   // INSERT, UPDATE and DELETE, which must not hold a file that the plan does not read.
   std::map<std::pair<std::string, std::vector<std::string>>, std::weak_ptr<detail::ScanPlan>> file_scans;
+  // What this statement has found in host catalogs, by case-folded catalog, schema and
+  // table. References to one table must read one query, so every planner state of a
+  // statement shares this.
+  using HostTables = std::map<std::array<std::string, 3>, detail::StoredCatalogObject>;
+  std::shared_ptr<HostTables> host_tables = std::make_shared<HostTables>();
   uint64_t next_col_id = 0;
   std::vector<std::vector<CteEntry>> cte_stack;
   // The columns of the queries around the one being planned, the nearest last. Nothing reads them
   // here. They tell a column that is out of reach from one that does not exist. `reader` is the
   // part of the subquery being planned, such as "in FROM", or empty when that part cannot be at fault.
+  // `select` is the query around it, whose aliases it could name, or null. With `beside`, these are
+  // tables in the same FROM, which only a LATERAL subquery could name.
   struct OuterColumns {
     const std::vector<ColumnRef>* columns;
     std::string_view reader;
+    const PlannedSelect* select = nullptr;
+    bool beside = false;
   };
   std::vector<OuterColumns> outer_scopes;
+  const PlannedSelect* select = nullptr;  // the innermost SELECT being planned
   // What the planner learned about a LATERAL subquery the first time it planned it. Finding this out
   // again would plan the LATERAL subqueries inside it twice, and so double the work with each level.
   struct LateralFacts {
@@ -256,6 +269,21 @@ struct PlannerState {
   std::string FreshCol(std::string_view prefix = "__c") {
     return std::string(prefix) + std::to_string(next_col_id++);
   }
+};
+
+// A SELECT while it is planned, for the subqueries in it.
+struct PlannedSelect {
+  PlannedSelect(PlannerState& st, const SelectAst& sel) : sel(sel), st_(st), before_(std::exchange(st.select, this)) {}
+  ~PlannedSelect() { st_.select = before_; }
+  PlannedSelect(const PlannedSelect&) = delete;
+  PlannedSelect& operator=(const PlannedSelect&) = delete;
+
+  const SelectAst& sel;
+  std::vector<ColumnRef> from;  // the columns of its FROM, once that and WHERE are planned
+
+ private:
+  PlannerState& st_;
+  const PlannedSelect* before_;
 };
 
 // Shared helper functions across planner.cc and decorrelate.cc:
@@ -322,6 +350,12 @@ ExprAst ResolveWhereAliases(const SelectAst& sel, const std::vector<ColumnRef>& 
 // All of them at once for a correlated subquery, whose names must be settled before the
 // remaining ones are looked up in the outer query.
 SelectAst ResolveSubqueryAliases(const SelectAst& sel, const std::vector<ColumnRef>& input);
+// DuckDB looks for some names in the queries around a SELECT before it takes them for an alias of the
+// SELECT list: those in the aggregates of HAVING, and those in QUALIFY and the windows it uses, but
+// not an alias in GROUP BY. An alias in HAVING or QUALIFY stands for its expression as it is written,
+// and the same holds for the names in there. The functions above take the alias. This one fails where
+// that would be another value. `own` is what FROM provides.
+void RefuseHiddenAliases(const PlannerState& st, const SelectAst& sel, const std::vector<ColumnRef>& own);
 // ORDER BY ALL as one ordinal for each output column.
 std::vector<OrderAst> ExpandOrderByAll(const std::vector<OrderAst>& order_by, size_t outputs);
 
@@ -402,10 +436,13 @@ void RefuseOuterRead(const PlannerState& st, const ExprAst& ast, const std::vect
 // While a subquery is planned: the columns of the query around it, for the error above.
 class OuterScope {
  public:
-  OuterScope(PlannerState& st, const std::vector<ColumnRef>& columns, std::string_view reader) : st_(st) {
-    st.outer_scopes.push_back({&columns, reader});
+  // For the tables beside a LATERAL subquery that it cannot read.
+  OuterScope(PlannerState& st, const std::vector<ColumnRef>& columns, std::string_view reader, bool beside = true)
+      : st_(st) {
+    st.outer_scopes.push_back({&columns, reader, nullptr, beside});
   }
-  OuterScope(PlannerState& st, const std::vector<ColumnRef>& columns, const QueryAst& sub);
+  // For a subquery, which could also name an alias of the SELECT around it, except in LATERAL.
+  OuterScope(PlannerState& st, const std::vector<ColumnRef>& columns, const QueryAst& sub, bool lateral = false);
   ~OuterScope() { st_.outer_scopes.pop_back(); }
   OuterScope(const OuterScope&) = delete;
   OuterScope& operator=(const OuterScope&) = delete;
@@ -416,6 +453,23 @@ class OuterScope {
 
  private:
   PlannerState& st_;
+  std::optional<PlannedSelect> select_;  // the subquery
+};
+
+// While a derived table without LATERAL is planned: it does not see the tables beside it.
+class WithoutTablesBeside {
+ public:
+  explicit WithoutTablesBeside(PlannerState& st) : st_(st) {
+    for (; !st.outer_scopes.empty() && st.outer_scopes.back().beside; st.outer_scopes.pop_back())
+      hidden_.push_back(st.outer_scopes.back());
+  }
+  ~WithoutTablesBeside() { st_.outer_scopes.insert(st_.outer_scopes.end(), hidden_.rbegin(), hidden_.rend()); }
+  WithoutTablesBeside(const WithoutTablesBeside&) = delete;
+  WithoutTablesBeside& operator=(const WithoutTablesBeside&) = delete;
+
+ private:
+  PlannerState& st_;
+  std::vector<PlannerState::OuterColumns> hidden_;
 };
 
 // Calls `f` for each column that an expression names. A subquery inside it is not entered, except
@@ -448,8 +502,8 @@ struct OuterReads {
   std::vector<ColumnRef> own;   // the columns of its own tables
   bool uses_window = false;     // one of its WINDOW definitions
 };
-OuterReads FindOuterReads(const QueryAst& sub, const std::vector<ColumnRef>& own, const std::vector<ColumnRef>& outer,
-                          bool aliases_first);
+OuterReads FindOuterReads(const PlannerState& st, const QueryAst& sub, const std::vector<ColumnRef>& own,
+                          const std::vector<ColumnRef>& outer);
 
 // The distinct combinations of outer columns that a subquery is planned for.
 struct KeyColumn {

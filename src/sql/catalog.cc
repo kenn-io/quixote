@@ -261,7 +261,13 @@ SessionCatalog::SessionCatalog(std::shared_ptr<DatabaseCatalog> shared_database)
 
 CatalogSnapshot SessionCatalog::Snapshot() const {
   std::lock_guard lock(admission_);
-  return {temp, database, temp->Current(), database->Current()};
+  return {temp, database, temp->Current(), database->Current(), hosts_};
+}
+
+std::shared_ptr<const CatalogFunction> CatalogSnapshot::FindHost(std::string_view catalog) const {
+  if (!hosts) return {};
+  const auto found = hosts->find(FoldAscii(catalog));
+  return found == hosts->end() ? nullptr : found->second;
 }
 
 void SessionCatalog::CheckOpen() const {
@@ -360,10 +366,36 @@ bool SessionCatalog::DeclarePrimaryKey(std::string_view schema, std::string_view
   return previous != nullptr;
 }
 
+void SessionCatalog::RegisterHost(std::string_view name, CatalogFunction resolve) {
+  // Keep the function until the lock is released, also when an allocation fails.
+  const auto function = std::make_shared<const CatalogFunction>(std::move(resolve));
+  auto key = FoldAscii(name);
+  std::shared_ptr<const HostCatalogs> previous;
+  std::lock_guard admission(admission_);
+  if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
+  auto next = hosts_ ? std::make_shared<HostCatalogs>(*hosts_) : std::make_shared<HostCatalogs>();
+  next->insert_or_assign(std::move(key), function);
+  previous = std::exchange(hosts_, std::move(next));
+}
+
+bool SessionCatalog::UnregisterHost(std::string_view name) {
+  const auto key = FoldAscii(name);
+  std::shared_ptr<const HostCatalogs> previous;
+  std::lock_guard admission(admission_);
+  if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
+  if (!hosts_ || !hosts_->contains(key)) return false;
+  auto next = std::make_shared<HostCatalogs>(*hosts_);
+  next->erase(key);
+  previous = std::exchange(hosts_, std::move(next));
+  return true;
+}
+
 void SessionCatalog::Close() noexcept {
   DatabaseCatalog::Version temp_entries, main_entries;
+  std::shared_ptr<const HostCatalogs> hosts;
   std::lock_guard lock(admission_);
   closed_ = true;
+  hosts.swap(hosts_);
   temp_entries = temp->TakeAll();
   if (owns_database_) main_entries = database->TakeAll();
 }

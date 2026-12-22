@@ -1233,6 +1233,78 @@ def test_spilled_filter_keeps_unsampled_probe_key(tmp_path):
         assert rt.stats()["total_spilled_bytes"] > 0 and rt.stats()["spilled_bytes"] == 0
 
 
+def spill_write_tables():
+    # Partitions flush many times, with uneven sizes, nulls and strings.
+    n = 800000
+    build = pa.table({"k": [None if i % 509 == 0 else 7 if i % 11 == 0 else i for i in range(n)],
+                      "v": [None if i % 13 == 0 else f"build-{i}" for i in range(n)]})
+    probe = pa.table({"k": [None if i % 211 == 0 else i * 3 for i in range(n)],
+                      "u": [f"probe-{i}" for i in range(n)]})
+    return probe, build
+
+
+@pytest.mark.parametrize("how", ["inner", "full"])
+def test_spilled_join_order_with_parallel_writes(tmp_path, how):
+    duckdb = pytest.importorskip("duckdb")
+    probe, build = spill_write_tables()
+    with duckdb.connect() as db:
+        db.register("p", probe)
+        db.register("b", build)
+        expected = db.sql(f"SELECT u, v FROM p {how} JOIN b ON p.k = b.k ORDER BY u, v").to_arrow_table()
+    previous = None
+    for workers, io_threads in ((1, 1), (8, 1), (8, 4), (8, 8)):
+        with make_runtime(cpu_threads=workers, io_threads=io_threads, spill_directory=tmp_path.resolve()) as rt, \
+                qe.Session(rt) as s:
+            query = s.from_arrow(probe).join(s.from_arrow(build), "k", how=how).select("u", "v")
+            actual = pa.table(query.stream(memory_limit="64 MiB"))
+            assert actual.sort_by([("u", "ascending"), ("v", "ascending")]).equals(expected)
+            assert previous is None or actual.equals(previous)
+            previous = actual
+            stats = rt.stats()
+            assert stats["total_spilled_bytes"] > 0 and stats["spilled_bytes"] == 0
+            assert stats["peak_working_bytes"] <= 64 << 20 and not list(tmp_path.iterdir())
+
+
+def test_parallel_spill_writes_stop_at_the_quota(tmp_path):
+    probe, build = spill_write_tables()
+    for quota in ("64 KiB", "3 MiB", "9 MiB"):
+        with make_runtime(cpu_threads=8, io_threads=4, spill_directory=tmp_path.resolve(),
+                          max_spill_bytes=quota) as rt, qe.Session(rt) as s:
+            with pytest.raises(qe.ResourceLimitError, match="spill"):
+                s.from_arrow(probe).join(s.from_arrow(build), "k").collect(memory_limit="64 MiB")
+            stats = rt.stats()
+            assert stats["spilled_bytes"] == stats["working_live_bytes"] == stats["active_reserved_bytes"] == 0
+            assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("side", ["build", "probe"])
+def test_cancel_parallel_spill_writes(tmp_path, side):
+    import threading
+
+    probe, build = spill_write_tables()
+    spilling = threading.Event()
+    with make_runtime(cpu_threads=8, io_threads=4, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
+        def batches(table):
+            for batch in table.to_batches(max_chunksize=8192) * 50:
+                yield batch
+                if rt.stats()["spilled_bytes"]:
+                    spilling.set()
+
+        def source(name, table):
+            return pa.RecordBatchReader.from_batches(table.schema, batches(table)) if name == side else table
+
+        joined = s.from_arrow(source("probe", probe)).join(s.from_arrow(source("build", build)), "k", how="semi")
+        with joined.stream(memory_limit="64 MiB") as stream:
+            assert spilling.wait(15)
+            s.cancel()
+            with pytest.raises(qe.CancelledError):
+                while True:
+                    next(stream)
+        stats = rt.stats()
+        assert stats["spilled_bytes"] == stats["working_live_bytes"] == stats["active_reserved_bytes"] == 0
+        assert not list(tmp_path.iterdir())
+
+
 @pytest.mark.parametrize("workers", [1, 8])
 def test_recursive_spill_keeps_left_hits_between_build_chunks(tmp_path, workers):
     # These distinct integer keys share every recursive bucket. The final

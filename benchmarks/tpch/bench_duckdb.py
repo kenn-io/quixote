@@ -78,7 +78,7 @@ def main() -> None:
                 normalize=harness.normalize_sql_result,
             )
     report = harness.build_report(
-        engine="duckdb",
+        engine="duckdb-metadata-cache" if args.parquet_metadata_cache else "duckdb",
         version=duckdb.__version__,
         data_dir=data_dir,
         threads=args.threads,
