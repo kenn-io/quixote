@@ -6,8 +6,7 @@
 #include <iostream>
 #include <latch>
 #include <map>
-#include <numeric>
-#include <set>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -423,6 +422,11 @@ void TestReadTwice(std::size_t workers) {
   CHECK(Sorted(ToRows(engine.session.Sql("SELECT n FROM r UNION ALL SELECT n FROM r WHERE n = 4",
                                          {{"r", once()}}).Collect())) ==
         Rows({{1}, {2}, {2}, {3}, {3}, {4}, {4}, {4}, {4}}));
+  // The seed and another part of the query read the same stream.
+  const auto stream = engine.session.FromSource(std::make_shared<BatchesSource>(table));
+  const auto recursion = QueryAccess::Iterate(stream, engine.Reading("SELECT n + 1 FROM w WHERE n < 4"), false);
+  CHECK(ToRows(engine.session.Sql("SELECT count(*) FROM r JOIN s ON r.n = s.n", {{"r", recursion}, {"s", stream}}).Collect()) ==
+        Rows({{1 + 2}}));
   engine.CheckIdle();
 }
 
@@ -505,6 +509,9 @@ void TestErrors() {
   Throws(ErrorCode::Invalid, "same session", [&] {
     QueryAccess::Iterate(engine.Sql(kOne), [&](const Query&) { return another.Sql(kOne); }, false);
   });
+  std::optional<Query> escaped;
+  QueryAccess::Iterate(engine.Sql(kOne), [&](const Query& working) { escaped = working; return working; }, false);
+  Throws(ErrorCode::Internal, "outside its step", [&] { escaped->Collect(); });
   // An error in a later round reaches the caller, and the session stays usable.
   Throws(ErrorCode::Invalid, "", [&] {
     engine.UnionAll(kOne, "SELECT CAST(CASE WHEN n < 4 THEN '5' ELSE 'x' END AS BIGINT) FROM w").Collect();

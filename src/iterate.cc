@@ -16,9 +16,8 @@ bool AnyPart(const QueryData& plan, const std::function<bool(const QueryData&)>&
   std::unordered_set<const QueryData*> seen;  // a plan can use one part many times
   const auto visit = [&](auto& self, const QueryData& node) -> bool {
     if (!seen.insert(&node).second) return false;
-    if (node.left) return match(node) || self(self, *node.left) || (node.right && self(self, *node.right));
-    if (const auto& inner = node.input->iterate) return self(self, *inner->seed) || self(self, *inner->step);
-    return match(node);
+    if (node.IsRecursion()) return self(self, *node.left) || self(self, *node.input->iterate->step);
+    return match(node) || (node.left && self(self, *node.left)) || (node.right && self(self, *node.right));
   };
   return visit(visit, plan);
 }
@@ -28,10 +27,11 @@ std::atomic<uint64_t>& RoundRowsPerContext() {
   return rows;
 }
 
-Iteration::Iteration(std::shared_ptr<const IteratePlan> plan, std::shared_ptr<OutputState> output, Schema schema,
-                     size_t contexts, uint64_t limit, std::optional<uint64_t> quota)
-    : plan_(std::move(plan)), output_(std::move(output)), schema_(std::move(schema)), contexts_(contexts),
-      limit_(limit), quota_(quota), held_(contexts), team_(contexts) {
+Iteration::Iteration(std::shared_ptr<const IteratePlan> plan, std::shared_ptr<OutputState> seed,
+                     std::shared_ptr<OutputState> output, Schema schema, size_t contexts, uint64_t limit,
+                     std::optional<uint64_t> quota)
+    : plan_(std::move(plan)), seed_(std::move(seed)), output_(std::move(output)), schema_(std::move(schema)),
+      contexts_(contexts), limit_(limit), quota_(quota), held_(contexts), team_(contexts) {
   if (plan_->distinct) set_plan_ = BindDistinct(BindInput(schema_));
   AnyPart(*plan_->step, [&](const QueryData& part) {
     if (part.left) return false;
@@ -89,6 +89,7 @@ InvokeResult Iteration::Invoke(QueryState& query, size_t context) {
 InvokeResult Iteration::Between(QueryState& query, size_t context) {
   auto result = InvokeResult::Ready;
   switch (phase_) {
+    case Phase::Seed: result = TakeSeed(query); break;
     case Phase::Open:
       // Other contexts can end the round before this returns, so it is the last step here.
       Open(query, context);
@@ -114,26 +115,41 @@ size_t Iteration::RoundContexts() const {
   return std::clamp<uint64_t>(rows / RoundRowsPerContext() + 1, 1, contexts_);
 }
 
+InvokeResult Iteration::TakeSeed(QueryState& query) {
+  if (!resource_) {
+    resource_ = std::make_shared<BudgetResource>(query.budget());
+    batches_.emplace(resource_.get());
+  }
+  for (auto result = InvokeResult::Waiting;; result = InvokeResult::Ready) {
+    std::optional<Batch> batch;
+    bool blocked = false, finished;
+    {
+      std::lock_guard lock(seed_->mutex);
+      batch = seed_->TakeBatch(&blocked);
+      finished = seed_->finished;
+    }
+    if (blocked) query.Wake();
+    if (batch) {
+      batches_->push_back(std::move(*batch));
+      continue;
+    }
+    if (!finished) return result;
+    const auto batches = std::move(*batches_);
+    EndRound(query, batches);
+    return InvokeResult::Ready;
+  }
+}
+
 void Iteration::Open(QueryState& query, size_t context) {
-  if (!resource_) resource_ = std::make_shared<BudgetResource>(query.budget());
   const auto contexts = team_.load(std::memory_order_relaxed);
   auto working = plan_->outer;
-  if (seeded_) {
-    working.push_back({plan_->working, *rows_});
-    rows_.reset();
-  }
+  working.push_back({plan_->working, *rows_});
+  rows_.reset();
+  if (!step_plan_) step_plan_ = PlanQuery(*plan_->step, contexts_);
   auto round = std::make_unique<Round>();
   round->output->internal_sink = true;
-  if (seeded_ && !step_plan_) step_plan_ = PlanQuery(*plan_->step, contexts_);
-  round->pipeline = PrepareRound(seeded_ ? *step_plan_ : PlanQuery(*plan_->seed, contexts_), working, round->output,
-                                 contexts, limit_);
+  round->pipeline = PrepareRound(*step_plan_, working, round->output, contexts, limit_);
   round->invocations.resize(contexts);
-  {
-    std::lock_guard lock(mutex_);
-    if (stopped_) return;  // The gate stays closed.
-    cancel_ = round->pipeline.cancel_sources;
-    stop_ = round->pipeline.stop;
-  }
   const bool others = contexts > 1 || context;
   round_ = std::move(round);
   phase_ = Phase::Run;
@@ -142,25 +158,25 @@ void Iteration::Open(QueryState& query, size_t context) {
 }
 
 void Iteration::Retire(QueryState& query) {
-  {
-    std::lock_guard lock(mutex_);
-    cancel_ = stop_ = {};
-  }
-  auto table = std::move(round_->output->table);
+  const auto table = std::move(*round_->output->table);
   round_.reset();
-  given_ = table->num_rows();
-  if (plan_->distinct) {
-    rows_ = std::move(table);
-    next_batch_ = 0;
-    phase_ = Phase::Absorb;
-    return;
+  EndRound(query, table.batches());
+}
+
+void Iteration::EndRound(QueryState& query, std::span<const Batch> batches) {
+  std::pmr::vector<Batch> rows(resource_.get());
+  rows.reserve(batches.size());
+  given_ = 0;
+  for (const auto& batch : batches) {
+    if (!batch.num_rows()) continue;
+    // The step's columns can have other names, and the seed's can exclude nulls.
+    rows.push_back(MakeSinkBatch(query.budget(), schema_, batch.num_rows(), Columns(batch)));
+    given_ += batch.num_rows();
   }
-  // The step's columns can have other names, and the seed's can exclude nulls.
-  std::pmr::vector<Batch> batches(resource_.get());
-  batches.reserve(table->batches().size());
-  for (const auto& batch : table->batches())
-    if (batch.num_rows()) batches.push_back(MakeSinkBatch(query.budget(), schema_, batch.num_rows(), Columns(batch)));
-  SetRows(std::move(batches));
+  if (!plan_->distinct) return SetRows(std::move(rows));
+  batches_ = std::move(rows);
+  next_batch_ = 0;
+  phase_ = Phase::Absorb;
 }
 
 // Adds the rows of a round to the set, which drops those that it holds.
@@ -170,32 +186,30 @@ void Iteration::Absorb(QueryState& query) {
     scratch_->query = &query;
     set_.Init(resource_.get(), set_plan_);
   }
-  const auto batches = rows_->batches();
-  if (next_batch_ < batches.size()) {
-    const auto& batch = batches[next_batch_++];
+  if (next_batch_ < batches_->size()) {
+    const auto& batch = (*batches_)[next_batch_++];
     for (uint64_t begin = 0; begin < batch.num_rows(); begin += kBatchRows)
       AccumulateGroups(*scratch_, set_plan_, Columns(batch), begin, std::min(kBatchRows, batch.num_rows() - begin), {},
                        *set_.state);
     return;
   }
-  rows_.reset();
-  added_.emplace(resource_.get());
+  batches_->clear();
   phase_ = Phase::Reduce;
 }
 
 // The groups that Absorb added are the rows of the round.
 void Iteration::Reduce(QueryState& query) {
   const auto& groups = *set_.state;
-  if (reduced_ == groups.size()) return SetRows(std::move(*added_));
+  if (reduced_ == groups.size()) return SetRows(std::move(*batches_));
   const auto budget = query.budget();
   const auto count = SetCountBatchRows(groups, reduced_, std::min<size_t>(kBatchRows, groups.size() - reduced_),
                                        SetBatchByteTarget(budget->state()->limit));
-  added_->push_back(ReduceGroups(budget, resource_.get(), set_plan_, groups, reduced_, count));
+  batches_->push_back(ReduceGroups(budget, resource_.get(), set_plan_, groups, reduced_, count));
   reduced_ += count;
 }
 
 void Iteration::SetRows(std::pmr::vector<Batch> batches) {
-  added_.reset();
+  batches_.reset();
   // An empty seed does not end it: a step can make a row from no rows, such as a count.
   const bool step = std::exchange(seeded_, true);
   if (step && batches.empty()) return Finish();
@@ -237,24 +251,5 @@ void Iteration::Finish() {
   std::lock_guard lock(output_->mutex);
   output_->finished = true;
   output_->Notify();
-}
-
-void Iteration::Cancel() const {
-  std::function<void()> cancel;
-  {
-    std::lock_guard lock(mutex_);
-    cancel = cancel_;
-  }
-  if (cancel) cancel();
-}
-
-void Iteration::Stop() {
-  std::function<void()> stop;
-  {
-    std::lock_guard lock(mutex_);
-    stopped_ = true;
-    stop = stop_;
-  }
-  if (stop) stop();
 }
 }  // namespace quixote::detail

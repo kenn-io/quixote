@@ -3,7 +3,6 @@
 #include <atomic>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <vector>
 #include "grouping.h"
@@ -14,17 +13,18 @@ namespace quixote::detail {
 // A recursion: the rows of `seed`, then those of `step`, which runs in rounds. Each round reads
 // the rows that the round before it added, and the first round to add none is the last.
 struct IteratePlan {
-  std::shared_ptr<const QueryData> seed, step;
+  JoinChild seed;
+  std::shared_ptr<const QueryData> step;
   // What `step` reads as the rows of the round before.
   std::shared_ptr<Input> working;
   // Leave out a row that is there already. Nulls are equal.
   bool distinct;
-  // The rows that the recursions around this one are at, which its seed and step can read too.
+  // The rows that the recursions around this one are at, which its step can read too.
   std::vector<WorkingTable> outer;
 };
 
-// Whether `match` accepts a part of `plan`. It does not see the recursions in the plan themselves, but
-// the parts of their seeds and steps.
+// Whether `match` accepts a part of `plan`. It does not see a recursion in the plan itself, but the parts
+// of its seed and step.
 bool AnyPart(const QueryData& plan, const std::function<bool(const QueryData&)>& match);
 
 // How many rows a round has for each context that runs it. They are those that the step reads from
@@ -32,19 +32,17 @@ bool AnyPart(const QueryData& plan, const std::function<bool(const QueryData&)>&
 // in a small round.
 std::atomic<uint64_t>& RoundRowsPerContext();
 
-// Runs a recursion as one stage of a query, on the contexts and the budget of that query. A round
-// is a pipeline of its own. It is over when it has all of its rows, no context is inside it and
-// none of its reads is in flight. One context at a time then does the work between two rounds.
+// Runs a recursion as one stage of a query, on the contexts and the budget of that query. The seed
+// comes from the stages before it. Each round is a pipeline of its own. It is over when it has all of
+// its rows, no context is inside it and none of its reads is in flight. One context at a time then
+// does the work between two rounds.
 class Iteration {
  public:
   // `quota` is the number of rows that the consumer needs, if that is known.
-  Iteration(std::shared_ptr<const IteratePlan> plan, std::shared_ptr<OutputState> output, Schema schema,
-            size_t contexts, uint64_t limit, std::optional<uint64_t> quota);
+  Iteration(std::shared_ptr<const IteratePlan> plan, std::shared_ptr<OutputState> seed,
+            std::shared_ptr<OutputState> output, Schema schema, size_t contexts, uint64_t limit,
+            std::optional<uint64_t> quota);
   InvokeResult Invoke(QueryState& query, size_t context);
-  // The query is over, or nobody reads the output any more. Both end the reads of the round that runs,
-  // and any thread can call them.
-  void Cancel() const;
-  void Stop();
 
  private:
   struct Round {
@@ -53,14 +51,16 @@ class Iteration {
     // Each context runs its own copy, as in a query.
     std::vector<Invocation> invocations;
   };
-  enum class Phase { Open, Run, Absorb, Reduce, Emit, Done };
+  enum class Phase { Seed, Open, Run, Absorb, Reduce, Emit, Done };
 
   bool Enter();
   bool Leave();
   InvokeResult Between(QueryState& query, size_t context);
   size_t RoundContexts() const;
+  InvokeResult TakeSeed(QueryState& query);
   void Open(QueryState& query, size_t context);
   void Retire(QueryState& query);
+  void EndRound(QueryState& query, std::span<const Batch> batches);
   void Absorb(QueryState& query);
   void Reduce(QueryState& query);
   InvokeResult Emit(QueryState& query);
@@ -68,7 +68,7 @@ class Iteration {
   void Finish();
 
   const std::shared_ptr<const IteratePlan> plan_;
-  const std::shared_ptr<OutputState> output_;
+  const std::shared_ptr<OutputState> seed_, output_;
   const Schema schema_;
   const size_t contexts_;
   const uint64_t limit_;
@@ -88,12 +88,13 @@ class Iteration {
   // waking them costs more than most rounds.
   std::atomic<size_t> team_;
   // True while the work between two rounds waits for a context. Whoever sets it to false owns
-  // everything below, up to the lock.
+  // everything below.
   std::atomic<bool> between_{true};
-  Phase phase_ = Phase::Open;
+  Phase phase_ = Phase::Seed;
   std::optional<QueryPlan> step_plan_;
   std::shared_ptr<BudgetResource> resource_;
-  // The rows that the last round added, and before Absorb those that it gave.
+  // The rows of a round: those that it gave, until Absorb or SetRows has them, and those that it added.
+  std::optional<std::pmr::vector<Batch>> batches_;
   std::optional<Table> rows_;
   size_t next_batch_ = 0;
   uint64_t given_ = 0;
@@ -102,11 +103,6 @@ class Iteration {
   BoundPlan set_plan_;
   GroupContext set_;
   std::optional<KernelScratch> scratch_;
-  std::optional<std::pmr::vector<Batch>> added_;
   size_t reduced_ = 0;
-
-  mutable std::mutex mutex_;
-  std::function<void()> cancel_, stop_;  // of the round that runs
-  bool stopped_ = false;
 };
 }  // namespace quixote::detail

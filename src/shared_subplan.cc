@@ -288,7 +288,7 @@ bool HasSharedWork(const QueryData& node) {
 // computed values too, e.g. SUM(price * quantity). Do not evaluate a
 // throwing expression that both branches pruned or guarded by a filter.
 bool NeedsValues(const QueryData& parent, const QueryData& child) {
-  if (parent.right || child.plan->aggregate || child.plan->single_row || !child.plan->order.empty()) return true;
+  if (parent.right || parent.IsRecursion() || child.plan->aggregate || child.plan->single_row || !child.plan->order.empty()) return true;
   const auto& next = *parent.plan;
   const bool reduces_rows = next.aggregate && next.predicates == child.plan->predicates;
   if (!reduces_rows && !std::ranges::all_of(child.plan->predicates,
@@ -331,11 +331,10 @@ size_t OrderDependentStages(const BoundPlan& plan) {
 
 // Whether the node itself is where a second evaluation could differ: it reads a stream
 // source, which can be read once, or a host's table, whose rows may differ when it is
-// opened again, or it adds an order-dependent stage to its input. A recursion differs if
-// a part of it does. Every other node repeats its rows when its inputs do.
+// opened again, or it adds an order-dependent stage to its input, or the step of a recursion
+// does one of these. Every other node repeats its rows when its inputs do.
 bool EvaluatesOnce(const QueryData& node) {
-  if (const auto& plan = node.input->iterate; plan && !node.left)
-    return AnyPart(*plan->seed, EvaluatesOnce) || AnyPart(*plan->step, EvaluatesOnce);
+  if (node.IsRecursion()) return AnyPart(*node.input->iterate->step, EvaluatesOnce);
   if (!node.left) return node.input->source || node.input->open;
   return !node.right && OrderDependentStages(*node.plan) > OrderDependentStages(*node.left->plan);
 }
@@ -378,7 +377,7 @@ class SharedPlanner {
     for (auto it = order_.rbegin(); it != order_.rend(); ++it) {
       const auto& node = **it;
       auto& use = uses_.at(&node);
-      const bool required = use.once && !(!node.left && !node.input->iterate && use.streams_to_union);
+      const bool required = use.once && !(!node.left && use.streams_to_union);
       use.share = use.readers > 1 &&
           (required || (!use.probe && HasSharedWork(node) &&
                         (node.read_whole || (optional && !use.streams_to_union && use.needs_values))));
@@ -411,6 +410,13 @@ class SharedPlanner {
             join->right = std::move(right);
             result.input = std::make_shared<Input>(join->schema, std::move(join));
           }
+        }
+      } else if (node->IsRecursion()) {
+        auto seed = uses_.at(node->left.get()).result;
+        if (seed.input != node->left->input) {
+          auto recursion = std::make_shared<IteratePlan>(*node->input->iterate);
+          recursion->seed = std::move(seed);
+          result.input = std::make_shared<Input>(node->input->schema, std::move(recursion));
         }
       } else if (node->left) {
         const auto& parent = uses_.at(node->left.get()).result;
@@ -492,6 +498,7 @@ class RoundPlan {
             JoinChild{std::move(left), set->left.plan}, JoinChild{std::move(right), set->right.plan}, set->kind));
     } else if (input->iterate) {
       auto plan = std::make_shared<IteratePlan>(*input->iterate);
+      plan->seed.input = Copy(plan->seed.input);
       plan->outer.assign(working_.begin(), working_.end());
       copy = std::make_shared<Input>(input->schema, std::move(plan));
     }
@@ -510,7 +517,7 @@ QueryPlan PlanQuery(const QueryData& data, size_t contexts) {
   // A union drives one branch at a time. Its repeated one-shot inputs replay
   // on demand, including when the first branch is an unbounded stream.
   QueryPlan plan{{data.input, data.plan}, {}, RuntimeAccess::Ledger(data.binding)->spill != nullptr};
-  if (data.input->join || data.input->set_op) {
+  if (data.input->join || data.input->set_op || data.input->iterate) {
     SharedPlanner planner;
     planner.Visit(data);
     if (planner.has_repeated_node) {

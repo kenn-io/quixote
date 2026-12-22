@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "column_pruning.h"
+#include "iterate.h"
 #include "scan_predicate.h"
 #include "window.h"
 #include <algorithm>
@@ -248,6 +249,7 @@ struct Remaps {
 bool ReadsHostTable(const Input& input) {
   if (input.join) return ReadsHostTable(*input.join->left.input) || ReadsHostTable(*input.join->right.input);
   if (input.set_op) return ReadsHostTable(*input.set_op->left.input) || ReadsHostTable(*input.set_op->right.input);
+  if (input.iterate) return ReadsHostTable(*input.iterate->seed.input);
   return input.open != nullptr;
 }
 
@@ -296,6 +298,10 @@ ColMask AnalyzeChild(const JoinChild& child, const ColMask& out_needed, Demand& 
       (void)AnalyzeChild(set_op.right, all, demand);
       input_kept = std::move(all);
     }
+  } else if (child.input->iterate) {
+    ColMask all(child.input->schema.fields.size(), 1);
+    (void)AnalyzeChild(child.input->iterate->seed, all, demand);
+    input_kept = std::move(all);
   } else {
     if (child.input->open) {
       auto& table = demand.tables[child.input.get()];
@@ -547,6 +553,14 @@ PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed, const 
       input_map = BuildSlots(input_kept);
       input_changed = true;
     }
+  } else if (child.input->iterate) {
+    // The step can read any column of the rows before it.
+    input_kept.assign(child.input->schema.fields.size(), 1);
+    input_map = BuildSlots(input_kept);
+    auto recursion = std::make_shared<IteratePlan>(*child.input->iterate);
+    recursion->seed = PruneChild(recursion->seed, input_kept, remaps).child;
+    pruned_input = std::make_shared<Input>(child.input->schema, std::move(recursion));
+    input_changed = true;
   } else {
     input_kept.assign(child.input->schema.fields.size(), 1);
     input_map = BuildSlots(input_kept);
@@ -581,7 +595,8 @@ PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed, const 
 void PruneColumns(JoinChild& root, std::vector<SharedProducer>& producers) {
   const bool host_tables = ReadsHostTable(*root.input) ||
       std::ranges::any_of(producers, [](const auto& p) { return ReadsHostTable(*p.input); });
-  if (!host_tables && producers.empty() && !root.plan->upstream && !root.input->join && !root.input->set_op) return;
+  if (!host_tables && producers.empty() && !root.plan->upstream && !root.input->join && !root.input->set_op &&
+      !root.input->iterate) return;
 
   const ColMask root_need(root.plan->schema.fields.size(), 1);
   Demand demand;
