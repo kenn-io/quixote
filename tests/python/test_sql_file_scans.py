@@ -24,7 +24,9 @@ def path(tmp_path):
 @pytest.fixture
 def session(path):
     with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as s:
-        s.register("t", path)
+        # References share a scan when they spell the path alike. On Windows str(path) has
+        # backslashes, so register the spelling that the statements below use.
+        s.register("t", path.as_posix())
         s.execute("CREATE VIEW by_group AS SELECT g, sum(v) AS total FROM t GROUP BY g")
         yield s
 
