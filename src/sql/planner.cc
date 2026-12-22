@@ -194,6 +194,17 @@ detail::FileFormatSqlHooks FormatHooks(PlannerState& st, std::string_view format
   return hooks;
 }
 
+// Each reference gets its own query node, so sharing a scan does not make its readers
+// look like one repeated subplan.
+Query ScanFiles(PlannerState& st, const detail::FileFormatSqlHooks& hooks, const std::string& format,
+                const std::vector<std::string>& paths) {
+  auto& scan = st.file_scans[{format, paths}];
+  if (scan) return detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(scan));
+  Query q = hooks.scan(st.session, paths);
+  scan = detail::QueryAccess::Data(q).input->scan;
+  return q;
+}
+
 // Thrown only during InferParameterTypes when a table function path parameter has no bound
 // value yet, after recording its expected Utf8 type.
 struct UnboundTableParam {};
@@ -377,7 +388,7 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
   if (const auto* t = std::get_if<detail::TableCatalogEntry>(&obj.payload)) return read(st.session.FromTable(t->table));
   if (const auto* r = std::get_if<detail::QueryCatalogEntry>(&obj.payload)) return read(r->query);
   if (const auto* p = std::get_if<detail::FileCatalogEntry>(&obj.payload)) {
-    return read(FormatHooks(st, p->format, pos).scan(st.session, p->paths));
+    return read(ScanFiles(st, FormatHooks(st, p->format, pos), p->format, p->paths));
   }
   const auto& v = std::get<detail::ViewCatalogEntry>(obj.payload);
   const std::string view_key = detail::FoldAscii(obj.catalog) + "." + detail::FoldAscii(obj.schema) + "." +
@@ -1086,8 +1097,7 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
       const auto format = fn.starts_with("read_") ? fn.substr(5) : std::string();
       if (!KnownFileFormat(format)) Fail(ref.pos, "unknown table function: " + ref.name, ErrorCode::NotImplemented);
       const auto hooks = FormatHooks(st, format, ref.pos);
-      auto paths = ExtractFilePaths(st, ref, format);
-      Query q = hooks.scan(st.session, paths);
+      Query q = ScanFiles(st, hooks, format, ExtractFilePaths(st, ref, format));
       std::vector<ColumnRef> cols;
       const auto* aliases = ref.column_aliases.empty() ? nullptr : &ref.column_aliases;
       q = RenameToFresh(st, q, ref.alias.empty() ? fn : ref.alias, cols, aliases);
