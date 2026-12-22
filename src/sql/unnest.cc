@@ -450,12 +450,15 @@ struct KeyedTable {
 std::optional<KeyedTable> PlanKeyedTable(PlannerState& st, const TableRefAst& ref, Relation& left, OuterScope& scope) {
   const auto& sub = *ref.subquery;
   if (!std::holds_alternative<SelectAst>(sub.body)) return std::nullopt;
+  auto& from = st.laterals[ref.subquery].from;
+  const auto find_reads = [&] { return FindOuterReads(sub, *from, left.columns, false); };
+  if (from && find_reads().columns.empty()) return std::nullopt;  // before its WITH is planned for nothing
   const CteScope ctes = scope.PlanCtes(sub);
-  if (!st.laterals[ref.subquery].from) {
-    auto from = scope.PlanFrom(sub);
-    st.laterals[ref.subquery].from = std::move(from.columns);
+  if (!from) {
+    auto planned = scope.PlanFrom(sub);
+    from = std::move(planned.columns);
   }
-  const auto reads = FindOuterReads(sub, *st.laterals[ref.subquery].from, left.columns, false);
+  const auto reads = find_reads();
   if (reads.columns.empty()) return std::nullopt;
   const Domain domain = MakeDomain(st, left, reads.columns);
   Rows rows = PlanRows(st, sub, reads, domain);

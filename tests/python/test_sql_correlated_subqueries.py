@@ -370,15 +370,17 @@ def test_subquery_that_joins_by_equality_or_reads_nothing(session, db, sql):
 
 # Planning a level more than once would double the work with each one: 2^24 steps here. In the second
 # form, z is an alias for the tables on the left, and a column of the LATERAL table once that has joined.
-@pytest.mark.parametrize("inner, outer, ids", [
-    ("x{i}.k = x{o}.k AND l.z > 1", "l.z > 1", [2, 3]),
-    ("z > 2", "z > 2", [1, 2, 3]),
+@pytest.mark.parametrize("subquery, inner, outer, ids", [
+    ("{sql}", "x{i}.k = x{o}.k AND l.z > 1", "l.z > 1", [2, 3]),
+    ("{sql}", "z > 2", "z > 2", [1, 2, 3]),
+    ("WITH c AS ({sql}) SELECT z FROM c", "l.z > 2", "l.z > 2", [1, 2, 3]),
+    ("WITH c AS ({sql}) SELECT z FROM c WHERE z = x{i}.k", "l.z > 2", "l.z > 2", [3]),
 ])
-def test_lateral_inside_lateral_plans_each_level_once(session, inner, outer, ids):
+def test_lateral_inside_lateral_plans_each_level_once(session, subquery, inner, outer, ids):
     sql = "SELECT k AS z FROM x"
     for i in range(24, 0, -1):
-        sql = f"SELECT x{i}.k AS z FROM x x{i}, LATERAL ({sql}) l WHERE {inner.format(i=i, o=i - 1)}"
-    rows = session.sql(f"SELECT x0.k AS id, x0.k AS z FROM x x0, LATERAL ({sql}) l WHERE {outer}").collect()
+        sql = f"SELECT x{i}.k AS z FROM x x{i}, LATERAL ({subquery.format(sql=sql, i=i)}) l WHERE {inner.format(i=i, o=i - 1)}"
+    rows = session.sql(f"SELECT x0.k AS id, x0.k AS z FROM x x0, LATERAL ({subquery.format(sql=sql, i=0)}) l WHERE {outer}").collect()
     assert sorted(set(pa.table(rows)["id"].to_pylist())) == ids
 
 
