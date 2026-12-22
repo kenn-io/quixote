@@ -245,10 +245,14 @@ const ColumnRef* ResolveColumn(const std::vector<ColumnRef>& cols, std::string_v
                                std::string_view name, Position pos, bool allow_missing = false);
 
 // AST structural inspection helpers:
+bool IsAggregateCall(const ExprAst& ast);  // the call itself, not its arguments, and not one with OVER
 bool ContainsAggregate(const ExprAst& ast);
 bool ContainsWindow(const ExprAst& ast);
 // Whether a call by this lowercase name without OVER is an aggregate.
 bool IsAggregateName(std::string_view fn);
+// The frame of a window, or the default one. `order_type` is the type of its first order key.
+WindowFrame BindWindowFrame(PlannerState& st, const WindowAst& spec, const std::vector<ColumnRef>& cols,
+                            std::optional<Type> order_type);
 bool ContainsSubquery(const ExprAst& ast);
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b);
 std::string ExprDefaultName(const ExprAst& ast, const std::vector<ColumnRef>& cols);

@@ -40,6 +40,9 @@ int64_t FloatKey(Float value) {
 }
 Vector EvaluateExprOp(const BoundExpr&, const Vector&, const Vector&, const Vector&, uint64_t,
                       Selection, KernelScratch::Slot&);
+// A numeric lane as a floating-point number.
+double NumericValue(Int128 lane, Type type);
+Moments MergeMoments(Moments left, uint64_t left_count, const Moments& right, uint64_t right_count);
 inline int FloatCompare(double a, double b) {
   if (std::isnan(a) || std::isnan(b)) return int(std::isnan(a)) - int(std::isnan(b));
   return (a > b) - (a < b);

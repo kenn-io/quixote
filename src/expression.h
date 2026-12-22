@@ -126,6 +126,10 @@ enum class Op {
   RowNumber,
   Rank,
   DenseRank,
+  // The ones from here on read a value. ExprNode::length is 1 where they pass over nulls.
+  FirstValue,
+  LastValue,
+  NthValue,
   Lag,
   Lead,
   StructPack,
@@ -307,7 +311,8 @@ BoundPlan BindLimit(const BoundPlan& input, uint64_t rows, uint64_t offset = 0);
 BoundPlan BindSingleRow(const BoundPlan& input);
 BoundPlan BindSort(const BoundPlan& input, const std::vector<SortKey>& keys);
 BoundPlan BindWindow(const BoundPlan&, const std::vector<std::string>& partitions,
-                     const std::vector<SortKey>& order, const std::vector<Expr>& expressions);
+                     const std::vector<SortKey>& order, const std::vector<Expr>& expressions,
+                     const WindowFrame& frame = {});
 BoundPlan BindGroupBy(const BoundPlan&, const std::vector<Expr>& keys,
                       const std::vector<Expr>& aggregates);
 struct ScanProjection {

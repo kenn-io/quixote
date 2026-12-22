@@ -22,6 +22,8 @@ bool FiniteMoments(const Moments& m) {
   return std::isfinite(m.mean) && std::isfinite(m.m2);
 }
 
+}  // namespace
+
 // Chan's merge for two nonempty partials. A singleton infinity has zero m2
 // until a second observation makes both moments undefined.
 Moments MergeMoments(Moments left, uint64_t left_count, const Moments& right, uint64_t right_count) {
@@ -33,6 +35,10 @@ Moments MergeMoments(Moments left, uint64_t left_count, const Moments& right, ui
   left.m2 += right.m2 + delta * (delta * weight) * left_count;
   return FiniteMoments(left) ? left : kUndefinedMoments;
 }
+
+double NumericValue(Int128 lane, Type type) { return Number(lane, type); }
+
+namespace {
 
 double RoundHalfToEven(double x) noexcept {
   // |x| >= 2^52 has no fractional part in IEEE-754 binary64.
