@@ -238,6 +238,13 @@ Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
 
 const ColumnRef* ResolveColumn(const std::vector<ColumnRef>& cols, std::string_view qualifier,
                                std::string_view name, Position pos, bool allow_missing = false);
+// The column that a reference names in `cols`, by its name or as a field of a struct column named
+// by the qualifier. The nearest query that has either decides. Null if there is none, or several.
+struct NamedColumn {
+  const ColumnRef* column = nullptr;
+  bool field = false;
+};
+NamedColumn FindColumn(const std::vector<ColumnRef>& cols, const ExprAst& ast);
 // True when a reference names something in `cols`: any column with that name (even an
 // ambiguous one) or, for qualifier.name, a struct column named by the qualifier. Such a
 // reference belongs to that scope; an ambiguous one is reported when it is bound there.
@@ -245,7 +252,6 @@ bool ScopeHas(const std::vector<ColumnRef>& cols, const ExprAst& ast);
 
 // AST structural inspection helpers:
 bool IsAggregateCall(const ExprAst& ast);  // not one with OVER
-bool AggregateOfNoRowsIsZero(const ExprAst& call);  // for COUNT, where others are NULL
 bool ContainsAggregate(const ExprAst& ast);
 bool ContainsWindow(const ExprAst& ast);
 bool ContainsSubquery(const ExprAst& ast);
@@ -330,6 +336,36 @@ struct OuterReads {
   std::vector<ColumnRef> scope;
 };
 OuterReads FindOuterReads(PlannerState& st, const QueryAst& sub, const std::vector<ColumnRef>& outer);
+
+// The distinct combinations of outer columns that a subquery is planned for.
+struct KeyColumn {
+  std::string outer, inner;  // physical names in the outer relation and in the domain
+  Type type;
+  bool nullable;
+};
+struct Domain {
+  Relation rel;                 // the outer columns read, under their own names, one level out
+  std::vector<KeyColumn> keys;  // identify one of its rows
+};
+// Rows of a subquery for each row of a domain, which is one of the tables in its FROM.
+struct DomainRows {
+  const Domain& domain;
+  std::vector<std::string> keys;  // the columns that hold the domain's keys, in the stage planned last
+  bool single = false;            // at most one row for each row of the domain
+};
+Relation PlanSelectForDomain(PlannerState& st, const SelectAst& sel, const QueryAst& q, DomainRows& rows);
+// What planning a SELECT for a domain adds, each after the names of the SELECT are resolved:
+// every window function works on the rows of one domain row,
+void PartitionByDomain(ExprAst& ast, const Domain& domain);
+// an aggregate that reads only outer columns is not one of this query,
+void RejectOuterAggregates(const ExprAst& ast, const std::vector<ColumnRef>& cols);
+// a subquery reads only grouped columns of `before`, the columns before grouping,
+void CheckGroupedReads(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& before, const GroupEnv& group);
+// the one row that an aggregate has without input is there for each domain row,
+void RestoreEmptyGroups(PlannerState& st, Relation& rel, const DomainRows& rows, const GroupEnv& group);
+// and LIMIT and OFFSET count the rows of one domain row.
+Query LimitForDomain(PlannerState& st, const Query& query, const std::vector<std::string>& keys,
+                     std::vector<SortKey> order, std::optional<uint64_t> limit, uint64_t offset);
 
 // A subquery's rows for each distinct combination of the outer columns it reads. `query` selects
 // them by equality with columns added to the outer relation, a form that every kind of subquery

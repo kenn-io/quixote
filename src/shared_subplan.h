@@ -49,8 +49,9 @@ struct QueryData {
   std::shared_ptr<const QueryData> left, right;
   using BindUnary = std::function<BoundPlan(const BoundPlan&)>;
   BindUnary bind;
-  // One of the readers of this node takes all of its rows before it gives any. The node can
-  // then be shared even if a LIMIT elsewhere in the query could stop another reader early.
+  // One of the readers of this node takes all of its rows before it gives any. Nothing is lost
+  // by evaluating it once in full, even under a LIMIT or in one arm of a UNION ALL, where another
+  // reader could stop early or give its first rows sooner.
   bool read_whole = false;
   static std::shared_ptr<QueryData> Derive(std::shared_ptr<const QueryData> parent, BindUnary bind);
 };

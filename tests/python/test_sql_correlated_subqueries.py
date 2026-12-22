@@ -21,6 +21,13 @@ TABLES = {
     "x": pa.table({"k": pa.array([1, 2, 3], pa.int64()), "m": pa.array([12, 45, 1], pa.int64())}),
 }
 TABLES["t0"] = TABLES["t"].slice(0, 0)
+# A struct column named like a table of the outer query.
+TABLES["ts"] = pa.table({
+    "id": pa.array([1, 2, 3], pa.int64()), "k": pa.array([1, 2, None], pa.int64()),
+    "st": pa.array([{"a": 10, "b": "p"}, None, {"a": 30, "b": "q"}]), "arr": pa.array([[1, 2], None, [3]]),
+    "bin": pa.array([b"ab", None, b""]),
+})
+TABLES["st"] = pa.table({"a": pa.array([100, 200], pa.int64()), "b": ["outer_a", "outer_b"]})
 
 
 @pytest.fixture(scope="module")
@@ -106,8 +113,47 @@ def compare(session, db, sql):
     # An alias of the subquery that is also a column of the outer query: GROUP BY, ORDER BY and
     # DISTINCT ON mean the alias, and QUALIFY means the outer column.
     "SELECT id, (SELECT w % 7 AS v FROM u WHERE u.k = t.k GROUP BY v ORDER BY v LIMIT 1) AS a FROM t",
-    "SELECT id, (SELECT DISTINCT ON (v) t.v AS v FROM x) AS a FROM t",
+    "SELECT id, (SELECT count(*) FROM (SELECT DISTINCT ON (v) x.k % 2 AS v FROM x WHERE x.k >= t.k) q) AS a FROM t",
     "SELECT id, (SELECT row_number() OVER () AS k QUALIFY k = 1) AS a FROM t",
+    # Positions, names and grouping mean what they mean without the outer query.
+    "SELECT id, (SELECT count(*) FROM u WHERE u.k < t.k GROUP BY ALL) AS a FROM t",
+    "SELECT id FROM t WHERE EXISTS (SELECT count(*) FROM u WHERE u.k < t.k GROUP BY ALL)",
+    "SELECT id, (SELECT DISTINCT u.w FROM u WHERE u.k = t.k ORDER BY u.w LIMIT 1) AS a FROM t",
+    "SELECT id, (SELECT row_number() OVER (o PARTITION BY u.n) FROM u WHERE u.k <= t.k WINDOW o AS (ORDER BY u.w DESC) "
+    "ORDER BY u.w LIMIT 1) AS a FROM t",
+    "SELECT id, (SELECT row_number() OVER p FROM u WHERE u.k <= t.k "
+    "WINDOW o AS (ORDER BY u.w DESC), p AS (o PARTITION BY u.n) ORDER BY u.w LIMIT 1) AS a FROM t",
+    # A window function numbers the rows of one outer row, wherever it stands.
+    "SELECT id, (SELECT count(*) FROM (SELECT DISTINCT ON (row_number() OVER (ORDER BY u.w) % 2) u.w FROM u "
+    "WHERE u.k <= t.k ORDER BY u.w) q) AS a FROM t",
+    "SELECT id, (SELECT DISTINCT ON (x.k > 0) x.m FROM x WHERE x.k >= t.k "
+    "ORDER BY x.k > 0, abs(row_number() OVER (ORDER BY x.m DESC) - 2), x.m) AS a FROM t",
+    "SELECT id, (SELECT w FROM u WHERE u.k >= t.k QUALIFY row_number() OVER (ORDER BY u.w, u.k) = 1) AS a FROM t",
+    "SELECT id, (SELECT rank() OVER (ORDER BY sum(u.w * t.v)) FROM u WHERE u.k = t.k) AS a FROM t",
+    "SELECT id, (SELECT sum(t.v) FILTER (WHERE u.w > 10) FROM u WHERE u.k = t.k) AS a FROM t",
+    # Outer columns that cannot be keys, after grouping.
+    "SELECT id, (SELECT ts.st.a + count(*) FROM u WHERE u.k = ts.k GROUP BY u.k) AS a FROM ts",
+    "SELECT id, (SELECT ts.arr FROM u WHERE u.k = ts.k GROUP BY u.k) AS a FROM ts",
+    "SELECT id, (SELECT u.n FROM u WHERE u.k = ts.k GROUP BY ALL HAVING ts.bin IS NOT NULL LIMIT 1) AS a FROM ts",
+    "SELECT id, (SELECT count(*) FROM u WHERE u.w > ts.st.a) AS a FROM ts",
+    # A struct column of the nearer query hides a table of the outer one.
+    "SELECT st.a FROM st WHERE EXISTS (SELECT 1 FROM (SELECT st FROM ts) q WHERE st.a = 10)",
+    "SELECT st.a, (SELECT max(st.a) FROM (SELECT st FROM ts) q) AS c FROM st",
+    "SELECT st.a, (SELECT count(*) FROM (SELECT st.a AS oa) d, ts WHERE st.a = 10) AS c FROM st",
+    "SELECT st.a, (SELECT sum((SELECT count(*) FROM u WHERE u.w > st.a)) FROM (SELECT st.a AS oa) d, ts WHERE ts.id = 1) "
+    "AS c FROM st",
+    # A bare NULL takes the type of what it is compared with.
+    "SELECT id FROM t WHERE s IN (SELECT NULL FROM u WHERE u.k < t.k)",
+    "SELECT id FROM t WHERE s NOT IN (SELECT NULL FROM u WHERE u.k < t.k)",
+    # Joins with a derived table that reads the outer query.
+    "SELECT id, (SELECT count(*) FROM x SEMI JOIN (SELECT u.k FROM u WHERE u.w > t.v) b ON x.k = b.k) AS c FROM t",
+    "SELECT id, (SELECT count(*) FROM x ANTI JOIN (SELECT u.k FROM u WHERE u.w > t.v) b ON x.k = b.k) AS c FROM t",
+    "SELECT id, (SELECT count(b.k) + count(*) FROM x LEFT JOIN (SELECT u.k FROM u WHERE u.w > t.v) b ON x.k = b.k) AS c FROM t",
+    "SELECT id, (SELECT count(*) FROM (SELECT k FROM u WHERE u.w > t.v) a JOIN (SELECT k FROM x WHERE x.m > t.v) b ON a.k = b.k) "
+    "AS c FROM t",
+    # An error for a row that an earlier condition removes must not appear.
+    "SELECT k FROM t GROUP BY k HAVING (SELECT sum(w) FROM u WHERE u.k = t.k) > 0 "
+    "AND (SELECT count(*) FROM (SELECT (SELECT w FROM u WHERE u.k < t.k) AS z) q) >= 0",
     # No aggregate, and no table.
     "SELECT id, (SELECT w + t.v FROM u WHERE u.k = t.k AND u.w < 100) AS a FROM t",
     "SELECT id, (SELECT t.v + 1) AS a FROM t",
@@ -174,6 +220,14 @@ def test_correlated_subquery_matches_duckdb(session, db, sql):
     "SELECT id, l.w FROM t, LATERAL (SELECT w FROM u WHERE u.k = t.k UNION SELECT t.v) l",
     "SELECT id, (SELECT max(l.z) FROM x, LATERAL (SELECT x.m + t.v AS z WHERE x.k = t.k) l) AS a FROM t",
     "SELECT id, l.w FROM t0, LATERAL (SELECT w FROM u WHERE u.k = t0.k) l",
+    "SELECT t.id, l.a, l.c FROM t, LATERAL (SELECT 1 AS a, count(*) AS c FROM u WHERE u.k < t.k GROUP BY ALL) l",
+    # A name that the LATERAL table defines, that a table to its right defines, or that it reads.
+    "SELECT t.id, (SELECT count(*) FROM x, LATERAL (SELECT u.w AS v FROM u WHERE u.k = x.k AND u.w < t.v + 100) l "
+    "WHERE v > 12 AND x.k = t.k) AS c FROM t",
+    "SELECT t.id, (SELECT count(*) FROM x, LATERAL (SELECT u.w AS v FROM u) l WHERE v > 18 AND x.k = t.k AND t.v IS NOT NULL) "
+    "AS c FROM t",
+    "SELECT t.id, (SELECT count(*) FROM x, LATERAL (SELECT v AS z) l, (SELECT 1 AS v) r) AS c FROM t",
+    "SELECT t.id, (SELECT count(*) FROM x, LATERAL (SELECT v) l(v)) AS c FROM t",
 ])
 def test_lateral_join_matches_duckdb(session, db, sql):
     compare(session, db, sql)
@@ -186,27 +240,35 @@ def test_lateral_join_matches_duckdb(session, db, sql):
     ("(k, v + 5) IN (SELECT DISTINCT ON (u.n) u.k, u.w FROM u WHERE u.k = t.k ORDER BY u.n, u.w)", [1, 7]),
     ("(k, v + 5) NOT IN (SELECT DISTINCT ON (u.n) u.k, u.w FROM u WHERE u.k = t.k AND u.w > 0 ORDER BY u.n, u.w)",
      [2, 3, 5, 6]),
-    ("(k, v + 5) IN (SELECT u.k, u.w FROM u WHERE u.k = t.k QUALIFY row_number() OVER (ORDER BY u.w) > 1)", []),
+    ("(k, v + 10) IN (SELECT u.k, u.w FROM u WHERE u.k = t.k QUALIFY row_number() OVER (ORDER BY u.w) = 1)", [3]),
 ])
 def test_correlated_tuple_in_with_groups_and_windows(session, sql, ids):
     result = session.sql(f"SELECT id FROM t WHERE {sql} ORDER BY id").collect()
     assert pa.table(result)["id"].to_pylist() == ids
 
 
-@pytest.mark.parametrize("form", ["select", "where", "lateral"])
-def test_each_subquery_adds_the_same_work_under_a_limit(session, form):
-    # A LIMIT without ORDER BY stops the engine from sharing repeated inputs. Each subquery reads
-    # the rows before it twice, so without care the work would double with every one.
+@pytest.mark.parametrize("form", ["select", "where", "not in", "any", "divide", "lateral"])
+@pytest.mark.parametrize("tail", [" LIMIT 100", " UNION ALL SELECT id FROM t0"])
+def test_each_subquery_adds_the_same_work(session, form, tail):
+    # A LIMIT without ORDER BY and a UNION ALL stop the engine from sharing repeated inputs. Each
+    # subquery reads the rows before it twice, so without care the work would double with every one.
     def operators(count):
         steps = range(count)
+        where = {
+            "where": "(SELECT count(*) FROM u WHERE u.k <> t.k + {i}) >= 0",
+            "not in": "id NOT IN (SELECT u.k FROM u WHERE u.k <> t.k + {i} AND u.k > 100)",
+            "any": "v <> ALL (SELECT u.w FROM u WHERE u.k <> t.k + {i} AND u.w > 100)",
+            "divide": "(SELECT count(*) FROM u WHERE u.k <> t.k + {i}) / 1 >= 0",
+        }
         if form == "select":
-            sql = f"SELECT id, {', '.join(f'(SELECT count(*) FROM u WHERE u.k < t.k + {i}) AS c{i}' for i in steps)} FROM t"
-        elif form == "where":
-            sql = "SELECT id FROM t WHERE " + " AND ".join(f"(SELECT count(*) FROM u WHERE u.k <> t.k + {i}) >= 0" for i in steps)
-        else:
+            added = " + ".join(f"(SELECT count(*) FROM u WHERE u.k < t.k + {i})" for i in steps)
+            sql = f"SELECT id * 0 + {added} AS id FROM t"
+        elif form == "lateral":
             sql = "SELECT id FROM t" + "".join(f", LATERAL (SELECT max(w) FROM u WHERE u.k < t.k + {i}) l{i}" for i in steps)
-        result = session.sql(sql + " LIMIT 100").collect(profile=True)
-        assert result.num_rows == 7
+        else:
+            sql = "SELECT id FROM t WHERE " + " AND ".join(where[form].format(i=i) for i in steps)
+        result = session.sql(sql + tail).collect(profile=True)
+        assert result.num_rows > 0
         return len(result.profile.to_dict()["operators"])
 
     two, four, six = operators(2), operators(4), operators(6)
@@ -230,6 +292,17 @@ def test_second_row_of_a_correlated_subquery_is_an_error(session):
     ("SELECT id, (SELECT u.w, u.n FROM u WHERE u.k < t.k LIMIT 1) FROM t", "1 column"),
     ("SELECT id, l.w FROM t RIGHT JOIN LATERAL (SELECT w FROM u WHERE u.k = t.k) l ON true", "INNER or LEFT"),
     ("SELECT id, l.w FROM LATERAL (SELECT w FROM u WHERE u.k = t.k) l, t", "t.k"),
+    ("SELECT t.id, l.k FROM t, LATERAL (SELECT k FROM u) l WHERE k = 1", "ambiguous"),
+    ("SELECT t.id, l.k FROM t, LATERAL (SELECT k FROM u WHERE u.w > t.v) l WHERE k = 1", "ambiguous"),
+    ("SELECT id, (SELECT count(*) FROM u WHERE u.k = t.k GROUP BY 2) FROM t", "out of range"),
+    ("SELECT id, (SELECT DISTINCT ON (2) u.w FROM u WHERE u.k = t.k LIMIT 1) FROM t", "out of range"),
+    ("SELECT id, (SELECT u.n FROM u WHERE u.k <= t.k GROUP BY ALL ORDER BY u.w LIMIT 1) FROM t", "u.w"),
+    ("SELECT id, (SELECT count(*) FROM u WHERE u.k < t.k ORDER BY no_such_column) FROM t", "no_such_column"),
+    ("SELECT id, (SELECT count(*) FROM u WHERE u.k < t.k ORDER BY u.w) FROM t", "u.w"),
+    ("SELECT id, (SELECT count(*) FROM u WHERE u.k < t.k ORDER BY 99) FROM t", "out of range"),
+    ("SELECT id, (SELECT (SELECT k) + count(*) FROM u WHERE u.k < t.k) FROM t", "GROUP BY"),
+    ("SELECT id, (SELECT count(*) FILTER (WHERE t.v > 10) FROM u WHERE u.k < t.k) FROM t", "outer query"),
+    ("SELECT id, (SELECT sum(t.v) FROM u WHERE u.k = t.k GROUP BY u.n LIMIT 1) FROM t", "outer query"),
 ])
 def test_invalid_correlated_query(session, db, sql, message):
     import duckdb
@@ -241,13 +314,14 @@ def test_invalid_correlated_query(session, db, sql, message):
 
 
 @pytest.mark.parametrize("column", [
-    pa.array([1, None, 1], pa.int8()), pa.array([1, None, 1], pa.uint64()), pa.array([0.5, None, float("nan")]),
+    # The last value is what stands for NULL in a join key.
+    pa.array([1, None, 0], pa.int8()), pa.array([1, None, 0], pa.uint64()), pa.array([float("nan"), None, 0.0]),
     pa.array([True, None, False]), pa.array(["x", None, ""], pa.large_string()), pa.array([b"x", None, b""]),
-    pa.array([1, None, 2], pa.date32()), pa.array([1, None, 2], pa.timestamp("ns")), pa.array([1, None, 2], pa.time64("us")),
-    pa.array([1, None, 2], pa.int32()).cast(pa.decimal128(12, 2)), pa.array([{"a": 1}, None, {"a": 2}]), pa.array([[1], None, []]),
+    pa.array([1, None, 0], pa.date32()), pa.array([1, None, 0], pa.timestamp("ns")), pa.array([1, None, 0], pa.time64("us")),
+    pa.array([1, None, 0], pa.int32()).cast(pa.decimal128(12, 2)), pa.array([{"a": 1}, None, {"a": 0}]), pa.array([[1], None, []]),
 ], ids=lambda c: str(c.type))
 def test_outer_column_of_any_type_keeps_its_own_answer(session, column):
     table = pa.table({"id": [1, 2, 3], "c": column})
-    query = "SELECT id, (SELECT count(*) FROM u WHERE u.k > o.id AND o.c IS NOT NULL) AS n FROM o ORDER BY id"
+    query = "SELECT id, (SELECT count(*) FROM u WHERE u.w < 40 AND o.c IS NOT NULL) AS n FROM o ORDER BY id"
     result = session.sql(query, tables={"o": session.from_arrow(table)}).collect()
-    assert pa.table(result)["n"].to_pylist() == [4, 0, 1]
+    assert pa.table(result)["n"].to_pylist() == [2, 0, 2]

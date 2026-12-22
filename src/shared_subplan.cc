@@ -375,8 +375,8 @@ class SharedPlanner {
       auto& use = uses_.at(&node);
       const bool required = use.once && !(!node.left && use.streams_to_union);
       use.share = use.readers > 1 &&
-          (required || ((optional || node.read_whole) && !use.probe && !use.streams_to_union && use.needs_values &&
-                        HasSharedWork(node)));
+          (required || (!use.probe && HasSharedWork(node) &&
+                        (node.read_whole || (optional && !use.streams_to_union && use.needs_values))));
       for (const auto* input : {node.left.get(), node.right.get()}) {
         if (!input) continue;
         auto& upstream = uses_.at(input);

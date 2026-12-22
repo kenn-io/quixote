@@ -28,9 +28,6 @@ bool IsAggregateName(std::string_view fn) {
          fn == "any_value" || fn == "first";
 }
 
-// Which aggregates are 0 and not NULL when they have no input.
-bool CountsRows(std::string_view fn) { return fn == "count"; }
-
 bool IsWindowOnlyName(std::string_view fn) {
   return fn == "row_number" || fn == "rank" || fn == "dense_rank" || fn == "lag" || fn == "lead" ||
          fn == "percent_rank" || fn == "cume_dist" || fn == "ntile";
@@ -481,31 +478,28 @@ void BindOuterRefsToPhysical(ExprAst& ast, const std::vector<ColumnRef>& inner_c
   }
   if (ast.kind == ExprKind::Column && ast.physical.empty()) {
     if (ScopeHas(inner_cols, ast) || !ScopeHas(outer_cols, ast)) return;
-    if (const auto* oc = ResolveColumn(outer_cols, ast.qualifier, ast.text, ast.pos, true)) {
-      ast.physical = oc->physical;
-      return;
-    }
-    if (!ast.qualifier.empty()) {
-      if (const auto* sc = ResolveColumn(outer_cols, "", ast.qualifier, ast.pos, true);
-          sc && sc->type.id() == TypeId::kStruct) {
-        ExprAst column;
-        column.kind = ExprKind::Column;
-        column.pos = ast.pos;
-        column.text = sc->name;
-        column.physical = sc->physical;
-        ExprAst field;
-        field.kind = ExprKind::String;
-        field.pos = ast.pos;
-        field.text = ast.text;
-        ExprAst access;
-        access.kind = ExprKind::Call;
-        access.pos = ast.pos;
-        access.text = "struct_field";
-        access.extra = ast.extra;  // e.g. the field name of a struct_pack(name := ...) argument
-        access.args = {std::move(column), std::move(field)};
-        ast = std::move(access);
+    if (const auto [sc, is_field] = FindColumn(outer_cols, ast); sc) {
+      if (!is_field) {
+        ast.physical = sc->physical;
         return;
       }
+      ExprAst column;
+      column.kind = ExprKind::Column;
+      column.pos = ast.pos;
+      column.text = sc->name;
+      column.physical = sc->physical;
+      ExprAst field;
+      field.kind = ExprKind::String;
+      field.pos = ast.pos;
+      field.text = ast.text;
+      ExprAst access;
+      access.kind = ExprKind::Call;
+      access.pos = ast.pos;
+      access.text = "struct_field";
+      access.extra = ast.extra;  // e.g. the field name of a struct_pack(name := ...) argument
+      access.args = {std::move(column), std::move(field)};
+      ast = std::move(access);
+      return;
     }
     (void)ResolveColumn(outer_cols, ast.qualifier, ast.text, ast.pos, false);  // ambiguous in the outer scope
     return;
@@ -692,8 +686,6 @@ bool ReferencesAny(const ExprAst& ast, const std::vector<ColumnRef>& target_cols
 bool IsAggregateCall(const ExprAst& ast) {
   return ast.kind == ExprKind::Call && !ast.window && IsAggregateName(detail::FoldAscii(ast.text));
 }
-
-bool AggregateOfNoRowsIsZero(const ExprAst& call) { return CountsRows(detail::FoldAscii(call.text)); }
 
 bool ContainsAggregate(const ExprAst& ast) {
   if (IsAggregateCall(ast)) return true;
@@ -1223,11 +1215,12 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
 
   Expr raw_agg = CountRows();
   Type result_type = Type::Int64;
-  const bool is_count = CountsRows(fn);
+  bool is_count = false;
   bool defer_type = false;
   std::vector<size_t> untyped_params;
 
   if (fn == "count") {
+    is_count = true;
     result_type = Type::Int64;
     if (ast.args.size() == 1 && ast.args[0].kind == ExprKind::Star) {
       if (ast.flag) Fail(ast.pos, "COUNT(DISTINCT *) is invalid");
@@ -1698,20 +1691,13 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         Fail(ast.pos, "column '" + (ast.qualifier.empty() ? ast.text : ast.qualifier + "." + ast.text) +
                           "' must appear in the GROUP BY clause or be used in an aggregate function");
       }
-      const auto* c = ResolveColumn(cols, ast.qualifier, ast.text, ast.pos, true);
-      if ((!c || c->level) && !ast.qualifier.empty()) {
-        // Fallback: struct_col.field when qualifier matches an unqualified struct column.
-        if (const auto* sc = ResolveColumn(cols, "", ast.qualifier, ast.pos, true); sc && (!c || sc->level < c->level)) {
-          if (sc->type.id() == TypeId::kStruct) {
-            const auto target_f = detail::FoldAscii(ast.text);
-            for (const auto& f : sc->type.fields()) {
-              if (detail::FoldAscii(f.name) == target_f) {
-                return {Col(sc->physical).StructField(f.name), f.type, false, nullptr};
-              }
-            }
-            Fail(ast.pos, "struct column '" + sc->name + "' has no field '" + ast.text + "'");
-          }
+      const auto [c, field] = FindColumn(cols, ast);
+      if (field) {
+        const auto target_f = detail::FoldAscii(ast.text);
+        for (const auto& f : c->type.fields()) {
+          if (detail::FoldAscii(f.name) == target_f) return {Col(c->physical).StructField(f.name), f.type, false, nullptr};
         }
+        Fail(ast.pos, "struct column '" + c->name + "' has no field '" + ast.text + "'");
       }
       if (!c) {
         if (IsNiladicCurrentDate(ast)) return {Lit(st.StatementDate()), Type::Date32, false, nullptr};
@@ -3440,6 +3426,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     const bool use_inner = strict_null_rejecting_parent && !sel.having &&
                            IsAbsentGroupGuaranteedNull(sel.items[0].expr);
     const JoinType jtype = use_inner ? JoinType::Inner : JoinType::Left;
+    if (use_inner) rel.added.reset();
     const bool flip = !st.inferred_params &&
                       EstimateCardinality(rel.query) < EstimateCardinality(grouped_inner);
     rel.query = flip
@@ -3910,10 +3897,10 @@ bool NonNullInValues(const Relation& outer, const Relation& inner) {
 // Decorrelate top-level IN / NOT IN subquery conjunct with exact 3VL semantics.
 std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, const ExprAst& in_ast) {
   const bool negated = in_ast.flag;
+  if (negated && in_ast.args[0].kind == ExprKind::Tuple) return DecorrelateTupleInMark(st, rel, in_ast, true);
   JoinableSubquery joinable(st, rel, *in_ast.subquery, SubqueryUse::Comparison);
   const auto& sub = joinable.query();
   if (in_ast.args[0].kind == ExprKind::Tuple) {
-    if (negated) return DecorrelateTupleInMark(st, rel, in_ast, true);
     const auto& raw_tuple = in_ast.args[0].args;
     const size_t arity = raw_tuple.size();
     std::vector<ExprAst> probe_elems;
@@ -4937,11 +4924,12 @@ ExprAst DecorrelateQuantifiedMark(PlannerState& st, Relation& rel, const ExprAst
 
 ExprAst RewriteScalarsInExpr(PlannerState& st, Relation& rel, const ExprAst& expr,
                              const ExprAst* top_conjunct, bool allow_subqueries) {
-  // Each of these joins one value to every row and keeps the rows as they are.
+  // Each of these joins one value to every row and keeps the rows as they are, unless it says
+  // otherwise by clearing `added`.
   auto add_column = [&](auto decorrelate) {
     KeepOuterRows(rel);
     ExprAst column = decorrelate();
-    rel.added->after = rel.query;
+    if (rel.added) rel.added->after = rel.query;
     return column;
   };
   if (expr.kind == ExprKind::ScalarSubquery) {
