@@ -5,7 +5,7 @@
 #include "quixote/query.h"
 #include "runtime_factory.h"
 #include "sort.h"
-#include "window.h"
+#include "window_frame.h"
 #include <algorithm>
 #include <set>
 #include <utility>
@@ -168,7 +168,46 @@ void DistinctFrameExceedsBudget() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// A long partition is evaluated between checks for cancellation, whichever function reads it.
+void CancelledFrameStops() {
+  using namespace quixote::detail;
+  const Schema schema{{{"v", Type::Int64, false, {}}}, {}};
+  std::vector<Cell> values;
+  for (int64_t i = 0; i < 9000; ++i) values.push_back(i);
+  const std::vector<Batch> batches{FixtureBatch(schema, {values})};
+  const std::vector<size_t> starts{0}, peers{0, values.size()}, partitions{0, 1};
+  auto runtime = MakeTestRuntime({1, 1, 32 << 20});
+  Session session(runtime, 16 << 20);
+  const auto v = Col("v");
+  for (const auto& function : {v.Count().Alias("o"), v.Sum().Alias("o"), v.Min().Alias("o"), v.CountDistinct().Alias("o"),
+                               v.FirstValue(true).Alias("o")}) {
+    const auto plan = BindWindow(BindInput(schema), {}, {}, {function}, {WindowFrame::Unit::Rows, -10000, 10000}).upstream;
+    for (const bool cancel : {false, true}) {
+      std::optional<ErrorCode> error;
+      std::optional<size_t> bytes;
+      auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t) {
+        auto resource = std::make_shared<BudgetResource>(state.budget());
+        WindowFrames frames(resource, state.budget(), schema, *plan->window, 12);
+        if (cancel) session.Cancel();
+        try {
+          bytes = frames.Evaluate(0, plan->schema.fields.back().type, {batches, starts, peers, partitions, 0}, 0, 1, state)
+                      .values.size();
+        } catch (const EngineError& e) {
+          error = e.code();
+        }
+        return cancel ? InvokeResult::Cancelled : InvokeResult::Finished;
+      });
+      try { query->Wait(); } catch (const EngineError&) {}
+      // Counting reads validity in bulk, so it has nothing to interrupt.
+      const bool counts = plan->window->functions.front().op == Op::Count;
+      CHECK(error == (cancel && !counts ? std::optional(ErrorCode::Cancelled) : std::nullopt));
+      CHECK(bytes.has_value() == !error.has_value());
+    }
+  }
+}
+
 int main() {
+  CancelledFrameStops();
   FramesFromCpp();
   FramesAcrossPartitionRanges();
   DistinctFrameExceedsBudget();

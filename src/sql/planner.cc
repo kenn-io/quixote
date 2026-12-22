@@ -2022,6 +2022,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       if (ast.kind == ExprKind::Call && ast.window) {
         bool has_sq = false;
         for (const auto& a : ast.args) has_sq = has_sq || ContainsSubquery(a);
+        if (ast.filter) has_sq = has_sq || ContainsSubquery(*ast.filter);
         for (const auto& p : ast.window->partition_by) has_sq = has_sq || ContainsSubquery(p);
         for (const auto& o : ast.window->order_by) has_sq = has_sq || ContainsSubquery(o.expr);
         if (has_sq) {

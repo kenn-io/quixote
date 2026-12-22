@@ -282,9 +282,9 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
   non-positive `ntile` counts fail at plan time even on empty input; dynamic
   non-positive counts fail at evaluation time on surviving rows.
 - `ROWS`, `RANGE` and `GROUPS` frames take any bounds and `EXCLUDE`. A `RANGE`
-  distance is a number, or an `INTERVAL` for dates, timestamps and times. It may
-  be larger than the key's type can hold, as in PostgreSQL; DuckDB raises an
-  error.
+  distance is a number, or an `INTERVAL` for dates, timestamps and times. As in
+  PostgreSQL, it may be larger than the key's type can hold, where DuckDB raises
+  an error, and `REAL` keys measure it in `DOUBLE`.
 - Window aggregates accept `FILTER (WHERE ...)`, and `count`, `sum` and `avg`
   accept `DISTINCT`. Write `IGNORE NULLS` inside the parentheses, as in
   `last_value(price IGNORE NULLS)`.

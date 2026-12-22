@@ -23,9 +23,9 @@ class FramedFunctions;
 
 // Evaluates the functions of a window that need more than a running aggregate:
 // those with a frame of their own, value functions, and distinct and variance
-// aggregates. A frame's ends only move forward through a partition, apart from a
-// step back where calendar months shorten, so every function follows them with a
-// constant number of steps per row on average.
+// aggregates. A frame's ends move forward through a partition, apart from a short
+// step back where calendar months clamp to the end of a shorter one, so every
+// function follows them with a constant number of steps per row on average.
 class WindowFrames {
  public:
   WindowFrames(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,

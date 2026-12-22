@@ -1409,6 +1409,16 @@ std::optional<Type> UnifyComparisonList(PlannerState& st, BoundVal& probe, std::
   return *typed;
 }
 
+// The value of a constant integer expression, or nullopt for NULL.
+std::optional<int64_t> BindConstInt(PlannerState& st, const ExprAst& ast, const std::string& what) {
+  const auto value = CoerceTo(st, BindExpr(st, ast, {}, nullptr, nullptr, Type::Int64), Type::Int64, ast.pos);
+  if (st.inferred_params && st.params.empty() && value.has_param) return 1;
+  const auto& node = detail::ExprAccess::Get(value.expr);
+  if (node.op == detail::Op::TypedNull) return std::nullopt;
+  if (node.op != detail::Op::Literal) Fail(ast.pos, what + " must be a constant integer");
+  return node.value;
+}
+
 BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
                         GroupEnv* group_env, std::vector<WindowBinding>& windows,
                         std::optional<Type> expected_type = std::nullopt) {
@@ -1520,7 +1530,11 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     if (ast.args.empty() || ast.args.size() > 3) Fail(ast.pos, fn + " requires 1 to 3 arguments");
     auto val = BindExpr(st, ast.args[0], cols, group_env, nullptr, expected_type);
     int64_t offset = 1;
-    if (ast.args.size() >= 2) offset = RequireConstInt(ast.args[1], fn + " offset");
+    if (ast.args.size() >= 2) {
+      const auto constant = BindConstInt(st, ast.args[1], fn + " offset");
+      if (!constant) Fail(ast.args[1].pos, fn + " offset must not be null");
+      offset = *constant;
+    }
     std::optional<Expr> fallback;
     if (ast.args.size() == 3) {
       auto fb = BindExpr(st, ast.args[2], cols, group_env, nullptr,
@@ -1575,9 +1589,9 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
       val = DefaultUntypedNull(st, std::move(val), Type::Int32);
     }
     if (nth) {
-      const auto n = RequireConstInt(ast.args[1], "nth_value position");
-      if (n < 1) return {LitNull(val.type), val.type, false, nullptr};
-      raw_win = val.expr.NthValue(n, ignore_nulls);
+      // No row has a position before the first, or a null one.
+      const auto n = BindConstInt(st, ast.args[1], "nth_value position").value_or(0);
+      raw_win = n < 1 ? LitNull(val.type).FirstValue() : val.expr.NthValue(n, ignore_nulls);
     } else {
       raw_win = fn.starts_with("first") ? val.expr.FirstValue(ignore_nulls) : val.expr.LastValue(ignore_nulls);
     }
@@ -1686,12 +1700,26 @@ FrameBound BindFrameBound(PlannerState& st, const FrameBoundAst& ast, WindowFram
   if (node.op == detail::Op::TypedNull) Fail(pos, "window frame offset must not be null");
   if (node.op != detail::Op::Literal)
     Fail(pos, "window frame offsets must be constants", ErrorCode::NotImplemented);
-  if (node.type.is_floating()) check_sign(!(detail::FloatValue(node.value, node.type) >= 0));
-  else check_sign(node.type.id() == TypeId::Decimal128 ? node.decimal < 0 : node.value < 0);
-  if (!preceding) return std::move(offset.expr);
-  auto negated = FoldConstant(st.session, offset.expr.Negate(), offset.type);
-  if (!negated) Fail(pos, "unsupported window frame offset", ErrorCode::NotImplemented);
-  return std::move(*negated);
+  // Every integer type, signed or not, becomes a signed 64-bit or a decimal distance.
+  if (node.type.is_floating()) {
+    const double distance = detail::FloatValue(node.value, node.type);
+    check_sign(!(distance >= 0));
+    return node.type == Type::Float32 ? LitFloat32(static_cast<float>(preceding ? -distance : distance))
+                                      : Lit(preceding ? -distance : distance);
+  }
+  const bool decimal = node.type.id() == TypeId::Decimal128;
+  if (!decimal && !node.type.integer_bits())
+    Fail(pos, "window frame offset must be a number or an interval", ErrorCode::Type);
+  auto distance = decimal ? node.decimal
+      : node.type == Type::UInt64 ? detail::Int128(static_cast<uint64_t>(node.value)) : detail::Int128(node.value);
+  check_sign(distance < 0);
+  if (preceding) distance = -distance;
+  // Dates count whole days, and none are 2^63 apart.
+  if (!decimal && !numeric_key) distance = std::clamp<detail::Int128>(distance, INT64_MIN, INT64_MAX);
+  if (!decimal && distance >= INT64_MIN && distance <= INT64_MAX) return Lit(static_cast<int64_t>(distance));
+  detail::ExprNode exact{detail::Op::Literal, {}, 0, decimal ? node.type : Type::Decimal128(38, 0)};
+  exact.decimal = distance;
+  return detail::ExprAccess::Make(std::move(exact));
 }
 }  // namespace
 

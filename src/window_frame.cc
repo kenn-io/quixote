@@ -58,21 +58,30 @@ FrameEdge BindInterval(int64_t count, const std::string& unit, const Type& key, 
   return {FrameEdge::Offset, DivideRounding(Int128(count) * it->micros * 1000, tick_nanos, start)};
 }
 
+Int128 IntegerOffset(const ExprNode& literal) {
+  return literal.type == Type::UInt64 ? Int128(static_cast<uint64_t>(literal.value)) : Int128(literal.value);
+}
+
 // A distance between keys that are whole numbers of `key`'s units. The frame holds the
 // keys at least as far as its start and at most as far as its end, so a distance that
 // falls between two keys rounds up for a start and down for an end.
 Int128 ExactDistance(const ExprNode& literal, const Type& key, bool start) {
-  Int128 value = literal.type.id() == TypeId::Decimal128 ? literal.decimal
-               : literal.type == Type::UInt64 ? Int128(static_cast<uint64_t>(literal.value)) : Int128(literal.value);
+  Int128 value = literal.type.id() == TypeId::Decimal128 ? literal.decimal : IntegerOffset(literal);
   int scale = literal.type.id() == TypeId::Decimal128 ? literal.type.scale() : 0;
   if (literal.type.is_floating()) {
-    // The shortest decimal that names the number: 0.1 means a tenth.
-    char text[400];
     const auto number = FloatValue(literal.value, literal.type);
-    const auto end = literal.type == Type::Float32
-        ? std::to_chars(text, std::end(text), static_cast<float>(number), std::chars_format::fixed)
-        : std::to_chars(text, std::end(text), number, std::chars_format::fixed);
+    // No two keys are this far apart.
+    if (std::fabs(number) >= 1e38) return number < 0 ? kInt128Min : kInt128Max;
+    // The shortest decimal that names the number: 0.1 means a tenth. A tiny one keeps
+    // 38 places, the most a key can have, and if nothing is left its sign still rounds.
+    char text[64];
+    const bool tiny = std::fabs(number) < 1e-20;
+    const auto end = tiny ? std::to_chars(text, std::end(text), number, std::chars_format::fixed, 38)
+        : literal.type == Type::Float32
+            ? std::to_chars(text, std::end(text), static_cast<float>(number), std::chars_format::fixed)
+            : std::to_chars(text, std::end(text), number, std::chars_format::fixed);
     const auto parsed = ParseDecimal(std::string_view(text, size_t(end.ptr - text)));
+    if (number != 0 && !parsed.value) return DivideRounding(number < 0 ? -1 : 1, 2, start);
     value = parsed.value;
     scale = parsed.type.scale();
   }
@@ -90,11 +99,10 @@ FrameEdge BindEdge(const FrameBound& bound, WindowFrame::Unit unit, std::span<co
     if (!integer || !bound.unit.empty())
       throw EngineError(ErrorCode::Type, "a ROWS or GROUPS frame offset must be an integer");
     if (!literal.value) return {FrameEdge::CurrentRow};
-    return {FrameEdge::Offset, literal.type == Type::UInt64 ? Int128(static_cast<uint64_t>(literal.value))
-                                                            : Int128(literal.value)};
+    return {FrameEdge::Offset, IntegerOffset(literal)};
   }
   // Peers of the current row need no arithmetic on the key.
-  if (integer && !literal.value) return {FrameEdge::CurrentRow};
+  if (integer && !literal.value && bound.unit.empty()) return {FrameEdge::CurrentRow};
   if (order.size() != 1)
     throw EngineError(ErrorCode::Invalid, "a RANGE frame with an offset requires exactly one order key");
   const auto& key = order.front();
@@ -110,10 +118,10 @@ FrameEdge BindEdge(const FrameBound& bound, WindowFrame::Unit unit, std::span<co
     const double real = literal.type.is_floating() ? FloatValue(literal.value, literal.type)
         : literal.type.id() == TypeId::Decimal128
             ? static_cast<double>(literal.decimal) / static_cast<double>(DecimalPower(literal.type.scale()))
-            : static_cast<double>(literal.value);
+            : static_cast<double>(IntegerOffset(literal));
     return {FrameEdge::Offset, 0, real};
   }
-  if (key.is_date() && integer) return {FrameEdge::Offset, SaturatingMultiply(literal.value, TicksPerDay(key))};
+  if (key.is_date() && integer) return {FrameEdge::Offset, SaturatingMultiply(IntegerOffset(literal), TicksPerDay(key))};
   if (!key.integer_bits() && key.id() != TypeId::Decimal128)
     throw EngineError(ErrorCode::Type, "a RANGE frame offset of this type does not fit an order key of type " +
                                        key.ToString());
@@ -367,8 +375,9 @@ class FrameBounds {
     const auto new_year = FloorQuotient(total, 12);
     const int new_month = static_cast<int>(total - new_year * 12) + 1;
     const auto new_day = std::min<int64_t>(day, DaysInMonth(new_year, new_month));
+    // The first day of the type's range starts before the range does.
     return Int128(DaysFromCivil(new_year, new_month, static_cast<int>(new_day))) * per_day +
-           (ticks - days * per_day);
+           (Int128(ticks) - Int128(days) * per_day);
   }
 
   std::shared_ptr<const BoundFrame> source_;
@@ -382,22 +391,29 @@ class FrameBounds {
   size_t start_ = 0, end_ = 0;     // The peer groups where the last frame began and ended.
 };
 
-// Reports the rows by which each frame differs from the one before it.
+template <class Visit>
+void ForEachIn(RowRange rows, const Interrupt& interrupt, Visit visit) {
+  while (rows.begin < rows.end) {
+    const auto stop = std::min(rows.end, rows.begin + kInterruptRows);
+    for (; rows.begin < stop; ++rows.begin) visit(rows.begin);
+    if (stop < rows.end) interrupt.Check();
+  }
+}
+
+// Reports the rows by which each frame differs from the one before it. Either end can step back.
 class MovingFrame {
  public:
   void Restart(size_t row) { rows_ = {row, row}; }
   template <class Enter, class Leave>
   void Move(RowRange next, const Interrupt& interrupt, Enter enter, Leave leave) {
-    if (next.begin < rows_.begin || next.end < rows_.end || next.begin >= rows_.end) {
-      for (; rows_.begin < rows_.end; ++rows_.begin) leave(rows_.begin);
-      rows_ = {next.begin, next.begin};
+    if (next.begin >= rows_.end || next.end <= rows_.begin) {
+      ForEachIn(std::exchange(rows_, {next.begin, next.begin}), interrupt, leave);
     }
-    while (rows_.end < next.end) {
-      const auto stop = std::min(next.end, rows_.end + kInterruptRows);
-      for (; rows_.end < stop; ++rows_.end) enter(rows_.end);
-      if (stop < next.end) interrupt.Check();
-    }
-    for (; rows_.begin < next.begin; ++rows_.begin) leave(rows_.begin);
+    ForEachIn({next.begin, rows_.begin}, interrupt, enter);
+    ForEachIn({rows_.end, next.end}, interrupt, enter);
+    ForEachIn({rows_.begin, next.begin}, interrupt, leave);
+    ForEachIn({next.end, rows_.end}, interrupt, leave);
+    rows_ = next;
   }
 
  private:
@@ -411,9 +427,9 @@ class CountWindow {
     count_ = 0;
   }
   uint64_t Move(RowRange next, ColumnCursor& entering, ColumnCursor& leaving) {
-    if (next.begin < rows_.begin || next.end < rows_.end || next.begin >= rows_.end) Restart(next.begin);
-    count_ += entering.CountValid(rows_.end, next.end);
-    count_ -= leaving.CountValid(rows_.begin, next.begin);
+    if (next.begin >= rows_.end || next.end <= rows_.begin) Restart(next.begin);
+    count_ += leaving.CountValid(next.begin, rows_.begin) + entering.CountValid(rows_.end, next.end);
+    count_ -= leaving.CountValid(rows_.begin, next.begin) + entering.CountValid(next.end, rows_.end);
     rows_ = next;
     return count_;
   }
@@ -429,35 +445,45 @@ class CountWindow {
 // from the left as they enter. Rows before it are folded from the right, which gives
 // the result for every later start at once. When the frame has left them all behind,
 // the rows that entered since become the new right-to-left part. Each row takes part
-// in at most three folds.
+// in at most four folds.
 //
 // Results for every start are kept for one block of rows only. `seeds_` holds the
 // result at each block boundary, to go on from when the frame's start gets there.
+// `tails_` does the same for the rows that entered. From these a frame that steps back
+// picks up at most a block away, so a side without a bound is not folded again.
 template <class Op>
 class FoldWindow {
  public:
   using Value = typename Op::Value;
   FoldWindow(std::pmr::memory_resource* resource, unsigned block_bits)
-      : block_bits_(block_bits), seeds_(resource), suffix_(resource) {}
+      : block_bits_(block_bits), seeds_(resource), suffix_(resource), tails_(resource) {}
 
   void Restart(size_t row) {
     rows_ = {row, row};
-    split_ = row;
-    tail_ = Op::Identity();
+    seeded_ = row;
+    StartTail();
   }
   template <class Load>
   Value Move(RowRange next, const Interrupt& interrupt, Load load) {
-    if (next.begin < rows_.begin || next.end < rows_.end || next.begin >= rows_.end) Restart(next.begin);
+    if (next.begin == next.end || next.begin >= rows_.end || next.begin < seeded_ || next.end < split_)
+      Restart(next.begin);
+    if (next.end < rows_.end) {
+      const auto block = (next.end - split_) >> block_bits_;
+      rows_.end = split_ + (block << block_bits_);
+      tail_ = tails_[block];
+      tails_.resize(block, Op::Identity());
+    }
+    ForEachIn({rows_.end, next.end}, interrupt, [&](size_t row) {
+      if (!((row - split_) & (BlockRows() - 1))) tails_.push_back(tail_);
+      tail_ = Op::Fold(tail_, load(row));
+    });
+    rows_.end = next.end;
+    // The block at hand may have been filled only as far as the start of a later frame.
+    if (next.begin < rows_.begin) block_ = kNoRow;
     rows_.begin = next.begin;
     if (rows_.begin > split_) {
-      split_ = rows_.end;
-      tail_ = Op::Identity();
+      StartTail();
       Seed(interrupt, load);
-    }
-    while (rows_.end < next.end) {
-      const auto stop = std::min(next.end, rows_.end + kInterruptRows);
-      for (; rows_.end < stop; ++rows_.end) tail_ = Op::Fold(tail_, load(rows_.end));
-      if (stop < next.end) interrupt.Check();
     }
     if (rows_.begin == split_) return tail_;
     const auto distance = split_ - 1 - rows_.begin;
@@ -468,9 +494,16 @@ class FoldWindow {
  private:
   size_t BlockRows() const { return size_t{1} << block_bits_; }
 
+  void StartTail() {
+    split_ = rows_.end;
+    tail_ = Op::Identity();
+    tails_.clear();
+  }
+
   // Block 0 ends at split_, and the others precede it.
   template <class Load>
   void Seed(const Interrupt& interrupt, Load& load) {
+    seeded_ = rows_.begin;
     seeds_.clear();
     seeds_.push_back(Op::Identity());
     const auto last = (split_ - 1 - rows_.begin) >> block_bits_;
@@ -495,9 +528,10 @@ class FoldWindow {
 
   unsigned block_bits_;
   RowRange rows_;
+  size_t seeded_ = 0;  // The first row of the part before split_.
   size_t split_ = 0, block_ = 0;
   Value tail_ = Op::Identity();
-  std::pmr::vector<Value> seeds_, suffix_;
+  std::pmr::vector<Value> seeds_, suffix_, tails_;
 };
 
 class FixedOutput {
@@ -970,18 +1004,21 @@ class DistinctInFrame : public FrameFunction {
     ids_.assign(count, kNull);
     std::pmr::vector<Entry> entries(context_.resource.get());
     entries.reserve(count);
-    for (auto row = rows.begin; row < rows.end; ++row) {
+    ForEachIn(rows, interrupt, [&](size_t row) {
       if (column.Valid(row)) entries.push_back({KeyAt(column, row), row});
-    }
-    interrupt.Check();
-    std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.key < b.key; });
-    interrupt.Check();
+    });
+    size_t compared = 0;
+    std::sort(entries.begin(), entries.end(), [&](const Entry& a, const Entry& b) {
+      if (!(++compared % (16 * kInterruptRows))) interrupt.Check();
+      return a.key < b.key;
+    });
     uint32_t id = 0;
     for (size_t i = 0; i < entries.size(); ++i) {
       id += i && entries[i].key != entries[i - 1].key;
       ids_[entries[i].row - base_] = id;
     }
     const size_t values = entries.empty() ? 0 : size_t(id) + 1;
+    std::pmr::vector<Entry>(entries.get_allocator()).swap(entries);  // Make room for the counts.
     rows_of_.assign(values, 0);
     distinct_ = 0;
     sum_ = {};

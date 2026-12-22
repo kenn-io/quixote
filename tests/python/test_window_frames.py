@@ -167,6 +167,61 @@ def test_month_distance_steps_back_at_the_end_of_a_month():
     assert actual["lo"].to_pylist() == [1, 1, 1, 1, 16, 4]
 
 
+@pytest.mark.parametrize("frame", ["INTERVAL 1 MONTH PRECEDING AND UNBOUNDED FOLLOWING",
+                                   "UNBOUNDED PRECEDING AND INTERVAL 1 MONTH FOLLOWING",
+                                   "INTERVAL 1 MONTH PRECEDING AND INTERVAL 1 MONTH FOLLOWING"])
+def test_frames_that_step_back_match_duckdb(duck, frame):
+    """At the end of each long month both ends of a month's reach step back, over and over."""
+    moments = [datetime(2021 + m // 12, m % 12 + 1, d, h) for m in range(30) for d, h in [(1, 5), (28, 9), (30, 23), (31, 1)]
+               if d <= (28, 30)[m % 12 != 1] or m % 12 in (0, 2, 4, 6, 7, 9, 11)]
+    t = pa.table({"moment": pa.array(moments, pa.timestamp("us")), "v": [(i * 37) % 23 for i in range(len(moments))],
+                  "x": [(i * 29) % 31 / 4 for i in range(len(moments))]})
+    query = f"""SELECT moment, sum(v) OVER w AS s, count(v) OVER w AS n, sum(x) OVER w AS f, min(v) OVER w AS lo,
+        max(x) OVER w AS hi, count(DISTINCT v) OVER w AS d, sum(DISTINCT x) OVER w AS u, first_value(v) OVER w AS b,
+        last_value(v) OVER w AS e FROM t WINDOW w AS (ORDER BY moment RANGE BETWEEN {frame}) ORDER BY moment"""
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        session.register("t", t)
+        actual = pa.table(session.sql(query).collect()).to_pydict()
+    duck.register("months", t)
+    assert actual == duck.sql(query.replace("FROM t", "FROM months")).to_arrow_table().to_pydict()
+
+
+def test_range_offsets_of_any_type_and_size_match_duckdb(duck):
+    t = pa.table({"id": range(4), "k": [0, 1, 2, 10], "u": pa.array([10, 12, 15, 20], pa.uint8()),
+                  "x": [1.0, 2.0, 3.5, 1e20], "m": pa.array([Decimal(n) for n in (0, 1, 2, 10)], pa.decimal128(20, 2))})
+    duck.register("offsets", t)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        session.register("offsets", t)
+        for key, start, end in [
+            ("u", "CAST(3 AS UTINYINT) PRECEDING", "CURRENT ROW"), ("k", "CAST(1 AS UBIGINT) PRECEDING", "CURRENT ROW"),
+            ("x", "CURRENT ROW", "CAST('18446744073709551615' AS UBIGINT) FOLLOWING"),
+            ("k", "1e-40 PRECEDING", "1e-40 FOLLOWING"), ("m", "1e-40 PRECEDING", "1e40 FOLLOWING"),
+            ("k", "1e40 PRECEDING", "1e-25 FOLLOWING"), ("m", "0.5e0 PRECEDING", "1.005e0 FOLLOWING"),
+        ]:
+            check(session, duck, f"SELECT id, count(*) OVER (ORDER BY {key} RANGE BETWEEN {start} AND {end}) AS n "
+                                 "FROM offsets ORDER BY id")
+        # DuckDB adds 1e-40 in floating point, where it vanishes next to 1. No row is that close to itself here.
+        after = session.sql("SELECT count(*) OVER (ORDER BY m RANGE BETWEEN 1e-40 FOLLOWING AND UNBOUNDED FOLLOWING) "
+                            "AS n FROM offsets ORDER BY id")
+        assert pa.table(after.collect())["n"].to_pylist() == [3, 2, 1, 0]
+        # A distance above 2**63 between unsigned keys, and on a date, which DuckDB cannot add.
+        session.register("wide", pa.table({"u": pa.array([0, 5, 2**64 - 1], pa.uint64()),
+                                           "d": [date(2024, 1, 1), date(2024, 1, 2), date(2024, 1, 10)]}))
+        actual = pa.table(session.sql(f"""SELECT count(*) OVER (ORDER BY u RANGE CAST('{2**64 - 5}' AS UBIGINT) PRECEDING) AS a,
+            count(*) OVER (ORDER BY d RANGE BETWEEN CURRENT ROW AND CAST('{2**64 - 1}' AS UBIGINT) FOLLOWING) AS b
+            FROM wide ORDER BY wide.u""").collect())
+        assert actual.to_pydict() == {"a": [1, 2, 2], "b": [3, 2, 1]}
+
+
+def test_month_distance_from_the_first_representable_day():
+    first = pa.array([-9223329600000000000, 0], pa.int64()).cast(pa.timestamp("ns"))
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        session.register("t", pa.table({"at": first}))
+        for frame in ("INTERVAL 1 MONTH PRECEDING", "BETWEEN UNBOUNDED PRECEDING AND INTERVAL 1 MONTH FOLLOWING"):
+            result = session.sql(f"SELECT count(*) OVER (ORDER BY at RANGE {frame}) AS n FROM t").collect()
+            assert pa.table(result)["n"].to_pylist() == ([1, 1] if "UNBOUNDED" not in frame else [1, 2])
+
+
 def test_range_distance_past_the_key_type_reaches_the_partition_edge():
     """PostgreSQL's rule. DuckDB raises an overflow error instead."""
     t = pa.table({"u": pa.array([0, 2, 255], pa.uint8()), "i": pa.array([-2**63, 0, 2**63 - 1], pa.int64())})
@@ -242,6 +297,8 @@ def test_frames_over_groups_and_named_windows_match_duckdb(session, duck):
         "percent_rank() OVER w FROM t WINDOW w AS (ORDER BY id ROWS 1 PRECEDING) ORDER BY id",
         "SELECT id, sum(v) OVER (ORDER BY id ROWS 1 + 1 PRECEDING), sum(v) OVER (ORDER BY id ROWS 1.5 PRECEDING) "
         "FROM t ORDER BY id",
+        "SELECT id, nth_value(v, 1 + 1) OVER w, nth_value(v, NULL) OVER w, lag(v, 1 + 1) OVER w FROM t "
+        "WINDOW w AS (ORDER BY id) ORDER BY id",
     ]:
         check(session, duck, query)
 
@@ -262,6 +319,8 @@ def test_frames_over_groups_and_named_windows_match_duckdb(session, duck):
     ("ORDER BY s RANGE 1 PRECEDING", TypeError),
     ("ORDER BY v RANGE INTERVAL 1 DAY PRECEDING", TypeError),
     ("ORDER BY id ROWS k PRECEDING", NotImplementedError),
+    ("ORDER BY v RANGE INTERVAL 0 DAY PRECEDING", TypeError),
+    ("ORDER BY id RANGE true PRECEDING", TypeError),
     ("framed", ValueError),
     ("framed ROWS 1 PRECEDING", ValueError),
 ])
@@ -275,7 +334,8 @@ def test_invalid_window_modifiers_are_rejected(session):
                  "last_value(DISTINCT v) OVER ()"):
         with pytest.raises(NotImplementedError):
             session.sql(f"SELECT {call} FROM t")
-    for call in ("sum(v IGNORE NULLS) OVER ()", "max(v IGNORE NULLS)", "count(DISTINCT *) OVER ()", "first_value(v)"):
+    for call in ("sum(v IGNORE NULLS) OVER ()", "max(v IGNORE NULLS)", "count(DISTINCT *) OVER ()", "first_value(v)",
+                 "nth_value(v, id) OVER ()", "nth_value(v, 0) OVER (ORDER BY absent)", "lag(v, NULL) OVER ()"):
         with pytest.raises(ValueError):
             session.sql(f"SELECT {call} FROM t")
 
@@ -294,6 +354,11 @@ def test_bound_parameters_as_frame_offsets():
         assert [field.type for field in cur.adbc_prepare(distance)] == [pa.float64()]
         cur.execute(distance, parameters=(0.5,))
         assert cur.fetchall() == [(1,), (2,), (2,), (1,)]
+        cur.adbc_ingest("small", pa.table({"u": pa.array([10, 12, 15, 20], pa.uint8())}))
+        unsigned = "SELECT count(*) OVER (ORDER BY u RANGE ? PRECEDING), nth_value(u, ?) OVER (ORDER BY u) FROM small ORDER BY u"
+        assert [field.type for field in cur.adbc_prepare(unsigned)] == [pa.uint8(), pa.int64()]
+        cur.execute(unsigned, parameters=pa.record_batch({"0": pa.array([3], pa.uint8()), "1": pa.array([2], pa.int64())}))
+        assert cur.fetchall() == [(1, None), (2, 12), (2, 12), (1, 12)]
         for offset in (None, -1):
             with pytest.raises(adbc_dbapi.Error, match="window frame offset must not be"):
                 cur.execute(rows, parameters=(offset, 1))
@@ -321,7 +386,7 @@ def test_python_frames():
     assert window(v.first_value(), qe.rows_between(-1, None)) == [10, 10, None, 30, 40]
     assert window(v.first_value(ignore_nulls=True), qe.rows_between(-1, None)) == [10, 10, 30, 30, 40]
     assert window(v.last_value(ignore_nulls=True), None) == [10, 10, 30, 40, 50]
-    assert window(v.nth_value(2), None) == [None] * 5
+    assert window(v.nth_value(3), None) == [None, None, 30, 30, 30]
     assert window(v.nth_value(2, ignore_nulls=True), None) == [None, None, 30, 30, 30]
     assert window(v.lag(ignore_nulls=True), None) == [None, 10, 10, 30, 40]
     assert window(v.lead(2, default=0, ignore_nulls=True), None) == [40, 40, 50, 0, 0]
@@ -335,6 +400,7 @@ def test_python_frames():
         (lambda: qe.rows_between(-1, 0, exclude="row"), "id", ValueError),
         (lambda: qe.range_between(-1, 0), ["id", "k"], ValueError),
         (lambda: qe.range_between((-1, "fortnight"), 0), "d", ValueError),
+        (lambda: qe.range_between((0, "fortnight"), 0), "d", ValueError),
         (lambda: qe.range_between((-1, "day"), 0), "id", TypeError),
         (lambda: qe.range_between(NAN, 0), "id", ValueError),
     ]:
@@ -356,8 +422,8 @@ def test_nested_values_keep_their_rows():
 
 @pytest.mark.parametrize("workers", [1, 8])
 def test_long_frames_cross_batches_and_partial_result_blocks(workers):
-    """Partitions of 1, 6 and 13k rows, with frames shorter and longer than a block of 4,096 partial results."""
-    size = 20000
+    """Partitions longer than a sorted batch and frames longer than a block of 4,096 partial results."""
+    size = 40000
     ids = list(range(size))
     t = pa.table({"id": ids, "p": pa.array([0] + [1] * 6000 + [2] * (size - 6001), pa.int32()),
                   "v": pa.array([None if i % 7 == 0 else (i * 7919) % 10007 for i in ids], pa.int64())})
