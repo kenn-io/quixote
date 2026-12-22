@@ -324,7 +324,7 @@ class State final : public ScanState {
   // Slots whose output is a string length. Empty if there are none.
   std::pmr::vector<bool> lengths_ = std::pmr::vector<bool>(&resource_);
   bool OutputsLength(size_t slot) const { return !lengths_.empty() && lengths_[slot]; }
-  Column LengthOutput(Context&, size_t slot, uint32_t rows, std::span<const uint32_t> selection);
+  Column LengthOutput(Context&, size_t slot, uint32_t rows, std::optional<std::span<const uint32_t>> selection);
   std::size_t eager_columns_;
   bool late_search_ = false;
   size_t EarlyColumns() const { return eager_columns_ - late_search_; }
@@ -1884,15 +1884,18 @@ std::span<const Column> State::ReadOutput(Context& context, uint32_t rows,
   return output;
 }
 
-// The length of each selected string. A filter may have left its column as
-// dictionary IDs, page offsets or decoded strings.
-Column State::LengthOutput(Context& context, size_t slot, uint32_t rows, std::span<const uint32_t> selection) {
+// The length of each selected string, or of all of them. A filter may have left
+// its column as dictionary IDs, page offsets or decoded strings. Only decoded
+// strings are ever read without a selection.
+Column State::LengthOutput(Context& context, size_t slot, uint32_t rows,
+                           std::optional<std::span<const uint32_t>> selection) {
   auto& reader = context.columns[slot].reader;
   if (slot >= eager_columns_) return reader.ReadLengths(rows, selection, context.levels, context.indices);
   const auto& strings = context.filters[slot];
-  if (context.encoded_filter && reader.CanFilterStrings()) return reader.GatherLengths(strings, selection);
-  OutputColumn output(budget_, {"", Type::Int64, strings.validity.size() != 0, {}}, selection.size());
-  Write(output, Type::Int64, selection.size(), [&](uint64_t i) { return strings.offset + selection[i]; },
+  if (context.encoded_filter && reader.CanFilterStrings()) return reader.GatherLengths(strings, *selection);
+  const size_t count = selection ? selection->size() : rows;
+  OutputColumn output(budget_, {"", Type::Int64, strings.validity.size() != 0, {}}, count);
+  Write(output, Type::Int64, count, [&](uint64_t i) { return strings.offset + (selection ? (*selection)[i] : i); },
         [&](uint64_t row) { return StringOffset(strings, row + 1) - StringOffset(strings, row); },
         [&](uint64_t row) { return bits::GetBit(reinterpret_cast<const uint8_t*>(strings.validity.data()), row); });
   return output.Finish();
@@ -1927,10 +1930,10 @@ ScanOutput State::Hydrate(std::size_t index, uint32_t rows,
       if (c >= eager_columns_ && !context.columns[c].reader.CanBorrow(rows)) { compact = true; break; }
     }
   }
-  if (context.encoded_filter || !lengths_.empty()) compact = true;
+  if (context.encoded_filter) compact = true;
   for (auto c : output_columns_) {
     if (OutputsLength(c)) {
-      output.push_back(LengthOutput(context, c, rows, selection));
+      output.push_back(LengthOutput(context, c, rows, compact ? std::optional(selection) : std::nullopt));
     } else if (context.encoded_filter && c < eager_columns_ && context.columns[c].reader.CanFilterStrings()) {
       output.push_back(context.columns[c].reader.GatherStrings(context.filters[c], selection));
     } else if (c < eager_columns_) {
