@@ -26,6 +26,9 @@ struct ExprAst;
 struct QueryAst;
 struct WindowAst;
 
+// SingleRowValue is made by the planner, never by the parser: its first argument is the
+// value a scalar subquery gave a row and its second how many rows gave it. It is an
+// error only for a row that uses the value.
 enum class ExprKind : uint8_t {
   Column,
   Star,
@@ -49,6 +52,7 @@ enum class ExprKind : uint8_t {
   QuantifiedSubquery,
   Exists,
   ScalarSubquery,
+  SingleRowValue,
   Case,
   Cast,
   Call,

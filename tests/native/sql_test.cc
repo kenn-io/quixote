@@ -501,14 +501,15 @@ void DecorrelationEdgeCaseTests() {
     (void)s.Sql("SELECT (SELECT y FROM clean_sub) AS v").Collect();
   }, ErrorCode::Invalid, "more than one row");
 
-  // 7. EXISTS/IN inside OR/CASE work via mark columns; scalar subqueries inside OR/CASE still throw NotImplemented.
+  // 7. EXISTS, IN and scalar subqueries inside OR/CASE.
   auto or_ex = s.Sql(
       "SELECT id FROM users WHERE id = 3 OR EXISTS (SELECT 1 FROM items WHERE items.uid = users.id) ORDER BY id")
       .Collect();
   CHECK(IntValues(or_ex, 0) == (std::vector<std::optional<int64_t>>{1, 2, 3}));
-  ExpectThrows([&] {
-    (void)s.Sql("SELECT id FROM users WHERE id = 1 OR (SELECT COUNT(*) FROM items WHERE items.uid = users.id) > 0");
-  }, ErrorCode::NotImplemented);
+  auto or_scalar = s.Sql(
+      "SELECT id FROM users WHERE id = 3 OR (SELECT COUNT(*) FROM items WHERE items.uid = users.id) > 1 ORDER BY id")
+      .Collect();
+  CHECK(IntValues(or_scalar, 0) == (std::vector<std::optional<int64_t>>{1, 3}));
   // 8. Parameter inference and execution through mark subqueries (IN and correlated residual EXISTS).
   {
     auto stmt = sql::ParseStatement(
@@ -519,6 +520,17 @@ void DecorrelationEdgeCaseTests() {
     sql::BoundParam p2{.type = Type::Int64, .is_null = false, .int_val = 1};
     auto res = sql::PlanStatement(s, stmt, {}, {p1, p2}).Collect();
     CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{2, 3}));
+  }
+  {
+    // The value of an unguarded and of a guarded scalar subquery gives a parameter its type.
+    auto stmt = sql::ParseStatement(
+        "SELECT id FROM users WHERE id = $1 OR (id > 1 AND (SELECT y FROM clean_sub WHERE y = 2) = $2) ORDER BY id");
+    auto inf = sql::InferParameterTypes(s, stmt);
+    CHECK(inf.size() == 2 && inf[0] == Type::Int64 && inf[1] == Type::Int64);
+    sql::BoundParam p1{.type = Type::Int64, .is_null = false, .int_val = 1};
+    sql::BoundParam p2{.type = Type::Int64, .is_null = false, .int_val = 2};
+    auto res = sql::PlanStatement(s, stmt, {}, {p1, p2}).Collect();
+    CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{1, 2, 3}));
   }
   {
     auto stmt = sql::ParseStatement(

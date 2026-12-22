@@ -2230,20 +2230,14 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     // Decorrelate subqueries inside aggregate arguments or FILTER clauses before grouping.
     auto decorrelate_agg_args = [&](auto& self, ExprAst& ast) -> void {
       if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) return;
-      if (ast.kind == ExprKind::Call && !ast.window) {
-        const auto fn = detail::FoldAscii(ast.text);
-        if (fn == "count" || fn == "sum" || fn == "avg" || fn == "min" || fn == "max" ||
-            fn == "stddev" || fn == "stddev_samp" || fn == "stddev_pop" ||
-            fn == "var_samp" || fn == "variance" || fn == "var_pop" ||
-            fn == "any_value" || fn == "first") {
-          for (auto& a : ast.args) {
-            if (ContainsSubquery(a)) a = DecorrelateScalarSubqueries(st, rel, a);
-          }
-          if (ast.filter && ContainsSubquery(*ast.filter)) {
-            ast.filter = std::make_shared<ExprAst>(DecorrelateScalarSubqueries(st, rel, *ast.filter));
-          }
-          return;
+      if (IsAggregateCall(ast)) {
+        for (auto& a : ast.args) {
+          if (ContainsSubquery(a)) a = DecorrelateScalarSubqueries(st, rel, a);
         }
+        if (ast.filter && ContainsSubquery(*ast.filter)) {
+          ast.filter = std::make_shared<ExprAst>(DecorrelateScalarSubqueries(st, rel, *ast.filter));
+        }
+        return;
       }
       for (auto& a : ast.args) self(self, a);
       if (ast.filter) self(self, *ast.filter);

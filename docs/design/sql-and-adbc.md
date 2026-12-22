@@ -228,8 +228,7 @@ Parquet helpers in `include/quixote/parquet.h`:
     default peer-group frame; explicit custom frame bounds reject with
     `NotImplemented`.
   - `WITH RECURSIVE`, `NATURAL JOIN`, inequality-only outer joins (`LEFT/RIGHT/FULL`
-    with zero equi-join keys), and subqueries inside `OR`/`NOT`/`CASE` reject at
-    bind time with `ErrorCode::NotImplemented`.
+    with zero equi-join keys) reject at bind time with `ErrorCode::NotImplemented`.
 
 ### 3.2 Join ordering and outer-join pushdown boundaries
 
@@ -256,10 +255,18 @@ otherwise it must resolve unambiguously in the outer scope, and it is bound to
 the outer physical column (an outer `struct.field` becomes `struct_field` on it).
 Later steps bind outer references by physical name only.
 
-All subqueries are decorrelated only in top-level `WHERE` / `HAVING` conjunct
-positions (scalar subqueries also in `SELECT` expressions and comparison arms);
-subqueries inside `OR`, `NOT`, or `CASE` (other than `NOT EXISTS` / `NOT IN` as
-a top-level conjunct) fail cleanly with `ErrorCode::NotImplemented`.
+The forms below apply to a top-level `WHERE` / `HAVING` conjunct. Anywhere else
+(under `OR`, `NOT` or `CASE`, or in a `SELECT` item), `EXISTS`, `IN` and
+`ANY` / `ALL` add a Boolean column to the outer rows, and a scalar subquery adds
+its value.
+
+The subquery runs before the expression around it, so a check in its plan would
+fail a query for rows that never use the value. Under `CASE`, `AND` or `OR`, a
+scalar subquery that could return two rows therefore gives its value and its row
+count, and the expression checks the count (`ExprKind::SingleRowValue`). `CASE`
+drops an error from a branch it does not take. `AND` and `OR` evaluate both
+sides, so `SkipSettledRows` turns a chain with such a check into a `CASE` that
+stops at the first side to settle the answer.
 
 1. **Uncorrelated `EXISTS` / `NOT EXISTS`**: inner `LIMIT 1` -> `count(*)` ->
    `Cross` join -> `count > 0` (or `count == 0`).
