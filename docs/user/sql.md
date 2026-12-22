@@ -325,9 +325,25 @@ Not supported yet: an outer query's alias inside a subquery, as in
 - `percent_rank()`, `cume_dist()`, and `ntile(n)` are supported in SQL. Constant
   non-positive `ntile` counts fail at plan time even on empty input; dynamic
   non-positive counts fail at evaluation time on surviving rows.
+- `ROWS`, `RANGE` and `GROUPS` frames take any bounds and `EXCLUDE`. A `RANGE`
+  distance is a number, or an `INTERVAL` for dates, timestamps and times. Integer
+  and decimal keys take only integer and decimal distances, so write `0.5` and
+  not `5e-1`. DuckDB compares those keys in floating point instead. As in
+  PostgreSQL, a distance may be larger than the key's type can hold, where DuckDB
+  raises an error, and `REAL` keys measure distances in `DOUBLE`.
+- Window aggregates accept `FILTER (WHERE ...)`, and `count`, `sum` and `avg`
+  accept `DISTINCT`. Write `IGNORE NULLS` inside the parentheses, as in
+  `last_value(price IGNORE NULLS)`.
 
-Not supported yet: custom window frames, correlated subqueries that use
-`QUALIFY` or `WINDOW`, and subqueries inside a window function or its
+Run `examples/sql_window_frames.py` for a moving average, a weekly total and a
+value carried forward over nulls:
+
+```python
+--8<-- "examples/sql_window_frames.py"
+```
+
+Not supported yet: frame offsets that vary by row, correlated subqueries that
+use `QUALIFY` or `WINDOW`, and subqueries inside a window function or its
 specification under `QUALIFY`.
 
 ### Grouping and aggregates
@@ -355,10 +371,16 @@ Not supported yet: `first()` (use `any_value()`), `GROUPING(...)` inside `IN (SE
   three-valued logic, matching `(a, b) IN (SELECT ...)`, rather than DuckDB's
   struct comparison on null fields.
 
-Not supported yet: scalar subqueries inside `OR`, `NOT` or `CASE`, a correlated
-`IN` over an aggregate that uses `HAVING` or a non-equality correlation, and an
-aggregate in a correlated subquery that reads a column of the outer query, such
-as `sum(o2.amount * customer.rate)`.
+- A scalar subquery that finds no row is NULL, and one that finds two is an
+  error. As in DuckDB, that error does not depend on `CASE` or `OR`: it is raised
+  even if no row needs the value. PostgreSQL raises it only for a row that does.
+  Another `AND` condition in `WHERE`, `HAVING` or `QUALIFY` removes rows before a
+  correlated subquery is checked for them. Add `LIMIT 1` or use an aggregate to
+  read one row.
+
+Not supported yet: a correlated `IN` over an aggregate that uses `HAVING` or a
+non-equality correlation, and an aggregate in a correlated subquery that reads a
+column of the outer query, such as `sum(o2.amount * customer.rate)`.
 
 ### Joins and common table expressions
 
@@ -367,7 +389,7 @@ Not supported yet: `WITH RECURSIVE`, `NATURAL JOIN`, `ASOF JOIN`,
 
 ## Query optimizer
 
-The SQL frontend runs six main optimization passes:
+The SQL frontend runs seven main optimization passes:
 
 - **Cost-based join ordering and build-side selection.** Estimates input sizes
   from Parquet row-group metadata and runs DPccp join enumeration to pick the
@@ -386,6 +408,9 @@ The SQL frontend runs six main optimization passes:
   grouping below key-lookup joins.
 - **Top-K fusion.** Fuses `ORDER BY ... LIMIT` into a bounded top-K operator
   even when sort keys are not selected.
+- **Early choice of groups.** For `GROUP BY ... LIMIT n` without `ORDER BY`,
+  picks `n` groups from the first rows and skips the rows of all others.
+  `SELECT DISTINCT ... LIMIT n` stops reading once it has `n` rows.
 
 In the verified SF 100 `suite.py` sweep at Quixote 0.5.0 (`faa130c`, 64 cores,
 default 8 GiB per-query budget), unmodified SQL finishes all 22 TPC-H queries

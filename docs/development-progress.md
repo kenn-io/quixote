@@ -2,7 +2,7 @@
 type: Reference
 title: "Development status"
 description: "Record development status and qualification progress for the query engine."
-generated: { by: codex/gpt-6.3-astra, at: "2026-12-15T00:49:40Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T11:40:00Z" }
 ---
 
 # Development status
@@ -33,6 +33,9 @@ Parquet files with Python (`quixote-engine`) and C++20 APIs.
   Python tests (macOS arm64), 16 relocated C++ SDK consumer checks, and TPC-H
   Q01–Q22 verified against DuckDB 2.0.1 at SF 1.0, SF 10, and SF 100 on both
   Linux x86-64 and Apple Silicon.
+  CI runs the native suites under GCC's ASan and UBSan on Linux: those that read
+  outside data on engine pull requests, and all of them on `main`. No CI job
+  covers the Python bindings, macOS or data races with a sanitizer.
 
 ## High-thread contention (`c9a3c4e`)
 
@@ -349,6 +352,73 @@ Limitations: measured on Linux x86-64 only. The second
 #153; the destination tables grow by doubling, and there are now 32 of them.
 The merge still costs about 1.3 µs for each partial group of Q10's seven keys
 (#148). None of this applies to a `GROUP BY` that spilled to disk.
+
+### Groups for a LIMIT without ORDER BY
+
+`GROUP BY ... LIMIT n` with no `ORDER BY` grouped the whole input and kept `n`
+groups at the end. The order of groups is unspecified, so any `n` complete
+groups are a correct answer. The first context that has seen `n` different keys
+now fixes a test on the key that all of them pass. Every context then drops the
+rows that fail it before it groups them. A context can hold groups from before
+the test was fixed. Those may have lost rows, so finished groups go through the
+same test. A few keys can pass by accident, because the test on a string or a
+tuple is a filter over hashes. They keep all their rows, since the test reads
+only the key.
+
+That holds only if nothing drops a row whose key passes the final test. On
+Parquet an integer key column with no nulls is read first and filtered in the
+scan, which also skips pages and row groups by the chosen values. The final
+test therefore accepts only chosen values of that column. The first version
+accepted accidental ones as well, and about one query in 140 on data built for
+it returned a group without the rows of a skipped row group. The other columns
+are read only for the rows that pass.
+
+A grouping with no aggregates, such as `SELECT DISTINCT ... LIMIT n`, needs no
+test: it stops reading once a context holds `n` groups. It never stores a
+string twice, as other groupings of mostly new strings may, so that it counts
+different groups. The rule covers a second grouping on the leading keys, as
+`COUNT(DISTINCT)` plans it, and limits of up to 16,384 groups including the
+offset.
+
+ClickBench on 99,997,497 rows of Parquet, one socket of a quiet dual 64-core
+EPYC 7763 host, one thread per pinned core, `-O2` builds of `1c91c98` and this
+change. Each value is the best of two or three runs after a warm-up. A range
+covers two or three alternating rounds, and a single value is one round. DuckDB
+is 2.0.1.
+
+| Query | Threads | Before | After | DuckDB |
+| --- | ---: | ---: | ---: | ---: |
+| Q17: `UserID, SearchPhrase`, `LIMIT 10` | 64 | 587–595 ms | 36–39 ms | 277 ms |
+| Q17 | 8 | 1,675 ms | 71 ms | 992 ms |
+| Q17 | 1 | 11,744 ms | 879 ms | |
+| `URL`, `LIMIT 10` | 64 | 1,191–1,197 ms | 275–282 ms | |
+| `UserID` with a sum, `LIMIT 10000` | 64 | 399–427 ms | 72–80 ms | |
+| `COUNT(DISTINCT UserID)` by `SearchPhrase`, `LIMIT 10` | 64 | 308–313 ms | 71–74 ms | |
+| `DISTINCT UserID`, `LIMIT 10` | 64 | 250–256 ms | 16–17 ms | |
+| `DISTINCT URL`, `LIMIT 1000` | 64 | 1,112–1,138 ms | 26 ms | |
+
+The runtime's peak working memory for Q17 at 64 threads fell from 2.3 GiB to
+81–92 MiB.
+
+At 32 threads the 43 ClickBench queries went from 12.09 to 11.34 s and the 22
+TPC-H SQL queries at SF 10 from 1,740 to 1,738 ms, as sums of the medians of
+three alternating rounds. Only Q17 can use the rule. Its reference check counts
+rows only, so its ten groups were compared with a full grouping separately. The
+others matched their references and moved both ways without a cause we know:
+ClickBench Q3 took 12% less time and Q9 3% more, and TPC-H Q16 18% less and Q2
+6% more. Queries with fewer groups than their limit took the same time at 64
+threads. A grouping by `RegionID` with a limit just below its number of groups
+took 46 ms before and 46–49 ms after. The 32-thread runs used the build before
+the final test became exact; Q17 takes the same time on both.
+
+The rule is off where a dropped row or group could hide an error: an expression
+in a key, an aggregate or the `SELECT` list that can fail, such as a modulo or
+a narrowing cast, and a sum of decimals of more than 18 digits. It is off when
+the choice could take more than a sixteenth of the query's memory limit. It is
+also off with `HAVING`, a window or a sort between the grouping and the limit,
+and with nested keys. A string key gets no filter in the scan, so `URL` above
+still decodes and hashes every row. Vortex scans do not take the filter either.
+Apple Silicon was not measured.
 
 ### String keys in hash partitions
 
@@ -891,6 +961,12 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   threads, `755d70a`) showed the same pattern as the SF 100 failures: Q01
   84 ms (hand-written 29 ms), Q03 183 ms (37 ms), Q07 860 ms (39 ms), Q18
   869 ms (21 ms), Q19 860 ms (32 ms).
+- **Scalar subqueries anywhere in an expression:** `v > (SELECT avg(w) FROM u) OR
+  k = 1` and the same under `NOT` and `CASE` join the value to the outer rows as
+  a comparison in a `WHERE` conjunct does. A subquery with a second row is an
+  error even if no row needs its value, as in DuckDB 2.0.1. 4,200 random
+  statements gave no value that differs from DuckDB. The 65 TPC-H and ClickBench
+  plans are unchanged.
 - **Correlated aggregates read only demanded keys:** a correlated scalar
   aggregate is decorrelated into a `GROUP BY` over the subquery's correlation
   keys. When the outer relation is estimated to have fewer rows than that
@@ -1234,6 +1310,46 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   A separate quiet pair with five timed runs after warmup went the other
   way (154 ms against 198 ms). Q13 latency remains uncertain. Apple
   Silicon and larger scale factors are unmeasured.
+- **A top-K tells its Parquet scan which rows cannot win.** ClickBench Q23
+  searches `URL` for a word and keeps the ten earliest rows. It decompressed
+  and searched every URL, although the ten rows it keeps rule out almost every
+  other row by time alone. The worst row a full heap holds now bounds the scan.
+  The scan starts with the row groups that can hold the best keys, skips groups
+  whose statistics cannot beat the bound, and reads the sort key before the
+  other filter columns. See [late top-K](design/late-topk.md).
+
+  Medians in milliseconds on a quiet dual 64-core EPYC 7763 host (`-O2`,
+  99,997,497 rows, three alternating rounds against `1c91c98`). Ranges are the
+  medians of each round.
+
+  | Query | Threads | Before | After | DuckDB 2.0.1 |
+  | --- | ---: | ---: | ---: | ---: |
+  | Q23 | 1 | 6,647–6,659 | 540–545 | 3,435 |
+  | | 8 | 896–905 | 111–115 | 535 |
+  | | 64 | 249–266 | 99–116 | 210 |
+  | Q24 | 1 | 1,846–1,849 | 147–152 | 635 |
+  | | 8 | 291–301 | 48–52 | 138 |
+  | | 64 | 83–92 | 40–45 | 60 |
+  | Q26 | 1 | 1,825–1,830 | 159–161 | 718 |
+  | | 8 | 285–292 | 50–54 | 133 |
+  | | 64 | 90–96 | 39–46 | 62 |
+
+  Process CPU at 64 threads fell from about 8,600 to 1,100 ms on Q23. ClickHouse
+  26.11 repeats these queries faster at 8 threads (86, 24 and 24 ms), because
+  its query condition cache keeps filter results between runs. With that cache
+  off it took 253, 62 and 63 ms.
+
+  All 43 ClickBench and 22 TPC-H SF 10 answers verified in three rounds at 32
+  threads. In the first two, six grouping queries took 7 to 13% longer than the
+  older baseline binary with nearly equal CPU time. Against current `main`, and
+  against this change with the bound disabled, their three-round ranges overlap.
+  On one thread, 14 other top-K shapes used between 1.4% more and 99%
+  fewer instructions. A row group sorted against the requested order costs up to
+  2% more.
+
+  Limitations: string and floating-point keys publish no bound, so Q25 does not
+  gain. With 64 contexts the first 64 row groups start before a bound exists.
+  The Vortex scan does not use one. Apple Silicon is unmeasured.
 - **Dictionary strings of one width are expanded by ID:** the Parquet
   reader copied each dictionary-encoded string through its general path:
   two dictionary offsets read per row, a start position kept per row in
@@ -2590,6 +2706,47 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   An 11-bit prototype added 3.1 MiB to the date sort. In three pairs
   it took 19.5% less time on that query but 4.6–6.9% more on the date and
   customer sort, partitioned sum and rank. The sorter keeps 8-bit digits.
+
+- **Window frames (#372).** `ROWS`, `RANGE` and `GROUPS` frames follow their
+  ends through a partition with a constant number of steps per row on average.
+  Integer and decimal totals subtract the rows that leave. Floating-point sums,
+  averages, variances, `min` and `max` fold each frame from two halves instead,
+  because a `NaN`, an infinity or a very large value cannot be subtracted again.
+  Existing windows keep their code path. User instructions at one thread, SF 1
+  orders, against `1c91c98`:
+
+  | Window by customer, `-O2` | Change |
+  | --- | ---: |
+  | `sum`, `row_number`, `lag`, and `rank` without a partition | within 0.2% |
+  | `sum` ordered by date | -1.0% |
+  | `count` ordered by date | -0.7% |
+  | `min` ordered by key | +1.2% |
+
+  The first version cost 3 to 5% on the last three. One added branch made GCC
+  stop inlining `AccumulateFrame`, which runs for every peer group, so that
+  function is now always inline.
+
+  New forms took this long on a quiet dual 64-core EPYC 7763 host (SF 10 orders,
+  16 threads, best of three, one run before the review fixes):
+
+  | Query | Quixote | DuckDB 2.0.1 |
+  | --- | ---: | ---: |
+  | `sum`, `ROWS 5 PRECEDING`, by customer | 478 ms | 442 ms |
+  | `avg` of `DOUBLE`, `ROWS 5 PRECEDING`, by customer | 407 ms | 440 ms |
+  | `min`, three rows either side, by customer | 434 ms | 445 ms |
+  | `sum`, `RANGE INTERVAL 30 DAY PRECEDING`, by customer | 365 ms | 493 ms |
+  | `first_value` by customer | 471 ms | 305 ms |
+  | `count(DISTINCT)` by customer | 313 ms | 223 ms |
+  | `sum`, `ROWS 100 PRECEDING`, no partition | 1,215 ms | 266 ms |
+  | `avg` of `DOUBLE`, `ROWS 1000 PRECEDING`, no partition | 1,199 ms | 312 ms |
+
+  A window without a partition still runs on one thread. That is the largest
+  gap left here. Frames could be split by rows, since a block's partial results
+  do not depend on the rows before it.
+
+  An integer or decimal key refuses a floating-point `RANGE` distance. An
+  earlier version turned the distance into an exact decimal, and three review
+  rounds each found another extreme value that it got wrong.
 
 - **Parallel partitioned windows (#197).** Summing order prices by customer
   with `OVER` took 33–36% less time. The same window with `ORDER BY`
