@@ -886,12 +886,9 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
 - **Correlated subqueries of any form, and `LATERAL`:** a subquery that equality
   joins cannot answer is planned once for the distinct outer values it reads
   (`src/sql/unnest.cc`). 10,300 random statements gave no value that differs from
-  DuckDB 2.0.1, and the 65 TPC-H and ClickBench plans are unchanged. At SF 1 on
-  a busy shared host, the latest order of every customer took about as long as
-  in DuckDB, and so did the three largest orders of a customer. An inequality
-  with no equality beside it did not: 199 customers against 1.5M orders took 9 s
-  against 0.14 s. DuckDB sorts both sides for such a join. Quixote tests every
-  pair, and on one thread when the outer side has under 1,024 rows.
+  DuckDB 2.0.1, and the 65 TPC-H and ClickBench plans are unchanged. With no
+  equality between the subquery and the outer query, the join tests every pair of
+  rows. DuckDB sorts both sides of such a join, which is the next step here.
 - **Correlated aggregates read only demanded keys:** a correlated scalar
   aggregate is decorrelated into a `GROUP BY` over the subquery's correlation
   keys. When the outer relation is estimated to have fewer rows than that
