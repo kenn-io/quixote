@@ -22,6 +22,9 @@ return null for no values and zero for one value, including NaN or infinity.
 With two or more values, any NaN or infinity gives NaN. The result is also
 NaN if the Float64 calculation overflows.
 
+`bit_and()`, `bit_or()` and `bit_xor()` combine the bits of the non-null
+integers and return their type, or null if there are none.
+
 `any_value()` returns one non-null input with its original type, or null if
 there is none. The chosen value can vary with execution order. Within a group
 its result is nullable only if its input is; without a group it is always
@@ -124,6 +127,15 @@ quotients toward zero and raises on zero divisors or minimum signed integer
 division by `-1`; for floating-point and decimal inputs it performs floating-point
 division and raises on zero divisors. `modulo` also supports Decimal128.
 These operations preserve nulls.
+
+Text casts to a number, and numbers cast to text. Text may have a sign, a
+decimal point, an exponent and space around it. For an integer, `cast()` accepts
+only a sign and digits, while a SQL `CAST` accepts and rounds the rest. `cast()`
+drops the digits beyond a decimal's scale, while a SQL `CAST` rounds them. A floating-point number
+prints the shortest digits that read back as the same number, with `.0` for a
+whole one and an exponent from `1e+16` up and below `0.0001`. Text casts to
+Boolean from `true`, `t`, `yes`, `y`, `1` and their opposites in any case, and a
+Boolean prints `true` or `false`. A number is false only when it is zero.
 
 Casting a timestamp to Int64 gives its signed microsecond count. Casting that
 count to a naive or UTC timestamp preserves the value.
@@ -377,7 +389,10 @@ cancellation does not make it reusable.
 in input order. An offset at or beyond the end returns an empty result.
 `limit(0)` validates the plan/schema without pulling input. Other limits stop
 upstream work after the required rows, then drain already accepted work. Errors
-from accepted work still propagate. Foreign stream callbacks and blocking file
+from accepted work still propagate, but rows that are never read raise none.
+A limit on groups with no sort between them returns any groups, each with all of
+its rows. Quixote groups only the rows it needs for them, and stops reading early
+when there is nothing to aggregate. Foreign stream callbacks and blocking file
 I/O cannot be forcibly interrupted and can delay cancellation/close.
 
 Results, exported Arrow objects and delivered batches remain valid after closing

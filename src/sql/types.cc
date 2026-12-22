@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "sql/types.h"
+#include "cast_text.h"
 #include "temporal.h"
 #include "sql/catalog.h"
 #include "expression.h"
@@ -393,8 +394,8 @@ Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const 
   if (source_type == target_type) return expr;
   if (detail::ExprAccess::Get(expr).op == detail::Op::TypedNull) return LitNull(target_type);
   // A constant string that is not a SQL literal (e.g. a bound parameter or a
-  // same-type VARCHAR cast) converts like a quoted literal for types that lack
-  // a runtime string-parse kernel (decimals, booleans).
+  // same-type VARCHAR cast) becomes a decimal or a Boolean here, as a quoted literal
+  // does, so that one that cannot be converted fails when the query is planned.
   ExprAst constant;
   const auto& node = detail::ExprAccess::Get(expr);
   if (!(literal_ast && literal_ast->kind == ExprKind::String) && node.op == detail::Op::Literal && source_type.is_text() &&
@@ -422,13 +423,15 @@ Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const 
       }
       if (target_type.id() == TypeId::Decimal128) {
         // As in DuckDB, a quoted number rounds half away from zero to the target scale.
-        return detail::ExprAccess::RoundingCast(LitDecimal(literal_ast->text), target_type, try_cast);
+        detail::ExprNode number{detail::Op::Literal, {}, 0, target_type};
+        if (!detail::ParseSqlDecimal(literal_ast->text, target_type, true, number.decimal))
+          Fail(literal_ast->pos, "'" + literal_ast->text + "' cannot be converted to " + target_type.ToString());
+        return detail::ExprAccess::Make(std::move(number));
       }
       if (target_type == Type::Boolean) {
-        const auto f = detail::FoldAscii(literal_ast->text);
-        if (f == "true" || f == "t" || f == "1") return Lit(true);
-        if (f == "false" || f == "f" || f == "0") return Lit(false);
-        Fail(literal_ast->pos, "invalid boolean literal: " + literal_ast->text);
+        bool value = false;
+        if (detail::ParseSqlBoolean(literal_ast->text, value)) return Lit(value);
+        Fail(literal_ast->pos, "'" + literal_ast->text + "' cannot be converted to bool");
       }
     } catch (const EngineError&) {
       if (try_cast) return LitNull(target_type);

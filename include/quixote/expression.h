@@ -35,6 +35,10 @@ class QUIXOTE_EXPORT Expr {
   Expr TryCast(Type type) const;
   Expr Min() const;
   Expr Max() const;
+  // Combine the bits of a group's non-null integers.
+  Expr BitAnd() const;
+  Expr BitOr() const;
+  Expr BitXor() const;
   Expr Avg() const;
   Expr StddevSamp() const;
   Expr StddevPop() const;

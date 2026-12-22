@@ -270,7 +270,11 @@ void RepeatedSubplanEvaluatedOnce(size_t threads) {
   const auto grouped = table.GroupBy({Col("k")}, {CountRows().Alias("n")});
 
   // LIMIT keeps whichever groups arrive first, so two reads can keep different groups.
-  const auto limited = grouped.Limit(3);
+  const auto chosen = grouped.Limit(3);
+  CHECK(once(chosen.Join(chosen, {"k"}, {"k"}), "Limit", 3, 3));
+  // A filter on the groups sends all seven to the limit.
+  const auto counted = grouped.Filter(Col("n").Greater(Lit(int64_t{0})));
+  const auto limited = counted.Limit(3);
   CHECK(once(limited.Join(limited, {"k"}, {"k"}), "Limit", 7, 3));
   // Readers that add their own work still share the limited rows.
   const auto low = limited.Filter(Col("n").Greater(Lit(int64_t{0})));
@@ -281,7 +285,7 @@ void RepeatedSubplanEvaluatedOnce(size_t threads) {
   CHECK(once(limited.UnionAll(limited), "Limit", 7, 6));
 
   // A second LIMIT over the first is its own choice of rows, so each runs once.
-  const auto wide = grouped.Limit(5);
+  const auto wide = counted.Limit(5);
   const auto narrow = wide.Limit(3);
   CHECK(once(narrow.Join(narrow, {"k"}, {"k"}), "Limit", 7, 3));
   CHECK(once(narrow.Join(narrow, {"k"}, {"k"}), "Limit", 5, 3));

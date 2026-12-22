@@ -216,13 +216,16 @@ correlated `EXISTS`.
   release as a `VARCHAR`, the same string as Python's `quixote.__version__`.
 - `TRY_CAST(x AS type)` supports the same source/target pairs as `CAST` and
   returns `NULL` wherever Quixote's `CAST` raises a conversion, overflow, or
-  parse error, while keeping errors from `x` itself. Non-literal string columns
-  currently cast to integer types, `FLOAT`, `DOUBLE`, `DATE`, `TIMESTAMP`, and
-  `TIME`; casting a non-literal string column to `BOOLEAN` or `DECIMAL` still
-  fails at bind time (constant strings and bound parameters convert to those
-  targets). Inputs accepted by DuckDB's looser parsers that Quixote's `CAST`
-  rejects — such as non-zero-padded dates, `HH:MM` times, `'yes'` booleans, or
-  `'0x10'`/`'1_000'` — return `NULL` under `TRY_CAST`.
+  parse error, while keeping errors from `x` itself. Inputs accepted by DuckDB's
+  looser parsers that Quixote's `CAST` rejects, such as non-zero-padded dates,
+  `HH:MM` times, or `'0x10'`/`'1_000'`, return `NULL` under `TRY_CAST`.
+- Text casts to `BOOLEAN` from `true`, `t`, `yes`, `y`, `1` and their opposites in
+  any case, as in DuckDB. PostgreSQL also takes `on` and `off`.
+- Every number and `BOOLEAN` casts to `VARCHAR`, so `price || ' EUR'` works. A
+  `FLOAT` or `DOUBLE` prints the shortest digits that read back as the same
+  number, such as `0.1`, `100000.0` or `1e+16`. A `DECIMAL` prints all its
+  decimal places and always a digit before the point; DuckDB prints
+  `DECIMAL(3,3)` as `.125`. Casts between `VARCHAR` and `BLOB` are not supported.
 
 ### Dates and times
 
@@ -293,8 +296,14 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 - As in DuckDB, an input column wins over an alias of the same name. Two places
   differ. `ORDER BY name` or `DISTINCT ON (name)` alone means the output column,
   and `HAVING` reads `name` as an alias unless it is one of the grouped columns.
-- An alias that two items share is an error in these clauses, where DuckDB takes
-  the last one. `ORDER BY name` or `DISTINCT ON (name)` alone takes the first.
+- An alias that two different outputs share is an error in all of these clauses
+  and in `GROUP BY`. `ORDER BY name` and `DISTINCT ON (name)` alone also refuse a
+  name that outputs have without an alias. Both `SELECT a AS x, b AS x FROM t
+  ORDER BY x` and `SELECT * FROM t JOIN u ON t.k = u.k ORDER BY k` fail, as in
+  PostgreSQL; DuckDB runs the first and sorts by the last `x`. Use a position,
+  `ORDER BY 1`, or give the outputs different names. Outputs that repeat one
+  expression can share a name, except in an `ORDER BY` after a set operation or a
+  query in parentheses.
 - An alias stands for its expression, so using it repeats the work.
 
 Not supported yet: an outer query's alias inside a subquery, as in
@@ -344,6 +353,10 @@ specification under `QUALIFY`.
   selected.
 - `bool_and(x)` and `bool_or(x)` are supported without PostgreSQL's `every(x)`
   alias, following DuckDB 2.0.1.
+- `bit_and(x)`, `bit_or(x)` and `bit_xor(x)` take integers and return their type.
+- `count_if(condition)` (alias `countif`) counts the rows where a boolean
+  condition is true. It is zero when there are none; DuckDB returns null if every
+  condition is null.
 - `SELECT DISTINCT ON (keys) ...` follows DuckDB: `ORDER BY` need not start with
   the `DISTINCT ON` keys, and omitting `ORDER BY` keeps one arbitrary row per
   key.
@@ -385,7 +398,7 @@ Not supported yet: `WITH RECURSIVE`, `ASOF JOIN` and `POSITIONAL JOIN`.
 
 ## Query optimizer
 
-The SQL frontend runs six main optimization passes:
+The SQL frontend runs seven main optimization passes:
 
 - **Cost-based join ordering and build-side selection.** Estimates input sizes
   from Parquet row-group metadata and runs DPccp join enumeration to pick the
@@ -404,6 +417,9 @@ The SQL frontend runs six main optimization passes:
   grouping below key-lookup joins.
 - **Top-K fusion.** Fuses `ORDER BY ... LIMIT` into a bounded top-K operator
   even when sort keys are not selected.
+- **Early choice of groups.** For `GROUP BY ... LIMIT n` without `ORDER BY`,
+  picks `n` groups from the first rows and skips the rows of all others.
+  `SELECT DISTINCT ... LIMIT n` stops reading once it has `n` rows.
 
 In the verified SF 100 `suite.py` sweep at Quixote 0.5.0 (`faa130c`, 64 cores,
 default 8 GiB per-query budget), unmodified SQL finishes all 22 TPC-H queries
