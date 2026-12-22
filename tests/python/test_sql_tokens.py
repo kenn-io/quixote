@@ -94,7 +94,9 @@ def test_sql_keyword_may_touch_a_number(session):
     ("SELECT NOT NOT EXISTS (SELECT 1) ISNULL", [(False,)]),
     ("SELECT count(*) FROM t WHERE NOT EXISTS (SELECT 1) ISNULL", [(3,)]),
     ("SELECT NOT EXISTS (SELECT 1) IS NULL", [(True,)]),
-    ("SELECT NOT EXISTS (SELECT 1 WHERE FALSE) = TRUE", [(True,)]),
+    ("SELECT NOT EXISTS (SELECT 1) IN (TRUE, FALSE)", [(False,)]),
+    ("SELECT NOT EXISTS (SELECT 1) IS DISTINCT FROM NULL", [(False,)]),
+    ("SELECT k FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k = t.k) ISNULL ORDER BY k", [(1,), (3,), (None,)]),
     ("SELECT k FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k = t.k) AND k NOTNULL", [(3,)]),
 ])
 def test_sql_isnull_and_notnull_are_operators(session, sql, want):
@@ -105,6 +107,12 @@ def test_sql_isnull_and_notnull_are_operators(session, sql, want):
         con.execute("CREATE TABLE u AS SELECT * FROM (VALUES (1), (2)) v(k)")
         assert con.execute(sql).fetchall() == want
     assert rows(session, sql) == want
+
+
+def test_sql_not_exists_is_still_an_anti_join(session):
+    exists = "EXISTS (SELECT 1 FROM u WHERE u.k = t.k)"
+    assert "anti join" in session.sql(f"SELECT k FROM t WHERE NOT {exists}").explain()
+    assert "semi join" in session.sql(f"SELECT k FROM t WHERE NOT NOT {exists}").explain()
 
 
 def test_sql_isnull_and_notnull_remain_names(session):
