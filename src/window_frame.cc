@@ -581,7 +581,7 @@ class FixedOutput {
  private:
   template <class T>
   void Store(size_t row, T value) {
-    std::memcpy(values_.data() + row * sizeof(T), &value, sizeof(T));
+    std::memcpy(values_.data() + row * width_, &value, width_);
   }
   const std::shared_ptr<QueryBudget>& budget_;
   size_t rows_, width_;
