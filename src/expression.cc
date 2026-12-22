@@ -154,6 +154,9 @@ Expr detail::ExprAccess::RoundingCast(Expr expr, Type type, bool try_cast) {
 }
 Expr Expr::Negate() const { return detail::ExprAccess::Make({detail::Op::Negate, {}, 0, Type::Int64, node_}); }
 Expr Expr::Avg() const { return detail::ExprAccess::Make({detail::Op::Avg, {}, 0, Type::Int64, node_}); }
+Expr Expr::BitAnd() const { return detail::ExprAccess::Make({detail::Op::BitAnd, {}, 0, Type::Int64, node_}); }
+Expr Expr::BitOr() const { return detail::ExprAccess::Make({detail::Op::BitOr, {}, 0, Type::Int64, node_}); }
+Expr Expr::BitXor() const { return detail::ExprAccess::Make({detail::Op::BitXor, {}, 0, Type::Int64, node_}); }
 Expr Expr::StddevSamp() const { return detail::ExprAccess::Make({detail::Op::StddevSamp, {}, 0, Type::Int64, node_}); }
 Expr Expr::StddevPop() const { return detail::ExprAccess::Make({detail::Op::StddevPop, {}, 0, Type::Int64, node_}); }
 Expr Expr::VarSamp() const { return detail::ExprAccess::Make({detail::Op::VarSamp, {}, 0, Type::Int64, node_}); }
@@ -562,7 +565,7 @@ Type ConditionalType(Binding& yes, Binding& no) {
 }
 
 bool IsAggregate(Op op) {
-  return IsVariance(op) || op == Op::AnyValue || op == Op::Avg || op == Op::Min || op == Op::Max || op == Op::Sum ||
+  return IsVariance(op) || IsBitwiseAggregate(op) || op == Op::AnyValue || op == Op::Avg || op == Op::Min || op == Op::Max || op == Op::Sum ||
          op == Op::Count || op == Op::CountRows || IsDistinctAggregate(op);
 }
 
@@ -627,12 +630,14 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       if ((IsVariance(node.op) || node.op == Op::Avg || node.op == Op::Sum) && !Numeric(child.field.type)) {
         throw EngineError(ErrorCode::Type, "aggregate requires numeric input");
       }
+      if (IsBitwiseAggregate(node.op) && !child.field.type.integer_bits())
+        throw EngineError(ErrorCode::Type, "bitwise aggregate requires integer input");
       if (node.op == Op::Sum && child.field.type.id() == TypeId::Decimal128)
         result->type = binding.field.type = Type::Decimal128(38, child.field.type.scale());
       if (node.op == Op::Sum && child.field.type.is_unsigned_integer()) result->type = binding.field.type = Type::UInt64;
       if (IsVariance(node.op) || node.op == Op::Avg || (node.op == Op::Sum && child.field.type.is_floating()))
         result->type = binding.field.type = Type::Float64;
-      if (node.op == Op::Min || node.op == Op::Max || node.op == Op::AnyValue) result->type = binding.field.type = child.field.type;
+      if (node.op == Op::Min || node.op == Op::Max || node.op == Op::AnyValue || IsBitwiseAggregate(node.op)) result->type = binding.field.type = child.field.type;
       result->left = child.expr;
       const char* name;
       switch (node.op) {
@@ -644,6 +649,9 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         case Op::Sum: name = "sum"; break;
         case Op::Min: name = "min"; break;
         case Op::Max: name = "max"; break;
+        case Op::BitAnd: name = "bit_and"; break;
+        case Op::BitOr: name = "bit_or"; break;
+        case Op::BitXor: name = "bit_xor"; break;
         case Op::Avg: name = "avg"; break;
         case Op::Count: name = "count"; break;
         default: throw EngineError(ErrorCode::Internal, "unknown reduction");

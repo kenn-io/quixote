@@ -28,6 +28,9 @@ enum class Op {
   Avg,
   Min,
   Max,
+  BitAnd,
+  BitOr,
+  BitXor,
   Subtract,
   NotEqual,
   And,
@@ -150,6 +153,7 @@ inline Op BaseAggregateOp(Op op) {
 inline bool IsVariance(Op op) {
   return op == Op::StddevSamp || op == Op::StddevPop || op == Op::VarSamp || op == Op::VarPop;
 }
+inline bool IsBitwiseAggregate(Op op) { return op == Op::BitAnd || op == Op::BitOr || op == Op::BitXor; }
 inline bool OwnsStringBytes(Op op) {
   switch (op) {
     case Op::Replace:

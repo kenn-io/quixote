@@ -22,6 +22,9 @@ return null for no values and zero for one value, including NaN or infinity.
 With two or more values, any NaN or infinity gives NaN. The result is also
 NaN if the Float64 calculation overflows.
 
+`bit_and()`, `bit_or()` and `bit_xor()` combine the bits of the non-null
+integers and return their type, or null if there are none.
+
 `any_value()` returns one non-null input with its original type, or null if
 there is none. The chosen value can vary with execution order. Within a group
 its result is nullable only if its input is; without a group it is always

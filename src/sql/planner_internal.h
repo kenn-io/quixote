@@ -234,6 +234,8 @@ const ColumnRef* ResolveColumn(const std::vector<ColumnRef>& cols, std::string_v
 // AST structural inspection helpers:
 bool ContainsAggregate(const ExprAst& ast);
 bool ContainsWindow(const ExprAst& ast);
+// Whether a call by this lowercase name without OVER is an aggregate.
+bool IsAggregateName(std::string_view fn);
 bool ContainsSubquery(const ExprAst& ast);
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b);
 std::string ExprDefaultName(const ExprAst& ast, const std::vector<ColumnRef>& cols);

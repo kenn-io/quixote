@@ -2232,10 +2232,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) return;
       if (ast.kind == ExprKind::Call && !ast.window) {
         const auto fn = detail::FoldAscii(ast.text);
-        if (fn == "count" || fn == "sum" || fn == "avg" || fn == "min" || fn == "max" ||
-            fn == "stddev" || fn == "stddev_samp" || fn == "stddev_pop" ||
-            fn == "var_samp" || fn == "variance" || fn == "var_pop" ||
-            fn == "any_value" || fn == "first") {
+        if (IsAggregateName(fn)) {
           for (auto& a : ast.args) {
             if (ContainsSubquery(a)) a = DecorrelateScalarSubqueries(st, rel, a);
           }
@@ -2261,11 +2258,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       }
       if (ast.kind == ExprKind::Call && !ast.window) {
         const auto fn = detail::FoldAscii(ast.text);
-        if (fn == "count" || fn == "sum" || fn == "avg" || fn == "min" || fn == "max" ||
-            fn == "bool_and" || fn == "bool_or" ||
-            fn == "stddev" || fn == "stddev_samp" || fn == "stddev_pop" ||
-            fn == "var_samp" || fn == "variance" || fn == "var_pop" ||
-            fn == "any_value" || fn == "first") {
+        if (IsAggregateName(fn)) {
           (void)BindExpr(st, ast, rel.columns, &genv);
           return;
         }
@@ -2291,11 +2284,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
         }
         if (ast.kind == ExprKind::Call && !ast.window) {
           const auto fn = detail::FoldAscii(ast.text);
-          if (fn == "count" || fn == "sum" || fn == "avg" || fn == "min" || fn == "max" ||
-              fn == "bool_and" || fn == "bool_or" ||
-              fn == "stddev" || fn == "stddev_samp" || fn == "stddev_pop" ||
-              fn == "var_samp" || fn == "variance" || fn == "var_pop" ||
-              fn == "any_value" || fn == "first") {
+          if (IsAggregateName(fn)) {
             return;
           }
           if (fn == "grouping") {
@@ -2521,11 +2510,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
             return typed_zero;
           }
         }
-        if (fn == "count" || fn == "sum" || fn == "avg" || fn == "min" || fn == "max" ||
-            fn == "bool_and" || fn == "bool_or" ||
-            fn == "stddev" || fn == "stddev_samp" || fn == "stddev_pop" ||
-            fn == "var_samp" || fn == "variance" || fn == "var_pop" ||
-            fn == "any_value" || fn == "first") {
+        if (IsAggregateName(fn)) {
           auto bv = BindExpr(st, ast, pre_cols, &genv);
           const std::string phys = detail::ExprAccess::Get(bv.expr).name;
           ExprAst col;

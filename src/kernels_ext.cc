@@ -251,6 +251,13 @@ void UpdateStringExtremum(const BoundExpr& e, std::string_view candidate, Accumu
   auto& winner = aggregate_storage.strings[state.sum];
   if (op == Op::Min ? candidate < winner : candidate > winner) winner.assign(candidate);
 }
+// A lane is sign-extended, or zero-extended for an unsigned type, and so are its combinations.
+void CombineBits(Op op, uint64_t lane, Accumulator& a) {
+  if (!a.count) a.sum = lane;
+  else if (op == Op::BitAnd) a.sum &= lane;
+  else if (op == Op::BitOr) a.sum |= lane;
+  else a.sum ^= lane;
+}
 void AddDouble(Accumulator& a, double value) {
   a.sum = std::bit_cast<uint64_t>(std::bit_cast<double>(a.sum) + value);
 }
@@ -425,6 +432,8 @@ void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accum
         m.m2 += delta * (x - m.mean);
         if (!FiniteMoments(m)) m = kUndefinedMoments;
       }
+    } else if (IsBitwiseAggregate(e.op)) {
+      CombineBits(e.op, static_cast<uint64_t>(value), a);
     } else if (e.op == Op::AnyValue) {
       if (!a.count) Store(e, value, a, wide);
     } else if (e.op == Op::Min || e.op == Op::Max) {
@@ -451,6 +460,8 @@ void MergeExtended(const BoundExpr& e, Accumulator& a, DecimalSum* wide, Aggrega
       auto& m = aggregate_storage.numbers[a.sum].moments;
       m = MergeMoments(m, a.count, from, b.count);
     }
+  } else if (IsBitwiseAggregate(e.op)) {
+    CombineBits(e.op, b.sum, a);
   } else if (e.op == Op::AnyValue) {
     if (!a.count) Store(e, Stored(e, b, other), a, wide);
   } else if (e.op == Op::Min || e.op == Op::Max) {
