@@ -338,11 +338,11 @@ cancellation does not make it reusable.
 in input order. An offset at or beyond the end returns an empty result.
 `limit(0)` validates the plan/schema without pulling input. Other limits stop
 upstream work after the required rows, then drain already accepted work. Errors
-from accepted work still propagate. A limit on groups with no sort between them
-returns any groups, each with all of its rows. Quixote groups only the rows it
-needs for them, and stops reading early when there is nothing to aggregate.
-Foreign stream callbacks and blocking file I/O cannot be forcibly interrupted
-and can delay cancellation/close.
+from accepted work still propagate, but rows that are never read raise none.
+A limit on groups with no sort between them returns any groups, each with all of
+its rows. Quixote groups only the rows it needs for them, and stops reading early
+when there is nothing to aggregate. Foreign stream callbacks and blocking file
+I/O cannot be forcibly interrupted and can delay cancellation/close.
 
 Results, exported Arrow objects and delivered batches remain valid after closing
 their stream, session or runtime. Keep borrowed input storage immutable until

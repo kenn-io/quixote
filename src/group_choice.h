@@ -36,6 +36,9 @@ class GroupChoice {
   // What one context can allocate for each group before the test is fixed: a
   // sampled key and two filters.
   static constexpr size_t kGroupBytes = 288;
+  // What one context can allocate besides: the list of the rows that pass, as
+  // long as a batch of 32,768 rows, and the shorter list that it replaces.
+  static constexpr size_t kContextBytes = 192 << 10;
 
   // Whether a row can be dropped before `expr` is evaluated without hiding an
   // error that the row would raise.

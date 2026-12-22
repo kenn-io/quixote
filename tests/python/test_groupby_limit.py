@@ -174,6 +174,15 @@ def test_distinct_counts_a_repeated_string_once():
             assert len(keys) == len(set(keys.to_pylist())) == min(limit, 160_000)
 
 
+@pytest.mark.parametrize("memory", ["96 KiB", "192 KiB", "1 MiB"])
+def test_a_limit_needs_no_larger_budget(session, memory):
+    # Every row passes the choice of groups, so a list of the passing rows is
+    # as long as the batch: 128 KiB.
+    query = session.from_arrow(pa.record_batch({"k": [7] * 32768})).group_by("k").agg(qe.count_rows().alias("n"))
+    for groups in (query, query.limit(1)):
+        assert pa.table(groups.collect(memory_limit=memory, max_contexts=1)).to_pylist() == [{"k": 7, "n": 32768}]
+
+
 def write_parquet(path, keys):
     rows = len(keys)
     table = pa.table({"k": pa.array(keys, pa.int64()), "s": [f"s{i % 3}" for i in range(rows)], "v": [1] * rows})

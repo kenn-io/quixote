@@ -673,8 +673,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
     }
     // Too small a budget for the choice still has room to group and spill.
-    if (Page() && !Page()->complete &&
-        Page()->rows <= budget_->state()->limit / 16 / (contexts * GroupChoice::kGroupBytes)) {
+    const auto share = budget_->state()->limit / contexts;
+    if (Page() && !Page()->complete && Page()->rows * GroupChoice::kGroupBytes <= share / 16 &&
+        GroupChoice::kContextBytes <= share / 8) {
       const auto keys = std::span(plan_->keys).first(Page()->keys);
       choice_ = std::allocate_shared<GroupChoice>(ResourceAllocator<GroupChoice>(resource_), resource_.get(), keys,
                                                   Page()->rows, contexts);
@@ -4393,7 +4394,8 @@ std::optional<GroupPage> BindGroupPage(const BoundPlan& input, auto next, auto e
   if (!streams(**next) || !(*next)->row_limit) return {};
   const auto rows = *(*next)->row_limit, offset = (*next)->row_offset;
   if (!rows || offset > UINT64_MAX - rows) return {};
-  // Without aggregates the rows left over are not read at all.
+  // Without aggregates the rows left over are not read at all, so their errors
+  // are not reported either, as with any limit that stops its input.
   if (!complete && (!can_skip(input) || rows + offset > GroupChoice::kMaxGroups)) return {};
   return GroupPage{rows + offset, static_cast<uint32_t>(keys), complete};
 }
