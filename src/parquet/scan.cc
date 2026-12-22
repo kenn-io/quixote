@@ -488,6 +488,37 @@ class Plan final : public ScanPlan {
   }
   const Schema& schema() const override { return metadata.schema; }
   const char* ProfileName() const override { return "ParquetScan"; }
+  // Adds the most that a reader holds for one column of a row group, other than
+  // the text it decodes. False if the file does not tell.
+  bool AddReader(WorkingBound& bytes, WorkingBound& pages, uint64_t& brotli, const RowGroup& group, size_t c) const {
+    const auto& column = group.columns[c];
+    if (column.external || column.encrypted || !column.supported_encoding ||
+        column.values != group.rows || column.length < 0 || column.uncompressed_bytes < 0 ||
+        column.codec == Codec::Unsupported) return false;
+    // A dictionary, current page, read-ahead window and pending replacement
+    // can coexist. A published batch can also lease its entire input page.
+    pages.Add(column.length, 4);
+    pages.Add(column.uncompressed_bytes, 4);
+    if (const auto type = metadata.schema.fields[c].type; type.has_byte_offsets()) {
+      // Dictionary entries each occupy at least a four-byte PLAIN length.
+      bytes.Add(column.uncompressed_bytes / 4, 3 * sizeof(StringValue) + sizeof(int32_t));
+      bytes.Add(group.rows, sizeof(StringValue) + 5 * sizeof(int32_t) + type.offset_width() + 2);
+    } else {
+      // Two published/active batches and the decoder's replacement.
+      bytes.Add(std::min<int64_t>(32768, group.rows), 3 * (sizeof(Int128) + 1));
+    }
+    if (column.codec == Codec::Gzip) bytes.Add(2, sizeof(parquet_gzip::Decoder));
+    if (column.codec == Codec::Brotli) {
+      bytes.Add(2, sizeof(parquet_brotli::Decoder));
+      brotli = std::max(brotli, parquet_brotli::WorkspaceBound(column.uncompressed_bytes));
+    }
+    bytes.Add(3, sizeof(ColumnCursor) + 2 * sizeof(Column));
+    return true;
+  }
+  // One decoder per context. Its scratch and level buffers survive group changes.
+  static size_t ReaderScratchBytes() {
+    return ZSTD_estimateDCtxSize() + 32768 * (sizeof(int16_t) + 3 * sizeof(uint32_t));
+  }
   std::optional<SinkProducerBound> SinkBound(const ScanProjection& projection, size_t contexts,
                                             uint64_t retained_rows, uint64_t cap) const override {
     if (positions || projection.filtering || !projection.byte_lengths.empty() || coverage || reuse || std::ranges::any_of(projection.outputs,
@@ -503,13 +534,7 @@ class Plan final : public ScanPlan {
       WorkingBound bytes(cap), pages(cap);
       for (size_t i : projection.outputs) {
         const auto& column = group.columns[i];
-        if (column.external || column.encrypted || !column.supported_encoding ||
-            column.values != group.rows || column.length < 0 || column.uncompressed_bytes < 0 ||
-            column.codec == Codec::Unsupported) return {};
-        // A dictionary, current page, read-ahead window and pending replacement
-        // can coexist. A published batch can also lease its entire input page.
-        pages.Add(column.length, 4);
-        pages.Add(column.uncompressed_bytes, 4);
+        if (!AddReader(bytes, pages, brotli, group, i)) return {};
         if (may_split && !group.indexes.empty()) {
           const auto& offsets = group.indexes[i].offsets;
           if (offsets.valid(Layout(group).footer_start)) pages.Add(offsets.length, 40);
@@ -518,19 +543,7 @@ class Plan final : public ScanPlan {
           if (column.logical_string_bytes < 0) return {};
           variable.Add(column.logical_string_bytes);
           bytes.Add(column.logical_string_bytes, 3);
-          // Dictionary entries each occupy at least a four-byte PLAIN length.
-          bytes.Add(column.uncompressed_bytes / 4, 3 * sizeof(StringValue) + sizeof(int32_t));
-          bytes.Add(group.rows, sizeof(StringValue) + 5 * sizeof(int32_t) + metadata.schema.fields[i].type.offset_width() + 2);
-        } else {
-          // Two published/active batches and the decoder's replacement.
-          bytes.Add(std::min<int64_t>(32768, group.rows), 3 * (sizeof(Int128) + 1));
         }
-        if (column.codec == Codec::Gzip) bytes.Add(2, sizeof(parquet_gzip::Decoder));
-        if (column.codec == Codec::Brotli) {
-          bytes.Add(2, sizeof(parquet_brotli::Decoder));
-          brotli = std::max(brotli, parquet_brotli::WorkspaceBound(column.uncompressed_bytes));
-        }
-        bytes.Add(3, sizeof(ColumnCursor) + 2 * sizeof(Column));
       }
       bytes.Add(pages.bytes());
       largest = std::max(largest, bytes.bytes());
@@ -538,8 +551,7 @@ class Plan final : public ScanPlan {
       if (largest == cap || variable.bytes() == cap) return {};
     }
     WorkingBound total(cap);
-    // One decoder per context. Its scratch and level buffers survive group changes.
-    total.Add(contexts, ZSTD_estimateDCtxSize() + 32768 * (sizeof(int16_t) + 3 * sizeof(uint32_t)));
+    total.Add(contexts, ReaderScratchBytes());
     // A context holds one Brotli window at a time and frees it with the page.
     total.Add(contexts, brotli);
     // A worker may have published an older group before opening its next one.
@@ -620,10 +632,29 @@ class Plan final : public ScanPlan {
     }
     return result;
   }
-  std::optional<uint64_t> LargestGroupRows() const override {
-    uint64_t rows = 0;
-    for (const auto& group : metadata.groups) rows = std::max<uint64_t>(rows, group.rows);
-    return rows;
+  std::optional<uint64_t> LargestReadBytes(const ScanProjection& projection, uint64_t cap) const override {
+    if (positions || coverage || reuse) return {};
+    auto selected = projection.outputs;
+    for (auto c : projection.filters)
+      if (std::ranges::find(selected, c) == selected.end()) selected.push_back(c);
+    uint64_t largest = 0, brotli = 0;
+    for (const auto& group : metadata.groups) {
+      WorkingBound bytes(cap), pages(cap);
+      for (size_t c : selected) {
+        if (schema().fields[c].type.is_nested() || !AddReader(bytes, pages, brotli, group, c)) return {};
+        if (group.indexes.empty()) continue;
+        const auto& indexes = group.indexes[c];
+        if (indexes.offsets.valid(Layout(group).footer_start)) bytes.Add(indexes.offsets.length, 40);
+        if (indexes.bounds.valid(Layout(group).footer_start)) bytes.Add(indexes.bounds.length);
+      }
+      bytes.Add(pages.bytes());
+      largest = std::max(largest, bytes.bytes());
+    }
+    WorkingBound total(cap);
+    total.Add(ReaderScratchBytes());
+    total.Add(brotli);
+    total.Add(largest);
+    return total.bytes();
   }
   bool CanFetchPositions() const override { return !positions && !coverage && !reuse; }
   void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection) const override {

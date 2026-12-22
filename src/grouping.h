@@ -123,7 +123,7 @@ struct PrepareMergeTestHooks {
   std::atomic<size_t> parallel_headroom_spills{0};
 };
 PrepareMergeTestHooks& PrepareMergeHooks();
-// What a scan can hold at once for a string column with 32-bit offsets. A test
+// The decoded text a scan can hold of a column with 32-bit offsets. A test
 // sets less, to let a small budget keep a large table.
 std::atomic<uint64_t>& LargestTextBatch();
 

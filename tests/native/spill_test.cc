@@ -593,7 +593,7 @@ void CheckLargeTable(const std::filesystem::path& directory) {
     std::optional<Expr> filter{};
     bool stage_before = false;
     size_t rows = 5;
-    uint64_t batch = 12 << 20;
+    uint64_t batch = 8 << 20;
     uint8_t offset_width = 4;
     size_t length = 15'000;
   };
@@ -622,7 +622,7 @@ void CheckLargeTable(const std::filesystem::path& directory) {
            Case{.mib = 30, .keys = k, .spills = true, .stage_before = true},
            Case{.mib = 30, .keys = k, .spills = true, .rows = 200},
            // A second string column can take as much again, and wide offsets more.
-           Case{.mib = 30, .keys = k, .spills = true, .more = {Col("w").Length().Max().Alias("l")}},
+           Case{.mib = 30, .keys = k, .spills = true, .more = {Col("w").Length().Max().Alias("l")}, .batch = 14 << 20},
            Case{.mib = 30, .keys = k, .spills = true, .offset_width = 8},
            // One constant can be copied into every group that comes out.
            Case{.mib = 30, .keys = {Col("k"), LitBinary("c").Alias("c")}, .spills = true, .length = 7'000},

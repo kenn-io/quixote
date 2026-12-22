@@ -115,6 +115,10 @@ uint64_t ReductionWorkingBytes(const BoundPlan& plan, uint64_t scan_bytes,
       rows * (sizeof(int64_t) + sizeof(Int128) + sizeof(std::string_view)) + 2 * ((rows + 7) / 8));
   const auto slot_cap = limit / slot_bytes + 1;
   uint64_t slots = 0;
+  // The columns of all keys are needed at once.
+  WorkingBound keys(slot_cap);
+  for (const auto& key : plan.keys) keys.Add(ScratchSlots(*key, slot_cap));
+  slots = keys.bytes();
   for (const auto& predicate : plan.predicates)
     slots = std::max(slots, ScratchSlots(*predicate, slot_cap));
   for (const auto& value : plan.values)
@@ -2419,11 +2423,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   // table that is mostly text could hold far more. That is safe only if what
   // else the query needs has a bound. The only context reads its input itself. A
   // top-K without ties takes at most 128 groups at the end. No expression builds
-  // strings, and no string that is stored has been long. A batch of a column
-  // with 32-bit offsets holds at most 2 GiB, and so does a page of a file. A
-  // scan holds up to four such copies: a page and its decoded form or its
-  // dictionary, the column, and its selected rows. The decoder also keeps up to
-  // four numbers for each value of a page, which cannot span row groups.
+  // strings, and no string that is stored has been long. The file tells what a
+  // scan holds of its pages, and the plan what its expressions do. Decoded text
+  // can be longer, up to 2 GiB in a page or a batch with 32-bit offsets. There
+  // are up to three such copies: a page or a dictionary, the column, and its
+  // selected rows.
   void BindLargeTable(const ScanProjection& projection) {
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     if (groups_.size() != 1 || !GroupLimit() || GroupLimit()->keep_ties ||
@@ -2454,12 +2458,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (type.is_nested() || type.offset_width() != 4) return;
       ++columns;
     }
-    const auto page_rows = input_->scan ? input_->scan->LargestGroupRows() : std::optional<uint64_t>(0);
-    if (!page_rows) return;
     const auto limit = budget_->state()->limit;
+    const auto pages = input_->scan ? input_->scan->LargestReadBytes(projection, limit) : std::optional<uint64_t>(0);
+    if (!pages) return;
     WorkingBound reserve(limit);
     reserve.Add(columns, LargestTextBatch().load(std::memory_order_relaxed));
-    reserve.Add(*page_rows, 4 * sizeof(uint32_t) * columns);
+    reserve.Add(detail::ReductionWorkingBytes(*plan_, *pages, 1, limit));
     reserve.Add(spill_->input_bytes);
     if (reserve.bytes() >= limit) return;
     large_table_reserve_ = std::max(reserve.bytes(), limit / 4);

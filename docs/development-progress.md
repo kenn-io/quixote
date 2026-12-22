@@ -796,14 +796,18 @@ only if the rest of the query has a bound:
 - no string so far was longer than 16 KiB, or less with several string keys. A
   large table is written out before a batch that has one is added.
 
-The reserve is 8 GiB for each string column that the query reads, and a sixteenth
-of the limit. A batch of a string column has 32-bit offsets and so holds at most
-2 GiB, a Parquet page is no larger, and a scan holds up to four such copies at
-once. The decoder also keeps up to 16 bytes for each value of a page, so the
-reserve adds that for every row of the largest row group. Columns with 64-bit
-offsets have no such bound and keep the old rule, and so do Vortex files, which
-do not report their largest read. The reserve is at least a quarter of the limit,
-or what the rest of the query holds.
+The reserve is what else the query can hold at once. Most of it is known before
+the query runs. The scan takes the size of the pages of every column it reads,
+and of the decoder's arrays, from the metadata of the largest row group. The
+Parquet writer already had this bound for its input. The scratch space of the
+expressions follows from the plan. Only decoded text is not known, because a
+dictionary or shared prefixes can make it much longer than its page. It counts
+6 GiB for each string column: a page or a batch with 32-bit offsets holds at
+most 2 GiB, and a scan holds up to three such copies. A sixteenth of the limit
+is added for a batch of input. For ClickBench Q33 the reserve is 9.6 GiB.
+Columns with 64-bit offsets have no such bound and keep the old rule, and so do
+Vortex files, which do not report what they hold. The reserve is at least a
+quarter of the limit, or what the rest of the query holds.
 
 All other groupings keep the quarter. So a result that is not cut to a top-K
 still goes to disk early on one thread, and so does Q33 with a limit of 14 GiB.
@@ -825,6 +829,8 @@ It varied key lengths up to 40% of the limit, key columns, sort keys, batch and
 page sizes, computed strings and the stage in front. Every grouping that ran on
 `main` ran here, with exact counts and its peak within the limit. An earlier form
 of the same search found 60 failures in 2,027 groupings with the first version.
+That was before the reserve came from the file and the plan. The search ran again
+on 2,482 groupings after that, with the same result.
 
 Partitions on one thread were tried again for string and multi-column keys, now
 against lookups that start their loads early. With 16 or 128 partitions Q5, Q12,

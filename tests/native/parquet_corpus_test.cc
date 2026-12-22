@@ -16,6 +16,7 @@
 #include "vendor/thrift/transport/TBufferTransports.h"
 #include "pipeline.h"
 #include "query.h"
+#include "grouping.h"
 #include <filesystem>
 #include <cstring>
 #include <fstream>
@@ -599,6 +600,54 @@ void FilteredReadPairs() {
 
 // Two present INT32 words, 127 and -2, around a null. Exercise exact
 // stream lengths even when the error is a whole word rather than one byte.
+// One context groups 12 MiB of texts with a limit of 32 MiB. It may keep them in memory if what
+// the scan can hold fits beside them. The pages of a number column in a later file do not.
+void LargeTextGroupingLeavesRoomForPages() {
+  const auto directory = MakeTestDirectory("quixote-large-text-pages"), spill = directory / "spill";
+  std::filesystem::create_directory(spill);
+  struct Cleanup { std::filesystem::path name; ~Cleanup() { std::filesystem::remove_all(name); } } cleanup{directory};
+  constexpr size_t limit = 32 << 20, texts = 800, text_bytes = 15'000, repeats = 120'000;
+  const Schema schema{{{"k", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  // Scattered values, which no encoding makes smaller.
+  const auto number = [](size_t i) { return static_cast<int64_t>((i * 0x9E3779B97F4A7C15u) >> 1); };
+  int64_t low[2]{INT64_MAX, INT64_MAX};
+  for (size_t i = 0; i < repeats; ++i) low[i % 3 == 0] = std::min(low[i % 3 == 0], number(i));
+  const auto paths = std::vector{(directory / "a.parquet").string(), (directory / "b.parquet").string()};
+  {
+    auto runtime = MakeTestRuntime({1, 1, 256 << 20});
+    Session session(runtime, 128 << 20);
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 128 << 20);
+    const auto write = [&](const std::string& path, size_t rows, uint32_t group, auto key) {
+      std::vector<std::string> keys;
+      std::vector<Cell> values;
+      for (size_t i = 0; i < rows; ++i) { keys.push_back(key(i)); values.push_back(number(i)); }
+      const auto text = MakeStrings(budget, rows, 4, [&](size_t i) -> StringValue { return keys[i]; });
+      const auto numbers = FixtureBatch(Schema{{schema.fields[1]}, {}}, {values});
+      const auto batch = MakeBatch(budget, schema, rows, std::array{text, Columns(numbers)[0]});
+      WriteParquet(session.FromTable(Table::FromBatches(schema, {batch})), path, {.row_group_rows = group, .page_rows = std::min(group, uint32_t{100'000})});
+    };
+    write(paths[0], texts, 16, [](size_t i) { auto key = std::to_string(1'000'000 + i); key.resize(text_bytes, 'x'); return key; });
+    write(paths[1], repeats, uint32_t{repeats}, [](size_t i) { return std::string(i % 3 ? "a" : "b"); });
+  }
+  const auto previous = LargestTextBatch().exchange(3 << 20);
+  for (const bool numbers : {false, true}) {
+    auto runtime = Runtime::Make({1, 1, 2 * limit, spill, 1 << 30});
+    {
+      Session session(runtime, limit);
+      std::vector<Expr> values{CountRows().Alias("n")};
+      if (numbers) values.push_back(Col("v").Min().Alias("low"));
+      const auto top = ScanParquet(session, paths).GroupBy({Col("k")}, values).Sort({{"n", true}}).Limit(2)
+                           .Collect({.max_contexts = 1});
+      CHECK(Values(top, 1) == (std::vector<Cell>{80'000, 40'000}));
+      if (numbers) CHECK(Values(top, 2) == (std::vector<Cell>{low[0], low[1]}));
+    }
+    const auto stats = runtime->stats();
+    CHECK((stats.total_spilled_bytes > 0) == numbers);
+    CHECK(stats.peak_working_bytes <= limit && stats.working_live_bytes == 0 && stats.spilled_bytes == 0);
+  }
+  LargestTextBatch().store(previous);
+}
+
 void SplitPageLengths() {
   namespace format = parquet_format;
   namespace thrift = quixote_thrift::thrift;
@@ -1093,6 +1142,7 @@ int main(int argc, char** argv) {
   IndexedPageReads();
   FilteredReadPairs();
   RepeatedLeafAcrossPages();
+  LargeTextGroupingLeavesRoomForPages();
   SplitPageLengths();
   BlockCodecRoundtrip();
   CheckStatisticsOrdering(root.parent_path() / "tpch_q6.parquet");

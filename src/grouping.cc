@@ -1790,7 +1790,7 @@ NumericPartitionTestHooks& NumericPartitionHooks() {
 }
 
 std::atomic<uint64_t>& LargestTextBatch() {
-  static std::atomic<uint64_t> bytes{uint64_t{8} << 30};
+  static std::atomic<uint64_t> bytes{uint64_t{6} << 30};
   return bytes;
 }
 
