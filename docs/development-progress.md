@@ -2,7 +2,7 @@
 type: Reference
 title: "Development status"
 description: "Record development status and qualification progress for the query engine."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T16:02:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T18:10:00Z" }
 ---
 
 # Development status
@@ -1505,6 +1505,38 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
 
   Limitations: a condition over two columns still reads both as text. Pages
   without a dictionary are tested by row. Apple Silicon timings are unmeasured.
+- **A dictionary without a match skips its data pages.** ClickBench Q19 looks up
+  one `UserID`. The minimum and maximum of a row group say little about such a
+  column, so the scan decoded every page of it. The dictionary already shows that
+  the value is absent. Its entries are now tested once when it is loaded, and if
+  none passes, the scan reads only the headers of the pages that use it. Other
+  filter columns skip the same rows, and the column that last ruled out a page is
+  read first.
+
+  Best runs of three alternating rounds, lowest to highest, `61a84211` against
+  this change on a quiet dual 64-core EPYC 7763 host, `-O2`:
+
+  | Query on ClickBench data | 1 thread, ms | 32 threads, ms |
+  | --- | --- | --- |
+  | `UserID = ...` (Q19) | 252–253 to 63–64 | 27.8–28.0 to 22.9–25.1 |
+  | `RegionID = 229 AND UserID = ...` | 491–493 to 73–75 | 34.5–35.3 to 22.9–24.1 |
+  | `UserID IN` three values | 351–357 to 92–93 | 29.4–29.7 to 21.5–21.8 |
+  | `UserID = ...`, latest 10 with `URL` | 246–248 to 78–80 | 32.7–33.6 to 29.8–32.1 |
+  | `SearchPhrase = 'zzz nothing'` | 1,017–1,019 to 824–829 | 53.4–54.3 to 47.1–48.2 |
+  | `RegionID = 229`, a common value | 307–318 to 308–310 | 27.0–28.0 to 27.3–28.0 |
+
+  The best runs of all ClickBench queries at 32 threads add up to 9.96 and 9.98 s
+  before and after, and those of TPC-H SF 10 to 1.73 and 1.73 s. All answers
+  verified.
+
+  Testing the entries first costs little if one matches, because the test stops
+  there. A comparison on a column of unique integers whose match comes last took
+  the same number of instructions. A computed filter took 19% more cycles, so it
+  is tried only on dictionaries with at most one entry for 16 rows.
+
+  Limitations: decimals stored as big-endian bytes, which PyArrow writes by
+  default, are not tested. Neither is a sort key that a top-K reads first. Apple
+  Silicon timings are unmeasured.
 - **A top-K tells its Parquet scan which rows cannot win.** ClickBench Q23
   searches `URL` for a word and keeps the ten earliest rows. It decompressed
   and searched every URL, although the ten rows it keeps rule out almost every
