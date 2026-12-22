@@ -1,4 +1,7 @@
 """SELECT aliases in later items, WHERE, HAVING and ORDER BY, names that outputs share, and ORDER BY ALL."""
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
 import pyarrow as pa
 import pytest
 import quixote as qe
@@ -317,6 +320,17 @@ def test_sql_alias_errors(session, sql, message):
         session.sql(sql)
 
 
+def on_a_large_stack(work):
+    # Planning takes up to 22 KiB of stack for each level of an expression, so one near the
+    # limit of 1,000 levels does not fit the main thread of macOS (8 MiB) or Windows (1 MiB).
+    previous = threading.stack_size(64 << 20)
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            return pool.submit(work).result()
+    finally:
+        threading.stack_size(previous)
+
+
 def test_sql_aliases_cannot_expand_without_bound(session):
     # Each item doubles the one before it: 2^40 additions if it were written out.
     items = ", ".join(f"a{i} + a{i} AS a{i + 1}" for i in range(40))
@@ -326,14 +340,14 @@ def test_sql_aliases_cannot_expand_without_bound(session):
     assert rows(session, f"SELECT a50 FROM (SELECT 0 AS a0, {chain}) z") == [(50,)]
     # Each half is within the limit on nesting; the expression they make together is not.
     half = " + 1" * 600
-    assert rows(session, f"SELECT 1{half}") == [(601,)]
+    assert on_a_large_stack(lambda: rows(session, f"SELECT 1{half}")) == [(601,)]
     for sql in (
         f"SELECT 1{half} AS a, a{half}",
         f"SELECT k{half} AS a, row_number() OVER () AS r FROM t QUALIFY r = a{half}",
         f"SELECT k AS a, (sum(a) OVER w){half} FROM t WINDOW w AS (PARTITION BY 1{half})",
     ):
         with pytest.raises(ValueError, match="depth limit"):
-            session.sql(sql)
+            on_a_large_stack(lambda sql=sql: session.sql(sql))
 
 
 def test_sql_an_aliased_subquery_is_not_copied_without_bound(session, duck):
