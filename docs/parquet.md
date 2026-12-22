@@ -2,7 +2,7 @@
 type: Reference
 title: "Parquet reads and writes"
 description: "Describe the optional Parquet reader and writer and their query interfaces."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T10:59:17Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T13:50:00Z" }
 ---
 
 # Parquet reads and writes
@@ -127,6 +127,11 @@ levels to map logical rows to packed values. Dictionary fields decode and valida
 indices, fetching dictionary values only for survivors. Empty selections advance
 all cursors and validate consumed bytes/indices without copying payload values.
 Page decompression still occurs even if no row survives.
+
+If a query reads a string column only for its byte length, the scan returns the
+lengths as Int64 values and copies no text. PLAIN pages store each length before
+its value, and a dictionary keeps one length for each entry. A filter on the
+same column still reads the text. Delta-encoded pages decode their strings first.
 
 If all output-only columns can borrow the current required-PLAIN slice, output
 retains those views and the kernels use the selection directly. Otherwise output
