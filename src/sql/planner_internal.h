@@ -200,11 +200,13 @@ struct PlannerState {
   // The columns of the queries around the one being planned, the nearest last. Nothing reads them
   // here. They tell a column that is out of reach from one that does not exist. `reader` is the
   // part of the subquery being planned, such as "in FROM", or empty when that part cannot be at fault.
-  // `select` is the query around it, whose aliases it could name, or null.
+  // `select` is the query around it, whose aliases it could name, or null. With `beside`, these are
+  // tables in the same FROM, which only a LATERAL subquery could name.
   struct OuterColumns {
     const std::vector<ColumnRef>* columns;
     std::string_view reader;
     const PlannedSelect* select = nullptr;
+    bool beside = false;
   };
   std::vector<OuterColumns> outer_scopes;
   const PlannedSelect* select = nullptr;  // the innermost SELECT being planned
@@ -409,8 +411,10 @@ void RefuseOuterRead(const PlannerState& st, const ExprAst& ast, const std::vect
 // While a subquery is planned: the columns of the query around it, for the error above.
 class OuterScope {
  public:
-  OuterScope(PlannerState& st, const std::vector<ColumnRef>& columns, std::string_view reader) : st_(st) {
-    st.outer_scopes.push_back({&columns, reader});
+  // For the tables beside a LATERAL subquery that it cannot read.
+  OuterScope(PlannerState& st, const std::vector<ColumnRef>& columns, std::string_view reader, bool beside = true)
+      : st_(st) {
+    st.outer_scopes.push_back({&columns, reader, nullptr, beside});
   }
   // For a subquery, which could also name an alias of the SELECT around it, except in LATERAL.
   OuterScope(PlannerState& st, const std::vector<ColumnRef>& columns, const QueryAst& sub, bool lateral = false);
@@ -425,6 +429,22 @@ class OuterScope {
  private:
   PlannerState& st_;
   std::optional<PlannedSelect> select_;  // the subquery
+};
+
+// While a derived table without LATERAL is planned: it does not see the tables beside it.
+class WithoutTablesBeside {
+ public:
+  explicit WithoutTablesBeside(PlannerState& st) : st_(st) {
+    for (; !st.outer_scopes.empty() && st.outer_scopes.back().beside; st.outer_scopes.pop_back())
+      hidden_.push_back(st.outer_scopes.back());
+  }
+  ~WithoutTablesBeside() { st_.outer_scopes.insert(st_.outer_scopes.end(), hidden_.rbegin(), hidden_.rend()); }
+  WithoutTablesBeside(const WithoutTablesBeside&) = delete;
+  WithoutTablesBeside& operator=(const WithoutTablesBeside&) = delete;
+
+ private:
+  PlannerState& st_;
+  std::vector<PlannerState::OuterColumns> hidden_;
 };
 
 // Calls `f` for each column that an expression names. A subquery inside it is not entered, except

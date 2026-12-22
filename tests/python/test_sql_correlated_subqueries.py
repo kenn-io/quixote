@@ -439,7 +439,7 @@ def test_alias_that_hides_a_name_of_the_outer_select_is_refused(session, db, sql
         session.sql(sql)
 
 
-# Both numbers are called rn in many queries. DuckDB reads the outer one only in the last statement:
+# Both numbers are called rn in many queries. DuckDB reads the outer one only in the last two statements:
 # it takes a.rn for q, because it allows LATERAL to be left out.
 @pytest.mark.parametrize("sql, expected", [
     ("SELECT id, row_number() OVER (ORDER BY id) AS rn FROM t WHERE k IN (SELECT k FROM {last})", [3, 4]),
@@ -449,10 +449,22 @@ def test_alias_that_hides_a_name_of_the_outer_select_is_refused(session, db, sql
     ("SELECT id, l.rn AS rn FROM t, LATERAL (SELECT q.k, q.rn FROM {last} WHERE q.k = t.k) l", [3, 4]),
     ("SELECT a.id FROM (SELECT id, k, row_number() OVER (ORDER BY id) AS rn FROM t QUALIFY rn < 5) a"
      " JOIN {last} ON a.k = q.k", [3, 4]),
+    ("SELECT a.id FROM (SELECT id, k, row_number() OVER (ORDER BY id) AS rn FROM t QUALIFY rn < 5) a,"
+     " {last} JOIN LATERAL (SELECT q.k AS z) l ON true WHERE a.k = l.z", [3, 4]),
 ])
 def test_row_number_of_a_subquery_beside_an_outer_one(session, sql, expected):
     sql = sql.format(last="(SELECT k, row_number() OVER (ORDER BY w DESC NULLS LAST) AS rn FROM u WHERE k < 5 QUALIFY rn = 1) q")
     assert sorted(pa.table(session.sql(sql).collect()).column(0).to_pylist()) == expected
+
+
+# A LATERAL subquery can see t here, although it cannot read it. The derived table s cannot see t, and
+# so neither can the LATERAL subquery inside it.
+def test_alias_in_lateral_beside_a_table_before_the_comma(session):
+    groups = "SELECT u.w AS v FROM u GROUP BY u.w HAVING max(v) > 100"
+    with pytest.raises(NotImplementedError, match="'v' is both an alias"):
+        session.sql(f"SELECT t.id FROM t, x JOIN LATERAL ({groups}) l ON true")
+    rows = session.sql(f"SELECT t.id FROM t, (SELECT x.k FROM x, LATERAL ({groups}) i) s JOIN LATERAL (SELECT s.k) l ON true")
+    assert rows.collect().num_rows == 7 * 3 * 2
 
 
 def test_name_that_only_the_statement_around_a_view_has_is_unknown_in_the_view(session):

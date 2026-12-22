@@ -480,7 +480,8 @@ bool ScopeHas(const std::vector<ColumnRef>& cols, const ExprAst& ast) {
 void RefuseOuterRead(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own) {
   if (ast.kind != ExprKind::Column || ScopeHas(own, ast)) return;
   for (size_t i = st.outer_scopes.size(); i-- > 0;) {
-    const auto& [columns, reader, select] = st.outer_scopes[i];
+    const auto& columns = st.outer_scopes[i].columns;
+    const auto& reader = st.outer_scopes[i].reader;
     if (!ScopeHas(*columns, ast)) continue;
     // The clauses of the subquery itself are bound already, so this is another mistake.
     if (reader.empty() && i + 1 == st.outer_scopes.size()) return;
