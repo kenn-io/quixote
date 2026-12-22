@@ -125,6 +125,9 @@ class ScanPlan {
   // to every delivered row for this binding. An exact bitmap can settle a
   // single-key semi join when the scan enforces it.
   virtual bool NeedsRuntimeFilter(size_t, const RuntimeFilter&) const { return false; }
+  // The bounds of an integer column without nulls, if a caller may start to
+  // filter it through ScanWork::runtime_filters between two calls of Next.
+  virtual std::optional<std::pair<int64_t, int64_t>> LateFilterBounds(size_t) const { return {}; }
   // Bound all producer contexts, ordered output slots and pages leased by a
   // contiguous sink window. Logical output sizes also cover later groups.
   virtual std::optional<SinkProducerBound> SinkBound(const ScanProjection&, size_t, uint64_t retained_rows,

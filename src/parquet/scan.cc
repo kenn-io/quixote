@@ -572,6 +572,18 @@ class Plan final : public ScanPlan {
     }
     return false;
   }
+  std::optional<std::pair<int64_t, int64_t>> LateFilterBounds(size_t column) const override {
+    if (positions || coverage || reuse) return {};
+    std::optional<std::pair<int64_t, int64_t>> result;
+    for (const auto& group : metadata.groups) {
+      if (!group.rows) continue;
+      const auto& key = group.columns[column];
+      const auto bounds = IntegerBounds(key, Layout(group).encodings[column]);
+      if (!bounds || key.null_count != 0) return {};
+      result = result ? std::pair(std::min(result->first, bounds->first), std::max(result->second, bounds->second)) : *bounds;
+    }
+    return result;
+  }
   bool CanFetchPositions() const override { return !positions && !coverage && !reuse; }
   bool IsPositionFetch() const override { return positions != nullptr; }
   std::optional<uint64_t> EstimatedRows() const override {

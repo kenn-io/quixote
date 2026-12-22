@@ -312,7 +312,7 @@ equality condition.
 
 ## Query optimizer
 
-The SQL frontend runs six main optimization passes:
+The SQL frontend runs seven main optimization passes:
 
 - **Cost-based join ordering and build-side selection.** Estimates input sizes
   from Parquet row-group metadata and runs DPccp join enumeration to pick the
@@ -331,6 +331,9 @@ The SQL frontend runs six main optimization passes:
   grouping below key-lookup joins.
 - **Top-K fusion.** Fuses `ORDER BY ... LIMIT` into a bounded top-K operator
   even when sort keys are not selected.
+- **Early choice of groups.** For `GROUP BY ... LIMIT n` without `ORDER BY`,
+  picks `n` groups from the first rows and skips the rows of all others.
+  `SELECT DISTINCT ... LIMIT n` stops reading once it has `n` rows.
 
 In the verified SF 100 `suite.py` sweep at Quixote 0.5.0 (`faa130c`, 64 cores,
 default 8 GiB per-query budget), unmodified SQL finishes all 22 TPC-H queries
