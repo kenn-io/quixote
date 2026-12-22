@@ -121,6 +121,7 @@ def test_ordered_aggregates_in_other_clauses_match_duckdb(session, duck):
         "SELECT g, list(v ORDER BY id)[1] AS first FROM t GROUP BY g ORDER BY g",
         # An order that cannot change the result is checked and dropped.
         "SELECT g, sum(v ORDER BY id) AS a, max(s ORDER BY k) AS b, count(*) AS n FROM t GROUP BY g ORDER BY g",
+        "SELECT sum(m ORDER BY k) AS a, avg(v ORDER BY k) AS b, min(f ORDER BY id) AS c, count(f ORDER BY id) AS n FROM t",
     ]:
         check(session, duck, query)
 
@@ -145,6 +146,11 @@ def test_ordered_aggregates_in_other_clauses_match_duckdb(session, duck):
     ("string_agg(s, ',' ORDER BY n)", TypeError),
     ("list(DISTINCT n)", TypeError),
     ("any_value(v ORDER BY id)", NotImplementedError),
+    # Adding these in another order can round or overflow differently.
+    ("sum(f ORDER BY id)", NotImplementedError),
+    ("avg(DISTINCT f ORDER BY f DESC)", NotImplementedError),
+    ("stddev(v ORDER BY id)", NotImplementedError),
+    ("var_pop(f ORDER BY id)", NotImplementedError),
 ])
 def test_invalid_ordered_aggregates_are_rejected(session, call, error):
     with pytest.raises(error):

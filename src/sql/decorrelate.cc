@@ -1332,6 +1332,11 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
   if (!within_group && !ordered && !ast.order_flags.empty()) {
     if (fn == "first" || fn == "any_value")
       Fail(ast.pos, "ORDER BY is not supported for " + fn, ErrorCode::NotImplemented);
+    // Floating-point numbers can round or overflow differently when they are added in another order.
+    const bool variance = fn.starts_with("stddev") || fn.starts_with("var");
+    if (variance || ((fn == "sum" || fn == "avg") && bind_arg(ast.args[0]).type.is_floating()))
+      Fail(ast.pos, "ORDER BY is not supported for " + fn + " where it can change a floating-point result",
+           ErrorCode::NotImplemented);
     // No other result depends on the order of the rows.
     ExprAst unordered = ast;
     const size_t arguments = ast.args.size() - ast.order_flags.size();

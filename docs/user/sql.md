@@ -368,6 +368,9 @@ specification under `QUALIFY`.
   `ORDER BY` the values can come in any order. With `DISTINCT` you can order by
   any expression, and the first of equal values stays; DuckDB allows only the
   value itself.
+- `ORDER BY` inside other aggregates has no effect where the order cannot matter.
+  It is an error in a floating-point `sum` or `avg` and in the variance
+  functions, where it can change the result.
 - `bit_and(x)`, `bit_or(x)` and `bit_xor(x)` take integers and return their type.
 - `count_if(condition)` (alias `countif`) counts the rows where a boolean
   condition is true. It is zero when there are none; DuckDB returns null if every
