@@ -199,7 +199,7 @@ struct GroupSpill {
         partitions(fanout, resource), prefixes(fanout, resource),
         runs(resource), numeric(resource), distinct_files(resource), distinct_runs(resource),
         replays(resource), max_replay_width(contexts), tails(contexts, resource), flush_offsets(contexts, resource),
-        deferred_bitmaps(contexts, resource), nested_winners(resource), input_bytes(limit / contexts / 16),
+        deferred_bitmaps(contexts, resource), nested_values(resource), input_bytes(limit / contexts / 16),
         read_bytes(std::min<uint64_t>(64 * 1024, input_bytes / 4)), frames(resource) {
     for (size_t i = 0; i < contexts; ++i) context_memory.emplace_back(&memory);
     distinct_files.reserve(distinct_operands);
@@ -208,8 +208,12 @@ struct GroupSpill {
       distinct_files.emplace_back(fanout);
       distinct_runs.emplace_back();
     }
-    for (const auto& value : plan.values)
-      if (value->op == Op::AnyValue && value->type.is_nested()) nested_winners.push_back(value->left.get());
+    for (const auto& value : plan.values) {
+      const bool nested = value->op == Op::Collect
+          ? std::ranges::any_of(value->left->fields, [](const auto& field) { return field->type.is_nested(); })
+          : value->op == Op::AnyValue && value->type.is_nested();
+      if (nested) nested_values.push_back(value->left.get());
+    }
   }
 
   // Foreign Arrow buffers may exceed the query budget. Use physical offsets
@@ -224,11 +228,11 @@ struct GroupSpill {
         if (column.children || !column.offsets.size()) continue;
         growth.Add(StringOffset(column, column.offset + end) - StringOffset(column, column.offset + first));
       }
-      for (const auto* winner : nested_winners) {
+      for (const auto* value : nested_values) {
         WorkingBound encoded(input_bytes + 1);
         // Give an unbounded computed value one row without evaluating it before its filter.
-        if (!BoundEncodedWinner(encoded, *winner, columns, first, end - first)) return 1;
-        // A growing winner can briefly hold its old buffer and a double-sized replacement.
+        if (!BoundEncodedWinner(encoded, *value, columns, first, end - first)) return 1;
+        // A growing value can briefly hold its old buffer and a double-sized replacement.
         growth.Add(count, sizeof(std::pmr::string) + 1);
         growth.Add(encoded.bytes(), 3);
       }
@@ -377,7 +381,7 @@ struct GroupSpill {
   uint64_t parallel_key_bytes = 0;
   std::atomic<bool> oversized_keys{false};
   std::pmr::vector<std::shared_ptr<GroupState>> deferred_bitmaps;
-  std::pmr::vector<const BoundExpr*> nested_winners;
+  std::pmr::vector<const BoundExpr*> nested_values;
   const uint64_t input_bytes;
   // A replay read fetches consecutive frames up to this many file bytes, so
   // the CPU and I/O threads trade places once per read, not once per frame.
@@ -973,6 +977,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     }
 
     auto& local = locals_[index];
+    local.scratch.query = &query;
     bool reduced = false;
     uint64_t reduction_rows = 0;
     uint64_t filter_input = 0;
@@ -1401,6 +1406,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       return InvokeResult::Finished;
     }
     auto& local = locals_[index];
+    local.scratch.query = &query;
     auto& pending = ordered_.DirectSlot(index);
     if (pending) {
       std::lock_guard output_lock(output_->mutex);

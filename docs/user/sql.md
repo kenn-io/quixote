@@ -353,6 +353,21 @@ specification under `QUALIFY`.
   selected.
 - `bool_and(x)` and `bool_or(x)` are supported without PostgreSQL's `every(x)`
   alias, following DuckDB 2.0.1.
+- `median(x)`, `quantile_cont(x, p)`, `quantile_disc(x, p)` (alias `quantile`)
+  and `percentile_cont(p)` or `percentile_disc(p) WITHIN GROUP (ORDER BY x)`
+  return DuckDB's types. The discrete forms keep the type of `x`. The others give
+  `DOUBLE` for integers, `DECIMAL` for decimals and `TIMESTAMP` for dates. In
+  `quantile_cont` and `quantile_disc` a negative `p` counts from the largest
+  value. `p` must be one constant; lists of quantiles are not supported.
+  Decimals and times interpolate exactly, so `quantile_cont` of 1.0 to 7.0 at
+  0.3 is 2.8, where DuckDB's rounding gives 2.7.
+- `string_agg(x, separator ORDER BY ...)` (aliases `group_concat` and `listagg`)
+  joins the non-null values of a group, and `list(x ORDER BY ...)` (alias
+  `array_agg`) keeps all of them, nulls included. The separator is a constant
+  and defaults to a comma. Joining binary values gives a binary value. Without
+  `ORDER BY` the values can come in any order. With `DISTINCT` you can order by
+  any expression, and the first of equal values stays; DuckDB allows only the
+  value itself.
 - `bit_and(x)`, `bit_or(x)` and `bit_xor(x)` take integers and return their type.
 - `count_if(condition)` (alias `countif`) counts the rows where a boolean
   condition is true. It is zero when there are none; DuckDB returns null if every
@@ -365,7 +380,9 @@ specification under `QUALIFY`.
   Grouping sets expand up to 1,024 sets, read their input once per set, and are
   not supported inside correlated subqueries.
 
-Not supported yet: `first()` (use `any_value()`), `GROUPING(...)` inside `IN (SELECT ...)`, and subqueries in grouping-set keys.
+Not supported yet: `first()` (use `any_value()`), `median`, quantiles,
+`string_agg` and `list` with `OVER`, `GROUPING(...)` inside `IN (SELECT ...)`,
+and subqueries in grouping-set keys.
 
 ### Subqueries
 

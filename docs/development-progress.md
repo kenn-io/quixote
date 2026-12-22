@@ -2122,6 +2122,28 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
       values. The test sums past 64 bits and the two agree there.
     - Two distinct operands in one query still sort.
     - Measured on Linux x86-64 only.
+- **Quantiles, `string_agg` and `list` collect each group's values:** the
+  grouping appends them to one binary value, so hashing, partitioning, merging
+  and spilling treat it as a string aggregate. A projection above the groups
+  selects the quantile, joins the strings or builds the list. The values of one
+  group must fit the query budget.
+
+    - Sorting by group and value and reading each group's middle row through a
+      window was tried first and dropped. The sort dominated its profile, and
+      its last grouping ran on one thread, to pick one value from each group.
+    - `std::stable_sort` takes a buffer that no budget counts. Collected rows
+      are sorted by pointer instead, with their position as the last key.
+    - One group can hold every row, so reading it checks for cancellation as it
+      sorts. That costs each execution context 8 bytes for a pointer to its
+      query.
+    - Existing queries gained one test in the aggregate kernels. At one thread
+      TPC-H at SF 1 took 0.02% more user instructions than `1c91c98`, and
+      ClickBench over three of its files 0.12%.
+    - A computed string that is much longer than its input, such as
+      `string_agg(repeat(s, 100), ',')`, can exceed a small budget before the
+      grouping spills. `GROUP BY` and `max` over such a string do that too.
+    - `median(x) OVER (...)` and a list of quantiles are not supported.
+
 - **`bit_and`, `bit_or`, `bit_xor` and `count_if`:** the bitwise aggregates keep
   one 64-bit word in the accumulator that `sum` uses. `count_if` is a count of a
   conditional value and has no engine code. Existing queries gained one test in

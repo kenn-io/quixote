@@ -6,6 +6,7 @@
 #include "sql/join_order.h"
 #include "expression.h"
 #include "kernels_ext.h"
+#include "quantile.h"
 #include "query.h"
 #include "regex_engine.h"
 #include "quixote/error.h"
@@ -19,6 +20,12 @@
 namespace quixote::sql {
 
 namespace {
+bool IsQuantileName(std::string_view fn) {
+  return fn == "median" || fn == "quantile" || fn == "quantile_cont" || fn == "quantile_disc" ||
+         fn == "percentile_cont" || fn == "percentile_disc";
+}
+bool IsStringAggName(std::string_view fn) { return fn == "string_agg" || fn == "group_concat" || fn == "listagg"; }
+bool IsListAggName(std::string_view fn) { return fn == "list" || fn == "array_agg"; }
 bool IsBitwiseName(std::string_view fn) { return fn == "bit_and" || fn == "bit_or" || fn == "bit_xor"; }
 bool IsCountIfName(std::string_view fn) { return fn == "count_if" || fn == "countif"; }
 }  // namespace
@@ -28,7 +35,8 @@ bool IsAggregateName(std::string_view fn) {
          fn == "bool_and" || fn == "bool_or" ||
          fn == "stddev" || fn == "stddev_samp" || fn == "stddev_pop" ||
          fn == "var_samp" || fn == "variance" || fn == "var_pop" ||
-         fn == "any_value" || fn == "first" || IsBitwiseName(fn) || IsCountIfName(fn);
+         fn == "any_value" || fn == "first" || IsBitwiseName(fn) || IsCountIfName(fn) ||
+         IsQuantileName(fn) || IsStringAggName(fn) || IsListAggName(fn);
 }
 
 namespace {
@@ -103,7 +111,8 @@ std::string AstSignature(const ExprAst& a) {
   std::ostringstream out;
   out << static_cast<int>(a.kind) << ":" << detail::FoldAscii(a.qualifier) << ":"
       << (a.kind == ExprKind::String ? a.text : detail::FoldAscii(a.text)) << ":"
-      << a.physical << ":" << a.flag << ":" << a.flag2 << ":" << a.param_index << ":" << a.extra << "(";
+      << a.physical << ":" << a.flag << ":" << a.flag2 << ":" << a.param_index << ":" << a.extra << ":"
+      << a.order_flags << "(";
   for (const auto& name : a.arg_names) out << name.size() << ":" << name << ",";
   for (size_t i = 0; i < a.args.size(); ++i) {
     if (i) out << ",";
@@ -406,13 +415,7 @@ bool IsAbsentGroupGuaranteedNull(const ExprAst& expr) {
     case ExprKind::Call: {
       if (expr.window) return false;
       const auto fn = detail::FoldAscii(expr.text);
-      if (fn == "sum" || fn == "avg" || fn == "min" || fn == "max" ||
-          fn == "bool_and" || fn == "bool_or" ||
-          fn == "stddev" || fn == "stddev_samp" || fn == "stddev_pop" ||
-          fn == "var_samp" || fn == "variance" || fn == "var_pop" ||
-          fn == "any_value" || fn == "first" || IsBitwiseName(fn)) {
-        return true;
-      }
+      if (IsAggregateName(fn) && fn != "count" && !IsCountIfName(fn)) return true;
       if (fn == "count" || fn == "coalesce" || fn == "ifnull" || fn == "nvl" ||
           fn == "greatest" || fn == "least" || fn == "if" || fn == "iff" || fn == "typeof") return false;
       // Strict scalar functions: NULL if any arg is guaranteed NULL.
@@ -761,7 +764,7 @@ bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<
   const bool same_flag = a.kind == ExprKind::Column ? true : (a.flag == b.flag);
   if (a.kind != b.kind || !same_flag || a.flag2 != b.flag2 || a.param_index != b.param_index ||
       a.args.size() != b.args.size() || a.physical != b.physical || a.extra != b.extra ||
-      a.arg_names != b.arg_names) {
+      a.order_flags != b.order_flags || a.arg_names != b.arg_names) {
     return false;
   }
   if (a.kind == ExprKind::String) {
@@ -1228,6 +1231,62 @@ std::pair<BoundVal, BoundVal> UnifyForCompare(PlannerState& st, BoundVal a, Boun
 
 namespace {
 
+// Binds an argument that has to be a constant. Its subqueries are columns by now.
+BoundVal BindConstant(PlannerState& st, const ExprAst& ast, const Type& type, const std::string& what) {
+  const auto varies = [](const auto& self, const ExprAst& a) -> bool {
+    return a.kind == ExprKind::Column || a.subquery ||
+           std::ranges::any_of(a.args, [&](const ExprAst& child) { return self(self, child); });
+  };
+  if (varies(varies, ast)) Fail(ast.pos, what + " must be a constant");
+  return BindExpr(st, ast, {}, nullptr, nullptr, type);
+}
+
+std::string BindSeparator(PlannerState& st, const ExprAst& ast, const std::string& fn) {
+  const auto separator = BindConstant(st, ast, Type::Utf8, fn + " separator");
+  if (separator.has_param && st.inferred_params && st.params.empty()) return ",";
+  const auto& node = detail::ExprAccess::Get(separator.expr);
+  if (separator.is_untyped_null || node.op != detail::Op::Literal || !separator.type.is_text())
+    Fail(ast.pos, fn + " separator must be a constant string");
+  return node.name;
+}
+
+// median, quantile_* and percentile_* over `value`, whose type is known.
+Expr BindQuantile(PlannerState& st, const ExprAst& ast, const std::string& fn, Expr value) {
+  using detail::QuantileFlags;
+  const auto op = fn.ends_with("_cont") || fn == "median" ? detail::Op::QuantileCont : detail::Op::QuantileDisc;
+  int64_t flags = ast.flag ? QuantileFlags::kDistinct : 0;
+  if (fn == "median") return detail::ExprAccess::Quantile(std::move(value), op, 5, 1, flags | QuantileFlags::kMedian);
+  const auto& arg = ast.args[ast.order_flags.empty() ? 1 : 0];
+  auto fraction = BindConstant(st, arg, Type::Float64, "a quantile");
+  detail::Int128 numerator = 0;
+  int scale = 0;
+  if (!(fraction.has_param && st.inferred_params && st.params.empty())) {
+    const auto& node = detail::ExprAccess::Get(fraction.expr);
+    if (fraction.is_untyped_null || node.op == detail::Op::TypedNull) Fail(arg.pos, "a quantile must not be null");
+    if (node.op != detail::Op::Literal) Fail(arg.pos, "a quantile must be a constant");
+    if (node.type.id() == TypeId::Decimal128) {
+      numerator = node.decimal;
+      scale = node.type.scale();
+    } else if (node.type.is_floating()) {
+      const double number = detail::FloatValue(node.value, node.type);
+      if (!(number >= -1 && number <= 1)) Fail(arg.pos, "a quantile must lie between -1 and 1");
+      const detail::ExactFraction exact(std::fabs(number));
+      numerator = number < 0 ? -exact.numerator : exact.numerator;
+      scale = exact.scale;
+    } else if (node.type.integer_bits()) {
+      numerator = node.type == Type::UInt64 ? detail::Int128(static_cast<uint64_t>(node.value)) : detail::Int128(node.value);
+    } else {
+      Fail(arg.pos, "a quantile must be a number", ErrorCode::Type);
+    }
+  }
+  const auto whole = detail::DecimalPower(scale);
+  if (numerator < -whole || numerator > whole) Fail(arg.pos, "a quantile must lie between -1 and 1");
+  if (fn.starts_with("percentile_") && numerator < 0) Fail(arg.pos, "a percentile must lie between 0 and 1");
+  // As in DuckDB, a negative quantile counts from the largest value.
+  if ((numerator < 0) != (ast.order_flags == "1" || ast.order_flags == "3")) flags |= QuantileFlags::kDescending;
+  return detail::ExprAccess::Quantile(std::move(value), op, numerator < 0 ? -numerator : numerator, scale, flags);
+}
+
 BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
                            GroupEnv& group_env, std::optional<Type> expected_type = std::nullopt) {
   const std::string fn = detail::FoldAscii(ast.text);
@@ -1261,6 +1320,25 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     auto fb = BindExpr(st, *ast.filter, cols, &nested_guard, nullptr, Type::Boolean);
     fb = CoerceTo(st, std::move(fb), Type::Boolean, ast.filter->pos);
     filter_cond = std::move(fb.expr);
+  }
+
+  const bool quantile = IsQuantileName(fn), within_group = fn.starts_with("percentile_");
+  if (within_group && ast.order_flags.empty()) Fail(ast.pos, fn + " requires WITHIN GROUP (ORDER BY ...)");
+  if (within_group && ast.order_flags.size() > 1) Fail(ast.pos, fn + " takes one ORDER BY expression");
+  if (quantile && !within_group && !ast.order_flags.empty())
+    Fail(ast.pos, "ORDER BY is not supported for " + fn + ". Use percentile_cont or percentile_disc WITHIN GROUP",
+         ErrorCode::NotImplemented);
+  const bool ordered = IsStringAggName(fn) || IsListAggName(fn);
+  if (!within_group && !ordered && !ast.order_flags.empty()) {
+    if (fn == "first" || fn == "any_value")
+      Fail(ast.pos, "ORDER BY is not supported for " + fn, ErrorCode::NotImplemented);
+    // No other result depends on the order of the rows.
+    ExprAst unordered = ast;
+    const size_t arguments = ast.args.size() - ast.order_flags.size();
+    for (size_t i = arguments; i < ast.args.size(); ++i) (void)bind_arg(ast.args[i]);
+    unordered.args.resize(arguments);
+    unordered.order_flags.clear();
+    return BindAggregateCall(st, unordered, cols, group_env, expected_type);
   }
 
   // The one boolean argument, null where the filter excludes the row.
@@ -1310,18 +1388,44 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     const auto inner = bind_condition();
     raw_agg = (fn == "bool_and") ? inner.Min() : inner.Max();
     result_type = Type::Boolean;
+  } else if (ordered) {
+    const size_t arguments = ast.args.size() - ast.order_flags.size();
+    const bool text = IsStringAggName(fn);
+    if (arguments < 1 || arguments > (text ? 2 : 1))
+      Fail(ast.pos, fn + (text ? " requires 1 or 2 arguments" : " requires 1 argument"));
+    auto v = bind_arg(ast.args[0]);
+    if (v.is_untyped_null) v = DefaultUntypedNull(st, std::move(v), text ? Type(Type::Utf8) : Type(Type::Int32));
+    if (text && !v.type.has_byte_offsets()) v = CoerceTo(st, std::move(v), Type::Utf8, ast.args[0].pos);
+    std::string separator = ",";
+    if (arguments == 2) separator = BindSeparator(st, ast.args[1], fn);
+    std::vector<detail::ExprAccess::OrderKey> order;
+    for (size_t k = 0; k < ast.order_flags.size(); ++k) {
+      auto key = bind_arg(ast.args[arguments + k]);
+      if (key.is_untyped_null) key = DefaultUntypedNull(st, std::move(key), Type::Int32);
+      const int flags = ast.order_flags[k] - '0';
+      order.push_back({std::move(key.expr), (flags & 1) != 0, (flags & 2) != 0});
+    }
+    raw_agg = detail::ExprAccess::OrderedAggregate(text ? detail::Op::StringAgg : detail::Op::ListAgg,
+                                                   std::move(v.expr), std::move(order), std::move(separator),
+                                                   ast.flag, filter_cond);
+    Schema sc;
+    sc.fields.reserve(cols.size());
+    for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
+    result_type = detail::BindSelect(detail::BindInput(sc), {raw_agg}).schema.fields.front().type;
   } else {
     // Repeating a value changes neither its AND nor its OR.
-    if (ast.flag && fn != "sum" && fn != "avg" && fn != "bit_and" && fn != "bit_or") {
+    if (ast.flag && fn != "sum" && fn != "avg" && fn != "bit_and" && fn != "bit_or" && !quantile) {
       Fail(ast.pos, fn + "(DISTINCT ...) is not supported", ErrorCode::NotImplemented);
     }
-    if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
-    auto v = bind_arg(ast.args[0]);
+    const size_t arity = quantile && fn != "median" ? 2 : 1;
+    if (ast.args.size() != arity) Fail(ast.pos, fn + " requires " + std::to_string(arity) + " argument" + (arity > 1 ? "s" : ""));
+    const auto& value_ast = ast.args[within_group ? 1 : 0];
+    auto v = bind_arg(value_ast);
     if (v.is_untyped_null) {
-      const bool numeric_agg = fn == "sum" || fn == "avg" || fn == "stddev" || fn == "stddev_samp" ||
+      const bool numeric_agg = quantile || fn == "sum" || fn == "avg" || fn == "stddev" || fn == "stddev_samp" ||
                                fn == "stddev_pop" || fn == "var_samp" || fn == "variance" || fn == "var_pop";
       if (numeric_agg || IsBitwiseName(fn)) {
-        v = CoerceTo(st, std::move(v), numeric_agg ? Type::Float64 : Type::Int64, ast.args[0].pos);
+        v = CoerceTo(st, std::move(v), numeric_agg ? Type::Float64 : Type::Int64, value_ast.pos);
       } else {
         defer_type = st.inferred_params && st.params.empty();
         if (defer_type) CollectUntypedParams(v, untyped_params);
@@ -1329,7 +1433,8 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
       }
     }
     Expr inner = filter_cond ? IfElse(*filter_cond, std::move(v.expr), LitNull(v.type)) : std::move(v.expr);
-    if (fn == "sum") raw_agg = ast.flag ? detail::ExprAccess::SumDistinct(std::move(inner)) : inner.Sum();
+    if (quantile) raw_agg = BindQuantile(st, ast, fn, std::move(inner));
+    else if (fn == "sum") raw_agg = ast.flag ? detail::ExprAccess::SumDistinct(std::move(inner)) : inner.Sum();
     else if (fn == "avg") raw_agg = ast.flag ? detail::ExprAccess::AvgDistinct(std::move(inner)) : inner.Avg();
     else if (fn == "min") raw_agg = inner.Min();
     else if (fn == "max") raw_agg = inner.Max();
@@ -1475,6 +1580,8 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
   const std::string fn = detail::FoldAscii(ast.text);
   const bool reads_row = fn == "first" || fn == "last" || fn == "first_value" || fn == "last_value" ||
                          fn == "nth_value" || fn == "lag" || fn == "lead";
+  if (IsQuantileName(fn) || IsStringAggName(fn) || IsListAggName(fn))
+    Fail(ast.pos, "unsupported window function: " + fn, ErrorCode::NotImplemented);
   if (reads_row || !IsAggregateName(fn)) {
     if (ast.flag) Fail(ast.pos, "DISTINCT is not supported for the window function " + fn, ErrorCode::NotImplemented);
     if (ast.filter) Fail(ast.pos, "FILTER is not supported for the window function " + fn, ErrorCode::NotImplemented);

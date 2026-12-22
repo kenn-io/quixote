@@ -2204,7 +2204,9 @@ void GroupState::MergePartialPayload(size_t id, std::string_view record, uint8_t
     if ((expr.type.has_byte_offsets() || expr.type.is_nested()) && acc.count) {
       auto& target = accumulators_[id * aggregate_count_ + c];
       auto bytes = TakeText(record, width);
-      if (expr.type.is_nested()) {
+      if (expr.op == Op::Collect) {
+        MergeCollected(target, aggregate_storage, bytes, acc.count);
+      } else if (expr.type.is_nested()) {
         if (!target.count) {
           target.sum = aggregate_storage.strings.size();
           aggregate_storage.strings.emplace_back(bytes);

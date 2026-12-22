@@ -30,6 +30,25 @@ there is none. The chosen value can vary with execution order. Within a group
 its result is nullable only if its input is; without a group it is always
 nullable, because no input still returns one row.
 
+`median()`, `quantile_cont(fraction)` and `quantile_disc(fraction)` ignore nulls
+and return null when nothing is left. The continuous form interpolates between
+the two nearest values. It returns Float64 for integers, a microsecond
+Timestamp for dates, and the input type for floating-point numbers, decimals,
+timestamps and times, rounding decimals and times toward zero. The discrete form
+returns the first value with at least that fraction of the values at or before
+it, and accepts every sortable type. `median()` is continuous where the type
+allows it, and takes the lower middle value of strings, bytes and booleans.
+
+`string_agg(separator, order_by=...)` joins the non-null strings of a group and
+returns null when there are none. `list_agg(order_by=...)` collects every value,
+nulls included, into a list. Without `order_by` the values can come in any
+order, and it can change between runs. Rows that tie come in any order too.
+
+A group keeps all the values that quantiles, `string_agg()` and `list_agg()`
+need until the end. Groups can spill to disk, but the values of each one must
+fit the query budget together with its result, or the query raises
+`ResourceLimitError`.
+
 | Type | Operations and limits |
 | --- | --- |
 | Int8, Int16, Int32, Int64 | Addition, subtraction, multiplication and negation wrap at the result width. Scalar and grouped sums return Int64. |

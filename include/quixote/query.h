@@ -40,11 +40,6 @@ struct ExecutionOptions {
   bool profile = false;
 };
 enum class JoinType : uint8_t { Inner, Left, LeftSemi, LeftAnti, Cross, Right, Full, RightSemi, RightAnti };
-struct SortKey {
-  std::string name;
-  bool descending = false;
-  bool nulls_first = false;
-};
 // One end of a window frame, counted from the current row: a negative offset lies
 // before it and a positive one after it. Without an offset the frame reaches the
 // end of the partition on that side.
