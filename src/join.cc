@@ -2308,9 +2308,11 @@ class GraceJoin {
   bool MaySettleLater(const BuildStore& store, const JoinFilters* filters) {
     const auto limit = budget_->state()->limit;
     if (!owned_ || staged_bytes_ > limit / 8 || Pressure(0) || !store.MaySettleInScan(filters)) return false;
-    for (; ranged_ < staged_.size(); ++ranged_)
+    for (; ranged_ < staged_.size(); ++ranged_) {
       store.VisitKeys(staged_[ranged_], [&](int64_t value) { range_.Include(value); ++keys_; });
-    return !keys_ || BuildStore::MembershipFits(range_, limit / 64);
+      if (keys_ && !BuildStore::MembershipFits(range_, limit / 64)) return false;
+    }
+    return true;
   }
 
   void AddPartitions(uint8_t depth) {
