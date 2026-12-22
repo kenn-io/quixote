@@ -895,7 +895,7 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   operations, windows and nested subqueries. Two reviews found wrong answers in it,
   because it settled names twice and kept outer columns beside the subquery's own.
   Names are now settled once and outer columns are constants, and those forms are
-  refused. 60,000 random statements with colliding names gave no value that differs
+  refused. 79,000 random statements with colliding names gave no value that differs
   from DuckDB 2.0.1, and nothing that `main` accepted changed. The 65 TPC-H and
   ClickBench plans are unchanged. With no equality between the subquery and the
   outer query, the join tests every pair of rows.

@@ -1186,7 +1186,7 @@ Relation PlanFromWhere(PlannerState& st, const TableRefAst& from, const WhereCon
 }
 
 Relation PlanFromWithPredicates(PlannerState& st, const TableRefAst& from, std::vector<ExprAst> preds) {
-  return PlanFromWhere(st, from, [&](const std::vector<ColumnRef>&) { return std::move(preds); });
+  return PlanFromWhere(st, from, [&](const std::vector<ColumnRef>&) { return preds; });  // can be asked twice
 }
 
 Relation PlanFromClause(PlannerState& st, const TableRefAst* from) {

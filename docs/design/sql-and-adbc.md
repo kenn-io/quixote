@@ -362,7 +362,8 @@ correlated subquery is not checked for the rows they remove.
     - `FindOuterReads` settles each name once, against the subquery's planned
       tables. As in DuckDB, a name is the subquery's own column, then an alias of
       its `SELECT` list, then an outer column. `QUALIFY` and an aggregate in
-      `HAVING` look for the outer column before the alias.
+      `HAVING` look for the outer column before the alias. A subquery that reads no
+      outer column anywhere else still takes the alias there, as it always has.
     - After that an outer column has only a physical name. Outside `WHERE` it is an
       `ExprKind::Outer`, a constant and not a column, so `GROUP BY ALL`, stars,
       `USING` and the check for ungrouped columns do not see it.

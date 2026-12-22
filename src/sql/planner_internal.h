@@ -406,7 +406,8 @@ struct OuterReads {
   std::vector<OrderAst> order_by;
   std::vector<size_t> columns;  // the outer columns it reads, in ascending order
 };
-OuterReads FindOuterReads(const QueryAst& sub, const std::vector<ColumnRef>& own, const std::vector<ColumnRef>& outer);
+OuterReads FindOuterReads(const QueryAst& sub, const std::vector<ColumnRef>& own, const std::vector<ColumnRef>& outer,
+                          bool aliases_first);
 
 // The distinct combinations of outer columns that a subquery is planned for.
 struct KeyColumn {

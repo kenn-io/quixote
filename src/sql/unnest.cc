@@ -448,7 +448,7 @@ std::optional<KeyedTable> PlanKeyedTable(PlannerState& st, const TableRefAst& re
   const auto& sub = *ref.subquery;
   if (!std::holds_alternative<SelectAst>(sub.body)) return std::nullopt;
   const CteScope ctes = scope.PlanCtes(sub);
-  const auto reads = FindOuterReads(sub, scope.PlanFrom(sub).columns, left.columns);
+  const auto reads = FindOuterReads(sub, scope.PlanFrom(sub).columns, left.columns, false);
   if (reads.columns.empty()) return std::nullopt;
   const Domain domain = MakeDomain(st, left, reads.columns);
   Rows rows = PlanRows(st, sub, reads, domain);

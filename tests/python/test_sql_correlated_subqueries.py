@@ -133,7 +133,7 @@ def compare(session, db, sql):
     "SELECT id, (SELECT sum(w) AS v FROM u WHERE u.k <= t.k HAVING v > 20) AS a FROM t",
     "SELECT id, (SELECT w AS v FROM u WHERE u.k <= t.k ORDER BY -v LIMIT 1) AS a FROM t",
     "SELECT id, (SELECT w FROM u WHERE u.k <= t.k ORDER BY ALL LIMIT 1) AS a FROM t",
-    "SELECT id, (SELECT max(w) AS v FROM u WHERE u.k = t.k HAVING sum(w) FILTER (WHERE v > 15) > 0) AS a FROM t",
+    "SELECT id, (SELECT max(w) AS v FROM u WHERE u.k <= t.k HAVING sum(w) FILTER (WHERE v > 15) > 0) AS a FROM t",
     "SELECT id, (SELECT w AS z FROM u WHERE u.k <= t.k GROUP BY w HAVING sum(w + t.v) > 100 AND z > t.v ORDER BY 1 LIMIT 1) AS a "
     "FROM t",
     "SELECT id, (SELECT w AS v FROM u WHERE u.k = t.k AND u.w > t.v - 100 GROUP BY w HAVING v > 0 ORDER BY 1 LIMIT 1) AS a FROM t",
@@ -208,6 +208,8 @@ def test_correlated_subquery_matches_duckdb(session, db, sql):
     "SELECT t.id AS a_1, l.a, l.a_1 AS b FROM t, LATERAL (SELECT v + 1 AS a, a WHERE id <> 4) l WHERE a_1 <> 11",
     "SELECT t.id, l.k_1 FROM t, LATERAL (SELECT v AS k, k WHERE id <> 4) l WHERE l.k > 20",
     "SELECT t.id, count(*) AS w FROM t, LATERAL (SELECT u.w FROM u WHERE u.k <= t.k) l WHERE w > 20 AND t.v < 40 GROUP BY t.id",
+    "SELECT t.id, (SELECT count(*) FROM u, LATERAL (SELECT x.m AS z FROM x WHERE x.k >= u.k) l WHERE z = t.v + 2 AND u.w > 20) AS c "
+    "FROM t",
     # A name that the LATERAL table defines, that a table to its right defines, or that it reads.
     "SELECT t.id, (SELECT count(*) FROM x, LATERAL (SELECT u.w AS v FROM u) l WHERE v > 18 AND x.k = t.k AND t.v IS NOT NULL) "
     "AS c FROM t",
@@ -320,6 +322,8 @@ def test_invalid_correlated_query(session, db, sql, message):
     ("SELECT id, (SELECT rank() OVER (ORDER BY sum(u.w * t.v)) FROM u WHERE u.k = t.k) FROM t", "window function"),
     ("SELECT id, (SELECT rank() OVER o FROM u WHERE u.k = t.k WINDOW o AS (ORDER BY w) LIMIT 1) FROM t", "WINDOW"),
     ("SELECT id, (SELECT row_number() OVER () AS k QUALIFY k = 1) FROM t", "QUALIFY"),
+    # DuckDB reads t.v here and not the alias.
+    ("SELECT id, l.v FROM t, LATERAL (SELECT u.w AS v FROM u WINDOW o AS (PARTITION BY v) QUALIFY count(*) OVER o = 1) l", "QUALIFY"),
     # An aggregate of outer columns alone belongs to the outer query, also behind an alias.
     ("SELECT (SELECT sum(t.v) FROM u WHERE u.w = 15) FROM t", "belongs to the outer query"),
     ("SELECT id, (SELECT count(*) FILTER (WHERE t.v > 10) FROM u WHERE u.k < t.k) FROM t", "belongs to the outer query"),
@@ -338,6 +342,7 @@ def test_form_that_cannot_read_the_outer_query(session, sql, message):
     "SELECT id FROM t WHERE k IN (WITH c1 AS (SELECT k AS v FROM u), c2 AS (SELECT v AS k FROM c1) SELECT k FROM c2 WHERE k < 3)",
     "SELECT id FROM t WHERE EXISTS (SELECT rank() OVER (ORDER BY u.w) FROM u WHERE u.k = t.k)",
     "SELECT id, (WITH c AS (SELECT 1 AS a) SELECT a FROM c WINDOW w AS (ORDER BY t.k)) AS a FROM t",
+    "SELECT id, (SELECT 1 AS v HAVING count(v + 1) < 3) AS a FROM t",
     "SELECT id FROM t WHERE k IN (SELECT u.k FROM u WHERE u.k = t.k WINDOW o AS (ORDER BY u.w))",
 ])
 def test_subquery_that_joins_by_equality_or_reads_nothing(session, db, sql):
