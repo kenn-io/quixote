@@ -620,7 +620,15 @@ void ColumnReader::ReadValues(Word* out, int count) {
         if constexpr (sizeof(Word) < 4) {
           if (dictionary_fits_) {
             // The page's IDs and the dictionary's values are both checked.
-            for (int i = 0; i < n; ++i) std::memcpy(out + i, dictionary + size_t{indices[i]} * 4, sizeof(Word));
+            // Local pointers keep the loop from reloading `out` after each store.
+            auto* dest = out;
+            const auto* ids = indices.data();
+            const auto* entries = dictionary;
+            for (const auto* end = ids + n; ids != end; ++ids, ++dest) {
+              int32_t value;
+              std::memcpy(&value, entries + size_t{*ids} * 4, 4);
+              *dest = static_cast<Word>(value);
+            }
           } else {
             for (int i = 0; i < n; ++i) out[i] = decode(dictionary + indices[i] * width);
           }
