@@ -112,6 +112,30 @@ def test_lengths_beside_the_strings_themselves(strings, workers):
         assert got == {"s": [sum(_size(v) for v, _ in both)], "u": [sum(len(u) for _, u in both)], "c": [len(both)]}
 
 
+@pytest.mark.parametrize("workers", [1, 4])
+@pytest.mark.parametrize("options", [dict(use_dictionary=False), dict(), dict(dictionary_pagesize_limit=512)])
+def test_lengths_beside_a_top_k_bound(tmp_path, workers, options):
+    # The scan reads the sort key first and skips rows that cannot win, so the
+    # length of a kept row must still come from that row.
+    n = 2048
+    mix = [(i * 1237) % n for i in range(n)]
+    table = pa.table({"k": pa.array([None if m % 31 == 0 else m // 5 for m in mix]), "id": pa.array(range(n)),
+                      "s": pa.array([None if m % 17 == 0 else "é" * (m % 23) for m in mix]),
+                      "u": pa.array([f"u{m % 90}" for m in mix])})
+    pq.write_table(table, tmp_path / "t.parquet", row_group_size=256, data_page_size=400, write_batch_size=32, **options)
+    filters = ["", "WHERE s <> ''", "WHERE u LIKE '%7%'", "WHERE s LIKE '%é%' AND u NOT LIKE '%3%'",
+               "WHERE length(s) > 9", "WHERE k > 9 AND s <> ''"]
+    orders = ["k", "k DESC", "k NULLS FIRST", "k, id DESC", "octet_length(s) DESC, id"]
+    with make_runtime(cpu_threads=workers, io_threads=2) as rt, qe.Session(rt) as session:
+        session.register("ref", table)
+        session.register("t", str(tmp_path / "t.parquet"))
+        for where in filters:
+            for order in orders:
+                sql = f"SELECT id, octet_length(s) AS n FROM {{t}} {where} ORDER BY {order} LIMIT 9"
+                expected = pa.table(session.sql(sql.format(t="ref")).collect(max_contexts=1))
+                assert pa.table(session.sql(sql.format(t="t")).collect(max_contexts=workers)).equals(expected), sql
+
+
 def test_streamed_lengths_and_a_parquet_sink(strings, tmp_path):
     values, path = strings
     out = tmp_path / "out.parquet"
