@@ -1999,6 +1999,7 @@ struct ProbeContext {
   std::optional<Batch> left, pending;
   uint64_t ordinal = 0;
   uint32_t begin = 0, count = 0, lane = 0, probed = 0, next = missing;
+  uint64_t pairs = 0;
   bool matched = false;
   // After the probe a context takes a range of build rows instead of a range
   // of `left`, and emits the rows of it that the join keeps.
@@ -2543,7 +2544,7 @@ class GraceJoin {
     if (TrackMatchedRight(plan_.type)) right_hits_.assign(chunk_->row_count(), false);
     if (part.build_rows && TrackMatchedLeft(plan_.type))
       next_hits_.emplace(r_->ledger());
-    chunk_rows_ = 0;
+    chunk_rows_ = probed_rows_ = probed_pairs_ = 0;
     chunk_ready_ = true;
     return InvokeResult::Ready;
   }
@@ -2559,6 +2560,16 @@ class GraceJoin {
     });
   }
 
+  // Ranges publish in order, one batch at a time, so a range that expands to
+  // several batches holds up the ranges after it. A range much smaller than a
+  // batch costs a handoff for few rows. Aim for one batch per range, going by
+  // the matches of the ranges already published from this build chunk.
+  uint32_t ProbeRows() const {
+    if (!probed_rows_) return kLookup;
+    const auto rows = max_pairs_ * probed_rows_ / std::max(probed_pairs_, probed_rows_);
+    return std::max<uint64_t>(rows / kLookup, 1) * kLookup;
+  }
+
   InvokeResult ProbeRange(QueryState& q, ProbeContext& p, OutputState& out,
                           std::unique_lock<std::mutex>& lock) {
     if (p.left && (p.pending || p.lane == p.count)) {
@@ -2572,6 +2583,8 @@ class GraceJoin {
       }
       if (p.lane == p.count) {
         published_ += p.count;
+        probed_rows_ += p.count;
+        probed_pairs_ += p.pairs;
         p.left.reset();
         if (published_ == probe_frame_->num_rows()) probing_ = false;
       }
@@ -2583,21 +2596,25 @@ class GraceJoin {
       if (position_ == probe_frame_->num_rows()) return InvokeResult::Waiting;
       p.left = probe_frame_;
       p.begin = position_;
-      p.count = std::min<uint64_t>(kLookup, probe_frame_->num_rows() - position_);
+      p.count = std::min<uint64_t>(ProbeRows(), probe_frame_->num_rows() - position_);
       position_ += p.count;
-      p.lane = 0;
+      p.lane = p.probed = 0;
+      p.pairs = 0;
+      p.next = missing;
     }
     // Each range owns its lookup scratch and left-hit bytes through publication.
     // With one scratch context, any executor context may drive it under the lock.
     if (contexts_ > 1) lock.unlock();
     ProfileScope probe(out.op, "HashJoin.Probe", ProfilePhase::Probe);
-    if (fresh) {
-      if (out.op) probe.rows = p.count;
-      chunk_->Probe(*p.left, p.begin, p.count, p.lookup);
-      p.next = p.lookup.groups[0];
-    }
+    if (fresh && out.op) probe.rows = p.count;
     p.candidates.clear();
     while (p.lane < p.count && p.candidates.size() < max_pairs_) {
+      if (p.lane == p.probed) {
+        const auto n = std::min(kLookup, p.count - p.lane);
+        chunk_->Probe(*p.left, p.begin + p.lane, n, p.lookup);
+        p.probed += n;
+        p.next = p.lookup.groups[0];
+      }
       auto row = p.begin + p.lane;
       if (p.next != missing && LeftOnly(plan_.type) && (!plan_.filter || left_hits_[row] != std::byte{})) {
         left_hits_[row] = std::byte{1};
@@ -2607,8 +2624,9 @@ class GraceJoin {
         p.candidates.push_back({row, p.next});
         p.next = chunk_->Next(p.next);
       }
-      if (p.next == missing && ++p.lane < p.count) p.next = p.lookup.groups[p.lane];
+      if (p.next == missing && ++p.lane < p.probed) p.next = p.lookup.groups[p.lane % kLookup];
     }
+    p.pairs += p.candidates.size();
     if (p.candidates.empty()) return InvokeResult::Ready;
     std::span<const Pair> pairs = p.candidates;
     if (plan_.filter) {
@@ -2636,6 +2654,7 @@ class GraceJoin {
   size_t building_ = 0, next_build_ = 0, built_ = 0;
   bool probing_ = false;
   uint32_t position_ = 0, published_ = 0, unmatched_ = 0;
+  uint64_t probed_rows_ = 0, probed_pairs_ = 0;
   std::optional<Batch> probe_frame_, read_frame_;
   std::pmr::deque<Batch> staged_;
   SpillBuffer buffer_;
