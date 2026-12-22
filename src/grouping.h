@@ -178,6 +178,19 @@ class GroupState {
     }
     return Insert(key, valid, hash, slot);
   }
+  void PrefetchSlot(uint64_t hash) const {
+    if (!slots_.empty()) __builtin_prefetch(slots_.data() + (hash & (slots_.size() - 1)), 0, 1);
+  }
+  // The group in the first slot for `hash`, which PrefetchSlot has loaded.
+  void PrefetchGroup(uint64_t hash) const {
+    if (slots_.empty()) return;
+    const size_t slot = slots_[hash & (slots_.size() - 1)];
+    if (!slot) return;
+    __builtin_prefetch(hashes_.data() + slot - 1, 0, 1);
+    __builtin_prefetch(keys_.data() + (slot - 1) * key_count_, 0, 1);
+    __builtin_prefetch(valid_.data() + (slot - 1) * key_count_, 0, 1);
+    if (aggregate_count_) __builtin_prefetch(accumulators_.data() + (slot - 1) * aggregate_count_, 1, 1);
+  }
   // Appending. Interning a string key costs several cache misses once the
   // pool is large, and it only pays when the string is often there. Where
   // nearly every row brings a new string the lookup finds nothing, and the
