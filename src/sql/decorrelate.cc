@@ -79,7 +79,8 @@ void RecordParamIndex(PlannerState& st, size_t idx, Type target, bool is_default
     if (st.inferred_param_defaults.size() < st.inferred_params->size())
       st.inferred_param_defaults.resize(st.inferred_params->size());
     auto& slot = st.inferred_param_defaults[idx];
-    if (!slot) slot = target;
+    // Int32 stands for knowing nothing, as in CASE or coalesce, so any other default says more.
+    if (!slot || *slot == Type::Int32) slot = target;
   } else {
     auto& cands = (*st.inferred_params)[idx];
     if (std::find(cands.begin(), cands.end(), target) == cands.end()) {

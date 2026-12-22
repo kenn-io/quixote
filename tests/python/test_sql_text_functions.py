@@ -178,6 +178,15 @@ def test_parameters_in_text_functions():
         ]:
             cur.execute(sql, params)
             assert cur.fetchone() == (want,), sql
+        # A NULL without a type, also inside of an expression that has no type of its own.
+        for function in ("hex", "to_hex", "md5", "bit_length"):
+            for null in ("?", "CASE WHEN TRUE THEN ? END", "CASE 1 WHEN 1 THEN ? ELSE NULL END", "coalesce(?, NULL)",
+                         "greatest(?, NULL)", "nullif(?, NULL)", "if(TRUE, ?, NULL)"):
+                assert cur.adbc_prepare(f"SELECT {function}({null})").types == [pa.string()], (function, null)
+                cur.execute(f"SELECT {function}({null})", (None,))
+                assert cur.fetchone() == (None,), (function, null)
+        for sql in ("SELECT coalesce($1, NULL), md5($1)", "SELECT md5($1), coalesce($1, NULL)"):
+            assert cur.adbc_prepare(sql).types == [pa.string()], sql
         # hex takes several types, so the other use of the parameter decides.
         for sql, kind in (("SELECT hex($1), $1 + 1", pa.int64()), ("SELECT md5($1), $1 = X'00'", pa.binary()),
                           ("SELECT hex($1)", pa.string()), ("SELECT $1[1]", pa.string()),
