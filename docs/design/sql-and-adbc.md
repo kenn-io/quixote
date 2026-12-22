@@ -275,8 +275,8 @@ second row. It therefore also fails for a row whose `CASE` branch or `OR` side
 does not need the value, as DuckDB does. An attempt to check only the rows that
 need it was dropped: it had to repeat the conditions of the expression outside
 it, where window functions, `QUALIFY` and the common type of a `CASE` are not
-known yet. Conjuncts without a subquery run first (`ApplyConjuncts`), so the
-rows they remove are not checked.
+known yet. Conjuncts without a subquery run first (`ApplyConjuncts`), so a
+correlated subquery is not checked for the rows they remove.
 
 1. **Uncorrelated `EXISTS` / `NOT EXISTS`**: inner `LIMIT 1` -> `count(*)` ->
    `Cross` join -> `count > 0` (or `count == 0`).
