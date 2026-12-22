@@ -58,24 +58,29 @@ void InternStrings(StringPool& pool, const StringColumnView& strings, uint64_t b
   std::array<std::string_view, kTile> texts;
   std::array<size_t, kTile> hashes;
   std::array<uint32_t, kTile> places;
+  std::array<int64_t, kTile> run_ids;
   for (size_t first = 0; first < rows; first += kTile) {
     const auto last = std::min(rows, first + kTile);
     const bool large = pool.size() >= kLargeGrouping;
+    // The run of each row whose ID is not known yet, from one.
+    std::array<uint8_t, kTile> run_of{};
     size_t runs = 0;
     for (size_t r = first; r < last; ++r) {
       const auto text = strings.Get(begin + (selection ? (*selection)[r] : r));
       valid[r * stride] = text.has_value();
       ids[r * stride] = 0;
       if (!text) continue;
-      // Until its ID is known, a row holds the number of its run, below zero.
-      if (runs ? *text == texts[runs - 1] : previous_id >= 0 && *text == previous) {
-        ids[r * stride] = runs ? -static_cast<int64_t>(runs) : previous_id;
+      if (!runs && previous_id >= 0 && *text == previous) {
+        ids[r * stride] = previous_id;
         continue;
       }
-      texts[runs] = *text;
-      hashes[runs] = HashText(*text);
-      if (large) pool.PrefetchSlot(hashes[runs]);
-      ids[r * stride] = -static_cast<int64_t>(++runs);
+      if (!runs || *text != texts[runs - 1]) {
+        texts[runs] = *text;
+        hashes[runs] = HashText(*text);
+        if (large) pool.PrefetchSlot(hashes[runs]);
+        ++runs;
+      }
+      run_of[r - first] = static_cast<uint8_t>(runs);
     }
     if (!runs) continue;
     if (large) {
@@ -83,10 +88,9 @@ void InternStrings(StringPool& pool, const StringColumnView& strings, uint64_t b
       for (size_t i = 0; i < runs; ++i)
         if (places[i]) __builtin_prefetch(pool.Get(places[i] - 1).data(), 0, 1);
     }
-    std::array<int64_t, kTile> run_ids;
     for (size_t i = 0; i < runs; ++i) run_ids[i] = pool.Intern(texts[i], hashes[i]);
     for (size_t r = first; r < last; ++r)
-      if (auto& id = ids[r * stride]; id < 0) id = run_ids[-id - 1];
+      if (const auto run = run_of[r - first]) ids[r * stride] = run_ids[run - 1];
     previous = texts[runs - 1];
     previous_id = run_ids[runs - 1];
   }
