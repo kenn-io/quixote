@@ -48,7 +48,7 @@ from benchmarks.tpch.cpus import (
     background_cpus,
     busy_cpu_seconds,
     children_cpu_seconds,
-    monitored_cpus,
+    socket_cpus,
     physical_cores,
     shared_machine,
     stop_children_too,
@@ -364,7 +364,7 @@ def check_clients(benchmark: str, engines: list[str], threads: int, args: argpar
         if pinned:
             cmd = ["numactl", f"--physcpubind={','.join(map(str, pinned))}", f"--membind={args.numa_node}", *cmd]
         if not args.lock:
-            wait_until_quiet(monitored_cpus(pinned), args.max_background_cpus, args.settle_timeout)
+            wait_until_quiet(socket_cpus(pinned), args.max_background_cpus, args.settle_timeout)
         print(f"== {engine} {threads}t through its own client", flush=True)
         with shared_machine(args.lock, args.max_background_cpus, args.settle_timeout) as (turn_env, lock_fd):
             run_engine(cmd, {**runner_environment(), **turn_env}, None, lock_fd)
@@ -550,7 +550,7 @@ def main() -> None:
             if pinned:
                 cpus = ",".join(str(c) for c in pinned)
                 cmd = ["numactl", f"--physcpubind={cpus}", f"--membind={args.numa_node}", *cmd]
-            watched = monitored_cpus(pinned)
+            watched = socket_cpus(pinned)
             try:
                 # With a lock, the runner waits for a quiet machine at the start of each turn.
                 background = None if args.lock else wait_until_quiet(
@@ -569,6 +569,7 @@ def main() -> None:
                 "cpus": pinned,
                 # Other processes are measured on these CPUs, against this many CPUs of capacity.
                 "monitored_cpus": watched,
+                "watched": "socket",
                 "capacity_cpus": len(pinned) or len(allowed_cpus()) or len(watched),
                 # Settings can change between the runs of a resumed suite.
                 "environment": host_environment(),

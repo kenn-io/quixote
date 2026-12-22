@@ -36,7 +36,7 @@ from benchmarks.engines import CONFIGURATIONS, ran_as_configured
 from benchmarks.tpch.cpus import (
     busy_cpu_seconds,
     children_cpu_seconds,
-    monitored_cpus,
+    socket_cpus,
     physical_cores,
     shared_machine,
     stop_children_too,
@@ -210,11 +210,6 @@ def is_complete_report(
     if recorded is None or recorded.get("result") != path.name or recorded.get("sha256") != digest:
         return False
     return True
-
-
-def select_monitored_cpus(pin: str, pinned: list[int] | None) -> list[int]:
-    """Return all logical CPUs sharing physical cores with the run."""
-    return monitored_cpus(pinned or []) if pin == "physical" else monitored_cpus([])
 
 
 def summarize(out_dir: Path) -> str:
@@ -403,7 +398,7 @@ def main() -> None:
                 cmd = ["numactl", f"--physcpubind={cpu_arg}", f"--membind={args.numa_node}", *cmd]
             else:
                 pinned = None
-            mon_cpus = select_monitored_cpus(args.pin, pinned)
+            mon_cpus = socket_cpus(pinned or [])
 
             # With a lock, the runner waits for a quiet machine at the start of each turn.
             if args.max_background_cpus is not None and not args.lock:
@@ -438,6 +433,7 @@ def main() -> None:
                 "started_utc": started_utc,
                 "elapsed_s": round(elapsed, 2),
                 "other_busy_cpus": other_cpu,
+                "watched": "socket",
                 "pinned_cpus": pinned,
                 "host_env": host_environment(),
                 "command": cmd,

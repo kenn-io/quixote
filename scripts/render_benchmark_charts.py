@@ -269,6 +269,8 @@ SCALING_ENGINES = (
 
 # Other processes may use at most this share of the benchmark's cores during a published run.
 MAX_OTHER_CPU_SHARE = 0.02
+# A suite that watched the whole socket has this limit instead. More than it would cost about 1%.
+MAX_OTHER_CPUS_ON_SOCKET = 0.5
 QUERY_NAMES = {f"Q{n:02d}" for n in range(1, 23)}
 CLICKBENCH_QUERY_NAMES = {f"Q{n:02d}" for n in range(43)}
 CLICKBENCH_ENGINES = (
@@ -296,6 +298,15 @@ def other_cpu_share(record: dict) -> float:
     """Share of a run's CPU capacity that other processes used while it ran."""
     capacity = record.get("capacity_cpus") or len(record.get("cpus") or ()) or record["threads"]
     return record["other_cpu_s"] / (record["wall_s"] * capacity)
+
+
+def _refuse_noise(path: Path, record: dict, others: float, share: float) -> None:
+    """Refuse a run beside which other processes used too many of the watched CPUs, `share` of the run's own."""
+    if record.get("watched") == "socket":
+        if others > MAX_OTHER_CPUS_ON_SOCKET:
+            raise ValueError(f"{path}: other processes used {others:.1f} CPUs of the socket during this run")
+    elif share > MAX_OTHER_CPU_SHARE:
+        raise ValueError(f"{path}: other processes used {share:.1%} of the benchmark's cores during this run")
 
 
 def _verified_total(path: Path, suite: dict, publication: bool) -> tuple[dict, dict, float]:
@@ -335,10 +346,8 @@ def _verified_total(path: Path, suite: dict, publication: bool) -> tuple[dict, d
         if "other_cpu_s" not in record:
             if not _is_macos_suite(suite):
                 raise ValueError(f"{path}: the suite did not measure what other processes used during this run")
-        elif other_cpu_share(record) > MAX_OTHER_CPU_SHARE:
-            raise ValueError(
-                f"{path}: other processes used {other_cpu_share(record):.1%} of the benchmark's cores during this run"
-            )
+        else:
+            _refuse_noise(path, record, record["other_cpu_s"] / record["wall_s"], other_cpu_share(record))
     return report, record, report["total_median_ms"] / 1000.0
 
 
@@ -1079,10 +1088,8 @@ def _verified_clickbench_total(path: Path, suite: dict, publication: bool) -> tu
         if other is None:
             if not _is_macos_suite(suite):
                 raise ValueError(f"{path}: the suite did not measure what other processes used during this run")
-        elif clickbench_other_cpu_share(record) > MAX_OTHER_CPU_SHARE:
-            raise ValueError(
-                f"{path}: other processes used {clickbench_other_cpu_share(record):.1%} of the benchmark's cores during this run"
-            )
+        else:
+            _refuse_noise(path, record, other, clickbench_other_cpu_share(record))
     return report, record, report["total_median_ms"] / 1000.0
 
 

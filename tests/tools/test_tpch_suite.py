@@ -807,18 +807,39 @@ def test_a_stopped_suite_stops_its_engine(tmp_path: Path, request_to_stop: str):
 
 
 def test_monitored_cpus_include_the_other_threads_of_pinned_cores(tmp_path: Path, monkeypatch):
-    from benchmarks.tpch import suite
-
     for cpu in range(8):
         topo = tmp_path / "cpu" / f"cpu{cpu}" / "topology"
         topo.mkdir(parents=True)
         (topo / "thread_siblings_list").write_text(f"{cpu % 4},{cpu % 4 + 4}\n")
     monkeypatch.setattr(cpus, "SYSFS", tmp_path)
     monkeypatch.setattr(cpus, "_allowed_cpus", lambda: {0, 1, 2, 5})
-    assert suite.monitored_cpus([0, 1]) == [0, 1, 4, 5]
+    assert cpus.monitored_cpus([0, 1]) == [0, 1, 4, 5]
     # An unpinned run can land on any allowed CPU. Load on the other thread of
     # such a core slows it too, even where the process may not run there.
-    assert suite.monitored_cpus([]) == [0, 1, 2, 4, 5, 6]
+    assert cpus.monitored_cpus([]) == [0, 1, 2, 4, 5, 6]
+    # Without packages a suite watches those. With them it watches all of the socket, and not the other one.
+    assert cpus.socket_cpus([0]) == [0, 4]
+    for cpu in range(8):
+        (tmp_path / "cpu" / f"cpu{cpu}" / "topology" / "physical_package_id").write_text(f"{cpu % 4 // 2}\n")
+    assert cpus.socket_cpus([0]) == [0, 1, 4, 5] and cpus.socket_cpus([1, 2]) == list(range(8))
+
+
+@pytest.mark.parametrize("watched, others, refused", [
+    ("socket", 0.4, ""), ("socket", 0.6, "used 0.6 CPUs of the socket"),
+    # Older suites watched only the cores of the run. There the limit is a share of them.
+    (None, 0.1, ""), (None, 0.4, "used 5.0% of the benchmark's cores"),
+])
+def test_other_processes_may_use_little_of_the_measured_socket(tmp_path: Path, watched: str | None, others: float, refused: str):
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import render_benchmark_charts as charts
+
+    sweep = _scaling_dir(tmp_path, "sweep", "a" * 40, "cpu", [("duckdb", 8, 30.0)])
+    _rewrite(sweep / "suite.json", lambda s: s["runs"][0].update(watched=watched, wall_s=100.0, other_cpu_s=100.0 * others))
+    if refused:
+        with pytest.raises(ValueError, match=refused):
+            charts.load_scaling(sweep)
+    else:
+        assert charts.load_scaling(sweep)["totals"] == {"duckdb": {8: 30.0}}
 
 
 def test_resume_reruns_reports_the_manifest_does_not_record_once(tmp_path: Path):

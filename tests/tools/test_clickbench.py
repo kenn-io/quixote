@@ -250,13 +250,6 @@ def test_suite_resume_rejects_incompatible_provenance_and_unpinned_monitors_sibl
     assert all(re.fullmatch(r"\d{4}-\d\d-\d\dT[\d:]{8}Z", r["started_utc"]) for r in runs.values())
     assert runs["duckdb-metadata-cache"]["shared"] and str(tmp_path / "machine.lock") not in json.dumps(runs)
 
-    # Unpinned monitoring expands allowed CPUs to include SMT hardware siblings.
-    from benchmarks.tpch import cpus as tpch_cpus
-
-    monkeypatch.setattr(tpch_cpus, "allowed_cpus", lambda: [0, 1])
-    monkeypatch.setattr(tpch_cpus, "with_siblings", lambda cs: sorted(set(cs) | {c + 64 for c in cs}))
-    assert suite.select_monitored_cpus("none", None) == [0, 1, 64, 65]
-
 
 def test_a_busy_machine_ends_the_run_and_is_not_a_failed_query(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from contextlib import contextmanager

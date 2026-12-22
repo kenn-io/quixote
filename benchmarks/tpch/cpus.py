@@ -96,6 +96,25 @@ def monitored_cpus(pinned: list[int]) -> list[int]:
     return with_siblings(pinned or allowed_cpus())
 
 
+def socket_cpus(pinned: list[int]) -> list[int]:
+    """Every logical CPU of the sockets that a run uses, or as `monitored_cpus` where the host does not say.
+
+    The cores of a socket share its memory and its last cache. With 16 threads copying memory on
+    other cores of the socket, ClickBench took 7% longer on 16 cores of an EPYC 7763. Copies on the
+    other socket changed nothing.
+    """
+    def package(cpu: int) -> str:
+        return (SYSFS / "cpu" / f"cpu{cpu}" / "topology" / "physical_package_id").read_text().strip()
+
+    watched = monitored_cpus(pinned)
+    try:
+        used = {package(cpu) for cpu in watched}
+        present = [int(path.name[3:]) for path in (SYSFS / "cpu").glob("cpu[0-9]*")]
+        return sorted(cpu for cpu in present if package(cpu) in used)
+    except (OSError, ValueError):  # A CPU that is offline has no package.
+        return watched
+
+
 def busy_cpu_seconds(cpus: list[int], stat_path: Path = Path("/proc/stat")) -> float | None:
     """CPU seconds spent running anything on `cpus` since boot, or on every CPU when the list is empty."""
     try:
@@ -171,7 +190,7 @@ class Turns:
                  min_s: float = 20.0, pause_s: float = 5.0) -> None:
         self.file, self.limit, self.settle_timeout = file, limit, settle_timeout
         self.min_s, self.pause_s = min_s, pause_s
-        self.cpus = monitored_cpus([]) if file else []
+        self.cpus = socket_cpus([]) if file else []
         self.locked = file is not None
         self.started: float | None = None  # When this turn began.
 
