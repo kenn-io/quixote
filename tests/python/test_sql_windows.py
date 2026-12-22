@@ -241,7 +241,7 @@ def test_qualify_matches_duckdb():
             ("SELECT id FROM sales QUALIFY id > 3",
              ValueError, "at least one window function"),
             ("SELECT id AS x, amount AS x, row_number() OVER (ORDER BY id) AS rn FROM sales QUALIFY x = 1",
-             ValueError, "ambiguous QUALIFY alias"),
+             ValueError, "ambiguous alias"),
             ("SELECT id, row_number() OVER (ORDER BY id) AS rn FROM sales QUALIFY sum(rn) OVER () > 0",
              ValueError, "window function is not allowed"),
             ("SELECT region, sum(amount) AS s FROM sales GROUP BY region "

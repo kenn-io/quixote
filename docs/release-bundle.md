@@ -49,9 +49,11 @@ cmake -S examples/cpp -B build/cpp -G Ninja \
   -DCMAKE_PREFIX_PATH="$PWD/sdk/linux"
 cmake --build build/cpp --parallel 4
 ./build/cpp/quixote_quickstart
+./build/cpp/quixote_table_source
 ```
 
-Expected output: `total=36 rows=3`. On Apple Silicon, use `sdk/macos` instead.
+Expected output: `total=36 rows=3`, then `events=5` and `latest=99`. On Apple
+Silicon, use `sdk/macos` instead.
 The SDK includes Parquet and its private static codecs. Request the CMake
 `parquet` component and link `Quixote::parquet` to read or write Parquet files.
 This bundle does not contain the optional Arrow C++ adapter or TBB executor.

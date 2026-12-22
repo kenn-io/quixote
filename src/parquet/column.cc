@@ -231,12 +231,14 @@ ColumnReader::ColumnReader(std::shared_ptr<QueryBudget> budget, ZstdDecoder& dec
 
 bool ColumnReader::AdvanceDecoder(size_t& quantum) {
   if (codec_ == Codec::Gzip) return gzip_->Advance(quantum);
+  if (codec_ == Codec::Brotli) return brotli_->Advance(quantum);
   if (codec_ == Codec::Zstd) return decoder_.Advance(quantum);
   return block_decoder_.Advance(quantum);
 }
 
-bool ColumnReader::owns_zstd_decoder() const {
-  return assembled_ ? assembled_->owns_zstd_decoder() : decoding_ && codec_ == Codec::Zstd;
+bool ColumnReader::owns_decoder() const {
+  return assembled_ ? assembled_->owns_decoder()
+                    : decoding_ && (codec_ == Codec::Zstd || codec_ == Codec::Brotli);
 }
 
 bool ColumnReader::decoding() const { return assembled_ ? assembled_->computing() : decoding_; }
@@ -329,6 +331,13 @@ void ColumnReader::LoadPage(Page page) {
         if (!gzip_) gzip_ = std::allocate_shared<parquet_gzip::Decoder>(
             ResourceAllocator<parquet_gzip::Decoder>(std::make_shared<BudgetResource>(budget_)));
         gzip_->Begin(input, output);
+      } else if (codec_ == Codec::Brotli) {
+        if (!brotli_) {
+          auto resource = std::make_shared<BudgetResource>(budget_);
+          brotli_ = std::allocate_shared<parquet_brotli::Decoder>(
+              ResourceAllocator<parquet_brotli::Decoder>(resource), resource);
+        }
+        brotli_->Begin(input, output);
       } else {
         const auto codec = codec_ == Codec::Snappy ? ParquetCompression::Snappy : ParquetCompression::Lz4Raw;
         block_decoder_.Begin(codec, input, output);
