@@ -3528,6 +3528,9 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         Fail(ast.pos, "GROUPING() can only be used in SELECT, HAVING, or ORDER BY with a GROUP BY clause");
       }
 
+      // The clauses of a SELECT that is planned on its own never get here with one.
+      RefuseHostCalls(st, ast, "a correlated subquery");
+      st.unknown_function = true;
       Fail(ast.pos, "unknown SQL function: " + ast.text, ErrorCode::NotImplemented);
     }();
 

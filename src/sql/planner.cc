@@ -284,6 +284,9 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
   Table dummy = MakeDummyOneRowTable();
   Query one_row = st.session.FromTable(dummy);
   std::vector<ColumnRef> empty_cols;
+  for (const auto& r : rows) {
+    for (const auto& value : r) RefuseHostCalls(st, value, "VALUES");
+  }
 
   std::vector<std::vector<BoundVal>> bound_rows;
   bound_rows.reserve(rows.size());
@@ -933,7 +936,7 @@ const detail::BoundPlan* FilteredScan(const Query& query) {
   const auto& data = detail::QueryAccess::Data(query);
   const auto& plan = *data.plan;
   if ((!data.input->table && !data.input->scan) || plan.upstream || plan.aggregate || plan.row_limit ||
-      plan.window || plan.single_row || !plan.order.empty() || plan.distinct != detail::BoundPlan::Distinct::None ||
+      plan.ExtendsRows() || plan.single_row || !plan.order.empty() || plan.distinct != detail::BoundPlan::Distinct::None ||
       !std::ranges::all_of(plan.values, [](const auto& v) { return v->op == detail::Op::Column; }) ||
       !std::ranges::all_of(plan.predicates, [](const auto& p) { return detail::IsNonThrowingScanExpr(*p); }))
     return nullptr;
@@ -2064,10 +2067,12 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
                          DomainRows* rows = nullptr) {
   PlannedSelect planned(st, sel);
   st.CountSelect(sel.pos);
+  RefuseHostCallsOutsideItems(st, sel);
   // 1. Plan FROM, pushing non-subquery WHERE conjuncts into contiguous inner/comma join regions ONLY.
   Relation rel = [&]() {
     auto where_conjuncts = [&](const std::vector<ColumnRef>& input) {
       const ExprAst where = ResolveWhereAliases(sel, input);
+      RefuseHostCalls(st, where, "WHERE");
       std::vector<const ExprAst*> wcs;
       SplitConjuncts(where, wcs);
       std::vector<ExprAst> preds;
@@ -2166,10 +2171,29 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   // An item may name an earlier one, and an ORDER BY or DISTINCT ON expression any of them.
   // A bare name in those two clauses is matched to the output columns below.
   ResolveItemAliases(items, rel.columns);
+  HostCalls host_calls(st, rel);
+  if (host_calls.In(items)) {
+    if (rows) {
+      for (const auto& it : items) RefuseHostCalls(st, it.expr, "a correlated subquery");
+    }
+    // A plain LIMIT keeps as many rows below the calls as above them, and spares the others.
+    const auto one_for_each_row = [](const SelectItemAst& it) {
+      return !ContainsAggregate(it.expr) && !ContainsWindow(it.expr);
+    };
+    if (limit && !offset && order_by.empty() && !sel.distinct && sel.distinct_on.empty() && sel.group_by.empty() &&
+        !sel.group_by_all && sel.grouping_sets.empty() && !sel.having && !sel.qualify &&
+        std::ranges::all_of(items, one_for_each_row)) {
+      rel.query = rel.query.Limit(*limit);
+      limit.reset();
+    }
+    host_calls.Take(items);
+  }
   const std::vector<bool> repeats = RepeatedOutputs(raw_names, items, rel.columns);
   for (auto& o : eff_order_by) {
     RequireOneOutput(o.expr, false, raw_names, repeats);
-    if (o.expr.kind != ExprKind::Column) ResolveAliases(o.expr, items, rel.columns);
+    if (o.expr.kind == ExprKind::Column) continue;
+    ResolveAliases(o.expr, items, rel.columns);
+    o.expr = host_calls.MatchItem(std::move(o.expr), items, "ORDER BY");
   }
   for (auto& d : eff_distinct_on) {
     RequireOneOutput(d, true, raw_names, repeats);
@@ -2261,6 +2285,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   if (!has_agg) {
     for (const auto& d : eff_distinct_on) if (ContainsAggregate(d)) { has_agg = true; break; }
   }
+  if (has_agg) host_calls.RefuseConstant();
 
   // Helper to resolve GROUP BY positional integers & SELECT alias references (TPC-H Q15!).
   auto resolve_select_alias = [&](const ExprAst& g) -> std::optional<ExprAst> {
@@ -2285,7 +2310,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       return target;
     }
     if (auto aliased = resolve_select_alias(g)) return *aliased;
-    return g;
+    return host_calls.MatchItem(g, items, "GROUP BY");
   };
   auto find_key_index = [](const std::vector<ExprAst>& keys, const std::vector<ColumnRef>& scope,
                            const ExprAst& expr) -> std::optional<size_t> {

@@ -106,6 +106,19 @@ const std::vector<Form>& Forms() {
   return forms;
 }
 
+// The same with calls of the host function same(), each of which becomes a step of the plan.
+const std::vector<Form>& HostForms() {
+  static const std::vector<Form> forms = {
+      {"host calls", [](size_t n) { return "SELECT " + Repeat("same(", n) + "k" + Repeat(")", n) + " FROM t"; }, 20},
+      {"add in a host call", [](size_t n) { return "SELECT same(k" + Repeat(" + 1", n) + ") FROM t"; }, 150},
+      {"host call in add", [](size_t n) { return "SELECT same(k)" + Repeat(" + 1", n) + " FROM t"; }, 150},
+      {"host calls side by side", [](size_t n) { return "SELECT " + Join(n, ", ", [](size_t i) { return "same(k + " + std::to_string(i) + ")"; }) + " FROM t"; }, 40, 300},
+      {"host calls in derived tables", [](size_t n) { return "SELECT k FROM " + Repeat("(SELECT same(k) AS k FROM ", n) + "t" + Repeat(") q", n); }, 20},
+      {"groups of a host call", [](size_t n) { const auto call = "same(k" + Repeat(" + 1", n) + ")"; return "SELECT " + call + ", count(*) FROM t GROUP BY " + call; }, 100},
+  };
+  return forms;
+}
+
 // Statements that put the forms inside each other. A seed always gives the same one.
 class Mixed {
  public:
@@ -211,8 +224,8 @@ bool IsDepthError(std::string_view text) {
 }
 
 // Runs every form at every size through `run`, which returns the error or an empty string.
-void RunForms(const char* api, const std::function<std::string(const std::string&)>& run) {
-  for (const auto& form : Forms()) {
+void RunForms(const char* api, const std::vector<Form>& forms, const std::function<std::string(const std::string&)>& run) {
+  for (const auto& form : forms) {
     for (size_t size : kSizes) {
       if (size > form.most || (kSanitized && size > 150)) break;
       const auto error = run(form.sql(size));
@@ -227,6 +240,9 @@ void RunForms(const char* api, const std::function<std::string(const std::string
       CHECK(false);
     }
   }
+}
+
+void RunMixed(const char* api, const std::function<std::string(const std::string&)>& run) {
   constexpr uint32_t kStatements = kSanitized ? 30 : 500;
   size_t ran = 0;
   for (uint32_t seed = 0; seed < kStatements; ++seed) {
@@ -245,7 +261,13 @@ void SessionTest() {
   const auto runtime = Runtime::Make({.cpu_threads = 2});
   Session session(runtime);
   (void)session.Execute("CREATE TABLE t (k BIGINT); INSERT INTO t VALUES (1), (2), (3)");
-  RunForms("session", [&](const std::string& sql) -> std::string {
+  // With a host function in the session, the planner looks for calls in every statement.
+  struct Same final : FunctionEvaluator {
+    Batch Evaluate(const Batch& arguments) override { return arguments; }
+    void RequestCancel() noexcept override {}
+  };
+  session.RegisterFunction("same", {Type::Int64}, Type::Int64, [] { return std::make_shared<Same>(); });
+  const auto run = [&](const std::string& sql) -> std::string {
     try {
       const Query query = session.Sql(sql);
       (void)query.Explain();
@@ -255,7 +277,10 @@ void SessionTest() {
       CHECK(e.code() == ErrorCode::Invalid);
       return e.what();
     }
-  });
+  };
+  RunForms("session", Forms(), run);
+  RunForms("session", HostForms(), run);
+  RunMixed("session", run);
 }
 
 void AdbcTest() {
@@ -298,7 +323,8 @@ void AdbcTest() {
     return message;
   };
   CHECK(run("CREATE TABLE t (k BIGINT)", false).empty() && run("INSERT INTO t VALUES (1), (2), (3)", false).empty());
-  RunForms("adbc", [&](const std::string& sql) { return run(sql, true); });
+  RunForms("adbc", Forms(), [&](const std::string& sql) { return run(sql, true); });
+  RunMixed("adbc", [&](const std::string& sql) { return run(sql, true); });
   CHECK(driver.ConnectionRelease(&connection, &error) == ADBC_STATUS_OK);
   CHECK(driver.DatabaseRelease(&db, &error) == ADBC_STATUS_OK);
   if (driver.release) CHECK(driver.release(&driver, &error) == ADBC_STATUS_OK);

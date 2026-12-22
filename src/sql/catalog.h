@@ -14,6 +14,7 @@
 #include "sink.h"
 
 namespace quixote::detail {
+struct HostFunction;
 
 std::string FoldAscii(std::string_view text);
 // Display name of a lower-case format name: "parquet" -> "Parquet".
@@ -150,13 +151,17 @@ using CatalogFunction = std::function<std::optional<Query>(std::string_view sche
 // By case-folded name. Null stands for none.
 using HostCatalogs = std::map<std::string, std::shared_ptr<const CatalogFunction>>;
 
-// One consistent view of a session's temporary and main schemas and its host
-// catalogs, taken once per statement so every table reference in it reads the same
+// By case-folded name. Null stands for none.
+using HostFunctions = std::map<std::string, std::shared_ptr<const HostFunction>>;
+
+// One consistent view of a session's temporary and main schemas, its host functions and
+// its host catalogs, taken once per statement so every table reference in it reads the same
 // versions.
 struct CatalogSnapshot {
   std::shared_ptr<const DatabaseCatalog> temp_catalog, main_catalog;
   DatabaseCatalog::Version temp, main;
   std::shared_ptr<const HostCatalogs> hosts;
+  std::shared_ptr<const HostFunctions> functions;
   std::shared_ptr<const CatalogFunction> FindHost(std::string_view catalog) const;
   std::optional<StoredCatalogObject> FindTemp(std::string_view name) const;
   std::optional<StoredCatalogObject> FindMain(std::string_view schema, std::string_view name) const;
@@ -205,6 +210,8 @@ class SessionCatalog {
   bool Unregister(std::string_view name);
   void RegisterHost(std::string_view name, CatalogFunction resolve);
   bool UnregisterHost(std::string_view name);
+  void RegisterFunction(HostFunction function);
+  bool UnregisterFunction(std::string_view name);
   CatalogSnapshot Snapshot() const;
   void CheckOpen() const;
   void Close() noexcept;
@@ -218,6 +225,7 @@ class SessionCatalog {
   mutable std::mutex admission_;
   bool closed_ = false;
   std::shared_ptr<const HostCatalogs> hosts_;
+  std::shared_ptr<const HostFunctions> functions_;
   std::mutex hooks_mutex_;
   std::map<std::string, FileFormatSqlHooks, std::less<>> format_hooks_;
 };
@@ -245,6 +253,8 @@ struct CatalogAccess {
 namespace quixote::sql {
 // Resolves the live schema of a catalog object against one snapshot (re-binding views
 // so metadata agrees with query output after base table replacement).
+// Fails unless a host can register a function by this name.
+void CheckFunctionName(const Session& session, const std::string& name);
 Schema ResolveCatalogObjectSchema(const Session& session, const detail::CatalogSnapshot& snapshot,
                                   const detail::StoredCatalogObject& obj, bool is_temp);
 }  // namespace quixote::sql

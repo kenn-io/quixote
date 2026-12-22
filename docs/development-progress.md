@@ -1299,6 +1299,12 @@ measured on Apple Silicon.
 - `Session::RegisterCatalog(name, resolve)` lets a C++ host answer for the tables of
   a catalog when SQL names them, once per statement. Not included: listing the
   host's tables, `ATTACH`, writes, two-part names, and Python.
+- `Session::RegisterFunction(name, arguments, result, open)` lets SQL call a function
+  that a C++ host computes. It is experimental. Each call in a SELECT list is a plan
+  step of its own on an I/O worker. Not included: calls in other clauses, overloads,
+  joining small batches after a selective filter, several calls of one step at a time,
+  a path for cheap functions on CPU workers, and Python. Scoring in a `WITH` query that
+  is read twice, or below `ROLLUP`, keeps the rows in memory and cannot spill.
 - A batch that failed its checks on entry to a query stayed visible to the other
   contexts until the query stopped, and one of them could read its rows. They now
   stop reading input at that point and publish nothing without the batch. Batches

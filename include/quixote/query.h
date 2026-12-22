@@ -14,7 +14,7 @@
 #include "quixote/runtime.h"
 
 namespace quixote {
-namespace detail { struct Input; }
+namespace detail { struct Input; struct CallPlan; }
 class QUIXOTE_EXPORT BatchSource {
  public:
   BatchSource() = default;
@@ -24,6 +24,27 @@ class QUIXOTE_EXPORT BatchSource {
   virtual void RequestCancel() noexcept = 0;
  private:
   friend struct detail::Input;
+  std::atomic<bool> used_{false};
+};
+// EXPERIMENTAL: this class and Session::RegisterFunction can still change.
+// Computes a function that the host registered with Session::RegisterFunction, for one
+// execution of a query. Quixote makes one call at a time, not always on the same thread.
+class QUIXOTE_EXPORT FunctionEvaluator {
+ public:
+  FunctionEvaluator() = default;
+  virtual ~FunctionEvaluator() = default;
+  // `arguments` has one column for each argument, any of which can hold nulls, and between
+  // 1 and 32768 rows. Return one column of the registered result type with the same number
+  // of rows in the same order. Its name does not matter. Let go of `arguments` before
+  // returning. An exception ends the query and reaches the caller of the query unchanged.
+  // This runs on an I/O thread and may wait, but see the guide for what it must not wait for.
+  virtual Batch Evaluate(const Batch& arguments) = 0;
+  // The query needs no more rows or was cancelled. Called at most once, on any thread, also
+  // while Evaluate runs or just before it. Make Evaluate return soon, for example with an
+  // EngineError of ErrorCode::Cancelled. Must not wait. The query ends after Evaluate returns.
+  virtual void RequestCancel() noexcept = 0;
+ private:
+  friend struct detail::CallPlan;
   std::atomic<bool> used_{false};
 };
 // What one execution needs from a table registered with

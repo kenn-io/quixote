@@ -4,6 +4,7 @@
 #include "query.h"
 #include "spill.h"
 #include "sql/catalog.h"
+#include "host_function.h"
 #include "shared_subplan.h"
 
 #include <condition_variable>
@@ -1090,6 +1091,16 @@ void Session::RegisterCatalog(std::string name, detail::CatalogFunction resolve)
 }
 
 bool Session::UnregisterCatalog(std::string_view name) { return state_->catalog->UnregisterHost(name); }
+
+void Session::RegisterFunction(std::string name, std::vector<Type> arguments, Type result,
+                               detail::OpenEvaluator open) {
+  if (arguments.empty()) throw EngineError(ErrorCode::Invalid, "a host function needs at least one argument");
+  if (!open) throw EngineError(ErrorCode::Invalid, "missing host function");
+  sql::CheckFunctionName(*this, name);
+  state_->catalog->RegisterFunction({std::move(name), std::move(arguments), std::move(result), std::move(open)});
+}
+
+bool Session::UnregisterFunction(std::string_view name) { return state_->catalog->UnregisterFunction(name); }
 
 std::vector<CatalogEntry> Session::ListTables() const {
   auto snapshot = state_->catalog->Snapshot();

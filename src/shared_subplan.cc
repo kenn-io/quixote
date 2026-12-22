@@ -277,7 +277,7 @@ std::shared_ptr<Input> ReuseGroupedProbePages(const std::shared_ptr<Input>& inpu
 bool HasSharedWork(const QueryData& node) {
   if (node.input->join || node.input->set_op || node.input->iterate) return true;
   for (auto stage = node.plan.get(); stage; stage = stage->upstream.get()) {
-    if (stage->window || stage->single_row || stage->aggregate || !stage->predicates.empty() || !stage->order.empty() ||
+    if (stage->ExtendsRows() || stage->single_row || stage->aggregate || !stage->predicates.empty() || !stage->order.empty() ||
         std::ranges::any_of(stage->values, [](const auto& e) { return e->op != Op::Column; }))
       return true;
   }
@@ -309,7 +309,8 @@ bool NeedsValues(const QueryData& parent, const QueryData& child) {
 
 // How many of these stages could give different rows when run a second time. A LIMIT
 // keeps whichever rows arrive first, also among rows tied under its ORDER BY. A window
-// function numbers tied rows in arrival order. ANY_VALUE keeps an arbitrary row, and a
+// function numbers tied rows in arrival order. A host function is called again, which can
+// be a remote request, and need not give the same answers. ANY_VALUE keeps an arbitrary row, and a
 // floating-point reduction depends on the order of its inputs. Unknown reductions count.
 size_t OrderDependentStages(const BoundPlan& plan) {
   const auto order_free = [](const auto& value) {
@@ -323,7 +324,7 @@ size_t OrderDependentStages(const BoundPlan& plan) {
   };
   size_t count = 0;
   for (auto stage = &plan; stage; stage = stage->upstream.get()) {
-    count += stage->row_limit.has_value() + (stage->window != nullptr) +
+    count += stage->row_limit.has_value() + stage->ExtendsRows() +
              (stage->aggregate && !std::ranges::all_of(stage->values, order_free));
   }
   return count;

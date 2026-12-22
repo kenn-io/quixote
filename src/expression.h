@@ -332,6 +332,7 @@ inline Int128 LiteralNumber(const BoundExpr& literal) {
   return literal.value;
 }
 struct WindowPlan;
+struct CallPlan;
 struct BoundPlan {
   Schema schema;
   std::vector<std::shared_ptr<const BoundExpr>> values, predicates;
@@ -346,6 +347,10 @@ struct BoundPlan {
   struct OrderKey { std::size_t column; bool descending, nulls_first; };
   std::vector<OrderKey> order;
   std::shared_ptr<const WindowPlan> window;
+  std::shared_ptr<const CallPlan> call;
+  // Whether the stage adds columns that depend on more than an expression: on the other rows,
+  // or on the host. Nothing may move across it, and running it twice is not the same as once.
+  bool ExtendsRows() const { return window || call; }
   // Append a trailing UInt64 source-position column to each projected scan batch.
   bool emit_row_position = false;
 };

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "query.h"
 #include "iterate.h"
+#include "host_function.h"
 #include "shared_subplan.h"
 #include "task_trace.h"
 #include "quixote/error.h"
@@ -219,6 +220,13 @@ Query detail::QueryAccess::Iterate(const Query& seed, const std::function<Query(
   // A stream can be read once, and a host's table can give other rows when it is opened again.
   if (AnyPart(*next.data_, [](const QueryData& part) { return !part.left && (part.input->source || part.input->open); }))
     throw EngineError(ErrorCode::NotImplemented, "the step of a recursive query cannot read a stream");
+  // A round has no way to tell the host that it need not finish, and would ask again for the same rows.
+  (void)AnyPart(*next.data_, [](const QueryData& part) {
+    for (auto stage = part.plan.get(); stage; stage = stage->upstream.get())
+      if (stage->call) throw EngineError(ErrorCode::NotImplemented, "the step of a recursive query cannot call host function '" +
+                                                                        stage->call->function->name + "'");
+    return false;
+  });
   auto iterate = std::make_shared<IteratePlan>(JoinChild{data->input, data->plan}, next.data_, std::move(working), distinct);
   auto input = std::make_shared<Input>(std::move(schema), std::move(iterate));
   return Query(std::make_shared<QueryData>(data->binding, std::move(input), std::move(plan), data));
@@ -234,6 +242,13 @@ Query Query::Window(std::vector<std::string> partition_by, std::vector<SortKey> 
   return Query(detail::QueryData::Derive(data_, [partitions = std::move(partition_by),
       order = std::move(order_by), values = std::move(expressions), frame = std::move(frame)](const auto& plan) {
     return detail::BindWindow(plan, partitions, order, values, frame);
+  }));
+}
+Query detail::QueryAccess::Call(const Query& query, std::shared_ptr<const HostFunction> function,
+                                std::vector<Expr> arguments, std::string name) {
+  return Query(QueryData::Derive(query.data_, [function = std::move(function), arguments = std::move(arguments),
+                                               name = std::move(name)](const auto& plan) {
+    return BindCall(plan, function, arguments, name);
   }));
 }
 Query Query::Sort(std::vector<SortKey> keys) const {
@@ -272,6 +287,10 @@ std::string ExplainPlan(const detail::Input& input, const detail::BoundPlan& pla
     const auto& stage = **it;
     if (stage.window) {
       result += " -> window";
+      continue;
+    }
+    if (stage.call) {
+      result += " -> call " + stage.call->function->name;
       continue;
     }
     if (stage.single_row) {

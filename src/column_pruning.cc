@@ -4,6 +4,7 @@
 #include "scan_predicate.h"
 #include "window.h"
 #include "iterate.h"
+#include "host_function.h"
 #include <algorithm>
 #include <cstdint>
 #include <set>
@@ -32,11 +33,12 @@ bool WindowFunctionHasInput(Op op) {
   return op != Op::RowNumber && op != Op::Rank && op != Op::DenseRank && op != Op::CountRows;
 }
 
-enum class StageKind { SingleRow, Window, Sort, Limit, Aggregate, Project };
+enum class StageKind { SingleRow, Window, Call, Sort, Limit, Aggregate, Project };
 
 StageKind Classify(const BoundPlan& stage) {
   if (stage.single_row) return StageKind::SingleRow;
   if (stage.window) return StageKind::Window;
+  if (stage.call) return StageKind::Call;
   if (!stage.order.empty()) return StageKind::Sort;
   if (stage.row_limit) return StageKind::Limit;
   if (stage.aggregate) return StageKind::Aggregate;
@@ -119,6 +121,14 @@ StageRequirement RequireForStage(const BoundPlan& stage, size_t in_width, const 
       for (size_t f = 0; f < nfns; ++f)
         if (kept[orig + f] && WindowFunctionHasInput(spec.functions[f].op))
           in[spec.functions[f].column] = 1;
+      break;
+    }
+    case StageKind::Call: {
+      // A result that nobody reads is not worth a call, even if the call could fail.
+      const auto& call = *stage.call;
+      for (size_t i = 0; i < call.pass_through.size(); ++i)
+        if (kept[i]) in[call.pass_through[i]] = 1;
+      if (kept.back()) CollectRefs(call.arguments.values, in);
       break;
     }
     case StageKind::Aggregate: {
@@ -399,6 +409,29 @@ std::shared_ptr<const BoundPlan> RewriteStage(const BoundPlan& stage,
       out->schema.fields.push_back(stage.schema.fields[orig + f]);
     }
     out->window = std::move(win);
+    return out;
+  }
+
+  if (kind == StageKind::Call) {
+    actual_out = wanted_out;
+    auto out = std::make_shared<BoundPlan>();
+    out->schema = SelectSchema(stage.schema, BuildSlots(actual_out).cols);
+    out->upstream = std::move(pruned_upstream);
+    const bool called = actual_out.back();
+    auto call = std::make_shared<CallPlan>();
+    for (size_t i = 0; i < stage.call->pass_through.size(); ++i) {
+      if (!actual_out[i]) continue;
+      const auto& field = stage.schema.fields[i];
+      const auto slot = up_map.slots[stage.call->pass_through[i]];
+      out->values.push_back(std::make_shared<BoundExpr>(
+          BoundExpr{Op::Column, field.type, field.nullable, called ? call->pass_through.size() : slot}));
+      call->pass_through.push_back(slot);
+    }
+    if (!called) return out;  // A plain projection of the other columns.
+    call->function = stage.call->function;
+    call->arguments.schema = stage.call->arguments.schema;
+    for (const auto& value : stage.call->arguments.values) call->arguments.values.push_back(remap(value));
+    out->call = std::move(call);
     return out;
   }
 
