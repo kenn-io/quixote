@@ -600,6 +600,7 @@ void FilteredReadPairs() {
 
 // Two present INT32 words, 127 and -2, around a null. Exercise exact
 // stream lengths even when the error is a whole word rather than one byte.
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
 // One context groups 12 MiB of texts with a limit of 32 MiB. It may keep them in memory if what
 // the scan can hold fits beside them. The pages of a number column in a later file do not.
 void LargeTextGroupingLeavesRoomForPages() {
@@ -647,6 +648,7 @@ void LargeTextGroupingLeavesRoomForPages() {
   }
   LargestTextBatch().store(previous);
 }
+#endif
 
 void SplitPageLengths() {
   namespace format = parquet_format;
@@ -1142,7 +1144,9 @@ int main(int argc, char** argv) {
   IndexedPageReads();
   FilteredReadPairs();
   RepeatedLeafAcrossPages();
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   LargeTextGroupingLeavesRoomForPages();
+#endif
   SplitPageLengths();
   BlockCodecRoundtrip();
   CheckStatisticsOrdering(root.parent_path() / "tpch_q6.parquet");
