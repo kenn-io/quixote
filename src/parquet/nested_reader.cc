@@ -103,6 +103,7 @@ struct NestedReader::Assembly {
     reader.emplace(budget, decoder, path.type, path.definition != 0, range.values,
                    range.codec, leaves[leaf].encoding);
     reader->SetPageLevels(*levels);
+    reader->SetName(root.field.name);
     Node* node = &root;
     int16_t def = 0, rep = 0;
     for (size_t i = 0;; ++i) {

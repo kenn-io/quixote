@@ -39,6 +39,9 @@ writer offers all but Brotli). Delta encoding is supported for INT32/INT64 stora
 including Date32 and integer-backed decimals. It uses bounded page views and can
 skip unselected values without materializing a decoded page. Block geometry,
 used widths, varints, padded body lengths and value/null counts are validated.
+Entries of a string dictionary are checked for valid UTF-8 once, when their page
+is decoded. Strings in PLAIN, DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY pages
+are not checked.
 Signed differences and reconstruction follow the format's modular arithmetic.
 The format limits INT32 deltas to 32 bits. DuckDB 2.0 subtracts them in 64 bits
 and can write a 33rd bit, so the reader accepts one and reconstructs modulo 2^32.
