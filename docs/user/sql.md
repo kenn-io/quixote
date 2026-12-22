@@ -307,8 +307,15 @@ as `sum(o2.amount * customer.rate)`.
 
 ### Joins and common table expressions
 
-Not supported yet: `WITH RECURSIVE`, `NATURAL JOIN`, and outer joins without an
-equality condition.
+- `ON` takes any condition for every kind of join. Without an equality between
+  the two tables, a join tests every pair of rows, so its time grows with the
+  product of their row counts, and it keeps the table it estimates to be smaller
+  in memory.
+- `NATURAL JOIN` follows DuckDB. It joins on every column name the two tables
+  share and is an error when they share none, where PostgreSQL returns every
+  pair.
+
+Not supported yet: `WITH RECURSIVE`.
 
 ## Query optimizer
 

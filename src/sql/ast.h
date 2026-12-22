@@ -122,6 +122,7 @@ struct TableRefAst {
   bool comma_join = false;
   std::optional<ExprAst> on;
   std::vector<std::string> using_cols;
+  bool natural = false;  // USING every column name both inputs have, known once they are planned
   uint32_t ast_depth = 1;
   // Set only by the planner: reads PlannerState::rewrite_source, never a catalog name.
   bool rewrite_source = false;

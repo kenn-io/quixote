@@ -327,6 +327,12 @@ rows the same way. The optional `filter` expression sees fields from both
 inputs, including suffixed names. Only pairs where it evaluates to true count
 as matches. Semi and anti joins return the original columns of the kept side.
 
+With a `filter`, a join of any kind can leave out its keys, as in
+`left.join(right, how="left", filter=qe.col("start") < qe.col("time"))`. It then
+tests every pair of rows, so its time grows with the product of the two row
+counts, and it keeps its right input in memory as a cross join does. Give at
+least one key where you can.
+
 ## Execution and lifetimes
 
 Queries are immutable. In-memory array inputs and unchanged local Parquet scans
