@@ -1369,17 +1369,20 @@ class BuildStore {
   // join with unique build keys. A covering filter may omit null rejection.
   // Returns the empty bitmap for that test, or null when the join needs its
   // index. With defer_zero the caller clears the words before inserting.
+  // Whether an exact bitmap of the build keys can settle the join in the probe
+  // scan, with no index and nothing of the build side in the output.
+  bool MaySettleInScan(const JoinFilters* filters) const {
+    if (!filters || filters->probe_gate || !plan_.left.input->scan || plan_.filter ||
+        !integer_.enabled || plan_.right_keys.size() != 1) return false;
+    if (plan_.type == JoinType::LeftSemi) return true;
+    return plan_.type == JoinType::Inner && (plan_.schema.fields.empty() || (!plan_.output_columns.empty() &&
+        plan_.output_columns.back() < plan_.left.plan->schema.fields.size()));
+  }
+
   std::shared_ptr<RuntimeFilter> MakeMembershipBitmap(const JoinFilters* filters,
       const std::shared_ptr<BudgetResource>& resource, QueryState& query, bool defer_zero,
       bool from_batches = false) const {
-    if (!filters || filters->probe_gate || !plan_.left.input->scan || plan_.filter ||
-        !integer_.enabled || plan_.right_keys.size() != 1) return {};
-    const bool inner = plan_.type == JoinType::Inner;
-    if (inner) {
-      if (!plan_.schema.fields.empty() &&
-          (plan_.output_columns.empty() || plan_.output_columns.back() >= plan_.left.plan->schema.fields.size()))
-        return {};
-    } else if (from_batches || plan_.type != JoinType::LeftSemi) return {};
+    if (!MaySettleInScan(filters) || (from_batches && plan_.type != JoinType::Inner)) return {};
     auto range = integer_.range();
     const auto count = from_batches ? rows_.size() : integer_.Values(0).size();
     if (!count) return {};
@@ -1399,6 +1402,12 @@ class BuildStore {
       }
       if (Int128(range.high) - range.low + 1 < count) return {};
     }
+    return AllocateMembershipBitmap(*filters, resource, query, range, count, defer_zero);
+  }
+
+  std::shared_ptr<RuntimeFilter> AllocateMembershipBitmap(const JoinFilters& filters,
+      const std::shared_ptr<BudgetResource>& resource, QueryState& query, KeyRange range, size_t count,
+      bool defer_zero) const {
     const auto cap = FilterCapacity(count, query);
     const auto words = (uint64_t(range.high) - uint64_t(range.low)) / 64 + 1;
     if (words > std::bit_floor(cap / 8)) return {};
@@ -1407,7 +1416,7 @@ class BuildStore {
       // The exact bitmap can replace both the lookup index and the gather.
       bitmap = std::allocate_shared<RuntimeFilter>(ResourceAllocator<RuntimeFilter>(resource),
           range.low, range.high, count, cap, resource.get(),
-          (inner && words <= (1 << 19)) || PreferExact(*filters->scan, range), defer_zero);
+          (plan_.type == JoinType::Inner && words <= (1 << 19)) || PreferExact(*filters.scan, range), defer_zero);
     } catch (const EngineError& error) {
       if (error.code() == ErrorCode::ResourceLimit) return {};
       throw;
@@ -1421,13 +1430,51 @@ class BuildStore {
   // or a scan that the filter would not reduce.
   bool PublishMembership(JoinFilters& filters, std::shared_ptr<RuntimeFilter> bitmap) const {
     const auto values = integer_.Values(0);
-    const auto count = values.empty() ? rows_.size() : values.size();
+    return PublishMembership(filters, std::move(bitmap), values.empty() ? rows_.size() : values.size(), values);
+  }
+
+  bool PublishMembership(JoinFilters& filters, std::shared_ptr<RuntimeFilter> bitmap, size_t count,
+                         std::span<const int64_t> values) const {
     if (plan_.type == JoinType::Inner && bitmap->distinct_keys() != count) return false;
     auto& binding = filters.keys.front();
     bitmap->SetPruningKeys(values);
     if (!filters.scan->NeedsRuntimeFilter(binding.source_column, *bitmap)) return false;
     binding.filter = std::move(bitmap);
     return true;
+  }
+
+  // Settles the join from rows that the store does not have. The bitmap is all
+  // that this allocates.
+  bool SettleInScan(const std::pmr::deque<Batch>& build, JoinFilters& filters,
+                    const std::shared_ptr<BudgetResource>& resource, QueryState& query) const {
+    const auto key = plan_.right_keys.front();
+    const auto type = plan_.right.plan->schema.fields[key].type;
+    const auto each = [&](auto consume) {
+      std::array<int64_t, kLookup> keys;
+      for (const auto& batch : build) {
+        const auto& col = Columns(batch)[key];
+        for (uint64_t start = 0; start < batch.num_rows(); start += kLookup) {
+          if (query.IsTerminal()) return;
+          auto n = static_cast<uint32_t>(std::min<uint64_t>(kLookup, batch.num_rows() - start));
+          LoadKey(col, type, static_cast<uint32_t>(start), n, keys.data());
+          if (col.validity.size()) {
+            uint32_t valid = 0;
+            for (uint32_t i = 0; i < n; ++i)
+              if (Valid(col, start + i)) keys[valid++] = keys[i];
+            n = valid;
+          }
+          for (const auto value : std::span(keys).first(n)) consume(value);
+        }
+      }
+    };
+    KeyRange range;
+    size_t count = 0;
+    each([&](int64_t value) { range.Include(value); ++count; });
+    if (!count || query.IsTerminal()) return false;
+    auto bitmap = AllocateMembershipBitmap(filters, resource, query, range, count, false);
+    if (!bitmap) return false;
+    each([&](int64_t value) { bitmap->Insert(value); });
+    return !query.IsTerminal() && PublishMembership(filters, std::move(bitmap), count, {});
   }
 
   bool TryScanMembership(JoinFilters* filters, const std::shared_ptr<BudgetResource>& resource,
@@ -2034,6 +2081,7 @@ class GraceJoin {
         buffer_(r), flush_(r), parts_(r), left_hits_(r), read_hits_(r), right_hits_(r) {}
 
   bool spilled() const { return spilled_; }
+  bool settled() const { return settled_; }
   void StartScanFilter(const JoinFilters& filters, const std::shared_ptr<BudgetResource>& resource) {
     // A covering-range observer can open its own gate while the build runs.
     if (filters.probe_gate) return;
@@ -2055,10 +2103,24 @@ class GraceJoin {
   // Return no result once the ordinary build finalization can open the gate.
   template<class Local>
   std::optional<InvokeResult> BuildInput(QueryState& q, size_t index, OutputState& right,
-                                         BuildStore& store, Local local) {
+                                         BuildStore& store, Local local, JoinFilters* filters,
+                                         const std::shared_ptr<BudgetResource>& resource) {
     if (JoinFlush(q, index)) return InvokeResult::Ready;
     if (io_ || (writing_ && (build_eof_ || !CanBufferDuringWrite()))) return InvokeResult::Waiting;
     if (flush_due_) return Flush(q, index, true);
+    if (build_eof_ && may_settle_) {
+      may_settle_ = false;
+      settled_ = store.SettleInScan(staged_, *filters, resource, q);
+      if (q.IsTerminal()) return InvokeResult::Cancelled;
+      if (settled_) {
+        staged_.clear();
+        return {};
+      }
+      spilled_ = true;
+      AddPartitions(0);
+      q.Wake();
+      return InvokeResult::Ready;
+    }
     if (!staged_.empty() && (spilled_ || build_eof_)) {
       if (spilled_) return WriteInput(q, index, true);
       store.Append(staged_.front(), local(0).lookup, q);
@@ -2086,12 +2148,25 @@ class GraceJoin {
             index_bytes_ += StringOffset(col, col.offset + batch->num_rows()) -
                             StringOffset(col, col.offset) + col.offset_width * batch->num_rows();
         }
-        spilled_ = Pressure(index_bytes_);
-        if (spilled_) AddPartitions(0);
+        for (size_t c = 0; c < Columns(*batch).size(); ++c) {
+          const auto& col = Columns(*batch)[c];
+          owned_ &= col.ChargedTo(*budget_);
+          staged_bytes_ += ColumnRangeBytes(batch->schema().fields[c].type, col, 0, batch->num_rows());
+        }
+        // A bitmap in the probe scan can settle some joins without an index.
+        // The last row shows whether it does. Until then keep a build that is
+        // small beside the limit, because other operators need memory too. Rows
+        // borrowed from Arrow may keep far more memory alive than they show.
+        if (may_settle_ || Pressure(index_bytes_)) {
+          may_settle_ = owned_ && staged_bytes_ <= budget_->state()->limit / 8 && !Pressure(0) &&
+                        store.MaySettleInScan(filters);
+          spilled_ = !may_settle_;
+          if (spilled_) AddPartitions(0);
+        }
       }
     } else if (!batch) {
       build_eof_ = true;
-      if (!spilled_) store.ReserveStaged(staged_, q);
+      if (!spilled_ && !may_settle_) store.ReserveStaged(staged_, q);
     }
     q.Wake();
     return InvokeResult::Ready;
@@ -2700,6 +2775,8 @@ class GraceJoin {
   static constexpr size_t index_row_bytes_ = 56;
   uint64_t index_bytes_ = 0, input_offset_ = 0, chunk_rows_ = 0, hit_offset_ = 0;
   bool spilled_ = false, build_eof_ = false, probe_eof_ = false;
+  bool owned_ = true, may_settle_ = false, settled_ = false;
+  uint64_t staged_bytes_ = 0;
   uint64_t build_width_ = 0, max_pairs_ = kPairs;
   bool chunk_ready_ = false, probe_done_ = false;
   std::atomic<bool> io_{false};
@@ -2780,9 +2857,7 @@ class JoinState {
       auto finish_index = [&]() -> InvokeResult {
         if (query.IsTerminal()) return InvokeResult::Cancelled;
         if (filter_only_) {
-          store_.reset();
-          locals_.clear();
-          built = true;
+          SettleInScan(built);
         } else {
           const auto count = store_->Prepare(locals_.size(), filters, query);
           if (count) {
@@ -3200,6 +3275,13 @@ class JoinState {
 
  private:
   friend class SpillableJoinState;
+  // The probe scan drops every row without a match, so no row needs an index.
+  void SettleInScan(std::atomic<bool>& built) {
+    filter_only_ = true;
+    store_.reset();
+    locals_.clear();
+    built = true;
+  }
   // Called with mutex_ held once every probe range and every range of build
   // rows has published its own buffers. Downstream joins can reuse the index
   // and scratch.
@@ -3490,7 +3572,7 @@ class SpillableJoinState final : public JoinState {
     if (built) return grace_.Replay(query, index, left, output, local, lock);
     ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
     const bool spilling = grace_.spilled();
-    if (auto step = grace_.BuildInput(query, index, right, *store_, local)) {
+    if (auto step = grace_.BuildInput(query, index, right, *store_, local, filters, resource_)) {
       if (!spilling && grace_.spilled() && filters) grace_.StartScanFilter(*filters, resource_);
       return *step;
     }
@@ -3506,6 +3588,7 @@ class SpillableJoinState final : public JoinState {
       built = true;
       if (filters && filters->probe_gate) *filters->probe_gate = true;
     } else {
+      if (grace_.settled()) SettleInScan(built);
       received_build_batch_ = true;
       in_memory_ = true;
     }
