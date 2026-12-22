@@ -410,19 +410,22 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
 
   // A stored view resolves names as it did when created: the caller's CTEs are not visible.
   auto outer_ctes = std::exchange(st.cte_stack, {});
+  auto outer_scopes = std::exchange(st.outer_scopes, {});
   struct Guard {
     PlannerState& s;
     std::string k;
     bool pv, tv;
     decltype(PlannerState::cte_stack) ctes;
+    decltype(PlannerState::outer_scopes) scopes;
     ~Guard() {
       s.active_views.erase(k);
       --s.expansion_depth;
       s.in_persistent_view = pv;
       s.allow_temp_in_view = tv;
       s.cte_stack = std::move(ctes);
+      s.outer_scopes = std::move(scopes);
     }
-  } guard{st, view_key, prev_pv, prev_temp, std::move(outer_ctes)};
+  } guard{st, view_key, prev_pv, prev_temp, std::move(outer_ctes), std::move(outer_scopes)};
 
   StatementAst parsed = ParseStatement(v.sql);
   if (!std::holds_alternative<QueryAst>(parsed.body)) {
@@ -553,7 +556,9 @@ void CollectInnerRegion(PlannerState& st, const TableRefAst& ref,
       for (const auto& leaf : leaves) before.insert(before.end(), leaf.columns.begin(), leaf.columns.end());
     }
     {
-      const OuterScope scope(st, before, "from a table before the comma; write CROSS JOIN instead of the comma");
+      const OuterScope scope(st, before, ref.comma_join
+                                             ? "from a table before the comma; write CROSS JOIN instead of the comma"
+                                             : "from a table outside the parentheses around it");
       CollectInnerRegion(st, *ref.right, leaves, inner_preds);
     }
     if (ref.on) {

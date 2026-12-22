@@ -201,13 +201,16 @@ ExprAst KeysEqual(const std::vector<std::string>& left, const std::vector<std::s
 }
 
 // An aggregate that reads only outer columns is one of the outer query, which SQL evaluates there.
-void RefuseOuterAggregates(const ExprAst& ast, const Domain& domain) {
+void RefuseOuterAggregates(const ExprAst& ast, const OuterReads& reads, const Domain& domain) {
   if (!IsAggregateCall(ast)) {
-    for (const auto& a : ast.args) RefuseOuterAggregates(a, domain);
+    for (const auto& a : ast.args) RefuseOuterAggregates(a, reads, domain);
     return;
   }
   bool own = false, outer = false;
-  ForEachColumn(ast, [&](const ExprAst& c) { (domain.names.contains(c.physical) ? outer : own) = true; });
+  ForEachColumn(ast, [&](const ExprAst& c) {
+    outer = outer || domain.names.contains(c.physical);
+    own = own || ScopeHas(reads.own, c);  // current_date without parentheses is neither
+  });
   if (outer && !own) {
     Fail(ast.pos, "an aggregate that reads only columns of the outer query belongs to the outer query, "
                   "which is not supported", ErrorCode::NotImplemented);
@@ -220,12 +223,12 @@ void RefuseForms(const OuterReads& reads, const Domain& domain) {
     Fail(s.pos, form + " is not supported in this correlated subquery", ErrorCode::NotImplemented);
   };
   if (s.qualify) refuse("QUALIFY");
-  if (!s.windows.empty()) refuse("WINDOW");
+  if (reads.uses_window) refuse("WINDOW");
   if (!s.distinct_on.empty()) refuse("DISTINCT ON");
   if (!s.grouping_sets.empty()) refuse("GROUPING SETS, ROLLUP or CUBE");
   auto check = [&](const ExprAst& e) {
     if (ContainsWindow(e)) refuse("a window function");
-    RefuseOuterAggregates(e, domain);
+    RefuseOuterAggregates(e, reads, domain);
   };
   for (const auto& it : s.items) check(it.expr);
   if (s.having) {
@@ -469,6 +472,7 @@ std::optional<KeyedTable> PlanKeyedTable(PlannerState& st, const TableRefAst& re
     c.qualifier = ref.alias;
     c.folded_qualifier = detail::FoldAscii(c.qualifier);
     if (!aliases.empty()) c.name = aliases[i];
+    c.renamed = false;  // these are the names of a table now
     c.folded_name = detail::FoldAscii(c.name);
     columns.push_back(std::move(c));
   }
@@ -530,7 +534,8 @@ Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereC
   // The joins behind the subquery see its rows for one row of `left` at a time. One that keeps the
   // rows of its other side would keep them once for each row of `left`.
   for (const auto* ref = join.right.get(); ref->kind == TableRefKind::Join; ref = ref->left.get()) {
-    if (ref->join_type == JoinType::Right || ref->join_type == JoinType::Full) {
+    const auto kind = ref->join_type;
+    if (kind == JoinType::Right || kind == JoinType::Full || kind == JoinType::RightSemi || kind == JoinType::RightAnti) {
       Fail(ref->pos, "a RIGHT or FULL JOIN behind a comma and LATERAL is not supported", ErrorCode::NotImplemented);
     }
   }
@@ -545,19 +550,21 @@ Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereC
     });
     const auto left_names = left.columns;
     std::vector<ExprAst> above;
-    Relation out = [&]() -> Relation {
+    std::optional<KeyedTable> table;
+    std::shared_ptr<TableRefAst> right;
+    {
       OuterScope scope(st, left_names, *lateral.subquery);
-      const auto table = PlanKeyedTable(st, lateral, left, scope);
-      if (!table) {
-        auto derived = std::make_shared<TableRefAst>(lateral);
-        derived->lateral = false;
-        TableRefAst plain = join;
-        plain.left = PlannedTable(std::move(left), join.pos);
-        plain.right = WithFirstTable(*join.right, std::move(derived));
-        return PlanFromClause(st, &plain);
-      }
-      const auto right = WithFirstTable(*join.right, PlannedTable(table->rel, lateral.pos));
-      return JoinKeyedTable(st, join, left, PlanFromClause(st, right.get()), *table, above);
+      table = PlanKeyedTable(st, lateral, left, scope);
+      TableRefAst derived = lateral;
+      derived.lateral = false;
+      right = WithFirstTable(*join.right, PlannedTable(table ? table->rel : PlanFromClause(st, &derived), lateral.pos));
+    }
+    Relation out = [&] {
+      if (table) return JoinKeyedTable(st, join, left, PlanFromClause(st, right.get()), *table, above);
+      TableRefAst plain = join;
+      plain.left = PlannedTable(std::move(left), join.pos);
+      plain.right = std::move(right);
+      return PlanFromClause(st, &plain);
     }();
     for (auto& p : where(out.columns)) {
       const auto pushed = std::ranges::find_if(below, [&](const ExprAst& q) { return AstStructurallyEqual(p, q); });

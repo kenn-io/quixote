@@ -456,9 +456,8 @@ bool IsStrictNullRejectingConjunct(const ExprAst& conjunct, const ExprAst* sq_pt
   return false;
 }
 
-// True when a reference names something in `cols`: any column with that name (even an
-// ambiguous one) or, for qualifier.name, a struct column named by the qualifier. Such a
-// reference belongs to that scope; an ambiguous one is reported when it is bound there.
+}  // namespace
+
 bool ScopeHas(const std::vector<ColumnRef>& cols, const ExprAst& ast) {
   const auto fq = detail::FoldAscii(ast.qualifier);
   const auto fn = detail::FoldAscii(ast.text);
@@ -472,8 +471,6 @@ bool ScopeHas(const std::vector<ColumnRef>& cols, const ExprAst& ast) {
   }
   return false;
 }
-
-}  // namespace
 
 void RefuseOuterRead(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own) {
   if (ast.kind != ExprKind::Column || ScopeHas(own, ast)) return;
@@ -3445,14 +3442,14 @@ std::set<std::string> NamedWindows(const SelectAst& sel, const Find& each_use) {
 OuterReads FindOuterReads(const QueryAst& sub, const std::vector<ColumnRef>& own, const std::vector<ColumnRef>& outer,
                           bool aliases_first) {
   SelectAst raw = std::get<SelectAst>(sub.body);
-  // A WINDOW that nothing uses is never evaluated.
+  // A WINDOW that nothing uses is never evaluated, so it reads nothing.
   const auto used = NamedWindows(raw, [&](const auto& use) {
     for (const auto& it : raw.items) use(it.expr);
     for (const auto& d : raw.distinct_on) use(d);
     if (raw.qualify) use(*raw.qualify);
     for (const auto& o : sub.order_by) use(o.expr);
   });
-  std::erase_if(raw.windows, [&](const auto& w) { return !used.contains(detail::FoldAscii(w.name)); });
+  const auto is_used = [&](const NamedWindowAst& w) { return used.contains(detail::FoldAscii(w.name)); };
   if (!aliases_first) {
     auto bind_aggregates = [&](auto& self, ExprAst& e) -> void {
       if (IsAggregateCall(e)) return BindOuterRefsToPhysical(e, own, outer);
@@ -3466,7 +3463,15 @@ OuterReads FindOuterReads(const QueryAst& sub, const std::vector<ColumnRef>& own
       for (auto& o : w.spec.order_by) BindOuterRefsToPhysical(o.expr, own, outer);
     }
   }
-  OuterReads out{AnnotateSelect(raw, own, outer), sub.order_by, {}};
+  OuterReads out{AnnotateSelect(raw, own, outer), sub.order_by, {}, own, std::ranges::any_of(raw.windows, is_used)};
+  std::set<std::string> read;
+  auto note = [&](const ExprAst& e) { read.insert(e.physical); };
+  for (auto& o : out.order_by) {
+    if (o.expr.kind == ExprKind::Star || NamesOutput(o.expr, raw)) continue;
+    ForEachColumn(o.expr, [&](ExprAst& c) { if (!NamesOutput(c, raw)) BindOuterRefsToPhysical(c, own, outer); });
+    if (!aliases_first && o.expr.kind != ExprKind::Column) ResolveAliases(o.expr, out.sel.items, own);
+    ForEachColumn(std::as_const(o.expr), note);
+  }
   // An item that only names an earlier one keeps that name.
   for (size_t i = 0; i < raw.items.size(); ++i) {
     const auto& name = raw.items[i];
@@ -3479,14 +3484,6 @@ OuterReads FindOuterReads(const QueryAst& sub, const std::vector<ColumnRef>& own
       if (alias) out.sel.items[i].alias = name.expr.text;
     }
   }
-  std::set<std::string> read;
-  auto note = [&](const ExprAst& e) { read.insert(e.physical); };
-  for (auto& o : out.order_by) {
-    if (o.expr.kind == ExprKind::Star || NamesOutput(o.expr, out.sel)) continue;
-    if (o.expr.kind != ExprKind::Column) ResolveAliases(o.expr, out.sel.items, own);
-    BindOuterRefsToPhysical(o.expr, own, outer);
-    ForEachColumn(o.expr, note);
-  }
   const auto& sel = out.sel;
   const auto note_all = [&](const std::vector<ExprAst>& list) { for (const auto& e : list) ForEachColumn(e, note); };
   for (const auto& it : sel.items) ForEachColumn(it.expr, note);
@@ -3497,6 +3494,7 @@ OuterReads FindOuterReads(const QueryAst& sub, const std::vector<ColumnRef>& own
   if (sel.qualify) ForEachColumn(*sel.qualify, note);
   note_all(sel.distinct_on);
   for (const auto& w : sel.windows) {
+    if (!is_used(w)) continue;
     note_all(w.spec.partition_by);
     for (const auto& o : w.spec.order_by) ForEachColumn(o.expr, note);
   }
@@ -3522,6 +3520,13 @@ bool JoinsByEquality(const QueryAst& sub, const SelectAst& sel, const std::vecto
   }
   const CorrSplit split = SplitCorrelatedWhere(*sel.where, own, outer);
   if (split.corr_eqs.empty()) return false;
+  // The joins evaluate these conditions as they are.
+  if (std::ranges::any_of(split.corr_other, ContainsSubquery) ||
+      std::ranges::any_of(split.corr_eqs, [](const auto& eq) {
+        return ContainsSubquery(eq.first) || ContainsSubquery(eq.second);
+      })) {
+    return false;
+  }
   if (use == SubqueryUse::Existence) {  // nothing reads the SELECT list
     return !sel.having && std::ranges::all_of(sel.items, [](const auto& it) { return it.exclude.empty() && it.replace.empty(); });
   }
@@ -3787,11 +3792,12 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
   auto outer_key_names = AppendProjectedCols(st, rel, outer_key_exprs);
   auto inner_key_names = AppendProjectedCols(st, inner, inner_key_exprs);
 
-  std::vector<std::string> demand_names;
-  Query demanded = DemandedOuterKeys(st, rel, outer_key_names, demand_names);
-
-  // Filter inner to demanded keys only.
-  inner.query = inner.query.Join(demanded, inner_key_names, demand_names, JoinType::LeftSemi);
+  // Rows planned for the outer rows have no other keys.
+  if (!joinable.unnested()) {
+    std::vector<std::string> demand_names;
+    Query demanded = DemandedOuterKeys(st, rel, outer_key_names, demand_names);
+    inner.query = inner.query.Join(demanded, inner_key_names, demand_names, JoinType::LeftSemi);
+  }
 
   auto val_bv = BindExpr(st, sel.items[0].expr, inner.columns);
   const bool val_untyped = val_bv.is_untyped_null && st.inferred_params && st.params.empty();

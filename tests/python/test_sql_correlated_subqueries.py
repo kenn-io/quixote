@@ -141,6 +141,10 @@ def compare(session, db, sql):
     # row for no input stays.
     "SELECT id, (SELECT t.v + count(*) FROM u WHERE u.k < t.k GROUP BY ALL) AS a FROM t",
     "SELECT id, (SELECT count(*) FROM u WHERE u.k < t.k GROUP BY u.k ORDER BY u.k, t.v LIMIT 1) AS a FROM t",
+    # A subquery beside an equality with the outer query.
+    "SELECT id, (SELECT count(*) FROM u WHERE u.k = t.k + (SELECT min(k) FROM x)) AS a FROM t",
+    "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND t.v + 2 IN (SELECT m FROM x))",
+    "SELECT id FROM t WHERE k IN (SELECT u.k FROM u WHERE u.k = t.k AND t.v + 2 IN (SELECT m FROM x))",
     # Stars show the columns of the subquery alone. The short forms read the outer query too.
     "SELECT id FROM t WHERE EXISTS (SELECT * EXCLUDE (n) FROM u WHERE u.k = t.k)",
     "SELECT id FROM t WHERE k IN (SELECT * EXCLUDE (w, n) FROM u WHERE u.w > t.v)",
@@ -210,6 +214,9 @@ def test_correlated_subquery_matches_duckdb(session, db, sql):
     "SELECT t.id, count(*) AS w FROM t, LATERAL (SELECT u.w FROM u WHERE u.k <= t.k) l WHERE w > 20 AND t.v < 40 GROUP BY t.id",
     "SELECT t.id, (SELECT count(*) FROM u, LATERAL (SELECT x.m AS z FROM x WHERE x.k >= u.k) l WHERE z = t.v + 2 AND u.w > 20) AS c "
     "FROM t",
+    "SELECT t.id, l.a, l.a_1 FROM t, LATERAL (SELECT u.w + 1 AS a, a FROM u WHERE u.k = t.k ORDER BY -a LIMIT 1) l",
+    "SELECT t.id, l.* FROM t, LATERAL (SELECT u.w AS a, u.k AS a FROM u WHERE u.k = t.k) l "
+    "UNION ALL BY NAME SELECT 0 AS id, 1 AS a, 2 AS a_1",
     # A name that the LATERAL table defines, that a table to its right defines, or that it reads.
     "SELECT t.id, (SELECT count(*) FROM x, LATERAL (SELECT u.w AS v FROM u) l WHERE v > 18 AND x.k = t.k AND t.v IS NOT NULL) "
     "AS c FROM t",
@@ -229,7 +236,7 @@ def test_correlated_tuple_in(session, sql, ids):
     assert pa.table(result)["id"].to_pylist() == ids
 
 
-@pytest.mark.parametrize("form", ["select", "where", "not in", "any", "divide", "lateral"])
+@pytest.mark.parametrize("form", ["select", "one row", "where", "not in", "any", "divide", "lateral"])
 @pytest.mark.parametrize("tail", [" LIMIT 100", " UNION ALL SELECT id FROM t0"])
 def test_each_subquery_adds_the_same_work(session, form, tail):
     # A LIMIT without ORDER BY and a UNION ALL stop the engine from sharing repeated inputs. Each
@@ -244,6 +251,9 @@ def test_each_subquery_adds_the_same_work(session, form, tail):
         }
         if form == "select":
             added = " + ".join(f"(SELECT count(*) FROM u WHERE u.k < t.k + {i})" for i in steps)
+            sql = f"SELECT id * 0 + {added} AS id FROM t"
+        elif form == "one row":
+            added = " + ".join(f"coalesce((SELECT m FROM x WHERE x.k <= t.k - 2 + {i} * 0), 0)" for i in steps)
             sql = f"SELECT id * 0 + {added} AS id FROM t"
         elif form == "lateral":
             sql = "SELECT id FROM t" + "".join(f", LATERAL (SELECT max(w) FROM u WHERE u.k < t.k + {i}) l{i}" for i in steps)
@@ -276,6 +286,8 @@ def test_second_row_of_a_correlated_subquery_is_an_error(session):
     ("SELECT id, (SELECT u.w, u.n FROM u WHERE u.k < t.k LIMIT 1) FROM t", "1 column"),
     ("SELECT id, l.w FROM t RIGHT JOIN LATERAL (SELECT w FROM u WHERE u.k = t.k) l ON true", "INNER or LEFT"),
     ("SELECT id, l.w FROM LATERAL (SELECT w FROM u WHERE u.k = t.k) l, t", "t.k"),
+    ("SELECT id, (SELECT count(*) FROM u WHERE u.k = t.k WINDOW w AS (missing)) FROM t", "'missing' does not exist"),
+    ("SELECT id, (SELECT count(*) FROM u WHERE u.k < t.k WINDOW w AS (ORDER BY row_number() OVER ())) FROM t", "window"),
     ("SELECT t.id, l.k FROM t, LATERAL (SELECT k FROM u) l WHERE k = 1", "ambiguous"),
     ("SELECT t.id, l.k FROM t, LATERAL (SELECT k FROM u WHERE u.w > t.v) l WHERE k = 1", "ambiguous"),
     ("SELECT id, (SELECT count(*) FROM u WHERE u.k = t.k GROUP BY 2) FROM t", "out of range"),
@@ -328,8 +340,13 @@ def test_invalid_correlated_query(session, db, sql, message):
     ("SELECT (SELECT sum(t.v) FROM u WHERE u.w = 15) FROM t", "belongs to the outer query"),
     ("SELECT id, (SELECT count(*) FILTER (WHERE t.v > 10) FROM u WHERE u.k < t.k) FROM t", "belongs to the outer query"),
     ("SELECT id, (SELECT t.v AS a FROM u WHERE u.k < t.k HAVING sum(a) > 0) FROM t", "belongs to the outer query"),
+    ("SELECT (SELECT count(*) FILTER (WHERE CAST('2020-01-01' AS DATE) + CAST(t.k AS INTEGER) < current_date) FROM u WHERE u.k = 1) "
+     "FROM t", "belongs to the outer query"),
     ("SELECT id, l.n FROM t JOIN LATERAL (SELECT k, w AS n FROM u WHERE u.w > t.v) l USING (k)", "LATERAL join with USING"),
     ("SELECT id, x.m FROM t, LATERAL (SELECT u.k FROM u WHERE u.k < t.k) l FULL JOIN x ON x.k = l.k", "RIGHT or FULL JOIN"),
+    ("SELECT x.m FROM t, LATERAL (SELECT u.k FROM u WHERE u.k < t.k) l RIGHT SEMI JOIN x ON x.k = l.k", "RIGHT or FULL JOIN"),
+    ("SELECT a.id FROM t a CROSS JOIN (x b JOIN LATERAL (SELECT 1 FROM u WHERE u.k = a.k AND u.w > b.m) l ON true)",
+     "'a.k' from a table outside the parentheses"),
 ])
 def test_form_that_cannot_read_the_outer_query(session, sql, message):
     with pytest.raises(NotImplementedError, match=message):
@@ -343,10 +360,25 @@ def test_form_that_cannot_read_the_outer_query(session, sql, message):
     "SELECT id FROM t WHERE EXISTS (SELECT rank() OVER (ORDER BY u.w) FROM u WHERE u.k = t.k)",
     "SELECT id, (WITH c AS (SELECT 1 AS a) SELECT a FROM c WINDOW w AS (ORDER BY t.k)) AS a FROM t",
     "SELECT id, (SELECT 1 AS v HAVING count(v + 1) < 3) AS a FROM t",
+    "SELECT id FROM t WHERE EXISTS (SELECT u.w + 1 AS a, a FROM u ORDER BY -a)",
+    "SELECT id FROM t WHERE EXISTS (SELECT u.w + 1 AS a, a FROM u WHERE u.k = t.k ORDER BY -a)",
     "SELECT id FROM t WHERE k IN (SELECT u.k FROM u WHERE u.k = t.k WINDOW o AS (ORDER BY u.w))",
 ])
 def test_subquery_that_joins_by_equality_or_reads_nothing(session, db, sql):
     compare(session, db, sql)
+
+
+def test_name_that_only_the_statement_around_a_view_has_is_unknown_in_the_view(session):
+    session.execute("CREATE TABLE behind AS SELECT 1 AS k, 2 AS other")
+    session.execute("CREATE VIEW broken AS SELECT k FROM behind")
+    session.execute("CREATE OR REPLACE TABLE behind AS SELECT 2 AS other")
+    with pytest.raises(ValueError, match="unknown column: k"):
+        session.sql("SELECT id, (SELECT count(*) FROM broken) FROM t")
+
+
+def test_lateral_is_still_a_name(session):
+    result = pa.table(session.sql("SELECT lateral.id, lateral.k lateral FROM t lateral WHERE lateral.id = 3").collect())
+    assert result.to_pylist() == [{"id": 3, "lateral": 2}]
 
 
 def test_mistake_in_a_long_chain_of_lateral_joins_is_found_once(session):

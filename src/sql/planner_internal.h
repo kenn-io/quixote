@@ -356,6 +356,11 @@ class CteScope {
 
 // Correlated subqueries (names in decorrelate.cc, rewrite in unnest.cc).
 
+// Whether `ast` names something in `cols`: any column with that name (even an ambiguous one) or, for
+// qualifier.name, a struct column named by the qualifier. Such a reference belongs to that scope. An
+// ambiguous one is reported when it is bound there.
+bool ScopeHas(const std::vector<ColumnRef>& cols, const ExprAst& ast);
+
 // Fails if a query around this one, and not `own`, has the column that `ast` names. It is out of reach.
 void RefuseOuterRead(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own);
 
@@ -405,6 +410,8 @@ struct OuterReads {
   SelectAst sel;
   std::vector<OrderAst> order_by;
   std::vector<size_t> columns;  // the outer columns it reads, in ascending order
+  std::vector<ColumnRef> own;   // the columns of its own tables
+  bool uses_window = false;     // one of its WINDOW definitions
 };
 OuterReads FindOuterReads(const QueryAst& sub, const std::vector<ColumnRef>& own, const std::vector<ColumnRef>& outer,
                           bool aliases_first);

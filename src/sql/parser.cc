@@ -366,7 +366,7 @@ class Parser {
     static const std::unordered_set<std::string_view> stops = {
         "select", "from", "where", "group", "having", "order", "limit", "offset", "fetch",
         "union", "intersect", "except", "join", "inner", "left", "right", "full",
-        "cross", "semi", "anti", "natural", "lateral", "on", "using", "into", "values", "set",
+        "cross", "semi", "anti", "natural", "on", "using", "into", "values", "set",
         "when", "then", "else", "end", "and", "or", "window", "qualify", "as",
         "asc", "desc", "nulls", "over", "filter", "to", "format",
     };
