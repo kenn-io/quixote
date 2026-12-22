@@ -1,11 +1,19 @@
+---
+type: Reference
+title: "Experiments"
+description: "Run, trace, profile, archive, and replay benchmark experiments with TOML recipes."
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T10:39:34Z" }
+---
+
 # Experiments
 
-Run experiments with `uv run --no-sync python scripts/experiment.py`. Recipes
-are TOML files; host paths and loader settings belong in ignored local TOML
-files. Start with [paths.example.toml](../benchmarks/experiments/paths.example.toml).
-The runner works on Linux and macOS and uses only Python's standard library.
-Frozen files retain their bytes at each selected path, including hard-linked
-files from uv environments; restoration does not depend on their original inodes.
+Run benchmark experiments with `uv run --no-sync python scripts/experiment.py`.
+Recipes are tracked TOML files, while host paths and loader settings live in
+ignored local TOML files. Start from
+[paths.example.toml](../benchmarks/experiments/paths.example.toml). The runner
+supports Linux and macOS and uses only Python's standard library. Frozen files
+retain their bytes at each selected path, including hard-linked files from uv
+environments, so restoration does not depend on original inodes.
 
 | Tool | Purpose |
 | --- | --- |
@@ -17,71 +25,79 @@ files from uv environments; restoration does not depend on their original inodes
 | `scripts/pidstat_report.py` | Summarize busy threads and sampled CPU/L3 placement from pidstat receipts |
 | `scripts/workspace.py` | Report storage and enforce the build budget |
 
+### Diagnostic helpers and workflows
+
 For native CPU call-site attribution, pass `--caller-image UUID` to
 `scripts/cpu_profile.py`. Each leaf sample is assigned once to its nearest
-caller in that image, with absolute address, load-relative offset and recorded
-core. Distinct return addresses remain separate even within one function.
-The report retains unattributed weight and unknown addresses. These are CPU
-samples, not blocked time or proof that an outer wrapper owns a mutex.
+caller in that image, with absolute address, load-relative offset, and recorded
+core. Distinct return addresses stay separate even within one function. The
+report retains unattributed weight and unknown addresses. These are CPU samples,
+not blocked time or proof that an outer wrapper owns a mutex.
 
 The `leaf_sites` table preserves every sampled leaf instruction location, with
-its binary UUID, raw address, load-relative offset and core weights. Use these
+its binary UUID, raw address, load-relative offset, and core weights. Use those
 locations to inspect inlined code in the matching binary. Unknown addresses stay
-null; recorded PCs are not rounded or rewritten. Function and caller rankings
-remain bounded summaries, while the leaf table retains complete coverage.
+null, and recorded PCs are not rounded or rewritten. Function and caller
+rankings remain bounded summaries, while the leaf table retains complete
+coverage.
 
 To replay observed positional reads, export their offsets and lengths with
 `scripts/io_trace.py build/experiment/reads --requests build/experiment/requests.tsv`
-through uv. Export preserves duplicates and order within each thread's file;
-there is no known order across threads. It rejects malformed captures, failed
-or short reads, and existing output files. The
+through uv. Export preserves duplicates and order within each thread's file,
+while order across threads is unknown. It rejects malformed captures, failed or
+short reads, and existing output files. The
 [bounded ring-read probe](../benchmarks/experiments/uring_reads/README.md) uses
-this format to qualify actual Linux read completions before any engine integration.
+this format to qualify actual Linux read completions before engine integration.
 
 The [Linux CPU attribution workflow](../benchmarks/experiments/allocation_cost/README.md)
 qualifies per-thread sampling and matching runtime symbols. Its busy/sleeping
-calibration catches process-timer worker bias; a profiling-only preload registers
-workers without changing the engine image. Keep raw profiles and exact library
-bytes, and separate sampled CPU from blocked wall time and performance acceptance.
+calibration catches process-timer worker bias, and a profiling-only preload
+registers workers without changing the engine image. Keep raw profiles and exact
+library bytes, and separate sampled CPU from blocked wall time and performance
+acceptance.
 
 The [byte-transfer control](../benchmarks/experiments/read_copy/README.md) compares
 ordinary reads with copies into the same query buffers. Both enabled modes hold
 an unbudgeted fixture snapshot, so it measures a mechanism and cannot establish
-a production memory improvement. Preserve its original/matched comparisons.
+a production memory improvement. Preserve its original and matched comparisons.
 
 Use these tools for recurring work. Keep experiment commands in tracked TOML
-recipes and host paths in ignored configuration; extend the owning tool when
-an analysis would otherwise require another local driver.
+recipes and host paths in ignored configuration. Extend the owning tool when an
+analysis would otherwise require another local driver.
 
-All commands, including `freeze`, `verify`, `restore` and `prune`, require the host's
-`--paths` file. They coordinate through `.experiment.lock` in its explicit
-`paths.build_directory`: measurements hold an exclusive lock; builds, checks,
-replay and archive operations hold shared locks. A timing run therefore waits
-for runner-owned maintenance, and maintenance waits for timing. Use the same
-build directory for every command in a workspace. Commands outside this runner,
-including direct builds, profilers and transfers, still require explicit
-coordination. Independent non-timing commands may overlap; keep operations on
-the same source or artifact sequential.
-Keep one active experiment workspace, normally `build/experiment`, and reuse
-qualified build trees and the shared ccache.
+### Host paths and locking
+
+All commands, including `freeze`, `verify`, `restore`, and `prune`, require the
+host's `--paths` file. They coordinate through `.experiment.lock` in its
+explicit `paths.build_directory`. Measurements hold an exclusive lock, while
+builds, checks, replay, and archive operations hold shared locks. As a result, a
+timing run waits for runner-owned maintenance, and maintenance waits for timing.
+
+Use the same build directory for every command in a workspace. Commands outside
+this runner, including direct builds, profilers, and transfers, still require
+explicit coordination. Independent non-timing commands may overlap, while
+operations on the same source or artifact must stay sequential. Keep one active
+experiment workspace, normally `build/experiment`, and reuse qualified build
+trees and the shared ccache.
 
 If a check starts child tools by name, include their directories in the local
-`[environment].PATH`. A `[paths]` entry substitutes explicit recipe arguments;
-it does not change how child processes find executables.
+`[environment].PATH`. A `[paths]` entry substitutes explicit recipe arguments
+and does not change how child processes find executables.
 
 The installed owning probe separates `QUIXOTE_SOURCE` (benchmark frontend) from
 `QUIXOTE_ENGINE_SOURCE` (private headers matching the SDK). Set both when
-relinking an unchanged frontend against a newer engine. Its trace wrapper creates
-private execution objects; public header compatibility does not qualify their
-layout. The [alpha regression recipes](../benchmarks/experiments/alpha_regression/README.md)
-pin the matching private pipeline header and run the full CLI checks, including
-the trace path, before timing. Preserve older source trees and control images.
+relinking an unchanged frontend against a newer engine. Its trace wrapper
+creates private execution objects, and public header compatibility does not
+qualify their layout. The
+[alpha regression recipes](../benchmarks/experiments/alpha_regression/README.md)
+pin the matching private pipeline header and run full CLI checks, including the
+trace path, before timing. Preserve older source trees and control images.
 
 The [stop-poll recipe](../benchmarks/experiments/stop-poll.toml) captures the
 current Parquet cancellation diagnostic. It requires the original recorded
-compile/link commands, source overlay and qualified archives. Recover those
-from the experiment's evidence when needed. It is an example of a sidecar
-experiment, not an independent build of the engine.
+compile and link commands, source overlay, and qualified archives, recovered
+from the experiment's evidence when needed. It is a sidecar experiment example,
+not an independent build of the engine.
 
 ## Build and check
 
@@ -148,34 +164,36 @@ uv run --no-sync python scripts/experiment.py ctest \
 
 `[ctest]` declares `directory`, a `build` argv prefix to which each target is
 appended, and `reserve_bytes` for link headroom. `[ctest.targets]` maps each
-target to its registered test names; the map must cover the real CTest registry
-exactly once. A focused suite may set `ctest.include_regex`; its map must then
-cover exactly the tests selected by CTest's `-R` filter. As with other recipe
-strings, escape a literal dollar sign as `$$`. `[ctest.environment]` applies to
-test launches. The runner checks
-source pins and storage before each target, then builds, checks, freezes and
-prunes its executable before starting the next. The output retains commands,
-storage observations and image hashes/manifests for each target. Verified image
-capsules remain available while the suite is incomplete. After all targets pass,
-the runner retires ordinary test-image capsules and records their hashes and
-sizes in `retired-images.json`. Set `ctest.retain_images` to the target names
-whose capsules must survive, such as calibration executables. Keep measured
-binaries, controls, failures, SDKs and wheels in their evidence bundles. A failed
-build or test stops the sequence and leaves its executable for diagnosis.
-`complete.json` is written only after every target passes. Reserve enough space
-for the largest link and its intermediates; the suite's aggregate binary size
-must never be allowed to accumulate.
+target to its registered test names and must cover the real CTest registry
+exactly once. A focused suite may set `ctest.include_regex`, in which case its
+map must cover exactly the tests selected by CTest's `-R` filter. As with other
+recipe strings, escape a literal dollar sign as `$$`. `[ctest.environment]`
+applies to test launches.
+
+Before each target, the runner checks source pins and storage, then builds,
+checks, freezes, and prunes that executable before starting the next. The output
+retains commands, storage observations, and image hashes and manifests for each
+target. Reserve enough space for the largest link and its intermediates. Never
+let the suite's aggregate binary size accumulate.
+
+Verified image capsules stay available while the suite is incomplete. After all
+targets pass, the runner retires ordinary test-image capsules, records their
+hashes and sizes in `retired-images.json`, and writes `complete.json`. Set
+`ctest.retain_images` to targets whose capsules must survive, such as
+calibration executables. Keep measured binaries, controls, failures, SDKs, and
+wheels in their evidence bundles. A failed build or test stops the sequence and
+leaves its executable for diagnosis.
 
 After reclaiming storage, repeat the same `ctest` command with `--resume` and
-the same recipe, paths and output. It rechecks input pins, registration and each
-completed build/test receipt and image capsule, then continues without repeating
-completed tests. Completed evidence stays unchanged. Changed plans or evidence,
-failed tests and partially recorded targets require a fresh output directory;
-resume never overwrites them. Each attempt records its runner revision separately,
-so a runner update does not relabel earlier checks as running with the new code.
-Successful suites cannot be resumed; their ordinary test-image capsules are
-intentionally retired. Retained manifests identify those images but do not make
-them recoverable.
+the same recipe, paths, and output. It rechecks input pins, registration, and
+each completed build and test receipt and image capsule, then continues without
+repeating completed tests. Completed evidence stays unchanged. Changed plans or
+evidence, failed tests, and partially recorded targets require a fresh output
+directory, and resume never overwrites them. Each attempt records its runner
+revision separately so a runner update does not relabel earlier checks.
+Successful suites cannot be resumed because their ordinary test-image capsules
+are intentionally retired. Retained manifests identify those images without
+making them recoverable.
 
 The host's top-level `prefix` applies to measurement launches. Build/check
 commands use their explicit argv, including any required placement arguments.
@@ -199,76 +217,86 @@ recipe. The [memory acceptance recipe](../benchmarks/experiments/memory-acceptan
 uses seven blocks and retains Acero CPU counts five through eight alongside both
 Quixote executors. Use two distinct seeds and retain both complete series.
 
-`[measure]` defines blocks, random seed, fixed launch path, variants and cases.
+### Recipe structure and inputs
+
+`[measure]` defines blocks, random seed, fixed launch path, variants, and cases.
 To reuse an established workload, set `cases_from = "../other/screen.toml"`.
 The runner reads that recipe's explicit `measure.cases`, then appends local
-cases. Paths are relative to the importing recipe; shared case arguments use
-the current host's paths. Controls, environment and inputs stay explicit in
+cases. Paths are relative to the importing recipe, while shared case arguments
+use the current host's paths. Controls, environment, and inputs stay explicit in
 the importing recipe. Duplicate case names fail before launching work. The
 shared file is hashed as a protected input, and replay rejects a changed source.
-Variants select an executable, environment overrides, optional `replace`
-entries for complete prefix arguments or case argv elements, and `append`
-arguments. The executable remains the preserved launch copy. Variant `expect`
-fields supplement the case's common literal checks; they cannot override a
-conflicting check.
-Cases provide argv, expected JSON fields and, for mixed workloads, a short-query
-arrival schedule. Add known input hashes under `[inputs]`. `$name` references a key in
-the local file's `[paths]` table; paths are explicit and independent of directory
-depth. Use `$$` for a literal dollar sign.
 
-`build`, `check` and each `qualify` phase also verify `[inputs]` before running
-commands. Declare immutable inputs, rather than outputs the build will replace.
+Variants select an executable, environment overrides, optional `replace` entries
+for complete prefix arguments or case argv elements, and `append` arguments. The
+executable remains the preserved launch copy. Variant `expect` fields supplement
+the case's common literal checks and cannot override a conflicting check. Cases
+provide argv, expected JSON fields, and, for mixed workloads, a short-query
+arrival schedule. Add known input hashes under `[inputs]`. `$name` references a
+key in the local file's `[paths]` table so paths stay explicit and independent
+of directory depth. Use `$$` for a literal dollar sign.
+
+`build`, `check`, and each `qualify` phase also verify `[inputs]` before running
+commands. Declare immutable inputs rather than outputs the build will replace.
 A changed or missing pinned file stops the phase before any command runs.
 
 The [memory engine screen](../benchmarks/experiments/memory-engines.toml) compares
 the preserved Acero memory image with committed and candidate Quixote images
-under plain/TBB executors. Set `paths.memory_control` to the qualified original,
-and retain its image identity and dependency records. Replay checks the actual
-command and environment as well as the output and image identity.
-The [control-only recipe](../benchmarks/experiments/memory-controls.toml) checks
-whether the current probe's Acero path differs from that preserved control.
-Keep both results; a slower relink is not a replacement baseline.
+under plain and TBB executors. Set `paths.memory_control` to the qualified
+original and retain its image identity and dependency records. Replay checks the
+actual command and environment as well as the output and image identity. The
+[control-only recipe](../benchmarks/experiments/memory-controls.toml) checks
+whether the current probe's Acero path differs from that preserved control. Keep
+both results. A slower relink is not a replacement baseline.
 
-Held-byte equality remains required when both variants report that accounting.
-A case can declare `expect_held_bytes = { control = 64, candidate = 48 }`
-when a measured layout change alters retained capacity. Both compared variants
-must declare their exact counters to permit unequal values. Run and replay
-check each counter independently; the summary still shows both values. This
-permits differences in batch metadata without treating payload size or logical
-result equality as proof of equal storage. Undeclared differences still fail.
-A control without a ledger can declare `memory_accounting = "unavailable"`.
-Its held counter must be absent or zero; a nonzero counter fails validation.
-The summary renders that side's held bytes as null and marks the memory
-comparison unavailable. Timing results do not establish memory savings or
-replace the original Acero/page acceptance series.
+### Held-byte and counter overrides
 
-A variant can supply `argv = [...]` when its executable has a different command
-protocol. It replaces the case's argument list; placement, fresh executable
-copies, replacements and appended arguments still apply. Keep shared work checks
-in the case's `expect` and protocol-specific checks in each variant's `expect`.
-For probes reporting separate user/system CPU deltas, set
+Held-byte equality remains required when both variants report that accounting. A
+case can declare `expect_held_bytes = { control = 64, candidate = 48 }` when a
+measured layout change alters retained capacity. Both compared variants must
+declare their exact counters to permit unequal values. Run and replay check each
+counter independently, and the summary still shows both values. This permits
+differences in batch metadata without treating payload size or logical result
+equality as proof of equal storage. Undeclared differences still fail.
+
+A control without a ledger can declare `memory_accounting = "unavailable"`. Its
+held counter must be absent or zero, and a nonzero counter fails validation. The
+summary renders that side's held bytes as null and marks the memory comparison
+unavailable. Timing results do not establish memory savings or replace the
+original Acero and page acceptance series.
+
+A variant can supply `argv = [...]` when its executable uses a different command
+protocol. It replaces the case's argument list, while placement, fresh
+executable copies, replacements, and appended arguments still apply. Keep shared
+work checks in the case's `expect` and protocol-specific checks in each
+variant's `expect`.
+
+For probes reporting separate user and system CPU deltas, set
 `cpu_fields = ["user_cpu_s", "system_cpu_s"]`. Every named counter must be a
-finite, nonnegative number, and the total must be positive. Reports use that
-sum while receipts keep the executable's original output. The default field is
-`cpu_s`; the runner never guesses a protocol from missing fields.
-For writer probes, `wall_field = "wall_s"` selects their elapsed-time counter in seconds;
-mixed writers can select `long_wall_s`. The default is `long_elapsed_s`.
-The selected value must be finite and positive. Raw receipts keep the original
-JSON; measurement and replay apply the same declared field selection.
+finite, nonnegative number, and the total must be positive. Reports use that sum
+while receipts keep the executable's original output. The default field is
+`cpu_s`, and the runner never guesses a protocol from missing fields. For writer
+probes, `wall_field = "wall_s"` selects their elapsed-time counter in seconds,
+and mixed writers can select `long_wall_s`. The default is `long_elapsed_s`. The
+selected value must be finite and positive. Raw receipts keep the original JSON,
+and measurement and replay apply the same declared field selection.
 
-Linux caller probes can declare `caller_waits = true` to validate their per-call
-CPU and run-queue observations. The result PID must match the launched process;
-thread IDs, monotonic counters and outer timestamps are checked on measurement
+Linux caller probes can declare `caller_waits = true` to validate per-call CPU
+and run-queue observations. The result PID must match the launched process, and
+thread IDs, monotonic counters, and outer timestamps are checked on measurement
 and replay. Reports retain joint components for the three slowest calls per
-block, plus separate marginal p99 values. The outer observation window includes
+block plus separate marginal p99 values. The outer observation window includes
 read overhead, shown as padding. Unassigned time remains signed and does not
 uniquely identify blocking. Qualify counters and observer cost using the
 [writer caller diagnostic](../benchmarks/experiments/writer_compose/README.md)
 before interpreting them. This observation does not replace pure timing gates.
 
-Replay binds the measurement contract, including argument lists, expected work
-and wall/CPU-counter selection, to its recorded plan. Changing the control/candidate
-roles is allowed; changing how a recorded result is interpreted is rejected.
+Replay binds the measurement contract, including argument lists, expected work,
+and wall and CPU counter selection, to its recorded plan. Changing control and
+candidate roles is allowed, while changing how a recorded result is interpreted
+is rejected.
+
+### Running, replaying, and reporting
 
 ```sh
 uv run --no-sync python scripts/experiment.py run \
@@ -439,78 +467,88 @@ partition.
 queries. Each `short_queries` entry also includes `cpu_tasks` and `io_tasks`.
 These counts describe dispatch transitions independently of elapsed durations.
 
+### Initialization, codec, and query-only scopes
+
 Trace-enabled builds mark shared initialization in the finite collector and
-generic pipeline, including the latter's initialization mutex. The historical
-context-projection snapshot also marks its real `call_once`. Its
-[trace recipe](../benchmarks/experiments/context_projection/trace.toml) builds the
-instrumented probe, measures observer cost and replays both executors. Set
+generic pipeline, including the generic pipeline's initialization mutex. The
+historical context-projection snapshot also marks its real `call_once`. Its
+[trace recipe](../benchmarks/experiments/context_projection/trace.toml) builds
+the instrumented probe, measures observer cost, and replays both executors. Set
 `trace_production` to the exact uninstrumented image of the same operator and
-`runs` to the measurement directory. Run the recipe's `build`, `run`, then `check`
-phases; compare `disabled` and `tracing` with `production` using `summarize`.
+`runs` to the measurement directory. Run the recipe's `build`, `run`, then
+`check` phases, and compare `disabled` and `tracing` with `production` using
+`summarize`.
 
 Replay reports `initialization` distributions and individual
-`initialization_scopes`, linked to query/task IDs and short callers. `owner`
-identifies the constructor; `overlap` identifies another context that entered
-before construction ended; `after_build` identifies a later entrant. Each scope
-reports elapsed, thread CPU and remaining non-CPU time. Overlap alone does not
-prove a context blocked for its entire scope, and non-CPU time includes
-preemption. `construction_us` covers the owner's budget/resource setup and
-allocation/construction through `initialization_constructed`.
-`post_construction_us` covers the remaining reservation update, source claim and
-publication through the built marker; it is not pure reservation or mutex time.
-Absent phase markers report null in individual scopes and contribute no invented
-zero to short-query totals. Whole-worker costs include completion and pumping.
-Phase attribution covers the hooks in the captured source revision; absent
-markers in an older image do not identify its execution stage.
+`initialization_scopes`, linked to query and task IDs and short callers. `owner`
+identifies the constructor, `overlap` identifies another context that entered
+before construction ended, and `after_build` identifies a later entrant. Each
+scope reports elapsed, thread CPU, and remaining non-CPU time. Overlap alone
+does not prove a context blocked for its entire scope, and non-CPU time includes
+preemption.
+
+`construction_us` covers the owner's budget and resource setup plus allocation
+and construction through `initialization_constructed`. `post_construction_us`
+covers the remaining reservation update, source claim, and publication through
+the built marker, so it is not pure reservation or mutex time. Absent phase
+markers report null in individual scopes and contribute no invented zero to
+short-query totals. Whole-worker costs include completion and pumping. Phase
+attribution covers the hooks in the captured source revision. Absent markers in
+an older image do not identify its execution stage.
+
 The analyzer rejects partial scopes, conflicting owners, changed thread
-ownership and CPU samples outside their parent worker scope. Warm invocations
+ownership, and CPU samples outside their parent worker scope. Warm invocations
 skip these initialization events and CPU clock reads. All hooks and their state
 compile out when tracing is disabled. The current
 [generic initialization recipe](../benchmarks/experiments/cancel_phases/generic-init-green.toml)
-checks real scalar queries under plain/TBB, query-only capture, overflow and clock
-accounting. Keep observer comparisons separate from performance acceptance.
+checks real scalar queries under plain and TBB executors, query-only capture,
+overflow, and clock accounting. Keep observer comparisons separate from
+performance acceptance.
 
 The [codec trace recipe](../benchmarks/experiments/zstd_execution/block-trace.toml)
 also checks two real decodes and an exception through the private Zstd reader.
 New captures declare `zstd_scopes` coverage in their metadata. Replay reports
-each scope with query/task/thread IDs and absolute monotonic boundaries. The
+each scope with query, task, and thread IDs and absolute monotonic boundaries. A
 scope covers one decoder advance, including workspace setup when needed,
-decompression and size/error validation. A suspended page has repeated scopes;
-zero-allowance probes can also produce a scope without codec progress. Its
-elapsed time is not a separate CPU sample. Repeated scopes must be balanced,
-nonoverlapping and inside their task's invocation. Cancellation reports the
-number of decodes active at request, the last codec end, and codec wall time
-after request within the final invocation. That last value concerns one task,
-so concurrent worker durations are not added to a query's critical path.
-Older or query-only captures report unobserved codec scopes, rather than zeros.
-The request begins before `Cancel()` takes the runtime mutex and marks terminal
-state; a later codec start alone does not prove it began after that state change.
+decompression, and size and error validation. A suspended page has repeated
+scopes, and zero-allowance probes can also produce a scope without codec
+progress. Its elapsed time is not a separate CPU sample. Repeated scopes must be
+balanced, nonoverlapping, and inside their task's invocation.
 
-Trace format v3 declares `detail` and retains `CLOCK_THREAD_CPUTIME_ID` durations for caller scopes and
-worker scopes through capture release and executor settlement. Replay reports
-`caller_cpu_us`, `caller_non_cpu_us`, `worker_cpu_us` and `worker_non_cpu_us`.
-The non-CPU remainder includes blocking, preemption and measurement overhead;
-it is not pure OS ready waiting. Worker sums may include overlapping work and
-cleanup after caller return. They cannot be added to the caller's latency.
+Cancellation reports the number of decodes active at request, the last codec
+end, and codec wall time after request within the final invocation. That last
+value concerns one task, so concurrent worker durations are not added to a
+query's critical path. Older or query-only captures report unobserved codec
+scopes rather than zeros. The request begins before `Cancel()` takes the runtime
+mutex and marks terminal state, so a later codec start alone does not prove it
+began after that state change.
+
+Trace format v3 declares `detail` and retains `CLOCK_THREAD_CPUTIME_ID`
+durations for caller scopes and worker scopes through capture release and
+executor settlement. Replay reports `caller_cpu_us`, `caller_non_cpu_us`,
+`worker_cpu_us`, and `worker_non_cpu_us`. The non-CPU remainder includes
+blocking, preemption, and measurement overhead rather than pure OS ready
+waiting. Worker sums may include overlapping work and cleanup after caller
+return, so they cannot be added to the caller's latency.
 
 Clock failures invalidate a capture. Replay requires matching native thread
-ownership and complete CPU samples, and rejects CPU durations outside the
-wall span beyond twice the reported clock resolution. Small rounding excesses
-are clamped only in the non-CPU remainder. Older v1 captures use their frozen
-analyzer; v2 captures also keep their matching frozen analyzer. The current
-analyzer requires v3. Normal builds still compile all
-instrumentation out. Compare the same instrumented controls and measure the
-observer's effect before using CPU durations to explain unprofiled results.
+ownership and complete CPU samples, and rejects CPU durations outside the wall
+span beyond twice the reported clock resolution. Small rounding excesses are
+clamped only in the non-CPU remainder. Older v1 and v2 captures keep their
+matching frozen analyzers, while the current analyzer requires v3. Normal builds
+still compile all instrumentation out. Compare the same instrumented controls
+and measure the observer's effect before using CPU durations to explain
+unprofiled results.
 
 Set `QUIXOTE_TASK_TRACE_DETAIL=queries` for query-only recording. It omits task
-events and worker/initialization CPU clock reads while retaining caller CPU,
-admission, publication, handoff and return. Unobserved task/initialization
-measurements are null or absent. `query_phases` retains individual intervals;
-`query_us` groups them by long/short caller. The
+events and worker or initialization CPU clock reads while retaining caller CPU,
+admission, publication, handoff, and return. Unobserved task and initialization
+measurements are null or absent. `query_phases` retains individual intervals,
+and `query_us` groups them by long and short caller. The
 [collection handoff workflow](../benchmarks/experiments/context_handoff/README.md)
-also marks runtime-mutex acquisition during table export. Its end mark occurs
+also marks runtime-mutex acquisition during table export, with its end mark
 inside the guard before unlock. Partial export scopes invalidate a capture.
-Measure absent, disabled and recording modes for the same operator before using
+Measure absent, disabled, and recording modes for the same operator before using
 these intervals to explain an unrecorded result.
 
 Use [task-trace.toml](../benchmarks/experiments/task-trace.toml) to measure the
@@ -698,17 +736,20 @@ uv run --no-sync python scripts/experiment.py prune \
 
 Freezing writes a Zstandard tar and an adjacent manifest, then independently
 reads and hashes every archived member. Verification checks both archive and
-member hashes. Pruning verifies the archive and every selected live file first;
-changed or unarchived files block the entire selection. It removes only the
-explicitly selected files. Recovery uses an ordinary Zstandard/tar reader.
-Directory selections containing `CMakeCache.txt`, `build.ninja` or `pyvenv.cfg`
-are rejected before archive creation. Capture needed flag files explicitly;
-keep generated build trees and Python environments out of evidence bundles.
-Selections containing the active workspace lock are rejected before any file
-is removed, including when the lock is included through a directory.
-Move verified evidence to the research results store before reusing the workspace.
+member hashes. Pruning verifies the archive and every selected live file first,
+blocking the entire selection on any changed or unarchived file, and removes
+only the explicitly selected files. Recovery uses an ordinary Zstandard and tar
+reader.
 
-`freeze --level N` selects a Zstandard compression level; the default is 3.
-Choose a different level using a representative sample and keep its size/time
-measurements. For large event streams, freeze and prune each completed capture
-before producing the next, and restore one capture at a time for analysis.
+Directory selections containing `CMakeCache.txt`, `build.ninja`, or `pyvenv.cfg`
+are rejected before archive creation. Capture needed flag files explicitly and
+keep generated build trees and Python environments out of evidence bundles.
+Selections containing the active workspace lock are rejected before any file is
+removed, including when the lock enters through a directory. Move verified
+evidence to the research results store before reusing the workspace.
+
+`freeze --level N` selects a Zstandard compression level, defaulting to 3.
+Choose a different level using a representative sample and keep its size and
+time measurements. For large event streams, freeze and prune each completed
+capture before producing the next, and restore one capture at a time for
+analysis.

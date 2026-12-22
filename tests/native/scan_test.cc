@@ -11,6 +11,8 @@
 #include "runtime_factory.h"
 #include "scan.h"
 #include "test_platform.h"
+#include "topk_cutoff.h"
+#include <thread>
 
 using namespace quixote;
 using namespace quixote::detail;
@@ -150,6 +152,39 @@ void GroupedBackpressureQuiesces() {
   if (!ready || settled_calls >= 20)
     throw std::runtime_error("grouped scan did not settle with queued output; invocations=" + std::to_string(settled_calls));
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+// A reader may hold an old top-K bound, but never one row's key with another
+// row's position: that pair could drop a tie that belongs in the result.
+void CutoffSnapshotsStayPaired() {
+  TopKCutoff cutoff(0, Type::Int64, {0, false, false}, true);
+  constexpr int64_t rows = 20000;
+  std::latch start{4};
+  std::atomic<bool> done{false};
+  auto write = [&](int64_t parity) {
+    start.arrive_and_wait();
+    for (int64_t key = rows + parity; key > 0; key -= 2) cutoff.Tighten(key, 7 * static_cast<uint64_t>(key));
+  };
+  auto read = [&] {
+    TopKCutoff::View view;
+    start.arrive_and_wait();
+    for (auto last = view.bound; !done; last = view.bound) {
+      cutoff.Refresh(view);
+      CHECK(view.bound <= last);
+      if (view.active()) CHECK(cutoff.Rank(view.bound.ordinal / 7) == view.bound.rank);
+    }
+  };
+  {
+    std::jthread a(read), b(read);
+    { std::jthread c(write, 0), d(write, 1); }
+    done = true;
+  }
+  TopKCutoff::View view;
+  cutoff.Tighten(-3, 90);
+  cutoff.Tighten(-3, 95);
+  cutoff.Tighten(5, 10);
+  cutoff.Refresh(view);
+  CHECK((view.bound == TopKCutoff::Bound{cutoff.Rank(-3), 90}));
 }
 
 void SmallPages() {
@@ -604,6 +639,7 @@ void LateTopKLifecycleTests() {
 int main() {
   LateTopKLifecycleTests();
   GroupedBackpressureQuiesces();
+  CutoffSnapshotsStayPaired();
   SmallPages();
   auto runtime = MakeTestRuntime({1, 2, 4 << 20});
   Session session(runtime, 1 << 20);

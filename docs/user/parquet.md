@@ -1,3 +1,10 @@
+---
+type: Guide
+title: "Parquet"
+description: "Read and write Parquet data using the Python and C++ interfaces."
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-09T18:33:46Z" }
+---
+
 # Parquet
 
 The standard Python build includes the standalone Parquet reader and writer.
@@ -67,12 +74,13 @@ query memory limit. Reduce the row group size when writing very large values.
 | DELTA_BINARY_PACKED | INT32 and INT64 storage, including dates and integer-backed decimals | Can choose delta for integer storage |
 | DELTA_BYTE_ARRAY and DELTA_LENGTH_BYTE_ARRAY | Both offset widths for strings and bytes | Can choose either |
 | Data pages | V1 and V2 | V2 |
-| Compression | Uncompressed, Zstd, Snappy, LZ4_RAW, Gzip | Same |
+| Compression | Uncompressed, Zstd, Snappy, LZ4_RAW, Gzip, Brotli | The same codecs except Brotli |
 
 Parquet stores dates in whole days. Writing a non-midnight Date64 raises an
 error. To discard the time explicitly, cast the column to Date32 before writing.
 
-The `"lz4"` option uses raw LZ4 blocks. The reader rejects legacy Hadoop-framed LZ4.
+The `"lz4"` option uses raw LZ4 blocks. The reader rejects LZO and the older
+Hadoop-framed LZ4, and its error names the codec.
 
 The writer requires at least one output field. Encryption and external column
 files are unsupported.

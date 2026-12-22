@@ -1,3 +1,10 @@
+---
+type: Guide
+title: "Development"
+description: "Set up development builds, dependencies and benchmarks."
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-16T14:29:54Z" }
+---
+
 # Development
 
 Research builds and benchmarks use the [experiment runner](experiments.md),

@@ -425,6 +425,13 @@ def test_clickbench_43_queries_match_duckdb_on_synthetic_parquet(tmp_path: Path)
     assert manifest["partitions"] == 2
     assert len(manifest["queries"]) == 43
 
+    # Spill paths may not contain links, but the default temporary directory
+    # can: on macOS /var is a link to /private/var.
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    linked_scratch = tmp_path / "linked-scratch"
+    linked_scratch.symlink_to(scratch, target_is_directory=True)
+
     out_json = tmp_path / "quixote-sql.json"
     subprocess.run(
         [
@@ -439,6 +446,7 @@ def test_clickbench_43_queries_match_duckdb_on_synthetic_parquet(tmp_path: Path)
             "--out", str(out_json),
         ],
         cwd=REPO_ROOT,
+        env={**os.environ, "TMPDIR": str(linked_scratch)},
         check=True,
     )
     report = json.loads(out_json.read_text())

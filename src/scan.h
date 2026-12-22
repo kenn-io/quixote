@@ -139,6 +139,8 @@ class ScanPlan {
                                          uint64_t cap) const { return cap; }
   // Whether this scan can fetch an arbitrary sorted set of rows by global source position.
   virtual bool CanFetchPositions() const { return false; }
+  // Whether the scan can test rows against a top-K whose first sort key is this column.
+  virtual bool CanUseCutoff(size_t /*column*/) const { return false; }
   // A scan that can supply lengths directly may replace exclusive uses of
   // ByteLength(column) with an Int64 output slot after input pruning.
   virtual void ProjectByteLengths(BoundPlan&, ScanProjection&) const {}

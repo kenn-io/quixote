@@ -1,3 +1,10 @@
+---
+type: Guide
+title: "C++"
+description: "Use the C++20 SDK to query Arrow data."
+generated: { by: human:wesm, at: "2026-12-06T02:59:40Z" }
+---
+
 # C++
 
 Use the installed SDK to query an Arrow array from a C++20 application.
@@ -28,7 +35,9 @@ the query uses them.
 ## Build a query
 
 - **Inputs and core steps.** Start with `Session::FromTable`,
-  `Session::FromSource` or `ScanParquet`. Use `Filter` to keep rows, `Select`
+  `Session::FromSource` or `ScanParquet`. To read data that your application
+  supplies, see [Read your own data source](#read-your-own-data-source). Use
+  `Filter` to keep rows, `Select`
   to compute columns, `GroupBy(keys, aggregates)` to reduce rows by key, and
   `query.Limit(rows, offset)` to page through a sorted query. For SQL and ADBC
   from C++, see [SQL](sql.md#c) (`<quixote/sql.h>`) and
@@ -67,6 +76,74 @@ the query uses them.
   ascending `key` then descending `total`). Call `Collect()` for a table or
   `Stream()` for a move-only cursor; both accept `ExecutionOptions` with
   `memory_limit` and `max_contexts`.
+
+## Read your own data source
+
+`Session::FromSource(schema, open)` makes a table from data that your
+application supplies. Quixote calls `open` when a query runs and tells it which
+columns the query needs. You return a `BatchSource` that delivers those columns
+in batches. Register the query under a name to use it in SQL as often as you like.
+
+```cpp
+--8<-- "examples/cpp/table_source.cc"
+```
+
+The program prints `events=5` and `latest=99`. The first query asks for column
+`n` only and the second for `id` only. A query that just counts rows asks for no
+columns: return batches with the right number of rows and no columns. If you
+already have an Arrow C Stream of the requested columns, return
+`ImportStream(&stream)` instead of writing a class.
+
+- **When it runs.** Planning, `Explain()` and `LIMIT 0` do not call `open`. Each
+  execution calls it at most once, even if the query names the table twice, so
+  both uses see the same rows. This holds for each table: if you call
+  `FromSource` twice for the same data, you get two tables, and a query that reads
+  both opens both. Two queries that run together each call `open`, possibly at the
+  same time.
+- **Filters.** Return every row. Quixote applies the filters itself.
+- **Waiting.** `open` and `Next()` run on an I/O thread, so a slow source does
+  not stop computation. It does keep that thread from reading Parquet files.
+  Raise `RuntimeOptions::io_threads` if sources wait often.
+- **Cancelling.** When a query is cancelled or a `LIMIT` has enough rows, Quixote
+  calls `RequestCancel()` at most once, usually while `Next()` still waits on
+  another thread. Make `Next()` return soon, with `std::nullopt` or an
+  `EngineError` of `ErrorCode::Cancelled`. Quixote cannot interrupt it.
+  `Session::Cancel()` can return while `Next()` still runs, but the query does not
+  end before `Next()` returns. `open` cannot be cancelled, so connect in the first
+  `Next()` instead.
+- **Lifetime.** `open` lives as long as any query made from it. Let it own what
+  it uses. The source is destroyed after its last batch, on an error, or when the
+  query ends, on any thread. A batch can outlive the source, the session and the
+  runtime. Its release callback runs when the last reader is done.
+- **Memory.** Quixote borrows your buffers. They do not count toward
+  `memory_limit` and appear in `MemoryStats::imported_logical_bytes`. A sort or a
+  join can hold many batches at once, so keep the total size in mind. When a query
+  reads the table twice, the copies that Quixote keeps for the second read do
+  count, and the query fails if they exceed the limit.
+
+Quixote checks what it can and fails the query when a check does not hold:
+
+- `open` returned a source that no other query has used.
+- The source and every batch have exactly the requested columns: same order,
+  names, types, nullability and metadata as registered.
+- `ImportArray` checks array lengths, offsets, and nulls in required columns.
+
+You must guarantee the rest. Breaking one of these can crash the process or give
+wrong results:
+
+- Every Arrow buffer is as long as its array's length, offset and type require.
+  Arrow's C structs carry no buffer sizes, so nobody can check this. String views
+  are the exception: they come with sizes, and those must be true.
+- Buffers do not change until Quixote releases them.
+- Text is valid UTF-8, and values fit their type.
+- `open` can be called from several threads at once.
+- `schema()` always returns the same value.
+- Destructors and release callbacks can run on any thread and do not throw.
+
+Do not start or read a query on the same runtime inside `open` or `Next()`.
+`Collect()` and `ResultStream::Next()` fail with an error there. Do not wait in
+destructors or release callbacks, and do not let `RequestCancel()` take a lock
+that a waiting `Next()` holds, or the query hangs.
 
 ## Profile and memory stats
 
@@ -109,6 +186,10 @@ to rank sales within each region, highest first. Use an empty vector for
 either set of keys. Each expression needs a unique output alias. Add
 `Col("sales").Lag(1, Lit(int64_t{0})).Alias("previous")` to the same call
 to read the preceding Int64 sale, with zero for the first sale in each region.
+Pass a frame last to choose the rows that aggregates read:
+`{WindowFrame::Unit::Rows, -2, 0}` takes the current row and the two before it,
+and `{WindowFrame::Unit::Range, {-1, "month"}, 0}` the month up to a date key.
+See [window functions](semantics.md#window-functions) for the rules.
 
 ## Disk spilling
 

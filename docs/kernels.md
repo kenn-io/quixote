@@ -1,3 +1,10 @@
+---
+type: Reference
+title: "Expression kernels"
+description: "Describe batch expression evaluation and supported kernel operations."
+generated: { by: human:wesm, at: "2026-11-11T15:12:29Z" }
+---
+
 # Expression kernels
 
 The private evaluator handles bound int64, Boolean, Date32 and decimal expressions in
