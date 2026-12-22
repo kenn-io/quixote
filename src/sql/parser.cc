@@ -822,7 +822,7 @@ class Parser {
     };
     std::unordered_set<std::string> listed;
     auto check_new = [&](Position pos, const std::string& qualifier, const std::string& name) {
-      if (!listed.insert(detail::FoldAscii(qualifier) + "." + detail::FoldAscii(name)).second)
+      if (!listed.insert(detail::FoldAscii(qualifier) + '\0' + detail::FoldAscii(name)).second)
         Fail(pos, "column '" + name + "' is listed twice after *");
     };
     if (MatchKw("exclude")) {
@@ -1296,13 +1296,30 @@ class Parser {
   }
 
   bool AtQueryStart(size_t k = 0) const {
-    return AtKw("select", k) || AtKw("with", k) || AtKw("values", k) || AtKw("from", k) || AtTableStatement(k);
+    return AtKw("select", k) || AtKw("with", k) || AtKw("values", k) || AtFromFirst(k) || AtTableStatement(k);
+  }
+
+  // Whether token k is a word that goes on with an expression or a clause, so that the
+  // word before it is a column or table called "from" or "table".
+  bool AtContinuation(size_t k) const {
+    const auto& t = Peek(k);
+    return t.kind == TokKind::Ident &&
+           (IsAliasStopKeyword(t.folded) || AtKw("is", k) || AtKw("isnull", k) || AtKw("notnull", k) ||
+            AtKw("not", k) || AtKw("in", k) || AtKw("like", k) || AtKw("ilike", k) || AtKw("between", k) ||
+            AtKw("similar", k));
+  }
+
+  // FROM and a table, a file, or a parenthesis.
+  bool AtFromFirst(size_t k) const {
+    if (!AtKw("from", k) || AtContinuation(k + 1)) return false;
+    const auto kind = Peek(k + 1).kind;
+    return kind == TokKind::Ident || kind == TokKind::QuotedIdent || kind == TokKind::String || AtSym("(", k + 1);
   }
 
   // TABLE name, where an expression or a table reference could also start with a column
   // or table called "table": only the end of the query or a trailing clause may follow.
   bool AtTableStatement(size_t k) const {
-    if (!AtKw("table", k) || AtKw("isnull", k + 1) || AtKw("notnull", k + 1)) return false;
+    if (!AtKw("table", k) || AtContinuation(k + 1)) return false;
     auto is_name = [&](size_t i) { return Peek(i).kind == TokKind::Ident || Peek(i).kind == TokKind::QuotedIdent; };
     if (!is_name(++k)) return false;
     while (AtSym(".", k + 1) && is_name(k + 2)) k += 2;

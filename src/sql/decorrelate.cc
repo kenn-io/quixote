@@ -567,14 +567,16 @@ void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const Sel
   };
   std::unordered_set<std::string> aliases;
   bool star = false;
-  for (const auto& it : sel.items) {
+  auto items = check_items ? ExpandSelectStars(sel.items, inner_cols) : sel.items;
+  if (items.empty()) Fail(sel.pos, "SELECT list cannot be empty");
+  for (auto& it : items) {
+    // A star names its columns physically, which binding takes as already checked for a group.
+    if (aggregate && it.expr.kind == ExprKind::Column &&
+        std::ranges::find(inner_cols, it.expr.physical, &ColumnRef::physical) != inner_cols.end())
+      it.expr.physical.clear();
     if (!it.alias.empty()) aliases.insert(detail::FoldAscii(it.alias));
     star = star || it.expr.kind == ExprKind::Star;
     if (check_items) check_no_unresolved_window(check_no_unresolved_window, it.expr);
-    if (check_items && it.expr.kind == ExprKind::Star) {
-      (void)ExpandSelectStars({it}, inner_cols);
-      for (const auto& replacement : it.expr.args) if (!ContainsSubquery(replacement)) bind_checked(replacement);
-    }
     if (!check_items || it.expr.kind == ExprKind::Star || ContainsSubquery(it.expr)) continue;
     bind_checked(it.expr);
   }
@@ -592,7 +594,7 @@ void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const Sel
   for (const auto& o : sub.order_by) {
     if (o.expr.kind == ExprKind::Number && !o.expr.flag) {
       const int64_t position = ParseSqlInt64(o.expr.text, o.expr.pos);
-      if (!star && (position < 1 || static_cast<size_t>(position) > sel.items.size())) {
+      if (!star && (position < 1 || static_cast<size_t>(position) > items.size())) {
         Fail(o.expr.pos, "ORDER BY position " + std::to_string(position) + " is out of range");
       }
       continue;

@@ -58,7 +58,15 @@ def check(session, duck, sql, names, want):
     ("SELECT * EXCLUDE (u.k) FROM t JOIN u ON t.k = u.k WHERE w = 100", ["k", "v", "w", "n"], [(1, 10, 100, "x")]),
     ("SELECT * EXCLUDE (k) FROM t JOIN u ON t.k = u.k WHERE w = 100", ["v", "w", "n"], [(10, 100, "x")]),
     ("SELECT * EXCLUDE (k) FROM t JOIN u USING (k) WHERE w = 100", ["v", "w", "n"], [(10, 100, "x")]),
-    ("SELECT * EXCLUDE (u.k) FROM t JOIN u USING (k) WHERE w = 100", ["k", "v", "w", "n"], [(1, 10, 100, "x")]),
+    # USING shows one merged k. It goes only when both of the columns behind it do.
+    ("SELECT * EXCLUDE (u.k) FROM t LEFT JOIN u USING (k) WHERE t.k = 3", ["k", "v", "w", "n"], [(3, None, None, None)]),
+    ("SELECT * EXCLUDE (t.k, u.k) FROM t JOIN u USING (k) WHERE w = 100", ["v", "w", "n"], [(10, 100, "x")]),
+    # A star may select nothing when something else is selected.
+    ("SELECT * EXCLUDE (k), 7 AS x FROM one", ["x"], [(7,)]),
+    ("SELECT one.* EXCLUDE (k), 7 AS x FROM one", ["x"], [(7,)]),
+    ('SELECT * EXCLUDE ("a.b".c, a."b.c") FROM (SELECT 1 AS c, 2 AS d) "a.b", (SELECT 3 AS "b.c", 4 AS e) a',
+     ["d", "e"], [(2, 4)]),
+    ("SELECT * REPLACE (sum(w) AS w) FROM (SELECT w FROM u) z", ["w"], [(800,)]),
     ("SELECT DISTINCT * EXCLUDE (w, n) FROM u ORDER BY k", ["k"], [(1,), (2,), (5,)]),
     ("SELECT * EXCLUDE (n), count(*) AS c FROM u GROUP BY ALL ORDER BY k", ["k", "w", "c"],
      [(1, 100, 1), (2, 200, 1), (5, 500, 1)]),
@@ -86,7 +94,14 @@ def test_sql_star_modifiers(session, duck, sql, names, want):
     ("SELECT * EXCLUDE (k, K) FROM u", "(?i)'k' is listed twice"),
     ("SELECT * REPLACE (1 AS k, 2 AS k) FROM u", "'k' is listed twice"),
     ("SELECT * EXCLUDE (k) REPLACE (1 AS k) FROM u", "'k' is listed twice"),
-    ("SELECT * EXCLUDE (k, v) FROM t", "no visible columns"),
+    ("SELECT * EXCLUDE (k, v) FROM t", "SELECT list cannot be empty"),
+    ("SELECT t.* EXCLUDE (k, v) FROM t", "SELECT list cannot be empty"),
+    ("SELECT z.* EXCLUDE (k) FROM t", "unknown table qualifier in z"),
+    # A column the planner added is not one the user can name.
+    ("SELECT * EXCLUDE (__one)", "'__one' in EXCLUDE|no visible columns"),
+    ("SELECT * REPLACE (sum(v) AS v) FROM t", "'t.k' must appear in the GROUP BY"),
+    ("SELECT *, count(*) FROM t", "'t.k' must appear in the GROUP BY"),
+    ("FROM t GROUP BY k", "'t.v' must appear in the GROUP BY"),
     ("SELECT * EXCLUDE () FROM t", "expected identifier"),
     ("SELECT * REPLACE (k + 1) FROM t", "expected keyword as"),
     # DuckDB replaces the first k and drops the other one without a word.
@@ -102,6 +117,10 @@ def test_sql_star_modifier_errors(session, sql, message):
     ("* REPLACE (1 AS nope)", "'nope' in REPLACE"),
     ("* REPLACE (nope + 1 AS w)", "unknown column: nope"),
     ("z.*", "unknown table qualifier"),
+    ("* EXCLUDE (k, w, n)", "SELECT list cannot be empty"),
+    # One group for each outer row makes EXISTS true for all of them, matched or not.
+    ("* REPLACE (sum(w) AS w)", "'u.k' must appear in the GROUP BY"),
+    ("*, count(*)", "'u.k' must appear in the GROUP BY"),
 ])
 def test_sql_star_in_a_correlated_exists_is_checked(session, star, message):
     # EXISTS never evaluates its SELECT list, but a mistake in it must not go unnoticed.
@@ -149,7 +168,9 @@ def test_sql_from_first_in_other_statements(session):
     assert rows(pa.table(session.sql("FROM copy ORDER BY k, v").collect())) == [(1, 10), (1, 10), (2, 20), (3, None)]
     described = pa.table(session.sql("DESCRIBE FROM t SELECT v").collect()).to_pydict()
     assert described["column_name"] == ["v"]
-    assert session.sql("EXPLAIN FROM t WHERE k > 1").collect().num_rows == 1
+    explained = [pa.table(session.sql(f"EXPLAIN {q}").collect()).to_pydict()
+                 for q in ("FROM t WHERE k > 1", "SELECT * FROM t WHERE k > 1")]
+    assert explained[0] == explained[1]
 
 
 @pytest.mark.parametrize("sql, message", [
@@ -191,6 +212,8 @@ def test_sql_union_by_name_types_a_missing_column(session):
 @pytest.mark.parametrize("sql, error, message", [
     ("SELECT 1 AS a, 2 AS a UNION ALL BY NAME SELECT 3 AS a", ValueError, "'a' .* more than once"),
     ("SELECT 1 AS a UNION BY NAME SELECT 3 AS a, 4 AS A", ValueError, "(?i)'a' .* more than once"),
+    ("(SELECT 1 AS a, 2 AS a LIMIT 1) UNION ALL BY NAME SELECT 3 AS a", ValueError, "'a' .* more than once"),
+    ("SELECT 1 AS a UNION BY NAME (WITH x AS (SELECT 1) SELECT 2 AS b, 3 AS b)", ValueError, "'b' .* more than once"),
     ("SELECT 1 AS a EXCEPT BY NAME SELECT 1 AS a", ValueError, "BY NAME"),
     ("SELECT 1 AS a INTERSECT BY NAME SELECT 1 AS a", ValueError, "BY NAME"),
     ("SELECT 1 AS a UNION ALL SELECT 1 AS a, 2 AS b", ValueError, "same number of columns"),
@@ -213,7 +236,36 @@ def test_sql_short_form_words_remain_names(session, word):
         f"SELECT {word}.{word} FROM words AS {word} WHERE ({word} BETWEEN 2 AND 3)",
     ):
         assert pa.table(session.sql(sql).collect()).to_pydict() == {word: [2]}, sql
+    session.register(word, pa.table({"c": pa.array([5], pa.int64())}))
+    for sql in (f"SELECT {word}.c FROM {word}", f"SELECT x.c FROM {word} x", f"FROM {word}"):
+        assert pa.table(session.sql(sql).collect()).to_pydict() == {"c": [5]}, sql
     assert rows(pa.table(session.sql("SELECT replace('abc', 'b', 'x')").collect())) == [("axc",)]
+
+
+@pytest.mark.parametrize("word", ["from", "table"])
+def test_sql_from_and_table_stay_column_names_in_parentheses(session, word):
+    # Other engines reserve both. Mail and graph tables have a "from" column, and 0.5.1 took it.
+    session.register("edges", pa.table({word: pa.array([1, 2], pa.int64()), "b": pa.array([True, False])}))
+    for expr, want in {
+        f"({word})": [1, 2], f"({word} + 1)": [2, 3], f"({word}::VARCHAR)": ["1", "2"],
+        f"({word} IS NOT NULL)": [True, True], f"({word} ISNULL)": [False, False],
+        f"({word} IN (1, 5))": [True, False], f"({word} NOT IN (1, 5))": [False, True],
+        f"({word} = 1 AND b)": [True, False], f"({word}, b) = (1, TRUE)": [True, False],
+        f"2 IN ({word}, 7)": [False, True], f"(edges.{word} BETWEEN 1 AND 1)": [True, False],
+    }.items():
+        got = pa.table(session.sql(f"SELECT {expr} AS x FROM edges ORDER BY edges.{word}").collect())
+        assert got.to_pydict() == {"x": want}, expr
+    session.execute(f"CREATE TABLE sink ({word} BIGINT, b BOOLEAN); INSERT INTO sink ({word}, b) VALUES (4, TRUE)")
+    assert rows(pa.table(session.sql("FROM sink").collect())) == [(4, True)]
+
+
+def test_sql_copy_takes_a_from_first_query(session, tmp_path):
+    path = tmp_path / "out.parquet"
+    try:
+        session.execute(f"COPY (FROM t SELECT k WHERE v = 20) TO '{path.as_posix()}'")
+    except NotImplementedError:
+        pytest.skip("requires Parquet")
+    assert rows(pa.table(session.sql(f"FROM '{path.as_posix()}'").collect())) == [(2,)]
 
 
 def test_sql_star_modifier_takes_a_parameter():
@@ -226,3 +278,7 @@ def test_sql_star_modifier_takes_a_parameter():
         assert cur.fetchall() == [(2, 25)]
         cur.execute("FROM t SELECT k + ? AS n WHERE k = ?", (5, 2))
         assert cur.fetchall() == [(7,)]
+        exists = "SELECT k FROM t WHERE EXISTS (SELECT * REPLACE (? + 1 AS v) FROM t s WHERE s.k = t.k)"
+        assert cur.adbc_prepare(exists).field(0).type == pa.int64()
+        cur.execute("SELECT 1 AS a UNION ALL BY NAME SELECT ? AS b ORDER BY a", (9,))
+        assert cur.fetchall() == [(1, None), (None, 9)]

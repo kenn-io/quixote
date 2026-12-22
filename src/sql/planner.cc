@@ -1074,6 +1074,8 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
       for (size_t i = 0; i < cols.size() && i < sub.columns.size(); ++i) {
         cols[i].untyped_null = sub.columns[i].untyped_null;
         cols[i].untyped_params = sub.columns[i].untyped_params;
+        // Parentheses around a query do not make its renamed columns the user's names.
+        cols[i].renamed = ref.alias == "__paren" && sub.columns[i].renamed;
       }
       return {std::move(q), std::move(cols)};
     }
@@ -1160,25 +1162,38 @@ std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& i
   for (const auto& it : items) {
     if (it.expr.kind == ExprKind::Star) {
       const std::string fq = detail::FoldAscii(it.expr.qualifier);
-      size_t added = 0;
+      size_t matched = 0;
       std::vector<bool> excluded(it.exclude.size()), replaced(it.replace.size());
       auto exclude = [&](const ColumnRef& c) {
         bool hit = false;
         for (size_t i = 0; i < it.exclude.size(); ++i) {
           const auto& e = it.exclude[i];
-          if (detail::FoldAscii(e.text) != c.folded_name ||
-              (!e.qualifier.empty() && detail::FoldAscii(e.qualifier) != c.folded_qualifier))
+          if (detail::FoldAscii(e.text) != c.folded_name) continue;
+          // A bare name reaches only what the star shows, a qualified one also the
+          // columns that USING merged.
+          if (e.qualifier.empty() ? c.hidden && fq.empty() : detail::FoldAscii(e.qualifier) != c.folded_qualifier)
             continue;
           excluded[i] = hit = true;
         }
         return hit;
       };
+      // A column that USING merged goes when every column behind it does.
+      auto merged_from_excluded = [&](const ColumnRef& c) {
+        bool any = false;
+        for (const auto& source : cols) {
+          if (!source.hidden || source.folded_qualifier.empty() || source.folded_name != c.folded_name) continue;
+          if (!exclude(source)) return false;
+          any = true;
+        }
+        return any && c.folded_qualifier.empty();
+      };
       for (const auto& c : cols) {
-        if ((fq.empty() || c.folded_qualifier == fq) && exclude(c)) continue;
+        if (!fq.empty() && c.folded_qualifier != fq) continue;
+        if (!c.hidden || !fq.empty()) ++matched;
+        if (exclude(c) || (!it.exclude.empty() && !c.hidden && merged_from_excluded(c))) continue;
         // alias.* keeps that input's own columns, including USING keys that the
         // unqualified star shows once as merged columns.
         if (c.hidden && fq.empty()) continue;
-        if (!fq.empty() && c.folded_qualifier != fq) continue;
         SelectItemAst expanded;
         expanded.expr.kind = ExprKind::Column;
         expanded.expr.pos = it.expr.pos;
@@ -1195,17 +1210,16 @@ std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& i
           expanded.alias = it.replace[i];
         }
         out.push_back(std::move(expanded));
-        ++added;
+      }
+      if (matched == 0) {
+        Fail(it.expr.pos, it.expr.qualifier.empty() ? "SELECT * with no visible columns"
+                                                    : "unknown table qualifier in " + it.expr.qualifier + ".*");
       }
       for (size_t i = 0; i < excluded.size(); ++i) {
         if (!excluded[i]) Fail(it.exclude[i].pos, "no column '" + it.exclude[i].text + "' in EXCLUDE to remove");
       }
       for (size_t i = 0; i < replaced.size(); ++i) {
         if (!replaced[i]) Fail(it.expr.args[i].pos, "no column '" + it.replace[i] + "' in REPLACE to replace");
-      }
-      if (added == 0) {
-        Fail(it.expr.pos, it.expr.qualifier.empty() ? "SELECT * with no visible columns"
-                                                    : "unknown table qualifier in " + it.expr.qualifier + ".*");
       }
     } else {
       out.push_back(it);
@@ -2585,7 +2599,10 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) {
         return;
       }
-      if (ast.kind == ExprKind::Column && ast.physical.empty()) {
+      // A star names its columns physically. One that is still an input column has no group.
+      const bool star_column = ast.kind == ExprKind::Column && !ast.physical.empty() &&
+                               std::ranges::find(pre_cols, ast.physical, &ColumnRef::physical) != pre_cols.end();
+      if (star_column || (ast.kind == ExprKind::Column && ast.physical.empty())) {
         if (ast.qualifier.empty() && !ast.flag) {
           const auto folded = detail::FoldAscii(ast.text);
           if ((folded == "current_date" || folded == "current_timestamp") &&
@@ -2716,6 +2733,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   // 6. Bind SELECT expressions (collecting any window functions first).
   std::vector<BoundVal> bound_items;
   bound_items.reserve(items.size());
+  std::vector<bool> repeats;  // selects a column that its own query renamed
   std::vector<bool> untyped_items;
   std::vector<std::vector<size_t>> untyped_param_lists;
   for (const auto& it : items) {
@@ -2735,6 +2753,9 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
         }
       }
     }
+    repeats.push_back(it.expr.kind == ExprKind::Column && std::ranges::any_of(rel.columns, [&](const ColumnRef& c) {
+      return c.renamed && c.physical == it.expr.physical;
+    }));
     untyped_items.push_back(untyped);
     untyped_param_lists.push_back(std::move(item_untyped_params));
     if (bv.is_untyped_null) bv = DefaultUntypedNull(st, std::move(bv), Type::Int32);
@@ -2806,7 +2827,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     proj_names.insert(phys);
     proj_exprs.push_back(std::move(bound_items[i].expr).Alias(phys));
     out_cols.push_back({"", "", phys, detail::FoldAscii(phys), phys, bound_items[i].type, true, false,
-                        untyped_items[i], std::move(untyped_param_lists[i]), out_names[i] != raw_names[i]});
+                        untyped_items[i], std::move(untyped_param_lists[i]), out_names[i] != raw_names[i] || repeats[i]});
   }
 
   std::vector<SortKey> sort_keys;
