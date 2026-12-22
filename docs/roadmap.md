@@ -1,26 +1,27 @@
 ---
 type: Reference
 title: "Installable alpha implementation plan"
-description: "Track the implementation plan and milestones for an installable alpha."
-generated: { by: codex/gpt-6, at: "2026-11-30T18:02:13Z" }
+description: "Milestones, delivery contract, and qualification gates for the installable numeric alpha."
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:46:10Z" }
 ---
 
 # Installable alpha implementation plan
 
 Updated 2026-11-13. Status: PR #2's reviewed 0.1.0a1 source passes hosted
-eight-wheel, both SDK, source-bound guide and automatic candidate assembly checks.
-The candidate is retained and verified. Release approval remains open; functional
-work proceeds toward Q1.
-Implements the [active goal](development-goal.md).
-Work inline, milestone by milestone, under the repository's existing restrictions.
+eight-wheel, both SDK, source-bound guide, and automatic candidate assembly
+checks. The candidate is retained and verified. Release approval remains open,
+while functional work proceeds toward Q1. Implements the
+[active goal](development-goal.md). Work inline, milestone by milestone, under
+the repository's existing restrictions.
 
-**Goal:** deliver a useful, documented Python package and embeddable C++ SDK from
-one reproducible source distribution, with portable alpha wheel candidates.
+**Goal:** Deliver a usable, documented Python package and embeddable C++ SDK
+from one reproducible source distribution, with portable alpha wheel candidates.
 
-**Architecture:** keep the vector engine, shared CPU/I/O runtime and Arrow C
-interchange. Preserve the typed query surface and explicit pipeline stages that
-allow composition after aggregation. Reuse CMake/scikit-build-core/nanobind
-installation and the existing qualification tools. Keep codecs private/static.
+**Architecture:** Keep the vector engine, shared CPU and I/O runtime, and Arrow
+C interchange. Preserve the typed query surface and explicit pipeline stages
+that allow composition after aggregation. Reuse CMake, scikit-build-core, and
+nanobind installation along with the existing qualification tools. Keep codecs
+private and static.
 
 ## Delivery contract and current position
 
@@ -38,15 +39,17 @@ The next milestone is a reviewable numeric alpha, with these three entry points:
   Python, C++, Parquet, and semantics/limits. Both quickstarts execute against
   installed artifacts; research notes are not required to use the system.
 
-C72 supplies the corrected local source and eight wheels; C71 supplies the
-unchanged standalone SDKs and guide in their explicit qualification scope.
-C73 assembles these as the self-contained `build/release/alpha` kit, and C74
-records the inline review. This plan finishes repeatable delivery; it does
-not require adding all TPC-H operators before users can try Quixote. A package
-candidate, a successful hosted workflow, a published package and a deployed
-documentation site are four distinct outcomes. The current work queue is
-[Immediate execution order](#immediate-execution-order); completed steps below
-describe the foundation and do not call for repeating those builds.
+C72 supplies the corrected local source and eight wheels, while C71 supplies the
+unchanged standalone SDKs and guide in their explicit qualification scope. C73
+assembles them as the self-contained `build/release/alpha` kit, and C74 records
+the inline review.
+
+This plan finishes repeatable delivery and does not require adding all TPC-H
+operators before users can try Quixote. A package candidate, a successful hosted
+workflow, a published package, and a deployed documentation site are four
+distinct outcomes. See [Immediate execution order](#immediate-execution-order)
+for the active queue. Completed steps below describe the foundation and do not
+call for repeating those builds.
 
 ## Proposed decisions
 
@@ -260,23 +263,26 @@ new `.github/workflows/wheels.yml`; installed-package harness/tests and runbook.
 
 **Exit:** portable, independently tested candidates, not only host-local wheels.
 
-**In progress (C61):** eight C60 repaired development candidates share one sdist.
-Linux passes 369 runtime/interoperability tests per cell; Apple passes 368 with
-one expected skip per cell. Bare checks, metadata/stubs/notices, dependency/
-private-export audits and actual consumer mappings pass. Linux runs in glibc
-2.28; Apple executes on 26.6.2 with a 14.0 deployment target. PMR symbol/macro
-audits rejected the initial 11.0 target despite its successful compile/delocate
-and current-host tests. The native release command checks PMR availability and
-rejects unsupported targets before building. Its workspace-local uv interpreters
-and single cache need no system Python installation. C61 adds ordinary source/
-CMake floor enforcement: native lower-target regressions pass, a default native
-object targets 14, and a default source-built Python 3.11 wheel passes 368 runtime
-tests plus one expected skip. Linux's 379 API/typing checks pass. The new workflow
-and collection checker pass local lint/tool checks and replay C59/C60 artifacts;
-GitHub execution remains unrun. These source snapshots are intermediate inputs,
-not a newly qualified final eight-cell alpha source. Hosted CI, user docs and
-final qualification remain open. See the
-source-build/CI record.
+**In progress (C61):** Eight C60 repaired development candidates share one sdist.
+Linux passes 369 runtime and interoperability tests per cell, and Apple passes
+368 with one expected skip per cell. Bare checks, metadata, stubs, notices,
+dependency and private-export audits, and actual consumer mappings pass. Linux
+runs on glibc 2.28, and Apple executes on 26.6.2 with a 14.0 deployment target.
+
+PMR symbol and macro audits rejected the initial 11.0 target despite its
+successful compile, delocate, and current-host tests. The native release command
+now checks PMR availability and rejects unsupported targets before building,
+using workspace-local uv interpreters and a single cache with no system Python
+installation.
+
+C61 adds ordinary source and CMake floor enforcement. Native lower-target
+regressions pass, a default native object targets 14, a default source-built
+Python 3.11 wheel passes 368 runtime tests plus one expected skip, and Linux's
+379 API and typing checks pass. The new workflow and collection checker pass
+local lint and tool checks and replay C59/C60 artifacts, while GitHub execution
+remains unrun. These source snapshots are intermediate inputs, not a newly
+qualified final eight-cell alpha source. Hosted CI, user docs, and final
+qualification remain open. See the source-build/CI record.
 
 ## 5. Minimal user documentation
 
@@ -337,21 +343,22 @@ status and qualification receipts.
   hosting decisions before seeking publication approval. No mutable editable
   installation substitutes for the tested artifacts.
 
-**Preparation (C63):** the release runbook is written. The current development
-sdist builds the strict user site and standalone native SDK from extracted files;
-a relocated prefix passes all six C++ consumers and the source-linked quickstart
-on Linux. Twenty-two release-tool checks pass. C64 then renews the full 37-test standalone
-fatal ASan/UBSan registry on Linux and native Apple with identical source/fixture
-pins; Linux also enables leak detection. Optional Arrow/TBB, Python packaging,
-one final alpha identity and hosted CI remain separate gates.
+**Preparation (C63):** The release runbook is written. The current development
+sdist builds the strict user site and standalone native SDK from extracted
+files, and a relocated prefix passes all six C++ consumers and the source-linked
+quickstart on Linux. Twenty-two release-tool checks pass. C64 then renews the
+full 37-test standalone fatal ASan/UBSan registry on Linux and native Apple with
+identical source and fixture pins, with leak detection also enabled on Linux.
+Optional Arrow/TBB, Python packaging, one final alpha identity, and hosted CI
+remain separate gates.
 
-**Candidate C65:** `quixote-engine==0.1.0a1`, source SHA256 5a5bfe6e…3e6622a,
+**Candidate C65:** `quixote-engine==0.1.0a1` (source SHA256 5a5bfe6e…3e6622a)
 has eight validated repaired wheels and two relocated standalone SDKs from that
-archive. Both quickstarts and the actual Q6 CLI pass on Linux/Apple; 617 developer
-tests pass. C64 standalone sanitizer execution inputs are unchanged apart from
-CMake version metadata; that scope is carried explicitly, with no fresh sanitizer
-run claimed. Hosted CI, optional native coexistence renewal and final review
-remain open.
+archive. Both quickstarts and the actual Q6 CLI pass on Linux and Apple, and 617
+developer tests pass. C64 standalone sanitizer execution inputs are unchanged
+apart from CMake version metadata. That scope is carried explicitly, with no
+fresh sanitizer run claimed. Hosted CI, optional native coexistence renewal, and
+final review remain open.
 
 **Exit:** a reviewable alpha release candidate; full project gates stay open.
 
@@ -477,30 +484,34 @@ deliver these as focused PRs:
    independently checked fixture and generated-data results.
 
 The sorting contract lives in `docs/design/engine.md`. Sorting uses one context
-and bounds retained row indexes for an immediately following limit.
-Qualify changed operators through native/installed APIs on both supported hosts;
-the earlier numeric wheel cohort does not qualify new source.
+and bounds retained row indexes for an immediately following limit. Qualify
+changed operators through native and installed APIs on both supported hosts,
+because the earlier numeric wheel cohort does not qualify new source.
 
-Milestones 1–3 supply the runnable baseline, typed APIs and query composition.
-Wheel automation and documentation now build on the installed baseline; rerun them against the final API and
-composition candidate. Milestone 6 requires all five deliverables.
+Milestones 1–3 supply the runnable baseline, typed APIs, and query composition.
+Wheel automation and documentation build on that baseline and must rerun against
+the final API and composition candidate. Milestone 6 requires all five
+deliverables.
 
-After the alpha: **Q1** adds UTF-8 grouping, required arithmetic/averages and
-float64 semantics, and ordering; **Q3** adds duplicate-preserving joins/top-k.
-Then extend toward all 22 explicit TPC-H physical plans with real schemas and
-independent reference results. Design missing operators when each workload starts.
-DuckDB supplies reference data/results; Quixote executes the query.
+After the alpha, **Q1** adds UTF-8 grouping, required arithmetic and averages,
+float64 semantics, and ordering, and **Q3** adds duplicate-preserving joins and
+top-k. Subsequent work extends toward all 22 explicit TPC-H physical plans with
+real schemas and independent reference results, designing missing operators when
+each workload starts. DuckDB supplies reference data and results while Quixote
+executes the query.
 
-Keep current `examples/tpch/q6.py` and `generate_q6.py`: ordinary 16-column
-lineitem schemas and exact decimal results are acceptance, not integer-normalized
-substitutes. Q6 is delivered correctness, not all-TPC-H support or certification.
+Keep current `examples/tpch/q6.py` and `generate_q6.py`. Ordinary 16-column
+lineitem schemas and exact decimal results are acceptance, not
+integer-normalized substitutes. Q6 is delivered correctness, not all-TPC-H
+support or certification.
 
-Existing `#n7jr` and `#c2vs` performance gates/controls/adverse results stay open.
-Prioritize correctness and delivery regressions; resume a targeted optimization
-when a real installed workload exposes a specific gap. Do not automatically
-resume C48 codec variants, a new scheduler, LLVM/MLIR/AOT or Vortex simply because
-a research checkpoint listed a next experiment. AOT follows useful interpreted
-operator contracts and reproducible public execution, rather than blocking them.
+Existing `#n7jr` and `#c2vs` performance gates, controls, and adverse results
+stay open. Prioritize correctness and delivery regressions, and resume a
+targeted optimization when a real installed workload exposes a specific gap. Do
+not automatically resume C48 codec variants, a new scheduler, LLVM/MLIR/AOT, or
+Vortex simply because a research checkpoint listed a next experiment. AOT
+follows useful interpreted operator contracts and reproducible public execution
+rather than blocking them.
 
 ## References
 

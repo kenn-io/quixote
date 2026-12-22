@@ -81,7 +81,7 @@ if(QUIXOTE_TASK_TRACE)
 endif()
 
 add_library(quixote_core STATIC src/error.cc src/memory.cc src/batch.cc src/nested.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
-  src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/join.cc src/join_lookup.cc src/runtime_filter.cc src/swiss_table.cc
+  src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/table_source.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/join.cc src/join_lookup.cc src/runtime_filter.cc src/swiss_table.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc
   src/kernels_ext.cc src/expr_ops.cc src/regex_engine.cc src/string_ops.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/radix_group.cc
   src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
@@ -706,6 +706,11 @@ if(BUILD_TESTING)
   target_link_libraries(interchange_test PRIVATE Quixote::interchange)
   add_test(NAME interchange COMMAND interchange_test)
   set_tests_properties(interchange PROPERTIES LABELS interchange TIMEOUT 20)
+  add_executable(table_source_test tests/native/table_source_test.cc)
+  target_include_directories(table_source_test PRIVATE src tests/support)
+  target_link_libraries(table_source_test PRIVATE Quixote::interchange)
+  add_test(NAME table_source COMMAND table_source_test)
+  set_tests_properties(table_source PROPERTIES LABELS core TIMEOUT 20)
   # Preserve the fingerprint experiment without linking it into the engine.
   add_executable(group_index_test tests/native/group_index_test.cc src/group_index.cc)
   target_include_directories(group_index_test PRIVATE src tests/support)
