@@ -126,8 +126,9 @@ division and raises on zero divisors. `modulo` also supports Decimal128.
 These operations preserve nulls.
 
 Text casts to a number, and numbers cast to text. Text may have a sign, a
-decimal point, an exponent and space around it. `cast()` drops the digits
-beyond a decimal's scale, while a SQL `CAST` rounds them. A floating-point number
+decimal point, an exponent and space around it. For an integer, `cast()` accepts
+only a sign and digits, while a SQL `CAST` accepts and rounds the rest. `cast()`
+drops the digits beyond a decimal's scale, while a SQL `CAST` rounds them. A floating-point number
 prints the shortest digits that read back as the same number, with `.0` for a
 whole one and an exponent from `1e+16` up and below `0.0001`. Text casts to
 Boolean from `true`, `t`, `yes`, `y`, `1` and their opposites in any case, and a

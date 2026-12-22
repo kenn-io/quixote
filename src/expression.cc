@@ -1209,19 +1209,26 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     if (node.op == Op::Negate && left.field.type.is_unsigned_integer())
       throw EngineError(ErrorCode::Type, "cannot negate an unsigned integer");
     if (node.op == Op::Cast && left.field.type == node.type) return left;
-    if (node.op == Op::Cast && left.expr->op != Op::TypedNull) {
-      // A Boolean is 0 or 1 to any other number, and a number is false only when it is zero.
-      const Type source = left.field.type;
-      ExprNode same{node.op, {}, node.value, node.type};
-      if (source == Type::Boolean && (node.type == Type::Float64 || node.type.id() == TypeId::Decimal128))
-        same.left = std::make_shared<ExprNode>(ExprNode{Op::Cast, {}, 0, Type::Int32, node.left});
-      else if (node.type == Type::Boolean && (source == Type::Float64 || source.id() == TypeId::Decimal128))
-        same = {Op::NotEqual, {}, 0, Type::Boolean, node.left, std::make_shared<ExprNode>(ExprNode{Op::Literal, {}, 0, source})};
-      if (same.left) {
-        auto bound = Bind(same, input, false, extract);
-        bound.field.name = ((node.value & 2) ? "try_cast(" : "cast(") + left.field.name + ")";
-        return bound;
-      }
+    const bool try_cast = node.op == Op::Cast && (node.value & 2) != 0;
+    const auto double_or_decimal = [](Type t) { return t == Type::Float64 || t.id() == TypeId::Decimal128; };
+    const bool from_boolean = node.op == Op::Cast && left.field.type == Type::Boolean && double_or_decimal(node.type);
+    const bool to_boolean = node.op == Op::Cast && node.type == Type::Boolean && double_or_decimal(left.field.type);
+    if (from_boolean && left.expr->op != Op::TypedNull) {
+      // A Boolean is 0 or 1 to any other number.
+      BoundExpr number{Op::Cast, Type::Int32, left.field.nullable};
+      number.left = left.expr;
+      left.expr = std::make_shared<BoundExpr>(std::move(number));
+      left.field.type = Type::Int32;
+    }
+    if (to_boolean && left.expr->op != Op::TypedNull) {
+      // A number is false only when it is zero.
+      result->op = Op::NotEqual;
+      result->left = left.expr;
+      result->right = std::make_shared<BoundExpr>(BoundExpr{Op::Literal, left.field.type, false});
+      result->type = binding.field.type = Type::Boolean;
+      result->nullable = binding.field.nullable = left.field.nullable || try_cast;
+      binding.field.name = (try_cast ? "try_cast(" : "cast(") + left.field.name + ")";
+      return binding;
     }
     const auto time_storage = [](Type t) { return t == Type::Int64 || t.id() == TypeId::Timestamp; };
     // Int64 <-> Timestamp reinterprets ticks; between timestamps or times of day the unit converts.
@@ -1261,9 +1268,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
                            (from == Type::Date32 && to.id() == TypeId::Timestamp) ||
                            (from.id() == TypeId::Timestamp && (to == Type::Date32 || to.is_time()));
     const bool offset_cast = (from.is_text() && to.is_text()) || (from.is_binary() && to.is_binary());
-    if (!scalar_cast && !parse_float64 && !number_to_text && !text_to_number && !temporal_text_cast && !timestamp_cast && !(node.op == Op::Cast && (date_cast || offset_cast)) && (!Numeric(left.field.type) || (node.op == Op::Cast && !Numeric(node.type))))
+    if (!scalar_cast && !parse_float64 && !number_to_text && !text_to_number && !from_boolean && !to_boolean && !temporal_text_cast && !timestamp_cast && !(node.op == Op::Cast && (date_cast || offset_cast)) && (!Numeric(left.field.type) || (node.op == Op::Cast && !Numeric(node.type))))
       throw EngineError(ErrorCode::Type, "numeric operand required");
-    const bool try_cast = node.op == Op::Cast && (node.value & 2) != 0;
     if (node.op == Op::Cast && left.expr->op == Op::TypedNull) {
       result->op = Op::TypedNull;
       result->type = binding.field.type = node.type;

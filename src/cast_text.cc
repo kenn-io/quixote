@@ -56,7 +56,7 @@ std::optional<ScaledNumber> ParseScaled(std::string_view text, int scale, bool r
     if (power.empty()) return std::nullopt;
     for (const char c : power) {
       exponent = exponent * 10 + (c - '0');
-      if (exponent > 32767) return std::nullopt;
+      if (exponent > (negative ? 32768 : 32767)) return std::nullopt;
     }
     if (negative) exponent = -exponent;
   }

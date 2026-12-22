@@ -1,7 +1,6 @@
 """Casts between text, numbers and Booleans, in SQL against DuckDB and through Python expressions."""
 from decimal import Decimal
 import datetime
-import math
 
 import pyarrow as pa
 import pytest
@@ -87,6 +86,8 @@ def test_sql_string_column_to_decimal(session, duck, kind):
     # Valid numbers that DuckDB 2.0.1 refuses.
     ("1" + "0" * 60 + "e-60", "DECIMAL(4,1)", Decimal("1.0")),
     ("1e-2", "DECIMAL(38,38)", Decimal("0.01")),
+    ("1e-32768", "DECIMAL(4,1)", Decimal("0.0")),
+    ("1e-32769", "DECIMAL(4,1)", None),
     ("0.99999999999999999999999999999999999999", "DECIMAL(38,38)", Decimal("0.99999999999999999999999999999999999999")),
     # Rounding up adds a digit, which no longer fits.
     ("0.999999999999999999999999999999999999995", "DECIMAL(38,38)", None),
@@ -152,9 +153,14 @@ def test_sql_cast_of_true_that_does_not_fit(session):
 
 @pytest.mark.parametrize("kind", ["DATE", "TIMESTAMP", "VARCHAR", "DECIMAL(10,2)", "BOOLEAN", "BIGINT", "TIME"])
 def test_sql_null_from_a_derived_table_takes_the_type_of_a_cast(session, duck, kind):
-    for sql in (f"SELECT CAST(n AS {kind}) FROM (SELECT NULL AS n) z", f"SELECT z.n::{kind} FROM (SELECT NULL AS n, 1 AS k) z"):
+    session.execute("CREATE OR REPLACE VIEW nulls AS SELECT 1 AS k, NULL AS n")
+    duck.execute("CREATE OR REPLACE VIEW nulls AS SELECT 1 AS k, NULL AS n")
+    want = column(session, f"SELECT CAST(NULL AS {kind})").type
+    for source in ("(SELECT NULL AS n) z", "(SELECT NULL AS n, 1 AS k) z", "nulls z"):
+        sql = f"SELECT CAST(z.n AS {kind}) FROM {source}"
         assert duck.execute(sql).fetchall() == [(None,)]
-        assert column(session, sql).to_pylist() == [None]
+        got = column(session, sql)
+        assert got.to_pylist() == [None] and got.type == want
 
 
 def test_sql_insert_takes_a_null_between_stars(session):
@@ -212,9 +218,39 @@ def test_python_cast_to_decimal_truncates_and_sql_rounds(session):
         query.select(qe.col("s").cast(kind)).collect()
 
 
+@pytest.mark.parametrize("number", [qe.Type.float64, qe.Type.decimal128(10, 2), qe.Type.float32, qe.Type.int64], ids=str)
+def test_python_casts_between_boolean_and_numbers(session, number):
+    # A column that has no nulls gives none, unless a failed try_cast could.
+    schema = pa.schema([pa.field("b", pa.bool_(), nullable=False)])
+    session.register("booleans", pa.table({"b": [True, False]}, schema=schema))
+    query = session.sql("SELECT b FROM booleans")
+    back = query.select(qe.col("b").cast(number).alias("n")).select(
+        qe.col("n").cast(qe.Type.boolean).alias("b"), qe.col("n").try_cast(qe.Type.boolean).alias("tried"))
+    result = pa.table(back.collect())
+    assert result.to_pydict() == {"b": [True, False], "tried": [True, False]}
+    assert [field.nullable for field in result.schema] == [False, True]
+    for source, target in ((qe.Type.boolean, number), (number, qe.Type.boolean)):
+        for null in (qe.lit_null(source).cast(target), qe.lit_null(source).try_cast(target)):
+            nulls = pa.table(query.select(null.alias("x")).collect())["x"]
+            assert nulls.to_pylist() == [None, None]
+            assert nulls.type == pa.table(query.select(qe.lit_null(target).alias("x")).collect())["x"].type
+
+
+def test_cast_binds_its_operand_once(session):
+    # Twice at each level would be 2^60 times here.
+    expression = qe.col("b")
+    for _ in range(30):
+        expression = expression.cast(qe.Type.float64).cast(qe.Type.boolean)
+    session.register("nullable", pa.table({"b": [True, False, None]}))
+    query = session.sql("SELECT b FROM nullable")
+    assert pa.table(query.select(expression.alias("b")).collect())["b"].to_pylist() == [True, False, None]
+    grouped = query.group_by("b").agg(qe.col("b").count_distinct().alias("n"), qe.col("b").count().cast(qe.Type.float64).cast(
+        qe.Type.boolean).alias("any"))
+    assert "[k0; a1, a2]" in grouped.explain()
+
+
 def test_casts_keep_large_values_and_dates_as_they_were(session):
-    big = 9.007199254740993e15
-    assert column(session, f"SELECT CAST(CAST({big!r} AS DOUBLE) AS VARCHAR)").to_pylist() == [repr(big)]
-    assert math.isclose(float(repr(big)), big)
+    for big in (9007199254740991.0, 0.1 + 0.2, 1.7976931348623157e308):
+        assert column(session, f"SELECT CAST(CAST('{big!r}' AS DOUBLE) AS VARCHAR)").to_pylist() == [repr(big)]
     assert column(session, "SELECT CAST(DATE '2024-01-02' AS VARCHAR)").to_pylist() == ["2024-01-02"]
     assert column(session, "SELECT CAST('2024-01-02' AS DATE)").to_pylist() == [datetime.date(2024, 1, 2)]
