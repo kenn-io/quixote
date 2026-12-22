@@ -101,8 +101,14 @@ def test_on_can_name_a_table_before_it(session, db, tables):
     "SELECT 1 FROM u WHERE u.z < v", "SELECT 1 FROM u WHERE u.k = t.w", "SELECT z AS v FROM u GROUP BY z HAVING max(v) > 1",
 ])
 def test_subquery_in_on_cannot_name_a_table_before_it(session, subquery):
-    with pytest.raises(NotImplementedError, match="in ON from a table before its join|both an alias"):
+    with pytest.raises(NotImplementedError, match="in ON from a table before its join; move the condition to WHERE|both an alias"):
         session.sql(f"SELECT a.k FROM t, a JOIN b ON a.k = b.k AND EXISTS ({subquery}) WHERE t.k = a.k")
+
+
+def test_that_condition_works_in_where(session, db):
+    sql = "SELECT a.k FROM t, a JOIN b ON a.k = b.k WHERE t.k = a.k AND EXISTS (SELECT 1 FROM u WHERE u.k = t.w) ORDER BY 1"
+    rows = db.sql(sql).fetchall()
+    assert rows and pa.table(session.sql(sql).collect())["k"].to_pylist() == [r[0] for r in rows]
 
 
 # The table before the comma could be meant by another reading of the same name.
