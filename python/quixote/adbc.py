@@ -68,7 +68,7 @@ def manifest() -> str:
         "manifest_version = 1",
         f"name = {text('Quixote')}",
         f"version = {text(__version__)}",
-        f"license = {text('Apache-2.0')}",
+        f"license = {text('MIT')}",
         f"url = {text('https://quixote.sh')}",
         "",
         "[ADBC]",

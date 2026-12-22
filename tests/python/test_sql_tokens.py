@@ -86,14 +86,33 @@ def test_sql_keyword_may_touch_a_number(session):
     ("SELECT NOT k ISNULL FROM t ORDER BY k", [(True,), (True,), (False,)]),
     ("SELECT k FROM t WHERE k NOTNULL AND k > 1", [(3,)]),
     ("SELECT count(*) FROM t WHERE k ISNULL OR k = 1", [(2,)]),
+    # Looser than a comparison: (FALSE = NULL) ISNULL, not FALSE = (NULL ISNULL).
+    ("SELECT FALSE = NULL ISNULL", [(True,)]),
+    # Tighter than NOT, also before EXISTS.
+    ("SELECT NOT EXISTS (SELECT 1) ISNULL", [(True,)]),
+    ("SELECT NOT EXISTS (SELECT 1 WHERE FALSE) NOTNULL", [(False,)]),
+    ("SELECT NOT NOT EXISTS (SELECT 1) ISNULL", [(False,)]),
+    ("SELECT count(*) FROM t WHERE NOT EXISTS (SELECT 1) ISNULL", [(3,)]),
+    ("SELECT NOT EXISTS (SELECT 1) IS NULL", [(True,)]),
+    ("SELECT NOT EXISTS (SELECT 1) IN (TRUE, FALSE)", [(False,)]),
+    ("SELECT NOT EXISTS (SELECT 1) IS DISTINCT FROM NULL", [(False,)]),
+    ("SELECT k FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k = t.k) ISNULL ORDER BY k", [(1,), (3,), (None,)]),
+    ("SELECT k FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k = t.k) AND k NOTNULL", [(3,)]),
 ])
 def test_sql_isnull_and_notnull_are_operators(session, sql, want):
     import duckdb
 
     with duckdb.connect() as con:
         con.execute("CREATE TABLE t AS SELECT * FROM (VALUES (1), (NULL), (3)) v(k)")
+        con.execute("CREATE TABLE u AS SELECT * FROM (VALUES (1), (2)) v(k)")
         assert con.execute(sql).fetchall() == want
     assert rows(session, sql) == want
+
+
+def test_sql_not_exists_is_still_an_anti_join(session):
+    exists = "EXISTS (SELECT 1 FROM u WHERE u.k = t.k)"
+    assert "anti join" in session.sql(f"SELECT k FROM t WHERE NOT {exists}").explain()
+    assert "semi join" in session.sql(f"SELECT k FROM t WHERE NOT NOT {exists}").explain()
 
 
 def test_sql_isnull_and_notnull_remain_names(session):
@@ -102,7 +121,8 @@ def test_sql_isnull_and_notnull_remain_names(session):
     assert pa.table(session.sql("SELECT k AS isnull FROM u").collect()).column_names == ["isnull"]
 
 
-@pytest.mark.parametrize("join", ["ASOF JOIN", "ASOF LEFT JOIN", "POSITIONAL JOIN"])
+@pytest.mark.parametrize("join", ["ASOF JOIN", "ASOF INNER JOIN", "ASOF LEFT JOIN", "ASOF RIGHT JOIN",
+                                  "ASOF FULL JOIN", "ASOF SEMI JOIN", "ASOF ANTI JOIN", "POSITIONAL JOIN"])
 def test_sql_unsupported_join_word_is_not_a_table_alias(session, join):
     # Read as an alias, the word would leave an ordinary equality join behind.
     for left in ("t", "t a", "(SELECT * FROM t)"):
