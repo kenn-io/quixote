@@ -164,6 +164,19 @@ def test_lengths_of_long_repeated_strings_need_little_memory(tmp_path):
             assert got[0][0].as_py() == rows * 65536, where
 
 
+def test_delta_lengths_need_no_copy_of_the_text(tmp_path):
+    # One page holds 16 MiB of text. The budget fits it once, but not twice.
+    path = tmp_path / "delta.parquet"
+    table = pa.table({"s": [chr(97 + i % 26) * 4096 for i in range(4096)], "i": range(4096)})
+    pq.write_table(table, path, compression="zstd", use_dictionary=False, data_page_size=1 << 30, write_statistics=False,
+                   column_encoding={"s": "DELTA_LENGTH_BYTE_ARRAY"})
+    with make_runtime(cpu_threads=2, io_threads=1) as rt, qe.Session(rt, query_memory_limit="24 MiB") as session:
+        session.register("t", str(path))
+        for where, rows in (("", 4096), ("WHERE s <> ''", 4096), ("WHERE s LIKE 'b%'", 158), ("WHERE i >= 96", 4000)):
+            got = pa.table(session.sql(f"SELECT sum(octet_length(s)) FROM t {where}").collect())
+            assert got[0][0].as_py() == rows * 4096, where
+
+
 def test_lengths_across_split_row_groups(tmp_path):
     n = 140_000
     path = tmp_path / "ranges.parquet"

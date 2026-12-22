@@ -6,13 +6,14 @@ build = ["$cmake", "--build", "$native_build", "--parallel", "4", "--target"]
 reserve_bytes = 1073741824
 build_timeout = 1200
 timeout = 300
-include_regex = "^(interchange|c_stream|brotli_codec|parquet_decode|parquet_footer|table_source|cancellation|cancellation_parallel)$$"
+include_regex = "^(interchange|c_stream|brotli_codec|parquet_decode|parquet_strings|parquet_footer|table_source|cancellation|cancellation_parallel)$$"
 
 [ctest.targets]
 interchange_test = ["interchange"]
 c_stream_consumer = ["c_stream"]
 brotli_codec_test = ["brotli_codec"]
 parquet_decode_test = ["parquet_decode"]
+parquet_strings_test = ["parquet_strings"]
 parquet_footer_test = ["parquet_footer"]
 table_source_test = ["table_source"]
 cancellation_test = ["cancellation", "cancellation_parallel"]

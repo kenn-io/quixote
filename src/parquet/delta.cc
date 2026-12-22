@@ -32,6 +32,12 @@ uint64_t DeltaDecoder::Varint(unsigned bits) {
   Invalid("overflowed Parquet delta varint");
 }
 
+std::span<const uint8_t> DeltaDecoder::End() const {
+  auto walk = *this;
+  for (auto left = remaining_ - first_; left; left -= std::min(left, mini_values_)) walk.NextMiniBlock();
+  return walk.input_;
+}
+
 void DeltaDecoder::Reset(std::span<const uint8_t> data, unsigned width, uint32_t maximum_values) {
   if (width != 32 && width != 64) Invalid("invalid Parquet delta integer width");
   input_ = data; width_ = width;
