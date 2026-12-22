@@ -14,6 +14,7 @@ namespace quixote::detail {
 namespace {
 constexpr size_t kBlockRows = 1024;
 constexpr size_t kSampleRows = 4096;
+constexpr size_t kSampleStep = 512;
 constexpr uint32_t kMaxPause = 1024;
 
 bool TestedType(Type type) { return type == Type::Int64 || type == Type::Int32 || type == Type::Date32; }
@@ -175,35 +176,41 @@ bool GroupChoice::Sample(Context& context, KernelScratch& scratch, std::span<con
     return false;
   }
   auto& seen = context.seen;
-  const auto before = seen.size();
-  const auto step = std::clamp<size_t>(std::bit_ceil(2 * groups_), 256, kSampleRows);
-  context.hashes.resize(std::max(context.hashes.size(), std::min(rows, step)));
+  context.hashes.resize(std::max(context.hashes.size(), std::min(rows, kSampleStep)));
   std::optional<Lanes> lanes;
   if (lane_key_ != SIZE_MAX)
     lanes.emplace(keys_[lane_key_]->type, input[keys_[lane_key_]->column], begin);
-  for (size_t first = 0; first < rows && seen.size() < groups_; first += step) {
-    const auto n = std::min(step, rows - first);
+  for (size_t first = 0; first < rows; first += kSampleStep) {
+    const auto n = std::min(kSampleStep, rows - first);
     if (selection) HashKeys(scratch, keys_, input, begin, count, selection->subspan(first, n), context.hashes.data());
     else HashKeys(scratch, keys_, input, begin + first, n, {}, context.hashes.data());
+    const auto known = seen.size();
+    const auto by_hash = std::ranges::less{};
     for (size_t r = 0; r < n; ++r) {
+      const auto hash = context.hashes[r];
+      if ((r && hash == context.hashes[r - 1]) ||
+          std::ranges::binary_search(std::span(seen).first(known), hash, by_hash, &Seen::hash)) continue;
       const auto row = selection ? (*selection)[first + r] : first + r;
       const bool valid = lanes && lanes->Valid(row);
-      seen.push_back({context.hashes[r], valid ? lanes->Get(row) : 0, valid});
+      seen.push_back({hash, valid ? lanes->Get(row) : 0, valid});
     }
-    std::ranges::sort(seen, {}, &Seen::hash);
+    std::ranges::sort(seen, by_hash, &Seen::hash);
     const auto repeats = std::ranges::unique(seen, {}, &Seen::hash);
     seen.erase(repeats.begin(), repeats.end());
-  }
-  if (seen.size() < groups_) {
+    if (seen.size() >= groups_) {
+      Fix(std::span<const Seen>(seen).first(groups_));
+      return true;
+    }
     // With few keys in the input the test may never be fixed. Sample less and
-    // less often while the samples bring little.
-    const bool slow = (seen.size() - before) * 8 < groups_ - before;
-    context.pause = slow ? std::min(std::max(1u, context.pause * 2), kMaxPause) : 0;
-    context.skip = context.pause;
-    return false;
+    // less often while that brings little.
+    if ((seen.size() - known) * 32 < n) {
+      context.pause = std::min(std::max(1u, context.pause * 2), kMaxPause);
+      context.skip = context.pause;
+      return false;
+    }
   }
-  Fix(std::span<const Seen>(seen).first(groups_));
-  return true;
+  context.pause = 0;
+  return false;
 }
 
 // Contexts can get here together. Each builds its own test and one is kept.
