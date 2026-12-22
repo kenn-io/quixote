@@ -343,6 +343,58 @@ Limitations: measured on Linux x86-64 only. The second
 The merge still costs about 1.3 µs for each partial group of Q10's seven keys
 (#148). None of this applies to a `GROUP BY` that spilled to disk.
 
+### Groups for a LIMIT without ORDER BY
+
+`GROUP BY ... LIMIT n` with no `ORDER BY` grouped the whole input and kept `n`
+groups at the end. The order of groups is unspecified, so any `n` complete
+groups are a correct answer. The first context that has seen `n` different
+keys now fixes a test on the key that all of them pass. Every context then
+drops the rows that fail it before it groups them. A few other keys can pass.
+They do no harm, because the test reads only the key and a key that passes
+keeps all its rows. A context can hold groups from before the test was fixed.
+Those may have lost rows, so finished groups go through the same test.
+
+On Parquet, an integer key column with no nulls is read first and filtered in
+the scan. The other columns are read only for the rows that pass. A grouping
+with no aggregates, such as `SELECT DISTINCT ... LIMIT n`, needs no test: it
+stops reading once a context holds `n` groups. The rule covers a second
+grouping on the leading keys, as `COUNT(DISTINCT)` plans it, and limits of up
+to 16,384 groups including the offset.
+
+ClickBench on 99,997,497 rows of Parquet, one socket of a quiet dual 64-core
+EPYC 7763 host, one thread per pinned core, `-O2` builds of `1c91c98` and this
+change. Each value is the best of two or three runs after a warm-up, and a
+range covers three alternating rounds. DuckDB is 2.0.1.
+
+| Query | Threads | Before | After | DuckDB |
+| --- | ---: | ---: | ---: | ---: |
+| Q17: `UserID, SearchPhrase`, `LIMIT 10` | 64 | 585–606 ms | 32–41 ms | 277 ms |
+| Q17 | 8 | 1,691 ms | 70 ms | 992 ms |
+| Q17 | 1 | 12,007 ms | 873 ms | |
+| `URL`, `LIMIT 10` | 64 | 1,209–1,259 ms | 277–283 ms | |
+| `UserID` with a sum, `LIMIT 10000` | 64 | 412–417 ms | 85 ms | |
+| `COUNT(DISTINCT UserID)` by `SearchPhrase`, `LIMIT 10` | 64 | 310 ms | 75 ms | |
+| `DISTINCT UserID`, `LIMIT 10` | 64 | 245 ms | 16 ms | |
+| `DISTINCT URL`, `LIMIT 1000` | 64 | 1,163 ms | 26 ms | |
+
+Peak working memory of Q17 at 64 threads fell from 2.3 GiB to under 100 MiB.
+
+At 32 threads the 43 ClickBench queries went from 12.09 to 11.34 s and the 22
+TPC-H SQL queries at SF 10 from 1,740 to 1,738 ms, as sums of the medians of
+three alternating rounds. Every answer matched its reference. Only Q17 can use
+the rule. The others moved both ways: Q3 took 12% less time and Q9 3% more, and
+TPC-H Q16 18% less and Q2 6% more within overlapping ranges. We read these as
+effects of code layout. Queries with fewer groups than their limit took the
+same time, except for a grouping by `RegionID` with a limit just below its
+number of groups: 45–46 ms before and 48–52 ms after at 64 threads.
+
+The rule is off where a dropped row could hide an error: a key or aggregate
+input that can fail, such as a modulo or a narrowing cast, and a sum of
+decimals of more than 18 digits. It is also off with `HAVING`, a window or a
+sort between the grouping and the limit, and with nested keys. A string key
+gets no filter in the scan, so `URL` above still decodes and hashes every row.
+Vortex scans do not take the filter either. Apple Silicon was not measured.
+
 ### String keys in hash partitions
 
 ClickBench Q33 (count by URL) finished twice with a 6,300 MiB query
