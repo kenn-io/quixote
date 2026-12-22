@@ -8,18 +8,35 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace quixote::detail;
 
 namespace {
+// A sanitizer makes each case about ten times slower. It then gets fewer random
+// cases and starting positions, but still every kind.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+constexpr bool sanitized = true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+constexpr bool sanitized = true;
+#else
+constexpr bool sanitized = false;
+#endif
+#else
+constexpr bool sanitized = false;
+#endif
+
 bool Valid(std::string_view text) {
   const auto* data = reinterpret_cast<const uint8_t*>(text.data());
   const bool scalar = ValidUtf8Scalar(data, text.size());
   CHECK(ValidUtf8(data, text.size()) == scalar);
   // Bytes after the text may be read, but must not count, whatever they are.
+  static std::string longer;  // One buffer for all of the million cases.
+  longer.assign(text);
   for (const char after : {'\x80', '\xc3', 'a'}) {
-    std::string longer(text);
+    longer.resize(text.size());
     longer.append(64, after);
     CHECK(ValidUtf8(reinterpret_cast<const uint8_t*>(longer.data()), text.size(), longer.size()) == scalar);
   }
@@ -58,6 +75,7 @@ int main() {
   const auto edges = {0x00, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xff};
   size_t valid = 0, invalid = 0;
   for (size_t start : {0, 13, 14, 15, 29, 30, 31, 61, 62, 63, 125, 126, 127}) {
+    if (sanitized && start != 0 && start != 15 && start != 63) continue;
     for (int first = 0xc0; first < 0x100; ++first) {
       for (int second : edges) {
         for (int third : edges) {
@@ -74,7 +92,7 @@ int main() {
       }
     }
   }
-  CHECK(valid > 10'000 && invalid > 1'000'000);
+  CHECK(sanitized ? valid > 1'000 && invalid > 200'000 : valid > 10'000 && invalid > 1'000'000);
 
   // Damaged text at every position around the ends of vectors and blocks, after
   // characters of one, two and three bytes, which the kernels treat differently.
@@ -85,9 +103,11 @@ int main() {
                       "\xc3\0"sv, "\xe2\x82\0"sv, "\xe2\0\xac"sv};
   const auto right = {""sv, "\0"sv, "\xc2\x80"sv, "\xc3\xa9"sv, "\xe0\xa0\x80"sv, "\xed\x9f\xbf"sv, "\xee\x80\x80"sv,
                       "\xf0\x90\x80\x80"sv, "\xf4\x8f\xbf\xbf"sv};
-  for (const std::string fill : {"a", "\xc3\xa9", "\xe2\x82\xac"}) {
-    std::string before;
-    for (int i = 0; i < 140; ++i) {
+  // The last kind has one long character early in a block and none near its end.
+  const std::pair<std::string, std::string> texts[] = {{"", "a"}, {"", "\xc3\xa9"}, {"", "\xe2\x82\xac"}, {"\xe2\x82\xac", "\xc3\xa9"}};
+  for (const auto& [first, fill] : texts) {
+    std::string before = first;
+    for (int i = 0; i < (sanitized ? 70 : 140); ++i) {
       for (const std::string after : {"", "b", "\xe2\x82\xac"}) {
         for (auto part : wrong) CHECK(!Valid(before + std::string(part) + after));
         for (auto part : right) CHECK(Valid(before + std::string(part) + after));
@@ -98,7 +118,7 @@ int main() {
 
   // Random edits of random text.
   std::mt19937_64 random(11);
-  for (int i = 0; i < 200'000; ++i) {
+  for (int i = 0; i < (sanitized ? 20'000 : 200'000); ++i) {
     std::string s;
     for (size_t want = random() % 200; s.size() < want;) s += random() % 3 ? "abc" : Encode(random() % 2 ? random() % 0xd800 : 0x10000 + random() % 0x100000);
     if (!s.empty()) s[random() % s.size()] = static_cast<char>(random());
@@ -111,7 +131,7 @@ int main() {
   const std::string pieces[] = {"a", "bc/", "é", "ж", "€", "😀", std::string(40, 'x'), std::string(131, 'y'), "жизнь и ", "“”",
                                 "\x80", "\xc3", "\xe2\x82", "\xf0\x9f\x98", "\xed\xa0\x80", "\xc0\xaf", "\xf5"};
   size_t good_pages = 0, bad_pages = 0;
-  for (int page = 0; page < 60000; ++page) {
+  for (int page = 0; page < (sanitized ? 6'000 : 60'000); ++page) {
     std::vector<uint8_t> bytes(random() % 3);
     std::vector<uint32_t> offsets;
     std::vector<uint8_t> values;
@@ -146,6 +166,6 @@ int main() {
     }
     ++(all_valid ? good_pages : bad_pages);
   }
-  CHECK(good_pages > 10000 && bad_pages > 1000);
+  CHECK(good_pages > (sanitized ? 1'000 : 10'000) && bad_pages > (sanitized ? 100 : 1'000));
   CHECK(ValidPlainStrings(nullptr, nullptr, 0, 0, 0));
 }
