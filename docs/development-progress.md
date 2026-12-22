@@ -811,7 +811,8 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   borrowed like other Arrow input, so a sort or join build can hold more than the
   query's memory limit.
 - A batch that failed its checks on entry to a query stayed visible to the other
-  contexts until the query stopped, and one of them could read its rows. Batches
+  contexts until the query stopped, and one of them could read its rows. They now
+  stop reading input at that point and publish nothing without the batch. Batches
   are checked when they are imported from Arrow, so this needed a producer that
   changed its buffers afterwards. Any `BatchSource` could cause it.
 - SQL `CAST`, `::`, `INSERT`, and `UPDATE` round numeric and string-to-integer

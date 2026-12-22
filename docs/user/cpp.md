@@ -96,9 +96,9 @@ already have an Arrow C Stream of the requested columns, return
 
 - **When it runs.** Planning, `Explain()` and `LIMIT 0` do not call `open`. Each
   execution calls it at most once, even if the query names the table twice, so
-  both uses see the same rows. Such a query keeps the rows it needs again in
-  memory. Two queries that run together each call `open`, possibly at the same
-  time.
+  both uses see the same rows. Such a query keeps copies of the rows it needs
+  again and fails if they exceed its `memory_limit`. Two queries that run together
+  each call `open`, possibly at the same time.
 - **Filters.** Return every row. Quixote applies the filters itself.
 - **Waiting.** `open` and `Next()` run on an I/O thread, so a slow source does
   not stop computation. It does keep that thread from reading Parquet files.
@@ -128,15 +128,18 @@ You must guarantee the rest. Breaking one of these can crash the process or give
 wrong results:
 
 - Every Arrow buffer is as long as its array's length, offset and type require.
-  Arrow's C structs carry no buffer sizes, so nobody can check this.
+  Arrow's C structs carry no buffer sizes, so nobody can check this. String views
+  are the exception: they come with sizes, and those must be true.
 - Buffers do not change until Quixote releases them.
 - Text is valid UTF-8, and values fit their type.
 - `open` can be called from several threads at once.
-- Destructors and release callbacks do not throw.
+- `schema()` always returns the same value.
+- Destructors and release callbacks can run on any thread and do not throw.
 
-Do not run a query on the same runtime inside `open` or `Next()`: it fails with
-an error. Do not wait in destructors or release callbacks, and do not let
-`RequestCancel()` take a lock that a waiting `Next()` holds, or the query hangs.
+Do not start or read a query on the same runtime inside `open` or `Next()`.
+`Collect()` and `ResultStream::Next()` fail with an error there. Do not wait in
+destructors or release callbacks, and do not let `RequestCancel()` take a lock
+that a waiting `Next()` holds, or the query hangs.
 
 ## Profile and memory stats
 

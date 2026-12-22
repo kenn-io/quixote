@@ -35,20 +35,20 @@ class EventSource : public BatchSource {
       for (int64_t i = 0; i < rows; ++i) values.push_back(column == 0 ? row_ + i : (row_ + i) * 10);
       batch->buffers.insert(batch->buffers.end(), {nullptr, values.data()});
       fields.push_back({"l", column == 0 ? "id" : "n", nullptr, 0, 0, nullptr, nullptr,
-                        [](ArrowSchema* s) { s->release = nullptr; }, nullptr});
+                        [](ArrowSchema* s) noexcept { s->release = nullptr; }, nullptr});
     }
     std::vector<ArrowSchema*> field_pointers;
     for (std::size_t i = 0; i < columns_.size(); ++i) {
       batch->columns.push_back({rows, 0, 0, 2, 0, &batch->buffers[2 * i], nullptr, nullptr,
-                                [](ArrowArray* a) { a->release = nullptr; }, nullptr});
+                                [](ArrowArray* a) noexcept { a->release = nullptr; }, nullptr});
       field_pointers.push_back(&fields[i]);
     }
     for (auto& column : batch->columns) batch->pointers.push_back(&column);
     const auto width = static_cast<int64_t>(columns_.size());
     ArrowSchema schema{"+s", "", nullptr, 0, width, field_pointers.data(), nullptr,
-                       [](ArrowSchema* s) { s->release = nullptr; }, nullptr};
+                       [](ArrowSchema* s) noexcept { s->release = nullptr; }, nullptr};
     ArrowArray array{rows, 0, 0, 1, width, &batch->no_nulls, batch->pointers.data(), nullptr,
-                     [](ArrowArray* a) {
+                     [](ArrowArray* a) noexcept {
                        delete static_cast<EventBatch*>(a->private_data);
                        a->release = nullptr;
                      }, batch.get()};
@@ -57,7 +57,9 @@ class EventSource : public BatchSource {
     try {
       return ImportArray(&schema, &array);
     } catch (...) {
+      // A failed import leaves both structs with the caller.
       if (array.release) array.release(&array);
+      if (schema.release) schema.release(&schema);
       throw;
     }
   }

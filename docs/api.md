@@ -133,8 +133,9 @@ replaces the leaf with one execution-local source of the narrowed schema
 returned `BatchSource`, checks its schema and passes on at most one
 `RequestCancel()`, also when the cancel arrives during the open. It drops the
 host's source on the I/O worker at end of stream or on an error. The pipelines
-see an ordinary one-shot source. Rows are not charged to Q unless a second reader
-needs a copy. [The C++ guide](user/cpp.md#read-your-own-data-source) lists what
+see an ordinary one-shot source. Its buffers are borrowed and not charged to Q,
+except where an operator copies them, such as for a second reader or the text keys
+of a join. [The C++ guide](user/cpp.md#read-your-own-data-source) lists what
 is checked and what the host must guarantee.
 
 Failure discards unpublished output and drains accepted work before surfacing

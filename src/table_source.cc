@@ -39,6 +39,7 @@ class OpenedSource final : public BatchSource {
     try {
       if (!source_) Open();
       batch = source_->Next();
+      if (batch) CheckSchema(schema_, batch->schema());
     } catch (...) {
       Drop();
       throw;
@@ -48,10 +49,13 @@ class OpenedSource final : public BatchSource {
   }
 
   void RequestCancel() noexcept override {
+    // Next() can end the read while the host handles this call. As in Drop().
+    std::shared_ptr<const OpenSource> open;
     std::shared_ptr<BatchSource> source;
     {
       std::lock_guard lock(mutex_);
       if (std::exchange(cancelled_, true)) return;
+      open = open_;
       source = source_;
     }
     if (source) source->RequestCancel();
@@ -82,9 +86,10 @@ class OpenedSource final : public BatchSource {
   // Ends the read. The host's destructors run without the lock, the source's
   // before those of the captures of `open`, which it may refer to.
   void Drop() noexcept {
-    const auto open = std::move(open_);
+    std::shared_ptr<const OpenSource> open;
     std::shared_ptr<BatchSource> source;
     std::lock_guard lock(mutex_);
+    open.swap(open_);
     source.swap(source_);
   }
 
@@ -94,7 +99,7 @@ class OpenedSource final : public BatchSource {
   // engine makes one call at a time.
   std::shared_ptr<const OpenSource> open_;
   std::shared_ptr<BatchSource> source_;
-  std::mutex mutex_;  // Guards cancelled_ and changes to source_.
+  std::mutex mutex_;  // Guards cancelled_ and changes to open_ and source_.
   bool cancelled_ = false;
 };
 }  // namespace

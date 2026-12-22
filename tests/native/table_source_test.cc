@@ -22,6 +22,7 @@
 #include "quixote/sql.h"
 #include "runtime_factory.h"
 #include "table_source.h"
+#include "utf8.h"
 
 using namespace quixote;
 
@@ -414,10 +415,12 @@ void BrokenHostsFailTheQuery() {
   }
   CHECK(log->reads == 0);
 
-  // The source promises the right schema and a batch breaks the promise.
-  fails(ErrorCode::Type, shaped(expected, {1, 0}, wanted));
+  // The source promises the right schema and a batch breaks the promise. That
+  // ends the source where it was read, so no cancel follows.
+  CHECK(fails(ErrorCode::Type, shaped(expected, {1, 0}, wanted)).find("column 0 is 'n'") != std::string::npos);
   fails(ErrorCode::Type, shaped(expected, wanted, {0}));
   fails(ErrorCode::Type, shaped(expected, wanted, {0, 3}));
+  CHECK(log->cancels == 0);
 
   // One source object cannot serve two executions.
   auto cached = std::make_shared<EventSource>(log, expected, [wanted](int call) -> std::optional<Batch> {
@@ -454,7 +457,7 @@ void HostExceptionsReachTheCaller() {
 }
 
 void MalformedBatchesAreRejected() {
-  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  auto runtime = MakeTestRuntime({4, 1, 64 << 20});
   Session session(runtime, 16 << 20);
   auto log = std::make_shared<Log>();
   // Reads every byte the offsets describe, so a missed check reads past the end.
@@ -487,15 +490,23 @@ void MalformedBatchesAreRejected() {
     a.children[0].null_count = -1;
   });
 
-  // Offsets that change between the import and the hand-over are caught too.
-  Fails(ErrorCode::Invalid, [&] {
-    (void)run([&](const Columns& columns) {
-      int32_t* offsets = nullptr;
-      auto batch = HostBatch(Rows(0, 4), columns, {}, [&](HostArray& a) { offsets = a.offsets[0]; });
-      offsets[2] = 1 << 20;
-      return batch;
-    });
-  });
+  // Offsets that change between the import and the hand-over are caught too. The
+  // other workers must then neither read on nor publish a total without the batch.
+  for (int i = 0; i < 50; ++i) {
+    log->reads = 0;
+    auto stream = session.FromSource(kEvents, [log](const ScanRequest& request) {
+      return std::make_shared<EventSource>(log, Narrow(kEvents, request.columns),
+          [columns = request.columns](int call) -> std::optional<Batch> {
+            if (call) return {};
+            int32_t* offsets = nullptr;
+            auto batch = HostBatch(Rows(0, 4), columns, {}, [&](HostArray& a) { offsets = a.offsets[0]; });
+            offsets[2] = 1 << 20;
+            return batch;
+          });
+    }).Select({Col("name").Upper().Count()}).Stream({.max_contexts = 4});
+    Fails(ErrorCode::Invalid, [&] { (void)stream.Next(); });
+    CHECK(log->reads == 1);
+  }
   Idle(runtime, *log);
 
   // Text is not checked, but a cut-off UTF-8 sequence stays inside its value.
@@ -593,6 +604,48 @@ void AFailedReadEndsTheSourceAtOnce() {
   CHECK(log->opens == 1 && log->reads == 1 && log->cancels == 0);
 }
 
+void ACancelKeepsTheFactoryAliveUntilItReturns() {
+  // The read ends and lets go of `open` while the host still handles the cancel.
+  // The source may use what `open` captured until RequestCancel() returns.
+  struct Race {
+    std::weak_ptr<int> captured;
+    std::latch reading{1}, cancelling{1}, ended{1};
+    bool alive = false;
+  };
+  struct Racing final : BatchSource {
+    Racing(Schema schema, Race& race) : schema_(std::move(schema)), race_(race) {}
+    const Schema& schema() const override { return schema_; }
+    std::optional<Batch> Next() override {
+      race_.reading.count_down();
+      race_.cancelling.wait();
+      return {};
+    }
+    void RequestCancel() noexcept override {
+      race_.cancelling.count_down();
+      race_.ended.wait();
+      race_.alive = !race_.captured.expired();
+    }
+    Schema schema_;
+    Race& race_;
+  };
+  Race race;
+  auto token = std::make_shared<int>(0);
+  race.captured = token;
+  auto source = detail::OpenOnFirstRead(kEvents, {1}, std::make_shared<const Open>(
+      [&race, token = std::move(token)](const ScanRequest& request) {
+        return std::make_shared<Racing>(Narrow(kEvents, request.columns), race);
+      }));
+  std::thread reader([&] {
+    (void)source->Next();
+    race.ended.count_down();
+  });
+  race.reading.wait();
+  source->RequestCancel();
+  reader.join();
+  CHECK(race.alive);
+  CHECK(race.captured.expired());
+}
+
 void LimitStopsAnEndlessSource() {
   auto runtime = MakeTestRuntime({2, 1, 64 << 20});
   Session session(runtime, 16 << 20);
@@ -630,12 +683,131 @@ void SourcesEndBeforeTheQueryDoes() {
   // then, and a later cancel must not reach it.
   entered->wait();
   CHECK(log->reads == 4 && log->sources == 0);
+  session.Cancel();
   release->count_down();
-  auto total = stream.Next();
-  CHECK(Values(Table::FromBatches(total->schema(), {*total})) == std::vector<Cell>{4950});
-  stream.Close();
-  CHECK(log->cancels == 0);
+  Fails(ErrorCode::Cancelled, [&] { (void)stream.Next(); });
+  CHECK(log->cancels == 0 && tail->cancels == 1);
   Idle(runtime, *tail);
+}
+
+void CancelDuringOpenEndsTheQuery() {
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 16 << 20);
+  for (const bool twice : {false, true}) {
+    auto log = std::make_shared<Log>();
+    std::latch entered{1}, release{1};
+    auto events = session.FromSource(kEvents, [&, log](const ScanRequest& request) {
+      entered.count_down();
+      release.wait();
+      // Endless until cancelled, so a lost cancel would hang here.
+      auto slot = std::make_shared<EventSource*>(nullptr);
+      auto source = std::make_shared<EventSource>(log, Narrow(kEvents, request.columns),
+          [slot](int) -> std::optional<Batch> {
+            (*slot)->WaitForCancel();
+            return {};
+          });
+      *slot = source.get();
+      return source;
+    });
+    auto stream = (twice ? events.UnionAll(events) : events).Stream();
+    entered.wait();
+    session.Cancel();
+    release.count_down();
+    Fails(ErrorCode::Cancelled, [&] { (void)stream.Next(); });
+    Idle(runtime, *log);
+  }
+}
+
+// The same rows in memory answer every query the same way.
+void ResultsMatchAnInMemoryTable() {
+  const Schema schema{kEvents.fields, {{"origin", "test"}}};
+  auto runtime = MakeTestRuntime({4, 2, 128 << 20});
+  Session host(runtime, 32 << 20), memory(runtime, 32 << 20);
+  auto rows = Rows(0, 100);
+  for (std::size_t i = 0; i < rows.size(); i += 7) rows[i].n = {};
+  auto log = std::make_shared<Log>();
+  host.RegisterQuery("events", host.FromSource(kEvents, [=](const ScanRequest& request) {
+    Record(*log, request);
+    return std::make_shared<EventSource>(log, Narrow(kEvents, request.columns),
+        [rows, columns = request.columns](int call) -> std::optional<Batch> {
+          if (call == 2) return {};
+          const auto middle = rows.begin() + 41;
+          return HostBatch(call ? std::vector(middle, rows.end()) : std::vector(rows.begin(), middle), columns);
+        });
+  }));
+  memory.RegisterTable("events", Table::FromBatches(kEvents, {HostBatch(rows, {0, 1, 2, 3})}));
+  const auto few = Table::FromBatches(kEvents, {HostBatch(Rows(95, 105), {0, 1, 2, 3})});
+  host.RegisterTable("few", few);
+  memory.RegisterTable("few", few);
+  auto text = [](Session& session, const std::string& sql) {
+    // One text column per row, sorted, so that every type compares alike.
+    std::vector<std::string> out;
+    const auto result = session.Sql(sql).Collect();
+    for (const auto& batch : result.batches()) {
+      const auto& values = detail::Columns(batch)[0];
+      for (uint64_t r = 0; r < batch.num_rows(); ++r)
+        out.emplace_back(detail::StringAt(values, r).value_or("null"));
+    }
+    std::ranges::sort(out);
+    return out;
+  };
+  for (const std::string sql : {
+           "SELECT concat(name, ' ', row_number() OVER (ORDER BY id DESC)) FROM events",
+           "SELECT concat(day, ' ', count(n) OVER (PARTITION BY day ORDER BY id)) FROM events",
+           "SELECT concat(count(*) OVER ()) FROM events",
+           "SELECT concat(f.id, ' ', e.name) FROM few f LEFT JOIN events e ON f.id = e.id",
+           "SELECT concat(e.id, ' ', f.name) FROM events e LEFT JOIN few f ON f.id = e.id AND f.n > e.day",
+           "SELECT concat(e.id, ' ', f.id) FROM events e FULL JOIN few f ON f.id = e.id",
+           "SELECT name FROM events WHERE id NOT IN (SELECT id FROM few)",
+           "SELECT name FROM few f WHERE EXISTS (SELECT 1 FROM events e WHERE e.id = f.id)",
+           "SELECT name FROM events EXCEPT SELECT name FROM few",
+           "SELECT concat(day, ' ', count(DISTINCT n)) FROM events GROUP BY day",
+           "SELECT concat(count(*)) FROM events a CROSS JOIN events b",
+           "SELECT concat(count(*)) FROM (SELECT 1 FROM events UNION ALL SELECT 2 FROM events) u",
+           "SELECT concat(max(a.n), ' ', min(b.name)) FROM events a JOIN events b ON a.id = b.n WHERE b.day = 1"}) {
+    log->opens = 0;
+    const auto expected = text(memory, sql);
+    if (text(host, sql) != expected || expected.empty()) throw std::runtime_error("differs: " + sql);
+    if (log->opens != 1) throw std::runtime_error("opens: " + sql);
+  }
+  Idle(runtime, *log);
+
+  // Metadata of the registered schema is part of what the source must deliver.
+  auto counted = host.FromSource(schema, [](const ScanRequest& request) {
+    auto batch = HostBatch(Rows(0, 9), request.columns);
+    ArrowSchema exported{};
+    ArrowArray array{};
+    ExportArray(batch, &exported, &array);
+    // One entry in Arrow's layout: native-endian int32 lengths before each text.
+    static const std::string metadata("\1\0\0\0\6\0\0\0origin\4\0\0\0test", 22);
+    ArrowSchema named{"+s", "", metadata.data(), 0, exported.n_children, exported.children, nullptr,
+                      [](ArrowSchema* s) { s->release = nullptr; }, nullptr};
+    auto relabelled = ImportArray(&named, &array);
+    exported.release(&exported);
+    ArrowArrayStream out{};
+    ExportTable(Table::FromBatches(relabelled.schema(), {relabelled}), &out);
+    return ImportStream(&out);
+  });
+  CHECK(Values(counted.Select({CountRows()}).Collect()) == std::vector<Cell>{9});
+  CHECK(counted.Select({Col("n")}).Collect().schema().metadata == schema.metadata);
+}
+
+void ReplayingMoreThanTheBudgetFails() {
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 256 << 10);
+  auto log = std::make_shared<Log>();
+  auto events = session.FromSource(kEvents, [log](const ScanRequest& request) {
+    return std::make_shared<EventSource>(log, Narrow(kEvents, request.columns),
+        [columns = request.columns](int call) -> std::optional<Batch> {
+          return HostBatch(Rows(call * 100, call * 100 + 100), columns);
+        });
+  });
+  // One reader streams an endless table. Two need its rows kept.
+  CHECK(events.Limit(5000).Select({CountRows()}).Collect().num_rows() == 1);
+  Fails(ErrorCode::ResourceLimit, [&] {
+    (void)events.Join(events, {"id"}, {"id"}).Select({CountRows()}).Collect();
+  });
+  Idle(runtime, *log);
 }
 
 void DroppingAStreamReleasesTheSourceButNotItsBatches() {
@@ -701,8 +873,12 @@ int main() {
       {"cancel open", CancelDuringOpenIsNotLost},
       {"one cancel", ASourceHearsOneCancelAndNoneAfterItsEnd},
       {"failed read", AFailedReadEndsTheSourceAtOnce},
+      {"cancel at end", ACancelKeepsTheFactoryAliveUntilItReturns},
       {"limit", LimitStopsAnEndlessSource},
       {"early end", SourcesEndBeforeTheQueryDoes},
+      {"cancel while opening", CancelDuringOpenEndsTheQuery},
+      {"same results", ResultsMatchAnInMemoryTable},
+      {"replay budget", ReplayingMoreThanTheBudgetFails},
       {"dropped stream", DroppingAStreamReleasesTheSourceButNotItsBatches},
       {"factory lifetime", TheFactoryLivesWithItsQueries},
   };
