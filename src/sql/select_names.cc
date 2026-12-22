@@ -3,7 +3,9 @@
 // each is replaced by the expression it stands for before anything is bound.
 #include <algorithm>
 #include <functional>
+#include <set>
 #include <unordered_map>
+#include <utility>
 
 #include "sql/planner_internal.h"
 
@@ -222,6 +224,46 @@ SelectAst ResolveSubqueryAliases(const SelectAst& sel, const std::vector<ColumnR
     ResolveHavingAliases(*out.having, out.items, input, keys);
   }
   return out;
+}
+
+void RefuseHiddenAliases(const PlannerState& st, const SelectAst& sel, const std::vector<ColumnRef>& own) {
+  if (st.outer_scopes.empty()) return;
+  enum class In { Having, Qualify, Aggregate };
+  // An alias can stand for others, so read each expression once for each place.
+  std::set<std::pair<const void*, In>> seen;
+  auto visit = [&](auto& self, const ExprAst& e, In in) -> void {
+    if (IsUnqualifiedName(e)) {
+      const auto folded = detail::FoldAscii(e.text);
+      const auto same = [&](const ExprAst& g) { return IsUnqualifiedName(g) && detail::FoldAscii(g.text) == folded; };
+      const auto grouped = [&](const auto& set) { return std::ranges::any_of(set, same); };
+      if (ScopeHas(own, e)) return;
+      if (in == In::Qualify && (grouped(sel.group_by) || std::ranges::any_of(sel.grouping_sets, grouped))) return;
+      for (const auto& it : sel.items) {
+        if (detail::FoldAscii(it.alias) != folded) continue;
+        if (in != In::Having &&
+            std::ranges::any_of(st.outer_scopes, [&](const auto& scope) { return ScopeHas(*scope.columns, e); })) {
+          Fail(e.pos, "'" + e.text + "' is both an alias in this SELECT list and a column of a query around it, "
+                      "which HAVING and QUALIFY do not support here; use another alias",
+               ErrorCode::NotImplemented);
+        }
+        if (seen.emplace(&it.expr, in).second) self(self, it.expr, in);
+      }
+      return;
+    }
+    if (IsAggregateCall(e)) in = In::Aggregate;
+    for (const auto& a : e.args) self(self, a, in);
+    if (e.filter) self(self, *e.filter, in);
+    for (const WindowAst* w = e.window.get(); w && seen.emplace(w, in).second;) {
+      for (const auto& p : w->partition_by) self(self, p, in);
+      for (const auto& o : w->order_by) self(self, o.expr, in);
+      const auto base = std::ranges::find_if(sel.windows, [&](const NamedWindowAst& named) {
+        return !w->ref_name.empty() && detail::FoldAscii(named.name) == detail::FoldAscii(w->ref_name);
+      });
+      w = base == sel.windows.end() ? nullptr : &base->spec;
+    }
+  };
+  if (sel.having) visit(visit, *sel.having, In::Having);
+  if (sel.qualify) visit(visit, *sel.qualify, In::Qualify);
 }
 
 std::vector<OrderAst> ExpandOrderByAll(const std::vector<OrderAst>& order_by, size_t outputs) {

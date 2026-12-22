@@ -315,6 +315,12 @@ ExprAst ResolveWhereAliases(const SelectAst& sel, const std::vector<ColumnRef>& 
 // All of them at once for a correlated subquery, whose names must be settled before the
 // remaining ones are looked up in the outer query.
 SelectAst ResolveSubqueryAliases(const SelectAst& sel, const std::vector<ColumnRef>& input);
+// DuckDB looks for some names in the queries around a SELECT before it takes them for an alias of the
+// SELECT list: those in the aggregates of HAVING, and those in QUALIFY and the windows it uses, but
+// not an alias in GROUP BY. An alias in HAVING or QUALIFY stands for its expression as it is written,
+// and the same holds for the names in there. The functions above take the alias. This one fails where
+// that would be another value. `own` is what FROM provides.
+void RefuseHiddenAliases(const PlannerState& st, const SelectAst& sel, const std::vector<ColumnRef>& own);
 // ORDER BY ALL as one ordinal for each output column.
 std::vector<OrderAst> ExpandOrderByAll(const std::vector<OrderAst>& order_by, size_t outputs);
 
@@ -429,8 +435,8 @@ struct OuterReads {
   std::vector<ColumnRef> own;   // the columns of its own tables
   bool uses_window = false;     // one of its WINDOW definitions
 };
-OuterReads FindOuterReads(const QueryAst& sub, const std::vector<ColumnRef>& own, const std::vector<ColumnRef>& outer,
-                          bool aliases_first);
+OuterReads FindOuterReads(const PlannerState& st, const QueryAst& sub, const std::vector<ColumnRef>& own,
+                          const std::vector<ColumnRef>& outer);
 
 // The distinct combinations of outer columns that a subquery is planned for.
 struct KeyColumn {

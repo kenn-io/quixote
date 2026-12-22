@@ -1072,6 +1072,11 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   from DuckDB 2.0.1, and nothing that `main` accepted changed. The 65 TPC-H and
   ClickBench plans are unchanged. With no equality between the subquery and the
   outer query, the join tests every pair of rows.
+- **Aliases that are also outer columns:** in `QUALIFY` and in the aggregates of
+  `HAVING`, DuckDB reads the outer column where 0.5.1 read the alias, with no
+  error. A subquery now reads it too or refuses the name. Of 6,000 random
+  statements with such names, 302 gave another answer than DuckDB 2.0.1 before
+  and none do now.
 - **Correlated aggregates read only demanded keys:** a correlated scalar
   aggregate is decorrelated into a `GROUP BY` over the subquery's correlation
   keys. When the outer relation is estimated to have fewer rows than that

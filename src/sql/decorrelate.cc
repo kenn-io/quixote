@@ -3472,11 +3472,9 @@ std::set<std::string> NamedWindows(const SelectAst& sel, const Find& each_use) {
 // alias of its SELECT list, or an outer column, in the order in which DuckDB looks. It happens
 // once, here. Everything later reads an outer column by its physical name.
 //
-// In QUALIFY and in the aggregates of HAVING, DuckDB looks for an outer column before an alias.
-// With `aliases_first`, a window that QUALIFY uses and those aggregates take the alias, as they
-// always have in a subquery that reads no outer column in any other place.
-OuterReads FindOuterReads(const QueryAst& sub, const std::vector<ColumnRef>& own, const std::vector<ColumnRef>& outer,
-                          bool aliases_first) {
+// In the aggregates of HAVING, DuckDB looks for an outer column before an alias.
+OuterReads FindOuterReads(const PlannerState& st, const QueryAst& sub, const std::vector<ColumnRef>& own,
+                          const std::vector<ColumnRef>& outer) {
   SelectAst raw = std::get<SelectAst>(sub.body);
   // A WINDOW that nothing uses is never evaluated, so it reads nothing.
   const auto used = NamedWindows(raw, [&](const auto& use) {
@@ -3486,26 +3484,19 @@ OuterReads FindOuterReads(const QueryAst& sub, const std::vector<ColumnRef>& own
     for (const auto& o : sub.order_by) use(o.expr);
   });
   const auto is_used = [&](const NamedWindowAst& w) { return used.contains(detail::FoldAscii(w.name)); };
-  if (!aliases_first) {
-    auto bind_aggregates = [&](auto& self, ExprAst& e) -> void {
-      if (IsAggregateCall(e)) return BindOuterRefsToPhysical(e, own, outer);
-      for (auto& a : e.args) self(self, a);
-    };
-    if (raw.having) bind_aggregates(bind_aggregates, *raw.having);
-    const auto in_qualify = NamedWindows(raw, [&](const auto& use) { if (raw.qualify) use(*raw.qualify); });
-    for (auto& w : raw.windows) {
-      if (!in_qualify.contains(detail::FoldAscii(w.name))) continue;
-      for (auto& p : w.spec.partition_by) BindOuterRefsToPhysical(p, own, outer);
-      for (auto& o : w.spec.order_by) BindOuterRefsToPhysical(o.expr, own, outer);
-    }
-  }
+  auto bind_aggregates = [&](auto& self, ExprAst& e) -> void {
+    if (IsAggregateCall(e)) return BindOuterRefsToPhysical(e, own, outer);
+    for (auto& a : e.args) self(self, a);
+  };
+  if (raw.having) bind_aggregates(bind_aggregates, *raw.having);
+  RefuseHiddenAliases(st, raw, own);
   OuterReads out{AnnotateSelect(raw, own, outer), sub.order_by, {}, own, std::ranges::any_of(raw.windows, is_used)};
   std::set<std::string> read;
   auto note = [&](const ExprAst& e) { read.insert(e.physical); };
   for (auto& o : out.order_by) {
     if (o.expr.kind == ExprKind::Star || NamesOutput(o.expr, raw)) continue;
     ForEachColumn(o.expr, [&](ExprAst& c) { if (!NamesOutput(c, raw)) BindOuterRefsToPhysical(c, own, outer); });
-    if (!aliases_first && o.expr.kind != ExprKind::Column) ResolveAliases(o.expr, out.sel.items, own);
+    if (o.expr.kind != ExprKind::Column) ResolveAliases(o.expr, out.sel.items, own);
     ForEachColumn(std::as_const(o.expr), note);
   }
   // An item that only names an earlier one keeps that name.
@@ -3590,13 +3581,13 @@ class JoinableSubquery {
     if (!std::holds_alternative<SelectAst>(sub.body)) return;
     const CteScope ctes = scope_.PlanCtes(sub);
     Relation from = scope_.PlanFrom(sub);
-    const OuterReads reads = FindOuterReads(sub, from.columns, rel.columns, true);
+    const OuterReads reads = FindOuterReads(st, sub, from.columns, rel.columns);
     if (reads.columns.empty()) return;
     if (JoinsByEquality(sub, reads.sel, from.columns, rel.columns, use)) {
       from_ = std::move(from);
       return;
     }
-    unnested_ = UnnestSubquery(st, rel, sub, FindOuterReads(sub, from.columns, rel.columns, false));
+    unnested_ = UnnestSubquery(st, rel, sub, reads);
     from_ = PlanFromClause(st, std::get<SelectAst>(unnested_->query.body).from.get());
   }
   const QueryAst& query() const { return unnested_ ? unnested_->query : sub_; }
@@ -5371,7 +5362,7 @@ bool IsSubqueryCorrelated(PlannerState& st, const QueryAst& sub, const std::vect
   if (!std::holds_alternative<SelectAst>(sub.body)) return false;
   OuterScope scope(st, outer_cols, sub);
   const CteScope ctes = scope.PlanCtes(sub);
-  return !FindOuterReads(sub, scope.PlanFrom(sub).columns, outer_cols, true).columns.empty();
+  return !FindOuterReads(st, sub, scope.PlanFrom(sub).columns, outer_cols).columns.empty();
 }
 
 bool TryApplyUncorrelatedPositiveIn(PlannerState& st, Relation& rel, const ExprAst& probe_ast,

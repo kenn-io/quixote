@@ -294,8 +294,10 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 - As in DuckDB, an input column wins over an alias of the same name. Two places
   differ. `ORDER BY name` or `DISTINCT ON (name)` alone means the output column,
   and `HAVING` reads `name` as an alias unless it is one of the grouped columns.
-- In a subquery, an alias wins over a column of the outer query, except in
-  `QUALIFY` and inside an aggregate in `HAVING`.
+- In a subquery, an alias wins over a column of the outer query. In `QUALIFY`,
+  and inside an aggregate in `HAVING`, DuckDB reads the outer column instead.
+  Quixote does too for `HAVING` in a [correlated subquery](#subqueries), and
+  otherwise refuses the name. Give the output another alias.
 - An alias that two different outputs share is an error in all of these clauses
   and in `GROUP BY`. `ORDER BY name` and `DISTINCT ON (name)` alone also refuse a
   name that outputs have without an alias. Both `SELECT a AS x, b AS x FROM t

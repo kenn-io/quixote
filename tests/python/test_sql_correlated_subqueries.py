@@ -145,6 +145,15 @@ def compare(session, db, sql):
     "SELECT id, (SELECT count(*) FROM u WHERE u.k = t.k + (SELECT min(k) FROM x)) AS a FROM t",
     "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND t.v + 2 IN (SELECT m FROM x))",
     "SELECT id FROM t WHERE k IN (SELECT u.k FROM u WHERE u.k = t.k AND t.v + 2 IN (SELECT m FROM x))",
+    # Also where nothing else in the subquery reads the outer query, and beside an equality with it.
+    "SELECT id, (SELECT count(*) AS v FROM u HAVING sum(u.w + v) > 790) AS a FROM t",
+    "SELECT id, (SELECT count(*) AS v FROM u WHERE u.k = t.k HAVING sum(u.w + v) > 260) AS a FROM t",
+    # The alias v comes first here, also in a derived table.
+    "SELECT id, (SELECT sum(v) FROM (SELECT u.w AS v FROM u GROUP BY u.w HAVING v > 100) s) AS a FROM t",
+    "SELECT id, (SELECT sum(b) FROM (SELECT u.w AS v, v + 1 AS b FROM u GROUP BY u.w HAVING b > 100) s) AS a FROM t",
+    "SELECT id, (SELECT sum(b) FROM (SELECT u.w AS v, max(v + 1) AS b FROM u GROUP BY u.w) s) AS a FROM t",
+    "SELECT id, (SELECT sum(b) FROM (SELECT u.w AS v, v + 1 AS b FROM u GROUP BY v"
+    " QUALIFY row_number() OVER (ORDER BY v) < 3 AND b > 20) s) AS a FROM t",
     # Stars show the columns of the subquery alone. The short forms read the outer query too.
     "SELECT id FROM t WHERE EXISTS (SELECT * EXCLUDE (n) FROM u WHERE u.k = t.k)",
     "SELECT id FROM t WHERE k IN (SELECT * EXCLUDE (w, n) FROM u WHERE u.w > t.v)",
@@ -359,13 +368,40 @@ def test_form_that_cannot_read_the_outer_query(session, sql, message):
     "SELECT id FROM t WHERE k IN (WITH c1 AS (SELECT k AS v FROM u), c2 AS (SELECT v AS k FROM c1) SELECT k FROM c2 WHERE k < 3)",
     "SELECT id FROM t WHERE EXISTS (SELECT rank() OVER (ORDER BY u.w) FROM u WHERE u.k = t.k)",
     "SELECT id, (WITH c AS (SELECT 1 AS a) SELECT a FROM c WINDOW w AS (ORDER BY t.k)) AS a FROM t",
-    "SELECT id, (SELECT 1 AS v HAVING count(v + 1) < 3) AS a FROM t",
     "SELECT id FROM t WHERE EXISTS (SELECT u.w + 1 AS a, a FROM u ORDER BY -a)",
     "SELECT id FROM t WHERE EXISTS (SELECT u.w + 1 AS a, a FROM u WHERE u.k = t.k ORDER BY -a)",
     "SELECT id FROM t WHERE k IN (SELECT u.k FROM u WHERE u.k = t.k WINDOW o AS (ORDER BY u.w))",
 ])
 def test_subquery_that_joins_by_equality_or_reads_nothing(session, db, sql):
     compare(session, db, sql)
+
+
+# DuckDB reads t.v in each of these, although v is also an alias right there. The alias would give
+# another answer without an error.
+@pytest.mark.parametrize("subquery, message", [
+    ("SELECT u.w AS v FROM u GROUP BY u.w HAVING max(v) > 100", "'v' here, belongs to the outer query"),
+    ("SELECT u.w AS v FROM u QUALIFY row_number() OVER (ORDER BY u.w) < 2 AND v > 20", "both an alias"),
+    ("SELECT u.w AS v FROM u WINDOW o AS (PARTITION BY v) QUALIFY count(*) OVER o > 3", "both an alias"),
+    ("SELECT u.w AS v FROM u WINDOW o AS (PARTITION BY v), p AS (o) QUALIFY count(*) OVER p > 3", "both an alias"),
+    ("SELECT 1 FROM (SELECT u.w AS v FROM u GROUP BY u.w HAVING max(v) > 100) s", "both an alias"),
+    ("SELECT 1 FROM (SELECT u.w AS v FROM u QUALIFY row_number() OVER (ORDER BY u.w) < 2 AND v > 20) s", "both an alias"),
+    ("SELECT 1 FROM (SELECT u.w AS v FROM u WINDOW o AS (PARTITION BY v) QUALIFY count(*) OVER o > 3) s", "both an alias"),
+    ("SELECT 1 FROM (SELECT u.k AS v FROM u GROUP BY v QUALIFY count(*) OVER () < 9 AND max(v) > 3) s", "both an alias"),
+    ("WITH c AS (SELECT u.w AS v FROM u GROUP BY u.w HAVING max(v) > 100) SELECT * FROM c", "both an alias"),
+    ("SELECT u.w AS v FROM u GROUP BY u.w HAVING max(v) > 100 UNION ALL SELECT 1 WHERE false", "both an alias"),
+    ("SELECT 1 FROM x WHERE x.k IN (SELECT u.k AS v FROM u GROUP BY u.k HAVING max(v) > 1)", "both an alias"),
+    ("SELECT 1 FROM x WHERE EXISTS (SELECT u.w AS v FROM u WHERE u.k = x.k GROUP BY u.w HAVING max(v) > 100)", "both an alias"),
+    # An alias that reads the alias v.
+    ("SELECT u.w AS v, max(v + 1) AS b FROM u GROUP BY u.w HAVING b > 100", "both an alias"),
+    ("SELECT u.w AS v, v + 1 AS b FROM u QUALIFY row_number() OVER (ORDER BY u.w) < 2 AND b > 20", "both an alias"),
+    ("SELECT 1 FROM (SELECT u.w AS v, max(v + 1) AS b FROM u GROUP BY u.w HAVING b > 100) s", "both an alias"),
+])
+def test_alias_that_hides_an_outer_column_is_refused(session, db, subquery, message):
+    db.sql(f"SELECT id FROM t WHERE EXISTS ({subquery})").fetchall()
+    with pytest.raises(NotImplementedError, match=message):
+        session.sql(f"SELECT id FROM t WHERE EXISTS ({subquery})")
+    # Without a column of that name around it, the alias is all that it can be.
+    session.sql(f"SELECT k FROM x WHERE EXISTS ({subquery})").collect()
 
 
 def test_name_that_only_the_statement_around_a_view_has_is_unknown_in_the_view(session):

@@ -206,14 +206,15 @@ void RefuseOuterAggregates(const ExprAst& ast, const OuterReads& reads, const Do
     for (const auto& a : ast.args) RefuseOuterAggregates(a, reads, domain);
     return;
   }
-  bool own = false, outer = false;
+  bool own = false;
+  const ExprAst* outer = nullptr;
   ForEachColumn(ast, [&](const ExprAst& c) {
-    outer = outer || domain.names.contains(c.physical);
+    if (domain.names.contains(c.physical)) outer = &c;
     own = own || ScopeHas(reads.own, c);  // current_date without parentheses is neither
   });
   if (outer && !own) {
-    Fail(ast.pos, "an aggregate that reads only columns of the outer query belongs to the outer query, "
-                  "which is not supported", ErrorCode::NotImplemented);
+    Fail(ast.pos, "an aggregate that reads only columns of the outer query, such as '" + outer->text +
+                      "' here, belongs to the outer query, which is not supported", ErrorCode::NotImplemented);
   }
 }
 
@@ -451,7 +452,7 @@ std::optional<KeyedTable> PlanKeyedTable(PlannerState& st, const TableRefAst& re
   const auto& sub = *ref.subquery;
   if (!std::holds_alternative<SelectAst>(sub.body)) return std::nullopt;
   const CteScope ctes = scope.PlanCtes(sub);
-  const auto reads = FindOuterReads(sub, scope.PlanFrom(sub).columns, left.columns, false);
+  const auto reads = FindOuterReads(st, sub, scope.PlanFrom(sub).columns, left.columns);
   if (reads.columns.empty()) return std::nullopt;
   const Domain domain = MakeDomain(st, left, reads.columns);
   Rows rows = PlanRows(st, sub, reads, domain);
