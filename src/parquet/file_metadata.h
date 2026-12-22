@@ -6,7 +6,7 @@
 
 namespace quixote::detail::parquet_scan {
 class File;
-enum class Codec { Uncompressed, Zstd, Snappy, Lz4Raw, Gzip, Unsupported };
+enum class Codec { Uncompressed, Zstd, Snappy, Lz4Raw, Gzip, Brotli, Unsupported };
 struct ValueEncoding { uint8_t bytes; bool big_endian; };
 struct IndexBlock {
   int64_t offset = 0;
@@ -27,6 +27,7 @@ struct ColumnRange {
   std::optional<std::string> lower, upper;
   int64_t nan_count = -1;
   bool exact_bounds = false;
+  int32_t wire_codec = 0;  // Names an unsupported codec in the error.
   int64_t uncompressed_bytes = -1, logical_string_bytes = -1;
   void Validate(int64_t rows, int64_t footer_start) const;
 };
