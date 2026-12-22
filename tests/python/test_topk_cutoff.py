@@ -13,6 +13,7 @@ import pyarrow.parquet as pq
 import pytest
 
 import quixote as qe
+from parquet_footer import MAX, MAX_EXACT, MIN, MIN_EXACT, NULL_COUNT, OLD_MAX, OLD_MIN, edit_statistics
 from runtime_factory import make_runtime
 
 pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
@@ -239,6 +240,116 @@ def test_text_keys_skip_row_groups(tmp_path, order, first, pruned):
         for direction, ids in (("", [0, 1, 2]), ("DESC", [4095, 4094, 4093])):
             result = s.sql(f"SELECT id FROM t ORDER BY long {direction} LIMIT 3").collect()
             assert pa.table(result)["id"].to_pylist() == ids
+
+
+def _signed(text):
+    """The order of old writers, which compared bytes as signed numbers."""
+    return [byte - 256 if byte > 127 else byte for byte in text]
+
+
+def _shorten(size):
+    def change(statistics, _):
+        # A shorter minimum is still a bound. The last byte of a shorter maximum goes up.
+        if len(statistics[MIN]) > size:
+            statistics.update({MIN: statistics[MIN][:size], MIN_EXACT: False})
+        if len(statistics[MAX]) > size:
+            statistics.update({MAX: statistics[MAX][:size - 1] + bytes([statistics[MAX][size - 1] + 1]), MAX_EXACT: False})
+    return change
+
+
+def _drop(*fields):
+    return lambda statistics, _: [statistics.pop(field, None) for field in fields]
+
+
+def _swap(statistics, _):
+    statistics[MIN], statistics[MAX] = statistics[MAX], statistics[MIN]
+
+
+# What a writer may leave in the footer: how to change the statistics, whether the
+# file declares the order of its bounds, and whether the scan has to use the bounds
+# (True), must not trust them (False) or may do either (None).
+FOOTERS = {
+    "exact": (lambda statistics, _: None, True, True),
+    "short_1": (_shorten(1), True, None), "short_64": (_shorten(64), True, None),
+    "short_65": (_shorten(65), True, True), "short_70": (_shorten(70), True, True),
+    "only_minimum": (_drop(MAX, MAX_EXACT, MIN_EXACT), True, None), "only_maximum": (_drop(MIN, MAX_EXACT, MIN_EXACT), True, None),
+    "exactness_unknown": (_drop(MAX_EXACT, MIN_EXACT), True, True), "no_null_count": (_drop(NULL_COUNT), True, True),
+    "swapped": (_swap, True, False),
+    # Bounds in the order of signed bytes, in the old fields or without a declared order.
+    "old_fields": ("old", True, False), "old_fields_and_no_order": ("old", False, False), "no_order": ("signed", False, False),
+}
+
+
+def _keys(shared):
+    """4,096 strings in 16 groups, one of them all null. Signed and unsigned bytes sort differently."""
+    letters = "aéz€~ß"
+    keys = [None if i % 11 == 0 else shared + letters[i // GROUP % 6] + f"{(i * 77) % GROUP + i // GROUP * 1000:05d}" + "é" * (i % 3)
+            for i in range(16 * GROUP)]
+    keys[5 * GROUP:6 * GROUP] = [None] * GROUP
+    return keys
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+@pytest.mark.parametrize("shared", ["", "p" * 64], ids=["differ_early", "differ_after_64"])
+@pytest.mark.parametrize("footer", FOOTERS)
+def test_text_keys_with_other_statistics(tmp_path, footer, shared, workers):
+    change, column_orders, useful = FOOTERS[footer]
+    keys = _keys(shared)
+    table = pa.table({"id": pa.array(range(len(keys)), pa.int64()), "k": pa.array(keys, pa.string())})
+    path = tmp_path / "t.parquet"
+    pq.write_table(table, path, row_group_size=GROUP, data_page_size=512)
+
+    def signed(statistics, group):
+        texts = [k.encode() for k in keys[group * GROUP:(group + 1) * GROUP] if k is not None]
+        for field in (MIN, MAX, MIN_EXACT, MAX_EXACT):
+            statistics.pop(field, None)
+        if texts:
+            low, high = min(texts, key=_signed), max(texts, key=_signed)
+            statistics.update({OLD_MIN: low, OLD_MAX: high} if change == "old" else {MIN: low, MAX: high})
+
+    def edit(statistics, group):
+        if callable(change):
+            if MIN in statistics:
+                change(statistics, group)
+        else:
+            signed(statistics, group)
+
+    edit_statistics(path, "k", edit, column_orders)
+    assert pq.read_table(path).equals(table)
+    queries = skipped = 0
+    with make_runtime(cpu_threads=workers, io_threads=2) as rt, qe.Session(rt) as s:
+        s.register("ref", table)
+        s.register("pq", str(path))
+        for order in ORDERS:
+            for sql in (f"SELECT id, k FROM {{t}} ORDER BY k {order} LIMIT 7", f"SELECT id FROM {{t}} ORDER BY k {order}, id DESC LIMIT 5 OFFSET 4",
+                        f"SELECT k, id FROM {{t}} WHERE k LIKE '%7%' AND id % 3 = 0 ORDER BY k {order} LIMIT 400"):
+                expected = pa.table(s.sql(sql.format(t="ref")).collect(max_contexts=1))
+                result = s.sql(sql.format(t="pq")).collect(max_contexts=workers, profile=True)
+                assert pa.table(result).equals(expected), sql
+                queries += 1
+                skipped += _scan(result.profile)["row_groups_pruned"]
+    # The group of nulls may be skipped by their number, once for each query. The
+    # bound holds 64 bytes, so it cannot tell strings apart that differ later.
+    if workers == 1 and useful is not None:
+        assert (skipped > queries) == (useful and not shared)
+
+
+@pytest.mark.parametrize("writer", ["polars", "duckdb"])
+def test_text_keys_with_the_statistics_of_other_writers(tmp_path, writer):
+    # Both cut long bounds, Polars after 64 bytes and DuckDB after 256.
+    for shared in ("", "p" * 60, "p" * 300):
+        table = pa.table({"id": pa.array(range(16 * GROUP), pa.int64()), "k": pa.array(_keys(shared), pa.string())})
+        path = str(tmp_path / "t.parquet")
+        if writer == "polars":
+            pytest.importorskip("polars").from_arrow(table).write_parquet(path, row_group_size=GROUP)
+        else:
+            pytest.importorskip("duckdb").from_arrow(table).write_parquet(path, row_group_size=GROUP)
+        with make_runtime(cpu_threads=1, io_threads=1) as rt, qe.Session(rt) as s:
+            s.register("ref", table)
+            s.register("pq", path)
+            for order in ORDERS:
+                sql = f"SELECT id, k FROM {{t}} ORDER BY k {order} LIMIT 7"
+                assert pa.table(s.sql(sql.format(t="pq")).collect()).to_pylist() == pa.table(s.sql(sql.format(t="ref")).collect()).to_pylist()
 
 
 def test_filter_pages_without_a_candidate_are_not_decoded(tmp_path):
