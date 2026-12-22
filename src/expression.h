@@ -126,6 +126,12 @@ enum class Op {
   VarSamp,
   VarPop,
   AnyValue,
+  // All values of a group as one binary value, and the aggregates that read it; see collected.h.
+  Collect,
+  QuantileCont,
+  QuantileDisc,
+  StringAgg,
+  ListAgg,
   RowNumber,
   Rank,
   DenseRank,
@@ -180,6 +186,7 @@ inline bool OwnsStringBytes(Op op) {
     case Op::Chr:
     case Op::Concat:
     case Op::ConcatWs:
+    case Op::StringAgg:
       return true;
     default:
       return false;
@@ -242,6 +249,12 @@ struct ExprAccess {
   static Expr RoundingCast(Expr expr, Type type, bool try_cast = false);
   static Expr SumDistinct(Expr value);
   static Expr AvgDistinct(Expr value);
+  static Expr Quantile(Expr value, Op op, Int128 numerator, int scale, int64_t flags);
+  static Expr Collect(Expr value);
+  struct OrderKey { Expr value; bool descending = false, nulls_first = false; };
+  // string_agg or list of `value` over the rows where `condition`, if any, is true.
+  static Expr OrderedAggregate(Op op, Expr value, std::vector<OrderKey> order, std::string separator = {},
+                               bool distinct = false, std::optional<Expr> condition = {});
 };
 struct RegexProgram;
 struct BoundExpr {

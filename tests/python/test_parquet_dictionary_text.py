@@ -45,7 +45,11 @@ def _accepts(call):
 
 
 QUERIES = ["SELECT name FROM t", "SELECT count(*) FROM t WHERE name <> 'b'", "SELECT name FROM t WHERE name LIKE '%a%'",
-           "SELECT count(*) FROM t WHERE substr(name, 1, 1) = 'b'", "SELECT sum(octet_length(name)) FROM t",
+           "SELECT sum(octet_length(name)) FROM t",
+           # These filters run on the entries. The cast would fail on its own, and
+           # the last one would leave out the row with the invalid string.
+           "SELECT count(*) FROM t WHERE substr(name, 1, 1) = 'b'", "SELECT count(*) FROM t WHERE CAST(name AS INTEGER) = 1",
+           "SELECT octet_length(name) FROM t WHERE i = 0 AND upper(name) = 'A'",
            "SELECT name, count(*) FROM t GROUP BY name", "SELECT i FROM t WHERE name IS NOT NULL ORDER BY name LIMIT 1"]
 
 

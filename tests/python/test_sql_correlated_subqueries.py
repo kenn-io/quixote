@@ -145,6 +145,26 @@ def compare(session, db, sql):
     "SELECT id, (SELECT count(*) FROM u WHERE u.k = t.k + (SELECT min(k) FROM x)) AS a FROM t",
     "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND t.v + 2 IN (SELECT m FROM x))",
     "SELECT id FROM t WHERE k IN (SELECT u.k FROM u WHERE u.k = t.k AND t.v + 2 IN (SELECT m FROM x))",
+    # Also where nothing else in the subquery reads the outer query, and beside an equality with it.
+    "SELECT id, (SELECT count(*) AS v FROM u HAVING sum(u.w + v) > 790) AS a FROM t",
+    "SELECT id, (SELECT count(*) AS v FROM u WHERE u.k = t.k HAVING sum(u.w + v) > 260) AS a FROM t",
+    # The alias v comes first here, also in a derived table.
+    "SELECT id, (SELECT sum(v) FROM (SELECT u.w AS v FROM u GROUP BY u.w HAVING v > 100) s) AS a FROM t",
+    "SELECT id, (SELECT sum(b) FROM (SELECT u.w AS v, v + 1 AS b FROM u GROUP BY u.w HAVING b > 100) s) AS a FROM t",
+    "SELECT id, (SELECT sum(b) FROM (SELECT u.w AS v, max(v + 1) AS b FROM u GROUP BY u.w) s) AS a FROM t",
+    "SELECT id, (SELECT sum(b) FROM (SELECT u.w AS v, v + 1 AS b FROM u GROUP BY v"
+    " QUALIFY row_number() OVER (ORDER BY v) < 3 AND b > 20) s) AS a FROM t",
+    # HAVING takes a grouped column before an alias, here w, however GROUP BY names it.
+    "SELECT id, (SELECT sum(c) FROM (SELECT u.w AS g, u.k AS v, count(*) AS c, max(v) AS w FROM u GROUP BY 1, 2 HAVING w > 20) s) AS a FROM t",
+    "SELECT id, (SELECT sum(c) FROM (SELECT u.w AS g, u.k AS v, count(*) AS c, max(v) AS w FROM u GROUP BY g, v HAVING w > 20) s) AS a FROM t",
+    "SELECT id, (SELECT sum(c) FROM (SELECT u.w AS g, u.k AS v, count(*) AS c, max(v) AS w FROM u GROUP BY ALL HAVING w > 20) s) AS a FROM t",
+    "SELECT id, (SELECT sum(c) FROM (SELECT * EXCLUDE (w), w AS g, k AS v, count(*) AS c, max(v) AS w FROM (SELECT k, w FROM u) q"
+    " GROUP BY 1, 2, 3 HAVING w > 20) s) AS a FROM t",
+    "SELECT id, (SELECT sum(c) FROM (SELECT * REPLACE (k + 1 AS k), k AS v, count(*) AS c, max(v) AS m FROM (SELECT k, w FROM u) q"
+    " GROUP BY ALL HAVING w > 20) s) AS a FROM t",
+    # GROUPING names a key of GROUP BY and never an alias, here k.
+    "SELECT id, (SELECT sum(c) FROM (SELECT u.w AS v, max(v) AS k, count(*) AS c FROM u GROUP BY u.w, ROLLUP (k + 1)"
+    " HAVING grouping(k + 1) = 1) s) AS a FROM t",
     # Stars show the columns of the subquery alone. The short forms read the outer query too.
     "SELECT id FROM t WHERE EXISTS (SELECT * EXCLUDE (n) FROM u WHERE u.k = t.k)",
     "SELECT id FROM t WHERE k IN (SELECT * EXCLUDE (w, n) FROM u WHERE u.w > t.v)",
@@ -206,6 +226,14 @@ def test_correlated_subquery_matches_duckdb(session, db, sql):
     "SELECT t.id, l.w FROM t, LATERAL (SELECT u.k, u.w FROM u WHERE u.k <= t.k) l SEMI JOIN x ON x.k = l.k AND x.m < l.w",
     "SELECT t.id, l.w, z.c FROM t, LATERAL (SELECT u.k, u.w FROM u WHERE u.k <= t.k) l "
     "LEFT JOIN LATERAL (SELECT count(*) AS c FROM x WHERE x.m < l.w) z ON true WHERE t.v > 10",
+    # NATURAL, and outer joins without an equality, beside LATERAL and in a correlated subquery.
+    "SELECT t.id, l.w, x.m FROM t, LATERAL (SELECT u.k, u.w FROM u WHERE u.k <= t.k) l NATURAL JOIN x",
+    "SELECT t.id, l.w, x.m FROM t, LATERAL (SELECT u.k, u.w FROM u WHERE u.k <= t.k) l LEFT JOIN x ON x.m > l.w",
+    "SELECT id, l.w FROM t LEFT JOIN LATERAL (SELECT w FROM u WHERE w > 100) l ON true",
+    "SELECT id, l.w FROM t LEFT JOIN LATERAL (SELECT w FROM u WHERE w > 100) l ON l.w > t.v * 10",
+    "SELECT id, (SELECT count(x.m) FROM u LEFT JOIN x ON u.w > x.m WHERE u.k <= t.k) AS a FROM t",
+    "SELECT id, (SELECT sum(x.m + t.v) FROM u FULL JOIN x ON u.w < x.m) AS a FROM t",
+    "SELECT id, (SELECT sum(w * m) FROM u NATURAL JOIN x WHERE k <= t.k) AS a FROM t",
     # Conditions on either side of the subquery, and names that both sides or an alias have.
     "SELECT t.id FROM t, LATERAL (SELECT u.w AS a, u.k AS a FROM u WHERE u.k = t.k) l WHERE a_1 = 1",
     "SELECT t.id AS a_1 FROM t, LATERAL (SELECT u.w AS a, u.k AS a FROM u WHERE u.k = t.k) l WHERE a_1 = 1",
@@ -343,6 +371,7 @@ def test_invalid_correlated_query(session, db, sql, message):
     ("SELECT (SELECT count(*) FILTER (WHERE CAST('2020-01-01' AS DATE) + CAST(t.k AS INTEGER) < current_date) FROM u WHERE u.k = 1) "
      "FROM t", "belongs to the outer query"),
     ("SELECT id, l.n FROM t JOIN LATERAL (SELECT k, w AS n FROM u WHERE u.w > t.v) l USING (k)", "LATERAL join with USING"),
+    ("SELECT id, l.n FROM t NATURAL JOIN LATERAL (SELECT k, w AS n FROM u WHERE u.w > t.v) l", "USING or NATURAL"),
     ("SELECT id, x.m FROM t, LATERAL (SELECT u.k FROM u WHERE u.k < t.k) l FULL JOIN x ON x.k = l.k", "RIGHT or FULL JOIN"),
     ("SELECT x.m FROM t, LATERAL (SELECT u.k FROM u WHERE u.k < t.k) l RIGHT SEMI JOIN x ON x.k = l.k", "RIGHT or FULL JOIN"),
     ("SELECT a.id FROM t a CROSS JOIN (x b JOIN LATERAL (SELECT 1 FROM u WHERE u.k = a.k AND u.w > b.m) l ON true)",
@@ -359,13 +388,92 @@ def test_form_that_cannot_read_the_outer_query(session, sql, message):
     "SELECT id FROM t WHERE k IN (WITH c1 AS (SELECT k AS v FROM u), c2 AS (SELECT v AS k FROM c1) SELECT k FROM c2 WHERE k < 3)",
     "SELECT id FROM t WHERE EXISTS (SELECT rank() OVER (ORDER BY u.w) FROM u WHERE u.k = t.k)",
     "SELECT id, (WITH c AS (SELECT 1 AS a) SELECT a FROM c WINDOW w AS (ORDER BY t.k)) AS a FROM t",
-    "SELECT id, (SELECT 1 AS v HAVING count(v + 1) < 3) AS a FROM t",
     "SELECT id FROM t WHERE EXISTS (SELECT u.w + 1 AS a, a FROM u ORDER BY -a)",
     "SELECT id FROM t WHERE EXISTS (SELECT u.w + 1 AS a, a FROM u WHERE u.k = t.k ORDER BY -a)",
     "SELECT id FROM t WHERE k IN (SELECT u.k FROM u WHERE u.k = t.k WINDOW o AS (ORDER BY u.w))",
 ])
 def test_subquery_that_joins_by_equality_or_reads_nothing(session, db, sql):
     compare(session, db, sql)
+
+
+# DuckDB reads t.v in each of these, although v is also an alias right there. The alias would give
+# another answer without an error.
+@pytest.mark.parametrize("subquery, message", [
+    ("SELECT u.w AS v FROM u GROUP BY u.w HAVING max(v) > 100", "'v' here, belongs to the outer query"),
+    ("SELECT u.w AS v FROM u QUALIFY row_number() OVER (ORDER BY u.w) < 2 AND v > 20", "both an alias"),
+    ("SELECT u.w AS v FROM u WINDOW o AS (PARTITION BY v) QUALIFY count(*) OVER o > 3", "both an alias"),
+    ("SELECT u.w AS v FROM u WINDOW o AS (PARTITION BY v), p AS (o) QUALIFY count(*) OVER p > 3", "both an alias"),
+    ("SELECT 1 FROM (SELECT u.w AS v FROM u GROUP BY u.w HAVING max(v) > 100) s", "both an alias"),
+    ("SELECT 1 FROM (SELECT u.w AS v FROM u QUALIFY row_number() OVER (ORDER BY u.w) < 2 AND v > 20) s", "both an alias"),
+    ("SELECT 1 FROM (SELECT u.w AS v FROM u WINDOW o AS (PARTITION BY v) QUALIFY count(*) OVER o > 3) s", "both an alias"),
+    ("SELECT 1 FROM (SELECT u.k AS v FROM u GROUP BY v QUALIFY count(*) OVER () < 9 AND max(v) > 3) s", "both an alias"),
+    ("WITH c AS (SELECT u.w AS v FROM u GROUP BY u.w HAVING max(v) > 100) SELECT * FROM c", "both an alias"),
+    ("SELECT u.w AS v FROM u GROUP BY u.w HAVING max(v) > 100 UNION ALL SELECT 1 WHERE false", "both an alias"),
+    ("SELECT 1 FROM x WHERE x.k IN (SELECT u.k AS v FROM u GROUP BY u.k HAVING max(v) > 1)", "both an alias"),
+    ("SELECT 1 FROM x WHERE EXISTS (SELECT u.w AS v FROM u WHERE u.k = x.k GROUP BY u.w HAVING max(v) > 100)", "both an alias"),
+    # An alias that reads the alias v.
+    ("SELECT u.w AS v, max(v + 1) AS b FROM u GROUP BY u.w HAVING b > 100", "both an alias"),
+    ("SELECT u.w AS v, v + 1 AS b FROM u QUALIFY row_number() OVER (ORDER BY u.w) < 2 AND b > 20", "both an alias"),
+    ("SELECT 1 FROM (SELECT u.w AS v, max(v + 1) AS b FROM u GROUP BY u.w HAVING b > 100) s", "both an alias"),
+    # HAVING also takes an alias before a column that is not grouped, here w.
+    ("SELECT u.k AS v, max(v + 1) AS w FROM u GROUP BY u.k HAVING w > 100", "both an alias"),
+    ("SELECT q.k AS v, * REPLACE (max(v + 1) AS w) FROM (SELECT k, w FROM u) q GROUP BY q.k HAVING w > 100", "both an alias"),
+    ("SELECT q.k AS v, * REPLACE (max(v + 1) AS w) FROM (SELECT k, w FROM u) q GROUP BY ALL HAVING w > 100", "both an alias"),
+    ("SELECT q.k AS v, * EXCLUDE (w), max(v + 1) AS w FROM (SELECT k, w FROM u) q GROUP BY ALL HAVING w > 100", "both an alias"),
+])
+def test_alias_that_hides_an_outer_column_is_refused(session, db, subquery, message):
+    db.sql(f"SELECT id FROM t WHERE EXISTS ({subquery})").fetchall()
+    with pytest.raises(NotImplementedError, match=message):
+        session.sql(f"SELECT id FROM t WHERE EXISTS ({subquery})")
+    # Without a column of that name around it, the alias is all that it can be.
+    session.sql(f"SELECT k FROM x WHERE EXISTS ({subquery})").collect()
+
+
+# The name can also be an alias of the outer query, or a column that its GROUP BY has taken away.
+@pytest.mark.parametrize("sql", [
+    "SELECT v + 1 AS z, (SELECT count(*) FROM {having}) AS n FROM t",
+    "SELECT id, v + 1 AS z FROM t WHERE EXISTS (SELECT 1 FROM {having})",
+    "SELECT id, row_number() OVER () AS v, v AS z FROM t WHERE EXISTS (SELECT 1 FROM {having})",
+    "SELECT id, v + 1 AS z FROM t WHERE id IN (SELECT k FROM u WHERE u.k = t.k AND EXISTS (SELECT 1 FROM {having}))",
+    "SELECT id FROM t WHERE EXISTS (SELECT u.w AS z FROM u WHERE u.k = t.k AND EXISTS (SELECT 1 FROM {having}))",
+    "SELECT id, v + 1 AS z FROM t QUALIFY row_number() OVER () > (SELECT count(*) FROM {having})",
+    "SELECT id, v + 1 AS z FROM t ORDER BY (SELECT count(*) FROM {having}), id",
+    "SELECT k, max(v) AS z, (SELECT count(*) FROM {having}) AS n FROM t GROUP BY k",
+    "SELECT k, (SELECT count(*) FROM {having}) AS n FROM (SELECT k, v AS z FROM t) q GROUP BY ALL",
+])
+def test_alias_that_hides_a_name_of_the_outer_select_is_refused(session, db, sql):
+    sql = sql.format(having="(SELECT u.w AS z FROM u GROUP BY u.w HAVING max(z) > 100) s")
+    db.sql(sql).fetchall()
+    with pytest.raises(NotImplementedError, match="'z' is both an alias"):
+        session.sql(sql)
+
+
+# Both numbers are called rn in many queries. DuckDB reads the outer one only in the last two statements:
+# it takes a.rn for q, because it allows LATERAL to be left out.
+@pytest.mark.parametrize("sql, expected", [
+    ("SELECT id, row_number() OVER (ORDER BY id) AS rn FROM t WHERE k IN (SELECT k FROM {last})", [3, 4]),
+    ("SELECT id, row_number() OVER (ORDER BY id) AS r, r + 1 AS p, p AS rn FROM t WHERE k IN (SELECT k FROM {last})", [3, 4]),
+    ("SELECT id, max(v) AS rn FROM t WHERE k IN (SELECT k FROM {last}) GROUP BY id", [3, 4]),
+    ("SELECT id, max(v) AS m, m + 1 AS rn FROM t WHERE k IN (SELECT k FROM {last}) GROUP BY id", [3, 4]),
+    ("SELECT id, l.rn AS rn FROM t, LATERAL (SELECT q.k, q.rn FROM {last} WHERE q.k = t.k) l", [3, 4]),
+    ("SELECT a.id FROM (SELECT id, k, row_number() OVER (ORDER BY id) AS rn FROM t QUALIFY rn < 5) a"
+     " JOIN {last} ON a.k = q.k", [3, 4]),
+    ("SELECT a.id FROM (SELECT id, k, row_number() OVER (ORDER BY id) AS rn FROM t QUALIFY rn < 5) a,"
+     " {last} JOIN LATERAL (SELECT q.k AS z) l ON true WHERE a.k = l.z", [3, 4]),
+])
+def test_row_number_of_a_subquery_beside_an_outer_one(session, sql, expected):
+    sql = sql.format(last="(SELECT k, row_number() OVER (ORDER BY w DESC NULLS LAST) AS rn FROM u WHERE k < 5 QUALIFY rn = 1) q")
+    assert sorted(pa.table(session.sql(sql).collect()).column(0).to_pylist()) == expected
+
+
+# A LATERAL subquery can see t here, although it cannot read it. The derived table s cannot see t, and
+# so neither can the LATERAL subquery inside it.
+def test_alias_in_lateral_beside_a_table_before_the_comma(session):
+    groups = "SELECT u.w AS v FROM u GROUP BY u.w HAVING max(v) > 100"
+    with pytest.raises(NotImplementedError, match="'v' is both an alias"):
+        session.sql(f"SELECT t.id FROM t, x JOIN LATERAL ({groups}) l ON true")
+    rows = session.sql(f"SELECT t.id FROM t, (SELECT x.k FROM x, LATERAL ({groups}) i) s JOIN LATERAL (SELECT s.k) l ON true")
+    assert rows.collect().num_rows == 7 * 3 * 2
 
 
 # Planning a level more than once would double the work with each one: 2^24 steps here. In the second

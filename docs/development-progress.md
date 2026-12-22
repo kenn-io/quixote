@@ -1058,6 +1058,16 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   threads, `755d70a`) showed the same pattern as the SF 100 failures: Q01
   84 ms (hand-written 29 ms), Q03 183 ms (37 ms), Q07 860 ms (39 ms), Q18
   869 ms (21 ms), Q19 860 ms (32 ms).
+- **Joins of any kind on any condition:** a join without an equality is a nested
+  loop, the hash join with no keys and the condition as its filter. A range of
+  probe rows now covers about a million pairs. It was 1,024 rows, so a smaller
+  probe side ran on one thread. At SF 10 and 32 threads on a dual 64-core EPYC 7763
+  host, 40 customers joined to 15M orders on `o_totalprice > c_acctbal * 50` went
+  from 37.2 s to 1.7 to 1.8 s. The same join as `LEFT`, `RIGHT` or `FULL` takes 1.2
+  to 1.3 s. 20,000 orders joined to themselves on two inequalities take 1.3 to
+  1.6 s for each kind. The tables were in memory, and the joins added at most 22 MiB.
+  DuckDB 2.0.1 took 0.11 to 0.14 s and 0.29 to 0.33 s. It sorts both sides on an
+  inequality, which is the next step here.
 - **Scalar subqueries anywhere in an expression:** `v > (SELECT avg(w) FROM u) OR
   k = 1` and the same under `NOT` and `CASE` join the value to the outer rows as
   a comparison in a `WHERE` conjunct does. A subquery with a second row is an
@@ -1074,6 +1084,11 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   from DuckDB 2.0.1, and nothing that `main` accepted changed. The 65 TPC-H and
   ClickBench plans are unchanged. With no equality between the subquery and the
   outer query, the join tests every pair of rows.
+- **Aliases that are also outer columns:** in `QUALIFY` and in the aggregates of
+  `HAVING`, DuckDB reads the outer column where 0.5.1 read the alias, with no
+  error. The same holds for an alias of the outer query. A subquery now reads the
+  outer value too or refuses the name. Of 9,000 random statements with such names,
+  401 gave another answer than DuckDB 2.0.1 before and none do now.
 - **Correlated aggregates read only demanded keys:** a correlated scalar
   aggregate is decorrelated into a `GROUP BY` over the subquery's correlation
   keys. When the outer relation is estimated to have fewer rows than that
@@ -1468,6 +1483,45 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   A separate quiet pair with five timed runs after warmup went the other
   way (154 ms against 198 ms). Q13 latency remains uncertain. Apple
   Silicon and larger scale factors are unmeasured.
+- **Any filter on one text column runs once per dictionary entry:** the scan
+  tested equality, `IN` and `LIKE` on the entries of a Parquet dictionary. Any
+  other condition, such as `substr(s, 7, 3) = '000'`, first copied the text of
+  every row. A condition that reads one text column alone now runs on the
+  entries, when a selected row first uses them. So a value that no row needs
+  cannot raise an error, and a condition after a selective one stays cheap. Null
+  is not in a dictionary, so it is tested apart.
+
+  Best runs of one or two rounds against `8550e509` on a quiet dual 64-core EPYC
+  7763 host, `-O2`, SF 10 and ClickBench:
+
+  | Filter | 1 thread, ms | 32 threads, ms |
+  | --- | --- | --- |
+  | `lower(l_shipmode) = 'air'` | 2,577 to 174 | 88.5–90.9 to 13.1–13.4 |
+  | `substr(o_orderpriority, 1, 1) = '1'` | 740 to 233 | 27.6 to 9.8–10.1 |
+  | `o_clerk IS NULL OR o_clerk LIKE '%0009%'` | 851 to 256–257 | 31.5–31.7 to 12.3–12.7 |
+  | `substr(o_clerk, 7, 3) = '000'` | 674 to 231 | 25.6–26.0 to 14.3–15.3 |
+  | `upper(o_clerk) LIKE '%00095%'`, selected | 1,314 to 510 | 52.5–54.4 to 27.2–28.3 |
+  | `lower("SearchPhrase") LIKE '%google%'`, grouped | 4,518 to 2,374–2,377 | 184–185 to 120–122 |
+  | `length("SearchPhrase") > 20` | 2,627 to 1,773–1,779 | 111 to 84.9–85.8 |
+  | `substr("URL", 1, 12) = 'http://yandex'` | 9,399 to 8,629–8,644 | 354–358 to 342–346 |
+  | `length("Referer") > 100` | 7,344 to 7,359–7,367 | 274–277 to 273–274 |
+  | `substr(c_phone, 1, 2) IN (...)` | 93.0 to 93.7–93.9 | 6.3–6.5 to 6.3–7.0 |
+  | `length(o_comment) > 60` | 1,188 to 1,186–1,188 | 50.2–51.8 to 48.1–49.1 |
+
+  The last three have no useful dictionary and do not change. The benchmarks'
+  own queries hardly use such filters. The best runs of all ClickBench queries
+  add up to 10.08 and 10.02 s before and after on 32 threads (two rounds) and to
+  263.5 and 262.4 s on one (one round), and those of TPC-H SF 10 to 1.73 and
+  1.73 s, and 40.7 and 40.8 s. All answers verified.
+
+  Testing entries costs more than testing rows if few of them repeat. The scan
+  reads a chunk as text if its dictionary has more than three entries for four
+  rows, and pauses for a growing number of row groups after one in which most
+  entries served one row. A column of unique values that overflowed its
+  dictionary in every row group took up to 4% more cycles.
+
+  Limitations: a condition over two columns still reads both as text. Pages
+  without a dictionary are tested by row. Apple Silicon timings are unmeasured.
 - **A top-K tells its Parquet scan which rows cannot win.** ClickBench Q23
   searches `URL` for a word and keeps the ten earliest rows. It decompressed
   and searched every URL, although the ten rows it keeps rule out almost every
@@ -1508,6 +1562,33 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   Limitations: string and floating-point keys publish no bound, so Q25 does not
   gain. With 64 contexts the first 64 row groups start before a bound exists.
   The Vortex scan does not use one. Apple Silicon is unmeasured.
+- **Repeated and narrow dictionary values decode faster.** Most ClickBench
+  columns are 16-bit integers with long repeated runs. Counting or summing one
+  spent a quarter to a third of its time storing decoded values. GCC compiles
+  `std::fill_n` to one store per value at `-O2`, so the reader now stores runs in
+  32-byte blocks. It also checks a narrow column's dictionary once, where it used
+  to check every row. If an entry does not fit the column's type, the row check
+  stays, because an unused entry of that kind is legal.
+
+  Medians in milliseconds on one thread of a quiet dual 64-core EPYC 7763 host
+  (`191ebb1` against this change, `-O2`, three alternating rounds, ranges of
+  round medians):
+
+  | Query | Before | After |
+  | --- | ---: | ---: |
+  | Q01 | 87–90 | 70–72 |
+  | Q02 | 345–346 | 302–305 |
+  | Q06 | 53–54 | 45–46 |
+  | Q29 | 302–307 | 279–282 |
+
+  Q19 reads 64-bit values and stayed at 252–254 ms. At 32 threads other work
+  hides the gain. All 43 ClickBench and 22 TPC-H SF 10 answers verified in each
+  round.
+
+  The first version of the lookup loop ran 10% fewer instructions on Q02 and took
+  22% longer. It wrote through a captured pointer with `memcpy`, and the compiler
+  reloaded that pointer for every value. Instruction counts alone missed this.
+  The change adds no SIMD code. Apple Silicon timings are unmeasured.
 - **Dictionary strings of one width are expanded by ID:** the Parquet
   reader copied each dictionary-encoded string through its general path:
   two dictionary offsets read per row, a start position kept per row in
@@ -2248,6 +2329,28 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
       values. The test sums past 64 bits and the two agree there.
     - Two distinct operands in one query still sort.
     - Measured on Linux x86-64 only.
+- **Quantiles, `string_agg` and `list` collect each group's values:** the
+  grouping appends them to one binary value, so hashing, partitioning, merging
+  and spilling treat it as a string aggregate. A projection above the groups
+  selects the quantile, joins the strings or builds the list. The values of one
+  group must fit the query budget.
+
+    - Sorting by group and value and reading each group's middle row through a
+      window was tried first and dropped. The sort dominated its profile, and
+      its last grouping ran on one thread, to pick one value from each group.
+    - `std::stable_sort` takes a buffer that no budget counts. Collected rows
+      are sorted by pointer instead, with their position as the last key.
+    - One group can hold every row, so reading it checks for cancellation as it
+      sorts. That costs each execution context 8 bytes for a pointer to its
+      query.
+    - Existing queries gained one test in the aggregate kernels. At one thread
+      TPC-H at SF 1 took 0.02% more user instructions than `1c91c98`, and
+      ClickBench over three of its files 0.12%.
+    - A computed string that is much longer than its input, such as
+      `string_agg(repeat(s, 100), ',')`, can exceed a small budget before the
+      grouping spills. `GROUP BY` and `max` over such a string do that too.
+    - `median(x) OVER (...)` and a list of quantiles are not supported.
+
 - **`bit_and`, `bit_or`, `bit_xor` and `count_if`:** the bitwise aggregates keep
   one 64-bit word in the accumulator that `sum` uses. `count_if` is a count of a
   conditional value and has no engine code. Existing queries gained one test in

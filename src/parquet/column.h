@@ -94,9 +94,22 @@ class ColumnReader {
                       std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
   // Set before Prepare. The terms belong to the scan and apply to this
   // column for the whole row group, including dictionary-to-PLAIN changes.
-  void SetStringFilter(std::span<const StringPredicate> predicates, bool projected) {
+  // With entry_filters the caller tests more conditions on the dictionary's
+  // entries. The column then reads as IDs, but only on dictionary pages.
+  void SetStringFilter(std::span<const StringPredicate> predicates, bool projected, bool entry_filters = false) {
     string_filters_ = predicates;
-    project_strings_ = projected;
+    project_strings_ = projected || entry_filters;
+    entry_filters_ = entry_filters;
+    filter_rows_ = rows_left_;
+  }
+  uint32_t DictionarySize() const { return dictionary_size_; }
+  // Testing entries costs more than testing rows when few entries repeat. The
+  // number of rows is that of the whole chunk, some of which may be PLAIN.
+  bool MostlyDistinct() const { return entry_filters_ && dictionary_size_ > filter_rows_ / 4 * 3; }
+  Column DictionaryEntries(std::span<const uint32_t> ids) const;
+  bool CanFilterStrings() const {
+    if (entry_filters_) return dictionary_indices_ && !MostlyDistinct();
+    return !string_filters_.empty() && (dictionary_indices_ || plain_strings_ || delta_strings_);
   }
   // Set before Prepare if the output needs each string's length and not its
   // bytes. The dictionary then keeps only the lengths of its entries.
@@ -105,7 +118,6 @@ class ColumnReader {
                      std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
   // GatherStrings, for lengths.
   Column GatherLengths(const Column& ids, std::span<const uint32_t> selected) const;
-  bool CanFilterStrings() const { return !string_filters_.empty() && (dictionary_indices_ || plain_strings_ || delta_strings_); }
   Column FilterStrings(uint32_t rows, std::pmr::vector<int16_t>& levels, std::span<uint64_t> matches);
   Column GatherStrings(const Column& ids, std::span<const uint32_t> selected);
   void SkipFilterRows(uint32_t rows, std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
@@ -148,8 +160,9 @@ class ColumnReader {
   void FilterDictionary(std::span<const uint8_t> entries);
   std::string_view name_;
   std::span<const StringPredicate> string_filters_;
-  bool project_strings_ = false, project_lengths_ = false;
+  bool project_strings_ = false, project_lengths_ = false, entry_filters_ = false;
   Buffer dictionary_lengths_;  // One int32 per dictionary entry.
+  int64_t filter_rows_ = 0;
   Column strings_, string_dictionary_;
   Buffer dictionary_matches_;
   std::optional<std::span<const uint8_t>> plain_strings_;
@@ -178,6 +191,7 @@ class ColumnReader {
   Type type_;
   ValueEncoding physical_, encoding_;
   bool narrow_dictionary_ = false;
+  bool dictionary_fits_ = false;  // Every INT32 entry fits the column's narrower integer type.
   Buffer dictionary_;
   uint32_t dictionary_size_ = 0;
   RleDecoder definitions_, indices_;

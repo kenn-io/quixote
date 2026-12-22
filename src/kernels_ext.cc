@@ -2,6 +2,7 @@
 #include "temporal.h"
 #include "kernels_ext.h"
 #include "nested.h"
+#include "collected.h"
 #include "string_ops.h"
 #include "text_hash.h"
 #include "vendor/arrow/bit_util.h"
@@ -414,9 +415,29 @@ void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& righ
       out.values[i] = static_cast<int64_t>(v);
   }
 }
+void MergeCollected(Accumulator& state, AggregateStorage& storage, std::string_view bytes, uint64_t count) {
+  if (!count) return;
+  if (!state.count) {
+    state.sum = storage.strings.size();
+    storage.strings.emplace_back();
+  }
+  storage.strings[state.sum].append(bytes);
+  state.count += count;
+}
 void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accumulator& a,
                         DecimalSum* wide, AggregateStorage& aggregate_storage, KeptStrings* kept) {
   if (v.validity && !bits::GetBit(v.validity, v.offset + row)) return;
+  if (e.op == Op::Collect) {
+    if (!Collects(v, row)) return;
+    // Count the value last: growing the storage can exceed the budget.
+    if (!a.count) {
+      a.sum = aggregate_storage.strings.size();
+      aggregate_storage.strings.emplace_back();
+    }
+    CollectValue(e.left->type, v, row, aggregate_storage.strings[a.sum]);
+    ++a.count;
+    return;
+  }
   if (e.type.is_nested()) {
     if (!a.count) {
       a.sum = aggregate_storage.strings.size();
@@ -456,6 +477,7 @@ void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accum
 void MergeExtended(const BoundExpr& e, Accumulator& a, DecimalSum* wide, AggregateStorage& aggregate_storage,
                    const Accumulator& b, const DecimalSum* other, const AggregateStorage& source, KeptStrings* kept) {
   if (!b.count) return;
+  if (e.op == Op::Collect) return MergeCollected(a, aggregate_storage, source.strings[b.sum], b.count);
   if (e.type.has_byte_offsets() || e.type.is_nested()) {
     UpdateStringExtremum(e, source.strings[b.sum], a, aggregate_storage, kept);
   } else if (IsVariance(e.op)) {

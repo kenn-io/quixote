@@ -542,7 +542,7 @@ struct LeafEntry {
 bool IsContiguousInnerJoinTree(const TableRefAst& ref) {
   if (ref.kind != TableRefKind::Join) return true;
   return (ref.join_type == JoinType::Inner || ref.join_type == JoinType::Cross) && ref.using_cols.empty() &&
-         !IsLateralJoin(ref);
+         !ref.natural && !IsLateralJoin(ref);
 }
 
 Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref);
@@ -886,13 +886,26 @@ const detail::BoundPlan* FilteredScan(const Query& query) {
   return &plan;
 }
 
-// Plan an explicit outer join (LEFT / RIGHT / FULL) or USING join.
+// The names a NATURAL JOIN of these inputs joins on, in the order of the left one.
+std::vector<std::string> NaturalJoinColumns(const Relation& left, const Relation& right, Position pos) {
+  std::vector<std::string> names;
+  for (const auto& c : left.columns) {
+    if (!c.hidden && std::ranges::any_of(right.columns, [&](const ColumnRef& other) {
+          return !other.hidden && other.folded_name == c.folded_name;
+        })) names.push_back(c.name);
+  }
+  if (names.empty()) Fail(pos, "the inputs of a NATURAL JOIN have no column name in common");
+  return names;
+}
+
+// Plan an explicit outer join (LEFT / RIGHT / FULL) or a USING or NATURAL join.
 Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
   Relation left = PlanSingleTableRef(st, *ref.left);
   Relation right = PlanSingleTableRef(st, *ref.right);
 
-  if (!ref.using_cols.empty()) {
+  if (!ref.using_cols.empty() || ref.natural) {
     // USING (col1, col2, ...)
+    const auto using_cols = ref.natural ? NaturalJoinColumns(left, right, ref.pos) : ref.using_cols;
     std::vector<std::string> lkeys, rkeys;
     std::vector<Expr> lproj, rproj;
     for (const auto& c : left.columns) lproj.push_back(Col(c.physical));
@@ -906,7 +919,7 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
     };
     std::vector<UsingPair> pairs;
     std::set<size_t> l_used, r_used;
-    for (const auto& uname : ref.using_cols) {
+    for (const auto& uname : using_cols) {
       const auto* lc = ResolveColumn(left.columns, "", uname, ref.pos);
       const auto* rc = ResolveColumn(right.columns, "", uname, ref.pos);
       const size_t li = static_cast<size_t>(lc - left.columns.data());
@@ -993,7 +1006,6 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
   // - Push RHS-only ON conjuncts to RHS for LEFT JOIN (TPC-H Q13!)
   // - Push LHS-only ON conjuncts to LHS for RIGHT JOIN
   // - Never push ON conjuncts on FULL JOIN
-  // - Require at least 1 equi-join key for LEFT/RIGHT/FULL joins.
   std::vector<std::pair<ExprAst, ExprAst>> eqs;
   std::vector<ExprAst> residuals;
   if (ref.on) {
@@ -1023,10 +1035,6 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
       residuals.push_back(*c);
     }
   }
-  if (eqs.empty()) {
-    Fail(ref.pos, "outer join without equality join keys is not supported", ErrorCode::NotImplemented);
-  }
-
   std::vector<std::string> lkeys, rkeys;
   std::vector<Expr> lproj, rproj;
   for (const auto& c : left.columns) lproj.push_back(Col(c.physical));
@@ -1060,9 +1068,14 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
     auto rb = CoerceTo(st, BindExpr(st, r, combined, nullptr, nullptr, Type::Boolean), Type::Boolean, r.pos);
     res_expr = res_expr ? res_expr->And(std::move(rb.expr)) : std::move(rb.expr);
   }
+  if (eqs.empty() && !res_expr) res_expr = Lit(true);
 
-  const bool flip = !st.inferred_params &&
-                    (!res_expr || IsNonThrowingBound(combined, *res_expr)) &&
+  // Without keys, an outer join tests each pair once in either order, so an error in the condition
+  // does not depend on it. The order matters more there: the input kept in memory cannot spill.
+  const bool semi = ref.join_type == JoinType::LeftSemi || ref.join_type == JoinType::LeftAnti ||
+                    ref.join_type == JoinType::RightSemi || ref.join_type == JoinType::RightAnti;
+  const bool any_order = (eqs.empty() && !semi) || !res_expr || IsNonThrowingBound(combined, *res_expr);
+  const bool flip = !st.inferred_params && any_order &&
                     EstimateCardinality(left.query) < EstimateCardinality(right.query);
   Query joined = flip
       ? right.query.Join(left.query, rkeys, lkeys, FlipJoinType(ref.join_type), res_expr)
@@ -1102,7 +1115,10 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
       return {std::move(q), std::move(cols)};
     }
     case TableRefKind::Subquery: {
-      Relation sub = PlanQuery(st, *ref.subquery);
+      Relation sub = [&] {
+        const WithoutTablesBeside scopes(st);
+        return PlanQuery(st, *ref.subquery);
+      }();
       std::vector<ColumnRef> cols;
       const auto* aliases = ref.column_aliases.empty() ? nullptr : &ref.column_aliases;
       Query q = RenameToFresh(st, sub.query, ref.alias, cols, aliases);
@@ -1203,7 +1219,7 @@ Relation PlanFromClause(PlannerState& st, const TableRefAst* from) {
     Table dummy = MakeDummyOneRowTable();
     std::string phys = st.FreshCol("__one");
     Query q = st.session.FromTable(dummy).Select({Col("__one").Alias(phys)});
-    return {std::move(q), {{"", "", "__one", "__one", phys, Type::Int64, false, true}}};
+    return {std::move(q), {{"", "", "__one", "", phys, Type::Int64, false, true}}};  // no query can name it
   }
   return PlanSingleTableRef(st, *from);
 }
@@ -1978,6 +1994,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
                          const std::vector<OrderAst>& order_by,
                          std::optional<uint64_t> limit, uint64_t offset, const Relation* aggregate_parent,
                          DomainRows* rows = nullptr) {
+  PlannedSelect planned(st, sel);
   // 1. Plan FROM, pushing non-subquery WHERE conjuncts into contiguous inner/comma join regions ONLY.
   Relation rel = [&]() {
     auto where_conjuncts = [&](const std::vector<ColumnRef>& input) {
@@ -1994,6 +2011,8 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     return r;
   }();
 
+  planned.from = rel.columns;
+  RefuseHiddenAliases(st, sel, rel.columns);
   if (aggregate_parent && !st.inferred_params) ShareAggregateInput(rel, *aggregate_parent);
 
   // 2. Expand SELECT * / t.*

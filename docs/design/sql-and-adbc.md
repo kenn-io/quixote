@@ -237,8 +237,7 @@ Parquet helpers in `include/quixote/parquet.h`:
   - Window functions support `PARTITION BY` and `ORDER BY` with Quixote's
     default peer-group frame; explicit custom frame bounds reject with
     `NotImplemented`.
-  - `WITH RECURSIVE`, `NATURAL JOIN`, inequality-only outer joins (`LEFT/RIGHT/FULL`
-    with zero equi-join keys) reject at bind time with `ErrorCode::NotImplemented`.
+  - `WITH RECURSIVE` rejects at bind time with `ErrorCode::NotImplemented`.
 
 ### 3.2 Join ordering and outer-join pushdown boundaries
 
@@ -256,6 +255,14 @@ Parquet helpers in `include/quixote/parquet.h`:
   - `A FULL OUTER JOIN B ON ...`: no `ON` conjunct pushes past the join.
   - `USING (k1, ...)`: coalesces keys on `FULL JOIN` (`COALESCE(lhs.k, rhs.k)`),
     places `USING` keys first in `*` expansion.
+  - `NATURAL` is `USING` on the visible names both inputs have, in the order of the
+    left input. The planner finds them once it has planned both inputs.
+- A join with no equality between its inputs is a nested loop: the hash join with no
+  keys, whose filter tests each probe row against every retained build row. Each
+  step tests a bounded number of pairs, so the join streams its output and responds
+  to cancellation, and a range of probe rows covers about a million pairs, so a few
+  probe rows still use every worker. The build input stays in memory and fails the
+  query over its budget. It does not spill.
 
 ### 3.3 Exact subquery decorrelation (`src/sql/decorrelate.cc`)
 
@@ -361,12 +368,21 @@ correlated subquery is not checked for the rows they remove.
     Two rules keep outer names apart from the subquery's own:
     - `FindOuterReads` settles each name once, against the subquery's planned
       tables. As in DuckDB, a name is the subquery's own column, then an alias of
-      its `SELECT` list, then an outer column. `QUALIFY` and an aggregate in
-      `HAVING` look for the outer column before the alias. A subquery that reads no
-      outer column anywhere else still takes the alias there, as it always has.
+      its `SELECT` list, then an outer column. An aggregate in `HAVING` looks for
+      the outer column before the alias.
     - After that an outer column has only a physical name. Outside `WHERE` it is an
       `ExprKind::Outer`, a constant and not a column, so `GROUP BY ALL`, stars,
       `USING` and the check for ungrouped columns do not see it.
+
+    DuckDB also puts the outer column first in `QUALIFY`, in the windows it uses,
+    and in the text of an alias that `HAVING` or `QUALIFY` names. The last one gives
+    a condition on another value than the output of that name. `RefuseHiddenAliases`
+    refuses such a name in every `SELECT` inside a subquery, because the alias would
+    be a silent difference. The outer name can also be an alias of the outer `SELECT`
+    or a column that its `GROUP BY` removed, so a scope keeps that `SELECT`
+    (`PlannedSelect`). A derived table without `LATERAL` has no scope for the tables
+    beside it, although DuckDB reads those: two joined subqueries that each keep
+    `rn = 1` must filter on their own `rn`.
 
     A read from any other part of the subquery fails to bind. `RefuseOuterRead`
     then finds the name in a query further out and says which part is at fault.
