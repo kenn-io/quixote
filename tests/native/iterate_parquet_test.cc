@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "array_fixture.h"
+#include "iterate.h"
 #include "query.h"
 #include "quixote/parquet.h"
 #include "quixote/query.h"
@@ -120,7 +121,9 @@ void TestRoundsSpill(const Files& files, std::size_t workers) {
 int main() {
   try {
     const Files files;
-    for (const std::size_t workers : {1, 4}) {
+    const uint64_t rows = detail::RoundRowsPerContext();
+    for (const auto& [workers, rows_per_context] : {std::pair<std::size_t, uint64_t>{1, rows}, {4, rows}, {4, 1}}) {
+      detail::RoundRowsPerContext() = rows_per_context;
       TestScanInEachRound(files, workers);
       TestRoundsSpill(files, workers);
     }

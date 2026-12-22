@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -22,6 +23,13 @@ struct IteratePlan {
   std::vector<WorkingTable> outer;
 };
 
+// Whether `match` accepts an input that `plan` reads, also in the recursions inside it.
+bool AnyLeaf(const QueryData& plan, const std::function<bool(const Input&)>& match);
+
+// How many input rows a round has for each context that runs it. A test sets less, to have several
+// contexts in a small round.
+std::atomic<uint64_t>& RoundRowsPerContext();
+
 // Runs a recursion as one stage of a query, on the contexts and the budget of that query. A round
 // is a pipeline of its own. It is over when it has all of its rows, no context is inside it and
 // none of its reads is in flight. One context at a time then does the work between two rounds.
@@ -41,10 +49,12 @@ class Iteration {
     // Each context runs its own copy, as in a query.
     std::vector<Invocation> invocations;
   };
-  enum class Phase { Open, Absorb, Reduce, Emit, Done };
+  enum class Phase { Open, Run, Absorb, Reduce, Emit, Done };
 
   bool Enter();
   bool Leave();
+  InvokeResult Between(QueryState& query, size_t context);
+  size_t RoundContexts() const;
   void Open(QueryState& query, size_t context);
   void Retire(QueryState& query);
   void Absorb(QueryState& query);
@@ -59,6 +69,8 @@ class Iteration {
   const size_t contexts_;
   const uint64_t limit_;
   std::optional<uint64_t> quota_;
+  // The rows of the tables and files that the step reads, or nothing if a file does not say.
+  std::optional<uint64_t> step_rows_ = 0;
 
   // The contexts inside the round, times two, and whether it is closed to others.
   static constexpr uint64_t kClosed = 1, kInside = 2;
@@ -68,6 +80,9 @@ class Iteration {
   struct alignas(64) Held { bool value = false; };
   std::vector<Held> held_;
 
+  // How many contexts run this round and the work after it. The others stay out of the way, because
+  // waking them costs more than most rounds.
+  std::atomic<size_t> team_;
   // True while the work between two rounds waits for a context. Whoever sets it to false owns
   // everything below, up to the lock.
   std::atomic<bool> between_{true};

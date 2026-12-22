@@ -196,15 +196,6 @@ Query detail::QueryAccess::SetOperation(const Query& left, const Query& other, S
                                                    data, other.data_));
 }
 
-namespace {
-// A stream can be read once, and a host's table can give other rows when it is opened again.
-bool ReadsStream(const detail::QueryData& data) {
-  if (data.left) return ReadsStream(*data.left) || (data.right && ReadsStream(*data.right));
-  if (const auto& plan = data.input->iterate) return ReadsStream(*plan->seed) || ReadsStream(*plan->step);
-  return data.input->source || data.input->open;
-}
-}  // namespace
-
 Query detail::QueryAccess::Iterate(const Query& seed, const std::function<Query(const Query&)>& step, bool distinct) {
   const auto& data = seed.data_;
   auto schema = seed.schema();
@@ -224,7 +215,8 @@ Query detail::QueryAccess::Iterate(const Query& seed, const std::function<Query(
   for (size_t i = 0; i < fields.size(); ++i)
     if (schema.fields[i].type != fields[i].type)
       throw EngineError(ErrorCode::Invalid, "recursive query column type mismatch at " + schema.fields[i].name);
-  if (ReadsStream(*next.data_))
+  // A stream can be read once, and a host's table can give other rows when it is opened again.
+  if (AnyLeaf(*next.data_, [](const Input& input) { return input.source || input.open; }))
     throw EngineError(ErrorCode::NotImplemented, "the step of a recursive query cannot read a stream");
   auto iterate = std::make_shared<IteratePlan>(data, next.data_, std::move(working), distinct);
   auto input = std::make_shared<Input>(std::move(schema), std::move(iterate));

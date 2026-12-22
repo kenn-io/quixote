@@ -14,6 +14,7 @@
 
 #include "array_fixture.h"
 #include "batches_source.h"
+#include "iterate.h"
 #include "query.h"
 #include "quixote/error.h"
 #include "quixote/profile.h"
@@ -426,7 +427,10 @@ void TestExplainAndProfile(std::size_t workers) {
 
 int main() {
   try {
-    for (const std::size_t workers : {1, 4}) {
+    // One worker, several of which one runs the small rounds, and several in every round.
+    const uint64_t rows = detail::RoundRowsPerContext();
+    for (const auto& [workers, rows_per_context] : {std::pair<std::size_t, uint64_t>{1, rows}, {4, rows}, {4, 1}}) {
+      detail::RoundRowsPerContext() = rows_per_context;
       TestHierarchy(workers);
       TestUnionEndsOnCycles(workers);
       TestUnionComparesWholeRows(workers);

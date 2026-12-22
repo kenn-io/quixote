@@ -4,17 +4,39 @@
 #include "set_ops.h"
 #include "quixote/error.h"
 #include <algorithm>
+#include <unordered_set>
 
 namespace quixote::detail {
 namespace {
 constexpr uint64_t kBatchRows = 32768;
 }
 
+bool AnyLeaf(const QueryData& plan, const std::function<bool(const Input&)>& match) {
+  std::unordered_set<const QueryData*> seen;  // a plan can use one part many times
+  const auto visit = [&](auto& self, const QueryData& node) -> bool {
+    if (!seen.insert(&node).second) return false;
+    if (node.left) return self(self, *node.left) || (node.right && self(self, *node.right));
+    if (const auto& inner = node.input->iterate) return self(self, *inner->seed) || self(self, *inner->step);
+    return match(*node.input);
+  };
+  return visit(visit, plan);
+}
+
+std::atomic<uint64_t>& RoundRowsPerContext() {
+  static std::atomic<uint64_t> rows{4 * kBatchRows};
+  return rows;
+}
+
 Iteration::Iteration(std::shared_ptr<const IteratePlan> plan, std::shared_ptr<OutputState> output, Schema schema,
                      size_t contexts, uint64_t limit, std::optional<uint64_t> quota)
     : plan_(std::move(plan)), output_(std::move(output)), schema_(std::move(schema)), contexts_(contexts),
-      limit_(limit), quota_(quota), held_(contexts) {
+      limit_(limit), quota_(quota), held_(contexts), team_(contexts) {
   if (plan_->distinct) set_plan_ = BindDistinct(BindInput(schema_));
+  AnyLeaf(*plan_->step, [&](const Input& input) {
+    const auto rows = input.table ? input.table->num_rows() : input.scan ? input.scan->EstimatedRows() : 0;
+    step_rows_ = rows ? std::optional(*step_rows_ + *rows) : std::nullopt;
+    return !rows;
+  });
 }
 
 bool Iteration::Enter() {
@@ -30,54 +52,68 @@ bool Iteration::Leave() {
 }
 
 InvokeResult Iteration::Invoke(QueryState& query, size_t context) {
-  bool owner = false;
   if (held_[context].value) {
     held_[context].value = false;
-    owner = Leave();
+    if (Leave()) return Between(query, context);
   }
-  if (!owner && Enter()) {
+  if (context >= team_.load(std::memory_order_acquire)) return InvokeResult::Waiting;
+  if (Enter()) {
     auto result = InvokeResult::Waiting;
+    // A smaller round can have begun since the look at team_.
     if (context < round_->invocations.size()) {
       auto& invoke = round_->invocations[context];
       if (!invoke) invoke = round_->pipeline.invoke;
       result = invoke(query, context);
-      // A pipeline that collects ends with a table.
-      if (auto& output = *round_->output; output.sink_wake.exchange(false)) {
-        std::lock_guard lock(output.mutex);
-        if (output.table) gate_.fetch_or(kClosed, std::memory_order_acq_rel);
-      }
-      if (query.HasOutstandingIO(context)) {
-        held_[context].value = true;
-        return InvokeResult::Waiting;
-      }
     }
-    if (!Leave())
-      return result == InvokeResult::Ready || result == InvokeResult::Cancelled ? result : InvokeResult::Waiting;
-    owner = true;
-  }
-  auto result = InvokeResult::Ready;
-  if (owner) {
-    Retire(query);
-  } else {
-    if (!between_.load(std::memory_order_relaxed) || !between_.exchange(false, std::memory_order_acquire))
+    // A pipeline that collects ends with a table.
+    if (auto& output = *round_->output; output.sink_wake.exchange(false)) {
+      std::lock_guard lock(output.mutex);
+      if (output.table) gate_.fetch_or(kClosed, std::memory_order_acq_rel);
+    }
+    if (query.HasOutstandingIO(context)) {
+      held_[context].value = true;
       return InvokeResult::Waiting;
-    switch (phase_) {
-      case Phase::Open:
-        // Other contexts can end the round before this returns, so it is the last step here.
-        Open(query, context);
-        return InvokeResult::Ready;
-      case Phase::Absorb: Absorb(query); break;
-      case Phase::Reduce: Reduce(query); break;
-      case Phase::Emit: result = Emit(query); break;
-      case Phase::Done: result = InvokeResult::Finished; break;
     }
+    if (Leave()) return Between(query, context);
+    return result == InvokeResult::Ready || result == InvokeResult::Cancelled ? result : InvokeResult::Waiting;
   }
+  if (!between_.load(std::memory_order_relaxed) || !between_.exchange(false, std::memory_order_acquire))
+    return InvokeResult::Waiting;
+  return Between(query, context);
+}
+
+// One step of the work between two rounds, by the context that owns it.
+InvokeResult Iteration::Between(QueryState& query, size_t context) {
+  auto result = InvokeResult::Ready;
+  switch (phase_) {
+    case Phase::Open:
+      // Other contexts can end the round before this returns, so it is the last step here.
+      Open(query, context);
+      return InvokeResult::Ready;
+    case Phase::Run: Retire(query); break;
+    case Phase::Absorb: Absorb(query); break;
+    case Phase::Reduce: Reduce(query); break;
+    case Phase::Emit: result = Emit(query); break;
+    case Phase::Done: result = InvokeResult::Finished; break;
+  }
+  const bool leave = context >= team_.load(std::memory_order_relaxed);
   between_.store(true, std::memory_order_release);
-  return result;
+  if (!leave) return result;
+  query.Wake();
+  return InvokeResult::Waiting;
+}
+
+// Most rounds are small, and there can be thousands. Every context that takes part costs more time
+// than a few rows are worth.
+size_t Iteration::RoundContexts() const {
+  if (!step_rows_) return contexts_;
+  const auto rows = *step_rows_ + rows_->num_rows();
+  return std::clamp<uint64_t>(rows / RoundRowsPerContext() + 1, 1, contexts_);
 }
 
 void Iteration::Open(QueryState& query, size_t context) {
   if (!resource_) resource_ = std::make_shared<BudgetResource>(query.budget());
+  const auto contexts = team_.load(std::memory_order_relaxed);
   auto working = plan_->outer;
   if (seeded_) {
     working.push_back({plan_->working, std::make_shared<Input>(std::move(*rows_))});
@@ -85,14 +121,15 @@ void Iteration::Open(QueryState& query, size_t context) {
   }
   auto round = std::make_unique<Round>();
   round->output->internal_sink = true;
-  round->pipeline = PrepareRound(seeded_ ? *plan_->step : *plan_->seed, round->output, contexts_, limit_, working);
-  round->invocations.resize(contexts_);
+  round->pipeline = PrepareRound(seeded_ ? *plan_->step : *plan_->seed, round->output, contexts, limit_, working);
+  round->invocations.resize(contexts);
   {
     std::lock_guard lock(mutex_);
     cancel_ = round->pipeline.cancel_sources;
   }
-  const bool others = round->invocations.size() > 1 || context;
+  const bool others = contexts > 1 || context;
   round_ = std::move(round);
+  phase_ = Phase::Run;
   gate_.store(0, std::memory_order_release);
   if (others) query.Wake();
 }
@@ -104,7 +141,6 @@ void Iteration::Retire(QueryState& query) {
   }
   auto table = std::move(round_->output->table);
   round_.reset();
-  if (!table) return;  // The query is over.
   if (plan_->distinct) {
     rows_ = std::move(table);
     next_batch_ = 0;
@@ -158,6 +194,7 @@ void Iteration::SetRows(std::pmr::vector<Batch> batches) {
   rows_ = MakeTable(schema_, resource_, std::move(batches));
   next_batch_ = 0;
   phase_ = Phase::Emit;
+  team_.store(RoundContexts(), std::memory_order_release);
 }
 
 InvokeResult Iteration::Emit(QueryState& query) {
