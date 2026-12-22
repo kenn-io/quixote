@@ -1251,14 +1251,17 @@ class Parser {
   std::shared_ptr<TableRefAst> ParseTablePrimary() {
     DepthGuard guard(depth_, Peek().pos);
     const Position p = Peek().pos;
+    const bool lateral = AtKw("lateral") && AtSym("(", 1);
+    if (lateral) Advance();
     if (MatchSym("(")) {
-      if (AtQueryStart() || (AtSym("(") && LookaheadIsQuery())) {
+      if (lateral || AtQueryStart() || (AtSym("(") && LookaheadIsQuery())) {
         auto sub = std::make_shared<QueryAst>(ParseQuery());
         ExpectSym(")");
         auto ref = std::make_shared<TableRefAst>();
         ref->kind = TableRefKind::Subquery;
         ref->pos = p;
         ref->subquery = std::move(sub);
+        ref->lateral = lateral;
         ref->alias = ParseOptionalTableAlias();
         if (AtSym("(")) ref->column_aliases = ParseColumnAliasList();
         return ref;

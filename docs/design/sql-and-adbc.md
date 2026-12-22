@@ -272,7 +272,7 @@ otherwise it must resolve unambiguously in the outer scope, and it is bound to
 the outer physical column (an outer `struct.field` becomes `struct_field` on it).
 Later steps bind outer references by physical name only.
 
-The forms below apply to a top-level `WHERE` / `HAVING` conjunct. Anywhere else
+The forms 1 to 9 apply to a top-level `WHERE` / `HAVING` conjunct. Anywhere else
 (under `OR`, `NOT` or `CASE`, or in a `SELECT` item), `EXISTS`, `IN` and
 `ANY` / `ALL` add a Boolean column to the outer rows, and a scalar subquery adds
 its value.
@@ -345,6 +345,57 @@ correlated subquery is not checked for the rows they remove.
    - Group restricted inner by correlation keys computing `cnt = count(*)` and
      `val = any_value(expr)`, assert `cnt <= 1` via `Op::Assert`, then `Left`
      join with outer on correlation keys.
+
+10. **Any other comparison, and `LATERAL`** (`src/sql/unnest.cc`). `JoinsByEquality`
+    decides whether forms 4 to 9 can answer a subquery: it has an equality between
+    an inner and an outer expression, no `GROUP BY`, `LIMIT` or common table
+    expression, and no aggregate that reads an outer column. Otherwise:
+    - The *domain* is the distinct combinations of the outer columns that the
+      subquery reads. A row number stands in for them when one cannot be a key: a
+      list, a struct, or a nullable type without a value to stand for NULL, such as
+      `BLOB`.
+    - The domain joins the subquery's `FROM` as one more table. `PlanSelectQuery`
+      adds the domain's keys (`DomainRows`) to `GROUP BY` and `DISTINCT`. `LIMIT`
+      and `OFFSET` become a filter on `row_number()` for each domain row.
+    - An aggregate without `GROUP BY` is grouped by the domain, then joined to the
+      domain again, so a combination without input still has its row and `COUNT` is
+      0 there. `HAVING` and the `SELECT` list come after that join.
+    - The result joins back on the domain's keys. A nullable key becomes two, its
+      value with a placeholder for NULL and whether it is NULL, because NULL must
+      equal NULL here. The subquery is then of form 4, 6 or 9 with those keys, or
+      a plain left join when it has at most one row.
+
+    Two rules keep outer names apart from the subquery's own:
+    - `FindOuterReads` settles each name once, against the subquery's planned
+      tables. As in DuckDB, a name is the subquery's own column, then an alias of
+      its `SELECT` list, then an outer column. `QUALIFY` and an aggregate in
+      `HAVING` look for the outer column before the alias. A subquery that reads no
+      outer column anywhere else still takes the alias there, as it always has.
+    - After that an outer column has only a physical name. Outside `WHERE` it is an
+      `ExprKind::Outer`, a constant and not a column, so `GROUP BY ALL`, stars,
+      `USING` and the check for ungrouped columns do not see it.
+
+    A read from any other part of the subquery fails to bind. `RefuseOuterRead`
+    then finds the name in a query further out and says which part is at fault.
+
+    For `LATERAL` the outer rows are the tables to the left. In
+    `t, LATERAL (...) l LEFT JOIN x`, the comma binds last: `l` is planned for `t`,
+    joins `x`, and the result joins `t`. A condition that only reads the left tables
+    applies before the subquery is planned for them. The names of both sides are
+    known only afterwards, so `PlanLateralJoin` then checks it, and plans again
+    without it if it meant something else.
+
+    The rewrite reads the outer rows twice. Several subqueries in one expression
+    list all take their domains from the rows as they were before the first of them
+    (`Relation::added`), and the outer rows are marked as read whole
+    (`QueryData::read_whole`), so the engine evaluates them once even where a
+    `LIMIT` stops it from sharing other inputs. The work grows by the same amount
+    with each subquery. `explain()` prints a shared input once for each reader, so
+    its text can grow much faster in a chain of them.
+
+    Every step is an ordinary join, grouping, window or sort, so the memory limit,
+    spilling and cancellation of those operators apply. With no equality between
+    the domain and the subquery's tables, their join is a nested loop.
 
 ### 3.4 TPC-H Q01–Q22 verification contract
 
