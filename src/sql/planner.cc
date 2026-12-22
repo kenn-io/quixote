@@ -1115,7 +1115,10 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
       return {std::move(q), std::move(cols)};
     }
     case TableRefKind::Subquery: {
-      Relation sub = PlanQuery(st, *ref.subquery);
+      Relation sub = [&] {
+        const WithoutTablesBeside scopes(st);
+        return PlanQuery(st, *ref.subquery);
+      }();
       std::vector<ColumnRef> cols;
       const auto* aliases = ref.column_aliases.empty() ? nullptr : &ref.column_aliases;
       Query q = RenameToFresh(st, sub.query, ref.alias, cols, aliases);
@@ -1216,7 +1219,7 @@ Relation PlanFromClause(PlannerState& st, const TableRefAst* from) {
     Table dummy = MakeDummyOneRowTable();
     std::string phys = st.FreshCol("__one");
     Query q = st.session.FromTable(dummy).Select({Col("__one").Alias(phys)});
-    return {std::move(q), {{"", "", "__one", "__one", phys, Type::Int64, false, true}}};
+    return {std::move(q), {{"", "", "__one", "", phys, Type::Int64, false, true}}};  // no query can name it
   }
   return PlanSingleTableRef(st, *from);
 }
@@ -1991,6 +1994,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
                          const std::vector<OrderAst>& order_by,
                          std::optional<uint64_t> limit, uint64_t offset, const Relation* aggregate_parent,
                          DomainRows* rows = nullptr) {
+  PlannedSelect planned(st, sel);
   // 1. Plan FROM, pushing non-subquery WHERE conjuncts into contiguous inner/comma join regions ONLY.
   Relation rel = [&]() {
     auto where_conjuncts = [&](const std::vector<ColumnRef>& input) {
@@ -2007,6 +2011,8 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     return r;
   }();
 
+  planned.from = rel.columns;
+  RefuseHiddenAliases(st, sel, rel.columns);
   if (aggregate_parent && !st.inferred_params) ShareAggregateInput(rel, *aggregate_parent);
 
   // 2. Expand SELECT * / t.*

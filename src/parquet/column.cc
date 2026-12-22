@@ -434,7 +434,7 @@ void ColumnReader::FinishPage(Page page) {
       std::span entries(data, page_.size());
       dictionary_size_ = page.num_values;
       seen_dictionary_ = true;
-      if (!string_filters_.empty()) {
+      if (!string_filters_.empty() && !MostlyDistinct()) {
         FilterDictionary(entries);
         return;
       }
@@ -483,6 +483,18 @@ void ColumnReader::FinishPage(Page page) {
         } catch (const EngineError& error) {
           if (error.code() != ErrorCode::ResourceLimit) throw;
         }
+      }
+    }
+    if (type_.integer_bits() && type_.integer_bits() < 32 && physical_.bytes == 4 && !physical_.big_endian &&
+        std::endian::native == std::endian::little) {
+      const int bits = type_.integer_bits();
+      const int64_t minimum = type_.is_unsigned_integer() ? 0 : -(int64_t{1} << (bits - 1));
+      const int64_t maximum = minimum + (int64_t{1} << bits) - 1;
+      dictionary_fits_ = true;
+      for (uint32_t i = 0; i < dictionary_size_; ++i) {
+        int32_t value;
+        std::memcpy(&value, dictionary_.data() + size_t{i} * 4, 4);
+        dictionary_fits_ &= value >= minimum && value <= maximum;
       }
     }
     seen_dictionary_ = true;
@@ -632,7 +644,7 @@ void ColumnReader::ReadValues(Word* out, int count) {
       const auto n = std::min<int>(count, indices.size());
       if (const auto id = indices_.ReadRepeated(n)) {
         if (*id >= dictionary_size_) Invalid("Parquet dictionary index out of bounds");
-        std::fill_n(out, n, decode(dictionary + *id * width));
+        FillRun(out, n, decode(dictionary + *id * width));
       } else {
         ReadIndices(std::span(indices).first(n));
 #if defined(QUIXOTE_HAS_RLE_AVX2)
@@ -641,7 +653,24 @@ void ColumnReader::ReadValues(Word* out, int count) {
           GatherAvx2(dictionary, indices.data(), reinterpret_cast<std::byte*>(out), n, sizeof(Word));
         else
 #endif
+        if constexpr (sizeof(Word) < 4) {
+          if (dictionary_fits_) {
+            // The page's IDs and the dictionary's values are both checked.
+            // Local pointers keep the loop from reloading `out` after each store.
+            auto* dest = out;
+            const auto* ids = indices.data();
+            const auto* entries = dictionary;
+            for (const auto* end = ids + n; ids != end; ++ids, ++dest) {
+              int32_t value;
+              std::memcpy(&value, entries + size_t{*ids} * 4, 4);
+              *dest = static_cast<Word>(value);
+            }
+          } else {
+            for (int i = 0; i < n; ++i) out[i] = decode(dictionary + indices[i] * width);
+          }
+        } else {
           for (int i = 0; i < n; ++i) out[i] = decode(dictionary + indices[i] * width);
+        }
       }
       out += n;
       count -= n;
@@ -1379,6 +1408,10 @@ Column ColumnReader::FilterStrings(uint32_t rows, std::pmr::vector<int16_t>& lev
   return project_strings_ ? Column{std::move(values).Freeze()} : Column{};
 }
 
+Column ColumnReader::DictionaryEntries(std::span<const uint32_t> ids) const {
+  return GatherColumn(budget_, {"", type_}, string_dictionary_, ids);
+}
+
 Column ColumnReader::GatherStrings(const Column& column, std::span<const uint32_t> selected) {
   const auto* ids = reinterpret_cast<const uint32_t*>(column.values.data()) + column.offset;
   if (delta_strings_)
@@ -1402,8 +1435,14 @@ Column ColumnReader::GatherStrings(const Column& column, std::span<const uint32_
     };
     return type_.offset_width() == 8 ? gather.template operator()<int64_t>() : gather.template operator()<int32_t>();
   }
-  if (type_.offset_width() == 8)
-    return MakeStrings(budget_, selected.size(), 8, [&](size_t i) { return StringAt(string_dictionary_, ids[selected[i]]); });
+  // A condition on the entries can keep null rows. No other filter does.
+  const bool null_rows = entry_filters_ && nullable_ &&
+      std::ranges::any_of(selected, [&](auto row) { return ids[row] == UINT32_MAX; });
+  if (type_.offset_width() == 8 || null_rows)
+    return MakeStrings(budget_, selected.size(), type_.offset_width(), [&](size_t i) -> StringValue {
+      const auto id = ids[selected[i]];
+      return id == UINT32_MAX ? std::nullopt : StringAt(string_dictionary_, id);
+    });
   // Every survivor has a valid ID. Use dictionary offsets directly in both
   // passes so materializing a survivor does not repeat validity checks.
   const auto* offsets = reinterpret_cast<const int32_t*>(string_dictionary_.offsets.data());
@@ -1437,6 +1476,17 @@ Column ColumnReader::GatherLengths(const Column& column, std::span<const uint32_
     // FilterStrings checked every length that these offsets point at.
     const auto* page = reinterpret_cast<const uint8_t*>(page_.data());
     for (size_t i = 0; i < selected.size(); ++i) out[i] = PlainLength(page + ids[selected[i]]);
+  } else if (entry_filters_) {
+    // The filter needed the text of the dictionary, and can keep null rows.
+    auto validity = MutableBuffer::Allocate(budget_, (selected.size() + 7) / 8);
+    std::memset(validity.data(), 0, validity.size());
+    for (size_t i = 0; i < selected.size(); ++i) {
+      const auto id = ids[selected[i]];
+      const bool valid = id != UINT32_MAX;
+      out[i] = valid ? StringOffset(string_dictionary_, id + 1) - StringOffset(string_dictionary_, id) : 0;
+      if (valid) validity.data()[i / 8] |= std::byte(1U << (i % 8));
+    }
+    return {std::move(lengths).Freeze(), std::move(validity).Freeze()};
   } else {
     const auto* sizes = reinterpret_cast<const int32_t*>(dictionary_lengths_.data());
     for (size_t i = 0; i < selected.size(); ++i) out[i] = sizes[ids[selected[i]]];

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
+from decimal import Decimal
 import os
 import struct
 
@@ -39,6 +40,53 @@ def test_narrow_pages_and_selected_rows(tmp_path, version, dtype, low, high, fal
         assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
 
 
+@pytest.mark.parametrize("dtype", [pa.int8(), pa.uint16(), pa.int32(), pa.int64(), pa.float64()])
+def test_repeated_runs_of_every_short_length(tmp_path, dtype):
+    # Runs end before, on and after each whole block of 32 bytes. The first
+    # ends inside the previous batch, and long runs span several batches.
+    lengths = list(range(1, 72)) + [1023, 1024, 1025, 3000]
+    values = [n % 100 for n in lengths for _ in range(n)]
+    path = tmp_path / "runs.parquet"
+    pq.write_table(pa.table({"n": pa.array(values, dtype)}), path, write_statistics=False)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        assert pa.table(session.scan_parquet(path).collect())["n"].to_pylist() == values
+
+
+def test_one_run_of_each_length_covers_a_whole_batch(tmp_path):
+    # A run that covers the batch is stored as values, not as dictionary IDs.
+    # Every bit pattern has nonzero high bytes.
+    table = pa.table({
+        "i8": pa.array([-3], pa.int8()), "u16": pa.array([65432], pa.uint16()), "i16": pa.array([-30001], pa.int16()),
+        "i32": pa.array([-2000000001], pa.int32()), "i64": pa.array([-9000000000000000007], pa.int64()),
+        "f64": pa.array([-1.2345e-300], pa.float64()),
+        "dec": pa.array([Decimal("-1234567890123456789012345.67")], pa.decimal128(27, 2)),
+    })
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        for rows in [*range(8, 42), 1023, 1031, 2049]:
+            path = tmp_path / f"{rows}.parquet"
+            expected = table.take(pa.array([0] * rows))
+            pq.write_table(expected, path, write_statistics=False)
+            assert pa.table(session.scan_parquet(path).collect()).equals(expected), rows
+
+
+@pytest.mark.parametrize("dtype,low,high", [
+    (pa.int8(), -128, 127), (pa.uint8(), 0, 255), (pa.int16(), -32768, 32767), (pa.uint16(), 0, 65535),
+])
+def test_narrow_delta_pages(tmp_path, dtype, low, high):
+    # Delta pages hold INT32 values, which are narrowed after a block is decoded.
+    values = [None if i % 11 == 4 else (low, high, low + i % 100, high - i % 90)[i % 4] for i in range(5000)]
+    table = pa.table({"n": pa.array(values, dtype), "i": pa.array(range(5000), pa.int32())})
+    path = tmp_path / "delta.parquet"
+    pq.write_table(table, path, use_dictionary=False, column_encoding={"n": "DELTA_BINARY_PACKED"}, max_rows_per_page=3001)
+    assert "DELTA_BINARY_PACKED" in pq.read_metadata(path).row_group(0).column(0).encodings
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(path)
+        assert pa.table(scan.collect()).equals(table)
+        for step in (2, 7, 1023):
+            result = pa.table(scan.filter(qe.col("i") % step == 0).select("n").collect())
+            assert result["n"].to_pylist() == values[::step]
+
+
 @pytest.mark.parametrize("damage", ["corrupt", "truncated", "id"])
 def test_narrow_dictionary_rejects_bad_input(tmp_path, damage):
     path = tmp_path / "broken.parquet"
@@ -66,6 +114,27 @@ def test_narrow_dictionary_rejects_bad_input(tmp_path, damage):
         with pytest.raises(ValueError, match=error):
             session.scan_parquet(path).collect()
         assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+
+
+@pytest.mark.parametrize("dtype,bad", [
+    (dtype, bad) for dtype, low, high in [(pa.int8(), -128, 127), (pa.uint8(), 0, 255),
+                                          (pa.int16(), -32768, 32767), (pa.uint16(), 0, 65535)]
+    for bad in (low - 1, high + 1)
+])
+def test_one_bad_entry_anywhere_keeps_the_range_check(tmp_path, dtype, bad):
+    path = tmp_path / "entry.parquet"
+    values = [1, 2, 3, 1, 2, 3]
+    pq.write_table(pa.table({"n": pa.array(values, dtype)}), path, compression="NONE", write_statistics=False)
+    data = path.read_bytes()
+    entries = struct.pack("<3i", 1, 2, 3)
+    at = data.index(entries)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        for entry in range(3):
+            changed = bytearray(data)
+            struct.pack_into("<i", changed, at + 4 * entry, bad)
+            path.write_bytes(changed)
+            with pytest.raises(ValueError, match="exceeds annotated width"):
+                session.scan_parquet(path).collect()
 
 
 @pytest.mark.parametrize("dtype,bad", [
