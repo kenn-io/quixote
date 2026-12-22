@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -36,7 +37,8 @@ struct ColumnRef {
   bool untyped_null = false;     // bare NULL select item; set operations give it the other arm's type
   // Parameter indices flowing through an unconstrained untyped-null column during inference.
   std::vector<size_t> untyped_params;
-  bool renamed = false;          // repeats an earlier output name, so `name` has a suffix
+  // The name the query wrote for an output that was renamed because an earlier one has it.
+  std::string written_name;
   // For a column that JOIN ... USING merged: the physical names of the columns behind it,
   // which stay in the relation, hidden.
   std::vector<std::string> merged_from;
@@ -263,11 +265,14 @@ const ColumnRef* ResolveColumn(const std::vector<ColumnRef>& cols, std::string_v
 bool IsAggregateCall(const ExprAst& ast);  // the call itself, not its arguments, and not one with OVER
 bool ContainsAggregate(const ExprAst& ast);
 bool ContainsWindow(const ExprAst& ast);
+// Whether a call by this lowercase name without OVER is an aggregate.
+bool IsAggregateName(std::string_view fn);
 // The frame of a window, or the default one. `order_type` is the type of its first order key.
 WindowFrame BindWindowFrame(PlannerState& st, const WindowAst& spec, const std::vector<ColumnRef>& cols,
                             std::optional<Type> order_type);
 bool ContainsSubquery(const ExprAst& ast);
-bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b);
+// With `cols`, two spellings of one of those columns are equal, as `k` and `t.k` can be.
+bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols = nullptr);
 std::string ExprDefaultName(const ExprAst& ast, const std::vector<ColumnRef>& cols);
 // Replaces each star with the columns it selects, after EXCLUDE and REPLACE.
 std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& items,
@@ -295,6 +300,17 @@ void ResolveItemAliases(std::vector<SelectItemAst>& items, const std::vector<Col
 void ResolveAliases(ExprAst& expr, const std::vector<SelectItemAst>& items, const std::vector<ColumnRef>& input);
 void ResolveHavingAliases(ExprAst& having, const std::vector<SelectItemAst>& items,
                           const std::vector<ColumnRef>& input, const std::vector<ExprAst>& group_keys);
+// The expression of the item named `name`, or null when there is none. Fails when items with
+// different expressions share the name.
+const ExprAst* FindAlias(std::span<const SelectItemAst> items, const ExprAst& name,
+                         const std::vector<ColumnRef>& input);
+// For each output, whether an earlier one with its name is the same expression.
+std::vector<bool> RepeatedOutputs(const std::vector<std::string>& names, const std::vector<SelectItemAst>& items,
+                                  const std::vector<ColumnRef>& input);
+// Fails when `key`, a bare name in ORDER BY or DISTINCT ON, is the name of two outputs that
+// are different expressions. `names` holds the names as the query wrote them.
+void RequireOneOutput(const ExprAst& key, bool distinct_on, const std::vector<std::string>& names,
+                      const std::vector<bool>& repeats);
 ExprAst ResolveWhereAliases(const SelectAst& sel, const std::vector<ColumnRef>& input);
 // All of them at once for a correlated subquery, whose names must be settled before the
 // remaining ones are looked up in the outer query.

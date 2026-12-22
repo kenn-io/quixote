@@ -314,7 +314,8 @@ size_t OrderDependentStages(const BoundPlan& plan) {
   const auto order_free = [](const auto& value) {
     switch (value->op) {
       case Op::Count: case Op::CountRows: case Op::CountDistinct: return true;
-      case Op::Sum: case Op::Avg: case Op::Min: case Op::Max: case Op::SumDistinct: case Op::AvgDistinct:
+      case Op::Sum: case Op::Avg: case Op::Min: case Op::Max:
+      case Op::BitAnd: case Op::BitOr: case Op::BitXor: case Op::SumDistinct: case Op::AvgDistinct:
         return !value->left->type.is_floating();
       default: return false;
     }

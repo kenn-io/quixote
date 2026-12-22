@@ -142,6 +142,7 @@ struct TableRefAst {
   std::vector<std::string> column_aliases;
   std::shared_ptr<QueryAst> subquery;
   bool lateral = false;  // the subquery can read the tables to its left
+  bool parenthesized = false;  // (SELECT ...) LIMIT ...: the subquery is the query itself, not a table
   std::vector<std::vector<ExprAst>> values_rows;
   std::vector<ExprAst> func_args;
   // For Join:

@@ -472,7 +472,7 @@ std::optional<KeyedTable> PlanKeyedTable(PlannerState& st, const TableRefAst& re
     c.qualifier = ref.alias;
     c.folded_qualifier = detail::FoldAscii(c.qualifier);
     if (!aliases.empty()) c.name = aliases[i];
-    c.renamed = false;  // these are the names of a table now
+    c.written_name.clear();  // these are the names of a table now
     c.folded_name = detail::FoldAscii(c.name);
     columns.push_back(std::move(c));
   }
