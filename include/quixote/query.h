@@ -26,6 +26,14 @@ class QUIXOTE_EXPORT BatchSource {
   friend struct detail::Input;
   std::atomic<bool> used_{false};
 };
+// What one execution needs from a table registered with
+// Session::FromSource(schema, open).
+struct ScanRequest {
+  // Positions in the registered schema, without repeats. The source's schema and
+  // its batches must hold exactly these columns in this order. Empty when only
+  // the number of rows matters.
+  std::vector<std::size_t> columns;
+};
 struct ExecutionOptions {
   std::optional<uint64_t> memory_limit;
   std::optional<std::size_t> max_contexts;

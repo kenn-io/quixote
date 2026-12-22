@@ -124,7 +124,10 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
     reference cycle.
   - Registering a one-shot `BatchSource` query exposes a one-shot relation (first
     execution claims it; subsequent execution fails with `Invalid`). Materialize
-    into a `Table` (as ADBC bulk ingest does) for reusable catalog tables.
+    into a `Table` (as ADBC bulk ingest does), or register
+    `FromSource(schema, open)`, for reusable catalog tables. An execution opens
+    the latter at most once, because rewrites that read a registered query twice
+    expect the same rows.
 - **Versions and snapshots**: each catalog stores immutable versions of its
   entries; a writer publishes a modified copy. Session-local writes hold one
   admission lock, fail after `Close()`, and release replaced versions after

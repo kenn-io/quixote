@@ -804,6 +804,17 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
 - `Session::Sql`/`Execute` and Python `session.sql`/`execute`/`register` lower
   PostgreSQL-style SQL with DuckDB analytical conventions into `Query` plans.
   Design: [docs/design/sql-and-adbc.md](design/sql-and-adbc.md).
+- `Session::FromSource(schema, open)` registers a table that a C++ host opens
+  again for each execution and that receives the needed columns. An execution
+  opens it at most once. Not included: filter hints to the source, row counts for
+  the planner, parallel or asynchronous sources, and Python. Its rows are
+  borrowed like other Arrow input, so a sort or join build can hold more than the
+  query's memory limit.
+- A batch that failed its checks on entry to a query stayed visible to the other
+  contexts until the query stopped, and one of them could read its rows. They now
+  stop reading input at that point and publish nothing without the batch. Batches
+  are checked when they are imported from Arrow, so this needed a producer that
+  changed its buffers afterwards. Any `BatchSource` could cause it.
 - SQL `CAST`, `::`, `INSERT`, and `UPDATE` round numeric and string-to-integer
   conversions to match DuckDB (ties to even from floating point to integer; ties
   away from zero for decimals, strings, and floating point to decimal), while
