@@ -128,6 +128,31 @@ def test_an_entry_that_no_selected_row_uses_cannot_fail(tmp_path, dictionary):
             ids("CAST(n AS TINYINT) = 4")
 
 
+def test_an_earlier_condition_still_fails(tmp_path):
+    # No entry of k or s passes, but the condition before them fails first.
+    path = str(tmp_path / "t.parquet")
+    pq.write_table(pa.table({"n": [1000, 2] * 40, "k": [1, 9] * 40, "s": ["a", "z"] * 40}), path)
+    with make_runtime() as rt, qe.Session(rt) as session:
+        session.register("t", path)
+        for absent in ("k = 5", "s = 'm'"):
+            assert pa.table(session.sql(f"SELECT n FROM t WHERE {absent} AND CAST(n AS TINYINT) = 2").collect()).num_rows == 0
+            with pytest.raises(ValueError):
+                session.sql(f"SELECT n FROM t WHERE CAST(n AS TINYINT) = 2 AND {absent}").collect()
+
+
+@pytest.mark.parametrize("nullable", [True, False])
+def test_a_null_that_no_row_holds_cannot_fail(tmp_path, nullable):
+    # For null, the first condition asks for more text than an offset can address.
+    schema = pa.schema([pa.field("n", pa.int32(), nullable=nullable)])
+    path = str(tmp_path / "t.parquet")
+    pq.write_table(pa.table({"n": [3, 4] * 50}, schema=schema), path)
+    with make_runtime() as rt, qe.Session(rt, query_memory_limit="64 MiB") as session:
+        session.register("t", path)
+        for where, rows in (("length(repeat('x', coalesce(n, 2000000000))) = 3", 50),
+                            ("length(repeat('x', coalesce(n, 2000000000))) = 5", 0), ("n = 3", 50), ("n = 5", 0)):
+            assert pa.table(session.sql(f"SELECT n FROM t WHERE {where}").collect()).num_rows == rows, where
+
+
 def test_split_row_groups_and_streams(tmp_path):
     rows = 200_000
     table = pa.table({"k": pa.array([i // 50_000 * 100 + i % 50 for i in range(rows)]), "i": pa.array(range(rows))})

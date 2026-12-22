@@ -972,24 +972,30 @@ void State::BindEntryFilters() {
   entry_filters_.resize(eager_columns_);
   KernelScratch scratch(&resource_);
   std::pmr::vector<uint32_t> selection(&resource_);
-  for (const auto& predicate : predicates_) {
+  for (size_t i = 0; i < predicates_.size(); ++i) {
+    // Skipping a page must not hide an error of an earlier predicate.
+    if (i && !IsNonThrowingScanExpr(*predicates_[i - 1])) break;
+    const auto& predicate = predicates_[i];
     std::optional<size_t> column;
     bool one = true;
     VisitColumnRefs(*predicate, [&](size_t c) { one &= !column || *column == c; column = c; });
     if (!one || !column) continue;
-    const auto type = plan_.schema().fields[selected_[*column]].type;
-    if (type.has_byte_offsets() || type == Type::Boolean) continue;
+    const auto& field = plan_.schema().fields[selected_[*column]];
+    if (field.type.has_byte_offsets() || field.type == Type::Boolean) continue;
     BoundPlan test;
     test.predicates.push_back(RemapColumns(predicate, [](size_t) { return size_t{0}; }));
-    auto value = MutableBuffer::Allocate(budget_, sizeof(Int128)), validity = MutableBuffer::Allocate(budget_, 1);
-    std::memset(value.data(), 0, value.size());
-    validity.data()[0] = {};
-    const Column null{std::move(value).Freeze(), std::move(validity).Freeze()};
-    try {
-      if (!SelectRows(scratch, test, {&null, 1}, 0, 1, selection, nullptr).empty()) continue;
-    } catch (const EngineError& error) {
-      if (error.code() == ErrorCode::ResourceLimit || error.code() == ErrorCode::Cancelled) throw;
-      continue;
+    if (field.nullable) {
+      auto value = MutableBuffer::Allocate(budget_, sizeof(Int128)), validity = MutableBuffer::Allocate(budget_, 1);
+      std::memset(value.data(), 0, value.size());
+      validity.data()[0] = {};
+      const Column null{std::move(value).Freeze(), std::move(validity).Freeze()};
+      try {
+        if (!SelectRows(scratch, test, {&null, 1}, 0, 1, selection, nullptr).empty()) continue;
+      } catch (const EngineError& error) {
+        // There may be no null row, so this failure is not the query's.
+        if (error.code() == ErrorCode::Cancelled) throw;
+        continue;
+      }
     }
     auto& filter = entry_filters_[*column];
     filter.simple &= ComparesLiterals(*predicate);
