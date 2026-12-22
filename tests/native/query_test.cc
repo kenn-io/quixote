@@ -23,6 +23,7 @@
 #include "query.h"
 #include "runtime.h"
 #include "kernels.h"
+#include "kernels_visit.h"
 #include "pipeline.h"
 #include "range_selection.h"
 #include "set_ops.h"
@@ -1672,6 +1673,89 @@ void AggregateStages() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+void QuantilesOfGroups() {
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, true, {}}}, {}};
+  auto runtime = MakeTestRuntime({1, 1, 8 << 20});
+  Session session(runtime, 4 << 20);
+  auto query = session.FromTable(Table::FromBatches(schema, {
+      FixtureBatch(schema, {{1, 1, 2, {}, 1}, {9, 1, {}, 4, 2}}, 3, true),
+      FixtureBatch(schema, {{1, {}, 1, 3, 3}, {7, 8, {}, 5, 6}}, 1, true)}));
+  const auto tenths = [](const char* name) {
+    return Col(name).Multiply(Lit(10.0)).Round().Cast(Type::Int64).Alias(name);
+  };
+  const auto v = Col("v");
+  auto result = query.GroupBy({Col("k")}, {v.Median().Alias("m"), v.Count().Alias("n"),
+                                          v.QuantileCont(0.9).Alias("c"), v.QuantileDisc(0.5).Alias("d")})
+                    .Select({Col("k"), tenths("m"), Col("n"), tenths("c"), Col("d")}).Sort({{"k"}}).Collect();
+  CHECK(Values(result, 0) == (std::vector<Cell>{1, 2, 3, {}}));
+  CHECK(Values(result, 1) == (std::vector<Cell>{45, {}, 55, 60}));
+  CHECK(Values(result, 2) == (std::vector<Cell>{4, 0, 2, 2}));
+  CHECK(Values(result, 3) == (std::vector<Cell>{84, {}, 59, 76}));
+  CHECK(Values(result, 4) == (std::vector<Cell>{2, {}, 5, 4}));
+  result = query.Select({v.QuantileDisc(1).Alias("top"), v.Sum().Alias("s")}).Collect();
+  CHECK(Values(result, 0) == (std::vector<Cell>{9}));
+  CHECK(Values(result, 1) == (std::vector<Cell>{42}));
+  CHECK(Values(query.Limit(0).Select({v.QuantileDisc(0).Alias("low")}).Collect()) == (std::vector<Cell>{{}}));
+  for (const double fraction : {-0.5, 1.5}) {
+    bool rejected = false;
+    try { (void)v.QuantileCont(fraction); } catch (const EngineError& e) { rejected = e.code() == ErrorCode::Invalid; }
+    CHECK(rejected);
+  }
+}
+
+// One group can hold every row, and reading it takes one call. A cancelled query stops inside it.
+void CancelledAggregateStops() {
+  using namespace quixote::detail;
+  const Schema schema{{{"v", Type::Int64, false, {}}}, {}};
+  const auto v = Col("v");
+  std::string numbers(8 * 70000, '\0');
+  for (int64_t i = 0; i < 70000; ++i) {
+    const int64_t value = i * 7919 % 70001;
+    std::memcpy(numbers.data() + 8 * i, &value, sizeof(value));
+  }
+  // Each row is its size, whether it is valid, and its value.
+  std::string rows;
+  for (int64_t i = 0; i < 5000; ++i) {
+    const uint32_t size = 9;
+    rows.append(reinterpret_cast<const char*>(&size), sizeof(size));
+    rows.push_back(1);
+    rows.append(reinterpret_cast<const char*>(&i), sizeof(i));
+  }
+  // Each string is its size and its bytes. So few are compared without a check, so only reading them can stop.
+  std::string strings;
+  for (int64_t i = 0; i < 5000; ++i) {
+    const uint32_t size = 1;
+    strings.append(reinterpret_cast<const char*>(&size), sizeof(size));
+    strings.push_back('a');
+  }
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20});
+  Session session(runtime, 32 << 20);
+  for (const auto& [aggregate, bytes] : {std::pair{v.Median(), &numbers}, std::pair{v.ListAgg(), &rows},
+                                         std::pair{v.Cast(Type::Utf8).Median(), &strings}}) {
+    const auto plan = BindSelect(BindInput(schema), {aggregate.Alias("o")});
+    for (const bool cancel : {false, true}) {
+      std::optional<ErrorCode> error;
+      bool valid = false;
+      auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t) {
+        BudgetResource resource(state.budget());
+        const auto collected = MakeStrings(state.budget(), 1, 8, [&](size_t) { return StringValue(*bytes); });
+        KernelScratch scratch(&resource);
+        scratch.query = &state;
+        if (cancel) session.Cancel();
+        try {
+          valid = IsValid(Evaluate(scratch, *plan.values.front(), {&collected, 1}, 0, 1, {}), 0);
+        } catch (const EngineError& e) {
+          error = e.code();
+        }
+        return cancel ? InvokeResult::Cancelled : InvokeResult::Finished;
+      });
+      try { query->Wait(); } catch (const EngineError&) {}
+      CHECK(error == (cancel ? std::optional(ErrorCode::Cancelled) : std::nullopt));
+      CHECK(valid == !cancel);
+    }
+  }
+}
+
 void OrderedLimits() {
   const Schema schema{{{"x", Type::Int64, true, {{"field", "keep"}}}}, {{"schema", "keep"}}};
   auto runtime = MakeTestRuntime({1, 1, 16 << 20}); Session session(runtime, 4 << 20);
@@ -2815,6 +2899,8 @@ int main() {
     SubtractionAndInequality();
     BooleanLogicAndCheckedErrors();
     AggregateStages();
+    QuantilesOfGroups();
+    CancelledAggregateStops();
     StringFlushWriters();
     ParallelSpillPublishRetryPreservesSource();
     OrderedLimits();

@@ -10,6 +10,7 @@
 #include "text_hash.h"
 
 namespace quixote::detail {
+class QueryState;
 // Invocation-local views never escape this context-owned, budgeted scratch.
 // Slots form a stack: a parent reclaims its children's slots after evaluation.
 
@@ -199,6 +200,8 @@ struct KernelScratch {
   std::pmr::vector<Slot> slots;
   AggregateStorage aggregate_storage;
   std::size_t next = 0;
+  // Lets the evaluation of one long row stop when its query is cancelled.
+  const QueryState* query = nullptr;
 };
 struct Accumulator { uint64_t sum = 0, count = 0; };
 class GroupState;

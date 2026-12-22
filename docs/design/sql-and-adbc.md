@@ -237,8 +237,7 @@ Parquet helpers in `include/quixote/parquet.h`:
   - Window functions support `PARTITION BY` and `ORDER BY` with Quixote's
     default peer-group frame; explicit custom frame bounds reject with
     `NotImplemented`.
-  - `WITH RECURSIVE`, `NATURAL JOIN`, inequality-only outer joins (`LEFT/RIGHT/FULL`
-    with zero equi-join keys) reject at bind time with `ErrorCode::NotImplemented`.
+  - `WITH RECURSIVE` rejects at bind time with `ErrorCode::NotImplemented`.
 
 ### 3.2 Join ordering and outer-join pushdown boundaries
 
@@ -256,6 +255,14 @@ Parquet helpers in `include/quixote/parquet.h`:
   - `A FULL OUTER JOIN B ON ...`: no `ON` conjunct pushes past the join.
   - `USING (k1, ...)`: coalesces keys on `FULL JOIN` (`COALESCE(lhs.k, rhs.k)`),
     places `USING` keys first in `*` expansion.
+  - `NATURAL` is `USING` on the visible names both inputs have, in the order of the
+    left input. The planner finds them once it has planned both inputs.
+- A join with no equality between its inputs is a nested loop: the hash join with no
+  keys, whose filter tests each probe row against every retained build row. Each
+  step tests a bounded number of pairs, so the join streams its output and responds
+  to cancellation, and a range of probe rows covers about a million pairs, so a few
+  probe rows still use every worker. The build input stays in memory and fails the
+  query over its budget. It does not spill.
 
 ### 3.3 Exact subquery decorrelation (`src/sql/decorrelate.cc`)
 
@@ -376,7 +383,9 @@ correlated subquery is not checked for the rows they remove.
     joins `x`, and the result joins `t`. A condition that only reads the left tables
     applies before the subquery is planned for them. The names of both sides are
     known only afterwards, so `PlanLateralJoin` then checks it, and plans again
-    without it if it meant something else.
+    without it if it meant something else. `PlannerState::laterals` keeps that answer
+    and the column names of the subquery's `FROM` for the rest of the statement, so
+    a `LATERAL` inside others is not planned twice for each of them.
 
     The rewrite reads the outer rows twice. Several subqueries in one expression
     list all take their domains from the rows as they were before the first of them
