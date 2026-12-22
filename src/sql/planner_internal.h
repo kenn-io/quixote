@@ -46,6 +46,13 @@ struct ColumnRef {
   std::vector<std::string> merged_from;
 };
 
+// What a subquery in ON sees of the query around it: the columns of the two sides of that join. It
+// cannot read the tables written before them (`before`), nor name the ones that are joined later.
+struct OnScope {
+  std::vector<ColumnRef> join, before;
+  std::shared_ptr<const QueryAst> parsed;  // the planner copies the subquery each time; this is the original
+};
+
 // A declared primary key of one table reference, by physical column name: rows
 // that agree on `key` agree on every column in `determined`.
 struct KeyDependency {
@@ -224,6 +231,9 @@ struct PlannerState {
     bool push_conditions = true;                 // for LATERAL: whether conditions may move to the tables on its left
   };
   std::map<std::shared_ptr<const QueryAst>, SubqueryFacts> subquery_facts;
+  SubqueryFacts& FactsOf(const std::shared_ptr<QueryAst>& sub) {
+    return subquery_facts[sub->on_scope ? sub->on_scope->parsed : sub];
+  }
   // The views that this statement has parsed: temporary or not, catalog, schema and name. A view that
   // is read again gives the same syntax tree, which `subquery_facts` goes by.
   std::map<std::tuple<bool, std::string, std::string, std::string>, std::shared_ptr<const StatementAst>> parsed_views;
@@ -369,7 +379,19 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
                   GroupEnv* group_env = nullptr,
                   std::vector<WindowBinding>* windows = nullptr,
                   std::optional<Type> expected_type = std::nullopt);
+// Gives a parameter a type for the case that nothing else in the statement does.
+void RecordParamDefault(PlannerState& st, const BoundVal& val, Type target);
+// The position in s[position], substr and their kind: an integer that can be negative.
+Expr BindStringPosition(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols, GroupEnv* group_env,
+                        std::vector<WindowBinding>* windows);
+// The functions of text_functions.cc, or nothing when `fn` is not one of them.
+std::optional<BoundVal> BindTextFunction(PlannerState& st, const std::string& fn, const ExprAst& ast,
+                                         const std::vector<ColumnRef>& cols, GroupEnv* group_env,
+                                         std::vector<WindowBinding>* windows);
 BoundVal DefaultUntypedNull(PlannerState& st, BoundVal val, Type fallback);
+// Retypes untyped-null result leaves inside compound conditionals while preserving
+// any conditions/operands (e.g. CASE WHEN 1 % 0 = 0 THEN NULL ELSE NULL END).
+Expr RewriteUntypedNullExpr(Expr expr, Type target);
 bool IsPureUntypedNullExpr(const Expr& expr);
 void AppendUniqueParam(std::vector<size_t>& out, size_t idx);
 void CollectUntypedParams(const BoundVal& val, std::vector<size_t>& out);
@@ -423,6 +445,13 @@ class CteScope {
 // ambiguous one is reported when it is bound there.
 bool ScopeHas(const std::vector<ColumnRef>& cols, const ExprAst& ast);
 
+// Settles the names in one condition of the ON of a join, before the tables after it are collected.
+// `starts` holds the first leaf of the join, and before it those of the joins around it that have it on
+// their right side. As in DuckDB, a name that no table of the join has belongs to the nearest table
+// before it, which a comma or parentheses separate from the join. A subquery gets its OnScope.
+void SettleOnNames(PlannerState& st, ExprAst& condition, const std::vector<Relation>& leaves,
+                   const std::vector<size_t>& starts);
+
 // Fails if a query around this one, and not `own`, has the column that `ast` names. It is out of reach.
 void RefuseOuterRead(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own);
 
@@ -436,7 +465,7 @@ class OuterScope {
   }
   // For a subquery, which could also name an alias of the SELECT around it, except in LATERAL.
   OuterScope(PlannerState& st, const std::vector<ColumnRef>& columns, const QueryAst& sub, bool lateral = false);
-  ~OuterScope() { st_.outer_scopes.pop_back(); }
+  ~OuterScope() { st_.outer_scopes.resize(st_.outer_scopes.size() - scopes_); }
   OuterScope(const OuterScope&) = delete;
   OuterScope& operator=(const OuterScope&) = delete;
   // Plans the common table expressions of a subquery, and the FROM of one that is a SELECT. Neither
@@ -446,6 +475,7 @@ class OuterScope {
 
  private:
   PlannerState& st_;
+  size_t scopes_ = 1;
   std::optional<PlannedSelect> select_;  // the subquery
 };
 

@@ -85,6 +85,16 @@ int64_t StringPool::Insert(std::string_view text, size_t hash, size_t slot) {
   return id;
 }
 
+size_t StringPool::GrowthBytes(size_t count) const {
+  // Pages and blocks never move, but the lists of them and the slots do. What
+  // doubles more than once ends beside the last one it replaced.
+  const auto pages = count / kPageSize + 2;
+  size_t bytes = pages * kPageSize * sizeof(Entry);
+  bytes += 3 * (pages_.size() + pages) * sizeof(pages_[0]) + 3 * (blocks_.size() + count) * sizeof(blocks_[0]);
+  if (indexed_ + count >= slots_.size() / 8 * 5) bytes += 6 * (indexed_ + count) * sizeof(slots_[0]);
+  return bytes;
+}
+
 void StringPool::Grow() {
   std::pmr::vector<uint32_t> slots(slots_.empty() ? 32 : CheckedSize(slots_.size(), 2), slots_.get_allocator());
   const auto mask = slots.size() - 1;

@@ -265,10 +265,12 @@ bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t
     page_ = {};
     plain_ = nullptr;
     borrowed_ = false;
-    if (!input.Prepare(skip_rows + prefix_)) return false;
+    if (!input.Prepare(skip_rows + prefix_, entries_rejected_)) return false;
     page_offset_ = input.page_offset();
     auto page = input.Take();
     skipped_page_ = page.skipped;
+    rejected_page_ = entries_rejected_ && page.skipped &&
+        (page.encoding == format::Encoding::RLE_DICTIONARY || page.encoding == format::Encoding::PLAIN_DICTIONARY);
     if (auto* op = ProfileScope::Current(); op && !prefix_ &&
         (page.skipped || page.type == format::PageType::DATA_PAGE || page.type == format::PageType::DATA_PAGE_V2)) {
       ProfileSlot::Add(op->op.pages_total, 1);
@@ -498,6 +500,9 @@ void ColumnReader::FinishPage(Page page) {
       }
     }
     seen_dictionary_ = true;
+    // Without an entry, or with more bytes than entries, the page is damaged or
+    // the chunk has no values. Let the data pages show which.
+    entries_rejected_ = skip_rejected_ && dictionary_size_ && dictionary_bytes == page_.size() && !MayPassDictionary();
     return;
   }
   seen_data_ = true;
@@ -937,7 +942,7 @@ void ColumnReader::SkipFilterRows(uint32_t count, std::pmr::vector<int16_t>& lev
 void ColumnReader::Skip(uint32_t count, std::pmr::vector<int16_t>& levels,
                         std::pmr::vector<uint32_t>& indices) {
   if (assembled_) { (void)Read(count, levels); return; }
-  if (skipped_page_ || (type_ != Type::Boolean && count == uint32_t(page_left_))) {
+  if (CanSkipUnread(count)) {
     rows_left_ -= count;
     page_left_ -= count;
     return;
@@ -1118,6 +1123,29 @@ Column ColumnReader::DecodeStringPage(std::span<const uint8_t> data, uint32_t ro
     return Column{std::move(values).Freeze(), {}, 0, 0, std::move(offsets).Freeze(), sizeof(Offset)};
   };
   return type_.offset_width() == 8 ? decode.template operator()<int64_t>() : decode.template operator()<int32_t>();
+}
+
+// False only if the filter is known to reject every entry of the dictionary.
+bool ColumnReader::MayPassDictionary() const {
+  // The entries of a big-endian decimal are not in the layout of a column.
+  if (std::endian::native != std::endian::little || physical_.big_endian || dictionary_size_ > max_entries_) return true;
+  constexpr uint32_t batch = 4096;
+  try {
+    Column entries{dictionary_};
+    if (type_.id() == TypeId::Decimal128) entries.value_width = narrow_dictionary_ ? 4 : physical_.bytes;
+    if (type_.integer_bits() && type_.integer_bits() < 32) entries = PackNarrow(std::move(entries), dictionary_size_);
+    BudgetResource resource(budget_);
+    KernelScratch scratch(&resource);
+    std::pmr::vector<uint32_t> selection(&resource);
+    for (uint32_t begin = 0; begin < dictionary_size_; begin += batch)
+      if (!SelectRows(scratch, *dictionary_test_, {&entries, 1}, begin, std::min(batch, dictionary_size_ - begin),
+                      selection, nullptr).empty()) return true;
+  } catch (const EngineError& error) {
+    // The entry that failed may belong to no selected row, so test the rows.
+    if (error.code() == ErrorCode::Cancelled) throw;
+    return true;
+  }
+  return false;
 }
 
 // Decode the next lengths of a delta-length page and return their sum. They are
@@ -1320,6 +1348,7 @@ void ColumnReader::FilterDictionary(std::span<const uint8_t> entries) {
   }
   if (!entries.empty()) Invalid("trailing PLAIN string data");
   dictionary_matches_ = std::move(bits).Freeze();
+  entries_rejected_ = skip_rejected_ && dictionary_size_ && std::all_of(set, set + words, [](auto word) { return !word; });
   dictionary_lengths_ = std::move(lengths).Freeze();
   if (ends) string_dictionary_ = CopyPlainStrings<int32_t>(
       budget_, input, std::move(offsets), dictionary_size_, bytes, false);

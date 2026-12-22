@@ -279,6 +279,18 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 ### Strings and patterns
 
 - `concat(...)` skips nulls; `a || b` returns null when either side is null.
+- `s[2]` is a character and `s[2:4]` a range of characters, both ends included.
+  Negative positions count from the end and either end can be left out: `s[-3:]`.
+  Lists and `BLOB` values cannot be sliced.
+- `substr(s, start, length)` counts from the end when `start` is negative, as in
+  DuckDB, MySQL and SQLite; PostgreSQL counts the positions before the first
+  character instead. A negative length returns the characters before `start`.
+- `trim(BOTH 'x' FROM s)`, `trim(s, 'xy')`, `ltrim` and `rtrim` remove any of the
+  given characters.
+- `hex(x)` and `to_hex(x)` accept a string, `BLOB` or integer and return
+  upper-case digits; a negative integer has the 16 digits of its 64-bit form.
+  PostgreSQL's `to_hex` returns lower-case digits, eight for an `INTEGER`.
+  `md5(x)` returns lower-case digits. `from_hex` requires a constant.
 - `reverse(s)` reverses Unicode code points as in PostgreSQL rather than
   grapheme clusters as in DuckDB.
 - `SIMILAR TO` and `~`, `!~`, `~*`, `!~*` follow DuckDB: `SIMILAR TO` runs a
@@ -427,6 +439,11 @@ is refused too.
   the two tables, a join tests every pair of rows, so its time grows with the
   product of their row counts. It keeps one of the tables in memory and does not
   spill. An outer join keeps the one it estimates to be smaller.
+- A name in `ON` belongs to the two sides of its join, and never to a table that is
+  joined later. Among inner joins it can also belong to a table before them, as in
+  `FROM t, a JOIN b ON a.k = t.k`. A subquery in `ON` cannot name such a table, as
+  in PostgreSQL. Move the condition to the `ON` of the join with that table, or to
+  `WHERE` if no outer join is around it.
 - `NATURAL JOIN` joins on every column name the two tables share. When they share
   none it is an error, as in DuckDB, where PostgreSQL returns every pair. `*` shows
   the shared columns first, as `USING` does and as PostgreSQL does. DuckDB leaves
