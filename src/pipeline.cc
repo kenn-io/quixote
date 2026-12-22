@@ -577,14 +577,6 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       distinct_plan_->input = std::move(plan);
     }
     for (std::size_t i = 0; i < contexts; ++i) locals_.emplace_back(resource_.get());
-    if (direct_unordered_ && !output_->needs_ordinals && !plan_->emit_row_position &&
-        (projection.filtering || !plan_->predicates.empty() || filters) &&
-        budget_->state()->limit / contexts >= (64u << 20) &&
-        std::ranges::none_of(plan_->schema.fields, [](const auto& field) { return field.type.is_nested(); })) {
-      gathered_ = std::make_unique<std::pmr::vector<Gathered>>(resource_.get());
-      gathered_->reserve(contexts);
-      for (std::size_t i = 0; i < contexts; ++i) gathered_->emplace_back(resource_.get());
-    }
     if ((!groups_.empty() || has_distinct_) && budget_->state()->ledger->spill) {
       spill_ = std::allocate_shared<GroupSpill>(ResourceAllocator<GroupSpill>(resource_), resource_.get(), contexts,
                                                 budget_->state()->limit, InputPlan(),
@@ -680,6 +672,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         runtime_filters_.push_back({size_t(pos - projection.filters.begin()), &filter});
         if (pos == projection.filters.end()) projection.filters.push_back(binding.source_column);
       }
+    }
+    if (direct_unordered_ && !output_->needs_ordinals &&
+        (projection.filtering || !plan_->predicates.empty() || !payload_filters_.empty()) &&
+        budget_->state()->limit / contexts >= (64u << 20) &&
+        std::ranges::none_of(plan_->schema.fields, [](const auto& field) { return field.type.is_nested(); })) {
+      gathered_ = std::make_unique<std::pmr::vector<Gathered>>(resource_.get());
+      gathered_->reserve(contexts);
+      for (std::size_t i = 0; i < contexts; ++i) gathered_->emplace_back(resource_.get());
     }
     // Too small a budget for the choice still has room to group and spill.
     const auto share = budget_->state()->limit / contexts;
@@ -1528,7 +1528,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
                           0, count, selection, output_->internal_sink, std::move(row_positions));
     if (gathered && result.num_rows() < Gathered::small_batch) {
       uint64_t bytes = 0;
-      for (const auto& c : Columns(result)) bytes += c.values.size() + c.offsets.size() + c.validity.size();
+      // A batch that lost no row to the filter can be a view of its page, and keeps all of it.
+      for (const auto& c : Columns(result)) bytes += c.values.capacity() + c.offsets.capacity() + c.validity.capacity();
       if (bytes < Gathered::max_bytes) {
         gathered->rows += result.num_rows();
         gathered->bytes += bytes;
@@ -1564,9 +1565,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 
   // A filter can leave a few rows of every page. Handed on as they are, each of
   // those batches takes the lock of every join and grouping after the scan. A
-  // context gathers them into one batch first. It hands its first one on at once
-  // and waits for twice as many each time, so a query that can stop early reads
-  // at most about twice what it needed.
+  // context gathers them and hands them on as one, once it has max_rows,
+  // max_bytes or the number of batches it waits for. That number is one at first
+  // and doubles each time, so a query that can stop early reads at most about
+  // twice what it needed.
   struct Gathered {
     static constexpr uint64_t small_batch = 2048, max_rows = 4096, max_bytes = 1 << 20;
     static constexpr size_t max_batches = 64;
@@ -1584,6 +1586,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   };
 
   InvokeResult PublishGathered(Gathered& gathered) {
+    ProfileScope publish(output_->op);
     if (!gathered.publishing) {
       gathered.publishing = true;
       if (gathered.batches.size() > 1) {
@@ -1604,7 +1607,6 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     {
       std::lock_guard output_lock(output_->mutex);
       if (!output_->failed) {
-        ProfileScope publish(output_->op);
         for (; gathered.published < gathered.batches.size(); ++gathered.published) {
           if (output_->Full()) return output_->BlockProducer();
           auto& batch = gathered.batches[gathered.published];

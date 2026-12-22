@@ -85,8 +85,9 @@ def test_every_kept_row_reaches_the_join_unchanged(session, path, rows):
 
 
 def test_large_batches_pass_between_gathered_ones(tmp_path):
-    # The groups with 2,100 rows are too large to gather. They may overtake the small ones.
-    sizes = [3, 2100, 1, 5, 2100, 2, 4] * 3
+    # The groups with 2,100 rows are too large to gather. They may overtake the small ones, and
+    # three groups with 1,900 rows fill a gathered batch.
+    sizes = [3, 2100, 1, 1900, 5, 2100, 1900, 2, 4] * 8
     groups, start = [], 0
     for size in sizes:
         groups.append(pa.table({"id": pa.array(range(start, start + size), pa.int64())}))
@@ -106,6 +107,33 @@ def test_a_sort_still_breaks_ties_in_file_order(session, path, rows):
     kept = [r for group in rows for r in group if r["kept"]]
     expected = [r["id"] for r in kept if not r["flag"]] + [r["id"] for r in kept if r["flag"]]
     assert pa.table(result)["id"].to_pylist() == expected
+
+
+@pytest.mark.parametrize("limit", [1, 7, 40])
+def test_the_first_rows_of_a_sort_keep_file_order_among_ties(session, path, rows, limit):
+    # Only the sort key is read first. The other columns are fetched for the rows that win.
+    result = session.scan_parquet(path).filter(qe.col("kept")).sort("flag").limit(limit).collect()
+    kept = [r for group in rows for r in group if r["kept"]]
+    expected = [r for r in kept if not r["flag"]] + [r for r in kept if r["flag"]]
+    assert pa.table(result).to_pylist() == expected[:limit]
+
+
+def test_a_small_batch_does_not_keep_a_large_page(tmp_path):
+    # Every page ends in 100 rows that all pass the filter. Such a batch is a view of its page, so
+    # gathering a few of them would keep more pages than the query's memory limit has room for.
+    pages, rows, columns = 40, 8 * 32768 + 100, 6
+    ones = pa.array([1] * rows, pa.int64())
+    schema = pa.schema([pa.field(f"c{i}", pa.int64(), nullable=False) for i in range(columns)])
+    first = pa.array([0] + [1] * (rows - 1), pa.int64())  # one row fails, so statistics cannot settle the filter
+    page = pa.table([first] + [ones] * (columns - 1), schema=schema)
+    path = tmp_path / "pages.parquet"
+    write(path, [page] * pages, use_dictionary=False, data_page_size=4 << 20, max_rows_per_page=rows)
+    with qe.Runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime, query_memory_limit="128 MiB") as s:
+        one = s.from_arrow(pa.table({"key": pa.array([1], pa.int64())}))
+        result = s.scan_parquet(path).filter(qe.col("c0") > 0).join(one, left_on="c1", right_on="key").select(
+            qe.count_rows().alias("n"), *[qe.col(f"c{i}").sum().alias(f"c{i}") for i in range(columns)]).collect()
+        kept = pages * (rows - 1)
+        assert pa.table(result).to_pylist() == [{"n": kept, **{f"c{i}": kept for i in range(columns)}}]
 
 
 def test_a_query_that_stops_early_leaves_nothing_behind(session, path):
