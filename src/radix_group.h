@@ -53,7 +53,10 @@ struct RadixGroupLayout {
   // The first text key can use two spare header bytes for its start
   // offset. Its StrRef then holds the already computed text hash.
   size_t hashed_text_key = SIZE_MAX;
-  bool hot_cache_eligible = false;
+  // Whether a staged row can stand for several input rows with its key: see
+  // RadixGroupState::ScatterBatch. `checked_sums`: a sum can overflow.
+  bool mergeable = false, has_sums = false, checked_sums = false;
+  size_t key_words = 0;
 
   static bool Supports(const BoundPlan& plan);
   static RadixGroupLayout Build(const BoundPlan& plan);
@@ -73,8 +76,8 @@ std::atomic<size_t>& PartitionedGroupingActivationGroups();
 // budgets) without hitting a dense/ordered fast path, Pipeline activates
 // RadixGroupState. Each context flushes its initial local groups once,
 // then scatters incoming rows into P hash-disjoint partitions using compact
-// fixed-stride staged chunks (and an adaptive 2,048-slot direct-mapped hot-key
-// cache). Partitions drain incrementally via non-blocking try_claim into
+// fixed-stride staged chunks. A row whose key is still in the context's chunks
+// joins the row that is there. Partitions drain incrementally via non-blocking try_claim into
 // per-partition GroupStates indexed by the string pool for a single text
 // key or by Acero's batched SwissTable for other keys, keeping
 // live memory O(distinct groups) with zero merge phase.
@@ -90,14 +93,15 @@ class RadixGroupState {
  public:
   static constexpr size_t kActivateGroups = 131072;
   static constexpr size_t kTightActivateGroups = 16384;
-  static constexpr size_t kHotCacheSlots = 2048;
+  // Where a context looks for the staged row of a key. They fill half of the
+  // first-level cache.
+  static constexpr size_t kRecentSlots = 4096;
   static constexpr size_t kDrainThresholdRows = 4096;
   static constexpr size_t kMaxQueuedRows = 65536;
   static constexpr size_t kFirstHandoverRows = 64;
   // Each worker keeps a chunk per partition. Oversized rows travel alone.
   static constexpr size_t kChunkTextBytes = 32 << 10;
   static constexpr size_t kMaxRecycledChunks = 32;
-  static constexpr size_t kMaxRecycledHotChunks = 8;
 
   struct StagedChunk {
     std::pmr::vector<std::byte> rows;
@@ -106,14 +110,6 @@ class RadixGroupState {
     size_t queued_bytes = 0;
 
     explicit StagedChunk(std::pmr::memory_resource* r) : rows(r), text(r) {}
-  };
-
-  struct HotEvictedRow {
-    uint32_t h32 = 0;
-    uint8_t key_valid = 0;
-    int64_t keys[2]{};
-    uint64_t counts[4]{};
-    Int128 sums[4]{};
   };
 
   // `targets_resource` allocates the vector that targets() returns, and only
@@ -160,6 +156,8 @@ class RadixGroupState {
   // Evaluates keys and aggregate inputs in L1-friendly 1,024-row tiles,
   // scatters rows into per-partition staged chunks, and triggers non-blocking
   // incremental partition drains when queued rows or bytes cross thresholds.
+  // Inputs often repeat the keys of nearby rows. Such a row is added to the
+  // staged row of its key and never leaves this context.
   // The call drains about `drain_rows` rows at most: it starts no pass once
   // it has drained that many, and a pass takes whole chunks up to what is
   // left. So one invocation stays near the size of its batch whatever the
@@ -173,8 +171,8 @@ class RadixGroupState {
       size_t worker, KernelScratch& scratch, std::span<const Column> input,
       uint64_t begin, uint64_t count, Selection selection, size_t drain_rows);
 
-  // Flushes a worker's hot cache and remaining <chunk_rows staging buffers at
-  // EOF or before a spill flush. Safe to call once per worker.
+  // Flushes a worker's remaining <chunk_rows staging buffers at EOF or before
+  // a spill flush. Safe to call once per worker.
   void FinishWorkerFlush(size_t worker);
 
   // Claims the next worker index [0, contexts) for EOF flush, or SIZE_MAX if none.
@@ -249,28 +247,12 @@ class RadixGroupState {
     }
   };
 
-  struct HotChunk {
-    std::pmr::vector<HotEvictedRow> rows;
-    size_t queued_bytes = 0;
-
-    explicit HotChunk(std::pmr::memory_resource* r) : rows(r) {}
-  };
-
-  struct HotSlot {
-    int64_t keys[2]{};
-    uint64_t counts[4]{};
-    Int128 sums[4]{};
-    uint32_t h32 = 0;
-    uint32_t last_miss = 0;
-    uint8_t key_valid = 0;
-    uint8_t part = 0;
-    uint8_t occupied = 0;
-  };
-
   struct alignas(64) WorkerState {
     std::pmr::vector<StagedChunk> staging;
-    std::pmr::vector<std::pmr::vector<HotEvictedRow>> hot_staging;
-    std::pmr::vector<HotSlot> hot;
+    // For some bits of a key's hash, 16 other bits of it and the place of its
+    // row in the partition's chunk, from one. The row itself decides whether
+    // the entry is still good.
+    std::pmr::vector<uint32_t> recent;
     std::pmr::vector<std::byte> tile_rows;
     std::pmr::vector<uint64_t> tile_h64;
     std::pmr::vector<uint8_t> tile_part;
@@ -281,7 +263,6 @@ class RadixGroupState {
     std::pmr::vector<uint8_t> own_part;
     std::pmr::vector<uint32_t> own_rows;
     size_t drain_rows = 0;
-    bool owns_parts = false;
     // Where FlushLocalGroupState goes on, and the groups of its current
     // range for each partition.
     GroupState::Buckets flush_buckets;
@@ -290,15 +271,11 @@ class RadixGroupState {
     size_t flush_group_bytes = 0;
     size_t final_claim = SIZE_MAX;
     SpillPosition spill_cursor;
-    size_t batches_seen = 0;
-    size_t next_hot_probe = 0;
-    size_t hot_probe_interval = 16;
-    bool hot_enabled = false;
     bool local_flushed = false;
     bool eof_flushed = false;
 
     explicit WorkerState(std::pmr::memory_resource* r)
-        : staging(r), hot_staging(r), hot(r), tile_rows(r), tile_h64(r),
+        : staging(r), recent(r), tile_rows(r), tile_h64(r),
           tile_part(r), tile_strs(r), tile_text_copy(r), own_part(r), own_rows(r),
           flush_buckets(r) {}
   };
@@ -307,9 +284,7 @@ class RadixGroupState {
     std::mutex mu;
     std::pmr::vector<StagedChunk> queue;
     std::pmr::vector<Batch> partial_batches;
-    std::pmr::vector<HotChunk> hot_queue;
     std::pmr::vector<StagedChunk> free_chunks;
-    std::pmr::vector<HotChunk> free_hot_chunks;
     std::atomic<size_t> queued_rows{0};
     std::atomic<bool> draining{false};
     uint32_t null_group = UINT32_MAX;
@@ -321,18 +296,25 @@ class RadixGroupState {
     std::pmr::vector<uint32_t> drain_hbuf;
     std::pmr::vector<uint32_t> drain_gids;
     std::pmr::vector<Batch> drain_partials;
-    std::pmr::vector<HotChunk> drain_hot;
     std::pmr::vector<StagedChunk> drain_chunks;
 
     explicit Partition(std::pmr::memory_resource* r)
-        : queue(r), partial_batches(r), hot_queue(r), free_chunks(r), free_hot_chunks(r),
+        : queue(r), partial_batches(r), free_chunks(r),
           drain_kbuf(r), drain_vbuf(r), drain_hbuf(r), drain_gids(r),
-          drain_partials(r), drain_hot(r), drain_chunks(r) {}
+          drain_partials(r), drain_chunks(r) {}
   };
 
   void FlushChunkToPartition(WorkerState& w, size_t p);
-  void FlushHotToPartition(WorkerState& w, size_t p, bool allow_drain = true);
-  void FlushAllHotCache(WorkerState& w, bool allow_drain = true);
+  // Adds the tile row `src` to row `place` of a chunk if that has the same key
+  // and the same columns are null.
+  bool MergeStagedRow(StagedChunk& chunk, size_t place, const std::byte* src, std::string_view tile_text,
+                      const TileStr* texts) const;
+  bool SameTextKey(const StagedChunk& chunk, size_t place, const std::byte* src, std::string_view tile_text,
+                   const TileStr* texts) const;
+  // Adds the row's sums, or returns false and changes none if one overflows.
+  bool AddStagedSums(std::byte* row, const std::byte* src) const;
+  // The bytes of the first text key of a staged row, as begin and end.
+  std::pair<size_t, size_t> HashedTextRange(const StagedChunk& chunk, size_t place) const;
   bool DrainPartitionTry(WorkerState& w, size_t p);
   size_t DrainPartitionPass(size_t p, size_t max_rows);
   void DrainOrTakeBack(WorkerState& w, size_t p, size_t p_rows, size_t total_q);
@@ -343,11 +325,6 @@ class RadixGroupState {
                          std::pmr::vector<uint8_t>& vbuf,
                          std::pmr::vector<uint32_t>& hbuf,
                          std::pmr::vector<uint32_t>& gids);
-  void IngestHotRows(size_t p, std::span<const HotEvictedRow> rows,
-                     std::pmr::vector<int64_t>& kbuf,
-                     std::pmr::vector<uint8_t>& vbuf,
-                     std::pmr::vector<uint32_t>& hbuf,
-                     std::pmr::vector<uint32_t>& gids);
 
   std::pmr::memory_resource* table_resource_;
   std::shared_ptr<QueryBudget> budget_;

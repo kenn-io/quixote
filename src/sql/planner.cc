@@ -430,6 +430,7 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
                                 : (!v.column_aliases.empty() ? &v.column_aliases : nullptr);
   std::vector<ColumnRef> cols;
   Query q = RenameToFresh(st, inner.query, std::move(qualifier), cols, eff_aliases);
+  for (size_t i = 0; i < cols.size() && i < inner.columns.size(); ++i) cols[i].untyped_null = inner.columns[i].untyped_null;
   return {std::move(q), std::move(cols)};
 }
 

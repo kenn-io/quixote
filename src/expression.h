@@ -115,6 +115,9 @@ enum class Op {
   FormatInteger,
   ParseTemporal,
   FormatTemporal,
+  ParseDecimal,
+  FormatDecimal,
+  ParseBoolean,
   CountDistinct,
   SumDistinct,
   AvgDistinct,
@@ -165,6 +168,7 @@ inline bool OwnsStringBytes(Op op) {
     case Op::FormatInteger:
     case Op::FormatFloat32:
     case Op::FormatTemporal:
+    case Op::FormatDecimal:
     case Op::Lower:
     case Op::Upper:
     case Op::LPad:
@@ -187,6 +191,8 @@ inline bool CanFailOnARow(Op op) {
     case Op::ParseInteger:
     case Op::ParseFloat32:
     case Op::ParseTemporal:
+    case Op::ParseDecimal:
+    case Op::ParseBoolean:
     case Op::DateAddDays:
     case Op::DateTrunc:
     case Op::DateAddInterval:
