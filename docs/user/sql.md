@@ -189,8 +189,9 @@ yet. An unsupported form raises `NotImplementedError` or `ValueError`.
 - `REPLACE` is an error when its name fits several columns, such as the `id` of two
   joined tables. DuckDB replaces the first and drops the others.
 
-Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE`, `COLUMNS(...)`, and a star
-in a correlated `IN`, `ANY`, `ALL` or scalar subquery.
+Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE`, `COLUMNS(...)`, a star in a
+correlated `IN`, `ANY`, `ALL` or scalar subquery, and `EXCLUDE` or `REPLACE` in a
+correlated `EXISTS`.
 
 ### Numbers and casts
 

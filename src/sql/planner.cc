@@ -3295,6 +3295,19 @@ ExprAst CastTo(ExprAst value, const Type& type, Position pos) {
   return cast;
 }
 
+// The SELECT item that gives output column `column` of `columns`, where its place is
+// certain. A star stands for any number of columns, and none if EXCLUDE removes them
+// all, so only items before the first star and after the last one have one.
+const ExprAst* ItemForColumn(const SelectAst& select, size_t column, size_t columns) {
+  const auto is_star = [](const SelectItemAst& it) { return it.expr.kind == ExprKind::Star; };
+  const auto& items = select.items;
+  const auto before = static_cast<size_t>(std::ranges::find_if(items, is_star) - items.begin());
+  if (column < before) return &items[column].expr;
+  const auto after = static_cast<size_t>(std::find_if(items.rbegin(), items.rend(), is_star) - items.rbegin());
+  const size_t from_end = columns - column;
+  return from_end <= after ? &items[items.size() - from_end].expr : nullptr;
+}
+
 // SELECT <each table column> FROM (source) AS src(c0, ..., cN): listed columns take their
 // source value cast to the column type (SQL CAST), others a typed NULL. The source is
 // copied, never modified, so a prepared statement can run again. Two cases convert
@@ -3309,10 +3322,11 @@ QueryAst InsertQuery(const QueryAst& source, const Schema& table, const std::vec
   auto inner = std::make_shared<QueryAst>(source);
   const auto* select = std::get_if<SelectAst>(&inner->body);
   const auto constant_item = [&](size_t j) -> const ExprAst* {
-    if (!select || !select->grouping_sets.empty() || select->items.size() != source_count) return nullptr;
-    const auto& expr = select->items[j].expr;
-    const bool constant = expr.kind == ExprKind::Null || expr.kind == ExprKind::String || expr.kind == ExprKind::Param;
-    return constant ? &expr : nullptr;
+    if (!select || !select->grouping_sets.empty()) return nullptr;
+    const ExprAst* expr = ItemForColumn(*select, j, source_count);
+    const bool constant = expr && (expr->kind == ExprKind::Null || expr->kind == ExprKind::String ||
+                                   expr->kind == ExprKind::Param);
+    return constant ? expr : nullptr;
   };
 
   auto from = std::make_shared<TableRefAst>();
@@ -3675,13 +3689,12 @@ PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st
   // A parameter selected directly takes its column's type unless a use elsewhere in
   // the source (a predicate, say) requires another.
   std::vector<std::pair<size_t, Type>> param_items;
-  if (const auto* select = std::get_if<SelectAst>(&copied.body); select && st.inferred_params &&
-      select->items.size() == source_count) {
+  if (const auto* select = std::get_if<SelectAst>(&copied.body); select && st.inferred_params) {
     for (size_t i = 0; i < source_of.size(); ++i) {
       if (!source_of[i]) continue;
-      const auto& expr = select->items[*source_of[i]].expr;
-      if (expr.kind != ExprKind::Param) continue;
-      const auto index = static_cast<size_t>(expr.param_index - 1);
+      const ExprAst* expr = ItemForColumn(*select, *source_of[i], source_count);
+      if (!expr || expr->kind != ExprKind::Param) continue;
+      const auto index = static_cast<size_t>(expr->param_index - 1);
       if (index >= st.inferred_params->size()) continue;
       param_items.emplace_back(index, schema.fields[i].type);
     }

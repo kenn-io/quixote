@@ -567,12 +567,16 @@ void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const Sel
   };
   std::unordered_set<std::string> aliases;
   bool star = false;
+  if (check_items) {
+    for (const auto& it : sel.items) {
+      if (!it.exclude.empty() || !it.replace.empty())
+        Fail(it.expr.pos, "* EXCLUDE and REPLACE are not supported in a correlated EXISTS", ErrorCode::NotImplemented);
+    }
+  }
   auto items = check_items ? ExpandSelectStars(sel.items, inner_cols) : sel.items;
-  if (items.empty()) Fail(sel.pos, "SELECT list cannot be empty");
   // ORDER BY may use the names the query gives, not those a star brings along.
   for (const auto& it : sel.items) {
     if (!it.alias.empty()) aliases.insert(detail::FoldAscii(it.alias));
-    for (const auto& name : it.replace) aliases.insert(detail::FoldAscii(name));
   }
   for (auto& it : items) {
     // A star names its columns physically, which binding takes as already checked for a group.

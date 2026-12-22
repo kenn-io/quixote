@@ -131,30 +131,24 @@ def test_sql_order_by_in_a_correlated_exists_is_checked(session, order):
         session.sql(f"SELECT k FROM t WHERE EXISTS (SELECT * FROM u WHERE u.k = t.k ORDER BY {order})")
 
 
-@pytest.mark.parametrize("star, message", [
-    ("* EXCLUDE (nope)", "'nope' in EXCLUDE"),
-    ("* REPLACE (1 AS nope)", "'nope' in REPLACE"),
-    ("* REPLACE (nope + 1 AS w)", "unknown column: nope"),
-    ("z.*", "unknown table qualifier"),
-    ("* EXCLUDE (k, w, n)", "SELECT list cannot be empty"),
+@pytest.mark.parametrize("star, error, message", [
+    ("z.*", ValueError, "unknown table qualifier"),
     # One group for each outer row makes EXISTS true for all of them, matched or not.
-    ("* REPLACE (sum(w) AS w)", "'u.k' must appear in the GROUP BY"),
-    ("*, count(*)", "'u.k' must appear in the GROUP BY"),
+    ("*, count(*)", ValueError, "'u.k' must appear in the GROUP BY"),
+    ("* EXCLUDE (n)", NotImplementedError, "EXCLUDE and REPLACE are not supported in a correlated EXISTS"),
+    ("u.* REPLACE (1 AS w)", NotImplementedError, "EXCLUDE and REPLACE are not supported in a correlated EXISTS"),
 ])
-def test_sql_star_in_a_correlated_exists_is_checked(session, star, message):
+def test_sql_star_in_a_correlated_exists_is_checked(session, star, error, message):
     # EXISTS never evaluates its SELECT list, but a mistake in it must not go unnoticed.
     subquery = f"EXISTS (SELECT {star} FROM u WHERE u.k = t.k)"
     for sql in (f"SELECT k FROM t WHERE {subquery}", f"SELECT k, {subquery} FROM t"):
-        with pytest.raises(ValueError, match=message):
+        with pytest.raises(error, match=message):
             session.sql(sql)
 
 
 @pytest.mark.parametrize("sql, names, want", [
-    ("SELECT k FROM t WHERE EXISTS (SELECT * EXCLUDE (n) REPLACE (w + t.v AS w) FROM u WHERE u.k = t.k) ORDER BY k",
-     ["k"], [(1,), (2,)]),
     ("SELECT k FROM t WHERE EXISTS (SELECT u.* FROM u WHERE u.k = t.k) ORDER BY k", ["k"], [(1,), (2,)]),
-    ("SELECT k FROM t WHERE EXISTS (SELECT * EXCLUDE (k, n) REPLACE (sum(w) AS w) FROM u WHERE u.k = t.k ORDER BY w) "
-     "ORDER BY k", ["k"], [(1,), (2,), (3,)]),
+    ("SELECT k FROM t WHERE EXISTS (SELECT * EXCLUDE (n) FROM u WHERE w > 200) ORDER BY k", ["k"], [(1,), (2,), (3,)]),
     ("FROM t ORDER BY k", ["k", "v"], [(1, 10), (2, 20), (3, None)]),
     ("FROM t WHERE k > 1 ORDER BY k DESC LIMIT 1", ["k", "v"], [(3, None)]),
     ("FROM t SELECT v WHERE k = 1", ["v"], [(10,)]),
@@ -192,6 +186,49 @@ def test_sql_from_first_in_other_statements(session):
     explained = [pa.table(session.sql(f"EXPLAIN {q}").collect()).to_pydict()
                  for q in ("FROM t WHERE k > 1", "SELECT * FROM t WHERE k > 1")]
     assert explained[0] == explained[1]
+
+
+@pytest.mark.parametrize("columns, query, want", [
+    # An empty star shifts what is written after it, so the third item is not the third column.
+    ("a BIGINT, b BIGINT, c VARCHAR", "SELECT t.*, 'x', t.* EXCLUDE (k, v) FROM t", [(1, 10, "x")]),
+    ("a VARCHAR, b BIGINT, c BIGINT", "SELECT t.* EXCLUDE (k, v), 'x', t.* FROM t", [("x", 1, 10)]),
+    ("a BIGINT, b BIGINT", "SELECT t.* EXCLUDE (k, v), k, NULL, t.* EXCLUDE (k, v) FROM t", [(1, None)]),
+    # A constant takes its column's type before the first star and after the last one.
+    ("a DATE, b BIGINT, c BIGINT", "SELECT NULL, t.* FROM t", [(None, 1, 10)]),
+    ("a BIGINT, b BIGINT, c DATE", "SELECT t.*, NULL FROM t", [(1, 10, None)]),
+    ("a DATE, b BIGINT, c BIGINT, d DATE", "SELECT '2024-01-02', t.*, '2024-01-03' FROM t",
+     [(datetime.date(2024, 1, 2), 1, 10, datetime.date(2024, 1, 3))]),
+    ("a DATE, b DATE", "SELECT NULL, t.* EXCLUDE (k, v), '2024-01-03' FROM t", [(None, datetime.date(2024, 1, 3))]),
+    ("a BIGINT, b DATE", "SELECT one.*, NULL FROM one", [(1, None)]),
+])
+def test_sql_insert_puts_a_constant_beside_a_star_in_its_column(session, duck, columns, query, want):
+    if "one" not in query:
+        query += " WHERE k = 1"
+    try:
+        for engine in (duck, session):
+            engine.execute(f"CREATE TABLE dst ({columns})")
+            engine.execute(f"INSERT INTO dst {query}")
+        assert duck.execute("SELECT * FROM dst").fetchall() == want
+        assert rows(pa.table(session.sql("SELECT * FROM dst").collect())) == want
+    finally:
+        duck.execute("DROP TABLE dst")
+
+
+def test_sql_insert_types_a_parameter_beside_a_star():
+    pytest.importorskip("adbc_driver_manager.dbapi")
+    import quixote.adbc
+
+    with quixote.adbc.connect() as conn, conn.cursor() as cur:
+        cur.adbc_ingest("t", T.slice(0, 1), mode="create")
+        cur.execute("CREATE TABLE dst (a BIGINT, b BIGINT, c DATE)")
+        day = datetime.date(2024, 1, 2)
+        after = "INSERT INTO dst SELECT t.*, ? FROM t"
+        assert cur.adbc_prepare(after).field(0).type == pa.date32()
+        cur.execute(after, (day,))
+        # Between two stars the place is not known, and an integer does not become a DATE.
+        cur.execute("INSERT INTO dst (a, c, b) SELECT t.* EXCLUDE (k, v), k, CAST(? AS DATE), t.* EXCLUDE (k) FROM t", (day,))
+        cur.execute("SELECT * FROM dst")
+        assert cur.fetchall() == [(1, 10, day), (1, 10, day)]
 
 
 @pytest.mark.parametrize("sql, message", [
@@ -306,7 +343,5 @@ def test_sql_star_modifier_takes_a_parameter():
         assert cur.fetchall() == [(2, 25)]
         cur.execute("FROM t SELECT k + ? AS n WHERE k = ?", (5, 2))
         assert cur.fetchall() == [(7,)]
-        exists = "SELECT k FROM t WHERE EXISTS (SELECT * REPLACE (? + 1 AS v) FROM t s WHERE s.k = t.k)"
-        assert cur.adbc_prepare(exists).field(0).type == pa.int64()
         cur.execute("SELECT 1 AS a UNION ALL BY NAME SELECT ? AS b ORDER BY a", (9,))
         assert cur.fetchall() == [(1, None), (None, 9)]

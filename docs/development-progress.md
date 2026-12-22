@@ -913,9 +913,11 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   `UNION [ALL] BY NAME` are supported in SQL. All are rewritten to forms the
   planner already had, so they add no operator. `exclude`, `replace`, `table`,
   `from`, `by` and `name` stay usable as unquoted column names. A correlated
-  `IN`, `ANY`, `ALL` or scalar subquery still cannot select a star, modified or
-  not. A correlated `EXISTS` now checks the columns of its star: `EXISTS (SELECT
-  *, count(*) ...)` was true for every outer row, where DuckDB refuses it.
+  `IN`, `ANY`, `ALL` or scalar subquery still cannot select a star, and a
+  correlated `EXISTS` cannot select a modified one. That form took several
+  rounds of fixes and nobody needs it, so it was dropped. A correlated `EXISTS`
+  now checks the columns of a plain star: `EXISTS (SELECT *, count(*) ...)` was
+  true for every outer row, where DuckDB refuses it.
 - **Recent planner and SQL improvements (`d4ea564`..`09f0c11`, #125, #127, #128, #112):**
   - Constant folding (`TryFoldConstant`) evaluates pure constant scalar
     expressions during binding while preserving deferred runtime errors, and
