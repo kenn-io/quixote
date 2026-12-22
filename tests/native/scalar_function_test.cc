@@ -160,6 +160,11 @@ const std::vector<Accepted> kAccepted{
     {"SELECT @(x) AS s, count(*) FROM t GROUP BY s HAVING s > 2", kEveryX},
     {"SELECT id, @(x) AS s FROM t ORDER BY s + id DESC, id", kEveryX, true},
     {"SELECT id, @(x) FROM t ORDER BY 2, id", kEveryX, true},
+    // GROUP BY and ORDER BY can also repeat the whole item.
+    {"SELECT @(x), count(*) FROM t GROUP BY @(x)", kEveryX},
+    {"SELECT @(x) + 1, count(*) FROM t GROUP BY @(t.x) + 1", kEveryX},
+    {"SELECT id, @(x) FROM t ORDER BY @(x), id", kEveryX, true},
+    {"SELECT @(x), count(*) FROM t GROUP BY @(x) ORDER BY @(x) DESC", kEveryX, true},
     {"SELECT DISTINCT @(x) FROM t", kEveryX},
     {"SELECT DISTINCT ON (s) @(x) AS s, id FROM t ORDER BY s, id", kEveryX, true},
     {"SELECT id, @(x) AS s FROM t QUALIFY s > 2 AND row_number() OVER (ORDER BY id) < 3", kEveryX},
@@ -271,15 +276,18 @@ struct Refused {
   const char* reason;  // A part of the message, beside the name of the function.
 };
 const std::vector<Refused> kRefused{
-    // Clauses other than the SELECT list, also when an alias stands for the call.
+    // Clauses other than the SELECT list, also when an alias stands for the call. GROUP BY
+    // and ORDER BY accept a whole item, but not a part of one or a call of their own.
     {"SELECT id FROM t WHERE @(x) > 2", "WHERE"},
     {"SELECT id, @(x) AS s FROM t WHERE s > 2", "WHERE"},
     {"SELECT a.id FROM t a JOIN t b ON @(a.x) = b.id", "ON"},
     {"SELECT a.id FROM t a LEFT JOIN t b ON a.id = b.id AND @(b.x) > 2", "ON"},
     {"SELECT count(*) FROM t GROUP BY @(x)", "GROUP BY"},
+    {"SELECT count(*), max(@(x)) FROM t GROUP BY @(x) + 1", "GROUP BY"},
     {"SELECT g FROM t GROUP BY g HAVING max(@(x)) > 3", "HAVING"},
     {"SELECT id FROM t QUALIFY row_number() OVER (ORDER BY id) = @(x)", "QUALIFY"},
     {"SELECT id FROM t ORDER BY @(x)", "ORDER BY"},
+    {"SELECT id, @(x) FROM t ORDER BY @(x) + id, id", "ORDER BY"},
     {"SELECT DISTINCT ON (@(x)) id FROM t", "DISTINCT ON"},
     {"SELECT row_number() OVER (PARTITION BY @(x) ORDER BY id) FROM t", "OVER"},
     {"SELECT row_number() OVER (ORDER BY @(x), id) FROM t", "OVER"},
