@@ -1855,9 +1855,48 @@ measured on Apple Silicon.
   fewer instructions. A row group sorted against the requested order costs up to
   2% more.
 
-  Limitations: string and floating-point keys publish no bound, so Q25 does not
-  gain. With 64 contexts the first 64 row groups start before a bound exists.
-  The Vortex scan does not use one. Apple Silicon is unmeasured.
+  Limitations: floating-point keys publish no bound, and text keys only one for
+  whole row groups (next entry). With 64 contexts the first 64 row groups start
+  before a bound exists. The Vortex scan does not use one. Apple Silicon is
+  unmeasured.
+- **A top-K over text skips row groups too.** `ORDER BY "URL" DESC LIMIT 10` read
+  every row group, although the statistics show that few can hold a winner. The
+  bound that number keys had now also exists for text and binary keys. It holds
+  the first 64 bytes of the worst string that is kept. The scan starts with the
+  row groups that can hold the best strings and skips those that cannot win. It
+  does not compare single strings.
+
+  Best runs in milliseconds, three alternating rounds against `8d82b4bf` on one
+  socket of a quiet dual 64-core EPYC 7763 host (`-O2`, ClickBench and TPC-H
+  SF 10):
+
+  | Query | Threads | Before | After |
+  | --- | ---: | ---: | ---: |
+  | `"URL"` by `"URL" DESC`, 10 rows | 1 | 6,715–6,751 | 132–144 |
+  | | 32 | 356–362 | 107–146 |
+  | `"SearchPhrase"` by itself `DESC`, 10 rows | 1 | 1,692–1,700 | 52–53 |
+  | | 32 | 89–90 | 31–33 |
+  | `"SearchPhrase", "UserID"` by `"SearchPhrase"`, 10 rows | 1 | 1,728–1,734 | 16 |
+  | | 32 | 87–89 | 19–22 |
+  | `"Title", "URL"` by `"Title" DESC, "URL"`, 10 rows | 32 | 580–604 | 140–147 |
+  | `l_comment` by itself, 10 rows | 1 | 2,741–2,756 | 37–42 |
+  | | 32 | 99–102 | 26–29 |
+  | `"URL"` where not empty by `"URL"`, 10 rows | 32 | 354–368 | 274–287 |
+  | ClickBench Q25 | 1 | 1,214–1,218 | 1,215–1,235 |
+  | | 32 | 71–74 | 72–74 |
+
+  All 43 ClickBench queries together take 10.32–10.37 s before and 10.18–10.28 s
+  after, the 22 TPC-H queries 1.74–1.78 s and 1.73–1.79 s, and all answers verify.
+
+  Limitations:
+    - Q25 orders the phrases that are not empty. Every row group also has an empty
+      one, so its minimum says nothing and no group can be skipped. Comparing the
+      strings inside the pages with the bound could save at most about 30% of
+      Q25, because the scan has to decompress every dictionary first.
+    - Strings that share their first 64 bytes cannot be told apart.
+    - A file needs `min_value` and `max_value` with a declared order. Bounds in the
+      deprecated fields may be in the order of signed bytes and are ignored.
+    - Page indexes are not used. Apple Silicon is unmeasured.
 - **Repeated and narrow dictionary values decode faster.** Most ClickBench
   columns are 16-bit integers with long repeated runs. Counting or summing one
   spent a quarter to a third of its time storing decoded values. GCC compiles
