@@ -2,7 +2,7 @@
 type: Explanation
 title: "Quixote: independent C++ query engine design"
 description: "Design an embeddable C++ query engine with Arrow interchange and interchangeable CPU executors."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:55:43Z" }
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T10:39:34Z" }
 ---
 
 # Quixote: independent C++ query engine design
@@ -65,9 +65,8 @@ them.
 Private C++ interfaces need not follow Arrow's conventions. Use mutable
 references, in-place operations, and concrete value types when they simplify
 access to owned state. Prefer contiguous layouts and direct calls where they
-reduce allocation, pointer chasing, or barriers to inlining. Immutability
-applies to published or shared batch storage, while exclusively owned working
-state may be mutated. References do not themselves eliminate indirection or
+reduce allocation, pointer chasing, or barriers to inlining. Immutability applies to published or shared batch storage. Exclusively owned
+working state may be mutated. References do not themselves eliminate indirection or
 establish non-aliasing, so choose hot interfaces using generated code and
 measurements rather than a blanket pointer or reference rule. Keep ownership,
 synchronization, and exported lifetimes explicit.
@@ -189,9 +188,8 @@ diagnostic. Use these mappings at the Python and C Stream boundaries:
 
 C Stream maps `std::bad_alloc` to `ENOMEM`. Python preserves it as plain
 `MemoryError`, distinct from the budget-specific `ResourceLimitError` subclass.
-Unknown native failures map to Internal. Register one nanobind translator for
-the engine codes, and preserve Python-origin exceptions, including
-`KeyboardInterrupt`, through their GIL-aware adapter. Error reporting must have
+Unknown native failures map to Internal. Register one nanobind translator for the engine codes. Preserve Python-origin
+exceptions, including `KeyboardInterrupt`, through their GIL-aware adapter. Error reporting must have
 a nonallocating fallback if owned message construction fails.
 [Nanobind supports custom exception translation](https://nanobind.readthedocs.io/en/latest/exceptions.html).
 
@@ -224,8 +222,8 @@ hidden-visibility builds of the Python extension and shared-library consumers of
 the static archives. Keep its virtual methods inline so separate static copies
 loaded into one process remain catch-compatible. Apple ARM64 emits non-unique
 RTTI for this keyless class and compares type names, so exporting strong RTTI
-from each copy is insufficient. Any future exception subclasses need the same
-treatment, while private utility symbols remain hidden. Qualify typed catches across both linked and dynamically loaded
+from each copy is insufficient. Any future exception subclasses need the same treatment. Private utility
+symbols remain hidden. Qualify typed catches across both linked and dynamically loaded
 module boundaries on Linux and macOS rather than infer them from flags.
 [GCC documents this requirement for exceptions crossing DSOs](https://gcc.gnu.org/onlinedocs/gcc/Code-Gen-Options.html).
 [LLVM describes the Apple ARM64 non-unique RTTI ABI](https://reviews.llvm.org/D47092).
@@ -249,9 +247,8 @@ them eligible to resume exactly once unless they are failed or cancelled.
 
 A pipeline with shared lazy initialization may start only context zero. Its
 peers begin waiting until the initializer publishes shared state and wakes them
-through the normal scheduler. They hold no CPU slots while waiting. The finite
-in-memory filtered collector uses this policy, and initialization failure
-follows the ordinary cancellation and drain path.
+through the normal scheduler. They hold no CPU slots while waiting. The finite in-memory filtered collector uses this policy. Initialization
+failure follows the ordinary cancellation and drain path.
 
 ### Ordered stage composition
 
@@ -352,15 +349,14 @@ output mutex, because foreign array release callbacks and exported-buffer
 accounting can re-enter cancellation synchronously. Publication rechecks failure
 after cleanup, and the EOF wake also runs unlocked. Sort comparisons check
 cancellation every 4096 comparisons, and each invocation checks cancellation
-before doing more work. Parallel and external sorting require separate workload
-evidence, and no sort performance target is claimed here.
+before doing more work. Parallel and external sorting require separate workload evidence. No sort
+performance target is claimed here.
 
 An explicit `Runtime` owns CPU and I/O capacity, memory admission, and query
 rotation. Sessions share a caller-supplied runtime. Creating a session does not
 create a pool or arena. Closing a session cancels and drains its queries without
-closing other sessions. Closing the runtime drains all of them. Separate
-explicitly created runtimes have independent limits and no cross-runtime
-fairness guarantee, and their configured capacities can add. The C++ core has no hidden process-wide
+closing other sessions. Closing the runtime drains all of them. Separate explicitly created runtimes have independent limits and no
+cross-runtime fairness guarantee. Their configured capacities can add. The C++ core has no hidden process-wide
 singleton and keeps explicit `RuntimeOptions{}` defaults (`1` CPU thread, `1`
 I/O thread, `512 MiB` memory), with `RuntimeOptions::HostDefaults()`,
 `DefaultIoThreads()` and `DefaultQueryMemoryLimit()` available as opt-in
@@ -377,9 +373,8 @@ without running or accepted and settled exactly once. Cancellation cannot drop
 an accepted task without settling its completion. Tasks do not wait for
 children. The engine owns futures, readiness, cancellation, fairness, and byte
 admission. Keep this contract free of TBB types and worker indices. Implement a
-plain fixed thread pool and a TBB backend as measured alternatives. The plain
-pool is the initial default, and TBB selection stays explicit until it earns a
-default change.
+plain fixed thread pool and a TBB backend as measured alternatives. The plain pool is the initial default. TBB selection stays explicit until it
+earns a default change.
 
 Blocking collection requires a caller outside that runtime's workers. Reject
 `Collect()` from an imported producer before submitting or consuming its child
@@ -462,8 +457,8 @@ does not change Q, permit waiting allocations or establish a peak-memory saving.
 An allocation exceeding a prepared bound while fitting Q is an Internal engine
 error. Exceeding Q remains ResourceLimit. The allocator enforces both limits.
 Include capacity growth, overlapping input leases, scratch, retained output, and
-finalization in the bound. Uncompressed Parquet column ranges may certify scalar
-reductions, while compressed length alone cannot certify decoded pages. Grouping
+finalization in the bound. Uncompressed Parquet column ranges may certify scalar reductions. Compressed
+length alone cannot certify decoded pages. Grouping
 and escaping projection output need their own complete bounds.
 
 On a successful stream pull, atomically transfer the delivered allocation's
@@ -514,9 +509,8 @@ arrays pointing into a freed arena. Budgeted engine bytes do not imply a bound
 on allocator retention, external producers or total RSS. `collect()` materializes within Q and transfers its output to H when returning,
 releasing its reservation in the same update. It must not evade Q by internally
 exporting batches early. Streaming bounds working memory while transferring
-delivered output to H. At EOF, failure, or close, drain and release the stream's
-reservation and undelivered buffers, while previously delivered batches remain
-valid. Report imported bytes and third-party metadata allocations separately.
+delivered output to H. At EOF, failure, or close, drain and release the stream's reservation and
+undelivered buffers. Previously delivered batches remain valid. Report imported bytes and third-party metadata allocations separately.
 The initial Thrift parser's ordinary allocations sit outside the aligned-buffer
 budget and retain explicit parsing size limits.
 
@@ -594,8 +588,8 @@ backend and a development package locating an external shared runtime. Bundling
 is later distribution work. Check the supported runtime and interface version
 range using `TBB_runtime_version()` and `TBB_runtime_interface_version()`, which
 report the loaded runtime (`oneTBB/include/oneapi/tbb/version.h:102–117`).
-Accept compatible builds regardless of binary hash, and reject unsupported
-versions with a diagnostic.
+Accept compatible builds regardless of binary hash. Reject unsupported versions
+with a diagnostic.
 Record hashes for benchmark reproducibility only. In slice 2, test installed
 execution, teardown and coexistence with a host's compatible TBB runtime. Preview
 fast-leave experiments remain tied to their documented version requirements.
@@ -629,7 +623,7 @@ For metadata, **vendor the pin's generated `parquet_types.h/.cpp/.tcc` and the
 minimal Thrift C++ compact-protocol/memory-transport sources**. The three generated files total 15,523 source
 lines. Retain their generated provenance, move private symbols into the engine's
 namespace and replace the small platform header dependency. The generated files
-name compiler 0.23.0, while Arrow's dependency recipe pins runtime 0.24.0. Pin
+name compiler 0.23.0. Arrow's dependency recipe pins runtime 0.24.0. Pin
 both inputs explicitly and test that combination. Do not regenerate
 opportunistically.
 Compile the required runtime sources into the private Parquet archive under a
@@ -720,11 +714,10 @@ default runtime when omitted. When `query_memory_limit` is omitted, it defaults
 to `runtime.memory_limit // 4`, matching the 4:1 ratio that keeps a nested
 `collect()` admissible alongside an open `stream()`.
 `collect(memory_limit=...)` and `stream(memory_limit=...)` override it per
-execution. Multiple sessions can share one runtime. For streams, these limits
-bound working capacity and admission, while caller-retained batches may exceed
-them. `collect()` must fit its whole output within its budget. Expressions build
-a logical plan, and the native binder checks types and produces the executable
-plan once. Python does not drive each morsel. Release the GIL during native
+execution. Multiple sessions can share one runtime. For streams, these limits bound working capacity and admission. Caller-retained
+batches may exceed them. `collect()` must fit its whole output within its
+budget. Expressions build a logical plan. The native binder checks types and
+produces the executable plan once. Python does not drive each morsel. Release the GIL during native
 execution. Initially support explicit columns, literals, comparison, arithmetic,
 filtering, projection, sum and count, and `explain()`. `explain()` reports the
 bound plan, selected columns, and physical pipeline without executing data work.
@@ -733,11 +726,10 @@ Grouped aggregation and Parquet output follow as separate complete query paths.
 Provide `session.from_arrow(obj)`, `query.stream()`, `query.collect()`, and
 top-level convenience functions (`qe.sql`, `qe.execute`, `qe.register`,
 `qe.unregister`, `qe.tables`, `qe.from_arrow`, `qe.scan_parquet`,
-`qe.scan_vortex`) backed by the lazy default session. An imported stream is
-consumed once, while reusable in-memory inputs retain their owners. Streaming
-output is iterable and supports explicit close and context management, with one
-consuming cursor. Streams and collected results expose `__arrow_c_stream__`, and
-individual batches can expose `__arrow_c_array__`. Collected results own their
+`qe.scan_vortex`) backed by the lazy default session. An imported stream is consumed once. Reusable in-memory inputs retain their
+owners. Streaming output is iterable and supports explicit close and context
+management, with one consuming cursor. Streams and collected results expose
+`__arrow_c_stream__`. Individual batches can expose `__arrow_c_array__`. Collected results own their
 buffers. This uses the documented
 [Arrow PyCapsule protocol](https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html),
 so PyArrow and Polars need not be core runtime dependencies. `Result.to_arrow()`,
