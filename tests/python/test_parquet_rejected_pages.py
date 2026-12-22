@@ -147,6 +147,30 @@ def test_a_large_page_is_skipped_in_batches(tmp_path):
             assert pa.table(result)[0][0].as_py() == count, where
 
 
+@pytest.mark.parametrize("values", [[3, 5, 8] * 4, ["s3", "s5", "s8"] * 4, [3.5, 5.5, 8.5] * 4])
+def test_a_damaged_dictionary_cannot_hide_a_row(tmp_path, values):
+    # The last entry is the one that matches. Each damage loses it, so the scan
+    # must report the file and not find that no entry matches.
+    path = tmp_path / "t.parquet"
+    pq.write_table(pa.table({"v": values}), path, compression="NONE", write_statistics=False)
+    chunk = pq.read_metadata(path).row_group(0).column(0)
+    good = path.read_bytes()
+    header = chunk.dictionary_page_offset
+    # The Thrift header holds the page type, two sizes and then the entry count.
+    count = good.index(b"\x4c\x15\x06", header) + 2
+    assert good[header:header + 2] == b"\x15\x04"
+    literal = f"'{values[2]}'" if isinstance(values[2], str) else values[2]
+    with make_runtime() as rt, qe.Session(rt) as session:
+        def rows(at, byte):
+            path.write_bytes(good[:at] + bytes([byte]) + good[at + 1:])
+            session.register("t", str(path))
+            return pa.table(session.sql(f"SELECT count(*) FROM t WHERE v = {literal}").collect())[0][0].as_py()
+        assert rows(0, good[0]) == 4
+        for at, byte in ((count, 4), (count, 0), (header + 1, 2)):  # Two entries, none, and no dictionary page.
+            with pytest.raises(ValueError):
+                rows(at, byte)
+
+
 @pytest.mark.parametrize("workers", [1, 3])
 def test_unusual_dictionaries(tmp_path, workers):
     nan = float("nan")

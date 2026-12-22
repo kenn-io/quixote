@@ -477,7 +477,9 @@ void ColumnReader::FinishPage(Page page) {
       }
     }
     seen_dictionary_ = true;
-    entries_rejected_ = skip_rejected_ && !MayPassEntryFilter();
+    // Without an entry, or with more bytes than entries, the page is damaged or
+    // the chunk has no values. Let the data pages show which.
+    entries_rejected_ = skip_rejected_ && dictionary_size_ && dictionary_bytes == page_.size() && !MayPassEntryFilter();
     return;
   }
   seen_data_ = true;
@@ -1257,7 +1259,7 @@ void ColumnReader::FilterDictionary(std::span<const uint8_t> entries) {
   }
   if (!entries.empty()) Invalid("trailing PLAIN string data");
   dictionary_matches_ = std::move(bits).Freeze();
-  entries_rejected_ = skip_rejected_ && std::all_of(set, set + words, [](auto word) { return !word; });
+  entries_rejected_ = skip_rejected_ && dictionary_size_ && std::all_of(set, set + words, [](auto word) { return !word; });
   if (ends) string_dictionary_ = CopyPlainStrings<int32_t>(
       budget_, input, std::move(offsets), dictionary_size_, bytes, false);
 }
