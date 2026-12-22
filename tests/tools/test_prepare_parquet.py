@@ -126,6 +126,17 @@ def test_refuses_existing_output_and_unlisted_or_changed_inputs(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["source", "taken"]
 
 
+def test_row_group_size_cannot_carry_sql(tmp_path):
+    _dataset(tmp_path / "source")
+    manifest = tmp_path / "source/manifest.json"
+    content = json.loads(manifest.read_text())
+    content["row_group_size"] = f"2048); COPY (SELECT 1) TO '{tmp_path}/injected.parquet' (FORMAT PARQUET"
+    manifest.write_text(json.dumps(content))
+    with pytest.raises(ValueError, match="row_group_size must be a positive integer"):
+        prepare_parquet.rewrite(tmp_path / "source", tmp_path / "v2", threads=1)
+    assert [p.name for p in tmp_path.iterdir()] == ["source"]
+
+
 @pytest.mark.parametrize("swapped,group_size,message", [
     (3000, 2090, "values changed rewriting rows 2090-4180"),
     (None, 2000, "unexpected row groups"),

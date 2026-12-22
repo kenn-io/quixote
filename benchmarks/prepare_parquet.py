@@ -107,6 +107,8 @@ def rewrite(data_dir: Path, out_dir: Path, *, version: str = "V2", threads: int 
     raw = (data_dir / "manifest.json").read_bytes()
     manifest = json.loads(raw)
     size = manifest["row_group_size"]
+    if type(size) is not int or size < 1:
+        raise ValueError("row_group_size must be a positive integer")
     sources = _check_parquet(data_dir, _inputs(data_dir))
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".prepare-parquet-", dir=out_dir.parent) as scratch:
