@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 """Behavioral tests for regex anchored, ASCII self-loop, and zero-copy replace paths."""
 
+import random
+
 import duckdb
 import pyarrow as pa
 import pytest
@@ -52,6 +54,20 @@ def test_url_host_extraction_matches_duckdb_including_utf8_and_newlines():
     ]
     _check_against_duckdb(values, pattern, r"\1")
     _check_against_duckdb(values, pattern, r"[\1]")
+
+
+# Each pattern can only begin with some characters, or, last in the list, with any or none.
+@pytest.mark.parametrize("pattern", [
+    "([aeiou]+)", r"(\s+)", r"([a-c]|\d)x?", "(é|[xy])+", "([^a-z]+)", "([😀-😂]|b)a*", "(?i)([k-m])", "(?m)^([ab])", "(?m)([ab])$",
+    "(ab|[cd]e)+", r"(\w)(\w)", "(a+?)b", "([^é]b)", "(x*)", "(b|)", r"(?s)(.)\n", "($)", "(?m)(^)",
+])
+@pytest.mark.parametrize("rewrite", ["-", "", r"<\1\1>"])
+def test_skipping_to_the_first_character(pattern, rewrite):
+    alphabet = ["a", "b", "c", "e", "x", "k", "K", " ", "7", "\n", "é", "и", "😀", "z"]
+    state = random.Random(7)
+    # Lengths rise and fall, so results do and do not fit the storage of earlier ones.
+    values = ["".join(state.choices(alphabet, k=n)) for n in [0, 1, 2, 3, 5, 9, 40, 4, 200, 0, 17, 300, 6] * 12]
+    _check_against_duckdb([None, *values, "zzzz", "\n\n", "éa", "aé"], pattern, rewrite)
 
 
 @pytest.mark.parametrize("flags", ["", "(?s)", "(?i)", "(?m)"])

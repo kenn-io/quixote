@@ -204,6 +204,8 @@ struct RegexProgram {
   bool anchored_begin = false;
   std::string anchored_prefix;
   std::optional<unsigned char> first_byte;
+  // The bytes that can begin a match. Unset if a match can be empty.
+  std::optional<std::array<bool, 256>> first_bytes;
   std::optional<DelimitedCapture> delimited;
   std::vector<Inst> code;
   std::vector<SymbolSet> symbols;
@@ -244,6 +246,7 @@ class Compiler {
                               c < 0x10000 ? 0xe0 | (c >> 12) : 0xf0 | (c >> 18);
       }
     }
+    if (!program_.first_byte) program_.first_bytes = FirstBytes();
     // A preferred branch can commit when the alternative cannot consume
     // the same character. The ordered matcher can also skip ASCII-only
     // runs when the alternatives overlap outside ASCII.
@@ -283,6 +286,30 @@ class Compiler {
     }
   }
  private:
+  std::optional<std::array<bool, 256>> FirstBytes() const {
+    std::array<bool, 256> bytes{};
+    std::vector<bool> seen(program_.code.size());
+    std::vector<int> stack{program_.start};
+    while (!stack.empty()) {
+      const int pc = stack.back();
+      stack.pop_back();
+      if (seen[pc]) continue;
+      seen[pc] = true;
+      const auto& inst = program_.code[pc];
+      if (inst.code == Code::Accept) return {};
+      if (inst.code == Code::Consume) {
+        const auto& symbol = program_.symbols[inst.arg];
+        for (int c = 0; c < 128; ++c) bytes[c] |= symbol.matches_ascii(static_cast<unsigned char>(c));
+        // Any other character starts with a byte that is not ASCII.
+        if (!symbol.ranges.empty() && symbol.ranges.back().hi >= 128) std::fill(bytes.begin() + 128, bytes.end(), true);
+        continue;
+      }
+      stack.push_back(inst.out);
+      if (inst.code == Code::Split) stack.push_back(inst.arg);
+    }
+    return bytes;
+  }
+
   std::string LiteralRun(int& pc, int stop = -1) const {
     std::string text;
     while (pc != stop && program_.code[pc].code == Code::Consume) {
@@ -795,12 +822,16 @@ bool RegexMatcher::Find(std::string_view text, size_t pos, bool existence_only) 
   }
   for (;;) {
     if (!found && (!program_.anchored_begin || !seeded)) {
-      if (current_.empty() && program_.first_byte && !program_.anchored_begin) {
+      if (current_.empty() && (program_.first_byte || program_.first_bytes) && !program_.anchored_begin) {
         // A failed anchor may have visited instructions at the old position.
-        // The literal scan can jump to a different line where that anchor holds.
+        // The scan can jump to a different line where that anchor holds.
         ++generation_;
-        pos = text.find(static_cast<char>(*program_.first_byte), pos);
-        if (pos == missing) { scanned_ = text.size(); return false; }
+        if (program_.first_byte) {
+          pos = std::min(text.find(static_cast<char>(*program_.first_byte), pos), text.size());
+        } else {
+          while (pos < text.size() && !(*program_.first_bytes)[static_cast<unsigned char>(text[pos])]) ++pos;
+        }
+        if (pos == text.size()) { scanned_ = pos; return false; }
       }
       if (nslots) initial_slots[0] = pos;
       Add(current_, program_.start, initial_slots, text, pos, nslots);
@@ -965,13 +996,18 @@ bool RegexMatcher::ReplaceView(std::string_view text, bool all, size_t limit,
 
 bool RegexMatcher::Replace(std::string_view text, bool all, size_t limit, std::pmr::string& output) {
   checkpoints_.clear();
-  // Size the complete row before allocating. An enclosing conditional can
-  // discard an overflowing lane even when the query has a small memory budget.
-  for (bool write : {false, true}) {
+  // Write into the storage that earlier rows left. If it is too small, only
+  // size the row and match it again. Never allocate before the size is known: an
+  // enclosing conditional can discard an overflowing lane even when the query
+  // has a small memory budget.
+  for (;;) {
+    output.clear();
+    bool write = true;
     size_t bytes = 0, copied = 0, previous_end = missing, start = 0;
     auto append = [&](std::string_view part) {
       if (part.size() > limit-bytes) return false;
       bytes += part.size();
+      write &= bytes <= output.capacity();
       if (write) output.append(part);
       return true;
     };
@@ -992,8 +1028,8 @@ bool RegexMatcher::Replace(std::string_view text, bool all, size_t limit, std::p
       if (checkpoints_.empty() && scanned_-hi > stride) IndexSuffixes(text);
     }
     if (!append(text.substr(copied))) return false;
-    if (!write) { output.clear(); output.reserve(bytes); }
+    if (write) return true;
+    output.reserve(bytes);
   }
-  return true;
 }
 }  // namespace quixote::detail

@@ -28,7 +28,9 @@ class RegexMatcher {
                    std::pmr::string& scratch, std::string_view& result);
 
  private:
+  // Only the program's own slots are set, so do not clear all of them.
   struct Thread {
+    Thread() noexcept {}
     int pc;
     std::array<size_t, 20> slots;
   };
