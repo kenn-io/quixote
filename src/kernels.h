@@ -82,6 +82,8 @@ class StringPool {
   std::string_view Get(size_t id) const { return View(At(id)); }
   size_t size() const { return size_; }
   size_t HashOf(size_t id) const { return At(id).hash; }
+  // The most that adding `count` strings can allocate at once beside their text.
+  size_t GrowthBytes(size_t count) const;
  private:
   struct Entry {
     size_t hash;

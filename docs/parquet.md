@@ -2,7 +2,7 @@
 type: Reference
 title: "Parquet reads and writes"
 description: "Describe the optional Parquet reader and writer and their query interfaces."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T15:04:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T18:10:00Z" }
 ---
 
 # Parquet reads and writes
@@ -144,7 +144,15 @@ PLAIN payload values use direct addressing; optional fields decode definition
 levels to map logical rows to packed values. Dictionary fields decode and validate
 indices, fetching dictionary values only for survivors. Empty selections advance
 all cursors and validate consumed bytes/indices without copying payload values.
-Page decompression still occurs even if no row survives.
+Page decompression still occurs even if no row survives, except in one case. When
+a dictionary is loaded, the filters on its column alone are tested on the entries
+until one passes. If none does, the data pages that use the dictionary are skipped
+after their headers, and the other filter columns skip the same rows. PLAIN and
+delta pages of the chunk are still filtered by row. A filter that accepts null or
+fails for an entry skips nothing, nor does one that follows a filter that can fail.
+Comparisons with literals are always tested. Other expressions and IN lists with
+more than eight values are tested only if there is at most one entry for 16 rows.
+Damage inside a skipped page is not reported.
 
 If a query reads a string column only for its byte length, the scan returns the
 lengths as Int64 values and copies no text. PLAIN pages store each length before

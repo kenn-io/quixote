@@ -16,6 +16,7 @@
 #include <numbers>
 #include <ranges>
 #include <sstream>
+#include <tuple>
 #include <unordered_set>
 
 namespace quixote::sql {
@@ -79,7 +80,8 @@ void RecordParamIndex(PlannerState& st, size_t idx, Type target, bool is_default
     if (st.inferred_param_defaults.size() < st.inferred_params->size())
       st.inferred_param_defaults.resize(st.inferred_params->size());
     auto& slot = st.inferred_param_defaults[idx];
-    if (!slot) slot = target;
+    // Int32 stands for knowing nothing, as in CASE or coalesce, so any other default says more.
+    if (!slot || *slot == Type::Int32) slot = target;
   } else {
     auto& cands = (*st.inferred_params)[idx];
     if (std::find(cands.begin(), cands.end(), target) == cands.end()) {
@@ -102,11 +104,16 @@ void RecordParamType(PlannerState& st, const BoundVal& val, Type target) {
   for (size_t idx : val.untyped_params) RecordParamIndex(st, idx, target, false);
 }
 
+}  // namespace
+
 void RecordParamDefault(PlannerState& st, const BoundVal& val, Type target) {
   if (val.literal_ast && val.literal_ast->kind == ExprKind::Param)
     RecordParamIndex(st, static_cast<size_t>(val.literal_ast->param_index - 1), target, true);
   for (size_t idx : val.untyped_params) RecordParamIndex(st, idx, target, true);
 }
+
+namespace {
+
 
 std::string AstSignature(const ExprAst& a) {
   std::ostringstream out;
@@ -138,7 +145,7 @@ std::string AstSignature(const ExprAst& a) {
   return out.str();
 }
 
-// Evaluate constant integer argument (e.g. SUBSTR start/len, ROUND digits, SPLIT_PART index).
+// Evaluate constant integer argument (e.g. ROUND digits, SPLIT_PART index).
 int64_t RequireConstInt(const ExprAst& ast, std::string_view what) {
   if (ast.kind == ExprKind::Number && !ast.flag) return ParseSqlInt64(ast.text, ast.pos);
   if (ast.kind == ExprKind::Unary && ast.text == "-" && ast.args.size() == 1 &&
@@ -736,6 +743,56 @@ bool ReferencesAny(const ExprAst& ast, const std::vector<ColumnRef>& target_cols
 
 }  // namespace
 
+void SettleOnNames(PlannerState& st, ExprAst& condition, const std::vector<Relation>& leaves,
+                   const std::vector<size_t>& starts) {
+  // The columns that `name` could mean in the scope at `level` of `starts`, or none if it means nothing
+  // there.
+  const auto named = [&](const ExprAst& name, size_t level) {
+    const auto fq = detail::FoldAscii(name.qualifier), fn = detail::FoldAscii(name.text);
+    const size_t end = level + 1 < starts.size() ? starts[level + 1] : leaves.size();
+    std::vector<ColumnRef> columns, parents;  // for s.f: f of the table s, or else each column s
+    for (size_t i = starts[level]; i < end; ++i) {
+      for (const auto& c : leaves[i].columns) {
+        if (c.folded_name == fn && (fq.empty() || c.folded_qualifier == fq)) columns.push_back(c);
+        else if (!fq.empty() && c.folded_name == fq) parents.push_back(c);
+      }
+    }
+    if (!columns.empty() || parents.empty()) return columns;
+    (void)ResolveColumn(parents, "", name.qualifier, name.pos);  // fails for two, even if only one has fields
+    if (!ScopeHas(parents, name)) parents.clear();
+    return parents;
+  };
+  const auto settle_name = [&](ExprAst& e) {
+    for (size_t level = starts.size(); level-- > 0;) {
+      const auto columns = named(e, level);
+      if (!columns.empty()) return BindOuterRefsToPhysical(e, {}, columns);
+      // Without parentheses these look like a column, and a later step could take them for one.
+      if (IsNiladicCurrentDate(e) || IsNiladicCurrentTimestamp(e)) {
+        e.text = IsNiladicCurrentDate(e) ? "current_date" : "now";
+        e.kind = ExprKind::Call;
+        return;
+      }
+    }
+    RefuseOuterRead(st, e, {});
+    (void)ResolveColumn({}, e.qualifier, e.text, e.pos);  // fails
+  };
+  const auto settle = [&](auto& self, ExprAst& e) -> void {
+    if (e.kind == ExprKind::Column && e.physical.empty()) return settle_name(e);
+    for (auto& a : e.args) self(self, a);
+    if (!e.subquery) return;
+    auto scope = std::make_shared<OnScope>();
+    scope->parsed = e.subquery;
+    for (size_t i = 0; i < leaves.size(); ++i) {
+      auto& columns = i < starts.back() ? scope->before : scope->join;
+      columns.insert(columns.end(), leaves[i].columns.begin(), leaves[i].columns.end());
+    }
+    auto subquery = std::make_shared<QueryAst>(*e.subquery);
+    subquery->on_scope = std::move(scope);
+    e.subquery = std::move(subquery);
+  };
+  settle(settle, condition);
+}
+
 bool IsAggregateCall(const ExprAst& ast) {
   return ast.kind == ExprKind::Call && !ast.window && IsAggregateName(detail::FoldAscii(ast.text));
 }
@@ -946,6 +1003,7 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::Like:
     case Op::LikeExpr:
     case Op::Substr:
+    case Op::Slice:
     case Op::Length:
     case Op::ByteLength:
     case Op::Lower:
@@ -968,6 +1026,8 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::InitCap:
     case Op::Ascii:
     case Op::Chr:
+    case Op::Hex:
+    case Op::Md5:
     case Op::Translate:
     case Op::Concat:
     case Op::ConcatWs:
@@ -1105,8 +1165,8 @@ bool IsPureUntypedNullNode(const detail::ExprNode& node) {
   }
 }
 
-// Retypes untyped-null result leaves inside compound conditionals while preserving
-// any conditions/operands (e.g. CASE WHEN 1 % 0 = 0 THEN NULL ELSE NULL END).
+}  // namespace
+
 Expr RewriteUntypedNullExpr(Expr expr, Type target) {
   const auto& node = detail::ExprAccess::Get(expr);
   switch (node.op) {
@@ -1160,7 +1220,6 @@ Expr RewriteUntypedNullExpr(Expr expr, Type target) {
       return LitNull(target);
   }
 }
-}  // namespace
 
 bool IsPureUntypedNullExpr(const Expr& expr) {
   return IsPureUntypedNullNode(detail::ExprAccess::Get(expr));
@@ -2695,11 +2754,16 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
 
     case ExprKind::Subscript: {
       auto container = BindExpr(st, ast.args[0], cols, group_env, windows);
+      if (container.is_untyped_null) container = CoerceTo(st, std::move(container), Type::Utf8, ast.args[0].pos);
       if (container.type.is_list()) {
         const int64_t idx = RequireConstInt(ast.args[1], "list subscript");
         if (idx == 0) return {LitNull(container.type.value_field().type), container.type.value_field().type, false, nullptr};
         const int64_t zero_based = idx > 0 ? idx - 1 : idx;
         return {container.expr.ListElement(zero_based), container.type.value_field().type, false, nullptr};
+      }
+      if (container.type.is_text()) {
+        const Expr at = BindStringPosition(st, ast.args[1], cols, group_env, windows);
+        return {container.expr.Slice(at, at), container.type, false, nullptr};
       }
       if (container.type.id() == TypeId::kMap) {
         const Type kt = container.type.key_field().type;
@@ -3090,6 +3154,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }
 
       // String functions
+      if (auto bound = BindTextFunction(st, fn, ast, cols, group_env, windows)) return std::move(*bound);
       if (fn == "length" || fn == "char_length" || fn == "character_length") {
         if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
         auto v = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8);
@@ -3097,21 +3162,17 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (v.type.is_list()) return {v.expr.ListLength(), Type::Int64, false, nullptr};
         return {v.expr.Length(), Type::Int64, false, nullptr};
       }
-      if (fn == "octet_length" || fn == "byte_length") {
+      if (fn == "octet_length" || fn == "byte_length" || fn == "strlen") {
         if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
         auto v = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8);
         if (v.is_untyped_null) v = CoerceTo(st, std::move(v), Type::Utf8, ast.pos);
         return {v.expr.ByteLength(), Type::Int64, false, nullptr};
       }
-      if (fn == "lower" || fn == "lcase" || fn == "upper" || fn == "ucase" ||
-          fn == "trim" || fn == "btrim" || fn == "ltrim" || fn == "rtrim") {
+      if (fn == "lower" || fn == "lcase" || fn == "upper" || fn == "ucase") {
         if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
         auto v = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.pos);
         if (fn == "lower" || fn == "lcase") return {v.expr.Lower(), v.type, false, nullptr};
-        if (fn == "upper" || fn == "ucase") return {v.expr.Upper(), v.type, false, nullptr};
-        if (fn == "ltrim") return {v.expr.LTrim(), v.type, false, nullptr};
-        if (fn == "rtrim") return {v.expr.RTrim(), v.type, false, nullptr};
-        return {v.expr.Trim(), v.type, false, nullptr};
+        return {v.expr.Upper(), v.type, false, nullptr};
       }
       if (fn == "from_hex") {
         // Hex text to bytes, folded at plan time (X'...' literals parse as from_hex): the
@@ -3159,14 +3220,6 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           parts.push_back(std::move(v.expr));
         }
         return {detail::ExprAccess::ConcatWs(std::move(sep.expr), std::move(parts)), Type::Utf8, false, nullptr};
-      }
-      if (fn == "substring" || fn == "substr") {
-        if (ast.args.size() != 2 && ast.args.size() != 3) Fail(ast.pos, fn + " requires 2 or 3 arguments");
-        auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
-        const int64_t start = RequireConstInt(ast.args[1], "SUBSTRING start");
-        const int64_t len = ast.args.size() == 3 ? RequireConstInt(ast.args[2], "SUBSTRING length")
-                                                 : std::numeric_limits<int64_t>::max();
-        return {s.expr.Substr(start, len), s.type, false, nullptr};
       }
       if (fn == "replace") {
         if (ast.args.size() != 3) Fail(ast.pos, "REPLACE requires 3 arguments");
@@ -3359,6 +3412,11 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if (fn == "list_element" || fn == "array_extract") {
         if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
         auto l = BindExpr(st, ast.args[0], cols, group_env, windows);
+        if (l.is_untyped_null && fn == "array_extract") l = CoerceTo(st, std::move(l), Type::Utf8, ast.args[0].pos);
+        if (l.type.is_text() && fn == "array_extract") {
+          const Expr at = BindStringPosition(st, ast.args[1], cols, group_env, windows);
+          return {l.expr.Slice(at, at), l.type, false, nullptr};
+        }
         if (!l.type.is_list()) Fail(ast.args[0].pos, fn + " requires a list", ErrorCode::Type);
         const int64_t idx = RequireConstInt(ast.args[1], fn + " index");
         if (idx == 0) return {LitNull(l.type.value_field().type), l.type.value_field().type, false, nullptr};
@@ -3696,14 +3754,40 @@ bool JoinsByEquality(const QueryAst& sub, const SelectAst& sel, const std::vecto
          (!sel.having || own_rows(*sel.having));
 }
 
+// While a subquery in ON is planned: the columns of `rel` that are not in that join have no name.
+class OnlyNames {
+ public:
+  OnlyNames(Relation& rel, const OnScope* scope) : rel_(rel) {
+    if (!scope) return;
+    for (auto& c : rel.columns) {
+      if (std::ranges::find(scope->join, c.physical, &ColumnRef::physical) != scope->join.end()) continue;
+      names_.emplace(c.physical, std::pair(std::move(c.folded_name), std::move(c.folded_qualifier)));
+      c.folded_name.clear();
+      c.folded_qualifier.clear();
+    }
+  }
+  ~OnlyNames() {
+    for (auto& c : rel_.columns) {
+      const auto it = names_.find(c.physical);
+      if (it != names_.end()) std::tie(c.folded_name, c.folded_qualifier) = std::move(it->second);
+    }
+  }
+  OnlyNames(const OnlyNames&) = delete;
+  OnlyNames& operator=(const OnlyNames&) = delete;
+
+ private:
+  Relation& rel_;
+  std::map<std::string, std::pair<std::string, std::string>> names_;
+};
+
 // A subquery in a form that the functions below can join: itself if it reads no outer column or
 // joins by equality, and otherwise its rows for every combination of the outer columns it reads.
 class JoinableSubquery {
  public:
   JoinableSubquery(PlannerState& st, Relation& rel, const std::shared_ptr<QueryAst>& subquery, SubqueryUse use)
-      : st_(st), sub_(*subquery), scope_(st, rel.columns, sub_) {
+      : st_(st), names_(rel, subquery->on_scope.get()), sub_(*subquery), scope_(st, rel.columns, sub_) {
     if (!std::holds_alternative<SelectAst>(sub_.body)) return;
-    auto& from = st.subquery_facts[subquery].from;
+    auto& from = st.FactsOf(subquery).from;
     const auto find_reads = [&] { return FindOuterReads(st, sub_, *from, rel.columns); };
     if (from && find_reads().columns.empty()) return;
     const CteScope ctes = scope_.PlanCtes(sub_);
@@ -3743,6 +3827,7 @@ class JoinableSubquery {
 
  private:
   PlannerState& st_;
+  OnlyNames names_;
   const QueryAst& sub_;
   OuterScope scope_;
   std::optional<Unnested> unnested_;
@@ -5443,7 +5528,7 @@ bool IsSubqueryCorrelated(PlannerState& st, const std::shared_ptr<QueryAst>& sub
   const auto& sub = *subquery;
   if (!std::holds_alternative<SelectAst>(sub.body)) return false;
   OuterScope scope(st, outer_cols, sub);
-  auto& from = st.subquery_facts[subquery].from;
+  auto& from = st.FactsOf(subquery).from;
   if (!from) {
     const CteScope ctes = scope.PlanCtes(sub);
     auto planned = scope.PlanFrom(sub);

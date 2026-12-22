@@ -109,6 +109,9 @@ files are unsupported.
   It can still evaluate the predicate when a later page uses plain encoding.
   Any other condition on one Utf8 column, such as `upper(name) LIKE 'A%'`, is
   evaluated once for each dictionary entry that a selected row uses.
+- If no entry of a dictionary passes the filter, the scan skips the pages that
+  use it and the same rows in the other columns. This makes a search for a rare
+  value fast, for example `WHERE user_id = 42`, also when statistics cannot help.
 - Inner and semi joins on Int32, Int64 or Date32 keys can pass a runtime
   filter from the right input to the left scan. The scan can skip groups
   outside the key range and discard rows before reading other columns.

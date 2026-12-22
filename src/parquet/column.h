@@ -111,6 +111,21 @@ class ColumnReader {
     if (entry_filters_) return dictionary_indices_ && !MostlyDistinct();
     return !string_filters_.empty() && (dictionary_indices_ || plain_strings_ || delta_strings_);
   }
+  // Set before Prepare to skip dictionary-encoded pages if no entry of the
+  // dictionary passes the string filter or, on another type, the predicates of
+  // dictionary_test over this column alone. Those predicates must reject null and
+  // are not tried on more than max_entries.
+  void SkipRejectedPages(const BoundPlan* dictionary_test, int64_t max_entries) {
+    skip_rejected_ = true;
+    dictionary_test_ = dictionary_test;
+    max_entries_ = max_entries;
+  }
+  // Whether Skip needs nothing from the page: it was skipped, or ends there.
+  bool CanSkipUnread(uint32_t count) const {
+    return skipped_page_ || (type_ != Type::Boolean && count == uint32_t(page_left_));
+  }
+  // Rows left in a page that was skipped because every one of them is rejected.
+  uint32_t RejectedRows() const { return rejected_page_ ? page_left_ : 0; }
   // Set before Prepare if the output needs each string's length and not its
   // bytes. The dictionary then keeps only the lengths of its entries.
   void ProjectLengths() { project_lengths_ = true; }
@@ -158,6 +173,10 @@ class ColumnReader {
                           std::span<uint64_t> matches, uint32_t* offsets);
   void CheckDictionaryText(std::span<const uint8_t> entries) const;
   void FilterDictionary(std::span<const uint8_t> entries);
+  bool MayPassDictionary() const;
+  const BoundPlan* dictionary_test_ = nullptr;
+  int64_t max_entries_ = 0;
+  bool skip_rejected_ = false, entries_rejected_ = false, rejected_page_ = false;
   std::string_view name_;
   std::span<const StringPredicate> string_filters_;
   bool project_strings_ = false, project_lengths_ = false, entry_filters_ = false;

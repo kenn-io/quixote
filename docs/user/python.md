@@ -76,7 +76,8 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   Extract calendar parts with `.month()` and `.day()`.
 - Use `qe.col("name").trim().lower()` to remove surrounding spaces and
   lowercase ASCII letters. Chain `.concat(other)` to append another string.
-  Use `.replace(old, new)` to replace literal text and `.split_part("/", -1)`
+  Use `.trim("-")` to remove other characters, `.slice(2, -2)` to cut by
+  position, `.replace(old, new)` to replace literal text and `.split_part("/", -1)`
   to take the last field of a path. To extract the digits from a label such as
   `"item-42"`, use `qe.col("label").regexp_extract(r"item-(\d+)", 1)`.
   See [Behavior and limits](semantics.md) for whitespace and length rules.

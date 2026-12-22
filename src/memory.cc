@@ -532,6 +532,8 @@ const std::byte* Buffer::data() const noexcept {
   return owner_->data + offset_;
 }
 
+std::size_t Buffer::capacity() const noexcept { return owner_ ? owner_->size : 0; }
+
 std::pair<const void*, std::size_t> Buffer::ForeignOwner(const MemoryLedger* target) const noexcept {
   if (!owner_ || owner_->ledger_.get() == target) return {nullptr, 0};
   return {owner_.get(), owner_->size};

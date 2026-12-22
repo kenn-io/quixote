@@ -1,7 +1,7 @@
 """Strict result comparison for TPC-H query validation."""
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 import datetime as dt
 from decimal import Decimal
@@ -122,22 +122,45 @@ def _row_multiset_equal(
         missing = next(iter((ec - ac).elements()), None)
         return False, f"row mismatch: missing={missing!r} extra={extra!r}"
 
-    # Float-bearing group: greedy bipartite match on exact non-float keys + close float values.
-    used = [False] * len(expected_rows)
-    for a_row in actual_rows:
-        matched = False
-        for j, e_row in enumerate(expected_rows):
-            if used[j]:
-                continue
-            if all(
-                _values_equal(a_val, e_val, fam, rel_tol=rel_tol, abs_tol=abs_tol)
-                for a_val, e_val, fam in zip(a_row, e_row, families)
-            ):
-                used[j] = True
-                matched = True
-                break
-        if not matched:
-            return False, f"unmatched row {a_row!r}"
+    # Float-bearing group: exact non-float keys + close float values. A row can be close to several, so
+    # taking the first of them can leave another without any. Look for a pairing of all rows, starting
+    # from those with the same values.
+    def close(a: int, e: int) -> bool:
+        return all(
+            _values_equal(a_val, e_val, fam, rel_tol=rel_tol, abs_tol=abs_tol)
+            for a_val, e_val, fam in zip(actual_rows[a], expected_rows[e], families)
+        )
+
+    same = defaultdict(list)
+    for e, e_row in enumerate(expected_rows):
+        same[e_row].append(e)
+    partner = {a: same[a_row].pop() for a, a_row in enumerate(actual_rows) if same.get(a_row)}
+    holder = {e: a for a, e in partner.items()}
+    for a, a_row in enumerate(actual_rows):
+        if a in partner:
+            continue
+        free = next((e for e in range(len(expected_rows)) if e not in holder and close(a, e)), None)
+        reached = {free: a}  # Expected rows, by the actual row that could take each of them.
+        if free is None:
+            # Every close row is taken. Let those that hold one move on, until one of them finds a free row.
+            reached = {}
+            movers = [a]
+            for mover in movers:
+                for e in range(len(expected_rows)):
+                    if e not in reached and close(mover, e):
+                        reached[e] = mover
+                        if e not in holder:
+                            free = e
+                            break
+                        movers.append(holder[e])
+                if free is not None:
+                    break
+            else:
+                return False, f"unmatched row {a_row!r}"
+        while free is not None:
+            mover = reached[free]
+            holder[free] = mover
+            partner[mover], free = free, partner.get(mover)
     return True, None
 
 
