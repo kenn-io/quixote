@@ -211,7 +211,13 @@ for one Unicode code point, and an optional single non-NUL ASCII `escape`
 character to match wildcards literally. `ilike` uses Unicode simple case
 folding (matching regex `(?i)`), which differs from DuckDB's lowercasing on a
 few characters such as `ſ`/`ς`/`µ`/`İ`.
-`substr(start_1based, length)` counts code points starting at one.
+`substr(start_1based, length)` counts code points starting at one. A negative
+start counts from the end, and zero is the position before the first character.
+Without a length it returns the rest of the string. Start and length can be
+integer expressions; a negative length from an expression returns the
+characters before the start. `slice(first, last)` returns the code points from
+`first` to `last`, both included. Negative positions count from the end, and
+`last` is the end by default.
 `strpos(needle)` returns the one-based Unicode code-point position of the first
 match as Int64, `1` for an empty needle, or `0` when absent. These operations
 preserve nulls.
@@ -266,7 +272,12 @@ wins, and characters in `from_chars` with no counterpart in `to_chars` are
 removed; `LargeUtf8` widens if either the input or `to_chars` is `LargeUtf8`).
 `trim()`, `ltrim()` and `rtrim()` remove Unicode
 space separators (category Zs) from both ends, the start or the end,
-respectively. Tabs and line breaks are preserved. `s.concat(t)` joins two
+respectively. Tabs and line breaks are preserved. With an argument, as in
+`trim("xy")`, they remove any of its code points instead. `hex()` returns the
+upper-case hexadecimal digits of the bytes of a string or binary value, or of an
+integer without leading zeros; a negative integer has the 16 digits of its
+64-bit form. `md5()` returns the digest of the bytes as 32 lower-case digits.
+`s.concat(t)` joins two
 strings and returns null if either input is null. All unary string operations
 return null for a null input.
 

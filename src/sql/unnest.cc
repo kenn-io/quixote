@@ -451,7 +451,7 @@ struct KeyedTable {
 std::optional<KeyedTable> PlanKeyedTable(PlannerState& st, const TableRefAst& ref, Relation& left, OuterScope& scope) {
   const auto& sub = *ref.subquery;
   if (!std::holds_alternative<SelectAst>(sub.body)) return std::nullopt;
-  auto& from = st.subquery_facts[ref.subquery].from;
+  auto& from = st.FactsOf(ref.subquery).from;
   const auto find_reads = [&] { return FindOuterReads(st, sub, *from, left.columns); };
   if (from && find_reads().columns.empty()) return std::nullopt;  // before its WITH is planned for nothing
   const CteScope ctes = scope.PlanCtes(sub);
@@ -552,7 +552,7 @@ Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereC
   const auto& lateral = FirstTable(*join.right);
   // A condition on `left` alone removes rows before the subquery is planned for them. Whether it
   // is one is certain only once the names of both sides are known. If it was not, plan again.
-  bool& may_push = st.subquery_facts[lateral.subquery].push_conditions;
+  bool& may_push = st.FactsOf(lateral.subquery).push_conditions;
   for (;;) {
     const bool push = may_push;
     std::vector<ExprAst> below;
@@ -602,6 +602,13 @@ OuterScope::OuterScope(PlannerState& st, const std::vector<ColumnRef>& columns, 
                                                                             : "",
                  false) {
   if (!lateral) st.outer_scopes.back().select = st.select;
+  if (sub.on_scope) {
+    // Under an outer join, WHERE would also remove the rows that the outer join keeps.
+    st.outer_scopes.insert(st.outer_scopes.end() - 1,
+                           {&sub.on_scope->before, "in ON from a table before its join; move the condition to the ON of "
+                                                   "the join with that table, or to WHERE if no outer join is around it"});
+    ++scopes_;
+  }
   if (const auto* sel = std::get_if<SelectAst>(&sub.body)) select_.emplace(st, *sel);
 }
 

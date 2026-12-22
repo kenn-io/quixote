@@ -46,6 +46,8 @@ def _accepts(call):
 
 QUERIES = ["SELECT name FROM t", "SELECT count(*) FROM t WHERE name <> 'b'", "SELECT name FROM t WHERE name LIKE '%a%'",
            "SELECT sum(octet_length(name)) FROM t",
+           # No entry passes this filter, so the scan would skip the pages.
+           "SELECT i FROM t WHERE name = 'absent'",
            # These filters run on the entries. The cast would fail on its own, and
            # the last one would leave out the row with the invalid string.
            "SELECT count(*) FROM t WHERE substr(name, 1, 1) = 'b'", "SELECT count(*) FROM t WHERE CAST(name AS INTEGER) = 1",
