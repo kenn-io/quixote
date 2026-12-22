@@ -104,18 +104,19 @@ bool GroupChoice::CanSkip(const BoundExpr& e) {
   switch (e.op) {
     case Op::Column: case Op::Literal: case Op::TypedNull:
       return true;
-    // Integer arithmetic wraps at the lane width.
-    case Op::Add: case Op::Subtract: case Op::Multiply:
+    // Integer arithmetic wraps at the lane width, and division gives a float.
+    case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Divide:
       return (e.type.integer_bits() || e.type.is_floating()) && operands();
     case Op::Equal: case Op::NotEqual: case Op::Less: case Op::LessEqual: case Op::And: case Op::Or: case Op::Not:
     case Op::IsNull: case Op::IsNotNull:
       return operands();
-    case Op::IfElse: case Op::NullIf: case Op::Coalesce: case Op::Length: case Op::ByteLength:
+    // Decimal results can overflow when the operands have other scales.
+    case Op::IfElse: case Op::NullIf: case Op::Coalesce: case Op::SimpleCase: case Op::Length: case Op::ByteLength:
     case Op::Year: case Op::Month: case Op::Day: case Op::Hour: case Op::Minute: case Op::Second:
     case Op::Quarter: case Op::Week: case Op::DayOfWeek: case Op::IsoDayOfWeek: case Op::DayOfYear:
       return e.type.id() != TypeId::Decimal128 && operands();
     default:
-      return IsNonThrowingScanExpr(e);
+      return IsNonThrowingScanExpr(e) && operands();
   }
 }
 
@@ -213,16 +214,21 @@ bool GroupChoice::Sample(Context& context, KernelScratch& scratch, std::span<con
   return false;
 }
 
+bool GroupChoice::Test::Chose(int64_t lane) const {
+  // A filter over a dense range holds one bit for each value.
+  return lanes->dense() || std::ranges::binary_search(chosen_lanes, lane);
+}
+
 // Contexts can get here together. Each builds its own test and one is kept.
 void GroupChoice::Fix(std::span<const Seen> seen) {
   std::pmr::polymorphic_allocator<> memory(resource_);
   const auto release = [&](Test* test) { memory.delete_object(test); };
-  std::unique_ptr<Test, decltype(release)> test(memory.new_object<Test>(), release);
+  std::unique_ptr<Test, decltype(release)> test(memory.new_object<Test>(resource_), release);
   // A two-bit filter with one word for each sixteenth of a key accepts about
   // one other key in ten thousand.
   const size_t rows = seen.size() * 64, bytes = 512 << 10;
   if (lane_key_ != SIZE_MAX) {
-    std::pmr::vector<int64_t> lanes(resource_);
+    auto& lanes = test->chosen_lanes;
     lanes.reserve(seen.size());
     for (const auto& key : seen) {
       if (key.valid) lanes.push_back(key.lane);
@@ -231,8 +237,8 @@ void GroupChoice::Fix(std::span<const Seen> seen) {
     if (lanes.empty()) {
       test->lanes.emplace(int64_t{0}, int64_t{-1}, 0, 0, resource_);
     } else {
-      const auto [low, high] = std::ranges::minmax(lanes);
-      test->lanes.emplace(low, high, rows, bytes, resource_);
+      std::ranges::sort(lanes);
+      test->lanes.emplace(lanes.front(), lanes.back(), rows, bytes, resource_);
       for (const auto lane : lanes) test->lanes->Insert(lane);
       test->lanes->SetPruningKeys(lanes);
     }
@@ -261,7 +267,8 @@ Selection GroupChoice::Apply(const Test& test, Keys keys, Context& context, Kern
       reserve(selection->size());
       for (const auto row : *selection) {
         rows[kept] = row;
-        kept += lanes.Valid(row) ? test.lanes->Contains(lanes.Get(row)) : test.null_lane;
+        const auto lane = lanes.Get(row);
+        kept += lanes.Valid(row) ? test.lanes->Contains(lane) && test.Chose(lane) : test.null_lane;
       }
     } else {
       for (uint64_t start = 0; start < count; start += 64) {
@@ -274,7 +281,11 @@ Selection GroupChoice::Apply(const Test& test, Keys keys, Context& context, Kern
           }
         }
         reserve(std::popcount(word));
-        for (; word; word &= word - 1) rows[kept++] = static_cast<uint32_t>(start + std::countr_zero(word));
+        for (; word; word &= word - 1) {
+          const auto row = start + std::countr_zero(word);
+          rows[kept] = static_cast<uint32_t>(row);
+          kept += !lanes.Valid(row) || test.Chose(lanes.Get(row));
+        }
       }
     }
     selection = std::span<const uint32_t>(rows).first(kept);

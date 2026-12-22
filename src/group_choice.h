@@ -23,11 +23,19 @@ namespace quixote::detail {
 // its rows, and it does no harm that a few keys pass by accident. A group whose
 // key fails may have lost rows. A context can hold such groups from the rows it
 // took before the test was fixed, so every emitted batch goes through Keep.
+//
+// Anything else that drops rows because of the choice, such as a scan that
+// skips pages, must drop only rows that fail this test. The scan's filter tests
+// one integer key and skips whole ranges that hold none of its chosen values.
+// So that key passes here only if its value was chosen, not by accident.
 class GroupChoice {
  public:
   using Keys = std::span<const std::shared_ptr<const BoundExpr>>;
   // Above this many groups the test no longer fits in the second-level cache.
   static constexpr size_t kMaxGroups = 16384;
+  // What one context can allocate for each group before the test is fixed: a
+  // sampled key and two filters.
+  static constexpr size_t kGroupBytes = 288;
 
   // Whether a row can be dropped before `expr` is evaluated without hiding an
   // error that the row would raise.
@@ -70,6 +78,12 @@ class GroupChoice {
     std::pmr::vector<uint64_t> hashes;
   };
   struct Test {
+    explicit Test(std::pmr::memory_resource* resource) : chosen_lanes(resource) {}
+    bool Chose(int64_t lane) const;
+
+    // The integer key's chosen values, in order, and a filter that rejects most
+    // others sooner. Then a filter on the hash of the whole key.
+    std::pmr::vector<int64_t> chosen_lanes;
     std::optional<RuntimeFilter> lanes, hashes;
     bool null_lane = false;
     ScanKeyFilter scan{};

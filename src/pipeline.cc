@@ -640,8 +640,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     // A state that appended groups can only be merged into new states. The
     // spill, prefix-count and filtered-range paths read a context's state as
-    // one group per key, so they keep their lookups.
-    if (!spill_ && !prefix_ && !SumPredicate() && !has_distinct_)
+    // one group per key, so they keep their lookups. So does a grouping that
+    // stops its input once a state holds enough groups.
+    if (!spill_ && !prefix_ && !SumPredicate() && !has_distinct_ && !(Page() && Page()->complete))
       for (auto& group : groups_) group.state->AllowAppending();
 #endif
     for (auto group = filters; group && !eof_; group = group->downstream.get()) {
@@ -671,7 +672,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (pos == projection.filters.end()) projection.filters.push_back(binding.source_column);
       }
     }
-    if (Page() && !Page()->complete) {
+    // Too small a budget for the choice still has room to group and spill.
+    if (Page() && !Page()->complete &&
+        Page()->rows <= budget_->state()->limit / 16 / (contexts * GroupChoice::kGroupBytes)) {
       const auto keys = std::span(plan_->keys).first(Page()->keys);
       choice_ = std::allocate_shared<GroupChoice>(ResourceAllocator<GroupChoice>(resource_), resource_.get(), keys,
                                                   Page()->rows, contexts);
@@ -4369,25 +4372,29 @@ std::optional<GroupPage> BindGroupPage(const BoundPlan& input, auto next, auto e
   };
   auto keys = input.keys.size();
   bool complete = input.values.empty();
-  bool safe = can_skip(input);
   if (const auto& group = **next; group.aggregate) {
     if (group.keys.empty() || group.keys.size() > keys || !group.predicates.empty()) return {};
     for (size_t c = 0; c < group.keys.size(); ++c)
       if (group.keys[c]->op != Op::Column || group.keys[c]->column != c) return {};
+    if (!can_skip(group)) return {};
     complete = complete && group.keys.size() == keys;
     keys = group.keys.size();
-    safe = safe && can_skip(group);
     if (++next == end) return {};
   }
   const auto streams = [](const BoundPlan& stage) {
     return !stage.aggregate && !stage.window && !stage.single_row && stage.order.empty() && stage.predicates.empty() &&
            stage.distinct == BoundPlan::Distinct::None;
   };
-  if (streams(**next) && !(*next)->row_limit && ++next == end) return {};
+  if (streams(**next) && !(*next)->row_limit) {
+    // Nor must a dropped group.
+    if (!std::ranges::all_of((*next)->values, [](const auto& e) { return GroupChoice::CanSkip(*e); }) || ++next == end)
+      return {};
+  }
   if (!streams(**next) || !(*next)->row_limit) return {};
   const auto rows = *(*next)->row_limit, offset = (*next)->row_offset;
   if (!rows || offset > UINT64_MAX - rows) return {};
-  if (!complete && (!safe || rows + offset > GroupChoice::kMaxGroups)) return {};
+  // Without aggregates the rows left over are not read at all.
+  if (!complete && (!can_skip(input) || rows + offset > GroupChoice::kMaxGroups)) return {};
   return GroupPage{rows + offset, static_cast<uint32_t>(keys), complete};
 }
 
