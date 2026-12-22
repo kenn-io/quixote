@@ -49,10 +49,10 @@ struct Input {
   std::shared_ptr<BatchSource> source;
   // A host's table. PruneColumns gives each execution a `source` in its place.
   std::shared_ptr<const OpenSource> open;
+  std::shared_ptr<const IteratePlan> iterate;
   std::shared_ptr<ScanPlan> scan;
   std::shared_ptr<OutputState> channel;
   std::shared_ptr<const SetPlan> set_op;
-  std::shared_ptr<const IteratePlan> iterate;
   std::shared_ptr<SourceReplay> source_replay;
   size_t replay_reader = 0;
 };
