@@ -6,7 +6,6 @@
 #include "scan_predicate.h"
 
 namespace quixote::detail::vortex {
-void ProjectLengths(BoundPlan&, ScanProjection&);
 
 // A borrowed string column. Row numbers include any parent struct offset.
 // Source checks the child's own offset, buffer references and unaligned loads.

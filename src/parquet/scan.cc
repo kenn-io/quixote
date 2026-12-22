@@ -7,6 +7,7 @@
 #include "file.h"
 #include "path_text.h"
 #include "column.h"
+#include "kernels_output.h"
 #include "nested_reader.h"
 #include "utf8.h"
 #include "file_metadata.h"
@@ -320,6 +321,10 @@ class State final : public ScanState {
   std::shared_ptr<QueryBudget> budget_;
   BudgetResource resource_;
   std::pmr::vector<std::size_t> selected_, output_columns_;
+  // Slots whose output is a string length. Empty if there are none.
+  std::pmr::vector<bool> lengths_ = std::pmr::vector<bool>(&resource_);
+  bool OutputsLength(size_t slot) const { return !lengths_.empty() && lengths_[slot]; }
+  Column LengthOutput(Context&, size_t slot, uint32_t rows, std::span<const uint32_t> selection);
   std::size_t eager_columns_;
   bool late_search_ = false;
   size_t EarlyColumns() const { return eager_columns_ - late_search_; }
@@ -460,7 +465,7 @@ class Plan final : public ScanPlan {
   const char* ProfileName() const override { return "ParquetScan"; }
   std::optional<SinkProducerBound> SinkBound(const ScanProjection& projection, size_t contexts,
                                             uint64_t retained_rows, uint64_t cap) const override {
-    if (positions || projection.filtering || coverage || reuse || std::ranges::any_of(projection.outputs,
+    if (positions || projection.filtering || !projection.byte_lengths.empty() || coverage || reuse || std::ranges::any_of(projection.outputs,
         [&](auto c) { return schema().fields[c].type.is_nested(); })) return {};
     uint64_t largest = 0, rows = 0, largest_pages = 0, smallest_group = UINT64_MAX;
     const bool may_split = metadata.groups.size() <= contexts / 2 &&
@@ -573,6 +578,9 @@ class Plan final : public ScanPlan {
     return false;
   }
   bool CanFetchPositions() const override { return !positions && !coverage && !reuse; }
+  void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection) const override {
+    detail::ProjectByteLengths(plan, projection);
+  }
   bool IsPositionFetch() const override { return positions != nullptr; }
   std::optional<uint64_t> EstimatedRows() const override {
     uint64_t total = 0;
@@ -797,6 +805,12 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     const auto found = std::find(selected_.begin(), selected_.end(), c);
     output_columns_.push_back(found - selected_.begin());
     if (found == selected_.end()) selected_.push_back(c);
+  }
+  if (!projection.byte_lengths.empty()) {
+    lengths_.resize(selected_.size());
+    for (size_t i = 0; i < projection.outputs.size(); ++i)
+      if (std::ranges::find(projection.byte_lengths, projection.outputs[i]) != projection.byte_lengths.end())
+        lengths_[output_columns_[i]] = true;
   }
   nested_selected_ = std::ranges::any_of(selected_, [&](auto c) { return plan.schema().fields[c].type.is_nested(); });
   // Keep dictionary IDs or PLAIN page offsets through selection only when
@@ -1224,6 +1238,11 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
               group.rows, column.codec, layout.encodings[c], cache, cache && plan_.save_pages)});
       if (context.begin) context.columns.back().reader.StartAt(context.begin);
       const auto slot = context.columns.size() - 1;
+      // A filter that reads decoded text needs the dictionary's bytes. One the
+      // scan runs on encoded values does not.
+      const bool decoded_filter = work.filter_plan && slot < eager_columns_ &&
+          (column_terms_.empty() || column_terms_[slot].empty());
+      if (OutputsLength(slot) && !decoded_filter) context.columns.back().reader.ProjectLengths();
       if (work.filter_plan && slot < column_terms_.size() && !column_terms_[slot].empty()) {
         const bool projected = std::ranges::find(output_columns_, slot) != output_columns_.end();
         context.columns.back().reader.SetStringFilter(column_terms_[slot], projected);
@@ -1424,6 +1443,8 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
       if (context.encoded_filter && reader.CanFilterStrings()) {
         ProfileScope filter(work.filter_profile);
         context.filters.push_back(reader.FilterStrings(count, context.levels, context.mask));
+      } else if (!deferred && OutputsLength(i)) {
+        context.filters.push_back(reader.ReadLengths(count, {}, context.levels, context.indices));
       } else context.filters.push_back(reader.Read(count, context.levels));
     }
     if (context.encoded_filter || !work.runtime_filters.empty() ||
@@ -1820,6 +1841,7 @@ ScanStatus State::Prepare(QueryState& query, Context& context, std::size_t index
 
 std::optional<std::span<const Column>> State::BorrowOutput(std::size_t index, uint32_t rows) {
   auto& context = contexts_[index];
+  if (!lengths_.empty()) return {};
   for (auto c : output_columns_)
     if (c >= eager_columns_ && !context.columns[c].reader.CanBorrow(rows)) return {};
   return ReadOutput(context, rows);
@@ -1862,6 +1884,20 @@ std::span<const Column> State::ReadOutput(Context& context, uint32_t rows,
   return output;
 }
 
+// The length of each selected string. A filter may have left its column as
+// dictionary IDs, page offsets or decoded strings.
+Column State::LengthOutput(Context& context, size_t slot, uint32_t rows, std::span<const uint32_t> selection) {
+  auto& reader = context.columns[slot].reader;
+  if (slot >= eager_columns_) return reader.ReadLengths(rows, selection, context.levels, context.indices);
+  const auto& strings = context.filters[slot];
+  if (context.encoded_filter && reader.CanFilterStrings()) return reader.GatherLengths(strings, selection);
+  OutputColumn output(budget_, {"", Type::Int64, strings.validity.size() != 0, {}}, selection.size());
+  Write(output, Type::Int64, selection.size(), [&](uint64_t i) { return strings.offset + selection[i]; },
+        [&](uint64_t row) { return StringOffset(strings, row + 1) - StringOffset(strings, row); },
+        [&](uint64_t row) { return bits::GetBit(reinterpret_cast<const uint8_t*>(strings.validity.data()), row); });
+  return output.Finish();
+}
+
 ScanOutput State::Hydrate(std::size_t index, uint32_t rows,
                           std::span<const uint32_t> selection) {
   auto& context = contexts_[index];
@@ -1875,6 +1911,8 @@ ScanOutput State::Hydrate(std::size_t index, uint32_t rows,
         auto col = slice.columns[saved_columns_[i]];
         col.offset += context.saved_offset;
         output.push_back(std::move(col));
+      } else if (OutputsLength(output_columns_[i])) {
+        output.push_back(LengthOutput(context, output_columns_[i], rows, selection));
       } else {
         output.push_back(context.columns[output_columns_[i]].reader.ReadSelected(
             rows, selection, context.levels, context.indices));
@@ -1889,9 +1927,11 @@ ScanOutput State::Hydrate(std::size_t index, uint32_t rows,
       if (c >= eager_columns_ && !context.columns[c].reader.CanBorrow(rows)) { compact = true; break; }
     }
   }
-  if (context.encoded_filter) compact = true;
+  if (context.encoded_filter || !lengths_.empty()) compact = true;
   for (auto c : output_columns_) {
-    if (context.encoded_filter && c < eager_columns_ && context.columns[c].reader.CanFilterStrings()) {
+    if (OutputsLength(c)) {
+      output.push_back(LengthOutput(context, c, rows, selection));
+    } else if (context.encoded_filter && c < eager_columns_ && context.columns[c].reader.CanFilterStrings()) {
       output.push_back(context.columns[c].reader.GatherStrings(context.filters[c], selection));
     } else if (c < eager_columns_) {
       output.push_back(!compact || selection.size() == rows ? context.filters[c] :

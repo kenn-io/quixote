@@ -838,7 +838,7 @@ class Plan final : public ScanPlan {
     return !is_position_fetch_ && !filter.words().empty();
   }
   void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection) const override {
-    ProjectLengths(plan, projection);
+    detail::ProjectByteLengths(plan, projection);
   }
   bool CanFetchPositions() const override { return !is_position_fetch_; }
   bool IsPositionFetch() const override { return is_position_fetch_; }

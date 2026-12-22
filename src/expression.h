@@ -323,5 +323,8 @@ struct ScanProjection {
 };
 // Predicates and values are remapped to their respective input column lists.
 ScanProjection PruneInput(BoundPlan& plan);
+// Turn each ByteLength of a string column that nothing else reads into an Int64
+// column, and list the columns whose output slots must then receive lengths.
+void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection);
 
 }  // namespace quixote::detail
