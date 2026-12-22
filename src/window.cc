@@ -1113,6 +1113,14 @@ class PartitionWindows {
     for (size_t i = 0; i < contexts; ++i) jobs_.emplace_back(resource_.get());
   }
 
+  // Whether every context can hold a range. A query that can spill has other operators that
+  // take memory until little is left, so the ranges may use an eighth of the limit there.
+  bool Fits() const {
+    const auto& budget = *budget_->state();
+    const auto share = budget.limit / jobs_.size();
+    return share >= (64U << 20) && (!resource_->ledger()->spill || range_bytes_ <= share / 8);
+  }
+
   InvokeResult Invoke(QueryState& query, OutputState& output, size_t index) {
     if (output.stopped) return InvokeResult::Finished;
     auto& job = jobs_[index];
@@ -1279,10 +1287,12 @@ Invocation MakeWindowPipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       ProfileScope init(output->op);
       auto budget = query.budget();
       auto resource = std::make_shared<BudgetResource>(budget);
-      if (eligible && budget->state()->limit / contexts >= (64U << 20) && !resource->ledger()->spill)
+      if (eligible) {
         lazy->parallel = std::allocate_shared<PartitionWindows>(ResourceAllocator<PartitionWindows>(resource),
             resource, budget, *input, *plan, contexts, chunk, block_bits);
-      else
+        if (!lazy->parallel->Fits()) lazy->parallel.reset();
+      }
+      if (!lazy->parallel)
         lazy->serial = std::allocate_shared<WindowState>(ResourceAllocator<WindowState>(resource),
             resource, budget, *input, *plan, block_bits);
     });

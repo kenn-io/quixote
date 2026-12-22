@@ -3424,8 +3424,11 @@ Silicon.
   Completed ranges wait their turn to publish, which costs some memory.
   Short batches, a partition spanning an entire batch or insufficient
   room for the pending results switch the remaining input to one reader.
-  Unpartitioned windows, variable-width or nested columns, spill-enabled
-  runtimes and budgets below 64 MiB per context keep the serial evaluator.
+  Unpartitioned windows, variable-width or nested columns and budgets below
+  64 MiB per context keep the serial evaluator. With a spill directory the
+  ranges may take an eighth of the budget, so that 256 MiB per context are
+  needed. After a sort that did spill, the window had one reader in all cases
+  tried.
 
   Under heavy load the sum without `ORDER BY` fell from 988 to 661 ms
   and from 867 to 595 ms. Voluntary context switches fell 76% and 81%.

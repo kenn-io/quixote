@@ -255,7 +255,7 @@ struct ExternalSort {
   std::optional<SpillFile> destination;
   std::optional<Batch> remainder;
   uint64_t remainder_ordinal = 0;
-  size_t merge_count = 0, run_position = 0, output_chunk_rows = 32768;
+  size_t merge_count = 0, run_position = 0, output_chunk_rows = 0;
   uint64_t emitted = 0, input_offset = 0, largest_frame = 0;
   bool flush = false, final_merge = false;
 };
@@ -371,6 +371,7 @@ class SortState {
     if (heap_) position_ = plan_->row_offset;
     if (resource_->ledger()->spill) {
       external_ = std::allocate_shared<ExternalSort>(ResourceAllocator<ExternalSort>(resource_), resource_.get());
+      external_->output_chunk_rows = emit_chunk_rows_;
       external_->spill_schema = plan_->schema;
       if (spill_ordinals_) external_->spill_schema.fields.push_back({"__sort_ordinal", Type::UInt64, false});
     }

@@ -790,9 +790,14 @@ void PartitionedWindowsAcrossSortChunks() {
     }
   }
   const auto input = Table::FromBatches(schema, {FixtureBatch(schema, {groups, keys, values}, 3, true)});
-  auto runtime = MakeTestRuntime({4, 1, 512 << 20});
-  Session session(runtime, 384 << 20);
+  // A query that can spill leaves more memory to its other operators before it takes this path.
+  const auto spill_dir = MakeTestDirectory("quixote-partitioned-windows-spill");
+  struct Case { bool spill; uint64_t limit; bool parallel; };
+  for (const auto& [spill, limit, parallel] : {Case{false, 384 << 20, true}, Case{true, 1 << 30, true},
+                                               Case{true, 384 << 20, false}})
   for (bool collect : {false, true}) {
+    auto runtime = spill ? MakeTestRuntime({4, 1, limit, spill_dir}) : MakeTestRuntime({4, 1, limit});
+    Session session(runtime, limit);
     auto query = session.FromSource(std::make_shared<BatchesSource>(input))
         .Window({"a", "k"}, {}, {Col("v").Sum().Alias("s"), Col("v").Lag().Alias("prev"),
                                   RowNumber().Alias("rn")});
@@ -811,11 +816,13 @@ void PartitionedWindowsAcrossSortChunks() {
     CHECK(Values(result, 3) == sums);
     CHECK(Values(result, 4) == previous);
     CHECK(Values(result, 5) == numbers);
-    CHECK(profile && std::ranges::any_of(profile->spans, [](const TraceSpan& span) {
+    CHECK(profile && parallel == std::ranges::any_of(profile->spans, [](const TraceSpan& span) {
       return span.name == "Window.Partition";
     }));
+    CHECK(runtime->stats().total_spilled_bytes == 0);
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
   }
-  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  std::filesystem::remove_all(spill_dir);
 }
 
 // Drive two contexts on one worker. Finish the second range before allowing
