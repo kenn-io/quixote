@@ -35,7 +35,9 @@ the query uses them.
 ## Build a query
 
 - **Inputs and core steps.** Start with `Session::FromTable`,
-  `Session::FromSource` or `ScanParquet`. Use `Filter` to keep rows, `Select`
+  `Session::FromSource` or `ScanParquet`. To read data that your application
+  supplies, see [Read your own data source](#read-your-own-data-source). Use
+  `Filter` to keep rows, `Select`
   to compute columns, `GroupBy(keys, aggregates)` to reduce rows by key, and
   `query.Limit(rows, offset)` to page through a sorted query. For SQL and ADBC
   from C++, see [SQL](sql.md#c) (`<quixote/sql.h>`) and
@@ -74,6 +76,67 @@ the query uses them.
   ascending `key` then descending `total`). Call `Collect()` for a table or
   `Stream()` for a move-only cursor; both accept `ExecutionOptions` with
   `memory_limit` and `max_contexts`.
+
+## Read your own data source
+
+`Session::FromSource(schema, open)` makes a table from data that your
+application supplies. Quixote calls `open` when a query runs and tells it which
+columns the query needs. You return a `BatchSource` that delivers those columns
+in batches. Register the query under a name to use it in SQL as often as you like.
+
+```cpp
+--8<-- "examples/cpp/table_source.cc"
+```
+
+The program prints `events=5` and `latest=99`. The first query asks for column
+`n` only and the second for `id` only. A query that just counts rows asks for no
+columns: return batches with the right number of rows and no columns. If you
+already have an Arrow C Stream of the requested columns, return
+`ImportStream(&stream)` instead of writing a class.
+
+- **When it runs.** Planning, `Explain()` and `LIMIT 0` do not call `open`. Each
+  execution calls it at most once, even if the query names the table twice, so
+  both uses see the same rows. Such a query keeps the rows it needs again in
+  memory. Two queries that run together each call `open`, possibly at the same
+  time.
+- **Filters.** Return every row. Quixote applies the filters itself.
+- **Waiting.** `open` and `Next()` run on an I/O thread, so a slow source does
+  not stop computation. It does keep that thread from reading Parquet files.
+  Raise `RuntimeOptions::io_threads` if sources wait often.
+- **Cancelling.** When a query is cancelled or a `LIMIT` has enough rows, Quixote
+  calls `RequestCancel()` at most once, usually while `Next()` still waits on
+  another thread. Make `Next()` return soon, with `std::nullopt` or an
+  `EngineError` of `ErrorCode::Cancelled`. Quixote cannot interrupt it, and the
+  query does not end before it returns. `open` cannot be cancelled, so connect in
+  the first `Next()` instead.
+- **Lifetime.** `open` lives as long as any query made from it. Let it own what
+  it uses. The source is destroyed after its last batch, on an error, or when the
+  query ends, on any thread. A batch can outlive the source, the session and the
+  runtime. Its release callback runs when the last reader is done.
+- **Memory.** Your buffers do not count toward `memory_limit`. They appear in
+  `MemoryStats::imported_logical_bytes`. A sort or a join can hold many batches
+  at once, so keep the total size in mind.
+
+Quixote checks what it can and fails the query when a check does not hold:
+
+- `open` returned a source that no other query has used.
+- The source and every batch have exactly the requested columns: same order,
+  names, types, nullability and metadata as registered.
+- `ImportArray` checks array lengths, offsets, and nulls in required columns.
+
+You must guarantee the rest. Breaking one of these can crash the process or give
+wrong results:
+
+- Every Arrow buffer is as long as its array's length, offset and type require.
+  Arrow's C structs carry no buffer sizes, so nobody can check this.
+- Buffers do not change until Quixote releases them.
+- Text is valid UTF-8, and values fit their type.
+- `open` can be called from several threads at once.
+- Destructors and release callbacks do not throw.
+
+Do not run a query on the same runtime inside `open` or `Next()`: it fails with
+an error. Do not wait in destructors or release callbacks, and do not let
+`RequestCancel()` take a lock that a waiting `Next()` holds, or the query hangs.
 
 ## Profile and memory stats
 

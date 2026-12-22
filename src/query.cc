@@ -107,6 +107,11 @@ Query Session::FromSource(std::shared_ptr<BatchSource> source) const {
   if (!source) throw EngineError(ErrorCode::Invalid, "missing batch source");
   return detail::QueryAccess::Make(*this, std::make_shared<detail::Input>(std::move(source)));
 }
+Query Session::FromSource(Schema schema, detail::OpenSource open) const {
+  if (!open) throw EngineError(ErrorCode::Invalid, "missing table source");
+  return detail::QueryAccess::Make(*this, std::make_shared<detail::Input>(
+      std::move(schema), std::make_shared<const detail::OpenSource>(std::move(open))));
+}
 Query::Query(std::shared_ptr<const detail::QueryData> data) : data_(std::move(data)) {}
 
 Query Query::Filter(Expr predicate) const {

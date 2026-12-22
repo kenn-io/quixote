@@ -125,6 +125,18 @@ so the caller can release held results and retry. A competing execution cannot
 cancel the execution that owns the source. Once execution starts, cancellation
 or failure does not make the source reusable.
 
+`FromSource(schema, open)` makes a repeatable input. Its leaf counts as an input
+that must be evaluated once, so repeated readers share it as they share a
+one-shot source. `PruneColumns` collects the columns that all readers need and
+replaces the leaf with one execution-local source of the narrowed schema
+(`table_source.cc`). That source calls `open` in its first `Next()`, claims the
+returned `BatchSource`, checks its schema and passes on at most one
+`RequestCancel()`, also when the cancel arrives during the open. It drops the
+host's source on the I/O worker at end of stream or on an error. The pipelines
+see an ordinary one-shot source. Rows are not charged to Q unless a second reader
+needs a copy. [The C++ guide](user/cpp.md#read-your-own-data-source) lists what
+is checked and what the host must guarantee.
+
 Failure discards unpublished output and drains accepted work before surfacing
 the first exception. Already handed-off batches remain valid. Foreign callbacks
 that ignore cancellation can delay drain; the engine cannot interrupt them.
