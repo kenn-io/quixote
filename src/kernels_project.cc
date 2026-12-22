@@ -180,7 +180,7 @@ uint64_t Narrow(KernelScratch& scratch, const BoundExpr& predicate, std::span<co
 std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& plan,
     std::span<const Column> input,
     uint64_t begin, uint64_t count, std::pmr::vector<uint32_t>& selection,
-    ProfileSlot* filter, std::optional<SelectedPrefix> prefix) {
+    ProfileSlot* filter, std::optional<SelectedPrefix> prefix, size_t end) {
   if (plan.predicates.empty() || count == 0) return {};
   ProfileScope filter_scope(filter);
   if (selection.size() < count) {
@@ -198,7 +198,8 @@ std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& pl
     if (!active) return {};
     first = false;
   }
-  for (const auto& predicate : std::span(plan.predicates).subspan(prefix ? prefix->predicates : ranges.predicates)) {
+  const auto predicates = std::span(plan.predicates).first(std::min(end, plan.predicates.size()));
+  for (const auto& predicate : predicates.subspan(prefix ? prefix->predicates : ranges.predicates)) {
     active = Narrow(scratch, *predicate, input, begin, count, selection.data(), first ? count : active, first);
     if (!active) break;
     first = false;

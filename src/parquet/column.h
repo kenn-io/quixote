@@ -92,11 +92,22 @@ class ColumnReader {
                       std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
   // Set before Prepare. The terms belong to the scan and apply to this
   // column for the whole row group, including dictionary-to-PLAIN changes.
-  void SetStringFilter(std::span<const StringPredicate> predicates, bool projected) {
+  // With entry_filters the caller tests more conditions on the dictionary's
+  // entries. The column then reads as IDs, but only on dictionary pages.
+  void SetStringFilter(std::span<const StringPredicate> predicates, bool projected, bool entry_filters = false) {
     string_filters_ = predicates;
-    project_strings_ = projected;
+    project_strings_ = projected || entry_filters;
+    entry_filters_ = entry_filters;
+    filter_rows_ = rows_left_;
   }
-  bool CanFilterStrings() const { return !string_filters_.empty() && (dictionary_indices_ || plain_strings_); }
+  uint32_t DictionarySize() const { return dictionary_size_; }
+  // Testing entries costs more than testing rows when few entries repeat. The
+  // number of rows is that of the whole chunk, some of which may be PLAIN.
+  bool MostlyDistinct() const { return entry_filters_ && dictionary_size_ > filter_rows_ / 4 * 3; }
+  Column DictionaryEntries(std::span<const uint32_t> ids) const;
+  bool CanFilterStrings() const {
+    return entry_filters_ ? dictionary_indices_ && !MostlyDistinct() : !string_filters_.empty() && (dictionary_indices_ || plain_strings_);
+  }
   Column FilterStrings(uint32_t rows, std::pmr::vector<int16_t>& levels, std::span<uint64_t> matches);
   Column GatherStrings(const Column& ids, std::span<const uint32_t> selected);
   void SkipFilterRows(uint32_t rows, std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
@@ -130,7 +141,8 @@ class ColumnReader {
   Column DecodeStringPage(std::span<const uint8_t> data, uint32_t rows, int encoding);
   void FilterDictionary(std::span<const uint8_t> entries);
   std::span<const StringPredicate> string_filters_;
-  bool project_strings_ = false;
+  bool project_strings_ = false, entry_filters_ = false;
+  int64_t filter_rows_ = 0;
   Column strings_, string_dictionary_;
   Buffer dictionary_matches_;
   std::optional<std::span<const uint8_t>> plain_strings_;
