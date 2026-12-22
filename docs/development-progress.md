@@ -1016,10 +1016,11 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   probe rows now covers about a million pairs. It was 1,024 rows, so a smaller
   probe side ran on one thread. At SF 10 and 32 threads on a dual 64-core EPYC 7763
   host, 40 customers joined to 15M orders on `o_totalprice > c_acctbal * 50` went
-  from 37.2 s to 1.8 s, and 20,000 orders joined to themselves on two inequalities
-  from 1.9 s to 1.1 s. `LEFT`, `RIGHT` and `FULL` took 1.1 to 1.8 s and peaked at
-  22 MiB. DuckDB 2.0.1 took 0.13 to 0.14 s and 0.29 to 0.32 s. It sorts both sides
-  on an inequality, which is the next step here.
+  from 37.2 s to 1.7 to 1.8 s. The same join as `LEFT`, `RIGHT` or `FULL` takes 1.2
+  to 1.3 s. 20,000 orders joined to themselves on two inequalities take 1.3 to
+  1.6 s for each kind. The tables were in memory, and the joins added at most 22 MiB.
+  DuckDB 2.0.1 took 0.11 to 0.14 s and 0.29 to 0.33 s. It sorts both sides on an
+  inequality, which is the next step here.
 - **Scalar subqueries anywhere in an expression:** `v > (SELECT avg(w) FROM u) OR
   k = 1` and the same under `NOT` and `CASE` join the value to the outer rows as
   a comparison in a `WHERE` conjunct does. A subquery with a second row is an
