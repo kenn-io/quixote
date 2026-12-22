@@ -130,12 +130,12 @@ def require_plain(name: str, answer: pa.Table) -> None:
                              "such as the length of a list or one field of a struct")
 
 
-def bytes_from_disk() -> int:
-    """What this process has read from storage so far, or 0 where the system does not say."""
+def bytes_from_disk() -> int | None:
+    """What this process has read from storage so far, or None where the system does not say, as on macOS."""
     try:
         return int(re.search(r"^read_bytes: (\d+)", Path("/proc/self/io").read_text(), re.MULTILINE)[1])
     except OSError:
-        return 0
+        return None
 
 
 def run_engine(job: dict, out: Path) -> None:
@@ -147,8 +147,8 @@ def run_engine(job: dict, out: Path) -> None:
             require_plain(name, answer)
             pq.write_table(answer, out / f"{i}.parquet")
             before = bytes_from_disk()
-            report[name] = {"runs_ms": harness.time_runs(lambda: execute(sql), job["runs"]),
-                            "read_from_disk": bytes_from_disk() - before}
+            runs_ms = harness.time_runs(lambda: execute(sql), job["runs"])
+            report[name] = {"runs_ms": runs_ms, "read_from_disk": None if before is None else bytes_from_disk() - before}
         loaded = loaded_engine(job["engine"])
     (out / "report.json").write_text(json.dumps({**loaded, "statements": report}))
 
@@ -202,6 +202,8 @@ def markdown(record: dict) -> str:
         f"- {record['threads']} threads on {len(record['cpus']) or 'unpinned'} cores of {record['host']['cpu_model']}",
         *(f"- {label}: {text}" for label, text in record["files"].items()),
     ]
+    if any(s["read_from_disk"] is None for r in record["rounds"] for s in r["statements"].values()):
+        lines.append("- This system does not say what a process reads from storage, so timed runs may have read from it")
     background = [r["background_cpus"] for r in record["rounds"] if r["background_cpus"] is not None]
     if background:
         lines.append(f"- Other processes kept up to {max(background):.1f} of these cores busy when a run started")
@@ -283,7 +285,7 @@ def main() -> None:
             for i, name in enumerate(statements):
                 answer = pq.read_table(Path(scratch) / f"{i}.parquet")
                 check_answer(name, answer, answers.setdefault(name, answer))
-                if report["statements"][name]["read_from_disk"] > STRAY_BYTES:
+                if (report["statements"][name]["read_from_disk"] or 0) > STRAY_BYTES:
                     raise RuntimeError(f"{name}: {engine} read from disk during the timed runs")
         return {"background_cpus": background, **report}
 

@@ -58,6 +58,24 @@ def test_answers_must_agree():
             compare_sql.check_answer("q", other, answer)
 
 
+@pytest.mark.parametrize("actual, expected, agree", [
+    # Each number is close to its neighbor, so the first close one is not always the right one.
+    ([0, 7.5e-8, 1.5e-7], [7.5e-8, 1.5e-7, 0], True),
+    ([0, 7.5e-8, 1.5e-7, 2.25e-7], [1e-8, 1.4e-7, 8e-8, 2.2e-7], True),
+    # The two equal numbers must not be paired with each other here.
+    ([0, 7.5e-8], [7.5e-8, 1.5e-7], True),
+    ([0, 0, 1.5e-7], [0, 1.5e-7, 1.5e-7], False),
+    ([1, 1, 2], [1, 2, 2], False),
+    ([float("nan"), None, 1], [1, float("nan"), None], True),
+])
+def test_close_numbers_agree_in_any_order(actual, expected, agree):
+    actual, expected = (pa.table({"x": pa.array(x, pa.float64())}) for x in (actual, expected))
+    if agree:
+        return compare_sql.check_answer("q", actual, expected)
+    with pytest.raises(ValueError, match="the answers differ"):
+        compare_sql.check_answer("q", actual, expected)
+
+
 def test_answers_with_nested_values_are_refused():
     compare_sql.require_plain("q", pa.table({"g": [1], "s": ["a"]}))
     for nested in ([[1, 2]], [{"a": 1}]):
@@ -106,3 +124,5 @@ def test_engines_take_turns_on_every_folder(tmp_path):
     ran = f"- Quixote {loaded['version']}, binary {loaded['binary']}"
     assert f"{ran}, stated to be test, with" in done.stdout
     assert f"{ran}, with" in compare_sql.markdown({**record, "quixote_revision": None})
+    unknown = json.loads((tmp_path / "out.json").read_text().replace('"read_from_disk": 0', '"read_from_disk": null'))
+    assert "does not say what a process reads" in compare_sql.markdown(unknown)
