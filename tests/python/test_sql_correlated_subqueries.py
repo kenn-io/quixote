@@ -232,6 +232,7 @@ def test_correlated_subquery_matches_duckdb(session, db, sql):
     "SELECT id, l.w FROM t0, LATERAL (SELECT w FROM u WHERE u.k = t0.k) l",
     "SELECT t.id, l.a, l.c FROM t, LATERAL (SELECT 1 AS a, count(*) AS c FROM u WHERE u.k < t.k GROUP BY ALL) l",
     "SELECT t.id, l.w + t.v AS sum FROM t, LATERAL (SELECT w FROM u WHERE u.k = t.k) l WHERE sum > 60",
+    "SELECT t.id, l.a, l.a_1 FROM t, LATERAL (SELECT count(*) AS a, max(w) AS a FROM u WHERE u.k < t.k) l",
     # A name that the LATERAL table defines, that a table to its right defines, or that it reads.
     "SELECT t.id, (SELECT count(*) FROM x, LATERAL (SELECT u.w AS v FROM u WHERE u.k = x.k AND u.w < t.v + 100) l "
     "WHERE v > 12 AND x.k = t.k) AS c FROM t",
