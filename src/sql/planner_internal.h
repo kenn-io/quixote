@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <chrono>
+#include <concepts>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -83,6 +85,11 @@ struct Relation {
   // over such a query. Keep the groups available for a later GROUP BY.
   std::shared_ptr<const GroupedKeys> grouped_keys;
   std::shared_ptr<const GroupFilter> group_filter;
+  // Subqueries in an expression add columns to these rows one after another. While `query` is
+  // still `after`, `before` has the same rows without those columns, so that the next subquery
+  // can read its outer columns there and not from all the joins before it.
+  struct AddedColumns { Query before, after; };
+  std::optional<AddedColumns> added;
 };
 
 // One read of a catalog object: `query` gives every row of it once, with its
@@ -188,6 +195,14 @@ struct PlannerState {
   std::map<std::pair<std::string, std::vector<std::string>>, std::weak_ptr<detail::ScanPlan>> file_scans;
   uint64_t next_col_id = 0;
   std::vector<std::vector<CteEntry>> cte_stack;
+  // The columns of the queries around the one being planned, the nearest last. Nothing reads them
+  // here. They tell a column that is out of reach from one that does not exist. `reader` is the
+  // part of the subquery being planned, such as "in FROM", or empty when that part cannot be at fault.
+  struct OuterColumns {
+    const std::vector<ColumnRef>* columns;
+    std::string_view reader;
+  };
+  std::vector<OuterColumns> outer_scopes;
   std::set<std::string> active_views;
   size_t expansion_depth = 0;
   bool in_persistent_view = false;
@@ -346,6 +361,137 @@ std::optional<LookupInput> MatchLookupInput(const Relation& inner, const Relatio
 
 // Query planner (implemented in planner.cc):
 Relation PlanQuery(PlannerState& st, const QueryAst& ast, const Relation* aggregate_parent = nullptr);
+Relation PlanFromClause(PlannerState& st, const TableRefAst* from);
+Relation PlanFromWithPredicates(PlannerState& st, const TableRefAst& from, std::vector<ExprAst> preds);
+void ApplyConjuncts(PlannerState& st, Relation& rel, std::vector<ExprAst> preds);
+std::vector<ExprAst> Conjuncts(const ExprAst& pred);
+
+// The common table expressions of a query, in scope until this object goes.
+class CteScope {
+ public:
+  CteScope(PlannerState& st, const std::vector<CteAst>& ctes);
+  ~CteScope();
+  CteScope(const CteScope&) = delete;
+  CteScope& operator=(const CteScope&) = delete;
+
+ private:
+  PlannerState& st_;
+  bool pushed_ = false;
+};
+
+// Correlated subqueries (names in decorrelate.cc, rewrite in unnest.cc).
+
+// Whether `ast` names something in `cols`: any column with that name (even an ambiguous one) or, for
+// qualifier.name, a struct column named by the qualifier. Such a reference belongs to that scope. An
+// ambiguous one is reported when it is bound there.
+bool ScopeHas(const std::vector<ColumnRef>& cols, const ExprAst& ast);
+
+// Fails if a query around this one, and not `own`, has the column that `ast` names. It is out of reach.
+void RefuseOuterRead(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own);
+
+// While a subquery is planned: the columns of the query around it, for the error above.
+class OuterScope {
+ public:
+  OuterScope(PlannerState& st, const std::vector<ColumnRef>& columns, std::string_view reader) : st_(st) {
+    st.outer_scopes.push_back({&columns, reader});
+  }
+  OuterScope(PlannerState& st, const std::vector<ColumnRef>& columns, const QueryAst& sub);
+  ~OuterScope() { st_.outer_scopes.pop_back(); }
+  OuterScope(const OuterScope&) = delete;
+  OuterScope& operator=(const OuterScope&) = delete;
+  // Plans the common table expressions of a subquery, and the FROM of one that is a SELECT. Neither
+  // can read the outer query.
+  CteScope PlanCtes(const QueryAst& sub);
+  Relation PlanFrom(const QueryAst& sub);
+
+ private:
+  PlannerState& st_;
+};
+
+// Calls `f` for each column that an expression names. A subquery inside it is not entered, except
+// for the left side of IN, ANY and ALL.
+template <class Expr, class F>
+  requires std::same_as<std::remove_const_t<Expr>, ExprAst>
+void ForEachColumn(Expr& ast, const F& f) {
+  if (ast.kind == ExprKind::Column) {
+    f(ast);
+    return;
+  }
+  for (auto& a : ast.args) ForEachColumn(a, f);
+  if constexpr (!std::is_const_v<Expr>) {  // copies of an expression share these
+    if (ast.filter) ast.filter = std::make_shared<ExprAst>(*ast.filter);
+    if (ast.window) ast.window = std::make_shared<WindowAst>(*ast.window);
+  }
+  if (ast.filter) ForEachColumn(*ast.filter, f);
+  if (ast.window) {
+    for (auto& p : ast.window->partition_by) ForEachColumn(p, f);
+    for (auto& o : ast.window->order_by) ForEachColumn(o.expr, f);
+  }
+}
+
+// A correlated SELECT with each name settled. An outer column has its physical name, and any other
+// name is one of the subquery's own.
+struct OuterReads {
+  SelectAst sel;
+  std::vector<OrderAst> order_by;
+  std::vector<size_t> columns;  // the outer columns it reads, in ascending order
+  std::vector<ColumnRef> own;   // the columns of its own tables
+  bool uses_window = false;     // one of its WINDOW definitions
+};
+OuterReads FindOuterReads(const QueryAst& sub, const std::vector<ColumnRef>& own, const std::vector<ColumnRef>& outer,
+                          bool aliases_first);
+
+// The distinct combinations of outer columns that a subquery is planned for.
+struct KeyColumn {
+  std::string outer, inner;  // physical names in the outer relation and in the domain
+  Type type;
+  bool nullable;
+};
+struct Domain {
+  Relation rel;                              // the outer columns read. They have no names to match.
+  std::map<std::string, std::string> names;  // from physical names in the outer relation to those in `rel`
+  std::vector<KeyColumn> keys;               // identify one of its rows
+};
+// Rows of a subquery for each row of a domain, which is one of the tables in its FROM. Its
+// expressions read the domain as ExprKind::Outer, a constant within the subquery.
+struct DomainRows {
+  const Domain& domain;
+  std::vector<std::string> keys;  // the columns that hold the domain's keys, in the stage planned last
+  bool single = false;            // at most one row for each row of the domain
+};
+Relation PlanSelectForDomain(PlannerState& st, const SelectAst& sel, const std::vector<OrderAst>& order_by,
+                             std::optional<uint64_t> limit, uint64_t offset, DomainRows& rows);
+// The one row that an aggregate without GROUP BY has, for each domain row without input too.
+void RestoreEmptyGroups(PlannerState& st, Relation& rel, const DomainRows& rows, const GroupEnv& group);
+// LIMIT and OFFSET that count the rows of one domain row.
+Query LimitForDomain(PlannerState& st, const Query& query, const std::vector<std::string>& keys,
+                     std::vector<SortKey> order, std::optional<uint64_t> limit, uint64_t offset);
+
+// A subquery's rows for each distinct combination of the outer columns it reads. `query` selects
+// them by equality with columns added to the outer relation, a form that every kind of subquery
+// supports.
+struct Unnested {
+  QueryAst query;
+  bool single_row = false;  // at most one row for each outer row
+  std::shared_ptr<const Relation> rows;
+  std::vector<std::string> outer_keys, inner_keys;
+};
+// Notes that what is added to `rel` from here on is only columns, until its rows change.
+void KeepOuterRows(Relation& rel);
+Unnested UnnestSubquery(PlannerState& st, Relation& outer, const QueryAst& sub, const OuterReads& reads);
+// Joins the value of a subquery with at most one row to each outer row.
+ExprAst JoinSingleRow(PlannerState& st, Relation& outer, const Unnested& sub, Position pos);
+
+// Whether `ref` is `left JOIN LATERAL (...)`, possibly with more joins behind the subquery, as in
+// `t, LATERAL (...) l LEFT JOIN x ON ...`, where the comma binds last.
+bool IsLateralJoin(const TableRefAst& ref);
+bool HasLateral(const TableRefAst& ref);  // anywhere in this FROM clause
+// The conjuncts of WHERE, given the columns that FROM provides.
+using WhereConjuncts = std::function<std::vector<ExprAst>(const std::vector<ColumnRef>&)>;
+// Plans such a join. A part of `where` that only reads `left` applies before the subquery is planned.
+Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereConjuncts& where);
+// Plans FROM and its WHERE.
+Relation PlanFromWhere(PlannerState& st, const TableRefAst& from, const WhereConjuncts& where);
 
 // Helper to coerce BoundVal to target type (handling untyped NULL and string/date literals).
 BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast = false);
