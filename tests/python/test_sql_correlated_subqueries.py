@@ -154,6 +154,10 @@ def compare(session, db, sql):
     "SELECT id, (SELECT sum(b) FROM (SELECT u.w AS v, max(v + 1) AS b FROM u GROUP BY u.w) s) AS a FROM t",
     "SELECT id, (SELECT sum(b) FROM (SELECT u.w AS v, v + 1 AS b FROM u GROUP BY v"
     " QUALIFY row_number() OVER (ORDER BY v) < 3 AND b > 20) s) AS a FROM t",
+    # HAVING takes a grouped column before an alias, here w, however GROUP BY names it.
+    "SELECT id, (SELECT sum(c) FROM (SELECT u.w AS g, u.k AS v, count(*) AS c, max(v) AS w FROM u GROUP BY 1, 2 HAVING w > 20) s) AS a FROM t",
+    "SELECT id, (SELECT sum(c) FROM (SELECT u.w AS g, u.k AS v, count(*) AS c, max(v) AS w FROM u GROUP BY g, v HAVING w > 20) s) AS a FROM t",
+    "SELECT id, (SELECT sum(c) FROM (SELECT u.w AS g, u.k AS v, count(*) AS c, max(v) AS w FROM u GROUP BY ALL HAVING w > 20) s) AS a FROM t",
     # GROUPING names a key of GROUP BY and never an alias, here k.
     "SELECT id, (SELECT sum(c) FROM (SELECT u.w AS v, max(v) AS k, count(*) AS c FROM u GROUP BY u.w, ROLLUP (k + 1)"
     " HAVING grouping(k + 1) = 1) s) AS a FROM t",

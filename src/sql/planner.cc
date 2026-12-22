@@ -1203,7 +1203,7 @@ Relation PlanFromClause(PlannerState& st, const TableRefAst* from) {
     Table dummy = MakeDummyOneRowTable();
     std::string phys = st.FreshCol("__one");
     Query q = st.session.FromTable(dummy).Select({Col("__one").Alias(phys)});
-    return {std::move(q), {{"", "", "__one", "__one", phys, Type::Int64, false, true}}};
+    return {std::move(q), {{"", "", "__one", "", phys, Type::Int64, false, true}}};  // no query can name it
   }
   return PlanSingleTableRef(st, *from);
 }
