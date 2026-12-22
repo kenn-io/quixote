@@ -141,27 +141,57 @@ def _clustered(path, groups=16, **options):
     pq.write_table(pa.table({
         "k": pa.array(keys, pa.int64()),
         "s": pa.array([f"value-{i}" if i % 2 else "" for i in range(n)]),
+        "p": pa.array([-i for i in range(n)], pa.int32()),
     }), path, row_group_size=GROUP, write_page_index=False, **options)
 
 
-@pytest.mark.parametrize("columns", ["s", "k", "*"])
-@pytest.mark.parametrize("order, first", [("k DESC", 15255), ("k", 1)])
-def test_reads_only_row_groups_that_can_hold_a_winner(tmp_path, order, first, columns):
+@pytest.mark.parametrize("columns", ["s", "k", "k, p", "*"])
+@pytest.mark.parametrize("order, keys", [("k DESC", [15255, 15253, 15251]), ("k", [1, 3, 5])])
+def test_reads_only_row_groups_that_can_hold_a_winner(tmp_path, order, keys, columns):
     path = tmp_path / "clustered.parquet"
     _clustered(path)
     with make_runtime(cpu_threads=1, io_threads=1) as rt, qe.Session(rt) as s:
         s.register("t", str(path))
         result = s.sql(f"SELECT {columns} FROM t WHERE s <> '' ORDER BY {order} LIMIT 3").collect(profile=True)
         got = pa.table(result)
-        if "k" in got.column_names:
-            # i * 77 % 256 is odd exactly when i is, so the odd keys survive the filter.
-            step = -2 if "DESC" in order else 2
-            assert got["k"].to_pylist() == [first, first + step, first + 2 * step]
+        # i * 77 % 256 is odd exactly when i is, so the odd keys survive the filter.
+        rows = [next(i for i in range(k // 1000 * GROUP, 16 * GROUP) if i * 77 % GROUP == k % 1000) for k in keys]
+        expected = {"k": keys, "s": [f"value-{i}" for i in rows], "p": [-i for i in rows]}
+        assert got.to_pydict() == {name: expected[name] for name in got.column_names}
+        assert got.num_rows == 3
+        # Reading p for the winners alone takes a second pass over the file.
+        assert ("Fetch" in [op["name"] for op in result.profile.operators]) == (columns in ("k, p", "*"))
         scan = _scan(result.profile)
         # The best group runs first. The channel holds a batch or two before
         # the top-K reads the first, so a few more groups may start.
         assert scan["row_groups_total"] == 16
         assert scan["row_groups_pruned"] >= 12
+
+
+def test_split_row_groups_and_nested_payloads(tmp_path):
+    # Two groups are few enough for eight contexts to divide each into ranges.
+    n = 140_000
+    mix = [(i * 7919) % n for i in range(n)]
+    table = pa.table({
+        "k": pa.array([None if m % 50 == 0 else m // 40 for m in mix], pa.int32()),
+        "s": pa.array([f"word{m % 97}" for m in mix]),
+        "l": pa.array([[m, m + 1] if m % 3 else None for m in mix], pa.list_(pa.int64())),
+        "id": pa.array(range(n)),
+    })
+    path = tmp_path / "ranges.parquet"
+    pq.write_table(table, path, row_group_size=n // 2, data_page_size=8192)
+    with make_runtime(cpu_threads=8, io_threads=2) as rt, qe.Session(rt) as s:
+        s.register("ref", table)
+        s.register("pq", str(path))
+        for order in ("k", "k DESC", "k NULLS FIRST", "k, id DESC"):
+            for columns, limit in (("id", 40), ("id, l", 5000)):
+                sql = f"SELECT {columns} FROM {{t}} WHERE s LIKE '%7%' ORDER BY {order} LIMIT {limit}"
+                expected = pa.table(s.sql(sql.format(t="ref")).collect(max_contexts=1))
+                result = s.sql(sql.format(t="pq")).collect(max_contexts=8, profile=True)
+                assert pa.table(result).equals(expected), sql
+                spans = {span["name"] for span in result.profile.spans}
+                # Nested columns keep whole groups.
+                assert ("ParquetScan.RowRange" in spans) == (columns == "id")
 
 
 def test_unfiltered_order_also_skips_row_groups(tmp_path):
@@ -238,6 +268,26 @@ def test_type_limits_and_groups_of_nulls(tmp_path, type, low, high, workers):
             assert pa.table(s.sql(sql).collect(max_contexts=workers))["id"].to_pylist() == ids, sql
 
 
+@pytest.mark.parametrize("workers", [1, 4])
+@pytest.mark.parametrize("statistics", [True, False])
+@pytest.mark.parametrize("type, order, best", [
+    (pa.uint64(), "ASC", 0), (pa.uint64(), "DESC", 2**64 - 1), (pa.int64(), "ASC", -2**63),
+    (pa.int64(), "DESC", 2**63 - 1), (pa.int32(), "ASC", -2**31), (pa.uint8(), "DESC", 255),
+])
+def test_later_nulls_beat_the_best_possible_value(tmp_path, type, order, best, statistics, workers):
+    # The heap fills with the best value the type has before any null appears,
+    # in the next row group and further down the same one.
+    path = tmp_path / "nulls.parquet"
+    keys = [best] * 6 + [None] + [best] * 5 + [None] * 4
+    pq.write_table(pa.table({"k": pa.array(keys, type), "id": pa.array(range(16))}), path, row_group_size=8,
+                   write_batch_size=2, data_page_size=1, use_dictionary=False, write_statistics=statistics)
+    with make_runtime(cpu_threads=workers, io_threads=2) as rt, qe.Session(rt) as s:
+        s.register("t", str(path))
+        for limit, ids in ((2, [6, 12]), (4, [6, 12, 13, 14]), (7, [6, 12, 13, 14, 15, 0, 1])):
+            sql = f"SELECT id FROM t ORDER BY k {order} NULLS FIRST LIMIT {limit}"
+            assert pa.table(s.sql(sql).collect(max_contexts=workers))["id"].to_pylist() == ids, sql
+
+
 def test_equal_keys_after_the_last_winner_are_skipped(tmp_path):
     n = 16 * GROUP
     path = tmp_path / "constant.parquet"
@@ -265,14 +315,17 @@ def test_an_error_on_a_losing_row_is_still_raised(tmp_path, sql):
             s.sql(sql).collect()
 
 
-@pytest.mark.parametrize("workers", [1, 4])
-def test_spilled_winners_survive_the_cutoff(tmp_path, workers):
-    # Winners of 32 KiB each exceed a third of the budget, so the top-K moves
-    # them to disk while the scan keeps testing rows against its cutoff.
-    n, limit = 1536, 300
+@pytest.mark.parametrize("workers, memory, n, limit, width", [
+    (1, "24 MiB", 1536, 300, 2**15), (4, "24 MiB", 1536, 300, 2**15),
+    # From 64 MiB every context keeps its own winners until they spill together.
+    (4, "64 MiB", 1024, 250, 2**16),
+])
+def test_spilled_winners_survive_the_cutoff(tmp_path, workers, memory, n, limit, width):
+    # The winners exceed a third of the budget, so the top-K moves them to disk
+    # while the scan keeps testing rows against its cutoff.
     keys = [(i * 1021) % n for i in range(n)]
     path = tmp_path / "wide.parquet"
-    pq.write_table(pa.table({"k": pa.array(keys), "s": pa.array([f"{k:05d}" + "y" * 32768 for k in keys])}), path,
+    pq.write_table(pa.table({"k": pa.array(keys), "s": pa.array([f"{k:05d}" + "y" * width for k in keys])}), path,
                    row_group_size=64, compression="zstd")
     spill = tmp_path / "spill"
     spill.mkdir()
@@ -280,7 +333,7 @@ def test_spilled_winners_survive_the_cutoff(tmp_path, workers):
         s.register("t", str(path))
         query = s.sql(f"SELECT k, s FROM t WHERE s <> '' ORDER BY k DESC LIMIT {limit}")
         got = []
-        with query.stream(memory_limit="24 MiB", max_contexts=workers) as reader:
+        with query.stream(memory_limit=memory, max_contexts=workers) as reader:
             for batch in reader:
                 rows = pa.record_batch(batch)
                 got += [(k, s[:5]) for k, s in zip(rows["k"].to_pylist(), rows["s"].to_pylist())]

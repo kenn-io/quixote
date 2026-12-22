@@ -2,7 +2,7 @@
 type: Explanation
 title: "Late-materialized top-K"
 description: "Design late materialization for top-K queries to avoid reading unused payload columns."
-generated: { by: claude-code/claude-opus-5-5, at: "2026-12-07T04:02:44Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T10:45:00Z" }
 ---
 
 # Late-materialized top-K
@@ -296,7 +296,8 @@ tells the scan which rows it would reject. This works with and without the
 two-phase plan, so it also helps queries that filter on their only payload.
 
 - **The bound.** Once a context's heap holds `K + OFFSET` rows, its worst row
-  bounds the result. The operator publishes that row's first sort key, and its
+  bounds the result. A sort of more than 2,048 rows builds its heap after twice
+  that many have arrived. The operator publishes that row's first sort key, and its
   source position when there is only one key, in a `TopKCutoff`
   (`src/topk_cutoff.h`). Readers take a snapshot without a lock. An old
   snapshot keeps too many rows but never too few.
@@ -312,11 +313,13 @@ two-phase plan, so it also helps queries that filter on their only payload.
 - **Order.** The scan visits groups out of source order, so the channel to the
   top-K carries source positions on one context too.
 
-The bound applies when the first sort key is a plain integer, date, time,
-timestamp or decimal column of up to 18 digits, and no predicate or projected
-value can raise an error. Skipping a row would otherwise hide its error.
-Floating-point and string keys do not publish a bound. The Vortex scan does not
-use one.
+The bound applies when the first sort key is a plain integer, date or timestamp
+column, or a decimal of up to 18 digits stored in at most eight bytes. No
+predicate or projected value may be able to raise an error, because skipping a
+row would hide it. While the worst row's key is null there is no bound.
+Floating-point and string keys never publish one. Scans that receive join
+filters or share pages with another scan ignore the bound, and so does the
+Vortex scan.
 
 ## Implementation choices and Linux measurements
 

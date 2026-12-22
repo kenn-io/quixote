@@ -1175,6 +1175,8 @@ bool State::Excluded(Context& context) const {
   cutoff_->Refresh(context.cutoff);
   if (!context.cutoff.active()) return false;
   const auto& group = plan_.metadata.groups[context.group];
+  // A null that sorts first beats every rank, including the best one.
+  if (cutoff_->nulls_first && group.columns[cutoff_->column].null_count != 0) return false;
   const auto best = BestRank(group);
   return !best || TopKCutoff::Bound{*best, group.ordinal + context.row} > context.cutoff.bound;
 }
@@ -1214,7 +1216,10 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     context.key_values.offset += context.advance;
     context.advance = 0;
   }
-  if (!context.filter_rows) context.filters.clear();
+  if (!context.filter_rows) {
+    context.filters.clear();
+    context.key_values = {};
+  }
   context.output.clear();
   if (context.active && context.row == context.end) {
     if (late_search_) {
@@ -1327,9 +1332,9 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
       }
       column.Validate(group.rows, layout.footer_start);
       auto* cache = plan_.save_pages && !plan_.cached_columns[c] ? nullptr : pages_;
-      // Once a bound exists only the key is sure to be read.
-      const bool early = context.cutoff.active() ? context.columns.size() == KeySlot()
-                                                 : context.columns.size() < EarlyColumns();
+      // Only the first columns to be read are sure to be needed whole.
+      const bool early = context.cutoff.active() && !context.key_pause ? context.columns.size() == KeySlot()
+                                                                      : context.columns.size() < EarlyColumns();
       const auto probe = early && uint64_t(column.length) <= chunk_limit
           ? static_cast<uint32_t>(column.length) : PageInput::kLookahead;
       context.columns.push_back({PageInput(budget_, column.offset, column.length, probe),
@@ -1697,8 +1702,9 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
   if (matched && payload_key && !joined) {
     // The key has its own position until the payload next reaches the same row.
     if (!context.key_ready) {
+      // StartPayloadIndex runs once per group, for the columns that lag behind.
       auto key = payload.first(1);
-      auto status = align(key, context.key_row, first, Reading::Payload);
+      auto status = align(key, context.key_row, first, Reading::Filter);
       if (status != ScanStatus::Ready) return {status, {}, 0};
       count = page_rows(key, count);
       matched = first < count;
