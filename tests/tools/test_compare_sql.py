@@ -18,12 +18,29 @@ from benchmarks import compare_sql  # noqa: E402
 
 
 def test_a_comment_names_each_statement():
-    text = "-- first one\nSELECT 1\nFROM {a};\n\n-- second\nSELECT 2 -- not a name\nFROM {b}\n"
+    text = "\n-- first one\nSELECT 1\nFROM a;\n\n-- second\nSELECT 2 -- not a name\nFROM b\n"
     assert compare_sql.read_statements(text) == {
-        "first one": "SELECT 1\nFROM {a}", "second": "SELECT 2 -- not a name\nFROM {b}"}
-    for bad in ("SELECT 1", "-- a\nSELECT 1;\n-- a\nSELECT 2;"):
-        with pytest.raises(ValueError):
-            compare_sql.read_statements(bad)
+        "first one": "SELECT 1\nFROM a", "second": "SELECT 2 -- not a name\nFROM b"}
+
+
+@pytest.mark.parametrize("text", ["", "SELECT 1", "SELECT 1;\n-- a\nSELECT 2", "-- a\nSELECT 1;\n-- a\nSELECT 2;",
+                                  "-- a\n-- b\nSELECT 1", "--\nSELECT 1"])
+def test_a_statement_without_a_name_of_its_own_is_refused(text):
+    with pytest.raises(ValueError):
+        compare_sql.read_statements(text)
+
+
+def test_a_folder_names_its_tables(tmp_path):
+    for file in ("tables/orders.parquet", "tables/hits/a/0.parquet", "tables/notes.txt", "golden/q1.parquet"):
+        (tmp_path / file).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / file).touch()
+    root = tmp_path.resolve() / "tables"
+    assert compare_sql.find_tables(tmp_path) == {
+        "hits": f"{root}/hits/**/*.parquet", "orders": f"{root}/orders.parquet"}
+    assert list(compare_sql.find_tables(tmp_path / "golden")) == ["q1"]
+    (tmp_path / "empty").mkdir()
+    with pytest.raises(FileNotFoundError):
+        compare_sql.find_tables(tmp_path / "empty")
 
 
 def test_overlapping_ranges_are_equal():
@@ -62,12 +79,13 @@ def test_a_limit_that_cannot_be_measured_is_refused(tmp_path, monkeypatch, capsy
 def test_engines_take_turns_on_every_folder(tmp_path):
     for folder, version in (("old", "1.0"), ("new", "2.6")):
         (tmp_path / folder / "sales").mkdir(parents=True)
+        pq.write_table(pa.table({"code": ["2026", "26", "x"]}), tmp_path / folder / "codes.parquet", version=version)
         for part in range(2):
             pq.write_table(pa.table({"region": [part, part, 7], "amount": [1.5, 2.5, 4.0]}),
                            tmp_path / folder / "sales" / f"{part}.parquet", version=version)
     (tmp_path / "statements.sql").write_text(
-        "-- median by region\nSELECT region, sum(amount) AS s FROM {sales} GROUP BY region;\n"
-        "-- rows\nSELECT count(*) FROM {sales}\n")
+        "-- sum by region\nSELECT region, sum(amount) AS s FROM sales GROUP BY region;\n"
+        "-- four digits\nSELECT count(*) FROM codes WHERE regexp_matches(code, '^[0-9]{4}$')\n")
     command = [sys.executable, "benchmarks/compare_sql.py", str(tmp_path / "statements.sql"),
                "--files", f"old={tmp_path / 'old'}", "--files", f"new={tmp_path / 'new'}",
                "--threads", "1", "--runs", "1", "--quixote-revision", "test", "--out", str(tmp_path / "out.json")]
@@ -81,7 +99,7 @@ def test_engines_take_turns_on_every_folder(tmp_path):
         (2, "old", "DuckDB"), (2, "old", "Quixote")]
     assert len(record["rounds"]) == 12
     rows = [line.split(" | ")[:2] for line in done.stdout.splitlines() if line.startswith("| ")][2:]
-    assert rows == [["| median by region", "old"], ["| median by region", "new"], ["| rows", "old"], ["| rows", "new"]]
+    assert rows == [["| sum by region", "old"], ["| sum by region", "new"], ["| four digits", "old"], ["| four digits", "new"]]
     assert "parquet_metadata_cache = true" in done.stdout
     # The version and hash are those of the loaded binary. A revision is only what the caller says.
     loaded = next(r for r in record["rounds"] if r["engine"] == "Quixote")

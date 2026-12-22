@@ -5,13 +5,13 @@ Usage:
     --files v1=build/tpch-data/sf10 --files v2=build/tpch-data/sf10-v2 \\
     --threads 32 --out comparison.json
 
-A comment line names each statement, and braces mark its tables:
+A comment line names each statement:
 
   -- median by customer
-  SELECT max(m) FROM (SELECT median(o_totalprice) AS m FROM {orders} GROUP BY o_custkey) t;
+  SELECT max(m) FROM (SELECT median(o_totalprice) AS m FROM orders GROUP BY o_custkey) t;
 
-A folder of files holds each table as <table>.parquet or as Parquet files below
-<table>/, directly or in its tables/ folder. Let a statement return few rows and
+A statement can use every table of a folder. That is <table>.parquet, or the Parquet
+files below <table>/, directly in the folder or in its tables/ folder. Let a statement return few rows and
 no lists or structs, so that it times the engine and not the client.
 
 Every engine, folder and round gets a process of its own, and the engines swap
@@ -59,25 +59,36 @@ STRAY_BYTES = 1 << 20  # A busy machine can page a little of a program back in w
 
 def read_statements(text: str) -> dict[str, str]:
     """The statements of a file by name."""
-    statements: dict[str, str] = {}
-    for name, body in re.findall(r"^--\s*(.+)\n((?:(?!--).*\n?)+)", text, re.MULTILINE):
-        if name in statements:
-            raise ValueError(f"two statements are called {name!r}")
-        statements[name.strip()] = body.strip().rstrip(";")
-    if not statements:
-        raise ValueError("no statement follows a comment line that names it")
+    lines: dict[str, list[str]] = {}
+    name = None
+    for line in text.splitlines():
+        if line.startswith("--"):
+            name = line[2:].strip()
+            if not name or name in lines:
+                raise ValueError(f"every statement needs a name of its own, got {name!r}")
+            lines[name] = []
+        elif name is not None:
+            lines[name].append(line)
+        elif line.strip():
+            raise ValueError(f"no comment line names the statement at {line!r}")
+    statements = {name: "\n".join(body).strip().rstrip(";") for name, body in lines.items()}
+    if not statements or not all(statements.values()):
+        raise ValueError("every comment line at the start of a line names the statement that follows it")
     return statements
 
 
-def table_path(folder: Path, table: str) -> str:
-    """The file of a table, or a pattern for its files."""
+def find_tables(folder: Path) -> dict[str, str]:
+    """The file of each table in a folder, or a pattern for its files."""
     root = (folder / "tables" if (folder / "tables").is_dir() else folder).resolve()
-    single = root / f"{table}.parquet"
-    if single.is_file():
-        return str(single)
-    if not any((root / table).rglob("*.parquet")):
-        raise FileNotFoundError(f"no Parquet file for table {table} in {folder}")
-    return f"{root / table}/**/*.parquet"
+    tables = {}
+    for entry in sorted(root.iterdir()):
+        if entry.is_file() and entry.suffix == ".parquet":
+            tables[entry.stem] = str(entry)
+        elif entry.is_dir() and any(entry.rglob("*.parquet")):
+            tables[entry.name] = f"{entry}/**/*.parquet"
+    if not tables:
+        raise FileNotFoundError(f"no Parquet files in {root}")
+    return tables
 
 
 @contextmanager
@@ -98,8 +109,8 @@ def duckdb(tables: dict[str, str], threads: int, scratch: Path) -> Iterator[Call
     with duckdb.connect(config={"threads": str(threads), "temp_directory": str(scratch)}) as con:
         con.execute(f"SET {DUCKDB.settings}")
         for name, path in tables.items():
-            quoted = "'" + path.replace("'", "''") + "'"
-            con.execute(f"CREATE VIEW {name} AS SELECT * FROM read_parquet({quoted})")
+            name, path = name.replace('"', '""'), path.replace("'", "''")
+            con.execute(f"CREATE VIEW \"{name}\" AS SELECT * FROM read_parquet('{path}')")
         # Not con.sql(), which plans the statement and reads the footers twice.
         yield lambda sql: con.execute(sql).to_arrow_table()
 
@@ -232,15 +243,16 @@ def main() -> None:
     parser.add_argument("--lock", type=Path, help="Hold this file's lock during each round")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    if args.rounds < 3 or args.runs < 1:
-        parser.error("a comparison needs at least 3 rounds and 1 run")
+    if args.rounds < 3 or args.runs < 1 or args.threads < 1:
+        parser.error("a comparison needs at least 3 rounds, 1 run and 1 thread")
+    if len({label for label, _ in args.files}) < len(args.files):
+        parser.error("every --files needs a label of its own")
     if args.max_background_cpus is not None and busy_cpu_seconds([]) is None:
         parser.error("--max-background-cpus needs /proc/stat to measure other processes, "
                      "and this system has none; run without the limit")
 
     statements = read_statements(args.statements.read_text())
-    tables = sorted({table for sql in statements.values() for table in re.findall(r"\{(\w+)\}", sql)})
-    plain = {name: re.sub(r"\{(\w+)\}", r"\1", sql) for name, sql in statements.items()}
+    tables = {label: find_tables(folder) for label, folder in args.files}
     pinned = shutil.which("numactl") is not None
     cpus = physical_cores(args.numa_node)[:args.threads] if pinned else []
     if pinned and len(cpus) < args.threads:
@@ -250,16 +262,17 @@ def main() -> None:
         "threads": args.threads, "runs": args.runs, "cpus": cpus, "host": harness.host_info(),
         "quixote_revision": args.quixote_revision, "duckdb_settings": DUCKDB.settings, "rounds": [],
     }
+    args.out.parent.mkdir(parents=True, exist_ok=True)
     answers: dict[str, pa.Table] = {}
     temporary = Path(os.environ.get("TMPDIR") or REPO_ROOT / "build" / "tmp")
     temporary.mkdir(parents=True, exist_ok=True)
 
-    def run(engine: str, folder: Path) -> dict:
+    def run(engine: str, files: str) -> dict:
         with tempfile.TemporaryDirectory(prefix="compare-sql-", dir=temporary) as scratch:
             job = Path(scratch) / "job.json"
             job.write_text(json.dumps({
-                "engine": engine, "statements": plain, "threads": args.threads, "runs": args.runs,
-                "tables": {table: table_path(folder, table) for table in tables}}))
+                "engine": engine, "statements": statements, "threads": args.threads, "runs": args.runs,
+                "tables": tables[files]}))
             # Not for long, because others may be waiting for the lock.
             background = wait_until_quiet(monitored_cpus(cpus), args.max_background_cpus, 120)
             command = [sys.executable, __file__, "--run-engine", str(job)]
@@ -276,9 +289,9 @@ def main() -> None:
 
     for number in range(1, args.rounds + 1):
         with shared_machine(args.lock, None, 0):  # So that both engines meet the same conditions.
-            for label, folder in args.files:
+            for files in tables:
                 for engine in ENGINES if number % 2 else reversed(ENGINES):
-                    record["rounds"].append({"round": number, "files": label, "engine": engine, **run(engine, folder)})
+                    record["rounds"].append({"round": number, "files": files, "engine": engine, **run(engine, files)})
                     if len({r["binary"] for r in record["rounds"] if r["engine"] == engine}) > 1:
                         raise RuntimeError(f"the binary of {engine} changed during the comparison")
                     args.out.write_text(json.dumps(record, indent=1))
