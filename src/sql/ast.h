@@ -22,6 +22,10 @@ struct Position {
 
 [[noreturn]] void Fail(Position pos, std::string message, ErrorCode code = ErrorCode::Invalid);
 
+// The tallest expression tree the recursive binder accepts: 1000 chained operators,
+// DuckDB's default max_expression_depth, have height 1001.
+inline constexpr uint32_t kMaxAstDepth = 1001;
+
 struct ExprAst;
 struct QueryAst;
 struct WindowAst;
@@ -61,12 +65,15 @@ struct ExprAst {
   Position pos{};
   std::string text;           // identifier / op / literal / function / type name / interval unit
   std::string qualifier;      // table qualifier for Column / Star
-  std::string extra;          // ESCAPE char for LIKE, or param name
+  std::string extra;          // ESCAPE char for LIKE, or the count of an Interval
   std::string_view spelling;  // original source slice for default output labels
   bool flag = false;          // negated (IsNull/Between/Like/In/Exists), distinct (Call), non-integer (Number), try (Cast), bool val
-  bool flag2 = false;         // symmetric (Between), ilike (Like), expected_bool (IsBool), fixed-point decimal (Number)
+  bool flag2 = false;         // symmetric (Between), ilike (Like), expected_bool (IsBool), fixed-point decimal (Number), IGNORE NULLS (Call)
   int64_t param_index = 0;    // 1-based parameter index for Param
   std::vector<ExprAst> args;
+  // struct_pack(name := value, ...): one entry for each of args, empty for an unnamed one.
+  // Kept here because a planner step may replace any argument with another expression.
+  std::vector<std::string> arg_names;
   std::shared_ptr<ExprAst> filter;  // aggregate FILTER (WHERE ...)
   std::shared_ptr<WindowAst> window;
   std::shared_ptr<QueryAst> subquery;
@@ -79,16 +86,31 @@ struct ExprAst {
 };
 
 struct OrderAst {
-  ExprAst expr;
+  ExprAst expr;  // a Star is ORDER BY ALL, always the only entry
   bool descending = false;
   bool nulls_first = false;  // Default NULLS LAST for both ASC and DESC (DuckDB/Quixote).
+};
+
+struct FrameBoundAst {
+  enum Kind : uint8_t { UnboundedPreceding, Preceding, CurrentRow, Following, UnboundedFollowing };
+  Position pos{};
+  Kind kind = CurrentRow;
+  std::optional<ExprAst> offset;  // for Preceding and Following
+};
+
+struct FrameAst {
+  WindowFrame::Unit unit = WindowFrame::Unit::Range;
+  FrameBoundAst start, end;
+  WindowFrame::Exclude exclude = WindowFrame::Exclude::None;
 };
 
 struct WindowAst {
   Position pos{};
   std::string ref_name;  // optional named window reference (OVER w or OVER (w ...))
+  bool extends_ref = false;  // OVER (w ...) starts a new definition; OVER w uses the named one as it is
   std::vector<ExprAst> partition_by;
   std::vector<OrderAst> order_by;
+  std::optional<FrameAst> frame;
 };
 
 struct NamedWindowAst {
@@ -100,6 +122,10 @@ struct NamedWindowAst {
 struct SelectItemAst {
   ExprAst expr;
   std::string alias;
+  // For a star: * EXCLUDE (column, ...) REPLACE (expression AS name, ...). The
+  // expressions are the star's args, where every walk over the tree finds them.
+  std::vector<ExprAst> exclude;
+  std::vector<std::string> replace;
 };
 
 enum class TableRefKind : uint8_t { Table, Subquery, Values, TableFunc, Join };
@@ -158,6 +184,7 @@ struct SetOpAst {
   std::shared_ptr<QueryAst> left;
   std::shared_ptr<QueryAst> right;
   Position pos{};
+  bool by_name = false;  // UNION [ALL] BY NAME: columns pair by name, not by position
 };
 
 struct ValuesAst {

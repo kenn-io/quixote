@@ -292,7 +292,8 @@ def write_manifest(source, artifacts, output):
             required.update("quixote/licenses/" + name for name in [
                 "adbc-LICENSE.txt", "adbc-NOTICE.txt", "arrow-LICENSE.txt",
                 "arrow-NOTICE.txt", "nanoarrow-LICENSE.txt", "nanoarrow-NOTICE.txt", "nanobind.txt",
-                "thrift-LICENSE.txt", "thrift-NOTICE.txt", "unicode-LICENSE.txt", "zstd-LICENSE.txt"])
+                "thrift-LICENSE.txt", "thrift-NOTICE.txt", "unicode-LICENSE.txt", "zstd-LICENSE.txt",
+                "brotli-LICENSE.txt"])
             required.update((Path(info).parent / "licenses" / name).as_posix() for name in ["LICENSE", "NOTICE"])
             require(required <= set(names), "wheel is missing stubs/notices")
         cells.append(dict(abi=abi, platform=platform, wheel=wheel.name,

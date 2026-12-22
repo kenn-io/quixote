@@ -2,6 +2,7 @@
 #include "set_ops.h"
 #include "window.h"
 #include "sort.h"
+#include "topk_cutoff.h"
 #include "runtime_filter.h"
 #include "scan_predicate.h"
 #include "kernels_ext.h"
@@ -552,7 +553,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
                     (projection.filtering || !plan_->predicates.empty() || filters || input_->scan->IsPositionFetch()) &&
                     (output_->internal_sink || collect_ || budget_->state()->limit / contexts >= (4u << 20)) &&
                     !plan_->aggregate && !plan_->row_limit && output_->ordered_output),
-        direct_unordered_(contexts > 1 && input_->scan && !plan_->aggregate && !collect_ &&
+        direct_unordered_((contexts > 1 || projection.cutoff) && input_->scan && !plan_->aggregate && !collect_ &&
                           !plan_->row_limit && !output_->ordered_output && output_->internal_sink),
         ordered_(contexts, scan_ahead_ ? kScanAhead : 1, resource_.get(), output_->ordered_output || plan_->row_limit.has_value()),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
@@ -1379,7 +1380,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       return InvokeResult::Finished;
     }
     std::optional<ProfileScope> work_phase;
-    if (!plan_->predicates.empty() || !runtime_filters_.empty()) {
+    if (!plan_->predicates.empty() || !runtime_filters_.empty() || output_->cutoff) {
       scan_work.runtime_filters = runtime_filters_;
       scan_work.fused_reduction = false;
       scan_work.filter_plan = plan_.get();
@@ -1596,7 +1597,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 
   template<bool spillable>
   std::optional<Work> Acquire(QueryState& query, std::size_t context, size_t remaining, bool& wake_producer) {
-    if (eof_) return {};
+    if (eof_ || import_failed_) return {};
     if (!current_ || position_ == current_->num_rows()) {
       current_.reset();
       position_ = 0;
@@ -1654,7 +1655,15 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       // A private channel already owns sealed storage on this query's budget;
       // importing it would reject narrow decimals and duplicate descriptors.
-      if (current_ && !input_->channel && !input_->source_replay && (!spillable || !replay_)) current_ = ImportBatch(budget_, resource_.get(), *current_);
+      if (current_ && !input_->channel && !input_->source_replay && (!spillable || !replay_)) {
+        // The import checks the batch. If it throws, other contexts can get here
+        // before the query stops. They must not read the rejected batch, read on
+        // or publish a result without it.
+        const auto received = std::exchange(current_, std::nullopt);
+        import_failed_ = true;
+        current_ = ImportBatch(budget_, resource_.get(), *received);
+        import_failed_ = false;
+      }
     }
     if (eof_) return {};
     auto count = std::min<uint64_t>(spillable ? remaining : 32768, current_->num_rows() - position_);
@@ -3389,6 +3398,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   uint64_t position_ = 0;
   uint64_t emitted_rows_ = 0, skipped_rows_ = 0;
   bool eof_ = false, reading_ = false, received_ready_ = false, finished_ = false, ordered_waiting_ = false;
+  bool import_failed_ = false;
 };
 struct LazyPipeline {
   std::mutex mutex;
@@ -3499,7 +3509,10 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
   if (input->scan) {
     auto bound = std::make_shared<BoundPlan>(*plan);
     SplitScanConjunctions(*bound);
-    lazy->projection = PruneInput(*bound);
+    auto* cutoff = output->cutoff.get();
+    lazy->projection = PruneInput(*bound, cutoff ? std::optional(cutoff->column) : std::nullopt);
+    lazy->projection.cutoff = cutoff;
+    lazy->projection.filtering |= cutoff != nullptr;
     input->scan->ProjectByteLengths(*bound, lazy->projection);
     lazy->projection.predicates = bound->predicates;
     lazy->projection.preserve_storage = output->internal_sink;
@@ -4068,6 +4081,28 @@ bool IsPassThroughValues(const BoundPlan& plan, const Schema& input_schema) {
   return true;
 }
 
+// Whether a sort and the limit after it run as one top-K stage. Larger offset
+// pages use a full sort followed by the streaming limit.
+bool FusesTopK(const BoundPlan& sort, const BoundPlan& limit) {
+  const auto k = limit.row_limit.value_or(0), offset = limit.row_offset;
+  return !sort.order.empty() && k && (!offset || (k <= RowOrder::run_rows && offset <= RowOrder::run_rows - k));
+}
+
+// Let a scan drop rows that a top-K directly after it would reject. The first
+// sort key must be a column the scan can bound, and no expression on a dropped
+// row may have been able to fail.
+std::shared_ptr<TopKCutoff> BindCutoff(const Input& input, const BoundPlan& scan, const BoundPlan& sort) {
+  if (!input.scan || scan.aggregate || scan.window || scan.distinct != BoundPlan::Distinct::None ||
+      scan.single_row || !scan.order.empty() || scan.row_limit || !sort.predicates.empty() ||
+      !IsPassThroughValues(sort, scan.schema)) return {};
+  const auto& key = sort.order.front();
+  const auto& value = *scan.values[key.column];
+  if (value.op != Op::Column || !TopKCutoff::Supports(value.type) || !input.scan->CanUseCutoff(value.column)) return {};
+  auto safe = [](const auto& expr) { return IsNonThrowingScanExpr(*expr); };
+  if (!std::ranges::all_of(scan.predicates, safe) || !std::ranges::all_of(scan.values, safe)) return {};
+  return std::make_shared<TopKCutoff>(value.column, value.type, key, sort.order.size() == 1);
+}
+
 bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
     const std::shared_ptr<Input>& input, const std::shared_ptr<const BoundPlan>& scan_stage,
     const std::shared_ptr<const BoundPlan>& sort_stage,
@@ -4178,7 +4213,8 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
   auto fetch_input = std::make_shared<Input>(std::move(proxy_scan));
 
   auto key_scan_ch = Channel(destination->profiler);
-  key_scan_ch->ordered_output = (contexts == 1);
+  key_scan_ch->cutoff = BindCutoff(*input, *scan_stage, *sort_stage);
+  key_scan_ch->ordered_output = contexts == 1 && !key_scan_ch->cutoff;
   auto key_topk_ch = Channel(destination->profiler);
   key_topk_ch->ordered_output = true;
   auto fetch_ch = Channel(destination->profiler);
@@ -4430,14 +4466,10 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
         continue;
       }
     }
-    const auto k = next == plans.rend() ? 0 : (*next)->row_limit.value_or(0);
-    const auto offset = next == plans.rend() ? 0 : (*next)->row_offset;
-    // Larger offset pages use a full sort followed by the streaming limit.
-    if (!stage->order.empty() && k &&
-        (!offset || (k <= RowOrder::run_rows && offset <= RowOrder::run_rows - k))) {
+    if (next != plans.rend() && FusesTopK(*stage, **next)) {
       auto top = std::make_shared<BoundPlan>(*stage);
-      top->row_limit = k + offset;
-      top->row_offset = offset;
+      top->row_limit = *(*next)->row_limit + (*next)->row_offset;
+      top->row_offset = (*next)->row_offset;
       stage = std::move(top);
       ++it;
     }
@@ -4450,10 +4482,12 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto destination = last ? output : Channel(output->profiler);
     if (!last) {
       destination->ordered_output = stage_order[std::distance(it, plans.rend()) - 1];
+      if (!filters && next != plans.rend() && std::next(next) != plans.rend() && FusesTopK(**next, **std::next(next)))
+        destination->cutoff = BindCutoff(*input, *stage, **next);
       // A multi-context scan feeding a sort or top-K directly can deliver
       // batches out of order; each batch carries its source row ordinal so
       // tie-breaking still matches source order without head-of-line blocking.
-      if (contexts > 1 && input->scan && !stage->aggregate && !stage->window && !stage->single_row &&
+      if ((contexts > 1 || destination->cutoff) && input->scan && !stage->aggregate && !stage->window && !stage->single_row &&
           stage->order.empty() && !stage->row_limit && stage->distinct == BoundPlan::Distinct::None &&
           next != plans.rend() && !(*next)->order.empty()) {
         destination->ordered_output = false;

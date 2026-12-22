@@ -1,5 +1,40 @@
 # Query measurements
 
+## TPC-H and ClickBench files with Parquet V2 encodings
+
+`prepare_parquet.py` rewrites a prepared dataset into a new directory with
+DuckDB's `PARQUET_VERSION V2`. It keeps the row order, the configured row group
+size and Zstd, and compares every value with the source before it publishes the
+directory. Pass the new directory as `--data-dir` to any runner.
+
+```sh
+uv run --no-project benchmarks/prepare_parquet.py \
+  --data-dir build/tpch-data/sf10 --out-dir build/tpch-data/sf10-v2 --threads 16
+uv run --no-project benchmarks/tpch/bench_duckdb.py \
+  --data-dir build/tpch-data/sf10-v2 --parquet-metadata-cache --out duckdb-v2.json
+```
+
+The manifest of the new directory records each column's encodings and size
+before and after. V2 stores integers, dates, timestamps and decimals as
+`DELTA_BINARY_PACKED` and strings as `DELTA_LENGTH_BYTE_ARRAY`, but only where a
+column chunk does not fit a dictionary. Neither benchmark has floating-point
+columns. The recorded sizes count column data. DuckDB 2.1 also writes larger bloom filters than 2.0, so whole files can
+grow while their columns shrink.
+
+ClickBench files prepared by `clickbench/prepare.py` come from PyArrow. To see
+the effect of the encodings alone, compare V2 with a `--parquet-version V1`
+rewrite, not with those files.
+
+To time another DuckDB release, create a separate environment and run the
+runner with its Python:
+
+```sh
+uv venv build/duckdb-dev
+uv pip install --python build/duckdb-dev duckdb==2.1.0.dev2612211253 pyarrow==26.0.0
+build/duckdb-dev/bin/python benchmarks/tpch/bench_duckdb.py \
+  --data-dir build/tpch-data/sf10-v2 --out duckdb-dev-v2.json
+```
+
 ## Numeric grouping
 
 `group_probe ENGINE ROWS CARDINALITY WORKERS CONTEXTS ITERATIONS SKEW` compares

@@ -5,6 +5,7 @@
 #include "nested.h"
 #include "spill.h"
 #include "string_ops_view.h"
+#include "topk_cutoff.h"
 #include "kernels_ext.h"
 
 #include <algorithm>
@@ -56,6 +57,14 @@ Int128 Value(Type type, const Column& column, uint64_t row) {
     case TypeId::Int64: return Load<int64_t>(column, row);
   }
   throw EngineError(ErrorCode::Internal, "unsupported sort type");
+}
+
+// Offer the worst row of a full heap to the scan. A null bounds nothing here:
+// rows on either side of it still need the operator's own comparison.
+void PublishCutoff(TopKCutoff& cutoff, const BoundPlan& plan, std::span<const Column> columns, uint64_t row,
+                   uint64_t ordinal) {
+  const auto c = plan.order.front().column;
+  if (Valid(columns[c], row)) cutoff.Tighten(Value(plan.schema.fields[c].type, columns[c], row), ordinal);
 }
 
 // Encode a low-cardinality compound ordering in one word. Batches retain the
@@ -1615,6 +1624,10 @@ class SortState {
         }
       }
     }
+    if (auto* cutoff = input_->channel->cutoff.get(); cutoff && heap.size() == *plan_->row_limit) {
+      const auto worst = heap.front();
+      PublishCutoff(*cutoff, *plan_, Columns(batches_[worst.batch]), worst.row, batch_numbers_[worst.batch] + worst.row);
+    }
     next_row_ = end;
     if (end == rows) {
       pending_.reset();
@@ -1875,7 +1888,7 @@ struct LocalTopKHeap {
   }
 
   // Returns true when pending batch is completely consumed.
-  bool Step(const BoundPlan& plan, const std::shared_ptr<QueryBudget>& budget, uint64_t limit) {
+  bool Step(const BoundPlan& plan, const std::shared_ptr<QueryBudget>& budget, uint64_t limit, TopKCutoff* cutoff) {
     const auto& batch = *pending;
     const auto rows = batch.num_rows();
     const auto end = next_row + std::min<uint64_t>(rows - next_row, RowOrder::run_rows);
@@ -1979,6 +1992,10 @@ struct LocalTopKHeap {
           if (row < end) replace();
         }
       }
+    }
+    if (cutoff && heap.size() == limit) {
+      const auto worst = heap.front();
+      PublishCutoff(*cutoff, plan, Columns(batches[worst.batch]), worst.row, worst.ordinal);
     }
     next_row = end;
     if (end < rows) return false;
@@ -2109,7 +2126,7 @@ class ParallelTopKState {
         } guard{*this};
         {
           ProfileScope scope(output_->op);
-          completed = local.Step(*plan_, budget_, limit_);
+          completed = local.Step(*plan_, budget_, limit_, input_->channel->cutoff.get());
         }
         if (!completed) {
           guard.active = false;

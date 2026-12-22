@@ -454,7 +454,7 @@ with qe.Runtime(cpu_threads=1, io_threads=1, memory_limit="4 MiB") as runtime:
         assert query.collect(max_contexts=1).num_rows == 2
         assert sum(batch.num_rows for batch in query.stream(max_contexts=1)) == 2
 libraries = [pathlib.Path(path).name for path in loaded_libraries()]
-assert not any(name.startswith(("libarrow", "libparquet", "libthrift", "libzstd"))
+assert not any(name.startswith(("libarrow", "libparquet", "libthrift", "libzstd", "libbrotli"))
                for name in libraries), libraries
 print("STANDALONE_PARQUET_QUERY_OK")
 """, fixtures / "consumer/numeric.parquet"], cwd=work, extra_env={LOADER_PATH: ""})
@@ -512,7 +512,7 @@ print(json.dumps(sorted(paths)))
         dependencies = (logs / f"{name}-dependencies.log").read_text()
         if "not found" in dependencies:
             raise RuntimeError(f"{name} has an unresolved shared dependency")
-        forbidden = ["libthrift", "libboost", "libzstd"]
+        forbidden = ["libthrift", "libboost", "libzstd", "libbrotli"]
         if name != "parquet-host-first":
             forbidden.append("libparquet")
         if name not in {"adapter", "tbb-adapter", "parquet-host-first"}:
@@ -529,8 +529,8 @@ print(json.dumps(sorted(paths)))
             run(f"{name}-private-symbols", (["dyld_info", "-exports", "-imports", binary]
                                            if MACOS else ["nm", "-D", binary]))
             symbols = (logs / f"{name}-private-symbols.log").read_text()
-            if "N6apache6thrift" in symbols or "quixote_thrift" in symbols or "parquet_format" in symbols or " ZSTD_" in symbols or " _ZSTD_" in symbols:
-                raise RuntimeError(f"{name} exposes or imports private Parquet/Thrift/Zstandard symbols")
+            if "N6apache6thrift" in symbols or "quixote_thrift" in symbols or "parquet_format" in symbols or " ZSTD_" in symbols or " _ZSTD_" in symbols or "Brotli" in symbols:
+                raise RuntimeError(f"{name} exposes or imports private Parquet/Thrift/Zstandard/Brotli symbols")
     run("toolchain", [*python_command(python), "-c", "import platform; print(platform.platform()); print(platform.python_version())"])
     for name, command in [("compiler", ["g++", "--version"]), ("cmake", ["cmake", "--version"]),
                           ("uv", ["uv", "--version"]), ("ninja", ["ninja", "--version"])]:

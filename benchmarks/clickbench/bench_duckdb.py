@@ -37,6 +37,8 @@ def main() -> None:
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--queries", help="Comma-separated query numbers or ranges, e.g. 0-10,20,28")
     parser.add_argument("--memory-limit", help="DuckDB memory_limit, e.g. 64GB (default: DuckDB's own)")
+    parser.add_argument("--parquet-metadata-cache", action="store_true",
+                        help="Set parquet_metadata_cache so repeated queries reuse Parquet footers")
     parser.add_argument("--allow-failures", action="store_true")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
@@ -44,7 +46,8 @@ def main() -> None:
     data_dir = args.data_dir.resolve()
     hits_glob = harness.hits_parquet_glob(data_dir).replace("'", "''")
     with tempfile.TemporaryDirectory(prefix="clickbench-duckdb-") as scratch:
-        config = {"threads": str(args.threads), "temp_directory": scratch}
+        config = {"threads": str(args.threads), "temp_directory": scratch,
+                  "parquet_metadata_cache": args.parquet_metadata_cache}
         if args.memory_limit:
             config["memory_limit"] = args.memory_limit
         with duckdb.connect(":memory:", config=config) as con:
@@ -69,7 +72,8 @@ def main() -> None:
         threads=args.threads,
         runs=args.runs,
         records=records,
-        settings={"memory_limit": args.memory_limit},
+        settings={"memory_limit": args.memory_limit,
+                  "parquet_metadata_cache": args.parquet_metadata_cache},
     )
     harness.write_report(report, args.out)
 

@@ -50,12 +50,13 @@ def main():
         run(*python, ROOT / "tests/python/standalone_parquet.py", ROOT / "tests/consumer/numeric.parquet")
         dependencies = set(loaded()) - baseline_libraries
         if sys.platform == "win32":
-            forbidden = ("arrow", "parquet", "thrift", "zstd", "snappy", "lz4", "tbb", "boost",
-                         "libarrow", "libparquet", "libthrift", "libzstd", "libsnappy", "liblz4",
+            forbidden = ("arrow", "parquet", "thrift", "zstd", "brotli", "snappy", "lz4", "tbb", "boost",
+                         "libarrow", "libparquet", "libthrift", "libzstd", "libbrotli", "libsnappy", "liblz4",
                          "libtbb", "libboost")
             assert not any(Path(path).name.lower().startswith(forbidden) for path in dependencies), dependencies
         else:
-            forbidden = ("libarrow", "libparquet", "libthrift", "libzstd", "libsnappy", "liblz4", "libtbb", "libboost")
+            forbidden = ("libarrow", "libparquet", "libthrift", "libzstd", "libbrotli", "libsnappy", "liblz4", "libtbb",
+                         "libboost")
             assert not any(Path(path).name.startswith(forbidden) for path in dependencies), dependencies
         print("QUIXOTE_WHEEL_BARE_OK", flush=True)
 
@@ -81,6 +82,7 @@ def main():
         run(*python, ROOT / "examples/polars_sql.py")
         run(*python, ROOT / "examples/sql_parquet.py")
         run(*python, ROOT / "examples/sql_primary_key.py")
+        run(*python, ROOT / "examples/sql_window_frames.py")
         platform_name = {"linux": "linux", "darwin": "darwin", "win32": "windows"}[sys.platform]
         counts = manifest["validate_checks"]("checks.xml", platform=platform_name)
         import pyarrow
