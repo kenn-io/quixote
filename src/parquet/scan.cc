@@ -1443,7 +1443,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
       if (context.encoded_filter && reader.CanFilterStrings()) {
         ProfileScope filter(work.filter_profile);
         context.filters.push_back(reader.FilterStrings(count, context.levels, context.mask));
-      } else if (!deferred && OutputsLength(i)) {
+      } else if (!deferred && OutputsLength(context.filters.size())) {
         context.filters.push_back(reader.ReadLengths(count, {}, context.levels, context.indices));
       } else context.filters.push_back(reader.Read(count, context.levels));
     }
