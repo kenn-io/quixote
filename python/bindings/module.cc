@@ -163,6 +163,17 @@ std::optional<Expr> OptionalExpression(nb::handle input) {
   if (input.is_none()) return std::nullopt;
   return Expression(input);
 }
+std::vector<SortKey> SortKeys(nb::handle order_by) {
+  std::vector<SortKey> keys;
+  auto add_key = [&](nb::handle key) {
+    if (nb::isinstance<nb::str>(key)) keys.push_back({nb::cast<std::string>(key)});
+    else if (nb::isinstance<SortKey>(key)) keys.push_back(nb::cast<SortKey>(key));
+    else throw nb::type_error("order keys must be names or SortKey objects");
+  };
+  if (nb::isinstance<nb::str>(order_by) || nb::isinstance<SortKey>(order_by)) add_key(order_by);
+  else if (!order_by.is_none()) for (auto key : nb::iter(order_by)) add_key(key);
+  return keys;
+}
 FrameBound FrameEdge(nb::handle offset) {
   if (offset.is_none()) return {};
   if (PyTuple_Check(offset.ptr())) {
@@ -916,6 +927,19 @@ void Bind(nb::module_& module) {
     .def("var_samp", &Expr::VarSamp)
     .def("var_pop", &Expr::VarPop)
     .def("any_value", &Expr::AnyValue)
+    .def("median", &Expr::Median,
+         "The middle value. Between two middle values it is halfway, or the lower one for strings and booleans.")
+    .def("quantile_cont", &Expr::QuantileCont, "fraction"_a,
+         "The value at a fraction from 0 to 1 of the sorted values, interpolated between two of them.")
+    .def("quantile_disc", &Expr::QuantileDisc, "fraction"_a,
+         "The first value with at least this fraction of the values at or before it.")
+    .def("string_agg", [](const Expr& e, std::string separator, nb::handle order_by) {
+      return e.StringAgg(std::move(separator), SortKeys(order_by));
+    }, "separator"_a = ",", nb::kw_only(), "order_by"_a = nb::none(),
+         "Join the non-null strings of a group. Without order_by they can come in any order.")
+    .def("list_agg", [](const Expr& e, nb::handle order_by) { return e.ListAgg(SortKeys(order_by)); },
+         nb::kw_only(), "order_by"_a = nb::none(),
+         "Collect all values of a group into a list, nulls included. Without order_by they can come in any order.")
     .def("bit_and", &Expr::BitAnd, "Combine the non-null integers of a group with a bitwise AND.")
     .def("bit_or", &Expr::BitOr, "Combine the non-null integers of a group with a bitwise OR.")
     .def("bit_xor", &Expr::BitXor, "Combine the non-null integers of a group with a bitwise XOR.")
@@ -1087,16 +1111,8 @@ void Bind(nb::module_& module) {
                       const WindowFrame* frame) {
       std::vector<Expr> functions;
       for (auto expr : expressions) functions.push_back(nb::cast<Expr>(expr));
-      std::vector<SortKey> keys;
-      auto add_key = [&](nb::handle key) {
-        if (nb::isinstance<nb::str>(key)) keys.push_back({nb::cast<std::string>(key)});
-        else if (nb::isinstance<SortKey>(key)) keys.push_back(nb::cast<SortKey>(key));
-        else throw nb::type_error("window order keys must be names or SortKey objects");
-      };
-      if (nb::isinstance<nb::str>(order_by) || nb::isinstance<SortKey>(order_by)) add_key(order_by);
-      else if (!order_by.is_none()) for (auto key : nb::iter(order_by)) add_key(key);
       return std::make_unique<PyQuery>(self.value->Window(ColumnNames(partition_by),
-          std::move(keys), std::move(functions), frame ? *frame : WindowFrame{}), self.session);
+          SortKeys(order_by), std::move(functions), frame ? *frame : WindowFrame{}), self.session);
     }, "expressions"_a, nb::kw_only(), "partition_by"_a = nb::none(), "order_by"_a = nb::none(),
        "frame"_a = nb::none(),
        "Append named window functions over a partition, optional ordering and frame.")

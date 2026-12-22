@@ -531,7 +531,7 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
     const auto other = expr.otherwise ? Evaluate(scratch, *expr.otherwise, batch, begin, count, selection, narrow_decimals) : Vector{};
     // Substrings, trims and conditional arms can borrow a descendant's bytes.
     if (!expr.type.has_byte_offsets() || OwnsStringBytes(expr.op)) scratch.next = slot + 1;
-    return EvaluateExprOp(expr, left, right, other, count, selection, scratch.slots[slot]);
+    return EvaluateExprOp(expr, left, right, other, count, selection, scratch.slots[slot], scratch.query);
   }
   // Recursion may move descriptors, but never the payloads in their PMR vectors.
   auto& output = scratch.slots[slot];

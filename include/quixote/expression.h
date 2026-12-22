@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <variant>
+#include <vector>
 #include "quixote/batch.h"
 
 namespace quixote {
@@ -22,6 +23,11 @@ struct InValue : std::variant<std::monostate, int64_t, uint64_t, std::string, Bi
   template <std::unsigned_integral T>
     requires (sizeof(T) < sizeof(uint64_t))
   InValue(T value) : variant(std::in_place_type<uint64_t>, value) {}
+};
+struct SortKey {
+  std::string name;
+  bool descending = false;
+  bool nulls_first = false;
 };
 class QUIXOTE_EXPORT Expr {
  public:
@@ -45,6 +51,16 @@ class QUIXOTE_EXPORT Expr {
   Expr VarSamp() const;
   Expr VarPop() const;
   Expr AnyValue() const;
+  // The middle value, or halfway between the two middle ones where the type allows it.
+  Expr Median() const;
+  // The value below which `fraction` of the values lie, from 0 to 1. The continuous
+  // form interpolates between two values, the discrete one returns a value of the input.
+  Expr QuantileCont(double fraction) const;
+  Expr QuantileDisc(double fraction) const;
+  // The non-null strings of a group joined into one, or all values of a group as a list.
+  // Without an order the values can come in any.
+  Expr StringAgg(std::string separator = ",", std::vector<SortKey> order_by = {}) const;
+  Expr ListAgg(std::vector<SortKey> order_by = {}) const;
   Expr Greater(Expr other) const;
   Expr GreaterEqual(Expr other) const;
   Expr Multiply(Expr other) const;

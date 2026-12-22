@@ -88,11 +88,11 @@ in batches. Register the query under a name to use it in SQL as often as you lik
 --8<-- "examples/cpp/table_source.cc"
 ```
 
-The program prints `events=5` and `latest=99`. The first query asks for column
-`n` only and the second for `id` only. A query that just counts rows asks for no
-columns: return batches with the right number of rows and no columns. If you
-already have an Arrow C Stream of the requested columns, return
-`ImportStream(&stream)` instead of writing a class.
+The program prints `events=5` and `largest=990`. The first query asks for column
+`id` from 95 on, so the source starts there. The second asks for column `n` of
+every row. A query that just counts rows asks for no columns: return batches with
+the right number of rows and no columns. If you already have an Arrow C Stream of
+the requested columns, return `ImportStream(&stream)` instead of writing a class.
 
 - **When it runs.** Planning, `Explain()` and `LIMIT 0` do not call `open`. Each
   execution calls it at most once, even if the query names the table twice, so
@@ -100,7 +100,16 @@ already have an Arrow C Stream of the requested columns, return
   `FromSource` twice for the same data, you get two tables, and a query that reads
   both opens both. Two queries that run together each call `open`, possibly at the
   same time.
-- **Filters.** Return every row. Quixote applies the filters itself.
+- **Filters.** Quixote filters every row itself, so you can return all of them. To
+  send less, use `request.ranges`. Each entry has a `column`, which is a position in
+  the registered schema, and a `min`, a `max` or both. Values equal to `min` or
+  `max` are inside the range. You may leave out rows that are outside a range or
+  have a null in that column, but no others. Ranges come from comparisons of an
+  integer or date column with constants, such as `id >= 95` or `BETWEEN`. Dates are
+  numbers here: days since 1970 for Date32 and milliseconds for Date64. Many
+  filters give no range. Examples are a filter with `OR`, a filter on a UInt64
+  column, a filter that follows one that can fail, and different filters in a query
+  that reads the table twice.
 - **Waiting.** `open` and `Next()` run on an I/O thread, so a slow source does
   not stop computation. It does keep that thread from reading Parquet files.
   Raise `RuntimeOptions::io_threads` if sources wait often.

@@ -129,6 +129,12 @@ enum class Op {
   VarSamp,
   VarPop,
   AnyValue,
+  // All values of a group as one binary value, and the aggregates that read it; see collected.h.
+  Collect,
+  QuantileCont,
+  QuantileDisc,
+  StringAgg,
+  ListAgg,
   RowNumber,
   Rank,
   DenseRank,
@@ -185,6 +191,7 @@ inline bool OwnsStringBytes(Op op) {
     case Op::Md5:
     case Op::Concat:
     case Op::ConcatWs:
+    case Op::StringAgg:
       return true;
     default:
       return false;
@@ -248,6 +255,12 @@ struct ExprAccess {
   static Expr RoundingCast(Expr expr, Type type, bool try_cast = false);
   static Expr SumDistinct(Expr value);
   static Expr AvgDistinct(Expr value);
+  static Expr Quantile(Expr value, Op op, Int128 numerator, int scale, int64_t flags);
+  static Expr Collect(Expr value);
+  struct OrderKey { Expr value; bool descending = false, nulls_first = false; };
+  // string_agg or list of `value` over the rows where `condition`, if any, is true.
+  static Expr OrderedAggregate(Op op, Expr value, std::vector<OrderKey> order, std::string separator = {},
+                               bool distinct = false, std::optional<Expr> condition = {});
 };
 struct RegexProgram;
 struct BoundExpr {
@@ -349,5 +362,8 @@ struct ScanProjection {
 // Predicates and values are remapped to their respective input column lists.
 // A column named as `first_filter` takes the first filter slot if a predicate reads it.
 ScanProjection PruneInput(BoundPlan& plan, std::optional<size_t> first_filter = {});
+// Turn each ByteLength of a string column that nothing else reads into an Int64
+// column, and list the columns whose output slots must then receive lengths.
+void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection);
 
 }  // namespace quixote::detail

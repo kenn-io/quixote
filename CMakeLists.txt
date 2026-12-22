@@ -81,7 +81,7 @@ if(QUIXOTE_TASK_TRACE)
 endif()
 
 add_library(quixote_core STATIC src/error.cc src/memory.cc src/batch.cc src/nested.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
-  src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/table_source.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/window_frame.cc src/join.cc src/join_lookup.cc src/runtime_filter.cc src/swiss_table.cc
+  src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/table_source.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/join_lookup.cc src/runtime_filter.cc src/swiss_table.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc
   src/kernels_ext.cc src/expr_ops.cc src/regex_engine.cc src/string_ops.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
   src/digest.cc src/sql/text_functions.cc
@@ -233,8 +233,10 @@ if(QUIXOTE_BUILD_PARQUET)
     src/vendor/thrift/transport/TTransportException.cpp
     src/vendor/thrift/transport/TBufferTransports.cpp)
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_sources(quixote_parquet PRIVATE src/parquet/rle_avx2.cc src/parquet/write_avx2.cc)
-    set_source_files_properties(src/parquet/rle_avx2.cc src/parquet/write_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2")
+    target_sources(quixote_parquet PRIVATE src/parquet/rle_avx2.cc src/parquet/delta_avx2.cc src/parquet/write_avx2.cc)
+    set_source_files_properties(src/parquet/rle_avx2.cc src/parquet/delta_avx2.cc src/parquet/write_avx2.cc
+      PROPERTIES COMPILE_OPTIONS "-mavx2")
+    set_source_files_properties(src/parquet/delta.cc PROPERTIES COMPILE_DEFINITIONS QUIXOTE_HAS_DELTA_AVX2=1)
     set_source_files_properties(src/parquet/rle.cc src/parquet/column.cc PROPERTIES
       COMPILE_DEFINITIONS QUIXOTE_HAS_RLE_AVX2=1)
   endif()
@@ -297,6 +299,18 @@ if(QUIXOTE_BUILD_PARQUET)
     target_link_libraries(parquet_decode_test PRIVATE Quixote::parquet)
     add_test(NAME parquet_decode COMMAND parquet_decode_test)
     set_tests_properties(parquet_decode PROPERTIES LABELS parquet TIMEOUT 10)
+    foreach(variant native portable)
+      set(target parquet_delta_${variant}_test)
+      add_executable(${target} tests/native/parquet_delta_test.cc)
+      target_include_directories(${target} PRIVATE src tests/support)
+      target_link_libraries(${target} PRIVATE Quixote::parquet)
+      if(variant STREQUAL "portable")
+        target_sources(${target} PRIVATE src/parquet/delta.cc)
+        target_compile_definitions(${target} PRIVATE QUIXOTE_MASKS_PORTABLE=1)
+      endif()
+      add_test(NAME parquet_delta_${variant} COMMAND ${target})
+      set_tests_properties(parquet_delta_${variant} PROPERTIES LABELS parquet TIMEOUT 60)
+    endforeach()
     add_executable(brotli_codec_test tests/native/brotli_codec_test.cc)
     target_include_directories(brotli_codec_test PRIVATE src tests/support)
     target_link_libraries(brotli_codec_test PRIVATE Quixote::parquet)

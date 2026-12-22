@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "sql/ast.h"
 #include "sql/catalog.h"
+#include "sql/planner_internal.h"
 #include "sql/types.h"
 #include "quixote/error.h"
 #include <algorithm>
@@ -1191,10 +1192,10 @@ class Parser {
       CountChain(links, Peek().pos);
       const Position p = Peek().pos;
       std::optional<JoinType> jt;
-      if (MatchKw("natural")) Fail(p, "NATURAL JOIN is not supported", ErrorCode::NotImplemented);
+      const bool natural = MatchKw("natural");
       if (AtAsofOrPositionalJoin())
         Fail(p, AtKw("asof") ? "ASOF JOIN is not supported" : "POSITIONAL JOIN is not supported", ErrorCode::NotImplemented);
-      if (MatchKw("cross")) {
+      if (!natural && MatchKw("cross")) {
         ExpectKw("join");
         jt = JoinType::Cross;
       } else if (MatchKw("inner")) {
@@ -1220,6 +1221,8 @@ class Parser {
       } else if (MatchKw("anti")) {
         ExpectKw("join");
         jt = JoinType::LeftAnti;
+      } else if (natural) {
+        Fail(Peek().pos, "expected JOIN after NATURAL");
       } else {
         break;
       }
@@ -1231,7 +1234,8 @@ class Parser {
       j->left = std::move(left);
       j->right = std::move(right);
       FinalizeJoin(*j);
-      if (*jt != JoinType::Cross) {
+      j->natural = natural;
+      if (*jt != JoinType::Cross && !natural) {
         if (MatchKw("on")) {
           j->on = ParseExpr();
         } else if (MatchKw("using")) {
@@ -2255,12 +2259,28 @@ class Parser {
             call.args.push_back(ParseExpr());
           }
         } while (MatchSym(","));
+        if (MatchKw("order")) {
+          ExpectKw("by");
+          ParseAggregateOrder(call);
+        }
         if ((AtKw("ignore") || AtKw("respect")) && AtKw("nulls", 1)) {
           nulls_pos = Peek().pos;
           call.flag2 = Advance().folded == "ignore";
           Advance();
         }
       }
+      ExpectSym(")");
+    }
+    if (AtKw("within") && AtKw("group", 1)) {
+      if (!call.order_flags.empty()) Fail(Peek().pos, "an aggregate takes one ORDER BY clause");
+      if (!call.text.starts_with("percentile_") && call.text != "listagg" && call.text != "string_agg")
+        Fail(Peek().pos, "WITHIN GROUP is not supported for " + call.text, ErrorCode::NotImplemented);
+      Advance();
+      Advance();
+      ExpectSym("(");
+      ExpectKw("order");
+      ExpectKw("by");
+      ParseAggregateOrder(call);
       ExpectSym(")");
     }
     if (MatchKw("filter")) {
@@ -2283,9 +2303,27 @@ class Parser {
       }
       call.window = std::move(win);
     }
+    if (!call.order_flags.empty()) {
+      if (call.window) Fail(p, "ORDER BY among the arguments of a window function is not supported", ErrorCode::NotImplemented);
+      if (!IsAggregateName(call.text)) Fail(p, "ORDER BY among the arguments of " + call.text + ", which is not an aggregate");
+    }
     if (nulls_pos && !call.window) Fail(*nulls_pos, "IGNORE NULLS and RESPECT NULLS require an OVER clause");
     FinalizeExpr(call);
     return call;
+  }
+
+  // The ORDER BY expressions of an aggregate follow its arguments.
+  void ParseAggregateOrder(ExprAst& call) {
+    do {
+      call.args.push_back(ParseExpr());
+      int flags = MatchKw("desc") ? 1 : 0;
+      if (!flags) MatchKw("asc");
+      if (MatchKw("nulls")) {
+        if (MatchKw("first")) flags += 2;
+        else if (!MatchKw("last")) Fail(Peek().pos, "expected FIRST or LAST after NULLS");
+      }
+      call.order_flags.push_back(static_cast<char>('0' + flags));
+    } while (MatchSym(","));
   }
 
   WindowAst ParseWindowSpec() {
