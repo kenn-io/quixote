@@ -114,7 +114,7 @@ def test_subquery_in_on_cannot_name_a_table_before_it(session, subquery):
 def test_where_that_condition_can_go(session, db, before, after):
     on = "EXISTS (SELECT 1 FROM u x WHERE x.k + 1 = t.w)"
     rows = sorted(db.sql(f"SELECT a.k, b.w FROM {before.format(on=on)}").fetchall(), key=str)
-    with pytest.raises(NotImplementedError, match="move the condition to the ON of the join with that table, or to WHERE after a comma"):
+    with pytest.raises(NotImplementedError, match="to the ON of the join with that table, or to WHERE if no outer join is around it"):
         session.sql(f"SELECT a.k, b.w FROM {before.format(on=on)}")
     ours = pa.table(session.sql(f"SELECT a.k, b.w FROM {after.format(on=on)}").collect()).to_pylist()
     assert rows and sorted((tuple(r.values()) for r in ours), key=str) == rows

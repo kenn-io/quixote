@@ -431,7 +431,7 @@ is refused too.
   joined later. Among inner joins it can also belong to a table before them, as in
   `FROM t, a JOIN b ON a.k = t.k`. A subquery in `ON` cannot name such a table, as
   in PostgreSQL. Move the condition to the `ON` of the join with that table, or to
-  `WHERE` after a comma.
+  `WHERE` if no outer join is around it.
 - `NATURAL JOIN` joins on every column name the two tables share. When they share
   none it is an error, as in DuckDB, where PostgreSQL returns every pair. `*` shows
   the shared columns first, as `USING` does and as PostgreSQL does. DuckDB leaves
