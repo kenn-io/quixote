@@ -9,6 +9,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 import quixote as qe
+from parquet_footer import set_codec
 from runtime_factory import make_runtime
 
 pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
@@ -173,7 +174,9 @@ def test_projection_from_wide_flat_schema(tmp_path):
         "flag": [True, False, None, True, False],
         "narrow": pa.array(range(5), type=pa.uint32()),
     }), path, row_group_size=2, use_dictionary=True,
-        compression={"note": "brotli", "value": "zstd", "price": "brotli", "day": "NONE", "flag": "NONE", "narrow": "NONE"})
+        compression={"note": "lz4", "value": "zstd", "price": "lz4", "day": "NONE", "flag": "NONE", "narrow": "NONE"})
+    for column in ("note", "price"):
+        set_codec(path, column, 3)  # LZO
     with make_runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime) as session:
         scan = session.scan_parquet(str(path), columns=["day", "value"])
         all_values = pa.table(scan.collect())
@@ -191,9 +194,9 @@ def test_projection_from_wide_flat_schema(tmp_path):
         assert pa.table(session.scan_parquet(path, columns=["flag"]).collect())["flag"].to_pylist() == [
             True, False, None, True, False]
         for columns in (["note"], ["price"]):
-            with pytest.raises(NotImplementedError):
+            with pytest.raises(NotImplementedError, match="unsupported Parquet compression codec LZO"):
                 session.scan_parquet(str(path), columns=columns).collect()
-        with pytest.raises(NotImplementedError):
+        with pytest.raises(NotImplementedError, match="unsupported Parquet compression codec LZO"):
             session.scan_parquet(str(path)).collect()
         for columns in (["missing"], ["value", "value"]):
             with pytest.raises(ValueError):
@@ -1016,14 +1019,15 @@ def test_disjunction_of_string_keys_keeps_branch_conditions(tmp_path):
 def test_grouped_semi_join_keeps_outer_payload_unopened(tmp_path):
     path = tmp_path / "sales.parquet"
     pq.write_table(pa.table({"k": [1, 3], "qty": [4, 5], "price": [10, 20]}), path,
-                   compression={"k": "zstd", "qty": "zstd", "price": "brotli"})
+                   compression={"k": "zstd", "qty": "zstd", "price": "lz4"})
+    set_codec(path, "price", 3)  # LZO
     with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
         parts = session.from_arrow(pa.table({"k": [2]}))
         sales = session.scan_parquet(path, columns=["k", "qty"])
         matched = sales.join(parts, "k", how="semi").group_by("k").agg(qe.col("qty").avg())
         outer = session.scan_parquet(path, columns=["k", "qty", "price"])
         assert outer.join(matched, "k").collect().num_rows == 0
-        with pytest.raises(NotImplementedError, match="unsupported Parquet compression"):
+        with pytest.raises(NotImplementedError, match="unsupported Parquet compression codec LZO"):
             outer.collect()
 
 

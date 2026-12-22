@@ -7,6 +7,7 @@
 #include "batch.h"
 #include "page.h"
 #include "block_codec.h"
+#include "brotli_codec.h"
 #include "gzip_codec.h"
 #include <unordered_map>
 
@@ -143,6 +144,7 @@ class ColumnReader {
   ZstdDecoder& decoder_;
   parquet_block::Decoder block_decoder_;
   std::shared_ptr<parquet_gzip::Decoder> gzip_;
+  std::shared_ptr<parquet_brotli::Decoder> brotli_;
   DecodedPages* pages_;
   bool save_pages_;
   int64_t page_offset_ = 0;

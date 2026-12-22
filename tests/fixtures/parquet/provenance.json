@@ -19,6 +19,18 @@
       "writer": "parquet-cpp-arrow version 26.0.0"
     },
     {
+      "name": "arrow-v1-brotli",
+      "outcome": "values",
+      "sha256": "4c392316bb3866f17eb4b861c6f8ef457b93ec9891bb0cf192080b3f781ce215",
+      "writer": "parquet-cpp-arrow version 26.0.0"
+    },
+    {
+      "name": "arrow-v2-brotli",
+      "outcome": "values",
+      "sha256": "684c49347b6bb338dfec76b1b9406c65b92d9c5a25213f6d179922cb18202bc5",
+      "writer": "parquet-cpp-arrow version 26.0.0"
+    },
+    {
       "name": "arrow-required-dictionary-payload",
       "outcome": "values",
       "sha256": "fc9ff2a080d01495a7d5b7bdfe4245ac201ff1e794b3a241c47ca0fa63f8c8c7",

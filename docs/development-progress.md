@@ -15,7 +15,7 @@ Parquet files with Python (`quixote-engine`) and C++20 APIs.
 - **Standalone Parquet I/O**: V1/V2 reader and V2 writer for flat and nested
   columns without linking `libarrow` or `libparquet`; supports uncompressed,
   Zstd, Snappy, LZ4_RAW, and Gzip compression, plus row-group and page-index
-  pruning.
+  pruning. The reader also accepts Brotli.
 - **Runtime, memory, and spilling**: work-stealing CPU thread pool with bounded
   fairness, lock-free memory accounting, optional disk spilling for sorts,
   Grace hash joins, grouped aggregates, and set operations, and `QueryProfile`

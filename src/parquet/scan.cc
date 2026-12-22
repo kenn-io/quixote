@@ -471,6 +471,7 @@ class Plan final : public ScanPlan {
       rows += group.rows;
       smallest_group = std::min<uint64_t>(smallest_group, group.rows);
       WorkingBound bytes(cap), pages(cap);
+      uint64_t brotli = 0;  // A context decodes one page at a time.
       for (size_t i : projection.outputs) {
         const auto& column = group.columns[i];
         if (column.external || column.encrypted || !column.supported_encoding ||
@@ -496,8 +497,11 @@ class Plan final : public ScanPlan {
           bytes.Add(std::min<int64_t>(32768, group.rows), 3 * (sizeof(Int128) + 1));
         }
         if (column.codec == Codec::Gzip) bytes.Add(2, sizeof(parquet_gzip::Decoder));
+        if (column.codec == Codec::Brotli)
+          brotli = std::max(brotli, parquet_brotli::WorkspaceBound(column.uncompressed_bytes));
         bytes.Add(3, sizeof(ColumnCursor) + 2 * sizeof(Column));
       }
+      bytes.Add(brotli);
       bytes.Add(pages.bytes());
       largest = std::max(largest, bytes.bytes());
       largest_pages = std::max(largest_pages, pages.bytes());
