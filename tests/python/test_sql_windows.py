@@ -382,8 +382,6 @@ def test_named_window_matches_duckdb():
              ValueError, "cannot override ORDER BY"),
             ("SELECT id, (SELECT sum(amount) OVER w FROM sales LIMIT 1) FROM sales WINDOW w AS (ORDER BY id)",
              ValueError, "does not exist"),
-            ("SELECT id, sum(amount) OVER w FROM sales WINDOW w AS (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)",
-             NotImplementedError, "custom window frame"),
             ("SELECT id, sum(amount) OVER FROM sales",
              ValueError, "expected window name"),
             ("SELECT sum(amount) OVER w FROM sales WINDOW w AS (ORDER BY rank() OVER w)",

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "expression.h"
 #include "regex_engine.h"
-#include "window.h"
+#include "window_frame.h"
 #include "kernels_ext.h"
 
 #include <algorithm>
@@ -1713,13 +1713,25 @@ size_t WindowValueColumn(BoundPlan& projected, const Binding& value) {
 }
 }  // namespace
 
+namespace {
+size_t SortColumn(const Schema& schema, const std::string& name) {
+  const auto it = std::ranges::find(schema.fields, name, &Field::name);
+  if (it == schema.fields.end()) throw EngineError(ErrorCode::Invalid, "unknown field: " + name);
+  return static_cast<size_t>(it - schema.fields.begin());
+}
+}  // namespace
+
 BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& partitions,
-                     const std::vector<SortKey>& order, const std::vector<Expr>& expressions) {
+                     const std::vector<SortKey>& order, const std::vector<Expr>& expressions,
+                     const WindowFrame& frame) {
   if (expressions.empty()) throw EngineError(ErrorCode::Invalid, "window requires expressions");
   auto projected = StageInput(input);
   const auto source = BindInput(input.schema);
   auto result = BindInput(input.schema);
   auto window = std::make_shared<WindowPlan>();
+  std::vector<Type> order_types;
+  for (const auto& key : order) order_types.push_back(input.schema.fields[SortColumn(input.schema, key.name)].type);
+  const auto bound_frame = BindFrame(frame, order_types);
   for (const auto& expression : expressions) {
     const auto& alias = ExprAccess::Get(expression);
     if (alias.op != Op::Alias || alias.name.empty())
@@ -1728,8 +1740,10 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
     WindowFunction fn{node.op};
     Field field{alias.name, Type::Int64, false, {}};
     const bool navigation = node.op == Op::Lag || node.op == Op::Lead;
-    if (navigation || node.op == Op::Sum || node.op == Op::Avg || node.op == Op::Count ||
-        node.op == Op::Min || node.op == Op::Max) {
+    const bool reads_frame = node.op == Op::FirstValue || node.op == Op::LastValue || node.op == Op::NthValue;
+    if (!navigation && node.op != Op::Rank && node.op != Op::DenseRank && node.op != Op::RowNumber)
+      fn.frame = bound_frame;
+    if (navigation || reads_frame || (IsAggregate(node.op) && node.op != Op::CountRows)) {
       auto value = Bind(*node.left, source, false);
       fn.column = WindowValueColumn(projected, value);
       if (navigation) {
@@ -1738,18 +1752,35 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
         field.type = value.field.type;
         field.nullable = value.field.nullable || (!node.right && fn.offset != 0);
         fn.fallback = NavigationDefault(node, source, field.type);
-      } else if (node.op == Op::Sum && value.field.type == Type::Boolean) {
-        field.type = Type::Decimal128(38, 0);
+        fn.ignore_nulls = node.length != 0;
+      } else if (reads_frame || node.op == Op::AnyValue) {
+        // Any value will do, so take the first one in the frame.
+        if (node.op == Op::AnyValue) fn.op = Op::FirstValue;
+        if (node.op == Op::NthValue && node.value < 1)
+          throw EngineError(ErrorCode::Invalid, "nth_value counts rows from one");
+        fn.offset = static_cast<uint64_t>(node.value);
+        fn.ignore_nulls = node.op == Op::AnyValue || node.length != 0;
+        field.type = value.field.type;
         field.nullable = true;
       } else {
-        auto aggregate = Bind(node, source, true);
-        field.type = aggregate.field.type;
-        field.nullable = aggregate.field.nullable;
-        if (node.op == Op::Sum && field.type.integer_bits()) field.type = Type::Decimal128(38, 0);
-        fn.aggregate = std::move(aggregate.expr);
+        // A distinct aggregate has the type and the final step of its base aggregate.
+        ExprNode base = node;
+        base.op = BaseAggregateOp(node.op);
+        if (IsDistinctAggregate(node.op) && value.field.type.is_nested())
+          throw EngineError(ErrorCode::Type, "nested distinct values are unsupported");
+        if (base.op == Op::Sum && value.field.type == Type::Boolean) {
+          field.type = Type::Decimal128(38, 0);
+          field.nullable = true;
+        } else {
+          auto aggregate = Bind(base, source, true);
+          field.type = aggregate.field.type;
+          field.nullable = aggregate.field.nullable;
+          if (base.op == Op::Sum && field.type.integer_bits()) field.type = Type::Decimal128(38, 0);
+          fn.aggregate = std::move(aggregate.expr);
+        }
       }
-    } else if (node.op != Op::Rank && node.op != Op::DenseRank && node.op != Op::RowNumber &&
-               node.op != Op::CountRows) {
+    } else if (!IsAggregate(node.op) && node.op != Op::Rank && node.op != Op::DenseRank &&
+               node.op != Op::RowNumber) {
       throw EngineError(ErrorCode::Invalid, "expected a window function or aggregate");
     }
     result.schema.fields.push_back(std::move(field));
@@ -1779,12 +1810,10 @@ BoundPlan BindSort(const BoundPlan& input, const std::vector<SortKey>& keys) {
   if (keys.empty()) throw EngineError(ErrorCode::Invalid, "sort requires at least one key");
   auto plan = StageInput(input);
   for (const auto& key : keys) {
-    const auto it = std::find_if(input.schema.fields.begin(), input.schema.fields.end(),
-        [&](const Field& field) { return field.name == key.name; });
-    if (it == input.schema.fields.end()) throw EngineError(ErrorCode::Invalid, "unknown field: " + key.name);
-    if (it->type.is_nested()) throw EngineError(ErrorCode::Type, "nested sort keys are unsupported");
-    plan.order.push_back({static_cast<std::size_t>(it - input.schema.fields.begin()),
-                          key.descending, key.nulls_first});
+    const auto column = SortColumn(input.schema, key.name);
+    if (input.schema.fields[column].type.is_nested())
+      throw EngineError(ErrorCode::Type, "nested sort keys are unsupported");
+    plan.order.push_back({column, key.descending, key.nulls_first});
   }
   return plan;
 }

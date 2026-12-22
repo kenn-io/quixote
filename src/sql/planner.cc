@@ -1233,9 +1233,11 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
         added_temp = true;
       }
     }
+    std::optional<Type> order_type;
     for (const auto& oe : wb.spec->order_by) {
       auto bv = BindExpr(st, oe.expr, rel.columns);
       if (bv.is_untyped_null) bv = DefaultUntypedNull(st, std::move(bv), Type::Int32);
+      if (!order_type) order_type = bv.type;
       std::string col_name;
       if (detail::ExprAccess::Get(bv.expr).op == detail::Op::Column) {
         col_name = detail::ExprAccess::Get(bv.expr).name;
@@ -1246,8 +1248,9 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
       }
       order_keys.push_back({std::move(col_name), oe.descending, oe.nulls_first});
     }
+    auto frame = BindWindowFrame(st, *wb.spec, rel.columns, order_type);
     if (added_temp) rel.query = rel.query.Select(std::move(pre_proj));
-    rel.query = rel.query.Window(std::move(part_names), std::move(order_keys), {wb.win_expr});
+    rel.query = rel.query.Window(std::move(part_names), std::move(order_keys), {wb.win_expr}, std::move(frame));
     rel.columns.push_back({"", "", wb.physical, detail::FoldAscii(wb.physical), wb.physical, wb.result_type, true, true});
     if (added_temp) {
       std::vector<Expr> clean;
@@ -1911,7 +1914,10 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       if (!spec.order_by.empty() && !base.order_by.empty()) {
         Fail(spec.pos, "cannot override ORDER BY clause of window '" + spec.ref_name + "'");
       }
+      if (!spec.extends_ref) return base;
+      if (base.frame) Fail(spec.pos, "cannot copy window '" + spec.ref_name + "' because it has a frame clause");
       WindowAst merged;
+      merged.frame = spec.frame;
       merged.pos = spec.pos;
       merged.partition_by = !spec.partition_by.empty() ? spec.partition_by : base.partition_by;
       merged.order_by = !spec.order_by.empty() ? spec.order_by : base.order_by;
@@ -3977,7 +3983,17 @@ void RecordParquetParamExpr(PlannerState& st, const ExprAst& expr) {
 void CollectUnboundQueryConstraints(PlannerState& st, const QueryAst& q);
 
 void CollectUnboundExprConstraints(PlannerState& st, const ExprAst& ast,
-                                   std::optional<Type> expected = std::nullopt) {
+                                   std::optional<Type> expected = std::nullopt);
+
+void CollectUnboundFrameConstraints(PlannerState& st, const FrameAst& frame) {
+  const bool counts = frame.unit != WindowFrame::Unit::Range;
+  for (const auto* bound : {&frame.start, &frame.end}) {
+    if (bound->offset)
+      CollectUnboundExprConstraints(st, *bound->offset, counts ? std::optional(Type(Type::Int64)) : std::nullopt);
+  }
+}
+
+void CollectUnboundExprConstraints(PlannerState& st, const ExprAst& ast, std::optional<Type> expected) {
   if (ast.subquery) {
     CollectUnboundQueryConstraints(st, *ast.subquery);
     for (const auto& a : ast.args) CollectUnboundExprConstraints(st, a);
@@ -3995,6 +4011,7 @@ void CollectUnboundExprConstraints(PlannerState& st, const ExprAst& ast,
   if (ast.window) {
     for (const auto& p : ast.window->partition_by) CollectUnboundExprConstraints(st, p);
     for (const auto& o : ast.window->order_by) CollectUnboundExprConstraints(st, o.expr);
+    if (ast.window->frame) CollectUnboundFrameConstraints(st, *ast.window->frame);
   }
 }
 
@@ -4042,6 +4059,7 @@ void CollectUnboundQueryConstraints(PlannerState& st, const QueryAst& q) {
     for (const auto& nw : sel->windows) {
       for (const auto& p : nw.spec.partition_by) CollectUnboundExprConstraints(st, p);
       for (const auto& o : nw.spec.order_by) CollectUnboundExprConstraints(st, o.expr);
+      if (nw.spec.frame) CollectUnboundFrameConstraints(st, *nw.spec.frame);
     }
     if (sel->qualify) CollectUnboundExprConstraints(st, *sel->qualify, Type::Boolean);
   } else if (const auto* setop = std::get_if<SetOpAst>(&q.body)) {

@@ -3,11 +3,28 @@
 #include "pipeline.h"
 
 namespace quixote::detail {
+struct FrameEdge {
+  enum Kind : uint8_t { Unbounded, CurrentRow, Offset } kind = Unbounded;
+  // For an offset, positive after the current row in sort order. A distance counts rows,
+  // peer groups or units of an exact order key, `real` applies to a floating-point key,
+  // and a date or timestamp key that moves by calendar months has `months` alone.
+  Int128 distance = 0;
+  double real = 0;
+  int64_t months = 0;
+};
+struct BoundFrame {
+  WindowFrame::Unit unit = WindowFrame::Unit::Range;
+  FrameEdge start, end{FrameEdge::CurrentRow};
+  WindowFrame::Exclude exclude = WindowFrame::Exclude::None;
+};
 struct WindowFunction {
   Op op;
   size_t column = 0;
   uint64_t offset = 0;
   std::shared_ptr<const BoundExpr> fallback, aggregate;
+  // Null for the default frame, from the start of the partition through the current row's peers.
+  std::shared_ptr<const BoundFrame> frame;
+  bool ignore_nulls = false;
 };
 struct WindowPlan {
   std::vector<BoundPlan::OrderKey> keys;
@@ -17,6 +34,9 @@ struct WindowPlan {
   // leaves partition/order/function-only columns interleaved before them.
   std::vector<size_t> pass_through;
 };
+// A frame keeps partial results for this many rows at a time, as a power of two.
+// Tests lower it on the thread that starts a query.
+inline thread_local unsigned window_frame_block_bits = 12;
 Invocation MakeWindowPipeline(std::shared_ptr<Input>, std::shared_ptr<const BoundPlan>,
                               std::shared_ptr<OutputState>, size_t contexts = 1);
 }  // namespace quixote::detail
