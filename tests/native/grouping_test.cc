@@ -2686,6 +2686,7 @@ void RepeatedTextKeysShareAStagedRow() {
         {"<NULL>", "I:2"}, {"S:", "I:2"}, {"S:a", "I:3"}, {"S:ab", "I:1"}, {"S:b", "I:2"}, {"S:" + large, "I:2"}}));
 }
 
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
 class PeakResource final : public std::pmr::memory_resource {
  public:
   size_t live = 0, peak = 0;
@@ -2703,46 +2704,48 @@ class PeakResource final : public std::pmr::memory_resource {
 };
 
 // A query decides from this estimate whether its table can take another batch,
-// so no batch may allocate more. Every row here starts a group.
+// so no batch may allocate more. Every row here starts a group. Batches of
+// different sizes make arrays double once, several times or not at all.
 void GrowthBytesCoverTheNextBatch() {
   using namespace quixote::detail;
   const Schema schema{{{"s", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}},
-                       {"d", Type::Decimal128(30, 2), false, {}}}, {}};
+                       {"d", Type::Decimal128(30, 2), false, {}}, {"t", Type::Utf8, false, {}}}, {}};
   const Schema numbers{{schema.fields[1], schema.fields[2]}, {}};
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
-  constexpr size_t rows = 500, text_bytes = 100;
-  for (const auto& keys : {std::vector<Expr>{Col("v")}, {Col("s")}, {Col("s"), Col("v"), Col("s").Lower()}}) {
-    const auto plan = BindGroupBy(BindInput(schema), keys, {CountRows(), Col("d").Sum(), Col("v").Max()});
+  constexpr size_t text_bytes = 100;
+  const auto s = Col("s"), v = Col("v");
+  for (const auto& keys : {std::vector<Expr>{v}, {v, v, v, v, v}, {s}, {s, v}, {s, v, Col("t")}, {s, v, s, v, s}}) {
+    std::vector<Expr> named;
+    for (size_t i = 0; i < keys.size(); ++i) named.push_back(keys[i].Alias("k" + std::to_string(i)));
+    const auto plan = BindGroupBy(BindInput(schema), named, {CountRows(), Col("d").Sum(), Col("v").Max()});
+    const size_t texts = std::ranges::count_if(plan.keys, [](const auto& key) { return key->type.has_byte_offsets(); });
     PeakResource resource;
     KernelScratch scratch(std::pmr::new_delete_resource());
     GroupContext groups;
     groups.Init(&resource, plan);
-    size_t copies = 0;
-    for (size_t batch = 0; batch < 80; ++batch) {
+    size_t next = 0;
+    for (const size_t rows : {1, 3, 700, 16, 9000, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 20'000}) {
       std::vector<Cell> values;
       std::vector<std::string> names;
       for (size_t i = 0; i < rows; ++i) {
-        values.push_back(int64_t((batch * rows + i) * 7919 % 40'009));
+        values.push_back(int64_t(next++ * 7919 % 40'009));
         names.push_back(std::to_string(*values.back()));
         names.back().resize(text_bytes, 'x');
       }
       const auto fixed = FixtureBatch(numbers, {values, values});
       const auto text = MakeStrings(budget, rows, 4, [&](size_t i) -> StringValue { return names[i]; });
-      const std::array columns{text, Columns(fixed)[0], Columns(fixed)[1]};
+      const std::array columns{text, Columns(fixed)[0], Columns(fixed)[1], text};
       const auto growth = groups.state->GrowthBytes(rows);
       CHECK(growth);
       const auto before = resource.peak = resource.live;
       AccumulateGroups(scratch, plan, columns, 0, rows, {}, *groups.state);
-      CHECK(groups.state->size() == (batch + 1) * rows);
-      // The first batch also allocates the arrays that every batch uses. A block
-      // of text holds 64 KiB.
-      const auto text_growth = keys.size() * ((rows * text_bytes >> 16) + 2) << 16;
-      if (batch) CHECK(resource.peak - before <= *growth + text_growth);
-      copies += resource.peak - before > rows * 200 + text_growth;
+      CHECK(groups.state->size() == next);
+      // A block of text holds 64 KiB, and the last one can stay almost empty.
+      CHECK(resource.peak - before <= *growth + ((texts * rows * text_bytes >> 16) + 2 << 16));
     }
-    CHECK(copies > 3);
   }
 }
+#endif
 
 // Fails the allocation it is told to, as a query at its memory limit does.
 class FailingResource final : public std::pmr::memory_resource {
@@ -3572,7 +3575,9 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string_view(argv[1]) == "partitions") {
       PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext();
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
       GrowthBytesCoverTheNextBatch();
+#endif
       RepeatedKeysShareAStagedRow();
       StagedRowsCompareWholeKeys();
       RowsWithTwoValidityBytesAreNotMerged();

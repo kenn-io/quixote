@@ -242,21 +242,21 @@ struct GroupSpill {
       if (fits || count == 1) {
         // An oversized single key must still have the budget to itself at flush.
         // Only scan individual row lengths when the whole morsel exceeds the
-        // per-key parallel flush threshold.
-        if (parallel_key_bytes && !oversized_keys.load(std::memory_order_relaxed)) {
+        // length that a key may have.
+        if (long_key_bytes && !oversized_keys.load(std::memory_order_relaxed)) {
           if (!fits) {
             oversized_keys.store(true, std::memory_order_relaxed);
-          } else if (growth.bytes() > parallel_key_bytes) {
+          } else if (growth.bytes() > long_key_bytes) {
             bool oversized = false;
             for (const auto& column : columns) {
               if (column.children || !column.offsets.size()) continue;
               const auto span = uint64_t(StringOffset(column, column.offset + end) -
                                          StringOffset(column, column.offset + first));
-              if (span <= parallel_key_bytes) continue;
+              if (span <= long_key_bytes) continue;
               for (uint64_t r = first; r < end; ++r) {
                 const auto len = uint64_t(StringOffset(column, column.offset + r + 1) -
                                           StringOffset(column, column.offset + r));
-                if (len > parallel_key_bytes) {
+                if (len > long_key_bytes) {
                   oversized = true;
                   break;
                 }
@@ -380,7 +380,8 @@ struct GroupSpill {
   std::array<std::mutex, max_fanout> file_locks;
   size_t flushed_sources = 0;
   bool parallel_flush = false;
-  uint64_t parallel_key_bytes = 0;
+  // Sets oversized_keys if a key is longer. Zero does not look.
+  uint64_t long_key_bytes = 0;
   std::atomic<bool> oversized_keys{false};
   // Set by BoundRows for the only context, which clears it before it goes on.
   bool flush_first = false;
@@ -611,10 +612,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
             return !e->type.has_byte_offsets() && !e->type.is_nested();
           })) {
         // Even repeated copies of a direct key fit inside half a flush frame.
-        spill_->parallel_key_bytes = std::min<uint64_t>(8 << 20, per_context / 64) / 2 /
+        spill_->long_key_bytes = std::min<uint64_t>(8 << 20, per_context / 64) / 2 /
             std::max<size_t>(1, variable_keys);
       }
-      spill_->parallel_flush = !has_distinct_ && contexts > 1 && (!has_variable_groups_ || spill_->parallel_key_bytes) &&
+      BindLargeTable();
+      spill_->parallel_flush = !has_distinct_ && contexts > 1 && (!has_variable_groups_ || spill_->long_key_bytes) &&
           per_context >= (4u << 20) &&
           std::ranges::none_of(plan_->values, [](const auto& expr) {
             return expr->left && expr->left->type.is_floating();
@@ -1111,7 +1113,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       } else if (survivors) output_->scan_op->Output(survivors);
     }
     if (scan_ && spillable) {
-      const auto n = spill_->BoundRows(columns, begin, count, selection, LargeInputTable());
+      const auto n = spill_->BoundRows(columns, begin, count, selection, allow_large_table_ && LargeInputTable());
       if (n < (selection ? selection->size() : count)) {
         // Scan views and selection indices live until Next on this context.
         // Consume the tail after a flush without advancing the scan cursor.
@@ -1271,7 +1273,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         bool pressure = false;
         const uint64_t flush_override =
             NumericPartitionHooks().flush_bytes.load(std::memory_order_relaxed);
-        if (flush_override && (!spill_->numeric.empty() || spill_->spilled)) {
+        if (flush_first) {
+          pressure = true;
+        } else if (flush_override && (!spill_->numeric.empty() || spill_->spilled)) {
           const auto& state = *budget_->state();
           pressure = state.used.load(std::memory_order_relaxed) >= flush_override;
         } else if (!spill_->numeric.empty()) {
@@ -1282,7 +1286,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           pressure = true;
         } else if (radix_) {
           pressure = spill_->deferred_bitmaps[index] || RadixMemoryPressure();
-        } else if (!groups_.empty() && (flush_first || spill_->deferred_bitmaps[index] ||
+        } else if (!groups_.empty() && (spill_->deferred_bitmaps[index] ||
             (groups_[index].state && groups_[index].state->size() &&
              (&groups_[index].state->plan != plan_.get() ||
               (groups_.size() > 1 ? GroupMemoryPressure(*groups_[index].state, true, false,
@@ -1727,7 +1731,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     }
     if (eof_) return {};
     auto count = std::min<uint64_t>(spillable ? remaining : 32768, current_->num_rows() - position_);
-    if constexpr (spillable) count = spill_->BoundRows(Columns(*current_), position_, count, {}, LargeInputTable());
+    if constexpr (spillable) count = spill_->BoundRows(Columns(*current_), position_, count, {},
+                                                       allow_large_table_ && LargeInputTable());
     Work work{*current_, position_, count};
     position_ += count;
     return work;
@@ -1962,13 +1967,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
                      destination.DistinctWords() > GroupState::kDenseBlockWords;
       return;
     }
-    // One context can hold a table that leaves no room for a second copy of
-    // the groups. A consumer that keeps them all needs that room.
-    const bool no_room_for_result = spillable && !destination.DistinctWords() && !GroupLimit() &&
-        LargeInputTable() && GroupHeadroom() < spill_->memory.size();
-    if (no_room_for_result || (spillable && (prefix_ || std::ranges::any_of(groups_, [](const auto& g) {
+    if (spillable && (prefix_ || std::ranges::any_of(groups_, [](const auto& g) {
           return g.state->DistinctWords() != 0;
-        })) && MergeWouldExceedShare(to_merge + destination.size()))) {
+        })) && MergeWouldExceedShare(to_merge + destination.size())) {
       merge_target_.reset();
       spill_->spilled = true;
       spill_->phase = GroupSpill::Phase::Flush;
@@ -2413,30 +2414,47 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return used >= free / 2;
   }
 
-  // Whether the only context has a table that takes its share of the memory.
-  bool LargeInputTable() const {
-    return groups_.size() == 1 && groups_[0].state && groups_[0].state->size() && !radix_ &&
-           GroupMemoryPressure(*groups_[0].state);
+  // The share that GroupMemoryPressure allows leaves room to copy the whole
+  // table, and for whatever else the query may need. Text never moves, so a
+  // table that is mostly text could hold far more. That is safe only if nothing
+  // else will want the room: the only context reads its input itself, and a
+  // top-K without ties takes at most 128 groups at the end. Text must be stored
+  // as it was read, so that the input bounds how much one batch adds.
+  void BindLargeTable() {
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    const auto limit = budget_->state()->limit;
+    if (groups_.size() != 1 || limit < LargeTableMinimumLimit().load(std::memory_order_relaxed) ||
+        !GroupLimit() || GroupLimit()->keep_ties || !(input_->scan || input_->source || input_->table) ||
+        has_distinct_ || prefix_ || moment_bytes_per_group_) return;
+    const auto texts = std::ranges::count_if(plan_->keys, [](const auto& key) { return key->type.has_byte_offsets(); });
+    if (!texts || std::ranges::any_of(plan_->keys, [](const auto& key) {
+          return InternedGroupKey(key->type) && !(key->op == Op::Column && key->type.has_byte_offsets());
+        }) ||
+        std::ranges::any_of(plan_->values, [](const auto& value) {
+          return value->type.has_byte_offsets() || value->type.is_nested();
+        })) return;
+    allow_large_table_ = true;
+    // The groups that the top-K takes then need an eighth of the limit at most.
+    spill_->long_key_bytes = std::max<uint64_t>(1, limit / 1024 / texts);
+#endif
   }
 
-  // The share that GroupMemoryPressure allows leaves room to copy the whole
-  // table. Text never moves, and arrays are copied only when they are full, so
-  // a table can be larger while it takes input. It then needs room for the
-  // next batch, for the frames of a flush, and for the rest of the query,
-  // which can come to hold as much again as it does now.
+  // Whether the only context has a table that takes its share of the memory.
+  bool LargeInputTable() const {
+    return groups_[0].state && groups_[0].state->size() && GroupMemoryPressure(*groups_[0].state);
+  }
+
   bool InputTableMustSpill() const {
     if (!LargeInputTable()) return false;
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-    if (has_distinct_ || prefix_ || moment_bytes_per_group_ ||
-        std::ranges::any_of(plan_->values, [](const auto& expr) {
-          return expr->type.has_byte_offsets() || expr->type.is_nested();
-        })) return true;
+    if (!allow_large_table_ || spill_->oversized_keys.load(std::memory_order_relaxed)) return true;
     const auto growth = groups_[0].state->GrowthBytes(spill_->input_rows);
     if (!growth) return true;
+    // Beside full arrays, leave room for the text of a batch, the frames of a
+    // flush, the next pages of the scan and the groups of the top-K.
     const auto& state = *budget_->state();
     const uint64_t used = state.used.load(std::memory_order_relaxed), table = spill_->memory.size();
-    const auto reserve = std::max<uint64_t>({state.limit / 4, 16 << 20, used > table ? used - table : 0});
-    return GroupHeadroom() < *growth + reserve;
+    return GroupHeadroom() < *growth + std::max<uint64_t>(state.limit / 4, used > table ? used - table : 0);
 #else
     return true;
 #endif
@@ -3452,7 +3470,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   bool collect_;
   size_t moment_bytes_per_group_ = 0;
   // Together, to save their padding: a sink must fit an 8 KiB grant.
-  bool has_variable_groups_ = false, prune_ranges_ = false, masked_reduction_ = false;
+  bool has_variable_groups_ = false, allow_large_table_ = false, prune_ranges_ = false, masked_reduction_ = false;
   bool has_decimal_sums_ = false, has_distinct_ = false;
   GroupPruning pruning_;
   std::shared_ptr<const BoundPlan> prefix_;

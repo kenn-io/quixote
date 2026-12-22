@@ -1078,19 +1078,20 @@ void GroupState::Grow() {
 
 std::optional<size_t> GroupState::GrowthBytes(size_t rows) const {
   if (DistinctWords() || !packed_rows_.empty() || compact_sums_ || !ranges_.empty()) return {};
-  // A full array is copied to one that is twice as long.
+  // A full array is copied to one that is twice as long. An array that doubles
+  // more than once ends below twice its size, beside the last one it replaced.
   size_t bytes = 0;
   const auto add = [&](const auto& array, size_t more) {
-    if (array.capacity() - array.size() < more)
-      bytes += std::max(2 * array.capacity(), array.size() + more) * sizeof(array[0]);
+    const auto size = array.size() + more;
+    if (size > array.capacity())
+      bytes += (size <= 2 * array.capacity() ? 2 * array.capacity() : 3 * size) * sizeof(array[0]);
   };
   add(keys_, rows * key_count_);
   add(valid_, rows * key_count_);
   add(hashes_, rows);
   add(accumulators_, rows * aggregate_count_);
   add(decimal_sums_, rows * decimal_count_);
-  if (size() + rows > slots_.size() / 2)
-    bytes += std::bit_ceil(2 * std::max(slots_.size(), size() + rows)) * sizeof(slots_[0]);
+  if (size() + rows > slots_.size() / 2) bytes += 6 * (size() + rows) * sizeof(slots_[0]);
   const auto texts = std::ranges::count_if(plan.keys, [](const auto& key) { return InternedGroupKey(key->type); });
   return texts ? bytes + strings.GrowthBytes(rows * texts) : bytes;
 }
@@ -1786,6 +1787,11 @@ void MergeShortPartial(GroupState& group, size_t id, std::string_view record) {
 NumericPartitionTestHooks& NumericPartitionHooks() {
   static NumericPartitionTestHooks hooks;
   return hooks;
+}
+
+std::atomic<uint64_t>& LargeTableMinimumLimit() {
+  static std::atomic<uint64_t> limit{1 << 30};
+  return limit;
 }
 
 PrepareMergeTestHooks& PrepareMergeHooks() {

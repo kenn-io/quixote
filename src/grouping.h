@@ -123,6 +123,9 @@ struct PrepareMergeTestHooks {
   std::atomic<size_t> parallel_headroom_spills{0};
 };
 PrepareMergeTestHooks& PrepareMergeHooks();
+// The memory limit from which one context may fill most of it with groups. A
+// quarter of the limit stays free, which must hold the largest pages of a scan.
+std::atomic<uint64_t>& LargeTableMinimumLimit();
 
 struct Vector;
 struct SumFilter;

@@ -86,11 +86,12 @@ int64_t StringPool::Insert(std::string_view text, size_t hash, size_t slot) {
 }
 
 size_t StringPool::GrowthBytes(size_t count) const {
-  // Pages and blocks never move, but the lists of them and the slots do.
-  size_t bytes = (count / kPageSize + 2) * kPageSize * sizeof(Entry);
-  bytes += 2 * (pages_.capacity() + 1) * sizeof(pages_[0]) + 2 * (blocks_.capacity() + count) * sizeof(blocks_[0]);
-  if (indexed_ + count >= slots_.size() / 8 * 5)
-    bytes += std::bit_ceil(std::max<size_t>(2 * slots_.size(), 2 * (indexed_ + count))) * sizeof(slots_[0]);
+  // Pages and blocks never move, but the lists of them and the slots do. What
+  // doubles more than once ends beside the last one it replaced.
+  const auto pages = count / kPageSize + 2;
+  size_t bytes = pages * kPageSize * sizeof(Entry);
+  bytes += 3 * (pages_.size() + pages) * sizeof(pages_[0]) + 3 * (blocks_.size() + count) * sizeof(blocks_[0]);
+  if (indexed_ + count >= slots_.size() / 8 * 5) bytes += 6 * (indexed_ + count) * sizeof(slots_[0]);
   return bytes;
 }
 
