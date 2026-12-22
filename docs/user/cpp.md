@@ -96,9 +96,10 @@ already have an Arrow C Stream of the requested columns, return
 
 - **When it runs.** Planning, `Explain()` and `LIMIT 0` do not call `open`. Each
   execution calls it at most once, even if the query names the table twice, so
-  both uses see the same rows. Such a query keeps copies of the rows it needs
-  again and fails if they exceed its `memory_limit`. Two queries that run together
-  each call `open`, possibly at the same time.
+  both uses see the same rows. This holds for each table: if you call
+  `FromSource` twice for the same data, you get two tables, and a query that reads
+  both opens both. Two queries that run together each call `open`, possibly at the
+  same time.
 - **Filters.** Return every row. Quixote applies the filters itself.
 - **Waiting.** `open` and `Next()` run on an I/O thread, so a slow source does
   not stop computation. It does keep that thread from reading Parquet files.
@@ -106,16 +107,19 @@ already have an Arrow C Stream of the requested columns, return
 - **Cancelling.** When a query is cancelled or a `LIMIT` has enough rows, Quixote
   calls `RequestCancel()` at most once, usually while `Next()` still waits on
   another thread. Make `Next()` return soon, with `std::nullopt` or an
-  `EngineError` of `ErrorCode::Cancelled`. Quixote cannot interrupt it, and the
-  query does not end before it returns. `open` cannot be cancelled, so connect in
-  the first `Next()` instead.
+  `EngineError` of `ErrorCode::Cancelled`. Quixote cannot interrupt it.
+  `Session::Cancel()` can return while `Next()` still runs, but the query does not
+  end before `Next()` returns. `open` cannot be cancelled, so connect in the first
+  `Next()` instead.
 - **Lifetime.** `open` lives as long as any query made from it. Let it own what
   it uses. The source is destroyed after its last batch, on an error, or when the
   query ends, on any thread. A batch can outlive the source, the session and the
   runtime. Its release callback runs when the last reader is done.
-- **Memory.** Your buffers do not count toward `memory_limit`. They appear in
-  `MemoryStats::imported_logical_bytes`. A sort or a join can hold many batches
-  at once, so keep the total size in mind.
+- **Memory.** Quixote borrows your buffers. They do not count toward
+  `memory_limit` and appear in `MemoryStats::imported_logical_bytes`. A sort or a
+  join can hold many batches at once, so keep the total size in mind. When a query
+  reads the table twice, the copies that Quixote keeps for the second read do
+  count, and the query fails if they exceed the limit.
 
 Quixote checks what it can and fails the query when a check does not hold:
 
