@@ -2,7 +2,7 @@
 type: Reference
 title: "Experiments"
 description: "Run, trace, profile, archive, and replay benchmark experiments with TOML recipes."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:46:10Z" }
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T10:39:34Z" }
 ---
 
 # Experiments
@@ -173,8 +173,8 @@ applies to test launches.
 Before each target, the runner checks source pins and storage, then builds,
 checks, freezes, and prunes that executable before starting the next. The output
 retains commands, storage observations, and image hashes and manifests for each
-target. Reserve enough space for the largest link and its intermediates so the
-suite's aggregate binary size never accumulates.
+target. Reserve enough space for the largest link and its intermediates. Never
+let the suite's aggregate binary size accumulate.
 
 Verified image capsules stay available while the suite is incomplete. After all
 targets pass, the runner retires ordinary test-image capsules, records their
