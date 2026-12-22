@@ -207,6 +207,8 @@ const std::vector<Accepted> kAccepted{
     {"SELECT if(@(x) > 2, id, g) FROM t", kEveryX},
     {"SELECT nullif(id, @(x)) FROM t", kEveryX},
     {"SELECT count(*) FILTER (WHERE @(x) > 2) FROM t", kEveryX},
+    {"SELECT CASE WHEN id > 3 THEN @(x) END, @(x) FROM t", kEveryX},
+    {"SELECT CASE WHEN id > 3 THEN @(@(x)) END, @(@(x)) FROM t", {{}, {}, -5, -2, 0, 0, 2, 3, 3, 3, 3, 5}},
     // Subqueries that do not read the outer query. A plan that reads one several times
     // must not call the host again.
     {"SELECT id, (SELECT max(@(x)) FROM t) FROM t WHERE id < 3", kEveryX},
@@ -514,17 +516,14 @@ void TheSessionLetsGoOfAFunction() {
   auto kept = std::make_shared<int>(0);
   const std::weak_ptr<int> captured = kept;
   Host host;
-  std::optional<Query> planned;
-  {
-    Session session(runtime, 16 << 20);
-    session.RegisterFunction("acme_abs", {Type::Int64}, Type::Int64,
-                             [&host, kept = std::move(kept)] { return std::make_shared<AbsEvaluator>(host); });
-    planned = session.Sql("SELECT acme_abs(CAST(-1 AS BIGINT))");
-    session.Close();
-    CHECK(Fails([&] {
-      session.RegisterFunction("acme_two", {Type::Int64}, Type::Int64, [] { return nullptr; });
-    }).code() == ErrorCode::Invalid);
-  }
+  Session session(runtime, 16 << 20);
+  session.RegisterFunction("acme_abs", {Type::Int64}, Type::Int64,
+                           [&host, kept = std::move(kept)] { return std::make_shared<AbsEvaluator>(host); });
+  std::optional<Query> planned = session.Sql("SELECT acme_abs(CAST(-1 AS BIGINT))");
+  session.Close();
+  CHECK(Fails([&] {
+    session.RegisterFunction("acme_two", {Type::Int64}, Type::Int64, [] { return nullptr; });
+  }).code() == ErrorCode::Invalid);
   CHECK(!captured.expired());
   planned.reset();
   CHECK(captured.expired());
