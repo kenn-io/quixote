@@ -1317,18 +1317,24 @@ class Parser {
   ExprAst ParseNot() {
     if (AtKw("not")) {
       const Position p = Advance().pos;
-      // Handle NOT EXISTS as a single Exists node with flag=true
+      ExprAst operand;
       if (AtKw("exists")) {
-        auto ex = ParsePrimary();
-        ex.flag = !ex.flag;
-        return ex;
+        operand = ParseComparison();
+        // NOT EXISTS is a single Exists node with flag=true, unless an operator follows the
+        // subquery: NOT EXISTS (...) IS NULL negates the IS NULL.
+        if (operand.kind == ExprKind::Exists) {
+          operand.flag = !operand.flag;
+          return operand;
+        }
+      } else {
+        DepthGuard guard(depth_, p);
+        operand = ParseNot();
       }
-      DepthGuard guard(depth_, p);
       ExprAst e;
       e.kind = ExprKind::Unary;
       e.pos = p;
       e.text = "not";
-      SetArgs(e, ParseNot());
+      SetArgs(e, std::move(operand));
       FinalizeExpr(e);
       return e;
     }
