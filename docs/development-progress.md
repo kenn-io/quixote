@@ -938,6 +938,9 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
     averages of 4 to 18) moved the unchanged Q06 and Q12 by -43% to +51%
     between pairs, and the total of seven queries was faster in 3 of 7 pairs
     in both series.
+  - Only the plan holds a shared scan, so a file that planning reads and then
+    drops is closed before the statement runs. Q20 opens `partsupp` twice for
+    that reason: the first query over it is discarded.
   - A second statement still parses the footer again. Sharing it between
     statements needs a rule for files that change and for the memory held.
   - Not measured on Linux.

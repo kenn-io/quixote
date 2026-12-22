@@ -1,10 +1,15 @@
 """References to one file in a SQL statement share its metadata."""
+import os
+
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
 import quixote as qe
 from runtime_factory import make_runtime
+
+pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
+                                reason="Parquet component not selected")
 
 
 @pytest.fixture
@@ -56,6 +61,27 @@ def test_references_to_one_file_read_its_footer_once(session, path, name):
     held = session.runtime.stats()["metadata_logical_bytes"] - before
     assert held == footer_bytes(path)
     assert rows(query) == expected
+
+
+@pytest.mark.parametrize("statement", [
+    "CREATE TABLE made AS WITH unused AS (SELECT * FROM t) SELECT x FROM live",
+    "INSERT INTO target WITH unused AS (SELECT * FROM t) SELECT x FROM live",
+    "COPY (WITH unused AS (SELECT * FROM t) SELECT x FROM live) TO '{out}' (FORMAT PARQUET)",
+])
+def test_a_running_statement_does_not_hold_a_file_it_does_not_read(session, path, tmp_path, statement):
+    held = []
+
+    def batches():
+        held.append(session.runtime.stats()["metadata_logical_bytes"])
+        yield pa.record_batch({"x": pa.array([1], pa.int64())})
+
+    session.execute("CREATE TABLE target (x BIGINT)")
+    session.register("live", session.from_arrow(
+        pa.RecordBatchReader.from_batches(pa.schema({"x": pa.int64()}), batches())))
+    before = session.runtime.stats()["metadata_logical_bytes"]
+    session.execute(statement.format(out=(tmp_path / "out.parquet").as_posix()))
+    assert len(held) == 1
+    assert held[0] - before < footer_bytes(path) // 2
 
 
 def test_each_reference_keeps_its_own_filter_and_columns(session):

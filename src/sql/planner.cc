@@ -198,10 +198,10 @@ detail::FileFormatSqlHooks FormatHooks(PlannerState& st, std::string_view format
 // look like one repeated subplan.
 Query ScanFiles(PlannerState& st, const detail::FileFormatSqlHooks& hooks, const std::string& format,
                 const std::vector<std::string>& paths) {
-  auto& scan = st.file_scans[{format, paths}];
-  if (scan) return detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(scan));
+  auto& opened = st.file_scans[{format, paths}];
+  if (auto scan = opened.lock()) return detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(scan));
   Query q = hooks.scan(st.session, paths);
-  scan = detail::QueryAccess::Data(q).input->scan;
+  opened = detail::QueryAccess::Data(q).input->scan;
   return q;
 }
 
