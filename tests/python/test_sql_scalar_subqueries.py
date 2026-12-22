@@ -99,62 +99,25 @@ def test_scalar_subquery_in_expression_matches_duckdb(session, db, sql):
     "SELECT id FROM t WHERE v = 0 OR v > (SELECT w FROM u WHERE u.k = t.k)",
     # Row 4 has a NULL in v, which makes the result NULL whatever the subquery gives.
     "SELECT CASE WHEN k = 2 THEN v + (SELECT w FROM u WHERE u.k = t.k) ELSE 0 END FROM t WHERE id = 4",
-    "SELECT id FROM t WHERE id = 4 AND (k = 9 OR (v > (SELECT w FROM u WHERE u.k = t.k)) IS NULL)",
-    "SELECT CASE k WHEN (SELECT k FROM u) THEN 1 ELSE 0 END FROM t WHERE id = 6",
-    "SELECT id FROM t WHERE id = 4 AND (k = 9 OR v BETWEEN (SELECT k FROM u) AND 100)",
     "SELECT id FROM t WHERE id = 4 AND (k = 9 OR v IN (1, (SELECT k FROM u)))",
-    # A window function reads its input for every row, also for those that the CASE around it skips.
+    # No row needs a value that has two, but the subquery is read before the expression.
+    "SELECT CASE WHEN v > 1000 THEN (SELECT k FROM u) ELSE 0 END FROM t",
+    "SELECT CASE WHEN k <> 2 THEN (SELECT w FROM u WHERE u.k = t.k) ELSE 0 END FROM t",
+    "SELECT CASE k WHEN 2 THEN 0 ELSE (SELECT w FROM u WHERE u.k = t.k) END FROM t",
+    "SELECT if(v > 1000, (SELECT k FROM u), 0) FROM t",
+    "SELECT coalesce(id, (SELECT k FROM u)) FROM t",
+    "SELECT id FROM t WHERE id > 0 OR k = (SELECT k FROM u)",
+    "SELECT id FROM t WHERE k = 2 OR v > (SELECT w FROM u WHERE u.k = t.k)",
+    "SELECT k <> 2 AND v > (SELECT w FROM u WHERE u.k = t.k) FROM t",
     "SELECT CASE WHEN k = 1 THEN sum((SELECT w FROM u WHERE u.k = t.k)) OVER () END FROM t",
-    "SELECT CASE WHEN k = 1 THEN row_number() OVER (ORDER BY (SELECT w FROM u WHERE u.k = t.k)) END FROM t",
 ])
-def test_second_row_is_an_error_where_the_value_is_used(session, db, sql):
+def test_second_row_is_an_error_even_where_no_row_needs_the_value(session, db, sql):
     import duckdb
 
     with pytest.raises(duckdb.InvalidInputException, match="More than one row"):
         db.sql(sql).fetchall()
     with pytest.raises(ValueError, match="scalar subquery returned more than one row"):
         session.sql(sql).collect()
-
-
-def test_second_row_is_checked_in_the_branch_that_case_takes(session):
-    # A simple CASE gives all the values that it compares one type. As BOOLEAN, '1' equals 'true',
-    # so the first branch is taken. DuckDB 2.0.1 compares them as text and takes none.
-    with pytest.raises(ValueError, match="scalar subquery returned more than one row"):
-        session.sql("SELECT CASE '1' WHEN 'true' THEN (SELECT k FROM u) WHEN false THEN 0 END FROM t").collect()
-
-
-# DuckDB checks every subquery before it evaluates the expression, so it rejects these.
-# PostgreSQL checks a subquery when a row first needs it, which is what SQL's CASE promises.
-@pytest.mark.parametrize("sql, expected", [
-    ("SELECT id, CASE WHEN v > 1000 THEN (SELECT k FROM u) ELSE 0 END AS c FROM t WHERE id < 3 ORDER BY id",
-     [{"id": 1, "c": 0}, {"id": 2, "c": 0}]),
-    ("SELECT id, CASE WHEN k <> 2 THEN (SELECT w FROM u WHERE u.k = t.k) ELSE 0 END AS c FROM t WHERE id < 6 ORDER BY id",
-     [{"id": 1, "c": 15}, {"id": 2, "c": 15}, {"id": 3, "c": 0}, {"id": 4, "c": 0}, {"id": 5, "c": None}]),
-    ("SELECT id FROM t WHERE id > 0 OR k = (SELECT k FROM u) ORDER BY id", [{"id": i} for i in range(1, 7)]),
-    ("SELECT id FROM t WHERE id = 1 OR k = 2 OR v > (SELECT w FROM u WHERE u.k = t.k) ORDER BY id",
-     [{"id": 1}, {"id": 2}, {"id": 3}, {"id": 4}]),
-    ("SELECT id FROM t WHERE id = 6 OR (k <> 2 AND v > (SELECT w FROM u WHERE u.k = t.k)) ORDER BY id",
-     [{"id": 2}, {"id": 6}]),
-    ("SELECT id, CASE k WHEN 2 THEN 0 WHEN 3 THEN 5 ELSE (SELECT w FROM u WHERE u.k = t.k) END AS c FROM t "
-     "WHERE id < 6 ORDER BY id", [{"id": 1, "c": 15}, {"id": 2, "c": 15}, {"id": 3, "c": 0}, {"id": 4, "c": 0},
-                                  {"id": 5, "c": 5}]),
-    ("SELECT id, CASE k WHEN 1 THEN (SELECT w FROM u WHERE u.k = t.k) ELSE 0 END AS c FROM t WHERE id < 4 ORDER BY id",
-     [{"id": 1, "c": 15}, {"id": 2, "c": 15}, {"id": 3, "c": 0}]),
-    ("SELECT id, if(v > 1000, (SELECT k FROM u), 0) AS c FROM t WHERE id < 3 ORDER BY id",
-     [{"id": 1, "c": 0}, {"id": 2, "c": 0}]),
-    ("SELECT id, coalesce(v, (SELECT k FROM u)) AS c FROM t WHERE id < 3 ORDER BY id",
-     [{"id": 1, "c": 10}, {"id": 2, "c": 20}]),
-    ("SELECT id, CASE WHEN v > 1000 THEN (SELECT NULL FROM u) ELSE 0 END AS c FROM t WHERE id < 2", [{"id": 1, "c": 0}]),
-    # Inside a window specification and the left side of IN.
-    ("SELECT id, count(*) OVER (PARTITION BY (id > 0 OR k = (SELECT k FROM u))) AS n FROM t WHERE id < 3 ORDER BY id",
-     [{"id": 1, "n": 2}, {"id": 2, "n": 2}]),
-    ("SELECT id, CASE WHEN k = 1 THEN (SELECT w FROM u WHERE u.k = t.k) IN (SELECT w FROM u) ELSE false END AS c "
-     "FROM t WHERE id < 4 ORDER BY id", [{"id": 1, "c": True}, {"id": 2, "c": True}, {"id": 3, "c": False}]),
-    ("SELECT id FROM t WHERE (k = 2 OR v > (SELECT w FROM u WHERE u.k = t.k)) <> ANY (SELECT false) ORDER BY id",
-     [{"id": 2}, {"id": 3}, {"id": 4}]),
-])
-def test_second_row_is_no_error_where_case_or_or_skips_the_value(session, sql, expected):
-    assert rows(session.sql(sql).collect()) == expected
 
 
 def test_deeply_nested_and_or_over_scalar_subqueries(session, db):

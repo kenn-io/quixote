@@ -522,7 +522,7 @@ void DecorrelationEdgeCaseTests() {
     CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{2, 3}));
   }
   {
-    // The value of an unguarded and of a guarded scalar subquery gives a parameter its type.
+    // A scalar subquery inside OR gives a parameter its type.
     auto stmt = sql::ParseStatement(
         "SELECT id FROM users WHERE id = $1 OR (id > 1 AND (SELECT y FROM clean_sub WHERE y = 2) = $2) ORDER BY id");
     auto inf = sql::InferParameterTypes(s, stmt);

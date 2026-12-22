@@ -874,11 +874,10 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   869 ms (21 ms), Q19 860 ms (32 ms).
 - **Scalar subqueries anywhere in an expression:** `v > (SELECT avg(w) FROM u) OR
   k = 1` and the same under `NOT` and `CASE` join the value to the outer rows as
-  a comparison in a `WHERE` conjunct does. A second row fails only a row that
-  reaches the subquery. The first version raised that error inside the
-  expression, where a NULL operand beside it hid it, so the check is a filter of
-  its own. 4,200 random statements gave no value that differs from DuckDB 2.0.1.
-  The 65 TPC-H and ClickBench plans are unchanged.
+  a comparison in a `WHERE` conjunct does. A subquery with a second row is an
+  error even if no row needs its value, as in DuckDB 2.0.1. 4,200 random
+  statements gave no value that differs from DuckDB. The 65 TPC-H and ClickBench
+  plans are unchanged.
 - **Correlated aggregates read only demanded keys:** a correlated scalar
   aggregate is decorrelated into a `GROUP BY` over the subquery's correlation
   keys. When the outer relation is estimated to have fewer rows than that

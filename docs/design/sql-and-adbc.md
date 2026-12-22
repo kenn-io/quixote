@@ -267,16 +267,13 @@ The forms below apply to a top-level `WHERE` / `HAVING` conjunct. Anywhere else
 `ANY` / `ALL` add a Boolean column to the outer rows, and a scalar subquery adds
 its value.
 
-The subquery runs before the expression around it, so a check for a second row
-in its plan would fail rows that never reach it. In a `CASE` branch or a later
-side of `AND`, `OR` or `COALESCE`, a scalar subquery that could return two rows
-therefore joins its value and its row count to the outer rows, and a filter
-fails a row that has a count above one and meets the conditions in front of the
-subquery (`Guards`, `CheckSingleValue`). The check cannot be part of the
-expression: an operator with a NULL operand returns NULL and drops the error of
-its other operand. A condition that holds a window function has no value yet, so
-it does not guard and the check covers more rows. The input of a window function
-is read for every row, so a condition around the function does not guard it.
+The subquery runs before the expression around it, and so does the check for a
+second row. It therefore also fails for a row whose `CASE` branch or `OR` side
+does not need the value, as DuckDB does. An attempt to check only the rows that
+need it was dropped: it had to repeat the conditions of the expression outside
+it, where window functions, `QUALIFY` and the common type of a `CASE` are not
+known yet. Conjuncts without a subquery run first (`ApplyConjuncts`), so the
+rows they remove are not checked.
 
 1. **Uncorrelated `EXISTS` / `NOT EXISTS`**: inner `LIMIT 1` -> `count(*)` ->
    `Cross` join -> `count > 0` (or `count == 0`).
