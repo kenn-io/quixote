@@ -815,11 +815,13 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
 - `SELECT` aliases work in later items, `WHERE`, `HAVING` and `ORDER BY`
   expressions, and `ORDER BY ALL` is supported. The planner replaces the alias
   with its expression before it binds anything. This also corrected a silent
-  difference: in `EXISTS (SELECT u.k AS v FROM u WHERE v = 1)`, `v` was read as
-  a column of the outer query when it had one. Limitations: a repeated alias is
-  evaluated each time it is used, one `SELECT` list may expand to 100,000
-  expression nodes (a chain of about 300 aliases), and a subquery cannot see
-  the aliases of the query around it.
+  difference: in `EXISTS (SELECT u.k AS v FROM u WHERE u.k = t.k AND v = 2)`, `v`
+  was read as a column of the outer query when it had one. Limitations: a
+  repeated alias is evaluated each time it is used; a `SELECT` list, and each
+  expression in another clause, may expand to 100,000 nodes (a chain of about
+  300 aliases, or 100 copies of a subquery); and a subquery cannot see the
+  aliases of the query around it. `ORDER BY name` still takes the first of two
+  outputs with that name, where DuckDB takes the last and PostgreSQL refuses.
 - **SF 100 through SQL (`37ed0f7`, 64 threads on the 64 cores of one socket
   of a dual EPYC 7763 host):** all 22 queries return the golden answers inside
   the suite's 8 GiB query budget (#118). The largest peak working memory is

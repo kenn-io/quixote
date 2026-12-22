@@ -1962,46 +1962,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
 
   // 2c. Resolve SELECT aliases in QUALIFY (input columns take precedence, as in DuckDB and GROUP BY).
   if (qualify_ast) {
-    auto resolve_qualify_aliases = [&](auto& self, const ExprAst& ast) -> ExprAst {
-      if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) {
-        return ast;
-      }
-      if (ast.kind == ExprKind::InSubquery) {
-        ExprAst out = ast;
-        if (!out.args.empty()) out.args[0] = self(self, out.args[0]);
-        return out;
-      }
-      if (ast.kind == ExprKind::Column && ast.qualifier.empty() && ast.physical.empty()) {
-        bool in_input = false;
-        const auto fn = detail::FoldAscii(ast.text);
-        for (const auto& c : rel.columns) {
-          if (!c.hidden && c.folded_name == fn) { in_input = true; break; }
-        }
-        if (!in_input) {
-          const SelectItemAst* alias_hit = nullptr;
-          size_t alias_cnt = 0;
-          for (const auto& it : items) {
-            if (!it.alias.empty() && detail::FoldAscii(it.alias) == fn) {
-              alias_hit = &it;
-              ++alias_cnt;
-            }
-          }
-          if (alias_cnt == 1) return alias_hit->expr;
-          if (alias_cnt > 1) Fail(ast.pos, "ambiguous QUALIFY alias: " + ast.text);
-        }
-      }
-      ExprAst out = ast;
-      for (size_t i = 0; i < out.args.size(); ++i) out.args[i] = self(self, out.args[i]);
-      if (out.filter) out.filter = std::make_shared<ExprAst>(self(self, *out.filter));
-      if (out.window) {
-        auto win = std::make_shared<WindowAst>(*out.window);
-        for (auto& p : win->partition_by) p = self(self, p);
-        for (auto& o : win->order_by) o.expr = self(self, o.expr);
-        out.window = std::move(win);
-      }
-      return out;
-    };
-    *qualify_ast = resolve_qualify_aliases(resolve_qualify_aliases, *qualify_ast);
+    ResolveAliases(*qualify_ast, items, rel.columns);
     bool has_window = ContainsWindow(*qualify_ast);
     if (!has_window) {
       for (const auto& it : items) {
@@ -2042,7 +2003,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     };
     check_no_subquery_in_window(check_no_subquery_in_window, *qualify_ast);
     for (const auto& it : items) check_no_subquery_in_window(check_no_subquery_in_window, it.expr);
-    for (const auto& o : order_by) check_no_subquery_in_window(check_no_subquery_in_window, o.expr);
+    for (const auto& o : eff_order_by) check_no_subquery_in_window(check_no_subquery_in_window, o.expr);
     for (const auto& d : eff_distinct_on) check_no_subquery_in_window(check_no_subquery_in_window, d);
   }
   // 3. Determine whether grouping/aggregation applies.
@@ -2518,7 +2479,8 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
             if (ast.filter) Fail(ast.pos, "GROUPING() does not support FILTER");
             if (ast.args.size() > 63) Fail(ast.pos, "GROUPING() supports at most 63 arguments");
             for (const auto& arg : ast.args) {
-              if (!find_key_index(resolved_group_by, pre_cols, arg)) {
+              auto same = [&](const ExprAst& g) { return AstStructurallyEqual(g, arg); };
+              if (!find_key_index(resolved_group_by, pre_cols, arg) && std::ranges::none_of(sel.group_by, same)) {
                 Fail(arg.pos, "GROUPING() argument must appear in GROUP BY");
               }
             }

@@ -1009,13 +1009,20 @@ class Parser {
     sel.grouping_sets = std::move(product);
   }
 
+  // ALL on its own, not a column of a table called "all" or an expression.
+  bool AtOrderByAll() const {
+    return AtKw("all") && (Peek(1).kind == TokKind::Eof || AtSym(")", 1) || AtSym(",", 1) || AtSym(";", 1) ||
+                           AtKw("asc", 1) || AtKw("desc", 1) || AtKw("nulls", 1) || AtKw("limit", 1) ||
+                           AtKw("offset", 1) || AtKw("fetch", 1));
+  }
+
   void ParseOrderLimitOffset(QueryAst& q) {
     if (MatchKw("order")) {
       ExpectKw("by");
-      const bool all = AtKw("all");
+      const bool all = AtOrderByAll();
       do {
         OrderAst ord;
-        if (all || AtKw("all")) {
+        if (all || AtOrderByAll()) {
           if (!q.order_by.empty()) Fail(Peek().pos, "ORDER BY ALL cannot be combined with other expressions");
           ord.expr.kind = ExprKind::Star;
           ord.expr.pos = Advance().pos;

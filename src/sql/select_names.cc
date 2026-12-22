@@ -12,9 +12,11 @@ namespace {
 
 // SELECT x + x AS a, a + a AS b, b + b AS c, ... doubles with every item.
 constexpr size_t kMaxAliasNodes = 100'000;
+// Each copy of a subquery is planned and joined on its own.
+constexpr size_t kSubqueryNodes = 1000;
 
 size_t CountNodes(const ExprAst& ast) {
-  size_t n = 1;
+  size_t n = ast.subquery ? kSubqueryNodes : 1;
   for (const auto& a : ast.args) n += CountNodes(a);
   if (ast.filter) n += CountNodes(*ast.filter);
   if (ast.window) {
@@ -35,8 +37,9 @@ uint32_t ChildDepth(const ExprAst& ast) {
   return depth;
 }
 
+// Hidden columns are the planner's own, or repeat a visible one that USING merged.
 bool HasName(const std::vector<ColumnRef>& cols, std::string_view folded) {
-  return std::ranges::any_of(cols, [&](const ColumnRef& c) { return c.folded_name == folded; });
+  return std::ranges::any_of(cols, [&](const ColumnRef& c) { return !c.hidden && c.folded_name == folded; });
 }
 
 bool IsUnqualifiedName(const ExprAst& ast) {
@@ -107,7 +110,8 @@ struct AliasRewriter {
       }
     }
     if (changed) {
-      ast.ast_depth = ast.ast_depth - before + ChildDepth(ast);
+      // A named window can be deeper than the depth recorded before it was merged in.
+      ast.ast_depth = (ast.ast_depth > before ? ast.ast_depth - before : 1) + ChildDepth(ast);
       if (ast.ast_depth > kMaxAstDepth) Fail(ast.pos, "SQL expression exceeds the depth limit");
     }
     return changed;
@@ -176,6 +180,10 @@ SelectAst ResolveSubqueryAliases(const SelectAst& sel, const std::vector<ColumnR
   for (auto& g : out.group_by) if (IsUnqualifiedName(g)) ResolveAliases(g, out.items, input);
   for (auto& set : out.grouping_sets)
     for (auto& g : set) if (IsUnqualifiedName(g)) ResolveAliases(g, out.items, input);
+  for (auto& w : out.windows) {
+    for (auto& p : w.spec.partition_by) ResolveAliases(p, out.items, input);
+    for (auto& o : w.spec.order_by) ResolveAliases(o.expr, out.items, input);
+  }
   if (out.having) {
     std::vector<ExprAst> keys;
     auto add_key = [&](const ExprAst& g) {

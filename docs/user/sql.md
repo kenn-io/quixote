@@ -246,7 +246,7 @@ yet. An unsupported form raises `NotImplementedError` or `ValueError`.
 - Subtracting two timestamps (`ts1 - ts2`) is not supported yet because the
   engine has no `INTERVAL` column type; use `date_diff(unit, start, end)`.
 
-Not supported yet: unquoted columns or aliases named `current_date` or
+Not supported yet: unquoted columns named `current_date` or
 `current_timestamp` in ambiguous joins, compound `ORDER BY` expressions, or
 post-aggregation scopes (quote them as `"current_date"` / `"current_timestamp"`
 so they never fall back to the clock); dates outside the microsecond timestamp
@@ -265,12 +265,13 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 ### Aliases
 
 - A `SELECT` item can use the alias of an earlier one, and `WHERE`, `HAVING`,
-  `QUALIFY` and expressions in `ORDER BY` can use any of them:
+  `QUALIFY` and expressions in `ORDER BY` or `DISTINCT ON` can use any of them:
   `SELECT price * qty AS total, total * 0.2 AS tax FROM sales WHERE total > 10`.
 - As in DuckDB, an input column wins over an alias of the same name. Two places
-  differ. `ORDER BY name` alone sorts by the output column, and `HAVING` reads
-  `name` as an alias unless it is one of the grouped columns.
-- An alias that two items share is an error where DuckDB takes the last one.
+  differ. `ORDER BY name` or `DISTINCT ON (name)` alone means the output column,
+  and `HAVING` reads `name` as an alias unless it is one of the grouped columns.
+- An alias that two items share is an error in these clauses, where DuckDB takes
+  the last one. `ORDER BY name` or `DISTINCT ON (name)` alone takes the first.
 - An alias stands for its expression, so using it repeats the work.
 
 Not supported yet: an outer query's alias inside a subquery, as in

@@ -66,7 +66,7 @@ def test_sql_select_item_uses_an_earlier_alias(session, duck, sql, want):
     check(session, duck, sql, want)
 
 
-def test_sql_select_item_keeps_its_own_label(session, duck):
+def test_sql_select_item_keeps_its_own_label(session):
     sql = "SELECT k AS a, a + 1, a FROM u"
     assert pa.table(session.sql(sql).collect()).column_names == ["a", "a + 1", "a_1"]
 
@@ -122,7 +122,15 @@ def test_sql_order_by_expression_uses_an_alias(session, duck, sql, want):
 
 
 @pytest.mark.parametrize("sql, want", [
-    # A subquery's own alias wins over a column of the outer query.
+    # A subquery's own alias wins over a column of the outer query. The outer v is never 1 or 2.
+    ("SELECT v FROM t WHERE EXISTS (SELECT u.k AS v FROM u WHERE u.k = t.k AND v = 2) ORDER BY v", [(30,), (None,)]),
+    ("SELECT v FROM t WHERE NOT EXISTS (SELECT u.k AS v FROM u WHERE u.k = t.k AND v = 2) ORDER BY v",
+     [(10,), (20,), (50,), (60,)]),
+    ("SELECT v FROM t WHERE k IN (SELECT u.k AS v FROM u WHERE u.k = t.k AND v = 1) ORDER BY v", [(10,), (20,)]),
+    ("SELECT v, (SELECT max(w) AS v FROM u WHERE u.k = t.k HAVING v > 150) FROM t WHERE v < 40 ORDER BY v",
+     [(10, None), (20, None), (30, 201)]),
+    ("SELECT v FROM t WHERE EXISTS (SELECT u.k AS v, sum(w) OVER p FROM u WINDOW p AS (PARTITION BY v)) AND k = 3",
+     [(50,)]),
     ("SELECT v FROM t WHERE EXISTS (SELECT u.k AS v FROM u WHERE v = 9)", []),
     ("SELECT v FROM t WHERE k IN (SELECT u.k AS v FROM u WHERE v = 1) ORDER BY v", [(10,), (20,)]),
     ("SELECT v FROM t WHERE EXISTS (SELECT u.k AS a FROM u WHERE a = t.k) ORDER BY v",
@@ -158,8 +166,9 @@ def test_sql_struct_pack_keeps_its_field_names(session, duck, sql, want):
     ("SELECT * FROM u ORDER BY ALL DESC LIMIT 1 OFFSET 1", [(2, 201)]),
     ("SELECT k, count(*) FROM t GROUP BY ALL ORDER BY ALL", [(1, 2), (2, 2), (3, 1), (None, 1)]),
     ("SELECT DISTINCT k FROM u ORDER BY ALL", [(1,), (2,), (5,)]),
-    ("SELECT 'x', 2, k FROM u ORDER BY ALL LIMIT 1", [("x", 2, 1)]),
-    ("SELECT k FROM t WHERE v > 40 UNION ALL SELECT k FROM u ORDER BY ALL", [(1,), (2,), (2,), (3,), (5,), (None,)]),
+    ("SELECT 'x', 2, k FROM u ORDER BY ALL DESC LIMIT 1", [("x", 2, 5)]),
+    ("SELECT k, v FROM t WHERE k = 2 UNION ALL SELECT k, w FROM u WHERE k = 2 ORDER BY ALL DESC",
+     [(2, 201), (2, 200), (2, 30), (2, None)]),
     ("VALUES (2, 'a'), (1, 'b'), (1, 'a') ORDER BY ALL", [(1, "a"), (1, "b"), (2, "a")]),
     ("SELECT k FROM t WHERE EXISTS (SELECT w FROM u WHERE u.k = t.k ORDER BY ALL) AND v > 10 ORDER BY ALL",
      [(1,), (2,)]),
@@ -169,7 +178,50 @@ def test_sql_order_by_all(session, duck, sql, want):
 
 
 def test_sql_all_stays_a_column_name_when_quoted(session, duck):
-    check(session, duck, 'SELECT "all" FROM (VALUES (1, 9), (2, 8)) z(a, "all") ORDER BY "all"', [(8,), (9,)])
+    check(session, duck, 'SELECT * FROM (VALUES (1, 9), (2, 8)) z(a, "all") ORDER BY "all"', [(2, 8), (1, 9)])
+
+
+def test_sql_all_stays_a_table_name_in_order_by(session):
+    # DuckDB reserves the word. Quixote has always accepted it as a name.
+    assert rows(session, "SELECT 1, all.k FROM u AS all ORDER BY all.k DESC LIMIT 1") == [(1, 5)]
+    assert rows(session, "SELECT 1, all.w FROM u AS all ORDER BY 1, all.w DESC LIMIT 1") == [(1, 500)]
+    assert rows(session, 'SELECT * FROM (VALUES (1, 9), (2, 8)) z(a, "all") ORDER BY all * -1') == [(1, 9), (2, 8)]
+
+
+@pytest.mark.parametrize("sql, want", [
+    ("SELECT k AS a, row_number() OVER (ORDER BY v) AS rn FROM t QUALIFY rn + a = 5", [(2, 3)]),
+    ("SELECT k AS a, v FROM t QUALIFY row_number() OVER (PARTITION BY a ORDER BY v DESC) = 1 AND a < 3 ORDER BY v",
+     [(1, 20), (2, 30)]),
+    ("SELECT k AS a, struct_pack(x := a) AS s, row_number() OVER () AS rn FROM t "
+     "QUALIFY struct_extract(struct_pack(x := a), 'x') = 3 AND rn > 0", [(3, {"x": 3}, 5)]),
+])
+def test_sql_qualify_uses_an_alias(session, duck, sql, want):
+    check(session, duck, sql, want)
+
+
+def test_sql_qualify_grouping_takes_the_name_group_by_used(session, duck):
+    sql = ("SELECT k AS a, rank() OVER (ORDER BY k) AS r FROM t WHERE k < 3 GROUP BY a "
+           "QUALIFY grouping(a) = 0 AND r = 2")
+    check(session, duck, sql, [(2, 2)])
+
+
+def test_sql_alias_wins_over_a_name_the_planner_made_up(session, duck):
+    check(session, duck, "SELECT 42 AS __one, __one + 1 WHERE __one = 42", [(42, 43)])
+
+
+def test_sql_alias_takes_a_parameter():
+    pytest.importorskip("adbc_driver_manager.dbapi")
+    import quixote.adbc
+
+    with quixote.adbc.connect() as conn, conn.cursor() as cur:
+        cur.adbc_ingest("t", T, mode="create")
+        cur.execute("SELECT k + ? AS a, a * 2 FROM t WHERE a = ? ORDER BY a", (10, 13))
+        assert cur.fetchall() == [(13, 26)]
+
+
+def test_sql_where_on_an_alias_is_pushed_down(session):
+    aliased = session.sql("SELECT t.k AS a, w FROM t JOIN u ON t.k = u.k WHERE a > 1 AND w > 100").explain()
+    assert aliased == session.sql("SELECT t.k AS a, w FROM t JOIN u ON t.k = u.k WHERE t.k > 1 AND w > 100").explain()
 
 
 @pytest.mark.parametrize("sql, message", [
@@ -185,6 +237,8 @@ def test_sql_all_stays_a_column_name_when_quoted(session, duck):
     ("SELECT sum(v) AS s, sum(s) FROM t", "(?i)aggregate"),
     ("SELECT row_number() OVER () AS r, sum(r) OVER () FROM t", "(?i)window"),
     ("SELECT k AS a FROM t JOIN u ON a = u.k", "unknown column: a"),
+    ("SELECT k AS a, (SELECT max(w) FROM u WHERE u.k = a) FROM t", "unknown column: a"),
+    ("SELECT k AS a, v AS a, row_number() OVER () AS r FROM t QUALIFY a = r", "ambiguous alias: a"),
     ("SELECT k, v FROM t ORDER BY ALL, k", "ORDER BY ALL cannot be combined"),
     ("SELECT k, v FROM t ORDER BY k, ALL", "ORDER BY ALL cannot be combined"),
 ])
@@ -203,5 +257,18 @@ def test_sql_aliases_cannot_expand_without_bound(session):
     # Each half is within the limit on nesting; the expression they make together is not.
     half = " + 1" * 600
     assert rows(session, f"SELECT 1{half}") == [(601,)]
-    with pytest.raises(ValueError, match="depth limit"):
-        session.sql(f"SELECT 1{half} AS a, a{half}")
+    for sql in (
+        f"SELECT 1{half} AS a, a{half}",
+        f"SELECT k{half} AS a, row_number() OVER () AS r FROM t QUALIFY r = a{half}",
+        f"SELECT k AS a, (sum(a) OVER w){half} FROM t WINDOW w AS (PARTITION BY 1{half})",
+    ):
+        with pytest.raises(ValueError, match="depth limit"):
+            session.sql(sql)
+
+
+def test_sql_an_aliased_subquery_is_not_copied_without_bound(session, duck):
+    check(session, duck, "SELECT * FROM (SELECT (SELECT max(w) FROM u) AS m) z", [(500,)])
+    assert rows(session, "SELECT (SELECT max(w) FROM u) AS m, m + 1, m * 2") == [(500, 501, 1000)]
+    items = ", ".join(f"m{i} + m{i} AS m{i + 1}" for i in range(8))
+    with pytest.raises(ValueError, match="too large"):
+        session.sql(f"SELECT (SELECT max(w) FROM u) AS m0, {items}")
