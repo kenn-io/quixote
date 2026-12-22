@@ -769,7 +769,7 @@ Apple Silicon was not measured.
 A grouping with string keys in one context went to disk once its table held a
 quarter of the memory limit. ClickBench Q33 on one thread, with a 16 GiB limit,
 did so at 16,779,036 groups, just after its arrays had doubled. The table held
-4.52 GiB of which 2.86 GiB was text. It needed 4.96 GiB in the end, and 11.5 GiB
+4.52 GiB of which 2.86 GiB was text. It needed 4.8 GiB in the end, and 11.5 GiB
 of the limit was free. It wrote 3.5 GiB to disk.
 
 The quarter left room for a second copy of the whole table. But the pool of
