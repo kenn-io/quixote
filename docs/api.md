@@ -144,7 +144,9 @@ window (`BoundPlan::ExtendsRows`), and nothing is moved across either. `CallStep
 an I/O worker, which it holds only during the call. One context at a time takes rows, and
 a call starts only after the next stage has taken the last result. That bounds what a
 satisfied LIMIT wastes when calls are slow, but not to a fixed number. Column pruning
-drops a call whose result nobody reads.
+drops a call whose result nobody reads. The step of a recursion cannot call a host
+function: a round does not pass on a cancel, and would ask again for rows that do not
+change. Its seed can.
 
 The request also carries ranges that `FilterHints` derives from the leaf's filter
 with `BindIntegerRange`. It stops at the first predicate that can raise an error,

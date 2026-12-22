@@ -35,8 +35,9 @@ class QUIXOTE_EXPORT FunctionEvaluator {
   virtual ~FunctionEvaluator() = default;
   // `arguments` has one column for each argument, any of which can hold nulls, and between
   // 1 and 32768 rows. Return one column of the registered result type with the same number
-  // of rows in the same order. Its name does not matter. Let go of `arguments` before
-  // returning. An exception ends the query and reaches the caller of the query unchanged.
+  // of rows in the same order. Its name does not matter. Release what you exported from
+  // `arguments` before returning, and keep no pointer into it: the memory can hold the data of
+  // another query right after. An exception ends the query and reaches its caller unchanged.
   // This runs on an I/O thread and may wait, but see the guide for what it must not wait for.
   virtual Batch Evaluate(const Batch& arguments) = 0;
   // The query needs no more rows or was cancelled. Called at most once, on any thread, also

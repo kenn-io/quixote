@@ -237,7 +237,12 @@ The program prints `most=2`.
 - **Batches.** Each has 1 to 32,768 rows, and a filter can leave few. Nulls are passed
   on. The arguments have the types that you registered: SQL widens a number for you, but
   any other conversion needs a `CAST`. Return one column with a row for each row you
-  got, and do not keep the arguments.
+  got.
+- **Pointers into the arguments.** They are valid until you release the array that
+  `ExportArray` gave you. Release it before `Evaluate` returns, and copy what you need
+  later, for example for a request that is still being sent. Quixote uses the memory
+  again at once: a pointer that you read after the release can show the data of another
+  query.
 - **Threads.** Each run of a query makes its own evaluators and calls each of them from
   one thread at a time. Runs can overlap.
 - **Waiting.** `Evaluate` runs on an I/O thread. As with a data source above, it may

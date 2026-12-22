@@ -21,6 +21,7 @@
 #include "array_fixture.h"
 #include "batches_source.h"
 #include "host_function.h"
+#include "query.h"
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
@@ -553,6 +554,26 @@ void DecimalsFromParquetArriveWhole() {
 }
 #endif
 
+void ARecursionCallsTheHostInItsSeedAlone() {
+  Fixture f;
+  const auto recursion = [&](const std::string& seed, const std::string& step) {
+    return detail::QueryAccess::Iterate(f.session.Sql(seed), [&](const Query& rows) {
+      return f.session.Sql(step, {{"working", rows}});
+    }, true);
+  };
+  const auto counted = recursion("SELECT acme_abs(x) AS n FROM t WHERE id < 3", "SELECT n + 1 FROM working WHERE n < 6");
+  CHECK((Read(counted.Collect(), false) == Rows{{3}, {4}, {5}, {6}}));
+  CHECK((f.host.TakeSeen() == Cells{-5, 3}));
+  // A step runs in rounds, and nothing could stop a call in one of them.
+  for (const std::string step : {"SELECT acme_abs(n) FROM working", "SELECT n FROM (SELECT acme_abs(n) AS n FROM working) WHERE n < 3",
+                                 "SELECT w.n FROM working w JOIN (SELECT acme_abs(x) AS n FROM t) c ON w.n = c.n"}) {
+    const auto error = Fails([&] { recursion("SELECT 1::BIGINT AS n", step); });
+    CHECK(error.code() == ErrorCode::NotImplemented);
+    CHECK(Has(error.what(), "acme_abs") && Has(error.what(), "recursive"));
+  }
+  CHECK(f.host.TakeSeen().empty());
+}
+
 struct Write {
   const char* sql;
   Cells seen;
@@ -697,6 +718,7 @@ int main() {
       {"cancel", ACancelEndsTheCall},                    {"cancel in open", ACancelDuringOpenPreventsTheCall},
       {"limit cancels", ALimitStopsACallItDoesNotNeed},  {"limit spares", ALimitSparesLaterBatches},
       {"one I/O thread", QueriesShareOneIoThread},       {"lifetime", TheSessionLetsGoOfAFunction},
+      {"recursion", ARecursionCallsTheHostInItsSeedAlone},
 #ifdef QUIXOTE_TEST_PARQUET
       {"Parquet decimals", DecimalsFromParquetArriveWhole},
 #endif
