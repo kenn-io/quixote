@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "decimal.h"
+#include "cast_text.h"
 #include "quixote/error.h"
 #include <cstdlib>
 #include <limits>
@@ -43,16 +44,8 @@ DecimalLiteral ParseDecimal(std::string_view text) {
 }
 
 std::string DecimalString(Int128 value, int scale) {
-  const bool negative = value < 0;
-  auto magnitude = static_cast<UInt128>(value);
-  if (negative) magnitude = ~magnitude + 1;
-  std::string digits;
-  do { digits.push_back(char('0' + magnitude % 10)); magnitude /= 10; } while (magnitude);
-  while (digits.size() <= static_cast<std::size_t>(scale)) digits.push_back('0');
-  std::reverse(digits.begin(), digits.end());
-  if (scale) digits.insert(digits.size() - scale, 1, '.');
-  if (negative) digits.insert(0, 1, '-');
-  return digits;
+  char text[48];
+  return {text, FormatDecimal(value, scale, text)};
 }
 
 float DecimalToFloat32(Int128 coefficient, uint8_t scale) {

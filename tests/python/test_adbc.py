@@ -524,7 +524,7 @@ def test_parameter_inference_with_folded_constants_and_case_unions(conn):
 
         # Parameter-dependent LOWER($1) must not fold to a typed NULL during inference.
         bad_stmt = cur.adbc_statement
-        bad_stmt.set_sql_query("SELECT CAST(LOWER($1) AS BOOLEAN)")
+        bad_stmt.set_sql_query("SELECT CAST(LOWER($1) AS BLOB)")
         with pytest.raises(adbc_dbapi.ProgrammingError):
             bad_stmt.execute_schema()
 

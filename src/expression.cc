@@ -154,6 +154,9 @@ Expr detail::ExprAccess::RoundingCast(Expr expr, Type type, bool try_cast) {
 }
 Expr Expr::Negate() const { return detail::ExprAccess::Make({detail::Op::Negate, {}, 0, Type::Int64, node_}); }
 Expr Expr::Avg() const { return detail::ExprAccess::Make({detail::Op::Avg, {}, 0, Type::Int64, node_}); }
+Expr Expr::BitAnd() const { return detail::ExprAccess::Make({detail::Op::BitAnd, {}, 0, Type::Int64, node_}); }
+Expr Expr::BitOr() const { return detail::ExprAccess::Make({detail::Op::BitOr, {}, 0, Type::Int64, node_}); }
+Expr Expr::BitXor() const { return detail::ExprAccess::Make({detail::Op::BitXor, {}, 0, Type::Int64, node_}); }
 Expr Expr::StddevSamp() const { return detail::ExprAccess::Make({detail::Op::StddevSamp, {}, 0, Type::Int64, node_}); }
 Expr Expr::StddevPop() const { return detail::ExprAccess::Make({detail::Op::StddevPop, {}, 0, Type::Int64, node_}); }
 Expr Expr::VarSamp() const { return detail::ExprAccess::Make({detail::Op::VarSamp, {}, 0, Type::Int64, node_}); }
@@ -578,7 +581,7 @@ Type ConditionalType(Binding& yes, Binding& no) {
 }
 
 bool IsAggregate(Op op) {
-  return IsVariance(op) || op == Op::AnyValue || op == Op::Avg || op == Op::Min || op == Op::Max || op == Op::Sum ||
+  return IsVariance(op) || IsBitwiseAggregate(op) || op == Op::AnyValue || op == Op::Avg || op == Op::Min || op == Op::Max || op == Op::Sum ||
          op == Op::Count || op == Op::CountRows || IsDistinctAggregate(op);
 }
 
@@ -643,12 +646,14 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       if ((IsVariance(node.op) || node.op == Op::Avg || node.op == Op::Sum) && !Numeric(child.field.type)) {
         throw EngineError(ErrorCode::Type, "aggregate requires numeric input");
       }
+      if (IsBitwiseAggregate(node.op) && !child.field.type.integer_bits())
+        throw EngineError(ErrorCode::Type, "bitwise aggregate requires integer input");
       if (node.op == Op::Sum && child.field.type.id() == TypeId::Decimal128)
         result->type = binding.field.type = Type::Decimal128(38, child.field.type.scale());
       if (node.op == Op::Sum && child.field.type.is_unsigned_integer()) result->type = binding.field.type = Type::UInt64;
       if (IsVariance(node.op) || node.op == Op::Avg || (node.op == Op::Sum && child.field.type.is_floating()))
         result->type = binding.field.type = Type::Float64;
-      if (node.op == Op::Min || node.op == Op::Max || node.op == Op::AnyValue) result->type = binding.field.type = child.field.type;
+      if (node.op == Op::Min || node.op == Op::Max || node.op == Op::AnyValue || IsBitwiseAggregate(node.op)) result->type = binding.field.type = child.field.type;
       result->left = child.expr;
       const char* name;
       switch (node.op) {
@@ -660,6 +665,9 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         case Op::Sum: name = "sum"; break;
         case Op::Min: name = "min"; break;
         case Op::Max: name = "max"; break;
+        case Op::BitAnd: name = "bit_and"; break;
+        case Op::BitOr: name = "bit_or"; break;
+        case Op::BitXor: name = "bit_xor"; break;
         case Op::Avg: name = "avg"; break;
         case Op::Count: name = "count"; break;
         default: throw EngineError(ErrorCode::Internal, "unknown reduction");
@@ -1242,6 +1250,27 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     if (node.op == Op::Negate && left.field.type.is_unsigned_integer())
       throw EngineError(ErrorCode::Type, "cannot negate an unsigned integer");
     if (node.op == Op::Cast && left.field.type == node.type) return left;
+    const bool try_cast = node.op == Op::Cast && (node.value & 2) != 0;
+    const auto double_or_decimal = [](Type t) { return t == Type::Float64 || t.id() == TypeId::Decimal128; };
+    const bool from_boolean = node.op == Op::Cast && left.field.type == Type::Boolean && double_or_decimal(node.type);
+    const bool to_boolean = node.op == Op::Cast && node.type == Type::Boolean && double_or_decimal(left.field.type);
+    if (from_boolean && left.expr->op != Op::TypedNull) {
+      // A Boolean is 0 or 1 to any other number.
+      BoundExpr number{Op::Cast, Type::Int32, left.field.nullable};
+      number.left = left.expr;
+      left.expr = std::make_shared<BoundExpr>(std::move(number));
+      left.field.type = Type::Int32;
+    }
+    if (to_boolean && left.expr->op != Op::TypedNull) {
+      // A number is false only when it is zero.
+      result->op = Op::NotEqual;
+      result->left = left.expr;
+      result->right = std::make_shared<BoundExpr>(BoundExpr{Op::Literal, left.field.type, false});
+      result->type = binding.field.type = Type::Boolean;
+      result->nullable = binding.field.nullable = left.field.nullable || try_cast;
+      binding.field.name = (try_cast ? "try_cast(" : "cast(") + left.field.name + ")";
+      return binding;
+    }
     const auto time_storage = [](Type t) { return t == Type::Int64 || t.id() == TypeId::Timestamp; };
     // Int64 <-> Timestamp reinterprets ticks; between timestamps or times of day the unit converts.
     const bool timestamp_cast = node.op == Op::Cast && ((time_storage(left.field.type) && time_storage(node.type)) ||
@@ -1249,12 +1278,27 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     const auto text_or_bool_cast = [](Type a, Type b) {
       return (a == Type::Float32 || a.integer_bits()) && (b == Type::Boolean || b.is_text());
     };
+    const auto number_to_text = [&]() -> std::optional<Op> {
+      if (node.op != Op::Cast || !node.type.is_text()) return std::nullopt;
+      if (left.field.type == Type::Boolean) return Op::FormatInteger;
+      if (left.field.type == Type::Float64) return Op::FormatFloat32;
+      if (left.field.type.id() == TypeId::Decimal128) return Op::FormatDecimal;
+      return std::nullopt;
+    }();
+    const auto text_to_number = [&]() -> std::optional<Op> {
+      if (node.op != Op::Cast || !left.field.type.is_text()) return std::nullopt;
+      if (node.type == Type::Boolean) return Op::ParseBoolean;
+      if (node.type.id() == TypeId::Decimal128) return Op::ParseDecimal;
+      return std::nullopt;
+    }();
     const bool scalar_cast = node.op == Op::Cast &&
         (text_or_bool_cast(left.field.type, node.type) || text_or_bool_cast(node.type, left.field.type));
     const bool parse_float64 = node.op == Op::Cast && left.field.type.is_text() && node.type == Type::Float64;
     if (scalar_cast && node.type.is_text()) result->op = left.field.type.integer_bits() ? Op::FormatInteger : Op::FormatFloat32;
     if ((scalar_cast && left.field.type.is_text()) || parse_float64)
       result->op = node.type.integer_bits() ? Op::ParseInteger : Op::ParseFloat32;
+    if (number_to_text) result->op = *number_to_text;
+    if (text_to_number) result->op = *text_to_number;
     const auto from = left.field.type, to = node.type;
     const auto is_temporal = [](Type t) { return t.is_date() || t.id() == TypeId::Timestamp || t.is_time(); };
     const bool temporal_text_cast = node.op == Op::Cast &&
@@ -1265,9 +1309,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
                            (from == Type::Date32 && to.id() == TypeId::Timestamp) ||
                            (from.id() == TypeId::Timestamp && (to == Type::Date32 || to.is_time()));
     const bool offset_cast = (from.is_text() && to.is_text()) || (from.is_binary() && to.is_binary());
-    if (!scalar_cast && !parse_float64 && !temporal_text_cast && !timestamp_cast && !(node.op == Op::Cast && (date_cast || offset_cast)) && (!Numeric(left.field.type) || (node.op == Op::Cast && !Numeric(node.type))))
+    if (!scalar_cast && !parse_float64 && !number_to_text && !text_to_number && !from_boolean && !to_boolean && !temporal_text_cast && !timestamp_cast && !(node.op == Op::Cast && (date_cast || offset_cast)) && (!Numeric(left.field.type) || (node.op == Op::Cast && !Numeric(node.type))))
       throw EngineError(ErrorCode::Type, "numeric operand required");
-    const bool try_cast = node.op == Op::Cast && (node.value & 2) != 0;
     if (node.op == Op::Cast && left.expr->op == Op::TypedNull) {
       result->op = Op::TypedNull;
       result->type = binding.field.type = node.type;
@@ -1770,6 +1813,8 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
     if (alias.op != Op::Alias || alias.name.empty())
       throw EngineError(ErrorCode::Invalid, "window outputs require an alias");
     const auto& node = *alias.left;
+    if (IsBitwiseAggregate(node.op))
+      throw EngineError(ErrorCode::NotImplemented, "bitwise aggregates are not supported as window functions");
     WindowFunction fn{node.op};
     Field field{alias.name, Type::Int64, false, {}};
     const bool navigation = node.op == Op::Lag || node.op == Op::Lead;

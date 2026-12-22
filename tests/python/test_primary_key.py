@@ -266,7 +266,7 @@ def test_a_carried_column_comes_out_as_the_key_would(runtime):
         assert result.schema.equals(expected.schema, check_metadata=True)
         assert result.schema.field("tag").metadata == {b"unit": b"label"}
         assert list(map(repr, result.to_pylist())) == list(map(repr, expected.to_pylist()))
-        assert result.column("shown").to_pylist() == ["0", "nan"]
+        assert result.column("shown").to_pylist() == ["0.0", "nan"]
         # Without the float the customer is looked up after the grouping, and its columns come
         # out of the join as they are stored: the tag keeps its metadata.
         looked_up = "SELECT id, tag, name, sum(minutes) AS total FROM people JOIN visits ON id = person GROUP BY id, tag, name"

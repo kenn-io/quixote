@@ -55,10 +55,10 @@ def test_extreme_positions(session):
     low, high = -(2**63), 2**63 - 1
     out = pa.table(session.from_arrow(pa.table({"s": ["héllo"], "low": [low], "high": [high]})).select(
         s.slice(low, high).alias("all"), s.slice(high, high).alias("none"), s.slice(qe.col("low"), 2).alias("two"),
-        s.substr(low, high).alias("before"), s.substr(2, high).alias("rest"),
+        s.substr(low).alias("whole"), s.substr(qe.col("low")).alias("from_low"), s.substr(low, high).alias("before"), s.substr(2, high).alias("rest"),
         s.substr(qe.col("high"), qe.col("low")).alias("back"), s.substr(qe.lit(2), qe.col("low")).alias("first"),
     ).collect()).to_pylist()
-    assert out == [{"all": "héllo", "none": "", "two": "hé", "before": "héll", "rest": "éllo", "back": "héllo", "first": "h"}]
+    assert out == [{"all": "héllo", "none": "", "two": "hé", "whole": "héllo", "from_low": "héllo", "before": "héll", "rest": "éllo", "back": "héllo", "first": "h"}]
 
 
 def test_hex_and_md5(session):
@@ -84,7 +84,14 @@ def test_built_text_is_copied_out_of_reused_buffers(session):
     batch = pa.table({"s": [f"xx{k}é{k % 7}xx" for k in range(rows)]})
     out = pa.table(session.from_arrow(batch).select(
         s.concat("x").trim("x").slice(-3).upper().alias("a"), s.trim("x").md5().hex().slice(1, 4).alias("b"),
+        # A view of built text stays readable while a sibling builds its own.
+        s.concat("x").trim("x").concat(s.upper()).alias("c"), s.md5().slice(1, 8).concat(s.trim("x").hex()).alias("d"),
+        s.concat("!").slice(3, 5).concat(s.concat("?").substr(-2)).alias("e"),
     ).collect())
+    whole = batch["s"].to_pylist()
+    assert out["c"].to_pylist() == [v.strip("x") + v.replace("x", "X") for v in whole]
+    assert out["d"].to_pylist() == [hashlib.md5(v.encode()).hexdigest()[:8] + v.strip("x").encode().hex().upper() for v in whole]
+    assert out["e"].to_pylist() == [(v + "!")[2:5] + (v + "?")[-2:] for v in whole]
     assert out["a"].to_pylist() == [f"xx{k}é{k % 7}"[-3:] for k in range(rows)]
     assert out["b"].to_pylist() == [
         hashlib.md5(f"{k}é{k % 7}".encode()).hexdigest().encode().hex().upper()[:4] for k in range(rows)]

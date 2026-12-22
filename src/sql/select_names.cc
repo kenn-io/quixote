@@ -3,7 +3,7 @@
 // each is replaced by the expression it stands for before anything is bound.
 #include <algorithm>
 #include <functional>
-#include <span>
+#include <unordered_map>
 
 #include "sql/planner_internal.h"
 
@@ -46,17 +46,6 @@ bool IsUnqualifiedName(const ExprAst& ast) {
   return ast.kind == ExprKind::Column && ast.qualifier.empty() && ast.physical.empty();
 }
 
-// The one item named `folded`, or null when there is none.
-const ExprAst* FindAlias(std::span<const SelectItemAst> items, std::string_view folded, const ExprAst& name) {
-  const ExprAst* found = nullptr;
-  for (const auto& it : items) {
-    if (it.alias.empty() || detail::FoldAscii(it.alias) != folded) continue;
-    if (found) Fail(name.pos, "ambiguous alias: " + name.text);
-    found = &it.expr;
-  }
-  return found;
-}
-
 struct AliasRewriter {
   std::span<const SelectItemAst> items;
   const std::vector<ColumnRef>& input;
@@ -70,7 +59,7 @@ struct AliasRewriter {
     if (IsUnqualifiedName(ast)) {
       const auto folded = detail::FoldAscii(ast.text);
       if (HasName(input, folded) && (in_aggregate || !grouped || grouped(ast))) return false;
-      const ExprAst* alias = FindAlias(items, folded, ast);
+      const ExprAst* alias = FindAlias(items, ast, input);
       if (!alias) return false;
       if ((nodes += CountNodes(*alias)) > kMaxAliasNodes)
         Fail(ast.pos, "SELECT aliases expand to an expression that is too large");
@@ -118,6 +107,48 @@ bool MentionsAlias(const ExprAst& ast, const std::vector<SelectItemAst>& items) 
 }
 
 }  // namespace
+
+const ExprAst* FindAlias(std::span<const SelectItemAst> items, const ExprAst& name,
+                         const std::vector<ColumnRef>& input) {
+  const auto folded = detail::FoldAscii(name.text);
+  const ExprAst* found = nullptr;
+  for (const auto& it : items) {
+    if (it.alias.empty() || detail::FoldAscii(it.alias) != folded) continue;
+    if (found && !AstStructurallyEqual(*found, it.expr, &input)) Fail(name.pos, "ambiguous alias: " + name.text);
+    if (!found) found = &it.expr;
+  }
+  return found;
+}
+
+std::vector<bool> RepeatedOutputs(const std::vector<std::string>& names, const std::vector<SelectItemAst>& items,
+                                  const std::vector<ColumnRef>& input) {
+  std::unordered_map<std::string, size_t> first;
+  std::vector<bool> repeats(names.size());
+  for (size_t i = 0; i < names.size(); ++i) {
+    const auto [it, added] = first.emplace(detail::FoldAscii(names[i]), i);
+    repeats[i] = !added && AstStructurallyEqual(items[it->second].expr, items[i].expr, &input);
+  }
+  return repeats;
+}
+
+void RequireOneOutput(const ExprAst& key, bool distinct_on, const std::vector<std::string>& names,
+                      const std::vector<bool>& repeats) {
+  if (!IsUnqualifiedName(key)) return;
+  const auto folded = detail::FoldAscii(key.text);
+  std::optional<size_t> first;
+  for (size_t i = 0; i < names.size(); ++i) {
+    if (detail::FoldAscii(names[i]) != folded) continue;
+    if (!first) {
+      first = i;
+    } else if (!repeats[i]) {
+      const auto position = std::to_string(*first + 1);
+      Fail(key.pos, "ambiguous alias: " + key.text + " is the name of outputs " + position + " and " +
+                        std::to_string(i + 1) + "; use a position, as in " +
+                        (distinct_on ? "DISTINCT ON (" + position + ")" : "ORDER BY " + position) +
+                        ", or give them different aliases");
+    }
+  }
+}
 
 void ResolveItemAliases(std::vector<SelectItemAst>& items, const std::vector<ColumnRef>& input) {
   size_t nodes = 0;

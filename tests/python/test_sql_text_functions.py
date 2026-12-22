@@ -128,6 +128,19 @@ def test_md5_of_every_block_length(engines):
     assert got == [hashlib.md5(text.encode()).hexdigest() for text in texts]
 
 
+def test_large_strings_stay_large(engines):
+    session, _ = engines
+    session.register("large", pa.table({"s": pa.array(["xhellox", None], pa.large_string())}))
+    got = pa.table(session.sql("SELECT trim(s, 'x') a, substr(s, 2, 3) b, substr(s, -2) c, s[2:3] d, s[1] e, hex(s) f FROM large").collect())
+    assert set(got.schema.types) == {pa.large_string()}
+    assert got.to_pylist()[0] == {"a": "hello", "b": "hel", "c": "ox", "d": "he", "e": "x", "f": "7868656C6C6F78"}
+
+
+def test_subscript_of_null(engines):
+    answer(engines, "SELECT NULL[1], array_extract(NULL, 1)")
+    assert pa.table(engines[0].sql("SELECT NULL[1:2] AS x").collect()).to_pylist() == [{"x": None}]
+
+
 def test_functions_filter_and_group(engines):
     answer(engines, "SELECT s[1] AS first, count(*) FROM t WHERE trim(s, 'x') <> '' GROUP BY s[1] ORDER BY 1")
     answer(engines, "SELECT s FROM t WHERE substr(s, i) LIKE '%l%' ORDER BY hex(s)")
@@ -149,6 +162,10 @@ def test_parameters_in_text_functions():
         ]:
             cur.execute(sql, params)
             assert cur.fetchone() == (want,), sql
+        # hex takes several types, so the other use of the parameter decides.
+        for sql, kind in (("SELECT hex($1), $1 + 1", pa.int64()), ("SELECT md5($1), $1 = X'00'", pa.binary()),
+                          ("SELECT hex($1)", pa.string()), ("SELECT $1[1]", pa.string())):
+            assert cur.adbc_prepare(sql).types == [kind], sql
 
 
 @pytest.mark.parametrize("sql, error", [
@@ -156,6 +173,9 @@ def test_parameters_in_text_functions():
     ("SELECT hex(true)", TypeError),
     ("SELECT hex(DATE '2024-01-01')", TypeError),
     ("SELECT md5(5)", TypeError),
+    ("SELECT b[1:2] FROM t", TypeError),
+    ("SELECT trim(b, 'a') FROM t", TypeError),
+    ("SELECT substr(b, 1) FROM t", TypeError),
     ("SELECT bit_length(5)", TypeError),
     ("SELECT s['a':'b'] FROM t", TypeError),
     ("SELECT substr(s, 1.5) FROM t", TypeError),

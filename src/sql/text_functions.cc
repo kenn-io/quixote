@@ -30,7 +30,8 @@ class TextFunctionBinder {
       if (ast_.args.size() == 3) length = Position(2);
       const auto from = Constant(start);
       const auto count = length ? Constant(*length) : std::numeric_limits<int64_t>::max();
-      if (from && count && *count >= 0) return Value(text.expr.Substr(*from, *count), text.type);
+      // From a negative start, the rest of the string can be longer than any count.
+      if (from && count && *count >= 0 && (length || *from >= 0)) return Value(text.expr.Substr(*from, *count), text.type);
       return Value(text.expr.Substr(std::move(start), std::move(length)), text.type);
     }
     // s[first:last]
@@ -42,7 +43,12 @@ class TextFunctionBinder {
     }
     if (fn_ == "hex" || fn_ == "to_hex" || fn_ == "md5" || fn_ == "bit_length") {
       Arguments(1, 1, "one argument");
-      auto v = Argument(0, Type::Utf8);
+      auto v = BindExpr(st_, ast_.args[0], cols_, group_env_, windows_);
+      if (v.is_untyped_null) {
+        // Any of several types will do, so another use of a parameter decides its type.
+        RecordParamDefault(st_, v, Type::Utf8);
+        v = Value(LitNull(Type::Utf8), Type::Utf8);
+      }
       const bool number = v.type.integer_bits() != 0;
       if (!v.type.has_byte_offsets() && !(number && fn_.ends_with("hex")))
         Fail(ast_.args[0].pos, fn_ + " does not accept " + v.type.ToString(), ErrorCode::Type);
@@ -65,7 +71,13 @@ class TextFunctionBinder {
     return v.is_untyped_null ? CoerceTo(st_, std::move(v), untyped, ast_.args[i].pos) : v;
   }
 
-  BoundVal Text(size_t i) { return CoerceTo(st_, Argument(i, Type::Utf8), Type::Utf8, ast_.args[i].pos); }
+  // LargeUtf8 stays as it is.
+  BoundVal Text(size_t i) {
+    auto v = Argument(i, Type::Utf8);
+    if (v.type.is_text()) return v;
+    if (v.type.is_binary()) Fail(ast_.args[i].pos, fn_ + " requires a string, not a BLOB", ErrorCode::Type);
+    return CoerceTo(st_, std::move(v), Type::Utf8, ast_.args[i].pos);
+  }
 
   Expr Position(size_t i) { return BindStringPosition(st_, ast_.args[i], cols_, group_env_, windows_); }
 
