@@ -15,6 +15,10 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'actions/download-artifact@v8.0.2'
         - 'pypa/gh-action-pypi-publish@v1.14.3'
+    '.github/workflows/sanitizers.yml':
+        - 'actions/cache@v6.1.0'
+        - 'actions/checkout@v7.0.1'
+        - 'astral-sh/setup-uv@v10.3.3'
     '.github/workflows/wheels.yml':
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'

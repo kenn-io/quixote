@@ -19,14 +19,19 @@
 namespace quixote::sql {
 
 namespace {
+bool IsBitwiseName(std::string_view fn) { return fn == "bit_and" || fn == "bit_or" || fn == "bit_xor"; }
+bool IsCountIfName(std::string_view fn) { return fn == "count_if" || fn == "countif"; }
+}  // namespace
 
 bool IsAggregateName(std::string_view fn) {
   return fn == "count" || fn == "sum" || fn == "avg" || fn == "min" || fn == "max" ||
          fn == "bool_and" || fn == "bool_or" ||
          fn == "stddev" || fn == "stddev_samp" || fn == "stddev_pop" ||
          fn == "var_samp" || fn == "variance" || fn == "var_pop" ||
-         fn == "any_value" || fn == "first";
+         fn == "any_value" || fn == "first" || IsBitwiseName(fn) || IsCountIfName(fn);
 }
+
+namespace {
 
 bool IsWindowOnlyName(std::string_view fn) {
   return fn == "row_number" || fn == "rank" || fn == "dense_rank" || fn == "lag" || fn == "lead" ||
@@ -405,7 +410,7 @@ bool IsAbsentGroupGuaranteedNull(const ExprAst& expr) {
           fn == "bool_and" || fn == "bool_or" ||
           fn == "stddev" || fn == "stddev_samp" || fn == "stddev_pop" ||
           fn == "var_samp" || fn == "variance" || fn == "var_pop" ||
-          fn == "any_value" || fn == "first") {
+          fn == "any_value" || fn == "first" || IsBitwiseName(fn)) {
         return true;
       }
       if (fn == "count" || fn == "coalesce" || fn == "ifnull" || fn == "nvl" ||
@@ -744,7 +749,15 @@ bool ContainsSubquery(const ExprAst& ast) {
   return false;
 }
 
-bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b) {
+bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols) {
+  if (cols && a.kind == ExprKind::Column && b.kind == ExprKind::Column) {
+    auto physical = [&](const ExprAst& c) {
+      if (!c.physical.empty()) return c.physical;
+      const auto* found = ResolveColumn(*cols, c.qualifier, c.text, c.pos, true);
+      return found ? found->physical : std::string();
+    };
+    if (const auto name = physical(a); !name.empty() && name == physical(b)) return true;
+  }
   const bool same_flag = a.kind == ExprKind::Column ? true : (a.flag == b.flag);
   if (a.kind != b.kind || !same_flag || a.flag2 != b.flag2 || a.param_index != b.param_index ||
       a.args.size() != b.args.size() || a.physical != b.physical || a.extra != b.extra ||
@@ -758,7 +771,7 @@ bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b) {
     if (detail::FoldAscii(a.qualifier) != detail::FoldAscii(b.qualifier)) return false;
   }
   if (static_cast<bool>(a.filter) != static_cast<bool>(b.filter)) return false;
-  if (a.filter && !AstStructurallyEqual(*a.filter, *b.filter)) return false;
+  if (a.filter && !AstStructurallyEqual(*a.filter, *b.filter, cols)) return false;
   // Subqueries are not compared structurally; only the same node is equal.
   if (a.subquery != b.subquery) return false;
   if (static_cast<bool>(a.window) != static_cast<bool>(b.window)) return false;
@@ -768,19 +781,19 @@ bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b) {
     if (detail::FoldAscii(wa.ref_name) != detail::FoldAscii(wb.ref_name)) return false;
     if (wa.partition_by.size() != wb.partition_by.size() || wa.order_by.size() != wb.order_by.size()) return false;
     for (size_t i = 0; i < wa.partition_by.size(); ++i) {
-      if (!AstStructurallyEqual(wa.partition_by[i], wb.partition_by[i])) return false;
+      if (!AstStructurallyEqual(wa.partition_by[i], wb.partition_by[i], cols)) return false;
     }
     for (size_t i = 0; i < wa.order_by.size(); ++i) {
       const auto& oa = wa.order_by[i];
       const auto& ob = wb.order_by[i];
       if (oa.descending != ob.descending || oa.nulls_first != ob.nulls_first) return false;
-      if (!AstStructurallyEqual(oa.expr, ob.expr)) return false;
+      if (!AstStructurallyEqual(oa.expr, ob.expr, cols)) return false;
     }
     if (wa.frame.has_value() != wb.frame.has_value()) return false;
     if (wa.frame) {
-      const auto same_bound = [](const FrameBoundAst& x, const FrameBoundAst& y) {
+      const auto same_bound = [&](const FrameBoundAst& x, const FrameBoundAst& y) {
         return x.kind == y.kind && x.offset.has_value() == y.offset.has_value() &&
-               (!x.offset || AstStructurallyEqual(*x.offset, *y.offset));
+               (!x.offset || AstStructurallyEqual(*x.offset, *y.offset, cols));
       };
       if (wa.frame->unit != wb.frame->unit || wa.frame->exclude != wb.frame->exclude ||
           !same_bound(wa.frame->start, wb.frame->start) || !same_bound(wa.frame->end, wb.frame->end)) {
@@ -789,7 +802,7 @@ bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b) {
     }
   }
   for (size_t i = 0; i < a.args.size(); ++i) {
-    if (!AstStructurallyEqual(a.args[i], b.args[i])) return false;
+    if (!AstStructurallyEqual(a.args[i], b.args[i], cols)) return false;
   }
   return true;
 }
@@ -948,6 +961,9 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::FormatInteger:
     case Op::ParseTemporal:
     case Op::FormatTemporal:
+    case Op::ParseDecimal:
+    case Op::FormatDecimal:
+    case Op::ParseBoolean:
       break;
     default:
       return false;
@@ -1247,6 +1263,19 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     filter_cond = std::move(fb.expr);
   }
 
+  // The one boolean argument, null where the filter excludes the row.
+  const auto bind_condition = [&]() -> Expr {
+    if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
+    auto v = bind_arg(ast.args[0], Type::Boolean);
+    const bool quoted_str = v.literal_ast && v.literal_ast->kind == ExprKind::String && v.type.is_text();
+    if (v.is_untyped_null || (v.type != Type::Boolean && quoted_str)) {
+      v = CoerceTo(st, std::move(v), Type::Boolean, ast.args[0].pos);
+    } else if (v.type != Type::Boolean) {
+      Fail(ast.args[0].pos, fn + " requires a boolean argument", ErrorCode::Type);
+    }
+    return filter_cond ? IfElse(*filter_cond, std::move(v.expr), LitNull(Type::Boolean)) : std::move(v.expr);
+  };
+
   Expr raw_agg = CountRows();
   Type result_type = Type::Int64;
   bool is_count = false;
@@ -1271,21 +1300,19 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     } else {
       Fail(ast.pos, "COUNT requires 1 argument");
     }
+  } else if (IsCountIfName(fn)) {
+    is_count = true;
+    // The rows that count hold one distinct value.
+    const auto counted = IfElse(bind_condition(), Lit(int64_t{1}), LitNull(Type::Int64));
+    raw_agg = ast.flag ? counted.CountDistinct() : counted.Count();
   } else if (fn == "bool_and" || fn == "bool_or") {
     // Boolean min/max is idempotent, so DISTINCT produces the same result.
-    if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
-    auto v = bind_arg(ast.args[0], Type::Boolean);
-    const bool quoted_str = v.literal_ast && v.literal_ast->kind == ExprKind::String && v.type.is_text();
-    if (v.is_untyped_null || (v.type != Type::Boolean && quoted_str)) {
-      v = CoerceTo(st, std::move(v), Type::Boolean, ast.args[0].pos);
-    } else if (v.type != Type::Boolean) {
-      Fail(ast.args[0].pos, fn + " requires a boolean argument", ErrorCode::Type);
-    }
-    Expr inner = filter_cond ? IfElse(*filter_cond, std::move(v.expr), LitNull(Type::Boolean)) : std::move(v.expr);
+    const auto inner = bind_condition();
     raw_agg = (fn == "bool_and") ? inner.Min() : inner.Max();
     result_type = Type::Boolean;
   } else {
-    if (ast.flag && fn != "sum" && fn != "avg") {
+    // Repeating a value changes neither its AND nor its OR.
+    if (ast.flag && fn != "sum" && fn != "avg" && fn != "bit_and" && fn != "bit_or") {
       Fail(ast.pos, fn + "(DISTINCT ...) is not supported", ErrorCode::NotImplemented);
     }
     if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
@@ -1293,8 +1320,8 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     if (v.is_untyped_null) {
       const bool numeric_agg = fn == "sum" || fn == "avg" || fn == "stddev" || fn == "stddev_samp" ||
                                fn == "stddev_pop" || fn == "var_samp" || fn == "variance" || fn == "var_pop";
-      if (numeric_agg) {
-        v = CoerceTo(st, std::move(v), Type::Float64, ast.args[0].pos);
+      if (numeric_agg || IsBitwiseName(fn)) {
+        v = CoerceTo(st, std::move(v), numeric_agg ? Type::Float64 : Type::Int64, ast.args[0].pos);
       } else {
         defer_type = st.inferred_params && st.params.empty();
         if (defer_type) CollectUntypedParams(v, untyped_params);
@@ -1311,6 +1338,9 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     else if (fn == "var_samp" || fn == "variance") raw_agg = inner.VarSamp();
     else if (fn == "var_pop") raw_agg = inner.VarPop();
     else if (fn == "any_value") raw_agg = inner.AnyValue();
+    else if (fn == "bit_and") raw_agg = inner.BitAnd();
+    else if (fn == "bit_or") raw_agg = inner.BitOr();
+    else if (fn == "bit_xor") raw_agg = inner.BitXor();
     else if (fn == "first") {
       // any_value() skips NULLs, so it cannot stand in for null-preserving first().
       Fail(ast.pos, "first() is not supported; use any_value()", ErrorCode::NotImplemented);
@@ -1321,7 +1351,7 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     Schema sc;
     sc.fields.reserve(cols.size());
     for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
-    auto plan = ast.flag ? detail::BindGroupBy(detail::BindInput(sc), {}, {raw_agg})
+    auto plan = ast.flag && !IsBitwiseName(fn) ? detail::BindGroupBy(detail::BindInput(sc), {}, {raw_agg})
                          : detail::BindSelect(detail::BindInput(sc), {raw_agg});
     result_type = plan.schema.fields.front().type;
   }
@@ -1665,7 +1695,8 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     else if (fn == "stddev_pop") raw_win = value.StddevPop();
     else if (fn == "var_pop") raw_win = value.VarPop();
     else if (fn == "variance" || fn == "var_samp") raw_win = value.VarSamp();
-    else raw_win = value.StddevSamp();
+    else if (fn == "stddev" || fn == "stddev_samp") raw_win = value.StddevSamp();
+    else Fail(ast.pos, "unsupported window function: " + fn, ErrorCode::NotImplemented);
   } else {
     Fail(ast.pos, "unsupported window function: " + fn, ErrorCode::NotImplemented);
   }
@@ -2505,6 +2536,11 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
     case ExprKind::Cast: {
       const Type target = ParseSqlType(ast);
       auto inner = BindExpr(st, ast.args[0], cols, group_env, windows, target);
+      // A bare NULL that a derived table passes on has a placeholder type until a cast.
+      if (const auto& node = detail::ExprAccess::Get(inner.expr); node.op == detail::Op::Column && !inner.is_untyped_null) {
+        const auto c = std::ranges::find(cols, node.name, &ColumnRef::physical);
+        if (c != cols.end() && c->untyped_null) inner = {LitNull(target), target, false, nullptr};
+      }
       auto out = CoerceTo(st, std::move(inner), target, ast.pos, ast.flag);
       // An explicit CAST fixes the value's SQL type, even when it matches the literal's
       // default type (e.g. CAST(1 AS BIGINT) or CAST('1' AS VARCHAR)).
