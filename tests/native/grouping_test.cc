@@ -2734,14 +2734,18 @@ void GrowthBytesCoverTheNextBatch() {
       }
       const auto fixed = FixtureBatch(numbers, {values, values});
       const auto text = MakeStrings(budget, rows, 4, [&](size_t i) -> StringValue { return names[i]; });
-      const std::array columns{text, Columns(fixed)[0], Columns(fixed)[1], text};
+      const auto other = MakeStrings(budget, rows, 4, [&](size_t i) -> StringValue {
+        return std::string_view(names[i]).substr(0, text_bytes / 2);
+      });
+      const std::array columns{text, Columns(fixed)[0], Columns(fixed)[1], other};
       const auto growth = groups.state->GrowthBytes(rows);
       CHECK(growth);
       const auto before = resource.peak = resource.live;
       AccumulateGroups(scratch, plan, columns, 0, rows, {}, *groups.state);
       CHECK(groups.state->size() == next);
       // A block of text holds 64 KiB, and the last one can stay almost empty.
-      CHECK(resource.peak - before <= *growth + ((texts * rows * text_bytes >> 16) + 2 << 16));
+      const size_t text_growth = texts ? (2 * rows * text_bytes >> 16) + 2 << 16 : 0;
+      CHECK(resource.peak - before <= *growth + text_growth);
     }
   }
 }

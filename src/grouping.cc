@@ -1790,7 +1790,7 @@ NumericPartitionTestHooks& NumericPartitionHooks() {
 }
 
 std::atomic<uint64_t>& LargeTableMinimumLimit() {
-  static std::atomic<uint64_t> limit{1 << 30};
+  static std::atomic<uint64_t> limit{uint64_t{8} << 30};
   return limit;
 }
 

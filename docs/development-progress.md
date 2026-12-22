@@ -785,28 +785,34 @@ wrong: the quarter also protects the rest of the query, and review found six
 plans that ran before and then ended in a memory error. A result can be larger
 than its table when groups share strings. A top-K with a second sort key can
 keep every group. A sort, a join or another grouping in front can come to need
-more memory later. Computed keys can be longer than the input they come from. And
-writing a group to disk takes copies of its key, so a very long key must not
-stay in a large table. A table may therefore go past the quarter only if:
+more memory later. Computed strings can be longer than the input they come from.
+Writing a group to disk takes copies of its key. And a scan decodes a whole batch
+before the grouping can react to it. A table may therefore go past the quarter
+only if the rest of the query has a bound:
 
 - the one context reads its input itself, from a scan or a source;
 - a top-K without ties takes the groups, so at most 128 of them come out;
-- each string key is a plain column, and none has been longer than 1/1024 of the
-  limit so far, or less with several of them;
-- the aggregates have a fixed size;
-- the limit is at least 1 GiB, so that the reserve holds large Parquet pages.
+- the string keys are plain columns, no key, aggregate or filter builds strings,
+  and the aggregates have a fixed size;
+- no string so far was longer than 16 KiB, or less with several string keys. A
+  large table is written out before a batch that has one is added;
+- the limit is at least 8 GiB, so the reserve is 2 GiB. A query gets that much
+  by default on a machine with 40 GiB of memory.
 
-All other groupings keep the quarter. A result that is not cut to a top-K still
-goes to disk early on one thread.
+All other groupings keep the quarter. So a result that is not cut to a top-K
+still goes to disk early on one thread. One case remains where a query could
+fail that ran before: a batch of 32,768 rows that needs more than 2 GiB, in a
+file whose strings were all shorter than 16 KiB until then.
 
 The gains are in the table below.
 
-A random search compared `main` with this change on 5,599 groupings, with the
-1 GiB minimum off so that limits of 32 to 96 MiB used the new rule. It varied key
-lengths up to 40% of the limit, key columns, sort keys, batch and page sizes and
-the stage in front. Every grouping had the same outcome on both builds, with
-exact counts and its peak within the limit. The same search found 60 failures in
-2,027 groupings with the first version.
+A random search compared `main` with this change on 3,809 groupings that end in a
+top-K, with the 8 GiB minimum off so that limits of 32 to 96 MiB used the new
+rule. It varied key lengths up to 40% of the limit, key columns, sort keys, batch
+and page sizes, computed strings and the stage in front. Every grouping that ran
+on `main` ran here, with exact counts and its peak within the limit. An earlier
+form of the same search found 60 failures in 2,027 groupings with the first
+version.
 
 Partitions on one thread were tried again for string and multi-column keys, now
 against lookups that start their loads early. With 16 or 128 partitions Q5, Q12,

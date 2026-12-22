@@ -570,12 +570,12 @@ void CheckPrepareMergeHeadroomSpill(const std::filesystem::path& directory) {
 }
 #endif
 
-// One context may fill most of its limit with groups by long strings if they go
-// to a top-K. These tables pass the quarter of the limit at which any other
-// grouping by strings goes to disk. Every query must finish within its limit.
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+// One context may fill most of its limit with groups by strings if they go to a
+// top-K. These tables pass the quarter of the limit at which any other grouping
+// by strings goes to disk. Every query must finish within its limit.
 void CheckLargeTable(const std::filesystem::path& directory) {
-  constexpr size_t mib = 1 << 20, limit = 64 * mib, length = 60'000;
-  const auto previous = LargeTableMinimumLimit().exchange(0);
+  constexpr size_t mib = 1 << 20, limit = 64 * mib, length = 15'000;
   const Schema schema{{{"k", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}}}, {}};
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 30);
   const auto name = [](size_t i, size_t bytes) {
@@ -588,24 +588,40 @@ void CheckLargeTable(const std::filesystem::path& directory) {
     size_t mib;
     std::vector<Extra> extra;
     std::vector<Expr> keys;
-    std::vector<SortKey> order;
-    bool stage_before, spills;
+    bool spills;
+    std::vector<SortKey> order{{"n", true}};
+    std::vector<Expr> more{};
+    std::optional<Expr> filter{};
+    bool stage_before = false;
+    size_t rows = 5;
+    uint64_t minimum = 0;
   };
   const std::vector<Expr> k{Col("k")};
-  const std::vector<SortKey> top{{"n", true}};
+  std::vector<Expr> copies;
+  for (int i = 0; i < 5; ++i) copies.push_back(Col("k").Alias("k" + std::to_string(i)));
   for (const auto& test : {
-           Case{30, {}, k, top, false, false},
-           Case{30, {}, {Col("k"), Col("v").Multiply(Lit(int64_t{0})).Alias("z")}, top, false, false},
+           Case{30, {}, k, false},
+           Case{30, {}, {Col("k"), Col("v").Multiply(Lit(int64_t{0})).Alias("z")}, false},
+           Case{.mib = 30, .keys = k, .spills = false, .more = {Col("v").Sum().Alias("s"), Col("k").Length().Max().Alias("l")}},
+           Case{.mib = 30, .keys = k, .spills = false, .filter = Col("k").Length().NotEqual(Lit(int64_t{0}))},
            // A quarter of the limit stays free for the rest of the query.
-           Case{44, {}, k, top, false, true},
-           Case{90, {}, k, top, false, true},
+           Case{44, {}, k, true},
+           Case{90, {}, k, true},
            // A flush takes copies of its longest key. They must fit beside the table.
-           Case{22, {{0, 28 * mib}}, k, top, false, true},
-           Case{36, {{590, 16 * mib}}, k, top, false, true},
+           Case{22, {{0, 28 * mib}}, k, true},
+           Case{33, {{2200, 16 * mib}}, k, true},
+           Case{30, {{10, 20'000}}, k, true},
+           Case{33, {{2200, 4 * mib - 1}}, copies, true},
            // These may need more room than a large table leaves.
-           Case{30, {}, k, {{"n", true}, {"k", false}}, false, true},
-           Case{30, {}, {Col("k").Lower()}, top, false, true},
-           Case{30, {}, k, top, true, true}}) {
+           Case{30, {}, k, true, {{"n", true}, {"k", false}}},
+           Case{30, {}, {Col("k").Lower()}, true},
+           Case{.mib = 30, .keys = k, .spills = true, .more = {Col("k").Concat(Col("k")).Length().Max().Alias("l")}},
+           Case{.mib = 30, .keys = k, .spills = true, .more = {Col("k").Max().Alias("l")}},
+           Case{.mib = 30, .keys = k, .spills = true, .filter = Col("k").Lower().Length().NotEqual(Lit(int64_t{0}))},
+           Case{.mib = 30, .keys = k, .spills = true, .stage_before = true},
+           Case{.mib = 30, .keys = k, .spills = true, .rows = 200},
+           Case{.mib = 30, .keys = k, .spills = true, .minimum = limit + 1}}) {
+    const auto previous = LargeTableMinimumLimit().exchange(test.minimum);
     // Every key comes once, and then the first five come again, up to five times.
     const size_t others = test.mib * mib / length;
     std::vector<std::string> keys;
@@ -615,8 +631,8 @@ void CheckLargeTable(const std::filesystem::path& directory) {
     }
     for (size_t i = 0; i < 5; ++i) for (size_t n = i; n < 5; ++n) keys.push_back(name(i, length));
     std::vector<Batch> batches;
-    for (size_t first = 0; first < keys.size(); first += 16) {
-      const auto rows = std::min<size_t>(16, keys.size() - first);
+    for (size_t first = 0; first < keys.size(); first += 64) {
+      const auto rows = std::min<size_t>(64, keys.size() - first);
       const auto text = MakeStrings(budget, rows, 4, [&](size_t i) -> StringValue { return keys[first + i]; });
       std::vector<Cell> values;
       for (size_t i = 0; i < rows; ++i) values.push_back(int64_t(first + i));
@@ -628,20 +644,26 @@ void CheckLargeTable(const std::filesystem::path& directory) {
       Session session(runtime, limit);
       auto input = session.FromTable(Table::FromBatches(schema, std::move(batches)));
       if (test.stage_before) input = input.Limit(1 << 20);
-      const auto result = input.GroupBy(test.keys, {CountRows().Alias("n")}).Sort(test.order).Limit(5)
-          .Collect({.max_contexts = 1});
-      CHECK(Values(result, test.keys.size()) == (std::vector<Cell>{6, 5, 4, 3, 2}));
+      if (test.filter) input = input.Filter(*test.filter);
+      std::vector<Expr> values{CountRows().Alias("n")};
+      values.insert(values.end(), test.more.begin(), test.more.end());
+      const auto result = input.GroupBy(test.keys, values).Sort(test.order).Limit(test.rows).Collect({.max_contexts = 1});
+      auto counts = Values(result, test.keys.size());
+      CHECK(counts.size() == test.rows);
+      counts.resize(5);
+      CHECK(counts == (std::vector<Cell>{6, 5, 4, 3, 2}));
       size_t row = 0;
       for (const auto& batch : result.batches())
-        for (size_t r = 0; r < batch.num_rows(); ++r) CHECK(StringAt(Columns(batch)[0], r) == name(row++, length));
+        for (size_t r = 0; r < batch.num_rows() && row < 5; ++r) CHECK(StringAt(Columns(batch)[0], r) == name(row++, length));
     }
+    LargeTableMinimumLimit().store(previous);
     const auto stats = runtime->stats();
     CHECK((stats.total_spilled_bytes > 0) == test.spills);
     CHECK(stats.peak_working_bytes <= limit && stats.working_live_bytes == 0 && stats.spilled_bytes == 0);
   }
-  LargeTableMinimumLimit().store(previous);
   CHECK(std::filesystem::is_empty(directory));
 }
+#endif
 
 void CheckGroupReplay(const std::shared_ptr<MemoryLedger>& ledger) {
   const Schema schema{{{"a", Type::Int64}, {"b", Type::Int64}, {"v", Type::Int64}}};

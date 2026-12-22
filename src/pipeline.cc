@@ -212,10 +212,24 @@ struct GroupSpill {
       if (value->op == Op::AnyValue && value->type.is_nested()) nested_winners.push_back(value->left.get());
   }
 
+  static uint64_t LongestString(const Column& column, uint64_t begin, uint64_t end) {
+    const auto longest = [&]<class Offset>(Offset) {
+      const auto* offsets = column.offsets.data() + (column.offset + begin) * sizeof(Offset);
+      Offset previous, next, most = 0;
+      std::memcpy(&previous, offsets, sizeof(Offset));
+      for (uint64_t row = begin; row < end; ++row, previous = next) {
+        std::memcpy(&next, offsets += sizeof(Offset), sizeof(Offset));
+        most = std::max<Offset>(most, next - previous);
+      }
+      return static_cast<uint64_t>(most);
+    };
+    return column.offset_width == 8 ? longest(int64_t{}) : longest(int32_t{});
+  }
+
   // Foreign Arrow buffers may exceed the query budget. Use physical offsets
   // to bound the bytes a morsel could copy into its group and extrema arenas.
-  // A row that is too long on its own waits for a flush, with no rows taken,
-  // if the table is `large`: a flush needs room for copies of its key.
+  // If the table is `large` and a string is too long for it, no row is taken
+  // before a flush, which needs room for copies of its longest key.
   size_t BoundRows(std::span<const Column> columns, size_t begin, size_t rows, Selection selection, bool large) {
     auto count = selection ? selection->size() : rows;
     while (count) {
@@ -235,10 +249,6 @@ struct GroupSpill {
         growth.Add(encoded.bytes(), 3);
       }
       const bool fits = growth.bytes() <= input_bytes;
-      if (!fits && count == 1 && large) {
-        flush_first = true;
-        return 0;
-      }
       if (fits || count == 1) {
         // An oversized single key must still have the budget to itself at flush.
         // Only scan individual row lengths when the whole morsel exceeds the
@@ -246,25 +256,15 @@ struct GroupSpill {
         if (long_key_bytes && !oversized_keys.load(std::memory_order_relaxed)) {
           if (!fits) {
             oversized_keys.store(true, std::memory_order_relaxed);
-          } else if (growth.bytes() > long_key_bytes) {
-            bool oversized = false;
-            for (const auto& column : columns) {
-              if (column.children || !column.offsets.size()) continue;
-              const auto span = uint64_t(StringOffset(column, column.offset + end) -
-                                         StringOffset(column, column.offset + first));
-              if (span <= long_key_bytes) continue;
-              for (uint64_t r = first; r < end; ++r) {
-                const auto len = uint64_t(StringOffset(column, column.offset + r + 1) -
-                                          StringOffset(column, column.offset + r));
-                if (len > long_key_bytes) {
-                  oversized = true;
-                  break;
-                }
-              }
-              if (oversized) break;
-            }
-            if (oversized) oversized_keys.store(true, std::memory_order_relaxed);
+          } else if (growth.bytes() > long_key_bytes && std::ranges::any_of(columns, [&](const auto& column) {
+                return !column.children && column.offsets.size() && LongestString(column, first, end) > long_key_bytes;
+              })) {
+            oversized_keys.store(true, std::memory_order_relaxed);
           }
+        }
+        if (large && oversized_keys.load(std::memory_order_relaxed)) {
+          flush_first = true;
+          return 0;
         }
         break;
       }
@@ -2416,10 +2416,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 
   // The share that GroupMemoryPressure allows leaves room to copy the whole
   // table, and for whatever else the query may need. Text never moves, so a
-  // table that is mostly text could hold far more. That is safe only if nothing
-  // else will want the room: the only context reads its input itself, and a
-  // top-K without ties takes at most 128 groups at the end. Text must be stored
-  // as it was read, so that the input bounds how much one batch adds.
+  // table that is mostly text could hold far more. That is safe only if what
+  // else the query needs has a bound: the only context reads its input itself, a
+  // top-K without ties takes at most 128 groups at the end, no expression
+  // builds strings, and no string has been long. A batch of 32,768 rows then
+  // needs at most 512 MiB for a copy of a column, and far less as a rule.
   void BindLargeTable() {
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     const auto limit = budget_->state()->limit;
@@ -2427,15 +2428,16 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         !GroupLimit() || GroupLimit()->keep_ties || !(input_->scan || input_->source || input_->table) ||
         has_distinct_ || prefix_ || moment_bytes_per_group_) return;
     const auto texts = std::ranges::count_if(plan_->keys, [](const auto& key) { return key->type.has_byte_offsets(); });
-    if (!texts || std::ranges::any_of(plan_->keys, [](const auto& key) {
-          return InternedGroupKey(key->type) && !(key->op == Op::Column && key->type.has_byte_offsets());
-        }) ||
-        std::ranges::any_of(plan_->values, [](const auto& value) {
-          return value->type.has_byte_offsets() || value->type.is_nested();
-        })) return;
+    const auto builds = [](const auto& self, const BoundExpr& e) -> bool {
+      if (e.op != Op::Column && e.op != Op::Literal && (e.type.has_byte_offsets() || e.type.is_nested())) return true;
+      const auto operand = [&](const auto& child) { return child && self(self, *child); };
+      return operand(e.left) || operand(e.right) || operand(e.otherwise) || std::ranges::any_of(e.fields, operand);
+    };
+    const auto simple = [&](const auto& e) { return !builds(builds, *e); };
+    if (!texts || !std::ranges::all_of(plan_->keys, simple) || !std::ranges::all_of(plan_->values, simple) ||
+        !std::ranges::all_of(plan_->predicates, simple)) return;
     allow_large_table_ = true;
-    // The groups that the top-K takes then need an eighth of the limit at most.
-    spill_->long_key_bytes = std::max<uint64_t>(1, limit / 1024 / texts);
+    spill_->long_key_bytes = std::max<uint64_t>(1, std::min<uint64_t>(16 << 10, limit / 1024) / texts);
 #endif
   }
 
