@@ -1,4 +1,4 @@
-"""SELECT aliases in later items, WHERE, HAVING and ORDER BY expressions, and ORDER BY ALL."""
+"""SELECT aliases in later items, WHERE, HAVING and ORDER BY, names that outputs share, and ORDER BY ALL."""
 import pyarrow as pa
 import pytest
 import quixote as qe
@@ -118,6 +118,63 @@ def test_sql_where_uses_an_alias(session, duck, sql, want):
     ("SELECT DISTINCT ON (a % 2) k AS a, v FROM t WHERE v < 60 ORDER BY v", [(1, 10), (2, 30)]),
 ])
 def test_sql_order_by_expression_uses_an_alias(session, duck, sql, want):
+    check(session, duck, sql, want)
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT k AS x, v AS X FROM t ORDER BY x",
+    "SELECT *, v AS k FROM t ORDER BY k",
+    "SELECT * FROM t JOIN u ON t.k = u.k ORDER BY k",
+    "SELECT t.k, u.k FROM t LEFT JOIN u ON t.k = u.k ORDER BY k DESC",
+    "SELECT sum(v) AS x, sum(k) AS x FROM t GROUP BY k ORDER BY x",
+    "SELECT row_number() OVER (ORDER BY k) AS x, row_number() OVER (ORDER BY v) AS x FROM t ORDER BY x",
+    "SELECT DISTINCT k AS x, v AS x FROM t ORDER BY x",
+    "SELECT DISTINCT ON (x) k AS x, v AS x FROM t",
+    "SELECT 1 AS x, 1.0 AS x ORDER BY x",
+    # A set operation takes its names from the first query.
+    "SELECT k AS x, v AS x FROM t UNION ALL SELECT 9, 8 ORDER BY x",
+    "SELECT k AS x, v AS x FROM t UNION SELECT 9, 8 EXCEPT SELECT 3, 50 ORDER BY x",
+    "(SELECT k AS x, v AS x FROM t ORDER BY 2 LIMIT 3) ORDER BY x",
+    "(SELECT k AS x, v AS x FROM t UNION ALL SELECT 9, 8 LIMIT 3) ORDER BY x",
+])
+def test_sql_ordering_refuses_a_name_two_outputs_share(session, sql):
+    with pytest.raises(ValueError, match="ambiguous alias: (x|k)"):
+        session.sql(sql)
+
+
+def test_sql_ambiguous_output_error_names_the_positions(session):
+    with pytest.raises(ValueError, match="outputs 2 and 3.*ORDER BY 2.*different aliases"):
+        session.sql("SELECT k, v AS x, k AS x FROM t ORDER BY x")
+    with pytest.raises(ValueError, match=r"outputs 1 and 2.*DISTINCT ON \(1\).*different aliases"):
+        session.sql("SELECT DISTINCT ON (x) k AS x, v AS x FROM t")
+
+
+# Outputs that repeat one expression share its values, so the name is not ambiguous.
+@pytest.mark.parametrize("sql, want", [
+    ("SELECT k AS x, k AS x FROM u ORDER BY x DESC LIMIT 2", [(5, 5), (2, 2)]),
+    ("SELECT k, u.k FROM u ORDER BY k DESC LIMIT 1", [(5, 5)]),
+    ("SELECT *, k FROM u ORDER BY k DESC LIMIT 1", [(5, 500, 5)]),
+    ("SELECT k + 1 AS x, u.K + 1 AS x FROM u ORDER BY x DESC LIMIT 1", [(6, 6)]),
+    ("SELECT sum(v) AS x, sum(t.v) AS x FROM t GROUP BY k ORDER BY x LIMIT 1", [(30, 30)]),
+    ("SELECT * FROM t JOIN u USING (k) ORDER BY k, v, w LIMIT 1", [(1, 10, 100)]),
+    ("SELECT DISTINCT ON (x) k AS x, k AS x FROM u ORDER BY x", [(1, 1), (2, 2), (5, 5)]),
+    ("SELECT k AS x, k AS x FROM u ORDER BY -x LIMIT 1", [(5, 5)]),
+    ("SELECT k AS x, k AS x, x + 1 FROM u WHERE x > 2", [(5, 5, 6)]),
+    ("SELECT k AS x, k AS x, count(*) FROM u GROUP BY x HAVING x > 1 ORDER BY x", [(2, 2, 2), (5, 5, 1)]),
+])
+def test_sql_repeats_of_one_expression_share_a_name(session, duck, sql, want):
+    check(session, duck, sql, want)
+
+
+@pytest.mark.parametrize("sql, want", [
+    ("SELECT k AS x, w AS x FROM u ORDER BY u.k DESC, 2 LIMIT 1", [(5, 500)]),
+    ("SELECT k AS x, w AS x, -w AS y FROM u ORDER BY y LIMIT 1", [(5, 500, -500)]),
+    ("SELECT 9 AS x, 8 AS y UNION ALL SELECT k AS x, w AS x FROM u ORDER BY x LIMIT 1", [(1, 100)]),
+    ("SELECT k AS x, w AS x, w AS z FROM u UNION ALL SELECT 9, 8, 7 ORDER BY z LIMIT 1", [(9, 8, 7)]),
+    # A derived table gives its columns different names before the outer query reads them.
+    ("SELECT * FROM (SELECT k AS x, -w AS x FROM u) z ORDER BY x LIMIT 1", [(1, -100)]),
+])
+def test_sql_ordering_beside_a_shared_name(session, duck, sql, want):
     check(session, duck, sql, want)
 
 

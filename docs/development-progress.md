@@ -838,8 +838,12 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   repeated alias is evaluated each time it is used; a `SELECT` list, and each
   expression in another clause, may expand to 100,000 nodes (a chain of about
   300 aliases, or 100 copies of a subquery); and a subquery cannot see the
-  aliases of the query around it. `ORDER BY name` still takes the first of two
-  outputs with that name, where DuckDB takes the last and PostgreSQL refuses.
+  aliases of the query around it.
+- `ORDER BY name` and `DISTINCT ON (name)` refuse a name that two different
+  outputs share, as PostgreSQL 18 does. Before, they took the first output
+  without a word, where DuckDB takes the last in a `SELECT` and the first after a
+  set operation. Outputs that repeat one expression, such as `k` and `t.k`, can
+  share a name in every clause.
 - **SF 100 through SQL (`37ed0f7`, 64 threads on the 64 cores of one socket
   of a dual EPYC 7763 host):** all 22 queries return the golden answers inside
   the suite's 8 GiB query budget (#118). The largest peak working memory is

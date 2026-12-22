@@ -2,10 +2,12 @@
 #pragma once
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -30,6 +32,8 @@ struct ColumnRef {
   bool untyped_null = false;     // bare NULL select item; set operations give it the other arm's type
   // Parameter indices flowing through an unconstrained untyped-null column during inference.
   std::vector<size_t> untyped_params;
+  // The name the query wrote for an output that was renamed because an earlier one has it.
+  std::string written_name;
 };
 
 // A declared primary key of one table reference, by physical column name: rows
@@ -260,6 +264,15 @@ void ResolveItemAliases(std::vector<SelectItemAst>& items, const std::vector<Col
 void ResolveAliases(ExprAst& expr, const std::vector<SelectItemAst>& items, const std::vector<ColumnRef>& input);
 void ResolveHavingAliases(ExprAst& having, const std::vector<SelectItemAst>& items,
                           const std::vector<ColumnRef>& input, const std::vector<ExprAst>& group_keys);
+// The expression of the item named `name`, or null when there is none. Fails when items with
+// different expressions share the name.
+const ExprAst* FindAlias(std::span<const SelectItemAst> items, const ExprAst& name,
+                         const std::vector<ColumnRef>& input);
+// Fails when `key`, a bare name in ORDER BY or DISTINCT ON, is the name of two outputs that
+// `same` does not call equal. `names` holds the names as the query wrote them.
+void RequireOneOutput(const ExprAst& key, bool distinct_on, const std::vector<std::string>& names,
+                      const std::function<bool(size_t, size_t)>& same);
+bool SameExpression(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>& input);
 ExprAst ResolveWhereAliases(const SelectAst& sel, const std::vector<ColumnRef>& input);
 // All of them at once for a correlated subquery, whose names must be settled before the
 // remaining ones are looked up in the outer query.

@@ -120,6 +120,7 @@ struct TableRefAst {
   std::string alias;
   std::vector<std::string> column_aliases;
   std::shared_ptr<QueryAst> subquery;
+  bool parenthesized = false;  // (SELECT ...) ORDER BY ...: the subquery is the query, not a table
   std::vector<std::vector<ExprAst>> values_rows;
   std::vector<ExprAst> func_args;
   // For Join:

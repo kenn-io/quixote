@@ -1074,6 +1074,11 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
       for (size_t i = 0; i < cols.size() && i < sub.columns.size(); ++i) {
         cols[i].untyped_null = sub.columns[i].untyped_null;
         cols[i].untyped_params = sub.columns[i].untyped_params;
+        // Clauses after a parenthesized query still see the names it wrote.
+        if (ref.parenthesized && !sub.columns[i].written_name.empty()) {
+          cols[i].name = sub.columns[i].written_name;
+          cols[i].folded_name = detail::FoldAscii(cols[i].name);
+        }
       }
       return {std::move(q), std::move(cols)};
     }
@@ -1953,10 +1958,13 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   // An item may name an earlier one, and an ORDER BY or DISTINCT ON expression any of them.
   // A bare name in those two clauses is matched to the output columns below.
   ResolveItemAliases(items, rel.columns);
+  auto same_item = [&](size_t a, size_t b) { return SameExpression(items[a].expr, items[b].expr, rel.columns); };
   for (auto& o : eff_order_by) {
+    RequireOneOutput(o.expr, false, raw_names, same_item);
     if (o.expr.kind != ExprKind::Column) ResolveAliases(o.expr, items, rel.columns);
   }
   for (auto& d : eff_distinct_on) {
+    RequireOneOutput(d, true, raw_names, same_item);
     if (d.kind != ExprKind::Column) ResolveAliases(d, items, rel.columns);
   }
 
@@ -2050,17 +2058,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     if (g.kind == ExprKind::Column && g.qualifier.empty() && g.physical.empty()) {
       // Input columns take precedence; otherwise resolve unambiguous SELECT alias.
       if (!ResolveColumn(rel.columns, "", g.text, g.pos, true)) {
-        const auto fg = detail::FoldAscii(g.text);
-        const SelectItemAst* alias_hit = nullptr;
-        size_t alias_cnt = 0;
-        for (const auto& it : items) {
-          if (!it.alias.empty() && detail::FoldAscii(it.alias) == fg) {
-            alias_hit = &it;
-            ++alias_cnt;
-          }
-        }
-        if (alias_cnt == 1) return alias_hit->expr;
-        if (alias_cnt > 1) Fail(g.pos, "ambiguous GROUP BY alias: " + g.text);
+        if (const ExprAst* alias = FindAlias(items, g, rel.columns)) return *alias;
       }
     }
     return std::nullopt;
@@ -2742,7 +2740,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   }
 
   // 7. Compute output column display names (deterministic deduplication).
-  std::vector<std::string> out_names = UniqueOutputNames(std::move(raw_names));
+  std::vector<std::string> out_names = UniqueOutputNames(raw_names);
 
   // 8. Bind ORDER BY (resolving 1-based positions, output aliases, or input expressions).
   std::vector<Expr> proj_exprs;
@@ -2756,9 +2754,16 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     proj_names.insert(phys);
     proj_exprs.push_back(std::move(bound_items[i].expr).Alias(phys));
     out_cols.push_back({"", "", phys, detail::FoldAscii(phys), phys, bound_items[i].type, true, false,
-                        untyped_items[i], std::move(untyped_param_lists[i])});
+                        untyped_items[i], std::move(untyped_param_lists[i]),
+                        phys == raw_names[i] ? std::string() : std::move(raw_names[i])});
   }
 
+  // The output a bare name in ORDER BY or DISTINCT ON stands for. Output names are unique by now.
+  auto output_named = [&](const ExprAst& e) -> const ColumnRef* {
+    if (e.kind != ExprKind::Column || !e.qualifier.empty() || !e.physical.empty()) return nullptr;
+    const auto it = std::ranges::find(out_cols, detail::FoldAscii(e.text), &ColumnRef::folded_name);
+    return it == out_cols.end() ? nullptr : &*it;
+  };
   std::vector<SortKey> sort_keys;
   size_t extra_sort_cols = 0;
   for (const auto& o : eff_order_by) {
@@ -2770,21 +2775,9 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       sort_keys.push_back({out_cols[static_cast<size_t>(idx - 1)].physical, o.descending, o.nulls_first});
       continue;
     }
-    // Check unambiguous output alias / output name match for unqualified identifier.
-    if (o.expr.kind == ExprKind::Column && o.expr.qualifier.empty() && o.expr.physical.empty()) {
-      const auto fo = detail::FoldAscii(o.expr.text);
-      size_t hit_idx = out_cols.size();
-      size_t hit_cnt = 0;
-      for (size_t i = 0; i < out_cols.size(); ++i) {
-        if (out_cols[i].folded_name == fo) { hit_idx = i; ++hit_cnt; }
-      }
-      if (hit_cnt == 1) {
-        sort_keys.push_back({out_cols[hit_idx].physical, o.descending, o.nulls_first});
-        continue;
-      }
-      if (hit_cnt > 1 && !ResolveColumn(rel.columns, "", o.expr.text, o.expr.pos, true)) {
-        Fail(o.expr.pos, "ambiguous ORDER BY column: " + o.expr.text);
-      }
+    if (const ColumnRef* output = output_named(o.expr)) {
+      sort_keys.push_back({output->physical, o.descending, o.nulls_first});
+      continue;
     }
     // Check if ORDER BY expression structurally matches one of the SELECT item expressions!
     bool matched_select = false;
@@ -2838,20 +2831,9 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
         d.kind == ExprKind::Timestamp || d.kind == ExprKind::Decimal) {
       Fail(d.pos, "DISTINCT ON non-integer literal has no effect");
     }
-    if (d.kind == ExprKind::Column && d.qualifier.empty() && d.physical.empty()) {
-      const auto fd = detail::FoldAscii(d.text);
-      size_t hit_idx = out_cols.size();
-      size_t hit_cnt = 0;
-      for (size_t i = 0; i < out_cols.size(); ++i) {
-        if (out_cols[i].folded_name == fd) { hit_idx = i; ++hit_cnt; }
-      }
-      if (hit_cnt == 1) {
-        push_distinct_on(out_cols[hit_idx].physical);
-        continue;
-      }
-      if (hit_cnt > 1 && !ResolveColumn(rel.columns, "", d.text, d.pos, true)) {
-        Fail(d.pos, "ambiguous DISTINCT ON column: " + d.text);
-      }
+    if (const ColumnRef* output = output_named(d)) {
+      push_distinct_on(output->physical);
+      continue;
     }
     bool matched = false;
     for (size_t i = 0; i < items.size(); ++i) {
@@ -2960,7 +2942,7 @@ Relation PlanSetOp(PlannerState& st, const SetOpAst& op,
     lproj.push_back((lc.untyped_null ? LitNull(target) : SqlCast(Col(lc.physical), lc.type, target, op.pos)).Alias(name));
     rproj.push_back((rc.untyped_null ? LitNull(target) : SqlCast(Col(rc.physical), rc.type, target, op.pos)).Alias(name));
     out_cols.push_back({"", "", name, detail::FoldAscii(name), name, target, true, false,
-                        lc.untyped_null && rc.untyped_null, std::move(out_untyped_params)});
+                        lc.untyped_null && rc.untyped_null, std::move(out_untyped_params), lc.written_name});
   }
   Query lq = left.query.Select(std::move(lproj));
   Query rq = right.query.Select(std::move(rproj));
@@ -2978,7 +2960,10 @@ Relation PlanSetOp(PlannerState& st, const SetOpAst& op,
 
   if (!order_by.empty()) {
     std::vector<SortKey> keys;
+    std::vector<std::string> written;
+    for (const auto& c : out_cols) written.push_back(c.written_name.empty() ? c.name : c.written_name);
     for (const auto& o : ExpandOrderByAll(order_by, out_cols.size())) {
+      RequireOneOutput(o.expr, false, written, [](size_t, size_t) { return false; });
       if (o.expr.kind == ExprKind::Number && !o.expr.flag) {
         const int64_t idx = ParseSqlInt64(o.expr.text, o.expr.pos);
         if (idx < 1 || static_cast<size_t>(idx) > out_cols.size()) {
