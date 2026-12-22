@@ -12,10 +12,13 @@ namespace quixote::detail::parquet_scan {
 // reading them.
 template <class T>
 void FillRun(T* out, size_t count, T value) noexcept {
-  std::array<T, 32 / sizeof(T)> block;
-  for (auto& lane : block) lane = value;
+  constexpr size_t lanes = 32 / sizeof(T);
   size_t i = 0;
-  for (; i + block.size() <= count; i += block.size()) std::memcpy(out + i, block.data(), sizeof(block));
+  if (count >= lanes) {
+    std::array<T, lanes> block;
+    for (auto& lane : block) lane = value;
+    for (; i + lanes <= count; i += lanes) std::memcpy(out + i, block.data(), sizeof(block));
+  }
   for (; i < count; ++i) out[i] = value;
 }
 bool DictionaryIdsValid(std::span<const uint32_t> ids, uint32_t size) noexcept;

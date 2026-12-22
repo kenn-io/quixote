@@ -463,7 +463,8 @@ void ColumnReader::FinishPage(Page page) {
         }
       }
     }
-    if (type_.integer_bits() && type_.integer_bits() < 32 && physical_.bytes == 4) {
+    if (type_.integer_bits() && type_.integer_bits() < 32 && physical_.bytes == 4 && !physical_.big_endian &&
+        std::endian::native == std::endian::little) {
       const int bits = type_.integer_bits();
       const int64_t minimum = type_.is_unsigned_integer() ? 0 : -(int64_t{1} << (bits - 1));
       const int64_t maximum = minimum + (int64_t{1} << bits) - 1;

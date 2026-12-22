@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
+from decimal import Decimal
 import os
 import struct
 
@@ -51,6 +52,23 @@ def test_repeated_runs_of_every_short_length(tmp_path, dtype):
         assert pa.table(session.scan_parquet(path).collect())["n"].to_pylist() == values
 
 
+def test_one_run_of_each_length_covers_a_whole_batch(tmp_path):
+    # A run that covers the batch is stored as values, not as dictionary IDs.
+    # Every bit pattern has nonzero high bytes.
+    table = pa.table({
+        "i8": pa.array([-3], pa.int8()), "u16": pa.array([65432], pa.uint16()), "i16": pa.array([-30001], pa.int16()),
+        "i32": pa.array([-2000000001], pa.int32()), "i64": pa.array([-9000000000000000007], pa.int64()),
+        "f64": pa.array([-1.2345e-300], pa.float64()),
+        "dec": pa.array([Decimal("-1234567890123456789012345.67")], pa.decimal128(27, 2)),
+    })
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        for rows in [*range(8, 42), 1023, 1031, 2049]:
+            path = tmp_path / f"{rows}.parquet"
+            expected = table.take(pa.array([0] * rows))
+            pq.write_table(expected, path, write_statistics=False)
+            assert pa.table(session.scan_parquet(path).collect()).equals(expected), rows
+
+
 @pytest.mark.parametrize("damage", ["corrupt", "truncated", "id"])
 def test_narrow_dictionary_rejects_bad_input(tmp_path, damage):
     path = tmp_path / "broken.parquet"
@@ -78,6 +96,27 @@ def test_narrow_dictionary_rejects_bad_input(tmp_path, damage):
         with pytest.raises(ValueError, match=error):
             session.scan_parquet(path).collect()
         assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+
+
+@pytest.mark.parametrize("dtype,bad", [
+    (dtype, bad) for dtype, low, high in [(pa.int8(), -128, 127), (pa.uint8(), 0, 255),
+                                          (pa.int16(), -32768, 32767), (pa.uint16(), 0, 65535)]
+    for bad in (low - 1, high + 1)
+])
+def test_one_bad_entry_anywhere_keeps_the_range_check(tmp_path, dtype, bad):
+    path = tmp_path / "entry.parquet"
+    values = [1, 2, 3, 1, 2, 3]
+    pq.write_table(pa.table({"n": pa.array(values, dtype)}), path, compression="NONE", write_statistics=False)
+    data = path.read_bytes()
+    entries = struct.pack("<3i", 1, 2, 3)
+    at = data.index(entries)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        for entry in range(3):
+            changed = bytearray(data)
+            struct.pack_into("<i", changed, at + 4 * entry, bad)
+            path.write_bytes(changed)
+            with pytest.raises(ValueError, match="exceeds annotated width"):
+                session.scan_parquet(path).collect()
 
 
 @pytest.mark.parametrize("dtype,bad", [
