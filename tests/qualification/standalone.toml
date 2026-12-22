@@ -45,6 +45,7 @@ window_frame_test = ["window_frame"]
 cancellation_test = ["cancellation", "cancellation_parallel"]
 lifecycle_test = ["lifecycle"]
 table_source_test = ["table_source"]
+catalog_function_test = ["catalog_function"]
 parallel_test = ["parallel"]
 scan_test = ["scan"]
 grouping_test = [

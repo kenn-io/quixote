@@ -975,6 +975,9 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   asynchronous sources, and Python. Its rows are
   borrowed like other Arrow input, so a sort or join build can hold more than the
   query's memory limit.
+- `Session::RegisterCatalog(name, resolve)` lets a C++ host answer for the tables of
+  a catalog when SQL names them, once per statement. Not included: listing the
+  host's tables, `ATTACH`, writes, two-part names, and Python.
 - A batch that failed its checks on entry to a query stayed visible to the other
   contexts until the query stopped, and one of them could read its rows. They now
   stop reading input at that point and publish nothing without the batch. Batches
