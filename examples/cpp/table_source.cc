@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <quixote/interchange.h>
 #include <quixote/sql.h>
+#include <algorithm>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -21,13 +22,18 @@ struct EventBatch {
 // Events 0 to 99. A real source would ask a service or read a file here.
 class EventSource : public BatchSource {
  public:
-  EventSource(Schema schema, std::vector<std::size_t> columns)
-      : schema_(std::move(schema)), columns_(std::move(columns)) {}
+  EventSource(Schema schema, const ScanRequest& request)
+      : schema_(std::move(schema)), columns_(request.columns) {
+    // Leave out events that cannot pass the filter. Quixote applies it anyway.
+    for (const auto& range : request.ranges) {
+      if (range.column == 0 && range.min) row_ = std::clamp<int64_t>(*range.min, 0, 100);
+    }
+  }
   const Schema& schema() const override { return schema_; }
 
   std::optional<Batch> Next() override {
     if (row_ == 100) return std::nullopt;
-    const int64_t rows = 50;
+    const auto rows = std::min<int64_t>(50, 100 - row_);
     auto batch = std::make_unique<EventBatch>();
     std::vector<ArrowSchema> fields;
     for (const auto column : columns_) {
@@ -80,11 +86,11 @@ int main() {
   session.RegisterQuery("events", session.FromSource(events, [events](const ScanRequest& request) {
     Schema schema{{}, events.metadata};
     for (const auto column : request.columns) schema.fields.push_back(events.fields[column]);
-    return std::make_shared<EventSource>(std::move(schema), request.columns);
+    return std::make_shared<EventSource>(std::move(schema), request);
   }));
 
-  for (const auto* sql : {"SELECT count(*) AS events FROM events WHERE n >= 950",
-                          "SELECT max(id) AS latest FROM events"}) {
+  for (const auto* sql : {"SELECT count(*) AS events FROM events WHERE id >= 95",
+                          "SELECT max(n) AS largest FROM events"}) {
     const auto result = session.Sql(sql).Collect();
     ArrowSchema schema{};
     ArrowArray array{};
