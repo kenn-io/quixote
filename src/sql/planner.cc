@@ -427,11 +427,13 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
     }
   } guard{st, view_key, prev_pv, prev_temp, std::move(outer_ctes), std::move(outer_scopes)};
 
-  StatementAst parsed = ParseStatement(v.sql);
-  if (!std::holds_alternative<QueryAst>(parsed.body)) {
+  auto& parsed = st.parsed_views[{is_temp, detail::FoldAscii(obj.catalog), detail::FoldAscii(obj.schema),
+                                  detail::FoldAscii(obj.name)}];
+  if (!parsed) parsed = std::make_shared<const StatementAst>(ParseStatement(v.sql));
+  if (!std::holds_alternative<QueryAst>(parsed->body)) {
     Fail(pos, "view '" + obj.name + "' does not contain a query");
   }
-  Relation inner = PlanQuery(st, std::get<QueryAst>(parsed.body));
+  Relation inner = PlanQuery(st, std::get<QueryAst>(parsed->body));
   // Apply view's own column aliases first, then table-ref aliases if provided.
   const auto* eff_aliases = (col_aliases && !col_aliases->empty())
                                 ? col_aliases
@@ -849,7 +851,7 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
         std::set<size_t> deps;
         CollectLeafDeps(p.args[0], leaves, deps);
         if (deps.size() == 1 && CanSafelyPushFilterOntoLeaf(leaves[*deps.begin()].query) &&
-            !IsSubqueryCorrelated(st, *p.subquery, all_leaf_cols)) {
+            !IsSubqueryCorrelated(st, p.subquery, all_leaf_cols)) {
           const size_t idx = *deps.begin();
           const OuterScope scope(st, all_leaf_cols, *p.subquery);
           Relation inner = PlanQuery(st, *p.subquery);

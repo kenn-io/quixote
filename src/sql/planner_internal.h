@@ -10,6 +10,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <tuple>
 #include <string_view>
 #include <vector>
 
@@ -210,13 +211,16 @@ struct PlannerState {
   };
   std::vector<OuterColumns> outer_scopes;
   const PlannedSelect* select = nullptr;  // the innermost SELECT being planned
-  // What the planner learned about a LATERAL subquery the first time it planned it. Finding this out
-  // again would plan the LATERAL subqueries inside it twice, and so double the work with each level.
-  struct LateralFacts {
+  // What the planner learned about a subquery the first time it planned it. Finding this out again
+  // would plan the subqueries inside it twice, and so double the work with each level.
+  struct SubqueryFacts {
     std::optional<std::vector<ColumnRef>> from;  // the columns of its FROM; only their names and types hold
-    bool push_conditions = true;                 // whether conditions may move to the tables on its left
+    bool push_conditions = true;                 // for LATERAL: whether conditions may move to the tables on its left
   };
-  std::map<std::shared_ptr<const QueryAst>, LateralFacts> laterals;
+  std::map<std::shared_ptr<const QueryAst>, SubqueryFacts> subquery_facts;
+  // The views that this statement has parsed: temporary or not, catalog, schema and name. A view that
+  // is read again gives the same syntax tree, which `subquery_facts` goes by.
+  std::map<std::tuple<bool, std::string, std::string, std::string>, std::shared_ptr<const StatementAst>> parsed_views;
   std::set<std::string> active_views;
   size_t expansion_depth = 0;
   bool in_persistent_view = false;
@@ -318,7 +322,8 @@ void CollectLeafDeps(const ExprAst& ast, const std::vector<Relation>& leaves, st
 Relation ExecuteInnerJoinPair(PlannerState& st, Relation left, Relation right,
                               const std::vector<std::pair<ExprAst, ExprAst>>& eqs,
                               const std::vector<ExprAst>& residuals);
-bool IsSubqueryCorrelated(PlannerState& st, const QueryAst& sub, const std::vector<ColumnRef>& outer_cols);
+bool IsSubqueryCorrelated(PlannerState& st, const std::shared_ptr<QueryAst>& sub,
+                          const std::vector<ColumnRef>& outer_cols);
 bool TryApplyUncorrelatedPositiveIn(PlannerState& st, Relation& rel, const ExprAst& probe_ast,
                                     Relation& inner, Position pos);
 
