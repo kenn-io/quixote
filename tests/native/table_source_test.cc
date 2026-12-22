@@ -669,14 +669,18 @@ void SourcesEndBeforeTheQueryDoes() {
   auto runtime = MakeTestRuntime({2, 2, 64 << 20});
   Session session(runtime, 16 << 20);
   auto log = std::make_shared<Log>(), tail = std::make_shared<Log>();
-  auto entered = std::make_shared<std::latch>(1), release = std::make_shared<std::latch>(1);
+  auto entered = std::make_shared<std::latch>(1);
+  // Only the cancel ends this read. Session::Cancel() can return before it arrives.
   auto second = session.FromSource(kEvents, [=](const ScanRequest& request) {
-    return std::make_shared<EventSource>(tail, Narrow(kEvents, request.columns),
+    auto slot = std::make_shared<EventSource*>(nullptr);
+    auto source = std::make_shared<EventSource>(tail, Narrow(kEvents, request.columns),
         [=](int) -> std::optional<Batch> {
           entered->count_down();
-          release->wait();
+          (*slot)->WaitForCancel();
           return {};
         });
+    *slot = source.get();
+    return source;
   });
   auto stream = session.FromSource(kEvents, Table100(log)).UnionAll(second).Select({Col("id").Sum()}).Stream();
   // The second branch starts after the first has ended. Its source is gone by
@@ -684,7 +688,6 @@ void SourcesEndBeforeTheQueryDoes() {
   entered->wait();
   CHECK(log->reads == 4 && log->sources == 0);
   session.Cancel();
-  release->count_down();
   Fails(ErrorCode::Cancelled, [&] { (void)stream.Next(); });
   CHECK(log->cancels == 0 && tail->cancels == 1);
   Idle(runtime, *tail);
