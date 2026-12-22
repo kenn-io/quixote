@@ -775,6 +775,7 @@ class Parser {
       from->kind = TableRefKind::Subquery;
       from->pos = p;
       from->alias = "__paren";
+      from->parenthesized = true;
       from->subquery = std::make_shared<QueryAst>(std::move(inner));
       SelectAst sel;
       sel.pos = p;

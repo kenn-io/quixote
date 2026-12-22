@@ -28,6 +28,9 @@ enum class Op {
   Avg,
   Min,
   Max,
+  BitAnd,
+  BitOr,
+  BitXor,
   Subtract,
   NotEqual,
   And,
@@ -112,6 +115,9 @@ enum class Op {
   FormatInteger,
   ParseTemporal,
   FormatTemporal,
+  ParseDecimal,
+  FormatDecimal,
+  ParseBoolean,
   CountDistinct,
   SumDistinct,
   AvgDistinct,
@@ -154,6 +160,7 @@ inline Op BaseAggregateOp(Op op) {
 inline bool IsVariance(Op op) {
   return op == Op::StddevSamp || op == Op::StddevPop || op == Op::VarSamp || op == Op::VarPop;
 }
+inline bool IsBitwiseAggregate(Op op) { return op == Op::BitAnd || op == Op::BitOr || op == Op::BitXor; }
 inline bool OwnsStringBytes(Op op) {
   switch (op) {
     case Op::Replace:
@@ -161,6 +168,7 @@ inline bool OwnsStringBytes(Op op) {
     case Op::FormatInteger:
     case Op::FormatFloat32:
     case Op::FormatTemporal:
+    case Op::FormatDecimal:
     case Op::Lower:
     case Op::Upper:
     case Op::LPad:
@@ -183,6 +191,8 @@ inline bool CanFailOnARow(Op op) {
     case Op::ParseInteger:
     case Op::ParseFloat32:
     case Op::ParseTemporal:
+    case Op::ParseDecimal:
+    case Op::ParseBoolean:
     case Op::DateAddDays:
     case Op::DateTrunc:
     case Op::DateAddInterval:

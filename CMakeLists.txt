@@ -83,8 +83,9 @@ endif()
 add_library(quixote_core STATIC src/error.cc src/memory.cc src/batch.cc src/nested.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
   src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/table_source.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/window_frame.cc src/join.cc src/join_lookup.cc src/runtime_filter.cc src/swiss_table.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc
-  src/kernels_ext.cc src/expr_ops.cc src/regex_engine.cc src/string_ops.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/radix_group.cc
+  src/kernels_ext.cc src/expr_ops.cc src/regex_engine.cc src/string_ops.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
   src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
+  src/cast_text.cc
   src/filtered_collect.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
   src/sql/select_names.cc src/sql/decorrelate.cc src/sql/planner.cc)
@@ -535,6 +536,10 @@ if(BUILD_TESTING)
   target_include_directories(runtime_filter_test PRIVATE src tests/support)
   target_link_libraries(runtime_filter_test PRIVATE Quixote::core)
   add_test(NAME runtime_filter COMMAND runtime_filter_test)
+  add_executable(group_choice_test tests/native/group_choice_test.cc)
+  target_include_directories(group_choice_test PRIVATE src tests/support)
+  target_link_libraries(group_choice_test PRIVATE Quixote::core)
+  add_test(NAME group_choice COMMAND group_choice_test)
 
   foreach(backend plain tbb)
     if(backend STREQUAL "tbb" AND NOT QUIXOTE_BUILD_TBB)
@@ -775,7 +780,8 @@ if(BUILD_TESTING)
       if(APPLE)
         target_link_options(${target} PRIVATE -Wl,-S)
       elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        target_link_options(${target} PRIVATE -Wl,--strip-debug)
+        # The sanitizer preset is a Debug build and needs line numbers in its reports.
+        target_link_options(${target} PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-Wl,--strip-debug>")
       endif()
     endif()
   endforeach()
