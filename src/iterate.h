@@ -26,8 +26,9 @@ struct IteratePlan {
 // Whether `match` accepts an input that `plan` reads, also in the recursions inside it.
 bool AnyLeaf(const QueryData& plan, const std::function<bool(const Input&)>& match);
 
-// How many input rows a round has for each context that runs it. A test sets less, to have several
-// contexts in a small round.
+// How many rows a round has for each context that runs it. They are those that the step reads from
+// tables and files, and those that the round before gave. A test sets less, to have several contexts
+// in a small round.
 std::atomic<uint64_t>& RoundRowsPerContext();
 
 // Runs a recursion as one stage of a query, on the contexts and the budget of that query. A round
@@ -91,6 +92,7 @@ class Iteration {
   // The rows that the last round added, and before Absorb those that it gave.
   std::optional<Table> rows_;
   size_t next_batch_ = 0;
+  uint64_t given_ = 0;
   bool seeded_ = false;
   // For `distinct`: every row so far, as groups in the order of their arrival.
   BoundPlan set_plan_;

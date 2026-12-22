@@ -228,6 +228,7 @@ void TestLimitEndsAnEndlessRecursion(std::size_t workers) {
   // No round runs for rows that the limit does not need: the third would fail.
   const auto failing = engine.UnionAll(kOne, "SELECT n + CAST(CASE WHEN n < 3 THEN '1' ELSE 'x' END AS BIGINT) FROM w");
   CHECK(Run(failing.Limit(3)) == Rows({{1}, {2}, {3}}));
+  CHECK(Run(failing.Select({Col("n").Multiply(Lit(int64_t{10}))}).Limit(3)) == Rows({{10}, {20}, {30}}));
   engine.CheckIdle();
 }
 

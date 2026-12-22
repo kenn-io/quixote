@@ -107,7 +107,7 @@ InvokeResult Iteration::Between(QueryState& query, size_t context) {
 // than a few rows are worth.
 size_t Iteration::RoundContexts() const {
   if (!step_rows_) return contexts_;
-  const auto rows = *step_rows_ + rows_->num_rows();
+  const auto rows = *step_rows_ + given_;
   return std::clamp<uint64_t>(rows / RoundRowsPerContext() + 1, 1, contexts_);
 }
 
@@ -141,6 +141,7 @@ void Iteration::Retire(QueryState& query) {
   }
   auto table = std::move(round_->output->table);
   round_.reset();
+  given_ = table->num_rows();
   if (plan_->distinct) {
     rows_ = std::move(table);
     next_batch_ = 0;

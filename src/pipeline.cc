@@ -4004,10 +4004,14 @@ bool IsIdentityProjection(const BoundPlan& plan, const Schema& schema) {
   return true;
 }
 
+// One output row for each input row, in the same order.
+bool IsProjection(const BoundPlan& plan) {
+  return !plan.upstream && !plan.aggregate && plan.predicates.empty() && plan.order.empty() &&
+         !plan.row_limit && !plan.single_row && !plan.window;
+}
+
 bool IsColumnProjection(const BoundPlan& plan) {
-  if (plan.upstream || plan.aggregate || !plan.predicates.empty() || !plan.order.empty() ||
-      plan.row_limit || plan.single_row || plan.window) return false;
-  return std::ranges::all_of(plan.values, [](const auto& expr) { return expr->op == Op::Column; });
+  return IsProjection(plan) && std::ranges::all_of(plan.values, [](const auto& expr) { return expr->op == Op::Column; });
 }
 
 // Flatten adjacent unions before creating channels. Unary plans between two
@@ -4714,8 +4718,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   } else if (input->iterate) {
     // No round has to run for rows that a LIMIT right above does not need.
     std::optional<uint64_t> quota;
-    const auto& first = *plans.back();
-    if (plans.size() > 1 && plans[plans.size() - 2]->row_limit && IsColumnProjection(first)) {
+    if (plans.size() > 1 && plans[plans.size() - 2]->row_limit && IsProjection(*plans.back())) {
       const auto& page = *plans[plans.size() - 2];
       if (page.row_offset <= UINT64_MAX - *page.row_limit) quota = *page.row_limit + page.row_offset;
     }
