@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "temporal.h"
+#include "cast_text.h"
 #include "kernels_ext.h"
 #include "regex_engine.h"
 #include "string_ops.h"
@@ -44,102 +45,6 @@ bool ParseFloat(std::string_view text, std::pmr::string& scratch, Float& value, 
   if constexpr (std::is_same_v<Float, float>) value = numeric.ToFloat(scratch.c_str(), &end);
   else value = numeric.ToDouble(scratch.c_str(), &end);
   return end == scratch.data() + scratch.size() && (sql_mode || !(errno == ERANGE && std::isinf(value)));
-}
-
-// SQL CAST(text AS integer) accepts signed decimal and scientific notation and
-// rounds ties away from zero, matching DuckDB without binary-float rounding error.
-bool ParseSqlInteger(std::string_view text, Type target, Int128& result) {
-  constexpr std::string_view spaces = " \t\n\r\v\f";
-  const auto first = text.find_first_not_of(spaces);
-  if (first == text.npos) return false;
-  const auto last = text.find_last_not_of(spaces);
-  text = text.substr(first, last - first + 1);
-
-  bool negative = false;
-  if (text.front() == '-' || text.front() == '+') {
-    negative = text.front() == '-';
-    text.remove_prefix(1);
-  }
-  if (text.empty()) return false;
-
-  size_t i = 0;
-  const size_t int_start = i;
-  while (i < text.size() && text[i] >= '0' && text[i] <= '9') ++i;
-  const size_t int_end = i;
-
-  bool has_dot = false;
-  size_t frac_start = i, frac_end = i;
-  if (i < text.size() && text[i] == '.') {
-    has_dot = true;
-    ++i;
-    frac_start = i;
-    while (i < text.size() && text[i] >= '0' && text[i] <= '9') ++i;
-    frac_end = i;
-  }
-  if (int_end == int_start && frac_end == frac_start) return false;
-
-  bool has_exp = false;
-  int64_t exp10 = 0;
-  if (i < text.size() && (text[i] == 'e' || text[i] == 'E')) {
-    has_exp = true;
-    ++i;
-    bool exp_neg = false;
-    if (i < text.size() && (text[i] == '+' || text[i] == '-')) {
-      exp_neg = text[i] == '-';
-      ++i;
-    }
-    const size_t exp_start = i;
-    constexpr int64_t kMaxExp = 32767;
-    while (i < text.size() && text[i] >= '0' && text[i] <= '9') {
-      exp10 = exp10 * 10 + (text[i] - '0');
-      if (exp10 > kMaxExp) return false;
-      ++i;
-    }
-    if (i == exp_start) return false;
-    if (exp_neg) exp10 = -exp10;
-  }
-  if (i != text.size()) return false;
-
-  if (negative && target.is_unsigned_integer() && (has_dot || has_exp)) return false;
-
-  const auto int_part = text.substr(int_start, int_end - int_start);
-  const auto frac_part = text.substr(frac_start, frac_end - frac_start);
-  const size_t total_digits = int_part.size() + frac_part.size();
-  auto digit_at = [&](size_t idx) -> char {
-    return idx < int_part.size() ? int_part[idx] : frac_part[idx - int_part.size()];
-  };
-  size_t sig_idx = 0;
-  while (sig_idx < total_digits && digit_at(sig_idx) == '0') ++sig_idx;
-  if (sig_idx == total_digits) {
-    result = 0;
-    return true;
-  }
-
-  const int64_t int_len = static_cast<int64_t>(int_part.size()) - static_cast<int64_t>(sig_idx) + exp10;
-  if (int_len > 21) return false;
-
-  UInt128 magnitude = 0;
-  if (int_len < 0) {
-    magnitude = 0;
-  } else if (int_len == 0) {
-    magnitude = digit_at(sig_idx) >= '5' ? 1 : 0;
-  } else {
-    for (int64_t k = 0; k < int_len; ++k) {
-      const size_t pos = sig_idx + static_cast<size_t>(k);
-      const char ch = pos < total_digits ? digit_at(pos) : '0';
-      magnitude = magnitude * 10 + static_cast<unsigned>(ch - '0');
-    }
-    const size_t next_pos = sig_idx + static_cast<size_t>(int_len);
-    if (next_pos < total_digits && digit_at(next_pos) >= '5') ++magnitude;
-  }
-
-  if (negative) {
-    if (target.is_unsigned_integer() && magnitude != 0) return false;
-    result = -static_cast<Int128>(magnitude);
-  } else {
-    result = static_cast<Int128>(magnitude);
-  }
-  return FitsInteger(result, target);
 }
 
 void ChangeAsciiCase(std::string_view text, char* dst, bool lower) {
@@ -834,6 +739,10 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         case Op::FormatInteger: {
           char buf[32];
           const auto value = ReadLane(left, row);
+          if (expr.left->type == Type::Boolean) {
+            out.strings[row] = out.built.Copy(value ? "true" : "false");
+            break;
+          }
           auto end = expr.left->type.is_unsigned_integer()
               ? std::to_chars(buf, std::end(buf), static_cast<uint64_t>(value)).ptr
               : std::to_chars(buf, std::end(buf), static_cast<int64_t>(value)).ptr;
@@ -867,8 +776,27 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         }
         case Op::FormatFloat32: {
           char text[48];
-          auto end = std::to_chars(text, std::end(text), Float32Value(ReadLane(left, row))).ptr;
-          out.strings[row] = out.built.Copy({text, static_cast<size_t>(end - text)});
+          const auto value = ReadLane(left, row);
+          const size_t n = expr.left->type == Type::Float32
+              ? FormatFloat(Float32Value(value), text)
+              : FormatFloat(std::bit_cast<double>(static_cast<int64_t>(value)), text);
+          out.strings[row] = out.built.Copy({text, n});
+          break;
+        }
+        case Op::FormatDecimal: {
+          char text[48];
+          out.strings[row] = out.built.Copy({text, FormatDecimal(ReadLane(left, row), expr.left->type.scale(), text)});
+          break;
+        }
+        case Op::ParseDecimal:
+          failed = !ParseSqlDecimal(text_at(row), expr.type, (expr.value & 1) != 0, out.decimals[row]);
+          if (failed && (expr.value & 2)) failed = valid = false;
+          break;
+        case Op::ParseBoolean: {
+          bool value = false;
+          failed = !ParseSqlBoolean(text_at(row), value);
+          out.values[row] = value;
+          if (failed && (expr.value & 2)) failed = valid = false;
           break;
         }
         case Op::ParseFloat32: {

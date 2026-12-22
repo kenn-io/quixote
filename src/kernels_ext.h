@@ -118,7 +118,7 @@ inline void AddNarrowAverage(Accumulator& a, AggregateStorage& storage, const Ty
   }
 }
 inline bool ExtendedAggregate(const BoundExpr& e) {
-  return IsVariance(e.op) || e.op == Op::AnyValue || e.op == Op::Avg || e.op == Op::Min || e.op == Op::Max ||
+  return IsVariance(e.op) || IsBitwiseAggregate(e.op) || e.op == Op::AnyValue || e.op == Op::Avg || e.op == Op::Min || e.op == Op::Max ||
          (e.op == Op::Sum && e.type == Type::Float64);
 }
 // `kept`, where a caller has one for the storage, lets ANY_VALUE share strings.
