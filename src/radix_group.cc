@@ -63,7 +63,8 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan) {
   const size_t K = plan.keys.size();
   const size_t A = plan.values.size();
   layout.valid_bytes = (K + A + 7) / 8;
-  size_t off = AlignUp8(4 + layout.valid_bytes);
+  const size_t keys_begin = AlignUp8(4 + layout.valid_bytes);
+  size_t off = keys_begin;
 
   layout.keys.reserve(K);
   for (const auto& key : plan.keys) {
@@ -82,8 +83,8 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan) {
     }
   }
 
-  // Keys follow an eight-byte header if the validity bits fit one byte.
-  layout.key_words = off / 8 - 1;
+  const size_t keys_end = off;
+  layout.key_words = (keys_end - keys_begin) / 8;
 
   layout.aggs.reserve(A);
   layout.mergeable = layout.valid_bytes == 1;
@@ -149,7 +150,7 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan) {
     }
   }
   layout.row_stride = AlignUp8(off);
-  layout.has_sums = layout.row_stride > 8 * (1 + layout.key_words);
+  layout.has_sums = off > keys_end;
   return layout;
 }
 
@@ -203,6 +204,7 @@ RadixGroupState::RadixGroupState(std::pmr::memory_resource* table_resource,
       targets_(partitions, targets_resource),
       partitions_(table_resource),
       workers_(table_resource) {
+  assert(chunk_rows <= UINT16_MAX);  // The place of a row takes 16 bits in WorkerState::recent.
   for (size_t p = 0; p < partitions; ++p) {
     auto& part = partitions_.emplace_back(table_resource);
     part.queue.reserve(max_recycled_chunks_);
@@ -315,7 +317,6 @@ void RadixGroupState::DrainOrTakeBack(WorkerState& w, size_t p, size_t p_rows, s
   if (!DrainPartitionTry(w, p) &&
       (p_rows >= max_queued_rows_ || total_q / 2 >= max_queued_bytes_)) {
     w.own_part[p] = 1;
-    w.owns_parts = true;
   }
 }
 
@@ -704,18 +705,15 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
     // 3. Scatter tile rows into per-partition staging chunks. A row first
     // looks for its key among the rows there. If it finds none, `entry` is
     // where to note its own place.
+    auto tag = [&](size_t r) { return static_cast<uint32_t>(h64[r] >> 32) & 0xffff0000u; };
     auto merged = [&](size_t p, size_t r, uint32_t*& entry) {
       if (!layout_.mergeable) return false;
       const auto* src = rows_base + r * stride;
-      const auto h = h64[r];
-      const auto tag = static_cast<uint32_t>(h >> 32) & 0xffff0000u;
-      entry = &w.recent[((h >> 20) ^ (static_cast<size_t>(src[4]) * 0x9e5)) & (kRecentSlots - 1)];
+      entry = &w.recent[((h64[r] >> 20) ^ (static_cast<size_t>(src[4]) * 0x9e5)) & (kRecentSlots - 1)];
       auto& st = w.staging[p];
       const size_t place = *entry & 0xffff;
-      if (place && place <= st.count && (*entry & 0xffff0000u) == tag &&
-          MergeStagedRow(st, place - 1, src, w.tile_text_copy, tile_strs.data() + r * text_count)) return true;
-      *entry = tag;
-      return false;
+      return place && place <= st.count && (*entry & 0xffff0000u) == tag(r) &&
+             MergeStagedRow(st, place - 1, src, w.tile_text_copy, tile_strs.data() + r * text_count);
     };
     for (size_t r = 0; r < n; ++r) {
       const size_t p = parts_out[r];
@@ -752,8 +750,8 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
         if (texts[ts].length) st.text.append(texts[ts].Resolve(w.tile_text_copy));
       }
       ++st.count;
-      if (entry) *entry |= st.count;
       if (st.count == chunk_rows_ || st.text.size() >= kChunkTextBytes) FlushChunkToPartition(w, p);
+      else if (entry) *entry = tag(r) | st.count;
     }
   }
   return w.own_rows;

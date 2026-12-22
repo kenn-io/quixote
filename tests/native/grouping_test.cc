@@ -2214,9 +2214,11 @@ void PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext() {
   // By now the context keeps every row of the shared key.
   CHECK(kept >= batch_rows / 8 * 7);
   // A context that may drain one chunk's rows queues one chunk of the shared
-  // key. It takes about that much from the queue and leaves the rest of it.
-  const size_t queued = radix.queued_bytes();
-  CHECK(feed(1, 1, chunk_rows, SIZE_MAX, chunk_rows) == 0);
+  // key, with a new row for every 256 of the input. It takes one chunk from the
+  // queue and leaves the rest of it.
+  const size_t queued = radix.queued_bytes(), pending = radix.PendingRows();
+  CHECK(feed(1, 1, 256 * (chunk_rows - 1) + 1, SIZE_MAX, chunk_rows) == 0);
+  CHECK(radix.PendingRows() == pending);
   CHECK(radix.queued_bytes() >= queued - queued / 8);
   // A context that drains its share queues the same keys and takes none back.
   for (size_t batch = 0; batch < 4; ++batch)
@@ -2497,10 +2499,11 @@ std::vector<std::vector<std::string>> SortedTextRows(const Table& table);
 
 std::vector<Batch> DrainAll(quixote::detail::RadixGroupState& radix, const quixote::detail::BoundPlan& plan,
                             const std::shared_ptr<quixote::detail::QueryBudget>& budget,
-                            quixote::detail::BudgetResource& resource) {
+                            quixote::detail::BudgetResource& resource, bool spill = false) {
   radix.FinishWorkerFlush(0);
   std::vector<Batch> out;
   for (size_t p = 0; p < radix.num_partitions(); ++p) {
+    while (spill && radix.DrainSpillSlice(p, 1)) {}
     while (!radix.DrainPartitionFinal(p, 1)) {}
     auto& groups = radix.targets()[p].state;
     if (groups) out.push_back(quixote::detail::ReduceGroups(budget, &resource, plan, *groups, 0, groups->size()));
@@ -2516,24 +2519,70 @@ void RepeatedKeysShareAStagedRow() {
   const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, true, {}}}, {}};
   const auto plan = BindGroupBy(BindInput(schema), {Col("k")},
                                 {Col("v").Sum(), Col("v").Count(), CountRows(), Col("v").Cast(Type::Int16).Avg()});
-  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
+  for (const bool spill : {false, true}) {
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
+    BudgetResource resource(budget);
+    RadixGroupState radix(&resource, &resource, budget, plan, 1, 16, 64, 64 << 10);
+    KernelScratch scratch(&resource);
+    const auto input = FixtureBatch(schema, {{7, 42, 42, 42, 1713, 42, 2177, 42, {}, 12},
+                                            {2,  1,  2, {},    4,  5,   {},  7,  8,  9}});
+    CHECK(radix.ScatterBatch(0, scratch, Columns(input), 0, 10, {}, 0).empty());
+    // 7, 42 with a value, 42 without one, 1713, 2177, null and 12.
+    CHECK(radix.PendingRows() == 7);
+    CHECK(radix.PendingBytes() == 7 * radix.layout().row_stride);
+    const auto later = FixtureBatch(schema, {{1713, 5, 1713, 1713, 1713}, {1, 6, 2, 3, 4}});
+    CHECK(radix.ScatterBatch(0, scratch, Columns(later), 0, 5, {}, 0).empty());
+    CHECK(radix.PendingRows() == 8);
+    CHECK(SortedRows(Table::FromBatches(plan.schema, DrainAll(radix, plan, budget, resource, spill))) ==
+          (Rows{{{}, 8, 1, 1, std::bit_cast<int64_t>(8.0)}, {5, 6, 1, 1, std::bit_cast<int64_t>(6.0)},
+                {7, 2, 1, 1, std::bit_cast<int64_t>(2.0)}, {12, 9, 1, 1, std::bit_cast<int64_t>(9.0)},
+                {42, 15, 4, 5, std::bit_cast<int64_t>(3.75)}, {1713, 14, 5, 5, std::bit_cast<int64_t>(2.8)},
+                {2177, {}, 0, 1, {}}}));
+  }
+}
+
+// A Float64 cell as SortedTextRows writes it: its bits.
+std::string FloatCell(double value) { return "F:" + std::to_string(std::bit_cast<int64_t>(value)); }
+
+std::vector<std::vector<std::string>> StageAndDrain(const Schema& schema, const Batch& input, const std::vector<Expr>& keys,
+                                                    const std::vector<Expr>& values, size_t staged_rows,
+                                                    size_t partitions = 16) {
+  using namespace quixote::detail;
+  const auto plan = BindGroupBy(BindInput(schema), keys, values);
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 16 << 20);
   BudgetResource resource(budget);
-  RadixGroupState radix(&resource, &resource, budget, plan, 1, 16, 64, 64 << 10);
+  RadixGroupState radix(&resource, &resource, budget, plan, 1, partitions, 64, 1 << 20);
   KernelScratch scratch(&resource);
-  const auto input = FixtureBatch(schema, {{7, 42, 42, 42, 1713, 42, 2177, 42, {}, 12},
-                                          {2,  1,  2, {},    4,  5,   {},  7,  8,  9}});
-  CHECK(radix.ScatterBatch(0, scratch, Columns(input), 0, 10, {}, 0).empty());
-  // 7, 42 with a value, 42 without one, 1713, 2177, null and 12.
-  CHECK(radix.PendingRows() == 7);
-  CHECK(radix.PendingBytes() == 7 * radix.layout().row_stride);
-  const auto later = FixtureBatch(schema, {{1713, 5, 1713, 1713, 1713}, {1, 6, 2, 3, 4}});
-  CHECK(radix.ScatterBatch(0, scratch, Columns(later), 0, 5, {}, 0).empty());
-  CHECK(radix.PendingRows() == 8);
-  CHECK(SortedRows(Table::FromBatches(plan.schema, DrainAll(radix, plan, budget, resource))) ==
-        (Rows{{{}, 8, 1, 1, std::bit_cast<int64_t>(8.0)}, {5, 6, 1, 1, std::bit_cast<int64_t>(6.0)},
-              {7, 2, 1, 1, std::bit_cast<int64_t>(2.0)}, {12, 9, 1, 1, std::bit_cast<int64_t>(9.0)},
-              {42, 15, 4, 5, std::bit_cast<int64_t>(3.75)}, {1713, 14, 5, 5, std::bit_cast<int64_t>(2.8)},
-              {2177, {}, 0, 1, {}}}));
+  CHECK(radix.ScatterBatch(0, scratch, Columns(input), 0, input.num_rows(), {}, 0).empty());
+  CHECK(radix.PendingRows() == staged_rows);
+  return SortedTextRows(Table::FromBatches(plan.schema, DrainAll(radix, plan, budget, resource)));
+}
+
+// Every key is compared in full. The first two tuples have hashes that agree in
+// all the bits that find a staged row.
+void StagedRowsCompareWholeKeys() {
+  using TextRows = std::vector<std::vector<std::string>>;
+  const Schema pair{{{"a", Type::Int64, false, {}}, {"b", Type::Int64, false, {}}}, {}};
+  const auto tuples = FixtureBatch(pair, {{1, 1, 1, 1}, {4572982, 13544497, 13544497, 4572982}});
+  CHECK((StageAndDrain(pair, tuples, {Col("a"), Col("b")}, {CountRows()}, 3) ==
+         TextRows{{"I:1", "I:13544497", "I:2"}, {"I:1", "I:4572982", "I:2"}}));
+  // Both zeros are one key, and so are all NaNs.
+  const Schema wide{{{"d", Type::Decimal128(38, 0), false, {}}, {"a", Type::Int64, false, {}},
+                     {"b", Type::Int64, false, {}}}, {}};
+  const auto floats = FixtureBatch(wide, {{10, 10, 11, 10, 10, 10}, {0, 0, 0, 0, 0, 3}, {1, -1, 1, 0, 0, 1}});
+  CHECK((StageAndDrain(wide, floats, {Col("d"), Col("a").Divide(Col("b"))}, {CountRows()}, 4) ==
+         TextRows{{"D:0:10", FloatCell(0), "I:2"}, {"D:0:10", FloatCell(3), "I:1"}, {"D:0:10", FloatCell(std::nan("")), "I:2"},
+                  {"D:0:11", FloatCell(0), "I:1"}}));
+}
+
+// The repeat count takes the byte that a second byte of validity bits needs.
+void RowsWithTwoValidityBytesAreNotMerged() {
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, true, {}}}, {}};
+  const auto input = FixtureBatch(schema, {{1, 1, 1, 1}, {5, {}, 6, 7}});
+  std::vector<Expr> counts;
+  for (int i = 0; i < 8; ++i) counts.push_back(Col("v").Count().Alias("n" + std::to_string(i)));
+  CHECK((StageAndDrain(schema, input, {Col("k")}, counts, 4) ==
+         std::vector<std::vector<std::string>>{{"I:1", "I:3", "I:3", "I:3", "I:3", "I:3", "I:3", "I:3", "I:3"}}));
 }
 
 // A staged row stands for at most 256 input rows, and its decimal sums must
@@ -2544,8 +2593,10 @@ void StagedRowsSplitBeforeTheyOverflow() {
   constexpr int64_t value = 999'999'999'999'999'999;
   const auto input = FixtureBatch(schema, {std::vector<Cell>(600, 5), std::vector<Cell>(600, value)});
   for (const bool sums : {false, true}) {
+    // A row that does not fit leaves the sum before it as it was.
     const auto plan = BindGroupBy(BindInput(schema), {Col("k")},
-                                  sums ? std::vector<Expr>{CountRows(), Col("d").Sum()} : std::vector<Expr>{CountRows()});
+                                  sums ? std::vector<Expr>{CountRows(), Col("k").Sum(), Col("d").Sum()}
+                                       : std::vector<Expr>{CountRows()});
     auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
     BudgetResource resource(budget);
     RadixGroupState radix(&resource, &resource, budget, plan, 1, 16, 256, 64 << 10);
@@ -2556,8 +2607,46 @@ void StagedRowsSplitBeforeTheyOverflow() {
     const auto out = DrainAll(radix, plan, budget, resource);
     CHECK(out.size() == 1 && out[0].num_rows() == 1);
     CHECK(ReadLane(ColumnVector(Type::Int64, Columns(out[0])[1]), 0) == 600);
-    if (sums) CHECK(ReadLane(ColumnVector(plan.schema.fields[2].type, Columns(out[0])[2]), 0) == Int128{600} * value);
+    if (!sums) continue;
+    CHECK(ReadLane(ColumnVector(Type::Int64, Columns(out[0])[2]), 0) == 3000);
+    CHECK(ReadLane(ColumnVector(plan.schema.fields[3].type, Columns(out[0])[3]), 0) == Int128{600} * value);
   }
+}
+
+// Each kind of sum in a staged row, at the ends of its range.
+void StagedSumsAreExact() {
+  using TextRows = std::vector<std::vector<std::string>>;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}},
+                       {"d", Type::Decimal128(19, 0), false, {}}, {"e", Type::Decimal128(19, 0), false, {}}}, {}};
+  const auto sum = [&](const Expr& value, const std::vector<Cell>& v, size_t staged_rows,
+                       const std::vector<Cell>& e = {}) {
+    const auto input = FixtureBatch(schema, {std::vector<Cell>(v.size(), 1), v, v, e.empty() ? v : e});
+    return StageAndDrain(schema, input, {Col("k")}, {value}, staged_rows);
+  };
+  // 256 of the largest unsigned values take 40 bits.
+  CHECK((sum(Col("v").Cast(Type::UInt32).Avg(), std::vector<Cell>(256, UINT32_MAX), 1) ==
+         TextRows{{"I:1", FloatCell(4294967295.0)}}));
+  // An unsigned sum wraps, and an unsigned average does not.
+  const auto twice = Col("v").Cast(Type::UInt64).Add(Col("v").Cast(Type::UInt64));
+  CHECK((sum(twice.Sum(), {INT64_MAX, INT64_MAX, 1}, 1) == TextRows{{"I:1", "I:-2"}}));
+  CHECK((sum(twice.Avg(), {INT64_MAX, INT64_MAX}, 1) == TextRows{{"I:1", FloatCell(18446744073709551616.0)}}));
+  // The average of a wide integer adds in 64 bits while that fits.
+  CHECK((sum(Col("v").Avg(), {INT64_MAX, INT64_MAX, INT64_MAX}, 3) == TextRows{{"I:1", FloatCell(9223372036854775808.0)}}));
+  CHECK((sum(Col("v").Avg(), {INT64_MIN, INT64_MIN, INT64_MAX}, 2) == TextRows{{"I:1", FloatCell(-3074457345618258432.0)}}));
+  // Two values of 81 * 10^36 fit 128 bits, and three do not. The sum of all five
+  // fits a decimal again, and the sum of the first three does not.
+  constexpr int64_t big = 9'000'000'000'000'000'000;
+  const auto product = Col("d").Multiply(Col("e"));
+  CHECK((sum(product.Sum(), std::vector<Cell>(5, big), 2, {big, big, big, -big, -big}) ==
+         TextRows{{"I:1", "D:4391018798566292957:13469514488231231488"}}));
+  CHECK((sum(product.Avg(), std::vector<Cell>(4, big), 1, {big, big, -big, -big}) == TextRows{{"I:1", FloatCell(0)}}));
+  bool rejected = false;
+  try {
+    sum(product.Sum(), std::vector<Cell>(3, big), 2);
+  } catch (const EngineError& error) {
+    rejected = error.code() == ErrorCode::Invalid;
+  }
+  CHECK(rejected);
 }
 
 // Text keys are the same only if each of them is, null and empty apart. A key
@@ -2583,6 +2672,16 @@ void RepeatedTextKeysShareAStagedRow() {
   CHECK((rows == std::vector<std::vector<std::string>>{
       {"<NULL>", "S:bc", "I:2"}, {"S:", "S:bc", "I:2"}, {"S:a", "<NULL>", "I:2"}, {"S:a", "S:", "I:2"},
       {"S:a", "S:bc", "I:3"}, {"S:a", "S:bd", "I:1"}, {"S:ab", "S:c", "I:2"}, {"S:" + large, "S:y", "I:2"}}));
+  // With one text key a staged row keeps its hash in place of its length, and
+  // the next row says where the string ends. Two partitions hold five keys, so
+  // some rows have a next one.
+  const Schema one{{{"a", Type::Utf8, true, {}}}, {}};
+  const std::vector<StringValue> single{"a", "", {}, "b", "a", "", {}, "b", "ab", "a", large, large};
+  std::array column{MakeStrings(budget, single.size(), 4, [&](size_t i) { return single[i]; })};
+  const auto texts = MakeSinkBatch(budget, one, single.size(), column);
+  for (const auto& key : {Col("a"), Col("a").Lower()})
+    CHECK((StageAndDrain(one, texts, {key}, {CountRows()}, 7, 2) == std::vector<std::vector<std::string>>{
+        {"<NULL>", "I:2"}, {"S:", "I:2"}, {"S:a", "I:3"}, {"S:ab", "I:1"}, {"S:b", "I:2"}, {"S:" + large, "I:2"}}));
 }
 
 // Fails the allocation it is told to, as a query at its memory limit does.
@@ -3390,7 +3489,10 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string_view(argv[1]) == "partitions") {
       PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext();
       RepeatedKeysShareAStagedRow();
+      StagedRowsCompareWholeKeys();
+      RowsWithTwoValidityBytesAreNotMerged();
       StagedRowsSplitBeforeTheyOverflow();
+      StagedSumsAreExact();
       RepeatedTextKeysShareAStagedRow();
       MixedNumericPartials();
       WorkerHalfHandedOverSpillsTheRest();

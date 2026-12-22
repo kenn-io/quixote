@@ -263,7 +263,6 @@ class RadixGroupState {
     std::pmr::vector<uint8_t> own_part;
     std::pmr::vector<uint32_t> own_rows;
     size_t drain_rows = 0;
-    bool owns_parts = false;
     // Where FlushLocalGroupState goes on, and the groups of its current
     // range for each partition.
     GroupState::Buckets flush_buckets;
