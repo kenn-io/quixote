@@ -2170,12 +2170,13 @@ void HashText64BoundariesAndDiffusion() {
 // One context at a time groups a partition's queued rows. A context that
 // cannot do so, here because it may drain nothing, must not queue a key that
 // most of its rows share without limit. It groups those rows itself, and they
-// join the partition's groups at end of input.
+// join the partition's groups at end of input. The minimum keeps rows with the
+// same key apart until they are grouped.
 void PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext() {
   using namespace quixote::detail;
   const Schema schema{{{"s", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}}}, {}};
   const Schema numbers{{{"v", Type::Int64, false, {}}}, {}};
-  const auto plan = BindGroupBy(BindInput(schema), {Col("s")}, {Col("v").Sum(), CountRows()});
+  const auto plan = BindGroupBy(BindInput(schema), {Col("s")}, {Col("v").Sum(), CountRows(), Col("v").Min()});
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
   BudgetResource resource(budget), results(budget);
   constexpr size_t partitions = 16, chunk_rows = 64, queue_bytes = 64 << 10, batch_rows = 4096;
@@ -2214,10 +2215,9 @@ void PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext() {
   // By now the context keeps every row of the shared key.
   CHECK(kept >= batch_rows / 8 * 7);
   // A context that may drain one chunk's rows queues one chunk of the shared
-  // key, with a new row for every 256 of the input. It takes one chunk from the
-  // queue and leaves the rest of it.
+  // key. It takes one chunk from the queue and leaves the rest of it.
   const size_t queued = radix.queued_bytes(), pending = radix.PendingRows();
-  CHECK(feed(1, 1, 256 * (chunk_rows - 1) + 1, SIZE_MAX, chunk_rows) == 0);
+  CHECK(feed(1, 1, chunk_rows, SIZE_MAX, chunk_rows) == 0);
   CHECK(radix.PendingRows() == pending);
   CHECK(radix.queued_bytes() >= queued - queued / 8);
   // A context that drains its share queues the same keys and takes none back.
@@ -2252,8 +2252,8 @@ void PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext() {
       // Each key is in one partition only, so it is found once.
       const auto found = expected.find(std::string(groups.strings.Get(groups.Key(id)[0])));
       CHECK(found != expected.end());
-      CHECK(groups.accumulators()[id * 2].sum == static_cast<uint64_t>(found->second.first));
-      CHECK(groups.accumulators()[id * 2 + 1].count == static_cast<uint64_t>(found->second.second));
+      CHECK(groups.accumulators()[id * 3].sum == static_cast<uint64_t>(found->second.first));
+      CHECK(groups.accumulators()[id * 3 + 1].count == static_cast<uint64_t>(found->second.second));
       expected.erase(found);
     }
   }
@@ -2650,7 +2650,9 @@ void StagedSumsAreExact() {
 }
 
 // Text keys are the same only if each of them is, null and empty apart. A key
-// too long for a shared chunk is staged each time.
+// too long for a shared chunk is staged each time. It also sends the chunk of
+// its partition on, so it comes last: platforms hash text differently, and any
+// other key can be in that partition.
 void RepeatedTextKeysShareAStagedRow() {
   using namespace quixote::detail;
   const Schema schema{{{"a", Type::Utf8, true, {}}, {"b", Type::Utf8, true, {}}}, {}};
@@ -2661,8 +2663,8 @@ void RepeatedTextKeysShareAStagedRow() {
   KernelScratch scratch(&resource);
   const std::string large(40'000, 'x');
   const std::vector<std::pair<StringValue, StringValue>> keys{
-      {"a", "bc"}, {"ab", "c"}, {"a", "bc"}, {{}, "bc"}, {"", "bc"}, {"a", {}}, {"a", ""}, {large, "y"},
-      {{}, "bc"}, {"", "bc"}, {"a", {}}, {"a", "bc"}, {"a", ""}, {"ab", "c"}, {large, "y"}, {"a", "bd"}};
+      {"a", "bc"}, {"ab", "c"}, {"a", "bc"}, {{}, "bc"}, {"", "bc"}, {"a", {}}, {"a", ""},
+      {{}, "bc"}, {"", "bc"}, {"a", {}}, {"a", "bc"}, {"a", ""}, {"ab", "c"}, {"a", "bd"}, {large, "y"}, {large, "y"}};
   std::array columns{MakeStrings(budget, keys.size(), 4, [&](size_t i) { return keys[i].first; }),
                      MakeStrings(budget, keys.size(), 4, [&](size_t i) { return keys[i].second; })};
   const auto input = MakeSinkBatch(budget, schema, keys.size(), columns);
