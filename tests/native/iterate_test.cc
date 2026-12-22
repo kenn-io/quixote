@@ -10,6 +10,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "array_fixture.h"
@@ -442,7 +443,8 @@ int main() {
   try {
     // One worker, several of which one runs the small rounds, and several in every round.
     const uint64_t rows = detail::RoundRowsPerContext();
-    for (const auto& [workers, rows_per_context] : {std::pair<std::size_t, uint64_t>{1, rows}, {4, rows}, {4, 1}}) {
+    using Setup = std::pair<std::size_t, uint64_t>;
+    for (const auto& [workers, rows_per_context] : {Setup{1, rows}, Setup{4, rows}, Setup{4, 1}}) {
       detail::RoundRowsPerContext() = rows_per_context;
       TestHierarchy(workers);
       TestUnionEndsOnCycles(workers);
