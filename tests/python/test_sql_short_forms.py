@@ -97,7 +97,24 @@ def test_sql_star_modifier_errors(session, sql, message):
         session.sql(sql)
 
 
+@pytest.mark.parametrize("star, message", [
+    ("* EXCLUDE (nope)", "'nope' in EXCLUDE"),
+    ("* REPLACE (1 AS nope)", "'nope' in REPLACE"),
+    ("* REPLACE (nope + 1 AS w)", "unknown column: nope"),
+    ("z.*", "unknown table qualifier"),
+])
+def test_sql_star_in_a_correlated_exists_is_checked(session, star, message):
+    # EXISTS never evaluates its SELECT list, but a mistake in it must not go unnoticed.
+    subquery = f"EXISTS (SELECT {star} FROM u WHERE u.k = t.k)"
+    for sql in (f"SELECT k FROM t WHERE {subquery}", f"SELECT k, {subquery} FROM t"):
+        with pytest.raises(ValueError, match=message):
+            session.sql(sql)
+
+
 @pytest.mark.parametrize("sql, names, want", [
+    ("SELECT k FROM t WHERE EXISTS (SELECT * EXCLUDE (n) REPLACE (w + t.v AS w) FROM u WHERE u.k = t.k) ORDER BY k",
+     ["k"], [(1,), (2,)]),
+    ("SELECT k FROM t WHERE EXISTS (SELECT u.* FROM u WHERE u.k = t.k) ORDER BY k", ["k"], [(1,), (2,)]),
     ("FROM t ORDER BY k", ["k", "v"], [(1, 10), (2, 20), (3, None)]),
     ("FROM t WHERE k > 1 ORDER BY k DESC LIMIT 1", ["k", "v"], [(3, None)]),
     ("FROM t SELECT v WHERE k = 1", ["v"], [(10,)]),

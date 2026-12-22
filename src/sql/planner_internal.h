@@ -238,6 +238,9 @@ bool ContainsWindow(const ExprAst& ast);
 bool ContainsSubquery(const ExprAst& ast);
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b);
 std::string ExprDefaultName(const ExprAst& ast, const std::vector<ColumnRef>& cols);
+// Replaces each star with the columns it selects, after EXCLUDE and REPLACE.
+std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& items,
+                                             const std::vector<ColumnRef>& cols);
 
 // Split top-level AND conjuncts / OR disjuncts into flat lists.
 void SplitConjuncts(const ExprAst& ast, std::vector<const ExprAst*>& out);

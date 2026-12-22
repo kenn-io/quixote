@@ -1154,8 +1154,6 @@ Relation PlanFromClause(PlannerState& st, const TableRefAst* from) {
 // SELECT / GROUP BY / WINDOW / ORDER BY / SET OPS
 // ============================================================================
 
-namespace {
-
 std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& items,
                                              const std::vector<ColumnRef>& cols) {
   std::vector<SelectItemAst> out;
@@ -1215,6 +1213,8 @@ std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& i
   }
   return out;
 }
+
+namespace {
 
 // Keeps the first use of each name and gives repeats the lowest free `_N` suffix.
 // Every name the query wrote is reserved first, so `x, x, x_1` becomes `x, x_2, x_1`.

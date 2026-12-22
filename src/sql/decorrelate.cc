@@ -571,6 +571,10 @@ void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const Sel
     if (!it.alias.empty()) aliases.insert(detail::FoldAscii(it.alias));
     star = star || it.expr.kind == ExprKind::Star;
     if (check_items) check_no_unresolved_window(check_no_unresolved_window, it.expr);
+    if (check_items && it.expr.kind == ExprKind::Star) {
+      (void)ExpandSelectStars({it}, inner_cols);
+      for (const auto& replacement : it.expr.args) if (!ContainsSubquery(replacement)) bind_checked(replacement);
+    }
     if (!check_items || it.expr.kind == ExprKind::Star || ContainsSubquery(it.expr)) continue;
     bind_checked(it.expr);
   }
