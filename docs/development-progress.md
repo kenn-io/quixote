@@ -33,6 +33,9 @@ Parquet files with Python (`quixote-engine`) and C++20 APIs.
   Python tests (macOS arm64), 16 relocated C++ SDK consumer checks, and TPC-H
   Q01–Q22 verified against DuckDB 2.0.1 at SF 1.0, SF 10, and SF 100 on both
   Linux x86-64 and Apple Silicon.
+  CI runs the native suites under GCC's ASan and UBSan on Linux: those that read
+  outside data on engine pull requests, and all of them on `main`. No CI job
+  covers the Python bindings, macOS or data races with a sanitizer.
 
 ## High-thread contention (`c9a3c4e`)
 

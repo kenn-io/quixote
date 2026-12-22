@@ -1,0 +1,127 @@
+name: Sanitizers
+
+# AddressSanitizer and UndefinedBehaviorSanitizer on the native tests. A pull request that
+# changes engine code runs the suites that read outside data. Pushes to main, manual runs and
+# pull requests labeled run-sanitizers run every native suite.
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - .github/workflows/sanitizers.yml
+      - CMakeLists.txt
+      - CMakePresets.json
+      - cmake/**
+      - include/**
+      - scripts/experiment.py
+      - scripts/workspace.py
+      - src/**
+      - tests/c/**
+      - tests/consumer/**
+      - tests/fixtures/**
+      - tests/native/**
+      - tests/qualification/**
+      - tests/support/**
+      - third_party/**
+  # Builds on main leave a compiler cache that new pull requests start from.
+  push:
+    branches: [main]
+
+concurrency:
+  # A new push to a pull request replaces its unfinished run. Other labels must not.
+  # A newer push to main replaces any older queued main run.
+  group: sanitizers-${{ (github.event.action == 'labeled' && github.event.label.name != 'run-sanitizers' && format('skip-{0}', github.run_id)) || github.event.pull_request.number || (github.event_name == 'push' && 'main') || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    if: github.event.action != 'labeled' || github.event.label.name == 'run-sanitizers'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/prefix/ccache-store
+      CCACHE_MAXSIZE: 2GiB
+      CMAKE_BUILD_PARALLEL_LEVEL: "4"
+      UV_PYTHON_INSTALL_DIR: ${{ github.workspace }}/prefix/python
+      RECIPE: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-sanitizers')) && 'standalone' || 'sanitize-inputs' }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: "0.13.0"
+          enable-cache: true
+      - name: Restore compiler cache
+        # Manual runs compile from source. The key names this run, so a restore always
+        # falls back to the newest cache for these headers, then to the newest of all.
+        id: ccache-restore
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: prefix/ccache-store
+          key: ccache-linux-sanitizers-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'include/**', 'src/**/*.h', 'third_party/**/*.h', 'tests/support/**/*.h') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-linux-sanitizers-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'include/**', 'src/**/*.h', 'third_party/**/*.h', 'tests/support/**/*.h') }}-
+            ccache-linux-sanitizers-
+      - name: Prepare workspace-local tools
+        run: |
+          mkdir -p prefix/ccache prefix/mold
+          curl -fL https://github.com/ccache/ccache/releases/download/v4.14.2/ccache-4.14.2-linux-x86_64-glibc.tar.xz -o prefix/ccache/archive
+          printf '%s  %s\n' bd1313f5316f594443dcb4113a4191c666ac6450e0cf016ff8cb8b080f46c160 prefix/ccache/archive | sha256sum --check
+          tar -xf prefix/ccache/archive -C prefix/ccache --strip-components=1
+          rm prefix/ccache/archive
+          curl -fL https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz -o prefix/mold/archive
+          printf '%s  %s\n' 6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189 prefix/mold/archive | sha256sum --check
+          tar -xf prefix/mold/archive -C prefix/mold --strip-components=1
+          rm prefix/mold/archive
+          uv python install --no-bin 3.14.4
+          # The recipe runner uses only the standard library, so the environment stays empty.
+          uv venv --python 3.14.4
+          uv venv prefix/tools --python 3.14.4
+          uv pip install --python prefix/tools cmake==4.4.5 ninja==1.13.2
+          for dir in prefix/ccache prefix/mold/bin prefix/tools/bin; do echo "$PWD/$dir" >> "$GITHUB_PATH"; done
+          # The restored cache carries earlier runs' counts; report this run's.
+          prefix/ccache/ccache --zero-stats
+      - name: Build and run each suite
+        run: |
+          uv run --no-sync python scripts/workspace.py check
+          cmake --preset asan -DQUIXOTE_BUILD_PARQUET=ON -DQUIXOTE_CONSUMER_PARQUET=ON
+          mkdir -p build/qualification
+          cat > build/qualification/paths.toml <<EOF
+          [paths]
+          repo = "$PWD"
+          source = "$PWD"
+          build_directory = "$PWD/build"
+          work = "$PWD/build/qualification"
+          native_build = "$PWD/build/asan-gcc"
+          cmake = "$(command -v cmake)"
+          ctest = "$(command -v ctest)"
+          [environment]
+          ASAN_OPTIONS = "halt_on_error=1:detect_leaks=1"
+          UBSAN_OPTIONS = "halt_on_error=1:print_stacktrace=1"
+          EOF
+          uv run --no-sync python scripts/experiment.py ctest "tests/qualification/$RECIPE.toml" \
+            --paths build/qualification/paths.toml --output build/qualification/run
+      - name: Show the failed build or test
+        # The runner writes each command's output to a file and names only the file.
+        if: failure()
+        run: |
+          shopt -s nullglob
+          for receipt in build/qualification/run/registration.json build/qualification/run/*/{build,check}.json; do
+            jq -r 'select(.returncode != 0 or .error) | .error // empty, .stdout, .stderr' "$receipt"
+          done
+      - name: Disk use and compiler cache statistics
+        if: always()
+        run: |
+          du -sh build prefix/ccache-store || true
+          prefix/ccache/ccache --show-stats --verbose || true
+      - name: Save compiler cache
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: prefix/ccache-store
+          key: ${{ steps.ccache-restore.outputs.cache-primary-key }}
