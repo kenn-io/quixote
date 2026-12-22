@@ -738,23 +738,31 @@ bool ReferencesAny(const ExprAst& ast, const std::vector<ColumnRef>& target_cols
 }  // namespace
 
 void SettleOnNames(PlannerState& st, ExprAst& condition, const std::vector<Relation>& leaves, size_t first) {
+  // The columns that `name` could mean, or none if it means nothing there. For s.f these include each
+  // column s, so that two of them are ambiguous even if only one has fields.
   const auto named = [&](const ExprAst& name, size_t begin, size_t end) {
     const auto fq = detail::FoldAscii(name.qualifier), fn = detail::FoldAscii(name.text);
     std::vector<ColumnRef> out;
     for (size_t i = begin; i < end; ++i) {
       std::ranges::copy_if(leaves[i].columns, std::back_inserter(out), [&](const ColumnRef& c) {
         return (c.folded_name == fn && (fq.empty() || c.folded_qualifier == fq)) ||
-               (!fq.empty() && c.folded_name == fq && c.type.id() == TypeId::kStruct);
+               (!fq.empty() && c.folded_name == fq);
       });
     }
+    if (!ScopeHas(out, name)) out.clear();
     return out;
   };
   const auto settle = [&](auto& self, ExprAst& e) -> void {
     if (e.kind == ExprKind::Column && e.physical.empty()) {
       auto columns = named(e, first, leaves.size());
+      // Without parentheses these look like a column, and a later step could take them for one.
+      if (columns.empty() && (IsNiladicCurrentDate(e) || IsNiladicCurrentTimestamp(e))) {
+        e.text = IsNiladicCurrentDate(e) ? "current_date" : "now";
+        e.kind = ExprKind::Call;
+        return;
+      }
       if (columns.empty()) columns = named(e, 0, first);
       if (!columns.empty()) return BindOuterRefsToPhysical(e, {}, columns);
-      if (IsNiladicCurrentDate(e) || IsNiladicCurrentTimestamp(e)) return;
       RefuseOuterRead(st, e, {});
       (void)ResolveColumn({}, e.qualifier, e.text, e.pos);  // fails
     }

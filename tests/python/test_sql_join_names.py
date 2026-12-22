@@ -1,4 +1,6 @@
 """Which tables the names in ON belong to: those of its own join, and never one that is joined later."""
+import datetime as dt
+
 import pyarrow as pa
 import pytest
 import quixote as qe
@@ -11,6 +13,8 @@ TABLES = {
     "t": pa.table({"k": pa.array([1, 2, 3], pa.int64()), "v": pa.array([6, 7, 8], pa.int64()),
                    "w": pa.array([1, 2, 3], pa.int64()), "s": pa.array([{"f": 7}, {"f": 8}, {"f": 9}])}),
     "u": pa.table({"k": pa.array([1, 2], pa.int64()), "z": pa.array([5, 9], pa.int64())}),
+    "old": pa.table({"k": pa.array([1, 2, 3], pa.int64()), "current_date": [dt.date(1990, 1, 1)] * 3,
+                     "current_timestamp": [dt.datetime(1990, 1, 1)] * 3}),
 }
 
 
@@ -96,8 +100,25 @@ def test_alias_in_a_subquery_in_on_is_not_hidden_by_a_later_table(session):
     assert pa.table(session.sql(sql).collect())["k"].to_pylist() == [2]
 
 
-def test_on_names_an_alias_of_neither_side(session):
+def test_name_that_both_sides_have_is_ambiguous(session):
     with pytest.raises(ValueError, match="ambiguous column reference: k"):
         session.sql("SELECT a.k FROM a JOIN b ON k > 1 JOIN t ON t.k = a.k")
-    assert pa.table(session.sql("SELECT a.k FROM a JOIN b ON a.k = b.k AND current_date > DATE '2000-01-01' "
-                                "JOIN t ON t.k = a.k").collect()).num_rows == 4
+
+
+# current_date is the column of that name only in its own join. DuckDB does the same.
+@pytest.mark.parametrize("tables, rows", [
+    ("a JOIN b ON a.k = b.k AND current_date > DATE '2000-01-01' JOIN old ON old.k = a.k", 4),
+    ("a JOIN b ON a.k = b.k AND current_timestamp > TIMESTAMP '2000-01-01' JOIN old ON old.k = a.k", 4),
+    ("old, a JOIN b ON a.k = b.k AND current_date > DATE '2000-01-01' WHERE old.k = a.k", 4),
+    ("a JOIN old ON a.k = old.k AND current_date > DATE '2000-01-01'", 0),
+])
+def test_current_date_in_on(session, db, tables, rows):
+    sql = f"SELECT a.k FROM {tables}"
+    assert pa.table(session.sql(sql).collect()).num_rows == len(db.sql(sql).fetchall()) == rows
+
+
+# One s is a struct with the field f, and the other is a number.
+@pytest.mark.parametrize("condition", ["s.f > 1", "EXISTS (SELECT 1 FROM u WHERE u.k < s.f)"])
+def test_field_of_an_ambiguous_column_is_refused(session, condition):
+    with pytest.raises(ValueError, match="s.f"):
+        session.sql(f"SELECT b.k FROM b JOIN (SELECT k, x AS s FROM a) n ON n.k = b.k AND {condition}")
