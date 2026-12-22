@@ -95,8 +95,8 @@ int64_t PageInput::UseRange(std::span<const PageLocation> pages, int64_t begin, 
   return first->first_row;
 }
 
-bool PageInput::Prepare(uint64_t skip_rows) {
-  if (locations_.empty()) return PreparePage(skip_rows);
+bool PageInput::Prepare(uint64_t skip_rows, bool skip_indices) {
+  if (locations_.empty()) return PreparePage(skip_rows, skip_indices);
   const auto& loc = locations_.front();
   if (first_data_ && offset_ == first_data_) offset_ = loc.offset;
   const bool data = offset_ == loc.offset;
@@ -111,7 +111,7 @@ bool PageInput::Prepare(uint64_t skip_rows) {
     return true;
   }
   if (data && !window_.size()) { Request(loc.size); return false; }
-  if (!PreparePage(skip_rows)) return false;
+  if (!PreparePage(skip_rows, skip_indices)) return false;
   if (data) {
     if (page_bytes_ != remaining_ || page_.num_values != loc.rows ||
         (page_.type != parquet_format::PageType::DATA_PAGE && page_.type != parquet_format::PageType::DATA_PAGE_V2))
@@ -124,13 +124,13 @@ bool PageInput::Prepare(uint64_t skip_rows) {
 
 bool PageInput::FinishChunk() {
   while (remaining_) {
-    if (!PreparePage(0, true)) return false;
+    if (!PreparePage(0, false, true)) return false;
     Take();
   }
   return true;
 }
 
-bool PageInput::PreparePage(uint64_t skip_rows, bool trailing) {
+bool PageInput::PreparePage(uint64_t skip_rows, bool skip_indices, bool trailing) {
   if (pending()) throw EngineError(ErrorCode::Internal, "page input resumed before read completion");
   if (!header_bytes_) {
     if (!window_.size()) {
@@ -194,8 +194,11 @@ bool PageInput::PreparePage(uint64_t skip_rows, bool trailing) {
   if (page_.type == parquet_format::PageType::INDEX_PAGE) return true;
   if (trailing) Invalid("extra pages after declared Parquet leaf count");
   // Flat data pages carry their logical row count in the header. A payload
-  // page entirely before the first surviving row needs no body read.
-  if (skip_rows && page_.num_values > 0 && uint64_t(page_.num_values) <= skip_rows &&
+  // page entirely before the first surviving row needs no body read, nor does
+  // one whose indices all point at entries that the filter rejects.
+  skip_indices &= page_.encoding == parquet_format::Encoding::RLE_DICTIONARY ||
+      page_.encoding == parquet_format::Encoding::PLAIN_DICTIONARY;
+  if (page_.num_values > 0 && (skip_indices || uint64_t(page_.num_values) <= skip_rows) &&
       (page_.type == parquet_format::PageType::DATA_PAGE ||
        (page_.type == parquet_format::PageType::DATA_PAGE_V2 && page_.num_rows == page_.num_values))) {
     page_.skipped = true;

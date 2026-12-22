@@ -96,6 +96,17 @@ class ColumnReader {
     string_filters_ = predicates;
     project_strings_ = projected;
   }
+  // Set before Prepare to skip dictionary-encoded pages if no entry of the
+  // dictionary passes the string filter or, on another type, the predicates of
+  // entry_filter over this column alone. Those predicates must reject null and
+  // are not tried on more than max_entries.
+  void SkipRejectedPages(const BoundPlan* entry_filter, int64_t max_entries) {
+    skip_rejected_ = true;
+    entry_filter_ = entry_filter;
+    max_entries_ = max_entries;
+  }
+  // Rows left in a page that was skipped because every one of them is rejected.
+  uint32_t RejectedRows() const { return rejected_page_ ? page_left_ : 0; }
   bool CanFilterStrings() const { return !string_filters_.empty() && (dictionary_indices_ || plain_strings_); }
   Column FilterStrings(uint32_t rows, std::pmr::vector<int16_t>& levels, std::span<uint64_t> matches);
   Column GatherStrings(const Column& ids, std::span<const uint32_t> selected);
@@ -129,6 +140,10 @@ class ColumnReader {
                      std::optional<std::span<const uint32_t>> selection = {});
   Column DecodeStringPage(std::span<const uint8_t> data, uint32_t rows, int encoding);
   void FilterDictionary(std::span<const uint8_t> entries);
+  bool MayPassEntryFilter() const;
+  const BoundPlan* entry_filter_ = nullptr;
+  int64_t max_entries_ = 0;
+  bool skip_rejected_ = false, entries_rejected_ = false, rejected_page_ = false;
   std::span<const StringPredicate> string_filters_;
   bool project_strings_ = false;
   Column strings_, string_dictionary_;
