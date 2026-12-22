@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "column_pruning.h"
-#include "iterate.h"
 #include "scan_predicate.h"
 #include "window.h"
+#include "iterate.h"
 #include <algorithm>
 #include <cstdint>
 #include <set>
