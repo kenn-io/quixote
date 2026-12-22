@@ -2,7 +2,7 @@
 type: Reference
 title: "Development status"
 description: "Record development status and qualification progress for the query engine."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T11:40:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T15:04:00Z" }
 ---
 
 # Development status
@@ -969,8 +969,10 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   Design: [docs/design/sql-and-adbc.md](design/sql-and-adbc.md).
 - `Session::FromSource(schema, open)` registers a table that a C++ host opens
   again for each execution and that receives the needed columns. An execution
-  opens it at most once. Not included: filter hints to the source, row counts for
-  the planner, parallel or asynchronous sources, and Python. Its rows are
+  opens it at most once. The source also receives inclusive ranges for integer and
+  date columns that the filter compares with constants, and may skip rows outside
+  them. Not included: other filter hints, row counts for the planner, parallel or
+  asynchronous sources, and Python. Its rows are
   borrowed like other Arrow input, so a sort or join build can hold more than the
   query's memory limit.
 - A batch that failed its checks on entry to a query stayed visible to the other
@@ -1082,12 +1084,22 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
     row and hold no input. From operator times that would save about 11 of 43 s
     of CPU on one thread. Not built or measured.
   - On one thread Parquet scans are 83% of the operator CPU of the 22 queries
-    (326 of 393 s). DuckDB 2.0.1 spends 511 of 632 s there on the same files.
+    (326 of 393 s).
 - **A spill directory makes Q21 six times slower (open):** at SF 100 with 64
   threads and an 8 GiB query limit, Q21 through SQL takes 1.7 to 1.8 s without a
   spill directory and 10.5 to 11.0 s with one. It writes 2.28 GB, although it
   peaks at 0.96 GB without one. Q18 does not change. The TPC-H suite sets no
   spill directory. The cause is not confirmed.
+- **Joins of any kind on any condition:** a join without an equality is a nested
+  loop, the hash join with no keys and the condition as its filter. A range of
+  probe rows now covers about a million pairs. It was 1,024 rows, so a smaller
+  probe side ran on one thread. At SF 10 and 32 threads on a dual 64-core EPYC 7763
+  host, 40 customers joined to 15M orders on `o_totalprice > c_acctbal * 50` went
+  from 37.2 s to 1.7 to 1.8 s. The same join as `LEFT`, `RIGHT` or `FULL` takes 1.2
+  to 1.3 s. 20,000 orders joined to themselves on two inequalities take 1.3 to
+  1.6 s for each kind. The tables were in memory, and the joins added at most 22 MiB.
+  DuckDB 2.0.1 took 0.11 to 0.14 s and 0.29 to 0.33 s. It sorts both sides on an
+  inequality, which is the next step here.
 - **Scalar subqueries anywhere in an expression:** `v > (SELECT avg(w) FROM u) OR
   k = 1` and the same under `NOT` and `CASE` join the value to the outer rows as
   a comparison in a `WHERE` conjunct does. A subquery with a second row is an
@@ -1572,6 +1584,24 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   of two fixed-size moves for entries of up to 16 bytes, tried in place of
   `memcpy`, was slower than both in three rounds on another host that was
   not quiet at the time, and is not used.
+- **`OCTET_LENGTH` reads Parquet lengths without copying the text.**
+  ClickBench Q27 averages `OCTET_LENGTH(URL)` by site. The scan copied every
+  URL out of its page, and the expression then read back where each copy began
+  and ended. A PLAIN or delta-length page already stores each length and a
+  dictionary needs one length per entry, so the scan now returns an integer
+  column. The Vortex scan already did this, and both share the planner rewrite.
+  It applies when nothing else in the query reads the string. Filters on the
+  column still see the text.
+
+  Q27 took 6,861–6,883 ms on one thread against 7,871–8,042 ms, and 297–304 ms
+  on 32 threads against 349–361 ms (`191ebb1`, three alternating rounds on a
+  quiet dual 64-core EPYC 7763 host, `-O2`, ranges of round medians). An average
+  over `Title` with no filter or group used 25% fewer instructions. All 43
+  ClickBench and 22 TPC-H SF 10 answers verified in each round.
+
+  Q28 does not gain, because its `REGEXP_REPLACE` and `MIN` read the same
+  string. DELTA_BYTE_ARRAY pages still rebuild their text. Apple Silicon timings
+  are unmeasured.
 - **A decimal literal is rescaled once, when a comparison is bound:**
   `l_quantity <= 11` compares a `DECIMAL(15,2)` column with a `DECIMAL(2,0)`
   literal. The range path for a filter's leading conditions rescales such a
@@ -2269,6 +2299,28 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
       values. The test sums past 64 bits and the two agree there.
     - Two distinct operands in one query still sort.
     - Measured on Linux x86-64 only.
+- **Quantiles, `string_agg` and `list` collect each group's values:** the
+  grouping appends them to one binary value, so hashing, partitioning, merging
+  and spilling treat it as a string aggregate. A projection above the groups
+  selects the quantile, joins the strings or builds the list. The values of one
+  group must fit the query budget.
+
+    - Sorting by group and value and reading each group's middle row through a
+      window was tried first and dropped. The sort dominated its profile, and
+      its last grouping ran on one thread, to pick one value from each group.
+    - `std::stable_sort` takes a buffer that no budget counts. Collected rows
+      are sorted by pointer instead, with their position as the last key.
+    - One group can hold every row, so reading it checks for cancellation as it
+      sorts. That costs each execution context 8 bytes for a pointer to its
+      query.
+    - Existing queries gained one test in the aggregate kernels. At one thread
+      TPC-H at SF 1 took 0.02% more user instructions than `1c91c98`, and
+      ClickBench over three of its files 0.12%.
+    - A computed string that is much longer than its input, such as
+      `string_agg(repeat(s, 100), ',')`, can exceed a small budget before the
+      grouping spills. `GROUP BY` and `max` over such a string do that too.
+    - `median(x) OVER (...)` and a list of quantiles are not supported.
+
 - **`bit_and`, `bit_or`, `bit_xor` and `count_if`:** the bitwise aggregates keep
   one 64-bit word in the accumulator that `sum` uses. `count_if` is a count of a
   conditional value and has no engine code. Existing queries gained one test in
@@ -2414,6 +2466,37 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
 `PARQUET_VERSION V2`. Columns that do not fit a dictionary then use
 DELTA_BINARY_PACKED or DELTA_LENGTH_BYTE_ARRAY instead of PLAIN, and every
 column chunk is one page.
+
+### Integers in DELTA_BINARY_PACKED
+
+Reading one value at a time took half to two thirds of the CPU of scanning such
+a column. The decoder now unpacks eight values at a time, with AVX2 where the
+CPU has it, and adds the deltas in a second pass. A selective read decodes
+blocks of 1,024 values, because every delta before a value must be added anyway.
+
+`69e9213d` against the same commit with only this change (`f7335ffe`), on the
+same host and in the same way as the strings below. The change to the strings is
+in neither build:
+
+| | Files | Before | After |
+| --- | --- | ---: | ---: |
+| 32 threads: TPC-H SF 10, 22 queries | V2 | 1.82 s (1.80 to 1.84) | 1.25 s (1.25 to 1.25) |
+| 32 threads: TPC-H SF 10, 22 queries | current | 1.77 s (1.76 to 1.77) | 1.76 s (1.76 to 1.77) |
+| 32 threads: ClickBench, 43 queries | V2 | 18.51 s (18.38 to 18.67) | 18.07 s (18.03 to 18.08) |
+| 32 threads: ClickBench, 43 queries | current | 11.33 s (11.32 to 11.43) | 11.34 s (11.30 to 11.38) |
+| One thread: seven TPC-H queries | V2 | 14.17 s (14.14 to 14.22) | 6.58 s (6.56 to 6.59) |
+| One thread: seven TPC-H queries | current | 13.55 s (13.53 to 13.57) | 13.59 s (13.57 to 13.71) |
+| One thread: six ClickBench queries | V2 | 9.32 s (9.29 to 9.35) | 8.56 s (8.55 to 8.67) |
+| One thread: six ClickBench queries | current | 8.34 s (8.33 to 8.34) | 8.38 s (8.32 to 8.39) |
+
+The one-thread TPC-H queries are Q1, Q3, Q6, Q9, Q13, Q14 and Q18. The
+ClickBench ones are Q2, Q7, Q12, Q30, Q36 and Q38, counted from zero. Those
+rounds ran each query once. CPU time for all of TPC-H on the V2 files at 32
+threads fell from 45.4 to 23.0 s. ClickBench gains little because its V2 cost is
+in long strings.
+
+ARM64 unpacks with NEON and keeps a scalar running sum. Its speed is not
+measured on Apple Silicon.
 
 ### Strings in DELTA_LENGTH_BYTE_ARRAY
 
