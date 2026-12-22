@@ -50,6 +50,7 @@ def db():
     # A second join reads the merged key of the first.
     "SELECT * FROM t NATURAL LEFT JOIN u NATURAL JOIN narrow",
     "SELECT count(*) AS n FROM t NATURAL JOIN u WHERE w > 30",
+    "SELECT * EXCLUDE (k) FROM t NATURAL JOIN u",
     "SELECT * FROM t NATURAL JOIN (SELECT k, max(w) AS w FROM u GROUP BY k) m",
 ])
 def test_natural_join_matches_duckdb(session, db, sql):
