@@ -257,6 +257,11 @@ line anchors, and `(?i)` for Unicode simple case folding. Scope flags with `(?i:
 The binder rejects lookarounds, pattern backreferences, repeat counts above 1,000
 and patterns exceeding its size or nesting limits.
 
+These forms, which DuckDB accepts, also raise an error: `\b`, `\B`, `\A`, `\z`, `\C`,
+Unicode classes such as `\pL`, `\x` and octal escapes, `\Q...\E`, classes such as
+`[[:alpha:]]`, named groups, the flag `U`, flags that are turned off as in `(?-i)`,
+and a `{` that does not begin a repeat count. Write `\{` for a literal brace.
+
 `s.length()` counts Unicode code points, including combining marks.
 `s.byte_length()` counts UTF-8 bytes. Both return Int64.
 `lower()` and `upper()` change ASCII letters only. For example, uppercasing

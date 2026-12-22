@@ -2415,6 +2415,45 @@ measured on Apple Silicon.
   An earlier four-core run with competing work was 7% slower and flagged Q9.
   The effect did not recur below the 0.5-CPU background limit. Apple Silicon
   remains unmeasured.
+- **Regular expressions skip to the first byte that can begin a match.** The
+  matcher tried its whole start at every position of the text. For a pattern
+  that begins with one literal it already jumped to the next such byte. It now
+  also collects the bytes that can begin a match of any other pattern that
+  cannot match the empty string, such as `[aeiou]+`, `\s+` or `(a|b)c`, and
+  skips all others. Two smaller costs went as well: a new path through the
+  pattern no longer clears room for ten captures, and replacement writes each
+  row directly into the buffer that earlier rows left. It runs the pattern a
+  second time only if that buffer is too small.
+
+  Against `90d7bc25` on a quiet dual 64-core EPYC 7763 host, one socket, `-O2`,
+  best runs of three alternating rounds on 32 threads (SF 10 and ClickBench):
+
+  | Query | Before | After | CPU time |
+  | --- | ---: | ---: | ---: |
+  | `regexp_replace(c_comment, '[aeiou]+', '-', 'g')` | 1,830–1,921 ms | 418–436 ms | 24.1 to 6.0 s |
+  | `regexp_replace(c_comment, '\s+', '', 'g')` | 569–1,236 ms | 184–204 ms | 13.0 to 2.5 s |
+  | `regexp_replace(c_comment, '(\w+) (\w+)', '\2 \1', 'g')` | 1,119–1,200 ms | 351–444 ms | 24.9 to 7.7 s |
+  | `regexp_replace(c_address, '\d', '#', 'g')` | 174–458 ms | 41–71 ms | 3.8 to 0.9 s |
+  | `regexp_extract(o_comment, '[xyz]\w+')` | 700–704 ms | 145–147 ms | 20.1 to 4.2 s |
+  | `regexp_matches(o_comment, '(special\|pending) +(requests\|deposits)')` | 2,302–2,311 ms | 294–296 ms | 66.2 to 8.5 s |
+  | `regexp_matches("URL", '[?&]q=[^&]+')` | 8,599–8,622 ms | 853–857 ms | 221 to 20.9 s |
+
+  On one thread the first four take 15.3 to 3.5 s, 10.7 to 1.7 s, 24.7 to 7.5 s
+  and 3.8 to 0.8 s. All 43 ClickBench queries together take 10.14–10.31 s before
+  and 10.31–10.32 s after, and the 22 TPC-H queries 1.74–1.76 s both times.
+
+  About 244,000 random patterns, replacements and texts were compared with
+  DuckDB 2.0.1, with empty matches, groups, flags and damaged patterns. Of the
+  190,824 cases that both accept, 26 differ. All 26 are `regexp_matches` on a
+  pattern with an empty group next to other text, such as `(?:)x`, where DuckDB
+  finds no match but its own `regexp_replace` does.
+
+  Limitations:
+    - A pattern that can match the empty string, such as `x*`, still starts at
+      every position.
+    - A pattern that can begin with any byte, such as `.`, gains nothing from
+      the skip.
+    - Measured on Linux x86-64 only.
 - **Functions that build a string no longer allocate one for every row:**
   `upper(c_comment)` over 1.5M customers took about 400 ms on one thread,
   630 ms on four and about 1,000 ms on sixteen, and its CPU time rose from
@@ -2443,8 +2482,8 @@ measured on Apple Silicon.
 
   `length(c_comment)` and `substr(c_comment, 3, 10)`, which build nothing,
   took 14–15 ms before and 13–17 ms after. Limitations:
-    - `regexp_replace` gains little: its time is the regular expression
-      engine's, about 7.7 µs a row here.
+    - `regexp_replace` gains little: its time was the regular expression
+      engine's, about 7.7 µs a row here. The entry above is about that part.
     - The casts did not change: their strings are short enough to have needed
       no allocation.
     - Other code that allocates through the budget once a row or once a group
