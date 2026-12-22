@@ -1092,33 +1092,36 @@ class PartitionWindows {
  public:
   PartitionWindows(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
                    const Input& input, const BoundPlan& plan, size_t contexts, size_t chunk,
-                   unsigned frame_block_bits)
+                   unsigned frame_block_bits, uint64_t range_bytes)
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(input), plan_(plan),
-        chunk_(chunk), frame_block_bits_(frame_block_bits), jobs_(resource_.get()) {
-    // Leave room for each context to retain two input chunks and their
-    // results, plus growing peer and partition indexes. In particular a
-    // narrow sort input can feed many wide window columns.
-    WorkingBound range(budget_->state()->limit);
-    for (const auto* schema : {&input.schema, &plan.schema}) {
-      for (const auto& field : schema->fields) {
-        range.Add(chunk_, 2 * (ValueBitWidth(field.type) / 8 + 1));
-        range.Add(2 * (chunk_ / WindowState::quantum + 2), sizeof(Column));
-      }
-    }
-    range.Add(chunk_, 2 * (8 * sizeof(size_t) + 1));
-    range.Add(plan.window->functions.size(), sizeof(AggregateState));
-    WindowFrames::AddWorking(range, *plan.window);
-    range_bytes_ = std::max<uint64_t>(32U << 20, range.bytes());
+        chunk_(chunk), frame_block_bits_(frame_block_bits), range_bytes_(range_bytes), jobs_(resource_.get()) {
     jobs_.reserve(contexts);
     for (size_t i = 0; i < contexts; ++i) jobs_.emplace_back(resource_.get());
   }
 
-  // Whether every context can hold a range. A query that can spill has other operators that
-  // take memory until little is left, so the ranges may use an eighth of the limit there.
-  bool Fits() const {
-    const auto& budget = *budget_->state();
-    const auto share = budget.limit / jobs_.size();
-    return share >= (64U << 20) && (!resource_->ledger()->spill || range_bytes_ <= share / 8);
+  // The working memory for the range of each context, if all of them fit. Nothing is allocated
+  // before that is known. A query that can spill has other operators that take memory until
+  // little is left, so the ranges may use an eighth of the limit there.
+  static std::optional<uint64_t> RangeBytes(uint64_t limit, bool spill, const Input& input, const BoundPlan& plan,
+                                            size_t contexts, size_t chunk) {
+    const auto share = limit / contexts;
+    if (share < (64U << 20)) return {};
+    // Leave room for each context to retain two input chunks and their
+    // results, plus growing peer and partition indexes. In particular a
+    // narrow sort input can feed many wide window columns.
+    WorkingBound range(limit);
+    for (const auto* schema : {&input.schema, &plan.schema}) {
+      for (const auto& field : schema->fields) {
+        range.Add(chunk, 2 * (ValueBitWidth(field.type) / 8 + 1));
+        range.Add(2 * (chunk / WindowState::quantum + 2), sizeof(Column));
+      }
+    }
+    range.Add(chunk, 2 * (8 * sizeof(size_t) + 1));
+    range.Add(plan.window->functions.size(), sizeof(AggregateState));
+    WindowFrames::AddWorking(range, *plan.window);
+    const auto bytes = std::max<uint64_t>(32U << 20, range.bytes());
+    if (spill && bytes > share / 8) return {};
+    return bytes;
   }
 
   InvokeResult Invoke(QueryState& query, OutputState& output, size_t index) {
@@ -1287,12 +1290,13 @@ Invocation MakeWindowPipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       ProfileScope init(output->op);
       auto budget = query.budget();
       auto resource = std::make_shared<BudgetResource>(budget);
-      if (eligible) {
+      const auto range = eligible ? PartitionWindows::RangeBytes(budget->state()->limit, resource->ledger()->spill != nullptr,
+                                                                 *input, *plan, contexts, chunk)
+                                  : std::nullopt;
+      if (range)
         lazy->parallel = std::allocate_shared<PartitionWindows>(ResourceAllocator<PartitionWindows>(resource),
-            resource, budget, *input, *plan, contexts, chunk, block_bits);
-        if (!lazy->parallel->Fits()) lazy->parallel.reset();
-      }
-      if (!lazy->parallel)
+            resource, budget, *input, *plan, contexts, chunk, block_bits, *range);
+      else
         lazy->serial = std::allocate_shared<WindowState>(ResourceAllocator<WindowState>(resource),
             resource, budget, *input, *plan, block_bits);
     });

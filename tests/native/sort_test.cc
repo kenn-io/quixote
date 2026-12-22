@@ -887,6 +887,27 @@ void WindowRangesFinishOutOfOrder(bool cancel) {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// State for each context would exceed the budget. A few rows in one partition need none of it.
+void SmallWindowBudgetWithManyContexts() {
+  using namespace quixote::detail;
+  auto runtime = MakeTestRuntime({1, 1, 8 << 20});
+  Session session(runtime, 256 << 10);
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+  input->batch = FixtureBatch(schema, {{1, 1, 2}, {3, 4, 5}});
+  input->finished = true;
+  auto plan = BindWindow(BindInput(schema), {"k"}, {{"v"}}, {Col("v").Sum().Alias("s")}).upstream;
+  auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, 1024);
+  std::vector<Batch> batches;
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+    const auto result = invoke(state, index);
+    if (auto batch = output->TakeBatch()) batches.push_back(std::move(*batch));
+    return output->finished ? InvokeResult::Finished : result;
+  });
+  query->Wait();
+  CHECK(Values(Table::FromBatches(plan->schema, std::move(batches)), 2) == (std::vector<Cell>{3, 7, 5}));
+}
+
 void ShortQueryRunsDuringWindowReduction(bool ordered) {
   using namespace quixote::detail;
   auto runtime = MakeTestRuntime({1, 1, 16 << 20});
@@ -3024,6 +3045,7 @@ int main() {
   PartitionedWindowsAcrossSortChunks();
   WindowRangesFinishOutOfOrder(false);
   WindowRangesFinishOutOfOrder(true);
+  SmallWindowBudgetWithManyContexts();
   WindowLargeLiteralDefaults();
   WindowStreamingPartitionsBoundedMemory();
   WindowStreamingRetiresMidBatchPartitions();
