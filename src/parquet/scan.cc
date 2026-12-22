@@ -1624,7 +1624,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     context.filters.reserve(eager_columns_);
     if (key_first && key_filter_) context.filters.push_back(context.key_values);
     std::optional<SelectedPrefix> prefix;
-    context.encoded_filter = cutoff_ || late_search_ || (deferred &&
+    context.encoded_filter = key_first || late_search_ || (deferred &&
         std::ranges::any_of(string_filters_, [&](const auto& p) {
           return context.columns[p.column].reader.CanFilterStrings();
         }));
@@ -1639,7 +1639,8 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
         context.filters.push_back(reader.FilterStrings(count, context.levels, context.mask));
       } else context.filters.push_back(reader.Read(count, context.levels));
     }
-    if (context.encoded_filter || !work.runtime_filters.empty() ||
+    // A top-K without a filter keeps every row until the key is read first.
+    if (context.encoded_filter || !work.runtime_filters.empty() || (cutoff_ && predicates_.empty()) ||
         (deferred && integer_membership_ && string_filters_.empty())) {
       ProfileScope filter(work.filter_profile);
       prefix = SelectScanRows(context, count, work);
