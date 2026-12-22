@@ -34,13 +34,20 @@ Page<Word> MakePage(std::mt19937_64& random, uint32_t block, uint32_t minis, uin
   // DuckDB 2.0 can write a 33rd bit for INT32.
   constexpr unsigned max_width = sizeof(Word) == 4 ? 33 : 64;
   Page<Word> page;
+  // Such a writer can also need it for the first value and for a minimum.
+  const auto varint = [&](Word value) {
+    int64_t wire = std::bit_cast<Signed>(value);
+    if constexpr (sizeof(Word) == 4)
+      if (random() % 2) wire += (wire < 0 ? 1 : -1) * (int64_t{1} << 32);
+    Varint(page.bytes, Zigzag(wire));
+  };
   Varint(page.bytes, block); Varint(page.bytes, minis); Varint(page.bytes, count);
   Word value = random();
-  Varint(page.bytes, Zigzag(std::bit_cast<Signed>(value)));
+  varint(value);
   if (count) page.values.push_back(value);
   while (page.values.size() < count) {
     const Word minimum = random() % 3 ? random() : 0;
-    Varint(page.bytes, Zigzag(std::bit_cast<Signed>(minimum)));
+    varint(minimum);
     const auto widths = page.bytes.size();
     page.bytes.resize(widths + minis, 200);  // An unused miniblock can declare any width.
     for (uint32_t mini = 0; mini < minis && page.values.size() < count; ++mini) {

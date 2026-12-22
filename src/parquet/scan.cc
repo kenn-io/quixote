@@ -1475,6 +1475,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
           ColumnReader(budget_, context.decoder, layout.schema.fields[c].type,
               layout.schema.fields[c].nullable,
               group.rows, column.codec, layout.encodings[c], cache, cache && plan_.save_pages)});
+      context.columns.back().reader.SetName(field.name);
       if (context.begin) context.columns.back().reader.StartAt(context.begin);
       const auto slot = context.columns.size() - 1;
       // A filter that reads decoded text needs the dictionary's bytes. One the

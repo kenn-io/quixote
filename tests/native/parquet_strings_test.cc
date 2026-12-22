@@ -20,22 +20,23 @@ void Varint(std::vector<uint8_t>& out, uint64_t value) {
   out.push_back(value);
 }
 
-// One uncompressed V1 page of strings, cut to size bytes. Lengths are packed in
-// 32 bits. A set bit of valid marks a row that has a value, if any row is null.
+// One uncompressed V1 page of strings, cut to size bytes. Differences of lengths
+// are packed in width bits. A set bit of valid marks a row that has a value, if any row is null.
 std::vector<uint8_t> StringPage(uint32_t rows, const std::vector<uint32_t>& lengths, std::string_view payload,
-                                std::optional<uint8_t> valid = {}, size_t size = SIZE_MAX) {
+                                std::optional<uint8_t> valid = {}, size_t size = SIZE_MAX, unsigned width = 32) {
   std::vector<uint8_t> body;
   if (valid) body = {2, 0, 0, 0, 3, *valid};  // One bit-packed run of eight levels.
   body.insert(body.end(), {128, 1, 4});
   Varint(body, lengths.size());
   Varint(body, (uint64_t(lengths[0]) << 1) & UINT32_MAX);
   if (lengths.size() > 1) {
-    body.insert(body.end(), {0, 32, 0, 0, 0});  // Minimum 0, one used miniblock.
+    body.insert(body.end(), {0, uint8_t(width), 0, 0, 0});  // Minimum 0, one used miniblock.
     const auto start = body.size();
-    body.resize(start + 32 * 4);
+    body.resize(start + 32 * width / 8);
     for (size_t i = 1; i < lengths.size(); ++i) {
       const uint32_t difference = lengths[i] - lengths[i - 1];
-      std::memcpy(body.data() + start + (i - 1) * 4, &difference, 4);
+      for (unsigned bit = 0; bit < width; ++bit)
+        body[start + ((i - 1) * width + bit) / 8] |= ((difference >> bit) & 1) << (((i - 1) * width + bit) % 8);
     }
   }
   body.insert(body.end(), payload.begin(), payload.end());
@@ -162,6 +163,23 @@ int main() {
   CHECK(Decode(nullable, 4, Path::FilterLengths, true) == "2|4");
   const auto extra = StringPage(4, {2, 0, 4, 0}, "abcdef", 0b1101);
   for (auto path : paths) CHECK(Decode(extra, 4, path, true) == "invalid");
+
+  // A whole miniblock of lengths in few bits, which the vector code unpacks.
+  std::vector<uint32_t> lengths{1};
+  for (uint32_t i = 0; i < 32; ++i) lengths.push_back(lengths.back() + i % 3);
+  std::string payload, all, but_first;
+  for (uint32_t i = 0; i < lengths.size(); ++i) {
+    const std::string text(lengths[i], char('a' + i % 26));
+    payload += text;
+    all += (i ? "|" : "") + text;
+    if (i) but_first += (i > 1 ? "|" : "") + text;
+  }
+  for (unsigned width : {2u, 5u, 13u, 24u}) {
+    const auto page = StringPage(33, lengths, payload, {}, SIZE_MAX, width);
+    CHECK(Decode(page, 33, Path::Read) == all);
+    CHECK(Decode(page, 33, Path::Select) == but_first);
+    CHECK(Decode(page, 33, Path::FilterProject) == all);
+  }
 
   // Every byte of a page matters: headers, widths, lengths and strings.
   const auto complete = StringPage(4, {2, 0, 3, 1}, "abcdef");

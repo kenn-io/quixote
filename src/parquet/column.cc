@@ -6,6 +6,7 @@
 #include "nested_reader.h"
 #include "kernels.h"
 #include "utf8.h"
+#include "utf8_check.h"
 #include "simd_filter.h"
 #include "kernels.h"
 #if defined(QUIXOTE_HAS_RLE_AVX2)
@@ -434,6 +435,7 @@ void ColumnReader::FinishPage(Page page) {
       std::span entries(data, page_.size());
       dictionary_size_ = page.num_values;
       seen_dictionary_ = true;
+      if (type_.is_text()) CheckDictionaryText(entries);
       if (!string_filters_.empty() && !MostlyDistinct()) {
         FilterDictionary(entries);
         return;
@@ -1278,6 +1280,42 @@ void ColumnReader::FilterDeltaStrings(uint32_t rows, uint32_t present, std::span
     }
   }
   FinishStringPage(rows);
+}
+
+// Each entry has a length before it, which is not text. Check a copy of a few
+// kilobytes at a time with zeros in place of the lengths. A zero also ends a
+// character that an entry leaves open, so the next entry cannot complete it.
+void ColumnReader::CheckDictionaryText(std::span<const uint8_t> entries) const {
+  auto check = [&](const uint8_t* text, size_t size) {
+    if (!ValidUtf8(text, size))
+      throw EngineError(ErrorCode::Invalid, "Parquet column \"" + std::string(name_) + "\" has a dictionary string that is not valid UTF-8");
+  };
+  std::array<uint8_t, 8192> block;
+  std::array<uint16_t, block.size() / 4> lengths;
+  // Whoever decodes the entries reports a count that does not fit the page.
+  if (dictionary_size_ > entries.size() / 4) return;
+  for (uint32_t left = dictionary_size_; left && !entries.empty();) {
+    size_t used = 0;
+    uint32_t count = 0;
+    for (auto rest = entries; count < left; ++count) {
+      const auto end = used + 4 + TakePlainString(rest).size();
+      if (end > block.size()) break;
+      lengths[count] = static_cast<uint16_t>(used);
+      used = end;
+      if (rest.empty()) { ++count; break; }
+    }
+    if (count) {
+      std::memcpy(block.data(), entries.data(), used);
+      for (uint32_t i = 0; i < count; ++i) std::memset(block.data() + lengths[i], 0, 4);
+      check(block.data(), used);
+      entries = entries.subspan(used);
+      left -= count;
+    } else {
+      const auto text = TakePlainString(entries);
+      check(reinterpret_cast<const uint8_t*>(text.data()), text.size());
+      --left;
+    }
+  }
 }
 
 void ColumnReader::FilterDictionary(std::span<const uint8_t> entries) {

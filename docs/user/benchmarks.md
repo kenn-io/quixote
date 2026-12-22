@@ -403,7 +403,7 @@ it stopped.
 Start with `--scale 1` for a quick check (a few minutes). SF 10 needs about
 3 GiB of disk; SF 100 needs about 60 GiB while generating data. Pass
 `--threads 8` for a single thread count, or
-`--engines quixote,quixote-sql,polars,duckdb` at any scale.
+`--engines quixote,quixote-sql,polars,duckdb-metadata-cache` at any scale.
 
 For ClickBench, install the project environment and Parquet-enabled build once
 (or run the TPC-H command above first), then prepare the 100-file dataset and
@@ -420,7 +420,7 @@ uv run --no-project benchmarks/clickbench/prepare.py build/clickbench-data/parti
 uv run --no-sync python benchmarks/clickbench/suite.py \
   --data-dir build/clickbench-data/partitioned \
   --out-dir build/clickbench-results/partitioned \
-  --engines quixote-sql,duckdb,datafusion --threads 8 --runs 3
+  --engines quixote-sql,duckdb-metadata-cache,datafusion --threads 8 --runs 3
 ```
 
 On Linux, `numactl` pins runs to physical cores when installed; macOS leaves

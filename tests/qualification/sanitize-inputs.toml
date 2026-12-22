@@ -6,7 +6,7 @@ build = ["$cmake", "--build", "$native_build", "--parallel", "4", "--target"]
 reserve_bytes = 1073741824
 build_timeout = 1200
 timeout = 300
-include_regex = "^(interchange|c_stream|brotli_codec|parquet_decode|parquet_delta_native|parquet_delta_portable|parquet_strings|parquet_rejected_pages|parquet_footer|table_source|cancellation|cancellation_parallel)$$"
+include_regex = "^(interchange|c_stream|brotli_codec|parquet_decode|parquet_delta_native|parquet_delta_portable|parquet_strings|parquet_rejected_pages|parquet_footer|utf8_check|table_source|cancellation|cancellation_parallel)$$"
 
 [ctest.targets]
 interchange_test = ["interchange"]
@@ -18,5 +18,6 @@ parquet_delta_portable_test = ["parquet_delta_portable"]
 parquet_strings_test = ["parquet_strings"]
 parquet_rejected_pages_test = ["parquet_rejected_pages"]
 parquet_footer_test = ["parquet_footer"]
+utf8_check_test = ["utf8_check"]
 table_source_test = ["table_source"]
 cancellation_test = ["cancellation", "cancellation_parallel"]

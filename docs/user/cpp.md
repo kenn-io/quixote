@@ -154,6 +154,46 @@ Do not start or read a query on the same runtime inside `open` or `Next()`.
 destructors or release callbacks, and do not let `RequestCancel()` take a lock
 that a waiting `Next()` holds, or the query hangs.
 
+## Look up tables on demand
+
+If your application has many tables, you do not have to register each of them.
+Register a catalog name and a function. When SQL reads `name.schema.table`,
+Quixote calls the function and reads the query that it returns.
+
+```cpp
+--8<-- "examples/cpp/catalog.cc"
+```
+
+The program prints `lookup: eu.orders` and `total=55`.
+
+- **What to return.** Return a query of the same session, such as one from
+  `FromSource(schema, open)`. Return nothing if there is no such table: the statement
+  then fails with "unknown table or view". An exception from your function reaches the
+  caller unchanged.
+- **When it runs.** The function runs while a statement is planned, once for each
+  table that the statement names, and when you call `GetTableSchema` for a view that
+  reads the catalog. Only names with three parts reach it, so tables, views and CTEs of
+  the session keep their meaning. Listing tables does not call it and does not show its
+  tables.
+- **Names.** Quixote treats names that differ only in ASCII case as one name. Your
+  function gets one of the spellings in the statement, so compare without regard to
+  case. The name `quixote` is taken by the session's own tables.
+- **Threads.** The function runs on the thread that called `Sql` or `Execute`, and
+  several threads can call it at once. It may wait and may use the session.
+  `Session::Cancel()` does not reach it, so set a timeout for remote calls. If it plans
+  SQL that needs the same table again, that statement fails with "cyclic catalog
+  lookup".
+- **Views.** A temporary view looks its tables up again each time it is read. A
+  persistent view cannot use the catalog.
+- **Writes.** The catalog is read-only. `CREATE TABLE ... AS SELECT` and `INSERT` can
+  copy from it into tables of the session.
+- **Lifetime.** `UnregisterCatalog(name)`, a new registration of the name and
+  `Session::Close()` make the session drop the function. Queries that are already
+  planned keep working. These calls do not wait: a statement on another thread can
+  still call the function and holds it until the statement ends. So let the function
+  own what it uses, for example through a `std::shared_ptr`. The session is the
+  exception. Capture it by reference, or the two keep each other alive.
+
 ## Profile and memory stats
 
 Capture a query profile with `auto profile = query.Collect({.profile = true}).profile();`.
