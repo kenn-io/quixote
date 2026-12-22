@@ -664,7 +664,10 @@ bool GroupState::MapFixedKeys(std::span<const Column> input, uint64_t begin, uin
       for (size_t i = 0; i < n; ++i) {
         const auto id = candidates[i] - 1;
         const auto offset = size_t(id) * 2;
-        if (candidates[i] && keys_[offset] == values[0][i] && keys_[offset + 1] == values[1][i] &&
+        if (i && values[0][i] == values[0][i - 1] && values[1][i] == values[1][i - 1] &&
+            valid[0][i] == valid[0][i - 1] && valid[1][i] == valid[1][i - 1]) {
+          scratch.ids[first + i] = scratch.ids[first + i - 1];
+        } else if (candidates[i] && keys_[offset] == values[0][i] && keys_[offset + 1] == values[1][i] &&
             valid_[offset] == valid[0][i] && valid_[offset + 1] == valid[1][i]) {
           scratch.ids[first + i] = id;
         } else {
