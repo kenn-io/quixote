@@ -278,6 +278,17 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 ### Strings and patterns
 
 - `concat(...)` skips nulls; `a || b` returns null when either side is null.
+- `s[2]` is a character and `s[2:4]` a range of characters, both ends included.
+  Negative positions count from the end and either end can be left out: `s[-3:]`.
+- `substr(s, start, length)` counts from the end when `start` is negative, as in
+  DuckDB, MySQL and SQLite; PostgreSQL counts the positions before the first
+  character instead. A negative length returns the characters before `start`.
+- `trim(BOTH 'x' FROM s)`, `trim(s, 'xy')`, `ltrim` and `rtrim` remove any of the
+  given characters.
+- `hex(x)` and `to_hex(x)` accept a string, `BLOB` or integer and return
+  upper-case digits; a negative integer has the 16 digits of its 64-bit form.
+  PostgreSQL's `to_hex` returns lower-case digits, eight for an `INTEGER`.
+  `md5(x)` returns lower-case digits. `from_hex` requires a constant.
 - `reverse(s)` reverses Unicode code points as in PostgreSQL rather than
   grapheme clusters as in DuckDB.
 - `SIMILAR TO` and `~`, `!~`, `~*`, `!~*` follow DuckDB: `SIMILAR TO` runs a

@@ -2765,6 +2765,16 @@ int main() {
       check_str(LitUtf8("é🎉").Repeat(Lit(int64_t{2})), "é🎉é🎉");
       check_str(LitUtf8("é🎉").Repeat(Lit(int64_t{-1})), "");
       check_str(sliced.Reverse(), "🎉éfac");
+      check_str(sliced.Slice(Lit(int64_t{2}), Lit(int64_t{-2})), "afé");
+      check_str(sliced.Slice(Lit(int64_t{-2})), "é🎉");
+      check_str(sliced.Substr(-2, 1), "é");
+      check_str(sliced.Substr(Lit(int64_t{-2})), "é🎉");
+      check_str(sliced.Substr(Lit(int64_t{3}), Lit(int64_t{-2})), "ca");
+      check_str(LitUtf8("é🎉xé").Trim(LitUtf8("éx")), "🎉");
+      check_str(LitUtf8("xxa").LTrim(LitUtf8("x")).RTrim(LitUtf8("b")), "a");
+      check_str(LitUtf8("é").Hex(), "C3A9");
+      check_str(Lit(int64_t{-1}).Hex(), "FFFFFFFFFFFFFFFF");
+      check_str(LitUtf8("abc").Md5(), "900150983cd24fb0d6963f7d28e17f72");
       auto expect_invalid = [&](Expr expr) {
         bool threw = false;
         try { (void)q.Select({expr}).Collect(); } catch (const EngineError& e) { threw = e.code() == ErrorCode::Invalid; }

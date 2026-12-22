@@ -54,6 +54,7 @@ enum class Op {
   Contains,
   Like,
   Substr,
+  Slice,
   Length,
   ByteLength,
   Lower,
@@ -106,6 +107,8 @@ enum class Op {
   DateAddInterval,
   DateDiff,
   Chr,
+  Hex,
+  Md5,
   ParseFloat32,
   FormatFloat32,
   ParseInteger,
@@ -166,6 +169,8 @@ inline bool OwnsStringBytes(Op op) {
     case Op::InitCap:
     case Op::Translate:
     case Op::Chr:
+    case Op::Hex:
+    case Op::Md5:
     case Op::Concat:
     case Op::ConcatWs:
       return true;
@@ -190,6 +195,7 @@ inline bool CanFailOnARow(Op op) {
     case Op::Repeat:
     case Op::LikeExpr:
     case Op::Chr:
+    case Op::Hex:
     case Op::Translate:
       return true;
     default:

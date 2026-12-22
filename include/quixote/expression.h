@@ -95,9 +95,10 @@ class QUIXOTE_EXPORT Expr {
   Expr ByteLength() const;
   Expr Lower() const;
   Expr Upper() const;
-  Expr Trim() const;
-  Expr LTrim() const;
-  Expr RTrim() const;
+  // Remove spaces, or any of the characters in `characters`, from both ends or one.
+  Expr Trim(std::optional<Expr> characters = {}) const;
+  Expr LTrim(std::optional<Expr> characters = {}) const;
+  Expr RTrim(std::optional<Expr> characters = {}) const;
   Expr Concat(Expr other) const;
   Expr IsIn(std::vector<InValue> values) const;
   Expr StartsWith(std::string prefix) const;
@@ -111,7 +112,11 @@ class QUIXOTE_EXPORT Expr {
   Expr RegexpExtract(std::string pattern, int64_t group = 0) const;
   Expr RegexpReplace(std::string pattern, std::string replacement, bool replace_all = false) const;
   Expr SplitPart(std::string delimiter, int64_t part_number) const;
+  // Characters from a position that counts from one, or from the end when it is negative.
   Expr Substr(int64_t start_1based, int64_t length) const;
+  Expr Substr(Expr start_1based, std::optional<Expr> length = {}) const;
+  // Characters `first` to `last`, both included. Negative positions count from the end.
+  Expr Slice(Expr first, std::optional<Expr> last = {}) const;
   Expr Left(Expr count) const;
   Expr Right(Expr count) const;
   Expr LPad(Expr length, std::optional<Expr> pad = {}) const;
@@ -122,6 +127,10 @@ class QUIXOTE_EXPORT Expr {
   Expr InitCap() const;
   Expr Ascii() const;
   Expr Chr() const;
+  // Upper-case hexadecimal digits of a string's bytes, or of an integer as 64 bits.
+  Expr Hex() const;
+  // MD5 digest of a string's bytes, as 32 lower-case hexadecimal digits.
+  Expr Md5() const;
   Expr Translate(Expr from, Expr to) const;
   Expr Sum() const;
   Expr Count() const;

@@ -210,7 +210,7 @@ std::vector<Token> Tokenize(std::string_view input) {
         continue;
       }
     }
-    if (std::string_view("+-*/%<>=~(),.;[]").find(static_cast<char>(c)) != std::string_view::npos) {
+    if (std::string_view("+-*/%<>=~(),.;[]:").find(static_cast<char>(c)) != std::string_view::npos) {
       advance();
       tokens.push_back({TokKind::Symbol, std::string(1, static_cast<char>(c)), {}, pos, start, i});
       continue;
@@ -1795,12 +1795,21 @@ class Parser {
         expr = ParseTypeRef(Peek().pos, std::move(expr));
       } else if (MatchSym("[")) {
         const Position p = Peek().pos;
-        auto idx = ParseExpr();
-        ExpectSym("]");
+        // s[a], or s[a:b] where either end can be left out.
+        std::optional<ExprAst> first;
+        if (!AtSym(":")) first = ParseExpr();
         ExprAst sub;
-        sub.kind = ExprKind::Subscript;
         sub.pos = p;
-        SetArgs(sub, std::move(expr), std::move(idx));
+        if (MatchSym(":")) {
+          sub.kind = ExprKind::Call;
+          sub.text = "array_slice";
+          auto last = AtSym("]") ? IntegerAst("-1", p) : ParseExpr();
+          SetArgs(sub, std::move(expr), first ? std::move(*first) : IntegerAst("1", p), std::move(last));
+        } else {
+          sub.kind = ExprKind::Subscript;
+          SetArgs(sub, std::move(expr), std::move(*first));
+        }
+        ExpectSym("]");
         FinalizeExpr(sub);
         expr = std::move(sub);
       } else {
@@ -1808,6 +1817,14 @@ class Parser {
       }
     }
     return expr;
+  }
+
+  static ExprAst IntegerAst(std::string_view text, Position p) {
+    ExprAst number;
+    number.kind = ExprKind::Number;
+    number.pos = p;
+    number.text = text;
+    return number;
   }
 
   ExprAst ParseInterval(Position p) {
@@ -2195,15 +2212,16 @@ class Parser {
       if (MatchKw("leading")) call.text = "ltrim";
       else if (MatchKw("trailing")) call.text = "rtrim";
       else MatchKw("both");
+      // trim([characters] FROM string) or trim(string [, characters])
+      std::optional<ExprAst> characters;
+      if (!AtKw("from")) characters = ParseExpr();
       if (MatchKw("from")) {
         call.args.push_back(ParseExpr());
+        if (characters) call.args.push_back(std::move(*characters));
       } else {
-        auto first = ParseExpr();
-        if (MatchKw("from")) {
-          Fail(p, "TRIM with custom characters is not supported", ErrorCode::NotImplemented);
-        }
-        call.args.push_back(std::move(first));
+        call.args.push_back(std::move(*characters));
       }
+      while (MatchSym(",")) call.args.push_back(ParseExpr());
       ExpectSym(")");
     } else if (AtSym("*") && call.text == "count") {
       ExprAst star;

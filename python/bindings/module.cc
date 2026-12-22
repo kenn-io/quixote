@@ -159,6 +159,10 @@ Expr Literal(nb::handle input) {
 Expr Expression(nb::handle input) {
   return nb::isinstance<Expr>(input) ? nb::cast<Expr>(input) : Literal(input);
 }
+std::optional<Expr> OptionalExpression(nb::handle input) {
+  if (input.is_none()) return std::nullopt;
+  return Expression(input);
+}
 ExecutionOptions Options(nb::handle memory, nb::handle contexts, bool profile) {
   ExecutionOptions options;
   options.profile = profile;
@@ -809,9 +813,12 @@ void Bind(nb::module_& module) {
     .def("byte_length", &Expr::ByteLength)
     .def("lower", &Expr::Lower)
     .def("upper", &Expr::Upper)
-    .def("trim", &Expr::Trim)
-    .def("ltrim", &Expr::LTrim)
-    .def("rtrim", &Expr::RTrim)
+    .def("trim", [](const Expr& self, nb::handle chars) { return self.Trim(OptionalExpression(chars)); },
+         "characters"_a = nb::none())
+    .def("ltrim", [](const Expr& self, nb::handle chars) { return self.LTrim(OptionalExpression(chars)); },
+         "characters"_a = nb::none())
+    .def("rtrim", [](const Expr& self, nb::handle chars) { return self.RTrim(OptionalExpression(chars)); },
+         "characters"_a = nb::none())
     .def("concat", [](const Expr& self, nb::handle other) { return self.Concat(Expression(other)); }, "other"_a)
     .def("starts_with", &Expr::StartsWith, "prefix"_a)
     .def("ends_with", &Expr::EndsWith, "suffix"_a)
@@ -822,7 +829,13 @@ void Bind(nb::module_& module) {
     .def("ilike", [](const Expr& self, nb::handle pattern, std::string escape) {
       return self.ILike(Expression(pattern), std::move(escape));
     }, "pattern"_a, "escape"_a = "")
-    .def("substr", &Expr::Substr, "start_1based"_a, "length"_a)
+    .def("substr", nb::overload_cast<int64_t, int64_t>(&Expr::Substr, nb::const_), "start_1based"_a, "length"_a)
+    .def("substr", [](const Expr& self, nb::handle start, nb::handle length) {
+      return self.Substr(Expression(start), OptionalExpression(length));
+    }, "start_1based"_a, "length"_a = nb::none())
+    .def("slice", [](const Expr& self, nb::handle first, nb::handle last) {
+      return self.Slice(Expression(first), OptionalExpression(last));
+    }, "first"_a, "last"_a = nb::none())
     .def("is_in", [](const Expr& self, nb::sequence items) {
       std::vector<InValue> values;
       values.reserve(nb::len(items));
@@ -872,6 +885,8 @@ void Bind(nb::module_& module) {
     .def("initcap", &Expr::InitCap)
     .def("ascii", &Expr::Ascii)
     .def("chr", &Expr::Chr)
+    .def("hex", &Expr::Hex)
+    .def("md5", &Expr::Md5)
     .def("translate", [](const Expr& self, nb::handle from, nb::handle to) {
       return self.Translate(Expression(from), Expression(to));
     }, "from_chars"_a, "to_chars"_a)

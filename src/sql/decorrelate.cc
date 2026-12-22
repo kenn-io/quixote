@@ -115,7 +115,7 @@ std::string AstSignature(const ExprAst& a) {
   return out.str();
 }
 
-// Evaluate constant integer argument (e.g. SUBSTR start/len, ROUND digits, SPLIT_PART index).
+// Evaluate constant integer argument (e.g. ROUND digits, SPLIT_PART index).
 int64_t RequireConstInt(const ExprAst& ast, std::string_view what) {
   if (ast.kind == ExprKind::Number && !ast.flag) return ParseSqlInt64(ast.text, ast.pos);
   if (ast.kind == ExprKind::Unary && ast.text == "-" && ast.args.size() == 1 &&
@@ -880,6 +880,7 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::Like:
     case Op::LikeExpr:
     case Op::Substr:
+    case Op::Slice:
     case Op::Length:
     case Op::ByteLength:
     case Op::Lower:
@@ -902,6 +903,8 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::InitCap:
     case Op::Ascii:
     case Op::Chr:
+    case Op::Hex:
+    case Op::Md5:
     case Op::Translate:
     case Op::Concat:
     case Op::ConcatWs:
@@ -2375,6 +2378,10 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         const int64_t zero_based = idx > 0 ? idx - 1 : idx;
         return {container.expr.ListElement(zero_based), container.type.value_field().type, false, nullptr};
       }
+      if (container.type.is_text()) {
+        const Expr at = BindStringPosition(st, ast.args[1], cols, group_env, windows);
+        return {container.expr.Slice(at, at), container.type, false, nullptr};
+      }
       if (container.type.id() == TypeId::kMap) {
         const Type kt = container.type.key_field().type;
         auto key = BindExpr(st, ast.args[1], cols, group_env, windows, kt);
@@ -2764,6 +2771,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }
 
       // String functions
+      if (auto bound = BindTextFunction(st, fn, ast, cols, group_env, windows)) return std::move(*bound);
       if (fn == "length" || fn == "char_length" || fn == "character_length") {
         if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
         auto v = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8);
@@ -2771,21 +2779,17 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (v.type.is_list()) return {v.expr.ListLength(), Type::Int64, false, nullptr};
         return {v.expr.Length(), Type::Int64, false, nullptr};
       }
-      if (fn == "octet_length" || fn == "byte_length") {
+      if (fn == "octet_length" || fn == "byte_length" || fn == "strlen") {
         if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
         auto v = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8);
         if (v.is_untyped_null) v = CoerceTo(st, std::move(v), Type::Utf8, ast.pos);
         return {v.expr.ByteLength(), Type::Int64, false, nullptr};
       }
-      if (fn == "lower" || fn == "lcase" || fn == "upper" || fn == "ucase" ||
-          fn == "trim" || fn == "btrim" || fn == "ltrim" || fn == "rtrim") {
+      if (fn == "lower" || fn == "lcase" || fn == "upper" || fn == "ucase") {
         if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
         auto v = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.pos);
         if (fn == "lower" || fn == "lcase") return {v.expr.Lower(), v.type, false, nullptr};
-        if (fn == "upper" || fn == "ucase") return {v.expr.Upper(), v.type, false, nullptr};
-        if (fn == "ltrim") return {v.expr.LTrim(), v.type, false, nullptr};
-        if (fn == "rtrim") return {v.expr.RTrim(), v.type, false, nullptr};
-        return {v.expr.Trim(), v.type, false, nullptr};
+        return {v.expr.Upper(), v.type, false, nullptr};
       }
       if (fn == "from_hex") {
         // Hex text to bytes, folded at plan time (X'...' literals parse as from_hex): the
@@ -2833,14 +2837,6 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           parts.push_back(std::move(v.expr));
         }
         return {detail::ExprAccess::ConcatWs(std::move(sep.expr), std::move(parts)), Type::Utf8, false, nullptr};
-      }
-      if (fn == "substring" || fn == "substr") {
-        if (ast.args.size() != 2 && ast.args.size() != 3) Fail(ast.pos, fn + " requires 2 or 3 arguments");
-        auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
-        const int64_t start = RequireConstInt(ast.args[1], "SUBSTRING start");
-        const int64_t len = ast.args.size() == 3 ? RequireConstInt(ast.args[2], "SUBSTRING length")
-                                                 : std::numeric_limits<int64_t>::max();
-        return {s.expr.Substr(start, len), s.type, false, nullptr};
       }
       if (fn == "replace") {
         if (ast.args.size() != 3) Fail(ast.pos, "REPLACE requires 3 arguments");
@@ -3033,6 +3029,10 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if (fn == "list_element" || fn == "array_extract") {
         if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
         auto l = BindExpr(st, ast.args[0], cols, group_env, windows);
+        if (l.type.is_text() && fn == "array_extract") {
+          const Expr at = BindStringPosition(st, ast.args[1], cols, group_env, windows);
+          return {l.expr.Slice(at, at), l.type, false, nullptr};
+        }
         if (!l.type.is_list()) Fail(ast.args[0].pos, fn + " requires a list", ErrorCode::Type);
         const int64_t idx = RequireConstInt(ast.args[1], fn + " index");
         if (idx == 0) return {LitNull(l.type.value_field().type), l.type.value_field().type, false, nullptr};

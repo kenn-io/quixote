@@ -825,6 +825,14 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   mean what they do in DuckDB and the third raises an error. Each of the 502
   words in DuckDB 2.0.1's `duckdb_keywords()` was tried as a bare column and
   table alias; every other difference is a word that one engine rejects.
+- SQL has string subscripts and slices (`s[1]`, `s[-3:]`), `trim`, `ltrim` and
+  `rtrim` with the characters to remove, `hex`, `to_hex`, `md5`, `bit_length` and
+  `strlen`, and `substr` takes expressions for its start and length. A negative
+  start of `substr` now counts from the end, in every API; before, it counted
+  positions in front of the string. Every start, end and length from -8 to 8
+  gives DuckDB's answer. Still missing: columns as the search text of `replace`,
+  `contains`, `starts_with`, `ends_with` and `split_part`, and `format`,
+  `printf`, `sha256`, `base64`, `levenshtein` and `GLOB`.
 - DuckDB's unmodified TPC-H Q01 through Q22 SQL matches DuckDB 2.0.1 names,
   Arrow types, decimal scales, rows and order at SF 0.01
   (`tests/tools/test_tpch_sql.py`) and was checked once at SF 1 on Linux x86-64.

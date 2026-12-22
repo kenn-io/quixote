@@ -304,14 +304,14 @@ Expr Expr::Lower() const {
 Expr Expr::Upper() const {
   return detail::ExprAccess::Make({detail::Op::Upper, {}, 0, Type::Utf8, node_});
 }
-Expr Expr::Trim() const {
-  return detail::ExprAccess::Make({detail::Op::Trim, {}, 0, Type::Utf8, node_});
+Expr Expr::Trim(std::optional<Expr> characters) const {
+  return detail::ExprAccess::Make({detail::Op::Trim, {}, 0, Type::Utf8, node_, characters ? characters->node_ : nullptr});
 }
-Expr Expr::LTrim() const {
-  return detail::ExprAccess::Make({detail::Op::LTrim, {}, 0, Type::Utf8, node_});
+Expr Expr::LTrim(std::optional<Expr> characters) const {
+  return detail::ExprAccess::Make({detail::Op::LTrim, {}, 0, Type::Utf8, node_, characters ? characters->node_ : nullptr});
 }
-Expr Expr::RTrim() const {
-  return detail::ExprAccess::Make({detail::Op::RTrim, {}, 0, Type::Utf8, node_});
+Expr Expr::RTrim(std::optional<Expr> characters) const {
+  return detail::ExprAccess::Make({detail::Op::RTrim, {}, 0, Type::Utf8, node_, characters ? characters->node_ : nullptr});
 }
 Expr Expr::Concat(Expr other) const {
   return detail::ExprAccess::Make({detail::Op::Concat, {}, 0, Type::Utf8, node_, other.node_});
@@ -398,6 +398,16 @@ Expr Expr::Substr(int64_t start, int64_t length) const {
   node.length = length;
   return detail::ExprAccess::Make(std::move(node));
 }
+Expr Expr::Substr(Expr start, std::optional<Expr> length) const {
+  detail::ExprNode node{detail::Op::Substr, {}, 0, Type::Utf8, node_, start.node_};
+  if (length) node.otherwise = length->node_;
+  return detail::ExprAccess::Make(std::move(node));
+}
+Expr Expr::Slice(Expr first, std::optional<Expr> last) const {
+  detail::ExprNode node{detail::Op::Slice, {}, 0, Type::Utf8, node_, first.node_};
+  node.otherwise = last ? last->node_ : Lit(int64_t{-1}).node_;
+  return detail::ExprAccess::Make(std::move(node));
+}
 Expr Expr::Left(Expr count) const {
   return detail::ExprAccess::Make({detail::Op::Left, {}, 0, Type::Utf8, node_, count.node_});
 }
@@ -431,6 +441,12 @@ Expr Expr::Ascii() const {
 }
 Expr Expr::Chr() const {
   return detail::ExprAccess::Make({detail::Op::Chr, {}, 0, Type::Utf8, node_});
+}
+Expr Expr::Hex() const {
+  return detail::ExprAccess::Make({detail::Op::Hex, {}, 0, Type::Utf8, node_});
+}
+Expr Expr::Md5() const {
+  return detail::ExprAccess::Make({detail::Op::Md5, {}, 0, Type::Utf8, node_});
 }
 Expr Expr::Translate(Expr from, Expr to) const {
   detail::ExprNode node{detail::Op::Translate, {}, 0, Type::Utf8, node_, from.node_};
@@ -1110,6 +1126,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       case Op::Replace: name = "replace"; break;
       case Op::SplitPart: name = "split_part"; break;
       case Op::Substr: name = "substr"; break;
+      case Op::Slice: name = "slice"; break;
       case Op::Left: name = "left"; break;
       case Op::Right: name = "right"; break;
       case Op::LPad: name = "lpad"; break;
@@ -1124,6 +1141,16 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       case Op::Chr:
         name = "chr";
         if (!type.integer_bits()) throw EngineError(ErrorCode::Type, "chr requires an integer");
+        break;
+      case Op::Hex:
+        name = "hex";
+        if (!type.has_byte_offsets() && !type.integer_bits())
+          throw EngineError(ErrorCode::Type, "hex requires a string, bytes or an integer");
+        if (type.offset_width() == 8) result->type = Type::LargeUtf8();
+        break;
+      case Op::Md5:
+        name = "md5";
+        if (!type.has_byte_offsets()) throw EngineError(ErrorCode::Type, "md5 requires a string or bytes");
         break;
       default: throw EngineError(ErrorCode::Internal, "unknown scalar operation");
     }
@@ -1167,6 +1194,10 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       if (node.op == Op::Power && !Numeric(rhs))
         throw EngineError(ErrorCode::Type, "power requires numeric input");
       if (node.op == Op::Concat && rhs.offset_width() == 8) result->type = rhs;
+      if ((node.op == Op::Trim || node.op == Op::LTrim || node.op == Op::RTrim) && !rhs.is_text())
+        throw EngineError(ErrorCode::Type, name + " requires UTF-8 characters to remove");
+      if ((node.op == Op::Substr || node.op == Op::Slice) && !rhs.integer_bits())
+        throw EngineError(ErrorCode::Type, name + " requires integer positions");
       if ((node.op == Op::Left || node.op == Op::Right || node.op == Op::LPad ||
            node.op == Op::RPad || node.op == Op::Repeat) && !rhs.integer_bits())
         throw EngineError(ErrorCode::Type, name + " requires an integer count");
@@ -1194,6 +1225,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       auto other = Bind(*node.otherwise, input, false, extract);
       if ((node.op == Op::LPad || node.op == Op::RPad) && !other.field.type.is_text())
         throw EngineError(ErrorCode::Type, name + " requires UTF-8 padding");
+      if ((node.op == Op::Substr || node.op == Op::Slice) && !other.field.type.integer_bits())
+        throw EngineError(ErrorCode::Type, name + " requires integer positions");
       if (node.op == Op::Translate && !other.field.type.is_text())
         throw EngineError(ErrorCode::Type, "translate requires UTF-8");
       if ((node.op == Op::LPad || node.op == Op::RPad || node.op == Op::Translate) &&

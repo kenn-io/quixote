@@ -54,8 +54,8 @@ the query uses them.
   elapsed days, `Col("ordered").DateAddDays(Lit(int64_t{7}))` to shift a date,
   `Month()` and `Day()` for calendar parts, and `Col("time").DateTrunc("hour")`
   to bucket timestamps. For text, use `Trim()`, `LTrim()`, `RTrim()`, `Lower()`,
-  `Upper()`, `Concat(other)`, `Replace(old, replacement)` and
-  `SplitPart(delimiter, part)`. `Length()` counts code points and `ByteLength()`
+  `Upper()`, `Concat(other)`, `Replace(old, replacement)`,
+  `Slice(first, last)` and `SplitPart(delimiter, part)`. `Length()` counts code points and `ByteLength()`
   counts bytes. Use `Expr::RegexpLike`, `Expr::RegexpExtract` and
   `Expr::RegexpReplace` for regular expressions (pass `true` as the third
   argument to `RegexpReplace` to replace every match). See
