@@ -181,6 +181,18 @@ void TestStepsThatReadTheRoundTwice(std::size_t workers) {
   engine.CheckIdle();
 }
 
+// Both readers of s get the rows of one run in each round: LIMIT could give each its own.
+void TestPartOfAStepThatIsReadTwice(std::size_t workers) {
+  Engine engine(workers);
+  CHECK(Run(engine.UnionAll("SELECT 1::BIGINT AS n",
+      "WITH s AS (SELECT n FROM w LIMIT 1) SELECT a.n + b.n FROM s a JOIN s b ON a.n = b.n WHERE a.n < 100")) ==
+        Rows({{1}, {2}, {4}, {8}, {16}, {32}, {64}, {128}}));
+  CHECK(Sorted(Run(engine.Union("SELECT 1::BIGINT AS n",
+      "WITH s AS (SELECT count(*) AS c, max(n) AS m FROM w) SELECT a.c + b.m FROM s a JOIN s b ON a.c = b.c WHERE a.m < 9 "
+      "UNION ALL SELECT m FROM s"))) == Rows({{1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {9}}));
+  engine.CheckIdle();
+}
+
 // Rounds of several batches, compared with the same walk done here.
 void TestLargeRounds(std::size_t workers) {
   Engine engine(workers);
@@ -438,6 +450,7 @@ int main() {
       TestStringKeys(workers);
       TestEmptySeedRunsTheStepOnce(workers);
       TestStepsThatReadTheRoundTwice(workers);
+      TestPartOfAStepThatIsReadTwice(workers);
       TestLargeRounds(workers);
       TestLimitEndsAnEndlessRecursion(workers);
       TestCancellation(workers);

@@ -121,7 +121,9 @@ void Iteration::Open(QueryState& query, size_t context) {
   }
   auto round = std::make_unique<Round>();
   round->output->internal_sink = true;
-  round->pipeline = PrepareRound(seeded_ ? *plan_->step : *plan_->seed, round->output, contexts, limit_, working);
+  if (seeded_ && !step_plan_) step_plan_ = PlanQuery(*plan_->step, contexts_);
+  round->pipeline = PrepareRound(seeded_ ? *step_plan_ : PlanQuery(*plan_->seed, contexts_), working, round->output,
+                                 contexts, limit_);
   round->invocations.resize(contexts);
   {
     std::lock_guard lock(mutex_);

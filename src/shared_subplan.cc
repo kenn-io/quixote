@@ -340,7 +340,6 @@ bool EvaluatesOnce(const QueryData& node) {
 
 class SharedPlanner {
  public:
-  explicit SharedPlanner(std::span<const WorkingTable> working = {}) : working_(working) {}
   void Visit(const QueryData& node) {
     if (!uses_.try_emplace(&node).second) {
       has_repeated_node = true;
@@ -416,8 +415,6 @@ class SharedPlanner {
         result.input = parent.input;
         if (parent.plan != node->left->plan)
           result.plan = std::make_shared<BoundPlan>(node->bind(*parent.plan));
-      } else if (!working_.empty()) {
-        result.input = InRound(node->input);
       }
       const auto& plan = *node->plan;
       if (use.share) {
@@ -443,51 +440,93 @@ class SharedPlanner {
     bool once = false;
     JoinChild result;
   };
-  // A leaf of a recursion's step, as the round reads it.
-  std::shared_ptr<Input> InRound(const std::shared_ptr<Input>& leaf) const {
-    for (const auto& table : working_)
-      if (table.placeholder == leaf) return table.rows;
-    if (!leaf->iterate) return leaf;
-    auto inner = std::make_shared<IteratePlan>(*leaf->iterate);
-    inner->outer.assign(working_.begin(), working_.end());
-    return std::make_shared<Input>(leaf->schema, std::move(inner));
-  }
-  std::span<const WorkingTable> working_;
   std::unordered_map<const QueryData*, Use> uses_;
   std::vector<const QueryData*> order_;
 };
 
-PreparedPipeline Prepare(const QueryData& data, std::shared_ptr<OutputState> output, bool collect, size_t contexts,
-                         uint64_t limit, bool round, std::span<const WorkingTable> working) {
-  const bool spill_enabled = RuntimeAccess::Ledger(data.binding)->spill != nullptr;
+// Copies the plan of a round where it leads to rows or to running state of that round.
+class RoundPlan {
+ public:
+  explicit RoundPlan(std::span<const WorkingTable> working) : working_(working) {
+    for (const auto& table : working) inputs_.emplace(table.placeholder.get(), table.rows);
+  }
+  std::vector<SharedProducer> Copy(std::span<const SharedProducer> producers) {
+    std::vector<SharedProducer> copies;
+    for (const auto& producer : producers) {
+      auto input = Copy(producer.input);  // before its own result: it reads only earlier ones
+      auto result = std::make_shared<SharedResult>();
+      result->output->internal_sink = true;
+      result->coalesce = producer.result->coalesce;
+      results_.emplace(producer.result.get(), result);
+      copies.push_back({std::move(input), producer.plan, std::move(result)});
+    }
+    return copies;
+  }
+  std::shared_ptr<Input> Copy(const std::shared_ptr<Input>& input) {
+    if (const auto it = inputs_.find(input.get()); it != inputs_.end()) return it->second;
+    auto copy = input;
+    if (input->shared) {
+      copy = std::make_shared<Input>(input->schema, results_.at(input->shared.get()));
+    } else if (const auto& join = input->join) {
+      auto left = Copy(join->left.input), right = Copy(join->right.input);
+      if (left != join->left.input || right != join->right.input) {
+        auto plan = std::make_shared<JoinPlan>(*join);
+        plan->left.input = std::move(left);
+        plan->right.input = std::move(right);
+        copy = std::make_shared<Input>(input->schema, std::move(plan));
+      }
+    } else if (const auto& set = input->set_op) {
+      auto left = Copy(set->left.input), right = Copy(set->right.input);
+      if (left != set->left.input || right != set->right.input)
+        copy = std::make_shared<Input>(input->schema, std::make_shared<SetPlan>(
+            JoinChild{std::move(left), set->left.plan}, JoinChild{std::move(right), set->right.plan}, set->kind));
+    } else if (input->iterate) {
+      auto plan = std::make_shared<IteratePlan>(*input->iterate);
+      plan->outer.assign(working_.begin(), working_.end());
+      copy = std::make_shared<Input>(input->schema, std::move(plan));
+    }
+    inputs_.emplace(input.get(), copy);
+    return copy;
+  }
+
+ private:
+  std::span<const WorkingTable> working_;
+  std::unordered_map<const Input*, std::shared_ptr<Input>> inputs_;
+  std::unordered_map<const SharedResult*, std::shared_ptr<SharedResult>> results_;
+};
+}  // namespace
+
+QueryPlan PlanQuery(const QueryData& data, size_t contexts) {
   // A union drives one branch at a time. Its repeated one-shot inputs replay
   // on demand, including when the first branch is an unbounded stream.
-  JoinChild root{data.input, data.plan};
-  std::vector<SharedProducer> producers;
-  if (data.input->join || data.input->set_op || !working.empty()) {
-    SharedPlanner planner(working);
+  QueryPlan plan{{data.input, data.plan}, {}, RuntimeAccess::Ledger(data.binding)->spill != nullptr};
+  if (data.input->join || data.input->set_op) {
+    SharedPlanner planner;
     planner.Visit(data);
-    if (planner.has_repeated_node || !working.empty()) {
+    if (planner.has_repeated_node) {
       auto built = planner.Build(data.input->join && !planner.streaming_limit, contexts);
-      if (!planner.producers.empty() || !working.empty()) {
-        root = std::move(built);
-        producers = std::move(planner.producers);
+      if (!planner.producers.empty()) {
+        plan.root = std::move(built);
+        plan.producers = std::move(planner.producers);
       }
     }
   }
-  PruneColumns(root, producers);
-  return MakePipeline(ReuseGroupedProbePages(root.input), root.plan, std::move(output), collect, contexts,
-                      limit, producers, spill_enabled, round);
+  PruneColumns(plan.root, plan.producers);
+  return plan;
 }
-}  // namespace
 
 PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState> output,
                               bool collect, size_t contexts, uint64_t limit) {
-  return Prepare(data, std::move(output), collect, contexts, limit, false, {});
+  const auto plan = PlanQuery(data, contexts);
+  return MakePipeline(ReuseGroupedProbePages(plan.root.input), plan.root.plan, std::move(output), collect, contexts,
+                      limit, plan.producers, plan.spill_enabled);
 }
 
-PreparedPipeline PrepareRound(const QueryData& data, std::shared_ptr<OutputState> output, size_t contexts,
-                              uint64_t limit, std::span<const WorkingTable> working) {
-  return Prepare(data, std::move(output), true, contexts, limit, true, working);
+PreparedPipeline PrepareRound(const QueryPlan& plan, std::span<const WorkingTable> working,
+                              std::shared_ptr<OutputState> output, size_t contexts, uint64_t limit) {
+  RoundPlan round(working);
+  const auto producers = round.Copy(plan.producers);
+  return MakePipeline(ReuseGroupedProbePages(round.Copy(plan.root.input)), plan.root.plan, std::move(output), true,
+                      contexts, limit, producers, plan.spill_enabled, true);
 }
 }  // namespace quixote::detail

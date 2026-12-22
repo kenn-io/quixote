@@ -88,6 +88,7 @@ class Iteration {
   // everything below, up to the lock.
   std::atomic<bool> between_{true};
   Phase phase_ = Phase::Open;
+  std::optional<QueryPlan> step_plan_;
   std::shared_ptr<BudgetResource> resource_;
   // The rows that the last round added, and before Absorb those that it gave.
   std::optional<Table> rows_;
