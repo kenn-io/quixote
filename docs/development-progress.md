@@ -2,7 +2,7 @@
 type: Reference
 title: "Development status"
 description: "Record development status and qualification progress for the query engine."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T11:40:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T13:50:00Z" }
 ---
 
 # Development status
@@ -1400,6 +1400,33 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   Limitations: string and floating-point keys publish no bound, so Q25 does not
   gain. With 64 contexts the first 64 row groups start before a bound exists.
   The Vortex scan does not use one. Apple Silicon is unmeasured.
+- **Repeated and narrow dictionary values decode faster.** Most ClickBench
+  columns are 16-bit integers with long repeated runs. Counting or summing one
+  spent a quarter to a third of its time storing decoded values. GCC compiles
+  `std::fill_n` to one store per value at `-O2`, so the reader now stores runs in
+  32-byte blocks. It also checks a narrow column's dictionary once, where it used
+  to check every row. If an entry does not fit the column's type, the row check
+  stays, because an unused entry of that kind is legal.
+
+  Medians in milliseconds on one thread of a quiet dual 64-core EPYC 7763 host
+  (`191ebb1` against this change, `-O2`, three alternating rounds, ranges of
+  round medians):
+
+  | Query | Before | After |
+  | --- | ---: | ---: |
+  | Q01 | 87–90 | 70–72 |
+  | Q02 | 345–346 | 302–305 |
+  | Q06 | 53–54 | 45–46 |
+  | Q29 | 302–307 | 279–282 |
+
+  Q19 reads 64-bit values and stayed at 252–254 ms. At 32 threads other work
+  hides the gain. All 43 ClickBench and 22 TPC-H SF 10 answers verified in each
+  round.
+
+  The first version of the lookup loop ran 10% fewer instructions on Q02 and took
+  22% longer. It wrote through a captured pointer with `memcpy`, and the compiler
+  reloaded that pointer for every value. Instruction counts alone missed this.
+  The change adds no SIMD code. Apple Silicon timings are unmeasured.
 - **Dictionary strings of one width are expanded by ID:** the Parquet
   reader copied each dictionary-encoded string through its general path:
   two dictionary offsets read per row, a start position kept per row in
