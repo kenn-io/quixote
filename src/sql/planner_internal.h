@@ -412,6 +412,12 @@ class CteScope {
 // ambiguous one is reported when it is bound there.
 bool ScopeHas(const std::vector<ColumnRef>& cols, const ExprAst& ast);
 
+// Settles the names in one condition of the ON of a join, before the tables after it are collected.
+// The join has the leaves from `first` on. As in DuckDB, a name that none of them has can belong to a
+// table before them, which a comma or parentheses separate from the join. A subquery in the condition
+// gets the list of names (QueryAst::outer_names).
+void SettleOnNames(PlannerState& st, ExprAst& condition, const std::vector<Relation>& leaves, size_t first);
+
 // Fails if a query around this one, and not `own`, has the column that `ast` names. It is out of reach.
 void RefuseOuterRead(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own);
 

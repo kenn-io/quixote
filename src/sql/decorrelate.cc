@@ -16,6 +16,7 @@
 #include <numbers>
 #include <ranges>
 #include <sstream>
+#include <tuple>
 #include <unordered_set>
 
 namespace quixote::sql {
@@ -735,6 +736,45 @@ bool ReferencesAny(const ExprAst& ast, const std::vector<ColumnRef>& target_cols
 }
 
 }  // namespace
+
+void SettleOnNames(PlannerState& st, ExprAst& condition, const std::vector<Relation>& leaves, size_t first) {
+  const auto named = [&](const ExprAst& name, size_t begin, size_t end) {
+    const auto fq = detail::FoldAscii(name.qualifier), fn = detail::FoldAscii(name.text);
+    std::vector<ColumnRef> out;
+    for (size_t i = begin; i < end; ++i) {
+      std::ranges::copy_if(leaves[i].columns, std::back_inserter(out), [&](const ColumnRef& c) {
+        return (c.folded_name == fn && (fq.empty() || c.folded_qualifier == fq)) ||
+               (!fq.empty() && c.folded_name == fq && c.type.id() == TypeId::kStruct);
+      });
+    }
+    return out;
+  };
+  const auto settle = [&](auto& self, ExprAst& e) -> void {
+    if (e.kind == ExprKind::Column && e.physical.empty()) {
+      auto columns = named(e, first, leaves.size());
+      if (columns.empty()) columns = named(e, 0, first);
+      if (!columns.empty()) return BindOuterRefsToPhysical(e, {}, columns);
+      if (IsNiladicCurrentDate(e) || IsNiladicCurrentTimestamp(e)) return;
+      RefuseOuterRead(st, e, {});
+      (void)ResolveColumn({}, e.qualifier, e.text, e.pos);  // fails
+    }
+    for (auto& a : e.args) self(self, a);
+    if (!e.subquery) return;
+    auto names = std::make_shared<std::vector<ColumnRef>>();
+    std::set<std::string> own;
+    for (size_t i = leaves.size(); i-- > 0;) {
+      for (ColumnRef c : leaves[i].columns) {
+        if (i >= first) own.insert(c.folded_name);
+        else if (own.contains(c.folded_name)) c.hidden = true;  // only its table's name can reach it
+        names->push_back(std::move(c));
+      }
+    }
+    auto subquery = std::make_shared<QueryAst>(*e.subquery);
+    subquery->outer_names = std::move(names);
+    e.subquery = std::move(subquery);
+  };
+  settle(settle, condition);
+}
 
 bool IsAggregateCall(const ExprAst& ast) {
   return ast.kind == ExprKind::Call && !ast.window && IsAggregateName(detail::FoldAscii(ast.text));
@@ -3685,12 +3725,39 @@ bool JoinsByEquality(const QueryAst& sub, const SelectAst& sel, const std::vecto
          (!sel.having || own_rows(*sel.having));
 }
 
+// While a subquery in ON is planned: the columns of `rel` under the names that the ON can use.
+class OnlyNames {
+ public:
+  OnlyNames(Relation& rel, const std::vector<ColumnRef>* names) : rel_(rel) {
+    if (!names) return;
+    for (auto& c : rel.columns) {
+      before_.emplace(c.physical, Name{c.folded_name, c.folded_qualifier, c.hidden});
+      const auto usable = std::ranges::find(*names, c.physical, &ColumnRef::physical);
+      if (usable == names->end()) c.folded_name.clear(), c.folded_qualifier.clear(), c.hidden = true;
+      else c.hidden = usable->hidden;
+    }
+  }
+  ~OnlyNames() {
+    for (auto& c : rel_.columns) {
+      const auto it = before_.find(c.physical);
+      if (it != before_.end()) std::tie(c.folded_name, c.folded_qualifier, c.hidden) = std::move(it->second);
+    }
+  }
+  OnlyNames(const OnlyNames&) = delete;
+  OnlyNames& operator=(const OnlyNames&) = delete;
+
+ private:
+  using Name = std::tuple<std::string, std::string, bool>;
+  Relation& rel_;
+  std::map<std::string, Name> before_;
+};
+
 // A subquery in a form that the functions below can join: itself if it reads no outer column or
 // joins by equality, and otherwise its rows for every combination of the outer columns it reads.
 class JoinableSubquery {
  public:
   JoinableSubquery(PlannerState& st, Relation& rel, const QueryAst& sub, SubqueryUse use)
-      : sub_(sub), scope_(st, rel.columns, sub) {
+      : names_(rel, sub.outer_names.get()), sub_(sub), scope_(st, rel.columns, sub) {
     if (!std::holds_alternative<SelectAst>(sub.body)) return;
     const CteScope ctes = scope_.PlanCtes(sub);
     Relation from = scope_.PlanFrom(sub);
@@ -3709,6 +3776,7 @@ class JoinableSubquery {
   std::optional<Relation> TakeFrom() { return std::move(from_); }
 
  private:
+  OnlyNames names_;
   const QueryAst& sub_;
   OuterScope scope_;
   std::optional<Unnested> unnested_;

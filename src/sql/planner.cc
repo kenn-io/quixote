@@ -551,6 +551,7 @@ void CollectInnerRegion(PlannerState& st, const TableRefAst& ref,
                         std::vector<Relation>& leaves,
                         std::vector<ExprAst>& inner_preds) {
   if (ref.kind == TableRefKind::Join && IsContiguousInnerJoinTree(ref)) {
+    const size_t first = leaves.size();
     CollectInnerRegion(st, *ref.left, leaves, inner_preds);
     std::vector<ColumnRef> before;
     if (HasLateral(*ref.right)) {
@@ -565,7 +566,10 @@ void CollectInnerRegion(PlannerState& st, const TableRefAst& ref,
     if (ref.on) {
       std::vector<const ExprAst*> cs;
       SplitConjuncts(*ref.on, cs);
-      for (const ExprAst* c : cs) inner_preds.push_back(*c);
+      for (const ExprAst* c : cs) {
+        inner_preds.push_back(*c);
+        SettleOnNames(st, inner_preds.back(), leaves, first);
+      }
     }
     return;
   }
@@ -843,15 +847,16 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
     }
     bool deferred_prior_subquery = false;
     for (const auto& p : subquery_preds) {
+      const auto& outer_names = p.subquery && p.subquery->outer_names ? *p.subquery->outer_names : all_leaf_cols;
       if (!st.inferred_params && !has_throwing_multi && !deferred_prior_subquery &&
           p.kind == ExprKind::InSubquery && !p.flag && p.args.size() == 1 &&
           p.args[0].kind != ExprKind::Tuple && !ContainsSubquery(p.args[0])) {
         std::set<size_t> deps;
         CollectLeafDeps(p.args[0], leaves, deps);
         if (deps.size() == 1 && CanSafelyPushFilterOntoLeaf(leaves[*deps.begin()].query) &&
-            !IsSubqueryCorrelated(st, *p.subquery, all_leaf_cols)) {
+            !IsSubqueryCorrelated(st, *p.subquery, outer_names)) {
           const size_t idx = *deps.begin();
-          const OuterScope scope(st, all_leaf_cols, *p.subquery);
+          const OuterScope scope(st, outer_names, *p.subquery);
           Relation inner = PlanQuery(st, *p.subquery);
           if (inner.columns.size() == 1 &&
               EstimateCardinality(inner.query) < EstimateCardinality(leaves[idx].query) &&

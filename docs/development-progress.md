@@ -1084,6 +1084,11 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   from DuckDB 2.0.1, and nothing that `main` accepted changed. The 65 TPC-H and
   ClickBench plans are unchanged. With no equality between the subquery and the
   outer query, the join tests every pair of rows.
+- **Names in `ON`:** the planner collects a tree of inner joins before it looks up
+  their conditions, so `ON` saw the tables of later joins. A name that a later
+  table also has was called ambiguous, and one that only a later table has was
+  accepted. `SettleOnNames` now looks each name up at its own join. The plans of
+  3,761 random joins that worked before are unchanged.
 - **Aliases that are also outer columns:** in `QUALIFY` and in the aggregates of
   `HAVING`, DuckDB reads the outer column where 0.5.1 read the alias, with no
   error. The same holds for an alias of the outer query. A subquery now reads the

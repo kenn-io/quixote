@@ -246,6 +246,9 @@ Parquet helpers in `include/quixote/parquet.h`:
 - Reorder ONLY contiguous inner-join / comma-join regions using greedy connected
   table selection over extracted equi-join predicates (including common equality
   conjuncts extracted across all arms of a top-level `OR`, as in TPC-H Q19).
+  `SettleOnNames` looks up the names of each `ON` as soon as the two sides of its
+  join are collected, because the region also holds tables that are joined later. A
+  subquery in `ON` keeps the list of names it can use in `QueryAst::outer_names`.
 - Outer-join pushdown boundaries:
   - Never push `WHERE` conjuncts below an outer join (`LEFT`, `RIGHT`, `FULL`).
   - `A LEFT JOIN B ON eq AND P(B)`: RHS-only conjuncts `P(B)` may push to `B`
