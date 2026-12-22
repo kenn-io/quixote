@@ -17,8 +17,9 @@ no lists or structs, so that it times the engine and not the client.
 Every engine, folder and round gets a process of its own, and the engines swap
 places from round to round. In it, one connection or Runtime runs all statements.
 Both engines keep Parquet footers between runs, and neither is told about keys.
-Temporary files go to build/tmp, or to TMPDIR where that is set, because /tmp is
-in memory on many systems. The script stops if two answers differ. It prints a
+Apart from that, both have the settings that a program gets which sets nothing.
+So DuckDB can write temporary files and Quixote cannot. They go to build/tmp, or
+to TMPDIR where that is set, because /tmp is in memory on many systems. The script stops if two answers differ. It prints a
 Markdown table and writes every run to --out.
 """
 from __future__ import annotations
@@ -92,10 +93,11 @@ def find_tables(folder: Path) -> dict[str, str]:
 
 
 @contextmanager
-def quixote(tables: dict[str, str], threads: int, scratch: Path) -> Iterator[Callable[[str], pa.Table]]:
+def quixote(tables: dict[str, str], threads: int, _scratch: Path) -> Iterator[Callable[[str], pa.Table]]:
     import quixote as qe
 
-    with qe.Runtime(cpu_threads=threads, spill_directory=str(scratch)) as runtime, qe.Session(runtime) as session:
+    # A spill directory changes some plans even where nothing is spilled, and is off by default.
+    with qe.Runtime(cpu_threads=threads) as runtime, qe.Session(runtime) as session:
         for name, path in tables.items():
             session.register(name, session.scan_parquet(path))  # An open scan keeps its footers.
         yield lambda sql: pa.table(session.sql(sql).collect())
@@ -197,7 +199,7 @@ def markdown(record: dict) -> str:
         f"Median over {count} rounds, with the lowest and highest round. A round is the median of {record['runs']} runs "
         "after one warm-up run. \"Equal\" means that the ranges overlap.",
         "",
-        f"- {ran['Quixote']}{stated}, with open scans that keep footers, and no declared keys",
+        f"- {ran['Quixote']}{stated}, with open scans that keep footers, no declared keys and no spill directory",
         f"- {ran['DuckDB']}, with {DUCKDB.settings}",
         f"- {record['threads']} threads on {len(record['cpus']) or 'unpinned'} cores of {record['host']['cpu_model']}",
         *(f"- {label}: {text}" for label, text in record["files"].items()),
