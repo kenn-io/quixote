@@ -1,4 +1,7 @@
 """Subqueries nested through FROM: each level is planned a fixed number of times, whatever is around it."""
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
 import pyarrow as pa
 import pytest
 import quixote as qe
@@ -68,10 +71,20 @@ def test_nested_subqueries_match_duckdb(session, form):
     assert sorted(rows, key=str) == sorted(expected, key=str)
 
 
+def with_large_stack(work):
+    """The statements below need up to 1 MiB of stack, which is all that some threads have."""
+    before = threading.stack_size(32 << 20)
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            return pool.submit(work).result()
+    finally:
+        threading.stack_size(before)
+
+
 # Planning a level twice for each one around it would take 2^24 steps here.
 @pytest.mark.parametrize("form", FORMS.values(), ids=FORMS)
 def test_deeply_nested_subqueries_are_planned(session, form):
-    session.sql(nest(form, 24))
+    with_large_stack(lambda: session.sql(nest(form, 24)))
 
 
 @pytest.mark.parametrize("view", [
@@ -85,8 +98,10 @@ def test_views_over_views_are_planned(view):
         s.execute("INSERT INTO x VALUES (1), (2), (3), (NULL)")
         s.execute("CREATE VIEW v24 AS SELECT k FROM x WHERE k > 1")
         for i in range(23, 0, -1):
-            s.execute(f"CREATE VIEW v{i} AS {view.format(next=i + 1)}")
-        assert sorted(pa.table(s.sql("SELECT * FROM v1").collect())["k"].to_pylist()) == [2, 3]
+            create = f"CREATE VIEW v{i} AS {view.format(next=i + 1)}"
+            with_large_stack(lambda: s.execute(create))
+        rows = with_large_stack(lambda: s.sql("SELECT * FROM v1").collect())
+        assert sorted(pa.table(rows)["k"].to_pylist()) == [2, 3]
 
 
 # The two views have the same text. In the first, a is a column of the stored table s. The temporary s has
