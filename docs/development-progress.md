@@ -1018,13 +1018,23 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   above come from the outer relation, and the planner removed repeats before it
   filtered the subquery by them. In Q20 they are `partsupp`'s primary key, so it
   hashed 868,888 rows and dropped none. A declared key among the correlated
-  columns now skips that step. The keys only filter the subquery, so a repeat
-  could never change an answer. At SF 100 and 64 threads Q20 runs in 502 ms
-  instead of 531 ms and uses 1.8 s less CPU (medians of four alternating rounds,
-  best of seven, without planning). On one thread at SF 1, two correlated
-  averages over `orders` and `lineitem` use 9% and 14% less CPU, and Q20 does
-  not change. Q20's plan is the only one of the 65 TPC-H and ClickBench plans
-  that changes. Measured on Linux x86-64 only.
+  columns now skips that step, for subqueries with and without an aggregate. The
+  keys only filter the subquery, so a repeat could never change an answer.
+  - At SF 100 and 64 threads Q20's execution falls from 531 to 502 ms, against
+    457 ms by hand, and uses 1.8 s less CPU. These are medians of four
+    alternating rounds, best of seven, on one socket of a quiet dual 64-core EPYC
+    7763 host, `1c91c98` with #363 and #364 and an 8 GiB query limit. At 8 threads
+    Q20 does not change.
+  - On one thread at SF 1, two correlated averages over `orders` and `lineitem`
+    use 9% and 14% less CPU.
+  - Of the 65 TPC-H and ClickBench plans only Q20's changes.
+  - Without the step the planner took the groups for twice as many as before. In
+    a query outside TPC-H it then built the last join's table from the wide outer
+    rows, at up to 11 times the memory. When only demanded keys are grouped there
+    are never more groups than outer rows, so the join now always builds on the
+    groups.
+  - A conversion that maps several keys to one value still makes the filter larger
+    than it has to be. Measured on Linux x86-64 only.
 - **A relation read twice is evaluated once when a second read could differ
   (#146):** one query can read the same relation twice: a CTE named twice, a
   self-join of a `Query` object, or a planner rewrite that reads the outer
@@ -1109,9 +1119,10 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
     that reason: the first query over it is discarded.
   - A second statement still parses the footer again. Sharing it between
     statements needs a rule for files that change and for the memory held.
-  - On one socket of a dual 64-core EPYC 7763 host at SF 100, planning all 22
-    queries falls from 2.12 to 1.76 s. The whole run falls from 12.97 to 12.56 s
-    at 64 threads and from 52.9 to 52.5 s at 8. Q04 is 14% faster at 64 threads,
+  - On one socket of a dual 64-core EPYC 7763 host at SF 100, `1c91c98` with and
+    without this change alone, planning all 22 queries falls from 2.12 to 1.76 s.
+    The whole run falls from 12.97 to 12.56 s at 64 threads (five rounds) and from
+    52.9 to 52.5 s at 8 (three rounds). Q04 is 14% faster at 64 threads,
     planning included. Q21 holds 19 MB of file metadata instead of 53 MB.
 - **Right and full outer joins probe on every context (#149):** a join that
   keeps the unmatched rows of its build side records which build rows matched.
@@ -1650,17 +1661,16 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
 
   All 14 SF 100 pairs were faster, by 28% to 34%. Peak working memory was
   24 MiB in all of them. All 22 queries match the golden answers at SF 1 and
-  SF 10 through both frontends, and Q18 at SF 100. Limitations:
+  SF 10 through both frontends, and Q18 at SF 100. On one socket of a dual
+  64-core EPYC 7763 host, execution without planning falls from 451 to 286 ms at
+  64 threads (five rounds) and from 2,132 to 1,555 ms at 8 (three rounds). By
+  hand it takes 271 and 1,554 ms. Planning takes 10 to 20 ms longer. Limitations:
     - The SF 10 control runs one plan on both sides and still moved by +6.9%
       and −4.0% (median pair). The desktop was in use, so treat differences of
       that size as noise.
     - The 10% to 11% left to the hand-written plan at SF 100 is not diagnosed.
     - It needs the declared keys. The other tables must keep nearly all their
       rows: a filter on `customer` turns the reuse off for this join order.
-    - On one socket of a dual 64-core EPYC 7763 host, execution without planning
-      falls from 451 to 286 ms at 64 threads (five rounds) and from 2,132 to
-      1,555 ms at 8 (three rounds). By hand it takes 271 and 1,554 ms. Planning
-      Q18 takes 10 to 20 ms longer.
 - **A correlated aggregate over the outer query's own rows reads the table
   once:** Q17 keeps the lines of a few parts whose quantity is below a
   fraction of that part's average. The planner cut the subquery down to the
