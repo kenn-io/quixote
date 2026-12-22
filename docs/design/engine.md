@@ -2,7 +2,7 @@
 type: Explanation
 title: "Quixote: independent C++ query engine design"
 description: "Design an embeddable C++ query engine with Arrow interchange and interchangeable CPU executors."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T10:39:34Z" }
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T10:59:17Z" }
 ---
 
 # Quixote: independent C++ query engine design
@@ -831,8 +831,6 @@ enough to claim general reader or query-engine superiority.
 The slice 1 acceptance requirements
 include retaining `read_all()` output larger than the stream budget and testing
 real exception propagation across task, C and shared-library boundaries.
-The [slice 1 implementation plan](slice1.md)
-pins the repository, dependencies, target layout, interfaces and test sequence.
 
 ## Design references
 

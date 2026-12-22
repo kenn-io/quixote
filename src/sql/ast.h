@@ -107,6 +107,10 @@ struct NamedWindowAst {
 struct SelectItemAst {
   ExprAst expr;
   std::string alias;
+  // For a star: * EXCLUDE (column, ...) REPLACE (expression AS name, ...). The
+  // expressions are the star's args, where every walk over the tree finds them.
+  std::vector<ExprAst> exclude;
+  std::vector<std::string> replace;
 };
 
 enum class TableRefKind : uint8_t { Table, Subquery, Values, TableFunc, Join };
@@ -166,6 +170,7 @@ struct SetOpAst {
   std::shared_ptr<QueryAst> left;
   std::shared_ptr<QueryAst> right;
   Position pos{};
+  bool by_name = false;  // UNION [ALL] BY NAME: columns pair by name, not by position
 };
 
 struct ValuesAst {
