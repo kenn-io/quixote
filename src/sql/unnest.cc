@@ -121,7 +121,7 @@ class ReadsFinder {
 
   // Whether an expression over tables with the columns `scope` reads an outer column.
   bool Reads(const ExprAst& expr, const std::vector<ColumnRef>& scope) {
-    scopes_.push_back(scope);
+    scopes_.push_back({scope, {}});
     used_.clear();
     Visit(expr);
     scopes_.pop_back();
@@ -200,6 +200,11 @@ class ReadsFinder {
   }
 
  private:
+  // What the tables of a query provide, and the aliases of its SELECT list.
+  struct Names {
+    std::vector<ColumnRef> columns;
+    std::vector<std::string> aliases;
+  };
   struct Cte {
     std::string name;
     std::vector<std::string> names;
@@ -254,17 +259,20 @@ class ReadsFinder {
     ctes_.resize(before);
   }
 
-  void Visit(const SelectAst& s, const std::vector<OrderAst>& order_by) {
+  void Visit(const SelectAst& select, const std::vector<OrderAst>& order_by) {
     std::vector<ColumnRef> scope;
-    if (s.from) Nested([&] { scope = VisitFrom(*s.from); });
+    if (select.from) Nested([&] { scope = VisitFrom(*select.from); });
     if (!depth_) top_scope_ = scope;
-    scopes_.push_back(std::move(scope));
+    // A name that the SELECT list defines is that before it is an outer column.
+    const SelectAst s = ResolveSubqueryAliases(select, scope);
+    scopes_.push_back({std::move(scope), {}});
+    for (const auto& it : s.items) scopes_.back().aliases.push_back(detail::FoldAscii(it.alias));
     for (const auto& it : s.items) Visit(it.expr);
     if (s.where) Visit(*s.where);
     if (s.having) Visit(*s.having);
     if (s.qualify) Visit(*s.qualify);
     for (const auto& w : s.windows) Visit(w.spec);
-    // A name on its own in these clauses is a SELECT alias before it is an outer column.
+    // ResolveSubqueryAliases leaves a name on its own to the clause that has it.
     auto visit_name = [&](const ExprAst& e) {
       const bool alias = e.kind == ExprKind::Column && e.qualifier.empty() && e.physical.empty() &&
                          std::ranges::any_of(s.items, [&](const auto& it) { return SameName(it.alias, e.text); });
@@ -273,7 +281,12 @@ class ReadsFinder {
     for (const auto& e : s.distinct_on) visit_name(e);
     for (const auto& e : s.group_by) visit_name(e);
     for (const auto& set : s.grouping_sets) for (const auto& e : set) visit_name(e);
-    for (const auto& o : order_by) visit_name(o.expr);
+    for (const auto& o : order_by) {
+      if (o.expr.kind == ExprKind::Star) continue;  // ORDER BY ALL
+      ExprAst key = o.expr;
+      if (key.kind != ExprKind::Column) ResolveAliases(key, s.items, scopes_.back().columns);
+      visit_name(key);
+    }
     scopes_.pop_back();
   }
 
@@ -287,15 +300,15 @@ class ReadsFinder {
     auto left = VisitFrom(*ref.left);
     std::vector<ColumnRef> right;
     if (ref.right->lateral) {
-      scopes_.push_back(left);
+      scopes_.push_back({left, {}});
       right = VisitFrom(*ref.right);
       scopes_.pop_back();
     } else {
       right = VisitFrom(*ref.right);
     }
     if (ref.on) {
-      scopes_.push_back(left);
-      scopes_.back().insert(scopes_.back().end(), right.begin(), right.end());
+      scopes_.push_back({left, {}});
+      scopes_.back().columns.insert(scopes_.back().columns.end(), right.begin(), right.end());
       Visit(*ref.on);
       scopes_.pop_back();
     }
@@ -326,15 +339,20 @@ class ReadsFinder {
       if (found != outer_.end()) Use(&*found);
       return;
     }
-    if (std::ranges::any_of(scopes_, [&](const auto& scope) { return ScopeHas(scope, e); })) return;
+    if (std::ranges::any_of(scopes_, [&](const auto& scope) { return ScopeHas(scope.columns, e); })) return;
     if (!ScopeHas(outer_, e)) return;
+    for (size_t i = 0; e.qualifier.empty() && i + 1 < scopes_.size(); ++i) {
+      if (std::ranges::find(scopes_[i].aliases, detail::FoldAscii(e.text)) != scopes_[i].aliases.end()) {
+        Fail(e.pos, "a subquery cannot use the alias '" + e.text + "' of the query around it", ErrorCode::NotImplemented);
+      }
+    }
     if (const auto* c = FindColumn(outer_, e).column) return Use(c);
     (void)ResolveColumn(outer_, e.qualifier, e.text, e.pos);  // ambiguous
   }
 
   PlannerState& st_;
   const std::vector<ColumnRef>& outer_;
-  std::vector<std::vector<ColumnRef>> scopes_;
+  std::vector<Names> scopes_;
   std::vector<Cte> ctes_;
   std::vector<ColumnRef> top_scope_;
   std::set<std::string> qualifiers_;
@@ -656,7 +674,7 @@ Rows PlanSetOpRows(PlannerState& st, const SetOpAst& op, const QueryAst& q, cons
   for (size_t i = own; i < rel.columns.size(); ++i) keys.push_back(rel.columns[i].physical);
   rel.columns.erase(rel.columns.begin() + own, rel.columns.end());
   std::vector<SortKey> order;
-  for (const auto& o : q.order_by) {
+  for (const auto& o : ExpandOrderByAll(q.order_by, own)) {
     const ColumnRef* c = nullptr;
     if (o.expr.kind == ExprKind::Number && !o.expr.flag) {
       const int64_t position = ParseSqlInt64(o.expr.text, o.expr.pos);
@@ -748,7 +766,7 @@ void RejectOuterAggregates(const ExprAst& ast, const std::vector<ColumnRef>& col
   (void)note(ast);
   if (outer && !own) {
     Fail(ast.pos, "an aggregate that reads only columns of the outer query belongs to the outer query, "
-                  "which is not supported");
+                  "which is not supported", ErrorCode::NotImplemented);
   }
 }
 
@@ -868,7 +886,7 @@ ExprAst JoinSingleRow(PlannerState& st, Relation& outer, const Unnested& sub, Po
   return PhysicalColumn(physical, pos);
 }
 
-Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, std::vector<ExprAst> preds) {
+Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereConjuncts& where) {
   const auto type = join.join_type;
   if (type != JoinType::Inner && type != JoinType::Cross && type != JoinType::Left) {
     Fail(join.pos, "a LATERAL join must be INNER or LEFT");
@@ -882,6 +900,7 @@ Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, std::vector<
   const auto left_names = finder.Scope(join.left.get());
   auto defined = join.right->column_aliases;
   if (defined.empty()) defined = finder.OutputNames(*join.right->subquery);
+  auto preds = where(finder.Scope(&join));
   st.next_col_id = next_col_id;
   std::vector<ExprAst> below, above;
   for (auto& p : preds) {

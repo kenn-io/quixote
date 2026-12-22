@@ -253,7 +253,7 @@ yet. An unsupported form raises `NotImplementedError` or `ValueError`.
 - Subtracting two timestamps (`ts1 - ts2`) is not supported yet because the
   engine has no `INTERVAL` column type; use `date_diff(unit, start, end)`.
 
-Not supported yet: unquoted columns or aliases named `current_date` or
+Not supported yet: unquoted columns named `current_date` or
 `current_timestamp` in ambiguous joins, compound `ORDER BY` expressions, or
 post-aggregation scopes (quote them as `"current_date"` / `"current_timestamp"`
 so they never fall back to the clock); dates outside the microsecond timestamp
@@ -269,8 +269,27 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
   or `ESCAPE`), and `~` searches anywhere in the string. All five require a
   constant pattern and share the [regular expression limits](semantics.md#values-and-reductions).
 
+### Aliases
+
+- A `SELECT` item can use the alias of an earlier one, and `WHERE`, `HAVING`,
+  `QUALIFY` and expressions in `ORDER BY` or `DISTINCT ON` can use any of them:
+  `SELECT price * qty AS total, total * 0.2 AS tax FROM sales WHERE total > 10`.
+- As in DuckDB, an input column wins over an alias of the same name. Two places
+  differ. `ORDER BY name` or `DISTINCT ON (name)` alone means the output column,
+  and `HAVING` reads `name` as an alias unless it is one of the grouped columns.
+- In a subquery, an alias wins over a column of the outer query, except in
+  `QUALIFY`.
+- An alias that two items share is an error in these clauses, where DuckDB takes
+  the last one. `ORDER BY name` or `DISTINCT ON (name)` alone takes the first.
+- An alias stands for its expression, so using it repeats the work.
+
+Not supported yet: an outer query's alias inside a subquery, as in
+`SELECT k AS a, (SELECT max(w) FROM u WHERE u.k = a) FROM t`.
+
 ### Sorting and windows
 
+- `ORDER BY ALL` sorts by every output column from left to right. `DESC` and
+  `NULLS FIRST` after it apply to each.
 - `ORDER BY` puts nulls last for both `ASC` and `DESC` unless you write
   `NULLS FIRST`.
 - `QUALIFY` requires a boolean predicate and rejects ambiguous `SELECT` aliases
@@ -321,10 +340,10 @@ Not supported yet: `first()` (use `any_value()`), `GROUPING(...)` inside `IN (SE
   `(SELECT o.amount FROM orders o WHERE o.cust = c.id ORDER BY o.day DESC LIMIT 1)`.
   Use `LATERAL` for several columns or rows.
 
-Not supported yet: scalar subqueries inside `OR`, `NOT` or `CASE`, and in a
-correlated subquery an aggregate that reads only outer columns, `GROUPING SETS`,
-and an outer column in a common table expression or in the `ON` of a `RIGHT` or
-`FULL JOIN`.
+Not supported yet: scalar subqueries inside `OR`, `NOT` or `CASE`. A correlated
+subquery cannot use `GROUPING SETS` or an aggregate that reads only outer columns,
+and cannot read the outer query from a common table expression, from a `RIGHT` or
+`FULL JOIN`, from a join in parentheses, or from an outer join with `USING`.
 
 ### Joins and common table expressions
 
@@ -334,7 +353,8 @@ and an outer column in a common table expression or in the `ON` of a `RIGHT` or
   accepts such a subquery without the word.
 
 Not supported yet: `WITH RECURSIVE`, `NATURAL JOIN`, `ASOF JOIN`,
-`POSITIONAL JOIN`, and outer joins without an equality condition.
+`POSITIONAL JOIN`, `LATERAL` with `USING`, and outer joins without an equality
+condition.
 
 ## Query optimizer
 

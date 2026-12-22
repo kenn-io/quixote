@@ -124,7 +124,10 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
     reference cycle.
   - Registering a one-shot `BatchSource` query exposes a one-shot relation (first
     execution claims it; subsequent execution fails with `Invalid`). Materialize
-    into a `Table` (as ADBC bulk ingest does) for reusable catalog tables.
+    into a `Table` (as ADBC bulk ingest does), or register
+    `FromSource(schema, open)`, for reusable catalog tables. An execution opens
+    the latter at most once, because rewrites that read a registered query twice
+    expect the same rows.
 - **Versions and snapshots**: each catalog stores immutable versions of its
   entries; a writer publishes a modified copy. Session-local writes hold one
   admission lock, fail after `Close()`, and release replaced versions after
@@ -336,13 +339,19 @@ a top-level conjunct) fail cleanly with `ErrorCode::NotImplemented`.
     outer column. Otherwise:
     - The *domain* is the distinct combinations of the outer columns that the
       subquery reads (`FindOuterReads`). A row number stands in for them when one
-      is a list or struct, which cannot be a key.
+      cannot be a key: a list, a struct, or a nullable type without a value to
+      stand for NULL, such as `BLOB`.
     - The domain joins the subquery's `FROM` as one more table. Its columns keep
       their outer names one level out (`ColumnRef::level`), so an inner column of
-      the same name hides them and a subquery further in still finds them.
-    - `GROUP BY`, `DISTINCT ON`, `PARTITION BY` and both sides of a set operation
-      get the domain's keys. `LIMIT` and `OFFSET` become a filter on `row_number()`
-      for each domain row.
+      the same name hides them and a subquery further in still finds them. A
+      `SELECT` alias also hides them, except in `QUALIFY`, as in DuckDB. A derived
+      table that reads the outer query without `LATERAL` does not see its
+      neighbors. It is planned for the domain alone and joined on the domain's keys.
+    - `PlanSelectQuery` adds the domain's keys (`DomainRows`) to `GROUP BY`,
+      `DISTINCT`, `DISTINCT ON` and `PARTITION BY` after it has resolved the names
+      and positions of the query. Adding them to the SQL text first would change
+      what `GROUP BY ALL`, `ORDER BY 2` or a named window means. `LIMIT` and
+      `OFFSET` become a filter on `row_number()` for each domain row.
     - An aggregate without `GROUP BY` is grouped by the domain, then joined to the
       domain again, so a combination without input still has its row and `COUNT` is
       0 there. `HAVING` and the `SELECT` list come after that join.
@@ -362,6 +371,12 @@ a top-level conjunct) fail cleanly with `ErrorCode::NotImplemented`.
     Every step is an ordinary join, grouping, window or sort, so the memory limit,
     spilling and cancellation of those operators apply. With no equality between
     the domain and the subquery's tables, their join is a nested loop.
+
+    These fail with `NotImplemented`: `GROUPING SETS`; an outer column in a common
+    table expression, in a `RIGHT` or `FULL JOIN`, in a join in parentheses, or
+    under an outer join with `USING`; `LATERAL` with `USING`; a nested subquery that
+    names a `SELECT` alias of the query around it; and an aggregate that reads only
+    outer columns, which SQL evaluates in the outer query.
 
 ### 3.4 TPC-H Q01–Q22 verification contract
 

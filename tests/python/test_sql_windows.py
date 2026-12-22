@@ -115,8 +115,6 @@ def test_window_over_aggregate_matches_duckdb():
              ValueError, "window function is not allowed in this clause"),
             ("SELECT region FROM sales GROUP BY region HAVING rank() OVER (ORDER BY sum(amount)) = 1",
              ValueError, "window function is not allowed in this clause"),
-            ("SELECT id, (SELECT rank() OVER (ORDER BY sum(i.amount * o.amount)) FROM sales i WHERE i.region = o.region) FROM sales o",
-             NotImplementedError, "window function over an ungrouped aggregate"),
         ]
         for bad_sql, exc_type, pattern in error_cases:
             with pytest.raises(exc_type, match=pattern):
@@ -241,7 +239,7 @@ def test_qualify_matches_duckdb():
             ("SELECT id FROM sales QUALIFY id > 3",
              ValueError, "at least one window function"),
             ("SELECT id AS x, amount AS x, row_number() OVER (ORDER BY id) AS rn FROM sales QUALIFY x = 1",
-             ValueError, "ambiguous QUALIFY alias"),
+             ValueError, "ambiguous alias"),
             ("SELECT id, row_number() OVER (ORDER BY id) AS rn FROM sales QUALIFY sum(rn) OVER () > 0",
              ValueError, "window function is not allowed"),
             ("SELECT region, sum(amount) AS s FROM sales GROUP BY region "
@@ -381,15 +379,6 @@ def test_named_window_matches_duckdb():
             ("SELECT o.id FROM sales o WHERE o.id NOT IN ("
              "SELECT i.id FROM sales i WHERE i.id = o.id ORDER BY row_number() OVER nope)",
              ValueError, "does not exist"),
-            ("SELECT o.id FROM sales o WHERE o.id > ALL ("
-             "SELECT 10 FROM sales i WHERE i.id = o.id WINDOW w AS (ORDER BY count(*)) ORDER BY row_number() OVER w)",
-             NotImplementedError, "window function over an ungrouped aggregate"),
-            ("SELECT o.id FROM sales o WHERE (o.id, 1) IN ("
-             "SELECT 1, 1 FROM sales i WHERE i.id = o.id WINDOW w AS (ORDER BY count(*)) ORDER BY row_number() OVER w)",
-             NotImplementedError, "window function over an ungrouped aggregate"),
-            ("SELECT o.id FROM sales o WHERE (o.id, 1) NOT IN ("
-             "SELECT 1, 1 FROM sales i WHERE i.id = o.id WINDOW w AS (ORDER BY count(*)) ORDER BY row_number() OVER w)",
-             NotImplementedError, "window function over an ungrouped aggregate"),
             ("SELECT o.id FROM sales o WHERE o.id > ALL ("
              "SELECT i.id FROM sales i WHERE i.id = o.id ORDER BY row_number() OVER nope)",
              ValueError, "does not exist"),

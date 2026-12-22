@@ -176,6 +176,16 @@ def compare(session, db, sql):
     "SELECT id, (SELECT sum(t.w) FROM u t WHERE t.k < 3) AS a FROM t",
     "SELECT id, (SELECT count(*) FROM t b WHERE b.v < t.v) AS a FROM t",
     "SELECT id, (SELECT count(*) FROM t b WHERE b.k = t.k AND b.id < t.id) AS a FROM t",
+    # So does an alias of the SELECT list, except in QUALIFY.
+    "SELECT id, (SELECT count(*) FROM (SELECT w AS v FROM u WHERE v > 20) q) AS a FROM t",
+    "SELECT id, (SELECT count(*) FROM (SELECT w AS v FROM u WHERE v + 0 > 20 AND u.k <= t.k) q) AS a FROM t",
+    "SELECT id, (SELECT sum(w) AS v FROM u WHERE u.k <= t.k HAVING v > 20) AS a FROM t",
+    "SELECT id, (SELECT w AS v FROM u WHERE u.k <= t.k ORDER BY -v LIMIT 1) AS a FROM t",
+    "SELECT id, (SELECT sum(b) FROM (SELECT w AS v, v + t.k AS b FROM u) q) AS a FROM t",
+    "SELECT id, (SELECT count(*) FROM (SELECT k AS v, row_number() OVER (ORDER BY w) AS r FROM u QUALIFY v = 10 AND r > 0) q) "
+    "AS a FROM t",
+    "SELECT id, (SELECT w FROM u WHERE u.k <= t.k ORDER BY ALL LIMIT 1) AS a FROM t",
+    "SELECT id, (SELECT w FROM u WHERE u.k <= t.k UNION ALL SELECT t.v ORDER BY ALL DESC LIMIT 1) AS a FROM t",
     # EXISTS, IN and ANY.
     "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k > t.k AND u.w > 300)",
     "SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.w > t.v * 10)",
@@ -221,6 +231,7 @@ def test_correlated_subquery_matches_duckdb(session, db, sql):
     "SELECT id, (SELECT max(l.z) FROM x, LATERAL (SELECT x.m + t.v AS z WHERE x.k = t.k) l) AS a FROM t",
     "SELECT id, l.w FROM t0, LATERAL (SELECT w FROM u WHERE u.k = t0.k) l",
     "SELECT t.id, l.a, l.c FROM t, LATERAL (SELECT 1 AS a, count(*) AS c FROM u WHERE u.k < t.k GROUP BY ALL) l",
+    "SELECT t.id, l.w + t.v AS sum FROM t, LATERAL (SELECT w FROM u WHERE u.k = t.k) l WHERE sum > 60",
     # A name that the LATERAL table defines, that a table to its right defines, or that it reads.
     "SELECT t.id, (SELECT count(*) FROM x, LATERAL (SELECT u.w AS v FROM u WHERE u.k = x.k AND u.w < t.v + 100) l "
     "WHERE v > 12 AND x.k = t.k) AS c FROM t",
@@ -287,8 +298,6 @@ def test_second_row_of_a_correlated_subquery_is_an_error(session):
 @pytest.mark.parametrize("sql, message", [
     # w is not grouped. It must not turn into an outer column of the same name.
     ("SELECT id, (SELECT v + sum(w) FROM (SELECT k, w, w AS v FROM u) q WHERE q.k < t.k) FROM t", "GROUP BY"),
-    # An aggregate of outer columns alone belongs to the outer query.
-    ("SELECT id, (SELECT sum(t.v) FROM u WHERE u.k = t.k) FROM t", "outer query"),
     ("SELECT id, (SELECT u.w, u.n FROM u WHERE u.k < t.k LIMIT 1) FROM t", "1 column"),
     ("SELECT id, l.w FROM t RIGHT JOIN LATERAL (SELECT w FROM u WHERE u.k = t.k) l ON true", "INNER or LEFT"),
     ("SELECT id, l.w FROM LATERAL (SELECT w FROM u WHERE u.k = t.k) l, t", "t.k"),
@@ -301,8 +310,6 @@ def test_second_row_of_a_correlated_subquery_is_an_error(session):
     ("SELECT id, (SELECT count(*) FROM u WHERE u.k < t.k ORDER BY u.w) FROM t", "u.w"),
     ("SELECT id, (SELECT count(*) FROM u WHERE u.k < t.k ORDER BY 99) FROM t", "out of range"),
     ("SELECT id, (SELECT (SELECT k) + count(*) FROM u WHERE u.k < t.k) FROM t", "GROUP BY"),
-    ("SELECT id, (SELECT count(*) FILTER (WHERE t.v > 10) FROM u WHERE u.k < t.k) FROM t", "outer query"),
-    ("SELECT id, (SELECT sum(t.v) FROM u WHERE u.k = t.k GROUP BY u.n LIMIT 1) FROM t", "outer query"),
 ])
 def test_invalid_correlated_query(session, db, sql, message):
     import duckdb
@@ -311,6 +318,26 @@ def test_invalid_correlated_query(session, db, sql, message):
         db.sql(sql).fetchall()
     with pytest.raises(ValueError, match=message):
         session.sql(sql).collect()
+
+
+@pytest.mark.parametrize("sql, message", [
+    ("SELECT id, (SELECT count(*) FROM u WHERE u.k < t.k GROUP BY ROLLUP (u.n) LIMIT 1) FROM t", "GROUPING SETS"),
+    ("SELECT id, (WITH c AS (SELECT * FROM u WHERE u.k = t.k) SELECT count(*) FROM c) FROM t", "common table expression"),
+    ("SELECT id, (SELECT count(*) FROM u RIGHT JOIN x ON u.k = x.k AND x.m > t.v) FROM t", "RIGHT or FULL JOIN"),
+    ("SELECT id, (SELECT count(*) FROM u JOIN (x JOIN x y ON x.k = y.k AND y.m > t.v) ON u.k = x.k) FROM t", "parentheses"),
+    ("SELECT id, (SELECT count(*) FROM u LEFT JOIN (SELECT * FROM x WHERE x.m > t.v) y USING (k)) FROM t", "USING"),
+    ("SELECT id, l.n FROM t JOIN LATERAL (SELECT k, w AS n FROM u WHERE u.w > t.v) l USING (k)", "USING"),
+    # An aggregate of outer columns alone belongs to the outer query.
+    ("SELECT (SELECT sum(t.v) FROM u WHERE u.w = 15) FROM t", "outer query"),
+    ("SELECT id, (SELECT count(*) FILTER (WHERE t.v > 10) FROM u WHERE u.k < t.k) FROM t", "outer query"),
+    ("SELECT id, (SELECT sum(t.v) FROM u WHERE u.k = t.k GROUP BY u.n LIMIT 1) FROM t", "outer query"),
+    # v is the alias here and not t.v, which would give another answer.
+    ("SELECT id, (SELECT count(*) FROM (SELECT w AS v FROM u WHERE EXISTS (SELECT 1 FROM x WHERE x.m > v)) q) FROM t",
+     "alias 'v'"),
+])
+def test_form_that_cannot_read_the_outer_query(session, sql, message):
+    with pytest.raises(NotImplementedError, match=message):
+        session.sql(sql)
 
 
 @pytest.mark.parametrize("column", [

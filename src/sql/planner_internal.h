@@ -251,7 +251,7 @@ NamedColumn FindColumn(const std::vector<ColumnRef>& cols, const ExprAst& ast);
 bool ScopeHas(const std::vector<ColumnRef>& cols, const ExprAst& ast);
 
 // AST structural inspection helpers:
-bool IsAggregateCall(const ExprAst& ast);  // not one with OVER
+bool IsAggregateCall(const ExprAst& ast);  // the call itself, not its arguments, and not one with OVER
 bool ContainsAggregate(const ExprAst& ast);
 bool ContainsWindow(const ExprAst& ast);
 bool ContainsSubquery(const ExprAst& ast);
@@ -272,6 +272,23 @@ Relation ExecuteInnerJoinPair(PlannerState& st, Relation left, Relation right,
 bool IsSubqueryCorrelated(PlannerState& st, const QueryAst& sub, const std::vector<ColumnRef>& outer_cols);
 bool TryApplyUncorrelatedPositiveIn(PlannerState& st, Relation& rel, const ExprAst& probe_ast,
                                     Relation& inner, Position pos);
+
+// Names that only the SELECT list defines (implemented in select_names.cc). `input` is what
+// FROM provides. An input column wins over an alias of the same name; HAVING takes a group
+// key first, then an alias. An alias wins over a column of an outer query, except in QUALIFY.
+// Aliases inside nested subqueries are not resolved.
+void ResolveItemAliases(std::vector<SelectItemAst>& items, const std::vector<ColumnRef>& input);
+void ResolveAliases(ExprAst& expr, const std::vector<SelectItemAst>& items, const std::vector<ColumnRef>& input);
+void ResolveQualifyAliases(ExprAst& qualify, const std::vector<SelectItemAst>& items,
+                           const std::vector<ColumnRef>& input);
+void ResolveHavingAliases(ExprAst& having, const std::vector<SelectItemAst>& items,
+                          const std::vector<ColumnRef>& input, const std::vector<ExprAst>& group_keys);
+ExprAst ResolveWhereAliases(const SelectAst& sel, const std::vector<ColumnRef>& input);
+// All of them but QUALIFY at once for a correlated subquery, whose names must be settled before
+// the remaining ones are looked up in the outer query.
+SelectAst ResolveSubqueryAliases(const SelectAst& sel, const std::vector<ColumnRef>& input);
+// ORDER BY ALL as one ordinal for each output column.
+std::vector<OrderAst> ExpandOrderByAll(const std::vector<OrderAst>& order_by, size_t outputs);
 
 // Decorrelator & Expression Binder (implemented in decorrelate.cc):
 BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
@@ -381,8 +398,10 @@ void KeepOuterRows(Relation& rel);
 Unnested UnnestSubquery(PlannerState& st, Relation& outer, const QueryAst& sub, const OuterReads& reads);
 // Joins the value of a subquery with at most one row to each outer row.
 ExprAst JoinSingleRow(PlannerState& st, Relation& outer, const Unnested& sub, Position pos);
-// Plans `left JOIN LATERAL (subquery)`, applying `preds` below the join where they only read `left`.
-Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, std::vector<ExprAst> preds);
+// The conjuncts of WHERE, given the columns that FROM provides.
+using WhereConjuncts = std::function<std::vector<ExprAst>(const std::vector<ColumnRef>&)>;
+// Plans `left JOIN LATERAL (subquery)`, applying `where` below the join where it only reads `left`.
+Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereConjuncts& where);
 
 // Helper to coerce BoundVal to target type (handling untyped NULL and string/date literals).
 BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast = false);
