@@ -934,6 +934,21 @@ void ColumnPruningTests() {
       CHECK(Values(cnt, 0) == (std::vector<Cell>{expected}));
     }
 
+    // The same without keys. Of eight pairs, the three with a < 350 and b = 5 match.
+    for (auto type : {JoinType::Inner, JoinType::Left, JoinType::Right, JoinType::Full,
+                      JoinType::LeftSemi, JoinType::LeftAnti, JoinType::RightSemi, JoinType::RightAnti}) {
+      auto cnt = qa.Join(qb, {}, {}, type, Col("a").Less(Lit(int64_t{350})).And(Col("b").Equal(Lit(int64_t{5}))))
+                   .Select({CountRows().Alias("n")})
+                   .Collect();
+      const int64_t expected = type == JoinType::Inner ? 3
+                             : type == JoinType::Left ? 4
+                             : type == JoinType::Right ? 4
+                             : type == JoinType::Full ? 5
+                             : type == JoinType::LeftSemi ? 3
+                             : 1;
+      CHECK(Values(cnt, 0) == (std::vector<Cell>{expected}));
+    }
+
     // UnionAll with asymmetric throwing column in one branch must keep alignment and still throw.
     auto u_bad = qa.Select({Col("k1"), Col("a").Modulo(Lit(int64_t{0})).Alias("m")});
     auto u_ok = qb.Select({Col("k1"), Col("b").Alias("m")});
