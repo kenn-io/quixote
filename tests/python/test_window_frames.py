@@ -280,6 +280,25 @@ def test_invalid_window_modifiers_are_rejected(session):
             session.sql(f"SELECT {call} FROM t")
 
 
+def test_bound_parameters_as_frame_offsets():
+    adbc_dbapi = pytest.importorskip("adbc_driver_manager.dbapi")
+    import quixote.adbc as qadbc
+
+    with adbc_dbapi.connect(driver=str(qadbc.driver_path()), entrypoint="AdbcDriverInit") as conn, conn.cursor() as cur:
+        cur.adbc_ingest("t", pa.table({"id": [1, 2, 3, 9], "x": [0.5, 1.0, 1.5, 4.0]}))
+        rows = "SELECT sum(id) OVER (ORDER BY id ROWS BETWEEN ? PRECEDING AND ? FOLLOWING) FROM t ORDER BY id"
+        assert [field.type for field in cur.adbc_prepare(rows)] == [pa.int64(), pa.int64()]
+        cur.execute(rows, parameters=(1, 1))
+        assert [row[0] for row in cur.fetchall()] == [3, 6, 14, 12]
+        distance = "SELECT count(*) OVER (ORDER BY x RANGE ? PRECEDING) FROM t ORDER BY id"
+        assert [field.type for field in cur.adbc_prepare(distance)] == [pa.float64()]
+        cur.execute(distance, parameters=(0.5,))
+        assert cur.fetchall() == [(1,), (2,), (2,), (1,)]
+        for offset in (None, -1):
+            with pytest.raises(adbc_dbapi.Error, match="window frame offset must not be"):
+                cur.execute(rows, parameters=(offset, 1))
+
+
 def test_python_frames():
     t = pa.table({"id": [1, 2, 3, 4, 5], "k": [1, 1, 2, 4, 7], "v": [10, None, 30, 40, 50],
                   "d": [date(2024, 1, 31), date(2024, 2, 29), date(2024, 3, 1), date(2024, 3, 7), date(2024, 5, 1)],
