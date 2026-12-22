@@ -9,6 +9,7 @@
 #include <latch>
 #include <limits>
 #include <locale>
+#include <numbers>
 #include <future>
 #include <thread>
 #include <unordered_set>
@@ -305,6 +306,57 @@ void MathKernelTests() {
   threw = false;
   try { (void)ovf.Select({Col("a").IntDivide(Col("b"))}).Collect(); } catch (const EngineError&) { threw = true; }
   CHECK(threw);
+}
+
+void MathFunctionAndBitTests() {
+  auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
+  Session session(runtime, 16ULL << 20);
+  Schema schema{{{"i", Type::Int64, true}, {"j", Type::Int64, true}}};
+  auto q = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{12, -12, 0, {}}, {10, 3, 5, 1}})}));
+  auto bits = q.Select({
+      Col("i").BitwiseAnd(Col("j")).Alias("and"),
+      Col("i").BitwiseOr(Col("j")).Alias("or"),
+      Col("i").BitwiseXor(Col("j")).Alias("xor"),
+      Col("i").BitwiseNot().Alias("not"),
+      Col("i").ShiftRight(Col("j")).Alias("right"),
+      Col("j").ShiftLeft(Lit(int64_t{4})).Alias("left"),
+      Col("i").Gcd(Col("j")).Alias("gcd"),
+      Col("i").Lcm(Col("j")).Alias("lcm"),
+  }).Collect();
+  CHECK(Values(bits, 0) == (std::vector<Cell>{8, 0, 0, {}}));
+  CHECK(Values(bits, 1) == (std::vector<Cell>{14, -9, 5, {}}));
+  CHECK(Values(bits, 2) == (std::vector<Cell>{6, -9, 5, {}}));
+  CHECK(Values(bits, 3) == (std::vector<Cell>{-13, 11, -1, {}}));
+  CHECK(Values(bits, 4) == (std::vector<Cell>{0, -2, 0, {}}));
+  CHECK(Values(bits, 5) == (std::vector<Cell>{160, 48, 80, 16}));
+  CHECK(Values(bits, 6) == (std::vector<Cell>{2, 3, 5, {}}));
+  CHECK(Values(bits, 7) == (std::vector<Cell>{60, 12, 0, {}}));
+
+  // Each function at a point where its value is known.
+  const double half_pi = std::numbers::pi / 2;
+  const std::vector<std::pair<Expr, double>> functions = {
+      {Lit(half_pi).Sin(), 1}, {Lit(0.0).Cos(), 1}, {Lit(half_pi / 2).Tan(), 1}, {Lit(half_pi / 2).Cot(), 1},
+      {Lit(1.0).Asin(), half_pi}, {Lit(0.0).Acos(), half_pi}, {Lit(1.0).Atan(), half_pi / 2},
+      {Lit(1.0).Atan2(Lit(-1.0)), 3 * half_pi / 2}, {Lit(1.0).Sinh(), 1.1752011936438014},
+      {Lit(1.0).Cosh(), 1.5430806348152437}, {Lit(1.0).Tanh(), 0.7615941559557649},
+      {Lit(1.1752011936438014).Asinh(), 1}, {Lit(1.5430806348152437).Acosh(), 1}, {Lit(0.7615941559557649).Atanh(), 1},
+      {Lit(-27.0).Cbrt(), -3}, {Lit(half_pi).Degrees(), 90}, {Lit(180.0).Radians(), 2 * half_pi}};
+  for (const auto& [function, expected] : functions) {
+    const auto result = q.Select({function.Alias("x")}).Collect();
+    CHECK(result.schema().fields[0].type == Type::Float64);
+    CHECK(std::abs(std::bit_cast<double>(*Values(result, 0)[0]) - expected) < 1e-12);
+  }
+  const auto infinity = Lit(std::numeric_limits<double>::infinity());
+  const auto tests = q.Select({infinity.IsInfinite().Alias("a"), infinity.IsFinite().Alias("b"),
+                               infinity.Subtract(infinity).IsNan().Alias("c")}).Collect();
+  CHECK(Values(tests, 0)[0] == 1 && Values(tests, 1)[0] == 0 && Values(tests, 2)[0] == 1);
+
+  // Bits that would be lost, and a result that is too large, are errors.
+  for (const auto& bad : {Col("i").ShiftLeft(Lit(int64_t{1})), Lit(int64_t{1} << 62).ShiftLeft(Col("j")), Lit(int64_t{INT64_MAX}).Lcm(Col("j"))}) {
+    bool threw = false;
+    try { (void)q.Select({bad.Alias("x")}).Collect(); } catch (const EngineError&) { threw = true; }
+    CHECK(threw);
+  }
 }
 
 void GreatestLeastTests() {
@@ -2810,6 +2862,7 @@ int main() {
     DecimalFloat32Limits();
     DecimalQueries();
     MathKernelTests();
+    MathFunctionAndBitTests();
     GreatestLeastTests();
     TryCastTests();
     SubtractionAndInequality();

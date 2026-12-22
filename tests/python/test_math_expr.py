@@ -67,6 +67,20 @@ def test_shift_left_only_fails_on_rows_that_are_read(session):
             table.filter(qe.col("a") == value).select(shifted).collect()
 
 
+@pytest.mark.parametrize("a, b, gcd, lcm", [
+    (2**64 - 1, 2**64 - 2, 1, None), (2**64 - 1, 2**64 - 1, None, None), (2**64 - 2, 0, None, 0), (2**63 - 1, 1, 1, 2**63 - 1),
+    (2**32, 2**31, 2**31, 2**32), (2**32 + 1, 2**32, 1, None), (0, 0, 0, 0)])
+def test_gcd_and_lcm_of_large_values(session, a, b, gcd, lcm):
+    table = pa.table({"a": pa.array([a], pa.uint64()), "b": pa.array([b], pa.uint64())})
+    for name, want in (("gcd", gcd), ("lcm", lcm)):
+        result = session.from_arrow(table).select(getattr(qe.col("a"), name)(qe.col("b")).alias("r"))
+        if want is not None:
+            assert pa.table(result.collect())["r"].to_pylist() == [want], name
+        else:
+            with pytest.raises(ValueError, match="out of the range"):
+                result.collect()
+
+
 def test_types_are_checked(session):
     query = session.from_arrow(pa.table({"x": [1.5], "s": ["a"], "i": [1], "u": pa.array([1], pa.uint64())}))
     for bad in (qe.col("s").sin(), qe.col("x").bitwise_and(1), qe.col("i").shift_left(1.5), qe.col("x").gcd(2),

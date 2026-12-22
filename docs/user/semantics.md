@@ -128,6 +128,18 @@ division by `-1`; for floating-point and decimal inputs it performs floating-poi
 division and raises on zero divisors. `modulo` also supports Decimal128.
 These operations preserve nulls.
 
+`sin()`, `cos()`, `tan()`, `cot()`, `asin()`, `acos()`, `atan()`, `atan2(x)`,
+their hyperbolic forms, `cbrt()`, `degrees()` and `radians()` accept any number
+and return Float64, with `NaN` outside the domain. `is_nan()`, `is_infinite()` and
+`is_finite()` accept any number and return Boolean. `gcd()` and `lcm()` accept
+integers and return Int64; a larger result raises an overflow error.
+
+`bitwise_and()`, `bitwise_or()`, `bitwise_xor()`, `bitwise_not()`, `shift_left()`
+and `shift_right()` accept integers and return their common type. `shift_left()`
+raises an error for a negative value or count, and when a set bit would leave the
+type. `shift_right()` keeps the sign, and a count that is negative or not smaller
+than the width of the type gives zero. All of these preserve nulls.
+
 Casting a timestamp to Int64 gives its signed microsecond count. Casting that
 count to a naive or UTC timestamp preserves the value.
 

@@ -1030,9 +1030,11 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           if (b < 0) b = -b;
           Int128 divisor = a, rest = b;
           while (rest) divisor = std::exchange(rest, divisor % rest);
-          const Int128 value = expr.op == Op::Gcd ? divisor : divisor ? a / divisor * b : 0;
-          failed = value > INT64_MAX;
-          if (!failed) out.values[row] = static_cast<int64_t>(value);
+          // The multiple of two UInt64 values may not fit even here.
+          const Int128 factor = expr.op == Op::Gcd ? 1 : divisor ? a / divisor : 0;
+          const Int128 value = expr.op == Op::Gcd ? divisor : b;
+          failed = factor && value > INT64_MAX / factor;
+          if (!failed) out.values[row] = static_cast<int64_t>(factor * value);
           break;
         }
         case Op::BitwiseAnd: out.values[row] = static_cast<int64_t>(ReadLane(left, row) & ReadLane(right, row)); break;
