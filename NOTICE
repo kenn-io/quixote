@@ -22,7 +22,9 @@ The Parquet component includes Apache Thrift's compact protocol and memory
 transport and generated Apache Parquet format types. The Thrift license and
 notice are in third_party/licenses/thrift-{LICENSE,NOTICE}.txt.
 The component includes Zstandard, copyright Meta Platforms, Inc. and affiliates,
-under the BSD license in third_party/licenses/zstd-LICENSE.txt.
+under the BSD license in third_party/licenses/zstd-LICENSE.txt, and the Brotli
+decoder, copyright the Brotli Authors, under the MIT license in
+third_party/licenses/brotli-LICENSE.txt.
 The ADBC driver is built against the Apache Arrow ADBC C API header in
 third_party/adbc, under the Apache License, Version 2.0. Its license and notice
 are installed as licenses/adbc-LICENSE.txt and licenses/adbc-NOTICE.txt.

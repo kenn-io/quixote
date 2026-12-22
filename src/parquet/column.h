@@ -7,6 +7,7 @@
 #include "batch.h"
 #include "page.h"
 #include "block_codec.h"
+#include "brotli_codec.h"
 #include "gzip_codec.h"
 #include <unordered_map>
 
@@ -80,7 +81,8 @@ class ColumnReader {
   }
   void SetPageLevels(PageLevels& levels) { page_levels_ = &levels; }
   bool decoding() const;
-  bool owns_zstd_decoder() const;
+  // A suspended page that uses the context's Zstd state or holds a Brotli window.
+  bool owns_decoder() const;
   void SetNestedReader(std::shared_ptr<NestedReader> reader) { assembled_ = std::move(reader); }
   // Reserve decoded payloads without advancing the page. A validity buffer
   // means Read may also need count entries of shared definition-level scratch.
@@ -151,6 +153,7 @@ class ColumnReader {
   ZstdDecoder& decoder_;
   parquet_block::Decoder block_decoder_;
   std::shared_ptr<parquet_gzip::Decoder> gzip_;
+  std::shared_ptr<parquet_brotli::Decoder> brotli_;
   DecodedPages* pages_;
   bool save_pages_;
   int64_t page_offset_ = 0;

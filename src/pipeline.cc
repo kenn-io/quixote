@@ -1596,7 +1596,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 
   template<bool spillable>
   std::optional<Work> Acquire(QueryState& query, std::size_t context, size_t remaining, bool& wake_producer) {
-    if (eof_) return {};
+    if (eof_ || import_failed_) return {};
     if (!current_ || position_ == current_->num_rows()) {
       current_.reset();
       position_ = 0;
@@ -1654,7 +1654,15 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       // A private channel already owns sealed storage on this query's budget;
       // importing it would reject narrow decimals and duplicate descriptors.
-      if (current_ && !input_->channel && !input_->source_replay && (!spillable || !replay_)) current_ = ImportBatch(budget_, resource_.get(), *current_);
+      if (current_ && !input_->channel && !input_->source_replay && (!spillable || !replay_)) {
+        // The import checks the batch. If it throws, other contexts can get here
+        // before the query stops. They must not read the rejected batch, read on
+        // or publish a result without it.
+        const auto received = std::exchange(current_, std::nullopt);
+        import_failed_ = true;
+        current_ = ImportBatch(budget_, resource_.get(), *received);
+        import_failed_ = false;
+      }
     }
     if (eof_) return {};
     auto count = std::min<uint64_t>(spillable ? remaining : 32768, current_->num_rows() - position_);
@@ -3389,6 +3397,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   uint64_t position_ = 0;
   uint64_t emitted_rows_ = 0, skipped_rows_ = 0;
   bool eof_ = false, reading_ = false, received_ready_ = false, finished_ = false, ordered_waiting_ = false;
+  bool import_failed_ = false;
 };
 struct LazyPipeline {
   std::mutex mutex;

@@ -34,7 +34,8 @@ planning. Referenced columns must be included in the scan's column list.
 
 Supported selected types: flat required/optional signed int32/int64, float64, UTF-8, Date32 and decimal128, PLAIN/dictionary encoding
 including transitions, integer DELTA_BINARY_PACKED, data pages V1/V2,
-uncompressed and ZSTD pages. Delta encoding is supported for INT32/INT64 storage,
+uncompressed and compressed pages (Zstd, Snappy, LZ4_RAW, Gzip and Brotli; the
+writer offers all but Brotli). Delta encoding is supported for INT32/INT64 storage,
 including Date32 and integer-backed decimals. It uses bounded page views and can
 skip unselected values without materializing a decoded page. Block geometry,
 used widths, varints, padded body lengths and value/null counts are validated.
@@ -154,8 +155,15 @@ once per batch. The unpacker uses fixed-width word blocks and, on x86-64, SSE2
 widening for byte-aligned indices. Apple qualification remains separate.
 
 Zstandard 1.5.7 is linked statically. The reader's temporary codec
-workspace remains outside the budget ledger; page outputs stay budgeted. The
-minimal Thrift compact-protocol and memory-transport sources are compiled into
+workspace remains outside the budget ledger; page outputs stay budgeted.
+
+Brotli 1.2.1 is linked statically for reading. Its window, prefix-code tables
+and decoder state all come from the query's budget and are freed at the end of
+each page. A page must decode to exactly the size in its header and use all of its
+compressed bytes. The scan checks for cancellation about every 128 KiB of input or
+output, although the decoder can first fill a window of up to 16 MiB.
+
+The minimal Thrift compact-protocol and memory-transport sources are compiled into
 Quixote's Parquet archive, with private namespaces and no external Thrift or
 Boost dependency. Tests and reference benchmarks still use the official SDK.
 See [build instructions](development.md) for the static codec package and

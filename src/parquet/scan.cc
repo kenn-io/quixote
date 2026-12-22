@@ -467,7 +467,7 @@ class Plan final : public ScanPlan {
                                             uint64_t retained_rows, uint64_t cap) const override {
     if (positions || projection.filtering || !projection.byte_lengths.empty() || coverage || reuse || std::ranges::any_of(projection.outputs,
         [&](auto c) { return schema().fields[c].type.is_nested(); })) return {};
-    uint64_t largest = 0, rows = 0, largest_pages = 0, smallest_group = UINT64_MAX;
+    uint64_t largest = 0, rows = 0, largest_pages = 0, smallest_group = UINT64_MAX, brotli = 0;
     const bool may_split = metadata.groups.size() <= contexts / 2 &&
         std::ranges::any_of(metadata.groups, [&](const auto& g) { return g.rows > range_rows; });
     WorkingBound variable(cap);
@@ -501,6 +501,10 @@ class Plan final : public ScanPlan {
           bytes.Add(std::min<int64_t>(32768, group.rows), 3 * (sizeof(Int128) + 1));
         }
         if (column.codec == Codec::Gzip) bytes.Add(2, sizeof(parquet_gzip::Decoder));
+        if (column.codec == Codec::Brotli) {
+          bytes.Add(2, sizeof(parquet_brotli::Decoder));
+          brotli = std::max(brotli, parquet_brotli::WorkspaceBound(column.uncompressed_bytes));
+        }
         bytes.Add(3, sizeof(ColumnCursor) + 2 * sizeof(Column));
       }
       bytes.Add(pages.bytes());
@@ -511,6 +515,8 @@ class Plan final : public ScanPlan {
     WorkingBound total(cap);
     // One decoder per context. Its scratch and level buffers survive group changes.
     total.Add(contexts, ZSTD_estimateDCtxSize() + 32768 * (sizeof(int16_t) + 3 * sizeof(uint32_t)));
+    // A context holds one Brotli window at a time and frees it with the page.
+    total.Add(contexts, brotli);
     // A worker may have published an older group before opening its next one.
     total.Add(contexts, largest);
     total.Add(contexts + 1, largest);
@@ -1807,10 +1813,11 @@ ScanStatus State::Prepare(QueryState& query, Context& context, std::size_t index
     if (!context.initial_prepare) context.group_bytes = 0;
     context.initial_prepare = false;
 #endif
-    // Finish a suspended owner before another column can replace its decoder state.
-    const bool resumed = context.decoder.pending();
+    // Finish a suspended owner before another column can replace its decoder
+    // state or open a second window.
+    const bool resumed = std::ranges::any_of(cursors, [](const auto& c) { return c.reader.owns_decoder(); });
     if (resumed) for (auto& column : cursors) {
-      if (!column.reader.owns_zstd_decoder()) continue;
+      if (!column.reader.owns_decoder()) continue;
       while (!column.reader.Prepare(column.input, work.decode_bytes, skip_rows)) {
         if (!column.reader.decoding()) break;
         if (query.IsTerminal()) return ScanStatus::Waiting;

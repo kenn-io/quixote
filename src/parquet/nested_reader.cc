@@ -186,8 +186,8 @@ NestedReader::NestedReader(std::shared_ptr<QueryBudget> budget, ZstdDecoder& dec
       assembly_(std::allocate_shared<Assembly>(std::pmr::polymorphic_allocator<Assembly>(&resource_),
           resource_, std::move(budget), decoder, field, rows, leaves, ranges, footer)) {}
 NestedReader::~NestedReader() = default;
-bool NestedReader::owns_zstd_decoder() const {
-  return assembly_ && assembly_->reader && assembly_->reader->owns_zstd_decoder();
+bool NestedReader::owns_decoder() const {
+  return assembly_ && assembly_->reader && assembly_->reader->owns_decoder();
 }
 
 bool NestedReader::computing() const { return assembly_ && assembly_->computing; }
