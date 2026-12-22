@@ -73,6 +73,9 @@ struct ExprAst {
   bool flag2 = false;         // symmetric (Between), ilike (Like), expected_bool (IsBool), fixed-point decimal (Number), IGNORE NULLS (Call)
   int64_t param_index = 0;    // 1-based parameter index for Param
   std::vector<ExprAst> args;
+  // For an aggregate with an ORDER BY of its own, one digit for each ordering expression at
+  // the end of args: 1 for DESC plus 2 for NULLS FIRST.
+  std::string order_flags;
   // struct_pack(name := value, ...): one entry for each of args, empty for an unnamed one.
   // Kept here because a planner step may replace any argument with another expression.
   std::vector<std::string> arg_names;
@@ -152,6 +155,7 @@ struct TableRefAst {
   bool comma_join = false;
   std::optional<ExprAst> on;
   std::vector<std::string> using_cols;
+  bool natural = false;  // USING every column name both inputs have, known once they are planned
   uint32_t ast_depth = 1;
   // Set only by the planner: reads PlannerState::rewrite_source, never a catalog name.
   bool rewrite_source = false;

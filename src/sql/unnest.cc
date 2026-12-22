@@ -537,7 +537,9 @@ Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereC
   if (type != JoinType::Inner && type != JoinType::Cross && type != JoinType::Left) {
     Fail(join.pos, "a LATERAL join must be INNER or LEFT");
   }
-  if (!join.using_cols.empty()) Fail(join.pos, "a LATERAL join with USING is not supported", ErrorCode::NotImplemented);
+  if (!join.using_cols.empty() || join.natural) {
+    Fail(join.pos, "a LATERAL join with USING or NATURAL is not supported", ErrorCode::NotImplemented);
+  }
   // The joins behind the subquery see its rows for one row of `left` at a time. One that keeps the
   // rows of its other side would keep them once for each row of `left`.
   for (const auto* ref = join.right.get(); ref->kind == TableRefKind::Join; ref = ref->left.get()) {
