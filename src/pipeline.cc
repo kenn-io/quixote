@@ -2434,7 +2434,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     const auto growth = groups_[0].state->GrowthBytes(spill_->input_rows);
     if (!growth) return true;
     const auto& state = *budget_->state();
-    const auto used = state.used.load(std::memory_order_relaxed), table = spill_->memory.size();
+    const uint64_t used = state.used.load(std::memory_order_relaxed), table = spill_->memory.size();
     const auto reserve = std::max<uint64_t>({state.limit / 4, 16 << 20, used > table ? used - table : 0});
     return GroupHeadroom() < *growth + reserve;
 #else
