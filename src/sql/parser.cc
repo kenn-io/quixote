@@ -294,6 +294,10 @@ class Parser {
     if (e.window) {
       for (const auto& p : e.window->partition_by) child = std::max(child, p.ast_depth);
       for (const auto& o : e.window->order_by) child = std::max(child, o.expr.ast_depth);
+      if (const auto& frame = e.window->frame) {
+        for (const auto* bound : {&frame->start, &frame->end})
+          if (bound->offset) child = std::max(child, bound->offset->ast_depth);
+      }
     }
     const uint64_t next = static_cast<uint64_t>(child) + 1 + extra;
     if (next > kMaxAstDepth) Fail(e.pos, "SQL expression exceeds the depth limit");
@@ -360,7 +364,7 @@ class Parser {
 
   static bool IsAliasStopKeyword(std::string_view kw) {
     static const std::unordered_set<std::string_view> stops = {
-        "from", "where", "group", "having", "order", "limit", "offset", "fetch",
+        "select", "from", "where", "group", "having", "order", "limit", "offset", "fetch",
         "union", "intersect", "except", "join", "inner", "left", "right", "full",
         "cross", "semi", "anti", "natural", "on", "using", "into", "values", "set",
         "when", "then", "else", "end", "and", "or", "window", "qualify", "as",
@@ -642,7 +646,7 @@ class Parser {
     DescribeAst d;
     d.pos = Peek().pos;
     Advance();  // DESCRIBE or DESC
-    if (AtKw("select") || AtKw("with") || AtKw("values") || AtSym("(")) {
+    if (AtQueryStart() || AtSym("(")) {
       d.query = std::make_shared<QueryAst>(ParseQuery());
     } else if (Peek().kind == TokKind::String) {
       const Position p = Peek().pos;
@@ -706,6 +710,7 @@ class Parser {
       if (!is_union) ExpectKw("except");
       bool all = MatchKw("all");
       if (!all) MatchKw("distinct");
+      const bool by_name = is_union && MatchByName();
       QueryAst right = ParseSetIntersect();
       const uint32_t ld = left.ast_depth;
       const uint32_t rd = right.ast_depth;
@@ -717,11 +722,19 @@ class Parser {
           std::make_shared<QueryAst>(std::move(left)),
           std::make_shared<QueryAst>(std::move(right)),
           p,
+          by_name,
       };
       FinalizeQuery(combined, ld, rd);
       left = std::move(combined);
     }
     return left;
+  }
+
+  bool MatchByName() {
+    if (!AtKw("by") || !AtKw("name", 1)) return false;
+    Advance();
+    Advance();
+    return true;
   }
 
   QueryAst ParseSetIntersect() {
@@ -777,7 +790,69 @@ class Parser {
       return wrapped;
     }
     if (AtKw("values")) return ParseValues();
+    if (AtKw("table")) return ParseTableStatement();
+    if (AtKw("by") && AtKw("name", 1)) Fail(Peek().pos, "BY NAME is only supported after UNION [ALL]");
     return ParseSelect();
+  }
+
+  static SelectItemAst StarItem(Position pos) {
+    SelectItemAst star;
+    star.expr.kind = ExprKind::Star;
+    star.expr.pos = pos;
+    return star;
+  }
+
+  // TABLE name is SELECT * FROM name.
+  QueryAst ParseTableStatement() {
+    SelectAst sel;
+    sel.pos = Advance().pos;
+    auto ref = std::make_shared<TableRefAst>();
+    ref->pos = Peek().pos;
+    ParseQualifiedName(ref->catalog, ref->schema, ref->name);
+    sel.items.push_back(StarItem(sel.pos));
+    sel.from = std::move(ref);
+    QueryAst q;
+    q.pos = sel.pos;
+    q.body = std::move(sel);
+    return q;
+  }
+
+  // EXCLUDE and REPLACE after a star, each with a parenthesized list or one entry.
+  void ParseStarModifiers(SelectItemAst& item) {
+    auto parse_list = [&](auto&& entry) {
+      if (!MatchSym("(")) return entry();
+      do { entry(); } while (MatchSym(","));
+      ExpectSym(")");
+    };
+    std::unordered_set<std::string> listed;
+    auto check_new = [&](Position pos, const std::string& qualifier, const std::string& name) {
+      if (!listed.insert(detail::FoldAscii(qualifier) + '\0' + detail::FoldAscii(name)).second)
+        Fail(pos, "column '" + name + "' is listed twice after *");
+    };
+    if (MatchKw("exclude")) {
+      parse_list([&]() {
+        ExprAst col;
+        col.kind = ExprKind::Column;
+        col.pos = Peek().pos;
+        col.text = ParseIdent();
+        if (MatchSym(".")) {
+          col.qualifier = std::move(col.text);
+          col.text = ParseIdent();
+        }
+        check_new(col.pos, col.qualifier, col.text);
+        item.exclude.push_back(std::move(col));
+      });
+    }
+    if (MatchKw("replace")) {
+      parse_list([&]() {
+        item.expr.args.push_back(ParseExpr());
+        ExpectKw("as");
+        const Position pos = Peek().pos;
+        item.replace.push_back(ParseIdent());
+        check_new(pos, "", item.replace.back());
+      });
+      FinalizeExpr(item.expr);
+    }
   }
 
   QueryAst ParseValues() {
@@ -801,6 +876,14 @@ class Parser {
   QueryAst ParseSelect() {
     SelectAst sel;
     sel.pos = Peek().pos;
+    // FROM may come first. Without a SELECT after it, every column is selected.
+    if (MatchKw("from")) {
+      sel.from = ParseFromClause();
+      if (!AtKw("select")) {
+        sel.items.push_back(StarItem(sel.pos));
+        return ParseSelectClauses(std::move(sel));
+      }
+    }
     ExpectKw("select");
     if (MatchKw("distinct")) {
       if (MatchKw("on")) {
@@ -826,11 +909,17 @@ class Parser {
       const size_t end = tokens_[pos_ > 0 ? pos_ - 1 : 0].end;
       if (end >= start && end <= source_.size())
         item.expr.spelling = source_.substr(start, end - start);
-      if (item.expr.kind != ExprKind::Star) item.alias = ParseOptionalAlias();
+      if (item.expr.kind == ExprKind::Star) ParseStarModifiers(item);
+      else item.alias = ParseOptionalAlias();
       sel.items.push_back(std::move(item));
     } while (MatchSym(","));
 
-    if (MatchKw("from")) sel.from = ParseFromClause();
+    if (!sel.from && MatchKw("from")) sel.from = ParseFromClause();
+    return ParseSelectClauses(std::move(sel));
+  }
+
+  // WHERE through QUALIFY.
+  QueryAst ParseSelectClauses(SelectAst sel) {
     if (MatchKw("where")) sel.where = ParseExpr();
     if (MatchKw("group")) {
       ExpectKw("by");
@@ -1159,8 +1248,7 @@ class Parser {
     DepthGuard guard(depth_, Peek().pos);
     const Position p = Peek().pos;
     if (MatchSym("(")) {
-      if (AtKw("select") || AtKw("with") || AtKw("values") ||
-          (AtSym("(") && LookaheadIsQuery())) {
+      if (AtQueryStart() || (AtSym("(") && LookaheadIsQuery())) {
         auto sub = std::make_shared<QueryAst>(ParseQuery());
         ExpectSym(")");
         auto ref = std::make_shared<TableRefAst>();
@@ -1222,7 +1310,40 @@ class Parser {
   bool LookaheadIsQuery() const {
     size_t k = 0;
     while (AtSym("(", k)) ++k;
-    return AtKw("select", k) || AtKw("with", k) || AtKw("values", k);
+    return AtQueryStart(k);
+  }
+
+  bool AtQueryStart(size_t k = 0) const {
+    return AtKw("select", k) || AtKw("with", k) || AtKw("values", k) || AtFromFirst(k) || AtTableStatement(k);
+  }
+
+  // Whether token k is an operator or starts a join or alias, so that the word before it
+  // is a column or table called "from" or "table".
+  bool AtContinuation(size_t k) const {
+    static const std::unordered_set<std::string_view> words = {
+        "and", "or", "not", "is", "isnull", "notnull", "in", "like", "ilike", "between", "similar", "as",
+        "join", "inner", "left", "right", "full", "cross", "semi", "anti", "natural",
+    };
+    return Peek(k).kind == TokKind::Ident && words.count(Peek(k).folded) > 0;
+  }
+
+  // FROM and a table, a file, or a parenthesis.
+  bool AtFromFirst(size_t k) const {
+    if (!AtKw("from", k) || AtContinuation(k + 1)) return false;
+    const auto kind = Peek(k + 1).kind;
+    return kind == TokKind::Ident || kind == TokKind::QuotedIdent || kind == TokKind::String || AtSym("(", k + 1);
+  }
+
+  // TABLE name, where an expression or a table reference could also start with a column
+  // or table called "table": only the end of the query or a trailing clause may follow.
+  bool AtTableStatement(size_t k) const {
+    if (!AtKw("table", k) || AtContinuation(k + 1)) return false;
+    auto is_name = [&](size_t i) { return Peek(i).kind == TokKind::Ident || Peek(i).kind == TokKind::QuotedIdent; };
+    if (!is_name(++k)) return false;
+    while (AtSym(".", k + 1) && is_name(k + 2)) k += 2;
+    ++k;
+    return Peek(k).kind == TokKind::Eof || AtSym(")", k) || AtSym(";", k) || AtKw("order", k) || AtKw("limit", k) ||
+           AtKw("offset", k) || AtKw("fetch", k) || AtKw("union", k) || AtKw("intersect", k) || AtKw("except", k);
   }
 
   // Called right after consuming '(' when AtSym("(") is true, to distinguish a
@@ -1232,9 +1353,7 @@ class Parser {
   bool LookaheadIsParenthesizedQuery() const {
     size_t k = 0;
     while (AtSym("(", k)) ++k;
-    if (k == 0 || !(AtKw("select", k) || AtKw("with", k) || AtKw("values", k))) {
-      return false;
-    }
+    if (k == 0 || !AtQueryStart(k)) return false;
     auto is_query_continuation = [&](size_t idx) {
       return AtSym(")", idx) || AtKw("union", idx) || AtKw("except", idx) ||
              AtKw("intersect", idx) || AtKw("order", idx) || AtKw("limit", idx) ||
@@ -1445,8 +1564,7 @@ class Parser {
       }
       if (MatchKw("in")) {
         ExpectSym("(");
-        if (AtKw("select") || AtKw("with") || AtKw("values") ||
-            (AtSym("(") && LookaheadIsParenthesizedQuery())) {
+        if (AtQueryStart() || (AtSym("(") && LookaheadIsParenthesizedQuery())) {
           auto sub = std::make_shared<QueryAst>(ParseQuery());
           ExpectSym(")");
           ExprAst e;
@@ -1479,8 +1597,7 @@ class Parser {
           const bool is_all = AtKw("all");
           Advance();
           ExpectSym("(");
-          if (AtKw("select") || AtKw("with") || AtKw("values") ||
-              (AtSym("(") && LookaheadIsParenthesizedQuery())) {
+          if (AtQueryStart() || (AtSym("(") && LookaheadIsParenthesizedQuery())) {
             auto sub = std::make_shared<QueryAst>(ParseQuery());
             ExpectSym(")");
             ExprAst e;
@@ -1783,8 +1900,7 @@ class Parser {
       return e;
     }
     if (MatchSym("(")) {
-      if (AtKw("select") || AtKw("with") || AtKw("values") ||
-          (AtSym("(") && LookaheadIsParenthesizedQuery())) {
+      if (AtQueryStart() || (AtSym("(") && LookaheadIsParenthesizedQuery())) {
         auto sub = std::make_shared<QueryAst>(ParseQuery());
         ExpectSym(")");
         ExprAst e;
@@ -2061,6 +2177,7 @@ class Parser {
     call.kind = ExprKind::Call;
     call.pos = p;
     call.text = std::move(fn);
+    std::optional<Position> nulls_pos;  // of IGNORE NULLS or RESPECT NULLS
     if (call.text == "substring" || call.text == "substr") {
       auto s = ParseExpr();
       call.args.push_back(std::move(s));
@@ -2116,6 +2233,11 @@ class Parser {
             call.args.push_back(ParseExpr());
           }
         } while (MatchSym(","));
+        if ((AtKw("ignore") || AtKw("respect")) && AtKw("nulls", 1)) {
+          nulls_pos = Peek().pos;
+          call.flag2 = Advance().folded == "ignore";
+          Advance();
+        }
       }
       ExpectSym(")");
     }
@@ -2139,6 +2261,7 @@ class Parser {
       }
       call.window = std::move(win);
     }
+    if (nulls_pos && !call.window) Fail(*nulls_pos, "IGNORE NULLS and RESPECT NULLS require an OVER clause");
     FinalizeExpr(call);
     return call;
   }
@@ -2151,6 +2274,7 @@ class Parser {
         !AtKw("rows") && !AtKw("range") && !AtKw("groups") &&
         (Peek().kind == TokKind::Ident || Peek().kind == TokKind::QuotedIdent)) {
       win.ref_name = ParseIdent();
+      win.extends_ref = true;
     }
     if (MatchKw("partition")) {
       ExpectKw("by");
@@ -2171,11 +2295,64 @@ class Parser {
         win.order_by.push_back(std::move(ord));
       } while (MatchSym(","));
     }
-    if (AtKw("rows") || AtKw("range") || AtKw("groups")) {
-      Fail(Peek().pos, "custom window frame clauses are not supported", ErrorCode::NotImplemented);
-    }
+    if (AtKw("rows") || AtKw("range") || AtKw("groups")) win.frame = ParseFrame();
     ExpectSym(")");
     return win;
+  }
+
+  FrameAst ParseFrame() {
+    FrameAst frame;
+    const auto unit = Advance().folded;
+    frame.unit = unit == "rows" ? WindowFrame::Unit::Rows
+               : unit == "groups" ? WindowFrame::Unit::Groups : WindowFrame::Unit::Range;
+    if (MatchKw("between")) {
+      frame.start = ParseFrameBound();
+      ExpectKw("and");
+      frame.end = ParseFrameBound();
+    } else {
+      frame.start = ParseFrameBound();
+      frame.end.pos = frame.start.pos;
+    }
+    using Bound = FrameBoundAst;
+    const auto start = frame.start.kind, end = frame.end.kind;
+    if (start == Bound::UnboundedFollowing) Fail(frame.start.pos, "frame start cannot be UNBOUNDED FOLLOWING");
+    if (end == Bound::UnboundedPreceding) Fail(frame.end.pos, "frame end cannot be UNBOUNDED PRECEDING");
+    if (start == Bound::CurrentRow && end == Bound::Preceding)
+      Fail(frame.end.pos, "frame starting from current row cannot have preceding rows");
+    if (start == Bound::Following && (end == Bound::Preceding || end == Bound::CurrentRow))
+      Fail(frame.end.pos, "frame starting from following row cannot end before it");
+    if (MatchKw("exclude")) {
+      if (MatchKw("current")) {
+        ExpectKw("row");
+        frame.exclude = WindowFrame::Exclude::CurrentRow;
+      } else if (MatchKw("group")) {
+        frame.exclude = WindowFrame::Exclude::Group;
+      } else if (MatchKw("ties")) {
+        frame.exclude = WindowFrame::Exclude::Ties;
+      } else {
+        ExpectKw("no");
+        ExpectKw("others");
+      }
+    }
+    return frame;
+  }
+
+  FrameBoundAst ParseFrameBound() {
+    FrameBoundAst bound;
+    bound.pos = Peek().pos;
+    if (AtKw("unbounded") && (AtKw("preceding", 1) || AtKw("following", 1))) {
+      Advance();
+      bound.kind = Advance().folded == "preceding" ? FrameBoundAst::UnboundedPreceding
+                                                   : FrameBoundAst::UnboundedFollowing;
+    } else if (AtKw("current") && AtKw("row", 1)) {
+      Advance();
+      Advance();
+    } else {
+      bound.offset = ParseExpr();
+      bound.kind = MatchKw("preceding") ? FrameBoundAst::Preceding : FrameBoundAst::Following;
+      if (bound.kind == FrameBoundAst::Following) ExpectKw("following");
+    }
+    return bound;
   }
 
   std::string_view source_;
