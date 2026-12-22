@@ -10,6 +10,7 @@
 #include "text_hash.h"
 
 namespace quixote::detail {
+class QueryState;
 // Invocation-local views never escape this context-owned, budgeted scratch.
 // Slots form a stack: a parent reclaims its children's slots after evaluation.
 
@@ -199,6 +200,8 @@ struct KernelScratch {
   std::pmr::vector<Slot> slots;
   AggregateStorage aggregate_storage;
   std::size_t next = 0;
+  // Lets the evaluation of one long row stop when its query is cancelled.
+  const QueryState* query = nullptr;
 };
 struct Accumulator { uint64_t sum = 0, count = 0; };
 class GroupState;
@@ -206,10 +209,11 @@ class GroupState;
 struct SelectedPrefix { size_t predicates, rows; };
 
 // Scratch retains initialized storage; only the returned span contains selected rows.
+// A prefix has already run, and predicates from `end` on are left to the caller.
 std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& plan,
     std::span<const Column> input,
     uint64_t begin, uint64_t count, std::pmr::vector<uint32_t>& selection,
-    ProfileSlot* filter, std::optional<SelectedPrefix> prefix = {});
+    ProfileSlot* filter, std::optional<SelectedPrefix> prefix = {}, size_t end = SIZE_MAX);
 // nullopt means all rows; an empty selection means no rows.
 using Selection = std::optional<std::span<const uint32_t>>;
 Column GatherColumn(const std::shared_ptr<QueryBudget>&, const Field&, const Column&,

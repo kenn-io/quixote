@@ -294,8 +294,11 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 - As in DuckDB, an input column wins over an alias of the same name. Two places
   differ. `ORDER BY name` or `DISTINCT ON (name)` alone means the output column,
   and `HAVING` reads `name` as an alias unless it is one of the grouped columns.
-- In a subquery, an alias wins over a column of the outer query, except in
-  `QUALIFY` and inside an aggregate in `HAVING`.
+- In a subquery, an alias wins over a column of the outer query. `QUALIFY` and
+  the aggregates in `HAVING` differ: DuckDB reads the outer column or alias
+  there, unless `QUALIFY` names a `GROUP BY` alias. Quixote refuses such a name,
+  except where a [correlated subquery](#subqueries) has it in an aggregate in
+  `HAVING`. Give the output another alias.
 - An alias that two different outputs share is an error in all of these clauses
   and in `GROUP BY`. `ORDER BY name` and `DISTINCT ON (name)` alone also refuse a
   name that outputs have without an alias. Both `SELECT a AS x, b AS x FROM t
@@ -353,6 +356,24 @@ specification under `QUALIFY`.
   selected.
 - `bool_and(x)` and `bool_or(x)` are supported without PostgreSQL's `every(x)`
   alias, following DuckDB 2.0.1.
+- `median(x)`, `quantile_cont(x, p)`, `quantile_disc(x, p)` (alias `quantile`)
+  and `percentile_cont(p)` or `percentile_disc(p) WITHIN GROUP (ORDER BY x)`
+  return DuckDB's types. The discrete forms keep the type of `x`. The others give
+  `DOUBLE` for integers, `DECIMAL` for decimals and `TIMESTAMP` for dates. In
+  `quantile_cont` and `quantile_disc` a negative `p` counts from the largest
+  value. `p` must be one constant; lists of quantiles are not supported.
+  Decimals and times interpolate exactly, so `quantile_cont` of 1.0 to 7.0 at
+  0.3 is 2.8, where DuckDB's rounding gives 2.7.
+- `string_agg(x, separator ORDER BY ...)` (aliases `group_concat` and `listagg`)
+  joins the non-null values of a group, and `list(x ORDER BY ...)` (alias
+  `array_agg`) keeps all of them, nulls included. The separator is a constant
+  and defaults to a comma. Joining binary values gives a binary value. Without
+  `ORDER BY` the values can come in any order. With `DISTINCT` you can order by
+  any expression, and the first of equal values stays; DuckDB allows only the
+  value itself.
+- `ORDER BY` inside other aggregates has no effect where the order cannot matter.
+  It is an error in a floating-point `sum` or `avg` and in the variance
+  functions, where it can change the result.
 - `bit_and(x)`, `bit_or(x)` and `bit_xor(x)` take integers and return their type.
 - `count_if(condition)` (alias `countif`) counts the rows where a boolean
   condition is true. It is zero when there are none; DuckDB returns null if every
@@ -365,7 +386,9 @@ specification under `QUALIFY`.
   Grouping sets expand up to 1,024 sets, read their input once per set, and are
   not supported inside correlated subqueries.
 
-Not supported yet: `first()` (use `any_value()`), `GROUPING(...)` inside `IN (SELECT ...)`, and subqueries in grouping-set keys.
+Not supported yet: `first()` (use `any_value()`), `median`, quantiles,
+`string_agg` and `list` with `OVER`, `GROUPING(...)` inside `IN (SELECT ...)`,
+and subqueries in grouping-set keys.
 
 ### Subqueries
 
@@ -400,15 +423,27 @@ is refused too.
 
 ### Joins and common table expressions
 
+- `ON` takes any comparison for every kind of join. Without an equality between
+  the two tables, a join tests every pair of rows, so its time grows with the
+  product of their row counts. It keeps one of the tables in memory and does not
+  spill. An outer join keeps the one it estimates to be smaller.
+- `NATURAL JOIN` joins on every column name the two tables share. When they share
+  none it is an error, as in DuckDB, where PostgreSQL returns every pair. `*` shows
+  the shared columns first, as `USING` does and as PostgreSQL does. DuckDB leaves
+  them in their place in the left table.
 - `FROM t, LATERAL (SELECT ...) l` evaluates the subquery for each row of the
   tables to its left. `LEFT JOIN LATERAL (...) l ON true` also keeps a row for
   which it finds nothing. The subquery can do what a correlated subquery can.
   Write `LATERAL`, as PostgreSQL requires. DuckDB also accepts such a subquery
   without the word.
+- Without `LATERAL`, a subquery in `FROM` reads only its own names. With two of
+  them joined, each with its own `rn`, `QUALIFY rn = 1` always filters on the `rn`
+  beside it. DuckDB 2.0.1 reads the first `rn` in the second subquery.
 
-Not supported yet: `WITH RECURSIVE`, `NATURAL JOIN`, `ASOF JOIN`,
-`POSITIONAL JOIN`, and outer joins without an equality condition. `LATERAL` cannot
-have `USING`, or a `RIGHT` or `FULL JOIN` behind it after a comma.
+Not supported yet: `WITH RECURSIVE`, `ASOF JOIN`, `POSITIONAL JOIN`, a subquery in
+the `ON` of an outer join, and an equality between two lists or structs in `ON`.
+`LATERAL` cannot have `USING` or `NATURAL`, or a `RIGHT` or `FULL JOIN` behind it
+after a comma.
 
 ## Query optimizer
 

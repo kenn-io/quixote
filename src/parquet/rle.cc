@@ -230,7 +230,7 @@ void RleDecoder::Decode(std::span<T> out) {
     if (!remaining_) NextRun();
     const auto count = std::min<std::size_t>(remaining_, out.size());
     auto target = out.first(count);
-    if (!packed_) std::fill(target.begin(), target.end(), static_cast<T>(repeated_));
+    if (!packed_) FillRun(target.data(), target.size(), static_cast<T>(repeated_));
     else {
       while (!target.empty()) {
         if (tail_begin_ < tail_end_) {
