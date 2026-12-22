@@ -1090,8 +1090,8 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
       for (size_t i = 0; i < cols.size() && i < sub.columns.size(); ++i) {
         cols[i].untyped_null = sub.columns[i].untyped_null;
         cols[i].untyped_params = sub.columns[i].untyped_params;
-        // Clauses after a parenthesized query still see that two different outputs share a name.
-        if (const auto& c = sub.columns[i]; ref.parenthesized && !c.written_name.empty() && !c.repeats) {
+        // Clauses after a parenthesized query still see the names it wrote.
+        if (const auto& c = sub.columns[i]; ref.parenthesized && !c.written_name.empty()) {
           cols[i].name = c.written_name;
           cols[i].folded_name = detail::FoldAscii(c.written_name);
         }
@@ -2817,7 +2817,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     proj_exprs.push_back(std::move(bound_items[i].expr).Alias(phys));
     out_cols.push_back({"", "", phys, detail::FoldAscii(phys), phys, bound_items[i].type, true, false,
                         untyped_items[i], std::move(untyped_param_lists[i]),
-                        phys == raw_names[i] ? std::string() : raw_names[i], repeats[i]});
+                        phys == raw_names[i] ? std::string() : raw_names[i]});
   }
 
   // The output a bare name in ORDER BY or DISTINCT ON stands for. Output names are unique by now.

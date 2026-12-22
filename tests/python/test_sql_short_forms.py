@@ -271,6 +271,7 @@ def test_sql_union_by_name_types_a_missing_column(session):
     ("SELECT 1 AS a, 2 AS a UNION ALL BY NAME SELECT 3 AS a", ValueError, "'a' .* more than once"),
     ("SELECT 1 AS a UNION BY NAME SELECT 3 AS a, 4 AS A", ValueError, "(?i)'a' .* more than once"),
     ("(SELECT 1 AS a, 2 AS a LIMIT 1) UNION ALL BY NAME SELECT 3 AS a", ValueError, "'a' .* more than once"),
+    ("(SELECT 1 AS a, 1 AS a LIMIT 1) UNION ALL BY NAME SELECT 3 AS a", ValueError, "'a' .* more than once"),
     ("SELECT 1 AS a UNION BY NAME (WITH x AS (SELECT 1) SELECT 2 AS b, 3 AS b)", ValueError, "'b' .* more than once"),
     ("SELECT 1 AS a EXCEPT BY NAME SELECT 1 AS a", ValueError, "BY NAME"),
     ("SELECT 1 AS a INTERSECT BY NAME SELECT 1 AS a", ValueError, "BY NAME"),

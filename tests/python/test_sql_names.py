@@ -138,6 +138,9 @@ def test_sql_order_by_expression_uses_an_alias(session, duck, sql, want):
     "(SELECT k AS x, v AS x FROM t UNION ALL SELECT 9, 8 LIMIT 3) ORDER BY x",
     "SELECT k AS x, k AS x FROM t UNION ALL SELECT 9, 8 ORDER BY x",
     "(SELECT k AS x, k AS x, v AS x FROM t LIMIT 3) ORDER BY x",
+    # So do the clauses after a query in parentheses, even when the outputs are equal.
+    "(SELECT k AS x, k AS x FROM t LIMIT 3) ORDER BY x",
+    "(SELECT k AS x, k AS x FROM t LIMIT 3) UNION ALL SELECT 9, 8 ORDER BY x",
     "SELECT rank() OVER (ORDER BY k) AS x, rank() OVER (ORDER BY t.v) AS x FROM t ORDER BY x",
 ])
 def test_sql_ordering_refuses_a_name_two_outputs_share(session, sql):
@@ -169,12 +172,6 @@ def test_sql_ambiguous_output_error_names_the_positions(session):
     ("SELECT count(*) FILTER (WHERE k > 1) AS x, count(*) FILTER (WHERE u.k > 1) AS x FROM u ORDER BY x", [(3, 3)]),
     ("SELECT rank() OVER (PARTITION BY k ORDER BY w) AS x, rank() OVER (PARTITION BY u.k ORDER BY u.w) AS x "
      "FROM u ORDER BY x DESC LIMIT 1", [(2, 2)]),
-    ("(SELECT k AS x, k AS x FROM u ORDER BY w LIMIT 2) ORDER BY x DESC", [(2, 2), (1, 1)]),
-    ("(SELECT k AS x, w AS y, u.k AS x FROM u ORDER BY w LIMIT 2) ORDER BY x DESC", [(2, 200, 2), (1, 100, 1)]),
-    ("(SELECT *, k FROM u ORDER BY w LIMIT 2) ORDER BY k * -1", [(2, 200, 2), (1, 100, 1)]),
-    ("(WITH c AS (SELECT * FROM u) SELECT k, c.k FROM c) ORDER BY k DESC LIMIT 1", [(5, 5)]),
-    ("(SELECT k AS x, k AS x FROM u ORDER BY w LIMIT 2) ORDER BY row_number() OVER (ORDER BY x + 1 DESC)",
-     [(2, 2), (1, 1)]),
 ])
 def test_sql_repeats_of_one_expression_share_a_name(session, duck, sql, want):
     check(session, duck, sql, want)
@@ -186,6 +183,7 @@ def test_sql_repeats_of_one_expression_share_a_name(session, duck, sql, want):
     ("SELECT 9 AS x, 8 AS y UNION ALL SELECT k AS x, w AS x FROM u ORDER BY x LIMIT 1", [(1, 100)]),
     ("SELECT k AS x, w AS x, w AS z FROM u UNION ALL SELECT 9, 8, 7 ORDER BY z LIMIT 1", [(9, 8, 7)]),
     ("(SELECT k AS x, w AS x FROM u ORDER BY 2 DESC LIMIT 2) ORDER BY 2", [(2, 201), (5, 500)]),
+    ("(SELECT k AS x, k AS x FROM u ORDER BY w LIMIT 2) ORDER BY 1 DESC", [(2, 2), (1, 1)]),
     # A derived table gives its columns different names before the outer query reads them.
     ("SELECT * FROM (SELECT k AS x, -w AS x FROM u) z ORDER BY x LIMIT 1", [(1, -100)]),
 ])

@@ -299,7 +299,8 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
   ORDER BY x` and `SELECT * FROM t JOIN u ON t.k = u.k ORDER BY k` fail, as in
   PostgreSQL; DuckDB runs the first and sorts by the last `x`. Use a position,
   `ORDER BY 1`, or give the outputs different names. Outputs that repeat one
-  expression can share a name, except in the `ORDER BY` of a set operation.
+  expression can share a name, except in an `ORDER BY` after a set operation or a
+  query in parentheses.
 - An alias stands for its expression, so using it repeats the work.
 
 Not supported yet: an outer query's alias inside a subquery, as in

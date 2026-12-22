@@ -35,10 +35,8 @@ struct ColumnRef {
   bool untyped_null = false;     // bare NULL select item; set operations give it the other arm's type
   // Parameter indices flowing through an unconstrained untyped-null column during inference.
   std::vector<size_t> untyped_params;
-  // The name the query wrote for an output that was renamed because an earlier one has it,
-  // and whether the two outputs are the same expression.
+  // The name the query wrote for an output that was renamed because an earlier one has it.
   std::string written_name;
-  bool repeats = false;
   // For a column that JOIN ... USING merged: the physical names of the columns behind it,
   // which stay in the relation, hidden.
   std::vector<std::string> merged_from;
