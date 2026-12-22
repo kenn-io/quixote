@@ -158,6 +158,10 @@ def compare(session, db, sql):
     "SELECT id, (SELECT sum(c) FROM (SELECT u.w AS g, u.k AS v, count(*) AS c, max(v) AS w FROM u GROUP BY 1, 2 HAVING w > 20) s) AS a FROM t",
     "SELECT id, (SELECT sum(c) FROM (SELECT u.w AS g, u.k AS v, count(*) AS c, max(v) AS w FROM u GROUP BY g, v HAVING w > 20) s) AS a FROM t",
     "SELECT id, (SELECT sum(c) FROM (SELECT u.w AS g, u.k AS v, count(*) AS c, max(v) AS w FROM u GROUP BY ALL HAVING w > 20) s) AS a FROM t",
+    "SELECT id, (SELECT sum(c) FROM (SELECT * EXCLUDE (w), w AS g, k AS v, count(*) AS c, max(v) AS w FROM (SELECT k, w FROM u) q"
+    " GROUP BY 1, 2, 3 HAVING w > 20) s) AS a FROM t",
+    "SELECT id, (SELECT sum(c) FROM (SELECT * REPLACE (k + 1 AS k), k AS v, count(*) AS c, max(v) AS m FROM (SELECT k, w FROM u) q"
+    " GROUP BY ALL HAVING w > 20) s) AS a FROM t",
     # GROUPING names a key of GROUP BY and never an alias, here k.
     "SELECT id, (SELECT sum(c) FROM (SELECT u.w AS v, max(v) AS k, count(*) AS c FROM u GROUP BY u.w, ROLLUP (k + 1)"
     " HAVING grouping(k + 1) = 1) s) AS a FROM t",
@@ -405,6 +409,8 @@ def test_subquery_that_joins_by_equality_or_reads_nothing(session, db, sql):
     # HAVING also takes an alias before a column that is not grouped, here w.
     ("SELECT u.k AS v, max(v + 1) AS w FROM u GROUP BY u.k HAVING w > 100", "both an alias"),
     ("SELECT q.k AS v, * REPLACE (max(v + 1) AS w) FROM (SELECT k, w FROM u) q GROUP BY q.k HAVING w > 100", "both an alias"),
+    ("SELECT q.k AS v, * REPLACE (max(v + 1) AS w) FROM (SELECT k, w FROM u) q GROUP BY ALL HAVING w > 100", "both an alias"),
+    ("SELECT q.k AS v, * EXCLUDE (w), max(v + 1) AS w FROM (SELECT k, w FROM u) q GROUP BY ALL HAVING w > 100", "both an alias"),
 ])
 def test_alias_that_hides_an_outer_column_is_refused(session, db, subquery, message):
     db.sql(f"SELECT id FROM t WHERE EXISTS ({subquery})").fetchall()

@@ -251,7 +251,9 @@ static bool NamedAround(const PlannerState& st, const ExprAst& name) {
 }
 
 void RefuseHiddenAliases(const PlannerState& st, const SelectAst& sel, const std::vector<ColumnRef>& own) {
-  if (st.outer_scopes.empty()) return;
+  if (st.outer_scopes.empty() || (!sel.having && !sel.qualify)) return;
+  // Decide on the same items as PlanSelectQuery: a star can hold aggregates, and it shifts positions.
+  const auto items = ExpandSelectStars(sel.items, own);
   enum class In { Having, Qualify, Aggregate };
   std::vector<std::pair<const ExprAst*, In>> todo;
   if (sel.having) todo.emplace_back(&*sel.having, In::Having);
@@ -262,6 +264,7 @@ void RefuseHiddenAliases(const PlannerState& st, const SelectAst& sel, const std
   const auto grouped_column = [&](const ExprAst& name) {
     if (!group_keys) {
       SelectAst resolved = sel;
+      resolved.items = items;
       ResolveItemAliases(resolved.items, own);
       group_keys = ResolveGroupKeys(resolved, own);
     }
@@ -277,18 +280,14 @@ void RefuseHiddenAliases(const PlannerState& st, const SelectAst& sel, const std
       });
     };
     if (in == In::Qualify && (names_group(sel.group_by) || std::ranges::any_of(sel.grouping_sets, names_group))) return;
-    const auto read_alias = [&](const std::string& alias, const ExprAst& expr) {
-      if (detail::FoldAscii(alias) != folded) return;
+    for (const auto& it : items) {
+      if (detail::FoldAscii(it.alias) != folded) continue;
       if (in != In::Having && NamedAround(st, name)) {
         Fail(name.pos, "'" + name.text + "' is both an alias in this SELECT list and a name in a query around it, "
                        "which HAVING and QUALIFY do not support here; use another alias",
              ErrorCode::NotImplemented);
       }
-      if (seen.emplace(&expr, in).second) todo.emplace_back(&expr, in);
-    };
-    for (const auto& it : sel.items) {
-      read_alias(it.alias, it.expr);
-      for (size_t i = 0; i < it.replace.size(); ++i) read_alias(it.replace[i], it.expr.args[i]);
+      if (seen.emplace(&it.expr, in).second) todo.emplace_back(&it.expr, in);
     }
   };
   const auto read = [&](auto& self, const ExprAst& e, In in) -> void {
