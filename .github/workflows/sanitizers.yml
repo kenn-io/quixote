@@ -57,7 +57,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@v10.3.3
         with:
-          version: "0.13.0"
+          version: "0.14.0"
           enable-cache: true
       - name: Restore matching compiler cache
         # Manual runs compile from source. Each step searches this branch and then main, so

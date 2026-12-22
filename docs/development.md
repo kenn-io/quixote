@@ -500,7 +500,7 @@ Select a different qualification runtime with `scripts/qualify_install.py
 venv and invoke the driver through the normal Python 3.14 uv environment. The
 driver preserves the venv path when selecting CMake/build/test interpreters.
 
-The release group pins cibuildwheel 4.3.5. Build candidates from an sdist:
+The release group pins cibuildwheel 4.4.0. Build candidates from an sdist:
 
 ```sh
 uv sync --inexact --group release --no-install-project
