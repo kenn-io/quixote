@@ -42,6 +42,15 @@ used widths, varints, padded body lengths and value/null counts are validated.
 Signed differences and reconstruction follow the format's modular arithmetic.
 The format limits INT32 deltas to 32 bits. DuckDB 2.0 subtracts them in 64 bits
 and can write a 33rd bit, so the reader accepts one and reconstructs modulo 2^32.
+
+A DELTA_LENGTH_BYTE_ARRAY page stores all its string lengths and then all the
+bytes. Loading the page finds where the bytes start from the miniblock headers.
+Each batch then decodes its own lengths and copies its bytes once, because they
+are adjacent. String filters run on the page and copy only the survivors, as for
+PLAIN pages. A batch does not borrow its bytes: DuckDB writes one page for each
+row group, and a few rows would keep tens of megabytes in memory. DELTA_BYTE_ARRAY
+values share prefixes, so that encoding still rebuilds the whole page first.
+
 Nested
 schemas remain unsupported. Other flat types may be omitted, including strings
 and booleans; requesting them fails. External column files, encryption,
