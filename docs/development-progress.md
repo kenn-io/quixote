@@ -384,12 +384,14 @@ ClickBench on 99,997,497 rows of Parquet, one socket of a quiet dual 64-core
 EPYC 7763 host, one thread per pinned core, `-O2` builds of `1c91c98` and this
 change. Each value is the best of two or three runs after a warm-up. A range
 covers two or three alternating rounds, and a single value is one round. DuckDB
-is 2.0.1.
+2.0.1 was timed later on the same files and cores with
+`benchmarks/compare_sql.py`, which keeps its Parquet footers in memory. Its
+values are medians of three rounds with the lowest and highest.
 
 | Query | Threads | Before | After | DuckDB |
 | --- | ---: | ---: | ---: | ---: |
-| Q17: `UserID, SearchPhrase`, `LIMIT 10` | 64 | 587–595 ms | 36–39 ms | 277 ms |
-| Q17 | 8 | 1,675 ms | 71 ms | 992 ms |
+| Q17: `UserID, SearchPhrase`, `LIMIT 10` | 64 | 587–595 ms | 36–39 ms | 277 (277–291) ms |
+| Q17 | 8 | 1,675 ms | 71 ms | 1,014 (1,013–1,021) ms |
 | Q17 | 1 | 11,744 ms | 879 ms | |
 | `URL`, `LIMIT 10` | 64 | 1,191–1,197 ms | 275–282 ms | |
 | `UserID` with a sum, `LIMIT 10000` | 64 | 399–427 ms | 72–80 ms | |
@@ -704,16 +706,18 @@ That cache did help: without it Q15 took 30% more user cycles.
 Three alternating rounds on one socket of a quiet dual 64-core EPYC 7763 host,
 `-O2` builds of `1c91c98` and this change, one thread per pinned core. Each
 value at 64 threads is the best of two runs after a warm-up, and at 8 threads
-one run. DuckDB is 2.0.1.
+one run. DuckDB 2.0.1 was timed later on the same files and cores with
+`benchmarks/compare_sql.py`, as a median of three rounds with the lowest and
+highest.
 
 | Query | 64 threads before | After | DuckDB | 8 threads before | After |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Q15: `UserID` | 271–279 ms | 206–209 ms | 132 ms | 825 ms | 711 ms |
-| Q16: `UserID, SearchPhrase` | 476–482 ms | 384–415 ms | 270 ms | 1,751 ms | 1,469 ms |
-| Q18: `UserID`, minute, `SearchPhrase` | 862–872 ms | 794–823 ms | 494 ms | 2,757 ms | 2,584 ms |
-| Q33: `URL` | 956–1,038 ms | 836–871 ms | 668 ms | 3,141 ms | 2,984 ms |
-| Q34: `1, URL` | 979–1,039 ms | 865–887 ms | 681 ms | 3,177 ms | 2,820 ms |
-| Q35: `ClientIP` and three expressions | 188–203 ms | 143–150 ms | 108 ms | 644 ms | 568 ms |
+| Q15: `UserID` | 271–279 ms | 206–209 ms | 122 (116–124) ms | 825 ms | 711 ms |
+| Q16: `UserID, SearchPhrase` | 476–482 ms | 384–415 ms | 274 (273–279) ms | 1,751 ms | 1,469 ms |
+| Q18: `UserID`, minute, `SearchPhrase` | 862–872 ms | 794–823 ms | 494 (491–527) ms | 2,757 ms | 2,584 ms |
+| Q33: `URL` | 956–1,038 ms | 836–871 ms | 659 (659–663) ms | 3,141 ms | 2,984 ms |
+| Q34: `1, URL` | 979–1,039 ms | 865–887 ms | 679 (677–684) ms | 3,177 ms | 2,820 ms |
+| Q35: `ClientIP` and three expressions | 188–203 ms | 143–150 ms | 102 (95–104) ms | 644 ms | 568 ms |
 
 Q15 used 28% fewer user cycles, 25% fewer kernel cycles and less than half the
 loads from memory. Its peak working memory fell from 1,350 to 1,050 MiB. Q32,
@@ -848,17 +852,18 @@ or a probe. That alone cut instructions by 30% on Q16 and cycles by 6%, since
 a repeated key is already in the cache.
 
 Three alternating rounds with one thread, on one socket of a quiet dual 64-core
-EPYC 7763 host, `-O2` builds of `1c91c98` and this change. DuckDB is 2.0.1, one
-run:
+EPYC 7763 host, `-O2` builds of `1c91c98` and this change. DuckDB 2.0.1 was
+timed later on the same files with `benchmarks/compare_sql.py`, as a median of
+three rounds with the lowest and highest:
 
 | Query | Before | After | DuckDB |
 | --- | ---: | ---: | ---: |
-| Q5: distinct `SearchPhrase` | 5.51–5.56 s | 4.39–4.40 s | 4.63 s |
+| Q5: distinct `SearchPhrase` | 5.51–5.56 s | 4.39–4.40 s | 4.57 (4.53–4.64) s |
 | Q12: `SearchPhrase` | 4.10–4.14 s | 2.99–3.00 s | |
-| Q15: `UserID` | 2.89–2.96 s | 2.94–2.95 s | 3.88 s |
-| Q16: `UserID, SearchPhrase` | 11.85–12.07 s | 7.95–8.75 s | 8.98 s |
+| Q15: `UserID` | 2.89–2.96 s | 2.94–2.95 s | 3.64 (3.56–3.70) s |
+| Q16: `UserID, SearchPhrase` | 11.85–12.07 s | 7.95–8.75 s | 8.84 (8.75–8.88) s |
 | Q18: `UserID`, minute, `SearchPhrase` | 40.2–40.4 s | 33.5–33.7 s | |
-| Q33: `URL` | 34.6–34.7 s | 30.4–30.6 s | 18.1 s |
+| Q33: `URL` | 34.6–34.7 s | 30.4–30.6 s | 18.24 (18.19–18.28) s |
 
 With more threads a grouping this large is soon partitioned, and the new code
 runs only until then. At 32 threads, three rounds of all 43 ClickBench queries
