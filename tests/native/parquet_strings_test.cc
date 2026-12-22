@@ -4,7 +4,9 @@
 #include "check.h"
 #include "parquet/column.h"
 #include "quixote/error.h"
+#include <algorithm>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -18,9 +20,13 @@ void Varint(std::vector<uint8_t>& out, uint64_t value) {
   out.push_back(value);
 }
 
-// One uncompressed V1 page of required strings. Lengths are packed in 32 bits.
-std::vector<uint8_t> StringPage(uint32_t rows, const std::vector<uint32_t>& lengths, std::string_view payload) {
-  std::vector<uint8_t> body{128, 1, 4};
+// One uncompressed V1 page of strings, cut to size bytes. Lengths are packed in
+// 32 bits. A set bit of valid marks a row that has a value, if any row is null.
+std::vector<uint8_t> StringPage(uint32_t rows, const std::vector<uint32_t>& lengths, std::string_view payload,
+                                std::optional<uint8_t> valid = {}, size_t size = SIZE_MAX) {
+  std::vector<uint8_t> body;
+  if (valid) body = {2, 0, 0, 0, 3, *valid};  // One bit-packed run of eight levels.
+  body.insert(body.end(), {128, 1, 4});
   Varint(body, lengths.size());
   Varint(body, (uint64_t(lengths[0]) << 1) & UINT32_MAX);
   if (lengths.size() > 1) {
@@ -33,6 +39,7 @@ std::vector<uint8_t> StringPage(uint32_t rows, const std::vector<uint32_t>& leng
     }
   }
   body.insert(body.end(), payload.begin(), payload.end());
+  body.resize(std::min(size, body.size()));
   std::vector<uint8_t> page{0x15, 0, 0x15};
   Varint(page, body.size() * 2); page.push_back(0x15);
   Varint(page, body.size() * 2); page.insert(page.end(), {0x2c, 0x15});
@@ -44,7 +51,8 @@ std::vector<uint8_t> StringPage(uint32_t rows, const std::vector<uint32_t>& leng
 enum class Path { Read, Select, SelectNothing, Filter, FilterProject };
 
 // The strings each path yields, joined by '|', or "invalid".
-std::string Decode(const std::vector<uint8_t>& bytes, uint32_t rows, Path path) {
+template<class Offset>
+std::string DecodeAs(const std::vector<uint8_t>& bytes, uint32_t rows, Path path, bool nullable) {
   auto ledger = std::make_shared<MemoryLedger>();
   std::string joined;
   try {
@@ -53,7 +61,7 @@ std::string Decode(const std::vector<uint8_t>& bytes, uint32_t rows, Path path) 
     std::pmr::vector<int16_t> levels(&resource);
     std::pmr::vector<uint32_t> indices(&resource);
     ZstdDecoder zstd(budget);
-    ColumnReader reader(budget, zstd, Type::Utf8, false, rows, Codec::Uncompressed, {0, false});
+    ColumnReader reader(budget, zstd, sizeof(Offset) == 8 ? Type::LargeUtf8() : Type::Utf8, nullable, rows, Codec::Uncompressed, {0, false});
     const StringPredicate nonempty = [] { StringPredicate p; p.require_empty = false; return p; }();
     if (path >= Path::Filter) reader.SetStringFilter({&nonempty, 1}, path == Path::FilterProject);
     PageInput input(budget, 0, bytes.size());
@@ -71,13 +79,14 @@ std::string Decode(const std::vector<uint8_t>& bytes, uint32_t rows, Path path) 
     else {
       std::vector<uint64_t> matches{(uint64_t{1} << rows) - 1};
       const auto positions = reader.FilterStrings(rows, levels, matches);
-      if (path == Path::Filter) return std::to_string(matches[0]);
+      if (path == Path::Filter) joined = std::to_string(matches[0]);
       selection.clear();
       for (uint32_t row = 0; row < rows; ++row) if ((matches[0] >> row) & 1) selection.push_back(row);
-      column = reader.GatherStrings(positions, selection);
+      if (path == Path::FilterProject) column = reader.GatherStrings(positions, selection);
+      else selection.clear();
     }
     const auto count = path == Path::Read ? rows : uint32_t(selection.size());
-    const auto* ends = reinterpret_cast<const int32_t*>(column.offsets.data());
+    const auto* ends = reinterpret_cast<const Offset*>(column.offsets.data());
     for (uint32_t i = 0; i < count; ++i) {
       if (i) joined += '|';
       joined.append(reinterpret_cast<const char*>(column.values.data()) + ends[i], ends[i + 1] - ends[i]);
@@ -89,6 +98,13 @@ std::string Decode(const std::vector<uint8_t>& bytes, uint32_t rows, Path path) 
   CHECK(ledger->stats().working_live_bytes == 0);
   return joined;
 }
+
+std::string Decode(const std::vector<uint8_t>& bytes, uint32_t rows, Path path, bool nullable = false) {
+  auto result = DecodeAs<int32_t>(bytes, rows, path, nullable);
+  CHECK(DecodeAs<int64_t>(bytes, rows, path, nullable) == result);
+  return result;
+}
+constexpr auto paths = {Path::Read, Path::Select, Path::SelectNothing, Path::Filter, Path::FilterProject};
 }
 
 int main() {
@@ -108,6 +124,22 @@ int main() {
       StringPage(3, {2, 0, 3, 1}, "abcdef"),      // More lengths than rows.
   };
   for (const auto& page : damaged)
-    for (auto path : {Path::Read, Path::Select, Path::SelectNothing, Path::Filter, Path::FilterProject})
-      CHECK(Decode(page, &page == &damaged.back() ? 3 : 4, path) == "invalid");
+    for (auto path : paths) CHECK(Decode(page, &page == &damaged.back() ? 3 : 4, path) == "invalid");
+
+  // Rows 0, 2 and 3 have a value. A fourth length passes the row count check.
+  const auto nullable = StringPage(4, {2, 0, 4}, "abcdef", 0b1101);
+  CHECK(Decode(nullable, 4, Path::Read, true) == "ab|||cdef");
+  CHECK(Decode(nullable, 4, Path::Select, true) == "||cdef");
+  CHECK(Decode(nullable, 4, Path::Filter, true) == "9");
+  CHECK(Decode(nullable, 4, Path::FilterProject, true) == "ab|cdef");
+  const auto extra = StringPage(4, {2, 0, 4, 0}, "abcdef", 0b1101);
+  for (auto path : paths) CHECK(Decode(extra, 4, path, true) == "invalid");
+
+  // Every byte of a page matters: headers, widths, lengths and strings.
+  const auto complete = StringPage(4, {2, 0, 3, 1}, "abcdef");
+  for (size_t size = 0;; ++size) {
+    const auto page = StringPage(4, {2, 0, 3, 1}, "abcdef", {}, size);
+    if (page == complete) break;
+    for (auto path : paths) CHECK(Decode(page, 4, path) == "invalid");
+  }
 }

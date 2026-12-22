@@ -14,6 +14,7 @@ class DeltaDecoder {
   void Skip(uint32_t count);
   std::span<const uint8_t> tail() const { return input_; }
   // The bytes after the last value. Walks and validates the miniblock headers.
+  // Call it between Reset and the first Read or Skip.
   std::span<const uint8_t> End() const;
   uint32_t remaining() const { return remaining_; }
  private:

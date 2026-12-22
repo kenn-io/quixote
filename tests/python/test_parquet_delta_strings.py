@@ -11,7 +11,7 @@ pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
                                 reason="requires the optional Parquet component")
 
 # Neighbors spell "google" across a boundary, also across an empty or a null value.
-CYCLE = ["goo", "gle", "", "google", "xgoo", None, "gle.org", "a google b google", "goog", "", "le",
+CYCLE = ["goo", "gle", "", "google", "xgoo", None, "gle.org", "a google b google", "goog", None, "le",
          "https://www.example.org/a/long/path/that/does/not/fit/in/one/vector/google", "GOOGLE", "ogoogl", "e"]
 CONDITIONS = {
     "s LIKE '%google%'": lambda v: "google" in v,
@@ -31,15 +31,16 @@ CONDITIONS = {
 @pytest.mark.parametrize("string_type", [pa.string(), pa.large_string()])
 @pytest.mark.parametrize("writer", ["pyarrow", "duckdb"])
 def test_filters_on_delta_length_strings(tmp_path, writer, string_type, nullable):
-    # 1,000 rows put every value of the cycle at every position of a 64-row word.
-    values = [v for v in CYCLE if nullable or v is not None] * 70
+    # The cycle has 15 values, or 13 without the nulls. Both are odd, so 1,000 rows put
+    # every value at every position of a 64-row word.
+    values = [v for v in CYCLE if nullable or v is not None] * 80
     values = values[:1000]
     table = pa.table({"s": pa.array(values, string_type), "id": pa.array(range(len(values)), pa.int32()),
                       "other": pa.array([f"payload {i * 7919}" for i in range(len(values))], string_type)})
     path = tmp_path / "strings.parquet"
     if writer == "pyarrow":
-        # Payload pages end at other rows than the filtered ones.
-        pq.write_table(table, path, use_dictionary=False, max_rows_per_page=333, write_batch_size=37,
+        # Small pages of three widths end at different rows, so one filter batch spans several.
+        pq.write_table(table, path, use_dictionary=False, data_page_size=1500, write_batch_size=37,
                        column_encoding={"s": "DELTA_LENGTH_BYTE_ARRAY", "other": "DELTA_LENGTH_BYTE_ARRAY"})
     else:
         import duckdb
@@ -60,4 +61,9 @@ def test_filters_on_delta_length_strings(tmp_path, writer, string_type, nullable
             assert got["id"].to_pylist() == rows, condition
             assert got["other"].to_pylist() == [f"payload {i * 7919}" for i in rows], condition
             got = pa.table(session.sql(f"SELECT s, id FROM t WHERE {condition}").collect())
+            assert got["s"].to_pylist() == [values[i] for i in rows], condition
+            # The second filter starts from the rows that the first one left.
+            rows = [i for i in rows if "7" in str(i * 7919)]
+            got = pa.table(session.sql(f"SELECT s, id FROM t WHERE other LIKE '%7%' AND {condition}").collect())
+            assert got["id"].to_pylist() == rows, condition
             assert got["s"].to_pylist() == [values[i] for i in rows], condition

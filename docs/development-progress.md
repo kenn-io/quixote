@@ -2220,8 +2220,9 @@ The reader decoded such a page into new buffers and copied each batch out of
 them, and it could not filter on the page. It now decodes lengths batch by
 batch, copies each batch once and filters on the page.
 
-`69e9213d` against this change on one socket of a quiet dual 64-core EPYC 7763
-host, `-O2`, warm page cache, all answers verified. Each round sums the
+`69e9213d` against the same commit with only this change (`6b5d5514`), on one
+socket of a quiet dual 64-core EPYC 7763 host, `-O2`, warm page cache, all
+answers verified. Each round sums the
 per-query medians of three runs. The table gives the median of three alternating
 rounds, with the lowest and highest:
 
@@ -2232,12 +2233,16 @@ rounds, with the lowest and highest:
 | TPC-H SF 10, 22 queries | V2 | 1.82 s (1.80 to 1.84) | 1.77 s (1.77 to 1.78) |
 | TPC-H SF 10, 22 queries | current | 1.77 s (1.76 to 1.77) | 1.75 s (1.74 to 1.77) |
 
-The eight ClickBench queries that read `URL` or `Referer` (Q20 to Q23, Q27,
-Q28, Q33, Q34) take 159.1 s on one thread on the V2 files before and 132.8 s
-after. They take 118.8 s on the current files, before and after. At 64 threads
-the V2 files cost 5.2 s of wall time in these queries, far more than the extra
-40 s of one-thread work would explain. Most of the rest is page faults: each
-30 MB page is unpacked into a fresh buffer, for V1 files from DuckDB as well.
+Eight ClickBench queries scan all of `URL` or `Referer` (Q20 to Q23, Q27, Q28,
+Q33, Q34). On one thread they took 159.1 s on the V2 files and now take 132.8 s.
+On the current files they take 118.8 s with either build.
+
+Decoding was not the main cost at 64 threads. Before this change, the V2 files
+added 40 s of work to these queries on one thread, which 64 threads could share
+in under a second, but they added 5.2 s of wall time. Much of the difference is
+page faults. DuckDB writes one page for each row group, and each `URL` page of
+about 34 MB is unpacked into a fresh buffer. V1 files from DuckDB have the same
+problem, and this change does not solve it.
 
 Borrowing the bytes from the page measured the same as copying them once, and a
 `LIMIT 100` result would have kept the whole page. Not measured on Apple
