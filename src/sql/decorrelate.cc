@@ -569,12 +569,16 @@ void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const Sel
   bool star = false;
   auto items = check_items ? ExpandSelectStars(sel.items, inner_cols) : sel.items;
   if (items.empty()) Fail(sel.pos, "SELECT list cannot be empty");
+  // ORDER BY may use the names the query gives, not those a star brings along.
+  for (const auto& it : sel.items) {
+    if (!it.alias.empty()) aliases.insert(detail::FoldAscii(it.alias));
+    for (const auto& name : it.replace) aliases.insert(detail::FoldAscii(name));
+  }
   for (auto& it : items) {
     // A star names its columns physically, which binding takes as already checked for a group.
     if (aggregate && it.expr.kind == ExprKind::Column &&
         std::ranges::find(inner_cols, it.expr.physical, &ColumnRef::physical) != inner_cols.end())
       it.expr.physical.clear();
-    if (!it.alias.empty()) aliases.insert(detail::FoldAscii(it.alias));
     star = star || it.expr.kind == ExprKind::Star;
     if (check_items) check_no_unresolved_window(check_no_unresolved_window, it.expr);
     if (!check_items || it.expr.kind == ExprKind::Star || ContainsSubquery(it.expr)) continue;

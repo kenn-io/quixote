@@ -1299,14 +1299,14 @@ class Parser {
     return AtKw("select", k) || AtKw("with", k) || AtKw("values", k) || AtFromFirst(k) || AtTableStatement(k);
   }
 
-  // Whether token k is a word that goes on with an expression or a clause, so that the
-  // word before it is a column or table called "from" or "table".
+  // Whether token k is an operator or starts a join or alias, so that the word before it
+  // is a column or table called "from" or "table".
   bool AtContinuation(size_t k) const {
-    const auto& t = Peek(k);
-    return t.kind == TokKind::Ident &&
-           (IsAliasStopKeyword(t.folded) || AtKw("is", k) || AtKw("isnull", k) || AtKw("notnull", k) ||
-            AtKw("not", k) || AtKw("in", k) || AtKw("like", k) || AtKw("ilike", k) || AtKw("between", k) ||
-            AtKw("similar", k));
+    static const std::unordered_set<std::string_view> words = {
+        "and", "or", "not", "is", "isnull", "notnull", "in", "like", "ilike", "between", "similar", "as",
+        "join", "inner", "left", "right", "full", "cross", "semi", "anti", "natural",
+    };
+    return Peek(k).kind == TokKind::Ident && words.count(Peek(k).folded) > 0;
   }
 
   // FROM and a table, a file, or a parenthesis.

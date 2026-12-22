@@ -935,6 +935,11 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
       out_proj.push_back(Coalesce({std::move(l_cast), std::move(r_cast)}).Alias(merged_p));
       out_cols.push_back({"", "", up.display_name, detail::FoldAscii(up.display_name), merged_p, up.common, true, false,
                           merged_untyped, std::move(merged_params)});
+      for (const ColumnRef* side : {&lc, &rc}) {
+        auto& behind = out_cols.back().merged_from;
+        if (side->merged_from.empty()) behind.push_back(side->physical);
+        else behind.insert(behind.end(), side->merged_from.begin(), side->merged_from.end());
+      }
     }
     const bool left_nulls = (ref.join_type == JoinType::Right || ref.join_type == JoinType::Full);
     const bool right_nulls = (ref.join_type == JoinType::Left || ref.join_type == JoinType::Full);
@@ -1179,18 +1184,15 @@ std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& i
       };
       // A column that USING merged goes when every column behind it does.
       auto merged_from_excluded = [&](const ColumnRef& c) {
-        bool any = false;
-        for (const auto& source : cols) {
-          if (!source.hidden || source.folded_qualifier.empty() || source.folded_name != c.folded_name) continue;
-          if (!exclude(source)) return false;
-          any = true;
-        }
-        return any && c.folded_qualifier.empty();
+        return !c.merged_from.empty() && std::ranges::all_of(c.merged_from, [&](const std::string& physical) {
+          const auto source = std::ranges::find(cols, physical, &ColumnRef::physical);
+          return source != cols.end() && exclude(*source);
+        });
       };
       for (const auto& c : cols) {
         if (!fq.empty() && c.folded_qualifier != fq) continue;
         if (!c.hidden || !fq.empty()) ++matched;
-        if (exclude(c) || (!it.exclude.empty() && !c.hidden && merged_from_excluded(c))) continue;
+        if (exclude(c) || merged_from_excluded(c)) continue;
         // alias.* keeps that input's own columns, including USING keys that the
         // unqualified star shows once as merged columns.
         if (c.hidden && fq.empty()) continue;

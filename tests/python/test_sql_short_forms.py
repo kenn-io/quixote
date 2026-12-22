@@ -61,6 +61,11 @@ def check(session, duck, sql, names, want):
     # USING shows one merged k. It goes only when both of the columns behind it do.
     ("SELECT * EXCLUDE (u.k) FROM t LEFT JOIN u USING (k) WHERE t.k = 3", ["k", "v", "w", "n"], [(3, None, None, None)]),
     ("SELECT * EXCLUDE (t.k, u.k) FROM t JOIN u USING (k) WHERE w = 100", ["v", "w", "n"], [(10, 100, "x")]),
+    ("SELECT * EXCLUDE (u.k) FROM (SELECT k, v FROM t) JOIN u USING (k) WHERE w = 100", ["k", "v", "w", "n"],
+     [(1, 10, 100, "x")]),
+    ("SELECT * EXCLUDE (t.k, u.k) FROM (SELECT 99 AS k), (t JOIN u USING (k)) WHERE w = 100", ["k", "v", "w", "n"],
+     [(99, 10, 100, "x")]),
+    ("SELECT * EXCLUDE (t.k, u.k, one.k) FROM t JOIN u USING (k) JOIN one USING (k)", ["v", "w", "n"], [(10, 100, "x")]),
     # A star may select nothing when something else is selected.
     ("SELECT * EXCLUDE (k), 7 AS x FROM one", ["x"], [(7,)]),
     ("SELECT one.* EXCLUDE (k), 7 AS x FROM one", ["x"], [(7,)]),
@@ -85,6 +90,14 @@ def check(session, duck, sql, names, want):
 ])
 def test_sql_star_modifiers(session, duck, sql, names, want):
     check(session, duck, sql, names, want)
+
+
+def test_sql_exclude_keeps_a_merged_column_with_a_source_left(session):
+    # DuckDB returns the same values but moves k to the place of the column that is left.
+    for sql in ("SELECT * EXCLUDE (t.k) FROM t JOIN u USING (k) WHERE w = 100",
+                "SELECT * EXCLUDE (t.k, u.k) FROM t JOIN u USING (k) JOIN one USING (k)"):
+        got = pa.table(session.sql(sql).collect())
+        assert (got.column_names, rows(got)) == (["k", "v", "w", "n"], [(1, 10, 100, "x")]), sql
 
 
 @pytest.mark.parametrize("sql, message", [
@@ -112,6 +125,12 @@ def test_sql_star_modifier_errors(session, sql, message):
         session.sql(sql)
 
 
+@pytest.mark.parametrize("order", ["nope", "w + nope", "w + no_such_function(1)"])
+def test_sql_order_by_in_a_correlated_exists_is_checked(session, order):
+    with pytest.raises((ValueError, NotImplementedError), match="unknown column: nope|unknown SQL function"):
+        session.sql(f"SELECT k FROM t WHERE EXISTS (SELECT * FROM u WHERE u.k = t.k ORDER BY {order})")
+
+
 @pytest.mark.parametrize("star, message", [
     ("* EXCLUDE (nope)", "'nope' in EXCLUDE"),
     ("* REPLACE (1 AS nope)", "'nope' in REPLACE"),
@@ -134,6 +153,8 @@ def test_sql_star_in_a_correlated_exists_is_checked(session, star, message):
     ("SELECT k FROM t WHERE EXISTS (SELECT * EXCLUDE (n) REPLACE (w + t.v AS w) FROM u WHERE u.k = t.k) ORDER BY k",
      ["k"], [(1,), (2,)]),
     ("SELECT k FROM t WHERE EXISTS (SELECT u.* FROM u WHERE u.k = t.k) ORDER BY k", ["k"], [(1,), (2,)]),
+    ("SELECT k FROM t WHERE EXISTS (SELECT * EXCLUDE (k, n) REPLACE (sum(w) AS w) FROM u WHERE u.k = t.k ORDER BY w) "
+     "ORDER BY k", ["k"], [(1,), (2,), (3,)]),
     ("FROM t ORDER BY k", ["k", "v"], [(1, 10), (2, 20), (3, None)]),
     ("FROM t WHERE k > 1 ORDER BY k DESC LIMIT 1", ["k", "v"], [(3, None)]),
     ("FROM t SELECT v WHERE k = 1", ["v"], [(10,)]),
@@ -257,6 +278,13 @@ def test_sql_from_and_table_stay_column_names_in_parentheses(session, word):
         assert got.to_pydict() == {"x": want}, expr
     session.execute(f"CREATE TABLE sink ({word} BIGINT, b BOOLEAN); INSERT INTO sink ({word}, b) VALUES (4, TRUE)")
     assert rows(pa.table(session.sql("FROM sink").collect())) == [(4, True)]
+
+
+@pytest.mark.parametrize("name", ["filter", "format", "set", "over", "nulls"])
+def test_sql_from_first_in_parentheses_takes_any_table_name(session, name):
+    session.register(name, pa.table({"c": pa.array([5], pa.int64())}))
+    for sql in (f"SELECT * FROM (FROM {name}) x", f"SELECT * FROM (TABLE {name}) x", f"SELECT (FROM {name}) AS c"):
+        assert pa.table(session.sql(sql).collect()).to_pydict() == {"c": [5]}, sql
 
 
 def test_sql_copy_takes_a_from_first_query(session, tmp_path):

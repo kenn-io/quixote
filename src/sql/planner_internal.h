@@ -31,6 +31,9 @@ struct ColumnRef {
   // Parameter indices flowing through an unconstrained untyped-null column during inference.
   std::vector<size_t> untyped_params;
   bool renamed = false;          // repeats an earlier output name, so `name` has a suffix
+  // For a column that JOIN ... USING merged: the physical names of the columns behind it,
+  // which stay in the relation, hidden.
+  std::vector<std::string> merged_from;
 };
 
 // A declared primary key of one table reference, by physical column name: rows
