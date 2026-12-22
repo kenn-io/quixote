@@ -71,6 +71,12 @@ void DeltaDecoder::NextMiniBlock() {
   bit_offset_ = 0; mini_remaining_ = mini_values_;
 }
 
+std::span<const uint8_t> DeltaDecoder::End() const {
+  auto walk = *this;
+  for (auto left = remaining_ - first_; left; left -= std::min(left, mini_values_)) walk.NextMiniBlock();
+  return walk.input_;
+}
+
 uint64_t DeltaDecoder::Unpack(uint64_t bit) const {
   const auto shift = unsigned(bit % 8);
   const auto* data = packed_.data() + bit / 8;
