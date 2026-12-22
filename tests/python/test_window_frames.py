@@ -225,6 +225,28 @@ def test_decimal_keys_further_apart_than_128_bits():
     assert actual.to_pydict() == {"a": [1, 2, 3], "b": [1, 2, 3], "c": [1, 2, 2], "d": [3, 2, 1], "e": [1, 0, 0]}
 
 
+@pytest.mark.parametrize("scale, keys, frame, expected", [
+    # Distances that fall between two adjacent keys, on either side of zero.
+    (38, (0, 1), "9e-39 PRECEDING AND CURRENT ROW", [1, 1]),
+    (38, (0, 2), "CURRENT ROW AND 1.6e-38 FOLLOWING", [1, 1]),
+    (38, (0, 1, 2), "1.4e-38 FOLLOWING AND UNBOUNDED FOLLOWING", [1, 0, 0]),
+    (38, (0, 1, 2), "UNBOUNDED PRECEDING AND 1.4e-38 PRECEDING", [0, 0, 1]),
+    (38, (0, 1), "1e-300 FOLLOWING AND 1e300 FOLLOWING", [1, 0]),
+    # Keys can be almost 2e38 apart, and a distance below that still counts.
+    (0, (-9 * 10**37, 9 * 10**37), "1e38 PRECEDING AND CURRENT ROW", [1, 1]),
+    (0, (-9 * 10**37, 9 * 10**37), "1.7e38 PRECEDING AND CURRENT ROW", [1, 1]),
+    (0, (-9 * 10**37, 9 * 10**37), "1.8e38 PRECEDING AND CURRENT ROW", [1, 2]),
+    (0, (-9 * 10**37, 9 * 10**37), "1.79e38 PRECEDING AND 1.8e38 FOLLOWING", [2, 1]),
+    (0, (-9 * 10**37, 9 * 10**37), "1e39 PRECEDING AND CURRENT ROW", [1, 2]),
+])
+def test_floating_distances_between_wide_decimals_are_exact(scale, keys, frame, expected):
+    t = pa.table({"m": pa.array([Decimal(k).scaleb(-scale) for k in keys], pa.decimal128(38, scale))})
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        session.register("t", t)
+        result = session.sql(f"SELECT count(*) OVER (ORDER BY m RANGE BETWEEN {frame}) AS n FROM t ORDER BY m").collect()
+    assert pa.table(result)["n"].to_pylist() == expected
+
+
 def test_month_distance_from_the_first_representable_day():
     first = pa.array([-9223329600000000000, 0], pa.int64()).cast(pa.timestamp("ns"))
     with make_runtime() as runtime, qe.Session(runtime) as session:

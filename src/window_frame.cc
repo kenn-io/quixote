@@ -62,38 +62,44 @@ Int128 IntegerOffset(const ExprNode& literal) {
   return literal.type == Type::UInt64 ? Int128(static_cast<uint64_t>(literal.value)) : Int128(literal.value);
 }
 
+// A literal as digits * 10^-scale. A floating-point one stands for the shortest decimal
+// that names it, so 0.1 means a tenth, and its scale can be far from what a type allows.
+struct ExactOffset {
+  Int128 digits;
+  int scale;
+};
+ExactOffset DecimalDigits(const ExprNode& literal) {
+  if (literal.type.id() == TypeId::Decimal128) return {literal.decimal, literal.type.scale()};
+  if (!literal.type.is_floating()) return {IntegerOffset(literal), 0};
+  char text[32];
+  const auto number = FloatValue(literal.value, literal.type);
+  auto end = literal.type == Type::Float32
+      ? std::to_chars(text, std::end(text), static_cast<float>(number), std::chars_format::scientific).ptr
+      : std::to_chars(text, std::end(text), number, std::chars_format::scientific).ptr;
+  // -d.ddde-xx
+  auto* const mark = std::find(text, end, 'e');
+  int exponent = 0;
+  std::from_chars(mark[1] == '+' ? mark + 2 : mark + 1, end, exponent);
+  const auto* const point = std::find(text, mark, '.');
+  int64_t digits = 0;
+  std::from_chars(text, std::remove(text, mark, '.'), digits);
+  return {digits, (point == mark ? 0 : static_cast<int>(mark - point) - 1) - exponent};
+}
+
 // A distance between keys that are whole numbers of `key`'s units. The frame holds the
 // keys at least as far as its start and at most as far as its end, so a distance that
 // falls between two keys rounds up for a start and down for an end.
 FrameEdge ExactDistance(const ExprNode& literal, const Type& key, bool start) {
-  Int128 value = literal.type.id() == TypeId::Decimal128 ? literal.decimal : IntegerOffset(literal);
-  int scale = literal.type.id() == TypeId::Decimal128 ? literal.type.scale() : 0;
-  if (literal.type.is_floating()) {
-    const auto number = FloatValue(literal.value, literal.type);
-    // No two keys are this far apart.
-    if (std::fabs(number) >= 1e38) {
-      const auto far = number < 0 ? kInt128Min : kInt128Max;
-      return {FrameEdge::Offset, far, far};
-    }
-    // The shortest decimal that names the number: 0.1 means a tenth. A tiny one keeps
-    // 38 places, the most a key can have, and if nothing is left its sign still rounds.
-    char text[64];
-    const bool tiny = std::fabs(number) < 1e-20;
-    const auto end = tiny ? std::to_chars(text, std::end(text), number, std::chars_format::fixed, 38)
-        : literal.type == Type::Float32
-            ? std::to_chars(text, std::end(text), static_cast<float>(number), std::chars_format::fixed)
-            : std::to_chars(text, std::end(text), number, std::chars_format::fixed);
-    const auto parsed = ParseDecimal(std::string_view(text, size_t(end.ptr - text)));
-    if (number != 0 && !parsed.value)
-      return {FrameEdge::Offset, DivideRounding(number < 0 ? -1 : 1, 2, start)};
-    value = parsed.value;
-    scale = parsed.type.scale();
-  }
-  const int target = key.id() == TypeId::Decimal128 ? key.scale() : 0;
-  if (scale > target) return {FrameEdge::Offset, DivideRounding(value, DecimalPower(scale - target), start)};
-  const auto units = DecimalPower(target - scale);
-  if (Int128 distance; !__builtin_mul_overflow(value, units, &distance)) return {FrameEdge::Offset, distance};
-  return {FrameEdge::Offset, SaturatingMultiply(value / 2, units), SaturatingMultiply(value - value / 2, units)};
+  const auto [digits, scale] = DecimalDigits(literal);
+  const int shift = (key.id() == TypeId::Decimal128 ? key.scale() : 0) - scale;
+  const Int128 sign = (digits > 0) - (digits < 0);
+  // Past 38 places nothing is left of the digits but their sign, or no keys are that far apart.
+  if (shift < -38) return {FrameEdge::Offset, DivideRounding(sign, 2, start)};
+  if (shift < 0) return {FrameEdge::Offset, DivideRounding(digits, DecimalPower(-shift), start)};
+  if (shift > 38) return {FrameEdge::Offset, SaturatingMultiply(sign, kInt128Max), SaturatingMultiply(sign, kInt128Max)};
+  const auto units = DecimalPower(shift);
+  if (Int128 distance; !__builtin_mul_overflow(digits, units, &distance)) return {FrameEdge::Offset, distance};
+  return {FrameEdge::Offset, SaturatingMultiply(digits / 2, units), SaturatingMultiply(digits - digits / 2, units)};
 }
 
 FrameEdge BindEdge(const FrameBound& bound, WindowFrame::Unit unit, std::span<const Type> order, bool start) {
@@ -190,9 +196,10 @@ class ColumnCursor {
     return CellAt(type_, vector_, row - begin_);
   }
   // How many of the rows hold a value.
-  size_t CountValid(size_t begin, size_t end) {
+  size_t CountValid(size_t begin, size_t end, const Interrupt& interrupt) {
     size_t total = 0;
-    while (begin < end) {
+    for (const auto first = begin; begin < end;) {
+      if (begin != first) interrupt.Check();
       Seek(begin);
       const auto stop = std::min(end, begin_ + rows_);
       if (!vector_.validity) {
@@ -435,10 +442,10 @@ class CountWindow {
     rows_ = {row, row};
     count_ = 0;
   }
-  uint64_t Move(RowRange next, ColumnCursor& entering, ColumnCursor& leaving) {
+  uint64_t Move(RowRange next, const Interrupt& interrupt, ColumnCursor& entering, ColumnCursor& leaving) {
     if (next.begin >= rows_.end || next.end <= rows_.begin) Restart(next.begin);
-    count_ += leaving.CountValid(next.begin, rows_.begin) + entering.CountValid(rows_.end, next.end);
-    count_ -= leaving.CountValid(rows_.begin, next.begin) + entering.CountValid(next.end, rows_.end);
+    count_ += leaving.CountValid(next.begin, rows_.begin, interrupt) + entering.CountValid(rows_.end, next.end, interrupt);
+    count_ -= leaving.CountValid(rows_.begin, next.begin, interrupt) + entering.CountValid(next.end, rows_.end, interrupt);
     rows_ = next;
     return count_;
   }
@@ -659,7 +666,7 @@ class CountInFrame : public FrameFunction {
         [&](size_t i) {
           uint64_t count = 0;
           for (size_t part = 0; part < input.frames.parts; ++part)
-            count += counts_[part].Move(input.frames.ranges[part][i], entering, leaving);
+            count += counts_[part].Move(input.frames.ranges[part][i], input.interrupt, entering, leaving);
           output.Set(i, count);
         });
     return output.Finish();
@@ -839,7 +846,7 @@ class FoldInFrame : public FrameFunction {
             const auto range = input.frames.ranges[part][i];
             const auto folded = folds_[part].Move(range, input.interrupt, load);
             value = part ? Fold::Fold(value, folded) : folded;
-            if constexpr (kCounts) count += counts_[part].Move(range, entering, leaving);
+            if constexpr (kCounts) count += counts_[part].Move(range, input.interrupt, entering, leaving);
           }
           emit(i, value, count);
         });

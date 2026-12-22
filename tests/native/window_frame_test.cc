@@ -176,10 +176,13 @@ void DistinctFrameExceedsBudget() {
 void CancelledFrameStops() {
   using namespace quixote::detail;
   const Schema schema{{{"v", Type::Int64, false, {}}}, {}};
-  std::vector<Cell> values;
-  for (int64_t i = 0; i < 9000; ++i) values.push_back(i);
-  const std::vector<Batch> batches{FixtureBatch(schema, {values})};
-  const std::vector<size_t> starts{0}, peers{0, values.size()}, partitions{0, 1};
+  std::vector<Batch> batches;
+  for (int64_t b = 0; b < 2; ++b) {
+    std::vector<Cell> values;
+    for (int64_t i = 0; i < 4500; ++i) values.push_back(b * 4500 + i);
+    batches.push_back(FixtureBatch(schema, {values}));
+  }
+  const std::vector<size_t> starts{0, 4500}, peers{0, 9000}, partitions{0, 1};
   auto runtime = MakeTestRuntime({1, 1, 32 << 20});
   Session session(runtime, 16 << 20);
   const auto v = Col("v");
@@ -202,9 +205,7 @@ void CancelledFrameStops() {
         return cancel ? InvokeResult::Cancelled : InvokeResult::Finished;
       });
       try { query->Wait(); } catch (const EngineError&) {}
-      // Counting reads validity in bulk, so it has nothing to interrupt.
-      const bool counts = plan->window->functions.front().op == Op::Count;
-      CHECK(error == (cancel && !counts ? std::optional(ErrorCode::Cancelled) : std::nullopt));
+      CHECK(error == (cancel ? std::optional(ErrorCode::Cancelled) : std::nullopt));
       CHECK(bytes.has_value() == !error.has_value());
     }
   }
