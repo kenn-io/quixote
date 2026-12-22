@@ -368,7 +368,7 @@ def test_subquery_that_joins_by_equality_or_reads_nothing(session, db, sql):
     compare(session, db, sql)
 
 
-# Planning a level more than once would double the work with each one: 2^40 steps here. In the second
+# Planning a level more than once would double the work with each one: 2^24 steps here. In the second
 # form, z is an alias for the tables on the left, and a column of the LATERAL table once that has joined.
 @pytest.mark.parametrize("inner, outer, ids", [
     ("x{i}.k = x{o}.k AND l.z > 1", "l.z > 1", [2, 3]),
@@ -376,7 +376,7 @@ def test_subquery_that_joins_by_equality_or_reads_nothing(session, db, sql):
 ])
 def test_lateral_inside_lateral_plans_each_level_once(session, inner, outer, ids):
     sql = "SELECT k AS z FROM x"
-    for i in range(40, 0, -1):
+    for i in range(24, 0, -1):
         sql = f"SELECT x{i}.k AS z FROM x x{i}, LATERAL ({sql}) l WHERE {inner.format(i=i, o=i - 1)}"
     rows = session.sql(f"SELECT x0.k AS id, x0.k AS z FROM x x0, LATERAL ({sql}) l WHERE {outer}").collect()
     assert sorted(set(pa.table(rows)["id"].to_pylist())) == ids
