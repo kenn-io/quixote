@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: MIT
 #include <quixote/interchange.h>
 #include <quixote/sql.h>
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <iostream>
 #include <optional>
 #include <string_view>
 
 using namespace quixote;
+
+// SQL names that differ only in case are the same name.
+bool SameName(std::string_view a, std::string_view b) {
+  return std::ranges::equal(a, b, [](unsigned char x, unsigned char y) { return std::tolower(x) == std::tolower(y); });
+}
 
 int main() {
   auto runtime = Runtime::Make({2, 1, 64 * 1024 * 1024});
@@ -15,7 +22,7 @@ int main() {
   // from Session::FromSource. This one knows a single table.
   session.RegisterCatalog("shop", [&session](std::string_view schema, std::string_view table) -> std::optional<Query> {
     std::cout << "lookup: " << schema << '.' << table << '\n';
-    if (schema != "eu" || table != "orders") return std::nullopt;
+    if (!SameName(schema, "eu") || !SameName(table, "orders")) return std::nullopt;
     return session.Sql("SELECT * FROM (VALUES (1, 20), (2, 35)) AS t(id, amount)");
   });
 

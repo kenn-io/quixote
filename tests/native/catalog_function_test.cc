@@ -187,9 +187,28 @@ void AStatementLooksANameUpOnce() {
   f.host.TakeCalls();
   f.session.Execute("SELECT 1 FROM feedback.public.reviews; SELECT 1 FROM feedback.public.reviews");
   CHECK(f.host.TakeCalls().size() == 2);
-  // A name that is not there is asked for once, too.
-  FAILS_WITH("unknown table", f.session.Sql("SELECT 1 FROM feedback.public.none a, feedback.public.none b"));
-  CHECK(f.host.TakeCalls().size() == 1);
+}
+
+// One query answers for every reference, also a query that gives other rows, or none,
+// when it runs again.
+void ReferencesShareAnyQuery() {
+  Fixture f;
+  const auto rows = [&] { return f.session.FromTable(Reviews({1, 2, 3, 4}, {4, 3, 2, 1})); };
+  f.host.tables["q.once"] = [&] {
+    return f.session.FromSource(std::make_shared<Counting>(kReviews, std::vector<std::size_t>{0, 1}, 1));
+  };
+  f.host.tables["q.limited"] = [&] { return rows().Limit(2); };
+  f.host.tables["q.ranked"] = [&] {
+    return rows().Window({}, {{"rating"}}, {RowNumber().Alias("n")}).Select({Col("id"), Col("n").Alias("rating")});
+  };
+  f.session.Execute("CREATE TABLE copy AS SELECT * FROM feedback.public.reviews WHERE id = 0");
+  for (const auto& [table, count] : {std::pair{"once", 2}, {"limited", 2}, {"ranked", 4}}) {
+    const auto name = std::string("feedback.q.") + table;
+    CHECK(f.Run("SELECT count(*) FROM " + name + " a JOIN " + name + " b ON a.id = b.id") == Cells{count});
+    CHECK(f.Run("SELECT count(*) FROM (SELECT id FROM " + name + " UNION ALL SELECT id FROM " + name + ")") ==
+          Cells{2 * count});
+    CHECK(f.session.Execute("INSERT INTO copy SELECT * FROM " + name).rows_affected == count);
+  }
 }
 
 struct ProviderError : std::runtime_error {
@@ -344,8 +363,11 @@ void FunctionsLiveInTheSessionAlone() {
     next = nullptr;
     CHECK(Reentrant::destroyed == before + 1);
   }
-  const int before = Reentrant::destroyed;
+  int before = Reentrant::destroyed;
   session.Close();
+  CHECK(Reentrant::destroyed == before + 1);
+  before = Reentrant::destroyed;
+  FAILS_WITH("closed", session.RegisterCatalog("c", Holding(session)));
   CHECK(Reentrant::destroyed == before + 1);
 }
 
@@ -385,6 +407,21 @@ void LookupsHoldNoLock() {
     return f.session.Sql("SELECT id FROM found");
   });
   CHECK(f.Run("SELECT id FROM own.s.t") == Cells{3});
+
+  // Closing does not wait for a call that runs either.
+  std::latch inside{1}, closed{1};
+  f.session.RegisterCatalog("slow", [&](auto, auto) {
+    inside.count_down();
+    closed.wait();
+    return f.session.FromTable(Reviews({2}, {2}));
+  });
+  std::optional<Query> late;
+  std::thread last([&] { late = f.session.Sql("SELECT id FROM slow.s.t"); });
+  inside.wait();
+  f.session.Close();
+  closed.count_down();
+  last.join();
+  FAILS_WITH("closed", late->Collect());
 }
 
 void CyclesAreReported() {
@@ -399,6 +436,20 @@ void CyclesAreReported() {
   f.session.Execute("CREATE TEMP VIEW through AS SELECT id FROM feedback.s.viewed");
   f.host.tables["s.viewed"] = sql("SELECT id FROM through");
   FAILS_WITH("cyclic", f.session.Sql("SELECT * FROM through"));
+  // A function that renews its own registration is still the same catalog.
+  Resolve renewing = [&](auto, auto) -> std::optional<Query> {
+    f.session.RegisterCatalog("renewed", renewing);
+    return f.session.Sql("SELECT * FROM renewed.s.t");
+  };
+  f.session.RegisterCatalog("renewed", renewing);
+  FAILS_WITH("cyclic", f.session.Sql("SELECT * FROM renewed.s.t"));
+  // The same name in another session is another table.
+  Session other(f.runtime, 16 << 20);
+  other.RegisterCatalog("feedback", [&](auto, auto) { return other.FromTable(Reviews({1, 2}, {1, 2})); });
+  f.host.tables["s.copied"] = [&] {
+    return f.session.FromTable(other.Sql("SELECT * FROM feedback.s.copied").Collect());
+  };
+  CHECK(f.Run("SELECT count(*) FROM feedback.s.copied") == Cells{2});
   // Nesting without a cycle is fine, also right after a failure.
   f.host.tables["s.b"] = sql("SELECT * FROM feedback.public.reviews");
   CHECK(f.Run("SELECT count(*) FROM feedback.s.a") == Cells{3});
@@ -408,7 +459,8 @@ void CyclesAreReported() {
 int main() {
   const std::pair<const char*, void (*)()> tests[]{
       {"qualified names", QualifiedNamesReachTheCatalog}, {"other names", OtherNamesNeverReachIt},
-      {"one lookup", AStatementLooksANameUpOnce},         {"errors", ErrorsStayApart},
+      {"one lookup", AStatementLooksANameUpOnce},         {"any query", ReferencesShareAnyQuery},
+      {"errors", ErrorsStayApart},
       {"views", ViewsLookNamesUpWhenRead},                {"writes", WritesAreRefused},
       {"registration", RegistrationRules},                {"lifetime", FunctionsLiveInTheSessionAlone},
       {"no lock", LookupsHoldNoLock},                     {"cycles", CyclesAreReported},

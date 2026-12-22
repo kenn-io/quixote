@@ -197,7 +197,7 @@ struct PlannerState {
   // What this statement has found in host catalogs, by case-folded catalog, schema and
   // table. References to one table must read one query, so every planner state of a
   // statement shares this.
-  using HostTables = std::map<std::array<std::string, 3>, std::optional<detail::StoredCatalogObject>>;
+  using HostTables = std::map<std::array<std::string, 3>, detail::StoredCatalogObject>;
   std::shared_ptr<HostTables> host_tables = std::make_shared<HostTables>();
   uint64_t next_col_id = 0;
   std::vector<std::vector<CteEntry>> cte_stack;

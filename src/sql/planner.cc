@@ -446,37 +446,36 @@ namespace {
 // The host tables that the current thread is looking up, the innermost first. A host may
 // plan SQL to answer, and that SQL may read its catalog again.
 struct ActiveLookup {
-  const detail::CatalogFunction* function;
+  const Session* session;
   const PlannerState::HostTables::key_type* key;
   const ActiveLookup* outer;
 };
 thread_local const ActiveLookup* active_lookup = nullptr;
 
-// Asks the host for `ref`, once per statement. Returns nothing if there is no such table.
-// An error of the host reaches the caller as it is.
-const std::optional<detail::StoredCatalogObject>& LookUpHostTable(PlannerState& st, const TableRefAst& ref,
-                                                                  const detail::CatalogFunction& function) {
+// Asks the host for `ref`, once per statement. An error of the host reaches the caller as it is.
+const detail::StoredCatalogObject& LookUpHostTable(PlannerState& st, const TableRefAst& ref,
+                                                   const detail::CatalogFunction& function) {
   const PlannerState::HostTables::key_type key{detail::FoldAscii(ref.catalog), detail::FoldAscii(ref.schema),
                                                detail::FoldAscii(ref.name)};
   if (const auto found = st.host_tables->find(key); found != st.host_tables->end()) return found->second;
   const auto display = ref.catalog + "." + ref.schema + "." + ref.name;
   for (auto* lookup = active_lookup; lookup; lookup = lookup->outer)
-    if (lookup->function == &function && *lookup->key == key) Fail(ref.pos, "cyclic catalog lookup: " + display);
+    if (lookup->session == &st.session && *lookup->key == key) Fail(ref.pos, "cyclic catalog lookup: " + display);
   struct Scope {
     explicit Scope(const ActiveLookup& lookup) { active_lookup = &lookup; }
     ~Scope() { active_lookup = active_lookup->outer; }
   };
   std::optional<Query> query;
   {
-    const ActiveLookup lookup{&function, &key, active_lookup};
+    const ActiveLookup lookup{&st.session, &key, active_lookup};
     const Scope scope(lookup);
     query = function(ref.schema, ref.name);
   }
-  if (query && !detail::QueryAccess::BelongsTo(st.session, *query))
+  if (!query) Fail(ref.pos, "unknown table or view: " + display);
+  if (!detail::QueryAccess::BelongsTo(st.session, *query))
     Fail(ref.pos, "table '" + display + "' does not belong to this session");
-  auto& result = (*st.host_tables)[key];
-  if (query) result.emplace(detail::StoredCatalogObject{ref.catalog, ref.schema, ref.name, detail::QueryCatalogEntry{*query}});
-  return result;
+  return st.host_tables->emplace(key, detail::StoredCatalogObject{ref.catalog, ref.schema, ref.name,
+                                                                  detail::QueryCatalogEntry{*query}}).first->second;
 }
 }  // namespace
 
@@ -562,9 +561,7 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
     if (!host) Fail(ref.pos, "unknown catalog: " + ref.catalog);
     if (!st.allow_temp_in_view)
       Fail(ref.pos, "persistent view cannot reference catalog: " + ref.catalog + "; use CREATE TEMP VIEW");
-    if (const auto& obj = LookUpHostTable(st, ref, *host))
-      return ExpandStoredObject(st, *obj, true, disp_qual, aliases, ref.pos);
-    Fail(ref.pos, "unknown table or view: " + ref.catalog + "." + ref.schema + "." + ref.name);
+    return ExpandStoredObject(st, LookUpHostTable(st, ref, *host), true, disp_qual, aliases, ref.pos);
   }
   if (auto obj = st.catalog.FindMain(ref.schema, ref.name)) {
     return ExpandStoredObject(st, *obj, false, disp_qual, aliases, ref.pos);
