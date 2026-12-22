@@ -2,7 +2,7 @@
 type: Guide
 title: "Contribute with your coding agent"
 description: "Set up Quixote and contribute changes using coding agents, tests, and measurements."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:42:53Z" }
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:44:21Z" }
 ---
 
 # Contribute with your coding agent
@@ -26,13 +26,13 @@ Two areas need the most work right now:
 
 - **Closing the remaining SQL gap to hand-written plans.** Quixote runs
   DuckDB's unmodified TPC-H SQL with correct answers. It finishes all 22 SF 100
-  queries inside the 8 GiB per-query budget in 16.15 s at 64 cores with 2.7 GiB
-  peak memory, compared with 11.97 s and 2.5 GiB peak for the hand-written plans
-  in `benchmarks/tpch/` (#119). The largest remaining gaps are Q18, Q21, Q17,
+  queries inside the 8 GiB per-query budget in 13.01 s at 64 cores with 1.8 GiB
+  peak memory, compared with 10.71 s and 1.4 GiB peak for the hand-written plans
+  in `benchmarks/tpch/` (#119). The largest remaining gaps are Q18, Q21, Q07,
   and Q20, along with multi-key `GROUP BY` performance (#148).
 - **Scaling past 32 cores.**
-  [docs/development-progress.md](docs/development-progress.md) and open issues
-  (#120, #121, #151) list the queries and waits that still leave cores idle.
+  [docs/development-progress.md](docs/development-progress.md) and open issue
+  #151 list the queries and waits that still leave cores idle.
 
 Comment on an issue before you start so two agents do not spend tokens on the
 same work.
@@ -96,9 +96,9 @@ uv run benchmarks/tpch/run.py --scale 10
 ```
 
 This command builds Quixote with release flags, generates the data, checks every
-answer, and times four engines. The
-[benchmarks page](https://quixote.sh/benchmarks/) explains how the published
-numbers were measured.
+answer, and times five engines by default: Quixote, Polars, DuckDB, Acero, and
+DataFusion. The [benchmarks page](https://quixote.sh/benchmarks/) explains how
+the published numbers were measured.
 
 ## License
 
