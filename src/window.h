@@ -7,8 +7,9 @@ struct FrameEdge {
   enum Kind : uint8_t { Unbounded, CurrentRow, Offset } kind = Unbounded;
   // For an offset, positive after the current row in sort order. A distance counts rows,
   // peer groups or units of an exact order key, `real` applies to a floating-point key,
-  // and a date or timestamp key that moves by calendar months has `months` alone.
-  Int128 distance = 0;
+  // and a date or timestamp key that moves by calendar months has `months` alone. Decimal
+  // keys can lie further apart than 128 bits hold, so `beyond` is the rest of such a distance.
+  Int128 distance = 0, beyond = 0;
   double real = 0;
   int64_t months = 0;
 };

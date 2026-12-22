@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include "quixote/batch.h"
 #include "quixote/expression.h"
@@ -42,7 +43,9 @@ struct SortKey {
 struct FrameBound {
   FrameBound() = default;
   FrameBound(std::nullopt_t) {}
-  FrameBound(std::integral auto rows) : offset(Lit(static_cast<int64_t>(rows))) {}
+  template <std::integral T>
+  FrameBound(T rows)
+      : offset(std::is_unsigned_v<T> ? LitUInt64(static_cast<uint64_t>(rows)) : Lit(static_cast<int64_t>(rows))) {}
   // A distance in the order key: an integer, decimal or floating-point literal.
   FrameBound(Expr literal) : offset(std::move(literal)) {}
   // A distance between dates, timestamps or times, such as {-1, "month"}.

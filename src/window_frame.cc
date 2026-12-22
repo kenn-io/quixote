@@ -50,8 +50,8 @@ FrameEdge BindInterval(int64_t count, const std::string& unit, const Type& key, 
   if (it->months) {
     if (key.is_time()) throw EngineError(ErrorCode::Type, "a time order key has no " + unit + " offset");
     const auto months = SaturatingMultiply(count, it->months);
-    return {FrameEdge::Offset, 0, 0,
-            static_cast<int64_t>(std::clamp<Int128>(months, -kMonthLimit, kMonthLimit))};
+    return {.kind = FrameEdge::Offset,
+            .months = static_cast<int64_t>(std::clamp<Int128>(months, -kMonthLimit, kMonthLimit))};
   }
   const Int128 tick_nanos = key.is_date() ? Int128(kDay) * 1000 / TicksPerDay(key)
                                           : Int128(1'000'000'000 / TicksPerSecond(key.unit()));
@@ -65,13 +65,16 @@ Int128 IntegerOffset(const ExprNode& literal) {
 // A distance between keys that are whole numbers of `key`'s units. The frame holds the
 // keys at least as far as its start and at most as far as its end, so a distance that
 // falls between two keys rounds up for a start and down for an end.
-Int128 ExactDistance(const ExprNode& literal, const Type& key, bool start) {
+FrameEdge ExactDistance(const ExprNode& literal, const Type& key, bool start) {
   Int128 value = literal.type.id() == TypeId::Decimal128 ? literal.decimal : IntegerOffset(literal);
   int scale = literal.type.id() == TypeId::Decimal128 ? literal.type.scale() : 0;
   if (literal.type.is_floating()) {
     const auto number = FloatValue(literal.value, literal.type);
     // No two keys are this far apart.
-    if (std::fabs(number) >= 1e38) return number < 0 ? kInt128Min : kInt128Max;
+    if (std::fabs(number) >= 1e38) {
+      const auto far = number < 0 ? kInt128Min : kInt128Max;
+      return {FrameEdge::Offset, far, far};
+    }
     // The shortest decimal that names the number: 0.1 means a tenth. A tiny one keeps
     // 38 places, the most a key can have, and if nothing is left its sign still rounds.
     char text[64];
@@ -81,13 +84,16 @@ Int128 ExactDistance(const ExprNode& literal, const Type& key, bool start) {
             ? std::to_chars(text, std::end(text), static_cast<float>(number), std::chars_format::fixed)
             : std::to_chars(text, std::end(text), number, std::chars_format::fixed);
     const auto parsed = ParseDecimal(std::string_view(text, size_t(end.ptr - text)));
-    if (number != 0 && !parsed.value) return DivideRounding(number < 0 ? -1 : 1, 2, start);
+    if (number != 0 && !parsed.value)
+      return {FrameEdge::Offset, DivideRounding(number < 0 ? -1 : 1, 2, start)};
     value = parsed.value;
     scale = parsed.type.scale();
   }
   const int target = key.id() == TypeId::Decimal128 ? key.scale() : 0;
-  if (scale <= target) return SaturatingMultiply(value, DecimalPower(target - scale));
-  return DivideRounding(value, DecimalPower(scale - target), start);
+  if (scale > target) return {FrameEdge::Offset, DivideRounding(value, DecimalPower(scale - target), start)};
+  const auto units = DecimalPower(target - scale);
+  if (Int128 distance; !__builtin_mul_overflow(value, units, &distance)) return {FrameEdge::Offset, distance};
+  return {FrameEdge::Offset, SaturatingMultiply(value / 2, units), SaturatingMultiply(value - value / 2, units)};
 }
 
 FrameEdge BindEdge(const FrameBound& bound, WindowFrame::Unit unit, std::span<const Type> order, bool start) {
@@ -119,13 +125,13 @@ FrameEdge BindEdge(const FrameBound& bound, WindowFrame::Unit unit, std::span<co
         : literal.type.id() == TypeId::Decimal128
             ? static_cast<double>(literal.decimal) / static_cast<double>(DecimalPower(literal.type.scale()))
             : static_cast<double>(IntegerOffset(literal));
-    return {FrameEdge::Offset, 0, real};
+    return {.kind = FrameEdge::Offset, .real = real};
   }
   if (key.is_date() && integer) return {FrameEdge::Offset, SaturatingMultiply(IntegerOffset(literal), TicksPerDay(key))};
   if (!key.integer_bits() && key.id() != TypeId::Decimal128)
     throw EngineError(ErrorCode::Type, "a RANGE frame offset of this type does not fit an order key of type " +
                                        key.ToString());
-  return {FrameEdge::Offset, ExactDistance(literal, key, start)};
+  return ExactDistance(literal, key, start);
 }
 }  // namespace
 
@@ -358,8 +364,11 @@ class FrameBounds {
       return walk([&](size_t at) { return FloatCompare(keys.Get<double>(at), target); });
     }
     const auto key = keys.Get<Int128>(row);
+    const auto step = [&](Int128 from, Int128 distance) {
+      return SaturatingAdd(from, direction < 0 ? SaturatingMultiply(distance, -1) : distance);
+    };
     const auto target = edge.months ? AddMonths(static_cast<int64_t>(key), direction * edge.months)
-        : SaturatingAdd(key, direction < 0 ? SaturatingMultiply(edge.distance, -1) : edge.distance);
+                                    : step(step(key, edge.distance), edge.beyond);
     return walk([&](size_t at) {
       const auto value = keys.Get<Int128>(at);
       return (value > target) - (value < target);

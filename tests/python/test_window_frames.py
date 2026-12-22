@@ -213,6 +213,18 @@ def test_range_offsets_of_any_type_and_size_match_duckdb(duck):
         assert actual.to_pydict() == {"a": [1, 2, 2], "b": [3, 2, 1]}
 
 
+def test_decimal_keys_further_apart_than_128_bits():
+    keys = [Decimal("-0.99"), Decimal("-0.5"), Decimal("0.99")]
+    t = pa.table({"m": pa.array(keys, pa.decimal128(38, 38))})
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        session.register("t", t)
+        actual = pa.table(session.sql("""SELECT count(*) OVER (ORDER BY m RANGE 2 PRECEDING) AS a,
+            count(*) OVER (ORDER BY m RANGE 1.98 PRECEDING) AS b, count(*) OVER (ORDER BY m RANGE 1.97 PRECEDING) AS c,
+            count(*) OVER (ORDER BY m DESC RANGE 1.98 PRECEDING) AS d,
+            count(*) OVER (ORDER BY m RANGE BETWEEN 1.98 FOLLOWING AND 1e50 FOLLOWING) AS e FROM t ORDER BY t.m""").collect())
+    assert actual.to_pydict() == {"a": [1, 2, 3], "b": [1, 2, 3], "c": [1, 2, 2], "d": [3, 2, 1], "e": [1, 0, 0]}
+
+
 def test_month_distance_from_the_first_representable_day():
     first = pa.array([-9223329600000000000, 0], pa.int64()).cast(pa.timestamp("ns"))
     with make_runtime() as runtime, qe.Session(runtime) as session:

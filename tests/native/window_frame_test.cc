@@ -51,6 +51,10 @@ void FramesFromCpp() {
   CHECK(run(Col("v").NthValue(2, true), {}) == (std::vector<Cell>{{}, 20, 20, 20, 20}));
   CHECK(run(Col("v").Lag(1, Lit(int64_t{-1}), true), {}) == (std::vector<Cell>{-1, 10, 20, 20, 40}));
 
+  // Unsigned bounds past the signed range still lie after the current row.
+  CHECK(run(CountRows(), {Unit::Rows, 0, UINT64_MAX}) == (std::vector<Cell>{5, 4, 3, 2, 1}));
+  CHECK(run(CountRows(), {Unit::Rows, 1U, 2U}) == (std::vector<Cell>{2, 2, 2, 1, 0}));
+
   // 31 January, 29 February, 1 March and 31 March 2024.
   const Schema dates{{{"d", Type::Date32, false, {}}}, {}};
   const std::vector<std::vector<Cell>> days{{19753, 19782, 19783, 19813}};
