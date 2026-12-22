@@ -13,6 +13,7 @@ on:
       - CMakePresets.json
       - cmake/**
       - include/**
+      - scripts/cancellation.py
       - scripts/experiment.py
       - scripts/workspace.py
       - src/**
@@ -38,6 +39,9 @@ permissions:
 
 jobs:
   linux:
+    # A skipped job still reports a check. Under its own name, a run for some other label
+    # cannot replace the result of the last real run.
+    name: ${{ github.event.action == 'labeled' && github.event.label.name != 'run-sanitizers' && 'other label' || 'sanitizers' }}
     if: github.event.action != 'labeled' || github.event.label.name == 'run-sanitizers'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -55,18 +59,24 @@ jobs:
         with:
           version: "0.13.0"
           enable-cache: true
-      - name: Restore compiler cache
-        # Manual runs compile from source. The key names this run, so a restore always
-        # falls back to the newest cache for these headers, then to the newest of all.
+      - name: Restore matching compiler cache
+        # Manual runs compile from source. Each step searches this branch and then main, so
+        # the fallback must be a step of its own: in one step, an old cache on this branch
+        # would hide a newer one on main that matches these headers.
         id: ccache-restore
         if: github.event_name != 'workflow_dispatch'
         uses: actions/cache/restore@v6.1.0
         with:
           path: prefix/ccache-store
           key: ccache-linux-sanitizers-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'include/**', 'src/**/*.h', 'third_party/**/*.h', 'tests/support/**/*.h') }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            ccache-linux-sanitizers-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'include/**', 'src/**/*.h', 'third_party/**/*.h', 'tests/support/**/*.h') }}-
-            ccache-linux-sanitizers-
+          restore-keys: ccache-linux-sanitizers-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'include/**', 'src/**/*.h', 'third_party/**/*.h', 'tests/support/**/*.h') }}-
+      - name: Restore fallback compiler cache
+        if: github.event_name != 'workflow_dispatch' && steps.ccache-restore.outputs.cache-matched-key == ''
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: prefix/ccache-store
+          key: ccache-linux-sanitizers-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-linux-sanitizers-
       - name: Prepare workspace-local tools
         run: |
           mkdir -p prefix/ccache prefix/mold

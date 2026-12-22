@@ -126,8 +126,8 @@ The `cancellation` and `cancellation_parallel` tests check queued admission,
 retained output and accepted source I/O with one and four CPU workers. TBB builds
 register the corresponding `cancellation_tbb` cases. They reject early drain,
 check exact retained values and verify that the session still accepts queries.
-These diagnostic targets omit linked debug sections so each executable does not
-copy the dependencies' large debug data.
+These diagnostic targets omit linked debug sections, except in Debug builds, so
+each executable does not copy the dependencies' large debug data.
 
 For native cancellation diagnostics, `build/dev/cancellation_test 128 4 2`
 emits JSON samples. Arguments are repetitions, CPU workers and the source's
@@ -138,8 +138,9 @@ transfers and profiling idle while measuring.
 
 The current sanitizer preset uses GCC's ASan/UBSan: the installed Clang lacks
 compiler-rt. It builds with `-O1 -g1`, because at `-O0` some suites exceed their
-CTest time limits. Reports keep file and line numbers. To inspect variables in a
-debugger, configure with `-DCMAKE_CXX_FLAGS_DEBUG="-O1 -g"`. The local uv Python includes the headers absent from system Python.
+CTest time limits. Reports keep file and line numbers. The optimizer can remove a
+bad access or an overflow whose result nothing uses. To inspect C++ variables in
+a debugger, configure with `-DCMAKE_CXX_FLAGS_DEBUG="-O1 -g"`. The local uv Python includes the headers absent from system Python.
 
 Build a local wheel using the locked environment and installed CMake/Ninja:
 
@@ -562,7 +563,8 @@ changes engine code runs `tests/qualification/sanitize-inputs.toml`, the suites
 that read outside data. Pushes to `main`, manual runs and pull requests labeled
 `run-sanitizers` run `tests/qualification/standalone.toml`, which must list every
 registered native test. Add a new test executable to that file, and to the first
-one if it reads bytes Quixote did not write.
+one if it reads bytes Quixote did not write. The label does nothing on a pull
+request that changes no engine code. Start the workflow by hand there.
 
 The [wheel candidate workflow](../.github/workflows/wheels.yml) builds one sdist,
 then four repaired/tested cells on each of Linux, macOS, and Windows plus Linux
