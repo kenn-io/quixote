@@ -2,7 +2,7 @@
 type: Reference
 title: "Development status"
 description: "Record development status and qualification progress for the query engine."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T11:40:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T15:04:00Z" }
 ---
 
 # Development status
@@ -969,8 +969,10 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   Design: [docs/design/sql-and-adbc.md](design/sql-and-adbc.md).
 - `Session::FromSource(schema, open)` registers a table that a C++ host opens
   again for each execution and that receives the needed columns. An execution
-  opens it at most once. Not included: filter hints to the source, row counts for
-  the planner, parallel or asynchronous sources, and Python. Its rows are
+  opens it at most once. The source also receives inclusive ranges for integer and
+  date columns that the filter compares with constants, and may skip rows outside
+  them. Not included: other filter hints, row counts for the planner, parallel or
+  asynchronous sources, and Python. Its rows are
   borrowed like other Arrow input, so a sort or join build can hold more than the
   query's memory limit.
 - A batch that failed its checks on entry to a query stayed visible to the other
@@ -1181,6 +1183,40 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   - A second statement still parses the footer again. Sharing it between
     statements needs a rule for files that change and for the memory held.
   - Not measured on Linux.
+- **Spilled joins probe in ranges that fill a batch (#151):** a spilled join
+  stopped getting faster after 4 threads. Its contexts took 1,024 probe rows
+  at a time and published in order, so at 8 threads they mostly waited for
+  their turn: probing took 187 ms of wall time, against 83 ms at 4 threads.
+  A range now covers up to 4,096 rows, as in memory. Its size follows the
+  matches per row seen so far in the build chunk, so that one range gives
+  about one batch. Output order is unchanged.
+
+  Apple M1 Pro, `-O2`, `30b1a5f` before and after, SF 10, 8 threads, two series
+  of seven alternating pairs, medians of series 1 / series 2. `lineitem` with
+  `l_quantity < 10` probes 15M `orders` rows under a 480 MiB limit. The
+  `partsupp` join has four matches per probe row, and the control does not
+  spill:
+
+  | Join | Before | After | Context switches |
+  | --- | ---: | ---: | ---: |
+  | Inner | 713 / 711 ms | 614 / 624 ms | 82,000 → 50,000 |
+  | Right | 826 / 842 ms | 713 / 731 ms | 111,000 → 68,000 |
+  | Left | 704 / 718 ms | 612 / 618 ms | 88,000 → 57,000 |
+  | Inner, `partsupp` build, 256 MiB | 634 / 628 ms | 636 / 630 ms | 66,000 → 66,000 |
+  | Inner, in memory (control) | 161 / 164 ms | 164 / 163 ms | 12,000 → 12,000 |
+
+  - CPU time falls by 13% to 18% in the first three rows. Switches are
+    voluntary plus involuntary; macOS does not separate them reliably.
+  - In four pairs, semi and anti joins took 11% and 13% less time, a residual
+    filter 9% less, and a 64 MiB limit 3% less. About 15 matches per row did
+    not change. Inner joins at 1 and 4 threads changed by about 1%.
+  - Always taking 4,096 rows made the join with four matches per row 84%
+    slower: one range then gives four batches, and the others wait for it.
+  - Reading several build frames per I/O task did not change the wall time.
+  - TPC-H at SF 10 with a 256 MiB limit spills only in Q9 and Q14. All 22
+    answers match, and Q9 was unchanged within noise (620 and 616 ms).
+  - Partitioning and writing still run on one thread each. Not measured on
+    Linux or above 8 threads.
 - **Right and full outer joins probe on every context (#149):** a join that
   keeps the unmatched rows of its build side records which build rows matched.
   Each probe context recorded its matches while holding the join's lock, so
@@ -1486,6 +1522,24 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   of two fixed-size moves for entries of up to 16 bytes, tried in place of
   `memcpy`, was slower than both in three rounds on another host that was
   not quiet at the time, and is not used.
+- **`OCTET_LENGTH` reads Parquet lengths without copying the text.**
+  ClickBench Q27 averages `OCTET_LENGTH(URL)` by site. The scan copied every
+  URL out of its page, and the expression then read back where each copy began
+  and ended. A PLAIN or delta-length page already stores each length and a
+  dictionary needs one length per entry, so the scan now returns an integer
+  column. The Vortex scan already did this, and both share the planner rewrite.
+  It applies when nothing else in the query reads the string. Filters on the
+  column still see the text.
+
+  Q27 took 6,861–6,883 ms on one thread against 7,871–8,042 ms, and 297–304 ms
+  on 32 threads against 349–361 ms (`191ebb1`, three alternating rounds on a
+  quiet dual 64-core EPYC 7763 host, `-O2`, ranges of round medians). An average
+  over `Title` with no filter or group used 25% fewer instructions. All 43
+  ClickBench and 22 TPC-H SF 10 answers verified in each round.
+
+  Q28 does not gain, because its `REGEXP_REPLACE` and `MIN` read the same
+  string. DELTA_BYTE_ARRAY pages still rebuild their text. Apple Silicon timings
+  are unmeasured.
 - **A decimal literal is rescaled once, when a comparison is bound:**
   `l_quantity <= 11` compares a `DECIMAL(15,2)` column with a `DECIMAL(2,0)`
   literal. The range path for a filter's leading conditions rescales such a

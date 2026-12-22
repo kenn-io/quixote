@@ -210,6 +210,13 @@ struct PlannerState {
   };
   std::vector<OuterColumns> outer_scopes;
   const PlannedSelect* select = nullptr;  // the innermost SELECT being planned
+  // What the planner learned about a LATERAL subquery the first time it planned it. Finding this out
+  // again would plan the LATERAL subqueries inside it twice, and so double the work with each level.
+  struct LateralFacts {
+    std::optional<std::vector<ColumnRef>> from;  // the columns of its FROM; only their names and types hold
+    bool push_conditions = true;                 // whether conditions may move to the tables on its left
+  };
+  std::map<std::shared_ptr<const QueryAst>, LateralFacts> laterals;
   std::set<std::string> active_views;
   size_t expansion_depth = 0;
   bool in_persistent_view = false;

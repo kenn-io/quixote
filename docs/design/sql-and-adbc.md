@@ -385,7 +385,9 @@ correlated subquery is not checked for the rows they remove.
     joins `x`, and the result joins `t`. A condition that only reads the left tables
     applies before the subquery is planned for them. The names of both sides are
     known only afterwards, so `PlanLateralJoin` then checks it, and plans again
-    without it if it meant something else.
+    without it if it meant something else. `PlannerState::laterals` keeps that answer
+    and the column names of the subquery's `FROM` for the rest of the statement, so
+    a `LATERAL` inside others is not planned twice for each of them.
 
     The rewrite reads the outer rows twice. Several subqueries in one expression
     list all take their domains from the rows as they were before the first of them

@@ -96,6 +96,13 @@ class ColumnReader {
     string_filters_ = predicates;
     project_strings_ = projected;
   }
+  // Set before Prepare if the output needs each string's length and not its
+  // bytes. The dictionary then keeps only the lengths of its entries.
+  void ProjectLengths() { project_lengths_ = true; }
+  Column ReadLengths(uint32_t count, std::optional<std::span<const uint32_t>> selection,
+                     std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
+  // GatherStrings, for lengths.
+  Column GatherLengths(const Column& ids, std::span<const uint32_t> selected) const;
   bool CanFilterStrings() const { return !string_filters_.empty() && (dictionary_indices_ || plain_strings_ || delta_strings_); }
   Column FilterStrings(uint32_t rows, std::pmr::vector<int16_t>& levels, std::span<uint64_t> matches);
   Column GatherStrings(const Column& ids, std::span<const uint32_t> selected);
@@ -137,7 +144,8 @@ class ColumnReader {
                           std::span<uint64_t> matches, uint32_t* offsets);
   void FilterDictionary(std::span<const uint8_t> entries);
   std::span<const StringPredicate> string_filters_;
-  bool project_strings_ = false;
+  bool project_strings_ = false, project_lengths_ = false;
+  Buffer dictionary_lengths_;  // One int32 per dictionary entry.
   Column strings_, string_dictionary_;
   Buffer dictionary_matches_;
   std::optional<std::span<const uint8_t>> plain_strings_;
