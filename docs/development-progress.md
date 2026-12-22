@@ -3411,11 +3411,11 @@ Silicon.
   be split by rows, since a block's partial results do not depend on the rows
   before it.
 
-  Two settings change this table a lot. With 32 threads DuckDB took 15% to 33%
+  More threads change this table a lot. With 32 of them DuckDB took 15% to 33%
   less time, and six of the eight windows in Quixote took 19% to 52% more. The
-  cause is not known yet. With a spill directory, which is off by default, the
-  windows by customer run on one thread even if nothing is spilled, and took 3.3
-  to 6.4 times as long.
+  cause is not known yet. A spill directory, which is off by default, made the
+  windows by customer 3.3 to 6.4 times slower in this build, even if nothing was
+  spilled. #439 removed most of that.
 
   An integer or decimal key refuses a floating-point `RANGE` distance. An
   earlier version turned the distance into an exact decimal, and three review
