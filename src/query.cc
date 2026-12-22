@@ -160,6 +160,12 @@ std::function<void()> detail::QueryAccess::CancelHandle(const ResultStream& stre
 Query detail::QueryAccess::SingleRow(const Query& query) {
   return Query(detail::QueryData::Derive(query.data_, detail::BindSingleRow));
 }
+Query detail::QueryAccess::ReadWhole(const Query& query) {
+  if (query.data_->read_whole) return query;
+  auto data = std::make_shared<QueryData>(*query.data_);
+  data->read_whole = true;
+  return Query(std::move(data));
+}
 
 bool detail::QueryAccess::BelongsTo(const Session& session, const Query& query) {
   return query.data_ && query.data_->binding.session == detail::RuntimeAccess::Bind(session).session;

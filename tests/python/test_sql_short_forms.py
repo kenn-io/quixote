@@ -135,8 +135,8 @@ def test_sql_order_by_in_a_correlated_exists_is_checked(session, order):
     ("z.*", ValueError, "unknown table qualifier"),
     # One group for each outer row makes EXISTS true for all of them, matched or not.
     ("*, count(*)", ValueError, "'u.k' must appear in the GROUP BY"),
-    ("* EXCLUDE (n)", NotImplementedError, "EXCLUDE and REPLACE are not supported in a correlated EXISTS"),
-    ("u.* REPLACE (1 AS w)", NotImplementedError, "EXCLUDE and REPLACE are not supported in a correlated EXISTS"),
+    ("* EXCLUDE (nope)", ValueError, "no column 'nope' in EXCLUDE"),
+    ("u.* REPLACE (nope AS w)", ValueError, "nope"),
 ])
 def test_sql_star_in_a_correlated_exists_is_checked(session, star, error, message):
     # EXISTS never evaluates its SELECT list, but a mistake in it must not go unnoticed.

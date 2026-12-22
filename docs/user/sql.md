@@ -189,9 +189,7 @@ yet. An unsupported form raises `NotImplementedError` or `ValueError`.
 - `REPLACE` is an error when its name fits several columns, such as the `id` of two
   joined tables. DuckDB replaces the first and drops the others.
 
-Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE`, `COLUMNS(...)`, a star in a
-correlated `IN`, `ANY`, `ALL` or scalar subquery, and `EXCLUDE` or `REPLACE` in a
-correlated `EXISTS`.
+Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
 
 ### Numbers and casts
 
@@ -296,6 +294,8 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 - As in DuckDB, an input column wins over an alias of the same name. Two places
   differ. `ORDER BY name` or `DISTINCT ON (name)` alone means the output column,
   and `HAVING` reads `name` as an alias unless it is one of the grouped columns.
+- In a subquery, an alias wins over a column of the outer query, except in
+  `QUALIFY` and inside an aggregate in `HAVING`.
 - An alias that two different outputs share is an error in all of these clauses
   and in `GROUP BY`. `ORDER BY name` and `DISTINCT ON (name)` alone also refuse a
   name that outputs have without an alias. Both `SELECT a AS x, b AS x FROM t
@@ -379,15 +379,36 @@ Not supported yet: `first()` (use `any_value()`), `GROUPING(...)` inside `IN (SE
   Another `AND` condition in `WHERE`, `HAVING` or `QUALIFY` removes rows before a
   correlated subquery is checked for them. Add `LIMIT 1` or use an aggregate to
   read one row.
+- A subquery can compare its rows with the outer query in any way, not only with
+  `=`. It can also use outer columns in its `SELECT` list, in `HAVING`,
+  in `ORDER BY` and inside an aggregate, as in
+  `(SELECT sum(o.amount * c.rate) FROM orders o WHERE o.day < c.day)`.
+- For the latest row of each key, write
+  `(SELECT o.amount FROM orders o WHERE o.cust = c.id ORDER BY o.day DESC LIMIT 1)`.
+  Use `LATERAL` for several columns or rows.
+- Quixote does not run such a subquery once for each outer row. It joins on the
+  equalities, or it answers each distinct combination of the outer values with one
+  join. Without an equality between the two queries that join tests every pair of
+  rows.
 
-Not supported yet: a correlated `IN` over an aggregate that uses `HAVING` or a
-non-equality correlation, and an aggregate in a correlated subquery that reads a
-column of the outer query, such as `sum(o2.amount * customer.rate)`.
+Not supported yet, each with an error that names the form: reading the outer query
+from `FROM`, `GROUP BY`, `VALUES`, a set operation, a common table expression or a
+subquery further in. A correlated subquery that is not a plain `EXISTS` on an
+equality also cannot use window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING
+SETS`. An aggregate that reads only outer columns belongs to the outer query, and
+is refused too.
 
 ### Joins and common table expressions
 
+- `FROM t, LATERAL (SELECT ...) l` evaluates the subquery for each row of the
+  tables to its left. `LEFT JOIN LATERAL (...) l ON true` also keeps a row for
+  which it finds nothing. The subquery can do what a correlated subquery can.
+  Write `LATERAL`, as PostgreSQL requires. DuckDB also accepts such a subquery
+  without the word.
+
 Not supported yet: `WITH RECURSIVE`, `NATURAL JOIN`, `ASOF JOIN`,
-`POSITIONAL JOIN`, and outer joins without an equality condition.
+`POSITIONAL JOIN`, and outer joins without an equality condition. `LATERAL` cannot
+have `USING`, or a `RIGHT` or `FULL JOIN` behind it after a comma.
 
 ## Query optimizer
 
@@ -416,15 +437,8 @@ The SQL frontend runs seven main optimization passes:
 
 In the verified SF 100 `suite.py` sweep at Quixote 0.5.0 (`faa130c`, 64 cores,
 default 8 GiB per-query budget), unmodified SQL finishes all 22 TPC-H queries
-in **13.01 s** (1.8 GiB peak on Q09). That is 2.32x faster than DuckDB 2.0.1
-(30.15 s), 4.00x faster than DataFusion 55.0 (52.11 s), and 4.15x faster than
-chDB 4.5.1 (54.04 s), beating all three on every query, with 20 of 22 queries
-within 1.5x of Quixote's hand-written plans (10.71 s, 1.4 GiB peak).
-
-<div class="qx-chart" markdown>
-![TPC-H SF 100 per-query latency at 64 cores for Q01 through Q22 comparing Quixote hand-written plans, Quixote SQL, and DuckDB 2.0.1 SQL](assets/tpch-sf100-64c-queries-light.svg#only-light)
-![TPC-H SF 100 per-query latency at 64 cores for Q01 through Q22 comparing Quixote hand-written plans, Quixote SQL, and DuckDB 2.0.1 SQL](assets/tpch-sf100-64c-queries-dark.svg#only-dark)
-</div>
+in **13.01 s** (1.8 GiB peak on Q09), with 20 of 22 queries within 1.5x of
+Quixote's hand-written plans (10.71 s, 1.4 GiB peak).
 
 See the [benchmarks page](benchmarks.md#hand-written-plans-vs-sql-sf-100-64-cores)
 for the per-query numbers and 1 to 64 core scaling.
