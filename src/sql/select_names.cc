@@ -279,6 +279,7 @@ void RefuseHiddenAliases(const PlannerState& st, const SelectAst& sel, const std
   };
   const auto read = [&](auto& self, const ExprAst& e, In in) -> void {
     if (IsUnqualifiedName(e)) return read_name(e, in);
+    if (e.kind == ExprKind::Call && e.text == "grouping") return;  // names keys, as in AliasRewriter
     if (IsAggregateCall(e)) in = In::Aggregate;
     for (const auto& a : e.args) self(self, a, in);
     if (e.filter) self(self, *e.filter, in);
