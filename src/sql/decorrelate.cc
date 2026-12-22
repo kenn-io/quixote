@@ -5189,50 +5189,69 @@ ExprAst RewriteScalarsInExpr(PlannerState& st, Relation& rel, const ExprAst& exp
   ExprAst out = expr;
   // Only pass top_conjunct when we are directly at the top conjunct level.
   const ExprAst* pass_top = (top_conjunct == &expr) ? top_conjunct : nullptr;
-  Guards reached = guards;
+  // A window function reads its input for every row, whichever of them use its result.
+  Guards reached = expr.window ? Guards{} : guards;
   // A window function has no value yet, so its condition cannot guard. Parameter inference
   // plans a statement that never runs.
   auto add_guard = [&](ExprAst guard) {
     if (!st.inferred_params && !ContainsWindow(guard)) reached.push_back(std::move(guard));
   };
+  auto rewrite = [&](size_t i) { out.args[i] = RewriteScalarsInExpr(st, rel, expr.args[i], pass_top, reached); };
+  if (expr.kind == ExprKind::Case) {
+    const size_t first = expr.flag;  // after the operand of a simple CASE
+    const size_t branches = (expr.args.size() - first) / 2;
+    // Whether a row takes `branch` when only the first `count` branches are there, or none of
+    // them if `branch` is `count`. The CASE itself decides, so that it compares as it does later.
+    auto takes = [&](size_t branch, size_t count) {
+      ExprAst guard = out;
+      guard.args.resize(first + 2 * count);
+      for (size_t i = 0; i <= count; ++i) {
+        ExprAst answer;
+        answer.kind = ExprKind::Boolean;
+        answer.pos = expr.pos;
+        answer.flag = i == branch;
+        if (i < count) guard.args[first + 2 * i + 1] = std::move(answer);
+        else guard.args.push_back(std::move(answer));
+      }
+      return guard;
+    };
+    auto rewrite_if = [&](size_t i, size_t branch, size_t count) {
+      if (!ContainsSubquery(expr.args[i])) return;
+      const size_t before = reached.size();
+      if (count) add_guard(takes(branch, count));
+      rewrite(i);
+      reached.resize(before);
+    };
+    if (first) rewrite(0);
+    for (size_t i = 0; i < branches; ++i) rewrite_if(first + 2 * i, i, i);
+    for (size_t i = 0; i < branches; ++i) rewrite_if(first + 2 * i + 1, i, branches);
+    rewrite_if(expr.args.size() - 1, branches, branches);
+    return out;
+  }
   const auto fn = expr.kind == ExprKind::Call ? detail::FoldAscii(expr.text) : std::string();
   const bool is_or = expr.kind == ExprKind::Binary && expr.text == "or";
   const bool is_and = expr.kind == ExprKind::Binary && expr.text == "and";
   const bool is_coalesce = fn == "coalesce" || fn == "ifnull" || fn == "nvl";
-  const bool is_case = expr.kind == ExprKind::Case || fn == "if" || fn == "iff";
-  const size_t first_when = expr.kind == ExprKind::Case && expr.flag;  // after the operand of a simple CASE
+  const bool is_if = fn == "if" || fn == "iff";
   for (size_t i = 0; i < expr.args.size(); ++i) {
-    auto rewrite = [&] { out.args[i] = RewriteScalarsInExpr(st, rel, expr.args[i], pass_top, reached); };
-    if (is_case && i >= first_when && (i - first_when) % 2 == 0 && i + 1 < expr.args.size()) {
-      // A WHEN, or the condition of IF. Its THEN needs it true and what follows needs it not true.
-      rewrite();
-      ExprAst when = out.args[i];
-      if (first_when) {
-        when.kind = ExprKind::Binary;
-        when.text = "=";
-        when.args = {out.args[0], out.args[i]};
-        when.physical.clear();
-      }
-      const size_t before = reached.size();
-      add_guard(MakeGuard(when, false, true));
-      ++i;
-      rewrite();
-      reached.resize(before);
-      add_guard(MakeGuard(when, true, true));
-      continue;
-    }
-    rewrite();
+    rewrite(i);
     if (is_or) add_guard(MakeGuard(out.args[i], true, true));
     else if (is_and) add_guard(MakeGuard(out.args[i], true, false));
     else if (is_coalesce) add_guard(MakeGuard(out.args[i], false, false, true));
+    else if (is_if && i == 0) add_guard(MakeGuard(out.args[0], false, true));
+    else if (is_if && i == 1) {
+      reached = guards;
+      add_guard(MakeGuard(out.args[0], true, true));
+    }
   }
   if (expr.filter) {
-    out.filter = std::make_shared<ExprAst>(RewriteScalarsInExpr(st, rel, *expr.filter, nullptr, guards));
+    out.filter = std::make_shared<ExprAst>(
+        RewriteScalarsInExpr(st, rel, *expr.filter, nullptr, expr.window ? Guards{} : guards));
   }
   if (expr.window) {
     auto win = std::make_shared<WindowAst>(*expr.window);
-    for (auto& p : win->partition_by) p = RewriteScalarsInExpr(st, rel, p, nullptr, guards);
-    for (auto& o : win->order_by) o.expr = RewriteScalarsInExpr(st, rel, o.expr, nullptr, guards);
+    for (auto& p : win->partition_by) p = RewriteScalarsInExpr(st, rel, p, nullptr, {});
+    for (auto& o : win->order_by) o.expr = RewriteScalarsInExpr(st, rel, o.expr, nullptr, {});
     out.window = std::move(win);
   }
   return out;

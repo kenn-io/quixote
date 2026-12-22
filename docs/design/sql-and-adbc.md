@@ -275,7 +275,8 @@ fails a row that has a count above one and meets the conditions in front of the
 subquery (`Guards`, `CheckSingleValue`). The check cannot be part of the
 expression: an operator with a NULL operand returns NULL and drops the error of
 its other operand. A condition that holds a window function has no value yet, so
-it does not guard and the check covers more rows.
+it does not guard and the check covers more rows. The input of a window function
+is read for every row, so a condition around the function does not guard it.
 
 1. **Uncorrelated `EXISTS` / `NOT EXISTS`**: inner `LIMIT 1` -> `count(*)` ->
    `Cross` join -> `count > 0` (or `count == 0`).

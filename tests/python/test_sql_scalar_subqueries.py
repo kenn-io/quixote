@@ -103,6 +103,9 @@ def test_scalar_subquery_in_expression_matches_duckdb(session, db, sql):
     "SELECT CASE k WHEN (SELECT k FROM u) THEN 1 ELSE 0 END FROM t WHERE id = 6",
     "SELECT id FROM t WHERE id = 4 AND (k = 9 OR v BETWEEN (SELECT k FROM u) AND 100)",
     "SELECT id FROM t WHERE id = 4 AND (k = 9 OR v IN (1, (SELECT k FROM u)))",
+    # A window function reads its input for every row, also for those that the CASE around it skips.
+    "SELECT CASE WHEN k = 1 THEN sum((SELECT w FROM u WHERE u.k = t.k)) OVER () END FROM t",
+    "SELECT CASE WHEN k = 1 THEN row_number() OVER (ORDER BY (SELECT w FROM u WHERE u.k = t.k)) END FROM t",
 ])
 def test_second_row_is_an_error_where_the_value_is_used(session, db, sql):
     import duckdb
@@ -111,6 +114,13 @@ def test_second_row_is_an_error_where_the_value_is_used(session, db, sql):
         db.sql(sql).fetchall()
     with pytest.raises(ValueError, match="scalar subquery returned more than one row"):
         session.sql(sql).collect()
+
+
+def test_second_row_is_checked_in_the_branch_that_case_takes(session):
+    # A simple CASE gives all the values that it compares one type. As BOOLEAN, '1' equals 'true',
+    # so the first branch is taken. DuckDB 2.0.1 compares them as text and takes none.
+    with pytest.raises(ValueError, match="scalar subquery returned more than one row"):
+        session.sql("SELECT CASE '1' WHEN 'true' THEN (SELECT k FROM u) WHEN false THEN 0 END FROM t").collect()
 
 
 # DuckDB checks every subquery before it evaluates the expression, so it rejects these.
@@ -125,8 +135,11 @@ def test_second_row_is_an_error_where_the_value_is_used(session, db, sql):
      [{"id": 1}, {"id": 2}, {"id": 3}, {"id": 4}]),
     ("SELECT id FROM t WHERE id = 6 OR (k <> 2 AND v > (SELECT w FROM u WHERE u.k = t.k)) ORDER BY id",
      [{"id": 2}, {"id": 6}]),
-    ("SELECT id, CASE k WHEN 1 THEN 0 WHEN 3 THEN 5 ELSE (SELECT w FROM u WHERE u.k = t.k) END AS c FROM t "
-     "WHERE k <> 2 ORDER BY id", [{"id": 1, "c": 0}, {"id": 2, "c": 0}, {"id": 5, "c": 5}]),
+    ("SELECT id, CASE k WHEN 2 THEN 0 WHEN 3 THEN 5 ELSE (SELECT w FROM u WHERE u.k = t.k) END AS c FROM t "
+     "WHERE id < 6 ORDER BY id", [{"id": 1, "c": 15}, {"id": 2, "c": 15}, {"id": 3, "c": 0}, {"id": 4, "c": 0},
+                                  {"id": 5, "c": 5}]),
+    ("SELECT id, CASE k WHEN 1 THEN (SELECT w FROM u WHERE u.k = t.k) ELSE 0 END AS c FROM t WHERE id < 4 ORDER BY id",
+     [{"id": 1, "c": 15}, {"id": 2, "c": 15}, {"id": 3, "c": 0}]),
     ("SELECT id, if(v > 1000, (SELECT k FROM u), 0) AS c FROM t WHERE id < 3 ORDER BY id",
      [{"id": 1, "c": 0}, {"id": 2, "c": 0}]),
     ("SELECT id, coalesce(v, (SELECT k FROM u)) AS c FROM t WHERE id < 3 ORDER BY id",
