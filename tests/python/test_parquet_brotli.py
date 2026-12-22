@@ -1,5 +1,6 @@
 """Brotli-compressed Parquet columns. pyarrow writes them and Quixote only reads them."""
 import os
+import threading
 from decimal import Decimal
 
 import pyarrow as pa
@@ -43,7 +44,7 @@ def test_reads_pyarrow_files(tmp_path, version, dictionary):
         scan = session.scan_parquet(path)
         assert pa.table(scan.collect()).equals(source)
         assert pa.table(session.sql(statement).collect()).to_pydict() == expected
-        # A sink of flat columns plans its memory from the scan, including the decoder's window.
+        # A sink of flat columns plans its memory from the scan.
         flat, copy = source.drop_columns("tags"), tmp_path / "copy.parquet"
         session.scan_parquet(path, columns=flat.column_names).sink_parquet(copy, row_group_rows=256, page_rows=64)
         assert pq.read_table(copy).equals(flat)
@@ -92,6 +93,41 @@ def test_large_page_and_memory_limit(tmp_path, version):
         with pytest.raises(qe.ResourceLimitError):
             scan.collect(memory_limit="512 KiB")
         assert runtime.stats()["working_live_bytes"] == 0
+
+
+def test_one_window_at_a_time(tmp_path):
+    # "mixed" compresses poorly, so its page needs a second read while the page of "flat" is
+    # already being decoded. Another query on the only CPU thread suspends that decoder. The scan
+    # must finish it before it starts on "mixed", or it holds both windows.
+    n, path = 75_000, tmp_path / "two.parquet"
+    pq.write_table(pa.table({"mixed": pa.array([i * 2654435761 % 2**32 for i in range(n)], pa.int64()),
+                             "flat": pa.array([7] * n, pa.int64())}),
+                   path, compression="brotli", compression_level=1, use_dictionary=False, write_statistics=False,
+                   data_page_size=1 << 20, write_batch_size=n, max_rows_per_page=n)
+    with make_runtime() as runtime, qe.Session(runtime) as session, qe.Session(runtime) as other:
+        def peak():
+            # This limit keeps the first read of each column small.
+            result = session.scan_parquet(path).collect(max_contexts=1, profile=True, memory_limit="8 MiB")
+            return result.profile.peak_working_bytes
+
+        alone = peak()
+        busy = other.from_arrow(pa.record_batch({"k": range(20_000)})).group_by("k").agg(qe.count_rows().alias("n"))
+        stop = threading.Event()
+
+        def compete():
+            while not stop.is_set():
+                busy.collect()
+
+        threads = [threading.Thread(target=compete) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        try:
+            shared = max(peak() for _ in range(10))
+        finally:
+            stop.set()
+            for thread in threads:
+                thread.join()
+        assert shared < alone + (512 << 10)  # Each window is 1 MiB.
 
 
 @pytest.mark.parametrize("version", ["1.0", "2.0"])

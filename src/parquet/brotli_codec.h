@@ -21,6 +21,7 @@ class Decoder {
   ~Decoder() { Reset(); }
   Decoder(const Decoder&) = delete;
   Decoder& operator=(const Decoder&) = delete;
+  // After Begin, call Advance until it returns true or throws.
   void Begin(std::span<const std::byte> input, std::span<std::byte> output);
   // Reads at most `quantum` bytes and writes at most `quantum` bytes. The
   // decoder may first fill its window, which RFC 7932 limits to 16 MiB.

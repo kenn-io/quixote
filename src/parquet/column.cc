@@ -236,8 +236,9 @@ bool ColumnReader::AdvanceDecoder(size_t& quantum) {
   return block_decoder_.Advance(quantum);
 }
 
-bool ColumnReader::owns_zstd_decoder() const {
-  return assembled_ ? assembled_->owns_zstd_decoder() : decoding_ && codec_ == Codec::Zstd;
+bool ColumnReader::owns_decoder() const {
+  return assembled_ ? assembled_->owns_decoder()
+                    : decoding_ && (codec_ == Codec::Zstd || codec_ == Codec::Brotli);
 }
 
 bool ColumnReader::decoding() const { return assembled_ ? assembled_->computing() : decoding_; }

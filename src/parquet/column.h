@@ -81,7 +81,8 @@ class ColumnReader {
   }
   void SetPageLevels(PageLevels& levels) { page_levels_ = &levels; }
   bool decoding() const;
-  bool owns_zstd_decoder() const;
+  // A suspended page that uses the context's Zstd state or holds a Brotli window.
+  bool owns_decoder() const;
   void SetNestedReader(std::shared_ptr<NestedReader> reader) { assembled_ = std::move(reader); }
   // Reserve decoded payloads without advancing the page. A validity buffer
   // means Read may also need count entries of shared definition-level scratch.

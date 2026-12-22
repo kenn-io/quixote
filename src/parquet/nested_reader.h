@@ -10,7 +10,7 @@ class NestedReader {
   ~NestedReader();
   bool Prepare(PageInput&, size_t& quantum);
   bool computing() const;
-  bool owns_zstd_decoder() const;
+  bool owns_decoder() const;
   const Column& column() const { return result_; }
  private:
   struct Assembly;

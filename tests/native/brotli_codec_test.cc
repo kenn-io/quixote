@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +16,7 @@
 #include "memory.h"
 #include "parquet/brotli_codec.h"
 #include "parquet/column.h"
+#include "parquet/file.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
 #include "runtime_factory.h"
@@ -39,17 +41,20 @@ using quixote::detail::parquet_brotli::Decoder;
 using Wire = std::vector<uint8_t>;
 
 namespace {
-// Counts live bytes and can fail one allocation, as a full query budget would.
+// Counts live bytes and can fail from one allocation on, as a full query budget would.
 class TestMemory final : public std::pmr::memory_resource {
  public:
   explicit TestMemory(int fail_at = -1) : fail_at_(fail_at) {}
-  size_t live = 0;
+  size_t live = 0, peak = 0;
   int allocations = 0;
 
  private:
   void* do_allocate(size_t bytes, size_t alignment) override {
-    if (allocations++ == fail_at_) throw EngineError(ErrorCode::ResourceLimit, "test limit");
+    const auto index = allocations++;
+    if (fail_at_ >= 0 && index >= fail_at_)
+      throw EngineError(ErrorCode::ResourceLimit, "allocation " + std::to_string(index));
     live += bytes;
+    peak = std::max(peak, live);
     return std::pmr::new_delete_resource()->allocate(bytes, alignment);
   }
   void do_deallocate(void* address, size_t bytes, size_t alignment) override {
@@ -71,6 +76,7 @@ std::optional<std::string> Decode(std::span<const uint8_t> wire, size_t size, si
     for (size_t quantum = step; !decoder.Advance(quantum); quantum = step)
       if (calls) ++*calls;
     CHECK(memory->live == 0);  // A finished page keeps no window.
+    CHECK(memory->peak <= quixote::detail::parquet_brotli::WorkspaceBound(size));
   } catch (const EngineError& error) {
     CHECK(error.code() == ErrorCode::Invalid);
     output.reset();
@@ -138,8 +144,9 @@ void BoundedSteps() {
   CHECK(calls >= 20);
 }
 
-// Every allocation can fail. The first error reaches the caller unchanged and
-// the decoder gives back what it already held.
+// The budget can run out at any allocation, and then the decoder may try others
+// before it returns. The first error reaches the caller unchanged, and
+// destroying the decoder gives back what it already held.
 void FailedAllocations() {
   int failures = 0;
   for (;; ++failures) {
@@ -153,7 +160,8 @@ void FailedAllocations() {
       CHECK(output == sentence);
       break;
     } catch (const EngineError& error) {
-      CHECK(error.code() == ErrorCode::ResourceLimit && std::string(error.what()) == "test limit");
+      CHECK(error.code() == ErrorCode::ResourceLimit);
+      CHECK(error.what() == "allocation " + std::to_string(failures));
     }
     CHECK(memory->live == 0);
   }
@@ -222,6 +230,21 @@ void ColumnPages() {
   }
 }
 
+// A Parquet sink sizes its own memory from this bound. Each scan context can
+// hold one window, whatever the number of row groups in flight.
+void SinkBound(const std::filesystem::path& fixtures) {
+  using namespace quixote::detail;
+  auto bound = [&](const char* name) {
+    auto plan = parquet_scan::MakeScan(parquet_scan::OpenFile((fixtures / name).string()), std::make_shared<MemoryLedger>());
+    const auto result = plan->SinkBound({.filtering = false, .filters = {}, .outputs = {0, 1}}, 4, 4097, 1 << 30);
+    CHECK(result);
+    return result->working_bytes;
+  };
+  const auto window = parquet_brotli::WorkspaceBound(1024);  // The least it can be.
+  const auto zstd = bound("arrow-v2-zstd.parquet"), brotli = bound("arrow-v2-brotli.parquet");
+  CHECK(brotli >= zstd + 4 * window && brotli < zstd + 5 * window);
+}
+
 // Damage each part of a file that pyarrow wrote, including page headers. A scan
 // either reports a corrupt file or returns every row, and then holds no memory.
 void DamagedFile(const std::filesystem::path& source) {
@@ -267,6 +290,7 @@ int main(int argc, char** argv) {
   FailedAllocations();
   AbandonedPages();
   ColumnPages();
+  SinkBound(argv[1]);
   for (const char* name : {"arrow-v1-brotli.parquet", "arrow-v2-brotli.parquet"})
     DamagedFile(std::filesystem::path(argv[1]) / name);
 }
