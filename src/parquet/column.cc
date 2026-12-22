@@ -888,7 +888,7 @@ void ColumnReader::SkipFilterRows(uint32_t count, std::pmr::vector<int16_t>& lev
 void ColumnReader::Skip(uint32_t count, std::pmr::vector<int16_t>& levels,
                         std::pmr::vector<uint32_t>& indices) {
   if (assembled_) { (void)Read(count, levels); return; }
-  if (skipped_page_ || (type_ != Type::Boolean && count == uint32_t(page_left_))) {
+  if (CanSkipUnread(count)) {
     rows_left_ -= count;
     page_left_ -= count;
     return;
@@ -1070,7 +1070,7 @@ Column ColumnReader::DecodeStringPage(std::span<const uint8_t> data, uint32_t ro
 // False only if the filter is known to reject every entry of the dictionary.
 bool ColumnReader::MayPassEntryFilter() const {
   // The entries of a big-endian decimal are not in the layout of a column.
-  if (physical_.big_endian || dictionary_size_ > max_entries_) return true;
+  if (std::endian::native != std::endian::little || physical_.big_endian || dictionary_size_ > max_entries_) return true;
   constexpr uint32_t batch = 4096;
   try {
     Column entries{dictionary_};

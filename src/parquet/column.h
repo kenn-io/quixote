@@ -105,6 +105,10 @@ class ColumnReader {
     entry_filter_ = entry_filter;
     max_entries_ = max_entries;
   }
+  // Whether Skip needs nothing from the page: it was skipped, or ends there.
+  bool CanSkipUnread(uint32_t count) const {
+    return skipped_page_ || (type_ != Type::Boolean && count == uint32_t(page_left_));
+  }
   // Rows left in a page that was skipped because every one of them is rejected.
   uint32_t RejectedRows() const { return rejected_page_ ? page_left_ : 0; }
   bool CanFilterStrings() const { return !string_filters_.empty() && (dictionary_indices_ || plain_strings_); }

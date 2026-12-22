@@ -274,8 +274,8 @@ struct Context {
   bool observe_keys = false, checked_payload_index = false, dense_positions = false;
   bool EarlyPayloadMatch(uint64_t skip) const { return row == payload_row && skip <= filter_rows / 8; }
   bool encoded_filter = false, fused = false;
-  // The last batch was rejected by a dictionary, so ask such columns first.
-  bool rejects_first = false;
+  // The filter column whose dictionary rejected the last batch. Ask it first.
+  std::optional<size_t> rejecting_slot;
   // A scan with a top-K cutoff can read the sort key before the other filter
   // columns, which then skip rows that cannot win. The choice holds until the
   // batch is filtered, because a decoder may suspend in between.
@@ -1707,24 +1707,31 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
       }
     } else {
       uint64_t rejected = 0;
-      for (size_t slot = 0; context.rejects_first && slot < eager.size() && !rejected; ++slot) {
-        if (!SkipsRejectedPages(slot)) continue;
-        auto status = Prepare(query, context, index, eager.subspan(slot, 1), work);
+      if (context.rejecting_slot) {
+        auto column = eager.subspan(*context.rejecting_slot, 1);
+        auto status = Prepare(query, context, index, column, work);
         if (status != ScanStatus::Ready) return {status, {}, 0};
-        rejected = eager[slot].reader.RejectedRows();
+        rejected = column.front().reader.RejectedRows();
       }
       if (!rejected) {
+        context.rejecting_slot.reset();
         auto status = Prepare(query, context, index, eager, work);
         if (status != ScanStatus::Ready) return {status, {}, 0};
-        rejected = rejected_rows(eager);
+        for (size_t slot = 0; slot < eager.size(); ++slot) {
+          if (eager[slot].reader.RejectedRows() <= rejected) continue;
+          rejected = eager[slot].reader.RejectedRows();
+          context.rejecting_slot = slot;
+        }
       }
-      context.rejects_first = rejected != 0;
       if (rejected) {
         // Other columns skip their pages inside these rows by header as well.
         rejected = std::min(rejected, range_rows);
         auto status = Prepare(query, context, index, eager, work, rejected);
         if (status != ScanStatus::Ready) return {status, {}, 0};
         for (const auto& c : eager) rejected = std::min<uint64_t>(rejected, c.reader.PageRowsLeft());
+        // Skipping a part of a loaded page decodes it, so do that by the batch.
+        if (std::ranges::any_of(eager, [&](const auto& c) { return !c.reader.CanSkipUnread(rejected); }))
+          rejected = page_rows(eager, rejected);
         for (auto& c : eager) c.reader.Skip(rejected, context.levels, context.indices);
         return skip_to(context.row + rejected);
       }

@@ -17,8 +17,9 @@ pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
 GROUP, GROUPS = 400, 5
 LAYOUTS = {
     "dictionary": dict(),
-    # The dictionary overflows part way through a row group.
-    "fallback": dict(dictionary_pagesize_limit=60),
+    # Any dictionary overflows after the first 30 rows, so 12 is only in PLAIN pages.
+    "fallback": dict(dictionary_pagesize_limit=4),
+    "page_index": dict(write_page_index=True),
     "plain": dict(use_dictionary=False),
 }
 # Each converts a small integer to a value, and an integer to an SQL literal.
@@ -34,7 +35,7 @@ TYPES = {
              lambda v: f"DATE '{dt.date(2020, 1, 1) + dt.timedelta(v)}'"),
     "timestamp": (pa.timestamp("us"), lambda v: dt.datetime(2020, 1, 1, v), lambda v: f"TIMESTAMP '2020-01-01 {v:02d}:00:00'"),
     "small_decimal": (pa.decimal128(9, 2), lambda v: Decimal(v) / 4, lambda v: str(Decimal(v) / 4)),
-    "decimal": (pa.decimal128(15, 2), lambda v: Decimal(v) / 4, lambda v: str(Decimal(v) / 4)),
+    "decimal": (pa.decimal128(15, 2), lambda v: Decimal(v) * 10**9, lambda v: f"{v * 10**9}.00"),
     "wide_decimal": (pa.decimal128(30, 2), lambda v: Decimal(v) * 10**20, lambda v: f"CAST('{v * 10**20}' AS DECIMAL(30, 2))"),
     "string": (pa.string(), lambda v: f"v{v:02d}", lambda v: f"'v{v:02d}'"),
 }
@@ -70,6 +71,8 @@ def test_filters_match_a_table(tmp_path, name, layout, workers):
         # These keep null rows, which no dictionary entry stands for.
         f"coalesce(v, {literal(12)}) = {literal(12)}", f"v IS NULL OR v = {literal(14)}", f"v IS NOT NULL AND v <> {literal(0)}",
     ]
+    if name == "string":
+        filters += ["v LIKE '%12%' AND t NOT LIKE '%3%'", "t LIKE '%7' AND v LIKE '%7'", "t LIKE 't1%' AND v = 'v12'"]
     for version, options in (("1.0", {}), ("2.0", dict(compression="zstd"))):
         path = str(tmp_path / f"v{version[0]}.parquet")
         # Pages of the columns end at different rows.
@@ -112,6 +115,60 @@ def test_which_pages_are_skipped(tmp_path, version):
         assert _pruned(session, "SELECT n FROM t WHERE n = 0")[1] == 0
 
 
+@pytest.mark.parametrize("index", [True, False])
+def test_other_filter_columns_skip_the_same_rows(tmp_path, index):
+    # Two row groups of four pages for each column. No n is 4, and every m is 1.
+    table = pa.table({"m": [1] * 128, "n": [3, 5] * 64, "i": range(128)})
+    path = str(tmp_path / "t.parquet")
+    pq.write_table(table, path, row_group_size=64, max_rows_per_page=16, write_batch_size=16, use_dictionary=["m", "n"],
+                   write_page_index=index)
+    with make_runtime() as rt, qe.Session(rt) as session:
+        session.register("t", path)
+        # Only the first page of the other column is loaded before n is known to reject.
+        for other in ("i >= 0", "m = 1"):
+            assert _pruned(session, f"SELECT n FROM t WHERE {other} AND n = 4") == (0, 15, 16)
+
+
+def test_a_large_page_is_skipped_in_batches(tmp_path):
+    # a needs eight bits a row and b one, so one page of b spans two of a. Skipping
+    # all rows of the first at once would need more memory than the query has.
+    rows = 2_000_000
+    many, twos = pa.array([i % 200 for i in range(rows)], pa.int32()), [2] * rows
+    twos[5::100_000] = [None] * len(twos[5::100_000])
+    path = str(tmp_path / "t.parquet")
+    pq.write_table(pa.table({"a": many, "b": pa.array(twos, pa.int32())}), path, compression="NONE", row_group_size=rows,
+                   data_page_size=1_300_000, max_rows_per_page=rows, write_statistics=False)
+    with make_runtime() as rt, qe.Session(rt, query_memory_limit="2 MiB") as session:
+        session.register("t", path)
+        assert _pruned(session, "SELECT a FROM t WHERE a = 999") == (0, 2, 2)
+        assert _pruned(session, "SELECT b FROM t WHERE b = 999") == (0, 1, 1)
+        for where, count in (("a = 999 AND b > 0", 0), ("a = 1 AND b > 0", rows // 200)):
+            result = session.sql(f"SELECT count(*) FROM t WHERE {where}").collect(max_contexts=1)
+            assert pa.table(result)[0][0].as_py() == count, where
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+def test_unusual_dictionaries(tmp_path, workers):
+    nan = float("nan")
+    # Row groups of eight: special values, only nulls, only NaN, ordinary values.
+    floats = [nan, -0.0, 1.5, None] * 2 + [None] * 8 + [nan] * 8 + [2.5, -1.0] * 4
+    table = pa.table({"f": pa.array(floats), "g": pa.array(floats, pa.float32()), "i": range(32)})
+    path = str(tmp_path / "t.parquet")
+    pq.write_table(table, path, row_group_size=8, write_statistics=False)
+    with make_runtime(cpu_threads=workers) as rt, qe.Session(rt) as session:
+        session.register("ref", table)
+        session.register("t", path)
+        session.register("few", pa.table({"id": [2, 9, 18, 24, 26]}))
+        for c in "fg":
+            for where in (f"{c} = 0", f"{c} = CAST('NaN' AS DOUBLE)", f"{c} > 1000", f"{c} < -0.5", f"{c} <> 1.5",
+                          f"{c} IN (0, 2.5)", f"NOT ({c} >= 2)", f"{c} IS NULL", f"{c} = 7"):
+                for sql in (f"SELECT i, {c} IS NULL AS n FROM {{t}} WHERE {where} ORDER BY i",
+                            f"SELECT i FROM {{t}} JOIN few ON i = id WHERE {where} ORDER BY i",
+                            f"SELECT a.i FROM {{t}} a JOIN {{t}} b ON a.i = b.i WHERE a.{where.replace('NOT (', '').replace(')', '') if 'NOT (' in where else where} ORDER BY a.i"):
+                    expected = pa.table(session.sql(sql.format(t="ref")).collect(max_contexts=1))
+                    assert pa.table(session.sql(sql.format(t="t")).collect(max_contexts=workers)).equals(expected), sql
+
+
 @pytest.mark.parametrize("dictionary", [True, False])
 def test_an_entry_that_no_selected_row_uses_cannot_fail(tmp_path, dictionary):
     # 1000 does not fit a TINYINT. A null row and one group without it follow.
@@ -150,19 +207,27 @@ def test_a_null_that_no_row_holds_cannot_fail(tmp_path, nullable):
         session.register("t", path)
         for where, rows in (("length(repeat('x', coalesce(n, 2000000000))) = 3", 50),
                             ("length(repeat('x', coalesce(n, 2000000000))) = 5", 0), ("n = 3", 50), ("n = 5", 0)):
-            assert pa.table(session.sql(f"SELECT n FROM t WHERE {where}").collect()).num_rows == rows, where
+            assert _pruned(session, f"SELECT n FROM t WHERE {where}")[0] == rows, where
+        # Only a column without nulls can go by its entries when null fails.
+        assert _pruned(session, "SELECT n FROM t WHERE length(repeat('x', coalesce(n, 2000000000))) = 5") == (0, not nullable, 1)
 
 
-def test_split_row_groups_and_streams(tmp_path):
+@pytest.mark.parametrize("compression", ["NONE", "zstd"])
+def test_split_row_groups_and_streams(tmp_path, compression):
+    # The pages of v take several decoding steps when they are compressed.
     rows = 200_000
-    table = pa.table({"k": pa.array([i // 50_000 * 100 + i % 50 for i in range(rows)]), "i": pa.array(range(rows))})
+    table = pa.table({"k": pa.array([i // 50_000 * 100 + i % 50 for i in range(rows)]), "i": pa.array(range(rows)),
+                      "v": pa.array([i * 7919 % 1_000_003 for i in range(rows)])})
     path = str(tmp_path / "t.parquet")
-    pq.write_table(table, path, row_group_size=rows // 2, data_page_size=20_000, use_dictionary=["k"])
+    pq.write_table(table, path, row_group_size=rows // 2, data_page_size=400_000, max_rows_per_page=rows, use_dictionary=["k"],
+                   compression=compression)
     with make_runtime(cpu_threads=8, io_threads=2) as rt, qe.Session(rt) as session:
         session.register("t", path)
         for key in (7, 57, 107, 160, 349):
             expected = [i for i in range(rows) if i // 50_000 * 100 + i % 50 == key]
             got = pa.table(session.sql(f"SELECT i FROM t WHERE k = {key} ORDER BY i").collect(max_contexts=8))
             assert got["i"].to_pylist() == expected
+            got = pa.table(session.sql(f"SELECT i FROM t WHERE v >= 500000 AND k = {key} ORDER BY i").collect(max_contexts=2))
+            assert got["i"].to_pylist() == [i for i in expected if i * 7919 % 1_000_003 >= 500_000]
             scan = session.scan_parquet(path)
             assert pa.table(scan.filter(qe.col("k") == key).select("i").stream())["i"].to_pylist() == expected
