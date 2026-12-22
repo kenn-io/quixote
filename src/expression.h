@@ -306,6 +306,7 @@ BoundPlan BindWindow(const BoundPlan&, const std::vector<std::string>& partition
                      const std::vector<SortKey>& order, const std::vector<Expr>& expressions);
 BoundPlan BindGroupBy(const BoundPlan&, const std::vector<Expr>& keys,
                       const std::vector<Expr>& aggregates);
+class TopKCutoff;
 struct ScanProjection {
   bool filtering;
   std::vector<std::size_t> filters, outputs;
@@ -320,8 +321,12 @@ struct ScanProjection {
   // Physical columns whose output slots receive Int64 byte lengths. Filter
   // slots continue to see the original column.
   std::vector<size_t> byte_lengths;
+  // Set when a top-K consumes this scan directly. The scan may drop rows that
+  // sort after its bound and visit its ranges in any order.
+  const TopKCutoff* cutoff = nullptr;
 };
 // Predicates and values are remapped to their respective input column lists.
-ScanProjection PruneInput(BoundPlan& plan);
+// A column named as `first_filter` takes the first filter slot if a predicate reads it.
+ScanProjection PruneInput(BoundPlan& plan, std::optional<size_t> first_filter = {});
 
 }  // namespace quixote::detail

@@ -119,6 +119,8 @@ struct OutputState {
   // Set during planning, before any task can release a private output slot.
   uint64_t retained_rows = 0;
   std::optional<SinkProducerBound> producer_bound;
+  // Set during planning on a channel from a scan to a top-K.
+  std::shared_ptr<TopKCutoff> cutoff;
   std::atomic<bool> finished{false}, failed{false};
   std::atomic<bool> source_claimed{false};
   std::atomic<bool> sink_wake{false};

@@ -281,6 +281,36 @@ paying. Set the eligibility threshold from that crossover. Two seven-block
 series per host, Linux x86-64 and Apple M4, recipes under
 `benchmarks/experiments/`, frozen evidence, adverse results kept.
 
+## Skipping rows that cannot win
+
+Late materialization makes the payload cheap, but phase 1 still read the key
+and filter columns of every row. A top-K that reads directly from a scan now
+tells the scan which rows it would reject. This works with and without the
+two-phase plan, so it also helps queries that filter on their only payload.
+
+- **The bound.** Once a context's heap holds `K + OFFSET` rows, its worst row
+  bounds the result. The operator publishes that row's first sort key, and its
+  source position when there is only one key, in a `TopKCutoff`
+  (`src/topk_cutoff.h`). Readers take a snapshot without a lock. An old
+  snapshot keeps too many rows but never too few.
+- **Row groups.** The scan starts with the groups whose statistics allow the
+  best keys. It skips a group whose best key sorts after the bound, and leaves
+  a group part way through once the rest of it cannot win.
+- **Rows.** The scan reads the key before the other filter columns and tests it
+  against the bound. The other columns decode only pages that hold a candidate,
+  so an expensive string search runs on few rows. If more than half the rows of
+  a batch remain, the next batches filter first as before.
+- **Ties.** With one key, rows equal to the bound lose only if their slice
+  starts after the bounding row. With several keys they always stay.
+- **Order.** The scan visits groups out of source order, so the channel to the
+  top-K carries source positions on one context too.
+
+The bound applies when the first sort key is a plain integer, date, time,
+timestamp or decimal column of up to 18 digits, and no predicate or projected
+value can raise an error. Skipping a row would otherwise hide its error.
+Floating-point and string keys do not publish a bound. The Vortex scan does not
+use one.
+
 ## Implementation choices and Linux measurements
 
 Implemented decisions for the items originally left to the builder:

@@ -14,6 +14,7 @@
 #include "runtime_filter.h"
 #include "selected_rows.h"
 #include "simd_filter.h"
+#include "topk_cutoff.h"
 #include <bit>
 #include <filesystem>
 #include "pipeline.h"
@@ -239,7 +240,7 @@ struct ColumnCursor {
 };
 struct Context {
   Context(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource)
-      : decoder(budget), columns(resource), levels(resource), indices(resource), position_matches(resource), mask(resource), filters(resource), output(resource) {}
+      : decoder(budget), columns(resource), levels(resource), indices(resource), position_matches(resource), mask(resource), candidates(resource), filters(resource), output(resource) {}
   const Partition* partition = nullptr;
   std::unique_ptr<LocalFile> opened;
   const File* file = nullptr;
@@ -273,6 +274,20 @@ struct Context {
   bool observe_keys = false, checked_payload_index = false, dense_positions = false;
   bool EarlyPayloadMatch(uint64_t skip) const { return row == payload_row && skip <= filter_rows / 8; }
   bool encoded_filter = false, fused = false;
+  // A scan with a top-K cutoff can read the sort key before the other filter
+  // columns, which then skip rows that cannot win. The choice holds until the
+  // batch is filtered, because a decoder may suspend in between.
+  enum class First : uint8_t { Undecided, Key, Filters };
+  First first = First::Undecided;
+  TopKCutoff::View cutoff;
+  Column key;                           // Rows of the key batch not yet filtered.
+  uint32_t key_rows = 0, key_begin = 0; // Their number and first bit in candidates.
+  std::pmr::vector<uint64_t> candidates;
+  Column key_values;                    // The key of the current filter batch, if read first.
+  bool key_ready = false;
+  int64_t key_row = 0, filter_row = 0;  // Source rows the readers have reached.
+  // Batches to filter before trying the key first again.
+  uint32_t key_pause = 0, key_backoff = 1;
   bool pair_filters = false, allow_chunk_read = false;
   ReadAheadPolicy blocking_io;
   QueryState* io_query = nullptr;
@@ -323,6 +338,16 @@ class State final : public ScanState {
   std::size_t eager_columns_;
   bool late_search_ = false;
   size_t EarlyColumns() const { return eager_columns_ - late_search_; }
+  // The key is the first filter column if a predicate reads it, otherwise the
+  // first payload column. The columns read with or after it stay contiguous.
+  const TopKCutoff* cutoff_ = nullptr;
+  bool key_filter_ = false;
+  size_t KeySlot() const { return key_filter_ ? 0 : eager_columns_; }
+  std::pmr::vector<uint32_t> order_{&resource_};
+  size_t GroupAt(size_t ticket) const { return order_.empty() ? ticket : order_[ticket]; }
+  std::optional<uint64_t> BestRank(const RowGroup&) const;
+  bool Excluded(Context&) const;
+  void SelectCandidates(Context&, uint32_t count, ScanWork&);
   std::pmr::vector<StringPredicate> string_filters_;
   std::optional<RuntimeFilter> integer_membership_;
   size_t membership_column_ = 0;
@@ -573,6 +598,7 @@ class Plan final : public ScanPlan {
     return false;
   }
   bool CanFetchPositions() const override { return !positions && !coverage && !reuse; }
+  bool CanUseCutoff(size_t) const override { return !positions && !coverage && !reuse; }
   bool IsPositionFetch() const override { return positions != nullptr; }
   std::optional<uint64_t> EstimatedRows() const override {
     uint64_t total = 0;
@@ -793,6 +819,21 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
       eager_columns_ = selected_.size();
     }
   }
+  cutoff_ = projection.cutoff;
+  if (cutoff_) {
+    key_filter_ = eager_columns_ && selected_.front() == cutoff_->column;
+    if (!key_filter_) selected_.push_back(cutoff_->column);
+    // Start with the groups that can hold the best keys, so the bound
+    // tightens early and excludes most of the others by their statistics.
+    std::pmr::vector<std::pair<uint64_t, uint32_t>> ranked(&resource_);
+    const auto& groups = plan.metadata.groups;
+    ranked.reserve(groups.size());
+    for (size_t g = 0; g < groups.size(); ++g)
+      ranked.emplace_back(BestRank(groups[g]).value_or(UINT64_MAX), static_cast<uint32_t>(g));
+    std::ranges::sort(ranked);
+    order_.reserve(groups.size());
+    for (const auto& [rank, g] : ranked) order_.push_back(g);
+  }
   for (auto c : projection.outputs) {
     const auto found = std::find(selected_.begin(), selected_.end(), c);
     output_columns_.push_back(found - selected_.begin());
@@ -897,7 +938,7 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys) {
     if (survives(group) && ++survivors > contexts / 2) return;
   if (!survivors) return;
   for (size_t g = 0; g < groups.size(); ++g) {
-    const auto& group = groups[g];
+    const auto& group = groups[GroupAt(g)];
     if (group.rows <= plan_.range_rows || !survives(group)) continue;
     // Without an offset index every reader must walk earlier headers. Bound
     // repeated header reads even for a single very large row group.
@@ -922,6 +963,7 @@ bool State::ClaimRange(Context& context) {
     if (next != boundaries_.begin() && (next - 1)->ticket == ticket) context.begin = (next - 1)->row;
     if (next != boundaries_.end() && next->ticket == ticket + 1) context.end = next->row;
   }
+  context.group = GroupAt(context.group);
   context.split = context.begin || context.end;
   if (!context.end) context.end = plan_.metadata.groups[context.group].rows;
   return true;
@@ -1073,7 +1115,7 @@ bool State::StartPayloadIndex(QueryState& query, size_t index, Context& context,
     return false;
   context.checked_payload_index = true;
   const auto& group = plan_.metadata.groups[context.group];
-  const auto columns = std::span(selected_).subspan(eager_columns_);
+  const auto columns = std::span(selected_).subspan(payload.data() - context.columns.data(), payload.size());
   if (std::ranges::none_of(columns, [&](size_t c) {
         return group.indexes[c].offsets.valid(context.layout->footer_start);
       })) return false;
@@ -1105,11 +1147,71 @@ bool State::StartPayloadIndex(QueryState& query, size_t index, Context& context,
   return true;
 }
 
+// The lowest rank a row of this group can have, zero if its statistics cannot
+// tell, or nothing if every row is a null that sorts after all values.
+std::optional<uint64_t> State::BestRank(const RowGroup& group) const {
+  const auto& stats = group.columns[cutoff_->column];
+  if (cutoff_->nulls_first) {
+    if (stats.null_count != 0) return 0;
+  } else if (stats.null_count == group.rows) {
+    return {};
+  }
+  const auto encoding = plan_.Layout(group).encodings[cutoff_->column];
+  if (!encoding.bytes || encoding.bytes > 8) return 0;
+  const auto bounds = IntegerBounds(stats, encoding);
+  if (!bounds) return 0;
+  auto rank = [&](int64_t bound) {
+    return cutoff_->Rank(cutoff_->type == Type::UInt64 ? Int128{static_cast<uint64_t>(bound)} :
+                         cutoff_->type == Type::UInt32 ? Int128{static_cast<uint32_t>(bound)} : Int128{bound});
+  };
+  // Signed bounds of an unsigned column can cross once they are reinterpreted.
+  const auto low = rank(bounds->first), high = rank(bounds->second);
+  if (cutoff_->descending ? high > low : low > high) return 0;
+  return cutoff_->descending ? high : low;
+}
+
+// Whether no row from here to the end of the group can win.
+bool State::Excluded(Context& context) const {
+  cutoff_->Refresh(context.cutoff);
+  if (!context.cutoff.active()) return false;
+  const auto& group = plan_.metadata.groups[context.group];
+  const auto best = BestRank(group);
+  return !best || TopKCutoff::Bound{*best, group.ordinal + context.row} > context.cutoff.bound;
+}
+
+// Mark the rows of a new key batch that can still win.
+void State::SelectCandidates(Context& context, uint32_t count, ScanWork& work) {
+  ProfileScope filter(work.filter_profile);
+  const auto& key = context.key;
+  const unsigned width = cutoff_->type.id() == TypeId::Decimal128 ? key.value_width : ValueBitWidth(cutoff_->type) / 8;
+  const auto range = cutoff_->Range(context.cutoff, key, width,
+                                    plan_.metadata.groups[context.group].ordinal + context.row);
+  const auto* validity = key.validity.size() ? reinterpret_cast<const uint8_t*>(key.validity.data()) : nullptr;
+  context.candidates.resize((count + 63) / 64);
+  uint32_t kept = 0;
+  for (uint32_t row = 0; row < count; row += 64) {
+    const auto lanes = std::min(64u, count - row);
+    const auto all = UINT64_MAX >> (64 - lanes);
+    // A decimal stored in sixteen bytes has no lane to compare.
+    auto word = width ? range.Mask(row, lanes) : all;
+    if (cutoff_->nulls_first && validity) word |= all & ~ValidityMask(validity, key.offset + row, lanes);
+    context.candidates[row / 64] = word;
+    kept += std::popcount(word);
+  }
+  context.key_rows = count;
+  context.key_begin = 0;
+  // Reading the key first pays when it spares the other columns some rows.
+  // If most rows remain, filter a growing number of batches before retrying.
+  if (kept > count / 2) context.key_pause = context.key_backoff = std::min(context.key_backoff * 2, 64u);
+  else context.key_backoff = 1;
+}
+
 ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
                        ScanWork& work) {
   auto& context = contexts_[index];
   if (context.advance) {
     for (auto& column : context.filters) column.offset += context.advance;
+    context.key_values.offset += context.advance;
     context.advance = 0;
   }
   if (!context.filter_rows) context.filters.clear();
@@ -1175,6 +1277,11 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
       }
       return {ScanStatus::Skipped, {}, static_cast<uint64_t>(group.rows), group.ordinal};
     }
+    context.row = context.begin;
+    if (cutoff_ && Excluded(context)) {
+      if (auto* op = ProfileScope::Current(); op && !context.split) ProfileSlot::Add(op->op.row_groups_pruned, 1);
+      return {ScanStatus::Skipped, {}, static_cast<uint64_t>(context.end - context.begin), group.ordinal + context.begin};
+    }
     // Each active context holds at most one partition descriptor. Pruned groups
     // and metadata-only projections need no page reads.
     if (!plan_.file && !selected_.empty() && context.layout != &layout) {
@@ -1187,6 +1294,10 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     context.checked_payload_index = nested_selected_ || group.indexes.empty() || context.dense_positions;
     context.slice = 0;
     context.row = context.search_row = context.payload_row = context.begin;
+    context.key_row = context.filter_row = context.begin;
+    context.first = Context::First::Undecided;
+    context.key_rows = 0;
+    context.key_ready = false;
 #if defined(__APPLE__)
     context.group_bytes = 0;
     context.initial_prepare = true;
@@ -1216,7 +1327,10 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
       }
       column.Validate(group.rows, layout.footer_start);
       auto* cache = plan_.save_pages && !plan_.cached_columns[c] ? nullptr : pages_;
-      const auto probe = context.columns.size() < EarlyColumns() && uint64_t(column.length) <= chunk_limit
+      // Once a bound exists only the key is sure to be read.
+      const bool early = context.cutoff.active() ? context.columns.size() == KeySlot()
+                                                 : context.columns.size() < EarlyColumns();
+      const auto probe = early && uint64_t(column.length) <= chunk_limit
           ? static_cast<uint32_t>(column.length) : PageInput::kLookahead;
       context.columns.push_back({PageInput(budget_, column.offset, column.length, probe),
           ColumnReader(budget_, context.decoder, layout.schema.fields[c].type,
@@ -1336,7 +1450,32 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     for (const auto& c : columns) count = std::min<uint64_t>(count, c.reader.BatchSize());
     return static_cast<uint32_t>(count);
   };
-  if (context.selection && !context.filter_rows) {
+  // Bring columns that have fallen behind up to the current row. Pages that end
+  // before the first row they are needed for, `ahead` rows further on, are not decoded.
+  enum class Reading { Filter, Search, Payload };
+  auto align = [&](std::span<ColumnCursor> columns, int64_t& row, uint32_t ahead, Reading reading) {
+    for (;;) {
+      const auto skip_rows = context.row - row + ahead;
+      if (reading == Reading::Payload && !context.checked_payload_index && !context.selection &&
+          !context.EarlyPayloadMatch(skip_rows) &&
+          StartPayloadIndex(query, index, context, columns, skip_rows)) return ScanStatus::Waiting;
+      auto status = Prepare(query, context, index, columns, work, skip_rows);
+      if (status != ScanStatus::Ready || row == context.row) return status;
+      auto skip = page_rows(columns, context.row - row);
+      for (auto& c : columns) {
+        if (reading == Reading::Search) c.reader.SkipFilterRows(skip, context.levels, context.indices);
+        else c.reader.Skip(skip, context.levels, context.indices);
+      }
+      row += skip;
+      if (query.ShouldYield()) return ScanStatus::Yield;
+    }
+  };
+  auto skip_to = [&](int64_t row) -> ScanResult {
+    const auto begin = std::exchange(context.row, row);
+    return {ScanStatus::Skipped, {}, static_cast<uint64_t>(row - begin), group.ordinal + begin};
+  };
+  if (cutoff_ && !context.filter_rows && !context.key_rows && Excluded(context)) return skip_to(context.end);
+  if (context.selection && !context.filter_rows && !context.key_rows) {
     const auto& ranges = context.selection->ranges;
     if (context.interval < ranges.size() && context.row == ranges[context.interval].second)
       ++context.interval;
@@ -1347,6 +1486,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     }
     const auto [start, end] = ranges[context.interval];
     if (context.row < start) {
+      if (cutoff_) return skip_to(start);  // Each column catches up when it is next read.
       auto eager = deferred ? filters : cursors;
       auto status = Prepare(query, context, index, eager, work, start - context.row);
       if (status != ScanStatus::Ready) return {status, {}, 0};
@@ -1404,23 +1544,96 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     context.filter_rows = end - context.row;
     context.filter_offset = 0;
   }
+  if (cutoff_ && !context.filter_rows && context.first == Context::First::Undecided) {
+    const bool pause = context.key_pause != 0;
+    context.key_pause -= pause;
+    context.first = context.cutoff.active() && !pause ? Context::First::Key : Context::First::Filters;
+  }
   if (!context.filter_rows) {
+    const bool key_first = context.first == Context::First::Key;
     auto eager = deferred ? filters : cursors;
-    auto status = Prepare(query, context, index, eager, work);
-    if (status != ScanStatus::Ready) return {status, {}, 0};
-    const auto count = page_rows(eager, std::min<uint64_t>(max_rows, context.end - context.row));
+    uint64_t rows = std::min<uint64_t>(max_rows, context.end - context.row);
+    uint32_t candidate = 0;
+    if (cutoff_) {
+      auto key = cursors.subspan(KeySlot(), 1);
+      if (key_first && !context.key_rows) {
+        auto status = align(key, context.key_row, 0, Reading::Filter);
+        if (status != ScanStatus::Ready) return {status, {}, 0};
+        const auto count = page_rows(key, rows);
+        context.key = key.front().reader.Read(count, context.levels);
+        context.key_row += count;
+        SelectCandidates(context, count, work);
+      }
+      if (key_first) {
+        rows = std::min<uint64_t>(rows, context.key_rows);
+        while (candidate < rows) {
+          const auto bit = context.key_begin + candidate;
+          const auto word = context.candidates[bit / 64] >> (bit % 64);
+          if (word) { candidate += std::countr_zero(word); break; }
+          candidate += 64 - bit % 64;
+        }
+        candidate = std::min<uint64_t>(candidate, rows);
+      }
+      auto status = ScanStatus::Ready;
+      const bool joined = key_filter_ && !key_first && context.key_row == context.filter_row;
+      if (key_filter_ && !joined) {
+        eager = eager.subspan(1);
+        if (!key_first) status = align(key, context.key_row, 0, Reading::Filter);
+      }
+      if (status == ScanStatus::Ready && candidate < rows)
+        status = align(eager, context.filter_row, candidate, Reading::Filter);
+      if (joined) context.key_row = context.filter_row;
+      if (status != ScanStatus::Ready) return {status, {}, 0};
+      if (candidate < rows) rows = page_rows(eager, rows);
+      if (key_filter_ && !key_first) {
+        eager = filters;
+        rows = page_rows(eager, rows);
+      }
+    } else {
+      auto status = Prepare(query, context, index, eager, work);
+      if (status != ScanStatus::Ready) return {status, {}, 0};
+      rows = page_rows(eager, rows);
+    }
+    const auto count = static_cast<uint32_t>(rows);
+    if (key_first) {
+      const auto begin = context.key_begin;
+      context.key_values = context.key;
+      context.key.offset += count;
+      context.key_rows -= count;
+      context.key_begin += count;
+      if (!context.key_rows) {
+        context.key = {};
+        context.first = Context::First::Undecided;
+      }
+      if (candidate >= count) return skip_to(context.row + count);
+      context.mask.assign((count + 63) / 64, 0);
+      for (uint32_t row = 0; row < count; row += 64) {
+        const auto bit = begin + row;
+        auto word = context.candidates[bit / 64] >> (bit % 64);
+        if (bit % 64 && bit / 64 + 1 < context.candidates.size())
+          word |= context.candidates[bit / 64 + 1] << (64 - bit % 64);
+        context.mask[row / 64] = word;
+      }
+      if (count % 64) context.mask.back() &= UINT64_MAX >> (64 - count % 64);
+    } else if (cutoff_) {
+      context.first = Context::First::Undecided;
+      if (key_filter_) context.key_row = context.row + count;
+    }
+    context.key_ready = key_first;
+    if (cutoff_) context.filter_row = context.row + count;
     context.filters.reserve(eager_columns_);
+    if (key_first && key_filter_) context.filters.push_back(context.key_values);
     std::optional<SelectedPrefix> prefix;
-    context.encoded_filter = late_search_ || (deferred &&
+    context.encoded_filter = cutoff_ || late_search_ || (deferred &&
         std::ranges::any_of(string_filters_, [&](const auto& p) {
           return context.columns[p.column].reader.CanFilterStrings();
         }));
-    if (context.encoded_filter) {
+    if (context.encoded_filter && !key_first) {
       context.mask.assign((count + 63) / 64, UINT64_MAX);
       if (count % 64) context.mask.back() >>= 64 - count % 64;
     }
-    for (size_t i = 0; i < filters.size(); ++i) {
-      auto& reader = filters[i].reader;
+    for (auto& column : eager) {
+      auto& reader = column.reader;
       if (context.encoded_filter && reader.CanFilterStrings()) {
         ProfileScope filter(work.filter_profile);
         context.filters.push_back(reader.FilterStrings(count, context.levels, context.mask));
@@ -1460,26 +1673,10 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     first_match = FirstRangeMatch(work, context.filters, count);
   auto first = context.fused ? *first_match :
       context.matches.empty() ? count : context.matches.front() - context.filter_offset;
-  auto align = [&](std::span<ColumnCursor> columns, int64_t& row, bool search) {
-    for (;;) {
-      const auto skip_rows = context.row - row + first;
-      if (!search && !context.checked_payload_index && !context.selection && !context.EarlyPayloadMatch(skip_rows) &&
-          StartPayloadIndex(query, index, context, columns, skip_rows)) return ScanStatus::Waiting;
-      auto status = Prepare(query, context, index, columns, work, skip_rows);
-      if (status != ScanStatus::Ready || row == context.row) return status;
-      auto skip = page_rows(columns, context.row - row);
-      for (auto& c : columns) {
-        if (search) c.reader.SkipFilterRows(skip, context.levels, context.indices);
-        else c.reader.Skip(skip, context.levels, context.indices);
-      }
-      row += skip;
-      if (query.ShouldYield()) return ScanStatus::Yield;
-    }
-  };
   if (late_search_ && first < count) {
     if (context.search_row <= context.row) {
       auto search = cursors.subspan(EarlyColumns(), 1);
-      auto status = align(search, context.search_row, true);
+      auto status = align(search, context.search_row, first, Reading::Search);
       if (status != ScanStatus::Ready) return {status, {}, 0};
       count = page_rows(search, count);
       if (first < count) {
@@ -1494,8 +1691,22 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     }
   }
   bool matched = first < count;
+  const bool payload_key = cutoff_ && !key_filter_;
+  const bool joined = payload_key && !context.key_ready && context.key_row == context.payload_row;
+  if (matched && payload_key && !joined) {
+    // The key has its own position until the payload next reaches the same row.
+    if (!context.key_ready) {
+      auto key = payload.first(1);
+      auto status = align(key, context.key_row, first, Reading::Payload);
+      if (status != ScanStatus::Ready) return {status, {}, 0};
+      count = page_rows(key, count);
+      matched = first < count;
+    }
+    payload = payload.subspan(1);
+  }
   if (matched && !payload.empty()) {
-    auto status = align(payload, context.payload_row, false);
+    auto status = align(payload, context.payload_row, first, Reading::Payload);
+    if (joined) context.key_row = context.payload_row;
     if (status != ScanStatus::Ready) return {status, {}, 0};
     count = page_rows(payload, count);
     matched = first < count;
@@ -1512,6 +1723,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
   context.row += count;
   if (!matched) return {ScanStatus::Skipped, {}, count, ordinal};
   context.payload_row = context.row;
+  if (payload_key && !context.key_ready) context.key_row = context.row;
   if (context.fused) {
     if (std::ranges::all_of(payload, [count](const auto& c) { return c.reader.CanBorrow(count); }))
       return {ScanStatus::Ready, context.filters, count, ordinal};
@@ -1896,6 +2108,10 @@ ScanOutput State::Hydrate(std::size_t index, uint32_t rows,
     } else if (c < eager_columns_) {
       output.push_back(!compact || selection.size() == rows ? context.filters[c] :
           GatherColumn(budget_, plan_.metadata.schema.fields[selected_[c]], context.filters[c], selection,
+                       preserve_storage_));
+    } else if (context.key_ready && c == KeySlot()) {
+      output.push_back(selection.size() == rows ? context.key_values :
+          GatherColumn(budget_, plan_.metadata.schema.fields[selected_[c]], context.key_values, selection,
                        preserve_storage_));
     } else {
       auto& reader = context.columns[c].reader;
