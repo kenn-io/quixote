@@ -89,17 +89,22 @@ void AggregateStages() {
     auto label = digit.RegexpReplace("([0-9])", R"(item-\1)");
     CHECK(rows.Filter(label.RegexpLike("^item-2$")).Collect().num_rows() == 1);
     auto summary = rows.Filter(word.Equal(LitUtf8("b"))).Select({
-        Col("x").StddevSamp(), value.AnyValue()}).Collect();
+        Col("x").StddevSamp(), value.AnyValue(), Col("x").Multiply(Col("x")).BitOr().Alias("or"),
+        Col("x").Add(Lit(int64_t{4})).BitAnd().Alias("and"), Col("x").Multiply(Col("x")).BitXor().Alias("xor")}).Collect();
     ArrowSchema summary_schema{}; ArrowArray summary_array{};
     ExportArray(summary.batches()[0], &summary_schema, &summary_array);
     CHECK(summary_array.length == 1);
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 5; ++i) {
       const auto* child = summary_array.children[i];
       const auto* valid = static_cast<const uint8_t*>(child->buffers[0]);
       CHECK(!valid || (valid[child->offset / 8] & (1U << (child->offset % 8))));
     }
     CHECK(*static_cast<const double*>(summary_array.children[0]->buffers[1]) == 1.);
     CHECK(*static_cast<const int64_t*>(summary_array.children[1]->buffers[1]) == 1);
+    // Of 1, 4 and 9, then 5, 6 and 7.
+    CHECK(*static_cast<const int64_t*>(summary_array.children[2]->buffers[1]) == 13);
+    CHECK(*static_cast<const int64_t*>(summary_array.children[3]->buffers[1]) == 4);
+    CHECK(*static_cast<const int64_t*>(summary_array.children[4]->buffers[1]) == 12);
     summary_array.release(&summary_array); summary_schema.release(&summary_schema);
     auto twice = rows.UnionAll(rows);
     CHECK(twice.Intersect(twice).Collect().num_rows() == 3);

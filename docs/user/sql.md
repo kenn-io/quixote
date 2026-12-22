@@ -177,6 +177,22 @@ DuckDB's TPC-H queries Q01 through Q22 unchanged. The sections below say where
 Quixote differs from one of them, and which forms each area does not support
 yet. An unsupported form raises `NotImplementedError` or `ValueError`.
 
+### Short forms
+
+- `SELECT * EXCLUDE (a, b)` leaves columns out, and `SELECT * REPLACE (upper(name)
+  AS name)` changes one in place. Both work after `t.*` too, and `EXCLUDE` comes
+  first. `EXCLUDE (t.id)` removes the column of one table only.
+- `FROM t` selects every column, and `FROM t SELECT a WHERE b > 1` puts the
+  tables first. `TABLE t` is the PostgreSQL spelling of `FROM t`.
+- `UNION BY NAME` and `UNION ALL BY NAME` match columns by name. A column that
+  one side lacks is NULL there. Without `BY NAME`, columns match by position.
+- `REPLACE` is an error when its name fits several columns, such as the `id` of two
+  joined tables. DuckDB replaces the first and drops the others.
+
+Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE`, `COLUMNS(...)`, a star in a
+correlated `IN`, `ANY`, `ALL` or scalar subquery, and `EXCLUDE` or `REPLACE` in a
+correlated `EXISTS`.
+
 ### Numbers and casts
 
 - An underscore may separate two digits of a number: `1_000_000`. A name that
@@ -277,8 +293,14 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 - As in DuckDB, an input column wins over an alias of the same name. Two places
   differ. `ORDER BY name` or `DISTINCT ON (name)` alone means the output column,
   and `HAVING` reads `name` as an alias unless it is one of the grouped columns.
-- An alias that two items share is an error in these clauses, where DuckDB takes
-  the last one. `ORDER BY name` or `DISTINCT ON (name)` alone takes the first.
+- An alias that two different outputs share is an error in all of these clauses
+  and in `GROUP BY`. `ORDER BY name` and `DISTINCT ON (name)` alone also refuse a
+  name that outputs have without an alias. Both `SELECT a AS x, b AS x FROM t
+  ORDER BY x` and `SELECT * FROM t JOIN u ON t.k = u.k ORDER BY k` fail, as in
+  PostgreSQL; DuckDB runs the first and sorts by the last `x`. Use a position,
+  `ORDER BY 1`, or give the outputs different names. Outputs that repeat one
+  expression can share a name, except in an `ORDER BY` after a set operation or a
+  query in parentheses.
 - An alias stands for its expression, so using it repeats the work.
 
 Not supported yet: an outer query's alias inside a subquery, as in
@@ -298,9 +320,25 @@ Not supported yet: an outer query's alias inside a subquery, as in
 - `percent_rank()`, `cume_dist()`, and `ntile(n)` are supported in SQL. Constant
   non-positive `ntile` counts fail at plan time even on empty input; dynamic
   non-positive counts fail at evaluation time on surviving rows.
+- `ROWS`, `RANGE` and `GROUPS` frames take any bounds and `EXCLUDE`. A `RANGE`
+  distance is a number, or an `INTERVAL` for dates, timestamps and times. Integer
+  and decimal keys take only integer and decimal distances, so write `0.5` and
+  not `5e-1`. DuckDB compares those keys in floating point instead. As in
+  PostgreSQL, a distance may be larger than the key's type can hold, where DuckDB
+  raises an error, and `REAL` keys measure distances in `DOUBLE`.
+- Window aggregates accept `FILTER (WHERE ...)`, and `count`, `sum` and `avg`
+  accept `DISTINCT`. Write `IGNORE NULLS` inside the parentheses, as in
+  `last_value(price IGNORE NULLS)`.
 
-Not supported yet: custom window frames, correlated subqueries that use
-`QUALIFY` or `WINDOW`, and subqueries inside a window function or its
+Run `examples/sql_window_frames.py` for a moving average, a weekly total and a
+value carried forward over nulls:
+
+```python
+--8<-- "examples/sql_window_frames.py"
+```
+
+Not supported yet: frame offsets that vary by row, correlated subqueries that
+use `QUALIFY` or `WINDOW`, and subqueries inside a window function or its
 specification under `QUALIFY`.
 
 ### Grouping and aggregates
@@ -312,6 +350,10 @@ specification under `QUALIFY`.
   selected.
 - `bool_and(x)` and `bool_or(x)` are supported without PostgreSQL's `every(x)`
   alias, following DuckDB 2.0.1.
+- `bit_and(x)`, `bit_or(x)` and `bit_xor(x)` take integers and return their type.
+- `count_if(condition)` (alias `countif`) counts the rows where a boolean
+  condition is true. It is zero when there are none; DuckDB returns null if every
+  condition is null.
 - `SELECT DISTINCT ON (keys) ...` follows DuckDB: `ORDER BY` need not start with
   the `DISTINCT ON` keys, and omitting `ORDER BY` keeps one arbitrary row per
   key.
@@ -328,10 +370,16 @@ Not supported yet: `first()` (use `any_value()`), `GROUPING(...)` inside `IN (SE
   three-valued logic, matching `(a, b) IN (SELECT ...)`, rather than DuckDB's
   struct comparison on null fields.
 
-Not supported yet: scalar subqueries inside `OR`, `NOT` or `CASE`, a correlated
-`IN` over an aggregate that uses `HAVING` or a non-equality correlation, and an
-aggregate in a correlated subquery that reads a column of the outer query, such
-as `sum(o2.amount * customer.rate)`.
+- A scalar subquery that finds no row is NULL, and one that finds two is an
+  error. As in DuckDB, that error does not depend on `CASE` or `OR`: it is raised
+  even if no row needs the value. PostgreSQL raises it only for a row that does.
+  Another `AND` condition in `WHERE`, `HAVING` or `QUALIFY` removes rows before a
+  correlated subquery is checked for them. Add `LIMIT 1` or use an aggregate to
+  read one row.
+
+Not supported yet: a correlated `IN` over an aggregate that uses `HAVING` or a
+non-equality correlation, and an aggregate in a correlated subquery that reads a
+column of the outer query, such as `sum(o2.amount * customer.rate)`.
 
 ### Joins and common table expressions
 
@@ -340,7 +388,7 @@ Not supported yet: `WITH RECURSIVE`, `NATURAL JOIN`, `ASOF JOIN`,
 
 ## Query optimizer
 
-The SQL frontend runs six main optimization passes:
+The SQL frontend runs seven main optimization passes:
 
 - **Cost-based join ordering and build-side selection.** Estimates input sizes
   from Parquet row-group metadata and runs DPccp join enumeration to pick the
@@ -359,6 +407,9 @@ The SQL frontend runs six main optimization passes:
   grouping below key-lookup joins.
 - **Top-K fusion.** Fuses `ORDER BY ... LIMIT` into a bounded top-K operator
   even when sort keys are not selected.
+- **Early choice of groups.** For `GROUP BY ... LIMIT n` without `ORDER BY`,
+  picks `n` groups from the first rows and skips the rows of all others.
+  `SELECT DISTINCT ... LIMIT n` stops reading once it has `n` rows.
 
 In the verified SF 100 `suite.py` sweep at Quixote 0.5.0 (`faa130c`, 64 cores,
 default 8 GiB per-query budget), unmodified SQL finishes all 22 TPC-H queries

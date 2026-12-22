@@ -195,6 +195,10 @@ to rank sales within each region, highest first. Use an empty vector for
 either set of keys. Each expression needs a unique output alias. Add
 `Col("sales").Lag(1, Lit(int64_t{0})).Alias("previous")` to the same call
 to read the preceding Int64 sale, with zero for the first sale in each region.
+Pass a frame last to choose the rows that aggregates read:
+`{WindowFrame::Unit::Rows, -2, 0}` takes the current row and the two before it,
+and `{WindowFrame::Unit::Range, {-1, "month"}, 0}` the month up to a date key.
+See [window functions](semantics.md#window-functions) for the rules.
 
 ## Disk spilling
 

@@ -238,8 +238,7 @@ Parquet helpers in `include/quixote/parquet.h`:
     default peer-group frame; explicit custom frame bounds reject with
     `NotImplemented`.
   - `WITH RECURSIVE`, `NATURAL JOIN`, inequality-only outer joins (`LEFT/RIGHT/FULL`
-    with zero equi-join keys), and subqueries inside `OR`/`NOT`/`CASE` reject at
-    bind time with `ErrorCode::NotImplemented`.
+    with zero equi-join keys) reject at bind time with `ErrorCode::NotImplemented`.
 
 ### 3.2 Join ordering and outer-join pushdown boundaries
 
@@ -266,10 +265,18 @@ otherwise it must resolve unambiguously in the outer scope, and it is bound to
 the outer physical column (an outer `struct.field` becomes `struct_field` on it).
 Later steps bind outer references by physical name only.
 
-All subqueries are decorrelated only in top-level `WHERE` / `HAVING` conjunct
-positions (scalar subqueries also in `SELECT` expressions and comparison arms);
-subqueries inside `OR`, `NOT`, or `CASE` (other than `NOT EXISTS` / `NOT IN` as
-a top-level conjunct) fail cleanly with `ErrorCode::NotImplemented`.
+The forms below apply to a top-level `WHERE` / `HAVING` conjunct. Anywhere else
+(under `OR`, `NOT` or `CASE`, or in a `SELECT` item), `EXISTS`, `IN` and
+`ANY` / `ALL` add a Boolean column to the outer rows, and a scalar subquery adds
+its value.
+
+The subquery runs before the expression around it, and so does the check for a
+second row. It therefore also fails for a row whose `CASE` branch or `OR` side
+does not need the value, as DuckDB does. An attempt to check only the rows that
+need it was dropped: it had to repeat the conditions of the expression outside
+it, where window functions, `QUALIFY` and the common type of a `CASE` are not
+known yet. Conjuncts without a subquery run first (`ApplyConjuncts`), so a
+correlated subquery is not checked for the rows they remove.
 
 1. **Uncorrelated `EXISTS` / `NOT EXISTS`**: inner `LIMIT 1` -> `count(*)` ->
    `Cross` join -> `count > 0` (or `count == 0`).

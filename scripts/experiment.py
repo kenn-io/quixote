@@ -87,7 +87,7 @@ def execute(command, cwd, environment, timeout):
     try:
         with subprocess.Popen(command, cwd=cwd, env=os.environ | environment,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              text=True, start_new_session=True) as process:
+                              text=True, errors="backslashreplace", start_new_session=True) as process:
             record["pid"] = process.pid
             try:
                 stdout, stderr = process.communicate(timeout=timeout)

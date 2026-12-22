@@ -35,6 +35,10 @@ class QUIXOTE_EXPORT Expr {
   Expr TryCast(Type type) const;
   Expr Min() const;
   Expr Max() const;
+  // Combine the bits of a group's non-null integers.
+  Expr BitAnd() const;
+  Expr BitOr() const;
+  Expr BitXor() const;
   Expr Avg() const;
   Expr StddevSamp() const;
   Expr StddevPop() const;
@@ -126,8 +130,13 @@ class QUIXOTE_EXPORT Expr {
   Expr Sum() const;
   Expr Count() const;
   Expr CountDistinct() const;
-  Expr Lag(int64_t offset = 1, std::optional<Expr> fallback = {}) const;
-  Expr Lead(int64_t offset = 1, std::optional<Expr> fallback = {}) const;
+  // The value at the first, last or nth row of the window frame, counted from one.
+  // With `ignore_nulls` only the rows with a value count.
+  Expr FirstValue(bool ignore_nulls = false) const;
+  Expr LastValue(bool ignore_nulls = false) const;
+  Expr NthValue(int64_t n, bool ignore_nulls = false) const;
+  Expr Lag(int64_t offset = 1, std::optional<Expr> fallback = {}, bool ignore_nulls = false) const;
+  Expr Lead(int64_t offset = 1, std::optional<Expr> fallback = {}, bool ignore_nulls = false) const;
   Expr Alias(std::string name) const;
  private:
   friend QUIXOTE_EXPORT Expr IfElse(Expr, Expr, Expr);

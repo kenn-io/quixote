@@ -22,6 +22,9 @@ return null for no values and zero for one value, including NaN or infinity.
 With two or more values, any NaN or infinity gives NaN. The result is also
 NaN if the Float64 calculation overflows.
 
+`bit_and()`, `bit_or()` and `bit_xor()` combine the bits of the non-null
+integers and return their type, or null if there are none.
+
 `any_value()` returns one non-null input with its original type, or null if
 there is none. The chosen value can vary with execution order. Within a group
 its result is nullable only if its input is; without a group it is always
@@ -273,11 +276,37 @@ rank advances by one. With no order keys, all rows in a partition are peers.
 selects the current row. The default applies only outside the partition.
 An in-range null stays null.
 
-With order keys, sum, count, average and extrema include every row through
-the last peer of the current row. Without order keys they cover the entire
-partition. Integer window sums use Decimal128(38, 0). Windows consume their
-input before emitting batches of up to 4,096 rows. The sort, retained input and
-window state must fit the query budget.
+With order keys, an aggregate includes every row through the last peer of the
+current row. Without order keys it covers the entire partition. A frame chooses
+other rows. `rows_between(-2, 0)` takes the current row and the two before it.
+`groups_between` counts groups of peers instead of rows, and `range_between`
+measures distance in the only order key, so `range_between(-10, 0)` takes the
+rows whose key is at most 10 less than the current one. For a descending key,
+rows before the current one have larger keys. `None` reaches the end of the
+partition. An integer or decimal key takes an integer or `Decimal` distance, and
+only a floating-point key takes a float. Dates, timestamps and times take a `timedelta` or a pair such as
+`(-1, "month")`, which clamps to the end of a shorter month. A row with a null
+order key is at a distance only from other null keys. An empty frame counts
+zero and otherwise returns null. Pass `exclude="current_row"`, `"group"` or
+`"ties"` to leave out the current row, its peers and itself, or only its peers.
+
+`first_value()`, `last_value()` and `nth_value(n)` read a row of the frame. The
+default frame ends at the current row's last peer, so `last_value()` needs
+`rows_between(None, None)` to reach the end of the partition. With
+`ignore_nulls=True` they, `lag()` and `lead()` pass over nulls. Row numbers,
+ranks, `lag()` and `lead()` take no notice of the frame.
+
+Integer window sums use Decimal128(38, 0). Integer and decimal totals over a
+moving frame are exact. A floating-point sum, average or variance adds up only
+the values in its frame, so a NaN, an infinity or a much larger number leaves
+no trace after it. The order of the additions can differ from a frame that
+starts at the first row, and the last digits with it.
+
+Windows consume their input before emitting batches of up to 4,096 rows. The
+sort, retained input and window state must fit the query budget. Windows do not
+spill. A distinct aggregate and `ignore_nulls` also keep up to 40 bytes for
+each row of the largest partition, and exceeding the budget raises
+`ResourceLimitError`.
 
 ## Appending queries
 
@@ -345,7 +374,10 @@ cancellation does not make it reusable.
 in input order. An offset at or beyond the end returns an empty result.
 `limit(0)` validates the plan/schema without pulling input. Other limits stop
 upstream work after the required rows, then drain already accepted work. Errors
-from accepted work still propagate. Foreign stream callbacks and blocking file
+from accepted work still propagate, but rows that are never read raise none.
+A limit on groups with no sort between them returns any groups, each with all of
+its rows. Quixote groups only the rows it needs for them, and stops reading early
+when there is nothing to aggregate. Foreign stream callbacks and blocking file
 I/O cannot be forcibly interrupted and can delay cancellation/close.
 
 Results, exported Arrow objects and delivered batches remain valid after closing

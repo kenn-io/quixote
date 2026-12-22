@@ -2,9 +2,12 @@
 #pragma once
 #include <atomic>
 #include <chrono>
+#include <concepts>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include "quixote/batch.h"
 #include "quixote/expression.h"
@@ -54,6 +57,33 @@ struct SortKey {
   bool descending = false;
   bool nulls_first = false;
 };
+// One end of a window frame, counted from the current row: a negative offset lies
+// before it and a positive one after it. Without an offset the frame reaches the
+// end of the partition on that side.
+struct FrameBound {
+  FrameBound() = default;
+  FrameBound(std::nullopt_t) {}
+  template <std::integral T>
+  FrameBound(T rows)
+      : offset(std::is_unsigned_v<T> ? LitUInt64(static_cast<uint64_t>(rows)) : Lit(static_cast<int64_t>(rows))) {}
+  // A distance in the order key: an integer or decimal literal, or a floating-point one for a floating-point key.
+  FrameBound(Expr literal) : offset(std::move(literal)) {}
+  // A distance between dates, timestamps or times, such as {-1, "month"}.
+  FrameBound(int64_t count, std::string interval) : offset(Lit(count)), unit(std::move(interval)) {}
+  std::optional<Expr> offset;
+  std::string unit;
+};
+// The rows of its partition that an aggregate or value function reads for each row.
+// Rows counts rows, Groups counts groups of rows with equal order keys, and Range
+// measures distance in the only order key. The default frame ends at the last peer
+// of the current row.
+struct WindowFrame {
+  enum class Unit : uint8_t { Range, Rows, Groups };
+  enum class Exclude : uint8_t { None, CurrentRow, Group, Ties };
+  Unit unit = Unit::Range;
+  FrameBound start, end = 0;
+  Exclude exclude = Exclude::None;
+};
 namespace detail { struct QueryData; struct StreamData; struct QueryAccess; }
 
 class QUIXOTE_EXPORT ResultStream {
@@ -88,7 +118,7 @@ class QUIXOTE_EXPORT Query {
              JoinType type = JoinType::Inner, std::optional<Expr> residual_filter = std::nullopt,
              std::string right_suffix = "_right") const;
   Query Window(std::vector<std::string> partition_by, std::vector<SortKey> order_by,
-               std::vector<Expr> expressions) const;
+               std::vector<Expr> expressions, WindowFrame frame = {}) const;
   Query Limit(uint64_t rows, uint64_t offset = 0) const;
   Query Sort(std::vector<SortKey> keys) const;
   const Schema& schema() const noexcept;
