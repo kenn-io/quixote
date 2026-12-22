@@ -705,10 +705,9 @@ RegexMatcher::RegexMatcher(const RegexProgram& program, std::pmr::memory_resourc
 
 // Ordered epsilon closure. The first path to an instruction at this position
 // wins, including its captures. Save and Split never recurse on the C++ stack.
-void RegexMatcher::Add(Queue& queue, int pc, const std::array<size_t, 20>& src_slots,
+void RegexMatcher::Add(Queue& queue, int pc, const void* active,
                        std::string_view text, size_t pos, size_t nslots) {
   // Fast straight-line path avoids touching pending_ when no Split is hit.
-  const size_t* active = src_slots.data();
   std::array<size_t, 20> local;
   bool copied = false;
   while (seen_[pc] != generation_) {
@@ -816,7 +815,7 @@ bool RegexMatcher::Find(std::string_view text, size_t pos, bool existence_only) 
       }
       if (nslots) initial_slots[0] = 0;
       pos = program_.anchored_prefix.size();
-      Add(current_, program_.prefix_pc, initial_slots, text, pos, nslots);
+      Add(current_, program_.prefix_pc, initial_slots.data(), text, pos, nslots);
       seeded = true;
     }
   }
@@ -834,7 +833,7 @@ bool RegexMatcher::Find(std::string_view text, size_t pos, bool existence_only) 
         if (pos == text.size()) { scanned_ = pos; return false; }
       }
       if (nslots) initial_slots[0] = pos;
-      Add(current_, program_.start, initial_slots, text, pos, nslots);
+      Add(current_, program_.start, initial_slots.data(), text, pos, nslots);
       seeded = true;
     }
     if (current_.empty() && program_.anchored_begin) {
@@ -861,7 +860,7 @@ bool RegexMatcher::Find(std::string_view text, size_t pos, bool existence_only) 
         if (p > pos) {
           next_.clear();
           ++generation_;
-          Add(next_, program_.code[pc].out, current_[0].slots, text, p, nslots);
+          Add(next_, program_.code[pc].out, current_[0].slots.data(), text, p, nslots);
           current_.swap(next_);
           pos = p;
           continue;
@@ -894,7 +893,7 @@ bool RegexMatcher::Find(std::string_view text, size_t pos, bool existence_only) 
             if (nslots) std::memcpy(dst.slots.data(), thread.slots.data(), nslots * sizeof(size_t));
           }
         } else {
-          Add(next_, out, thread.slots, text, pos+width, nslots);
+          Add(next_, out, thread.slots.data(), text, pos+width, nslots);
         }
       }
     }

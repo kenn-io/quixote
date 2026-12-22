@@ -8,7 +8,7 @@ import pytest
 
 import quixote as qe
 
-LETTERS = ["a", "b", "c", "x", "A", "K", "k", "0", "7", " ", "\n", "_", "-", ".", "é", "É", "и", "ß", "😀", "\t"]
+LETTERS = ["a", "b", "c", "x", "A", "K", "k", "\u212a", "s", "\u017f", "0", "7", " ", "\n", "_", "-", ".", "é", "É", "и", "ß", "😀", "\t"]
 
 
 def _pattern(state, depth=2):
@@ -55,9 +55,9 @@ def test_random_patterns_match_duckdb(seed):
             pattern = state.choice(["", "", "", "(?i)", "(?m)", "(?s)"]) + _pattern(state)
             if case % 10 == 9:
                 at = state.randint(0, len(pattern))
-                pattern = pattern[:at] + state.choice(["(", ")", "[", "*", "+", "{1001}", "(?=a)", r"\1"]) + pattern[at:]
-            rewrite = "".join(state.choices(["-", "", r"\1", r"\0", "<", "é", r"\\"], k=state.randint(0, 3)))
-            group = state.choice([0, 1])
+                pattern = pattern[:at] + state.choice(["(", ")", "[", "*", "+", "{1001}", "(?=a)", "(?<!a)"]) + pattern[at:]
+            rewrite = "".join(state.choices(["-", "", r"\1", r"\2", r"\0", "<", "é", r"\\"], k=state.randint(0, 3)))
+            group = state.choice([0, 1, 2])
             s = qe.col("s")
             for sql, parameters, expression in (
                     ("regexp_matches(s, $1)", [pattern], lambda: s.regexp_like(pattern)),
