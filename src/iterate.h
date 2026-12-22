@@ -23,8 +23,9 @@ struct IteratePlan {
   std::vector<WorkingTable> outer;
 };
 
-// Whether `match` accepts an input that `plan` reads, also in the recursions inside it.
-bool AnyLeaf(const QueryData& plan, const std::function<bool(const Input&)>& match);
+// Whether `match` accepts a part of `plan`. It does not see the recursions in the plan themselves, but
+// the parts of their seeds and steps.
+bool AnyPart(const QueryData& plan, const std::function<bool(const QueryData&)>& match);
 
 // How many rows a round has for each context that runs it. They are those that the step reads from
 // tables and files, and those that the round before gave. A test sets less, to have several contexts
@@ -40,8 +41,10 @@ class Iteration {
   Iteration(std::shared_ptr<const IteratePlan> plan, std::shared_ptr<OutputState> output, Schema schema,
             size_t contexts, uint64_t limit, std::optional<uint64_t> quota);
   InvokeResult Invoke(QueryState& query, size_t context);
-  // Reaches the sources of the round that runs. Any thread can call it.
+  // The query is over, or nobody reads the output any more. Both end the reads of the round that runs,
+  // and any thread can call them.
   void Cancel() const;
+  void Stop();
 
  private:
   struct Round {
@@ -103,6 +106,7 @@ class Iteration {
   size_t reduced_ = 0;
 
   mutable std::mutex mutex_;
-  std::function<void()> cancel_;  // of the round that runs
+  std::function<void()> cancel_, stop_;  // of the round that runs
+  bool stopped_ = false;
 };
 }  // namespace quixote::detail

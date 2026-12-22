@@ -319,6 +319,8 @@ struct PreparedPipeline {
   // Admit only context zero until shared initialization wakes its peers.
   bool serial_start = false;
   std::function<void()> cancel_sources;
+  // Ends a round of a recursion when nobody needs its rows, while the query goes on.
+  std::function<void()> stop;
 };
 PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,

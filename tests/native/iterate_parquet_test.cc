@@ -11,6 +11,7 @@
 #include "array_fixture.h"
 #include "iterate.h"
 #include "query.h"
+#include "quixote/error.h"
 #include "quixote/parquet.h"
 #include "quixote/query.h"
 #include "runtime_factory.h"
@@ -104,6 +105,38 @@ void TestScanInEachRound(const Files& files, std::size_t workers) {
   CheckIdle(*runtime);
 }
 
+// A file can keep decimals of up to 18 digits in 4 or 8 bytes, and a round hands them on like that.
+void TestNarrowDecimals(const Files& files, std::size_t workers) {
+  auto runtime = MakeTestRuntime({.cpu_threads = workers, .io_threads = 2, .memory_limit = 64 << 20});
+  Session session(runtime, 32 << 20);
+  const auto path = (files.dir / "decimals.parquet").string();
+  WriteParquet(session.Sql("SELECT (n / 4)::DECIMAL(9, 2) AS d FROM (VALUES (1), (2), (6), (10), (NULL)) v(n)"), path,
+               {.overwrite = true});
+  const auto prices = ScanParquet(session, path);
+  for (const bool distinct : {false, true}) {
+    const auto step = [&](const Query& working) {
+      return session.Sql("SELECT p.d FROM p JOIN w ON p.d = w.d + 1", {{"p", prices}, {"w", working}});
+    };
+    const auto query = QueryAccess::Iterate(prices, step, distinct);
+    const auto cents = session.Sql("SELECT (d * 100)::BIGINT AS c FROM r ORDER BY c", {{"r", query}});
+    CHECK(Column(cents) == (distinct ? std::vector<Cell>{25, 50, 150, 250, {}}
+                                     : std::vector<Cell>{25, 50, 150, 150, 250, 250, 250, {}}));
+  }
+  CheckIdle(*runtime);
+}
+
+void TestErrorInARound(const Files& files, std::size_t workers) {
+  auto runtime = MakeTestRuntime({.cpu_threads = workers, .io_threads = 2, .memory_limit = 64 << 20});
+  Session session(runtime, 32 << 20);
+  const auto query = Recursive(session, "SELECT 1::BIGINT AS n",
+      "SELECT b + CAST(CASE WHEN w.n > 5000 THEN 'x' ELSE '0' END AS BIGINT) FROM edges JOIN w ON a = n", true,
+      ScanParquet(session, files.edges));
+  bool failed = false;
+  try { query.Collect(); } catch (const EngineError& error) { failed = error.code() == ErrorCode::Invalid; }
+  CHECK(failed);
+  CheckIdle(*runtime);
+}
+
 // The groups of each round exceed the budget. The set of the recursion stays small.
 void TestRoundsSpill(const Files& files, std::size_t workers) {
   auto runtime = MakeTestRuntime({.cpu_threads = workers, .io_threads = 2, .memory_limit = 64 << 20,
@@ -124,10 +157,12 @@ int main() {
     const Files files;
     const uint64_t rows = detail::RoundRowsPerContext();
     using Setup = std::pair<std::size_t, uint64_t>;
-    for (const auto& [workers, rows_per_context] : {Setup{1, rows}, Setup{4, rows}, Setup{4, 1}}) {
+    for (const auto& [workers, rows_per_context] : {Setup{1, rows}, Setup{4, rows}, Setup{4, 1}, Setup{4, 30000}}) {
       detail::RoundRowsPerContext() = rows_per_context;
       TestScanInEachRound(files, workers);
       TestRoundsSpill(files, workers);
+      TestNarrowDecimals(files, workers);
+      TestErrorInARound(files, workers);
     }
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

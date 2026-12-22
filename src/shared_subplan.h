@@ -67,7 +67,8 @@ struct QueryPlan {
 QueryPlan PlanQuery(const QueryData&, size_t contexts);
 // What a recursion's step reads in one round: `rows` wherever the plan has `placeholder`.
 struct WorkingTable {
-  std::shared_ptr<Input> placeholder, rows;
+  std::shared_ptr<Input> placeholder;
+  Table rows;
 };
 // One run of a plan that runs many times, collected inside the query that a recursion belongs to.
 PreparedPipeline PrepareRound(const QueryPlan&, std::span<const WorkingTable> working, std::shared_ptr<OutputState>,

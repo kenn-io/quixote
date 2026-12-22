@@ -154,6 +154,27 @@ void TestStringKeys(std::size_t workers) {
   engine.CheckIdle();
 }
 
+// UNION compares values of every type, and the rows of a round keep them.
+void TestTypes(std::size_t workers) {
+  Engine engine(workers);
+  const auto count = [&](const std::string& values, const std::string& step, const std::string& outer) {
+    return Run(engine.session.Sql(outer, {{"r", engine.Union("SELECT v FROM (VALUES " + values + ") x(v)", step)}}));
+  };
+  CHECK(count("(0.0::DOUBLE), (-0.0::DOUBLE), ('nan'::DOUBLE), (NULL)", "SELECT CASE WHEN v = 0 THEN -v ELSE v END FROM w",
+              "SELECT count(*), count(v) FROM r") == Rows({{3, 2}}));
+  CHECK(count("(true)", "SELECT NOT v FROM w", "SELECT count(*), count(v) FROM r") == Rows({{2, 2}}));
+  CHECK(count("(DATE '2024-02-28')", "SELECT CAST(v + INTERVAL 1 DAY AS DATE) FROM w WHERE v < DATE '2024-03-02'",
+              "SELECT count(*), day(max(v))::BIGINT FROM r") == Rows({{4, 2}}));
+  CHECK(count("(CAST('12345678901234567890.25' AS DECIMAL(30, 2))), (NULL)",
+              "SELECT CAST(v + 1 AS DECIMAL(30, 2)) FROM w WHERE v < CAST('12345678901234567892' AS DECIMAL(30, 2))",
+              "SELECT count(*), count(v) FROM r") == Rows({{4, 3}}));
+  engine.Add("one", {"n"}, {{1}});
+  const auto nested = engine.UnionAll("SELECT struct_pack(f := n) AS s FROM one",
+                                      "SELECT struct_pack(f := s.f + 1) FROM w WHERE s.f < 4");
+  CHECK(Run(engine.session.Sql("SELECT s.f FROM r", {{"r", nested}})) == Rows({{1}, {2}, {3}, {4}}));
+  engine.CheckIdle();
+}
+
 void TestEmptySeedRunsTheStepOnce(std::size_t workers) {
   Engine engine(workers);
   for (const bool distinct : {false, true}) {
@@ -260,13 +281,49 @@ void TestCancellation(std::size_t workers) {
   engine.CheckIdle();
 }
 
-// Blocks its second read until it is asked to stop.
+// The first step would take hours. It has begun when the query holds more memory than its seed needs.
+void TestCancellationInsideAStep(std::size_t workers) {
+  Engine engine(workers);
+  Rows many;
+  for (int64_t i = 0; i < 20000; ++i) many.push_back({i});
+  engine.Add("t", {"g"}, many);
+  const std::string grouped = "(SELECT g, count(*) AS c FROM t GROUP BY g)";
+  const auto query = engine.UnionAll(kOne, "SELECT count(*) FROM w CROSS JOIN " + grouped + " a CROSS JOIN " + grouped +
+                                               " b CROSS JOIN t c WHERE a.g * b.g + c.g + a.c + b.c < w.n");
+  const auto in_step = [&] {
+    while (engine.runtime->stats().working_live_bytes < (512 << 10)) std::this_thread::yield();
+  };
+  {
+    auto stream = QueryAccess::StartStream(query);
+    CHECK(stream.Next()->num_rows() == 1);
+    in_step();
+    QueryAccess::CancelHandle(stream)();
+    Throws(ErrorCode::Cancelled, "", [&] { stream.Next(); });
+  }
+  engine.CheckIdle();
+  {
+    auto collection = QueryAccess::StartCollect(query);
+    in_step();
+    collection.Cancel();
+    Throws(ErrorCode::Cancelled, "", [&] { collection.Finish(); });
+  }
+  engine.CheckIdle();
+  {
+    auto stream = QueryAccess::StartStream(query);
+    CHECK(stream.Next()->num_rows() == 1);  // a stream that nobody reads pauses the query
+    in_step();
+    stream.Close();
+  }
+  engine.CheckIdle();
+}
+
+// Gives its batch `reads` times. The next read blocks until it is asked to stop.
 class BlockingSource final : public BatchSource {
  public:
-  explicit BlockingSource(Batch batch) : batch_(std::move(batch)) {}
+  explicit BlockingSource(Batch batch, int reads = 1) : batch_(std::move(batch)), reads_(reads) {}
   const Schema& schema() const override { return batch_.schema(); }
   std::optional<Batch> Next() override {
-    if (!read_++) return batch_;
+    if (read_++ < reads_) return batch_;
     entered.count_down();
     stop_.wait();
     throw EngineError(ErrorCode::Cancelled, "stopped");
@@ -280,6 +337,7 @@ class BlockingSource final : public BatchSource {
   Batch batch_;
   std::latch stop_{1};
   int read_ = 0;
+  const int reads_;
 };
 
 void TestStopReachesTheSeedsSource(std::size_t workers) {
@@ -295,13 +353,21 @@ void TestStopReachesTheSeedsSource(std::size_t workers) {
     stream.Close();
     CHECK(source->cancels > 0);
   }
-  {
-    // The seed is a limited read of an endless source, which the seed's own limit stops.
-    auto source = std::make_shared<BlockingSource>(table.batches()[0]);
-    auto limited = QueryAccess::Iterate(engine.session.FromSource(source).Limit(2),
-                                        engine.Reading("SELECT n + 1 FROM w WHERE n < 3"), false);
-    CHECK(Sorted(Run(engine.session.Sql("SELECT n FROM r", {{"r", engine.session.FromTable(limited.Collect())}}))) ==
-          Rows({{1}, {2}, {2}, {3}, {3}}));
+  // The first input of the union meets the limit, often after the second one, the recursion, has begun
+  // to read its seed. That read does not end by itself. The join keeps the union from counting the rows.
+  for (int run = 0; run < 30; ++run) {
+    auto source = std::make_shared<BlockingSource>(table.batches()[0], 0);
+    auto seed = engine.session.FromSource(source);
+    if (run % 2) seed = seed.Sort({{"n"}}).Filter(Col("n").Greater(Lit(int64_t{0})));
+    const auto first = std::make_shared<BatchesSource>(Table::FromBatches(table.schema(),
+        {engine.Ints({"n"}, {{1}}).batches()[0], engine.Ints({"n"}, {{2}}).batches()[0]}));
+    auto stream = engine.session.Sql(
+        "SELECT u.n FROM (SELECT n FROM f UNION ALL SELECT n FROM r) u JOIN k ON u.n = k.n LIMIT 2",
+        {{"r", QueryAccess::Iterate(seed, engine.Reading(kCount), false)}, {"f", engine.session.FromSource(first)},
+         {"k", engine.session.FromTable(table)}}).Stream();
+    uint64_t rows = 0;
+    while (auto batch = stream.Next()) rows += batch->num_rows();
+    CHECK(rows == 2);
   }
   engine.CheckIdle();
 }
@@ -324,7 +390,23 @@ void TestMemory(std::size_t workers) {
   uint64_t rows = 0;
   while (rows * sizeof(int64_t) < 2 * limit) rows += stream.Next()->num_rows();
   stream.Close();
+  // The caller drops the first of three batches, and its memory is free, although the next round has yet to
+  // read those rows.
+  const auto batch = engine.Ints({"n"}, {{1}, {2}}).batches()[0];
+  const auto three = engine.session.FromTable(Table::FromBatches(batch.schema(), {batch, batch, batch}));
+  auto paused = QueryAccess::Iterate(three, engine.Reading(kCount), false).Stream();
+  CHECK(paused.Next()->num_rows() == 2);
+  while (engine.runtime->stats().held_bytes) std::this_thread::yield();
+  paused.Close();
   CHECK(engine.Sql(kOne).Collect().num_rows() == 1);
+  engine.CheckIdle();
+}
+
+// Nothing here depends on one run, so each reader stops its own.
+void TestEndlessRecursionReadTwice(std::size_t workers) {
+  Engine engine(workers, 4 << 20);
+  const auto endless = engine.UnionAll(kOne, kCount);
+  CHECK(Run(endless.UnionAll(endless).Limit(3)) == Rows({{1}, {2}, {3}}));
   engine.CheckIdle();
 }
 
@@ -409,6 +491,16 @@ void TestErrors() {
       return working.Join(engine.session.FromSource(source), {"n"}, {"n"}, JoinType::LeftSemi);
     }, false);
   });
+  const auto hosted = engine.session.FromSource(engine.tables.at("s").schema(), [&](const ScanRequest&) {
+    return std::make_shared<BatchesSource>(engine.Ints({"n"}, {{1}}));
+  });
+  Throws(ErrorCode::NotImplemented, "stream", [&] {
+    QueryAccess::Iterate(engine.Sql(kOne), [&](const Query& working) {
+      return working.Join(hosted, {"n"}, {"n"}, JoinType::LeftSemi);
+    }, false);
+  });
+  CHECK(Run(QueryAccess::Iterate(hosted, engine.Reading("SELECT n + 1 FROM w WHERE n < 3"), false)) ==
+        Rows({{1}, {2}, {3}}));
   Engine another(1);
   Throws(ErrorCode::Invalid, "same session", [&] {
     QueryAccess::Iterate(engine.Sql(kOne), [&](const Query&) { return another.Sql(kOne); }, false);
@@ -441,23 +533,27 @@ void TestExplainAndProfile(std::size_t workers) {
 
 int main() {
   try {
-    // One worker, several of which one runs the small rounds, and several in every round.
+    // One worker, several of which one runs the small rounds, several in every round, and a number that
+    // changes from round to round.
     const uint64_t rows = detail::RoundRowsPerContext();
     using Setup = std::pair<std::size_t, uint64_t>;
-    for (const auto& [workers, rows_per_context] : {Setup{1, rows}, Setup{4, rows}, Setup{4, 1}}) {
+    for (const auto& [workers, rows_per_context] : {Setup{1, rows}, Setup{4, rows}, Setup{4, 1}, Setup{4, 7}}) {
       detail::RoundRowsPerContext() = rows_per_context;
       TestHierarchy(workers);
       TestUnionEndsOnCycles(workers);
       TestUnionComparesWholeRows(workers);
       TestStringKeys(workers);
+      TestTypes(workers);
       TestEmptySeedRunsTheStepOnce(workers);
       TestStepsThatReadTheRoundTwice(workers);
       TestPartOfAStepThatIsReadTwice(workers);
       TestLargeRounds(workers);
       TestLimitEndsAnEndlessRecursion(workers);
       TestCancellation(workers);
+      TestCancellationInsideAStep(workers);
       TestStopReachesTheSeedsSource(workers);
       TestMemory(workers);
+      TestEndlessRecursionReadTwice(workers);
       TestReadTwice(workers);
       TestSeveralRecursions(workers);
       TestNestedRecursion(workers);

@@ -331,10 +331,12 @@ size_t OrderDependentStages(const BoundPlan& plan) {
 
 // Whether the node itself is where a second evaluation could differ: it reads a stream
 // source, which can be read once, or a host's table, whose rows may differ when it is
-// opened again, or a recursion, which can contain either, or it adds an order-dependent
-// stage to its input. Every other node repeats its rows when its inputs do.
+// opened again, or it adds an order-dependent stage to its input. A recursion differs if
+// a part of it does. Every other node repeats its rows when its inputs do.
 bool EvaluatesOnce(const QueryData& node) {
-  if (!node.left) return node.input->source || node.input->open || node.input->iterate;
+  if (const auto& plan = node.input->iterate; plan && !node.left)
+    return AnyPart(*plan->seed, EvaluatesOnce) || AnyPart(*plan->step, EvaluatesOnce);
+  if (!node.left) return node.input->source || node.input->open;
   return !node.right && OrderDependentStages(*node.plan) > OrderDependentStages(*node.left->plan);
 }
 
@@ -448,7 +450,15 @@ class SharedPlanner {
 class RoundPlan {
  public:
   explicit RoundPlan(std::span<const WorkingTable> working) : working_(working) {
-    for (const auto& table : working) inputs_.emplace(table.placeholder.get(), table.rows);
+    for (const auto& [placeholder, rows] : working) {
+      // The query's own rows can have storage that a table from outside must not have, such as narrow
+      // decimals. They are read like any other part of a query that has finished.
+      auto result = std::make_shared<SharedResult>();
+      result->output->internal_sink = true;
+      result->output->table = rows;
+      result->output->finished = true;
+      inputs_.emplace(placeholder.get(), std::make_shared<Input>(placeholder->schema, std::move(result)));
+    }
   }
   std::vector<SharedProducer> Copy(std::span<const SharedProducer> producers) {
     std::vector<SharedProducer> copies;

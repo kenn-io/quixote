@@ -12,13 +12,13 @@ namespace {
 constexpr uint64_t kBatchRows = 32768;
 }
 
-bool AnyLeaf(const QueryData& plan, const std::function<bool(const Input&)>& match) {
+bool AnyPart(const QueryData& plan, const std::function<bool(const QueryData&)>& match) {
   std::unordered_set<const QueryData*> seen;  // a plan can use one part many times
   const auto visit = [&](auto& self, const QueryData& node) -> bool {
     if (!seen.insert(&node).second) return false;
-    if (node.left) return self(self, *node.left) || (node.right && self(self, *node.right));
+    if (node.left) return match(node) || self(self, *node.left) || (node.right && self(self, *node.right));
     if (const auto& inner = node.input->iterate) return self(self, *inner->seed) || self(self, *inner->step);
-    return match(*node.input);
+    return match(node);
   };
   return visit(visit, plan);
 }
@@ -33,7 +33,9 @@ Iteration::Iteration(std::shared_ptr<const IteratePlan> plan, std::shared_ptr<Ou
     : plan_(std::move(plan)), output_(std::move(output)), schema_(std::move(schema)), contexts_(contexts),
       limit_(limit), quota_(quota), held_(contexts), team_(contexts) {
   if (plan_->distinct) set_plan_ = BindDistinct(BindInput(schema_));
-  AnyLeaf(*plan_->step, [&](const Input& input) {
+  AnyPart(*plan_->step, [&](const QueryData& part) {
+    if (part.left) return false;
+    const auto& input = *part.input;
     const auto rows = input.table ? input.table->num_rows() : input.scan ? input.scan->EstimatedRows() : 0;
     step_rows_ = rows ? std::optional(*step_rows_ + *rows) : std::nullopt;
     return !rows;
@@ -117,7 +119,7 @@ void Iteration::Open(QueryState& query, size_t context) {
   const auto contexts = team_.load(std::memory_order_relaxed);
   auto working = plan_->outer;
   if (seeded_) {
-    working.push_back({plan_->working, std::make_shared<Input>(std::move(*rows_))});
+    working.push_back({plan_->working, *rows_});
     rows_.reset();
   }
   auto round = std::make_unique<Round>();
@@ -128,7 +130,9 @@ void Iteration::Open(QueryState& query, size_t context) {
   round->invocations.resize(contexts);
   {
     std::lock_guard lock(mutex_);
+    if (stopped_) return;  // The gate stays closed.
     cancel_ = round->pipeline.cancel_sources;
+    stop_ = round->pipeline.stop;
   }
   const bool others = contexts > 1 || context;
   round_ = std::move(round);
@@ -140,7 +144,7 @@ void Iteration::Open(QueryState& query, size_t context) {
 void Iteration::Retire(QueryState& query) {
   {
     std::lock_guard lock(mutex_);
-    cancel_ = {};
+    cancel_ = stop_ = {};
   }
   auto table = std::move(round_->output->table);
   round_.reset();
@@ -242,5 +246,15 @@ void Iteration::Cancel() const {
     cancel = cancel_;
   }
   if (cancel) cancel();
+}
+
+void Iteration::Stop() {
+  std::function<void()> stop;
+  {
+    std::lock_guard lock(mutex_);
+    stopped_ = true;
+    stop = stop_;
+  }
+  if (stop) stop();
 }
 }  // namespace quixote::detail
