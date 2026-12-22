@@ -677,7 +677,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (pos == projection.filters.end()) projection.filters.push_back(binding.source_column);
       }
     }
-    if (direct_unordered_ && !output_->needs_ordinals &&
+    if (direct_unordered_ && output_->accepts_gathered &&
         (projection.filtering || !plan_->predicates.empty() || !payload_filters_.empty()) &&
         budget_->state()->limit / contexts >= (64u << 20) &&
         std::ranges::none_of(plan_->schema.fields, [](const auto& field) { return field.type.is_nested(); })) {
@@ -4392,12 +4392,10 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
   auto key_scan_ch = Channel(destination->profiler);
   key_scan_ch->cutoff = BindCutoff(*input, *scan_stage, *sort_stage);
   key_scan_ch->ordered_output = contexts == 1 && !key_scan_ch->cutoff;
-  key_scan_ch->needs_ordinals = true;
   auto key_topk_ch = Channel(destination->profiler);
   key_topk_ch->ordered_output = true;
   auto fetch_ch = Channel(destination->profiler);
   fetch_ch->ordered_output = (contexts == 1);
-  fetch_ch->needs_ordinals = true;
 
   const size_t idx_key_scan = stages.size();
   const size_t idx_key_topk = idx_key_scan + 1;
@@ -4623,6 +4621,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto left = Channel(output->profiler), right = Channel(output->profiler), joined = forward ? output : Channel(output->profiler);
     joined->ordered_output = ordered;
     left->ordered_output = ordered;
+    left->accepts_gathered = !ordered;
     // Allow multiple batches in flight on internal channels when the budget
     // gives each context headroom. Row caps keep memory bounded for wide full
     // batches while absorbing dozens of small filtered batches without stalling.
@@ -4706,6 +4705,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto destination = last ? output : Channel(output->profiler);
     if (!last) {
       destination->ordered_output = stage_order[std::distance(it, plans.rend()) - 1];
+      destination->accepts_gathered = next != plans.rend() && (*next)->aggregate;
       if (!filters && next != plans.rend() && std::next(next) != plans.rend() && FusesTopK(**next, **std::next(next)))
         destination->cutoff = BindCutoff(*input, *stage, **next);
       // A multi-context scan feeding a sort or top-K directly can deliver
@@ -4715,7 +4715,6 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
           stage->order.empty() && !stage->row_limit && stage->distinct == BoundPlan::Distinct::None &&
           next != plans.rend() && !(*next)->order.empty()) {
         destination->ordered_output = false;
-        destination->needs_ordinals = true;
       }
     }
     if (input->channel) {

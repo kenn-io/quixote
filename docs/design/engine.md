@@ -268,8 +268,10 @@ Collect/FromTable, new runtime, or second query admission. All live stage
 scratch, aggregate state, and data share Q. Multiple aggregate tables may
 coexist and must fit in Q without spilling. Bound plan and graph metadata retain
 their existing scope outside the working budget.
-A filtered scan that may publish in any order combines the small batches of a
-context before it publishes them, within a fixed number of rows and bytes.
+A filtered scan combines the small batches of a context before it publishes them,
+within a fixed number of rows and bytes, if its consumer says that it takes rows
+in any order (`accepts_gathered`). Join probes and groupings do. The default is
+off, so that a new consumer never gets rows out of order by accident.
 
 Use the query's existing context count for the whole chain, independent of
 worker identity. Each invocation tries downstream stages first and stops after

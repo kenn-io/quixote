@@ -116,9 +116,10 @@ struct OutputState {
   size_t max_buffered = 1;
   uint64_t max_buffered_rows = 0, buffered_rows = 0;
   bool ordered_output = true, producer_blocked = false;
-  // The consumer orders batches that arrive in any order by their ordinals, so
-  // each batch has to stay one run of source rows.
-  bool needs_ordinals = false;
+  // The consumer takes rows in any order and does not read ordinals, so a scan
+  // may combine batches. Off unless the consumer says so: a sort places batches
+  // by their ordinals and would return combined ones in the wrong order.
+  bool accepts_gathered = false;
   size_t consumer = SIZE_MAX;
   std::optional<Table> table;
   // Fixed before execution; private sink storage is never handed to a caller.
