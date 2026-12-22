@@ -1465,6 +1465,38 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
       Q17 (160 ms against 98 ms), Q21 (271 ms against 191 ms) and Q18 (96 ms
       against 75 ms) are the largest remaining gaps and are not addressed.
     - Measured on Linux x86-64 only.
+- **Q18 reuses its subquery's sums whatever the join order (#119):** since
+  #284 the planner joins `orders` straight to the groups of the `IN` subquery
+  and drops the second scan and grouping of `lineitem`. It only did so when
+  the filtered `orders` was itself an input of the join to `lineitem`. At
+  SF 10 it is. At SF 1 and SF 100 the row estimates put the join of `orders`
+  to `customer` first, the planner did not look below that join, and Q18 ran
+  its old plan. It now looks through such lookups to the filtered table, and
+  joins the other tables after the groups. Among the 22 SQL plans at SF 1, 10
+  and 100 only Q18's at SF 1 and SF 100 change. Measured on an Apple M1 Pro
+  (macOS 15, Apple clang 17, `-O2 -g0 -DNDEBUG`, 8 CPU and 4 I/O threads,
+  8 GiB query budget), `1c91c98` against this change in two series of seven
+  alternating pairs, each a fresh process with one warmup and the median of
+  two runs (five at SF 10). Medians of those:
+
+  | Q18 | Series | Wall before | Wall after | Hand-written | CPU before | CPU after |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | SF 100 | 1 | 2,274 ms | 1,572 ms | 1,435 ms | 16.4 s | 11.0 s |
+  | SF 100 | 2 | 2,344 ms | 1,650 ms | 1,488 ms | 16.9 s | 11.2 s |
+  | SF 10 (same plan) | 1 | 167 ms | 176 ms | | 1.12 s | 1.14 s |
+  | SF 10 (same plan) | 2 | 178 ms | 169 ms | | 1.15 s | 1.12 s |
+
+  All 14 SF 100 pairs were faster, by 28% to 34%. Peak working memory was
+  24 MiB in all of them. All 22 queries match the golden answers at SF 1 and
+  SF 10 through both frontends, and Q18 at SF 100. Limitations:
+    - The SF 10 control runs one plan on both sides and still moved by +6.9%
+      and −4.0% (median pair). The desktop was in use, so treat differences of
+      that size as noise.
+    - The 10% to 11% left to the hand-written plan at SF 100 is not diagnosed.
+    - It needs the declared keys. The other tables must keep nearly all their
+      rows: a filter on `customer` turns the reuse off for this join order.
+    - Not measured on Linux or above 8 threads, where the published gap was
+      largest (2.0 times at 64).
 - **A correlated aggregate over the outer query's own rows reads the table
   once:** Q17 keeps the lines of a few parts whose quantity is below a
   fraction of that part's average. The planner cut the subquery down to the
