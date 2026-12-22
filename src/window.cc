@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "window.h"
+#include "window_frame.h"
 #include "nested.h"
 #include "sort.h"
 
@@ -13,13 +14,24 @@ namespace quixote {
 Expr RowNumber() { return detail::ExprAccess::Make({detail::Op::RowNumber}); }
 Expr Rank() { return detail::ExprAccess::Make({detail::Op::Rank}); }
 Expr DenseRank() { return detail::ExprAccess::Make({detail::Op::DenseRank}); }
-Expr Expr::Lag(int64_t offset, std::optional<Expr> fallback) const {
-  return detail::ExprAccess::Make({detail::Op::Lag, {}, offset, Type::Int64, node_,
-                                   fallback ? fallback->node_ : nullptr});
+namespace {
+Expr ReadValue(detail::Op op, const std::shared_ptr<const detail::ExprNode>& value, int64_t offset, bool ignore_nulls,
+               const std::shared_ptr<const detail::ExprNode>& fallback = {}) {
+  detail::ExprNode node{op, {}, offset, Type::Int64, value, fallback};
+  node.length = ignore_nulls;
+  return detail::ExprAccess::Make(std::move(node));
 }
-Expr Expr::Lead(int64_t offset, std::optional<Expr> fallback) const {
-  return detail::ExprAccess::Make({detail::Op::Lead, {}, offset, Type::Int64, node_,
-                                   fallback ? fallback->node_ : nullptr});
+}  // namespace
+Expr Expr::FirstValue(bool ignore_nulls) const { return ReadValue(detail::Op::FirstValue, node_, 0, ignore_nulls); }
+Expr Expr::LastValue(bool ignore_nulls) const { return ReadValue(detail::Op::LastValue, node_, 0, ignore_nulls); }
+Expr Expr::NthValue(int64_t n, bool ignore_nulls) const {
+  return ReadValue(detail::Op::NthValue, node_, n, ignore_nulls);
+}
+Expr Expr::Lag(int64_t offset, std::optional<Expr> fallback, bool ignore_nulls) const {
+  return ReadValue(detail::Op::Lag, node_, offset, ignore_nulls, fallback ? fallback->node_ : nullptr);
+}
+Expr Expr::Lead(int64_t offset, std::optional<Expr> fallback, bool ignore_nulls) const {
+  return ReadValue(detail::Op::Lead, node_, offset, ignore_nulls, fallback ? fallback->node_ : nullptr);
 }
 }  // namespace quixote
 
@@ -461,12 +473,15 @@ void AccumulateSlice(Op op, Type type, const Column& col, const Vector& view,
 class WindowState {
  public:
   WindowState(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
-              const Input& input, const BoundPlan& plan)
+              const Input& input, const BoundPlan& plan, unsigned frame_block_bits)
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(input), plan_(plan),
         spec_(*plan.window), batches_(resource_.get()), starts_(resource_.get()),
         peers_(resource_.get()), partitions_(resource_.get()), changed_(resource_.get()),
         aggregates_(spec_.functions.size(), resource_.get()), pending_(resource_.get()),
-        columns_(resource_.get()) {}
+        columns_(resource_.get()) {
+    if (std::ranges::any_of(spec_.functions, WindowFrames::Handles))
+      frames_.emplace(resource_, budget_, input_.schema, spec_, frame_block_bits);
+  }
 
   InvokeResult Invoke(QueryState& query, OutputState& output) {
     if (output.stopped) return InvokeResult::Finished;
@@ -504,7 +519,7 @@ class WindowState {
       return InvokeResult::Finished;
     }
     ProfileScope emit(output.op);
-    auto batch = Emit();
+    auto batch = Emit(query);
     if (!batch) return InvokeResult::Ready;
     std::lock_guard lock(output.mutex);
     if (output.failed) return InvokeResult::Cancelled;
@@ -621,7 +636,7 @@ class WindowState {
     }
   }
 
-  bool AccumulateFrame(const WindowFunction& fn, Type type, AggregateState& state,
+  [[gnu::always_inline]] bool AccumulateFrame(const WindowFunction& fn, Type type, AggregateState& state,
                        size_t start, size_t end, size_t& remaining,
                        size_t cur_batch, size_t cur_batch_start, size_t cur_batch_end,
                        const Column& cur_col, const Vector& cur_view) {
@@ -974,7 +989,7 @@ class WindowState {
     return result;
   }
 
-  std::optional<Batch> Emit() {
+  std::optional<Batch> Emit(const QueryState& query) {
     const size_t b = RangeIndex(starts_, position_);
     const auto& batch = batches_[b];
     const auto offset = position_ - starts_[b];
@@ -999,6 +1014,11 @@ class WindowState {
     const size_t f = columns_.size() - original;
     const auto& fn = spec_.functions[f];
     const auto type = plan_.schema.fields[original + f].type;
+    if (WindowFrames::Handles(fn)) {
+      columns_.push_back(frames_->Evaluate(f, type, {batches_, starts_, peers_, partitions_, peer_base_},
+                                           position_, count, query));
+      return Finish(count);
+    }
     size_t peer = RangeIndex(peers_, position_ + next_cell_);
     size_t partition = RangeIndex(partitions_, peer_base_ + peer);
     if (fn.op == Op::RowNumber || fn.op == Op::Rank || fn.op == Op::DenseRank || fn.op == Op::CountRows) {
@@ -1031,6 +1051,11 @@ class WindowState {
       columns_.push_back(FinishPending(type));
       next_cell_ = 0;
     }
+    return Finish(count);
+  }
+
+  // A batch once every column has its next `count` rows.
+  std::optional<Batch> Finish(size_t count) {
     if (columns_.size() < plan_.schema.fields.size()) return {};
     auto result = MakeSinkBatch(budget_, plan_.schema, count, columns_);
     columns_.clear();
@@ -1053,6 +1078,7 @@ class WindowState {
   size_t peer_base_ = 0;
   std::pmr::vector<uint8_t> changed_;
   std::pmr::vector<AggregateState> aggregates_;
+  std::optional<WindowFrames> frames_;
   PendingColumn pending_;
   std::pmr::vector<Column> columns_;
   size_t rows_ = 0, position_ = 0, next_cell_ = 0, emit_count_ = 0;
@@ -1065,9 +1091,10 @@ class WindowState {
 class PartitionWindows {
  public:
   PartitionWindows(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
-                   const Input& input, const BoundPlan& plan, size_t contexts, size_t chunk)
+                   const Input& input, const BoundPlan& plan, size_t contexts, size_t chunk,
+                   unsigned frame_block_bits)
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(input), plan_(plan),
-        chunk_(chunk), jobs_(resource_.get()) {
+        chunk_(chunk), frame_block_bits_(frame_block_bits), jobs_(resource_.get()) {
     // Leave room for each context to retain two input chunks and their
     // results, plus growing peer and partition indexes. In particular a
     // narrow sort input can feed many wide window columns.
@@ -1080,6 +1107,7 @@ class PartitionWindows {
     }
     range.Add(chunk_, 2 * (8 * sizeof(size_t) + 1));
     range.Add(plan.window->functions.size(), sizeof(AggregateState));
+    WindowFrames::AddWorking(range, *plan.window);
     range_bytes_ = std::max<uint64_t>(32U << 20, range.bytes());
     jobs_.reserve(contexts);
     for (size_t i = 0; i < contexts; ++i) jobs_.emplace_back(resource_.get());
@@ -1094,7 +1122,7 @@ class PartitionWindows {
       if (!head) return InvokeResult::Waiting;
       if (!job.state) {
         ProfileScope work(output.op);
-        job.state.emplace(resource_, budget_, input_, plan_);
+        job.state.emplace(resource_, budget_, input_, plan_, frame_block_bits_);
         if (tail_) job.state->Append(query, std::move(*tail_));
         if (remainder_ && remainder_->num_rows()) job.state->Append(query, std::move(*remainder_));
         tail_.reset();
@@ -1112,7 +1140,7 @@ class PartitionWindows {
     auto& state = *job.state;
     if (state.CanEmit()) {
       ProfileScope work(output.op, "Window.Partition");
-      if (auto batch = state.Emit()) job.ready.push_back(std::move(*batch));
+      if (auto batch = state.Emit(query)) job.ready.push_back(std::move(*batch));
       if (state.CanEmit()) return InvokeResult::Ready;
     }
     if (!head) return InvokeResult::Waiting;
@@ -1208,7 +1236,7 @@ class PartitionWindows {
     }
     if (wake) query.Wake();
     if (job.serial) return InvokeResult::Ready;
-    job.state.emplace(resource_, budget_, input_, plan_);
+    job.state.emplace(resource_, budget_, input_, plan_, frame_block_bits_);
     if (previous) job.state->Append(query, std::move(*previous));
     job.state->Append(query, std::move(*batch));
     job.state->Seal();
@@ -1220,6 +1248,7 @@ class PartitionWindows {
   const Input& input_;
   const BoundPlan& plan_;
   const size_t chunk_;
+  const unsigned frame_block_bits_;
   uint64_t range_bytes_;
   std::pmr::vector<Job> jobs_;
   std::atomic<size_t> publish_{0};
@@ -1242,7 +1271,7 @@ Invocation MakeWindowPipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     std::shared_ptr<WindowState> serial;
   };
   return [input = std::move(input), plan = std::move(plan), output = std::move(output),
-          contexts, eligible, chunk = sort_step_rows.output,
+          contexts, eligible, chunk = sort_step_rows.output, block_bits = window_frame_block_bits,
           lazy = std::make_shared<Lazy>()](QueryState& query, size_t index) {
     if (!eligible && index) return InvokeResult::Waiting;
     if (query.IsTerminal()) return InvokeResult::Cancelled;
@@ -1252,10 +1281,10 @@ Invocation MakeWindowPipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       auto resource = std::make_shared<BudgetResource>(budget);
       if (eligible && budget->state()->limit / contexts >= (64U << 20) && !resource->ledger()->spill)
         lazy->parallel = std::allocate_shared<PartitionWindows>(ResourceAllocator<PartitionWindows>(resource),
-            resource, budget, *input, *plan, contexts, chunk);
+            resource, budget, *input, *plan, contexts, chunk, block_bits);
       else
         lazy->serial = std::allocate_shared<WindowState>(ResourceAllocator<WindowState>(resource),
-            resource, budget, *input, *plan);
+            resource, budget, *input, *plan, block_bits);
     });
     if (lazy->parallel) return lazy->parallel->Invoke(query, *output, index);
     if (index || !lazy->serial) return InvokeResult::Waiting;

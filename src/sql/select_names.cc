@@ -46,15 +46,6 @@ bool IsUnqualifiedName(const ExprAst& ast) {
   return ast.kind == ExprKind::Column && ast.qualifier.empty() && ast.physical.empty();
 }
 
-// Whether `ast` itself calls an aggregate, whatever its arguments hold.
-bool IsAggregateCall(const ExprAst& ast) {
-  if (ast.kind != ExprKind::Call || ast.window) return false;
-  ExprAst bare;
-  bare.kind = ExprKind::Call;
-  bare.text = ast.text;
-  return ContainsAggregate(bare);
-}
-
 struct AliasRewriter {
   std::span<const SelectItemAst> items;
   const std::vector<ColumnRef>& input;
