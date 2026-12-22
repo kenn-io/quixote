@@ -333,6 +333,9 @@ std::optional<BoundVal> BindTextFunction(PlannerState& st, const std::string& fn
                                          const std::vector<ColumnRef>& cols, GroupEnv* group_env,
                                          std::vector<WindowBinding>* windows);
 BoundVal DefaultUntypedNull(PlannerState& st, BoundVal val, Type fallback);
+// Retypes untyped-null result leaves inside compound conditionals while preserving
+// any conditions/operands (e.g. CASE WHEN 1 % 0 = 0 THEN NULL ELSE NULL END).
+Expr RewriteUntypedNullExpr(Expr expr, Type target);
 bool IsPureUntypedNullExpr(const Expr& expr);
 void AppendUniqueParam(std::vector<size_t>& out, size_t idx);
 void CollectUntypedParams(const BoundVal& val, std::vector<size_t>& out);

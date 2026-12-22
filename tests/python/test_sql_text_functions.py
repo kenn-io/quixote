@@ -119,6 +119,20 @@ def test_bytes_of_a_string(engines, expr):
     answer(engines, f"SELECT {expr} FROM t")
 
 
+@pytest.mark.parametrize("function", ["hex", "to_hex", "md5", "bit_length"])
+def test_a_null_without_a_type_keeps_its_condition(engines, function):
+    session, _ = engines
+    for null in ("CASE WHEN i > 1 THEN NULL END", "CASE i WHEN 2 THEN NULL ELSE NULL END", "coalesce(NULL, NULL)",
+                 "nullif(NULL, NULL)", "CASE WHEN 10 / i > 2 THEN NULL END"):
+        assert set(answer(engines, f"SELECT {function}({null}) FROM t WHERE i <> 0")) == {(None,)}, null
+    # DuckDB gives NULL for a division by zero. Quixote raises an error, in the condition too.
+    for null in ("CASE WHEN 1 % 0 = 1 THEN NULL END", "CASE WHEN 10 % i = 1 THEN NULL END",
+                 "CASE 10 % i WHEN 1 THEN NULL ELSE NULL END"):
+        for outer in (function, "upper"):  # as in any other function
+            with pytest.raises(ValueError, match="division by zero"):
+                session.sql(f"SELECT {outer}({null}) FROM t").collect()
+
+
 def test_md5_of_every_block_length(engines):
     # Padding changes at 55, 56 and 64 bytes.
     texts = ["é" * (n // 2) + "z" * (n % 2) for n in range(200)] + ["q" * 100_000]
@@ -159,12 +173,15 @@ def test_parameters_in_text_functions():
             ("SELECT s[?:?] FROM t LIMIT 1", (2, -2), "ell"),
             ("SELECT s[?] FROM t LIMIT 1", (-1,), "o"),
             ("SELECT md5(?)", ("abc",), "900150983cd24fb0d6963f7d28e17f72"),
+            ("SELECT md5(CASE WHEN TRUE THEN ? END)", ("abc",), "900150983cd24fb0d6963f7d28e17f72"),
+            ("SELECT hex(coalesce(?, NULL))", ("abc",), "616263"),
         ]:
             cur.execute(sql, params)
             assert cur.fetchone() == (want,), sql
         # hex takes several types, so the other use of the parameter decides.
         for sql, kind in (("SELECT hex($1), $1 + 1", pa.int64()), ("SELECT md5($1), $1 = X'00'", pa.binary()),
-                          ("SELECT hex($1)", pa.string()), ("SELECT $1[1]", pa.string())):
+                          ("SELECT hex($1)", pa.string()), ("SELECT $1[1]", pa.string()),
+                          ("SELECT hex(CASE WHEN TRUE THEN $1 END), $1 + 1", pa.int64())):
             assert cur.adbc_prepare(sql).types == [kind], sql
 
 

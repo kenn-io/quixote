@@ -47,7 +47,7 @@ class TextFunctionBinder {
       if (v.is_untyped_null) {
         // Any of several types will do, so another use of a parameter decides its type.
         RecordParamDefault(st_, v, Type::Utf8);
-        v = Value(LitNull(Type::Utf8), Type::Utf8);
+        v = Value(RewriteUntypedNullExpr(std::move(v.expr), Type::Utf8), Type::Utf8);
       }
       const bool number = v.type.integer_bits() != 0;
       if (!v.type.has_byte_offsets() && !(number && fn_.ends_with("hex")))

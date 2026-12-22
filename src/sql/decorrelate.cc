@@ -1109,8 +1109,8 @@ bool IsPureUntypedNullNode(const detail::ExprNode& node) {
   }
 }
 
-// Retypes untyped-null result leaves inside compound conditionals while preserving
-// any conditions/operands (e.g. CASE WHEN 1 % 0 = 0 THEN NULL ELSE NULL END).
+}  // namespace
+
 Expr RewriteUntypedNullExpr(Expr expr, Type target) {
   const auto& node = detail::ExprAccess::Get(expr);
   switch (node.op) {
@@ -1164,7 +1164,6 @@ Expr RewriteUntypedNullExpr(Expr expr, Type target) {
       return LitNull(target);
   }
 }
-}  // namespace
 
 bool IsPureUntypedNullExpr(const Expr& expr) {
   return IsPureUntypedNullNode(detail::ExprAccess::Get(expr));
