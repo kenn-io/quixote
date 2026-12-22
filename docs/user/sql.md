@@ -172,6 +172,10 @@ yet. An unsupported form raises `NotImplementedError` or `ValueError`.
 
 ### Numbers and casts
 
+- An underscore may separate two digits of a number: `1_000_000`. A name that
+  touches a number, as in `0x10` or `1abc`, is an error. DuckDB reads it as an
+  alias, so `SELECT 0x10` returns 0 there. Hexadecimal, octal and binary
+  integers are not supported.
 - `/` returns a floating-point result. `//` performs truncating integer division
   on integers (raising on zero or signed-minimum overflow) and floating-point
   division with a zero check on floats and decimals, matching DuckDB.
@@ -307,8 +311,8 @@ as `sum(o2.amount * customer.rate)`.
 
 ### Joins and common table expressions
 
-Not supported yet: `WITH RECURSIVE`, `NATURAL JOIN`, and outer joins without an
-equality condition.
+Not supported yet: `WITH RECURSIVE`, `NATURAL JOIN`, `ASOF JOIN`,
+`POSITIONAL JOIN`, and outer joins without an equality condition.
 
 ## Query optimizer
 
