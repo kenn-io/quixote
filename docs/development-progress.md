@@ -1211,31 +1211,37 @@ Quixote wrote made about 80,000 voluntary context switches in 0.3 s. In a profil
 scan handed on 24,254 rows in 7,027 batches, and each passed three joins. There are
 now 288 batches.
 
-Such a build side now runs in any order, unless the file's metadata says that its one
-key is sorted: at least eight row groups, with bounds that ascend and do not overlap.
-Sorted keys need no hash table and give an exact filter for the probe side.
+Such a build side now runs in any order, unless it has one or two integer or date keys
+and the file's metadata says that the first is sorted: at least eight row groups, of
+which up to 16 are sampled, with bounds that ascend and do not overlap. Sorted keys
+need no hash table, and a single one can give an exact filter for the probe side.
 
-One socket of a quiet dual 64-core EPYC 7763 host, SF 10, 32 threads, `30a33e46` with
-and without the change. Each cell has the medians of nine runs in two processes, in
-milliseconds. The files without bounds come from the writer of `8d82b4bf`.
+One socket of a quiet dual 64-core EPYC 7763 host, SF 10, 32 threads, `30a33e46` against
+`b5092008`, planning included. Each number is the mean of the medians of two processes
+with nine runs each, in milliseconds. The files hold the same rows. PyArrow's have row
+groups of ten million rows, so `lineitem` has six. Those without bounds come from the
+writer of `8d82b4bf`.
 
-| Query | DuckDB's files, before | after | Ours, before | after | Without bounds, before | after |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Q3 | 77, 79 | 76, 74 | 82, 83 | 81, 82 | 102, 95 | 74, 73 |
-| Q5 | 104, 105 | 104, 102 | 82, 85 | 80, 82 | 95, 89 | 67, 67 |
-| Q7 | 106, 106 | 106, 103 | 93, 96 | 93, 93 | 195, 246 | 81, 80 |
-| Q8 | 135, 138 | 127, 129 | 297, 297 | 98, 94 | 103, 104 | 81, 79 |
-| Q9 | 172, 169 | 173, 173 | 238, 223 | 274, 230 | 246, 292 | 148, 143 |
-| Q21 | 199, 199 | 201, 201 | 290, 297 | 287, 289 | 307, 305 | 187, 182 |
+| Query | PyArrow, large row groups | Quixote | Quixote, without bounds | DuckDB |
+| --- | ---: | ---: | ---: | ---: |
+| Q3 | 1,326 → 245 | 83 → 85 | 93 → 74 | 79 → 78 |
+| Q5 | 1,340 → 217 | 84 → 86 | 88 → 68 | 108 → 104 |
+| Q7 | | 95 → 97 | 192 → 81 | 108 → 105 |
+| Q8 | | 266 → 99 | 102 → 80 | 137 → 131 |
+| Q9 | | 226 → 226 | 272 → 145 | 170 → 171 |
+| Q21 | 4,482 → 821 | 298 → 302 | 311 → 185 | 198 → 199 |
 
-A run of Q8 over our files now makes 15,000 voluntary context switches, down from
-81,000 to 85,000. Q21 over the files without bounds makes 26,000, down from 84,000.
-Q9 over our files is no slower. In six more processes for each version it took 212 to
-286 ms before and 216 to 284 ms after, near either 220 or 280 ms. Q2, Q10, Q11, Q18
-and Q20 do not change.
+Q9 over DuckDB's files is from six processes each. On the files with large row groups
+Q7, Q8 and Q9 take 228, 327 and 540 ms now. Before, 22 runs of Q7 and Q8, or 11 of Q9,
+did not end in a minute. Q2, Q10, Q11, Q18 and Q20 do not change on any of the files.
+Q10 and Q18 were not run on the large row groups.
 
-At SF 100 over DuckDB's files Q8 falls from 1,239 and 1,214 ms to 1,165 and 1,159 ms.
-Q2, Q5, Q7, Q9, Q20 and Q21 do not change. Not measured on Apple Silicon.
+Voluntary context switches in a run fell from 1,492,000 to 128,000 for Q21 over the
+large row groups, from 86,000 to 16,000 for Q8 over our files, and from 86,000 to
+26,000 for Q21 over those without bounds.
+
+At SF 100 over DuckDB's files an earlier version, `bdeea104`, took Q8 from 1,227 to
+1,162 ms. Q2, Q5, Q7, Q9, Q20 and Q21 did not change. Not measured on Apple Silicon.
 
 A first version gave up the order for sorted keys as well. Over our files Q9 then went
 from about 305 to 143 ms, but over DuckDB's from 171 to 203 ms, and Q7 from 107 to
@@ -3522,7 +3528,7 @@ medians, SF 10 and all 99,997,497 ClickBench rows in one file:
   `lineitem` instead of probing with it, and that scan keeps only about 7 of 32
   cores busy. The original files get the same plan and take 152 ms. On our files
   the contexts waited for each other to keep a build side in order. They
-  [no longer do](#build-sides-that-hold-a-join), and Q8 takes 94 to 98 ms.
+  [no longer do](#build-sides-that-hold-a-join), and Q8 takes 98 to 100 ms.
 
 Writing, on the same host, `2b250a67` against `8d82b4bf`, alternating runs, output in
 memory:
