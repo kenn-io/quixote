@@ -347,6 +347,32 @@ void DroppedSessionFreesItsTablesUnderALock() {
   CHECK(code == ErrorCode::Cancelled);
 }
 
+// The session destroys its functions. What they own can take long, here until the cancel of a query comes.
+void DroppedSessionCancelsBeforeItFreesItsFunctions() {
+  auto runtime = MakeTestRuntime({1, 3, 8 << 20});
+  Session session(runtime, 1 << 20);
+  std::latch connected{1}, released{1};
+  struct Slow {
+    std::latch& released;
+    ~Slow() { released.wait(); }
+  };
+  auto dropped = std::make_shared<Session>(runtime, 1 << 20);
+  dropped->RegisterFunction("acme_slow", {Type::Int64}, Type::Int64,
+                            [slow = std::shared_ptr<Slow>(new Slow{released})] {
+                              return std::shared_ptr<FunctionEvaluator>();
+                            });
+  auto stream = dropped->FromSource(std::make_shared<Scripted>(
+      [&]() -> std::optional<Batch> { connected.count_down(); released.wait(); return {}; },
+      [&] { released.count_down(); })).Stream();
+  connected.wait();
+  const auto host = std::make_shared<Scripted>([&, read = false]() mutable -> std::optional<Batch> {
+    if (std::exchange(read, true)) return {};
+    dropped.reset();
+    return FixtureBatch(kX, {{7}});
+  });
+  CHECK(Values(session.FromSource(host).Collect()) == std::vector<Cell>{7});
+}
+
 // One thread drops the session of a query while another drops its stream. Each of them passes over the
 // query then. The session frees a result after that, which wakes the runtime under the lock of the host.
 void TwoThreadsDropTheSameQuery() {
@@ -724,6 +750,7 @@ int main() {
     WorkerDropsTheStreamOfAnException();
     WorkerDropsTheStreamOfASecondException();
     DroppedSessionFreesItsTablesUnderALock();
+    DroppedSessionCancelsBeforeItFreesItsFunctions();
     TwoThreadsDropTheSameQuery();
     CallerDestroysTheSessionOfAQuery();
     RequestCancelDropsItsOwnStream();
