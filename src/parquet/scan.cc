@@ -249,11 +249,11 @@ struct Partition {
   Partition(std::string path, const LocalFile& file, FileMetadata&& metadata,
             const std::shared_ptr<MemoryLedger>& ledger)
       : path(std::move(path)), version(file.version()), layout(std::move(metadata)),
-        empty(metadata.groups.empty()), charge(ledger, metadata.footer_bytes) {}
+        empty(std::ranges::none_of(metadata.groups, [](const auto& g) { return g.rows > 0; })), charge(ledger, metadata.footer_bytes) {}
   std::string path;
   LocalFile::Version version;
   FileLayout layout;
-  bool empty;  // No row groups.
+  bool empty;  // No rows.
   MetadataCharge charge;
 };
 
@@ -363,6 +363,7 @@ class State final : public ScanState {
   ScanResult ReadNext(QueryState&, std::size_t, uint64_t max_rows, ScanWork&);
   void PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys);
   bool ClaimRange(Context&);
+  void CheckUnopened(const Context&);
   bool StartPayloadIndex(QueryState&, size_t, Context&, std::span<ColumnCursor>, uint64_t skip_rows);
   void ReadPending(Context&);
   bool TryReadPair(Context&, size_t, size_t, bool allow_gap);
@@ -900,7 +901,7 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
       preserve_storage_(projection.preserve_storage) {
   // The footers settle some queries without a look at the data: which row groups can
   // match, how many rows there are. So every file has to be the one that was planned.
-  // Of several, the contexts check those that they claim a row group in.
+  // Of several, the contexts check those that they do not open.
   // Fetching positions continues a scan that has done this.
   if (!plan.positions) {
     if (const auto* local = dynamic_cast<const LocalFile*>(plan.file.get())) CheckPath(local->path(), local->version());
@@ -1171,18 +1172,21 @@ bool State::ClaimRange(Context& context) {
   }
   context.group = GroupAt(context.group);
   context.split = context.begin || context.end;
-  const auto& group = plan_.metadata.groups[context.group];
-  if (!context.end) context.end = group.rows;
-  if (!checked_.empty()) {
-    // Contexts that claim the first groups of a file together all check it.
-    std::atomic_ref checked(checked_[group.file_index]);
-    if (!checked.load(std::memory_order_relaxed)) {
-      const auto& part = *plan_.bound->parts[group.file_index];
-      CheckPath(part.path, part.version);
-      checked.store(1, std::memory_order_relaxed);
-    }
-  }
+  if (!context.end) context.end = plan_.metadata.groups[context.group].rows;
   return true;
+}
+
+// Without a look at its data a row group can be excluded or its rows counted. Then
+// nothing has opened its file, which compares the versions.
+void State::CheckUnopened(const Context& context) {
+  if (checked_.empty()) return;
+  const auto file = plan_.metadata.groups[context.group].file_index;
+  const auto& part = *plan_.bound->parts[file];
+  if (context.file && context.partition == &part) return;
+  std::atomic_ref checked(checked_[file]);
+  if (checked.load(std::memory_order_relaxed)) return;
+  CheckPath(part.path, part.version);
+  checked.store(1, std::memory_order_relaxed);
 }
 
 uint64_t State::ReductionWorkingBytes(uint64_t cap) const {
@@ -1433,6 +1437,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
   if (result.status == ScanStatus::Waiting || result.status == ScanStatus::Yield) return result;
   auto& context = contexts_[index];
   if (std::exchange(context.unverified, false) && !context.file->SameContent()) FileChanged();
+  if (result.status != ScanStatus::Finished) CheckUnopened(context);
   return result;
 }
 
