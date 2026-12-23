@@ -315,12 +315,13 @@ note = "It runs with a spill directory."
 """
 
 
-def fail(data: Path, error: str = NO_MEMORY, rounds: str = "*", where: str = "*/clickbench-*") -> None:
+def fail(data: Path, error: str = NO_MEMORY, rounds: str = "*", where: str = "*/clickbench-*", threads: tuple[int, ...] = (64, 8)) -> None:
     """Quixote SQL 0.5.1 fails in every ClickBench suite, or in some, as the suites record it."""
-    for path in (data / "set").glob(f"{where}/release-round-{rounds}/suite.json"):
-        for report in path.parent.glob(f"{OPENED}-*t-*.json"):
+    for hour, path in enumerate(sorted((data / "set").glob(f"{where}/release-round-{rounds}/suite.json"))):
+        for report in (report for n in threads for report in path.parent.glob(f"{OPENED}-{n}t-*.json")):
             report.unlink()
-        change(path.parent, lambda suite: [run.update(status="failed", error=error, result=None) for run in suite["runs"] if run["engine"] == OPENED])
+        change(path.parent, lambda suite: [run.update(status="failed", error=error, result=None, started_utc=f"2026-12-04T{hour:02}:00:00Z")
+                                           for run in suite["runs"] if run["engine"] == OPENED and run["threads"] in threads])
 
 
 def test_a_failure_that_somebody_wrote_down_is_shown_and_has_no_time(data: Path):
@@ -362,6 +363,26 @@ def test_a_failure_is_named_only_where_it_is_shown(data: Path):
     summary["tables"][f"{place}/warm-session/v2"]["engines"][RELEASE] = summary["tables"][f"{place}/warm-session/v1"]["engines"][RELEASE]
     with pytest.raises(ValueError, match="every engine of this chart failed"):
         publish.charts_of(summary)
+
+
+def test_a_failure_names_the_thread_counts_of_each_file_set(data: Path):
+    fail(data, where="warm-session/clickbench-v1", threads=(64,))
+    fail(data, where="warm-session/clickbench-v2", threads=(8,))
+    describe(data, extra=FAILURE)
+    table = publish.render("threads clickbench/epyc-7763/warm-session", publish.collect(data))
+    assert "with 64 threads (files v1):" in table and "with 8 threads (files v2):" in table and "64 and 8 threads" not in table
+
+
+def test_a_copied_failure_is_no_other_round(data: Path):
+    fail(data)
+    rounds = [round_of(data, FIRST_RUN, "clickbench-v1", n, "release") for n in (1, 2)]
+    for directory in rounds:
+        (directory / result_name("quixote-sql", 64, FIRST_RUN)).unlink()
+        change(directory, lambda suite: suite.update(runs=[run for run in suite["runs"] if run["engine"] == OPENED]))
+    shutil.copy(rounds[0] / "suite.json", rounds[1] / "suite.json")
+    describe(data, extra=FAILURE)
+    with pytest.raises(ValueError, match="release-round-2 has a copy of the run of quixote-sql-open that failed in .*release-round-1"):
+        publish.collect(data)
 
 
 @pytest.mark.parametrize("failing, entry, message", [

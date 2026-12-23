@@ -246,6 +246,9 @@ def collect(data: Path) -> dict:
         for engine, count in recorded("file_reads"):
             reads.setdefault(f"{benchmark}/{condition}", {}).setdefault(_name(engine, loaded["commits"][engine], spec), count["most_footers"])
         for run in loaded["failed"]:
+            # It has no result to compare. But no machine starts the same run twice at one time.
+            if (first := copies.setdefault(f"{machine} {run['engine']} {run['threads']} {run['started_utc']}", name)) != name:
+                raise ValueError(f"{name} has a copy of the run of {run['engine']} that failed in {first}, which is no other round")
             shown = _name(run["engine"], suite["source"]["commit"], spec)
             # A failure is a result only if somebody looked into it and wrote it down. Then the page shows it.
             entry = next((f for f in failures if (f["data"], f["machine"], f["engine"]) == (benchmark, machine, shown)
@@ -334,15 +337,18 @@ class Pages:
 
     def _failures(self, place: str, rows: Iterable[tuple[str, str, dict]], counts: Iterable[int | str]) -> list[str]:
         """What failed among these rows at these thread counts, in words."""
-        failed: dict[tuple[str, ...], dict[str, dict]] = {}
+        failed: dict[tuple[str, ...], dict[str, list[str]]] = {}
         for engine, files, result in rows:
             for n in counts:
                 if "fails" in (cell := result["threads"].get(str(n), {})):
-                    where = failed.setdefault((_label(engine), cell["fails"], cell["error"], cell["note"]), {"files": {}, "threads": {}})
-                    where["files"][files] = where["threads"][str(n)] = None
-        return [line for (label, query, error, note), where in failed.items() for line in ("", (
-            f"{label} fails at {query} on {_parts(place)[1]} with {' and '.join(where['threads'])} threads "
-            f"(files {' and '.join(where['files'])}): \"{error}\". {note}"))]
+                    failed.setdefault((_label(engine), cell["fails"], cell["error"], cell["note"]), {}).setdefault(files, []).append(str(n))
+        lines = []
+        for (label, query, error, note), where in failed.items():
+            # Both file sets are in one sentence only if they fail at the same thread counts.
+            for threads in dict.fromkeys(map(tuple, where.values())):
+                lines += ["", f"{label} fails at {query} on {_parts(place)[1]} with {' and '.join(threads)} threads "
+                              f"(files {' and '.join(f for f in where if tuple(where[f]) == threads)}): \"{error}\". {note}"]
+        return lines
 
     def _caption(self, place: str, engines: Iterable[str]) -> list[str]:
         """What stands above every table, so that nobody reads one condition for the other."""
