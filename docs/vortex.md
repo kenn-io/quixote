@@ -248,15 +248,18 @@ uv run --no-sync python benchmarks/clickbench/suite.py \
   --io-threads 8 --pin physical --numa-node 0 --max-background-cpus 0.1
 ```
 
-To redraw the published charts, use a checkout of the `benchmark-data` branch at
-`build/benchmark-data`. The renderer checks report hashes, query results, CPU
-placement, and background CPU use.
+To draw the charts from a new pair of sweeps, name their directories. The script checks
+report hashes, query results, CPU placement, and background CPU use.
 
 ```sh
 uv run --no-sync python scripts/render_benchmark_charts.py --format-comparison \
-  build/benchmark-data/tpch/sf100-scaling/2026-12-14-faa130c-formats \
-  build/benchmark-data/clickbench/epyc-7763/2026-12-14-faa130c-formats
+  build/tpch-results/formats build/clickbench-results/formats
 ```
+
+The published charts come from warm sessions on 14 December 2026, on the `benchmark-data` branch
+in `tpch/sf100-scaling/2026-12-14-faa130c-formats` and
+`clickbench/epyc-7763/2026-12-14-faa130c-formats`. Those results do not name their
+[condition](benchmarking.md#two-conditions), so the script no longer accepts them.
 
 ## Known gaps
 

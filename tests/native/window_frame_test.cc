@@ -217,6 +217,93 @@ void FramesAcrossRowRanges() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// Running totals and ranks on ranges of five rows. Rows with equal keys share one value, also
+// where a border would fall between them, and where they are more than a range.
+void RunningTotalsAcrossRowRanges() {
+  using namespace quixote::detail;
+  Scoped steps(sort_step_rows, SortStepRows{.output = 5});
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"j", Type::Int64, false, {}}, {"v", Type::Int64, true, {}}}, {}};
+  auto runtime = MakeTestRuntime({4, 1, 512 << 20});
+  Session session(runtime, 384 << 20);
+  const auto v = Col("v");
+  using Columns = std::vector<std::vector<Cell>>;
+  // The sizes of the groups with equal keys. The first number of each list is the first key, the
+  // last group has none.
+  for (const auto& sizes : std::vector<std::vector<int64_t>>{
+           {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, {4, 3, 2, 6, 1, 1, 5, 4, 4}, {5, 5, 5, 5}, {2, 23, 1, 1, 7}, {31}, {1, 30}, {3}}) {
+    std::vector<Cell> keys, minor, values;
+    std::vector<size_t> starts, ends;
+    for (size_t group = 0; group < sizes.size(); ++group) {
+      const auto start = keys.size();
+      for (int64_t i = 0; i < sizes[group]; ++i) {
+        const auto row = int64_t(keys.size());
+        // Two groups share a first key, so the second key divides them.
+        keys.push_back(group + 1 == sizes.size() && group ? Cell{} : Cell{int64_t(group / 2)});
+        minor.push_back(int64_t(group));
+        values.push_back(row % 6 == 4 ? Cell{} : Cell{(7 * row) % 11 - 4});
+        starts.push_back(start);
+        ends.push_back(start + size_t(sizes[group]));
+      }
+    }
+    const auto rows = keys.size();
+    struct Expected {
+      std::vector<Cell> count, sum, least, most, rows;
+    } peers, by_row;
+    std::vector<Cell> rank, dense, previous;
+    for (size_t row = 0; row < rows; ++row) {
+      for (auto& [out, end] : {std::pair{&peers, ends[row]}, {&by_row, row + 1}}) {
+        int64_t present = 0;
+        Cell total, low, high;
+        for (size_t other = 0; other < end; ++other) {
+          if (!values[other]) continue;
+          ++present;
+          total = total.value_or(0) + *values[other];
+          low = std::min(low.value_or(*values[other]), *values[other]);
+          high = std::max(high.value_or(*values[other]), *values[other]);
+        }
+        out->count.push_back(present);
+        out->sum.push_back(total);
+        out->least.push_back(low);
+        out->most.push_back(high);
+        out->rows.push_back(int64_t(end));
+      }
+      rank.push_back(int64_t(starts[row] + 1));
+      dense.push_back(*minor[row] + 1);
+      previous.push_back(row < 3 ? Cell{} : values[row - 3]);
+    }
+    const auto input = Table::FromBatches(schema, {FixtureBatch(schema, {keys, minor, values}, 3, true)});
+    const auto run = [&](std::vector<Expr> functions, WindowFrame frame, bool in_ranges) {
+      std::vector<Expr> named;
+      for (size_t f = 0; f < functions.size(); ++f) named.push_back(functions[f].Alias("f" + std::to_string(f)));
+      const auto result = session.FromSource(std::make_shared<BatchesSource>(input))
+          .Window({}, {{"k"}, {"j"}}, std::move(named), std::move(frame)).Collect({.profile = true});
+      CHECK(EvaluatedByRows(result.profile()) == in_ranges);
+      CHECK(Values(result, 0) == keys && Values(result, 1) == minor && Values(result, 2) == values);
+      Columns out;
+      for (size_t f = 0; f < functions.size(); ++f) out.push_back(Values(result, 3 + f));
+      return out;
+    };
+    const WindowFrame by_rows{WindowFrame::Unit::Rows, {}, 0};
+    CHECK(run({v.Count(), v.Sum(), v.Min(), v.Max(), CountRows(), Rank(), DenseRank(), v.Lag(3)}, {}, true) ==
+          (Columns{peers.count, peers.sum, peers.least, peers.most, peers.rows, rank, dense, previous}));
+    CHECK(run({v.Count(), v.Sum(), v.Min(), v.Max(), CountRows(), v.Lag(3)}, by_rows, true) ==
+          (Columns{by_row.count, by_row.sum, by_row.least, by_row.most, by_row.rows, previous}));
+    CHECK(run({Rank()}, {}, true) == Columns{rank});
+    CHECK(run({DenseRank()}, {}, true) == Columns{dense});
+    // The order of additions decides the last bits of such a sum, so one thread does them all.
+    const auto bits = [](std::vector<Cell> cells) {
+      for (auto& cell : cells)
+        if (cell) cell = std::bit_cast<int64_t>(double(*cell));
+      return cells;
+    };
+    const auto real = v.Cast(Type::Float64);
+    CHECK(run({real.Count(), real.Sum()}, {}, false) == (Columns{peers.count, bits(peers.sum)}));
+    CHECK(run({real.Sum()}, by_rows, false) == Columns{bits(by_row.sum)});
+    CHECK(run({real.Min(), real.Max()}, {}, true) == (Columns{bits(peers.least), bits(peers.most)}));
+  }
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
 // Text as a key, as a column that passes through and as a result, on ranges of five rows. A
 // function that can write one long string in every row must not do so on all contexts at once.
 void TextAcrossRanges() {
@@ -420,6 +507,7 @@ int main() {
   FramesFromCpp();
   FramesAcrossPartitionRanges();
   FramesAcrossRowRanges();
+  RunningTotalsAcrossRowRanges();
   TextAcrossRanges();
   RowRangesKeepFloatingPointBits();
   DistinctFrameExceedsBudget();

@@ -35,6 +35,8 @@ struct ScanResult {
   uint64_t rows, ordinal;
   // When present the scan has already evaluated all predicates for this slice.
   std::optional<std::span<const uint32_t>> selection{};
+  // The first can also be set while a context waits: it reads for its next row group then,
+  // so the rows of the last one are complete.
   bool first_in_group = false, last_in_group = false;
 };
 struct ScanOutput {
@@ -139,6 +141,9 @@ class ScanPlan {
   // Complete charged scan storage, including Open. cap means no certificate.
   virtual uint64_t ReductionWorkingBytes(const ScanProjection&, std::size_t contexts,
                                          uint64_t cap) const { return cap; }
+  // Whether contexts that read in parallel can hand on the rows in order without waiting for
+  // each other for long, if each can hold back about this many rows until its turn.
+  virtual bool KeepsOrderWithin(uint64_t /*rows*/) const { return true; }
   // Whether this scan can fetch an arbitrary sorted set of rows by global source position.
   virtual bool CanFetchPositions() const { return false; }
   // Whether the scan can test rows against a top-K whose first sort key is this column.
@@ -154,9 +159,12 @@ class ScanPlan {
   // other than the text it decodes. Nothing if the scan cannot tell.
   virtual std::optional<uint64_t> LargestReadBytes(const ScanProjection&, uint64_t /*cap*/) const { return {}; }
   // Metadata-only filter selectivity and surviving-group column bounds without data I/O.
-  // Predicate column indices must be in scan schema coordinates.
+  // Predicate column indices must be in scan schema coordinates. `wanted` has an entry for
+  // each column of the schema. The bounds of a column that is not wanted stay unknown,
+  // because reading them from a large footer takes most of the time to plan a join.
   virtual std::optional<ScanFilterEstimate> EstimateScan(
-      std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/) const {
+      std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/,
+      const std::vector<bool>& /*wanted*/) const {
     return {};
   }
   // Build a scan over the same schema that delivers exactly the rows at the

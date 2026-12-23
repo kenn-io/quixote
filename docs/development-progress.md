@@ -1206,6 +1206,70 @@ switches fell from 174,477 to 95,368. At eight cores, wall time was flat
 pairs with four I/O threads and two timed runs after warmup per block.
 All results matched DuckDB. These diagnostics cover only this host and plan.
 
+### Build sides that hold a join
+
+A join read its build side in order. If the build side is a join itself, that order
+reaches down to its scan: the contexts hand on their batches in turn, and the scan does
+not gather small ones (see the next section). TPC-H Q8 at SF 10 over files that
+Quixote wrote made about 80,000 voluntary context switches in 0.3 s. In a profile
+62,000 of them were waits for the lock of a stage or a join. The filtered `lineitem`
+scan handed on 24,254 rows in 7,027 batches, and each passed three joins. There are
+now 288 batches.
+
+Such a build side now runs in any order, unless it has one or two integer or date keys
+and the file's metadata says that the first is sorted: at least eight row groups, of
+which up to 16 are sampled, with bounds that ascend and do not overlap. Sorted keys
+need no hash table, and a single one can give an exact filter for the probe side.
+
+One socket of a quiet dual 64-core EPYC 7763 host, SF 10, 32 threads, `30a33e46` against
+`b5092008`, planning included. Each number is the mean of the medians of two processes
+with nine runs each, in milliseconds. The files hold the same rows. PyArrow's have row
+groups of ten million rows, so `lineitem` has six. Those without bounds come from the
+writer of `8d82b4bf`.
+
+| Query | PyArrow, large row groups | Quixote | Quixote, without bounds | DuckDB |
+| --- | ---: | ---: | ---: | ---: |
+| Q3 | 1,326 → 245 | 83 → 85 | 93 → 74 | 79 → 78 |
+| Q5 | 1,340 → 217 | 84 → 86 | 88 → 68 | 108 → 104 |
+| Q7 | | 95 → 97 | 192 → 81 | 108 → 105 |
+| Q8 | | 266 → 99 | 102 → 80 | 137 → 131 |
+| Q9 | | 226 → 226 | 272 → 145 | 170 → 171 |
+| Q21 | 4,482 → 821 | 298 → 302 | 311 → 185 | 198 → 199 |
+
+Q9 over DuckDB's files is from six processes each. On the files with large row groups
+Q7, Q8 and Q9 take 228, 327 and 540 ms now. Before, 22 runs of Q7 and Q8, or 11 of Q9,
+did not end in a minute. Q2, Q10, Q11, Q18 and Q20 do not change on any of the files.
+Q10 and Q18 were not run on the large row groups.
+
+Voluntary context switches in a run fell from 1,492,000 to 128,000 for Q21 over the
+large row groups, from 86,000 to 16,000 for Q8 over our files, and from 86,000 to
+26,000 for Q21 over those without bounds.
+
+At SF 100 over DuckDB's files an earlier version, `bdeea104`, took Q8 from 1,227 to
+1,162 ms. Q2, Q5, Q7, Q9, Q20 and Q21 did not change. Not measured on Apple Silicon.
+
+A first version gave up the order for sorted keys as well. Over our files Q9 then went
+from about 305 to 143 ms, but over DuckDB's from 171 to 203 ms, and Q7 from 107 to
+117 ms. Two joins of Q9 used 409 and 523 ms of CPU time instead of 185 and 334, and
+the filter from Q7's build side let 125,857 `lineitem` rows pass instead of 117,014.
+
+**Not solved: small batches that must stay in order.** A scan hands on at least one
+batch for each page that has matches, and joins and projections pass on one batch for
+each that they read. Our writer puts 8,192 rows in a page. DuckDB's files have larger
+pages, so they give a quarter to a third as many batches. At SF 10 over our files:
+
+| Query | Ordered input | Rows | Batches | Rows a batch |
+| --- | --- | ---: | ---: | ---: |
+| Q21 | `lineitem`, two joins on the build side | 734,523 | 7,323 | 100 |
+| Q9 | `lineitem`, two joins on the build side | 3,261,613 | 7,323 | 445 |
+| Q7 | `orders`, one join on the build side | 1,205,808 | 1,832 | 658 |
+
+All three join on the sorted order key, so they keep the order. It is also needed by
+plain results, `LIMIT`, windows, single-row subqueries, sorts (ties keep their order)
+and the joins below them. Two ideas, neither tried: combine neighbouring batches of a
+row group before they are handed on in turn, or read the build side in any order and
+sort its gathered batches by their first key.
+
 ### Small batches from filtered scans
 
 A filter can leave a few rows of each Parquet page. At SF 100 with 64 threads,
@@ -1223,8 +1287,8 @@ rows in view. A query over files with 1 MiB pages, each ending in 100 matching
 rows, then went from 22 to 252 MiB. No TPC-H or ClickBench query showed that.
 
 Ordered scans, scans that feed a sort, nested columns, one thread, and budgets
-below 64 MiB a context keep their batches. Build inputs are ordered, so they are
-not gathered either.
+below 64 MiB a context keep their batches. So do scans that a join reads directly as
+its build side, because that is ordered.
 
 Measured on one socket of a quiet dual 64-core EPYC 7763 host, one thread per
 physical core, `30b1a5f9` with and without the change, best run of each round,
@@ -1640,8 +1704,10 @@ measured on Apple Silicon.
 - **`range` and `generate_series` in SQL.** They are a scan that computes its
   numbers, so several threads can work on one, `LIMIT` ends it early, and joins
   know its size and bounds. 3,306 random calls gave DuckDB 2.0.1's answers.
-  Limitations: no dates or timestamps, and no column of another table as an
-  argument.
+  With dates or timestamps the step is an interval, and 32,000 random calls gave
+  the same rows. One case differs on purpose: DuckDB adds the parts of a
+  backward interval in reverse order for `TIMESTAMPTZ` and not for `TIMESTAMP`.
+  Limitation: no column of another table as an argument.
 - **Cost-based planning (#136, #139):** joins are ordered from metadata-only
   cardinality estimates, unused columns are pruned through the whole plan, and
   a cross-table `OR` also filters each table that every arm restricts.
@@ -1722,10 +1788,31 @@ measured on Apple Silicon.
   - `metadata_logical_bytes` now counts what a scan holds: the footer, the
     positions and the kept columns. An opened SF 100 `lineitem` scan (16.8 MB
     footer) holds 18 MB instead of 24 MB, of which 17 MB were reported. After a
-    join it holds 34 MB, because the estimate asks for the bounds of all 11
-    numeric columns and the scan keeps them.
-  - Those 11 columns are also most of what is left at SF 100 from paths. The
-    join estimate uses only the key and filter columns.
+    join it held 34 MB, because the estimate asked for the bounds of all 11
+    numeric columns and the scan keeps them. The next entry changes that.
+- **A join estimate reads the bounds of only those columns that it uses:** the
+  planner now tells a scan which columns those are: join keys, group keys,
+  filters, and sums with a condition on them. The join order estimates its tables
+  once, when it knows which columns are compared.
+
+  The same measurement as above, `cd60fc25` without and with this change, three
+  alternating blocks each, planning plus clean-up:
+
+  | Statements | Tables from | Before | After |
+  | --- | --- | ---: | ---: |
+  | 22 TPC-H, SF 100 | paths | 877 / 883 / 893 ms | 560 / 554 / 571 ms |
+  | 22 TPC-H, SF 100 | opened scans | 74 / 74 / 74 ms | 36 / 36 / 37 ms |
+  | 43 ClickBench, 100 files | paths | 381 / 379 / 381 ms | 374 / 372 / 378 ms |
+
+  - An opened SF 100 `lineitem` scan holds 19 MB after a join on its order key
+    instead of 32 MB. All eight tables hold 27 MB after Q3 instead of 39 MB, and
+    37 MB after all 22 statements instead of 43 MB.
+  - Plans do not change: 219 TPC-H and ClickBench plans at four scales and 1,012
+    random joins are identical. A build that made every estimate with all columns
+    and with the needed ones found no difference in 197,611 of them.
+  - A statement asks for the same estimate more than once: 163 times in the 22
+    statements, of which 78 differ. Remembering them would save about 7% of the
+    time in estimates, because the scan keeps what it has decoded.
 - **A query notices that a Parquet file changed after planning.** A scan of one
   file never looked. After the file was rewritten in place, a filter for the new
   rows returned nothing, because the old statistics excluded every row group. A
@@ -3530,8 +3617,9 @@ medians, SF 10 and all 99,997,497 ClickBench rows in one file:
   that the original files get. Q7 falls from 161 to 93 ms and Q2 from 83 to 61 ms.
   Q8 rises from 97 to 216 ms: the planner now builds a join on the filtered
   `lineitem` instead of probing with it, and that scan keeps only about 7 of 32
-  cores busy. The original files get the same plan and take 152 ms, so any file
-  with bounds has this problem. It is not solved here.
+  cores busy. The original files get the same plan and take 152 ms. On our files
+  the contexts waited for each other to keep a build side in order. They
+  [no longer do](#build-sides-that-hold-a-join), and Q8 takes 98 to 100 ms.
 
 Writing, on the same host, `2b250a67` against `8d82b4bf`, alternating runs, output in
 memory:
@@ -3944,6 +4032,57 @@ Silicon.
 
 ## Sort and window throughput
 
+- **All workers order rows that begin alike (#197).** A sort key is ordered in
+  words of 8 bytes, and a word holds 7 bytes of a text. Only the first word was
+  ordered in parallel. Rows that tied on it went to one thread. Texts often begin
+  alike, so `ORDER BY o_clerk, o_orderkey` spent 4.3 of 4.4 s there (15M orders,
+  16 threads).
+
+  The slices now go on with the next word. All long runs of tied rows take each
+  round together, so the number of rounds depends on the length of the keys and
+  not on the number of runs. A shorter run belongs to the slice it begins in.
+
+  Best of two runs in milliseconds, two alternating blocks for each build, on one
+  socket of a quiet dual 64-core EPYC 7763 host against `de5af6dd` (`-O2`, SF 10
+  Parquet, SQL collection):
+
+  | Orders by | Threads | Before | After |
+  | --- | ---: | ---: | ---: |
+  | Clerk, order key | 16 | 4,553, 4,660 | 435, 438 |
+  | | 64 | 5,154, 5,384 | 298, 312 |
+  | Comment | 16 | 5,376, 5,454 | 660, 661 |
+  | | 64 | 5,657, 5,669 | 355, 356 |
+  | Priority, customer, order key | 16 | 1,113, 1,119 | 301, 301 |
+  | | 64 | 1,169, 1,169 | 305, 305 |
+  | `row_number()` by clerk | 16 | 4,998, 5,115 | 793, 851 |
+  | | 64 | 5,897, 6,355 | 1,268, 1,271 |
+
+  These sorts take 0–8% more CPU time on 16 threads and 5–19% more on 64. Number
+  keys that fit in one word take the same time as before: −2 to +2% in four
+  alternating blocks for each build, on 16 and on 64 threads.
+
+  The rest was measured with the same change on the build of the next entry. All 65
+  ClickBench and TPC-H SF 10 answers verify in three rounds on 32 threads.
+  ClickBench took 10.41–11.25 s before and 10.25–10.71 s after, TPC-H 1.75–1.82 s
+  and 1.76–1.87 s.
+
+  Shapes that could defeat it, from memory on 16 threads, best of three runs:
+
+  | Rows | Before | After |
+  | --- | ---: | ---: |
+  | 8M, 99.9% of them with the same text, then a number | 884, 917 | 196, 219 |
+  | 8M in 100 groups of equal texts, then a number | 1,347, 1,468 | 214, 223 |
+  | 2M texts that differ after 300 bytes | 4,190, 4,190 | 445, 456 |
+  | 2M equal texts of 300 bytes, then a number | 3,985, 4,288 | 444, 463 |
+
+  The memory stays the same. The sorts of 8M rows peak at 32 bytes per row before
+  and after. The lists for long runs are allocated before the first row moves. If
+  they do not fit, the sort goes on with one thread. Limitations:
+    - One worker orders a run of up to 131,072 tied rows to its end. A sort that
+      has few such runs, with long texts, keeps few workers busy.
+    - A longer run gets one worker for every 65,536 rows.
+    - Apple Silicon is unmeasured.
+
 - **The workers prepare a parallel sort as well (#197).** In a sort of 15M orders
   by customer and key on 16 threads, the ordering phase took about 140 ms, and
   76 of them ran on one thread at a time. 60 ms went to finding the least and
@@ -3976,9 +4115,6 @@ Silicon.
 
   If the tables for slices do not fit the query's memory, the sort goes on
   with one thread, in the memory that a serial sort needs. Limitations:
-    - Only the first word of a sort key is ordered in parallel. Rows that tie on
-      it go to one thread. `ORDER BY o_clerk, o_orderkey` spends 4.4 of 4.6 s
-      there, because all of these strings begin alike.
     - A sort that spills to disk still orders each run on one thread.
     - Apple Silicon is unmeasured.
 
@@ -4294,14 +4430,12 @@ Silicon.
       where one thread needed 128 MiB before and 16 threads 192 MiB. While memory
       is short only one range is open at a time. Without one, a limit of 256 MiB
       was enough on one thread, where 384 MiB were needed.
-    - **These stay on one thread, with all rows in memory:** running totals and
-      other frames with an open end, which includes the default frame. `RANGE` and
-      `GROUPS` frames, and `EXCLUDE`. `rank`, `dense_rank`, `DISTINCT` aggregates
+    - **These stayed on one thread, with all rows in memory:** running totals,
+      `rank` and `dense_rank`, until the note on them below. Other frames with an
+      open end. `RANGE` and `GROUPS` frames, and `EXCLUDE`. `DISTINCT` aggregates
       and `IGNORE NULLS`. Frames, `lag` and `lead` that reach more than 32,768 rows.
       Nested columns. Functions that can write one string into many rows, such as
       `min` of a text column. One such function keeps the whole window there.
-    - A running total of an exact type could add up the totals of the ranges before
-      it. A floating-point one would change its last bits.
 
 - **Text columns no longer keep a window on one thread.** One text column was
   enough for that, even if it only passed through. The estimate of the memory for a
@@ -4327,6 +4461,58 @@ Silicon.
       With 512 MiB `lag` of this text went back to one thread. With a spill
       directory, where ranges may use an eighth of the limit, all of them did with
       1 GiB.
+
+- **Running totals and ranks without a partition run on all threads.** Such a
+  window, `sum(x) OVER (ORDER BY t)`, ran on one thread with all rows in memory. A
+  range of rows only lacks what all rows before it add up to. So each context first
+  adds up its own range. The totals of the ranges are then added in order, which
+  takes a few additions for each range under a lock. After that a range is
+  evaluated by the code that one thread uses, starting from the true total.
+
+  Median of three alternating processes in milliseconds, each the median of three
+  runs in a warm session. 15M orders on a busy 128-CPU Threadripper 5995WX host,
+  `-O2`, against the version of the note above:
+
+  | Window ordered by a key | 8 threads | 16 | 32 | 64 |
+  | --- | ---: | ---: | ---: | ---: |
+  | `sum` by key | 398 → 164 | 504 → 137 | 685 → 160 | 1,121 → 201 |
+  | `sum` by date, with ties | 387 → 141 | 449 → 115 | 605 → 151 | 960 → 214 |
+  | `sum`, `ROWS UNBOUNDED PRECEDING` | 844 → 206 | 971 → 159 | 1,266 → 174 | 1,647 → 198 |
+  | `avg` of a decimal by key | 333 → 144 | 364 → 118 | 529 → 115 | 847 → 185 |
+  | `max` by key | 412 → 159 | 507 → 128 | 661 → 123 | 1,019 → 191 |
+  | `count(*)` by date | 158 → 79 | 245 → 75 | 397 → 110 | 611 → 182 |
+  | `rank` by date | 145 → 76 | 227 → 75 | 367 → 120 | 630 → 223 |
+  | `dense_rank` by date | 144 → 78 | 266 → 78 | 396 → 112 | 655 → 181 |
+
+  Windows without a change varied by up to 45% in the same runs, in both
+  directions, with the same number of instructions within 0.6%.
+
+    - **A context does not wait for an earlier range.** If one is not added up yet,
+      the next range is set aside with its own total, and its context takes more
+      input. Whoever adds the missing total makes the ranges behind it ready.
+    - **Equal keys share one value**, because the default frame ends at the last peer
+      of the current row. A range therefore ends where a group of equal keys ends.
+      About 15 comparisons find that place. A group longer than a range makes the
+      range longer. If all keys are equal, one thread evaluates all rows as before.
+    - **Results are the same to the last bit for any number of threads.** Integer and
+      decimal sums are added in 256 bits, so neither the order of additions nor an
+      overflow on the way matters. In 192 cases on 1, 2, 4 and 16 threads `avg`,
+      `min`, `max` and `sum` had the same bits as on one thread before, with NaN,
+      infinities and both zeros. `sum` and `avg` of floating-point numbers stay on
+      one thread, since the order of additions decides their last bits.
+    - `ROWS UNBOUNDED PRECEDING` used the evaluator for moving frames. It now takes
+      the shorter path of the default frame. On one thread that saves 8% to 22% of
+      the instructions of a query with `sum`, `avg` or `count(*)`. `count` of a column takes
+      6% more. The default frame takes about 1% more, for adding up each range first.
+    - No limit on memory that was enough before fails now, in 4 runs at each of 9 to 11
+      limits for five shapes of input. A `sum` over 3M rows with a rank worked with
+      125 MiB, where it needed 175.
+    - 3,526 random queries agreed with DuckDB 2.0.1 on ranges of 7 to 9,000 rows,
+      with ties from none to all rows, nulls, NaN and up to four functions.
+    - **Still on one thread:** `first_value`, `last_value` and `stddev` over the
+      default frame, frames that end before the current row, and totals over all rows
+      such as `sum(x) OVER ()`. `percent_rank`, `cume_dist` and `ntile` need the number
+      of all rows, so only their ranks run on all threads.
 
 - **Less serial work in radix sorts (#197).** The 15M-row date and key
   sort took 40% and 48% less time in two series of seven randomized

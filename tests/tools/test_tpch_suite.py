@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 
 import pytest
 
@@ -304,24 +305,6 @@ def test_suite_validate_resume_manifest_rejects_mixed_provenance():
             suite.validate_resume_manifest(base, {k: v for k, v in changed.items() if k != "runs"})
 
 
-def test_render_scaling_svg_handles_single_thread_count():
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    import render_benchmark_charts as charts
-
-    data = {
-        "suite": {
-            "condition": "warm-session",
-            "source": {"commit": "0123456789abcdef", "dirty": False},
-            "host": {"cpu_model": "Test CPU"},
-            "pin": "none",
-        },
-        "totals": {"quixote": {8: 46.2}, "duckdb": {8: 77.8}},
-        "versions": {"quixote": "0.1.0a1", "duckdb": "2.0.1"},
-    }
-    svg = charts.render_scaling_svg(data, "light")
-    assert svg.startswith("<svg ") and "Quixote" in svg and "46.2s" in svg
-
-
 def test_default_thread_counts_halve_down_from_the_core_count():
     assert cpus.default_thread_counts(64) == [64, 32, 16, 8, 4, 2, 1]
     assert cpus.default_thread_counts(10) == [10, 8, 4, 2, 1]
@@ -353,7 +336,7 @@ def test_run_refuses_two_configurations_before_it_measures(monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["run.py", "--engines", "quixote, duckdb,duckdb-metadata-cache"])
     with pytest.raises(SystemExit):
         run.main()
-    assert "choose one of duckdb, duckdb-metadata-cache" in capsys.readouterr().err
+    assert "one configuration of an engine; choose from quixote, duckdb, duckdb-metadata-cache" in capsys.readouterr().err
 
 
 def test_run_resolves_relative_paths_from_caller_cwd(tmp_path: Path, monkeypatch):
@@ -477,99 +460,18 @@ def _edit_report(directory: Path, name: str, change) -> None:
              lambda m: next(r for r in m["runs"] if r["result"] == name).update(sha256=digest))
 
 
-def test_load_scaling_reads_one_sweep_and_names_its_commit(tmp_path: Path):
+def test_load_tpch_reads_one_sweep_and_names_its_commit(tmp_path: Path):
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
     import render_benchmark_charts as charts
 
     sweep = _scaling_dir(tmp_path, "sweep", "b" * 40, "CPU",
                          [("quixote", 8, 20.0), ("quixote", 4, 36.0), ("duckdb", 8, 30.0)])
-    data = charts.load_scaling(sweep)
+    data = charts.load_tpch(sweep)
     assert data["totals"] == {"duckdb": {8: 30.0}, "quixote": {8: 20.0, 4: 36.0}}
-    svg = charts.render_scaling_svg(data, "light")
-    assert "Quixote bbbbbbb" in svg
-    assert "median of 3 timed runs" in svg and "2026-12-04" in svg
-    # How it was measured, how quiet the machine was and what was built each get a line:
-    # on one line they ran past the edge of the image.
-    notes = [line for line in svg.splitlines()
-             if "Measured by" in line or "other processes" in line or "Quixote bbbbbbb" in line]
-    assert len(notes) == 3
+    assert data["commits"]["quixote"] == "b" * 40
 
 
-def test_a_chart_shows_one_named_configuration_of_an_engine(tmp_path: Path):
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    import render_benchmark_charts as charts
-
-    both = _scaling_dir(tmp_path, "both", "a" * 40, "cpu", [
-        ("duckdb", 8, 90.0), ("duckdb", 64, 24.0), ("duckdb-metadata-cache", 8, 85.0), ("duckdb-metadata-cache", 64, 18.0),
-    ])
-    with pytest.raises(ValueError, match="duckdb and duckdb-metadata-cache; leave out all but one"):
-        charts.load_scaling(both)
-    for left_out, totals, settings in (("duckdb", {8: 85.0, 64: 18.0}, "parquet_metadata_cache = true"),
-                                       ("duckdb-metadata-cache", {8: 90.0, 64: 24.0}, "default settings")):
-        data = charts.load_scaling(both, exclude_engines={left_out})
-        assert data["totals"] == {"duckdb": totals}
-        assert f"DuckDB 1 ({settings})" in charts.render_scaling_svg(data, "light")
-
-
-def test_a_chart_leaves_no_engine_out_silently(tmp_path: Path):
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    import render_benchmark_charts as charts
-
-    directory = _scaling_dir(tmp_path, "new", "a" * 40, "cpu", [("duckdb", 64, 24.0), ("clickhouse-local", 64, 31.0), ("quixote-sql-open", 64, 11.0)])
-    with pytest.raises(ValueError, match="no line for clickhouse"):
-        charts.load_scaling(directory)
-    data = charts.load_scaling(directory, exclude_engines={"clickhouse-local"})
-    assert data["totals"] == {"duckdb": {64: 24.0}, "quixote-sql": {64: 11.0}}
-    assert "Quixote SQL aaaaaaa (opened scans)" in charts.render_scaling_svg(data, "light")
-
-
-def test_a_chart_names_the_settings_that_a_result_was_measured_with(tmp_path: Path):
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    import render_benchmark_charts as charts
-
-    sweep = _scaling_dir(tmp_path, "sweep", "a" * 40, "cpu", [("duckdb-metadata-cache", 64, 24.0), ("duckdb-metadata-cache", 8, 90.0)])
-    measured = [f"duckdb-metadata-cache-{n}t-warm-session.json" for n in (64, 8)]
-    # An older sweep, before engines.py changed: its caption says what it used.
-    for name in measured:
-        _edit_report(sweep, name, lambda r: r.update(settings={"options": {"older_option": "7"}}))
-    assert "DuckDB 1 (older_option = 7)" in charts.render_scaling_svg(charts.load_scaling(sweep), "light")
-    for name in measured:
-        _edit_report(sweep, name, lambda r: r.pop("settings"))
-    assert "DuckDB 1 (settings not recorded)" in charts.render_scaling_svg(charts.load_scaling(sweep), "light")
-    _edit_report(sweep, measured[0], lambda r: r.update(settings={"options": {}}))
-    with pytest.raises(ValueError, match="other settings at some thread counts"):
-        charts.load_scaling(sweep)
-
-
-def test_a_chart_names_the_files_that_were_read(tmp_path: Path):
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    import render_benchmark_charts as charts
-
-    directory = _scaling_dir(tmp_path, "v2", "a" * 40, "cpu", [("duckdb", 64, 24.0)])
-    assert "published Parquet files" in charts.render_scaling_svg(charts.load_scaling(directory), "light")
-    rewrite = {"source_manifest_sha256": "0" * 64, "writer": "duckdb 2.1", "parquet_version": "V2"}
-    _rewrite(directory / "suite.json", lambda suite: suite.update(rewrite=rewrite))
-    assert "Parquet V2 files by duckdb 2.1" in charts.render_scaling_svg(charts.load_scaling(directory), "light")
-
-
-def test_a_chart_needs_every_engine_that_failed_to_be_left_out(tmp_path: Path):
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    import render_benchmark_charts as charts
-
-    cpu = "AMD EPYC 7763 64-Core Processor"
-    sweep = _scaling_dir(tmp_path, "sweep", "a" * 40, cpu, [("quixote", 64, 10.0), ("quixote", 32, 18.0), ("duckdb", 32, 30.0)])
-    failed = {"condition": "warm-session", "engine": "duckdb", "threads": 64, "status": "failed", "error": "stopped by signal 9"}
-    _rewrite(sweep / "suite.json", lambda s: s["runs"].append(failed))
-    with pytest.raises(ValueError, match="duckdb failed at 64 threads .stopped by signal 9."):
-        charts.load_scaling(sweep)
-    assert set(charts.load_scaling(sweep, exclude_engines={"duckdb"})["totals"]) == {"quixote"}
-    # The same for results that come from an earlier sweep.
-    ours = _scaling_dir(tmp_path, "ours", "b" * 40, cpu, [("quixote", 64, 9.0)])
-    with pytest.raises(ValueError, match="duckdb failed at 64 threads"):
-        charts.load_scaling(ours, baseline_dir=sweep)
-
-
-def test_load_scaling_draws_only_what_the_suite_recorded(tmp_path: Path):
+def test_load_tpch_takes_only_what_the_suite_recorded(tmp_path: Path):
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
     import render_benchmark_charts as charts
 
@@ -581,46 +483,46 @@ def test_load_scaling_draws_only_what_the_suite_recorded(tmp_path: Path):
     (bare / "duckdb-8t-warm-session.json").write_text(json.dumps(
         {"condition": "warm-session", "engine": "duckdb", "threads": 8, "version": "x", "total_median_ms": 1.0, "summary": {"passed": 22}}))
     with pytest.raises(ValueError, match="does not record this run"):
-        charts.load_scaling(bare)
+        charts.load_tpch(bare)
 
     edited = fresh("edited")
     _rewrite(edited / "quixote-8t-warm-session.json", lambda r: r.update(total_median_ms=1000.0))
     with pytest.raises(ValueError, match="differ from what the suite recorded"):
-        charts.load_scaling(edited)
+        charts.load_tpch(edited)
 
     unhashed = fresh("unhashed")
     _rewrite(unhashed / "suite.json", lambda m: m["runs"][0].pop("sha256"))
     with pytest.raises(ValueError, match="recorded no hash"):
-        charts.load_scaling(unhashed)
+        charts.load_tpch(unhashed)
     # An early sweep that recorded no hashes can still be looked at, but not published.
-    assert charts.load_scaling(unhashed, publication=False)["totals"] == {"quixote": {8: 50.0}}
+    assert charts.load_tpch(unhashed, publication=False)["totals"] == {"quixote": {8: 50.0}}
 
     inconsistent = fresh("inconsistent")
     _edit_report(inconsistent, "quixote-8t-warm-session.json", lambda r: r.update(total_median_ms=1000.0))
     with pytest.raises(ValueError, match="sum of its query medians"):
-        charts.load_scaling(inconsistent)
+        charts.load_tpch(inconsistent)
 
     failed = fresh("failed")
     _edit_report(failed, "quixote-8t-warm-session.json", lambda r: r["queries"][3].update(status="fail"))
     with pytest.raises(ValueError, match="not all 22 queries passed"):
-        charts.load_scaling(failed)
+        charts.load_tpch(failed)
 
     dirty = fresh("dirty")
     _rewrite(dirty / "suite.json", lambda m: m["source"].update(dirty=True))
     with pytest.raises(ValueError, match="clean, committed source tree"):
-        charts.load_scaling(dirty)
+        charts.load_tpch(dirty)
 
     # A recorded run whose report is gone would leave a gap for the line to cross.
     gap = _scaling_dir(tmp_path, "gap", "a" * 40, "CPU", [("quixote", 8, 50.0), ("quixote", 4, 90.0), ("quixote", 2, 170.0)])
     (gap / "quixote-4t-warm-session.json").unlink()
     with pytest.raises(ValueError, match="records quixote-4t-warm-session.json, which is missing"):
-        charts.load_scaling(gap)
+        charts.load_tpch(gap)
 
     empty = tmp_path / "empty"
     empty.mkdir()
     (empty / "suite.json").write_text((dirty / "suite.json").read_text().replace('"dirty": true', '"dirty": false'))
     with pytest.raises(ValueError, match="no engine reports"):
-        charts.load_scaling(empty)
+        charts.load_tpch(empty)
 
 
 def test_busy_cpu_seconds_sums_the_named_cpus(tmp_path: Path):
@@ -868,9 +770,9 @@ def test_other_processes_may_use_little_of_the_measured_socket(tmp_path: Path, w
     _rewrite(sweep / "suite.json", lambda s: s["runs"][0].update(watched=watched, wall_s=100.0, other_cpu_s=100.0 * others))
     if refused:
         with pytest.raises(ValueError, match=refused):
-            charts.load_scaling(sweep)
+            charts.load_tpch(sweep)
     else:
-        assert charts.load_scaling(sweep)["totals"] == {"duckdb": {8: 30.0}}
+        assert charts.load_tpch(sweep)["totals"] == {"duckdb": {8: 30.0}}
 
 
 def test_resume_reruns_reports_the_manifest_does_not_record_once(tmp_path: Path):
@@ -892,14 +794,15 @@ def test_engines_at_one_core_count_must_share_the_same_cpus(tmp_path: Path):
     import render_benchmark_charts as charts
 
     sweep = _scaling_dir(tmp_path, "sweep", "a" * 40, "CPU", [("quixote", 8, 50.0), ("duckdb", 8, 30.0)])
-    assert set(charts.load_scaling(sweep)["totals"]) == {"quixote", "duckdb"}
+    assert set(charts.load_tpch(sweep)["totals"]) == {"quixote", "duckdb"}
     _rewrite(sweep / "suite.json", lambda m: m["runs"][0].update(cpus=list(range(8, 16))))
     with pytest.raises(ValueError, match="different CPUs"):
-        charts.load_scaling(sweep)
+        charts.load_tpch(sweep)
 
 
 def test_a_noisy_run_is_refused_for_publication_but_drawn_for_its_owner(tmp_path: Path):
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import publish_benchmarks
     import render_benchmark_charts as charts
 
     noisy = _scaling_dir(tmp_path, "noisy", "a" * 40, "CPU", [("quixote", 8, 50.0)])
@@ -907,41 +810,61 @@ def test_a_noisy_run_is_refused_for_publication_but_drawn_for_its_owner(tmp_path
     _rewrite(noisy / "suite.json", lambda m: m["runs"][0].update(
         other_cpu_s=200.0 * 8 * 0.05, capacity_cpus=8, monitored_cpus=list(range(16))))
     with pytest.raises(ValueError, match="other processes used 5.0%"):
-        charts.load_scaling(noisy)
-    data = charts.load_scaling(noisy, publication=False)
-    assert "other processes used at most 5.0% of those cores" in charts.render_scaling_svg(data, "light")
+        charts.load_tpch(noisy)
+    _rewrite(noisy / "suite.json", lambda m: m.update(data_scale="1"))
+    assert "Other processes used at most 5.0% of the cores." in publish_benchmarks.local_chart(noisy, "light")
 
     # A run from before the suite measured other processes cannot show that the machine was quiet.
     unmeasured = _scaling_dir(tmp_path, "unmeasured", "a" * 40, "CPU", [("quixote", 8, 50.0)])
     _rewrite(unmeasured / "suite.json", lambda m: m["runs"][0].pop("other_cpu_s"))
     with pytest.raises(ValueError, match="did not measure what other processes used"):
-        charts.load_scaling(unmeasured)
-    local = charts.load_scaling(unmeasured, publication=False)
-    assert local["totals"] == {"quixote": {8: 50.0}}
-    assert "other processes not measured" in charts.render_scaling_svg(local, "light")
+        charts.load_tpch(unmeasured)
+    _rewrite(unmeasured / "suite.json", lambda m: m.update(data_scale="1"))
+    assert "Other processes were not measured." in publish_benchmarks.local_chart(unmeasured, "light")
+
+
+def test_a_local_chart_says_what_was_measured_and_hides_no_failure(tmp_path: Path):
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import publish_benchmarks
+
+    sweep = _scaling_dir(tmp_path, "sweep", "a" * 40, "cpu", [("duckdb-metadata-cache", 64, 24.0), ("duckdb-metadata-cache", 8, 90.0), ("polars", 8, 95.0)])
+    _rewrite(sweep / "suite.json", lambda s: s.update(data_scale="100"))
+    names = [f"duckdb-metadata-cache-{n}t-warm-session.json" for n in (64, 8)]
+    for name in names:
+        _edit_report(sweep, name, lambda r: r.update(settings={"options": {"older_option": "7"}}))
+    assert "(older_option = 7)" in publish_benchmarks.local_chart(sweep, "light")
+    _edit_report(sweep, names[0], lambda r: r.update(settings={"options": {}}))
+    with pytest.raises(ValueError, match="other settings at some thread counts"):
+        publish_benchmarks.local_chart(sweep, "light")
+    _edit_report(sweep, names[0], lambda r: r.update(settings={"options": {"older_option": "7"}}))
+    _rewrite(sweep / "suite.json", lambda s: s["runs"].append({"engine": "polars", "threads": 64, "status": "failed", "error": "stopped by signal 9"}))
+    with pytest.raises(ValueError, match="polars at 64 threads: failed .stopped by signal 9."):
+        publish_benchmarks.local_chart(sweep, "light")
+    assert "Polars" not in publish_benchmarks.local_chart(sweep, "light", ["duckdb-metadata-cache"])
 
 
 def test_a_local_chart_draws_uncommitted_source_and_says_so(tmp_path: Path):
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import publish_benchmarks
     import render_benchmark_charts as charts
 
-    dirty = _scaling_dir(tmp_path, "dirty", "a" * 40, "CPU", [("quixote", 8, 50.0), ("quixote", 4, 90.0)])
+    dirty = _scaling_dir(tmp_path, "dirty", "a" * 40, "CPU", [
+        ("quixote", 8, 50.0), ("quixote", 4, 90.0), ("duckdb", 8, 70.0), ("duckdb-metadata-cache", 8, 60.0), ("quixote-sql-vortex", 8, 80.0)])
     _rewrite(dirty / "suite.json", lambda m: m["source"].update(dirty=True))
     with pytest.raises(ValueError, match="clean, committed source tree"):
-        charts.load_scaling(dirty)
-    svg = charts.render_scaling_svg(charts.load_scaling(dirty, publication=False), "light")
-    assert "Quixote aaaaaaa with uncommitted changes" in svg
-
-
-def test_the_chart_names_the_scale_and_engines_that_were_measured(tmp_path: Path):
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    import render_benchmark_charts as charts
-
-    small = _scaling_dir(tmp_path, "sf10", "a" * 40, "CPU", [("quixote", 8, 5.0), ("quixote", 4, 9.0), ("duckdb", 8, 7.0)])
-    _rewrite(small / "suite.json", lambda m: m.update(data_scale="10"))
-    svg = charts.render_scaling_svg(charts.load_scaling(small), "light")
-    assert "TPC-H SF 10 total time by core count" in svg and "SF 100" not in svg
-    assert 'aria-label="TPC-H SF 10 total time from 4 to 8 cores for Quixote plans and DuckDB"' in svg
+        charts.load_tpch(dirty)
+    _rewrite(dirty / "suite.json", lambda m: m.update(data_scale="10"))
+    # An earlier run left another configuration and an engine without a line in the directory.
+    with pytest.raises(ValueError, match="do not know quixote-sql-vortex"):
+        publish_benchmarks.local_chart(dirty, "light")
+    with pytest.raises(ValueError, match="one configuration of an engine"):
+        publish_benchmarks.local_chart(dirty, "light", ["duckdb", "duckdb-metadata-cache"])
+    texts = [node.text for node in ET.fromstring(
+        publish_benchmarks.local_chart(dirty, "light", ["quixote", "duckdb-metadata-cache"])).iter("{http://www.w3.org/2000/svg}text")]
+    notes = " ".join(texts[2:5])
+    assert texts[0] == "Warm session: TPC-H SF 10 by thread count" and {"Quixote plans", "DuckDB"} <= set(texts)
+    assert "DuckDB 1 (parquet_metadata_cache = true), Quixote plans 1 (hand-written plans). Published files." in notes
+    assert "Source aaaaaaaaaa with uncommitted changes. Other processes used at most 0.0% of the cores." in notes
 
 
 def test_one_line_cannot_mix_engine_versions(tmp_path: Path):
@@ -949,10 +872,10 @@ def test_one_line_cannot_mix_engine_versions(tmp_path: Path):
     import render_benchmark_charts as charts
 
     sweep = _scaling_dir(tmp_path, "sweep", "a" * 40, "CPU", [("duckdb", 8, 50.0), ("duckdb", 4, 90.0)])
-    assert charts.load_scaling(sweep)["totals"] == {"duckdb": {8: 50.0, 4: 90.0}}
+    assert charts.load_tpch(sweep)["totals"] == {"duckdb": {8: 50.0, 4: 90.0}}
     _edit_report(sweep, "duckdb-8t-warm-session.json", lambda r: r.update(version="2"))
     with pytest.raises(ValueError, match="duckdb 2 differs from 1"):
-        charts.load_scaling(sweep)
+        charts.load_tpch(sweep)
 
 
 def test_a_background_limit_is_refused_where_it_cannot_be_measured(tmp_path: Path, monkeypatch, capsys):
@@ -968,106 +891,10 @@ def test_a_background_limit_is_refused_where_it_cannot_be_measured(tmp_path: Pat
     assert not (tmp_path / "out").exists()
 
 
-def test_load_scaling_overlays_quixote_onto_verified_competitor_baseline(tmp_path: Path, monkeypatch):
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    import render_benchmark_charts as charts
-
-    baseline = _scaling_dir(
-        tmp_path, "baseline", "a" * 40, "AMD EPYC 7763 64-Core Processor",
-        [("quixote", 8, 50.0), ("quixote", 1, 300.0), ("duckdb", 8, 30.0), ("acero", 8, 60.0)],
-    )
-    # Mark baseline's old quixote run noisy; it must not block overlaying a fresh clean quixote sweep.
-    _rewrite(baseline / "suite.json", lambda m: next(
-        r for r in m["runs"] if r["engine"] == "quixote" and r["threads"] == 8
-    ).update(other_cpu_s=999.0))
-    primary = _scaling_dir(
-        tmp_path, "primary", "b" * 40, "AMD EPYC 7763 64-Core Processor",
-        [("quixote", 8, 22.0), ("quixote", 4, 40.0)],
-    )
-    _rewrite(primary / "suite.json", lambda m: [r.update(started_utc="2026-12-05T10:00:00Z") for r in m["runs"]])
-
-    data = charts.load_scaling(primary, baseline_dir=baseline)
-    # Never mixes old baseline quixote (1t) with new primary quixote (4t, 8t).
-    assert data["totals"] == {"quixote": {8: 22.0, 4: 40.0}, "duckdb": {8: 30.0}, "acero": {8: 60.0}}
-    assert data["commits"] == {"quixote": "b" * 40, "duckdb": "a" * 40, "acero": "a" * 40}
-    svg = charts.render_scaling_svg(data, "light")
-    assert "Quixote bbbbbbb" in svg and "2026-12-04 to 2026-12-05" in svg and "22.0s" in svg
-
-    # CLI renders light and dark scaling SVGs cleanly from --scaling-dir + --baseline-dir.
-    out_dir = tmp_path / "assets"
-    monkeypatch.setattr(sys, "argv", [
-        "render_benchmark_charts.py", "--scaling-dir", str(primary),
-        "--baseline-dir", str(baseline), "--out-dir", str(out_dir),
-    ])
-    charts.main()
-    assert (out_dir / "tpch-scaling-light.svg").exists() and (out_dir / "tpch-scaling-dark.svg").exists()
-
-
-def test_load_scaling_rejects_incompatible_or_noisy_baseline(tmp_path: Path, monkeypatch, capsys):
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    import render_benchmark_charts as charts
-
-    primary = _scaling_dir(tmp_path, "primary", "b" * 40, "Threadripper 5995WX", [("quixote", 8, 20.0)])
-
-    wrong_cpu = _scaling_dir(tmp_path, "wrong_cpu", "a" * 40, "EPYC 7763", [("duckdb", 8, 30.0)])
-    with pytest.raises(ValueError, match="host.cpu_model"):
-        charts.load_scaling(primary, baseline_dir=wrong_cpu)
-
-    wrong_data = _scaling_dir(tmp_path, "wrong_data", "a" * 40, "Threadripper 5995WX", [("duckdb", 8, 30.0)])
-    _rewrite(wrong_data / "suite.json", lambda m: m.update(dataset_sha256="e" * 64))
-    with pytest.raises(ValueError, match="dataset_sha256"):
-        charts.load_scaling(primary, baseline_dir=wrong_data)
-
-    wrong_cpus = _scaling_dir(tmp_path, "wrong_cpus", "a" * 40, "Threadripper 5995WX", [("duckdb", 8, 30.0)])
-    _rewrite(wrong_cpus / "suite.json", lambda m: m["runs"][0].update(cpus=list(range(8, 16))))
-    with pytest.raises(ValueError, match="different CPUs"):
-        charts.load_scaling(primary, baseline_dir=wrong_cpus)
-
-    noisy_competitor = _scaling_dir(tmp_path, "noisy_comp", "a" * 40, "Threadripper 5995WX", [("duckdb", 8, 30.0)])
-    _rewrite(noisy_competitor / "suite.json", lambda m: m["runs"][0].update(other_cpu_s=50.0))
-    with pytest.raises(ValueError, match="other processes used"):
-        charts.load_scaling(primary, baseline_dir=noisy_competitor)
-
-    empty_baseline = _scaling_dir(tmp_path, "empty_baseline", "a" * 40, "Threadripper 5995WX", [])
-    with pytest.raises(ValueError, match="no engine reports"):
-        charts.load_scaling(primary, baseline_dir=empty_baseline)
-
-    # A valid baseline whose only engines are already supplied still checks compatibility
-    # and succeeds without overriding primary or earlier baseline results.
-    redundant = _scaling_dir(tmp_path, "quixote_only", "a" * 40, "Threadripper 5995WX", [("quixote", 8, 30.0)])
-    kept = charts.load_scaling(primary, baseline_dir=redundant)
-    assert kept["totals"] == {"quixote": {8: 20.0}}
-
-    redundant_wrong_cpu = _scaling_dir(tmp_path, "quixote_wrong_cpu", "a" * 40, "EPYC 7763", [("quixote", 8, 30.0)])
-    with pytest.raises(ValueError, match="host.cpu_model"):
-        charts.load_scaling(primary, baseline_dir=redundant_wrong_cpu)
-
-    # Multi-baseline overlay tolerates an overlapping baseline and keeps the first source per engine.
-    duck = _scaling_dir(tmp_path, "duck_first", "c" * 40, "Threadripper 5995WX", [("duckdb", 8, 28.0)])
-    duck_dup = _scaling_dir(tmp_path, "duck_dup", "d" * 40, "Threadripper 5995WX", [("duckdb", 8, 99.0)])
-    merged = charts.load_scaling(primary, baseline_dir=[duck, duck_dup])
-    assert merged["totals"] == {"quixote": {8: 20.0}, "duckdb": {8: 28.0}}
-
-    # A missing non-excluded report in a baseline is still rejected.
-    missing_comp = _scaling_dir(tmp_path, "missing_comp", "a" * 40, "Threadripper 5995WX", [("duckdb", 8, 30.0)])
-    (missing_comp / "duckdb-8t-warm-session.json").unlink()
-    with pytest.raises(ValueError, match="records duckdb-8t-warm-session.json, which is missing"):
-        charts.load_scaling(primary, baseline_dir=missing_comp)
-
-    monkeypatch.setattr(sys, "argv", ["render_benchmark_charts.py", "--baseline-dir", str(wrong_cpu)])
-    with pytest.raises(SystemExit) as exc:
-        charts.main()
-    assert exc.value.code == 2
-    assert "--baseline-dir requires --scaling-dir" in capsys.readouterr().err
-
-
-def test_quixote_sql_suite_command_normalization_and_scaling_overlay(tmp_path: Path):
+def test_quixote_sql_suite_command_and_summary(tmp_path: Path):
     import argparse
     from benchmarks.tpch import run as bench_run
     from benchmarks.tpch import suite
-
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    import render_benchmark_charts as charts
 
     args = argparse.Namespace(
         condition="warm-session",
@@ -1091,34 +918,10 @@ def test_quixote_sql_suite_command_normalization_and_scaling_overlay(tmp_path: P
     _rewrite(sql_report, lambda r: r["summary"].update(simd_ok=False))
     assert not suite.is_complete_report(sql_report, "quixote-sql", 8, "warm-session")
 
-    # Overlay both quixote (plans) and quixote-sql onto a verified static competitor baseline.
-    baseline = _scaling_dir(
-        tmp_path, "baseline", "a" * 40, "AMD EPYC 7763 64-Core Processor",
-        [("quixote", 8, 50.0), ("duckdb", 8, 30.0), ("acero", 8, 60.0), ("datafusion", 8, 55.0)],
-    )
     primary = _scaling_dir(
         tmp_path, "primary", "c" * 40, "AMD EPYC 7763 64-Core Processor",
         [("quixote", 8, 22.0), ("quixote-sql", 8, 35.0)],
     )
-    data = charts.load_scaling(primary, baseline_dir=baseline)
-    assert set(data["totals"]) == {"quixote", "quixote-sql", "duckdb", "acero", "datafusion"}
-    for mode in ("light", "dark"):
-        svg = charts.render_scaling_svg(data, mode)
-        assert "Quixote SQL" in svg and "35.0s" in svg and "22.0s" in svg
-        assert "Quixote ccccccc" in svg
-        assert "Quixote &amp; Acero: hand-written plans · Quixote SQL, DuckDB &amp; DataFusion: SQL" in svg
-
-    # Overlay a quixote-sql-only sweep (with uncommitted changes) onto a baseline that
-    # has quixote (plans) from another commit: footer must show both revisions and warning.
-    sql_only = _scaling_dir(
-        tmp_path, "sql_only", "d" * 40, "AMD EPYC 7763 64-Core Processor",
-        [("quixote-sql", 8, 34.0)],
-    )
-    _rewrite(sql_only / "suite.json", lambda m: m["source"].update(dirty=True))
-    mixed = charts.load_scaling(sql_only, publication=False, baseline_dir=baseline)
-    mixed_svg = charts.render_scaling_svg(mixed, "light")
-    assert "Quixote aaaaaaa · Quixote SQL ddddddd with uncommitted changes" in mixed_svg
-
     # run.summarize renders the Quixote (SQL) column when present.
     _rewrite(primary / "suite.json", lambda m: m.update(data_scale="100"))
     summary = bench_run.summarize(primary)
@@ -1126,13 +929,10 @@ def test_quixote_sql_suite_command_normalization_and_scaling_overlay(tmp_path: P
     assert "| 8 | 22.00 | 35.00 |" in summary
 
 
-def test_polars_suite_command_multi_baseline_overlay_and_scaling_svg(tmp_path: Path, monkeypatch):
+def test_polars_suite_command_and_summary(tmp_path: Path):
     import argparse
     from benchmarks.tpch import run as bench_run
     from benchmarks.tpch import suite
-
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    import render_benchmark_charts as charts
 
     args = argparse.Namespace(
         condition="warm-session",
@@ -1148,40 +948,11 @@ def test_polars_suite_command_multi_baseline_overlay_and_scaling_svg(tmp_path: P
     assert "benchmarks/tpch/bench_polars.py" in cmd
     assert env == {"POLARS_MAX_THREADS": "8"}
 
-    competitors = _scaling_dir(
-        tmp_path, "competitors", "a" * 40, "AMD EPYC 7763 64-Core Processor",
-        [("quixote", 8, 50.0), ("duckdb", 8, 30.0), ("acero", 8, 60.0), ("datafusion", 8, 55.0)],
-    )
     polars_sweep = _scaling_dir(
         tmp_path, "polars_sweep", "b" * 40, "AMD EPYC 7763 64-Core Processor",
         [("polars", 8, 25.0)],
     )
     _edit_report(polars_sweep, "polars-8t-warm-session.json", lambda r: r.update(version="2.2.0"))
-    primary = _scaling_dir(
-        tmp_path, "primary", "c" * 40, "AMD EPYC 7763 64-Core Processor",
-        [("quixote", 8, 12.5)],
-    )
-
-    data = charts.load_scaling(primary, baseline_dir=[polars_sweep, competitors])
-    assert set(data["totals"]) == {"quixote", "polars", "duckdb", "acero", "datafusion"}
-    assert data["versions"]["polars"] == "2.2.0"
-    for mode in ("light", "dark"):
-        svg = charts.render_scaling_svg(data, mode)
-        assert "Polars" in svg and "25.0s" in svg and "Polars 2.2.0" in svg
-        assert "Quixote, Polars &amp; Acero: hand-written plans · DuckDB &amp; DataFusion: SQL" in svg
-
-    # CLI accepts repeatable --baseline-dir flags.
-    out_dir = tmp_path / "assets"
-    monkeypatch.setattr(sys, "argv", [
-        "render_benchmark_charts.py", "--scaling-dir", str(primary),
-        "--baseline-dir", str(polars_sweep),
-        "--baseline-dir", str(competitors),
-        "--out-dir", str(out_dir),
-    ])
-    charts.main()
-    light = (out_dir / "tpch-scaling-light.svg").read_text()
-    assert "Polars 2.2.0" in light and "25.0s" in light
-
     # run.summarize renders the Polars column when present.
     _rewrite(polars_sweep / "suite.json", lambda m: m.update(data_scale="100"))
     summary = bench_run.summarize(polars_sweep)
@@ -1279,82 +1050,10 @@ def test_polars_ungrouped_aggregates_return_sql_null_on_empty_qualifying_input(t
     assert q19_out.column("revenue").to_pylist() == [Decimal("235.5000")]
 
 
-def test_render_headline_and_per_query_comparison_svgs(tmp_path: Path, monkeypatch):
-    import render_benchmark_charts as charts
-
-    competitors = _scaling_dir(
-        tmp_path, "competitors", "a" * 40, "AMD EPYC 7763 64-Core Processor",
-        [("duckdb", 64, 30.0), ("datafusion", 64, 52.0), ("acero", 64, 100.0)],
-    )
-    polars_sweep = _scaling_dir(
-        tmp_path, "polars", "b" * 40, "AMD EPYC 7763 64-Core Processor",
-        [("polars", 64, 16.0)],
-    )
-    _edit_report(polars_sweep, "polars-64t-warm-session.json", lambda r: r.update(version="2.2.0"))
-    primary = _scaling_dir(
-        tmp_path, "primary", "c" * 40, "AMD EPYC 7763 64-Core Processor",
-        [("quixote", 64, 12.0), ("quixote-sql", 64, 18.0)],
-    )
-    # Give Q10 a slower SQL time than DuckDB so the "all except Q10" note is exercised.
-    def _bump_q10(report: dict) -> None:
-        for q in report["queries"]:
-            if q["query"] == "Q10":
-                q["median_ms"] = 2000.0
-                q["peak_working_bytes"] = 5 * 1024**3
-            else:
-                q["median_ms"] = 761.9047619
-                q["peak_working_bytes"] = 512 * 1024**2
-        report["total_median_ms"] = sum(q["median_ms"] for q in report["queries"])
-
-    _edit_report(primary, "quixote-sql-64t-warm-session.json", _bump_q10)
-    _edit_report(
-        primary,
-        "quixote-64t-warm-session.json",
-        lambda r: [q.update(peak_working_bytes=2 * 1024**3) for q in r["queries"]],
-    )
-
-    out_dir = tmp_path / "assets"
-    monkeypatch.setattr(sys, "argv", [
-        "render_benchmark_charts.py", "--scaling-dir", str(primary),
-        "--baseline-dir", str(polars_sweep),
-        "--baseline-dir", str(competitors),
-        "--out-dir", str(out_dir),
-    ])
-    charts.main()
-
-    import xml.etree.ElementTree as ET
-
-    for mode in ("light", "dark"):
-        summary = (out_dir / f"tpch-64c-summary-{mode}.svg").read_text()
-        ET.fromstring(summary)
-        assert "UNMODIFIED SQL" in summary and "HAND-WRITTEN PLANS" in summary
-        assert "Quixote SQL" in summary and "5.0 GiB peak" in summary
-        assert "Quixote plans" in summary and "2.0 GiB peak" in summary
-        assert "Polars 2.2.0" in summary and "DuckDB" in summary
-
-        queries = (out_dir / f"tpch-64c-queries-{mode}.svg").read_text()
-        ET.fromstring(queries)
-        assert "plans vs. SQL (64 cores)" in queries
-        assert "beats DuckDB on 21/22 queries (all except Q10)" in queries
-        for i in range(1, 23):
-            assert f">Q{i:02d}<" in queries
-
-    # Missing quixote-sql raises clearly when calling per-query comparison directly.
-    only_plans = charts.load_scaling(
-        _scaling_dir(tmp_path, "plans_only", "d" * 40, "AMD EPYC 7763 64-Core Processor", [("quixote", 8, 12.0)])
-    )
-    with pytest.raises(ValueError, match="quixote, quixote-sql, and duckdb"):
-        charts.render_per_query_comparison_svg(only_plans, "light")
-
-
-def test_chdb_suite_command_and_exclude_engine_rendering(tmp_path: Path, monkeypatch, capsys):
+def test_chdb_suite_command_and_summary(tmp_path: Path):
     import argparse
-    import xml.etree.ElementTree as ET
     from benchmarks.tpch import run as bench_run
     from benchmarks.tpch import suite
-
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    import render_benchmark_charts as charts
 
     args = argparse.Namespace(
         condition="warm-session",
@@ -1370,108 +1069,13 @@ def test_chdb_suite_command_and_exclude_engine_rendering(tmp_path: Path, monkeyp
     assert "benchmarks/tpch/bench_chdb.py" in cmd
     assert env == {}
 
-    competitors = _scaling_dir(
-        tmp_path, "competitors", "a" * 40, "AMD EPYC 7763 64-Core Processor",
-        [("duckdb", 64, 30.0), ("datafusion", 64, 52.0), ("acero", 64, 100.0)],
-    )
     chdb_sweep = _scaling_dir(
         tmp_path, "chdb_sweep", "b" * 40, "AMD EPYC 7763 64-Core Processor",
         [("chdb", 64, 54.0)],
     )
     _edit_report(chdb_sweep, "chdb-64t-warm-session.json", lambda r: r.update(version="4.5.1"))
-    polars_sweep = _scaling_dir(
-        tmp_path, "polars_sweep", "c" * 40, "AMD EPYC 7763 64-Core Processor",
-        [("polars", 64, 16.0)],
-    )
-    _edit_report(polars_sweep, "polars-64t-warm-session.json", lambda r: r.update(version="2.2.0"))
-    primary = _scaling_dir(
-        tmp_path, "primary", "d" * 40, "AMD EPYC 7763 64-Core Processor",
-        [("quixote", 64, 12.0), ("quixote-sql", 64, 16.2)],
-    )
-
-    out_dir = tmp_path / "assets"
-    monkeypatch.setattr(sys, "argv", [
-        "render_benchmark_charts.py", "--scaling-dir", str(primary),
-        "--baseline-dir", str(polars_sweep),
-        "--baseline-dir", str(chdb_sweep),
-        "--baseline-dir", str(competitors),
-        "--exclude-engine", "acero",
-        "--out-dir", str(out_dir),
-    ])
-    charts.main()
-
-    for mode in ("light", "dark"):
-        scaling = (out_dir / f"tpch-scaling-{mode}.svg").read_text()
-        ET.fromstring(scaling)
-        assert "chDB" in scaling and "chDB 4.5.1" in scaling and "54.0s" in scaling
-        assert "Acero" not in scaling
-
-        summary = (out_dir / f"tpch-64c-summary-{mode}.svg").read_text()
-        ET.fromstring(summary)
-        assert "chDB 4.5.1" in summary and "54.00 s" in summary
-        assert "Acero" not in summary
-
     # run.summarize includes the chDB column when present.
     _rewrite(chdb_sweep / "suite.json", lambda m: m.update(data_scale="100"))
     summary_md = bench_run.summarize(chdb_sweep)
     assert "| Threads | chDB |" in summary_md
     assert "| 64 | 54.00 |" in summary_md
-
-    # --exclude-engine requires --scaling-dir.
-    monkeypatch.setattr(sys, "argv", ["render_benchmark_charts.py", "--exclude-engine", "acero"])
-    with pytest.raises(SystemExit) as exc:
-        charts.main()
-    assert exc.value.code == 2
-    assert "--exclude-engine requires --scaling-dir" in capsys.readouterr().err
-
-
-def test_headline_and_per_query_captions_reflect_recorded_pinning_and_memory_budget(tmp_path: Path):
-    import xml.etree.ElementTree as ET
-
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    import render_benchmark_charts as charts
-
-    # Unpinned run with non-default query memory limit (32 GiB): must neither claim
-    # pinned physical cores nor hardcode an 8 GiB/query budget.
-    unpinned = _scaling_dir(
-        tmp_path, "unpinned", "a" * 40, "Apple M4",
-        [("quixote", 8, 12.0), ("quixote-sql", 8, 16.0), ("duckdb", 8, 30.0)],
-    )
-    _rewrite(unpinned / "suite.json", lambda m: m.update(pin="none"))
-    for name in ("quixote-8t-warm-session.json", "quixote-sql-8t-warm-session.json"):
-        _edit_report(unpinned, name, lambda r: r.update(query_memory_limit="32 GiB"))
-
-    data = charts.load_scaling(unpinned)
-    summary_svg = charts.render_headline_bar_svg(data, "light", threads=8)
-    queries_svg = charts.render_per_query_comparison_svg(data, "light", threads=8)
-    ET.fromstring(summary_svg)
-    ET.fromstring(queries_svg)
-
-    assert "pinned physical core" not in summary_svg
-    assert "8 GiB/query budget" not in summary_svg
-    assert "(32 GiB/query budget)" in summary_svg
-
-    assert "pinned physical cores" not in queries_svg
-    assert "8 threads" in queries_svg
-    assert "8 GiB/query budget" not in queries_svg
-    assert "(32 GiB/query budget)" in queries_svg
-
-    # Missing query_memory_limit omits any budget claim instead of fabricating one.
-    no_budget = _scaling_dir(
-        tmp_path, "no_budget", "b" * 40, "AMD EPYC 7763 64-Core Processor",
-        [("quixote", 8, 12.0), ("quixote-sql", 8, 16.0), ("duckdb", 8, 30.0)],
-    )
-    nb_data = charts.load_scaling(no_budget)
-    nb_summary = charts.render_headline_bar_svg(nb_data, "dark", threads=8)
-    nb_queries = charts.render_per_query_comparison_svg(nb_data, "dark", threads=8)
-    ET.fromstring(nb_summary)
-    ET.fromstring(nb_queries)
-    assert "budget" not in nb_summary and "one thread per pinned physical core" in nb_summary
-    assert "budget" not in nb_queries and "8 pinned physical cores" in nb_queries
-
-    # Distinct budgets across plans and SQL are reported separately.
-    _edit_report(no_budget, "quixote-8t-warm-session.json", lambda r: r.update(query_memory_limit="8 GiB"))
-    _edit_report(no_budget, "quixote-sql-8t-warm-session.json", lambda r: r.update(query_memory_limit="16 GiB"))
-    split_data = charts.load_scaling(no_budget)
-    assert "(plans 8 GiB, SQL 16 GiB/query budget)" in charts.render_headline_bar_svg(split_data, "light", threads=8)
-    assert "(plans 8 GiB, SQL 16 GiB/query budget)" in charts.render_per_query_comparison_svg(split_data, "light", threads=8)
