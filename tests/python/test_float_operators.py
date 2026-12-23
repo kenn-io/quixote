@@ -183,3 +183,24 @@ def test_each_operation_rounds(session):
     session.register("fused", pa.table({"x": [x] * 600, "y": [x * x] * 600}))
     result = pa.table(session.sql("SELECT x * x - y AS a, y - x * x AS b, x * x + -y AS c FROM fused").collect())
     assert {tuple(r.values()) for r in result.to_pylist()} == {(0.0, 0.0, 0.0)}
+
+
+@pytest.mark.parametrize("where", ["", " WHERE i % 3 <> 1"])
+def test_sums_add_in_order(session, where):
+    """A computed value is added like a column: row by row, where another order would round differently."""
+    rng = random.Random(where)
+    x = [rng.choice([1e16, 1.0, -1e16, 0.1, 3e-5]) * rng.randint(1, 9) for _ in range(3000)]
+    valid = [rng.random() < 0.8 for _ in x]
+    table = pa.table({"i": range(3000), "x": pa.array([v if k else None for v, k in zip(x, valid, strict=True)], pa.float64())})
+    session.register("ordered", table)
+    kept = [v * 1.5 for i, (v, k) in enumerate(zip(x, valid, strict=True)) if k and (not where or i % 3 != 1)]
+    total = 0.0
+    for v in kept:
+        total += v
+    columns = "sum(x * d) AS s, avg(x * d) AS a, min(x * d) AS lo, max(x * d) AS hi, count(x * d) AS c"
+    with qe.Session(qe.Runtime(cpu_threads=1)) as one:
+        one.register("ordered", table)
+        result = one.sql(f"SELECT {columns} FROM (SELECT i, x, CAST(1.5 AS DOUBLE) AS d FROM ordered){where}").collect()
+    assert pa.table(result).to_pylist() == [
+        {"s": total, "a": total / len(kept), "lo": min(kept), "hi": max(kept), "c": len(kept)}
+    ]

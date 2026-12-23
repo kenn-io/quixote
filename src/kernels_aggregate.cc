@@ -370,6 +370,12 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
       auto v = Evaluate(scratch, *expr.left, input, begin, count, selection);
       if (const auto row = FirstError(v, {}, count, selection, false))
         ThrowFailure(scratch, *expr.left, input, begin, count, *row);
+      // A computed DOUBLE lies as in a column, and is added in the same order.
+      if (expr.left->type == Type::Float64 && v.kind == Vector::Integers &&
+          (expr.op == Op::Sum || expr.op == Op::Avg || expr.op == Op::Min || expr.op == Op::Max)) {
+        ReduceFloat<double>(v, count, selection, expr.op, accumulator);
+        continue;
+      }
       for (size_t r = 0; r < rows; ++r)
         AccumulateExtended(expr,v,selection ? (*selection)[r] : r, accumulator,
                            WideAggregate(expr) ? &decimals[c] : nullptr, scratch.aggregate_storage);
