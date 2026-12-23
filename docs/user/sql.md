@@ -2,7 +2,7 @@
 type: Guide
 title: "SQL"
 description: "Run lazy SQL queries through the Python API."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T16:18:14Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T17:45:00Z" }
 ---
 
 # SQL
@@ -388,6 +388,9 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 
 - For a struct column `s`, `s.f` reads its field `f`. It is an error if two joined
   tables have a column `s`, even if only one of the two has fields. Write `t.s.f`.
+- Any other struct value goes in brackets: `(coalesce(s, r)).f`. A list element needs
+  none, as in `items[1].f`. `s['f']` reads the field too. In a map with text keys,
+  `(m).k` is `m['k']`.
 
 Not supported yet: an outer query's alias inside a subquery, as in
 `SELECT k AS a, (SELECT max(w) FROM u WHERE u.k = a) FROM t`, and the name of a

@@ -1872,11 +1872,36 @@ class Parser {
         expr = ParseTypeRef(Peek().pos, std::move(expr));
       } else if (MatchSym("[")) {
         expr = ParseSubscript(std::move(expr));
+      } else if (MatchSym(".")) {
+        expr = ParseFieldAccess(std::move(expr));
       } else {
         break;
       }
     }
     return expr;
+  }
+
+  // value.name, after the dot.
+  QUIXOTE_OWN_FRAME ExprAst ParseFieldAccess(ExprAst&& value) {
+    const Position p = Peek().pos;
+    if (AtSym("*")) Fail(p, "a value has no '.*'; name the fields, as in (value).a, (value).b");
+    std::string name = ParseIdent();
+    if (AtSym("(")) Fail(p, "a function is not called with a dot; write " + name + "(value)");
+    return FieldAst(std::move(value), std::move(name), p);
+  }
+
+  QUIXOTE_OWN_FRAME ExprAst FieldAst(ExprAst value, std::string name, Position p) {
+    ExprAst field;
+    field.kind = ExprKind::String;
+    field.pos = p;
+    field.text = std::move(name);
+    ExprAst access;
+    access.kind = ExprKind::Call;
+    access.pos = value.pos;
+    access.text = "struct_field";
+    SetArgs(access, std::move(value), std::move(field));
+    FinalizeExpr(access);
+    return access;
   }
 
   // value[a], or value[a:b] where either end can be left out, after the bracket.
@@ -2285,19 +2310,10 @@ class Parser {
         // Handle deeper dot chains (e.g. t.struct_col.field) as struct_field calls
         size_t dot_links = 0;
         while (MatchSym(".")) {
-          CountChain(dot_links, Peek().pos);
+          const Position at = Peek().pos;
+          CountChain(dot_links, at);
           std::string field = ParseIdent();
-          ExprAst access;
-          access.kind = ExprKind::Call;
-          access.pos = p;
-          access.text = "struct_field";
-          ExprAst fname;
-          fname.kind = ExprKind::String;
-          fname.pos = p;
-          fname.text = std::move(field);
-          SetArgs(access, std::move(col), std::move(fname));
-          FinalizeExpr(access);
-          col = std::move(access);
+          col = FieldAst(std::move(col), std::move(field), at);
         }
         return col;
       }
