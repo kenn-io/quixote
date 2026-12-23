@@ -241,11 +241,25 @@ def file_system(path: Path, mounts: str | None = None) -> str | None:
     return next((found[p] for p in (path, *path.parents) if p in found), None)
 
 
+def clock_ranges(cpufreq: Path = Path("/sys/devices/system/cpu/cpufreq")) -> list[list[int]]:
+    """The lowest and highest clock in MHz that the system allows for each kind of core, or nothing where Linux does not say."""
+    found = set()
+    for policy in cpufreq.glob("policy*"):
+        try:
+            low, high = (int((policy / f"cpuinfo_{end}_freq").read_text()) for end in ("min", "max"))
+        except OSError:
+            continue
+        found.add((round(low / 1000), round(high / 1000)))
+    return [list(pair) for pair in sorted(found)]
+
+
 def host_environment() -> dict:
     """What changes benchmark results on this host: kernel settings, and where engines write temporary files."""
     files = {
         "cpu_governor": "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor",
         "cpu_boost": "/sys/devices/system/cpu/cpufreq/boost",
+        "cpu_clock_driver": "/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver",
+        "cpu_energy_preference": "/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference",
         "smt": "/sys/devices/system/cpu/smt/control",
         "transparent_hugepages": "/sys/kernel/mm/transparent_hugepage/enabled",
     }
@@ -255,6 +269,8 @@ def host_environment() -> dict:
             found[name] = Path(path).read_text().strip()
         except OSError:
             continue
+    if ranges := clock_ranges():
+        found["cpu_clock_ranges_mhz"] = ranges
     temporary = Path(runner_environment()["TMPDIR"])
     found["temporary_directory"] = _shown(temporary).replace(str(Path.home()), "~", 1)
     found["temporary_file_system"] = file_system(temporary)
