@@ -1201,6 +1201,64 @@ switches fell from 174,477 to 95,368. At eight cores, wall time was flat
 pairs with four I/O threads and two timed runs after warmup per block.
 All results matched DuckDB. These diagnostics cover only this host and plan.
 
+### Build sides that hold a join
+
+A join read its build side in order. If the build side is a join itself, that order
+reaches down to its scan: the contexts hand on their batches in turn, and the scan does
+not gather small ones (see the next section). TPC-H Q8 at SF 10 over files that
+Quixote wrote made about 80,000 voluntary context switches in 0.3 s. In a profile
+62,000 of them were waits for the lock of a stage or a join. The filtered `lineitem`
+scan handed on 24,254 rows in 7,027 batches, and each passed three joins. There are
+now 288 batches.
+
+Such a build side now runs in any order, unless the file's metadata says that its one
+key is sorted: at least eight row groups, with bounds that ascend and do not overlap.
+Sorted keys need no hash table and give an exact filter for the probe side.
+
+One socket of a quiet dual 64-core EPYC 7763 host, SF 10, 32 threads, `30a33e46` with
+and without the change. Each cell has the medians of nine runs in two processes, in
+milliseconds. The files without bounds come from the writer of `8d82b4bf`.
+
+| Query | DuckDB's files, before | after | Ours, before | after | Without bounds, before | after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q3 | 77, 79 | 76, 74 | 82, 83 | 81, 82 | 102, 95 | 74, 73 |
+| Q5 | 104, 105 | 104, 102 | 82, 85 | 80, 82 | 95, 89 | 67, 67 |
+| Q7 | 106, 106 | 106, 103 | 93, 96 | 93, 93 | 195, 246 | 81, 80 |
+| Q8 | 135, 138 | 127, 129 | 297, 297 | 98, 94 | 103, 104 | 81, 79 |
+| Q9 | 172, 169 | 173, 173 | 238, 223 | 274, 230 | 246, 292 | 148, 143 |
+| Q21 | 199, 199 | 201, 201 | 290, 297 | 287, 289 | 307, 305 | 187, 182 |
+
+A run of Q8 over our files now makes 15,000 voluntary context switches, down from
+81,000 to 85,000. Q21 over the files without bounds makes 26,000, down from 84,000.
+Q9 over our files is no slower. In six more processes for each version it took 212 to
+286 ms before and 216 to 284 ms after, near either 220 or 280 ms. Q2, Q10, Q11, Q18
+and Q20 do not change.
+
+At SF 100 over DuckDB's files Q8 falls from 1,239 and 1,214 ms to 1,165 and 1,159 ms.
+Q2, Q5, Q7, Q9, Q20 and Q21 do not change. Not measured on Apple Silicon.
+
+A first version gave up the order for sorted keys as well. Over our files Q9 then went
+from about 305 to 143 ms, but over DuckDB's from 171 to 203 ms, and Q7 from 107 to
+117 ms. Two joins of Q9 used 409 and 523 ms of CPU time instead of 185 and 334, and
+the filter from Q7's build side let 125,857 `lineitem` rows pass instead of 117,014.
+
+**Not solved: small batches that must stay in order.** A scan hands on at least one
+batch for each page that has matches, and joins and projections pass on one batch for
+each that they read. Our writer puts 8,192 rows in a page. DuckDB's files have larger
+pages, so they give a quarter to a third as many batches. At SF 10 over our files:
+
+| Query | Ordered input | Rows | Batches | Rows a batch |
+| --- | --- | ---: | ---: | ---: |
+| Q21 | `lineitem`, two joins on the build side | 734,523 | 7,323 | 100 |
+| Q9 | `lineitem`, two joins on the build side | 3,261,613 | 7,323 | 445 |
+| Q7 | `orders`, one join on the build side | 1,205,808 | 1,832 | 658 |
+
+All three join on the sorted order key, so they keep the order. It is also needed by
+plain results, `LIMIT`, windows, single-row subqueries, sorts (ties keep their order)
+and the joins below them. Two ideas, neither tried: combine neighbouring batches of a
+row group before they are handed on in turn, or read the build side in any order and
+sort its gathered batches by their first key.
+
 ### Small batches from filtered scans
 
 A filter can leave a few rows of each Parquet page. At SF 100 with 64 threads,
@@ -1218,8 +1276,8 @@ rows in view. A query over files with 1 MiB pages, each ending in 100 matching
 rows, then went from 22 to 252 MiB. No TPC-H or ClickBench query showed that.
 
 Ordered scans, scans that feed a sort, nested columns, one thread, and budgets
-below 64 MiB a context keep their batches. Build inputs are ordered, so they are
-not gathered either.
+below 64 MiB a context keep their batches. So do scans that a join reads directly as
+its build side, because that is ordered.
 
 Measured on one socket of a quiet dual 64-core EPYC 7763 host, one thread per
 physical core, `30b1a5f9` with and without the change, best run of each round,
@@ -3462,8 +3520,9 @@ medians, SF 10 and all 99,997,497 ClickBench rows in one file:
   that the original files get. Q7 falls from 161 to 93 ms and Q2 from 83 to 61 ms.
   Q8 rises from 97 to 216 ms: the planner now builds a join on the filtered
   `lineitem` instead of probing with it, and that scan keeps only about 7 of 32
-  cores busy. The original files get the same plan and take 152 ms, so any file
-  with bounds has this problem. It is not solved here.
+  cores busy. The original files get the same plan and take 152 ms. On our files
+  the contexts waited for each other to keep a build side in order. They
+  [no longer do](#build-sides-that-hold-a-join), and Q8 takes 94 to 98 ms.
 
 Writing, on the same host, `2b250a67` against `8d82b4bf`, alternating runs, output in
 memory:
