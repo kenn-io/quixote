@@ -6,6 +6,7 @@
 #include "spill.h"
 #include "sql/catalog.h"
 #include "host_function.h"
+#include "table_function.h"
 #include "shared_subplan.h"
 
 #include <algorithm>
@@ -1363,6 +1364,16 @@ void Session::RegisterFunction(std::string name, std::vector<Type> arguments, Ty
 }
 
 bool Session::UnregisterFunction(std::string_view name) { return state_->catalog->UnregisterFunction(name); }
+
+void Session::RegisterTableFunction(std::string name, TableFunction function) {
+  sql::CheckFunctionName(*this, name);
+  sql::CheckTableFunction(name, function);
+  state_->catalog->RegisterTableFunction({std::move(name), std::move(function)});
+}
+
+bool Session::UnregisterTableFunction(std::string_view name) {
+  return state_->catalog->UnregisterTableFunction(name);
+}
 
 std::vector<CatalogEntry> Session::ListTables() const {
   const auto snapshot = state_->catalog->Snapshot();

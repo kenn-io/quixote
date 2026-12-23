@@ -265,11 +265,11 @@ bool TryExtractConstTimestamp(const PlannerState& st, const std::vector<ColumnRe
     return true;
   }
   if (IsNiladicCurrentTimestamp(ast) && !ResolveColumn(cols, "", ast.text, ast.pos, true)) {
-    out = ConstTimestamp{TimestampValue{st.statement_time_us, true}};
+    out = ConstTimestamp{TimestampValue{st.statement.time_us, true}};
     return true;
   }
   if (ast.kind == ExprKind::Call && ast.args.empty() && detail::FoldAscii(ast.text) == "now") {
-    out = ConstTimestamp{TimestampValue{st.statement_time_us, true}};
+    out = ConstTimestamp{TimestampValue{st.statement.time_us, true}};
     return true;
   }
   if (ast.kind == ExprKind::Cast && !ast.flag && (ast.args.size() == 1 || ast.args.size() == 2) && !ast.resolved_type) {
@@ -2188,7 +2188,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         } else {
           if (IsNiladicCurrentDate(ast)) return {Lit(st.StatementDate()), Type::Date32, false, nullptr};
           if (IsNiladicCurrentTimestamp(ast))
-            return {LitTicks(st.statement_time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
+            return {LitTicks(st.statement.time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
         }
         FailUngrouped(st, ast, cols);
       }
@@ -2210,7 +2210,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if (!c) {
         if (IsNiladicCurrentDate(ast)) return {Lit(st.StatementDate()), Type::Date32, false, nullptr};
         if (IsNiladicCurrentTimestamp(ast))
-          return {LitTicks(st.statement_time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
+          return {LitTicks(st.statement.time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
         RefuseOuterRead(st, ast, cols);
         // Trigger exact diagnostic (ambiguous vs unknown).
         FailToResolve(cols, ast);
@@ -2291,6 +2291,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         Fail(ast.pos, "unbound SQL parameter $" + std::to_string(ast.param_index));
       }
       const auto& p = st.params[idx];
+      if (p.unknown) ++st.param_refs_seen;
       return {ParamToExpr(p), p.type, false, &ast};
     }();
 
@@ -3185,7 +3186,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }
       if (fn == "now") {
         if (!ast.args.empty()) Fail(ast.pos, fn + " takes no arguments");
-        return {LitTicks(st.statement_time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
+        return {LitTicks(st.statement.time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
       }
       if (fn == "year" || fn == "month" || fn == "day" || fn == "hour" || fn == "minute" || fn == "second")
         return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
@@ -3604,6 +3605,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
 
       // The clauses of a SELECT that is planned on its own never get here with one.
       RefuseHostCalls(st, ast, "a correlated subquery");
+      if (FindTableFunction(st, fn)) Fail(ast.pos, "'" + ast.text + "' is a table function; call it in FROM");
       st.unknown_function = true;
       Fail(ast.pos, "unknown SQL function: " + ast.text, ErrorCode::NotImplemented);
     }();

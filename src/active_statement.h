@@ -35,6 +35,7 @@ class ActiveStatement {
   ActiveStatement(const ActiveStatement&) = delete;
   ActiveStatement& operator=(const ActiveStatement&) = delete;
 
+  const Session& session() const noexcept { return context_.session(); }
   const CancelToken& token() const noexcept { return context_.cancel(); }
   bool cancelled() const noexcept { return token().cancelled(); }
   // Throws if cancelled. That needs no memory, which can be why somebody cancels.

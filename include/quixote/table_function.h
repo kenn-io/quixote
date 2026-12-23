@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "quixote/batch.h"
+#include "quixote/bind_context.h"
+#include "quixote/export.h"
+#include "quixote/query.h"
+#include "quixote/value.h"
+
+namespace quixote {
+namespace detail {
+struct TableFunctionCallData;
+struct TableFunctionAccess;
+}
+
+// EXPERIMENTAL: everything in this file can still change.
+struct TableFunctionParameter {
+  // Letters, digits and underscores, and not a digit first. No two parameters of a function have
+  // names that differ only in ASCII case. SQL gives arguments by position for now.
+  std::string name;
+  Type type;  // no list, struct or map
+};
+
+// One call of a table function in a statement. It can be copied, and a copy can outlive the call.
+class QUIXOTE_EXPORT TableFunctionCall {
+ public:
+  // One value for each parameter, in order and of its type. Each can be NULL.
+  const std::vector<Value>& arguments() const noexcept;
+  // The argument for the parameter of this name, in any ASCII case. Fails if there is none.
+  const Value& operator[](std::string_view parameter) const;
+
+ private:
+  friend struct detail::TableFunctionAccess;
+  explicit TableFunctionCall(std::shared_ptr<const detail::TableFunctionCallData> data) : data_(std::move(data)) {}
+  std::shared_ptr<const detail::TableFunctionCallData> data_;
+};
+
+// A function that SQL calls in FROM, see Session::RegisterTableFunction.
+struct TableFunction {
+  std::vector<TableFunctionParameter> parameters;
+  // Returns the rows of a call as a query of the session, for example from FromSource(schema, open).
+  // Its columns can depend on the arguments.
+  std::function<Query(const BindContext&, const TableFunctionCall&)> bind;
+};
+}  // namespace quixote
