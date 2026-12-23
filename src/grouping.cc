@@ -2428,6 +2428,16 @@ void GroupState::Reserve(size_t groups) {
   decimal_sums_.reserve(groups * decimal_count_);
 }
 
+void GroupState::ReserveMore(size_t groups) {
+  const size_t need = size() + groups;
+  if (need * key_count_ > keys_.capacity()) Reserve(std::max(need, size() + size() / 8));
+}
+
+size_t GroupState::ReservedBytes() const {
+  return keys_.capacity() * sizeof(int64_t) + valid_.capacity() + accumulators_.capacity() * sizeof(Accumulator) +
+      decimal_sums_.capacity() * sizeof(DecimalSum);
+}
+
 void GroupState::ShrinkToFit() {
   auto shrink = [](auto& data) {
     if (data.capacity() / 2 > data.size()) data.shrink_to_fit();

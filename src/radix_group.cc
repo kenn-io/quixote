@@ -304,11 +304,32 @@ void RadixGroupState::DeferChunk(WorkerState& w, size_t p) {
   st.count = 0;
   if (block.rows.size() < block_bytes_) return;
   const size_t queued = QueueBlock(block, p);
-  // Groups spread evenly over the partitions. So one that gets far more rows than the
-  // sampled one, with those that its contexts still hold, has groups with many rows.
-  const size_t usual = sampled_input_rows_.load(std::memory_order_relaxed) + workers_.size() * chunk_rows_;
-  if (queued > 2 * usual) partitions_[p].drains.store(true, std::memory_order_relaxed);
   DrainPartitionTry(w, p);
+  // Groups spread evenly over the partitions. So one that gets far more rows than the
+  // sampled one, with those that its contexts still hold, may have groups with many rows.
+  const size_t usual = sampled_input_rows_.load(std::memory_order_relaxed) + workers_.size() * chunk_rows_;
+  if (queued > 2 * std::max(usual, partitions_[p].checked_rows.load(std::memory_order_relaxed)))
+    CheckPartition(p, queued);
+}
+
+// A group in its table takes as much memory as about two queued rows. So queued rows
+// take less only while clearly more than half of them start a group.
+bool RadixGroupState::MostlyNew(size_t groups, size_t rows) { return groups >= rows / 3 * 2; }
+
+// Groups the latest block of a partition whose rows wait. If its rows repeat groups, the
+// partition drains from now on. Else its input only comes in another order than that
+// of the sampled one, as the output of another partitioned grouping does.
+void RadixGroupState::CheckPartition(size_t p, size_t queued) {
+  auto& part = partitions_[p];
+  if (part.draining.exchange(true, std::memory_order_acquire)) return;
+  part.drains.store(true, std::memory_order_relaxed);
+  const size_t before = targets_[p].state ? targets_[p].state->size() : 0;
+  const size_t rows = DrainPartitionPass(p, 1);  // A pass takes whole blocks.
+  if (!rows || MostlyNew(targets_[p].state->size() - before, rows)) {
+    part.checked_rows.store(queued, std::memory_order_relaxed);
+    part.drains.store(false, std::memory_order_relaxed);
+  }
+  part.draining.store(false, std::memory_order_release);
 }
 
 // Returns the rows that the partition has queued.
@@ -353,7 +374,8 @@ void RadixGroupState::FlushChunkToPartition(WorkerState& w, size_t p) {
       part.free_chunks.pop_back();
     }
   }
-  if (p_rows >= (deferring ? kSampleRows : kDrainThresholdRows) || (!deferring && total_q >= max_queued_bytes_)) {
+  const size_t enough = deferring && p == kSampledPartition ? kSampleRows : kDrainThresholdRows;
+  if (p_rows >= enough || (!deferring && total_q >= max_queued_bytes_)) {
     // After rows were deferred, a long queue does not show that rows arrive too fast.
     // Then only the rows count that arrived during the pass of another context.
     DrainOrTakeBack(w, p, w.blocks.empty() ? p_rows >= max_queued_rows_ || total_q / 2 >= max_queued_bytes_
@@ -1154,6 +1176,14 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
   }
 }
 
+// Arrays that double can take twice the memory that they need. A query whose groups
+// fit without a wait must also fit after one. So if there is no room to double the
+// tables of all partitions, they grow in smaller steps.
+void RadixGroupState::MakeRoom(size_t p, size_t rows) {
+  auto& state = *targets_[p].state;
+  if (block_bytes_ && state.ReservedBytes() * num_partitions_ > FreeBytes()) state.ReserveMore(rows);
+}
+
 size_t RadixGroupState::DrainPartitionPass(size_t p, size_t max_rows) {
   auto& part = partitions_[p];
   auto& kbuf = part.drain_kbuf;
@@ -1199,9 +1229,13 @@ size_t RadixGroupState::DrainPartitionPass(size_t p, size_t max_rows) {
   if (popped_bytes) queued_bytes_.fetch_sub(popped_bytes, std::memory_order_relaxed);
 
   EnsurePartitionInitialized(p);
-  for (const auto& batch : partials) MergePartitionPartials(p, batch);
+  for (const auto& batch : partials) {
+    MakeRoom(p, batch.num_rows());
+    MergePartitionPartials(p, batch);
+  }
   partials.clear();
   for (auto& ch : chunks) {
+    MakeRoom(p, ch.count);
     IngestStagedChunk(p, ch, kbuf, vbuf, hbuf, gids);
     ch.count = 0;
     ch.queued_bytes = 0;
@@ -1223,13 +1257,11 @@ size_t RadixGroupState::DrainPartitionPass(size_t p, size_t max_rows) {
   return rows;
 }
 
-// A group in its table takes as much memory as about two queued rows. So queued rows
-// take less only while clearly more than half of them start a group.
 void RadixGroupState::SampleGroups(size_t rows) {
   sampled_rows_ += rows;
   if (sampled_rows_ < kSampleRows) return;
   const size_t groups = targets_[kSampledPartition].state->size();
-  if (groups - sampled_groups_ < sampled_rows_ / 3 * 2) deferring_.store(false, std::memory_order_relaxed);
+  if (!MostlyNew(groups - sampled_groups_, sampled_rows_)) deferring_.store(false, std::memory_order_relaxed);
   sampled_rows_ = 0;
   sampled_groups_ = groups;
 }
@@ -1287,9 +1319,11 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows) {
       }
     }
     EnsurePartitionInitialized(p);
-    // Almost every deferred row starts a group, so the arrays need not grow step by step.
+    const size_t added = partial ? size_t(partial->num_rows()) : size_t(chunk->count);
+    // Almost every row that still waits starts a group, so the arrays need not grow step by step.
     if (deferring_.load(std::memory_order_relaxed)) targets_[p].state->Reserve(targets_[p].state->size() + queued);
-    queued -= std::min(queued, partial ? size_t(partial->num_rows()) : size_t(chunk->count));
+    else MakeRoom(p, added);
+    queued -= std::min(queued, added);
     part.queued_rows.store(queued, std::memory_order_relaxed);
     if (partial) {
       MergePartitionPartials(p, *partial);

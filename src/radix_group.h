@@ -99,7 +99,8 @@ std::atomic<size_t>& PartitionedGroupingActivationGroups();
 // groups one partition at a time, and only those tables take memory. One
 // partition drains all the same, as a sample. If many of its latest rows
 // repeat groups, the others drain from then on too. A partition that gets far
-// more rows than the sampled one has groups with many rows, and drains alone.
+// more rows than the sampled one is looked at itself: if its latest rows
+// repeat groups, it drains alone.
 class RadixGroupState {
  public:
   static constexpr size_t kActivateGroups = 131072;
@@ -325,6 +326,8 @@ class RadixGroupState {
     size_t arrived_rows = 0;
     // Drains also while the others defer their rows.
     std::atomic<bool> drains{false};
+    // The rows that were queued when CheckPartition last found mostly new groups.
+    std::atomic<size_t> checked_rows{0};
     std::atomic<bool> draining{false};
     uint32_t null_group = UINT32_MAX;
     std::optional<SwissTable> swiss;
@@ -361,10 +364,13 @@ class RadixGroupState {
   bool DrainPartitionTry(WorkerState& w, size_t p);
   size_t DrainPartitionPass(size_t p, size_t max_rows);
   void SampleGroups(size_t rows);
+  static bool MostlyNew(size_t groups, size_t rows);
+  void CheckPartition(size_t p, size_t queued);
   void DeferChunk(WorkerState& w, size_t p);
   size_t QueueBlock(StagedChunk& block, size_t p);
   void DrainOrTakeBack(WorkerState& w, size_t p, bool past_limit);
   void EnsurePartitionInitialized(size_t p);
+  void MakeRoom(size_t p, size_t rows);
   void MergePartitionPartials(size_t p, const Batch& batch);
   void IngestStagedChunk(size_t p, const StagedChunk& chunk,
                          std::pmr::vector<int64_t>& kbuf,

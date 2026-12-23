@@ -2251,6 +2251,61 @@ void HashText64BoundariesAndDiffusion() {
   }
 }
 
+// Rows that start groups wait in the queues, also if they arrive one partition after the
+// other, as the groups of another partitioned grouping do. The partition that serves as
+// the sample comes last here, so each of the others first has far more rows than it. A
+// key that many rows share is grouped, and no other partition with it. The minimum keeps
+// rows with the same key apart until they are grouped.
+void RowsOfNewGroupsWaitInAnyOrder() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {Col("v").Min(), CountRows()});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
+  BudgetResource resource(budget);
+  KernelScratch scratch(&resource);
+  constexpr size_t partitions = 16, chunk_rows = 64, batch_rows = 4096, keys = 32 * batch_rows;
+  auto feed = [&](RadixGroupState& radix, const std::vector<Cell>& rows) {
+    for (size_t first = 0; first < rows.size(); first += batch_rows) {
+      const std::vector<Cell> batch(rows.begin() + first, rows.begin() + std::min(rows.size(), first + batch_rows));
+      const auto input = FixtureBatch(schema, {batch, batch});
+      CHECK(radix.ScatterBatch(0, scratch, Columns(input), 0, batch.size(), {}, 4 * batch.size()).empty());
+    }
+  };
+  auto finish = [&](RadixGroupState& radix) {
+    for (size_t worker = 0; worker < 2; ++worker) radix.FinishWorkerFlush(worker);
+    for (size_t p = 0; p < partitions; ++p) while (!radix.DrainPartitionFinal(p)) {}
+  };
+  auto grouped = [&](RadixGroupState& radix) {
+    size_t groups = 0;
+    for (const auto& target : radix.targets()) groups += target.state ? target.state->size() : 0;
+    return groups;
+  };
+  std::vector<Cell> all;
+  for (size_t i = 0; i < keys; ++i) all.push_back(int64_t(i * 7919));
+  RadixGroupState usual(&resource, &resource, budget, plan, 2, partitions, chunk_rows, 64 << 10);
+  feed(usual, all);
+  finish(usual);
+  CHECK(grouped(usual) == keys);
+
+  // A small budget makes small blocks, so that a partition has a dozen of them.
+  auto tight = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
+  RadixGroupState radix(&resource, &resource, tight, plan, 2, partitions, chunk_rows, 64 << 10);
+  radix.Defer();
+  for (size_t p = partitions; p-- > 0;) {
+    std::vector<Cell> rows;
+    for (size_t i = 0; i < usual.targets()[p].state->size(); ++i) rows.push_back(usual.targets()[p].state->Key(i)[0]);
+    feed(radix, rows);
+  }
+  // The sample is grouped, and a few blocks of each other partition.
+  CHECK(grouped(radix) < keys / 2);
+  const size_t before = grouped(radix), queued = radix.queued_bytes();
+  feed(radix, std::vector<Cell>(keys, usual.targets()[3].state->Key(0)[0]));
+  CHECK(radix.queued_bytes() < queued + queued / 4);
+  CHECK(grouped(radix) < before + keys / 8);
+  finish(radix);
+  CHECK(grouped(radix) == keys);
+}
+
 // One context at a time groups a partition's queued rows. A context that
 // cannot do so, here because it may drain nothing, must not queue a key that
 // most of its rows share without limit. It groups those rows itself, and they
@@ -3547,6 +3602,7 @@ void GroupingThatKeepsFewGroupsFitsWithoutSpilling() {
         {table.GroupBy({Col("b")}, sums).Sort({{"n"}, {"b", true}}).Limit(5), 64 << 20},
         {table.GroupBy({Col("a"), Col("b")}, extremes).Filter(Col("n").Greater(Lit(int64_t{1})))
              .Sort({{"lo"}, {"b"}}).Limit(10), 64 << 20},
+        {table.GroupBy({Col("b")}, {v.CountDistinct().Alias("d")}).Sort({{"d", true}, {"b"}}).Limit(10), 64 << 20},
     };
     for (const auto& [query, memory] : queries) {
       const auto expected = SortedRows(query.Collect({.max_contexts = 1}));
@@ -3805,6 +3861,7 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string_view(argv[1]) == "partitions") {
       PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext();
+      RowsOfNewGroupsWaitInAnyOrder();
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
       GrowthBytesCoverTheNextBatch();
 #endif
