@@ -164,27 +164,35 @@ size_t FormatDecimal(Int128 value, int scale, char* out) {
 size_t FormatFloat(double value, char* out) { return FormatShortest(value, out); }
 size_t FormatFloat(float value, char* out) { return FormatShortest(value, out); }
 
-bool ParseBlob(std::string_view text, char* out, size_t& size) {
-  const auto digit = [](char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    return c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
-  };
-  char* const begin = out;
+namespace {
+int HexDigit(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  return c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+}  // namespace
+
+std::optional<size_t> ParsedBlobSize(std::string_view text) {
+  size_t size = text.size();
   for (size_t i = 0; i < text.size(); ++i) {
-    if (static_cast<unsigned char>(text[i]) >= 0x80) return false;
+    if (static_cast<unsigned char>(text[i]) >= 0x80) return std::nullopt;
+    if (text[i] != '\\') continue;
+    if (text.size() - i < 4 || text[i + 1] != 'x' || HexDigit(text[i + 2]) < 0 || HexDigit(text[i + 3]) < 0) return std::nullopt;
+    size -= 3;
+    i += 3;
+  }
+  return size;
+}
+
+void ParseBlob(std::string_view text, char* out) {
+  for (size_t i = 0; i < text.size(); ++i) {
     if (text[i] != '\\') {
       *out++ = text[i];
       continue;
     }
-    if (text.size() - i < 4 || text[i + 1] != 'x') return false;
-    const int high = digit(text[i + 2]), low = digit(text[i + 3]);
-    if (high < 0 || low < 0) return false;
-    *out++ = static_cast<char>(high << 4 | low);
+    *out++ = static_cast<char>(HexDigit(text[i + 2]) << 4 | HexDigit(text[i + 3]));
     i += 3;
   }
-  size = static_cast<size_t>(out - begin);
-  return true;
 }
 
 namespace {
