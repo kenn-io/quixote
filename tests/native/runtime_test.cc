@@ -96,7 +96,6 @@ void HeldResultsAndRetry() {
     ran = true;
     return InvokeResult::Finished;
   });
-  CHECK(blocked->WaitFor(0ms));
   CHECK(Failed(blocked, ErrorCode::ResourceLimit) && !ran);
   CHECK(output.data()[0] == std::byte{73});
   std::thread consumer([owned = std::move(output)]() mutable { owned = {}; });
@@ -340,6 +339,38 @@ void RefusedQueryIsCleanedUpByAFreeWorker() {
   body.release.count_down();
   CHECK(refused && !ran && cleaned != std::thread::id() && cleaned != std::this_thread::get_id());
   active->Wait();
+}
+
+// If no worker is free, a CPU task that would go on for long makes room for it.
+void RefusedQueryDoesNotWaitForALongTask() {
+  auto runtime = MakeTestRuntime({1, 1, 512 * MiB});
+  Session session(runtime, 400 * MiB);
+  ControlledCall read;
+  auto reader = RuntimeAccess::Start(session, [&, started = false](QueryState& state, std::size_t index) mutable {
+    if (std::exchange(started, true)) return InvokeResult::Finished;
+    state.StartIO(index, [&] { read(); });
+    return InvokeResult::Waiting;
+  }, MiB);
+  read.entered.wait();
+  Buffer held;
+  std::latch looping{1};
+  std::atomic<bool> over{false};
+  auto active = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t) {
+    if (!held.size()) {
+      held = MutableBuffer::Allocate(state.budget(), 128 * MiB).Freeze();
+      looping.count_down();
+    }
+    return over ? InvokeResult::Finished : InvokeResult::Ready;
+  }, 200 * MiB);
+  looping.wait();
+  auto queued = RuntimeAccess::Start(session, [](QueryState&, std::size_t) { return InvokeResult::Finished; });
+  CHECK(!queued->WaitFor(0ms));
+  active->Export(held);
+  CHECK(Failed(queued, ErrorCode::ResourceLimit));  // Hangs if nobody interrupts the loop.
+  over = true;
+  read.release.count_down();
+  active->Wait();
+  reader->Wait();
 }
 
 void HandoffRechecksQueuedAdmission() {
@@ -1528,6 +1559,7 @@ int main() {
     TaskBodyRunsNoHook();
     OutsideFreeRunsNoHook();
     RefusedQueryIsCleanedUpByAFreeWorker();
+    RefusedQueryDoesNotWaitForALongTask();
     HandoffRechecksQueuedAdmission();
     HeldReleaseWakesAdmission();
     IdleWorkerStealsOldestLocalTask();
