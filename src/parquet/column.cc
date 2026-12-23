@@ -791,7 +791,7 @@ Column ColumnReader::Read(uint32_t count, std::pmr::vector<int16_t>& levels, Rea
     return col;
   }
   if (type_ == Type::Boolean) return ReadBooleans(count, levels);
-  if (type_.has_byte_offsets()) return ReadStrings(count, levels);
+  if (type_.has_byte_offsets()) return CheckText(ReadStrings(count, levels), count);
   switch (StorageWidth()) {
     case 4: {
       if (!type_.integer_bits() || type_.integer_bits() >= 32)
@@ -962,7 +962,7 @@ Column ColumnReader::ReadSelected(uint32_t count, std::span<const uint32_t> sele
   if (assembled_) return GatherColumn(budget_, {"", type_}, Read(count, levels), selection);
   if (type_ == Type::Boolean) return ReadBooleans(count, levels, selection);
   if (type_.has_byte_offsets())
-    return ReadStrings(count, levels, selection);
+    return CheckText(ReadStrings(count, levels, selection), selection.size());
   switch (StorageWidth()) {
     case 4: {
       auto result = ReadSelectedTyped<int32_t>(count, selection, levels, indices);
@@ -1282,40 +1282,40 @@ void ColumnReader::FilterDeltaStrings(uint32_t rows, uint32_t present, std::span
   FinishStringPage(rows);
 }
 
-// Each entry has a length before it, which is not text. Check a copy of a few
-// kilobytes at a time with zeros in place of the lengths. A zero also ends a
-// character that an entry leaves open, so the next entry cannot complete it.
+void ColumnReader::InvalidText() const {
+  throw EngineError(ErrorCode::Invalid, "Parquet column \"" + std::string(name_) + "\" has a string that is not valid UTF-8, in file \"" +
+                                        std::string(file_) + "\"");
+}
+
 void ColumnReader::CheckDictionaryText(std::span<const uint8_t> entries) const {
-  auto check = [&](const uint8_t* text, size_t size) {
-    if (!ValidUtf8(text, size))
-      throw EngineError(ErrorCode::Invalid, "Parquet column \"" + std::string(name_) + "\" has a dictionary string that is not valid UTF-8");
-  };
-  std::array<uint8_t, 8192> block;
-  std::array<uint16_t, block.size() / 4> lengths;
   // Whoever decodes the entries reports a count that does not fit the page.
   if (dictionary_size_ > entries.size() / 4) return;
-  for (uint32_t left = dictionary_size_; left && !entries.empty();) {
-    size_t used = 0;
-    uint32_t count = 0;
-    for (auto rest = entries; count < left; ++count) {
-      const auto end = used + 4 + TakePlainString(rest).size();
-      if (end > block.size()) break;
-      lengths[count] = static_cast<uint16_t>(used);
-      used = end;
-      if (rest.empty()) { ++count; break; }
+  std::array<uint32_t, 64> starts;
+  auto rest = entries;
+  for (uint32_t left = dictionary_size_; left && !rest.empty();) {
+    uint32_t n = 0;
+    for (; n < starts.size() && left && !rest.empty(); ++n, --left) {
+      starts[n] = static_cast<uint32_t>(entries.size() - rest.size());
+      TakePlainString(rest);
     }
-    if (count) {
-      std::memcpy(block.data(), entries.data(), used);
-      for (uint32_t i = 0; i < count; ++i) std::memset(block.data() + lengths[i], 0, 4);
-      check(block.data(), used);
-      entries = entries.subspan(used);
-      left -= count;
-    } else {
-      const auto text = TakePlainString(entries);
-      check(reinterpret_cast<const uint8_t*>(text.data()), text.size());
-      --left;
-    }
+    if (!ValidPlainStrings(entries.data(), starts.data(), n, entries.size() - rest.size(), entries.size())) InvalidText();
   }
+}
+
+// Every string that leaves the reader passes here or comes from a dictionary,
+// which was checked before. A filter or a length that works on the page itself
+// reads text without a check, which would cost it 10 to 20 percent.
+Column ColumnReader::CheckText(Column strings, size_t rows) const {
+  if (!type_.is_text() || dictionary_indices_) return strings;
+  const auto* values = reinterpret_cast<const uint8_t*>(strings.values.data());
+  // Look at the bytes and then at the boundaries while a block is in the cache.
+  auto check = [&](const auto* ends) {
+    for (size_t i = 0; i < rows; i += 64)
+      if (!ValidStrings(values, ends + i, std::min<size_t>(64, rows - i), strings.values.size())) InvalidText();
+  };
+  if (type_.offset_width() == 8) check(reinterpret_cast<const int64_t*>(strings.offsets.data()));
+  else check(reinterpret_cast<const int32_t*>(strings.offsets.data()));
+  return strings;
 }
 
 void ColumnReader::FilterDictionary(std::span<const uint8_t> entries) {
@@ -1453,10 +1453,10 @@ Column ColumnReader::DictionaryEntries(std::span<const uint32_t> ids) const {
 Column ColumnReader::GatherStrings(const Column& column, std::span<const uint32_t> selected) {
   const auto* ids = reinterpret_cast<const uint32_t*>(column.values.data()) + column.offset;
   if (delta_strings_)
-    return MakeStrings(budget_, selected.size(), type_.offset_width(), [&](size_t i) -> StringValue {
+    return CheckText(MakeStrings(budget_, selected.size(), type_.offset_width(), [&](size_t i) -> StringValue {
       const auto row = selected[i];
       return std::string_view(reinterpret_cast<const char*>(page_.data()) + ids[row], ids[row + 1] - ids[row]);
-    });
+    }), selected.size());
   if (plain_strings_) {
     // FilterStrings checked every length. The selected rows are distinct,
     // so their combined payload fits in this signed 32-bit page.
@@ -1471,7 +1471,8 @@ Column ColumnReader::GatherStrings(const Column& column, std::span<const uint32_
       }
       return CopyPlainStrings<Offset>(budget_, page, std::move(offsets), selected.size(), bytes, false);
     };
-    return type_.offset_width() == 8 ? gather.template operator()<int64_t>() : gather.template operator()<int32_t>();
+    return CheckText(type_.offset_width() == 8 ? gather.template operator()<int64_t>() : gather.template operator()<int32_t>(),
+                     selected.size());
   }
   // A condition on the entries can keep null rows. No other filter does.
   const bool null_rows = entry_filters_ && nullable_ &&

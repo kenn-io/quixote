@@ -189,6 +189,9 @@ std::string FailureMessage(const BoundExpr& expr) {
     return "insufficient padding or string expression overflow";
   if (expr.op == Op::LikeExpr) return "LIKE pattern ends with incomplete ESCAPE sequence";
   if (expr.op == Op::Chr) return "invalid Unicode code point in chr";
+  if (expr.op == Op::Strptime) return "strptime: a string does not match the format '" + expr.text + "'";
+  if (expr.op == Op::MakeDate) return "make_date: a year, month or day is out of range";
+  if (expr.op == Op::MakeTime) return "make_time: an hour, minute or second is out of range";
   if (expr.type.has_byte_offsets()) return "string expression overflow";
   return "expression overflow";
 }
@@ -231,6 +234,7 @@ void ThrowFailure(KernelScratch& scratch, const BoundExpr& expr, std::span<const
 
 Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const Column> batch,
                 uint64_t begin, uint64_t count, Selection selection, bool narrow_decimals) {
+  CheckStack();
   if (expr.op == Op::Literal) {
     if (expr.type.id() == TypeId::Decimal128) return {.kind = Vector::DecimalScalar, .decimal = expr.decimal};
     if (expr.type == Type::UInt64) return {.kind = Vector::DecimalScalar, .decimal = static_cast<uint64_t>(expr.value)};

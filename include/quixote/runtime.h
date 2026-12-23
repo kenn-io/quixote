@@ -35,6 +35,13 @@ struct RuntimeOptions {
   uint64_t memory_limit = 512 * 1024 * 1024;
   std::filesystem::path spill_directory{};
   uint64_t max_spill_bytes = 0;
+  // The most memory to keep between queries, instead of giving it back to the
+  // system at once. Zero keeps none. By default a quarter of memory_limit and
+  // at most 8 GiB, or none if memory_limit is below 8 GiB. It goes back when a
+  // query or its result needs the room, and after about two seconds without use.
+  // Only what fits within memory_limit beside used and held memory is kept.
+  // Linux with 4 KiB pages only so far. Elsewhere nothing is kept.
+  std::optional<uint64_t> kept_memory_limit{};
 
   // Host-aware defaults: all available process CPUs (respecting affinity and
   // cgroup limits), min(cpu_threads, 8) I/O threads, and 80% of physical/cgroup
@@ -42,6 +49,7 @@ struct RuntimeOptions {
   QUIXOTE_EXPORT static RuntimeOptions HostDefaults();
   QUIXOTE_EXPORT static std::size_t DefaultIoThreads(std::size_t cpu_threads) noexcept;
   QUIXOTE_EXPORT static uint64_t DefaultQueryMemoryLimit(uint64_t runtime_memory_limit) noexcept;
+  QUIXOTE_EXPORT static uint64_t DefaultKeptMemoryLimit(uint64_t runtime_memory_limit) noexcept;
 };
 
 class QUIXOTE_EXPORT Runtime {
@@ -55,6 +63,8 @@ class QUIXOTE_EXPORT Runtime {
   std::size_t cpu_threads() const noexcept;
   std::size_t io_threads() const noexcept;
   uint64_t memory_limit() const noexcept;
+  // Zero where nothing is kept: see RuntimeOptions.
+  uint64_t kept_memory_limit() const noexcept;
  private:
   friend class Session;
   friend struct detail::RuntimeAccess;

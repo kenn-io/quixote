@@ -97,6 +97,7 @@ struct Lanes {
 }  // namespace
 
 bool GroupChoice::CanSkip(const BoundExpr& e) {
+  CheckStack();
   const auto operands = [&] {
     const auto safe = [](const auto& operand) { return !operand || CanSkip(*operand); };
     return safe(e.left) && safe(e.right) && safe(e.otherwise) && std::ranges::all_of(e.fields, safe);

@@ -243,7 +243,8 @@ def test_suite_resume_rejects_incompatible_provenance_and_unpinned_monitors_sibl
         check=True,
     )
     cached = json.loads((out_dir / "duckdb-metadata-cache-2t.json").read_text())
-    assert (cached["engine"], cached["settings"]["parquet_metadata_cache"]) == ("duckdb-metadata-cache", True)
+    assert cached["engine"] == "duckdb-metadata-cache"
+    assert cached["settings"]["options"] == {"parquet_metadata_cache": "true"}
     runs = {r["engine"]: r for r in json.loads((out_dir / "suite.json").read_text())["runs"]}
     assert set(runs) == {"duckdb", "duckdb-metadata-cache"}
     assert all(re.fullmatch(r"\d{4}-\d\d-\d\dT[\d:]{8}Z", r["started_utc"]) for r in runs.values())
@@ -255,6 +256,40 @@ def test_suite_resume_rejects_incompatible_provenance_and_unpinned_monitors_sibl
     monkeypatch.setattr(tpch_cpus, "allowed_cpus", lambda: [0, 1])
     monkeypatch.setattr(tpch_cpus, "with_siblings", lambda cs: sorted(set(cs) | {c + 64 for c in cs}))
     assert suite.select_monitored_cpus("none", None) == [0, 1, 64, 65]
+
+
+def test_a_busy_machine_ends_the_run_and_is_not_a_failed_query(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import contextmanager
+
+    from benchmarks.clickbench import harness
+
+    asked: list[bool] = []
+
+    class Machine:
+        busy = False
+
+        @contextmanager
+        def query(self, last: bool = False):
+            if self.busy:
+                raise RuntimeError("other processes keep the machine busy")
+            asked.append(last)
+            usage: dict = {}
+            yield usage
+            usage["wall_s"] = 1.0
+
+    machine = Machine()
+    monkeypatch.setattr(harness.Turns, "from_environment", classmethod(lambda _cls: machine))
+    monkeypatch.setattr(harness, "load_manifest", lambda _data_dir: {})
+
+    def execute(_qid: int) -> pa.Table:
+        raise ValueError("no such column")
+
+    records = harness.time_queries(tmp_path, execute, runs=1, queries=[0, 1], require_all=False)
+    assert [(r["status"], r["error"], r["turn"]) for r in records] == [("fail", "ValueError: no such column", {"wall_s": 1.0})] * 2
+    assert asked == [False, True]
+    machine.busy = True
+    with pytest.raises(RuntimeError, match="busy"):
+        harness.time_queries(tmp_path, execute, runs=1, queries=[0, 1], require_all=False)
 
 
 def test_suite_summarize_reports_query_subset_and_counts(tmp_path: Path) -> None:
@@ -415,9 +450,11 @@ def test_suite_is_complete_report_handles_warmup_setting(tmp_path: Path) -> None
     )
 
 
-def test_clickbench_43_queries_match_duckdb_on_synthetic_parquet(tmp_path: Path) -> None:
+def test_clickbench_43_queries_match_duckdb_on_synthetic_parquet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("duckdb")
     pytest.importorskip("quixote")
+    from benchmarks.clickbench import bench_quixote
+
     if not os.getenv("QUIXOTE_TEST_PARQUET"):
         pytest.skip("requires Parquet")
 
@@ -472,6 +509,21 @@ def test_clickbench_43_queries_match_duckdb_on_synthetic_parquet(tmp_path: Path)
         assert rec["peak_working_bytes"] >= 0
         golden = pq.read_table(data_dir / "golden" / f"{rec['query'].lower()}.parquet")
         assert rec["rows"] == golden.num_rows
+
+    # With one runtime for all queries, the peak of a query does not contain that of the query before it.
+    started = []
+    runtime = bench_quixote.qe.Runtime
+    monkeypatch.setattr(bench_quixote.qe, "Runtime", lambda **settings: started.append(1) or runtime(**settings))
+    report = bench_quixote.run_benchmark(data_dir, query_ids=[32, 0], threads=2, runs=2, one_runtime=True, open_scans=True)
+    grouping, count = report["queries"]
+    assert len(started) == 1 and report["summary"]["passed"] == 2
+    assert 0 <= count["peak_working_bytes"] < grouping["peak_working_bytes"]
+
+    # Without room in memory, a query that may write no temporary files fails. It must not write them quietly.
+    tight = {"query_ids": [32], "threads": 1, "runs": 1, "query_memory_limit": "256 KiB", "allow_failures": True}
+    kept, spilled = (bench_quixote.run_benchmark(data_dir, max_spill_bytes=limit, **tight)["queries"][0] for limit in ("none", "1 GiB"))
+    assert kept["status"] == "fail" and "ResourceLimitError" in kept["error"]
+    assert spilled["status"] == "pass" and spilled["total_spilled_bytes"] > 0
 
 
 def test_chdb_q03_and_q28_adaptations_match_duckdb(tmp_path: Path) -> None:

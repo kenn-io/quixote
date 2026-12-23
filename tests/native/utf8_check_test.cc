@@ -17,9 +17,12 @@ bool Valid(std::string_view text) {
   const auto* data = reinterpret_cast<const uint8_t*>(text.data());
   const bool scalar = ValidUtf8Scalar(data, text.size());
   CHECK(ValidUtf8(data, text.size()) == scalar);
-#if defined(QUIXOTE_HAS_UTF8_AVX2)
-  if (__builtin_cpu_supports("avx2")) CHECK(ValidUtf8Avx2(data, text.size()) == scalar);
-#endif
+  // Bytes after the text may be read, but must not count, whatever they are.
+  for (const char after : {'\x80', '\xc3', 'a'}) {
+    std::string longer(text);
+    longer.append(64, after);
+    CHECK(ValidUtf8(reinterpret_cast<const uint8_t*>(longer.data()), text.size(), longer.size()) == scalar);
+  }
   return scalar;
 }
 
@@ -73,7 +76,8 @@ int main() {
   }
   CHECK(valid > 10'000 && invalid > 1'000'000);
 
-  // Damaged text at every position around the ends of vectors and blocks.
+  // Damaged text at every position around the ends of vectors and blocks, after
+  // characters of one, two and three bytes, which the kernels treat differently.
   using namespace std::string_view_literals;
   const auto wrong = {"\x80"sv, "\xbf"sv, "\xc0\x80"sv, "\xc1\xbf"sv, "\xc3"sv, "\xc3\x28"sv, "\xe0\x80\x80"sv, "\xe0\x9f\xbf"sv,
                       "\xe2\x82"sv, "\xe2"sv, "\xed\xa0\x80"sv, "\xed\xbf\xbf"sv, "\xf0\x80\x80\x80"sv, "\xf0\x8f\xbf\xbf"sv,
@@ -81,7 +85,7 @@ int main() {
                       "\xc3\0"sv, "\xe2\x82\0"sv, "\xe2\0\xac"sv};
   const auto right = {""sv, "\0"sv, "\xc2\x80"sv, "\xc3\xa9"sv, "\xe0\xa0\x80"sv, "\xed\x9f\xbf"sv, "\xee\x80\x80"sv,
                       "\xf0\x90\x80\x80"sv, "\xf4\x8f\xbf\xbf"sv};
-  for (const std::string fill : {"a", "\xc3\xa9"}) {
+  for (const std::string fill : {"a", "\xc3\xa9", "\xe2\x82\xac"}) {
     std::string before;
     for (int i = 0; i < 140; ++i) {
       for (const std::string after : {"", "b", "\xe2\x82\xac"}) {
@@ -100,4 +104,48 @@ int main() {
     if (!s.empty()) s[random() % s.size()] = static_cast<char>(random());
     Valid(s);
   }
+
+  // Text that changes between ASCII, two-byte and longer characters, and the
+  // same strings with their lengths between them as in a PLAIN page. Lengths on
+  // both sides of 128 and 256 have bytes that are ASCII, and others that are not.
+  const std::string pieces[] = {"a", "bc/", "é", "ж", "€", "😀", std::string(40, 'x'), std::string(131, 'y'), "жизнь и ", "“”",
+                                "\x80", "\xc3", "\xe2\x82", "\xf0\x9f\x98", "\xed\xa0\x80", "\xc0\xaf", "\xf5"};
+  size_t good_pages = 0, bad_pages = 0;
+  for (int page = 0; page < 60000; ++page) {
+    std::vector<uint8_t> bytes(random() % 3);
+    std::vector<uint32_t> offsets;
+    std::vector<uint8_t> values;
+    std::vector<int32_t> ends{0};
+    std::vector<bool> valid_from;
+    bool all_valid = true;
+    const size_t count = 1 + random() % 6;
+    for (size_t i = 0; i < count; ++i) {
+      std::string value;
+      for (auto n = random() % (random() % 4 ? 6 : 40); n; --n) value += pieces[random() % 128 ? random() % 10 : 10 + random() % 7];
+      if (random() % 200 == 0) value = "\xa9" + value;
+      if (random() % 200 == 0) value += "\xd0";
+      valid_from.push_back(Valid(value));
+      all_valid &= valid_from.back();
+      values.insert(values.end(), value.begin(), value.end());
+      ends.push_back(static_cast<int32_t>(values.size()));
+      offsets.push_back(static_cast<uint32_t>(bytes.size()));
+      const auto length = static_cast<uint32_t>(value.size());
+      for (int shift = 0; shift < 32; shift += 8) bytes.push_back(static_cast<uint8_t>(length >> shift));
+      bytes.insert(bytes.end(), value.begin(), value.end());
+    }
+    const auto end = bytes.size();
+    bytes.insert(bytes.end(), random() % 100, 0x80);
+    CHECK(ValidPlainStrings(bytes.data(), offsets.data(), count, end, bytes.size()) == all_valid);
+    // Without lengths between them, from each string to the last. The buffer ends
+    // with the last string, so a read past it is an error of its own.
+    values.shrink_to_fit();
+    bool rest = true;
+    for (size_t first = count; first-- > 0;) {
+      rest &= valid_from[first];
+      CHECK(ValidStrings(values.data(), ends.data() + first, count - first, values.size()) == rest);
+    }
+    ++(all_valid ? good_pages : bad_pages);
+  }
+  CHECK(good_pages > 10000 && bad_pages > 1000);
+  CHECK(ValidPlainStrings(nullptr, nullptr, 0, 0, 0));
 }

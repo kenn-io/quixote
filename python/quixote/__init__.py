@@ -10,7 +10,7 @@ import threading
 from ._native import (
     Batch, CancelledError, Expr, Field, GroupedQuery, Query, QueryProfile, ResourceLimitError, Result, Runtime,
     lit_int8, lit_int16, lit_uint8, lit_uint16, lit_uint32, lit_uint64,
-    Schema, Session, SortKey, Stream, Type, TypeId, WindowFrame, __version__, coalesce, col, count_rows, dense_rank, greatest, groups_between, if_else, least, null_if, lit, lit_float32, lit_null, range_between, rank, row_number, rows_between, struct_,
+    Schema, Session, SortKey, Stream, Type, TypeId, WindowFrame, __version__, coalesce, col, count_rows, dense_rank, greatest, groups_between, if_else, least, make_date, make_time, make_timestamp, null_if, lit, lit_float32, lit_null, range_between, rank, row_number, rows_between, struct_,
 )
 
 int8 = Type.int8
@@ -26,7 +26,7 @@ __all__ = [
     "int8", "lit_int8", "int16", "lit_int16", "uint8", "lit_uint8", "uint16", "lit_uint16", "uint32", "lit_uint32", "uint64", "lit_uint64",
     "Runtime", "Schema", "Session", "SortKey", "Stream", "Type", "TypeId", "WindowFrame", "__version__",
     "close_default_session", "coalesce", "col", "count_rows", "default_runtime", "default_session", "dense_rank",
-    "execute", "float32", "from_arrow", "from_polars", "greatest", "groups_between", "if_else", "least", "lit", "lit_float32", "lit_null", "null_if", "range_between", "rank",
+    "execute", "float32", "from_arrow", "from_polars", "greatest", "groups_between", "if_else", "least", "lit", "lit_float32", "lit_null", "make_date", "make_time", "make_timestamp", "null_if", "range_between", "rank",
     "register", "row_number", "rows_between", "scan_parquet", "scan_vortex", "set_default_session", "sql", "struct_",
     "tables", "union_all", "unregister",
 ]
