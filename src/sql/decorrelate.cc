@@ -1023,6 +1023,7 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::DateAddDays:
     case Op::DateDiffDays:
     case Op::DateTrunc:
+    case Op::TimeBucket:
     case Op::DayOfWeek:
     case Op::IsoDayOfWeek:
     case Op::DayOfYear:
