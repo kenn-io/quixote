@@ -645,9 +645,9 @@ Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereC
 // Plans FROM and its WHERE.
 Relation PlanFromWhere(PlannerState& st, const TableRefAst& from, const WhereConjuncts& where);
 
-// Helper to coerce BoundVal to target type (handling untyped NULL and string/date literals).
 // Whether a quoted string takes this type without a CAST.
 bool QuotedStringCoercesTo(const Type& t);
+// Helper to coerce BoundVal to target type (handling untyped NULL and string/date literals).
 BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast = false);
 
 // Helper to resolve common type of two BoundVals (handling untyped NULL).

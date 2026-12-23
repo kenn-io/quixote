@@ -248,9 +248,11 @@ The program prints `most=2`.
   one thread at a time. Runs can overlap.
 - **Waiting.** `Evaluate` runs on an I/O thread. As with a data source above, it may
   wait for a server, but not for something that another evaluator or source keeps
-  between its calls. Borrow a connection for each call. Raise
-  `RuntimeOptions::io_threads` if functions wait often: C++ uses one by default, and a
-  call that waits also holds up Parquet files.
+  between its calls. Borrow a connection for each call.
+- **I/O threads.** C++ uses one by default, and a call that waits holds it, so no query
+  of that runtime can read a file meanwhile. If your function waits, set
+  `RuntimeOptions::io_threads` higher than the number of calls that can wait at the
+  same time. Each call in the SQL of a running query takes one thread at most.
 - **Cancelling.** Quixote calls `RequestCancel()` when the query is cancelled or needs
   no more rows. The call comes at most once, on any thread, and can come just before
   `Evaluate` starts, so remember it. Make `Evaluate` return soon, with any batch or by
