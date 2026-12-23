@@ -4288,6 +4288,24 @@ Silicon.
   takes a few additions for each range under a lock. After that a range is
   evaluated by the code that one thread uses, starting from the true total.
 
+  Median of three alternating processes in milliseconds, each the median of three
+  runs in a warm session. 15M orders on a busy 128-CPU Threadripper 5995WX host,
+  `-O2`, against the version of the note above:
+
+  | Window ordered by a key | 8 threads | 16 | 32 | 64 |
+  | --- | ---: | ---: | ---: | ---: |
+  | `sum` by key | 398 → 164 | 504 → 137 | 685 → 160 | 1,121 → 201 |
+  | `sum` by date, with ties | 387 → 141 | 449 → 115 | 605 → 151 | 960 → 214 |
+  | `sum`, `ROWS UNBOUNDED PRECEDING` | 844 → 206 | 971 → 159 | 1,266 → 174 | 1,647 → 198 |
+  | `avg` of a decimal by key | 333 → 144 | 364 → 118 | 529 → 115 | 847 → 185 |
+  | `max` by key | 412 → 159 | 507 → 128 | 661 → 123 | 1,019 → 191 |
+  | `count(*)` by date | 158 → 79 | 245 → 75 | 397 → 110 | 611 → 182 |
+  | `rank` by date | 145 → 76 | 227 → 75 | 367 → 120 | 630 → 223 |
+  | `dense_rank` by date | 144 → 78 | 266 → 78 | 396 → 112 | 655 → 181 |
+
+  Windows without a change varied by up to 45% in the same runs, in both
+  directions, with the same number of instructions within 0.6%.
+
     - **A context does not wait for an earlier range.** If one is not added up yet,
       the next range is set aside with its own total, and its context takes more
       input. Whoever adds the missing total makes the ranges behind it ready.
