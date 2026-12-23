@@ -136,21 +136,24 @@ struct RuntimeState : MemoryObserver {
   // query passes over all that somebody dropped. None is forgotten: each such thread pumps again when it
   // has left its frames.
   bool DroppedHere(const QueryState& query) const noexcept { return query.dropped_ && Frame::Dropped(*this); }
-  // The code around the destructor can go on for long, and can even wait for what the cancel ends. So a CPU
-  // worker calls the hooks meanwhile. If all of them have work, the next one that finishes does.
+  // The code around the destructor can go on for long, and can even wait for what the cancel ends. So another
+  // worker calls the hooks meanwhile: a CPU worker, whose tasks are short, or if this thread is one, an I/O
+  // worker that is free. If all have work, the next one that finishes does.
   void PumpAfterDrop() noexcept {
     if (!Frame::Active(*this)) return Pump();
+    bool on_io = false;
     {
       std::lock_guard lock(mutex);
-      if (cpu_inflight >= cpu->capacity()) return;
-      ++cpu_inflight;
+      on_io = cpu->IsWorker() && io_inflight < io->capacity();
+      if (!on_io && cpu_inflight >= cpu->capacity()) return;
+      ++(on_io ? io_inflight : cpu_inflight);
     }
-    const auto done = [this] {
+    const auto done = [this, on_io] {
       std::lock_guard lock(mutex);
-      --cpu_inflight;
+      --(on_io ? io_inflight : cpu_inflight);
     };
     try {
-      if (cpu->Submit([this, done] { done(); Pump(); })) return;
+      if ((on_io ? io : cpu)->Submit([this, done] { done(); Pump(); })) return;
     } catch (...) {}
     done();  // The end of the frame pumps in any case.
   }

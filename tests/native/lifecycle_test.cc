@@ -125,8 +125,9 @@ struct Scripted final : BatchSource {
   const Schema& schema() const override { return kX; }
   std::optional<Batch> Next() override { return next(); }
   void RequestCancel() noexcept override { if (cancel) cancel(); }
+  ~Scripted() override { if (destroyed) destroyed(); }
   std::function<std::optional<Batch>()> next;
-  std::function<void()> cancel;
+  std::function<void()> cancel, destroyed;
   // What the source owns. The engine destroys it with the source.
   std::shared_ptr<Session> session;
   std::optional<ResultStream> stream;
@@ -351,6 +352,27 @@ void CancelOfADroppedStreamDoesNotWaitForTheHost() {
   CHECK(Values(session.FromSource(parent).Collect()) == std::vector<Cell>{7});
 }
 
+// The same in the destructor of a source, which the only CPU worker can run.
+void CancelOfADroppedStreamDoesNotWaitForADestructor() {
+  auto runtime = MakeTestRuntime({1, 2, 4 << 20});
+  Session session(runtime, 1 << 20);
+  std::latch connected{1}, released{1};
+  std::optional<ResultStream> stream = session.FromSource(std::make_shared<Scripted>(
+      [&]() -> std::optional<Batch> { connected.count_down(); released.wait(); return {}; },
+      [&] { released.count_down(); })).Stream();
+  connected.wait();
+  auto source = OneRow();
+  source->destroyed = [&] {
+    stream.reset();
+    released.wait();
+  };
+  auto query = session.FromSource(std::exchange(source, nullptr));
+  auto rows = query.Stream();
+  query = session.FromTable(Table::FromBatches(kX, {}));  // The stream is the last to hold the source.
+  CHECK(rows.Next() && !rows.Next());
+  CHECK(!stream);
+}
+
 // Such a call would wait for itself. It fails on every thread, not only on a worker.
 void RequestCancelMayNotWait() {
   auto runtime = MakeTestRuntime({1, 1, 4 << 20});
@@ -495,6 +517,7 @@ int main() {
     CallerDestroysTheSessionOfAQuery();
     RequestCancelDropsItsOwnStream();
     CancelOfADroppedStreamDoesNotWaitForTheHost();
+    CancelOfADroppedStreamDoesNotWaitForADestructor();
     RequestCancelMayNotWait();
     CancellationReadinessWaitsForSettlement(false);
     CancellationReadinessWaitsForSettlement(true);
