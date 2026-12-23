@@ -15,6 +15,7 @@
 namespace quixote {
 class Batch;
 namespace detail {
+class ActiveStatements;
 enum class InvokeResult { Ready, Waiting, OutputBlocked, Finished, Cancelled };
 class QueryProfiler;
 class QueryState;
@@ -108,6 +109,7 @@ struct SessionBinding {
   std::shared_ptr<SessionState> session;
 };
 struct RuntimeAccess {
+  static ActiveStatements& Statements(const Session& session);
   static std::shared_ptr<MemoryLedger> Ledger(const SessionBinding&);
   static std::shared_ptr<Runtime> Make(RuntimeOptions options,
       std::unique_ptr<Executor> (*make_cpu)(std::size_t));

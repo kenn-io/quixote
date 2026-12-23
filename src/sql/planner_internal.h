@@ -15,6 +15,7 @@
 #include <string_view>
 #include <vector>
 
+#include "active_statement.h"
 #include "sql/ast.h"
 #include "sql/catalog.h"
 #include "sql/types.h"
@@ -213,6 +214,8 @@ struct ParsedView {
 
 struct PlannerState {
   const Session& session;
+  // For calls to the host. It is older than the snapshot below.
+  const detail::ActiveStatement& statement;
   const std::map<std::string, Query>& per_call_tables;
   const std::vector<BoundParam>& params;
   // Every catalog lookup in one statement reads this snapshot, so a concurrent

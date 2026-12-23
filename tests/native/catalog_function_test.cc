@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <condition_variable>
 #include <functional>
 #include <iostream>
 #include <latch>
@@ -11,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <vector>
@@ -21,6 +23,7 @@
 #include "quixote/query.h"
 #include "quixote/sql.h"
 #include "runtime_factory.h"
+#include "sql/ast.h"
 
 using namespace quixote;
 
@@ -371,6 +374,34 @@ void FunctionsLiveInTheSessionAlone() {
   CHECK(Reentrant::destroyed == before + 1);
 }
 
+// Waits as a host would for a server that does not answer. Only the token ends it.
+void WaitForStop(const std::stop_token& stop) {
+  std::mutex mutex;
+  std::condition_variable_any changed;
+  std::unique_lock lock(mutex);
+  changed.wait(lock, stop, [] { return false; });
+}
+
+// Runs `statement` on its own thread and returns the error that it ends with, or nothing.
+class Planning {
+ public:
+  explicit Planning(std::function<void()> statement)
+      : thread_([this, statement = std::move(statement)] {
+          try { statement(); }
+          catch (const EngineError& error) { code_ = error.code(); }
+          catch (...) { other_ = true; }
+        }) {}
+  std::optional<ErrorCode> Join() {
+    thread_.join();
+    if (other_) throw std::runtime_error("expected an engine error");
+    return code_;
+  }
+ private:
+  std::optional<ErrorCode> code_;
+  bool other_ = false;
+  std::thread thread_;
+};
+
 void LookupsHoldNoLock() {
   Fixture f;
   // Neither call returns until both threads are inside the function.
@@ -408,20 +439,18 @@ void LookupsHoldNoLock() {
   });
   CHECK(f.Run("SELECT id FROM own.s.t") == Cells{3});
 
-  // Closing does not wait for a call that runs either.
+  // Closing does not wait for a call that runs either. The statement ends when the call does.
   std::latch inside{1}, closed{1};
   f.session.RegisterCatalog("slow", [&](auto, auto) {
     inside.count_down();
     closed.wait();
     return f.session.FromTable(Reviews({2}, {2}));
   });
-  std::optional<Query> late;
-  std::thread last([&] { late = f.session.Sql("SELECT id FROM slow.s.t"); });
+  Planning last([&] { (void)f.session.Sql("SELECT id FROM slow.s.t"); });
   inside.wait();
   f.session.Close();
   closed.count_down();
-  last.join();
-  FAILS_WITH("closed", late->Collect());
+  CHECK(last.Join() == ErrorCode::Cancelled);
 }
 
 void CyclesAreReported() {
@@ -454,6 +483,253 @@ void CyclesAreReported() {
   f.host.tables["s.b"] = sql("SELECT * FROM feedback.public.reviews");
   CHECK(f.Run("SELECT count(*) FROM feedback.s.a") == Cells{3});
 }
+
+void CancelReachesAWaitingLookup() {
+  Fixture f;
+  std::latch entered{1};
+  std::atomic<bool> stalls{true};
+  f.session.RegisterCatalog("remote", [&](auto, auto, std::stop_token stop) -> std::optional<Query> {
+    if (stalls) {
+      entered.count_down();
+      WaitForStop(stop);
+      return std::nullopt;  // not "unknown table"
+    }
+    CHECK(stop.stop_possible() && !stop.stop_requested());
+    return f.session.FromTable(Reviews({1, 2}, {3, 4}));
+  });
+  Planning planning([&] { (void)f.session.Sql("SELECT * FROM remote.data.t"); });
+  entered.wait();
+  f.session.Cancel();
+  CHECK(planning.Join() == ErrorCode::Cancelled);
+  // Later statements have a token of their own.
+  stalls = false;
+  CHECK(f.Run("SELECT sum(rating) FROM remote.data.t") == Cells{7});
+}
+
+// The host may answer, fail or not know the table. Once it was told to stop, the statement was cancelled.
+void NothingCountsAfterCancel() {
+  Fixture f;
+  const std::function<std::optional<Query>()> endings[]{
+      [&] { return f.session.FromTable(Reviews({1}, {1})); },
+      [] { return std::nullopt; },
+      []() -> std::optional<Query> { throw std::runtime_error("connection lost"); },
+      []() -> std::optional<Query> { throw EngineError(ErrorCode::IO, "timeout"); },
+  };
+  for (const auto& end : endings) {
+    for (const bool with_token : {true, false}) {
+      std::vector<std::string> looked_up;
+      const auto resolve = [&](std::string_view table) {
+        looked_up.emplace_back(table);
+        f.session.Cancel();
+        return end();
+      };
+      if (with_token) {
+        f.session.RegisterCatalog("remote", [&](auto, auto table, std::stop_token stop) {
+          CHECK(!stop.stop_requested());
+          struct Told { const std::stop_token& stop; ~Told() { if (!stop.stop_requested()) std::terminate(); } } told{stop};
+          return resolve(table);
+        });
+      } else {
+        f.session.RegisterCatalog("remote", [&](auto, auto table) { return resolve(table); });
+      }
+      const std::string both = "SELECT a.id FROM remote.s.t a JOIN remote.s.u b ON a.id = b.id";
+      Fails(ErrorCode::Cancelled, [&] { (void)f.session.Sql(both); });
+      Fails(ErrorCode::Cancelled, [&] { f.session.Execute("CREATE TABLE copied AS " + both + "; CREATE TABLE next AS SELECT 1 AS x"); });
+      CHECK(looked_up == (Calls{"t", "t"}));  // never the second one
+      FAILS_WITH("copied", f.session.Sql("SELECT * FROM copied"));
+      FAILS_WITH("next", f.session.Sql("SELECT * FROM next"));
+    }
+  }
+  // A view, read by a statement or described.
+  f.session.RegisterCatalog("remote", [&](auto, auto) { return f.session.FromTable(Reviews({1}, {1})); });
+  f.session.Execute("CREATE TEMP VIEW v AS SELECT id FROM remote.s.t");
+  f.session.RegisterCatalog("remote", [&](auto, auto) {
+    f.session.Cancel();
+    return f.session.FromTable(Reviews({1}, {1}));
+  });
+  Fails(ErrorCode::Cancelled, [&] { (void)f.session.Sql("SELECT * FROM v"); });
+  Fails(ErrorCode::Cancelled, [&] { (void)f.session.GetTableSchema("v"); });
+}
+
+void CloseReachesAWaitingLookup() {
+  Fixture f;
+  std::latch entered{1};
+  f.session.RegisterCatalog("remote", [&](auto, auto, std::stop_token stop) -> std::optional<Query> {
+    entered.count_down();
+    WaitForStop(stop);
+    return std::nullopt;
+  });
+  Planning planning([&] { (void)f.session.Sql("SELECT * FROM remote.data.t"); });
+  entered.wait();
+  f.session.Close();
+  CHECK(planning.Join() == ErrorCode::Cancelled);
+}
+
+void EachStatementHasItsOwnToken() {
+  Fixture f;
+  // Two statements at once are both told, on the thread that cancels and before Cancel() returns.
+  std::latch entered{2};
+  std::atomic<int> told{0};
+  const auto canceller = std::this_thread::get_id();
+  f.session.RegisterCatalog("remote", [&](auto, auto, std::stop_token stop) -> std::optional<Query> {
+    const std::stop_callback callback(stop, [&] { told += std::this_thread::get_id() == canceller; });
+    entered.count_down();
+    WaitForStop(stop);
+    return std::nullopt;
+  });
+  Planning first([&] { (void)f.session.Sql("SELECT * FROM remote.data.t"); });
+  Planning second([&] { f.session.Execute("SELECT * FROM remote.data.u"); });
+  entered.wait();
+  f.session.Cancel();
+  CHECK(told == 2);
+  CHECK(first.Join() == ErrorCode::Cancelled && second.Join() == ErrorCode::Cancelled);
+
+  // Lookups of one statement share a token. A statement that a lookup plans has its own, and is told as well.
+  std::vector<std::stop_token> tokens;
+  f.session.RegisterCatalog("remote", [&](auto, auto table, std::stop_token stop) -> std::optional<Query> {
+    tokens.push_back(stop);
+    if (table == "outer") return f.session.Sql("SELECT * FROM remote.s.inner");
+    return f.session.FromTable(Reviews({1}, {1}));
+  });
+  const auto query = f.session.Sql("SELECT a.id FROM remote.s.t a, remote.s.outer b");
+  CHECK(tokens.size() == 3 && tokens[0] == tokens[1] && tokens[1] != tokens[2]);
+  // A cancel after a statement has ended changes nothing for it.
+  f.session.Cancel();
+  CHECK(std::ranges::none_of(tokens, [](const auto& token) { return token.stop_requested(); }));
+  CHECK(Values(query.Collect()) == Cells{1});
+
+  f.session.RegisterCatalog("remote", [&](auto, auto table, std::stop_token stop) -> std::optional<Query> {
+    tokens.push_back(stop);
+    if (table == "outer") return f.session.Sql("SELECT * FROM remote.s.inner");
+    f.session.Cancel();
+    return f.session.FromTable(Reviews({1}, {1}));
+  });
+  tokens.clear();
+  Fails(ErrorCode::Cancelled, [&] { (void)f.session.Sql("SELECT * FROM remote.s.outer"); });
+  CHECK(tokens.size() == 2 && tokens[0].stop_requested() && tokens[1].stop_requested());
+
+  // One that starts after the cancel, but for a lookup that was cancelled, does not ask the host. That holds
+  // for a session of its own too.
+  Session helper(f.runtime, 16 << 20);
+  for (auto* session : {&f.session, &helper}) {
+    session->RegisterCatalog("stalled", [](auto, auto) -> std::optional<Query> { std::terminate(); });
+    f.session.RegisterCatalog("remote", [&](auto, auto) {
+      f.session.Cancel();
+      return f.session.FromTable(session->Sql("SELECT * FROM stalled.s.t").Collect());
+    });
+    Fails(ErrorCode::Cancelled, [&] { (void)f.session.Sql("SELECT * FROM remote.s.t"); });
+  }
+  // The token of such a statement is told when the outer one is.
+  bool told_inside = false;
+  helper.RegisterCatalog("stalled", [&](auto, auto, std::stop_token stop) -> std::optional<Query> {
+    f.session.Cancel();
+    told_inside = stop.stop_requested();
+    return std::nullopt;
+  });
+  f.session.RegisterCatalog("remote", [&](auto, auto) {
+    return f.session.FromTable(helper.Sql("SELECT * FROM stalled.s.t").Collect());
+  });
+  Fails(ErrorCode::Cancelled, [&] { (void)f.session.Sql("SELECT * FROM remote.s.t"); });
+  CHECK(told_inside);
+  // Later statements on the same thread are not concerned.
+  CHECK(f.Run("SELECT id FROM feedback.archive.reviews") == Cells{7});
+
+  // Another session is not affected.
+  Session other(f.runtime, 16 << 20);
+  other.RegisterCatalog("remote", [&](auto, auto, std::stop_token stop) {
+    f.session.Cancel();
+    CHECK(!stop.stop_requested());
+    return other.FromTable(Reviews({5}, {5}));
+  });
+  CHECK(Values(other.Sql("SELECT id FROM remote.s.t").Collect()) == Cells{5});
+}
+
+// A callback of the host runs without a lock of the session, so another thread can plan meanwhile. What
+// starts then is a later statement, also if it is still being planned when Cancel() goes on.
+void CancelHoldsNoLock() {
+  Fixture f;
+  std::latch entered{2}, later_entered{1}, go_on{1};
+  std::optional<Planning> later;
+  std::atomic<bool> started{false}, later_told{false};
+  f.session.RegisterCatalog("remote", [&](auto, auto table, std::stop_token stop) -> std::optional<Query> {
+    if (table == "later") {
+      later_entered.count_down();
+      go_on.wait();
+      later_told = stop.stop_requested();
+      return f.session.FromTable(Reviews({7}, {7}));
+    }
+    const std::stop_callback callback(stop, [&] {
+      if (started.exchange(true)) return;
+      later.emplace([&] { CHECK(f.Run("SELECT id FROM remote.data.later") == Cells{7}); });
+      later_entered.wait();
+    });
+    entered.count_down();
+    WaitForStop(stop);
+    return std::nullopt;
+  });
+  Planning first([&] { (void)f.session.Sql("SELECT * FROM remote.data.t"); });
+  Planning second([&] { (void)f.session.Sql("SELECT * FROM remote.data.t"); });
+  entered.wait();
+  f.session.Cancel();
+  go_on.count_down();
+  CHECK(first.Join() == ErrorCode::Cancelled && second.Join() == ErrorCode::Cancelled);
+  CHECK(!later->Join() && !later_told);
+}
+
+// Statements that come and go while others cancel: each one succeeds or was cancelled, and none is left behind.
+void CancelAtAnyTime() {
+  Fixture f;
+  f.session.RegisterCatalog("remote", [&](auto, auto, std::stop_token stop) -> std::optional<Query> {
+    if (stop.stop_requested()) return std::nullopt;
+    return f.session.FromTable(f.session.Sql("SELECT * FROM feedback.archive.reviews").Collect());
+  });
+  std::atomic<int> planning{3};
+  std::atomic<bool> wrong{false};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 3; ++t)
+    threads.emplace_back([&] {
+      for (int n = 0; n < 200; ++n) {
+        try { (void)f.session.Sql("SELECT * FROM remote.s.t"); }
+        catch (const EngineError& error) { if (error.code() != ErrorCode::Cancelled) wrong = true; }
+      }
+      --planning;
+    });
+  for (int t = 0; t < 2; ++t)
+    threads.emplace_back([&] { while (planning) f.session.Cancel(); });
+  for (auto& thread : threads) thread.join();
+  CHECK(!wrong);
+  CHECK(f.Run("SELECT id FROM remote.s.t") == Cells{7});
+}
+
+// Execute() plans, runs and publishes. A cancel between two of these steps finds no running query, and
+// still ends the statement.
+void CancelBetweenTheStepsOfAStatement() {
+  Fixture f;
+  // While Sql() plans, but not in a lookup of a catalog.
+  const sql::TableResolver resolver = [&](std::string_view) {
+    f.session.Cancel();
+    return f.session.FromTable(Reviews({1}, {1}));
+  };
+  Fails(ErrorCode::Cancelled, [&] {
+    (void)sql::PlanStatement(f.session, sql::ParseStatement("SELECT id FROM elsewhere"), {}, {}, resolver);
+  });
+
+  const auto statement = sql::ParseStatement("CREATE TABLE copied AS SELECT id FROM feedback.public.reviews");
+  int steps = 0;
+  (void)sql::ExecuteStatement(f.session, statement, {}, {}, {}, [&] { ++steps; return false; });
+  f.session.Execute("DROP TABLE copied");
+  CHECK(steps >= 4);
+  for (int at = 1; at <= steps; ++at) {
+    int step = 0;
+    Fails(ErrorCode::Cancelled, [&] {
+      (void)sql::ExecuteStatement(f.session, statement, {}, {}, {}, [&] {
+        if (++step == at) f.session.Cancel();
+        return false;
+      });
+    });
+    FAILS_WITH("copied", f.session.Sql("SELECT * FROM copied"));
+  }
+}
 }  // namespace
 
 int main() {
@@ -464,6 +740,10 @@ int main() {
       {"views", ViewsLookNamesUpWhenRead},                {"writes", WritesAreRefused},
       {"registration", RegistrationRules},                {"lifetime", FunctionsLiveInTheSessionAlone},
       {"no lock", LookupsHoldNoLock},                     {"cycles", CyclesAreReported},
+      {"cancel", CancelReachesAWaitingLookup},            {"after cancel", NothingCountsAfterCancel},
+      {"close", CloseReachesAWaitingLookup},              {"tokens", EachStatementHasItsOwnToken},
+      {"cancel without lock", CancelHoldsNoLock},         {"cancel between steps", CancelBetweenTheStepsOfAStatement},
+      {"cancel at any time", CancelAtAnyTime},
   };
   int failed = 0;
   for (const auto& [name, test] : tests) {

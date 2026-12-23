@@ -87,7 +87,7 @@ add_library(quixote_core STATIC src/error.cc src/stack_guard.cc src/memory.cc sr
   src/kernels_ext.cc src/expr_ops.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
   src/digest.cc src/sql/text_functions.cc
   src/iterate.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
-  src/cast_text.cc src/host_function.cc src/sql/host_calls.cc
+  src/cast_text.cc src/host_function.cc src/sql/host_calls.cc src/active_statement.cc
   src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
   src/sql/select_names.cc src/sql/math_functions.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/unnest.cc)

@@ -14,6 +14,7 @@
 #include "sink.h"
 
 namespace quixote::detail {
+class ActiveStatement;
 struct HostFunction;
 
 std::string FoldAscii(std::string_view text);
@@ -146,8 +147,9 @@ class DatabaseCatalog {
   Version entries_;
 };
 
-// Looks up a table in a catalog that the host provides (Session::RegisterCatalog).
-using CatalogFunction = std::function<std::optional<Query>(std::string_view schema, std::string_view table)>;
+// Looks up a table for `statement` in a catalog that the host provides (Session::RegisterCatalog).
+using CatalogFunction = std::function<std::optional<Query>(std::string_view schema, std::string_view table,
+                                                           const ActiveStatement& statement)>;
 // By case-folded name. Null stands for none.
 using HostCatalogs = std::map<std::string, std::shared_ptr<const CatalogFunction>>;
 
@@ -255,6 +257,10 @@ namespace quixote::sql {
 // so metadata agrees with query output after base table replacement).
 // Fails unless a host can register a function by this name.
 void CheckFunctionName(const Session& session, const std::string& name);
+Schema ResolveCatalogObjectSchema(const Session& session, const detail::ActiveStatement& statement,
+                                  const detail::CatalogSnapshot& snapshot, const detail::StoredCatalogObject& obj,
+                                  bool is_temp);
+// As a statement of its own, for a snapshot without host catalogs.
 Schema ResolveCatalogObjectSchema(const Session& session, const detail::CatalogSnapshot& snapshot,
                                   const detail::StoredCatalogObject& obj, bool is_temp);
 }  // namespace quixote::sql

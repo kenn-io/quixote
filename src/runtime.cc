@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "runtime.h"
 #include "profile.h"
+#include "active_statement.h"
 #include "query.h"
 #include "spill.h"
 #include "sql/catalog.h"
@@ -34,6 +35,7 @@ struct SessionState {
   bool closed = false;
   MetadataCharge metadata;
   std::shared_ptr<SessionCatalog> catalog;
+  ActiveStatements statements;
 };
 
 namespace {
@@ -1070,6 +1072,9 @@ Session::Session(std::shared_ptr<Runtime> runtime, std::shared_ptr<detail::Sessi
 Session::~Session() { Close(); }
 void Session::Cancel() noexcept {
   if (runtime_ && runtime_->state_->IsForkedChild()) return;
+  // The statements first. Execute() looks for a cancel after it has started its query, so either that finds
+  // it or the next line finds the query.
+  state_->statements.Cancel();
   runtime_->state_->CancelSession(state_, false);
 }
 void Session::Close() {
@@ -1080,6 +1085,7 @@ void Session::Close() {
   if (runtime_) runtime_->state_->CheckExternal();
   // Release session-bound queries first: they hold this SessionState alive.
   if (state_ && state_->catalog) state_->catalog->Close();
+  if (state_) state_->statements.Cancel();
   runtime_->state_->CloseSession(state_);
 }
 uint64_t Session::query_memory_limit() const noexcept { return state_->limit; }
@@ -1102,13 +1108,34 @@ void Session::DeclarePrimaryKey(std::string_view table, const std::vector<std::s
 
 bool Session::Unregister(std::string_view name) { return state_->catalog->Unregister(name); }
 
-void Session::RegisterCatalog(std::string name, detail::CatalogFunction resolve) {
+static void RegisterHostCatalog(detail::SessionCatalog& catalog, const std::string& name, detail::CatalogFunction resolve) {
   if (name.empty()) throw EngineError(ErrorCode::Invalid, "catalog name must be nonempty");
   if (!resolve) throw EngineError(ErrorCode::Invalid, "missing catalog function");
-  if (detail::FoldAscii(name) == detail::FoldAscii(state_->catalog->database->default_catalog()))
+  if (detail::FoldAscii(name) == detail::FoldAscii(catalog.database->default_catalog()))
     throw EngineError(ErrorCode::Invalid, "catalog name is taken by the session's own tables: " + name);
-  state_->catalog->RegisterHost(name, std::move(resolve));
+  catalog.RegisterHost(name, std::move(resolve));
 }
+
+void Session::RegisterCatalog(std::string name, std::function<std::optional<Query>(std::string_view schema,
+                                                                                   std::string_view table)> resolve) {
+  detail::CatalogFunction ask;
+  if (resolve)
+    ask = [resolve = std::move(resolve)](auto schema, auto table, const auto&) { return resolve(schema, table); };
+  RegisterHostCatalog(*state_->catalog, name, std::move(ask));
+}
+
+#ifdef __cpp_lib_jthread
+void Session::RegisterCatalog(std::string name,
+                              std::function<std::optional<Query>(std::string_view schema, std::string_view table,
+                                                                 std::stop_token stop)> resolve) {
+  detail::CatalogFunction ask;
+  if (resolve)
+    ask = [resolve = std::move(resolve)](auto schema, auto table, const detail::ActiveStatement& statement) {
+      return resolve(schema, table, statement.stop_token());
+    };
+  RegisterHostCatalog(*state_->catalog, name, std::move(ask));
+}
+#endif
 
 bool Session::UnregisterCatalog(std::string_view name) { return state_->catalog->UnregisterHost(name); }
 
@@ -1148,15 +1175,18 @@ std::vector<CatalogEntry> Session::ListTables() const {
 }
 
 Schema Session::GetTableSchema(std::string_view name) const {
+  detail::ActiveStatement statement(*this);
   const auto snapshot = state_->catalog->Snapshot();
-  if (auto temp = snapshot.FindTemp(name))
-    return sql::ResolveCatalogObjectSchema(*this, snapshot, *temp, true);
-  if (auto main = snapshot.FindMain("", name))
-    return sql::ResolveCatalogObjectSchema(*this, snapshot, *main, false);
-  throw EngineError(ErrorCode::Invalid, "unknown table or view: " + std::string(name));
+  const auto temp = snapshot.FindTemp(name);
+  const auto object = temp ? temp : snapshot.FindMain("", name);
+  if (!object) throw EngineError(ErrorCode::Invalid, "unknown table or view: " + std::string(name));
+  auto schema = sql::ResolveCatalogObjectSchema(*this, statement, snapshot, *object, temp.has_value());
+  statement.Finish();
+  return schema;
 }
 
 namespace detail {
+ActiveStatements& RuntimeAccess::Statements(const Session& session) { return session.state_->statements; }
 std::shared_ptr<SessionCatalog> CatalogAccess::Get(const Session& session) {
   return session.state_->catalog;
 }

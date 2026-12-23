@@ -10,6 +10,10 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <version>
+#ifdef __cpp_lib_jthread
+#include <stop_token>
+#endif
 
 #include "quixote/export.h"
 #include "quixote/memory.h"
@@ -82,6 +86,8 @@ class QUIXOTE_EXPORT Session {
   ~Session();
   Session(const Session&) = delete;
   Session& operator=(const Session&) = delete;
+  // Cancels the queries and the statements of this session that run or are planned now. What starts later
+  // is not affected.
   void Cancel() noexcept;
   void Close();
   uint64_t query_memory_limit() const noexcept;
@@ -104,13 +110,23 @@ class QUIXOTE_EXPORT Session {
   // Lets SQL read tables as `name.schema.table` without registering each of them.
   // Planning a statement calls `resolve` once for each such table, on the thread
   // that plans it and without a lock. It returns a query of this session, or nothing
-  // if there is no such table. Several threads can call it at once, and Cancel() does
-  // not reach it. Names that differ only in ASCII case are one name, and `resolve` gets
+  // if there is no such table. Several threads can call it at once. Cancel() and Close()
+  // do not interrupt it. The statement fails with ErrorCode::Cancelled when it returns.
+  // Names that differ only in ASCII case are one name, and `resolve` gets
   // one of the spellings. Registering a name again replaces its function. "quixote" is
   // the session's own catalog. The session keeps the function, so it must not own the
   // session.
   void RegisterCatalog(std::string name, std::function<std::optional<Query>(std::string_view schema,
                                                                             std::string_view table)> resolve);
+#ifdef __cpp_lib_jthread
+  // The same for a function that waits, for a server for example. Cancel() and Close() request a stop, so
+  // that it can give up. All lookups of a statement get one token. The next statement gets another.
+  // A std::stop_callback runs on the thread that cancels. It must not wait, use the session, or throw: an
+  // exception there ends the process. It must not take a lock that is held while the session is called.
+  void RegisterCatalog(std::string name,
+                       std::function<std::optional<Query>(std::string_view schema, std::string_view table,
+                                                          std::stop_token stop)> resolve);
+#endif
   // Returns whether there was such a catalog. Queries already planned keep working, and
   // a statement that runs meanwhile can still call the function.
   bool UnregisterCatalog(std::string_view name);
