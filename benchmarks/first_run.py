@@ -20,7 +20,6 @@ import mmap
 import os
 from pathlib import Path
 import re
-import resource
 import statistics
 import subprocess
 import sys
@@ -119,6 +118,13 @@ def merge(reports: list[dict], runs: int) -> dict:
             "summary": {**reports[0]["summary"], "passed": len(queries), "failed": 0, "total": len(queries)}}
 
 
+def disk_bytes_read() -> int:
+    """Bytes that the processes we waited for have read from a disk."""
+    import resource  # Not on Windows, where the runners work and the suites do not.
+
+    return resource.getrusage(resource.RUSAGE_CHILDREN).ru_inblock * 512
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data-dir", type=Path, required=True)
@@ -143,10 +149,10 @@ def main() -> None:
             out.unlink(missing_ok=True)
             with turns.query(last=step == order[-1]) as turn:
                 read_missing(files)
-                before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_inblock
+                before = disk_bytes_read()
                 command = [*args.command, "--first-run", "--runs", "1", "--queries", str(step[1]), "--out", str(out)]
                 done = subprocess.run(command, env=environment, stdout=subprocess.PIPE, text=True)
-                disk = (resource.getrusage(resource.RUSAGE_CHILDREN).ru_inblock - before) * 512
+                disk = disk_bytes_read() - before
             if done.returncode or not out.exists():
                 print(done.stdout[-2000:], file=sys.stderr)
                 sys.exit(f"The first run of query {step[1]} failed.")

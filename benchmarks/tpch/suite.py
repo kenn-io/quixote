@@ -31,7 +31,6 @@ import json
 import os
 from pathlib import Path
 import re
-import resource
 import shutil
 import signal
 import subprocess
@@ -46,6 +45,7 @@ if str(REPO_ROOT) not in sys.path:
 from benchmarks import bench_client, file_reads, prepare_vortex
 from benchmarks.conditions import FIRST_RUN, TITLES, WARM_SESSION, result_name
 from benchmarks.engines import CONFIGURATIONS, ran_as_configured
+from benchmarks.first_run import disk_bytes_read
 from benchmarks.tpch import harness
 from benchmarks.tpch.spec import TPCH_SPECS
 from benchmarks.tpch.cpus import (
@@ -499,11 +499,6 @@ def disturbance(report: dict, limit: float | None) -> str:
     if limit is None or most is None or most <= limit:
         return ""
     return f"other programs kept {most:.2f} of the socket's CPUs busy over 20 seconds (limit {limit:g}); measure this again"
-
-
-def disk_bytes_read() -> int:
-    """Bytes that the processes we waited for have read from a disk."""
-    return resource.getrusage(resource.RUSAGE_CHILDREN).ru_inblock * 512
 
 
 def exit_with(failed: list[str], slowed: list[str]) -> None:

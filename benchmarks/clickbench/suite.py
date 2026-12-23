@@ -36,6 +36,7 @@ from benchmarks.clickbench import harness
 from benchmarks.clickbench.spec import CLICKBENCH_SPECS
 from benchmarks.conditions import FIRST_RUN, TITLES, WARM_SESSION, result_name
 from benchmarks.engines import CONFIGURATIONS, ran_as_configured
+from benchmarks.first_run import disk_bytes_read
 from benchmarks.tpch.cpus import (
     busy_cpu_seconds,
     children_cpu_seconds,
@@ -50,7 +51,6 @@ from benchmarks.tpch.harness import dataset_origin, io_threads
 from benchmarks.tpch.suite import (
     check_clients,
     count_reads,
-    disk_bytes_read,
     disturbance,
     exit_with,
     first_run_command,

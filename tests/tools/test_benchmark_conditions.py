@@ -258,3 +258,11 @@ def test_a_chart_names_its_condition_and_refuses_unnamed_and_mixed_results(tmp_p
     _rewrite(warm / f"duckdb-8t-{WARM}.json", lambda r: r.update(condition=FIRST))
     with pytest.raises(ValueError, match="cannot show both conditions"):
         charts.load_scaling(warm)
+
+
+def test_the_runners_load_where_python_has_no_posix_modules():
+    # As on Windows, where the runners work and the suites do not. CI runs no tests of the tools there.
+    code = ("import sys; sys.modules.update(resource=None, fcntl=None); "
+            "import benchmarks.first_run, benchmarks.clients, benchmarks.tpch.harness, benchmarks.clickbench.harness")
+    done = subprocess.run([sys.executable, "-c", code], cwd=REPO_ROOT, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
