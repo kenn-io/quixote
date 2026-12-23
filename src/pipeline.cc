@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cassert>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -732,6 +733,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     }
     if (input_->scan && !eof_) {
       ProfileScope open(output_->scan_op);
+      scan_columns_ = projection.filtering ? projection.filters.size() : projection.outputs.size();
       scan_ = input_->scan->Open(budget_, projection, contexts, runtime_filters_);
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
       if (SumPredicate() && !projection.filtering && !filters && plan_->keys.front()->op == Op::Column) {
@@ -792,6 +794,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (pos == projection.filters.end()) projection.filters.push_back(source);
     projection.filtering = true;
     runtime_filters_.push_back(choice_->ScanFilters().front());
+  }
+
+  ScanResult NextScanned(QueryState& query, std::size_t index, uint64_t max_rows, ScanWork& work) {
+    auto next = scan_->Next(query, index, max_rows, work);
+    assert(next.status != ScanStatus::Ready || next.selection || next.columns.size() == scan_columns_);
+    return next;
   }
 
   // Select once per invocation so the in-memory loop has no per-batch spill
@@ -1054,7 +1062,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         scan_work.selection = &local.selection;
       }
       if (output_->scan_op) work_phase.emplace(output_->scan_op);
-      auto next = scan_->Next(query, index, remaining, scan_work);
+      auto next = NextScanned(query, index, remaining, scan_work);
       if (work_phase) {
         if (next.status == ScanStatus::Ready) work_phase->SwitchWork(*output_->op);
         else work_phase.reset();
@@ -1513,7 +1521,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       scan_work.selection = &local.selection;
     }
     if (output_->scan_op) work_phase.emplace(output_->scan_op);
-    auto next = scan_->Next(query, index, remaining, scan_work);
+    auto next = NextScanned(query, index, remaining, scan_work);
     if (work_phase) {
       if (next.status == ScanStatus::Ready) work_phase->SwitchWork(*output_->op);
       else work_phase.reset();
@@ -3705,6 +3713,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::atomic<bool> radix_active_{false};
   uint32_t dense_merging_ = 0;
   std::unique_ptr<ScanState> scan_;
+  size_t scan_columns_ = 0;  // How many columns its Next returns.
   std::pmr::vector<ScanKeyFilter> runtime_filters_;
   std::pmr::vector<PayloadFilter> payload_filters_;
   // Slots per context for a filtered scan that feeds another stage.

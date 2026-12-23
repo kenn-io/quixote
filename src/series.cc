@@ -20,8 +20,8 @@ struct Bounds {
 class State final : public ScanState {
  public:
   State(Bounds bounds, std::shared_ptr<QueryBudget> budget, const ScanProjection& projection, size_t contexts)
-      : bounds_(bounds), budget_(std::move(budget)), filters_(projection.filters.size()),
-        outputs_(projection.outputs.size()), contexts_(contexts) {}
+      : bounds_(bounds), budget_(std::move(budget)), outputs_(projection.outputs.size()),
+        first_(projection.filtering ? projection.filters.size() : outputs_), contexts_(contexts) {}
 
   ScanResult Next(QueryState&, size_t index, uint64_t max_rows, ScanWork&) override {
     auto& c = contexts_[index];
@@ -35,13 +35,13 @@ class State final : public ScanState {
     const uint64_t begin = c.next, rows = std::min(max_rows, c.end - begin);
     c.next += rows;
     c.columns.clear();
-    if (filters_ || outputs_) {
+    if (const size_t count = std::max(first_, outputs_)) {
       auto values = MutableBuffer::Allocate(budget_, rows * sizeof(int64_t));
       auto* out = reinterpret_cast<int64_t*>(values.data());
       for (uint64_t i = 0; i < rows; ++i) out[i] = bounds_.At(begin + i);
-      c.columns.assign(std::max(filters_, outputs_), Column{std::move(values).Freeze()});
+      c.columns.assign(count, Column{std::move(values).Freeze()});
     }
-    return {ScanStatus::Ready, std::span(c.columns).first(filters_), rows, begin};
+    return {ScanStatus::Ready, std::span(c.columns).first(first_), rows, begin};
   }
 
   std::optional<std::span<const Column>> BorrowOutput(size_t index, uint32_t) override { return Outputs(index); }
@@ -58,7 +58,8 @@ class State final : public ScanState {
 
   const Bounds bounds_;
   const std::shared_ptr<QueryBudget> budget_;
-  const size_t filters_, outputs_;
+  const size_t outputs_;
+  const size_t first_;  // The columns that Next returns: the filter's, or the outputs without one.
   std::atomic<uint64_t> next_part_{0};
   std::vector<Context> contexts_;
 };
