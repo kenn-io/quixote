@@ -253,6 +253,11 @@ class LocalFile final : public VectoredFile {
 };
 #endif
 
+// Whether the path still leads to the file that was planned.
+void CheckPath(const std::string& path, const LocalFile::Version& planned) {
+  if (LocalFile::VersionAt(path) != planned) FileChanged();
+}
+
 class Plan;
 
 uint64_t ReductionWorkingBytes(const Plan& plan,
@@ -263,10 +268,11 @@ struct Partition {
   Partition(std::string path, const LocalFile& file, FileMetadata&& metadata,
             const std::shared_ptr<MemoryLedger>& ledger)
       : path(std::move(path)), version(file.version()), layout(std::move(metadata)),
-        charge(ledger, metadata.footer_bytes) {}
+        empty(metadata.groups.empty()), charge(ledger, metadata.footer_bytes) {}
   std::string path;
   LocalFile::Version version;
   FileLayout layout;
+  bool empty;  // No row groups.
   MetadataCharge charge;
 };
 
@@ -283,10 +289,12 @@ struct Context {
   const Partition* partition = nullptr;
   std::unique_ptr<LocalFile> opened;
   const LocalFile* local = nullptr;
+  bool unverified = false;  // Whether something was read since the last look at the file.
   const File* file = nullptr;
   const VectoredFile* vectored = nullptr;
   const FileLayout* layout = nullptr;
   void OpenForRead() {
+    unverified = true;
     if (file) return;
     opened = std::make_unique<LocalFile>(partition->path);
     if (opened->version() != partition->version) FileChanged();
@@ -444,6 +452,7 @@ class State final : public ScanState {
   bool search_page_bounds_ = false;
   std::pmr::vector<RangeBoundary> boundaries_{&resource_};
   std::atomic<std::size_t> next_ticket_{0};
+  std::pmr::vector<uint8_t> checked_{&resource_};  // For each of several files, read and set through atomic_ref.
 #if defined(__APPLE__)
   bool adaptive_io_ = false;
   std::atomic<bool> prefer_range_{false};
@@ -519,16 +528,6 @@ class Plan final : public ScanPlan {
 
   const FileLayout& Layout(const RowGroup& group) const {
     return file ? static_cast<const FileLayout&>(metadata) : bound->parts[group.file_index]->layout;
-  }
-
-  // The footers settle some queries without a look at the data: which row groups can
-  // match, how many rows there are. So every file has to be the one that was planned.
-  void CheckFiles() const {
-    const auto check = [](const std::string& path, const LocalFile::Version& version) {
-      if (LocalFile::VersionAt(path) != version) FileChanged();
-    };
-    if (const auto* local = dynamic_cast<const LocalFile*>(file.get())) check(local->path(), local->version());
-    for (const auto& part : bound->parts) check(part->path, part->version);
   }
 
   std::pair<std::shared_ptr<ScanPlan>, std::shared_ptr<ScanPlan>>
@@ -919,8 +918,15 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
       predicates_(projection.predicates), budget_(std::move(budget)), resource_(budget_),
       selected_(&resource_), output_columns_(&resource_), string_filters_(&resource_), column_terms_(&resource_), contexts_(&resource_),
       preserve_storage_(projection.preserve_storage) {
-  // Fetching positions continues a scan that has already checked them.
-  if (!plan.positions) plan.CheckFiles();
+  // The footers settle some queries without a look at the data: which row groups can
+  // match, how many rows there are. So every file has to be the one that was planned.
+  // Of several, the contexts check each one when they first claim a row group in it.
+  // Fetching positions continues a scan that has done this.
+  if (!plan.positions) {
+    if (const auto* local = dynamic_cast<const LocalFile*>(plan.file.get())) CheckPath(local->path(), local->version());
+    for (const auto& part : plan.bound->parts) if (part->empty) CheckPath(part->path, part->version);
+    checked_.resize(plan.bound->parts.size());
+  }
   // The grouped build finishes before the probe opens. Reuse compact rows only
   // when both scans apply exactly the same key test to the same file version.
   if (plan.reuse) {
@@ -1187,7 +1193,15 @@ bool State::ClaimRange(Context& context) {
   }
   context.group = GroupAt(context.group);
   context.split = context.begin || context.end;
-  if (!context.end) context.end = plan_.metadata.groups[context.group].rows;
+  const auto& group = plan_.metadata.groups[context.group];
+  if (!context.end) context.end = group.rows;
+  if (!checked_.empty()) {
+    std::atomic_ref checked(checked_[group.file_index]);
+    if (!checked.load(std::memory_order_relaxed) && !checked.exchange(1, std::memory_order_relaxed)) {
+      const auto& part = *plan_.bound->parts[group.file_index];
+      CheckPath(part.path, part.version);
+    }
+  }
   return true;
 }
 
@@ -1435,9 +1449,11 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
   const auto result = ReadNext(query, index, max_rows, work);
   // The file may have been written to since it was opened. Every page behind this
   // result has been read, so it is good if the file still has its old content.
-  const auto& context = contexts_[index];
-  const bool settled = result.status != ScanStatus::Waiting && result.status != ScanStatus::Yield;
-  if (settled && context.active && context.local && !context.local->SameContent()) FileChanged();
+  auto& context = contexts_[index];
+  if (context.unverified && result.status != ScanStatus::Waiting && result.status != ScanStatus::Yield) {
+    if (context.local && !context.local->SameContent()) FileChanged();
+    context.unverified = false;
+  }
   return result;
 }
 
@@ -2427,6 +2443,7 @@ ScanStatus State::Prepare(QueryState& query, Context& context, std::size_t index
         auto bytes = column.input.read_buffer();
         bytes = bytes.first(std::min(bytes.size(), available_bytes));
         available_bytes -= bytes.size();
+        context.unverified = true;
         const auto read = context.file->ReadAvailable(column.input.read_offset(), bytes);
         column.input.AdvanceRead(read);
         blocked |= read < bytes.size();
