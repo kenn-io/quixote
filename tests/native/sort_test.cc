@@ -1479,6 +1479,43 @@ void SerialWindowFillsItsOutput() {
   }
 }
 
+// A result can repeat one long string in every row. Two such batches do not fit the budget, so the
+// next one has to wait until the first has left, however much room for batches the output has.
+void SerialWindowLeavesMemoryForItsOutput() {
+  using namespace quixote::detail;
+  const Schema schema{{{"t", Type::Utf8, false, {}}}, {}};
+  auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 8 << 20);
+  auto runtime = MakeTestRuntime({1, 1, 16 << 20});
+  Session session(runtime, 8 << 20);
+  auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+  input->max_buffered = 5;
+  output->max_buffered = 100;
+  const std::string text(1 << 20, 'w');
+  for (int b = 0; b < 5; ++b) {
+    const std::vector<Column> columns{MakeStrings(storage, 3, 4, [&](size_t r) -> StringValue {
+      return b || r ? std::string_view("x") : std::string_view(text);
+    })};
+    input->PushBatch(MakeBatch(storage, schema, 3, columns));
+  }
+  input->finished = true;
+  auto plan = BindWindow(BindInput(schema), {}, {}, {Col("t").FirstValue().Alias("f")}).upstream;
+  auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, 4);
+  size_t rows = 0;
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t) {
+    while (!output->Count() && !output->finished) (void)invoke(state, 0);
+    CHECK(output->Count() <= 1);
+    while (auto batch = output->TakeBatch()) {
+      for (size_t r = 0; r < batch->num_rows(); ++r) CHECK(StringAt(Columns(*batch)[1], r) == text);
+      rows += batch->num_rows();
+    }
+    return output->finished ? InvokeResult::Finished : InvokeResult::Ready;
+  });
+  query->Wait();
+  CHECK(rows == 15);
+  invoke = {};
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
 // State for each context would exceed the budget. A few rows need none of it, with partitions or
 // without.
 void SmallWindowBudgetWithManyContexts() {
@@ -3650,6 +3687,7 @@ int main() {
   WindowTotalsWaitWithoutAContext();
   WindowRowsLeaveOneByOneWhileMemoryIsShort();
   SerialWindowFillsItsOutput();
+  SerialWindowLeavesMemoryForItsOutput();
   SmallWindowBudgetWithManyContexts();
   WindowLargeLiteralDefaults();
   WindowStreamingPartitionsBoundedMemory();

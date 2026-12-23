@@ -521,6 +521,12 @@ struct RowTotals {
   size_t groups = 0;
 };
 
+// The working memory that the query has left.
+uint64_t MemoryLeft(const QueryBudget& budget) {
+  const auto& state = *budget.state();
+  return state.limit - std::min(state.limit, state.used.load(std::memory_order_relaxed));
+}
+
 class WindowState {
  public:
   WindowState(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
@@ -579,10 +585,13 @@ class WindowState {
       auto batch = Emit(query);
       if (!batch && in_frame_) return InvokeResult::Ready;  // The next steps may be many.
       if (!batch) continue;
+      // Results can repeat a long string. The steps that follow need memory for each batch too.
+      const bool scarce = MemoryLeft(*budget_) / 8 < ResultBytes(*batch);
       std::lock_guard lock(output.mutex);
       if (output.failed) return InvokeResult::Cancelled;
       if (output.stopped) return InvokeResult::Finished;
       Publish(output, std::move(*batch));
+      if (scarce) return InvokeResult::Ready;
       ++batches;
     }
     return InvokeResult::Ready;
@@ -592,6 +601,15 @@ class WindowState {
   friend class WindowRanges;
   friend class PartitionWindows;
   friend class RowWindows;
+
+  // The size of the columns that the functions made. The others are those of the input.
+  uint64_t ResultBytes(const Batch& batch) const {
+    uint64_t bytes = 0;
+    const auto columns = Columns(batch);
+    for (size_t c = columns.size() - spec_.functions.size(); c < columns.size(); ++c)
+      bytes += ColumnRangeBytes(plan_.schema.fields[c].type, columns[c], 0, batch.num_rows());
+    return bytes;
+  }
 
   static void Publish(OutputState& output, Batch batch) {
     output.CountOutput(batch.num_rows());
@@ -1313,11 +1331,7 @@ class WindowRanges {
     bool prepared = false, serial = false, last = false;
   };
 
-  // The working memory that the query has left.
-  uint64_t Room() const {
-    const auto& budget = *budget_->state();
-    return budget.limit - std::min(budget.limit, budget.used.load(std::memory_order_relaxed));
-  }
+  uint64_t Room() const { return MemoryLeft(*budget_); }
 
   // The text that a batch brings to a range of `rows` rows: its own, and what functions write
   // from it. Some can repeat its longest string in every row.
