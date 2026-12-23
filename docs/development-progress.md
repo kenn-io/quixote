@@ -1571,6 +1571,11 @@ measured on Apple Silicon.
   planned as `date_trunc`. Limitations: `strptime` refuses week numbers and time
   zone names, `time_bucket` takes no origin, and `INTERVAL (column) DAY`, `age()`
   and `ts - ts` are still missing. The last two need an interval column type.
+- **`range` and `generate_series` in SQL.** They are a scan that computes its
+  numbers, so several threads can work on one, `LIMIT` ends it early, and joins
+  know its size and bounds. 3,306 random calls gave DuckDB 2.0.1's answers.
+  Limitations: no dates or timestamps, and no column of another table as an
+  argument.
 - **Cost-based planning (#136, #139):** joins are ordered from metadata-only
   cardinality estimates, unused columns are pruned through the whole plan, and
   a cross-table `OR` also filters each table that every arm restricts.
