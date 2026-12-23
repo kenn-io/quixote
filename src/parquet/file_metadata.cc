@@ -148,6 +148,15 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
 namespace {
 // Decode a signed physical statistic without alignment or host-endian assumptions.
 Int128 DecodeBound(std::string_view bytes, bool big_endian) {
+  // Planning decodes the bounds of every row group, and nearly all are plain integers.
+  const auto load = [&]<class T>(T value) {
+    std::memcpy(&value, bytes.data(), sizeof(value));
+    return value;
+  };
+  if (big_endian == (std::endian::native == std::endian::big)) {
+    if (bytes.size() == sizeof(int64_t)) return load(int64_t{});
+    if (bytes.size() == sizeof(int32_t)) return load(int32_t{});
+  }
   UInt128 word = 0;
   for (size_t i = 0; i < bytes.size(); ++i)
     word = word << 8 | uint8_t(bytes[big_endian ? i : bytes.size() - 1 - i]);
