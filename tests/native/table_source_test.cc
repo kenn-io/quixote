@@ -1076,14 +1076,21 @@ void JoinBoundsOfOtherTypesAndLargeSides() {
   CHECK(count("SELECT count(*) FROM t JOIN (VALUES (DATE '1970-01-02'), (DATE '1970-01-08')) k(v) ON d = v") == Cell{1});
   CHECK(last.size() == 1 && last[0].column == 1 && last[0].min->value == Value::Temporal(Type::Date32, 1) &&
         last[0].max->value == Value::Temporal(Type::Date32, 7));
-  const auto spilled = runtime->stats().total_spilled_bytes;
-  CHECK(count("SELECT count(*) FROM t JOIN (SELECT v * 5 AS v FROM range(300000) r(v)) k ON b = v") == Cell{1});
-  CHECK(runtime->stats().total_spilled_bytes > spilled && opens == 1);
+  // 80,000 keys do not fit in this memory, and two do.
+  Session small(runtime, 2 << 20);
+  small.RegisterQuery("t", table(small));
+  const auto spills = [&](const std::string& sql) {
+    const auto before = runtime->stats().total_spilled_bytes;
+    opens = 0;
+    const auto rows = Values(small.Sql(sql).Collect())[0];
+    return rows == Cell{1} && opens == 1 && runtime->stats().total_spilled_bytes > before;
+  };
+  CHECK(spills("SELECT count(*) FROM t JOIN (SELECT v * 5 AS v FROM range(80000) r(v)) k ON b = v"));
   // A null matches no key, whatever they are.
   CHECK(Show(last) == "2:not null");
   // Another join in the same chain still tells its own range.
-  CHECK(count("SELECT count(*) FROM t JOIN (SELECT v * 5 AS v FROM range(300000) r(v)) k ON b = v "
-              "JOIN (VALUES (5), (6)) s(w) ON i = w") == Cell{1});
+  CHECK(spills("SELECT count(*) FROM t JOIN (SELECT v * 5 AS v FROM range(80000) r(v)) k ON b = v "
+               "JOIN (VALUES (5), (6)) s(w) ON i = w"));
   CHECK(Show(last) == "0:5..6 2:not null");
 }
 
