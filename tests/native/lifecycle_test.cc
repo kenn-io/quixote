@@ -234,6 +234,66 @@ void DroppedSessionFreesItsTablesUnderALock() {
   CHECK(code == ErrorCode::Cancelled);
 }
 
+// One thread drops the session of a query while another drops its stream. Each of them passes over the
+// query then. The session frees a result after that, which wakes the runtime under the lock of the host.
+void TwoThreadsDropTheSameQuery() {
+  auto runtime = MakeTestRuntime({1, 3, 8 << 20});
+  Session session(runtime, 1 << 20);
+  std::mutex mutex;
+  std::latch ready{2}, go{1}, closing{1}, stream_dropped{1}, session_dropped{1}, busy{1}, idle{1};
+  auto dropped = std::make_shared<Session>(runtime, 1 << 20);
+  dropped->RegisterTable("result", dropped->FromSource(OneRow()).Sort({{"x"}}).Collect());
+  // The session gives up its functions before its tables. In between, the other thread drops the stream.
+  struct Gate {
+    std::latch &closing, &open;
+    ~Gate() { closing.count_down(); open.wait(); }
+  };
+  dropped->RegisterFunction("acme_gate", {Type::Int64}, Type::Int64,
+                            [gate = std::shared_ptr<Gate>(new Gate{closing, stream_dropped})] {
+                              return std::shared_ptr<FunctionEvaluator>();
+                            });
+  ControlledCall call;
+  std::optional<ResultStream> stream = dropped->FromSource(std::make_shared<Scripted>(
+      [&]() -> std::optional<Batch> { call(); return {}; },
+      [&] {
+        std::lock_guard lock(mutex);
+        call.release.count_down();
+      })).Stream();
+  call.entered.wait();
+  auto first = session.FromSource(std::make_shared<Scripted>([&]() -> std::optional<Batch> {
+    ready.count_down();
+    go.wait();
+    {
+      std::lock_guard lock(mutex);
+      dropped.reset();
+    }
+    session_dropped.count_down();
+    return {};
+  })).Stream();
+  auto second = session.FromSource(std::make_shared<Scripted>([&]() -> std::optional<Batch> {
+    ready.count_down();
+    closing.wait();
+    stream.reset();
+    stream_dropped.count_down();
+    session_dropped.wait();  // Outside of this call, this thread could deliver the cancel.
+    return {};
+  })).Stream();
+  ready.wait();
+  // No CPU worker can deliver the cancel meanwhile.
+  auto blocker = detail::RuntimeAccess::Start(session, [&](detail::QueryState&, std::size_t) {
+    busy.count_down();
+    idle.wait();
+    return detail::InvokeResult::Finished;
+  });
+  busy.wait();
+  go.count_down();
+  session_dropped.wait();
+  idle.count_down();
+  CHECK(!first.Next() && !second.Next());
+  blocker->Wait();
+  runtime->Close();  // Hangs if nobody delivered the cancel.
+}
+
 // A query that waits for memory has no worker. The thread that closes its stream cleans it up.
 void CallerDestroysTheSessionOfAQuery() {
   auto runtime = MakeTestRuntime({1, 1, 4 << 20});
@@ -431,6 +491,7 @@ int main() {
     WorkerDestroysTheSessionOfItsSource();
     WorkerDestroysTheRuntime();
     DroppedSessionFreesItsTablesUnderALock();
+    TwoThreadsDropTheSameQuery();
     CallerDestroysTheSessionOfAQuery();
     RequestCancelDropsItsOwnStream();
     CancelOfADroppedStreamDoesNotWaitForTheHost();

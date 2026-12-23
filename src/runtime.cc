@@ -101,11 +101,24 @@ struct RuntimeState : MemoryObserver {
         if (frame->runtime_ == &runtime) return true;
       return false;
     }
+    // Notes in the outermost frame that this thread dropped a query, for as long as it is in any of them.
+    static void NoteDrop(const RuntimeState& runtime) noexcept {
+      const Frame* outermost = nullptr;
+      for (auto* frame = current_; frame; frame = frame->outer_)
+        if (frame->runtime_ == &runtime) outermost = frame;
+      if (outermost) outermost->dropped_ = true;
+    }
+    static bool Dropped(const RuntimeState& runtime) noexcept {
+      for (auto* frame = current_; frame; frame = frame->outer_)
+        if (frame->runtime_ == &runtime && frame->dropped_) return true;
+      return false;
+    }
 
    private:
     static thread_local const Frame* current_;
     const RuntimeState* runtime_;
     const Frame* outer_;
+    mutable bool dropped_ = false;
   };
 
   // Whether this thread may wait for queries. In a frame, or on a worker, they can wait for this very thread.
@@ -116,11 +129,13 @@ struct RuntimeState : MemoryObserver {
   void DropLocked(QueryState& query) noexcept {
     // One whose contexts have all finished needs no cancel, only its cleanup.
     if (query.phase_ != QueryState::Phase::Stopping) CancelLocked(query);
-    query.dropped_by_ = std::this_thread::get_id();
+    query.dropped_ = true;
+    Frame::NoteDrop(*this);
   }
-  bool DroppedHere(const QueryState& query) const noexcept {
-    return query.dropped_by_ == std::this_thread::get_id() && Frame::Active(*this);
-  }
+  // Two threads can drop one query, through its stream and through its session. So a thread that dropped any
+  // query passes over all that somebody dropped. None is forgotten: each such thread pumps again when it
+  // has left its frames.
+  bool DroppedHere(const QueryState& query) const noexcept { return query.dropped_ && Frame::Dropped(*this); }
   // The code around the destructor can go on for long, and can even wait for what the cancel ends. So a CPU
   // worker calls the hooks meanwhile. If all of them have work, the next one that finishes does.
   void PumpAfterDrop() noexcept {
