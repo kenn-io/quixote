@@ -1562,6 +1562,12 @@ measured on Apple Silicon.
     `FROM '...'` / `DESCRIBE '...'` literals) expand `*`, `?`, `[...]`, and `**`
     globs, and `read_parquet(?)` supports bound string parameters in ADBC
     prepared statements (#112).
+- **Math functions, bit operators and powers in SQL.** The trigonometric
+  functions, `cbrt`, `gcd`, `lcm`, `&`, `|`, `<<`, `>>`, `~` and `xor` are engine
+  operations with Python and C++ spellings, and `^` and `**` are powers. A filter
+  that uses them can be pushed into a scan, unless a row can make it fail, as in
+  `<<`, `gcd` and `lcm`. Limitations: no bit operator takes a `UBIGINT` together
+  with a signed column, and a Parquet scan does not skip row groups by them.
 - **Date functions in SQL.** `strftime`, `strptime`, `make_date` and `make_time`
   are engine operations with Python and C++ spellings. `dayname`, `last_day`,
   `epoch_ms`, `to_timestamp`, `time_bucket` and compound intervals are built from

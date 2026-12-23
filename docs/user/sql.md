@@ -204,7 +204,8 @@ Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
   `sqrt`, `ln`, `log`, `log10`, `log2`, `exp`, `power`/`pow`, and `pi()` return
   `DOUBLE` with IEEE 754 `NaN`/`inf` at domain edges. `sign` returns `TINYINT`.
   `cbrt`, `degrees`, `radians`, `sin`, `cos`, `tan`, `cot`, `atan2(y, x)` and the
-  inverse and hyperbolic functions `asin` to `atanh` also return `DOUBLE`. `isnan`, `isinf` and `isfinite` test a number.
+  inverse and hyperbolic functions `asin` to `atanh` also return `DOUBLE`.
+  `isnan`, `isinf` and `isfinite` test a number.
 - `gcd(a, b)` and `lcm(a, b)` return `BIGINT`. `&`, `|`, `<<`, `>>`, `~` and
   `xor(a, b)` work on integers. `<<` raises an error when it would lose a bit or
   when the value or the count is negative; PostgreSQL drops the bits.
