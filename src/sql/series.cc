@@ -15,8 +15,8 @@ std::optional<int64_t> ConstantInteger(PlannerState& st, const std::string& fn, 
   const bool text = v.literal_ast && v.literal_ast->kind == ExprKind::String;
   if (!v.is_untyped_null && !text && !v.type.integer_bits()) Fail(arg.pos, fn + " requires integers", ErrorCode::Type);
   v = CoerceTo(st, std::move(v), Type::Int64, arg.pos);
-  // While the types of parameters are inferred, any value will do.
-  if (st.inferred_params && st.params.empty() && v.has_param) return 1;
+  // While the types of parameters are inferred, there is no value to check: as for NULL.
+  if (st.inferred_params && st.params.empty() && v.has_param) return std::nullopt;
   try {
     const auto constant = FoldConstant(st.session, std::move(v.expr), Type::Int64);
     if (!constant) return std::nullopt;
@@ -52,7 +52,7 @@ std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref) {
 
   auto query = detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(
       detail::MakeSeries(fn, start, step, static_cast<uint64_t>(rows))));
-  // An alias also names the column. The function's name still finds it, as a hidden copy.
+  // An alias also names the column. The function's name still finds it, as a second name.
   auto names = ref.column_aliases;
   if (names.empty() && !ref.alias.empty()) names = {ref.alias};
   const bool renamed = ref.column_aliases.empty() && !names.empty() && detail::FoldAscii(names.front()) != fn;
@@ -62,7 +62,7 @@ std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref) {
   }
   std::vector<ColumnRef> columns;
   query = RenameToFresh(st, query, ref.alias.empty() ? fn : ref.alias, columns, &names);
-  if (renamed) columns.back().hidden = columns.back().second_name = true;
+  if (renamed) columns.back().second_name = true;
   return Relation{std::move(query), std::move(columns)};
 }
 }  // namespace quixote::sql

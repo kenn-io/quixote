@@ -39,6 +39,9 @@ def rows(session, sql):
     "SELECT * FROM range(2) r", "SELECT r AS a, range AS b, r.r AS c, r.range AS d FROM range(2) r", "SELECT range.range FROM range(2)",
     "SELECT r.* FROM range(2) r", "SELECT r.* FROM range(2) r WHERE r >= 0", "SELECT r.*, q.* FROM range(3) r JOIN range(2) q ON r.range = q.q",
     "SELECT * FROM (SELECT r.* FROM range(2) r) t",
+    "SELECT * FROM range(2) r JOIN range(3) q USING (range) ORDER BY 1", "SELECT * FROM range(2) JOIN range(3) q USING (range) ORDER BY 1",
+    "SELECT range, r, r.range AS x, q.* FROM range(2) r JOIN range(3) q USING (range) ORDER BY 1",
+    "SELECT count(*) AS n FROM range(2) r JOIN range(3) q USING (range) JOIN range(1) p USING (range)",
     "SELECT * FROM range(3) t(x) WHERE t.x > 0", "SELECT generate_series FROM generate_series(1, 2) AS g",
     # With the rest of a query.
     "SELECT * FROM range(5) ORDER BY range DESC LIMIT 2", "SELECT * FROM range(1000000000000) LIMIT 3",
@@ -78,6 +81,13 @@ def test_the_column_is_a_bigint_without_nulls(engines):
     ("SELECT * FROM range((SELECT 2))", NotImplementedError, "constant arguments"),
     ("SELECT * FROM generate_series(-9223372036854775807, 9223372036854775807)", ValueError, "too many rows"),
     ("SELECT range FROM range(3) t(x)", ValueError, "unknown column: range"),
+    # As in DuckDB, the two names of a column are two names: another table can have one of them, and a
+    # GROUP BY has to use the name that the query selects.
+    ("SELECT * FROM range(3) r NATURAL JOIN range(3) q", ValueError, "no column name in common"),
+    ("SELECT range FROM range(3) r, (SELECT 7 AS range) t", ValueError, "ambiguous column reference: range"),
+    ("SELECT 1 FROM range(3) r JOIN (SELECT 7 AS range, 1 AS k) t ON range = k", ValueError, "ambiguous column reference: range"),
+    ("SELECT r, count(*) FROM range(3) r GROUP BY range", ValueError, "'r' must appear in the GROUP BY clause"),
+    ("SELECT range, count(*) FROM range(3) r GROUP BY r", ValueError, "'range' must appear in the GROUP BY clause"),
     ("SELECT * FROM ranges(3)", NotImplementedError, "unknown table function"),
 ])
 def test_errors(engines, sql, error, message):
@@ -92,12 +102,21 @@ def test_a_table_may_have_the_name():
 
 
 def test_parameters():
-    pytest.importorskip("adbc_driver_manager.dbapi")
+    dbapi = pytest.importorskip("adbc_driver_manager.dbapi")
     import quixote.adbc
 
     with quixote.adbc.connect() as connection, connection.cursor() as cursor:
         cursor.execute("SELECT * FROM generate_series(?, ? + 1, ?)", (1, 6, 3))
         assert cursor.fetchall() == [(1,), (4,), (7,)]
         assert cursor.adbc_prepare("SELECT range + ? AS x FROM range(?)").types == [pa.int64(), pa.int64()]
+        # The types are known before the values, so nothing can be wrong with the values yet.
+        assert cursor.adbc_prepare("SELECT * FROM range(-9223372036854775808, ?)").types == [pa.int64()]
+        assert cursor.adbc_prepare("SELECT * FROM range(1, ?, 0)").types == [pa.int64()]
+        cursor.execute("SELECT * FROM range(-9223372036854775808, ?)", (-9223372036854775806,))
+        assert cursor.fetchall() == [(-9223372036854775808,), (-9223372036854775807,)]
+        with pytest.raises(dbapi.Error, match="too many rows"):
+            cursor.execute("SELECT * FROM range(-9223372036854775808, ?)", (1,))
+        cursor.execute("SELECT * FROM range(1, ?, 0)", (None,))
+        assert cursor.fetchall() == []
         cursor.execute("SELECT * FROM range(?)", (None,))
         assert cursor.fetchall() == []

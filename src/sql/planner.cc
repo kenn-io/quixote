@@ -944,8 +944,8 @@ const detail::BoundPlan* FilteredScan(const Query& query) {
 std::vector<std::string> NaturalJoinColumns(const Relation& left, const Relation& right, Position pos) {
   std::vector<std::string> names;
   for (const auto& c : left.columns) {
-    if (!c.hidden && std::ranges::any_of(right.columns, [&](const ColumnRef& other) {
-          return !other.hidden && other.folded_name == c.folded_name;
+    if (!c.hidden && !c.second_name && std::ranges::any_of(right.columns, [&](const ColumnRef& other) {
+          return !other.hidden && !other.second_name && other.folded_name == c.folded_name;
         })) names.push_back(c.name);
   }
   if (names.empty()) Fail(pos, "the inputs of a NATURAL JOIN have no column name in common");
@@ -1031,6 +1031,7 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
       out_proj.push_back(Coalesce({std::move(l_cast), std::move(r_cast)}).Alias(merged_p));
       out_cols.push_back({"", "", up.display_name, detail::FoldAscii(up.display_name), merged_p, up.common, true, false,
                           merged_untyped, std::move(merged_params)});
+      out_cols.back().second_name = lc.second_name && rc.second_name;  // The first names stay visible.
       for (const ColumnRef* side : {&lc, &rc}) {
         auto& behind = out_cols.back().merged_from;
         if (side->merged_from.empty()) behind.push_back(side->physical);
