@@ -34,12 +34,13 @@ Quixote reads each footer when you build the query and schedules row groups
 across files when you run it. Selected fields must have the same names and
 types. If any file allows nulls in a field, the result allows nulls there.
 
-Keep the files unchanged while their queries exist. If a file was rewritten,
-replaced or deleted after you built a query, running the query raises an
-`OSError`. So does rewriting a file in place while a query reads it. Renaming a
-new file over it is safe for a query that already has the old one open: it
-finishes with the old rows. To read the new file, build the query again. A name
-registered with a path does that for every statement. One registered with
+Keep the files unchanged while their queries exist. A query raises an `OSError`
+if a file it needs was rewritten, replaced or deleted after you built the query,
+or if a file is rewritten in place while the query reads it. To update a file
+that others may be reading, write a new one and rename it over the old one. A
+running query then finishes with the old rows or raises the error, but it never
+mixes the two. To read the new file, build the query again. A name registered
+with a path does that for every statement. One registered with
 `scan_parquet(...)` keeps the files it was built with.
 
 `query.sink_parquet(path)` writes row groups without collecting the whole

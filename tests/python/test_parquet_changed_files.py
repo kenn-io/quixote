@@ -22,21 +22,25 @@ def write(path, start, rows=ROWS):
     pq.write_table(table, path, row_group_size=500, compression="none", use_dictionary=False)
 
 
-def rewrite(path, rows=ROWS):
-    before = path.stat()
-    write(path, 1_000_000, rows)
-    # Some kernels count file times in steps of milliseconds. Go past the last one.
-    while path.stat().st_ctime_ns == before.st_ctime_ns:
-        os.utime(path)
-    return path.stat().st_size - before.st_size
+def let_time_pass(path):
+    # Some systems count file times in steps of milliseconds. Go on until a file written now
+    # gets a later time than this one.
+    probe = path.with_name("probe")
+    probe.touch()
+    while probe.stat().st_mtime_ns <= path.stat().st_mtime_ns:
+        os.utime(probe)
 
 
 def rewrite_in_place(path):
-    assert rewrite(path) == 0
+    let_time_pass(path)
+    size = path.stat().st_size
+    write(path, 1_000_000)
+    assert path.stat().st_size == size
 
 
 def shorten(path):
-    assert rewrite(path, rows=600) < 0
+    # The size alone tells, whatever the time.
+    write(path, 1_000_000, rows=600)
 
 
 def replace(path):
@@ -52,7 +56,8 @@ CHANGES = {
     "deleted": (os.unlink, "No such file|cannot find"),
 }
 
-# Windows does not replace or delete a file that is open. Only a scan of one file keeps it open.
+# On Windows an open file cannot be replaced, and a deleted one stays until it is closed.
+# Only a scan of one file keeps it open between planning and running.
 CASES = [(count, change) for count in (1, 3) for change in CHANGES
          if not (sys.platform == "win32" and count == 1 and change in ("renamed_over", "deleted"))]
 
@@ -122,20 +127,26 @@ def big_file(path, value):
     pq.write_table(table, path, row_group_size=50_000, compression="none", use_dictionary=False, write_statistics=False)
 
 
-@pytest.mark.parametrize("where", ["", " WHERE a = 1"])
-def test_a_file_rewritten_while_it_is_read_fails_the_query(tmp_path, session, where):
-    path, other = tmp_path / "a", tmp_path / "b"
-    big_file(path, 1)
+# Without a filter the stream delivers the new rows. With one it drops them, and with two files
+# the scan goes on to the next file afterwards.
+@pytest.mark.parametrize("count, where", [(1, ""), (1, " WHERE a = 1"), (2, " WHERE a = 1")])
+def test_a_file_rewritten_while_it_is_read_fails_the_query(tmp_path, session, count, where):
+    paths, other = [tmp_path / name for name in "ab"[:count]], tmp_path / "other"
+    for path in paths:
+        big_file(path, 1)
     big_file(other, 2)
-    with session.sql(f"SELECT a FROM '{path}'{where}").stream(max_contexts=1) as stream:
+    session.register("t", paths)
+    with session.sql(f"SELECT a FROM t{where}").stream(max_contexts=1) as stream:
         seen = set(pa.record_batch(next(stream)).to_pydict()["a"])
+        let_time_pass(paths[0])
         # The same size and layout, and never shorter in between.
-        with open(path, "r+b") as file:
+        with open(paths[0], "r+b") as file:
             file.write(other.read_bytes())
         with pytest.raises(OSError, match=CHANGED):
             for batch in stream:
                 seen.update(pa.record_batch(batch).to_pydict()["a"])
-    assert seen == {1}
+    # Windows may set the time of a write only when the writer closes the file.
+    assert seen == {1} or sys.platform == "win32"
 
 
 if sys.platform != "win32":
@@ -146,6 +157,7 @@ if sys.platform != "win32":
         rows = 0
         with session.sql(f"SELECT a FROM '{path}'").stream(max_contexts=1) as stream:
             rows += pa.record_batch(next(stream)).num_rows
+            let_time_pass(path)
             other.replace(path)
             for batch in stream:
                 batch = pa.record_batch(batch)

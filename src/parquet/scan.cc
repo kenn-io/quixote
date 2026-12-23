@@ -53,7 +53,8 @@ class LocalFile final : public VectoredFile {
   struct Version {
     uint64_t volume;
     uint64_t index;
-    int64_t changed;
+    int64_t size;
+    int64_t written, changed;
     bool operator==(const Version&) const = default;
   };
   const Version& version() const { return version_; }
@@ -66,34 +67,25 @@ class LocalFile final : public VectoredFile {
                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
     if (file_ == INVALID_HANDLE_VALUE) IOError();
-    BY_HANDLE_FILE_INFORMATION info;
-    if (!GetFileInformationByHandle(file_, &info)) {
+    if (!Describe(version_)) {
       const auto error = GetLastError(); CloseHandle(file_); IOError(error);
     }
-    size_ = Size(info);
-    written_ = info.ftLastWriteTime;
-    version_ = {info.dwVolumeSerialNumber, (uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow, 0};
-    if (!ChangeTime(version_.changed)) {
-      const auto error = GetLastError(); CloseHandle(file_); IOError(error);
-    }
-    regular_ = !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
   }
   bool SameFile(const LocalFile& other) const {
-    return regular_ && other.regular_ && version_.volume == other.version_.volume &&
+    return version_.volume == other.version_.volume &&
         version_.index == other.version_.index;
   }
   bool Unchanged() const {
-    int64_t changed;
-    return ChangeTime(changed) && changed == version_.changed;
+    Version current;
+    return Describe(current) && current.changed == version_.changed;
   }
   bool SameContent() const override {
-    BY_HANDLE_FILE_INFORMATION info;
-    return GetFileInformationByHandle(file_, &info) && Size(info) == size_ &&
-        CompareFileTime(&info.ftLastWriteTime, &written_) == 0;
+    Version current;
+    return Describe(current) && current.size == version_.size && current.written == version_.written;
   }
   const std::string& path() const { return path_; }
   ~LocalFile() override { CloseHandle(file_); }
-  int64_t size() const override { return size_; }
+  int64_t size() const override { return version_.size; }
   bool CanReadAvailable() const noexcept override { return false; }
   std::size_t ReadAvailable(int64_t, std::span<std::byte>) const override { return 0; }
   void Read(int64_t offset, std::span<std::byte> bytes) const override {
@@ -113,21 +105,19 @@ class LocalFile final : public VectoredFile {
     Read(offset + first.size() + gap, second);
   }
  private:
-  static int64_t Size(const BY_HANDLE_FILE_INFORMATION& info) {
-    return static_cast<int64_t>((uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow);
-  }
-  bool ChangeTime(int64_t& changed) const {
+  bool Describe(Version& version) const {
+    BY_HANDLE_FILE_INFORMATION info;
     FILE_BASIC_INFO basic;
-    if (!GetFileInformationByHandleEx(file_, FileBasicInfo, &basic, sizeof(basic))) return false;
-    changed = basic.ChangeTime.QuadPart;
+    if (!GetFileInformationByHandle(file_, &info) ||
+        !GetFileInformationByHandleEx(file_, FileBasicInfo, &basic, sizeof(basic))) return false;
+    version = {info.dwVolumeSerialNumber, (uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow,
+               static_cast<int64_t>((uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow),
+               basic.LastWriteTime.QuadPart, basic.ChangeTime.QuadPart};
     return true;
   }
   const std::string path_;
   Version version_;
-  FILETIME written_;
-  bool regular_;
   HANDLE file_;
-  int64_t size_;
 };
 #else
 [[noreturn]] void IOError() { throw EngineError(ErrorCode::IO, std::strerror(errno)); }
@@ -137,14 +127,15 @@ class LocalFile final : public VectoredFile {
   struct Version {
     dev_t device;
     ino_t inode;
-    std::pair<time_t, long> changed;
+    int64_t size;
+    std::pair<time_t, long> written, changed;
     bool operator==(const Version&) const = default;
   };
   const Version& version() const { return version_; }
   static Version VersionAt(const std::string& path) {
     struct stat stat;
     if (::stat(path.c_str(), &stat) < 0) IOError();
-    return {stat.st_dev, stat.st_ino, ChangeTime(stat)};
+    return Describe(stat);
   }
 
   explicit LocalFile(const std::string& path) : path_(path) {
@@ -154,9 +145,7 @@ class LocalFile final : public VectoredFile {
     if (::fstat(fd_, &stat) < 0) {
       const auto error = errno; ::close(fd_); errno = error; IOError();
     }
-    size_ = stat.st_size;
-    version_ = {stat.st_dev, stat.st_ino, ChangeTime(stat)};
-    written_ = WriteTime(stat);
+    version_ = Describe(stat);
     regular_ = S_ISREG(stat.st_mode);
   }
   bool SameFile(const LocalFile& other) const {
@@ -164,16 +153,18 @@ class LocalFile final : public VectoredFile {
         version_.inode == other.version_.inode;
   }
   bool Unchanged() const {
-    struct stat current;
-    return ::fstat(fd_, &current) == 0 && version_.changed == ChangeTime(current);
+    struct stat stat;
+    return ::fstat(fd_, &stat) == 0 && Describe(stat).changed == version_.changed;
   }
   bool SameContent() const override {
-    struct stat current;
-    return ::fstat(fd_, &current) == 0 && current.st_size == size_ && WriteTime(current) == written_;
+    struct stat stat;
+    if (::fstat(fd_, &stat) < 0) return false;
+    const auto current = Describe(stat);
+    return current.size == version_.size && current.written == version_.written;
   }
   const std::string& path() const { return path_; }
   ~LocalFile() override { ::close(fd_); }
-  int64_t size() const override { return size_; }
+  int64_t size() const override { return version_.size; }
   bool CanReadAvailable() const noexcept override {
 #if defined(__linux__)
     return true;
@@ -228,26 +219,18 @@ class LocalFile final : public VectoredFile {
     if (filled < second.size()) Read(offset + start + filled, second.subspan(filled));
   }
  private:
-  static std::pair<time_t, long> ChangeTime(const struct stat& stat) {
+  static Version Describe(const struct stat& stat) {
 #if defined(__APPLE__)
-    return {stat.st_ctimespec.tv_sec, stat.st_ctimespec.tv_nsec};
+    const auto &written = stat.st_mtimespec, &changed = stat.st_ctimespec;
 #else
-    return {stat.st_ctim.tv_sec, stat.st_ctim.tv_nsec};
+    const auto &written = stat.st_mtim, &changed = stat.st_ctim;
 #endif
-  }
-  static std::pair<time_t, long> WriteTime(const struct stat& stat) {
-#if defined(__APPLE__)
-    return {stat.st_mtimespec.tv_sec, stat.st_mtimespec.tv_nsec};
-#else
-    return {stat.st_mtim.tv_sec, stat.st_mtim.tv_nsec};
-#endif
+    return {stat.st_dev, stat.st_ino, stat.st_size, {written.tv_sec, written.tv_nsec}, {changed.tv_sec, changed.tv_nsec}};
   }
   const std::string path_;
   Version version_;
-  std::pair<time_t, long> written_;
   bool regular_;
   int fd_;
-  int64_t size_;
 };
 #endif
 
@@ -917,7 +900,7 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
       preserve_storage_(projection.preserve_storage) {
   // The footers settle some queries without a look at the data: which row groups can
   // match, how many rows there are. So every file has to be the one that was planned.
-  // Of several, the contexts check each one when they first claim a row group in it.
+  // Of several, the contexts check those that they claim a row group in.
   // Fetching positions continues a scan that has done this.
   if (!plan.positions) {
     if (const auto* local = dynamic_cast<const LocalFile*>(plan.file.get())) CheckPath(local->path(), local->version());
@@ -1191,10 +1174,12 @@ bool State::ClaimRange(Context& context) {
   const auto& group = plan_.metadata.groups[context.group];
   if (!context.end) context.end = group.rows;
   if (!checked_.empty()) {
+    // Contexts that claim the first groups of a file together all check it.
     std::atomic_ref checked(checked_[group.file_index]);
-    if (!checked.load(std::memory_order_relaxed) && !checked.exchange(1, std::memory_order_relaxed)) {
+    if (!checked.load(std::memory_order_relaxed)) {
       const auto& part = *plan_.bound->parts[group.file_index];
       CheckPath(part.path, part.version);
+      checked.store(1, std::memory_order_relaxed);
     }
   }
   return true;
@@ -1444,11 +1429,10 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
   const auto result = ReadNext(query, index, max_rows, work);
   // The file may have been written to since it was opened. Every page behind this
   // result has been read, so it is good if the file still has its old content.
+  // While it waits, an I/O thread owns the context.
+  if (result.status == ScanStatus::Waiting || result.status == ScanStatus::Yield) return result;
   auto& context = contexts_[index];
-  if (context.unverified && result.status != ScanStatus::Waiting && result.status != ScanStatus::Yield) {
-    if (!context.file->SameContent()) FileChanged();
-    context.unverified = false;
-  }
+  if (std::exchange(context.unverified, false) && !context.file->SameContent()) FileChanged();
   return result;
 }
 
