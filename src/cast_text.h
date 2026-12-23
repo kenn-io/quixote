@@ -23,4 +23,15 @@ size_t FormatDecimal(__int128 value, int scale, char* out);
 size_t FormatFloat(double value, char* out);
 size_t FormatFloat(float value, char* out);
 
+// A BLOB in text, as DuckDB writes it. Printable ASCII stands for itself. A quote, a backslash and every
+// other byte is written as \xAA, with two hexadecimal digits. Parsing takes any other ASCII character as it
+// is, and returns false for a byte that is not ASCII or a backslash without its digits. It writes at most
+// text.size() bytes and sets `size`.
+bool ParseBlob(std::string_view text, char* out, size_t& size);
+size_t FormattedBlobSize(std::string_view bytes);
+void FormatBlob(std::string_view bytes, char* out);
+inline constexpr std::string_view kInvalidBlobText =
+    "invalid cast: a string cannot be converted to binary. Write a backslash, and a byte that is not ASCII, as \\xAA, "
+    "or use encode() for the UTF-8 bytes of a string";
+
 }  // namespace quixote::detail
