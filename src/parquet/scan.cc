@@ -506,7 +506,10 @@ class Plan final : public ScanPlan {
   Plan(std::shared_ptr<File> input, std::shared_ptr<MemoryLedger> ledger,
        const std::optional<std::vector<std::string>>& columns)
       : file(std::move(input)), bound(std::make_shared<BoundMetadata>(*file, std::move(ledger), columns)),
-        metadata(bound->data) {}
+        metadata(bound->data) {
+    if (const auto given = file->path(); !given.empty())
+      path = PathText(std::filesystem::absolute(PathFromText(std::string(given))));
+  }
   Plan(const std::vector<std::string>& paths, std::shared_ptr<MemoryLedger> ledger,
        std::optional<std::vector<std::string>> columns)
       : bound(std::make_shared<BoundMetadata>(paths, std::move(ledger), std::move(columns))),
@@ -888,6 +891,7 @@ class Plan final : public ScanPlan {
     return std::make_unique<State>(*this, std::move(budget), projection, contexts, keys);
   }
   std::shared_ptr<File> file;
+  std::string path;  // Of `file`, for a look at it when the scan runs, perhaps from another folder.
   uint32_t range_rows = kRangeRows;
   std::shared_ptr<const BoundMetadata> bound;
   const FileMetadata& metadata;
@@ -1041,7 +1045,7 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
   // Fetching positions continues a scan that has done this.
   if (!plan.positions && !no_rows) {
     if (const auto* local = dynamic_cast<const LocalFile*>(plan.file.get()))
-      CheckPath(std::string(local->path()), local->version());
+      CheckPath(plan.path, local->version());
     checked_.resize(plan.bound->parts.size());
   }
   if (no_rows)
@@ -2626,8 +2630,7 @@ ScanOutput State::Hydrate(std::size_t index, uint32_t rows,
 }
 }  // namespace
 std::shared_ptr<File> OpenFile(const std::string& path) {
-  // The scan looks at this path again when it runs, perhaps from another folder.
-  return std::make_shared<LocalFile>(PathText(std::filesystem::absolute(PathFromText(path))));
+  return std::make_shared<LocalFile>(path);
 }
 std::shared_ptr<ScanPlan> MakeScan(std::shared_ptr<File> file, std::shared_ptr<MemoryLedger> ledger,
     std::optional<std::vector<std::string>> columns, uint32_t range_rows) {

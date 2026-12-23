@@ -128,6 +128,7 @@ def test_a_limit_does_not_need_the_files_behind_it(tmp_path, session, empty):
         with pq.ParquetWriter(paths[-1], pa.schema([("a", pa.int64())])):
             pass
     scan = session.scan_parquet(paths)
+    let_time_pass(paths[-1])
     write(paths[-1], 1_000_000)
     assert pa.table(scan.limit(1).collect(max_contexts=1)).to_pydict() == {"a": [0]}
     with pytest.raises(OSError, match=CHANGED):
