@@ -147,14 +147,15 @@ class CallStep {
     throw EngineError(code, "host function '" + plan_->call->function->name + "' returned " + what);
   }
 
-  void CheckCancelled() const {
-    if (cancelled_) throw EngineError(ErrorCode::Cancelled, "host function call cancelled");
+  // A cancel marks the query before RequestCancel() comes here, which can be on a busy thread.
+  void CheckCancelled(const QueryState& query) const {
+    if (cancelled_ || query.IsTerminal()) throw EngineError(ErrorCode::Cancelled, "host function call cancelled");
   }
 
-  FunctionEvaluator& Open() {
+  FunctionEvaluator& Open(const QueryState& query) {
     {
       std::lock_guard lock(cancel_mutex_);
-      CheckCancelled();
+      CheckCancelled(query);
       if (evaluator_) return *evaluator_;
     }
     auto evaluator = plan_->call->function->open();
@@ -163,7 +164,7 @@ class CallStep {
     // A cancel that came during the open found nobody to tell. Either this check sees it, or
     // it sees the evaluator.
     std::lock_guard lock(cancel_mutex_);
-    CheckCancelled();
+    CheckCancelled(query);
     evaluator_ = std::move(evaluator);
     return *evaluator_;
   }
@@ -171,10 +172,7 @@ class CallStep {
   // Nothing when the query stopped needing rows meanwhile.
   std::optional<Batch> Call(const QueryState& query, Batch arguments, uint64_t rows) {
     try {
-      auto& evaluator = Open();
-      // A cancel marks the query before RequestCancel() comes here, which can be on a busy thread.
-      if (query.IsTerminal()) throw EngineError(ErrorCode::Cancelled, "host function call cancelled");
-      auto result = evaluator.Evaluate(arguments);
+      auto result = Open(query).Evaluate(arguments);
       if (output_->stopped) return {};
       const auto& fields = result.schema().fields;
       const auto& type = plan_->call->function->result;
