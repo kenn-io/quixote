@@ -1078,12 +1078,18 @@ void SelfJoinOfAStreamUnderAUnion() {
   CHECK(std::ranges::count(profile->operators, "StreamScan", &OperatorProfile::name) == 2);
 }
 
-// A stream that has nothing to give until it is released or cancelled. Then it gives its batch, or fails.
+// A stream that gives its batch a few times (`ready`), and then nothing until it is released or cancelled. Then
+// it gives the batch once more, or fails.
 class WaitingSource final : public BatchSource {
  public:
-  explicit WaitingSource(Batch batch, std::optional<ErrorCode> error = {}) : batch_(std::move(batch)), error_(error) {}
+  explicit WaitingSource(Batch batch, std::optional<ErrorCode> error = {}, int ready = 0)
+      : batch_(std::move(batch)), error_(error), ready_(ready) {}
   const Schema& schema() const override { return batch_.schema(); }
   std::optional<Batch> Next() override {
+    if (ready_ > 0) {
+      --ready_;
+      return batch_;
+    }
     if (given_) return {};
     entered.count_down();
     free_.wait();
@@ -1098,6 +1104,7 @@ class WaitingSource final : public BatchSource {
  private:
   Batch batch_;
   std::optional<ErrorCode> error_;
+  int ready_;
   bool given_ = false;
   std::atomic<bool> released_{false};
   std::latch free_{1};
@@ -1156,6 +1163,23 @@ void LimitEndsTheReadsOfASharedPart(std::size_t workers) {
     }
   }
   CHECK(workers == 1 || entered > 0);
+  s.CheckIdle();
+}
+
+// The join makes many rows of one, so its context still has some of them when the second input of the union
+// opens. A part of that input runs in front of the query, because it numbers its rows, and reads a stream that
+// goes silent after a few batches. The rows of the first input must not wait for it.
+void RowsArriveWhileASharedPartReads(std::size_t workers) {
+  SharedStream s(workers);
+  const auto many = s.session.FromTable(Table::FromBatches(
+      s.schema, {FixtureBatch(s.schema, {std::vector<Cell>(40000, Cell{2})})}));
+  for (int run = 0; run < 100; ++run) {
+    auto source = std::make_shared<WaitingSource>(s.batch, std::nullopt, 1 + run % 5);
+    const auto part = s.session.FromSource(source).Window({}, {{"x"}}, {RowNumber().Alias("n")}).Select({Col("x")});
+    const auto rows = s.rows->UnionAll(SharedStream::Semi(SharedStream::Semi(*s.rows, part), part));
+    auto result = rows.Join(many, {"x"}, {"x"}, JoinType::Inner).Limit(40000).Stream();
+    CHECK(Drain(result) == std::vector<Cell>(40000, Cell{2}));
+  }
   s.CheckIdle();
 }
 
@@ -3369,6 +3393,7 @@ int main() {
     ExpressionScratchBudget();
     UnionSourceLifetime();
     SelfJoinOfAStreamUnderAUnion();
+    for (const std::size_t workers : {1, 2, 4}) RowsArriveWhileASharedPartReads(workers);
     for (const std::size_t workers : {1, 4}) {
       LimitEndsTheReadsOfASharedPart(workers);
       LimitLeavesWhatOthersRead(workers);
