@@ -127,6 +127,8 @@ jobs:
           DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
         run: |
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          # When malloc finds damaged memory it aborts, and says why only on a terminal or with this.
+          echo "MallocDebugReport=crash" >> "$GITHUB_ENV"
           xcodebuild -version
           xcrun clang++ --version
       - name: Prepare workspace-local tools
@@ -278,6 +280,23 @@ jobs:
         with:
           name: quixote-adbc-validation-${{ matrix.platform }}
           path: build/release/validation/validation-report.xml
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
+      - name: Collect macOS crash reports
+        # They hold the stacks of a program that aborted. macOS writes them a while after it ended.
+        if: failure() && runner.os == 'macOS'
+        run: |
+          mkdir -p build/release/crash-reports
+          sleep 30
+          find ~/Library/Logs/DiagnosticReports -name '*.ips' -newer .git/HEAD \
+            -exec cp {} build/release/crash-reports/ \; || true
+      - uses: actions/upload-artifact@v7.0.2
+        if: failure() && runner.os == 'macOS'
+        with:
+          # Without the prefix quixote-, by which the verify job collects the candidates.
+          name: crash-reports-${{ matrix.platform }}
+          path: build/release/crash-reports/
           if-no-files-found: ignore
           overwrite: true
           retention-days: 7
