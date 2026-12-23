@@ -789,13 +789,17 @@ void CheckMoveAssignment(const std::shared_ptr<MemoryLedger>& ledger, const std:
     SpillWriter::Write(file, MakeBatch(budget, schema, values.size(), columns), budget);
   };
   {
-    SpillFile file(ledger), other(ledger);
+    SpillFile file(ledger);
     write(file, {1, 2, 3, 4, 5});
-    write(other, {7, 8});
-    const auto bytes = other.size();
-    file = std::move(other);
-    CHECK(ledger->stats().spilled_bytes == bytes);
-    CHECK(file.size() == bytes && file.rows() == 2);
+    {
+      SpillFile other(ledger);
+      write(other, {7, 8});
+      const auto bytes = other.size();
+      file = std::move(other);
+      CHECK(ledger->stats().spilled_bytes == bytes);
+      CHECK(file.size() == bytes && file.rows() == 2);
+    }
+    // The end of `other` must not close the file that it gave away.
     auto output = SpillReader{}.Next(file, schema, budget);
     const std::array<int64_t, 2> expected{7, 8};
     CHECK(output && output->num_rows() == 2);
