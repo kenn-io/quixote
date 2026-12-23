@@ -63,18 +63,23 @@ def test_many_levels_of_subqueries(session, source, step):
     assert session.sql(query).to_arrow().to_pydict() == {"k": EXPECTED[step]}
 
 
-def test_casts_of_structs_above_many_levels(session, source):
-    # Such a cast can fail, so it stays where it is, and only what it reads gets a stage of its own.
-    query = ctes("SELECT k % 1000 + k AS k FROM {}", source, 10) + """,
-        packed AS (SELECT struct_pack(a := k, b := struct_pack(c := k % 7)) AS p FROM c10),
-        casts AS (SELECT CAST(p AS STRUCT(b STRUCT(c VARCHAR), a SMALLINT)) AS s FROM packed)
-        SELECT s, s.b.c AS c, CAST(s AS STRUCT(a DOUBLE)) AS d FROM casts"""
-    expected = []
-    for k in (1, 2, 3):
-        for _ in range(10):
-            k += k % 1000
-        expected.append({"s": {"b": {"c": str(k % 7)}, "a": k}, "c": str(k % 7), "d": {"a": float(k)}})
-    assert session.sql(query).to_arrow().to_pylist() == expected
+def test_a_cast_of_a_struct_below_many_levels(session, source):
+    # The cast can fail, so it stays an expression, but what it reads gets a stage of its own. The
+    # copy that reads the stage has to convert the fields as before.
+    cast = f"""SELECT CAST(p AS STRUCT(b STRUCT(c VARCHAR), a SMALLINT)) AS s
+               FROM (SELECT struct_pack(a := x % 100 + 2, b := struct_pack(c := (x + 1) % 2)) AS p FROM {source}) AS packed"""
+    query = ctes("SELECT CASE WHEN s.a > 2 THEN s ELSE s END AS s FROM {}", f"({cast}) AS q", 7) + "SELECT s, s.b.c AS c FROM c7"
+    assert session.sql(query).to_arrow().to_pylist() == [
+        {"s": {"b": {"c": "1"}, "a": 2}, "c": "1"},
+        {"s": {"b": {"c": "0"}, "a": 3}, "c": "0"},
+        {"s": {"b": {"c": "1"}, "a": 4}, "c": "1"},
+    ]
+
+
+def test_a_cast_of_a_struct_from_the_second_column(session, source):
+    # A scan of a file returns this column as its first, so the expressions are copied with new numbers.
+    query = f"SELECT CAST(p AS STRUCT(b INTEGER, a VARCHAR)) AS s FROM (SELECT struct_pack(a := x, b := x + 7) AS p FROM {source}) AS q"
+    assert session.sql(query).to_arrow().to_pylist() == [{"s": {"b": x + 7, "a": str(x)}} for x in range(3)]
 
 
 def test_many_selects_in_a_loop(session, source):
