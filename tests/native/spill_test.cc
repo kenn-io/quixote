@@ -781,6 +781,28 @@ void CheckFixedWidths(const std::shared_ptr<MemoryLedger>& ledger,
     CHECK((uint8_t(column.validity.data()[0]) & 7) == 3);
   }
 }
+// Assigning over a file closes it, and its bytes no longer count as spilled.
+void CheckMoveAssignment(const std::shared_ptr<MemoryLedger>& ledger, const std::shared_ptr<QueryBudget>& budget) {
+  Schema schema{{{"value", Type::Int64}}};
+  const auto write = [&](SpillFile& file, std::vector<int64_t> values) {
+    std::array columns{Column{Buffer::Copy(budget, std::as_bytes(std::span(values)))}};
+    SpillWriter::Write(file, MakeBatch(budget, schema, values.size(), columns), budget);
+  };
+  {
+    SpillFile file(ledger), other(ledger);
+    write(file, {1, 2, 3, 4, 5});
+    write(other, {7, 8});
+    const auto bytes = other.size();
+    file = std::move(other);
+    CHECK(ledger->stats().spilled_bytes == bytes);
+    CHECK(file.size() == bytes && file.rows() == 2);
+    auto output = SpillReader{}.Next(file, schema, budget);
+    const std::array<int64_t, 2> expected{7, 8};
+    CHECK(output && output->num_rows() == 2);
+    CHECK(std::memcmp(Columns(*output)[0].values.data(), expected.data(), sizeof(expected)) == 0);
+  }
+  CHECK(ledger->stats().spilled_bytes == 0);
+}
 // One call returns the consecutive frames that cover the target, in order.
 void CheckFrameBatches(const std::shared_ptr<MemoryLedger>& ledger) {
   const Schema schema{{{"x", Type::Int64, false}}};
@@ -865,6 +887,7 @@ int main() {
     ledger->spill = std::make_shared<SpillDirectory>(name);
     auto budget = std::make_shared<QueryBudget>(ledger, 64 * 1024);
     CheckFixedWidths(ledger, budget);
+    CheckMoveAssignment(ledger, budget);
     CheckNarrowOperands(ledger);
     CheckLargeAveragePartials(ledger);
     CheckNumericPartitions(ledger);
