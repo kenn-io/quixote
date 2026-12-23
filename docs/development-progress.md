@@ -1448,13 +1448,15 @@ measured on Apple Silicon.
   with a scan as the probe side. If the keys seen so far are already too far apart
   for a bitmap, the join spills at once, as before. All other joins keep their rule.
 
-  One socket of a dual 64-core EPYC 7763 host, 8 I/O threads, on top of #437. Both
-  rules ran in turn in one process. With a spill directory, an 8 GiB query limit and
-  32 CPU threads, Q21 at SF 100 takes 2.3 s, before 5.9 s, and writes nothing, before
-  725 MiB (medians of six pairs). The other 21 queries spill nothing and take 14.95 s
-  in total either way. For the joins below, 11M filtered `lineitem` rows of SF 10
-  probe the 15M keys of `orders`: the median change of 18 pairs, and twice its
-  standard error.
+  One socket of a dual 64-core EPYC 7763 host, 8 I/O threads, 32 CPU threads, SF 100,
+  a spill directory and an 8 GiB query limit: Q21 takes 2.32 s, before 5.81 s, and
+  writes nothing, before 725 MiB (`de5af6dd` before and after, medians of three
+  alternating rounds). Without a directory it takes 1.82 s either way. The other 21
+  queries spill nothing and take 14.95 s in total either way.
+
+  For the joins below, 11M filtered `lineitem` rows of SF 10 probe the 15M keys of
+  `orders`. Both rules ran in turn in one process, on top of #437: the median change
+  of 18 pairs, and twice its standard error.
 
   | Semi join | Limit | 8 threads | 32 threads |
   | --- | ---: | ---: | ---: |
@@ -1473,8 +1475,8 @@ measured on Apple Silicon.
     take this path. A first version failed here: with 1.2 to 1.5 MiB for the whole
     query, a sort or window after the join no longer had enough beside the scan that
     goes on. So a join waits only if there are at least 4 MiB for each thread.
-  - **What is left.** With a directory, Q21 is still about a fifth slower than
-    without one. A join that may spill takes in its build rows one batch at a time,
+  - **What is left.** With a directory, Q21 is still 27% slower than without
+    one. A join that may spill takes in its build rows one batch at a time,
     and it does not read keys on several threads. Below about 5 GiB, Q21 still spills,
     because its build rows take more than an eighth of the limit. Filling the bitmap
     while the rows arrive would avoid keeping them. At tight limits, most joins and
