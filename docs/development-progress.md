@@ -3330,22 +3330,46 @@ A bound has at most 256 bytes, like those of the page index. On ClickBench a lim
 of 64 bytes would save a sixth of what the bounds add to the footer, and it would
 lose the difference between long URLs with one prefix.
 
-The planner gains more than the scan. Over TPC-H SF 1 files that we wrote, 7 of
-the 22 SQL plans change, and all 22 are now the plans that the original files get.
-The page index had already saved most reads. A top-K on `l_orderkey` still goes
-from 2.10 to 0.09 MB, and a range of keys skips 45 of 46 row groups by the footer.
+The same engine (`8d82b4bf`) over files from the old and the new writer, taking
+turns in one process on one socket of a quiet dual 64-core EPYC 7763 host. Times are
+medians, SF 10 and all 99,997,497 ClickBench rows in one file:
 
-`2c03122b` against `8d82b4bf`, one socket of a quiet dual 64-core EPYC 7763 host,
-alternating runs, output in memory:
+| Query | Threads | Old files | New files |
+| --- | ---: | ---: | ---: |
+| last 10 rows by `l_orderkey` | 1 | 6,774 ms | 12.1 ms |
+| last 10 rows by `l_orderkey` | 32 | 73.1 ms | 7.4 ms |
+| 10,000 order keys of 60 million | 1 | 6.6 ms | 2.2 ms |
+| the same range, `orders` joined with `lineitem` | 1 | 8.1 ms | 3.1 ms |
+| one `CounterID`, by `URL` | 32 | 91.8 ms | 69.0 ms |
+| `l_shipdate`, no order in the file | 1 | 144.9 ms | 145.5 ms |
+| TPC-H, 22 queries | 32 | 2,139 ms | 2,093 ms |
+| ClickBench, 43 queries | 32 | 11,669 ms | 11,768 ms |
+
+- The page index had already saved most reads, so skipping by the footer mainly
+  saves reading page indexes. A top-K is different: it had no other bound to use.
+- **Planning reads the bounds of every column.** It takes 0.5 ms longer on
+  `lineitem` (458 row groups) and 3.5 to 4 ms longer on ClickBench (763 row groups
+  of 105 columns), where it already took 28 ms. Most ClickBench queries lose this
+  much. A copy of the old files showed no such difference.
+- **Join orders change for 7 of the 22 TPC-H queries.** All 22 plans are now those
+  that the original files get. Q7 falls from 161 to 93 ms and Q2 from 83 to 61 ms.
+  Q8 rises from 97 to 216 ms: the planner now builds a join on the filtered
+  `lineitem` instead of probing with it, and that scan keeps only about 7 of 32
+  cores busy. The original files get the same plan and take 152 ms, so any file
+  with bounds has this problem. It is not solved here.
+
+Writing, on the same host, `2b250a67` against `8d82b4bf`, alternating runs, output in
+memory:
 
 | Write | Runs each | Before | After | Footer |
 | --- | ---: | ---: | ---: | ---: |
-| `lineitem`, SF 10, 32 threads | 4 | 19.05 to 19.57 s | 19.25 to 19.60 s | 0.49 to 0.67 MB |
-| ClickBench, 12 of 100 files, 32 threads | 3 | 22.41 to 22.76 s | 22.41 to 22.67 s | 0.76 to 0.91 MB |
+| `lineitem`, SF 10, 32 threads | 4 | 19.44 to 19.97 s | 19.55 to 19.89 s | 0.49 to 0.67 MB |
+| ClickBench, 12 of 100 files, 32 threads | 3 | 22.63 to 22.77 s | 22.47 to 22.76 s | 0.76 to 0.91 MB |
 | `orders`, SF 10, one thread | 2 | 7.80 to 7.83 s | 7.75 to 7.85 s | 0.07 to 0.11 MB |
 
-The files grow by about 0.01%. Peak working memory stays the same within 0.5%. Not
-measured on Apple Silicon.
+The one-thread runs used `2c03122b`, which writes the same bytes. The files grow by
+about 0.01%. Peak working memory stays the same within 0.5%. Not measured on Apple
+Silicon.
 
 ## Vortex scan and writer
 
