@@ -631,8 +631,6 @@ Relation PlanFromWhere(PlannerState& st, const TableRefAst& from, const WhereCon
 
 // range and generate_series, or nullopt for another table function (series.cc).
 std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref);
-// Whether the step of such a series makes its ends timestamps.
-bool IsIntervalStep(const ExprAst& arg);
 
 // Helper to coerce BoundVal to target type (handling untyped NULL and string/date literals).
 BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast = false);

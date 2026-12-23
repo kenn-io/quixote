@@ -101,12 +101,13 @@ std::shared_ptr<detail::ScanPlan> IntegerSeries(PlannerState& st, const std::str
   if (step == 0) Fail(args[2].pos, fn + " requires a step other than zero");
   return detail::MakeSeries(fn, Type::Int64, start, step, CountSteps(fn, start, stop, step, with_stop, args[0].pos));
 }
-}  // namespace
 
+// Whether the step makes the ends of a series timestamps.
 bool IsIntervalStep(const ExprAst& arg) {
   return arg.kind == ExprKind::Interval ||
          (arg.kind == ExprKind::Unary && arg.text == "-" && arg.args[0].kind == ExprKind::Interval);
 }
+}  // namespace
 
 std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref) {
   const auto fn = detail::FoldAscii(ref.name);

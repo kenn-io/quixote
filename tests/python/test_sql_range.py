@@ -1,5 +1,6 @@
 """The table functions range and generate_series, checked against DuckDB."""
 import datetime
+import os
 
 import duckdb
 import pyarrow as pa
@@ -190,3 +191,18 @@ def test_parameters():
         assert cursor.fetchall() == []
         cursor.execute("SELECT * FROM range(?)", (None,))
         assert cursor.fetchall() == []
+
+
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires the optional Parquet component")
+@pytest.mark.parametrize("series, types", [
+    ("generate_series(DATE '2024-01-31', DATE '2024-04-30', ?)", [pa.string()]),
+    ("generate_series(?, ?, INTERVAL 1 DAY)", [pa.timestamp("us")] * 2), ("range(?, 9, ?)", [pa.int64()] * 2),
+])
+def test_parameters_beside_a_file_that_is_not_known(series, types):
+    # The path of the file is a parameter too, so no plan exists, and each part gives its own types.
+    pytest.importorskip("adbc_driver_manager.dbapi")
+    import quixote.adbc
+
+    with quixote.adbc.connect() as connection, connection.cursor() as cursor:
+        joined = cursor.adbc_prepare(f"SELECT count(*) FROM {series} s JOIN read_parquet(?) p ON TRUE")
+        assert joined.types == [*types, pa.string()]
