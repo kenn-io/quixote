@@ -2662,13 +2662,11 @@ template <class Visit>
 void KeyOrder::VisitSlice(std::size_t slice, Visit visit) const {
   auto position = slice * quantum_;
   const auto end = position + std::min(quantum_, count_ - position);
-  // Of the batches that start here, the last one is not empty.
-  auto index = std::upper_bound(starts_.begin(), starts_.end(), position) - starts_.begin() - 1;
-  for (; position < end; ++index) {
-    const auto batch = batch_order_ ? batch_order_[index].batch : uint32_t(index);
-    const auto row = position - starts_[index];
-    const auto rows = std::min<uint64_t>(end - position, batches_[batch].num_rows() - row);
-    if (rows) visit(batch, row, rows);
+  auto start = std::ranges::upper_bound(starts_, position, {}, &Start::row) - 1;
+  for (; position < end; ++start) {
+    const auto row = position - start->row;
+    const auto rows = std::min<uint64_t>(end - position, batches_[start->batch].num_rows() - row);
+    visit(start->batch, row, rows);
     position += rows;
   }
 }
@@ -2825,23 +2823,26 @@ void KeyOrder::AllocateIndex() {
   position_bits_ = row_bits_ + std::bit_width(batches_.size() - 1);
   const auto key_bits = first.bits + first.has_nulls + first.shift;
   // No later pass may need another word or a depth-first traversal.
-  const bool compact = split_ && first.packed == keys_.size() && position_bits_ + key_bits <= 64;
+  const bool compact = split_ && first.packed == keys_.size() && position_bits_ < 64 && position_bits_ + key_bits <= 64;
   std::pmr::polymorphic_allocator<Entry> wide(resource_);
   std::pmr::polymorphic_allocator<uint64_t> narrow(resource_);
-  if (!compact) entries_ = wide.allocate(count_);
-  if (!split_) return;
+  if (!split_) {
+    entries_ = wide.allocate(count_);
+    return;
+  }
   try {
     if (compact) {
       compact_ = narrow.allocate(count_);
       compact_scratch_ = narrow.allocate(count_);
     } else {
+      entries_ = wide.allocate(count_);
       scratch_ = wide.allocate(count_);
     }
     slices_ = std::pmr::polymorphic_allocator<Slice>(resource_).allocate(slices());
   } catch (const EngineError& error) {
     if (error.code() != ErrorCode::ResourceLimit) throw;
     // Without histograms keep the serial passes and their fixed offsets.
-    std::pmr::vector<uint64_t>(resource_).swap(starts_);
+    std::pmr::vector<Start>(resource_).swap(starts_);
     if (compact_) narrow.deallocate(std::exchange(compact_, nullptr), count_);
     if (compact_scratch_) narrow.deallocate(std::exchange(compact_scratch_, nullptr), count_);
     if (!entries_) entries_ = wide.allocate(count_);
@@ -2936,9 +2937,7 @@ KeyOrder::Status KeyOrder::AdvanceSlices() {
       }
     }
     if (position_ < slices()) return Status::Working;
-    std::pmr::vector<uint64_t>(resource_).swap(starts_);
-    if (batch_order_)
-      std::pmr::polymorphic_allocator<Entry>(resource_).deallocate(std::exchange(batch_order_, nullptr), batches_.size());
+    std::pmr::vector<Start>(resource_).swap(starts_);
     // Stable passes on the leading key preserve an already ordered suffix
     // within each tie. Keep the original words for any later tie breaking.
     const auto skip = total.suffix_ordered ? keys_.front().shift : 0;
@@ -2998,7 +2997,7 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& input_index, bool par
   };
   // Starts the index of rows, after putting the batches in source order if they did not arrive in it.
   const auto index_rows = [&] {
-    if (in_order_) {
+    if (in_order_ || batch_order_) {
       phase_ = Phase::Build;
     } else {
       batch_order_ = allocator.allocate(batches_.size());
@@ -3041,15 +3040,6 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& input_index, bool par
           measure |= keys_[k].measured;
         }
         split_ = parallel && count_ > kInsertionRows && count_ > quantum_;
-        if (split_) {
-          try {
-            starts_.reserve(batches_.size());
-            if (measure) ranges_.assign(slices() * keys_.size(), {UINT64_MAX, 0});
-          } catch (const EngineError& error) {
-            if (error.code() != ErrorCode::ResourceLimit) throw;
-            split_ = false;
-          }
-        }
         // Slices measure once the batches are in source order.
         if (measure && !split_) phase_ = Phase::Measure;
         else index_rows();
@@ -3095,29 +3085,44 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& input_index, bool par
       }
       case Phase::Build: {
         if (split_) {
-          for (; budget && starts_.size() < batches_.size(); --budget) {
-            const auto batch = batch_order_ ? batch_order_[starts_.size()].batch : uint32_t(starts_.size());
-            starts_.push_back(position_);
-            position_ += batches_[batch].num_rows();
+          const bool measure = std::ranges::any_of(keys_, &KeyState::measured);
+          if (!build_batch_) {
+            try {
+              starts_.reserve(batches_.size());
+              if (measure) ranges_.assign(slices() * keys_.size(), {UINT64_MAX, 0});
+            } catch (const EngineError& error) {
+              if (error.code() != ErrorCode::ResourceLimit) throw;
+              std::pmr::vector<Start>(resource_).swap(starts_);
+              split_ = false;
+              if (measure) phase_ = Phase::Measure;
+              break;
+            }
           }
-          if (starts_.size() < batches_.size()) break;
-          position_ = 0;
+          for (; budget && build_batch_ < batches_.size(); ++build_batch_, --budget) {
+            const auto batch = batch_order_ ? batch_order_[build_batch_].batch : uint32_t(build_batch_);
+            if (const auto rows = batches_[batch].num_rows()) {
+              starts_.push_back({position_, batch});
+              position_ += rows;
+            }
+          }
+          if (build_batch_ < batches_.size()) break;
           if (!ranges_.empty()) {
+            position_ = 0;
             phase_ = Phase::Measure;
             return Status::Parallel;
           }
           AllocateIndex();
           if (slices_) {
+            if (batch_order_) allocator.deallocate(std::exchange(batch_order_, nullptr), batches_.size());
             Begin({0, count_, 0, 0});
             // The first packed key sits above all the other keys in the
             // word. A 64-bit suffix is covered by the whole-word check.
             const auto shift = keys_.front().shift;
             if (shift < 64) suffix_mask_ = (uint64_t{1} << shift) - 1;
-            VisitSlice(0, [&, found = false](uint32_t batch, uint64_t, uint64_t) mutable {
-              if (!std::exchange(found, true)) first_word_ = Word({0, batch, 0}, 0, 0);
-            });
+            first_word_ = Word({0, starts_.front().batch, 0}, 0, 0);
             return Status::Parallel;
           }
+          build_batch_ = position_ = 0;
           split_ = false;  // Not enough memory for slices.
         } else if (!entries_) {
           AllocateIndex();

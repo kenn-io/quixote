@@ -208,10 +208,12 @@ class KeyOrder {
   // The batches in source order, when they did not arrive in it.
   Entry* batch_order_ = nullptr;
   Entry* batch_scratch_ = nullptr;
-  // For slices: the first row of each batch in source order and, for each slice
-  // and key, the least and greatest word that MeasureSlice found.
+  // For slices: the batches that have rows, in source order, each with the number
+  // of rows before it. And for each slice and key, the least and greatest word
+  // that MeasureSlice found.
+  struct Start { uint64_t row; uint32_t batch; };
   bool split_ = false;
-  std::pmr::vector<uint64_t> starts_;
+  std::pmr::vector<Start> starts_;
   std::pmr::vector<std::pair<uint64_t, uint64_t>> ranges_;
   Phase phase_ = Phase::Inspect;
   Range range_{};
