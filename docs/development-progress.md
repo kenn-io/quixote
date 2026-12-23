@@ -1337,6 +1337,16 @@ measured on Apple Silicon.
   statements left at least 28 KB of a 512 KiB stack.
   Limitation: a stack that the system does not know, such as a fiber's, is not
   checked.
+- `WITH RECURSIVE` runs in rounds inside one query. On a dual 64-core EPYC 7763
+  host with 8 threads, it takes 25 ms to list everyone below one manager in a tree
+  of a million people, and 190 ms to find every node that one node reaches over a
+  million edges. DuckDB 2.0.1 takes 236 and 866 ms. Weak point: each round wakes all
+  threads several times. A round with one row costs 0.04 ms with 8 threads and
+  0.3 ms with 32, so counting to 20,000 takes 0.7 s and 5.4 s, against 0.1 s in
+  DuckDB. The planner plans the last part once and expects as many rows in each
+  round as the first part has.
+  `UNION` keeps its distinct rows in memory and does not spill. Not measured on
+  Apple Silicon.
 - SQL has string subscripts and slices (`s[1]`, `s[-3:]`), `trim`, `ltrim` and
   `rtrim` with the characters to remove, `hex`, `to_hex`, `md5`, `bit_length` and
   `strlen`, and `substr` takes expressions for its start and length. A negative

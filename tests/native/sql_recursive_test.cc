@@ -65,6 +65,16 @@ void TestSubqueriesInTheLastPart(std::size_t workers) {
                                    "FROM r WHERE EXISTS (SELECT a + b FROM e WHERE e.a >= r.n AND e.b > r.n)) SELECT * FROM r");
   CHECK(Sorted(query, 0) == std::vector<Cell>({{}, 1, 2, 5}));
 }
+
+// The planner plans the last part again until the columns that start as NULL have a type. Nothing of an
+// earlier attempt may stay in the plan.
+void TestColumnsThatStartAsNull(std::size_t workers) {
+  Session session(MakeTestRuntime({.cpu_threads = workers}));
+  Execute(session, "CREATE TABLE e AS SELECT * FROM (VALUES (1), (2), (NULL)) v(a)");
+  const auto query = Plan(session, "SELECT a, (WITH RECURSIVE r(k, x, y) AS (SELECT 0, NULL, NULL UNION SELECT k + 1, y, x FROM r "
+                                   "WHERE k < 3 AND (SELECT max(k) FROM r) < 3) SELECT count(*) FROM r WHERE x = e.a) FROM e");
+  CHECK(Sorted(query, 1) == std::vector<Cell>({0, 0, 0}));
+}
 }  // namespace
 
 int main() {
@@ -72,6 +82,7 @@ int main() {
     for (const std::size_t workers : {1, 4}) {
       TestNamesAfterTheTextIsGone(workers);
       TestSubqueriesInTheLastPart(workers);
+      TestColumnsThatStartAsNull(workers);
     }
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

@@ -3543,6 +3543,25 @@ const QueryAst* InParentheses(const QueryAst& ast) {
   return sel && sel->from && sel->from->parenthesized ? sel->from->subquery.get() : nullptr;
 }
 
+// What the planner learns about subqueries while it plans for a guess holds types of that guess, so it goes
+// away again. The callers refer to what is known already, which therefore stays where it is in memory.
+class PlansForGuess {
+ public:
+  explicit PlansForGuess(PlannerState& st)
+      : st_(st), facts_(std::exchange(st.subquery_facts, {})), subqueries_(std::exchange(st.cached_uncorr_in, {})) {}
+  ~PlansForGuess() {
+    st_.subquery_facts.swap(facts_);
+    st_.cached_uncorr_in.swap(subqueries_);
+  }
+  PlansForGuess(const PlansForGuess&) = delete;
+  PlansForGuess& operator=(const PlansForGuess&) = delete;
+
+ private:
+  PlannerState& st_;
+  decltype(PlannerState::subquery_facts) facts_;
+  decltype(PlannerState::cached_uncorr_in) subqueries_;
+};
+
 // The types for the columns of a recursive query that start as a NULL without a type, given the types that its
 // last part returns for the types it is given (`plan`). Nothing if there are none.
 //
@@ -3558,21 +3577,18 @@ std::optional<std::vector<Type>> TypesOfNulls(PlannerState& st, size_t columns,
   bool one_type_error = true;
   for (const Type& guess : {Type::Int8, Type::Int32, Type::Utf8, Type::Date32, Type::Boolean}) {
     std::vector<Type> types(columns, guess);
-    const auto facts = st.subquery_facts;  // they hold types, and so do these
-    const auto subqueries = st.cached_uncorr_in;
     try {
       // A column can take the type of another one of them.
       for (size_t round = 0; round < columns + 2; ++round) {
-        auto next = plan(types);
-        st.subquery_facts = facts;
-        st.cached_uncorr_in = subqueries;
+        auto next = [&] {
+          const PlansForGuess guard(st);
+          return plan(types);
+        }();
         if (std::exchange(types, std::move(next)) != types) continue;
         settled.emplace_back(guess, types);
         break;
       }
     } catch (const EngineError& error) {
-      st.subquery_facts = facts;
-      st.cached_uncorr_in = subqueries;
       if (error.code() != ErrorCode::Type) {
         if (!other) other = std::current_exception();
       } else {
