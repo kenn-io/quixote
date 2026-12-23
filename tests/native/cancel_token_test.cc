@@ -65,6 +65,19 @@ void ADecisionRunsNoCallback() {
   CHECK(older == 11 && newer == 1);
 }
 
+// The token follows an outer one until its own work has ended. After that nothing changes it.
+void AnEndedTokenStaysAsItIs() {
+  detail::CancelSource outer;
+  detail::CancelSource running(outer.token()), ended(outer.token());
+  int calls = 0;
+  const auto callback = ended.token().OnCancel([&] { ++calls; });
+  ended.End();
+  Cancel(outer);
+  CHECK(running.token().cancelled() && !ended.token().cancelled());
+  Cancel(ended);
+  CHECK(!ended.token().cancelled() && calls == 0);
+}
+
 void TokensWithoutASourceStayQuiet() {
   const CancelToken never;
   int calls = 0;
@@ -180,6 +193,7 @@ int main() {
   try {
     CallbacksRunOnce();
     ADecisionRunsNoCallback();
+    AnEndedTokenStaysAsItIs();
     TokensWithoutASourceStayQuiet();
     TakenBackCallbacksDoNotRun();
     TakingBackWaitsForARunningCallback();

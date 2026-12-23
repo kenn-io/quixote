@@ -2,7 +2,7 @@
 type: Explanation
 title: "SQL frontend and ADBC 1.1 API design"
 description: "Design an analytical SQL frontend and ADBC 1.1 driver for Quixote."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T16:11:58Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T16:34:00Z" }
 ---
 
 # SQL frontend and ADBC 1.1 API design
@@ -156,13 +156,14 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   during planning goes through `ActiveStatement::AskHost`, which makes a cancelled
   statement fail whatever the host answers. A statement that only reads decides at its
   end whether it was cancelled, also if planning ends with an error. A query that has
-  failed keeps its own error, even if a cancel follows. One that writes decides under
-  the lock of the catalog, right before it publishes, so that a change in the catalog is
-  never reported as cancelled. A script is in the list as a whole too, for a cancel
-  between two of its statements. These are part of it, as is a statement that host code
-  runs for its answer, also on another session: their tokens count as cancelled as soon
-  as the outer one is, and a query that they run is cancelled with them. A closed
-  session or runtime starts no statement.
+  failed keeps its own error, even if a cancel follows. Any other error counts as a
+  consequence of the cancel, such as a catalog that `Close()` has dropped. One that
+  writes decides under the lock of the catalog, right before it publishes, so that a
+  change in the catalog is never reported as cancelled. A script is in the list as a
+  whole too, for a cancel between two of its statements. These are part of it, as is a
+  statement that host code runs for its answer, also on another session: until they end,
+  their tokens count as cancelled as soon as the outer one is, and a query that they run
+  is cancelled with them. A closed session or runtime starts no statement.
 - **Host functions** (`Session::RegisterFunction`): kept by case-folded name in the same
   snapshot. `host_calls.cc` takes each call out of the SELECT list, after aliases in the
   list are resolved and before GROUP BY and later clauses read it, and adds a plan step

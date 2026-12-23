@@ -22,12 +22,12 @@ struct CancelEntry {
 };
 struct CancelState {
   bool IsCancelled() const noexcept {
-    for (auto* state = this; state; state = state->outer.get())
+    for (auto* state = this; state; state = state->ended ? nullptr : state->outer.get())
       if (state->cancelled) return true;
     return false;
   }
   std::shared_ptr<const CancelState> outer;
-  std::atomic<bool> cancelled{false};
+  std::atomic<bool> cancelled{false}, ended{false};
   std::mutex mutex;  // guards what follows and the runners
   std::condition_variable returned;
   std::vector<std::shared_ptr<CancelEntry>> waiting;
@@ -42,9 +42,14 @@ CancelSource::CancelSource(const CancelToken& outer) {
 void CancelSource::Cancel(CancelledTokens& to_tell) noexcept {
   auto& state = token_.state_;
   std::lock_guard lock(state->mutex);
-  if (state->cancelled) return;
+  if (state->cancelled || state->ended) return;
   state->cancelled = true;
   state->next_to_tell = std::exchange(to_tell.first_, state);
+}
+
+void CancelSource::End() noexcept {
+  std::lock_guard lock(token_.state_->mutex);
+  token_.state_->ended = true;
 }
 
 void CancelledTokens::Tell() noexcept {

@@ -18,7 +18,8 @@ class QUIXOTE_EXPORT BindContext {
   BindContext& operator=(const BindContext&) = delete;
   // The session that plans the statement. Make the answer from it, and do not keep the session yourself.
   const Session& session() const noexcept { return session_; }
-  // Session::Cancel() and Session::Close() cancel it. The statement then fails, whatever the answer is.
+  // Session::Cancel() and Session::Close() cancel it. The statement then fails, whatever the answer is. After the
+  // statement has ended, a copy of the token does not change any more.
   const CancelToken& cancel() const noexcept { return cancel_; }
 
  private:

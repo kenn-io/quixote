@@ -4296,14 +4296,14 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& statement, Se
                                     const std::map<std::string, Query>& tables, ExecutionOptions options,
                                     const std::vector<BoundParam>& params, const std::function<bool()>& cancelled,
                                     const TableResolver& resolver, std::optional<int64_t> statement_time_us,
-                                    bool& query_started) {
+                                    bool& query_runs) {
   auto check_cancelled = [&] {
     if (cancelled()) detail::ThrowCancelled();
   };
   auto collect = [&](const Query& q, ExecutionOptions opts) -> Table {
     check_cancelled();
-    query_started = true;
     auto running = detail::QueryAccess::StartCollect(q, opts);
+    query_runs = true;
     // A cancel of this session finds the query itself. One of the session that asked for this statement does not.
     const auto on_cancel = statement.token().OnCancel(running.Canceller());
     if (cancelled()) {
@@ -4311,7 +4311,9 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& statement, Se
       (void)running.Finish();
       detail::ThrowCancelled();
     }
-    return running.Finish();
+    Table table = running.Finish();
+    query_runs = false;
+    return table;
   };
   check_cancelled();
   if (std::holds_alternative<QueryAst>(stmt.body) ||
@@ -4501,8 +4503,8 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& statement, Se
     st.table_resolver = active_resolver;
     Query planned = PlanQuery(st, *cp->query).query;
     check_cancelled();
-    query_started = true;
     auto running = hooks.write(planned, cp->path, cp->compression, cp->overwrite, options, cancelled);
+    query_runs = true;
     const auto on_cancel = statement.token().OnCancel(running.Canceller());
     if (cancelled()) running.Cancel();
     (void)running.Finish();
@@ -4520,16 +4522,16 @@ static SqlExecutionResult ExecuteOne(const detail::ActiveStatement* script, Sess
   const auto stopped = [&] { return (cancelled && cancelled()) || statement.cancelled(); };
   const bool reads = std::holds_alternative<QueryAst>(stmt.body) || std::holds_alternative<ExplainAst>(stmt.body) ||
                      std::holds_alternative<ShowTablesAst>(stmt.body) || std::holds_alternative<DescribeAst>(stmt.body);
-  bool query_started = false;
+  bool query_runs = false;
   try {
-    auto result = ExecuteAs(statement, session, stmt, tables, options, params, stopped, resolver, statement_time_us, query_started);
+    auto result = ExecuteAs(statement, session, stmt, tables, options, params, stopped, resolver, statement_time_us, query_runs);
     // One that writes has decided when it published.
     if (reads) statement.Finish();
     return result;
   } catch (...) {
-    // An error of planning can have come from a cancel. From when its query starts, the statement says itself
-    // whether it was cancelled first.
-    if (!query_started) statement.Check();
+    // A query says itself whether it was cancelled before it failed. Any other error can have come from the
+    // cancel, for example because Close() has dropped a catalog.
+    if (!query_runs) statement.Check();
     throw;
   }
 }

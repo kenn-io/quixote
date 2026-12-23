@@ -1013,16 +1013,17 @@ void CancelBetweenTheStepsOfAStatement() {
   }
 }
 
-// Cancels the session when it is destroyed.
+// Cancels or closes the session when it is destroyed.
 class CancelsWhenDropped final : public BatchSource {
  public:
-  explicit CancelsWhenDropped(Session& session) : session_(session) {}
-  ~CancelsWhenDropped() override { session_.Cancel(); }
+  explicit CancelsWhenDropped(Session& session, bool close = false) : session_(session), close_(close) {}
+  ~CancelsWhenDropped() override { close_ ? session_.Close() : session_.Cancel(); }
   const Schema& schema() const override { return kReviews; }
   std::optional<Batch> Next() override { return {}; }
   void RequestCancel() noexcept override {}
  private:
   Session& session_;
+  const bool close_;
 };
 
 // The first statement has succeeded, and the second one has not begun.
@@ -1032,6 +1033,34 @@ void CancelBetweenTwoStatementsOfAScript() {
   Fails(ErrorCode::Cancelled, [&] { f.session.Execute("DROP TABLE dropped; CREATE TABLE next AS SELECT 1 AS x"); });
   CHECK(f.session.ListTables().empty());
   f.session.Execute("CREATE TABLE next AS SELECT 1 AS x");
+  f.session.RegisterQuery("dropped", f.session.FromSource(std::make_shared<CancelsWhenDropped>(f.session, true)));
+  Fails(ErrorCode::Cancelled, [&] { f.session.Execute("DROP TABLE dropped; SELECT 1"); });
+  FAILS_WITH("session is closed", f.session.Execute("SELECT 1"));
+}
+
+// The host can keep a token for longer than the statement runs. If that has ended well, it stays so, also for
+// a statement that found the answer for another one, which is cancelled later.
+void ATokenDoesNotChangeAfterItsStatement() {
+  Fixture f;
+  Session helper(f.runtime, 16 << 20);
+  std::vector<CancelToken> tokens;
+  std::vector<CancelCallback> callbacks;
+  int told = 0;
+  helper.RegisterCatalog("own", [&](const auto& context, auto, auto) {
+    tokens.push_back(context.cancel());
+    callbacks.push_back(context.cancel().OnCancel([&] { ++told; }));
+    return context.session().FromTable(Reviews({1}, {1}));
+  });
+  f.session.RegisterCatalog("remote", [&](const auto& context, auto, auto) -> std::optional<Query> {
+    (void)helper.Sql("SELECT * FROM own.s.t");
+    helper.Execute("CREATE TABLE copied AS SELECT * FROM own.s.t");
+    f.session.Cancel();
+    CHECK(context.cancel().cancelled());
+    return std::nullopt;
+  });
+  Fails(ErrorCode::Cancelled, [&] { (void)f.session.Sql("SELECT * FROM remote.s.t"); });
+  CHECK(tokens.size() == 2 && told == 0);
+  CHECK(std::ranges::none_of(tokens, [](const auto& token) { return token.cancelled(); }));
 }
 
 // When Cancel() has returned, a script changes nothing any more, wherever it was.
@@ -1139,25 +1168,39 @@ void NoStatementMissesItsCatalog() {
   CHECK(said == "session is closed");
 }
 
-// Whenever Close() comes, a statement succeeds, was cancelled, or finds the session closed. It never says that
-// the catalog is unknown.
+// Whenever Close() comes, a statement succeeds, was cancelled, or finds the session closed when it begins. It
+// never says that the catalog is unknown.
 void CloseAtAnyTime() {
   auto runtime = MakeTestRuntime({2, 2, 64 << 20});
   for (int run = 0; run < 300; ++run) {
     Session session(runtime, 1 << 20);
-    session.RegisterCatalog("remote", [](const auto& context, auto, auto) { return context.session().FromTable(Reviews({1}, {1})); });
+    bool begun = false;
+    session.RegisterCatalog("remote", [&](const auto& context, auto, auto) {
+      begun = true;
+      return context.session().FromTable(Reviews({1}, {1}));
+    });
+    session.Execute("CREATE TABLE kept AS SELECT 2::BIGINT AS id");
     std::latch together{2};
     std::string wrong;
     std::thread planning([&] {
       together.arrive_and_wait();
       try {
-        for (int n = 0; n < 1000; ++n) (void)session.Sql("SELECT * FROM remote.s.t");
+        for (int n = 0; n < 1000; ++n) {
+          begun = false;
+          switch (run % 4) {
+            case 0: (void)session.Sql("SELECT * FROM remote.s.t"); break;
+            case 1: session.Execute("CREATE OR REPLACE TABLE copied AS SELECT * FROM remote.s.t"); break;
+            case 2: session.Execute("SELECT * FROM remote.s.t; SELECT 1; CREATE OR REPLACE TABLE copied AS SELECT 1 AS x"); break;
+            // Looks at the catalogs again after its first query.
+            case 3: session.Execute("DELETE FROM kept WHERE id IN (SELECT id FROM remote.s.t)"); break;
+          }
+        }
       } catch (const EngineError& error) {
-        if (error.code() != ErrorCode::Cancelled && std::string(error.what()) != "session is closed") wrong = error.what();
+        if (error.code() != ErrorCode::Cancelled && (begun || std::string(error.what()) != "session is closed")) wrong = error.what();
       }
     });
     together.arrive_and_wait();
-    for (int spin = 0; spin < run * 20; ++spin) std::atomic_thread_fence(std::memory_order_seq_cst);
+    for (int spin = 0; spin < run * 600; ++spin) std::atomic_thread_fence(std::memory_order_seq_cst);
     session.Close();
     planning.join();
     if (!wrong.empty()) throw std::runtime_error(wrong);
@@ -1208,6 +1251,7 @@ int main() {
       {"closed", ClosedSessionsStartNoStatement},
       {"objects", CatalogsAreObjects},                    {"script", CancelBetweenTwoStatementsOfAScript},
       {"script stops", ACancelledScriptChangesNothingMore}, {"nested knows", ANestedStatementKnowsBeforeItIsTold},
+      {"kept token", ATokenDoesNotChangeAfterItsStatement},
       {"runtime close", ClosingTheRuntimeReachesAWaitingLookup},
       {"close drops", NoStatementMissesItsCatalog},
       {"close at any time", CloseAtAnyTime},              {"listing", ListingAsksNoHost},

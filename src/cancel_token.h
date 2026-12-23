@@ -33,6 +33,8 @@ class CancelSource {
   // From now on the token is cancelled. The first call adds it to `to_tell`. Does not allocate, and can be
   // called under a lock.
   void Cancel(CancelledTokens& to_tell) noexcept;
+  // From now on the token stays as it is, whatever happens to `outer`.
+  void End() noexcept;
 
  private:
   CancelToken token_;

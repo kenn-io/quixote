@@ -42,6 +42,9 @@ ActiveStatement::ActiveStatement(const Session& session, const ActiveStatement* 
       to_tell.Tell();
     });
   std::lock_guard lock(all_.mutex_);
+  // Close() cancels the outer statement and closes the session in one step. The next statement of a script says
+  // the first of these.
+  Check();
   RuntimeAccess::CheckOpen(session);
   next_ = all_.first_;
   if (next_) next_->previous_ = this;
@@ -67,6 +70,8 @@ void ActiveStatement::Leave() noexcept {
   (previous_ ? previous_->next_ : all_.first_) = next_;
   if (next_) next_->previous_ = previous_;
   listed_ = false;
+  // Under the lock, so that nobody sees it cancelled and then not.
+  if (!cancelled()) cancel_.End();
 }
 
 void ActiveStatement::Finish() {
