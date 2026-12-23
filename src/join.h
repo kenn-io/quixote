@@ -28,6 +28,11 @@ struct JoinPlan {
   std::optional<BoundPlan> filter;
   std::vector<std::size_t> output_columns;
 };
+// Whether a join reads its build side in the order of the scan below it, although nobody
+// needs that order for the result. The join then has fewer cache misses, and it indexes
+// one or two integer keys without a hash table if they arrive sorted. But the contexts
+// wait for each other where row groups are large, and at each join on the build side.
+bool KeepsBuildOrder(const JoinPlan& plan);
 std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
     const std::vector<std::string>& left_keys, const std::vector<std::string>& right_keys,
     JoinType type, const std::optional<Expr>& filter, const std::string& suffix);

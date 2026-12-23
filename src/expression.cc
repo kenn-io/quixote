@@ -1553,9 +1553,15 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     const bool date_cast = (from == Type::Date64() && date_peer(to)) || (to == Type::Date64() && date_peer(from)) ||
                            (from == Type::Date32 && to.id() == TypeId::Timestamp) ||
                            (from.id() == TypeId::Timestamp && (to == Type::Date32 || to.is_time()));
-    const bool offset_cast = (from.is_text() && to.is_text()) || (from.is_binary() && to.is_binary());
+    // SQL writes the bytes of a BLOB as text. Expr::Cast takes them as they are, as Arrow does.
+    const bool sql_cast = (node.value & 1) != 0;
+    const bool bytes_cast = node.op == Op::Cast && ((from.is_text() && to.is_binary()) || (from.is_binary() && to.is_text()));
+    if (bytes_cast && to.is_text()) result->op = sql_cast ? Op::FormatBlob : Op::DecodeUtf8;
+    if (bytes_cast && to.is_binary() && sql_cast) result->op = Op::ParseBlob;
+    const bool offset_cast = (from.is_text() && to.is_text()) || (from.is_binary() && to.is_binary()) || bytes_cast;
     if (!scalar_cast && !parse_float64 && !number_to_text && !text_to_number && !from_boolean && !to_boolean && !temporal_text_cast && !timestamp_cast && !(node.op == Op::Cast && (date_cast || offset_cast)) && (!Numeric(left.field.type) || (node.op == Op::Cast && !Numeric(node.type))))
-      throw EngineError(ErrorCode::Type, "numeric operand required");
+      throw EngineError(ErrorCode::Type, node.op == Op::Cast ? "cannot cast " + from.ToString() + " to " + to.ToString()
+                                                             : std::string("numeric operand required"));
     if (node.op == Op::Cast && left.expr->op == Op::TypedNull) {
       result->op = Op::TypedNull;
       result->type = binding.field.type = node.type;

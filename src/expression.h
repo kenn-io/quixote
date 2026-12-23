@@ -139,6 +139,10 @@ enum class Op {
   FormatTemporal,
   ParseDecimal,
   FormatDecimal,
+  // BLOB as SQL writes it in text, and bytes that are text.
+  ParseBlob,
+  FormatBlob,
+  DecodeUtf8,
   ParseBoolean,
   CountDistinct,
   SumDistinct,
@@ -207,6 +211,8 @@ inline bool OwnsStringBytes(Op op) {
     case Op::FormatTemporal:
     case Op::Strftime:
     case Op::FormatDecimal:
+    case Op::ParseBlob:
+    case Op::FormatBlob:
     case Op::Lower:
     case Op::Upper:
     case Op::LPad:
@@ -234,6 +240,9 @@ inline bool CanFailOnARow(Op op) {
     case Op::ParseTemporal:
     case Op::ParseDecimal:
     case Op::ParseBoolean:
+    case Op::ParseBlob:
+    case Op::FormatBlob:
+    case Op::DecodeUtf8:
     case Op::DateAddDays:
     case Op::DateTrunc:
     case Op::DateAddInterval:
