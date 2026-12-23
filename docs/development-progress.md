@@ -4104,11 +4104,10 @@ Silicon.
   next note says how.
   Short batches, a partition spanning an entire batch or insufficient
   room for the pending results switch the remaining input to one reader.
-  Variable-width or nested columns and budgets below 64 MiB per context keep the
-  serial evaluator. With a spill directory the
-  ranges may take an eighth of the budget, so that 256 MiB per context are
-  needed. After a sort that did spill, the window had one reader in all cases
-  tried.
+  Nested columns and budgets below 64 MiB per context keep the serial evaluator.
+  Text columns did too, until the note on them below. With a spill directory the
+  ranges may take an eighth of the budget, so that 256 MiB per context are needed.
+  After a sort that did spill, the window had one reader in all cases tried.
 
   Under heavy load the sum without `ORDER BY` fell from 988 to 661 ms
   and from 867 to 595 ms. Voluntary context switches fell 76% and 81%.
@@ -4217,9 +4216,35 @@ Silicon.
       other frames with an open end, which includes the default frame. `RANGE` and
       `GROUPS` frames, and `EXCLUDE`. `rank`, `dense_rank`, `DISTINCT` aggregates
       and `IGNORE NULLS`. Frames, `lag` and `lead` that reach more than 32,768 rows.
-      Text and nested columns. One such function keeps the whole window there.
+      Nested columns. Functions that can write one string into many rows, such as
+      `min` of a text column. One such function keeps the whole window there.
     - A running total of an exact type could add up the totals of the ranges before
       it. A floating-point one would change its last bits.
+
+- **Text columns no longer keep a window on one thread.** One text column was
+  enough for that, even if it only passed through. The estimate of the memory for a
+  range knew fixed widths only. It now adds the text that the batches of the range
+  hold. `lag` and `lead` write each string at most once, so their input counts
+  twice. `min`, `max`, `first_value`, `last_value`, `nth_value`, and `lag` with
+  `IGNORE NULLS` can write one string into every row, so there the longest string
+  counts once for each row.
+
+  With partitions the rest of the input goes to one thread when a range does not
+  fit, as before. Without partitions there is no way back to one thread, so there
+  the functions that can repeat a string stay on it.
+
+    - **While memory is short, results leave batch by batch.** At first a range
+      without partitions kept its results until it was complete. `lag` of a text of
+      900 characters in 150,000 rows, 136 MiB in all, then failed in up to five of
+      six runs with a working limit of 150 MiB, which was enough for one thread
+      before. Now the only open range hands over each batch and waits while the
+      output is full. The same query works with 88 MiB in all runs. Twelve
+      `DECIMAL` columns had not shown this at any of 17 limits.
+    - With partitions no limit that worked before fails now, in 4 runs at each of 11
+      limits, for text as a key, as a column that passes through and as a result.
+      With 512 MiB `lag` of this text went back to one thread. With a spill
+      directory, where ranges may use an eighth of the limit, all of them did with
+      1 GiB.
 
 - **Less serial work in radix sorts (#197).** The 15M-row date and key
   sort took 40% and 48% less time in two series of seven randomized
