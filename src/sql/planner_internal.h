@@ -224,6 +224,9 @@ struct PlannerState {
   // Only the queries own a scan: this state outlives planning in CREATE TABLE AS, COPY,
   // INSERT, UPDATE and DELETE, which must not hold a file that the plan does not read.
   std::map<std::pair<std::string, std::vector<std::string>>, std::weak_ptr<detail::ScanPlan>> file_scans;
+  // What registering files has left for the first statement that reads any. Planning may ask for
+  // the same files again. PlanToRun drops all of it, so a long statement does not hold it.
+  std::unique_ptr<detail::OpenedFilesMap> left_open;
   // What this statement has found in host catalogs, by case-folded catalog, schema and
   // table. References to one table must read one query, so every planner state of a
   // statement shares this.
@@ -364,9 +367,12 @@ struct PlannedSelect {
 // Shared helper functions across planner.cc and decorrelate.cc:
 Table MakeDummyOneRowTable();
 Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<std::string>> rows);
+// `override_names` can be shorter than the columns, which then keep their other names.
 Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
                     std::vector<ColumnRef>& out_cols,
                     const std::vector<std::string>* override_names = nullptr);
+// The error for a list of names after an alias, a WITH query or a view.
+std::string TooManyNames(size_t names, size_t columns);
 
 const ColumnRef* ResolveColumn(const std::vector<ColumnRef>& cols, std::string_view qualifier,
                                std::string_view name, Position pos, bool allow_missing = false);
@@ -388,6 +394,9 @@ bool IsCurrentDateOrTimestamp(const ExprAst& ast);
 bool IsStandaloneExpr(const ExprAst& ast, bool no_columns = false);
 // With `cols`, two spellings of one of those columns are equal, as `k` and `t.k` can be.
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols = nullptr);
+// Whether two windows have the same PARTITION BY and ORDER BY, and the same frame.
+bool SameWindowKeys(const WindowAst& a, const WindowAst& b, const std::vector<ColumnRef>* cols = nullptr);
+bool SameWindowFrame(const WindowAst& a, const WindowAst& b, const std::vector<ColumnRef>* cols = nullptr);
 std::string ExprDefaultName(const ExprAst& ast, const std::vector<ColumnRef>& cols);
 // Replaces each star with the columns it selects, after EXCLUDE and REPLACE.
 std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& items,

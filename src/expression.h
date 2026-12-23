@@ -26,6 +26,7 @@ enum class Op {
   IntDivide,
   Negate,
   Cast,
+  CastPart,
   Avg,
   Min,
   Max,
@@ -334,6 +335,10 @@ struct BoundExpr {
   std::shared_ptr<const TimeFormat> time_format;  // what `text` says
   std::shared_ptr<const RegexProgram> regex;
   std::vector<TreePtr<const BoundExpr>> fields;
+  // A cast to a nested type: how to convert the elements of a list, the keys and values
+  // of a map, or what goes into each field of a struct. These read a part of the value
+  // (CastPart) and no column, so they are not among the fields.
+  std::vector<TreePtr<const BoundExpr>> part_casts;
 };
 template <typename Visit>
 void VisitColumnRefs(const BoundExpr& expr, const Visit& visit) {
@@ -402,6 +407,13 @@ BoundPlan BindSort(const BoundPlan& input, const std::vector<SortKey>& keys);
 BoundPlan BindWindow(const BoundPlan&, const std::vector<std::string>& partitions,
                      const std::vector<SortKey>& order, const std::vector<Expr>& expressions,
                      const WindowFrame& frame = {});
+// The same for expressions with different frames over the same partitions and order.
+struct FramedExpressions {
+  std::vector<Expr> expressions;
+  WindowFrame frame;
+};
+BoundPlan BindWindow(const BoundPlan&, const std::vector<std::string>& partitions,
+                     const std::vector<SortKey>& order, std::span<const FramedExpressions> calls);
 BoundPlan BindGroupBy(const BoundPlan&, const std::vector<Expr>& keys,
                       const std::vector<Expr>& aggregates);
 class TopKCutoff;

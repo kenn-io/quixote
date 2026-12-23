@@ -25,6 +25,7 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Topic :: Database",
   "Topic :: Scientific/Engineering :: Information Analysis",
 ]
@@ -45,7 +46,7 @@ dev = [
 # Windows has no system time zone database for zoneinfo, which pyarrow and duckdb use.
 interop = ["pyarrow==26.0.0", "polars==2.0.0", "duckdb==2.0.1", "adbc-driver-manager==1.13.0",
            "tzdata==2026.6; sys_platform == 'win32'"]
-release = ["cibuildwheel==4.3.5", "packaging==26.3", "delocate==0.13.0; sys_platform == 'darwin'"]
+release = ["cibuildwheel==4.4.0", "packaging==26.3", "delocate==0.13.0; sys_platform == 'darwin'"]
 wheel-test = [{include-group = "dev"}, {include-group = "interop"}, "ninja==1.13.2"]
 docs = ["zensical==0.1.1"]
 
@@ -97,14 +98,14 @@ cmake.define.CMAKE_LINKER_TYPE = "LLD"
 testpaths = ["tests/python", "tests/tools"]
 
 [tool.cibuildwheel]
-build = "cp3{11,12,13,14}-{manylinux_x86_64,macosx_arm64}"
+build = "cp3{11,12,13,14,15}-{manylinux_x86_64,macosx_arm64}"
 build-frontend = "uv"
 test-command = "python -I {project}/tests/wheel/run.py --wheel {wheel}"
 config-settings = { "build-dir" = "{project}/build/wheel/portable", "cmake.args" = "--fresh" }
 
 [tool.cibuildwheel.linux]
 archs = ["x86_64"]
-manylinux-x86_64-image = "quay.io/pypa/manylinux_2_28_x86_64@sha256:e0adf18521ad35192df733a6c62d35df7801957d24e0470238aacecfab2188a3"
+manylinux-x86_64-image = "quay.io/pypa/manylinux_2_28_x86_64@sha256:0f9ea13290d1f6b5c77cffbade29e127b0b1905a240afa4d79a18f5276c1a08d"
 container-engine = { name = "docker", disable-host-mount = true }
 repair-wheel-command = "auditwheel repair --plat manylinux_2_28_x86_64 -w {dest_dir} {wheel}"
 
