@@ -360,15 +360,24 @@ Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, co
   if (lists) {
     const auto& item = from.fields().front().type;
     Vector items;
-    if (const auto* column = value.nested_column) {
-      const auto first = StringOffset(*column, value.offset);
+    // The elements of a column are read where they are. But if a filter left few of them, these are
+    // collected first, so that the others cost neither time nor memory.
+    const auto* column = value.nested_column;
+    const auto first = column ? StringOffset(*column, value.offset) : 0;
+    if (column) {
       elements = StringOffset(*column, value.offset + count) - first;
+      uint64_t wanted = 0;
+      if (selection) each_row([&](uint64_t row) { wanted += ListSize(CellAt(from, value, row).nested); });
+      if (selection && wanted < elements / 2) column = nullptr;
+    }
+    if (column) {
       items = ColumnVector(item, column->children->columns[0], first);
       each_row([&](uint64_t row) {
         const auto start = StringOffset(*column, value.offset + row);
         nested.rows[row] = {.row = uint64_t(start - first), .size = uint64_t(StringOffset(*column, value.offset + row + 1) - start)};
       });
     } else {
+      elements = 0;
       each_row([&](uint64_t row) {
         nested.rows[row] = {.row = elements, .size = ListSize(CellAt(from, value, row).nested)};
         elements += nested.rows[row].size;

@@ -133,6 +133,18 @@ def test_sql_cast_of_a_value_that_failed(session, cast, value, kind):
     assert pa.table(session.sql(f"SELECT {cast.format(value, kind)} AS x FROM n WHERE i = 4").collect()).num_rows == 1
 
 
+def test_sql_cast_after_a_filter_reads_only_what_it_left():
+    # One list is far too long for the limit. As text, its elements would need more than 16 MB.
+    big = pa.table({"i": range(4), "l": pa.array([[1, 2], [7] * 1_000_000, None, [3]], pa.list_(pa.int64())),
+                    "m": pa.array([[(1, 2)], [(k, k) for k in range(300_000)], None, []], pa.map_(pa.int64(), pa.int64()))})
+    with make_runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime, query_memory_limit=8 << 20) as small:
+        small.register("big", big)
+        got = pa.table(small.sql("SELECT i, l::VARCHAR[] AS l, m::MAP(VARCHAR, DOUBLE) AS m FROM big WHERE i <> 1 ORDER BY i").collect())
+        assert got.to_pydict() == {"i": [0, 2, 3], "l": [["1", "2"], None, ["3"]], "m": [[("1", 2.0)], None, []]}
+        with pytest.raises(qe.ResourceLimitError):
+            small.sql("SELECT l::VARCHAR[] AS l FROM big").collect()
+
+
 def test_sql_tables_with_nested_columns(session, duck):
     for run in (session.execute, duck.execute):
         run("CREATE TABLE dst (i INTEGER, tags VARCHAR[], p STRUCT(x DOUBLE, y DATE), m MAP(VARCHAR, INTEGER))")
