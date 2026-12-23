@@ -934,6 +934,10 @@ bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<
   if (cols && (a.kind == ExprKind::Column || IsFieldAccess(a)) && (b.kind == ExprKind::Column || IsFieldAccess(b))) {
     if (const auto path = ColumnPath(a, *cols); !path.empty() && path == ColumnPath(b, *cols)) return true;
   }
+  // A field of any other value, as in l[1].a and l[1]['a']. Its type is not known here, so names that differ
+  // in case are different: a struct would take them for the same, a map not.
+  if (IsFieldAccess(a) && IsFieldAccess(b))
+    return a.args[1].text == b.args[1].text && AstStructurallyEqual(a.args[0], b.args[0], cols);
   const bool same_flag = a.kind == ExprKind::Column ? true : (a.flag == b.flag);
   if (a.kind != b.kind || !same_flag || a.flag2 != b.flag2 || a.param_index != b.param_index ||
       a.args.size() != b.args.size() || a.physical != b.physical || a.extra != b.extra ||
