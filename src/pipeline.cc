@@ -3946,7 +3946,47 @@ struct Stage {
   std::shared_ptr<SharedResult> producer;
   std::vector<std::weak_ptr<UnionWork>> branches;  // innermost first
   size_t branch_offset = 0;
+  std::shared_ptr<SharedResult> reads;  // the shared part that is its input
 };
+// Nobody reads what these stages give any more. Drops what waits there, and ends their reads.
+void StopStages(std::span<Stage> stages) {
+  for (auto& previous : stages) {
+    previous.output->stopped = true;
+    std::optional<Batch> discard;
+    std::vector<std::optional<Batch>> discard_extra;
+    bool finished;
+    {
+      std::lock_guard lock(previous.output->mutex);
+      finished = previous.output->finished;
+      previous.output->producer_blocked = false;
+      previous.output->buffered_rows = 0;
+      previous.output->extra_head = 0;
+      previous.output->extra_count = 0;
+      discard.swap(previous.output->batch);
+      discard_extra.swap(previous.output->extra);
+      previous.output->has_batch.store(false, std::memory_order_release);
+    }
+    if (auto source = previous.source_input) {
+      const auto replay = source->source_replay;
+      if (replay) {
+        replay->StopReader(*source->source);
+      } else if (previous.output->source_claimed && !finished) {
+        source->source->RequestCancel();
+      }
+    }
+  }
+}
+// A shared part runs in front of the stages that read it, so a limit above them does not stop it. Stops
+// those that have no reader left. One of them can read another one before it.
+void StopUnreadParts(std::vector<Stage>& stages) {
+  for (size_t i = stages.size(); i-- > 0;) {
+    const auto& part = stages[i];
+    if (!part.producer || part.output->finished || std::ranges::any_of(stages, [&](const Stage& stage) {
+          return stage.reads == part.producer && !stage.output->stopped && !stage.output->finished;
+        })) continue;
+    if (!part.output->stopped) StopStages(std::span(stages).subspan(part.begin, i + 1 - part.begin));
+  }
+}
 std::shared_ptr<OutputState> Channel(QueryProfiler* profiler) {
   auto channel = std::make_shared<OutputState>();
   channel->profiler = profiler;
@@ -4838,6 +4878,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto prepared = MakeStagePipeline(input, stage, destination, last && collect,
                                       contexts, limit, false, filters, std::move(groups));
     stages.push_back({std::move(prepared.invoke), destination, begin, input->source ? input : nullptr});
+    stages.back().reads = input->shared;
     input = std::make_shared<Input>((*it)->schema, destination);
   }
 }
@@ -4925,32 +4966,8 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       flush_deferred();
       if (stage.producer) result = stage.producer->Publish(query, result);
       if (stage.output->limit_reached.exchange(false)) {
-        for (auto j = stage.begin; j < i; ++j) {
-          auto& previous = (*stages)[j];
-          previous.output->stopped = true;
-          std::optional<Batch> discard;
-          std::vector<std::optional<Batch>> discard_extra;
-          bool finished;
-          {
-            std::lock_guard lock(previous.output->mutex);
-            finished = previous.output->finished;
-            previous.output->producer_blocked = false;
-            previous.output->buffered_rows = 0;
-            previous.output->extra_head = 0;
-            previous.output->extra_count = 0;
-            discard.swap(previous.output->batch);
-            discard_extra.swap(previous.output->extra);
-            previous.output->has_batch.store(false, std::memory_order_release);
-          }
-          if (auto source = previous.source_input) {
-            const auto replay = source->source_replay;
-            if (replay) {
-              replay->StopReader(*source->source);
-            } else if (previous.output->source_claimed && !finished) {
-              source->source->RequestCancel();
-            }
-          }
-        }
+        StopStages(std::span(*stages).subspan(stage.begin, i - stage.begin));
+        StopUnreadParts(*stages);
         query.Wake();
       }
       const bool published = !last && stage.output->sink_wake.exchange(false);

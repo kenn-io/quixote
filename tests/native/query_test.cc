@@ -948,6 +948,44 @@ void UnionSourceLifetime() {
   CHECK(runtime->stats().active_reserved_bytes == 0);
 }
 
+// Both joins read the stream on their right side, so it runs once in front of them. The limit is met by the
+// first input of the union, often while that stream waits.
+void LimitEndsTheReadsOfASharedPart() {
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  const auto batch = FixtureBatch(schema, {{2, 3}});
+  auto runtime = MakeTestRuntime({4, 2, 4 << 20});
+  Session session(runtime, 1 << 20);
+  const auto rows = session.FromTable(Table::FromBatches(schema, {batch}));
+  const auto semi = [](const Query& left, const Query& right) {
+    return left.Join(right, {"x"}, {"x"}, JoinType::LeftSemi);
+  };
+  int entered = 0;
+  for (int run = 0; run < 40; ++run) {
+    auto source = std::make_shared<Source>(batch, true);
+    const auto shared = session.FromSource(source);
+    const auto limited = semi(rows.UnionAll(semi(semi(rows, shared), shared)), rows).Limit(2);
+    // The limit ends the query, or only a part of it.
+    const auto query = run % 4 < 2 ? limited : limited.Select({CountRows().Alias("x")});
+    std::vector<Cell> values;
+    if (run % 2) {
+      values = Values(query.Collect());
+    } else {
+      auto stream = query.Stream();
+      while (auto next = stream.Next()) {
+        const auto more = Values(Table::FromBatches(next->schema(), {*next}));
+        values.insert(values.end(), more.begin(), more.end());
+      }
+    }
+    CHECK(values == (run % 4 < 2 ? std::vector<Cell>{2, 3} : std::vector<Cell>{2}));
+    if (source->calls) {
+      ++entered;
+      CHECK(source->cancel_calls > 0);
+    }
+  }
+  CHECK(entered > 0);
+  CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
+}
+
 void UnionRejectsPreviouslyExecutedSource() {
   const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
   auto source = std::make_shared<Source>(FixtureBatch(schema, {{2, 3}}));
@@ -2929,6 +2967,7 @@ int main() {
     SelectionGrowthBudget();
     ExpressionScratchBudget();
     UnionSourceLifetime();
+    LimitEndsTheReadsOfASharedPart();
     for (bool nested : {false, true})
       for (bool async_tail : {false, true})
         for (bool cancel : {false, true}) UnionDrainsBranchBeforeOpeningSuccessor(async_tail, cancel, nested);
