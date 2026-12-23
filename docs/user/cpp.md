@@ -2,7 +2,7 @@
 type: Guide
 title: "C++"
 description: "Use the C++20 SDK to query Arrow data."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T16:35:49Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T16:36:42Z" }
 ---
 
 # C++
@@ -126,6 +126,11 @@ you already have an Arrow C Stream of the requested columns, return
   can fail. If a query reads the table twice, the source is opened once for both. It then
   gets no hints, even if both parts have the same `WHERE`, unless both read one filtered
   `Query` that you built in C++.
+- **Size.** If you know about how many rows the table has, say so with
+  `FromSource(schema, open, {.estimated_rows = 5'000'000})`. A join keeps its smaller
+  side in memory, and Quixote assumes 10,000 rows if you say nothing. Count the whole
+  table, not what a filter leaves. A wrong number can make a query slower, but never its
+  result wrong.
 - **Waiting.** `open` and `Next()` run on an I/O thread, so a slow source does
   not stop computation. It does keep that thread from reading Parquet files.
   Raise `RuntimeOptions::io_threads` if sources wait often.

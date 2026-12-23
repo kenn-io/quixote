@@ -21,7 +21,11 @@
 #include "quixote/interchange.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
+#include "join.h"
+#include "pipeline.h"
+#include "query.h"
 #include "runtime_factory.h"
+#include "shared_subplan.h"
 #include "sql/ast.h"
 #include "table_source.h"
 #include "utf8.h"
@@ -829,6 +833,44 @@ void RequestsWithoutColumnsNeedOnlyRowCounts() {
   CHECK(count("SELECT sum(x) FROM (SELECT 2 AS x FROM events)") == Cell{200'080});
 }
 
+// A join reads its smaller side first and keeps it in memory.
+void EstimatesDecideWhichSideAJoinKeeps() {
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 16 << 20);
+  // Both tables have 100 rows, whatever they claim.
+  std::vector<Cell> ids;
+  for (int64_t i = 0; i < 100; ++i) ids.push_back(i);
+  const auto claim = [&](const std::string& name, std::optional<uint64_t> rows) {
+    const Schema schema{{{name + "_id", Type::Int64, false, {}}}, {}};
+    session.RegisterQuery(name, session.FromSource(schema, [&ids, schema](const ScanRequest& request) {
+      CHECK(request.columns == Columns{0});
+      return std::make_shared<EventSource>(std::make_shared<Log>(), schema, [&ids, schema](int call) -> std::optional<Batch> {
+        if (call) return {};
+        return FixtureBatch(schema, {ids});
+      });
+    }, {.estimated_rows = rows}));
+  };
+  constexpr uint64_t kMany = 1'000'000'000'000;
+  const struct { std::optional<uint64_t> a, b; std::string kept; } cases[]{
+      {10, kMany, "a"}, {kMany, 10, "b"},
+      {10, {}, "a"},    {{}, 10, "b"},     // unknown is more than ten
+      {kMany, {}, "b"}, {{}, kMany, "a"},  // and less than this
+      {0, 10, "a"},     {10, 0, "b"},      {UINT64_MAX, 10, "b"},
+  };
+  for (const auto& [a, b, kept] : cases) {
+    claim("a", a);
+    claim("b", b);
+    for (const std::string from : {"a JOIN b ON a_id = b_id", "b JOIN a ON a_id = b_id"}) {
+      const auto query = session.Sql("SELECT count(*) FROM " + from);
+      const auto& join = detail::QueryAccess::Data(query).input->join;
+      CHECK(join && join->right.input->schema.fields.size() == 1);
+      if (const auto& side = join->right.input->schema.fields[0].name; side != kept + "_id")
+        throw std::runtime_error(from + ": expected " + kept + ", got " + side);
+      CHECK(Values(query.Collect()) == std::vector<Cell>{100});
+    }
+  }
+}
+
 // "2:3..8" is a range of the third column, "2:3.." one without an upper end. "10:='x'" is a text
 // that a value must equal and "10:!'x'" one that it must not. "2:null" and "2:not null" stand
 // alone; beside every other condition a null cannot pass.
@@ -1224,6 +1266,7 @@ int main() {
       {"early end", SourcesEndBeforeTheQueryDoes},
       {"cancel while opening", CancelDuringOpenEndsTheQuery},
       {"same results", ResultsMatchAnInMemoryTable},
+      {"estimates", EstimatesDecideWhichSideAJoinKeeps},
       {"hints", FiltersBecomeHints},
       {"skipped rows", SkippingRowsKeepsTheAnswer},
       {"replay budget", ReplayingMoreThanTheBudgetFails},
