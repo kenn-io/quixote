@@ -1,6 +1,7 @@
 """SQL grouping forms and aggregates compared against DuckDB."""
 from decimal import Decimal
 import math
+import re
 import pyarrow as pa
 import pytest
 import quixote as qe
@@ -204,6 +205,29 @@ def test_avg_extremes_across_batches(dtype, low, high, mean):
             assert groups.column(1).to_pylist() == [mean, None, float(high)]
         assert pa.table(session.sql("SELECT avg(v) FROM t WHERE k = 3").collect()).column(0).to_pylist() == [float(high)]
         assert pa.table(session.sql("SELECT avg(v) FROM t WHERE false").collect()).column(0).to_pylist() == [None]
+
+
+@pytest.mark.parametrize("query, error, message", [
+    # A function that does not exist is the first problem, whatever its arguments are.
+    ("SELECT g, nosuch(v) FROM t GROUP BY g", NotImplementedError, "column 11: unknown SQL function: nosuch"),
+    ("SELECT g, 1 + abs(nosuch(v)) FROM t GROUP BY g", NotImplementedError, "column 19: unknown SQL function: nosuch"),
+    ("SELECT g, nosuch(abs(v)) FROM t GROUP BY g", NotImplementedError, "column 11: unknown SQL function: nosuch"),
+    ("SELECT g FROM t GROUP BY g HAVING nosuch(DISTINCT v) > 1", NotImplementedError, "unknown SQL function: nosuch"),
+    ("SELECT g, nosuch(v) FILTER (WHERE v > 1) FROM t GROUP BY g", NotImplementedError, "unknown SQL function: nosuch"),
+    ("SELECT nosuch(v) FILTER (WHERE v > 1) FROM t", NotImplementedError, "unknown SQL function: nosuch"),
+    ("SELECT g, nosuch(v) OVER () FROM t GROUP BY g", NotImplementedError, "unsupported window function: nosuch"),
+    ("SELECT nosuch(v), count(*) FROM t", NotImplementedError, "unknown SQL function: nosuch"),
+    # With one that does, the missing group key is.
+    ("SELECT g, abs(v) FROM t GROUP BY g", ValueError, "column 15: column 'v' must appear in the GROUP BY"),
+    ("SELECT g, upper(v) FROM t GROUP BY g", ValueError, "column 'v' must appear in the GROUP BY"),
+    ("SELECT g, abs(nocolumn) FROM t GROUP BY g", ValueError, "unknown column: nocolumn"),
+    ("SELECT abs(v) FILTER (WHERE v > 1) FROM t", ValueError, "FILTER is only valid on aggregate functions"),
+])
+def test_an_unknown_function_is_named_before_a_missing_group_key(query, error, message):
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        session.register("t", pa.table({"g": [1, 1, 2], "v": [1.0, 2.0, None]}))
+        with pytest.raises(error, match=re.escape(message)):
+            session.sql(query)
 
 
 def test_sum_avg_distinct_matches_duckdb():

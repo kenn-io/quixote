@@ -207,7 +207,7 @@ std::vector<Token> Tokenize(std::string_view input) {
     }
     if (i + 1 < input.size()) {
       const std::string_view two = input.substr(i, 2);
-      if (two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "::" || two == ":=" ||
+      if (two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "::" || two == "<<" || two == ">>" || two == "**" || two == ":=" ||
           two == "!~" || two == "~*" ||
           (two == "//" && !(i + 2 < input.size() && input[i + 2] == '*'))) {
         advance(); advance();
@@ -215,7 +215,7 @@ std::vector<Token> Tokenize(std::string_view input) {
         continue;
       }
     }
-    if (std::string_view("+-*/%<>=~(),.;[]:").find(static_cast<char>(c)) != std::string_view::npos) {
+    if (std::string_view("+-*/%<>=~(),.;[]:&|^").find(static_cast<char>(c)) != std::string_view::npos) {
       advance();
       tokens.push_back({TokKind::Symbol, std::string(1, static_cast<char>(c)), {}, pos, start, i});
       continue;
@@ -1269,7 +1269,7 @@ class Parser {
     const bool lateral = AtKw("lateral") && AtSym("(", 1);
     if (lateral) Advance();
     if (MatchSym("(")) {
-      if (lateral || AtQueryStart() || (AtSym("(") && LookaheadIsQuery())) {
+      if (lateral || AtQueryStart() || (AtSym("(") && LookaheadIsParenthesizedQuery())) {
         auto sub = std::make_shared<QueryAst>(ParseQuery());
         ExpectSym(")");
         auto ref = std::make_shared<TableRefAst>();
@@ -1282,7 +1282,7 @@ class Parser {
         if (AtSym("(")) ref->column_aliases = ParseColumnAliasList();
         return ref;
       }
-      // Parenthesized join tree: FROM (a JOIN b ON ...)
+      // Parenthesized join tree: FROM (a JOIN b ON ...) or FROM ((SELECT ...) a JOIN b ON ...)
       auto inner = ParseFromClause();
       ExpectSym(")");
       return inner;
@@ -1373,7 +1373,7 @@ class Parser {
   // Called right after consuming '(' when AtSym("(") is true, to distinguish a
   // parenthesized query like ((SELECT 1) UNION (SELECT 2)) from a parenthesized
   // expression, tuple, or IN-list whose first element is a scalar subquery like
-  // ((SELECT 1), b) or ((SELECT 1) + 2).
+  // ((SELECT 1), b) or ((SELECT 1) + 2), and from a join like ((SELECT 1) t JOIN u ON ...).
   bool LookaheadIsParenthesizedQuery() const {
     size_t k = 0;
     while (AtSym("(", k)) ++k;
@@ -1487,10 +1487,11 @@ class Parser {
     return ParseComparison();
   }
 
-  ExprAst ParseComparison() {
+  ExprAst ParseComparison(bool before_is = false) {
     auto left = ParsePattern();
     size_t links = 0;
     for (;;) {
+      if (before_is && (AtKw("is") || AtKw("isnull") || AtKw("notnull"))) break;
       CountChain(links, Peek().pos);
       const Position p = Peek().pos;
       if (MatchKw("isnull") || MatchKw("notnull")) {
@@ -1533,7 +1534,8 @@ class Parser {
           e.kind = ExprKind::Binary;
           e.pos = p;
           e.text = neg ? "is_not_distinct_from" : "is_distinct_from";
-          SetArgs(e, std::move(left), ParsePattern());
+          // The right side takes a comparison with it: a IS DISTINCT FROM (b = c).
+          SetArgs(e, std::move(left), ParseComparison(true));
           FinalizeExpr(e);
           left = std::move(e);
           continue;
@@ -1702,19 +1704,33 @@ class Parser {
     return left;
   }
 
+  // Parses an operator and its right side, and makes left the result.
+  QUIXOTE_OWN_FRAME void ParseOperation(ExprAst& left, ExprAst (Parser::*right)()) {
+    const auto& token = Advance();
+    ExprAst e;
+    e.kind = ExprKind::Binary;
+    e.pos = token.pos;
+    e.text = token.text == "**" ? "^" : token.text;
+    SetArgs(e, std::move(left), (this->*right)());
+    FinalizeExpr(e);
+    left = std::move(e);
+  }
+
   ExprAst ParseConcat() {
-    auto left = ParseAdd();
-    size_t links = 0;
-    while (MatchSym("||")) {
+    auto left = ParseBits();
+    for (size_t links = 0; AtSym("||");) {
       CountChain(links, Peek().pos);
-      const Position p = Peek().pos;
-      ExprAst e;
-      e.kind = ExprKind::Binary;
-      e.pos = p;
-      e.text = "||";
-      SetArgs(e, std::move(left), ParseAdd());
-      FinalizeExpr(e);
-      left = std::move(e);
+      ParseOperation(left, &Parser::ParseBits);
+    }
+    return left;
+  }
+
+  // As in DuckDB and PostgreSQL, these bind alike, from the left, and weaker than +.
+  ExprAst ParseBits() {
+    auto left = ParseAdd();
+    for (size_t links = 0; AtSym("&") || AtSym("|") || AtSym("<<") || AtSym(">>");) {
+      CountChain(links, Peek().pos);
+      ParseOperation(left, &Parser::ParseAdd);
     }
     return left;
   }
@@ -1756,24 +1772,38 @@ class Parser {
   }
 
   ExprAst ParseMul() {
-    auto left = ParseUnary();
-    size_t links = 0;
-    while (AtSym("*") || AtSym("/") || AtSym("//") || AtSym("%")) {
+    auto left = ParsePower();
+    for (size_t links = 0; AtSym("*") || AtSym("/") || AtSym("//") || AtSym("%");) {
       CountChain(links, Peek().pos);
-      const Position p = Peek().pos;
-      std::string op = Advance().text;
-      ExprAst e;
-      e.kind = ExprKind::Binary;
-      e.pos = p;
-      e.text = std::move(op);
-      SetArgs(e, std::move(left), ParseUnary());
-      FinalizeExpr(e);
-      left = std::move(e);
+      ParseOperation(left, &Parser::ParsePower);
+    }
+    return left;
+  }
+
+  // From the left, and weaker than a sign: -3 ^ 2 is 9 and 2 ^ 3 ^ 2 is 64.
+  ExprAst ParsePower() {
+    auto left = ParseUnary();
+    for (size_t links = 0; AtSym("^") || AtSym("**");) {
+      CountChain(links, Peek().pos);
+      ParseOperation(left, &Parser::ParseUnary);
     }
     return left;
   }
 
   ExprAst ParseUnary() {
+    if (AtSym("~")) {
+      // It applies to the whole sum after it: ~1 + 1 is ~(1 + 1).
+      const Position p = Advance().pos;
+      DepthGuard guard(depth_, p);
+      auto arg = ParseAdd();
+      ExprAst e;
+      e.kind = ExprKind::Unary;
+      e.pos = p;
+      e.text = "~";
+      SetArgs(e, std::move(arg));
+      FinalizeExpr(e);
+      return e;
+    }
     if (AtSym("+") || AtSym("-")) {
       const Position p = Peek().pos;
       std::string op = Advance().text;
@@ -1860,6 +1890,25 @@ class Parser {
     ExpectSym("]");
     FinalizeExpr(sub);
     return sub;
+  }
+
+  bool AtUnitTypeName() const {
+    return AtKw("timestamp_s") || AtKw("timestamp_ms") || AtKw("timestamp_us") || AtKw("timestamp_ns") || AtKw("time_ns");
+  }
+
+  // TIMESTAMP_S '...' is CAST('...' AS TIMESTAMP_S), and so for the other units.
+  QUIXOTE_OWN_FRAME ExprAst ParseUnitLiteral() {
+    ExprAst cast;
+    cast.kind = ExprKind::Cast;
+    cast.pos = Peek().pos;
+    cast.text = Advance().folded;
+    ExprAst text;
+    text.kind = ExprKind::String;
+    text.pos = cast.pos;
+    text.text = Advance().text;
+    cast.args.push_back(std::move(text));
+    FinalizeExpr(cast);
+    return cast;
   }
 
   static ExprAst IntegerAst(std::string_view text, Position p) {
@@ -2155,6 +2204,7 @@ class Parser {
       FinalizeExpr(cast);
       return cast;
     }
+    if (AtUnitTypeName() && Peek(1).kind == TokKind::String) return ParseUnitLiteral();
     // TIMESTAMP WITH TIME ZONE '...' and TIMESTAMP WITHOUT TIME ZONE '...'.
     if (AtKw("timestamp") && (AtKw("with", 1) || AtKw("without", 1)) && AtKw("time", 2) && AtKw("zone", 3) &&
         Peek(4).kind == TokKind::String) {

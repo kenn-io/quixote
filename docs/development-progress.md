@@ -1615,6 +1615,12 @@ measured on Apple Silicon.
     `FROM '...'` / `DESCRIBE '...'` literals) expand `*`, `?`, `[...]`, and `**`
     globs, and `read_parquet(?)` supports bound string parameters in ADBC
     prepared statements (#112).
+- **Math functions, bit operators and powers in SQL.** The trigonometric
+  functions, `cbrt`, `gcd`, `lcm`, `&`, `|`, `<<`, `>>`, `~` and `xor` are engine
+  operations with Python and C++ spellings, and `^` and `**` are powers. A filter
+  that uses them can be pushed into a scan, unless a row can make it fail, as in
+  `<<`, `gcd` and `lcm`. Limitations: no bit operator takes a `UBIGINT` together
+  with a signed column, and a Parquet scan does not skip row groups by them.
 - **Date functions in SQL.** `strftime`, `strptime`, `make_date` and `make_time`
   are engine operations with Python and C++ spellings. `dayname`, `last_day`,
   `epoch_ms`, `to_timestamp`, `time_bucket` and compound intervals are built from
@@ -3443,6 +3449,13 @@ rows without statistics:
   byte, DataFusion, PyArrow and our own scan lose rows. DuckDB and Polars return
   them, so an agreement with those two proves little about cut text.
 
+The page index uses the same cut. Before, one value over 256 bytes took the page
+bounds from its whole column chunk. In 6 of the 100 ClickBench files that was so
+for 79 of 4,830 chunks, all in `URL`, `Title`, `Referer` and `OriginalURL`. Now all
+of them have page bounds, and the file grows by 0.03%. In the same rows sorted by `URL`, a
+search for one URL of 457 bytes reads 0.27 instead of 2.08 MB and takes a tenth of
+the instructions. A `LIKE` filter on `URL` takes as many as before.
+
 A bound has at most 256 bytes, like those of the page index. On ClickBench a limit
 of 64 bytes would save a sixth of what the bounds add to the footer, and it would
 lose the difference between long URLs with one prefix.
@@ -4128,8 +4141,8 @@ Silicon.
   next note says how.
   Short batches, a partition spanning an entire batch or insufficient
   room for the pending results switch the remaining input to one reader.
-  Unpartitioned windows, variable-width or nested columns and budgets below
-  64 MiB per context keep the serial evaluator. With a spill directory the
+  Variable-width or nested columns and budgets below 64 MiB per context keep the
+  serial evaluator. With a spill directory the
   ranges may take an eighth of the budget, so that 256 MiB per context are
   needed. After a sort that did spill, the window had one reader in all cases
   tried.
@@ -4190,8 +4203,7 @@ Silicon.
   | `sum`, `ROWS 100 PRECEDING`, no partition | 1,593 | 187 | 1,687 | 181 |
   | `avg` of `DOUBLE`, `ROWS 1000 PRECEDING`, no partition | 1,612 | 231 | 1,568 | 194 |
 
-  A window without a partition runs on one thread and does not change here. That
-  is now the largest gap.
+  A window without a partition ran on one thread then. The next note is about it.
 
   At most one range for each context is unpublished, as before, so a slow first
   range stops the others after a while. A query with 24 results for each of 3M
@@ -4200,6 +4212,51 @@ Silicon.
   of 1 to 4 GiB, and it went from 645 to 157 ms. Under smaller limits, and with
   half of all rows in one partition, one thread evaluates the windows in both
   versions, with the same peak.
+
+- **Windows without a partition take ranges of rows.** One thread evaluated them,
+  after it had read the whole sorted input into memory. Functions whose frames
+  reach a fixed number of rows need only the rows around a range. So contexts now
+  take ranges of 32,768 rows of the sort's output, with references to the batches
+  that hold the rows before and after them. The results leave in order through the
+  list of the note above. One context works in the same way.
+
+  Median of three alternating processes in milliseconds, each the median of three
+  runs in a warm session. 15M orders on a 128-CPU Threadripper 5995WX host, `-O2`,
+  against `d8658e2b`, which is #457 on `de5af6dd`:
+
+  | Window ordered by key | 8 threads | 16 | 32 | 64 |
+  | --- | ---: | ---: | ---: | ---: |
+  | `sum`, `ROWS 100 PRECEDING` | 853 → 224 | 935 → 146 | 1,074 → 124 | 1,548 → 164 |
+  | `avg` of `DOUBLE`, `ROWS 1000 PRECEDING` | 848 → 292 | 893 → 185 | 1,046 → 169 | 1,379 → 139 |
+  | `min`, three rows either side | 756 → 215 | 822 → 135 | 1,031 → 118 | 1,526 → 162 |
+  | `row_number` | 187 → 98 | 210 → 75 | 331 → 95 | 644 → 147 |
+  | `lag` | 344 → 139 | 376 → 93 | 478 → 88 | 822 → 149 |
+
+  Partitioned windows took as many user instructions as before on one thread,
+  within 0.1%, and equal or less time on 8 to 64.
+
+    - **Floating-point results keep their bits, for any number of threads.** The
+      sum of a frame depends on the order of its additions. `FoldWindow` folds a
+      frame from two sides of a split. With `ROWS` frames of a fixed length the
+      split moves on by one row more than that length. A range starts its folds at
+      the last such split before it and drops the rows that are not its own. 330
+      random cases on 1, 2, 4 and 16 threads had the same bits as `main` on one
+      thread, with `NaN`, infinities, signed zeros and numbers that nearly cancel.
+      Without the extra rows 16 of 20 cases differed.
+    - Those rows are evaluated twice. A range has more rows where frames are long,
+      up to three times as many. With frames of 20,000 rows one thread executes 7%
+      more instructions than before.
+    - **Memory:** with a spill directory a `sum` over 4.5M rows ran in 48 MiB,
+      where one thread needed 128 MiB before and 16 threads 192 MiB. While memory
+      is short only one range is open at a time. Without one, a limit of 256 MiB
+      was enough on one thread, where 384 MiB were needed.
+    - **These stay on one thread, with all rows in memory:** running totals and
+      other frames with an open end, which includes the default frame. `RANGE` and
+      `GROUPS` frames, and `EXCLUDE`. `rank`, `dense_rank`, `DISTINCT` aggregates
+      and `IGNORE NULLS`. Frames, `lag` and `lead` that reach more than 32,768 rows.
+      Text and nested columns. One such function keeps the whole window there.
+    - A running total of an exact type could add up the totals of the ranges before
+      it. A floating-point one would change its last bits.
 
 - **Less serial work in radix sorts (#197).** The 15M-row date and key
   sort took 40% and 48% less time in two series of seven randomized

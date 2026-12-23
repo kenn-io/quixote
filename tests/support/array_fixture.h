@@ -9,6 +9,7 @@
 
 using Cell = std::optional<int64_t>;
 
+// A cell of a Float64 column holds the bits of the number, as Values() returns them.
 inline quixote::Batch FixtureBatch(const quixote::Schema& schema,
     const std::vector<std::vector<Cell>>& columns, std::size_t offset = 0,
     bool unaligned = false) {
@@ -21,7 +22,8 @@ inline quixote::Batch FixtureBatch(const quixote::Schema& schema,
   for (std::size_t c = 0; c < columns.size(); ++c) {
     CHECK(columns[c].size() == rows);
     const auto length = rows + offset;
-    const auto bytes = schema.fields[c].type == Type::Int64 ? length * 8 :
+    const bool eight_bytes = schema.fields[c].type == Type::Int64 || schema.fields[c].type == Type::Float64;
+    const auto bytes = eight_bytes ? length * 8 :
                        schema.fields[c].type == Type::Date32 ? length * 4 :
                        schema.fields[c].type.id() == TypeId::Decimal128 ? length * 16 : (length + 7) / 8;
     auto data = std::make_shared<std::vector<std::byte>>(bytes + unaligned);
@@ -32,7 +34,7 @@ inline quixote::Batch FixtureBatch(const quixote::Schema& schema,
       const auto index = offset + r;
       if (columns[c][r]) (*valid)[index / 8] |= std::byte(1 << (index % 8));
       const int64_t value = columns[c][r].value_or(0);
-      if (schema.fields[c].type == Type::Int64) std::memcpy(values + 8 * index, &value, 8);
+      if (eight_bytes) std::memcpy(values + 8 * index, &value, 8);
       else if (schema.fields[c].type.id() == TypeId::Decimal128) {
         const __int128_t decimal = value;
         std::memcpy(values + 16 * index, &decimal, 16);

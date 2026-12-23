@@ -189,6 +189,9 @@ std::string FailureMessage(const BoundExpr& expr) {
     return "insufficient padding or string expression overflow";
   if (expr.op == Op::LikeExpr) return "LIKE pattern ends with incomplete ESCAPE sequence";
   if (expr.op == Op::Chr) return "invalid Unicode code point in chr";
+  if (expr.op == Op::ShiftLeft)
+    return "left shift out of range: it would lose bits of " + expr.type.ToString() + ", or its value or count is negative";
+  if (expr.op == Op::Gcd || expr.op == Op::Lcm) return "gcd or lcm out of the range of int64";
   if (expr.op == Op::Strptime) return "strptime: a string does not match the format '" + expr.text + "'";
   if (expr.op == Op::MakeDate) return "make_date: a year, month or day is out of range";
   if (expr.op == Op::MakeTime) return "make_time: an hour, minute or second is out of range";
