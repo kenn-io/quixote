@@ -197,13 +197,16 @@ not trust the result. It needs:
 - Quixote with its own limits for memory and I/O threads
 - the same files and cores for everything in one table, and V2 files that were made from
   the V1 files beside them
+- three timed runs of each query in every round, no failed or disturbed run left in a suite, and
+  no copy of a result as another round
 - a clean checkout, and other processes on at most half a CPU of the measured socket
 - a review of the settings, kept on the branch and linked from the page
 
 `older` names a JSON file for results that say no condition themselves. Each entry in its
 `results` has the `file`, its `sha256`, the `condition`, and in `load` what we know about
 other programs during the run. An entry with `set_aside` gives the reason why a result does
-not count. A result that is not on the list is refused.
+not count. The entry of a `suite.json` also says what went wrong in that suite. A result that is
+not on the list is refused.
 
 `write` fills in the markers and draws the charts, in light and dark. The
 documentation build runs `publish_benchmarks.py check`, which fails if a page or a

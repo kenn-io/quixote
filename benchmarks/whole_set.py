@@ -43,6 +43,7 @@ from benchmarks.tpch.cpus import physical_cores, shared_machine  # noqa: E402
 # If the rounds of an engine differ by more than this, it needs another one.
 ROUND_MARGIN = 0.05
 MOST_ROUNDS = 5
+TIMED_RUNS = 3  # Of each query, in every round.
 
 OTHERS, RELEASE, MAIN = PARTS = ("others", "release", "main")
 QUIXOTE = ("quixote-sql-open", "quixote-sql", "quixote-sql-open-keys", "quixote")
@@ -146,7 +147,7 @@ def data_directory(data: str, files: str) -> Path:
     return Path("build") / (name + ("-v2" if files == "v2" else ""))
 
 
-def commands(todo: list[Cell], number: int, out: Path, lock: Path, machine: Machine, runs: int = 3) -> list[tuple[str, list[str]]]:
+def commands(todo: list[Cell], number: int, out: Path, lock: Path, machine: Machine, runs: int = TIMED_RUNS) -> list[tuple[str, list[str]]]:
     """One round of these cells: for each suite the part that it belongs to, and its command."""
     by_threads: dict[tuple, list[Cell]] = {}
     for cell in todo:
@@ -216,7 +217,7 @@ def missing(checkouts: dict[str, Path], out: Path, wanted: list[Cell]) -> list[s
     return found
 
 
-def measure(wanted: list[Cell], checkouts: dict[str, Path], out: Path, lock: Path, machine: Machine, runs: int = 3) -> list[str]:
+def measure(wanted: list[Cell], checkouts: dict[str, Path], out: Path, lock: Path, machine: Machine, runs: int = TIMED_RUNS) -> list[str]:
     """Run the suites until these cells are complete. Returns what is still missing."""
     memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     for number in range(1, MOST_ROUNDS + 1):

@@ -31,21 +31,22 @@ TIMES = {"duckdb": 200.0, CACHED: 150.0, OPENED: 100.0, "quixote": 90.0}
 
 def write_suite(directory: Path, runs: dict[tuple[str, int], float | list[float]], *, clickbench: bool = False, clients: dict | None = None,
                 options: dict | None = None, condition: str | None = WARM_SESSION, first_core: int = 0, other_cpus: float = 0.01,
-                turns: list[float] | None = None, version: str = "1.0",
+                turns: list[float] | None = None, version: str = "1.0", timed_runs: int = 3,
                 temporary: str = "ext4", commit: str = MAIN, **changes) -> None:
     """One suite in which every query of a run takes the given time, or the given samples."""
     directory.mkdir(parents=True, exist_ok=True)
     records, named = [], {"condition": condition} if condition else {}
     for (engine, threads), ms in runs.items():
-        samples = ms if isinstance(ms, list) else [ms] * 3
-        middle = sorted(samples)[1]
+        samples = ms if isinstance(ms, list) else [ms] * timed_runs
+        middle = sorted(samples)[len(samples) // 2]
         queries = [{"query": f"Q{n:02d}", "status": "pass", "median_ms": middle, "samples_ms": samples,
                     **({"peak_working_bytes": 300 << 20} if engine == OPENED else {}),
                     # Ten seconds each, during which other programs used that many CPUs.
                     **({} if turns == [] else {"turn": {"wall_s": 10.0, "cpu_s": 9.0, "other_cpu_s": 10 * (turns[n] if turns and n < len(turns) else 0.0)}}),
                     **({"register_ms": [ms / 10 for ms in samples]} if condition == FIRST_RUN else {})}
                    for n in (range(43) if clickbench else range(1, 23))]
-        raw = json.dumps({**named, "engine": engine, "version": version, "threads": threads, "runs": 3, "queries": queries,
+        # Real results differ in every time. These differ in where they are.
+        raw = json.dumps({**named, "written_to": "/".join(directory.parts[-4:]), "engine": engine, "version": version, "threads": threads, "runs": timed_runs, "queries": queries,
                           "total_median_ms": len(queries) * middle,
                           "settings": {"options": CONFIGURATIONS[engine].options if engine in CONFIGURATIONS and options is None else options}}).encode()
         name = result_name(engine, threads, condition) if condition else f"{engine}-{threads}t.json"
@@ -61,7 +62,7 @@ def write_suite(directory: Path, runs: dict[tuple[str, int], float | list[float]
     reads = {engine: {"threads": 64, "most_footers": {"count": 2 if engine == "duckdb" else 1, "query": "Q21", "file": "x"}}
              for engine, _ in runs if engine.startswith(("duckdb", "quixote"))}
     suite = {**named, "source": {"commit": commit, "dirty": False}, "host": HOST, "dataset_sha256": "a" * 64, "manifest_sha256": "1" * 64,
-             "timed_runs": 3, "pin": "physical", "numa_node": 0, "io_threads": "default", "memory_limit": "default", "runs": records,
+             "timed_runs": timed_runs, "pin": "physical", "numa_node": 0, "io_threads": "default", "memory_limit": "default", "runs": records,
              "client_checks": checks if clients is None else clients, "file_reads": reads,
              **({"benchmark": "clickbench"} if clickbench else {"data_scale": "100"}), **changes}
     (directory / "suite.json").write_text(json.dumps(suite))
@@ -242,7 +243,8 @@ def test_a_missing_query_or_a_wrong_answer_is_refused(data: Path, edit, message:
 @pytest.mark.parametrize("suite, message", [
     ({"condition": None}, "does not say whether it is a first run or a warm session"),
     ({"dataset_sha256": "c" * 64}, "did not read the same files"),
-    ({"timed_runs": 3, "runs": {(OPENED, 64): 100.0}, "memory_limit": "16 GiB"}, "with limits of ours"),
+    ({"timed_runs": 2}, "did not read the same files as often"),
+    ({"runs": {(OPENED, 64): 100.0}, "memory_limit": "16 GiB"}, "with limits of ours"),
     ({"runs": {(OPENED, 64): 100.0}, "commit": "e" * 40}, "neither the release 0.5.1 nor main"),
     ({"pin": "none"}, "not bound to cores"),
     ({"options": {"older": "setting"}}, "other settings than benchmarks/engines.py"),
@@ -280,6 +282,29 @@ def test_v2_files_have_to_come_from_the_v1_files_beside_them(data: Path):
     for path in (data / "set").rglob("tpch-100-v2/*/suite.json"):
         change(path.parent, lambda suite: suite["rewrite"].update(source_manifest_sha256="2" * 64))
     with pytest.raises(ValueError, match="not made from the v1 files"):
+        publish.collect(data)
+
+
+def test_a_copied_result_is_no_other_round(data: Path):
+    shutil.copytree(round_of(data), data / "copy")
+    describe(data, "copy")
+    with pytest.raises(ValueError, match=r"copy has a copy of \S+ from set/warm-session/tpch-100-v1/others-round-1"):
+        publish.collect(data)
+
+
+@pytest.mark.parametrize("clickbench", [False, True])
+@pytest.mark.parametrize("status", ["failed", "disturbed", "timed_out"])
+def test_a_run_without_a_result_stops_the_page_although_other_rounds_are_enough(data: Path, status: str, clickbench: bool):
+    write_suite(data / "new", {(CACHED, 64): 150.5}, clickbench=clickbench)
+    change(data / "new", lambda suite: suite["runs"].append({"engine": "chdb", "threads": 64, "status": status}))
+    describe(data, "new")
+    with pytest.raises(ValueError, match=rf"no result for chdb at 64 threads \({status}\); run the suite again"):
+        publish.collect(data)
+
+
+def test_a_release_is_not_compared_with_itself(data: Path, monkeypatch):
+    monkeypatch.setattr(publish, "same_engine", lambda commit, other: True)
+    with pytest.raises(ValueError, match="is the same engine as the release 0.5.1"):
         publish.collect(data)
 
 
@@ -496,6 +521,17 @@ def test_charts_tell_engines_apart_and_refuse_what_does_not_fit():
     texts = [(float(node.get("x")), float(node.get("y")), node.text) for node in svg.iter(f"{SVG}text")]
     assert {text for _, _, text in texts} >= set(draw.COLORS)
     assert all(x + 5 * len(text) < draw.WIDTH and y < float(svg.get("height")) for x, y, text in texts)
+
+
+def test_every_round_times_each_query_three_times(data: Path, monkeypatch, capsys):
+    describe(data)
+    (data / "published.toml").write_text((data / "published.toml").read_text().replace('["set"]', '["short"]'))
+    write_suite(data / "short", {(CACHED, 64): 150.0}, timed_runs=1)
+    with pytest.raises(ValueError, match="short timed each query 1 times and not 3"):
+        publish.collect(data)
+    monkeypatch.setattr(sys, "argv", ["publish_benchmarks.py", "accept", str(data / "short")])
+    publish.main()  # A trial may be short.
+    assert "Accepted" in capsys.readouterr().out
 
 
 def test_single_results_are_checked_before_a_set_is_complete(data: Path, monkeypatch, capsys):

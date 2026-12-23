@@ -38,7 +38,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 from benchmarks.conditions import FIRST_RUN, TITLES, WARM_SESSION, condition_of, older_results, read_report  # noqa: E402
 from benchmarks.engines import CONFIGURATIONS, configurations_of, ran_as_configured  # noqa: E402
 from benchmarks.tpch.cpus import busiest_stretch  # noqa: E402
-from benchmarks.whole_set import MACHINES, QUIXOTE, RELEASE, ROUND_MARGIN, SHOWN, TPCH_ONLY, cells, rounds_needed  # noqa: E402
+from benchmarks.whole_set import MACHINES, QUIXOTE, RELEASE, ROUND_MARGIN, SHOWN, TIMED_RUNS, TPCH_ONLY, cells, rounds_needed  # noqa: E402
 import draw_benchmarks as draw  # noqa: E402
 import render_benchmark_charts as charts  # noqa: E402
 
@@ -113,6 +113,10 @@ def _load(directory: Path, older: dict[str, dict]) -> dict:
     loaded = (charts._load_single_clickbench if clickbench else charts._load_single_scaling)(directory, older=older)
     host = suite["host"]
     machine = MACHINES[host["cpu_model"], host["visible_cpus"]]
+    # The list of older results says what went wrong in their suites.
+    if bad := [f"{run['engine']} at {run['threads']} threads ({run['status']})" for run in suite["runs"] if run.get("status", "ok") != "ok"]:
+        if not suite["older"]:
+            raise ValueError(f"{directory} has no result for {', '.join(bad)}; run the suite again")
     if suite["pin"] != "physical" and not charts._is_macos_suite(suite):
         raise ValueError(f"{directory}: the engines were not bound to cores, so nobody can say how many they had")
     if any(report.get("summary", {}).get("simd_ok") is False for series in loaded["reports"].values() for report in series.values()):
@@ -176,6 +180,8 @@ def collect(data: Path) -> dict:
     # Someone who knows the other engines has to have looked at how we ran them.
     if not (data / spec["review"]).read_text().strip():
         raise ValueError(f"{spec['review']} is empty")
+    if same_engine(spec["main"], f"v{spec['release']}"):
+        raise ValueError(f"main at {spec['main']} is the same engine as the release {spec['release']}, so there is nothing to compare")
     older = older_results(data / spec["older"]) if "older" in spec else {}
     directories: list[Path] = []
     for name in spec["rounds"]:
@@ -189,6 +195,7 @@ def collect(data: Path) -> dict:
     reads: dict[str, dict] = {}
     cores: dict[tuple[str, int], list[int]] = {}
     versions: dict[str, str] = {}
+    copies: dict[str, str] = {}
     for directory in directories:
         name, loaded = directory.relative_to(data).as_posix(), _load(directory, older)
         suite, (benchmark, machine, condition, _) = loaded["suite"], loaded["table"].split("/")
@@ -197,6 +204,12 @@ def collect(data: Path) -> dict:
                                                     "source_manifest": None, "engines": {}})
         if (suite["dataset_sha256"], suite["timed_runs"]) != (table["dataset_sha256"], table["timed_runs"]):
             raise ValueError(f"{name} did not read the same files as often as the other rounds of {loaded['table']}")
+        if suite["timed_runs"] < TIMED_RUNS:
+            raise ValueError(f"{name} timed each query {suite['timed_runs']} times and not {TIMED_RUNS}")
+        for record in loaded["records"]:
+            # Two runs never take the same time for every query.
+            if (first := copies.setdefault(record["sha256"], name)) != name:
+                raise ValueError(f"{name} has a copy of {record['result']} from {first}, which is no other round")
         for field, value in (("manifest", suite.get("manifest_sha256")), ("source_manifest", (suite.get("rewrite") or {}).get("source_manifest_sha256"))):
             table[field] = table[field] or value
         for threads, cpus in loaded["placements"].items():
