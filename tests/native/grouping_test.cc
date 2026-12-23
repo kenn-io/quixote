@@ -3113,18 +3113,23 @@ void PartitionedKeptNumbers() {
   auto runtime = MakeTestRuntime({2, 1, 64 << 20});
   Session session(runtime, 48 << 20);
   const auto v = Col("v"), o = Col("o");
-  const auto wide = v.Cast(Type::Decimal128(38, 0)).Multiply(Lit(int64_t{1} << 62)).Multiply(Lit(int64_t{16}));
+  // More than 64 bits.
+  const auto wide = [](const Expr& e) {
+    return e.Cast(Type::Decimal128(18, 0)).Multiply(LitDecimal("36893488147419103232"));
+  };
   const auto high = v.TryCast(Type::UInt64).Multiply(LitUInt64(uint64_t{1} << 60));
   const auto result = session.FromSource(std::make_shared<BatchesSource>(Table::FromBatches(schema, {batch, batch, batch})))
       .GroupBy({Col("k")}, {v.ArgMin(o).Alias("least"), v.First({{"o"}}).Alias("first"),
                             v.First({{"o", true, true}}).Alias("last"), high.ArgMax(o).Alias("high"),
-                            wide.ArgMin(o.Cast(Type::Float64)).Equal(wide.Min()).Alias("lowest"), CountRows().Alias("n")})
+                            wide(v).ArgMin(o.Cast(Type::Float64)).Alias("wide"), CountRows().Alias("n")})
+      .Select({Col("k"), Col("least"), Col("first"), Col("last"), Col("high"),
+               Col("wide").Equal(wide(Col("least"))).Alias("wide"), Col("n")})
       .Collect({.max_contexts = 2, .profile = true});
   CHECK(!kPartitionedGrouping || HasSpan(result.profile(), "GroupBy.RadixBuild"));
   CHECK(!kPartitionedGrouping || HasSpan(result.profile(), "GroupBy.RadixDrain"));
   CHECK(SortedTextRows(result) == (std::vector<std::vector<std::string>>{
       {"<NULL>", "<NULL>", "I:-1", "I:-1", "<NULL>", "<NULL>", "I:6"},
-      {"S:a", "I:10", "I:10", "I:9", "I:-8070450532247928832", "I:0", "I:9"},
+      {"S:a", "I:10", "I:10", "I:9", "I:-8070450532247928832", "I:1", "I:9"},
       {"S:b", "I:6", "<NULL>", "I:6", "I:6917529027641081856", "I:1", "I:6"},
       {"S:c", "<NULL>", "<NULL>", "<NULL>", "<NULL>", "<NULL>", "I:3"}}));
 }
