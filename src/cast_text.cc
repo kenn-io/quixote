@@ -164,4 +164,60 @@ size_t FormatDecimal(Int128 value, int scale, char* out) {
 size_t FormatFloat(double value, char* out) { return FormatShortest(value, out); }
 size_t FormatFloat(float value, char* out) { return FormatShortest(value, out); }
 
+namespace {
+int HexDigit(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  return c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+}  // namespace
+
+std::optional<size_t> ParsedBlobSize(std::string_view text) {
+  size_t size = text.size();
+  for (size_t i = 0; i < text.size(); ++i) {
+    if (static_cast<unsigned char>(text[i]) >= 0x80) return std::nullopt;
+    if (text[i] != '\\') continue;
+    if (text.size() - i < 4 || text[i + 1] != 'x' || HexDigit(text[i + 2]) < 0 || HexDigit(text[i + 3]) < 0) return std::nullopt;
+    size -= 3;
+    i += 3;
+  }
+  return size;
+}
+
+void ParseBlob(std::string_view text, char* out) {
+  for (size_t i = 0; i < text.size(); ++i) {
+    if (text[i] != '\\') {
+      *out++ = text[i];
+      continue;
+    }
+    *out++ = static_cast<char>(HexDigit(text[i + 2]) << 4 | HexDigit(text[i + 3]));
+    i += 3;
+  }
+}
+
+namespace {
+bool StandsForItself(char c) { return c >= 32 && c < 127 && c != '\\' && c != '\'' && c != '"'; }
+}  // namespace
+
+size_t FormattedBlobSize(std::string_view bytes) {
+  size_t size = 0;
+  for (const char c : bytes) size += StandsForItself(c) ? 1 : 4;
+  return size;
+}
+
+void FormatBlob(std::string_view bytes, char* out) {
+  constexpr char digits[] = "0123456789ABCDEF";
+  for (const char c : bytes) {
+    if (StandsForItself(c)) {
+      *out++ = c;
+      continue;
+    }
+    const auto byte = static_cast<unsigned char>(c);
+    *out++ = '\\';
+    *out++ = 'x';
+    *out++ = digits[byte >> 4];
+    *out++ = digits[byte & 15];
+  }
+}
+
 }  // namespace quixote::detail
