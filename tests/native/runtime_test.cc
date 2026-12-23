@@ -203,11 +203,19 @@ void CancellationHookAllowsUnrelatedCompletion() {
 }
 
 // Another thread cancels two queries, and the hook of the first one keeps it busy. So the hook of
-// the second one is due, and runs in the first other thread that cleans up. Every worker must be
-// in the body of a task meanwhile, because the end of a task cleans up.
+// the second one is due, and runs in the first other thread that cleans up. This keeps the I/O worker
+// busy. The CPU worker must be in the body of a task, because the end of a task cleans up.
 class DueHook {
  public:
-  explicit DueHook(const std::shared_ptr<Runtime>& runtime) : session_(runtime, 4096) {
+  explicit DueHook(const std::shared_ptr<Runtime>& runtime) : session_(runtime, 4096), reading_(runtime, 4096) {
+    reader_ = RuntimeAccess::Start(reading_, [&, started = false](QueryState& state, std::size_t index) mutable {
+      if (std::exchange(started, true)) return InvokeResult::Finished;
+      state.StartIO(index, [&] { read_(); });
+      return InvokeResult::Waiting;
+    });
+    read_.entered.wait();
+  }
+  void Cancel() {
     const auto idle = [](QueryState&, std::size_t) { return InvokeResult::Waiting; };
     first_ = RuntimeAccess::Start(session_, idle, {}, [&] { busy_(); });
     second_ = RuntimeAccess::Start(session_, idle, {}, [&] { thread_ = std::this_thread::get_id(); });
@@ -217,6 +225,8 @@ class DueHook {
   ~DueHook() {
     busy_.release.count_down();
     canceller_.join();
+    read_.release.count_down();
+    reader_->Wait();
     for (const auto& query : {first_, second_}) (void)Failed(query, ErrorCode::Cancelled);
   }
   bool Ran() const { return thread_.load() != std::thread::id(); }
@@ -225,10 +235,10 @@ class DueHook {
   void Wait() { CHECK(Failed(second_, ErrorCode::Cancelled) && Ran()); }
 
  private:
-  Session session_;
-  ControlledCall busy_;
+  Session session_, reading_;
+  ControlledCall busy_, read_;
   std::atomic<std::thread::id> thread_{};
-  std::shared_ptr<QueryState> first_, second_;
+  std::shared_ptr<QueryState> first_, second_, reader_;
   std::thread canceller_;
 };
 
@@ -246,7 +256,7 @@ void TaskBodyRunsNoHook() {
       return InvokeResult::Finished;
     })->Wait();
     auto idle = RuntimeAccess::Start(stopped, [](QueryState&, std::size_t) { return InvokeResult::Waiting; });
-    std::optional<DueHook> hook;
+    std::optional<DueHook> hook(std::in_place, runtime);
     ControlledCall body;
     bool ran_inside = true, ran_after = false;
     std::shared_ptr<QueryState> started;
@@ -269,13 +279,13 @@ void TaskBodyRunsNoHook() {
           break;
         case Call::Cancel: stopped.Cancel(); break;
       }
-      ran_inside = hook->RanHere();  // An I/O task that ends meanwhile may run it.
+      ran_inside = hook->RanHere();
       if (call == Call::Cancel) return InvokeResult::Ready;  // The hook runs before the next turn.
       state.Wake();
       return InvokeResult::Finished;
     }, {}, {}, 2);
     body.entered.wait();
-    hook.emplace(runtime);
+    hook->Cancel();
     body.release.count_down();
     query->Wait();
     hook->Wait();
@@ -298,20 +308,21 @@ void OutsideFreeRunsNoHook() {
     return InvokeResult::Finished;
   })->Wait();
   ControlledCall body;
-  auto busy = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
-    body();
-    return InvokeResult::Finished;
-  });
-  body.entered.wait();
   {
     DueHook hook(runtime);
+    auto busy = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+      body();
+      return InvokeResult::Finished;
+    });
+    body.entered.wait();
+    hook.Cancel();
     held = {};
     const bool ran = hook.RanHere();
     body.release.count_down();
     hook.Wait();
     CHECK(!ran);
+    busy->Wait();
   }
-  busy->Wait();
 }
 
 // A call that hands out memory or frees it can also find that a waiting query no longer fits. No task of that
