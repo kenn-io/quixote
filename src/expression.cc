@@ -1831,15 +1831,8 @@ bool CanFail(const BoundExpr& e) {
     case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Negate: case Op::Divide:
     case Op::Less: case Op::LessEqual: case Op::Equal: case Op::NotEqual: case Op::IsDistinctFrom:
     case Op::And: case Op::Or: case Op::Not: case Op::IsNull: case Op::IsNotNull:
-    case Op::IfElse: case Op::SimpleCase: case Op::NullIf: case Op::Coalesce: case Op::Greatest: case Op::Least:
-    case Op::Between: case Op::InExprs: case Op::IsIn:
-    case Op::StartsWith: case Op::EndsWith: case Op::Contains: case Op::Like: case Op::Length: case Op::ByteLength:
-    case Op::Year: case Op::Month: case Op::Day: case Op::Hour: case Op::Minute: case Op::Second:
-    case Op::Quarter: case Op::Week: case Op::DayOfWeek: case Op::IsoDayOfWeek: case Op::DayOfYear:
-    case Op::BitwiseAnd: case Op::BitwiseOr: case Op::BitwiseXor: case Op::BitwiseNot: case Op::ShiftRight:
-    case Op::MathFunction: case Op::Atan2: case Op::IsNan: case Op::IsInfinite: case Op::IsFinite:
+    case Op::IfElse: case Op::SimpleCase: case Op::NullIf: case Op::Between: case Op::InExprs:
       return false;
-    case Op::Floor: case Op::Ceil: case Op::Round: case Op::Trunc: return !e.type.is_floating();
     case Op::Modulo: return !e.type.is_floating() && !NeverZero(*e.right);
     case Op::IntDivide: {
       if (!NeverZero(*e.right)) return true;
@@ -1859,7 +1852,8 @@ bool CanFail(const BoundExpr& e) {
       const auto value = PossibleRange(*e.left), fits = IntegerRange(e.type);
       return value.first < fits.first || value.second > fits.second;
     }
-    default: return true;
+    // Those from YEAR to ParseBoolean share one kernel, which has an error bitmap only for these.
+    default: return e.op < Op::Year || e.op > Op::ParseBoolean || CanFailOnARow(e.op);
   }
 }
 

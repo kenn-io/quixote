@@ -12,6 +12,8 @@ SUM = "k + k"
 CASE = "CASE WHEN k > 5 THEN k - 3 ELSE k + 4 END"
 # These operators can fail, but not with these operands.
 CHECKED = "abs((k + k) % 1000) // 3 + CAST(k % 100 AS TINYINT) + k % nullif(k % 7, 0)"
+# These give NaN or infinity where they have no result.
+MATHS = "k + sign(sqrt(k) + ln(k) + log10(k) + log2(k) + exp(k) + power(k, 2))"
 
 
 def after(step):
@@ -23,6 +25,7 @@ EXPECTED = {
     SUM: [2**60, 2 * 2**60, 3 * 2**60],
     CASE: after(lambda k: k - 3 if k > 5 else k + 4),
     CHECKED: after(lambda k: 2 * k % 1000 // 3 + k % 100 + k % (k % 7) if k % 7 else None),
+    MATHS: [1 + LEVELS, 2 + LEVELS, 3 + LEVELS],
 }
 
 
