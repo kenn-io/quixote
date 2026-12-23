@@ -252,6 +252,13 @@ Query Query::Window(std::vector<std::string> partition_by, std::vector<SortKey> 
     return detail::BindWindow(plan, partitions, order, values, frame);
   }));
 }
+Query detail::QueryAccess::Window(const Query& query, std::vector<std::string> partitions, std::vector<SortKey> order,
+                                  std::vector<FramedExpressions> calls) {
+  return Query(QueryData::Derive(query.data_, [partitions = std::move(partitions), order = std::move(order),
+                                               calls = std::move(calls)](const auto& plan) {
+    return BindWindow(plan, partitions, order, calls);
+  }));
+}
 Query detail::QueryAccess::Call(const Query& query, std::shared_ptr<const HostFunction> function,
                                 std::vector<Expr> arguments, std::string name) {
   return Query(QueryData::Derive(query.data_, [function = std::move(function), arguments = std::move(arguments),

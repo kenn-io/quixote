@@ -9,8 +9,10 @@
 #include "runtime.h"
 #include "scan_predicate.h"
 #include "shared_subplan.h"
+#include "window.h"
 #include "quixote/error.h"
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstring>
 #include <limits>
@@ -1706,19 +1708,50 @@ std::vector<std::string> UniqueOutputNames(std::vector<std::string> names) {
   return names;
 }
 
-// Apply Window stages to `rel` for collected WindowBindings starting at `start`.
+// Adds the windows from `start` on to `rel`. Functions over the same partitions and order share a
+// sort, whatever their frames are. So do totals of whole partitions with functions that order them.
 void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<WindowBinding>& windows, size_t start = 0) {
-  if (start >= windows.size()) return;
-  // Execute each window binding (or group bindings sharing identical spec).
+  struct Function {
+    const WindowBinding* binding;
+    bool whole = false;  // Has no order of its own, and takes the whole partition in that of others.
+  };
+  using Functions = std::vector<Function>;
+  std::vector<Functions> stages;
   for (size_t i = start; i < windows.size(); ++i) {
-    const auto& wb = windows[i];
+    const auto same = std::ranges::find_if(stages, [&](const auto& stage) {
+      return SameWindowKeys(*stage.front().binding->spec, *windows[i].spec, &rel.columns);
+    });
+    if (same == stages.end()) stages.push_back({{&windows[i]}});
+    else same->push_back({&windows[i]});
+  }
+  for (auto& totals : stages) {
+    const auto& spec = *totals.front().binding->spec;
+    if (spec.partition_by.empty() || !spec.order_by.empty()) continue;
+    const auto ordered = std::ranges::find_if(stages, [&](const auto& stage) {
+      return !stage.empty() && !stage.front().binding->spec->order_by.empty() &&
+             std::ranges::equal(stage.front().binding->spec->partition_by, spec.partition_by, [&](const auto& a, const auto& b) {
+               return AstStructurallyEqual(a, b, &rel.columns);
+             });
+    });
+    if (ordered == stages.end()) continue;
+    std::erase_if(totals, [&](const Function& function) {
+      if (function.binding->spec->frame) return false;
+      const auto plan = detail::BindWindow(*detail::QueryAccess::Data(rel.query).plan, {}, {}, {function.binding->win_expr}).upstream;
+      if (!detail::IgnoresOrder(plan->upstream->schema, plan->window->functions[0])) return false;
+      ordered->push_back({function.binding, true});
+      return true;
+    });
+  }
+  std::erase_if(stages, [](const auto& stage) { return stage.empty(); });
+  for (const auto& stage : stages) {
+    const auto& keys = *stage.front().binding->spec;
     std::vector<std::string> part_names;
     std::vector<SortKey> order_keys;
     std::vector<Expr> pre_proj;
     for (const auto& c : rel.columns) pre_proj.push_back(Col(c.physical));
     bool added_temp = false;
 
-    for (const auto& pe : wb.spec->partition_by) {
+    for (const auto& pe : keys.partition_by) {
       auto bv = BindExpr(st, pe, rel.columns);
       if (bv.is_untyped_null) bv = DefaultUntypedNull(st, std::move(bv), Type::Int32);
       if (detail::ExprAccess::Get(bv.expr).op == detail::Op::Column) {
@@ -1731,7 +1764,7 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
       }
     }
     std::optional<Type> order_type;
-    for (const auto& oe : wb.spec->order_by) {
+    for (const auto& oe : keys.order_by) {
       auto bv = BindExpr(st, oe.expr, rel.columns);
       if (bv.is_untyped_null) bv = DefaultUntypedNull(st, std::move(bv), Type::Int32);
       if (!order_type) order_type = bv.type;
@@ -1745,10 +1778,45 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
       }
       order_keys.push_back({std::move(col_name), oe.descending, oe.nulls_first});
     }
-    auto frame = BindWindowFrame(st, *wb.spec, rel.columns, order_type);
     if (added_temp) rel.query = rel.query.Select(std::move(pre_proj));
-    rel.query = rel.query.Window(std::move(part_names), std::move(order_keys), {wb.win_expr}, std::move(frame));
-    rel.columns.push_back({"", "", wb.physical, detail::FoldAscii(wb.physical), wb.physical, wb.result_type, true, true});
+
+    // Without partitions one function that needs a single thread would keep the others there too.
+    // Those of each kind get a window, which costs one more sort.
+    std::array<Functions, 2> parts;
+    for (const auto& function : stage) {
+      bool ranges = false;
+      if (part_names.empty() && stage.size() > 1) {
+        const auto& binding = *function.binding;
+        const auto plan = detail::BindWindow(*detail::QueryAccess::Data(rel.query).plan, part_names, order_keys,
+                                             {binding.win_expr}, BindWindowFrame(st, *binding.spec, rel.columns, order_type)).upstream;
+        ranges = detail::RunsOnRanges(plan->upstream->schema, *plan->window);
+      }
+      parts[ranges ? 0 : 1].push_back(function);
+    }
+    for (const auto& part : parts) {
+      if (part.empty()) continue;
+      std::vector<Functions> frames;
+      for (const auto& function : part) {
+        const auto same = std::ranges::find_if(frames, [&](const auto& frame) {
+          return frame.front().whole == function.whole &&
+                 SameWindowFrame(*frame.front().binding->spec, *function.binding->spec, &rel.columns);
+        });
+        if (same == frames.end()) frames.push_back({function});
+        else same->push_back(function);
+      }
+      std::vector<detail::FramedExpressions> calls;
+      for (const auto& frame : frames) {
+        auto& call = calls.emplace_back();
+        call.frame = frame.front().whole ? WindowFrame{WindowFrame::Unit::Range, std::nullopt, std::nullopt}
+                                         : BindWindowFrame(st, *frame.front().binding->spec, rel.columns, order_type);
+        for (const auto& function : frame) call.expressions.push_back(function.binding->win_expr);
+      }
+      rel.query = detail::QueryAccess::Window(rel.query, part_names, order_keys, std::move(calls));
+      for (const auto& frame : frames)
+        for (const auto& [binding, whole] : frame)
+          rel.columns.push_back({"", "", binding->physical, detail::FoldAscii(binding->physical), binding->physical,
+                                 binding->result_type, true, true});
+    }
     if (added_temp) {
       std::vector<Expr> clean;
       for (const auto& c : rel.columns) clean.push_back(Col(c.physical));
