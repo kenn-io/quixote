@@ -2372,18 +2372,28 @@ size_t SortColumn(const Schema& schema, const std::string& name) {
 }  // namespace
 
 BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& partitions,
-                     const std::vector<SortKey>& order, const std::vector<Expr>& expressions,
-                     const WindowFrame& frame) {
-  if (expressions.empty()) throw EngineError(ErrorCode::Invalid, "window requires expressions");
+                     const std::vector<SortKey>& order, const std::vector<Expr>& expressions, const WindowFrame& frame) {
+  const FramedExpressions calls{expressions, frame};
+  return BindWindow(input, partitions, order, {&calls, 1});
+}
+
+BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& partitions,
+                     const std::vector<SortKey>& order, std::span<const FramedExpressions> calls) {
+  if (std::ranges::all_of(calls, [](const auto& call) { return call.expressions.empty(); }))
+    throw EngineError(ErrorCode::Invalid, "window requires expressions");
   auto projected = StageInput(input);
   const auto source = BindInput(input.schema);
   auto result = BindInput(input.schema);
   auto window = std::make_shared<WindowPlan>();
   std::vector<Type> order_types;
   for (const auto& key : order) order_types.push_back(input.schema.fields[SortColumn(input.schema, key.name)].type);
-  const auto bound_frame = BindFrame(frame, order_types);
-  for (const auto& expression : expressions) {
-    const auto& alias = ExprAccess::Get(expression);
+  std::vector<std::pair<const Expr*, std::shared_ptr<const BoundFrame>>> framed;
+  for (const auto& [expressions, frame] : calls) {
+    const auto bound = BindFrame(frame, order_types);
+    for (const auto& expression : expressions) framed.emplace_back(&expression, bound);
+  }
+  for (const auto& [expression, bound_frame] : framed) {
+    const auto& alias = ExprAccess::Get(*expression);
     if (alias.op != Op::Alias || alias.name.empty())
       throw EngineError(ErrorCode::Invalid, "window outputs require an alias");
     const auto& node = *alias.left;
