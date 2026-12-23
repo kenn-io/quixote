@@ -219,7 +219,11 @@ Read `Runtime::stats()` after a query finishes. In the returned `MemoryStats`,
 `peak_working_bytes` is the most working memory in use at once,
 `peak_reserved_bytes` is the largest total of active query reservations, and
 `peak_held_bytes` is the most memory held by callers. Each peak covers the
-lifetime of the runtime.
+lifetime of the runtime. `kept_bytes` is the freed memory that the runtime keeps
+now for its next queries. Set `RuntimeOptions::kept_memory_limit` to change how
+much it may keep, or to zero to keep none. See
+[memory between queries](python.md#memory-between-queries) for the default and
+for when the memory goes back.
 
 ## Exchange Arrow data
 

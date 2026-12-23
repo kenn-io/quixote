@@ -28,9 +28,16 @@ struct Avx2 {
         -1, -1, -1, -1, -1, -1, static_cast<char>(0xf0 - 1), static_cast<char>(0xe0 - 1), static_cast<char>(0xc0 - 1));
     return _mm256_subs_epu8(v, most);
   }
+  static Vec AtLeast(Vec v, uint8_t b) { return _mm256_cmpeq_epi8(_mm256_max_epu8(v, Splat(b)), v); }
+  static Vec Equal(Vec v, uint8_t b) { return _mm256_cmpeq_epi8(v, Splat(b)); }
+  // As signed numbers the bytes 80 to BF are the smallest.
+  static Vec Continuation(Vec v) { return _mm256_cmpgt_epi8(Splat(0xc0), v); }
   static bool AnyHighBit(Vec v) { return _mm256_movemask_epi8(v) != 0; }
   static bool Any(Vec v) { return !_mm256_testz_si256(v, v); }
 };
 }
-bool ValidUtf8Avx2(const uint8_t* data, size_t size) noexcept { return utf8_block::Valid<Avx2>(data, size); }
+bool ValidUtf8Avx2(const uint8_t* data, size_t size, size_t readable) noexcept { return utf8_block::Valid<Avx2>(data, size, readable); }
+bool ValidPlainStringsAvx2(const uint8_t* page, const uint32_t* offsets, size_t count, size_t end, size_t limit) noexcept {
+  return utf8_block::ValidPlain<Avx2>(page, offsets, count, end, limit);
+}
 }

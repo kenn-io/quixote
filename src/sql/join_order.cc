@@ -87,32 +87,6 @@ JoinType FlipJoinType(JoinType type) {
 
 namespace {
 
-ExprAst MakeBinaryAst(std::string op, ExprAst lhs, ExprAst rhs, Position pos) {
-  ExprAst out;
-  out.kind = ExprKind::Binary;
-  out.pos = pos;
-  out.text = std::move(op);
-  out.args = {std::move(lhs), std::move(rhs)};
-  return out;
-}
-
-ExprAst CombineAnd(const std::vector<const ExprAst*>& list) {
-  ExprAst cur = *list[0];
-  for (size_t i = 1; i < list.size(); ++i) {
-    cur = MakeBinaryAst("and", std::move(cur), *list[i], list[i]->pos);
-  }
-  return cur;
-}
-
-ExprAst CombineOr(std::vector<ExprAst> list) {
-  ExprAst cur = std::move(list[0]);
-  for (size_t i = 1; i < list.size(); ++i) {
-    const Position pos = list[i].pos;
-    cur = MakeBinaryAst("or", std::move(cur), std::move(list[i]), pos);
-  }
-  return cur;
-}
-
 ExprAst MakePhysicalColAst(const ColumnRef& col, Position pos) {
   ExprAst ast;
   ast.kind = ExprKind::Column;
@@ -418,7 +392,9 @@ std::vector<OrLeafFilters> ExtractOrLeafFilters(PlannerState& st,
         all_have_remaining = false;
         break;
       }
-      ExprAst arm_expr = CombineAnd(rem);
+      std::vector<ExprAst> terms;
+      for (const ExprAst* term : rem) terms.push_back(*term);
+      ExprAst arm_expr = CombineTerms("and", std::move(terms));
       bool dup = false;
       for (const auto& prev : remaining_arms) {
         if (AstStructurallyEqual(prev, arm_expr)) { dup = true; break; }
@@ -426,7 +402,7 @@ std::vector<OrLeafFilters> ExtractOrLeafFilters(PlannerState& st,
       if (!dup) remaining_arms.push_back(std::move(arm_expr));
     }
     if (all_have_remaining && !remaining_arms.empty()) {
-      out[leaf].filters.push_back(CombineOr(std::move(remaining_arms)));
+      out[leaf].filters.push_back(CombineTerms("or", std::move(remaining_arms)));
     }
   }
 
@@ -1117,6 +1093,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
   for (size_t i = 0; i < n; ++i) saved_leaf_cols[i] = leaves[i].columns;
 
   auto materialize = [&](auto&& self, int node_id) -> Relation {
+    detail::CheckStack();
     auto& node = tree_nodes[node_id];
     if (node.is_leaf) return std::move(leaves[node.leaf_idx]);
 

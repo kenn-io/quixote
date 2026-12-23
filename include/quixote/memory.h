@@ -15,5 +15,7 @@ struct MemoryStats {
   uint64_t spilled_bytes = 0;
   uint64_t peak_spilled_bytes = 0;
   uint64_t total_spilled_bytes = 0;
+  // Freed memory that the runtime keeps for its next queries.
+  uint64_t kept_bytes = 0;
 };
 }  // namespace quixote

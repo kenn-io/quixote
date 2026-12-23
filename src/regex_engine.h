@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <array>
+#include <cstddef>
 #include <memory>
 #include <memory_resource>
 #include <optional>
@@ -28,13 +29,16 @@ class RegexMatcher {
                    std::pmr::string& scratch, std::string_view& result);
 
  private:
+  // Holds up to 20 capture positions. Only the program's own are ever set, so do
+  // not clear the rest. As bytes, they may be copied unset when a queue grows.
   struct Thread {
+    Thread() noexcept {}
     int pc;
-    std::array<size_t, 20> slots;
+    alignas(size_t) std::array<std::byte, 20 * sizeof(size_t)> slots;
   };
   using Queue = std::pmr::vector<Thread>;
   bool Find(std::string_view text, size_t start, bool existence_only);
-  void Add(Queue& queue, int pc, const std::array<size_t, 20>& slots,
+  void Add(Queue& queue, int pc, const void* slots,
            std::string_view text, size_t pos, size_t nslots);
   void IndexSuffixes(std::string_view text);
   const RegexProgram& program_;

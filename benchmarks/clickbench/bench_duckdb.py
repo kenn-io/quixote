@@ -18,7 +18,6 @@ import argparse
 from pathlib import Path
 import sys
 import tempfile
-import warnings
 
 import duckdb
 import pyarrow as pa
@@ -27,11 +26,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from benchmarks import duckdb_client
 from benchmarks.clickbench import harness
+from benchmarks.engines import CONFIGURATIONS, configurations_of
 from benchmarks.clickbench.spec import query_sql
-
-
-warnings.filterwarnings("ignore", message="Arrow output on a DB-API result")
 
 
 def main() -> None:
@@ -41,26 +39,26 @@ def main() -> None:
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--queries", help="Comma-separated query numbers or ranges, e.g. 0-10,20,28")
     parser.add_argument("--memory-limit", help="DuckDB memory_limit, e.g. 64GB (default: DuckDB's own)")
-    parser.add_argument("--parquet-metadata-cache", action="store_true",
-                        help="Set parquet_metadata_cache so repeated queries reuse Parquet footers")
+    parser.add_argument("--configuration", choices=configurations_of("duckdb"), default="duckdb",
+                        help="Settings from benchmarks/engines.py")
     parser.add_argument("--allow-failures", action="store_true")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
 
     data_dir = args.data_dir.resolve()
+    options = CONFIGURATIONS[args.configuration].options
     hits_glob = harness.hits_parquet_glob(data_dir).replace("'", "''")
     with tempfile.TemporaryDirectory(prefix="clickbench-duckdb-") as scratch:
-        config = {"threads": str(args.threads), "temp_directory": scratch,
-                  "parquet_metadata_cache": args.parquet_metadata_cache}
+        config = {"threads": str(args.threads), "temp_directory": scratch}
         if args.memory_limit:
             config["memory_limit"] = args.memory_limit
         with duckdb.connect(":memory:", config=config) as con:
+            for name, value in options.items():
+                con.execute(f"SET {name} = {value}")
             con.execute(f"CREATE VIEW hits AS SELECT * FROM read_parquet('{hits_glob}')")
 
             def execute(qid: int) -> pa.Table:
-                # con.sql() binds the query, and fetching from it binds it again.
-                # The warning is about one extra copy of the result.
-                return con.execute(query_sql(qid, byte_length_fn="STRLEN")).to_arrow_table()
+                return duckdb_client.fetch(con, query_sql(qid, byte_length_fn="STRLEN"))
 
             records = harness.time_queries(
                 data_dir,
@@ -72,14 +70,13 @@ def main() -> None:
             )
 
     report = harness.build_report(
-        engine="duckdb-metadata-cache" if args.parquet_metadata_cache else "duckdb",
+        engine=args.configuration,
         version=duckdb.__version__,
         data_dir=data_dir,
         threads=args.threads,
         runs=args.runs,
         records=records,
-        settings={"memory_limit": args.memory_limit,
-                  "parquet_metadata_cache": args.parquet_metadata_cache},
+        settings={"memory_limit": args.memory_limit, "options": options},
     )
     harness.write_report(report, args.out)
 

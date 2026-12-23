@@ -809,7 +809,7 @@ def test_comment_says_faster_or_slower_in_words() -> None:
     assert mixed.improved_queries == ["Q01"]
     md = pr_smoke.render_comment(mixed)
     assert "### TPC-H smoke (SF 100, 16t): 1 query slower (total 19.6% faster)\n" in md
-    assert "- **Total median:** 4.50 s -> 3.62 s (**880 ms / 19.6% faster**)" in md
+    assert "- **Total, mean of the rounds:** 4.50 s -> 3.62 s (**880 ms / 19.6% faster**)" in md
     assert "- **Peak working memory:** 512 MiB -> 512 MiB (no change)" in md
     assert "- **Queries flagged slower:** Q02" in md
     assert "- **Queries flagged faster:** Q01" in md
@@ -1135,7 +1135,9 @@ def test_run_paired_comparison_with_clickbench_reuses_build_combines_verdict_and
         clickbench_queries="0,32",
     )
     assert builds == ["base", "head"]
-    assert cb_calls == [("base", True), ("head", True), ("head", True), ("base", True)]
+    # ClickBench differs after its two rounds, so it gets five more. TPC-H does not.
+    assert [name for name, _ in cb_calls] == ["base", "head", "head", "base"] * 3 + ["base", "head"]
+    assert all(no_warmup for _, no_warmup in cb_calls)
     assert res.status == "slower"
     assert res.clickbench is not None
     assert res.clickbench.status == "slower"
@@ -1144,7 +1146,7 @@ def test_run_paired_comparison_with_clickbench_reuses_build_combines_verdict_and
     md = pr_smoke.render_comment(res)
     assert "### PR smoke (TPC-H SF 100 + ClickBench, 16t): slower (TPC-H total no change, ClickBench total 22.7% slower)" in md
     assert "#### TPC-H (SF 100, 2 interleaved rounds)" in md
-    assert "#### ClickBench (partitioned-100, 2 interleaved rounds)" in md
+    assert "#### ClickBench (partitioned-100, 7 interleaved rounds)" in md
     assert "2 MiB spill" in md
     assert "<details><summary>All 2 ClickBench queries</summary>" in md
 
@@ -1226,7 +1228,8 @@ def test_run_paired_comparison_with_clickbench_reuses_build_combines_verdict_and
         clickbench_rounds=2,
         clickbench_queries="0-2,1-3,Q01",
     )
-    assert overlap_specs == ["0,1,2,3"] * 4
+    # The spike moves the mean of two rounds by 5%, so five more follow and show it for what it is.
+    assert overlap_specs == ["0,1,2,3"] * 14
     assert res_overlap.status == "no_regression"
     assert res_overlap.clickbench is not None
     assert res_overlap.clickbench.status == "no_regression"
@@ -1298,14 +1301,14 @@ def test_confirm_retest_clears_transient_regression_and_confirms_real_regression
         }
 
     # Case A: TPC-H Q03 spikes during initial pass while Q01 improves and total stays within 5%.
-    # Confirmation retest runs ONLY Q03 and finds it flat -> clears Q03 and verdict becomes "1 query faster".
+    # Confirmation retest runs only these two, clears Q03 and confirms Q01 -> verdict becomes "1 query faster".
     tpch_calls: list[tuple[str, str | None]] = []
 
     def fake_tpch_transient(wt: Path, *args: Any, **kwargs: Any) -> tuple[dict[str, Any], float]:
         q_arg = kwargs.get("queries")
         tpch_calls.append((wt.name, q_arg))
-        if q_arg == "3":
-            return _eval_report({"Q03": 1000.0}), 0.02
+        if q_arg == "3,1":
+            return _eval_report({"Q03": 1000.0, "Q01": 1500.0 if wt.name == "base" else 1200.0}), 0.02
         if wt.name == "base":
             return _eval_report({"Q01": 1500.0, "Q03": 1000.0, "Q09": 10000.0}), 0.02
         return _eval_report({"Q01": 1200.0, "Q03": 1150.0, "Q09": 10000.0}), 0.02
@@ -1322,16 +1325,16 @@ def test_confirm_retest_clears_transient_regression_and_confirms_real_regression
         confirm_rounds=3,
         expected_queries=None,
     )
-    assert [q for _, q in tpch_calls if q == "3"] == ["3"] * 6
+    assert [q for _, q in tpch_calls] == [None] * 6 + ["3,1"] * 6
     assert res_cleared.status == "faster"
     assert res_cleared.regressed_queries == []
-    assert res_cleared.unconfirmed_regressed_queries == ["Q03"]
+    assert res_cleared.unconfirmed_queries == ["Q03"]
     assert res_cleared.improved_queries == ["Q01"]
     assert res_cleared.confirm_rounds == 3
     md_cleared = pr_smoke.render_comment(res_cleared)
     assert "### TPC-H smoke (SF 100, 16t): 1 query faster (total 1.2% faster)\n" in md_cleared
     assert "- **Retest cleared:** Q03 (did not reproduce on 3-round retest)" in md_cleared
-    assert "- **Queries flagged faster:** Q01" in md_cleared
+    assert "- **Queries flagged faster:** Q01 (confirmed on 3-round retest)" in md_cleared
 
     # Case B: ClickBench Q16 genuinely regresses (total < 5%); retest confirms Q16 and keeps verdict "1 query slower".
     monkeypatch.setattr(pr_smoke, "_run_eval_once", lambda *a, **kw: (_eval_report({"Q01": 1000.0}), 0.02))
@@ -1365,7 +1368,7 @@ def test_confirm_retest_clears_transient_regression_and_confirms_real_regression
     assert res_confirmed.status == "slower"
     assert res_confirmed.clickbench is not None
     assert res_confirmed.clickbench.regressed_queries == ["Q16"]
-    assert res_confirmed.clickbench.unconfirmed_regressed_queries == []
+    assert res_confirmed.clickbench.unconfirmed_queries == []
     assert res_confirmed.clickbench.confirm_rounds == 3
     md_confirmed = pr_smoke.render_comment(res_confirmed)
     assert "1 query slower (TPC-H total no change, ClickBench total 1.8% slower)" in md_confirmed
@@ -1391,6 +1394,110 @@ def test_confirm_retest_clears_transient_regression_and_confirms_real_regression
     assert res_no_confirm.clickbench is not None
     assert res_no_confirm.clickbench.confirm_rounds == 0
     assert res_no_confirm.status == "slower"
+
+
+@pytest.mark.parametrize("base, head, verdict", [
+    # Round totals of two comments that called an unrelated change slower and faster.
+    ([14.90, 14.56, 14.60], [15.39, 15.66, 15.23], None),
+    ([15.77, 15.64, 15.56], [14.83, 14.55, 15.61], None),
+    # A real improvement, which three rounds are enough for.
+    ([28.52, 27.79, 28.02], [23.11, 22.78, 23.77], "faster"),
+    # Eight rounds: 4% stand out from a scatter of 1% but not of 5%. Beyond doubt but below 3% is no verdict.
+    ([10.0, 10.1, 9.9, 10.0, 10.1, 9.9, 10.0, 10.0], [10.4, 10.5, 10.3, 10.4, 10.5, 10.3, 10.4, 10.4], "slower"),
+    ([10.0, 10.5, 9.5, 10.0, 10.5, 9.5, 10.0, 10.0], [10.4, 10.9, 9.9, 10.4, 10.9, 9.9, 10.4, 10.4], None),
+    ([10.0] * 8, [10.2] * 8, None),
+    # One round has no scatter to compare with.
+    ([10.0], [12.0], None),
+])
+def test_total_verdict_needs_more_than_the_scatter_of_the_rounds(
+    base: list[float], head: list[float], verdict: str | None
+) -> None:
+    assert pr_smoke._total_verdict(base, head, 3.0) == verdict
+    opposite = {"slower": "faster", "faster": "slower", None: None}[verdict]
+    assert pr_smoke._total_verdict(head, base, 3.0) == opposite
+
+
+def test_comment_gives_the_change_that_the_verdict_is_about() -> None:
+    # Each query has one slow round on head, never the same one. The medians of the queries are faster
+    # on head, but every round as a whole is slower.
+    base = [_eval_report({"Q01": 1000.0, "Q02": 1000.0, "Q03": 1000.0})] * 3
+    head = [_eval_report({f"Q0{q}": 1700.0 if q == slow else 950.0 for q in (1, 2, 3)}) for slow in (1, 2, 3)]
+    result = pr_smoke.compare_round_reports(
+        base, head, base_sha="b" * 40, head_sha="a" * 40, host="linux-x86_64", threads=16, pinned=True,
+        expected_queries=None,
+    )
+    assert result.total_status == "slower"
+    assert [q.head_ms for q in result.queries] == [950.0] * 3
+    md = pr_smoke.render_comment(result)
+    assert "3 interleaved rounds" in md and ": slower (total 20.0% slower)\n" in md
+    assert "- **Total, mean of the rounds:** 3.00 s -> 3.60 s (**600 ms / 20.0% slower**)" in md
+
+
+def test_more_rounds_decide_when_the_first_ones_differ(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "manifest.json").write_text(json.dumps({"scale": "100"}), encoding="utf-8")
+    monkeypatch.setattr(pr_smoke.tpch_cpus, "busy_cpu_seconds", lambda cpus: 0.0)
+    monkeypatch.setattr(pr_smoke.tpch_cpus, "wait_until_quiet", lambda *a, **kw: 0.01)
+    monkeypatch.setattr(pr_smoke, "prepare_worktree_and_build", lambda *a, **kw: None)
+
+    def compare(base: list[float], head: list[float]) -> tuple[pr_smoke.SmokeResult, list[str]]:
+        left, order = {"base": list(base), "head": list(head)}, []
+
+        def fake_eval(wt: Path, *args: Any, **kwargs: Any) -> tuple[dict[str, Any], float]:
+            order.append(wt.name)
+            report = _eval_report({"Q01": left[wt.name].pop(0)})
+            return {**report, "machine_other_cpus": 20.0 if wt.name == "base" else 5.0}, 0.02
+
+        monkeypatch.setattr(pr_smoke, "_run_eval_once", fake_eval)
+        return pr_smoke.run_paired_comparison(
+            tmp_path, tmp_path / "work", data_dir, base_sha="b" * 40, head_sha="a" * 40,
+            pin="none", rounds=3, confirm_rounds=0, expected_queries=None,
+        ), order
+
+    # Close after three rounds: no more, whatever would come.
+    close, order = compare([1000, 1010, 990], [1020, 1010, 1030])
+    assert close.status == "no_regression" and len(order) == 6
+
+    # 5% apart after three rounds, as in a comment on an unrelated change. Five more alternating rounds
+    # do not bear it out, and the comment says how far the rounds of one and the same build lie apart.
+    spread = [1000, 1020, 990, 1040, 1030, 1050, 1010, 1040]
+    chance, order = compare(spread, [1050, 1060, 1045, 1000, 1010, 1030, 1020, 1000])
+    assert order == ["base", "head", "head", "base"] * 4
+    assert chance.status == "no_regression" and chance.total_status is None and chance.rounds == 8
+    md = pr_smoke.render_comment(chance)
+    assert "8 interleaved rounds" in md
+    assert (
+        "- **Noise:** rounds of the base lie up to 6.1% (TPC-H) apart; "
+        "other work kept 12.5 CPUs of the whole machine busy\n"
+    ) in md
+
+    # The same difference in every round.
+    real, _ = compare(spread, [x * 1.08 for x in spread])
+    assert real.status == "slower" and real.total_status == "slower"
+
+
+def test_faster_queries_are_retested_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "manifest.json").write_text(json.dumps({"scale": "100"}), encoding="utf-8")
+    monkeypatch.setattr(pr_smoke.tpch_cpus, "busy_cpu_seconds", lambda cpus: 0.0)
+    monkeypatch.setattr(pr_smoke.tpch_cpus, "wait_until_quiet", lambda *a, **kw: 0.01)
+    monkeypatch.setattr(pr_smoke, "prepare_worktree_and_build", lambda *a, **kw: None)
+
+    def fake_eval(wt: Path, *args: Any, **kwargs: Any) -> tuple[dict[str, Any], float]:
+        if kwargs.get("queries") == "1":
+            return _eval_report({"Q01": 1500.0}), 0.02
+        return _eval_report({"Q01": 1500.0 if wt.name == "base" else 1300.0, "Q09": 20000.0}), 0.02
+
+    monkeypatch.setattr(pr_smoke, "_run_eval_once", fake_eval)
+    result = pr_smoke.run_paired_comparison(
+        tmp_path, tmp_path / "work", data_dir, base_sha="b" * 40, head_sha="a" * 40,
+        pin="none", rounds=3, confirm_rounds=3, expected_queries=None,
+    )
+    assert result.status == "no_regression" and result.improved_queries == []
+    assert result.unconfirmed_queries == ["Q01"]
+    assert "- **Retest cleared:** Q01 (did not reproduce on 3-round retest)" in pr_smoke.render_comment(result)
 
 
 def test_poll_once_skips_non_engine_prs_without_benchmarking(tmp_path: Path) -> None:

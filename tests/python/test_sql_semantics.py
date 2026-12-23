@@ -164,9 +164,9 @@ def test_outer_column_beside_an_aggregate_in_a_correlated_subquery(session):
 
 @pytest.mark.parametrize(("sql", "error"), [
     ("SELECT 1 WHERE missing_identifier > 0", ValueError),
-    ("SELECT first(v) FROM (VALUES (1)) t(v)", NotImplementedError),
+    ("SELECT first(DISTINCT v ORDER BY v) FROM (VALUES (1)) t(v)", NotImplementedError),
     ("SELECT " + "NOT " * 129 + "TRUE", ValueError),
-    ("SELECT " + " OR ".join(["TRUE"] * 1002), ValueError),
+    ("SELECT 1" + " + 1" * 1001, ValueError),
     ("SELECT k FROM o WHERE EXISTS (SELECT count(*) FROM i WHERE i.k = o.k AND missing_column)", ValueError),
     ("SELECT k, (SELECT val FROM i WHERE i.k = o.k HAVING TRUE) AS r FROM o", ValueError),
     ("SELECT c.k FROM (VALUES (1)) a(k) LEFT JOIN (VALUES (1)) b(k) ON a.k = b.k CROSS JOIN (VALUES (2)) c(k) "
@@ -178,7 +178,7 @@ def test_outer_column_beside_an_aggregate_in_a_correlated_subquery(session):
     ("SELECT p FROM t WHERE EXISTS (SELECT missing FROM si WHERE si.k = p)", ValueError),
     ("SELECT k FROM o WHERE 1 IN (SELECT count(*) FROM i WHERE i.k = o.k ORDER BY missing)", ValueError),
     ("SELECT k FROM o WHERE EXISTS (SELECT i.k FROM i WHERE i.k = o.k ORDER BY 2)", ValueError),
-], ids=["unknown-column", "first", "not-depth", "or-chain", "exists-binds",
+], ids=["unknown-column", "first", "not-depth", "add-chain", "exists-binds",
         "having-ungrouped-inner", "ambiguous-after-pushdown", "exists-order-binds", "exists-ungrouped",
         "inner-ambiguity-not-outer", "exists-aggregate-order", "exists-select-list", "in-aggregate-order",
         "exists-ordinal"])
@@ -367,12 +367,14 @@ def test_review_sql_semantics_regressions():
         lin = pa.table(s.sql(f"SELECT {d_expr} AS d, {c_expr} AS c").collect())
         assert lin.to_pydict() == {"d": [True], "c": [1]}
 
-        # Composed parenthesized OR chains exceed effective AST depth cleanly
-        deep = "TRUE"
+        # Chains in parentheses add up to one depth. AND and OR do not nest, however long.
+        deep, wide = "1", "FALSE"
         for _ in range(5):
-            deep = "(" + deep + (" OR TRUE" * 300) + ")"
+            deep = "(" + deep + (" + 1" * 300) + ")"
+            wide = "(" + wide + (" OR FALSE" * 300) + ")"
         with pytest.raises(ValueError, match="depth limit"):
             s.sql(f"SELECT {deep}")
+        assert pa.table(s.sql(f"SELECT {wide} AS f, {wide} OR TRUE AS t").collect()).to_pylist() == [{"f": False, "t": True}]
 
 
 def test_insert_converts_values_like_cast(session):

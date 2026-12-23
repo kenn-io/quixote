@@ -12,6 +12,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import render_benchmark_charts as charts
+from benchmarks.clickbench.suite import DEFAULT_ENGINES
+from benchmarks.engines import CONFIGURATIONS
 
 
 def _write_clickbench_suite(
@@ -62,6 +64,7 @@ def _write_clickbench_suite(
                 "total_median_ms": round(sum(q["median_ms"] for q in queries), 3),
                 "summary": {"passed": 43, "failed": 0, "total": 43},
                 "queries": queries,
+                **({"settings": {"options": CONFIGURATIONS[engine].options}} if engine in CONFIGURATIONS else {}),
             }
             fname = f"{engine}-{threads}t.json"
             raw = (json.dumps(report, indent=2) + "\n").encode()
@@ -99,6 +102,14 @@ def _write_clickbench_suite(
     }
     (directory / "suite.json").write_text(json.dumps(suite, indent=2) + "\n")
     return directory
+
+
+def test_the_engines_of_a_default_sweep_can_be_drawn(tmp_path: Path) -> None:
+    sweep = _write_clickbench_suite(tmp_path / "sweep", engines=tuple((engine, "1.0", 250.0) for engine in DEFAULT_ENGINES))
+    data = charts.load_clickbench(sweep)
+    assert set(data["totals"]) == {"quixote-sql", "duckdb", "datafusion", "chdb"}
+    for svg in (charts.render_clickbench_scaling_svg(data, "light"), charts.render_clickbench_summary_svg([("Host", "64c", data, 64)], "light")):
+        assert "Quixote SQL fffffff (opened scans)" in svg
 
 
 def test_clickbench_charts_name_settings_and_refuse_mixed_ones(tmp_path: Path) -> None:

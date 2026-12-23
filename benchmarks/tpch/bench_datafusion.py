@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
-#   "datafusion==55.0.0",
+#   "datafusion==56.0.0",
 #   "duckdb==2.0.1",
 #   "pyarrow==26.0.0",
 # ]
@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import re
 import sys
 
 import datafusion
@@ -32,6 +33,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from benchmarks.engines import CONFIGURATIONS, configurations_of
 from benchmarks.tpch import harness
 from benchmarks.tpch.spec import TPCH_TABLES
 
@@ -62,16 +64,17 @@ def main() -> None:
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--queries", help="Comma-separated query numbers, e.g. 1,6")
-    parser.add_argument("--pushdown-filters", action="store_true")
+    parser.add_argument("--configuration", choices=configurations_of("datafusion"), default="datafusion",
+                        help="Settings from benchmarks/engines.py")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
 
     data_dir = args.data_dir.resolve()
     cfg = datafusion.SessionConfig().with_target_partitions(args.threads)
-    if args.pushdown_filters:
-        cfg = cfg.set("datafusion.execution.parquet.pushdown_filters", "true")
-        cfg = cfg.set("datafusion.execution.parquet.reorder_filters", "true")
     ctx = datafusion.SessionContext(cfg)
+    options = CONFIGURATIONS[args.configuration].options
+    for name, value in options.items():
+        ctx.sql(f"SET {name} = {value}").collect()
     for table in TPCH_TABLES:
         ctx.register_parquet(table, str(data_dir / "tables" / f"{table}.parquet"))
     queries = {
@@ -87,14 +90,16 @@ def main() -> None:
         normalize=harness.normalize_sql_result,
     )
     report = harness.build_report(
-        engine="datafusion",
+        engine=args.configuration,
         version=datafusion.__version__,
         data_dir=data_dir,
         threads=args.threads,
         runs=args.runs,
         records=records,
         settings={
-            "pushdown_filters": args.pushdown_filters,
+            "options": options,
+            # The package can contain a later version of the engine than its own number says.
+            "library": re.search(r"\d+(?:\.\d+)+", ctx.sql("SELECT version()").to_arrow_table()[0][0].as_py())[0],
             "tokio_worker_threads": os.environ.get("TOKIO_WORKER_THREADS"),
         },
     )
