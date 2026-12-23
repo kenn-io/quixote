@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <vector>
@@ -7,13 +9,24 @@
 #include "quixote/query.h"
 
 namespace quixote::detail {
+// What joins tell the source of a host's table before it opens. A row whose key is outside cannot
+// match. Each join writes its own entries before it lets the source start.
+struct SourceBounds {
+  struct Key {
+    size_t column;  // Position in ScanRequest::columns.
+    int64_t low = INT64_MIN, high = INT64_MAX;  // Any, if the join does not know.
+  };
+  std::vector<Key> keys;
+  std::atomic<bool> no_rows{false};  // A join has nothing on its other side.
+};
 using OpenSource = std::function<std::shared_ptr<BatchSource>(const ScanRequest&)>;
 
 // One execution's read of a host's table with this `schema`, as `request` says. It
 // calls `open` in its first Next(), so on an I/O worker, and passes on at most one
 // RequestCancel(), also when that arrives before or during the open.
 std::shared_ptr<BatchSource> OpenOnFirstRead(const Schema& schema, ScanRequest request,
-                                             std::shared_ptr<const OpenSource> open);
+                                             std::shared_ptr<const OpenSource> open,
+                                             std::shared_ptr<const SourceBounds> bounds = {});
 
 // What the filter of `plan` says about single columns of `schema`. Leaves out what a source
 // must not act on, because skipping a row could hide an error that the filter would raise

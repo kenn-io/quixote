@@ -15,7 +15,7 @@ namespace {
 // says about the types of parameters does not count, so it goes into a state of its own.
 std::vector<BoundVal> ProbeArguments(const PlannerState& st, const std::string& fn, std::span<const ExprAst> args) {
   std::vector<std::vector<Type>> discard(st.inferred_params ? st.inferred_params->size() : 0);
-  PlannerState probe{st.session, st.per_call_tables, st.params};
+  PlannerState probe{st.session, st.statement, st.per_call_tables, st.params};
   if (st.inferred_params) probe.inferred_params = &discard;
   probe.placeholder_type = st.placeholder_type;
   probe.known_params = st.known_params;
