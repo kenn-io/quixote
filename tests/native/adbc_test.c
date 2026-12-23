@@ -3,14 +3,12 @@
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include "c_platform.h"
+#include "keeps_memory.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#if defined(__linux__)
-#include <unistd.h>
-#endif
 
 #include "quixote/adbc.h"
 
@@ -1127,11 +1125,8 @@ static void DatabaseOptionsAndHostDefaults(void) {
     OK(driver.DatabaseSetOption(&keeping, "quixote.kept_memory_limit", limits[i], &ok_error));
     OK(driver.DatabaseInit(&keeping, &ok_error));
     OK(driver.DatabaseGetOptionInt(&keeping, "quixote.kept_memory_limit", &kept, &ok_error));
-#if defined(__linux__)
-    CHECK(kept == (sysconf(_SC_PAGESIZE) == 4096 ? strtoll(limits[i], NULL, 10) : 0));
-#else
-    CHECK(kept == 0);  /* Nothing is kept there, and the option says so. */
-#endif
+    /* Where nothing can be kept, the option says so. */
+    CHECK(kept == (SystemKeepsMemory() ? strtoll(limits[i], NULL, 10) : 0));
     OK(driver.DatabaseRelease(&keeping, &ok_error));
   }
 

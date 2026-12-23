@@ -21,6 +21,7 @@
 #include "array_fixture.h"
 #include "batches_source.h"
 #include "check.h"
+#include "keeps_memory.h"
 #include "memory.h"
 #include "page_heap.h"
 #include "quixote/error.h"
@@ -622,8 +623,8 @@ void RunsWithoutAddressSpace() {
 
 int main() {
   try {
-    if (!PageHeap::Make(Manual(64 * MiB))) {
-      std::cout << "this system has no page heap\n";
+    if (!SystemKeepsMemory()) {
+      CHECK(!PageHeap::Make(Manual(64 * MiB)));
       return 0;
     }
     CloseEndsTheThread();  // First, while no thread of another test can disturb the count.

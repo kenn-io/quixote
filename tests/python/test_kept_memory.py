@@ -1,5 +1,6 @@
 import os
 import sys
+from pathlib import Path
 
 import pyarrow as pa
 import pytest
@@ -7,9 +8,23 @@ import pytest
 import quixote as qe
 from runtime_factory import make_runtime
 
-linux_only = pytest.mark.skipif(sys.platform != "linux" or os.sysconf("SC_PAGESIZE") != 4096,
-                                reason="only Linux with 4 KiB pages keeps memory so far")
 ROWS = 60_000
+
+
+def system_keeps_memory():
+    # Asks the system and not the runtime, which could wrongly keep nothing.
+    if sys.platform != "linux" or os.sysconf("SC_PAGESIZE") != 4096:
+        return False
+    import resource
+
+    limited = resource.getrlimit(resource.RLIMIT_AS)[0] != resource.RLIM_INFINITY
+    return not limited and Path("/proc/sys/vm/overcommit_memory").read_text().strip() != "2"
+
+
+KEEPS = system_keeps_memory()
+# Under the address sanitizer only an explicit limit keeps memory.
+SANITIZED = KEEPS and "libasan" in Path("/proc/self/maps").read_text()
+needs_kept_memory = pytest.mark.skipif(not KEEPS, reason="this system or process cannot keep memory")
 
 
 @pytest.fixture(scope="module")
@@ -22,7 +37,7 @@ def group(session, table, **options):
     return pa.table(session.sql("SELECT k, SUM(v) AS total FROM t GROUP BY k").collect(**options))
 
 
-@linux_only
+@needs_kept_memory
 def test_memory_stays_with_the_runtime_until_it_closes(table):
     runtime = make_runtime(memory_limit="256 MiB", kept_memory_limit="64 MiB")
     with qe.Session(runtime) as session:
@@ -44,17 +59,16 @@ def test_small_runtimes_and_zero_keep_nothing(table, options):
         assert runtime.kept_memory_limit == runtime.stats()["kept_bytes"] == 0
 
 
-@linux_only
 def test_the_default_is_a_quarter_and_at_most_8_gib():
     for memory, kept in (("16 GiB", 4 << 30), ("64 GiB", 8 << 30), ("7 GiB", 0)):
         with make_runtime(memory_limit=memory) as runtime:
-            assert runtime.kept_memory_limit == kept
+            assert runtime.kept_memory_limit == (kept if KEEPS and not SANITIZED else 0)
     # More than the runtime may use at all is as much as it may use.
     with make_runtime(memory_limit="64 MiB", kept_memory_limit="1 GiB") as runtime:
-        assert runtime.kept_memory_limit == 64 << 20
+        assert runtime.kept_memory_limit == (64 << 20 if KEEPS else 0)
 
 
-@linux_only
+@needs_kept_memory
 def test_a_query_gets_its_whole_limit_after_a_large_one(table):
     # Both runtimes lend the query nearly all they have. What the first query left must not be in its way.
     outcomes = []
