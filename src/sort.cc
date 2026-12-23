@@ -646,7 +646,8 @@ class SortState {
     } while (!order_available_.compare_exchange_weak(available, available - 1,
                   std::memory_order_acquire, std::memory_order_relaxed));
     ProfileScope phase(output_->op, "Sort.Radix");
-    keys_->RunSlice(available - 1);
+    // The rest of a slice is this worker's too, unless the query ends.
+    while (!keys_->RunSlice(available - 1) && !query.IsTerminal()) {}
     // Context zero can resume Step once all writes are visible.
     if (order_remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) query.Wake();
     return InvokeResult::Ready;
@@ -2579,8 +2580,9 @@ bool KeyOrder::Supports(std::span<const Key> keys) {
 
 KeyOrder::KeyOrder(std::pmr::memory_resource* resource, std::span<const Key> keys, std::span<const Batch> batches,
                    std::span<const uint64_t> batch_numbers, std::size_t quantum)
-    : resource_(resource), keys_(resource), batches_(batches), batch_numbers_(batch_numbers), unfinished_(resource),
-      quantum_(std::max<std::size_t>(quantum, 1)), starts_(resource), ranges_(resource) {
+    : slices_(resource), long_runs_(resource), resource_(resource), keys_(resource), batches_(batches),
+      batch_numbers_(batch_numbers), quantum_(std::max<std::size_t>(quantum, 1)), starts_(resource), ranges_(resource),
+      walk_(resource) {
   keys_.reserve(keys.size());
   for (const auto& key : keys) {
     // A decimal is one signed word until a batch stores it sixteen bytes wide.
@@ -2686,7 +2688,6 @@ void KeyOrder::MeasureSlice(std::size_t slice) {
 
 KeyOrder::~KeyOrder() {
   std::pmr::polymorphic_allocator<Entry> allocator(resource_);
-  if (slices_) std::pmr::polymorphic_allocator<Slice>(resource_).deallocate(slices_, slices());
   if (compact_) std::pmr::polymorphic_allocator<uint64_t>(resource_).deallocate(compact_, count_);
   if (compact_scratch_) std::pmr::polymorphic_allocator<uint64_t>(resource_).deallocate(compact_scratch_, count_);
   if (entries_) allocator.deallocate(entries_, count_);
@@ -2776,18 +2777,41 @@ bool KeyOrder::Advance(uint32_t& index, uint32_t& part, uint64_t word) const {
   return index < keys_.size();
 }
 
-void KeyOrder::Begin(const Range& range) {
-  range_ = range;
-  position_ = range.begin;
-  differing_ = 0;
-  phase_ = range.end - range.begin <= kInsertionRows ? Phase::Small : Phase::Fill;
+bool KeyOrder::Last(uint32_t index, uint32_t part) const {
+  if (index >= keys_.size()) return true;
+  const auto& state = keys_[index];
+  if (state.packed) return index + state.packed == keys_.size();
+  if (index + 1 < keys_.size() || state.kind == Kind::Text) return false;
+  return part + 1 == state.has_nulls + (state.kind == Kind::WideDecimal ? 2U : 1U);
 }
 
-void KeyOrder::SortSmall() {
-  auto* first = entries_ + range_.begin;
-  auto* last = entries_ + range_.end;
-  for (auto* entry = first; entry != last; ++entry) entry->word = Word(*entry, range_.key, range_.part);
-  for (auto* entry = first + 1; entry != last; ++entry) {
+// Start the first digit immediately above any ordered suffix. Its
+// boundary need not be byte aligned.
+void KeyOrder::Passes::Set(uint64_t differing, uint8_t skip_bits) {
+  next = count = 0;
+  for (uint8_t shift = skip_bits; shift < 64; shift += 8)
+    if ((differing >> shift) & 0xFF) shifts[count++] = shift;
+}
+
+void KeyOrder::Begin(Walk& walk, const Range& range) const {
+  walk.range = range;
+  walk.position = range.begin;
+  walk.differing = 0;
+  walk.ordered = true;
+  walk.phase = range.end - range.begin <= kInsertionRows ? Walk::Phase::Small : Walk::Phase::Fill;
+}
+
+// The range is in order by its word. Look for runs that need another one.
+void KeyOrder::FinishPasses(Walk& walk) const {
+  walk.position = walk.run_begin = walk.range.begin;
+  walk.phase = Last(walk.range.key, walk.range.part) ? Walk::Phase::Next : Walk::Phase::Runs;
+}
+
+void KeyOrder::SortSmall(const Range& range, Entry* entries) const {
+  auto* first = entries + range.begin;
+  auto* last = entries + range.end;
+  for (auto* entry = first; entry != last; ++entry) entry->word = Word(*entry, range.key, range.part);
+  for (auto* entry = first + 1; entry < last; ++entry) {
     const auto moved = *entry;
     auto* slot = entry;
     for (; slot != first && moved.word < slot[-1].word; --slot) *slot = slot[-1];
@@ -2795,29 +2819,132 @@ void KeyOrder::SortSmall() {
   }
 }
 
-// A subrange must end on its original side. A pass over the whole row
-// index can instead exchange the two buffers.
-void KeyOrder::BeginPass(bool pad, uint8_t skip_bits) {
-  pass_count_ = 0;
-  // Start the first digit immediately above any ordered suffix. Its
-  // boundary need not be byte aligned.
-  uint8_t same = 0;
-  for (uint8_t shift = skip_bits; shift < 64; shift += 8) {
-    if ((differing_ >> shift) & 0xFF) passes_[pass_count_++] = shift;
-    else same = shift;
+bool KeyOrder::Continue(Walk& walk, Entry* entries, Entry*& scratch, std::size_t& budget) const {
+  auto& phase = walk.phase;
+  auto& range = walk.range;
+  auto& position = walk.position;
+  auto& run_begin = walk.run_begin;
+  auto& passes = walk.passes;
+  auto& offsets = walk.offsets;
+  // Visits up to the budget of rows from the position, and returns where it stops.
+  const auto stop = [&] {
+    const auto to = position + std::min(budget, range.end - position);
+    budget -= to - position;
+    return to;
+  };
+  while (budget) {
+    switch (phase) {
+      case Walk::Phase::Next:
+        if (walk.waiting.empty()) {
+          phase = Walk::Phase::Done;
+          return true;
+        }
+        range = walk.waiting.back();
+        walk.waiting.pop_back();
+        position = run_begin = range.begin;
+        phase = Walk::Phase::Runs;
+        break;
+      case Walk::Phase::Small:
+        budget -= std::min(budget, range.end - range.begin);
+        SortSmall(range, entries);
+        FinishPasses(walk);
+        break;
+      case Walk::Phase::Fill: {
+        if (position == range.begin) walk.first_word = walk.last_word = Word(entries[position], range.key, range.part);
+        for (const auto to = stop(); position < to; ++position) {
+          auto& entry = entries[position];
+          entry.word = Word(entry, range.key, range.part);
+          walk.differing |= entry.word ^ walk.first_word;
+          walk.ordered &= walk.last_word <= entry.word;
+          walk.last_word = entry.word;
+        }
+        if (position < range.end) break;
+        if (!walk.differing) {  // The whole range is one run.
+          auto run = range;
+          if (Advance(run.key, run.part, walk.first_word)) Begin(walk, run);
+          else phase = Walk::Phase::Next;
+          break;
+        }
+        if (walk.ordered) {
+          FinishPasses(walk);
+          break;
+        }
+        if (!scratch) scratch = std::pmr::polymorphic_allocator<Entry>(resource_).allocate(count_);
+        passes.Set(walk.differing);
+        walk.in_scratch = false;
+        position = range.begin;
+        offsets.fill(0);
+        phase = Walk::Phase::Count;
+        break;
+      }
+      case Walk::Phase::Count: {
+        const auto* source = walk.in_scratch ? scratch : entries;
+        const auto shift = passes.shifts[passes.next];
+        for (const auto to = stop(); position < to; ++position) ++offsets[(source[position].word >> shift) & 0xFF];
+        if (position < range.end) break;
+        auto next = range.begin;
+        for (auto& offset : offsets) next += std::exchange(offset, next);
+        position = range.begin;
+        phase = Walk::Phase::Scatter;
+        break;
+      }
+      case Walk::Phase::Scatter: {
+        const auto* source = walk.in_scratch ? scratch : entries;
+        auto* target = walk.in_scratch ? entries : scratch;
+        const auto shift = passes.shifts[passes.next];
+        for (const auto to = stop(); position < to; ++position)
+          target[offsets[(source[position].word >> shift) & 0xFF]++] = source[position];
+        if (position < range.end) break;
+        walk.in_scratch = !walk.in_scratch;
+        position = range.begin;
+        offsets.fill(0);
+        if (++passes.next < passes.count) phase = Walk::Phase::Count;
+        else if (walk.in_scratch) phase = Walk::Phase::Copy;
+        else FinishPasses(walk);
+        break;
+      }
+      case Walk::Phase::Copy: {
+        const auto from = position;
+        position = stop();
+        std::copy(scratch + from, scratch + position, entries + from);
+        if (position == range.end) FinishPasses(walk);
+        break;
+      }
+      case Walk::Phase::Runs: {
+        // Rows from `run_begin` up to `position` share a word. Scans to the
+        // end of the next run that needs another word to order it.
+        const auto first = position;
+        const auto to = position + std::min(budget, range.end - position);
+        Range run{};
+        const auto unordered = [&](std::size_t end) {
+          run = {run_begin, end, range.key, range.part};
+          return end - run_begin > 1 && Advance(run.key, run.part, entries[run_begin].word);
+        };
+        bool found = false;
+        for (; position < to; ++position) {
+          if (entries[position].word == entries[run_begin].word) continue;
+          if ((found = unordered(position))) break;
+          run_begin = position;
+        }
+        budget -= position - first;
+        if (found) {
+          // Order the run now and come back for the rows after it, so that
+          // what waits is one range a key word and not one a run.
+          walk.waiting.push_back({position, range.end, range.key, range.part});
+        } else if (position < range.end) {
+          break;  // this step's visits are used up
+        } else if (!unordered(range.end)) {
+          phase = Walk::Phase::Next;
+          break;
+        }
+        Begin(walk, run);
+        break;
+      }
+      case Walk::Phase::Done:
+        return true;
+    }
   }
-  if (pad && pass_count_ % 2) passes_[pass_count_++] = same;
-  pass_ = 0;
-  in_scratch_ = false;
-  position_ = range_.begin;
-  offsets_.fill(0);
-}
-
-// The two arrays the radix passes move entries between: the batches' while
-// those are put in source order, then the rows'.
-KeyOrder::Entry* KeyOrder::Side(bool scratch) const {
-  if (ordering_batches_) return scratch ? batch_scratch_ : batch_order_;
-  return scratch ? scratch_ : entries_;
+  return phase == Walk::Phase::Done;
 }
 
 void KeyOrder::AllocateIndex() {
@@ -2837,157 +2964,270 @@ void KeyOrder::AllocateIndex() {
     } else {
       scratch_ = wide.allocate(count_);
     }
-    slices_ = std::pmr::polymorphic_allocator<Slice>(resource_).allocate(slices());
+    long_runs_.reserve(slices());
+    slices_.reserve(slices());
+    while (slices_.size() < slices()) slices_.emplace_back(resource_);
   } catch (const EngineError& error) {
     if (error.code() != ErrorCode::ResourceLimit) throw;
     // Without histograms keep the serial passes and their fixed offsets.
     std::pmr::vector<uint64_t>(resource_).swap(starts_);
+    std::pmr::vector<Range>(resource_).swap(long_runs_);
+    std::pmr::vector<Slice>(resource_).swap(slices_);
     if (compact_) narrow.deallocate(std::exchange(compact_, nullptr), count_);
     if (compact_scratch_) narrow.deallocate(std::exchange(compact_scratch_, nullptr), count_);
     if (!entries_) entries_ = wide.allocate(count_);
   }
 }
 
-// Only the first word spans the whole index. Later words of tied runs
-// keep the depth-first traversal and reuse the same scratch buffer.
-void KeyOrder::RunSlice(std::size_t slice) {
-  if (phase_ == Phase::Measure) MeasureSlice(slice);
-  else if (compact_) RunSlice(slice, compact_, compact_scratch_);
-  else RunSlice(slice, entries_, scratch_);
-}
-
 template <class T>
-void KeyOrder::RunSlice(std::size_t slice, T* entries, T* scratch) {
+void KeyOrder::FillSlice(std::size_t slice, T* entries) {
   auto& local = slices_[slice];
-  const auto begin = slice * quantum_;
-  const auto end = begin + std::min(quantum_, count_ - begin);
+  const auto begin = range_.begin + slice * quantum_, end = begin + std::min(quantum_, range_.end - begin);
   const auto word = [&](const T& item) {
     if constexpr (std::is_same_v<T, Entry>) return item.word;
     else return item >> position_bits_;
   };
-  if (phase_ == Phase::Fill) {
-    uint64_t differing = 0, low = UINT64_MAX, high = 0;
+  local.differing = local.high = 0;
+  local.low = UINT64_MAX;
+  const auto fill = [&](T& out, Entry entry) {
+    entry.word = Word(entry, range_.key, range_.part);
+    local.differing |= entry.word ^ first_word_;
+    local.low = std::min(local.low, entry.word);
+    local.high = std::max(local.high, entry.word);
+    if constexpr (std::is_same_v<T, Entry>) out = entry;
+    else out = Encode(entry);
+  };
+  if (filled_) {
+    if constexpr (std::is_same_v<T, Entry>)
+      for (auto i = begin; i < end; ++i) fill(entries[i], entries[i]);
+  } else {
     auto* out = entries + begin;
     VisitSlice(slice, [&](uint32_t batch, uint64_t row, uint64_t rows) {
-      for (uint64_t i = 0; i < rows; ++i) {
-        Entry entry{0, batch, uint32_t(row + i)};
-        entry.word = Word(entry, 0, 0);
-        differing |= entry.word ^ first_word_;
-        low = std::min(low, entry.word);
-        high = std::max(high, entry.word);
-        if constexpr (std::is_same_v<T, Entry>) *out++ = entry;
-        else *out++ = Encode(entry);
-      }
+      for (uint64_t i = 0; i < rows; ++i) fill(*out++, {0, batch, uint32_t(row + i)});
     });
-    local.differing = differing;
-    local.low = low;
-    local.high = high;
-    // Check the encoded words, so descending keys and null placement are
-    // already accounted for. Unordered slices usually fail in a few rows.
-    const std::span<const T> rows(entries + begin, end - begin);
-    local.ordered = std::ranges::is_sorted(rows, {}, word);
-    local.suffix_ordered = suffix_mask_ && std::ranges::is_sorted(rows, {}, [&](const T& e) {
-      return word(e) & suffix_mask_;
-    });
-    return;
   }
-  const auto shift = passes_[pass_];
-  const auto digit = [&](const T& e) { return ((word(e) - word_base_) >> shift) & 0xFF; };
-  auto& offsets = local.offsets;
+  // Check the encoded words, so descending keys and null placement are
+  // already accounted for. Unordered slices usually fail in a few rows.
+  const std::span<const T> rows(entries + begin, end - begin);
+  local.ordered = std::ranges::is_sorted(rows, {}, word);
+  local.suffix_ordered = suffix_mask_ && std::ranges::is_sorted(rows, {}, [&](const T& e) {
+    return word(e) & suffix_mask_;
+  });
+}
+
+template <class T>
+void KeyOrder::PassSlice(std::size_t slice, const T* source, T* target) {
+  const auto begin = range_.begin + slice * quantum_, end = begin + std::min(quantum_, range_.end - begin);
+  const auto shift = passes_.shifts[passes_.next];
+  const auto digit = [&](const T& item) {
+    if constexpr (std::is_same_v<T, Entry>) return ((item.word - word_base_) >> shift) & 0xFF;
+    else return (((item >> position_bits_) - word_base_) >> shift) & 0xFF;
+  };
+  auto& offsets = slices_[slice].walk.offsets;
   if (phase_ == Phase::Count) {
     offsets.fill(0);
-    for (auto i = begin; i < end; ++i) ++offsets[digit(entries[i])];
+    for (auto i = begin; i < end; ++i) ++offsets[digit(source[i])];
+  } else if (phase_ == Phase::Scatter) {
+    for (auto i = begin; i < end; ++i) target[offsets[digit(source[i])]++] = source[i];
   } else {
-    for (auto i = begin; i < end; ++i) scratch[offsets[digit(entries[i])]++] = entries[i];
+    std::copy(source + begin, source + end, target + begin);
   }
 }
 
+bool KeyOrder::RunSlice(std::size_t slice) {
+  switch (phase_) {
+    case Phase::Measure: MeasureSlice(slice); return true;
+    case Phase::Fill:
+      if (compact_) FillSlice(slice, compact_);
+      else FillSlice(slice, entries_);
+      return true;
+    case Phase::Find: {
+      // A run belongs to the slice in which it begins.
+      auto& local = slices_[slice];
+      const auto begin = range_.begin + slice * quantum_, end = begin + std::min(quantum_, range_.end - begin);
+      const auto begins = [&](std::size_t i) { return i == range_.begin || entries_[i].word != entries_[i - 1].word; };
+      for (local.first = begin; local.first < end && !begins(local.first);) ++local.first;
+      local.last = end;
+      if (local.first < end)
+        while (!begins(--local.last)) {}
+      return true;
+    }
+    // Only orders runs that no other slice reads or writes.
+    case Phase::Runs: {
+      auto budget = quantum_;
+      return Continue(slices_[slice].walk, entries_, scratch_, budget);
+    }
+    default:
+      if (compact_) PassSlice(slice, in_scratch_ ? compact_scratch_ : compact_, in_scratch_ ? compact_ : compact_scratch_);
+      else PassSlice(slice, in_scratch_ ? scratch_ : entries_, in_scratch_ ? entries_ : scratch_);
+      return true;
+  }
+}
+
+KeyOrder::Status KeyOrder::Round(Phase phase) {
+  phase_ = phase;
+  position_ = 0;
+  return Status::Parallel;
+}
+
+KeyOrder::Status KeyOrder::StartRange(const Range& range) {
+  range_ = range;
+  // The first packed key sits above all the other keys in the word. A
+  // 64-bit suffix is covered by the check of the whole word.
+  const auto shift = keys_[range.key].shift;
+  suffix_mask_ = shift < 64 ? (uint64_t{1} << shift) - 1 : 0;
+  word_base_ = 0;
+  in_scratch_ = false;
+  if (filled_) first_word_ = Word(entries_[range.begin], range.key, range.part);
+  return Round(Phase::Fill);
+}
+
+KeyOrder::Status KeyOrder::NextRange() {
+  if (long_runs_.empty()) return Finish();
+  const auto run = long_runs_.back();
+  long_runs_.pop_back();
+  return StartRange(run);
+}
+
+// The range is in order by its word.
+KeyOrder::Status KeyOrder::FinishPasses() {
+  if (Last(range_.key, range_.part)) return NextRange();
+  return Round(Phase::Find);
+}
+
+KeyOrder::Status KeyOrder::Finish() {
+  std::pmr::polymorphic_allocator<Entry> wide(resource_);
+  if (scratch_) wide.deallocate(std::exchange(scratch_, nullptr), count_);
+  if (compact_scratch_)
+    std::pmr::polymorphic_allocator<uint64_t>(resource_).deallocate(std::exchange(compact_scratch_, nullptr), count_);
+  std::pmr::vector<Slice>(resource_).swap(slices_);
+  std::pmr::vector<Range>(resource_).swap(long_runs_);
+  std::pmr::vector<Range>(resource_).swap(walk_.waiting);
+  std::pmr::vector<KeyState>(resource_).swap(keys_);
+  phase_ = Phase::Done;
+  return Status::Sorted;
+}
+
+// Runs between two rounds, on one context.
 KeyOrder::Status KeyOrder::AdvanceSlices() {
   auto budget = quantum_;
-  if (phase_ == Phase::Measure) {
-    for (; position_ < slices() && budget; ++position_) {
-      for (std::size_t k = 0; k < keys_.size(); ++k) {
-        const auto [low, high] = ranges_[position_ * keys_.size() + k];
-        keys_[k].low = std::min(keys_[k].low, low);
-        keys_[k].high = std::max(keys_[k].high, high);
+  switch (phase_) {
+    case Phase::Measure:
+      for (; position_ < slices() && budget; ++position_) {
+        for (std::size_t k = 0; k < keys_.size(); ++k) {
+          const auto [low, high] = ranges_[position_ * keys_.size() + k];
+          keys_[k].low = std::min(keys_[k].low, low);
+          keys_[k].high = std::max(keys_[k].high, high);
+        }
+        budget -= std::min(budget, keys_.size());
       }
-      budget -= std::min(budget, keys_.size());
-    }
-    if (position_ == slices()) {
+      if (position_ < slices()) return Status::Working;
       std::pmr::vector<std::pair<uint64_t, uint64_t>>(resource_).swap(ranges_);
       Pack();
       phase_ = Phase::Build;
-    }
-    return Status::Working;
-  }
-  if (phase_ == Phase::Fill) {
-    auto& total = slices_[0];
-    for (; position_ < slices() && budget; ++position_, --budget) {
-      const auto& slice = slices_[position_];
-      differing_ |= slice.differing;
-      total.low = std::min(total.low, slice.low);
-      total.high = std::max(total.high, slice.high);
-      if (position_) {
-        // Only now are both sides of every slice boundary available.
-        const auto i = position_ * quantum_;
-        const auto before = (*this)[i - 1].word, after = (*this)[i].word;
-        total.ordered &= slice.ordered && before <= after;
-        total.suffix_ordered &= slice.suffix_ordered && (before & suffix_mask_) <= (after & suffix_mask_);
+      return Status::Working;
+    case Phase::Fill: {
+      auto& total = slices_[0];
+      for (; position_ < slices() && budget; ++position_, --budget) {
+        const auto& slice = slices_[position_];
+        total.differing |= slice.differing;
+        total.low = std::min(total.low, slice.low);
+        total.high = std::max(total.high, slice.high);
+        if (position_) {
+          // Only now are both sides of every slice boundary available.
+          const auto i = range_.begin + position_ * quantum_;
+          const auto before = (*this)[i - 1].word, after = (*this)[i].word;
+          total.ordered &= slice.ordered && before <= after;
+          total.suffix_ordered &= slice.suffix_ordered && (before & suffix_mask_) <= (after & suffix_mask_);
+        }
       }
-    }
-    if (position_ < slices()) return Status::Working;
-    std::pmr::vector<uint64_t>(resource_).swap(starts_);
-    if (batch_order_)
-      std::pmr::polymorphic_allocator<Entry>(resource_).deallocate(std::exchange(batch_order_, nullptr), batches_.size());
-    // Stable passes on the leading key preserve an already ordered suffix
-    // within each tie. Keep the original words for any later tie breaking.
-    const auto skip = total.suffix_ordered ? keys_.front().shift : 0;
-    BeginPass(false, total.ordered ? 64 : skip);
-    // A small signed range crossing zero can differ in all eight bytes.
-    // Subtract the minimum only for digit selection, preserving the
-    // original word for ties, null flags and text continuations.
-    const auto bytes = (std::bit_width(total.high - total.low) + 7) / 8;
-    if (bytes < pass_count_) {
-      word_base_ = total.low;
-      pass_count_ = bytes;
-      for (uint8_t i = 0; i < bytes; ++i) passes_[i] = 8 * i;
-    }
-  } else if (phase_ == Phase::Count) {
-    // All earlier slices of a digit precede this one, irrespective of who
-    // finishes first. All earlier digits precede every slice of this digit.
-    for (; digit_ < 256; ++digit_) {
-      for (; position_ < slices(); ++position_) {
-        if (!budget) return Status::Working;
-        prefix_ += std::exchange(slices_[position_].offsets[digit_], prefix_);
-        --budget;
+      if (position_ < slices()) return Status::Working;
+      filled_ = true;
+      std::pmr::vector<uint64_t>(resource_).swap(starts_);
+      if (batch_order_)
+        std::pmr::polymorphic_allocator<Entry>(resource_).deallocate(std::exchange(batch_order_, nullptr), batches_.size());
+      if (!total.differing) {
+        auto run = range_;
+        return Advance(run.key, run.part, first_word_) ? StartRange(run) : NextRange();
       }
-      position_ = 0;
+      if (total.ordered) return FinishPasses();
+      // Stable passes on the leading key preserve an already ordered suffix
+      // within each tie. Keep the original words for any later tie breaking.
+      passes_.Set(total.differing, total.suffix_ordered ? keys_[range_.key].shift : 0);
+      // A small signed range crossing zero can differ in all eight bytes.
+      // Subtract the minimum only for digit selection, preserving the
+      // original word for ties, null flags and text continuations.
+      const auto bytes = std::size_t(std::bit_width(total.high - total.low) + 7) / 8;
+      if (bytes < passes_.count) {
+        word_base_ = total.low;
+        passes_.count = bytes;
+        for (uint8_t i = 0; i < bytes; ++i) passes_.shifts[i] = 8 * i;
+      }
+      digit_ = 0;
+      prefix_ = range_.begin;
+      return Round(Phase::Count);
     }
-    phase_ = Phase::Scatter;
-    return Status::Parallel;
-  } else {
-    std::swap(entries_, scratch_);
-    std::swap(compact_, compact_scratch_);
-    ++pass_;
+    case Phase::Count:
+      // All earlier slices of a digit precede this one, irrespective of who
+      // finishes first. All earlier digits precede every slice of this digit.
+      for (; digit_ < 256; ++digit_) {
+        for (; position_ < slices(); ++position_) {
+          if (!budget) return Status::Working;
+          prefix_ += std::exchange(slices_[position_].walk.offsets[digit_], prefix_);
+          --budget;
+        }
+        position_ = 0;
+      }
+      return Round(Phase::Scatter);
+    case Phase::Scatter:
+      in_scratch_ = !in_scratch_;
+      if (++passes_.next < passes_.count) {
+        digit_ = 0;
+        prefix_ = range_.begin;
+        return Round(Phase::Count);
+      }
+      if (in_scratch_ && range_.end - range_.begin < count_) return Round(Phase::Copy);
+      if (in_scratch_) {
+        // The whole index can exchange its buffers. A part has to return.
+        std::swap(entries_, scratch_);
+        std::swap(compact_, compact_scratch_);
+        in_scratch_ = false;
+      }
+      return FinishPasses();
+    case Phase::Copy:
+      in_scratch_ = false;
+      return FinishPasses();
+    case Phase::Find:
+      // From the last slice to the first, `run_begin_` is where the runs of the
+      // slices before it end. Only the last run of a slice can be longer than
+      // a slice. All slices order it together, after this round.
+      if (!position_) run_begin_ = range_.end;
+      for (; position_ < slices() && budget; ++position_, --budget) {
+        const auto slice = slices() - 1 - position_;
+        auto& local = slices_[slice];
+        auto& walk = local.walk;
+        walk.phase = Walk::Phase::Done;
+        if (local.first == range_.begin + slice * quantum_ + std::min(quantum_, range_.end - range_.begin - slice * quantum_))
+          continue;  // No run begins here.
+        auto end = std::exchange(run_begin_, local.first);
+        if (end - local.last > quantum_) {
+          Range run{local.last, end, range_.key, range_.part};
+          if (Advance(run.key, run.part, entries_[local.last].word)) long_runs_.push_back(run);
+          end = local.last;
+        }
+        if (local.first == end) continue;
+        walk.range = {local.first, end, range_.key, range_.part};
+        FinishPasses(walk);
+      }
+      if (position_ < slices()) return Status::Working;
+      return Round(Phase::Runs);
+    default:
+      return NextRange();
   }
-  if (pass_ < pass_count_) {
-    digit_ = prefix_ = 0;
-    phase_ = Phase::Count;
-    return Status::Parallel;
-  }
-  std::pmr::polymorphic_allocator<Slice>(resource_).deallocate(std::exchange(slices_, nullptr), slices());
-  position_ = run_begin_ = 0;
-  // If this word contains every key, stability has already resolved
-  // every tie. Text and wide decimals can have further words.
-  const auto& first = keys_.front();
-  const bool complete = first.packed == keys_.size() ||
-      (keys_.size() == 1 && !first.has_nulls && first.kind != Kind::Text && first.kind != Kind::WideDecimal);
-  phase_ = complete ? Phase::Next : Phase::Runs;
-  return Status::Working;
 }
 
 KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& input_index, bool parallel) {
-  if (split_ && (slices_ || phase_ == Phase::Measure)) return AdvanceSlices();
+  if (split_ && (phase_ == Phase::Measure || phase_ >= Phase::Fill) && phase_ != Phase::Done) return AdvanceSlices();
   std::pmr::polymorphic_allocator<Entry> allocator(resource_);
   auto budget = quantum_;
   // Visits up to the budget of rows from `position_`, and returns where it stopped.
@@ -3042,6 +3282,7 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& input_index, bool par
         }
         split_ = parallel && count_ > kInsertionRows && count_ > quantum_;
         if (split_) {
+          range_ = {0, count_, 0, 0};
           try {
             starts_.reserve(batches_.size());
             if (measure) ranges_.assign(slices() * keys_.size(), {UINT64_MAX, 0});
@@ -3083,16 +3324,23 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& input_index, bool par
       case Phase::Number: {
         for (const auto to = stop(batches_.size()); position_ < to; ++position_) {
           batch_order_[position_] = {batch_numbers_[position_], uint32_t(position_), 0};
-          differing_ |= batch_numbers_[position_] ^ batch_numbers_[0];
+          walk_.differing |= batch_numbers_[position_] ^ batch_numbers_[0];
         }
         if (position_ < batches_.size()) break;
+        position_ = 0;
         batch_scratch_ = allocator.allocate(batches_.size());
-        ordering_batches_ = true;
-        range_ = {0, batches_.size(), 0, 0};
-        BeginPass();
-        phase_ = Phase::Count;
+        // The words are there. No key follows the batch number.
+        walk_.range = {0, batches_.size(), uint32_t(keys_.size()), 0};
+        walk_.passes.Set(walk_.differing);
+        walk_.phase = walk_.passes.count ? Walk::Phase::Count : Walk::Phase::Done;
+        phase_ = Phase::OrderBatches;
         break;
       }
+      case Phase::OrderBatches:
+        if (!Continue(walk_, batch_order_, batch_scratch_, budget)) break;
+        allocator.deallocate(std::exchange(batch_scratch_, nullptr), batches_.size());
+        phase_ = Phase::Build;
+        break;
       case Phase::Build: {
         if (split_) {
           for (; budget && starts_.size() < batches_.size(); --budget) {
@@ -3107,16 +3355,11 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& input_index, bool par
             return Status::Parallel;
           }
           AllocateIndex();
-          if (slices_) {
-            Begin({0, count_, 0, 0});
-            // The first packed key sits above all the other keys in the
-            // word. A 64-bit suffix is covered by the whole-word check.
-            const auto shift = keys_.front().shift;
-            if (shift < 64) suffix_mask_ = (uint64_t{1} << shift) - 1;
+          if (!slices_.empty()) {
             VisitSlice(0, [&, found = false](uint32_t batch, uint64_t, uint64_t) mutable {
               if (!std::exchange(found, true)) first_word_ = Word({0, batch, 0}, 0, 0);
             });
-            return Status::Parallel;
+            return StartRange({0, count_, 0, 0});
           }
           split_ = false;  // Not enough memory for slices.
         } else if (!entries_) {
@@ -3139,113 +3382,15 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& input_index, bool par
         }
         if (build_batch_ == batches_.size()) {
           if (batch_order_) allocator.deallocate(std::exchange(batch_order_, nullptr), batches_.size());
-          Begin({0, count_, 0, 0});
+          Begin(walk_, {0, count_, 0, 0});
+          phase_ = Phase::Walk;
         }
         break;
       }
-      case Phase::Next:
-        if (unfinished_.empty()) {
-          if (scratch_) allocator.deallocate(std::exchange(scratch_, nullptr), count_);
-          if (compact_scratch_)
-            std::pmr::polymorphic_allocator<uint64_t>(resource_).deallocate(std::exchange(compact_scratch_, nullptr), count_);
-          std::pmr::vector<Range>(resource_).swap(unfinished_);
-          std::pmr::vector<KeyState>(resource_).swap(keys_);
-          phase_ = Phase::Done;
-          return Status::Sorted;
-        }
-        range_ = unfinished_.back();
-        unfinished_.pop_back();
-        position_ = run_begin_ = range_.begin;
-        phase_ = Phase::Runs;
+      case Phase::Walk:
+        if (Continue(walk_, entries_, scratch_, budget)) return Finish();
         break;
-      case Phase::Small:
-        budget -= std::min(budget, range_.end - range_.begin);
-        SortSmall();
-        run_begin_ = range_.begin;
-        phase_ = Phase::Runs;
-        break;
-      case Phase::Fill: {
-        if (position_ == range_.begin) first_word_ = Word(entries_[position_], range_.key, range_.part);
-        for (const auto to = stop(range_.end); position_ < to; ++position_) {
-          auto& entry = entries_[position_];
-          entry.word = Word(entry, range_.key, range_.part);
-          differing_ |= entry.word ^ first_word_;
-        }
-        if (position_ < range_.end) break;
-        run_begin_ = range_.begin;
-        if (!differing_) {
-          phase_ = Phase::Runs;  // the whole range is one run
-          break;
-        }
-        if (!scratch_) scratch_ = allocator.allocate(count_);
-        BeginPass();
-        phase_ = Phase::Count;
-        break;
-      }
-      case Phase::Count: {
-        const auto* source = Side(in_scratch_);
-        const auto shift = passes_[pass_];
-        for (const auto to = stop(range_.end); position_ < to; ++position_)
-          ++offsets_[(source[position_].word >> shift) & 0xFF];
-        if (position_ < range_.end) break;
-        auto next = range_.begin;
-        for (auto& offset : offsets_) next += std::exchange(offset, next);
-        position_ = range_.begin;
-        phase_ = Phase::Scatter;
-        break;
-      }
-      case Phase::Scatter: {
-        const auto* source = Side(in_scratch_);
-        auto* target = Side(!in_scratch_);
-        const auto shift = passes_[pass_];
-        for (const auto to = stop(range_.end); position_ < to; ++position_)
-          target[offsets_[(source[position_].word >> shift) & 0xFF]++] = source[position_];
-        if (position_ < range_.end) break;
-        in_scratch_ = !in_scratch_;
-        position_ = range_.begin;
-        offsets_.fill(0);
-        if (++pass_ < pass_count_) {
-          phase_ = Phase::Count;
-        } else if (ordering_batches_) {
-          ordering_batches_ = false;
-          allocator.deallocate(std::exchange(batch_scratch_, nullptr), batches_.size());
-          phase_ = Phase::Build;
-        } else {
-          phase_ = Phase::Runs;
-        }
-        break;
-      }
-      case Phase::Runs: {
-        // Rows from `run_begin_` up to `position_` share a word. Scans to the
-        // end of the next run that needs another word to order it.
-        const auto first = position_;
-        const auto to = position_ + std::min(budget, range_.end - position_);
-        Range run{};
-        const auto unordered = [&](std::size_t end) {
-          run = {run_begin_, end, range_.key, range_.part};
-          return end - run_begin_ > 1 && Advance(run.key, run.part, entries_[run_begin_].word);
-        };
-        bool found = false;
-        for (; position_ < to; ++position_) {
-          if (entries_[position_].word == entries_[run_begin_].word) continue;
-          if ((found = unordered(position_))) break;
-          run_begin_ = position_;
-        }
-        budget -= position_ - first;
-        if (found) {
-          // Order the run now and come back for the rows after it, so that
-          // what waits is one range a key word and not one a run.
-          unfinished_.push_back({position_, range_.end, range_.key, range_.part});
-        } else if (position_ < range_.end) {
-          break;  // this step's visits are used up
-        } else if (!unordered(range_.end)) {
-          phase_ = Phase::Next;
-          break;
-        }
-        Begin(run);
-        break;
-      }
-      case Phase::Done:
+      default:
         return Status::Sorted;
     }
   }

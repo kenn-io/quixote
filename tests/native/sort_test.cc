@@ -10,12 +10,15 @@
 #include "utf8.h"
 #include "vendor/arrow/bit_util.h"
 #include "window.h"
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <future>
 #include <latch>
+#include <numeric>
+#include <random>
 #include <thread>
 #include <utility>
 
@@ -332,7 +335,8 @@ std::size_t FinishKeyOrder(quixote::detail::KeyOrder& order, std::pmr::vector<qu
     if (status == Status::Parallel) {
       if (rounds) ++*rounds;
       CHECK(order.slices() > 1);
-      for (std::size_t i = order.slices(); i-- > 0;) order.RunSlice(i);
+      for (std::size_t i = order.slices(); i-- > 0;)
+        while (!order.RunSlice(i)) CHECK(++steps < 100 * count);
       ran_slices = true;
     }
   }
@@ -409,6 +413,99 @@ void KeyOrderMatchesStableComparisonSort() {
     }
   }
   CHECK(ledger->stats().working_live_bytes == 0);
+}
+
+// Rows that tie on a word need another one. Runs longer than a slice go through
+// further rounds of all slices, shorter ones are left to the slice they begin
+// in. Slices run on several threads, as in a query, and none may touch a run of
+// another one. The result is that of a stable comparison sort.
+void TiedRunsAcrossSlices() {
+  using namespace quixote::detail;
+  const Schema schema{{{"t", Type::Utf8}, {"x", Type::Int64}}};
+  std::mt19937_64 random(9);
+  size_t repeated = 0, longest = 0;
+  for (int round = 0; round < 240; ++round) {
+    const size_t count = 2000 + random() % 1500, quantum = std::array{64, 100, 257, 1000}[random() % 4];
+    // How many different strings there are, and what they have in common.
+    const size_t kinds = std::array<size_t, 5>{1, 3, 40, count / 2, 4 * count}[random() % 5];
+    const std::string shared(std::array{0, 6, 7, 15, 70}[random() % 5], 'p');
+    const bool nulls = random() % 3 == 0, one_long_run = random() % 4 == 0;
+    std::vector<StringValue> texts;
+    std::vector<std::string> storage(count);
+    std::vector<int64_t> numbers(count);
+    for (size_t i = 0; i < count; ++i) {
+      const auto kind = one_long_run && i % 8 ? 0 : random() % kinds;
+      storage[i] = shared + std::string(kind % 3, '\0') + std::to_string(kind) + std::string(kind % 5 * 4, 'z');
+      if (kind == 1) storage[i] = shared.substr(0, 7);
+      texts.push_back(nulls && random() % 6 == 0 ? StringValue{} : StringValue{storage[i]});
+      // Too wide to share a word, and often already in order.
+      numbers[i] = round % 2 ? int64_t(random()) : int64_t(i / 3) << 40;
+    }
+    auto ledger = std::make_shared<MemoryLedger>();
+    auto budget = std::make_shared<QueryBudget>(ledger, 16 << 20);
+    BudgetResource resource(budget);
+    // Batches of different sizes that did not arrive in source order.
+    std::vector<Batch> batches;
+    std::vector<uint64_t> starts;
+    for (size_t begin = 0; begin < count;) {
+      const auto rows = std::min<size_t>(count - begin, 1 + random() % 900);
+      auto values = MutableBuffer::Allocate(budget, rows * 8);
+      std::memcpy(values.data(), numbers.data() + begin, rows * 8);
+      const std::array columns{MakeStrings(budget, rows, 4, [&](size_t i) { return texts[begin + i]; }), Column{std::move(values).Freeze()}};
+      batches.push_back(MakeBatch(budget, schema, rows, columns));
+      starts.push_back(begin);
+      begin += rows;
+    }
+    for (size_t i = batches.size(); i > 1; --i) {
+      const auto other = random() % i;
+      std::swap(batches[i - 1], batches[other]);
+      std::swap(starts[i - 1], starts[other]);
+    }
+    const bool text_first = random() % 4, text_down = random() % 2, number_down = random() % 2, nulls_first = random() % 2;
+    std::vector<KeyOrder::Key> keys{{0, Type::Utf8, text_down, nulls_first}};
+    if (random() % 5) keys.insert(text_first ? keys.end() : keys.begin(), {1, Type::Int64, number_down, false});
+    std::vector<size_t> expected(count);
+    std::iota(expected.begin(), expected.end(), size_t{0});
+    std::stable_sort(expected.begin(), expected.end(), [&](size_t a, size_t b) {
+      for (const auto& key : keys) {
+        if (key.column == 1) {
+          if (numbers[a] != numbers[b]) return number_down ? numbers[a] > numbers[b] : numbers[a] < numbers[b];
+        } else if (texts[a].has_value() != texts[b].has_value()) {
+          return nulls_first == !texts[a].has_value();
+        } else if (texts[a] && *texts[a] != *texts[b]) {
+          return text_down ? *texts[a] > *texts[b] : *texts[a] < *texts[b];
+        }
+      }
+      return false;
+    });
+    std::pmr::vector<SortRow> rows(&resource);
+    const auto live = ledger->stats().working_live_bytes;
+    {
+      KeyOrder order(&resource, keys, batches, starts, quantum);
+      for (KeyOrder::Status status; (status = order.Step(rows, true)) != KeyOrder::Status::Sorted;) {
+        if (status == KeyOrder::Status::Working) continue;
+        CHECK(status == KeyOrder::Status::Parallel);
+        std::atomic<size_t> next = 0, most = 0;
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 4; ++t)
+          threads.emplace_back([&] {
+            for (size_t slice; (slice = next++) < order.slices();) {
+              size_t calls = 1;
+              while (!order.RunSlice(slice)) ++calls;
+              for (auto before = most.load(); before < calls && !most.compare_exchange_weak(before, calls);) {}
+            }
+          });
+        for (auto& thread : threads) thread.join();
+        repeated += most > 1;
+        longest = std::max(longest, most.load());
+      }
+      CHECK(order.size() == count);
+      for (size_t i = 0; i < count; ++i) CHECK(starts[order[i].batch] + order[i].row == expected[i]);
+    }
+    CHECK(ledger->stats().working_live_bytes == live);
+  }
+  // Some slices need several calls. None orders much more than its own rows.
+  CHECK(repeated > 100 && longest < 100);
 }
 
 // Crossing zero changes the high bytes of every signed word. These values
@@ -3039,6 +3136,7 @@ int main() {
   RadixSlicesResumeAcrossBatchBoundaries();
   DenseKeyRangesAcrossSteps();
   OrderedRadixSuffix();
+  TiedRunsAcrossSlices();
   SortIndexAtWordBoundary();
   ConstantKeyFitsOneIndex();
   KeyOrderOrdersTiedRunsWithinTheIndexMemory();

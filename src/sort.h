@@ -98,11 +98,14 @@ class RowOrder {
 // ordered by the rest in the same passes, without going back to the columns.
 //
 // Every pass is stable, so rows equal on every key keep their source order.
-// The sort uses two index entries per row and, for the parallel first word,
-// a histogram per slice. Slices also find the least and greatest value of the
-// keys that may share a word. When the entire key and source position fit in
-// 64 bits, both parallel buffers move a single word per row. Later runs
-// of wider keys reuse the indexes one run at a time.
+// In parallel, slices share the passes over a range that is longer than a
+// slice: the whole index first, then every long run of rows that tie. Each
+// slice orders the shorter runs that begin in it on its own.
+//
+// The sort uses two index entries per row and, for slices, a histogram each.
+// Slices also find the least and greatest value of the keys that may share a
+// word. When the entire key and source position fit in 64 bits, both parallel
+// buffers move a single word per row.
 // Each step or slice visits at most `quantum` rows or batches.
 class KeyOrder {
  public:
@@ -120,8 +123,8 @@ class KeyOrder {
   // TooLarge leaves any existing prefix of the input index alone for the
   // comparison sort. Otherwise release it after inspecting the batches,
   // and expose the ordered index on Sorted.
-  // On Parallel, run each slice exactly once, in any order, before the
-  // next Step. Each slice visits at most quantum rows.
+  // On Parallel, run each slice in any order until it returns true, before
+  // the next Step. Each call visits at most about quantum rows.
   Status Step(std::pmr::vector<SortRow>& input_index, bool parallel = false);
   // Valid from Sorted until destruction. Only batch and row are meaningful
   // for output, since different runs may have finished on different words.
@@ -135,12 +138,11 @@ class KeyOrder {
     return std::span<const uint64_t>(compact_ + begin, count) |
            std::views::transform([this](uint64_t value) { return Decode(value); });
   }
-  std::size_t slices() const { return count_ ? 1 + (count_ - 1) / quantum_ : 0; }
-  void RunSlice(std::size_t slice);
+  std::size_t slices() const { return range_.end > range_.begin ? 1 + (range_.end - range_.begin - 1) / quantum_ : 0; }
+  bool RunSlice(std::size_t slice);
 
  private:
-  // Rows to order by word `part` of `key`. On `unfinished_`, the rest of a
-  // range already in that order, whose runs are still to be found.
+  // Rows to order by word `part` of `key`.
   struct Range { std::size_t begin, end; uint32_t key, part; };
   enum class Kind : uint8_t { Signed, Unsigned, Float32, Float64, WideDecimal, Text };
   struct KeyState {
@@ -155,7 +157,7 @@ class KeyOrder {
     // On the first key of a shared word, the number of keys in it. For each of them, where its bits start.
     uint8_t packed = 0, shift = 0;
   };
-  enum class Phase : uint8_t { Inspect, Measure, Number, Build, Next, Small, Fill, Count, Scatter, Runs, Done };
+  enum class Phase : uint8_t { Inspect, Measure, Number, OrderBatches, Build, Walk, Fill, Count, Scatter, Copy, Find, Runs, Done };
 
   static uint64_t IntegerWord(const KeyState& state, const Column& column, uint64_t row);
   static void Measure(KeyState& state, const Column& column, uint64_t begin, uint64_t end);
@@ -168,20 +170,53 @@ class KeyOrder {
   uint64_t Word(const Entry& entry, uint32_t key, uint32_t part) const;
   uint64_t SharedWord(const Entry& entry, uint32_t key) const;
   bool Advance(uint32_t& key, uint32_t& part, uint64_t word) const;
-  void Begin(const Range& range);
-  void SortSmall();
-  void BeginPass(bool pad = true, uint8_t skip_bits = 0);
-  Entry* Side(bool scratch) const;
+  // Whether equal words of this part leave no key to compare.
+  bool Last(uint32_t key, uint32_t part) const;
+
+  // The radix passes over one word, from the lowest digit that differs.
+  struct Passes {
+    std::array<uint8_t, 9> shifts{};
+    std::size_t next = 0, count = 0;
+    void Set(uint64_t differing, uint8_t skip_bits = 0);
+  };
+  // Orders the runs of a range on its own, depth first. What waits is one
+  // range for each key word and not one for each run.
+  struct Walk {
+    enum class Phase : uint8_t { Next, Small, Fill, Count, Scatter, Copy, Runs, Done };
+    explicit Walk(std::pmr::memory_resource* resource) : waiting(resource) {}
+    std::pmr::vector<Range> waiting;  // The rest of ranges in order by their word, whose runs are still to be found.
+    Phase phase = Phase::Done;
+    Range range{};
+    std::size_t position = 0, run_begin = 0;
+    uint64_t first_word = 0, last_word = 0, differing = 0;
+    bool ordered = true, in_scratch = false;
+    Passes passes;
+    std::array<std::size_t, 256> offsets{};
+  };
+  void Begin(Walk& walk, const Range& range) const;
+  // Whether the walk is done. Otherwise the budget is used up.
+  bool Continue(Walk& walk, Entry* entries, Entry*& scratch, std::size_t& budget) const;
+  void FinishPasses(Walk& walk) const;
+  void SortSmall(const Range& range, Entry* entries) const;
 
   struct Slice {
-    std::array<std::size_t, 256> offsets;
-    uint64_t differing, low, high;
-    bool ordered, suffix_ordered;
+    explicit Slice(std::pmr::memory_resource* resource) : walk(resource) {}
+    Walk walk;  // Its offsets serve the shared passes as well.
+    uint64_t differing = 0, low = 0, high = 0;
+    bool ordered = false, suffix_ordered = false;
+    std::size_t first = 0, last = 0;  // Where the first and the last run of the slice begin.
   };
   Status AdvanceSlices();
+  Status Round(Phase phase);
+  Status StartRange(const Range& range);
+  Status FinishPasses();
+  Status NextRange();
+  Status Finish();
   void AllocateIndex();
   template <class T>
-  void RunSlice(std::size_t slice, T* entries, T* scratch);
+  void FillSlice(std::size_t slice, T* entries);
+  template <class T>
+  void PassSlice(std::size_t slice, const T* source, T* target);
   // The position occupies the low bits and never participates in ordering.
   uint64_t Encode(Entry e) const {
     return (e.word << position_bits_) | (uint64_t{e.batch} << row_bits_) | e.row;
@@ -193,15 +228,17 @@ class KeyOrder {
   uint8_t row_bits_ = 0, position_bits_ = 0;
   uint64_t* compact_ = nullptr;
   uint64_t* compact_scratch_ = nullptr;
-  Slice* slices_ = nullptr;
+  std::pmr::vector<Slice> slices_;
+  std::pmr::vector<Range> long_runs_;
   std::size_t digit_ = 0, prefix_ = 0;
-  uint64_t word_base_ = 0, suffix_mask_ = 0;
+  uint64_t first_word_ = 0, word_base_ = 0, suffix_mask_ = 0;
+  Passes passes_;
+  bool filled_ = false, in_scratch_ = false;
 
   std::pmr::memory_resource* resource_;
   std::pmr::vector<KeyState> keys_;
   std::span<const Batch> batches_;
   std::span<const uint64_t> batch_numbers_;
-  std::pmr::vector<Range> unfinished_;
   std::size_t quantum_, count_ = 0;
   Entry* entries_ = nullptr;
   Entry* scratch_ = nullptr;
@@ -214,12 +251,9 @@ class KeyOrder {
   std::pmr::vector<uint64_t> starts_;
   std::pmr::vector<std::pair<uint64_t, uint64_t>> ranges_;
   Phase phase_ = Phase::Inspect;
-  Range range_{};
+  Range range_{};  // What the slices order together.
+  Walk walk_;      // Everything, without slices.
   std::size_t position_ = 0, run_begin_ = 0, build_batch_ = 0, measure_key_ = 0;
-  uint64_t first_word_ = 0, differing_ = 0;
-  std::array<uint8_t, 9> passes_{};
-  std::size_t pass_ = 0, pass_count_ = 0;
-  bool in_scratch_ = false, in_order_ = true, ordering_batches_ = false;
-  std::array<std::size_t, 256> offsets_{};
+  bool in_order_ = true;
 };
 }  // namespace quixote::detail
