@@ -97,6 +97,7 @@ const std::vector<Form>& Forms() {
       {"derived tables", [](size_t n) { return "SELECT k FROM " + Repeat("(SELECT k FROM ", n) + "t" + Repeat(") q", n); }, 20},
       {"union all", [](size_t n) { return Join(n + 1, " UNION ALL ", [](size_t) { return "SELECT k FROM t"; }); }, 100, 450},
       {"left join", [](size_t n) { return "SELECT count(*) FROM t a" + Join(n, "", [](size_t i) { const auto x = "a" + std::to_string(i); return " LEFT JOIN t " + x + " ON a.k = " + x + ".k"; }); }, 40, 200},
+      {"joins of joins", [](size_t n) { return "SELECT count(*) FROM t a0" + Join(n, "", [](size_t i) { return " LEFT JOIN t a" + std::to_string(i + 1); }) + Join(n, "", [n](size_t i) { return " ON a" + std::to_string(n - i - 1) + ".k = a" + std::to_string(n - i) + ".k"; }); }, 12, 200},
       {"concat arguments", [](size_t n) { return "SELECT concat(" + Join(n + 1, ", ", [](size_t) { return "'a'"; }) + ")"; }, 5000},
       {"rows of values", [](size_t n) { return "SELECT count(*) FROM (VALUES " + Join(n + 1, ", ", [](size_t i) { return "(abs(" + std::to_string(i) + "))"; }) + ") v"; }, 3000},
       {"cube", [](size_t n) { return "SELECT count(*) FROM t GROUP BY CUBE(" + Join(n, ", ", [](size_t i) { return "k + " + std::to_string(i); }) + ")"; }, 10, 10},
