@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <cstddef>
+#include <optional>
 #include <string_view>
 #include "quixote/batch.h"
 
@@ -25,9 +26,10 @@ size_t FormatFloat(float value, char* out);
 
 // A BLOB in text, as DuckDB writes it. Printable ASCII stands for itself. A quote, a backslash and every
 // other byte is written as \xAA, with two hexadecimal digits. Parsing takes any other ASCII character as it
-// is, and returns false for a byte that is not ASCII or a backslash without its digits. It writes at most
-// text.size() bytes and sets `size`.
-bool ParseBlob(std::string_view text, char* out, size_t& size);
+// is. ParsedBlobSize gives nothing for a byte that is not ASCII or a backslash without its digits, and
+// ParseBlob takes only a text that has a size.
+std::optional<size_t> ParsedBlobSize(std::string_view text);
+void ParseBlob(std::string_view text, char* out);
 size_t FormattedBlobSize(std::string_view bytes);
 void FormatBlob(std::string_view bytes, char* out);
 inline constexpr std::string_view kInvalidBlobText =

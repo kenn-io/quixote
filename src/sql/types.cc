@@ -453,11 +453,10 @@ Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const 
         return detail::ExprAccess::Make(std::move(number));
       }
       if (target_type.is_binary()) {
-        std::string bytes(literal_ast->text.size(), '\0');
-        size_t size = 0;
-        if (!detail::ParseBlob(literal_ast->text, bytes.data(), size))
-          Fail(literal_ast->pos, std::string(detail::kInvalidBlobText));
-        bytes.resize(size);
+        const auto size = detail::ParsedBlobSize(literal_ast->text);
+        if (!size) Fail(literal_ast->pos, std::string(detail::kInvalidBlobText));
+        std::string bytes(*size, '\0');
+        detail::ParseBlob(literal_ast->text, bytes.data());
         return target_type == Type::Binary() ? LitBinary(bytes) : LitBinary(bytes).Cast(target_type);
       }
       if (target_type == Type::Boolean) {

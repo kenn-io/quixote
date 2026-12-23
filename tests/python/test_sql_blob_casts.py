@@ -140,3 +140,11 @@ def test_python_casts_take_the_bytes_as_they_are(session, text, binary):
 def test_python_cast_of_a_number_to_bytes_is_an_error(session):
     with pytest.raises(TypeError, match="cannot cast int64 to binary"):
         session.sql("SELECT * FROM b").select(qe.col("i").cast(qe.Type.binary()))
+
+
+def test_sql_long_text_that_is_no_blob_needs_no_memory_for_one():
+    # The last character makes each text invalid. Its size alone would not fit the limit many times.
+    words = pa.array([r"\x41" * 50_000 + "ä"] * 60 + [r"\x41" * 50_000] * 60)
+    with make_runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime, query_memory_limit=12 << 20) as small:
+        small.register("w", pa.table({"s": words}))
+        assert rows(small.sql("SELECT count(*), count(TRY_CAST(s AS BLOB)), min(octet_length(TRY_CAST(s AS BLOB))) FROM w").collect()) == [(120, 60, 50_000)]

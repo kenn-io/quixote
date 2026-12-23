@@ -749,6 +749,9 @@ std::vector<TreePtr<const BoundExpr>> PartCasts(const Type& from, const Type& to
   const bool maps = from.id() == TypeId::kMap && to.id() == TypeId::kMap;
   const bool structs = from.id() == TypeId::kStruct && to.id() == TypeId::kStruct;
   if (!maps && !structs && !(from.is_list() && to.is_list())) fail();
+  // The entries stay in their order, which other keys can break: 2 and 10 as text.
+  if (maps && to.keys_sorted() && !(from.keys_sorted() && from.key_field().type == to.key_field().type))
+    fail(": its keys may not be in order");
   const auto source = maps ? from.fields().front().type.fields() : from.fields();
   const auto target = maps ? to.fields().front().type.fields() : to.fields();
   BoundPlan parts;
@@ -775,7 +778,8 @@ std::vector<TreePtr<const BoundExpr>> PartCasts(const Type& from, const Type& to
 }
 
 // A struct or list that is packed only to be cast takes its values in the right types from the start.
-// So a NULL or an empty list among them can become anything. Nothing if the cast is an error.
+// So a NULL or an empty list among them can become anything. Nothing if the names or null rules do not
+// allow it, or if the cast leaves a value out. That one can still fail.
 std::optional<Binding> BindPackedAs(const ExprNode& pack, const Type& type, int64_t mode, const BoundPlan& input,
                                     const BindReduction* extract) {
   const auto cast_to = [&](const Expr* value, const Type& to) {
@@ -787,16 +791,16 @@ std::optional<Binding> BindPackedAs(const ExprNode& pack, const Type& type, int6
   } else {
     std::vector<Field> given;
     for (const auto& [name, value] : pack.fields) given.push_back({name, Type::Int64});
-    bool found = false;
+    size_t taken = 0;
     for (const auto& field : type.fields()) {
       const auto* part = SameField(given, field.name, mode);
-      found |= part != nullptr;
+      taken += part != nullptr;
       cast.fields.emplace_back(field.name, cast_to(part ? &pack.fields[part - given.data()].second : nullptr, field.type));
     }
-    if (!found) return std::nullopt;
+    if (taken != given.size()) return std::nullopt;
   }
   auto bound = Bind(cast, input, false, extract);
-  // The type of a list says that its elements can be null, even if none of these can.
+  // The type says that each part can be null, even if none of these values can.
   for (size_t i = 0; i < cast.fields.size(); ++i)
     if (bound.expr->fields[i]->nullable && !type.fields()[pack.op == Op::ListPack ? 0 : i].nullable) return std::nullopt;
   auto packed = std::make_shared<BoundExpr>(*bound.expr);
@@ -952,6 +956,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     std::vector<Field> fields;
     for (const auto& [name, expr] : node.fields) {
       auto child = Bind(ExprAccess::Get(expr), input, false, extract);
+      // As in a list, any part can be null, whatever this value is. SQL says so too.
+      child.field.nullable = true;
       child.field.name = name;
       fields.push_back(std::move(child.field));
       result->fields.push_back(std::move(child.expr));
