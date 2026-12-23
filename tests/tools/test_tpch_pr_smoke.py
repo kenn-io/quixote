@@ -259,6 +259,10 @@ def test_github_client_app_auth_fork_comment_and_errors(tmp_path: Path) -> None:
             if self.path == "/repos/acme/quixote/issues/10/comments?per_page=100":
                 self._send(200, comments)
                 return
+            if self.path.startswith("/repos/acme/quixote/issues/comments/"):
+                found = [c for c in comments if c["id"] == int(self.path.rsplit("/", 1)[1])]
+                self._send(200, found[0]) if found else self._send(404, {"message": "Not Found"})
+                return
             if self.path == "/repos/acme/quixote/git/ref/heads/main":
                 self._send(200, {"object": {"sha": "5169a2bb" * 5}})
                 return
@@ -266,6 +270,16 @@ def test_github_client_app_auth_fork_comment_and_errors(tmp_path: Path) -> None:
                 self._send(429, {"message": "secondary limit"}, headers={"Retry-After": "120"})
                 return
             self._send(404, {"message": f"unexpected GET {self.path}"})
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            body = self._read_body()
+            recorded.append(("PATCH", self.path, self.headers.get("Authorization", ""), body))
+            found = [c for c in comments if self.path == f"/repos/acme/quixote/issues/comments/{c['id']}"]
+            if not found:
+                self._send(404, {"message": "Not Found"})
+                return
+            found[0]["body"] = body["body"]
+            self._send(200, found[0])
 
         def do_POST(self) -> None:  # noqa: N802
             auth = self.headers.get("Authorization", "")
@@ -324,6 +338,12 @@ def test_github_client_app_auth_fork_comment_and_errors(tmp_path: Path) -> None:
         assert comments[0]["body"] == f"quoting {pr_smoke.COMMENT_MARKER}"
         assert comments[1]["body"].endswith("v1")
         assert comments[2]["body"].endswith("v2")
+
+        client.update_comment("acme/quixote", cid1, client.get_comment("acme/quixote", cid1) + " outdated")
+        assert [c["body"].rsplit("\n", 1)[-1] for c in comments[1:]] == ["v1 outdated", "v2"]
+        with pytest.raises(pr_smoke.GitHubAPIError) as exc_gone:
+            client.get_comment("acme/quixote", 499)
+        assert exc_gone.value.status == 404
 
         # Server errors propagate to the caller.
         fail_post_500[0] = True
@@ -1833,6 +1853,12 @@ def test_poll_once_busy_and_head_moved_do_not_trigger_cooldown(tmp_path: Path) -
         def get_collaborator_permission(self, repo: str, username: str) -> str | None:
             return "write"
 
+        def get_comment(self, repo: str, comment_id: int) -> str:
+            return pr_smoke.COMMENT_MARKER
+
+        def update_comment(self, repo: str, comment_id: int, body: str) -> None:
+            pass
+
         def create_comment(self, repo: str, number: int, body: str) -> int:
             posted.append((number, body))
             return 950 + len(posted)
@@ -2005,6 +2031,80 @@ def test_a_head_that_never_ran_goes_before_one_that_noise_sent_back(tmp_path: Pa
     assert order[2:] == ["sha_1", "sha_3", "sha_2"]
 
 
+def test_a_push_keeps_the_place_of_a_pr_and_marks_its_old_result(tmp_path: Path) -> None:
+    open_prs: list[pr_smoke.PullRequest] = []
+    comments: dict[int, str] = {}
+    compared: list[str] = []
+    edits_fail = [False]
+
+    class Client:
+        def get_token(self, repo: str) -> str:
+            return "ghs_stub"
+
+        def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
+            return list(open_prs)
+
+        def list_pr_files(self, repo: str, number: int) -> list[str]:
+            return ["src/a.cc"]
+
+        def get_branch_sha(self, repo: str, branch: str) -> str | None:
+            return None
+
+        def get_collaborator_permission(self, repo: str, username: str) -> str | None:
+            return "write"
+
+        def create_comment(self, repo: str, number: int, body: str) -> int:
+            comments[len(comments) + 1] = body
+            return len(comments)
+
+        def get_comment(self, repo: str, comment_id: int) -> str:
+            return comments[comment_id]
+
+        def update_comment(self, repo: str, comment_id: int, body: str) -> None:
+            if edits_fail[0]:
+                raise pr_smoke.GitHubAPIError(502, "bad gateway")
+            comments[comment_id] = body
+
+    def fake_compare(repo_dir: Path, wdir: Path, ddir: Path, *, base_sha: str, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
+        compared.append(head_sha)
+        return pr_smoke.SmokeResult(
+            status="no_regression", base_sha=base_sha, head_sha=head_sha, scale="100",
+            host="linux-x86_64", threads=16, rounds=4, pinned=True, max_other_cpus=0.05,
+            base_total_ms=32000.0, head_total_ms=31900.0, total_delta_ms=-100.0, total_delta_pct=-0.31,
+            base_peak_bytes=1024**3, head_peak_bytes=1024**3, passed_count=22, total_count=22,
+        )
+
+    def tick(now: float, **heads: str) -> None:
+        open_prs[:] = [_make_pr(int(name[1:]), sha) for name, sha in heads.items()]
+        pr_smoke.poll_once(
+            Client(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+            state_path=tmp_path / "state.json", settle_seconds=300, max_runs=1, now_fn=lambda: now, compare_fn=fake_compare,
+            fetch_fn=lambda *a, **kw: ("base_sha", kw["expected_head_sha"]), ensure_clone_fn=lambda *a, **kw: None,
+        )
+
+    # PR 1 waits longer than PR 2. That stays so after two more pushes.
+    tick(0, _1="one-a")
+    tick(100, _1="one-b", _2="two-a")
+    tick(200, _1="one-c", _2="two-a")
+    assert compared == []
+    tick(600, _1="one-c", _2="two-a")
+    assert compared == ["one-c"]
+
+    # Once it has its result, a push puts it behind the others. The result says what it is for, and says it once.
+    edits_fail[0] = True
+    tick(700, _1="one-d", _2="two-b")
+    assert "newer commits" not in comments[1]
+    edits_fail[0] = False
+    for now in (800, 900):
+        tick(now, _1="one-d", _2="two-b")
+        assert comments[1].count("There are newer commits") == 1 and "for `one-c`" in comments[1]
+    assert comments[1].startswith(pr_smoke.COMMENT_MARKER) and "31.90 s" in comments[1]
+    tick(1100, _1="one-d", _2="two-b")
+    tick(1200, _1="one-d", _2="two-b")
+    assert compared == ["one-c", "two-b", "one-d"]
+    assert "newer commits" not in comments[2] + comments[3]
+
+
 def test_poll_once_prioritizes_main_prs_over_stacked_and_posts_fresh_comments(tmp_path: Path) -> None:
     open_prs = [
         _make_pr(10, "sha_stacked", base_ref="feature/parent"),
@@ -2028,6 +2128,12 @@ def test_poll_once_prioritizes_main_prs_over_stacked_and_posts_fresh_comments(tm
 
         def get_collaborator_permission(self, repo: str, username: str) -> str | None:
             return "write"
+
+        def get_comment(self, repo: str, comment_id: int) -> str:
+            return pr_smoke.COMMENT_MARKER
+
+        def update_comment(self, repo: str, comment_id: int, body: str) -> None:
+            pass
 
         def create_comment(self, repo: str, number: int, body: str) -> int:
             cid = 1000 + len(posted)
