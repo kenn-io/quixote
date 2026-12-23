@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
-#include "cancel_token.h"
 #include "sql/catalog.h"
 
 #include <atomic>
+#include "cancel_token.h"
 #include "host_function.h"
 #include "quixote/error.h"
 #include "path_text.h"
