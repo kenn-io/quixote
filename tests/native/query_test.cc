@@ -256,6 +256,29 @@ void DecimalFloat32Limits() {
   }
 }
 
+void DecimalFloat64Limits() {
+  using namespace quixote::detail;
+  struct Case { Int128 coefficient; int scale; double nearest; };
+  const Int128 odd = (Int128{1} << 53) + 1;  // Between two values of a double.
+  const Case cases[] = {
+      {odd * 10, 1, 0x1p53}, {odd * 10 + 1, 1, 0x1p53 + 2}, {odd * 10 - 1, 1, 0x1p53}, {-odd * 10 - 1, 1, -0x1p53 - 2},
+      {odd * 5, 1, 0x1p52}, {(odd + 2) * 5, 1, 0x1p52 + 2}, {Int128{1} << 53, 22, 9.007199254740992e-07}, {Int128{1} << 53, 23, 9.007199254740992e-08},
+      {DecimalPower(38) - 1, 0, 1e38}, {DecimalPower(38) - 1, 38, 1.}, {1, 38, 1e-38}, {0, 38, 0.},
+      {kInt128Min, 0, -0x1p127}, {kInt128Max, 0, 0x1p127}, {kInt128Min, 1, -1.7014118346046923e37}, {kInt128Max, 38, 1.7014118346046923},
+  };
+  for (const auto& test : cases)
+    CHECK(std::bit_cast<uint64_t>(DecimalToFloat64(test.coefficient, test.scale)) == std::bit_cast<uint64_t>(test.nearest));
+
+  // A sum of more than 128 bits: 2^40 times the largest decimal, and the smallest.
+  for (const bool negative : {false, true}) {
+    DecimalSum sum;
+    sum.Add(negative ? 1 - DecimalPower(38) : DecimalPower(38) - 1);
+    for (int i = 0; i < 40; ++i) sum.Merge(DecimalSum{sum});
+    CHECK(sum.Average(uint64_t{1} << 40, 0) == (negative ? -1e38 : 1e38));
+    CHECK(sum.Average(uint64_t{1} << 40, 38) == (negative ? -1. : 1.));
+  }
+}
+
 void MathKernelTests() {
   // Math kernels C++ entry points: Sqrt, Power, Ln, Log10, Log2, Exp, Sign, Trunc, IntDivide, decimal Modulo.
   auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
@@ -3334,6 +3357,7 @@ int main() {
     }
     FixedWidthIntegers();
     DecimalFloat32Limits();
+    DecimalFloat64Limits();
     DecimalQueries();
     MathKernelTests();
     MathFunctionAndBitTests();
