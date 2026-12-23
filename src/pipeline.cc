@@ -387,6 +387,7 @@ struct GroupSpill {
   size_t completed_replays = 0, publish_replay = 0;
   size_t max_replay_width = 0, replay_expansion = 6;
   bool replay_limited = false;
+  bool publish_refused = false;  // A slice found no memory, and nothing was left to give any back.
   std::pmr::vector<Tail> tails;
   std::pmr::vector<size_t> flush_offsets;
   std::array<std::mutex, max_fanout> file_locks;
@@ -2825,6 +2826,24 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return count;
   }
 
+  // Called with mutex_ held when a slice found no memory. Batches that are being made or wait in the
+  // output hold some of it. The context that finishes one wakes the others, and so does the consumer
+  // that takes one. When there are none, waiting would never end. But the last one may have left
+  // after the refusal, so the slice gets one more try.
+  InvokeResult WaitForSpillOutput(std::exception_ptr refused) {
+    const bool again = std::exchange(spill_->publish_refused, false);
+    DrainOrdered();
+    {
+      std::lock_guard output_lock(output_->mutex);
+      if (output_->batch) return output_->BlockProducer();
+    }
+    for (size_t i = 0; i < spill_->replays.size(); ++i)
+      if (groups_[i].readers || groups_[i].releasing) return InvokeResult::Waiting;
+    if (again) std::rethrow_exception(std::move(refused));
+    spill_->publish_refused = true;
+    return InvokeResult::Ready;
+  }
+
   InvokeResult PublishSpillSlice(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
     ProfileScope phase(output_->op);
     if (ordered_.front_ready() && DrainOrdered()) query.Wake();
@@ -2873,18 +2892,30 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     auto& target = *source.state;
     std::optional<Batch> batch;
     size_t reduced = count;
-    if (reduced) {
-      while (true) {
-        try {
-          batch = FinishRows(target.plan, target, begin, reduced);
-          break;
-        } catch (const EngineError& error) {
-          if (error.code() != ErrorCode::ResourceLimit || reduced <= 1) throw;
-          reduced /= 2;
-        }
+    std::exception_ptr refused;
+    while (reduced) {
+      try {
+        batch = FinishRows(target.plan, target, begin, reduced);
+        break;
+      } catch (const EngineError& error) {
+        if (error.code() != ErrorCode::ResourceLimit) throw;
+        reduced /= 2;
+        if (!reduced) refused = std::current_exception();
       }
     }
     lock.lock();
+    if (refused) {
+      // Not even one row fits. Give the slice back, and its place in the output.
+      if (!group_slices_.empty() && group_slices_.back().source == slice_source &&
+          group_slices_.back().begin == begin + count)
+        group_slices_.back().begin = begin;
+      else
+        group_slices_.push_back({slice_source, begin, begin + count, false});
+      --source.readers;
+      ordered_.Publish(index, {});
+      return WaitForSpillOutput(std::move(refused));
+    }
+    spill_->publish_refused = false;
     replay.remaining_rows -= reduced;
     if (reduced < count) {
       group_slices_.push_back({slice_source, begin + reduced, begin + count, false});
@@ -3137,6 +3168,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         spill.runs.resize(spill.runs.size() - spill.replays.back().end);
         spill.publish_replay = 0;
         if (CanParallelPublishReplays()) {
+          // Each context may give a slice back when there is no memory for a longer list.
+          group_slices_.reserve(spill.replays.size() + groups_.size());
           for (size_t i = spill.replays.size(); i-- > 0;) {
             groups_[i].readers = 0;
             groups_[i].last_slice_claimed = false;
