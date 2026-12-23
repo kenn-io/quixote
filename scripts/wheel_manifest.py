@@ -1,4 +1,4 @@
-"""Validate the twelve repaired candidates and their source/execution identities."""
+"""Validate the fifteen repaired candidates and their source/execution identities."""
 import argparse
 from email.parser import BytesParser
 import hashlib
@@ -11,7 +11,7 @@ import tomllib
 import xml.etree.ElementTree as ET
 import zipfile
 
-EXPECTED_ABIS = tuple(f"cp3{minor}" for minor in range(11, 15))
+EXPECTED_ABIS = tuple(f"cp3{minor}" for minor in range(11, 16))
 EXPECTED_PLATFORMS = ("manylinux_2_28_x86_64", "macosx_15_0_arm64", "win_amd64")
 EXPECTED_CELLS = tuple((abi, platform) for platform in EXPECTED_PLATFORMS for abi in EXPECTED_ABIS)
 

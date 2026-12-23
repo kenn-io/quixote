@@ -1869,6 +1869,21 @@ class RowWindows : public WindowRanges {
 };
 }  // namespace
 
+bool IgnoresOrder(const Schema& input, const WindowFunction& function) {
+  switch (function.op) {
+    case Op::CountRows: case Op::Count: case Op::CountDistinct: return true;
+    // Additions of floating-point numbers round, and of two equal zeros the first one counts.
+    case Op::Sum: case Op::Avg: case Op::SumDistinct: case Op::AvgDistinct: case Op::Min: case Op::Max:
+      return !TypeOf(input, function).is_floating() && !TypeOf(input, function).is_nested();
+    default: return false;
+  }
+}
+
+bool RunsOnRanges(const Schema& input, const WindowPlan& window) {
+  const auto nested = [&](const WindowFunction& f) { return TypeOf(input, f).is_nested(); };
+  return std::ranges::none_of(window.functions, nested) && RowWindows::Find(input, window, sort_step_rows.output);
+}
+
 Invocation MakeWindowPipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
                               std::shared_ptr<OutputState> output, size_t contexts) {
   const auto flat = [](const Field& f) { return !f.type.is_nested(); };

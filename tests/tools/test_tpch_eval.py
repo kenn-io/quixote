@@ -6,6 +6,7 @@ from decimal import Decimal
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
 import pytest
@@ -326,6 +327,21 @@ def test_run_eval_no_warmup_skips_extra_pass(tmp_path: Path, monkeypatch: pytest
     rep_nowarm2 = tpch_eval.run_eval(tmp_path, mode="benchmark", query_ids=[6], runs=2, warmup=False, skip_hash_check=True)
     assert len(calls) == 2
     assert rep_nowarm2["queries"][0]["median_ms"] == 450.0
+
+
+def test_a_suite_records_the_names_of_all_failed_queries(tmp_path, monkeypatch, capsys):
+    _require_eval()
+    from benchmarks.tpch import eval as tpch_eval, suite
+
+    # The suite keeps the last eight lines of what a runner says. These errors have two lines each.
+    queries = [{"query": f"Q{n:02}", "status": "fail" if n % 2 else "pass", "error": f"no memory\nfor {n}"} for n in range(1, 23)]
+    monkeypatch.setattr(tpch_eval, "run_eval", lambda *a, **k: {"queries": queries, "summary": {"simd_ok": True, "failed": 11}})
+    monkeypatch.setattr(tpch_eval, "_print_report", lambda report: None)
+    monkeypatch.setattr(sys, "argv", ["eval.py", "--data-dir", str(tmp_path)])
+    with pytest.raises(SystemExit):
+        tpch_eval.main()
+    said = suite.last_words(capsys.readouterr().err)
+    assert re.findall(r"Query (Q\d+) failed", said) == [f"Q{n:02}" for n in range(1, 23, 2)] and "no memory for 21" in said
 
 
 @pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")

@@ -85,9 +85,9 @@ def test_bundle_preserves_installed_payloads_and_records_all_bytes(artifacts, bu
     output = tmp_path / "bundle"
     bundle_tool.build_bundle(artifacts, output, revision="a" * 40,
                              run_url="https://github.com/example/quixote/actions/runs/123")
-    assert len(list((output / "wheels/linux").glob("*.whl"))) == 4
-    assert len(list((output / "wheels/macos").glob("*.whl"))) == 4
-    assert len(list((output / "wheels/windows").glob("*.whl"))) == 4
+    assert len(list((output / "wheels/linux").glob("*.whl"))) == 5
+    assert len(list((output / "wheels/macos").glob("*.whl"))) == 5
+    assert len(list((output / "wheels/windows").glob("*.whl"))) == 5
     assert (output / "sdk/linux/lib/libquixote_core.a").read_bytes() == b"linux"
     assert (output / "sdk/macos/lib/libquixote_core.a").read_bytes() == b"macos"
     assert (output / "docs/index.html").read_bytes() == b"<h1>Quixote</h1>"
