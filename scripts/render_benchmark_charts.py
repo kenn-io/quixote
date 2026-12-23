@@ -410,10 +410,10 @@ def _load_single_scaling(directory: Path, publication: bool = True,
 
 
 def _refuse_failed(suite: dict, excluded: set[str]) -> None:
-    """Without the point that failed, a line would end early or go straight across, and nobody would know."""
+    """Without a point that failed or was set aside, a line would end early or go straight across, and nobody would know."""
     for run in suite.get("runs", []):
-        if run.get("status") == "failed" and run["engine"] not in excluded:
-            raise ValueError(f"{run['engine']} failed at {run['threads']} threads ({run.get('error')}); measure it again, "
+        if run.get("status") in ("failed", "disturbed") and run["engine"] not in excluded:
+            raise ValueError(f"{run['engine']} {'failed' if run['status'] == 'failed' else 'was disturbed'} at {run['threads']} threads ({run.get('error')}); measure it again, "
                              "or leave it out with --exclude-engine")
 
 

@@ -420,7 +420,7 @@ def run_eval(
     tables_dir = data_dir / ("vortex" if file_format == "vortex" else "tables")
     if file_format == "vortex":
         prepare_vortex.verify(data_dir)
-    duckdb_threads = manifest.get("threads")
+    duckdb_threads = None if first_run else manifest.get("threads")
     sql_queries = harness.load_tpch_sql_queries() if frontend == "sql" else {}
 
     def verified_paths(names: tuple[str, ...]) -> set[Path]:
@@ -434,7 +434,8 @@ def run_eval(
         builder = TPCH_QUERIES[qid]
         golden_info = manifest["queries"][qname]
         golden_table = pq.read_table(data_dir / golden_info["file"])
-        duckdb_ms = golden_info.get("duckdb_median_ms")
+        # The data set has warm times of DuckDB, which no first run may be compared with.
+        duckdb_ms = None if first_run else golden_info.get("duckdb_median_ms")
         allowed_paths = verified_paths(spec.tables)
 
         def _run_once(run_threads: int, run_io_threads: int, profile: bool = profile) -> tuple[pa.Table, QuerySample]:

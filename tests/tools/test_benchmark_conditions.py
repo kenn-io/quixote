@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -46,11 +47,12 @@ def test_a_first_run_registers_the_tables_of_the_query_on_the_clock(small_data: 
     from benchmarks.tpch import harness
 
     calls, clock = [], iter([10.0, 10.5, 12.5])
-    monkeypatch.setattr(first_run.time, "perf_counter", lambda: next(clock))
+    monkeypatch.setattr(first_run.time, "perf_counter", lambda: calls.append("clock") or next(clock))
     execute = lambda qid: calls.append(f"Q{qid}") or pa.table({"promo_revenue": [2.5]})
     register = lambda tables: calls.append(tuple(sorted(tables)))
     (record,) = harness.time_queries(small_data, execute, register=register, first_run=True, runs=1, queries=[14])
-    assert calls == [("lineitem", "part"), "Q14"]  # Nothing before the clock, and the answer comes from the timed run.
+    # The clock covers both parts and nothing else, and the answer comes from the timed run.
+    assert calls == ["clock", ("lineitem", "part"), "clock", "Q14", "clock"]
     assert (record["register_ms"], record["query_ms"], record["samples_ms"], record["median_ms"]) == ([500.0], [2000.0], [2500.0], 2500.0)
     for queries, runs in (([6, 14], 1), ([6], 3)):
         with pytest.raises(ValueError, match="one run of one query"):
@@ -134,16 +136,22 @@ def test_missing_parts_of_a_file_are_read_before_a_process_starts(small_data: Pa
 
     path = small_data / "tables" / "lineitem.parquet"
     path.write_bytes(os.urandom(5 * 4096 + 7))
+
+    def in_memory() -> int:
+        """The bytes of the file that the page cache holds, as the system says."""
+        said = subprocess.run([shutil.which("fincore") or pytest.skip("needs fincore"), "--bytes", "--noheadings", "--output", "RES",
+                               str(path)], capture_output=True, text=True, check=True)
+        return int(said.stdout)
+
     first_run.read_missing([path])
     assert first_run.read_missing([path]) == 0
     with path.open("rb") as file:
         os.fsync(file.fileno())
         os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-    dropped = first_run.read_missing([path])
-    if not dropped:
+    if in_memory():
         pytest.skip("this file system keeps the file in memory")
-    assert dropped == path.stat().st_size
-    assert first_run.read_missing([path]) == 0
+    assert first_run.read_missing([path]) == path.stat().st_size
+    assert in_memory() >= path.stat().st_size and first_run.read_missing([path]) == 0
 
 
 def test_a_quixote_build_without_its_vector_code_fails_like_any_other_engine(tmp_path: Path, monkeypatch):
@@ -170,6 +178,8 @@ def test_a_program_that_starts_late_in_a_run_is_noticed():
     late = _turns(*[(5.0, 0.0)] * 40, *[(5.0, 10.0)] * 4)
     assert cpus.busiest_stretch(late) == 2.0  # The mean over the whole run is 0.18.
     assert "2.00 of the socket's CPUs" in suite.disturbance(late, 0.5) and not suite.disturbance(late, None)
+    # Two busy queries with a quiet one between them: every 20 seconds have 0.5, and all 30 seconds have more.
+    assert cpus.busiest_stretch(_turns((100.0, 0.0), (10.0, 10.0), (10.0, 0.0), (10.0, 10.0), (100.0, 0.0))) == 0.667
     # One short query says little, but the 20 seconds around it do. A long query is a stretch of its own.
     assert cpus.busiest_stretch(_turns((9.0, 0.0), (1.0, 4.0), (10.0, 0.0), (10.0, 0.0))) == 0.2
     assert cpus.busiest_stretch(_turns((40.0, 4.0), (1.0, 0.5))) == pytest.approx(0.11, abs=0.001)
@@ -247,6 +257,13 @@ def test_a_chart_names_its_condition_and_refuses_unnamed_and_mixed_results(tmp_p
                 result=new.name, sha256=hashlib.sha256(new.read_bytes()).hexdigest()))
         return directory
 
+    # A result that was set aside leaves no file. The line must not go straight across its thread count.
+    gap = _scaling_dir(tmp_path, "gap", "a" * 40, "CPU", [("duckdb", 16, 20.0), ("duckdb", 4, 60.0), ("acero", 4, 90.0)])
+    _rewrite(gap / "suite.json", lambda s: s["runs"].append({"engine": "duckdb", "threads": 8, "status": "disturbed", "error": "busy"}))
+    with pytest.raises(ValueError, match="duckdb was disturbed at 8 threads .busy."):
+        charts.load_scaling(gap)
+    assert set(charts.load_scaling(gap, exclude_engines={"duckdb"})["totals"]) == {"acero"}
+
     warm, first = sweep("warm", "duckdb", WARM), sweep("first", "duckdb", FIRST)
     assert "Warm session" in charts.render_scaling_svg(charts.load_scaling(warm), "light")
     assert "First run" in charts.render_scaling_svg(charts.load_scaling(first), "light")
@@ -266,3 +283,28 @@ def test_the_runners_load_where_python_has_no_posix_modules():
             "import benchmarks.first_run, benchmarks.clients, benchmarks.tpch.harness, benchmarks.clickbench.harness")
     done = subprocess.run([sys.executable, "-c", code], cwd=REPO_ROOT, capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.skipif(not __import__("os").getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+@pytest.mark.parametrize("options", [{"frontend": "plans"}, {"frontend": "sql"}, {"frontend": "sql", "open_scans": True}])
+def test_a_first_run_of_quixote_is_not_compared_with_warm_times_of_duckdb(tmp_path: Path, options: dict):
+    import datetime as dt
+    from decimal import Decimal
+
+    from benchmarks.tpch.eval import run_eval
+
+    for name in ("tables", "golden"):
+        (tmp_path / name).mkdir()
+    pq.write_table(pa.table({"l_shipdate": [dt.date(1994, 5, 1)], "l_quantity": [Decimal("2.00")],
+                             "l_extendedprice": [Decimal("100.00")], "l_discount": [Decimal("0.06")]}), tmp_path / "tables" / "lineitem.parquet")
+    pq.write_table(pa.table({"revenue": [Decimal("6.0000")]}), tmp_path / "golden" / "q06.parquet")
+    (tmp_path / "manifest.json").write_text(json.dumps({
+        "scale": "tiny", "threads": 2, "tables": {"lineitem": {"file": "tables/lineitem.parquet"}},
+        "queries": {"Q06": {"file": "golden/q06.parquet", "duckdb_median_ms": 5.0}}}))
+    report = run_eval(tmp_path, mode="benchmark", query_ids=[6], runs=1, threads=2, first_run=True, **options)
+    (record,) = report["queries"]
+    assert (record["status"], report["condition"], report["duckdb_threads"]) == ("pass", FIRST, None)
+    assert record["duckdb_ms"] is None and record["ratio_vs_duckdb"] is None
+    assert record["samples_ms"] == pytest.approx([record["register_ms"][0] + record["query_ms"][0]], abs=0.002)
+    # Hand-written plans open their files in the query.
+    assert (record["register_ms"][0] > 0) == (options["frontend"] == "sql")
