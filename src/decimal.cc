@@ -93,13 +93,16 @@ double WideDecimalToFloat64(Int128 coefficient, int scale) noexcept {
   const double top = static_cast<double>(static_cast<int64_t>(coefficient >> 96)) * 0x1p96, middle = piece(48) * 0x1p48, bottom = piece(0);
   const double upper = top + middle, digits = upper + bottom;
   const DoublePair dividend{digits, (middle - (upper - top)) + (bottom - (digits - upper))};
-  // The quotient and a correction are good for about 30 digits. If the result still depends on what
-  // comes after them, it lies next to the middle of two values, and the text decides.
+  // The quotient and a correction are good for about 30 digits.
   const auto& power = decimal_power_pairs[scale];
   const double inverse = decimal_power_inverses[scale], quotient = digits * inverse;
   const double more = Rest(dividend, power, quotient) * inverse, error = std::fabs(quotient) * 0x1p-98;
   const double least = quotient + (more - error), most = quotient + (more + error);
-  return least == most ? least : ReadDigits(coefficient, scale, std::strtod);
+  if (least == most) return least;
+  // At or next to the middle of two values. At the middle, the number is a multiple of 2^-scale.
+  const auto fives = DecimalPower(scale) >> scale;
+  if (coefficient % fives == 0) return std::ldexp(static_cast<double>(coefficient / fives), -scale);
+  return ReadDigits(coefficient, scale, std::strtod);
 }
 
 double DecimalSum::Average(uint64_t count, int scale) const noexcept {

@@ -328,6 +328,18 @@ void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& righ
                       Selection selected, KernelScratch::Slot& out, uint8_t* validity, uint8_t* errors,
                       bool& failed) {
   auto type = e.left->type;
+  if (e.op == Op::Cast && e.type == Type::Float64 && type.id() == TypeId::Decimal128) {
+    // This cast always works, so a row needs nothing but its number.
+    const int scale = type.scale();
+    for (uint64_t j = 0; j < (selected ? selected->size() : count); ++j) {
+      const auto i = selected ? (*selected)[j] : j;
+      const bool valid = !left.validity || bits::GetBit(left.validity, left.offset + i);
+      if (validity) bits::SetBitTo(validity, i, valid);
+      if (valid && !(left.errors && bits::GetBit(left.errors, i)))
+        out.values[i] = std::bit_cast<int64_t>(DecimalToFloat64(ReadLane(left, i), scale));
+    }
+    return;
+  }
   for (uint64_t j = 0; j < (selected ? selected->size() : count); ++j) {
     const auto i = selected ? (*selected)[j] : j;
     const bool valid = (!left.validity || bits::GetBit(left.validity, left.offset + i)) &&
