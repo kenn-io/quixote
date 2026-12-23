@@ -1761,7 +1761,8 @@ class BuildStore {
   // how the build arrived.
   template <class MatchedFn>
   std::optional<Batch> GatherBuildRange(const std::shared_ptr<QueryBudget>& budget, BudgetResource& resource,
-      MatchedFn&& matched, bool keep_matched, size_t begin, size_t end, std::pmr::vector<Pair>& pairs) const {
+      MatchedFn&& matched, bool keep_matched, size_t begin, size_t end, std::pmr::vector<Pair>& pairs,
+      const QueryState& query) const {
     pairs.clear();
     for (auto row = begin; row < end; ++row)
       if (matched(row) == keep_matched) pairs.push_back({0, static_cast<uint32_t>(row)});
@@ -1775,7 +1776,7 @@ class BuildStore {
     size_t out = 0;
     for (; out < fields.size() && source(out) < nleft; ++out)
       columns.push_back(NullColumn(budget, fields[out].type, pairs.size()));
-    GatherBuildColumns(budget, plan_.schema, pairs, out, [&](size_t o) { return source(o) - nleft; }, offsets, columns);
+    GatherBuildColumns(budget, plan_.schema, pairs, out, [&](size_t o) { return source(o) - nleft; }, offsets, columns, &query);
     return MakeSinkBatch(budget, plan_.schema, pairs.size(), columns);
   }
 
@@ -1826,7 +1827,7 @@ class BuildStore {
   void GatherBuildColumns(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
                           std::span<const Pair> pairs, size_t out, BuildColumn&& build_column,
                           std::pmr::vector<uint32_t>& offsets, std::pmr::vector<Column>& columns,
-                          const QueryState* query = nullptr) const {
+                          const QueryState* query) const {
     if (out == schema.fields.size()) return;
     const auto first_batch = pairs.front().right == missing ? missing : rows_[pairs.front().right].batch;
     bool same_batch = first_batch != missing;
@@ -2892,7 +2893,7 @@ class GraceJoin {
     if (contexts_ > 1) lock.unlock();
     ProfileScope probe(out.op, "HashJoin.Probe", ProfilePhase::Probe);
     p.pending = chunk_->GatherBuildRange(budget_, *r_, [&](size_t i) { return right_hits_.Test(i); },
-        plan_.type == JoinType::RightSemi, p.tail_begin, p.tail_end, p.candidates);
+        plan_.type == JoinType::RightSemi, p.tail_begin, p.tail_end, p.candidates, q);
     // Not before: all executor contexts can share `p`, and another one must
     // not take a range whose gather failed for one without rows.
     p.tail = true;
@@ -3413,7 +3414,7 @@ class JoinState {
     if (local.tail) {
       local.pending = store_->GatherBuildRange(
           budget_, *resource_, [&](size_t row) { return matched_build_.Test(row); },
-          plan_.type == JoinType::RightSemi, local.tail_begin, local.tail_end, local.result);
+          plan_.type == JoinType::RightSemi, local.tail_begin, local.tail_end, local.result, query);
       return InvokeResult::Ready;
     }
     if (output.op) phase.rows = local.count - local.lane;

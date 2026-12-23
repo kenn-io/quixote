@@ -907,7 +907,7 @@ class ValueInFrame : public FrameFunction {
     if (type.is_nested()) {
       return PackCells(context_.budget, type, input.count, [&](size_t i) {
         return picked_[i] == kNoRow ? CellValue{} : column.Cell(picked_[i]);
-      });
+      }, &input.interrupt.query);
     }
     if (type.has_byte_offsets()) {
       const StringValue missing = fallback ? StringValue(fallback->text) : std::nullopt;

@@ -109,6 +109,32 @@ void MixesColumnsAndNulls() {
     CHECK((copied[i / 8] >> i % 8 & 1) == (bits[(from[i] + 3) / 8] >> (from[i] + 3) % 8 & 1));
 }
 
+void HidesWhatANullStructHas() {
+  Fixture f;
+  // The first struct is null, with a list of two elements, a text and a number in storage.
+  const auto type = Type::Struct({{"l", Type::List(Type::Int64)}, {"t", Type::Utf8, false}, {"n", Type::Int16}});
+  const auto lists = ListOf(f.source, type.fields()[0].type, Column(Values<int64_t>(f.source, {7, 8, 9})), 3, {0, 2, 3});
+  Column text(Values<char>(f.source, {'a', 'b', 'c'}));
+  text.offsets = Values<int32_t>(f.source, {0, 2, 3});
+  Column rows;
+  rows.validity = Values<uint8_t>(f.source, {0b10});
+  rows.children = NestedColumns::Make(f.source, type, 2, [&](size_t i) {
+    return i == 0 ? lists : i == 1 ? text : Column(Values<int16_t>(f.source, {5, 6}));
+  });
+  const auto out = GatherNested(f.budget, type, rows, std::vector<uint32_t>{0, 1, 0, 0});
+  CHECK((Read<uint8_t>(out.validity, 1) == std::vector<uint8_t>{0b0010}));
+  const auto& fields = out.children->columns;
+  CHECK((Read<int32_t>(fields[0].offsets, 5) == std::vector<int32_t>{0, 0, 1, 1, 1}));
+  CHECK(fields[0].children->length == 1);
+  CHECK((Read<int64_t>(fields[0].children->columns.front().values, 1) == std::vector<int64_t>{9}));
+  CHECK((Read<int32_t>(fields[1].offsets, 5) == std::vector<int32_t>{0, 0, 1, 1, 1}));
+  CHECK(fields[1].values.size() == 1);
+  CHECK((Read<int16_t>(fields[2].values, 4) == std::vector<int16_t>{0, 6, 0, 0}));
+  // A field that may be null has the nulls of its struct, one that may not has none.
+  CHECK((Read<uint8_t>(fields[2].validity, 1) == std::vector<uint8_t>{0b0010}));
+  CHECK(!fields[1].validity.size());
+}
+
 void StopsAtTheLimits() {
   constexpr int32_t kLong = 1 << 20;
   Fixture f(16 << 20);
@@ -163,6 +189,7 @@ int main() {
   try {
     CopiesOnlyWhatRowsHold();
     MixesColumnsAndNulls();
+    HidesWhatANullStructHas();
     StopsAtTheLimits();
     StopsWithItsQuery();
   } catch (const std::exception& error) {

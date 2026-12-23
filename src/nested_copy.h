@@ -10,13 +10,17 @@ struct ColumnRun {
   const Column* column;
   uint64_t begin, count;
 };
-// Adds a row, or a null without a column. Rows that follow each other in a column become one run.
-inline void AddRow(std::pmr::vector<ColumnRun>& runs, const Column* column, uint64_t row) {
-  const auto begin = column ? column->offset + row : 0;
-  if (!runs.empty() && runs.back().column == column && (!column || runs.back().begin + runs.back().count == begin))
-    ++runs.back().count;
+// Rows that follow each other in a column become one run, and so do nulls.
+inline void AddRun(std::pmr::vector<ColumnRun>& runs, const ColumnRun& run) {
+  if (!runs.empty() && runs.back().column == run.column &&
+      (!run.column || runs.back().begin + runs.back().count == run.begin))
+    runs.back().count += run.count;
   else
-    runs.push_back({column, begin, 1});
+    runs.push_back(run);
+}
+// Adds a row, or a null without a column.
+inline void AddRow(std::pmr::vector<ColumnRun>& runs, const Column* column, uint64_t row) {
+  AddRun(runs, {column, column ? column->offset + row : 0, 1});
 }
 
 // A field of a struct as it is stored. One that may not be null has nulls only where the whole struct is
@@ -26,8 +30,9 @@ inline Column StoredField(const Field& field, Column column) {
   return column;
 }
 
-// A new column with these rows, `count` in all, of any type. It shares no buffer with them. A caller that
-// repeats rows gives its query, so that a cancel does not wait for gigabytes of long lists.
+// A new column with these rows, `count` in all, of any type but no private narrow decimals. It shares no
+// buffer with them. A caller that repeats rows gives its query, so that a cancel does not wait for gigabytes
+// of long lists.
 Column CopyRuns(const std::shared_ptr<QueryBudget>& budget, const Type& type, std::span<const ColumnRun> runs,
                 uint64_t count, const QueryState* query = nullptr);
 Column GatherNested(const std::shared_ptr<QueryBudget>& budget, const Type& type, const Column& column,
