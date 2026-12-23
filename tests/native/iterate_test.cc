@@ -512,7 +512,7 @@ void TestErrors() {
   engine.CheckIdle();
 }
 
-// Counts how often a host's table is opened, and notes the columns that were asked for.
+// Counts how often a host's table is opened, and notes the columns that were asked for and the last source.
 struct HostTable {
   HostTable(const Engine& engine, Table rows) {
     query.emplace(engine.session.FromSource(rows.schema(), [this, rows](const ScanRequest& request) {
@@ -522,10 +522,13 @@ struct HostTable {
       for (const auto c : request.columns) schema.fields.push_back(rows.schema().fields[c]);
       std::vector<std::vector<Cell>> values;
       for (const auto c : request.columns) values.push_back(Values(rows, c));
-      return std::make_shared<BatchesSource>(Table::FromBatches(schema, {FixtureBatch(schema, values)}));
+      auto source = std::make_shared<BatchesSource>(Table::FromBatches(schema, {FixtureBatch(schema, values)}));
+      last = source;
+      return source;
     }));
   }
   std::optional<Query> query;
+  std::weak_ptr<BatchSource> last;
   std::atomic<int> opened{0};
   std::vector<std::size_t> columns;
 };
@@ -639,14 +642,96 @@ class FailingSource final : public BatchSource {
   explicit FailingSource(Batch batch) : batch_(std::move(batch)) {}
   const Schema& schema() const override { return batch_.schema(); }
   std::optional<Batch> Next() override {
-    if (std::exchange(failing_, true)) throw EngineError(ErrorCode::IO, "source failed");
+    if (std::exchange(read, true)) throw EngineError(ErrorCode::IO, "source failed");
     return batch_;
   }
   void RequestCancel() noexcept override {}
+  bool read = false;
  private:
   Batch batch_;
-  bool failing_ = false;
 };
+
+// A stream that a recursion keeps is closed with the query, whether a round got to read it or not.
+void TestKeptStreamsAreClosed(std::size_t workers) {
+  Engine engine(workers);
+  const auto table = engine.Ints({"a", "b", "c"}, kEdges);
+  HostTable host(engine, table);
+  engine.Add("k", {"n"}, {{1}, {2}});
+  for (const std::string edges : {"e", "(SELECT a, max(b) AS b FROM e GROUP BY a) g"}) {
+    const auto walk = [&](const std::string& seed, const Query& stream) {
+      return QueryAccess::Iterate(engine.Sql(seed), [&](const Query& working) {
+        return engine.session.Sql("SELECT b FROM " + edges + " JOIN w ON a = n", {{"e", stream}, {"w", working}});
+      }, false);
+    };
+    // The seed meets the limit, so no round runs and the table is not even opened.
+    const auto limited = walk(kOne, *host.query).Limit(1);
+    int opened = host.opened;
+    CHECK(Run(limited) == Rows({{1}}) && host.opened == opened);
+    // An empty seed does not end the recursion. One round runs over no rows.
+    CHECK(walk("SELECT 1::BIGINT AS n WHERE false", *host.query).Collect().num_rows() == 0);
+    CHECK(host.opened == opened + 1 && host.last.expired());
+    CHECK(walk(kOne, *host.query).Collect().num_rows() > 1 && host.opened == opened + 2 && host.last.expired());
+    // Here the limit is met further up, before the first round, in it or after it.
+    for (int run = 0; run < 20; ++run) {
+      CHECK(engine.session.Sql("SELECT r.n FROM r JOIN k ON r.n = k.n LIMIT 1",
+                               {{"r", walk(kOne, *host.query)}, {"k", engine.tables.at("k")}}).Collect().num_rows() == 1);
+      CHECK(host.last.expired());
+      // The same for a stream that exists only once.
+      auto source = std::make_shared<BatchesSource>(table);
+      const std::weak_ptr<BatchSource> closed = source;
+      CHECK(walk(kOne, engine.session.FromSource(std::move(source))).Limit(1).Collect().num_rows() == 1);
+      CHECK(closed.expired());
+    }
+  }
+  engine.CheckIdle();
+}
+
+// The part that fails is kept, and the query around the recursion needs it as well. It fails while the
+// recursion gives out the rows of its seed.
+void TestKeptPartFailsBesideTheSeed(std::size_t workers) {
+  Engine engine(workers), tight(workers, 4 << 20);
+  Rows many;
+  for (int64_t i = 0; i < 100000; ++i) many.push_back({i, i + 1});
+  engine.Add("many", {"a", "b"}, many);
+  tight.Add("many", {"a", "b"}, many);
+  const auto edges = engine.Ints({"a", "b", "c"}, kEdges).batches()[0];
+  const std::string seed = "SELECT a AS n FROM many WHERE a < 60000";
+  const auto query = [&](const Engine& in, const Query& part) {
+    const auto walk = QueryAccess::Iterate(in.Sql(seed), [&](const Query& working) {
+      return in.session.Sql("SELECT g.b FROM g JOIN w ON a = n", {{"g", part}, {"w", working}});
+    }, false);
+    return in.session.Sql("SELECT r.n FROM r JOIN g ON r.n = g.a", {{"r", walk}, {"g", part}});
+  };
+  const auto fails = [&](ErrorCode code, const std::string& text, const std::function<Query()>& make) {
+    Throws(code, text, [&] { make().Collect(); });
+    engine.CheckIdle();
+    Throws(code, text, [&] { for (auto stream = make().Stream(); stream.Next();) {} });
+    engine.CheckIdle();
+    tight.CheckIdle();
+  };
+  for (int run = 0; run < 5; ++run) {
+    fails(ErrorCode::IO, "source failed", [&] {
+      return query(engine, engine.session.Sql("SELECT a, max(b) AS b FROM e GROUP BY a",
+                                              {{"e", engine.session.FromSource(std::make_shared<FailingSource>(edges))}}));
+    });
+    fails(ErrorCode::Invalid, "division by zero", [&] {
+      return query(engine, engine.Sql("SELECT a, max(b // (a - 70000)) AS b FROM many GROUP BY a"));
+    });
+    fails(ErrorCode::ResourceLimit, "", [&] {
+      return query(tight, tight.Sql("SELECT a, max(b) AS b FROM many GROUP BY a"));
+    });
+  }
+  // If the seed fails, that is the error. Nothing asks for the part yet, which would fail in another way.
+  const auto source = std::make_shared<FailingSource>(edges);
+  const auto stream = engine.session.FromSource(source);
+  Throws(ErrorCode::Invalid, "division by zero", [&] {
+    QueryAccess::Iterate(engine.Sql("SELECT 7 // (a - 50000) AS n FROM many"), [&](const Query& working) {
+      return engine.session.Sql("SELECT e.b FROM e JOIN w ON a = n", {{"e", stream}, {"w", working}});
+    }, false).Collect();
+  });
+  CHECK(!source->read);
+  engine.CheckIdle();
+}
 
 void TestErrorsInKeptParts(std::size_t workers) {
   Engine engine(workers);
@@ -734,29 +819,29 @@ void TestPartsThatARoundDoesNotReach(std::size_t workers) {
   engine.CheckIdle();
 }
 
-// A blocked stream that the step reads twice, and a limit that the seed meets.
+// The seed meets a limit after a round has begun to read a stream, which would block forever. The step reads
+// it twice.
 void TestLimitWhileASharedStreamBlocks(std::size_t workers) {
+  if (workers == 1) return;  // the only context would wait for the stream
   Engine engine(workers);
-  const auto table = engine.Ints({"n"}, {{1}, {2}});
-  int entered = 0;
+  const auto batch = engine.Ints({"n"}, {{1}}).batches()[0];
+  // Each batch waits in a stage of its own while the caller has only the first one.
+  const auto seed = engine.session.FromTable(Table::FromBatches(batch.schema(), {batch, batch, batch}));
   for (int run = 0; run < 20; ++run) {
-    const auto source = std::make_shared<BlockingSource>(table.batches()[0], 0);
-    const auto recursion = QueryAccess::Iterate(engine.session.FromTable(table), [&](const Query& working) {
+    const auto source = std::make_shared<BlockingSource>(batch, 0);
+    const auto recursion = QueryAccess::Iterate(seed, [&](const Query& working) {
       return engine.session.Sql("SELECT e.n FROM e JOIN w ON e.n = w.n JOIN (SELECT max(n) AS m FROM e) g ON e.n = g.m",
                                 {{"e", engine.session.FromSource(source)}, {"w", working}});
     }, false);
-    const auto query = engine.session.Sql("SELECT r.n FROM r JOIN k ON r.n = k.n LIMIT 2",
-                                          {{"r", recursion}, {"k", engine.session.FromTable(table)}});
-    uint64_t rows = 0;
-    if (run % 2) rows = query.Collect().num_rows();
-    else for (auto stream = query.Stream(); auto batch = stream.Next();) rows += batch->num_rows();
-    CHECK(rows == 2);
-    if (source->entered.try_wait()) {
-      CHECK(source->cancels > 0);
-      ++entered;
-    }
+    // The join keeps the recursion from knowing the limit.
+    auto stream = engine.session.Sql("SELECT r.n FROM r JOIN k ON r.n = k.n LIMIT 3",
+                                     {{"r", recursion}, {"k", engine.session.FromTable(engine.Ints({"n"}, {{1}, {2}}))}}).Stream();
+    CHECK(stream.Next()->num_rows() == 1);
+    source->entered.wait();
+    uint64_t rows = 1;
+    while (auto more = stream.Next()) rows += more->num_rows();
+    CHECK(rows == 3 && source->cancels > 0);
   }
-  CHECK(workers == 1 || entered > 0);
   engine.CheckIdle();
 }
 
@@ -775,6 +860,69 @@ void TestLimitWhileTheStepWaitsForAStream(std::size_t workers) {
     while (auto batch = stream.Next()) rows += batch->num_rows();
     CHECK(rows == 2);
   }
+  engine.CheckIdle();
+}
+
+// A round that ends before it reaches a kept part does not ask for it. This one would block.
+void TestRoundsThatNeedNoKeptPart(std::size_t workers) {
+  Engine engine(workers);
+  const auto table = engine.Ints({"a", "b"}, {{1, 2}, {2, 3}});
+  const auto walk = [&](const std::shared_ptr<BlockingSource>& source, const std::string& step) {
+    return QueryAccess::Iterate(engine.Sql(kOne), [&](const Query& working) {
+      return engine.session.Sql(step, {{"e", engine.session.FromSource(source)}, {"w", working}});
+    }, false);
+  };
+  const auto source = std::make_shared<BlockingSource>(table.batches()[0], 0);
+  CHECK(ToRows(walk(source, "SELECT b FROM (SELECT e.b FROM e JOIN w ON a = n LIMIT 0) s").Collect()) == Rows({{1}}));
+  CHECK(!source->entered.try_wait());
+  // The first part of the union meets the limit of the round, and the limit on the recursion ends that.
+  CHECK(ToRows(walk(source, "SELECT n FROM (SELECT n + 1 AS n FROM w UNION ALL SELECT b FROM e JOIN w ON a = n) u LIMIT 1")
+                   .Limit(4).Collect()) == Rows({{1}, {2}, {3}, {4}}));
+  CHECK(!source->entered.try_wait());
+  // Both parts start here. The round ends while the stream blocks, and the last round ends the recursion.
+  for (int run = 0; run < 20; ++run) {
+    const auto blocked = std::make_shared<BlockingSource>(table.batches()[0], 0);
+    CHECK(ToRows(walk(blocked, "SELECT x.n FROM (SELECT w.n + 1 AS n FROM w WHERE n < 4 UNION ALL "
+                               "SELECT w.n FROM w JOIN (SELECT b FROM e WHERE b > 0) e ON b < n WHERE n < 0) x LIMIT 1")
+                     .Limit(3).Collect()) == Rows({{1}, {2}, {3}}));
+  }
+  engine.CheckIdle();
+}
+
+// The rows that a recursion keeps are free when it ends, although some rounds never read them. Each
+// recursion here keeps more than half of the memory, and three of them run one after the other.
+void TestRowsThatRoundsDidNotReadAreReleased(std::size_t workers) {
+  constexpr uint64_t limit = 8 << 20;
+  Engine engine(workers, limit);
+  Rows many;
+  for (int64_t i = 0; i < 60000; ++i) many.push_back({i, i + 30000});
+  engine.Add("t", {"a", "b"}, many);
+  const std::string part = "(SELECT a, b, a * 2 AS c, a * 3 AS d, a * 4 AS e FROM t WHERE a >= 0) g";
+  // One part of the round gives its row for a while, and then the part that reads the kept rows runs.
+  const auto skipping = [&] {
+    std::vector<Batch> batches;
+    const auto rows = engine.Sql("SELECT a, b, a * 2 AS c, a * 3 AS d, a * 4 AS e FROM t").Collect();
+    const auto stream = engine.session.FromSource(std::make_shared<BatchesSource>(rows));
+    return QueryAccess::Iterate(engine.Sql(kOne), [&, stream](const Query& working) {
+      return engine.session.Sql("SELECT n FROM (SELECT n + 1 AS n FROM w WHERE n < 6 UNION ALL "
+                                "SELECT b FROM w JOIN g ON a = n AND c + d + e >= 0 WHERE n >= 6) u LIMIT 1",
+                                {{"g", stream}, {"w", working}});
+    }, false);
+  };
+  CHECK(ToRows(skipping().UnionAll(skipping()).UnionAll(skipping()).Collect()).size() == 3 * 8);
+  // The recursion inside each round is stopped above a join, before it has asked for the rows or read them.
+  const auto stopping = [&] {
+    return QueryAccess::Iterate(engine.Sql(kOne), [&](const Query& working) {
+      const auto inner = QueryAccess::Iterate(engine.session.Sql("SELECT n FROM o", {{"o", working}}), [&](const Query& own) {
+        auto all = engine.tables;
+        all.insert_or_assign("w", own);
+        return engine.session.Sql("SELECT b FROM w JOIN " + part + " ON a = n AND c + d + e >= 0", all);
+      }, false);
+      return engine.session.Sql("SELECT n + 1 FROM (SELECT i.n FROM i JOIN o ON i.n >= o.n LIMIT 1) s WHERE n < 40", {{"i", inner}, {"o", working}});
+    }, false);
+  };
+  CHECK(Run(stopping()).size() == 40);
+  CHECK(Run(stopping().UnionAll(stopping()).UnionAll(stopping())).size() == 120);
   engine.CheckIdle();
 }
 
@@ -831,11 +979,15 @@ int main() {
       TestTwoRecursionsInARound(workers);
       TestPartsThatDependOnTheOrderOfTheirRows(workers);
       TestErrorsInKeptParts(workers);
+      TestKeptStreamsAreClosed(workers);
+      TestKeptPartFailsBesideTheSeed(workers);
       TestLimitWhileTheStepWaitsForAStream(workers);
       TestRecursionWithKeptPartsReadTwice(workers);
       TestKeptRowsAreReleased(workers);
       TestPartsThatARoundDoesNotReach(workers);
       TestLimitWhileASharedStreamBlocks(workers);
+      TestRoundsThatNeedNoKeptPart(workers);
+      TestRowsThatRoundsDidNotReadAreReleased(workers);
       TestExplainAndProfile(workers);
     }
     TestErrors();

@@ -19,7 +19,8 @@ static void AddRows(const Input& input, std::optional<uint64_t>& rows) {
   if (input.scan) add(input.scan->EstimatedRows());
   if (input.shared) {
     std::lock_guard lock(input.shared->output->mutex);
-    if (const auto& table = input.shared->output->table) add(table->num_rows());
+    const auto& table = input.shared->output->table;
+    add(table ? std::optional(table->num_rows()) : std::nullopt);
   }
   if (const auto& join = input.join) {
     AddRows(*join->left.input, rows);
@@ -42,24 +43,12 @@ std::atomic<uint64_t>& RoundRowsPerContext() {
 }
 
 Iteration::Iteration(std::shared_ptr<const IteratePlan> plan, std::shared_ptr<OutputState> seed,
-                     std::shared_ptr<OutputState> output, Schema schema, size_t contexts, uint64_t limit,
+                     std::vector<SharedReader> kept, std::shared_ptr<OutputState> output, Schema schema, size_t contexts, uint64_t limit,
                      std::optional<uint64_t> quota, bool spill_enabled)
     : plan_(std::move(plan)), seed_(std::move(seed)), output_(std::move(output)), schema_(std::move(schema)),
-      contexts_(contexts), limit_(limit), quota_(quota), spill_enabled_(spill_enabled),
+      contexts_(contexts), limit_(limit), quota_(quota), spill_enabled_(spill_enabled), kept_(std::move(kept)),
       held_(contexts), team_(contexts) {
   if (plan_->distinct) set_plan_ = BindDistinct(BindInput(schema_));
-  // The recursion is a reader itself, so that no round is the last one.
-  ForEachKept([this](SharedResult& kept) {
-    std::lock_guard lock(kept.output->mutex);
-    ++kept.readers;
-    kept.read_by.push_back(output_);
-  });
-}
-
-template <class F>
-void Iteration::ForEachKept(F visit) const {
-  for (const auto& kept : plan_->inputs) visit(*kept.result);
-  for (const auto& kept : plan_->borrowed) visit(*kept);
 }
 
 bool Iteration::Enter() {
@@ -87,6 +76,7 @@ InvokeResult Iteration::Invoke(QueryState& query, size_t context) {
       auto& invoke = round_->invocations[context];
       if (!invoke) invoke = round_->pipeline.invoke;
       result = invoke(query, context);
+      WakeForParts(query);
     }
     // A pipeline that collects ends with a table.
     if (auto& output = *round_->output; output.sink_wake.exchange(false)) {
@@ -110,7 +100,6 @@ InvokeResult Iteration::Between(QueryState& query, size_t context) {
   auto result = InvokeResult::Ready;
   switch (phase_) {
     case Phase::Seed: result = TakeSeed(query); break;
-    case Phase::Inputs: result = TakeInputs(query); break;
     case Phase::Open:
       // Other contexts can end the round before this returns, so it is the last step here.
       Open(query, context);
@@ -128,9 +117,23 @@ InvokeResult Iteration::Between(QueryState& query, size_t context) {
   return InvokeResult::Waiting;
 }
 
+// A round asks for a kept part when it gets to it. Every context has to come to the stages of that part,
+// because a scan ends when all of them have seen its end.
+void Iteration::WakeForParts(QueryState& query) {
+  if (asked_.load(std::memory_order_relaxed) == kept_.size()) return;
+  const size_t asked = std::ranges::count_if(kept_, [](const SharedReader& kept) { return kept.part().requested.load(); });
+  if (asked_.exchange(asked, std::memory_order_relaxed) != asked) query.Wake();
+}
+
 // Most rounds are small, and there can be thousands. Every context that takes part costs more time
 // than a few rows are worth.
-size_t Iteration::RoundContexts() const {
+size_t Iteration::RoundContexts() {
+  if (!parts_ready_) {
+    parts_ready_ = std::ranges::all_of(kept_, [](const SharedReader& kept) { return kept.part().output->finished.load(); });
+    step_rows_ = 0;
+    AddRows(*plan_->round.root.input, step_rows_);
+    for (const auto& producer : plan_->round.producers) AddRows(*producer.input, step_rows_);
+  }
   if (!step_rows_) return contexts_;
   const auto rows = *step_rows_ + given_;
   return std::clamp<uint64_t>(rows / RoundRowsPerContext() + 1, 1, contexts_);
@@ -159,25 +162,6 @@ InvokeResult Iteration::TakeSeed(QueryState& query) {
     EndRound(query, batches);
     return InvokeResult::Ready;
   }
-}
-
-// Asks for what the step keeps, when the first round needs it, and waits until all of it is there.
-InvokeResult Iteration::TakeInputs(QueryState& query) {
-  bool ready = true, asked = false;
-  ForEachKept([&](SharedResult& kept) {
-    asked = !kept.requested.exchange(true) || asked;
-    ready = ready && kept.output->finished.load(std::memory_order_acquire);
-  });
-  // Every context has to come to these stages. A scan ends when all of them have seen its end.
-  if (asked) query.Wake();
-  if (!ready) return InvokeResult::Waiting;
-  inputs_ready_ = true;
-  step_rows_ = 0;
-  AddRows(*plan_->round.root.input, step_rows_);
-  for (const auto& producer : plan_->round.producers) AddRows(*producer.input, step_rows_);
-  team_.store(RoundContexts(), std::memory_order_release);
-  phase_ = Phase::Open;
-  return InvokeResult::Ready;
 }
 
 void Iteration::Open(QueryState& query, size_t context) {
@@ -259,7 +243,7 @@ void Iteration::SetRows(std::pmr::vector<Batch> batches) {
 InvokeResult Iteration::Emit(QueryState& query) {
   const auto batches = rows_->batches();
   if (next_batch_ == batches.size()) {
-    phase_ = inputs_ready_ ? Phase::Open : Phase::Inputs;
+    phase_ = Phase::Open;
     return InvokeResult::Ready;
   }
   {
@@ -285,11 +269,11 @@ void Iteration::Finish() {
   rows_.reset();
   set_.Reset();
   scratch_.reset();
-  ForEachKept([](SharedResult& kept) {
-    std::optional<Table> last;  // freed after the lock
-    std::lock_guard lock(kept.output->mutex);
-    if (--kept.readers == 0) last.swap(kept.output->table);
-  });
+  // A round can end before it has the parts that it asked for. If nobody else reads them, they stop as
+  // under a limit.
+  if (!std::ranges::all_of(kept_, [](const SharedReader& kept) { return kept.part().output->finished.load(); }))
+    output_->limit_reached = true;
+  kept_.clear();
   std::lock_guard lock(output_->mutex);
   output_->finished = true;
   output_->Notify();

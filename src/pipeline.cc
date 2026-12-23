@@ -3730,6 +3730,7 @@ struct LazyPipeline {
   std::atomic<bool> ready{false};
   std::shared_ptr<Pipeline> value;
   ScanProjection projection{};
+  std::optional<SharedReader> reader;
 };
 }  // namespace
 
@@ -3821,7 +3822,8 @@ static Invocation MakeSingleRowPipeline(std::shared_ptr<Input> input, std::share
 
 static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
-    bool restrict_memory, std::shared_ptr<JoinFilters> filters = {}, GroupOutput group_output = {}) {
+    bool restrict_memory, std::shared_ptr<JoinFilters> filters = {}, GroupOutput group_output = {},
+    std::optional<SharedReader> reader = {}) {
   auto* op = output->op;
   if (plan->single_row) return {Timed(op, MakeSingleRowPipeline(std::move(input), std::move(plan), std::move(output), collect)), limit};
   if (plan->window) return {MakeWindowPipeline(input, plan, output, contexts), limit};
@@ -3831,6 +3833,7 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
       !plan->aggregate && plan->keys.empty())
     return {Timed(op, MakeFilteredCollect(std::move(input), std::move(plan), std::move(output), contexts)), limit, true};
   auto lazy = std::make_shared<LazyPipeline>();
+  if (reader) lazy->reader.emplace(std::move(*reader));
   if (input->scan) {
     auto bound = std::make_shared<BoundPlan>(*plan);
     SplitScanConjunctions(*bound);
@@ -3929,10 +3932,7 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
           else if (!input->ClaimSource()) throw EngineError(ErrorCode::Invalid, "stream input has already been executed");
           output->source_claimed = true;
         }
-        if (auto shared = input->shared) {
-          std::lock_guard ready(shared->output->mutex);
-          if (--shared->readers == 0) shared->output->table.reset();
-        }
+        if (lazy->reader) lazy->reader->Release();
         lazy->value = std::move(created);
         QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::initialization_built);)
         lazy->ready.store(true, std::memory_order_release);
@@ -3951,7 +3951,8 @@ void Connect(ProfileSlot* child, ProfileSlot* parent) {
 }
 PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
-    bool restrict_memory, std::shared_ptr<JoinFilters> filters = {}, GroupOutput group_output = {}) {
+    bool restrict_memory, std::shared_ptr<JoinFilters> filters = {}, GroupOutput group_output = {},
+    std::optional<SharedReader> reader = {}) {
   if (!input->table && !input->scan && !input->source && !input->channel && !input->shared)
     throw EngineError(ErrorCode::Internal, "the rows of a recursion are read outside its step");
   if (auto* profiler = output->profiler) {
@@ -3981,7 +3982,7 @@ PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr
     Connect(previous, output->op);
   }
   return PrepareStage(std::move(input), std::move(plan), std::move(output), collect, contexts, limit,
-                      restrict_memory, std::move(filters), std::move(group_output));
+                      restrict_memory, std::move(filters), std::move(group_output), std::move(reader));
 }
 struct UnionWork {
   std::vector<Invocation> invocations;
@@ -4035,15 +4036,24 @@ void StopStages(std::span<Stage> stages) {
   }
 }
 // A shared part runs in front of the stages that read it, so a limit above them does not stop it. Stops
-// those whose readers have all stopped. One of them can read another one before it. No reader finishes
-// before its part does, because it gets the rows only as a finished table.
+// those whose readers have all stopped or gone. One of them can read another one before it.
 void StopUnreadParts(std::vector<Stage>& stages) {
   for (size_t i = stages.size(); i-- > 0;) {
     const auto& part = stages[i];
     if (!part.producer || part.output->finished || part.output->stopped) continue;
-    if (std::ranges::all_of(part.producer->read_by, [](const auto& reader) { return reader->stopped.load(); }))
-      StopStages(std::span(stages).subspan(part.begin, i + 1 - part.begin));
+    const bool unread = [&] {
+      std::lock_guard lock(part.output->mutex);
+      return std::ranges::all_of(part.producer->readers, [](const auto& reader) { return !reader || reader->stopped; });
+    }();
+    if (unread) StopStages(std::span(stages).subspan(part.begin, i + 1 - part.begin));
   }
+}
+// A reader of `part` whose stage has the output `reader`. A round of a recursion can read a part that
+// runs outside it. The entry of the recursion then stands for the stages of the round.
+SharedReader ReadPart(const std::vector<Stage>& stages, const std::shared_ptr<SharedResult>& part,
+                      const std::shared_ptr<OutputState>& reader) {
+  const bool here = std::ranges::find(stages, part, &Stage::producer) != stages.end();
+  return {part, here ? reader : nullptr};
 }
 std::shared_ptr<OutputState> Channel(QueryProfiler* profiler) {
   auto channel = std::make_shared<OutputState>();
@@ -4835,8 +4845,11 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       for (const auto& kept : iterate->inputs) Connect(kept.result->output->op, channel->op);
     }
     seed->consumer = stages.size();
-    auto iteration = std::make_shared<Iteration>(iterate, std::move(seed), channel, input->schema, contexts, limit, quota,
-                                                 spill_enabled);
+    std::vector<SharedReader> kept;
+    for (const auto& part : iterate->inputs) kept.push_back(ReadPart(stages, part.result, channel));
+    for (const auto& part : iterate->borrowed) kept.push_back(ReadPart(stages, part, channel));
+    auto iteration = std::make_shared<Iteration>(iterate, std::move(seed), std::move(kept), channel, input->schema, contexts,
+                                                 limit, quota, spill_enabled);
     stages.push_back({Timed(channel->op, [iteration = std::move(iteration)](QueryState& query, size_t index) {
                         return iteration->Invoke(query, index);
                       }), channel, begin});
@@ -4959,14 +4972,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     }
     if ((*it)->row_limit == 0)
       for (auto j = begin; j < stages.size(); ++j) stages[j].output->stopped = true;
-    if (input->shared) {
-      auto& part = *input->shared;
-      // Two recursions in one round can read the same rows, and each plans its rounds on its own.
-      std::lock_guard lock(part.output->mutex);
-      ++part.readers;
-      // The rounds of a recursion read what it keeps, which has finished by then.
-      if (!part.output->finished) part.read_by.push_back(destination);
-    }
+    std::optional<SharedReader> reader;
+    if (input->shared) reader.emplace(ReadPart(stages, input->shared, destination));
     // One execution-local cursor for each logical use of a one-shot source.
     if (input->source) input = std::make_shared<Input>(*input);
     GroupOutput groups{prefix, {}};
@@ -4977,7 +4984,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     else if (auto page = BindGroupPage(*stage, next, plans.rend()))
       groups.pruning = *page;
     auto prepared = MakeStagePipeline(input, stage, destination, last && collect,
-                                      contexts, limit, false, filters, std::move(groups));
+                                      contexts, limit, false, filters, std::move(groups), std::move(reader));
     stages.push_back({std::move(prepared.invoke), destination, begin, input->source ? input : nullptr});
     input = std::make_shared<Input>(prefix ? prefix->schema : (*it)->schema, destination);
   }
@@ -4988,7 +4995,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
     std::span<const SharedProducer> producers, bool spill_enabled, bool round) {
   // A single stage sizes the memory reservation of its query. A round has none of its own.
-  if (!round && producers.empty() && !plan->upstream && !input->join && !input->set_op && !input->iterate) {
+  if (!round && producers.empty() && !plan->upstream && !input->join && !input->set_op && !input->iterate && !input->shared) {
     auto pipeline = MakeStagePipeline(input, std::move(plan), output, collect, contexts, limit, true);
     if (input->source) pipeline.cancel_sources = [source = input->source, output] {
       if (output->source_claimed) source->RequestCancel();

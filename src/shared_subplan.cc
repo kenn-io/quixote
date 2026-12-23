@@ -67,8 +67,23 @@ Batch PackReplay(const std::shared_ptr<QueryBudget>& budget, BudgetResource* res
 }
 }  // namespace
 
+SharedReader::SharedReader(std::shared_ptr<SharedResult> part, std::shared_ptr<OutputState> output)
+    : part_(std::move(part)), output_(std::move(output)) {
+  std::lock_guard lock(part_->output->mutex);
+  part_->readers.push_back(output_);
+}
+
+void SharedReader::Release() noexcept {
+  const auto part = std::exchange(part_, nullptr);
+  if (!part) return;
+  std::optional<Table> last;  // freed after the lock
+  std::lock_guard lock(part->output->mutex);
+  part->readers.erase(std::ranges::find(part->readers, output_));
+  if (part->readers.empty()) last.swap(part->output->table);
+}
+
 InvokeResult SharedResult::Publish(QueryState& query, InvokeResult result) {
-  std::optional<Table> retired;
+  std::optional<Table> retired, unread;
   std::unique_lock lock(output->mutex);
   if (!output->table || output->finished || query.IsTerminal()) return result;
   const auto& table = *output->table;
@@ -125,6 +140,7 @@ InvokeResult SharedResult::Publish(QueryState& query, InvokeResult result) {
     output->table.emplace(std::move(combined));
   }
   packed.reset();
+  if (readers.empty()) unread.swap(output->table);
   output->finished = true;
   output->Notify();
   return result;
@@ -626,7 +642,7 @@ PreparedPipeline PrepareRound(const QueryPlan& plan, const WorkingTable& working
   const auto producers = copy.Copy(plan.producers);
   auto root = copy.Copy(plan.root.input);
   // A recursion inside the step can read them in each of its own rounds, so none of those is the last reader.
-  if (copy.has_recursion) rows->readers = 1;
+  if (copy.has_recursion) rows->readers.push_back(nullptr);
   return MakePipeline(ReuseGroupedProbePages(root), plan.root.plan, std::move(output), true, contexts, limit, producers,
                       spill_enabled, true);
 }

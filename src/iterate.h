@@ -40,9 +40,10 @@ std::atomic<uint64_t>& RoundRowsPerContext();
 // a time then does the work between two rounds.
 class Iteration {
  public:
-  // `quota` is the number of rows that the consumer needs, if that is known.
+  // `kept` has the parts of the step that are the same in every round. `quota` is the number of rows that the
+  // consumer needs, if that is known.
   Iteration(std::shared_ptr<const IteratePlan> plan, std::shared_ptr<OutputState> seed,
-            std::shared_ptr<OutputState> output, Schema schema, size_t contexts, uint64_t limit,
+            std::vector<SharedReader> kept, std::shared_ptr<OutputState> output, Schema schema, size_t contexts, uint64_t limit,
             std::optional<uint64_t> quota, bool spill_enabled);
   InvokeResult Invoke(QueryState& query, size_t context);
 
@@ -53,14 +54,14 @@ class Iteration {
     // Each context runs its own copy, as in a query.
     std::vector<Invocation> invocations;
   };
-  enum class Phase { Seed, Inputs, Open, Run, Absorb, Reduce, Emit, Done };
+  enum class Phase { Seed, Open, Run, Absorb, Reduce, Emit, Done };
 
   bool Enter();
   bool Leave();
   InvokeResult Between(QueryState& query, size_t context);
-  size_t RoundContexts() const;
+  size_t RoundContexts();
   InvokeResult TakeSeed(QueryState& query);
-  InvokeResult TakeInputs(QueryState& query);
+  void WakeForParts(QueryState& query);
   void Open(QueryState& query, size_t context);
   void Retire(QueryState& query);
   void EndRound(QueryState& query, std::span<const Batch> batches);
@@ -69,7 +70,6 @@ class Iteration {
   InvokeResult Emit(QueryState& query);
   void SetRows(std::pmr::vector<Batch> batches);
   void Finish();
-  template <class F> void ForEachKept(F visit) const;
 
   const std::shared_ptr<const IteratePlan> plan_;
   const std::shared_ptr<OutputState> seed_, output_;
@@ -78,8 +78,14 @@ class Iteration {
   const uint64_t limit_;
   std::optional<uint64_t> quota_;
   const bool spill_enabled_;
-  // The rows that the step reads besides those of the round before, or nothing if a file does not say.
+  // The recursion is a reader of its own, so that no round is the last one. Empty once it is over.
+  std::vector<SharedReader> kept_;
+  // How many of them the rounds have asked for.
+  std::atomic<size_t> asked_{0};
+  // The rows that the step reads besides those of the round before, or nothing if a file does not say or
+  // a kept part is not there yet.
   std::optional<uint64_t> step_rows_;
+  bool parts_ready_ = false;
 
   // The contexts inside the round, times two, and whether it is closed to others.
   static constexpr uint64_t kClosed = 1, kInside = 2;
@@ -102,7 +108,7 @@ class Iteration {
   std::optional<Table> rows_;
   size_t next_batch_ = 0;
   uint64_t given_ = 0;
-  bool seeded_ = false, inputs_ready_ = false;
+  bool seeded_ = false;
   // For `distinct`: every row so far, as groups in the order of their arrival.
   BoundPlan set_plan_;
   GroupContext set_;
