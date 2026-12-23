@@ -2008,11 +2008,6 @@ struct ExprWalk {
     return seen.emplace(&e, all).first->second;
   }
 };
-bool AnyPartCanFail(ExprWalk& walk, const BoundExpr& e) {
-  const auto fails = [&](const auto& part) { return part && walk.Of(*part).can_fail; };
-  return fails(e.left) || fails(e.right) || fails(e.otherwise) || std::ranges::any_of(e.fields, fails) ||
-         std::ranges::any_of(e.part_casts, fails);
-}
 // How often the expression uses a column that `input` computes.
 size_t ComputedUses(const ExprNode& node, const BoundPlan& input) {
   CheckStack();
@@ -2306,11 +2301,16 @@ BoundPlan BindDistinctAggregates(const BoundPlan& input, const std::vector<Expr>
 
 bool GroupingCanFail(const BoundPlan& plan) {
   ExprWalk walk;
+  const auto fails = [&](const auto& e) { return e && walk.Of(*e).can_fail; };
+  // The part of an aggregate that is computed for each row.
+  const auto argument_fails = [&](const auto& e) {
+    return fails(e->left) || fails(e->right) || fails(e->otherwise) || std::ranges::any_of(e->fields, fails) ||
+           std::ranges::any_of(e->part_casts, fails);
+  };
   // A DISTINCT has a stage of its own, whose keys are the arguments.
   for (const auto* stage = &plan; stage; stage = stage->upstream.get()) {
-    const auto fails = [&](const auto& e) { return walk.Of(*e).can_fail; };
     if (std::ranges::any_of(stage->keys, fails) || std::ranges::any_of(stage->predicates, fails)) return true;
-    if (std::ranges::any_of(stage->values, [&](const auto& e) { return stage->aggregate ? AnyPartCanFail(walk, *e) : fails(e); })) return true;
+    if (stage->aggregate ? std::ranges::any_of(stage->values, argument_fails) : std::ranges::any_of(stage->values, fails)) return true;
   }
   return false;
 }
