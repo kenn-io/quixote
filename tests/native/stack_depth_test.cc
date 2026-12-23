@@ -101,6 +101,8 @@ const std::vector<Form>& Forms() {
       {"rows of values", [](size_t n) { return "SELECT count(*) FROM (VALUES " + Join(n + 1, ", ", [](size_t i) { return "(abs(" + std::to_string(i) + "))"; }) + ") v"; }, 3000},
       {"cube", [](size_t n) { return "SELECT count(*) FROM t GROUP BY CUBE(" + Join(n, ", ", [](size_t i) { return "k + " + std::to_string(i); }) + ")"; }, 10, 10},
       {"tables that read one another", [](size_t n) { return "WITH c0 AS (SELECT k FROM t)" + Join(n, "", [](size_t i) { return ", c" + std::to_string(i + 1) + " AS (SELECT coalesce(k, 1) AS k FROM c" + std::to_string(i) + ")"; }) + " SELECT k FROM c" + std::to_string(n); }, 2000},
+      {"recursions that read one another", [](size_t n) { return "WITH RECURSIVE c0(k) AS (SELECT 1 UNION SELECT k + 1 FROM c0 WHERE k < 3)" + Join(n, "", [](size_t i) { const auto x = "c" + std::to_string(i + 1); return ", " + x + "(k) AS (SELECT k FROM c" + std::to_string(i) + " UNION SELECT k + 1 FROM " + x + " WHERE k < 3)"; }) + " SELECT k FROM c" + std::to_string(n); }, 15, 100},
+      {"recursions in each other's last part", [](size_t n) { return "SELECT k FROM (" + Join(n, "", [](size_t i) { const auto x = "r" + std::to_string(i); return "WITH RECURSIVE " + x + "(k) AS (SELECT 1 UNION SELECT k + 1 FROM " + x + " WHERE k < 3 AND k < ("; }) + "SELECT 4" + Join(n, "", [&](size_t i) { return ")) SELECT max(k) + 1 AS k FROM r" + std::to_string(n - 1 - i); }) + ") q"; }, 5, 30},
       {"limits that read one another", [](size_t n) { return "WITH c0 AS (SELECT k FROM t)" + Join(n, "", [](size_t i) { return ", c" + std::to_string(i + 1) + " AS (SELECT k FROM c" + std::to_string(i) + " LIMIT 9)"; }) + " SELECT k FROM c" + std::to_string(n); }, 300, 300},
   };
   return forms;
