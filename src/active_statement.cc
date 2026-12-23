@@ -70,7 +70,7 @@ void ActiveStatement::Leave() noexcept {
   (previous_ ? previous_->next_ : all_.first_) = next_;
   if (next_) next_->previous_ = previous_;
   listed_ = false;
-  // Under the lock, so that nobody sees it cancelled and then not.
+  // Under the lock, so that nobody sees it cancelled and then not, unless the outer one is of another runtime.
   if (!cancelled()) cancel_.End();
 }
 

@@ -698,6 +698,7 @@ void CancelReachesAQueryOfAnotherSession() {
 // while. What ends or starts meanwhile does not change the decision.
 void CancelDecidesBeforeItTells(bool told_first) {
   Fixture f;
+  const Cells seven{7};  // In a lambda with `auto` parameters, Apple clang 17 makes seven nulls of this.
   const auto query_before = std::make_shared<HeldSource>(), query_later = std::make_shared<HeldSource>();
   std::latch told_entered{1}, slow_entered{1}, slow_release{1}, later_entered{1}, later_release{1};
   std::atomic<bool> later_told{false}, kept_known{false};
@@ -715,10 +716,10 @@ void CancelDecidesBeforeItTells(bool told_first) {
         before = planned_before->Join();
         kept_known = kept_token.cancelled();
         // ... and a statement and a query begin.
-        planned_later.emplace([&] { CHECK(f.Run("SELECT id FROM remote.s.later") == Cells{7}); });
+        planned_later.emplace([&] { CHECK(f.Run("SELECT id FROM remote.s.later") == seven); });
         ran_later.emplace([&] {
           const auto result = f.session.Execute("SELECT id FROM held", {{"held", f.session.FromSource(query_later)}});
-          CHECK(Values(*result.table) == Cells{7});
+          CHECK(Values(*result.table) == seven);
         });
         later_entered.wait();
         query_later->entered.wait();
