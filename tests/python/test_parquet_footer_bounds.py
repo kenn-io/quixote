@@ -180,15 +180,19 @@ EDGES = {
     "decimal18": decimals(18),
     "decimal38": decimals(38),
     "string": ["", "a" * 256, "a" * 257, "a" * 256 + "b", "a" * 255 + "b", "a" * 255 + "\u00e9", "a" * 255 + "\u00e9b",
-               "a" * 254 + "\u00e9b", "b", "z" * 300, "z" * 299 + "{", "\u00e9" * 150, "\U0010ffff" * 64, "\U0010ffff" * 65],
+               "a" * 254 + "\u00e9b", "b", "z" * 300, "z" * 299 + "{", "\u00e9" * 150, "\U0010ffff" * 64],
     "binary": [b"", b"\x00" * 256, b"\x00" * 257, b"\x7f" * 300, b"\x80", b"\x80" + b"\xff" * 300, b"\x81",
-               b"\xff" * 256, b"\xff" * 257, b"\xff" * 300],
+               b"\xff" * 256],
 }
+# One value without a short upper bound takes the maximum from every row group,
+# so these must not share a column with the values above.
+EDGES["string_open"] = ["", "a" * 257, "b", "\U0010ffff" * 64, "\U0010ffff" * 65]
+EDGES["binary_open"] = [b"", b"a" * 257, b"b", b"\xff" * 256, b"\xff" * 257, b"\xff" * 300]
 
 
 @pytest.mark.parametrize("name", EDGES)
 def test_readers_find_every_row(tmp_path, name):
-    dtype, edges = TYPES[name][0], EDGES[name]
+    dtype, edges = TYPES[name.removesuffix("_open")][0], EDGES[name]
     # Every value ends one row group and starts the next one. The struct holds
     # the same values, whose bounds are those of a nested column.
     values = [value for value in sorted(edges) for _ in range(3)]

@@ -2859,6 +2859,54 @@ Borrowing the bytes from the page measured the same as copying them once, and a
 `LIMIT 100` result would have kept the whole page. Not measured on Apple
 Silicon.
 
+## Footer bounds of the Parquet files that Quixote writes
+
+Until December 2026 the writer recorded a minimum and maximum in the footer only
+for narrow and unsigned integers, binary, large strings, Date64, timestamps and
+floats. Nobody had decided against the others. The first writer had no
+statistics, and each type that came later added its own. Every column chunk now
+has them, taken from the bounds of its pages or, for text and binary, from one
+more comparison for each page.
+
+What the files taught us about other readers (PyArrow 26, DuckDB 2.0.1, Polars
+2.0.0, DataFusion 52), with 114,868 random filters on our files and on the same
+rows without statistics:
+
+- **A missing bound is not harmless.** DataFusion merges the bounds of all row
+  groups and takes a missing maximum for "nothing larger". `max()` is then wrong
+  and filters drop rows. This happens when a cut value cannot be raised, for
+  example 300 bytes of `0xFF`. The writer therefore leaves the maximum out of
+  every row group of such a column.
+- **`is_max_value_exact` matters.** DataFusion answers `min()` and `max()` from
+  exact bounds without reading a page.
+- **NaN is still a trap.** Bounds leave out NaN, as the format says. DataFusion
+  sorts NaN above all numbers but trusts the bounds, so `x > 5` can lose NaN rows.
+  Files from PyArrow have the same problem, and our float columns did not change.
+- **Not every reader tests a bound.** With a maximum that is too low in its last
+  byte, DataFusion, PyArrow and our own scan lose rows. DuckDB and Polars return
+  them, so an agreement with those two proves little about cut text.
+
+A bound has at most 256 bytes, like those of the page index. On ClickBench a limit
+of 64 bytes would save a sixth of what the bounds add to the footer, and it would
+lose the difference between long URLs with one prefix.
+
+The planner gains more than the scan. Over TPC-H SF 1 files that we wrote, 7 of
+the 22 SQL plans change, and all 22 are now the plans that the original files get.
+The page index had already saved most reads. A top-K on `l_orderkey` still goes
+from 2.10 to 0.09 MB, and a range of keys skips 45 of 46 row groups by the footer.
+
+`2c03122b` against `8d82b4bf`, one socket of a quiet dual 64-core EPYC 7763 host,
+alternating runs, output in memory:
+
+| Write | Runs each | Before | After | Footer |
+| --- | ---: | ---: | ---: | ---: |
+| `lineitem`, SF 10, 32 threads | 4 | 19.05 to 19.57 s | 19.25 to 19.60 s | 0.49 to 0.67 MB |
+| ClickBench, 12 of 100 files, 32 threads | 3 | 22.41 to 22.76 s | 22.41 to 22.67 s | 0.76 to 0.91 MB |
+| `orders`, SF 10, one thread | 2 | 7.80 to 7.83 s | 7.75 to 7.85 s | 0.07 to 0.11 MB |
+
+The files grow by about 0.01%. Peak working memory stays the same within 0.5%. Not
+measured on Apple Silicon.
+
 ## Vortex scan and writer
 
 - Optional `Quixote::vortex` component (`QUIXOTE_BUILD_VORTEX`, off by default)
