@@ -228,10 +228,10 @@ Column PackCells(const std::shared_ptr<QueryBudget>& budget, const Type& type, s
   } else if (type.is_nested()) {
     for (size_t i = 0; i < count; ++i) if (!get(i).valid) set_null(i);
     result.children = NestedColumns::Make(budget, type, count, [&](size_t c) {
-      return PackCells(budget, type.fields()[c].type, count, [&](size_t i) {
+      return StoredField(type.fields()[c], PackCells(budget, type.fields()[c].type, count, [&](size_t i) {
         const auto v = get(i);
         return v.valid ? ChildAt(type, v.nested, c) : CellValue{};
-      });
+      }));
     });
   } else {
     const auto width = ValueBitWidth(type) / 8;

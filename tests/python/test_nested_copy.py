@@ -140,3 +140,35 @@ def test_sources_stay_as_they_are(case):
     session.sql(f"SELECT {NAMES} FROM t ORDER BY id % 5, id").collect()
     assert source.to_pylist() == before
     assert kept.to_pylist() == again
+
+
+REQUIRED = pa.struct(
+    [
+        pa.field("a", pa.int32(), nullable=False),
+        pa.field("t", pa.string(), nullable=False),
+        pa.field("s", pa.struct([pa.field("x", pa.int8(), nullable=False), pa.field("y", pa.int8())]), nullable=False),
+        pa.field("l", pa.list_(pa.field("item", pa.int32(), nullable=False)), nullable=False),
+    ]
+)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT r.id, v FROM r LEFT JOIN q USING (id) ORDER BY r.id",
+        "SELECT id, v FROM q ORDER BY id DESC",
+        "SELECT id, lag(v) OVER (ORDER BY id) AS v FROM q",
+        "SELECT id, CASE WHEN id > 1 THEN v END AS v FROM q",
+        "SELECT id, v FROM q WHERE id <> 1",
+    ],
+)
+def test_a_null_struct_has_no_null_in_a_required_field(query):
+    values = [{"a": 1, "t": "x", "s": {"x": 1, "y": None}, "l": [1]}, None, {"a": 2, "t": "", "s": {"x": 2, "y": 3}, "l": []}]
+    with qe.Session(qe.Runtime(cpu_threads=1)) as session:
+        session.register("q", pa.table({"id": [1, 2, 3], "v": pa.array(values, REQUIRED)}))
+        session.register("r", pa.table({"id": [3, 9, 2, 1]}))
+        out = pa.table(session.sql(query).collect())["v"].combine_chunks()
+    assert out.type == REQUIRED and out.null_count > 0
+    for name in ("a", "t", "s", "l"):
+        assert out.field(name).null_count == 0
+    assert out.field("s").field("x").null_count == 0

@@ -19,6 +19,13 @@ inline void AddRow(std::pmr::vector<ColumnRun>& runs, const Column* column, uint
     runs.push_back({column, begin, 1});
 }
 
+// A field of a struct as it is stored. One that may not be null has nulls only where the whole struct is
+// null. It gets no bitmap for them, because a reader of the field alone takes such a bitmap for an error.
+inline Column StoredField(const Field& field, Column column) {
+  if (!field.nullable) column.validity = {};
+  return column;
+}
+
 // A new column with these rows, `count` in all, of any type. It shares no buffer with them. A caller that
 // repeats rows gives its query, so that a cancel does not wait for gigabytes of long lists.
 Column CopyRuns(const std::shared_ptr<QueryBudget>& budget, const Type& type, std::span<const ColumnRun> runs,
