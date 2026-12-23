@@ -70,16 +70,17 @@ int main() {
   }
   for (uint32_t c : {0x110000U, 0x13ffffU, 0x1fffffU}) CHECK(!Valid(Encode(c)));
 
-  // Every lead byte with bytes from both sides of each boundary, whole and cut
-  // short, across the ends of vectors and blocks, before nothing and before text.
-  const auto edges = {0x00, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xff};
-  // Every pair of bytes. After a character of three bytes the kernels look both up in
-  // tables. Without one they take a shorter way.
+  // Every pair of bytes. The kernels look it up in tables. They take a shorter way if the
+  // block has only characters of one and two bytes, so each pair also comes after a longer one.
   for (const std::string before : {"", "\xe2\x82\xac"})
     for (int pair = 0; pair < 0x10000; ++pair) Valid(before + static_cast<char>(pair >> 8) + static_cast<char>(pair));
+  // Every lead byte with bytes from both sides of each boundary, whole and cut
+  // short, across the ends of vectors and blocks, before nothing and before text.
+  // Under a sanitizer only across the end of a short vector and of the first block.
+  const auto edges = {0x00, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xff};
   size_t valid = 0, invalid = 0;
   for (size_t start : {0, 13, 14, 15, 29, 30, 31, 61, 62, 63, 125, 126, 127}) {
-    if (sanitized && start != 0 && start != 15 && start != 63) continue;
+    if (sanitized && start != 0 && start != 15 && (start < 61 || start > 63)) continue;
     for (int first = 0xc0; first < 0x100; ++first) {
       for (int second : edges) {
         for (int third : edges) {
@@ -118,6 +119,20 @@ int main() {
       }
       before += fill;
     }
+  }
+
+  // A character divided between two strings, next to each other or with an empty one between
+  // them. All bytes together are valid.
+  for (const std::string whole : {"\xd0\xa9", "\xe2\x82\xac", "\xf0\x9f\x98\x80"}) {
+    const auto* bytes = reinterpret_cast<const uint8_t*>(whole.data());
+    const auto size = static_cast<int32_t>(whole.size());
+    for (int32_t cut = 1; cut < size; ++cut) {
+      const int32_t ends[] = {0, cut, cut, size};
+      CHECK(ValidUtf8(bytes, whole.size()) && !ValidStrings(bytes, ends, 3, whole.size()));
+      CHECK(!ValidStrings(bytes, ends + 1, 2, whole.size()) && !ValidStrings(bytes, ends, 2, whole.size()));
+    }
+    const int32_t around[] = {0, 0, size, size};
+    CHECK(ValidStrings(bytes, around, 3, whole.size()));
   }
 
   // Random edits of random text.
