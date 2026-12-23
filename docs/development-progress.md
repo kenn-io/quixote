@@ -1660,7 +1660,9 @@ measured on Apple Silicon.
     drops is closed before the statement runs. Q20 opens `partsupp` twice for
     that reason: the first query over it is discarded.
   - A second statement still parses the footer again. Sharing it between
-    statements needs a rule for files that change and for the memory held.
+    statements needs a rule for files that change and for the memory held. Only
+    the first statement after a registration gets the footers from there (see "A
+    registered file is read once for the first statement" below).
   - On one socket of a dual 64-core EPYC 7763 host at SF 100, `1c91c98` with and
     without this change alone, planning all 22 queries falls from 2.12 to 1.76 s.
     The whole run falls from 12.97 to 12.56 s at 64 threads (five rounds) and from
@@ -1736,6 +1738,21 @@ measured on Apple Silicon.
     - 16 more bytes in each scan context made Zstd 10% slower in a query of 1 ms,
       with the same number of instructions. The placement of the decompression
       buffers matters and is left to chance.
+- **A registered file is read once for the first statement:** registering a path
+  planned a whole scan, kept its schema and dropped the footers. The first
+  statement read them again. The session now keeps them for its next statement
+  that reads files. That statement takes all of them, compares each file with the
+  version that was read, uses those of its own tables and drops the rest.
+
+  - A file that changed less than two seconds before its registration is not kept.
+    Some file systems count time in steps, so another change could go unnoticed.
+  - A session keeps at most 64 MiB of footers. `metadata_logical_bytes` counts them.
+    A session that registers tables and never reads a file holds them until it closes.
+  - The schema alone would not be cheaper to read. `ARROW:schema`, which decides
+    some types, comes after the row groups, and a footer does not say where they end.
+  - Later statements read each footer of their tables once. Q20 reads that of
+    `partsupp` twice, because it plans a subquery, drops the plan and plans it
+    again. That costs 0.9 ms at SF 100.
 - **Spilled joins probe in ranges that fill a batch (#151):** a spilled join
   stopped getting faster after 4 threads. Its contexts took 1,024 probe rows
   at a time and published in order, so at 8 threads they mostly waited for
