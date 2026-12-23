@@ -25,7 +25,7 @@ SQL. Quixote runs it on as many threads as you give it, and also ships an ADBC
 driver.
 
 <p align="center">
-  <img src=".github/assets/query-profile.png" width="728" alt="A Python script joins two synthetic Parquet files with Quixote SQL, then prints the top three shops and a profile with the time and rows of each operator.">
+  <img src=".github/assets/query-profile.png" width="728" alt="A Python script joins two Parquet files with Quixote SQL, then prints the top three shops and a profile with the time and rows of each operator.">
 </p>
 
 > **Alpha software.** Quixote is an alpha release (`0.5.1`), and its APIs will
