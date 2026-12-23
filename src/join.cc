@@ -1776,12 +1776,32 @@ class BuildStore {
     return end;
   }
 
+  // Whether a build row takes at least half the bytes of its build batch, in
+  // the columns that the join emits.
+  bool FillsBatch(size_t row) const {
+    const auto ref = rows_[static_cast<uint32_t>(row)];
+    const auto& batch = batches_[ref.batch];
+    const auto nleft = RightOnly(plan_.type) ? 0 : plan_.left.plan->schema.fields.size();
+    uint64_t own = 0, all = 0;
+    for (size_t out = 0; out < plan_.schema.fields.size(); ++out) {
+      const auto source = plan_.output_columns.empty() ? out : plan_.output_columns[out];
+      if (source < nleft) continue;
+      const auto& type = plan_.schema.fields[out].type;
+      const auto& col = Columns(batch)[source - nleft];
+      own += ColumnRangeBytes(type, col, ref.offset, 1);
+      all += ColumnRangeBytes(type, col, 0, batch.num_rows());
+    }
+    return own >= all / 2;
+  }
+
   // The build rows in [begin, end) that `matched` selects, as one batch. The
   // range may cross retained build batches, so the output does not depend on
-  // how the build arrived.
+  // how the build arrived. With `borrow` the range is one row, and the batch
+  // refers to the build batch instead of holding a copy.
   template <class MatchedFn>
   std::optional<Batch> GatherBuildRange(const std::shared_ptr<QueryBudget>& budget, BudgetResource& resource,
-      MatchedFn&& matched, bool keep_matched, size_t begin, size_t end, std::pmr::vector<Pair>& pairs) const {
+      MatchedFn&& matched, bool keep_matched, size_t begin, size_t end, std::pmr::vector<Pair>& pairs,
+      bool borrow = false) const {
     pairs.clear();
     for (auto row = begin; row < end; ++row)
       if (matched(row) == keep_matched) pairs.push_back({0, static_cast<uint32_t>(row)});
@@ -1795,6 +1815,14 @@ class BuildStore {
     size_t out = 0;
     for (; out < fields.size() && source(out) < nleft; ++out)
       columns.push_back(NullColumn(budget, fields[out].type, pairs.size()));
+    if (borrow) {
+      const auto row = rows_[pairs.front().right];
+      for (; out < fields.size(); ++out) {
+        columns.push_back(Columns(batches_[row.batch])[source(out) - nleft]);
+        columns.back().offset += row.offset;
+      }
+      return MakeSinkBatch(budget, plan_.schema, 1, columns);
+    }
     GatherBuildColumns(budget, plan_.schema, pairs, out, [&](size_t o) { return source(o) - nleft; }, offsets, columns);
     return MakeSinkBatch(budget, plan_.schema, pairs.size(), columns);
   }
@@ -2919,15 +2947,21 @@ class GraceJoin {
     uint64_t bytes;
     const auto end = chunk_->FitRows(tail_, kEmitRows, limit / contexts_,
                                      null_width_ + sizeof(Pair) + sizeof(uint32_t), bytes);
-    // A single row can exceed the share of a context. Then they take turns.
-    if (tail_bytes_ && tail_bytes_ + bytes > limit) return InvokeResult::Waiting;
+    // A single row can exceed the share of a context. Copies of such rows would
+    // add up in the operators that take the batches, where nothing here can
+    // wait for them. The chunk holds the row anyway, so its batch refers to it.
+    // But that keeps the whole build batch alive. If the row is a small part of
+    // it, contexts take turns with copies.
+    const bool borrow = bytes > limit / contexts_ && chunk_->FillsBatch(tail_);
+    if (borrow) bytes = 0;
+    else if (tail_bytes_ && tail_bytes_ + bytes > limit) return InvokeResult::Waiting;
     tail_bytes_ += p.tail_bytes = bytes;
     p.tail_begin = tail_;
     p.tail_end = tail_ = end;
     if (contexts_ > 1) lock.unlock();
     ProfileScope probe(out.op, "HashJoin.Probe", ProfilePhase::Probe);
     p.pending = chunk_->GatherBuildRange(budget_, *r_, [&](size_t i) { return right_hits_.Test(i); },
-        plan_.type == JoinType::RightSemi, p.tail_begin, p.tail_end, p.candidates);
+        plan_.type == JoinType::RightSemi, p.tail_begin, p.tail_end, p.candidates, borrow);
     // Not before: all executor contexts can share `p`, and another one must
     // not take a range whose gather failed for one without rows.
     p.tail = true;
@@ -2973,7 +3007,7 @@ class GraceJoin {
   bool splitting_build_ = true;
   size_t partition_base_ = 0;
   // Build rows up to tail_ are taken by a context, and up to tail_published_ emitted.
-  // The ranges between them hold tail_bytes_.
+  // The copies between them hold tail_bytes_.
   size_t tail_ = 0, tail_published_ = 0;
   uint64_t tail_bytes_ = 0;
   bool emitting_ = false;
