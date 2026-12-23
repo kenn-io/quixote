@@ -11,6 +11,7 @@
 
 namespace quixote::detail {
 class QueryState;
+struct Vector;
 // Invocation-local views never escape this context-owned, budgeted scratch.
 // Slots form a stack: a parent reclaims its children's slots after evaluation.
 
@@ -205,6 +206,8 @@ struct KernelScratch {
   // Lets the evaluation of one long row, or of a very long expression, stop when its query is cancelled.
   const QueryState* query = nullptr;
   uint32_t evaluated = 0;
+  // What CastPart reads while a nested value is cast.
+  const Vector* parts = nullptr;
 };
 struct Accumulator { uint64_t sum = 0, count = 0; };
 class GroupState;

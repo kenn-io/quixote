@@ -44,7 +44,14 @@ struct StreamData {
       profiler.reset();
     }
   }
-  ~StreamData() { try { Close(); } catch (...) {} }
+  ~StreamData() {
+    if (!query || closed || eof) return;
+    if (query->MayWait()) {
+      try { Close(); } catch (...) {}
+    } else {
+      query->Drop();
+    }
+  }
   void Close() {
     if (closed || !query) return;
     if (query->IsForkedChild()) {
@@ -110,10 +117,11 @@ Query Session::FromSource(std::shared_ptr<BatchSource> source) const {
   if (!source) throw EngineError(ErrorCode::Invalid, "missing batch source");
   return detail::QueryAccess::Make(*this, std::make_shared<detail::Input>(std::move(source)));
 }
-Query Session::FromSource(Schema schema, detail::OpenSource open) const {
+Query Session::FromSource(Schema schema, detail::OpenSource open, SourceOptions options) const {
   if (!open) throw EngineError(ErrorCode::Invalid, "missing table source");
-  return detail::QueryAccess::Make(*this, std::make_shared<detail::Input>(
-      std::move(schema), std::make_shared<const detail::OpenSource>(std::move(open))));
+  auto input = std::make_shared<detail::Input>(std::move(schema), std::make_shared<const detail::OpenSource>(std::move(open)));
+  input->estimated_rows = options.estimated_rows;
+  return detail::QueryAccess::Make(*this, std::move(input));
 }
 Query::Query(std::shared_ptr<const detail::QueryData> data) : data_(std::move(data)) {}
 

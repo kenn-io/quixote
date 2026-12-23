@@ -170,6 +170,16 @@ SpillFile::SpillFile(std::shared_ptr<MemoryLedger> ledger)
 SpillFile::SpillFile(SpillFile&& other) noexcept
     : ledger_(std::move(other.ledger_)), fd_(std::exchange(other.fd_, -1)), profile_(other.profile_),
       size_(std::exchange(other.size_, 0)), rows_(std::exchange(other.rows_, 0)) {}
+SpillFile& SpillFile::operator=(SpillFile&& other) noexcept {
+  if (this == &other) return *this;
+  Discard();
+  ledger_ = std::move(other.ledger_);
+  fd_ = std::exchange(other.fd_, -1);
+  profile_ = other.profile_;
+  size_ = std::exchange(other.size_, 0);
+  rows_ = std::exchange(other.rows_, 0);
+  return *this;
+}
 SpillFile::~SpillFile() { Discard(); }
 void SpillFile::Discard() noexcept {
   if (fd_ >= 0) {

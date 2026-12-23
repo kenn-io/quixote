@@ -190,7 +190,7 @@ void EofWakeCanRunCancellationHook() {
     worker = std::this_thread::get_id();
     submission.reject = true;
     // Empty input reaches EOF without an earlier wake. The EOF wake readies
-    // context one; rejected submission runs the real runtime's hook inline.
+    // context one; its submission is rejected, and the end of this task runs the hook.
     InvokeResult result;
     do { result = invoke(state, index); } while (result == InvokeResult::Ready);
     return result;
@@ -1456,6 +1456,99 @@ void WindowRowsLeaveOneByOneWhileMemoryIsShort() {
   }
 }
 
+// A window on one thread fills its output in one call. The thread that made the call goes on with
+// the first batch, and the others can only be woken for more if there are more.
+void SerialWindowFillsItsOutput() {
+  using namespace quixote::detail;
+  const Schema schema{{{"v", Type::Int64, false, {}}}, {}};
+  // Each function takes a step of its own for every batch.
+  for (const auto& [functions, room] : std::vector<std::pair<size_t, size_t>>{{1, 1}, {1, 3}, {1, 100}, {3, 1}, {3, 3}, {3, 100}}) {
+    auto runtime = MakeTestRuntime({1, 1, 16 << 20});
+    Session session(runtime, 8 << 20);
+    auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+    output->max_buffered = room;
+    input->max_buffered = 5;
+    // Each input batch gives an output batch.
+    for (int64_t b = 0; b < 5; ++b) input->PushBatch(FixtureBatch(schema, {{2 * b, 2 * b + 1}}));
+    input->finished = true;
+    std::vector<Expr> sums_of_all;
+    for (size_t f = 0; f < functions; ++f) sums_of_all.push_back(Col("v").Sum().Alias("s" + std::to_string(f)));
+    auto plan = BindWindow(BindInput(schema), {}, {}, sums_of_all).upstream;
+    auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, 4);
+    std::vector<Cell> values, sums;
+    auto query = RuntimeAccess::Start(session, [&, functions = functions, room = room](QueryState& state, size_t) {
+      while (!output->Count()) CHECK(invoke(state, 0) != InvokeResult::OutputBlocked);
+      CHECK(output->Count() == std::min<size_t>(room, 5));
+      CHECK(output->finished == (room == 100));
+      while (true) {
+        while (auto batch = output->TakeBatch()) {
+          const auto table = Table::FromBatches(plan->schema, {*batch});
+          std::ranges::copy(Values(table, 0), std::back_inserter(values));
+          for (size_t f = 0; f < functions; ++f) std::ranges::copy(Values(table, 1 + f), std::back_inserter(sums));
+        }
+        if (output->finished) return InvokeResult::Finished;
+        (void)invoke(state, 0);
+      }
+    });
+    query->Wait();
+    CHECK(values == (std::vector<Cell>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}));
+    CHECK(sums == std::vector<Cell>(10 * functions, 45));
+    invoke = {};
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  }
+}
+
+// A result can repeat one long string in every row. Batches of such results may not take the memory
+// that a later one needs, however much room for batches the output has. The texts grow a lot from
+// one group of equal keys to the next, and each group is a batch.
+void SerialWindowLeavesMemoryForItsOutput(bool partitioned) {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"t", Type::Utf8, false, {}}}, {}};
+  constexpr size_t kRows = 3;
+  struct Case {
+    std::vector<size_t> lengths;
+    uint64_t limit;
+    size_t first;  // How many batches one call makes at first.
+  };
+  for (const auto& [lengths, limit, first] : {Case{{20, 21, 22, 23, 24}, 10 << 20, 5}, Case{std::vector<size_t>(5, 1 << 20), 10 << 20, 1},
+                                              Case{{1 << 10, 16 << 10, 256 << 10, 2400 << 10, 2401 << 10}, 14 << 20, 1}}) {
+    auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
+    auto runtime = MakeTestRuntime({1, 1, 24 << 20});
+    Session session(runtime, limit);
+    auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+    input->max_buffered = lengths.size();
+    output->max_buffered = 100;
+    for (size_t b = 0; b < lengths.size(); ++b) {
+      auto keys = MutableBuffer::Allocate(storage, kRows * sizeof(int64_t));
+      const auto key = static_cast<int64_t>(b);
+      for (size_t r = 0; r < kRows; ++r) std::memcpy(keys.data() + r * sizeof(key), &key, sizeof(key));
+      const std::string text(lengths[b], 'w');  // Longer texts of one letter are greater.
+      const std::vector<Column> columns{Column(std::move(keys).Freeze()),
+          MakeStrings(storage, kRows, 4, [&](size_t r) { return StringValue(r ? std::string_view("w") : std::string_view(text)); })};
+      input->PushBatch(MakeBatch(storage, schema, kRows, columns));
+    }
+    input->finished = true;
+    const std::vector<std::string> partitions(partitioned, "k");
+    const std::vector<SortKey> order(!partitioned, SortKey{"k"});
+    auto plan = BindWindow(BindInput(schema), partitions, order, {Col("t").Max().Alias("m")}).upstream;
+    auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, 4);
+    size_t rows = 0;
+    auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t) {
+      while (!output->Count() && !output->finished) (void)invoke(state, 0);
+      if (!rows && !partitioned) CHECK(output->Count() == first);
+      while (auto batch = output->TakeBatch()) {
+        for (size_t r = 0; r < batch->num_rows(); ++r, ++rows)
+          CHECK(StringAt(Columns(*batch)[2], r)->size() == lengths[rows / kRows]);
+      }
+      return output->finished ? InvokeResult::Finished : InvokeResult::Ready;
+    });
+    query->Wait();
+    CHECK(rows == kRows * lengths.size());
+    invoke = {};
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  }
+}
+
 // State for each context would exceed the budget. A few rows need none of it, with partitions or
 // without.
 void SmallWindowBudgetWithManyContexts() {
@@ -2582,7 +2675,7 @@ void WindowStreamingPartitionsBoundedMemory() {
     bool done = false;
     {
       std::lock_guard lock(output->mutex);
-      done = output->finished && !output->batch && output->extra.empty();
+      done = output->finished && !output->Count();
     }
     if (done) return InvokeResult::Finished;
     return InvokeResult::Ready;
@@ -3626,6 +3719,9 @@ int main() {
   WindowRowsLeaveBeforeTheInputEnds();
   WindowTotalsWaitWithoutAContext();
   WindowRowsLeaveOneByOneWhileMemoryIsShort();
+  SerialWindowFillsItsOutput();
+  SerialWindowLeavesMemoryForItsOutput(false);
+  SerialWindowLeavesMemoryForItsOutput(true);
   SmallWindowBudgetWithManyContexts();
   WindowLargeLiteralDefaults();
   WindowStreamingPartitionsBoundedMemory();
