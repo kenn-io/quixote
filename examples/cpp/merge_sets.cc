@@ -6,6 +6,7 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -76,7 +77,9 @@ class MergeSets : public FunctionEvaluator {
         if (any) merged->valid[i / 8] |= 1 << (i % 8);
         for (int user = 0; user < 256; ++user)
           if (users[user]) merged->bytes.push_back(static_cast<char>(user));
-        merged->ends.push_back(static_cast<int32_t>(merged->bytes.size()));  // At most 8 MiB in a batch.
+        // Arrow's offsets have 32 bits here. These small sets cannot reach that, but larger values can.
+        if (merged->bytes.size() > INT32_MAX) throw std::length_error("the merged sets of a batch exceed 2 GiB");
+        merged->ends.push_back(static_cast<int32_t>(merged->bytes.size()));
       }
     }
 
