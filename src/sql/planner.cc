@@ -3380,7 +3380,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     // Check if ORDER BY expression structurally matches one of the SELECT item expressions!
     bool matched_select = false;
     for (size_t i = 0; i < items.size(); ++i) {
-      if (AstStructurallyEqual(o.expr, items[i].expr)) {
+      if (AstStructurallyEqual(o.expr, items[i].expr, &rel.columns)) {
         sort_keys.push_back({out_cols[i].physical, o.descending, o.nulls_first});
         matched_select = true;
         break;
@@ -3435,7 +3435,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     }
     bool matched = false;
     for (size_t i = 0; i < items.size(); ++i) {
-      if (AstStructurallyEqual(d, items[i].expr)) {
+      if (AstStructurallyEqual(d, items[i].expr, &rel.columns)) {
         push_distinct_on(out_cols[i].physical);
         matched = true;
         break;
@@ -3443,7 +3443,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     }
     if (matched) continue;
     for (size_t i = 0; i < eff_order_by.size(); ++i) {
-      if (AstStructurallyEqual(d, eff_order_by[i].expr)) {
+      if (AstStructurallyEqual(d, eff_order_by[i].expr, &rel.columns)) {
         push_distinct_on(sort_keys[i].name);
         matched = true;
         break;
