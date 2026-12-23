@@ -33,13 +33,13 @@ void Write(const Session& session, const std::string& path, uint32_t group_rows)
 }
 
 // Joins all rows of the file to those that the filter keeps. The build side can hold a join itself.
-Query Joined(const Session& session, const std::string& path, bool nested) {
+Query Joined(const Session& session, const std::string& path, bool nested, JoinType type = JoinType::Inner) {
   auto build = ScanParquet(session, path).Filter(Col("kept").Equal(Lit(int64_t{1}))).Select({Col("id"), Col("part")});
   if (nested) {
     const Schema parts{{{"p", Type::Int64, false, {}}}, {}};
     build = build.Join(session.FromTable(Table::FromBatches(parts, {FixtureBatch(parts, {{0, 1, 2, 3}})})), {"part"}, {"p"});
   }
-  return ScanParquet(session, path).Select({Col("id").Alias("key")}).Join(build, {"key"}, {"id"});
+  return ScanParquet(session, path).Select({Col("id").Alias("key")}).Join(build, {"key"}, {"id"}, type);
 }
 
 // The batches in which the build side's scan hands on its rows. In order there is one for each page.
@@ -70,11 +70,12 @@ int main() {
   for (const bool nested : {false, true}) {
     CHECK(BuildBatches(session, small, nested) == kRows / kPage);
     CHECK(BuildBatches(session, large, nested) < kRows / kPage / 2);
-    // The rows of the result keep the order of the file, however the build side is read.
+    // The rows of a result keep the order of the file. Those of a right semi join come from the build side.
     std::vector<Cell> expected;
     for (int64_t i = 5; i < kRows; i += kPage) expected.push_back(i);
     for (const auto& path : {small, large})
-      CHECK(Values(Joined(session, path, nested).Collect({.max_contexts = 4})) == expected);
+      for (const auto type : {JoinType::Inner, JoinType::RightSemi})
+        CHECK(Values(Joined(session, path, nested, type).Collect({.max_contexts = 4})) == expected);
   }
   detail::OrderedBuildGroupRows() = limit;
   // PyArrow puts 1,048,576 rows in a row group unless told otherwise.
