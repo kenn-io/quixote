@@ -44,24 +44,23 @@ jobs:
           version: "0.14.0"
           enable-cache: true
       - name: Restore matching compiler cache
-        # Pull requests and main reuse earlier objects; release tags and manual
-        # runs compile from source. Check the header/build-config hash across
-        # both the current branch and main before falling back so a stale PR
-        # cache cannot shadow a newer matching cache on main.
+        # Pull requests and main reuse earlier objects; manual runs compile
+        # from source. Only pushes to main save caches, so pull requests always
+        # restore main's matching header cache before falling back.
         id: ccache-restore
         if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         uses: actions/cache/restore@v6.1.0
         with:
           path: prefix/ccache-store
-          key: ccache-windows-tests-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'pyproject.toml', 'cmake/**', 'include/**', 'src/**/*.h', 'src/**/*.hpp', 'python/bindings/**/*.h', 'third_party/**/*.h', 'tests/support/**/*.h') }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: ccache-windows-tests-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'pyproject.toml', 'cmake/**', 'include/**', 'src/**/*.h', 'src/**/*.hpp', 'python/bindings/**/*.h', 'third_party/**/*.h', 'tests/support/**/*.h') }}-
+          key: ccache-windows-tests-v2-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'pyproject.toml', 'cmake/**', 'include/**', 'src/**/*.h', 'src/**/*.hpp', 'python/bindings/**/*.h', 'third_party/**/*.h', 'tests/support/**/*.h') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-windows-tests-v2-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'pyproject.toml', 'cmake/**', 'include/**', 'src/**/*.h', 'src/**/*.hpp', 'python/bindings/**/*.h', 'third_party/**/*.h', 'tests/support/**/*.h') }}-
       - name: Restore fallback compiler cache
         if: (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && steps.ccache-restore.outputs.cache-matched-key == ''
         uses: actions/cache/restore@v6.1.0
         with:
           path: prefix/ccache-store
-          key: ccache-windows-tests-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: ccache-windows-tests-
+          key: ccache-windows-tests-v2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-windows-tests-v2-
       - name: Prepare workspace-local tools
         run: |
           # Windows' bsdtar reads the xz and zip archives directly.
@@ -86,14 +85,22 @@ jobs:
         run: |
           clang-cl --version
           uv run --no-sync python scripts/workspace.py check
-          cmake --preset windows
+          # The preset embeds debug information in every configuration. The cache need not
+          # hold it. The install below reuses this build, so it has the same settings.
+          cmake --preset windows -DCMAKE_BUILD_TYPE=Release -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=
           cmake --build --preset windows
           ctest --preset windows --no-tests=error -j 4
       - name: Run Python tests
         env:
           QUIXOTE_TEST_PARQUET: "1"
         run: |
-          uv pip install --no-build-isolation --no-deps -e .
+          uv pip install --no-build-isolation --no-deps \
+            -C build-dir=build/windows \
+            -C cmake.build-type=Release \
+            -C cmake.define.CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= \
+            -C cmake.define.QUIXOTE_DEVELOPER_MODE=true \
+            -C cmake.define.BUILD_TESTING=true \
+            -e .
           QUIXOTE_TEST_EXTENSION_DIR="$(cygpath -w "$PWD/build/windows")" \
             uv run --no-sync pytest tests/python -q -rfEs --junitxml=build/windows/python-checks.xml
           uv run --no-sync python scripts/wheel_manifest.py \
@@ -108,10 +115,18 @@ jobs:
           cd validation
           QUIXOTE_ADBC_DRIVER="$driver" uv run --no-sync pytest -q -rfEsxX tests/
       - name: Compiler cache statistics
+        id: ccache-stats
         if: always()
-        run: prefix/ccache/ccache --show-stats --verbose || true
+        run: |
+          prefix/ccache/ccache --show-stats --verbose || true
+          writes=$( (prefix/ccache/ccache --print-stats 2>/dev/null || true) | tr -d '\r' | awk '$1 == "local_storage_write" { print $2 }')
+          if [ "${writes:-0}" -gt 0 ]; then
+            echo "save=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "save=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Save compiler cache
-        if: (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && steps.ccache-restore.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ccache-stats.outputs.save == 'true'
         uses: actions/cache/save@v6.1.0
         with:
           path: prefix/ccache-store

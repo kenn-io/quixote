@@ -427,6 +427,25 @@ def test_named_window_matches_duckdb():
                 session.sql(bad_sql).collect()
 
 
+@pytest.mark.parametrize("threads", [1, 4])
+def test_windows_that_read_no_column(threads):
+    # Every column of the table is pruned, so the window's input has rows but no columns.
+    t = pa.table({"v": [5, 5, 7]})
+    with qe.Session(make_runtime(cpu_threads=threads)) as session:
+        session.register("t", t)
+        for calls, rows in [
+            ("rank() OVER ()", [(1,), (1,), (1,)]),
+            ("dense_rank() OVER ()", [(1,), (1,), (1,)]),
+            ("row_number() OVER ()", [(1,), (2,), (3,)]),
+            ("count(*) OVER ()", [(3,), (3,), (3,)]),
+            ("rank() OVER (), row_number() OVER ()", [(1, 1), (1, 2), (1, 3)]),
+            ("row_number() OVER (), dense_rank() OVER ()", [(1, 1), (2, 1), (3, 1)]),
+        ]:
+            for source, expected in (("t", rows), ("t WHERE false", [])):
+                got = session.sql(f"SELECT {calls} FROM {source}").collect().to_arrow()
+                assert sorted(zip(*(c.to_pylist() for c in got.columns))) == expected, (calls, source)
+
+
 def test_percent_rank_cume_dist_ntile_matches_duckdb():
     sales = pa.table({
         "id": [1, 2, 3, 4, 5, 6, 7, 8],

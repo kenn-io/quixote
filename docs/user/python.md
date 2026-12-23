@@ -131,6 +131,21 @@ Read `runtime.stats()` after collection to see how much memory the query used.
 maximum working, reserved and caller-held bytes over the runtime's lifetime.
 Use a fresh runtime to measure one query.
 
+## When the program ends
+
+Python cancels nothing by itself, so Quixote cancels the queries that still run
+when the program ends, and releases what they use. You need not close runtimes,
+sessions or streams for that. A query in a daemon thread ends that thread with
+`SystemExit`, which Python does not report, and so does a new one. Functions
+that you gave to `atexit` before you imported Quixote run later than this and
+can still use it.
+
+The end of the program waits up to a second for a Python source that has not
+returned, such as a reader that waits for the network. After that its cleanup
+does not run, and queries in later `atexit` functions raise `CancelledError`.
+The cleanup itself, such as a `finally` block that closes a connection, has no
+such limit.
+
 ## Memory between queries
 
 On Linux a runtime keeps some memory that its queries have freed, so that the
@@ -173,7 +188,7 @@ all frames. Chain another `window()` to change the partition, ordering or frame.
 
 ## Disk spilling
 
-Pass `spill_directory` to `Runtime` to let sorts, hash joins, grouped aggregates and set operations write temporary files. For example, `Runtime(spill_directory=path, max_spill_bytes="16 GiB")` caps live runs across queries.
+Pass `spill_directory` to `Runtime` to let sorts, hash joins, grouped aggregates and set operations write temporary files. For example, `Runtime(spill_directory=path, max_spill_bytes="16 GiB")` caps live runs across queries. No part of the path may be a symbolic link, so on macOS, where the temporary directory lies behind one, pass `os.path.realpath(tempfile.gettempdir())`.
 
 ## Compare two query results
 

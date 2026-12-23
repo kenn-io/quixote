@@ -1304,6 +1304,12 @@ measured on Apple Silicon.
 - `Session::RegisterCatalog(name, resolve)` lets a C++ host answer for the tables of
   a catalog when SQL names them, once per statement. Not included: listing the
   host's tables, `ATTACH`, writes, two-part names, and Python.
+- `Session::RegisterFunction(name, arguments, result, open)` lets SQL call a function
+  that a C++ host computes. It is experimental. Each call in a SELECT list is a plan
+  step of its own on an I/O worker. Not included: calls in other clauses, overloads,
+  joining small batches after a selective filter, several calls of one step at a time,
+  a path for cheap functions on CPU workers, and Python. Scoring in a `WITH` query that
+  is read twice, or below `ROLLUP`, keeps the rows in memory and cannot spill.
 - A batch that failed its checks on entry to a query stayed visible to the other
   contexts until the query stopped, and one of them could read its rows. They now
   stop reading input at that point and publish nothing without the batch. Batches
@@ -1417,9 +1423,10 @@ measured on Apple Silicon.
   #363 and #364 on `1c91c98`, on one socket of a quiet dual 64-core EPYC 7763
   host with one thread per core. All 22 queries take 12.5 s through SQL and
   10.5 s by hand at 64 threads. Planning is 1.0 s of the difference.
-  - **Planning.** SQL decodes all 16 `lineitem` columns of the footer on one
-    thread, about 90 ms a query. The hand-written plans name four or five columns
-    and take 38 ms. Footers are 55% to 62% of the planning time of Q10, Q18, Q20
+  - **Planning.** SQL decoded all 16 `lineitem` columns of the footer on one
+    thread, about 90 ms a query ("A footer is decoded only for the columns in use"
+    below changes that). The hand-written plans name four or five columns and
+    take 38 ms. Footers are 55% to 62% of the planning time of Q10, Q18, Q20
     and Q21, and estimating the same scans again is 22% to 30%.
   - **Locks.** Q05, Q07, Q08 and Q21 make 1.8 to 3.5 times as many voluntary
     context switches as by hand and keep 46 to 53 cores busy instead of 54 to 58.
@@ -1615,6 +1622,12 @@ measured on Apple Silicon.
     `FROM '...'` / `DESCRIBE '...'` literals) expand `*`, `?`, `[...]`, and `**`
     globs, and `read_parquet(?)` supports bound string parameters in ADBC
     prepared statements (#112).
+- **Math functions, bit operators and powers in SQL.** The trigonometric
+  functions, `cbrt`, `gcd`, `lcm`, `&`, `|`, `<<`, `>>`, `~` and `xor` are engine
+  operations with Python and C++ spellings, and `^` and `**` are powers. A filter
+  that uses them can be pushed into a scan, unless a row can make it fail, as in
+  `<<`, `gcd` and `lcm`. Limitations: no bit operator takes a `UBIGINT` together
+  with a signed column, and a Parquet scan does not skip row groups by them.
 - **Date functions in SQL.** `strftime`, `strptime`, `make_date` and `make_time`
   are engine operations with Python and C++ spellings. `dayname`, `last_day`,
   `epoch_ms`, `to_timestamp`, `time_bucket` and compound intervals are built from
@@ -1624,6 +1637,11 @@ measured on Apple Silicon.
   planned as `date_trunc`. Limitations: `strptime` refuses week numbers and time
   zone names, `time_bucket` takes no origin, and `INTERVAL (column) DAY`, `age()`
   and `ts - ts` are still missing. The last two need an interval column type.
+- **`range` and `generate_series` in SQL.** They are a scan that computes its
+  numbers, so several threads can work on one, `LIMIT` ends it early, and joins
+  know its size and bounds. 3,306 random calls gave DuckDB 2.0.1's answers.
+  Limitations: no dates or timestamps, and no column of another table as an
+  argument.
 - **Cost-based planning (#136, #139):** joins are ordered from metadata-only
   cardinality estimates, unused columns are pruned through the whole plan, and
   a cross-table `OR` also filters each table that every arm restricts.
@@ -1670,6 +1688,44 @@ measured on Apple Silicon.
     The whole run falls from 12.97 to 12.56 s at 64 threads (five rounds) and from
     52.9 to 52.5 s at 8 (three rounds). Q04 is 14% faster at 64 threads,
     planning included. Q21 holds 19 MB of file metadata instead of 53 MB.
+- **A footer is decoded only for the columns in use:** planning used to build
+  the position, size and bounds of every column of every row group. Now one pass
+  over the footer checks it and notes where the column chunks begin. An entry is
+  decoded when planning or a scan asks for it. The columns that a scan estimate
+  goes through stay decoded with the scan. Integers in the footer are loaded
+  eight bytes at a time. Bounds of four or eight bytes are loaded directly, and a
+  scan estimate decodes each of them once for the whole table and for the row
+  groups left.
+
+  Planning plus clean-up at 32 threads, one socket of a quiet dual 64-core EPYC
+  7763 host, `de5af6dd` without and with this change, sums of the medians per
+  statement, two blocks each. All 65 plans are unchanged:
+
+  | Statements | Tables from | Before | After |
+  | --- | --- | ---: | ---: |
+  | 22 TPC-H, SF 100 | paths | 1,427 / 1,426 ms | 874 / 871 ms |
+  | 22 TPC-H, SF 100 | opened scans | 228 / 229 ms | 74 / 74 ms |
+  | 22 TPC-H, SF 10 | paths | 105 / 105 ms | 92 / 92 ms |
+  | 22 TPC-H, SF 10 | opened scans | 28 / 28 ms | 15 / 15 ms |
+  | 43 ClickBench, 100 files | paths | 580 / 584 ms | 385 / 383 ms |
+  | 43 ClickBench, 100 files | opened scans | 14 / 14 ms | 14 / 14 ms |
+  | 43 ClickBench, one file of 763 row groups | path | 1,125 / 1,126 ms | 456 / 455 ms |
+
+  The last file has one million rows, written by Quixote with bounds for all 105
+  columns. Its footer has the shape of one file with all rows.
+
+  - Whole queries at 32 threads, tables from paths, all 65 answers verified:
+    ClickBench 9.24 s before and 8.76 s after in one round against `de5af6dd`,
+    10.19 to 10.33 s and 9.89 to 10.14 s in three rounds against `8d82b4bf`. TPC-H
+    SF 10 is level. At SF 100 and 64 threads, Q6 from a path falls from 280 to
+    230 ms and Q3 from 545 to 497 ms.
+  - `metadata_logical_bytes` now counts what a scan holds: the footer, the
+    positions and the kept columns. An opened SF 100 `lineitem` scan (16.8 MB
+    footer) holds 18 MB instead of 24 MB, of which 17 MB were reported. After a
+    join it holds 34 MB, because the estimate asks for the bounds of all 11
+    numeric columns and the scan keeps them.
+  - Those 11 columns are also most of what is left at SF 100 from paths. The
+    join estimate uses only the key and filter columns.
 - **A query notices that a Parquet file changed after planning.** A scan of one
   file never looked. After the file was rewritten in place, a filter for the new
   rows returned nothing, because the old statistics excluded every row group. A
@@ -3438,6 +3494,13 @@ rows without statistics:
   byte, DataFusion, PyArrow and our own scan lose rows. DuckDB and Polars return
   them, so an agreement with those two proves little about cut text.
 
+The page index uses the same cut. Before, one value over 256 bytes took the page
+bounds from its whole column chunk. In 6 of the 100 ClickBench files that was so
+for 79 of 4,830 chunks, all in `URL`, `Title`, `Referer` and `OriginalURL`. Now all
+of them have page bounds, and the file grows by 0.03%. In the same rows sorted by `URL`, a
+search for one URL of 457 bytes reads 0.27 instead of 2.08 MB and takes a tenth of
+the instructions. A `LIKE` filter on `URL` takes as many as before.
+
 A bound has at most 256 bytes, like those of the page index. On ClickBench a limit
 of 64 bytes would save a sixth of what the bounds add to the footer, and it would
 lose the difference between long URLs with one prefix.
@@ -3881,6 +3944,57 @@ Silicon.
 
 ## Sort and window throughput
 
+- **All workers order rows that begin alike (#197).** A sort key is ordered in
+  words of 8 bytes, and a word holds 7 bytes of a text. Only the first word was
+  ordered in parallel. Rows that tied on it went to one thread. Texts often begin
+  alike, so `ORDER BY o_clerk, o_orderkey` spent 4.3 of 4.4 s there (15M orders,
+  16 threads).
+
+  The slices now go on with the next word. All long runs of tied rows take each
+  round together, so the number of rounds depends on the length of the keys and
+  not on the number of runs. A shorter run belongs to the slice it begins in.
+
+  Best of two runs in milliseconds, two alternating blocks for each build, on one
+  socket of a quiet dual 64-core EPYC 7763 host against `de5af6dd` (`-O2`, SF 10
+  Parquet, SQL collection):
+
+  | Orders by | Threads | Before | After |
+  | --- | ---: | ---: | ---: |
+  | Clerk, order key | 16 | 4,553, 4,660 | 435, 438 |
+  | | 64 | 5,154, 5,384 | 298, 312 |
+  | Comment | 16 | 5,376, 5,454 | 660, 661 |
+  | | 64 | 5,657, 5,669 | 355, 356 |
+  | Priority, customer, order key | 16 | 1,113, 1,119 | 301, 301 |
+  | | 64 | 1,169, 1,169 | 305, 305 |
+  | `row_number()` by clerk | 16 | 4,998, 5,115 | 793, 851 |
+  | | 64 | 5,897, 6,355 | 1,268, 1,271 |
+
+  These sorts take 0–8% more CPU time on 16 threads and 5–19% more on 64. Number
+  keys that fit in one word take the same time as before: −2 to +2% in four
+  alternating blocks for each build, on 16 and on 64 threads.
+
+  The rest was measured with the same change on the build of the next entry. All 65
+  ClickBench and TPC-H SF 10 answers verify in three rounds on 32 threads.
+  ClickBench took 10.41–11.25 s before and 10.25–10.71 s after, TPC-H 1.75–1.82 s
+  and 1.76–1.87 s.
+
+  Shapes that could defeat it, from memory on 16 threads, best of three runs:
+
+  | Rows | Before | After |
+  | --- | ---: | ---: |
+  | 8M, 99.9% of them with the same text, then a number | 884, 917 | 196, 219 |
+  | 8M in 100 groups of equal texts, then a number | 1,347, 1,468 | 214, 223 |
+  | 2M texts that differ after 300 bytes | 4,190, 4,190 | 445, 456 |
+  | 2M equal texts of 300 bytes, then a number | 3,985, 4,288 | 444, 463 |
+
+  The memory stays the same. The sorts of 8M rows peak at 32 bytes per row before
+  and after. The lists for long runs are allocated before the first row moves. If
+  they do not fit, the sort goes on with one thread. Limitations:
+    - One worker orders a run of up to 131,072 tied rows to its end. A sort that
+      has few such runs, with long texts, keeps few workers busy.
+    - A longer run gets one worker for every 65,536 rows.
+    - Apple Silicon is unmeasured.
+
 - **The workers prepare a parallel sort as well (#197).** In a sort of 15M orders
   by customer and key on 16 threads, the ordering phase took about 140 ms, and
   76 of them ran on one thread at a time. 60 ms went to finding the least and
@@ -3913,9 +4027,6 @@ Silicon.
 
   If the tables for slices do not fit the query's memory, the sort goes on
   with one thread, in the memory that a serial sort needs. Limitations:
-    - Only the first word of a sort key is ordered in parallel. Rows that tie on
-      it go to one thread. `ORDER BY o_clerk, o_orderkey` spends 4.4 of 4.6 s
-      there, because all of these strings begin alike.
     - A sort that spills to disk still orders each run on one thread.
     - Apple Silicon is unmeasured.
 
@@ -4123,11 +4234,10 @@ Silicon.
   next note says how.
   Short batches, a partition spanning an entire batch or insufficient
   room for the pending results switch the remaining input to one reader.
-  Unpartitioned windows, variable-width or nested columns and budgets below
-  64 MiB per context keep the serial evaluator. With a spill directory the
-  ranges may take an eighth of the budget, so that 256 MiB per context are
-  needed. After a sort that did spill, the window had one reader in all cases
-  tried.
+  Nested columns and budgets below 64 MiB per context keep the serial evaluator.
+  Text columns did too, until the note on them below. With a spill directory the
+  ranges may take an eighth of the budget, so that 256 MiB per context are needed.
+  After a sort that did spill, the window had one reader in all cases tried.
 
   Under heavy load the sum without `ORDER BY` fell from 988 to 661 ms
   and from 867 to 595 ms. Voluntary context switches fell 76% and 81%.
@@ -4185,8 +4295,7 @@ Silicon.
   | `sum`, `ROWS 100 PRECEDING`, no partition | 1,593 | 187 | 1,687 | 181 |
   | `avg` of `DOUBLE`, `ROWS 1000 PRECEDING`, no partition | 1,612 | 231 | 1,568 | 194 |
 
-  A window without a partition runs on one thread and does not change here. That
-  is now the largest gap.
+  A window without a partition ran on one thread then. The next note is about it.
 
   At most one range for each context is unpublished, as before, so a slow first
   range stops the others after a while. A query with 24 results for each of 3M
@@ -4195,6 +4304,77 @@ Silicon.
   of 1 to 4 GiB, and it went from 645 to 157 ms. Under smaller limits, and with
   half of all rows in one partition, one thread evaluates the windows in both
   versions, with the same peak.
+
+- **Windows without a partition take ranges of rows.** One thread evaluated them,
+  after it had read the whole sorted input into memory. Functions whose frames
+  reach a fixed number of rows need only the rows around a range. So contexts now
+  take ranges of 32,768 rows of the sort's output, with references to the batches
+  that hold the rows before and after them. The results leave in order through the
+  list of the note above. One context works in the same way.
+
+  Median of three alternating processes in milliseconds, each the median of three
+  runs in a warm session. 15M orders on a 128-CPU Threadripper 5995WX host, `-O2`,
+  against `d8658e2b`, which is #457 on `de5af6dd`:
+
+  | Window ordered by key | 8 threads | 16 | 32 | 64 |
+  | --- | ---: | ---: | ---: | ---: |
+  | `sum`, `ROWS 100 PRECEDING` | 853 → 224 | 935 → 146 | 1,074 → 124 | 1,548 → 164 |
+  | `avg` of `DOUBLE`, `ROWS 1000 PRECEDING` | 848 → 292 | 893 → 185 | 1,046 → 169 | 1,379 → 139 |
+  | `min`, three rows either side | 756 → 215 | 822 → 135 | 1,031 → 118 | 1,526 → 162 |
+  | `row_number` | 187 → 98 | 210 → 75 | 331 → 95 | 644 → 147 |
+  | `lag` | 344 → 139 | 376 → 93 | 478 → 88 | 822 → 149 |
+
+  Partitioned windows took as many user instructions as before on one thread,
+  within 0.1%, and equal or less time on 8 to 64.
+
+    - **Floating-point results keep their bits, for any number of threads.** The
+      sum of a frame depends on the order of its additions. `FoldWindow` folds a
+      frame from two sides of a split. With `ROWS` frames of a fixed length the
+      split moves on by one row more than that length. A range starts its folds at
+      the last such split before it and drops the rows that are not its own. 330
+      random cases on 1, 2, 4 and 16 threads had the same bits as `main` on one
+      thread, with `NaN`, infinities, signed zeros and numbers that nearly cancel.
+      Without the extra rows 16 of 20 cases differed.
+    - Those rows are evaluated twice. A range has more rows where frames are long,
+      up to three times as many. With frames of 20,000 rows one thread executes 7%
+      more instructions than before.
+    - **Memory:** with a spill directory a `sum` over 4.5M rows ran in 48 MiB,
+      where one thread needed 128 MiB before and 16 threads 192 MiB. While memory
+      is short only one range is open at a time. Without one, a limit of 256 MiB
+      was enough on one thread, where 384 MiB were needed.
+    - **These stay on one thread, with all rows in memory:** running totals and
+      other frames with an open end, which includes the default frame. `RANGE` and
+      `GROUPS` frames, and `EXCLUDE`. `rank`, `dense_rank`, `DISTINCT` aggregates
+      and `IGNORE NULLS`. Frames, `lag` and `lead` that reach more than 32,768 rows.
+      Nested columns. Functions that can write one string into many rows, such as
+      `min` of a text column. One such function keeps the whole window there.
+    - A running total of an exact type could add up the totals of the ranges before
+      it. A floating-point one would change its last bits.
+
+- **Text columns no longer keep a window on one thread.** One text column was
+  enough for that, even if it only passed through. The estimate of the memory for a
+  range knew fixed widths only. It now adds the text that the batches of the range
+  hold. `lag` and `lead` write each string at most once, so their input counts
+  twice. `min`, `max`, `first_value`, `last_value`, `nth_value`, and `lag` with
+  `IGNORE NULLS` can write one string into every row, so there the longest string
+  counts once for each row.
+
+  With partitions the rest of the input goes to one thread when a range does not
+  fit, as before. Without partitions there is no way back to one thread, so there
+  the functions that can repeat a string stay on it.
+
+    - **While memory is short, results leave batch by batch.** At first a range
+      without partitions kept its results until it was complete. `lag` of a text of
+      900 characters in 150,000 rows, 136 MiB in all, then failed in up to five of
+      six runs with a working limit of 150 MiB, which was enough for one thread
+      before. Now the only open range hands over each batch and waits while the
+      output is full. The same query works with 88 MiB in all runs. Twelve
+      `DECIMAL` columns had not shown this at any of 17 limits.
+    - With partitions no limit that worked before fails now, in 4 runs at each of 11
+      limits, for text as a key, as a column that passes through and as a result.
+      With 512 MiB `lag` of this text went back to one thread. With a spill
+      directory, where ranges may use an eighth of the limit, all of them did with
+      1 GiB.
 
 - **Less serial work in radix sorts (#197).** The 15M-row date and key
   sort took 40% and 48% less time in two series of seven randomized

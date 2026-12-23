@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import types
@@ -204,6 +205,74 @@ def test_execute_query_disables_spilling_and_rejects_transient_spill(tmp_path: P
             query_memory_limit="1 GiB",
         )
     assert runtime_kwargs == [{"cpu_threads": 1, "io_threads": 1, "memory_limit": "2 GiB"}]
+
+
+def test_run_phase_reuses_one_runtime_and_session_per_scale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("duckdb")
+    pytest.importorskip("pyarrow")
+    qe = pytest.importorskip("quixote")
+    if not os.getenv("QUIXOTE_TEST_PARQUET"):
+        pytest.skip("requires Parquet")
+
+    corpus_dir = tmp_path / "corpus"
+    results_dir = tmp_path / "results"
+    benchdb_runner.main(["corpus", "--output", str(corpus_dir), "--scales", "sf1:0.01,sf10:0.01"])
+
+    events: list[tuple[str, object]] = []
+
+    class _CountingRuntime:
+        def __init__(self, **kwargs) -> None:
+            events.append(("runtime_init", kwargs))
+            self._inner = qe.Runtime(**kwargs)
+
+        def __enter__(self):
+            events.append(("runtime_enter", None))
+            return self._inner.__enter__()
+
+        def __exit__(self, *exc):
+            events.append(("runtime_exit", None))
+            return self._inner.__exit__(*exc)
+
+    class _CountingSession:
+        def __init__(self, runtime, **kwargs) -> None:
+            events.append(("session_init", kwargs))
+            self._inner = qe.Session(runtime, **kwargs)
+
+        def __enter__(self):
+            return self._inner.__enter__()
+
+        def __exit__(self, *exc):
+            return self._inner.__exit__(*exc)
+
+    wrapped_qe = types.SimpleNamespace(Runtime=_CountingRuntime, Session=_CountingSession)
+    monkeypatch.setattr(benchdb_runner, "_import_staged_quixote", lambda _path: wrapped_qe)
+
+    benchdb_runner.main([
+        "run",
+        "--build-out", str(tmp_path / "build"),
+        "--corpus-dir", str(corpus_dir),
+        "--results-dir", str(results_dir),
+        "--scales", "sf1,sf10",
+        "--iterations", "2",
+        "--threads", "2",
+        "--io-threads", "2",
+    ])
+
+    runtime_inits = [e for e in events if e[0] == "runtime_init"]
+    session_inits = [e for e in events if e[0] == "session_init"]
+    lifecycle = [e[0] for e in events if e[0] in ("runtime_enter", "runtime_exit")]
+    assert len(runtime_inits) == 2
+    assert len(session_inits) == 2
+    assert lifecycle == ["runtime_enter", "runtime_exit", "runtime_enter", "runtime_exit"]
+
+    records = json.loads((results_dir / "tpch.json").read_text(encoding="utf-8"))
+    assert len(records) == 46
+    assert records[22]["tags"]["name"] == "tpch-sf1-total"
+    assert records[45]["tags"]["name"] == "tpch-sf10-total"
+    assert len(records[22]["stats"]["data"]) == 2
+    assert len(records[45]["stats"]["data"]) == 2
 
 
 def test_runtime_prefix_discovers_symlinked_venv_and_honors_overrides(

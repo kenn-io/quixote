@@ -320,7 +320,7 @@ def main() -> None:
         parser.error("--run-timeout would count the time spent waiting for --lock")
 
     if args.max_background_cpus is not None and busy_cpu_seconds([]) is None:
-        parser.error("--max-background-cpus requires /proc/stat")
+        parser.error("--max-background-cpus needs to measure other processes, and this system does not say what they use")
 
     args.data_dir = args.data_dir.resolve()
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -460,7 +460,7 @@ def main() -> None:
                 "started_utc": started_utc,
                 "elapsed_s": round(elapsed, 2),
                 "other_busy_cpus": other_cpu,
-                "disk_read_bytes": disk_bytes_read() - read_before,
+                "disk_read_bytes": disk_bytes_read(read_before),
                 "watched": "socket",
                 "pinned_cpus": pinned,
                 "host_env": host_environment(),

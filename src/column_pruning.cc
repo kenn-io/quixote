@@ -4,6 +4,7 @@
 #include "scan_predicate.h"
 #include "window.h"
 #include "iterate.h"
+#include "host_function.h"
 #include <algorithm>
 #include <cstdint>
 #include <set>
@@ -32,11 +33,12 @@ bool WindowFunctionHasInput(Op op) {
   return op != Op::RowNumber && op != Op::Rank && op != Op::DenseRank && op != Op::CountRows;
 }
 
-enum class StageKind { SingleRow, Window, Sort, Limit, Aggregate, Project };
+enum class StageKind { SingleRow, Window, Call, Sort, Limit, Aggregate, Project };
 
 StageKind Classify(const BoundPlan& stage) {
   if (stage.single_row) return StageKind::SingleRow;
   if (stage.window) return StageKind::Window;
+  if (stage.call) return StageKind::Call;
   if (!stage.order.empty()) return StageKind::Sort;
   if (stage.row_limit) return StageKind::Limit;
   if (stage.aggregate) return StageKind::Aggregate;
@@ -119,6 +121,14 @@ StageRequirement RequireForStage(const BoundPlan& stage, size_t in_width, const 
       for (size_t f = 0; f < nfns; ++f)
         if (kept[orig + f] && WindowFunctionHasInput(spec.functions[f].op))
           in[spec.functions[f].column] = 1;
+      break;
+    }
+    case StageKind::Call: {
+      // A result that nobody reads is not worth a call, even if the call could fail.
+      const auto& call = *stage.call;
+      for (size_t i = 0; i < call.pass_through.size(); ++i)
+        if (kept[i]) in[call.pass_through[i]] = 1;
+      if (kept.back()) CollectRefs(call.arguments.values, in);
       break;
     }
     case StageKind::Aggregate: {
@@ -251,9 +261,13 @@ bool ReadsHostTable(const Input& input) {
   CheckStack();
   if (input.join) return ReadsHostTable(*input.join->left.input) || ReadsHostTable(*input.join->right.input);
   if (input.set_op) return ReadsHostTable(*input.set_op->left.input) || ReadsHostTable(*input.set_op->right.input);
-  if (input.iterate) return ReadsHostTable(*input.iterate->seed.input);
+  if (input.iterate)
+    return ReadsHostTable(*input.iterate->seed.input) ||
+           std::ranges::any_of(input.iterate->inputs, [](const auto& p) { return ReadsHostTable(*p.input); });
   return input.open != nullptr;
 }
+
+void AnalyzeRound(const IteratePlan& plan, Demand& demand);
 
 // Pass 1: propagate column demands top-down, accumulating the union of needed
 // columns for every SharedResult and host table, and returning the actual output
@@ -302,8 +316,10 @@ ColMask AnalyzeChild(const JoinChild& child, const ColMask& out_needed, Demand& 
       input_kept = std::move(all);
     }
   } else if (child.input->iterate) {
+    // The step can read any column of the rows before it.
     ColMask all(child.input->schema.fields.size(), 1);
     (void)AnalyzeChild(child.input->iterate->seed, all, demand);
+    AnalyzeRound(*child.input->iterate, demand);
     input_kept = std::move(all);
   } else {
     if (child.input->open) {
@@ -325,6 +341,22 @@ ColMask AnalyzeChild(const JoinChild& child, const ColMask& out_needed, Demand& 
     }
   }
   return actual;
+}
+
+// Adds the columns that shared parts need to those that their readers need of them. The readers of each
+// one are analyzed already, or come after it in `producers`.
+void AnalyzeProducers(std::span<const SharedProducer> producers, Demand& demand) {
+  for (size_t i = producers.size(); i-- > 0;) {
+    auto& needed = demand.shared[producers[i].result.get()];
+    if (needed.empty()) needed.assign(producers[i].plan->schema.fields.size(), 0);
+    (void)AnalyzeChild({producers[i].input, producers[i].plan}, needed, demand);
+  }
+}
+
+void AnalyzeRound(const IteratePlan& plan, Demand& demand) {
+  (void)AnalyzeChild(plan.round.root, ColMask(plan.round.root.plan->schema.fields.size(), 1), demand);
+  AnalyzeProducers(plan.round.producers, demand);
+  AnalyzeProducers(plan.inputs, demand);
 }
 
 struct PrunedChild {
@@ -402,6 +434,29 @@ std::shared_ptr<const BoundPlan> RewriteStage(const BoundPlan& stage,
     return out;
   }
 
+  if (kind == StageKind::Call) {
+    actual_out = wanted_out;
+    auto out = std::make_shared<BoundPlan>();
+    out->schema = SelectSchema(stage.schema, BuildSlots(actual_out).cols);
+    out->upstream = std::move(pruned_upstream);
+    const bool called = actual_out.back();
+    auto call = std::make_shared<CallPlan>();
+    for (size_t i = 0; i < stage.call->pass_through.size(); ++i) {
+      if (!actual_out[i]) continue;
+      const auto& field = stage.schema.fields[i];
+      const auto slot = up_map.slots[stage.call->pass_through[i]];
+      out->values.push_back(std::make_shared<BoundExpr>(
+          BoundExpr{Op::Column, field.type, field.nullable, called ? call->pass_through.size() : slot}));
+      call->pass_through.push_back(slot);
+    }
+    if (!called) return out;  // A plain projection of the other columns.
+    call->function = stage.call->function;
+    call->arguments.schema = stage.call->arguments.schema;
+    for (const auto& value : stage.call->arguments.values) call->arguments.values.push_back(remap(value));
+    out->call = std::move(call);
+    return out;
+  }
+
   if (kind == StageKind::Aggregate) {
     actual_out = wanted_out;
     auto out = std::make_shared<BoundPlan>();
@@ -438,6 +493,17 @@ std::shared_ptr<const BoundPlan> RewriteStage(const BoundPlan& stage,
     out->schema.fields.push_back(stage.schema.fields[i]);
   }
   return out;
+}
+
+PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed, const Remaps& remaps);
+
+void PruneProducers(std::span<SharedProducer> producers, const Demand& demand, Remaps& remaps) {
+  for (auto& p : producers) {
+    auto pruned = PruneChild({p.input, p.plan}, demand.shared.at(p.result.get()), remaps);
+    p.input = std::move(pruned.child.input);
+    p.plan = std::move(pruned.child.plan);
+    remaps.shared[p.result.get()] = {p.plan->schema, BuildSlots(pruned.kept)};
+  }
 }
 
 PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed, const Remaps& remaps) {
@@ -558,11 +624,17 @@ PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed, const 
       input_changed = true;
     }
   } else if (child.input->iterate) {
-    // The step can read any column of the rows before it.
     input_kept.assign(child.input->schema.fields.size(), 1);
     input_map = BuildSlots(input_kept);
     auto recursion = std::make_shared<IteratePlan>(*child.input->iterate);
     recursion->seed = PruneChild(recursion->seed, input_kept, remaps).child;
+    Demand demand;
+    AnalyzeRound(*recursion, demand);
+    auto inside = remaps;
+    PruneProducers(recursion->inputs, demand, inside);
+    PruneProducers(recursion->round.producers, demand, inside);
+    const auto& root = recursion->round.root;
+    recursion->round.root = PruneChild(root, ColMask(root.plan->schema.fields.size(), 1), inside).child;
     pruned_input = std::make_shared<Input>(child.input->schema, std::move(recursion));
     input_changed = true;
   } else {
@@ -604,15 +676,9 @@ void PruneColumns(JoinChild& root, std::vector<SharedProducer>& producers) {
 
   const ColMask root_need(root.plan->schema.fields.size(), 1);
   Demand demand;
-  for (const auto& p : producers)
-    demand.shared[p.result.get()] = ColMask(p.plan->schema.fields.size(), 0);
-
   if (!producers.empty() || host_tables) {
     (void)AnalyzeChild(root, root_need, demand);
-    for (size_t i = producers.size(); i-- > 0;) {
-      JoinChild child{producers[i].input, producers[i].plan};
-      (void)AnalyzeChild(child, demand.shared.at(producers[i].result.get()), demand);
-    }
+    AnalyzeProducers(producers, demand);
   }
 
   Remaps remaps;
@@ -624,14 +690,7 @@ void PruneColumns(JoinChild& root, std::vector<SharedProducer>& producers) {
     auto opened = std::make_shared<Input>(OpenOnFirstRead(input->schema, std::move(request), input->open));
     remaps.tables.emplace(input, OpenedTable{std::move(opened), std::move(map)});
   }
-  for (auto& p : producers) {
-    JoinChild child{p.input, p.plan};
-    auto pruned = PruneChild(child, demand.shared.at(p.result.get()), remaps);
-    p.input = std::move(pruned.child.input);
-    p.plan = std::move(pruned.child.plan);
-    remaps.shared[p.result.get()] = {p.plan->schema, BuildSlots(pruned.kept)};
-  }
-
+  PruneProducers(producers, demand, remaps);
   auto pruned_root = PruneChild(root, root_need, remaps);
   root = std::move(pruned_root.child);
 }

@@ -60,9 +60,8 @@ jobs:
           version: "0.14.0"
           enable-cache: true
       - name: Restore matching compiler cache
-        # Manual runs compile from source. Each step searches this branch and then main, so
-        # the fallback must be a step of its own: in one step, an old cache on this branch
-        # would hide a newer one on main that matches these headers.
+        # Manual runs compile from source. Only pushes to main save caches, so
+        # pull requests always restore main's matching header cache before falling back.
         id: ccache-restore
         if: github.event_name != 'workflow_dispatch'
         uses: actions/cache/restore@v6.1.0
@@ -125,12 +124,19 @@ jobs:
             jq -r 'select(.returncode != 0 or .error) | .error // empty, .stdout, .stderr' "$receipt"
           done
       - name: Disk use and compiler cache statistics
+        id: ccache-stats
         if: always()
         run: |
           du -sh build prefix/ccache-store || true
           prefix/ccache/ccache --show-stats --verbose || true
+          writes=$( (prefix/ccache/ccache --print-stats 2>/dev/null || true) | tr -d '\r' | awk '$1 == "local_storage_write" { print $2 }')
+          if [ "${writes:-0}" -gt 0 ]; then
+            echo "save=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "save=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Save compiler cache
-        if: github.event_name != 'workflow_dispatch'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ccache-stats.outputs.save == 'true'
         uses: actions/cache/save@v6.1.0
         with:
           path: prefix/ccache-store

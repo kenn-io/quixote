@@ -777,8 +777,8 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, EstimateMemo&
       continue;
     }
 
-    if (stage.window || !stage.order.empty()) {
-      if (stage.window) {
+    if (stage.ExtendsRows() || !stage.order.empty()) {
+      if (stage.ExtendsRows()) {
         stats.col_ndv.resize(stage.schema.fields.size());
       }
       stats.has_parquet_probe = false;

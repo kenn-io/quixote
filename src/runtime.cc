@@ -4,8 +4,11 @@
 #include "query.h"
 #include "spill.h"
 #include "sql/catalog.h"
+#include "host_function.h"
 #include "shared_subplan.h"
 
+#include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <list>
 #include <string>
@@ -688,6 +691,21 @@ struct RuntimeState : MemoryObserver {
     });
   }
 
+  std::size_t CancelQueries(std::chrono::milliseconds wait) {
+    if (IsForkedChild()) return 0;
+    CheckExternal();
+    {
+      std::lock_guard lock(mutex);
+      for (const auto& query : queries) CancelLocked(*query);
+    }
+    Pump();
+    std::unique_lock lock(mutex);
+    changed.wait_for(lock, wait, [&] { return queries.empty(); });
+    std::size_t tasks = 0;
+    for (const auto& query : queries) tasks += std::max<std::size_t>(1, query->pending_ + query->hook_running_);
+    return tasks;
+  }
+
   void Close() {
     if (IsForkedChild()) {
       closed = true;
@@ -956,6 +974,9 @@ std::shared_ptr<MemoryLedger> RuntimeAccess::Ledger(const SessionBinding& bindin
   return binding.runtime->state_->ledger;
 }
 
+std::size_t RuntimeAccess::CancelQueries(Runtime& runtime, std::chrono::milliseconds wait) {
+  return runtime.state_->CancelQueries(wait);
+}
 SessionBinding RuntimeAccess::Bind(const Session& session) {
   return {session.runtime_, session.state_};
 }
@@ -1090,6 +1111,16 @@ void Session::RegisterCatalog(std::string name, detail::CatalogFunction resolve)
 }
 
 bool Session::UnregisterCatalog(std::string_view name) { return state_->catalog->UnregisterHost(name); }
+
+void Session::RegisterFunction(std::string name, std::vector<Type> arguments, Type result,
+                               detail::OpenEvaluator open) {
+  if (arguments.empty()) throw EngineError(ErrorCode::Invalid, "a host function needs at least one argument");
+  if (!open) throw EngineError(ErrorCode::Invalid, "missing host function");
+  sql::CheckFunctionName(*this, name);
+  state_->catalog->RegisterFunction({std::move(name), std::move(arguments), std::move(result), std::move(open)});
+}
+
+bool Session::UnregisterFunction(std::string_view name) { return state_->catalog->UnregisterFunction(name); }
 
 std::vector<CatalogEntry> Session::ListTables() const {
   auto snapshot = state_->catalog->Snapshot();

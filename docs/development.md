@@ -143,7 +143,9 @@ transfers and profiling idle while measuring.
 
 The current sanitizer preset uses GCC's ASan/UBSan: the installed Clang lacks
 compiler-rt. It builds with `-O1 -g1`, because at `-O0` some suites exceed their
-CTest time limits. Reports keep file and line numbers. The optimizer can remove a
+CTest time limits. `_GLIBCXX_ASSERTIONS` adds the bounds checks of the C++ library,
+for an index past the end of a `std::span` that ASan cannot see when the memory
+there is valid. Reports keep file and line numbers. The optimizer can remove a
 bad access or an overflow whose result nothing uses. To inspect C++ variables in
 a debugger, configure with `-DCMAKE_CXX_FLAGS_DEBUG="-O1 -g"`. The local uv Python includes the headers absent from system Python.
 
