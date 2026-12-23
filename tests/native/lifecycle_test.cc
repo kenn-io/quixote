@@ -267,7 +267,53 @@ void RequestCancelDropsItsOwnStream() {
   call.entered.wait();
   source->stream.emplace(std::move(stream));
   session.Cancel();
+  session.Close();  // Another thread can run RequestCancel(), so this waits for it.
   CHECK(!source->stream);
+}
+
+// The host drops a stream and goes on with something that only the cancel of that stream ends, such as
+// waiting for the connection that its source holds.
+void CancelOfADroppedStreamDoesNotWaitForTheHost() {
+  auto runtime = MakeTestRuntime({1, 2, 4 << 20});
+  Session session(runtime, 1 << 20);
+  std::latch connected{1}, released{1};
+  const auto child = session.FromSource(std::make_shared<Scripted>(
+      [&]() -> std::optional<Batch> { connected.count_down(); released.wait(); return {}; },
+      [&] { released.count_down(); }));
+  const auto parent = std::make_shared<Scripted>([&, read = false]() mutable -> std::optional<Batch> {
+    if (std::exchange(read, true)) return {};
+    std::optional<ResultStream> stream = child.Stream();
+    connected.wait();
+    stream.reset();
+    released.wait();
+    return FixtureBatch(kX, {{7}});
+  });
+  CHECK(Values(session.FromSource(parent).Collect()) == std::vector<Cell>{7});
+}
+
+// Such a call would wait for itself. It fails on every thread, not only on a worker.
+void RequestCancelMayNotWait() {
+  auto runtime = MakeTestRuntime({1, 1, 4 << 20});
+  Session session(runtime, 1 << 20);
+  ControlledCall call;
+  std::atomic<int> refused{0};
+  std::optional<ResultStream> stream;
+  const auto refuses = [&](auto wait) {
+    try { wait(); }
+    catch (const EngineError& error) { refused += error.code() == ErrorCode::Invalid; }
+  };
+  stream.emplace(session.FromSource(std::make_shared<Scripted>(
+      [&]() -> std::optional<Batch> { call(); return {}; },
+      [&] {
+        refuses([&] { stream->Close(); });
+        refuses([&] { (void)stream->Next(); });
+        refuses([&] { session.Close(); });
+        call.release.count_down();
+      })).Stream());
+  call.entered.wait();
+  session.Cancel();
+  session.Close();
+  CHECK(refused == 3);
 }
 
 class GatedSource : public BatchSource {
@@ -387,6 +433,8 @@ int main() {
     DroppedSessionFreesItsTablesUnderALock();
     CallerDestroysTheSessionOfAQuery();
     RequestCancelDropsItsOwnStream();
+    CancelOfADroppedStreamDoesNotWaitForTheHost();
+    RequestCancelMayNotWait();
     CancellationReadinessWaitsForSettlement(false);
     CancellationReadinessWaitsForSettlement(true);
     FailureWinsBeforeLaterCancellation();

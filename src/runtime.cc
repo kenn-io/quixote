@@ -11,7 +11,6 @@
 #include <chrono>
 #include <condition_variable>
 #include <list>
-#include <new>
 #include <string>
 #include <thread>
 #include <utility>
@@ -109,25 +108,43 @@ struct RuntimeState : MemoryObserver {
     const Frame* outer_;
   };
 
-  // Whether the destructor of a stream, session or runtime may wait for its queries. In a frame, or on a
-  // worker, they can wait for this very thread.
+  // Whether this thread may wait for queries. In a frame, or on a worker, they can wait for this very thread.
   bool MayWait() const noexcept { return IsForkedChild() || (!OnWorker() && !Frame::Active(*this)); }
-  // Such a destructor marks its queries. Their cancel hooks could need a lock that the host holds around the
-  // destructor, so this thread leaves them alone until it has left its frames. Then the runtime pumps.
+  // The destructor of a stream, session or runtime that may not wait marks its queries. Their cancel hooks
+  // could need a lock that the host holds around the destructor, so this thread leaves them alone until it
+  // has left its frames.
   void DropLocked(QueryState& query) noexcept {
-    CancelLocked(query);
+    // One whose contexts have all finished needs no cancel, only its cleanup.
+    if (query.phase_ != QueryState::Phase::Stopping) CancelLocked(query);
     query.dropped_by_ = std::this_thread::get_id();
   }
   bool DroppedHere(const QueryState& query) const noexcept {
     return query.dropped_by_ == std::this_thread::get_id() && Frame::Active(*this);
   }
-  void PumpAfterDrop() noexcept { if (!Frame::Active(*this)) Pump(); }
+  // The code around the destructor can go on for long, and can even wait for what the cancel ends. So a CPU
+  // worker calls the hooks meanwhile. If all of them have work, the next one that finishes does.
+  void PumpAfterDrop() noexcept {
+    if (!Frame::Active(*this)) return Pump();
+    {
+      std::lock_guard lock(mutex);
+      if (cpu_inflight >= cpu->capacity()) return;
+      ++cpu_inflight;
+    }
+    const auto done = [this] {
+      std::lock_guard lock(mutex);
+      --cpu_inflight;
+    };
+    try {
+      if (cpu->Submit([this, done] { done(); Pump(); })) return;
+    } catch (...) {}
+    done();  // The end of the frame pumps in any case.
+  }
 
   void CheckExternal() const {
     if (IsForkedChild()) {
       throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
     }
-    if (OnWorker()) {
+    if (!MayWait()) {
       throw EngineError(ErrorCode::Invalid, "blocking waits and close require an external thread");
     }
   }
@@ -763,12 +780,12 @@ struct RuntimeState : MemoryObserver {
       state->closed = true;
       for (const auto& query : state->queries) state->DropLocked(*query);
     }
-    state->PumpAfterDrop();
     try {
-      std::thread([state] { state->Close(); }).detach();
+      std::thread([state] { try { state->Close(); } catch (...) {} }).detach();
     } catch (...) {
       // Without a thread for that, the workers stay, and so must what they use.
-      (void)new (std::nothrow) std::shared_ptr<RuntimeState>(std::move(state));
+      state->PumpAfterDrop();
+      state->kept_by_itself = state;
     }
   }
 
@@ -817,6 +834,7 @@ struct RuntimeState : MemoryObserver {
   std::size_t stopping_queries = 0;
   std::atomic<uint64_t> next_session_id{1};
   bool closed = false, external_cpu_submitting = false;
+  std::shared_ptr<RuntimeState> kept_by_itself;  // see CloseElsewhere
 };
 thread_local const RuntimeState::Frame* RuntimeState::Frame::current_ = nullptr;
 

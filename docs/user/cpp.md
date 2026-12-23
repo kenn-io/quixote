@@ -2,7 +2,7 @@
 type: Guide
 title: "C++"
 description: "Use the C++20 SDK to query Arrow data."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T15:54:07Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T16:28:49Z" }
 ---
 
 # C++
@@ -302,14 +302,19 @@ succeeds with a null array release callback.
 
 For a native `ResultStream`, `Next()` blocks until a batch, end of stream or
 failure. Use `WaitFor(duration)` for a bounded wait and `Close()` to stop early.
-Call `Next()`, `WaitFor()` and `Close()` from your own threads, not inside a
-callback.
+Call `Next()`, `WaitFor()` and `Close()` from your own threads. They fail inside code that
+the same runtime calls while a query runs or ends: `open`, `Next()` and `Evaluate()`,
+`RequestCancel()`, and the destructors of sources and functions.
 
-Code that Quixote calls, such as a source, can own a stream, a session or a runtime,
-and can be the last to give it up. The destructor then cancels the queries and does not
-wait for them. Their memory and sources stay until they have ended. The threads of a
-runtime end in the background in that case. If your program must know that all is over
-before it exits, keep the runtime in your own code and close it there.
+Such code can own a stream, a session or a runtime, and can be the last to give it up.
+The destructor then cancels the queries and does not wait for them. `RequestCancel()` of
+their sources is called on another thread meanwhile, or when your code returns. Memory
+and sources stay until the queries have ended. The threads of a runtime end in the
+background in that case. If your program must know that all is over before it exits, keep
+the runtime in your own code and close it there.
+
+If the stream or session belongs to another runtime, its destructor waits as usual. Two
+runtimes whose sources wait for each other in this way hang.
 
 ## Window functions
 

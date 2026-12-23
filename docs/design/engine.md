@@ -2,7 +2,7 @@
 type: Explanation
 title: "Quixote: independent C++ query engine design"
 description: "Design an embeddable C++ query engine with Arrow interchange and interchangeable CPU executors."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T15:54:07Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T16:28:49Z" }
 ---
 
 # Quixote: independent C++ query engine design
@@ -391,10 +391,11 @@ Creating a stream remains nonblocking.
 
 A destructor of a stream, a session or a runtime cancels its queries. It waits for
 them only if its thread may: not on a worker, and not in a cancel hook or a cleanup,
-which can also run on a caller's thread. There it marks the queries, and the runtime
-calls their cancel hooks once that code is over, because the host can hold a lock
-around the destructor. A runtime cannot join the thread that destroys it, so another
-thread closes it then.
+which can also run on a caller's thread. There it marks the queries and never calls
+their cancel hooks on its own thread before that code is over, because the host can hold
+a lock around the destructor. A CPU worker calls them meanwhile, because that code can
+also wait for what the cancel ends. A runtime cannot join the thread that destroys it, so
+another thread closes it then. An explicit wait in such a place is an error.
 
 `cpu_threads=N` bounds simultaneously executing engine CPU tasks in one runtime,
 including decode, decompression, and operator work, excluding I/O workers and
