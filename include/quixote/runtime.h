@@ -78,8 +78,8 @@ class QUIXOTE_EXPORT Runtime {
 // EXPERIMENTAL: this can still change. What a host can say about a table that it reads itself.
 struct SourceOptions {
   // About how many rows the table has, before any filter. It helps to put joins in a good order.
-  // A wrong number can make a query slower, never its result wrong. Without one, plans assume
-  // 10,000 rows.
+  // A wrong number never makes a result wrong. But a join can then keep the larger side in memory,
+  // so the query gets slower or fails at its memory limit. Without one, plans assume 10,000 rows.
   std::optional<uint64_t> estimated_rows{};
 };
 
