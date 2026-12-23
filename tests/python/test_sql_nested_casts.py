@@ -39,7 +39,7 @@ def shape(kind):
     if pa.types.is_list(kind) or pa.types.is_large_list(kind):
         return [shape(kind.value_type)]
     if pa.types.is_struct(kind):
-        return {kind.field(i).name: shape(kind.field(i).type) for i in range(kind.num_fields)}
+        return tuple((kind.field(i).name, shape(kind.field(i).type)) for i in range(kind.num_fields))
     if pa.types.is_map(kind):
         return (shape(kind.key_type), shape(kind.item_type))
     return kind
@@ -120,6 +120,19 @@ def test_sql_nested_type_errors(session, kind, message):
         session.sql(f"SELECT NULL::{kind}")
 
 
+@pytest.mark.parametrize("cast", ["CAST({} AS {})", "TRY_CAST({} AS {})"])
+@pytest.mark.parametrize(("value", "kind"), [
+    ("CASE WHEN i < 3 THEN struct_pack(a := 10 // (i - 1)) END", "STRUCT(a DOUBLE)"), ("CASE WHEN i < 3 THEN struct_pack(a := 10 // (i - 1), b := l) END", "STRUCT(b VARCHAR[], c DATE)"),
+    ("CASE i WHEN 1 THEN struct_pack(a := 10 // (i - 1)) ELSE NULL END", "STRUCT(a DOUBLE)"), ("coalesce(CASE WHEN i = 1 THEN struct_pack(a := 10 // (i - 1)) END, struct_pack(a := i))", "STRUCT(a VARCHAR)"),
+    ("CASE WHEN i < 5 THEN ls::INTEGER[] END", "DOUBLE[]"),
+])
+def test_sql_cast_of_a_value_that_failed(session, cast, value, kind):
+    # The value has its own error, which no cast can hide. There is nothing to convert in such a row.
+    with pytest.raises(ValueError, match="division|cannot be converted to int32"):
+        session.sql(f"SELECT {cast.format(value, kind)} AS x FROM n").collect()
+    assert pa.table(session.sql(f"SELECT {cast.format(value, kind)} AS x FROM n WHERE i = 4").collect()).num_rows == 1
+
+
 def test_sql_tables_with_nested_columns(session, duck):
     for run in (session.execute, duck.execute):
         run("CREATE TABLE dst (i INTEGER, tags VARCHAR[], p STRUCT(x DOUBLE, y DATE), m MAP(VARCHAR, INTEGER))")
@@ -156,6 +169,17 @@ def test_python_nested_casts(session):
     # SQL finds the field "a" for "A". Python takes names as they are.
     with pytest.raises(TypeError, match="no field in common"):
         query.select(qe.col("st").cast(t.struct([qe.Field("A", t.int64)])))
+    # Keys in order may not be in order as another type: 2 and 10.
+    numbers = pa.table({"m": pa.array([[(2, "a"), (10, "b")]], pa.map_(pa.int64(), pa.string(), keys_sorted=True))})
+    in_order = qe.from_arrow(numbers)
+    assert pa.table(in_order.select(qe.col("m").cast(t.map_(t.utf8, t.utf8)).alias("m")).collect())["m"].to_pylist() == [[("2", "a"), ("10", "b")]]
+    kept = pa.table(qe.from_arrow(numbers).select(qe.col("m").cast(t.map_(t.int64, t.large_utf8(), keys_sorted=True)).alias("m")).collect())
+    assert kept.schema.field("m").type.keys_sorted
+    for wanted in (t.map_(t.utf8, t.utf8, keys_sorted=True), t.map_(t.int32, t.utf8, keys_sorted=True)):
+        with pytest.raises(TypeError, match="keys may not be in order"):
+            qe.from_arrow(numbers).select(qe.col("m").cast(wanted))
+    with pytest.raises(TypeError, match="keys may not be in order"):
+        query.select(qe.col("m").cast(t.map_(t.utf8, t.int32, keys_sorted=True)))
     required = t.list_(qe.Field("item", t.int32, nullable=False))
     with pytest.raises(TypeError, match="'item' can be null"):
         query.select(qe.col("l").cast(required))

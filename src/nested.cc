@@ -320,7 +320,9 @@ Vector FieldVector(KernelScratch& scratch, const Type& type, const Vector& struc
   CellVector cells(scratch, slot, part, count);
   for (uint64_t j = 0; j < (selection ? selection->size() : count); ++j) {
     const auto row = selection ? (*selection)[j] : j;
-    if (IsValid(structs, row)) cells.Set(row, ChildAt(type, CellAt(type, structs, row).nested, field));
+    // A row with an error, such as one of a CASE, holds no struct.
+    if (IsValid(structs, row) && !(structs.errors && bits::GetBit(structs.errors, row)))
+      cells.Set(row, ChildAt(type, CellAt(type, structs, row).nested, field));
   }
   return cells.vector();
 }

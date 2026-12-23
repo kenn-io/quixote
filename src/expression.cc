@@ -742,6 +742,9 @@ std::vector<TreePtr<const BoundExpr>> PartCasts(const Type& from, const Type& to
   const bool maps = from.id() == TypeId::kMap && to.id() == TypeId::kMap;
   const bool structs = from.id() == TypeId::kStruct && to.id() == TypeId::kStruct;
   if (!maps && !structs && !(from.is_list() && to.is_list())) fail();
+  // The entries stay in their order, which other keys can break: 2 and 10 as text.
+  if (maps && to.keys_sorted() && !(from.keys_sorted() && from.key_field().type == to.key_field().type))
+    fail(": its keys may not be in order");
   const auto source = maps ? from.fields().front().type.fields() : from.fields();
   const auto target = maps ? to.fields().front().type.fields() : to.fields();
   BoundPlan parts;
