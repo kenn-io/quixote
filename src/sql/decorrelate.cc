@@ -1183,17 +1183,6 @@ std::optional<Type> IntegerOperandAsDecimal(const BoundVal& v) {
   }
   return IntegerAsDecimal(v.type);
 }
-bool IsQuotedStringLiteral(const BoundVal& v) {
-  return v.literal_ast && v.literal_ast->kind == ExprKind::String && v.type.is_text();
-}
-
-// The type of values of which `typed` is that of all but the quoted literals. A quoted literal beside a
-// number, a date or the like is one too: id = '5'. Beside text, or alone, it is text.
-Type WithQuotedLiteral(const std::optional<Type>& typed, const BoundVal& quoted, Position pos) {
-  if (!typed) return quoted.type;
-  return QuotedStringCoercesTo(*typed) || IsNumeric(*typed) ? *typed : CommonSqlType(*typed, quoted.type, pos);
-}
-
 // Order-independent common type across CASE arms or COALESCE arguments.
 // When any operand is Decimal128, bare SQL integer literals keep their significant
 // digit count so expressions like CASE ... ELSE 0 or COALESCE(d, 0) stay narrow.
@@ -1317,7 +1306,15 @@ BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos) {
   const bool literal = val.literal_ast && val.literal_ast->kind == ExprKind::String;
   if (!val.is_untyped_null && ((val.type.is_binary() && target.is_text()) || (val.type.is_text() && target.is_binary() && !literal)))
     Fail(pos, "incompatible SQL types: " + val.type.ToString() + " and " + target.ToString() + "; use CAST", ErrorCode::Type);
-  return CastTo(st, std::move(val), target, pos, false);
+  const auto* quoted = IsQuotedStringLiteral(val) && (target.integer_bits() || target.is_floating()) ? val.literal_ast : nullptr;
+  auto converted = CastTo(st, std::move(val), target, pos, false);
+  // As for a date, a quoted text that is no number is an error even if no row is read.
+  try {
+    if (quoted) converted.expr = *FoldConstant(st.session, std::move(converted.expr), target);
+  } catch (const EngineError&) {
+    Fail(quoted->pos, "'" + quoted->text + "' cannot be converted to " + target.ToString());
+  }
+  return converted;
 }
 
 bool HasUntypedParam(const BoundVal& val) {
@@ -1344,6 +1341,17 @@ void CollectUntypedParams(const BoundVal& val, std::vector<size_t>& out) {
 
 void RecordParamTypeIndices(PlannerState& st, const std::vector<size_t>& indices, Type target) {
   for (size_t idx : indices) RecordParamIndex(st, idx, target, false);
+}
+
+bool IsQuotedStringLiteral(const BoundVal& v) {
+  return v.literal_ast && v.literal_ast->kind == ExprKind::String && v.type.is_text();
+}
+
+// The type of values of which `typed` is that of all but the quoted literals. A quoted literal beside a
+// number, a date or the like is one too: id = '5'. Beside text, or alone, it is text.
+Type WithQuotedLiteral(const std::optional<Type>& typed, const BoundVal& quoted, Position pos) {
+  if (!typed) return quoted.type;
+  return QuotedStringCoercesTo(*typed) || IsNumeric(*typed) ? *typed : CommonSqlType(*typed, quoted.type, pos);
 }
 
 bool QuotedStringCoercesTo(const Type& t) {

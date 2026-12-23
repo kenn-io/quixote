@@ -142,7 +142,7 @@ def test_the_column_is_a_bigint_without_nulls(engines):
     ("SELECT * FROM range(1, 2, 3, 4)", ValueError, "range requires a stop"),
     ("SELECT * FROM range(2.6)", TypeError, "requires integers"),
     ("SELECT * FROM range(TRUE)", TypeError, "requires integers"),
-    ("SELECT * FROM range('a')", ValueError, "line 1, column 21: range: invalid cast"),
+    ("SELECT * FROM range('a')", ValueError, "line 1, column 21: 'a' cannot be converted to int64"),
     ("SELECT * FROM t, range(t.k) r", NotImplementedError, "constant arguments"),
     ("SELECT * FROM range((SELECT 2))", NotImplementedError, "constant arguments"),
     ("SELECT * FROM range(\"current_date\", CURRENT_DATE, INTERVAL 1 DAY)", NotImplementedError, "constant arguments"),
