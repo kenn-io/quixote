@@ -176,7 +176,7 @@ def load_tpch(directory: Path, *, publication: bool = True, engines: list[str] |
         for r in suite.get("runs", [])
         if r.get("result") and (not engines or r.get("engine") in engines) and r["result"] not in present
     )
-    if not totals:
+    if not totals and not any(run.get("status") == "failed" for run in suite.get("runs", [])):
         raise ValueError(f"{directory}: no engine reports")
     if missing:
         raise ValueError(f"{directory}: suite.json records {', '.join(missing)}, which is missing")
@@ -264,7 +264,7 @@ def load_clickbench(directory: Path, *, publication: bool = True, engines: list[
         for r in suite.get("runs", [])
         if r.get("status") == "ok" and r.get("result") and (not engines or r.get("engine") in engines) and r["result"] not in present
     )
-    if not totals:
+    if not totals and not any(run.get("status") == "failed" for run in suite.get("runs", [])):
         raise ValueError(f"{directory}: no ClickBench engine reports")
     if missing:
         raise ValueError(f"{directory}: suite.json records {', '.join(missing)}, which is missing")

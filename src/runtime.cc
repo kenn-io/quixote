@@ -9,10 +9,13 @@
 #include "shared_subplan.h"
 
 #include <algorithm>
+#include <cassert>
 #include <chrono>
 #include <condition_variable>
 #include <list>
 #include <string>
+#include <thread>
+#include <type_traits>
 #include <utility>
 #ifndef _WIN32
 #include <unistd.h>
@@ -85,11 +88,74 @@ struct RuntimeState : MemoryObserver {
 #endif
   }
 
+  bool OnWorker() const noexcept { return (cpu && cpu->IsWorker()) || (io && io->IsWorker()); }
+
+  // This thread runs the body of a task, a cancel hook or the cleanup of a query. The runtime pumps when
+  // that is over. Code of the host can run in there, on a worker or on a thread that called the runtime.
+  // A TBB worker can run one task inside another.
+  class Frame {
+   public:
+    explicit Frame(const RuntimeState& runtime, bool cpu_task = false) noexcept
+        : runtime_(&runtime), outer_(std::exchange(current_, this)), cpu_task_(cpu_task) {}
+    ~Frame() { current_ = outer_; }
+    Frame(const Frame&) = delete;
+    Frame& operator=(const Frame&) = delete;
+    static bool Active(const RuntimeState& runtime) noexcept {
+      for (auto* frame = current_; frame; frame = frame->outer_)
+        if (frame->runtime_ == &runtime) return true;
+      return false;
+    }
+    static bool InCpuTask(const RuntimeState& runtime) noexcept {
+      for (auto* frame = current_; frame; frame = frame->outer_)
+        if (frame->runtime_ == &runtime && frame->cpu_task_) return true;
+      return false;
+    }
+
+   private:
+    static thread_local const Frame* current_;
+    const RuntimeState* runtime_;
+    const Frame* outer_;
+    bool cpu_task_;
+  };
+
+  // Whether this thread may wait for queries. In a frame, or on a worker, they can wait for this very thread.
+  bool MayWait() const noexcept { return IsForkedChild() || (!OnWorker() && !Frame::Active(*this)); }
+  // For the destructor of a stream, session or runtime that may not wait.
+  void DropLocked(QueryState& query) noexcept {
+    // One whose contexts have all finished needs no cancel, only its cleanup.
+    if (query.phase_ != QueryState::Phase::Stopping) CancelLocked(query);
+  }
+  // Lets another worker run the cancel hooks and cleanups that are due. This thread may hold a lock that they
+  // need, or run code of the host that goes on for long and even waits for what a cancel ends. If no worker is
+  // free, the next CPU task that ends a turn does it, or the next I/O task that ends.
+  void HandOverLocked() noexcept {
+    if (handed_over) return;  // Whoever takes that task finds this query too.
+    const auto submit = [this](Executor& pool, std::size_t& slots) {
+      if (slots >= pool.capacity()) return false;
+      // std::function holds this without memory of its own, and the plain pool needs none either.
+      const auto task = [this, taken = &slots] {
+        std::unique_lock lock(mutex);
+        --*taken;
+        handed_over = false;
+        Pump(lock, taken);
+      };
+      static_assert(sizeof(task) <= 2 * sizeof(void*) && std::is_trivially_copyable_v<decltype(task)>);
+      ++slots;
+      try {
+        if (pool.Submit(task)) return true;
+      } catch (...) {}  // TBB can run out of memory. The I/O pool is always the plain one.
+      --slots;
+      return false;
+    };
+    handed_over = submit(*cpu, cpu_inflight) || submit(*io, io_inflight);
+    if (!handed_over) cleanup_due.store(true, std::memory_order_relaxed);
+  }
+
   void CheckExternal() const {
     if (IsForkedChild()) {
       throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
     }
-    if ((cpu && cpu->IsWorker()) || (io && io->IsWorker())) {
+    if (!MayWait()) {
       throw EngineError(ErrorCode::Invalid, "blocking waits and close require an external thread");
     }
   }
@@ -170,7 +236,9 @@ struct RuntimeState : MemoryObserver {
     query.has_cpu_ready_.store(false, std::memory_order_release);
   }
 
-  void FailLocked(QueryState& query, std::exception_ptr error) noexcept {
+  // Keeps the first error. A later one stays with the caller, who frees it without the lock: an exception of
+  // the host can own a stream, whose destructor takes the lock.
+  void FailLocked(QueryState& query, std::exception_ptr&& error) noexcept {
     if (query.phase_ == QueryState::Phase::Done || query.phase_ == QueryState::Phase::Finalizing) return;
     if (!query.error_) query.error_ = std::move(error);
     StopLocked(query);
@@ -281,6 +349,7 @@ struct RuntimeState : MemoryObserver {
         QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::entry_ready);)
         Completion completion{query, index, true, 0};
         try {
+          const Frame frame(*this, true);
           if (!query->IsTerminal()) {
             QUIXOTE_TRACE(task_trace::InvokeScope trace_invoke;)
             auto& context = (*query->contexts_)[index];
@@ -288,7 +357,7 @@ struct RuntimeState : MemoryObserver {
               const auto gen = query->wake_state_.load(std::memory_order_acquire) >> 1;
               completion.wake_generation = gen;
               completion.result = context.invoke(*query, index);
-              if (query->IsTerminal()) break;
+              if (query->IsTerminal() || cleanup_due.load(std::memory_order_relaxed)) break;
               if (completion.result == InvokeResult::Waiting ||
                   completion.result == InvokeResult::OutputBlocked) {
                 if (!query->HasOutstandingIO(index) &&
@@ -359,6 +428,7 @@ struct RuntimeState : MemoryObserver {
           QUIXOTE_TRACE(task_trace::RuntimeScope trace_scope(query.get(), trace_task, index << 1);)
           Completion completion{query, index, false, 0};
           try {
+            const Frame frame(*query->runtime_);
             std::function<void()> io_body;
             {
               std::lock_guard lock(query->runtime_->mutex);
@@ -397,7 +467,7 @@ struct RuntimeState : MemoryObserver {
           --query->cpu_running_;
           query->cpu_queued_.fetch_sub(1, std::memory_order_release);
           cpu_queued_total.fetch_sub(1, std::memory_order_release);
-          FailLocked(*query, error);
+          FailLocked(*query, std::move(error));
           // Even a discarded later exception can release foreign state.
           lock.unlock();
           error = {};
@@ -428,6 +498,52 @@ struct RuntimeState : MemoryObserver {
       }
       FailLocked(*query, std::current_exception());
     }
+  }
+
+  void LaunchStreamReadLocked(const std::shared_ptr<QueryState>& query) noexcept {
+    ++query->pending_;
+    ++io_inflight;
+    --query->io_ready_;
+    --query->stream_reads_queued_;
+    try {
+      if (!io->Submit([query] { query->runtime_->RunStreamRead(query); }))
+        throw EngineError(ErrorCode::Internal, "executor rejected a reserved task slot");
+      RefreshIo(*query);
+    } catch (...) {
+      --query->pending_;
+      --io_inflight;
+      FailLocked(*query, std::current_exception());
+    }
+  }
+
+  void RunStreamRead(const std::shared_ptr<QueryState>& query) noexcept {
+    const auto cpu_start = query->profiler ? QueryProfiler::ThreadCpu() : 0;
+    std::exception_ptr error;
+    try {
+      const Frame frame(*this);
+      QueryState::StreamRead read;
+      {
+        std::lock_guard lock(mutex);
+        if (query->phase_ == QueryState::Phase::Active) {
+          read = std::move(query->stream_reads_.front());
+          query->stream_reads_.erase(query->stream_reads_.begin());
+        }
+      }
+      if (read.body) {
+        ProfileScope io(read.profile);
+        read.body();
+      }
+    } catch (...) {
+      error = std::current_exception();
+    }
+    if (query->profiler)
+      query->profiler->task_cpu.fetch_add(QueryProfiler::ThreadCpu() - cpu_start, std::memory_order_relaxed);
+    std::unique_lock lock(mutex);
+    --query->pending_;
+    --io_inflight;
+    if (error && !(query->phase_ == QueryState::Phase::Stopping && IsCancellation(error)))
+      FailLocked(*query, std::move(error));
+    Pump(lock, &io_inflight);
   }
 
   void WakeLocked(QueryState& query) noexcept {
@@ -477,101 +593,109 @@ struct RuntimeState : MemoryObserver {
                        uint64_t wake_generation, InvokeResult result, std::exception_ptr error,
                        bool can_handoff) noexcept {
     QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::complete_begin);)
-    std::shared_ptr<QueryState> cleanup;
-    bool call_hook = false;
     NextCpuTask next;
-    {
-      std::unique_lock lock(mutex);
-      QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::complete_locked);)
-      auto& context = (*query->contexts_)[index];
-      const bool before = CpuReady(context);
-      --query->pending_;
-      if (cpu_task) { --cpu_inflight; --query->cpu_running_; }
-      else { --io_inflight; context.io_running = false; }
-      // A worker can give up because the query is over. If the query was cancelled, its error is
-      // already there, and if its output is complete, as after a limit, nothing has failed.
-      if (error && !(query->phase_ == QueryState::Phase::Stopping && IsCancellation(error)))
-        FailLocked(*query, std::move(error));
-      if (cpu_task) {
-        if (query->phase_ == QueryState::Phase::Active) {
-          switch (result) {
-            case InvokeResult::Ready: context.phase = ExecutionContext::Phase::Ready; break;
-            case InvokeResult::Waiting:
-            case InvokeResult::OutputBlocked:
-              // Only mark the parked bit if no wake has arrived since invoke began.
-              if (context.io_wake ||
-                  (query->wake_state_.load(std::memory_order_acquire) >> 1) != wake_generation ||
-                  (query->wake_state_.fetch_or(1) >> 1) != wake_generation)
-                context.phase = ExecutionContext::Phase::Ready;
-              else context.phase = ExecutionContext::Phase::Waiting;
-              break;
-            case InvokeResult::Finished:
-              context.phase = ExecutionContext::Phase::Finished;
-              if (++query->finished_contexts_ == query->context_count_)
-                StopLocked(*query);
-              break;
-            case InvokeResult::Cancelled: CancelLocked(*query); break;
-          }
+    std::unique_lock lock(mutex);
+    QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::complete_locked);)
+    auto& context = (*query->contexts_)[index];
+    const bool before = CpuReady(context);
+    --query->pending_;
+    if (cpu_task) { --cpu_inflight; --query->cpu_running_; }
+    else { --io_inflight; context.io_running = false; }
+    // A worker can give up because the query is over. If the query was cancelled, its error is
+    // already there, and if its output is complete, as after a limit, nothing has failed.
+    if (error && !(query->phase_ == QueryState::Phase::Stopping && IsCancellation(error)))
+      FailLocked(*query, std::move(error));
+    if (cpu_task) {
+      if (query->phase_ == QueryState::Phase::Active) {
+        switch (result) {
+          case InvokeResult::Ready: context.phase = ExecutionContext::Phase::Ready; break;
+          case InvokeResult::Waiting:
+          case InvokeResult::OutputBlocked:
+            // Only mark the parked bit if no wake has arrived since invoke began.
+            if (context.io_wake ||
+                (query->wake_state_.load(std::memory_order_acquire) >> 1) != wake_generation ||
+                (query->wake_state_.fetch_or(1) >> 1) != wake_generation)
+              context.phase = ExecutionContext::Phase::Ready;
+            else context.phase = ExecutionContext::Phase::Waiting;
+            break;
+          case InvokeResult::Finished:
+            context.phase = ExecutionContext::Phase::Finished;
+            if (++query->finished_contexts_ == query->context_count_)
+              StopLocked(*query);
+            break;
+          case InvokeResult::Cancelled: CancelLocked(*query); break;
         }
-      } else {
-        if (query->phase_ == QueryState::Phase::Active) {
-          if (context.phase == ExecutionContext::Phase::Running)
-            std::atomic_ref(context.io_wake).store(true, std::memory_order_release);
-          else if (context.phase == ExecutionContext::Phase::Waiting)
-            context.phase = ExecutionContext::Phase::Ready;
-        }
-        query->IoWord(index).fetch_and(~(uint64_t{1} << (index % 64)), std::memory_order_release);
       }
-      UpdateReadyCount(*query, before, CpuReady(context));
-      RefreshCpu(*query);
-      RefreshIo(*query);
-      QUIXOTE_TRACE(if (query->phase_ == QueryState::Phase::Active && context.phase == ExecutionContext::Phase::Ready &&
-                       !context.io_pending && !context.io_running)
-        task_trace::Record(task_trace::Kind::context_ready, query.get(), 0, (index << 1) | 1);)
-      if (can_handoff) next = ClaimCpuDirectLocked();
-      cleanup = PumpLocked(lock, call_hook);
+    } else {
+      if (query->phase_ == QueryState::Phase::Active) {
+        if (context.phase == ExecutionContext::Phase::Running)
+          std::atomic_ref(context.io_wake).store(true, std::memory_order_release);
+        else if (context.phase == ExecutionContext::Phase::Waiting)
+          context.phase = ExecutionContext::Phase::Ready;
+      }
+      query->IoWord(index).fetch_and(~(uint64_t{1} << (index % 64)), std::memory_order_release);
     }
-    QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::complete_unlocked);)
-    if (cleanup) {
-      RunCleanup(std::move(cleanup), call_hook);
-      Pump();
+    UpdateReadyCount(*query, before, CpuReady(context));
+    RefreshCpu(*query);
+    RefreshIo(*query);
+    QUIXOTE_TRACE(if (query->phase_ == QueryState::Phase::Active && context.phase == ExecutionContext::Phase::Ready &&
+                     !context.io_pending && !context.io_running)
+      task_trace::Record(task_trace::Kind::context_ready, query.get(), 0, (index << 1) | 1);)
+    if (can_handoff) next = ClaimCpuDirectLocked();
+    Pump(lock, cpu_task ? &cpu_inflight : &io_inflight);
+    return next;
+  }
+
+  void MemoryChanged() noexcept override { PumpTasks(); }
+
+  static bool IsDue(const QueryState& query) noexcept {
+    return query.phase_ == QueryState::Phase::Stopping && !query.hook_running_ &&
+           (query.pending_ == 0 || (query.hook_needed_ && !query.hook_called_));
+  }
+  bool CleanupDueLocked() const noexcept {
+    return stopping_queries && std::ranges::any_of(queries, [](const auto& query) { return IsDue(*query); });
+  }
+
+  // The rule for whoever pumps and then releases the lock: if a query is due and nobody has claimed it, a task
+  // for it is on its way, or one that runs now looks for it before it ends.
+  bool EachDueIsToldLocked() const noexcept {
+    return !CleanupDueLocked() || handed_over ||
+           (cleanup_due.load(std::memory_order_relaxed) && (cpu_inflight || io_inflight));
+  }
+
+  // Claims the next query whose cancel hook or cleanup is due.
+  std::shared_ptr<QueryState> NextCleanupLocked(bool& call_hook) noexcept {
+    // Whoever claims one passes on the rest. All CPU workers read this in each turn, so it changes only if it
+    // has to.
+    if (cleanup_due.load(std::memory_order_relaxed)) cleanup_due.store(false, std::memory_order_relaxed);
+    std::shared_ptr<QueryState> next;
+    if (stopping_queries) {
+      const auto found = std::ranges::find_if(queries, [](const auto& query) { return IsDue(*query); });
+      if (found != queries.end()) next = *found;
+    }
+    if (next) {
+      call_hook = next->hook_needed_ && !next->hook_called_;
+      if (call_hook) {
+        next->hook_called_ = true;
+        next->hook_running_ = true;
+      } else {
+        next->phase_ = QueryState::Phase::Finalizing;
+        --stopping_queries;
+        RemoveCpu(*next);
+        RemoveIo(*next);
+      }
     }
     return next;
   }
 
-  void MemoryChanged() noexcept override {
-    if (IsForkedChild()) return;
-    Pump();
-  }
-
-  std::shared_ptr<QueryState> NextCleanupLocked(bool& call_hook) noexcept {
-    if (!stopping_queries) return {};
-    for (const auto& query : queries) {
-      if (query->phase_ != QueryState::Phase::Stopping) continue;
-      if (query->hook_needed_ && !query->hook_called_) {
-        query->hook_called_ = true;
-        query->hook_running_ = true;
-        call_hook = true;
-        return query;
-      }
-      if (query->pending_ == 0 && !query->hook_running_) {
-        query->phase_ = QueryState::Phase::Finalizing;
-        --stopping_queries;
-        RemoveCpu(*query);
-        RemoveIo(*query);
-        return query;
-      }
-    }
-    return {};
-  }
-
-  std::shared_ptr<QueryState> PumpLocked(std::unique_lock<std::mutex>& lock, bool& call_hook) noexcept {
-    auto cleanup = NextCleanupLocked(call_hook);
+  // Admits queries and starts tasks. With `clean`, it returns the next query whose hook or cleanup is due.
+  std::shared_ptr<QueryState> PumpLocked(std::unique_lock<std::mutex>& lock, bool clean, bool& call_hook) noexcept {
+    auto cleanup = clean ? NextCleanupLocked(call_hook) : nullptr;
     if (cleanup) return cleanup;
     AdmitLocked();
     for (;;) {
       // Admission or the preceding submission may have failed a query.
-      cleanup = NextCleanupLocked(call_hook);
+      if (clean) cleanup = NextCleanupLocked(call_hook);
       if (cleanup) return cleanup;
       bool launched = false;
       if (io_ready.first && io_inflight < io->capacity()) {
@@ -579,12 +703,13 @@ struct RuntimeState : MemoryObserver {
         RemoveIo(query);
         std::size_t index = 0;
         while (index < query.context_count_ && !(*query.contexts_)[index].io_pending) ++index;
-        if (index == query.context_count_) {
+        if (query.stream_reads_queued_) LaunchStreamReadLocked(*query.registry_position_);
+        else if (index == query.context_count_) {
           try { throw EngineError(ErrorCode::Internal, "runnable I/O query has no pending context"); }
           catch (...) { FailLocked(query, std::current_exception()); }
         } else LaunchLocked(*query.registry_position_, index, false, lock);
         launched = true;
-        cleanup = NextCleanupLocked(call_hook);
+        if (clean) cleanup = NextCleanupLocked(call_hook);
         if (cleanup) return cleanup;
       }
       auto* ready = cpu_unassigned.first ? cpu_unassigned.first : cpu_assigned.first;
@@ -610,6 +735,7 @@ struct RuntimeState : MemoryObserver {
   }
 
   void RunCleanup(std::shared_ptr<QueryState> cleanup, bool call_hook) noexcept {
+    const Frame frame(*this);
     if (call_hook) {
       try { if (cleanup->cancel_hook_) cleanup->cancel_hook_(); }
       catch (...) {
@@ -621,6 +747,7 @@ struct RuntimeState : MemoryObserver {
     } else {
       // Captures may release foreign arrays or call host code; keep locks free.
       cleanup->contexts_.reset();
+      cleanup->stream_reads_.clear();
       cleanup->context_resource_.reset();
       cleanup->prepared_ = {};
       cleanup->cancel_hook_ = {};
@@ -651,19 +778,35 @@ struct RuntimeState : MemoryObserver {
         QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::query_done, cleanup.get());)
       }
     }
+    // Its error can be an exception of the host that owns a stream.
+    cleanup.reset();
   }
 
+  // For a thread of the host that stops a query. No lock of the engine is held there.
   void Pump() noexcept {
     if (IsForkedChild()) return;
+    std::unique_lock lock(mutex);
+    Pump(lock, nullptr);
+  }
+  // Also for the end of a task. Then `slots` counts the tasks of its pool, and this worker stays counted while
+  // it runs a hook or a cleanup, so that nobody queues work behind it. Releases the lock.
+  // Each task ends in here with the lock held. As a function of its own, it cost queries of 0.1 ms with 8 users
+  // 2 to 3 % more time, and GCC decides that by the size of the rare parts.
+  [[gnu::always_inline]]
+  void Pump(std::unique_lock<std::mutex>& lock, std::size_t* slots) noexcept {
     for (;;) {
-      std::shared_ptr<QueryState> cleanup;
       bool call_hook = false;
-      {
-        std::unique_lock lock(mutex);
-        cleanup = PumpLocked(lock, call_hook);
-      }
+      auto cleanup = PumpLocked(lock, true, call_hook);
+      if (cleanup && slots) ++*slots;
+      // A hook or a destructor of the host can go on for long, and a hook can even wait for another query.
+      if (cleanup && CleanupDueLocked()) HandOverLocked();
+      assert(EachDueIsToldLocked());
+      lock.unlock();
+      QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::complete_unlocked);)
       if (!cleanup) return;
       RunCleanup(std::move(cleanup), call_hook);
+      lock.lock();
+      if (slots) --*slots;
     }
   }
 
@@ -681,11 +824,39 @@ struct RuntimeState : MemoryObserver {
       if (!session || query->session_id_ == session->id) CancelLocked(*query);
   }
 
+  // For all other calls: a wake, an I/O start, a new query, memory that is freed, a destructor that may not
+  // wait. The caller can hold a lock of the engine or of the host, and a cancel hook or the destructor of a
+  // source can need that lock. So these are left to the end of a CPU task, or to another worker.
+  void PumpTasks() noexcept {
+    if (IsForkedChild()) return;
+    std::unique_lock lock(mutex);
+    PumpTasksLocked(lock);
+  }
+  void PumpTasksLocked(std::unique_lock<std::mutex>& lock) noexcept {
+    bool call_hook = false;
+    (void)PumpLocked(lock, false, call_hook);
+    if (!CleanupDueLocked()) return;
+    if (Frame::InCpuTask(*this)) cleanup_due.store(true, std::memory_order_relaxed);
+    else HandOverLocked();
+    assert(EachDueIsToldLocked());
+  }
+
+  // For calls that stop a query. Inside a task or a cancel hook, even these can come under a lock.
+  void PumpAfterStop() noexcept { MayWait() ? Pump() : PumpTasks(); }
+
   void CancelSession(const std::shared_ptr<SessionState>& session, bool close) noexcept {
     CancelledTokens to_tell;
     DecideCancel(session.get(), to_tell, [&] { if (close) session->closed = true; });
     to_tell.Tell();
-    Pump();
+    PumpAfterStop();
+  }
+
+  void DropSession(const std::shared_ptr<SessionState>& session) noexcept {
+    std::lock_guard lock(mutex);
+    session->closed = true;
+    for (const auto& query : queries) {
+      if (query->session_id_ == session->id) DropLocked(*query);
+    }
   }
 
   void CloseSession(const std::shared_ptr<SessionState>& session) {
@@ -719,6 +890,22 @@ struct RuntimeState : MemoryObserver {
     return tasks;
   }
 
+  // For the last owner in a thread that must not wait. A worker cannot wait for its own end.
+  static void CloseElsewhere(std::shared_ptr<RuntimeState> state) noexcept {
+    {
+      std::lock_guard lock(state->mutex);
+      state->closed = true;
+      for (const auto& query : state->queries) state->DropLocked(*query);
+    }
+    try {
+      std::thread([state] { try { state->Close(); } catch (...) {} }).detach();
+    } catch (...) {
+      // Without a thread for that, the workers stay, and so must what they use.
+      state->PumpTasks();
+      state->kept_by_itself = state;
+    }
+  }
+
   void Close() {
     if (IsForkedChild()) {
       closed = true;
@@ -744,7 +931,8 @@ struct RuntimeState : MemoryObserver {
   }
 
   RuntimeOptions options;
-  // Its lock comes before `mutex`. `closed` here and in the sessions changes only under both.
+  // Its lock comes before `mutex`. `closed` here and in the sessions changes under both, or, when the last owner
+  // is gone, under `mutex` alone. No statement can be there then, because it needs its session.
   ActiveStatements statements;
 #ifndef _WIN32
   pid_t owner_pid = getpid();
@@ -753,6 +941,7 @@ struct RuntimeState : MemoryObserver {
   std::unique_ptr<Executor> cpu, io;
   MetadataCharge metadata;
   alignas(64) std::atomic<uintptr_t> runnable{0};
+  std::atomic<bool> cleanup_due{false};  // A hook or a cleanup waits for a CPU task to end. Changes under the mutex.
   alignas(64) std::atomic<std::size_t> cpu_queued_total{0};
   alignas(64) mutable std::mutex mutex;
   std::size_t runnable_count = 0;
@@ -764,7 +953,10 @@ struct RuntimeState : MemoryObserver {
   std::size_t stopping_queries = 0;
   std::atomic<uint64_t> next_session_id{1};
   bool closed = false, external_cpu_submitting = false;
+  bool handed_over = false;  // A task of HandOverLocked is on its way and has not started.
+  std::shared_ptr<RuntimeState> kept_by_itself;  // see CloseElsewhere
 };
+thread_local const RuntimeState::Frame* RuntimeState::Frame::current_ = nullptr;
 
 QueryState::QueryState(std::shared_ptr<RuntimeState> runtime, std::shared_ptr<SessionState> session,
     uint64_t limit, uint64_t reservation, Invocation invoke,
@@ -795,7 +987,7 @@ void QueryState::RestrictWorkingMemory(uint64_t additional_bytes) {
     if (phase_ == Phase::Active && budget_)
       changed = budget_->RestrictRemaining(profiler ? profiler->Reservation(additional_bytes, limit_) : additional_bytes);
   }
-  if (changed) runtime_->Pump();
+  if (changed) runtime_->PumpTasks();
 }
 
 bool QueryState::ShouldYield() const {
@@ -813,47 +1005,41 @@ void QueryState::Wake() noexcept {
     const auto active = runtime_->runnable.load(std::memory_order_acquire);
     if (has_cpu_ready_.load(std::memory_order_acquire) ||
         (active && active != reinterpret_cast<uintptr_t>(this)))
-      runtime_->Pump();
+      runtime_->PumpTasks();
     return;
   }
-  std::shared_ptr<QueryState> cleanup;
-  bool call_hook = false;
-  {
-    std::unique_lock lock(runtime_->mutex);
-    wake_state_.fetch_add(2);
-    runtime_->WakeLocked(*this);
-    cleanup = runtime_->PumpLocked(lock, call_hook);
-  }
-  if (cleanup) {
-    runtime_->RunCleanup(std::move(cleanup), call_hook);
-    runtime_->Pump();
-  }
+  std::unique_lock lock(runtime_->mutex);
+  wake_state_.fetch_add(2);
+  runtime_->WakeLocked(*this);
+  runtime_->PumpTasksLocked(lock);
 }
 
 void QueryState::StartIO(std::size_t index, std::function<void()> body) {
-  std::shared_ptr<QueryState> cleanup;
-  bool call_hook = false;
-  {
-    std::unique_lock lock(runtime_->mutex);
-    if (phase_ == Phase::Stopping || phase_ == Phase::Finalizing || phase_ == Phase::Done) return;
-    if (!contexts_ || index >= contexts_->size()) throw EngineError(ErrorCode::Invalid, "invalid context");
-    auto& context = (*contexts_)[index];
-    if (!body || context.phase != ExecutionContext::Phase::Running || context.io_pending || context.io_running) {
-      throw EngineError(ErrorCode::Invalid, "query cannot start another I/O operation");
-    }
-    if (profiler) context.io_profile = ProfileScope::Current();
-    context.io = std::move(body);
-    context.io_pending = true;
-    IoWord(index).fetch_or(uint64_t{1} << (index % 64), std::memory_order_release);
-    ++io_ready_;
-    runtime_->RefreshIo(*this);
-    QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::context_ready, this, 0, index << 1);)
-    cleanup = runtime_->PumpLocked(lock, call_hook);
+  std::unique_lock lock(runtime_->mutex);
+  if (phase_ == Phase::Stopping || phase_ == Phase::Finalizing || phase_ == Phase::Done) return;
+  if (!contexts_ || index >= contexts_->size()) throw EngineError(ErrorCode::Invalid, "invalid context");
+  auto& context = (*contexts_)[index];
+  if (!body || context.phase != ExecutionContext::Phase::Running || context.io_pending || context.io_running) {
+    throw EngineError(ErrorCode::Invalid, "query cannot start another I/O operation");
   }
-  if (cleanup) {
-    runtime_->RunCleanup(std::move(cleanup), call_hook);
-    runtime_->Pump();
-  }
+  if (profiler) context.io_profile = ProfileScope::Current();
+  context.io = std::move(body);
+  context.io_pending = true;
+  IoWord(index).fetch_or(uint64_t{1} << (index % 64), std::memory_order_release);
+  ++io_ready_;
+  runtime_->RefreshIo(*this);
+  QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::context_ready, this, 0, index << 1);)
+  runtime_->PumpTasksLocked(lock);
+}
+
+void QueryState::StartStreamRead(std::function<void()> body) {
+  std::unique_lock lock(runtime_->mutex);
+  if (phase_ != Phase::Active) return;
+  stream_reads_.push_back({std::move(body), profiler ? ProfileScope::Current() : nullptr});
+  ++stream_reads_queued_;
+  ++io_ready_;
+  runtime_->RefreshIo(*this);
+  runtime_->PumpTasksLocked(lock);
 }
 
 std::atomic<uint64_t>& QueryState::IoWord(std::size_t index) noexcept {
@@ -876,7 +1062,17 @@ void QueryState::Cancel() noexcept {
     std::lock_guard lock(runtime_->mutex);
     runtime_->CancelLocked(*this);
   }
-  runtime_->Pump();
+  runtime_->PumpAfterStop();
+}
+
+bool QueryState::MayWait() const noexcept { return runtime_->MayWait(); }
+
+void QueryState::Drop() noexcept {
+  {
+    std::lock_guard lock(runtime_->mutex);
+    runtime_->DropLocked(*this);
+  }
+  runtime_->PumpTasks();
 }
 
 void QueryState::Fail(std::exception_ptr error) noexcept {
@@ -885,14 +1081,15 @@ void QueryState::Fail(std::exception_ptr error) noexcept {
     std::lock_guard lock(runtime_->mutex);
     if (error) runtime_->FailLocked(*this, std::move(error));
   }
-  runtime_->Pump();
+  runtime_->PumpAfterStop();
 }
 
 void QueryState::MarkPublished() noexcept {
   if (IsForkedChild()) return;
+  std::exception_ptr unused;  // It goes after the lock, see FailLocked.
   std::lock_guard lock(runtime_->mutex);
   published_ = true;
-  if (error_ && IsCancellation(error_)) error_ = nullptr;
+  if (error_ && IsCancellation(error_)) unused = std::exchange(error_, nullptr);
 }
 
 void QueryState::FinishOutput() noexcept {
@@ -904,7 +1101,7 @@ void QueryState::FinishOutput() noexcept {
     // Let them pump completion instead of dispatching other queries here.
     if (pending_) return;
   }
-  runtime_->Pump();
+  runtime_->PumpAfterStop();
 }
 
 bool QueryState::WaitFor(std::chrono::milliseconds duration) const {
@@ -933,12 +1130,12 @@ void QueryState::Export(const Buffer& buffer) {
     std::lock_guard lock(runtime_->mutex);
     buffer.Export();
   }
-  runtime_->Pump();
+  runtime_->PumpTasks();
 }
 
 void QueryState::Export(const Batch& batch) {
   TransferOutput(batch);
-  runtime_->Pump();
+  runtime_->PumpTasks();
 }
 
 void QueryState::TransferOutput(const Batch& batch) {
@@ -1022,14 +1219,17 @@ std::shared_ptr<QueryState> RuntimeAccess::Start(const SessionBinding& binding, 
     runtime->RegisterLocked(query);
     QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::query_queue, query.get());)
   }
-  runtime->Pump();
+  runtime->PumpTasks();
   return query;
 }
 }  // namespace quixote::detail
 
 namespace quixote {
 Runtime::Runtime(std::shared_ptr<detail::RuntimeState> state) : state_(std::move(state)) {}
-Runtime::~Runtime() { Close(); }
+Runtime::~Runtime() {
+  if (state_->MayWait()) Close();
+  else detail::RuntimeState::CloseElsewhere(state_);
+}
 std::shared_ptr<Runtime> detail::RuntimeAccess::Make(RuntimeOptions options,
     std::unique_ptr<Executor> (*make_cpu)(std::size_t)) {
   if (options.cpu_threads == 0 || options.io_threads == 0 || options.memory_limit == 0) {
@@ -1080,7 +1280,18 @@ Session::Session(std::shared_ptr<Runtime> runtime, uint64_t query_memory_limit)
 }
 Session::Session(std::shared_ptr<Runtime> runtime, std::shared_ptr<detail::SessionState> state)
     : runtime_(std::move(runtime)), state_(std::move(state)) {}
-Session::~Session() { Close(); }
+Session::~Session() {
+  auto& runtime = *runtime_->state_;
+  if (runtime.MayWait()) {
+    Close();
+    return;
+  }
+  // The last owner was a source or a function of the host.
+  runtime.DropSession(state_);
+  runtime.PumpTasks();  // Its cancels must not wait for what the catalog destroys.
+  state_->catalog->Close();
+  runtime.PumpTasks();
+}
 void Session::Cancel() noexcept {
   if (runtime_ && runtime_->state_->IsForkedChild()) return;
   runtime_->state_->CancelSession(state_, false);

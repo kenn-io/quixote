@@ -44,7 +44,14 @@ struct StreamData {
       profiler.reset();
     }
   }
-  ~StreamData() { try { Close(); } catch (...) {} }
+  ~StreamData() {
+    if (!query || closed || eof) return;
+    if (query->MayWait()) {
+      try { Close(); } catch (...) {}
+    } else {
+      query->Drop();
+    }
+  }
   void Close() {
     if (closed || !query) return;
     if (query->IsForkedChild()) {

@@ -107,15 +107,27 @@ Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<
   return Table::FromBatches(std::move(schema), {std::move(batch)});
 }
 
+std::string TooManyNames(size_t names, size_t columns) {
+  return "column alias list has " + std::to_string(names) + " names, but there " + (columns == 1 ? "is" : "are") + " only " +
+         std::to_string(columns) + (columns == 1 ? " column" : " columns");
+}
+
+namespace {
+// The columns of a view or a WITH query that has `names`, where `list` follows the alias of a reference to it.
+std::vector<std::string> NamesOfReference(std::vector<std::string> names, const std::vector<std::string>* list) {
+  if (!list) return names;
+  if (names.size() < list->size()) names.resize(list->size());
+  std::ranges::copy(*list, names.begin());
+  return names;
+}
+}  // namespace
+
 Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
                     std::vector<ColumnRef>& out_cols,
                     const std::vector<std::string>* override_names) {
   const auto& sc = q.schema();
-  if (override_names && !override_names->empty() && override_names->size() != sc.fields.size()) {
-    throw EngineError(ErrorCode::Invalid,
-                      "column alias list has " + std::to_string(override_names->size()) +
-                          " names, expected " + std::to_string(sc.fields.size()));
-  }
+  const size_t named = override_names ? override_names->size() : 0;
+  if (named > sc.fields.size()) throw EngineError(ErrorCode::Invalid, TooManyNames(named, sc.fields.size()));
   std::vector<Expr> proj;
   proj.reserve(sc.fields.size());
   out_cols.clear();
@@ -123,7 +135,7 @@ Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
   const std::string fq = detail::FoldAscii(qualifier);
   for (size_t i = 0; i < sc.fields.size(); ++i) {
     const auto& f = sc.fields[i];
-    std::string disp = (override_names && !override_names->empty()) ? (*override_names)[i] : f.name;
+    std::string disp = i < named ? (*override_names)[i] : f.name;
     std::string phys = st.FreshCol("__c");
     proj.push_back(Col(f.name).Alias(phys));
     out_cols.push_back({qualifier, fq, disp, detail::FoldAscii(disp), phys, f.type, f.nullable, false});
@@ -219,7 +231,11 @@ Query ScanFiles(PlannerState& st, const detail::FileFormatSqlHooks& hooks, const
                 const std::vector<std::string>& paths) {
   auto& opened = st.file_scans[{format, paths}];
   if (auto scan = opened.lock()) return detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(scan));
-  Query q = hooks.scan(st.session, paths);
+  if (!st.left_open) st.left_open = detail::CatalogAccess::Get(st.session)->TakeOpened();
+  std::shared_ptr<const detail::OpenedFiles> left;
+  if (st.left_open)
+    if (const auto it = st.left_open->find({format, paths}); it != st.left_open->end()) left = it->second;
+  Query q = hooks.scan(st.session, paths, left);
   opened = detail::QueryAccess::Data(q).input->scan;
   return q;
 }
@@ -320,25 +336,25 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
         continue;
       }
       auto bv = BindExpr(st, r[c], empty_cols);
-      if (!bv.is_untyped_null) {
+      if (!bv.is_untyped_null && !IsQuotedStringLiteral(bv))
         unified[c] = unified[c] ? CommonSqlType(*unified[c], bv.type, r[c].pos) : bv.type;
-      }
       br.push_back(std::move(bv));
     }
     bound_rows.push_back(std::move(br));
   }
+  for (size_t r = 0; !column_types && r < rows.size(); ++r)
+    for (size_t c = 0; c < ncols; ++c)
+      if (IsQuotedStringLiteral(bound_rows[r][c])) unified[c] = WithQuotedLiteral(unified[c], bound_rows[r][c], rows[r][c].pos);
 
   std::vector<std::string> phys_names;
   phys_names.reserve(ncols);
   std::vector<ColumnRef> out_cols;
   out_cols.reserve(ncols);
   const std::string fq = detail::FoldAscii(qualifier);
+  const size_t named = col_aliases ? col_aliases->size() : 0;
+  if (named > ncols) Fail(pos, TooManyNames(named, ncols));
   for (size_t c = 0; c < ncols; ++c) {
-    std::string disp = (col_aliases && !col_aliases->empty())
-                           ? (col_aliases->size() == ncols
-                                  ? (*col_aliases)[c]
-                                  : (Fail(pos, "column alias count mismatch in VALUES"), std::string{}))
-                           : ("col" + std::to_string(c + 1));
+    std::string disp = c < named ? (*col_aliases)[c] : "col" + std::to_string(c + 1);
     std::string phys = st.FreshCol("__c");
     phys_names.push_back(phys);
     std::vector<size_t> col_untyped_params;
@@ -450,12 +466,9 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
     Fail(pos, "view '" + obj.name + "' does not contain a query");
   }
   Relation inner = PlanQuery(st, std::get<QueryAst>(parsed->statement.body));
-  // Apply view's own column aliases first, then table-ref aliases if provided.
-  const auto* eff_aliases = (col_aliases && !col_aliases->empty())
-                                ? col_aliases
-                                : (!v.column_aliases.empty() ? &v.column_aliases : nullptr);
+  const auto names = NamesOfReference(v.column_aliases, col_aliases);
   std::vector<ColumnRef> cols;
-  Query q = RenameToFresh(st, inner.query, std::move(qualifier), cols, eff_aliases);
+  Query q = RenameToFresh(st, inner.query, std::move(qualifier), cols, &names);
   for (size_t i = 0; i < cols.size() && i < inner.columns.size(); ++i) cols[i].untyped_null = inner.columns[i].untyped_null;
   return {std::move(q), std::move(cols)};
 }
@@ -510,8 +523,8 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
       for (const auto& cte : *it) {
         if (cte.folded_name == folded_name) {
           std::vector<ColumnRef> cols;
-          const auto* eff = aliases ? aliases : (cte.output_names.empty() ? nullptr : &cte.output_names);
-          Query q = RenameToFresh(st, cte.query, disp_qual, cols, eff);
+          const auto names = NamesOfReference(cte.output_names, aliases);
+          Query q = RenameToFresh(st, cte.query, disp_qual, cols, &names);
           for (size_t i = 0; i < cols.size() && i < cte.untyped_nulls.size(); ++i) {
             cols[i].untyped_null = cte.untyped_nulls[i];
             if (i < cte.untyped_param_lists.size()) cols[i].untyped_params = cte.untyped_param_lists[i];
@@ -3572,14 +3585,10 @@ CteScope::CteScope(PlannerState& st, const std::vector<CteAst>& ctes) : st_(st) 
       }
       Relation r = PlanQuery(st, *cte.query);
       std::vector<std::string> names;
-      if (!cte.column_aliases.empty()) {
-        if (cte.column_aliases.size() != r.columns.size()) {
-          Fail(cte.pos, "CTE '" + cte.name + "' column alias count mismatch");
-        }
-        names = cte.column_aliases;
-      } else {
-        for (const auto& c : r.columns) names.push_back(c.name);
-      }
+      for (const auto& c : r.columns) names.push_back(c.name);
+      if (cte.column_aliases.size() > names.size())
+        Fail(cte.pos, "CTE '" + cte.name + "': " + TooManyNames(cte.column_aliases.size(), names.size()));
+      std::ranges::copy(cte.column_aliases, names.begin());
       std::vector<bool> untyped;
       std::vector<std::vector<size_t>> untyped_param_lists;
       for (const auto& c : r.columns) {
@@ -4114,6 +4123,14 @@ PreparedRewrite PrepareRewrite(const detail::SessionCatalog& cat, const Statemen
   return out;
 }
 
+// Plans a query that runs while the planner's state is still there. What registering files has
+// left for other tables is dropped first.
+Query PlanToRun(PlannerState& st, const QueryAst& ast) {
+  Query query = PlanQuery(st, ast).query;
+  st.left_open.reset();
+  return query;
+}
+
 struct PreparedInsert {
   DdlTarget target;
   Schema schema;  // the table's, which inserted rows take
@@ -4178,6 +4195,7 @@ PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st
       throw;
     }
     st.inferred_params = inferred;
+    st.left_open = std::move(probe.left_open);
   }
   if (produced != source_count)
     Fail(ins.pos, "INSERT has " + std::to_string(source_count) + " target columns but its query returns " +
@@ -4233,7 +4251,7 @@ PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st
     }
     return {std::move(target), std::move(schema), std::move(src.query)};
   }
-  Query query = PlanQuery(st, rows).query;
+  Query query = PlanToRun(st, rows);
   st.insert_values = nullptr;
   return {std::move(target), std::move(schema), std::move(query)};
 }
@@ -4357,12 +4375,9 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& statement, Se
     st.allow_temp_in_view = target.temporary;
     Relation rel = PlanQuery(st, *cv->query);
     Schema view_schema = rel.query.schema();
-    if (!cv->columns.empty()) {
-      if (cv->columns.size() != view_schema.fields.size()) {
-        Fail(cv->pos, "view column alias count does not match query output count");
-      }
-      for (size_t i = 0; i < cv->columns.size(); ++i) view_schema.fields[i].name = cv->columns[i];
-    }
+    if (cv->columns.size() > view_schema.fields.size())
+      Fail(cv->pos, "view '" + cv->name + "': " + TooManyNames(cv->columns.size(), view_schema.fields.size()));
+    for (size_t i = 0; i < cv->columns.size(); ++i) view_schema.fields[i].name = cv->columns[i];
     (void)cat->PutObject(target.temporary, cv->name,
                          detail::ViewCatalogEntry{cv->query_sql, cv->columns, std::move(view_schema)},
                          PutMode(cv->or_replace, cv->if_not_exists), cancelled);
@@ -4388,7 +4403,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& statement, Se
       PlannerState st{session, statement, tables, params};
       if (statement_time_us) st.statement_time_us = *statement_time_us;
       st.table_resolver = active_resolver;
-      Query planned = PlanQuery(st, *ct->query).query;
+      Query planned = PlanToRun(st, *ct->query);
       table = collect(planned, options);
     } else {
       Schema columns;
@@ -4424,7 +4439,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& statement, Se
     if (statement_time_us) st.statement_time_us = *statement_time_us;
     st.table_resolver = active_resolver;
     st.rewrite_source = numbered;
-    Query planned = PlanQuery(st, prepared.rows).query;
+    Query planned = PlanToRun(st, prepared.rows);
     std::optional<Table> rows;
     try {
       const Table collected = collect(planned, options);
@@ -4501,7 +4516,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& statement, Se
     PlannerState st{session, statement, tables, params};
     if (statement_time_us) st.statement_time_us = *statement_time_us;
     st.table_resolver = active_resolver;
-    Query planned = PlanQuery(st, *cp->query).query;
+    Query planned = PlanToRun(st, *cp->query);
     check_cancelled();
     auto running = hooks.write(planned, cp->path, cp->compression, cp->overwrite, options, cancelled);
     query_runs = true;
