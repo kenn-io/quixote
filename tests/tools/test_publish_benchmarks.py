@@ -294,13 +294,102 @@ def test_a_copied_result_is_no_other_round(data: Path):
 
 
 @pytest.mark.parametrize("clickbench", [False, True])
-@pytest.mark.parametrize("status", ["failed", "disturbed", "timed_out"])
+@pytest.mark.parametrize("status", ["disturbed", "timed_out"])
 def test_a_run_without_a_result_stops_the_page_although_other_rounds_are_enough(data: Path, status: str, clickbench: bool):
     write_suite(data / "new", {(CACHED, 64): 150.5}, clickbench=clickbench)
     change(data / "new", lambda suite: suite["runs"].append({"engine": "chdb", "threads": 64, "status": status}))
     describe(data, "new")
     with pytest.raises(ValueError, match=rf"no result for chdb at 64 threads \({status}\); run the suite again"):
         publish.collect(data)
+
+
+NO_MEMORY = "exit code 1: quixote.ResourceLimitError: query working memory limit exceeded (limit=6117495602 bytes) Query Q32 failed."
+FAILURE = """
+[[failure]]
+data = "clickbench"
+machine = "epyc-7763"
+engine = "quixote-sql-open@0.5.1"
+query = "Q32"
+error = "query working memory limit exceeded"
+note = "It runs with a spill directory."
+"""
+
+
+def fail(data: Path, error: str = NO_MEMORY, rounds: str = "*") -> None:
+    """Quixote SQL 0.5.1 fails in every ClickBench suite, as the suites record it."""
+    for path in (data / "set").glob(f"*/clickbench-*/release-round-{rounds}/suite.json"):
+        for report in path.parent.glob(f"{OPENED}-*t-*.json"):
+            report.unlink()
+        change(path.parent, lambda suite: [run.update(status="failed", error=error, result=None) for run in suite["runs"] if run["engine"] == OPENED])
+
+
+def test_a_failure_that_somebody_wrote_down_is_shown_and_has_no_time(data: Path):
+    fail(data)
+    describe(data, extra=FAILURE + CHARTS.replace("tpch-100/", "clickbench/").replace(', "quixote-sql-open"]', "]"))
+    summary, place = publish.collect(data), "clickbench/epyc-7763/warm-session"
+    said = 'Quixote SQL 0.5.1 fails at Q32 on this machine: "query working memory limit exceeded". It runs with a spill directory.'
+    table = publish.render(f"threads {place}", summary)
+    assert "| Quixote SQL 0.5.1 | v1 | fails at Q32 | fails at Q32 |" in table and table.count("Quixote SQL 0.5.1 |") == 1
+    assert said in table and "rounds differ: Quixote SQL, ClickHouse local" in table
+    queries = publish.render(f"queries {place} 64", summary)
+    assert "Quixote SQL 0.5.1 (" not in queries and "| Q32 | 101 ms |" in queries and said in queries
+    assert "| fails at Q32 |  |" in publish.render("registering clickbench/epyc-7763/first-run 64", summary)
+    assert "| opened scans | footers | fails at Q32 |" in publish.render(f"settings {place}/v1 64", summary)
+    assert publish.render(f"spread {place}", summary) == "2%"
+    for call in (f"time {place}/v1 64 {RELEASE}", f"peak {place}/v1 64 {RELEASE}", f"ratio {place}/v1 64 {RELEASE} {CACHED}"):
+        with pytest.raises(ValueError, match="fails at Q32 in"):
+            publish.render(call, summary)
+    for name, svg in publish.charts_of(summary).items():
+        texts = _texts(svg)
+        assert "Quixote SQL 0.5.1" not in texts and "Quixote SQL" in texts or "queries" in name, name
+        assert ("fails at Q32 on this machine" in " ".join(texts)) == ("queries" not in name), name
+    # On TPC-H it works, and nothing there speaks of the failure.
+    assert "fails" not in publish.render(f"threads {WARM}", summary)
+
+
+@pytest.mark.parametrize("failing, entry, message", [
+    ({}, "", r"quixote-sql-open@0.5.1 at 64 threads failed, and no \[\[failure\]\] in published.toml says so: exit code 1"),
+    ({"error": NO_MEMORY.replace("Q32", "Q18")}, FAILURE, "no ..failure.. in published.toml says so"),
+    ({"error": "stopped by signal 9 Query Q32 failed."}, FAILURE, "no ..failure.. in published.toml says so"),
+    ({}, FAILURE.replace("@0.5.1", ""), "no ..failure.. in published.toml says so"),
+    ({"rounds": "2"}, FAILURE, "fails in some rounds of clickbench/epyc-7763/first-run/v1 and not in others"),
+    (None, FAILURE, "has a ..failure.. of quixote-sql-open@0.5.1 at Q32, but nothing fails like this"),
+])
+def test_no_failure_slips_onto_or_past_the_page(data: Path, failing: dict | None, entry: str, message: str):
+    if failing is not None:
+        fail(data, **failing)
+    describe(data, extra=entry)
+    with pytest.raises(ValueError, match=message):
+        publish.collect(data)
+
+
+def test_a_failure_needs_as_many_rounds_as_a_time(data: Path):
+    fail(data)
+    shutil.rmtree(round_of(data, FIRST_RUN, "clickbench-v1", 3, "release"))
+    describe(data, extra=FAILURE)
+    with pytest.raises(ValueError, match=r"clickbench v1 first-run: quixote-sql-open \(release\) at 64 threads failed in 2 of 3 rounds"):
+        publish.collect(data)
+
+
+def test_a_failure_with_limits_of_ours_says_nothing_about_quixote(data: Path):
+    fail(data)
+    change(round_of(data, FIRST_RUN, "clickbench-v1", 1, "release"), lambda suite: suite.update(query_memory_limit="1 GiB"))
+    describe(data, extra=FAILURE)
+    with pytest.raises(ValueError, match="with limits of ours"):
+        publish.collect(data)
+
+
+def test_a_table_shows_what_was_read_from_the_disk(data: Path):
+    for path in (data / "set").rglob("suite.json"):
+        number = int(path.parent.name[-1])
+        change(path.parent, lambda suite: [run.update(disk_read_bytes=number * 10**9 if run["engine"] == "chdb" else 0) for run in suite["runs"]])
+    summary = publish.collect(data)
+    table = publish.render(f"disk {FIRST} 64", summary)
+    assert "| chDB 1.0 | v1 | 5.33 s | 2 GB |" in table and "| Quixote SQL 0.5.1 | v1 | 4.89 s | 0 GB |" in table
+    # macOS does not say how much a program read.
+    change(round_of(data, FIRST_RUN), lambda suite: [run.update(disk_read_bytes=None) for run in suite["runs"]])
+    with pytest.raises(ValueError, match="nobody recorded what duckdb-metadata-cache read from the disk"):
+        publish.render(f"disk {FIRST} 64", publish.collect(data))
 
 
 def test_a_release_is_not_compared_with_itself(data: Path, monkeypatch):
@@ -548,6 +637,10 @@ def test_single_results_are_checked_before_a_set_is_complete(data: Path, monkeyp
         run(data / "ours")
     with pytest.raises(SystemExit):
         run(data / "nothing")
+    # A trial finds out whether everything works, so there no failure is accepted.
+    fail(data)
+    with pytest.raises(ValueError, match="no result for quixote-sql-open at 64 threads .failed.: exit code 1"):
+        run(round_of(data, FIRST_RUN, "clickbench-v1", 1, "release"))
 
 
 def test_the_documentation_build_checks_the_pages_without_pyarrow():
