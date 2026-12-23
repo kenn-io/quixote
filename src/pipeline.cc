@@ -1881,12 +1881,15 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   bool DrainOrdered() {
     bool drained = false;
     while (ordered_.front_ready()) {
+      // Destroyed without the lock. Freeing a batch can run host code or the cancel hook of a
+      // query, and the hook of this one takes the lock.
+      std::optional<Batch> batch, current, received;
       std::lock_guard output_lock(output_->mutex);
       const bool quota_met = plan_->row_limit && emitted_rows_ == *plan_->row_limit;
       if (output_->failed || (output_->Full() && !quota_met)) return drained;
       ProfileScope publish(output_->op);
       uint64_t ordinal = 0;
-      auto batch = ordered_.Take(&ordinal);
+      batch = ordered_.Take(&ordinal);
       drained = true;
       if (!batch || quota_met) continue;
       if (plan_->row_limit) {
@@ -1908,8 +1911,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         emitted_rows_ += rows;
         if (emitted_rows_ == *plan_->row_limit) {
           eof_ = true;
-          current_.reset();
-          received_.reset();
+          current.swap(current_);
+          received.swap(received_);
           output_->limit_reached = true;
         }
       }
