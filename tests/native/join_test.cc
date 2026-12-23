@@ -655,6 +655,55 @@ void SpillSkewedFullJoin() {
   std::filesystem::remove(directory);
 }
 
+// Several contexts emit the build rows that a spilled join keeps. The rows and
+// their order must be those of a single context.
+void SpillEmitsBuildRowsInOrder(JoinType type) {
+  auto directory = (std::filesystem::temp_directory_path() / "quixote-join-emit-XXXXXX").string();
+  CHECK(mkdtemp(directory.data()));
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};
+  // Every third build row has a match, unless its key is NULL.
+  constexpr int64_t rows = 180000, batch = 18000;
+  std::vector<Batch> batches;
+  std::vector<Cell> kept;
+  for (int64_t start = 0; start < rows; start += batch) {
+    std::vector<Cell> keys, values;
+    for (auto i = start; i < start + batch; ++i) {
+      keys.push_back(i % 17 ? Cell{i} : Cell{});
+      values.push_back(i);
+      if ((i % 17 && i % 3 == 0) == (type == JoinType::RightSemi)) kept.push_back(i);
+    }
+    batches.push_back(FixtureBatch(schema, {keys, values}));
+  }
+  std::vector<Cell> keys;
+  for (int64_t i = 0; i < rows + 30; i += 3) keys.push_back(i);
+  const auto probe_batch = FixtureBatch(schema, {keys, keys});
+  std::vector<Cell> single;
+  for (std::size_t contexts : {1, 8}) {
+    auto runtime = MakeTestRuntime({contexts, 2, 128 << 20, std::filesystem::canonical(directory)});
+    Session session(runtime, 16 << 20);
+    auto build = session.FromTable(Table::FromBatches(schema, batches));
+    auto probe = session.FromTable(Table::FromBatches(schema, {probe_batch}));
+    const auto result = probe.Join(build, {"k"}, {"k"}, type).Collect();
+    const auto ids = Values(result, type == JoinType::Full ? 3 : 1);
+    std::vector<Cell> emitted;
+    if (type == JoinType::Full) {
+      const auto matches = Values(result, 0);
+      for (std::size_t i = 0; i < ids.size(); ++i)
+        if (!matches[i] && ids[i]) emitted.push_back(ids[i]);
+    } else {
+      emitted = ids;
+    }
+    std::ranges::sort(emitted);
+    CHECK(emitted == kept);
+    if (contexts == 1) single = ids;
+    CHECK(ids == single);
+    const auto stats = runtime->stats();
+    CHECK(stats.total_spilled_bytes && !stats.spilled_bytes && stats.peak_working_bytes <= (16 << 20));
+  }
+  CHECK(std::filesystem::is_empty(directory));
+  std::filesystem::remove(directory);
+}
+
 void DuplicateChainAcrossBatches() {
   const Schema schema{{{"k", Type::Int64, true, {}}, {"id", Type::Int64, true, {}}}, {}};
   auto runtime = MakeTestRuntime({4, 1, 32 << 20});
@@ -1123,6 +1172,8 @@ int main() {
   SpillWritersLeaveAContextFree(2);
   SpillWritersLeaveAContextFree(4);
   SpillSkewedFullJoin();
+  SpillEmitsBuildRowsInOrder(JoinType::Full);
+  SpillEmitsBuildRowsInOrder(JoinType::RightSemi);
   RightSemiAndRightAntiTests();
   ColumnPruningTests();
   const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};

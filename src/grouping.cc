@@ -1030,6 +1030,8 @@ void GroupState::MoveBitmapTo(GroupState& empty) {
 
 void GroupState::MaterializeDistinct() {
   if (distinct_bits_.empty()) return;
+  // Without the memory for all of it, nothing changes.
+  valid_.reserve(distinct_count_);
   keys_.reserve(distinct_count_);
   hashes_.reserve(distinct_count_);
   if (!dense_counts_.empty()) accumulators_.reserve(distinct_count_);
