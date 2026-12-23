@@ -508,6 +508,49 @@ def test_head_eval_timeout_comments_as_pr_failure_while_base_eval_timeout_is_inf
     assert st.prs["21"].last_benchmarked_sha is None
 
 
+@pytest.mark.parametrize("command", ["compare", "poll"])
+def test_no_comparison_starts_while_another_benchmark_has_the_machine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    lock = tmp_path / "machine.lock"
+    seen: list[str] = []
+
+    def fake_comparison(*args: Any, **kwargs: Any) -> pr_smoke.SmokeResult:
+        seen.append("compared")
+        with lock.open("a") as other, pytest.raises(BlockingIOError):
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return pr_smoke._failed_result(
+            base_sha="a" * 40, head_sha="b" * 40, scale="100", host="linux-x86_64", threads=2, rounds=1, pinned=True,
+            side="base", phase="wheel_build", detail="made up",
+        )
+
+    def fake_poll(client: Any, *, compare_fn: Any, **kwargs: Any) -> None:
+        compare_fn(tmp_path, tmp_path, tmp_path)
+
+    monkeypatch.setattr(pr_smoke, "run_paired_comparison", fake_comparison)
+    monkeypatch.setattr(pr_smoke, "poll_once", fake_poll)
+    monkeypatch.setattr(pr_smoke, "_build_github_client", lambda args: None)
+    argv = [command, "--data-dir", str(tmp_path), "--work-dir", str(tmp_path / "work"), "--machine-lock", str(lock)]
+    argv += ["--base", "HEAD", "--head", "HEAD"] if command == "compare" else ["--repo", "acme/quixote"]
+
+    with lock.open("a") as other:
+        fcntl.flock(other, fcntl.LOCK_EX)
+        real_flock = fcntl.flock
+
+        def flock(file: Any, operation: int) -> None:
+            if operation == fcntl.LOCK_EX:  # The bot has to wait here. The other benchmark ends now.
+                assert seen == []
+                seen.append("waited")
+                real_flock(other, fcntl.LOCK_UN)
+            real_flock(file, operation)
+
+        monkeypatch.setattr(fcntl, "flock", flock)
+        pr_smoke.main(argv)
+    assert seen == ["waited", "compared"]
+    with lock.open("a") as other:
+        real_flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 def test_compare_rejects_when_workspace_lock_is_held(tmp_path: Path) -> None:
     work_dir = tmp_path / "work"
     work_dir.mkdir()

@@ -21,6 +21,7 @@ import base64
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import fcntl
+from functools import partial
 import http.client
 import json
 import math
@@ -3305,6 +3306,12 @@ def _add_bench_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--numa-node", type=int, default=0)
     parser.add_argument("--max-other-cpus", type=float, default=DEFAULT_MAX_OTHER_CPUS)
     parser.add_argument(
+        "--machine-lock",
+        type=Path,
+        default=None,
+        help="Hold this lock file for each comparison, builds included. Give the same file to the `--lock` of all suites on the machine.",
+    )
+    parser.add_argument(
         "--no-noise-limit",
         action="store_true",
         help="Run without /proc/stat background CPU checks (marks comments as unmonitored)",
@@ -3352,6 +3359,15 @@ def _add_bench_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--clickbench-memory-limit", default=DEFAULT_CLICKBENCH_MEMORY_LIMIT)
     parser.add_argument("--clickbench-query-memory-limit", default=DEFAULT_CLICKBENCH_QUERY_MEMORY_LIMIT)
     parser.add_argument("--clickbench-max-spill-bytes", default=DEFAULT_CLICKBENCH_MAX_SPILL_BYTES)
+
+
+def _compare_alone(machine_lock: Path | None, *args: Any, **kwargs: Any) -> SmokeResult:
+    """Run a comparison while no other benchmark that takes `machine_lock` runs."""
+    if machine_lock is None:
+        return run_paired_comparison(*args, **kwargs)
+    with machine_lock.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return run_paired_comparison(*args, **kwargs)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3427,7 +3443,8 @@ def main(argv: list[str] | None = None) -> int:
                 ).stdout.strip()
                 data_dir = args.data_dir.resolve()
                 cb_data_dir = args.clickbench_data_dir.resolve() if args.clickbench_data_dir else None
-                result = run_paired_comparison(
+                result = _compare_alone(
+                    args.machine_lock,
                     repo_dir,
                     work_dir,
                     data_dir,
@@ -3479,6 +3496,7 @@ def main(argv: list[str] | None = None) -> int:
                 work_dir=work_dir,
                 data_dir=args.data_dir.resolve(),
                 state_path=state_path,
+                compare_fn=partial(_compare_alone, args.machine_lock),
                 threads=args.threads,
                 io_threads=args.io_threads,
                 rounds=args.rounds,
