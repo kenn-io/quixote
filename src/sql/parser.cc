@@ -1830,7 +1830,7 @@ class Parser {
   }
 
   // CAST(value AS type), after AS or the two colons.
-  ExprAst ParseTypeRef(Position p, ExprAst value) {
+  QUIXOTE_OWN_FRAME ExprAst ParseTypeRef(Position p, ExprAst value) {
     DepthGuard g(depth_, p);
     ExprAst cast;
     cast.kind = ExprKind::Cast;
@@ -1892,17 +1892,20 @@ class Parser {
   }
 
   // The type of a column, a field or the like, without a value.
-  Type ParseType() {
+  QUIXOTE_OWN_FRAME Type ParseType() {
     ExprAst none;
     none.pos = Peek().pos;
     return ParseSqlType(ParseTypeRef(Peek().pos, std::move(none)));
   }
 
   // STRUCT(name type, ...) or MAP(key, value), after the bracket.
-  Type ParseNestedType(bool map, Position pos) {
+  QUIXOTE_OWN_FRAME Type ParseNestedType(bool map, Position pos) {
     std::vector<Field> fields;
     do {
-      std::string name = map ? (fields.empty() ? "key" : "value") : ParseIdent();
+      const auto place = Peek().pos;
+      std::string name = map ? (fields.size() ? "value" : "key") : ParseIdent();
+      if (!map && std::ranges::any_of(fields, [&](const Field& f) { return detail::FoldAscii(f.name) == detail::FoldAscii(name); }))
+        Fail(place, "two fields of the struct have the name '" + name + "'");
       fields.push_back({std::move(name), ParseType(), !map || !fields.empty(), {}});
     } while (MatchSym(","));
     ExpectSym(")");

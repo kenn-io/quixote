@@ -325,6 +325,19 @@ Vector FieldVector(KernelScratch& scratch, const Type& type, const Vector& struc
   return cells.vector();
 }
 
+// Runs the casts of all parts, which read `parts`. A cast inside of one of them has its own.
+void EvaluateParts(KernelScratch& scratch, const BoundExpr& expr, const Vector* parts, uint64_t count,
+                   Selection selection, std::pmr::vector<Vector>& out) {
+  struct Restore {
+    KernelScratch& scratch;
+    const Vector* outer;
+    ~Restore() { scratch.parts = outer; }
+  } restore{scratch, std::exchange(scratch.parts, parts)};
+  out.clear();
+  out.reserve(expr.part_casts.size() + 1);
+  for (const auto& cast : expr.part_casts) out.push_back(Evaluate(scratch, *cast, {}, 0, count, selection));
+}
+
 // Converts the parts of all rows at once, with the cast that a column of their type would take.
 Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, const Vector& value,
                   uint64_t count, Selection selection) {
@@ -375,12 +388,7 @@ Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, co
       if (std::ranges::any_of(expr.part_casts, [&](const auto& cast) { return ReadsPart(*cast, field); }))
         parts[field] = FieldVector(scratch, from, value, field, count, selection);
   }
-  const auto* outer = std::exchange(scratch.parts, parts.data());
-  nested.fields.clear();
-  nested.fields.reserve(expr.part_casts.size() + 1);
-  for (const auto& cast : expr.part_casts)
-    nested.fields.push_back(Evaluate(scratch, *cast, {}, 0, lists ? elements : count, lists ? Selection{} : selection));
-  scratch.parts = outer;
+  EvaluateParts(scratch, expr, parts.data(), lists ? elements : count, lists ? Selection{} : selection, nested.fields);
 
   auto& out = scratch.slots[slot];
   out.validity.assign((count + 7) / 8, 0);

@@ -94,6 +94,9 @@ def test_sql_nested_casts_in_other_places(session, duck, sql):
 
 @pytest.mark.parametrize(("expression", "error", "message"), [
     ("l::TINYINT[]", ValueError, "does not fit int8"), ("ls::INTEGER[]", ValueError, "cannot be converted to int32"),
+    # An error in a field that the cast leaves out is still one.
+    ("struct_pack(a := i, b := CAST('x' AS INTEGER))::STRUCT(a BIGINT)", ValueError, "cannot be converted to int32"),
+    ("struct_pack(a := i, b := 10 // (i - 1))::STRUCT(a BIGINT)", ValueError, "division"), ("struct_pack(a := i, b := l::INTEGER)::STRUCT(a BIGINT)", TypeError, "cannot cast list"),
     ("l::TINYINT[]::VARCHAR[]", ValueError, "does not fit int8"), ("st::STRUCT(a TINYINT)::STRUCT(a DOUBLE)", ValueError, "does not fit int8"),
     ("st::STRUCT(a TINYINT)", ValueError, "does not fit int8"), ("mx::MAP(INTEGER, BIGINT)", ValueError, "cannot be converted to int32"),
     ("lst::STRUCT(a DATE)[]", TypeError, "cannot cast int64 to date32"), ("l::INTEGER[][]", TypeError, "cannot cast int64 to list"),
@@ -103,13 +106,13 @@ def test_sql_nested_casts_in_other_places(session, duck, sql):
 def test_sql_nested_cast_errors(session, duck, expression, error, message):
     with pytest.raises(error, match=message):
         session.sql(f"SELECT {expression} FROM n").collect()
-    with pytest.raises(Exception, match="(?i)conver|cast"):
+    with pytest.raises(Exception, match="(?i)conver|cast|division"):
         duck.sql(f"SELECT {expression} FROM n").fetchall()
 
 
 @pytest.mark.parametrize(("kind", "message"), [
     ("INTEGER[2]", "only empty brackets"), ("VARCHAR[1:2]", "only empty brackets"), ("MAP(INTEGER)", "keys and values"),
-    ("MAP(INTEGER, INTEGER, INTEGER)", "keys and values"), ("STRUCT()", "expected identifier"), ("STRUCT(a INTEGER, a DATE)", "duplicate"),
+    ("MAP(INTEGER, INTEGER, INTEGER)", "keys and values"), ("STRUCT()", "expected identifier"), ("STRUCT(a INTEGER, A DATE)", "two fields of the struct have the name 'A'"),
     ("STRUCT(a WHAT)", "unsupported SQL type: what"), ("INTEGER" + "[]" * 33, "exceeds 32"), ("STRUCT(a " * 20000, "exceeds"),
 ], ids=lambda text: text[:30])
 def test_sql_nested_type_errors(session, kind, message):
@@ -125,6 +128,14 @@ def test_sql_tables_with_nested_columns(session, duck):
         run("INSERT INTO dst (i, p) VALUES (6, struct_pack(y := NULL, x := 1)), (7, NULL)")
         run("UPDATE dst SET tags = tags::INTEGER[] WHERE i < 3")
     expect_duckdb(session, duck, "SELECT * FROM dst ORDER BY i")
+    # The same types and order as in the table, so that nothing has to be cast.
+    for run in (session.execute, duck.execute):
+        run("CREATE TABLE same (s STRUCT(x BIGINT, y VARCHAR))")
+        run("INSERT INTO same VALUES (struct_pack(x := 1::BIGINT, y := NULL)), (struct_pack(x := NULL, y := 'a')), (struct_pack(x := 2::BIGINT, y := 'b'))")
+        run("UPDATE same SET s = struct_pack(x := 3::BIGINT, y := 'c') WHERE s.x = 2")
+    expect_duckdb(session, duck, "SELECT s FROM (SELECT s FROM same UNION ALL SELECT struct_pack(x := 4::BIGINT, y := 'd')) u ORDER BY s.x NULLS FIRST")
+    for run in (session.execute, duck.execute):
+        run("DROP TABLE same")
     session.execute("DROP TABLE dst")
     duck.execute("DROP TABLE dst")
 

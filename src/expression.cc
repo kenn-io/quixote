@@ -768,24 +768,25 @@ std::vector<TreePtr<const BoundExpr>> PartCasts(const Type& from, const Type& to
 }
 
 // A struct that is packed only to be cast takes its values in the right types from the start.
-// So a NULL among them can become anything. Nothing if the names or null rules do not allow it.
+// So a NULL among them can become anything. Nothing if the names or null rules do not allow it, or
+// if the cast leaves a value out. That one can still fail.
 std::optional<Binding> BindPackedAs(const ExprNode& pack, const Type& type, int64_t mode, const BoundPlan& input,
                                     const BindReduction* extract) {
   std::vector<Field> given;
   for (const auto& [name, value] : pack.fields) given.push_back({name, Type::Int64});
   ExprNode cast{Op::StructPack};
-  bool found = false;
+  size_t taken = 0;
   for (const auto& field : type.fields()) {
     const auto* part = SameField(given, field.name, mode);
-    found |= part != nullptr;
+    taken += part != nullptr;
     const auto* value = part ? &pack.fields[part - given.data()].second : nullptr;
     const bool null = !value || ExprAccess::Get(*value).op == Op::TypedNull;
     cast.fields.emplace_back(field.name, null ? LitNull(field.type) : CastAs(*value, field.type, mode));
   }
-  if (!found) return std::nullopt;
+  if (taken != given.size()) return std::nullopt;
   auto bound = Bind(cast, input, false, extract);
   for (size_t i = 0; i < type.fields().size(); ++i)
-    if (bound.field.type.fields()[i].nullable && !type.fields()[i].nullable) return std::nullopt;
+    if (bound.expr->fields[i]->nullable && !type.fields()[i].nullable) return std::nullopt;
   auto packed = std::make_shared<BoundExpr>(*bound.expr);
   packed->type = bound.field.type = type;
   bound.expr = std::move(packed);
@@ -939,6 +940,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     std::vector<Field> fields;
     for (const auto& [name, expr] : node.fields) {
       auto child = Bind(ExprAccess::Get(expr), input, false, extract);
+      // As in a list, any part can be null, whatever this value is. SQL says so too.
+      child.field.nullable = true;
       child.field.name = name;
       fields.push_back(std::move(child.field));
       result->fields.push_back(std::move(child.expr));
