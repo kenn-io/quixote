@@ -2588,7 +2588,17 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
     const bool reads_frame = node.op == Op::FirstValue || node.op == Op::LastValue || node.op == Op::NthValue;
     if (!navigation && node.op != Op::Rank && node.op != Op::DenseRank && node.op != Op::RowNumber)
       fn.frame = bound_frame;
-    if (navigation || reads_frame || (IsAggregate(node.op) && node.op != Op::CountRows)) {
+    if (node.op == Op::EwmMean) {
+      const auto input = Bind(*node.left, source, false).field.type;
+      if (!input.integer_bits() && !input.is_floating() && input.id() != TypeId::Decimal128)
+        throw EngineError(ErrorCode::Type, "an exponentially weighted mean requires numbers, not " + input.ToString());
+      const auto real = ExprAccess::Make(*node.left).Cast(Type::Float64);
+      fn.column = WindowValueColumn(projected, Bind(ExprAccess::Get(real), source, false));
+      fn.decay = BindDecay(node, order_types);
+      fn.frame.reset();
+      field.type = Type::Float64;
+      field.nullable = true;
+    } else if (navigation || reads_frame || (IsAggregate(node.op) && node.op != Op::CountRows)) {
       auto value = Bind(*node.left, source, false);
       fn.column = WindowValueColumn(projected, value);
       if (navigation) {

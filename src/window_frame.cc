@@ -4,6 +4,7 @@
 #include "temporal.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
 
@@ -126,6 +127,24 @@ std::shared_ptr<const BoundFrame> BindFrame(const WindowFrame& frame, std::span<
                      : peers && bound.end.kind == FrameEdge::CurrentRow))
     return {};
   return std::make_shared<const BoundFrame>(bound);
+}
+
+std::shared_ptr<const Decay> BindDecay(const ExprNode& mean, std::span<const Type> order) {
+  Decay decay{std::bit_cast<double>(static_cast<int64_t>(mean.decimal)), mean.value != 0, {}};
+  if (mean.right) {
+    if (order.size() != 1)
+      throw EngineError(ErrorCode::Invalid, "a mean that is weighted by time requires one order key");
+    WindowFrame frame;
+    frame.end.offset = ExprAccess::Make(*mean.right);
+    frame.end.unit = mean.name;
+    const auto edge = BindFrame(frame, order)->end;
+    if (edge.months) throw EngineError(ErrorCode::Invalid, "a half-life must have a fixed length, not months");
+    decay.half_life = order[0].is_floating() ? edge.real : static_cast<double>(edge.distance);
+    if (order[0].id() == TypeId::Decimal128)
+      throw EngineError(ErrorCode::Type, "a mean that is weighted by time requires an integer, floating-point, date or time order key");
+    if (!(*decay.half_life > 0)) throw EngineError(ErrorCode::Invalid, "the half-life is shorter than one unit of the order key");
+  }
+  return std::make_shared<const Decay>(decay);
 }
 
 bool RunsByRow(const BoundFrame& frame, Op function, Type input) {
@@ -599,6 +618,9 @@ struct FunctionContext {
   const WindowFunction& function;
   Type input = Type::Int64;
   unsigned block_bits = 0;
+  // The first order key, for a mean that is weighted by it.
+  size_t order_column = 0;
+  Type order = Type::Int64;
 };
 
 struct FunctionInput {
@@ -951,6 +973,65 @@ class ValueInFrame : public FrameFunction {
   std::array<size_t, 6> ranks_{};
 };
 
+// Keeps the mean of the rows so far and the weight that it has beside the next one.
+class DecayedMean : public FrameFunction {
+ public:
+  using FrameFunction::FrameFunction;
+  Column Evaluate(const FunctionInput& input) override {
+    const auto& decay = *context_.function.decay;
+    const double kept = 1 - decay.alpha, added = decay.adjust ? 1 : decay.alpha;
+    FixedOutput output(context_.budget, input.output, input.count);
+    auto values = Cursor(input);
+    std::optional<ColumnCursor> times;
+    if (decay.half_life) times.emplace(input.rows, context_.order, context_.order_column);
+    ForEachRow(input, [&](RowRange) { seen_ = false; weight_ = 0; },
+        [&](size_t i) {
+          const auto row = input.first + i;
+          if (times) {
+            // Nulls come first or last in the order and have no distance to other rows.
+            if (!times->Valid(row)) return output.SetNull(i);
+            const auto distance = Distance(*times, row);
+            if (weight_) weight_ *= std::exp2(-std::abs(distance) / *decay.half_life);
+          } else {
+            weight_ *= kept;
+          }
+          if (values.Valid(row)) {
+            const auto value = values.Get<double>(row);
+            if (!seen_) {
+              mean_ = value;
+              weight_ = 1;
+            } else {
+              const auto total = weight_ + added;
+              // After an infinity the difference would have no meaning. The sum keeps it, or gives NaN.
+              if (std::isfinite(mean_)) mean_ += (value - mean_) * (added / total);
+              else mean_ += value;
+              weight_ = decay.adjust ? total : 1;
+            }
+            seen_ = true;
+          }
+          if (seen_) output.Set(i, mean_);
+          else output.SetNull(i);
+        });
+    return output.Finish();
+  }
+
+ private:
+  // From the time of the last call. Whole numbers are subtracted exactly: two timestamps in nanoseconds are
+  // too large for a double, but their distance is not.
+  double Distance(ColumnCursor& times, size_t row) {
+    if (context_.order.is_floating()) {
+      const auto time = times.Get<double>(row);
+      return time - std::exchange(real_time_, time);
+    }
+    const auto time = times.Get<Int128>(row);
+    return static_cast<double>(time - std::exchange(time_, time));
+  }
+  double mean_ = 0, weight_ = 0;
+  Int128 time_ = 0;
+  double real_time_ = 0;
+  bool seen_ = false;
+};
+
 struct TextKey {
   size_t hash;
   std::string_view text;
@@ -1109,6 +1190,7 @@ std::unique_ptr<FrameFunction> MakeFunction(FunctionContext context) {
     case Op::FirstValue:
     case Op::LastValue:
     case Op::NthValue: return std::make_unique<ValueInFrame>(std::move(context));
+    case Op::EwmMean: return std::make_unique<DecayedMean>(std::move(context));
     default: throw EngineError(ErrorCode::Internal, "no such window function");
   }
 }
@@ -1125,8 +1207,13 @@ class FramedFunctions {
       slot.bounds = size_t(known - bounds_.begin());
       if (known == bounds_.end())
         bounds_.push_back(std::make_unique<FrameBounds>(resource.get(), function.frame, schema, window));
-      slot.function = MakeFunction({resource, budget, function,
-          function.op == Op::CountRows ? Type::Int64 : schema.fields[function.column].type, block_bits});
+      FunctionContext context{resource, budget, function,
+          function.op == Op::CountRows ? Type::Int64 : schema.fields[function.column].type, block_bits};
+      if (window.keys.size() > window.partition_keys) {
+        context.order_column = window.keys[window.partition_keys].column;
+        context.order = schema.fields[context.order_column].type;
+      }
+      slot.function = MakeFunction(std::move(context));
     }
   }
   Column Evaluate(size_t function, Type output, const SortedInput& input, size_t first, size_t count,

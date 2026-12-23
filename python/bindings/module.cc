@@ -18,6 +18,7 @@
 #include "vortex/write.h"
 #endif
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <charconv>
 #include <cstdlib>
@@ -1092,6 +1093,30 @@ void Bind(nb::module_& module) {
          "Read the last row of the window frame.")
     .def("nth_value", &Expr::NthValue, "n"_a, nb::kw_only(), "ignore_nulls"_a = false,
          "Read the nth row of the window frame, counted from one. A shorter frame returns null.")
+    .def("ewm_mean", [](const Expr& e, nb::handle span, nb::handle half_life, nb::handle alpha, bool adjust) {
+      if ((!span.is_none()) + (!half_life.is_none()) + (!alpha.is_none()) != 1)
+        throw nb::value_error("give one of span, half_life and alpha");
+      if (!alpha.is_none()) return e.EwmMean(nb::cast<double>(alpha), adjust);
+      if (!span.is_none()) {
+        const auto rows = nb::cast<double>(span);
+        if (!(rows >= 1)) throw nb::value_error("span must be at least 1");
+        return e.EwmMean(2 / (rows + 1), adjust);
+      }
+      if (PyLong_Check(half_life.ptr()) || PyFloat_Check(half_life.ptr())) {
+        const auto rows = nb::cast<double>(half_life);
+        if (!(rows > 0)) throw nb::value_error("half_life must be positive");
+        return e.EwmMean(-std::expm1(-std::log(2.) / rows), adjust);
+      }
+      if (!adjust) throw nb::value_error("a half_life in time works only with adjust=True");
+      if (PyTuple_Check(half_life.ptr()) && nb::len(half_life) == 2)
+        return e.EwmMeanByTime(nb::cast<int64_t>(half_life[0]), nb::cast<std::string>(half_life[1]));
+      const auto timedelta = nb::module_::import_("datetime").attr("timedelta");
+      if (!nb::isinstance(half_life, timedelta))
+        throw nb::type_error("half_life must be a number of rows, a timedelta or a (count, unit) pair");
+      return e.EwmMeanByTime(nb::cast<int64_t>(half_life.attr("__floordiv__")(timedelta(0, 0, 1))), "microsecond");
+    }, nb::kw_only(), "span"_a = nb::none(), "half_life"_a = nb::none(), "alpha"_a = nb::none(), "adjust"_a = true,
+       "Average the rows of the partition up to this one with weights that fall with their age, for use in\n"
+       "window(). Give the age in rows as a span, half-life or alpha, or as a half-life in time.")
     .def("lag", [](const Expr& e, int64_t offset, nb::handle value, bool ignore_nulls) {
       return e.Lag(offset, value.is_none() ? std::nullopt : std::optional(Literal(value)), ignore_nulls);
     }, "offset"_a = 1, "default"_a = nb::none(), nb::kw_only(), "ignore_nulls"_a = false)

@@ -18,6 +18,13 @@ struct BoundFrame {
   FrameEdge start, end{FrameEdge::CurrentRow};
   WindowFrame::Exclude exclude = WindowFrame::Exclude::None;
 };
+// How fast the weight of earlier rows falls.
+struct Decay {
+  double alpha = 0;
+  bool adjust = true;
+  // If set, weights halve with this distance of the order key and not with the number of rows.
+  std::optional<double> half_life;
+};
 struct WindowFunction {
   Op op;
   size_t column = 0;
@@ -28,6 +35,7 @@ struct WindowFunction {
   // Without a frame: it ends at the current row, not at its last peer.
   bool by_row = false;
   bool ignore_nulls = false;
+  std::shared_ptr<const Decay> decay{};
 };
 struct WindowPlan {
   std::vector<BoundPlan::OrderKey> keys;

@@ -27,6 +27,17 @@ Expr Expr::LastValue(bool ignore_nulls) const { return ReadValue(detail::Op::Las
 Expr Expr::NthValue(int64_t n, bool ignore_nulls) const {
   return ReadValue(detail::Op::NthValue, node_, n, ignore_nulls);
 }
+Expr Expr::EwmMean(double alpha, bool adjust) const {
+  if (!(alpha > 0 && alpha <= 1))
+    throw EngineError(ErrorCode::Invalid, "alpha of an exponentially weighted mean must be above 0 and at most 1");
+  detail::ExprNode node{detail::Op::EwmMean, {}, adjust, Type::Float64, node_};
+  node.decimal = std::bit_cast<int64_t>(alpha);
+  return detail::ExprAccess::Make(std::move(node));
+}
+Expr Expr::EwmMeanByTime(int64_t count, std::string unit) const {
+  if (count <= 0) throw EngineError(ErrorCode::Invalid, "the half-life of an exponentially weighted mean must be positive");
+  return detail::ExprAccess::Make({detail::Op::EwmMean, std::move(unit), 1, Type::Float64, node_, Lit(count).node_});
+}
 Expr Expr::Lag(int64_t offset, std::optional<Expr> fallback, bool ignore_nulls) const {
   return ReadValue(detail::Op::Lag, node_, offset, ignore_nulls, fallback ? fallback->node_ : nullptr);
 }
