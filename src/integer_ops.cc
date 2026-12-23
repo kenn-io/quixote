@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-// Operators on whole numbers in blocks. Each block has its operands as 64-bit lanes, whatever their type, so
-// one loop for an operator serves all types. The loops of EvaluateExtended and EvaluateExprOp choose
-// operator and type for each row instead, and take whatever this one leaves.
+// Operators on whole numbers, and their quotients as DOUBLE, in blocks. Each block has its operands as 64-bit
+// lanes, whatever their type, so one loop for an operator serves all types. The loops of EvaluateExtended and
+// EvaluateExprOp choose operator and type for each row instead, and take whatever this one leaves.
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -11,7 +11,8 @@
 
 namespace quixote::detail {
 namespace {
-constexpr uint64_t kBlock = 1024;
+// Three blocks lie on the stack, under expressions that can be nested deeply; see stack_guard.h.
+constexpr uint64_t kBlock = 256;
 using Block = std::array<int64_t, kBlock>;
 
 // The rows of one block: `count` from `begin` on, or those in `selected`.
@@ -57,11 +58,16 @@ Range RangeOf(const Type& type) {
   return {-greatest - 1, greatest};
 }
 
-// Processors take several times longer for 64-bit divisors than for 32-bit ones, and most numbers are small.
+// Both are defined for all operands, as a lane under a null can have any value: a processor stops the process
+// for a division by zero and for the smallest value divided by -1. Processors also take several times longer
+// for 64-bit divisors than for 32-bit ones, and most numbers are small.
 int64_t Quotient(int64_t a, int64_t b) {
+  if (b == 0) return 0;
+  if (b == -1) return static_cast<int64_t>(-static_cast<uint64_t>(a));
   return (a | b) >> 31 ? a / b : static_cast<uint32_t>(a) / static_cast<uint32_t>(b);
 }
 int64_t Remainder(int64_t a, int64_t b) {
+  if (b == 0 || b == -1) return 0;
   return (a | b) >> 31 ? a % b : static_cast<uint32_t>(a) % static_cast<uint32_t>(b);
 }
 
@@ -92,14 +98,11 @@ bool VisitOperator(const BoundExpr& expr, const Run& run) {
       return run(same, [to](int64_t a, int64_t) { return a < to.least || a > to.greatest; });
     }
     case Op::Modulo:
-      return run([](int64_t a, int64_t b) { return b == 0 || b == -1 ? 0 : Remainder(a, b); },
-                 [](int64_t, int64_t b) { return b == 0; });
-    case Op::IntDivide: {
-      const auto fails = [least, whole = type.is_unsigned_integer()](int64_t a, int64_t b) {
+      return run(Remainder, [](int64_t, int64_t b) { return b == 0; });
+    case Op::IntDivide:
+      return run(Quotient, [least, whole = type.is_unsigned_integer()](int64_t a, int64_t b) {
         return b == 0 || (!whole && b == -1 && a == least);
-      };
-      return run([fails](int64_t a, int64_t b) { return fails(a, b) ? 0 : Quotient(a, b); }, fails);
-    }
+      });
     case Op::Negate: return run([wrap](int64_t a, int64_t) { return wrap(-static_cast<uint64_t>(a)); });
     case Op::Add: return run([wrap](uint64_t a, uint64_t b) { return wrap(a + b); });
     case Op::Subtract: return run([wrap](uint64_t a, uint64_t b) { return wrap(a - b); });
@@ -148,9 +151,10 @@ bool EvaluateIntegers(const BoundExpr& expr, const Vector& left, const Vector& r
     return (!left.validity || bits::GetBit(left.validity, left.offset + row)) &&
            (!right.validity || bits::GetBit(right.validity, right.offset + row));
   };
+  // Out here, so that a compiler does not make room for them once for each operator.
+  Block a, b{}, result;
   // Calls block(rows, a, b, result) for each block, and puts the results in their places.
   const auto each = [&](const auto& block) {
-    Block a, b{}, result;
     const auto total = selection ? selection->size() : count;
     for (uint64_t at = 0; at < total; at += kBlock) {
       const Rows rows{at, std::min(kBlock, total - at), selection ? selection->data() + at : nullptr};

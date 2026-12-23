@@ -59,7 +59,8 @@ Column GatherStrings(const std::shared_ptr<QueryBudget>&, const Column&, std::sp
 bool TryDecimal64(const BoundExpr&, const Vector&, const Vector&, size_t, KernelScratch::Slot&);
 bool ExtendedOp(const BoundExpr&);
 // Evaluates an operator on whole numbers, or returns false if it is not one that integer_ops.cc has.
-// `validity` and `errors` have a bit for each row; errors are only set.
+// `validity` has a bit for each row, or is null if no operand has nulls. So has `errors`, where bits are only
+// set, or it is null for an operator that cannot fail.
 bool EvaluateIntegers(const BoundExpr&, const Vector& left, const Vector& right, uint64_t count, Selection,
                       int64_t* values, uint8_t* validity, uint8_t* errors, bool& failed);
 void EvaluateExtended(const BoundExpr&, const Vector&, const Vector&, uint64_t, Selection,

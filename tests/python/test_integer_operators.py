@@ -215,6 +215,29 @@ def test_shifts_by_the_width_and_more(session, name):
                 one(session, name, "shift_left", value, count)
 
 
+@pytest.mark.parametrize("name", TYPES)
+@pytest.mark.parametrize("operator", [*OPERATORS, *SIGNED_ONLY, *DIVIDE])
+def test_any_value_can_lie_under_a_null(session, name, operator):
+    """A cast leaves what does not fit its type under a null, such as the smallest BIGINT in an INTEGER."""
+    build = {**OPERATORS, **SIGNED_ONLY, **DIVIDE}[operator][0]
+    if operator in SIGNED_ONLY and name[0] == "u":
+        pytest.skip("only signed numbers have a negative")
+    edges = [-(2**63), -(2**63) + 1, 2**63 - 1, 2**62, -(2**31), 2**32, -1, 0, 64, 300]
+    pairs = [(x, y) for x in edges for y in edges]
+    a, b = array([x for x, _ in pairs] + [6], [False] * 100 + [True], pa.int64(), 0), [y for _, y in pairs] + [2]
+    for hidden_b in (True, False):
+        # The second operand is null as well, or a number that fits, among them -1.
+        if hidden_b:
+            right = array(b, [False] * 100 + [True], pa.int64(), 0)
+        else:
+            right = pa.array([-1 if name[0] == "i" else 1] * 100 + [2], pa.int64())
+        table = pa.table({"a": a, "b": right})
+        target = TYPES[name][1]
+        x = build(qe.col("a").cast(target), qe.col("b").cast(target)).alias("x")
+        out = pa.table(session.from_arrow(table).select(x).collect())["x"].to_pylist()
+        assert out[:100] == [None] * 100 and out[100] is not None
+
+
 WIDENS = [("int8", "int64"), ("int64", "int8"), ("uint8", "int64"), ("int32", "int64"), ("uint32", "int64"),
           ("int8", "int16"), ("uint8", "int32"), ("int16", "uint8"), ("uint16", "uint8"), ("uint8", "uint32")]  # fmt: skip
 
