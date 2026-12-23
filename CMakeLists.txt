@@ -80,7 +80,7 @@ if(QUIXOTE_TASK_TRACE)
   target_compile_definitions(quixote_thread_pool PUBLIC $<BUILD_INTERFACE:QUIXOTE_TASK_TRACE=1>)
 endif()
 
-add_library(quixote_core STATIC src/error.cc src/stack_guard.cc src/memory.cc src/batch.cc src/nested.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
+add_library(quixote_core STATIC src/error.cc src/stack_guard.cc src/memory.cc src/batch.cc src/nested.cc src/nested_copy.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
   src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/join_lookup.cc src/runtime_filter.cc src/swiss_table.cc
   src/time_format.cc src/sql/interval.cc src/sql/date_functions.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc
@@ -886,6 +886,11 @@ if(BUILD_TESTING)
   target_link_libraries(memory_test PRIVATE Quixote::core Threads::Threads)
   add_test(NAME memory COMMAND memory_test)
   set_tests_properties(memory PROPERTIES LABELS core TIMEOUT 15 PROCESSORS 4)
+  add_executable(nested_copy_test tests/native/nested_copy_test.cc)
+  target_include_directories(nested_copy_test PRIVATE src tests/support)
+  target_link_libraries(nested_copy_test PRIVATE Quixote::core)
+  add_test(NAME nested_copy COMMAND nested_copy_test)
+  set_tests_properties(nested_copy PROPERTIES LABELS core TIMEOUT 15)
   add_executable(page_heap_test tests/native/page_heap_test.cc)
   target_include_directories(page_heap_test PRIVATE src tests/support)
   target_link_libraries(page_heap_test PRIVATE Quixote::core Threads::Threads)
