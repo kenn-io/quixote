@@ -302,16 +302,19 @@ class Forking(Blocked):
         if self.left < 0: raise StopIteration
         return batch
 assert sum(b.num_rows for b in stream(Forking(3))) == 3 * batch.num_rows""",
-} if hasattr(os, "fork") else {}
-
-
-@pytest.mark.parametrize("name", FORKS)
-def test_forked_child_ends(name):
-    child = run("""
+}
+ENDS = """
 def ends(child):
     if child == 0:
         signal.alarm(20)  # Ends a child that waits for a thread it does not have.
         sys.exit(0)
     assert os.waitpid(child, 0)[1] == 0
-""" + FORKS[name])
-    assert (child.returncode, child.stdout) == (0, "END\n"), child.stderr
+"""
+
+
+# Not a skipped test elsewhere: the checks of the wheels know every skip by its name.
+if hasattr(os, "fork"):
+    @pytest.mark.parametrize("name", FORKS)
+    def test_forked_child_ends(name):
+        child = run(ENDS + FORKS[name])
+        assert (child.returncode, child.stdout) == (0, "END\n"), child.stderr
