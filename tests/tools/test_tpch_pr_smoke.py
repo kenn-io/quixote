@@ -2100,7 +2100,7 @@ def test_a_push_keeps_the_place_of_a_pr_and_marks_its_old_result(tmp_path: Path)
     edit_error[0] = None
     for now in (800, 900):
         tick(now, _1="one-d", _2="two-b")
-        assert comments[1].count("There are newer commits") == 1 and "for `one-c`" in comments[1]
+        assert comments[1].count("There are newer commits") == 1 and "result for `one-c`" in comments[1]
     assert comments[1].startswith(pr_smoke.COMMENT_MARKER) and "31.90 s" in comments[1]
     tick(1100, _1="one-d", _2="two-b")
     tick(1200, _1="one-d", _2="two-b")

@@ -2825,9 +2825,8 @@ def _mark_comment_outdated(client: GitHubAPI, repo: str, rec: PRRecord) -> None:
     if rec.comment_id is None or rec.outdated_comment_id == rec.comment_id:
         return
     note = (
-        f"> **There are newer commits.** This result is for `{(rec.last_benchmarked_sha or '')[:8]}`. "
-        "The bot measures the newest commit when its turn comes, and posts a new comment. "
-        "It does not if the pull request no longer changes the engine."
+        f"> **There are newer commits,** which this result for `{(rec.last_benchmarked_sha or '')[:8]}` does not cover. "
+        "A newer result comes as a new comment."
     )
     try:
         head, separator, rest = client.get_comment(repo, rec.comment_id).partition("\n\n")
