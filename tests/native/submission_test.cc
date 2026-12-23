@@ -178,6 +178,55 @@ void HandoverLeavesTheHookToOthers() {
   CHECK(runtime->stats().active_reserved_bytes == 0);
 }
 
+// A query is refused when another one hands out its memory, and the CPU task that shall clean it up cannot
+// start. Then an I/O worker does it. If all of them are busy, the next one that ends its task does.
+void CleanupThatCannotBeHandedOverIsNotLost(Mode mode, bool io_busy) {
+  constexpr uint64_t kMiB = 1 << 20;
+  Control control;
+  current = &control;
+  control.mode = mode;
+  auto runtime = RuntimeAccess::Make({1, 1, 8 * kMiB}, MakeCpu);
+  Session session(runtime, 6 * kMiB);
+  Buffer held;
+  std::latch parked(1);
+  auto active = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t) {
+    if (held.size()) return InvokeResult::Finished;
+    held = MutableBuffer::Allocate(state.budget(), 3 * kMiB).Freeze();
+    parked.count_down();
+    return InvokeResult::Waiting;
+  }, 4 * kMiB);
+  parked.wait();
+  std::latch reading(1), read(1);
+  auto reader = RuntimeAccess::Start(session, [&, started = false](QueryState& state, std::size_t index) mutable {
+    if (!io_busy || std::exchange(started, true)) return InvokeResult::Finished;
+    state.StartIO(index, [&] { reading.count_down(); read.wait(); });
+    return InvokeResult::Waiting;
+  }, kMiB);
+  if (io_busy) reading.wait();
+  else reader->Wait();
+  control.delegate->Drain();
+  std::atomic<std::thread::id> cleaned{};
+  auto queued = RuntimeAccess::Start(session, [](QueryState&, std::size_t) { return InvokeResult::Finished; },
+                                     {}, [&] { cleaned = std::this_thread::get_id(); });
+  CHECK(!queued->WaitFor(0ms));
+  control.release.count_down();
+  control.armed = true;
+  active->Export(held);
+  const bool waited = !io_busy || !queued->WaitFor(0ms);
+  read.count_down();
+  bool refused = false;
+  try { queued->Wait(); }
+  catch (const EngineError& error) { refused = error.code() == ErrorCode::ResourceLimit; }
+  CHECK(refused && waited && !control.armed);
+  CHECK(cleaned.load() != std::thread::id() && cleaned.load() != std::this_thread::get_id());
+  reader->Wait();
+  active->Wake();
+  active->Wait();
+  held = {};
+  runtime->Close();
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+}
+
 void IndependentStartDuringSubmit() {
   Control control;
   current = &control;
@@ -355,6 +404,8 @@ int main() {
     for (auto mode : {Mode::BeforeAccept, Mode::Reject, Mode::Throw, Mode::ForeignThrow}) Cancellation(mode);
     EarlyCompletion();
     HandoverLeavesTheHookToOthers();
+    for (auto mode : {Mode::Reject, Mode::Throw})
+      for (const bool io_busy : {false, true}) CleanupThatCannotBeHandedOverIsNotLost(mode, io_busy);
     IndependentStartDuringSubmit();
     ReadyWorkerProgressDuringExternalSubmit();
     FinishOutputDoesNotDispatchDuringDrain();
