@@ -140,7 +140,6 @@ struct RuntimeState : MemoryObserver {
   // worker calls the hooks meanwhile: a CPU worker, whose tasks are short, or if this thread is one, an I/O
   // worker that is free. If all have work, the next one that finishes does.
   void PumpAfterDrop() noexcept {
-    if (!Frame::Active(*this)) return Pump();
     bool on_io = false;
     {
       std::lock_guard lock(mutex);
@@ -155,7 +154,10 @@ struct RuntimeState : MemoryObserver {
     try {
       if ((on_io ? io : cpu)->Submit([this, done] { done(); Pump(); })) return;
     } catch (...) {}
-    done();  // The end of the frame pumps in any case.
+    done();
+    // The end of a frame pumps in any case. A worker can also destroy something of the host between two
+    // tasks, such as the exception that a query failed with. Then nobody else may come.
+    if (!Frame::Active(*this)) Pump();
   }
 
   void CheckExternal() const {
@@ -1190,8 +1192,12 @@ Session::~Session() {
     return;
   }
   // The last owner was a source or a function of the host.
-  runtime.DropSession(state_);
-  state_->catalog->Close();
+  {
+    // What the catalog frees wakes the runtime, and that must not run the cancel hooks here.
+    const detail::RuntimeState::Frame frame(runtime);
+    runtime.DropSession(state_);
+    state_->catalog->Close();
+  }
   runtime.PumpAfterDrop();
 }
 void Session::Cancel() noexcept {
