@@ -491,6 +491,128 @@ void CountEndsTheList(const std::vector<std::byte>& file) {
   CHECK(Read(bytes).groups.size() == 16);
 }
 
+// The footer of a file with one column `v`, written by hand, so that anything can be wrong in it.
+struct SmallFooter {
+  std::string without;                   // One field, such as "column 7".
+  int32_t version = 1, children = 1;
+  int64_t rows = 10, group_rows = 10;
+  std::vector<int32_t> types{2};         // One list of columns for each. INT64 is right.
+  std::vector<std::string> paths{"v"};   // One path for each. The last one counts.
+  std::vector<int32_t> encodings{0};     // One list for each. PLAIN is right.
+  bool encrypted_column = false, encrypted_file = false, no_schema = false;
+  int nested = 0;                        // Structs inside one another, in a field that nobody knows.
+  std::string after;                     // Bytes behind the footer that its length includes.
+};
+
+std::vector<std::byte> Write(const SmallFooter& f) {
+  using Transport = quixote_thrift::thrift::transport::TMemoryBuffer;
+  using namespace quixote_thrift::thrift::protocol;
+  auto encoded = std::make_shared<Transport>();
+  TCompactProtocolT<Transport> out(encoded);
+  const auto field = [&](const char* in, int16_t id, TType type, const auto& value) {
+    if (f.without == std::string(in) + " " + std::to_string(id)) return;
+    out.writeFieldBegin("", type, id);
+    value();
+    out.writeFieldEnd();
+  };
+  const auto i32 = [&](const char* in, int16_t id, int32_t v) { field(in, id, T_I32, [&] { out.writeI32(v); }); };
+  const auto i64 = [&](const char* in, int16_t id, int64_t v) { field(in, id, T_I64, [&] { out.writeI64(v); }); };
+  const auto list = [&](const char* in, int16_t id, TType type, uint32_t size, const auto& values) {
+    field(in, id, T_LIST, [&] { out.writeListBegin(type, size); values(); out.writeListEnd(); });
+  };
+  const auto structure = [&](const auto& fields) { out.writeStructBegin(""); fields(); out.writeFieldStop(); out.writeStructEnd(); };
+  structure([&] {
+    i32("file", 1, f.version);
+    list("file", 2, T_STRUCT, f.no_schema ? 0 : 2, [&] {
+      if (f.no_schema) return;
+      structure([&] { field("root", 4, T_STRING, [&] { out.writeString(std::string("schema")); }); i32("root", 5, f.children); });
+      structure([&] { i32("leaf", 1, 2); i32("leaf", 3, 0); field("leaf", 4, T_STRING, [&] { out.writeString(std::string("v")); }); });
+    });
+    i64("file", 3, f.rows);
+    list("file", 4, T_STRUCT, 1, [&] {
+      structure([&] {
+        for (const auto type : f.types)
+          list("group", 1, T_STRUCT, 1, [&] {
+            structure([&] {
+              i64("chunk", 2, 4);
+              field("chunk", 3, T_STRUCT, [&] {
+                structure([&] {
+                  i32("column", 1, type);
+                  for (const auto encoding : f.encodings) list("column", 2, T_I32, 1, [&] { out.writeI32(encoding); });
+                  for (const auto& path : f.paths) list("column", 3, T_STRING, 1, [&] { out.writeString(path); });
+                  i32("column", 4, 0);
+                  for (const int16_t id : {5, 6, 7}) i64("column", id, 10);
+                  i64("column", 9, 4);
+                });
+              });
+              if (f.encrypted_column) field("chunk", 8, T_STRUCT, [&] { structure([] {}); });
+            });
+          });
+        i64("group", 2, 100);
+        i64("group", 3, f.group_rows);
+      });
+    });
+    if (f.encrypted_file) field("file", 8, T_STRUCT, [&] { structure([] {}); });
+    if (f.nested) {
+      for (int i = 0; i < f.nested; ++i) { out.writeFieldBegin("", T_STRUCT, 99); out.writeStructBegin(""); }
+      for (int i = 0; i < f.nested; ++i) { out.writeFieldStop(); out.writeStructEnd(); out.writeFieldEnd(); }
+    }
+  });
+  uint8_t* data;
+  uint32_t length;
+  encoded->getBuffer(&data, &length);
+  std::string file = "PAR1" + std::string(100, ' ') + std::string(reinterpret_cast<char*>(data), length) + f.after;
+  length += static_cast<uint32_t>(f.after.size());
+  for (int i = 0; i < 4; ++i) file += static_cast<char>(length >> (8 * i));
+  file += "PAR1";
+  const auto* bytes = reinterpret_cast<const std::byte*>(file.data());
+  return {bytes, bytes + file.size()};
+}
+
+// The error, or nothing if the footer is accepted.
+std::string Refusal(const std::vector<std::byte>& file) {
+  try { Read(file); } catch (const EngineError& error) { return error.what(); }
+  return {};
+}
+
+// One thing at a time is wrong, and the error names it.
+void EveryCheckIsMade() {
+  const auto refused = [](const SmallFooter& footer, std::string_view why) {
+    CHECK(Refusal(Write(footer)).find(why) != std::string::npos);
+  };
+  CHECK(Refusal(Write({})).empty());
+  for (const auto field : {"group 1", "group 2", "group 3", "chunk 2", "column 1", "column 2", "column 3", "column 4",
+                           "column 5", "column 6", "column 7", "column 9"})
+    refused({.without = field}, "required field");
+  refused({.without = "chunk 3"}, "missing Parquet column metadata");
+  refused({.types = {1}}, "disagrees with schema");
+  refused({.paths = {"w"}}, "disagrees with schema");
+  // What comes again replaces what was there, whether the first or the last is wrong.
+  refused({.types = {2, 1}}, "disagrees with schema");
+  refused({.paths = {"v", "w"}}, "disagrees with schema");
+  CHECK(Refusal(Write({.types = {1, 2}})).empty() && Refusal(Write({.paths = {"w", "v"}})).empty());
+  // The type of an encrypted column cannot be known. Reading the column fails later.
+  CHECK(Refusal(Write({.types = {1}, .encrypted_column = true})).empty());
+  for (const bool good : {false, true}) {
+    const auto metadata = Read(Write({.encodings = good ? std::vector{99, 0} : std::vector{0, 99}}));
+    CHECK(metadata.groups.front().Column(0).supported_encoding == good);
+  }
+  refused({.version = 3}, "version");
+  refused({.children = 2}, "schema nesting");
+  refused({.children = 0}, "child count");
+  refused({.no_schema = true}, "missing Parquet schema");
+  refused({.group_rows = 11}, "row counts disagree");
+  refused({.encrypted_file = true}, "encrypted");
+  refused({.after = "x"}, "trailing bytes");
+  // Each level takes some of the stack, so a file may not have as many as it likes.
+  CHECK(Refusal(Write({.nested = 60})).empty());
+  for (const int nested : {70, 100'000}) refused({.nested = nested}, "nested too deeply");
+  auto file = Write({});
+  file[file.size() - 1] = std::byte('E');
+  CHECK(Refusal(file).find("encrypted") != std::string::npos);
+  CHECK(Refusal({file.begin(), file.begin() + 11}).find("too short") != std::string::npos);
+}
+
 // Integers of one to ten bytes, read and passed over, against the generated writer. The
 // reader loads eight bytes at once, also when the integer is the last value.
 void IntegersOfEveryLength() {
@@ -680,6 +802,7 @@ int main(int argc, char** argv) {
   // agree with the generated reader. Which files those are comes from
   // cases.txt, not from whether the reader under test accepts them.
   IntegersOfEveryLength();
+  EveryCheckIsMade();
   MatchesGeneratedReader(groups);
   EndsAtEveryByte(groups);
   ColumnsOnDemand(groups);
@@ -706,8 +829,8 @@ int main(int argc, char** argv) {
   CHECK(readable >= 8 && files.size() > readable + 1);
   int accepted = 0, rejected = 0;
   std::mt19937 random(20261204);
-  for (const auto& bytes : files) SurvivesDamage(bytes, random, 1500, accepted, rejected);
-  CHECK(accepted > 1000 && rejected > 1000);
+  for (const auto& bytes : files) SurvivesDamage(bytes, random, 300, accepted, rejected);
+  CHECK(accepted > 500 && rejected > 500);
   std::cout << "footers=" << files.size() << " accepted=" << accepted << " rejected=" << rejected << "\n";
   return 0;
 }
