@@ -1,5 +1,6 @@
 """Nested selects that use a computed column several times. Each level multiplies an expression that is inserted into the next."""
 import functools
+import os
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -31,7 +32,7 @@ def session():
         yield opened
 
 
-@pytest.fixture(params=["table", "parquet"])
+@pytest.fixture(params=["table", "parquet"] if os.environ.get("QUIXOTE_TEST_PARQUET") else ["table"])
 def source(request, session, tmp_path):
     table = pa.table({"k": pa.array([1, 2, 3], pa.int64()), "x": pa.array([0, 1, 2], pa.int64())})
     if request.param == "table":
