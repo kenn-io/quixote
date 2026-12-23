@@ -641,6 +641,12 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
     return stats;
   }
 
+  if (input.estimated_rows) {
+    stats.rows = static_cast<double>(*input.estimated_rows);
+    stats.base_rows = stats.rows;
+    return stats;
+  }
+
   if (input.scan) {
     stats.has_parquet_probe = true;
     if (scan) {

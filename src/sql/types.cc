@@ -311,10 +311,11 @@ Type ParseSqlType(const ExprAst& cast_node) {
   Fail(cast_node.pos, "unsupported SQL type: " + cast_node.text);
 }
 
-namespace {
 bool IsNumeric(Type t) {
   return t.integer_bits() || t.is_floating() || t.id() == TypeId::Decimal128;
 }
+
+namespace {
 int IntegerDecimalDigits(Type t) {
   switch (t.id()) {
     case TypeId::Int8: case TypeId::UInt8: return 3;
@@ -432,6 +433,13 @@ Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const 
         if (!detail::ParseSqlDecimal(literal_ast->text, target_type, true, number.decimal))
           Fail(literal_ast->pos, "'" + literal_ast->text + "' cannot be converted to " + target_type.ToString());
         return detail::ExprAccess::Make(std::move(number));
+      }
+      if (target_type.is_binary()) {
+        const auto size = detail::ParsedBlobSize(literal_ast->text);
+        if (!size) Fail(literal_ast->pos, std::string(detail::kInvalidBlobText));
+        std::string bytes(*size, '\0');
+        detail::ParseBlob(literal_ast->text, bytes.data());
+        return target_type == Type::Binary() ? LitBinary(bytes) : LitBinary(bytes).Cast(target_type);
       }
       if (target_type == Type::Boolean) {
         bool value = false;

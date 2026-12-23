@@ -41,6 +41,15 @@ class TextFunctionBinder {
       if (!text.type.is_text()) Fail(ast_.args[0].pos, "a slice requires a string", ErrorCode::Type);
       return Value(text.expr.Slice(Position(1), Position(2)), text.type);
     }
+    if (fn_ == "encode" || fn_ == "decode") {
+      Arguments(1, 1, "one argument");
+      const bool encode = fn_ == "encode";
+      const auto v = encode ? Text(0) : Argument(0, Type::Binary());
+      if (!encode && !v.type.is_binary()) Fail(ast_.args[0].pos, "decode requires a BLOB", ErrorCode::Type);
+      const bool large = v.type.offset_width() == 8;
+      const auto type = encode ? (large ? Type::LargeBinary() : Type::Binary()) : (large ? Type::LargeUtf8() : Type::Utf8);
+      return Value(v.expr.Cast(type), type);
+    }
     if (fn_ == "hex" || fn_ == "to_hex" || fn_ == "md5" || fn_ == "bit_length") {
       Arguments(1, 1, "one argument");
       auto v = BindExpr(st_, ast_.args[0], cols_, group_env_, windows_);

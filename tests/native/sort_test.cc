@@ -12,12 +12,13 @@
 #include "window.h"
 #include <algorithm>
 #include <atomic>
-#include <barrier>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <filesystem>
 #include <future>
 #include <latch>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <thread>
@@ -429,33 +430,51 @@ void KeyOrderMatchesStableComparisonSort() {
 }
 
 // Four threads that do the same work at the same time, as often as asked. Starting threads for
-// each round of a sort would take most of a test's time under a sanitizer.
+// each round of a sort would take most of a test's time under a sanitizer. They wait for a
+// condition and not at a std::barrier: that of libc++ sleeps for a while between two looks, and
+// where short sleeps take milliseconds, thousands of rounds take longer than a test may.
 class Workers {
  public:
   Workers() {
     for (auto& thread : threads_)
       thread = std::thread([this] {
-        for (;;) {
-          start_.arrive_and_wait();
-          if (!work_) return;
-          (*work_)();
-          done_.arrive_and_wait();
+        for (size_t seen = 0;; ++seen) {
+          const std::function<void()>* work;
+          {
+            std::unique_lock lock(mutex_);
+            start_.wait(lock, [&] { return round_ > seen; });
+            work = work_;
+          }
+          if (!work) return;
+          (*work)();
+          std::lock_guard lock(mutex_);
+          if (!--running_) done_.notify_one();
         }
       });
   }
   ~Workers() {
-    work_ = nullptr;
-    start_.arrive_and_wait();
+    Start(nullptr);
     for (auto& thread : threads_) thread.join();
   }
   void Run(const std::function<void()>& work) {
-    work_ = &work;
-    start_.arrive_and_wait();
-    done_.arrive_and_wait();
+    Start(&work);
+    std::unique_lock lock(mutex_);
+    done_.wait(lock, [&] { return !running_; });
   }
  private:
-  std::barrier<> start_{5}, done_{5};
+  void Start(const std::function<void()>* work) {
+    {
+      std::lock_guard lock(mutex_);
+      work_ = work;
+      running_ = threads_.size();
+      ++round_;
+    }
+    start_.notify_all();
+  }
+  std::mutex mutex_;
+  std::condition_variable start_, done_;
   const std::function<void()>* work_ = nullptr;
+  size_t round_ = 0, running_ = 0;
   std::array<std::thread, 4> threads_;
 };
 

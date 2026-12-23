@@ -13,6 +13,7 @@
 #include "quixote/error.h"
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstring>
 #include <limits>
 #include <sstream>
@@ -321,13 +322,15 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
         continue;
       }
       auto bv = BindExpr(st, r[c], empty_cols);
-      if (!bv.is_untyped_null) {
+      if (!bv.is_untyped_null && !IsQuotedStringLiteral(bv))
         unified[c] = unified[c] ? CommonSqlType(*unified[c], bv.type, r[c].pos) : bv.type;
-      }
       br.push_back(std::move(bv));
     }
     bound_rows.push_back(std::move(br));
   }
+  for (size_t r = 0; !column_types && r < rows.size(); ++r)
+    for (size_t c = 0; c < ncols; ++c)
+      if (IsQuotedStringLiteral(bound_rows[r][c])) unified[c] = WithQuotedLiteral(unified[c], bound_rows[r][c], rows[r][c].pos);
 
   std::vector<std::string> phys_names;
   phys_names.reserve(ncols);
@@ -1433,6 +1436,39 @@ void OpenOuterJoins(PlannerState& st, std::vector<Relation>& leaves, std::vector
   }
 }
 
+[[noreturn]] void FailUnknownTableFunction(PlannerState& st, const TableRefAst& ref) {
+  st.unknown_function = true;
+  const auto written = [](const std::string& name) {
+    if (std::ranges::all_of(name, [](unsigned char c) { return std::isalnum(c) || c == '_'; })) return name;
+    std::string quoted = "\"";
+    for (const char c : name) quoted += c == '"' ? "\"\"" : std::string(1, c);
+    return quoted + '"';
+  };
+  std::string name;
+  for (const auto* part : {&ref.catalog, &ref.schema})
+    if (!part->empty()) name += written(*part) + ".";
+  name += written(ref.name);
+  std::string message = "unknown table function: " + name;
+  // Up to 0.5.1, main.t(x, y) was the table main.t with other names for its columns.
+  if (!ref.func_args.empty() && std::ranges::all_of(ref.func_args, [](const ExprAst& arg) {
+        return arg.kind == ExprKind::Column && arg.qualifier.empty();
+      })) {
+    message += "; to name the columns of a table, write " + name + " AS " + written(ref.name) + "(";
+    for (const auto& arg : ref.func_args) message += (&arg == &ref.func_args.front() ? "" : ", ") + written(arg.text);
+    message += ")";
+  }
+  Fail(ref.pos, message, ErrorCode::NotImplemented);
+}
+
+// The functions for FROM are in the session's own schema main, whether or not a call says so.
+void CheckTableFunctionSchema(PlannerState& st, const TableRefAst& ref) {
+  const auto is = [](const std::string& written, const std::string& own) {
+    return written.empty() || detail::FoldAscii(written) == detail::FoldAscii(own);
+  };
+  const auto& own = *st.catalog.main_catalog;
+  if (!is(ref.schema, own.default_schema()) || !is(ref.catalog, own.default_catalog())) FailUnknownTableFunction(st, ref);
+}
+
 Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
   detail::CheckStack(ref.nesting);
   switch (ref.kind) {
@@ -1468,13 +1504,11 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
       return PlanValues(st, ref.values_rows, ref.pos, ref.alias, aliases);
     }
     case TableRefKind::TableFunc: {
+      CheckTableFunctionSchema(st, ref);
       if (auto series = PlanSeries(st, ref)) return std::move(*series);
       const auto fn = detail::FoldAscii(ref.name);
       const auto format = fn.starts_with("read_") ? fn.substr(5) : std::string();
-      if (!KnownFileFormat(format)) {
-        st.unknown_function = true;
-        Fail(ref.pos, "unknown table function: " + ref.name, ErrorCode::NotImplemented);
-      }
+      if (!KnownFileFormat(format)) FailUnknownTableFunction(st, ref);
       const auto hooks = FormatHooks(st, format, ref.pos);
       Query q = ScanFiles(st, hooks, format, ExtractFilePaths(st, ref, format));
       std::vector<ColumnRef> cols;
@@ -4617,6 +4651,7 @@ void CollectUnboundExprConstraints(PlannerState& st, const ExprAst& ast, std::op
 void CollectUnboundTableConstraints(PlannerState& st, const TableRefAst& ref) {
   switch (ref.kind) {
     case TableRefKind::TableFunc: {
+      CheckTableFunctionSchema(st, ref);
       const auto fn = detail::FoldAscii(ref.name);
       if (fn.starts_with("read_") && KnownFileFormat(fn.substr(5))) {
         for (const auto& arg : ref.func_args) RecordParquetParamExpr(st, arg);
