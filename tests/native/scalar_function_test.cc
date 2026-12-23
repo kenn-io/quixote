@@ -563,12 +563,23 @@ void ACancelDuringOpenPreventsTheCall() {
   CHECK(code == ErrorCode::Cancelled && calls == 0);
 }
 
-// A cancel hook that the next thread to wake the runtime runs, whatever that thread is doing:
-// another thread cancels two queries, and the hook of the first one keeps it busy.
+// A cancel hook that waits for the next CPU task to end: another thread cancels two queries, and the hook of
+// the first one keeps it busy. All workers must be busy too, or one of them runs the second hook at once.
+// With `take_io`, this takes the only I/O worker.
 class HookInLine {
  public:
-  HookInLine(const std::shared_ptr<Runtime>& runtime, std::function<void()> hook)
-      : session_(runtime, 8 << 20), hook_(std::move(hook)) {
+  HookInLine(const std::shared_ptr<Runtime>& runtime, bool take_io, std::function<void()> hook)
+      : session_(runtime, 8 << 20), reading_(runtime, 1 << 20), hook_(std::move(hook)) {
+    if (take_io) {
+      std::latch read{1};
+      reader_ = detail::RuntimeAccess::Start(reading_, [&, this, started = false](
+                                                           detail::QueryState& state, std::size_t context) mutable {
+        if (std::exchange(started, true)) return detail::InvokeResult::Finished;
+        state.StartIO(context, [&read, this] { read.count_down(); release_.wait(); });
+        return detail::InvokeResult::Waiting;
+      });
+      read.wait();
+    }
     queries_.push_back(Start([this] { busy_.count_down(); release_.wait(); }));
     queries_.push_back(Start([this] {
       hook_();
@@ -576,6 +587,8 @@ class HookInLine {
       ran_.count_down();
     }));
   }
+  // The read needs a CPU worker to end, so the test has to let one go before.
+  ~HookInLine() { if (reader_) (void)Result(*reader_); }
   void Cancel() {
     canceller_ = std::thread([this] { session_.Cancel(); });
     busy_.wait();
@@ -601,9 +614,10 @@ class HookInLine {
     }, {}, std::move(hook));
   }
 
-  Session session_;
+  Session session_, reading_;
   std::function<void()> hook_;
   std::latch busy_{1}, ran_{1}, release_{1};
+  std::shared_ptr<detail::QueryState> reader_;
   std::thread::id thread_;
   std::thread canceller_;
   std::vector<std::shared_ptr<detail::QueryState>> queries_;
@@ -637,7 +651,7 @@ void AStepWakesOthersWithoutItsLocks() {
     if (ended) lone.channel->finished = true;
     else lone.channel->PushBatch(FixtureBatch(kStepInput, {{1}}));
     lone.channel->producer_blocked = !ended;
-    HookInLine hook(runtime, [&] { lone.step.cancel_sources(); });
+    HookInLine hook(runtime, true, [&] { lone.step.cancel_sources(); });
 
     std::latch parked{1}, stepping{1}, go{1}, occupied{1}, over{1};
     std::thread::id stepped;
@@ -693,7 +707,8 @@ void AStepFreesBatchesWithoutItsLocks() {
       freed = std::this_thread::get_id();
       return FixtureBatch(kStepInput, {{1, 2}});
     });
-    HookInLine hook(runtime, [&] { lone.step.cancel_sources(); });
+    // The call takes the I/O worker, if there is one to make.
+    HookInLine hook(runtime, empty, [&] { lone.step.cancel_sources(); });
     bool done = false;
     auto query = detail::RuntimeAccess::Start(session, [&](detail::QueryState& state, std::size_t context) {
       if (std::exchange(done, true)) return detail::InvokeResult::Finished;
