@@ -367,6 +367,7 @@ class State final : public ScanState {
   void PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys);
   bool ClaimRange(Context&);
   void CheckUnopened(const Context&);
+  void CheckEmpty();
   bool StartPayloadIndex(QueryState&, size_t, Context&, std::span<ColumnCursor>, uint64_t skip_rows);
   void ReadPending(Context&);
   bool TryReadPair(Context&, size_t, size_t, bool allow_gap);
@@ -436,6 +437,7 @@ class State final : public ScanState {
   bool search_page_bounds_ = false;
   std::pmr::vector<RangeBoundary> boundaries_{&resource_};
   std::atomic<std::size_t> next_ticket_{0};
+  std::atomic<bool> empty_checked_{false};
   std::pmr::vector<uint8_t> checked_{&resource_};  // For each of several files, read and set through atomic_ref.
 #if defined(__APPLE__)
   bool adaptive_io_ = false;
@@ -902,15 +904,6 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
       predicates_(projection.predicates), budget_(std::move(budget)), resource_(budget_),
       selected_(&resource_), output_columns_(&resource_), string_filters_(&resource_), column_terms_(&resource_), contexts_(&resource_),
       preserve_storage_(projection.preserve_storage) {
-  // The footers settle some queries without a look at the data: which row groups can
-  // match, how many rows there are. So every file has to be the one that was planned.
-  // Of several, the contexts check those that they do not open.
-  // Fetching positions continues a scan that has done this.
-  if (!plan.positions) {
-    if (const auto* local = dynamic_cast<const LocalFile*>(plan.file.get())) CheckPath(std::string(local->path()), local->version());
-    for (const auto& part : plan.bound->parts) if (part->empty) CheckPath(part->path, part->version);
-    checked_.resize(plan.bound->parts.size());
-  }
   // The grouped build finishes before the probe opens. Reuse compact rows only
   // when both scans apply exactly the same key test to the same file version.
   if (plan.reuse) {
@@ -1041,7 +1034,17 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     return true;
   };
   search_page_bounds_ = std::ranges::any_of(predicates_, [&](const auto& e) { return uses_bounds(uses_bounds, *e); });
-  if ((plan.positions && plan.positions->empty()) || ContradictoryRanges(projection))
+  const bool no_rows = (plan.positions && plan.positions->empty()) || ContradictoryRanges(projection);
+  // The footers settle some queries without a look at the data: which row groups can
+  // match, how many rows there are. So every file has to be the one that was planned.
+  // Of several, the contexts check those that they do not open when they get to them.
+  // Fetching positions continues a scan that has done this.
+  if (!plan.positions && !no_rows) {
+    if (const auto* local = dynamic_cast<const LocalFile*>(plan.file.get()))
+      CheckPath(std::string(local->path()), local->version());
+    checked_.resize(plan.bound->parts.size());
+  }
+  if (no_rows)
     next_ticket_ = plan.metadata.groups.size();
   else if (contexts > 1 && !selected_.empty() && !nested_selected_ && !plan.positions &&
            !plan.coverage && !plan.reuse && budget_->state()->limit / contexts >= (8U << 20))
@@ -1177,6 +1180,14 @@ bool State::ClaimRange(Context& context) {
   context.split = context.begin || context.end;
   if (!context.end) context.end = plan_.metadata.groups[context.group].rows;
   return true;
+}
+
+// A file without rows has nothing to claim, but may have got some. The first context at the
+// end of the scan looks at all of these, and the query cannot finish before it.
+void State::CheckEmpty() {
+  if (checked_.empty() || empty_checked_.exchange(true, std::memory_order_relaxed)) return;
+  for (const auto& part : plan_.bound->parts)
+    if (part->empty) CheckPath(part->path, part->version);
 }
 
 // Without a look at its data a row group can be excluded or its rows counted. Then
@@ -1482,7 +1493,10 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
   }
   if (!context.active) {
     do {
-      if (!ClaimRange(context)) return {ScanStatus::Finished, {}, 0};
+      if (!ClaimRange(context)) {
+        CheckEmpty();
+        return {ScanStatus::Finished, {}, 0};
+      }
     } while (!context.end);
     const auto& group = plan_.metadata.groups[context.group];
     const auto& layout = plan_.Layout(group);

@@ -121,6 +121,32 @@ def test_an_empty_file_that_got_rows_fails_the_query(tmp_path, session):
         session.sql(STATEMENTS["row_count"]).collect()
 
 
+@pytest.mark.parametrize("empty", [False, True])
+def test_a_limit_does_not_need_the_files_behind_it(tmp_path, session, empty):
+    paths = make_files(tmp_path, 2)
+    if empty:
+        with pq.ParquetWriter(paths[-1], pa.schema([("a", pa.int64())])):
+            pass
+    scan = session.scan_parquet(paths)
+    write(paths[-1], 1_000_000)
+    assert pa.table(scan.limit(1).collect(max_contexts=1)).to_pydict() == {"a": [0]}
+    with pytest.raises(OSError, match=CHANGED):
+        scan.collect(max_contexts=1)
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_a_condition_that_nothing_meets_needs_no_file(tmp_path, session, count):
+    paths = make_files(tmp_path, count)
+    if count > 1:
+        with pq.ParquetWriter(paths[0], pa.schema([("a", pa.int64())])):
+            pass
+    session.register("t", session.scan_parquet(paths))
+    query = session.sql("SELECT a FROM t WHERE a > 10 AND a < 5")
+    for path in paths:
+        write(path, 1_000_000)
+    assert query.collect().num_rows == 0
+
+
 GROUPS = 200
 
 
