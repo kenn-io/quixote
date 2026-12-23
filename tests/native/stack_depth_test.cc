@@ -286,6 +286,20 @@ void SessionTest() {
   RunMixed("session", run);
 }
 
+// A program can put selects on top of each other in a loop. The question what a chain of casts can
+// be must not take stack for each of them.
+void CastChainTest() {
+  const auto runtime = Runtime::Make({.cpu_threads = 1});
+  Session session(runtime);
+  (void)session.Execute("CREATE TABLE t (k BIGINT)");
+  auto query = session.Sql("SELECT k FROM t");
+  for (int i = 0; i < 20'000; ++i) query = query.Select({Col("k").Cast(i % 2 ? Type::Int64 : Type::Int32).Alias("k")});
+  std::string error;
+  try { (void)query.Select({Col("k").Modulo(Col("k").Add(Col("k"))).Alias("k")}); }
+  catch (const EngineError& e) { error = e.what(); }
+  CHECK(error.empty() || IsDepthError(error));
+}
+
 void AdbcTest() {
   AdbcDriver driver{};
   AdbcError error = ADBC_ERROR_INIT;
@@ -442,6 +456,7 @@ int main() {
   OnSmallStack(ReleaseTest);
   OnSmallStack(ReleaseWithoutMemoryTest);
   OnSmallStack(SessionTest);
+  OnSmallStack(CastChainTest);
   OnSmallStack(AdbcTest);
   return 0;
 }
